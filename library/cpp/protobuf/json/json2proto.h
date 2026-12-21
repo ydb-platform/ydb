@@ -40,6 +40,17 @@ namespace NProtobufJson {
             EnumSnakeCaseInsensitive
         };
 
+        enum class EFieldTraversalMode {
+            Auto, // Use input keys only when there are fewer keys than declared fields.
+            ByDescriptors,
+            ByInputKeys,
+        };
+
+        TSelf& SetFieldTraversalMode(EFieldTraversalMode mode) {
+            FieldTraversalMode = mode;
+            return *this;
+        }
+
         TSelf& SetFieldNameMode(FldNameMode mode) {
             Y_ENSURE(mode == FieldNameOriginalCase || !UseJsonName, "FieldNameMode and UseJsonName are mutually exclusive");
             FieldNameMode = mode;
@@ -220,6 +231,10 @@ namespace NProtobufJson {
 
         /// Allow multiple non-null, defined members of a oneof in the input.
         bool AllowOneofConflicts = true;
+
+        /// Applied independently to each message. Aliases, transformed field names
+        /// and required-field checks on messages with required fields need descriptor traversal.
+        EFieldTraversalMode FieldTraversalMode = EFieldTraversalMode::Auto;
     };
 
     /// @throw yexception

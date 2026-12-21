@@ -13,14 +13,14 @@ class TLock
     : public ILock
 {
 public:
-    TLock(const TLockId& lockId, TClientPtr client, bool waitable);
+    TLock(TRawLockResult lockResult, TClientPtr client, bool waitable);
 
     virtual const TLockId& GetId() const override;
     virtual TNodeId GetLockedNodeId() const override;
     virtual const ::NThreading::TFuture<void>& GetAcquiredFuture() const override;
 
 private:
-    const TLockId LockId_;
+    const TRawLockResult LockResult_;
     mutable TMaybe<::NThreading::TFuture<void>> Acquired_;
     TClientPtr Client_;
 };

@@ -125,21 +125,25 @@ public:
         // Local may still report an old instance after the tablet has been locked.
         // Stop that instance at the reporting Local without changing the lock or
         // the external owner's metrics accounting.
-        const auto stopTabletIfNeeded = [this](TTabletInfo* tablet, NKikimrLocal::EBootMode bootMode) {
-            if (tablet->IsLeader()
-                    && tablet->AsLeader().IsLockedToActor()
-                    && bootMode == NKikimrLocal::BOOT_MODE_LEADER)
-            {
-                tablet->SendStopTablet(Local, SideEffects);
+        const auto isLockedLeaderReport = [](const TTabletInfo& tablet, const auto& reported) {
+            return tablet.IsLeader() && tablet.AsLeader().IsLockedToActor()
+                && reported.GetBootMode() == NKikimrLocal::BOOT_MODE_LEADER;
+        };
+        const auto stopReportedTablet = [&](const TTabletInfo& tablet, const auto& reported) {
+            ui32 generation = reported.GetGeneration();
+            if (isLockedLeaderReport(tablet, reported)) {
+                generation = Max(generation, tablet.AsLeader().KnownGeneration);
             }
+            const auto tabletId = tablet.GetFullTabletId();
+            SideEffects.Send(Local, new TEvLocal::TEvStopTablet(tabletId, generation));
+            tabletsToRestart.erase(tabletId);
         };
         const auto rejectUnexpectedTablet = [&](const TTabletInfo& tablet, const NKikimrLocal::TEvSyncTablets_TTabletInfo& reported) {
             if (!Self->BridgeInfo || tablet.IsPresentOnLocal(Local) || tablet.GetNodeFilter().IsAllowedPile(node.BridgePileId)) {
                 return false;
             }
             const auto tabletId = tablet.GetFullTabletId();
-            SideEffects.Send(Local, new TEvLocal::TEvStopTablet(tabletId, reported.GetGeneration()));
-            tabletsToRestart.erase(tabletId);
+            stopReportedTablet(tablet, reported);
             if (tablet.IsStopped()) {
                 tabletsToBoot.insert(tabletId);
             }
@@ -149,6 +153,10 @@ public:
             auto tabletId = std::pair<TTabletId, TFollowerId>(ti.GetTabletId(), ti.GetFollowerId());
             TTabletInfo* tablet = Self->FindTablet(tabletId);
             if (tablet) {
+                if (!tablet->GetLeader().IsReadyToWork()) {
+                    stopReportedTablet(*tablet, ti);
+                    continue;
+                }
                 if (rejectUnexpectedTablet(*tablet, ti)) {
                     continue;
                 }
@@ -160,7 +168,9 @@ public:
                     foundTablet(tablet, "starting");
                     continue;
                 }
-                stopTabletIfNeeded(tablet, ti.GetBootMode());
+                if (isLockedLeaderReport(*tablet, ti)) {
+                    tablet->SendStopTablet(Local, SideEffects);
+                }
             } else {
                 SideEffects.Send(Local, new TEvLocal::TEvStopTablet(tabletId));
                 YDB_LOG_TRACE("THive::TTxSyncTablets::Execute rejected unknown starting tablet",
@@ -174,6 +184,11 @@ public:
             auto tabletId = std::pair<TTabletId, TFollowerId>(ti.GetTabletId(), ti.GetFollowerId());
             TTabletInfo* tablet = Self->FindTablet(tabletId);
             if (tablet) {
+                const auto state = tablet->GetLeader().State;
+                if (state == ETabletState::Stopped || state == ETabletState::Stopping || state == ETabletState::StoppingInGroupAssignment) {
+                    stopReportedTablet(*tablet, ti);
+                    continue;
+                }
                 if (rejectUnexpectedTablet(*tablet, ti)) {
                     continue;
                 }
@@ -181,6 +196,8 @@ public:
                     if (tablet->IsLeader()) {
                         tablet->GetLeader().KnownGeneration = ti.GetGeneration();
                     }
+                    // Capture the placement before BecomeRunning records the online leader.
+                    const bool confirmsBoot = tablet->NodeId == 0;
                     if (tablet->BecomeRunning(node.Id, EHiveEventReason::SyncTablets)) {
                         if (tablet->IsLeader()) {
                             db.Table<Schema::Tablet>().Key(tablet->GetLeader().Id).Update(NIceDb::TUpdate<Schema::Tablet::LeaderNode>(tablet->NodeId),
@@ -193,6 +210,9 @@ public:
                         }
                     }
                     foundTablet(tablet, "running");
+                    if (confirmsBoot && tablet->IsLeader() && tablet->IsRunning() && tablet->AsLeader().ChannelProfileNewGroup.none()) {
+                        tablet->AsLeader().NotifyTabletCreated(txc, SideEffects);
+                    }
                     continue;
                 }
                 if (ti.GetBootMode() == NKikimrLocal::EBootMode::BOOT_MODE_FOLLOWER) {
@@ -205,7 +225,9 @@ public:
                     tabletsToRestart.erase(tabletId);
                     continue;
                 }
-                stopTabletIfNeeded(tablet, ti.GetBootMode());
+                if (isLockedLeaderReport(*tablet, ti)) {
+                    tablet->SendStopTablet(Local, SideEffects);
+                }
             } else {
                 SideEffects.Send(Local, new TEvLocal::TEvStopTablet(tabletId));
                 YDB_LOG_TRACE("THive::TTxSyncTablets::Execute rejected unknown running tablet",

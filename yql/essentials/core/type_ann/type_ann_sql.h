@@ -41,6 +41,10 @@ using TUsingColumns = THashMap<TString, TUsingColumn>;
 
 const TUsingColumn* FindUsingColumn(const TUsingColumns& columns, TStringBuf name, TStringBuf alias, TStringBuf physicalName);
 
+TStringBuf ResolveUnqualifiedColumnSource(const TExprNode& reference, const TInputs& inputs);
+
+bool MatchesCurrentInputColumn(const TExprNode& reference, const TInputs& inputs);
+
 bool ScanSqlLambdaColumns(
     const TExprNode::TPtr& lambda, TInputs& inputs, const THashSet<TString>& aliases,
     TNodeSet& sublinks, bool& isUniversal, bool& rebuildSublinks, TExtContext& ctx);
@@ -58,6 +62,9 @@ TExprNode::TPtr BuildSqlColumnRefMember(
 bool IsPlainMemberOverArg(const TExprNode& expr, TStringBuf& memberName);
 
 ////////////////////////////////////////////////////////////////////////////////
+
+// Reserve the first free columnN starting at the item's position in the SELECT list.
+TString AllocateSqlColumnName(size_t position, THashSet<TString>& usedNames);
 
 TString MakeAliasedColumn(TStringBuf alias, TStringBuf column);
 

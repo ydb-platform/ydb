@@ -573,6 +573,10 @@ message TPQTabletConfig {
     };
 
     optional EWriteMode WriteMode = 51 [default = WRITE_AVAILABLE];
+
+
+    // Original topic Id used for producer partition mapping across successive replications.
+    optional TTopicId ReplicatedTopicId = 55;
 }
 
 message THeartbeat {
@@ -606,6 +610,7 @@ message TMessageGroupInfo {
     optional EState State = 7;
     optional THeartbeat LastHeartbeat = 8;
     optional TSchemaChangeInfo LastSchemaChange = 11;
+    optional uint64 LastSchemaChangeSeqNo = 12;
 
 }
 

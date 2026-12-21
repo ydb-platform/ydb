@@ -1,0 +1,5 @@
+SELECT
+    YQL::JoinDict(lhs, rhs, AsAtom('Inner')) AS value
+FROM
+    Input
+;

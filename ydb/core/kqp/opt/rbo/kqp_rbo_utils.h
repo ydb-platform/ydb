@@ -13,6 +13,8 @@ using namespace NYql;
 
 class IOperator;
 class TOpRoot;
+class TOpJoin;
+struct TJoinKey;
 class TOpAggregate;
 class TExpression;
 
@@ -33,6 +35,19 @@ bool JoinOutputsLeft(const TString& joinKind);
 bool JoinOutputsRight(const TString& joinKind);
 TString GetValidJoinKind(const TString& joinKind);
 
+struct TJoinKeyTypes {
+    const TTypeAnnotationNode* Left;
+    const TTypeAnnotationNode* Right;
+    const TTypeAnnotationNode* Common; // Null if the keys have no common type.
+};
+
+// Partitioning and comparison must use the same conversion for each key pair.
+TJoinKeyTypes GetJoinKeyTypes(const TOpJoin& join, const TJoinKey& key, TExprContext& ctx, const TTypeAnnotationContext& typesCtx);
+
+const TIndexDescription* FindIndexByImplTable(const TKikimrTableMetadata& mainMeta, const TString& indexTable);
+bool CanEvaluateRowReadLimit(const TExpression& limit);
+// Number of consecutive keys needed after the fixed prefix. Zero means all rows tie, nullopt means the order does not match.
+std::optional<size_t> MatchSortToKey(const TVector<TString>& sortColumns, const TVector<TString>& keyColumns, size_t pointPrefixLen);
 bool SortMatchesKeyOrder(const TVector<TString>& sortColumns, const TVector<TString>& keyColumns, size_t pointPrefixLen);
 // Whether a sort orders all its keys in one direction, as a datashard read in the key order (true) or in the reverse
 // order (false) returns rows; nothing if the sort has no keys or mixes the directions.

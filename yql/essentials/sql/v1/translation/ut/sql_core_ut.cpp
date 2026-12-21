@@ -493,6 +493,15 @@ Y_UNIT_TEST(BasicUsage) {
     UNIT_ASSERT_VALUES_EQUAL(1, elementStat["declare"]);
 }
 
+Y_UNIT_TEST(ProjectParameterConflictsWithDeclaredNamedExpr) {
+    NSQLTranslation::TTranslationSettings settings;
+    settings.DeclaredNamedExprs["foo"] = "String";
+    settings.ProjectSettings.Parameters["$foo"] = NYT::TNode()("Type", NYT::TNode::CreateList().Add("DataType").Add("String"))("Data", "value");
+    auto res = SqlToYqlWithSettings("select 1;", settings);
+    UNIT_ASSERT(!res.IsOk());
+    UNIT_ASSERT_STRING_CONTAINS(Err2Str(res), "Project parameter '$foo' is also present in DeclaredNamedExprs");
+}
+
 Y_UNIT_TEST(DeclareOverrides) {
     NSQLTranslation::TTranslationSettings settings;
     settings.DeclaredNamedExprs["foo"] = "String";
@@ -542,6 +551,44 @@ Y_UNIT_TEST(DeclaresWithInvalidTypesFails) {
 }
 
 } // Y_UNIT_TEST_SUITE(ExternalDeclares)
+
+Y_UNIT_TEST_SUITE(ProjectParameters) {
+void CheckDeclaration(const TString& query, const TString& expectedWarning = {}, NSQLTranslation::ESqlMode mode = NSQLTranslation::ESqlMode::QUERY) {
+    NSQLTranslation::TTranslationSettings settings;
+    settings.ProjectSettings.Parameters["$foo"] = NYT::TNode()("Type", NYT::TNode::CreateList().Add("DataType").Add("String"))("Data", "value");
+    auto res = SqlToYqlWithMode(query, mode, 10, {}, EDebugOutput::None, false, settings);
+    UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
+    if (expectedWarning.empty()) {
+        UNIT_ASSERT_C(res.Issues.Empty(), Err2Str(res));
+    } else {
+        UNIT_ASSERT_STRING_CONTAINS(Err2Str(res), expectedWarning);
+    }
+
+    TWordCountHive counts = {"declare"};
+    VerifyProgram(res, counts, [](const TString& word, const TString& line) {
+        if (word == "declare") {
+            UNIT_ASSERT_STRING_CONTAINS(line, R"((declare "$foo" (SqlTypeFromYson)");
+        }
+    });
+    UNIT_ASSERT_VALUES_EQUAL(1, counts["declare"]);
+}
+
+Y_UNIT_TEST(BasicUsage) {
+    CheckDeclaration("select $foo;");
+}
+
+Y_UNIT_TEST(DiscoveryUsesProjectParameters) {
+    CheckDeclaration("select $foo from plato.Input;", {}, NSQLTranslation::ESqlMode::DISCOVERY);
+}
+
+Y_UNIT_TEST(DuplicateDeclareIsIgnored) {
+    CheckDeclaration("declare $foo as Int32; select $foo;", "Duplicate declaration of '$foo' will be ignored");
+}
+
+Y_UNIT_TEST(UnusedParameterDoesNotProduceWarning) {
+    CheckDeclaration("select 1;");
+}
+} // Y_UNIT_TEST_SUITE(ProjectParameters)
 
 Y_UNIT_TEST_SUITE(BlockEnginePragma) {
 Y_UNIT_TEST(Basic) {

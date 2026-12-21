@@ -11,12 +11,43 @@
 #include <util/generic/vector.h>
 
 #include <array>
+#include <algorithm>
 #include <cstdlib>
 #include <thread>
 
 namespace NKikimr::NMiniKQL {
 
 namespace {
+template <typename TEntry>
+void CheckAllocationListLinks() {
+    std::array<size_t, 3> order{0, 1, 2};
+    do {
+        TEntry root;
+        UNIT_ASSERT(root.IsUnlinked());
+        root.InitLinks();
+        std::array<TEntry, 3> entries;
+        for (auto& entry : entries) {
+            UNIT_ASSERT(entry.IsUnlinked());
+            entry.Link(&root);
+        }
+        size_t remaining = entries.size();
+        for (const auto index : order) {
+            entries[index].Unlink();
+            UNIT_ASSERT(entries[index].IsUnlinked());
+            --remaining;
+            auto* previous = &root;
+            size_t visited = 0;
+            for (auto* entry = root.GetRight(); entry != &root; entry = entry->GetRight()) {
+                UNIT_ASSERT(visited++ < remaining);
+                UNIT_ASSERT_VALUES_EQUAL(entry->GetLeft(), previous);
+                previous = entry;
+            }
+            UNIT_ASSERT_VALUES_EQUAL(root.GetLeft(), previous);
+            UNIT_ASSERT_VALUES_EQUAL(visited, remaining);
+        }
+    } while (std::next_permutation(order.begin(), order.end()));
+}
+
 struct TAllocatorApiProbe {
     std::array<size_t, 2> Allocations{};
     std::array<size_t, 2> Frees{};
@@ -121,7 +152,7 @@ Y_UNIT_TEST(NestedScopesAndDelayedFree) {
         inner.Acquire();
         void* innerMemory = MKQLAllocWithSize(32, EMemorySubPool::Default);
         inner.Release();
-        UNIT_ASSERT_VALUES_EQUAL(TlsAllocState, &outer.Ref());
+        UNIT_ASSERT_VALUES_EQUAL(static_cast<TAllocState*>(TlsAllocState), &outer.Ref());
         inner.Acquire();
         MKQLFreeWithSize(innerMemory, 32, EMemorySubPool::Default);
         inner.Release();
@@ -137,7 +168,7 @@ Y_UNIT_TEST(ForwardToOuterAllocator) {
     {
         TScopedAlloc inner(__LOCATION__, probe.MakeApi());
         UNIT_ASSERT(!inner.UsesNativeParent());
-        UNIT_ASSERT_VALUES_EQUAL(TlsAllocState, &inner.Ref());
+        UNIT_ASSERT_VALUES_EQUAL(static_cast<TAllocState*>(TlsAllocState), &inner.Ref());
         for (const auto pool : {EMemorySubPool::Default, EMemorySubPool::Temporary}) {
             void* memory = MKQLAllocWithSize(32, pool);
             UNIT_ASSERT(outer.GetUsed() > 0);
@@ -145,7 +176,7 @@ Y_UNIT_TEST(ForwardToOuterAllocator) {
             MKQLFreeWithSize(memory, 32, pool);
         }
     }
-    UNIT_ASSERT_VALUES_EQUAL(TlsAllocState, &outer.Ref());
+    UNIT_ASSERT_VALUES_EQUAL(static_cast<TAllocState*>(TlsAllocState), &outer.Ref());
     UNIT_ASSERT_VALUES_EQUAL(probe.Frees[0], 1);
     UNIT_ASSERT_VALUES_EQUAL(probe.Frees[1], 1);
 }
@@ -155,11 +186,11 @@ Y_UNIT_TEST(ChainedScopeKeepsCurrentAllocator) {
     TScopedAlloc child(__LOCATION__, MakeAllocatorApi(outer), TAlignedPagePoolCounters(), /*initiallyAcquired=*/false);
     UNIT_ASSERT(child.UsesNativeParent());
     child.Acquire();
-    UNIT_ASSERT_VALUES_EQUAL(TlsAllocState, &outer.Ref());
+    UNIT_ASSERT_VALUES_EQUAL(static_cast<TAllocState*>(TlsAllocState), &outer.Ref());
     child.Acquire();
     child.Release();
     child.Release();
-    UNIT_ASSERT_VALUES_EQUAL(TlsAllocState, &outer.Ref());
+    UNIT_ASSERT_VALUES_EQUAL(static_cast<TAllocState*>(TlsAllocState), &outer.Ref());
 }
 
 Y_UNIT_TEST(AllocationCallbacksUseCurrentTls) {
@@ -201,9 +232,9 @@ Y_UNIT_TEST(DestroyChildInsideAnotherWorker) {
     {
         TScopedAlloc second(__LOCATION__);
         child.Reset();
-        UNIT_ASSERT_VALUES_EQUAL(TlsAllocState, &second.Ref());
+        UNIT_ASSERT_VALUES_EQUAL(static_cast<TAllocState*>(TlsAllocState), &second.Ref());
     }
-    UNIT_ASSERT_VALUES_EQUAL(TlsAllocState, &first.Ref());
+    UNIT_ASSERT_VALUES_EQUAL(static_cast<TAllocState*>(TlsAllocState), &first.Ref());
 }
 
 Y_UNIT_TEST(RejectMissingScopeCallbacks) {
@@ -238,6 +269,11 @@ Y_UNIT_TEST(AllocatorServiceMustRemainTheSame) {
 } // Y_UNIT_TEST_SUITE(TMiniKQLAllocatorApiTest)
 
 Y_UNIT_TEST_SUITE(TMiniKQLAllocTest) {
+Y_UNIT_TEST(AllocationListLinks) {
+    CheckAllocationListLinks<TAllocState::TListEntry>();
+    CheckAllocationListLinks<TAllocState::TPAllocListEntry>();
+}
+
 Y_UNIT_TEST(UdfServiceSymbolsFollowAllocator) {
     const auto hostSymbols = GetUdfServiceSymbols();
     const auto* previous = YqlUdfExchangeThreadSymbols(&hostSymbols);

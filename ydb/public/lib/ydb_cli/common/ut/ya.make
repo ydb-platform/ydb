@@ -15,6 +15,7 @@ SRCS(
     csv_parser_ut.cpp
     download_manager_ut.cpp
     duration_ut.cpp
+    format_ut.cpp
     markdown_ut.cpp
     normalize_path_ut.cpp
     oidc_ut.cpp

@@ -1,0 +1,7 @@
+$payload = EvaluateExpr(Unwrap(ListConcat(ListReplicate('a', 128u))));
+
+SELECT
+    AsDict(AsTuple(0L, $payload), AsTuple(2L, $payload)) AS dictionary
+FROM
+    Input
+;

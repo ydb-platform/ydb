@@ -16,4 +16,5 @@ END()
 
 RECURSE(
     grpc
+    init
 )

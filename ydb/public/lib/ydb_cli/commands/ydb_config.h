@@ -7,10 +7,8 @@ namespace NConsoleClient {
 
 class TCommandConfig : public TClientCommandTree {
 public:
-    TCommandConfig(TClientCommandTree* rootTree);
+    explicit TCommandConfig(TClientCommandTree* completionRoot);
     virtual void Config(TConfig& config) override;
-private:
-    TClientCommandTree* RootTree;
 };
 
 class TCommandCompletion : public TClientCommand {

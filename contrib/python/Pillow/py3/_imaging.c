@@ -72,14 +72,22 @@
  */
 
 #define PY_SSIZE_T_CLEAN
-#include "Python.h"
+#include <Python.h>
+#include "thirdparty/pythoncapi_compat.h"
 
 #ifdef HAVE_LIBJPEG
-#include "jconfig.h"
+#include <jconfig.h>
+#ifdef LIBJPEG_TURBO_VERSION
+#define JCONFIG_INCLUDED
+#ifdef __CYGWIN__
+#define _BASETSD_H
+#endif
+#include <jpeglib.h>
+#endif
 #endif
 
 #ifdef HAVE_LIBZ
-#include "zlib.h"
+#include <zlib.h>
 #endif
 
 #ifdef HAVE_LIBTIFF
@@ -92,28 +100,14 @@
 
 #define _USE_MATH_DEFINES
 #include <math.h>
-
-/* Configuration stuff. Feel free to undef things you don't need. */
-#define WITH_IMAGECHOPS  /* ImageChops support */
-#define WITH_IMAGEDRAW   /* ImageDraw support */
-#define WITH_MAPPING     /* use memory mapping to read some file formats */
-#define WITH_IMAGEPATH   /* ImagePath stuff */
-#define WITH_ARROW       /* arrow graphics stuff (experimental) */
-#define WITH_EFFECTS     /* special effects */
-#define WITH_QUANTIZE    /* quantization support */
-#define WITH_RANKFILTER  /* rank filter */
-#define WITH_MODEFILTER  /* mode filter */
-#define WITH_THREADING   /* "friendly" threading support */
-#define WITH_UNSHARPMASK /* Kevin Cazabon's unsharpmask module */
-
-#undef VERBOSE
+#include <stddef.h>
 
 #define B16(p, i) ((((int)p[(i)]) << 8) + p[(i) + 1])
 #define L16(p, i) ((((int)p[(i) + 1]) << 8) + p[(i)])
-#define S16(v) ((v) < 32768 ? (v) : ((v)-65536))
+#define S16(v) ((v) < 32768 ? (v) : ((v) - 65536))
 
 /* -------------------------------------------------------------------- */
-/* OBJECT ADMINISTRATION                        */
+/* OBJECT ADMINISTRATION                                                */
 /* -------------------------------------------------------------------- */
 
 typedef struct {
@@ -122,8 +116,6 @@ typedef struct {
 } ImagingObject;
 
 static PyTypeObject Imaging_Type;
-
-#ifdef WITH_IMAGEDRAW
 
 typedef struct {
     /* to write a character, cut out sxy from glyph data, place
@@ -151,8 +143,6 @@ typedef struct {
 
 static PyTypeObject ImagingDraw_Type;
 
-#endif
-
 typedef struct {
     PyObject_HEAD ImagingObject *image;
     int readonly;
@@ -174,10 +164,6 @@ PyImagingNew(Imaging imOut) {
         return NULL;
     }
 
-#ifdef VERBOSE
-    printf("imaging %p allocated\n", imagep);
-#endif
-
     imagep->image = imOut;
     imagep->access = ImagingAccessNew(imOut);
 
@@ -186,10 +172,6 @@ PyImagingNew(Imaging imOut) {
 
 static void
 _dealloc(ImagingObject *imagep) {
-#ifdef VERBOSE
-    printf("imaging %p deleted\n", imagep);
-#endif
-
     if (imagep->access) {
         ImagingAccessDelete(imagep->image, imagep->access);
     }
@@ -215,16 +197,12 @@ PyImaging_AsImaging(PyObject *op) {
 
 void
 ImagingSectionEnter(ImagingSectionCookie *cookie) {
-#ifdef WITH_THREADING
     *cookie = (PyThreadState *)PyEval_SaveThread();
-#endif
 }
 
 void
 ImagingSectionLeave(ImagingSectionCookie *cookie) {
-#ifdef WITH_THREADING
     PyEval_RestoreThread((PyThreadState *)*cookie);
-#endif
 }
 
 /* -------------------------------------------------------------------- */
@@ -241,6 +219,117 @@ int
 PyImaging_GetBuffer(PyObject *buffer, Py_buffer *view) {
     /* must call check_buffer first! */
     return PyObject_GetBuffer(buffer, view, PyBUF_SIMPLE);
+}
+
+/* -------------------------------------------------------------------- */
+/* Arrow HANDLING                                                       */
+/* -------------------------------------------------------------------- */
+
+PyObject *
+ArrowError(int err) {
+    if (err == IMAGING_CODEC_MEMORY) {
+        return ImagingError_MemoryError();
+    }
+    if (err == IMAGING_ARROW_INCOMPATIBLE_MODE) {
+        return ImagingError_ValueError("Incompatible Pillow mode for Arrow array");
+    }
+    if (err == IMAGING_ARROW_MEMORY_LAYOUT) {
+        return ImagingError_ValueError("Image rows are not contiguous in memory.");
+    }
+    return ImagingError_ValueError("Unknown error");
+}
+
+void
+ReleaseArrowSchemaPyCapsule(PyObject *capsule) {
+    struct ArrowSchema *schema =
+        (struct ArrowSchema *)PyCapsule_GetPointer(capsule, "arrow_schema");
+    if (!schema) {
+        return;
+    }
+    if (schema->release != NULL) {
+        schema->release(schema);
+    }
+    free(schema);
+}
+
+PyObject *
+ExportArrowSchemaPyCapsule(ImagingObject *self) {
+    struct ArrowSchema *schema =
+        (struct ArrowSchema *)calloc(1, sizeof(struct ArrowSchema));
+    if (!schema) {
+        return ArrowError(IMAGING_CODEC_MEMORY);
+    }
+    int err = export_imaging_schema(self->image, schema);
+    if (err == 0) {
+        PyObject *capsule =
+            PyCapsule_New(schema, "arrow_schema", ReleaseArrowSchemaPyCapsule);
+        if (capsule == NULL) {
+            if (schema->release != NULL) {
+                schema->release(schema);
+            }
+            free(schema);
+        }
+        return capsule;
+    }
+    free(schema);
+    return ArrowError(err);
+}
+
+void
+ReleaseArrowArrayPyCapsule(PyObject *capsule) {
+    struct ArrowArray *array =
+        (struct ArrowArray *)PyCapsule_GetPointer(capsule, "arrow_array");
+    if (!array) {
+        return;
+    }
+    if (array->release != NULL) {
+        array->release(array);
+    }
+    free(array);
+}
+
+PyObject *
+ExportArrowArrayPyCapsule(ImagingObject *self) {
+    struct ArrowArray *array =
+        (struct ArrowArray *)calloc(1, sizeof(struct ArrowArray));
+    if (!array) {
+        return ArrowError(IMAGING_CODEC_MEMORY);
+    }
+    int err = export_imaging_array(self->image, array);
+    if (err == 0) {
+        PyObject *capsule =
+            PyCapsule_New(array, "arrow_array", ReleaseArrowArrayPyCapsule);
+        if (capsule == NULL) {
+            if (array->release != NULL) {
+                array->release(array);
+            }
+            free(array);
+        }
+        return capsule;
+    }
+    free(array);
+    return ArrowError(err);
+}
+
+static PyObject *
+_new_arrow(PyObject *self, PyObject *args) {
+    char *mode;
+    ModeID mode_id;
+    int xsize, ysize;
+    PyObject *schema_capsule, *array_capsule;
+
+    if (!PyArg_ParseTuple(
+            args, "s(ii)OO", &mode, &xsize, &ysize, &schema_capsule, &array_capsule
+        )) {
+        return NULL;
+    }
+
+    mode_id = findModeID(mode);
+
+    // ImagingBorrowArrow is responsible for retaining the array_capsule
+    return PyImagingNew(
+        ImagingNewArrow(mode_id, xsize, ysize, schema_capsule, array_capsule)
+    );
 }
 
 /* -------------------------------------------------------------------- */
@@ -265,12 +354,6 @@ static const char *readonly = "image is readonly";
 /* static const char* no_content = "image has no content"; */
 
 void *
-ImagingError_OSError(void) {
-    PyErr_SetString(PyExc_OSError, "error when accessing file");
-    return NULL;
-}
-
-void *
 ImagingError_MemoryError(void) {
     return PyErr_NoMemory();
 }
@@ -290,21 +373,17 @@ ImagingError_ModeError(void) {
 void *
 ImagingError_ValueError(const char *message) {
     PyErr_SetString(
-        PyExc_ValueError, (message) ? (char *)message : "unrecognized argument value");
+        PyExc_ValueError, (message) ? (char *)message : "unrecognized argument value"
+    );
     return NULL;
 }
 
-void
-ImagingError_Clear(void) {
-    PyErr_Clear();
-}
-
 /* -------------------------------------------------------------------- */
-/* HELPERS                                */
+/* HELPERS                                                              */
 /* -------------------------------------------------------------------- */
 
 static int
-getbands(const char *mode) {
+getbands(const ModeID mode) {
     Imaging im;
     int bands;
 
@@ -328,14 +407,11 @@ getbands(const char *mode) {
 #define TYPE_DOUBLE (0x400 | sizeof(double))
 
 static void *
-getlist(PyObject *arg, Py_ssize_t *length, const char *wrong_length, int type) {
-    /* - allocates and returns a c array of the items in the
-          python sequence arg.
+getlist_impl(PyObject *arg, Py_ssize_t length, const char *wrong_length, int type) {
+    /* - allocates and returns a c array of the items in the Python sequence arg.
        - the size of the returned array is in length
-       - all of the arg items must be numeric items of the type
-          specified in type
-       - sequence length is checked against the length parameter IF
-          an error parameter is passed in wrong_length
+       - all of the arg items must be numeric items of the type specified in type
+       - sequence length is checked against the length parameter
        - caller is responsible for freeing the memory
     */
 
@@ -352,9 +428,23 @@ getlist(PyObject *arg, Py_ssize_t *length, const char *wrong_length, int type) {
         return NULL;
     }
 
-    n = PySequence_Size(arg);
-    if (length && wrong_length && n != *length) {
+    Py_ssize_t reported = PySequence_Size(arg);
+    if (reported < 0) {
+        return NULL;
+    } else if (reported != length) {
         PyErr_SetString(PyExc_ValueError, wrong_length);
+        return NULL;
+    }
+
+    seq = PySequence_Fast(arg, must_be_sequence);
+    if (!seq) {
+        return NULL;
+    }
+
+    n = PySequence_Fast_GET_SIZE(seq);
+    if (n != length) {
+        PyErr_SetString(PyExc_ValueError, wrong_length);
+        Py_DECREF(seq);
         return NULL;
     }
 
@@ -362,13 +452,8 @@ getlist(PyObject *arg, Py_ssize_t *length, const char *wrong_length, int type) {
        calloc checks for overflow */
     list = calloc(n, type & 0xff);
     if (!list) {
+        Py_DECREF(seq);
         return ImagingError_MemoryError();
-    }
-
-    seq = PySequence_Fast(arg, must_be_sequence);
-    if (!seq) {
-        free(list);
-        return NULL;
     }
 
     for (i = 0; i < n; i++) {
@@ -402,11 +487,16 @@ getlist(PyObject *arg, Py_ssize_t *length, const char *wrong_length, int type) {
         return NULL;
     }
 
-    if (length) {
-        *length = n;
-    }
-
     return list;
+}
+
+static void *
+getlist(PyObject *arg, Py_ssize_t length, const char *wrong_length, int type) {
+    void *result;
+    Py_BEGIN_CRITICAL_SECTION(arg);
+    result = getlist_impl(arg, length, wrong_length, type);
+    Py_END_CRITICAL_SECTION();
+    return result;
 }
 
 FLOAT32
@@ -434,6 +524,27 @@ float16tofloat32(const FLOAT16 in) {
 }
 
 static inline PyObject *
+make_pixel_tuple(const UINT8 *b, Py_ssize_t bands) {
+    PyObject *tuple = PyTuple_New(bands);
+    if (tuple == NULL) {
+        return NULL;
+    }
+    for (Py_ssize_t i = 0; i < bands; i++) {
+        PyObject *v = PyLong_FromLong(b[i]);
+        if (v == NULL) {
+            Py_DECREF(tuple);
+            return NULL;
+        }
+        PyTuple_SET_ITEM(tuple, i, v);
+    }
+    // We know these tuples will only have small integers,
+    // so we can tell the garbage collector to not look inside
+    // for cycles.
+    PyObject_GC_UnTrack(tuple);
+    return tuple;
+}
+
+static inline PyObject *
 getpixel(Imaging im, ImagingAccess access, int x, int y) {
     union {
         UINT8 b[4];
@@ -458,34 +569,21 @@ getpixel(Imaging im, ImagingAccess access, int x, int y) {
 
     switch (im->type) {
         case IMAGING_TYPE_UINT8:
-            switch (im->bands) {
-                case 1:
-                    return PyLong_FromLong(pixel.b[0]);
-                case 2:
-                    return Py_BuildValue("BB", pixel.b[0], pixel.b[1]);
-                case 3:
-                    return Py_BuildValue("BBB", pixel.b[0], pixel.b[1], pixel.b[2]);
-                case 4:
-                    return Py_BuildValue(
-                        "BBBB", pixel.b[0], pixel.b[1], pixel.b[2], pixel.b[3]);
+            if (im->bands == 1) {
+                return PyLong_FromLong(pixel.b[0]);
+            } else {
+                return make_pixel_tuple(pixel.b, im->bands);
             }
-            break;
         case IMAGING_TYPE_INT32:
             return PyLong_FromLong(pixel.i);
         case IMAGING_TYPE_FLOAT32:
             return PyFloat_FromDouble(pixel.f);
-        case IMAGING_TYPE_SPECIAL:
-            if (im->bands == 1) {
-                return PyLong_FromLong(pixel.h);
-            } else {
-                return Py_BuildValue("BBB", pixel.b[0], pixel.b[1], pixel.b[2]);
-            }
-            break;
+        case IMAGING_TYPE_I16:
+            return PyLong_FromLong(pixel.h);
     }
 
     /* unknown type */
-    Py_INCREF(Py_None);
-    return Py_None;
+    Py_RETURN_NONE;
 }
 
 static char *
@@ -509,7 +607,7 @@ getink(PyObject *color, Imaging im, char *ink) {
         color = PyTuple_GetItem(color, 0);
     }
     if (im->type == IMAGING_TYPE_UINT8 || im->type == IMAGING_TYPE_INT32 ||
-        im->type == IMAGING_TYPE_SPECIAL) {
+        im->type == IMAGING_TYPE_I16) {
         if (PyLong_Check(color)) {
             r = PyLong_AsLongLong(color);
             if (r == -1 && PyErr_Occurred()) {
@@ -518,7 +616,8 @@ getink(PyObject *color, Imaging im, char *ink) {
             rIsInt = 1;
         } else if (im->bands == 1) {
             PyErr_SetString(
-                PyExc_TypeError, "color must be int or single-element tuple");
+                PyExc_TypeError, "color must be int or single-element tuple"
+            );
             return NULL;
         } else if (tupleSize == -1) {
             PyErr_SetString(PyExc_TypeError, "color must be int or tuple");
@@ -533,7 +632,9 @@ getink(PyObject *color, Imaging im, char *ink) {
                 /* unsigned integer, single layer */
                 if (rIsInt != 1) {
                     if (tupleSize != 1) {
-                        PyErr_SetString(PyExc_TypeError, "color must be int or single-element tuple");
+                        PyErr_SetString(
+                            PyExc_TypeError, "color must be int or single-element tuple"
+                        );
                         return NULL;
                     } else if (!PyArg_ParseTuple(color, "L", &r)) {
                         return NULL;
@@ -552,7 +653,10 @@ getink(PyObject *color, Imaging im, char *ink) {
                     a = 255;
                     if (im->bands == 2) {
                         if (tupleSize != 1 && tupleSize != 2) {
-                            PyErr_SetString(PyExc_TypeError, "color must be int, or tuple of one or two elements");
+                            PyErr_SetString(
+                                PyExc_TypeError,
+                                "color must be int, or tuple of one or two elements"
+                            );
                             return NULL;
                         } else if (!PyArg_ParseTuple(color, "L|i", &r, &a)) {
                             return NULL;
@@ -560,7 +664,11 @@ getink(PyObject *color, Imaging im, char *ink) {
                         g = b = r;
                     } else {
                         if (tupleSize != 3 && tupleSize != 4) {
-                            PyErr_SetString(PyExc_TypeError, "color must be int, or tuple of one, three or four elements");
+                            PyErr_SetString(
+                                PyExc_TypeError,
+                                "color must be int, or tuple of one, three or four "
+                                "elements"
+                            );
                             return NULL;
                         } else if (!PyArg_ParseTuple(color, "Lii|i", &r, &g, &b, &a)) {
                             return NULL;
@@ -587,48 +695,11 @@ getink(PyObject *color, Imaging im, char *ink) {
             ftmp = f;
             memcpy(ink, &ftmp, sizeof(ftmp));
             return ink;
-        case IMAGING_TYPE_SPECIAL:
-            if (strncmp(im->mode, "I;16", 4) == 0) {
-                ink[0] = (UINT8)r;
-                ink[1] = (UINT8)(r >> 8);
-                ink[2] = ink[3] = 0;
-                return ink;
-            } else {
-                if (rIsInt) {
-                    b = (UINT8)(r >> 16);
-                    g = (UINT8)(r >> 8);
-                    r = (UINT8)r;
-                } else if (tupleSize != 3) {
-                    PyErr_SetString(PyExc_TypeError, "color must be int, or tuple of one or three elements");
-                    return NULL;
-                } else if (!PyArg_ParseTuple(color, "iiL", &b, &g, &r)) {
-                    return NULL;
-                }
-                if (!strcmp(im->mode, "BGR;15")) {
-                    UINT16 v = ((((UINT16)r) << 7) & 0x7c00) +
-                               ((((UINT16)g) << 2) & 0x03e0) +
-                               ((((UINT16)b) >> 3) & 0x001f);
-
-                    ink[0] = (UINT8)v;
-                    ink[1] = (UINT8)(v >> 8);
-                    ink[2] = ink[3] = 0;
-                    return ink;
-                } else if (!strcmp(im->mode, "BGR;16")) {
-                    UINT16 v = ((((UINT16)r) << 8) & 0xf800) +
-                               ((((UINT16)g) << 3) & 0x07e0) +
-                               ((((UINT16)b) >> 3) & 0x001f);
-                    ink[0] = (UINT8)v;
-                    ink[1] = (UINT8)(v >> 8);
-                    ink[2] = ink[3] = 0;
-                    return ink;
-                } else if (!strcmp(im->mode, "BGR;24")) {
-                    ink[0] = (UINT8)b;
-                    ink[1] = (UINT8)g;
-                    ink[2] = (UINT8)r;
-                    ink[3] = 0;
-                    return ink;
-                }
-            }
+        case IMAGING_TYPE_I16:
+            ink[0] = (UINT8)r;
+            ink[1] = (UINT8)(r >> 8);
+            ink[2] = ink[3] = 0;
+            return ink;
     }
 
     PyErr_SetString(PyExc_ValueError, wrong_mode);
@@ -636,12 +707,12 @@ getink(PyObject *color, Imaging im, char *ink) {
 }
 
 /* -------------------------------------------------------------------- */
-/* FACTORIES                                */
+/* FACTORIES                                                            */
 /* -------------------------------------------------------------------- */
 
 static PyObject *
 _fill(PyObject *self, PyObject *args) {
-    char *mode;
+    char *mode_name;
     int xsize, ysize;
     PyObject *color;
     char buffer[4];
@@ -650,9 +721,11 @@ _fill(PyObject *self, PyObject *args) {
     xsize = ysize = 256;
     color = NULL;
 
-    if (!PyArg_ParseTuple(args, "s|(ii)O", &mode, &xsize, &ysize, &color)) {
+    if (!PyArg_ParseTuple(args, "s|(ii)O", &mode_name, &xsize, &ysize, &color)) {
         return NULL;
     }
+
+    const ModeID mode = findModeID(mode_name);
 
     im = ImagingNewDirty(mode, xsize, ysize);
     if (!im) {
@@ -674,76 +747,94 @@ _fill(PyObject *self, PyObject *args) {
 
 static PyObject *
 _new(PyObject *self, PyObject *args) {
-    char *mode;
+    char *mode_name;
     int xsize, ysize;
 
-    if (!PyArg_ParseTuple(args, "s(ii)", &mode, &xsize, &ysize)) {
+    if (!PyArg_ParseTuple(args, "s(ii)", &mode_name, &xsize, &ysize)) {
         return NULL;
     }
+
+    const ModeID mode = findModeID(mode_name);
 
     return PyImagingNew(ImagingNew(mode, xsize, ysize));
 }
 
 static PyObject *
 _new_block(PyObject *self, PyObject *args) {
-    char *mode;
+    char *mode_name;
     int xsize, ysize;
 
-    if (!PyArg_ParseTuple(args, "s(ii)", &mode, &xsize, &ysize)) {
+    if (!PyArg_ParseTuple(args, "s(ii)", &mode_name, &xsize, &ysize)) {
         return NULL;
     }
+
+    const ModeID mode = findModeID(mode_name);
 
     return PyImagingNew(ImagingNewBlock(mode, xsize, ysize));
 }
 
 static PyObject *
 _linear_gradient(PyObject *self, PyObject *args) {
-    char *mode;
+    char *mode_name;
 
-    if (!PyArg_ParseTuple(args, "s", &mode)) {
+    if (!PyArg_ParseTuple(args, "s", &mode_name)) {
         return NULL;
     }
+
+    const ModeID mode = findModeID(mode_name);
 
     return PyImagingNew(ImagingFillLinearGradient(mode));
 }
 
 static PyObject *
 _radial_gradient(PyObject *self, PyObject *args) {
-    char *mode;
+    char *mode_name;
 
-    if (!PyArg_ParseTuple(args, "s", &mode)) {
+    if (!PyArg_ParseTuple(args, "s", &mode_name)) {
         return NULL;
     }
+
+    const ModeID mode = findModeID(mode_name);
 
     return PyImagingNew(ImagingFillRadialGradient(mode));
 }
 
 static PyObject *
-_alpha_composite(ImagingObject *self, PyObject *args) {
+_alpha_composite(PyObject *self, PyObject *args) {
     ImagingObject *imagep1;
     ImagingObject *imagep2;
 
     if (!PyArg_ParseTuple(
-            args, "O!O!", &Imaging_Type, &imagep1, &Imaging_Type, &imagep2)) {
+            args, "O!O!", &Imaging_Type, &imagep1, &Imaging_Type, &imagep2
+        )) {
         return NULL;
     }
 
-    return PyImagingNew(ImagingAlphaComposite(imagep1->image, imagep2->image));
+    PyObject *result;
+    Py_BEGIN_CRITICAL_SECTION2(imagep1, imagep2);
+    result = PyImagingNew(ImagingAlphaComposite(imagep1->image, imagep2->image));
+    Py_END_CRITICAL_SECTION2();
+    return result;
 }
 
 static PyObject *
-_blend(ImagingObject *self, PyObject *args) {
+_blend(PyObject *self, PyObject *args) {
     ImagingObject *imagep1;
     ImagingObject *imagep2;
     double alpha;
 
     alpha = 0.5;
     if (!PyArg_ParseTuple(
-            args, "O!O!|d", &Imaging_Type, &imagep1, &Imaging_Type, &imagep2, &alpha)) {
+            args, "O!O!|d", &Imaging_Type, &imagep1, &Imaging_Type, &imagep2, &alpha
+        )) {
         return NULL;
     }
 
-    return PyImagingNew(ImagingBlend(imagep1->image, imagep2->image, (float)alpha));
+    PyObject *result;
+    Py_BEGIN_CRITICAL_SECTION2(imagep1, imagep2);
+    result = PyImagingNew(ImagingBlend(imagep1->image, imagep2->image, (float)alpha));
+    Py_END_CRITICAL_SECTION2();
+    return result;
 }
 
 /* -------------------------------------------------------------------- */
@@ -787,13 +878,15 @@ _prepare_lut_table(PyObject *table, Py_ssize_t table_size) {
                     }
                 }
             }
-            PyBuffer_Release(&buffer_info);
+            if (!table_data) {
+                PyBuffer_Release(&buffer_info);
+            }
         }
     }
 
     if (!table_data) {
         free_table_data = 1;
-        table_data = getlist(table, &table_size, wrong_size, TYPE_FLOAT32);
+        table_data = getlist(table, table_size, wrong_size, TYPE_FLOAT32);
         if (!table_data) {
             return NULL;
         }
@@ -804,6 +897,8 @@ _prepare_lut_table(PyObject *table, Py_ssize_t table_size) {
     if (!prepared) {
         if (free_table_data) {
             free(table_data);
+        } else {
+            PyBuffer_Release(&buffer_info);
         }
         return (INT16 *)ImagingError_MemoryError();
     }
@@ -818,7 +913,8 @@ _prepare_lut_table(PyObject *table, Py_ssize_t table_size) {
                 break;
             case TYPE_FLOAT32:
                 memcpy(
-                    &item, ((char *)table_data) + i * sizeof(FLOAT32), sizeof(FLOAT32));
+                    &item, ((char *)table_data) + i * sizeof(FLOAT32), sizeof(FLOAT32)
+                );
                 break;
             case TYPE_DOUBLE:
                 memcpy(&dtmp, ((char *)table_data) + i * sizeof(dtmp), sizeof(dtmp));
@@ -845,13 +941,15 @@ _prepare_lut_table(PyObject *table, Py_ssize_t table_size) {
 #undef PRECISION_BITS
     if (free_table_data) {
         free(table_data);
+    } else {
+        PyBuffer_Release(&buffer_info);
     }
     return prepared;
 }
 
 static PyObject *
-_color_lut_3d(ImagingObject *self, PyObject *args) {
-    char *mode;
+_color_lut_3d_impl(ImagingObject *self, PyObject *args) {
+    char *mode_name;
     int filter;
     int table_channels;
     int size1D, size2D, size3D;
@@ -862,16 +960,19 @@ _color_lut_3d(ImagingObject *self, PyObject *args) {
 
     if (!PyArg_ParseTuple(
             args,
-            "siiiiiO:color_lut_3d",
-            &mode,
+            "sii(iii)O:color_lut_3d",
+            &mode_name,
             &filter,
             &table_channels,
             &size1D,
             &size2D,
             &size3D,
-            &table)) {
+            &table
+        )) {
         return NULL;
     }
+
+    const ModeID mode = findModeID(mode_name);
 
     /* actually, it is trilinear */
     if (filter != IMAGING_TRANSFORM_BILINEAR) {
@@ -887,7 +988,8 @@ _color_lut_3d(ImagingObject *self, PyObject *args) {
     if (2 > size1D || size1D > 65 || 2 > size2D || size2D > 65 || 2 > size3D ||
         size3D > 65) {
         PyErr_SetString(
-            PyExc_ValueError, "Table size in any dimension should be from 2 to 65");
+            PyExc_ValueError, "Table size in any dimension should be from 2 to 65"
+        );
         return NULL;
     }
 
@@ -904,13 +1006,8 @@ _color_lut_3d(ImagingObject *self, PyObject *args) {
     }
 
     if (!ImagingColorLUT3D_linear(
-            imOut,
-            self->image,
-            table_channels,
-            size1D,
-            size2D,
-            size3D,
-            prepared_table)) {
+            imOut, self->image, table_channels, size1D, size2D, size3D, prepared_table
+        )) {
         free(prepared_table);
         ImagingDelete(imOut);
         return NULL;
@@ -922,19 +1019,29 @@ _color_lut_3d(ImagingObject *self, PyObject *args) {
 }
 
 static PyObject *
-_convert(ImagingObject *self, PyObject *args) {
-    char *mode;
+_color_lut_3d(ImagingObject *self, PyObject *args) {
+    PyObject *result;
+    Py_BEGIN_CRITICAL_SECTION(self);
+    result = _color_lut_3d_impl(self, args);
+    Py_END_CRITICAL_SECTION();
+    return result;
+}
+
+static PyObject *
+_convert_impl(ImagingObject *self, PyObject *args) {
+    char *mode_name;
     int dither = 0;
     ImagingObject *paletteimage = NULL;
 
-    if (!PyArg_ParseTuple(args, "s|iO", &mode, &dither, &paletteimage)) {
+    if (!PyArg_ParseTuple(args, "s|iO", &mode_name, &dither, &paletteimage)) {
         return NULL;
     }
     if (paletteimage != NULL) {
         if (!PyImaging_Check(paletteimage)) {
             PyObject_Print((PyObject *)paletteimage, stderr, 0);
             PyErr_SetString(
-                PyExc_ValueError, "palette argument must be image with mode 'P'");
+                PyExc_ValueError, "palette argument must be image with mode 'P'"
+            );
             return NULL;
         }
         if (paletteimage->image->palette == NULL) {
@@ -943,37 +1050,62 @@ _convert(ImagingObject *self, PyObject *args) {
         }
     }
 
+    const ModeID mode = findModeID(mode_name);
+
     return PyImagingNew(ImagingConvert(
-        self->image, mode, paletteimage ? paletteimage->image->palette : NULL, dither));
+        NULL,
+        self->image,
+        mode,
+        paletteimage ? paletteimage->image->palette : NULL,
+        dither
+    ));
 }
 
 static PyObject *
-_convert2(ImagingObject *self, PyObject *args) {
-    ImagingObject *imagep1;
-    ImagingObject *imagep2;
-    if (!PyArg_ParseTuple(
-            args, "O!O!", &Imaging_Type, &imagep1, &Imaging_Type, &imagep2)) {
-        return NULL;
-    }
-
-    if (!ImagingConvert2(imagep1->image, imagep2->image)) {
-        return NULL;
-    }
-
-    Py_INCREF(Py_None);
-    return Py_None;
+_convert(ImagingObject *self, PyObject *args) {
+    PyObject *result;
+    Py_BEGIN_CRITICAL_SECTION(self);
+    result = _convert_impl(self, args);
+    Py_END_CRITICAL_SECTION();
+    return result;
 }
 
 static PyObject *
-_convert_matrix(ImagingObject *self, PyObject *args) {
-    char *mode;
+_convert_into(ImagingObject *self, PyObject *args) {
+    ImagingObject *imagep;
+    Imaging result;
+    if (!PyArg_ParseTuple(args, "O!", &Imaging_Type, &imagep)) {
+        return NULL;
+    }
+
+    Py_BEGIN_CRITICAL_SECTION2(self, imagep);
+    result = ImagingConvert(imagep->image, self->image, imagep->image->mode, NULL, 0);
+    Py_END_CRITICAL_SECTION2();
+
+    if (!result) {
+        return NULL;
+    }
+
+    Py_RETURN_NONE;
+}
+
+static PyObject *
+_convert_matrix_impl(ImagingObject *self, PyObject *args) {
+    char *mode_name;
     float m[12];
-    if (!PyArg_ParseTuple(args, "s(ffff)", &mode, m + 0, m + 1, m + 2, m + 3)) {
-        PyErr_Clear();
+    PyObject *matrix;
+    if (!PyArg_ParseTuple(args, "sO", &mode_name, &matrix)) {
+        return NULL;
+    }
+    Py_ssize_t size = PySequence_Size(matrix);
+    if (size == -1) {
+        return NULL;
+    }
+    if (size == 12) {
         if (!PyArg_ParseTuple(
                 args,
                 "s(ffffffffffff)",
-                &mode,
+                &mode_name,
                 m + 0,
                 m + 1,
                 m + 2,
@@ -985,39 +1117,79 @@ _convert_matrix(ImagingObject *self, PyObject *args) {
                 m + 8,
                 m + 9,
                 m + 10,
-                m + 11)) {
+                m + 11
+            )) {
             return NULL;
         }
+    } else if (size == 4) {
+        if (!PyArg_ParseTuple(
+                args, "s(ffff)", &mode_name, m + 0, m + 1, m + 2, m + 3
+            )) {
+            return NULL;
+        }
+    } else {
+        PyErr_SetString(PyExc_TypeError, "matrix must be tuple of length 4 or 12");
+        return NULL;
     }
 
+    const ModeID mode = findModeID(mode_name);
     return PyImagingNew(ImagingConvertMatrix(self->image, mode, m));
 }
 
 static PyObject *
-_convert_transparent(ImagingObject *self, PyObject *args) {
-    char *mode;
-    int r, g, b;
-    if (PyArg_ParseTuple(args, "s(iii)", &mode, &r, &g, &b)) {
-        return PyImagingNew(ImagingConvertTransparent(self->image, mode, r, g, b));
-    }
-    PyErr_Clear();
-    if (PyArg_ParseTuple(args, "si", &mode, &r)) {
-        return PyImagingNew(ImagingConvertTransparent(self->image, mode, r, 0, 0));
-    }
-    return NULL;
+_convert_matrix(ImagingObject *self, PyObject *args) {
+    PyObject *result;
+    Py_BEGIN_CRITICAL_SECTION(self);
+    result = _convert_matrix_impl(self, args);
+    Py_END_CRITICAL_SECTION();
+    return result;
 }
 
 static PyObject *
-_copy(ImagingObject *self, PyObject *args) {
-    if (!PyArg_ParseTuple(args, "")) {
+_convert_transparent_impl(ImagingObject *self, PyObject *args) {
+    char *mode_name;
+    int r, g = 0, b = 0;
+    PyObject *transparency;
+    if (!PyArg_ParseTuple(args, "sO", &mode_name, &transparency)) {
         return NULL;
     }
 
-    return PyImagingNew(ImagingCopy(self->image));
+    if (PySequence_Check(transparency)) {
+        if (!PyArg_ParseTuple(args, "s(iii)", &mode_name, &r, &g, &b)) {
+            return NULL;
+        }
+    } else if (!PyArg_ParseTuple(args, "si", &mode_name, &r)) {
+        return NULL;
+    }
+
+    const ModeID mode = findModeID(mode_name);
+    return PyImagingNew(ImagingConvertTransparent(self->image, mode, r, g, b));
 }
 
 static PyObject *
-_crop(ImagingObject *self, PyObject *args) {
+_convert_transparent(ImagingObject *self, PyObject *args) {
+    PyObject *result;
+    Py_BEGIN_CRITICAL_SECTION(self);
+    result = _convert_transparent_impl(self, args);
+    Py_END_CRITICAL_SECTION();
+    return result;
+}
+
+static PyObject *
+_copy_impl(ImagingObject *self, PyObject *args) {
+    return PyImagingNew(ImagingCopy(self->image));
+}
+static PyObject *
+_copy(ImagingObject *self, PyObject *args) {
+    PyObject *result;
+    Py_BEGIN_CRITICAL_SECTION(self);
+    result = _copy_impl(self, args);
+    Py_END_CRITICAL_SECTION();
+    return result;
+}
+
+static PyObject *
+_crop_impl(ImagingObject *self, PyObject *args) {
     int x0, y0, x1, y1;
     if (!PyArg_ParseTuple(args, "(iiii)", &x0, &y0, &x1, &y1)) {
         return NULL;
@@ -1025,39 +1197,57 @@ _crop(ImagingObject *self, PyObject *args) {
 
     return PyImagingNew(ImagingCrop(self->image, x0, y0, x1, y1));
 }
-
 static PyObject *
-_expand_image(ImagingObject *self, PyObject *args) {
-    int x, y;
-    if (!PyArg_ParseTuple(args, "ii", &x, &y)) {
-        return NULL;
-    }
-
-    return PyImagingNew(ImagingExpand(self->image, x, y));
+_crop(ImagingObject *self, PyObject *args) {
+    PyObject *result;
+    Py_BEGIN_CRITICAL_SECTION(self);
+    result = _crop_impl(self, args);
+    Py_END_CRITICAL_SECTION();
+    return result;
 }
 
 static PyObject *
-_filter(ImagingObject *self, PyObject *args) {
+_expand_image_impl(ImagingObject *self, PyObject *args) {
+    int m;
+    if (!PyArg_ParseTuple(args, "i", &m)) {
+        return NULL;
+    }
+
+    if (m == 0) {
+        return PyImagingNew(ImagingCopy(self->image));
+    }
+    return PyImagingNew(ImagingExpand(self->image, m));
+}
+static PyObject *
+_expand_image(ImagingObject *self, PyObject *args) {
+    PyObject *result;
+    Py_BEGIN_CRITICAL_SECTION(self);
+    result = _expand_image_impl(self, args);
+    Py_END_CRITICAL_SECTION();
+    return result;
+}
+
+static PyObject *
+_filter_impl(ImagingObject *self, PyObject *args) {
+    static const char *wrong_length = "bad kernel size";
+
     PyObject *imOut;
-    Py_ssize_t kernelsize;
     FLOAT32 *kerneldata;
 
     int xsize, ysize, i;
     float divisor, offset;
     PyObject *kernel = NULL;
     if (!PyArg_ParseTuple(
-            args, "(ii)ffO", &xsize, &ysize, &divisor, &offset, &kernel)) {
+            args, "(ii)ffO", &xsize, &ysize, &divisor, &offset, &kernel
+        )) {
         return NULL;
     }
 
     /* get user-defined kernel */
-    kerneldata = getlist(kernel, &kernelsize, NULL, TYPE_FLOAT32);
+    Py_ssize_t kernelsize = (Py_ssize_t)xsize * (Py_ssize_t)ysize;
+    kerneldata = getlist(kernel, kernelsize, wrong_length, TYPE_FLOAT32);
     if (!kerneldata) {
         return NULL;
-    }
-    if (kernelsize != (Py_ssize_t)xsize * (Py_ssize_t)ysize) {
-        free(kerneldata);
-        return ImagingError_ValueError("bad kernel size");
     }
 
     for (i = 0; i < kernelsize; ++i) {
@@ -1070,10 +1260,17 @@ _filter(ImagingObject *self, PyObject *args) {
 
     return imOut;
 }
-
-#ifdef WITH_UNSHARPMASK
 static PyObject *
-_gaussian_blur(ImagingObject *self, PyObject *args) {
+_filter(ImagingObject *self, PyObject *args) {
+    PyObject *result;
+    Py_BEGIN_CRITICAL_SECTION(self);
+    result = _filter_impl(self, args);
+    Py_END_CRITICAL_SECTION();
+    return result;
+}
+
+static PyObject *
+_gaussian_blur_impl(ImagingObject *self, PyObject *args) {
     Imaging imIn;
     Imaging imOut;
 
@@ -1096,25 +1293,38 @@ _gaussian_blur(ImagingObject *self, PyObject *args) {
 
     return PyImagingNew(imOut);
 }
-#endif
+static PyObject *
+_gaussian_blur(ImagingObject *self, PyObject *args) {
+    PyObject *result;
+    Py_BEGIN_CRITICAL_SECTION(self);
+    result = _gaussian_blur_impl(self, args);
+    Py_END_CRITICAL_SECTION();
+    return result;
+}
 
 static PyObject *
-_getpalette(ImagingObject *self, PyObject *args) {
+_getpalette_impl(ImagingObject *self, PyObject *args) {
     PyObject *palette;
     int palettesize;
     int bits;
     ImagingShuffler pack;
 
-    char *mode = "RGB";
-    char *rawmode = "RGB";
-    if (!PyArg_ParseTuple(args, "|ss", &mode, &rawmode)) {
+    char *mode_name = "RGB";
+    char *rawmode_name = NULL;
+    if (!PyArg_ParseTuple(args, "|ss", &mode_name, &rawmode_name)) {
         return NULL;
+    }
+    if (rawmode_name == NULL) {
+        rawmode_name = mode_name;
     }
 
     if (!self->image->palette) {
         PyErr_SetString(PyExc_ValueError, no_palette);
         return NULL;
     }
+
+    const ModeID mode = findModeID(mode_name);
+    const RawModeID rawmode = findRawModeID(rawmode_name);
 
     pack = ImagingFindPacker(mode, rawmode, &bits);
     if (!pack) {
@@ -1129,19 +1339,37 @@ _getpalette(ImagingObject *self, PyObject *args) {
     }
 
     pack(
-        (UINT8 *)PyBytes_AsString(palette), self->image->palette->palette, palettesize);
+        (UINT8 *)PyBytes_AsString(palette), self->image->palette->palette, palettesize
+    );
 
     return palette;
 }
+static PyObject *
+_getpalette(ImagingObject *self, PyObject *args) {
+    PyObject *result;
+    Py_BEGIN_CRITICAL_SECTION(self);
+    result = _getpalette_impl(self, args);
+    Py_END_CRITICAL_SECTION();
+    return result;
+}
 
 static PyObject *
-_getpalettemode(ImagingObject *self) {
+_getpalettemode_impl(ImagingObject *self, PyObject *args) {
     if (!self->image->palette) {
         PyErr_SetString(PyExc_ValueError, no_palette);
         return NULL;
     }
 
-    return PyUnicode_FromString(self->image->palette->mode);
+    return PyUnicode_FromString(getModeData(self->image->palette->mode)->name);
+}
+
+static PyObject *
+_getpalettemode(ImagingObject *self, PyObject *args) {
+    PyObject *result;
+    Py_BEGIN_CRITICAL_SECTION(self);
+    result = _getpalettemode_impl(self, args);
+    Py_END_CRITICAL_SECTION();
+    return result;
 }
 
 static inline int
@@ -1161,7 +1389,9 @@ _getxy(PyObject *xy, int *x, int *y) {
         PyObject *int_value = PyObject_CallMethod(value, "__int__", NULL);
         if (int_value != NULL && PyLong_Check(int_value)) {
             *x = PyLong_AS_LONG(int_value);
+            Py_DECREF(int_value);
         } else {
+            Py_XDECREF(int_value);
             goto badval;
         }
     }
@@ -1175,7 +1405,9 @@ _getxy(PyObject *xy, int *x, int *y) {
         PyObject *int_value = PyObject_CallMethod(value, "__int__", NULL);
         if (int_value != NULL && PyLong_Check(int_value)) {
             *y = PyLong_AS_LONG(int_value);
+            Py_DECREF(int_value);
         } else {
+            Py_XDECREF(int_value);
             goto badval;
         }
     }
@@ -1192,7 +1424,7 @@ badval:
 }
 
 static PyObject *
-_getpixel(ImagingObject *self, PyObject *args) {
+_getpixel_impl(ImagingObject *self, PyObject *args) {
     PyObject *xy;
     int x, y;
 
@@ -1208,8 +1440,7 @@ _getpixel(ImagingObject *self, PyObject *args) {
     }
 
     if (self->access == NULL) {
-        Py_INCREF(Py_None);
-        return Py_None;
+        Py_RETURN_NONE;
     }
 
     return getpixel(self->image, self->access, x, y);
@@ -1220,10 +1451,19 @@ union hist_extrema {
     INT32 i[2];
     FLOAT32 f[2];
 };
+static PyObject *
+_getpixel(ImagingObject *self, PyObject *args) {
+    PyObject *result;
+    Py_BEGIN_CRITICAL_SECTION(self);
+    result = _getpixel_impl(self, args);
+    Py_END_CRITICAL_SECTION();
+    return result;
+}
 
 static union hist_extrema *
 parse_histogram_extremap(
-    ImagingObject *self, PyObject *extremap, union hist_extrema *ep) {
+    ImagingObject *self, PyObject *extremap, union hist_extrema *ep
+) {
     int i0, i1;
     double f0, f1;
 
@@ -1260,7 +1500,7 @@ parse_histogram_extremap(
 }
 
 static PyObject *
-_histogram(ImagingObject *self, PyObject *args) {
+_histogram_impl(ImagingObject *self, PyObject *args) {
     ImagingHistogram h;
     PyObject *list;
     int i;
@@ -1303,9 +1543,17 @@ _histogram(ImagingObject *self, PyObject *args) {
 
     return list;
 }
+static PyObject *
+_histogram(ImagingObject *self, PyObject *args) {
+    PyObject *result;
+    Py_BEGIN_CRITICAL_SECTION(self);
+    result = _histogram_impl(self, args);
+    Py_END_CRITICAL_SECTION();
+    return result;
+}
 
 static PyObject *
-_entropy(ImagingObject *self, PyObject *args) {
+_entropy_impl(ImagingObject *self, PyObject *args) {
     ImagingHistogram h;
     int idx, length;
     long sum;
@@ -1351,10 +1599,17 @@ _entropy(ImagingObject *self, PyObject *args) {
 
     return PyFloat_FromDouble(-entropy);
 }
-
-#ifdef WITH_MODEFILTER
 static PyObject *
-_modefilter(ImagingObject *self, PyObject *args) {
+_entropy(ImagingObject *self, PyObject *args) {
+    PyObject *result;
+    Py_BEGIN_CRITICAL_SECTION(self);
+    result = _entropy_impl(self, args);
+    Py_END_CRITICAL_SECTION();
+    return result;
+}
+
+static PyObject *
+_modefilter_impl(ImagingObject *self, PyObject *args) {
     int size;
     if (!PyArg_ParseTuple(args, "i", &size)) {
         return NULL;
@@ -1362,10 +1617,17 @@ _modefilter(ImagingObject *self, PyObject *args) {
 
     return PyImagingNew(ImagingModeFilter(self->image, size));
 }
-#endif
+static PyObject *
+_modefilter(ImagingObject *self, PyObject *args) {
+    PyObject *result;
+    Py_BEGIN_CRITICAL_SECTION(self);
+    result = _modefilter_impl(self, args);
+    Py_END_CRITICAL_SECTION();
+    return result;
+}
 
 static PyObject *
-_offset(ImagingObject *self, PyObject *args) {
+_offset_impl(ImagingObject *self, PyObject *args) {
     int xoffset, yoffset;
     if (!PyArg_ParseTuple(args, "ii", &xoffset, &yoffset)) {
         return NULL;
@@ -1373,9 +1635,18 @@ _offset(ImagingObject *self, PyObject *args) {
 
     return PyImagingNew(ImagingOffset(self->image, xoffset, yoffset));
 }
-
 static PyObject *
-_paste(ImagingObject *self, PyObject *args) {
+_offset(ImagingObject *self, PyObject *args) {
+    PyObject *result;
+    Py_BEGIN_CRITICAL_SECTION(self);
+    result = _offset_impl(self, args);
+    Py_END_CRITICAL_SECTION();
+    return result;
+}
+
+// UNDONE -- need 3 segment lock for self, source, and maskp.
+static PyObject *
+_paste_impl(ImagingObject *self, PyObject *args) {
     int status;
     char ink[4];
 
@@ -1383,7 +1654,8 @@ _paste(ImagingObject *self, PyObject *args) {
     int x0, y0, x1, y1;
     ImagingObject *maskp = NULL;
     if (!PyArg_ParseTuple(
-            args, "O(iiii)|O!", &source, &x0, &y0, &x1, &y1, &Imaging_Type, &maskp)) {
+            args, "O(iiii)|O!", &source, &x0, &y0, &x1, &y1, &Imaging_Type, &maskp
+        )) {
         return NULL;
     }
 
@@ -1395,63 +1667,72 @@ _paste(ImagingObject *self, PyObject *args) {
             x0,
             y0,
             x1,
-            y1);
+            y1
+        );
 
     } else {
         if (!getink(source, self->image, ink)) {
             return NULL;
         }
         status = ImagingFill2(
-            self->image, ink, (maskp) ? maskp->image : NULL, x0, y0, x1, y1);
+            self->image, ink, (maskp) ? maskp->image : NULL, x0, y0, x1, y1
+        );
     }
 
     if (status < 0) {
         return NULL;
     }
 
-    Py_INCREF(Py_None);
-    return Py_None;
+    Py_RETURN_NONE;
+}
+static PyObject *
+_paste(ImagingObject *self, PyObject *args) {
+    PyObject *result;
+    Py_BEGIN_CRITICAL_SECTION(self);
+    result = _paste_impl(self, args);
+    Py_END_CRITICAL_SECTION();
+    return result;
 }
 
 static PyObject *
-_point(ImagingObject *self, PyObject *args) {
-    static const char *wrong_number = "wrong number of lut entries";
+_point_impl(ImagingObject *self, PyObject *args) {
+    static const char *wrong_length = "wrong number of lut entries";
 
     Py_ssize_t n;
     int i, bands;
     Imaging im;
 
     PyObject *list;
-    char *mode;
-    if (!PyArg_ParseTuple(args, "Oz", &list, &mode)) {
+    char *mode_name;
+    if (!PyArg_ParseTuple(args, "Oz", &list, &mode_name)) {
         return NULL;
     }
 
-    if (mode && !strcmp(mode, "F")) {
+    const ModeID mode = findModeID(mode_name);
+
+    if (mode == IMAGING_MODE_F) {
         FLOAT32 *data;
 
         /* map from 8-bit data to floating point */
         n = 256;
-        data = getlist(list, &n, wrong_number, TYPE_FLOAT32);
+        data = getlist(list, n, wrong_length, TYPE_FLOAT32);
         if (!data) {
             return NULL;
         }
         im = ImagingPoint(self->image, mode, (void *)data);
         free(data);
-
-    } else if (!strcmp(self->image->mode, "I") && mode && !strcmp(mode, "L")) {
+    } else if (self->image->mode == IMAGING_MODE_I && mode == IMAGING_MODE_L) {
         UINT8 *data;
 
         /* map from 16-bit subset of 32-bit data to 8-bit */
         /* FIXME: support arbitrary number of entries (requires API change) */
         n = 65536;
-        data = getlist(list, &n, wrong_number, TYPE_UINT8);
+        data = getlist(list, n, wrong_length, TYPE_UINT8);
         if (!data) {
             return NULL;
         }
         im = ImagingPoint(self->image, mode, (void *)data);
         free(data);
-
     } else {
         INT32 *data;
         UINT8 lut[1024];
@@ -1467,12 +1748,12 @@ _point(ImagingObject *self, PyObject *args) {
 
         /* map to integer data */
         n = 256 * bands;
-        data = getlist(list, &n, wrong_number, TYPE_INT32);
+        data = getlist(list, n, wrong_length, TYPE_INT32);
         if (!data) {
             return NULL;
         }
 
-        if (mode && !strcmp(mode, "I")) {
+        if (mode == IMAGING_MODE_I) {
             im = ImagingPoint(self->image, mode, (void *)data);
         } else if (mode && bands > 1) {
             for (i = 0; i < 256; i++) {
@@ -1496,9 +1777,17 @@ _point(ImagingObject *self, PyObject *args) {
 
     return PyImagingNew(im);
 }
+static PyObject *
+_point(ImagingObject *self, PyObject *args) {
+    PyObject *result;
+    Py_BEGIN_CRITICAL_SECTION(self);
+    result = _point_impl(self, args);
+    Py_END_CRITICAL_SECTION();
+    return result;
+}
 
 static PyObject *
-_point_transform(ImagingObject *self, PyObject *args) {
+_point_transform_impl(ImagingObject *self, PyObject *args) {
     double scale = 1.0;
     double offset = 0.0;
     if (!PyArg_ParseTuple(args, "|dd", &scale, &offset)) {
@@ -1507,9 +1796,18 @@ _point_transform(ImagingObject *self, PyObject *args) {
 
     return PyImagingNew(ImagingPointTransform(self->image, scale, offset));
 }
-
 static PyObject *
-_putdata(ImagingObject *self, PyObject *args) {
+_point_transform(ImagingObject *self, PyObject *args) {
+    PyObject *result;
+    Py_BEGIN_CRITICAL_SECTION(self);
+    result = _point_transform_impl(self, args);
+    Py_END_CRITICAL_SECTION();
+    return result;
+}
+
+// UNDONE -- do we need to have a critical section on data?
+static PyObject *
+_putdata_impl(ImagingObject *self, PyObject *args) {
     Imaging image;
     // i & n are # pixels, require py_ssize_t. x can be as large as n. y, just because.
     Py_ssize_t n, i, x, y;
@@ -1531,20 +1829,42 @@ _putdata(ImagingObject *self, PyObject *args) {
 
     image = self->image;
 
-    n = PyObject_Length(data);
+    if (image->image8 && PyBytes_Check(data)) {
+        n = PyBytes_GET_SIZE(data);
+    } else {
+        Py_ssize_t reported = PySequence_Size(data);
+        if (reported < 0) {
+            return NULL;
+        } else if (reported > (Py_ssize_t)image->xsize * (Py_ssize_t)image->ysize) {
+            PyErr_SetString(PyExc_TypeError, "too many data entries");
+            return NULL;
+        }
+
+        seq = PySequence_Fast(data, must_be_sequence);
+        if (!seq) {
+            return NULL;
+        }
+        n = PySequence_Fast_GET_SIZE(seq);
+    }
     if (n > (Py_ssize_t)image->xsize * (Py_ssize_t)image->ysize) {
+        Py_XDECREF(seq);
         PyErr_SetString(PyExc_TypeError, "too many data entries");
         return NULL;
     }
 
-#define set_value_to_item(seq, i) \
-op = PySequence_Fast_GET_ITEM(seq, i); \
-if (PySequence_Check(op)) { \
-    PyErr_SetString(PyExc_TypeError, "sequence must be flattened"); \
-    return NULL; \
-} else { \
-    value = PyFloat_AsDouble(op); \
-}
+#define set_value_to_item(seq, i)                                       \
+    op = PySequence_Fast_GET_ITEM(seq, i);                              \
+    if (PySequence_Check(op)) {                                         \
+        Py_DECREF(seq);                                                 \
+        PyErr_SetString(PyExc_TypeError, "sequence must be flattened"); \
+        return NULL;                                                    \
+    } else {                                                            \
+        value = PyFloat_AsDouble(op);                                   \
+        if (value == -1.0 && PyErr_Occurred()) {                        \
+            Py_DECREF(seq);                                             \
+            return NULL;                                                \
+        }                                                               \
+    }
     if (image->image8) {
         if (PyBytes_Check(data)) {
             unsigned char *p;
@@ -1568,74 +1888,49 @@ if (PySequence_Check(op)) { \
                 }
             }
         } else {
-            seq = PySequence_Fast(data, must_be_sequence);
-            if (!seq) {
-                PyErr_SetString(PyExc_TypeError, must_be_sequence);
-                return NULL;
-            }
             double value;
-            if (image->bands == 1) {
-                int bigendian = 0;
-                if (image->type == IMAGING_TYPE_SPECIAL) {
-                    // I;16*
-                    bigendian = strcmp(image->mode, "I;16B") == 0;
-                }
-                for (i = x = y = 0; i < n; i++) {
-                    set_value_to_item(seq, i);
-                    if (scale != 1.0 || offset != 0.0) {
-                        value = value * scale + offset;
-                    }
-                    if (image->type == IMAGING_TYPE_SPECIAL) {
-                        image->image8[y][x * 2 + (bigendian ? 1 : 0)] = CLIP8((int)value % 256);
-                        image->image8[y][x * 2 + (bigendian ? 0 : 1)] = CLIP8((int)value >> 8);
-                    } else {
-                        image->image8[y][x] = (UINT8)CLIP8(value);
-                    }
-                    if (++x >= (int)image->xsize) {
-                        x = 0, y++;
-                    }
-                }
-            } else {
-                // BGR;*
-                int b;
-                for (i = x = y = 0; i < n; i++) {
-                    char ink[4];
-
-                    op = PySequence_Fast_GET_ITEM(seq, i);
-                    if (!op || !getink(op, image, ink)) {
-                        Py_DECREF(seq);
-                        return NULL;
-                    }
-                    /* FIXME: what about scale and offset? */
-                    for (b = 0; b < image->pixelsize; b++) {
-                        image->image8[y][x * image->pixelsize + b] = ink[b];
-                    }
-                    if (++x >= (int)image->xsize) {
-                        x = 0, y++;
-                    }
+            int bigendian = 0;
+            if (image->type == IMAGING_TYPE_I16) {
+                // I;16*
+                if (
+                    image->mode == IMAGING_MODE_I_16B
+#ifdef WORDS_BIGENDIAN
+                    || image->mode == IMAGING_MODE_I_16N
+#endif
+                ) {
+                    bigendian = 1;
                 }
             }
-            PyErr_Clear(); /* Avoid weird exceptions */
+            for (i = x = y = 0; i < n; i++) {
+                set_value_to_item(seq, i);
+                if (scale != 1.0 || offset != 0.0) {
+                    value = value * scale + offset;
+                }
+                if (image->type == IMAGING_TYPE_I16) {
+                    image->image8[y][x * 2 + (bigendian ? 1 : 0)] =
+                        CLIP8((int)value % 256);
+                    image->image8[y][x * 2 + (bigendian ? 0 : 1)] =
+                        CLIP8((int)value >> 8);
+                } else {
+                    image->image8[y][x] = (UINT8)CLIP8(value);
+                }
+                if (++x >= (int)image->xsize) {
+                    x = 0, y++;
+                }
+            }
         }
     } else {
         /* 32-bit images */
-        seq = PySequence_Fast(data, must_be_sequence);
-        if (!seq) {
-            PyErr_SetString(PyExc_TypeError, must_be_sequence);
-            return NULL;
-        }
         switch (image->type) {
             case IMAGING_TYPE_INT32:
                 for (i = x = y = 0; i < n; i++) {
                     double value;
                     set_value_to_item(seq, i);
-                    IMAGING_PIXEL_INT32(image, x, y) =
-                        (INT32)(value * scale + offset);
+                    IMAGING_PIXEL_INT32(image, x, y) = (INT32)(value * scale + offset);
                     if (++x >= (int)image->xsize) {
                         x = 0, y++;
                     }
                 }
-                PyErr_Clear(); /* Avoid weird exceptions */
                 break;
             case IMAGING_TYPE_FLOAT32:
                 for (i = x = y = 0; i < n; i++) {
@@ -1647,7 +1942,6 @@ if (PySequence_Check(op)) { \
                         x = 0, y++;
                     }
                 }
-                PyErr_Clear(); /* Avoid weird exceptions */
                 break;
             default:
                 for (i = x = y = 0; i < n; i++) {
@@ -1669,21 +1963,26 @@ if (PySequence_Check(op)) { \
                         x = 0, y++;
                     }
                 }
-                PyErr_Clear(); /* Avoid weird exceptions */
                 break;
         }
     }
 
     Py_XDECREF(seq);
 
-    Py_INCREF(Py_None);
-    return Py_None;
+    Py_RETURN_NONE;
 }
 
-#ifdef WITH_QUANTIZE
+static PyObject *
+_putdata(ImagingObject *self, PyObject *args) {
+    PyObject *result;
+    Py_BEGIN_CRITICAL_SECTION(self);
+    result = _putdata_impl(self, args);
+    Py_END_CRITICAL_SECTION();
+    return result;
+}
 
 static PyObject *
-_quantize(ImagingObject *self, PyObject *args) {
+_quantize_impl(ImagingObject *self, PyObject *args) {
     int colours = 256;
     int method = 0;
     int kmeans = 0;
@@ -1693,32 +1992,60 @@ _quantize(ImagingObject *self, PyObject *args) {
 
     if (!self->image->xsize || !self->image->ysize) {
         /* no content; return an empty image */
-        return PyImagingNew(ImagingNew("P", self->image->xsize, self->image->ysize));
+        return PyImagingNew(
+            ImagingNew(IMAGING_MODE_P, self->image->xsize, self->image->ysize)
+        );
     }
 
     return PyImagingNew(ImagingQuantize(self->image, colours, method, kmeans));
 }
-#endif
+static PyObject *
+_quantize(ImagingObject *self, PyObject *args) {
+    PyObject *result;
+    Py_BEGIN_CRITICAL_SECTION(self);
+    result = _quantize_impl(self, args);
+    Py_END_CRITICAL_SECTION();
+    return result;
+}
 
 static PyObject *
-_putpalette(ImagingObject *self, PyObject *args) {
+_putpalette_impl(ImagingObject *self, PyObject *args) {
     ImagingShuffler unpack;
     int bits;
 
-    char *rawmode, *palette_mode;
+    char *palette_mode_name, *rawmode_name;
     UINT8 *palette;
     Py_ssize_t palettesize;
-    if (!PyArg_ParseTuple(args, "sy#", &rawmode, &palette, &palettesize)) {
+    if (!PyArg_ParseTuple(
+            args, "ssy#", &palette_mode_name, &rawmode_name, &palette, &palettesize
+        )) {
         return NULL;
     }
 
-    if (strcmp(self->image->mode, "L") && strcmp(self->image->mode, "LA") &&
-        strcmp(self->image->mode, "P") && strcmp(self->image->mode, "PA")) {
+    if (self->image->mode != IMAGING_MODE_L && self->image->mode != IMAGING_MODE_LA &&
+        self->image->mode != IMAGING_MODE_P && self->image->mode != IMAGING_MODE_PA) {
         PyErr_SetString(PyExc_ValueError, wrong_mode);
         return NULL;
     }
 
-    palette_mode = strncmp("RGBA", rawmode, 4) == 0 ? "RGBA" : "RGB";
+    const ModeID palette_mode = findModeID(palette_mode_name);
+    if (palette_mode == IMAGING_MODE_UNKNOWN) {
+        PyErr_SetString(PyExc_ValueError, wrong_mode);
+        return NULL;
+    }
+
+    const RawModeID rawmode = findRawModeID(rawmode_name);
+    if (rawmode == IMAGING_RAWMODE_UNKNOWN) {
+        PyErr_SetString(PyExc_ValueError, wrong_raw_mode);
+        return NULL;
+    }
+
+    // Planar palette rawmodes are not meaningful for palette data.
+    if (rawmode == IMAGING_RAWMODE_P_2L || rawmode == IMAGING_RAWMODE_P_4L) {
+        PyErr_SetString(PyExc_ValueError, wrong_raw_mode);
+        return NULL;
+    }
+
     unpack = ImagingFindUnpacker(palette_mode, rawmode, &bits);
     if (!unpack) {
         PyErr_SetString(PyExc_ValueError, wrong_raw_mode);
@@ -1730,21 +2057,39 @@ _putpalette(ImagingObject *self, PyObject *args) {
         return NULL;
     }
 
+    ImagingPalette new_palette = ImagingPaletteNew(palette_mode);
+    if (!new_palette) {
+        return NULL;
+    }
+
     ImagingPaletteDelete(self->image->palette);
 
-    strcpy(self->image->mode, strlen(self->image->mode) == 2 ? "PA" : "P");
+    self->image->palette = new_palette;
 
-    self->image->palette = ImagingPaletteNew(palette_mode);
+    if (self->image->mode == IMAGING_MODE_LA) {
+        self->image->mode = IMAGING_MODE_PA;
+    } else if (self->image->mode == IMAGING_MODE_L) {
+        self->image->mode = IMAGING_MODE_P;
+    } else {
+        // The image already has a palette mode so we don't need to change it.
+    }
 
     self->image->palette->size = palettesize * 8 / bits;
     unpack(self->image->palette->palette, palette, self->image->palette->size);
 
-    Py_INCREF(Py_None);
-    return Py_None;
+    Py_RETURN_NONE;
+}
+static PyObject *
+_putpalette(ImagingObject *self, PyObject *args) {
+    PyObject *result;
+    Py_BEGIN_CRITICAL_SECTION(self);
+    result = _putpalette_impl(self, args);
+    Py_END_CRITICAL_SECTION();
+    return result;
 }
 
 static PyObject *
-_putpalettealpha(ImagingObject *self, PyObject *args) {
+_putpalettealpha_impl(ImagingObject *self, PyObject *args) {
     int index;
     int alpha = 0;
     if (!PyArg_ParseTuple(args, "i|i", &index, &alpha)) {
@@ -1761,15 +2106,22 @@ _putpalettealpha(ImagingObject *self, PyObject *args) {
         return NULL;
     }
 
-    strcpy(self->image->palette->mode, "RGBA");
+    self->image->palette->mode = IMAGING_MODE_RGBA;
     self->image->palette->palette[index * 4 + 3] = (UINT8)alpha;
 
-    Py_INCREF(Py_None);
-    return Py_None;
+    Py_RETURN_NONE;
+}
+static PyObject *
+_putpalettealpha(ImagingObject *self, PyObject *args) {
+    PyObject *result;
+    Py_BEGIN_CRITICAL_SECTION(self);
+    result = _putpalettealpha_impl(self, args);
+    Py_END_CRITICAL_SECTION();
+    return result;
 }
 
 static PyObject *
-_putpalettealphas(ImagingObject *self, PyObject *args) {
+_putpalettealphas_impl(ImagingObject *self, PyObject *args) {
     int i;
     UINT8 *values;
     Py_ssize_t length;
@@ -1787,17 +2139,24 @@ _putpalettealphas(ImagingObject *self, PyObject *args) {
         return NULL;
     }
 
-    strcpy(self->image->palette->mode, "RGBA");
+    self->image->palette->mode = IMAGING_MODE_RGBA;
     for (i = 0; i < length; i++) {
         self->image->palette->palette[i * 4 + 3] = (UINT8)values[i];
     }
 
-    Py_INCREF(Py_None);
-    return Py_None;
+    Py_RETURN_NONE;
+}
+static PyObject *
+_putpalettealphas(ImagingObject *self, PyObject *args) {
+    PyObject *result;
+    Py_BEGIN_CRITICAL_SECTION(self);
+    result = _putpalettealphas_impl(self, args);
+    Py_END_CRITICAL_SECTION();
+    return result;
 }
 
 static PyObject *
-_putpixel(ImagingObject *self, PyObject *args) {
+_putpixel_impl(ImagingObject *self, PyObject *args) {
     Imaging im;
     char ink[4];
 
@@ -1829,13 +2188,19 @@ _putpixel(ImagingObject *self, PyObject *args) {
         self->access->put_pixel(im, x, y, ink);
     }
 
-    Py_INCREF(Py_None);
-    return Py_None;
+    Py_RETURN_NONE;
+}
+static PyObject *
+_putpixel(ImagingObject *self, PyObject *args) {
+    PyObject *result;
+    Py_BEGIN_CRITICAL_SECTION(self);
+    result = _putpixel_impl(self, args);
+    Py_END_CRITICAL_SECTION();
+    return result;
 }
 
-#ifdef WITH_RANKFILTER
 static PyObject *
-_rankfilter(ImagingObject *self, PyObject *args) {
+_rankfilter_impl(ImagingObject *self, PyObject *args) {
     int size, rank;
     if (!PyArg_ParseTuple(args, "ii", &size, &rank)) {
         return NULL;
@@ -1843,10 +2208,17 @@ _rankfilter(ImagingObject *self, PyObject *args) {
 
     return PyImagingNew(ImagingRankFilter(self->image, size, rank));
 }
-#endif
+static PyObject *
+_rankfilter(ImagingObject *self, PyObject *args) {
+    PyObject *result;
+    Py_BEGIN_CRITICAL_SECTION(self);
+    result = _rankfilter_impl(self, args);
+    Py_END_CRITICAL_SECTION();
+    return result;
+}
 
 static PyObject *
-_resize(ImagingObject *self, PyObject *args) {
+_resize_impl(ImagingObject *self, PyObject *args) {
     Imaging imIn;
     Imaging imOut;
 
@@ -1867,7 +2239,8 @@ _resize(ImagingObject *self, PyObject *args) {
             &box[0],
             &box[1],
             &box[2],
-            &box[3])) {
+            &box[3]
+        )) {
         return NULL;
     }
 
@@ -1901,18 +2274,33 @@ _resize(ImagingObject *self, PyObject *args) {
         a[5] = box[1];
 
         imOut = ImagingNewDirty(imIn->mode, xsize, ysize);
+        if (!imOut) {
+            return NULL;
+        }
 
-        imOut = ImagingTransform(
-            imOut, imIn, IMAGING_TRANSFORM_AFFINE, 0, 0, xsize, ysize, a, filter, 1);
+        if (ImagingTransform(
+                imOut, imIn, IMAGING_TRANSFORM_AFFINE, 0, 0, xsize, ysize, a, filter, 1
+            )) {
+            ImagingDelete(imOut);
+            return NULL;
+        }
     } else {
         imOut = ImagingResample(imIn, xsize, ysize, filter, box);
     }
 
     return PyImagingNew(imOut);
 }
+static PyObject *
+_resize(ImagingObject *self, PyObject *args) {
+    PyObject *result;
+    Py_BEGIN_CRITICAL_SECTION(self);
+    result = _resize_impl(self, args);
+    Py_END_CRITICAL_SECTION();
+    return result;
+}
 
 static PyObject *
-_reduce(ImagingObject *self, PyObject *args) {
+_reduce_impl(ImagingObject *self, PyObject *args) {
     Imaging imIn;
     Imaging imOut;
 
@@ -1924,14 +2312,8 @@ _reduce(ImagingObject *self, PyObject *args) {
     box[3] = imIn->ysize;
 
     if (!PyArg_ParseTuple(
-            args,
-            "(ii)|(iiii)",
-            &xscale,
-            &yscale,
-            &box[0],
-            &box[1],
-            &box[2],
-            &box[3])) {
+            args, "(ii)|(iiii)", &xscale, &yscale, &box[0], &box[1], &box[2], &box[3]
+        )) {
         return NULL;
     }
 
@@ -1963,55 +2345,46 @@ _reduce(ImagingObject *self, PyObject *args) {
     return PyImagingNew(imOut);
 }
 
-#define IS_RGB(mode) \
-    (!strcmp(mode, "RGB") || !strcmp(mode, "RGBA") || !strcmp(mode, "RGBX"))
+static PyObject *
+_reduce(ImagingObject *self, PyObject *args) {
+    PyObject *result;
+    Py_BEGIN_CRITICAL_SECTION(self);
+    result = _reduce_impl(self, args);
+    Py_END_CRITICAL_SECTION();
+    return result;
+}
 
 static PyObject *
-im_setmode(ImagingObject *self, PyObject *args) {
+im_setalpha_impl(ImagingObject *self, PyObject *args) {
     /* attempt to modify the mode of an image in place */
-
-    Imaging im;
-
-    char *mode;
-    Py_ssize_t modelen;
-    if (!PyArg_ParseTuple(args, "s#:setmode", &mode, &modelen)) {
-        return NULL;
+    Imaging im = self->image;
+    if (im->mode != IMAGING_MODE_RGB && im->mode != IMAGING_MODE_RGBX) {
+        return ImagingError_ModeError();
     }
-
-    im = self->image;
-
-    /* move all logic in here to the libImaging primitive */
-
-    if (!strcmp(im->mode, mode)) {
-        ; /* same mode; always succeeds */
-    } else if (IS_RGB(im->mode) && IS_RGB(mode)) {
-        /* color to color */
-        strcpy(im->mode, mode);
-        im->bands = modelen;
-        if (!strcmp(mode, "RGBA")) {
-            (void)ImagingFillBand(im, 3, 255);
-        }
-    } else {
-        /* trying doing an in-place conversion */
-        if (!ImagingConvertInPlace(im, mode)) {
-            return NULL;
-        }
-    }
+    im->mode = IMAGING_MODE_RGBA;
+    im->bands = 4;
+    (void)ImagingFillBand(im, 3, 255);
 
     if (self->access) {
         ImagingAccessDelete(im, self->access);
     }
     self->access = ImagingAccessNew(im);
 
-    Py_INCREF(Py_None);
-    return Py_None;
+    Py_RETURN_NONE;
+}
+static PyObject *
+im_setalpha(ImagingObject *self, PyObject *args) {
+    PyObject *result;
+    Py_BEGIN_CRITICAL_SECTION(self);
+    result = im_setalpha_impl(self, args);
+    Py_END_CRITICAL_SECTION();
+    return result;
 }
 
 static PyObject *
-_transform2(ImagingObject *self, PyObject *args) {
-    static const char *wrong_number = "wrong number of matrix entries";
+_transform(ImagingObject *self, PyObject *args) {
+    static const char *wrong_length = "wrong number of matrix entries";
 
-    Imaging imOut;
     Py_ssize_t n;
     double *a;
 
@@ -2033,7 +2406,8 @@ _transform2(ImagingObject *self, PyObject *args) {
             &method,
             &data,
             &filter,
-            &fill)) {
+            &fill
+        )) {
         return NULL;
     }
 
@@ -2051,26 +2425,29 @@ _transform2(ImagingObject *self, PyObject *args) {
             n = -1; /* force error */
     }
 
-    a = getlist(data, &n, wrong_number, TYPE_DOUBLE);
+    a = getlist(data, n, wrong_length, TYPE_DOUBLE);
     if (!a) {
         return NULL;
     }
 
-    imOut = ImagingTransform(
-        self->image, imagep->image, method, x0, y0, x1, y1, a, filter, fill);
+    int error;
+    Py_BEGIN_CRITICAL_SECTION2(self, imagep);
+    error = ImagingTransform(
+        self->image, imagep->image, method, x0, y0, x1, y1, a, filter, fill
+    );
+    Py_END_CRITICAL_SECTION2();
 
     free(a);
 
-    if (!imOut) {
+    if (error) {
         return NULL;
     }
 
-    Py_INCREF(Py_None);
-    return Py_None;
+    Py_RETURN_NONE;
 }
 
 static PyObject *
-_transpose(ImagingObject *self, PyObject *args) {
+_transpose_impl(ImagingObject *self, PyObject *args) {
     Imaging imIn;
     Imaging imOut;
 
@@ -2126,10 +2503,17 @@ _transpose(ImagingObject *self, PyObject *args) {
 
     return PyImagingNew(imOut);
 }
-
-#ifdef WITH_UNSHARPMASK
 static PyObject *
-_unsharp_mask(ImagingObject *self, PyObject *args) {
+_transpose(ImagingObject *self, PyObject *args) {
+    PyObject *result;
+    Py_BEGIN_CRITICAL_SECTION(self);
+    result = _transpose_impl(self, args);
+    Py_END_CRITICAL_SECTION();
+    return result;
+}
+
+static PyObject *
+_unsharp_mask_impl(ImagingObject *self, PyObject *args) {
     Imaging imIn;
     Imaging imOut;
 
@@ -2146,15 +2530,23 @@ _unsharp_mask(ImagingObject *self, PyObject *args) {
     }
 
     if (!ImagingUnsharpMask(imOut, imIn, radius, percent, threshold)) {
+        ImagingDelete(imOut);
         return NULL;
     }
 
     return PyImagingNew(imOut);
 }
-#endif
+static PyObject *
+_unsharp_mask(ImagingObject *self, PyObject *args) {
+    PyObject *result;
+    Py_BEGIN_CRITICAL_SECTION(self);
+    result = _unsharp_mask_impl(self, args);
+    Py_END_CRITICAL_SECTION();
+    return result;
+}
 
 static PyObject *
-_box_blur(ImagingObject *self, PyObject *args) {
+_box_blur_impl(ImagingObject *self, PyObject *args) {
     Imaging imIn;
     Imaging imOut;
 
@@ -2178,15 +2570,32 @@ _box_blur(ImagingObject *self, PyObject *args) {
     return PyImagingNew(imOut);
 }
 
+static PyObject *
+_box_blur(ImagingObject *self, PyObject *args) {
+    PyObject *result;
+    Py_BEGIN_CRITICAL_SECTION(self);
+    result = _box_blur_impl(self, args);
+    Py_END_CRITICAL_SECTION();
+    return result;
+}
+
 /* -------------------------------------------------------------------- */
 
 static PyObject *
-_isblock(ImagingObject *self) {
+_isblock_impl(ImagingObject *self) {
     return PyBool_FromLong(self->image->block != NULL);
+}
+static PyObject *
+_isblock(ImagingObject *self, PyObject *args) {
+    PyObject *result;
+    Py_BEGIN_CRITICAL_SECTION(self);
+    result = _isblock_impl(self);
+    Py_END_CRITICAL_SECTION();
+    return result;
 }
 
 static PyObject *
-_getbbox(ImagingObject *self, PyObject *args) {
+_getbbox_impl(ImagingObject *self, PyObject *args) {
     int bbox[4];
 
     int alpha_only = 1;
@@ -2195,15 +2604,22 @@ _getbbox(ImagingObject *self, PyObject *args) {
     }
 
     if (!ImagingGetBBox(self->image, bbox, alpha_only)) {
-        Py_INCREF(Py_None);
-        return Py_None;
+        Py_RETURN_NONE;
     }
 
     return Py_BuildValue("iiii", bbox[0], bbox[1], bbox[2], bbox[3]);
 }
+static PyObject *
+_getbbox(ImagingObject *self, PyObject *args) {
+    PyObject *result;
+    Py_BEGIN_CRITICAL_SECTION(self);
+    result = _getbbox_impl(self, args);
+    Py_END_CRITICAL_SECTION();
+    return result;
+}
 
 static PyObject *
-_getcolors(ImagingObject *self, PyObject *args) {
+_getcolors_impl(ImagingObject *self, PyObject *args) {
     ImagingColorItem *items;
     int i, colors;
     PyObject *out;
@@ -2230,7 +2646,13 @@ _getcolors(ImagingObject *self, PyObject *args) {
         for (i = 0; i < colors; i++) {
             ImagingColorItem *v = &items[i];
             PyObject *item = Py_BuildValue(
-                "iN", v->count, getpixel(self->image, self->access, v->x, v->y));
+                "iN", v->count, getpixel(self->image, self->access, v->x, v->y)
+            );
+            if (item == NULL) {
+                Py_DECREF(out);
+                free(items);
+                return NULL;
+            }
             PyList_SetItem(out, i, item);
         }
     }
@@ -2239,9 +2661,17 @@ _getcolors(ImagingObject *self, PyObject *args) {
 
     return out;
 }
+static PyObject *
+_getcolors(ImagingObject *self, PyObject *args) {
+    PyObject *result;
+    Py_BEGIN_CRITICAL_SECTION(self);
+    result = _getcolors_impl(self, args);
+    Py_END_CRITICAL_SECTION();
+    return result;
+}
 
 static PyObject *
-_getextrema(ImagingObject *self) {
+_getextrema_impl(ImagingObject *self, PyObject *args) {
     union {
         UINT8 u[2];
         INT32 i[2];
@@ -2263,19 +2693,26 @@ _getextrema(ImagingObject *self) {
                 return Py_BuildValue("ii", extrema.i[0], extrema.i[1]);
             case IMAGING_TYPE_FLOAT32:
                 return Py_BuildValue("dd", extrema.f[0], extrema.f[1]);
-            case IMAGING_TYPE_SPECIAL:
-                if (strcmp(self->image->mode, "I;16") == 0) {
+            case IMAGING_TYPE_I16:
+                if (self->image->mode == IMAGING_MODE_I_16) {
                     return Py_BuildValue("HH", extrema.s[0], extrema.s[1]);
                 }
         }
     }
 
-    Py_INCREF(Py_None);
-    return Py_None;
+    Py_RETURN_NONE;
+}
+static PyObject *
+_getextrema(ImagingObject *self, PyObject *args) {
+    PyObject *result;
+    Py_BEGIN_CRITICAL_SECTION(self);
+    result = _getextrema_impl(self, args);
+    Py_END_CRITICAL_SECTION();
+    return result;
 }
 
 static PyObject *
-_getprojection(ImagingObject *self) {
+_getprojection_impl(ImagingObject *self, PyObject *args) {
     unsigned char *xprofile;
     unsigned char *yprofile;
     PyObject *result;
@@ -2291,14 +2728,16 @@ _getprojection(ImagingObject *self) {
     }
 
     ImagingGetProjection(
-        self->image, (unsigned char *)xprofile, (unsigned char *)yprofile);
+        self->image, (unsigned char *)xprofile, (unsigned char *)yprofile
+    );
 
     result = Py_BuildValue(
         "y#y#",
         xprofile,
         (Py_ssize_t)self->image->xsize,
         yprofile,
-        (Py_ssize_t)self->image->ysize);
+        (Py_ssize_t)self->image->ysize
+    );
 
     free(xprofile);
     free(yprofile);
@@ -2307,9 +2746,17 @@ _getprojection(ImagingObject *self) {
 }
 
 /* -------------------------------------------------------------------- */
+static PyObject *
+_getprojection(ImagingObject *self, PyObject *args) {
+    PyObject *result;
+    Py_BEGIN_CRITICAL_SECTION(self);
+    result = _getprojection_impl(self, args);
+    Py_END_CRITICAL_SECTION();
+    return result;
+}
 
 static PyObject *
-_getband(ImagingObject *self, PyObject *args) {
+_getband_impl(ImagingObject *self, PyObject *args) {
     int band;
 
     if (!PyArg_ParseTuple(args, "i", &band)) {
@@ -2318,9 +2765,17 @@ _getband(ImagingObject *self, PyObject *args) {
 
     return PyImagingNew(ImagingGetBand(self->image, band));
 }
+static PyObject *
+_getband(ImagingObject *self, PyObject *args) {
+    PyObject *result;
+    Py_BEGIN_CRITICAL_SECTION(self);
+    result = _getband_impl(self, args);
+    Py_END_CRITICAL_SECTION();
+    return result;
+}
 
 static PyObject *
-_fillband(ImagingObject *self, PyObject *args) {
+_fillband_impl(ImagingObject *self, PyObject *args) {
     int band;
     int color;
 
@@ -2332,8 +2787,15 @@ _fillband(ImagingObject *self, PyObject *args) {
         return NULL;
     }
 
-    Py_INCREF(Py_None);
-    return Py_None;
+    Py_RETURN_NONE;
+}
+static PyObject *
+_fillband(ImagingObject *self, PyObject *args) {
+    PyObject *result;
+    Py_BEGIN_CRITICAL_SECTION(self);
+    result = _fillband_impl(self, args);
+    Py_END_CRITICAL_SECTION();
+    return result;
 }
 
 static PyObject *
@@ -2344,17 +2806,22 @@ _putband(ImagingObject *self, PyObject *args) {
         return NULL;
     }
 
-    if (!ImagingPutBand(self->image, imagep->image, band)) {
+    Imaging result;
+    Py_BEGIN_CRITICAL_SECTION2(self, imagep);
+    result = ImagingPutBand(self->image, imagep->image, band);
+    Py_END_CRITICAL_SECTION2();
+
+    if (!result) {
         return NULL;
     }
 
-    Py_INCREF(Py_None);
-    return Py_None;
+    Py_RETURN_NONE;
 }
 
+// UNDONE -- need 4 object lock here.
 static PyObject *
 _merge(PyObject *self, PyObject *args) {
-    char *mode;
+    char *mode_name;
     ImagingObject *band0 = NULL;
     ImagingObject *band1 = NULL;
     ImagingObject *band2 = NULL;
@@ -2364,7 +2831,7 @@ _merge(PyObject *self, PyObject *args) {
     if (!PyArg_ParseTuple(
             args,
             "sO!|O!O!O!",
-            &mode,
+            &mode_name,
             &Imaging_Type,
             &band0,
             &Imaging_Type,
@@ -2372,9 +2839,12 @@ _merge(PyObject *self, PyObject *args) {
             &Imaging_Type,
             &band2,
             &Imaging_Type,
-            &band3)) {
+            &band3
+        )) {
         return NULL;
     }
+
+    const ModeID mode = findModeID(mode_name);
 
     if (band0) {
         bands[0] = band0->image;
@@ -2389,43 +2859,69 @@ _merge(PyObject *self, PyObject *args) {
         bands[3] = band3->image;
     }
 
-    return PyImagingNew(ImagingMerge(mode, bands));
+    Imaging imOut = ImagingMerge(mode, bands);
+    if (!imOut) {
+        return NULL;
+    }
+    ImagingCopyPalette(imOut, bands[0]);
+    return PyImagingNew(imOut);
 }
 
 static PyObject *
-_split(ImagingObject *self) {
-    int fails = 0;
+_split_impl(ImagingObject *self, PyObject *args) {
     Py_ssize_t i;
     PyObject *list;
     PyObject *imaging_object;
     Imaging bands[4] = {NULL, NULL, NULL, NULL};
 
-    if (!ImagingSplit(self->image, bands)) {
+    if (ImagingSplit(self->image, bands)) {
         return NULL;
     }
 
     list = PyTuple_New(self->image->bands);
+    if (!list) {
+        for (int j = 0; j < self->image->bands; j++) {
+            ImagingDelete(bands[j]);
+        }
+        return NULL;
+    }
     for (i = 0; i < self->image->bands; i++) {
         imaging_object = PyImagingNew(bands[i]);
         if (!imaging_object) {
-            fails += 1;
+            for (int j = 0; j < self->image->bands; j++) {
+                ImagingDelete(bands[j]);
+            }
+            Py_DECREF(list);
+            list = NULL;
+            break;
         }
         PyTuple_SET_ITEM(list, i, imaging_object);
-    }
-    if (fails) {
-        Py_DECREF(list);
-        list = NULL;
     }
     return list;
 }
 
-/* -------------------------------------------------------------------- */
-
-#ifdef WITH_IMAGECHOPS
+/* Channel operations (ImageChops) ------------------------------------ */
+static PyObject *
+_split(ImagingObject *self, PyObject *args) {
+    PyObject *result;
+    Py_BEGIN_CRITICAL_SECTION(self);
+    result = _split_impl(self, args);
+    Py_END_CRITICAL_SECTION();
+    return result;
+}
 
 static PyObject *
-_chop_invert(ImagingObject *self) {
+_chop_invert_impl(ImagingObject *self, PyObject *args) {
     return PyImagingNew(ImagingNegative(self->image));
+}
+
+static PyObject *
+_chop_invert(ImagingObject *self, PyObject *args) {
+    PyObject *result;
+    Py_BEGIN_CRITICAL_SECTION(self);
+    result = _chop_invert_impl(self, args);
+    Py_END_CRITICAL_SECTION();
+    return result;
 }
 
 static PyObject *
@@ -2436,7 +2932,11 @@ _chop_lighter(ImagingObject *self, PyObject *args) {
         return NULL;
     }
 
-    return PyImagingNew(ImagingChopLighter(self->image, imagep->image));
+    PyObject *result;
+    Py_BEGIN_CRITICAL_SECTION2(self, imagep);
+    result = PyImagingNew(ImagingChopLighter(self->image, imagep->image));
+    Py_END_CRITICAL_SECTION2();
+    return result;
 }
 
 static PyObject *
@@ -2447,7 +2947,11 @@ _chop_darker(ImagingObject *self, PyObject *args) {
         return NULL;
     }
 
-    return PyImagingNew(ImagingChopDarker(self->image, imagep->image));
+    PyObject *result;
+    Py_BEGIN_CRITICAL_SECTION2(self, imagep);
+    result = PyImagingNew(ImagingChopDarker(self->image, imagep->image));
+    Py_END_CRITICAL_SECTION2();
+    return result;
 }
 
 static PyObject *
@@ -2458,7 +2962,11 @@ _chop_difference(ImagingObject *self, PyObject *args) {
         return NULL;
     }
 
-    return PyImagingNew(ImagingChopDifference(self->image, imagep->image));
+    PyObject *result;
+    Py_BEGIN_CRITICAL_SECTION2(self, imagep);
+    result = PyImagingNew(ImagingChopDifference(self->image, imagep->image));
+    Py_END_CRITICAL_SECTION2();
+    return result;
 }
 
 static PyObject *
@@ -2469,7 +2977,11 @@ _chop_multiply(ImagingObject *self, PyObject *args) {
         return NULL;
     }
 
-    return PyImagingNew(ImagingChopMultiply(self->image, imagep->image));
+    PyObject *result;
+    Py_BEGIN_CRITICAL_SECTION2(self, imagep);
+    result = PyImagingNew(ImagingChopMultiply(self->image, imagep->image));
+    Py_END_CRITICAL_SECTION2();
+    return result;
 }
 
 static PyObject *
@@ -2480,7 +2992,11 @@ _chop_screen(ImagingObject *self, PyObject *args) {
         return NULL;
     }
 
-    return PyImagingNew(ImagingChopScreen(self->image, imagep->image));
+    PyObject *result;
+    Py_BEGIN_CRITICAL_SECTION2(self, imagep);
+    result = PyImagingNew(ImagingChopScreen(self->image, imagep->image));
+    Py_END_CRITICAL_SECTION2();
+    return result;
 }
 
 static PyObject *
@@ -2496,7 +3012,11 @@ _chop_add(ImagingObject *self, PyObject *args) {
         return NULL;
     }
 
-    return PyImagingNew(ImagingChopAdd(self->image, imagep->image, scale, offset));
+    PyObject *result;
+    Py_BEGIN_CRITICAL_SECTION2(self, imagep);
+    result = PyImagingNew(ImagingChopAdd(self->image, imagep->image, scale, offset));
+    Py_END_CRITICAL_SECTION2();
+    return result;
 }
 
 static PyObject *
@@ -2512,7 +3032,12 @@ _chop_subtract(ImagingObject *self, PyObject *args) {
         return NULL;
     }
 
-    return PyImagingNew(ImagingChopSubtract(self->image, imagep->image, scale, offset));
+    PyObject *result;
+    Py_BEGIN_CRITICAL_SECTION2(self, imagep);
+    result =
+        PyImagingNew(ImagingChopSubtract(self->image, imagep->image, scale, offset));
+    Py_END_CRITICAL_SECTION2();
+    return result;
 }
 
 static PyObject *
@@ -2523,7 +3048,11 @@ _chop_and(ImagingObject *self, PyObject *args) {
         return NULL;
     }
 
-    return PyImagingNew(ImagingChopAnd(self->image, imagep->image));
+    PyObject *result;
+    Py_BEGIN_CRITICAL_SECTION2(self, imagep);
+    result = PyImagingNew(ImagingChopAnd(self->image, imagep->image));
+    Py_END_CRITICAL_SECTION2();
+    return result;
 }
 
 static PyObject *
@@ -2534,7 +3063,11 @@ _chop_or(ImagingObject *self, PyObject *args) {
         return NULL;
     }
 
-    return PyImagingNew(ImagingChopOr(self->image, imagep->image));
+    PyObject *result;
+    Py_BEGIN_CRITICAL_SECTION2(self, imagep);
+    result = PyImagingNew(ImagingChopOr(self->image, imagep->image));
+    Py_END_CRITICAL_SECTION2();
+    return result;
 }
 
 static PyObject *
@@ -2545,7 +3078,11 @@ _chop_xor(ImagingObject *self, PyObject *args) {
         return NULL;
     }
 
-    return PyImagingNew(ImagingChopXor(self->image, imagep->image));
+    PyObject *result;
+    Py_BEGIN_CRITICAL_SECTION2(self, imagep);
+    result = PyImagingNew(ImagingChopXor(self->image, imagep->image));
+    Py_END_CRITICAL_SECTION2();
+    return result;
 }
 
 static PyObject *
@@ -2556,7 +3093,11 @@ _chop_add_modulo(ImagingObject *self, PyObject *args) {
         return NULL;
     }
 
-    return PyImagingNew(ImagingChopAddModulo(self->image, imagep->image));
+    PyObject *result;
+    Py_BEGIN_CRITICAL_SECTION2(self, imagep);
+    result = PyImagingNew(ImagingChopAddModulo(self->image, imagep->image));
+    Py_END_CRITICAL_SECTION2();
+    return result;
 }
 
 static PyObject *
@@ -2567,7 +3108,11 @@ _chop_subtract_modulo(ImagingObject *self, PyObject *args) {
         return NULL;
     }
 
-    return PyImagingNew(ImagingChopSubtractModulo(self->image, imagep->image));
+    PyObject *result;
+    Py_BEGIN_CRITICAL_SECTION2(self, imagep);
+    result = PyImagingNew(ImagingChopSubtractModulo(self->image, imagep->image));
+    Py_END_CRITICAL_SECTION2();
+    return result;
 }
 
 static PyObject *
@@ -2578,7 +3123,11 @@ _chop_soft_light(ImagingObject *self, PyObject *args) {
         return NULL;
     }
 
-    return PyImagingNew(ImagingChopSoftLight(self->image, imagep->image));
+    PyObject *result;
+    Py_BEGIN_CRITICAL_SECTION2(self, imagep);
+    result = PyImagingNew(ImagingChopSoftLight(self->image, imagep->image));
+    Py_END_CRITICAL_SECTION2();
+    return result;
 }
 
 static PyObject *
@@ -2589,7 +3138,11 @@ _chop_hard_light(ImagingObject *self, PyObject *args) {
         return NULL;
     }
 
-    return PyImagingNew(ImagingChopHardLight(self->image, imagep->image));
+    PyObject *result;
+    Py_BEGIN_CRITICAL_SECTION2(self, imagep);
+    result = PyImagingNew(ImagingChopHardLight(self->image, imagep->image));
+    Py_END_CRITICAL_SECTION2();
+    return result;
 }
 
 static PyObject *
@@ -2600,14 +3153,16 @@ _chop_overlay(ImagingObject *self, PyObject *args) {
         return NULL;
     }
 
-    return PyImagingNew(ImagingOverlay(self->image, imagep->image));
+    PyObject *result;
+    Py_BEGIN_CRITICAL_SECTION2(self, imagep);
+    result = PyImagingNew(ImagingOverlay(self->image, imagep->image));
+    Py_END_CRITICAL_SECTION2();
+    return result;
 }
-#endif
 
-/* -------------------------------------------------------------------- */
+/* Fonts (ImageDraw and ImageFont) ------------------------------------ */
 
-#ifdef WITH_IMAGEDRAW
-
+// UNDONE -- TOCVTOU for the bitmap size? self->bitmap locks?
 static PyObject *
 _font_new(PyObject *self_, PyObject *args) {
     ImagingFontObject *self;
@@ -2618,7 +3173,8 @@ _font_new(PyObject *self_, PyObject *args) {
     unsigned char *glyphdata;
     Py_ssize_t glyphdata_length;
     if (!PyArg_ParseTuple(
-            args, "O!y#", &Imaging_Type, &imagep, &glyphdata, &glyphdata_length)) {
+            args, "O!y#", &Imaging_Type, &imagep, &glyphdata, &glyphdata_length
+        )) {
         return NULL;
     }
 
@@ -2631,6 +3187,8 @@ _font_new(PyObject *self_, PyObject *args) {
     if (self == NULL) {
         return NULL;
     }
+
+    Py_BEGIN_CRITICAL_SECTION(imagep);
 
     /* glyph bitmap */
     self->bitmap = imagep->image;
@@ -2685,6 +3243,8 @@ _font_new(PyObject *self_, PyObject *args) {
     Py_INCREF(imagep);
     self->ref = imagep;
 
+    Py_END_CRITICAL_SECTION();
+
     return (PyObject *)self;
 }
 
@@ -2699,9 +3259,21 @@ textwidth(ImagingFontObject *self, const unsigned char *text) {
     int xsize;
 
     for (xsize = 0; *text; text++) {
-        xsize += self->glyphs[*text].dx;
+        int dx = self->glyphs[*text].dx;
+        if (dx > 0 && xsize > INT_MAX - dx) {
+            PyErr_SetString(PyExc_OverflowError, "Width too large");
+            return -1;
+        }
+        if (dx < 0 && xsize < INT_MIN - dx) {
+            PyErr_SetString(PyExc_OverflowError, "Width too small");
+            return -1;
+        }
+        xsize += dx;
     }
 
+    if (xsize < 0) {
+        return 0;
+    }
     return xsize;
 }
 
@@ -2739,7 +3311,7 @@ _font_text_asBytes(PyObject *encoded_string, unsigned char **text) {
 }
 
 static PyObject *
-_font_getmask(ImagingFontObject *self, PyObject *args) {
+_font_getmask_impl(ImagingFontObject *self, PyObject *args) {
     Imaging im;
     Imaging bitmap = NULL;
     int x, b;
@@ -2761,22 +3333,25 @@ _font_getmask(ImagingFontObject *self, PyObject *args) {
         return NULL;
     }
 
-    im = ImagingNew(self->bitmap->mode, textwidth(self, text), self->ysize);
+    int xsize = textwidth(self, text);
+    if (xsize == -1) {
+        free(text);
+        return NULL;
+    }
+    im = ImagingNew(self->bitmap->mode, xsize, self->ysize);
     if (!im) {
         free(text);
         return ImagingError_MemoryError();
     }
-
-    b = 0;
-    (void)ImagingFill(im, &b);
 
     b = self->baseline;
     for (x = 0; text[i]; i++) {
         glyph = &self->glyphs[text[i]];
         if (i == 0 || text[i] != text[i - 1]) {
             ImagingDelete(bitmap);
-            bitmap =
-                ImagingCrop(self->bitmap, glyph->sx0, glyph->sy0, glyph->sx1, glyph->sy1);
+            bitmap = ImagingCrop(
+                self->bitmap, glyph->sx0, glyph->sy0, glyph->sx1, glyph->sy1
+            );
             if (!bitmap) {
                 goto failed;
             }
@@ -2788,7 +3363,8 @@ _font_getmask(ImagingFontObject *self, PyObject *args) {
             glyph->dx0 + x,
             glyph->dy0 + b,
             glyph->dx1 + x,
-            glyph->dy1 + b);
+            glyph->dy1 + b
+        );
         if (status < 0) {
             goto failed;
         }
@@ -2805,9 +3381,17 @@ failed:
     ImagingDelete(im);
     Py_RETURN_NONE;
 }
+static PyObject *
+_font_getmask(ImagingFontObject *self, PyObject *args) {
+    PyObject *result;
+    Py_BEGIN_CRITICAL_SECTION2(self, self->bitmap);
+    result = _font_getmask_impl(self, args);
+    Py_END_CRITICAL_SECTION2();
+    return result;
+}
 
 static PyObject *
-_font_getsize(ImagingFontObject *self, PyObject *args) {
+_font_getsize_impl(ImagingFontObject *self, PyObject *args) {
     unsigned char *text;
     PyObject *encoded_string;
     PyObject *val;
@@ -2821,9 +3405,22 @@ _font_getsize(ImagingFontObject *self, PyObject *args) {
         return NULL;
     }
 
-    val = Py_BuildValue("ii", textwidth(self, text), self->ysize);
+    int xsize = textwidth(self, text);
     free(text);
+    if (xsize == -1) {
+        return NULL;
+    }
+    val = Py_BuildValue("ii", xsize, self->ysize);
     return val;
+}
+
+static PyObject *
+_font_getsize(ImagingFontObject *self, PyObject *args) {
+    PyObject *result;
+    Py_BEGIN_CRITICAL_SECTION(self);
+    result = _font_getsize_impl(self, args);
+    Py_END_CRITICAL_SECTION();
+    return result;
 }
 
 static struct PyMethodDef _font_methods[] = {
@@ -2832,7 +3429,7 @@ static struct PyMethodDef _font_methods[] = {
     {NULL, NULL} /* sentinel */
 };
 
-/* -------------------------------------------------------------------- */
+/* Graphics (ImageDraw) ----------------------------------------------- */
 
 static PyObject *
 _draw_new(PyObject *self_, PyObject *args) {
@@ -2870,7 +3467,7 @@ extern Py_ssize_t
 PyPath_Flatten(PyObject *data, double **xy);
 
 static PyObject *
-_draw_ink(ImagingDrawObject *self, PyObject *args) {
+_draw_ink_impl(ImagingDrawObject *self, PyObject *args) {
     INT32 ink = 0;
     PyObject *color;
     if (!PyArg_ParseTuple(args, "O", &color)) {
@@ -2882,6 +3479,14 @@ _draw_ink(ImagingDrawObject *self, PyObject *args) {
     }
 
     return PyLong_FromLong((int)ink);
+}
+static PyObject *
+_draw_ink(ImagingDrawObject *self, PyObject *args) {
+    PyObject *result;
+    Py_BEGIN_CRITICAL_SECTION2(self, self->image);
+    result = _draw_ink_impl(self, args);
+    Py_END_CRITICAL_SECTION2();
+    return result;
 }
 
 static PyObject *
@@ -2917,6 +3522,7 @@ _draw_arc(ImagingDrawObject *self, PyObject *args) {
         return NULL;
     }
 
+    Py_BEGIN_CRITICAL_SECTION2(self, self->image);
     n = ImagingDrawArc(
         self->image->image,
         (int)xy[0],
@@ -2927,7 +3533,9 @@ _draw_arc(ImagingDrawObject *self, PyObject *args) {
         end,
         &ink,
         width,
-        self->blend);
+        self->blend
+    );
+    Py_END_CRITICAL_SECTION2();
 
     free(xy);
 
@@ -2935,12 +3543,11 @@ _draw_arc(ImagingDrawObject *self, PyObject *args) {
         return NULL;
     }
 
-    Py_INCREF(Py_None);
-    return Py_None;
+    Py_RETURN_NONE;
 }
 
 static PyObject *
-_draw_bitmap(ImagingDrawObject *self, PyObject *args) {
+_draw_bitmap_impl(ImagingDrawObject *self, PyObject *args) {
     double *xy;
     Py_ssize_t n;
 
@@ -2957,13 +3564,21 @@ _draw_bitmap(ImagingDrawObject *self, PyObject *args) {
     }
     if (n != 1) {
         PyErr_SetString(
-            PyExc_TypeError, "coordinate list must contain exactly 1 coordinate");
+            PyExc_TypeError, "coordinate list must contain exactly 1 coordinate"
+        );
         free(xy);
         return NULL;
     }
 
+    // self is locked here, we need to lock self->image and bitmap
+    ImagingObject *_image = self->image;
+    int blend = self->blend;
+    // this unlocks self, so we've copied the critical bits to local.
+    Py_BEGIN_CRITICAL_SECTION2(_image, bitmap);
     n = ImagingDrawBitmap(
-        self->image->image, (int)xy[0], (int)xy[1], bitmap->image, &ink, self->blend);
+        _image->image, (int)xy[0], (int)xy[1], bitmap->image, &ink, blend
+    );
+    Py_END_CRITICAL_SECTION2();
 
     free(xy);
 
@@ -2971,8 +3586,15 @@ _draw_bitmap(ImagingDrawObject *self, PyObject *args) {
         return NULL;
     }
 
-    Py_INCREF(Py_None);
-    return Py_None;
+    Py_RETURN_NONE;
+}
+static PyObject *
+_draw_bitmap(ImagingDrawObject *self, PyObject *args) {
+    PyObject *result;
+    Py_BEGIN_CRITICAL_SECTION(self);
+    result = _draw_bitmap_impl(self, args);
+    Py_END_CRITICAL_SECTION();
+    return result;
 }
 
 static PyObject *
@@ -3008,6 +3630,7 @@ _draw_chord(ImagingDrawObject *self, PyObject *args) {
         return NULL;
     }
 
+    Py_BEGIN_CRITICAL_SECTION2(self, self->image);
     n = ImagingDrawChord(
         self->image->image,
         (int)xy[0],
@@ -3019,7 +3642,9 @@ _draw_chord(ImagingDrawObject *self, PyObject *args) {
         &ink,
         fill,
         width,
-        self->blend);
+        self->blend
+    );
+    Py_END_CRITICAL_SECTION2();
 
     free(xy);
 
@@ -3027,8 +3652,7 @@ _draw_chord(ImagingDrawObject *self, PyObject *args) {
         return NULL;
     }
 
-    Py_INCREF(Py_None);
-    return Py_None;
+    Py_RETURN_NONE;
 }
 
 static PyObject *
@@ -3064,6 +3688,7 @@ _draw_ellipse(ImagingDrawObject *self, PyObject *args) {
         return NULL;
     }
 
+    Py_BEGIN_CRITICAL_SECTION2(self, self->image);
     n = ImagingDrawEllipse(
         self->image->image,
         (int)xy[0],
@@ -3073,7 +3698,9 @@ _draw_ellipse(ImagingDrawObject *self, PyObject *args) {
         &ink,
         fill,
         width,
-        self->blend);
+        self->blend
+    );
+    Py_END_CRITICAL_SECTION2();
 
     free(xy);
 
@@ -3081,8 +3708,7 @@ _draw_ellipse(ImagingDrawObject *self, PyObject *args) {
         return NULL;
     }
 
-    Py_INCREF(Py_None);
-    return Py_None;
+    Py_RETURN_NONE;
 }
 
 static PyObject *
@@ -3092,8 +3718,8 @@ _draw_lines(ImagingDrawObject *self, PyObject *args) {
 
     PyObject *data;
     int ink;
-    int width = 0;
-    if (!PyArg_ParseTuple(args, "Oi|i", &data, &ink, &width)) {
+    int width;
+    if (!PyArg_ParseTuple(args, "Oii", &data, &ink, &width)) {
         return NULL;
     }
 
@@ -3102,7 +3728,8 @@ _draw_lines(ImagingDrawObject *self, PyObject *args) {
         return NULL;
     }
 
-    if (width <= 1) {
+    Py_BEGIN_CRITICAL_SECTION2(self, self->image);
+    if (width == 1) {
         double *p = NULL;
         for (i = 0; i < n - 1; i++) {
             p = &xy[i + i];
@@ -3113,14 +3740,16 @@ _draw_lines(ImagingDrawObject *self, PyObject *args) {
                     (int)p[2],
                     (int)p[3],
                     &ink,
-                    self->blend) < 0) {
+                    self->blend
+                ) < 0) {
                 free(xy);
                 return NULL;
             }
         }
         if (p) { /* draw last point */
             ImagingDrawPoint(
-                self->image->image, (int)p[2], (int)p[3], &ink, self->blend);
+                self->image->image, (int)p[2], (int)p[3], &ink, self->blend
+            );
         }
     } else {
         for (i = 0; i < n - 1; i++) {
@@ -3133,17 +3762,19 @@ _draw_lines(ImagingDrawObject *self, PyObject *args) {
                     (int)p[3],
                     &ink,
                     width,
-                    self->blend) < 0) {
+                    self->blend,
+                    NULL
+                ) < 0) {
                 free(xy);
                 return NULL;
             }
         }
     }
+    Py_END_CRITICAL_SECTION2();
 
     free(xy);
 
-    Py_INCREF(Py_None);
-    return Py_None;
+    Py_RETURN_NONE;
 }
 
 static PyObject *
@@ -3162,22 +3793,22 @@ _draw_points(ImagingDrawObject *self, PyObject *args) {
         return NULL;
     }
 
+    Py_BEGIN_CRITICAL_SECTION2(self, self->image);
     for (i = 0; i < n; i++) {
         double *p = &xy[i + i];
         if (ImagingDrawPoint(
-                self->image->image, (int)p[0], (int)p[1], &ink, self->blend) < 0) {
+                self->image->image, (int)p[0], (int)p[1], &ink, self->blend
+            ) < 0) {
             free(xy);
             return NULL;
         }
     }
+    Py_END_CRITICAL_SECTION2();
 
     free(xy);
 
-    Py_INCREF(Py_None);
-    return Py_None;
+    Py_RETURN_NONE;
 }
-
-#ifdef WITH_ARROW
 
 /* from outline.c */
 extern ImagingOutline
@@ -3194,21 +3825,24 @@ _draw_outline(ImagingDrawObject *self, PyObject *args) {
         return NULL;
     }
 
+    Py_BEGIN_CRITICAL_SECTION(outline_);
     outline = PyOutline_AsOutline(outline_);
+    Py_END_CRITICAL_SECTION();
     if (!outline) {
         PyErr_SetString(PyExc_TypeError, "expected outline object");
         return NULL;
     }
 
-    if (ImagingDrawOutline(self->image->image, outline, &ink, fill, self->blend) < 0) {
+    int result;
+    Py_BEGIN_CRITICAL_SECTION2(self, self->image);
+    result = ImagingDrawOutline(self->image->image, outline, &ink, fill, self->blend);
+    Py_END_CRITICAL_SECTION2();
+    if (result < 0) {
         return NULL;
     }
 
-    Py_INCREF(Py_None);
-    return Py_None;
+    Py_RETURN_NONE;
 }
-
-#endif
 
 static PyObject *
 _draw_pieslice(ImagingDrawObject *self, PyObject *args) {
@@ -3243,6 +3877,7 @@ _draw_pieslice(ImagingDrawObject *self, PyObject *args) {
         return NULL;
     }
 
+    Py_BEGIN_CRITICAL_SECTION2(self, self->image);
     n = ImagingDrawPieslice(
         self->image->image,
         (int)xy[0],
@@ -3254,7 +3889,9 @@ _draw_pieslice(ImagingDrawObject *self, PyObject *args) {
         &ink,
         fill,
         width,
-        self->blend);
+        self->blend
+    );
+    Py_END_CRITICAL_SECTION2();
 
     free(xy);
 
@@ -3262,8 +3899,7 @@ _draw_pieslice(ImagingDrawObject *self, PyObject *args) {
         return NULL;
     }
 
-    Py_INCREF(Py_None);
-    return Py_None;
+    Py_RETURN_NONE;
 }
 
 static PyObject *
@@ -3276,7 +3912,10 @@ _draw_polygon(ImagingDrawObject *self, PyObject *args) {
     int ink;
     int fill = 0;
     int width = 0;
-    if (!PyArg_ParseTuple(args, "Oi|ii", &data, &ink, &fill, &width)) {
+    ImagingObject *maskp = NULL;
+    if (!PyArg_ParseTuple(
+            args, "Oi|iiO!", &data, &ink, &fill, &width, &Imaging_Type, &maskp
+        )) {
         return NULL;
     }
 
@@ -3286,7 +3925,8 @@ _draw_polygon(ImagingDrawObject *self, PyObject *args) {
     }
     if (n < 2) {
         PyErr_SetString(
-            PyExc_TypeError, "coordinate list must contain at least 2 coordinates");
+            PyExc_TypeError, "coordinate list must contain at least 2 coordinates"
+        );
         free(xy);
         return NULL;
     }
@@ -3305,15 +3945,28 @@ _draw_polygon(ImagingDrawObject *self, PyObject *args) {
 
     free(xy);
 
-    if (ImagingDrawPolygon(self->image->image, n, ixy, &ink, fill, width, self->blend) < 0) {
+    int result;
+    Py_BEGIN_CRITICAL_SECTION2(self, self->image);
+    result = ImagingDrawPolygon(
+        self->image->image,
+        n,
+        ixy,
+        &ink,
+        fill,
+        width,
+        self->blend,
+        maskp ? maskp->image : NULL
+    );
+    Py_END_CRITICAL_SECTION2();
+
+    if (result < 0) {
         free(ixy);
         return NULL;
     }
 
     free(ixy);
 
-    Py_INCREF(Py_None);
-    return Py_None;
+    Py_RETURN_NONE;
 }
 
 static PyObject *
@@ -3349,6 +4002,7 @@ _draw_rectangle(ImagingDrawObject *self, PyObject *args) {
         return NULL;
     }
 
+    Py_BEGIN_CRITICAL_SECTION2(self, self->image);
     n = ImagingDrawRectangle(
         self->image->image,
         (int)xy[0],
@@ -3358,7 +4012,9 @@ _draw_rectangle(ImagingDrawObject *self, PyObject *args) {
         &ink,
         fill,
         width,
-        self->blend);
+        self->blend
+    );
+    Py_END_CRITICAL_SECTION2();
 
     free(xy);
 
@@ -3366,17 +4022,13 @@ _draw_rectangle(ImagingDrawObject *self, PyObject *args) {
         return NULL;
     }
 
-    Py_INCREF(Py_None);
-    return Py_None;
+    Py_RETURN_NONE;
 }
 
 static struct PyMethodDef _draw_methods[] = {
-#ifdef WITH_IMAGEDRAW
     /* Graphics (ImageDraw) */
     {"draw_lines", (PyCFunction)_draw_lines, METH_VARARGS},
-#ifdef WITH_ARROW
     {"draw_outline", (PyCFunction)_draw_outline, METH_VARARGS},
-#endif
     {"draw_polygon", (PyCFunction)_draw_polygon, METH_VARARGS},
     {"draw_rectangle", (PyCFunction)_draw_rectangle, METH_VARARGS},
     {"draw_points", (PyCFunction)_draw_points, METH_VARARGS},
@@ -3386,14 +4038,11 @@ static struct PyMethodDef _draw_methods[] = {
     {"draw_ellipse", (PyCFunction)_draw_ellipse, METH_VARARGS},
     {"draw_pieslice", (PyCFunction)_draw_pieslice, METH_VARARGS},
     {"draw_ink", (PyCFunction)_draw_ink, METH_VARARGS},
-#endif
     {NULL, NULL} /* sentinel */
 };
 
-#endif
-
 static PyObject *
-pixel_access_new(ImagingObject *imagep, PyObject *args) {
+pixel_access_new_impl(ImagingObject *imagep, PyObject *args) {
     PixelAccessObject *self;
 
     int readonly = 0;
@@ -3415,6 +4064,15 @@ pixel_access_new(ImagingObject *imagep, PyObject *args) {
     return (PyObject *)self;
 }
 
+static PyObject *
+pixel_access_new(ImagingObject *self, PyObject *args) {
+    PyObject *result;
+    Py_BEGIN_CRITICAL_SECTION(self);
+    result = pixel_access_new_impl(self, args);
+    Py_END_CRITICAL_SECTION();
+    return result;
+}
+
 static void
 pixel_access_dealloc(PixelAccessObject *self) {
     Py_XDECREF(self->image);
@@ -3422,13 +4080,22 @@ pixel_access_dealloc(PixelAccessObject *self) {
 }
 
 static PyObject *
-pixel_access_getitem(PixelAccessObject *self, PyObject *xy) {
+pixel_access_getitem_impl(PixelAccessObject *self, PyObject *xy) {
     int x, y;
     if (_getxy(xy, &x, &y)) {
         return NULL;
     }
 
     return getpixel(self->image->image, self->image->access, x, y);
+}
+
+static PyObject *
+pixel_access_getitem(PixelAccessObject *self, PyObject *xy) {
+    PyObject *result;
+    Py_BEGIN_CRITICAL_SECTION(self);
+    result = pixel_access_getitem_impl(self, xy);
+    Py_END_CRITICAL_SECTION();
+    return result;
 }
 
 static int
@@ -3472,10 +4139,8 @@ pixel_access_setitem(PixelAccessObject *self, PyObject *xy, PyObject *color) {
 }
 
 /* -------------------------------------------------------------------- */
-/* EFFECTS (experimental)                            */
+/* EFFECTS (experimental)                                               */
 /* -------------------------------------------------------------------- */
-
-#ifdef WITH_EFFECTS
 
 static PyObject *
 _effect_mandelbrot(ImagingObject *self, PyObject *args) {
@@ -3498,13 +4163,13 @@ _effect_mandelbrot(ImagingObject *self, PyObject *args) {
             &extent[1],
             &extent[2],
             &extent[3],
-            &quality)) {
+            &quality
+        )) {
         return NULL;
     }
 
     return PyImagingNew(ImagingEffectMandelbrot(xsize, ysize, extent, quality));
 }
-
 static PyObject *
 _effect_noise(ImagingObject *self, PyObject *args) {
     int xsize, ysize;
@@ -3517,7 +4182,7 @@ _effect_noise(ImagingObject *self, PyObject *args) {
 }
 
 static PyObject *
-_effect_spread(ImagingObject *self, PyObject *args) {
+_effect_spread_impl(ImagingObject *self, PyObject *args) {
     int dist;
 
     if (!PyArg_ParseTuple(args, "i", &dist)) {
@@ -3527,10 +4192,17 @@ _effect_spread(ImagingObject *self, PyObject *args) {
     return PyImagingNew(ImagingEffectSpread(self->image, dist));
 }
 
-#endif
+static PyObject *
+_effect_spread(ImagingObject *self, PyObject *args) {
+    PyObject *result;
+    Py_BEGIN_CRITICAL_SECTION(self);
+    result = _effect_spread_impl(self, args);
+    Py_END_CRITICAL_SECTION();
+    return result;
+}
 
 /* -------------------------------------------------------------------- */
-/* UTILITIES                                */
+/* UTILITIES                                                            */
 /* -------------------------------------------------------------------- */
 
 static PyObject *
@@ -3566,26 +4238,6 @@ _getcodecstatus(PyObject *self, PyObject *args) {
 }
 
 /* -------------------------------------------------------------------- */
-/* DEBUGGING HELPERS                            */
-/* -------------------------------------------------------------------- */
-
-static PyObject *
-_save_ppm(ImagingObject *self, PyObject *args) {
-    char *filename;
-
-    if (!PyArg_ParseTuple(args, "s", &filename)) {
-        return NULL;
-    }
-
-    if (!ImagingSavePPM(self->image, filename)) {
-        return NULL;
-    }
-
-    Py_INCREF(Py_None);
-    return Py_None;
-}
-
-/* -------------------------------------------------------------------- */
 
 /* methods */
 
@@ -3600,7 +4252,7 @@ static struct PyMethodDef methods[] = {
     /* Standard processing methods (Image) */
     {"color_lut_3d", (PyCFunction)_color_lut_3d, METH_VARARGS},
     {"convert", (PyCFunction)_convert, METH_VARARGS},
-    {"convert2", (PyCFunction)_convert2, METH_VARARGS},
+    {"convert_into", (PyCFunction)_convert_into, METH_VARARGS},
     {"convert_matrix", (PyCFunction)_convert_matrix, METH_VARARGS},
     {"convert_transparent", (PyCFunction)_convert_transparent, METH_VARARGS},
     {"copy", (PyCFunction)_copy, METH_VARARGS},
@@ -3609,24 +4261,18 @@ static struct PyMethodDef methods[] = {
     {"filter", (PyCFunction)_filter, METH_VARARGS},
     {"histogram", (PyCFunction)_histogram, METH_VARARGS},
     {"entropy", (PyCFunction)_entropy, METH_VARARGS},
-#ifdef WITH_MODEFILTER
     {"modefilter", (PyCFunction)_modefilter, METH_VARARGS},
-#endif
     {"offset", (PyCFunction)_offset, METH_VARARGS},
     {"paste", (PyCFunction)_paste, METH_VARARGS},
     {"point", (PyCFunction)_point, METH_VARARGS},
     {"point_transform", (PyCFunction)_point_transform, METH_VARARGS},
     {"putdata", (PyCFunction)_putdata, METH_VARARGS},
-#ifdef WITH_QUANTIZE
     {"quantize", (PyCFunction)_quantize, METH_VARARGS},
-#endif
-#ifdef WITH_RANKFILTER
     {"rankfilter", (PyCFunction)_rankfilter, METH_VARARGS},
-#endif
     {"resize", (PyCFunction)_resize, METH_VARARGS},
     {"reduce", (PyCFunction)_reduce, METH_VARARGS},
     {"transpose", (PyCFunction)_transpose, METH_VARARGS},
-    {"transform2", (PyCFunction)_transform2, METH_VARARGS},
+    {"transform", (PyCFunction)_transform, METH_VARARGS},
 
     {"isblock", (PyCFunction)_isblock, METH_NOARGS},
 
@@ -3640,7 +4286,7 @@ static struct PyMethodDef methods[] = {
     {"split", (PyCFunction)_split, METH_NOARGS},
     {"fillband", (PyCFunction)_fillband, METH_VARARGS},
 
-    {"setmode", (PyCFunction)im_setmode, METH_VARARGS},
+    {"setalpha", (PyCFunction)im_setalpha, METH_NOARGS},
 
     {"getpalette", (PyCFunction)_getpalette, METH_VARARGS},
     {"getpalettemode", (PyCFunction)_getpalettemode, METH_NOARGS},
@@ -3648,7 +4294,6 @@ static struct PyMethodDef methods[] = {
     {"putpalettealpha", (PyCFunction)_putpalettealpha, METH_VARARGS},
     {"putpalettealphas", (PyCFunction)_putpalettealphas, METH_VARARGS},
 
-#ifdef WITH_IMAGECHOPS
     /* Channel operations (ImageChops) */
     {"chop_invert", (PyCFunction)_chop_invert, METH_NOARGS},
     {"chop_lighter", (PyCFunction)_chop_lighter, METH_VARARGS},
@@ -3667,25 +4312,17 @@ static struct PyMethodDef methods[] = {
     {"chop_hard_light", (PyCFunction)_chop_hard_light, METH_VARARGS},
     {"chop_overlay", (PyCFunction)_chop_overlay, METH_VARARGS},
 
-#endif
-
-#ifdef WITH_UNSHARPMASK
-    /* Kevin Cazabon's unsharpmask extension */
+    /* Unsharpmask extension */
     {"gaussian_blur", (PyCFunction)_gaussian_blur, METH_VARARGS},
     {"unsharp_mask", (PyCFunction)_unsharp_mask, METH_VARARGS},
-#endif
-
     {"box_blur", (PyCFunction)_box_blur, METH_VARARGS},
 
-#ifdef WITH_EFFECTS
     /* Special effects */
     {"effect_spread", (PyCFunction)_effect_spread, METH_VARARGS},
-#endif
 
-    /* Misc. */
-    {"new_block", (PyCFunction)_new_block, METH_VARARGS},
-
-    {"save_ppm", (PyCFunction)_save_ppm, METH_VARARGS},
+    /* arrow */
+    {"__arrow_c_schema__", (PyCFunction)ExportArrowSchemaPyCapsule, METH_VARARGS},
+    {"__arrow_c_array__", (PyCFunction)ExportArrowArrayPyCapsule, METH_VARARGS},
 
     {NULL, NULL} /* sentinel */
 };
@@ -3693,62 +4330,112 @@ static struct PyMethodDef methods[] = {
 /* attributes */
 
 static PyObject *
+_getattr_mode_impl(ImagingObject *self, void *closure) {
+    return PyUnicode_FromString(getModeData(self->image->mode)->name);
+}
+static PyObject *
 _getattr_mode(ImagingObject *self, void *closure) {
-    return PyUnicode_FromString(self->image->mode);
+    PyObject *result;
+    Py_BEGIN_CRITICAL_SECTION(self);
+    result = _getattr_mode_impl(self, closure);
+    Py_END_CRITICAL_SECTION();
+    return result;
 }
 
 static PyObject *
-_getattr_size(ImagingObject *self, void *closure) {
+_getattr_size_impl(ImagingObject *self, void *closure) {
     return Py_BuildValue("ii", self->image->xsize, self->image->ysize);
 }
+static PyObject *
+_getattr_size(ImagingObject *self, void *closure) {
+    PyObject *result;
+    Py_BEGIN_CRITICAL_SECTION(self);
+    result = _getattr_size_impl(self, closure);
+    Py_END_CRITICAL_SECTION();
+    return result;
+}
 
 static PyObject *
-_getattr_bands(ImagingObject *self, void *closure) {
+_getattr_bands_impl(ImagingObject *self, void *closure) {
     return PyLong_FromLong(self->image->bands);
 }
 
 static PyObject *
-_getattr_id(ImagingObject *self, void *closure) {
-    return PyLong_FromSsize_t((Py_ssize_t)self->image);
+_getattr_bands(ImagingObject *self, void *closure) {
+    PyObject *result;
+    Py_BEGIN_CRITICAL_SECTION(self);
+    result = _getattr_bands_impl(self, closure);
+    Py_END_CRITICAL_SECTION();
+    return result;
 }
 
+static void
+_ptr_destructor(PyObject *capsule) {
+    PyObject *self = (PyObject *)PyCapsule_GetContext(capsule);
+    Py_DECREF(self);
+}
+
+static PyObject *
+_getattr_ptr_impl(ImagingObject *self, void *closure) {
+    PyObject *capsule = PyCapsule_New(self->image, IMAGING_MAGIC, _ptr_destructor);
+    if (!capsule) {
+        return NULL;
+    }
+    Py_INCREF(self);
+    PyCapsule_SetContext(capsule, self);
+    return capsule;
+}
 static PyObject *
 _getattr_ptr(ImagingObject *self, void *closure) {
-    return PyCapsule_New(self->image, IMAGING_MAGIC, NULL);
+    PyObject *result;
+    Py_BEGIN_CRITICAL_SECTION(self);
+    result = _getattr_ptr_impl(self, closure);
+    Py_END_CRITICAL_SECTION();
+    return result;
 }
 
 static PyObject *
-_getattr_unsafe_ptrs(ImagingObject *self, void *closure) {
-    return Py_BuildValue(
-        "(sn)(sn)(sn)",
-        "image8",
-        self->image->image8,
-        "image32",
-        self->image->image32,
-        "image",
-        self->image->image);
-};
+_getattr_readonly_impl(ImagingObject *self, void *closure) {
+    return PyLong_FromLong(self->image->read_only);
+}
+static PyObject *
+_getattr_readonly(ImagingObject *self, void *closure) {
+    PyObject *result;
+    Py_BEGIN_CRITICAL_SECTION(self);
+    result = _getattr_readonly_impl(self, closure);
+    Py_END_CRITICAL_SECTION();
+    return result;
+}
 
 static struct PyGetSetDef getsetters[] = {
     {"mode", (getter)_getattr_mode},
     {"size", (getter)_getattr_size},
     {"bands", (getter)_getattr_bands},
-    {"id", (getter)_getattr_id},
     {"ptr", (getter)_getattr_ptr},
-    {"unsafe_ptrs", (getter)_getattr_unsafe_ptrs},
-    {NULL}};
+    {"readonly", (getter)_getattr_readonly},
+    {NULL}
+};
 
 /* basic sequence semantics */
 
 static Py_ssize_t
-image_length(ImagingObject *self) {
+image_length_impl(ImagingObject *self) {
     Imaging im = self->image;
 
     return (Py_ssize_t)im->xsize * im->ysize;
 }
 
+static Py_ssize_t
+image_length(ImagingObject *self) {
+    Py_ssize_t result;
+    Py_BEGIN_CRITICAL_SECTION(self);
+    result = image_length_impl(self);
+    Py_END_CRITICAL_SECTION();
+    return result;
+}
+
 static PyObject *
-image_item(ImagingObject *self, Py_ssize_t i) {
+image_item_impl(ImagingObject *self, Py_ssize_t i) {
     int x, y;
     Imaging im = self->image;
 
@@ -3760,6 +4447,15 @@ image_item(ImagingObject *self, Py_ssize_t i) {
     }
 
     return getpixel(im, self->access, x, y);
+}
+
+static PyObject *
+image_item(ImagingObject *self, Py_ssize_t i) {
+    PyObject *result;
+    Py_BEGIN_CRITICAL_SECTION(self);
+    result = image_item_impl(self, i);
+    Py_END_CRITICAL_SECTION();
+    return result;
 }
 
 static PySequenceMethods image_as_sequence = {
@@ -3775,107 +4471,27 @@ static PySequenceMethods image_as_sequence = {
 /* type description */
 
 static PyTypeObject Imaging_Type = {
-    PyVarObject_HEAD_INIT(NULL, 0) "ImagingCore", /*tp_name*/
-    sizeof(ImagingObject),                        /*tp_basicsize*/
-    0,                                            /*tp_itemsize*/
-    /* methods */
-    (destructor)_dealloc, /*tp_dealloc*/
-    0,                    /*tp_vectorcall_offset*/
-    0,                    /*tp_getattr*/
-    0,                    /*tp_setattr*/
-    0,                    /*tp_as_async*/
-    0,                    /*tp_repr*/
-    0,                    /*tp_as_number*/
-    &image_as_sequence,   /*tp_as_sequence*/
-    0,                    /*tp_as_mapping*/
-    0,                    /*tp_hash*/
-    0,                    /*tp_call*/
-    0,                    /*tp_str*/
-    0,                    /*tp_getattro*/
-    0,                    /*tp_setattro*/
-    0,                    /*tp_as_buffer*/
-    Py_TPFLAGS_DEFAULT,   /*tp_flags*/
-    0,                    /*tp_doc*/
-    0,                    /*tp_traverse*/
-    0,                    /*tp_clear*/
-    0,                    /*tp_richcompare*/
-    0,                    /*tp_weaklistoffset*/
-    0,                    /*tp_iter*/
-    0,                    /*tp_iternext*/
-    methods,              /*tp_methods*/
-    0,                    /*tp_members*/
-    getsetters,           /*tp_getset*/
+    PyVarObject_HEAD_INIT(NULL, 0).tp_name = "ImagingCore",
+    .tp_basicsize = sizeof(ImagingObject),
+    .tp_dealloc = (destructor)_dealloc,
+    .tp_as_sequence = &image_as_sequence,
+    .tp_methods = methods,
+    .tp_getset = getsetters,
 };
 
-#ifdef WITH_IMAGEDRAW
-
 static PyTypeObject ImagingFont_Type = {
-    PyVarObject_HEAD_INIT(NULL, 0) "ImagingFont", /*tp_name*/
-    sizeof(ImagingFontObject),                    /*tp_basicsize*/
-    0,                                            /*tp_itemsize*/
-    /* methods */
-    (destructor)_font_dealloc, /*tp_dealloc*/
-    0,                         /*tp_vectorcall_offset*/
-    0,                         /*tp_getattr*/
-    0,                         /*tp_setattr*/
-    0,                         /*tp_as_async*/
-    0,                         /*tp_repr*/
-    0,                         /*tp_as_number*/
-    0,                         /*tp_as_sequence*/
-    0,                         /*tp_as_mapping*/
-    0,                         /*tp_hash*/
-    0,                         /*tp_call*/
-    0,                         /*tp_str*/
-    0,                         /*tp_getattro*/
-    0,                         /*tp_setattro*/
-    0,                         /*tp_as_buffer*/
-    Py_TPFLAGS_DEFAULT,        /*tp_flags*/
-    0,                         /*tp_doc*/
-    0,                         /*tp_traverse*/
-    0,                         /*tp_clear*/
-    0,                         /*tp_richcompare*/
-    0,                         /*tp_weaklistoffset*/
-    0,                         /*tp_iter*/
-    0,                         /*tp_iternext*/
-    _font_methods,             /*tp_methods*/
-    0,                         /*tp_members*/
-    0,                         /*tp_getset*/
+    PyVarObject_HEAD_INIT(NULL, 0).tp_name = "ImagingFont",
+    .tp_basicsize = sizeof(ImagingFontObject),
+    .tp_dealloc = (destructor)_font_dealloc,
+    .tp_methods = _font_methods,
 };
 
 static PyTypeObject ImagingDraw_Type = {
-    PyVarObject_HEAD_INIT(NULL, 0) "ImagingDraw", /*tp_name*/
-    sizeof(ImagingDrawObject),                    /*tp_basicsize*/
-    0,                                            /*tp_itemsize*/
-    /* methods */
-    (destructor)_draw_dealloc, /*tp_dealloc*/
-    0,                         /*tp_vectorcall_offset*/
-    0,                         /*tp_getattr*/
-    0,                         /*tp_setattr*/
-    0,                         /*tp_as_async*/
-    0,                         /*tp_repr*/
-    0,                         /*tp_as_number*/
-    0,                         /*tp_as_sequence*/
-    0,                         /*tp_as_mapping*/
-    0,                         /*tp_hash*/
-    0,                         /*tp_call*/
-    0,                         /*tp_str*/
-    0,                         /*tp_getattro*/
-    0,                         /*tp_setattro*/
-    0,                         /*tp_as_buffer*/
-    Py_TPFLAGS_DEFAULT,        /*tp_flags*/
-    0,                         /*tp_doc*/
-    0,                         /*tp_traverse*/
-    0,                         /*tp_clear*/
-    0,                         /*tp_richcompare*/
-    0,                         /*tp_weaklistoffset*/
-    0,                         /*tp_iter*/
-    0,                         /*tp_iternext*/
-    _draw_methods,             /*tp_methods*/
-    0,                         /*tp_members*/
-    0,                         /*tp_getset*/
+    PyVarObject_HEAD_INIT(NULL, 0).tp_name = "ImagingDraw",
+    .tp_basicsize = sizeof(ImagingDrawObject),
+    .tp_dealloc = (destructor)_draw_dealloc,
+    .tp_methods = _draw_methods,
 };
-
-#endif
 
 static PyMappingMethods pixel_access_as_mapping = {
     (lenfunc)NULL,                       /*mp_length*/
@@ -3886,20 +4502,10 @@ static PyMappingMethods pixel_access_as_mapping = {
 /* type description */
 
 static PyTypeObject PixelAccess_Type = {
-    PyVarObject_HEAD_INIT(NULL, 0) "PixelAccess", /*tp_name*/
-    sizeof(PixelAccessObject),                    /*tp_basicsize*/
-    0,                                            /*tp_itemsize*/
-    /* methods */
-    (destructor)pixel_access_dealloc, /*tp_dealloc*/
-    0,                                /*tp_vectorcall_offset*/
-    0,                                /*tp_getattr*/
-    0,                                /*tp_setattr*/
-    0,                                /*tp_as_async*/
-    0,                                /*tp_repr*/
-    0,                                /*tp_as_number*/
-    0,                                /*tp_as_sequence*/
-    &pixel_access_as_mapping,         /*tp_as_mapping*/
-    0                                 /*tp_hash*/
+    PyVarObject_HEAD_INIT(NULL, 0).tp_name = "PixelAccess",
+    .tp_basicsize = sizeof(PixelAccessObject),
+    .tp_dealloc = (destructor)pixel_access_dealloc,
+    .tp_as_mapping = &pixel_access_as_mapping,
 };
 
 /* -------------------------------------------------------------------- */
@@ -3908,7 +4514,6 @@ static PyObject *
 _get_stats(PyObject *self, PyObject *args) {
     PyObject *d;
     PyObject *v;
-    ImagingMemoryArena arena = &ImagingDefaultArena;
 
     if (!PyArg_ParseTuple(args, ":get_stats")) {
         return NULL;
@@ -3918,6 +4523,10 @@ _get_stats(PyObject *self, PyObject *args) {
     if (!d) {
         return NULL;
     }
+
+    MUTEX_LOCK(&ImagingDefaultArena.mutex);
+    ImagingMemoryArena arena = &ImagingDefaultArena;
+
     v = PyLong_FromLong(arena->stats_new_count);
     PyDict_SetItemString(d, "new_count", v ? v : Py_None);
     Py_XDECREF(v);
@@ -3941,25 +4550,27 @@ _get_stats(PyObject *self, PyObject *args) {
     v = PyLong_FromLong(arena->blocks_cached);
     PyDict_SetItemString(d, "blocks_cached", v ? v : Py_None);
     Py_XDECREF(v);
+
+    MUTEX_UNLOCK(&ImagingDefaultArena.mutex);
     return d;
 }
 
 static PyObject *
 _reset_stats(PyObject *self, PyObject *args) {
-    ImagingMemoryArena arena = &ImagingDefaultArena;
-
     if (!PyArg_ParseTuple(args, ":reset_stats")) {
         return NULL;
     }
 
+    MUTEX_LOCK(&ImagingDefaultArena.mutex);
+    ImagingMemoryArena arena = &ImagingDefaultArena;
     arena->stats_new_count = 0;
     arena->stats_allocated_blocks = 0;
     arena->stats_reused_blocks = 0;
     arena->stats_reallocated_blocks = 0;
     arena->stats_freed_blocks = 0;
+    MUTEX_UNLOCK(&ImagingDefaultArena.mutex);
 
-    Py_INCREF(Py_None);
-    return Py_None;
+    Py_RETURN_NONE;
 }
 
 static PyObject *
@@ -3968,7 +4579,10 @@ _get_alignment(PyObject *self, PyObject *args) {
         return NULL;
     }
 
-    return PyLong_FromLong(ImagingDefaultArena.alignment);
+    MUTEX_LOCK(&ImagingDefaultArena.mutex);
+    int alignment = ImagingDefaultArena.alignment;
+    MUTEX_UNLOCK(&ImagingDefaultArena.mutex);
+    return PyLong_FromLong(alignment);
 }
 
 static PyObject *
@@ -3977,7 +4591,10 @@ _get_block_size(PyObject *self, PyObject *args) {
         return NULL;
     }
 
-    return PyLong_FromLong(ImagingDefaultArena.block_size);
+    MUTEX_LOCK(&ImagingDefaultArena.mutex);
+    int block_size = ImagingDefaultArena.block_size;
+    MUTEX_UNLOCK(&ImagingDefaultArena.mutex);
+    return PyLong_FromLong(block_size);
 }
 
 static PyObject *
@@ -3986,7 +4603,10 @@ _get_blocks_max(PyObject *self, PyObject *args) {
         return NULL;
     }
 
-    return PyLong_FromLong(ImagingDefaultArena.blocks_max);
+    MUTEX_LOCK(&ImagingDefaultArena.mutex);
+    int blocks_max = ImagingDefaultArena.blocks_max;
+    MUTEX_UNLOCK(&ImagingDefaultArena.mutex);
+    return PyLong_FromLong(blocks_max);
 }
 
 static PyObject *
@@ -4006,10 +4626,11 @@ _set_alignment(PyObject *self, PyObject *args) {
         return NULL;
     }
 
+    MUTEX_LOCK(&ImagingDefaultArena.mutex);
     ImagingDefaultArena.alignment = alignment;
+    MUTEX_UNLOCK(&ImagingDefaultArena.mutex);
 
-    Py_INCREF(Py_None);
-    return Py_None;
+    Py_RETURN_NONE;
 }
 
 static PyObject *
@@ -4029,10 +4650,11 @@ _set_block_size(PyObject *self, PyObject *args) {
         return NULL;
     }
 
+    MUTEX_LOCK(&ImagingDefaultArena.mutex);
     ImagingDefaultArena.block_size = block_size;
+    MUTEX_UNLOCK(&ImagingDefaultArena.mutex);
 
-    Py_INCREF(Py_None);
-    return Py_None;
+    Py_RETURN_NONE;
 }
 
 static PyObject *
@@ -4045,19 +4667,37 @@ _set_blocks_max(PyObject *self, PyObject *args) {
     if (blocks_max < 0) {
         PyErr_SetString(PyExc_ValueError, "blocks_max should be greater than 0");
         return NULL;
-    } else if (
-        (unsigned long)blocks_max >
+    }
+
+    if ((unsigned long)blocks_max >
         SIZE_MAX / sizeof(ImagingDefaultArena.blocks_pool[0])) {
         PyErr_SetString(PyExc_ValueError, "blocks_max is too large");
         return NULL;
     }
 
-    if (!ImagingMemorySetBlocksMax(&ImagingDefaultArena, blocks_max)) {
+    MUTEX_LOCK(&ImagingDefaultArena.mutex);
+    int status = ImagingMemorySetBlocksMax(&ImagingDefaultArena, blocks_max);
+    MUTEX_UNLOCK(&ImagingDefaultArena.mutex);
+    if (!status) {
         return ImagingError_MemoryError();
     }
 
-    Py_INCREF(Py_None);
-    return Py_None;
+    Py_RETURN_NONE;
+}
+
+static PyObject *
+_set_use_block_allocator(PyObject *self, PyObject *args) {
+    int use_block_allocator;
+    if (!PyArg_ParseTuple(args, "i:set_use_block_allocator", &use_block_allocator)) {
+        return NULL;
+    }
+    ImagingMemorySetBlockAllocator(&ImagingDefaultArena, use_block_allocator);
+    Py_RETURN_NONE;
+}
+
+static PyObject *
+_get_use_block_allocator(PyObject *self, PyObject *args) {
+    return PyLong_FromLong(ImagingDefaultArena.use_block_allocator);
 }
 
 static PyObject *
@@ -4068,10 +4708,11 @@ _clear_cache(PyObject *self, PyObject *args) {
         return NULL;
     }
 
+    MUTEX_LOCK(&ImagingDefaultArena.mutex);
     ImagingMemoryClearCache(&ImagingDefaultArena, i);
+    MUTEX_UNLOCK(&ImagingDefaultArena.mutex);
 
-    Py_INCREF(Py_None);
-    return Py_None;
+    Py_RETURN_NONE;
 }
 
 /* -------------------------------------------------------------------- */
@@ -4116,6 +4757,8 @@ extern PyObject *
 PyImaging_ZipDecoderNew(PyObject *self, PyObject *args);
 
 /* Encoders (in encode.c) */
+extern PyObject *
+PyImaging_BcnEncoderNew(PyObject *self, PyObject *args);
 extern PyObject *
 PyImaging_EpsEncoderNew(PyObject *self, PyObject *args);
 extern PyObject *
@@ -4177,13 +4820,13 @@ static PyMethodDef functions[] = {
     {"blend", (PyCFunction)_blend, METH_VARARGS},
     {"fill", (PyCFunction)_fill, METH_VARARGS},
     {"new", (PyCFunction)_new, METH_VARARGS},
+    {"new_block", (PyCFunction)_new_block, METH_VARARGS},
+    {"new_arrow", (PyCFunction)_new_arrow, METH_VARARGS},
     {"merge", (PyCFunction)_merge, METH_VARARGS},
-
-    /* Functions */
-    {"convert", (PyCFunction)_convert2, METH_VARARGS},
 
     /* Codecs */
     {"bcn_decoder", (PyCFunction)PyImaging_BcnDecoderNew, METH_VARARGS},
+    {"bcn_encoder", (PyCFunction)PyImaging_BcnEncoderNew, METH_VARARGS},
     {"bit_decoder", (PyCFunction)PyImaging_BitDecoderNew, METH_VARARGS},
     {"eps_encoder", (PyCFunction)PyImaging_EpsEncoderNew, METH_VARARGS},
     {"fli_decoder", (PyCFunction)PyImaging_FliDecoderNew, METH_VARARGS},
@@ -4220,13 +4863,11 @@ static PyMethodDef functions[] = {
     {"zip_encoder", (PyCFunction)PyImaging_ZipEncoderNew, METH_VARARGS},
 #endif
 
-/* Memory mapping */
-#ifdef WITH_MAPPING
+    /* Memory mapping */
     {"map_buffer", (PyCFunction)PyImaging_MapBuffer, METH_VARARGS},
-#endif
 
-/* Display support */
 #ifdef _WIN32
+    /* Display support */
     {"display", (PyCFunction)PyImaging_DisplayWin32, METH_VARARGS},
     {"display_mode", (PyCFunction)PyImaging_DisplayModeWin32, METH_VARARGS},
     {"grabscreen_win32", (PyCFunction)PyImaging_GrabScreenWin32, METH_VARARGS},
@@ -4242,30 +4883,21 @@ static PyMethodDef functions[] = {
     /* Utilities */
     {"getcodecstatus", (PyCFunction)_getcodecstatus, METH_VARARGS},
 
-/* Special effects (experimental) */
-#ifdef WITH_EFFECTS
+    /* Special effects (experimental) */
     {"effect_mandelbrot", (PyCFunction)_effect_mandelbrot, METH_VARARGS},
     {"effect_noise", (PyCFunction)_effect_noise, METH_VARARGS},
     {"linear_gradient", (PyCFunction)_linear_gradient, METH_VARARGS},
     {"radial_gradient", (PyCFunction)_radial_gradient, METH_VARARGS},
-    {"wedge", (PyCFunction)_linear_gradient, METH_VARARGS}, /* Compatibility */
-#endif
 
-/* Drawing support stuff */
-#ifdef WITH_IMAGEDRAW
+    /* Drawing support stuff */
     {"font", (PyCFunction)_font_new, METH_VARARGS},
     {"draw", (PyCFunction)_draw_new, METH_VARARGS},
-#endif
 
-/* Experimental path stuff */
-#ifdef WITH_IMAGEPATH
+    /* Experimental path stuff */
     {"path", (PyCFunction)PyPath_Create, METH_VARARGS},
-#endif
 
-/* Experimental arrow graphics stuff */
-#ifdef WITH_ARROW
+    /* Experimental arrow graphics stuff */
     {"outline", (PyCFunction)PyOutline_Create, METH_VARARGS},
-#endif
 
     /* Resource management */
     {"get_stats", (PyCFunction)_get_stats, METH_VARARGS},
@@ -4273,13 +4905,26 @@ static PyMethodDef functions[] = {
     {"get_alignment", (PyCFunction)_get_alignment, METH_VARARGS},
     {"get_block_size", (PyCFunction)_get_block_size, METH_VARARGS},
     {"get_blocks_max", (PyCFunction)_get_blocks_max, METH_VARARGS},
+    {"get_use_block_allocator", (PyCFunction)_get_use_block_allocator, METH_VARARGS},
     {"set_alignment", (PyCFunction)_set_alignment, METH_VARARGS},
     {"set_block_size", (PyCFunction)_set_block_size, METH_VARARGS},
     {"set_blocks_max", (PyCFunction)_set_blocks_max, METH_VARARGS},
+    {"set_use_block_allocator", (PyCFunction)_set_use_block_allocator, METH_VARARGS},
     {"clear_cache", (PyCFunction)_clear_cache, METH_VARARGS},
 
     {NULL, NULL} /* sentinel */
 };
+
+extern int
+encode_setup(void);
+extern int
+decode_setup(void);
+extern int
+path_setup(void);
+extern int
+outline_setup(void);
+extern int
+display_setup(void);
 
 static int
 setup_module(PyObject *m) {
@@ -4290,28 +4935,40 @@ setup_module(PyObject *m) {
     if (PyType_Ready(&Imaging_Type) < 0) {
         return -1;
     }
-
-#ifdef WITH_IMAGEDRAW
     if (PyType_Ready(&ImagingFont_Type) < 0) {
         return -1;
     }
-
     if (PyType_Ready(&ImagingDraw_Type) < 0) {
         return -1;
     }
-#endif
     if (PyType_Ready(&PixelAccess_Type) < 0) {
         return -1;
     }
-
-    ImagingAccessInit();
+    if (encode_setup() < 0) {
+        return -1;
+    }
+    if (decode_setup() < 0) {
+        return -1;
+    }
+    if (path_setup() < 0) {
+        return -1;
+    }
+    if (outline_setup() < 0) {
+        return -1;
+    }
+    if (display_setup() < 0) {
+        return -1;
+    }
 
 #ifdef HAVE_LIBJPEG
     {
         extern const char *ImagingJpegVersion(void);
         PyObject *v = PyUnicode_FromString(ImagingJpegVersion());
-        PyDict_SetItemString(d, "jpeglib_version", v ? v : Py_None);
-        Py_XDECREF(v);
+        if (!v) {
+            return -1;
+        }
+        PyDict_SetItemString(d, "jpeglib_version", v);
+        Py_DECREF(v);
     }
 #endif
 
@@ -4319,8 +4976,11 @@ setup_module(PyObject *m) {
     {
         extern const char *ImagingJpeg2KVersion(void);
         PyObject *v = PyUnicode_FromString(ImagingJpeg2KVersion());
-        PyDict_SetItemString(d, "jp2klib_version", v ? v : Py_None);
-        Py_XDECREF(v);
+        if (!v) {
+            return -1;
+        }
+        PyDict_SetItemString(d, "jp2klib_version", v);
+        Py_DECREF(v);
     }
 #endif
 
@@ -4331,16 +4991,30 @@ setup_module(PyObject *m) {
 #define tostr1(a) #a
 #define tostr(a) tostr1(a)
         PyObject *v = PyUnicode_FromString(tostr(LIBJPEG_TURBO_VERSION));
-        PyDict_SetItemString(d, "libjpeg_turbo_version", v ? v : Py_None);
-        Py_XDECREF(v);
+        if (!v) {
+            return -1;
+        }
+        PyDict_SetItemString(d, "libjpeg_turbo_version", v);
+        Py_DECREF(v);
 #undef tostr
 #undef tostr1
     }
 #else
     have_libjpegturbo = Py_False;
 #endif
-    Py_INCREF(have_libjpegturbo);
-    PyModule_AddObject(m, "HAVE_LIBJPEGTURBO", have_libjpegturbo);
+    if (PyModule_AddObjectRef(m, "HAVE_LIBJPEGTURBO", have_libjpegturbo) < 0) {
+        return -1;
+    }
+
+    PyObject *have_mozjpeg;
+#ifdef JPEG_C_PARAM_SUPPORTED
+    have_mozjpeg = Py_True;
+#else
+    have_mozjpeg = Py_False;
+#endif
+    if (PyModule_AddObjectRef(m, "HAVE_MOZJPEG", have_mozjpeg) < 0) {
+        return -1;
+    }
 
     PyObject *have_libimagequant;
 #ifdef HAVE_LIBIMAGEQUANT
@@ -4348,14 +5022,18 @@ setup_module(PyObject *m) {
     {
         extern const char *ImagingImageQuantVersion(void);
         PyObject *v = PyUnicode_FromString(ImagingImageQuantVersion());
-        PyDict_SetItemString(d, "imagequant_version", v ? v : Py_None);
-        Py_XDECREF(v);
+        if (!v) {
+            return -1;
+        }
+        PyDict_SetItemString(d, "imagequant_version", v);
+        Py_DECREF(v);
     }
 #else
     have_libimagequant = Py_False;
 #endif
-    Py_INCREF(have_libimagequant);
-    PyModule_AddObject(m, "HAVE_LIBIMAGEQUANT", have_libimagequant);
+    if (PyModule_AddObjectRef(m, "HAVE_LIBIMAGEQUANT", have_libimagequant) < 0) {
+        return -1;
+    }
 
 #ifdef HAVE_LIBZ
     /* zip encoding strategies */
@@ -4367,27 +5045,41 @@ setup_module(PyObject *m) {
     {
         extern const char *ImagingZipVersion(void);
         PyObject *v = PyUnicode_FromString(ImagingZipVersion());
-        PyDict_SetItemString(d, "zlib_version", v ? v : Py_None);
-        Py_XDECREF(v);
+        if (!v) {
+            return -1;
+        }
+        PyDict_SetItemString(d, "zlib_version", v);
+        Py_DECREF(v);
     }
 #endif
+
+    PyObject *have_zlibng;
+#ifdef ZLIBNG_VERSION
+    have_zlibng = Py_True;
+    {
+        PyObject *v = PyUnicode_FromString(ZLIBNG_VERSION);
+        if (!v) {
+            return -1;
+        }
+        PyDict_SetItemString(d, "zlib_ng_version", v);
+        Py_DECREF(v);
+    }
+#else
+    have_zlibng = Py_False;
+#endif
+    if (PyModule_AddObjectRef(m, "HAVE_ZLIBNG", have_zlibng) < 0) {
+        return -1;
+    }
 
 #ifdef HAVE_LIBTIFF
     {
         extern const char *ImagingTiffVersion(void);
         PyObject *v = PyUnicode_FromString(ImagingTiffVersion());
-        PyDict_SetItemString(d, "libtiff_version", v ? v : Py_None);
-        Py_XDECREF(v);
-
-        // Test for libtiff 4.0 or later, excluding libtiff 3.9.6 and 3.9.7
-        PyObject *support_custom_tags;
-#if TIFFLIB_VERSION >= 20111221 && TIFFLIB_VERSION != 20120218 && \
-    TIFFLIB_VERSION != 20120922
-        support_custom_tags = Py_True;
-#else
-        support_custom_tags = Py_False;
-#endif
-        PyDict_SetItemString(d, "libtiff_support_custom_tags", support_custom_tags);
+        if (!v) {
+            return -1;
+        }
+        PyDict_SetItemString(d, "libtiff_version", v);
+        Py_DECREF(v);
     }
 #endif
 
@@ -4397,34 +5089,36 @@ setup_module(PyObject *m) {
 #else
     have_xcb = Py_False;
 #endif
-    Py_INCREF(have_xcb);
-    PyModule_AddObject(m, "HAVE_XCB", have_xcb);
+    if (PyModule_AddObjectRef(m, "HAVE_XCB", have_xcb) < 0) {
+        return -1;
+    }
 
     PyObject *pillow_version = PyUnicode_FromString(version);
-    PyDict_SetItemString(d, "PILLOW_VERSION", pillow_version ? pillow_version : Py_None);
-    Py_XDECREF(pillow_version);
+    if (!pillow_version) {
+        return -1;
+    }
+    PyDict_SetItemString(d, "PILLOW_VERSION", pillow_version);
+    Py_DECREF(pillow_version);
 
     return 0;
 }
 
+static PyModuleDef_Slot slots[] = {
+    {Py_mod_exec, setup_module},
+#ifdef Py_GIL_DISABLED
+    {Py_mod_gil, Py_MOD_GIL_NOT_USED},
+#endif
+    {0, NULL}
+};
+
 PyMODINIT_FUNC
 PyInit__imaging(void) {
-    PyObject *m;
-
     static PyModuleDef module_def = {
         PyModuleDef_HEAD_INIT,
-        "_imaging", /* m_name */
-        NULL,       /* m_doc */
-        -1,         /* m_size */
-        functions,  /* m_methods */
+        .m_name = "_imaging",
+        .m_methods = functions,
+        .m_slots = slots
     };
 
-    m = PyModule_Create(&module_def);
-
-    if (setup_module(m) < 0) {
-        Py_DECREF(m);
-        return NULL;
-    }
-
-    return m;
+    return PyModuleDef_Init(&module_def);
 }

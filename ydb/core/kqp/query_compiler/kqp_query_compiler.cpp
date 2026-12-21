@@ -1650,6 +1650,9 @@ private:
             }
 
             TKqpReadTableFullTextIndexSettings settingsObj = TKqpReadTableFullTextIndexSettings::Parse(settings.Settings().Cast());
+            if (settingsObj.IsSorted()) {
+                fullTextProto.SetSorted(true);
+            }
             if (settingsObj.ItemsLimit) {
                 auto itemsLimit = TExprBase(settingsObj.ItemsLimit);
                 if (itemsLimit.Maybe<TCoParameter>()) {
@@ -3264,14 +3267,20 @@ private:
             const auto& kmeansDesc = std::get<NKikimrKqp::TVectorIndexKmeansTreeDescription>(indexDesc->SpecializedIndexDescription);
             *proto.MutableIndexSettings() = kmeansDesc.GetSettings().Getsettings();
             proto.SetOverlapClusters(kmeansDesc.GetSettings().overlap_clusters());
-            proto.SetFullRangeHnsw(indexDesc->Type == TIndexDescription::EType::GlobalSyncHnsw
-                && indexDesc->KeyColumns.size() == 1);
+            // Prefixed index: the transform input carries the per-group root __ydb_parent.
+            if (const auto hasPrefix = vectorSearch.HasPrefix()) {
+                proto.SetHasPrefix(hasPrefix.Cast().Value() == "true");
+            }
             proto.SetLevels(std::max<ui32>(1, kmeansDesc.GetSettings().levels()));
 
             const bool withOverlap = kmeansDesc.GetSettings().overlap_clusters() > 1;
             proto.SetLevelTop(Config->KMeansTreeSearchTopSize.Get().GetOrElse(withOverlap ? 4 : 10));
             if (indexDesc->Type == TIndexDescription::EType::GlobalSyncHnsw) {
                 proto.SetHnswEfSearch(Config->HNSWEfSearch.Get().GetOrElse(NKikimr::NKMeans::DefaultHnswEfSearch));
+                if (!proto.GetHasPrefix() && proto.GetLevels() == 1) {
+                    proto.SetHnswAdaptiveProbeRatio(Config->HNSWAdaptiveProbeRatio.Get().GetOrElse(0.0));
+                    proto.SetHnswAdaptiveOneProbeEfSearch(Config->HNSWAdaptiveOneProbeEfSearch.Get().GetOrElse(0));
+                }
             }
 
             // Main table
@@ -3349,11 +3358,6 @@ private:
             // Search parameters. TopK (LIMIT) may be a literal or a query parameter;
             // a parameter is resolved to an actual value at execution time.
             SetVectorTopKLimit(proto.MutableTopK(), vectorSearch.TopK().Ptr());
-
-            // Prefixed index: the transform input carries the per-group root __ydb_parent.
-            if (vectorSearch.HasPrefix().IsValid()) {
-                proto.SetHasPrefix(vectorSearch.HasPrefix().Cast().Value() == "true");
-            }
 
             return;
         }

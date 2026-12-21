@@ -299,6 +299,11 @@ public:
         return Set_ || AbandonedUnset_;
     }
 
+    bool IsSetOK() const
+    {
+        return Set_ && ResultError_.IsOK();
+    }
+
     bool IsCanceled() const
     {
         return Canceled_;
@@ -925,7 +930,7 @@ TFuture<R> ApplyUniqueHelper(const TIntrusivePtr<TFutureState<T>>& impl, TCallba
 template <class TTimeoutOrDeadline>
 TError MakeFutureTimeoutError(TTimeoutOrDeadline timeoutOrDeadline, const TFutureTimeoutOptions& options)
 {
-    auto error = TError(NYT::EErrorCode::Timeout, "Operation timed out");
+    auto error = TError(EErrorCode::Timeout, "Operation timed out");
     if constexpr (std::is_same_v<TTimeoutOrDeadline, TDuration>) {
         error.Add("timeout", timeoutOrDeadline);
     }
@@ -935,6 +940,7 @@ TError MakeFutureTimeoutError(TTimeoutOrDeadline timeoutOrDeadline, const TFutur
     if (!options.Error.IsOK()) {
         error = options.Error.With(std::move(error));
     }
+
     return error;
 }
 
@@ -1114,6 +1120,13 @@ bool TFutureBase<T>::IsSet() const
 }
 
 template <class T>
+bool TFutureBase<T>::IsSetOK() const
+{
+    YT_ASSERT(Impl_);
+    return Impl_->IsSetOK();
+}
+
+template <class T>
 const TErrorOr<T>& TFutureBase<T>::BlockingGet() const
 {
     YT_ASSERT(Impl_);
@@ -1222,13 +1235,13 @@ TFuture<T> TFutureBase<T>::WithDeadline(
     if (deadline <= GetInstant()) {
         if (IsSet()) {
             if (GetOrCrash().IsOK()) {
-                return MakeFuture<T>(NYT::NDetail::MakeFutureTimeoutError(deadline, options));
+                return MakeFuture<T>(NDetail::MakeFutureTimeoutError(deadline, options));
             }
 
             return TFuture<T>(Impl_);
         }
 
-        auto error = NYT::NDetail::MakeFutureTimeoutError(deadline, options);
+        auto error = NDetail::MakeFutureTimeoutError(deadline, options);
         if (options.Invoker) {
             options.Invoker->Invoke(BIND_NO_PROPAGATE([cancelable = AsCancelable(), error] {
                 cancelable.Cancel(error);
@@ -1236,6 +1249,7 @@ TFuture<T> TFutureBase<T>::WithDeadline(
         } else {
             Cancel(error);
         }
+
         return MakeFuture<T>(std::move(error));
     }
 
@@ -1596,6 +1610,13 @@ bool TPromiseBase<T>::IsSet() const
 {
     YT_ASSERT(Impl_);
     return Impl_->IsSet();
+}
+
+template <class T>
+bool TPromiseBase<T>::IsSetOK() const
+{
+    YT_ASSERT(Impl_);
+    return Impl_->IsSetOK();
 }
 
 template <class T>

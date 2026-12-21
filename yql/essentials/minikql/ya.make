@@ -134,6 +134,7 @@ PEERDIR_FROM_POLICY(
     ALLOW
     yql/udfs/logs/tamus$
     yql/udfs/logs/usersessions$
+    yt/spark/yql-udf-plugin/native$
 )
 
 END()

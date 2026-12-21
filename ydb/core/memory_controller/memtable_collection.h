@@ -15,8 +15,14 @@ public:
     void SetReport(TConsumerReport report) override;
 
 private:
+    friend class TMemTableMemoryConsumersCollection;
+
+    ui64 Detach();
+
+    static constexpr i64 DetachedConsumption = -1;
+
     const std::weak_ptr<TMemTableMemoryConsumersCollection> Collection;
-    std::atomic<ui64> Consumption = 0;
+    std::atomic<i64> Consumption = 0;
 
 public:
     const TActorId Owner;
@@ -27,7 +33,8 @@ class TMemTableMemoryConsumersCollection : public std::enable_shared_from_this<T
     friend TMemTableMemoryConsumer;
 
 public:
-    TMemTableMemoryConsumersCollection(TIntrusivePtr<::NMonitoring::TDynamicCounters> counters, TIntrusivePtr<NMemory::IMemoryConsumer> memoryConsumer);
+    explicit TMemTableMemoryConsumersCollection(TIntrusivePtr<::NMonitoring::TDynamicCounters> counters);
+    ~TMemTableMemoryConsumersCollection();
 
     TIntrusivePtr<TMemTableMemoryConsumer> Register(TActorId owner, ui32 table);
 
@@ -40,18 +47,13 @@ public:
      */
     TVector<std::pair<TIntrusivePtr<TMemTableMemoryConsumer>, ui64>> SelectForCompaction(ui64 limitBytes);
 
-    ui64 GetTotalConsumption() const;
-
-    ui64 GetTotalCompacting() const;
+    TConsumerReport GetReport() const;
 
 private:
-    void ChangeTotalConsumption(ui64 delta);
-
     void ChangeTotalCompacting(ui64 delta);
 
 private:
     const TCounterPtr MemTableTotalBytesCounter, MemTableCompactingBytesCounter, MemTableCompactedBytesCounter;
-    TIntrusivePtr<NMemory::IMemoryConsumer> MemoryConsumer;
     TMap<std::pair<TActorId, ui32>, TIntrusivePtr<TMemTableMemoryConsumer>> Consumers;
     THashSet<TIntrusivePtr<TMemTableMemoryConsumer>> NonCompacting;
     THashMap<TIntrusivePtr<TMemTableMemoryConsumer>, ui64> Compacting;

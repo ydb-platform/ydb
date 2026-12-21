@@ -3,6 +3,7 @@
 #include <ydb/core/protos/flat_scheme_op.pb.h>
 #include <ydb/core/protos/index_builder.pb.h>
 #include <ydb/core/base/appdata_fwd.h>
+#include <ydb/core/scheme/scheme_pathid.h>
 
 #include <util/generic/string.h>
 #include <util/generic/vector.h>
@@ -14,6 +15,8 @@ namespace NKikimr::NKqp::NSchemeHelpers {
 bool ValidateColumnBuildAlter(const NKikimrSchemeOp::TModifyScheme& modifyScheme,
     const NKikimrIndexBuilder::TColumnBuildSettings& buildSettings,
     Ydb::StatusIds::StatusCode& code, TString& error);
+
+void SetAlterTableVersionGuard(NKikimrSchemeOp::TModifyScheme& modifyScheme, const TPathId& pathId, ui64 schemaVersion);
 
 TString CanonizePath(const TString& path);
 

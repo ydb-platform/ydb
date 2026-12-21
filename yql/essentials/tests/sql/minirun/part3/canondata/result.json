@@ -699,6 +699,20 @@
             "uri": "https://{canondata_backend}/1936947/428a515e6005d3e7872b2eaede45355a5e091aea/resource.tar.gz#test.test_join-inmem_by_uncomparable_tuples-default.txt-Results_/results.txt"
         }
     ],
+    "test.test[join-yqlselect_using_fallback--Debug]": [
+        {
+            "checksum": "cdad0a85a8bad476939bd70ab1d835c8",
+            "size": 3828,
+            "uri": "https://{canondata_backend}/1781765/209c5443eb35a67f38b2ba7c04cfdd5e6530b15b/resource.tar.gz#test.test_join-yqlselect_using_fallback--Debug_/opt.yql"
+        }
+    ],
+    "test.test[join-yqlselect_using_fallback--Results]": [
+        {
+            "checksum": "b512339e3800131e547da9bb0f2a1985",
+            "size": 7024,
+            "uri": "https://{canondata_backend}/1781765/209c5443eb35a67f38b2ba7c04cfdd5e6530b15b/resource.tar.gz#test.test_join-yqlselect_using_fallback--Results_/results.txt"
+        }
+    ],
     "test.test[json-json_value/common_syntax-default.txt-Debug]": [
         {
             "checksum": "1e904ab9cba7c715f1dbc3d66932da64",
@@ -1106,6 +1120,20 @@
             "checksum": "799f077c0cb83d8adb45f5f139c4353e",
             "size": 1586,
             "uri": "https://{canondata_backend}/1936947/428a515e6005d3e7872b2eaede45355a5e091aea/resource.tar.gz#test.test_select_yql-join_implicit_using_right-default.txt-Results_/results.txt"
+        }
+    ],
+    "test.test[select_yql-join_using_unused_keys-default.txt-Debug]": [
+        {
+            "checksum": "9f394e0526e18509a74ab106b12286c1",
+            "size": 3350,
+            "uri": "https://{canondata_backend}/1781765/209c5443eb35a67f38b2ba7c04cfdd5e6530b15b/resource.tar.gz#test.test_select_yql-join_using_unused_keys-default.txt-Debug_/opt.yql"
+        }
+    ],
+    "test.test[select_yql-join_using_unused_keys-default.txt-Results]": [
+        {
+            "checksum": "13039a4489ccabebe3efeb4dc00ba072",
+            "size": 7309,
+            "uri": "https://{canondata_backend}/1781765/209c5443eb35a67f38b2ba7c04cfdd5e6530b15b/resource.tar.gz#test.test_select_yql-join_using_unused_keys-default.txt-Results_/results.txt"
         }
     ],
     "test.test[select_yql-join_v1_compat_implicit_using_scope-default.txt-Debug]": [

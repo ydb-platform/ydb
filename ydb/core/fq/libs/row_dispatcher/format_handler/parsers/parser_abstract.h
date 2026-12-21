@@ -12,12 +12,30 @@
 
 namespace NFq::NRowDispatcher {
 
+// Failed cells are unavailable, not optional nulls. Views live only during
+// OnParsedData(), just like GetOffsets(). Row indexes refer to that common batch.
+struct TColumnFailure {
+    ui64 Row;
+    TStatus Status;
+};
+
+struct TParsedColumnView {
+    std::span<NYql::NUdf::TUnboxedValue> Values;
+    std::span<const TColumnFailure> Failures;
+};
+
 class IParsedDataConsumer: public TThrRefBase {
 public:
     using TPtr = TIntrusivePtr<IParsedDataConsumer>;
 
 public:
     virtual const TVector<TSchemaColumn>& GetColumns() const = 0;
+
+    // Opt into dense values with row-level failures. Legacy consumers retain
+    // aggregate strict errors and whole-row compaction in skip mode.
+    virtual bool SupportsColumnErrors() const {
+        return false;
+    }
 
     virtual void OnParsingError(TStatus status) = 0;
     virtual void OnParsedData(ui64 numberRows) = 0;
@@ -39,6 +57,14 @@ public:
     virtual std::optional<ui64> GetLastMessageOffset() const = 0;
 
     virtual TValueStatus<std::span<NYql::NUdf::TUnboxedValue>> GetParsedColumn(ui64 columnId) = 0;
+
+    virtual TValueStatus<TParsedColumnView> GetParsedColumnView(ui64 columnId) {
+        auto values = GetParsedColumn(columnId);
+        if (values.IsFail()) {
+            return values.GetError();
+        }
+        return TParsedColumnView{ values.DetachResult(), {} };
+    }
 
     virtual void FillStatistics(TFormatHandlerStatistic& statistic) = 0;
 };

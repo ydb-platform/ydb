@@ -428,6 +428,102 @@ protected:
 }   // anonymous namespace
 
 Y_UNIT_TEST_SUITE(TestJsonParser) {
+    Y_UNIT_TEST_F(ColumnFailureViewsAndQuotaRecovery, TJsonParserFixture) {
+        class TConsumer: public IParsedDataConsumer {
+        public:
+            TVector<TSchemaColumn> Columns = { { "v", "[DataType; Int32]" }, { "v", "[DataType; Int64]" }, { "r", "[DataType; String]" },
+                { "o", "[OptionalType; [DataType; String]]" } };
+            std::function<void()> Data;
+            std::function<void(TStatus)> Error;
+
+            bool SupportsColumnErrors() const override {
+                return true;
+            }
+
+            const TVector<TSchemaColumn>& GetColumns() const override {
+                return Columns;
+            }
+
+            void OnParsedData(ui64) override {
+                Data();
+            }
+
+            void OnParsingError(TStatus status) override {
+                Error(std::move(status));
+            }
+        };
+
+        for (bool skip : { false, true }) {
+            auto manager = std::make_shared<NYql::NDq::TGuaranteeQuotaManager>(32_MB, 32_MB);
+            Config.MemoryQuotaManager = manager;
+            Config.SkipErrors = skip;
+            TCountersDesc counters;
+            auto consumer = MakeIntrusive<TConsumer>();
+            auto parser = CheckSuccess(CreateJsonParser(consumer, Config, counters));
+            bool badBatch = true;
+            bool expectOverload = false;
+            size_t callbacks = 0;
+            consumer->Error = [&](TStatus status) {
+                UNIT_ASSERT(expectOverload);
+                CheckError(status, EStatusId::OVERLOADED, "Row dispatcher memory limit exceeded");
+                ++callbacks;
+            };
+            consumer->Data = [&] {
+                ++callbacks;
+                auto narrow = CheckSuccess(parser->GetParsedColumnView(0));
+                auto wide = CheckSuccess(parser->GetParsedColumnView(1));
+                auto required = CheckSuccess(parser->GetParsedColumnView(2));
+                auto optional = CheckSuccess(parser->GetParsedColumnView(3));
+                UNIT_ASSERT(wide.Failures.empty());
+                UNIT_ASSERT(optional.Failures.empty());
+                for (const auto& value : optional.Values) {
+                    UNIT_ASSERT(!value);
+                }
+                if (badBatch) {
+                    UNIT_ASSERT_VALUES_EQUAL(narrow.Values.size(), 3);
+                    UNIT_ASSERT_VALUES_EQUAL(narrow.Failures.size(), 1);
+                    UNIT_ASSERT_VALUES_EQUAL(narrow.Failures[0].Row, 0);
+                    UNIT_ASSERT(narrow.Failures[0].Status.GetErrorMessage().Contains("offset 42"));
+                    UNIT_ASSERT(!narrow.Values[0]);
+                    UNIT_ASSERT_VALUES_EQUAL(narrow.Values[1].Get<i32>(), 2);
+                    UNIT_ASSERT_VALUES_EQUAL(wide.Values[0].Get<i64>(), 2147483648LL);
+                    UNIT_ASSERT_VALUES_EQUAL(required.Failures.size(), 1);
+                    UNIT_ASSERT_VALUES_EQUAL(required.Failures[0].Row, 1);
+                    UNIT_ASSERT(required.Failures[0].Status.GetErrorMessage().Contains("offset 43"));
+                    UNIT_ASSERT(!required.Values[1]);
+                    UNIT_ASSERT_VALUES_EQUAL(parser->GetOffsets()[2], 44);
+                    if (!skip) {
+                        UNIT_ASSERT(parser->GetParsedColumn(0).IsFail());
+                    }
+                } else {
+                    UNIT_ASSERT(narrow.Failures.empty());
+                    UNIT_ASSERT(required.Failures.empty());
+                    UNIT_ASSERT_VALUES_EQUAL(narrow.Values.size(), 1);
+                    UNIT_ASSERT_VALUES_EQUAL(narrow.Values[0].Get<i32>(), 4);
+                }
+            };
+            const std::vector<TMessageStreamRecord> bad{ GetRecord(42, R"({"v":2147483648,"r":"ok"})"), GetRecord(43, R"({"v":2})"),
+                GetRecord(44, R"({"v":3,"r":"ok"})") };
+            parser->ParseRecords(bad);
+            badBatch = false;
+            parser->ParseRecords({ GetRecord(45, R"({"v":4,"r":"ok"})") });
+            {
+                TMemoryQuota competing(manager);
+                competing.Reserve(32_MB - manager->GetCurrentQuota());
+                expectOverload = true;
+                parser->ParseRecords(bad);
+                expectOverload = false;
+            }
+            badBatch = true;
+            parser->ParseRecords(bad);
+            UNIT_ASSERT_VALUES_EQUAL(callbacks, 4);
+            UNIT_ASSERT_VALUES_EQUAL(
+                counters.ReadGroupSubgroup->GetSubgroup("component", "MemoryQuota")->GetCounter("JsonColumnFailureMemory")->Val(), 0);
+            parser.Reset();
+            UNIT_ASSERT_VALUES_EQUAL(manager->GetCurrentQuota(), 0);
+        }
+    }
+
     Y_UNIT_TEST_F(SharedProjectionJsonPairs, TJsonParserFixture) {
         for (const auto& type :
             TVector<TString>{ "[OptionalType; [StructType; [[a; [DataType; String]]; [b; [OptionalType; [DataType; Int64]]]]]]",

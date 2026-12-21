@@ -15699,6 +15699,7 @@ void ExportImportMaterializedIndexes(bool isFs, bool encrypted,
 struct TComplexIndexBackupOptions {
     bool Prefixed = false;
     bool ToggleCompactForExport = false;
+    TStringBuf CorruptEncryptedIndexFile = {};
 };
 
 void ExportImportComplexIndex(bool isFs, NKikimrSchemeOp::EIndexType type, const TComplexIndexBackupOptions& options = {}) {
@@ -15709,6 +15710,9 @@ void ExportImportComplexIndex(bool isFs, NKikimrSchemeOp::EIndexType type, const
         || type == NKikimrSchemeOp::EIndexTypeGlobalFulltextCompactRelevance;
     TTestEnv env(runtime, TTestEnvOptions().EnableIndexMaterialization(true).EnableCompactFulltextIndex(compact));
     ConfigureIndexBackup(runtime, isFs);
+    if (options.CorruptEncryptedIndexFile) {
+        runtime.GetAppData().FeatureFlags.SetEnableBackupTableChecksum(true);
+    }
     ui64 txId = 100;
 
     TestCreateTable(runtime, ++txId, "/MyRoot", Sprintf(R"(
@@ -15773,6 +15777,49 @@ void ExportImportComplexIndex(bool isFs, NKikimrSchemeOp::EIndexType type, const
         TestImport(runtime, ++txId, "/MyRoot", storage.ImportRequest(mode, {restoredPath}));
         env.TestWaitNotification(runtime, txId);
     };
+    if (options.CorruptEncryptedIndexFile) {
+        const auto metadata =
+            NBackup::TMetadata::Deserialize(storage.ReadBackupFile("backup/metadata.json"));
+        UNIT_ASSERT(metadata.IsTableChecksumEnabled());
+        UNIT_ASSERT(metadata.GetIndexes());
+        const auto& indexes = *metadata.GetIndexes();
+        const auto docs = FindIf(indexes, [](const auto& entry) {
+            return entry.ImplTablePrefix == "index1/indexImplDocsTable";
+        });
+        UNIT_ASSERT(docs != indexes.end());
+        const TString path = TStringBuilder()
+            << "backup/"
+            << docs->ExportPrefix
+            << "/"
+            << options.CorruptEncryptedIndexFile;
+        UNIT_ASSERT(!storage.Read(path).empty());
+        storage.Write(path, "invalid ciphertext");
+
+        TVector<TString> builds;
+        auto observer = ObserveIndexBuilds(runtime, builds);
+        restore("/MyRoot/Compatible", TSettings::INDEX_POPULATION_MODE_AUTO);
+        const auto failed = TestGetImport(runtime, txId, "/MyRoot", Ydb::StatusIds::CANCELLED);
+        UNIT_ASSERT_STRING_CONTAINS(
+            NYql::IssuesFromMessageAsString(failed.GetResponse().GetEntry().GetIssues()),
+            path + ": File is corrupted");
+        UNIT_ASSERT(builds.empty());
+
+        runtime.GetAppData().FeatureFlags.SetEnableCompactFulltextIndex(false);
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        const TString restoredPath = "/MyRoot/Incompatible";
+        restore(restoredPath, TSettings::INDEX_POPULATION_MODE_AUTO);
+        TestGetImport(runtime, txId, "/MyRoot", Ydb::StatusIds::SUCCESS);
+        UNIT_ASSERT_VALUES_EQUAL(builds, (TVector<TString>{ "index1" }));
+        CheckRestoredRows(runtime, restoredPath, "", rowCount);
+        TestDescribeResult(
+            DescribePrivatePath(runtime, restoredPath + "/index1"),
+            {
+                NLs::PathExist,
+                NLs::IndexType(NKikimrSchemeOp::EIndexTypeGlobalFulltextRelevance),
+                NLs::IndexState(NKikimrSchemeOp::EIndexStateReady),
+            });
+        return;
+    }
     const auto implTables = NTableIndex::GetImplTables(type, indexColumns);
     for (const bool directImport : {false, true}) {
         runtime.GetAppData().FeatureFlags.SetEnableDataShardDirectPartImport(directImport);
@@ -16162,6 +16209,18 @@ Y_UNIT_TEST_SUITE(TEncryptedMaterializedIndexTests) {
             ? (Relevance ? NKikimrSchemeOp::EIndexTypeGlobalFulltextCompactRelevance : NKikimrSchemeOp::EIndexTypeGlobalFulltextCompact)
             : (Relevance ? NKikimrSchemeOp::EIndexTypeGlobalFulltextRelevance : NKikimrSchemeOp::EIndexTypeGlobalFulltextPlain);
         ExportImportComplexIndex(false, type);
+    }
+
+    Y_UNIT_TEST(AutoDefersIndexMetadataDecryptionError) {
+        ExportImportComplexIndex(
+            false, NKikimrSchemeOp::EIndexTypeGlobalFulltextCompactRelevance,
+            { .CorruptEncryptedIndexFile = "metadata.json.enc" });
+    }
+
+    Y_UNIT_TEST(AutoDefersIndexTableChecksumDecryptionError) {
+        ExportImportComplexIndex(
+            false, NKikimrSchemeOp::EIndexTypeGlobalFulltextCompactRelevance,
+            { .CorruptEncryptedIndexFile = "table_checksum.json.enc" });
     }
 
     Y_UNIT_TEST_FLAG(DataShardWithoutIndexPrefixes, IsFs) {

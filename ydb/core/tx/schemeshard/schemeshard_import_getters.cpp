@@ -237,7 +237,7 @@ protected:
                 result.assign(buffer.Data(), buffer.Size());
                 return true;
             } catch (const std::exception& ex) {
-                Reply(Ydb::StatusIds::BAD_REQUEST, TStringBuilder() << CurrentRequestKey << ": " << ex.what());
+                ReplyInvalidBackup(TStringBuilder() << CurrentRequestKey << ": " << ex.what());
                 return false;
             }
         }

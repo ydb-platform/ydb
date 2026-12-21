@@ -211,7 +211,6 @@ public:
         const auto now = NowFor(options.Promote);
         const bool countAccess = options.Warmup != EWarmupAttributionMode::Warmup;
         TQueryCacheRead read{};
-        bool accepted = true;
         {
             TDropped dropped;
             TGuard<TAdaptiveLock> guard(Lock);
@@ -221,16 +220,22 @@ public:
                 read.Record = entry->Record;
             }
             if (entry && !options.HasExpensiveFilter) {
-                accepted = options.Accept(read.Record);
-                if (accepted && countAccess && read.Record.GetPlan()) {
+                if (!options.Accept(read.Record)) {
+                    read.Record = {};
+                    return read;
+                }
+                if (countAccess && read.Record.GetPlan()) {
                     ++entry->AccessCount;
                 }
             }
         }
         if (read.Record && options.HasExpensiveFilter) {
             // Validate session-local names outside the shared lock. Count only the same publication.
-            accepted = options.Accept(read.Record);
-            if (auto plan = read.Record.GetPlan(); accepted && plan && countAccess) {
+            if (!options.Accept(read.Record)) {
+                read.Record = {};
+                return read;
+            }
+            if (auto plan = read.Record.GetPlan(); plan && countAccess) {
                 TDropped dropped;
                 TGuard<TAdaptiveLock> guard(Lock);
                 auto* entry = FindEntryLocked(plan->Uid, false, now, dropped);
@@ -239,18 +244,17 @@ public:
                 }
             }
         }
-        if (!accepted) {
-            read.Record = {};
-        }
-        const auto plan = read.Record.GetPlan();
-        // A graph still requires compilation, so only an accepted physical plan is a hit.
-        if (Counters && (plan || options.CountMiss)) {
-            Counters->ReportQueryCacheHit(options.DbCounters, bool(plan));
-        }
-        if (accepted && (plan || !read.Record)) {
+        auto plan = read.Record.GetPlan();
+        if (plan || !read.Record) {
             read.CountWarmup = ObserveWarmupLookup(options.Warmup, plan);
         }
         return read;
+    }
+
+    void ReportLookup(const TKqpDbCountersPtr& dbCounters, bool hit) const override {
+        if (Counters) {
+            Counters->ReportQueryCacheHit(dbCounters, hit);
+        }
     }
 
     bool EraseIfCurrent(const TString& uid, const TQueryCacheEntryToken& expected) override {

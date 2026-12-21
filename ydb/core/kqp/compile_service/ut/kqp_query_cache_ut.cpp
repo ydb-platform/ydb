@@ -1,3 +1,4 @@
+#include <ydb/core/base/counters.h>
 #include <ydb/core/kqp/ut/common/kqp_compile_cache_helpers.h>
 #include <ydb/core/kqp/compile_service/kqp_compile_service.h>
 #include <ydb/core/kqp/query_data/kqp_prepared_query.h>
@@ -161,12 +162,31 @@ struct TLookupFixture {
     }
 
     TKqpLogRuntime Runtime;
-    TIntrusivePtr<TKqpCounters> Counters = MakeIntrusive<TKqpCounters>(MakeIntrusive<::NMonitoring::TDynamicCounters>());
+    ::NMonitoring::TDynamicCounterPtr Root = MakeIntrusive<::NMonitoring::TDynamicCounters>();
+    TIntrusivePtr<TKqpCounters> Counters = MakeIntrusive<TKqpCounters>(Root);
 };
 
 } // namespace
 
 Y_UNIT_TEST_SUITE(KqpQueryCache) {
+
+    Y_UNIT_TEST_TWIN(LookupCountersHaveOneOwner, V2) {
+        TClockFixture clock;
+        TLookupFixture lookup;
+        // Give the caller and cache different counters so a hit attributed to the wrong one is visible.
+        auto root = MakeIntrusive<::NMonitoring::TDynamicCounters>();
+        auto counters = MakeIntrusive<TKqpCounters>(root);
+        auto cache = CreateKqpQueryCache(V2, 1, TDuration::Zero(), counters);
+        cache->Publish(MakeResult("p", "SELECT 1"), {.OnMiss = ECacheMissPolicy::Insert});
+        UNIT_ASSERT(lookup.ByText(*cache, "SELECT 1", "user@builtin").GetPlan());
+        const auto hits = [](const auto& group) {
+            return GetServiceCounters(group, "ydb")->GetNamedCounter("name", "table.query.compilation.cache_hits", true)->Val();
+        };
+        UNIT_ASSERT_VALUES_EQUAL(hits(root), V2 ? 1 : 0);
+        UNIT_ASSERT_VALUES_EQUAL(hits(lookup.Root), V2 ? 0 : 1);
+        UNIT_ASSERT_VALUES_EQUAL(counters->CompileQueryCacheSize->Val(), V2 ? 1 : 0);
+        UNIT_ASSERT_VALUES_EQUAL(lookup.Counters->CompileQueryCacheSize->Val(), V2 ? 0 : 1);
+    }
 
     Y_UNIT_TEST_TWIN(EntriesAndIndexes, V2) {
         TClockFixture clock;

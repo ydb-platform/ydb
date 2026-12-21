@@ -2863,6 +2863,41 @@ Y_UNIT_TEST_SUITE(TSchemeShardExportTableSchemeSnapshotTests) {
         test.Forget(exportId);
     }
 
+    Y_UNIT_TEST_TWIN(LegacyBackupRejectsIndexAddedAfterCopy, IsFs) {
+        TExportEnv test(IsFs, &CreateFlatTxSchemeShard, TTestEnvOptions().EnableIndexMaterialization(true));
+        test.CreateTable();
+
+        TDelayedCopy copy(test);
+        const auto exportId = test.Export("include_index_data: true");
+        copy.WaitForCopy(ESnapshotCapture::Disabled);
+        UNIT_ASSERT_VALUES_EQUAL(test.SnapshotCount(), 0);
+        test.BuildGlobalIndex("new_index");
+        copy.RebootAndResume();
+
+        const auto entry = test.WaitForExport(exportId, Ydb::StatusIds::CANCELLED);
+        UNIT_ASSERT_STRING_CONTAINS(entry.GetIssues(0).message(), "missing export item or copy for new_index/indexImplTable");
+        UNIT_ASSERT(!test.HasFile("scheme.pb"));
+        UNIT_ASSERT(!test.HasExportCompletionMarker());
+        test.Forget(exportId);
+    }
+
+    Y_UNIT_TEST_TWIN(LegacyBackupExportsPlannedIndex, IsFs) {
+        TExportEnv test(IsFs, &CreateFlatTxSchemeShard, TTestEnvOptions().EnableIndexMaterialization(true));
+        test.CreateIndexedTable();
+
+        TDelayedCopy copy(test);
+        const auto exportId = test.Export("include_index_data: true");
+        copy.WaitForCopy(ESnapshotCapture::Disabled);
+        UNIT_ASSERT_VALUES_EQUAL(test.SnapshotCount(), 0);
+        copy.RebootAndResume();
+
+        test.WaitForExport(exportId);
+        UNIT_ASSERT_VALUES_EQUAL(test.ReadScheme().indexes_size(), 1);
+        UNIT_ASSERT(test.HasFile("index/indexImplTable/scheme.pb"));
+        UNIT_ASSERT(test.HasFile("index/indexImplTable/data_00.csv"));
+        test.Forget(exportId);
+    }
+
     Y_UNIT_TEST_TWIN(ExportWithIndexDataPreservesLocalIndex, IsFs) {
         TExportEnv test(IsFs, &CreateFlatTxSchemeShard, TTestEnvOptions().EnableIndexMaterialization(true));
         test.Runtime.GetAppData().FeatureFlags.SetEnableLocalIndexAsSchemeObject(true);

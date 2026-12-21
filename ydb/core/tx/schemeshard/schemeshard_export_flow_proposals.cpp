@@ -201,6 +201,27 @@ static TString CheckTableIndexCopies(const TPath& copy, TStringBuf sourcePath, c
     return {};
 }
 
+static TString CheckLegacyTableIndexCopies(const TPath& copy, const TExportInfo& exportInfo, ui32 itemIdx,
+        const NKikimrSchemeOp::TTableDescription& table) {
+    // The index items are appended after the user items in parent order.
+    const auto& items = exportInfo.Items;
+    const auto indexItems = std::ranges::partition_point(items, [](const auto& item) {
+        return item.ParentIdx == Max<ui32>();
+    });
+    const auto implItems = std::ranges::equal_range(indexItems, items.end(), itemIdx, {}, &TExportInfo::TItem::ParentIdx);
+    THashSet<TStringBuf> planned;
+    for (const auto& item : implItems) {
+        planned.insert(item.SourcePathName);
+    }
+
+    try {
+        return CheckTableIndexCopies(copy, items[itemIdx].SourcePathName, table, &planned,
+            GetPersistedIndexExportPrefixes(exportInfo, itemIdx));
+    } catch (const yexception& e) {
+        return TStringBuilder() << "Cannot validate indexes in live source scheme: " << e.what();
+    }
+}
+
 TString CheckMaterializedIndexCopies(TSchemeShard* ss, const TExportInfo& exportInfo) {
     if (!exportInfo.IncludeIndexData) {
         return {};
@@ -659,7 +680,7 @@ static bool ValidateColumnTableDescription(TSchemeShard* ss, const TPathId& copy
 }
 
 static bool FillTableDescription(TSchemeShard* ss, NKikimrSchemeOp::TBackupTask& task, const TPath& sourcePath, const TPath& exportItemPath,
-        const TExportInfo& exportInfo, TString& error) {
+        const TExportInfo& exportInfo, ui32 itemIdx, TString& error) {
     error.clear();
     const bool isYt = exportInfo.Kind == TExportInfo::EKind::YT;
     const auto* snapshot = FindTableSchemeSnapshot(ss, exportItemPath);
@@ -716,6 +737,15 @@ static bool FillTableDescription(TSchemeShard* ss, NKikimrSchemeOp::TBackupTask&
         return false;
     }
 
+    if (!isYt && !hasCapturedSnapshot && exportInfo.IncludeIndexData
+        && exportInfo.Items[itemIdx].SourcePathType == NKikimrSchemeOp::EPathTypeTable)
+    {
+        error = CheckLegacyTableIndexCopies(exportItemPath, exportInfo, itemIdx, description.GetTable());
+        if (error) {
+            return false;
+        }
+    }
+
     task.MutableTable()->Swap(&description);
     task.MutableChangefeedUnderlyingTopics()->CopyFrom(snapshot->GetChangefeedUnderlyingTopics());
     return true;
@@ -764,7 +794,7 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> BackupPropose(
     modifyScheme.SetWorkingDir(parentPath.PathString());
     auto& task = *modifyScheme.MutableBackup();
     task.SetTableName(tableName);
-    if (!FillTableDescription(ss, task, TPath::Init(item.SourcePathId, ss), copyPath, exportInfo, error)) {
+    if (!FillTableDescription(ss, task, TPath::Init(item.SourcePathId, ss), copyPath, exportInfo, itemIdx, error)) {
         return nullptr;
     }
     if (copyPath.IsResolved() && !copyPath.IsDeleted()) {

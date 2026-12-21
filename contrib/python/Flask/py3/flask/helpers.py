@@ -1,5 +1,5 @@
 import os
-import pkgutil
+import importlib.util
 import socket
 import sys
 import typing as t
@@ -607,13 +607,15 @@ def get_root_path(import_name: str) -> str:
     if mod is not None and hasattr(mod, "__file__") and mod.__file__ is not None:
         return os.path.dirname(os.path.abspath(mod.__file__))
 
-    # Next attempt: check the loader.
-    loader = pkgutil.get_loader(import_name)
+    if import_name == "__main__":
+        return os.getcwd()
 
-    # Loader does not exist or we're referring to an unloaded main
-    # module or a main module without path (interactive sessions), go
-    # with the current working directory.
-    if loader is None or import_name == "__main__":
+    # Next attempt: check the loader.
+    spec = importlib.util.find_spec(import_name)
+    loader = spec.loader if spec is not None else None
+
+    # Loader does not exist, go with the current working directory.
+    if loader is None:
         return os.getcwd()
 
     if hasattr(loader, "get_filename"):

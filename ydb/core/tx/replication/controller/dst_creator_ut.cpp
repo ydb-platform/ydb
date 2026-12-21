@@ -2620,6 +2620,38 @@ Y_UNIT_TEST_SUITE(DstCreator) {
         UNIT_ASSERT_VALUES_EQUAL(ev->Get()->DstPathId, env.GetPathId("/Root/Dst/by_value/indexImplTable"));
     }
 
+    Y_UNIT_TEST(InitialScanRefusesUnmarkedIndexTableOlderThanReplication) {
+        // given
+        TFeatureFlags flags;
+        flags.SetEnableChangefeedsOnIndexTables(true);
+        TEnv env(flags);
+        CreateIndexedPair(env, true);
+        UNIT_ASSERT_VALUES_EQUAL(env.MkDir("/Root", "Replication"), NMsgBusProxy::MSTATUS_OK);
+
+        // when
+        env.GetRuntime().Register(CreateDstCreator({
+            .Parent = env.GetSender(),
+            .SchemeShardId = env.GetSchemeshardId("/Root"),
+            .Proxy = env.GetYdbProxy(),
+            .Database = "/Root",
+            .PathId = env.GetPathId("/Root/Replication"),
+            .ReplicationId = 1,
+            .TargetId = 2,
+            .Kind = TReplication::ETargetKind::IndexTable,
+            .SrcPath = "/Root/Source/by_value/indexImplTable",
+            .DstPath = "/Root/Dst/by_value/indexImplTable",
+            .Mode = EReplicationMode::ReadOnly,
+            .Consistency = EConsistencyLevel::Row,
+            .InitialScan = true,
+            .DesiredState = TReplication::EState::Ready,
+        }));
+        const auto ev = env.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvCreateDstResult>(env.GetSender());
+
+        // then
+        UNIT_ASSERT_VALUES_EQUAL_C(ev->Get()->Status, NKikimrScheme::StatusPreconditionFailed, ev->Get()->Error);
+        UNIT_ASSERT_STRING_CONTAINS(ev->Get()->Error, "not owned by this replication");
+    }
+
     // An index that appeared after the round's describe has no target: a READY copy would stay empty.
     Y_UNIT_TEST(StrictOwnershipRefusesIndexWithoutTarget) {
         TFeatureFlags flags;

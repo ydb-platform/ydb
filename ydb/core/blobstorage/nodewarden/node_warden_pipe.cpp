@@ -99,8 +99,8 @@ void TNodeWarden::SendRegisterNode() {
         // A virtual bridge member has no local VSlots from which BSC could recover its subscription.
         // An outstanding lookup may also have lost its reply when the pipe disconnected.
         const bool virtualMember = type == EGroupConfigurationType::Virtual && (!group.Info || group.Info->GetBridgePileId());
-        if ((group.ProxyId || group.MustSubscribe) && (type == EGroupConfigurationType::Dynamic || virtualMember) &&
-                (!group.Info || group.Info->DecommitStatus != NKikimrBlobStorage::TGroupDecommitStatus::DONE)) {
+        // A dynamic group can become physical again after decommission.
+        if ((group.ProxyId || group.MustSubscribe) && (type == EGroupConfigurationType::Dynamic || virtualMember)) {
             subscribedGroups.push_back(groupId);
             generations.push_back(group.Info ? group.Info->GroupGeneration : 0);
         }

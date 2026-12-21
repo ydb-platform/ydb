@@ -94,7 +94,29 @@ public:
                 << ": " << NKikimrScheme::EStatus_Name(Ev->Get()->Status)
                 << ", " << Ev->Get()->Error);
 
-            Self->SetReplicationError(*Replication, *target);
+            const auto desired = Replication->GetDesiredState();
+            // A failed PAUSE detach leaves the topic mirror running: the replication is not paused.
+            const bool replicationEnding = desired == TReplication::EState::Done
+                || desired == TReplication::EState::Paused
+                || Replication->GetState() == TReplication::EState::Removing;
+            TSchemaObject* object = nullptr;
+            if (!replicationEnding && !FailsReplicationOnObjectError()) {
+                object = Self->FindSchemaObject(*Replication, *target);
+            }
+            if (object) {
+                // Only this object fails: schema-sync rounds go on.
+                object->Issue = target->GetIssue();
+                NIceDb::TNiceDb db(txc.DB);
+                PersistSchemaObject(db, rid, *object);
+                // This target may have been the last one a resume waited for.
+                if (Replication->GetState() != desired && desired == TReplication::EState::Ready
+                    && !Self->DeferredAlters.contains(rid) && Replication->CheckAlterDone())
+                {
+                    Replication->SetState(desired);
+                }
+            } else {
+                Self->SetReplicationError(*Replication, *target);
+            }
 
             YDB_LOG_ERROR_CTX(ctx, "Alter dst error",
                 {"rid", rid},

@@ -89,6 +89,9 @@ void TTester::Setup(TTestActorRuntime& runtime, TVector<TIntrusivePtr<NFake::TPr
     app.AddDomain(domain.Release());
     const bool mockDisk = !dsProxies.empty();
     SetupTabletServices(runtime, &app, mockDisk, {}, nullptr, false, std::move(dsProxies));
+    if (!runtime.IsRealThreads()) {
+        SetFakeMediatorAutoAdvance(runtime, true);
+    }
 
     // No LongTxService actor is created in this basic test runtime, so install a stand-in registry with a
     // live OldestCollectionTime; otherwise TRegistryScanSnapshotGuard sees a frozen Zero freshness and

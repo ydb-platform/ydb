@@ -777,6 +777,7 @@ message TUpdateBlobDepotS3 {
 
 message TRecommissionGroups {
     repeated uint32 GroupIds = 1;
+    optional bool Cancel = 2;
 }
 
 message TInferPDiskSlotCountForDriveTypeSettings {
@@ -1015,6 +1016,7 @@ message TBaseConfig {
         uint64 BlobDepotId = 3;
         string ErrorReason = 4;
         NKikimrBlobStorage.TGroupDecommitStatus.E DecommitStatus = 5;
+        optional string RecommissionPhase = 6;
     }
     message TGroup {
         uint32 GroupId = 1;

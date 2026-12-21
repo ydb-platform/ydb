@@ -320,6 +320,17 @@ namespace NKikimr::NStorage {
                     ? DsProxyPerPoolCounters->GetPoolCounters(info->GetStoragePoolName(), info->GetDeviceType())
                     : nullptr;
 
+                if (info && group.AgentTabletId && TGroupID(groupId).ConfigurationType() == EGroupConfigurationType::Dynamic &&
+                        group.AgentTabletId != info->BlobDepotId) {
+                    // We may have missed the entire restore, or even the start of another decommission.
+                    // Publish the new service before retiring the agent and its private proxy.
+                    const TActorId old = group.ProxyId;
+                    group.AgentTabletId.reset();
+                    group.AgentHasProxy = false;
+                    group.InlinePileProxy = false;
+                    StartLocalProxy(groupId);
+                    Send(old, new TEvents::TEvPoison);
+                }
                 if (info && !info->IsInlinePile() && info->IsBridged()) {
                     // the group has lost its inline pile, the bridge proxy stops the DS proxy of that pile itself
                     group.InlinePileProxy = false;
@@ -328,16 +339,17 @@ namespace NKikimr::NStorage {
                     // the group has just been converted into the bridged one, it becomes an inline pile; put bridge
                     // proxy in front of the running DS proxy, the latter will serve the inline pile; this also happens
                     // when the proxy was started before the group info arrived
-                    Y_ABORT_UNLESS(!group.AgentProxy);
+                    Y_ABORT_UNLESS(!group.AgentTabletId);
                     group.InlinePileProxy = true;
                     TActorSystem *as = TActivationContext::ActorSystem();
                     group.ProxyId = Register(CreateInlinePileBridgeProxyActor(info, group.ProxyId), TMailboxType::ReadAsFilled,
                         AppData()->SystemPoolId);
                     as->RegisterLocalService(MakeBlobStorageProxyID(groupId), group.ProxyId);
                 }
-                if (info && info->BlobDepotId.value_or(0) && !group.AgentProxy) {
+                if (info && info->BlobDepotId.value_or(0) && !group.AgentTabletId) {
                     // re-register proxy as an agent; for inline pile, the agent is put in front of the bridge proxy
-                    group.AgentProxy = true;
+                    group.AgentTabletId = info->BlobDepotId;
+                    group.AgentHasProxy = true;
                     TActorSystem *as = TActivationContext::ActorSystem();
                     group.ProxyId = Register(NBlobDepot::CreateBlobDepotAgent(groupId, info, group.ProxyId),
                         TMailboxType::ReadAsFilled, AppData()->SystemPoolId);
@@ -346,8 +358,16 @@ namespace NKikimr::NStorage {
 
                 // forward ConfigureProxy anyway, because when we switch to BlobDepot agent, we still need to update
                 // ds proxy configuration
-                Send(group.ProxyId, new TEvBlobStorage::TEvConfigureProxy(std::move(info), group.NodeLayoutInfo,
-                    std::move(counters)));
+                auto msg = std::make_unique<TEvBlobStorage::TEvConfigureProxy>(info, group.NodeLayoutInfo, std::move(counters));
+                if (info && group.AgentTabletId) {
+                    if (info->DecommitStatus == NKikimrBlobStorage::TGroupDecommitStatus::DONE) {
+                        group.AgentHasProxy = false;
+                    } else if (!group.AgentHasProxy && info->DecommitStatus == NKikimrBlobStorage::TGroupDecommitStatus::RECOMMISSIONING) {
+                        msg->PhysicalProxyId = StartLocalProxy(groupId, true);
+                        group.AgentHasProxy = true;
+                    }
+                }
+                Send(group.ProxyId, msg.release());
             }
 
             if (const auto& info = group.Info) {

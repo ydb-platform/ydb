@@ -56,6 +56,7 @@ class TGetImpl {
 
     const bool PhantomCheck;
     const std::optional<ui32> ReplicationTarget;
+    const std::shared_ptr<const TReplicationQueues> ReplicationQueues;
     const bool Decommission;
 
     std::optional<TEvBlobStorage::TEvGet::TReaderTabletData> ReaderTabletData;
@@ -92,6 +93,7 @@ public:
         , RequestPrefix(requestPrefix)
         , PhantomCheck(ev->PhantomCheck)
         , ReplicationTarget(ev->ReplicationTarget)
+        , ReplicationQueues(std::move(ev->ReplicationQueues))
         , Decommission(ev->Decommission)
         , ReaderTabletData(ev->ReaderTabletData)
         , AccelerationParams(accelerationParams)
@@ -107,6 +109,7 @@ public:
         ev->RestartCounter = counter;
         ev->PhantomCheck = PhantomCheck;
         ev->ReplicationTarget = ReplicationTarget;
+        ev->ReplicationQueues = ReplicationQueues;
         ev->Decommission = Decommission;
         ev->ReaderTabletData = ReaderTabletData;
         return ev;

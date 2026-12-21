@@ -68,6 +68,7 @@ namespace NKikimr {
                 const TLogoBlobID Id;
                 TStackVec<TRope, 8> Parts;
                 ui32 PartsMask = 0;
+                ui32 SourcePartsMask = 0; // DSProxy reports source parts without returning their data
                 ui32 DisksRepliedOK = 0;
                 ui32 DisksRepliedNODATA = 0;
                 ui32 DisksRepliedNOT_YET = 0;
@@ -80,15 +81,26 @@ namespace NKikimr {
 
                 void AddData(ui32 diskIdx, const TLogoBlobID& id, NKikimrProto::EReplyStatus status, TRope&& data) {
                     Y_ABORT_UNLESS(id.FullID() == Id);
+                    RecordReply(diskIdx, id.PartId(), status);
+                    if (status == NKikimrProto::OK) {
+                        AddPart(id, std::move(data));
+                    }
+                }
+
+                void AddPart(const TLogoBlobID& id, TRope&& data) {
+                    const ui8 partIdx = id.PartId() - 1;
+                    Y_ABORT_UNLESS(id.FullID() == Id && partIdx < Parts.size());
+                    PartsMask |= 1 << partIdx;
+                    Parts[partIdx] = std::move(data);
+                }
+
+                void RecordReply(ui32 diskIdx, ui32 partId, NKikimrProto::EReplyStatus status) {
                     switch (status) {
-                        case NKikimrProto::OK: {
-                            const ui8 partIdx = id.PartId() - 1;
-                            Y_ABORT_UNLESS(partIdx < Parts.size());
-                            PartsMask |= 1 << partIdx;
-                            Parts[partIdx] = std::move(data);
+                        case NKikimrProto::OK:
+                            Y_ABORT_UNLESS(partId && partId <= Parts.size());
+                            SourcePartsMask |= 1u << (partId - 1);
                             DisksRepliedOK |= 1 << diskIdx;
                             break;
-                        }
 
                         case NKikimrProto::NODATA:
                             DisksRepliedNODATA |= 1 << diskIdx;
@@ -338,6 +350,14 @@ namespace NKikimr {
 
             bool NoTasks() const {
                 return LostVec.empty() && MetadataParts.empty();
+            }
+
+            size_t NumTasks() const {
+                return LostVec.size();
+            }
+
+            const auto& GetTask(size_t index) const {
+                return LostVec.at(index);
             }
 
             void ClearPossiblePhantom() {

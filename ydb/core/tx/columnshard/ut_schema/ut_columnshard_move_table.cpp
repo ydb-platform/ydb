@@ -265,6 +265,7 @@ Y_UNIT_TEST_SUITE(MoveTable) {
                 ev->Get()->Record.SetLockNodeId(runtime.GetNodeId());
             });
             TShardReader reader(runtime, TTestTxConfig::TxTablet0, srcPathId, NOlap::TSnapshot{ planStep, 11 });
+            reader.AddRange(MakeTestRange({ 0, 100 }, true, false, testTable.Pk));
             reader.SetReplyColumnIds(TTestSchema::ExtractIds(testTable.Schema));
             const auto batch = reader.ReadAll();
             UNIT_ASSERT(batch);

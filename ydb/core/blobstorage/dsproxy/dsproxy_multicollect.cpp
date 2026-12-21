@@ -30,6 +30,7 @@ class TBlobStorageGroupMultiCollectRequest : public TBlobStorageGroupRequestActo
     const bool Hard;
     const bool Collect;
     const bool Decommission;
+    const ui64 DecommissionTabletId;
     const bool IgnoreBlock;
     const TWriteSource WriteSource;
 
@@ -106,6 +107,7 @@ public:
         , Hard(params.Common.Event->Hard)
         , Collect(params.Common.Event->Collect)
         , Decommission(params.Common.Event->Decommission)
+        , DecommissionTabletId(params.Common.Event->DecommissionTabletId)
         , IgnoreBlock(params.Common.Event->IgnoreBlock)
         , WriteSource(params.Common.Event->WriteSource)
         , FlagRequestsInFlight(0)
@@ -153,6 +155,7 @@ public:
             TabletId, RecordGeneration, PerGenerationCounter, Channel,
             isCollect, CollectGeneration, CollectStep, keepPart.release(), doNotKeepPart.release(), Deadline, false,
             WriteSource, Hard, IgnoreBlock));
+        ev->DecommissionTabletId = DecommissionTabletId;
         ev->Decommission = Decommission; // retain decommission flag
         DSP_LOG_DEBUG_S("BPMC3", "SendRequest idx# " << idx
             << " withCollect# " << withCollect

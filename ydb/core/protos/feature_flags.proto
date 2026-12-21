@@ -574,6 +574,8 @@ message TFeatureFlags {
     // Until either layout is complete, handoffs can also restore a missing copy.
     optional bool EnableMirror3DCNormalOsirisLayout111Or22 = 438 [default = false];
     optional bool EnableGlobalReplicationAsyncIndexCommit = 439 [default = false, (RequireRestart) = true];
+    // Enable only after all nodes support restoring a decommitted group to physical storage.
+    optional bool EnableGroupRecommission = 440 [default = false];
     // PersQueue cluster discovery returns only the local cluster.
-    optional bool EnablePQClusterDiscoveryLocalOnly = 440 [default = false];
+    optional bool EnablePQClusterDiscoveryLocalOnly = 441 [default = false];
 }

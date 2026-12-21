@@ -4205,6 +4205,18 @@ selector_config: []
             UNIT_ASSERT(QueryKeeper(Runtime, Root()).HasScepter());
         }
 
+        TActorId StartKeeperForDryRun(const NKikimrConfig::TBridgeConfig *bridgeConfig = nullptr) {
+            Metadata(1).MutableCommittedStorageConfig()->CopyFrom(Config);
+            Runtime.Start();
+            const auto keeper = RegisterKeeper(Runtime, Config, 1, State, {}, bridgeConfig);
+            UNIT_ASSERT_C(SimUntil(Runtime, [&] {
+                const auto it = State.NodeWardenConfigs.find(1);
+                return it != State.NodeWardenConfigs.end() && it->second
+                    && it->second->GetFingerprint() == Config.GetFingerprint();
+            }), "keeper did not load the current configuration");
+            return keeper;
+        }
+
         void StartWithBoundChild(ui32 rootNodeId, ui32 childNodeId) {
             Runtime.Start();
             Keepers.resize(Config.AllNodesSize());
@@ -7904,8 +7916,8 @@ selector_config: []
             disk.SetGuid(disk.GetNodeId().GetNodeId() * 1000 + 1);
         }
         AddCollectedConfig(collected, fixture.Config, {4});
-        fixture.Start();
-        const auto result = ProcessCollectedConfigs(fixture, collected, true);
+        const auto keeper = fixture.StartKeeperForDryRun();
+        const auto result = ProcessCollectedConfigs(fixture.Runtime, keeper, collected, true);
         UNIT_ASSERT_C(result.RecoveredConfig, result.ErrorReason.value_or("no voting checkpoint"));
         UNIT_ASSERT_VALUES_EQUAL(result.RecoveredConfig->GetFingerprint(), active.GetFingerprint());
     }
@@ -11944,15 +11956,7 @@ selector_config: []
         UNIT_ASSERT(!NStorage::UpdatePileRegistry(bridge, &current, &bridge, &bridge, &changed));
         UNIT_ASSERT(!NStorage::TDistributedConfigKeeper::TransformConfigBeforeCommit(&current, initial));
         NStorage::TDistributedConfigKeeper::UpdateFingerprint(&current);
-        // The collected records provide the quorum evidence for both dry runs.
-        fixture.Metadata(1).MutableCommittedStorageConfig()->CopyFrom(current);
-        runtime.Start();
-        const auto keeper = RegisterKeeper(runtime, current, 1, fixture.State, {}, &bridge);
-        UNIT_ASSERT_C(SimUntil(runtime, [&] {
-            const auto it = fixture.State.NodeWardenConfigs.find(1);
-            return it != fixture.State.NodeWardenConfigs.end() && it->second
-                && it->second->GetFingerprint() == current.GetFingerprint();
-        }), "keeper did not load the current bridge layout");
+        const auto keeper = fixture.StartKeeperForDryRun(&bridge);
 
         // Remove the unused drives of nodes 4 and 8. The third datacenter in each pile now has one drive
         // instead of two. A proposal persisted in the first and third datacenters keeps both grants.

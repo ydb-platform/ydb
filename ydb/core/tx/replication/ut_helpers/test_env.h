@@ -19,6 +19,7 @@ class TFeatureFlags: public TTestFeatureFlagsHolder<TFeatureFlags> {
 public:
     TFeatureFlags() {
         FeatureFlags.SetEnableAsyncReplicationTableOwnership(true);
+        FeatureFlags.SetEnableCdcKeyRangePartitioning(true);
     }
 };
 

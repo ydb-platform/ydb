@@ -1011,6 +1011,13 @@ public:
                     return result;
                 }
             }
+            if (AnyOf(alter.GetColumns(), [](const auto& column) {
+                return column.DefaultValue_case() != NKikimrSchemeOp::TColumnDescription::DEFAULTVALUE_NOT_SET;
+            })) {
+                result->SetError(NKikimrScheme::StatusPreconditionFailed,
+                    "Cannot alter column defaults on replicated table");
+                return result;
+            }
         }
 
         // CDC schema records contain the resulting column name/type/key

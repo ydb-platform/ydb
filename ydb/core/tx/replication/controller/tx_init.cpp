@@ -5,6 +5,8 @@
 
 #include <ydb/core/tx/replication/controller/protos/schema_barrier.pb.h>
 
+#include <util/string/split.h>
+
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::REPLICATION_CONTROLLER
 
 namespace NKikimr::NReplication::NController {
@@ -83,6 +85,9 @@ class TController::TTxInit: public TTxBase {
             Self->CommittedVersions[rid] = TRowVersion(
                 rowset.GetValueOrDefault<Schema::Replications::CommittedStep>(0),
                 rowset.GetValueOrDefault<Schema::Replications::CommittedTxId>(0));
+            if (rowset.GetValueOrDefault<Schema::Replications::FirstCommitProposed>(true)) {
+                Self->ReplicationsWithProposedFirstCommit.insert(rid);
+            }
             if (rowset.GetValueOrDefault<Schema::Replications::DeferredAlter>(false)) {
                 Self->DeferredAlters.insert(rid);
             }
@@ -149,6 +154,10 @@ class TController::TTxInit: public TTxBase {
                 : dstState);
             target->SetDstPathId(dstPathId);
             target->SetIssue(issue);
+            TVector<TString> notReplicatedIndexes;
+            StringSplitter(rowset.GetValueOrDefault<Schema::Targets::NotReplicatedIndexes>(TString()))
+                .Split('/').SkipEmpty().Collect(&notReplicatedIndexes);
+            target->SetNotReplicatedIndexes(notReplicatedIndexes);
             const auto indexBuild = rowset.GetValueOrDefault<Schema::Targets::IndexBuild>(TString());
             if (indexBuild) {
                 target->SetIndexBuild(true);

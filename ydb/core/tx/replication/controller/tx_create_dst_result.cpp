@@ -66,6 +66,10 @@ public:
         if (Ev->Get()->IsSuccess()) {
             const bool wasAltering = dstState == TReplication::EDstState::Alter;
             target->SetDstPathId(Ev->Get()->DstPathId);
+            if (target->GetKind() == TReplication::ETargetKind::Table) {
+                NIceDb::TNiceDb db(txc.DB);
+                Self->SaveNotReplicatedIndexes(db, rid, *target, Ev->Get()->NotReplicatedIndexes, ctx);
+            }
             if (target->GetKind() == TReplication::ETargetKind::Topic) {
                 // Topics always go through ALTER after creation.
                 target->SetDstState(TReplication::EDstState::Alter);

@@ -16,6 +16,7 @@
 #include <library/cpp/protobuf/interop/cast.h>
 #include <util/generic/algorithm.h>
 #include <util/generic/hash.h>
+#include <util/string/builder.h>
 
 #include <variant>
 
@@ -391,6 +392,11 @@ public:
             }
             if (const auto lag = target->GetLag()) {
                 item.SetLagMilliSeconds(lag->MilliSeconds());
+            }
+            for (const auto& index : target->GetNotReplicatedIndexes()) {
+                auto& issue = *item.AddIssues();
+                issue.set_severity(static_cast<uint32_t>(NYdb::NIssue::ESeverity::Warning));
+                issue.set_message(TStringBuilder() << "Source index was left out of the destination: " << index);
             }
 
             const auto* stats = PrivEv ? PrivEv->Get()->Result.FindPtr(tid) : nullptr;

@@ -97,6 +97,8 @@ message DescribeReplicationResult {
         optional string source_changefeed_name = 3;
         uint64 id = 4;
         Stats stats = 5;
+        repeated Ydb.Issue.IssueMessage issues = 6;
+
         message ChecksumStatus {
             message Result {
                 TableChecksum source = 1;

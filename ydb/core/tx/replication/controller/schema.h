@@ -35,6 +35,7 @@ struct TControllerSchema: NIceDb::Schema {
         struct CommittedTxId: Column<12, NScheme::NTypeIds::Uint64> { static constexpr ui64 Default = 0; };
 
         struct SourceOffsetMismatch: Column<15, NScheme::NTypeIds::Bool> { static constexpr bool Default = false; };
+        struct FirstCommitProposed: Column<16, NScheme::NTypeIds::Bool> { static constexpr bool Default = true; };
 
         using TKey = TableKey<Id>;
         using TColumns = TableColumns<
@@ -50,7 +51,8 @@ struct TControllerSchema: NIceDb::Schema {
             DeferredAlter,
             CommittedStep,
             CommittedTxId,
-            SourceOffsetMismatch
+            SourceOffsetMismatch,
+            FirstCommitProposed
         >;
     };
 
@@ -101,6 +103,7 @@ struct TControllerSchema: NIceDb::Schema {
         };
         struct IndexBuild: Column<20, NScheme::NTypeIds::String> {};
         struct SrcIsImpl: Column<21, NScheme::NTypeIds::Bool> {};
+        struct NotReplicatedIndexes: Column<26, NScheme::NTypeIds::Utf8> {};
 
         using TKey = TableKey<ReplicationId, Id>;
         using TColumns = TableColumns<
@@ -124,7 +127,8 @@ struct TControllerSchema: NIceDb::Schema {
             PendingDstPathOwnerId,
             PendingDstPathLocalId,
             IndexBuild,
-            SrcIsImpl
+            SrcIsImpl,
+            NotReplicatedIndexes
         >;
     };
 

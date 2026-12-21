@@ -31,6 +31,7 @@
 #include <util/generic/algorithm.h>
 #include <util/generic/scope.h>
 #include <util/string/builder.h>
+#include <util/string/join.h>
 #include <util/string/printf.h>
 
 #include <atomic>
@@ -84,6 +85,15 @@ NKikimrReplication::TSchemaChange MakeSyncIndexSchemaChange() {
     auto& index = *schema.MutableIndexes()->AddItems();
     index.SetName("by_value");
     index.SetType("GlobalSync");
+    index.AddIndexColumns("value");
+    return schema;
+}
+
+NKikimrReplication::TSchemaChange MakeVectorIndexSchemaChange() {
+    auto schema = MakeSchemaChange(100, 10, 2, false);
+    auto& index = *schema.MutableIndexes()->AddItems();
+    index.SetName("by_vector");
+    index.SetType("GlobalVectorKmeansTree");
     index.AddIndexColumns("value");
     return schema;
 }
@@ -230,6 +240,56 @@ private:
     TVector<TEvPipeCache::TEvForward::TPtr> Pending;
 };
 
+class TIndexRemovalGate: public TActorBootstrapped<TIndexRemovalGate> {
+public:
+    TIndexRemovalGate(const TActorId& pipeCache, const TActorId& notify)
+        : PipeCache(pipeCache)
+        , Notify(notify)
+    {
+    }
+
+    void Bootstrap() {
+        Become(&TThis::StateWork);
+    }
+
+private:
+    void Handle(TEvPipeCache::TEvForward::TPtr& ev) {
+        if (ev->Get()->Ev->Type() == NSchemeShard::TEvSchemeShard::TEvModifySchemeTransaction::EventType) {
+            const auto& record = static_cast<NSchemeShard::TEvSchemeShard::TEvModifySchemeTransaction*>(ev->Get()->Ev.Get())->Record;
+            const bool removesIndex = AnyOf(record.GetTransaction(), [](const auto& tx) {
+                return tx.HasDropIndex() || tx.HasCancelIndexBuild();
+            });
+            if (removesIndex) {
+                Send(new IEventHandle(Notify, ev->Sender, new TEvents::TEvWakeup(record.GetTxId())));
+                Pending.emplace(record.GetTxId(), std::move(ev));
+                return;
+            }
+        }
+
+        Send(ev->Forward(PipeCache));
+    }
+
+    void Handle(TEvents::TEvWakeup::TPtr& ev) {
+        const auto held = Pending.find(ev->Get()->Tag);
+        UNIT_ASSERT(held != Pending.end());
+        Send(held->second->Forward(PipeCache));
+        Pending.erase(held);
+    }
+
+    STFUNC(StateWork) {
+        switch (ev->GetTypeRewrite()) {
+            hFunc(TEvPipeCache::TEvForward, Handle);
+            hFunc(TEvents::TEvWakeup, Handle);
+        default:
+            Send(ev->Forward(PipeCache));
+        }
+    }
+
+    const TActorId PipeCache;
+    const TActorId Notify;
+    THashMap<ui64, TEvPipeCache::TEvForward::TPtr> Pending;
+};
+
 template <bool CreateStream, bool DropStream = false>
 class TProposalRecorder: public TActorBootstrapped<TProposalRecorder<CreateStream, DropStream>> {
     using TBase = TActorBootstrapped<TProposalRecorder<CreateStream, DropStream>>;
@@ -322,11 +382,20 @@ private:
 };
 
 template <typename TTargetEvent>
+ui64 GetEventTargetId(const TTargetEvent& ev) {
+    return ev.TargetId;
+}
+
+ui64 GetEventTargetId(const TEvService::TEvRunWorker& ev) {
+    return TWorkerId::Parse(ev.Record.GetWorker()).TargetId();
+}
+
+template <typename TTargetEvent, ui64 FirstTag = 32>
 class TTargetEventGate: public TDecorator {
 public:
-    static constexpr ui64 Blocked = 32;
-    static constexpr ui64 Release = 33;
-    static constexpr ui64 Released = 34;
+    static constexpr ui64 Blocked = FirstTag;
+    static constexpr ui64 Release = FirstTag + 1;
+    static constexpr ui64 Released = FirstTag + 2;
 
     TTargetEventGate(THolder<IActor> actor, ui64 targetId, TActorId notify)
         : TDecorator(std::move(actor))
@@ -336,7 +405,7 @@ public:
 
     bool DoBeforeReceiving(TAutoPtr<IEventHandle>& ev, const TActorContext& ctx) override {
         if (Blocking && ev->GetTypeRewrite() == TTargetEvent::EventType
-            && ev->Get<TTargetEvent>()->TargetId == TargetId)
+            && GetEventTargetId(*ev->Get<TTargetEvent>()) == TargetId)
         {
             // Retain the registrar's original event, including its sender.
             Pending.push_back(std::move(ev));
@@ -372,6 +441,7 @@ private:
 
 using TCompleteWorkerSetGate = TTargetEventGate<TEvPrivate::TEvCompleteWorkerSet>;
 using TDropDstResultGate = TTargetEventGate<TEvPrivate::TEvDropDstResult>;
+using TRunWorkerGate = TTargetEventGate<TEvService::TEvRunWorker, TCompleteWorkerSetGate::Released + 1>;
 
 class TDstAlterResultGate: public TDecorator {
 public:
@@ -402,6 +472,37 @@ public:
 
 private:
     const TActorId Notify;
+    bool Blocking = true;
+    TVector<TAutoPtr<IEventHandle>> Pending;
+};
+
+class TDeferredAlterResumeGate: public TDecorator {
+public:
+    static constexpr ui64 Release = 35;
+
+    explicit TDeferredAlterResumeGate(THolder<IActor> actor)
+        : TDecorator(std::move(actor))
+    {}
+
+    bool DoBeforeReceiving(TAutoPtr<IEventHandle>& ev, const TActorContext& ctx) override {
+        if (Blocking && ev->GetTypeRewrite() == TEvPrivate::TEvResumeDeferredAlter::EventType) {
+            Pending.push_back(std::move(ev));
+            return false;
+        }
+
+        if (ev->GetTypeRewrite() == TEvents::TEvWakeup::EventType && ev->Get<TEvents::TEvWakeup>()->Tag == Release) {
+            Blocking = false;
+            for (auto& pending : Pending) {
+                ctx.Send(pending.Release());
+            }
+            Pending.clear();
+            return false;
+        }
+
+        return true;
+    }
+
+private:
     bool Blocking = true;
     TVector<TAutoPtr<IEventHandle>> Pending;
 };
@@ -554,6 +655,40 @@ THashSet<TWorkerId> GrabReleasedWorkers(TTestEnv& env, ui32 count) {
         released.insert(TWorkerId::Parse(result->Get()->Record.GetWorker()));
     }
     return released;
+}
+
+template <typename TEvent>
+typename TEvent::TPtr GrabEdgeEventWithin(TTestEnv& env, TDuration timeout) {
+    auto& runtime = env.GetRuntime();
+    const auto deadline = runtime.AllocateEdgeActor();
+    runtime.GetActorSystem(0)->Schedule(timeout, new IEventHandle(deadline, deadline, new TEvents::TEvWakeup()));
+    for (;;) {
+        TAutoPtr<IEventHandle> handle;
+        runtime.GrabEdgeEvents<TEvent, TEvents::TEvWakeup>(handle);
+        if (handle->Recipient == deadline) {
+            return nullptr;
+        }
+        if (handle->GetTypeRewrite() == TEvent::EventType) {
+            return IEventHandle::Downcast<TEvent>(std::move(handle));
+        }
+    }
+}
+
+std::pair<TWorkerId, TWorkerId> GrabStartedBaseAndIndexWorkers(TTestEnv& env) {
+    std::optional<TWorkerId> base;
+    std::optional<TWorkerId> index;
+    for (ui32 i = 0; i < 2; ++i) {
+        const auto run = GrabEdgeEventWithin<TEvService::TEvRunWorker>(env, TDuration::Seconds(30));
+        UNIT_ASSERT_C(run, "Only " << i << " of 2 workers of the table were started");
+        const auto worker = TWorkerId::Parse(run->Get()->Record.GetWorker());
+        if (TString(run->Get()->Record.GetCommand().GetRemoteTopicReader().GetTopicPath()).Contains("/by_value/")) {
+            index = worker;
+        } else {
+            base = worker;
+        }
+    }
+    UNIT_ASSERT(base && index);
+    return {*base, *index};
 }
 
 std::pair<TWorkerId, TWorkerId> AttachBaseAndIndexWorkers(TTestEnv& env, const TReplicationTestInfo& info) {
@@ -816,7 +951,6 @@ std::pair<TWorkerId, TWorkerId> AttachWorkersOfTwoTargets(TTestEnv& env, const T
     UNIT_ASSERT_VALUES_UNEQUAL(first.TargetId(), second.TargetId());
 
     AttachWorkers(env, info.ControllerId, {first, second});
-    env.SendAsync(info.ControllerId, new TEvPrivate::TEvCompleteWorkerSet(first.ReplicationId(), first.TargetId()));
     DescribeReplication(env, info);
     return {first, second};
 }
@@ -1071,6 +1205,26 @@ Y_UNIT_TEST_SUITE(ReplicationCreation) {
             UNIT_ASSERT_VALUES_EQUAL(desc.GetState().HasPaused(), !expectedInitialScan);
             UNIT_ASSERT_VALUES_EQUAL(desc.GetState().HasStandBy(), expectedInitialScan);
         }
+    }
+
+    Y_UNIT_TEST(ShouldWarnAboutSourceAsyncIndexWhenAsyncIndexReplicationDisabled) {
+        // given
+        NTestHelpers::TFeatureFlags flags;
+        flags.SetEnableAsyncIndexReplication(false);
+        TTestEnv env(flags, true, NTestHelpers::ERuntimeMode::Simulated);
+
+        // when
+        const auto info = StartReplication(env, 1, "root@builtin", false, true, NKikimrSchemeOp::EIndexTypeGlobalAsync);
+        env.GetRuntime().GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender());
+
+        // then
+        const auto description = DescribeReplication(env, info);
+        const auto& record = description->Get()->Record;
+        UNIT_ASSERT_VALUES_EQUAL_C(record.TargetsSize(), 1, record.ShortDebugString());
+        const auto& target = record.GetTargets(0);
+        UNIT_ASSERT_VALUES_EQUAL_C(target.IssuesSize(), 1, target.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL(target.GetIssues(0).severity(), static_cast<ui32>(NYdb::NIssue::ESeverity::Warning));
+        UNIT_ASSERT_STRING_CONTAINS(target.GetIssues(0).message(), "by_value");
     }
 }
 
@@ -3363,6 +3517,294 @@ Y_UNIT_TEST_SUITE(AttachmentLifecycle) {
             "A worker removed during PAUSE was restored from its persisted row");
     }
 
+    bool ReadPersistedWorkerSetComplete(TTestEnv& env, ui64 controllerId, const TWorkerId& worker) {
+        const auto result = ReadControllerQuery(env.GetRuntime(), controllerId, Sprintf(R"((
+            (let key '('('ReplicationId (Uint64 '%lu)) '('Id (Uint64 '%lu))))
+            (return (AsList (SetResult 'Target (SelectRow 'Targets key '('WorkerSetComplete)))))
+        ))", worker.ReplicationId(), worker.TargetId()));
+        const auto& row = result.GetValue().GetStruct(0).GetOptional();
+        UNIT_ASSERT_C(row.HasOptional(), result.DebugString());
+        const auto& column = row.GetOptional().GetStruct(0);
+        return column.HasOptional() && column.GetOptional().GetBool();
+    }
+
+    class TCompleteWorkerSetHold {
+    public:
+        explicit TCompleteWorkerSetHold(TTestActorRuntime& runtime)
+            : Runtime(runtime)
+            , Observer(runtime.AddObserver([this](IEventHandle::TPtr& ev) {
+                if (Blocking && ev->GetTypeRewrite() == TEvPrivate::TEvCompleteWorkerSet::EventType) {
+                    Blocking = false;
+                    Pending = std::move(ev);
+                }
+            }))
+        {
+        }
+
+        void Release() {
+            UNIT_ASSERT(Pending);
+            Runtime.Send(Pending.Release());
+        }
+
+    private:
+        TTestActorRuntime& Runtime;
+        bool Blocking = true;
+        TAutoPtr<IEventHandle> Pending;
+        TTestActorRuntime::TEventObserverHolder Observer;
+    };
+
+    TWorkerId RejectWorkerRunDuringPause(TTestEnv& env, const TReplicationTestInfo& info) {
+        auto& runtime = env.GetRuntime();
+        const auto run = runtime.GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender());
+        const auto worker = TWorkerId::Parse(run->Get()->Record.GetWorker());
+        AttachWorkers(env, info.ControllerId, {worker});
+        RequestPause(env, info, 704);
+        UNIT_ASSERT(runtime.GrabEdgeEvent<TEvService::TEvStopWorker>(env.GetSender(), TDuration::Seconds(30)));
+        SendWorkerStopped(env, info.ControllerId, worker);
+        WaitForPaused(env, info);
+
+        auto rejected = MakeHolder<TEvService::TEvRunWorker>();
+        worker.Serialize(*rejected->Record.MutableWorker());
+        env.SendAsync(info.ControllerId, rejected.Release());
+        DescribeReplication(env, info);
+        UNIT_ASSERT_C(!ReadWorkerHeartbeatStep(env, info.ControllerId, worker).has_value(),
+            "RunWorker was accepted while the replication is paused");
+        return worker;
+    }
+
+    struct TReplacedRegistarEnv {
+        TTestEnv Env;
+        TCompleteWorkerSetHold OldCompletion;
+        const TReplicationTestInfo Info;
+        const TWorkerId Worker;
+        bool HoldDescribe = true;
+        TAutoPtr<IEventHandle> ReplacementDescribe;
+        TTestActorRuntime::TEventObserverHolder DescribeObserver;
+
+        TReplacedRegistarEnv()
+            : Env(true, NTestHelpers::ERuntimeMode::Simulated)
+            , OldCompletion(Env.GetRuntime())
+            , Info(StartReplication(Env, 1, "root@builtin", true))
+            , Worker(RejectWorkerRunDuringPause(Env, Info))
+            , DescribeObserver(Env.GetRuntime().AddObserver([this](IEventHandle::TPtr& ev) {
+                HoldReplacementDescribe(ev);
+            }))
+        {
+            RequestStandBy(Env, Info, 705);
+            Env.GetRuntime().WaitFor("replacement registrar topic description",
+                [this] { return bool(ReplacementDescribe); }, TDuration::Seconds(30));
+        }
+
+        void HoldReplacementDescribe(IEventHandle::TPtr& ev) {
+            if (!HoldDescribe || ev->GetTypeRewrite() != TEvYdbProxy::EvDescribeTopicResponse) {
+                return;
+            }
+            auto* recipient = Env.GetRuntime().FindActor(ev->GetRecipientRewrite());
+            if (recipient && recipient->GetActivityType()
+                == NKikimrServices::TActivity::REPLICATION_CONTROLLER_TABLE_WORKER_REGISTAR)
+            {
+                HoldDescribe = false;
+                ReplacementDescribe = std::move(ev);
+            }
+        }
+    };
+
+    Y_UNIT_TEST(ShouldNotCompleteWorkerSetWhenRegistarCompletesAfterPause) {
+        // given
+        TTestEnv env(true, NTestHelpers::ERuntimeMode::Simulated);
+        TCompleteWorkerSetHold completion(env.GetRuntime());
+        const auto info = StartReplication(env, 1, "root@builtin", true);
+        const auto worker = RejectWorkerRunDuringPause(env, info);
+        UNIT_ASSERT(!ReadPersistedWorkerSetComplete(env, info.ControllerId, worker));
+
+        // when
+        completion.Release();
+
+        // then
+        DescribeReplication(env, info);
+        UNIT_ASSERT_C(!ReadPersistedWorkerSetComplete(env, info.ControllerId, worker),
+            "CompleteWorkerSet after a rejected RunWorker marked the worker set complete");
+    }
+
+    Y_UNIT_TEST(ShouldCompleteWorkerSetWhenReplicationResumesAfterRejectedRunWorker) {
+        // given
+        TTestEnv env(true, NTestHelpers::ERuntimeMode::Simulated);
+        auto& runtime = env.GetRuntime();
+        TCompleteWorkerSetHold completion(runtime);
+        const auto info = StartReplication(env, 1, "root@builtin", true);
+        const auto worker = RejectWorkerRunDuringPause(env, info);
+        completion.Release();
+        DescribeReplication(env, info);
+        UNIT_ASSERT(!ReadPersistedWorkerSetComplete(env, info.ControllerId, worker));
+
+        // when
+        RequestStandBy(env, info, 705);
+
+        // then
+        const auto restarted = runtime.GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender(), TDuration::Seconds(30));
+        UNIT_ASSERT(restarted);
+        UNIT_ASSERT_VALUES_EQUAL(TWorkerId::Parse(restarted->Get()->Record.GetWorker()), worker);
+        UNIT_ASSERT_C(WaitFor([&] {
+            return ReadPersistedWorkerSetComplete(env, info.ControllerId, worker);
+        }), "Worker set was not completed after the worker was registered again");
+    }
+
+    Y_UNIT_TEST(ShouldNotCompleteWorkerSetWhenReplacedRegistarCompletes) {
+        // given
+        TReplacedRegistarEnv env;
+
+        // when
+        env.OldCompletion.Release();
+
+        // then
+        DescribeReplication(env.Env, env.Info);
+        UNIT_ASSERT_C(!ReadPersistedWorkerSetComplete(env.Env, env.Info.ControllerId, env.Worker),
+            "A completion from the replaced registrar marked the worker set complete");
+        UNIT_ASSERT(!ReadWorkerHeartbeatStep(env.Env, env.Info.ControllerId, env.Worker).has_value());
+    }
+
+    Y_UNIT_TEST(ShouldCompleteWorkerSetWhenReplacementRegistarRegistersWorkerAfterReplacedRegistarCompletes) {
+        // given
+        TReplacedRegistarEnv env;
+        auto& runtime = env.Env.GetRuntime();
+        env.OldCompletion.Release();
+        DescribeReplication(env.Env, env.Info);
+
+        // when
+        runtime.Send(env.ReplacementDescribe.Release());
+
+        // then
+        const auto registered = runtime.GrabEdgeEvent<TEvService::TEvRunWorker>(env.Env.GetSender(), TDuration::Seconds(30));
+        UNIT_ASSERT(registered);
+        UNIT_ASSERT_VALUES_EQUAL(TWorkerId::Parse(registered->Get()->Record.GetWorker()), env.Worker);
+        UNIT_ASSERT_C(WaitFor([&] {
+            return ReadPersistedWorkerSetComplete(env.Env, env.Info.ControllerId, env.Worker);
+        }), "The replacement registrar did not complete the worker set");
+        UNIT_ASSERT(ReadWorkerHeartbeatStep(env.Env, env.Info.ControllerId, env.Worker).has_value());
+    }
+
+    Y_UNIT_TEST(ShouldCompleteWorkerSetWhenDeferredPauseRecoversReplicationAfterRejectedCompletion) {
+        // given
+        TTestEnv env;
+        auto& runtime = env.GetRuntime();
+        const auto info = StartReplication(env, 2);
+        const auto workers = AttachWorkersOfTwoTargets(env, info);
+        const auto barrierWorker = workers.first;
+        const auto rejectedWorker = workers.second;
+        RequestPause(env, info, 706);
+        for (ui32 i = 0; i < 2; ++i) {
+            const auto stop = runtime.GrabEdgeEvent<TEvService::TEvStopWorker>(env.GetSender(), TDuration::Seconds(30));
+            UNIT_ASSERT(stop);
+            SendWorkerStopped(env, info.ControllerId, TWorkerId::Parse(stop->Get()->Record.GetWorker()));
+        }
+        WaitForPaused(env, info);
+        const auto controller = InstallControllerGate(env, info.ControllerId,
+            [targetId = rejectedWorker.TargetId()](THolder<IActor> actor, TActorId notify) {
+                return new TCompleteWorkerSetGate(std::move(actor), targetId, notify);
+            });
+        RequestStandBy(env, info, 707);
+        for (ui32 i = 0; i < 2; ++i) {
+            UNIT_ASSERT(runtime.GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender(), TDuration::Seconds(30)));
+        }
+        const auto blocked = runtime.GrabEdgeEvent<TEvents::TEvWakeup>(env.GetSender(), TDuration::Seconds(30));
+        UNIT_ASSERT(blocked);
+        UNIT_ASSERT_VALUES_EQUAL(blocked->Get()->Tag, TCompleteWorkerSetGate::Blocked);
+        AttachWorkers(env, info.ControllerId, {barrierWorker, rejectedWorker});
+        UNIT_ASSERT(WaitFor([&] {
+            return ReadPersistedWorkerSetComplete(env, info.ControllerId, barrierWorker);
+        }, 300));
+        const auto schema = MakeSchemaChange();
+        env.SendAsync(info.ControllerId, MakeSchemaChangeReport(barrierWorker, schema));
+        UNIT_ASSERT(runtime.GrabEdgeEvent<TEvService::TEvSchemaChangeResult>(env.GetSender(), TDuration::Seconds(30)));
+        env.SendAsync(info.ControllerId, MakeSchemaChangeReport(barrierWorker, schema, true));
+        const auto applied = runtime.GrabEdgeEvent<TEvService::TEvSchemaChangeResult>(env.GetSender(), TDuration::Seconds(30));
+        UNIT_ASSERT(applied && applied->Get()->Record.GetApplied());
+        env.SendAsync(info.ControllerId, new TEvService::TEvWorkerStatus(barrierWorker,
+            NKikimrReplication::TEvWorkerStatus::STATUS_STOPPED,
+            NKikimrReplication::TEvWorkerStatus::REASON_ERROR, "reader failed"));
+        UNIT_ASSERT(DescribeReplication(env, info)->Get()->Record.GetState().HasError());
+        env.SendAsync(controller, new TEvents::TEvWakeup(TCompleteWorkerSetGate::Release));
+        const auto released = runtime.GrabEdgeEvent<TEvents::TEvWakeup>(env.GetSender(), TDuration::Seconds(30));
+        UNIT_ASSERT(released);
+        UNIT_ASSERT_VALUES_EQUAL(released->Get()->Tag, TCompleteWorkerSetGate::Released);
+        DescribeReplication(env, info);
+        UNIT_ASSERT(!ReadPersistedWorkerSetComplete(env, info.ControllerId, rejectedWorker));
+
+        // when
+        RequestPause(env, info, 708);
+
+        // then
+        UNIT_ASSERT(DescribeReplication(env, info)->Get()->Record.GetState().HasStandBy());
+        UNIT_ASSERT_C(WaitFor([&] {
+            return ReadPersistedWorkerSetComplete(env, info.ControllerId, rejectedWorker);
+        }, 300), "A worker set rejected during Error was not registered again after the replication recovered");
+    }
+
+    Y_UNIT_TEST(ShouldRegisterRejectedWorkerWhenDeferredPauseRecoversReplicationBeforeCompletion) {
+        // given
+        TTestEnv env;
+        auto& runtime = env.GetRuntime();
+        const auto info = StartReplication(env, 2);
+        const auto workers = AttachWorkersOfTwoTargets(env, info);
+        const auto barrierWorker = workers.first;
+        const auto rejectedWorker = workers.second;
+        RequestPause(env, info, 709);
+        for (ui32 i = 0; i < 2; ++i) {
+            const auto stop = runtime.GrabEdgeEvent<TEvService::TEvStopWorker>(env.GetSender(), TDuration::Seconds(30));
+            UNIT_ASSERT(stop);
+            SendWorkerStopped(env, info.ControllerId, TWorkerId::Parse(stop->Get()->Record.GetWorker()));
+        }
+        WaitForPaused(env, info);
+        InstallControllerGate(env, info.ControllerId,
+            [targetId = rejectedWorker.TargetId()](THolder<IActor> actor, TActorId notify) {
+                return new TCompleteWorkerSetGate(std::move(actor), targetId, notify);
+            });
+        const auto controller = InstallControllerGate(env, info.ControllerId,
+            [targetId = rejectedWorker.TargetId()](THolder<IActor> actor, TActorId notify) {
+                return new TRunWorkerGate(std::move(actor), targetId, notify);
+            });
+        RequestStandBy(env, info, 710);
+        UNIT_ASSERT(runtime.GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender(), TDuration::Seconds(30)));
+        const auto blockedRun = runtime.GrabEdgeEvent<TEvents::TEvWakeup>(env.GetSender(), TDuration::Seconds(30));
+        UNIT_ASSERT(blockedRun);
+        UNIT_ASSERT_VALUES_EQUAL(blockedRun->Get()->Tag, TRunWorkerGate::Blocked);
+        const auto blockedCompletion = runtime.GrabEdgeEvent<TEvents::TEvWakeup>(env.GetSender(), TDuration::Seconds(30));
+        UNIT_ASSERT(blockedCompletion);
+        UNIT_ASSERT_VALUES_EQUAL(blockedCompletion->Get()->Tag, TCompleteWorkerSetGate::Blocked);
+        AttachWorkers(env, info.ControllerId, {barrierWorker});
+        UNIT_ASSERT(WaitFor([&] {
+            return ReadPersistedWorkerSetComplete(env, info.ControllerId, barrierWorker);
+        }, 300));
+        const auto schema = MakeSchemaChange();
+        env.SendAsync(info.ControllerId, MakeSchemaChangeReport(barrierWorker, schema));
+        UNIT_ASSERT(runtime.GrabEdgeEvent<TEvService::TEvSchemaChangeResult>(env.GetSender(), TDuration::Seconds(30)));
+        env.SendAsync(info.ControllerId, MakeSchemaChangeReport(barrierWorker, schema, true));
+        const auto applied = runtime.GrabEdgeEvent<TEvService::TEvSchemaChangeResult>(env.GetSender(), TDuration::Seconds(30));
+        UNIT_ASSERT(applied && applied->Get()->Record.GetApplied());
+        env.SendAsync(info.ControllerId, new TEvService::TEvWorkerStatus(barrierWorker,
+            NKikimrReplication::TEvWorkerStatus::STATUS_STOPPED,
+            NKikimrReplication::TEvWorkerStatus::REASON_ERROR, "reader failed"));
+        UNIT_ASSERT(DescribeReplication(env, info)->Get()->Record.GetState().HasError());
+        env.SendAsync(controller, new TEvents::TEvWakeup(TRunWorkerGate::Release));
+        const auto releasedRun = runtime.GrabEdgeEvent<TEvents::TEvWakeup>(env.GetSender(), TDuration::Seconds(30));
+        UNIT_ASSERT(releasedRun);
+        UNIT_ASSERT_VALUES_EQUAL(releasedRun->Get()->Tag, TRunWorkerGate::Released);
+        DescribeReplication(env, info);
+        UNIT_ASSERT(!ReadWorkerHeartbeatStep(env, info.ControllerId, rejectedWorker).has_value());
+        RequestPause(env, info, 711);
+        UNIT_ASSERT(DescribeReplication(env, info)->Get()->Record.GetState().HasStandBy());
+
+        // when
+        env.SendAsync(controller, new TEvents::TEvWakeup(TCompleteWorkerSetGate::Release));
+
+        // then
+        UNIT_ASSERT_C(WaitFor([&] {
+            return ReadPersistedWorkerSetComplete(env, info.ControllerId, rejectedWorker);
+        }, 300), "The worker set was not completed after its rejected worker was registered again");
+        UNIT_ASSERT_C(ReadWorkerHeartbeatStep(env, info.ControllerId, rejectedWorker).has_value(),
+            "The worker set was completed without the worker whose RunWorker was rejected");
+    }
+
     Y_UNIT_TEST(DoneAfterDestinationNameConflict) {
         for (const auto status : {NKikimrScheme::StatusPathDoesNotExist,
                 NKikimrScheme::StatusSuccess, NKikimrScheme::StatusSchemeError}) {
@@ -3624,6 +4066,125 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         UNIT_ASSERT_VALUES_EQUAL(TWorkerId::Parse(result->Get()->Record.GetWorker()), worker);
     }
 
+    Y_UNIT_TEST(ShouldWarnAboutSourceIndexWhenDestinationDoesNotReplicateIt) {
+        // given
+        TTestEnv env(MakeIndexReplicationFlags(), true, NTestHelpers::ERuntimeMode::Simulated);
+        const auto info = StartReplication(env);
+        const auto worker = TWorkerId::Parse(env.GetRuntime().GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender())
+            ->Get()->Record.GetWorker());
+        AttachWorkers(env, info.ControllerId, {worker});
+
+        // when
+        env.SendAsync(info.ControllerId, MakeSchemaChangeReport(worker, MakeVectorIndexSchemaChange()));
+
+        // then
+        const auto released = env.GetRuntime().GrabEdgeEvent<TEvService::TEvSchemaChangeResult>(
+            env.GetSender(), TDuration::Seconds(30));
+        UNIT_ASSERT_C(released, "Controller did not release the worker");
+        const auto description = DescribeReplication(env, info);
+        const auto& record = description->Get()->Record;
+        UNIT_ASSERT_C(record.GetState().HasStandBy(), record.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL_C(record.GetTargets(0).IssuesSize(), 1, record.ShortDebugString());
+        const auto& issue = record.GetTargets(0).GetIssues(0);
+        UNIT_ASSERT_VALUES_EQUAL(issue.severity(), static_cast<ui32>(NYdb::NIssue::ESeverity::Warning));
+        UNIT_ASSERT_STRING_CONTAINS(issue.message(), "by_vector");
+    }
+
+    Y_UNIT_TEST(ShouldKeepSourceIndexWarningWhenControllerRestarts) {
+        // given
+        TTestEnv env(MakeIndexReplicationFlags(), true, NTestHelpers::ERuntimeMode::Simulated);
+        const auto info = StartReplication(env);
+        const auto worker = TWorkerId::Parse(env.GetRuntime().GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender())
+            ->Get()->Record.GetWorker());
+        AttachWorkers(env, info.ControllerId, {worker});
+        const auto schema = MakeVectorIndexSchemaChange();
+        env.SendAsync(info.ControllerId, MakeSchemaChangeReport(worker, schema));
+        env.GetRuntime().GrabEdgeEvent<TEvService::TEvSchemaChangeResult>(env.GetSender());
+        CompleteSchemaChange(env, info.ControllerId, worker, schema);
+
+        // when
+        RestartController(env, info.ControllerId);
+
+        // then
+        const auto description = DescribeReplication(env, info);
+        const auto& target = description->Get()->Record.GetTargets(0);
+        UNIT_ASSERT_VALUES_EQUAL_C(target.IssuesSize(), 1, target.ShortDebugString());
+        UNIT_ASSERT_STRING_CONTAINS(target.GetIssues(0).message(), "by_vector");
+    }
+
+    Y_UNIT_TEST(ShouldKeepSourceIndexWarningWhenSchemaChangeHasNoIndexMetadata) {
+        // given
+        TTestEnv env(MakeIndexReplicationFlags(), true, NTestHelpers::ERuntimeMode::Simulated);
+        const auto info = StartReplication(env);
+        const auto worker = TWorkerId::Parse(env.GetRuntime().GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender())
+            ->Get()->Record.GetWorker());
+        AttachWorkers(env, info.ControllerId, {worker});
+        const auto withIndex = MakeVectorIndexSchemaChange();
+        env.SendAsync(info.ControllerId, MakeSchemaChangeReport(worker, withIndex));
+        env.GetRuntime().GrabEdgeEvent<TEvService::TEvSchemaChangeResult>(env.GetSender());
+        CompleteSchemaChange(env, info.ControllerId, worker, withIndex);
+        UNIT_ASSERT_VALUES_EQUAL(DescribeReplication(env, info)->Get()->Record.GetTargets(0).IssuesSize(), 1);
+        const auto withoutIndexMetadata = MakeSchemaChange(200, 20, 3, false);
+
+        // when
+        env.SendAsync(info.ControllerId, MakeSchemaChangeReport(worker, withoutIndexMetadata));
+
+        // then
+        env.GetRuntime().GrabEdgeEvent<TEvService::TEvSchemaChangeResult>(env.GetSender());
+        const auto description = DescribeReplication(env, info);
+        const auto& target = description->Get()->Record.GetTargets(0);
+        UNIT_ASSERT_VALUES_EQUAL_C(target.IssuesSize(), 1, target.ShortDebugString());
+        UNIT_ASSERT_STRING_CONTAINS(target.GetIssues(0).message(), "by_vector");
+    }
+
+    Y_UNIT_TEST(ShouldClearSourceIndexWarningWhenSchemaChangeNoLongerListsIndex) {
+        // given
+        TTestEnv env(MakeIndexReplicationFlags(), true, NTestHelpers::ERuntimeMode::Simulated);
+        const auto info = StartReplication(env);
+        const auto worker = TWorkerId::Parse(env.GetRuntime().GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender())
+            ->Get()->Record.GetWorker());
+        AttachWorkers(env, info.ControllerId, {worker});
+        const auto withIndex = MakeVectorIndexSchemaChange();
+        env.SendAsync(info.ControllerId, MakeSchemaChangeReport(worker, withIndex));
+        env.GetRuntime().GrabEdgeEvent<TEvService::TEvSchemaChangeResult>(env.GetSender());
+        CompleteSchemaChange(env, info.ControllerId, worker, withIndex);
+        UNIT_ASSERT_VALUES_EQUAL(DescribeReplication(env, info)->Get()->Record.GetTargets(0).IssuesSize(), 1);
+        auto withoutIndex = MakeSchemaChange(200, 20, 3, false);
+        withoutIndex.MutableIndexes();
+
+        // when
+        env.SendAsync(info.ControllerId, MakeSchemaChangeReport(worker, withoutIndex));
+
+        // then
+        env.GetRuntime().GrabEdgeEvent<TEvService::TEvSchemaChangeResult>(env.GetSender());
+        const auto description = DescribeReplication(env, info);
+        UNIT_ASSERT_VALUES_EQUAL_C(description->Get()->Record.GetTargets(0).IssuesSize(), 0,
+            description->Get()->Record.ShortDebugString());
+    }
+
+    Y_UNIT_TEST(ReportsAddedIndexesThatAreNotFollowed) {
+        auto schema = MakeSchemaChange(100, 10, 2, false);
+        for (const auto& [name, type] : {std::pair{"by_vector", "GlobalVectorKmeansTree"}, {"by_async", "GlobalAsync"}}) {
+            auto* index = schema.MutableIndexes()->AddItems();
+            index->SetName(name);
+            index->SetType(type);
+            index->AddIndexColumns("value");
+        }
+        TSchemaAltererTestEnv env(schema, 100);
+        env.Runtime.GetAppData().FeatureFlags.SetEnableAsyncIndexReplication(false);
+
+        env.ReplyMatchingDescription();
+        const auto subscription = env.Runtime.GrabEdgeEvent<TEvPipeCache::TEvForward>(env.PipeCache);
+        UNIT_ASSERT_VALUES_EQUAL(subscription->Get()->Ev->Type(),
+            NSchemeShard::TEvSchemeShard::TEvNotifyTxCompletion::EventType);
+        env.CompleteAlter(100);
+        env.ReplyMatchingDescription();
+        const auto result = env.Runtime.GrabEdgeEvent<TEvPrivate::TEvSchemaChangeDstAlterResult>(env.Parent);
+        UNIT_ASSERT(result->Get()->IsSuccess());
+        UNIT_ASSERT_VALUES_EQUAL(JoinSeq(",", result->Get()->NotReplicatedIndexes), "by_async,by_vector");
+        env.ExpectUnlink();
+    }
+
     Y_UNIT_TEST(RecoveryWaitsForDestinationShardCompletion) {
         constexpr ui64 dstAlterTxId = 100;
         TSchemaAltererTestEnv env(MakeSchemaChange(), dstAlterTxId);
@@ -3872,7 +4433,7 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
 
         const auto run = env.GetRuntime().GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender());
         const auto first = TWorkerId::Parse(run->Get()->Record.GetWorker());
-        const auto second = RegisterSecondWorkerAndCompleteSet(env, controllerId, first);
+        const auto second = RegisterSecondWorker(env, controllerId, first);
 
         env.SendAsync(controllerId, MakeSchemaChangeReport(first, MakeSchemaChange()));
         env.SendAsync(controllerId, new TEvService::TEvWorkerStatus(second,
@@ -3900,7 +4461,7 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
 
         const auto run = env.GetRuntime().GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender());
         const auto first = TWorkerId::Parse(run->Get()->Record.GetWorker());
-        const auto second = RegisterSecondWorkerAndCompleteSet(env, controllerId, first);
+        const auto second = RegisterSecondWorker(env, controllerId, first);
 
         const auto schema = MakeSchemaChange();
 
@@ -3973,8 +4534,6 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         const auto failedWorker = TWorkerId::Parse(secondRun->Get()->Record.GetWorker());
         UNIT_ASSERT_VALUES_UNEQUAL(barrierWorker.TargetId(), failedWorker.TargetId());
 
-        env.SendAsync(controllerId, new TEvPrivate::TEvCompleteWorkerSet(
-            barrierWorker.ReplicationId(), barrierWorker.TargetId()));
         AttachWorkers(env, controllerId, {barrierWorker, failedWorker});
 
         const auto schema = MakeSchemaChange();
@@ -4047,8 +4606,6 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         const auto failedWorker = TWorkerId::Parse(secondRun->Get()->Record.GetWorker());
         UNIT_ASSERT_VALUES_UNEQUAL(barrierWorker.TargetId(), failedWorker.TargetId());
 
-        env.SendAsync(controllerId, new TEvPrivate::TEvCompleteWorkerSet(
-            barrierWorker.ReplicationId(), barrierWorker.TargetId()));
         AttachWorkers(env, controllerId, {barrierWorker, failedWorker});
 
         const auto schema = MakeSchemaChange();
@@ -4559,6 +5116,195 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         CheckSourceDropIndex(NKikimrSchemeOp::EIndexTypeGlobal, true, false, true);
     }
 
+    Y_UNIT_TEST_TWIN(ShouldStopIndexedTableWorkersWhenOneOfItsTargetsFailsWithRowConsistency, IndexFails) {
+        // given
+        TFeatureFlags flags;
+        flags.SetEnableChangefeedsOnIndexTables(true);
+        flags.FeatureFlags.SetEnableAsyncReplicationSchemaChanges(false);
+        TEnv env(flags);
+        const auto info = StartReplication(env, 1, "root@builtin", false, true);
+        std::optional<TWorkerId> base;
+        std::optional<TWorkerId> index;
+        for (ui32 i = 0; i < 2; ++i) {
+            const auto run = GrabEdgeEventWithin<TEvService::TEvRunWorker>(env, TDuration::Seconds(30));
+            UNIT_ASSERT_C(run, "Only " << i << " of 2 workers of the table were started");
+            const auto worker = TWorkerId::Parse(run->Get()->Record.GetWorker());
+            if (TString(run->Get()->Record.GetCommand().GetRemoteTopicReader().GetTopicPath()).Contains("/by_value/")) {
+                index = worker;
+            } else {
+                base = worker;
+            }
+        }
+        UNIT_ASSERT(base && index);
+        const auto failed = IndexFails ? *index : *base;
+        const auto other = IndexFails ? *base : *index;
+        const auto failedSibling = RegisterSecondWorker(env, info.ControllerId, failed);
+
+        // when
+        env.SendAsync(info.ControllerId, new TEvService::TEvWorkerStatus(failed,
+            NKikimrReplication::TEvWorkerStatus::STATUS_STOPPED,
+            NKikimrReplication::TEvWorkerStatus::REASON_ERROR, "topic not found"));
+
+        // then
+        THashSet<TWorkerId> stopped;
+        for (ui32 i = 0; i < 2; ++i) {
+            const auto stop = GrabEdgeEventWithin<TEvService::TEvStopWorker>(env, TDuration::Seconds(30));
+            UNIT_ASSERT_C(stop, "Only " << stopped.size() << " workers of the table were stopped");
+            stopped.insert(TWorkerId::Parse(stop->Get()->Record.GetWorker()));
+        }
+        UNIT_ASSERT(stopped.contains(other));
+        UNIT_ASSERT(stopped.contains(failedSibling));
+        const auto extra = GrabEdgeEventWithin<TEvService::TEvStopWorker>(env, TDuration::Seconds(5));
+        UNIT_ASSERT_C(!extra, "Unexpected stop of worker " << TWorkerId::Parse(extra->Get()->Record.GetWorker()));
+    }
+
+    Y_UNIT_TEST(ShouldStopOnlyFailedDestinationWhenIndexedSourceHasTwoDestinationsWithRowConsistency) {
+        // given
+        TFeatureFlags flags;
+        flags.SetEnableChangefeedsOnIndexTables(true);
+        flags.FeatureFlags.SetEnableAsyncReplicationSchemaChanges(false);
+        TEnv env(flags);
+        const auto info = StartReplication(env, 1, "root@builtin", false, true, NKikimrSchemeOp::EIndexTypeGlobal,
+            true, Nothing(), {}, Nothing(), TDuration::Seconds(10), true);
+        THashMap<ui64, TWorkerId> runs;
+        for (ui32 i = 0; i < 4; ++i) {
+            const auto run = GrabEdgeEventWithin<TEvService::TEvRunWorker>(env, TDuration::Seconds(30));
+            UNIT_ASSERT_C(run, "Only " << i << " of 4 workers of the destinations were started");
+            const auto worker = TWorkerId::Parse(run->Get()->Record.GetWorker());
+            runs.emplace(worker.TargetId(), worker);
+        }
+        const auto description = DescribeReplication(env, info);
+        THashMap<TString, TWorkerId> workers;
+        for (const auto& target : description->Get()->Record.GetTargets()) {
+            const auto run = runs.find(target.GetId());
+            UNIT_ASSERT_C(run != runs.end(), "No worker was started for " << target.GetDstPath());
+            workers.emplace(target.GetDstPath(), run->second);
+        }
+        UNIT_ASSERT_VALUES_EQUAL(workers.size(), 4);
+
+        // when
+        env.SendAsync(info.ControllerId, new TEvService::TEvWorkerStatus(
+            workers.at("/Root/replica1/by_value/indexImplTable"),
+            NKikimrReplication::TEvWorkerStatus::STATUS_STOPPED,
+            NKikimrReplication::TEvWorkerStatus::REASON_ERROR, "topic not found"));
+
+        // then
+        const auto stop = GrabEdgeEventWithin<TEvService::TEvStopWorker>(env, TDuration::Seconds(30));
+        UNIT_ASSERT_C(stop, "The base table worker of the failed destination was not stopped");
+        UNIT_ASSERT_VALUES_EQUAL(TWorkerId::Parse(stop->Get()->Record.GetWorker()), workers.at("/Root/replica1"));
+        const auto extra = GrabEdgeEventWithin<TEvService::TEvStopWorker>(env, TDuration::Seconds(5));
+        UNIT_ASSERT_C(!extra, "Unexpected stop of worker " << TWorkerId::Parse(extra->Get()->Record.GetWorker()));
+    }
+
+    Y_UNIT_TEST(ShouldNotStopIndexedTableWorkersAgainWhenFailedTargetFailsAgainWithRowConsistency) {
+        // given
+        TFeatureFlags flags;
+        flags.SetEnableChangefeedsOnIndexTables(true);
+        flags.FeatureFlags.SetEnableAsyncReplicationSchemaChanges(false);
+        TEnv env(flags);
+        const auto info = StartReplication(env, 1, "root@builtin", false, true);
+        std::optional<TWorkerId> index;
+        for (ui32 i = 0; i < 2; ++i) {
+            const auto run = GrabEdgeEventWithin<TEvService::TEvRunWorker>(env, TDuration::Seconds(30));
+            UNIT_ASSERT_C(run, "Only " << i << " of 2 workers of the table were started");
+            if (TString(run->Get()->Record.GetCommand().GetRemoteTopicReader().GetTopicPath()).Contains("/by_value/")) {
+                index = TWorkerId::Parse(run->Get()->Record.GetWorker());
+            }
+        }
+        UNIT_ASSERT(index);
+        const auto sibling = RegisterSecondWorker(env, info.ControllerId, *index);
+        env.SendAsync(info.ControllerId, new TEvService::TEvWorkerStatus(*index,
+            NKikimrReplication::TEvWorkerStatus::STATUS_STOPPED,
+            NKikimrReplication::TEvWorkerStatus::REASON_ERROR, "topic not found"));
+        for (ui32 i = 0; i < 2; ++i) {
+            UNIT_ASSERT_C(GrabEdgeEventWithin<TEvService::TEvStopWorker>(env, TDuration::Seconds(30)),
+                "Only " << i << " of 2 workers of the table were stopped after the first error");
+        }
+
+        // when
+        env.SendAsync(info.ControllerId, new TEvService::TEvWorkerStatus(sibling,
+            NKikimrReplication::TEvWorkerStatus::STATUS_STOPPED,
+            NKikimrReplication::TEvWorkerStatus::REASON_ERROR, "topic not found"));
+
+        // then
+        const auto stop = GrabEdgeEventWithin<TEvService::TEvStopWorker>(env, TDuration::Seconds(5));
+        UNIT_ASSERT_C(!stop, "Worker " << TWorkerId::Parse(stop->Get()->Record.GetWorker()) << " was stopped again");
+    }
+
+    Y_UNIT_TEST(ShouldStopIndexedTableWorkersWhenSchemaChangeFailsWithRowConsistency) {
+        // given
+        TFeatureFlags flags;
+        flags.SetEnableChangefeedsOnIndexTables(true);
+        flags.FeatureFlags.SetEnableAsyncReplicationSchemaChanges(false);
+        TEnv env(flags);
+        const auto info = StartReplication(env, 1, "root@builtin", false, true);
+        const auto [base, index] = GrabStartedBaseAndIndexWorkers(env);
+        AttachWorkers(env, info.ControllerId, {base, index});
+
+        // when
+        env.SendAsync(info.ControllerId, MakeSchemaChangeReport(base, MakeFamilySchemaChange("unavailable_pool_kind")));
+
+        // then
+        THashSet<TWorkerId> stopped;
+        while (!stopped.contains(index)) {
+            const auto stop = GrabEdgeEventWithin<TEvService::TEvStopWorker>(env, TDuration::Seconds(30));
+            UNIT_ASSERT_C(stop, "The index worker was not stopped after the schema change error");
+            stopped.insert(TWorkerId::Parse(stop->Get()->Record.GetWorker()));
+        }
+    }
+
+    Y_UNIT_TEST(ShouldStopIndexedTableWorkersWhenSchemaChangeReportsConflictWithRowConsistency) {
+        // given
+        TFeatureFlags flags;
+        flags.SetEnableChangefeedsOnIndexTables(true);
+        flags.FeatureFlags.SetEnableAsyncReplicationSchemaChanges(false);
+        TEnv env(flags);
+        const auto info = StartReplication(env, 1, "root@builtin", false, true);
+        const auto [base, index] = GrabStartedBaseAndIndexWorkers(env);
+        const auto sibling = RegisterSecondWorker(env, info.ControllerId, base);
+        env.SendAsync(info.ControllerId, MakeSchemaChangeReport(base, MakeSchemaChange()));
+
+        // when
+        env.SendAsync(info.ControllerId, MakeSchemaChangeReport(sibling, MakeSchemaChange(50, 5, 1)));
+
+        // then
+        THashSet<TWorkerId> stopped;
+        while (!stopped.contains(index)) {
+            const auto stop = GrabEdgeEventWithin<TEvService::TEvStopWorker>(env, TDuration::Seconds(30));
+            UNIT_ASSERT_C(stop, "The index worker was not stopped after the conflicting schema reports");
+            stopped.insert(TWorkerId::Parse(stop->Get()->Record.GetWorker()));
+        }
+    }
+
+    Y_UNIT_TEST(ShouldNotStopIndexedTableWorkersAgainWhenBaseTableFailsAfterSchemaChangeErrorWithRowConsistency) {
+        // given
+        TFeatureFlags flags;
+        flags.SetEnableChangefeedsOnIndexTables(true);
+        flags.FeatureFlags.SetEnableAsyncReplicationSchemaChanges(false);
+        TEnv env(flags);
+        const auto info = StartReplication(env, 1, "root@builtin", false, true);
+        const auto [base, index] = GrabStartedBaseAndIndexWorkers(env);
+        AttachWorkers(env, info.ControllerId, {base, index});
+        env.SendAsync(info.ControllerId, MakeSchemaChangeReport(base, MakeFamilySchemaChange("unavailable_pool_kind")));
+        THashSet<TWorkerId> stopped;
+        for (ui32 i = 0; i < 2; ++i) {
+            const auto stop = GrabEdgeEventWithin<TEvService::TEvStopWorker>(env, TDuration::Seconds(30));
+            UNIT_ASSERT_C(stop, "Only " << stopped.size() << " workers of the table were stopped after the schema change error");
+            stopped.insert(TWorkerId::Parse(stop->Get()->Record.GetWorker()));
+        }
+        UNIT_ASSERT(stopped.contains(base));
+        UNIT_ASSERT(stopped.contains(index));
+
+        // when
+        env.SendAsync(info.ControllerId, new TEvService::TEvWorkerStatus(base,
+            NKikimrReplication::TEvWorkerStatus::STATUS_STOPPED,
+            NKikimrReplication::TEvWorkerStatus::REASON_ERROR, "topic not found"));
+
+        // then
+        const auto stop = GrabEdgeEventWithin<TEvService::TEvStopWorker>(env, TDuration::Seconds(5));
+        UNIT_ASSERT_C(!stop, "Worker " << TWorkerId::Parse(stop->Get()->Record.GetWorker()) << " was stopped again");
+    }
+
     Y_UNIT_TEST(IndexRetryPolicySurvivesControllerRestartAndFlagChange) {
         for (const bool schemaChanges : {false, true}) {
             TFeatureFlags flags;
@@ -4675,7 +5421,6 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         const auto info = StartReplication(env, 1, "root@builtin", true, true);
         auto& runtime = env.GetRuntime();
         const auto [base, index] = AttachBaseAndIndexWorkers(env, info);
-        env.SendAsync(info.ControllerId, new TEvPrivate::TEvCompleteWorkerSet(base.ReplicationId(), base.TargetId()));
         DescribeReplication(env, info);
 
         const auto txProxy = runtime.GetLocalServiceId(MakeTxProxyID());
@@ -4740,7 +5485,7 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         const auto info = StartReplication(env, 1, "root@builtin", true, true);
         auto& runtime = env.GetRuntime();
         const auto [base, index] = AttachBaseAndIndexWorkers(env, info);
-        const auto other = RegisterSecondWorkerAndCompleteSet(env, info.ControllerId, base);
+        const auto other = RegisterSecondWorker(env, info.ControllerId, base);
         auto schema = MakeSchemaChange(100, 10, 2, !emptyIndexes);
         schema.MutableIndexes();
         if (!emptyIndexes) {
@@ -4814,7 +5559,6 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         const auto info = StartReplication(env, 1, "root@builtin", true, true);
         auto& runtime = env.GetRuntime();
         const auto [base, index] = AttachBaseAndIndexWorkers(env, info);
-        env.SendAsync(info.ControllerId, new TEvPrivate::TEvCompleteWorkerSet(base.ReplicationId(), base.TargetId()));
         DescribeReplication(env, info);
 
         const auto pipeService = MakePipePerNodeCacheID(false);
@@ -4868,7 +5612,6 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         const auto worker = TWorkerId::Parse(run->Get()->Record.GetWorker());
 
         AttachWorkers(env, info.ControllerId, {worker});
-        env.SendAsync(info.ControllerId, new TEvPrivate::TEvCompleteWorkerSet(worker.ReplicationId(), worker.TargetId()));
         DescribeReplication(env, info);
 
         const auto pipeService = MakePipePerNodeCacheID(false);
@@ -4919,8 +5662,6 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
             const auto worker = TWorkerId::Parse(run->Get()->Record.GetWorker());
 
             AttachWorkers(env, info.ControllerId, {worker});
-            env.SendAsync(info.ControllerId,
-                new TEvPrivate::TEvCompleteWorkerSet(worker.ReplicationId(), worker.TargetId()));
             DescribeReplication(env, info);
 
             auto schema = MakeSchemaChange();
@@ -4986,7 +5727,7 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         const auto info = StartReplication(env, 1, "root@builtin", false, true);
         auto& runtime = env.GetRuntime();
         const auto [base, index] = AttachBaseAndIndexWorkers(env, info);
-        const auto other = RegisterSecondWorkerAndCompleteSet(env, info.ControllerId, base);
+        const auto other = RegisterSecondWorker(env, info.ControllerId, base);
 
         auto schema = MakeSchemaChange();
         schema.MutableIndexes();
@@ -5044,7 +5785,7 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         const auto info = StartReplication(env, 1, "root@builtin", true, true);
         auto& runtime = env.GetRuntime();
         const auto [base, index] = AttachBaseAndIndexWorkers(env, info);
-        const auto other = RegisterSecondWorkerAndCompleteSet(env, info.ControllerId, base);
+        const auto other = RegisterSecondWorker(env, info.ControllerId, base);
         auto schema = MakeSchemaChange(100, 10, 2, false);
         schema.MutableIndexes();
 
@@ -5151,7 +5892,7 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         const auto worker = firstWritesReplica ? first : second;
         AttachWorkers(env, controllerId, {first, second});
         for (const auto& target : {first, second}) {
-            env.SendAsync(controllerId, new TEvPrivate::TEvCompleteWorkerSet(target.ReplicationId(), target.TargetId()));
+            SendHeartbeat(env, controllerId, target, TRowVersion(50, 0));
         }
         DescribeReplication(env, info);
 
@@ -5214,7 +5955,6 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         const auto run = runtime.GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender());
         const auto worker = TWorkerId::Parse(run->Get()->Record.GetWorker());
         AttachWorkers(env, controllerId, {worker});
-        env.SendAsync(controllerId, new TEvPrivate::TEvCompleteWorkerSet(worker.ReplicationId(), worker.TargetId()));
         DescribeReplication(env, info);
 
         const auto earlier = env.Send<TEvService::TEvTxIdResult>(controllerId,
@@ -5277,25 +6017,35 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         const auto siblingWorker = firstWritesReplica1 ? second : first;
 
         AttachWorkers(env, controllerId, {barrierWorker, siblingWorker});
-        env.SendAsync(controllerId, new TEvPrivate::TEvCompleteWorkerSet(
-            barrierWorker.ReplicationId(), barrierWorker.TargetId()));
         DescribeReplication(env, info);
-
-        // Allocate the later source interval first, making its write ID
-        // numerically smaller than the earlier interval's ID.
-        const auto laterResult = env.Send<TEvService::TEvTxIdResult>(controllerId,
-            new TEvService::TEvGetTxId(TVector<TRowVersion>{TRowVersion(19000, 0)}));
-        const auto laterTxId = laterResult->Get()->Record.GetVersionTxIds(0).GetTxId();
-        const auto earlierResult = env.Send<TEvService::TEvTxIdResult>(controllerId,
-            new TEvService::TEvGetTxId(TVector<TRowVersion>{TRowVersion(5000, 0)}));
-        const auto earlierTxId = earlierResult->Get()->Record.GetVersionTxIds(0).GetTxId();
-        UNIT_ASSERT(laterTxId);
-        UNIT_ASSERT(earlierTxId);
-        UNIT_ASSERT_VALUES_UNEQUAL(laterTxId, earlierTxId);
 
         const auto txProxy = runtime.GetLocalServiceId(MakeTxProxyID());
         runtime.RegisterService(MakeTxProxyID(), runtime.Register(new TCommitWritesRecorder(txProxy, env.GetSender())));
         runtime.GrabEdgeEvent<TEvents::TEvWakeup>(env.GetSender());
+        const auto firstResult = env.Send<TEvService::TEvTxIdResult>(controllerId,
+            new TEvService::TEvGetTxId(TVector<TRowVersion>{TRowVersion(5000, 0)}));
+        const auto firstTxId = firstResult->Get()->Record.GetVersionTxIds(0).GetTxId();
+        SendHeartbeat(env, controllerId, barrierWorker, TRowVersion(10000, 0));
+        SendHeartbeat(env, controllerId, siblingWorker, TRowVersion(10000, 0));
+        const auto firstCommit = runtime.GrabEdgeEvent<TEvTxUserProxy::TEvProposeTransaction>(env.GetSender());
+        auto firstSuccess = MakeHolder<TEvTxUserProxy::TEvProposeTransactionStatus>();
+        firstSuccess->Record.SetStatus(TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecComplete);
+        runtime.Send(new IEventHandle(firstCommit->Sender, env.GetSender(), firstSuccess.Release(), 0, firstTxId));
+        UNIT_ASSERT(WaitFor([&] {
+            return DescribeReplication(env, info)->Get()->Record.GetTransactions().assigned_size() == 0;
+        }));
+
+        // Allocate the later source interval first, making its write ID
+        // numerically smaller than the earlier interval's ID.
+        const auto laterResult = env.Send<TEvService::TEvTxIdResult>(controllerId,
+            new TEvService::TEvGetTxId(TVector<TRowVersion>{TRowVersion(29000, 0)}));
+        const auto laterTxId = laterResult->Get()->Record.GetVersionTxIds(0).GetTxId();
+        const auto earlierResult = env.Send<TEvService::TEvTxIdResult>(controllerId,
+            new TEvService::TEvGetTxId(TVector<TRowVersion>{TRowVersion(15000, 0)}));
+        const auto earlierTxId = earlierResult->Get()->Record.GetVersionTxIds(0).GetTxId();
+        UNIT_ASSERT(laterTxId);
+        UNIT_ASSERT(earlierTxId);
+        UNIT_ASSERT_VALUES_UNEQUAL(laterTxId, earlierTxId);
 
         const auto schema = MakeSchemaChange();
         env.SendAsync(controllerId, MakeSchemaChangeReport(barrierWorker, schema));
@@ -5317,7 +6067,7 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         RequestPause(env, info, 2000);
         UNIT_ASSERT(DescribeReplication(env, info)->Get()->Record.GetState().HasStandBy());
 
-        const auto assignedVersion = TRowVersion(20000, 0);
+        const auto assignedVersion = TRowVersion(30000, 0);
         SendHeartbeat(env, controllerId, barrierWorker, assignedVersion);
         SendHeartbeat(env, controllerId, siblingWorker, assignedVersion);
 
@@ -5410,7 +6160,7 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         const auto run = env.GetRuntime().GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender());
         const auto parent = TWorkerId::Parse(run->Get()->Record.GetWorker());
         AttachWorkers(env, controllerId, {parent});
-        const auto sibling = RegisterSecondWorkerAndCompleteSet(env, controllerId, parent);
+        const auto sibling = RegisterSecondWorker(env, controllerId, parent);
         const auto children = MakeChildren(parent);
         InstallRunWorkerBlocker(env, controllerId, {children[0], children[1]});
         SendDataEnd(env, controllerId, parent, children);
@@ -5491,7 +6241,7 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         const auto run = env.GetRuntime().GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender());
         const auto parent = TWorkerId::Parse(run->Get()->Record.GetWorker());
         AttachWorkers(env, controllerId, {parent});
-        const auto sibling = RegisterSecondWorkerAndCompleteSet(env, controllerId, parent);
+        const auto sibling = RegisterSecondWorker(env, controllerId, parent);
         env.SendAsync(controllerId, MakeSchemaChangeReport(sibling, MakeSchemaChange()));
         DescribeReplication(env, info);
 
@@ -5515,7 +6265,7 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         const auto run = env.GetRuntime().GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender());
         const auto parent = TWorkerId::Parse(run->Get()->Record.GetWorker());
         AttachWorkers(env, controllerId, {parent});
-        const auto sibling = RegisterSecondWorkerAndCompleteSet(env, controllerId, parent);
+        const auto sibling = RegisterSecondWorker(env, controllerId, parent);
         const auto schema = MakeSchemaChange();
         env.SendAsync(controllerId, MakeSchemaChangeReport(sibling, schema));
         DescribeReplication(env, info);
@@ -5563,7 +6313,7 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         const auto controllerId = info.ControllerId;
         const auto run = env.GetRuntime().GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender());
         const auto parent = TWorkerId::Parse(run->Get()->Record.GetWorker());
-        const auto sibling = RegisterSecondWorkerAndCompleteSet(env, controllerId, parent);
+        const auto sibling = RegisterSecondWorker(env, controllerId, parent);
         const auto schema = MakeSchemaChange();
         env.SendAsync(controllerId, MakeSchemaChangeReport(sibling, schema));
         UNIT_ASSERT(HasSchemaBarrierWorker(env, controllerId, parent));
@@ -5693,8 +6443,6 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         UNIT_ASSERT_VALUES_UNEQUAL(barrierWorker.TargetId(), siblingWorker.TargetId());
 
         AttachWorkers(env, controllerId, {barrierWorker, siblingWorker});
-        env.SendAsync(controllerId, new TEvPrivate::TEvCompleteWorkerSet(
-            barrierWorker.ReplicationId(), barrierWorker.TargetId()));
         DescribeReplication(env, info);
 
         const auto schema = MakeSchemaChange();
@@ -5798,7 +6546,7 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
             ->Get()->Record.GetWorker());
         UNIT_ASSERT_VALUES_UNEQUAL(first.TargetId(), other.TargetId());
 
-        const auto second = RegisterSecondWorkerAndCompleteSet(env, controllerId, first);
+        const auto second = RegisterSecondWorker(env, controllerId, first);
 
         AttachWorkers(env, controllerId, {first, second, other});
         DescribeReplication(env, info);
@@ -5885,8 +6633,6 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
             ->Get()->Record.GetWorker());
 
         AttachWorkers(env, controllerId, {barrierWorker, siblingWorker});
-        env.SendAsync(controllerId, new TEvPrivate::TEvCompleteWorkerSet(
-            barrierWorker.ReplicationId(), barrierWorker.TargetId()));
         DescribeReplication(env, info);
 
         const auto assigned = env.Send<TEvService::TEvTxIdResult>(controllerId,
@@ -5968,8 +6714,6 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         UNIT_ASSERT_VALUES_UNEQUAL(barrierWorker.TargetId(), siblingWorker.TargetId());
 
         AttachWorkers(env, controllerId, {barrierWorker, siblingWorker});
-        env.SendAsync(controllerId, new TEvPrivate::TEvCompleteWorkerSet(
-            barrierWorker.ReplicationId(), barrierWorker.TargetId()));
         DescribeReplication(env, info);
 
         const auto assigned = env.Send<TEvService::TEvTxIdResult>(controllerId,
@@ -6087,7 +6831,7 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         const auto first = TWorkerId::Parse(firstRun->Get()->Record.GetWorker());
         // Register a second root partition through the controller's normal
         // durable worker-registration transaction before either report.
-        const auto second = RegisterSecondWorkerAndCompleteSet(env, controllerId, first);
+        const auto second = RegisterSecondWorker(env, controllerId, first);
 
         const auto schema = MakeSchemaChange();
 
@@ -6202,6 +6946,266 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
     }
 }
 
+Y_UNIT_TEST_SUITE(InitialScanVisibility) {
+    using namespace NTestHelpers;
+
+    std::pair<TWorkerId, TWorkerId> AttachTwoCompleteWorkers(TTestEnv& env, const TReplicationTestInfo& info) {
+        auto& runtime = env.GetRuntime();
+        const auto first = TWorkerId::Parse(
+            runtime.GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender())->Get()->Record.GetWorker());
+        const auto second = TWorkerId::Parse(
+            runtime.GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender())->Get()->Record.GetWorker());
+        UNIT_ASSERT_VALUES_UNEQUAL(first.TargetId(), second.TargetId());
+        AttachWorkers(env, info.ControllerId, {first, second});
+        DescribeReplication(env, info);
+        return {first, second};
+    }
+
+    ui64 AssignWriteTx(TTestEnv& env, ui64 controllerId, ui64 step) {
+        const auto assigned = env.Send<TEvService::TEvTxIdResult>(controllerId,
+            new TEvService::TEvGetTxId(TVector<TRowVersion>{TRowVersion(step, 0)}));
+        return assigned->Get()->Record.GetVersionTxIds(0).GetTxId();
+    }
+
+    void CheckFirstCommitIncludesEveryInitialScan(TTestEnv& env, const TReplicationTestInfo& info) {
+        // given
+        auto& runtime = env.GetRuntime();
+        const auto [first, second] = AttachTwoCompleteWorkers(env, info);
+        const auto txProxy = runtime.GetLocalServiceId(MakeTxProxyID());
+        runtime.RegisterService(MakeTxProxyID(), runtime.Register(new TCommitWritesRecorder(txProxy, env.GetSender())));
+        runtime.GrabEdgeEvent<TEvents::TEvWakeup>(env.GetSender());
+        const auto earlierScanTxId = AssignWriteTx(env, info.ControllerId, 5000);
+        const auto laterScanTxId = AssignWriteTx(env, info.ControllerId, 15000);
+        SendHeartbeat(env, info.ControllerId, first, TRowVersion(20000, 0));
+
+        // when
+        SendHeartbeat(env, info.ControllerId, second, TRowVersion(20000, 0));
+
+        // then
+        const auto commit = runtime.GrabEdgeEvent<TEvTxUserProxy::TEvProposeTransaction>(env.GetSender());
+        const auto& writes = commit->Get()->Record.GetTransaction().GetCommitWrites();
+        UNIT_ASSERT_VALUES_EQUAL(writes.GetWriteTxId(), earlierScanTxId);
+        UNIT_ASSERT_VALUES_EQUAL(writes.GetWriteTxId(), laterScanTxId);
+        UNIT_ASSERT_VALUES_EQUAL(writes.TablesSize(), 2);
+        runtime.RegisterService(MakeTxProxyID(), txProxy);
+    }
+
+    Y_UNIT_TEST(ShouldCommitIndexWithBaseTableWhenInitialScansEndInDifferentIntervals) {
+        TEnv env(MakeIndexReplicationFlags());
+        CheckFirstCommitIncludesEveryInitialScan(env, StartReplication(env, 1, "root@builtin", true, true));
+    }
+
+    Y_UNIT_TEST(ShouldCommitTablesTogetherWhenInitialScansEndInDifferentIntervals) {
+        TEnv env;
+        CheckFirstCommitIncludesEveryInitialScan(env, StartReplication(env, 2, "root@builtin", true));
+    }
+
+    Y_UNIT_TEST(ShouldOpenSeparateWriteTxWhenEveryTargetHasHeartbeat) {
+        // given
+        TEnv env(MakeIndexReplicationFlags());
+        const auto info = StartReplication(env, 1, "root@builtin", true, true);
+        const auto [first, second] = AttachTwoCompleteWorkers(env, info);
+        const auto scanTxId = AssignWriteTx(env, info.ControllerId, 5000);
+        SendHeartbeat(env, info.ControllerId, first, TRowVersion(9000, 0));
+        SendHeartbeat(env, info.ControllerId, second, TRowVersion(9000, 0));
+        DescribeReplication(env, info);
+
+        // when
+        const auto nextTxId = AssignWriteTx(env, info.ControllerId, 15000);
+
+        // then
+        UNIT_ASSERT_VALUES_UNEQUAL(nextTxId, scanTxId);
+    }
+
+    Y_UNIT_TEST_TWIN(ShouldOpenSeparateWriteTxWhenFirstCommitIsProposed, Restart) {
+        // given
+        TEnv env(MakeIndexReplicationFlags());
+        const auto info = StartReplication(env, 1, "root@builtin", true, true);
+        auto& runtime = env.GetRuntime();
+        const auto [first, second] = AttachTwoCompleteWorkers(env, info);
+        const auto txProxy = runtime.GetLocalServiceId(MakeTxProxyID());
+        runtime.RegisterService(MakeTxProxyID(), runtime.Register(new TCommitWritesRecorder(txProxy, env.GetSender())));
+        runtime.GrabEdgeEvent<TEvents::TEvWakeup>(env.GetSender());
+        const auto proposedTxId = AssignWriteTx(env, info.ControllerId, 15000);
+        SendHeartbeat(env, info.ControllerId, first, TRowVersion(20000, 0));
+        SendHeartbeat(env, info.ControllerId, second, TRowVersion(20000, 0));
+        runtime.GrabEdgeEvent<TEvTxUserProxy::TEvProposeTransaction>(env.GetSender());
+        const auto children = EndWithChildren(env, info.ControllerId, first);
+        if (Restart) {
+            RestartController(env, info.ControllerId);
+        }
+        AttachWorkers(env, info.ControllerId, {first, second, children[0], children[1]});
+        DescribeReplication(env, info);
+
+        // when
+        const auto nextTxId = AssignWriteTx(env, info.ControllerId, 25000);
+
+        // then
+        UNIT_ASSERT_VALUES_UNEQUAL(nextTxId, proposedTxId);
+        runtime.RegisterService(MakeTxProxyID(), txProxy);
+    }
+
+    void CheckLaggingWorkerSharesFirstWriteTx(bool restart) {
+        // given
+        TEnv env(MakeIndexReplicationFlags());
+        const auto info = StartReplication(env, 1, "root@builtin", true, true);
+        auto& runtime = env.GetRuntime();
+        const auto [base, index] = AttachBaseAndIndexWorkers(env, info);
+        const auto lagging = RegisterSecondWorker(env, info.ControllerId, index);
+        DescribeReplication(env, info);
+        const auto txProxy = runtime.GetLocalServiceId(MakeTxProxyID());
+        runtime.RegisterService(MakeTxProxyID(), runtime.Register(new TCommitWritesRecorder(txProxy, env.GetSender())));
+        runtime.GrabEdgeEvent<TEvents::TEvWakeup>(env.GetSender());
+        const auto scanTxId = AssignWriteTx(env, info.ControllerId, 5000);
+        SendHeartbeat(env, info.ControllerId, index, TRowVersion(20000, 0));
+        SendHeartbeat(env, info.ControllerId, base, TRowVersion(20000, 0));
+        UNIT_ASSERT(WaitFor([&] {
+            return ReadWorkerHeartbeatStep(env, info.ControllerId, index) == 20000u
+                && ReadWorkerHeartbeatStep(env, info.ControllerId, base) == 20000u;
+        }));
+        if (restart) {
+            RestartController(env, info.ControllerId);
+            AttachWorkers(env, info.ControllerId, {base, index, lagging});
+            DescribeReplication(env, info);
+        }
+        const auto laggingTxId = AssignWriteTx(env, info.ControllerId, 15000);
+
+        // when
+        SendHeartbeat(env, info.ControllerId, lagging, TRowVersion(20000, 0));
+
+        // then
+        const auto commit = runtime.GrabEdgeEvent<TEvTxUserProxy::TEvProposeTransaction>(env.GetSender());
+        const auto& writes = commit->Get()->Record.GetTransaction().GetCommitWrites();
+        UNIT_ASSERT_VALUES_EQUAL(writes.GetWriteTxId(), scanTxId);
+        UNIT_ASSERT_VALUES_EQUAL(writes.GetWriteTxId(), laggingTxId);
+        UNIT_ASSERT_VALUES_EQUAL(writes.TablesSize(), 2);
+        runtime.RegisterService(MakeTxProxyID(), txProxy);
+    }
+
+    Y_UNIT_TEST_TWIN(ShouldShareWriteTxWithLaggingWorkerWhenEveryTargetHasHeartbeat, Restart) {
+        CheckLaggingWorkerSharesFirstWriteTx(Restart);
+    }
+
+    Y_UNIT_TEST(ShouldJoinFirstWriteTxWhenLowerVersionArrivesAfterHeartbeatQuorum) {
+        // given
+        TEnv env(MakeIndexReplicationFlags());
+        const auto info = StartReplication(env, 1, "root@builtin", true, true);
+        const auto [first, second] = AttachTwoCompleteWorkers(env, info);
+        const auto scanTxId = AssignWriteTx(env, info.ControllerId, 25000);
+        SendHeartbeat(env, info.ControllerId, first, TRowVersion(10000, 0));
+        SendHeartbeat(env, info.ControllerId, second, TRowVersion(30000, 0));
+        UNIT_ASSERT(WaitFor([&] {
+            return ReadWorkerHeartbeatStep(env, info.ControllerId, first) == 10000u
+                && ReadWorkerHeartbeatStep(env, info.ControllerId, second) == 30000u;
+        }));
+
+        // when
+        const auto lowerTxId = AssignWriteTx(env, info.ControllerId, 15000);
+
+        // then
+        UNIT_ASSERT_VALUES_EQUAL(lowerTxId, scanTxId);
+    }
+
+    Y_UNIT_TEST(ShouldJoinFirstWriteTxWhenLowerVersionArrivesAfterSchemaBarrierAndRestart) {
+        // given
+        TEnv env;
+        const auto info = StartReplication(env, 2, "root@builtin", true);
+        const auto [first, second] = AttachTwoCompleteWorkers(env, info);
+        const auto scanTxId = AssignWriteTx(env, info.ControllerId, 30000);
+        env.SendAsync(info.ControllerId, MakeSchemaChangeReport(second, MakeSchemaChange(31000)));
+        env.GetRuntime().GrabEdgeEvent<TEvService::TEvSchemaChangeResult>(env.GetSender());
+        RestartController(env, info.ControllerId);
+        AttachWorkers(env, info.ControllerId, {first, second});
+        DescribeReplication(env, info);
+        SendHeartbeat(env, info.ControllerId, first, TRowVersion(10000, 0));
+        SendHeartbeat(env, info.ControllerId, second, TRowVersion(40000, 0));
+        UNIT_ASSERT(WaitFor([&] {
+            return ReadWorkerHeartbeatStep(env, info.ControllerId, first) == 10000u
+                && ReadWorkerHeartbeatStep(env, info.ControllerId, second) == 40000u;
+        }));
+
+        // when
+        const auto lowerTxId = AssignWriteTx(env, info.ControllerId, 15000);
+
+        // then
+        UNIT_ASSERT_VALUES_EQUAL(lowerTxId, scanTxId);
+    }
+
+    Y_UNIT_TEST_TWIN(ShouldShareWriteTxWithLaggingScanAfterSchemaBarrier, Restart) {
+        // given
+        TEnv env;
+        const auto info = StartReplication(env, 2, "root@builtin", true);
+        const auto [first, second] = AttachTwoCompleteWorkers(env, info);
+        const auto sharedTxId = AssignWriteTx(env, info.ControllerId, 5000);
+        env.SendAsync(info.ControllerId, MakeSchemaChangeReport(first, MakeSchemaChange(6000)));
+        env.GetRuntime().GrabEdgeEvent<TEvService::TEvSchemaChangeResult>(env.GetSender());
+        if (Restart) {
+            RestartController(env, info.ControllerId);
+            AttachWorkers(env, info.ControllerId, {first, second});
+            DescribeReplication(env, info);
+        }
+
+        // when
+        const auto laggingTxId = AssignWriteTx(env, info.ControllerId, 15000);
+
+        // then
+        UNIT_ASSERT_VALUES_EQUAL(laggingTxId, sharedTxId);
+    }
+
+    Y_UNIT_TEST_TWIN(ShouldOpenSeparateWriteTxWhenFirstCommitIsProposedBeforeHeartbeatResetAndRestart, IndexMetadata) {
+        // given
+        TEnv env;
+        const auto info = StartReplication(env, 2, "root@builtin", true);
+        auto& runtime = env.GetRuntime();
+        const auto [first, second] = AttachTwoCompleteWorkers(env, info);
+        const auto txProxy = runtime.GetLocalServiceId(MakeTxProxyID());
+        runtime.RegisterService(MakeTxProxyID(), runtime.Register(new TCommitWritesRecorder(txProxy, env.GetSender())));
+        runtime.GrabEdgeEvent<TEvents::TEvWakeup>(env.GetSender());
+        const auto proposedTxId = AssignWriteTx(env, info.ControllerId, 15000);
+        SendHeartbeat(env, info.ControllerId, first, TRowVersion(20000, 0));
+        SendHeartbeat(env, info.ControllerId, second, TRowVersion(20000, 0));
+        runtime.GrabEdgeEvent<TEvTxUserProxy::TEvProposeTransaction>(env.GetSender());
+        auto schema = MakeSchemaChange(21000, 10, 2, !IndexMetadata);
+        if (IndexMetadata) {
+            schema.MutableIndexes();
+        }
+        env.SendAsync(info.ControllerId, MakeSchemaChangeReport(first, schema));
+        runtime.GrabEdgeEvent<TEvService::TEvSchemaChangeResult>(env.GetSender());
+        UNIT_ASSERT(ReadWorkerHeartbeatStep(env, info.ControllerId, second) == 0u);
+        RestartController(env, info.ControllerId);
+        AttachWorkers(env, info.ControllerId, {first, second});
+        DescribeReplication(env, info);
+
+        // when
+        const auto nextTxId = AssignWriteTx(env, info.ControllerId, 25000);
+
+        // then
+        UNIT_ASSERT_VALUES_UNEQUAL(nextTxId, proposedTxId);
+        runtime.RegisterService(MakeTxProxyID(), txProxy);
+    }
+
+    Y_UNIT_TEST(ShouldOpenSeparateWriteTxWhenReplicationRowHasNoFirstCommitMark) {
+        // given
+        TEnv env;
+        const auto info = StartReplication(env, 2, "root@builtin", true);
+        const auto [first, second] = AttachTwoCompleteWorkers(env, info);
+        const auto scanTxId = AssignWriteTx(env, info.ControllerId, 5000);
+        NKikimrMiniKQL::TResult result;
+        UNIT_ASSERT_VALUES_EQUAL(LocalQuery(env.GetRuntime(), info.ControllerId, Sprintf(R"((
+            (let key '('('Id (Uint64 '%lu))))
+            (return (AsList (UpdateRow 'Replications key '('('FirstCommitProposed (Null))))))
+        ))", first.ReplicationId()), result), NKikimrProto::OK);
+        RestartController(env, info.ControllerId);
+        AttachWorkers(env, info.ControllerId, {first, second});
+        DescribeReplication(env, info);
+
+        // when
+        const auto laggingTxId = AssignWriteTx(env, info.ControllerId, 15000);
+
+        // then
+        UNIT_ASSERT_VALUES_UNEQUAL(laggingTxId, scanTxId);
+    }
+}
 
 Y_UNIT_TEST_SUITE(IndexBuild) {
     using namespace NTestHelpers;
@@ -6723,7 +7727,6 @@ Y_UNIT_TEST_SUITE(IndexBuild) {
             , Stalled(StartStalledIndexJoin())
             , Join(TRowVersion::FromProto(ReadIndexBuild(*this, Info.ControllerId, Stalled).GetJoinVersion()))
         {
-            DropAlteredTableIndex();
         }
 
         void SendHeartbeats(const TRowVersion& version) {
@@ -6738,7 +7741,8 @@ Y_UNIT_TEST_SUITE(IndexBuild) {
 
         void StopWorkers(ui32 count) {
             for (ui32 stopped = 0; stopped < count; ++stopped) {
-                const auto stop = GetRuntime().GrabEdgeEvent<TEvService::TEvStopWorker>(GetSender());
+                const auto stop = GetRuntime().GrabEdgeEvent<TEvService::TEvStopWorker>(GetSender(), TDuration::Seconds(30));
+                UNIT_ASSERT_C(stop, "Only " << stopped << " of " << count << " workers were stopped");
                 SendWorkerStopped(*this, Info.ControllerId, TWorkerId::Parse(stop->Get()->Record.GetWorker()));
             }
         }
@@ -6773,6 +7777,7 @@ Y_UNIT_TEST_SUITE(IndexBuild) {
             return stalled;
         }
 
+    public:
         void DropAlteredTableIndex() {
             auto& runtime = GetRuntime();
             const auto drop = Session.ExecuteSchemeQuery("ALTER TABLE `/Root/table1` DROP INDEX by_value;").GetValueSync();
@@ -6786,11 +7791,26 @@ Y_UNIT_TEST_SUITE(IndexBuild) {
             runtime.GrabEdgeEvent<TEvService::TEvSchemaChangeResult>(GetSender());
             CompleteSchemaChange(*this, Info.ControllerId, Workers.Altered, schema);
         }
+
+        void AddAlteredTableColumn() {
+            const auto add = Session.ExecuteSchemeQuery("ALTER TABLE `/Root/table1` ADD COLUMN extra Uint64;").GetValueSync();
+            UNIT_ASSERT_C(add.IsSuccess(), add.GetIssues().ToString());
+
+            auto schema = MakeSyncIndexSchemaChange();
+            auto& extra = *schema.AddColumns();
+            extra.SetName("extra");
+            extra.SetType("Uint64");
+            SendAsync(Info.ControllerId, MakeSchemaChangeReport(Workers.Altered, schema));
+            UNIT_ASSERT_C(GetRuntime().GrabEdgeEvent<TEvService::TEvSchemaChangeResult>(GetSender(), TDuration::Seconds(30)),
+                "Column barrier did not release the altered table worker");
+            CompleteSchemaChange(*this, Info.ControllerId, Workers.Altered, schema);
+        }
     };
 
     Y_UNIT_TEST(ShouldApplyIndexOnlyBarrierWhenUnrelatedIndexJoinStalls) {
         // given
         TUnrelatedIndexJoinEnv env;
+        env.DropAlteredTableIndex();
 
         // when
         env.SendHeartbeats(env.AfterJoin());
@@ -6804,6 +7824,7 @@ Y_UNIT_TEST_SUITE(IndexBuild) {
     Y_UNIT_TEST(ShouldPauseWhenUnrelatedIndexJoinStallsAfterIndexOnlyBarrier) {
         // given
         TUnrelatedIndexJoinEnv env;
+        env.DropAlteredTableIndex();
         env.SendHeartbeats(env.AfterJoin());
 
         // when
@@ -6817,6 +7838,7 @@ Y_UNIT_TEST_SUITE(IndexBuild) {
     Y_UNIT_TEST(ShouldFinishDoneWhenUnrelatedIndexJoinStallsAfterIndexOnlyBarrier) {
         // given
         TUnrelatedIndexJoinEnv env;
+        env.DropAlteredTableIndex();
         env.SendHeartbeats(env.AfterJoin());
 
         // when
@@ -6827,6 +7849,330 @@ Y_UNIT_TEST_SUITE(IndexBuild) {
         UNIT_ASSERT_VALUES_EQUAL(result->Get()->Record.GetStatus(), NKikimrReplication::TEvAlterReplicationResult::SUCCESS);
         env.StopWorkers(4);
         AssertEventuallyDone(env, env.Info);
+    }
+
+    Y_UNIT_TEST(ShouldFinishDoneWhenColumnBarrierWaitsForStalledIndexJoin) {
+        // given
+        constexpr ui32 AppliedPhase = 3;
+        constexpr ui32 VerifyingPhase = 5;
+        TUnrelatedIndexJoinEnv env;
+        env.AddAlteredTableColumn();
+        UNIT_ASSERT_VALUES_EQUAL(ReadSchemaBarrierPhase(env, env.Info.ControllerId, env.Workers.Altered), VerifyingPhase);
+        env.SendHeartbeats(env.AfterJoin());
+
+        // when
+        const auto result = env.Send<TEvController::TEvAlterReplicationResult>(env.Info.ControllerId,
+            MakeDoneRequest(env.Info, 1103));
+
+        // then
+        UNIT_ASSERT_VALUES_EQUAL(result->Get()->Record.GetStatus(), NKikimrReplication::TEvAlterReplicationResult::SUCCESS);
+        UNIT_ASSERT_C(WaitFor([&] {
+            return ReadIndexBuild(env, env.Info.ControllerId, env.Stalled).GetPhase()
+                == NKikimrReplication::TIndexBuildState::CANCELLING;
+        }), "Forced DONE did not cancel the stalled index build");
+        UNIT_ASSERT_C(WaitFor([&] {
+            return ReadSchemaBarrierPhase(env, env.Info.ControllerId, env.Workers.Altered) == AppliedPhase;
+        }, 300), "Column barrier did not reach Applied");
+        env.StopWorkers(5);
+        AssertEventuallyDone(env, env.Info);
+        UNIT_ASSERT(ReadIndexBuild(env, env.Info.ControllerId, env.Stalled).GetPhase()
+            == NKikimrReplication::TIndexBuildState::CANCELLED);
+    }
+
+    Y_UNIT_TEST(ShouldCancelIndexBuildOnDoneWhenBaseBarrierIsVerifying) {
+        // given
+        constexpr ui32 VerifyingPhase = 5;
+        TIndexBuildTestEnv env;
+        auto& runtime = env.GetRuntime();
+        const auto worker = env.StartIndexBuild();
+        UNIT_ASSERT_VALUES_EQUAL(ReadSchemaBarrierPhase(env, env.Info.ControllerId, env.Base), VerifyingPhase);
+
+        // when
+        env.AlterReplication(MakeDoneRequest(env.Info, 1104));
+
+        // then
+        const auto stop = runtime.GrabEdgeEvent<TEvService::TEvStopWorker>(env.GetSender(), TDuration::Seconds(30));
+        UNIT_ASSERT_C(stop, "DONE did not cancel the index build while its base barrier was verifying");
+        UNIT_ASSERT_VALUES_EQUAL(TWorkerId::Parse(stop->Get()->Record.GetWorker()), worker);
+        SendWorkerStopped(env, env.Info.ControllerId, worker);
+        UNIT_ASSERT_C(WaitFor([&] {
+            return ReadIndexBuild(env, env.Info.ControllerId, worker).GetPhase()
+                == NKikimrReplication::TIndexBuildState::CANCELLED;
+        }, 150), "Index build was not cancelled");
+    }
+
+    Y_UNIT_TEST(ShouldDeferIndexBuildCancellationOnDoneWhenBaseTableAlterIsPending) {
+        // given
+        constexpr ui32 AlteringPhase = 2;
+        TIndexBuildTestEnv env;
+        auto& runtime = env.GetRuntime();
+        const auto worker = env.StartIndexBuild();
+        env.CompleteBarrier();
+
+        const auto pipeService = MakePipePerNodeCacheID(false);
+        const auto pipeCache = runtime.GetLocalServiceId(pipeService);
+        const auto gate = runtime.Register(new TSchemaDescribeGate(pipeCache, env.GetSender(),
+            env.GetPathId("/Root/replica1")));
+        runtime.RegisterService(pipeService, gate);
+        auto schema = MakeSchemaChange(400, 20, 3);
+        schema.MutableIndexes()->CopyFrom(MakeSyncIndexSchemaChange().GetIndexes());
+        env.SendAsync(env.Info.ControllerId, MakeSchemaChangeReport(env.Base, schema));
+        const auto blocked = runtime.GrabEdgeEvent<TEvents::TEvWakeup>(env.GetSender(), TDuration::Seconds(30));
+        UNIT_ASSERT_C(blocked, "Base table alter did not start");
+        UNIT_ASSERT_VALUES_EQUAL(blocked->Get()->Tag, TSchemaDescribeGate::Blocked);
+        UNIT_ASSERT_VALUES_EQUAL(ReadSchemaBarrierPhase(env, env.Info.ControllerId, env.Base), AlteringPhase);
+
+        // when
+        env.AlterReplication(MakeDoneRequest(env.Info, 1105));
+
+        // then
+        env.AssertBuildPhase(worker, NKikimrReplication::TIndexBuildState::FILLING);
+        runtime.RegisterService(pipeService, pipeCache);
+        env.SendAsync(gate, new TEvents::TEvWakeup(TSchemaDescribeGate::Release));
+        const auto stop = runtime.GrabEdgeEvent<TEvService::TEvStopWorker>(env.GetSender(), TDuration::Seconds(30));
+        UNIT_ASSERT_C(stop, "DONE did not cancel the index build after the base table alter");
+        UNIT_ASSERT_VALUES_EQUAL(TWorkerId::Parse(stop->Get()->Record.GetWorker()), worker);
+        SendWorkerStopped(env, env.Info.ControllerId, worker);
+        UNIT_ASSERT_C(WaitFor([&] {
+            return ReadIndexBuild(env, env.Info.ControllerId, worker).GetPhase()
+                == NKikimrReplication::TIndexBuildState::CANCELLED;
+        }, 150), "Index build was not cancelled");
+    }
+
+    Y_UNIT_TEST(ShouldAddColumnWhenSchemaReportListsIndexCancelledOnDone) {
+        // given
+        TIndexBuildTestEnv env;
+        auto& runtime = env.GetRuntime();
+        const auto worker = env.StartIndexBuild();
+        env.AlterReplication(MakeDoneRequest(env.Info, 1106));
+        const auto stop = runtime.GrabEdgeEvent<TEvService::TEvStopWorker>(env.GetSender(), TDuration::Seconds(30));
+        UNIT_ASSERT_C(stop, "DONE did not cancel the index build");
+        SendWorkerStopped(env, env.Info.ControllerId, worker);
+        UNIT_ASSERT_C(WaitFor([&] {
+            return ReadIndexBuild(env, env.Info.ControllerId, worker).GetPhase()
+                == NKikimrReplication::TIndexBuildState::CANCELLED;
+        }, 150), "Index build was not cancelled");
+        UNIT_ASSERT_VALUES_EQUAL(env.GetDescription("/Root/replica1").GetPathDescription().GetTable().TableIndexesSize(), 0);
+        CompleteSchemaChange(env, env.Info.ControllerId, env.Base, MakeSyncIndexSchemaChange());
+        auto schema = MakeSchemaChange(400, 20, 3);
+        schema.MutableIndexes()->CopyFrom(MakeSyncIndexSchemaChange().GetIndexes());
+
+        // when
+        env.SendAsync(env.Info.ControllerId, MakeSchemaChangeReport(env.Base, schema));
+
+        // then
+        const auto release = runtime.GrabEdgeEvent<TEvService::TEvSchemaChangeResult>(env.GetSender(), TDuration::Seconds(30));
+        UNIT_ASSERT_C(release, "Column barrier did not release the worker: "
+            << DescribeReplication(env, env.Info)->Get()->Record.GetState().DebugString());
+        WaitForColumnCount(env, "/Root/replica1", 3);
+        UNIT_ASSERT_VALUES_EQUAL(env.GetDescription("/Root/replica1").GetPathDescription().GetTable().TableIndexesSize(), 0);
+        const auto state = DescribeReplication(env, env.Info)->Get()->Record.GetState();
+        UNIT_ASSERT_C(!state.HasError(), state.DebugString());
+    }
+
+    NKikimrReplication::TSchemaChange MakeDropIndexSchemaChange() {
+        auto schema = MakeSchemaChange(400, 20, 3, false);
+        schema.MutableIndexes();
+        return schema;
+    }
+
+    struct TIndexCancellationInFlightEnv: public TIndexBuildTestEnv {
+        const TWorkerId Worker;
+        const TActorId Gate;
+        TEvents::TEvWakeup::TPtr Cancel;
+
+        TIndexCancellationInFlightEnv()
+            : Worker(StartIndexBuild())
+            , Gate(GetRuntime().Register(new TIndexRemovalGate(
+                GetRuntime().GetLocalServiceId(MakePipePerNodeCacheID(false)), GetSender())))
+        {
+            auto& runtime = GetRuntime();
+            runtime.RegisterService(MakePipePerNodeCacheID(false), Gate);
+            AlterReplication(MakeDoneRequest(Info, 1107));
+            StopWorker(Worker);
+            Cancel = runtime.GrabEdgeEvent<TEvents::TEvWakeup>(GetSender(), TDuration::Seconds(30));
+            UNIT_ASSERT_C(Cancel, "DONE did not propose the index build cancellation");
+        }
+
+        void ReportDropIndex() {
+            SendAsync(Info.ControllerId, MakeSchemaChangeReport(Base, MakeDropIndexSchemaChange()));
+        }
+
+        void WaitForDeferredDropIndex() {
+            UNIT_ASSERT_C(WaitFor([&] {
+                return ReadWorkerHeartbeatStep(*this, Info.ControllerId, Base) == 400u;
+            }), "Base table barrier did not defer the DROP INDEX report");
+        }
+    };
+
+    Y_UNIT_TEST(ShouldDeferDropIndexWhenIndexBuildIsCancelling) {
+        // given
+        TIndexCancellationInFlightEnv env;
+        CompleteSchemaChange(env, env.Info.ControllerId, env.Base, MakeSyncIndexSchemaChange());
+
+        // when
+        env.ReportDropIndex();
+
+        // then
+        env.WaitForDeferredDropIndex();
+        UNIT_ASSERT_C(!GrabEdgeEventWithin<TEvents::TEvWakeup>(env, TDuration::Seconds(3)),
+            "DROP INDEX was proposed before the cancellation result");
+        env.AssertBuildPhase(env.Worker, NKikimrReplication::TIndexBuildState::CANCELLING);
+    }
+
+    Y_UNIT_TEST(ShouldStartColumnBarrierWhenIndexBuildIsCancelling) {
+        // given
+        TIndexCancellationInFlightEnv env;
+        auto& runtime = env.GetRuntime();
+        CompleteSchemaChange(env, env.Info.ControllerId, env.Base, MakeSyncIndexSchemaChange());
+        auto schema = MakeSchemaChange(400, 20, 3);
+        schema.MutableIndexes()->CopyFrom(MakeSyncIndexSchemaChange().GetIndexes());
+
+        // when
+        env.SendAsync(env.Info.ControllerId, MakeSchemaChangeReport(env.Base, schema));
+
+        // then
+        const auto release = runtime.GrabEdgeEvent<TEvService::TEvSchemaChangeResult>(env.GetSender(), TDuration::Seconds(30));
+        UNIT_ASSERT_C(release, "A column change that keeps the index waited for the index build cancellation");
+        WaitForColumnCount(env, "/Root/replica1", 3);
+        const auto state = DescribeReplication(env, env.Info)->Get()->Record.GetState();
+        UNIT_ASSERT_C(!state.HasError(), state.DebugString());
+        env.AssertBuildPhase(env.Worker, NKikimrReplication::TIndexBuildState::CANCELLING);
+    }
+
+    Y_UNIT_TEST(ShouldNotCancelIndexBuildOnDoneWhenDropIndexIsInFlight) {
+        // given
+        TIndexBuildTestEnv env;
+        auto& runtime = env.GetRuntime();
+        const auto worker = env.StartIndexBuild();
+        CompleteSchemaChange(env, env.Info.ControllerId, env.Base, MakeSyncIndexSchemaChange());
+        const auto pipeService = MakePipePerNodeCacheID(false);
+        const auto gate = runtime.Register(new TIndexRemovalGate(runtime.GetLocalServiceId(pipeService), env.GetSender()));
+        runtime.RegisterService(pipeService, gate);
+        env.SendAsync(env.Info.ControllerId, MakeSchemaChangeReport(env.Base, MakeDropIndexSchemaChange()));
+        UNIT_ASSERT_C(runtime.GrabEdgeEvent<TEvents::TEvWakeup>(env.GetSender(), TDuration::Seconds(30)),
+            "DROP INDEX was not proposed");
+
+        // when
+        env.AlterReplication(MakeDoneRequest(env.Info, 1109));
+
+        // then
+        UNIT_ASSERT_C(!GrabEdgeEventWithin<TEvents::TEvWakeup>(env, TDuration::Seconds(3)),
+            "DONE proposed the index build cancellation while DROP INDEX was in flight");
+        UNIT_ASSERT(ReadIndexBuild(env, env.Info.ControllerId, worker).GetPhase()
+            != NKikimrReplication::TIndexBuildState::CANCELLING);
+    }
+
+    Y_UNIT_TEST(ShouldFinishDoneWhenCancellationRemovesIndexBeforeDropIndex) {
+        // given
+        TIndexCancellationInFlightEnv env;
+        auto& runtime = env.GetRuntime();
+        const auto controller = InstallControllerGate(env, env.Info.ControllerId, [](THolder<IActor> actor, TActorId) {
+            return new TDeferredAlterResumeGate(std::move(actor));
+        });
+        CompleteSchemaChange(env, env.Info.ControllerId, env.Base, MakeSyncIndexSchemaChange());
+        env.ReportDropIndex();
+        env.WaitForDeferredDropIndex();
+        env.SendAsync(env.Gate, new TEvents::TEvWakeup(env.Cancel->Get()->Tag));
+        UNIT_ASSERT_C(WaitFor([&] {
+            return ReadIndexBuild(env, env.Info.ControllerId, env.Worker).GetPhase()
+                == NKikimrReplication::TIndexBuildState::CANCELLED;
+        }, 150), "Index build was not cancelled");
+        UNIT_ASSERT_VALUES_EQUAL(env.GetDescription("/Root/replica1").GetPathDescription().GetTable().TableIndexesSize(), 0);
+
+        // when
+        env.ReportDropIndex();
+
+        // then
+        const auto release = runtime.GrabEdgeEvent<TEvService::TEvSchemaChangeResult>(env.GetSender(), TDuration::Seconds(30));
+        UNIT_ASSERT_C(release, "DROP INDEX barrier did not release the worker: "
+            << DescribeReplication(env, env.Info)->Get()->Record.GetState().DebugString());
+        UNIT_ASSERT_VALUES_EQUAL(TWorkerId::Parse(release->Get()->Record.GetWorker()), env.Base);
+        CompleteSchemaChange(env, env.Info.ControllerId, env.Base, MakeDropIndexSchemaChange());
+        SendHeartbeat(env, env.Info.ControllerId, env.Base, TRowVersion(500, 0));
+        env.SendAsync(controller, new TEvents::TEvWakeup(TDeferredAlterResumeGate::Release));
+        env.StopWorker(env.Base);
+        AssertEventuallyDone(env, env.Info);
+    }
+
+    Y_UNIT_TEST(ShouldWaitForDeferredColumnReportWithoutIndexMetadataBeforeDone) {
+        // given
+        TIndexCancellationInFlightEnv env;
+        auto& runtime = env.GetRuntime();
+        CompleteSchemaChange(env, env.Info.ControllerId, env.Base, MakeSyncIndexSchemaChange());
+        const auto schema = MakeSchemaChange(400, 20, 3);
+        env.SendAsync(env.Info.ControllerId, MakeSchemaChangeReport(env.Base, schema));
+        UNIT_ASSERT_C(WaitFor([&] {
+            return ReadWorkerHeartbeatStep(env, env.Info.ControllerId, env.Base) == 400u;
+        }), "Base table barrier did not defer the column report without index metadata");
+
+        // when
+        env.SendAsync(env.Gate, new TEvents::TEvWakeup(env.Cancel->Get()->Tag));
+
+        // then
+        UNIT_ASSERT_C(WaitFor([&] {
+            return ReadIndexBuild(env, env.Info.ControllerId, env.Worker).GetPhase()
+                == NKikimrReplication::TIndexBuildState::CANCELLED;
+        }, 150), "Index build was not cancelled");
+        UNIT_ASSERT_C(!GrabEdgeEventWithin<TEvService::TEvStopWorker>(env, TDuration::Seconds(3)),
+            "DONE stopped the worker before its deferred column report");
+        env.SendAsync(env.Info.ControllerId, MakeSchemaChangeReport(env.Base, schema));
+        const auto release = runtime.GrabEdgeEvent<TEvService::TEvSchemaChangeResult>(env.GetSender(), TDuration::Seconds(30));
+        UNIT_ASSERT_C(release, "Deferred column report was not applied: "
+            << DescribeReplication(env, env.Info)->Get()->Record.GetState().DebugString());
+        WaitForColumnCount(env, "/Root/replica1", 3);
+        CompleteSchemaChange(env, env.Info.ControllerId, env.Base, schema);
+        SendHeartbeat(env, env.Info.ControllerId, env.Base, TRowVersion(500, 0));
+        env.StopWorker(env.Base);
+        AssertEventuallyDone(env, env.Info);
+    }
+
+    Y_UNIT_TEST(ShouldWarnAboutIndexRemovedByCancellation) {
+        // given
+        TIndexCancellationInFlightEnv env;
+
+        // when
+        env.SendAsync(env.Gate, new TEvents::TEvWakeup(env.Cancel->Get()->Tag));
+
+        // then
+        UNIT_ASSERT_C(WaitFor([&] {
+            return ReadIndexBuild(env, env.Info.ControllerId, env.Worker).GetPhase()
+                == NKikimrReplication::TIndexBuildState::CANCELLED;
+        }, 150), "Index build was not cancelled");
+        const auto description = DescribeReplication(env, env.Info);
+        const auto& targets = description->Get()->Record.GetTargets();
+        const auto base = FindIf(targets, [&](const auto& target) {
+            return target.GetId() == env.Base.TargetId();
+        });
+        UNIT_ASSERT(base != targets.end());
+        UNIT_ASSERT_C(AnyOf(base->GetIssues(), [](const auto& issue) {
+            return issue.message() == "Source index was left out of the destination: by_value";
+        }), base->ShortDebugString());
+    }
+
+    Y_UNIT_TEST(ShouldStopIndexBuildCancellationWhenDropRemovesIndexTarget) {
+        // given
+        TIndexCancellationInFlightEnv env;
+        auto& runtime = env.GetRuntime();
+        auto drop = MakeHolder<TEvController::TEvDropReplication>();
+        env.Info.PathId.ToProto(drop->Record.MutablePathId());
+        drop->Record.MutableOperationId()->SetTxId(1108);
+        drop->Record.SetCascade(false);
+        drop->Record.SetSourceCleanup(NKikimrReplication::SOURCE_CLEANUP_POLICY_ABANDON);
+
+        // when
+        env.SendAsync(env.Info.ControllerId, std::move(drop));
+
+        // then
+        env.StopWorker(env.Base);
+        const auto dropped = runtime.GrabEdgeEvent<TEvController::TEvDropReplicationResult>(env.GetSender(),
+            TDuration::Seconds(30));
+        UNIT_ASSERT_C(dropped, "DROP did not remove the replication");
+        UNIT_ASSERT(dropped->Get()->Record.GetStatus() == NKikimrReplication::TEvDropReplicationResult::SUCCESS);
+        runtime.Send(new IEventHandle(env.Cancel->Sender, env.GetSender(), new TEvents::TEvPoison(),
+            IEventHandle::FlagTrackDelivery));
+        UNIT_ASSERT_C(runtime.GrabEdgeEvent<TEvents::TEvUndelivered>(env.GetSender(), TDuration::Seconds(30)),
+            "Index build cancellation outlived its removed target");
     }
 
     Y_UNIT_TEST(SourceAddSyncIndexWithGlobalConsistency) {

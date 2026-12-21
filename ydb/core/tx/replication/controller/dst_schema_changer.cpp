@@ -14,6 +14,7 @@
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/hfunc.h>
 
+#include <util/generic/algorithm.h>
 #include <util/generic/hash.h>
 #include <util/stream/output.h>
 
@@ -333,6 +334,7 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
     bool CheckAndBuildIndexes(const NKikimrSchemeOp::TTableDescription& current,
             const TString& path, TString& error)
     {
+        NotReplicatedIndexes.clear();
         THashMap<TString, const NKikimrReplication::TSchemaChange::TIndex*> desired;
         for (const auto& index : DesiredSchema.GetIndexes().GetItems()) {
             if (!desired.emplace(index.GetName(), &index).second) {
@@ -372,6 +374,11 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
 
         const NKikimrReplication::TSchemaChange::TIndex* added = nullptr;
         for (const auto& [name, index] : desired) {
+            if (CancelledIndexes.contains(name)) {
+                NotReplicatedIndexes.push_back(name);
+                continue;
+            }
+
             if (index->GetType() == "GlobalSync") {
                 if (added || dropped || HasTableChanges()) {
                     error = "combined ADD INDEX and other schema changes are not supported";
@@ -390,6 +397,8 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
                 error = TStringBuilder() << "ADD INDEX replication is not supported: " << name;
                 return false;
             }
+
+            NotReplicatedIndexes.push_back(name);
         }
 
         if (added) {
@@ -651,7 +660,10 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
     }
 
     void Success() {
-        Send(Parent, new TEvPrivate::TEvSchemaChangeDstAlterResult(ReplicationId, TargetId, TxId));
+        auto result = MakeHolder<TEvPrivate::TEvSchemaChangeDstAlterResult>(ReplicationId, TargetId, TxId);
+        result->NotReplicatedIndexes = std::move(NotReplicatedIndexes);
+        Sort(result->NotReplicatedIndexes);
+        Send(Parent, result.Release());
         PassAway();
     }
 
@@ -700,6 +712,7 @@ public:
         , ReadyIndex(settings.IndexName)
         , SnapshotTxId(settings.SnapshotTxId)
         , CancelIndex(settings.CancelIndex)
+        , CancelledIndexes(settings.CancelledIndexes)
         , StartedWithTxId(settings.TxId != 0)
     {
     }
@@ -736,9 +749,11 @@ private:
     const TString ReadyIndex;
     const ui64 SnapshotTxId;
     const bool CancelIndex;
+    const THashSet<TString> CancelledIndexes;
     const bool StartedWithTxId;
     bool MayHaveProposedTxId = false;
     bool AlterCompletionConfirmed = false;
+    TVector<TString> NotReplicatedIndexes;
     TActorId PipeCache;
     NKikimrSchemeOp::TModifyScheme Alter;
     static constexpr auto RetryInterval = TDuration::Seconds(10);

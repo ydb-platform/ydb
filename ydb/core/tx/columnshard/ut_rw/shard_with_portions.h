@@ -19,6 +19,7 @@ struct TShardOptions {
     TString TilingJson;
     bool DeferredLoading = true;
     bool DecimalKey = false;
+    bool StartEmpty = false;
 };
 
 inline NColumnShard::TestTableDescription MakeTable(const TShardOptions& shardOptions) {
@@ -31,7 +32,7 @@ inline NColumnShard::TestTableDescription MakeTable(const TShardOptions& shardOp
     return table;
 }
 
-// Each table starts with rows 0..99, 200..299 and 400..499 in separate portions, loaded newest first after reboot.
+// By default each table starts with rows 0..99, 200..299 and 400..499 in separate portions, loaded newest first after reboot.
 template <class TController = NYDBTest::NColumnShard::TController>
 class TShardWithPortionsBase {
 public:
@@ -56,6 +57,9 @@ public:
         options.FinalEvents.push_back(TDispatchOptions::TFinalEventCondition(TEvTablet::EvBoot));
         Runtime.DispatchEvents(options);
         CreateTables(shardOptions);
+        if (shardOptions.StartEmpty) {
+            return;
+        }
         for (ui32 i = 0; i < shardOptions.TableCount; ++i) {
             for (ui64 from = 0; from < 600; from += 200) {
                 WriteAndCommit(TableId + i, { from, from + 100 });

@@ -13507,6 +13507,65 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         CheckAcknowledgedDuplicateAfterChunkReacquisition(EReuserErase::Barrier, 'S');
     }
 
+    // Another tablet reuses a sector of a failed attempt with the same bytes, generation and LSN, so both
+    // records look intact. Only the write sequence tells that the sector belongs to the second one.
+    Y_UNIT_TEST(PersistentBufferRestoreSequencedConflictAcrossTablets) {
+        for (bool reverseChunkReads : {false, true}) {
+            TTestContext ctx;
+            TCrossChunkImage pb(ctx);
+            const TString lastBlock = MakeData('S', BlockSize);
+            pb.WriteTornAttempt(MakeData('A', BlockSize) + lastBlock);
+
+            pb.SetTablet(TCrossChunkImage::OtherTablet);
+            const TString data = MakeData('B', 3 * BlockSize) + lastBlock;
+            const auto reuser = pb.WriteParts(TCrossChunkImage::AttemptLsn, data);
+            pb.OtherRecords[TCrossChunkImage::AttemptLsn] = data;
+            UNIT_ASSERT_VALUES_EQUAL(reuser.size(), 2);
+            UNIT_ASSERT_VALUES_UNEQUAL(reuser[0]->Get()->ChunkIdx, pb.AttemptHead->Get()->ChunkIdx);
+            UNIT_ASSERT_VALUES_EQUAL(reuser[1]->Get()->ChunkIdx, pb.AttemptTail->Get()->ChunkIdx);
+            UNIT_ASSERT_VALUES_EQUAL(reuser[1]->Get()->Offset, pb.AttemptTail->Get()->Offset);
+            UNIT_ASSERT(WrittenHeader(*reuser[0]->Get()).RecordLsn > WrittenHeader(*pb.AttemptHead->Get()).RecordLsn);
+
+            pb.Restart(reverseChunkReads);
+            pb.SetTablet(TCrossChunkImage::Tablet);
+            pb.CheckRecords(pb.Records);
+            pb.SetTablet(TCrossChunkImage::OtherTablet);
+            pb.CheckRecords(pb.OtherRecords);
+        }
+    }
+
+    // Records erased before a restart must not count towards the storage limit of the tablet after it.
+    Y_UNIT_TEST(PersistentBufferRestoreRespectsTabletLimitAfterErase) {
+        TTestContext ctx;
+        NDDisk::TPersistentBufferFormat format;
+        format.PerTabletStorageLimit = 6 * BlockSize;
+        TPersistentBufferImage pb(ctx, 100, 100, 1u << 20, format);
+        std::map<ui64, TString> expected;
+        for (ui64 lsn : {1, 2, 3, 4, 5}) {
+            expected[lsn] = MakeData('0' + lsn, lsn == 5 ? 2 * BlockSize : BlockSize);
+            pb.Write(lsn, expected[lsn]);
+        }
+        pb.WriteParts(6, MakeData('X', BlockSize), TReplyStatus::OVERFILL);
+
+        pb.BarrierErase(1);
+        pb.ServedWrites.clear();
+        pb.BatchErase({2, 3});
+        UNIT_ASSERT_VALUES_EQUAL(pb.ServedWrites.size(), 1);
+        UNIT_ASSERT(WrittenHeader(*pb.ServedWrites[0]->Get()).Flags & NDDisk::TPersistentBufferHeader::IS_ERASE);
+        for (ui64 lsn : {1, 2, 3}) {
+            expected.erase(lsn);
+        }
+
+        pb.Restart();
+        pb.CheckRecords(expected);
+        // Three of the six blocks are in use.
+        pb.WriteParts(7, MakeData('X', 4 * BlockSize), TReplyStatus::OVERFILL);
+        expected[8] = MakeData('8', 3 * BlockSize);
+        pb.Write(8, expected[8]);
+        pb.WriteParts(9, MakeData('X', BlockSize), TReplyStatus::OVERFILL);
+        pb.CheckRecords(expected);
+    }
+
     // A chunk keeps the cutoff of its acquisition while it is owned, whatever happens to other chunks.
     Y_UNIT_TEST(PersistentBufferChunkCutoffIsFixedUntilRelease) {
         TTestContext ctx;

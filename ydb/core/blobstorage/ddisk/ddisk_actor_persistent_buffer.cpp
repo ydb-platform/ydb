@@ -311,6 +311,22 @@ namespace NKikimr::NDDisk {
         return parts;
     }
 
+    void TDDiskActor::InitPersistentBufferDataHeader(TPersistentBufferHeader* header, ui32 batchSize) {
+        memset(header, 0, SectorSize);
+        memcpy(
+            header->Signature,
+            TPersistentBufferHeader::PersistentBufferHeaderSignature,
+            sizeof(TPersistentBufferHeader::PersistentBufferHeaderSignature));
+        header->PersistentBufferUniqueId = PersistentBufferUniqueId;
+        header->NodeId = BaseInfo.PDiskActorID.NodeId();
+        header->PDiskId = BaseInfo.PDiskId;
+        header->SlotId = BaseInfo.VDiskSlotId;
+        header->RecordLsn = ++PersistentBufferWriteSequence;
+        header->RecordIdx = 0;
+        header->Flags = TPersistentBufferHeader::NONE;
+        header->BatchSize = batchSize;
+    }
+
     std::vector<std::tuple<ui32, ui32, TRope>> TDDiskActor::SlicePersistentBuffer(
         ui64 tabletId, ui32 generation, ui64 vchunkIndex, ui64 lsn, ui32 offsetInBytes, ui32 sizeInBytes,
         TRcBuf&& payloadWithHeader, std::vector<TPersistentBufferSectorInfo>& sectors,
@@ -339,19 +355,7 @@ namespace NKikimr::NDDisk {
         // Phase 2: the header sector occupies reserved headroom that is not part of any payload view, so writing
         // it through UnsafeContiguousDataMut() does not affect the payload retained for the in-memory cache.
         auto* header = reinterpret_cast<TPersistentBufferHeader*>(fullData.Begin().UnsafeContiguousDataMut());
-        memset(header, 0, SectorSize);
-        memcpy(
-            header->Signature,
-            TPersistentBufferHeader::PersistentBufferHeaderSignature,
-            sizeof(TPersistentBufferHeader::PersistentBufferHeaderSignature));
-        header->PersistentBufferUniqueId = PersistentBufferUniqueId;
-        header->NodeId = BaseInfo.PDiskActorID.NodeId();
-        header->PDiskId = BaseInfo.PDiskId;
-        header->SlotId = BaseInfo.VDiskSlotId;
-        header->RecordLsn = ++PersistentBufferWriteSequence;
-        header->RecordIdx = 0;
-        header->Flags = TPersistentBufferHeader::NONE;
-        header->BatchSize = 1;
+        InitPersistentBufferDataHeader(header, 1);
 
         auto* lsnRecordHeader = reinterpret_cast<TPersistentBufferLsnRecordHeader*>(fullData.Begin().UnsafeContiguousDataMut() + sizeof(TPersistentBufferHeader));
 
@@ -1417,20 +1421,7 @@ namespace NKikimr::NDDisk {
         inflight.OccupiedSectors.resize(sectorsCnt);
 
         auto* header = reinterpret_cast<TPersistentBufferHeader*>(inflight.DataToWrite.Begin().UnsafeContiguousDataMut());
-
-        memset(header, 0, SectorSize);
-        memcpy(
-            header->Signature,
-            TPersistentBufferHeader::PersistentBufferHeaderSignature,
-            sizeof(TPersistentBufferHeader::PersistentBufferHeaderSignature));
-        header->PersistentBufferUniqueId = PersistentBufferUniqueId;
-        header->NodeId = BaseInfo.PDiskActorID.NodeId();
-        header->PDiskId = BaseInfo.PDiskId;
-        header->SlotId = BaseInfo.VDiskSlotId;
-        header->RecordLsn = ++PersistentBufferWriteSequence;
-        header->RecordIdx = 0;
-        header->Flags = TPersistentBufferHeader::NONE;
-        header->BatchSize = inflight.Records.size();
+        InitPersistentBufferDataHeader(header, inflight.Records.size());
 
         bool anyPayloadChecksums = false;
         auto* pos = inflight.DataToWrite.Begin().UnsafeContiguousDataMut() + sizeof(TPersistentBufferHeader);

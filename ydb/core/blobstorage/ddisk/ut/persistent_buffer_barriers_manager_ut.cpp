@@ -97,16 +97,29 @@ Y_UNIT_TEST_SUITE(TPersistentBufferBarriersManagerTest) {
         header.Header.RecordLsn = 1;
         header.Barriers[0] = {100, 2, 10, 0};
 
-        for (ui32 restart = 0; restart != 2; ++restart) {
-            auto mgr = MakeManager();
-            auto alloc = MakeAllocator();
-            UNIT_ASSERT(mgr.AddBarrier(&header.Header, 0, 1));
-            mgr.RestoreBarriers(alloc);
-            UNIT_ASSERT(mgr.IsErased({100, 2, 5}));
-            UNIT_ASSERT_VALUES_EQUAL(mgr.GetBarrier(100).Generation, 2);
-            UNIT_ASSERT_VALUES_EQUAL(mgr.GetBarrier(100).Lsn, 10);
-            UNIT_ASSERT(mgr.PersistentBufferBarrierHoles.empty());
-        }
+        auto mgr = MakeManager();
+        auto alloc = MakeAllocator();
+        UNIT_ASSERT(mgr.AddBarrier(&header.Header, 0, 1));
+        mgr.RestoreBarriers(alloc);
+        UNIT_ASSERT(mgr.IsErased({100, 2, 5}));
+        UNIT_ASSERT_VALUES_EQUAL(mgr.GetBarrier(100).Generation, 2);
+        UNIT_ASSERT_VALUES_EQUAL(mgr.GetBarrier(100).Lsn, 10);
+        UNIT_ASSERT(mgr.PersistentBufferBarrierHoles.empty());
+
+        // The header that replaces the restored one keeps the barrier too. Restart with both on disk.
+        const auto [oldChunk, oldSector, replacement] = mgr.MoveBarrier(200, 1, 1, MakeSector(0, 2));
+        UNIT_ASSERT_VALUES_EQUAL(oldChunk, 0);
+        UNIT_ASSERT_VALUES_EQUAL(oldSector, 1);
+        auto restarted = MakeManager();
+        auto restartedAlloc = MakeAllocator();
+        UNIT_ASSERT(restarted.AddBarrier(&replacement.Header.Header, 0, 2));
+        UNIT_ASSERT(restarted.AddBarrier(&header.Header, 0, 1));
+        restarted.RestoreBarriers(restartedAlloc);
+        UNIT_ASSERT(restarted.IsErased({100, 2, 5}));
+        UNIT_ASSERT_VALUES_EQUAL(restarted.GetBarrier(100).Generation, 2);
+        UNIT_ASSERT_VALUES_EQUAL(restarted.GetBarrier(100).Lsn, 10);
+        UNIT_ASSERT_VALUES_EQUAL(restarted.GetBarrier(200).Lsn, 1);
+        UNIT_ASSERT(restarted.PersistentBufferBarrierHoles.empty());
     }
 
     Y_UNIT_TEST(RestoreKeepsOwnershipMarkersWithoutRecords) {

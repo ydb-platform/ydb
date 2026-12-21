@@ -478,8 +478,8 @@ bool TTablesManager::IsReadyForStartWrite(const TInternalPathId pathId, const bo
     return HasPrimaryIndex() && HasTable(pathId, withDeleted);
 }
 
-bool TTablesManager::IsReadyForFinishWrite(const TInternalPathId pathId, const NOlap::TSnapshot& minReadSnapshot) const {
-    return HasPrimaryIndex() && HasTable(pathId, false, minReadSnapshot);
+bool TTablesManager::IsTableAvailableAt(const TInternalPathId pathId, const NOlap::TSnapshot& snapshot) const {
+    return HasPrimaryIndex() && HasTable(pathId, false, snapshot);
 }
 
 bool TTablesManager::HasPreset(const ui32 presetId) const {

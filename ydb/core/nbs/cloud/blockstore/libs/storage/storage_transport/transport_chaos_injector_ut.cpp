@@ -31,6 +31,38 @@ TDDiskId MakePersistentBufferId(ui32 nodeId)
     return id;
 }
 
+// Replies to an indirect write in two parts, as a slow coordinator does.
+class TTransportWithPartialReplies final: public TStorageTransportMock
+{
+public:
+    void WriteToManyPBuffers(
+        const THostConnection& connection,
+        const NKikimr::NDDisk::TBlockSelector& selector,
+        const ui64 lsn,
+        const NKikimr::NDDisk::TWriteInstruction instruction,
+        TVector<TDDiskId> persistentBufferIds,
+        TDuration replyTimeout,
+        const TGuardedSgList& data,
+        const TBlockChecksums& checksums,
+        std::shared_ptr<NWilson::TSpan> span,
+        TWriteToManyPBuffersCallback callback) override
+    {
+        Y_UNUSED(connection, selector, lsn, instruction, replyTimeout);
+        Y_UNUSED(data, checksums);
+        Y_ABORT_UNLESS(persistentBufferIds.size() > 1);
+
+        TEvWriteToManyPersistentBuffersResult first;
+        TEvWriteToManyPersistentBuffersResult rest;
+        for (size_t i = 0; i < persistentBufferIds.size(); ++i) {
+            auto& result = *(i == 0 ? first : rest).AddResult();
+            result.MutableResult()->SetStatus(TReplyStatus::OK);
+            *result.MutablePersistentBufferId() = persistentBufferIds[i];
+        }
+        callback(first, span);
+        callback(rest, span);
+    }
+};
+
 void AssertUndelivered(const auto& result)
 {
     UNIT_ASSERT(result.GetStatus() == TReplyStatus::ERROR);
@@ -223,6 +255,39 @@ Y_UNIT_TEST_SUITE(TTransportChaosInjectorTest)
                 CoordinatorFailedErrorMessage,
                 result.GetErrorReason());
         }
+    }
+
+    Y_UNIT_TEST(ShouldReportLostCoordinatorReplyOnce)
+    {
+        auto injector = CreateTransportChaosInjector(
+            std::make_shared<TTransportWithPartialReplies>());
+        injector->LoseWriteRepliesFromNode(42);
+
+        ui32 callbackCount = 0;
+        IStorageTransport::TEvWriteToManyPersistentBuffersResult response;
+        injector->WriteToManyPBuffers(
+            MakeConnection(42),
+            {},
+            1,
+            NKikimr::NDDisk::TWriteInstruction(0),
+            {
+                MakePersistentBufferId(42),
+                MakePersistentBufferId(43),
+                MakePersistentBufferId(44),
+            },
+            TDuration::Seconds(1),
+            {},
+            /*checksums=*/{},
+            nullptr,
+            [&callbackCount, &response](const auto& result, auto)
+            {
+                ++callbackCount;
+                response = result;
+            });
+
+        // Two partial replies of the coordinator make one undelivery.
+        UNIT_ASSERT_VALUES_EQUAL(1, callbackCount);
+        UNIT_ASSERT_VALUES_EQUAL(3, response.ResultSize());
     }
 
     Y_UNIT_TEST(ShouldLoseRepliesFromTargetNodesOfIndirectWrite)

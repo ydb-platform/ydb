@@ -9,6 +9,9 @@
 #include <util/system/guard.h>
 #include <util/system/yassert.h>
 
+#include <atomic>
+#include <memory>
+
 namespace NYdb::NBS::NBlockStore::NStorage::NTransport {
 
 using namespace NKikimrBlobStorage::NDDisk;
@@ -223,14 +226,19 @@ void TTransportChaosInjector::WriteToManyPBuffers(
 
     if (AreWriteRepliesLost(connection.DDiskId.NodeId)) {
         // The coordinator gets the request and writes to every PBuffer, but
-        // its reply is lost.
+        // its replies are lost. It may reply in parts, and the caller gets
+        // one undelivery for all the disks.
         auto underlyingCallback = std::move(callback);
         callback = [persistentBufferIds,
+                    replied = std::make_shared<std::atomic_flag>(),
                     underlyingCallback = std::move(underlyingCallback)]   //
             (const TEvWriteToManyPersistentBuffersResult& result,
              std::shared_ptr<NWilson::TSpan> span) mutable
         {
             Y_UNUSED(result);
+            if (replied->test_and_set()) {
+                return;
+            }
             const auto response = MakeFailedIndirectWriteResult(
                 TReplyStatus::ERROR,
                 UndeliveryErrorMessage,

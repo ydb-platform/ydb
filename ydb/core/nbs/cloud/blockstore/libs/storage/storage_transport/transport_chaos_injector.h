@@ -80,7 +80,7 @@ public:
     // Sends the request unless the coordinator is disabled. Replies from
     // target nodes that are disabled or lose write replies at dispatch time
     // are reported as undelivered. A coordinator that loses write replies
-    // gets the request, and every reply is reported as undelivered.
+    // gets the request, and the caller gets one undelivery for every disk.
     void WriteToManyPBuffers(
         const THostConnection& connection,
         const NKikimr::NDDisk::TBlockSelector& selector,

@@ -481,6 +481,104 @@ Y_UNIT_TEST_SUITE(Donor) {
         UNIT_ASSERT_C(requestedFromPeers, "The acceptor must recover from peers through DSProxy after donor failures");
     }
 
+    Y_UNIT_TEST(DeadlineDoesNotDropDonor) {
+        TEnvironmentSetup env{{
+            .NodeCount = 8,
+            .VDiskReplPausedAtStart = true,
+            .Erasure = TBlobStorageGroupType::Erasure4Plus2Block,
+        }};
+        auto& runtime = *env.Runtime;
+
+        env.EnableDonorMode();
+        env.CreateBoxAndPool(2, 1);
+        env.CommenceReplication();
+        env.Sim(TDuration::Seconds(30));
+
+        const ui32 groupId = env.GetGroups().front();
+        const auto info = env.GetGroupInfo(groupId);
+        const TString data = TString(32_KB, 'R') + TString(96_KB, 'S');
+        const TLogoBlobID blob(1, 1, 1, 0, data.size(), 0);
+        const TVDiskID donor = info->GetVDiskId(0);
+        const TActorId donorActor = info->GetActorId(donor);
+        const ui32 partIdx = info->GetIdxInSubgroup(donor, blob.Hash());
+        UNIT_ASSERT(partIdx < info->Type.TotalPartCount());
+        const TLogoBlobID part(blob, partIdx + 1);
+        env.PutBlob(groupId, blob, data);
+        env.WaitForSync(info, blob);
+
+        env.SettlePDisk(donorActor);
+        CheckHasDonor(env, donorActor, donor);
+        const auto newInfo = env.GetGroupInfo(groupId);
+        const TVDiskID acceptor = newInfo->GetVDiskId(TVDiskIdShort(donor));
+        const TActorId acceptorActor = newInfo->GetActorId(acceptor);
+        const ui32 target = newInfo->GetOrderNumber(acceptor);
+
+        ui32 donorRequests = 0;
+        ui32 dropRequests = 0;
+        std::unique_ptr<IEventHandle> peerRead;
+        runtime.FilterFunction = [&](ui32, std::unique_ptr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() == TEvBlobStorage::EvDropDonor) {
+                const auto* msg = ev->Get<TEvBlobStorage::TEvDropDonor>();
+                if (msg->VDiskId == donor) {
+                    ++dropRequests;
+                    return false;
+                }
+            } else if (ev->GetTypeRewrite() == TEvBlobStorage::EvGet) {
+                const auto* msg = ev->Get<TEvBlobStorage::TEvGet>();
+                if (msg->ReplicationTarget == target) {
+                    UNIT_ASSERT(!peerRead);
+                    peerRead = std::move(ev);
+                    return false;
+                }
+            } else if (ev->GetTypeRewrite() == TEvBlobStorage::EvVGet) {
+                const auto* msg = ev->Get<TEvBlobStorage::TEvVGet>();
+                const auto* sender = runtime.GetActor(ev->Sender);
+                if (VDiskIDFromVDiskID(msg->Record.GetVDiskID()) == donor && sender &&
+                        sender->GetActivityType() == NKikimrServices::TActivity::BS_VDISK_REPL_PROXY) {
+                    ++donorRequests;
+                    if (donorRequests == 1) {
+                        auto reply = std::make_unique<TEvBlobStorage::TEvVGetResult>();
+                        reply->MakeError(NKikimrProto::DEADLINE, "donor read timeout", msg->Record);
+                        runtime.Send(new IEventHandle(ev->Sender, ev->GetRecipientRewrite(), reply.release(), 0,
+                            ev->Cookie), ev->Sender.NodeId());
+                        return false;
+                    }
+                    UNIT_ASSERT_VALUES_EQUAL(dropRequests, 0);
+                }
+            }
+            return true;
+        };
+
+        auto waitUntil = [&](auto predicate, const char* phase) {
+            for (ui32 i = 0; i != 600 && !predicate(); ++i) {
+                env.Sim(TDuration::MilliSeconds(100));
+            }
+            UNIT_ASSERT_C(predicate(), phase);
+        };
+
+        runtime.Send(new IEventHandle(TEvBlobStorage::EvCommenceRepl, 0, acceptorActor, {}, nullptr, 0),
+            acceptorActor.NodeId());
+        waitUntil([&] { return peerRead != nullptr; }, "peer fallback was not requested");
+        UNIT_ASSERT_VALUES_EQUAL(dropRequests, 0);
+        CheckHasDonor(env, donorActor, donor);
+
+        auto* get = peerRead->Get<TEvBlobStorage::TEvGet>();
+        auto result = get->MakeErrorResponse(NKikimrProto::ERROR, "peer read failure", TGroupId::FromValue(groupId));
+        runtime.Send(new IEventHandle(peerRead->Sender, peerRead->GetRecipientRewrite(), result.release(), 0,
+            peerRead->Cookie), peerRead->Sender.NodeId());
+        peerRead.reset();
+
+        waitUntil([&] { return donorRequests == 2; }, "donor was not retried");
+        env.WaitForVDiskRepl(acceptorActor, acceptor);
+        waitUntil([&] { return dropRequests == 1; }, "donor was not dropped after successful retry");
+        runtime.FilterFunction = {};
+
+        TDataPartSet parts;
+        newInfo->Type.SplitData(TErasureType::CrcModeNone, data, parts);
+        env.CheckBlob(acceptorActor, acceptor, part, parts.Parts[partIdx].OwnedString.ConvertToString());
+        UNIT_ASSERT_VALUES_EQUAL(donorRequests, 2);
+    }
+
     Y_UNIT_TEST(ContinueWithFaultyDonor) {
         TEnvironmentSetup env{{
             .NodeCount = 8,

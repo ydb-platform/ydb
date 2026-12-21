@@ -3,6 +3,7 @@
 #include "defs.h"
 #include "blobstorage_replctx.h"
 #include <ydb/core/blobstorage/base/transparent.h>
+#include <ydb/core/blobstorage/base/vdisk_sync_common.h>
 
 namespace NKikimr {
 
@@ -174,38 +175,6 @@ namespace NKikimr {
             void Reset() {
                 Status = Unknown;
                 DataPortion.Reset();
-            }
-        };
-
-        // Per proxy statistics for VDisk, we can sum up it to obtain total statistics for all proxies
-        struct TProxyStat {
-            ui64 VDiskReqs = 0;
-            ui64 VDiskRespOK = 0;
-            ui64 VDiskRespRACE = 0;
-            ui64 VDiskRespERROR = 0;
-            ui64 VDiskRespNOTREADY = 0;
-            ui64 VDiskRespDEADLINE = 0;
-            ui64 VDiskRespOther = 0;
-            ui64 LogoBlobGotIt = 0;
-            ui64 LogoBlobNoData = 0;
-            ui64 LogoBlobNotOK = 0;
-            ui64 LogoBlobDataSize = 0;
-            ui64 OverflowedMsgs = 0;
-
-            TProxyStat &operator +=(const TProxyStat &stat) {
-                VDiskReqs += stat.VDiskReqs;
-                VDiskRespOK += stat.VDiskRespOK;
-                VDiskRespRACE += stat.VDiskRespRACE;
-                VDiskRespERROR += stat.VDiskRespERROR;
-                VDiskRespNOTREADY += stat.VDiskRespNOTREADY;
-                VDiskRespDEADLINE += stat.VDiskRespDEADLINE;
-                VDiskRespOther += stat.VDiskRespOther;
-                LogoBlobGotIt += stat.LogoBlobGotIt;
-                LogoBlobNoData += stat.LogoBlobNoData;
-                LogoBlobNotOK += stat.LogoBlobNotOK;
-                LogoBlobDataSize += stat.LogoBlobDataSize;
-                OverflowedMsgs += stat.OverflowedMsgs;
-                return *this;
             }
         };
 

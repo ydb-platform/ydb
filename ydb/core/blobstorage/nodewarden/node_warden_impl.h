@@ -467,7 +467,7 @@ namespace NKikimr::NStorage {
         TActorId StartEjectedProxy(ui32 groupId);
         void StartInvalidGroupProxy();
         void StopInvalidGroupProxy();
-        void StartLocalProxy(ui32 groupId);
+        TActorId StartLocalProxy(ui32 groupId, bool privateOnly = false);
         void StartVirtualGroupAgent(ui32 groupId);
         void StartRequestReportingThrottler();
 
@@ -751,7 +751,8 @@ namespace NKikimr::NStorage {
             NKikimrBlobStorage::TGroupInfo EncryptionParams; // latest encryption parameters; set only when encryption enabled; overlay in respect to Group
             TActorId ProxyId; // actor id of running DS proxy or agent
             bool MustSubscribe = false; // keep RegisterNode subscription for this group even when proxy is not running
-            bool AgentProxy = false; // was the group started as an BlobDepot agent proxy?
+            std::optional<ui64> AgentTabletId; // zero for a virtual group waiting for its binding
+            bool AgentHasProxy = false; // the agent owns a physical proxy
             bool InlinePileProxy = false; // is the bridge proxy put in front of the DS proxy of the inline pile?
             bool GetGroupRequestPending = false; // if true, then we are waiting for GetGroup response for this group
             bool ProposeRequestPending = false; // if true, then we have sent ProposeKey request and waiting for the group

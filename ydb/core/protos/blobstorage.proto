@@ -1604,6 +1604,7 @@ message TEvControllerNodeReport {
 
 message TEvControllerGroupDecommittedNotify {
     optional uint32 GroupId = 1;
+    optional uint64 BlobDepotId = 2;
 }
 
 message TEvControllerGroupDecommittedResponse {

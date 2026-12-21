@@ -36,6 +36,36 @@ struct TStopWorkerLog {
     THashSet<TWorkerId> Workers;
 };
 
+// Forwards everything to the source tx proxy; while armed, answers the describe of one path as unavailable.
+class TDescribeGate: public TActor<TDescribeGate> {
+public:
+    TDescribeGate(const TActorId& proxy, const TString& path, std::shared_ptr<std::atomic<bool>> armed)
+        : TActor(&TThis::StateWork)
+        , Proxy(proxy)
+        , Path(path)
+        , Armed(std::move(armed))
+    {
+    }
+
+    STATEFN(StateWork) {
+        if (ev->GetTypeRewrite() == TEvTxUserProxy::EvNavigate && Armed->load()
+            && ev->Get<TEvTxUserProxy::TEvNavigate>()->Record.GetDescribePath().GetPath() == Path)
+        {
+            auto result = MakeHolder<NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResultBuilder>();
+            result->Record.SetStatus(NKikimrScheme::StatusNotAvailable);
+            result->Record.SetPath(Path);
+            Send(ev->Sender, result.Release());
+            return;
+        }
+        TActivationContext::Forward(ev, Proxy);
+    }
+
+private:
+    const TActorId Proxy;
+    const TString Path;
+    std::shared_ptr<std::atomic<bool>> Armed;
+};
+
 // Forwards everything to the replication service; holds TEvStopWorker and TEvSchemaChangeResult while closed.
 class TServiceGate: public TActor<TServiceGate> {
 public:
@@ -154,7 +184,9 @@ public:
             const TVector<TString>& sourceSetup = {}, const TString& srcRoot = "/Root/src",
             const TString& endpointOverride = {}, const TString& sourceHost = {},
             const TString& sourceToken = "root@builtin", ui32 minVersionWalkIntervalSeconds = 0,
-            ui32 pollIntervalSeconds = 1)
+            ui32 pollIntervalSeconds = 1,
+            NKikimrReplication::TReplicationConfig::EBootstrapMode bootstrap =
+                NKikimrReplication::TReplicationConfig::BOOTSTRAP_MODE_UNSPECIFIED)
         : Source(flags)
         , Destination(flags)
     {
@@ -173,7 +205,11 @@ public:
         const auto endpoint = sourceHost
             ? sourceHost + Source.GetEndpoint().substr(Source.GetEndpoint().rfind(':'))
             : Source.GetEndpoint();
-        CreateReplication(schemaSync, srcRoot, endpointOverride ? endpointOverride : endpoint, sourceToken);
+        auto config = MakeConfig(endpointOverride ? endpointOverride : endpoint, schemaSync, srcRoot, sourceToken);
+        if (bootstrap != NKikimrReplication::TReplicationConfig::BOOTSTRAP_MODE_UNSPECIFIED) {
+            config.SetBootstrap(bootstrap);
+        }
+        CreateReplication(std::move(config));
         ControllerId = Destination.GetDescription(ReplicationPath)
             .GetPathDescription().GetReplicationDescription().GetControllerId();
         UNIT_ASSERT(ControllerId);
@@ -286,6 +322,19 @@ public:
         return counters;
     }
 
+    TString TargetIssue(const TString& dstPath) {
+        const auto desc = Describe();
+        TStringBuilder issues;
+        for (const auto& target : desc.GetTargets()) {
+            if (target.GetDstPath() == dstPath) {
+                for (const auto& issue : target.GetIssues()) {
+                    issues << issue.message() << ";";
+                }
+            }
+        }
+        return issues;
+    }
+
     // RebootTablet() waits for TEvBoot via the test dispatcher, which does not work with real threads
     void RebootController() {
         RebootDestinationTablet(ControllerId);
@@ -350,7 +399,8 @@ public:
 
     // Another replication into /Root/dst, without schema sync.
     void CreateLegacyReplication(const TString& name, const TString& srcRoot) {
-        CreateReplication(false, srcRoot, Source.GetEndpoint(), "root@builtin", name, ++NextTxId);
+        auto config = MakeConfig(Source.GetEndpoint(), false, srcRoot);
+        CreateReplication(std::move(config), name, ++NextTxId);
     }
 
     // Schema barrier replies to workers wait at the service while held.
@@ -493,7 +543,7 @@ public:
     }
 
 private:
-    void CreateReplication(bool schemaSync, const TString& srcRoot, const TString& endpoint, const TString& token,
+    void CreateReplication(NKikimrReplication::TReplicationConfig config,
             const TString& name = "replication", ui64 txId = 281474976715000) {
         namespace TEvSchemeShard = NSchemeShard::TEvSchemeShard;
         const ui64 schemeShard = Destination.GetPathId("/Root").OwnerId;
@@ -503,7 +553,7 @@ private:
         tx.SetWorkingDir("/Root");
         auto& desc = *tx.MutableReplication();
         desc.SetName(name);
-        *desc.MutableConfig() = MakeConfig(endpoint, schemaSync, srcRoot, token);
+        *desc.MutableConfig() = std::move(config);
 
         auto& runtime = Destination.GetRuntime();
         const auto edge = runtime.AllocateEdgeActor();

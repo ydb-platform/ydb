@@ -65,6 +65,8 @@ namespace NKikimr {
             return NKikimrServices::TActivity::TX_MEDIATOR_TIMECAST_ACTOR;
         }
 
+        bool AutoAdvance = false;
+
         TFakeMediatorTimecastProxy()
             : TActor(&TFakeMediatorTimecastProxy::StateFunc)
         {}
@@ -85,7 +87,11 @@ namespace NKikimr {
         }
 
         void Handle(TEvMediatorTimecast::TEvUpdate::TPtr& ev) {
-            Step->Set(ev->Get()->Record.GetTimeBarrier());
+            AdvanceStep(ev->Get()->Record.GetTimeBarrier());
+        }
+
+        void AdvanceStep(ui64 newStep) {
+            Step->Set(newStep);
             const ui64 step = Step->Get();
             const auto end = Waiters.upper_bound(step);
             for (auto it = Waiters.begin(); it != end; ++it) {
@@ -101,6 +107,9 @@ namespace NKikimr {
                 Send(ev->Sender, new TEvMediatorTimecast::TEvNotifyPlanStep(request.TabletId, Step->Get()));
             } else {
                 Waiters.emplace(request.PlanStep, TWaiter{request.TabletId, ev->Sender});
+                if (AutoAdvance) {
+                    AdvanceStep(request.PlanStep);
+                }
             }
         }
 
@@ -117,6 +126,7 @@ namespace NKikimr {
                 entry = new TMediatorTimecastReadStep();
             }
 
+            entry->Update(Step->Get());
             Send(ev->Sender, new TEvMediatorTimecast::TEvSubscribeReadStepResult(coordinatorId, 0, entry->Get(), entry));
         }
 
@@ -130,6 +140,15 @@ namespace NKikimr {
         std::multimap<ui64, TWaiter> Waiters;
         THashMap<ui64, TIntrusivePtr<TMediatorTimecastReadStep>> ReadSteps;
     };
+
+    void SetFakeMediatorAutoAdvance(TTestActorRuntime& runtime, bool enabled) {
+        UNIT_ASSERT(!runtime.IsRealThreads());
+        for (ui32 node = 0; node < runtime.GetNodeCount(); ++node) {
+            auto* proxy = dynamic_cast<TFakeMediatorTimecastProxy*>(runtime.FindActor(MakeMediatorTimecastProxyID(), node));
+            UNIT_ASSERT(proxy);
+            proxy->AutoAdvance = enabled;
+        }
+    }
 
     void SetupMediatorTimecastProxy(TTestActorRuntime& runtime, ui32 nodeIndex, bool useFake = false)
     {

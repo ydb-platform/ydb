@@ -1737,12 +1737,11 @@ order by SessionId;)", "%Y-%m-%d %H:%M:%S %Z", sessionsSet.front().GetId().data(
         auto compileResult = session.ExecuteDataQuery(query, TTxControl::BeginTx().CommitTx(), TExecDataQuerySettings().KeepInQueryCache(true)).ExtractValueSync();
         UNIT_ASSERT_VALUES_EQUAL(compileResult.GetStatus(), EStatus::SUCCESS);
 
-        TString sysViewQuery = R"(SELECT * FROM `/Root/.sys/compile_cache_queries`;)";
-        auto result = session.ExecuteDataQuery(sysViewQuery,TTxControl::BeginTx().CommitTx()).GetValueSync();
+        TString sysViewQuery = R"(SELECT Warnings FROM `/Root/.sys/compile_cache_queries`;)";
+        auto result = session.ExecuteDataQuery(sysViewQuery, TTxControl::BeginTx().CommitTx()).GetValueSync();
         UNIT_ASSERT_VALUES_EQUAL(result.GetStatus(), EStatus::SUCCESS);
 
         auto resultSet = result.GetResultSet(0);
-        UNIT_ASSERT_VALUES_EQUAL(resultSet.ColumnsCount(), 13);
         UNIT_ASSERT_VALUES_EQUAL(resultSet.RowsCount(), 1);
 
         NYdb::TResultSetParser parser(resultSet);

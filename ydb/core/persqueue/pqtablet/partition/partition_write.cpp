@@ -415,14 +415,16 @@ void TPartition::AnswerCurrentWrites(const TActorContext& ctx) {
             TMaybe<TRowVersion> scCommittedForDecision;
 
             if (!already && partNo + 1 == totalParts) {
+                const ui64 storedSeqNo = writeResponse.Msg.MaxSeqNo.value_or(seqNo);
+                const ui64 storedOffset = offset + writeResponse.Msg.LogicalMessageCount - 1;
                 if (it == SourceIdStorage.GetInMemorySourceIds().end()) {
                     PQ_ENSURE(!writeResponse.Msg.HeartbeatVersion);
                     PQ_ENSURE(!writeResponse.Msg.SchemaChangeVersion);
                     TabletCounters.Cumulative()[COUNTER_PQ_SID_CREATED].Increment(1);
-                    SourceIdStorage.RegisterSourceId(s, seqNo, offset, CurrentTimestamp, producerEpoch);
+                    SourceIdStorage.RegisterSourceId(s, storedSeqNo, storedOffset, CurrentTimestamp, producerEpoch);
                 } else if (const auto& hbVersion = writeResponse.Msg.HeartbeatVersion) {
                     SourceIdStorage.RegisterSourceId(s, it->second.Updated(
-                        seqNo, offset, CurrentTimestamp, THeartbeat{*hbVersion, writeResponse.Msg.Data}, producerEpoch));
+                        storedSeqNo, storedOffset, CurrentTimestamp, THeartbeat{*hbVersion, writeResponse.Msg.Data}, producerEpoch));
                 } else if (const auto& scVersion = writeResponse.Msg.SchemaChangeVersion) {
                     // Snapshot committed before RegisterSourceId: that call can advance
                     // GetCommittedSchemaChangeVersion() (e.g. last source to reach quorum),
@@ -431,15 +433,15 @@ void TPartition::AnswerCurrentWrites(const TActorContext& ctx) {
                     if (*scVersion > *scCommittedForDecision) {
                         // Persist LastSchemaChange without bumping SeqNo until the write is actually ACKed.
                         SourceIdStorage.RegisterSourceId(s, it->second.Updated(
-                            TSchemaChangeInfo{*scVersion, writeResponse.Msg.Data}, seqNo));
+                            TSchemaChangeInfo{*scVersion, writeResponse.Msg.Data}, storedSeqNo));
                     } else {
                         SourceIdStorage.RegisterSourceId(s, it->second.Updated(
-                            seqNo, offset, CurrentTimestamp,
+                            storedSeqNo, storedOffset, CurrentTimestamp,
                             TSchemaChangeInfo{*scVersion, writeResponse.Msg.Data}, producerEpoch));
                     }
                 } else {
                     SourceIdStorage.RegisterSourceId(s, it->second.Updated(
-                        seqNo, offset, CurrentTimestamp, producerEpoch));
+                        storedSeqNo, storedOffset, CurrentTimestamp, producerEpoch));
                 }
 
                 TabletCounters.Cumulative()[COUNTER_PQ_WRITE_OK].Increment(1);
@@ -1809,7 +1811,7 @@ bool TPartition::ExecRequest(TWriteMsg& p, ProcessParameters& parameters, TEvKey
 
         sourceId.Update(
             p.Msg.MaxSeqNo.value_or(p.Msg.SeqNo),
-            curOffset,
+            curOffset + p.Msg.LogicalMessageCount - 1,
             CurrentTimestamp,
             p.Msg.ProducerEpoch);
 

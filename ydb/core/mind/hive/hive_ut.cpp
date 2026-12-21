@@ -14218,6 +14218,109 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         }
     }
 
+    Y_UNIT_TEST(TestMonBooleanCommandFlags) {
+        class TFlagTestHive : public NHive::TTestHive {
+        public:
+            using TTestHive::TTestHive;
+            using THive::FindNode;
+
+            bool& DomainStopped() {
+                return Domains[{1, 42}].Stopped;
+            }
+
+            void SetPendingQueues(bool pending) {
+                StopTenantTabletsQueue = {};
+                ResumeTenantTabletsQueue = {};
+                if (pending) {
+                    StopTenantTabletsQueue.push(0);
+                    ResumeTenantTabletsQueue.push(0);
+                }
+            }
+
+            void CheckPendingQueues() const {
+                UNIT_ASSERT_VALUES_EQUAL(StopTenantTabletsQueue.size(), 1);
+                UNIT_ASSERT_VALUES_EQUAL(ResumeTenantTabletsQueue.size(), 1);
+            }
+        };
+
+        TTestBasicRuntime runtime(1, false);
+        Setup(runtime, true, 1);
+        const ui64 hiveTablet = MakeDefaultHiveID();
+        const TActorId sender = runtime.AllocateEdgeActor();
+        TFlagTestHive* hive = nullptr;
+        CreateTestBootstrapper(runtime, CreateTestTabletInfo(hiveTablet, TTabletTypes::Hive),
+            [&](const TActorId& tablet, TTabletStorageInfo* info) -> IActor* {
+                hive = new TFlagTestHive(info, tablet);
+                return hive;
+            });
+        MakeSureTabletIsUp(runtime, hiveTablet, 0);
+        const auto nodeId = runtime.GetNodeId(0);
+        runtime.WaitFor("node registration", [&] { return hive->FindNode(nodeId) != nullptr; });
+        hive->DomainStopped() = false;
+
+        // Exercise form POST parameters, as used by Manual Ops and domain buttons.
+        auto request = [&](const TString& page, const TString& flag, const TString& value, bool supplied, bool invalid) {
+            NActorsProto::TRemoteHttpInfo pb;
+            pb.SetMethod(HTTP_METHOD_POST);
+            pb.SetPath("/app");
+            auto add = [&](const TString& key, const TString& text) {
+                auto* param = pb.AddPostParams();
+                param->SetKey(key);
+                param->SetValue(text);
+            };
+            add("page", page);
+            add("node", ToString(nodeId));
+            add("ss", "1");
+            add("path", "42");
+            if (supplied) {
+                add(flag, value);
+            }
+            runtime.SendToPipe(hiveTablet, sender, new NMon::TEvRemoteHttpInfo(std::move(pb)), 0, GetPipeConfigWithRetries());
+            if (page == "StopDomain" && !invalid) {
+                const auto response = runtime.GrabEdgeEventRethrow<NMon::TEvRemoteJsonInfoRes>(sender);
+                UNIT_ASSERT_STRING_CONTAINS(response->Get()->Json, "OK");
+            } else {
+                const auto response = runtime.GrabEdgeEventRethrow<NMon::TEvRemoteBinaryInfoRes>(sender);
+                UNIT_ASSERT_STRING_CONTAINS(response->Get()->Blob, invalid ? "400 Bad Request" : "200 Ok");
+            }
+        };
+
+        for (const auto& [page, flag] : TVector<std::pair<TString, TString>>{
+                {"SetDown", "down"},
+                {"SetFreeze", "freeze"},
+                {"StopDomain", "stop"},
+        }) {
+            auto state = [&]() -> bool& {
+                if (page == "SetDown") {
+                    return hive->Node(nodeId).Down;
+                }
+                if (page == "SetFreeze") {
+                    return hive->Node(nodeId).Freeze;
+                }
+                return hive->DomainStopped();
+            };
+            for (const TString& good : {"1", "true", "0", "false"}) {
+                request(page, flag, good, true, false);
+                UNIT_ASSERT_VALUES_EQUAL(state(), good == "1" || good == "true");
+            }
+            for (bool initial : {false, true}) {
+                state() = initial;
+                hive->SetPendingQueues(true);
+                for (const TString& bad : {"", "tru", "TRUE", "2", "-1", "1.0", "01", " true", "false "}) {
+                    request(page, flag, bad, true, true);
+                    UNIT_ASSERT_VALUES_EQUAL(state(), initial);
+                    hive->CheckPendingQueues();
+                }
+                hive->SetPendingQueues(false);
+            }
+            if (page == "StopDomain") {
+                state() = false;
+            }
+            request(page, flag, "", false, page != "StopDomain");
+            UNIT_ASSERT_VALUES_EQUAL(state(), true);
+        }
+    }
+
     Y_UNIT_TEST(TestMonOperatorCommands) {
         class TCommandTestHive : public NHive::TTestHive {
         public:
@@ -14306,6 +14409,12 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         UNIT_ASSERT_VALUES_EQUAL(empty["status"].GetString(), "NO_TABLETS");
         UNIT_ASSERT_VALUES_EQUAL(empty["tablets"].GetUInteger(), 0);
 
+        for (const TString& dryRun : {"0", "false"}) {
+            for (const TString& wait : {"0", "1", "false", "true"}) {
+                UNIT_ASSERT_VALUES_EQUAL(request("page=MoveData&group=12345&dryRun=" + dryRun + "&wait=" + wait)["status"].GetString(), "NO_TABLETS");
+            }
+        }
+
         auto create = MakeHolder<TEvHive::TEvCreateTablet>(owner, 1, TTabletTypes::Dummy, BINDED_CHANNELS);
         const ui64 tablet = SendCreateTestTablet(runtime, hiveTablet, owner, std::move(create), 0, true);
         MakeSureTabletIsUp(runtime, tablet, 0);
@@ -14321,6 +14430,20 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         UNIT_ASSERT_VALUES_EQUAL(disappeared["tablets"].GetUInteger(), 0);
         hive->AddPastGroup(tablet, 12345);
         TBlockEvents<TEvTablet::TEvMoveData> moves(runtime);
+        for (const TString& flag : {"dryRun", "wait"}) {
+            for (const TString& bad : {"", "tru", "TRUE", "2", "-1", "1.0", "01", " true", "false "}) {
+                UNIT_ASSERT(request("page=MoveData&group=12345&" + flag + "=" + bad, "400 Bad Request").Has("error"));
+                UNIT_ASSERT_VALUES_EQUAL(hive->GetSubactorCount(), subactors);
+                UNIT_ASSERT(moves.empty());
+            }
+        }
+        for (const TString& dryRun : {"1", "true"}) {
+            for (const TString& wait : {"0", "1", "false", "true"}) {
+                UNIT_ASSERT_VALUES_EQUAL(request("page=MoveData&group=12345&dryRun=" + dryRun + "&wait=" + wait)["status"].GetString(), "READY");
+                UNIT_ASSERT_VALUES_EQUAL(hive->GetSubactorCount(), subactors);
+                UNIT_ASSERT(moves.empty());
+            }
+        }
         const auto started = request("page=MoveData&group=12345&inflight=1");
         UNIT_ASSERT_VALUES_EQUAL(started["status"].GetString(), "STARTED");
         UNIT_ASSERT_VALUES_EQUAL(started["tablets"].GetUInteger(), 1);

@@ -48,7 +48,18 @@ class TDstAlterer: public TActorBootstrapped<TDstAlterer> {
         PipeCache = ev->Get()->Services.LeaderPipeCache;
         if (Kind == TReplication::ETargetKind::Topic) {
             DescribeTopic(false);
-        } else if (LegacyIndexPath && !IndexType) {
+        } else if (!DstPathId && UnresolvedBackingTablePath) {
+            auto describe = MakeHolder<TEvSchemeShard::TEvDescribeScheme>(UnresolvedBackingTablePath);
+            describe->Record.MutableOptions()->SetShowPrivateTable(true);
+            Send(PipeCache, new TEvPipeCache::TEvForward(describe.Release(), SchemeShardId), 0, ++DescribeCookie);
+            Become(&TThis::StateDescribeBackingTable);
+        } else {
+            AlterTable();
+        }
+    }
+
+    void AlterTable() {
+        if (LegacyIndexPath && !IndexType) {
             auto describe = MakeHolder<TEvSchemeShard::TEvDescribeScheme>(LegacyIndexPath);
             describe->Record.MutableOptions()->SetShowPrivateTable(true);
             Send(PipeCache, new TEvPipeCache::TEvForward(describe.Release(), SchemeShardId), 0, ++DescribeCookie);
@@ -56,6 +67,50 @@ class TDstAlterer: public TActorBootstrapped<TDstAlterer> {
         } else {
             AlterDst();
         }
+    }
+
+    STATEFN(StateDescribeBackingTable) {
+        switch (ev->GetTypeRewrite()) {
+            hFunc(TEvSchemeShard::TEvDescribeSchemeResult, HandleBackingTable);
+        default:
+            return StateBase(ev);
+        }
+    }
+
+    void HandleBackingTable(TEvSchemeShard::TEvDescribeSchemeResult::TPtr& ev) {
+        if (ev->Cookie != DescribeCookie) {
+            return;
+        }
+
+        const auto& record = ev->Get()->GetRecord();
+        switch (record.GetStatus()) {
+        case NKikimrScheme::StatusSuccess:
+            break;
+        case NKikimrScheme::StatusPathDoesNotExist:
+            return Success();
+        case NKikimrScheme::StatusNotAvailable:
+            return Retry();
+        default:
+            return Error(record.GetStatus(), record.GetReason());
+        }
+
+        const auto& description = record.GetPathDescription();
+        if (!description.HasTable()) {
+            return Error(NKikimrScheme::StatusSchemeError, "Destination backing path is not a table");
+        }
+        if (!description.GetSelf().GetCreateFinished()) {
+            return Retry();
+        }
+        const auto& config = description.GetTable().GetReplicationConfig();
+        if (config.GetMode() == NKikimrSchemeOp::TTableReplicationConfig::REPLICATION_MODE_NONE) {
+            return Success();
+        }
+        if (config.HasOwnerPathId() && TPathId::FromProto(config.GetOwnerPathId()) != ReplicationPathId) {
+            return Error(NKikimrScheme::StatusPreconditionFailed, "Destination backing table is owned by another replication");
+        }
+
+        DstPathId = TPathId(record.GetPathOwnerId(), record.GetPathId());
+        AlterTable();
     }
 
     STATEFN(StateDescribeIndex) {
@@ -449,6 +504,7 @@ public:
         , ReplicationPathId(settings.ReplicationPathId)
         , DesiredState(settings.DesiredState)
         , LegacyIndexPath(settings.LegacyIndexPath)
+        , UnresolvedBackingTablePath(settings.UnresolvedBackingTablePath)
         , TopicMirror(std::move(topicMirror))
         , Switchover(switchover)
         , PartitionCount(partitionCount)
@@ -463,7 +519,7 @@ public:
         }
         switch (DesiredState) {
         case TReplication::EState::Done:
-            if (!DstPathId) {
+            if (!DstPathId && !UnresolvedBackingTablePath) {
                 return Success();
             } else {
                 switch (Kind) {
@@ -499,10 +555,11 @@ private:
     const ui64 ReplicationId;
     const ui64 TargetId;
     const TReplication::ETargetKind Kind;
-    const TPathId DstPathId;
+    TPathId DstPathId;
     const TPathId ReplicationPathId;
     const TReplication::EState DesiredState;
     const TString LegacyIndexPath;
+    const TString UnresolvedBackingTablePath;
     std::optional<TReplication::EIndexTableType> IndexType;
     const TTopicMirrorSettings TopicMirror;
     const bool Switchover;
@@ -548,6 +605,7 @@ IActor* CreateDstAlterer(TReplication* replication, ui64 targetId, const TActorC
     }
 
     const auto desiredState = removing ? TReplication::EState::Done : replication->GetDesiredState();
+    const auto indexType = target->GetConfig()->GetIndexTableType();
     return CreateDstAlterer({
         .Parent = ctx.SelfID,
         .SchemeShardId = replication->GetSchemeShardId(),
@@ -557,8 +615,11 @@ IActor* CreateDstAlterer(TReplication* replication, ui64 targetId, const TActorC
         .DstPathId = target->GetDstPathId(),
         .DesiredState = desiredState,
         .ReplicationPathId = replication->GetPathId(),
-        .LegacyIndexPath = !removing && target->GetConfig()->GetIndexTableType() == TReplication::EIndexTableType::Unknown
+        .LegacyIndexPath = !removing && indexType == TReplication::EIndexTableType::Unknown
             ? TString(ExtractParent(target->GetDstPath())) : TString(),
+        .UnresolvedBackingTablePath = !removing && !target->GetDstPathId()
+            && target->GetKind() == TReplication::ETargetKind::IndexTable
+            && indexType != TReplication::EIndexTableType::Ordinary ? target->GetDstPath() : TString(),
     });
 }
 

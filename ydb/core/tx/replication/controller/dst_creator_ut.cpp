@@ -588,7 +588,7 @@ Y_UNIT_TEST_SUITE(DstCreator) {
         }
     }
 
-    Y_UNIT_TEST_TWIN(IndexAddedAfterStreamCreation, SchemaAware) {
+    Y_UNIT_TEST(IndexAddedAfterStreamCreation) {
         TFeatureFlags flags;
         flags.FeatureFlags.SetEnableChangeFeedDrivenIndexBuilds(true);
         flags.FeatureFlags.SetEnableCompactFulltextIndex(true);
@@ -618,18 +618,11 @@ Y_UNIT_TEST_SUITE(DstCreator) {
             .StreamName = "stream-x",
             .StreamPath = "/Root/Source/stream-x",
             .DiscoveredIndexes = THashSet<TString>{},
-            .CanDeferIndexCreation = SchemaAware,
         }));
         const auto result = env.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvCreateDstResult>(env.GetSender());
         UNIT_ASSERT(result);
-        if (SchemaAware) {
-            UNIT_ASSERT_C(result->Get()->IsSuccess(), result->Get()->Error);
-            UNIT_ASSERT(result->Get()->BootstrapIndexTargets.empty());
-            UNIT_ASSERT_VALUES_EQUAL(env.GetDescription("/Root/Replica").GetPathDescription().GetTable().TableIndexesSize(), 0);
-        } else {
-            UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->Status, NKikimrScheme::StatusPreconditionFailed, result->Get()->Error);
-            UNIT_ASSERT_STRING_CONTAINS(result->Get()->Error, "stream has no schema changes");
-        }
+        UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->Status, NKikimrScheme::StatusPreconditionFailed, result->Get()->Error);
+        UNIT_ASSERT_STRING_CONTAINS(result->Get()->Error, "schema replay cannot build this index");
     }
 
     void StampProvenance(TEnv<>& env, const TString& path, const TMaybe<TVector<TFeed>>& feeds) {

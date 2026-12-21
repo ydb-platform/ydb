@@ -25,10 +25,16 @@
 namespace NKikimr::NReplication::NController {
 namespace {
 
+enum class EIndexCreation {
+    BeforeReplication,
+    BeforeChangefeed,
+    AfterChangefeed,
+};
+
 struct TReplicationSettings {
     TString Kind;
     bool Global = false;
-    bool AddBeforeChangefeed = false;
+    EIndexCreation IndexCreation = EIndexCreation::BeforeReplication;
     bool JsonDocument = false;
     bool Finish = false;
     bool CustomKey = false;
@@ -36,16 +42,18 @@ struct TReplicationSettings {
     bool Attach = false;
     bool LegacyTargets = false;
     bool ForceBeforeBackingStream = false;
+    bool MismatchedLayout = false;
 };
 
 void RunReplication(const TReplicationSettings& settings) {
-    const auto& [kind, global, addBeforeChangefeed, jsonDocument, finish, customKey,
-        prefixAndCovering, attach, legacyTargets, forceBeforeBackingStream] = settings;
+    const auto& [kind, global, indexCreation, jsonDocument, finish, customKey,
+        prefixAndCovering, attach, legacyTargets, forceBeforeBackingStream, mismatchedLayout] = settings;
+    const bool createWithIndex = indexCreation == EIndexCreation::BeforeReplication;
     NTestHelpers::TFeatureFlags flags;
     flags.FeatureFlags.SetEnableChangeFeedDrivenIndexBuilds(true);
     flags.FeatureFlags.SetEnableAsyncReplicationSchemaChanges(true);
-    flags.FeatureFlags.SetEnableCompactFulltextIndex(true);
-    NTestHelpers::TEnv env(flags, true, finish || addBeforeChangefeed
+    flags.FeatureFlags.SetEnableCompactFulltextIndex(!mismatchedLayout);
+    NTestHelpers::TEnv env(flags, true, finish || !createWithIndex || forceBeforeBackingStream || mismatchedLayout
         ? NTestHelpers::ERuntimeMode::Simulated : NTestHelpers::ERuntimeMode::RealThreads);
     auto& runtime = env.GetRuntime();
     // These integration cases run several CDC workers alongside the full
@@ -139,13 +147,16 @@ void RunReplication(const TReplicationSettings& settings) {
         << (json ? "" : " WITH (tokenizer=standard, use_filter_lowercase=true)");
     execute(TStringBuilder() << "CREATE TABLE `/Root/source` (key " << (customKey ? "Utf8" : "Uint64") << " NOT NULL, value "
         << (json ? (jsonDocument ? "JsonDocument" : "Json") : "Utf8") << ", tenant Uint32, payload Utf8, PRIMARY KEY (key)"
-        << (!addBeforeChangefeed ? TString(TStringBuilder() << ", " << index) : TString()) << ");");
+        << (createWithIndex ? TString(TStringBuilder() << ", " << index) : TString()) << ");");
     const TString jsonType = jsonDocument ? "JsonDocument" : "Json";
     const TString original = json ? TString(TStringBuilder() << "CAST(@@{\"tag\":\"cats\"}@@ AS " << jsonType << ")") : TString("'cats chase mice'u");
     const TString updated = json ? TString(TStringBuilder() << "CAST(@@{\"tag\":\"dogs\"}@@ AS " << jsonType << ")") : TString("'dogs chase mice'u");
     execute(TStringBuilder() << "UPSERT INTO `/Root/source` (key,value,tenant,payload) VALUES (" << keyValue(1) << "," << original << ",42,'cover'u);");
-    if (!addBeforeChangefeed) {
+    if (createWithIndex) {
         compactIndexes("/Root/source");
+    }
+    if (mismatchedLayout) {
+        runtime.GetAppData().FeatureFlags.SetEnableCompactFulltextIndex(true);
     }
     if (attach) {
         NYdb::NTable::TTableClient tables(env.GetDriver());
@@ -185,6 +196,7 @@ void RunReplication(const TReplicationSettings& settings) {
         }
     }
     TAutoPtr<IEventHandle> heldDescribe;
+    TAutoPtr<IEventHandle> heldBootstrapDescribe;
     size_t blockedBackingRequests = 0;
     auto streamObserver = runtime.AddObserver<TEvYdbProxy::TEvAlterTableRequest>(
         [&](TEvYdbProxy::TEvAlterTableRequest::TPtr& ev) {
@@ -196,7 +208,7 @@ void RunReplication(const TReplicationSettings& settings) {
         });
     auto discoveryObserver = runtime.AddObserver<TEvYdbProxy::TEvDescribeTableResponse>(
         [&](TEvYdbProxy::TEvDescribeTableResponse::TPtr& ev) {
-            if (!addBeforeChangefeed || heldDescribe
+            if (indexCreation != EIndexCreation::BeforeChangefeed || heldDescribe
                 || !ev->Get()->Result.IsSuccess()
                 || !ev->Get()->Result.GetTableDescription().GetIndexDescriptions().empty())
             {
@@ -207,11 +219,23 @@ void RunReplication(const TReplicationSettings& settings) {
                 heldDescribe.Reset(ev.Release());
             }
         });
+    auto bootstrapObserver = runtime.AddObserver<TEvYdbProxy::TEvDescribeTableRequest>(
+        [&](TEvYdbProxy::TEvDescribeTableRequest::TPtr& ev) {
+            if (indexCreation != EIndexCreation::AfterChangefeed || heldBootstrapDescribe
+                || std::get<0>(ev->Get()->GetArgs()) != "/Root/source")
+            {
+                return;
+            }
+            const auto* actor = runtime.FindActor(ev->Sender);
+            if (actor && actor->GetActivityType() == NKikimrServices::TActivity::REPLICATION_CONTROLLER_DST_CREATOR) {
+                heldBootstrapDescribe.Reset(ev.Release());
+            }
+        });
     execute(TStringBuilder() << "CREATE ASYNC REPLICATION `/Root/replication` FOR `/Root/source` AS `/Root/replica`"
         << " WITH ("
         << "CONNECTION_STRING='grpc://" << env.GetEndpoint() << "/?database=/Root', TOKEN='root@builtin'"
         << (global ? ", CONSISTENCY_LEVEL='GLOBAL', COMMIT_INTERVAL=Interval('PT1S')" : "") << ");");
-    if (addBeforeChangefeed) {
+    if (indexCreation == EIndexCreation::BeforeChangefeed) {
         const auto deadline = TInstant::Now() + TDuration::Seconds(90);
         while (!heldDescribe) {
             UNIT_ASSERT_C(TInstant::Now() < deadline, "Replication did not describe the source");
@@ -223,11 +247,55 @@ void RunReplication(const TReplicationSettings& settings) {
         discoveryObserver.Remove();
         runtime.Send(heldDescribe.Release());
     }
+    if (indexCreation == EIndexCreation::AfterChangefeed) {
+        runtime.WaitFor("destination creator describing the source", [&] { return bool(heldBootstrapDescribe); },
+            TDuration::Seconds(60));
+        const auto source = env.GetDescription("/Root/source").GetPathDescription().GetTable();
+        UNIT_ASSERT_VALUES_EQUAL(source.CdcStreamsSize(), 1);
+        UNIT_ASSERT(source.GetCdcStreams(0).GetSchemaChanges());
+        execute(TStringBuilder() << "ALTER TABLE `/Root/source` ADD " << index << ";");
+        bootstrapObserver.Remove();
+        runtime.Send(heldBootstrapDescribe.Release());
+    }
+    if (indexCreation == EIndexCreation::AfterChangefeed || mismatchedLayout) {
+        const auto controllerId = env.GetDescription("/Root/replication").GetPathDescription()
+            .GetReplicationDescription().GetControllerId();
+        const auto pathId = env.GetPathId("/Root/replication");
+        runtime.WaitFor("replication reporting a bootstrap error", [&] {
+            auto request = MakeHolder<TEvController::TEvDescribeReplication>();
+            pathId.ToProto(request->Record.MutablePathId());
+            const auto result = env.Send<TEvController::TEvDescribeReplicationResult>(controllerId, std::move(request));
+            const auto& state = result->Get()->Record.GetState();
+            if (!state.HasError()) {
+                return false;
+            }
+            UNIT_ASSERT_STRING_CONTAINS(state.DebugString(), mismatchedLayout
+                ? "index layouts differ for backing table /Root/replica/idx/indexImplTable"
+                : "schema replay cannot build this index");
+            return true;
+        }, TDuration::Seconds(60));
+        if (!mismatchedLayout) {
+            UNIT_ASSERT_VALUES_EQUAL(env.GetDescription("/Root/replica").GetSchemeStatus(),
+                NKikimrScheme::StatusPathDoesNotExist);
+        }
+        return;
+    }
     if (forceBeforeBackingStream) {
         const auto controllerId = env.GetDescription("/Root/replication").GetPathDescription()
             .GetReplicationDescription().GetControllerId();
         const auto pathId = env.GetPathId("/Root/replication");
         runtime.WaitFor("backing table stream creation", [&] { return blockedBackingRequests != 0; }, TDuration::Seconds(60));
+        const auto deadline = TInstant::Now() + TDuration::Seconds(60);
+        while (true) {
+            const auto backing = env.GetDescription("/Root/replica/idx/indexImplTable").GetPathDescription();
+            if (backing.HasTable()) {
+                UNIT_ASSERT_VALUES_EQUAL(backing.GetTable().GetReplicationConfig().GetMode(),
+                    NKikimrSchemeOp::TTableReplicationConfig::REPLICATION_MODE_READ_ONLY);
+                break;
+            }
+            UNIT_ASSERT_C(TInstant::Now() < deadline, "Destination backing table was not created");
+            pause();
+        }
         const auto beforeReboot = blockedBackingRequests;
         RebootTablet(runtime, controllerId, env.GetSender());
         runtime.WaitFor("restarted backing table stream creation",
@@ -471,12 +539,25 @@ Y_UNIT_TEST_SUITE(FulltextReplication) {
     }
 
     Y_UNIT_TEST(IndexAddedAfterDiscoveryBeforeStream) {
-        RunReplication({.Kind = "fulltext_relevance", .Global = true, .AddBeforeChangefeed = true});
-        RunReplication({.Kind = "json", .AddBeforeChangefeed = true});
+        RunReplication({.Kind = "fulltext_relevance", .Global = true, .IndexCreation = EIndexCreation::BeforeChangefeed});
+        RunReplication({.Kind = "json", .IndexCreation = EIndexCreation::BeforeChangefeed});
+    }
+
+    Y_UNIT_TEST(IndexAddedAfterSchemaAwareChangefeed) {
+        RunReplication({.Kind = "fulltext_plain", .IndexCreation = EIndexCreation::AfterChangefeed});
+        RunReplication({.Kind = "json", .IndexCreation = EIndexCreation::AfterChangefeed});
+    }
+
+    Y_UNIT_TEST(DiscoveredIndexLayoutMismatch) {
+        RunReplication({.Kind = "fulltext_plain", .MismatchedLayout = true});
     }
 
     Y_UNIT_TEST(ForceDoneBeforeReconciledBackingStream) {
-        RunReplication({.Kind = "fulltext_plain", .AddBeforeChangefeed = true, .ForceBeforeBackingStream = true});
+        RunReplication({.Kind = "fulltext_plain", .IndexCreation = EIndexCreation::BeforeChangefeed, .ForceBeforeBackingStream = true});
+    }
+
+    Y_UNIT_TEST(ForceDoneBeforeDiscoveredBackingStream) {
+        RunReplication({.Kind = "fulltext_plain", .ForceBeforeBackingStream = true});
     }
 
     Y_UNIT_TEST(CustomPrimaryKey) {

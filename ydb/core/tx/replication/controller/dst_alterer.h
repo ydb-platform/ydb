@@ -17,6 +17,7 @@ struct TDstAltererSettings {
     TRequired<TReplication::EState> DesiredState;
     TPathId ReplicationPathId;
     TString LegacyIndexPath;
+    TString UnresolvedBackingTablePath;
 };
 
 struct TDstTopicAltererSettings {

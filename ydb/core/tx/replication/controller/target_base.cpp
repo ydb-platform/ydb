@@ -6,6 +6,7 @@
 #include "target_base.h"
 #include "util.h"
 
+#include <ydb/core/base/path.h>
 #include <ydb/core/protos/replication.pb.h>
 #include <ydb/library/actors/core/events.h>
 
@@ -329,12 +330,13 @@ void TTargetBase::Progress(const TActorContext& ctx) {
                 DstCreator = ctx.Register(CreateDstCreator(Replication, Id, ctx, probeOnly));
             } else if (!DstAlterer) {
                 if (Kind == ETargetKind::Table && Replication->GetDesiredState() == TReplication::EState::Done) {
+                    const auto dstPath = CanonizePath(GetDstPath());
                     for (const auto* peer : Replication->GetIndexTargets(GetSrcPath())) {
                         // An older controller never stored the index type. Let the backing
                         // target resolve it from the destination schema during detachment.
                         if (peer->GetConfig()->GetIndexTableType() != TReplication::EIndexTableType::Ordinary
-                            && Replication->FindBaseTableTarget(*peer) == this
-                            && peer->GetDstState() != EDstState::Done && peer->GetDstState() != EDstState::Removing)
+                            && peer->GetDstState() != EDstState::Done && peer->GetDstState() != EDstState::Removing
+                            && CanonizePath(TString(ExtractParent(TString(ExtractParent(peer->GetDstPath()))))) == dstPath)
                         {
                             // Release the base table after its backing tables can accept writes.
                             return;

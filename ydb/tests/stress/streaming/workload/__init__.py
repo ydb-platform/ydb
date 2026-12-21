@@ -14,9 +14,6 @@ from .streamlookup import StreamLookupWorkload
 logger = logging.getLogger(__name__)
 
 
-CLEANUP_TIMEOUT_SECONDS = 45
-
-
 class Workload:
     def __init__(
         self,
@@ -33,6 +30,8 @@ class Workload:
     ):
         self.created = {"STREAMING QUERY": [], "TABLE": [], "EXTERNAL DATA SOURCE": [], "TOPIC": []}
         self.cleanup_prefix = cleanup_prefix
+        # Reserve time for pool and driver shutdown within the runner's 180s grace period.
+        self.cleanup_deadline = time.monotonic() + duration + 150
         self.database = database
         self.endpoint = endpoint
         self.driver = ydb.Driver(ydb.DriverConfig(endpoint, database))
@@ -335,7 +334,6 @@ class Workload:
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb):
-        self.cleanup_deadline = time.monotonic() + CLEANUP_TIMEOUT_SECONDS
         try:
             first_error = None
             # Stop all queries (including SLJ) before spending time on handles or data.

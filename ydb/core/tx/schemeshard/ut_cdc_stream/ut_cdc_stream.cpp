@@ -2,6 +2,7 @@
 #include <ydb/core/persqueue/events/global.h>
 #include <ydb/core/persqueue/writer/source_id_encoding.h>
 #include <ydb/core/testlib/actors/block_events.h>
+#include <ydb/core/tx/schemeshard/common/validation.h>
 #include <ydb/core/tx/schemeshard/schemeshard__operation_create_cdc_stream.h>
 #include <ydb/core/tx/schemeshard/schemeshard_billing_helpers.h>
 #include <ydb/core/tx/schemeshard/schemeshard_impl.h>
@@ -2178,6 +2179,19 @@ Y_UNIT_TEST_SUITE(TCdcStreamTests) {
         }
         UNIT_FAIL("Unknown partition: " << partitionId);
         return {};
+    }
+
+    Y_UNIT_TEST(ValidateBoolTopicBoundaryKey) {
+        const TVector<NScheme::TTypeInfo> keyTypes{NScheme::TTypeInfo(NScheme::NTypeIds::Bool)};
+        TVector<TCell> key(1);
+
+        UNIT_ASSERT(NValidation::IsValidTableKey(key, keyTypes));
+        key.front() = TCell::Make<ui8>(0);
+        UNIT_ASSERT(NValidation::IsValidTableKey(key, keyTypes));
+        key.front() = TCell::Make<ui8>(1);
+        UNIT_ASSERT(NValidation::IsValidTableKey(key, keyTypes));
+        key.front() = TCell::Make<ui8>(Max<ui8>());
+        UNIT_ASSERT(!NValidation::IsValidTableKey(key, keyTypes));
     }
 
     Y_UNIT_TEST_FLAG(RestoreTopicBoundaryWithDifferentKeyLength, tooLong) {

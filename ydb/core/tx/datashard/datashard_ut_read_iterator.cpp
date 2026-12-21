@@ -8059,7 +8059,7 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorVectorTopK) {
         const auto original = fixture.Graph(0);
 
         const auto client = runtime.AllocateEdgeActor();
-        runtime.Send(new IEventHandle(service, client, new TEvHnswCache::TEvRegister()));
+        runtime.Send(IEventHandle::Create(service, client, new TEvHnswCache::TEvRegister()));
         const auto tracker = runtime.GrabEdgeEvent<TEvHnswCache::TEvRegistered>(client)->Get()->Tracker;
         UNIT_ASSERT(tracker);
         UNIT_ASSERT(memoryOwner);
@@ -8097,7 +8097,7 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorVectorTopK) {
         UNIT_ASSERT_LE(demand, originalGrant);
 
         limit = demand;
-        runtime.Send(new IEventHandle(cache, fixture.Helper.Sender, new NMemory::TEvConsumerLimit(*limit)));
+        runtime.Send(IEventHandle::Create(cache, fixture.Helper.Sender, new NMemory::TEvConsumerLimit(*limit)));
         runtime.WaitFor("HNSW rebuilt after a larger grant", [&] {
             const auto graph = fixture.Graph(0);
             return graph && graph->GetBaseVersion() > original->GetBaseVersion();
@@ -9188,7 +9188,7 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorVectorTopK) {
         UNIT_ASSERT_GT(consumer->GetReport().Used, 0u);
 
         forceZeroLimit = true;
-        runtime.Send(new IEventHandle(cache, fixture.Helper.Sender, new NMemory::TEvConsumerLimit(0)));
+        runtime.Send(IEventHandle::Create(cache, fixture.Helper.Sender, new NMemory::TEvConsumerLimit(0)));
         runtime.WaitFor("HNSW graph memory released after retirement", [&] {
             return !fixture.Graph(0) && consumer->GetReport().Used == 0;
         }, TDuration::Seconds(30));

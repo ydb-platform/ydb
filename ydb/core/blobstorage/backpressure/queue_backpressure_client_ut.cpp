@@ -357,7 +357,7 @@ public:
             flowRecord, NMonitoring::TCountableBase::EVisibility::Public), 0, 0, TMailboxType::Simple, 0, Edge);
 
         auto readiness = Runtime.GrabEdgeEventRethrow<TEvBlobStorage::TEvVCheckReadiness>(VDisk);
-        Runtime.Send(new IEventHandle(Queue, VDisk,
+        Runtime.Send(IEventHandle::Create(Queue, VDisk,
             new TEvBlobStorage::TEvVCheckReadinessResult(NKikimrProto::OK, false), 0, readiness->Cookie));
         auto state = Runtime.GrabEdgeEventRethrow<TEvProxyQueueState>(Edge);
         UNIT_ASSERT(state->Get()->IsConnected);
@@ -369,14 +369,14 @@ public:
         auto request = TEvBlobStorage::TEvVGet::CreateExtremeDataQuery(VDiskId, TInstant::Max(),
             NKikimrBlobStorage::EGetHandleClass::AsyncRead, TEvBlobStorage::TEvVGet::EFlags::None,
             {}, {TLogoBlobID(1, 1, 1, 0, 10, 0)});
-        Runtime.Send(new IEventHandle(Queue, Edge, request.release()));
+        Runtime.Send(IEventHandle::Create(Queue, Edge, request.release()));
         return Runtime.GrabEdgeEventRethrow<TEvBlobStorage::TEvVGet>(VDisk);
     }
 
     TEvBlobStorage::TEvVAssimilate::TPtr SendAssimilate() {
         auto request = std::make_unique<TEvBlobStorage::TEvVAssimilate>(VDiskId,
             std::nullopt, std::nullopt, std::nullopt, false, false);
-        Runtime.Send(new IEventHandle(Queue, Edge, request.release()));
+        Runtime.Send(IEventHandle::Create(Queue, Edge, request.release()));
         return Runtime.GrabEdgeEventRethrow<TEvBlobStorage::TEvVAssimilate>(VDisk);
     }
 
@@ -402,13 +402,13 @@ public:
         VDiskIDFromVDiskID(VDiskId, response->Record.MutableVDiskID());
         *response->Record.MutableMsgQoS()->MutableMsgId() =
             request->Get()->Record.GetMsgQoS().GetMsgId();
-        Runtime.Send(new IEventHandle(Queue, VDisk, response.release(), 0, request->Cookie));
+        Runtime.Send(IEventHandle::Create(Queue, VDisk, response.release(), 0, request->Cookie));
         auto result = Runtime.GrabEdgeEventRethrow<TEvBlobStorage::TEvVGetResult>(Edge);
         UNIT_ASSERT_VALUES_EQUAL(result->Get()->Record.GetStatus(), NKikimrProto::OK);
     }
 
     void CompleteAssimilate(const TEvBlobStorage::TEvVAssimilate::TPtr& request) {
-        Runtime.Send(new IEventHandle(Queue, VDisk,
+        Runtime.Send(IEventHandle::Create(Queue, VDisk,
             new TEvBlobStorage::TEvVAssimilateResult(NKikimrProto::OK, {}, VDiskId), 0, request->Cookie));
         auto result = Runtime.GrabEdgeEventRethrow<TEvBlobStorage::TEvVAssimilateResult>(Edge);
         UNIT_ASSERT_VALUES_EQUAL(result->Get()->Record.GetStatus(), NKikimrProto::OK);

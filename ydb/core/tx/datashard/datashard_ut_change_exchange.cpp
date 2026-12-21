@@ -7208,7 +7208,7 @@ Y_UNIT_TEST_SUITE(Cdc) {
         desc.SetName("Table");
         fillAlter(desc);
         const auto sender = runtime.AllocateEdgeActor();
-        runtime.Send(new IEventHandle(MakeTxProxyID(), sender, request.Release()));
+        runtime.Send(IEventHandle::Create(MakeTxProxyID(), sender, request.Release()));
         const auto proposed = runtime.GrabEdgeEventRethrow<TEvTxUserProxy::TEvProposeTransactionStatus>(sender);
         UNIT_ASSERT_VALUES_EQUAL(proposed->Get()->Record.GetStatus(),
             TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecInProgress);

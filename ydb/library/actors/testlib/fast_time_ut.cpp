@@ -117,9 +117,9 @@ Y_UNIT_TEST_SUITE(TestRuntimeFastTime) {
             const auto actor = runtime.Register(new TReceiver([&](ui64) {
                 UNIT_ASSERT_VALUES_EQUAL(TActivationContext::Monotonic(), start + TDuration::Seconds(3));
                 TActivationContext::Schedule(TActivationContext::Monotonic() + TDuration::Seconds(2),
-                    new IEventHandle(edge, {}, new TEvValue(2)));
+                    IEventHandle::Create(edge, {}, new TEvValue(2)));
             }));
-            runtime.Schedule(new IEventHandle(actor, {}, new TEvValue(1)), TDuration::Seconds(3));
+            runtime.Schedule(IEventHandle::Create(actor, {}, new TEvValue(1)), TDuration::Seconds(3));
             runtime.UpdateCurrentWallTime(wall);
             runtime.AdvanceCurrentTime(TDuration::Seconds(1));
             UNIT_ASSERT_VALUES_EQUAL(runtime.GetCurrentMonotonicTime(), start + TDuration::Seconds(1));
@@ -133,7 +133,7 @@ Y_UNIT_TEST_SUITE(TestRuntimeFastTime) {
         TTestActorRuntimeBase runtime;
         runtime.Initialize();
         const auto edge = runtime.AllocateEdgeActor();
-        runtime.Schedule(new IEventHandle(edge, {}, new TEvValue(1)), TDuration::Seconds(3));
+        runtime.Schedule(IEventHandle::Create(edge, {}, new TEvValue(1)), TDuration::Seconds(3));
         runtime.UpdateCurrentMonotonicTime(TMonotonic::Seconds(2));
         runtime.GrabEdgeEventRethrow<TEvValue>(edge);
         UNIT_ASSERT_VALUES_EQUAL(runtime.GetCurrentMonotonicTime(), TMonotonic::Seconds(3));

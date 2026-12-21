@@ -5079,7 +5079,7 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
         const auto request = runtime.WaitForEdgeActorEvent<TEvInterconnect::TEvListNodes>(nameservice, false);
         UNIT_ASSERT_VALUES_EQUAL(request->Sender, resolverId);
         runtime.SetWallClockOffset(TDuration::Hours(2));
-        runtime.Send(new IEventHandle(resolverId, nameservice, new TEvInterconnect::TEvNodesInfo(nodes)), 1);
+        runtime.Send(IEventHandle::Create(resolverId, nameservice, new TEvInterconnect::TEvNodesInfo(nodes)), 1);
 
         auto waitQuery = [&]() -> ui32 {
             auto query = runtime.WaitForEdgeActorEvent(wardenEdges);
@@ -5095,7 +5095,7 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
 
         constexpr ui32 retriedNode = 2;
         if (disconnectRetry) {
-            runtime.Send(new IEventHandle(resolverId, nameservice,
+            runtime.Send(IEventHandle::Create(resolverId, nameservice,
                 new TEvInterconnect::TEvNodeDisconnected(retriedNode)), 1);
             runtime.Sim([&] { return runtime.HasImmediateEvents(); });
         }

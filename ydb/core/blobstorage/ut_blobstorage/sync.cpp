@@ -43,7 +43,7 @@ Y_UNIT_TEST_SUITE(BlobStorageSync) {
         env.PutBlob(peerVDisk, blobId, TString(16, 'S'));
         const auto barrier = env.Runtime->AllocateEdgeActor(info->GetActorId(6).NodeId());
         env.Runtime->Schedule(TDuration::Seconds(10),
-            new IEventHandle(barrier, barrier, new TEvents::TEvWakeup()), nullptr, barrier.NodeId());
+            IEventHandle::Create(barrier, barrier, new TEvents::TEvWakeup()), nullptr, barrier.NodeId());
         env.Runtime->WaitForEdgeActorEvent<TEvents::TEvWakeup>(barrier);
 
         UNIT_ASSERT(HasBlobIngress(env, *info, 6, blobId));

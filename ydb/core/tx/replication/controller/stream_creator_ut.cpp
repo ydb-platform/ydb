@@ -994,7 +994,7 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
         setup.Reply<TEvYdbProxy::TEvAlterTopicResponse>(consumer->Cookie);
         // The source has not yet published the added consumer.
         const auto stale = setup.Runtime.GrabEdgeEvent<TEvYdbProxy::TEvDescribeTopicRequest>(setup.Proxy);
-        setup.Runtime.Send(new IEventHandle(setup.Creator, setup.Proxy, new TEvYdbProxy::TEvDescribeTopicResponse(
+        setup.Runtime.Send(IEventHandle::Create(setup.Creator, setup.Proxy, new TEvYdbProxy::TEvDescribeTopicResponse(
             NYdb::TStatus(NYdb::EStatus::SUCCESS, {}), Ydb::Topic::DescribeTopicResult()), 0, stale->Cookie));
         UNIT_ASSERT(setup.Runtime.GrabEdgeEvent<TEvPrivate::TEvCancelCreateStream>(setup.Parent));
         setup.Allow();

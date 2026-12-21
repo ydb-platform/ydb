@@ -582,11 +582,11 @@ bool IsUsingColumnMatch(const TSqlColumnRefMatch& match, const TUsingColumn& col
 }
 
 const TUsingColumn* FindUniqueUsingColumn(const TUsingColumns& columns, TStringBuf name, const TSqlColumnRefMatch& match) {
-    const auto lower = NormalizeColumnName(name, false);
+    const auto lower = NormalizeColumnName(name, /*caseSensitive=*/false);
     const TUsingColumn* result = nullptr;
     // Physical input identities distinguish native keys such as Key and key.
     for (const auto& [key, column] : columns) {
-        if (NormalizeColumnName(column.Name, false) == lower && IsUsingColumnMatch(match, column)) {
+        if (NormalizeColumnName(column.Name, /*caseSensitive=*/false) == lower && IsUsingColumnMatch(match, column)) {
             if (result && (column.ValueIdentity.empty() || column.ValueIdentity != result->ValueIdentity)) {
                 return nullptr;
             }
@@ -905,7 +905,7 @@ TMaybe<bool> ScanExprForMatchedGroup(
             hashVisited[testRowLambda.Head().Child(1)] = MakeArgumentHash(0, 1); // sublink value
             // The sublink test uses input columns, not the outer SELECT projection.
             ScanExprForMatchedGroup(testRowLambda.Head().ChildPtr(0), testRowLambda.Tail(),
-                exprs, replaces, hashVisited, nodeVisited, ctx, Nothing(), isYql, nullptr);
+                                    exprs, replaces, hashVisited, nodeVisited, ctx, Nothing(), isYql, /*projectionType=*/nullptr);
         }
 
         nodeVisited[&root] = false;
@@ -2403,9 +2403,9 @@ struct TJoinScope {
 };
 
 const TJoinScope::TColumn* FindJoinOutputColumn(const TJoinScope& scope, TStringBuf name) {
-    const auto lower = NormalizeColumnName(name, false);
+    const auto lower = NormalizeColumnName(name, /*caseSensitive=*/false);
     const auto it = FindIf(scope.Columns, [&](const auto& column) {
-        return NormalizeColumnName(column.Name, false) == lower;
+        return NormalizeColumnName(column.Name, /*caseSensitive=*/false) == lower;
     });
     return it == scope.Columns.end() ? nullptr : &*it;
 }
@@ -2495,7 +2495,7 @@ TExprNode::TPtr ReportUsingReferenceError(TStringBuf name, const TVector<ui32>& 
     TString message;
     if (isYql && !matches && side.size() == 1) {
         const auto& input = inputs[side.front()];
-        message = !name.StartsWith("_yql_") && input.Type->FindItemI(name, nullptr)
+        message = !name.StartsWith("_yql_") && input.Type->FindItemI(name, /*isVirtual=*/nullptr)
                       ? TStringBuilder() << "No such column: " << name
                       : TStringBuilder() << "Unknown column: " << name << " in correlation name: " << input.Alias;
     } else {
@@ -4198,7 +4198,7 @@ IGraphTransformer::TStatus SqlSetItemWrapper(const TExprNode::TPtr& input, TExpr
                                         outputItems[outputItemIndex[rightName]] = itemRef;
                                     } else {
                                         if (isUsing) {
-                                            auto lcase = NormalizeColumnName(itemRef->GetName(), false);
+                                            auto lcase = NormalizeColumnName(itemRef->GetName(), /*caseSensitive=*/false);
                                             if (auto it = repeatedColumnsInUsing.find(lcase); it != repeatedColumnsInUsing.end()) {
                                                 usingColumnsAnnotation[lcase] = itemRef->GetItemType();
                                                 outputItems.emplace_back(itemRef);
@@ -4242,7 +4242,7 @@ IGraphTransformer::TStatus SqlSetItemWrapper(const TExprNode::TPtr& input, TExpr
                                 }
                             }
                             if (auto renamed = AssignYqlSyntheticNames(data, std::move(starNames), ctx.Expr)) {
-                                auto settings = ReplaceSetting(options, {}, "result", std::move(renamed), ctx.Expr);
+                                auto settings = ReplaceSetting(options, {}, "result", renamed, ctx.Expr);
                                 output = ctx.Expr.ChangeChild(*input, 0, std::move(settings));
                                 return IGraphTransformer::TStatus::Repeat;
                             }
@@ -5029,13 +5029,13 @@ IGraphTransformer::TStatus SqlSetItemWrapper(const TExprNode::TPtr& input, TExpr
                             if (ansiJoins) {
                                 THashSet<TString> mergedNames;
                                 for (const auto& column : mergedColumns) {
-                                    mergedNames.insert(NormalizeColumnName(column.Name, false));
+                                    mergedNames.insert(NormalizeColumnName(column.Name, /*caseSensitive=*/false));
                                 }
                                 for (const auto* columns : {&leftScope.Columns, &rightScope.Columns}) {
                                     const auto& consumedInputs = columns == &leftScope.Columns ? consumedLeftInputs : consumedRightInputs;
                                     const auto& consumedUsing = columns == &leftScope.Columns ? consumedLeftUsing : consumedRightUsing;
                                     for (const auto& column : *columns) {
-                                        const auto key = NormalizeColumnName(column.Name, false);
+                                        const auto key = NormalizeColumnName(column.Name, /*caseSensitive=*/false);
                                         if (mergedNames.contains(key) &&
                                             (column.InputColumn.empty()
                                                 ? consumedUsing.contains(column.UsingKey)

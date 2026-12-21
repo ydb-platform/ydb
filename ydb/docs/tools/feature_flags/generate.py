@@ -116,7 +116,7 @@ def category(file: str) -> str:
         return 'viewer_snapshot'
     if file.endswith(('kqp.proto', 'kqp_physical.proto')):
         return 'query_plan'
-    if file.endswith('flat_scheme_op.proto'):
+    if file.endswith(('flat_scheme_op.proto', 'generated_column.proto')):
         return 'per_table_or_operation'
     return 'service_configuration'
 

@@ -369,6 +369,47 @@ Y_UNIT_TEST_SUITE(Donor) {
         UNIT_ASSERT_C(found, "acceptor slot must stay unchanged after rejected manual reassign");
     }
 
+    Y_UNIT_TEST(ReplicationFromMetadataOnlyDonor) {
+        TEnvironmentSetup env(true, TBlobStorageGroupType::ErasureMirror3of4);
+        env.EnableDonorMode();
+        env.CreateBoxAndPool(2, 1);
+        env.CommenceReplication();
+        env.Sim(TDuration::Seconds(30));
+
+        const ui32 groupId = env.GetGroups().front();
+        const auto info = env.GetGroupInfo(groupId);
+        const TString data = "metadata-only donor";
+        const TLogoBlobID id(1, 1, 1, 0, data.size(), 0);
+        env.PutBlob(groupId, id, data);
+        env.WaitForSync(info, id);
+
+        const auto checkMetadata = [&](const TVDiskID& vdiskId) {
+            env.WithQueueId(vdiskId, NKikimrBlobStorage::GetFastRead, [&](TActorId queue) {
+                using TVGet = TEvBlobStorage::TEvVGet;
+                auto result = env.SyncQueryFactory<TEvBlobStorage::TEvVGetResult>(queue, [&] {
+                    return TVGet::CreateExtremeIndexQuery(vdiskId, TInstant::Max(), NKikimrBlobStorage::FastRead,
+                        TVGet::EFlags::None, {}, {id});
+                });
+                UNIT_ASSERT_VALUES_EQUAL(result->Record.GetStatus(), NKikimrProto::OK);
+                UNIT_ASSERT_VALUES_EQUAL(result->Record.ResultSize(), 1);
+                const auto& item = result->Record.GetResult(0);
+                UNIT_ASSERT_VALUES_EQUAL(item.GetStatus(), NKikimrProto::OK);
+                UNIT_ASSERT_VALUES_EQUAL(item.PartsSize(), 1);
+                UNIT_ASSERT_VALUES_EQUAL(item.GetParts(0), 3);
+            });
+        };
+
+        // Mirror-3-of-4 assigns metadata starting at the end of the subgroup.
+        const auto donor = info->GetVDiskInSubgroup(info->Type.BlobSubgroupSize() - 1, id.Hash());
+        const auto actorId = info->GetActorId(donor);
+        checkMetadata(donor);
+        env.SettlePDisk(actorId);
+        CheckHasDonor(env, actorId, donor);
+
+        env.CommenceReplication();
+        checkMetadata(env.GetGroupInfo(groupId)->GetVDiskId(TVDiskIdShort(donor)));
+    }
+
     Y_UNIT_TEST(SkipBadDonor) {
         TEnvironmentSetup env{{
             .NodeCount = 8,

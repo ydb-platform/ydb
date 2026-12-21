@@ -5780,6 +5780,8 @@ void TSchemeShard::OnActivateExecutor(const TActorContext &ctx) {
     EnableExternalSourceSchemaInference = appData->FeatureFlags.GetEnableExternalSourceSchemaInference();
     EnableVectorIndexTtl = appData->FeatureFlags.GetEnableVectorIndexTtl();
 
+    SplitSettings.Register(appData->Icb);
+
     ConfigureCompactionQueues(appData->CompactionConfig, ctx);
     ConfigureStatsBatching(appData->SchemeShardConfig, ctx);
     ConfigureStatsOperations(appData->SchemeShardConfig, ctx);
@@ -5821,8 +5823,6 @@ void TSchemeShard::OnActivateExecutor(const TActorContext &ctx) {
     TxAllocatorClient = RegisterWithSameMailbox(CreateTxAllocatorClient(appData));
 
     SysPartitionStatsCollector = Register(NSysView::CreatePartitionStatsCollector().Release());
-
-    SplitSettings.Register(appData->Icb);
 
     BackupSettings.Register(appData->Icb);
 
@@ -8736,6 +8736,12 @@ void TSchemeShard::ApplyConsoleConfigs(const NKikimrConfig::TAppConfig& appConfi
         MaxBuildIndexShardsInFlight = schemeShardConfig.GetMaxBuildIndexShardsInFlight();
         MaxStoredIndexBuilds = schemeShardConfig.GetMaxStoredIndexBuilds();
         ConfigureCondErase(schemeShardConfig, ctx);
+    } else {
+        // The notification dropped the whole section: rebuild the split/merge
+        // entries with an empty config, so a removed override still releases
+        // the types back to the default. Other in-flight limits keep the
+        // pre-existing stickiness.
+        ConfigureStatsOperations(NKikimrConfig::TSchemeShardConfig(), ctx);
     }
 
     if (appConfig.HasTableProfilesConfig()) {
@@ -8806,21 +8812,39 @@ void TSchemeShard::ConfigureStatsBatching(const NKikimrConfig::TSchemeShardConfi
                  << ", StatsMaxExecuteTime# " << StatsMaxExecuteTime);
 }
 
+void ApplySplitMergeInFlightDefaults(
+    absl::flat_hash_map<TTxState::ETxType, ui32>& limits,
+    ui32 splitMergeDefault)
+{
+    for (TTxState::ETxType txType : {
+             TTxState::ETxType::TxSplitTablePartition,
+             TTxState::ETxType::TxMergeTablePartition,
+         })
+    {
+        if (!limits.contains(txType)) {
+            limits[txType] = splitMergeDefault;
+        }
+    }
+}
+
 void TSchemeShard::ConfigureStatsOperations(const NKikimrConfig::TSchemeShardConfig& config, const TActorContext& ctx) {
+    // The incoming config is the authoritative override set for the split/merge
+    // tx types: rebuild their entries on every reload, so an override removed
+    // on reload releases the type back to the default instead of sticking
+    // forever. Other tx types keep the pre-existing accumulate semantics.
+    InFlightLimits.erase(TTxState::ETxType::TxSplitTablePartition);
+    InFlightLimits.erase(TTxState::ETxType::TxMergeTablePartition);
+
     for (const auto& operationConfig: config.GetInFlightCounterConfig()) {
         ui32 limit = operationConfig.GetInFlightLimit();
         auto txState = ConvertToTxType(operationConfig.GetType());
         InFlightLimits[txState] = limit;
     }
 
-    if (InFlightLimits.empty()) {
-        NKikimrConfig::TSchemeShardConfig_TInFlightCounterConfig inFlightCounterConfig;
-        auto defaultInFlightLimit = inFlightCounterConfig.GetInFlightLimit();
-        InFlightLimits[TTxState::ETxType::TxSplitTablePartition] = defaultInFlightLimit;
-        InFlightLimits[TTxState::ETxType::TxMergeTablePartition] = defaultInFlightLimit;
-        LOG_NOTICE_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                    "OperationsProcessing config: using default configuration");
-    }
+    // The split/merge types the config omits fall back to the
+    // `SplitMergeInFlightLimit` ICB control - a partial config must not leave
+    // them with the unbounded generic proto default (10000).
+    ApplySplitMergeInFlightDefaults(InFlightLimits, SplitSettings.SplitMergeInFlightLimit);
 
     for (auto it = InFlightLimits.begin(); it != InFlightLimits.end(); ++it) {
         LOG_NOTICE_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,

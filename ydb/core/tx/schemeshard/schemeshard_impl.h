@@ -608,6 +608,7 @@ public:
         const NKikimrConfig::TSchemeShardConfig& config,
         const TActorContext &ctx);
 
+
     void ConfigureCompactionQueues(
         const NKikimrConfig::TCompactionConfig& config,
         const TActorContext &ctx);

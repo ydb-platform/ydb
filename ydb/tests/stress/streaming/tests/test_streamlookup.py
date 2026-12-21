@@ -5,7 +5,7 @@ from typing import Iterable
 
 import pytest
 
-from ydb.tests.stress.streaming.workload import Workload, streamlookup as slj
+from ydb.tests.stress.streaming.workload import streamlookup as slj
 
 
 def test_oracle_composite_and_null_keys():
@@ -293,10 +293,9 @@ def test_final_probe_accepts_one_any_match(monkeypatch: pytest.MonkeyPatch):
 
 
 def test_partial_setup_cleanup_continues_after_drop_failure():
-    workload = object.__new__(Workload)
-    workload.slj = None
-    workload.cleanup_prefix = False
-    workload.pool = workload.driver = SimpleNamespace(stop=lambda: None)
+    workload = make_workload([])
+    workload.writers = []
+    workload.reader = None
     workload.created = {"STREAMING QUERY": ["query"], "TOPIC": ["topic"], "TABLE": ["table"]}
     dropped = []
 
@@ -305,14 +304,10 @@ def test_partial_setup_cleanup_continues_after_drop_failure():
         if "QUERY" in sql:
             raise RuntimeError("drop failed")
 
-    workload.execute_drop = drop
-    with pytest.raises(RuntimeError, match="drop failed"), workload:
-        pass
-    assert dropped == [
-        "DROP STREAMING QUERY IF EXISTS `query`;",
-        "DROP TOPIC IF EXISTS `topic`;",
-        "DROP TABLE IF EXISTS `table`;",
-    ]
+    workload.pool = SimpleNamespace(execute_with_retries=drop)
+    with pytest.raises(RuntimeError, match="drop failed"):
+        workload.close()
+    assert dropped == ["DROP STREAMING QUERY `query`;", "DROP TOPIC `topic`;", "DROP TABLE `table`;"]
 
 
 @pytest.mark.parametrize("restart", [False, True])

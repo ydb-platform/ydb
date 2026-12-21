@@ -18,10 +18,8 @@ def _init_stress_utils():
     if _all_stress_utils is not None:
         return
 
-    is_bridge = any(
-        yaml_has_bridge_piles(yatest.common.get_param(param, None))
-        for param in ('cluster_path', 'yaml-config')
-    )
+    is_bridge = yaml_has_bridge_piles(yatest.common.get_param('cluster_path', None))
+    row_only_joins = is_bridge or yaml_has_bridge_piles(yatest.common.get_param('yaml-config', None))
     _all_stress_utils = {
         'Cdc': {
             'pre_nemesis_args': [
@@ -141,11 +139,10 @@ def _init_stress_utils():
             'args': [
                 "--endpoint", "{node_host}:2135",
                 "--partitions-count", "10",
-                "--path", "streaming_stress/run_{test_run_uuid}_{iteration_num}_{uuid}",
-                "--cleanup-prefix",
+                "--path", "streaming_stress/run_{global_run_id}",
                 "--streamlookup",
                 "--mon-endpoint", "http://{node_host}:8765",
-            ] + (['--row-only-joins'] if is_bridge else []),
+            ] + (['--row-only-joins'] if row_only_joins else []),
             'local_path': 'ydb/tests/stress/streaming/streaming'
         },
         'TopicSqs': {

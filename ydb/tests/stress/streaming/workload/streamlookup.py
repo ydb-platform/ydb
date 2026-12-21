@@ -128,6 +128,7 @@ class StreamLookupWorkload:
         self.batch_history: dict[int, tuple[Mapping[int, Event], tuple[Rows, ...], str | None]] = {}
         self.reader: TopicReader | None = None
         self.writers: list[TopicWriter] = []
+        self.created: dict[str, list[str]] = {"STREAMING QUERY": [], "TOPIC": [], "TABLE": []}
         self.offsets: dict[int, int] = {}
         self.sensor_peaks: dict[str, dict[str, Counter[str]]] = {
             s.name: {"Lookup": Counter(), "LookupSrc": Counter()} for s in SCENARIOS
@@ -142,15 +143,15 @@ class StreamLookupWorkload:
 
     def create_table(self, scenario: Scenario) -> None:
         store = " WITH (STORE=COLUMN)" if scenario.store == "column" else ""
-        self.workload.create_object(
-            "TABLE",
-            self.table_path(scenario),
-            f"""(
+        self.pool.execute_with_retries(f"""
+            CREATE TABLE `{self.table_path(scenario)}` (
                 tenant Uint32 NOT NULL, id Uint32 NOT NULL,
                 grp Uint32, payload Utf8, PRIMARY KEY (tenant, id)
             ){store};
-        """,
-        )
+        """)
+        path = self.table_path(scenario)
+        if path not in self.created["TABLE"]:
+            self.created["TABLE"].append(path)
         self.upsert_rows(scenario, self.rows)
 
     def table_scenarios(self) -> tuple[Scenario, ...]:
@@ -172,16 +173,14 @@ class StreamLookupWorkload:
             (self.input_topic, f"WITH (min_active_partitions = {self.workload.partitions_count})"),
             (self.output_topic, f"(CONSUMER {self.consumer})"),
         ):
-            self.workload.create_object("TOPIC", path, f"{options};")
+            self.pool.execute_with_retries(f"CREATE TOPIC `{path}` {options};")
+            self.created["TOPIC"].append(path)
         for scenario in self.table_scenarios():
             self.create_table(scenario)
         for scenario in SCENARIOS:
             condition = "i.key = r.grp" if scenario.multi_match else "i.tenant = r.tenant AND i.key = r.id"
-            path = f"{self.prefix}/slj_{scenario.name}"
-            self.workload.create_object(
-                "STREAMING QUERY",
-                path,
-                f"""AS DO BEGIN
+            self.pool.execute_with_retries(f"""
+                CREATE STREAMING QUERY `{self.prefix}/slj_{scenario.name}` AS DO BEGIN
                     $input = SELECT * FROM `{self.input_topic}` WITH (
                         FORMAT='json_each_row',
                         SCHEMA (seq Uint64 NOT NULL, batch Uint64 NOT NULL,
@@ -195,8 +194,8 @@ class StreamLookupWorkload:
                     INSERT INTO `{self.output_topic}`
                     SELECT Unwrap(Yson::SerializeJson(Yson::From(TableRow()))) FROM $joined;
                 END DO;
-            """,
-            )
+            """)
+            self.created["STREAMING QUERY"].append(f"{self.prefix}/slj_{scenario.name}")
         self.reader = self.driver.topic_client.reader(self.output_topic, self.consumer)
         for i in range(self.workload.partitions_count):
             self.writers.append(self.driver.topic_client.writer(self.input_topic, partition_id=i))
@@ -536,9 +535,16 @@ class StreamLookupWorkload:
         handles = [*self.writers, *([self.reader] if self.reader is not None else [])]
         for handle in handles:
             try:
-                handle.close(flush=False, timeout=self.workload.cleanup_timeout(2))
+                handle.close(flush=False, timeout=10)
             except Exception as error:
                 logger.exception("SLJ handle cleanup failed")
                 errors.append(error)
+        for kind, paths in self.created.items():
+            for path in reversed(paths):
+                try:
+                    self.pool.execute_with_retries(f"DROP {kind} `{path}`;")
+                except Exception as error:
+                    logger.exception("SLJ cleanup failed for %s %s", kind, path)
+                    errors.append(error)
         if errors:
             raise errors[0]

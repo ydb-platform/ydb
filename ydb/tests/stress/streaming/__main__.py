@@ -39,11 +39,6 @@ if __name__ == '__main__':
         action='store_true',
         help='Use row tables for both lookups when mixed-storage write transactions are disabled',
     )
-    parser.add_argument(
-        '--cleanup-prefix',
-        action='store_true',
-        help='The prefix belongs exclusively to this attempt. Remove it on exit.',
-    )
     args = parser.parse_args()
 
     with Workload(
@@ -56,6 +51,5 @@ if __name__ == '__main__':
         seed=args.seed,
         streamlookup=args.streamlookup,
         row_only_joins=args.row_only_joins,
-        cleanup_prefix=args.cleanup_prefix,
     ) as workload:
         workload.loop()

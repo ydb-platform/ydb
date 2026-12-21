@@ -26,12 +26,7 @@ class Workload:
         seed: int = 0,
         streamlookup: bool = False,
         row_only_joins: bool = False,
-        cleanup_prefix: bool = False,
     ):
-        self.created = {"STREAMING QUERY": [], "TABLE": [], "EXTERNAL DATA SOURCE": [], "TOPIC": []}
-        self.cleanup_prefix = cleanup_prefix
-        # Reserve time for pool and driver shutdown within the runner's 180s grace period.
-        self.cleanup_deadline = time.monotonic() + duration + 150
         self.database = database
         self.endpoint = endpoint
         self.driver = ydb.Driver(ydb.DriverConfig(endpoint, database))
@@ -49,80 +44,60 @@ class Workload:
         self.slj = StreamLookupWorkload(self, monitoring_endpoints, seed) if streamlookup else None
         logger.info("Workload::init")
 
-    def create_object(self, kind, path, definition):
-        # Only drop confirmed topics. In shared directories this applies to every object.
-        paths = self.created[kind]
-        register_before_create = self.cleanup_prefix and kind != "TOPIC"
-        if register_before_create and path not in paths:
-            paths.append(path)
-        self.pool.execute_with_retries(f"CREATE {kind} `{path}` {definition}")
-        if not register_before_create and path not in paths:
-            paths.append(path)
-
     def create_topics(self):
         logger.info("Workload::create_topics")
-        self.create_object(
-            "TOPIC",
-            self.input_topic,
-            f"WITH (min_active_partitions = {self.partitions_count}, retention_period = Interval('PT1H'));",
-        )
-        self.create_object(
-            "TOPIC", self.output_topic, f"(CONSUMER {self.consumer_name}) WITH (retention_period = Interval('PT12H'));"
-        )
+        self.pool.execute_with_retries(f"""
+                CREATE TOPIC `{self.input_topic}` WITH (min_active_partitions = {self.partitions_count}, retention_period = Interval('PT1H'));
+                CREATE TOPIC `{self.output_topic}` (CONSUMER {self.consumer_name}) WITH (retention_period = Interval('PT12H'));
+            """)
+
+    def drop_topics(self):
+        logger.info("Workload::drop_topics")
+
+        self.pool.execute_with_retries(f"""
+                DROP TOPIC  `{self.input_topic}`;
+                DROP TOPIC  `{self.output_topic}`;
+            """)
 
     def create_external_data_source(self):
         logger.info("Workload::create_external_data_source")
-        self.create_object(
-            "EXTERNAL DATA SOURCE",
-            f"{self.prefix}/source_name",
-            f"""WITH (
+        self.pool.execute_with_retries(f"""
+                CREATE EXTERNAL DATA SOURCE `{self.prefix}/source_name` WITH (
                     SOURCE_TYPE="Ydb",
                     LOCATION="{self.endpoint}",
                     DATABASE_NAME="{self.database}",
                     AUTH_METHOD="NONE");
-            """,
-        )
+            """)
 
     def create_table(self):
         logger.info("Workload::create_table")
-        self.create_object(
-            "TABLE",
-            f"{self.prefix}/table_name",
-            """(
+        self.pool.execute_with_retries(f"""
+                CREATE TABLE `{self.prefix}/table_name` (
                     key Utf8,
                     value Utf8,
                     PRIMARY KEY (key)
                 );
-            """,
-        )
+            """)
         self.pool.execute_with_retries(f"""
                 UPSERT INTO `{self.prefix}/table_name` (key, value) VALUES ('key1', 'value1');
             """)
 
     def create_join_tables(self):
         logger.info("Workload::create_join_tables")
-        self.create_object(
-            "TABLE",
-            f"{self.prefix}/join_row_table",
-            """(
+        self.pool.execute_with_retries(f"""
+                CREATE TABLE `{self.prefix}/join_row_table` (
                     level Utf8,
                     descr Utf8,
                     PRIMARY KEY (level)
                 );
-            """,
-        )
-        self.create_object(
-            "TABLE",
-            self.lookup_table,
-            f"""(
+                CREATE TABLE `{self.lookup_table}` (
                     level Utf8 NOT NULL,
                     descr Utf8,
                     PRIMARY KEY (level)
                 ) WITH (
                     STORE = {self.lookup_store}
                 );
-            """,
-        )
+            """)
         self.pool.execute_with_retries(f"""
                 UPSERT INTO `{self.prefix}/join_row_table` (level, descr) VALUES ('error', 'row-descr');
             """)
@@ -133,27 +108,20 @@ class Workload:
     def create_output_tables(self):
         logger.info("Workload::create_output_tables")
         for suffix in ('ext', 'loc'):
-            self.create_object(
-                "TABLE",
-                f"{self.prefix}/output_table_{suffix}",
-                """(
+            self.pool.execute_with_retries(f"""
+                    CREATE TABLE `{self.prefix}/output_table_{suffix}` (
                         ts Utf8 NOT NULL,
                         error_count Uint64,
                         PRIMARY KEY (ts)
                     );
-                """,
-            )
+                """)
 
     def create_streaming_query(self, external):
         logger.info("Workload::create_streaming_query")
         source = f"`{self.prefix}/source_name`." if external else ""
-        suffix = 'ext' if external else 'loc'
-        output_table = f"{self.prefix}/output_table_{suffix}"
-        query_name = f"{self.prefix}/query_name_{suffix}"
-        self.create_object(
-            "STREAMING QUERY",
-            query_name,
-            f"""AS DO BEGIN
+        output_table = f"{self.prefix}/output_table_{'ext' if external else 'loc'}"
+        self.pool.execute_with_retries(f"""
+                CREATE STREAMING QUERY `{self.prefix}/query_name_{'ext' if external else 'loc'}` AS DO BEGIN
                 $precompute_data = SELECT value FROM `{self.prefix}/table_name` LIMIT 1;
 
                 $input = (
@@ -189,10 +157,9 @@ class Workload:
                 SELECT * FROM $json;
 
                 UPSERT INTO `{output_table}`
-                SELECT Unwrap(CAST(ts || "{suffix}" AS Utf8)) AS ts, error_count FROM $number_errors;
+                SELECT Unwrap(CAST(ts || "{'ext' if external else 'loc'}" AS Utf8)) AS ts, error_count FROM $number_errors;
                 END DO;
-            """,
-        )
+            """)
 
     def check_status(self):
         result_sets = self.pool.execute_with_retries(
@@ -314,53 +281,20 @@ class Workload:
             self.slj.check_sensors()
         self.read_from_output_topic()
         self.check_output_tables()
-
-    def cleanup_timeout(self, limit):
-        remaining = self.cleanup_deadline - time.monotonic()
-        if remaining <= 0:
-            raise TimeoutError("Streaming cleanup deadline exceeded")
-        return min(limit, remaining)
-
-    def execute_drop(self, statement):
-        # A slow drop must leave time for the rest, even with extended stress retries enabled.
-        timeout = self.cleanup_timeout(6) / 2
-        self.pool.execute_with_retries(
-            statement,
-            retry_settings=ydb.RetrySettings(max_retries=1, max_session_acquire_timeout=min(1, timeout)),
-            settings=ydb.BaseRequestSettings().with_timeout(timeout),
-        )
+        self.drop_topics()
 
     def __enter__(self):
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb):
         try:
-            first_error = None
-            # Stop all queries (including SLJ) before spending time on handles or data.
-            for kind, paths in self.created.items():
-                for path in reversed(paths):
-                    statement = f"DROP {kind} IF EXISTS `{path}`;"
-                    try:
-                        self.execute_drop(statement)
-                    except Exception as error:
-                        logger.exception("Cleanup failed for %s", statement)
-                        first_error = first_error or error
-                if kind == "STREAMING QUERY" and self.slj is not None:
-                    try:
-                        self.slj.close()
-                    except Exception as error:
-                        first_error = first_error or error
-            if self.cleanup_prefix:
+            if self.slj is not None:
                 try:
-                    self.driver.scheme_client.remove_directory(
-                        f"{self.database.rstrip('/')}/{self.prefix}",
-                        settings=ydb.BaseRequestSettings().with_timeout(self.cleanup_timeout(5)),
-                    )
-                except Exception as error:
-                    logger.exception("Failed to remove attempt directory %s", self.prefix)
-                    first_error = first_error or error
-            if exc_type is None and first_error is not None:
-                raise first_error
+                    self.slj.close()
+                except Exception:
+                    if exc_type is None:
+                        raise
+                    logger.exception("SLJ cleanup failed while handling workload failure")
         finally:
             try:
                 self.pool.stop()

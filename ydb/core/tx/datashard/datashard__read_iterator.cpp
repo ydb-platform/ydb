@@ -2430,7 +2430,7 @@ public:
                     if (!isMvccReadable) {
                         SetStatusError(
                             Result->Record,
-                            Ydb::StatusIds::PRECONDITION_FAILED,
+                            Ydb::StatusIds::BAD_REQUEST,
                             TStringBuilder() << "Table id " << tableId << " lost snapshot at "
                                 << state.ReadVersion << " shard " << Self->TabletID()
                                 << " with lowWatermark " << Self->GetSnapshotManager().GetLowWatermark()
@@ -3230,7 +3230,7 @@ private:
                 if (!isMvccReadable) {
                     SetStatusError(
                         Result->Record,
-                        Ydb::StatusIds::PRECONDITION_FAILED,
+                        Ydb::StatusIds::BAD_REQUEST,
                         TStringBuilder() << "Table id " << tableId << " lost snapshot at "
                             << state.ReadVersion << " shard " << Self->TabletID()
                             << " with lowWatermark " << Self->GetSnapshotManager().GetLowWatermark()
@@ -3733,8 +3733,13 @@ public:
                         if (Self->IsFollower()) {
                             auto [followerEdge, followerRepeatable] = Self->GetSnapshotManager().GetFollowerReadEdge();
                             auto maxRepeatable = !followerEdge || followerRepeatable ? followerEdge : followerEdge.Prev();
-                            if (state.ReadVersion > maxRepeatable) {
-                                snapshotUnavailable = true;
+                            // A lagging follower can still catch up to a readable snapshot.
+                            if (!snapshotUnavailable && state.ReadVersion > maxRepeatable) {
+                                ReplyError(Ydb::StatusIds::UNAVAILABLE,
+                                    TStringBuilder() << "Follower of shard " << Self->TabletID()
+                                        << " cannot yet read snapshot at " << state.ReadVersion,
+                                    ctx.SelfID.NodeId(), state);
+                                return true;
                             }
                         } else {
                             TRowVersion unreadableEdge = Self->Pipeline.GetUnreadableEdge();
@@ -3748,7 +3753,7 @@ public:
 
                         if (snapshotUnavailable) {
                             ReplyError(
-                                Ydb::StatusIds::PRECONDITION_FAILED,
+                                Ydb::StatusIds::BAD_REQUEST,
                                 TStringBuilder() << "Table id " << tableId << " has no snapshot at "
                                     << state.ReadVersion << " shard " << Self->TabletID()
                                     << " with lowWatermark " << Self->GetSnapshotManager().GetLowWatermark()
@@ -4082,7 +4087,7 @@ public:
                 if (!isMvccReadable) {
                     SetStatusError(
                         Result->Record,
-                        Ydb::StatusIds::PRECONDITION_FAILED,
+                        Ydb::StatusIds::BAD_REQUEST,
                         TStringBuilder() << "Table id " << tableId << " lost snapshot at "
                             << state.ReadVersion << " shard " << Self->TabletID()
                             << " with lowWatermark " << Self->GetSnapshotManager().GetLowWatermark()

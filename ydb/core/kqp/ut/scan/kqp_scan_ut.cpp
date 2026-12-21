@@ -3459,6 +3459,43 @@ Y_UNIT_TEST_SUITE(KqpScan) {
         UNIT_ASSERT_VALUES_EQUAL(nonThrottleResponded, 1);
     }
 
+    Y_UNIT_TEST(BufferLookupPreservesBadRequest) {
+        TKikimrSettings settings;
+        settings.SetWithSampleTables(false).SetUseRealThreads(false);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableIndexStreamWrite(true);
+        TKikimrRunner kikimr(settings);
+        auto db = kikimr.GetQueryClient();
+        AssertSuccessResult(kikimr.RunCall([&] {
+            return db.ExecuteQuery(R"(
+                CREATE TABLE T (
+                    Key Uint32 NOT NULL,
+                    Value Uint32 NOT NULL,
+                    PRIMARY KEY (Key),
+                    INDEX UniqIdx GLOBAL UNIQUE SYNC ON (Value)
+                );
+            )", NQuery::TTxControl::NoTx()).ExtractValueSync();
+        }));
+
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        bool injected = false;
+        auto observer = runtime.AddObserver<TEvDataShard::TEvReadResult>([&](auto& ev) {
+            auto& record = ev->Get()->Record;
+            if (!injected && record.GetStatus().GetCode() == Ydb::StatusIds::SUCCESS &&
+                runtime.FindActorName(ev->GetRecipientRewrite()) == "KQP_BUFFER_LOOKUP_ACTOR") {
+                NDataShard::SetStatusError(record, Ydb::StatusIds::BAD_REQUEST, "Buffer lookup lost snapshot");
+                injected = true;
+            }
+        });
+        const auto result = kikimr.RunCall([&] {
+            return db.ExecuteQuery("UPSERT INTO T (Key, Value) VALUES (1u, 1u);",
+                NQuery::TTxControl::BeginTx().CommitTx(), NoRetryExecuteQuerySettings()).ExtractValueSync();
+        });
+        UNIT_ASSERT(injected);
+        UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::BAD_REQUEST, result.GetIssues().ToString());
+        UNIT_ASSERT_C(HasIssue(result.GetIssues(), NYql::TIssuesIds::KIKIMR_BAD_REQUEST), result.GetIssues().ToString());
+        UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "Buffer lookup lost snapshot");
+    }
+
     Y_UNIT_TEST(DecimalColumnCsvBulkUpsertScan) {
         TKikimrSettings settings;
         settings.AppConfig.MutableTableServiceConfig()->SetEnableKqpScanQuerySourceRead(true);

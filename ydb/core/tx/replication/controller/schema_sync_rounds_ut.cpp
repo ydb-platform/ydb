@@ -1454,6 +1454,16 @@ Y_UNIT_TEST_SUITE(SchemaSyncRounds) {
         env.Exec(env.Source, TStringBuilder() << "ALTER TABLE `/Root/src/t1` ADD CHANGEFEED `" << stream
             << "` WITH (MODE = 'UPDATES', FORMAT = 'JSON');");
         env.WaitFor([&] { return StoredDatabaseIdentity(env) != ""; }, "identity adopted");
+
+        // The queued create replays on the existing changefeed and replication goes on.
+        env.ExecData(env.Source, OwnRow);
+        env.WaitFor([&] {
+            env.PokeCreateStreamQueue();
+            return env.Read(env.Destination, "/Root/dst/t1") == OwnRowYson;
+        }, "row replicated through the existing changefeed");
+        const auto desc = env.Describe();
+        UNIT_ASSERT_C(!desc.GetState().HasError(), desc.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL(env.Source.GetDescription("/Root/src/t1").GetPathDescription().GetTable().CdcStreamsSize(), 1);
     }
 
     // A pending create is no evidence: a foreign table with the same path and TxId gets no identity and no stream.

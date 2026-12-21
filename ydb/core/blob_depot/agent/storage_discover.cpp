@@ -119,6 +119,7 @@ namespace NKikimr::NBlobDepot {
                 }
 
                 if (status == NKikimrProto::OK) {
+                    Id = TLogoBlobID();
                     for (const auto& item : msg.Record.GetResolvedKeys()) {
                         Id = TLogoBlobID::FromBinary(item.GetKey());
                         if (item.HasErrorReason()) {

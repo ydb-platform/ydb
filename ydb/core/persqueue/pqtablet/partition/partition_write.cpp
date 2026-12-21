@@ -426,11 +426,7 @@ void TPartition::AnswerCurrentWrites(const TActorContext& ctx) {
                     if (*scVersion > *scCommittedForDecision) {
                         // Persist LastSchemaChange without bumping SeqNo until the write is actually ACKed.
                         SourceIdStorage.RegisterSourceId(s, it->second.Updated(
-<<<<<<< HEAD
                             TSchemaChangeInfo{*scVersion, writeResponse.Msg.Data}));
-=======
-                            TSchemaChangeInfo{*scVersion, writeResponse.Msg.Data}, storedSeqNo));
->>>>>>> f4afded291a (LOGBROKER-10406 Add new batching api (#61504))
                     } else {
                         SourceIdStorage.RegisterSourceId(s, it->second.Updated(
                             storedSeqNo, storedOffset, CurrentTimestamp,

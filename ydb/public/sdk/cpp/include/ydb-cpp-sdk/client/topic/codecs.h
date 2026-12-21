@@ -31,8 +31,6 @@ enum class ECodec : uint32_t {
     CUSTOM = 10000,
 };
 
-<<<<<<< HEAD
-=======
 inline constexpr uint32_t MinBatchCodecId = 20000;
 inline constexpr uint32_t MaxBatchCodecId = 29999;
 
@@ -42,7 +40,6 @@ inline constexpr bool IsBatchCodec(ECodec codec) {
 }
 
 //! Returns the legacy one-byte ID for RAW, GZIP, LZOP, or ZSTD.
->>>>>>> f4afded291a (LOGBROKER-10406 Add new batching api (#61504))
 inline const std::string& GetCodecId(const ECodec codec) {
     static std::unordered_map<ECodec, std::string> idByCodec{
         {ECodec::RAW, std::string(1, '\0')},
@@ -175,7 +172,7 @@ private:
 
 private:
     std::unordered_map<uint32_t, std::unique_ptr<ICodec>> Codecs;
-    TAdaptiveLock Lock;
+    mutable TAdaptiveLock Lock;
 };
 
 inline std::string TakeFirstDecompressedMessage(TDecompressionResult&& result) {

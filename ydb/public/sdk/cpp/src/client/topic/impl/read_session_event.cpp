@@ -269,20 +269,6 @@ TDataReceivedEvent::TDataReceivedEvent(std::vector<TMessage> messages, std::vect
     }
 }
 
-<<<<<<< HEAD
-=======
-uint64_t TDataReceivedEvent::GetLogicalMessagesCount() const {
-    if (CompressedMessages.empty()) {
-        return Messages.size();
-    }
-    uint64_t count = 0;
-    for (const auto& message : CompressedMessages) {
-        count += message.GetLogicalMessageCount();
-    }
-    return count;
-}
-
->>>>>>> f4afded291a (LOGBROKER-10406 Add new batching api (#61504))
 void TDataReceivedEvent::Commit() {
     if (ReadInTransaction) {
         ythrow yexception() << "Offsets cannot be commited explicitly when reading in a transaction";

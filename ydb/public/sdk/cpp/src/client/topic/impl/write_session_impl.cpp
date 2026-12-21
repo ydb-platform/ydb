@@ -1584,22 +1584,6 @@ void TWriteSessionImpl::CompressImpl(TBlock&& block_) {
                    blockPtr]() mutable {
         Y_ABORT_UNLESS(!blockPtr->Compressed);
 
-<<<<<<< HEAD
-        const ICodec* codecImpl = TCodecMap::GetTheCodecMap().GetOrThrow(static_cast<ui32>(codec));
-        TWriteBlockCompression compression{
-            .Codec = codec,
-            .Payloads = blockPtr->OriginalDataRefs,
-            .CreatedAt = blockPtr->CreatedAt,
-            .MessageKeys = blockPtr->MessageKeys,
-            .Data = blockPtr->Data,
-            .CodecID = blockPtr->CodecID,
-            .Compressed = blockPtr->Compressed,
-            .BaseSequence = baseSequence,
-            .BatchInnerCodec = batchInnerCodec,
-            .CompressionLevel = level,
-        };
-        codecImpl->CompressWriteBlock(compression);
-=======
         if (codec != ECodec::RAW) {
             const ICodec* codecImpl = TCodecMap::GetTheCodecMap().GetOrThrow(static_cast<ui32>(codec));
             TWriteBlockCompression compression{
@@ -1616,16 +1600,9 @@ void TWriteSessionImpl::CompressImpl(TBlock&& block_) {
                 .MessageMetadata = blockPtr->MessageMetadata,
                 .MessageSeqNos = blockPtr->MessageSeqNos,
             };
-            if (timing) {
-                timing->OnStarted();
-            }
             codecImpl->CompressWriteBlock(compression);
-            if (timing) {
-                timing->OnFinished();
-            }
         }
         blockPtr->MessageMetadata.clear();
->>>>>>> f4afded291a (LOGBROKER-10406 Add new batching api (#61504))
         if (auto self = cbContext->LockShared()) {
             self->OnCompressed(std::move(*blockPtr), isSyncCompression);
         }

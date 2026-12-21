@@ -913,6 +913,52 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerService) {
         UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 0u);
     }
 
+    Y_UNIT_TEST(SpillingPercentUpdatesMandatoryMemoryReserveAtRuntime) {
+        TTestBasicRuntime runtime;
+        runtime.Initialize(TAppPrepare().Unwrap());
+
+        NKikimrConfig::TAppConfig appConfig;
+        appConfig.MutableFeatureFlags()->SetEnableResourcePoolsScheduler(true);
+        appConfig.MutableFeatureFlags()->SetEnableComputeSchedulerMemory(true);
+        appConfig.MutableTableServiceConfig()->MutableResourceManager()->SetQueryMemoryLimit(1000_MB);
+        appConfig.MutableTableServiceConfig()->MutableResourceManager()->SetSpillingPercent(75.0);
+        auto* delaySettings = appConfig.MutableTableServiceConfig()->MutableComputeSchedulerSettings();
+        delaySettings->SetMaxTaskDelayUs(3'000'000);
+        delaySettings->SetMinTaskDelayUs(10);
+        delaySettings->SetAttemptTaskBonusUs(5);
+        delaySettings->SetMaxTaskRandomDelayUs(100);
+
+        auto scheduler = CreateKqpComputeScheduler(MakeIntrusive<NMonitoring::TDynamicCounters>(), appConfig);
+        UNIT_ASSERT_DOUBLES_EQUAL(scheduler->GetStaticTree()->MandatoryMemoryReservePercent, 25.0, 1e-9);
+        runtime.GetAppData().KqpComputeScheduler = scheduler;
+
+        runtime.RegisterService(NMemory::MakeMemoryControllerId(), runtime.AllocateEdgeActor());
+        runtime.RegisterService(MakeKqpRmServiceID(runtime.GetNodeId()), runtime.AllocateEdgeActor());
+
+        const TActorId service = runtime.Register(CreateKqpComputeSchedulerService(TDuration::MilliSeconds(100)));
+        const TActorId sender = runtime.AllocateEdgeActor();
+        UNIT_ASSERT_DOUBLES_EQUAL(scheduler->GetStaticTree()->MandatoryMemoryReservePercent, 25.0, 1e-9);
+
+        // Update SpillingPercent at runtime without sending FeatureFlags.
+        {
+            auto request = MakeHolder<NConsole::TEvConsole::TEvConfigNotificationRequest>();
+            request->Record.MutableConfig()->MutableTableServiceConfig()->MutableResourceManager()->SetSpillingPercent(85.0);
+            runtime.Send(new IEventHandle(service, sender, request.Release()), 0, true);
+            runtime.GrabEdgeEvent<NConsole::TEvConsole::TEvConfigNotificationResponse>(sender);
+            UNIT_ASSERT(scheduler->IsEnabled());
+            UNIT_ASSERT_DOUBLES_EQUAL(scheduler->GetStaticTree()->MandatoryMemoryReservePercent, 15.0, 1e-9);
+        }
+
+        // Empty TableServiceConfig falls back to the proto default SpillingPercent = 80 (reserve = 20%).
+        {
+            auto request = MakeHolder<NConsole::TEvConsole::TEvConfigNotificationRequest>();
+            request->Record.MutableConfig()->MutableTableServiceConfig();
+            runtime.Send(new IEventHandle(service, sender, request.Release()), 0, true);
+            runtime.GrabEdgeEvent<NConsole::TEvConsole::TEvConfigNotificationResponse>(sender);
+            UNIT_ASSERT_DOUBLES_EQUAL(scheduler->GetStaticTree()->MandatoryMemoryReservePercent, 20.0, 1e-9);
+        }
+    }
+
 }
 
 } // namespace NKikimr::NKqp

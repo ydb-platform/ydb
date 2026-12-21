@@ -381,8 +381,13 @@ NScheduler::TComputeSchedulerPtr CreateKqpComputeScheduler(const NMonitoring::TD
     // The initial memory limit - until the one from the memory controller comes.
     if (options.MemoryEnabled) {
         const auto& resourceManagerConfig = appConfig.GetTableServiceConfig().GetResourceManager();
-        scheduler->UpdateConfiguration(std::make_unique<NScheduler::NHdrf::NStatic::TRoot>(
-            NScheduler::NHdrf::Infinity(), resourceManagerConfig.GetQueryMemoryLimit()));
+        auto root = std::make_unique<NScheduler::NHdrf::NStatic::TRoot>(
+            NScheduler::NHdrf::Infinity(), resourceManagerConfig.GetQueryMemoryLimit());
+        const double spillingPercent = std::isfinite(resourceManagerConfig.GetSpillingPercent())
+            ? std::clamp(resourceManagerConfig.GetSpillingPercent(), 0.0, 100.0)
+            : 100.0;
+        root->MandatoryMemoryReservePercent = 100.0 - spillingPercent;
+        scheduler->UpdateConfiguration(std::move(root));
     }
 
     return scheduler;

@@ -303,7 +303,8 @@ public:
         bool& setErrorAndPostpone, bool& setRaceToError);
     bool ProcessEvent(TAutoPtr<IEventHandle>& ev, bool suppressCommonErrors = false);
 
-    void SendToQueue(std::unique_ptr<IEventBase> event, ui64 cookie, bool timeStatsEnabled = false);
+    void SendToQueue(std::unique_ptr<IEventBase> event, ui64 cookie, bool timeStatsEnabled = false,
+        const TReplicationQueues* replicationQueues = nullptr);
 
     void ProcessReplyFromQueue(IEventBase *ev);
 

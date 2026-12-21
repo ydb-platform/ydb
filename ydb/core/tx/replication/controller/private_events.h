@@ -415,6 +415,7 @@ struct TEvPrivate {
             TString Issue; // a known topic that can no longer be followed, or why a new object waits
             bool Undescribed = false; // Issue and PartitionCount were not checked this round
             bool StreamVerified = false; // the expected stream was found on the listed creation
+            TString MissingStream; // "<path> lacks changefeed|consumer <name>": the expected stream is not there
         };
 
         struct TGoneCheck {
@@ -443,7 +444,6 @@ struct TEvPrivate {
         TString SourceDatabaseIdentity; // empty: unknown
         TString DisputedCreation; // a followed topic whose listing and describe disagree on its creation
         TString UndescribedFollowed; // a followed object no describe matched to its listed creation
-        TString MissingStream; // "<path> lacks changefeed|consumer <name>": a followed object without its stream
         TMap<TString, TString> SourceRootIdentities; // by source root, known ones only
 
         explicit TEvSchemaRoundResult(ui64 rid, ui64 roundId);

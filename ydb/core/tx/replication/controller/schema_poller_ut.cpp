@@ -15,6 +15,7 @@
 
 #include <util/generic/algorithm.h>
 #include <util/generic/deque.h>
+#include <util/string/join.h>
 
 namespace NKikimr::NReplication::NController {
 
@@ -332,6 +333,16 @@ const TResult::TSeenObject& FindTable(const TResult& result, const TString& path
     const auto it = FindIf(result.Objects, [&](const auto& t) { return t.SrcPath == path; });
     UNIT_ASSERT_C(it != result.Objects.end(), "table not seen: " << path);
     return *it;
+}
+
+TString MissingStreams(const TResult& result) {
+    TVector<TString> missing;
+    for (const auto& seen : result.Objects) {
+        if (seen.MissingStream) {
+            missing.push_back(seen.MissingStream);
+        }
+    }
+    return JoinSeq("; ", missing);
 }
 
 const TResult::TSeenObject* FindSeen(const TResult& result, const TString& path) {
@@ -2225,26 +2236,26 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
         auto result = f.Run(f.TopicRequest({{"/Root/app/t", "20"}, {"/Root/app/topic", "30", EKind::Topic}}));
         UNIT_ASSERT_C(result->Success, result->Error);
         UNIT_ASSERT_VALUES_EQUAL(f.Calls("table:/Root/app/t"), 0);
-        UNIT_ASSERT_VALUES_EQUAL(result->MissingStream, "");
+        UNIT_ASSERT_VALUES_EQUAL(MissingStreams(*result), "");
 
         const TVector<TSchemaRoundRequest::TKnown> adopting = {
             {"/Root/app/t", "20", EKind::Table, "feed"}, {"/Root/app/topic", "30", EKind::Topic, "consumer"}};
         result = f.Run(f.TopicRequest(adopting));
         UNIT_ASSERT_C(result->Success, result->Error);
         UNIT_ASSERT_VALUES_EQUAL(f.Calls("table:/Root/app/t"), 1);
-        UNIT_ASSERT_VALUES_EQUAL(result->MissingStream, "/Root/app/t lacks changefeed feed");
+        UNIT_ASSERT_VALUES_EQUAL(MissingStreams(*result), "/Root/app/t lacks changefeed feed; /Root/app/topic lacks consumer consumer");
         UNIT_ASSERT(FindTable(*result, "/Root/app/t").Targets.empty());
         UNIT_ASSERT_VALUES_EQUAL(result->UndescribedFollowed, "");
 
         f.State->Tables["/Root/app/t"].add_changefeeds()->set_name("feed");
         result = f.Run(f.TopicRequest(adopting));
         UNIT_ASSERT_C(result->Success, result->Error);
-        UNIT_ASSERT_VALUES_EQUAL(result->MissingStream, "/Root/app/topic lacks consumer consumer");
+        UNIT_ASSERT_VALUES_EQUAL(MissingStreams(*result), "/Root/app/topic lacks consumer consumer");
 
         f.State->Topics["/Root/app/topic"].add_consumers()->set_name("consumer");
         result = f.Run(f.TopicRequest(adopting));
         UNIT_ASSERT_C(result->Success, result->Error);
-        UNIT_ASSERT_VALUES_EQUAL(result->MissingStream, "");
+        UNIT_ASSERT_VALUES_EQUAL(MissingStreams(*result), "");
         UNIT_ASSERT_VALUES_EQUAL(result->UndescribedFollowed, "");
         UNIT_ASSERT(FindTable(*result, "/Root/app/t").Targets.empty());
         UNIT_ASSERT_VALUES_EQUAL(FindTable(*result, "/Root/app/topic").Targets.size(), 1);
@@ -2254,7 +2265,7 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
         result = f.Run(f.TopicRequest(adopting));
         UNIT_ASSERT_C(result->Success, result->Error);
         UNIT_ASSERT_VALUES_EQUAL(result->UndescribedFollowed, "/Root/app/t");
-        UNIT_ASSERT_VALUES_EQUAL(result->MissingStream, "");
+        UNIT_ASSERT_VALUES_EQUAL(MissingStreams(*result), "");
         UNIT_ASSERT(FindTable(*result, "/Root/app/t").SrcPath);
     }
 
@@ -2278,7 +2289,7 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
         result = f.Run(f.TopicRequest({{"/Root/app/t", "20", EKind::Table, "feed"}, {"/Root/app/topic", "30", EKind::Topic}}));
         UNIT_ASSERT_C(result->Success, result->Error);
         UNIT_ASSERT_VALUES_EQUAL(result->UndescribedFollowed, "/Root/app/t");
-        UNIT_ASSERT_VALUES_EQUAL(result->MissingStream, "");
+        UNIT_ASSERT_VALUES_EQUAL(MissingStreams(*result), "");
         UNIT_ASSERT(!result->Error);
     }
 
@@ -2298,7 +2309,7 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
         UNIT_ASSERT(f.Calls("table:/Root/app/t") > 1);
         UNIT_ASSERT_VALUES_EQUAL(result->DisputedCreation, "/Root/app/t");
         UNIT_ASSERT_VALUES_EQUAL(result->UndescribedFollowed, "/Root/app/t");
-        UNIT_ASSERT_VALUES_EQUAL(result->MissingStream, "");
+        UNIT_ASSERT_VALUES_EQUAL(MissingStreams(*result), "");
         UNIT_ASSERT_VALUES_EQUAL(result->Objects.size(), 1);
         UNIT_ASSERT(FindTable(*result, "/Root/app/t").Targets.empty());
 
@@ -2307,7 +2318,7 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
         UNIT_ASSERT_C(result->Success, result->Error);
         UNIT_ASSERT_VALUES_EQUAL(result->DisputedCreation, "");
         UNIT_ASSERT_VALUES_EQUAL(result->UndescribedFollowed, "");
-        UNIT_ASSERT_VALUES_EQUAL(result->MissingStream, "");
+        UNIT_ASSERT_VALUES_EQUAL(MissingStreams(*result), "");
     }
 
     Y_UNIT_TEST(MergeOfKnownTopicIsReportedEvenWithSplitReplay) {

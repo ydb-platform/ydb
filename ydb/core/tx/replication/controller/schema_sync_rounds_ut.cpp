@@ -1103,6 +1103,53 @@ Y_UNIT_TEST_SUITE(SchemaSyncRounds) {
         }, "later row replicated");
     }
 
+    // A re-created table lost its changefeed: another object's stream verifies the source, so its target is replaced.
+    Y_UNIT_TEST(UpgradedCatalogReplacesAnUnverifiedObject) {
+        TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {CreateT1, CreateDir});
+        env.ExecData(env.Source, OwnRow);
+        env.WaitFor([&] { return env.Read(env.Destination, "/Root/dst/t1") == OwnRowYson; }, "own row replicated");
+        env.WaitRound();
+        const auto before = env.Describe();
+        UNIT_ASSERT_VALUES_EQUAL(before.TargetsSize(), 2);
+        const auto identity = StoredDatabaseIdentity(env);
+        UNIT_ASSERT(identity);
+        THashMap<TString, ui64> ids;
+        for (const auto& target : before.GetTargets()) {
+            ids[target.GetDstPath()] = target.GetId();
+        }
+
+        NKikimrSchemeOp::TReplicationDescription pause;
+        pause.MutableState()->MutablePaused();
+        UNIT_ASSERT_VALUES_EQUAL(env.AlterReplication(pause), NKikimrScheme::StatusAccepted);
+        env.WaitFor([&] { return env.Describe().GetState().HasPaused(); }, "paused");
+        SetStoredDatabaseIdentity(env, "");
+        ClearStoredRootIdentities(env);
+        UpdateStoredObject(env, "/Root/src/t1", "'('SrcIdentity (String '\"\"))"); // adopted, replacement walk pending
+        env.RebootController();
+        env.Exec(env.Source, "DROP TABLE `/Root/src/t1`;");
+        env.Exec(env.Source, CreateT1);
+
+        NKikimrSchemeOp::TReplicationDescription resume;
+        resume.MutableState()->MutableStandBy();
+        UNIT_ASSERT_VALUES_EQUAL(env.AlterReplication(resume), NKikimrScheme::StatusAccepted);
+        env.WaitFor([&] { return StoredDatabaseIdentity(env) == identity; }, "own identity adopted");
+        env.WaitFor([&] {
+            const auto desc = env.Describe();
+            return AnyOf(desc.GetTargets(), [&](const auto& target) {
+                return target.GetDstPath() == "/Root/dst/t1" && target.GetId() != ids["/Root/dst/t1"];
+            });
+        }, "stale target replaced");
+        const auto after = env.Describe();
+        for (const auto& target : after.GetTargets()) {
+            if (target.GetDstPath() == "/Root/dst/d/t2") {
+                UNIT_ASSERT_VALUES_EQUAL(target.GetId(), ids["/Root/dst/d/t2"]);
+            }
+        }
+        env.ExecData(env.Source, "INSERT INTO `/Root/src/t1` (key, value) VALUES (2, 'later');");
+        env.WaitFor([&] { return env.Read(env.Destination, "/Root/dst/t1") == R"([[[2u];["later"]]])"; },
+            "re-created table replicated");
+    }
+
     // A partial first walk left a target: the upgrade still checks the source before adopting it.
     Y_UNIT_TEST(UpgradedCatalogAfterPartialFirstWalkNeedsAVerifiedObject) {
         TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {CreateT1});

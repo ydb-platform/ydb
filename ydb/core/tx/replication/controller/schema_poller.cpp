@@ -515,9 +515,7 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
     }
 
     void NoteMissingStream(const TRequest& req, TStringBuf noun) {
-        if (!Result->MissingStream) {
-            Result->MissingStream = TStringBuilder() << req.SrcPath << " lacks " << noun << ' ' << req.ExpectedStream;
-        }
+        Result->Objects[req.ObjectIdx].MissingStream = TStringBuilder() << req.SrcPath << " lacks " << noun << ' ' << req.ExpectedStream;
     }
 
     void Handle(TEvYdbProxy::TEvDescribeTopicResponse::TPtr& ev) {

@@ -321,7 +321,6 @@ TString TEvPrivate::TEvSchemaRoundResult::ToString() const {
         << " SourceMismatch: " << SourceMismatch
         << " DisputedCreation: " << DisputedCreation
         << " UndescribedFollowed: " << UndescribedFollowed
-        << " MissingStream: " << MissingStream
     << " }";
     return out;
 }
@@ -334,7 +333,8 @@ Y_DECLARE_OUT_SPEC(, NKikimr::NReplication::NController::TEvPrivate::TEvDiscover
 
 Y_DECLARE_OUT_SPEC(, NKikimr::NReplication::NController::TEvPrivate::TEvSchemaRoundResult::TSeenObject, stream, value) {
     stream << value.SrcPath << " (" << value.Kind << ", " << value.Identity << (value.Finished ? "" : ", unfinished")
-        << ", targets: " << value.Targets.size() << (value.Issue ? ", issue: " + value.Issue : TString()) << ")";
+        << ", targets: " << value.Targets.size() << (value.Issue ? ", issue: " + value.Issue : TString())
+        << (value.MissingStream ? ", " + value.MissingStream : TString()) << ")";
 }
 
 Y_DECLARE_OUT_SPEC(, NKikimr::NReplication::NController::TEvPrivate::TEvSchemaRoundResult::TGoneCheck, stream, value) {

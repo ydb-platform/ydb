@@ -409,10 +409,6 @@ private:
             // Without a describe matching the listed creation step, the TxId match is cluster-local too.
             return TStringBuilder() << "Source identity not adopted: " << result.UndescribedFollowed << " could not be described";
         }
-        if (result.MissingStream) {
-            // The stream name is not cluster-local: an object without it is not the replicated one.
-            return TStringBuilder() << "Source identity not adopted: " << result.MissingStream;
-        }
         THashMap<TString, const TSeenObject*> seenByPath;
         for (const auto& seen : result.Objects) {
             seenByPath[seen.SrcPath] = &seen;
@@ -420,6 +416,7 @@ private:
         // Creation TxIds can repeat across clusters: every replicated object must match in kind and TxId.
         bool linked = false;
         bool verified = false;
+        TString missing; // the stream name is not cluster-local: without it an object proves nothing
         TString shared;
         for (const auto& [_, object] : state.Objects) {
             if (object.State != ESchemaObjectState::Active || !object.TargetId) {
@@ -427,6 +424,9 @@ private:
             }
             linked = true;
             const auto* seen = seenByPath.Value(object.SrcPath, nullptr);
+            if (seen && seen->MissingStream && !missing) {
+                missing = seen->MissingStream;
+            }
             if (!object.SrcIdentity) {
                 // A legacy target adopted without an identity: only its stream on the listed object proves anything.
                 verified |= IsStreamVerified(object, seen);
@@ -452,6 +452,9 @@ private:
             {
                 shared = object.SrcPath;
             }
+        }
+        if (linked && !verified && missing) {
+            return TStringBuilder() << "Source identity not adopted: " << missing;
         }
         if (linked && !verified) {
             TStringBuilder issue;

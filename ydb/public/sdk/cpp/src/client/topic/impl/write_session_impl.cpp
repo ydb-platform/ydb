@@ -1548,7 +1548,7 @@ TWriteSessionImpl::TProcessSrvMessageResult TWriteSessionImpl::ProcessServerMess
                 const uint64_t baseOffset = ack.has_written() ? ack.written().offset() : 0;
 
                 for (size_t i = 0; i < ackCount; ++i) {
-                    const uint64_t msgId = firstMsgId + i;
+                    const uint64_t msgId = ackCount > 1 ? GetIdImpl(SentPackedMessage.front().MessageSeqNos[i]) : firstMsgId;
                     TrySignalAllAcksReceived(msgId);
 
                     acksEvent.Acks.push_back(TWriteSessionEvent::TWriteAck{
@@ -1596,7 +1596,8 @@ bool TWriteSessionImpl::CleanupOnAcknowledgedImpl(uint64_t id) {
     uint64_t size = 0;
     uint64_t compressedSize = 0;
     size_t packedMessageCount = 1;
-    if(!SentPackedMessage.empty() && SentPackedMessage.front().Offset == id) {
+    const bool hasPackedMessage = !SentPackedMessage.empty() && SentPackedMessage.front().Offset == id;
+    if (hasPackedMessage) {
         const auto& front = SentPackedMessage.front();
         const ui64 memoryToRelease = front.Compressed ? front.Data.size() : front.OriginalMemoryUsage;
         OnMemoryUsageChangedImpl(-static_cast<i64>(memoryToRelease));
@@ -1611,8 +1612,6 @@ bool TWriteSessionImpl::CleanupOnAcknowledgedImpl(uint64_t id) {
         (*Counters->MessagesWritten) += front.MessageCount;
         (*Counters->MessagesInflight) -= front.MessageCount;
         (*Counters->BytesWritten) += front.OriginalSize;
-
-        SentPackedMessage.pop();
     } else {
         size = sentFront.Size;
         (*Counters->BytesWritten) += sentFront.Size;
@@ -1630,7 +1629,7 @@ bool TWriteSessionImpl::CleanupOnAcknowledgedImpl(uint64_t id) {
     if (packedMessageCount > 1) {
         for (size_t i = 0; i < packedMessageCount; ++i) {
             Y_ABORT_UNLESS(!SentOriginalMessages.empty());
-            Y_ABORT_UNLESS(SentOriginalMessages.front().Id == id + i);
+            Y_ABORT_UNLESS(SentOriginalMessages.front().Id == GetIdImpl(SentPackedMessage.front().MessageSeqNos[i]));
             WrittenInTx.erase(SentOriginalMessages.front().Id);
             SentOriginalMessages.pop();
         }
@@ -1638,6 +1637,9 @@ bool TWriteSessionImpl::CleanupOnAcknowledgedImpl(uint64_t id) {
         Y_ABORT_UNLESS(sentFront.Id == id);
         WrittenInTx.erase(id);
         SentOriginalMessages.pop();
+    }
+    if (hasPackedMessage) {
+        SentPackedMessage.pop();
     }
 
     return result;
@@ -1738,6 +1740,7 @@ void TWriteSessionImpl::CompressImpl(TBlock&& block_) {
                 .BatchInnerCodec = batchInnerCodec,
                 .CompressionLevel = level,
                 .MessageMetadata = blockPtr->MessageMetadata,
+                .MessageSeqNos = blockPtr->MessageSeqNos,
             };
             if (timing) {
                 timing->OnStarted();
@@ -1927,6 +1930,7 @@ size_t TWriteSessionImpl::WriteBatchImpl() {
             block.MessageKeys.emplace_back(GetMessageKey(currMessage.MessageMeta));
             if (IsBatchCodec(Settings.Codec_)) {
                 block.MessageMetadata.push_back(currMessage.MessageMeta);
+                block.MessageSeqNos.push_back(GetSeqNoImpl(id));
                 for (const auto& [key, value] : currMessage.MessageMeta) {
                     if (key == NWriteSessionGrpc::PARTITION_KEY_META_KEY) {
                         NWriteSessionGrpc::AddPartitionKeySample(block.PartitionKeysSample, seenPartitionKeys, value);

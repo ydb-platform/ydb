@@ -8,6 +8,9 @@
 
 #include <util/stream/buffer.h>
 #include <util/stream/zlib.h>
+#include <util/string/cast.h>
+
+#include <limits>
 
 namespace NYdb::inline Dev::NTopic {
 
@@ -130,9 +133,10 @@ TDecompressionResult TKafkaBatchCodec::DecompressData(const std::string& data) c
 
     for (size_t i = 0; i < kafkaBatch.Records.size(); ++i) {
         const auto& record = kafkaBatch.Records[i];
+        const auto ydbSeqNo = GetYdbRecordSeqNo(record);
         TDecompressedMessageMeta meta{
             .OffsetDelta = static_cast<i32>(record.OffsetDelta),
-            .SequenceDelta = static_cast<i64>(GetRecordSeqNo(kafkaBatch, i, record)),
+            .SequenceDelta = static_cast<i64>(ydbSeqNo.value_or(GetRecordSeqNo(kafkaBatch, i, record))),
             .TimestampDelta = record.TimestampDelta,
         };
         result.Messages.push_back(TDecompressedMessage{
@@ -141,6 +145,9 @@ TDecompressionResult TKafkaBatchCodec::DecompressData(const std::string& data) c
         });
         auto& messageMeta = result.Messages.back().MessageMeta;
         for (const auto& header : record.Headers) {
+            if (ydbSeqNo && &header == &record.Headers.back()) {
+                continue;
+            }
             messageMeta.emplace_back(KafkaBytesToString(header.Key), KafkaBytesToString(header.Value));
         }
         if (record.Key) {
@@ -183,13 +190,15 @@ void TKafkaBatchCodec::CompressWriteBlock(TWriteBlockCompression& ctx) const {
     Y_ABORT_UNLESS(ctx.Payloads.size() == ctx.CreatedAt.size());
     Y_ABORT_UNLESS(ctx.Payloads.size() == ctx.MessageKeys.size());
     Y_ABORT_UNLESS(ctx.MessageMetadata.empty() || ctx.Payloads.size() == ctx.MessageMetadata.size());
+    Y_ABORT_UNLESS(ctx.MessageSeqNos.empty() || ctx.Payloads.size() == ctx.MessageSeqNos.size());
     Y_ABORT_UNLESS(!ctx.Payloads.empty());
 
     TKafkaRecordBatch kafkaBatch;
     kafkaBatch.Magic = 2;
     kafkaBatch.ProducerId = 0;
     kafkaBatch.ProducerEpoch = 0;
-    kafkaBatch.BaseSequence = static_cast<TKafkaRecordBatch::BaseSequenceMeta::Type>(ctx.BaseSequence);
+    kafkaBatch.BaseSequence = static_cast<TKafkaRecordBatch::BaseSequenceMeta::Type>(
+        static_cast<ui64>(ctx.BaseSequence) % (static_cast<ui64>(std::numeric_limits<i32>::max()) + 1));
     kafkaBatch.Attributes = static_cast<TKafkaRecordBatch::AttributesMeta::Type>(
         ToKafkaBatchInnerCompression(ctx.BatchInnerCodec));
 
@@ -213,6 +222,8 @@ void TKafkaBatchCodec::CompressWriteBlock(TWriteBlockCompression& ctx) const {
                 }
             }
         }
+        const ui64 seqNo = ctx.MessageSeqNos.empty() ? static_cast<ui64>(ctx.BaseSequence) + i : ctx.MessageSeqNos[i];
+        record.AddHeader(TString{YDB_SEQ_NO_HEADER}, ToString(seqNo));
         record.Value = TKafkaRawBytes(ctx.Payloads[i].data(), ctx.Payloads[i].size());
         record.Length = record.Size(2) - NKafka::NPrivate::SizeOfVarint<TKafkaRecord::LengthMeta::Type>(0);
         kafkaBatch.Records.push_back(std::move(record));

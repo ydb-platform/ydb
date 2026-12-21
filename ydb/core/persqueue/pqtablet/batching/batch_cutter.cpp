@@ -125,7 +125,8 @@ std::expected<TVector<TReadResult>, TString> TKafkaBatchCutter::Cut(const TBatch
             }
 
             const auto& record = batch.Records[i];
-            const ui64 seqNo = NKafka::GetRecordSeqNo(batch, i, record);
+            const auto ydbSeqNo = NKafka::GetYdbRecordSeqNo(record);
+            const ui64 seqNo = ydbSeqNo.value_or(NKafka::GetRecordSeqNo(batch, i, record));
 
             TReadResult item(itemTemplate);
             item.SetOffset(*offset);
@@ -139,6 +140,9 @@ std::expected<TVector<TReadResult>, TString> TKafkaBatchCutter::Cut(const TBatch
             }
             itemChunk.ClearMessageMeta();
             for (const auto& header : record.Headers) {
+                if (ydbSeqNo && &header == &record.Headers.back()) {
+                    continue;
+                }
                 auto* meta = itemChunk.AddMessageMeta();
                 if (header.Key) {
                     meta->set_key(header.Key->data(), header.Key->size());

@@ -13,6 +13,7 @@
 #include <util/generic/ylimits.h>
 #include <util/stream/mem.h>
 #include <util/stream/zlib.h>
+#include <util/string/cast.h>
 
 namespace NKikimr::NPQ::NBatching {
 namespace {
@@ -308,6 +309,30 @@ Y_UNIT_TEST_SUITE(TBatchCutterTest) {
         const auto readResult = MakeKafkaBatchReadResult(
             MakeKafkaBatchPayload(NKafka::ECompressionType::GZIP));
         AssertKafkaBatchCut(TKafkaBatchCutter().Cut(TBatchCutterData(readResult, NKikimr::GetDeserializedData(readResult.GetData())), 10), NPersQueueCommon::GZIP);
+    }
+
+    Y_UNIT_TEST(CutPreservesYdbRecordSequenceNumbers) {
+        auto batch = NKafka::ReadKafkaRecordBatch(MakeKafkaBatchPayload());
+        const TVector<ui64> seqNos = {4294967297ull, 4294967305ull};
+        for (size_t i = 0; i < batch.Records.size(); ++i) {
+            auto& record = batch.Records[i];
+            record.AddHeader(TString{NKafka::YDB_SEQ_NO_HEADER}, ToString(seqNos[i]));
+            record.Length = record.Size(2)
+                - NKafka::NPrivate::SizeOfVarint<NKafka::TKafkaRecord::LengthMeta::Type>(record.Length);
+        }
+        const auto readResult = MakeKafkaBatchReadResult(NKafka::WriteKafkaRecordBatch(batch));
+        const auto cut = TKafkaBatchCutter().Cut(
+            TBatchCutterData(readResult, NKikimr::GetDeserializedData(readResult.GetData())), 10);
+        UNIT_ASSERT_C(cut.has_value(), cut.error());
+        UNIT_ASSERT_VALUES_EQUAL(cut->size(), seqNos.size());
+        for (size_t i = 0; i < cut->size(); ++i) {
+            UNIT_ASSERT_VALUES_EQUAL((*cut)[i].GetSeqNo(), seqNos[i]);
+            const auto chunk = NKikimr::GetDeserializedData((*cut)[i].GetData());
+            UNIT_ASSERT_VALUES_EQUAL(chunk.GetSeqNo(), seqNos[i]);
+            for (const auto& meta : chunk.GetMessageMeta()) {
+                UNIT_ASSERT(meta.key() != NKafka::YDB_SEQ_NO_HEADER);
+            }
+        }
     }
 
     Y_UNIT_TEST(CutFailsOnNonRawDataChunkCodec) {

@@ -66,6 +66,8 @@ struct TWriteBlockCompression {
     int CompressionLevel = 0;
     //! Application metadata for each payload, in payload order.
     std::span<const std::vector<std::pair<std::string, std::string>>> MessageMetadata = {};
+    //! Original Topic sequence numbers, in payload order.
+    std::span<const uint64_t> MessageSeqNos = {};
 };
 
 //! Per-record metadata extracted from codec payload (e.g. Kafka record batch).

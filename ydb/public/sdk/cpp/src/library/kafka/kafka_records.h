@@ -691,4 +691,8 @@ std::pair<EKafkaErrors, ui64> GetBatchMaxSeqNo(const TKafkaBatchHeader& header, 
 i64 GetRecordTimestamp(i64 baseTimestamp, i64 timestampDelta);
 ui64 GetRecordSeqNo(const TKafkaRecordBatch& batch, size_t recordIndex, const TKafkaRecord& record);
 
+inline constexpr TStringBuf YDB_SEQ_NO_HEADER = "__ydb_seq_no";
+// The Topic SDK appends its original sequence number as the last record header.
+std::optional<ui64> GetYdbRecordSeqNo(const TKafkaRecord& record);
+
 } // namespace NKafka

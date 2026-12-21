@@ -9,6 +9,7 @@
 #include <util/stream/mem.h>
 #include <util/stream/str.h>
 #include <util/stream/zlib.h>
+#include <util/string/cast.h>
 
 namespace NKafka {
 
@@ -1094,6 +1095,22 @@ ui64 GetRecordSeqNo(const TKafkaRecordBatch& batch, size_t recordIndex, const TK
             % (static_cast<ui64>(std::numeric_limits<i32>::max()) + 1);
     }
     return static_cast<ui64>(batch.BaseOffset) + record.OffsetDelta;
+}
+
+std::optional<ui64> GetYdbRecordSeqNo(const TKafkaRecord& record) {
+    if (record.Headers.empty()) {
+        return std::nullopt;
+    }
+    const auto& header = record.Headers.back();
+    if (!header.Key || !header.Value || TStringBuf(header.Key->data(), header.Key->size()) != YDB_SEQ_NO_HEADER) {
+        return std::nullopt;
+    }
+    ui64 seqNo;
+    if (TryFromString(TStringBuf(header.Value->data(), header.Value->size()), seqNo)
+        && seqNo > 0 && seqNo <= static_cast<ui64>(std::numeric_limits<i64>::max())) {
+        return seqNo;
+    }
+    return std::nullopt;
 }
 
 } // namespace NKafka

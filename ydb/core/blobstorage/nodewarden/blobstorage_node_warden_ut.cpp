@@ -2736,10 +2736,10 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
             NStorage::TDistributedConfigKeeper::UpdateFingerprint(config);
             for (std::optional<ui64> guid : {std::optional<ui64>{}, std::optional<ui64>{id + 1}}) {
                 const auto client = runtime.AllocateEdgeActor(1);
-                runtime.Send(new IEventHandle(warden, client, new TWrite(path, checkpoint, true)), 1);
+                runtime.Send(IEventHandle::Create(warden, client, NActors::NewEvent<TWrite>(path, checkpoint, true)), 1);
                 const auto read = runtime.WaitForEdgeActorEvent<NPDisk::TEvReadMetadata>(pdisk, false);
-                runtime.Send(new IEventHandle(read->Sender, pdisk,
-                    new NPDisk::TEvReadMetadataResult(EOutcome::NO_METADATA, guid)), 1);
+                runtime.Send(IEventHandle::Create(read->Sender, pdisk,
+                    NActors::NewEvent<NPDisk::TEvReadMetadataResult>(EOutcome::NO_METADATA, guid)), 1);
                 const auto failed = runtime.WaitForEdgeActorEvent<TResult>(client);
                 UNIT_ASSERT(failed->Get()->Outcome == EOutcome::ERROR);
                 UNIT_ASSERT_VALUES_EQUAL(failed->Get()->Rejected, guid.has_value());
@@ -2821,7 +2821,7 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
                     UNIT_ASSERT(queried && !advanced && reply == EReply::Advance);
                     UNIT_ASSERT(request.GetAdvanceGeneration().GetRestoreVoterBase().GetFingerprint() == config->GetFingerprint());
                     advanced = true;
-                    runtime.Send(new IEventHandle(ev->Sender, warden, result.release()), node);
+                    runtime.Send(IEventHandle::Create(ev->Sender, warden, result.release()), node);
                     return false;
                 }
                 UNIT_ASSERT(request.GetQueryConfig().GetRequireFresh());

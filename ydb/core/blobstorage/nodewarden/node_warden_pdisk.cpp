@@ -759,7 +759,7 @@ namespace NKikimr::NStorage {
                 {"PDiskId", pdiskId},
                 {"VDiskIds", vdisks.Str()});
             if (DistributedConfigKeeperId && StorageConfig && IsVotingConfig(*StorageConfig)) {
-                Send(DistributedConfigKeeperId, new TDistributedConfigKeeper::TEvPDiskRestarted(
+                Send(DistributedConfigKeeperId, NActors::NewEvent<TDistributedConfigKeeper::TEvPDiskRestarted>(
                     LocalPDisks.at(pdiskKey).Record.GetPath()));
             }
         } else {

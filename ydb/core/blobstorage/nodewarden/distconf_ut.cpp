@@ -7786,14 +7786,14 @@ selector_config: []
 
         sawCheckpoint = checkPrepare = false;
         prepareCookie.reset();
-        runtime.Send(new IEventHandle(fixture.Keepers[2], {}, new NStorage::TDistributedConfigKeeper::TEvPDiskRestarted(disk.second)), 3);
+        runtime.Send(IEventHandle::Create(fixture.Keepers[2], {}, NActors::NewEvent<NStorage::TDistributedConfigKeeper::TEvPDiskRestarted>(disk.second)), 3);
         UNIT_ASSERT(SimUntil(runtime, [&] { return sawCheckpoint; }));
         const auto restore = [&] {
             auto advance = std::make_unique<NStorage::TEvNodeConfigInvokeOnRoot>();
             *advance->Record.MutableAdvanceGeneration()->MutableRestoreVoterBase() =
                 NStorage::TStorageConfigMeta(verified.GetQueryConfig().GetConfig());
             const auto client = runtime.AllocateEdgeActor(1);
-            runtime.Send(new IEventHandle(fixture.Root(), client, advance.release()), 1);
+            runtime.Send(IEventHandle::Create(fixture.Root(), client, advance.release()), 1);
             return runtime.WaitForEdgeActorEvent<NStorage::TEvNodeConfigInvokeOnRootResult>(client)->Get()->Record.GetStatus();
         };
         UNIT_ASSERT(restore() == TResult::OK);

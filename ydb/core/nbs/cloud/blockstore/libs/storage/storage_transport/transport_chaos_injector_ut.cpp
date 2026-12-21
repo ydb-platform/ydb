@@ -40,7 +40,7 @@ public:
         const NKikimr::NDDisk::TBlockSelector& selector,
         const ui64 lsn,
         const NKikimr::NDDisk::TWriteInstruction instruction,
-        TVector<TDDiskId> persistentBufferIds,
+        TVector<NKikimrBlobStorage::NDDisk::TDDiskId> persistentBufferIds,
         TDuration replyTimeout,
         const TGuardedSgList& data,
         const TBlockChecksums& checksums,

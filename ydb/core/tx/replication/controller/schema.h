@@ -107,6 +107,7 @@ struct TControllerSchema: NIceDb::Schema {
         // Set while a schema-sync round has to decide on this worker error.
         struct HeldError: Column<22, NScheme::NTypeIds::Utf8> {};
         struct NotReplicatedIndexes: Column<26, NScheme::NTypeIds::Utf8> {};
+        struct DstAlterBuildIndex: Column<27, NScheme::NTypeIds::Utf8> {}; // sync index DstAlterTxId was saved for
 
         using TKey = TableKey<ReplicationId, Id>;
         using TColumns = TableColumns<
@@ -132,7 +133,8 @@ struct TControllerSchema: NIceDb::Schema {
             IndexBuild,
             SrcIsImpl,
             HeldError,
-            NotReplicatedIndexes
+            NotReplicatedIndexes,
+            DstAlterBuildIndex
         >;
     };
 

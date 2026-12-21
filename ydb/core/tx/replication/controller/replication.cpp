@@ -1124,6 +1124,11 @@ bool IsSchemaSync(const NKikimrReplication::TReplicationConfig& config) {
     return config.GetSchemaSync().GetEnabled();
 }
 
+bool FailsReplicationOnObjectError() {
+    return AppData()->ReplicationConfig.GetSchemaSyncErrorPolicy()
+        == NKikimrReplication::TReplicationDefaults::SCHEMA_SYNC_ERROR_POLICY_FAIL_REPLICATION;
+}
+
 TReplication::EState InitialReplicationState(const NKikimrReplication::TReplicationConfig& config) {
     return config.GetInitialScan() || IsSwitchover(config)
         ? TReplication::EState::Ready

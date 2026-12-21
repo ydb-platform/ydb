@@ -649,7 +649,7 @@ bool TPDisk::ReleaseUnusedLogChunks(TCompletionEventSender *completion) {
     // Case 1: Chunks to be deleted located at the start of LogChunks list
     } else if (!gapStart && gapEnd) {
         IsLogChunksReleaseInflight = true;
-        completion->Req = THolder<TRequestBase>(ReqCreator.CreateFromArgs<TReleaseChunks>(std::move(chunksToRelease)));
+        completion->Req.reset(ReqCreator.CreateFromArgs<TReleaseChunks>(std::move(chunksToRelease)));
         SysLogRecord.LogHeadChunkIdx = gapEnd->ChunkIdx;
         SysLogRecord.LogHeadChunkPreviousNonce = ChunkState[gapEnd->ChunkIdx].PreviousNonce;
         PrintLogChunksInfo("cut tail log");
@@ -658,7 +658,7 @@ bool TPDisk::ReleaseUnusedLogChunks(TCompletionEventSender *completion) {
     } else if (gapStart && gapEnd) {
         IsLogChunksReleaseInflight = true;
         Mon.SplicedLogChunks->Add(chunksToRelease.size());
-        completion->Req = THolder<TRequestBase>(ReqCreator.CreateFromArgs<TReleaseChunks>(*gapStart, *gapEnd, std::move(chunksToRelease)));
+        completion->Req.reset(ReqCreator.CreateFromArgs<TReleaseChunks>(*gapStart, *gapEnd, std::move(chunksToRelease)));
         PrintLogChunksInfo("log splice");
         return true;
     } else {
@@ -999,7 +999,7 @@ void TPDisk::ChunkWritePiecePlain(TChunkWrite *evChunkWrite) {
 
     auto traceId = evChunkWrite->Span.GetTraceId();
     evChunkWrite->Completion->Orbit = std::move(evChunkWrite->Orbit);
-    BlockDevice->PwriteAsync(buff, newSize, diskOffset, comp.Release(), evChunkWrite->ReqId, &traceId);
+    BlockDevice->PwriteAsync(buff, newSize, diskOffset, comp.release(), evChunkWrite->ReqId, &traceId);
     evChunkWrite->IsReplied = true;
 }
 
@@ -1065,7 +1065,7 @@ bool TPDisk::ChunkWritePieceEncrypted(TChunkWrite *evChunkWrite, TChunkWriter& w
 
     auto traceId = evChunkWrite->Span.GetTraceId();
     evChunkWrite->Completion->Orbit = std::move(evChunkWrite->Orbit);
-    writer.Flush(evChunkWrite->ReqId, &traceId, evChunkWrite->Completion.Release());
+    writer.Flush(evChunkWrite->ReqId, &traceId, evChunkWrite->Completion.release());
 
     evChunkWrite->IsReplied = true;
     return true;
@@ -2860,7 +2860,7 @@ void TPDisk::YardInitFinish(TYardInit &evYardInit) {
     FillFormatContext(*result);
     AttachSharedUringRouter(evYardInit, *result);
     WriteSysLogRestorePoint(new TCompletionEventSender(
-        this, evYardInit.Sender, result.release(), Mon.YardInit.Results), evYardInit.ReqId, {});
+        this, evYardInit.Sender, std::move(result), Mon.YardInit.Results), evYardInit.ReqId, {});
 
     if (ContinueShredsInFlight == 0) {
         ContinueShredsInFlight++;
@@ -2888,7 +2888,7 @@ void TPDisk::YardResize(TYardResize &ev) {
         Mon.YardResize.CountResponse();
         PCtx->ActorSystem->Send(ev.Sender, result.release());
     } else {
-        WriteSysLogRestorePoint(new TCompletionEventSender(this, ev.Sender, result.release(), Mon.YardResize.Results),
+        WriteSysLogRestorePoint(new TCompletionEventSender(this, ev.Sender, std::move(result), Mon.YardResize.Results),
             TReqId(TReqId::YardResize, 0), {});
     }
 }
@@ -3161,7 +3161,7 @@ void TPDisk::KillOwner(TOwner owner, TOwnerRound killOwnerRound, TCompletionEven
 void TPDisk::Harakiri(THarakiri &evHarakiri) {
     KillOwner(evHarakiri.Owner, evHarakiri.OwnerRound,
             new TCompletionEventSender(this, evHarakiri.Sender,
-                NActors::NewEvent<NPDisk::TEvHarakiriResult>(NKikimrProto::OK,
+                NActors::MakeEventUnique<NPDisk::TEvHarakiriResult>(NKikimrProto::OK,
                     GetStatusFlags(evHarakiri.Owner, evHarakiri.OwnerGroupType), TString()),
                 Mon.Harakiri.Results));
 }
@@ -3222,7 +3222,7 @@ void TPDisk::Slay(TSlay &evSlay) {
 
         KillOwner(owner, evSlay.SlayOwnerRound,
                 new TCompletionEventSender(this, evSlay.Sender,
-                    NActors::NewEvent<NPDisk::TEvSlayResult>(NKikimrProto::OK,
+                    NActors::MakeEventUnique<NPDisk::TEvSlayResult>(NKikimrProto::OK,
                         GetStatusFlags(evSlay.Owner, evSlay.OwnerGroupType),
                         evSlay.VDiskId, evSlay.SlayOwnerRound,
                         evSlay.PDiskId, evSlay.VSlotId, ""), Mon.YardSlay.Results));
@@ -3453,9 +3453,9 @@ void TPDisk::ClearQuarantineChunks() {
     }
 
     if (haveChunksToRelease) {
-        THolder<TCompletionEventSender> completion(new TCompletionEventSender(this));
-        if (ReleaseUnusedLogChunks(completion.Get())) {
-            WriteSysLogRestorePoint(completion.Release(), TReqId(TReqId::KillOwnerSysLog, 0), {});
+        auto completion = std::make_unique<TCompletionEventSender>(this);
+        if (ReleaseUnusedLogChunks(completion.get())) {
+            WriteSysLogRestorePoint(completion.release(), TReqId(TReqId::KillOwnerSysLog, 0), {});
         }
     }
 }
@@ -4221,7 +4221,7 @@ bool TPDisk::PreprocessRequest(TRequestBase *request) {
                 --state.OperationsInProgress;
                 --inFlight->ChunkWrites;
             };
-            ev.Completion = MakeHolder<TCompletionChunkWrite>(ev.Sender, result.release(), &Mon, PCtx->PDiskId,
+            ev.Completion = std::make_unique<TCompletionChunkWrite>(ev.Sender, std::move(result), &Mon, PCtx->PDiskId,
                     ev.CreationTime, ev.TotalSize, ev.PriorityClass, std::move(onDestroy), ev.ReqId,
                     ev.Span.CreateChild(TWilson::PDiskBasic, "PDisk.CompletionChunkWrite"));
             ev.Completion->Parts = ev.PartsPtr;
@@ -5579,8 +5579,8 @@ void TPDisk::ProgressShredState() {
                     {"shredGeneration", ShredGeneration},
                     {"shredState", (ui32)ShredState});
                 // Send/schedule a request to retry
-                std::unique_ptr<TCompletionEventSender> completion(new TCompletionEventSender(
-                    this, PCtx->PDiskActor, NActors::NewEvent<NPDisk::TEvContinueShred>()));
+                auto completion = std::make_unique<TCompletionEventSender>(
+                    this, PCtx->PDiskActor, NActors::MakeEventUnique<NPDisk::TEvContinueShred>());
                 if (ReleaseUnusedLogChunks(completion.get())) {
                     ContinueShredsInFlight++;
                     WriteSysLogRestorePoint(completion.release(), TReqId(TReqId::ShredPDisk, 0), {});

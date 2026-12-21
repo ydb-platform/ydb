@@ -452,7 +452,7 @@ void TCompletionEventSender::Exec(TActorSystem *actorSystem) {
         actorSystem->Send(Recipient, Event.release());
     }
     if (Req) {
-        PDisk->InputRequest(Req.Release());
+        PDisk->InputRequest(Req.release());
     }
     if (Counter) {
         Counter->Inc();

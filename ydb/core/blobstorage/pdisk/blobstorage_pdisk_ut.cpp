@@ -1258,8 +1258,8 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
             ev.PreformattedSectors = preformatted;
             TWrite res;
             res.Write = new NPDisk::TChunkWrite(ev, testCtx.Sender, NPDisk::TReqId(NPDisk::TReqId::Test0, cookie), {});
-            res.Write->Completion = MakeHolder<NPDisk::TCompletionChunkWrite>(testCtx.Sender,
-                NActors::NewEvent<NPDisk::TEvChunkWriteResult>(NKikimrProto::OK, 1, reinterpret_cast<void*>(cookie), 0, TString()),
+            res.Write->Completion = std::make_unique<NPDisk::TCompletionChunkWrite>(testCtx.Sender,
+                NActors::MakeEventUnique<NPDisk::TEvChunkWriteResult>(NKikimrProto::OK, 1, reinterpret_cast<void*>(cookie), 0, TString()),
                 nullptr, 0, HPNow(), 4096, 0, [] {}, NPDisk::TReqId(), NWilson::TSpan());
             if (preformatted) {
                 res.Write->PreformattedPieceCount = pieces;

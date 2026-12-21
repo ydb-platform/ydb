@@ -590,9 +590,10 @@ public:
     TAtomic Pieces = 0;
     TAtomic Aborted = 0;
 
-    THolder<TCompletionChunkWrite> Completion;
+    std::unique_ptr<TCompletionChunkWrite> Completion;
 
     TChunkWrite(const NPDisk::TEvChunkWrite &ev, const TActorId &sender, TReqId reqId, NWilson::TSpan span);
+    ~TChunkWrite() override;
 
     void RegisterPiece() {
         AtomicIncrement(Pieces);

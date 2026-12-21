@@ -1562,15 +1562,15 @@ void TPDisk::OnLogCommitDone(TLogCommitDone &req) {
         if (ShredIsWaitingForCutLog) {
             isContinueShredScheduled = true;
         }
-        THolder<TCompletionEventSender> completion(isContinueShredScheduled ?
-            new TCompletionEventSender(this, PCtx->PDiskActor, NActors::NewEvent<NPDisk::TEvContinueShred>()) :
-            new TCompletionEventSender(this));
-        if (ReleaseUnusedLogChunks(completion.Get())) {
+        auto completion = isContinueShredScheduled
+            ? std::make_unique<TCompletionEventSender>(this, PCtx->PDiskActor, NActors::MakeEventUnique<NPDisk::TEvContinueShred>())
+            : std::make_unique<TCompletionEventSender>(this);
+        if (ReleaseUnusedLogChunks(completion.get())) {
             if (isContinueShredScheduled) {
                 ShredIsWaitingForCutLog = 0;
                 ContinueShredsInFlight++;
             }
-            WriteSysLogRestorePoint(completion.Release(), req.ReqId, {}); // FIXME: wilson
+            WriteSysLogRestorePoint(completion.release(), req.ReqId, {}); // FIXME: wilson
         } else {
             isContinueShredScheduled = false;
         }
@@ -1599,9 +1599,8 @@ void TPDisk::MarkChunksAsReleased(TReleaseChunks& req) {
     }
 
     if (req.IsChunksFromLogSplice) {
-        auto *releaseReq = ReqCreator.CreateFromArgs<TReleaseChunks>(std::move(req.ChunksToRelease));
-
-        auto flushAction = MakeHolder<TCompletionEventSender>(this, THolder<TReleaseChunks>(releaseReq));
+        std::unique_ptr<TReleaseChunks> releaseReq(ReqCreator.CreateFromArgs<TReleaseChunks>(std::move(req.ChunksToRelease)));
+        auto flushAction = std::make_unique<TCompletionEventSender>(this, std::move(releaseReq));
 
         ui64 nonce = req.GapStart->LastNonce;
         ui32 desiredSectorIdx = UsableSectorsPerLogChunk();
@@ -1616,7 +1615,7 @@ void TPDisk::MarkChunksAsReleased(TReleaseChunks& req) {
         ui64 expectedNonce = req.GapEnd->DesiredPrevChunkLastNonce + 1;
 
         req.GapEnd->IsEndOfSplice = true;
-        writer.WriteNextChunkReference(req.GapEnd->ChunkIdx, expectedNonce, flushAction.Release(), {}, {});
+        writer.WriteNextChunkReference(req.GapEnd->ChunkIdx, expectedNonce, flushAction.release(), {}, {});
         YDB_LOG_P_LOG(PRI_INFO, "Write nextChunkReference",
             {"marker", "BPD81"},
             {"gapStartChunkIdx", req.GapStart->ChunkIdx},
@@ -1640,7 +1639,7 @@ void TPDisk::InitiateReadSysLog(const TActorId &pDiskActor) {
     auto evReadFormatResult = NActors::MakeEventUnique<TEvReadFormatResult>(formatSectorsSize, UseHugePages);
     ui8 *formatSectors = evReadFormatResult->FormatSectors.Get();
     BlockDevice->PreadAsync(formatSectors, formatSectorsSize, 0,
-        new TCompletionEventSender(this, pDiskActor, evReadFormatResult.release()), TReqId(TReqId::InitialFormatRead, 0), {});
+        new TCompletionEventSender(this, pDiskActor, std::move(evReadFormatResult)), TReqId(TReqId::InitialFormatRead, 0), {});
     *Mon.PDiskState = NKikimrBlobStorage::TPDiskState::InitialFormatRead;
     *Mon.PDiskDetailedState = TPDiskMon::TPDisk::BootingFormatRead;
     InitPhase = EInitPhase::ReadingSysLog;
@@ -1853,9 +1852,10 @@ void TPDisk::ProcessReadLogResult(const NPDisk::TEvReadLogResult &evReadLogResul
             if (Cfg->ReadOnly) {
                 PCtx->ActorSystem->Send(pDiskActor, NActors::NewEvent<TEvLogInitResult>(true, "OK"));
             } else {
-                auto completion = MakeHolder<TCompletionEventSender>(this, pDiskActor, NActors::NewEvent<TEvLogInitResult>(true, "OK"));
-                ReleaseUnusedLogChunks(completion.Get());
-                WriteSysLogRestorePoint(completion.Release(), TReqId(TReqId::AfterInitCommonLoggerSysLog, 0), {});
+                auto completion = std::make_unique<TCompletionEventSender>(
+                    this, pDiskActor, NActors::MakeEventUnique<TEvLogInitResult>(true, "OK"));
+                ReleaseUnusedLogChunks(completion.get());
+                WriteSysLogRestorePoint(completion.release(), TReqId(TReqId::AfterInitCommonLoggerSysLog, 0), {});
             }
 
             // Start reading metadata.

@@ -30,24 +30,17 @@ class TCompletionEventSender : public TCompletionAction {
     ::NMonitoring::TDynamicCounters::TCounterPtr Counter;
 
 public:
-    THolder<TRequestBase> Req;
+    std::unique_ptr<TRequestBase> Req;
 
-    TCompletionEventSender(TPDisk *pDisk, const TActorId &recipient, IEventBase *event,
-            ::NMonitoring::TDynamicCounters::TCounterPtr &counter)
+    TCompletionEventSender(TPDisk *pDisk, const TActorId &recipient, std::unique_ptr<IEventBase> event,
+            ::NMonitoring::TDynamicCounters::TCounterPtr counter = nullptr)
         : PDisk(pDisk)
         , Recipient(recipient)
-        , Event(event)
-        , Counter(counter)
+        , Event(std::move(event))
+        , Counter(std::move(counter))
     {}
 
-    TCompletionEventSender(TPDisk *pDisk, const TActorId &recipient, IEventBase *event)
-        : PDisk(pDisk)
-        , Recipient(recipient)
-        , Event(event)
-        , Counter(nullptr)
-    {}
-
-    TCompletionEventSender(TPDisk *pDisk, THolder<TRequestBase> req)
+    TCompletionEventSender(TPDisk *pDisk, std::unique_ptr<TRequestBase> req)
         : PDisk(pDisk)
         , Counter(nullptr)
         , Req(std::move(req))
@@ -82,11 +75,11 @@ public:
     TEvChunkWrite::TPartsPtr Parts;
     std::optional<TAlignedData> Buffer;
 
-    TCompletionChunkWrite(const TActorId &recipient, TEvChunkWriteResult *event,
+    TCompletionChunkWrite(const TActorId &recipient, std::unique_ptr<TEvChunkWriteResult> event,
             TPDiskMon *mon, ui32 pdiskId, NHPTimer::STime startTime, size_t sizeBytes,
             ui8 priorityClass, std::function<void()> onDestroy, TReqId reqId, NWilson::TSpan&& span)
         : Recipient(recipient)
-        , Event(event)
+        , Event(std::move(event))
         , Mon(mon)
         , PDiskId(pdiskId)
         , StartTime(startTime)
@@ -205,7 +198,7 @@ private:
             Write->PreformattedPieceFailed.store(true);
         }
         if (Write->PreformattedPiecesInFlight.fetch_sub(1) == 1) {
-            TCompletionChunkWrite *completion = Write->Completion.Release();
+            TCompletionChunkWrite *completion = Write->Completion.release();
             if (Write->PreformattedPieceFailed.load()) {
                 completion->ErrorReason = failed && !ErrorReason.empty()
                     ? ErrorReason

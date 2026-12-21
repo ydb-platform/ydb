@@ -288,8 +288,7 @@ namespace NKikimr::NStorage {
                     m.MutableCommittedStorageConfig()->CopyFrom(config);
                 } else if (const auto& committed = m.GetCommittedStorageConfig(); committed.GetGeneration() < config.GetGeneration()) {
                     if (HasConfigBallot(m) && !IsVotingConfig(committed) && IsVotingConfig(config)) {
-                        // The exit write may still be awaiting its reply. Do not copy a retired
-                        // vote into the next activation. NodeWarden checks the actual disk under CAS.
+                        // The cache can still contain a retired vote while the exit acknowledgement is in flight.
                         m.Clear();
                     }
                     m.MutableCommittedStorageConfig()->CopyFrom(config);

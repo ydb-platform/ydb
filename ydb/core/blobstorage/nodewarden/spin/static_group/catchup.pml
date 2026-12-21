@@ -31,7 +31,6 @@ active proctype Return() {
     :: atomic { before = disk; vote = accepted };
         if
 #ifndef SKIP_FRESH
-        /* RequireFresh rejects the delayed G4 publication. Retry with G5. */
         :: reenabled -> break
         :: target < LATEST -> target = LATEST
 #endif

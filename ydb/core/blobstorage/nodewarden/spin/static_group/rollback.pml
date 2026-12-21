@@ -121,8 +121,6 @@ init {
 #endif
     :: phase == RESTART ->
         atomic {
-            /* C may still be offline. Clean disks no longer answer Prepare.
-             * A published checkpoint can be discovered by CollectConfigs. */
             crashed = true;
 #ifndef PREPARE_ONLY
             if
@@ -137,7 +135,6 @@ init {
                 if
                 :: VOTES(reads) && !(reads & (installed | ~online)) ->
                     assert(!VOTES(exitVotes) || (reads & exitVotes));
-                    /* Replay the decision or retry the same Replace. */
                     exitVotes = reads; reads = 0; phase = INSTALL
                 :: else -> break
                 fi
@@ -151,8 +148,6 @@ init {
             assert((observed & ~installed) == 0);
             assert((observed & promises) == 0);
             assert(LEGACY(observed));
-            /* Subsequent reads must discover OFF. Only cleaned disks are
-             * ready to run the old writer until the rest catch up. */
             select(reads : 0 .. ALL);
             if
             :: LEGACY(reads) ->

@@ -182,7 +182,6 @@ namespace NKikimr::NStorage {
                     InvokeOtherActor(*Self, &TDistributedConfigKeeper::FanOutReversePush, Self->LocalCommittedStorageConfig.get(), true);
                 }
                 if (std::holds_alternative<TCollectConfigsAndPropose>(Query)) {
-                    // A disk missed during startup may already have left voting.
                     return RecoverVotingExit();
                 }
                 throw TExNoQuorum() << prepared.Error;
@@ -262,8 +261,7 @@ namespace NKikimr::NStorage {
                     return item.DisksSize() && item.GetConfig().GetGeneration() > expected.GetGeneration()
                         && !IsVotingConfig(item.GetConfig());
                 })) {
-                // Confirm only the published base here. A later legacy proposal can
-                // have a quorum of its own. Legacy recovery will collect it again.
+                // Legacy recovery will collect proposals again once it has the published base.
                 res->MutableCollectConfigs()->ClearProposedConfigs();
                 const auto recovered = Self->ProcessCollectConfigs(res->MutableCollectConfigs(), std::nullopt, true);
                 if (recovered.ErrorReason || !recovered.RecoveredConfig || recovered.RequiresRecoveryProposition) {
@@ -281,10 +279,8 @@ namespace NKikimr::NStorage {
                     continue;
                 }
                 if (IsVotingExit(config)) {
-                    // The exit checkpoint protects newer proposals on disk under CAS.
                     InvokeOtherActor(*Self, &TDistributedConfigKeeper::ApplyCommittedStorageConfig, config);
                 } else {
-                    // A later legacy checkpoint must wait for full proposal recovery.
                     if (InvokeOtherActor(*Self, &TDistributedConfigKeeper::ApplyStorageConfig, config)) {
                         Self->RecoveredLegacyBase = Self->StorageConfig;
                     }
@@ -837,8 +833,7 @@ namespace NKikimr::NStorage {
                             throw TExNoQuorum() << "New voter must first persist the current configuration as a spare";
                         }
                     } else {
-                        // Empty disks need RequireFresh to install the exit. Once voting stops,
-                        // RequireFresh itself needs a legacy quorum of nonempty disks.
+                        // After exit, empty disks need a legacy quorum to confirm their first checkpoint.
                         auto disks = GetCommittedDisks(collected, base, /*includeOlder=*/true);
                         if (!HasConfigQuorum(config, disks, TBridgePileId(), *Self->Cfg)) {
                             throw TExNoQuorum() << "No legacy quorum of nonempty disks to disable configuration voting";

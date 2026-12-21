@@ -7910,7 +7910,6 @@ selector_config: []
         if (reenableBeforeReturn) {
             UNIT_ASSERT(SimUntil(runtime, [&] { return FindConvergedRoot(runtime, fixture.Keepers) == 1; }));
 
-            // The voter missed the entire legacy interval. Prepare must supersede its G2 vote with a Commit of G5.
             preparedRound = 0;
             auto query = std::make_unique<NStorage::TEvNodeConfigInvokeOnRoot>();
             query->Record.MutableQueryConfig()->SetRequireFresh(true);
@@ -7989,7 +7988,6 @@ selector_config: []
         UNIT_ASSERT_VALUES_EQUAL(fixture.Metadata(3).GetCommittedStorageConfig().GetFingerprint(), disabled.GetFingerprint());
         UNIT_ASSERT(!NStorage::HasConfigBallot(fixture.Metadata(3)));
 
-        // Disk 3 has persisted OFF, but its keeper queues the next ON before seeing the reply.
         const auto enabled = replace(2, fixture.Config);
         UNIT_ASSERT(SimUntil(runtime, [&] {
             return fixture.State.NodeWardenConfigs.at(3)->GetFingerprint() == enabled.GetFingerprint();
@@ -8053,7 +8051,6 @@ selector_config: []
         UNIT_ASSERT(NStorage::IsVotingConfig(active));
         UNIT_ASSERT_VALUES_EQUAL(active.GetGeneration(), 2);
 
-        // Two DCs now have both disks. The third spare can still be offline.
         hold = false;
         delayed.pop_back();
         ReplayDelayedEvents(runtime, delayed);
@@ -8129,8 +8126,6 @@ selector_config: []
         const auto published = publishedGeneration == 2 ? disabled : MakeNextConfig(disabled, publishedGeneration);
         const auto expected = withProposal ? MakeNextConfig(published, publishedGeneration + 1) : published;
 
-        // The first read misses both disks that left voting, including the only voter.
-        // They may also hold a quorum for a subsequent, as yet unpublished, Replace.
         TNodeWardenTestState state;
         THashSet<TString> failFirstRead{"/dev/disk1_1", "/dev/disk1_2"};
         for (const auto& path : failFirstRead) {

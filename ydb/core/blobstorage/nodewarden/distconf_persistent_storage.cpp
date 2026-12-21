@@ -488,8 +488,6 @@ namespace NKikimr::NStorage {
                 if (RecoveredLegacyBase && !HasConfigBallot(metadata) && metadata.HasProposedStorageConfig()
                         && metadata.GetCommittedStorageConfig().GetGeneration() < RecoveredLegacyBase->GetGeneration()
                         && TStorageConfigMeta(proposed.GetPrevConfig()) == TStorageConfigMeta(*RecoveredLegacyBase)) {
-                    // A failed startup read can leave this path without its published parent.
-                    // Preserve it in the same write as the proposal, including on retry.
                     snapshot->MutableCommittedStorageConfig()->CopyFrom(*RecoveredLegacyBase);
                 }
                 TPersistQueueItem item{.Metadata = std::move(snapshot), .Cookie = cookie};

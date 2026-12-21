@@ -1,7 +1,5 @@
-/* ON expanded from eight voters to sixteen disks in one DC. The eight
- * new replicas are empty. All disks remain online. Accept and the OFF
- * checkpoints on all eight voters are one step, so legacy needs one
- * more disk. Replicas are interchangeable. */
+/* Eight voters and eight empty replicas in one DC. All remain online.
+ * Accept and publication on the voters are one step. */
 #define VOTERS 8
 #define DISKS 16
 #define LEGACY(n) ((n) > DISKS / 2)
@@ -23,12 +21,8 @@ init {
         :: CAN_ACCEPT(nonempty) -> phase = OFF; installed = VOTERS
         :: else -> phase = RETRY
         fi
-    /* While ON, the prepared root answers RequireFresh. Retry the
-     * rejected request after a background checkpoint makes progress. */
     :: phase != OFF && nonempty < DISKS -> nonempty++; phase = ON
     :: phase == OFF && installed < nonempty -> installed++
-    /* An empty disk needs RequireFresh even for OFF. Legacy collection
-     * can count nonempty disks only, including those still on ON. */
     :: phase == OFF && nonempty < DISKS && LEGACY(nonempty) ->
         nonempty++; installed++
     :: timeout ->

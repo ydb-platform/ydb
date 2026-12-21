@@ -184,7 +184,9 @@ struct TQueryCacheWrite {
 
 // What a publication did.
 enum class ECachePublication {
-    None,         // the write did not apply
+    Missing,      // nothing under the UID, or the expected record is gone; nothing stored
+    Conflict,     // the UID holds another record than the write expected; Record is that record
+    Disabled,     // automatic insertion is off at zero capacity; nothing stored
     Inserted,     // a new record under the UID
     Replaced,     // the record under the UID changed in place
     Unchanged,    // the UID holds this very graph already
@@ -193,8 +195,8 @@ enum class ECachePublication {
 };
 
 struct TQueryCachePublication {
-    TQueryCacheRecord Record;  // the record the write left, under the UID of the result or of Republish
-    ECachePublication Outcome = ECachePublication::None;
+    TQueryCacheRecord Record;  // the record under the UID of the result, or of Republish, after the write
+    ECachePublication Outcome = ECachePublication::Missing;
     size_t Evicted = 0;        // records the capacity evicted
 };
 

@@ -45,6 +45,9 @@ struct TKqpCompileResult {
 
     void SerializeTo(NKikimrKqp::TCompileCacheQueryInfo* to, std::optional<ui64> lastAccessedAt = std::nullopt) const;
 
+    // The same compilation under another UID and query key; its diagnostics name the new UID.
+    std::shared_ptr<TKqpCompileResult> CopyWithUid(const TString& uid, TKqpQueryId query) const;
+
     Ydb::StatusIds::StatusCode Status;
     NYql::TIssues Issues;
 
@@ -67,6 +70,10 @@ struct TKqpCompileResult {
     TDuration CompilationDuration;
     TMaybe<NJson::TJsonValue> CompileMeta; // consist of parameters of query
 };
+
+// Names another UID in a replay payload: only its top-level query_id, the query text or the plan may
+// contain the old UID too.
+TString WithReplayQueryId(const TString& message, const TString& uid);
 
 void SerializeCompileCacheQuery(NKikimrKqp::TCompileCacheQueryInfo* to, const TString& uid,
     const TKqpQueryId* query, TInstant compiledAt, TDuration duration, const NYql::TIssues& issues,

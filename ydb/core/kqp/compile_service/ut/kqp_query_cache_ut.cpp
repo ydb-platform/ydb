@@ -639,7 +639,8 @@ Y_UNIT_TEST_SUITE(KqpQueryCacheSnapshots) {
         const auto plan = MakeResult("e", "SELECT 4", 50);
         cache.Publish(plan, {.Deliveries = {.Count = 3}, .OnMiss = ECacheMissPolicy::Insert});
         cache.AttachReplayMessage("e", "replay");
-        UNIT_ASSERT(!cache.Publish(plan, {.Content = TCacheQuery{}, .ExpectedEntries = {recompiled}}).Record);
+        const auto conflict = cache.Publish(plan, {.Content = TCacheQuery{}, .ExpectedEntries = {recompiled}});
+        UNIT_ASSERT(conflict.Outcome == ECachePublication::Conflict && conflict.Record.GetPlan() == plan);
         const auto replaced = cache.Publish(plan, {.Content = TCacheQuery{}, .Deliveries = {.Count = 1}, .ExpectedEntries = {plan}});
         UNIT_ASSERT(replaced.Record.GetSource() && replaced.Outcome == ECachePublication::Replaced);
         UNIT_ASSERT_VALUES_EQUAL(Row(cache, "e").GetAccessCount(), 4);
@@ -648,7 +649,11 @@ Y_UNIT_TEST_SUITE(KqpQueryCacheSnapshots) {
         const auto token = replaced.Record.GetToken();
         UNIT_ASSERT(cache.Publish(plan, {.Content = std::nullopt, .Deliveries = {.Count = 1}, .ExpectedEntries = {token}}).Record.Matches(token));
         UNIT_ASSERT_VALUES_EQUAL(Row(cache, "e").GetAccessCount(), 5);
-        UNIT_ASSERT(!cache.Publish(plan, {.Content = std::nullopt, .ExpectedEntries = {plan}}).Record);
+        UNIT_ASSERT(cache.Publish(plan, {.Content = std::nullopt, .ExpectedEntries = {plan}}).Outcome == ECachePublication::Conflict);
+        UNIT_ASSERT(cache.Publish(MakeResult("f", "SELECT 5"), {.Content = std::nullopt, .ExpectedEntries = {plan}}).Outcome
+            == ECachePublication::Missing);
+        UNIT_ASSERT(CreateKqpQueryCache(true, 0, TDuration::Zero())->Publish(plan, {.OnMiss = ECacheMissPolicy::Insert}).Outcome
+            == ECachePublication::Disabled);
     }
 
     // Lookup serves sessions (plans only) and the compile service, and counts the accesses.
@@ -745,15 +750,16 @@ Y_UNIT_TEST_SUITE(KqpQueryCacheSnapshots) {
         const auto replaced = LastTouched(*cache, "s");
         clock.Clock->Advance(TDuration::Seconds(6));
         cache->Publish(plan, {.Content = std::nullopt, .Deliveries = {.Count = 1, .RefreshTtl = true}, .ExpectedEntries = {first.Info}});
-        // Bound to a source that is gone, a publication writes nothing, not even where a miss would insert.
+        // Bound to a source that was replaced or is gone, a publication writes nothing, not even where a miss would
+        // insert.
         TQueryCacheWrite staleWrite{.Deliveries = {.Count = 1}, .OnMiss = ECacheMissPolicy::InsertPrepared, .ExpectedEntries = {first.Info}};
-        UNIT_ASSERT(!cache->Publish(plan, staleWrite).Record);
+        UNIT_ASSERT(cache->Publish(plan, staleWrite).Outcome == ECachePublication::Conflict);
         const auto current = *cache->LookupByUid("s", false).GetSource();
         cache->Publish(plan, {.Content = std::nullopt, .Deliveries = {.Count = 1, .RefreshTtl = false}, .ExpectedEntries = {current.Info}});
         UNIT_ASSERT_VALUES_EQUAL(LastTouched(*cache, "s"), replaced);
         UNIT_ASSERT_VALUES_EQUAL(Row(*cache, "s").GetAccessCount(), 2);
         clock.Clock->Advance(TDuration::Seconds(4));
-        UNIT_ASSERT(!cache->Publish(plan, staleWrite).Record);
+        UNIT_ASSERT(cache->Publish(plan, staleWrite).Outcome == ECachePublication::Missing);
         UNIT_ASSERT(!cache->LookupByUid("s", false));
     }
 

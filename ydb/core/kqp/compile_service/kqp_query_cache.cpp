@@ -77,8 +77,7 @@ public:
         const auto accepts = [&](const TQueryCacheEntryV2& entry) { return write.Accepts(entry.Record); };
         if (!write.Content) {
             Y_ENSURE(!write.ExpectedEntries.empty(), "Keeping a record needs the record to keep");
-            auto kept = CountDeliveries(result->Uid, write.Deliveries, accepts);
-            return {.Record = kept.value_or(TQueryCacheRecord{}), .Outcome = kept ? ECachePublication::Kept : ECachePublication::None};
+            return CountDeliveries(result->Uid, write.Deliveries, accepts);
         }
         const auto& content = *write.Content;
         if (const auto* graph = std::get_if<TCacheGraph>(&content)) {
@@ -89,15 +88,18 @@ public:
                 return previous && previous->PreCboGraph == graph->Graph && previous->Info->Query == *result->Query
                     && accepts(entry);
             });
-            if (kept) {
-                return {.Record = std::move(*kept), .Outcome = ECachePublication::Unchanged};
+            if (kept.Outcome == ECachePublication::Kept) {
+                kept.Outcome = ECachePublication::Unchanged;
+                return kept;
             }
         }
         const bool canInsert = write.ExpectedEntries.empty() && write.OnMiss != ECacheMissPolicy::Skip
             && (Enabled || write.OnMiss == ECacheMissPolicy::InsertPrepared);
+        const auto missed = write.ExpectedEntries.empty() && write.OnMiss == ECacheMissPolicy::Insert && !Enabled
+            ? ECachePublication::Disabled : ECachePublication::Missing;
         // A replace-only miss needs neither graph metadata nor a traversal of the physical plan.
         if (!canInsert && !write.Republish && !LookupByUid(result->Uid, false)) {
-            return {};
+            return {.Outcome = missed};
         }
         // Built before locking; the republished and the alias entries may go unused.
         auto fresh = MakeEntry(result, content, write.Deliveries.Count);
@@ -120,8 +122,11 @@ public:
             AccountLocked(*stored, write.Republish, rejected);
             return {.Record = stored->Record, .Outcome = ECachePublication::Republished, .Evicted = evicted};
         }
-        if (entry ? !accepts(*entry) : !canInsert) {
-            return {};
+        if (entry && !accepts(*entry)) {
+            return {.Record = entry->Record, .Outcome = ECachePublication::Conflict};
+        }
+        if (!entry && !canInsert) {
+            return {.Outcome = missed};
         }
         const bool inserted = !entry;
         size_t evicted = 0;
@@ -220,33 +225,30 @@ public:
         {
             TDropped dropped;
             TGuard<TAdaptiveLock> guard(Lock);
-            auto* entry = key.Uid ? FindByUidImpl(*key.Uid, options.Promote, now, dropped, key.DisablePgCompatibility)
-                                  : FindByQueryImpl(*key.Query, options.Promote, now, dropped);
-            if (entry) {
-                read.Record = entry->Record;
-            }
+            // A hit the filter rejects is neither promoted nor counted: find without promoting first.
+            auto* entry = key.Uid ? FindByUidImpl(*key.Uid, false, now, dropped, key.DisablePgCompatibility)
+                                  : FindByQueryImpl(*key.Query, false, now, dropped);
+            read = {entry ? entry->Record : TQueryCacheRecord{}, SizeLocked(), CacheBytes};
             if (entry && !options.HasExpensiveFilter) {
                 if (!options.Accept(read.Record)) {
                     read.Record = {};
                     return read;
                 }
-                if (countAccess && read.Record.GetPlan()) {
-                    ++entry->AccessCount;
-                }
+                AcceptHitLocked(*entry, options.Promote, countAccess, now, dropped);
             }
         }
         if (read.Record && options.HasExpensiveFilter) {
-            // Validate session-local names outside the shared lock. Count only the same publication.
+            // Validate session-local names outside the shared lock. Promote and count only the same publication.
             if (!options.Accept(read.Record)) {
                 read.Record = {};
                 return read;
             }
-            if (auto plan = read.Record.GetPlan(); plan && countAccess) {
+            if (auto plan = read.Record.GetPlan()) {
                 TDropped dropped;
                 TGuard<TAdaptiveLock> guard(Lock);
                 auto* entry = FindByUidImpl(plan->Uid, false, now, dropped);
                 if (entry && entry->Record.GetPlan() == plan) {
-                    ++entry->AccessCount;
+                    AcceptHitLocked(*entry, options.Promote, countAccess, now, dropped);
                 }
             }
         }
@@ -332,6 +334,20 @@ private:
         return TAppData::TimeProvider->Now();
     }
 
+    // An accepted plan hit refreshes the TTL and the LRU position on request and counts the delivery.
+    void AcceptHitLocked(TQueryCacheEntryV2& entry, bool promote, bool countAccess, TInstant now, TDropped& dropped) {
+        const auto plan = entry.Record.GetPlan();
+        if (!plan) {
+            return;
+        }
+        if (promote) {
+            FindEntryLocked(plan->Uid, true, now, dropped);
+        }
+        if (countAccess) {
+            ++entry.AccessCount;
+        }
+    }
+
     // Stores a new record under the UID of the result; returns it and the records the capacity evicted.
     std::pair<TQueryCacheEntryV2*, size_t> InsertNewLocked(const TKqpCompileResult::TConstPtr& result,
         TQueryCacheEntryV2 fresh, bool pgModeChanged, TInstant now, TDropped& dropped)
@@ -361,20 +377,24 @@ private:
         PreCboGraphBytes += entry.PreCboGraphBytes();
     }
 
-    // Adds the deliveries to the record of the UID if it still matches; a TTL refresh also promotes it.
+    // Adds the deliveries to the record of the UID if it matches (Kept); a TTL refresh also promotes it.
+    // Otherwise reports Missing, or Conflict with the record the UID holds.
     template <typename TMatches>
-    std::optional<TQueryCacheRecord> CountDeliveries(const TString& uid, TPlanDeliveries deliveries, TMatches matches) {
+    TQueryCachePublication CountDeliveries(const TString& uid, TPlanDeliveries deliveries, TMatches matches) {
         const TInstant now = Now();
         TDropped dropped;
         TGuard<TAdaptiveLock> guard(Lock);
         auto* entry = FindEntryLocked(uid, [&](const TQueryCacheEntryV2& entry) {
             return deliveries.RefreshTtl && matches(entry);
         }, now, dropped);
-        if (!entry || !matches(*entry)) {
-            return std::nullopt;
+        if (!entry) {
+            return {};
+        }
+        if (!matches(*entry)) {
+            return {.Record = entry->Record, .Outcome = ECachePublication::Conflict};
         }
         entry->AccessCount += deliveries.Count;
-        return entry->Record;
+        return {.Record = entry->Record, .Outcome = ECachePublication::Kept};
     }
 
     void OnDropped(const TEvicted& evicted) {

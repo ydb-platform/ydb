@@ -4,6 +4,8 @@
 
 #include <util/system/spinlock.h>
 
+#include <atomic>
+
 namespace NKikimr::NKqp {
 
 // OnDropped and OnCleared run under Lock. Declare TDropped before the guard so
@@ -17,6 +19,7 @@ public:
 
     TKqpCache(size_t maxSize, TDuration ttl)
         : Storage(maxSize, ttl)
+        , TtlEnabled(ttl != TDuration::Zero())
     {}
 
     TValue Find(const TKey& key, bool promote) {
@@ -63,20 +66,16 @@ public:
     }
 
 protected:
-    template <typename F>
-    void ClearWith(F&& onCleared) {
-        typename TStorage::TRetiredEntries retired;
-        TGuard<TAdaptiveLock> guard(Lock);
-        Storage.DetachEntries(retired);
-        onCleared();
-    }
-
+    // Sampled before locking, so it reads no state the lock guards.
     TInstant NowFor(bool promote) const {
-        return (promote || Storage.HasTtl()) ? TDerived::Now() : TInstant::Zero();
+        return (promote || TtlEnabled.load(std::memory_order_relaxed)) ? TDerived::Now() : TInstant::Zero();
     }
 
     template <typename TShouldPromote>
     TValue* FindEntryLocked(const TKey& key, TShouldPromote promote, TInstant now, TDropped& dropped) {
+        if (now == TInstant::Zero() && Storage.HasTtl()) {
+            now = TDerived::Now();  // a TTL turned on after NowFor
+        }
         const size_t before = dropped.size();
         auto* found = Storage.Find(key, promote, now, dropped);
         LazyExpired += Notify(before, dropped);
@@ -107,6 +106,7 @@ protected:
     size_t SetLimitsLocked(size_t maxSize, TDuration ttl, TDropped& dropped) {
         const size_t before = dropped.size();
         Storage.SetLimits(maxSize, ttl, dropped);
+        TtlEnabled.store(ttl != TDuration::Zero(), std::memory_order_relaxed);
         return Notify(before, dropped);
     }
 
@@ -138,6 +138,8 @@ private:
     }
 
     TStorage Storage;
+    // Mirrors the TTL of Storage for NowFor, which runs without the lock.
+    std::atomic<bool> TtlEnabled;
     size_t LazyExpired = 0;   // expired entries retired by lookups, not yet reported by a sweep
 };
 

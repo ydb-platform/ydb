@@ -135,7 +135,8 @@ struct TKqpCompileRequest {
         bool SkipExactCache = false; // set from the compile actor's reply
         bool EnablePreCboCache = false;
         bool StartedWithSourceGraph = false;
-        IPeepholeLookupPtr PeepholeLookup;
+        // The service made the UID for this attempt: no client held it before, so only it may be inserted.
+        bool NewUid = false;
     };
     TCompileAttempt Attempt;
     ui64 ConfigGeneration = 0;
@@ -165,7 +166,7 @@ struct TKqpCompileRequest {
 
     void RestartPrepareFromText() {
         Uid = CreateGuidAsString();
-        Attempt = {};
+        Attempt = {.NewUid = true};
         CompileQueueEnqueuedAt = TInstant::Now();
     }
 
@@ -293,7 +294,8 @@ public:
         return {};
     }
 
-    TJoinable GetJoinable(const TKqpCompileRequest& active, bool isolateContexts) const {
+    // The waiting requests that may take the result of the active one; the service completes or defers them.
+    TJoinable GetJoinable(const TKqpCompileRequest& active, bool isolateContexts) {
         TJoinable result;
         if (const auto* waiting = QueryIndex.FindPtr(active.Query)) {
             const auto now = TAppData::TimeProvider->Now();
@@ -505,8 +507,9 @@ class TKqpCompileService : public TActorBootstrapped<TKqpCompileService> {
         }
 
         TQueryCacheWrite write;
-        // A PREPARE and an EXECUTE kept in cache return the UID to the client.
+        // A PREPARE and an EXECUTE kept in cache return the UID to the client; warmup fills the cache too.
         bool clientGetsUid = false;
+        bool wantsInsert = false;
         // The publications the sessions rejected after executing their plans.
         TStackVec<TQueryCacheEntryToken, 1> rejected;
         const auto collect = [&](const TKqpCompileRequest& request, bool delivered) {
@@ -516,6 +519,7 @@ class TKqpCompileService : public TActorBootstrapped<TKqpCompileService> {
             }
             clientGetsUid |= delivered && (request.IsClientPrepare()
                 || (request.CompileSettings.KeepInCache && !request.CompileSettings.IsWarmupCompilation));
+            wantsInsert |= delivered && (request.IsClientPrepare() || request.CompileSettings.KeepInCache);
             if (!request.Attempt.StaleEntry.expired()) {
                 rejected.push_back(request.Attempt.StaleEntry);
             }
@@ -525,7 +529,6 @@ class TKqpCompileService : public TActorBootstrapped<TKqpCompileService> {
             collect(*it, true);
             rule.ExplicitPrepare |= it->IsClientPrepare();
         }
-        insertOnMiss |= rule.ExplicitPrepare;
         const auto onMiss = rule.ExplicitPrepare ? ECacheMissPolicy::InsertPrepared : ECacheMissPolicy::Insert;
         const auto& source = attempt.Source;
         // The optimizer, or the session that executed its plan, rejected the source of this compilation.
@@ -537,9 +540,11 @@ class TKqpCompileService : public TActorBootstrapped<TKqpCompileService> {
         const bool uncacheable = !allowCache && !tableClash && !attempt.RevalidatePgCompatibility;
 
         rule.WaitForUid = EWaitForUid::ClientPrepares;
-        // A client PREPARE whose UID went away meanwhile compiles its text again under a new UID.
+        // A client PREPARE whose UID went away meanwhile, or whose compilation is stale, compiles its text again
+        // under a new UID.
+        const bool publishable = !tableClash && !attempt.HasExecutionSettingsOverride;
         rule.RetryUnpublishedPrepare = active.IsClientPrepare()
-            && (source || (uncacheable && !rejected.empty()) || (stale && allowCache && !tableClash));
+            && (source || (publishable && (active.IsRecompile || !rejected.empty())) || (stale && !tableClash));
         if (stale) {
             return rule;
         }
@@ -556,7 +561,7 @@ class TKqpCompileService : public TActorBootstrapped<TKqpCompileService> {
             write.Content = TCacheQuery{};
             write.ExpectedEntries = std::move(rejected);
             if (write.ExpectedEntries.empty()) {
-                if (source || active.IsRecompile || !clientGetsUid) {
+                if (!attempt.NewUid || !clientGetsUid) {
                     return rule;
                 }
                 write.OnMiss = onMiss;
@@ -564,11 +569,14 @@ class TKqpCompileService : public TActorBootstrapped<TKqpCompileService> {
         } else if (allowCache && !tableClash) {
             const auto graph = attempt.EnablePreCboCache ? output.PreCboGraph : nullptr;
             write.Content = graph ? TCacheContent(TCacheGraph{graph}) : TCacheContent(TCachePlan{});
-            // A cacheable result replaces whatever plan its UID holds, but only the source it compiled from.
+            // A result replaces only the record it compiled from or rejected, and only a UID made for this attempt
+            // is inserted: a recompile never brings back a UID that went away.
             if (source) {
                 write.ExpectedEntries = {source->Info};
+            } else {
+                write.ExpectedEntries = rejected;
             }
-            if (!attempt.RevalidatePgCompatibility && insertOnMiss) {
+            if (attempt.NewUid && wantsInsert) {
                 write.OnMiss = onMiss;
             }
             if (rule.ExplicitPrepare && !graph) {
@@ -576,14 +584,12 @@ class TKqpCompileService : public TActorBootstrapped<TKqpCompileService> {
             }
             // A PREPARE compiled entirely from text can use its result after the source is evicted: under a
             // new UID, if nothing else answers the query by then. The evicted UID stays dead.
-            if (source && active.IsClientPrepare() && write.OnMiss == ECacheMissPolicy::InsertPrepared
+            if (source && active.IsClientPrepare() && !attempt.RevalidatePgCompatibility
                 && !attempt.StartedWithSourceGraph && attempt.SourceConfigGeneration == ConfigGeneration
                 && active.CanShareCompilation() && active.IsIntrestedInResult()
                 && !active.IsPastDeadline(TAppData::TimeProvider->Now()))
             {
-                auto copy = WithNewUid(result, *result.Query);
-                copy->CompiledAt = result.CompiledAt;
-                write.Republish = std::move(copy);
+                write.Republish = result.CopyWithUid(CreateGuidAsString(), *result.Query);
             }
         } else {
             return rule;
@@ -675,7 +681,7 @@ private:
             case TEvPipeCache::TEvDeliveryProblem::EventType:
                 break; // The scheduled database type check retries failed requests.
 
-            HFunc(TEvents::TEvWakeup, HandleWakeup);
+            HFunc(TEvents::TEvWakeup, HandleTtlTimer);
             cFunc(TEvents::TEvPoison::EventType, PassAway);
         default:
             Y_ABORT("TKqpCompileService: unexpected event 0x%08" PRIx32, ev->GetTypeRewrite());
@@ -981,8 +987,8 @@ private:
         }
 
         const auto& next = event.GetConfig().GetTableServiceConfig();
-        const bool limitsChanged = next.GetCompileQueryCacheSize() != TableServiceConfig.GetCompileQueryCacheSize()
-            || next.GetCompileQueryCacheTTLSec() != TableServiceConfig.GetCompileQueryCacheTTLSec();
+        const bool ttlChanged = next.GetCompileQueryCacheTTLSec() != TableServiceConfig.GetCompileQueryCacheTTLSec();
+        const bool limitsChanged = ttlChanged || next.GetCompileQueryCacheSize() != TableServiceConfig.GetCompileQueryCacheSize();
         auto diff = ShouldInvalidateCompileCache(TableServiceConfig, next);
         if (aliasesChanged || diff.has_value()) {
             YDB_LOG_NOTICE("Query cache was invalidated due to config change, config change differencer",
@@ -997,7 +1003,9 @@ private:
             const auto evicted = QueryCache->Configure(TableServiceConfig.GetCompileQueryCacheSize(),
                 TDuration::Seconds(TableServiceConfig.GetCompileQueryCacheTTLSec()));
             Counters->CompileQueryCacheEvicted->Add(evicted);
-            StartCheckQueriesTtlTimer();
+            if (ttlChanged) {
+                StartCheckQueriesTtlTimer();
+            }
         }
         YDB_LOG_INFO_CTX(*TlsActivationContext, "Updated config");
         UpdatePreCboGraphEnabled();
@@ -1147,6 +1155,7 @@ private:
             ev->Get()->UserRequestContext, std::move(ev->Get()->Orbit), std::move(compileServiceSpan),
             std::move(ev->Get()->TempTablesState), request.SplitCtx, std::move(request.SplitExpr), request.UsePessimisticLocks, request.CollectDiagnostics);
         compileRequest.Attempt.RevalidatePgCompatibility = !revalidateUid.empty();
+        compileRequest.Attempt.NewUid = !source && revalidateUid.empty();
         compileRequest.Attempt.RecompileByUid = compileRequest.Attempt.RevalidatePgCompatibility;
 
         if (source) {
@@ -1348,7 +1357,7 @@ private:
                 if (rule.Write) {
                     published = UpdateQueryCache(ctx, compileRequest, compileResult, *rule.Write);
                 }
-                const bool stored = published.Outcome != ECachePublication::None && published.Outcome != ECachePublication::Kept;
+                const bool stored = Stored(published.Outcome);
                 origin = PlanOrigin(published, compileRequest);
 
                 if (!isStale && PeepholeCache && compileRequest.Attempt.PeepholeLookup == PeepholeCache) {
@@ -1357,7 +1366,7 @@ private:
 
                 if (ev->Get()->ReplayMessage && !QueryReplayBackend->IsNull()) {
                     if (compileResult->Uid != compileRequest.Uid) {
-                        // Republished under a new UID (WithNewUid): replay the handle the client gets.
+                        // Republished under a new UID: replay the handle the client gets.
                         *ev->Get()->ReplayMessage = WithReplayQueryId(*ev->Get()->ReplayMessage, compileResult->Uid);
                     }
                     QueryReplayBackend->Collect(*ev->Get()->ReplayMessage);
@@ -1444,22 +1453,16 @@ private:
         QueryCache->EraseIfCurrent(request.Uid, request.PlanOrigin);
     }
 
-    void HandleTtlTimer(const TActorContext& ctx) {
-        YDB_LOG_DEBUG_CTX(ctx, "Received check queries TTL timeout");
-        TtlTimerScheduled = false;
-
-    void ReportCacheMiss(const TKqpDbCountersPtr& dbCounters) const {
-        if (QueryCache->CountsAccesses()) {
-            QueryCache->ReportLookup(dbCounters, false);
-        } else {
-            Counters->ReportQueryCacheHit(dbCounters, false);
+    void HandleTtlTimer(TEvents::TEvWakeup::TPtr& ev, const TActorContext& ctx) {
+        if (ev->Get()->Tag != TtlSchedule) {
+            return;  // a schedule a TTL change replaced
         }
-    }
-
-    void ReportLegacyEvictions(size_t evicted) const {
-        if (evicted && !QueryCache->CountsAccesses()) {
+        YDB_LOG_DEBUG_CTX(ctx, "Received check queries TTL timeout");
+        auto evicted = QueryCache->EraseExpiredQueries();
+        if (evicted != 0) {
             Counters->CompileQueryCacheEvicted->Add(evicted);
         }
+        ScheduleTtlSweep();
     }
 
     static void DeferUnpublishedPrepares(TKqpRequestsQueue::TJoinable& waiting, const TCachePublication& rule) {
@@ -1492,10 +1495,16 @@ private:
                 {"queryId", result->Query->SerializeToString()});
         }
         const bool plan = write.Content && !std::holds_alternative<TCacheQuery>(*write.Content);
-        if (published.Record && plan && request.CompileSettings.IsWarmupCompilation && !request.Attempt.RevalidatePgCompatibility) {
+        if (Stored(published.Outcome) && plan && request.CompileSettings.IsWarmupCompilation && !request.Attempt.RevalidatePgCompatibility) {
             QueryCache->MarkWarmupInsert(result->Uid);
         }
         return published;
+    }
+
+    // This result is what the UID holds now.
+    static bool Stored(ECachePublication outcome) {
+        return outcome == ECachePublication::Inserted || outcome == ECachePublication::Replaced
+            || outcome == ECachePublication::Unchanged || outcome == ECachePublication::Republished;
     }
 
     // The plan of an explicit PREPARE under the query key with the parameter types it inferred, so that an
@@ -1514,13 +1523,16 @@ private:
             queryParameterTypes->insert({param.GetName(), paramType});
         }
         query.SetQueryParameterTypes(queryParameterTypes);
-        return WithNewUid(result, std::move(query));
+        return result.CopyWithUid(CreateGuidAsString(), std::move(query));
     }
 
     // The record the executed plan came from, which a session that rejects the plan may invalidate: the plan
     // itself, or a graph this compilation stored or resumed from. Never a query-only record, which only keeps
     // a client's UID valid, nor a source that a private compilation left in place.
     static TQueryCacheEntryToken PlanOrigin(const TQueryCachePublication& published, const TKqpCompileRequest& request) {
+        if (!Stored(published.Outcome) && published.Outcome != ECachePublication::Kept) {
+            return {};
+        }
         const auto& record = published.Record;
         if (record.GetPlan()) {
             return record.GetToken();
@@ -1570,31 +1582,6 @@ private:
     }
 
 private:
-    // Only the top-level query_id: the query text or the plan may contain the old UID too.
-    static TString WithReplayQueryId(const TString& message, const TString& uid) {
-        NJson::TJsonValue json;
-        if (!NJson::ReadJsonTree(message, &json) || !json.IsMap()) {
-            return message;
-        }
-        json.InsertValue("query_id", uid);
-        return NJson::WriteJson(json, /*formatOutput=*/false);
-    }
-
-    static std::shared_ptr<TKqpCompileResult> WithNewUid(const TKqpCompileResult& result, TKqpQueryId query) {
-        const TString uid = CreateGuidAsString();
-        auto userView = result.ReplayMessageUserView;
-        if (userView) {
-            *userView = WithReplayQueryId(*userView, uid);  // the diagnostics name the published handle
-        }
-        auto copy = TKqpCompileResult::Make(uid, result.Status, result.Issues, result.MaxReadType,
-            result.CompilationDuration, std::move(query), result.CompileMeta, result.NeedToSplit, result.CommandTagName,
-            userView);
-        copy->AllowCache = result.AllowCache;
-        copy->UsedNewRbo = result.UsedNewRbo;
-        copy->PreparedQuery = result.PreparedQuery;
-        return copy;
-    }
-
     // TODO(anely-d): the separate typed plan can outlive a later replacement of the primary entry.
     // Revisit this alias with the cache key redesign.
     void ProcessQueue(const TActorContext& ctx) {
@@ -1657,13 +1644,16 @@ private:
         RequestsQueue.AddActiveRequest(std::move(request));
     }
 
-    // One sweep timer while a TTL is configured; a TTL turned off lets the scheduled one lapse.
+    // Starts the sweeps for the current TTL; a wakeup of the previous schedule finds a stale tag and stops.
     void StartCheckQueriesTtlTimer() {
-        if (TtlTimerScheduled || !TableServiceConfig.GetCompileQueryCacheTTLSec()) {
-            return;
+        ++TtlSchedule;
+        ScheduleTtlSweep();
+    }
+
+    void ScheduleTtlSweep() {
+        if (const auto ttl = TableServiceConfig.GetCompileQueryCacheTTLSec()) {
+            Schedule(TDuration::Seconds(ttl), new TEvents::TEvWakeup(TtlSchedule));
         }
-        TtlTimerScheduled = true;
-        Schedule(TDuration::Seconds(TableServiceConfig.GetCompileQueryCacheTTLSec()), new TEvents::TEvWakeup());
     }
 
     void Reply(const TActorId& sender, const TKqpCompileResult::TConstPtr& compileResult,
@@ -1758,7 +1748,7 @@ private:
     std::shared_ptr<const NPathAliasing::TPathNormalizer> PathNormalizer;
 
     ui64 ConfigGeneration = 0;
-    bool TtlTimerScheduled = false;
+    ui64 TtlSchedule = 0;
     TQueryServiceConfig QueryServiceConfig;
     TKqpSettings::TConstPtr KqpSettings;
     TIntrusivePtr<TModuleResolverState> ModuleResolverState;
@@ -1852,7 +1842,7 @@ TQueryCachePublication TKqpQueryCacheV1::Publish(const TKqpCompileResult::TConst
     if (it != Index.end()) {
         auto& item = const_cast<TItem&>(*it);
         if (!write.Accepts(item.Value.CompileResult)) {
-            return {};
+            return {.Record = item.Value.CompileResult, .Outcome = ECachePublication::Conflict};
         }
         if (!write.Content) {
             return {.Record = item.Value.CompileResult, .Outcome = ECachePublication::Kept};
@@ -1941,7 +1931,9 @@ void TKqpQueryCacheV1::ForgetLocked(const TItem& unlinked) {
 }
 
 void TKqpQueryCacheV1::RetireLocked(const TItem& item) {
+    // The same cost EraseByUidImpl releases: the plan and the replay.
     DecBytes(item.Value.CompileResult->PreparedQuery->ByteSize());
+    DecBytes(item.Value.ReplayMessage.size());
     CacheView.Erase(item.Value.CompileResult->Uid);
     EraseQueryIndex(*item.Value.CompileResult);
     auto indexIt = Index.find(item);
@@ -1952,7 +1944,12 @@ void TKqpQueryCacheV1::RetireLocked(const TItem& item) {
 
 size_t TKqpQueryCacheV1::Configure(size_t size, TDuration ttl) {
     TGuard<TAdaptiveLock> guard(Lock);
-    // V1 fixes the expiry of an entry when it is stored: the TTL applies to new entries.
+    // An entry stores its expiry as the last touch plus the TTL: move every expiry by the change, which keeps
+    // them in the LRU order the sweep relies on.
+    for (const auto& item : Index) {
+        auto& expiredAt = const_cast<TItem&>(item).Value.ExpiredAt;
+        expiredAt = expiredAt - Ttl + ttl;
+    }
     Ttl = ttl;
     List.SetMaxSize(size);
     size_t evicted = 0;
@@ -2044,9 +2041,9 @@ void TKqpQueryCacheV1::ReplaceLocked(TItem& item, const TKqpCompileResult::TCons
         // Preserve the existing text lookup when this prepared UID changes mode.
         QueryIndex.try_emplace(*compileResult->Query, compileResult->Uid);
         EraseQueryIndex(previous);
-        DecBytes(previous.PreparedQuery->ByteSize());
-        IncBytes(compileResult->PreparedQuery->ByteSize());
     }
+    DecBytes(previous.PreparedQuery->ByteSize());
+    IncBytes(compileResult->PreparedQuery->ByteSize());
     CacheView.Erase(previous.Uid);
     item.Value.Body = compileResult;
     CacheView.Insert(compileResult->Uid, compileResult, TInstant::Now());
@@ -2135,6 +2132,9 @@ TVector<TQueryCacheView::TEntry> TKqpQueryCacheV1::ListEntries() const {
 
 size_t TKqpQueryCacheV1::EraseExpiredQueries() {
     TGuard<TAdaptiveLock> guard(Lock);
+    if (!Ttl) {
+        return 0;
+    }
 
     auto prevSize = SizeImpl();
 

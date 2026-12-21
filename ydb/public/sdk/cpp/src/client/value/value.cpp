@@ -1,4 +1,5 @@
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/value/value.h>
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/value/embedding.h>
 
 #define INCLUDE_YDB_INTERNAL_H
 #include <ydb/public/sdk/cpp/src/client/impl/internal/value_helpers/helpers.h>
@@ -17,6 +18,7 @@
 
 #include <util/generic/mapfindptr.h>
 #include <util/generic/bitmap.h>
+#include <util/generic/float8.h>
 #include <util/string/builder.h>
 
 namespace NYdb::inline Dev {
@@ -3527,6 +3529,18 @@ TValueBuilder::TValueBuilder(const TType& type)
 TValue TValueBuilder::Build() {
     return Impl_->BuildValue();
 }
+
+namespace NValueHelpers::NPrivate {
+
+std::uint8_t EncodeFloat8E4M3(float value) noexcept {
+    return NFloat8Types::TFloat8E4M3(value).Bits;
+}
+
+std::uint8_t EncodeFloat8E5M2(float value) noexcept {
+    return NFloat8Types::TFloat8E5M2(value).Bits;
+}
+
+} // namespace NValueHelpers::NPrivate
 
 } // namespace NYdb
 

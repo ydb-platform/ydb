@@ -180,7 +180,7 @@ void TDqProgramBuilder::AddJoinFilters(TCallableBuilder& callableBuilder, TRunti
 
     TRuntimeNode::TList leftArgs;
     if (leftFilter || commonFilter) {
-        leftArgs = MakeRowArgs(leftInput, /*forceOptional=*/false);
+        leftArgs = MakeRowArgs(leftInput, ForceLeftOptional(joinKind));
     }
     TRuntimeNode::TList rightArgs;
     if (rightFilter || commonFilter) {

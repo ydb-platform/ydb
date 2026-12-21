@@ -157,7 +157,8 @@ namespace NKikimr::NStorage {
                 }
             }
         }
-        IssueScatterTask(std::move(prepare), [this, base, ballot, current, retryHigher](TEvGather *res) {
+        const ui64 knownGeneration = Max(base->GetGeneration(), layout->GetGeneration());
+        IssueScatterTask(std::move(prepare), [this, base, ballot, current, retryHigher, knownGeneration](TEvGather *res) {
             if (!current() || !res->HasPrepareStorageConfig()) {
                 throw TExRace() << "Root changed while preparing a configuration ballot";
             }
@@ -186,6 +187,11 @@ namespace NKikimr::NStorage {
             };
             if (!checkpoint || behind(prepared)) {
                 throw TExRace() << "Prepared checkpoint is behind the published configuration";
+            }
+            // An older promise may have been sent before its disk was replaced.
+            if (prepared.NeedsCheckpointSync && checkpoint->GetGeneration() > knownGeneration) {
+                InvokeOtherActor(*Self, &TDistributedConfigKeeper::ObserveVotingLayout, GetConfigVoters(*checkpoint));
+                return PrepareConfigBallot(retryHigher);
             }
             if (prepared.RetryPrepare && !retryHigher) {
                 throw TExNoQuorum() << "No majority for the new voting layout";
@@ -335,7 +341,7 @@ namespace NKikimr::NStorage {
                         return ReassignStateStorageNode(op.Command.GetReassignStateStorageNode());
 
                     case TQuery::kAdvanceGeneration:
-                        return AdvanceGeneration();
+                        return AdvanceGeneration(op.Command.GetAdvanceGeneration());
 
                     case TQuery::kFetchStorageConfig:
                         return FetchStorageConfig(op.Command.GetFetchStorageConfig());
@@ -550,8 +556,12 @@ namespace NKikimr::NStorage {
         }
     }
 
-    void TInvokeRequestHandlerActor::AdvanceGeneration() {
+    void TInvokeRequestHandlerActor::AdvanceGeneration(const TQuery::TAdvanceGeneration& request) {
         RunCommonChecks();
+        if (request.HasRestoreVoterBase() && (!Self->UsesConfigBallot(*Self->StorageConfig)
+                || TStorageConfigMeta(*Self->StorageConfig) != TStorageConfigMeta(request.GetRestoreVoterBase()))) {
+            throw TExRace() << "Voting configuration changed during disk recovery";
+        }
         NKikimrBlobStorage::TStorageConfig config = *Self->StorageConfig;
         StartProposition(&config);
     }
@@ -563,6 +573,9 @@ namespace NKikimr::NStorage {
         auto reply = [this, fresh = request.GetRequireFresh() && !Self->IsBridged()] {
             Finish(TResult::OK, std::nullopt, [&](auto *record) {
                 auto *response = record->MutableQueryConfig();
+                if (fresh && Self->UsesConfigBallot(*Self->StorageConfig)) {
+                    *response->MutableBallot() = Self->PreparedBallot->Ballot;
+                }
                 if (Self->StorageConfig) {
                     response->MutableConfig()->CopyFrom(*Self->StorageConfig);
                 }

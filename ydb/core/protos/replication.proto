@@ -27,6 +27,12 @@ message TReplicationDefaults {
         optional bool EnableSsl = 5 [default = true];
     }
 
+    // What one schema-sync object's failure fails; read at decision time.
+    enum ESchemaSyncErrorPolicy {
+        SCHEMA_SYNC_ERROR_POLICY_FAIL_OBJECT = 0; // only that object, rounds go on
+        SCHEMA_SYNC_ERROR_POLICY_FAIL_REPLICATION = 1; // the whole replication or round
+    }
+
     optional int32 RetentionPeriodSeconds = 1 [default = 86400]; // Bootstrap retention, 1d
     optional TSchemeOperationLimits SchemeOperationLimits = 2;
     optional TIamServiceControl IamServiceControl = 3;
@@ -51,6 +57,7 @@ message TReplicationDefaults {
     optional uint32 ChecksumHistoryLimit = 13 [default = 10];
     // Schema sync: a source version change starts a walk at most this often; other triggers are not limited.
     optional uint32 SchemaSyncMinVersionWalkIntervalSeconds = 14 [default = 60];
+    optional ESchemaSyncErrorPolicy SchemaSyncErrorPolicy = 15 [default = SCHEMA_SYNC_ERROR_POLICY_FAIL_OBJECT];
 }
 
 message TStaticCredentials {

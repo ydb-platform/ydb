@@ -1,10 +1,6 @@
 ydb/apps/bridge_skipper/acceptance/tests test_e2e.py.ExecutableTest.test_e17_black_holed_pile_with_slow_selfcheck
 ydb/core/blob_depot/ut BlobDepotAgentDisconnect.DisconnectOfUncreditedWaiterUnblocksNextWrite
 ydb/core/blobstorage/ddisk/ut_large TPersistentBufferBenchmark.Zero4KiBFill32GiBAndRestartSectorMap
-ydb/core/blobstorage/nodewarden/ut TBlobStorageWardenTest.DiskBallotCheckpointPreservesPromiseAcrossRestart
-ydb/core/blobstorage/nodewarden/ut TBlobStorageWardenTest.DiskBallotPreservesVoteAcrossRootChangeAndRestart
-ydb/core/blobstorage/nodewarden/ut TDistconfNodeRoleTest.RecoveredLayoutChangeNeedsPileLeaseQuorum
-ydb/core/blobstorage/nodewarden/ut TDistconfNodeRoleTest.StaleRootFindsVotingGroupWithoutWholeClusterMajority
 ydb/core/blobstorage/ut_blobstorage GroupAllocation.PartialDiskScopeMarkdown
 ydb/core/blobstorage/ut_blobstorage SpaceCheckForDiskReassign.Basic
 ydb/core/blobstorage/ut_blobstorage unittest.[*/*] chunk
@@ -30,6 +26,7 @@ ydb/core/blobstorage/ut_blobstorage/ut_blob_depot BlobDepotMoveData.SharedCopyOv
 ydb/core/blobstorage/ut_blobstorage/ut_blob_depot BlobDepotMoveData.TrashNotEmptyDuringCheckTrash
 ydb/core/blobstorage/ut_blobstorage/ut_blob_depot BlobDepotMoveData.ValueChainChangeNeedsAnotherPass
 ydb/core/blobstorage/ut_blobstorage/ut_blob_depot unittest.sole chunk
+ydb/core/blobstorage/ut_blobstorage/ut_bridge BridgeAddPile.BackupPileJoinsExportsAndBecomesPrimary
 ydb/core/blobstorage/ut_blobstorage/ut_bridge BridgeAddPile.RemoveUnprovisionedBackupAfterBootstrap
 ydb/core/blobstorage/ut_blobstorage/ut_bridge BridgeLocalLeases.RecoveredTakedownWaitsOutPileLease
 ydb/core/blobstorage/ut_blobstorage/ut_bridge BridgeRollback.RollbackAfterPileAddedAndRemoved
@@ -101,6 +98,7 @@ ydb/core/tx/replication/controller/ut_dst_creator TopicMirroring.PauseWhileConsu
 ydb/core/tx/replication/controller/ut_schema_change SchemaChangeBarrier.DroppedIndexIgnoresDelayedCompleteWorkerSet+GlobalConsistency
 ydb/core/tx/replication/controller/ut_schema_change SchemaChangeBarrier.DroppedIndexIgnoresDelayedCompleteWorkerSetAfterRestart+GlobalConsistency
 ydb/core/tx/replication/controller/ut_schema_change SchemaChangeBarrier.DroppedIndexIgnoresDelayedCompleteWorkerSetAfterRestart-GlobalConsistency
+ydb/core/tx/replication/controller/ut_schema_sync SchemaSyncDrop.FailedIndexStreamDropBacksOffAfterTableDropped
 ydb/core/tx/replication/service/ut_topic_reader RemoteTopicReader.RetentionGapAfterSessionStartWithLaterMessageReportsDataLoss
 ydb/core/tx/replication/service/ut_topic_reader RemoteTopicReader.RetentionGapAfterSessionStartWithoutLaterMessageFromNonZeroOffsetReportsDataLoss
 ydb/core/tx/replication/service/ut_topic_reader RemoteTopicReader.RetentionGapAfterSessionStartWithoutLaterMessageReportsDataLoss
@@ -116,6 +114,7 @@ ydb/mvp/oidc_proxy/ut Mvp.OidcWhoamiForward307
 ydb/public/sdk/cpp/src/client/federated_topic/ut BasicUsage.GetAllStartPartitionSessions
 ydb/public/sdk/cpp/src/client/federated_topic/ut BasicUsage.WriteSessionSwitchDatabases
 ydb/public/sdk/cpp/src/client/topic/ut Describe.DescribePartitionPermissions
+ydb/public/sdk/cpp/src/client/topic/ut TResetOffsetSdkTests.ResetLatestAllPartitionsCommitted
 ydb/public/sdk/cpp/src/client/topic/ut TxUsage.ReadRuleGeneration
 ydb/public/sdk/cpp/src/client/topic/ut unittest.[*/*] chunk
 ydb/public/sdk/cpp/src/client/topic/ut/with_direct_read_ut Describe.DescribePartitionPermissions

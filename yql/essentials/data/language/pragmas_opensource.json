@@ -2328,6 +2328,12 @@
     "max_values": 0
   },
   {
+    "name": "EmptyStructDistinctFix",
+    "allow_in_project_settings": false,
+    "min_values": 1,
+    "max_values": 1
+  },
+  {
     "name": "EnableSystemColumns",
     "allow_in_project_settings": false,
     "min_values": 1,

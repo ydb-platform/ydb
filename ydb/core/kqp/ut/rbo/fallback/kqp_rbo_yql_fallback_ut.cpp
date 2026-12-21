@@ -404,6 +404,58 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         }
     }
 
+    Y_UNIT_TEST_TWIN(HiddenRowIdInSetOperations, FallbackToYql) {
+        NKikimrConfig::TAppConfig appConfig;
+        auto* config = appConfig.MutableTableServiceConfig();
+        config->SetEnableNewRBO(true);
+        config->SetEnableFallbackToYqlOptimizer(FallbackToYql);
+        config->SetEnableFallbackOnRowTables(false);
+        config->SetEnableFallbackOnDML(false);
+        config->SetEnableFallbackOnMultipleStatements(false);
+        TKikimrRunner kikimr(TKikimrSettings(appConfig).SetWithSampleTables(false));
+        auto db = kikimr.GetTableClient();
+        const auto execute = [&](const TString& query) {
+            auto session = db.CreateSession().GetValueSync().GetSession();
+            return session.ExecuteDataQuery(query, TTxControl::BeginTx().CommitTx()).GetValueSync();
+        };
+        const TString first = "SELECT * FROM (SELECT 1 AS k, 10 AS __ydb_row_id) AS a ";
+        const TString second = "SELECT * FROM (SELECT 1 AS k, 20 AS __ydb_row_id) AS b";
+        const auto all = execute(first + "UNION ALL " + second + ";");
+        UNIT_ASSERT_C(all.IsSuccess(), all.GetIssues().ToString());
+        UNIT_ASSERT(!HasFallbackIssue(all.GetIssues()));
+        UNIT_ASSERT_VALUES_EQUAL(FormatResultSetYson(all.GetResultSet(0)), "[[1];[1]]");
+
+        const TString without = "SELECT * WITHOUT x FROM (SELECT 2 AS k, 20 AS __ydb_row_id, 3 AS x) AS b ";
+        for (const auto& query : {first + "UNION ALL " + without, without + "UNION ALL " + first}) {
+            const auto result = execute(query + "ORDER BY k;");
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            UNIT_ASSERT(!HasFallbackIssue(result.GetIssues()));
+            const auto rows = result.GetResultSet(0);
+            UNIT_ASSERT_VALUES_EQUAL(rows.ColumnsCount(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(rows.GetColumnsMeta().front().Name, "k");
+            UNIT_ASSERT_VALUES_EQUAL(FormatResultSetYson(rows), "[[1];[2]]");
+        }
+
+        const auto distinct = execute(first + "UNION " + second + ";");
+        const auto mixed = execute("SELECT 1 AS k, 10 AS __ydb_row_id UNION ALL " + second + ";");
+        // The same hidden name occupies different slots in [A, __ydb_row_id] and [__ydb_row_id, k].
+        const TString left = "SELECT * FROM (SELECT Just(1) AS A, 10 AS __ydb_row_id) AS l UNION ALL ";
+        const auto misaligned = execute(left + "SELECT * FROM (SELECT Just(20) AS __ydb_row_id, 2 AS k) AS r;");
+        const auto nested = execute("SELECT COALESCE(k, -1) AS v FROM (" + left +
+            "SELECT * WITHOUT x FROM (SELECT Just(20) AS __ydb_row_id, 2 AS k, 3 AS x) AS r) AS d ORDER BY v;");
+        for (const auto* result : {&distinct, &mixed, &misaligned, &nested}) {
+            UNIT_ASSERT_VALUES_EQUAL_C(result->IsSuccess(), FallbackToYql, result->GetIssues().ToString());
+            UNIT_ASSERT_VALUES_EQUAL(HasFallbackIssue(result->GetIssues()), FallbackToYql);
+            UNIT_ASSERT_STRING_CONTAINS(result->GetIssues().ToString(), "cannot preserve hidden columns");
+        }
+        if (FallbackToYql) {
+            UNIT_ASSERT_VALUES_EQUAL(FormatResultSetYson(distinct.GetResultSet(0)), "[[1]]");
+            UNIT_ASSERT_VALUES_EQUAL(mixed.GetResultSet(0).ColumnsCount(), 2);
+            UNIT_ASSERT_VALUES_EQUAL(misaligned.GetResultSet(0).ColumnsCount(), 2);
+            UNIT_ASSERT_VALUES_EQUAL(FormatResultSetYson(nested.GetResultSet(0)), "[[-1];[2]]");
+        }
+    }
+
     Y_UNIT_TEST_QUAD(ViewIndexRowTableFallback, FallbackOnRowTables, FallbackToYql) {
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);

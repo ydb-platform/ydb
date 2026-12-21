@@ -1106,7 +1106,7 @@ namespace NKikimr::NStorage {
                 ConfigRecoveryRequired = false;
             }
             ApplyCommittedStorageConfig(proposition.StorageConfig);
-            if (sameVoters && UsesConfigBallot(proposition.StorageConfig)
+            if (sameVoters && proposition.Mode == EPropositionMode::Normal && UsesConfigBallot(proposition.StorageConfig)
                     && VotingLayout.GetGeneration() == proposition.StorageConfig.GetGeneration()) {
                 PreparedBallot.emplace(TPreparedBallot{*proposition.Ballot, TStorageConfigMeta(proposition.StorageConfig)});
             }

@@ -50,6 +50,22 @@ Y_UNIT_TEST(RejectsInvalidModes) {
 
 } // Y_UNIT_TEST_SUITE(TestBitStringSemanticsPragma)
 
+Y_UNIT_TEST_SUITE(EmptyStructDistinctFixPragma) {
+Y_UNIT_TEST(RejectsInvalidModes) {
+    for (const auto& [query, expected] : std::initializer_list<std::pair<TString, TString>>{
+             {"PRAGMA EmptyStructDistinctFix; SELECT 1;", "Expected 1 argument for EmptyStructDistinctFix, but got 0"},
+             {"PRAGMA EmptyStructDistinctFix = 'other'; SELECT 1;", "Expected `legacy|fail|new' argument for: EmptyStructDistinctFix"},
+             {"PRAGMA EmptyStructDistinctFix('legacy', DEFAULT); SELECT 1;", "Expected `legacy|fail|new' argument for: EmptyStructDistinctFix"},
+             {"PRAGMA EmptyStructDistinctFix(DEFAULT, 'new'); SELECT 1;", "Expected `legacy|fail|new' argument for: EmptyStructDistinctFix"},
+             {"PRAGMA EmptyStructDistinctFix('legacy', 'new'); SELECT 1;", "Expected 1 argument for EmptyStructDistinctFix, but got 2"},
+         }) {
+        const auto result = SqlToYql(query);
+        UNIT_ASSERT(!result.IsOk());
+        UNIT_ASSERT_STRING_CONTAINS(Err2Str(result), expected);
+    }
+}
+} // Y_UNIT_TEST_SUITE(EmptyStructDistinctFixPragma)
+
 Y_UNIT_TEST_SUITE(SqlDynamicLibrary) {
 Y_UNIT_TEST(DeferredContentAndImportExpression) {
     NSQLTranslation::TTranslationSettings settings;

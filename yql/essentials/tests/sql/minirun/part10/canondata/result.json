@@ -636,14 +636,14 @@
         {
             "checksum": "b1ddd56ebe78455423f5b925714619ae",
             "size": 3442,
-            "uri": "https://storage.yandex-team.ru/get-devtools/1784117/a36308999b577137738c729bb4e9d4bd76dee6d9/resource.tar.gz#test.test_expr-spark_array_lambdas--Debug_/opt.yql"
+            "uri": "https://{canondata_backend}/1784117/a36308999b577137738c729bb4e9d4bd76dee6d9/resource.tar.gz#test.test_expr-spark_array_lambdas--Debug_/opt.yql"
         }
     ],
     "test.test[expr-spark_array_lambdas--Results]": [
         {
             "checksum": "828ec3fca3f5e71652595920ff4f57aa",
             "size": 12068,
-            "uri": "https://storage.yandex-team.ru/get-devtools/1784117/a36308999b577137738c729bb4e9d4bd76dee6d9/resource.tar.gz#test.test_expr-spark_array_lambdas--Results_/results.txt"
+            "uri": "https://{canondata_backend}/1784117/a36308999b577137738c729bb4e9d4bd76dee6d9/resource.tar.gz#test.test_expr-spark_array_lambdas--Results_/results.txt"
         },
         {
             "uri": "file://test.test_expr-spark_array_lambdas--Results_/extracted"

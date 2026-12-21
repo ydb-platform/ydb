@@ -369,6 +369,47 @@ Y_UNIT_TEST_SUITE(Donor) {
         UNIT_ASSERT_C(found, "acceptor slot must stay unchanged after rejected manual reassign");
     }
 
+    Y_UNIT_TEST(ReplicationFromMetadataOnlyDonor) {
+        TEnvironmentSetup env(true, TBlobStorageGroupType::ErasureMirror3of4);
+        env.EnableDonorMode();
+        env.CreateBoxAndPool(2, 1);
+        env.CommenceReplication();
+        env.Sim(TDuration::Seconds(30));
+
+        const ui32 groupId = env.GetGroups().front();
+        const auto info = env.GetGroupInfo(groupId);
+        const TString data = "metadata-only donor";
+        const TLogoBlobID id(1, 1, 1, 0, data.size(), 0);
+        env.PutBlob(groupId, id, data);
+        env.WaitForSync(info, id);
+
+        const auto checkMetadata = [&](const TVDiskID& vdiskId) {
+            env.WithQueueId(vdiskId, NKikimrBlobStorage::GetFastRead, [&](TActorId queue) {
+                using TVGet = TEvBlobStorage::TEvVGet;
+                auto result = env.SyncQueryFactory<TEvBlobStorage::TEvVGetResult>(queue, [&] {
+                    return TVGet::CreateExtremeIndexQuery(vdiskId, TInstant::Max(), NKikimrBlobStorage::FastRead,
+                        TVGet::EFlags::None, {}, {id});
+                });
+                UNIT_ASSERT_VALUES_EQUAL(result->Record.GetStatus(), NKikimrProto::OK);
+                UNIT_ASSERT_VALUES_EQUAL(result->Record.ResultSize(), 1);
+                const auto& item = result->Record.GetResult(0);
+                UNIT_ASSERT_VALUES_EQUAL(item.GetStatus(), NKikimrProto::OK);
+                UNIT_ASSERT_VALUES_EQUAL(item.PartsSize(), 1);
+                UNIT_ASSERT_VALUES_EQUAL(item.GetParts(0), 3);
+            });
+        };
+
+        // Mirror-3-of-4 assigns metadata starting at the end of the subgroup.
+        const auto donor = info->GetVDiskInSubgroup(info->Type.BlobSubgroupSize() - 1, id.Hash());
+        const auto actorId = info->GetActorId(donor);
+        checkMetadata(donor);
+        env.SettlePDisk(actorId);
+        CheckHasDonor(env, actorId, donor);
+
+        env.CommenceReplication();
+        checkMetadata(env.GetGroupInfo(groupId)->GetVDiskId(TVDiskIdShort(donor)));
+    }
+
     Y_UNIT_TEST(SkipBadDonor) {
         TEnvironmentSetup env{{
             .NodeCount = 8,
@@ -412,9 +453,13 @@ Y_UNIT_TEST_SUITE(Donor) {
         std::tie(nodeId, pdiskId, std::ignore) = DecomposeVDiskServiceId(vdiskActorId);
 
         ui32 donorRequestsCount = 0;
+        bool requestedFromPeers = false;
 
         env.Runtime->FilterFunction = [&](ui32 nodeId, std::unique_ptr<IEventHandle>& ev) {
-            if (ev->GetTypeRewrite() == TEvBlobStorage::EvVGet) {
+            if (ev->GetTypeRewrite() == TEvBlobStorage::EvGet) {
+                const auto* msg = ev->Get<TEvBlobStorage::TEvGet>();
+                requestedFromPeers |= msg->ReplicationTarget == 0;
+            } else if (ev->GetTypeRewrite() == TEvBlobStorage::EvVGet) {
                 Y_UNUSED(nodeId);
                 auto* msg = ev->Get<TEvBlobStorage::TEvVGet>();
 
@@ -433,6 +478,7 @@ Y_UNIT_TEST_SUITE(Donor) {
         env.CommenceReplication();
 
         UNIT_ASSERT_EQUAL(donorRequestsCount, 3);
+        UNIT_ASSERT_C(requestedFromPeers, "The acceptor must recover from peers through DSProxy after donor failures");
     }
 
     Y_UNIT_TEST(ContinueWithFaultyDonor) {
@@ -488,11 +534,8 @@ Y_UNIT_TEST_SUITE(Donor) {
 
                 TVDiskID vdid = VDiskIDFromVDiskID(msg->Record.GetVDiskID());
 
-                auto senderActor = env.Runtime->GetActor(ev->Sender);
-
-                auto senderType = senderActor->GetActivityType().GetName();
-
-                if (vdid == vdiskId && senderType == "BS_VDISK_REPL_PROXY") {
+                const auto* sender = env.Runtime->GetActor(ev->Sender);
+                if (vdid == vdiskId && sender && sender->GetActivityType() == NKikimrServices::TActivity::BS_VDISK_REPL_PROXY) {
                     if (respondError) {
                         // Will drop current request.
                         respondError = false;
@@ -513,6 +556,8 @@ Y_UNIT_TEST_SUITE(Donor) {
         };
 
         env.CommenceReplication();
+        UNIT_ASSERT(droppedDonorRequestsCount);
+        UNIT_ASSERT(succeededDonorRequestsCount);
     }
 
     Y_UNIT_TEST(ConsistentWritesWhenSwitchingToDonorMode) {

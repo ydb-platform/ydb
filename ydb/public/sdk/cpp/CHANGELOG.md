@@ -1,3 +1,5 @@
+* Fixed `TCmsClient::RemoveDatabase` reporting `Unknown database` after successfully removing the database used for the connection.
+
 ## v3.31.0
 
 * Added `TWriteSessionSettings::WriterName`. Write sessions and producers with a non-empty writer name export `ydb.topic.writer.sending.messages`, `ydb.topic.writer.sending.bytes`, `ydb.topic.writer.written.messages` and `ydb.topic.writer.session.errors` through the driver's metric registry, labeled with `topic` and `writer.name`. `sending.bytes` counts uncompressed message bodies and is published only when the registry's counters implement `NMetrics::IDeltaCounter`. With a metric registry, a writer name must be unique among the registry's named writers that are not closed: a write session with invalid settings or a taken name closes with `BAD_REQUEST` and exports nothing, `CreateProducer` with a taken name throws `TContractViolation`, and the name is free again when the write session or producer is closed or destroyed. A producer counts its partition-inactive retries and its terminal stop in `session.errors`, not the retries of its internal sessions; federated write sessions export no writer metrics.

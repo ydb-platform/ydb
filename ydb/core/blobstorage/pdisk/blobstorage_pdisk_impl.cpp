@@ -1193,9 +1193,8 @@ void TPDisk::SendChunkReadError(const TIntrusivePtr<TChunkRead>& read, TStringSt
         {"marker", "BPD01"},
         {"reqId", read->ReqId});
 
-    THolder<NPDisk::TEvChunkReadResult> result = NActors::MakeEventHolder<NPDisk::TEvChunkReadResult>(status,
-            read->ChunkIdx, read->Offset, read->Cookie, GetStatusFlags(read->Owner, read->OwnerGroupType), error.Str());
-    PCtx->ActorSystem->Send(read->Sender, result.Release());
+    PCtx->ActorSystem->Send(read->Sender, NActors::NewEvent<NPDisk::TEvChunkReadResult>(status,
+            read->ChunkIdx, read->Offset, read->Cookie, GetStatusFlags(read->Owner, read->OwnerGroupType), error.Str()));
     read->IsReplied = true;
     Mon.GetReadCounter(read->PriorityClass)->CountResponse();
 }

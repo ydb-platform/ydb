@@ -1846,9 +1846,8 @@ public:
 
     void ErrorHandle(NPDisk::TEvChunkRead::TPtr &ev) {
         const NPDisk::TEvChunkRead &evChunkRead = *ev->Get();
-        THolder<NPDisk::TEvChunkReadResult> result = NActors::MakeEventHolder<NPDisk::TEvChunkReadResult>(NKikimrProto::CORRUPTED,
-            evChunkRead.ChunkIdx, evChunkRead.Offset, evChunkRead.Cookie, 0, "PDisk is in error state");
-        Send(ev->Sender, result.Release());
+        Send(ev->Sender, NActors::NewEvent<NPDisk::TEvChunkReadResult>(NKikimrProto::CORRUPTED,
+            evChunkRead.ChunkIdx, evChunkRead.Offset, evChunkRead.Cookie, 0, "PDisk is in error state"));
     }
 
     void ErrorHandle(NPDisk::TEvChunkWriteRaw::TPtr ev) {

@@ -230,12 +230,10 @@ class TIndexMergerActor : public TActorBootstrapped<TIndexMergerActor> {
             {"marker", "BSFS03"},
             {"type", (ui64)type});
 
-        auto msg = NActors::MakeEventUnique<NPDisk::TEvChunkReserve>(
+        Send(PDiskCtx->PDiskId, NActors::NewEvent<NPDisk::TEvChunkReserve>(
             PDiskCtx->Dsk->Owner,
             PDiskCtx->Dsk->OwnerRound,
-            1);
-
-        Send(PDiskCtx->PDiskId, msg.release(), 0, (ui64)type);
+            1), 0, (ui64)type);
         ++ReservesInFlight;
     }
 

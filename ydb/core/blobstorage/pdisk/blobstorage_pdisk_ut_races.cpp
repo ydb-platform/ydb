@@ -361,8 +361,7 @@ Y_UNIT_TEST_SUITE(TPDiskRaces) {
                     break;
                 case EMockState::InitFinished:
                     {
-                        auto evSlay = NActors::MakeEventHolder<NPDisk::TEvSlay>(mocks[i].VDiskID, mocks[i].OwnerRound++, 0, 0);
-                        testCtx.Send(evSlay.Release());
+                        testCtx.Send(NActors::NewEvent<NPDisk::TEvSlay>(mocks[i].VDiskID, mocks[i].OwnerRound++, 0, 0));
                         mockState[i] = EMockState::KillStarted;
                     }
                     break;
@@ -374,8 +373,7 @@ Y_UNIT_TEST_SUITE(TPDiskRaces) {
                     break;
                 case EMockState::Empty: case EMockState::KillFinished:
                     {
-                        auto evInit = NActors::MakeEventHolder<NPDisk::TEvYardInit>(mocks[i].OwnerRound++, mocks[i].VDiskID, testCtx.TestCtx.PDiskGuid);
-                        testCtx.Send(evInit.Release());
+                        testCtx.Send(NActors::NewEvent<NPDisk::TEvYardInit>(mocks[i].OwnerRound++, mocks[i].VDiskID, testCtx.TestCtx.PDiskGuid));
                         mockState[i] = EMockState::InitStarted;
                     }
                     break;

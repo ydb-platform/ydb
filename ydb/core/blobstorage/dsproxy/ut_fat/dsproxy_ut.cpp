@@ -2085,10 +2085,8 @@ class TTestBlobStorageProxyGarbageCollectHuge : public TTestBlobStorageProxy {
                 for (ui64 idx = 0; idx < doNotKeepCount; ++idx) {
                     doNotKeep->emplace_back(123, 1, idx, 0, 100500, 1);
                 }
-                auto ev = NActors::MakeEventUnique<TEvBlobStorage::TEvCollectGarbage>(
-                    123, 3, 0, true, 2, 0, keep.release(), doNotKeep.release(), TInstant::Max());
-
-                ctx.Send(Proxy, ev.release());
+                ctx.Send(Proxy, NActors::NewEvent<TEvBlobStorage::TEvCollectGarbage>(
+                    123, 3, 0, true, 2, 0, keep.release(), doNotKeep.release(), TInstant::Max()));
                 break;
             }
             case 10:

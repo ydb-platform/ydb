@@ -48,12 +48,10 @@ class TMetadataActor : public TActor<TMetadataActor> {
 
         TLsnSeg seg = LogCtx->LsnMngr->AllocLsnForLocalUse();
 
-        auto msg = NActors::MakeEventUnique<NPDisk::TEvLog>(LogCtx->PDiskCtx->Dsk->Owner,
+        Send(LogCtx->LoggerId, NActors::NewEvent<NPDisk::TEvLog>(LogCtx->PDiskCtx->Dsk->Owner,
             LogCtx->PDiskCtx->Dsk->OwnerRound, TLogSignature::SignatureMetadata,
             commitRecord, data, seg, nullptr, TWriteSource::MetadataCommit,
-            NPDisk::TEvLog::TCallback());
-
-        Send(LogCtx->LoggerId, msg.release());
+            NPDisk::TEvLog::TCallback()));
 
         CommitInFlight = true;
     }

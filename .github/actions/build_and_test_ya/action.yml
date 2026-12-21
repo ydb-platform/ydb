@@ -84,6 +84,14 @@ runs:
         sudo -n sysctl -w fs.pipe-user-pages-hard=0
         sysctl fs.pipe-user-pages-soft fs.pipe-user-pages-hard fs.pipe-max-size
 
+    - name: Prepare tmp
+      shell: bash
+      run: |
+        export TMP_DIR=$(pwd)/tmp
+        rm -rf "$TMP_DIR"
+        mkdir -p "$TMP_DIR"
+        echo "TMP_DIR=$TMP_DIR" >> "$GITHUB_ENV"
+
     - name: Prepare folder prefix
       id: prepare_prefix
       shell: bash
@@ -186,10 +194,7 @@ runs:
 
         echo "$(pwd)/ydb/ci/scripts" >> $GITHUB_PATH
 
-        export TMP_DIR=$(pwd)/tmp
-        rm -rf $TMP_DIR
-        mkdir -p $TMP_DIR
-        echo "TMP_DIR=$TMP_DIR" >> $GITHUB_ENV
+        mkdir -p "$TMP_DIR"
 
         # The whole dir will be uploaded to s3 with public (=wild internet) ACL
         export PUBLIC_DIR=$TMP_DIR/results
@@ -1025,8 +1030,4 @@ runs:
         set -x
         if [ -n "${TMP_DIR:-}" ]; then
           rm -rf "$TMP_DIR"
-        fi
-        # s3cmd config is created before TMP_DIR exists
-        if [ -n "${S3CMD_CONFIG:-}" ]; then
-          rm -f "$S3CMD_CONFIG"
         fi

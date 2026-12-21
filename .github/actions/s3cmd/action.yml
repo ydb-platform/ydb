@@ -25,7 +25,11 @@ runs:
     - name: configure s3cmd
       shell: bash
       run: |
-        export S3CMD_CONFIG=$(mktemp)
+        if [ -d "${TMP_DIR:-}" ]; then
+          export S3CMD_CONFIG=$(mktemp "$TMP_DIR/s3cmd_XXXXXX")
+        else
+          export S3CMD_CONFIG=$(mktemp)
+        fi
         echo "S3CMD_CONFIG=$S3CMD_CONFIG" >> $GITHUB_ENV
         cat <<EOF > $S3CMD_CONFIG
         [default]

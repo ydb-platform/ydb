@@ -172,9 +172,8 @@ Y_UNIT_TEST_SUITE(TLocalTopicReadSession) {
         const auto altered =
             TopicClient->AlterTopic(topicPath, TAlterTopicSettings().SetSupportedCodecs({ ECodec::KAFKA_BATCH })).GetValue(TEST_TIMEOUT);
         UNIT_ASSERT_VALUES_EQUAL_C(altered.GetStatus(), EStatus::SUCCESS, altered.GetIssues().ToString());
-        WriteTopicMessages({"committed", "remaining"},
-            WriteSettings(topicPath).Codec(ECodec::KAFKA_BATCH)
-                .BatchFlushMessageCount(2).BatchFlushInterval(TDuration::Hours(1)));
+        WriteTopicMessages({ "committed", "remaining" },
+            WriteSettings(topicPath).Codec(ECodec::KAFKA_BATCH).BatchFlushMessageCount(2).BatchFlushInterval(TDuration::Hours(1)));
         AssertTopicEndOffset(2, topicPath);
         const auto committed = TopicClient->CommitOffset(topicPath, 0, CONSUMER, 1).GetValue(TEST_TIMEOUT);
         UNIT_ASSERT_VALUES_EQUAL_C(committed.GetStatus(), EStatus::SUCCESS, committed.GetIssues().ToString());

@@ -235,6 +235,9 @@ public:
         }
         size_t ackEach = 0;
         while (stream->Read(&request) && request.has_write_request()) {
+            if (producerId == "retry-write" && ++RetryWrites == 1) {
+                return {grpc::StatusCode::UNAVAILABLE, "Disconnect without ACK"};
+            }
             response.Clear();
             response.set_status(Ydb::StatusIds::SUCCESS);
             for (const auto& message : request.write_request().messages()) {
@@ -263,8 +266,7 @@ public:
                         return {grpc::StatusCode::INVALID_ARGUMENT, "Split child should receive only the unconfirmed suffix"};
                     }
                     SuffixResentAt.store(std::chrono::steady_clock::now());
-                } else if ((producerId == "retry-write" && ++RetryWrites == 1)
-                    || (producerId == "reconnect-written" && reconnectStream == 1)) {
+                } else if (producerId == "reconnect-written" && reconnectStream == 1) {
                     return {grpc::StatusCode::UNAVAILABLE, "Disconnect without ACK"};
                 } else if (producerId == "withhold-ack") {
                     WithheldWrite.TrySetValue();
@@ -878,6 +880,7 @@ Y_UNIT_TEST_SUITE(WriterMetrics) {
         TTopicClient client(driver);
         // The three messages leave in one write request, so all of them are in flight when the stream breaks.
         auto writer = client.CreateWriteSession(WriteSettings("retry-write", "retry")
+            .Codec(ECodec::KAFKA_BATCH)
             .BatchFlushInterval(TDuration::Hours(1)).BatchFlushMessageCount(3)
             .RetryPolicy(IRetryPolicy::GetFixedIntervalPolicy(TDuration::Hours(1), TDuration::Hours(1))));
 

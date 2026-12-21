@@ -14539,7 +14539,8 @@ void TMaterializedIndexBackup::SwapIndexFiles(const NBackup::TMetadata& metadata
 
 void TMaterializedIndexBackup::RestoreTables(Ydb::Import::ImportFromS3Settings::IndexPopulationMode mode,
         EIndexImportScenario scenario) {
-    const bool noIndexIVs = scenario == EIndexImportScenario::NoIndexIVsInMapping;
+    const bool missingIndexIV = scenario == EIndexImportScenario::NoIndexIVsInMapping
+        || scenario == EIndexImportScenario::OneIndexIVMissing;
     // Exercise both restore engines on the same backup.
     for (const bool directImport : {false, true}) {
         Runtime.GetAppData().FeatureFlags.SetEnableDataShardDirectPartImport(directImport);
@@ -14583,7 +14584,7 @@ void TMaterializedIndexBackup::RestoreTables(Ydb::Import::ImportFromS3Settings::
             UNIT_ASSERT_VALUES_EQUAL(indexBuilds, 0);
             continue;
         }
-        if (noIndexIVs && mode == Ydb::Import::ImportFromS3Settings::INDEX_POPULATION_MODE_IMPORT) {
+        if (missingIndexIV && mode == Ydb::Import::ImportFromS3Settings::INDEX_POPULATION_MODE_IMPORT) {
             const auto result = TestGetImport(Runtime, TxId, "/MyRoot", Ydb::StatusIds::CANCELLED);
             UNIT_ASSERT_C(result.DebugString().Contains("no index IV in schema mapping"), result.DebugString());
             UNIT_ASSERT_VALUES_EQUAL(indexBuilds, 0);
@@ -14591,10 +14592,8 @@ void TMaterializedIndexBackup::RestoreTables(Ydb::Import::ImportFromS3Settings::
         }
         const auto result = TestGetImport(Runtime, TxId, "/MyRoot", Ydb::StatusIds::SUCCESS);
         UNIT_ASSERT_C(result.GetResponse().GetEntry().GetIssues().empty(), result.DebugString());
-        // Without index IVs AUTO mode must fall back to building the indexes
-        const bool expectBuild = mode == Ydb::Import::ImportFromS3Settings::INDEX_POPULATION_MODE_BUILD || noIndexIVs;
-        const size_t expectedBuilds = expectBuild ? IndexNames.size() : size_t(scenario == EIndexImportScenario::OneIndexIVMissing);
-        UNIT_ASSERT_VALUES_EQUAL(indexBuilds, expectedBuilds);
+        const bool expectBuild = mode == Ydb::Import::ImportFromS3Settings::INDEX_POPULATION_MODE_BUILD || missingIndexIV;
+        UNIT_ASSERT_VALUES_EQUAL(indexBuilds, expectBuild ? IndexNames.size() : 0);
 
         TestDescribeResult(DescribePath(Runtime, restoredPath), {NLs::PathExist, NLs::IndexesCount(2)});
         CheckRestoredRows(Runtime, restoredPath, "", 3);
@@ -14785,7 +14784,7 @@ void ExportImportComplexIndex(bool isFs, NKikimrSchemeOp::EIndexType type, const
         UNIT_ASSERT_VALUES_EQUAL(prefixes.erase(missing), 1);
         storage.WriteEncrypted(path, mapping.Serialize(), iv);
         checkRejected("/MyRoot/PartialImport", missing);
-        checkRestored("/MyRoot/PartialAuto", TSettings::INDEX_POPULATION_MODE_AUTO, {"index1"});
+        checkRestored("/MyRoot/PartialAuto", TSettings::INDEX_POPULATION_MODE_AUTO, {"index1", "z_global", "zz_global"});
 
         prefixes.clear(); // Older backups have no directory mapping.
         storage.WriteEncrypted(path, mapping.Serialize(), iv);
@@ -15079,8 +15078,10 @@ Y_UNIT_TEST_SUITE(TEncryptedMaterializedIndexTests) {
             {.ExportEvent = EIndexExportEvent::ChangefeedDuringExport});
     }
 
-    Y_UNIT_TEST(OneMissingIndexIVOnlyRebuildsThatIndex) {
-        ExportImportMaterializedIndexes(true, true, Ydb::Import::ImportFromS3Settings::INDEX_POPULATION_MODE_AUTO,
+    Y_UNIT_TEST_FLAG(OneMissingIndexIV, Auto) {
+        ExportImportMaterializedIndexes(true, true,
+            Auto ? Ydb::Import::ImportFromS3Settings::INDEX_POPULATION_MODE_AUTO
+                 : Ydb::Import::ImportFromS3Settings::INDEX_POPULATION_MODE_IMPORT,
             {.ImportScenario = EIndexImportScenario::OneIndexIVMissing});
     }
 

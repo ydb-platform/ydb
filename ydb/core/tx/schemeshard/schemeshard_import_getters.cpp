@@ -541,6 +541,12 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
         GetObject(PermissionsKey, result.GetResult().GetContentLength());
     }
 
+    void FallBackToIndexBuild() {
+        // NeedToBuildIndexes checks for an empty list to rebuild the whole table's indexes.
+        ImportInfo->Items.at(ItemIdx).MaterializedIndexes.clear();
+        StartDownloadingChangefeeds();
+    }
+
     void HandleIndex(TEvExternalStorage::TEvHeadObjectResponse::TPtr& ev) {
         const auto& result = ev->Get()->Result;
 
@@ -549,21 +555,10 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
             {"result", result},
         );
 
-        const bool canSkip = IndexPopulationMode != Ydb::Import::ImportFromS3Settings::INDEX_POPULATION_MODE_IMPORT;
-        auto skipIndex = [&]() {
-            Y_ABORT_UNLESS(ItemIdx < ImportInfo->Items.size());
-            auto& item = ImportInfo->Items.at(ItemIdx);
-            const TString name(TStringBuf(IndexImplTablePrefixes.at(IndexCheckedMaterializedIndexImplTable).ImplTablePrefix).Before('/'));
-            IndexesToRebuild.insert(name);
-            EraseIf(item.MaterializedIndexes, [&](const auto& entry) {
-                return TStringBuf(entry.first.ImplTablePrefix).Before('/') == name;
-            });
-            DownloadMaterializedIndexes();
-        };
-
+        const bool canRebuild = IndexPopulationMode == Ydb::Import::ImportFromS3Settings::INDEX_POPULATION_MODE_AUTO;
         if (NoObjectFound(result.GetError().GetErrorType())) {
-            if (canSkip) {
-                return skipIndex();
+            if (canRebuild) {
+                return FallBackToIndexBuild();
             }
             return Reply(Ydb::StatusIds::BAD_REQUEST,
                 TStringBuilder() << CurrentMaterializedIndexSchemeKey()
@@ -576,12 +571,12 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
         Y_ABORT_UNLESS(IndexCheckedMaterializedIndexImplTable < IndexImplTablePrefixes.size());
         if (Key && !IndexImplTablePrefixes[IndexCheckedMaterializedIndexImplTable].IV) {
             // Index data cannot be decrypted without its IV
-            if (canSkip) {
-                YDB_LOG_NOTICE("No index IV in schema mapping, index will be rebuilt",
+            if (canRebuild) {
+                YDB_LOG_NOTICE("No index IV in schema mapping, rebuilding all indexes of the table",
                     {"self", SelfId()},
                     {"key", CurrentMaterializedIndexSchemeKey()},
                 );
-                return skipIndex();
+                return FallBackToIndexBuild();
             }
             return Reply(Ydb::StatusIds::BAD_REQUEST,
                 TStringBuilder() << CurrentMaterializedIndexSchemeKey() << ": no index IV in schema mapping");
@@ -1197,7 +1192,7 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
                         if (strict) {
                             return Reply(Ydb::StatusIds::BAD_REQUEST, TStringBuilder() << "Missing index export prefix in schema mapping: " << index.ImplTablePrefix);
                         }
-                        IndexesToRebuild.emplace(name);
+                        return FallBackToIndexBuild();
                     }
                 }
             }
@@ -1208,7 +1203,7 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
                     if (strict) {
                         return Reply(Ydb::StatusIds::BAD_REQUEST, TStringBuilder() << MetadataKey << ": " << issue);
                     }
-                    return StartDownloadingChangefeeds();
+                    return FallBackToIndexBuild();
                 }
             }
             IndexImplTablePrefixes.assign(indexes->begin(), indexes->end());

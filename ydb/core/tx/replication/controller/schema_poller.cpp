@@ -469,13 +469,7 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
             return;
         }
         if (!result.IsSuccess()) {
-            if (req.Disputed && !Result->DisputedCreation) {
-                Result->DisputedCreation = req.SrcPath;
-            }
-            if (!Result->UndescribedFollowed) {
-                Result->UndescribedFollowed = req.SrcPath;
-            }
-            return MaybeDone();
+            return StreamUnverified(req);
         }
         // TxIds repeat across databases: the changefeed counts only on the listed creation.
         const auto& created = NYdb::TProtoAccessor::GetProto(result.GetTableDescription()).self().created_at();
@@ -498,6 +492,16 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
             return changefeed.GetName() == req.ExpectedStream;
         })) {
             NoteMissingStream(req, "changefeed");
+        }
+        MaybeDone();
+    }
+
+    void StreamUnverified(const TRequest& req) {
+        if (req.Disputed && !Result->DisputedCreation) {
+            Result->DisputedCreation = req.SrcPath;
+        }
+        if (!Result->UndescribedFollowed) {
+            Result->UndescribedFollowed = req.SrcPath;
         }
         MaybeDone();
     }
@@ -951,6 +955,8 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
             // Only the listing says the known object was replaced: it may be stale, so decide nothing this round.
             VanishedObjects.insert(req.ObjectIdx);
             SeenObjects.erase(req.SrcPath);
+        } else if (Known.contains(std::make_pair(seen.SrcPath, seen.Identity))) {
+            KeepUndescribed(req); // no source identity is adopted on it
         }
         MaybeDone();
     }
@@ -1036,6 +1042,9 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
             }
             if (req->Kind == EKind::CheckKnown) {
                 return Unchecked(*req, status);
+            }
+            if (req->Kind == EKind::DescribeTable && req->ExpectedStream) {
+                return StreamUnverified(*req);
             }
             return Undescribed(*req, status);
         }

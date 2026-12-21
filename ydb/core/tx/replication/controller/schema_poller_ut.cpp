@@ -2258,6 +2258,30 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
         UNIT_ASSERT(FindTable(*result, "/Root/app/t").SrcPath);
     }
 
+    // A partial round left by exhausted describe retries or timeouts adopts no identity on a followed object.
+    Y_UNIT_TEST(PartialRoundDescribeErrorsLeaveFollowedUndescribed) {
+        using EKind = TReplication::ETargetKind;
+        TFixture f;
+        f.State->Dirs["/Root/app"] = {Entry("t", EType::Table, 10, 20), Entry("topic", EType::Topic, 10, 30)};
+        f.State->Tables["/Root/app/t"] = TableProto(false);
+        f.State->Topics["/Root/app/topic"] = CreatedAt(TopicProto(1), 30);
+        f.State->Errors["topic:/Root/app/topic"] = TDeque<NYdb::EStatus>(20, NYdb::EStatus::UNAVAILABLE);
+
+        auto result = f.Run(f.TopicRequest({{"/Root/app/topic", "30", EKind::Topic}}));
+        UNIT_ASSERT_C(result->Success, result->Error);
+        UNIT_ASSERT_STRING_CONTAINS(result->Error, "/Root/app/topic");
+        UNIT_ASSERT(FindTable(*result, "/Root/app/topic").Undescribed);
+        UNIT_ASSERT_VALUES_EQUAL(result->UndescribedFollowed, "/Root/app/topic");
+
+        f.State->Errors.erase("topic:/Root/app/topic");
+        f.State->Silent.insert("table:/Root/app/t");
+        result = f.Run(f.TopicRequest({{"/Root/app/t", "20", EKind::Table, "feed"}, {"/Root/app/topic", "30", EKind::Topic}}));
+        UNIT_ASSERT_C(result->Success, result->Error);
+        UNIT_ASSERT_VALUES_EQUAL(result->UndescribedFollowed, "/Root/app/t");
+        UNIT_ASSERT_VALUES_EQUAL(result->MissingStream, "");
+        UNIT_ASSERT(!result->Error);
+    }
+
     // B lists the table, A answers DescribeTable with the changefeed: same TxId, another plan step proves nothing.
     Y_UNIT_TEST(ExpectedChangefeedCountsOnlyOnTheListedCreation) {
         TFixture f;

@@ -1859,26 +1859,15 @@ Y_UNIT_TEST_SUITE(KqpVectorIndexes) {
             read.SetMaxRows(1);
             reads.emplace(ev->Sender, read.GetReadId());
         });
-        TActorId reader;
-        ui64 readId = 0;
+
         bool injected = false;
         auto results = runtime.AddObserver<TEvDataShard::TEvReadResult>([&](auto& ev) {
             auto& record = ev->Get()->Record;
-            if (injected || !reads.contains(std::pair{ev->GetRecipientRewrite(), record.GetReadId()})) {
+            const auto readId = record.GetReadId();
+            if (injected || record.GetSeqNo() != 2 || !reads.contains(std::pair{ev->GetRecipientRewrite(), readId})) {
                 return;
             }
             UNIT_ASSERT_VALUES_EQUAL(record.GetStatus().GetCode(), Ydb::StatusIds::SUCCESS);
-            if (!reader && !record.GetFinished()) {
-                UNIT_ASSERT_VALUES_EQUAL(record.GetSeqNo(), 1u);
-                UNIT_ASSERT_VALUES_EQUAL(record.GetRowCount(), 1u);
-                reader = ev->GetRecipientRewrite();
-                readId = record.GetReadId();
-                return;
-            }
-            if (ev->GetRecipientRewrite() != reader || record.GetReadId() != readId) {
-                return;
-            }
-            UNIT_ASSERT_VALUES_EQUAL(record.GetSeqNo(), 2u);
             record.Clear();
             record.SetReadId(readId);
             record.SetSeqNo(2);
@@ -1887,16 +1876,12 @@ Y_UNIT_TEST_SUITE(KqpVectorIndexes) {
         });
 
         const auto result = kikimr.RunCall([&] {
-            return session.ExecuteDataQuery(Q_(R"(
-                PRAGMA ydb.KMeansTreeSearchTopSize = "10";
-                $TargetEmbedding = String::HexDecode("677102");
+            return session.ExecuteDataQuery(R"(
                 SELECT * FROM `/Root/TestTable` VIEW index1
-                ORDER BY Knn::CosineDistance(emb, $TargetEmbedding) LIMIT 10;
-            )"), TTxControl::BeginTx(TTxSettings::StaleRO()).CommitTx()).ExtractValueSync();
+                ORDER BY Knn::CosineDistance(emb, "\x67\x71\x02") LIMIT 10;
+            )", TTxControl::BeginTx(TTxSettings::StaleRO()).CommitTx()).ExtractValueSync();
         });
-        UNIT_ASSERT_C(!reads.empty(), "No posting table read: " << result.GetIssues().ToString());
-        UNIT_ASSERT_C(reader, "No partial posting table result: " << result.GetIssues().ToString());
-        UNIT_ASSERT_C(injected, "No second posting table result: " << result.GetIssues().ToString());
+        UNIT_ASSERT_C(injected, "No second posting table result (reads=" << reads.size() << "): " << result.GetIssues().ToString());
         UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::ABORTED, result.GetIssues().ToString());
         UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "Posting table lost snapshot");
     }

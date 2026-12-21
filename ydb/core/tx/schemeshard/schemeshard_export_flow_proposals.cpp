@@ -988,7 +988,6 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> DropPropose(
 
     auto& drop = *modifyScheme.MutableDrop();
     drop.SetName(ToString(itemIdx));
-    drop.SetId(exportInfo.Items.at(itemIdx).DropPathId.LocalPathId);
 
     return propose;
 }
@@ -1010,7 +1009,6 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> DropPropose(
 
     auto& drop = *modifyScheme.MutableDrop();
     drop.SetName(Sprintf("export-%" PRIu64, exportInfo.Id));
-    drop.SetId(exportInfo.ExportPathId.LocalPathId);
 
     return propose;
 }

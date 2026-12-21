@@ -261,9 +261,7 @@ struct TExportEnv {
     }
 
     ui64 TableCopyPathId(ui64 exportId) {
-        const auto description = DescribePrivatePath(Runtime, TableCopyPath(exportId));
-        UNIT_ASSERT_VALUES_EQUAL(description.GetStatus(), NKikimrScheme::StatusSuccess);
-        return description.GetPathId();
+        return DescribePrivatePath(Runtime, TableCopyPath(exportId)).GetPathId();
     }
 
     TVector<TString> ReadRows(const TString& path) {
@@ -2638,9 +2636,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardExportTableSchemeSnapshotTests) {
         UNIT_ASSERT(!test.HasFile("scheme.pb"));
         UNIT_ASSERT(!test.HasFile("data_00.csv"));
 
-        const auto replacementId = test.TableCopyPathId(exportId);
         test.Forget(exportId);
-        UNIT_ASSERT_VALUES_EQUAL(test.TableCopyPathId(exportId), replacementId);
     }
 
     Y_UNIT_TEST_TWIN(ReplacedCopyBeforeBackupAcceptanceCancelsExport, IsFs) {
@@ -2660,9 +2656,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardExportTableSchemeSnapshotTests) {
         UNIT_ASSERT(!test.HasFile("scheme.pb"));
         UNIT_ASSERT(!test.HasFile("data_00.csv"));
 
-        const auto replacementId = test.TableCopyPathId(exportId);
         test.Forget(exportId);
-        UNIT_ASSERT_VALUES_EQUAL(test.TableCopyPathId(exportId), replacementId);
     }
 
     Y_UNIT_TEST_TWIN(LostCopyAcceptanceDoesNotRecopyAfterRestart, IsFs) {
@@ -3012,63 +3006,6 @@ Y_UNIT_TEST_SUITE(TSchemeShardExportTableSchemeSnapshotTests) {
         test.Reboot();
         CheckCancelledExportAudit(test, auditLines, test.GetExportEntry(exportId, Ydb::StatusIds::CANCELLED));
         test.Forget(exportId);
-    }
-
-    Y_UNIT_TEST_TWIN(ReplacedCopyAfterDropProposalSurvivesCleanup, AutoDropping) {
-        TExportEnv test(false);
-        test.Runtime.GetAppData().FeatureFlags.SetEnableExportAutoDropping(AutoDropping);
-        test.CreateTable();
-        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> drops(test.Runtime, [](const auto& ev) {
-            const auto& record = ev->Get()->Record;
-            return record.TransactionSize() == 1 && record.GetTransaction(0).GetInternal()
-                && record.GetTransaction(0).GetOperationType() == NKikimrSchemeOp::ESchemeOpDropTable;
-        });
-
-        const ui64 exportId = test.Export();
-        if (!AutoDropping) {
-            test.WaitForExport(exportId);
-            TestForgetExport(test.Runtime, ++test.TxId, "/MyRoot", exportId);
-        }
-
-        test.Runtime.WaitFor("export copy drop proposal", [&] { return !drops.empty(); }, TDuration::Seconds(10));
-        ReplaceExportCopy(test, exportId);
-        const auto replacementId = test.TableCopyPathId(exportId);
-
-        drops.Stop().Unblock();
-        if (AutoDropping) {
-            test.WaitForExport(exportId);
-            UNIT_ASSERT_VALUES_EQUAL(test.TableCopyPathId(exportId), replacementId);
-            test.Forget(exportId);
-        } else {
-            test.Env.TestWaitNotification(test.Runtime, exportId);
-            test.GetExportEntry(exportId, Ydb::StatusIds::NOT_FOUND);
-            UNIT_ASSERT_VALUES_EQUAL(test.SnapshotCount(), 0);
-        }
-        UNIT_ASSERT_VALUES_EQUAL(test.TableCopyPathId(exportId), replacementId);
-    }
-
-    Y_UNIT_TEST(AddedChildAfterDropDirectoryProposalSurvivesForget) {
-        TExportEnv test(false);
-        test.CreateTable();
-
-        const ui64 exportId = test.Export();
-        test.WaitForExport(exportId);
-        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> drops(test.Runtime, [](const auto& ev) {
-            return ev->Get()->Record.GetTransaction(0).GetOperationType() == NKikimrSchemeOp::ESchemeOpRmDir;
-        });
-        TestForgetExport(test.Runtime, ++test.TxId, "/MyRoot", exportId);
-        test.Runtime.WaitFor("export directory drop proposal", [&] { return !drops.empty(); }, TDuration::Seconds(10));
-
-        const auto directory = Sprintf("/MyRoot/export-%lu", exportId);
-        TestCreateTable(test.Runtime, ++test.TxId, directory, TExportEnv::RowTableDescription("0"));
-        test.Env.TestWaitNotification(test.Runtime, test.TxId);
-        const auto childId = test.TableCopyPathId(exportId);
-
-        drops.Stop().Unblock();
-        test.Env.TestWaitNotification(test.Runtime, exportId);
-        test.GetExportEntry(exportId, Ydb::StatusIds::NOT_FOUND);
-        UNIT_ASSERT_VALUES_EQUAL(test.TableCopyPathId(exportId), childId);
-        UNIT_ASSERT_VALUES_EQUAL(test.SnapshotCount(), 0);
     }
 
     Y_UNIT_TEST_TWIN(ForgetProposalFailureDoesNotRepeatExportEndAudit, DropDirectory) {

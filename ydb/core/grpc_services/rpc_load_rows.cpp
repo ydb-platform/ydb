@@ -596,6 +596,13 @@ private:
                     return false;
                 }
 
+                for (const auto& [name, type] : YdbSchema) {
+                    if (type.GetTypeId() == NScheme::NTypeIds::Pg && Batch->schema()->GetFieldIndex(name) >= 0) {
+                        errorMessage = Sprintf("BulkUpsert Arrow and CSV inputs do not support PostgreSQL column %s", name.c_str());
+                        return false;
+                    }
+                }
+
                 break;
             }
         }

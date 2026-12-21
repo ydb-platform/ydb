@@ -734,6 +734,45 @@ static bool FillColumnDefault(const Ydb::Table::ColumnMeta& column, NKikimrSchem
     return true;
 }
 
+static bool CheckRowColumnCompression(bool hasCompression, Ydb::StatusIds::StatusCode& status, TString& error) {
+    if (hasCompression) {
+        status = Ydb::StatusIds::BAD_REQUEST;
+        error = "Column Compression is not supported in row tables. Use COLUMN FAMILY.";
+        return false;
+    }
+    return true;
+}
+
+static bool FillRowColumnFamilyAndDefault(const Ydb::Table::ColumnMeta& column, NKikimrSchemeOp::TColumnDescription& out,
+    Ydb::StatusIds::StatusCode& status, TString& error)
+{
+    if (!column.family().empty()) {
+        out.SetFamilyName(column.family());
+    }
+    if (!CheckRowColumnCompression(column.has_compression(), status, error)) {
+        return false;
+    }
+    return FillColumnDefault(column, out, status, error);
+}
+
+static bool FillRowColumnFamilyAndDefault(const NKikimrKqp::TKqpColumnMetadataProto& column, NKikimrSchemeOp::TColumnDescription& out,
+    Ydb::StatusIds::StatusCode& status, TString& error)
+{
+    if (column.FamilySize() > 1) {
+        status = Ydb::StatusIds::BAD_REQUEST;
+        error = "Unsupported number of families";
+        return false;
+    }
+    if (column.FamilySize() && !column.GetFamily(0).empty()) {
+        out.SetFamilyName(column.GetFamily(0));
+    }
+    if (!CheckRowColumnCompression(column.HasCompression(), status, error)) {
+        return false;
+    }
+    FillColumnDefault(column, out);
+    return true;
+}
+
 enum class ERowColumnConversion {
     RejectExpressions,
     PrepareExpressions,
@@ -772,16 +811,7 @@ static bool FillAlterColumnDescription(const Ydb::Table::ColumnMeta& alter, NKik
     if (alter.Hasnot_null()) {
         column.SetNotNull(alter.Getnot_null());
     }
-    if (!alter.family().empty()) {
-        column.SetFamilyName(alter.family());
-    }
-
-    if (alter.has_compression()) {
-        status = Ydb::StatusIds::BAD_REQUEST;
-        error = "Column Compression is not supported in row tables. Use COLUMN FAMILY.";
-        return false;
-    }
-    return FillColumnDefault(alter, column, status, error);
+    return FillRowColumnFamilyAndDefault(alter, column, status, error);
 }
 
 static bool FillAlterColumnDescription(const NKikimrKqp::TKqpColumnMetadataProto& alter, NKikimrSchemeOp::TColumnDescription& column,
@@ -791,23 +821,7 @@ static bool FillAlterColumnDescription(const NKikimrKqp::TKqpColumnMetadataProto
     if (alter.HasNotNull()) {
         column.SetNotNull(alter.GetNotNull());
     }
-
-    if (alter.FamilySize() > 1) {
-        status = Ydb::StatusIds::BAD_REQUEST;
-        error = "Unsupported number of families";
-        return false;
-    }
-    if (alter.FamilySize() && !alter.GetFamily(0).empty()) {
-        column.SetFamilyName(alter.GetFamily(0));
-    }
-
-    if (alter.HasCompression()) {
-        status = Ydb::StatusIds::BAD_REQUEST;
-        error = "Column Compression is not supported in row tables. Use COLUMN FAMILY.";
-        return false;
-    }
-    FillColumnDefault(alter, column);
-    return true;
+    return FillRowColumnFamilyAndDefault(alter, column, status, error);
 }
 
 static bool FillRowColumns(NKikimrSchemeOp::TTableDescription& out,
@@ -1672,20 +1686,9 @@ bool FillColumnDescription(NKikimrSchemeOp::TTableDescription& out,
         if (column.HasTypeInfo()) {
             description.MutableTypeInfo()->CopyFrom(column.GetTypeInfo());
         }
-        if (column.FamilySize() > 1) {
-            status = Ydb::StatusIds::BAD_REQUEST;
-            error = "Unsupported number of families";
+        if (!FillRowColumnFamilyAndDefault(column, description, status, error)) {
             return false;
         }
-        if (column.FamilySize() && !column.GetFamily(0).empty()) {
-            description.SetFamilyName(column.GetFamily(0));
-        }
-        if (column.HasCompression()) {
-            status = Ydb::StatusIds::BAD_REQUEST;
-            error = "Column Compression is not supported in row tables. Use COLUMN FAMILY.";
-            return false;
-        }
-        FillColumnDefault(column, description);
     }
     return true;
 }
@@ -1740,15 +1743,7 @@ static bool FillRowColumn(const Ydb::Table::ColumnMeta& column, NKikimrSchemeOp:
         NScheme::ProtoFromTypeInfo(typeInfo, typeMod, *out.MutableTypeInfo());
     }
 
-    if (!column.family().empty()) {
-        out.SetFamilyName(column.family());
-    }
-    if (column.has_compression()) {
-        status = Ydb::StatusIds::BAD_REQUEST;
-        error = "Column Compression is not supported in row tables. Use COLUMN FAMILY.";
-        return false;
-    }
-    return FillColumnDefault(column, out, status, error);
+    return FillRowColumnFamilyAndDefault(column, out, status, error);
 }
 
 static bool FillRowColumns(NKikimrSchemeOp::TTableDescription& out,

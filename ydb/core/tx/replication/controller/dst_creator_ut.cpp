@@ -145,6 +145,74 @@ Y_UNIT_TEST_SUITE(DstCreator) {
         UNIT_ASSERT_VALUES_EQUAL(activatedConfig.GetPartitionStrategy().GetMaxPartitionCount(), NPQ::MAX_TOPIC_PARTITIONS);
     }
 
+    auto RunTopicCreator(TEnv<>& env, const TString& src, const TString& dst, ETopicBootstrap bootstrap) {
+        auto& runtime = env.GetRuntime();
+        TTopicMirrorSettings mirror;
+        mirror.Config->SetConsumer("replicator");
+        const auto creator = runtime.Register(CreateDstTopicCreator({
+            .Parent = env.GetSender(),
+            .SchemeShardId = env.GetSchemeshardId("/Root"),
+            .Proxy = env.GetYdbProxy(),
+            .Database = "/Root",
+            .PathId = env.GetPathId("/Root"),
+            .ReplicationId = 1,
+            .TargetId = 1,
+            .SrcPath = src,
+            .DstPath = dst,
+            .Bootstrap = bootstrap,
+        }, std::move(mirror)));
+        if (!runtime.IsRealThreads()) {
+            runtime.EnableScheduleForActor(creator);
+        }
+        return runtime.GrabEdgeEvent<TEvPrivate::TEvCreateDstResult>(env.GetSender());
+    }
+
+    Y_UNIT_TEST(TopicImportRetriesBusySchemeShard) {
+        TFeatureFlags flags;
+        flags.FeatureFlags.SetEnableTopicReplication(true);
+        TEnv env(flags, true, ERuntimeMode::Simulated);
+        env.RunCall([&] {
+            for (const auto* name : {"Src", "Dst"}) {
+                auto topic = MakeTopicDescription({.Name = name});
+                UNIT_ASSERT_VALUES_EQUAL(env.CreateTopic("/Root", *topic), NMsgBusProxy::MSTATUS_OK);
+            }
+        });
+        const auto originalPath = env.GetPathId("/Root/Dst");
+
+        auto& runtime = env.GetRuntime();
+        ui32 claims = 0;
+        auto observer = runtime.AddObserver<TEvPipeCache::TEvForward>([&](TEvPipeCache::TEvForward::TPtr& ev) {
+            using namespace NSchemeShard::TEvSchemeShard;
+            auto* forwarded = ev->Get()->Ev.Get();
+            if (!forwarded || forwarded->Type() != TEvModifySchemeTransaction::EventType) {
+                return;
+            }
+            const auto& record = static_cast<TEvModifySchemeTransaction*>(forwarded)->Record;
+            if (!record.TransactionSize() || !record.GetTransaction(0).HasAlterPersQueueGroup()) {
+                return;
+            }
+            if (++claims == 1) {
+                runtime.Send(new IEventHandle(ev->Sender, ev->Recipient, new TEvModifySchemeTransactionResult(
+                    NKikimrScheme::StatusResourceExhausted, record.GetTxId(), originalPath.OwnerId, "in-flight limit")));
+                ev.Reset();
+            }
+        });
+
+        const auto result = RunTopicCreator(env, "/Root/Src", "/Root/Dst", ETopicBootstrap::Import);
+        UNIT_ASSERT_C(result->Get()->IsSuccess(), result->Get()->Error);
+        UNIT_ASSERT_VALUES_EQUAL(result->Get()->DstPathId, originalPath);
+
+        // A restart before the controller saves the id must reuse the committed claim.
+        const auto replay = RunTopicCreator(env, "/Root/Src", "/Root/Dst", ETopicBootstrap::Import);
+        UNIT_ASSERT_C(replay->Get()->IsSuccess(), replay->Get()->Error);
+        UNIT_ASSERT_VALUES_EQUAL(replay->Get()->DstPathId, originalPath);
+        UNIT_ASSERT_VALUES_EQUAL(claims, 2);
+        const auto desc = env.GetDescription("/Root/Dst");
+        const auto& config = desc.GetPathDescription().GetPersQueueGroup().GetPQTabletConfig();
+        UNIT_ASSERT_VALUES_EQUAL(config.GetReplicationSourceConsumer(), "replicator");
+        UNIT_ASSERT(!config.GetPartitionConfig().HasMirrorFrom());
+    }
+
     Y_UNIT_TEST(TopicSwitchoverChecksStrategyAndGraph) {
         TFeatureFlags flags;
         flags.FeatureFlags.SetEnableTopicReplication(true);
@@ -187,26 +255,9 @@ Y_UNIT_TEST_SUITE(DstCreator) {
 
         // Only /Root/Dst has split partition 0 into 2 and 3. The unsplit topic can
         // catch up by replaying the split, but the reverse would require undoing it.
-        const auto checkSwitchover = [&](const TString& src, const TString& dst) {
-            TTopicMirrorSettings mirror;
-            mirror.Config->SetConsumer("replicator");
-            runtime.Register(CreateDstTopicCreator({
-                .Parent = env.GetSender(),
-                .SchemeShardId = schemeShard,
-                .Proxy = env.GetYdbProxy(),
-                .Database = "/Root",
-                .PathId = env.GetPathId("/Root"),
-                .ReplicationId = 1,
-                .TargetId = 1,
-                .SrcPath = src,
-                .DstPath = dst,
-                .Switchover = true,
-            }, std::move(mirror)));
-            return runtime.GrabEdgeEvent<TEvPrivate::TEvCreateDstResult>(env.GetSender());
-        };
-        const auto behind = checkSwitchover("/Root/Dst", "/Root/Unsplit");
+        const auto behind = RunTopicCreator(env, "/Root/Dst", "/Root/Unsplit", ETopicBootstrap::Switchover);
         UNIT_ASSERT_C(behind->Get()->IsSuccess(), behind->Get()->Error);
-        const auto ahead = checkSwitchover("/Root/Unsplit", "/Root/Dst");
+        const auto ahead = RunTopicCreator(env, "/Root/Unsplit", "/Root/Dst", ETopicBootstrap::Switchover);
         UNIT_ASSERT(!ahead->Get()->IsSuccess());
         UNIT_ASSERT_STRING_CONTAINS(ahead->Get()->Error, "unexpected destination partition");
 
@@ -215,7 +266,7 @@ Y_UNIT_TEST_SUITE(DstCreator) {
         fixed->SetName("FixedSrc");
         fixed->SetTotalGroupCount(2);
         UNIT_ASSERT_VALUES_EQUAL(env.CreateTopic("/Root", *fixed), NMsgBusProxy::MSTATUS_OK);
-        const auto missingRoot = checkSwitchover("/Root/FixedSrc", "/Root/FixedDst");
+        const auto missingRoot = RunTopicCreator(env, "/Root/FixedSrc", "/Root/FixedDst", ETopicBootstrap::Switchover);
         UNIT_ASSERT(!missingRoot->Get()->IsSuccess());
         UNIT_ASSERT_STRING_CONTAINS(missingRoot->Get()->Error, "missing root partition 1");
 
@@ -308,7 +359,7 @@ Y_UNIT_TEST_SUITE(DstCreator) {
                 .TargetId = 1,
                 .SrcPath = "/Root/Source",
                 .DstPath = "/Root/Dst",
-                .Switchover = true,
+                .Bootstrap = ETopicBootstrap::Switchover,
             }, std::move(mirror)));
             const auto request = runtime.GrabEdgeEvent<TEvYdbProxy::TEvDescribeTopicRequest>(proxy);
             runtime.Send(new IEventHandle(creator, proxy, new TEvYdbProxy::TEvDescribeTopicResponse(

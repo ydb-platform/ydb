@@ -465,8 +465,11 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
             return Error(NKikimrScheme::StatusInvalidParameter, "Source topic has no root partitions");
         }
 
+        if (Switchover || AttachImportedTopic) {
+            SourceTopic.emplace(source);
+        }
+
         if (Switchover) {
-            SwitchoverSourceTopic.emplace(source);
             return AllocateTxId();
         }
 
@@ -534,8 +537,8 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
     }
 
     void OnTxIdAllocated() {
-        if (SwitchoverTx.HasAlterTable()) {
-            ExecuteSchemeTx(SwitchoverTx);
+        if (AttachTx.HasOperationType()) {
+            ExecuteSchemeTx(AttachTx);
         } else if (InitialScan || CreatePlaceholder) {
             CreateDst();
         } else {
@@ -550,23 +553,41 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
     void PrepareSwitchover(const NKikimrScheme::TEvDescribeSchemeResult& desc) {
         // Demote the table the replication did not create: the same internal alter the controller
         // already uses to release a destination on DONE, in the opposite direction.
-        SwitchoverTx.SetOperationType(NKikimrSchemeOp::ESchemeOpAlterTable);
-        SwitchoverTx.SetInternal(true);
-        DstPathId.ToProto(SwitchoverTx.MutableAlterTable()->MutablePathId());
-        auto& config = *SwitchoverTx.MutableAlterTable()->MutableReplicationConfig();
+        AttachTx.SetOperationType(NKikimrSchemeOp::ESchemeOpAlterTable);
+        DstPathId.ToProto(AttachTx.MutableAlterTable()->MutablePathId());
+        auto& config = *AttachTx.MutableAlterTable()->MutableReplicationConfig();
         FillReplicationConfig(config);
         // The data is already in place, which is what the attach path means by a complete import.
         config.SetImportState(NKikimrSchemeOp::TTableReplicationConfig::IMPORTED);
 
-        // Bind the demote to the table that was just validated, so a concurrent schema change
-        // cannot redirect it.
-        auto* condition = SwitchoverTx.AddApplyIf();
-        condition->SetPathId(DstPathId.LocalPathId);
-        SwitchoverPathVersion = desc.GetPathDescription().GetSelf().GetPathVersion();
-        condition->SetPathVersion(SwitchoverPathVersion);
+        ExecuteAttach(desc.GetPathDescription());
+    }
 
-        // Describe again afterwards: the ordinary replica checks then apply to the demoted table,
-        // so a restart in between simply re-runs the validation and finds nothing left to do.
+    void ClaimImportedTopic(const NKikimrScheme::TEvDescribeSchemeResult& desc) {
+        const auto& description = desc.GetPathDescription();
+        AttachTx.SetOperationType(NKikimrSchemeOp::ESchemeOpAlterPersQueueGroup);
+        AttachTx.SetWorkingDir(TString(ExtractParent(desc.GetPath())));
+        auto& alter = *AttachTx.MutableAlterPersQueueGroup();
+        alter.SetName(description.GetSelf().GetName());
+        alter.SetPathId(DstPathId.LocalPathId);
+        auto& config = *alter.MutablePQTabletConfig();
+        config.CopyFrom(description.GetPersQueueGroup().GetPQTabletConfig());
+        config.SetReplicationSourceConsumer(TopicMirror.Config->GetConsumer());
+
+        ExecuteAttach(description);
+    }
+
+    void ExecuteAttach(const NKikimrSchemeOp::TPathDescription& desc) {
+        const auto version = desc.GetSelf().GetPathVersion();
+        if (AttachRefusal && AttachRefusal->PathVersion == version) {
+            return Error(AttachRefusal->Status, AttachRefusal->Reason);
+        }
+
+        // Only claim the destination version we validated, then describe it again before reporting success.
+        AttachTx.SetInternal(true);
+        auto& condition = *AttachTx.AddApplyIf();
+        condition.SetPathId(DstPathId.LocalPathId);
+        condition.SetPathVersion(version);
         NeedToCheck = true;
         AllocateTxId();
     }
@@ -583,30 +604,29 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
             if (record.HasPathCreateTxId()) {
                 NeedToCheck = true;
                 return SubscribeTx(record.GetPathCreateTxId());
-            } else if (SwitchoverTx.HasAlterTable()) {
-                SwitchoverTx.Clear();
-                Become(&TThis::StateDescribeDstPath);
-                return Retry();
-            } else {
-                return Error(record.GetStatus(), record.GetReason());
             }
-            break;
+            if (AttachTx.HasOperationType()) {
+                return Retry();
+            }
+            return Error(record.GetStatus(), record.GetReason());
+        case NKikimrScheme::StatusResourceExhausted:
+            // Claiming a topic adds no partitions. Retry the in-flight ALTER limit.
+            if (AttachTx.HasAlterPersQueueGroup()) {
+                return Retry();
+            }
+            return Error(record.GetStatus(), record.GetReason());
         case NKikimrScheme::StatusAlreadyExists:
             return DescribeDstPath();
         case NKikimrScheme::StatusPreconditionFailed:
         case NKikimrScheme::StatusPathDoesNotExist:
-            if (SwitchoverTx.HasAlterTable()) {
-                // Either the ApplyIf no longer holds -- the destination moved under us, possibly
-                // because the demote itself committed and its reply was lost -- or the alter is
-                // refused outright, as it is for a table in a backup collection. Describing the
-                // destination again tells the two apart, so keep the refusal: it is the answer if
-                // the table comes back unchanged.
-                SwitchoverRefusal = TRefusal{
-                    .PathVersion = SwitchoverPathVersion,
+            if (AttachTx.HasOperationType()) {
+                // If the destination changed, revalidate it. Otherwise report the refusal
+                // rather than repeating the same alter.
+                AttachRefusal = TRefusal{
+                    .PathVersion = AttachTx.GetApplyIf(0).GetPathVersion(),
                     .Status = record.GetStatus(),
                     .Reason = record.GetReason(),
                 };
-                SwitchoverTx.Clear();
                 return DescribeDstPath();
             }
             return Error(record.GetStatus(), record.GetReason());
@@ -624,8 +644,9 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
     }
 
     void DescribeDstPath() {
+        AttachTx.Clear();
         Send(PipeCache, new TEvPipeCache::TEvForward(
-            new TEvSchemeShard::TEvDescribeScheme(DstPath), SchemeShardId));
+            new TEvSchemeShard::TEvDescribeScheme(DstPath), SchemeShardId), 0, ++RetryGeneration);
         Become(&TThis::StateDescribeDstPath);
     }
 
@@ -641,35 +662,32 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
     }
 
     void Handle(TEvSchemeShard::TEvDescribeSchemeResult::TPtr& ev) {
+        if (ev->Cookie != RetryGeneration) {
+            return;
+        }
+
         YDB_LOG_TRACE("Handle",
             {"ev", ev->Get()->ToString()});
         const auto& record = ev->Get()->GetRecord();
 
         switch (record.GetStatus()) {
         case NKikimrScheme::StatusSuccess: {
-            const auto& desc = record.GetPathDescription();
+            if (Kind == TReplication::ETargetKind::Topic) {
+                return HandleExistingTopic(record);
+            }
 
+            const auto& desc = record.GetPathDescription();
             TString error;
-            if (!CheckScheme(desc, error)) {
+            if (!CheckTableScheme(desc.GetTable(), error)) {
                 return Error(NKikimrScheme::StatusSchemeError, error);
             }
 
             DstPathId = TPathId(record.GetPathOwnerId(), record.GetPathId());
-            if (Kind == TReplication::ETargetKind::Topic) {
-                return Success();
-            }
-
             if (!IsOwnedByThisReplication(desc.GetTable())) {
                 return Error(NKikimrScheme::StatusPreconditionFailed, TStringBuilder()
                     << "`" << DstPath << "` is owned by another replication");
             }
             if (NeedsSwitchover(desc.GetTable())) {
-                const auto version = desc.GetSelf().GetPathVersion();
-                if (SwitchoverRefusal && SwitchoverRefusal->PathVersion == version) {
-                    // Nothing about the destination has changed, so the refused demote would only
-                    // be refused again. Report the reason instead of retrying it forever.
-                    return Error(SwitchoverRefusal->Status, SwitchoverRefusal->Reason);
-                }
                 return PrepareSwitchover(record);
             }
             if (NeedsIndexParentCheck(desc.GetTable())) {
@@ -678,7 +696,7 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
             return Success();
         }
         case NKikimrScheme::StatusPathDoesNotExist:
-            if (!InitialScan) {
+            if (!InitialScan || (AttachImportedTopic && DstPathId)) {
                 return Error(record.GetStatus(), TStringBuilder() << "`" << DstPath << "` does not exist");
             }
             return AllocateTxId();
@@ -694,34 +712,57 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
         }
     }
 
-    bool CheckScheme(const NKikimrSchemeOp::TPathDescription& desc, TString& error) const {
-        switch (Kind) {
-        case TReplication::ETargetKind::Table:
-        case TReplication::ETargetKind::IndexTable:
-            return CheckTableScheme(desc.GetTable(), error);
-        case TReplication::ETargetKind::Topic: {
-            if (Switchover) {
-                return CheckSwitchoverTopic(desc, error);
-            }
-            const auto& expectedConsumer = TopicMirror.Config->GetConsumer();
-            const auto& actualConsumer = desc.GetPersQueueGroup().GetPQTabletConfig().GetReplicationSourceConsumer();
-            if (desc.HasPersQueueGroup() && !expectedConsumer.empty() && actualConsumer == expectedConsumer) {
-                return true;
-            }
-            error = "Destination topic was not created by this replication";
-            return false;
+    void HandleExistingTopic(const NKikimrScheme::TEvDescribeSchemeResult& record) {
+        const TPathId pathId(record.GetPathOwnerId(), record.GetPathId());
+        // A retry after a conditional ALTER must not claim a replacement at the same path.
+        if (DstPathId && DstPathId != pathId) {
+            return Error(NKikimrScheme::StatusPreconditionFailed, "Destination topic was replaced during attachment");
         }
-        case TReplication::ETargetKind::Transfer:
-            Y_ABORT("unreachable");
+        DstPathId = pathId;
+
+        const auto& desc = record.GetPathDescription();
+        if (!desc.HasPersQueueGroup()) {
+            return Error(NKikimrScheme::StatusSchemeError, Switchover
+                ? "Switchover destination is not a standalone topic"
+                : "Destination topic was not created by this replication");
         }
+
+        if (!Switchover) {
+            const auto& consumer = TopicMirror.Config->GetConsumer();
+            const auto& config = desc.GetPersQueueGroup().GetPQTabletConfig();
+            if (!consumer.empty() && config.GetReplicationSourceConsumer() == consumer) {
+                return Success();
+            }
+            if (!CanClaimImportedTopic(desc)) {
+                return Error(NKikimrScheme::StatusSchemeError, "Destination topic was not created by this replication");
+            }
+        }
+
+        TString error;
+        if (!CheckTopicTopology(desc, error)) {
+            return Error(NKikimrScheme::StatusSchemeError, error);
+        }
+        if (Switchover) {
+            return Success();
+        }
+
+        // CASCADE can drop the saved destination id. Claim it before reporting success.
+        ClaimImportedTopic(record);
     }
 
-    bool CheckSwitchoverTopic(const NKikimrSchemeOp::TPathDescription& desc, TString& error) const {
-        if (!desc.HasPersQueueGroup()) {
-            error = "Switchover destination is not a standalone topic";
+    bool CanClaimImportedTopic(const NKikimrSchemeOp::TPathDescription& desc) const {
+        if (!AttachImportedTopic || TopicMirror.Config->GetConsumer().empty()) {
+            return false;
+        }
+        if (Owner.empty() || desc.GetSelf().GetOwner() != Owner) {
             return false;
         }
 
+        const auto& config = desc.GetPersQueueGroup().GetPQTabletConfig();
+        return config.GetReplicationSourceConsumer().empty() && !config.GetPartitionConfig().HasMirrorFrom();
+    }
+
+    bool CheckTopicTopology(const NKikimrSchemeOp::TPathDescription& desc, TString& error) const {
         const auto& topic = desc.GetPersQueueGroup();
         Ydb::Topic::DescribeTopicResult described;
         auto status = Ydb::StatusIds::SUCCESS;
@@ -729,17 +770,18 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
             return false;
         }
         const NYdb::NTopic::TTopicDescription destination(std::move(described));
-        const auto& source = *SwitchoverSourceTopic;
+        const auto& source = *SourceTopic;
+        const TStringBuf operation = Switchover ? "Topic switchover" : "Topic import";
         if (source.GetPartitioningSettings().GetAutoPartitioningSettings().GetStrategy()
             != destination.GetPartitioningSettings().GetAutoPartitioningSettings().GetStrategy()) {
-            error = "Topic switchover requires matching auto-partitioning strategies";
+            error = TStringBuilder() << operation << " requires matching auto-partitioning strategies";
             return false;
         }
 
         THashMap<ui64, const NYdb::NTopic::TPartitionInfo*> sourceById;
         for (const auto& partition : source.GetPartitions()) {
             if (!sourceById.emplace(partition.GetPartitionId(), &partition).second) {
-                error = "Topic switchover partition graph mismatch: duplicate source partition ID";
+                error = TStringBuilder() << operation << " partition graph mismatch: duplicate source partition ID";
                 return false;
             }
         }
@@ -748,18 +790,18 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
         for (const auto& partition : destination.GetPartitions()) {
             const auto it = sourceById.find(partition.GetPartitionId());
             if (it == sourceById.end()) {
-                error = TStringBuilder() << "Topic switchover partition graph mismatch: unexpected destination partition "
+                error = TStringBuilder() << operation << " partition graph mismatch: unexpected destination partition "
                     << partition.GetPartitionId();
                 return false;
             }
             const auto& expected = *it->second;
             if (!std::ranges::is_permutation(partition.GetParentPartitionIds(), expected.GetParentPartitionIds())) {
-                error = TStringBuilder() << "Topic switchover partition graph mismatch at partition "
+                error = TStringBuilder() << operation << " partition graph mismatch at partition "
                     << partition.GetPartitionId();
                 return false;
             }
             if (partition.GetFromBound() != expected.GetFromBound() || partition.GetToBound() != expected.GetToBound()) {
-                error = TStringBuilder() << "Topic switchover key range mismatch at partition "
+                error = TStringBuilder() << operation << " key range mismatch at partition "
                     << partition.GetPartitionId();
                 return false;
             }
@@ -769,7 +811,7 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
         // Split replay can create missing children, but never a missing root.
         for (const auto& [id, partition] : sourceById) {
             if (partition->GetParentPartitionIds().empty()) {
-                error = TStringBuilder() << "Topic switchover partition graph mismatch: destination is missing root partition "
+                error = TStringBuilder() << operation << " partition graph mismatch: destination is missing root partition "
                     << id;
                 return false;
             }
@@ -1249,13 +1291,9 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
         } else if (state == &TThis::StateDescribeIndexParent) {
             DescribeIndexParent();
         } else if (state == &TThis::StateExecuteSchemeTx) {
-            if (SwitchoverTx.HasAlterTable()) {
-                // The demote may already have committed: its reply or completion notification can
-                // be lost when the pipe breaks. Replaying it would be refused, because its ApplyIf
-                // names the path version from before the demote bumped it, and the destination
-                // would be left a read-only replica with no workers. Reconcile instead -- a fresh
-                // describe either finds it already demoted, or prepares the demote anew.
-                SwitchoverTx.Clear();
+            if (AttachTx.HasOperationType()) {
+                // The attach may have committed before the pipe broke. Describe the current
+                // destination because a replay would still carry the previous path version.
                 return DescribeDstPath();
             }
             AllocateTxId();
@@ -1310,10 +1348,11 @@ public:
                 .Kind = TReplication::ETargetKind::Topic,
                 .SrcPath = settings.SrcPath,
                 .DstPath = settings.DstPath,
-                .InitialScan = !settings.Switchover,
-                .Switchover = settings.Switchover,
+                .InitialScan = settings.Bootstrap != ETopicBootstrap::Switchover,
+                .Switchover = settings.Bootstrap == ETopicBootstrap::Switchover,
             }, std::move(topicMirror))
     {
+        AttachImportedTopic = settings.Bootstrap == ETopicBootstrap::Import;
     }
 
     TDstCreator(const TDstCreatorSettings& settings, TTopicMirrorSettings&& topicMirror)
@@ -1400,8 +1439,9 @@ private:
     const bool Switchover;
     const bool CreatePlaceholder;
     const TReplication::EState DesiredState;
+    bool AttachImportedTopic = false;
     const TTopicMirrorSettings TopicMirror;
-    std::optional<NYdb::NTopic::TTopicDescription> SwitchoverSourceTopic;
+    std::optional<NYdb::NTopic::TTopicDescription> SourceTopic;
     const NActors::NStructuredLog::TStructuredMessage LogPrefix;
 
     TPathId DomainKey;
@@ -1410,14 +1450,13 @@ private:
     TVector<TNotReplicatedObject> NotReplicatedIndexes;
     TTableProfiles TableProfiles;
     NKikimrSchemeOp::TModifyScheme TxBody;
-    NKikimrSchemeOp::TModifyScheme SwitchoverTx;
-    ui64 SwitchoverPathVersion = 0;
+    NKikimrSchemeOp::TModifyScheme AttachTx;
     struct TRefusal {
         ui64 PathVersion;
         NKikimrScheme::EStatus Status;
         TString Reason;
     };
-    std::optional<TRefusal> SwitchoverRefusal;
+    std::optional<TRefusal> AttachRefusal;
     std::optional<TRefusal> PendingError;
     bool NeedToCheck = false;
     bool AssignOwner = false;
@@ -1491,6 +1530,17 @@ static EConsistencyLevel ConvertConsistencyLevel(const NKikimrReplication::TCons
     }
 }
 
+static ETopicBootstrap GetTopicBootstrap(const NKikimrReplication::TReplicationConfig& config) {
+    switch (config.GetBootstrap()) {
+    case NKikimrReplication::TReplicationConfig::BOOTSTRAP_MODE_IMPORT:
+        return ETopicBootstrap::Import;
+    case NKikimrReplication::TReplicationConfig::BOOTSTRAP_MODE_SWITCHOVER:
+        return ETopicBootstrap::Switchover;
+    default:
+        return ETopicBootstrap::Create;
+    }
+}
+
 IActor* CreateDstCreator(TReplication* replication, ui64 targetId, const TActorContext& ctx, bool probeOnly) {
     const auto* target = replication->FindTarget(targetId);
     Y_ABORT_UNLESS(target);
@@ -1508,7 +1558,7 @@ IActor* CreateDstCreator(TReplication* replication, ui64 targetId, const TActorC
             .TargetId = target->GetId(),
             .SrcPath = target->GetSrcPath(),
             .DstPath = target->GetDstPath(),
-            .Switchover = IsSwitchover(replication->GetConfig()),
+            .Bootstrap = GetTopicBootstrap(replication->GetConfig()),
         }, std::move(topicMirror));
     }
 

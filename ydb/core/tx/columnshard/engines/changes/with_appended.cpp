@@ -12,10 +12,19 @@
 
 namespace NKikimr::NOlap {
 
-bool TChangesWithAppend::IsCancelled(const TColumnEngineForLogs& engine) const {
+bool TChangesWithAppend::ShouldCancel(const TColumnEngineForLogs& engine) const {
     for (const auto& portion : GetPortionsToAccess()) {
         const auto truncate = engine.GetGranuleVerified(portion->GetPathId()).GetLastTruncate();
-        if (truncate && portion->GetAppearanceSnapshotVerified() <= *truncate) {
+        if (!truncate) {
+            continue;
+        }
+        const auto& appearance = portion->GetAppearanceSnapshotVerified();
+        if (appearance <= *truncate) {
+            YDB_LOG_INFO("truncate invalidated an input portion",
+                {"pathId", portion->GetPathId()},
+                {"portionId", portion->GetPortionId()},
+                {"appearance", appearance},
+                {"truncate", *truncate});
             return true;
         }
     }

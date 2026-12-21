@@ -202,7 +202,7 @@ public:
 }   // namespace
 
 Y_UNIT_TEST_SUITE(TActualizationTruncate) {
-    bool IsEvictionCancelled(const std::optional<TSnapshot>& secondTableTruncate) {
+    bool ShouldCancelEviction(const std::optional<TSnapshot>& secondTableTruncate) {
         TTestBasicRuntime runtime;
         runtime.Initialize(TAppPrepare().Unwrap());
         const auto tabletActor = runtime.AllocateEdgeActor();
@@ -223,20 +223,20 @@ Y_UNIT_TEST_SUITE(TActualizationTruncate) {
             if (secondTableTruncate) {
                 engine.MutableGranuleVerified(secondPathId).AddTruncate(*secondTableTruncate);
             }
-            return task.IsCancelled(engine);
+            return task.ShouldCancel(engine);
         });
     }
 
     Y_UNIT_TEST(NoTruncateAllowsEviction) {
-        UNIT_ASSERT(!IsEvictionCancelled(std::nullopt));
+        UNIT_ASSERT(!ShouldCancelEviction(std::nullopt));
     }
 
     Y_UNIT_TEST(OlderInputFromAnotherTableDoesNotCancelEviction) {
-        UNIT_ASSERT(!IsEvictionCancelled(TSnapshot(10, 2)));
+        UNIT_ASSERT(!ShouldCancelEviction(TSnapshot(10, 2)));
     }
 
     Y_UNIT_TEST(InputAtTruncateCancelsWholeEviction) {
-        UNIT_ASSERT(IsEvictionCancelled(TSnapshot(10, 3)));
+        UNIT_ASSERT(ShouldCancelEviction(TSnapshot(10, 3)));
     }
 }
 

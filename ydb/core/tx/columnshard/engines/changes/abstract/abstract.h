@@ -382,7 +382,7 @@ public:
         return StateGuard.GetStage() == NChanges::EStage::Aborted;
     }
 
-    virtual bool IsCancelled(const TColumnEngineForLogs& /*engine*/) const {
+    virtual bool ShouldCancel(const TColumnEngineForLogs& /*engine*/) const {
         return false;
     }
 

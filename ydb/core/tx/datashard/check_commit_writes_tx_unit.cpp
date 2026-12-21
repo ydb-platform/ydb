@@ -71,14 +71,14 @@ public:
                 NKikimrTxDataShard::TError::SCHEME_CHANGED);
         }
 
-        if (!tableInfo.IsReplicated()) {
+        if (!tableInfo.IsReplicated() && !tableInfo.IsIncrementalRestore()) {
             return buildUnsuccessfulResult(
                 TStringBuilder()
                     << "CommitWrites refers to table "
                     << tableId.GetOwnerId() << ":" << tableId.GetTableId()
                     << " that is not replicated at shard "
                     << DataShard.TabletID(),
-                NKikimrTxDataShard::TEvProposeTransactionResult::EXEC_ERROR,
+                NKikimrTxDataShard::TEvProposeTransactionResult::ERROR,
                 NKikimrTxDataShard::TError::WRONG_SHARD_STATE);
         }
 

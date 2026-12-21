@@ -40,7 +40,7 @@ public:
         const auto& tableInfo = *DataShard.GetUserTables().at(tableId.GetTableId());
         const ui64 writeTxId = commitTx.GetWriteTxId();
 
-        if (!tableInfo.IsReplicated()) {
+        if (!tableInfo.IsReplicated() && !tableInfo.IsIncrementalRestore()) {
             op->SetAbortedFlag();
             BuildResult(op, NKikimrTxDataShard::TEvProposeTransactionResult::EXEC_ERROR)->AddError(
                 NKikimrTxDataShard::TError::WRONG_SHARD_STATE,

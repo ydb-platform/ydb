@@ -47,6 +47,7 @@ void TController::OnActivateExecutor(const TActorContext& ctx) {
     YDB_LOG_CREATE_CONTEXT(LogPrefix);
     YDB_LOG_TRACE_CTX(ctx, "OnActivateExecutor");
     Executor()->RegisterExternalTabletCounters(TabletCountersPtr.Release());
+    TControlBoard::RegisterSharedControl(DoneCommitTimeoutSeconds, AppData(ctx)->Icb->ReplicationControls.DoneCommitTimeoutSeconds);
     RunTxInitSchema(ctx);
 }
 
@@ -190,6 +191,7 @@ void TController::SwitchToWork(const TActorContext& ctx) {
     // running on nodes are re-adopted from TEvStatus first instead of being doubled.
     Schedule(BootPersistedWorkersDelay, new TEvPrivate::TEvBootPersistedWorkers());
 
+    RestartOutcomeUnknown = !ReplicationsWithProposedFirstCommit.empty() && !GlobalWriteTxs.GetAssignedTxIds().empty();
     ProgressChecksumsAndAlters(ctx);
     RunTxIndexBuild(ctx);
     if (!GlobalWriteTxs.GetAssignedTxIds().empty()) {
@@ -226,6 +228,7 @@ void TController::Reset() {
     SchemaBarriers.clear();
     ChecksumStates.clear();
     DeferredAlters.clear();
+    DoneWaits.clear();
     WriteTxIdToCommitBackoff.clear();
     IndexBuilds.clear();
     IndexBuildProgress.clear();
@@ -281,12 +284,67 @@ bool TController::HasPendingAlter(ui64 replicationId) const {
     }
 
     const auto replication = GetSingle();
-    return CommittingTxId && replication && replication->GetId() == replicationId
-        && replication->GetDesiredState() == TReplication::EState::Done;
+    if (!replication || replication->GetId() != replicationId
+        || replication->GetDesiredState() != TReplication::EState::Done
+        || !replication->GetConfig().GetConsistencySettings().HasGlobal())
+    {
+        return false;
+    }
+    if (CommittingTxId && (!CommitRetryScheduled || CommitOutcomeUnknown)) {
+        return true;
+    }
+
+    const auto* wait = DoneWaits.FindPtr(replicationId);
+    if (!wait && DeferredAlters.contains(replicationId)) {
+        return false;
+    }
+    if ((wait && wait->Expired) || ReplicationsWithSourceOffsetMismatch.contains(replicationId)) {
+        return false;
+    }
+
+    return RestartOutcomeUnknown || FindGlobalWriteTxToCommit(*replication).has_value()
+        || (!GlobalWriteTxs.GetAssignedTxIds().empty() && CountHeartbeatParticipants() != WorkersWithHeartbeat.size());
 }
 
-bool TController::StopsGlobalCommits(const TReplication& replication) const {
-    return replication.GetDesiredState() == TReplication::EState::Done && !HasWorkBeforeAlter(replication.GetId());
+void TController::UpdateDoneWait(ui64 replicationId, const TActorContext& ctx) {
+    const auto replication = Find(replicationId);
+    if (!replication || !DeferredAlters.contains(replicationId)
+        || replication->GetDesiredState() != TReplication::EState::Done
+        || !replication->GetConfig().GetConsistencySettings().HasGlobal()
+        || HasWorkBeforeAlter(replicationId))
+    {
+        DoneWaits.erase(replicationId);
+        return;
+    }
+
+    auto [it, started] = DoneWaits.try_emplace(replicationId);
+    auto& wait = it->second;
+    if (started) {
+        const auto timeout = TDuration::Seconds(DoneCommitTimeoutSeconds);
+        wait.Deadline = ctx.Now() + timeout;
+        ctx.Schedule(timeout, new TEvPrivate::TEvResumeDeferredAlter(replicationId));
+        return;
+    }
+    if (wait.Expired || ctx.Now() < wait.Deadline) {
+        return;
+    }
+
+    wait.Expired = true;
+    YDB_LOG_WARN_CTX(ctx, "Stop waiting for GLOBAL commits before DONE on timeout",
+        {"rid", replicationId},
+        {"committingTxId", CommittingTxId},
+        {"outcomeUnknown", CommitOutcomeUnknown},
+        {"restartOutcomeUnknown", RestartOutcomeUnknown},
+        {"committed", CommittedVersions.Value(replicationId, TRowVersion::Min())});
+}
+
+bool TController::CanProposeGlobalCommit(const TReplication& replication) const {
+    if (replication.GetDesiredState() != TReplication::EState::Done) {
+        return true;
+    }
+
+    const auto* wait = DoneWaits.FindPtr(replication.GetId());
+    return DeferredAlters.contains(replication.GetId()) && (!wait || !wait->Expired);
 }
 
 void TController::MaybeResumeDeferredAlter(ui64 replicationId, const TActorContext& ctx) {
@@ -1361,6 +1419,7 @@ void TController::Remove(ui64 id) {
 
     ReplicationsWithSourceOffsetMismatch.erase(id);
     ReplicationsWithProposedFirstCommit.erase(id);
+    DoneWaits.erase(id);
     it->second->SetLagChangedCallback({});
     it->second->SetProgressCallback({});
     ReplicationsByPathId.erase(it->second->GetPathId());

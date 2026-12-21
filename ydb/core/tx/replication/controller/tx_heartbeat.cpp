@@ -34,6 +34,20 @@ size_t CountHeartbeatTargets(const TReplication& replication) {
     });
 }
 
+bool IsRejectedWithoutSideEffects(TEvTxUserProxy::TEvProposeTransactionStatus::EStatus status) {
+    using TResultStatus = TEvTxUserProxy::TResultStatus;
+    switch (status) {
+        case TResultStatus::WrongRequest:
+        case TResultStatus::NotImplemented:
+        case TResultStatus::ResolveError:
+        case TResultStatus::AccessDenied:
+        case TResultStatus::DomainLocalityError:
+            return true;
+        default:
+            return TResultStatus::IsSoftErrorWithoutSideEffects(status);
+    }
+}
+
 } // anonymous namespace
 
 THolder<TEvTxUserProxy::TEvProposeTransaction> MakeCommitProposal(ui64 writeTxId, const TVector<TString>& tables) {
@@ -125,6 +139,51 @@ void TController::AdvanceVerifyingSchemaBarriers(NIceDb::TNiceDb& db) {
     }
 }
 
+std::optional<TAssignedWriteTx> TController::FindGlobalWriteTxToCommit(const TReplication& replication) const {
+    const auto participants = CountHeartbeatParticipants();
+    if (!participants || participants != WorkersWithHeartbeat.size() || WorkersByHeartbeat.empty()) {
+        return std::nullopt;
+    }
+
+    if (AnyOf(SchemaBarriers, [this](const auto& item) {
+        return BlocksGlobalCommit(item.second);
+    })) {
+        return std::nullopt; // global consistency is temporarily degraded
+    }
+
+    const auto nextWriteTx = GlobalWriteTxs.GetWriteTxToCommit();
+    if (!nextWriteTx) {
+        return std::nullopt; // nothing to commit
+    }
+
+    if (WorkersByHeartbeat.begin()->first < nextWriteTx->Version) {
+        return std::nullopt; // version has not been changed
+    }
+
+    if (!CanCommitIndexBuilds(nextWriteTx->Version)) {
+        return std::nullopt;
+    }
+
+    if (!AllTablesHaveCompleteWorkerSets(replication, CompleteWorkerSets)) {
+        return std::nullopt;
+    }
+
+    return nextWriteTx;
+}
+
+bool TController::ShouldRetryGlobalCommit(TEvTxUserProxy::TEvProposeTransactionStatus::EStatus status) const {
+    const auto replication = GetSingle();
+    if (!replication || replication->GetDesiredState() != TReplication::EState::Done) {
+        return true;
+    }
+    if (!DeferredAlters.contains(replication->GetId())) {
+        return false;
+    }
+
+    const auto* wait = DoneWaits.FindPtr(replication->GetId());
+    return !wait || !wait->Expired || !IsRejectedWithoutSideEffects(status) || CommitOutcomeUnknown;
+}
+
 class TController::TTxHeartbeat: public TTxBase {
     // TODO(ilnaz): configurable
     static constexpr ui32 MaxBatchSize = 1000;
@@ -167,6 +226,7 @@ public:
             Self->PendingHeartbeats.clear();
             return true;
         }
+        Self->UpdateDoneWait(replication->GetId(), ctx);
 
         ui32 i = 0;
         while (!Self->PendingHeartbeats.empty() && i++ < MaxBatchSize) {
@@ -219,31 +279,8 @@ public:
 
         Self->AdvanceVerifyingSchemaBarriers(db);
 
-        if (AnyOf(Self->SchemaBarriers, [this](const auto& item) {
-            return Self->BlocksGlobalCommit(item.second);
-        })) {
-            return true; // global consistency is temporarily degraded
-        }
-
-        const auto nextWriteTx = Self->GlobalWriteTxs.GetWriteTxToCommit();
-        if (!nextWriteTx) {
-            return true; // nothing to commit
-        }
-
-        Y_ABORT_UNLESS(!Self->WorkersByHeartbeat.empty());
-        if (Self->WorkersByHeartbeat.begin()->first < nextWriteTx->Version) {
-            return true; // version has not been changed
-        }
-
-        if (!Self->CanCommitIndexBuilds(nextWriteTx->Version)) {
-            return true;
-        }
-
-        if (!AllTablesHaveCompleteWorkerSets(*replication, Self->CompleteWorkerSets)) {
-            return true;
-        }
-
-        if (Self->StopsGlobalCommits(*replication)) {
+        const auto nextWriteTx = Self->FindGlobalWriteTxToCommit(*replication);
+        if (!nextWriteTx || !Self->CanProposeGlobalCommit(*replication)) {
             return true;
         }
 
@@ -335,6 +372,7 @@ public:
         const auto committingWriteTx = Self->GlobalWriteTxs.FindWriteTx(Self->CommittingTxId);
         Y_ABORT_UNLESS(committingWriteTx);
         const auto writeTxEnd = committingWriteTx->Version;
+        Self->UpdateDoneWait(replication->GetId(), ctx);
 
         const auto& record = Status->Get()->Record;
         const auto status = static_cast<TEvTxUserProxy::TEvProposeTransactionStatus::EStatus>(record.GetStatus());
@@ -345,12 +383,14 @@ public:
             Self->TabletCounters->Cumulative()[COUNTER_ERROR_COMMITTING_CHANGES] += 1;
 
             if (!Self->ReplicationsWithSourceOffsetMismatch.contains(replication->GetId())
-                && !Self->StopsGlobalCommits(*replication))
+                && Self->ShouldRetryGlobalCommit(status))
             {
                 CommitProposal = MakeCommitProposal(Self->CommittingTxId, Self->GetCommitTablePaths(writeTxEnd));
             } else {
                 Self->WriteTxIdToCommitBackoff.erase(Self->CommittingTxId);
                 Self->CommittingTxId = 0;
+                Self->CommitOutcomeUnknown = false;
+                Self->RestartOutcomeUnknown = false;
             }
             return true;
         }
@@ -372,39 +412,17 @@ public:
         );
         Self->GlobalWriteTxs.ConfirmWriteTxCommit(Self->CommittingTxId);
         Self->SaveGlobalWriteTxs(db);
-        const auto nextWriteTx = Self->GlobalWriteTxs.GetWriteTxToCommit();
         Self->CommittingTxId = 0;
+        Self->CommitOutcomeUnknown = false;
+        Self->RestartOutcomeUnknown = false;
         if (Self->ReplicationsWithSourceOffsetMismatch.contains(replication->GetId())) {
             return true;
         }
 
         Self->AdvanceVerifyingSchemaBarriers(db);
 
-        if (!nextWriteTx || Self->WorkersByHeartbeat.empty()
-            || Self->CountHeartbeatParticipants() != Self->WorkersWithHeartbeat.size())
-        {
-            return true;
-        }
-
-        if (AnyOf(Self->SchemaBarriers, [this](const auto& item) {
-            return Self->BlocksGlobalCommit(item.second);
-        })) {
-            return true;
-        }
-
-        if (Self->WorkersByHeartbeat.begin()->first < nextWriteTx->Version) {
-            return true;
-        }
-
-        if (!Self->CanCommitIndexBuilds(nextWriteTx->Version)) {
-            return true;
-        }
-
-        if (!AllTablesHaveCompleteWorkerSets(*replication, Self->CompleteWorkerSets)) {
-            return true;
-        }
-
-        if (Self->StopsGlobalCommits(*replication)) {
+        const auto nextWriteTx = Self->FindGlobalWriteTxToCommit(*replication);
+        if (!nextWriteTx || !Self->CanProposeGlobalCommit(*replication)) {
             return true;
         }
 
@@ -457,7 +475,11 @@ void TController::Handle(TEvTxUserProxy::TEvProposeTransactionStatus::TPtr& ev, 
     }
 
     const auto kind = FindCommitKind(ev->Cookie);
-    if (!kind) {
+    const bool global = kind == TEvPrivate::TEvRetryCommit::EKind::Global;
+    if (global && !IsRejectedWithoutSideEffects(status)) {
+        CommitOutcomeUnknown = true;
+    }
+    if (!kind || (global && !ShouldRetryGlobalCommit(status))) {
         WriteTxIdToCommitBackoff.erase(ev->Cookie);
         ProcessCommitStatus(ev, ctx);
         return;
@@ -471,11 +493,17 @@ void TController::Handle(TEvTxUserProxy::TEvProposeTransactionStatus::TPtr& ev, 
         {"status", static_cast<ui32>(status)},
         {"iteration", backoff.GetIteration()},
         {"delayMs", delay.MilliSeconds()});
+    if (global) {
+        CommitRetryScheduled = true;
+    }
     ctx.Schedule(delay, new TEvPrivate::TEvRetryCommit(*kind, std::move(ev)));
 }
 
 void TController::Handle(TEvPrivate::TEvRetryCommit::TPtr& ev, const TActorContext& ctx) {
     auto& status = ev->Get()->Status;
+    if (ev->Get()->Kind == TEvPrivate::TEvRetryCommit::EKind::Global) {
+        CommitRetryScheduled = false;
+    }
     if (FindCommitKind(status->Cookie) != ev->Get()->Kind) {
         WriteTxIdToCommitBackoff.erase(status->Cookie);
         return;

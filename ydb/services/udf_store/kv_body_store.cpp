@@ -21,6 +21,10 @@ namespace NKikimr::NUdfStore {
 //
 
 void TKvBodyReadActor::Bootstrap() {
+    if (!Manifest.empty() && Uid.empty()) {
+        ReplyError(TStringBuilder() << "Missing upload UID for native host '" << Name << "'");
+        return;
+    }
     if (ExpectedSize == 0) {
         ReplyError(TStringBuilder() << "UDF '" << Name << "' has zero size in metadata");
         return;
@@ -113,7 +117,7 @@ void TKvBodyReadActor::CreatePipeAndSendRead() {
 void TKvBodyReadActor::SendNextChunkRead() {
     auto req = std::make_unique<TEvKeyValue::TEvRead>();
     req->Record.set_tablet_id(KVTabletId);
-    req->Record.set_key(Manifest.empty() ? Name : NWasm::NativeHostKvKey(Name));
+    req->Record.set_key(Manifest.empty() ? Name : NWasm::NativeHostKvKey(Uid));
     req->Record.set_offset(CurrentOffset);
     req->Record.set_size(ReadChunkSize);
     NTabletPipe::SendData(SelfId(), PipeClient, req.release());

@@ -10,7 +10,7 @@ handle to delete that row. `md5` is only a checksum of the uploaded body,
 checked when the chunks are joined back together.
 
 Upload:
-  NATIVE_UNSAFE: KV volume (key=name for MiniKQL, name/host for providers) + modules row (chunk_count=0)
+  NATIVE_UNSAFE: KV volume (key=name for MiniKQL, host/<uid> for providers) + modules row (chunk_count=0)
   WASM udf / library: modules row + module_chunks
 
 Delete:
@@ -27,6 +27,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import uuid
 
 import ydb
@@ -39,10 +40,9 @@ from ydb.tests.functional.udf_store.lib.constants import (
     WASM_BLOB_CHUNK_SIZE,
 )
 
-_HASH_CHUNK_SIZE = 4 * 1024 * 1024  # 4 MiB
-# kv_volume_tool appends "_part_" and a decimal uint64 for multipart uploads.
-_HOST_KEY_SUFFIX = "/host"
-_MAX_PROVIDER_NAME = 4000 - len(_HOST_KEY_SUFFIX) - len("_part_") - 20
+# Keep the provider manifest contract in sync with wasm/native_host.cpp.
+_MAX_PROVIDER_NAME = 3969
+_HOST_TYPES = ("i32", "i64", "f32", "f64")
 
 
 def _uint64(value: int):
@@ -60,19 +60,6 @@ def _kv_tool() -> str:
     return path
 
 
-def _compute_md5(path: str) -> tuple:
-    ctx = hashlib.md5()
-    size = 0
-    with open(path, "rb") as f:
-        while True:
-            chunk = f.read(_HASH_CHUNK_SIZE)
-            if not chunk:
-                break
-            ctx.update(chunk)
-            size += len(chunk)
-    return ctx.hexdigest(), size
-
-
 def _read_file(path: str) -> bytes:
     with open(path, "rb") as f:
         return f.read()
@@ -84,7 +71,7 @@ def _split_blob(data: bytes, chunk_size: int = WASM_BLOB_CHUNK_SIZE) -> list:
     return [data[i : i + chunk_size] for i in range(0, len(data), chunk_size)]
 
 
-def _upload_to_kv(endpoint: str, database: str, udf_file: str, key: str) -> None:
+def _upload_to_kv(endpoint: str, database: str, udf_file: str, key: str, *, verbose: bool = True) -> None:
     full_volume_path = "{}/{}".format(database, UDF_KV_BINARIES_PATH)
     cmd = [
         _kv_tool(),
@@ -96,7 +83,7 @@ def _upload_to_kv(endpoint: str, database: str, udf_file: str, key: str) -> None
         "-p",
         full_volume_path,
         # Verbose mode dumps entire binary chunks to the captured stderr.
-        *([] if key.endswith(_HOST_KEY_SUFFIX) else ["-v"]),
+        *(["-v"] if verbose else []),
         "--partition-id",
         "0",
         "--key",
@@ -360,6 +347,62 @@ def _module_name_from_manifest(manifest_text: str) -> str:
     return name.strip()
 
 
+def _native_manifest_object(pairs):
+    obj = {}
+    for key, value in pairs:
+        if key == "calling_convention" or key in obj:
+            raise RuntimeError(f"invalid or duplicate native manifest field: {key}")
+        obj[key] = value
+    return obj
+
+
+def _is_identifier(value) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"[a-zA-Z0-9_]+", value) is not None
+
+
+def _validate_native_manifest(text: str) -> str:
+    manifest = json.loads(text, object_pairs_hook=_native_manifest_object)
+    if (
+        not isinstance(manifest, dict)
+        or manifest.get("module_type") != "library"
+        or manifest.get("module_kind") != "native"
+    ):
+        raise RuntimeError("expected a native library manifest")
+    name = manifest.get("module_name")
+    if not _is_identifier(name) or len(name) > _MAX_PROVIDER_NAME or name in ("env", "wasi_snapshot_preview1"):
+        raise RuntimeError("invalid or reserved native host module name")
+    for field in (
+        "functions",
+        "objects",
+        "required_libraries",
+        "required_native_modules",
+        "service_methods",
+        "service_abi_version",
+        "module_extension",
+    ):
+        if field in manifest:
+            raise RuntimeError(f"{field} is only applicable to WASM")
+    exports = manifest.get("host_exports")
+    if not isinstance(exports, list) or not exports:
+        raise RuntimeError("host_exports must be a non-empty array")
+    names = set()
+    for entry in exports:
+        export = entry.get("name") if isinstance(entry, dict) else None
+        if not _is_identifier(export) or export in names:
+            raise RuntimeError(f"invalid or duplicate host export: {export}")
+        names.add(export)
+        symbol = entry.get("symbol", export)
+        if not _is_identifier(symbol) or symbol == "YdbWasmBindMemoryV1":
+            raise RuntimeError(f"invalid native symbol: {symbol}")
+        for field in ("params", "results"):
+            types = entry.get(field, [])
+            if not isinstance(types, list) or any(t not in _HOST_TYPES for t in types):
+                raise RuntimeError(f"invalid native host {field} for {export}")
+            if field == "results" and len(types) > 1:
+                raise RuntimeError(f"expected at most one native result for {export}")
+    return name
+
+
 def _do_upload(args) -> str:
     udf_basename = os.path.basename(args.udf_file)
     udf_name = udf_basename.rsplit(".", 1)[0]
@@ -381,24 +424,11 @@ def _do_upload(args) -> str:
     elif args.manifest:
         with open(args.manifest, "r", encoding="utf-8") as manifest_file:
             manifest_text = manifest_file.read().strip()
-        udf_name = _module_name_from_manifest(manifest_text)
-        manifest = json.loads(manifest_text)
-        if (
-            manifest.get("module_type") != "library"
-            or manifest.get("module_kind") != "native"
-            or not manifest.get("host_exports")
-        ):
-            raise RuntimeError("expected a native library manifest with host_exports")
-        if (
-            udf_name != manifest["module_name"]
-            or len(udf_name) > _MAX_PROVIDER_NAME
-            or not re.fullmatch(r"[a-zA-Z0-9_]+", udf_name)
-            or udf_name in ("env", "wasi_snapshot_preview1")
-        ):
-            raise RuntimeError("invalid or reserved native host module name")
+        udf_name = _validate_native_manifest(manifest_text)
 
-    md5, size = _compute_md5(args.udf_file)
     body = _read_file(args.udf_file)
+    size = len(body)
+    md5 = hashlib.md5(body).hexdigest()
     print(
         "[upload_udf] file={} size={} md5={} type={} kind={} chunks={}".format(
             args.udf_file, size, md5, args.type, args.kind, len(_split_blob(body))
@@ -442,8 +472,18 @@ def _do_upload(args) -> str:
                 return udf_name
 
             uid = str(uuid.uuid4())
-            kv_key = udf_name + _HOST_KEY_SUFFIX if manifest_text else udf_name
-            _upload_to_kv(args.endpoint, args.database, args.udf_file, kv_key)
+            if manifest_text:
+                if not body:
+                    raise RuntimeError("empty native host binary")
+                # Give kv_volume_tool a stable copy of the bytes we hashed. It
+                # reopens the file when retrying a write on another KV node.
+                with tempfile.TemporaryDirectory() as directory:
+                    path = os.path.join(directory, "provider.so")
+                    with open(path, "wb") as out:
+                        out.write(body)
+                    _upload_to_kv(args.endpoint, args.database, path, f"host/{uid}", verbose=False)
+            else:
+                _upload_to_kv(args.endpoint, args.database, args.udf_file, udf_name)
             _upsert_module_row(
                 pool,
                 args.database,

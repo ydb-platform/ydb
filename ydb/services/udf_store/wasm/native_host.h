@@ -5,7 +5,7 @@
 namespace NKikimr::NUdfStore::NWasm {
 
 // Keep provider bodies separate from MiniKQL keys and multipart upload keys.
-TString NativeHostKvKey(TStringBuf name);
+TString NativeHostKvKey(TStringBuf uid);
 bool IsValidNativeModuleName(TStringBuf name);
 void ValidateNativeModuleName(TStringBuf name);
 

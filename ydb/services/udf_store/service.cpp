@@ -91,7 +91,7 @@ bool TUdfStoreService::IsPending(const TUdfModule& udf) const {
                    return sameUpload(pending) && CurrentSnapshot && MatchesWasmLoad(pending, *CurrentSnapshot);
                });
     }
-    // Native KV reads are keyed by name, independently of the upload UID.
+    // Serialize native loads by name. A stale completion queues the current upload.
     return std::any_of(PendingNativeUdfs.begin(), PendingNativeUdfs.end(), [&](const TPendingUdf& pending) {
         return pending.Name == udf.GetName();
     });
@@ -530,8 +530,8 @@ void TUdfStoreService::FetchNextNativeBody() {
     NativeFetchInProgress = true;
     const auto& pending = PendingNativeUdfs.front();
 
-    Register(new TKvBodyReadActor(SelfId(), pending.Name, pending.Md5, KvVolumePath, UnsafeNativeUdfDir, FunctionRegistry, pending.ExpectedSize,
-        IsNativeHost(pending.Manifest) ? pending.Manifest : TString{}));
+    Register(new TKvBodyReadActor(SelfId(), pending.Name, pending.Uid, pending.Md5, KvVolumePath, UnsafeNativeUdfDir, FunctionRegistry,
+        pending.ExpectedSize, IsNativeHost(pending.Manifest) ? pending.Manifest : TString{}));
 }
 
 void TUdfStoreService::FetchNextLibraryCompile() {
@@ -556,7 +556,7 @@ void TUdfStoreService::FetchNextWasmCompile() {
     WasmCompileInProgress = true;
     const auto& pending = PendingWasmCompile.front();
 
-    Register(new TWasmCompileActor(SelfId(), pending.Name, pending.Manifest, LocalCpuSpec, ModulesTablePath, ModuleChunksTablePath,
+    Register(new TWasmCompileActor(SelfId(), pending.Name, pending.Uid, pending.Manifest, LocalCpuSpec, ModulesTablePath, ModuleChunksTablePath,
         ArtifactTablePath, ArtifactChunksTablePath, pending.LibraryUids));
 }
 

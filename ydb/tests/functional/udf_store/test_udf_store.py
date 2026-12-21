@@ -1,4 +1,5 @@
 # -*- coding: utf-8 -*-
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import http.server
 import json
@@ -165,6 +166,7 @@ def _run_upload_udf(
     library_name="",
     action="upload",
     name="",
+    version=None,
 ):
     """
     Invoke the upload_udf binary as a subprocess.
@@ -204,6 +206,8 @@ def _run_upload_udf(
         "--kind",
         kind,
     ]
+    if version is not None:
+        cmd.extend(["--version", str(version)])
     if udf_file_path:
         cmd.extend(["--udf-file", udf_file_path])
     if name:
@@ -441,13 +445,14 @@ def test_using_wasm_native_host(native_http_response, native_host_imports):
             description="UDF Store tables and KV volume",
         )
 
-        def upload_provider(name, manifest=None, binary=None):
+        def upload_provider(name, manifest=None, binary=None, version=None):
             base = f"ydb/tests/functional/udf_store/examples/{name}"
             return _run_upload_udf(
                 endpoint,
                 database,
                 binary or yatest.common.binary_path(f"{base}/lib{name}_host.so"),
                 manifest_path=manifest or yatest.common.source_path(f"{base}/manifest.json"),
+                version=version,
             )
 
         def upload_guest(name):
@@ -521,6 +526,9 @@ def test_using_wasm_native_host(native_http_response, native_host_imports):
         upload_provider("native_math")
         wait_result(query, 30)
 
+        _check_native_provider_replacements(config, endpoint, database, upload_provider, query, replacement)
+        wait_result(query, 10)
+
         # A provider's temporary file has a generated
         # name, independent of the legacy filename limit (255 minus ".tmp").
         base = "ydb/tests/functional/udf_store/data/wasm/with_native_host"
@@ -541,8 +549,8 @@ def test_using_wasm_native_host(native_http_response, native_host_imports):
                 binary=binary,
             )
 
-        # The longest temporary KV key must fit even with the part suffix.
-        max_length = 4000 - len("/host_part_18446744073709551615")
+        # The provider name limit is independent of the upload UID.
+        max_length = 3969
         with pytest.raises(RuntimeError, match="invalid or reserved native host module name"):
             upload_long_provider("a" * (max_length + 1))
         # Pad the ELF past kv_volume_tool's 32 MiB single-write threshold.
@@ -572,6 +580,83 @@ def test_using_wasm_native_host(native_http_response, native_host_imports):
         cluster.remove_database(database)
         cluster.unregister_and_stop_slots(db_nodes)
         cluster.stop()
+
+
+def _check_native_provider_replacements(config, endpoint, database, upload_provider, query, replacement):
+    def metadata():
+        stmt = f"SELECT uid, md5, size FROM `{database}/{UDF_TABLE_MODULES_PATH}` WHERE name='native_math';"
+        row = _run_query(config, stmt)[0].rows[0]
+        return row["uid"], row["md5"], row["size"]
+
+    def check_body(uid, md5, size):
+        path = yatest.common.output_path(f"{uid}.so")
+        subprocess.run(
+            [
+                _kv_volume_tool(),
+                "download",
+                "-e",
+                endpoint,
+                "-d",
+                database,
+                "-p",
+                f"{database}/{UDF_KV_BINARIES_PATH}",
+                "--partition-id",
+                "0",
+                "--key",
+                f"host/{uid}",
+                "--file",
+                path,
+            ],
+            timeout=120,
+            check=True,
+        )
+        with open(path, "rb") as src:
+            body = src.read()
+        assert (hashlib.md5(body).hexdigest(), len(body)) == (md5, size)
+
+    old = metadata()
+    export = dict(name="host_add", symbol="native_add", params=["i64", "i64"], results=["i64"])
+    for fields, error in (
+        (dict(host_exports={}), "non-empty array"),
+        (dict(host_exports=[export, export]), "duplicate host export"),
+        (dict(host_exports=[dict(export, symbol="bad-name")]), "invalid native symbol"),
+        (dict(host_exports=[dict(export, symbol="YdbWasmBindMemoryV1")]), "invalid native symbol"),
+        (dict(host_exports=[dict(export, params=["int64", "i64"])]), "invalid native host params"),
+        (dict(host_exports=[dict(export, params="i64")]), "invalid native host params"),
+        (dict(host_exports=[dict(export, results=["i64", "i32"])]), "at most one native result"),
+        (dict(host_exports=[dict(export, calling_convention="legacy")]), "calling_convention"),
+        (dict(host_exports=[export], functions=[]), "only applicable to WASM"),
+    ):
+        manifest = _write_manifest("native_math", file_stem="invalid", module_kind="native", **fields)
+        with pytest.raises(RuntimeError, match=error):
+            upload_provider("native_math", manifest)
+        assert metadata() == old
+    assert _run_query(config, query)[0].rows[0]["value"] == 30
+
+    source = yatest.common.binary_path("ydb/tests/functional/udf_store/examples/native_math/libnative_math_host.so")
+    candidate = yatest.common.output_path("candidate.so")
+    shutil.copyfile(source, candidate)
+    with open(candidate, "ab") as out:
+        out.write(b"replacement")
+    # Uint64 binding fails during the metadata UPSERT after a successful KV upload.
+    with pytest.raises(RuntimeError, match="out of range"):
+        upload_provider("native_math", binary=candidate, version=-1)
+    assert metadata() == old
+    check_body(*old)
+    assert _run_query(config, query)[0].rows[0]["value"] == 30
+
+    # Both files implement the same ABI but have different sizes and checksums.
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        uploads = [
+            pool.submit(upload_provider, "native_math", manifest=replacement, binary=path)
+            for path in (source, candidate)
+        ]
+        for upload in uploads:
+            assert upload.result() == "native_math"
+    current = metadata()
+    assert current[0] != old[0]
+    check_body(*current)
+    check_body(*old)
 
 
 def _write_manifest(name, module_type="library", module_kind="wasm", *, file_stem=None, **fields):

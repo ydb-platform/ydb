@@ -835,6 +835,27 @@ private:
 
 ////////////////////////////////////////////////////////////////////////////////
 
+// Decode WAVM IR, where immediates have varying widths. A direct call has
+// FunctionImm, while producing a first-class reference uses FunctionRefImm.
+struct TFunctionReferenceVisitor {
+    using Result = std::optional<Uptr>;
+
+    static Result Visit(const IR::FunctionRefImm& imm) {
+        return imm.functionIndex;
+    }
+
+    static Result Visit(const auto&) {
+        return std::nullopt;
+    }
+
+#define VISIT_REFERENCE(opcode, name, ...) \
+    static Result name(const auto& imm) {  \
+        return Visit(imm);                 \
+    }
+    WAVM_ENUM_OPERATORS(VISIT_REFERENCE)
+#undef VISIT_REFERENCE
+};
+
 class TLinker: public Runtime::Resolver {
 public:
     TLinker(TWebAssemblyCompartment* compartment, const IR::Module* incomingModule, std::span<const TNativeHostModulePtr> nativeModules)
@@ -846,15 +867,7 @@ public:
             NativeImports_.emplace(std::string(module->Name), compartment->GetNativeInstance(module));
         }
         if (!NativeImports_.empty()) {
-            // A re-export aliases the thunk itself. It would otherwise enter
-            // both the name-based fallback resolver and the shared GOT.
-            for (const auto& item : incomingModule->exports) {
-                if (item.kind == IR::ExternKind::function && item.index < incomingModule->functions.imports.size()) {
-                    const auto& imported = incomingModule->functions.imports[item.index];
-                    THROW_ERROR_EXCEPTION_IF(NativeImports_.contains(imported.moduleName), "Cannot re-export native import %v.%v as %v",
-                        imported.moduleName, imported.exportName, item.name);
-                }
-            }
+            ValidateNativeImports(*incomingModule);
         }
     }
 
@@ -923,6 +936,56 @@ private:
     THashMap<std::string, Runtime::Instance*> NativeImports_;
     TWebAssemblyCompartment* const Compartment_;
     const IR::Module* const IncomingModule_;
+
+    void ValidateNativeImports(const IR::Module& module) const {
+        // Guests share the function table. Keep native imports callable only
+        // by direct calls so no table, global or guest code can publish a reference.
+        const auto check = [&](Uptr index, bool exported = false) {
+            if (index >= module.functions.imports.size()) {
+                return;
+            }
+            const auto& fn = module.functions.imports[index];
+            if (NativeImports_.contains(fn.moduleName)) {
+                if (exported) {
+                    THROW_ERROR_EXCEPTION("Cannot re-export native import %v.%v", fn.moduleName, fn.exportName);
+                }
+                THROW_ERROR_EXCEPTION("Cannot take a reference to native import %v.%v", fn.moduleName, fn.exportName);
+            }
+        };
+        for (const auto& item : module.exports) {
+            if (item.kind == IR::ExternKind::function) {
+                check(item.index, true);
+            }
+        }
+        for (const auto& global : module.globals.defs) {
+            if (global.initializer.type == IR::InitializerExpression::Type::ref_func) {
+                check(global.initializer.ref);
+            }
+        }
+        for (const auto& segment : module.elemSegments) {
+            const auto& contents = *segment.contents;
+            if (contents.encoding == IR::ElemSegment::Encoding::expr) {
+                for (const auto& elem : contents.elemExprs) {
+                    if (elem.type == IR::ElemExpr::Type::ref_func) {
+                        check(elem.index);
+                    }
+                }
+            } else if (contents.externKind == IR::ExternKind::function) {
+                for (const auto index : contents.elemIndices) {
+                    check(index);
+                }
+            }
+        }
+        TFunctionReferenceVisitor visitor;
+        for (const auto& function : module.functions.defs) {
+            IR::OperatorDecoderStream ops(function.code);
+            while (ops) {
+                if (const auto index = ops.decodeOp(visitor)) {
+                    check(*index);
+                }
+            }
+        }
+    }
 
     std::optional<Runtime::Object*> ResolveMemoryLayoutGlobals(
         const std::string& /*moduleName*/, const std::string& objectName, IR::ExternType type)

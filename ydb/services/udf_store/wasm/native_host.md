@@ -70,15 +70,12 @@ The manifest distinguishes a host provider from a MiniKQL plugin.
 
 The WASM module manifest adds `"required_native_modules": ["native_math"]`.
 Provider names use up to 3969 ASCII letters, digits or underscores.
-The KV key is `<name>/host`. The slash separates provider bodies from MiniKQL
-keys and prevents temporary keys such as `foo/host_part_0` from overwriting
-`foo_part_0/host`. The 4000-byte key limit includes `/host` and reserves
-26 bytes for `_part_` and a decimal part number.
 The names `env` and `wasi_snapshot_preview1` are reserved.
 The corresponding WAT import is
 `(import "native_math" "host_add" (func $add (param i64 i64) (result i64)))`.
-Each import must match the declared signature. A guest cannot directly
-re-export a native import, including under another name. Supported types are `i32`,
+Each import must match the declared signature. Guests can call native imports
+directly. The linker rejects re-exports and references to imported native
+functions in globals, element segments and code. Supported types are `i32`,
 `i64`, `f32` and `f64`, with zero or one result. A missing `symbol` defaults
 to the export name. The first parameter of each C function is WAVM's implicit
 `ContextRuntimeData*`. Omit it from the manifest.
@@ -90,6 +87,15 @@ only contacts localhost when the operator sets `YDB_TEST_NATIVE_HTTP_PORT`.
 The example runs synchronously on the calling thread.
 
 ## Replacement and deletion
+
+The test uploader validates the native manifest before writing to KV.
+Each upload writes the binary under a fresh `host/<uid>` key and then
+publishes that UID in the metadata row. Concurrent replacements and failed
+metadata writes leave earlier binaries intact. Re-upload providers installed
+with the earlier `<name>/host` prototype before using this version.
+The test uploader leaves unreferenced KV bodies after replacement, deletion
+or a failed publication. Reclaim them only after readers of old snapshots
+have finished. Symbol resolution still happens on each node at load time.
 
 The node verifies the size and MD5 of each download and opens a unique file
 per generation. On Unix the loader unlinks the file as soon as the library

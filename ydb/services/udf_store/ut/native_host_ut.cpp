@@ -187,6 +187,34 @@ Y_UNIT_TEST_SUITE(TWasmNativeHost) {
         UNIT_ASSERT_EXCEPTION_CONTAINS(manager.Acquire({ "Other", "Test" }), std::exception, "host_add");
     }
 
+    Y_UNIT_TEST(NativeImportsAreDirectCallsOnly) {
+        TWasmModuleCatalog catalog;
+        TWasmCompartmentManager manager(catalog);
+        catalog.RegisterNative(MakeProvider(Add));
+        auto other = Guest(R"((module (func (export "calc") (param i64 i64 i64 i64))))");
+        other->ModuleName = "Other";
+        other->Manifest.RequiredNativeModules.clear();
+        catalog.Register(other);
+
+        const auto withTable = [](TStringBuf extra) {
+            auto wat = TString(GuestWat);
+            wat.insert(wat.find("(func (export"), R"((import "env" "__indirect_function_table" (table i64 1 funcref)))");
+            wat.insert(wat.rfind(')'), extra);
+            return Guest(wat);
+        };
+        for (const auto* extra : {
+                 "(elem (i64.const 0) func $add)", "(elem (i64.const 0) funcref (ref.func $add))", "(elem func $add)",
+                 "(global funcref (ref.func $add))", "(func (drop (ref.func $add)))",
+             }) {
+            catalog.Register(withTable(extra));
+            UNIT_ASSERT_EXCEPTION_CONTAINS(manager.Acquire({ "Test", "Other" }), std::exception, "reference to native import");
+            UNIT_ASSERT_EXCEPTION_CONTAINS(manager.Acquire({ "Other", "Test" }), std::exception, "reference to native import");
+        }
+        // References to ordinary guest functions are still valid.
+        catalog.Register(withTable("(func $local) (elem (i64.const 0) func $local)"));
+        UNIT_ASSERT(manager.Acquire({ "Test", "Other" }));
+    }
+
     Y_UNIT_TEST(HttpOutputDoesNotOverwriteAnotherGuest) {
         TBridgeEnv env;
         TWasmModuleCatalog catalog;
@@ -219,12 +247,14 @@ Y_UNIT_TEST_SUITE(TWasmNativeHost) {
         UNIT_ASSERT_EXCEPTION_CONTAINS(manager.Acquire({ "Test" }), std::exception, "host_add");
     }
 
-    Y_UNIT_TEST(NativeProviderNamesLeaveRoomForKvPartKeys) {
-        const TString suffix = "_part_18446744073709551615";
+    Y_UNIT_TEST(NativeProviderKeysArePerUpload) {
+        UNIT_ASSERT_VALUES_EQUAL(NativeHostKvKey("u1"), "host/u1");
+        UNIT_ASSERT_UNEQUAL(NativeHostKvKey("u1"), NativeHostKvKey("u2"));
+        UNIT_ASSERT_UNEQUAL(NativeHostKvKey("u1"), "u1");
+    }
+
+    Y_UNIT_TEST(NativeProviderNameLimits) {
         const TString longest(3969, 'a');
-        UNIT_ASSERT_VALUES_EQUAL((NativeHostKvKey(longest) + suffix).size(), 4000);
-        UNIT_ASSERT_VALUES_EQUAL(NativeHostKvKey("foo"), "foo/host");
-        UNIT_ASSERT_UNEQUAL(NativeHostKvKey("foo_part_0"), NativeHostKvKey("foo") + "_part_0");
         for (size_t size : { 251, 252 }) {
             ValidateNativeModuleName(TString(size, 'a'));
         }

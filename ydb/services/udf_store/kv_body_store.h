@@ -32,6 +32,7 @@ private:
     TString VolumePath;
     //! Module name used in replies and as the legacy MiniKQL filename and key.
     TString Name;
+    TString Uid;
     //! Checksum of the uploaded body, verified after download. Not an identity.
     TString Md5;
     TString Manifest;
@@ -61,11 +62,12 @@ private:
     void ReplyError(const TString& message);
 
 public:
-    TKvBodyReadActor(const NActors::TActorId& replyTo, const TString& name, const TString& md5, const TString& volumePath,
+    TKvBodyReadActor(const NActors::TActorId& replyTo, const TString& name, const TString& uid, const TString& md5, const TString& volumePath,
         const TString& outputDir, TIntrusivePtr<NMiniKQL::IMutableFunctionRegistry> functionRegistry, ui64 expectedSize, TString manifest = {})
         : ReplyTo(replyTo)
         , VolumePath(volumePath)
         , Name(name)
+        , Uid(uid)
         , Md5(md5)
         , Manifest(std::move(manifest))
         , OutputDir(outputDir)

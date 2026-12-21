@@ -484,7 +484,15 @@ namespace NKikimr::NStorage {
                 if (cookie && !queue.empty() && queue.front().Retrying) {
                     continue;
                 }
-                TPersistQueueItem item{.Metadata = std::make_shared<const NKikimrBlobStorage::TPDiskMetadataRecord>(metadata), .Cookie = cookie};
+                auto snapshot = std::make_shared<NKikimrBlobStorage::TPDiskMetadataRecord>(metadata);
+                if (RecoveredLegacyBase && !HasConfigBallot(metadata) && metadata.HasProposedStorageConfig()
+                        && metadata.GetCommittedStorageConfig().GetGeneration() < RecoveredLegacyBase->GetGeneration()
+                        && TStorageConfigMeta(proposed.GetPrevConfig()) == TStorageConfigMeta(*RecoveredLegacyBase)) {
+                    // A failed startup read can leave this path without its published parent.
+                    // Preserve it in the same write as the proposal, including on retry.
+                    snapshot->MutableCommittedStorageConfig()->CopyFrom(*RecoveredLegacyBase);
+                }
+                TPersistQueueItem item{.Metadata = std::move(snapshot), .Cookie = cookie};
                 const auto pending = PendingAcceptParents.find(path);
                 item.MayConfirmAccept = !cookie && pending != PendingAcceptParents.end()
                     && metadata.GetCommittedStorageConfig().GetGeneration() > pending->second;

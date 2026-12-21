@@ -407,6 +407,7 @@ namespace NKikimr::NStorage {
 
         // currently active storage config
         TStorageConfigPtr StorageConfig;
+        TStorageConfigPtr RecoveredLegacyBase; // published after voting ended, pending full proposal recovery
         TString MainConfigYaml; // YAML sent to Console
         std::optional<ui64> MainConfigYamlVersion;
         TString MainConfigFetchYaml; // YAML returned by Console

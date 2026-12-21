@@ -181,6 +181,10 @@ namespace NKikimr::NStorage {
                 if (Self->LocalCommittedStorageConfig) {
                     InvokeOtherActor(*Self, &TDistributedConfigKeeper::FanOutReversePush, Self->LocalCommittedStorageConfig.get(), true);
                 }
+                if (std::holds_alternative<TCollectConfigsAndPropose>(Query)) {
+                    // A disk missed during startup may already have left voting.
+                    return RecoverVotingExit();
+                }
                 throw TExNoQuorum() << prepared.Error;
             }
             const auto checkpoint = prepared.Checkpoint;
@@ -252,16 +256,39 @@ namespace NKikimr::NStorage {
                 throw TExRace() << "Configuration changed during voting recovery";
             }
             const auto& base = *Self->StorageConfig;
-            for (const auto& item : res->GetCollectConfigs().GetCommittedConfigs()) {
+            auto expected = *Self->KnownAppliedConfig;
+            const auto& committed = res->GetCollectConfigs().GetCommittedConfigs();
+            if (std::ranges::any_of(committed, [&](const auto& item) {
+                    return item.DisksSize() && item.GetConfig().GetGeneration() > expected.GetGeneration()
+                        && !IsVotingConfig(item.GetConfig());
+                })) {
+                // Confirm only the published base here. A later legacy proposal can
+                // have a quorum of its own. Legacy recovery will collect it again.
+                res->MutableCollectConfigs()->ClearProposedConfigs();
+                const auto recovered = Self->ProcessCollectConfigs(res->MutableCollectConfigs(), std::nullopt, true);
+                if (recovered.ErrorReason || !recovered.RecoveredConfig || recovered.RequiresRecoveryProposition) {
+                    throw TExNoQuorum() << "Unable to confirm a newer non-voting configuration";
+                }
+                expected = TStorageConfigMeta(*recovered.RecoveredConfig);
+            }
+            for (const auto& item : committed) {
                 const auto& config = item.GetConfig();
-                if (!item.DisksSize() || TStorageConfigMeta(config) != *Self->KnownAppliedConfig
+                if (!item.DisksSize() || TStorageConfigMeta(config) != expected
                         || config.GetGeneration() <= base.GetGeneration() || config.HasClusterState()
                         || !config.GetSelfManagementConfig().GetEnabled() || IsVotingConfig(config)
                         || config.GetSelfAssemblyUUID() != base.GetSelfAssemblyUUID() || config.GetClusterUUID() != base.GetClusterUUID()
                         || !Self->CheckFingerprint(config) || ValidateConfig(config)) {
                     continue;
                 }
-                InvokeOtherActor(*Self, &TDistributedConfigKeeper::ApplyCommittedStorageConfig, config);
+                if (IsVotingExit(config)) {
+                    // The exit checkpoint protects newer proposals on disk under CAS.
+                    InvokeOtherActor(*Self, &TDistributedConfigKeeper::ApplyCommittedStorageConfig, config);
+                } else {
+                    // A later legacy checkpoint must wait for full proposal recovery.
+                    if (InvokeOtherActor(*Self, &TDistributedConfigKeeper::ApplyStorageConfig, config)) {
+                        Self->RecoveredLegacyBase = Self->StorageConfig;
+                    }
+                }
                 if (std::holds_alternative<TCollectConfigsAndPropose>(Query)) {
                     return ExecuteQuery();
                 }
@@ -294,7 +321,7 @@ namespace NKikimr::NStorage {
             NKikimrBlobStorage::TStorageConfig proposed(*prepared.Accepted);
             StartPropositionImpl(&proposed, false, prepared.Checkpoint.get(), false);
         };
-        if (IsVotingExit(*prepared.Accepted) && Self->KnownAppliedConfig == TStorageConfigMeta(*prepared.Accepted)) {
+        if (IsVotingExit(*prepared.Accepted)) {
             return RecoverVotingExit(std::move(replay));
         }
         replay();

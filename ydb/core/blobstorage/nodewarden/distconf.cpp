@@ -277,6 +277,9 @@ namespace NKikimr::NStorage {
             // there can be cases when config has been edited manually and has greater version than provided by the leader
             const bool advancesLocal = !LocalCommittedStorageConfig || LocalCommittedStorageConfig->GetGeneration() < config.GetGeneration();
             LocalCommittedStorageConfig = CommittedStorageConfig = std::make_shared<NKikimrBlobStorage::TStorageConfig>(config);
+            if (RecoveredLegacyBase && config.GetGeneration() >= RecoveredLegacyBase->GetGeneration()) {
+                RecoveredLegacyBase.reset();
+            }
 
             std::vector<TString> drives;
             EnumerateConfigDrives(config, SelfId().NodeId(), [&](auto& /*node*/, auto& drive) {
@@ -284,6 +287,11 @@ namespace NKikimr::NStorage {
                 if (NKikimrBlobStorage::TPDiskMetadataRecord& m = MetadataByPath[path]; !m.HasCommittedStorageConfig()) {
                     m.MutableCommittedStorageConfig()->CopyFrom(config);
                 } else if (const auto& committed = m.GetCommittedStorageConfig(); committed.GetGeneration() < config.GetGeneration()) {
+                    if (HasConfigBallot(m) && !IsVotingConfig(committed) && IsVotingConfig(config)) {
+                        // The exit write may still be awaiting its reply. Do not copy a retired
+                        // vote into the next activation. NodeWarden checks the actual disk under CAS.
+                        m.Clear();
+                    }
                     m.MutableCommittedStorageConfig()->CopyFrom(config);
                 } else if (config.GetGeneration() < committed.GetGeneration()) {
                     // this is strange situation: one of disks contains newer config than a locally committed one

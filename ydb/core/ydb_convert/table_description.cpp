@@ -1191,6 +1191,9 @@ void FillColumnDescriptionImpl(TYdbProto& out,
             }
         }
         auto newColumn = out.add_columns();
+        if (column.HasId()) {
+            newColumn->set_id(column.GetId());
+        }
         Ydb::Type* columnType = AddColumn(newColumn, column);
 
         if (columnIdToKeyPos.count(column.GetId())) {
@@ -1588,11 +1591,16 @@ bool FillColumnDescription(NKikimrSchemeOp::TTableDescription& out,
 }
 
 bool FillColumnDescription(NKikimrSchemeOp::TTableDescription& out,
-    const google::protobuf::RepeatedPtrField<Ydb::Table::ColumnMeta>& in, Ydb::StatusIds::StatusCode& status, TString& error) {
+    const google::protobuf::RepeatedPtrField<Ydb::Table::ColumnMeta>& in, Ydb::StatusIds::StatusCode& status, TString& error,
+    bool preserveColumnIds) {
 
     for (const auto& column : in) {
         NKikimrSchemeOp::TColumnDescription* cd = out.AddColumns();
         cd->SetName(column.name());
+        if (preserveColumnIds && column.has_id()) {
+            out.SetPreserveColumnIds(true);
+            cd->SetId(column.id());
+        }
         bool notOptional = !column.type().has_optional_type();
         if (!column.has_not_null()) {
             if (!column.type().has_pg_type()) {
@@ -3001,6 +3009,9 @@ void FillChangefeedDescription(Ydb::Table::ChangefeedDescription& out,
     }
 
     switch (in.GetFormat()) {
+    case NKikimrSchemeOp::ECdcStreamFormat::ECdcStreamFormatBinary:
+        out.set_format(Ydb::Table::ChangefeedFormat::FORMAT_BINARY);
+        break;
     case NKikimrSchemeOp::ECdcStreamFormat::ECdcStreamFormatJson:
         out.set_format(Ydb::Table::ChangefeedFormat::FORMAT_JSON);
         break;
@@ -3104,6 +3115,9 @@ bool FillChangefeedDescriptionCommon(NKikimrSchemeOp::TCdcStreamDescription& out
     }
 
     switch (in.format()) {
+    case Ydb::Table::ChangefeedFormat::FORMAT_BINARY:
+        out.SetFormat(NKikimrSchemeOp::ECdcStreamFormat::ECdcStreamFormatBinary);
+        break;
     case Ydb::Table::ChangefeedFormat::FORMAT_JSON:
         out.SetFormat(NKikimrSchemeOp::ECdcStreamFormat::ECdcStreamFormatJson);
         break;
@@ -3562,7 +3576,7 @@ bool FillTableDescription(NKikimrSchemeOp::TModifyScheme& out,
         tableDesc = out.MutableCreateTable();
     }
 
-    if (!FillColumnDescription(*tableDesc, in.columns(), status, error)) {
+    if (!FillColumnDescription(*tableDesc, in.columns(), status, error, /*preserveColumnIds*/ true)) {
         return false;
     }
 

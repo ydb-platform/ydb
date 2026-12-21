@@ -300,6 +300,12 @@ class TDstCreator: public TActorBootstrapped<TDstCreator> {
             }
         }
         for (auto& column : *scheme.mutable_columns()) {
+            if (BinaryCdc && !column.has_id()) {
+                return Error(NKikimrScheme::StatusSchemeError, "Source did not provide physical column ids for binary CDC");
+            }
+            if (!BinaryCdc) {
+                column.clear_id();
+            }
             if (const auto it = literalDefaults.find(column.name()); it != literalDefaults.end()) {
                 column.mutable_from_literal()->CopyFrom(*it->second);
             }
@@ -358,6 +364,7 @@ class TDstCreator: public TActorBootstrapped<TDstCreator> {
         }
 
         Y_ABORT_UNLESS(desc);
+        NeedToCheck |= BinaryCdc;
         desc->SetName(pathPair.second);
 
         FillReplicationConfig(*desc->MutableReplicationConfig());
@@ -466,6 +473,9 @@ class TDstCreator: public TActorBootstrapped<TDstCreator> {
 
     void FillReplicationConfig(NKikimrSchemeOp::TTableReplicationConfig& replicationConfig) const {
         NController::FillReplicationConfig(replicationConfig, Mode, Consistency);
+        if (BinaryCdc) {
+            replicationConfig.SetBinaryCdc(true);
+        }
         if (CreatePlaceholder) {
             replicationConfig.SetImportState(NKikimrSchemeOp::TTableReplicationConfig::WAITING_IMPORT);
         }
@@ -858,6 +868,10 @@ class TDstCreator: public TActorBootstrapped<TDstCreator> {
                 return false;
             }
 
+            if (got.GetReplicationConfig().GetBinaryCdc() != BinaryCdc) {
+                error = "Destination replication format differs from the source changefeed";
+                return false;
+            }
             if (!CheckReplicationConfig(got.GetReplicationConfig(), Mode, Consistency, error)) {
                 return false;
             }
@@ -952,6 +966,13 @@ class TDstCreator: public TActorBootstrapped<TDstCreator> {
             if (it == columns.end()) {
                 error = TStringBuilder() << "Cannot find column"
                     << ": name: " << column.GetName();
+                return false;
+            }
+
+            if (BinaryCdc && (!column.HasId() || column.GetId() != it->second->GetId()
+                    || column.GetNotNull() != it->second->GetNotNull())) {
+                error = TStringBuilder() << "Physical column mismatch: " << column.GetName()
+                    << ", source id: " << column.GetId() << ", destination id: " << it->second->GetId();
                 return false;
             }
 
@@ -1257,7 +1278,8 @@ public:
             bool switchover,
             TTopicMirrorSettings&& topicMirror,
             const TString& streamName,
-            const TString& streamPath)
+            const TString& streamPath,
+            bool binaryCdc = false)
         : Parent(parent)
         , SchemeShardId(schemeShardId)
         , YdbProxy(proxy)
@@ -1272,6 +1294,7 @@ public:
         , Mode(mode)
         , Consistency(consistency)
         , InitialScan(initialScan)
+        , BinaryCdc(binaryCdc)
         , Switchover(switchover)
         // A switchover destination already exists and holds its data: there is no placeholder to
         // create for it, paused or not.
@@ -1381,6 +1404,7 @@ private:
     const EReplicationMode Mode;
     const EConsistencyLevel Consistency;
     const bool InitialScan;
+    const bool BinaryCdc;
     const bool Switchover;
     const bool CreatePlaceholder;
     const TReplication::EState DesiredState;
@@ -1490,7 +1514,8 @@ IActor* CreateDstCreator(TReplication* replication, ui64 targetId, const TActorC
         EReplicationMode::ReadOnly, ConvertConsistencyLevel(replication->GetConfig().GetConsistencySettings()),
         replication->GetConfig().GetInitialScan(), replication->GetDesiredState(),
         IsSwitchover(replication->GetConfig()),
-        target->GetStreamName(), target->GetStreamName() ? target->GetStreamPath() : TString());
+        target->GetStreamName(), target->GetStreamName() ? target->GetStreamPath() : TString(),
+        replication->GetConfig().GetBinaryCdc());
 }
 
 IActor* CreateDstCreator(const TActorId& parent, ui64 schemeShardId, const TActorId& proxy,
@@ -1498,11 +1523,11 @@ IActor* CreateDstCreator(const TActorId& parent, ui64 schemeShardId, const TActo
         ui64 rid, ui64 tid, TReplication::ETargetKind kind, const TString& srcPath, const TString& dstPath,
         EReplicationMode mode, EConsistencyLevel consistency, bool initialScan,
         TReplication::EState desiredState, bool switchover,
-        const TString& streamName, const TString& streamPath)
+        const TString& streamName, const TString& streamPath, bool binaryCdc)
 {
     return new TDstCreator(parent, schemeShardId, proxy, pathId, rid, tid, kind, srcPath, dstPath,
         mode, consistency, database, initialScan, desiredState, switchover, {},
-        streamName, streamPath);
+        streamName, streamPath, binaryCdc);
 }
 
 IActor* CreateDstTopicCreator(const TActorId& parent, ui64 schemeShardId, const TActorId& proxy,

@@ -8,6 +8,7 @@ PEERDIR(
     ydb/core/io_formats/json
     ydb/core/scheme
     ydb/core/scheme_types
+    yql/essentials/parser/pg_wrapper/interface
     yql/essentials/types/binary_json
     yql/essentials/types/dynumber
     yql/essentials/minikql/dom

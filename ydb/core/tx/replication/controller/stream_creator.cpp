@@ -32,7 +32,7 @@ class TStreamCreator: public TActorBootstrapped<TStreamCreator> {
             bool schemaChanges,
             bool initialScan,
             bool enableOmitBackupAttribute,
-            bool supportsKeyRangeAutopartitioning)
+            bool supportsKeyRangeAutopartitioning, bool binaryCdc)
     {
         using namespace NYdb::NTable;
 
@@ -40,7 +40,8 @@ class TStreamCreator: public TActorBootstrapped<TStreamCreator> {
             attrs["supports_key_range_autopartitioning"] = true;
         }
 
-        auto desc = TChangefeedDescription(name, EChangefeedMode::Updates, EChangefeedFormat::Json)
+        auto desc = TChangefeedDescription(name, EChangefeedMode::Updates,
+            binaryCdc ? EChangefeedFormat::Binary : EChangefeedFormat::Json)
             .WithRetentionPeriod(retentionPeriod)
             .AddAttribute("__async_replication", NJson::WriteJson(attrs, false));
 
@@ -342,6 +343,11 @@ class TStreamCreator: public TActorBootstrapped<TStreamCreator> {
 
         for (const auto& stream : result.GetTableDescription().GetChangefeedDescriptions()) {
             if (stream.GetName() == Changefeed.GetName()) {
+                if (stream.GetFormat() != Changefeed.GetFormat() || stream.GetMode() != Changefeed.GetMode()) {
+                    NYdb::NIssue::TIssues issues;
+                    issues.AddIssue("Source changefeed format or mode does not match replication");
+                    return Finish(NYdb::TStatus(NYdb::EStatus::PRECONDITION_FAILED, std::move(issues)));
+                }
                 return Finish(NYdb::TStatus(NYdb::EStatus::SUCCESS, NYdb::NIssue::TIssues()), stream.GetSchemaChanges());
             }
         }
@@ -421,7 +427,7 @@ public:
             TDuration consumerAvailabilityPeriod,
             bool consumerImportant,
             bool enableOmitBackupAttribute,
-            bool supportsKeyRangeAutopartitioning)
+            bool supportsKeyRangeAutopartitioning, bool binaryCdc)
         : Parent(parent)
         , YdbProxy(proxy)
         , ReplicationId(rid)
@@ -436,7 +442,7 @@ public:
             // A schema barrier snapshots its partition membership, so topic
             // repartitioning is unsupported for schema-aware streams.
             {"supports_topic_autopartitioning", supportsTopicAutopartitioning && !schemaChanges},
-        }, schemaChanges, initialScan, enableOmitBackupAttribute, supportsKeyRangeAutopartitioning))
+        }, schemaChanges, initialScan, enableOmitBackupAttribute, supportsKeyRangeAutopartitioning, binaryCdc))
         , StreamRetentionPeriod(streamRetentionPeriod)
         , ConsumerAvailabilityPeriod(consumerAvailabilityPeriod)
         , ConsumerImportant(consumerImportant)
@@ -524,7 +530,7 @@ IActor* CreateStreamCreator(TReplication* replication, ui64 targetId, const TAct
         supportsTopicAutopartitioning, needCreate, schemaChanges, initialScan, describeOnly,
         TDuration::Seconds(AppData()->ReplicationConfig.GetStreamRetentionPeriodSeconds()),
         consumerAvailabilityPeriod, consumerImportant, AppData()->ReplicationConfig.GetEnableOmitBackupAttribute(),
-        supportsKeyRangeAutopartitioning);
+        supportsKeyRangeAutopartitioning, config.GetBinaryCdc());
 }
 
 IActor* CreateStreamCreator(const TActorId& parent, const TActorId& proxy, ui64 rid, ui64 tid,
@@ -533,12 +539,12 @@ IActor* CreateStreamCreator(const TActorId& parent, const TActorId& proxy, ui64 
         const std::optional<TDuration>& resolvedTimestamps,
         bool supportsTopicAutopartitioning, bool needCreate, bool schemaChanges, bool initialScan, bool describeOnly,
         TDuration streamRetentionPeriod, TDuration consumerAvailabilityPeriod, bool consumerImportant, bool enableOmitBackupAttribute,
-        bool supportsKeyRangeAutopartitioning)
+        bool supportsKeyRangeAutopartitioning, bool binaryCdc)
 {
     return new TStreamCreator(parent, proxy, rid, tid, config,
         streamName, streamPath, consumerName, retentionPeriod, resolvedTimestamps, supportsTopicAutopartitioning,
         schemaChanges, needCreate, initialScan, describeOnly, streamRetentionPeriod, consumerAvailabilityPeriod, consumerImportant,
-        enableOmitBackupAttribute, supportsKeyRangeAutopartitioning);
+        enableOmitBackupAttribute, supportsKeyRangeAutopartitioning, binaryCdc);
 }
 
 }

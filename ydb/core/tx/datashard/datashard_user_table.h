@@ -445,6 +445,7 @@ struct TUserTable : public TThrRefBase {
         NKikimrSchemeOp::TTableReplicationConfig::EReplicationMode Mode;
         NKikimrSchemeOp::TTableReplicationConfig::EConsistencyLevel ConsistencyLevel;
         NKikimrSchemeOp::TTableReplicationConfig::EImportState ImportState;
+        bool BinaryCdc = false;
 
         TReplicationConfig()
             : Mode(NKikimrSchemeOp::TTableReplicationConfig::REPLICATION_MODE_NONE)
@@ -457,6 +458,7 @@ struct TUserTable : public TThrRefBase {
             : Mode(config.GetMode())
             , ConsistencyLevel(config.GetConsistencyLevel())
             , ImportState(config.GetImportState())
+            , BinaryCdc(config.GetBinaryCdc())
         {
         }
 
@@ -472,6 +474,9 @@ struct TUserTable : public TThrRefBase {
             proto.SetMode(Mode);
             proto.SetConsistencyLevel(ConsistencyLevel);
             proto.SetImportState(ImportState);
+            if (BinaryCdc) {
+                proto.SetBinaryCdc(true);
+            }
         }
     };
 
@@ -593,7 +598,7 @@ struct TUserTable : public TThrRefBase {
 
     TMap<TPathId, TCdcStream> CdcStreams;
     ui32 AsyncIndexCount = 0;
-    ui32 JsonCdcStreamCount = 0;
+    ui32 SchemaSnapshotStreamCount = 0;
     TSet<TPathId> SchemaChangesCdcStreams;
 
     // Tablet thread access only, updated in-place
@@ -631,6 +636,7 @@ struct TUserTable : public TThrRefBase {
     }
 
     void SetSchema(const NKikimrSchemeOp::TTableDescription& description) {
+        CdcLayout = ComputeCdcLayout();
         Schema.clear();
         Y_PROTOBUF_SUPPRESS_NODISCARD description.SerializeToString(&Schema);
     }
@@ -658,6 +664,7 @@ struct TUserTable : public TThrRefBase {
     void DropCdcStream(const TPathId& streamPathId);
     bool HasCdcStreams() const;
     bool NeedSchemaSnapshots() const;
+    ui64 GetCdcLayout() const { return CdcLayout; }
     const TSet<TPathId>& GetSchemaChangesCdcStreams() const;
 
     bool IsReplicated() const;
@@ -671,6 +678,8 @@ private:
 
 private:
     TString Schema;
+    ui64 CdcLayout = 0;
+    ui64 ComputeCdcLayout() const;
     ui64 TableSchemaVersion = 0;
 
     void CheckSpecialColumns();

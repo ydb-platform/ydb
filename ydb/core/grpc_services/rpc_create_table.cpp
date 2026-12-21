@@ -425,7 +425,7 @@ private:
 
         tableDesc->SetName(name);
 
-        if (!FillColumnDescription(*tableDesc, req->columns(), code, error)) {
+        if (!FillColumnDescription(*tableDesc, req->columns(), code, error, /*preserveColumnIds*/ true)) {
             NYql::TIssues issues;
             issues.AddIssue(NYql::TIssue(error));
             return Reply(code, issues, ctx);

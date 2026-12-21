@@ -4,6 +4,7 @@
 #include "worker.h"
 
 #include <ydb/core/base/tablet_pipecache.h>
+#include <ydb/core/change_exchange/binary_cdc.h>
 #include <ydb/core/change_exchange/change_sender.h>
 #include <ydb/core/change_exchange/util.h>
 #include <ydb/core/tablet_flat/base/flat_row_eggs.h>
@@ -251,6 +252,14 @@ class TLocalTableWriter
         Leave(TEvWorker::TEvGone::SCHEME_ERROR, error);
     }
 
+    void SchemaMismatch() {
+        const TString message = "Refreshed table schema does not match CDC schema record";
+        if (BinaryCdc) {
+            return LogCritAndLeave(message);
+        }
+        LogWarnAndRetry(message);
+    }
+
     void LogWarnAndRetry(const TString& error) {
         YDB_LOG_WARN(error);
         Retry();
@@ -319,6 +328,9 @@ class TLocalTableWriter
         request->DatabaseName = Database;
 
         request->ResultSet.emplace_back(MakeNavigateEntry(TablePathId, TNavigate::OpTable));
+        if (BinaryCdc) {
+            request->ResultSet.back().SyncVersion = true;
+        }
         Send(MakeSchemeCacheID(), new TEvNavigate(request.Release()), 0, generation);
     }
 
@@ -354,6 +366,9 @@ class TLocalTableWriter
             return;
         }
 
+        if (!entry.Self || (BinaryCdc && !entry.Self->Info.GetVersion().GetTableSchemaVersion())) {
+            return LogCritAndLeave("Missing destination schema version");
+        }
         const auto generalVersion = entry.Self->Info.GetVersion().GetGeneralVersion();
         if (TableVersion && TableVersion == generalVersion) {
             Y_ABORT_UNLESS(Initialized);
@@ -366,7 +381,31 @@ class TLocalTableWriter
             schema->Version = entry.Self->Info.GetVersion().GetTableSchemaVersion();
         }
 
-        for (const auto& [_, column] : entry.Columns) {
+        NBinaryCdc::TLayout layout;
+        THashSet<TStringBuf> names;
+        for (const auto& [id, column] : entry.Columns) {
+            if (BinaryCdc) {
+                const auto typeName = NScheme::TypeName(column.PType, column.PTypeMod);
+                if (!id || id != column.Id || column.IsBuildInProgress || !names.insert(column.Name).second
+                        || !layout.AddColumn(id, column.Name, typeName, column.IsNotNullColumn)) {
+                    return LogCritAndLeave("Invalid physical destination schema");
+                }
+                schema->PhysicalColumns.emplace(id, TLightweightSchema::TPhysicalColumn{
+                    column.PType, column.KeyOrder >= 0, column.IsNotNullColumn, column.Name, typeName});
+                if (column.KeyOrder >= 0) {
+                    const size_t order = column.KeyOrder;
+                    if (order >= entry.Columns.size()) {
+                        return LogCritAndLeave("Invalid primary key order");
+                    }
+                    if (schema->KeyTags.size() <= order) {
+                        schema->KeyTags.resize(order + 1);
+                    }
+                    if (schema->KeyTags[order]) {
+                        return LogCritAndLeave("Duplicate primary key position");
+                    }
+                    schema->KeyTags[order] = id;
+                }
+            }
             if (column.KeyOrder >= 0) {
                 if (schema->KeyColumns.size() <= static_cast<ui32>(column.KeyOrder)) {
                     schema->KeyColumns.resize(column.KeyOrder + 1);
@@ -382,21 +421,30 @@ class TLocalTableWriter
             }
         }
 
+        if (BinaryCdc) {
+            if (schema->KeyTags.empty() || Find(schema->KeyTags, 0u) != schema->KeyTags.end()) {
+                return LogCritAndLeave("Incomplete primary key");
+            }
+            schema->Layout = layout.Fingerprint(schema->KeyTags);
+        }
+
         if (RefreshingSchema) {
             Y_ABORT_UNLESS(PendingSchemaChange);
 
-            THashMap<TString, TString> expectedColumns;
+            THashMap<TString, const NKikimrReplication::TSchemaChange::TColumn*> expectedColumns;
             for (const auto& column : PendingSchemaChange->Schema.GetColumns()) {
-                expectedColumns.emplace(column.GetName(), column.GetType());
+                expectedColumns.emplace(column.GetName(), &column);
             }
 
             TVector<TString> actualPrimaryKey(schema->KeyColumns.size());
             for (const auto& [_, column] : entry.Columns) {
                 const auto expected = expectedColumns.find(column.Name);
                 if (expected == expectedColumns.end()
-                    || expected->second != NScheme::TypeName(column.PType, column.PTypeMod))
+                    || expected->second->GetType() != NScheme::TypeName(column.PType, column.PTypeMod)
+                    || (BinaryCdc && (expected->second->GetId() != column.Id
+                        || expected->second->GetNotNull() != column.IsNotNullColumn)))
                 {
-                    return LogWarnAndRetry("Refreshed table schema does not match CDC schema record");
+                    return SchemaMismatch();
                 }
                 expectedColumns.erase(expected);
 
@@ -411,7 +459,7 @@ class TLocalTableWriter
                 samePrimaryKey = actualPrimaryKey[i] == expectedPrimaryKey[i];
             }
             if (expectedColumns || !samePrimaryKey) {
-                return LogWarnAndRetry("Refreshed table schema does not match CDC schema record");
+                return SchemaMismatch();
             }
         }
 
@@ -500,7 +548,9 @@ class TLocalTableWriter
         YDB_LOG_DEBUG("Handle",
             {"ev", ev->Get()->ToString()});
 
-        Y_ABORT_UNLESS(PendingRecords.empty());
+        if (!PendingRecords.empty() || !Schema || PendingSchemaChange) {
+            return LogCritAndLeave("Unexpected data while replication writer is busy");
+        }
         TVector<NChangeExchange::TEvChangeExchange::TEvEnqueueRecords::TRecordInfo> records(::Reserve(ev->Get()->Records.size()));
         TSet<TRowVersion> versionsWithoutTxId;
 
@@ -510,6 +560,9 @@ class TLocalTableWriter
                 continue; // Durable apply may be ahead of the CDC checkpoint.
             }
 
+            if (BinaryCdc && PendingRecords.contains(offset)) {
+                return LogCritAndLeave("Duplicate CDC offset");
+            }
             auto& data = r.GetData();
             auto record = Parser->Parse(ev->Get()->Source, offset, std::move(data));
 
@@ -534,6 +587,10 @@ class TLocalTableWriter
                 break;
             }
 
+            if (BinaryCdc && Mode != EWriteMode::Consistent
+                    && record->GetKind() == NChangeExchange::IChangeRecord::EKind::CdcHeartbeat) {
+                return LogCritAndLeave("Unexpected resolved timestamp in row-consistent binary CDC");
+            }
             if (Mode == EWriteMode::Consistent) {
                 const auto version = TRowVersion(record->GetStep(), record->GetTxId());
 
@@ -882,6 +939,7 @@ public:
         : TActor(&TThis::StateWork)
         , TChangeSender(this, this, this, this, TActorId())
         , Mode(mode)
+        , BinaryCdc(settings && settings->GetBinaryCdc())
         , IndexBuild(settings && settings->GetIndexBuild())
         , Database(database)
         , TablePathId(tablePathId)
@@ -922,6 +980,7 @@ public:
 private:
     mutable TMaybe<TString> LogPrefix;
     const EWriteMode Mode;
+    const bool BinaryCdc;
     bool IndexBuild = false;
     NKikimrReplication::TIndexBuildProgress BuildProgress;
     const TString Database;

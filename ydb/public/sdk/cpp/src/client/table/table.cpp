@@ -383,6 +383,9 @@ class TTableDescription::TImpl {
 
         // columns
         for (const auto& col : proto.columns()) {
+            if (col.has_id()) {
+                ColumnIds_.emplace(col.name(), col.id());
+            }
             std::optional<bool> not_null;
             if (col.has_not_null()) {
                 not_null = col.not_null();
@@ -682,6 +685,10 @@ public:
         return Columns_;
     }
 
+    const std::unordered_map<std::string, std::uint32_t>& GetColumnIds() const {
+        return ColumnIds_;
+    }
+
     const std::unordered_map<std::string, Ydb::TypedValue>& GetLiteralDefaults() const {
         return LiteralDefaults_;
     }
@@ -792,6 +799,7 @@ private:
     TStorageSettings StorageSettings_;
     std::vector<std::string> PrimaryKey_;
     std::vector<TTableColumn> Columns_;
+    std::unordered_map<std::string, std::uint32_t> ColumnIds_;
     std::unordered_map<std::string, Ydb::TypedValue> LiteralDefaults_;
     std::vector<TIndexDescription> Indexes_;
     std::vector<TMultiColumnStatisticsDescription> MultiColumnStatistics_;
@@ -1106,6 +1114,10 @@ void TTableDescription::SerializeTo(Ydb::Table::CreateTableRequest& request) con
     for (const auto& column : Impl_->GetColumns()) {
         auto& protoColumn = *request.add_columns();
         protoColumn.set_name(TStringType{column.Name});
+        const auto& ids = Impl_->GetColumnIds();
+        if (const auto it = ids.find(column.Name); it != ids.end()) {
+            protoColumn.set_id(it->second);
+        }
         protoColumn.mutable_type()->CopyFrom(TProtoAccessor::GetProto(column.Type));
         protoColumn.set_family(TStringType{column.Family});
         if (column.NotNull.has_value()) {
@@ -3945,6 +3957,9 @@ TChangefeedDescription TChangefeedDescription::FromProto(const TProto& proto) {
 
     EChangefeedFormat format;
     switch (proto.format()) {
+    case Ydb::Table::ChangefeedFormat::FORMAT_BINARY:
+        format = EChangefeedFormat::Binary;
+        break;
     case Ydb::Table::ChangefeedFormat::FORMAT_JSON:
         format = EChangefeedFormat::Json;
         break;
@@ -4074,6 +4089,9 @@ void TChangefeedDescription::SerializeCommonFields(TProto& proto) const {
     }
 
     switch (Format_) {
+    case EChangefeedFormat::Binary:
+        proto.set_format(Ydb::Table::ChangefeedFormat::FORMAT_BINARY);
+        break;
     case EChangefeedFormat::Json:
         proto.set_format(Ydb::Table::ChangefeedFormat::FORMAT_JSON);
         break;

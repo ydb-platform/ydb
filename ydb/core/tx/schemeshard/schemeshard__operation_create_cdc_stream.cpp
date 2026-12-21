@@ -240,6 +240,13 @@ public:
         }
 
         switch (streamDesc.GetFormat()) {
+        case NKikimrSchemeOp::ECdcStreamFormatBinary:
+            if (streamDesc.GetUserSIDs() || streamDesc.GetTraceIds()) {
+                result->SetError(NKikimrScheme::StatusInvalidParameter,
+                    "BINARY format does not support user SIDs or trace ids");
+                return result;
+            }
+            break;
         case NKikimrSchemeOp::ECdcStreamFormatProto:
         case NKikimrSchemeOp::ECdcStreamFormatJson:
             break;
@@ -277,7 +284,8 @@ public:
             }
             break;
         case NKikimrSchemeOp::ECdcStreamCompressionZstd:
-            if (streamDesc.GetFormat() == NKikimrSchemeOp::ECdcStreamFormatProto) {
+            if (streamDesc.GetFormat() == NKikimrSchemeOp::ECdcStreamFormatProto
+                    || streamDesc.GetFormat() == NKikimrSchemeOp::ECdcStreamFormatBinary) {
                 result->SetError(NKikimrScheme::StatusInvalidParameter,
                     "ZSTD compression is supported only for JSON changefeed formats");
                 return result;
@@ -315,6 +323,7 @@ public:
         if (streamDesc.GetVirtualTimestamps()) {
             switch (streamDesc.GetFormat()) {
             case NKikimrSchemeOp::ECdcStreamFormatProto:
+            case NKikimrSchemeOp::ECdcStreamFormatBinary:
             case NKikimrSchemeOp::ECdcStreamFormatJson:
                 break;
             default:
@@ -327,6 +336,7 @@ public:
         if (streamDesc.GetResolvedTimestampsIntervalMs()) {
             switch (streamDesc.GetFormat()) {
             case NKikimrSchemeOp::ECdcStreamFormatProto:
+            case NKikimrSchemeOp::ECdcStreamFormatBinary:
             case NKikimrSchemeOp::ECdcStreamFormatJson:
                 break;
             default:
@@ -338,6 +348,7 @@ public:
 
         if (streamDesc.GetSchemaChanges()) {
             switch (streamDesc.GetFormat()) {
+            case NKikimrSchemeOp::ECdcStreamFormatBinary:
             case NKikimrSchemeOp::ECdcStreamFormatJson:
                 break;
             default:

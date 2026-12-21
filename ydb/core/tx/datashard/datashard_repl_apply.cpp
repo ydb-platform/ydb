@@ -7,6 +7,7 @@
 #include "setup_sys_locks.h"
 
 #include <ydb/core/base/path.h>
+#include <ydb/core/change_exchange/binary_cdc.h>
 #include <ydb/core/base/table_index.h>
 #include <ydb/core/engine/minikql/minikql_engine_host_counters.h>
 #include <ydb/core/tx/sequenceproxy/public/events.h>
@@ -75,6 +76,32 @@ namespace {
             default:
                 return false;
         }
+    }
+
+    // Check the entire batch before advancing a sequence, comparing a key or
+    // changing an offset. SchemeCache and the actual shard may disagree.
+    bool CheckBinaryBatch(const NKikimrTxDataShard::TEvApplyReplicationChanges& msg, const TUserTable& table) {
+        if (!msg.ChangesSize()) {
+            return true;
+        }
+        const bool binary = table.ReplicationConfig.BinaryCdc;
+        const auto layout = binary ? table.GetCdcLayout() : 0;
+        for (const auto& change : msg.GetChanges()) {
+            if (change.HasBinaryChecksum() != binary) {
+                return false;
+            }
+            if (!binary) {
+                continue;
+            }
+            const auto& updates = change.HasReset() ? change.GetReset() : change.GetUpsert();
+            const auto& tags = updates.GetTags();
+            if (!msg.GetTableId().GetSchemaVersion()
+                    || change.GetBinaryChecksum() != NBinaryCdc::RowChecksum(layout, change.GetKey(),
+                        change.RowOperation_case(), {tags.data(), size_t(tags.size())}, updates.GetData())) {
+                return false;
+            }
+        }
+        return true;
     }
 
     using TSequenceRange = std::pair<i64, i64>; // min, max
@@ -294,9 +321,9 @@ public:
         TReplicationSourceOffsetsDb rdb(txc);
         auto& source = replicatedTable->EnsureSource(rdb, msg.GetSource());
 
-        if (userTable.HasAsyncIndexes()) {
-            // Index collection may fault while reading the old row. Restore the
-            // in-memory source state together with the database transaction.
+        if (userTable.HasAsyncIndexes() || userTable.ReplicationConfig.BinaryCdc) {
+            // An index read may fault or binary validation may reject the batch.
+            // Roll back the in-memory source state together with the database.
             const ui64 sourceId = source.Id;
             const TString sourceName = source.Name;
             auto savedOffsets = source.OffsetBySplitKeyId;
@@ -343,6 +370,10 @@ public:
             for (const auto& change : msg.GetChanges()) {
                 if (!ApplyChange(txc, fullTableId, userTable, source, change, userDb, collector.Get())) {
                     Y_ENSURE(Result);
+                    if (change.HasBinaryChecksum()) {
+                        txc.DB.RollbackChanges();
+                        return true;
+                    }
                     break;
                 }
             }
@@ -575,6 +606,14 @@ void TDataShard::Handle(TEvDataShard::TEvApplyReplicationChanges::TPtr& ev, cons
         const auto& userTables = GetUserTables();
         auto it = userTables.find(tableId.GetTableId());
         if (it != userTables.end() && tableId.GetOwnerId() == GetPathOwnerId()) {
+            if (!CheckBinaryBatch(msg, *it->second)) {
+                auto result = MakeHolder<TEvDataShard::TEvApplyReplicationChangesResult>(
+                    NKikimrTxDataShard::TEvApplyReplicationChangesResult::STATUS_REJECTED,
+                    NKikimrTxDataShard::TEvApplyReplicationChangesResult::REASON_BAD_REQUEST,
+                    "Binary CDC row or physical schema mismatch");
+                ctx.Send(ev->Sender, result.Release(), 0, ev->Cookie);
+                return;
+            }
             advances = CollectSequenceAdvances(msg, *it->second);
         }
     }

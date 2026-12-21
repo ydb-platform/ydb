@@ -1,0 +1,68 @@
+syntax = "proto3";
+
+import "google/protobuf/empty.proto";
+import "ydb/public/api/protos/ydb_table.proto";
+
+package Ydb.Cdc;
+option java_package = "com.yandex.ydb.cdc";
+
+// The i-th id identifies the i-th cell. An empty vector is an empty string.
+// Otherwise data contains a little-endian uint16 count followed by that many
+// (uint32 size, bytes value) pairs. Bit 31 of size denotes NULL (no payload).
+// Values use the native YDB row-table representation for the column type.
+message SerializedCells {
+    repeated uint32 tags = 1;
+    bytes data = 2;
+}
+
+message DataChange {
+    // Primary key in table key order. All other vectors omit key columns.
+    SerializedCells key = 1;
+    SerializedCells old_image = 2;
+    SerializedCells new_image = 3;
+    oneof row_operation {
+        SerializedCells upsert = 4;
+        google.protobuf.Empty erase = 5;
+        // Reset unspecified columns to defaults before applying these cells.
+        SerializedCells reset = 6;
+    }
+}
+
+message SchemaChange {
+    message Column {
+        uint32 id = 1;
+        string name = 2;
+        // YQL type name including type parameters.
+        string type = 3;
+        string family = 4;
+        bool not_null = 5;
+    }
+
+    message Index {
+        string name = 1;
+        string type = 2;
+        repeated string index_columns = 3;
+        repeated string data_columns = 4;
+    }
+
+    uint64 version = 1;
+    repeated Column columns = 2;
+    repeated string primary_key = 3;
+    repeated Table.ColumnFamily families = 4;
+    repeated Index indexes = 5;
+    // Identifies the physical layout to which this change applies.
+    optional fixed64 previous_layout = 6;
+}
+
+message ChangeRecord {
+    // Virtual timestamp on changes, resolved timestamp on heartbeats.
+    optional uint64 step = 3;
+    optional uint64 tx_id = 4;
+    oneof kind {
+        DataChange data_change = 8;
+        google.protobuf.Empty heartbeat = 9;
+        SchemaChange schema_change = 11;
+    }
+    // Integrity check covering the record and, for rows, the source layout.
+    optional fixed64 checksum = 12;
+}

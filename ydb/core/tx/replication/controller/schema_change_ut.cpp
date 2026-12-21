@@ -2103,6 +2103,25 @@ Y_UNIT_TEST_SUITE(CredentialResolution) {
         AssertDestinationWritable(env);
     }
 
+    Y_UNIT_TEST(BinaryCdcRejectsIncompleteSchemaReportAfterRestart) {
+        auto flags = MakeIndexReplicationFlags();
+        flags.FeatureFlags.SetEnableAsyncReplicationBinaryCdc(true);
+        TTestEnv env(flags);
+        const auto info = StartReplication(env);
+        const auto run = env.GetRuntime().GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender());
+        UNIT_ASSERT(run->Get()->Record.GetCommand().GetLocalTableWriter().GetBinaryCdc());
+        const auto worker = TWorkerId::Parse(run->Get()->Record.GetWorker());
+        AttachWorkers(env, info.ControllerId, {worker});
+        // Simulate a dependency dropping physical ids and the schema predecessor.
+        env.SendAsync(info.ControllerId, MakeSchemaChangeReport(worker, MakeSchemaChange()));
+        UNIT_ASSERT(WaitFor([&] {
+            return DescribeReplication(env, info)->Get()->Record.GetState().HasError();
+        }));
+        RestartController(env, info.ControllerId);
+        UNIT_ASSERT(DescribeReplication(env, info)->Get()->Record.GetState().HasError());
+        UNIT_ASSERT_VALUES_EQUAL(env.GetDescription("/Root/replica1").GetPathDescription().GetTable().ColumnsSize(), 2);
+    }
+
     Y_UNIT_TEST(OrdinaryActiveDropCleansSourceAndRetainsReadonlyDestination) {
         TTestEnv env(true, NTestHelpers::ERuntimeMode::Simulated);
         const auto info = StartReplication(env);

@@ -22,9 +22,10 @@ using namespace NKikimr;
 using namespace NSchemeShard;
 
 void PrepareScheme(NKikimrSchemeOp::TTableDescription& schema) {
-    // Ignore column ids if they were passed by user!
-    for (auto& col : *schema.MutableColumns()) {
-        col.ClearId();
+    if (!schema.GetPreserveColumnIds()) {
+        for (auto& col : *schema.MutableColumns()) {
+            col.ClearId();
+        }
     }
     schema.ClearKeyColumnIds();
 }
@@ -49,6 +50,11 @@ bool CheckColumnConstraints(const NKikimrSchemeOp::TTableDescription& desc, TStr
                     return false;
                 }
             }
+        }
+
+        if (desc.GetPreserveColumnIds() && (!column.GetId() || column.GetId() >= TKeyDesc::EColumnIdSystemStart)) {
+            errMsg = TStringBuilder() << "Missing or invalid physical id for column '" << column.GetName() << "'";
+            return false;
         }
 
         const auto& type = column.GetType();

@@ -540,4 +540,6 @@ message TFeatureFlags {
     optional bool EnableStateStorageSelfHealRingIndexSelection = 420 [default = false];
     // Check cluster/account write policy through cluster tracker during federated write-session init.
     optional bool EnablePQWriteSessionClusterTrackerCheck = 421 [default = false];
+    // Selected at CREATE ASYNC REPLICATION. Requires binary CDC support on both clusters.
+    optional bool EnableAsyncReplicationBinaryCdc = 422 [default = false];
 }

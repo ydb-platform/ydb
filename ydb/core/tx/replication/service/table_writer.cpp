@@ -1,8 +1,10 @@
 #include "base_table_writer.h"
+#include "binary_change_record.h"
 #include "json_change_record.h"
 #include "table_writer.h"
 
 #include <ydb/core/change_exchange/resolve_partition.h>
+#include <ydb/core/protos/replication.pb.h>
 #include <ydb/core/protos/tx_datashard.pb.h>
 #include <ydb/library/aclib/user_context.h>
 
@@ -10,13 +12,21 @@ namespace NKikimr::NReplication::NService {
 
 class TParser: public IChangeRecordParser {
     TLightweightSchema::TCPtr Schema;
+    const bool Binary;
 
 public:
+    explicit TParser(bool binary)
+        : Binary(binary)
+    {}
+
     void SetSchema(TLightweightSchema::TCPtr schema) override {
         Schema = schema;
     }
 
     TChangeRecord::TPtr Parse(const TString& source, ui64 id, TString&& body) override {
+        if (Binary) {
+            return MakeIntrusive<TBinaryChangeRecord>(source, id, std::move(body), *Schema);
+        }
         return TChangeRecordBuilder()
             .WithSourceId(source)
             .WithOrder(id)
@@ -28,6 +38,14 @@ public:
     ESchemaChangeResult ParseSchemaChange(const NChangeExchange::IChangeRecord& record,
             NKikimrReplication::TSchemaChange& schema, TString& error) const override
     {
+        if (Binary) {
+            const auto& binary = static_cast<const TBinaryChangeRecord&>(record);
+            if (!binary.Validate(schema, error)) {
+                return ESchemaChangeResult::Error;
+            }
+            return binary.GetKind() == TBinaryChangeRecord::EKind::CdcSchemaChange
+                ? ESchemaChangeResult::SchemaChange : ESchemaChangeResult::NotSchemaChange;
+        }
         const auto& jsonRecord = static_cast<const TChangeRecord&>(record);
 
         if (!jsonRecord.IsValidJson(error)) {
@@ -56,6 +74,10 @@ class TSerializer: public IChangeRecordSerializer {
             : MemoryPool(pool)
             , Record(record)
         {
+        }
+
+        void Visit(const TBinaryChangeRecord& record) override {
+            record.Serialize(Record);
         }
 
         void Visit(const TChangeRecord& record) override {
@@ -89,6 +111,10 @@ public:
     {
     }
 
+    void Visit(const TBinaryChangeRecord& record) override {
+        SetPartitionId(NChangeExchange::ResolveSchemaBoundaryPartitionId(KeyDesc, record.GetKey()));
+    }
+
     void Visit(const TChangeRecord& record) override {
         SetPartitionId(NChangeExchange::ResolveSchemaBoundaryPartitionId(KeyDesc, record.GetKey()));
     }
@@ -102,7 +128,7 @@ IActor* CreateLocalTableWriter(const TString& database, const TPathId& tablePath
         return new TPartitionResolver(keyDesc);
     };
 
-    return CreateLocalTableWriter(database, tablePathId, MakeHolder<TParser>(), MakeHolder<TSerializer>(), createResolverFn, mode, settings);
+    return CreateLocalTableWriter(database, tablePathId, MakeHolder<TParser>(settings && settings->GetBinaryCdc()), MakeHolder<TSerializer>(), createResolverFn, mode, settings);
 }
 
 } // namespace NKikimr::NReplication::NService

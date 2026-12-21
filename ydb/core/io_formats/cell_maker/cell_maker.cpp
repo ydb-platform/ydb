@@ -1,8 +1,11 @@
 #include "cell_maker.h"
 
 #include <ydb/core/io_formats/json/json.h>
+#include <ydb/core/scheme/scheme_types_defs.h>
 
 #include <ydb/library/yverify_stream/yverify_stream.h>
+#include <yql/essentials/parser/pg_wrapper/interface/type_desc.h>
+#include <yql/essentials/types/binary_json/read.h>
 #include <yql/essentials/types/binary_json/write.h>
 #include <yql/essentials/types/dynumber/dynumber.h>
 #include <yql/essentials/types/uuid/uuid.h>
@@ -514,6 +517,36 @@ bool MakeCell(TCell& cell, const NJson::TJsonValue& value, const NScheme::TTypeI
         }
     } catch (const yexception&) {
         return false;
+    }
+}
+
+bool CheckNativeCellValue(const TCell& cell, const NScheme::TTypeInfo& typeInfo) {
+    if (cell.IsNull()) {
+        return true;
+    }
+
+    if (const auto size = NScheme::GetFixedSize(typeInfo); size && size != cell.Size()) {
+        return false;
+    }
+
+    switch (typeInfo.GetTypeId()) {
+    case NScheme::NTypeIds::Bool:
+        // a byte on the wire, which can hold more than false and true
+        return cell.AsValue<ui8>() <= 1;
+    case NScheme::NTypeIds::Decimal: {
+        // 128 bits on the wire, which can hold more digits than the column has
+        const auto value = cell.AsValue<NYql::NDecimal::TInt128>();
+        return NYql::NDecimal::IsNan(value) || NYql::NDecimal::IsInf(value)
+            || NYql::NDecimal::IsNormal(value, typeInfo.GetDecimalType().GetPrecision());
+    }
+    case NScheme::NTypeIds::DyNumber:
+        return NDyNumber::IsValidDyNumber(cell.AsBuf());
+    case NScheme::NTypeIds::JsonDocument:
+        return NBinaryJson::IsValidBinaryJson(cell.AsBuf());
+    case NScheme::NTypeIds::Pg:
+        return !NPg::PgNativeBinaryValidate(cell.AsBuf(), typeInfo.GetPgTypeDesc());
+    default:
+        return CheckCellValue(cell, typeInfo);
     }
 }
 

@@ -20,10 +20,12 @@ PEERDIR(
     ydb/core/wrappers
     ydb/library/actors/core
     ydb/library/services
+    ydb/public/api/protos
 )
 
 SRCS(
     base_table_writer.cpp
+    binary_change_record.cpp
     json_change_record.cpp
     service.cpp
     table_writer.cpp
@@ -44,6 +46,7 @@ ENDIF()
 END()
 
 RECURSE_FOR_TESTS(
+    fuzz_binary_cdc
     ut_json_change_record
     ut_table_writer
     ut_topic_reader

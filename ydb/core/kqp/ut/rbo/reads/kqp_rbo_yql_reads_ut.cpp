@@ -1367,6 +1367,51 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         UNIT_ASSERT(!parser.TryNextRow());
     }
 
+    Y_UNIT_TEST_OCTET(SinglePartitionRowRead, Simple, Broad, NewRbo) {
+        NKikimrConfig::TAppConfig appConfig;
+        auto* config = appConfig.MutableTableServiceConfig();
+        config->SetEnableNewRBO(NewRbo);
+        config->SetEnableFallbackOnRowTables(false);
+        config->SetEnableFallbackOnDML(false);
+        config->SetEnableFallbackToYqlOptimizer(false);
+        config->SetEnableSimpleProgramsSinglePartitionOptimization(Simple);
+        config->SetEnableSimpleProgramsSinglePartitionOptimizationBroadPrograms(Broad);
+        TKikimrRunner kikimr(TKikimrSettings(appConfig).SetWithSampleTables(false));
+        auto tableSession = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
+        auto schema = tableSession.ExecuteSchemeQuery(R"(
+            CREATE TABLE t (a Int64 NOT NULL, b Int64 NOT NULL, PRIMARY KEY (a))
+                WITH (PARTITION_AT_KEYS = (2, 3));
+        )").GetValueSync();
+        UNIT_ASSERT_C(schema.IsSuccess(), schema.GetIssues().ToString());
+
+        auto session = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
+        auto seed = session.ExecuteQuery("INSERT INTO t (a, b) VALUES (1, 10), (2, 20), (3, 30);",
+            NQuery::TTxControl::NoTx()).ExtractValueSync();
+        UNIT_ASSERT_C(seed.IsSuccess(), seed.GetIssues().ToString());
+
+        const auto check = [&](const TString& query, const TString& expected, bool single) {
+            auto result = session.ExecuteQuery(query, NQuery::TTxControl::NoTx(),
+                NQuery::TExecuteQuerySettings().StatsMode(NQuery::EStatsMode::Full)).ExtractValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), query << ": " << result.GetIssues().ToString());
+            CompareYsonUnordered(expected, FormatResultSetYson(result.GetResultSet(0)), query);
+            UNIT_ASSERT_C(result.GetStats() && result.GetStats()->GetAst(), query);
+            const auto ast = *result.GetStats()->GetAst();
+            UNIT_ASSERT_VALUES_EQUAL_C(ast.find(R"("_partition_mode" '"single")") != std::string::npos, single, query << ": " << ast);
+            if (single) {
+                UNIT_ASSERT_VALUES_EQUAL_C(CountNumberOfCallables(ast, "DqPhyStage"), 1, ast);
+            }
+        };
+        check("SELECT * FROM t;", "[[1;10];[2;20];[3;30]]", Simple || Broad);
+        check("SELECT * FROM t WHERE a >= 2;", "[[2;20];[3;30]]", Simple || Broad);
+        check("SELECT a AS x FROM t;", "[[1];[2];[3]]", Broad);
+        check("SELECT a + b AS total FROM t;", "[[11];[22];[33]]", Broad);
+        check("SELECT * FROM t WHERE b > 10;", "[[2;20];[3;30]]", false);
+        check("SELECT a FROM t WHERE b > 10;", "[[2];[3]]", Broad);
+        check("SELECT a + b AS total FROM t WHERE b > 10;", "[[22];[33]]", Broad);
+        check("SELECT COUNT(*) FROM t;", "[[3u]]", false);
+        check("SELECT a FROM t ORDER BY a DESC LIMIT 2;", "[[3];[2]]", false);
+    }
+
     Y_UNIT_TEST(RowReadStageRunsFiltersAndMaps) {
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
@@ -1727,7 +1772,7 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
 
     // A top-N sort over a non-covering index read whose single range pins the leading index columns reads the index
     // in the order of the sort after that prefix and stops at the limit before the lookup into the main table,
-    // e.g. the last line of one document. Otherwise every line of the document is looked up.
+    // e.g. the last line of one document. Other covered orders can bound the lookup after sorting the index rows.
     Y_UNIT_TEST(TopSortAfterPointPrefixBoundsIndexLookup) {
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
@@ -1778,8 +1823,8 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
             // Whether the index read takes the order and the limit of the sort.
             bool Bounded;
             bool Reverse = false;
-            // Rows read from the index and looked up in the main table, when bounded.
-            ui64 Rows = 0;
+            // Number of rows to fetch before OFFSET. An ordered read can also stop the index scan here.
+            ui64 LookupRows = 0;
             TString Index = "idx_doc_line";
         };
 
@@ -1787,10 +1832,23 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
             {"select line, payload from `/Root/moves` where doc = 1 order by line desc limit 1", "[[[50];[\"p50\"]]]", true, true, 1},
             {"select line, payload from `/Root/moves` where doc = 1 order by line limit 2", "[[[1];[\"p1\"]];[[2];[\"p2\"]]]", true, false, 2},
             {"select line, payload from `/Root/moves` where doc = 2 order by line desc limit 2 offset 1", "[[[4];[\"p4\"]];[[3];[\"p3\"]]]", true, true, 3},
+            // The point range fixes doc wherever it occurs in ORDER BY.
+            {"select line, payload from `/Root/moves` where doc = 1 order by doc, line limit 2", "[[[1];[\"p1\"]];[[2];[\"p2\"]]]", true, false, 2},
+            {"select line, payload from `/Root/moves` view idx_doc_line where doc = 2 order by line desc, doc desc limit 2 offset 1",
+             "[[[4];[\"p4\"]];[[3];[\"p3\"]]]", true, true, 3},
+            {"select doc, substring(payload, 0, 1) from `/Root/moves` view idx_doc_line where doc = 1 order by doc limit 2",
+             "[[[1];[\"p\"]];[[1];[\"p\"]]]", true, false, 2},
+            // The next varying key is line. Rank all 50 index entries by id and fetch only two payloads.
+            {"select id, payload from `/Root/moves` view idx_doc_line where doc = 1 order by doc, id limit 2", "[[0;[\"p1\"]];[1;[\"p4\"]]]", false, false, 2},
             // A filter on the fetched rows must run before the limit.
             {"select line from `/Root/moves` view idx_doc_line where doc = 1 and payload != 'p50' order by line desc limit 1", "[[[49]]]", false},
             // Several ranges do not return the rows in the order of the sort.
             {"select line from `/Root/moves` where doc in (1, 2) order by line desc limit 1", "[[[50]]]", false},
+            // The alias of a computed expression has the same name as an index column but the opposite order.
+            {"select payload from (select -line as line, payload from `/Root/moves` view idx_doc_line where doc = 1) as m order by line limit 1",
+             "[[[\"p50\"]]]", false},
+            // The automatically selected index can rank both ranges together before fetching the payload.
+            {"select line, payload from `/Root/moves` where doc in (1, 2) order by line desc limit 1", "[[[50];[\"p50\"]]]", false, false, 1},
             // As in the old optimizer, an asynchronous index is bounded as well: StaleRO gives no consistency guarantee either way.
             {"select line, payload from `/Root/moves` view idx_doc_line_async where doc = 1 order by line desc limit 1", "[[[50];[\"p50\"]]]", true, true, 1, "idx_doc_line_async"},
         };
@@ -1815,9 +1873,11 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
                 NYdb::NQuery::TExecuteQuerySettings().StatsMode(NYdb::NQuery::EStatsMode::Full)).ExtractValueSync();
             UNIT_ASSERT_C(result.IsSuccess(), query << ": " << result.GetIssues().ToString());
             CompareYson(testCase.Expected, FormatResultSetYson(result.GetResultSet(0)));
+            if (testCase.LookupRows) {
+                AssertTableStats(result, "/Root/moves", {.ExpectedReads = testCase.LookupRows});
+            }
             if (testCase.Bounded) {
-                AssertTableStats(result, "/Root/moves", {.ExpectedReads = testCase.Rows});
-                AssertTableStats(result, indexTable, {.ExpectedReads = testCase.Rows});
+                AssertTableStats(result, indexTable, {.ExpectedReads = testCase.LookupRows});
             }
         }
     }

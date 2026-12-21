@@ -1177,6 +1177,76 @@
             "uri": "https://{canondata_backend}/1781765/c86437d7e27544a4f43e5795d694d3afae23f25c/resource.tar.gz#test.test_select_yql-group_by_a_having_b_where_b-default.txt-Results_/results.txt"
         }
     ],
+    "test.test[select_yql-group_by_alias_join_star-default.txt-Debug]": [
+        {
+            "checksum": "bf4bcb4b6fbdfaf72308fb8d260ba201",
+            "size": 4746,
+            "uri": "https://{canondata_backend}/1775059/23cd12137081a3ff63c987f4dcadf021ef57e03b/resource.tar.gz#test.test_select_yql-group_by_alias_join_star-default.txt-Debug_/opt.yql"
+        }
+    ],
+    "test.test[select_yql-group_by_alias_join_star-default.txt-Results]": [
+        {
+            "checksum": "e448f309de606852aa82309189f443c0",
+            "size": 8882,
+            "uri": "https://{canondata_backend}/1775059/23cd12137081a3ff63c987f4dcadf021ef57e03b/resource.tar.gz#test.test_select_yql-group_by_alias_join_star-default.txt-Results_/results.txt"
+        }
+    ],
+    "test.test[select_yql-group_by_alias_where_join-2025_01-Debug]": [
+        {
+            "checksum": "809f330fed403e4bad13e8daba5f6ac2",
+            "size": 5610,
+            "uri": "https://{canondata_backend}/1937424/6a6315e267d471d9812047560902da738828cf9c/resource.tar.gz#test.test_select_yql-group_by_alias_where_join-2025_01-Debug_/opt.yql"
+        }
+    ],
+    "test.test[select_yql-group_by_alias_where_join-2025_01-Results]": [
+        {
+            "checksum": "e5ae3915607feb900c6fd4f4448f8038",
+            "size": 10957,
+            "uri": "https://{canondata_backend}/1942100/4c0985b26d6dec02aa3b220d796b32919ffac0ed/resource.tar.gz#test.test_select_yql-group_by_alias_where_join-2025_01-Results_/results.txt"
+        }
+    ],
+    "test.test[select_yql-group_by_alias_where_join-2025_01_after-Debug]": [
+        {
+            "checksum": "be72fbf1542eb272e2ce64e0f2f09d55",
+            "size": 4069,
+            "uri": "https://{canondata_backend}/1937424/6a6315e267d471d9812047560902da738828cf9c/resource.tar.gz#test.test_select_yql-group_by_alias_where_join-2025_01_after-Debug_/opt.yql"
+        }
+    ],
+    "test.test[select_yql-group_by_alias_where_join-2025_01_after-Results]": [
+        {
+            "checksum": "f734b5d561f7801f6b7b7315dbcddd39",
+            "size": 11421,
+            "uri": "https://{canondata_backend}/1942100/4c0985b26d6dec02aa3b220d796b32919ffac0ed/resource.tar.gz#test.test_select_yql-group_by_alias_where_join-2025_01_after-Results_/results.txt"
+        }
+    ],
+    "test.test[select_yql-group_by_alias_where_join_alias-2025_01-Debug]": [
+        {
+            "checksum": "72f5dbeb7a4a29b94d065cf4a841faed",
+            "size": 1271,
+            "uri": "https://{canondata_backend}/1937424/6a6315e267d471d9812047560902da738828cf9c/resource.tar.gz#test.test_select_yql-group_by_alias_where_join_alias-2025_01-Debug_/opt.yql"
+        }
+    ],
+    "test.test[select_yql-group_by_alias_where_join_alias-2025_01-Results]": [
+        {
+            "checksum": "1e9cdb18daf4ebf9612d87f73be17fb2",
+            "size": 979,
+            "uri": "https://{canondata_backend}/1942100/4c0985b26d6dec02aa3b220d796b32919ffac0ed/resource.tar.gz#test.test_select_yql-group_by_alias_where_join_alias-2025_01-Results_/results.txt"
+        }
+    ],
+    "test.test[select_yql-group_by_alias_where_join_alias-2025_02_before-Debug]": [
+        {
+            "checksum": "72f5dbeb7a4a29b94d065cf4a841faed",
+            "size": 1271,
+            "uri": "https://{canondata_backend}/1937424/6a6315e267d471d9812047560902da738828cf9c/resource.tar.gz#test.test_select_yql-group_by_alias_where_join_alias-2025_02_before-Debug_/opt.yql"
+        }
+    ],
+    "test.test[select_yql-group_by_alias_where_join_alias-2025_02_before-Results]": [
+        {
+            "checksum": "1e9cdb18daf4ebf9612d87f73be17fb2",
+            "size": 979,
+            "uri": "https://{canondata_backend}/1942100/4c0985b26d6dec02aa3b220d796b32919ffac0ed/resource.tar.gz#test.test_select_yql-group_by_alias_where_join_alias-2025_02_before-Results_/results.txt"
+        }
+    ],
     "test.test[select_yql-group_by_apb_z-default.txt-Debug]": [
         {
             "checksum": "c16635fd1ad082a95e5aa689c476f94e",

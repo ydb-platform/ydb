@@ -1,6 +1,7 @@
 #pragma once
 #include <ydb/library/accessor/accessor.h>
 #include "scheme_info.h"
+#include <ydb/library/conclusion/verify/verify.h>
 
 namespace NKikimr::NArrow::NSplitter {
 
@@ -16,8 +17,8 @@ public:
     TSaverSplittedChunk(const std::shared_ptr<arrow::RecordBatch>& batch, TString&& serializedChunk)
         : SlicedBatch(batch)
         , SerializedChunk(std::move(serializedChunk)) {
-        Y_ABORT_UNLESS(SlicedBatch);
-        Y_ABORT_UNLESS(SlicedBatch->num_rows());
+        YDB_ABORT_UNLESS_OR_THROW(SlicedBatch);
+        YDB_ABORT_UNLESS_OR_THROW(SlicedBatch->num_rows());
     }
 };
 
@@ -36,11 +37,11 @@ public:
         , PackSize(packSize)
         , ObjectsCount(objectsCount)
     {
-        YDB_LOG_VERIFY(objectsCount >= packsCount,
+        YDB_LOG_VERIFY_OR_THROW(objectsCount >= packsCount,
             {"objectsCount", objectsCount},
             {"packsCount", packsCount});
-        YDB_LOG_VERIFY(PackSize);
-        YDB_LOG_VERIFY(PacksCount);
+        YDB_LOG_VERIFY_OR_THROW(PackSize);
+        YDB_LOG_VERIFY_OR_THROW(PacksCount);
     }
 
     class TIterator {
@@ -63,13 +64,13 @@ public:
             if (Position < Owner.GetObjectsCount() && PackIdx < Owner.GetPacksCount()) {
                 return true;
             } else {
-                Y_ABORT_UNLESS(Position == Owner.GetObjectsCount() && PackIdx == Owner.GetPacksCount());
+                YDB_ABORT_UNLESS_OR_THROW(Position == Owner.GetObjectsCount() && PackIdx == Owner.GetPacksCount());
                 return false;
             }
         }
 
         bool Next() {
-            Y_ABORT_UNLESS(IsValid());
+            YDB_ABORT_UNLESS_OR_THROW(IsValid());
             Position += CurrentPackSize;
             ++PackIdx;
             InitPack();

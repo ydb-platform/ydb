@@ -7,12 +7,17 @@
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/protos/query_stats.pb.h>
 #include <ydb/core/tx/long_tx_service/public/lock_handle.h>
+#include <ydb/library/actors/wilson/test_util/fake_wilson_uploader.h>
+#include <ydb/library/actors/wilson/wilson_span.h>
+#include <ydb/library/wilson_ids/wilson.h>
 #include "datashard_ut_common_kqp.h"
 
 #include <util/digest/multi.h>
 #include <util/generic/size_literals.h>
 #include <util/random/fast.h>
 #include <util/string/join.h>
+
+#include <algorithm>
 
 namespace {
     struct TRequestId {
@@ -102,9 +107,9 @@ Y_UNIT_TEST_SUITE(DataShardLockRows) {
             return PipeActor.NodeId() - Runtime.GetNodeId(0);
         }
 
-        void Send(const TActorId& sender, IEventBase* payload, ui64 cookie = 0) {
+        void Send(const TActorId& sender, IEventBase* payload, ui64 cookie = 0, NWilson::TTraceId traceId = {}) {
             ui32 nodeIndex = PipeActor.NodeId() - Runtime.GetNodeId(0);
-            Runtime.SendToPipe(PipeActor, sender, payload, nodeIndex, cookie);
+            Runtime.SendToPipe(PipeActor, sender, payload, nodeIndex, cookie, std::move(traceId));
         }
 
         auto GetOpenTxs(const TTableId& tableId) {
@@ -155,7 +160,8 @@ Y_UNIT_TEST_SUITE(DataShardLockRows) {
 
         using TRequestModifyCallback = std::function<void(NEvents::TDataEvents::TEvLockRows*)>;
 
-        ui64 SendRequest(const TLockHandle& lock, NKikimrDataEvents::ELockMode lockMode, const TTableId& tableId, TSerializedCellMatrix keys, const TRequestModifyCallback& callback = {}) {
+        ui64 SendRequest(const TLockHandle& lock, NKikimrDataEvents::ELockMode lockMode, const TTableId& tableId,
+                TSerializedCellMatrix keys, const TRequestModifyCallback& callback = {}, NWilson::TTraceId traceId = {}) {
             ui64 requestId = NextRequestId++;
             auto req = std::make_unique<NEvents::TDataEvents::TEvLockRows>(requestId);
             req->Record.SetLockId(lock.GetLockId());
@@ -168,7 +174,7 @@ Y_UNIT_TEST_SUITE(DataShardLockRows) {
             if (callback) {
                 callback(req.get());
             }
-            Pipe.Send(Sender, req.release());
+            Pipe.Send(Sender, req.release(), 0, std::move(traceId));
             return requestId;
         }
 
@@ -657,6 +663,8 @@ Y_UNIT_TEST_SUITE(DataShardLockRows) {
         TPortManager pm;
 
         auto [runtime, server, sender] = TestCreateServer(pm);
+        auto* uploader = new NWilson::TFakeWilsonUploader();
+        runtime.RegisterService(NWilson::MakeWilsonUploaderId(), runtime.Register(uploader, 0), 0);
 
         UNIT_ASSERT_VALUES_EQUAL(
             KqpSchemeExec(runtime, R"(
@@ -686,7 +694,10 @@ Y_UNIT_TEST_SUITE(DataShardLockRows) {
         lockRows.ExpectNoResult();
 
         // Lock keys 3 and 2 by lock 3
-        auto req3 = lockRows.SendRequest(lock3, tableId, TKeysBuilder().Add(3).Add(2).Build());
+        auto trace = NWilson::TTraceId::NewTraceId(TWilsonTablet::TabletBasic, 4095);
+        const TString traceId(static_cast<const char*>(trace.GetTraceIdPtr()), trace.GetTraceIdSize());
+        auto req3 = lockRows.SendRequest(lock3, NKikimrDataEvents::PESSIMISTIC_EXCLUSIVE,
+            tableId, TKeysBuilder().Add(3).Add(2).Build(), {}, std::move(trace));
         lockRows.ExpectNoResult();
 
         UNIT_ASSERT_VALUES_EQUAL(
@@ -717,6 +728,13 @@ Y_UNIT_TEST_SUITE(DataShardLockRows) {
 
         // Perhaps unexpectedly the row 3 is still locked until the lock is broken or removed
         lockRows.ExpectNoResult();
+
+        // The earlier wait for the runtime lock succeeded before the persistent lock deadlocked.
+        UNIT_ASSERT(std::ranges::any_of(uploader->Spans, [&](const auto& span) {
+            return span.trace_id() == traceId && span.name() == "Wait for pessimistic lock"
+                && span.status().code() == NWilson::NTraceProto::Status::STATUS_CODE_ERROR
+                && span.status().message() == "STATUS_DEADLOCK";
+        }));
 
         // Reset the third lock (it will notify the long tx service and rollback datashard changes)
         lock3.Reset();
@@ -906,6 +924,81 @@ Y_UNIT_TEST_SUITE(DataShardLockRows) {
         // Drop the first lock, then lock 3 must succeed
         lock1.Reset();
         lockRows.ExpectResult(req3);
+    }
+
+    Y_UNIT_TEST(PessimisticLockWaitTrace) {
+        TPortManager pm;
+        auto [runtime, server, sender] = TestCreateServer(pm);
+        UNIT_ASSERT_VALUES_EQUAL(KqpSchemeExec(runtime,
+            "CREATE TABLE `/Root/table` (key int, value int, PRIMARY KEY (key));"), "SUCCESS");
+        const auto tableId = ResolveTableId(server, sender, "/Root/table");
+        const auto shards = GetTableShards(server, sender, "/Root/table");
+        UNIT_ASSERT_VALUES_EQUAL(shards.size(), 1u);
+
+        auto* uploader = new NWilson::TFakeWilsonUploader();
+        runtime.RegisterService(NWilson::MakeWilsonUploaderId(), runtime.Register(uploader, 0), 0);
+        TTestPipe pipe(runtime, shards.at(0));
+        TLockRowsHelper lockRows(runtime, pipe);
+        TWaitGraphInterceptor waitGraph(runtime);
+        THashMap<ui64, TString> traceIds;
+        auto send = [&](const TLockHandle& lock) {
+            auto trace = NWilson::TTraceId::NewTraceId(TWilsonTablet::TabletBasic, 4095);
+            TString id(static_cast<const char*>(trace.GetTraceIdPtr()), trace.GetTraceIdSize());
+            const auto requestId = lockRows.SendRequest(lock, NKikimrDataEvents::PESSIMISTIC_EXCLUSIVE,
+                tableId, TKeysBuilder().Add(1).Build(), {}, std::move(trace));
+            traceIds.emplace(requestId, std::move(id));
+            return requestId;
+        };
+
+        TLockHandle lock1(123, runtime.GetActorSystem(0));
+        TLockHandle lock2(234, runtime.GetActorSystem(0));
+        TLockHandle lock3(345, runtime.GetActorSystem(0));
+        TLockHandle lock4(456, runtime.GetActorSystem(0));
+        const auto req1 = send(lock1);
+        lockRows.ExpectResult(req1);
+        const auto req2 = send(lock2);
+        lockRows.ExpectNoResult();
+        const auto req3 = send(lock3);
+        lockRows.ExpectNoResult();
+        const auto req4 = send(lock4);
+        lockRows.ExpectNoResult();
+        UNIT_ASSERT_VALUES_EQUAL(waitGraph.ToString(), "234 -> 123\n345 -> 234\n456 -> 345\n");
+
+        auto finishedWaits = [&](ui64 requestId) {
+            const auto& id = traceIds.at(requestId);
+            return std::count_if(uploader->Spans.begin(), uploader->Spans.end(), [&](const auto& span) {
+                return span.trace_id() == id && span.name() == "Wait for pessimistic lock";
+            });
+        };
+
+        // Changing the predecessor must not end the last request's runtime wait.
+        lockRows.SendCancel(req3);
+        lockRows.ExpectNoResult();
+        UNIT_ASSERT_VALUES_EQUAL(waitGraph.ToString(), "234 -> 123\n456 -> 234\n");
+        UNIT_ASSERT_VALUES_EQUAL(finishedWaits(req3), 1);
+        UNIT_ASSERT_VALUES_EQUAL(finishedWaits(req4), 0);
+
+        // Once lock2 owns the row, lock4 starts a separate persistent wait.
+        lock1.Reset();
+        lockRows.ExpectResult(req2);
+        lockRows.ExpectNoResult();
+        UNIT_ASSERT_VALUES_EQUAL(waitGraph.ToString(), "456 -> 234\n");
+        UNIT_ASSERT_VALUES_EQUAL(finishedWaits(req4), 1);
+        lock2.Reset();
+        lockRows.ExpectResult(req4);
+        runtime.SimulateSleep(TDuration::MilliSeconds(1));
+
+        UNIT_ASSERT(uploader->BuildTraceTrees());
+        auto checkWaits = [&](ui64 requestId, size_t count) {
+            auto& trace = uploader->Traces.at(traceIds.at(requestId));
+            auto parent = trace.Root.FindOne("Datashard.LockRows");
+            UNIT_ASSERT_C(parent, trace.ToString());
+            UNIT_ASSERT_VALUES_EQUAL_C(parent->get().FindAll("Wait for pessimistic lock").size(), count, trace.ToString());
+        };
+        checkWaits(req1, 0); // Free key.
+        checkWaits(req2, 1); // Persistent wait.
+        checkWaits(req3, 1); // Cancelled runtime wait.
+        checkWaits(req4, 2); // One runtime wait across both predecessors, then a persistent wait.
     }
 
     Y_UNIT_TEST(ImplicitCancellation) {

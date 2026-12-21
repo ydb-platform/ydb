@@ -276,7 +276,9 @@ public:
         return MatchRecognizeAggregations_;
     }
 
-    bool IsAnyUnusedHintForToken(NYql::TPosition tokenPos, std::function<bool(NSQLTranslation::TSQLHint)> pred);
+    bool IsAnyUnusedHintForToken(
+        NYql::TPosition tokenPos,
+        std::function<bool(NSQLTranslation::TSQLHint)> pred = [](const auto&) { return true; });
 
     TVector<NSQLTranslation::TSQLHint> PullHintForToken(NYql::TPosition tokenPos);
 

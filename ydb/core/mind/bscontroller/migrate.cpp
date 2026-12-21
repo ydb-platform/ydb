@@ -212,7 +212,7 @@ public:
         NIceDb::TNiceDb db(txc.DB);
 
         auto state = db.Table<Schema::State>().Select<Schema::State::SchemaVersion, Schema::State::InstanceId,
-                Schema::State::CompatibilityInfo>();
+                Schema::State::CompatibilityInfo, Schema::State::StorageYamlConfig>();
 
         if (!state.IsReady()) {
             return false;
@@ -220,6 +220,13 @@ public:
         bool hasInstanceId = false;
         bool emptyState = !state.IsValid();
         if (!emptyState) {
+            if (state.HaveValue<Schema::State::StorageYamlConfig>()) {
+                IncompatibleData = true;
+                CompatibilityError = "Cannot migrate a configuration with a separate storage.yaml. "
+                    "Switch to a single config.yaml with the previous version before upgrading.";
+                return true;
+            }
+
             std::optional<NKikimrConfig::TStoredCompatibilityInfo> stored;
             if (state.HaveValue<Schema::State::CompatibilityInfo>()) {
                 stored.emplace();

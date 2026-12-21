@@ -54,6 +54,7 @@ struct TEvPrivate {
         EvSchemaRoundResult,
         EvRunSchemaSyncRound,
         EvJoinTargetDescriber,
+        EvResolveSecretsResult,
 
         EvEnd,
     };
@@ -244,6 +245,19 @@ struct TEvPrivate {
         TString ToString() const override;
     };
 
+    // Values[i] belongs to the i-th requested secret name.
+    struct TEvResolveSecretsResult: public TEventLocal<TEvResolveSecretsResult, EvResolveSecretsResult> {
+        const ui64 ReplicationId;
+        const TVector<TString> Values;
+        const bool Success;
+        const TString Error;
+
+        explicit TEvResolveSecretsResult(ui64 rid, TVector<TString>&& values);
+        explicit TEvResolveSecretsResult(ui64 rid, bool success, const TString& error);
+        TString ToString() const override;
+        bool IsSuccess() const;
+    };
+
     struct TEvResolveResourceIdResult
         : public TEventLocal<TEvResolveResourceIdResult, EvResolveResourceIdResult>
         , public TResolveValueResult
@@ -276,6 +290,8 @@ struct TEvPrivate {
         const ui64 ReplicationId;
         const ui64 TargetId;
         const ui64 TxId;
+        ui64 ReplacedTxId = 0; // a recovered id this one supersedes
+        TString BuildIndex; // sync index this id builds
 
         TEvSchemaChangeDstAlterTxId(ui64 rid, ui64 tid, ui64 txId);
         TString ToString() const override;
@@ -389,8 +405,13 @@ struct TEvPrivate {
             TString Identity;
             bool Finished = false;
             TVector<TAddEntry> Targets; // filled only when described
+            TVector<TString> Streams; // filled only when described: table changefeeds or topic consumers
+            TVector<TString> Indexes; // filled only when described
+            std::optional<TVector<TString>> DstIndexes; // a legacy target's destination, when described
             ui32 PartitionCount = 0; // topics only
+            TString ReplicationConsumer; // topics only: the consumer marked by _ydb_replication_consumer
             TString Issue; // a known topic that can no longer be followed, or why a new table waits
+            bool Undescribed = false; // Issue and PartitionCount were not checked this round
         };
 
         struct TGoneCheck {
@@ -411,6 +432,8 @@ struct TEvPrivate {
         bool RootNotDirectory = false;
         // Whether the source database's version moves for every change in the walked scope.
         bool VersionCoversScope = false;
+        THashSet<ui64> LegacyReadyStreams; // unlinked targets whose stream was Ready before the round
+        THashSet<TString> Indeterminate; // listed but left out undescribed: the walk says nothing about them
 
         explicit TEvSchemaRoundResult(ui64 rid, ui64 roundId);
         explicit TEvSchemaRoundResult(ui64 rid, ui64 roundId, const TString& error);

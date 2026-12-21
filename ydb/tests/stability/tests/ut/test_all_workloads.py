@@ -15,7 +15,7 @@ from ydb.tests.stability.tests import all_workloads
         (None, False, False),
     ],
 )
-def test_streaming_bridge_args(tmp_path, param, bridge, expected):
+def test_bridge_workload_args(tmp_path, param, bridge, expected):
     config = tmp_path / "cluster.yaml"
     config.write_text("config: {bridge_config: {piles: [{name: a}, {name: b}]}}" if bridge else "config: {}")
     params = {param: str(config)} if param else {}
@@ -24,6 +24,8 @@ def test_streaming_bridge_args(tmp_path, param, bridge, expected):
     ):
         all_workloads._init_stress_utils()
         args = all_workloads.get_stress_util("Streaming", [])["args"]
+        broker_args = all_workloads.get_stress_util("NodeBroker", [])["args"]
+    assert ("{bridge_pile_arg}" in broker_args) == expected
     assert ("--row-only-joins" in args) == expected
     assert "--cleanup-prefix" in args
     assert args[args.index("--runner-grace-seconds") + 1] == "{workload_timeout_grace}"

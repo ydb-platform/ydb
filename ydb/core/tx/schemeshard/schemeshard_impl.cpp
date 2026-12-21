@@ -4595,11 +4595,25 @@ NKikimrSchemeOp::TChangefeedUnderlyingTopics ConvertChangefeedUnderlyingTopics(
     return result;
 }
 
+static TString SerializeIfPresent(bool present, const google::protobuf::Message& message) {
+    return present ? message.SerializeAsString() : TString();
+}
+
 void TSchemeShard::PersistBackupSettings(
         NIceDb::TNiceDb& db,
         TPathId pathId,
         const NKikimrSchemeOp::TBackupTask& settings)
 {
+    // NULL means that the DataShard chooses prefixes. An explicitly empty plan
+    // means that the backup must list no materialized indexes, including after reboot.
+    const TString prefixBytes = settings.GetIndexExportPrefixes().SerializeAsString();
+    const auto prefixUpdate = [&]<class TColumn>() -> NIceDb::TUpdateOp {
+        if (settings.HasIndexExportPrefixes()) {
+            return NIceDb::TUpdate<TColumn>(prefixBytes);
+        }
+        return NIceDb::TNull<TColumn>();
+    };
+
 #define PERSIST_BACKUP_SETTINGS(Kind) \
     if (settings.Has##Kind()) { \
         if (IsLocalId(pathId)) { \
@@ -4612,7 +4626,10 @@ void TSchemeShard::PersistBackupSettings(
                 NIceDb::TUpdate<Schema::BackupSettings::ChangefeedUnderlyingTopics>(ConvertChangefeedUnderlyingTopics(settings.GetChangefeedUnderlyingTopics()).SerializeAsString()), \
                 NIceDb::TUpdate<Schema::BackupSettings::NumberOfRetries>(settings.GetNumberOfRetries()), \
                 NIceDb::TUpdate<Schema::BackupSettings::EnableChecksums>(settings.GetEnableChecksums()), \
-                NIceDb::TUpdate<Schema::BackupSettings::EnablePermissions>(settings.GetEnablePermissions())); \
+                NIceDb::TUpdate<Schema::BackupSettings::EnablePermissions>(settings.GetEnablePermissions()), \
+                NIceDb::TUpdate<Schema::BackupSettings::EncryptionSettings>(SerializeIfPresent(settings.HasEncryptionSettings(), settings.GetEncryptionSettings())), \
+                NIceDb::TUpdate<Schema::BackupSettings::Compression>(SerializeIfPresent(settings.HasCompression(), settings.GetCompression())), \
+                prefixUpdate.operator()<Schema::BackupSettings::IndexExportPrefixes>()); \
         } else { \
             db.Table<Schema::MigratedBackupSettings>().Key(pathId.OwnerId, pathId.LocalPathId).Update( \
                 NIceDb::TUpdate<Schema::MigratedBackupSettings::TableName>(settings.GetTableName()), \
@@ -4623,7 +4640,10 @@ void TSchemeShard::PersistBackupSettings(
                 NIceDb::TUpdate<Schema::MigratedBackupSettings::ChangefeedUnderlyingTopics>(ConvertChangefeedUnderlyingTopics(settings.GetChangefeedUnderlyingTopics()).SerializeAsString()), \
                 NIceDb::TUpdate<Schema::MigratedBackupSettings::NumberOfRetries>(settings.GetNumberOfRetries()), \
                 NIceDb::TUpdate<Schema::MigratedBackupSettings::EnableChecksums>(settings.GetEnableChecksums()), \
-                NIceDb::TUpdate<Schema::MigratedBackupSettings::EnablePermissions>(settings.GetEnablePermissions())); \
+                NIceDb::TUpdate<Schema::MigratedBackupSettings::EnablePermissions>(settings.GetEnablePermissions()), \
+                NIceDb::TUpdate<Schema::MigratedBackupSettings::EncryptionSettings>(SerializeIfPresent(settings.HasEncryptionSettings(), settings.GetEncryptionSettings())), \
+                NIceDb::TUpdate<Schema::MigratedBackupSettings::Compression>(SerializeIfPresent(settings.HasCompression(), settings.GetCompression())), \
+                prefixUpdate.operator()<Schema::MigratedBackupSettings::IndexExportPrefixes>()); \
         } \
     }
 
@@ -6029,6 +6049,8 @@ void TSchemeShard::OnActivateExecutor(const TActorContext &ctx) {
     EnableExternalSourceSchemaInference = appData->FeatureFlags.GetEnableExternalSourceSchemaInference();
     EnableVectorIndexTtl = appData->FeatureFlags.GetEnableVectorIndexTtl();
 
+    SplitSettings.Register(appData->Icb);
+
     ConfigureCompactionQueues(appData->CompactionConfig, ctx);
     ConfigureStatsBatching(appData->SchemeShardConfig, ctx);
     ConfigureStatsOperations(appData->SchemeShardConfig, ctx);
@@ -6072,8 +6094,6 @@ void TSchemeShard::OnActivateExecutor(const TActorContext &ctx) {
     SysPartitionStatsCollector = Register(NSysView::CreatePartitionStatsCollector().Release());
 
     StatsParserActorId = Register(CreateStatsParserActor(SelfId()));
-
-    SplitSettings.Register(appData->Icb);
 
     BackupSettings.Register(appData->Icb);
 
@@ -8711,6 +8731,9 @@ void TSchemeShard::FillChildrenDescriptionTemplate(
             }
 
             case NKikimrSchemeOp::EPathTypeCdcStream: {
+                if (!newTable && !childPath->IsCreateFinished()) {
+                    continue;
+                }
                 Y_VERIFY_S(CdcStreams.contains(childPathId), "Cdc stream not found"
                     << ": pathId# " << childPathId
                     << ", name# " << childName);
@@ -9123,6 +9146,12 @@ void TSchemeShard::ApplyConsoleConfigs(const NKikimrConfig::TAppConfig& appConfi
         MaxBuildIndexShardsInFlight = schemeShardConfig.GetMaxBuildIndexShardsInFlight();
         MaxStoredIndexBuilds = schemeShardConfig.GetMaxStoredIndexBuilds();
         ConfigureCondErase(schemeShardConfig, ctx);
+    } else {
+        // The notification dropped the whole section: rebuild the split/merge
+        // entries with an empty config, so a removed override still releases
+        // the types back to the default. Other in-flight limits keep the
+        // pre-existing stickiness.
+        ConfigureStatsOperations(NKikimrConfig::TSchemeShardConfig(), ctx);
     }
 
     if (appConfig.HasTableProfilesConfig()) {
@@ -9197,20 +9226,39 @@ void TSchemeShard::ConfigureStatsBatching(const NKikimrConfig::TSchemeShardConfi
     );
 }
 
+void ApplySplitMergeInFlightDefaults(
+    absl::flat_hash_map<TTxState::ETxType, ui32>& limits,
+    ui32 splitMergeDefault)
+{
+    for (TTxState::ETxType txType : {
+             TTxState::ETxType::TxSplitTablePartition,
+             TTxState::ETxType::TxMergeTablePartition,
+         })
+    {
+        if (!limits.contains(txType)) {
+            limits[txType] = splitMergeDefault;
+        }
+    }
+}
+
 void TSchemeShard::ConfigureStatsOperations(const NKikimrConfig::TSchemeShardConfig& config, const TActorContext& ctx) {
+    // The incoming config is the authoritative override set for the split/merge
+    // tx types: rebuild their entries on every reload, so an override removed
+    // on reload releases the type back to the default instead of sticking
+    // forever. Other tx types keep the pre-existing accumulate semantics.
+    InFlightLimits.erase(TTxState::ETxType::TxSplitTablePartition);
+    InFlightLimits.erase(TTxState::ETxType::TxMergeTablePartition);
+
     for (const auto& operationConfig: config.GetInFlightCounterConfig()) {
         ui32 limit = operationConfig.GetInFlightLimit();
         auto txState = ConvertToTxType(operationConfig.GetType());
         InFlightLimits[txState] = limit;
     }
 
-    if (InFlightLimits.empty()) {
-        NKikimrConfig::TSchemeShardConfig_TInFlightCounterConfig inFlightCounterConfig;
-        auto defaultInFlightLimit = inFlightCounterConfig.GetInFlightLimit();
-        InFlightLimits[TTxState::ETxType::TxSplitTablePartition] = defaultInFlightLimit;
-        InFlightLimits[TTxState::ETxType::TxMergeTablePartition] = defaultInFlightLimit;
-        YDB_LOG_NOTICE_CTX(ctx, "OperationsProcessing config, using default configuration");
-    }
+    // The split/merge types the config omits fall back to the
+    // `SplitMergeInFlightLimit` ICB control - a partial config must not leave
+    // them with the unbounded generic proto default (10000).
+    ApplySplitMergeInFlightDefaults(InFlightLimits, SplitSettings.SplitMergeInFlightLimit);
 
     for (auto it = InFlightLimits.begin(); it != InFlightLimits.end(); ++it) {
         YDB_LOG_NOTICE_CTX(ctx, "OperationsProcessing config, in-flight limit for tx type",

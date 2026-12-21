@@ -55,8 +55,15 @@ namespace NKikimr::NBlobDepot {
         Y_ABORT();
     }
 
+    bool TBlobDepotAgent::CanReadWhileDraining(IEventHandle& ev) const {
+        // The worker reads logical blobs through this agent until the last batch is copied.
+        return RecommissionAdmission == NKikimrBlobDepot::RECOMMISSION_DRAINING &&
+            ev.GetTypeRewrite() == TEvBlobStorage::EvGet && !ev.Get<TEvBlobStorage::TEvGet>()->ForceBlockTabletData;
+    }
+
     void TBlobDepotAgent::HandleStorageProxy(TAutoPtr<IEventHandle> ev) {
         bool doForward = false;
+        bool restore = false;
         const ui32 type = ev->GetTypeRewrite();
         TMonotonic received = TActivationContext::Monotonic();
 
@@ -65,6 +72,7 @@ namespace NKikimr::NBlobDepot {
                 doForward = ev->Get<TEvBlobStorage::TEvGet>()->Decommission
                     || ev->Get<TEvBlobStorage::TEvGet>()->PhantomCheck;
                 Y_ABORT_UNLESS(!doForward || !ev->Get<TEvBlobStorage::TEvGet>()->MustRestoreFirst);
+                doForward |= ev->Get<TEvBlobStorage::TEvGet>()->ReplicationTarget.has_value();
                 break;
 
             case TEvBlobStorage::EvRange:
@@ -72,9 +80,31 @@ namespace NKikimr::NBlobDepot {
                 Y_ABORT_UNLESS(!doForward || !ev->Get<TEvBlobStorage::TEvRange>()->MustRestoreFirst);
                 break;
 
-            case TEvBlobStorage::EvCollectGarbage:
-                doForward = ev->Get<TEvBlobStorage::TEvCollectGarbage>()->Decommission;
+            case TEvBlobStorage::EvPut:
+                restore = ev->Get<TEvBlobStorage::TEvPut>()->WriteSource == TWriteSource::BlobDepotRestore;
                 break;
+
+            case TEvBlobStorage::EvBlock:
+                restore = ev->Get<TEvBlobStorage::TEvBlock>()->WriteSource == TWriteSource::BlobDepotRestore;
+                break;
+
+            case TEvBlobStorage::EvCollectGarbage: {
+                auto& msg = *ev->Get<TEvBlobStorage::TEvCollectGarbage>();
+                restore = msg.WriteSource == TWriteSource::BlobDepotRestore;
+                if (msg.Decommission) {
+                    if (!GroupInfo || GroupInfo->DecommitStatus != NKikimrBlobStorage::TGroupDecommitStatus::IN_PROGRESS ||
+                            msg.DecommissionTabletId != TabletId) {
+                        return CreateQuery<0>(std::unique_ptr<IEventHandle>(ev.Release()), received)
+                            ->EndWithError(NKikimrProto::ERROR, "obsolete decommission cleanup");
+                    }
+                    // Bridge proxies assign their own generation fence to each pile.
+                    if (!GroupInfo->IsBridged() && !msg.ForceGroupGeneration) {
+                        msg.ForceGroupGeneration = GroupInfo->GroupGeneration;
+                    }
+                    doForward = true;
+                }
+                break;
+            }
         }
 
         // A decommission overlay forwards fenced requests to its physical group.
@@ -82,6 +112,9 @@ namespace NKikimr::NBlobDepot {
         if (const auto *common = dynamic_cast<const TEvBlobStorage::TEvRequestCommon*>(ev->GetBase());
                 ProxyId && common && common->ForceGroupGeneration) {
             doForward = true;
+        } else if (restore) {
+            return CreateQuery<0>(std::unique_ptr<IEventHandle>(ev.Release()), received)
+                ->EndWithError(NKikimrProto::ERROR, "restore requires a physical group generation");
         }
 
         if (type == TEvBlobStorage::EvAssimilate && ProxyId) {
@@ -129,8 +162,12 @@ namespace NKikimr::NBlobDepot {
                 Y_ABORT();
         }
 
-        if (Mode != EMode::Connected || !PendingEventQ.empty()) {
-            if (size > MaxRequestBytes - RequestBytes) {
+        const bool defer = RecommissionAdmission == NKikimrBlobDepot::RECOMMISSION_OPEN
+            ? !PendingEventQ.empty() : !CanReadWhileDraining(*p);
+        if (Mode != EMode::Connected || defer) {
+            // Reserve room for restore reads while mutations are queued.
+            const size_t reserve = RecommissionAdmission == NKikimrBlobDepot::RECOMMISSION_DRAINING ? 1 << 20 : 0;
+            if (size + reserve > MaxRequestBytes - RequestBytes) {
                 ++*PendingEventQueueOverflows;
                 CreateQuery<0>(std::move(p), received)->EndWithError(NKikimrProto::ERROR, "pending event queue overflow");
                 return;
@@ -158,14 +195,19 @@ namespace NKikimr::NBlobDepot {
 
     void TBlobDepotAgent::HandlePendingEvent() {
         size_t processed = 0;
-        for (THPTimer timer; !PendingEventQ.empty(); ) {
-            if (PendingEventQ.front().ExpirationIt->first <= TActivationContext::Monotonic()) {
-                ExpirePendingEvent(PendingEventQ.begin());
+        auto it = PendingEventQ.begin();
+        for (THPTimer timer; it != PendingEventQ.end() && RecommissionAdmission != NKikimrBlobDepot::RECOMMISSION_SEALED; ) {
+            if (RecommissionAdmission != NKikimrBlobDepot::RECOMMISSION_OPEN && !CanReadWhileDraining(*it->Event)) {
+                ++it;
+                continue;
+            }
+            if (it->ExpirationIt->first <= TActivationContext::Monotonic()) {
+                ExpirePendingEvent(it++);
             } else {
-                auto item = ExtractPendingEvent(PendingEventQ.begin());
+                auto item = ExtractPendingEvent(it++);
                 ProcessStorageEvent(std::move(item.Event), item.Received, item.Size);
             }
-            if (!PendingEventQ.empty() && EventBudgetUsed(timer, ++processed)) {
+            if (it != PendingEventQ.end() && EventBudgetUsed(timer, ++processed)) {
                 if (!ProcessPendingEventInFlight) {
                     TActivationContext::Send(new IEventHandle(TEvPrivate::EvProcessPendingEvent, 0, SelfId(), {}, nullptr, 0));
                     ProcessPendingEventInFlight = true;
@@ -206,6 +248,19 @@ namespace NKikimr::NBlobDepot {
         }
     }
 
+    void TBlobDepotAgent::ForwardPendingEvents() {
+        // Only unstarted requests still own their full payload and execution relay.
+        while (!PendingEventQ.empty()) {
+            if (PendingEventQ.front().ExpirationIt->first <= TActivationContext::Monotonic()) {
+                ExpirePendingEvent(PendingEventQ.begin());
+            } else {
+                auto item = ExtractPendingEvent(PendingEventQ.begin());
+                auto& ev = item.Event;
+                SendToBSProxy(ev->Sender, VirtualGroupId, ev->ReleaseBase().Release(), ev->Cookie, std::move(ev->TraceId));
+            }
+        }
+    }
+
     void TBlobDepotAgent::ClearPendingEventQueue(const TString& reason) {
         while (!PendingEventQ.empty()) {
             auto item = ExtractPendingEvent(PendingEventQ.begin());
@@ -224,7 +279,7 @@ namespace NKikimr::NBlobDepot {
             query->EndWithError(NKikimrProto::ERROR, "group is in error state");
         } else if (!query->CheckDeadline(TActivationContext::Monotonic())) {
             if (!query->TryCharge(size)) {
-                return query->EndWithError(NKikimrProto::TRYLATER_SIZE, "agent request size limit exceeded");
+                return query->EndWithError(NKikimrProto::ERROR, "agent request size limit exceeded");
             }
             query->Start();
         }
@@ -301,7 +356,8 @@ namespace NKikimr::NBlobDepot {
 
     void TBlobDepotAgent::TQuery::HandleGenerationCheck(const NKikimrBlobDepot::TEvBridgeScanResult& result) {
         if (result.GetStatus() != NKikimrProto::OK) {
-            EndWithError(result.GetStatus(), "bridge group generation changed");
+            EndWithError(result.GetStatus(), Agent.Recommissioning ? "group is switching to physical service" :
+                "bridge group generation changed");
         } else if (CheckLocalBridgeGeneration() && !CheckDeadline(TActivationContext::Monotonic())) {
             if (PendingBridgeRead) {
                 SendSuccess(std::move(PendingBridgeRead));
@@ -382,8 +438,7 @@ namespace NKikimr::NBlobDepot {
     }
 
     TBlobDepotAgent::TQuery::~TQuery() {
-        Y_DEBUG_ABORT_UNLESS(ChargedBytes <= Agent.RequestBytes);
-        Agent.RequestBytes -= ChargedBytes;
+        ReleaseCharge(ChargedBytes);
         if (!Destroyed) {
             Agent.QueryWatchdogMap.erase(QueryWatchdogMapIter);
         }
@@ -397,6 +452,12 @@ namespace NKikimr::NBlobDepot {
         Agent.RequestBytes += bytes;
         ChargedBytes += bytes;
         return true;
+    }
+
+    void TBlobDepotAgent::TQuery::ReleaseCharge(size_t bytes) {
+        Y_DEBUG_ABORT_UNLESS(bytes <= ChargedBytes && ChargedBytes <= Agent.RequestBytes);
+        ChargedBytes -= bytes;
+        Agent.RequestBytes -= bytes;
     }
 
     void TBlobDepotAgent::TQuery::CheckQueryExecutionTime(TMonotonic now) {
@@ -518,7 +579,7 @@ namespace NKikimr::NBlobDepot {
     }
 
     void TBlobDepotAgent::TQuery::EndWithSuccess(std::unique_ptr<IEventBase> response) {
-        if (GetBridgeGroupGeneration()) {
+        if (Agent.Recommissioning || GetBridgeGroupGeneration()) {
             switch (Event->GetTypeRewrite()) {
                 case TEvBlobStorage::EvGet:
                 case TEvBlobStorage::EvRange:
@@ -590,6 +651,10 @@ namespace NKikimr::NBlobDepot {
         Destroyed = true;
         Agent.QueryWatchdogMap.erase(QueryWatchdogMapIter);
         TIntrusiveListItem<TQuery, TExecutingQueries>::Unlink();
+        if (Agent.PendingRecommissionAck && Agent.ExecutingQueries.Empty()) {
+            NTabletPipe::SendData(Agent.SelfId(), Agent.PipeId, Agent.PendingRecommissionAck.release(),
+                Agent.NextTabletRequestId++);
+        }
         TIntrusiveListItem<TQuery, TPendingBlockChecks>::Unlink();
         TIntrusiveListItem<TQuery, TPendingId>::Unlink();
         if (Agent.RemoveHotWriteCreditWaiter(this)) {

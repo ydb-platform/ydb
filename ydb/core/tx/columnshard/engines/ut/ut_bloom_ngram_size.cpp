@@ -97,6 +97,26 @@ Y_UNIT_TEST_SUITE(BloomNgramSize) {
             "13 n-grams make the 128-bit filter too dense: " << estimatedFalsePositiveProbability);
         UNIT_ASSERT_VALUES_EQUAL_C(bitsCount, 256, "The next folded size is 256 bits");
     }
+
+    Y_UNIT_TEST(TerminalNGrammsMatchStringPrefixAndSuffix) {
+        const auto schema = MakeSchema();
+        arrow::StringBuilder builder;
+        UNIT_ASSERT(builder.Append("aaabb").ok());
+        const auto chunk = BuildColumnChunkFromArray(*schema, ValueColumnId, builder.Finish().ValueOrDie());
+        const THashMap<ui32, std::vector<std::shared_ptr<IPortionDataChunk>>> data = { { ValueColumnId, { chunk } } };
+        const auto index = MakeBloom(1003, "ngram_cs_5", 5, true);
+        const auto result = index->BuildIndexOptional(data, 1, schema->GetIndexInfo());
+        UNIT_ASSERT(result);
+        UNIT_ASSERT_VALUES_EQUAL(result->size(), 1);
+
+        const auto prefix = std::make_shared<arrow::StringScalar>("aaa");
+        const NArrow::NSSA::TIndexCheckOperation startsWith(NArrow::NSSA::TIndexCheckOperation::EOperation::StartsWith, true);
+        UNIT_ASSERT(index->CheckValue(result->front()->GetData(), std::nullopt, prefix, startsWith, schema->GetIndexInfo()));
+
+        const auto suffix = std::make_shared<arrow::StringScalar>("abb");
+        const NArrow::NSSA::TIndexCheckOperation endsWith(NArrow::NSSA::TIndexCheckOperation::EOperation::EndsWith, true);
+        UNIT_ASSERT(index->CheckValue(result->front()->GetData(), std::nullopt, suffix, endsWith, schema->GetIndexInfo()));
+    }
 }
 
 }   // namespace NKikimr::NOlap::NTest

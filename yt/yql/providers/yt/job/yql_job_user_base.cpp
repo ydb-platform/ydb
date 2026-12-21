@@ -93,7 +93,7 @@ std::pair<NYT::TFormat, NYT::TFormat> TYqlUserJobBase::GetIOFormats(const NKikim
     }
 
     TTypeEnvironment env(alloc);
-    NCommon::TCodecContext codecCtx(env, *functionRegistry);
+    NCommon::TCodecContext codecCtx(env);
 
     TType* itemType = nullptr;
     if (InputType) {

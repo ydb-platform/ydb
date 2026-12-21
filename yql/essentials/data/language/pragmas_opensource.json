@@ -1,1798 +1,3629 @@
 [
   {
     "name": "yt.Annotations",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.ApplyMaxJobCountToAll",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "yt.ApplyStoredConstraints",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.Auth",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "yt.AutoMerge",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.BatchListFolderConcurrency",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.BinaryExpirationInterval",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.BinaryTmpFolder",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "yt.BlockMapJoin",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "yt.BlockMapJoinLimit",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.BlockReaderSupportedDataTypes",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.BlockReaderSupportedTypes",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.BufferRowCount",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.BypassIdentityMapWithSysColumns",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "yt.BypassMergeWithInputSettings",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "yt.ColumnGroupMode",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.CombineCoreLimit",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.CommonJoinCoreLimit",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.CompactForDistinct",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "yt.ConvertDynamicTablesToStatic",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.CoreDumpPath",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.CostBasedOptimizerPartial",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.DQRPCReaderInflight",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.DQRPCReaderTimeout",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.DataSizePerJob",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.DataSizePerMapJob",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.DataSizePerPartition",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.DataSizePerSortJob",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.DefaultCalcMemoryLimit",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.DefaultCluster",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.DefaultLocalityTimeout",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.DefaultMapSelectivityFactor",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.DefaultMaxJobFails",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.DefaultMemoryDigestLowerBound",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.DefaultMemoryLimit",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.DefaultMemoryReserveFactor",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.DefaultOperationWeight",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.DefaultRuntimeCluster",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.Description",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.DisableFuseOperations",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "yt.DisableJobSplitting",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "yt.DisableOptimizers",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.DockerImage",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.DontForceTransformForInputTables",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "yt.DqPruneKeyFilterLambda",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "yt.DropUnusedKeysFromKeyFilter",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "yt.EarlyPartitionPruning",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "yt.EnableDynamicStoreReadInDQ",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
+  },
+  {
+    "name": "yt.EnableHybridSortWithAuxColumns",
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "yt.EnableProgressDataStatistics",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "yt.EnforceJobUtc",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "yt.ErasureCodecCpu",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.ErasureCodecCpuForDq",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.EvaluationTableSizeLimit",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.ExpirationDeadline",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.ExpirationInterval",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.ExtendedStatsMaxChunkCount",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.ExternalTx",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.ExtraTmpfsSize",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.FileCacheTtl",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.FmrOperationSpec",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.FolderInlineDataLimit",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.FolderInlineItemsLimit",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.ForceInferSchema",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "yt.ForceJobSizeAdjuster",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "yt.ForceTmpSecurity",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "yt.FuseMapToMapReduce",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.GeobaseDownloadUrl",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "yt.HybridDqDataSizeLimitForOrdered",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.HybridDqDataSizeLimitForUnordered",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.HybridDqExecution",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "yt.HybridDqExecutionFallback",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "yt.IgnoreTypeV3",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "yt.IgnoreWeakSchema",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "yt.IgnoreYamrDsv",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "yt.InferSchema",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "yt.InferSchemaMode",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.InferSchemaTableCountThreshold",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.InflightTempTablesLimit",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.IntermediateAccount",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.IntermediateDataMedium",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "yt.IntermediateReplicationFactor",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.JavascriptCpu",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.JobBlockInput",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "yt.JobBlockInputSupportedDataTypes",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.JobBlockInputSupportedTypes",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.JobBlockOutput",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.JobBlockOutputSupportedDataTypes",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.JobBlockOutputSupportedTypes",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.JobBlockTableContent",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "yt.JobEnv",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.JoinAllowColumnRenames",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "yt.JoinCollectColumnarStatistics",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.JoinColumnarStatisticsFetcherMode",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.JoinCommonAnySideFirst",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "yt.JoinCommonFlatPayloadColumnLimit",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.JoinCommonUseFlatPayload",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "yt.JoinCommonUseMapMultiOut",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "yt.JoinEnableStarJoin",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "yt.JoinMergeForce",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "yt.JoinMergeReduceJobMaxSize",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.JoinMergeSetTopLevelFullSort",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "yt.JoinMergeTablesLimit",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.JoinMergeUnsortedFactor",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.JoinMergeUseSmallAsPrimary",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "yt.JoinWaitAllInputs",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "yt.KeepMergeWithDynamicInput",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "yt.KeepTempTables",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "yt.KeepWorldDepForFillOp",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "yt.KeyFilterForStartsWith",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "yt.LLVMMemSize",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.LLVMNodeCountLimit",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.LLVMPerNodeMemSize",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.LateFuseOperations",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "yt.LayerCaches",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.LayerPaths",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.LocalCalcLimit",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.LookupJoinLimit",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.LookupJoinMaxRows",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.MapJoinLimit",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.MapJoinShardCount",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.MapJoinShardMinRows",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.MapJoinUseFlow",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "yt.MapLocalityTimeout",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.MaxChunksForDqRead",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.MaxColumnGroups",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.MaxCpuUsageToFuseMultiOuts",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.MaxExtraJobMemoryToFuseOperations",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.MaxInputTables",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.MaxInputTablesForSortedMerge",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.MaxJobCount",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.MaxKeyRangeCount",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.MaxKeyWeight",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.MaxOperationFiles",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.MaxOutputTables",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.MaxReplicationFactorToFuseMultiOuts",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.MaxReplicationFactorToFuseOperations",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.MaxRowWeight",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.MaxSpeculativeJobCountPerTask",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.MergeAdjacentPointRanges",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "yt.MinColumnGroupSize",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.MinLocalityInputDataWeight",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.MinPublishedAvgChunkSize",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.MinTempAvgChunkSize",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.NativeYtTypeCompatibility",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.NetworkProject",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "yt.NightlyCompress",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "yt.OmitInaccessibleRows",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "yt.OperationReaders",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.OperationSpec",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.OptimizeFor",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.Owners",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.ParallelOperationsLimit",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.PartitionByConstantKeysViaMap",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "yt.PassOptLLVMToDqCodecs",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "yt.Pool",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.PoolTrees",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.PrimaryMedium",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "yt.PruneKeyFilterLambda",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "yt.PublishedAutoMerge",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.PublishedCompressionCodec",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.PublishedErasureCodec",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.PublishedMedia",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.PublishedPrimaryMedium",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "yt.PublishedReplicationFactor",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.PythonCpu",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.QLFilterDepthLimit",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.QueryCacheChunkLimit",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.QueryCacheIgnoreTableRevision",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "yt.QueryCacheMode",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.QueryCacheReportProgress",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "yt.QueryCacheSalt",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "yt.QueryCacheTtl",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.QueryCacheUseExpirationTimeout",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "yt.QueryCacheUseForCalc",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "yt.ReduceLocalityTimeout",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.ReleaseSnapshotLocks",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.ReleaseTempData",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.ReportEquiJoinStats",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "yt.RuntimeCluster",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.RuntimeClusterSelection",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.SamplingIoBlockSize",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.SchedulingTag",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "yt.SchedulingTagFilter",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "yt.ScriptCpu",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.SortLocalityTimeout",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.StartedBy",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.StaticNetworkProject",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "yt.StaticPool",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "yt.SuspendIfAccountLimitExceeded",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "yt.SwitchLimit",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.TableContentColumnarStatistics",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "yt.TableContentCompressLevel",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.TableContentDeliveryMode",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.TableContentLocalExecution",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "yt.TableContentMaxChunksForNativeDelivery",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.TableContentMaxInputTables",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.TableContentMinAvgChunkSize",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.TableContentTmpFolder",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "yt.TableContentUseSkiff",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "yt.TablesTmpFolder",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "yt.TempTablesTtl",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.TemporaryAutoMerge",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.TemporaryCompressionCodec",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.TemporaryErasureCodec",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.TemporaryMedia",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.TemporaryPrimaryMedium",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "yt.TemporaryReplicationFactor",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.TentativePoolTrees",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.TentativeTreeEligibilityMaxJobDurationRatio",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.TentativeTreeEligibilityMinJobDuration",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.TentativeTreeEligibilitySampleJobCount",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.TmpFolder",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "yt.TmpSecurity",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.TopSortMaxLimit",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.TopSortRowMultiplierPerJob",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.TopSortSizePerJob",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.UseAggPhases",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "yt.UseColumnGroupsFromInputTables",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "yt.UseColumnarStatistics",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "yt.UseDefaultArrowAllocatorInJobs",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "yt.UseDefaultTentativePoolTrees",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "yt.UseFlow",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "yt.UseIntermediateStreams",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "yt.UseNativeDescSort",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "yt.UseNativeDynamicTableRead",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "yt.UseNativeYtDefaultColumnOrder",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "yt.UseNativeYtTypes",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "yt.UseNewPredicateExtraction",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "yt.UsePartitionsByKeysForFinalAgg",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "yt.UseQLFilter",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "yt.UseRPCReaderInDQ",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
+  },
+  {
+    "name": "yt.UseRPCWriterInDQ",
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "yt.UseSkiff",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "yt.UseSystemColumns",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "yt.UseTmpfs",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "yt.UseYqlRowSpecCompactForm",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "yt.UserSlots",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "yt.ValidateClusters",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "yt.ValidatePool",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "yt.ViewIsolation",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "yt.WideFlowLimit",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "dq.AggregateStatsByStage",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "dq.AnalyticsHopping",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "dq.AnalyzeQuery",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "dq.ChannelBufferSize",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "dq.ChunkSizeLimit",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "dq.Clique",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "dq.CollectCoreDumps",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "dq.ComputeActorType",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "dq.DataSizePerJob",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "dq.DisableCheckpoints",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "dq.DisableLLVMForBlockStages",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "dq.EnableChannelStats",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "dq.EnableComputeActor",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "dq.EnableDqReplicate",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "dq.EnableFullResultWrite",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "dq.EnableInsert",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "dq.EnableSpillingInChannels",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "dq.EnableSpillingNodes",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "dq.EnableStrip",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "dq.ExportStats",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "dq.FallbackPolicy",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "dq.HashJoinMode",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "dq.HashShuffleMaxTasks",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "dq.HashShuffleTasksRatio",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "dq.MaxDataSizePerJob",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "dq.MaxDataSizePerQuery",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "dq.MaxNetworkRetries",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "dq.MaxRetries",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "dq.MaxTasksPerOperation",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "dq.MaxTasksPerStage",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "dq.MemoryLimit",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "dq.OptLLVM",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "dq.OutputChunkMaxSize",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "dq.ParallelOperationsLimit",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "dq.PingTimeoutMs",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "dq.PullRequestTimeoutMs",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "dq.QueryTimeout",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "dq.RetryBackoffMs",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "dq.Scheduler",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "dq.SpillingEngine",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "dq.SplitStageOnDqReplicate",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "dq.TaskRunnerStats",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "dq.UseAggPhases",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "dq.UseBlockReader",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "dq.UseFastPickleTransport",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "dq.UseFinalizeByKey",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "dq.UseGraceJoinCoreForMap",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "dq.UseOOBTransport",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "dq.UseSimpleYtReader",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "dq.UseWideBlockChannels",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "dq.UseWideChannels",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "dq.ValuePackerVersion",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "dq.WatermarksEnableIdlePartitions",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "dq.WatermarksGranularityMs",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "dq.WatermarksIdleTimeoutMs",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "dq.WatermarksLateArrivalDelayMs",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "dq.WatermarksMode",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "dq.WorkerFilter",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
+  },
+  {
+    "name": "dq.WorkersAllocationTimeout",
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "dq.WorkersPerOperation",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "AllowDotInAlias",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 0
   },
   {
     "name": "AllowUnnamedColumns",
-    "allow_in_project_settings": false
+    "allow_in_project_settings": false,
+    "min_values": 0,
+    "max_values": 0
   },
   {
     "name": "AnsiCurrentRow",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 0
   },
   {
     "name": "AnsiImplicitCrossJoin",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 0
   },
   {
     "name": "AnsiInForEmptyOrNullableItemsCollections",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "AnsiLike",
-    "allow_in_project_settings": false
+    "allow_in_project_settings": false,
+    "min_values": 0,
+    "max_values": 0
   },
   {
     "name": "AnsiOptionalAs",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "AnsiRankForNullableKeys",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 0
   },
   {
     "name": "AutoCommit",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 0
   },
   {
     "name": "BlockEngine",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "BlockEngineEnable",
-    "allow_in_project_settings": false
+    "allow_in_project_settings": false,
+    "min_values": 0,
+    "max_values": 0
   },
   {
     "name": "BlockEngineForce",
-    "allow_in_project_settings": false
+    "allow_in_project_settings": false,
+    "min_values": 0,
+    "max_values": 0
   },
   {
     "name": "BogousStarInGroupByOverJoin",
-    "allow_in_project_settings": false
+    "allow_in_project_settings": false,
+    "min_values": 0,
+    "max_values": 0
   },
   {
     "name": "CheckedOps",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "ClassicDivision",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "CoalesceJoinKeysOnQualifiedAll",
-    "allow_in_project_settings": false
+    "allow_in_project_settings": false,
+    "min_values": 0,
+    "max_values": 0
   },
   {
     "name": "CompactGroupBy",
-    "allow_in_project_settings": false
+    "allow_in_project_settings": false,
+    "min_values": 0,
+    "max_values": 0
   },
   {
     "name": "CompactNamedExprs",
-    "allow_in_project_settings": false
+    "allow_in_project_settings": false,
+    "min_values": 0,
+    "max_values": 0
   },
   {
     "name": "CostBasedOptimizer",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "CostBasedOptimizerVersion",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "DataWatermarks",
-    "allow_in_project_settings": false
+    "allow_in_project_settings": false,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "DebugPositions",
-    "allow_in_project_settings": false
+    "allow_in_project_settings": false,
+    "min_values": 0,
+    "max_values": 0
   },
   {
     "name": "DeriveColumnOrder",
-    "allow_in_project_settings": false
+    "allow_in_project_settings": false,
+    "min_values": 0,
+    "max_values": 0
   },
   {
     "name": "DirectRead",
-    "allow_in_project_settings": false
+    "allow_in_project_settings": false,
+    "min_values": 0,
+    "max_values": 0
   },
   {
     "name": "DirectRowDependsOn",
-    "allow_in_project_settings": false
+    "allow_in_project_settings": false,
+    "min_values": 0,
+    "max_values": 0
   },
   {
     "name": "DisableAnsiCurrentRow",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 0
   },
   {
     "name": "DisableAnsiImplicitCrossJoin",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 0
   },
   {
     "name": "DisableAnsiInForEmptyOrNullableItemsCollections",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "DisableAnsiLike",
-    "allow_in_project_settings": false
+    "allow_in_project_settings": false,
+    "min_values": 0,
+    "max_values": 0
   },
   {
     "name": "DisableAnsiOptionalAs",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "DisableAnsiRankForNullableKeys",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 0
   },
   {
     "name": "DisableBlockEngineEnable",
-    "allow_in_project_settings": false
+    "allow_in_project_settings": false,
+    "min_values": 0,
+    "max_values": 0
   },
   {
     "name": "DisableBlockEngineForce",
-    "allow_in_project_settings": false
+    "allow_in_project_settings": false,
+    "min_values": 0,
+    "max_values": 0
   },
   {
     "name": "DisableBogousStarInGroupByOverJoin",
-    "allow_in_project_settings": false
+    "allow_in_project_settings": false,
+    "min_values": 0,
+    "max_values": 0
   },
   {
     "name": "DisableCoalesceJoinKeysOnQualifiedAll",
-    "allow_in_project_settings": false
+    "allow_in_project_settings": false,
+    "min_values": 0,
+    "max_values": 0
   },
   {
     "name": "DisableCompactGroupBy",
-    "allow_in_project_settings": false
+    "allow_in_project_settings": false,
+    "min_values": 0,
+    "max_values": 0
   },
   {
     "name": "DisableCompactNamedExprs",
-    "allow_in_project_settings": false
+    "allow_in_project_settings": false,
+    "min_values": 0,
+    "max_values": 0
   },
   {
     "name": "DisableDebugPositions",
-    "allow_in_project_settings": false
+    "allow_in_project_settings": false,
+    "min_values": 0,
+    "max_values": 0
   },
   {
     "name": "DisableDeriveColumnOrder",
-    "allow_in_project_settings": false
+    "allow_in_project_settings": false,
+    "min_values": 0,
+    "max_values": 0
   },
   {
     "name": "DisableDirectRowDependsOn",
-    "allow_in_project_settings": false
+    "allow_in_project_settings": false,
+    "min_values": 0,
+    "max_values": 0
   },
   {
     "name": "DisableDistinctOverKeys",
-    "allow_in_project_settings": false
+    "allow_in_project_settings": false,
+    "min_values": 0,
+    "max_values": 0
   },
   {
     "name": "DisableDistinctOverWindow",
-    "allow_in_project_settings": false
+    "allow_in_project_settings": false,
+    "min_values": 0,
+    "max_values": 0
   },
   {
     "name": "DisableDqEngineEnable",
-    "allow_in_project_settings": false
+    "allow_in_project_settings": false,
+    "min_values": 0,
+    "max_values": 0
   },
   {
     "name": "DisableDqEngineForce",
-    "allow_in_project_settings": false
+    "allow_in_project_settings": false,
+    "min_values": 0,
+    "max_values": 0
   },
   {
     "name": "DisableEmitAggApply",
-    "allow_in_project_settings": false
+    "allow_in_project_settings": false,
+    "min_values": 0,
+    "max_values": 0
   },
   {
     "name": "DisableEmitStartsWith",
-    "allow_in_project_settings": false
+    "allow_in_project_settings": false,
+    "min_values": 0,
+    "max_values": 0
   },
   {
     "name": "DisableEmitTableSource",
-    "allow_in_project_settings": false
+    "allow_in_project_settings": false,
+    "min_values": 0,
+    "max_values": 0
   },
   {
     "name": "DisableEmitUnionMerge",
-    "allow_in_project_settings": false
+    "allow_in_project_settings": false,
+    "min_values": 0,
+    "max_values": 0
   },
   {
     "name": "DisableEvaluateExprCache",
-    "allow_in_project_settings": false
+    "allow_in_project_settings": false,
+    "min_values": 0,
+    "max_values": 0
   },
   {
     "name": "DisableExceptIntersectBefore202503",
-    "allow_in_project_settings": false
+    "allow_in_project_settings": false,
+    "min_values": 0,
+    "max_values": 0
   },
   {
     "name": "DisableFailOnGroupByExprOverride",
-    "allow_in_project_settings": false
+    "allow_in_project_settings": false,
+    "min_values": 0,
+    "max_values": 0
   },
   {
     "name": "DisableFilterPushdownOverJoinOptionalSide",
-    "allow_in_project_settings": false
+    "allow_in_project_settings": false,
+    "min_values": 0,
+    "max_values": 0
   },
   {
     "name": "DisableFlexibleTypes",
-    "allow_in_project_settings": false
+    "allow_in_project_settings": false,
+    "min_values": 0,
+    "max_values": 0
   },
   {
     "name": "DisableGroupByExprAfterWhere",
-    "allow_in_project_settings": false
+    "allow_in_project_settings": false,
+    "min_values": 0,
+    "max_values": 0
   },
   {
     "name": "DisableJsonQueryReturnsJsonDocument",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 0
   },
   {
     "name": "DisableOptimizeSimpleILIKE",
-    "allow_in_project_settings": false
+    "allow_in_project_settings": false,
+    "min_values": 0,
+    "max_values": 0
   },
   {
     "name": "DisableOrderedColumns",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "DisablePullUpFlatMapOverJoin",
-    "allow_in_project_settings": false
+    "allow_in_project_settings": false,
+    "min_values": 0,
+    "max_values": 0
   },
   {
     "name": "DisableRegexUseRe2",
-    "allow_in_project_settings": false
+    "allow_in_project_settings": false,
+    "min_values": 0,
+    "max_values": 0
   },
   {
     "name": "DisableRespectWarnPolicyForUnusedSqlHints",
-    "allow_in_project_settings": false
+    "allow_in_project_settings": false,
+    "min_values": 0,
+    "max_values": 0
   },
   {
     "name": "DisableRotateJoinTree",
-    "allow_in_project_settings": false
+    "allow_in_project_settings": false,
+    "min_values": 0,
+    "max_values": 0
   },
   {
     "name": "DisableRuntimeUserAttrs",
-    "allow_in_project_settings": false
+    "allow_in_project_settings": false,
+    "min_values": 0,
+    "max_values": 0
   },
   {
     "name": "DisableSeqMode",
-    "allow_in_project_settings": false
+    "allow_in_project_settings": false,
+    "min_values": 0,
+    "max_values": 0
   },
   {
     "name": "DisableSimpleColumns",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 0
   },
   {
     "name": "DisableSimplePg",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 0
   },
   {
     "name": "DisableStrictJoinKeyTypes",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 0
   },
   {
     "name": "DisableUnicodeLiterals",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 0
   },
   {
     "name": "DisableUnorderedResult",
-    "allow_in_project_settings": false
+    "allow_in_project_settings": false,
+    "min_values": 0,
+    "max_values": 0
   },
   {
     "name": "DisableUnorderedSubqueries",
-    "allow_in_project_settings": false
+    "allow_in_project_settings": false,
+    "min_values": 0,
+    "max_values": 0
   },
   {
     "name": "DisableUseBlocks",
-    "allow_in_project_settings": false
+    "allow_in_project_settings": false,
+    "min_values": 0,
+    "max_values": 0
   },
   {
     "name": "DisableValidateUnusedExprs",
-    "allow_in_project_settings": false
+    "allow_in_project_settings": false,
+    "min_values": 0,
+    "max_values": 0
   },
   {
     "name": "DisableWarnOnAnsiAliasShadowing",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 0
   },
   {
     "name": "DisableWarnUntypedStringLiterals",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 0
   },
   {
     "name": "DisableWindowNewPipeline",
-    "allow_in_project_settings": false
+    "allow_in_project_settings": false,
+    "min_values": 0,
+    "max_values": 0
   },
   {
     "name": "DisableYqlSelectAllowUnnamedGroupByExpr",
-    "allow_in_project_settings": false
+    "allow_in_project_settings": false,
+    "min_values": 0,
+    "max_values": 0
   },
   {
     "name": "DiscoveryMode",
-    "allow_in_project_settings": false
+    "allow_in_project_settings": false,
+    "min_values": 0,
+    "max_values": 0
   },
   {
     "name": "DistinctOverKeys",
-    "allow_in_project_settings": false
+    "allow_in_project_settings": false,
+    "min_values": 0,
+    "max_values": 0
   },
   {
     "name": "DistinctOverWindow",
-    "allow_in_project_settings": false
+    "allow_in_project_settings": false,
+    "min_values": 0,
+    "max_values": 0
   },
   {
     "name": "DqEngine",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "DqEngineEnable",
-    "allow_in_project_settings": false
+    "allow_in_project_settings": false,
+    "min_values": 0,
+    "max_values": 0
   },
   {
     "name": "DqEngineForce",
-    "allow_in_project_settings": false
+    "allow_in_project_settings": false,
+    "min_values": 0,
+    "max_values": 0
   },
   {
     "name": "DynamicLibrary",
-    "allow_in_project_settings": false
+    "allow_in_project_settings": false,
+    "min_values": 2,
+    "max_values": 3
   },
   {
     "name": "EmitAggApply",
-    "allow_in_project_settings": false
+    "allow_in_project_settings": false,
+    "min_values": 0,
+    "max_values": 0
   },
   {
     "name": "EmitStartsWith",
-    "allow_in_project_settings": false
+    "allow_in_project_settings": false,
+    "min_values": 0,
+    "max_values": 0
   },
   {
     "name": "EmitTableSource",
-    "allow_in_project_settings": false
+    "allow_in_project_settings": false,
+    "min_values": 0,
+    "max_values": 0
   },
   {
     "name": "EmitUnionMerge",
-    "allow_in_project_settings": false
+    "allow_in_project_settings": false,
+    "min_values": 0,
+    "max_values": 0
   },
   {
     "name": "EnableSystemColumns",
-    "allow_in_project_settings": false
+    "allow_in_project_settings": false,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "Engine",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "ErrorMsg",
-    "allow_in_project_settings": false
+    "allow_in_project_settings": false,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "EvaluateExprCache",
-    "allow_in_project_settings": false
+    "allow_in_project_settings": false,
+    "min_values": 0,
+    "max_values": 0
   },
   {
     "name": "ExceptIntersectBefore202503",
-    "allow_in_project_settings": false
+    "allow_in_project_settings": false,
+    "min_values": 0,
+    "max_values": 0
   },
   {
     "name": "FailOnGroupByExprOverride",
-    "allow_in_project_settings": false
+    "allow_in_project_settings": false,
+    "min_values": 0,
+    "max_values": 0
   },
   {
     "name": "FailOnNonPersistableFlattenAndAggrExprs",
-    "allow_in_project_settings": false
+    "allow_in_project_settings": false,
+    "min_values": 0,
+    "max_values": 0
   },
   {
     "name": "FeatureR010",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "File",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 2,
+    "max_values": 3
   },
   {
     "name": "FileOption",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 3,
+    "max_values": 3
   },
   {
     "name": "FilterPushdownOverJoinOptionalSide",
-    "allow_in_project_settings": false
+    "allow_in_project_settings": false,
+    "min_values": 0,
+    "max_values": 0
   },
   {
     "name": "FlexibleTypes",
-    "allow_in_project_settings": false
+    "allow_in_project_settings": false,
+    "min_values": 0,
+    "max_values": 0
   },
   {
     "name": "Folder",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 2,
+    "max_values": 3
   },
   {
     "name": "Greetings",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "GroupByCubeLimit",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "GroupByExprAfterWhere",
-    "allow_in_project_settings": false
+    "allow_in_project_settings": false,
+    "min_values": 0,
+    "max_values": 0
   },
   {
     "name": "GroupByLimit",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "JsonQueryReturnsJsonDocument",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 0
   },
   {
     "name": "Layer",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "Library",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 3
   },
   {
     "name": "OptimizeSimpleILIKE",
-    "allow_in_project_settings": false
+    "allow_in_project_settings": false,
+    "min_values": 0,
+    "max_values": 0
   },
   {
     "name": "OrderedColumns",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "OverrideLibrary",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "Package",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 2,
+    "max_values": 3
   },
   {
     "name": "PackageVersion",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 2,
+    "max_values": 2
   },
   {
     "name": "PositionalUnionAll",
-    "allow_in_project_settings": false
+    "allow_in_project_settings": false,
+    "min_values": 0,
+    "max_values": 0
   },
   {
     "name": "PqReadBy",
-    "allow_in_project_settings": false
+    "allow_in_project_settings": false,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "PullUpFlatMapOverJoin",
-    "allow_in_project_settings": false
+    "allow_in_project_settings": false,
+    "min_values": 0,
+    "max_values": 0
   },
   {
     "name": "RefSelect",
-    "allow_in_project_settings": false
+    "allow_in_project_settings": false,
+    "min_values": 0,
+    "max_values": 0
   },
   {
     "name": "RegexUseRe2",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "RelativePathPrefix",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "RespectWarnPolicyForUnusedSqlHints",
-    "allow_in_project_settings": false
+    "allow_in_project_settings": false,
+    "min_values": 0,
+    "max_values": 0
   },
   {
     "name": "ResultRowsLimit",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "ResultSizeLimit",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "RotateJoinTree",
-    "allow_in_project_settings": false
+    "allow_in_project_settings": false,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "RuntimeLogLevel",
-    "allow_in_project_settings": false
+    "allow_in_project_settings": false,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "RuntimeUserAttrs",
-    "allow_in_project_settings": false
+    "allow_in_project_settings": false,
+    "min_values": 0,
+    "max_values": 0
   },
   {
     "name": "SampleSelect",
-    "allow_in_project_settings": false
+    "allow_in_project_settings": false,
+    "min_values": 0,
+    "max_values": 0
   },
   {
     "name": "SeqMode",
-    "allow_in_project_settings": false
+    "allow_in_project_settings": false,
+    "min_values": 0,
+    "max_values": 0
   },
   {
     "name": "SimpleColumns",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 0
   },
   {
     "name": "SimplePg",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 0
   },
   {
     "name": "StrictJoinKeyTypes",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 0
   },
   {
     "name": "TablePathPrefix",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 2
+  },
+  {
+    "name": "TestBitStringSemantics",
+    "allow_in_project_settings": false,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "Udf",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 2
   },
   {
     "name": "UdfBridge",
-    "allow_in_project_settings": false
+    "allow_in_project_settings": false,
+    "min_values": 0,
+    "max_values": 0
   },
   {
     "name": "UnicodeLiterals",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 0
   },
   {
     "name": "UnorderedResult",
-    "allow_in_project_settings": false
+    "allow_in_project_settings": false,
+    "min_values": 0,
+    "max_values": 0
   },
   {
     "name": "UnorderedSubqueries",
-    "allow_in_project_settings": false
+    "allow_in_project_settings": false,
+    "min_values": 0,
+    "max_values": 0
   },
   {
     "name": "UseBlocks",
-    "allow_in_project_settings": false
+    "allow_in_project_settings": false,
+    "min_values": 0,
+    "max_values": 0
   },
   {
     "name": "UseTablePrefixForEach",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 0
   },
   {
     "name": "ValidateUnusedExprs",
-    "allow_in_project_settings": false
+    "allow_in_project_settings": false,
+    "min_values": 0,
+    "max_values": 0
   },
   {
     "name": "WarnOnAnsiAliasShadowing",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 0
   },
   {
     "name": "WarnUnnamedColumns",
-    "allow_in_project_settings": false
+    "allow_in_project_settings": false,
+    "min_values": 0,
+    "max_values": 0
   },
   {
     "name": "WarnUntypedStringLiterals",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 0
   },
   {
     "name": "Warning",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 2,
+    "max_values": 2
   },
   {
     "name": "WarningMsg",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "WindowNewPipeline",
-    "allow_in_project_settings": false
+    "allow_in_project_settings": false,
+    "min_values": 0,
+    "max_values": 0
   },
   {
     "name": "YqlSelect",
-    "allow_in_project_settings": false
+    "allow_in_project_settings": false,
+    "min_values": 1,
+    "max_values": 1
   },
   {
     "name": "YqlSelectAllowUnnamedGroupByExpr",
-    "allow_in_project_settings": false
+    "allow_in_project_settings": false,
+    "min_values": 0,
+    "max_values": 0
   },
   {
     "name": "yson.AutoConvert",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "yson.CastToString",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "yson.DisableCastToString",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "yson.DisableStrict",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
   },
   {
     "name": "yson.Strict",
-    "allow_in_project_settings": true
+    "allow_in_project_settings": true,
+    "min_values": 0,
+    "max_values": 1
+  },
+  {
+    "name": "config.flags",
+    "value": [
+      "AddFileByUrl"
+    ],
+    "allow_in_project_settings": false,
+    "min_values": 3,
+    "max_values": 4
+  },
+  {
+    "name": "config.flags",
+    "value": [
+      "AddFolderByUrl"
+    ],
+    "allow_in_project_settings": false,
+    "min_values": 3,
+    "max_values": 4
+  },
+  {
+    "name": "config.flags",
+    "value": [
+      "AndOverOrExpansionLimit"
+    ],
+    "allow_in_project_settings": false,
+    "min_values": 2,
+    "max_values": 2
+  },
+  {
+    "name": "config.flags",
+    "value": [
+      "BlockEngine"
+    ],
+    "allow_in_project_settings": false,
+    "min_values": 2,
+    "max_values": 2
+  },
+  {
+    "name": "config.flags",
+    "value": [
+      "CostBasedOptimizer"
+    ],
+    "allow_in_project_settings": false,
+    "min_values": 2,
+    "max_values": 2
+  },
+  {
+    "name": "config.flags",
+    "value": [
+      "CostBasedOptimizerVersion"
+    ],
+    "allow_in_project_settings": false,
+    "min_values": 2,
+    "max_values": 2
+  },
+  {
+    "name": "config.flags",
+    "value": [
+      "DebugPositions"
+    ],
+    "allow_in_project_settings": false,
+    "min_values": 1,
+    "max_values": 1
+  },
+  {
+    "name": "config.flags",
+    "value": [
+      "DecimalCommonTypeConversionMode"
+    ],
+    "allow_in_project_settings": false,
+    "min_values": 2,
+    "max_values": 2
+  },
+  {
+    "name": "config.flags",
+    "value": [
+      "DeriveColumnOrder"
+    ],
+    "allow_in_project_settings": false,
+    "min_values": 1,
+    "max_values": 1
+  },
+  {
+    "name": "config.flags",
+    "value": [
+      "Diagnostics"
+    ],
+    "allow_in_project_settings": false,
+    "min_values": 1,
+    "max_values": 1
+  },
+  {
+    "name": "config.flags",
+    "value": [
+      "DirectRowDependsOn"
+    ],
+    "allow_in_project_settings": false,
+    "min_values": 1,
+    "max_values": 1
+  },
+  {
+    "name": "config.flags",
+    "value": [
+      "DisableConstraintCheck"
+    ],
+    "allow_in_project_settings": false,
+    "min_values": 2,
+    "max_values": null
+  },
+  {
+    "name": "config.flags",
+    "value": [
+      "DisableConstraints"
+    ],
+    "allow_in_project_settings": false,
+    "min_values": 2,
+    "max_values": null
+  },
+  {
+    "name": "config.flags",
+    "value": [
+      "DisableDebugPositions"
+    ],
+    "allow_in_project_settings": false,
+    "min_values": 1,
+    "max_values": 1
+  },
+  {
+    "name": "config.flags",
+    "value": [
+      "DisableDeriveColumnOrder"
+    ],
+    "allow_in_project_settings": false,
+    "min_values": 1,
+    "max_values": 1
+  },
+  {
+    "name": "config.flags",
+    "value": [
+      "DisableDirectRowDependsOn"
+    ],
+    "allow_in_project_settings": false,
+    "min_values": 1,
+    "max_values": 1
+  },
+  {
+    "name": "config.flags",
+    "value": [
+      "DisableEarlyExpandSeq"
+    ],
+    "allow_in_project_settings": false,
+    "min_values": 1,
+    "max_values": 1
+  },
+  {
+    "name": "config.flags",
+    "value": [
+      "DisableFilterPushdownOverJoinOptionalSide"
+    ],
+    "allow_in_project_settings": false,
+    "min_values": 1,
+    "max_values": 1
+  },
+  {
+    "name": "config.flags",
+    "value": [
+      "DisableJsonQueryReturnsJsonDocument"
+    ],
+    "allow_in_project_settings": false,
+    "min_values": 1,
+    "max_values": 1
+  },
+  {
+    "name": "config.flags",
+    "value": [
+      "DisableLineage"
+    ],
+    "allow_in_project_settings": false,
+    "min_values": 1,
+    "max_values": 1
+  },
+  {
+    "name": "config.flags",
+    "value": [
+      "DisableMatchRecognize"
+    ],
+    "allow_in_project_settings": false,
+    "min_values": 1,
+    "max_values": 1
+  },
+  {
+    "name": "config.flags",
+    "value": [
+      "DisableOrderedColumns"
+    ],
+    "allow_in_project_settings": false,
+    "min_values": 1,
+    "max_values": 1
+  },
+  {
+    "name": "config.flags",
+    "value": [
+      "DisablePgEmitAggApply"
+    ],
+    "allow_in_project_settings": false,
+    "min_values": 1,
+    "max_values": 1
+  },
+  {
+    "name": "config.flags",
+    "value": [
+      "DisablePullUpFlatMapOverJoin"
+    ],
+    "allow_in_project_settings": false,
+    "min_values": 1,
+    "max_values": 1
+  },
+  {
+    "name": "config.flags",
+    "value": [
+      "DisableShowLinksInPlan"
+    ],
+    "allow_in_project_settings": false,
+    "min_values": 1,
+    "max_values": 1
+  },
+  {
+    "name": "config.flags",
+    "value": [
+      "DisableStandaloneLineage"
+    ],
+    "allow_in_project_settings": false,
+    "min_values": 1,
+    "max_values": 1
+  },
+  {
+    "name": "config.flags",
+    "value": [
+      "DisableStreamLookupJoin"
+    ],
+    "allow_in_project_settings": false,
+    "min_values": 1,
+    "max_values": 1
+  },
+  {
+    "name": "config.flags",
+    "value": [
+      "DisableStrictTableProps"
+    ],
+    "allow_in_project_settings": false,
+    "min_values": 1,
+    "max_values": 1
+  },
+  {
+    "name": "config.flags",
+    "value": [
+      "DisableUseBlocks"
+    ],
+    "allow_in_project_settings": false,
+    "min_values": 1,
+    "max_values": 1
+  },
+  {
+    "name": "config.flags",
+    "value": [
+      "DisableUseCanonicalLibrarySuffix"
+    ],
+    "allow_in_project_settings": false,
+    "min_values": 1,
+    "max_values": 1
+  },
+  {
+    "name": "config.flags",
+    "value": [
+      "DisableUseUrlListerForFolder"
+    ],
+    "allow_in_project_settings": false,
+    "min_values": 1,
+    "max_values": 1
+  },
+  {
+    "name": "config.flags",
+    "value": [
+      "DisableWindowNewPipeline"
+    ],
+    "allow_in_project_settings": false,
+    "min_values": 1,
+    "max_values": 1
+  },
+  {
+    "name": "config.flags",
+    "value": [
+      "DisableYsonCastToString"
+    ],
+    "allow_in_project_settings": false,
+    "min_values": 1,
+    "max_values": 1
+  },
+  {
+    "name": "config.flags",
+    "value": [
+      "DiscoveryMode"
+    ],
+    "allow_in_project_settings": false,
+    "min_values": 1,
+    "max_values": 1
+  },
+  {
+    "name": "config.flags",
+    "value": [
+      "DqEngine"
+    ],
+    "allow_in_project_settings": false,
+    "min_values": 2,
+    "max_values": 2
+  },
+  {
+    "name": "config.flags",
+    "value": [
+      "DynamicLibrary"
+    ],
+    "allow_in_project_settings": false,
+    "min_values": 3,
+    "max_values": 4
+  },
+  {
+    "name": "config.flags",
+    "value": [
+      "EarlyExpandSeq"
+    ],
+    "allow_in_project_settings": false,
+    "min_values": 1,
+    "max_values": 1
+  },
+  {
+    "name": "config.flags",
+    "value": [
+      "EnableConstraintCheck"
+    ],
+    "allow_in_project_settings": false,
+    "min_values": 2,
+    "max_values": null
+  },
+  {
+    "name": "config.flags",
+    "value": [
+      "EnableConstraints"
+    ],
+    "allow_in_project_settings": false,
+    "min_values": 2,
+    "max_values": null
+  },
+  {
+    "name": "config.flags",
+    "value": [
+      "EnableEvaluateExprCache"
+    ],
+    "allow_in_project_settings": false,
+    "min_values": 1,
+    "max_values": 1
+  },
+  {
+    "name": "config.flags",
+    "value": [
+      "EnableLineage"
+    ],
+    "allow_in_project_settings": false,
+    "min_values": 1,
+    "max_values": 1
+  },
+  {
+    "name": "config.flags",
+    "value": [
+      "EnableStandaloneLineage"
+    ],
+    "allow_in_project_settings": false,
+    "min_values": 1,
+    "max_values": 1
+  },
+  {
+    "name": "config.flags",
+    "value": [
+      "EnableSystemColumns"
+    ],
+    "allow_in_project_settings": false,
+    "min_values": 1,
+    "max_values": 1
+  },
+  {
+    "name": "config.flags",
+    "value": [
+      "Engine"
+    ],
+    "allow_in_project_settings": false,
+    "min_values": 2,
+    "max_values": 2
+  },
+  {
+    "name": "config.flags",
+    "value": [
+      "EvaluateForLimit"
+    ],
+    "allow_in_project_settings": false,
+    "min_values": 2,
+    "max_values": 2
+  },
+  {
+    "name": "config.flags",
+    "value": [
+      "EvaluateParallelForLimit"
+    ],
+    "allow_in_project_settings": false,
+    "min_values": 2,
+    "max_values": 2
+  },
+  {
+    "name": "config.flags",
+    "value": [
+      "FilterPushdownOverJoinOptionalSide"
+    ],
+    "allow_in_project_settings": false,
+    "min_values": 1,
+    "max_values": 1
+  },
+  {
+    "name": "config.flags",
+    "value": [
+      "FolderSubDirsLimit"
+    ],
+    "allow_in_project_settings": false,
+    "min_values": 2,
+    "max_values": 2
+  },
+  {
+    "name": "config.flags",
+    "value": [
+      "FullResultDataSink"
+    ],
+    "allow_in_project_settings": false,
+    "min_values": 2,
+    "max_values": 2
+  },
+  {
+    "name": "config.flags",
+    "value": [
+      "GeobaseDownloadUrl"
+    ],
+    "allow_in_project_settings": true,
+    "min_values": 2,
+    "max_values": 2
+  },
+  {
+    "name": "config.flags",
+    "value": [
+      "ImportUdfs"
+    ],
+    "allow_in_project_settings": false,
+    "min_values": 2,
+    "max_values": 3
+  },
+  {
+    "name": "config.flags",
+    "value": [
+      "IssueCountLimit"
+    ],
+    "allow_in_project_settings": false,
+    "min_values": 2,
+    "max_values": 2
+  },
+  {
+    "name": "config.flags",
+    "value": [
+      "JsonQueryReturnsJsonDocument"
+    ],
+    "allow_in_project_settings": false,
+    "min_values": 1,
+    "max_values": 1
+  },
+  {
+    "name": "config.flags",
+    "value": [
+      "LLVM"
+    ],
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 2
+  },
+  {
+    "name": "config.flags",
+    "value": [
+      "LLVM_OFF"
+    ],
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 1
+  },
+  {
+    "name": "config.flags",
+    "value": [
+      "Layer"
+    ],
+    "allow_in_project_settings": false,
+    "min_values": 2,
+    "max_values": 2
+  },
+  {
+    "name": "config.flags",
+    "value": [
+      "LineageFlags"
+    ],
+    "allow_in_project_settings": false,
+    "min_values": 1,
+    "max_values": null
+  },
+  {
+    "name": "config.flags",
+    "value": [
+      "LineageMemoryLimit"
+    ],
+    "allow_in_project_settings": false,
+    "min_values": 2,
+    "max_values": 2
+  },
+  {
+    "name": "config.flags",
+    "value": [
+      "LineageOutputLimit"
+    ],
+    "allow_in_project_settings": false,
+    "min_values": 2,
+    "max_values": 2
+  },
+  {
+    "name": "config.flags",
+    "value": [
+      "LineageStandaloneVersion"
+    ],
+    "allow_in_project_settings": false,
+    "min_values": 2,
+    "max_values": 2
+  },
+  {
+    "name": "config.flags",
+    "value": [
+      "LineageVersion"
+    ],
+    "allow_in_project_settings": false,
+    "min_values": 2,
+    "max_values": 2
+  },
+  {
+    "name": "config.flags",
+    "value": [
+      "MatchRecognizeStream"
+    ],
+    "allow_in_project_settings": false,
+    "min_values": 2,
+    "max_values": 2
+  },
+  {
+    "name": "config.flags",
+    "value": [
+      "MaxAggPushdownPredicates"
+    ],
+    "allow_in_project_settings": false,
+    "min_values": 2,
+    "max_values": 2
+  },
+  {
+    "name": "config.flags",
+    "value": [
+      "NamedArgsIgnoreCase"
+    ],
+    "allow_in_project_settings": false,
+    "min_values": 1,
+    "max_values": 1
+  },
+  {
+    "name": "config.flags",
+    "value": [
+      "NamedArgsStrictCase"
+    ],
+    "allow_in_project_settings": false,
+    "min_values": 1,
+    "max_values": 1
+  },
+  {
+    "name": "config.flags",
+    "value": [
+      "NodesAllocationLimit"
+    ],
+    "allow_in_project_settings": false,
+    "min_values": 2,
+    "max_values": 2
+  },
+  {
+    "name": "config.flags",
+    "value": [
+      "NormalizeDependsOn"
+    ],
+    "allow_in_project_settings": false,
+    "min_values": 1,
+    "max_values": 2
+  },
+  {
+    "name": "config.flags",
+    "value": [
+      "OptimizerFlags"
+    ],
+    "allow_in_project_settings": false,
+    "min_values": 1,
+    "max_values": null
+  },
+  {
+    "name": "config.flags",
+    "value": [
+      "OrderedColumns"
+    ],
+    "allow_in_project_settings": false,
+    "min_values": 1,
+    "max_values": 1
+  },
+  {
+    "name": "config.flags",
+    "value": [
+      "PeepholeFlags"
+    ],
+    "allow_in_project_settings": false,
+    "min_values": 1,
+    "max_values": null
+  },
+  {
+    "name": "config.flags",
+    "value": [
+      "PgEmitAggApply"
+    ],
+    "allow_in_project_settings": false,
+    "min_values": 1,
+    "max_values": 1
+  },
+  {
+    "name": "config.flags",
+    "value": [
+      "PositionalUnionAll"
+    ],
+    "allow_in_project_settings": false,
+    "min_values": 1,
+    "max_values": 1
+  },
+  {
+    "name": "config.flags",
+    "value": [
+      "ProcessedLayer"
+    ],
+    "allow_in_project_settings": false,
+    "min_values": 1,
+    "max_values": null
+  },
+  {
+    "name": "config.flags",
+    "value": [
+      "PullUpFlatMapOverJoin"
+    ],
+    "allow_in_project_settings": false,
+    "min_values": 1,
+    "max_values": 1
+  },
+  {
+    "name": "config.flags",
+    "value": [
+      "PureDataSource"
+    ],
+    "allow_in_project_settings": false,
+    "min_values": 2,
+    "max_values": 2
+  },
+  {
+    "name": "config.flags",
+    "value": [
+      "RepeatTransformLimit"
+    ],
+    "allow_in_project_settings": false,
+    "min_values": 2,
+    "max_values": 2
+  },
+  {
+    "name": "config.flags",
+    "value": [
+      "RotateJoinTree"
+    ],
+    "allow_in_project_settings": false,
+    "min_values": 1,
+    "max_values": 2
+  },
+  {
+    "name": "config.flags",
+    "value": [
+      "RuntimeLogLevel"
+    ],
+    "allow_in_project_settings": false,
+    "min_values": 2,
+    "max_values": 2
+  },
+  {
+    "name": "config.flags",
+    "value": [
+      "SQL"
+    ],
+    "allow_in_project_settings": false,
+    "min_values": 1,
+    "max_values": 2
+  },
+  {
+    "name": "config.flags",
+    "value": [
+      "SetFileOption"
+    ],
+    "allow_in_project_settings": false,
+    "min_values": 4,
+    "max_values": 4
+  },
+  {
+    "name": "config.flags",
+    "value": [
+      "SetPackageVersion"
+    ],
+    "allow_in_project_settings": false,
+    "min_values": 3,
+    "max_values": 3
+  },
+  {
+    "name": "config.flags",
+    "value": [
+      "ShowLinksInPlan"
+    ],
+    "allow_in_project_settings": false,
+    "min_values": 1,
+    "max_values": 1
+  },
+  {
+    "name": "config.flags",
+    "value": [
+      "StrictTableProps"
+    ],
+    "allow_in_project_settings": false,
+    "min_values": 1,
+    "max_values": 1
+  },
+  {
+    "name": "config.flags",
+    "value": [
+      "StringsAllocationLimit"
+    ],
+    "allow_in_project_settings": false,
+    "min_values": 2,
+    "max_values": 2
+  },
+  {
+    "name": "config.flags",
+    "value": [
+      "TimeOrderRecoverAhead"
+    ],
+    "allow_in_project_settings": false,
+    "min_values": 2,
+    "max_values": 2
+  },
+  {
+    "name": "config.flags",
+    "value": [
+      "TimeOrderRecoverDelay"
+    ],
+    "allow_in_project_settings": false,
+    "min_values": 2,
+    "max_values": 2
+  },
+  {
+    "name": "config.flags",
+    "value": [
+      "TimeOrderRecoverRowLimit"
+    ],
+    "allow_in_project_settings": false,
+    "min_values": 2,
+    "max_values": 2
+  },
+  {
+    "name": "config.flags",
+    "value": [
+      "TransformCycleDetector"
+    ],
+    "allow_in_project_settings": false,
+    "min_values": 2,
+    "max_values": 2
+  },
+  {
+    "name": "config.flags",
+    "value": [
+      "TypeAnnNodeRepeatLimit"
+    ],
+    "allow_in_project_settings": false,
+    "min_values": 2,
+    "max_values": 2
+  },
+  {
+    "name": "config.flags",
+    "value": [
+      "UdfBridge"
+    ],
+    "allow_in_project_settings": false,
+    "min_values": 1,
+    "max_values": 1
+  },
+  {
+    "name": "config.flags",
+    "value": [
+      "UdfIgnoreCase"
+    ],
+    "allow_in_project_settings": false,
+    "min_values": 1,
+    "max_values": 1
+  },
+  {
+    "name": "config.flags",
+    "value": [
+      "UdfStrictCase"
+    ],
+    "allow_in_project_settings": false,
+    "min_values": 1,
+    "max_values": 1
+  },
+  {
+    "name": "config.flags",
+    "value": [
+      "UdfSupportsYield"
+    ],
+    "allow_in_project_settings": true,
+    "min_values": 1,
+    "max_values": 2
+  },
+  {
+    "name": "config.flags",
+    "value": [
+      "UnsecureCredential"
+    ],
+    "allow_in_project_settings": false,
+    "min_values": 5,
+    "max_values": 5
+  },
+  {
+    "name": "config.flags",
+    "value": [
+      "UseBlocks"
+    ],
+    "allow_in_project_settings": false,
+    "min_values": 1,
+    "max_values": 1
+  },
+  {
+    "name": "config.flags",
+    "value": [
+      "UseCanonicalLibrarySuffix"
+    ],
+    "allow_in_project_settings": false,
+    "min_values": 1,
+    "max_values": 1
+  },
+  {
+    "name": "config.flags",
+    "value": [
+      "UseUrlListerForFolder"
+    ],
+    "allow_in_project_settings": false,
+    "min_values": 1,
+    "max_values": 1
+  },
+  {
+    "name": "config.flags",
+    "value": [
+      "ValidateUdf"
+    ],
+    "allow_in_project_settings": true,
+    "min_values": 2,
+    "max_values": 2
+  },
+  {
+    "name": "config.flags",
+    "value": [
+      "Warning"
+    ],
+    "allow_in_project_settings": false,
+    "min_values": 3,
+    "max_values": 3
+  },
+  {
+    "name": "config.flags",
+    "value": [
+      "WindowNewPipeline"
+    ],
+    "allow_in_project_settings": false,
+    "min_values": 1,
+    "max_values": 1
+  },
+  {
+    "name": "config.flags",
+    "value": [
+      "YsonCastToString"
+    ],
+    "allow_in_project_settings": false,
+    "min_values": 1,
+    "max_values": 1
   }
 ]

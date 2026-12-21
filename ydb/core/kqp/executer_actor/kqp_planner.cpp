@@ -23,6 +23,7 @@ using namespace NActors;
 namespace NKikimr::NKqp {
 
 static std::atomic<ui64> MaxTaskSize = 48_MB;
+static std::atomic<ui64> MaxStartKqpTasksRequestSize = 128_MB;
 
 void SetMaxTaskSize(ui64 size) {
     MaxTaskSize.store(size, std::memory_order_relaxed);
@@ -32,14 +33,23 @@ ui64 GetMaxTaskSize() {
     return MaxTaskSize.load(std::memory_order_relaxed);
 }
 
+void SetMaxStartKqpTasksRequestSize(ui64 size) {
+    MaxStartKqpTasksRequestSize.store(size, std::memory_order_relaxed);
+}
+
+ui64 GetMaxStartKqpTasksRequestSize() {
+    return MaxStartKqpTasksRequestSize.load(std::memory_order_relaxed);
+}
+
 using namespace NYql;
 
 namespace {
 
-template <class TCollection>
-std::unique_ptr<TEvKqp::TEvAbortExecution> CheckTaskSize(ui64 TxId, const TIntrusivePtr<TUserRequestContext>& UserRequestContext, const TCollection& tasks) {
-    for (const auto& task : tasks) {
-        if (ui32 size = task.ByteSize(); size > GetMaxTaskSize()) {
+std::unique_ptr<TEvKqp::TEvAbortExecution> CheckRequestSize(ui64 TxId, const TIntrusivePtr<TUserRequestContext>& UserRequestContext,
+        ui64 nodeId, const TEvKqpNode::TEvStartKqpTasksRequest& request) {
+    for (const auto& task : request.Record.GetTasks()) {
+        const auto size = task.ByteSizeLong();
+        if (size > GetMaxTaskSize()) {
             YDB_LOG_ERROR("Abort execution: task size exceeds limit",
                 {"txId", TxId},
                 {"ctx", *UserRequestContext},
@@ -49,6 +59,21 @@ std::unique_ptr<TEvKqp::TEvAbortExecution> CheckTaskSize(ui64 TxId, const TIntru
             return std::make_unique<TEvKqp::TEvAbortExecution>(NYql::NDqProto::StatusIds::LIMIT_EXCEEDED,
                 TStringBuilder() << "Datashard program size limit exceeded (" << size << " > " << GetMaxTaskSize() << ")");
         }
+    }
+
+    // This event has no external payload, so ByteSizeLong() covers the entire request.
+    const auto limit = GetMaxStartKqpTasksRequestSize();
+    const auto size = request.Record.ByteSizeLong();
+    if (size > limit) {
+        YDB_LOG_ERROR("Abort execution: TEvStartKqpTasksRequest size exceeds limit",
+            {"txId", TxId},
+            {"traceId", UserRequestContext->TraceId},
+            {"nodeId", nodeId},
+            {"tasksCount", request.Record.TasksSize()},
+            {"requestSize", size},
+            {"maxRequestSize", limit});
+        return std::make_unique<TEvKqp::TEvAbortExecution>(NYql::NDqProto::StatusIds::LIMIT_EXCEEDED,
+            TStringBuilder() << "TEvStartKqpTasksRequest size limit exceeded (" << size << " > " << limit << ")");
     }
     return nullptr;
 }
@@ -176,13 +201,14 @@ void TKqpPlanner::LogMemoryStatistics(const TLogFunc& logFunc) {
     logFunc(TStringBuilder() << "Total tasks: " << ResourceEstimations.size() << ", total memory: " << totalMemory);
 }
 
-bool TKqpPlanner::SendStartKqpTasksRequest(ui32 requestId, const TActorId& target, bool isShutdown) {
+std::pair<bool, std::unique_ptr<TEvKqp::TEvAbortExecution>> TKqpPlanner::SendStartKqpTasksRequest(
+        ui32 requestId, const TActorId& target, bool isShutdown) {
     YQL_ENSURE(requestId < Requests.size());
 
     auto& requestData = Requests[requestId];
 
     if (requestData.RetryNumber == ExecuterRetriesConfig.GetMaxRetryNumber() + 1) {
-        return false;
+        return {false, nullptr};
     }
 
     std::unique_ptr<TEvKqpNode::TEvStartKqpTasksRequest> ev;
@@ -190,6 +216,11 @@ bool TKqpPlanner::SendStartKqpTasksRequest(ui32 requestId, const TActorId& targe
         ev.reset(requestData.SerializedRequest.release());
     } else {
         ev = SerializeRequest(requestData);
+        if (auto error = CheckRequestSize(TxId, UserRequestContext, target.NodeId(), *ev)) {
+            // Once these tasks leave the pending set, the executer must abort before processing another FINISHED.
+            RequestNotStarted(requestId);
+            return {false, std::move(error)};
+        }
     }
 
     if (isShutdown) {
@@ -202,7 +233,7 @@ bool TKqpPlanner::SendStartKqpTasksRequest(ui32 requestId, const TActorId& targe
         requestData.NodeId = target.NodeId();
         TlsActivationContext->Send(std::make_unique<NActors::IEventHandle>(target, ExecuterId, ev.release(),
             CalcSendMessageFlagsForNode(target.NodeId()), requestId, nullptr, ExecuterSpan.GetTraceId()));
-        return true;
+        return {true, nullptr};
     }
 
     // Keep sorted reads on the executor. An older worker can ignore their ordering requirement.
@@ -236,13 +267,13 @@ bool TKqpPlanner::SendStartKqpTasksRequest(ui32 requestId, const TActorId& targe
             TlsActivationContext->Send(std::make_unique<NActors::IEventHandle>(anotherTarget, ExecuterId, ev.release(),
                 CalcSendMessageFlagsForNode(*targetNode), requestId,  nullptr, ExecuterSpan.GetTraceId()));
             requestData.RetryNumber++;
-            return true;
+            return {true, nullptr};
         }
         YDB_LOG_ERROR("Retry failed because all nodes are busy",
             {"txId", TxId},
             {"ctx", *UserRequestContext},
             {"requestId", requestId});
-        return false;
+        return {false, nullptr};
     }
 
     if (requestData.RetryNumber >= 1) {
@@ -257,7 +288,7 @@ bool TKqpPlanner::SendStartKqpTasksRequest(ui32 requestId, const TActorId& targe
 
     TlsActivationContext->Send(std::make_unique<NActors::IEventHandle>(target, ExecuterId, ev.release(),
         requestData.Flag, requestId,  nullptr, ExecuterSpan.GetTraceId()));
-    return true;
+    return {true, nullptr};
 }
 
 std::unique_ptr<TEvKqpNode::TEvStartKqpTasksRequest> TKqpPlanner::SerializeRequest(const TRequestData& requestData) {
@@ -353,7 +384,8 @@ void TKqpPlanner::Submit() {
     for (size_t reqId = 0; reqId < Requests.size(); ++reqId) {
         ui64 nodeId = Requests[reqId].NodeId;
         auto target = MakeKqpNodeServiceID(nodeId);
-        SendStartKqpTasksRequest(reqId, target);
+        auto [_, error] = SendStartKqpTasksRequest(reqId, target);
+        YQL_ENSURE(!error); // PlanExecution has already checked the initial request.
     }
 
     if (ExecuterSpan) {
@@ -771,8 +803,10 @@ std::unique_ptr<IEventHandle> TKqpPlanner::PlanExecution() {
             SortUnique(tasks);
             auto& request = Requests.emplace_back(std::move(tasks), CalcSendMessageFlagsForNode(nodeId), nodeId);
             request.SerializedRequest = SerializeRequest(request);
-            auto ev = CheckTaskSize(TxId, UserRequestContext, request.SerializedRequest->Record.GetTasks());
+            auto ev = CheckRequestSize(TxId, UserRequestContext, nodeId, *request.SerializedRequest);
             if (ev != nullptr) {
+                // Submit is skipped for all nodes. Started local actors are tracked in PendingComputeActors.
+                PendingComputeTasks.clear();
                 return std::make_unique<IEventHandle>(ExecuterId, ExecuterId, ev.release());
             }
         }

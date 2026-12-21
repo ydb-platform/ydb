@@ -7195,6 +7195,58 @@ Y_UNIT_TEST_SUITE(Cdc) {
         MustNotLoseSchemaSnapshot(true);
     }
 
+    void RunInternalAlterTable(TServer::TPtr server,
+            const std::function<void(NKikimrSchemeOp::TTableDescription&)>& fillAlter)
+    {
+        auto& runtime = *server->GetRuntime();
+        auto request = MakeHolder<TEvTxUserProxy::TEvProposeTransaction>();
+        auto& tx = *request->Record.MutableTransaction()->MutableModifyScheme();
+        tx.SetOperationType(NKikimrSchemeOp::ESchemeOpAlterTable);
+        tx.SetWorkingDir("/Root");
+        tx.SetInternal(true);
+        auto& desc = *tx.MutableAlterTable();
+        desc.SetName("Table");
+        fillAlter(desc);
+        const auto sender = runtime.AllocateEdgeActor();
+        runtime.Send(new IEventHandle(MakeTxProxyID(), sender, request.Release()));
+        const auto proposed = runtime.GrabEdgeEventRethrow<TEvTxUserProxy::TEvProposeTransactionStatus>(sender);
+        UNIT_ASSERT_VALUES_EQUAL(proposed->Get()->Record.GetStatus(),
+            TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecInProgress);
+        WaitTxNotification(server, sender, proposed->Get()->Record.GetTxId());
+    }
+
+    Y_UNIT_TEST(ShouldNotSendReplicatedChangesToChangefeedWhenTableHasAsyncIndex) {
+        // given
+        TPortManager portManager;
+        TServerSettings settings(portManager.GetPort(2134), {}, DefaultPQConfig());
+        settings.SetUseRealThreads(false).SetDomainName("Root");
+        TServer::TPtr server = new TServer(settings);
+        auto& runtime = *server->GetRuntime();
+        const auto edgeActor = runtime.AllocateEdgeActor();
+        SetupLogging(runtime);
+        InitRoot(server, edgeActor);
+        CreateShardedTable(server, edgeActor, "/Root", "Table", SimpleTable()
+            .Indexes({{"by_value", {"value"}, {}, NKikimrSchemeOp::EIndexTypeGlobalAsync}}));
+        WaitTxNotification(server, edgeActor, AsyncAlterAddStream(server, "/Root", "Table",
+            Updates(NKikimrSchemeOp::ECdcStreamFormatJson)));
+        RunInternalAlterTable(server, [](NKikimrSchemeOp::TTableDescription& desc) {
+            auto& config = *desc.MutableReplicationConfig();
+            config.SetMode(NKikimrSchemeOp::TTableReplicationConfig::REPLICATION_MODE_READ_ONLY);
+            config.SetConsistencyLevel(NKikimrSchemeOp::TTableReplicationConfig::CONSISTENCY_LEVEL_ROW);
+        });
+        const auto shard = GetTableShards(server, edgeActor, "/Root/Table").at(0);
+        TBlockEvents<NChangeExchange::TEvChangeExchange::TEvEnqueueRecords> enqueues(runtime);
+
+        // when
+        ApplyChanges(server, shard, ResolveTableId(server, edgeActor, "/Root/Table"), "source", {
+            TChange{.Offset = 0, .WriteTxId = 0, .Key = 1, .Value = 10},
+        });
+
+        // then
+        UNIT_ASSERT_VALUES_EQUAL(enqueues.size(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(enqueues.front()->Get()->Records.size(), 1u);
+    }
+
     template <typename TPrepareFunc, typename TTestFunc>
     void ShouldBreakLocksOnConcurrentSchemeTx(TPrepareFunc prepare, TTestFunc test, Ydb::StatusIds::StatusCode finalCode = Ydb::StatusIds::ABORTED) {
         TPortManager portManager;
@@ -7893,6 +7945,30 @@ Y_UNIT_TEST_SUITE(Cdc) {
         TTableId TableId;
         ui64 Shard;
     };
+
+    Y_UNIT_TEST(BuildSequenceAndPgLiteral) {
+        TColumnBuildCdcFixture fixture;
+        auto& flags = fixture.Runtime.GetAppData().FeatureFlags;
+        flags.SetEnableTablePgTypes(true);
+        flags.SetDisablePgCompatibility(false);
+        fixture.Write("UPSERT INTO `/Root/Table` (key, value) VALUES (1, 10);");
+
+        const TString text(80, 'x');
+        Ydb::TypedValue literal;
+        literal.mutable_type()->mutable_pg_type()->set_type_name("pgtext");
+        literal.mutable_value()->set_bytes_value(text);
+
+        NKikimrIndexBuilder::TColumnBuildSettings columns;
+        AddColumnToBuild(columns, "label", literal);
+        auto* sequence = columns.add_column();
+        sequence->SetColumnName("id");
+        sequence->set_default_from_sequence("seq");
+        sequence->mutable_default_from_literal()->mutable_type()->set_type_id(Ydb::Type::UINT64);
+
+        const auto buildId = fixture.BuildColumns(columns);
+        WaitTxNotification(fixture.Server, fixture.Sender, buildId);
+        fixture.CheckRows(TStringBuilder() << "key = 1, value = 10, label = " << text.Quote() << ", id = 1\n");
+    }
 
     struct TColumnBuildStreamExpectation {
         TCdcStream Stream;

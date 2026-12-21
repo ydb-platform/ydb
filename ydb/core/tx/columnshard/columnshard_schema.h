@@ -93,6 +93,10 @@ struct Schema: NIceDb::Schema {
         LastCleanupSnapshotStep = 23,
         LastCleanupSnapshotTxId = 24,
         SubDomainSmallBlobsQuotaExceeded = 25,
+        LastCommittedNoTxStep = 26,
+        LastCommittedNoTxId = 27,
+        LastInternalCommitStep = 28,
+        LastInternalCommitTxId = 29,
     };
 
     enum class EInsertTableIds: ui8 {
@@ -901,6 +905,16 @@ struct Schema: NIceDb::Schema {
 
     static void SaveSpecialValue(NIceDb::TNiceDb& db, EValueIds key, ui64 value) {
         db.Table<Value>().Key((ui32)key).Update(NIceDb::TUpdate<Value::Digit>(value));
+    }
+
+    static void SaveMaxCommittedNoTxSnapshot(NIceDb::TNiceDb& db, const NOlap::TSnapshot& snapshot) {
+        SaveSpecialValue(db, EValueIds::LastCommittedNoTxStep, snapshot.GetPlanStep());
+        SaveSpecialValue(db, EValueIds::LastCommittedNoTxId, snapshot.GetTxId());
+    }
+
+    static void SaveMaxInternalCommitSnapshot(NIceDb::TNiceDb& db, const NOlap::TSnapshot& snapshot) {
+        SaveSpecialValue(db, EValueIds::LastInternalCommitStep, snapshot.GetPlanStep());
+        SaveSpecialValue(db, EValueIds::LastInternalCommitTxId, snapshot.GetTxId());
     }
 
     template <class TMessage>

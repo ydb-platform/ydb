@@ -7,7 +7,10 @@
 #include <ydb/library/yql/providers/dq/common/yql_dq_settings.h>
 
 #include <util/generic/size_literals.h>
+#include <util/generic/yexception.h>
 #include <util/string/split.h>
+
+#include <cmath>
 
 namespace NYql {
 
@@ -120,6 +123,7 @@ TKikimrConfiguration::TKikimrConfiguration() {
     REGISTER_SETTING(*this, EnableBlockHashJoinMark);
     REGISTER_SETTING(*this, UseScalarHashJoin);
     REGISTER_SETTING(*this, UseScalarHashJoinForMap);
+    REGISTER_SETTING(*this, EnableHashJoinAny);
     REGISTER_SETTING(*this, EnableLookupJoinPointPrefixes);
     REGISTER_SETTING(*this, EnableOrderPreservingLookupJoin);
     REGISTER_SETTING(*this, OptEnableParallelUnionAllConnectionsForExtend);
@@ -166,6 +170,13 @@ TKikimrConfiguration::TKikimrConfiguration() {
 
     REGISTER_SETTING(*this, KMeansTreeSearchTopSize);
     REGISTER_SETTING(*this, HNSWEfSearch).Lower(1U).Upper(NKikimr::NKMeans::MaxHnswEfSearch);
+    REGISTER_SETTING(*this, HNSWAdaptiveProbeRatio).Validator([](const TKikimrSettings&, const TString&, double value) {
+        if (!std::isfinite(value) || (value != 0 && (value < 1 || value > 1000000))) {
+            throw yexception() << "HNSWAdaptiveProbeRatio must be 0 or in 1..1000000";
+        }
+    });
+    REGISTER_SETTING(*this, HNSWAdaptiveOneProbeEfSearch).Upper(NKikimr::NKMeans::MaxHnswEfSearch);
+    REGISTER_SETTING(*this, HNSWFuseTopSort);
     REGISTER_SETTING(*this, HybridSearchFactor);
     REGISTER_SETTING(*this, HybridSearchK);
     REGISTER_SETTING(*this, DisableCheckpoints);
@@ -439,6 +450,10 @@ bool TKikimrConfiguration::GetUseScalarHashJoin() const {
 
 bool TKikimrConfiguration::GetUseScalarHashJoinForMap() const {
     return UseScalarHashJoinForMap.Get().GetOrElse(TTableServiceConfig::GetUseScalarHashJoinForMap());
+}
+
+bool TKikimrConfiguration::GetEnableHashJoinAny() const {
+    return EnableHashJoinAny.Get().GetOrElse(TTableServiceConfig::GetEnableHashJoinAny());
 }
 
 bool TKikimrConfiguration::GetEnableNewRBOPhysicalStagePeephole() const {

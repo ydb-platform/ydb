@@ -113,6 +113,18 @@ Ydb::Type& TType::GetProto()
 
 ////////////////////////////////////////////////////////////////////////////////
 
+static const Ydb::Type* FindVariantAlternative(const Ydb::VariantType& variant, size_t index) {
+    if (variant.has_tuple_items()) {
+        const auto& tuple = variant.tuple_items();
+        return index < static_cast<size_t>(tuple.elements_size()) ? &tuple.elements(index) : nullptr;
+    }
+    if (variant.has_struct_items()) {
+        const auto& structure = variant.struct_items();
+        return index < static_cast<size_t>(structure.members_size()) ? &structure.members(index).type() : nullptr;
+    }
+    return nullptr;
+}
+
 class TTypeParser::TImpl {
 public:
     TImpl(const TType& type)
@@ -128,6 +140,10 @@ public:
 
     ETypeKind GetKind(ui32 offset = 0) const {
         return NYdb::GetKind(GetProto(offset));
+    }
+
+    const Ydb::Type& GetProto(ui32 offset = 0) const {
+        return *static_cast<const Ydb::Type*>(Path_[Path_.size() - (offset + 1)].Ptr);
     }
 
     EPrimitiveType GetPrimitive() const {
@@ -158,30 +174,13 @@ public:
         ForwardStep();
     }
 
-    void OpenVariant(int index) {
+    void OpenVariant(size_t index) {
         CheckKind(ETypeKind::Variant, "Open");
         const Ydb::VariantType& variantType = GetProto().variant_type();
-        const google::protobuf::Message* nextPtr = nullptr;
-        switch (variantType.type_case()) {
-            case Ydb::VariantType::kTupleItems: {
-                auto& tupleType = variantType.tuple_items();
-                if (index >= tupleType.elements_size()) {
-                    return FatalError("variant index is out of range");
-                }
-                nextPtr = &tupleType.elements(index);
-                break;
-            }
-            case Ydb::VariantType::kStructItems: {
-                auto& structType = variantType.struct_items();
-                if (index >= structType.members_size()) {
-                    return FatalError("variant index is out of range");
-                }
-                nextPtr = &structType.members(index).type();
-                break;
-            }
-            default: {
-                return FatalError("unknown variant type case");
-            }
+        const auto* nextPtr = FindVariantAlternative(variantType, index);
+        if (!nextPtr) {
+            return FatalError(variantType.type_case() == Ydb::VariantType::TYPE_NOT_SET
+                ? "unknown variant type case" : "variant index is out of range");
         }
         Path_.emplace_back(TProtoPosition{nextPtr, -1});
     }
@@ -331,10 +330,6 @@ private:
         }
 
         NYdb::CheckKind(GetKind(1), kind, method);
-    }
-
-    const Ydb::Type& GetProto(ui32 offset = 0) const {
-        return *static_cast<const Ydb::Type*>(Path_[Path_.size() - (offset + 1)].Ptr);
     }
 
     void BackwardStep() {
@@ -1313,7 +1308,7 @@ public:
     void OpenOptional() {
         TypeParser_.OpenOptional();
 
-        if (GetProto().value_case() == Ydb::Value::kNestedValue) {
+        if (GetProto().value_case() == Ydb::Value::kNestedValue && !IsVariantPayload()) {
             AddPath(EParseKind::Value, &GetProto().nested_value());
         } else if (GetProto().value_case() == Ydb::Value::kNullFlagValue) {
             AddPath(EParseKind::Null, &GetProto());
@@ -1460,6 +1455,49 @@ public:
     }
 
 private:
+    static const Ydb::Type* SkipPresentOptionals(const Ydb::Type* type, const Ydb::Value*& value) {
+        while (type->has_optional_type() || type->has_tagged_type()) {
+            if (type->has_tagged_type()) {
+                type = &type->tagged_type().type();
+                continue;
+            }
+            if (value->value_case() == Ydb::Value::kNullFlagValue) {
+                break;
+            }
+            type = &type->optional_type().item();
+            if (value->variant_index() == 0 && value->has_nested_value()) {
+                value = &value->nested_value();
+            }
+        }
+        return type;
+    }
+
+    // A compact variant owns both variant_index and nested_value. MiniKQL can
+    // also wrap it in an explicit optional when the selected payload is null.
+    bool IsVariantPayload() const {
+        const auto* value = &GetProto();
+        const auto* type = SkipPresentOptionals(&TypeParser_.Impl_->GetProto(), value);
+        if (!type->has_variant_type() || value->value_case() == Ydb::Value::kNullFlagValue) {
+            return false;
+        }
+        if (value->variant_index() != 0 || !value->nested_value().has_nested_value()) {
+            return true;
+        }
+
+        // Index zero is indistinguishable from an absent index in proto3.
+        // Prefer the compact form only if its alternatives can account for
+        // each nested index and, for a null payload, the terminal NULL.
+        while (value->has_nested_value()) {
+            type = FindVariantAlternative(type->variant_type(), value->variant_index());
+            if (!type) {
+                return false;
+            }
+            value = &value->nested_value();
+            type = SkipPresentOptionals(type, value);
+        }
+        return !value->has_null_flag_value() || type->has_optional_type() || type->has_null_type() || type->has_pg_type();
+    }
+
     const TProtoPosition& GetPathBack() const {
         if (Path_.empty()) {
             FatalError(TStringBuilder() << "Bad parser state, no open value.");

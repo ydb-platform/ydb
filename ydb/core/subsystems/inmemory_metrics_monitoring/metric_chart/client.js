@@ -23,11 +23,13 @@ export function parseQuery(source) {
   return {metric:metric[0],filters};
  }
 export function formatQuery(query){return query.metric+'{'+query.filters.map(f=>JSON.stringify(f.label)+f.op+JSON.stringify(f.value)).join(', ')+'}';}
+ // Matching is per Unicode code point: '?' matches one code point, '*' any run of code points.
  function globMatch(value,pattern){
-  return pattern.split('|').some(part=>{let i=0,j=0,star=-1,retry=0;
+  const chars=Array.from(value);
+  return pattern.split('|').some(part=>{const mask=Array.from(part);let i=0,j=0,star=-1,retry=0;
    // A pattern star is a wildcard even when the current value character is '*'.
-   while(i<value.length){if(part[j]==='*'){star=j++;retry=i;}else if(j<part.length&&(part[j]==='?'||part[j]===value[i])){i++;j++;}else if(star>=0){j=star+1;i=++retry;}else return false;}
-   while(part[j]==='*')j++;return j===part.length;
+   while(i<chars.length){if(mask[j]==='*'){star=j++;retry=i;}else if(j<mask.length&&(mask[j]==='?'||mask[j]===chars[i])){i++;j++;}else if(star>=0){j=star+1;i=++retry;}else return false;}
+   while(mask[j]==='*')j++;return j===mask.length;
   });
  }
 export function queryMatches(labels,filters){
@@ -63,7 +65,7 @@ export function createInMemoryMetricsClient({endpoint}){
    for(const {line,field,index} of matching){
     if(!details.has(line.id))details.set(line.id,await request({line:line.id,seconds,signal}));
     const detail=details.get(line.id),row=detail.lines[0],k=query.id+'|'+query.metric+'|'+key(line)+'|'+index,labelValues=[...common,...line.labels,...field.labels],labels=labelText(labelValues);
-    result.push({key:k,queryId:query.id,color:queries.length===1?color(k,{...line,labels:labelValues}):palette[result.length%palette.length],name:line.name,metric:query.metric,queryLabel:String.fromCharCode(65+queryIndex),labelValues,labels,display:String.fromCharCode(65+queryIndex)+' \u00b7 '+query.metric+(labels?' \u00b7 '+labels:''),step:line.frontend==='on_change',readable:line.readable,closed:line.closed,truncated:row&&row.truncated,end:detail.timestamp_ms,points:(row?row.points:[]).map(p=>({time:p.timestamp_ms,raw:p.values[index],value:numeric(p.values[index])}))});
+    result.push({key:k,queryId:query.id,color:queries.length===1?color(k,{...line,labels:labelValues}):palette[result.length%palette.length],name:line.name,metric:query.metric,queryLabel:String.fromCharCode(65+queryIndex),labelValues,labels,display:String.fromCharCode(65+queryIndex)+' \u00b7 '+query.metric+(labels?' \u00b7 '+labels:''),step:line.frontend==='on_change',readable:line.readable,closed:row?.closed??line.closed,truncated:row&&row.truncated,end:detail.timestamp_ms,points:(row?row.points:[]).map(p=>({time:p.timestamp_ms,raw:p.values[index],value:numeric(p.values[index])}))});
    }
   }
   return {catalog,series:result,limited};

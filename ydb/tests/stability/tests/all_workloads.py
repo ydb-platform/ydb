@@ -56,9 +56,10 @@ def _init_stress_utils():
             'local_path': 'ydb/tests/stress/kafka/kafka_streams_test'
         },
         'NodeBroker': {
-            'args': ["--endpoint", "grpc://{node_host}:2135",
-                     "--mon-endpoint", "http://{node_host}:8765",
-                     ],
+            'args': [
+                "--endpoint", "grpc://{node_host}:2135",
+                "--mon-endpoint", "http://{node_host}:8765",
+            ] + (['{bridge_pile_arg}'] if is_bridge else []),
             'local_path': 'ydb/tests/stress/node_broker/node_broker'
         },
         'Olap': {

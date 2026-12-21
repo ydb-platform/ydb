@@ -535,9 +535,13 @@ void TDirectReadSession::OnReadDone(NYdbGrpc::TGrpcStatus&& grpcStatus, size_t c
                     LOG_LAZY(Log, TLOG_DEBUG, GetLogPrefix() << "subsession got message = DirectReadResponse EMPTY");
                 } else {
                     const auto& firstBatch = data.batches(0);
-                    const auto firstOffset = firstBatch.message_data(0).offset();
+                    const auto firstOffset = firstBatch.encoded_batch_size() > 0
+                        ? firstBatch.encoded_batch(0).offsets().start()
+                        : firstBatch.message_data(0).offset();
                     const auto& lastBatch = data.batches(data.batches_size() - 1);
-                    const auto lastOffset = lastBatch.message_data(lastBatch.message_data_size() - 1).offset();
+                    const auto lastOffset = lastBatch.encoded_batch_size() > 0
+                        ? lastBatch.encoded_batch(lastBatch.encoded_batch_size() - 1).offsets().end() - 1
+                        : lastBatch.message_data(lastBatch.message_data_size() - 1).offset();
                     auto partitionId = partitionSessionIt == PartitionSessions.end() ? -1 : partitionSessionIt->second.PartitionId;
                     LOG_LAZY(Log, TLOG_DEBUG, GetLogPrefix() << "subsession got message = DirectReadResponse"
                         << " partitionSessionId = " << partitionSessionId

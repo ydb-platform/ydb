@@ -172,6 +172,7 @@ Y_UNIT_TEST_SUITE(TLocalTopicReadSession) {
         const auto altered = TopicClient->AlterTopic(topicPath, TAlterTopicSettings()
             .SetSupportedCodecs({ECodec::KAFKA_BATCH})).GetValue(TEST_TIMEOUT);
         UNIT_ASSERT_VALUES_EQUAL_C(altered.GetStatus(), EStatus::SUCCESS, altered.GetIssues().ToString());
+<<<<<<< HEAD
         NKafka::TKafkaRecordBatch batch;
         batch.Magic = 2;
         batch.ProducerId = 42;
@@ -193,6 +194,10 @@ Y_UNIT_TEST_SUITE(TLocalTopicReadSession) {
         message.SeqNo(1);
         AssertAck(writer.Write(std::move(message), true), 1, 0);
         UNIT_ASSERT(writeSession->Close(TEST_TIMEOUT));
+=======
+        WriteTopicMessages({ "committed", "remaining" },
+            WriteSettings(topicPath).Codec(ECodec::KAFKA_BATCH).BatchFlushMessageCount(2).BatchFlushInterval(TDuration::Hours(1)));
+>>>>>>> f4afded291a (LOGBROKER-10406 Add new batching api (#61504))
         AssertTopicEndOffset(2, topicPath);
         const auto committed = TopicClient->CommitOffset(topicPath, 0, CONSUMER, 1).GetValue(TEST_TIMEOUT);
         UNIT_ASSERT_VALUES_EQUAL_C(committed.GetStatus(), EStatus::SUCCESS, committed.GetIssues().ToString());

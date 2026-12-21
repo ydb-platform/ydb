@@ -337,9 +337,10 @@ Y_UNIT_TEST_SUITE(TPersQueueMirrorer) {
 
         constexpr size_t dataSize = 16;
         constexpr ui64 maxBatchMessageCount = 5;
+        constexpr ui64 sequenceModulus = static_cast<ui64>(Max<i32>()) + 1;
         const TVector<std::tuple<ui64, ui32, char>> writes = {
-            {1, 5, 'a'},
-            {6, 3, 'b'},
+            {sequenceModulus - 2, 5, 'a'},
+            {sequenceModulus + 3, 3, 'b'},
         };
 
         NPQ::NTest::WriteKafkaBatchMessages(
@@ -379,7 +380,7 @@ Y_UNIT_TEST_SUITE(TPersQueueMirrorer) {
 
             UNIT_ASSERT_VALUES_EQUAL(message.GetCodec(), NYdb::NTopic::ECodec::KAFKA_BATCH);
             UNIT_ASSERT_VALUES_EQUAL(message.GetOffset(), expectedOffset);
-            UNIT_ASSERT_VALUES_EQUAL(message.GetSeqNo(), firstSeqNo);
+            UNIT_ASSERT_VALUES_EQUAL(message.GetSeqNo(), firstSeqNo % sequenceModulus);
 
             auto header = NKafka::ReadKafkaBatchHeader(message.GetData());
             UNIT_ASSERT(header);
@@ -387,14 +388,18 @@ Y_UNIT_TEST_SUITE(TPersQueueMirrorer) {
 
             auto [error, maxSeqNo] = NKafka::GetBatchMaxSeqNo(*header, message.GetSeqNo());
             UNIT_ASSERT_VALUES_EQUAL(error, NKafka::EKafkaErrors::NONE_ERROR);
-            UNIT_ASSERT_VALUES_EQUAL(maxSeqNo, firstSeqNo + messageCount - 1);
+            UNIT_ASSERT_VALUES_EQUAL(maxSeqNo, (firstSeqNo + messageCount - 1) % sequenceModulus);
 
             auto batch = NKafka::ReadKafkaRecordBatch(message.GetData());
             UNIT_ASSERT_VALUES_EQUAL(batch.Records.size(), messageCount);
             NKafka::NTest::AssertKafkaBatchPayload(message.GetData(), messageCount, fill, dataSize);
             for (ui32 recordIndex = 0; recordIndex < messageCount; ++recordIndex) {
                 UNIT_ASSERT_VALUES_EQUAL(batch.Records[recordIndex].OffsetDelta, recordIndex);
-                UNIT_ASSERT_VALUES_EQUAL(NKafka::GetRecordSeqNo(batch, recordIndex, batch.Records[recordIndex]), firstSeqNo + recordIndex);
+                UNIT_ASSERT_VALUES_EQUAL(NKafka::GetRecordSeqNo(batch, recordIndex, batch.Records[recordIndex]),
+                    (firstSeqNo + recordIndex) % sequenceModulus);
+                const auto ydbSeqNo = NKafka::GetYdbRecordSeqNo(batch.Records[recordIndex]);
+                UNIT_ASSERT(ydbSeqNo);
+                UNIT_ASSERT_VALUES_EQUAL(*ydbSeqNo, firstSeqNo + recordIndex);
             }
 
             expectedOffset += messageCount;

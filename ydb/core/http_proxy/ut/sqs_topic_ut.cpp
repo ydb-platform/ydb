@@ -1938,7 +1938,7 @@ Y_UNIT_TEST_SUITE(TestSqsTopicHttpProxy) {
                     UNIT_ASSERT_C(receivedCount < expectedFills.size(), LabeledOutput(receivedCount));
                     UNIT_ASSERT_VALUES_EQUAL(
                         message["Attributes"]["BodyEncoding"].GetString(),
-                        ToString(static_cast<int>(Ydb::Topic::CODEC_KAFKA_BATCH)));
+                        ToString(static_cast<int>(Ydb::Topic::CODEC_BATCH_KAFKA)));
                     NKafka::NTest::AssertKafkaBatchPayload(
                         Base64Decode(message["Body"].GetString()),
                         3,

@@ -19,7 +19,7 @@ bool HasMessages(const PersQueue::V1::MigrationStreamingReadServerMessage::DataB
 bool HasMessages(const Topic::StreamReadMessage::ReadResponse& data) {
     for (const auto& partData : data.partition_data()) {
         for (const auto& batch : partData.batches()) {
-            if (batch.message_data_size() > 0) {
+            if (batch.message_data_size() > 0 || batch.encoded_batch_size() > 0) {
                 return true;
             }
         }

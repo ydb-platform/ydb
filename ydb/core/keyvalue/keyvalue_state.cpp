@@ -3434,6 +3434,7 @@ bool TKeyValueState::PrepareReadRequest(const TActorContext &ctx, TEvKeyValue::T
     intermediate->ReadCommand = TIntermediate::TRead();
     auto &response = std::get<TIntermediate::TRead>(*intermediate->ReadCommand);
     response.Key = request.key();
+    response.Offset = request.offset();
 
     if (!TryAcquireRequestSlot(*intermediate, ctx)) {
         ReplyError<TEvKeyValue::TEvReadResponse>(ctx,

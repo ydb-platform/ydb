@@ -237,12 +237,16 @@ class TBlobStorageGroupProxy : public TActorBootstrapped<TBlobStorageGroupProxy>
     // node warden answers the request.
     template<typename TPtr>
     bool ResendToGroupService(TPtr& ev) {
-        if (!InlinePileBridgeProxyId || ev->Get()->ForceGroupGeneration) {
+        // Public requests can have reached us before node warden installed the agent. Its private requests
+        // are addressed directly to the proxy, including unpinned reads during forward decommission.
+        // PUT restarts arrive as a bunch with no recipient on the individual requests.
+        const bool publicRequest = IsBlobDepotProxy && (!ev->Recipient || ev->Recipient.IsService());
+        if ((!InlinePileBridgeProxyId && !publicRequest) || ev->Get()->ForceGroupGeneration) {
             return false;
         }
         const TActorId serviceId = MakeBlobStorageProxyID(GroupId);
         if (TActivationContext::ActorSystem()->LookupLocalService(serviceId) == SelfId()) {
-            Y_DEBUG_ABORT("DS proxy of the inline pile still owns the service id of GroupId# %" PRIu32, GroupId.GetRawId());
+            Y_DEBUG_ABORT("Inner DS proxy still owns the service id of GroupId# %" PRIu32, GroupId.GetRawId());
             return false; // it would come back to us
         }
         const TActorId sender = ev->Sender;
@@ -512,6 +516,13 @@ public:
     void HandleWork(TPtr& ev) {
         if (ResendToGroupService(ev)) {
             return;
+        }
+        if constexpr (requires { ev->Get()->WriteSource; }) {
+            if (const auto& msg = *ev->Get(); msg.WriteSource == TWriteSource::BlobDepotRestore &&
+                    (!msg.ForceGroupGeneration || Info->DecommitStatus != NKikimrBlobStorage::TGroupDecommitStatus::RECOMMISSIONING)) {
+                ErrorDescription = "restore requires a pinned recommissioning group";
+                return HandleError(ev);
+            }
         }
         HandleNormal(ev);
     }

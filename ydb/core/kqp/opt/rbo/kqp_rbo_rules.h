@@ -563,12 +563,13 @@ class TPushOlapAggregateRule : public ISimplifiedRule {
 /**
  * Disable blocks on columns limit.
  */
-class TDisableBlocksOnColumnsLimitRule : public ISimplifiedRule {
-  public:
-      TDisableBlocksOnColumnsLimitRule() : ISimplifiedRule("Disable blocks on columns limit", ERuleProperties::RequireParents | ERuleProperties::RequireOutputIUs) {}
+class TDisableBlocksOnColumnsLimitRule : public IRule {
+public:
+    TDisableBlocksOnColumnsLimitRule()
+        : IRule("Disable blocks on columns limit", ERuleProperties::RequireParents | ERuleProperties::RequireOutputIUs) {}
 
-      virtual bool QuickMatch(const TIntrusivePtr<IOperator>& input) const override;
-      virtual TIntrusivePtr<IOperator> SimpleMatchAndApply(const TIntrusivePtr<IOperator>& input, TRBOContext& ctx, TPlanProps& props) override;
+    bool QuickMatch(const TIntrusivePtr<IOperator>& input) const override;
+    bool MatchAndApply(TIntrusivePtr<IOperator>& input, TRBOContext& ctx, TPlanProps& props) override;
 };
 
 /**

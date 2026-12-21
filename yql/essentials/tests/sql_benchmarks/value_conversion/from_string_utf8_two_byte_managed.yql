@@ -1,0 +1,5 @@
+SELECT
+    CAST(operand AS Utf8) AS result
+FROM
+    Input
+;

@@ -6,6 +6,15 @@
     "FreeArgBuilderBase": "TFreeArgCallableBuilderBase",
     "Nodes": [
         {
+            "Name": "TYtflowConfigure",
+            "Base": "TFreeArgCallable",
+            "Match": {"Type": "Callable", "Name": "YtflowConfigure!"},
+            "Children": [
+                {"Index": 0, "Name": "World", "Type": "TExprBase"},
+                {"Index": 1, "Name": "DataSource", "Type": "TCoDataSource"}
+            ]
+        },
+        {
             "Name": "TYtflowDSource",
             "Base": "TCallable",
             "Definition": "Custom",

@@ -1,5 +1,6 @@
 #include "private_events.h"
 #include "schema_poller.h"
+#include "schema_sync.h"
 #include "topic_mirror.h"
 
 #include <ydb/core/testlib/actors/test_runtime.h>
@@ -830,6 +831,7 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
         UNIT_ASSERT_C(result->Success, result->Error);
         UNIT_ASSERT(result->Walked);
         UNIT_ASSERT_VALUES_EQUAL(result->Objects.size(), 1);
+        UNIT_ASSERT(result->Indeterminate == THashSet<TString>{"/Root/app/t"});
         UNIT_ASSERT(!result->Version);
         UNIT_ASSERT(!result->VersionCoversScope);
 
@@ -922,6 +924,29 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
         UNIT_ASSERT_VALUES_EQUAL(f.Calls("topic:/Root/app/inflight"), 0);
 
         UNIT_ASSERT_VALUES_EQUAL(FindTable(*result, "/Root/app/t").Kind, TReplication::ETargetKind::Table);
+    }
+
+    Y_UNIT_TEST(TopicReplicationConsumerMarker) {
+        TFixture f;
+        f.State->Dirs["/Root/app"] = {Entry("federated", EType::Topic, 10, 20), Entry("plain", EType::Topic, 10, 21)};
+        auto federated = TopicProto(1);
+        federated.add_consumers()->set_name("shared/app");
+        federated.add_consumers()->set_name("shared/c1");
+        (*federated.mutable_attributes())["_ydb_replication_consumer"] = "shared/c1";
+        f.State->Topics["/Root/app/federated"] = federated;
+        auto plain = TopicProto(1);
+        plain.add_consumers()->set_name("shared/c1");
+        f.State->Topics["/Root/app/plain"] = plain;
+
+        auto result = f.Run(f.TopicRequest());
+        UNIT_ASSERT_C(result->Success, result->Error);
+        const auto& marked = FindTable(*result, "/Root/app/federated");
+        UNIT_ASSERT_VALUES_EQUAL(marked.ReplicationConsumer, "shared/c1");
+        UNIT_ASSERT(IsTopicConsumerListed(marked.Streams, marked.ReplicationConsumer, "c1"));
+        const auto& unmarked = FindTable(*result, "/Root/app/plain");
+        UNIT_ASSERT_VALUES_EQUAL(unmarked.ReplicationConsumer, "");
+        UNIT_ASSERT_VALUES_EQUAL(unmarked.Streams.size(), 1);
+        UNIT_ASSERT(!IsTopicConsumerListed(unmarked.Streams, unmarked.ReplicationConsumer, "c1"));
     }
 
     Y_UNIT_TEST(TopicsNotReplicatedWithoutFollowTopics) {

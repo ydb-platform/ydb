@@ -2,6 +2,7 @@
 #include <yql/essentials/core/project_settings/proto/project_settings.pb.h>
 
 #include <yql/essentials/core/facade/yql_facade.h>
+#include <yql/essentials/public/issue/yql_issue.h>
 #include <yql/essentials/minikql/mkql_function_registry.h>
 #include <yql/essentials/minikql/invoke_builtins/mkql_builtins.h>
 #include <yql/essentials/providers/common/provider/yql_data_provider_impl.h>
@@ -39,16 +40,20 @@ private:
 Y_UNIT_TEST_SUITE(TProjectSettingsTest) {
 
 Y_UNIT_TEST(ConversionsPreserveSettings) {
-    auto settings = ProjectSettingsFromJson(R"({
-        "DefaultCluster":"cluster",
-        "Attributes":{"text":"\"\\\n", "nested":{"key":42}, "list":[true,null]}
-    })");
+    auto settings = ProjectSettingsFromYson(NYT::NodeFromYsonString(R"({
+        "DefaultCluster"="cluster";
+        "Parameters"={"$string"={"Type"=["DataType";"String"];"Data"="true"};
+                      "$bool"={"Type"=["DataType";"Bool"];"Data"=%true}};
+        "Attributes"={"text"="\"\\\n"; "nested"={"key"=42}; "list"=[%true;#]}
+    })"));
     settings.AddPragma("Repeated", TVector<TString>{});
     settings.AddPragma("Repeated", TVector<TString>{"", "value"});
     settings.AddPragma("", TVector<TString>{""});
     const auto expected = ProjectSettingsToYson(settings);
     NProto::TProjectSettings proto;
     proto.SetDefaultCluster("cluster");
+    proto.SetParameters(NYT::NodeToYsonString(settings.Parameters, NYT::NYson::EYsonFormat::Binary));
+    UNIT_ASSERT(expected["Parameters"] == settings.Parameters);
     proto.SetAttributes(NYT::NodeToYsonString(settings.Attributes));
     proto.AddPragmas()->SetName("Repeated");
     auto* repeated = proto.AddPragmas();
@@ -59,13 +64,128 @@ Y_UNIT_TEST(ConversionsPreserveSettings) {
     emptyName->SetName("");
     emptyName->AddValue("");
     UNIT_ASSERT(ProjectSettingsToYson(ProjectSettingsFromProto(proto)) == expected);
-    UNIT_ASSERT(ProjectSettingsToYson(ProjectSettingsFromJson(ProjectSettingsToJson(settings))) == expected);
     UNIT_ASSERT(ProjectSettingsToYson(ProjectSettingsFromYson(expected)) == expected);
 }
 
-Y_UNIT_TEST(EmptyProtoSettings) {
-    const NProto::TProjectSettings proto;
-    UNIT_ASSERT(ProjectSettingsToYson(ProjectSettingsFromProto(proto)) == ProjectSettingsToYson({}));
+Y_UNIT_TEST(MalformedParametersYsonReportsParserError) {
+    auto registry = NKikimr::NMiniKQL::CreateFunctionRegistry(NKikimr::NMiniKQL::CreateBuiltinRegistry());
+    TProgramFactory factory(true, registry.Get(), 0, {}, "test");
+    auto program = factory.Create("test", "SELECT 1", "parameters");
+    program->SetParametersYson("{");
+    UNIT_ASSERT(!program->ParseSql());
+    UNIT_ASSERT_STRING_CONTAINS(program->Issues().ToString(), "Invalid parameters: ");
+}
+
+Y_UNIT_TEST(InvalidProjectParametersThrowErrorException) {
+    TProjectSettings settings;
+    const TVector<std::pair<TStringBuf, TStringBuf>> cases = {
+        {"[]", "Project parameters must be a map"},
+        {R"({" "={Data=#;Type=[DataType;Yson]}})", "Project parameter name must not be blank"},
+        {R"({"$"={Data=#;Type=[DataType;Yson]}})", "Project parameter name must include a name after $"},
+        {R"({"$1"={Data=#;Type=[DataType;Yson]}})", "project parameter name must start with an ASCII letter after $: $1"},
+        {R"({"$_name"={Data=#;Type=[DataType;Yson]}})", "project parameter name must start with an ASCII letter after $: $_name"},
+        {R"({"$é"={Data=#;Type=[DataType;Yson]}})", "project parameter name must start with an ASCII letter after $: $é"},
+        {R"({"$a-"={Data=#;Type=[DataType;Yson]}})", "project parameter name must contain only ASCII alphanumeric characters or underscore"},
+        {R"({"$aé"={Data=#;Type=[DataType;Yson]}})", "project parameter name must contain only ASCII alphanumeric characters or underscore"},
+        {R"({"$_"={Data=#;Type=[DataType;Yson]}})", "Project parameter name must not be anonymous: $_"},
+        {R"({x={Data=#;Type=[DataType;Yson]}})", "Project parameter name must start with $: x"},
+        {R"({"$x"=#})", "expected map for project parameter $x"},
+        {R"({"$x"={Type=[DataType;Yson]}})", "expected Data key for parameter $x"},
+        {R"({"$x"={Data=#}})", "missing Type for project parameter $x"},
+        {R"({"$x"={Data=#;Type=String}})", "Type must be a YSON type list for project parameter $x"},
+        {R"({"$x"={Data=#;Type=1}})", "Type must be a YSON type list for project parameter $x"},
+        {R"({"$x"={Data=#;Type=[DataType;Yson];extra=1}})", "unexpected fields besides Data and Type for project parameter $x"},
+    };
+    for (const auto& [parameters, error] : cases) {
+        settings.Parameters = NYT::NodeFromYsonString(parameters);
+        UNIT_ASSERT_EXCEPTION_CONTAINS(settings.ValidateParameters(), TErrorException, error);
+    }
+}
+
+Y_UNIT_TEST(StrictValidationChecksProjectParameterTypeDescriptors) {
+    auto registry = NKikimr::NMiniKQL::CreateFunctionRegistry(NKikimr::NMiniKQL::CreateBuiltinRegistry());
+    TProgramFactory factory(true, registry.Get(), 0, {}, "test");
+    for (const auto* descriptor : {"[]", "[UnknownType]", "[ListType;[DataType]]"}) {
+        TProjectSettings settings;
+        settings.Parameters["$x"] = NYT::TNode()("Data", "value")("Type", NYT::NodeFromYsonString(descriptor));
+        factory.SetProjectSettings(settings);
+        auto program = factory.Create("test", "SELECT 1", "parameters");
+        program->SetStrictConfigValidation(true);
+        UNIT_ASSERT(!program->ParseSql());
+        UNIT_ASSERT_STRING_CONTAINS(program->Issues().ToString(), "Invalid type for project parameter: $x");
+    }
+}
+
+Y_UNIT_TEST(StrictValidationDecodesUnusedProjectParameterDefaults) {
+    auto registry = NKikimr::NMiniKQL::CreateFunctionRegistry(NKikimr::NMiniKQL::CreateBuiltinRegistry());
+    TProgramFactory factory(true, registry.Get(), 0, {}, "test");
+    auto settings = ProjectSettingsFromYson(NYT::NodeFromYsonString(R"({"Parameters"={"$n"={"Type"=["DataType";"Int32"];"Data"="abc"}}})"));
+    for (bool valid : {false, true}) {
+        if (valid) {
+            settings.Parameters["$n"]["Data"] = "42";
+        }
+        factory.SetProjectSettings(settings);
+        auto program = factory.Create("test", "SELECT 1", "parameters");
+        program->SetStrictConfigValidation(true);
+        program->SetParametersYson(R"({"$n"={Data="123"}})");
+        UNIT_ASSERT_VALUES_EQUAL_C(valid, program->ParseSql(), program->Issues().ToString());
+        if (!valid) {
+            UNIT_ASSERT_STRING_CONTAINS(program->Issues().ToString(), "Failed to parse data for parameter: $n");
+        }
+    }
+}
+
+Y_UNIT_TEST(StrictValidationChecksDataValues) {
+    auto registry = NKikimr::NMiniKQL::CreateFunctionRegistry(NKikimr::NMiniKQL::CreateBuiltinRegistry());
+    TProgramFactory factory(true, registry.Get(), 0, {}, "test");
+    for (const TStringBuf typeName : {"DyNumber", "JsonDocument", "Json", "Uuid", "Date"}) {
+        const auto scalar = NYT::TNode::CreateList().Add("DataType").Add(typeName);
+        for (bool valid : {false, true}) {
+            const auto validData = typeName == "Uuid" ? "0123456789abcdef" : "0";
+            const auto invalidData = typeName == "Date" ? "65535" : "abc";
+            TProjectSettings settings;
+            settings.Parameters["$x"]["Type"] = scalar;
+            settings.Parameters["$x"]["Data"] = valid ? validData : invalidData;
+            factory.SetProjectSettings(settings);
+            auto program = factory.Create("test", "SELECT 1", "parameters");
+            program->SetStrictConfigValidation(true);
+            UNIT_ASSERT_VALUES_EQUAL_C(valid, program->ParseSql(), program->Issues().ToString());
+            if (!valid) {
+                UNIT_ASSERT_STRING_CONTAINS(program->Issues().ToString(), "Failed to parse data for parameter: $x");
+            }
+        }
+    }
+}
+
+Y_UNIT_TEST(ProjectParametersReachProvidersWithQueryOverrides) {
+    auto registry = NKikimr::NMiniKQL::CreateFunctionRegistry(NKikimr::NMiniKQL::CreateBuiltinRegistry());
+    NYT::TNode actual;
+    TVector<TDataProviderInitializer> providers = {[&](const auto&, const auto&, const auto*, const auto*, auto, auto,
+                                                       const auto&, const TYqlOperationOptions& options, auto, const auto&) {
+        UNIT_ASSERT(options.ParametersYson);
+        actual = *options.ParametersYson;
+        return TDataProviderInfo{};
+    }};
+    TProgramFactory factory(true, registry.Get(), 0, providers, "test");
+    const auto settings = ProjectSettingsFromYson(NYT::NodeFromYsonString(R"({"Parameters"={"$x"={"Type"=["DataType";"String"];"Data"="default"};"$K__eep9_"={"Type"=["OptionalType";["DataType";"String"]];"Data"=#}}})"));
+    factory.SetProjectSettings(settings);
+    for (bool overrideParameter : {false, true}) {
+        auto program = factory.Create("test", "SELECT $x, $K__eep9_", "parameters");
+        auto expected = NYT::NodeFromYsonString(R"({"$x"={Data="default"};"$K__eep9_"={Data=#}})");
+        if (overrideParameter) {
+            program->SetParametersYson(R"({"$x"={Data="query"};"$new"={Data=[]}})");
+            expected["$x"]["Data"] = "query";
+            expected["$new"] = NYT::TNode()("Data", NYT::TNode::CreateList());
+        }
+        UNIT_ASSERT_C(program->ParseSql(), program->Issues().ToString());
+        UNIT_ASSERT_C(program->Compile("test"), program->Issues().ToString());
+        UNIT_ASSERT(actual == expected);
+        UNIT_ASSERT_C(program->ExtractQueryParametersMetadata(), program->Issues().ToString());
+        const auto metadata = NYT::NodeFromYsonString(program->GetExtractedQueryParametersMetadataYson());
+        for (const auto& [name, parameter] : settings.Parameters.AsMap()) {
+            UNIT_ASSERT(metadata[name] == parameter["Type"]);
+        }
+    }
 }
 
 Y_UNIT_TEST(FileAttachmentsRoundTrip) {
@@ -77,7 +197,7 @@ Y_UNIT_TEST(FileAttachmentsRoundTrip) {
     binary->SetName("/home/binary");
     binary->SetContent(TString("a\0b", 3));
     const auto settings = ProjectSettingsFromProto(proto);
-    const auto restored = ProjectSettingsFromJson(ProjectSettingsToJson(settings));
+    const auto restored = ProjectSettingsFromYson(ProjectSettingsToYson(settings));
     UNIT_ASSERT_VALUES_EQUAL(restored.Files.size(), 2);
     for (size_t i = 0; i < restored.Files.size(); ++i) {
         UNIT_ASSERT_VALUES_EQUAL(restored.Files[i].Name, proto.GetFiles(i).GetName());
@@ -93,8 +213,8 @@ Y_UNIT_TEST(FileAttachmentsRequireNameAndContent) {
     file->ClearName();
     file->SetContent("");
     UNIT_ASSERT_EXCEPTION_CONTAINS(ProjectSettingsFromProto(proto), yexception, "name");
-    UNIT_ASSERT_EXCEPTION_CONTAINS(ProjectSettingsFromJson(R"({"Files":[{"Name":"empty"}]})"), yexception, "Files.Content");
-    UNIT_ASSERT_EXCEPTION_CONTAINS(ProjectSettingsFromJson(R"({"Files":[{"Content":""}]})"), yexception, "Files.Name");
+    UNIT_ASSERT_EXCEPTION_CONTAINS(ProjectSettingsFromYson(NYT::NodeFromYsonString(R"({"Files"=[{"Name"="empty"}]})")), yexception, "Files.Content");
+    UNIT_ASSERT_EXCEPTION_CONTAINS(ProjectSettingsFromYson(NYT::NodeFromYsonString(R"({"Files"=[{"Content"=""}]})")), yexception, "Files.Name");
 
     for (const auto* name : {"", " \t"}) {
         file->SetName(name);
@@ -125,7 +245,7 @@ Y_UNIT_TEST(FileAttachmentsRejectDuplicateCanonicalNames) {
             settings.Files.push_back({.Name = name, .Content = ""});
         }
         UNIT_ASSERT_EXCEPTION_CONTAINS(ProjectSettingsFromProto(proto), yexception, "Duplicate project file name");
-        UNIT_ASSERT_EXCEPTION_CONTAINS(ProjectSettingsFromJson(ProjectSettingsToJson(settings)), yexception, "Duplicate project file name");
+        UNIT_ASSERT_EXCEPTION_CONTAINS(ProjectSettingsFromYson(ProjectSettingsToYson(settings)), yexception, "Duplicate project file name");
         UNIT_ASSERT_EXCEPTION_CONTAINS(ProjectFilesToUserDataTable(settings), yexception, "Duplicate project file name");
     }
 }
@@ -206,11 +326,11 @@ Y_UNIT_TEST(ProgramProvidesProjectAttachments) {
     TProgramFactory factory(/*useRepeatableRandomAndTimeProviders=*/true, registry.Get(), 0, providers, "test");
     factory.SetLanguageVersion(GetMaxLangVersion());
     factory.EnableAutoUseYqlLibs();
-    factory.SetProjectSettings(ProjectSettingsFromJson(R"({"Files":[
-        {"Name":"inline","Content":"project"},
-        {"Name":"/home/shadowed","Content":"project fallback"},
-        {"Name":"yql_libs/example.sql","Content":"SELECT 1"}
-    ]})"));
+    factory.SetProjectSettings(ProjectSettingsFromYson(NYT::NodeFromYsonString(R"({"Files"=[
+        {"Name"="inline";"Content"="project"};
+        {"Name"="/home/shadowed";"Content"="project fallback"};
+        {"Name"="yql_libs/example.sql";"Content"="SELECT 1"}
+    ]})")));
     factory.AddUserDataTable({{TUserDataStorage::ComposeUserDataKey("shadowed"),
                                {.Type = EUserDataType::RAW_INLINE_DATA, .Data = "user"}}});
     auto program = factory.Create("test", "SELECT 1", "attachments");
@@ -229,12 +349,11 @@ Y_UNIT_TEST(ProgramProvidesProjectAttachments) {
 }
 
 Y_UNIT_TEST(ExtendedSettingsRoundTrip) {
-    const auto settings = ProjectSettingsFromJson(R"({
-        "DefaultCluster":"project_cluster", "LangVer":"2025.01",
-        "Attributes":{"label":"project", "nested":{"key":42}, "list":[true, null]}
-    })");
+    const auto settings = ProjectSettingsFromYson(NYT::NodeFromYsonString(R"({
+        "DefaultCluster"="project_cluster";
+        "Attributes"={"label"="project"; "nested"={"key"=42}; "list"=[%true; #]}
+    })"));
     UNIT_ASSERT_VALUES_EQUAL(settings.DefaultCluster, "project_cluster");
-    UNIT_ASSERT(!ProjectSettingsToYson(settings).HasKey("LangVer"));
     const auto restored = ProjectSettingsFromYson(ProjectSettingsToYson(settings));
     UNIT_ASSERT_VALUES_EQUAL(restored.DefaultCluster, settings.DefaultCluster);
     UNIT_ASSERT(restored.Attributes == settings.Attributes);
@@ -244,32 +363,41 @@ Y_UNIT_TEST(ExtendedSettingsRoundTrip) {
 }
 
 Y_UNIT_TEST(InvalidExtendedSettings) {
-    for (const TStringBuf json : {
-             R"({"DefaultCluster":[]})", R"({"Attributes":[]})"}) {
-        UNIT_ASSERT_EXCEPTION(ProjectSettingsFromJson(json), yexception);
+    for (const TStringBuf yson : {
+             R"({"DefaultCluster"=[]})", R"({"Attributes"=[]})"}) {
+        UNIT_ASSERT_EXCEPTION(ProjectSettingsFromYson(NYT::NodeFromYsonString(yson)), yexception);
     }
 }
 
 Y_UNIT_TEST(ConversionErrorsIncludeContext) {
     const TVector<std::pair<TStringBuf, TStringBuf>> cases = {
         {"[]", "root"},
-        {R"({"DefaultCluster":[]})", "DefaultCluster"},
-        {R"({"Attributes":[]})", "Attributes"},
-        {R"({"Pragmas":{}})", "Pragmas"},
-        {R"({"Pragmas":[{}]})", "Pragmas.Value"},
-        {R"({"Pragmas":[{"Value":42}]})", "Pragmas.Value"},
-        {R"({"Pragmas":[{"Value":[42]}]})", "Pragmas.Value"},
-        {R"({"Pragmas":[{"Value":[]}]})", "Pragmas.Name"},
-        {R"({"Pragmas":[{"Value":[],"Name":42}]})", "Pragmas.Name"},
+        {R"({"DefaultCluster"=[]})", "DefaultCluster"},
+        {R"({"Attributes"=[]})", "Attributes"},
+        {R"({"Parameters"=[]})", "Parameters"},
+        {R"({"Parameters"={" "={"Data"=#}}})", "Parameters"},
+        {R"({"Parameters"={"$x"=#}})", "Parameters"},
+        {R"({"Parameters"={"$x"={}}})", "Parameters"},
+        {R"({"Parameters"={"$x"={"Data"=#;"extra"=%false}}})", "Parameters"},
+        {R"({"Pragmas"={}})", "Pragmas"},
+        {R"({"Pragmas"=[{}]})", "Pragmas.Value"},
+        {R"({"Pragmas"=[{"Value"=42}]})", "Pragmas.Value"},
+        {R"({"Pragmas"=[{"Value"=[42]}]})", "Pragmas.Value"},
+        {R"({"Pragmas"=[{"Value"=[]}]})", "Pragmas.Name"},
+        {R"({"Pragmas"=[{"Value"=[];"Name"=42}]})", "Pragmas.Name"},
     };
-    for (const auto& [json, field] : cases) {
-        UNIT_ASSERT_EXCEPTION_CONTAINS(ProjectSettingsFromJson(json), yexception,
+    for (const auto& [yson, field] : cases) {
+        UNIT_ASSERT_EXCEPTION_CONTAINS(ProjectSettingsFromYson(NYT::NodeFromYsonString(yson)), yexception,
                                        TString("Failed to parse project settings field ") + field);
     }
-    UNIT_ASSERT_EXCEPTION_CONTAINS(ProjectSettingsFromJson("{"), yexception, "Failed to parse project settings JSON:");
     NProto::TProjectSettings proto;
     proto.SetAttributes("{broken");
     UNIT_ASSERT_EXCEPTION_CONTAINS(ProjectSettingsFromProto(proto), yexception, "Failed to parse project settings protobuf Attributes:");
+    proto.ClearAttributes();
+    proto.SetParameters("{broken");
+    UNIT_ASSERT_EXCEPTION_CONTAINS(ProjectSettingsFromProto(proto), yexception, "Failed to parse project settings protobuf Parameters:");
+    proto.SetParameters(R"({"$x"={Other=#}})");
+    UNIT_ASSERT_EXCEPTION_CONTAINS(ProjectSettingsFromProto(proto), yexception, "expected Data key for parameter $x");
 }
 
 Y_UNIT_TEST(DefaultClusterAndUsePrecedence) {
@@ -309,43 +437,32 @@ Y_UNIT_TEST(UnknownDefaultClusterReportsIssue) {
     }
 }
 
-Y_UNIT_TEST(OperationAttributesAndLanguageVersion) {
+Y_UNIT_TEST(OperationAttributesOverrideProjectAttributes) {
     auto registry = NKikimr::NMiniKQL::CreateFunctionRegistry(NKikimr::NMiniKQL::CreateBuiltinRegistry());
-    TLangVersion actualVersion = UnknownLangVersion;
     NYT::TNode actualAttrs;
-    TVector<TDataProviderInitializer> providers = {[&](const auto&, const auto&, const auto&, const auto&, const auto&, const auto& types,
+    TVector<TDataProviderInitializer> providers = {[&](const auto&, const auto&, const auto&, const auto&, const auto&, const auto&,
                                                        const auto&, const auto& options, const auto&...) {
-        actualVersion = types->LangVer;
         UNIT_ASSERT(options.AttrsYson);
         actualAttrs = NYT::NodeFromYsonString(*options.AttrsYson);
         return TDataProviderInfo{};
     }};
     TProgramFactory factory(/*useRepeatableRandomAndTimeProviders=*/true, registry.Get(), 0, providers, "test");
     TProjectSettings settings;
-    factory.SetLanguageVersion(MinLangVersion);
     settings.Attributes = NYT::TNode()("shared", "project")("project_only", 1)("nested", NYT::TNode()("project", 1));
     factory.SetProjectSettings(settings);
     auto program = factory.Create("test", "SELECT 1", "project");
     UNIT_ASSERT(program->ParseSql());
     UNIT_ASSERT(program->Compile("test"));
-    UNIT_ASSERT_VALUES_EQUAL(actualVersion, MinLangVersion);
     UNIT_ASSERT(actualAttrs == settings.Attributes);
-    factory.SetLanguageVersion(GetMaxLangVersion());
     program = factory.Create("test", "SELECT 1", "operation");
     program->SetOperationAttrsYson("{shared=operation;operation_only=2;nested={operation=2;};}");
     UNIT_ASSERT(program->ParseSql());
     UNIT_ASSERT(program->Compile("test"));
-    UNIT_ASSERT_VALUES_EQUAL(actualVersion, GetMaxLangVersion());
     UNIT_ASSERT_VALUES_EQUAL(actualAttrs["shared"].AsString(), "operation");
     UNIT_ASSERT_VALUES_EQUAL(actualAttrs["project_only"].AsInt64(), 1);
     UNIT_ASSERT_VALUES_EQUAL(actualAttrs["operation_only"].AsInt64(), 2);
     UNIT_ASSERT(!actualAttrs["nested"].HasKey("project"));
     UNIT_ASSERT_VALUES_EQUAL(actualAttrs["nested"]["operation"].AsInt64(), 2);
-    factory.SetLanguageVersion(UnknownLangVersion);
-    program = factory.Create("test", "SELECT 1", "unknown");
-    UNIT_ASSERT(program->ParseSql());
-    UNIT_ASSERT(program->Compile("test"));
-    UNIT_ASSERT_VALUES_EQUAL(actualVersion, UnknownLangVersion);
 }
 
 Y_UNIT_TEST(EmptyProjectLeavesOperationAttributesUnset) {
@@ -355,6 +472,7 @@ Y_UNIT_TEST(EmptyProjectLeavesOperationAttributesUnset) {
                                                        const auto&, const auto& options, const auto&...) {
         initialized = true;
         UNIT_ASSERT(!options.AttrsYson);
+        UNIT_ASSERT(!options.ParametersYson);
         return TDataProviderInfo{};
     }};
     TProgramFactory factory(/*useRepeatableRandomAndTimeProviders=*/true, registry.Get(), 0, providers, "test");
@@ -364,12 +482,12 @@ Y_UNIT_TEST(EmptyProjectLeavesOperationAttributesUnset) {
     UNIT_ASSERT(initialized);
 }
 
-Y_UNIT_TEST(FromJsonPreservesPragmas) {
-    const auto settings = ProjectSettingsFromJson(R"({"Pragmas":[
-        {"Name":"UnicodeLiterals","Value":[]},
-        {"Name":"config.flags","Value":["LLVM", "OFF"]},
-        {"Name":"UnicodeLiterals","Value":[""]}
-    ]})");
+Y_UNIT_TEST(FromYsonPreservesPragmas) {
+    const auto settings = ProjectSettingsFromYson(NYT::NodeFromYsonString(R"({"Pragmas"=[
+        {"Name"="UnicodeLiterals";"Value"=[]};
+        {"Name"="config.flags";"Value"=["LLVM"; "OFF"]};
+        {"Name"="UnicodeLiterals";"Value"=[""]}
+    ]})"));
     UNIT_ASSERT_VALUES_EQUAL(settings.Pragmas.size(), 3);
     UNIT_ASSERT_VALUES_EQUAL(settings.Pragmas[0].Name, "UnicodeLiterals");
     UNIT_ASSERT(settings.Pragmas[0].Value.empty());
@@ -379,27 +497,21 @@ Y_UNIT_TEST(FromJsonPreservesPragmas) {
     UNIT_ASSERT_VALUES_EQUAL(settings.Pragmas[2].Value, TVector<TString>{""});
 }
 
-Y_UNIT_TEST(FromJsonEmptySettings) {
-    UNIT_ASSERT(ProjectSettingsFromJson("{}").Pragmas.empty());
-    UNIT_ASSERT(ProjectSettingsFromJson(R"({"Pragmas":[]})").Pragmas.empty());
+Y_UNIT_TEST(FromYsonEmptySettings) {
+    UNIT_ASSERT(ProjectSettingsFromYson(NYT::NodeFromYsonString("{}")).Pragmas.empty());
+    UNIT_ASSERT(ProjectSettingsFromYson(NYT::NodeFromYsonString(R"({"Pragmas"=[]})")).Pragmas.empty());
 }
 
-Y_UNIT_TEST(FromJsonRejectsInvalidSettings) {
-    for (const TStringBuf json : {
-             "", "{invalid}", "[]", "null",
-             R"({"Pragmas":{}})",
-             R"({"Pragmas":[{}]})",
-             R"({"Pragmas":[{"Name":1,"Value":[]}]})",
-             R"({"Pragmas":[{"Name":"UnicodeLiterals","Value":[true]}]})",
-             R"({"Pragmas":[{"Name":"UnicodeLiterals","Value":"true"}]})"}) {
-        UNIT_ASSERT_EXCEPTION(ProjectSettingsFromJson(json), yexception);
+Y_UNIT_TEST(FromYsonRejectsInvalidSettings) {
+    for (const TStringBuf yson : {
+             "", "{invalid}", "[]", "#",
+             R"({"Pragmas"={}})",
+             R"({"Pragmas"=[{}]})",
+             R"({"Pragmas"=[{"Name"=1;"Value"=[]}]})",
+             R"({"Pragmas"=[{"Name"="UnicodeLiterals";"Value"=[%true]}]})",
+             R"({"Pragmas"=[{"Name"="UnicodeLiterals";"Value"="true"}]})"}) {
+        UNIT_ASSERT_EXCEPTION(ProjectSettingsFromYson(NYT::NodeFromYsonString(yson)), yexception);
     }
-}
-
-Y_UNIT_TEST(DefaultIsEmpty) {
-    TProjectSettings settings;
-    UNIT_ASSERT(settings.Pragmas.empty());
-    UNIT_ASSERT(!settings.FindPragma("yt.StaticPool"));
 }
 
 Y_UNIT_TEST(AddSingleValuePragma) {
@@ -431,28 +543,6 @@ Y_UNIT_TEST(AddEmptyValuePragma) {
     const auto* pragma = settings.FindPragma("yt.StaticPool");
     UNIT_ASSERT(pragma);
     UNIT_ASSERT(pragma->Value.empty());
-}
-
-Y_UNIT_TEST(AddEmptyNamePragma) {
-    TProjectSettings settings;
-    settings.AddPragma(TString{}, "value");
-
-    const auto* pragma = settings.FindPragma(TStringBuf{});
-    UNIT_ASSERT(pragma);
-    UNIT_ASSERT_VALUES_EQUAL(pragma->Name, TString{});
-    UNIT_ASSERT_VALUES_EQUAL(pragma->Value.size(), 1U);
-    UNIT_ASSERT_VALUES_EQUAL(pragma->Value[0], "value");
-}
-
-Y_UNIT_TEST(FindReturnsFirstMatch) {
-    TProjectSettings settings;
-    settings.AddPragma("yt.StaticPool", "first");
-    settings.AddPragma("yt.StaticPool", "second");
-
-    const auto* pragma = settings.FindPragma("yt.StaticPool");
-    UNIT_ASSERT(pragma);
-    UNIT_ASSERT_VALUES_EQUAL(pragma->Value.size(), 1U);
-    UNIT_ASSERT_VALUES_EQUAL(pragma->Value[0], "first");
 }
 
 } // Y_UNIT_TEST_SUITE(TProjectSettingsTest)

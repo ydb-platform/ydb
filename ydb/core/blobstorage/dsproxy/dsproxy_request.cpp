@@ -562,6 +562,14 @@ namespace NKikimr {
     }
 
     void TBlobStorageGroupProxy::HandleNormal(TEvBlobStorage::TEvCollectGarbage::TPtr &ev) {
+        // Cleanup may arrive through a restart after the group has been restored. Piles receive a generation
+        // fence from the bridge proxy, which owns the decommit state and the depot binding.
+        if (const auto& msg = *ev->Get(); msg.Decommission && (!msg.ForceGroupGeneration || !msg.DecommissionTabletId ||
+                (!Info->GetBridgeProxyGroupId() && (Info->DecommitStatus != NKikimrBlobStorage::TGroupDecommitStatus::IN_PROGRESS ||
+                    msg.DecommissionTabletId != Info->BlobDepotId)))) {
+            ErrorDescription = "obsolete decommission cleanup";
+            return HandleError(ev);
+        }
         EnsureMonitoring(ev->Get()->IsMonitored);
 
         if (!ev->Get()->IsMultiCollectAllowed || ev->Get()->PerGenerationCounterStepSize() == 1) {
@@ -764,8 +772,8 @@ namespace NKikimr {
                     }
                 };
 
-                if (InlinePileBridgeProxyId) {
-                    // requests batched before the bridge proxy was put in front of us go to the actor in front of the
+                if (InlinePileBridgeProxyId || IsBlobDepotProxy) {
+                    // requests batched before the outer proxy was put in front of us go to the actor in front of the
                     // group, just like the ones handled by HandleWork
                     auto& queue = batchedPuts.Queue;
                     const auto newEnd = std::remove_if(queue.begin(), queue.end(), [&](auto& ev) {

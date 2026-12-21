@@ -63,6 +63,7 @@ LIBRARY()
         mon_main.cpp
         mon_main.h
         move_data.cpp
+        recommissioner.cpp
         s3.h
         s3_collection.h
         s3_error.h

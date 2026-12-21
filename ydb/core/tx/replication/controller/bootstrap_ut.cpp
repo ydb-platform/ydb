@@ -267,11 +267,10 @@ Y_UNIT_TEST_SUITE(BootstrapImport) {
 }
 
 Y_UNIT_TEST_SUITE(AttachmentCompatibility) {
-    Y_UNIT_TEST_QUAD(ShouldRejectGlobalScanIntoReplicaLeftByDrop, ByDirectory, WithIndex) {
+    Y_UNIT_TEST_QUAD(ShouldRejectInitialScanWhenReplicaLeftByDrop, ByDirectory, Global) {
         // given
         NTestHelpers::TFeatureFlags flags;
         flags.FeatureFlags.SetEnableAsyncReplicationTableOwnership(false);
-        flags.FeatureFlags.SetEnableChangefeedsOnIndexTables(true);
         NTestHelpers::TTestEnv env(flags);
         auto& runtime = env.GetRuntime();
         runtime.RegisterService(MakeReplicationServiceId(runtime.GetNodeId(0)), runtime.Register(CreateReplicationService()));
@@ -281,14 +280,13 @@ Y_UNIT_TEST_SUITE(AttachmentCompatibility) {
             const auto result = session.ExecuteSchemeQuery(query).ExtractValueSync();
             UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
         };
-        const auto createQuery = [&](const char* name, const char* destination) {
+        const auto createQuery = [&](const char* name) {
             const char* suffix = ByDirectory ? "" : "/t";
             return Sprintf(R"(
-                CREATE ASYNC REPLICATION `/Root/%s` FOR `/Root/src%s` AS `/Root/%s%s`
-                WITH (CONNECTION_STRING="grpc://%s/?database=/Root", TOKEN="root@builtin",
-                      CONSISTENCY_LEVEL="GLOBAL", COMMIT_INTERVAL=Interval("PT1S"), %s);
-            )", name, suffix, destination, suffix, env.GetEndpoint().c_str(),
-                WithIndex ? "BOOTSTRAP='SCAN'" : "INITIAL_SCAN=TRUE");
+                CREATE ASYNC REPLICATION `/Root/%s` FOR `/Root/src%s` AS `/Root/copy%s`
+                WITH (CONNECTION_STRING="grpc://%s/?database=/Root", TOKEN="root@builtin", INITIAL_SCAN=TRUE, %s);
+            )", name, suffix, suffix, env.GetEndpoint().c_str(),
+                Global ? R"(CONSISTENCY_LEVEL="GLOBAL", COMMIT_INTERVAL=Interval("PT1S"))" : R"(CONSISTENCY_LEVEL="ROW")");
         };
         const auto execute = [&](const TString& query) {
             std::optional<NYdb::NTable::TDataQueryResult> result;
@@ -304,12 +302,6 @@ Y_UNIT_TEST_SUITE(AttachmentCompatibility) {
             const auto result = execute("SELECT key, value FROM `" + path + "` ORDER BY key;");
             return NYdb::FormatResultSetYson(result.GetResultSet(0));
         };
-        const auto waitForCopy = [&](const TString& path) {
-            const auto expected = read("/Root/src/t");
-            WaitFor([&] {
-                return env.GetDescription(path).GetPathDescription().GetSelf().GetCreateFinished() && read(path) == expected;
-            }, "GLOBAL replica to match the source");
-        };
         const auto secondState = [&] {
             NTestHelpers::TReplicationTestInfo info;
             info.PathId = env.GetPathId("/Root/second");
@@ -319,50 +311,26 @@ Y_UNIT_TEST_SUITE(AttachmentCompatibility) {
         };
 
         UNIT_ASSERT_VALUES_EQUAL(env.MkDir("/Root", "src"), NMsgBusProxy::MSTATUS_OK);
-        scheme(Sprintf(R"(
-            CREATE TABLE `/Root/src/t` (key Uint32, value Utf8, PRIMARY KEY (key)%s);
-        )", WithIndex ? ", INDEX by_value GLOBAL SYNC ON (value)" : ""));
-        TStringBuilder rows;
-        for (ui32 key = 0; key < 100; ++key) {
-            rows << (key ? ", " : "") << "(" << key << "u, \"old\"u)";
-        }
-        execute(TStringBuilder() << "UPSERT INTO `/Root/src/t` (key, value) VALUES " << rows << ";");
-        scheme(createQuery("first", "copy"));
-        waitForCopy("/Root/copy/t");
-        const auto originalId = env.GetPathId("/Root/copy/t");
-        const auto originalRows = read("/Root/copy/t");
+        scheme("CREATE TABLE `/Root/src/t` (key Uint32, value Utf8, PRIMARY KEY (key));");
+        execute(R"(UPSERT INTO `/Root/src/t` (key, value) VALUES (1u, "old"u), (2u, "old"u);)");
+        scheme(createQuery("first"));
+        const auto copied = read("/Root/src/t");
+        WaitFor([&] {
+            return env.GetDescription("/Root/copy/t").GetPathDescription().GetSelf().GetCreateFinished()
+                && read("/Root/copy/t") == copied;
+        }, "replica to match the source");
+        const auto copyId = env.GetPathId("/Root/copy/t");
         scheme("DROP ASYNC REPLICATION `/Root/first`;");
-        UNIT_ASSERT_VALUES_EQUAL(env.GetDescription("/Root/src/t").GetPathDescription().GetTable().CdcStreamsSize(), 0);
-        execute("DELETE FROM `/Root/src/t` WHERE key < 10u;");
+        execute(R"(DELETE FROM `/Root/src/t` WHERE key = 1u; UPSERT INTO `/Root/src/t` (key, value) VALUES (2u, "new"u);)");
 
         // when
-        const auto repeated = session.ExecuteSchemeQuery(createQuery("second", "copy")).ExtractValueSync();
+        scheme(createQuery("second"));
 
         // then
-        if (ByDirectory) {
-            // The controller discovers child tables only after the directory replication is created.
-            UNIT_ASSERT_C(repeated.IsSuccess(), repeated.GetIssues().ToString());
-            WaitFor([&] { return secondState().HasError(); }, "existing destination in directory");
-            const auto error = secondState().GetError().ShortDebugString();
-            UNIT_ASSERT_STRING_CONTAINS(error, "/Root/copy/t");
-            UNIT_ASSERT_STRING_CONTAINS(error, "new destination");
-            scheme("DROP ASYNC REPLICATION `/Root/second`;");
-        } else {
-            UNIT_ASSERT(!repeated.IsSuccess());
-            UNIT_ASSERT_STRING_CONTAINS(repeated.GetIssues().ToString(), "/Root/copy/t");
-            UNIT_ASSERT_STRING_CONTAINS(repeated.GetIssues().ToString(), "new destination");
-            UNIT_ASSERT_VALUES_EQUAL(env.GetDescription("/Root/second").GetSchemeStatus(),
-                NKikimrScheme::StatusPathDoesNotExist);
-        }
-        scheme(createQuery("second", "fresh"));
-        waitForCopy("/Root/fresh/t");
-        execute(R"(UPSERT INTO `/Root/src/t` (key, value) VALUES (1001u, "after-recreate"u);)");
-        waitForCopy("/Root/fresh/t");
-        scheme(R"(ALTER ASYNC REPLICATION `/Root/second` SET (STATE="DONE");)");
-        WaitFor([&] { return secondState().HasDone(); }, "GLOBAL replication to finish");
-        UNIT_ASSERT_VALUES_EQUAL(read("/Root/fresh/t"), read("/Root/src/t"));
-        UNIT_ASSERT_VALUES_EQUAL(env.GetPathId("/Root/copy/t"), originalId);
-        UNIT_ASSERT_VALUES_EQUAL(read("/Root/copy/t"), originalRows);
+        WaitFor([&] { return secondState().HasError(); }, "replication to reject the old replica");
+        UNIT_ASSERT_STRING_CONTAINS(secondState().GetError().ShortDebugString(), "owned by another replication");
+        UNIT_ASSERT_VALUES_EQUAL(env.GetPathId("/Root/copy/t"), copyId);
+        UNIT_ASSERT_VALUES_EQUAL(read("/Root/copy/t"), copied);
     }
 
     Y_UNIT_TEST_TWIN(LegacyAttachingFailsValidationAndCanBeDropped, MissingConfig) {

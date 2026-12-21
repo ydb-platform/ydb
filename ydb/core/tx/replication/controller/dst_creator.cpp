@@ -683,7 +683,7 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
             }
 
             DstPathId = TPathId(record.GetPathOwnerId(), record.GetPathId());
-            if (!IsOwnedByThisReplication(desc.GetTable())) {
+            if (!IsOwnedByThisReplication(DstPathId, desc.GetTable())) {
                 return Error(NKikimrScheme::StatusPreconditionFailed, TStringBuilder()
                     << "`" << DstPath << "` is owned by another replication");
             }
@@ -820,14 +820,26 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
         return true;
     }
 
-    bool IsOwnedByThisReplication(const NKikimrSchemeOp::TTableDescription& table) const {
+    bool IsCreatedAfterReplication(const TPathId& tablePathId) const {
+        return tablePathId.OwnerId == PathId.OwnerId && tablePathId.LocalPathId > PathId.LocalPathId;
+    }
+
+    bool IsOwnedByThisReplication(const TPathId& tablePathId,
+            const NKikimrSchemeOp::TTableDescription& table) const
+    {
         const auto& config = table.GetReplicationConfig();
         if (StrictOwnership && Kind == TReplication::ETargetKind::Table) {
             // Schema sync creates and never adopts: only a table carrying this replication's mark is ours.
             return HasOwnMark(table);
         }
+        if (config.HasOwnerPathId()) {
+            return TPathId::FromProto(config.GetOwnerPathId()) == PathId;
+        }
+        if (InitialScan) {
+            return IsCreatedAfterReplication(tablePathId);
+        }
         // Tables without an owner keep the legacy behavior.
-        return !config.HasOwnerPathId() || TPathId::FromProto(config.GetOwnerPathId()) == PathId;
+        return true;
     }
 
     // A destination bootstrapped by SWITCHOVER is an ordinary writable table until the controller
@@ -1180,7 +1192,9 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
             return;
         }
 
-        if (Kind == TReplication::ETargetKind::IndexTable && !IsOwnedByThisReplication(desc.GetPathDescription().GetTable())) {
+        if (Kind == TReplication::ETargetKind::IndexTable
+            && !IsOwnedByThisReplication(ev->Get()->PathId, desc.GetPathDescription().GetTable()))
+        {
             return Error(NKikimrScheme::StatusPreconditionFailed, "Index table is not owned by this replication");
         }
         DstPathId = ev->Get()->PathId;
@@ -1256,19 +1270,6 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
 
     void Success() {
         Y_ABORT_UNLESS(DstPathId);
-
-        // Directory targets are discovered after CREATE. A retry may find its own
-        // unmarked table, but on the same SchemeShard it cannot predate the job.
-        if (InitialScan && Consistency == EConsistencyLevel::Global
-            && (Kind == TReplication::ETargetKind::Table || Kind == TReplication::ETargetKind::IndexTable)
-            && DstPathId.OwnerId == PathId.OwnerId && DstPathId.LocalPathId < PathId.LocalPathId)
-        {
-            return Error(NKikimrScheme::StatusPreconditionFailed, TStringBuilder()
-                << "Table '" << DstPath << "' already existed before this GLOBAL replication. "
-                << "An initial scan does not remove rows deleted from the source. "
-                << "Choose a new destination path.");
-        }
-
         YDB_LOG_INFO("Success",
             {"dstPathId", DstPathId});
 

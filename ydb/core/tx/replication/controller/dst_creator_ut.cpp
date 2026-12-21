@@ -1462,12 +1462,13 @@ Y_UNIT_TEST_SUITE(DstCreator) {
     }
 
     Y_UNIT_TEST_TWIN(ReplicaOwnership, TableOwnership) {
-        enum class EOwner { Fresh, Legacy, Current, Foreign };
+        enum class EOwner { Fresh, Legacy, Stale, Current, Foreign };
         struct TCase { EOwner Owner; bool InitialScan; };
         UNIT_ASSERT(!NKikimrConfig::TFeatureFlags().GetEnableAsyncReplicationTableOwnership());
         const TCase cases[] = {
             {EOwner::Fresh, true}, {EOwner::Fresh, false},
             {EOwner::Legacy, true}, {EOwner::Legacy, false},
+            {EOwner::Stale, true}, {EOwner::Stale, false},
             {EOwner::Current, true}, {EOwner::Current, false},
             {EOwner::Foreign, true}, {EOwner::Foreign, false},
         };
@@ -1476,16 +1477,20 @@ Y_UNIT_TEST_SUITE(DstCreator) {
             flags.FeatureFlags.SetEnableAsyncReplicationTableOwnership(TableOwnership);
             TEnv env(flags);
             const auto owner = env.GetPathId("/Root");
+            const bool marked = test.Owner != EOwner::Legacy && test.Owner != EOwner::Stale;
             auto table = MakeTableDescription({.Name = "Source", .KeyColumns = {"key"},
                 .Columns = {{.Name = "key", .Type = "Uint32"}}, .ReplicationConfig = Nothing()});
             env.CreateTable("/Root", *table);
             if (test.Owner != EOwner::Fresh) {
                 table->SetName("Dst");
                 FillReplicationConfig(*table->MutableReplicationConfig(), EReplicationMode::ReadOnly, EConsistencyLevel::Row);
-                if (test.Owner != EOwner::Legacy) {
+                if (marked) {
                     owner.ToProto(table->MutableReplicationConfig()->MutableOwnerPathId());
                 }
                 env.CreateTable("/Root", *table);
+            }
+            if (test.Owner == EOwner::Stale) {
+                UNIT_ASSERT_VALUES_EQUAL(env.MkDir("/Root", "Replication"), NMsgBusProxy::MSTATUS_OK);
             }
             // A non-initial-scan replication starts paused and waits for import into a placeholder.
             env.GetRuntime().Register(CreateDstCreator({
@@ -1493,7 +1498,8 @@ Y_UNIT_TEST_SUITE(DstCreator) {
                 .SchemeShardId = owner.OwnerId,
                 .Proxy = env.GetYdbProxy(),
                 .Database = "/Root",
-                .PathId = test.Owner == EOwner::Foreign ? env.GetPathId("/Root/Source") : owner,
+                .PathId = test.Owner == EOwner::Foreign ? env.GetPathId("/Root/Source")
+                    : test.Owner == EOwner::Stale ? env.GetPathId("/Root/Replication") : owner,
                 .ReplicationId = 1,
                 .TargetId = 1,
                 .Kind = TReplication::ETargetKind::Table,
@@ -1505,7 +1511,7 @@ Y_UNIT_TEST_SUITE(DstCreator) {
                 .DesiredState = TReplication::EState::Paused,
             }));
             const auto result = env.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvCreateDstResult>(env.GetSender());
-            if (test.Owner == EOwner::Foreign) {
+            if (test.Owner == EOwner::Foreign || (test.Owner == EOwner::Stale && test.InitialScan)) {
                 UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->Status, NKikimrScheme::StatusPreconditionFailed, result->Get()->Error);
                 UNIT_ASSERT_STRING_CONTAINS(result->Get()->Error, "owned by another replication");
             } else {
@@ -1513,7 +1519,7 @@ Y_UNIT_TEST_SUITE(DstCreator) {
                 UNIT_ASSERT_VALUES_EQUAL(result->Get()->DstPathId, env.GetPathId("/Root/Dst"));
             }
             const auto config = env.GetDescription("/Root/Dst").GetPathDescription().GetTable().GetReplicationConfig();
-            const bool owned = test.Owner == EOwner::Fresh ? TableOwnership : test.Owner != EOwner::Legacy;
+            const bool owned = test.Owner == EOwner::Fresh ? TableOwnership : marked;
             UNIT_ASSERT_VALUES_EQUAL(config.HasOwnerPathId(), owned);
             if (owned) {
                 UNIT_ASSERT_VALUES_EQUAL(TPathId::FromProto(config.GetOwnerPathId()), owner);

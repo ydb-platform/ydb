@@ -116,7 +116,6 @@ std::shared_ptr<TWrittenPortionInfo> TGranuleMeta::ExtractInsertedPortion(const 
     std::shared_ptr<TWrittenPortionInfo> portion = it->second;
     InsertedPortions.erase(it);
     YDB_LOG_VERIFY(InsertedPortionsById.erase(portion->GetPortionId()));
-    InsertedAccessors.erase(insertWriteId);
     DataStats->RemoveUncommittedPortionOnComplete(portion);
     return portion;
 }
@@ -409,9 +408,12 @@ void TGranuleMeta::InsertPortionOnComplete(const std::shared_ptr<TPortionDataAcc
     AddInsertedPortion(writtenPortion);
 =======
     AddInsertedPortion(writtenPortion, /*onLoad=*/false);
+<<<<<<< HEAD
 >>>>>>> 3d2d1068ae6 (CS fast start: C10: persist the essential statistics of the shard (#61318))
     YDB_LOG_VERIFY(InsertedAccessors.emplace(writtenPortion->GetInsertWriteId(), portion).second);
 >>>>>>> dc2dcbaff2e (CS fast start: C9: count uncommitted portions in the shard statistics (#60987))
+=======
+>>>>>>> cedc42a585f (CS: Snapshot ordering: NoTx writes (#62938))
     DataAccessorsManager->AddPortion(portion);
 }
 

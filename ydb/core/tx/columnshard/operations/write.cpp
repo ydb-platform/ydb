@@ -70,7 +70,7 @@ void TWriteOperation::CommitOnExecute(
     index.GetDataStats()->PersistEssentials(dbTable);
 }
 
-void TWriteOperation::CommitOnComplete(TColumnShard& owner, const NOlap::TSnapshot& /*snapshot*/) const {
+void TWriteOperation::CommitOnComplete(TColumnShard& owner) const {
     Y_ABORT_UNLESS(Status == EOperationStatus::Prepared || InsertWriteIds.empty());
     for (auto&& i : InsertWriteIds) {
         owner.MutableIndexAs<NOlap::TColumnEngineForLogs>().MutableGranuleVerified(PathId.InternalPathId).CommitPortionOnComplete(i,
@@ -78,8 +78,13 @@ void TWriteOperation::CommitOnComplete(TColumnShard& owner, const NOlap::TSnapsh
     }
 }
 
-void TWriteOperation::OnWriteFinish(NTabletFlatExecutor::TTransactionContext& txc, const std::vector<TInsertWriteId>& insertWriteIds,
-    const std::vector<ui64>& portionIds, const bool ephemeralFlag) {
+void TWriteOperation::PrepareImmediate() {
+    Y_ABORT_UNLESS(Status == EOperationStatus::Started);
+    Status = EOperationStatus::Prepared;
+}
+
+void TWriteOperation::PrepareAndPersist(
+    NTabletFlatExecutor::TTransactionContext& txc, const std::vector<TInsertWriteId>& insertWriteIds, const std::vector<ui64>& portionIds) {
     Y_ABORT_UNLESS(Status == EOperationStatus::Started);
     YDB_LOG_VERIFY(insertWriteIds.size() == portionIds.size(),
         {"insertWriteIds", insertWriteIds.size()},
@@ -87,10 +92,6 @@ void TWriteOperation::OnWriteFinish(NTabletFlatExecutor::TTransactionContext& tx
     Status = EOperationStatus::Prepared;
     InsertWriteIds = insertWriteIds;
     PortionIds = portionIds;
-
-    if (ephemeralFlag) {
-        return;
-    }
 
     NIceDb::TNiceDb db(txc.DB);
     NKikimrTxColumnShard::TInternalOperationData proto;

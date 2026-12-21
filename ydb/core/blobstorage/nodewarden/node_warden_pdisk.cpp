@@ -1135,10 +1135,8 @@ namespace NKikimr::NStorage {
             if (OriginalEv->GetTypeRewrite() == TEvNodeWardenWriteMetadata::EventType) {
                 const auto& write = *OriginalEv->Get<TEvNodeWardenWriteMetadata>();
                 const bool emptyDisk = msg->Outcome == NPDisk::EPDiskMetadataOutcome::NO_METADATA;
-                if (emptyDisk && write.IsCheckpoint) {
-                    return ConfirmReplicaCheckpoint(std::move(record), *msg);
-                }
-                if (msg->Outcome != NPDisk::EPDiskMetadataOutcome::OK) {
+                const auto& published = write.Record.GetCommittedStorageConfig();
+                if (msg->Outcome != NPDisk::EPDiskMetadataOutcome::OK && !(emptyDisk && write.IsCheckpoint)) {
                     EmptyVoter = emptyDisk && !Temporary && !ReadOnly && write.Vote && write.Vote->ExpectedGuid
                         && write.Vote->ExpectedGuid == msg->PDiskGuid;
                     return ReplyWrite(msg->PDiskGuid, NPDisk::EPDiskMetadataOutcome::ERROR, emptyDisk);
@@ -1162,7 +1160,23 @@ namespace NKikimr::NStorage {
                         return ReplyWrite(msg->PDiskGuid, NPDisk::EPDiskMetadataOutcome::OK, false,
                             ECheckpointRetry::Uncertain, existingPromise ? vote.Ballot.GetRound() : 0);
                     }
-                } else if (!HasConfigBallot(record) && (IsVotingConfig(write.Record.GetCommittedStorageConfig())
+                } else if (write.IsCheckpoint && !IsVotingConfig(published) && (IsVotingExit(published)
+                        || IsVotingConfig(record.GetCommittedStorageConfig()) || (!HasConfigBallot(record) && HasConfigBallot(write.Record)))) {
+                    if (TStorageConfigMeta(record.GetCommittedStorageConfig()) == TStorageConfigMeta(published)
+                            && !HasConfigBallot(record) && !record.HasProposedStorageConfig() && record.GetCommitPendingFingerprint().empty()
+                            && TDistributedConfigKeeper::CheckFingerprint(record.GetCommittedStorageConfig())) {
+                        PendingRecord.emplace(std::move(record));
+                        return ReplyWrite(msg->PDiskGuid, NPDisk::EPDiskMetadataOutcome::OK);
+                    }
+                    if (!StageLegacyCheckpoint(record, published)) {
+                        return ReplyWrite(msg->PDiskGuid, NPDisk::EPDiskMetadataOutcome::ERROR, true);
+                    }
+                    if (emptyDisk || !IsVotingExit(published)) {
+                        return ConfirmCheckpoint(std::move(record), *msg);
+                    }
+                } else if (emptyDisk) {
+                    return ConfirmReplicaCheckpoint(std::move(record), *msg);
+                } else if (!HasConfigBallot(record) && (IsVotingConfig(published)
                         || IsVotingConfig(write.Record.GetProposedStorageConfig()))) {
                     if (!CanPersistVotingConfig(record, write.Record, write.IsCheckpoint)) {
                         return ReplyWrite(msg->PDiskGuid, NPDisk::EPDiskMetadataOutcome::ERROR, true);
@@ -1172,7 +1186,6 @@ namespace NKikimr::NStorage {
                     return ReplyWrite(msg->PDiskGuid, NPDisk::EPDiskMetadataOutcome::ERROR, true);
                 } else {
                     Y_ABORT_UNLESS(write.IsCheckpoint);
-                    const auto& published = write.Record.GetCommittedStorageConfig();
                     const ui64 generation = record.GetCommittedStorageConfig().GetGeneration();
                     ConfirmingAccepted = record.HasAcceptedBallot();
                     if (!ApplyConfigCheckpoint(record, published)) {
@@ -1221,6 +1234,10 @@ namespace NKikimr::NStorage {
             if (!EmptyVoter && !StageReplicaCheckpoint(record, config, SelfId().NodeId(), write.Path)) {
                 return ReplyWrite(read.PDiskGuid, NPDisk::EPDiskMetadataOutcome::ERROR, true);
             }
+            ConfirmCheckpoint(std::move(record), read);
+        }
+
+        void ConfirmCheckpoint(NKikimrBlobStorage::TPDiskMetadataRecord record, NPDisk::TEvReadMetadataResult& read) {
             // A delayed publication may predate a move or a disk replacement. Confirm it
             // after reading the disk and keep the CAS tied to this PDisk actor.
             PendingRecord.emplace(std::move(record));
@@ -1420,7 +1437,8 @@ namespace NKikimr::NStorage {
             return;
         }
         std::unique_ptr<IEventBase> request;
-        if (msg->Vote || HasConfigBallot(msg->Record) || IsVotingConfig(msg->Record.GetCommittedStorageConfig())
+        if (msg->Vote || HasConfigBallot(msg->Record) || (msg->IsCheckpoint && IsVotingExit(msg->Record.GetCommittedStorageConfig()))
+                || IsVotingConfig(msg->Record.GetCommittedStorageConfig())
                 || IsVotingConfig(msg->Record.GetProposedStorageConfig())) {
             request = std::make_unique<NPDisk::TEvReadMetadata>();
         } else {

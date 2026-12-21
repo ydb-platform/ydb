@@ -84,6 +84,14 @@ namespace NKikimr::NStorage {
             && config.GetSelfManagementConfig().GetEnableDistconfCommitBarrier();
     }
 
+    inline bool IsVotingExit(const NKikimrBlobStorage::TStorageConfig& config) {
+        return RequiresCommitBarrier(config) && config.GetPrevConfig().GetGeneration() && !config.HasClusterState()
+            && config.GetSelfManagementConfig().GetEnabled() && !config.GetSelfManagementConfig().GetEnableDistconfCommitBarrier();
+    }
+
+    bool StageLegacyCheckpoint(NKikimrBlobStorage::TPDiskMetadataRecord& record,
+        const NKikimrBlobStorage::TStorageConfig& config);
+
     // The staged record may only be written after the root confirms this exact checkpoint as fresh.
     bool StageReplicaCheckpoint(NKikimrBlobStorage::TPDiskMetadataRecord& record,
         const NKikimrBlobStorage::TStorageConfig& config, ui32 nodeId, const TString& path);

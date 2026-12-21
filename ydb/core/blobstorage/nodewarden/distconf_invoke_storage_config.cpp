@@ -297,7 +297,7 @@ namespace NKikimr::NStorage {
                 return RetrySelfHealConfirmationOrFinish(TResult::NO_QUORUM,
                     "Committed configuration quorum was not confirmed; update may already be applied");
             }
-            if (Self->Scepter && IsDisablingDistconf(*ConfigAwaitingCommit)
+            if (Self->Scepter && (IsDisablingDistconf(*ConfigAwaitingCommit) || IsVotingExit(*ConfigAwaitingCommit))
                     && now >= CommitConfirmationDeadline - CommitConfirmationTimeout + NextDisableRetryOffset
                     && Self->StorageConfig == ConfigAwaitingCommit && Self->CommittedStorageConfig
                     && TStorageConfigMeta(*Self->CommittedStorageConfig) == TStorageConfigMeta(*ConfigAwaitingCommit)) {
@@ -663,8 +663,9 @@ namespace NKikimr::NStorage {
                     }
                 }
             }
-            const bool committedQuorum = HasConfigQuorum(*ConfigAwaitingCommit, successfulDisks,
-                TBridgePileId(), *Self->Cfg);
+            const auto& config = *ConfigAwaitingCommit;
+            const bool committedQuorum = HasConfigQuorum(config, successfulDisks, TBridgePileId(), *Self->Cfg)
+                && (!IsVotingExit(config) || HasCommitQuorum(config, GetConfigVoters(config), successfulDisks, *Self->Cfg));
             const bool checkRecovery = !Self->IsBridged() && op.FullCommitConfirmationNeeded
                 && (committedQuorum || Self->ConfigRecoveryRequired);
             if (checkRecovery || newerCommit || (selfHeal && !metadataOnly && std::ranges::any_of(proposedConfigs, extendsStep))) {

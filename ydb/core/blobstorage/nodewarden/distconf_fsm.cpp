@@ -1063,9 +1063,12 @@ namespace NKikimr::NStorage {
                 const auto *previous = !proposition.Committing && proposition.MindPrev ? proposition.Base.get() : nullptr;
                 return HasConfigQuorum(proposition.StorageConfig, successfulDisks, TBridgePileId(), *Cfg, previous, &err);
             }
-            return proposition.Committing
+            if (publishOnAccept) {
+                return true;
+            }
+            return proposition.Committing || IsVotingExit(proposition.StorageConfig)
                 ? HasCommitQuorum(proposition.StorageConfig, target, successfulDisks, *Cfg, &err)
-                : publishOnAccept || HasVoterMajority(source, successfulDisks, &err);
+                : HasVoterMajority(source, successfulDisks, &err);
         };
         if (!IsPropositionCurrent(proposition) || (proposition.Ballot && (!Scepter || Binding
                 || TStorageConfigMeta(*StorageConfig) != TStorageConfigMeta(*proposition.RootConfigAtStart)))) {
@@ -1112,7 +1115,8 @@ namespace NKikimr::NStorage {
             }
 
             // this proposition came from actor -- we notify that actor and finish operation
-            Send(proposition.ActorId, new TEvPrivate::TEvConfigProposed(std::move(proposition.StorageConfig), proposition.Ballot.has_value()));
+            const bool ballotCommitted = proposition.Ballot && UsesConfigBallot(proposition.StorageConfig);
+            Send(proposition.ActorId, new TEvPrivate::TEvConfigProposed(std::move(proposition.StorageConfig), ballotCommitted));
         } else {
             YDB_LOG_DEBUG("No quorum for ProposedStorageConfig",
                 {"marker", "NWDC47"},

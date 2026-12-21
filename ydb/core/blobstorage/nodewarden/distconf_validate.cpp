@@ -201,18 +201,22 @@ namespace NKikimr::NStorage {
             return TStringBuilder() << "invalid proposed config generation current# " << current.GetGeneration()
                 << " proposed# " << proposed.GetGeneration();
         }
-        if (IsVotingConfig(current) && !IsVotingConfig(proposed)) {
-            return "Disabling configuration voting or converting a voting cluster to bridge is not supported";
-        }
-        if (IsVotingConfig(proposed)) {
+        const bool voting = IsVotingConfig(current);
+        const bool nextVoting = IsVotingConfig(proposed);
+        if (voting || nextVoting) {
             if (!current.GetGeneration()) {
                 return "Enable configuration voting after bootstrapping the cluster";
             }
-            if (!IsVotingConfig(current) && !HasSameConfiguredDrives(current, proposed)) {
-                return "Enable configuration voting separately from changing the disk list";
+            if (!proposed.GetSelfManagementConfig().GetEnabled() || proposed.HasClusterState()) {
+                return "Disable configuration voting before disabling distconf or converting to bridge";
             }
-            if (!GetConfigVoters(proposed).DisksSize()) {
+            const auto voters = GetConfigVoters(proposed);
+            if (!voters.DisksSize()) {
                 return "Configuration voting requires one static group on configured disks";
+            }
+            if (voting != nextVoting && (!HasSameConfiguredDrives(current, proposed)
+                    || !SameConfigVoters(GetConfigVoters(current), voters))) {
+                return "Switch configuration voting separately from changing the disk list or static group";
             }
             if (current.GetSelfAssemblyUUID() != proposed.GetSelfAssemblyUUID() || current.GetClusterUUID() != proposed.GetClusterUUID()) {
                 return "Changing the cluster identity is not supported while using configuration voting";

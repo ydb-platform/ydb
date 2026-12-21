@@ -175,6 +175,9 @@ namespace NKikimr::NStorage {
             }
             auto prepared = Self->GetPreparedConfig(*base, ballot, response);
             if (prepared.Error) {
+                if (Self->IsBelowKnownAppliedConfig(*base)) {
+                    return RecoverVotingExit();
+                }
                 if (Self->LocalCommittedStorageConfig) {
                     InvokeOtherActor(*Self, &TDistributedConfigKeeper::FanOutReversePush, Self->LocalCommittedStorageConfig.get(), true);
                 }
@@ -185,8 +188,8 @@ namespace NKikimr::NStorage {
                 return Self->IsBelowKnownAppliedConfig(*prepared.Checkpoint) && (!prepared.Accepted
                     || Self->KnownAppliedConfigConflicting || TStorageConfigMeta(*prepared.Accepted) != Self->KnownAppliedConfig);
             };
-            if (!checkpoint || behind(prepared)) {
-                throw TExRace() << "Prepared checkpoint is behind the published configuration";
+            if (behind(prepared)) {
+                return RecoverVotingExit();
             }
             // An older promise may have been sent before its disk was replaced.
             if (prepared.NeedsCheckpointSync && checkpoint->GetGeneration() > knownGeneration) {
@@ -239,6 +242,39 @@ namespace NKikimr::NStorage {
         });
     }
 
+    void TInvokeRequestHandlerActor::RecoverVotingExit(std::function<void()> retry) {
+        // Disks which have published the exit no longer answer Prepare.
+        TEvScatter task;
+        task.MutableCollectConfigs();
+        IssueScatterTask(std::move(task), [this, generation = Self->ConfigRecoveryGeneration, retry = std::move(retry)](TEvGather* res) {
+            if (generation != Self->ConfigRecoveryGeneration || !Self->Scepter || Self->Binding
+                    || !res->HasCollectConfigs() || !Self->KnownAppliedConfig || Self->KnownAppliedConfigConflicting) {
+                throw TExRace() << "Configuration changed during voting recovery";
+            }
+            const auto& base = *Self->StorageConfig;
+            for (const auto& item : res->GetCollectConfigs().GetCommittedConfigs()) {
+                const auto& config = item.GetConfig();
+                if (!item.DisksSize() || TStorageConfigMeta(config) != *Self->KnownAppliedConfig
+                        || config.GetGeneration() <= base.GetGeneration() || config.HasClusterState()
+                        || !config.GetSelfManagementConfig().GetEnabled() || IsVotingConfig(config)
+                        || config.GetSelfAssemblyUUID() != base.GetSelfAssemblyUUID() || config.GetClusterUUID() != base.GetClusterUUID()
+                        || !Self->CheckFingerprint(config) || ValidateConfig(config)) {
+                    continue;
+                }
+                InvokeOtherActor(*Self, &TDistributedConfigKeeper::ApplyCommittedStorageConfig, config);
+                if (std::holds_alternative<TCollectConfigsAndPropose>(Query)) {
+                    return ExecuteQuery();
+                }
+                InvokeOtherActor(*Self, &TDistributedConfigKeeper::RequestConfigRecovery, true);
+                throw TExRace() << "Configuration voting was disabled; retry the operation";
+            }
+            if (retry) {
+                return retry();
+            }
+            throw TExNoQuorum() << "Prepared checkpoint is behind the published configuration";
+        });
+    }
+
     void TInvokeRequestHandlerActor::CompletePrepare(const NKikimrBlobStorage::TConfigBallot& ballot,
             const NKikimrBlobStorage::TStorageConfig& checkpoint) {
         Self->ConfigRecoveryRequired = false;
@@ -252,10 +288,16 @@ namespace NKikimr::NStorage {
 
     void TInvokeRequestHandlerActor::RecoverAcceptedConfig(const NKikimrBlobStorage::TConfigBallot& ballot,
             const TPrepareConfigResult& prepared) {
-        Self->PreparedBallot.emplace(TPreparedBallot{ballot, TStorageConfigMeta(*prepared.Checkpoint)});
-        PropositionMode = EPropositionMode::Recovery;
-        NKikimrBlobStorage::TStorageConfig proposed(*prepared.Accepted);
-        StartPropositionImpl(&proposed, false, prepared.Checkpoint.get(), false);
+        auto replay = [this, ballot, prepared] {
+            Self->PreparedBallot.emplace(TPreparedBallot{ballot, TStorageConfigMeta(*prepared.Checkpoint)});
+            PropositionMode = EPropositionMode::Recovery;
+            NKikimrBlobStorage::TStorageConfig proposed(*prepared.Accepted);
+            StartPropositionImpl(&proposed, false, prepared.Checkpoint.get(), false);
+        };
+        if (IsVotingExit(*prepared.Accepted) && Self->KnownAppliedConfig == TStorageConfigMeta(*prepared.Accepted)) {
+            return RecoverVotingExit(std::move(replay));
+        }
+        replay();
     }
 
     void TInvokeRequestHandlerActor::Handle(TEvNodeConfigInvokeOnRootResult::TPtr ev) {

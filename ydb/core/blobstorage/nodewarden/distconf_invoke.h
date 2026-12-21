@@ -97,6 +97,7 @@ namespace NKikimr::NStorage {
         void ExecuteQuery();
         bool NeedsConfigPrepare() const;
         void PrepareConfigBallot(bool retryHigher = true);
+        void RecoverVotingExit(std::function<void()> retry = {});
         void CompletePrepare(const NKikimrBlobStorage::TConfigBallot& ballot, const NKikimrBlobStorage::TStorageConfig& checkpoint);
         void RecoverAcceptedConfig(const NKikimrBlobStorage::TConfigBallot& ballot, const TPrepareConfigResult& prepared);
         bool AdoptVotingBase(const TProcessCollectConfigsResult& result);

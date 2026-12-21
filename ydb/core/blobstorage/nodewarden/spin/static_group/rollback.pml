@@ -9,14 +9,14 @@
 #define VOTES(m) TWO((m) & STATIC)
 #define LEGACY(m) (VOTES(m) && TWO((m) & ((m) - 1)))
 
-byte promises, exitVotes, installed, observed;
+byte online, promises, exitVotes, installed, observed;
 bool crashed;
 mtype = { ENABLE, VOTING, INSTALL, RESTART, DOWNGRADE };
 mtype phase = ENABLE;
 
 inline install(i) {
     atomic {
-        !(observed & BIT(i)) ->
+        (online & BIT(i)) && !(observed & BIT(i)) ->
         if
         :: !(installed & BIT(i)) ->
             assert(VOTES(exitVotes));
@@ -30,7 +30,7 @@ inline install(i) {
 }
 
 init {
-    byte root, reads, usable, upgraded, accepted;
+    byte root, reads, upgraded, accepted;
     byte base = 1;
     bool delayed = true;
     do
@@ -77,7 +77,12 @@ init {
                 fi;
                 root = 0; accepted = 0; reads = 0;
                 promises = STATIC | BIT(3);
+                if
+                :: online = ALL
+                :: online = ALL & ~BIT(2)
+                fi;
                 select(exitVotes : 0 .. STATIC);
+                exitVotes = exitVotes & online;
                 if
                 :: VOTES(exitVotes) -> phase = INSTALL
                 :: else -> phase = RESTART
@@ -107,16 +112,16 @@ init {
         :: install(2)
         :: install(3)
         :: install(4)
-#ifdef QUORUM_ONLY
-        :: LEGACY(observed) -> phase = DOWNGRADE
+#ifdef STATIC_ONLY
+        :: VOTES(observed) -> phase = DOWNGRADE
 #else
-        :: observed == ALL -> phase = DOWNGRADE
+        :: LEGACY(observed) -> phase = DOWNGRADE
 #endif
         fi
 #endif
     :: phase == RESTART ->
         atomic {
-            /* All disks return. Voting Prepare excludes clean legacy disks.
+            /* C may still be offline. Clean disks no longer answer Prepare.
              * A published checkpoint can be discovered by CollectConfigs. */
             crashed = true;
 #ifndef PREPARE_ONLY
@@ -127,10 +132,10 @@ init {
 #endif
             if
             :: phase == RESTART ->
-                assert(VOTES(STATIC & ~installed));
+                assert(VOTES(online & ~installed));
                 select(reads : 0 .. STATIC);
                 if
-                :: VOTES(reads) && !(reads & installed) ->
+                :: VOTES(reads) && !(reads & (installed | ~online)) ->
                     assert(!VOTES(exitVotes) || (reads & exitVotes));
                     /* Replay the decision or retry the same Replace. */
                     exitVotes = reads; reads = 0; phase = INSTALL
@@ -142,15 +147,19 @@ init {
     :: phase == DOWNGRADE ->
         atomic {
             assert(base + 1 == 3);
-            assert(LEGACY(installed));
+            assert(!VOTES(STATIC & ~installed));
             assert((observed & ~installed) == 0);
-            /* Any legal legacy quorum may be the only one available later. */
+            assert((observed & promises) == 0);
+            assert(LEGACY(observed));
+            /* Subsequent reads must discover OFF. Only cleaned disks are
+             * ready to run the old writer until the rest catch up. */
             select(reads : 0 .. ALL);
             if
             :: LEGACY(reads) ->
-                usable = reads & ~promises;
                 assert((reads & installed) != 0);
-                assert(LEGACY(usable))
+#ifdef DIRECT_DOWNGRADE
+                assert(LEGACY(reads & ~promises))
+#endif
             :: else -> skip
             fi;
             break

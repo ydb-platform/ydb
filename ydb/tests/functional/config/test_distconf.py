@@ -1,4 +1,5 @@
 # -*- coding: utf-8 -*-
+import json
 import logging
 from contextlib import ExitStack
 import yaml
@@ -666,30 +667,100 @@ class TestKiKiMRDistConfBasic(DistConfKiKiMRTest):
         config["self_management_config"]["automatic_state_storage_management"] = False
         replace()
 
-    def test_replace_enables_voting_and_rejects_disabling_it(self):
+    def test_voting_rollback_with_offline_node(self):
+        nodes = list(self.cluster.nodes.values())
+        binary = nodes[0].binary_path
+        previous = yatest.common.get_param("distconf_prior", binary)
+        current = yaml.safe_load(fetch_config(self.cluster.config_client))
+        policy = current["config"]["self_management_config"]
+
+        def state(node):
+            response = requests.get(f"http://{node.host}:{node.mon_port}/actors/nodewarden",
+                                    params={"page": "distconf", "json": ""}, timeout=3)
+            response.raise_for_status()
+            return response.json()
+
+        def converged(active):
+            def ready():
+                try:
+                    statuses = [state(node) for node in active]
+                    return (sum(s["scepter"] is not None for s in statuses) == 1
+                            and all(n.get_config_version() == current["metadata"]["version"] for n in active)
+                            and yaml.safe_load(fetch_config(self.cluster.config_client)) == current)
+                except (requests.RequestException, OSError, AssertionError, ValueError):
+                    return False
+
+            assert wait_for(ready, timeout_seconds=90)
+
+        def replace():
+            bump_config_version(current)
+            op = self.cluster.config_client.replace_config(yaml.dump(current)).operation
+            assert op.status == StatusIds.SUCCESS, op
+
+        policy["enable_distconf_commit_barrier"] = True
+        replace()
+        policy["automatic_state_storage_management"] = False
+        replace()
+        converged(nodes)
+        late = next(n for n in reversed(nodes) if n.node_id not in (1, self.console_node) and not state(n)["scepter"])
+        online = [n for n in nodes if n is not late]
+        path = self.swagger_client.pdisk_info(late.node_id)["PDiskStateInfo"][0]["Path"]
+        late.stop()
+        del policy["enable_distconf_commit_barrier"]
+        replace()
+        converged(online)
+        for node in online:
+            node.force_stop()
+        for node in online:
+            node.binary_path = previous
+            node.start()
+        converged(online)
+        policy["automatic_state_storage_management"] = True
+        replace()
+        converged(online)
+
+        late.start()
+        converged(nodes)
+        expected = state(nodes[0])["configs"]["committed"]["generation"]
+        late.stop()
+        result = yatest.common.execute([binary, "admin", "blobstorage", "disk", "metadata", "read", path, "--json"])
+        record = json.loads(result.std_out)
+        assert not {"AcceptedBallot", "PromisedBallot", "CommitPendingFingerprint", "ProposedStorageConfig"}.intersection(record)
+        assert int(record["CommittedStorageConfig"]["Generation"]) == expected
+        late.binary_path = previous
+        late.start()
+        converged(nodes)
+        policy["automatic_state_storage_management"] = False
+        replace()
+        converged(nodes)
+
+    def test_replace_switches_voting_off_and_on(self):
         client = self.cluster.config_client
         current = yaml.safe_load(fetch_config(client))
         barrier = 'enable_distconf_commit_barrier'
         policy = current['config']['self_management_config']
         assert not policy.get(barrier, False)
 
-        for field, value in ((barrier, True), ('automatic_state_storage_management', False)):
-            policy[field] = value
+        def replace():
             bump_config_version(current)
             operation = client.replace_config(yaml.dump(current)).operation
             assert operation.status == StatusIds.SUCCESS, operation
             assert yaml.safe_load(fetch_config(client)) == current
 
+        policy[barrier] = True
+        replace()
+        policy['automatic_state_storage_management'] = False
+        replace()
         operation = client.replace_config(yaml.dump(current)).operation
         assert operation.status == StatusIds.SUCCESS, operation
-        published = yaml.safe_load(fetch_config(client))
-        assert published == current
+        assert yaml.safe_load(fetch_config(client)) == current
+
         policy[barrier] = False
-        bump_config_version(current)
-        operation = client.replace_config(yaml.dump(current)).operation
-        assert operation.status != StatusIds.SUCCESS, operation
-        assert any("Disabling configuration voting" in issue.message for issue in operation.issues), operation
-        assert yaml.safe_load(fetch_config(client)) == published
+        replace()
+        policy['automatic_state_storage_management'] = True
+        replace()
+        policy[barrier] = True
+        replace()
 
     def test_dry_run_valid_config_not_applied(self, tmp_path):
         fetched_config = fetch_config(self.cluster.config_client)

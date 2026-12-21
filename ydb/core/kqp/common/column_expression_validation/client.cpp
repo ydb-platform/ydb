@@ -88,12 +88,21 @@ bool TColumnExpressionValidationClient::MatchesReply(const IEventHandle& event) 
 }
 
 TColumnExpressionValidationClient::TStep TColumnExpressionValidationClient::Handle(const TActorContext& ctx, IEventHandle& event) {
-    switch (event.GetTypeRewrite()) {
-        case TEvDiscovery::TEvDiscoveryData::EventType: {
+    const auto eventType = event.GetTypeRewrite();
+    switch (eventType) {
+        case TEvDiscovery::TEvDiscoveryData::EventType:
+        case TEvDiscovery::TEvError::EventType: {
             if (State != EState::Discovering || event.Sender != Discoverer) {
                 return TPending{};
             }
+            // The discoverer terminates after sending its reply.
             Discoverer = {};
+
+            if (eventType == TEvDiscovery::TEvError::EventType) {
+                const auto& error = *event.Get<TEvDiscovery::TEvError>();
+                return Fail(ctx, EFailure::DiscoveryError, NDiscovery::ErrorToStatusCode(error.Status), error.Error);
+            }
+
             const auto& data = *event.Get<TEvDiscovery::TEvDiscoveryData>();
             if (data.LocalNodeId) {
                 return SetRoute(ctx, ERouteOrigin::DiscoveredLocal, data.LocalNodeId, data.Database);
@@ -103,14 +112,6 @@ TColumnExpressionValidationClient::TStep TColumnExpressionValidationClient::Hand
             }
             const auto candidate = std::next(data.InfoEntries.begin(), RandomNumber(data.InfoEntries.size()));
             return SetRoute(ctx, ERouteOrigin::Board, candidate->first.NodeId(), data.Database);
-        }
-        case TEvDiscovery::TEvError::EventType: {
-            if (State != EState::Discovering || event.Sender != Discoverer) {
-                return TPending{};
-            }
-            Discoverer = {};
-            const auto& error = *event.Get<TEvDiscovery::TEvError>();
-            return Fail(ctx, EFailure::DiscoveryError, NDiscovery::ErrorToStatusCode(error.Status), error.Error);
         }
         case TEvents::TEvUndelivered::EventType:
             if (event.Get<TEvents::TEvUndelivered>()->SourceType != TEvValidateColumnExpressionsRequest::EventType) {

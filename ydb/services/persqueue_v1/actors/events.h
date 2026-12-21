@@ -83,6 +83,7 @@ struct TEvPQProxy {
         EvAlterTopicResponse,
         EvParentCommitedToFinish,
         EvUpdateReadMetrics,
+        EvReadWindowExhausted, // reserved: same slot as on main (#54596)
         EvDieIfAccountDisabled,
         EvEnd,
     };

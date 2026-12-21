@@ -17,7 +17,6 @@
 #include <ydb/core/tx/columnshard/engines/changes/with_appended.h>
 #include <ydb/core/tx/columnshard/engines/portions/portion_info.h>
 #include <ydb/core/tx/columnshard/engines/writer/buffer/events.h>
-#include <ydb/core/tx/conveyor_composite/service/service.h>
 #include <ydb/core/tx/columnshard/hooks/abstract/abstract.h>
 #include <ydb/core/tx/columnshard/hooks/testing/controller.h>
 #include <ydb/core/tx/columnshard/operations/write_data.h>
@@ -26,6 +25,7 @@
 #include <ydb/core/tx/columnshard/test_helper/shard_reader.h>
 #include <ydb/core/tx/columnshard/test_helper/shard_writer.h>
 #include <ydb/core/tx/columnshard/test_helper/test_combinator.h>
+#include <ydb/core/tx/conveyor_composite/service/service.h>
 #include <ydb/core/tx/datashard/datashard.h>
 
 #include <ydb/library/actors/protos/unittests.pb.h>
@@ -2760,8 +2760,8 @@ Y_UNIT_TEST_SUITE(WritingBuffer) {
         }
         auto config = NConveyorComposite::NConfig::TConfig::BuildFromProto(proto);
         UNIT_ASSERT_C(config.IsSuccess(), config.GetErrorMessage());
-        const auto distributor = runtime.Register(NConveyorComposite::CreateService(config.DetachResult(),
-            MakeIntrusive<NMonitoring::TDynamicCounters>()));
+        const auto distributor =
+            runtime.Register(NConveyorComposite::CreateService(config.DetachResult(), MakeIntrusive<NMonitoring::TDynamicCounters>()));
         runtime.RegisterService(TServiceOperator::MakeServiceId(runtime.GetNodeId(0)), distributor);
         runtime.EnableScheduleForActor(distributor, true);
 
@@ -2790,14 +2790,14 @@ Y_UNIT_TEST_SUITE(WritingBuffer) {
         auto removals = runtime.AddObserver<TEvExecution::TEvUnregisterProcess>([&](auto& ev) {
             UNIT_ASSERT_VALUES_EQUAL(active.erase(ev->Get()->GetInternalProcessId()), 1);
         });
-        SendNoTxWrite(runtime, test.Sender, {0, 100}, true, "db", "A", 101);
-        SendNoTxWrite(runtime, test.Sender, {100, 200}, true, "db", "B", 102);
-        SendNoTxWrite(runtime, test.Sender, {200, 300}, true, "db", "A", 103);
-        SendNoTxWrite(runtime, test.Sender, {300, 400}, true, "other", "A", 104);
-        SendNoTxWrite(runtime, test.Sender, {400, 500}, true);
-        SendNoTxWrite(runtime, test.Sender, {500, 600}, true, "", "A", 105);
+        SendNoTxWrite(runtime, test.Sender, { 0, 100 }, true, "db", "A", 101);
+        SendNoTxWrite(runtime, test.Sender, { 100, 200 }, true, "db", "B", 102);
+        SendNoTxWrite(runtime, test.Sender, { 200, 300 }, true, "db", "A", 103);
+        SendNoTxWrite(runtime, test.Sender, { 300, 400 }, true, "other", "A", 104);
+        SendNoTxWrite(runtime, test.Sender, { 400, 500 }, true);
+        SendNoTxWrite(runtime, test.Sender, { 500, 600 }, true, "", "A", 105);
         // A legacy proxy sends pool metadata without a query ID. It must join the unpooled pack.
-        SendNoTxWrite(runtime, test.Sender, {600, 700}, true, "db", "legacy");
+        SendNoTxWrite(runtime, test.Sender, { 600, 700 }, true, "db", "legacy");
         for (ui32 i = 0; i < 7; ++i) {
             UNIT_ASSERT_VALUES_EQUAL(WaitWriteResult(runtime, TTestTxConfig::TxTablet0), Completed);
         }
@@ -2807,7 +2807,7 @@ Y_UNIT_TEST_SUITE(WritingBuffer) {
         UNIT_ASSERT(queryIds.contains(101) && queryIds.contains(102) && queryIds.contains(103) && queryIds.contains(104));
         UNIT_ASSERT(active.empty());
         UNIT_ASSERT_VALUES_EQUAL(packs.size(), 4);
-        for (const auto* pool : {"db/A", "db/B", "other/A", ""}) {
+        for (const auto* pool : { "db/A", "db/B", "other/A", "" }) {
             UNIT_ASSERT_VALUES_EQUAL(packs.at(pool), 1);
         }
     }

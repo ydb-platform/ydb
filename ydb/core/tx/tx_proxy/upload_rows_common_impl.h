@@ -996,7 +996,9 @@ private:
         }
 
         if (WorkloadManager.GetContext().HasShardPool()) {
-            // Allocate once before splitting the batch. All writers and retries share this scheduler identity.
+            // BulkUpsert and KQP share the scheduler's query ID space. Allocate one TxId per RPC
+            // to avoid collisions and reuse it across all shard writes and retries.
+            // This ID is used only for scheduling. LongTx gets its own ID below.
             TBase::Become(&TThis::StateWaitSchedulerQueryId);
             ctx.Send(MakeTxProxyID(), new TEvTxUserProxy::TEvAllocateTxId, IEventHandle::FlagTrackDelivery);
             return;

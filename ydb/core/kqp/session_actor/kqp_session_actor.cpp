@@ -1273,6 +1273,9 @@ public:
         }
 
         if (QueryState->GetAction() == NKikimrKqp::QUERY_ACTION_PREPARE) {
+            if (!ConfirmPreparedQueryId()) {
+                co_return;
+            }
             co_return ReplyPrepareResult();
         }
 
@@ -1939,6 +1942,22 @@ public:
             ythrow TRequestFail(Ydb::StatusIds::BAD_REQUEST) << BuildMemoryLimitExceptionMessage();
         }
         return true;
+    }
+
+    // A PREPARE returns its query ID only while the compile cache keeps it. One that left the cache before the reply
+    // compiles once more; if it is gone again, the PREPARE fails as retryable.
+    bool ConfirmPreparedQueryId() {
+        const auto& result = QueryState->CompileResult;
+        if (result->Status != Ydb::StatusIds::SUCCESS || QueryCache->LookupByUid(result->Uid, /*promote=*/false)) {
+            return true;
+        }
+        if (!QueryState->PrepareRecompiled) {
+            QueryState->PrepareRecompiled = true;
+            CompileQuery();
+            return false;
+        }
+        ReplyQueryError(Ydb::StatusIds::UNAVAILABLE, "The prepared query left the compile cache before the reply");
+        return false;
     }
 
     void ReplyPrepareResult() {

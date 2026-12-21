@@ -210,6 +210,8 @@ public:
     TString ClientAddress;
     NActors::TMonotonic StartedAt;
     bool CompilationRunning = false;
+    // A PREPARE compiled again after its query ID left the cache before the reply.
+    bool PrepareRecompiled = false;
 
     THashMap<NKikimr::TTableId, ui64> TableVersions;
 

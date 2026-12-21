@@ -314,6 +314,21 @@ public:
         return result;
     }
 
+    // Leaves the joinable requests that need a published UID in the queue, so they compile on their own; those
+    // that would resume a source start over from text under a new UID.
+    template <typename TNeedsUid>
+    void Defer(TJoinable& joinable, TNeedsUid needsUid) {
+        EraseIf(joinable, [&](TRequestsIterator it) {
+            if (!needsUid(*it)) {
+                return false;
+            }
+            if (it->Attempt.Source) {
+                it->RestartPrepareFromText();
+            }
+            return true;
+        });
+    }
+
     TRequestsList Extract(const TKqpQueryId& query, const TJoinable& joinable) {
         TRequestsList result;
         if (!joinable.empty()) {
@@ -520,10 +535,13 @@ class TKqpCompileService : public TActorBootstrapped<TKqpCompileService> {
             clientGetsUid |= delivered && (request.IsClientPrepare()
                 || (request.CompileSettings.KeepInCache && !request.CompileSettings.IsWarmupCompilation));
             wantsInsert |= delivered && (request.IsClientPrepare() || request.CompileSettings.KeepInCache);
-            if (!request.Attempt.StaleEntry.expired()) {
+            // An expired token still binds the write: it matches no record, so nothing newer is replaced.
+            if (IsIssued(request.Attempt.StaleEntry)) {
                 rejected.push_back(request.Attempt.StaleEntry);
             }
         };
+        // Only requests still waiting for the result decide how its UID is inserted.
+        rule.ExplicitPrepare = active.IsIntrestedInResult() && active.IsClientPrepare();
         collect(active, active.IsIntrestedInResult());
         for (auto it : waiting) {
             collect(*it, true);
@@ -1358,7 +1376,10 @@ private:
                     published = UpdateQueryCache(ctx, compileRequest, compileResult, *rule.Write);
                 }
                 const bool stored = Stored(published.Outcome);
-                origin = PlanOrigin(published, compileRequest);
+                const auto& source = compileRequest.Attempt.Source;
+                const bool resumedGraph = compileRequest.Attempt.StartedWithSourceGraph && source && source->PreCboGraph
+                    && ev->Get()->CacheOutput.PreCboGraph == source->PreCboGraph;
+                origin = PlanOrigin(published, resumedGraph);
 
                 if (!isStale && PeepholeCache && compileRequest.Attempt.PeepholeLookup == PeepholeCache) {
                     PeepholeCache->Publish(std::move(ev->Get()->CacheOutput.NewPeephole));
@@ -1376,8 +1397,8 @@ private:
                 }
 
                 const bool hasPreparedUid = bool(published.Record);
-                if (!hasPreparedUid) {
-                    DeferUnpublishedPrepares(waiting, rule);
+                if (!hasPreparedUid && rule.WaitForUid != EWaitForUid::None) {
+                    RequestsQueue.Defer(waiting, [&](const TKqpCompileRequest& request) { return rule.NeedsPublishedUid(request); });
                 }
                 auto requests = RequestsQueue.Extract(compileRequest.Query, waiting);
                 for (auto& request : requests) {
@@ -1465,21 +1486,6 @@ private:
         ScheduleTtlSweep();
     }
 
-    static void DeferUnpublishedPrepares(TKqpRequestsQueue::TJoinable& waiting, const TCachePublication& rule) {
-        if (rule.WaitForUid == EWaitForUid::None) {
-            return;
-        }
-        EraseIf(waiting, [&](auto it) {
-            if (!rule.NeedsPublishedUid(*it)) {
-                return false;
-            }
-            if (it->Attempt.Source) {
-                it->RestartPrepareFromText();
-            }
-            return true;
-        });
-    }
-
     TQueryCachePublication UpdateQueryCache(const TActorContext& ctx, const TKqpCompileRequest& request,
         TKqpCompileResult::TConstPtr& result, const TQueryCacheWrite& write)
     {
@@ -1529,7 +1535,7 @@ private:
     // The record the executed plan came from, which a session that rejects the plan may invalidate: the plan
     // itself, or a graph this compilation stored or resumed from. Never a query-only record, which only keeps
     // a client's UID valid, nor a source that a private compilation left in place.
-    static TQueryCacheEntryToken PlanOrigin(const TQueryCachePublication& published, const TKqpCompileRequest& request) {
+    static TQueryCacheEntryToken PlanOrigin(const TQueryCachePublication& published, bool resumedGraph) {
         if (!Stored(published.Outcome) && published.Outcome != ECachePublication::Kept) {
             return {};
         }
@@ -1541,7 +1547,8 @@ private:
         if (!source || !source->PreCboGraph) {
             return {};
         }
-        if (published.Outcome == ECachePublication::Kept && !request.Attempt.StartedWithSourceGraph) {
+        // A kept graph is the origin only if the optimizer resumed from it and returned it, not merely got it.
+        if (published.Outcome == ECachePublication::Kept && !resumedGraph) {
             return {};
         }
         return record.GetToken();

@@ -11,6 +11,12 @@ namespace NKikimr::NKqp {
 // Identifies a published cache entry without extending its lifetime across publication, accounting or invalidation.
 using TQueryCacheEntryToken = std::weak_ptr<const void>;
 
+// Whether the token was issued for a publication at all, even one gone by now: an expired token still proves
+// which publication its holder saw, and matches no current record.
+inline bool IsIssued(const TQueryCacheEntryToken& token) {
+    return token.owner_before(TQueryCacheEntryToken{}) || TQueryCacheEntryToken{}.owner_before(token);
+}
+
 struct TPreCboGraph {
     explicit TPreCboGraph(TString serialized = {})
         : Serialized(std::move(serialized))

@@ -20,6 +20,7 @@ PEERDIR(
 )
 
 SRCS(
+    ut_partition_stats.cpp
     ut_stats.cpp
     ut_stats_parser_actor.cpp
 )

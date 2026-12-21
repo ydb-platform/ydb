@@ -400,6 +400,18 @@ Y_UNIT_TEST_SUITE(KqpQueryCache) {
             UNIT_ASSERT_VALUES_EQUAL(cache.Size(), 1);
             UNIT_ASSERT(cache.FindByQuery(MakeQueryId("SELECT 2"), false));
         }
+
+        // New limits apply at once: a capacity evicts the least recent entries, zero turns automatic
+        // insertion and the text index off again.
+        cache.Configure(2, TDuration::Zero());
+        for (const TString uid : {"c", "d", "e"}) {
+            cache.Publish(MakeResult(uid, "SELECT " + uid), {.OnMiss = ECacheMissPolicy::Insert});
+        }
+        UNIT_ASSERT_VALUES_EQUAL(cache.Size(), 2);
+        UNIT_ASSERT(cache.FindByQuery(MakeQueryId("SELECT e"), false));
+        cache.Configure(0, TDuration::Zero());
+        UNIT_ASSERT_VALUES_EQUAL(cache.Size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(bool(cache.FindByQuery(MakeQueryId("SELECT e"), false)), !V2);
     }
 
     Y_UNIT_TEST(SkippedPublicationDoesNotMeasurePlan) {
@@ -453,6 +465,17 @@ Y_UNIT_TEST_SUITE(KqpQueryCache) {
         UNIT_ASSERT_VALUES_EQUAL(cache.EraseExpiredQueries(), 1);
         UNIT_ASSERT_VALUES_EQUAL(cache.Size(), 0);
         UNIT_ASSERT_VALUES_EQUAL(cache.Bytes(), 0);
+
+        // A new TTL applies to the entries already stored; zero turns expiry off.
+        cache.Publish(a, {.OnMiss = ECacheMissPolicy::Insert});
+        cache.Configure(10, TDuration::Seconds(2));
+        clock.Clock->Advance(TDuration::Seconds(3));
+        UNIT_ASSERT_VALUES_EQUAL(cache.EraseExpiredQueries(), 1);
+        cache.Publish(a, {.OnMiss = ECacheMissPolicy::Insert});
+        cache.Configure(10, TDuration::Zero());
+        clock.Clock->Advance(TDuration::Days(1));
+        UNIT_ASSERT_VALUES_EQUAL(cache.EraseExpiredQueries(), 0);
+        UNIT_ASSERT_EQUAL(cache.FindByUid("a", false), a);
     }
 
     Y_UNIT_TEST_TWIN(AttachingReplayPreservesLruAndTtl, V2) {

@@ -134,9 +134,12 @@ struct TPreCboFixture {
     }
 
     // Bumps a cache-invalidating setting: the compile service clears the cache and its generation.
-    void ChangeConfig() {
-        auto* rm = TableServiceConfig.MutableResourceManager();
+    // By default changes a field that invalidates the cache.
+    void ChangeConfig(const std::function<void(NKikimrConfig::TTableServiceConfig&)>& change = [](auto& config) {
+        auto* rm = config.MutableResourceManager();
         rm->SetMkqlHeavyProgramMemoryLimit(rm->GetMkqlHeavyProgramMemoryLimit() + 1);
+    }) {
+        change(TableServiceConfig);
         auto notification = MakeHolder<NConsole::TEvConsole::TEvConfigNotificationRequest>();
         *notification->Record.MutableConfig()->MutableTableServiceConfig() = TableServiceConfig;
         Runtime.Send(new IEventHandle(ServiceActor, Edge, notification.Release()));
@@ -721,6 +724,22 @@ Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
         UNIT_ASSERT_UNEQUAL(prepared->Uid, first->Uid);
         f.SendByUid(prepared->Uid);
         UNIT_ASSERT_EQUAL(f.Receive(true), prepared);
+
+        // A request that arrives after the change does not share a compilation started before it: it
+        // compiles under the new configuration, and only its result is published.
+        const TString text = "SELECT 44 AS after_config_change;";
+        f.Send("root@builtin", nullptr, text);
+        f.Hold();
+        f.ChangeConfig();
+        f.Send("root@builtin", nullptr, text);
+        f.Release();
+        const auto stale = f.Receive(false);
+        const auto fresh = f.Receive(false);
+        UNIT_ASSERT_UNEQUAL(fresh, stale);
+        f.SendByUid(stale->Uid);
+        UNIT_ASSERT_VALUES_EQUAL(f.ReceiveStatus(), Ydb::StatusIds::NOT_FOUND);
+        f.Send("root@builtin", nullptr, text);
+        UNIT_ASSERT_EQUAL(f.Receive(true), fresh);
     }
 
     Y_UNIT_TEST(RecompileWithDifferentSettingsPreservesPhysicalPlan) {
@@ -951,6 +970,58 @@ Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
         f.Release();
         UNIT_ASSERT_VALUES_EQUAL(f.ReceiveStatus(), Ydb::StatusIds::TIMEOUT);
         f.SendByUid(invalidated);
+        UNIT_ASSERT_VALUES_EQUAL(f.ReceiveStatus(), Ydb::StatusIds::NOT_FOUND);
+    }
+
+    // A graph exists only for a new-RBO compilation: its restores use the new RBO without a rollout draw,
+    // or the first draw for the YQL optimizer would replace the graph with a plan for good.
+    Y_UNIT_TEST(GraphRestoreSkipsRolloutDraw) {
+        auto settings = MakeSettings(true, true, 100, {});
+        settings.AppConfig.MutableTableServiceConfig()->SetNewRBORolloutRatio(0.5);
+        TPreCboFixture f(settings);
+        f.Output = std::make_shared<NTest::TFakePreCboGraph>();
+        TString uid;
+        for (int i = 0; uid.empty() && i < 64; ++i) {
+            f.Send("root@builtin", nullptr, TStringBuilder() << "SELECT id FROM `/Root/foo` WHERE id = " << i << ";");
+            const auto result = f.Receive(false);
+            if (result->UsedNewRbo) {
+                uid = result->Uid;
+            }
+        }
+        UNIT_ASSERT(!uid.empty());
+        f.EchoInput = true;
+        for (int i = 0; i < 30; ++i) {
+            f.SendByUid(uid);
+            UNIT_ASSERT(f.Receive(false)->UsedNewRbo);
+        }
+    }
+
+    // The capacity and the TTL follow the configuration without a restart; a TTL turned off stops the
+    // sweep timer instead of rescheduling it with no delay.
+    Y_UNIT_TEST(CacheLimitsFollowConfig) {
+        auto settings = MakeSettings(true, true, 100, {});
+        settings.AppConfig.MutableTableServiceConfig()->SetCompileQueryCacheTTLSec(10);
+        TPreCboFixture f(settings);
+        const auto publish = [&](const TString& text) {
+            f.Send("root@builtin", nullptr, text);
+            return f.Receive(false)->Uid;
+        };
+        const TString older = publish("SELECT 1;");
+        const TString newer = publish("SELECT 2;");
+        f.ChangeConfig([](auto& config) { config.SetCompileQueryCacheSize(1); });
+        f.SendByUid(older);
+        UNIT_ASSERT_VALUES_EQUAL(f.ReceiveStatus(), Ydb::StatusIds::NOT_FOUND);
+        f.SendByUid(newer);
+        UNIT_ASSERT_VALUES_EQUAL(f.Receive(true)->Uid, newer);
+
+        f.ChangeConfig([](auto& config) { config.SetCompileQueryCacheTTLSec(0); });
+        f.Runtime.AdvanceCurrentTime(TDuration::Seconds(11));
+        f.SendByUid(newer);
+        UNIT_ASSERT_VALUES_EQUAL(f.Receive(true)->Uid, newer);
+
+        f.ChangeConfig([](auto& config) { config.SetCompileQueryCacheTTLSec(2); });
+        f.Runtime.AdvanceCurrentTime(TDuration::Seconds(3));
+        f.SendByUid(newer);
         UNIT_ASSERT_VALUES_EQUAL(f.ReceiveStatus(), Ydb::StatusIds::NOT_FOUND);
     }
 

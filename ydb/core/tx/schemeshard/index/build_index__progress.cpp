@@ -5577,14 +5577,22 @@ public:
             }
             break;
         }
+        case TIndexBuildInfo::EState::Cancellation_Applying:
         case TIndexBuildInfo::EState::Rejection_Applying:
         {
             Y_ENSURE(txId == buildInfo.ApplyTxId);
 
             const bool waitForCopy = shouldRetry();
+            const auto status = record.GetStatus();
+            const bool rejected = buildInfo.State == TIndexBuildInfo::EState::Rejection_Applying;
+            const bool canRetryCleanup = rejected
+                ? status != NKikimrScheme::StatusAccepted && buildInfo.SubState == TIndexBuildInfo::ESubState::RebuildReplacing
+                : buildInfo.IsGlobalSyncRebuild() && (status == NKikimrScheme::StatusResourceExhausted
+                    || status == NKikimrScheme::StatusMultipleModifications);
+
             bool retryCleanup = false;
-            if (record.GetStatus() != NKikimrScheme::StatusAccepted && buildInfo.SubState == TIndexBuildInfo::ESubState::RebuildReplacing) {
-                // Keep the build active while the finalized replacement still exists.
+            if (!waitForCopy && canRetryCleanup) {
+                // Keep the build active while the replacement still exists.
                 const auto replacement = TPath::Init(buildInfo.TablePathId, Self).Child(buildInfo.RebuildIndexName);
                 retryCleanup = replacement.IsResolved() && !replacement.IsDeleted() && Self->IsActiveIndexRebuildReplacement(*replacement.Base());
             }
@@ -5601,9 +5609,9 @@ public:
                     return true;
                 }
             } else {
-                buildInfo.ApplyTxStatus = record.GetStatus();
+                buildInfo.ApplyTxStatus = status;
                 Self->PersistBuildIndexApplyTx(db, buildInfo);
-                ifErrorMoveTo(TIndexBuildInfo::EState::Rejection_Unlocking);
+                ifErrorMoveTo(rejected ? TIndexBuildInfo::EState::Rejection_Unlocking : TIndexBuildInfo::EState::Cancellation_Unlocking);
             }
             break;
         }
@@ -5661,22 +5669,6 @@ public:
                 } else {
                     ifErrorMoveTo(TIndexBuildInfo::EState::Rejection_Unlocking);
                 }
-            }
-            break;
-        }
-        case TIndexBuildInfo::EState::Cancellation_Applying:
-        {
-            Y_ENSURE(txId == buildInfo.ApplyTxId);
-
-            if (shouldRetry()) {
-                buildInfo.ApplyTxId = InvalidTxId;
-                buildInfo.ApplyTxStatus = NKikimrScheme::StatusSuccess;
-                buildInfo.ApplyTxDone = false;
-                Self->PersistBuildIndexApplyTx(db, buildInfo);
-            } else {
-                buildInfo.ApplyTxStatus = record.GetStatus();
-                Self->PersistBuildIndexApplyTx(db, buildInfo);
-                ifErrorMoveTo(TIndexBuildInfo::EState::Cancellation_Unlocking);
             }
             break;
         }

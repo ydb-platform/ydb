@@ -1326,21 +1326,24 @@ Y_UNIT_TEST_SUITE(IndexBuildTest) {
         WriteRow(runtime, ++txId, "/MyRoot/Table", 0, 1, "value1");
     }
 
-    NKikimrIndexBuilder::TEvGetResponse RebuildGlobalSyncIndex(TTestBasicRuntime& runtime, TTestEnv& env, ui64 buildId) {
-        const auto schemeShard = TTestTxConfig::SchemeShard;
+    void StartGlobalSyncRebuild(TTestBasicRuntime& runtime, ui64 buildId) {
         NKikimrIndexBuilder::TIndexBuildSettings settings;
         settings.set_source_path("/MyRoot/Table");
         settings.set_is_rebuild(true);
         settings.mutable_index()->set_name("Index");
         settings.mutable_index()->mutable_global_index();
-        ForwardToTablet(runtime, schemeShard, runtime.AllocateEdgeActor(),
+        ForwardToTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor(),
             new TEvIndexBuilder::TEvCreateRequest(buildId, "/MyRoot", std::move(settings)));
 
         TAutoPtr<IEventHandle> handle;
         const auto* response = runtime.GrabEdgeEventRethrow<TEvIndexBuilder::TEvCreateResponse>(handle);
         UNIT_ASSERT_VALUES_EQUAL_C(response->Record.GetStatus(), Ydb::StatusIds::SUCCESS, response->Record.DebugString());
+    }
+
+    NKikimrIndexBuilder::TEvGetResponse RebuildGlobalSyncIndex(TTestBasicRuntime& runtime, TTestEnv& env, ui64 buildId) {
+        StartGlobalSyncRebuild(runtime, buildId);
         env.TestWaitNotification(runtime, buildId);
-        return TestGetBuildIndex(runtime, schemeShard, "/MyRoot", buildId);
+        return TestGetBuildIndex(runtime, TTestTxConfig::SchemeShard, "/MyRoot", buildId);
     }
 
     NKikimrScheme::TEvDescribeSchemeResult DescribeGlobalSyncImplTable(TTestBasicRuntime& runtime) {
@@ -1434,6 +1437,53 @@ Y_UNIT_TEST_SUITE(IndexBuildTest) {
         TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/Table/" + replacementName), {NLs::PathNotExist});
         TestDescribeResult(DescribePath(runtime, "/MyRoot/Table"), {NLs::IndexesCount(1)});
         UNIT_ASSERT_VALUES_EQUAL(DescribeGlobalSyncImplTable(runtime).GetPathId(), sourceId);
+    }
+
+    Y_UNIT_TEST(RetryGlobalSyncRebuildCancellation) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        const auto schemeShard = TTestTxConfig::SchemeShard;
+        ui64 txId = 100;
+        CreateGlobalSyncRebuildTestTable(runtime, env, txId);
+        const auto sourceId = DescribeGlobalSyncImplTable(runtime).GetPathId();
+
+        const auto buildId = ++txId;
+        TBlockEvents<TEvDataShard::TEvBuildIndexCreateRequest> scanBlocker(runtime);
+        StartGlobalSyncRebuild(runtime, buildId);
+        runtime.WaitFor("rebuild scan request", [&] { return !scanBlocker.empty(); });
+        const auto filling = TestGetBuildIndex(runtime, schemeShard, "/MyRoot", buildId);
+        UNIT_ASSERT_VALUES_EQUAL_C(filling.GetIndexBuild().GetState(), Ydb::Table::IndexBuildState::STATE_TRANSFERING_DATA, filling.DebugString());
+
+        TString replacementName;
+        size_t cleanupAttempts = 0;
+        auto rejectFirstCancel = runtime.AddObserver<TEvSchemeShard::TEvModifySchemeTransaction>([&](auto& ev) {
+            const auto& record = ev->Get()->Record;
+            if (ev->Cookie != buildId || record.TransactionSize() != 1 || !record.GetTransaction(0).HasCancelIndexBuild()) {
+                return;
+            }
+            if (++cleanupAttempts != 1) {
+                return;
+            }
+
+            replacementName = record.GetTransaction(0).GetCancelIndexBuild().GetIndexName();
+            auto* result = new TEvSchemeShard::TEvModifySchemeTransactionResult(
+                NKikimrScheme::StatusResourceExhausted, record.GetTxId(), schemeShard, "Injected rejection");
+            runtime.Send(new IEventHandle(ev->Sender, ev->GetRecipientRewrite(), result, 0, ev->Cookie));
+            ev.Reset();
+        });
+
+        TestCancelBuildIndex(runtime, ++txId, schemeShard, "/MyRoot", buildId);
+        scanBlocker.Stop().Unblock();
+        env.TestWaitNotification(runtime, buildId);
+
+        const auto cancelled = TestGetBuildIndex(runtime, schemeShard, "/MyRoot", buildId);
+        UNIT_ASSERT_VALUES_EQUAL_C(cancelled.GetIndexBuild().GetState(), Ydb::Table::IndexBuildState::STATE_CANCELLED, cancelled.DebugString());
+        UNIT_ASSERT_VALUES_EQUAL(cleanupAttempts, 2);
+        TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/Table/" + replacementName), {NLs::PathNotExist});
+        UNIT_ASSERT_VALUES_EQUAL(DescribeGlobalSyncImplTable(runtime).GetPathId(), sourceId);
+
+        const auto rebuilt = RebuildGlobalSyncIndex(runtime, env, ++txId);
+        UNIT_ASSERT_VALUES_EQUAL_C(rebuilt.GetIndexBuild().GetState(), Ydb::Table::IndexBuildState::STATE_DONE, rebuilt.DebugString());
     }
 
     void DropIndex(NKikimrSchemeOp::EIndexType indexType) {

@@ -497,9 +497,31 @@ bool IsFalseScalar(const arrow::Scalar& scalar) {
 
 }   // namespace
 
+bool TGraph::IsNonNullableIndexPredicate(const TGraphNode* node) const {
+    if (!node->Is(EProcessorType::Calculation)) {
+        return false;
+    }
+    const auto calc = node->GetProcessorAs<TCalculationProcessor>();
+    if (!calc->GetKernelLogic() || !calc->GetKernelLogic()->IsResultNonNullableForNonNullableInputs() || calc->GetInput().size() != 2) {
+        return false;
+    }
+    const auto* data = GetProducerVerified(calc->GetInput()[0].GetColumnId());
+    const auto* secondInput = GetProducerVerified(calc->GetInput()[1].GetColumnId());
+    if (!data->Is(EProcessorType::AssembleOriginalData) || data->GetProcessor()->HasSubColumns() ||
+        !Resolver.IsColumnNotNull(data->GetProcessorAs<TOriginalColumnAccessorProcessor>()->GetDataAddress().GetColumnId()) ||
+        !secondInput->Is(EProcessorType::Const)) {
+        return false;
+    }
+    const auto scalar = secondInput->GetProcessorAs<TConstProcessor>()->GetScalarConstant();
+    return scalar && scalar->is_valid;
+}
+
 bool TGraph::CanUseIndexDenyAsFalse(const TGraphNode* node) const {
     if (node->GetOutputEdges().size() != 1) {
         return false;
+    }
+    if (IsNonNullableIndexPredicate(node)) {
+        return true;
     }
     const auto* consumer = node->GetOutputEdges().begin()->second;
     if (consumer->Is(EProcessorType::Filter)) {

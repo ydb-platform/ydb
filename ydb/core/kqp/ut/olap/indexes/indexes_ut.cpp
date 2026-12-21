@@ -4480,6 +4480,39 @@ Y_UNIT_TEST(RenameLocalBloomIndex, EUseQueryService) {
             WHERE COALESCE(a = 5, false) OR b = 7 ORDER BY key;
         )", "[[3]]", true);
     }
+
+    Y_UNIT_TEST(MinMaxIndexUnderNotAndNotNull) {
+        auto settings = TKikimrSettings().SetWithSampleTables(false).SetColumnShardAlterObjectEnabled(true);
+        TKikimrRunner kikimr(settings);
+        auto csController = NYDBTest::TControllers::RegisterCSControllerGuard<NYDBTest::NColumnShard::TController>();
+
+        ExecQuery(kikimr, true, R"(
+            CREATE TABLE `/Root/minMaxNotNullUnderNot` (
+                key Int32 NOT NULL,
+                a Int32 NOT NULL,
+                payload String NOT NULL,
+                PRIMARY KEY (key),
+                INDEX a_mm LOCAL USING min_max ON (a)
+            ) PARTITION BY HASH (key) WITH (STORE = COLUMN, PARTITION_COUNT = 1);
+        )");
+        ExecQuery(kikimr, true, R"(
+            ALTER OBJECT `/Root/minMaxNotNullUnderNot` (TYPE TABLE) SET
+                (ACTION=UPSERT_OPTIONS, `INSERT_OPTIONS.BUILD_INDEXES_ENABLED`=`true`);
+        )");
+        ExecQuery(kikimr, true, R"(
+            REPLACE INTO `/Root/minMaxNotNullUnderNot` (key, a, payload) VALUES
+                (1, 1, "x"), (2, 4, "x");
+        )");
+
+        const intptr_t skipBefore = csController->GetIndexesSkippingOnSelect().Val();
+        auto result = kikimr.GetQueryClient().ExecuteQuery(R"(
+            SELECT key FROM `/Root/minMaxNotNullUnderNot`
+            WHERE NOT (a = 5 AND payload = "x") ORDER BY key;
+        )", NYdb::NQuery::TTxControl::NoTx()).GetValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        CompareYson(FormatResultSetYson(result.GetResultSet(0)), "[[1];[2]]");
+        UNIT_ASSERT(csController->GetIndexesSkippingOnSelect().Val() > skipBefore);
+    }
 }
 
 }   // namespace NKikimr::NKqp

@@ -5,6 +5,8 @@
 
 #include <ydb/core/tx/replication/controller/protos/schema_barrier.pb.h>
 
+#include <util/string/split.h>
+
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::REPLICATION_CONTROLLER
 
 namespace NKikimr::NReplication::NController {
@@ -185,21 +187,6 @@ class TController::TTxInit: public TTxBase {
             }
         }
 
-        return true;
-    }
-
-    bool ApplySchemaObjectNotReplicatedIndexes() {
-        for (const auto& [_, replication] : Self->Replications) {
-            if (!IsSchemaSync(replication->GetConfig())) {
-                continue;
-            }
-            for (const auto& [_, object] : replication->GetSchemaSync().Objects) {
-                auto* target = object.TargetId ? replication->FindTarget(object.TargetId) : nullptr;
-                if (target && target->GetKind() == TReplication::ETargetKind::Table) {
-                    target->SetNotReplicatedIndexes(object.NotReplicatedIndexes);
-                }
-            }
-        }
         return true;
     }
 
@@ -442,7 +429,6 @@ class TController::TTxInit: public TTxBase {
         return LoadSysParams(db)
             && LoadReplications(db)
             && LoadTargets(db)
-            && ApplySchemaObjectNotReplicatedIndexes()
             && LoadSrcStreams(db)
             && LoadTxIds(db)
             && LoadWorkers(db)

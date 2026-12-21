@@ -471,17 +471,6 @@ TVector<TReplication::ITarget*> TReplication::GetTargets() const {
     return Impl->GetTargets();
 }
 
-<<<<<<< HEAD
-=======
-bool TReplication::HasIndexTableTargets() const {
-    return !Impl->IndexTargetsByTable.empty();
-}
-
-TVector<TReplication::ITarget*> TReplication::GetIndexTargets(const TString& tableSrcPath) const {
-    return Impl->GetIndexTargets(tableSrcPath);
-}
-
->>>>>>> be0de52ea21 (fix replication : stop an indexed ROW table when one of its targets fails (#62666))
 TVector<TString> TReplication::GetTargetTablePaths() const {
     return Impl->GetTargetTablePaths();
 }

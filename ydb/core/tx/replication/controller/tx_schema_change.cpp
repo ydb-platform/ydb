@@ -8,22 +8,13 @@
 #include <ydb/core/tx/replication/common/schema_change.h>
 #include <ydb/core/tx/replication/controller/protos/schema_barrier.pb.h>
 
-<<<<<<< HEAD
-=======
-#include <contrib/libs/zstd/include/zstd.h>
-
 #include <util/string/join.h>
 
->>>>>>> 0b89e5f954d (fix replication : warn about source indexes the destination does not replicate (#63001))
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::REPLICATION_CONTROLLER
 
 namespace NKikimr::NReplication::NController {
 
 namespace {
-
-<<<<<<< HEAD
-=======
-using TFamily = NKikimrReplication::TSchemaChange::TFamily;
 
 THashSet<TString> CollectRetainedIndexPaths(const TReplication::ITarget& table, const NKikimrReplication::TSchemaChange& schema) {
     THashSet<TString> retained;
@@ -33,7 +24,6 @@ THashSet<TString> CollectRetainedIndexPaths(const TReplication::ITarget& table, 
     return retained;
 }
 
->>>>>>> cacfa41c52a (fix replication : cancel index builds on DONE past barriers of other tables (#63027))
 bool IsValidSchemaChange(const NKikimrReplication::TSchemaChange& schema) {
     if (schema.HasChecksumResult() || schema.HasChecksumCheckpoint()) {
         const auto& metadata = schema.HasChecksumResult() ? schema.GetChecksumResult().GetMeta() : schema.GetChecksumCheckpoint().GetMeta();

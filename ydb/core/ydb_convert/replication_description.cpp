@@ -112,6 +112,7 @@ void ConvertItem(
     if (from.HasInitialScanProgress()) {
         to.mutable_stats()->set_initial_scan_progress(from.GetInitialScanProgress());
     }
+    to.mutable_issues()->CopyFrom(from.GetIssues());
 }
 
 void ConvertStats(

@@ -6,13 +6,8 @@ import yatest
 from ydb.tests.functional.ydb_cli.ydb_cli_helpers import ydb_bin, set_ydb_cli_test_canondata_root
 
 CLUSTER_CONFIG = dict(
-<<<<<<< HEAD
-    extra_feature_flags=["enable_views", "enable_external_data_sources"],
+    extra_feature_flags=["enable_views", "enable_external_data_sources", "enable_cdc_key_range_partitioning"],
     extra_grpc_services=["view"],
-=======
-    extra_feature_flags=["enable_views", "enable_external_data_sources", "enable_data_shard_detailed_metrics", "enable_cdc_key_range_partitioning"],
-    extra_grpc_services=["view", "secret", "replication"],
->>>>>>> 1db73abecff (fix replication : reject creating GLOBAL replication without KeyRange partitioning (#63000))
     query_service_config=dict(available_external_data_sources=["ObjectStorage"]),
 )
 

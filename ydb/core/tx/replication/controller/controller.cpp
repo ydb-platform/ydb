@@ -878,13 +878,8 @@ bool TController::CanRunTargetWorkers(ui64 replicationId, ui64 targetId) const {
         return false;
     }
 
-<<<<<<< HEAD
-    auto* target = replication->FindTarget(id.TargetId());
-    if (!target) {
-=======
     auto* target = replication->FindTarget(targetId);
-    if (!target || replication->IsTargetHeld(targetId)) {
->>>>>>> 23dc1891fa2 (fix replication : do not complete a worker set after a rejected worker run (#62662))
+    if (!target) {
         return false;
     }
 

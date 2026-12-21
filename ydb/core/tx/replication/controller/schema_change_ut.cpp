@@ -31,6 +31,7 @@
 #include <util/generic/algorithm.h>
 #include <util/generic/scope.h>
 #include <util/string/builder.h>
+#include <util/string/join.h>
 #include <util/string/printf.h>
 
 #include <atomic>
@@ -4065,8 +4066,6 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         UNIT_ASSERT_VALUES_EQUAL(TWorkerId::Parse(result->Get()->Record.GetWorker()), worker);
     }
 
-<<<<<<< HEAD
-=======
     Y_UNIT_TEST(ShouldWarnAboutSourceIndexWhenDestinationDoesNotReplicateIt) {
         // given
         TTestEnv env(MakeIndexReplicationFlags(), true, NTestHelpers::ERuntimeMode::Simulated);
@@ -4186,7 +4185,6 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         env.ExpectUnlink();
     }
 
->>>>>>> 0b89e5f954d (fix replication : warn about source indexes the destination does not replicate (#63001))
     Y_UNIT_TEST(RecoveryWaitsForDestinationShardCompletion) {
         constexpr ui64 dstAlterTxId = 100;
         TSchemaAltererTestEnv env(MakeSchemaChange(), dstAlterTxId);
@@ -7853,9 +7851,6 @@ Y_UNIT_TEST_SUITE(IndexBuild) {
         AssertEventuallyDone(env, env.Info);
     }
 
-<<<<<<< HEAD
-    Y_UNIT_TEST(SourceAddSyncIndexWithGlobalConsistency) {
-=======
     Y_UNIT_TEST(ShouldFinishDoneWhenColumnBarrierWaitsForStalledIndexJoin) {
         // given
         constexpr ui32 AppliedPhase = 3;
@@ -8180,8 +8175,7 @@ Y_UNIT_TEST_SUITE(IndexBuild) {
             "Index build cancellation outlived its removed target");
     }
 
-    void CheckSourceAddSyncIndex(bool globalConsistency) {
->>>>>>> cacfa41c52a (fix replication : cancel index builds on DONE past barriers of other tables (#63027))
+    Y_UNIT_TEST(SourceAddSyncIndexWithGlobalConsistency) {
         TEnv env(MakeIndexReplicationFlags());
         const auto info = StartReplication(env, 1, "root@builtin", true, false,
             NKikimrSchemeOp::EIndexTypeGlobal, false);

@@ -260,25 +260,8 @@ private:
     void ProcessCreateStreamQueue(const TActorContext& ctx);
     void ProcessDropStreamQueue(const TActorContext& ctx);
     void RemoveTarget(NIceDb::TNiceDb& db, TReplication& replication, ui64 targetId);
-<<<<<<< HEAD
-=======
-    ui64 PersistNewTarget(NIceDb::TNiceDb& db, TReplication& replication,
-        const TEvPrivate::TEvDiscoveryTargetsResult::TAddEntry& entry);
     static void SaveNotReplicatedIndexes(NIceDb::TNiceDb& db, ui64 rid, TReplication::ITarget& target,
         const TVector<TString>& indexes, const TActorContext& ctx);
-    void StartSchemaObjectRemoval(NIceDb::TNiceDb& db, TReplication& replication, ui64 objectId);
-    TSchemaObject* FindSchemaObject(TReplication& replication, const TReplication::ITarget& target) const;
-    TVector<ui64> CollectSchemaObjectTargets(TReplication& replication, const TSchemaObject& object) const;
-    bool IsSchemaSyncRemoval(TReplication& replication, const TReplication::ITarget& target) const;
-    bool IsFailedSchemaSyncRemoval(TReplication& replication, const TReplication::ITarget& target) const;
-    bool RetryFailedSchemaSyncRemovals(NIceDb::TNiceDb& db, TReplication& replication); // under DONE no round retries them; true if any
-    static bool HasIndexTargets(const TReplication& replication, const TReplication::ITarget& table);
-    static bool IsParkedTable(const TReplication::ITarget& target);
-    static void EraseSchemaSyncOnDone(NIceDb::TNiceDb& db, TReplication& replication);
-    void RemoveSchemaObjectTargets(NIceDb::TNiceDb& db, TReplication& replication, ui64 objectId);
-    void BlockSchemaObject(NIceDb::TNiceDb& db, TReplication& replication, ui64 objectId, const TString& issue, TInstant now);
-    void ResumeSchemaObjectRemoval(NIceDb::TNiceDb& db, TReplication& replication, const TReplication::ITarget& target);
->>>>>>> 0b89e5f954d (fix replication : warn about source indexes the destination does not replicate (#63001))
 
     // local transactions
     class TTxInitSchema;

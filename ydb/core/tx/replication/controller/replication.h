@@ -169,11 +169,6 @@ public:
     const ITarget* FindBaseTableTarget(const ITarget& indexTarget) const;
     void RemoveTarget(ui64 id);
     TVector<ITarget*> GetTargets() const;
-<<<<<<< HEAD
-=======
-    bool HasIndexTableTargets() const;
-    TVector<ITarget*> GetIndexTargets(const TString& tableSrcPath) const; // IndexTable targets of the table
->>>>>>> be0de52ea21 (fix replication : stop an indexed ROW table when one of its targets fails (#62666))
     TVector<TString> GetTargetTablePaths() const;
 
     bool IsExpectedTargetDiscoverer(const TActorId& actorId) const;

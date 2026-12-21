@@ -1011,8 +1011,6 @@ public:
                     return result;
                 }
             }
-<<<<<<< HEAD
-=======
             if (AnyOf(alter.GetColumns(), [](const auto& column) {
                 return column.DefaultValue_case() != NKikimrSchemeOp::TColumnDescription::DEFAULTVALUE_NOT_SET;
             })) {
@@ -1020,7 +1018,6 @@ public:
                     "Cannot alter column defaults on replicated table");
                 return result;
             }
->>>>>>> e3d8fe4f1f5 (fix schemeshard : reject column default changes on legacy replicated tables (#62579))
         }
 
         // CDC schema records contain the resulting column name/type/key

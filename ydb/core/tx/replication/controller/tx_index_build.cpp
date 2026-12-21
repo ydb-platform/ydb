@@ -263,8 +263,6 @@ class TController::TTxIndexBuild: public TTxBase {
     }
 
     void Progress(NIceDb::TNiceDb& db) {
-<<<<<<< HEAD
-=======
         const auto isBaseTableAlterPending = [this](const TReplication& replication, const TReplication::ITarget& target) {
             const auto* base = replication.FindBaseTableTarget(target);
             const auto* barrier = base
@@ -272,18 +270,7 @@ class TController::TTxIndexBuild: public TTxBase {
                 : nullptr;
             return barrier && barrier->IsInProgress() && !barrier->IsDestinationSchemaReady();
         };
-        // Without a GLOBAL replication nothing commits the write txs of a join left by an older controller.
-        const bool hasGlobal = AnyOf(Self->Replications, [](const auto& item) {
-            return item.second->GetConfig().GetConsistencySettings().HasGlobal();
-        });
-        const auto dropAbandonedJoin = [&](const auto& build) {
-            if (build.GetPhase() == TBuild::JOINING && !hasGlobal) {
-                Self->GlobalWriteTxs.DropIndexJoin(TRowVersion::FromProto(build.GetJoinVersion()), Self->CommittingTxId);
-                Self->SaveGlobalWriteTxs(db);
-            }
-        };
 
->>>>>>> cacfa41c52a (fix replication : cancel index builds on DONE past barriers of other tables (#63027))
         for (auto& [key, build] : Self->IndexBuilds) {
             auto replication = Self->Find(key.first);
             auto* target = replication ? replication->FindTarget(key.second) : nullptr;
@@ -535,14 +522,6 @@ class TController::TTxIndexReady: public TTxBase {
         indexes.push_back(name);
         Sort(indexes);
         Self->SaveNotReplicatedIndexes(db, Replication->GetId(), *base, indexes, ctx);
-        if (!IsSchemaSync(Replication->GetConfig())) {
-            return;
-        }
-
-        auto* object = Self->FindSchemaObject(*Replication, *base);
-        if (object && SetNotReplicatedIndexes(*object, indexes)) {
-            PersistSchemaObject(db, Replication->GetId(), *object);
-        }
     }
 
 public:

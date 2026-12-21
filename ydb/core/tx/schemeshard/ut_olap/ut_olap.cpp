@@ -4541,16 +4541,28 @@ Y_UNIT_TEST_SUITE(TOlapNaming) {
     // restarts, existing column table local indexes get scheme objects created automatically
     // by the LocalIndexMigrator actor running standard schema operations.
     // Tests both CREATE TABLE inline indexes and ALTER TABLE added indexes.
-    Y_UNIT_TEST(LocalIndexMigration) {
+    // Test MinMax separately because it does not allow changing metadata.
+    Y_UNIT_TEST_TWIN(LocalIndexMigration, IsMinMax) {
         TTestBasicRuntime runtime;
         TTestEnvOptions options;
         TTestEnv env(runtime, options);
+        runtime.GetAppData().FeatureFlags.SetEnableLocalMinMaxIndex(true);
         // Start with flag=false: no scheme objects created
         runtime.GetAppData().FeatureFlags.SetEnableLocalIndexAsSchemeObject(false);
         ui64 txId = 100;
 
         // Table 1: index created via inline schema in CREATE TABLE
-        TestCreateColumnTable(runtime, ++txId, "/MyRoot", R"(
+        const char* inlineIndex = IsMinMax ? R"(
+            ClassName: "MIN_MAX"
+            MinMaxIndex { ColumnId: 2 }
+        )" : R"(
+            ClassName: "BLOOM_FILTER"
+            BloomFilter {
+                ColumnIds: [2]
+                FalsePositiveProbability: 0.01
+            }
+        )";
+        TestCreateColumnTable(runtime, ++txId, "/MyRoot", Sprintf(R"(
             Name: "MigrationTableCreate"
             ColumnShardCount: 1
             Schema {
@@ -4560,12 +4572,11 @@ Y_UNIT_TEST_SUITE(TOlapNaming) {
                 KeyColumnNames: "timestamp"
                 Indexes {
                     Id: 4
-                    Name: "max_key"
-                    ClassName: "MIN_MAX"
-                    MinMaxIndex { ColumnId: 2 }
+                    Name: "key_idx"
+                    %s
                 }
             }
-        )");
+        )", inlineIndex));
         env.TestWaitNotification(runtime, txId);
 
         // Table 2: indexes created via ALTER TABLE
@@ -4580,8 +4591,10 @@ Y_UNIT_TEST_SUITE(TOlapNaming) {
         )");
         env.TestWaitNotification(runtime, txId);
 
-        TestAlterColumnTable(runtime, ++txId, "/MyRoot",
-            AlterUpsertBloomFilterIndex("MigrationTableAlter", "bloom_data", "data", 0.05));
+        const auto alterIndex = IsMinMax
+            ? AlterUpsertMinMaxIndex("MigrationTableAlter", "data_idx", "data")
+            : AlterUpsertBloomFilterIndex("MigrationTableAlter", "data_idx", "data", 0.05);
+        TestAlterColumnTable(runtime, ++txId, "/MyRoot", alterIndex);
         env.TestWaitNotification(runtime, txId);
 
         // Before migration: no scheme object children on either table
@@ -4608,24 +4621,23 @@ Y_UNIT_TEST_SUITE(TOlapNaming) {
             auto descr = DescribePath(runtime, "/MyRoot/MigrationTableCreate");
             TestDescribeResult(descr, {NLs::PathExist, NLs::ChildrenCount(1)});
             const auto& children = descr.GetPathDescription().GetChildren();
-            UNIT_ASSERT_VALUES_EQUAL(children[0].GetName(), "max_key");
+            UNIT_ASSERT_VALUES_EQUAL(children[0].GetName(), "key_idx");
             UNIT_ASSERT_VALUES_EQUAL(children[0].GetPathType(), NKikimrSchemeOp::EPathTypeTableIndex);
         }
 
-        NLocalIndexes::CheckLocalIndexReady(runtime, "/MyRoot/MigrationTableCreate", "max_key",
-            NKikimrSchemeOp::EIndexTypeLocalMinMax, {"key"});
+        const auto indexType = IsMinMax ? NKikimrSchemeOp::EIndexTypeLocalMinMax : NKikimrSchemeOp::EIndexTypeLocalBloomFilter;
+        NLocalIndexes::CheckLocalIndexReady(runtime, "/MyRoot/MigrationTableCreate", "key_idx", indexType, {"key"});
 
         // After migration: ALTER-created index appears as scheme object
         {
             auto descr = DescribePath(runtime, "/MyRoot/MigrationTableAlter");
             TestDescribeResult(descr, {NLs::PathExist, NLs::ChildrenCount(1)});
             const auto& children = descr.GetPathDescription().GetChildren();
-            UNIT_ASSERT_VALUES_EQUAL(children[0].GetName(), "bloom_data");
+            UNIT_ASSERT_VALUES_EQUAL(children[0].GetName(), "data_idx");
             UNIT_ASSERT_VALUES_EQUAL(children[0].GetPathType(), NKikimrSchemeOp::EPathTypeTableIndex);
         }
 
-        NLocalIndexes::CheckLocalIndexReady(runtime, "/MyRoot/MigrationTableAlter", "bloom_data",
-            NKikimrSchemeOp::EIndexTypeLocalBloomFilter, {"data"});
+        NLocalIndexes::CheckLocalIndexReady(runtime, "/MyRoot/MigrationTableAlter", "data_idx", indexType, {"data"});
 
         // Restart again to verify migration is idempotent (no duplicate scheme objects)
         GracefulRestartTablet(runtime, TTestTxConfig::SchemeShard, sender);
@@ -4644,7 +4656,7 @@ Y_UNIT_TEST_SUITE(TOlapNaming) {
         TestAlterColumnTable(runtime, ++txId, "/MyRoot", R"(
             Name: "MigrationTableCreate"
             AlterSchema {
-                DropIndexes: ["max_key"]
+                DropIndexes: ["key_idx"]
             }
         )");
         env.TestWaitNotification(runtime, txId);

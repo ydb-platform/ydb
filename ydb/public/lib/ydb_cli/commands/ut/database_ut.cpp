@@ -363,7 +363,7 @@ Y_UNIT_TEST_SUITE(DatabaseCommands) {
         UNIT_ASSERT_VALUES_EQUAL(f.Service.RemoveConnectionDatabase, "/Root/orders");
         UNIT_ASSERT_VALUES_EQUAL(f.Service.Remove.path(), "/Root/orders");
         const auto& params = f.Service.Remove.operation_params();
-        UNIT_ASSERT_VALUES_EQUAL(params.operation_mode(), Ydb::Operations::OperationParams::SYNC);
+        UNIT_ASSERT(params.operation_mode() == Ydb::Operations::OperationParams::SYNC);
         UNIT_ASSERT_VALUES_EQUAL(params.operation_timeout().seconds(), 30);
     }
 

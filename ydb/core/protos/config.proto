@@ -3095,6 +3095,7 @@ message THiveConfig {
     optional uint64 MaxMovementsOnDataCenterBalancer = 102 [default = 10, (ParamDescription) = "Maximum number of tablet movements per data center balancing iteration. Zero means no limit."];
     optional bool ExcludeSharedCacheFromNodeMemoryUsage = 103 [default = false, (ParamDescription) = "Whether Locals subtract the shared cache consumption from the node memory usage they report. The shared cache is not attributed to tablets and shrinks under memory pressure."];
     optional uint64 NodeRestartPenaltyCooldownSeconds = 104 [default = 600, (ParamDescription) = "Time after the most recent node restart during which the restart count can reduce placement priority, in seconds. Zero disables this penalty."];
+    optional uint32 ReassignRecoveryInflight = 105 [default = 100, (ParamDescription) = "Maximum number of tablets whose pending storage group assignments or storage blocks Hive resumes concurrently after restart. Zero is treated as one."];
 }
 
 message THealthCheckConfig {

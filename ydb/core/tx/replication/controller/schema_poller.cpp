@@ -344,7 +344,7 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
                 const auto& table = AddSeen(TReplication::ETargetKind::Table, src, dst, child);
                 if (table.Finished && !Known.contains(std::make_pair(table.SrcPath, table.Identity))) {
                     SendRequest(TRequest{.Kind = EKind::DescribeTable, .SrcPath = src, .DstPath = dst,
-                        .ObjectIdx = Result->Objects.size() - 1});
+                        .ObjectIdx = Result->Objects.size() - 1, .ListedStep = child.CreatedAt.PlanStep});
                 }
                 break;
             }
@@ -427,6 +427,9 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
             return Fail(TStringBuilder() << "Cannot describe table " << req->SrcPath << ": " << StatusString(result));
         }
 
+        if (DescribeDisputed(*req, result.GetEntry().CreatedAt)) {
+            return;
+        }
         const auto& description = result.GetTableDescription();
         if (const auto index = FindBuildingIndex(description)) {
             // Joined now, the destination index would be ready before its data: the join waits for a later round.
@@ -476,26 +479,8 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
         }
 
         const auto& description = result.GetTopicDescription();
-        // Listing and describe disagree on the topic (a stale side, or another database: TxIds repeat there, steps differ).
-        if (const auto& created = description.GetCreationTimestamp(); created.TxId
-            && (ToString(created.TxId) != Result->Objects[req->ObjectIdx].Identity || created.PlanStep != req->ListedStep))
-        {
-            YDB_LOG_INFO("Topic identity differs between listing and describe",
-                {"path", req->SrcPath},
-                {"listed", TStringBuilder() << req->ListedStep << ':' << Result->Objects[req->ObjectIdx].Identity},
-                {"described", TStringBuilder() << created.PlanStep << ':' << created.TxId});
-            if (req->Backoff.HasMore()) {
-                const ui64 id = NextId++;
-                Schedule(req->Backoff.Next(), new TEvents::TEvWakeup((id << 1) | 1));
-                Waiting.emplace(id, std::move(*req));
-                return;
-            }
-            if (const auto& topic = Result->Objects[req->ObjectIdx]; Known.contains(std::make_pair(topic.SrcPath, topic.Identity))) {
-                KeepUndescribed(*req);
-                return MaybeDone();
-            }
-            // Left out of this round; the round is not a full walk, so the next poll walks again.
-            return Vanished(*req);
+        if (DescribeDisputed(*req, description.GetCreationTimestamp())) {
+            return;
         }
         auto& topic = Result->Objects[req->ObjectIdx];
         const bool known = Known.contains(std::make_pair(topic.SrcPath, topic.Identity));
@@ -837,6 +822,32 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
         Ineligible.insert(failed.ObjectIdx);
         SeenObjects.erase(failed.SrcPath);
         Result->NotReplicatedObjects.push_back({failed.SrcPath, TStringBuilder() << "Cannot describe topic: " << failed.Error, true});
+    }
+
+    // Listing and describe disagree on the object (a stale side, or another database: TxIds repeat there, steps differ).
+    bool DescribeDisputed(TRequest& req, const NYdb::NScheme::TVirtualTimestamp& created) {
+        const auto& seen = Result->Objects[req.ObjectIdx];
+        if (!created.TxId || (ToString(created.TxId) == seen.Identity && created.PlanStep == req.ListedStep)) {
+            return false;
+        }
+        YDB_LOG_INFO("Object identity differs between listing and describe",
+            {"path", req.SrcPath},
+            {"listed", TStringBuilder() << req.ListedStep << ':' << seen.Identity},
+            {"described", TStringBuilder() << created.PlanStep << ':' << created.TxId});
+        if (req.Backoff.HasMore()) {
+            const ui64 id = NextId++;
+            Schedule(req.Backoff.Next(), new TEvents::TEvWakeup((id << 1) | 1));
+            Waiting.emplace(id, std::move(req));
+            return true;
+        }
+        if (Known.contains(std::make_pair(seen.SrcPath, seen.Identity))) {
+            KeepUndescribed(req);
+            MaybeDone();
+            return true;
+        }
+        // Left out of this round; the round is not a full walk, so the next poll walks again.
+        Vanished(req);
+        return true;
     }
 
     // Still listed by the verified source, so not gone; its partitions stay undecided and the next poll walks again.

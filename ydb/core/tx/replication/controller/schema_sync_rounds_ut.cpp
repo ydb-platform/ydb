@@ -153,6 +153,35 @@ bool HasOwnerMark(TSchemaSyncEnv& env, const TString& path) {
     return env.Destination.GetDescription(path).GetPathDescription().GetTable().GetReplicationConfig().HasOwnerPathId();
 }
 
+// Answers each describe of one path with another path's, as an endpoint switched to another database would.
+class TRedirectDescribe: public TActor<TRedirectDescribe> {
+public:
+    TRedirectDescribe(const TActorId& proxy, const TString& from, const TString& to, std::shared_ptr<std::atomic<bool>> armed)
+        : TActor(&TThis::StateWork)
+        , Proxy(proxy)
+        , From(from)
+        , To(to)
+        , Armed(std::move(armed))
+    {
+    }
+
+    STATEFN(StateWork) {
+        if (ev->GetTypeRewrite() == TEvTxUserProxy::EvNavigate && Armed->load()) {
+            auto& describe = *ev->Get<TEvTxUserProxy::TEvNavigate>()->Record.MutableDescribePath();
+            if (describe.GetPath() == From) {
+                describe.SetPath(To);
+            }
+        }
+        TActivationContext::Forward(ev, Proxy);
+    }
+
+private:
+    const TActorId Proxy;
+    const TString From;
+    const TString To;
+    std::shared_ptr<std::atomic<bool>> Armed;
+};
+
 // Lists each topic consumer by its public name with no _ydb_replication_consumer marker, as a federated source may.
 class TUnmarkTopicConsumers: public TDecorator {
 public:
@@ -1608,6 +1637,34 @@ Y_UNIT_TEST_SUITE(SchemaSyncRounds) {
         UNIT_ASSERT_VALUES_EQUAL_C(desc.GetSchemaSync().GetObjectCount(), 1, desc.ShortDebugString());
         UNIT_ASSERT_VALUES_EQUAL_C(desc.GetSchemaSync().ObjectsSize(), 0, desc.ShortDebugString()); // adopted
         UNIT_ASSERT(!DstExists(env, "/Root/dst/fresh"));
+    }
+
+    // A new table described by another database (an endpoint switch mid-walk): its indexes are never joined under it.
+    Y_UNIT_TEST(ForeignTableDescribeDoesNotJoinItsIndexes) {
+        TSchemaSyncEnv env;
+        env.WaitFor([&] { return env.Describe().GetSchemaSync().GetInitialRoundDone(); }, "initial round");
+        env.Exec(env.Source, "CREATE TABLE `/Root/other/t` (key Uint32, value Utf8, PRIMARY KEY (key),"
+            " INDEX extra GLOBAL SYNC ON (value));");
+        auto& source = env.Source.GetRuntime();
+        auto armed = std::make_shared<std::atomic<bool>>(true);
+        source.RegisterService(MakeTxProxyID(), source.Register(
+            new TRedirectDescribe(source.GetLocalServiceId(MakeTxProxyID()), "/Root/src/t", "/Root/other/t", armed)));
+        env.Exec(env.Source, "CREATE TABLE `/Root/src/t` (key Uint32, value Utf8, PRIMARY KEY (key));");
+
+        const auto foreignIndex = [](const NKikimrReplication::TEvDescribeReplicationResult& desc) {
+            return AnyOf(TargetDstPaths(desc), [](const TString& path) { return path.Contains("/extra"); });
+        };
+        for (int i = 0; i < 3; ++i) {
+            const auto desc = env.WaitRound();
+            UNIT_ASSERT_C(!foreignIndex(desc), desc.ShortDebugString());
+            UNIT_ASSERT_C(!TargetDstPaths(desc).contains("/Root/dst/t"), desc.ShortDebugString());
+        }
+
+        armed->store(false);
+        env.WaitFor([&] { return TargetDstPaths(env.Describe()).contains("/Root/dst/t"); }, "table joined");
+        const auto desc = env.WaitRound();
+        UNIT_ASSERT_C(!foreignIndex(desc), desc.ShortDebugString());
+        UNIT_ASSERT(!DstExists(env, "/Root/dst/t/extra"));
     }
 
     // A first walk that leaves a table undescribed is not the discovery: rounds go on while paused and it joins.

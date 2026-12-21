@@ -1826,43 +1826,58 @@ Y_UNIT_TEST_SUITE(KqpVectorIndexes) {
     }
 
     Y_UNIT_TEST(StreamLookupLosesFollowerSnapshotAfterFirstBatch) {
-        auto settings = TKikimrSettings().SetUseRealThreads(false).SetWithSampleTables(false);
+        auto settings = TKikimrSettings().SetUseRealThreads(false).SetWithSampleTables(false).SetEnableForceFollowers(true);
         // Use StreamLookup for the non-covering index's posting table.
         settings.AppConfig.MutableTableServiceConfig()->SetEnableVectorSearchActor(false);
         TKikimrRunner kikimr(settings);
-        auto& server = kikimr.GetTestServer();
-        auto& runtime = *server.GetRuntime();
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
         auto db = kikimr.GetTableClient();
         auto session = kikimr.RunCall([&] { return DoCreateTableAndVectorIndex(db, F_NON_PARTITIONED); });
-        const auto postingShards = GetTableShards(&server, runtime.AllocateEdgeActor(),
-            "/Root/TestTable/index1/indexImplPostingTable");
+        const TString postingPath = "/Root/TestTable/index1/indexImplPostingTable";
+        // StaleRO also reads the level table from a follower before looking up postings.
+        for (const auto& path : {TString("/Root/TestTable/index1/indexImplLevelTable"), postingPath}) {
+            const auto alter = runtime.WaitFuture(session.ExecuteSchemeQuery(TStringBuilder()
+                << "ALTER TABLE `" << path << "` SET (READ_REPLICAS_SETTINGS = \"PER_AZ:1\");"));
+            UNIT_ASSERT_C(alter.IsSuccess(), alter.GetIssues().ToString());
+        }
+        const auto posting = Navigate(runtime, runtime.AllocateEdgeActor(), postingPath,
+            NSchemeCache::TSchemeCacheNavigate::EOp::OpTable)->ResultSet.at(0).TableId.PathId;
+        UNIT_ASSERT(posting);
 
-        TActorId reader;
-        ui64 readId = 0;
-        auto requests = runtime.AddObserver<TEvPipeCache::TEvForward>([&](auto& ev) {
-            auto* forward = ev->Get();
-            if (reader || ev->Recipient != MakePipePerNodeCacheID(true) || !IsIn(postingShards, forward->TabletId)) {
+        THashSet<std::pair<TActorId, ui64>> reads;
+        auto requests = runtime.AddObserver<TEvDataShard::TEvRead>([&](auto& ev) {
+            auto& read = ev->Get()->Record;
+            const auto& table = read.GetTableId();
+            if (TPathId(table.GetOwnerId(), table.GetTableId()) != posting) {
                 return;
             }
-            if (forward->Ev->Type() == TEvDataShard::TEvRead::EventType) {
-                auto& read = static_cast<TEvDataShard::TEvRead*>(forward->Ev.Get())->Record;
-                UNIT_ASSERT(!read.HasVectorTopK());
-                read.SetMaxRows(1);
-            } else if (forward->Ev->Type() == TEvDataShard::TEvReadAck::EventType) {
-                UNIT_ASSERT_VALUES_EQUAL(runtime.FindActorName(ev->Sender), "KQP_STREAM_LOOKUP_ACTOR");
-                const auto& ack = static_cast<TEvDataShard::TEvReadAck*>(forward->Ev.Get())->Record;
-                UNIT_ASSERT_VALUES_EQUAL(ack.GetSeqNo(), 1u);
-                reader = ev->Sender;
-                readId = ack.GetReadId();
-            }
+            auto* shard = dynamic_cast<NDataShard::TDataShard*>(runtime.FindActor(ev->GetRecipientRewrite()));
+            UNIT_ASSERT_C(shard && shard->IsFollower(), "Posting table read did not reach a follower");
+            UNIT_ASSERT_VALUES_EQUAL(runtime.FindActorName(ev->Sender), "KQP_STREAM_LOOKUP_ACTOR");
+            UNIT_ASSERT(!read.HasVectorTopK());
+            // Exhaust the quota after one row so the next batch requires an ACK.
+            read.SetMaxRows(1);
+            reads.emplace(ev->Sender, read.GetReadId());
         });
+        TActorId reader;
+        ui64 readId = 0;
         bool injected = false;
         auto results = runtime.AddObserver<TEvDataShard::TEvReadResult>([&](auto& ev) {
             auto& record = ev->Get()->Record;
-            if (ev->GetRecipientRewrite() != reader || record.GetReadId() != readId) {
+            if (injected || !reads.contains(std::pair{ev->GetRecipientRewrite(), record.GetReadId()})) {
                 return;
             }
             UNIT_ASSERT_VALUES_EQUAL(record.GetStatus().GetCode(), Ydb::StatusIds::SUCCESS);
+            if (!reader && !record.GetFinished()) {
+                UNIT_ASSERT_VALUES_EQUAL(record.GetSeqNo(), 1u);
+                UNIT_ASSERT_VALUES_EQUAL(record.GetRowCount(), 1u);
+                reader = ev->GetRecipientRewrite();
+                readId = record.GetReadId();
+                return;
+            }
+            if (ev->GetRecipientRewrite() != reader || record.GetReadId() != readId) {
+                return;
+            }
             UNIT_ASSERT_VALUES_EQUAL(record.GetSeqNo(), 2u);
             record.Clear();
             record.SetReadId(readId);
@@ -1879,7 +1894,9 @@ Y_UNIT_TEST_SUITE(KqpVectorIndexes) {
                 ORDER BY Knn::CosineDistance(emb, $TargetEmbedding) LIMIT 10;
             )"), TTxControl::BeginTx(TTxSettings::StaleRO()).CommitTx()).ExtractValueSync();
         });
-        UNIT_ASSERT(injected);
+        UNIT_ASSERT_C(!reads.empty(), "No posting table read: " << result.GetIssues().ToString());
+        UNIT_ASSERT_C(reader, "No partial posting table result: " << result.GetIssues().ToString());
+        UNIT_ASSERT_C(injected, "No second posting table result: " << result.GetIssues().ToString());
         UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::ABORTED, result.GetIssues().ToString());
         UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "Posting table lost snapshot");
     }

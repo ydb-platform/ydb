@@ -361,8 +361,8 @@ public:
     virtual void ReplyWithYdbStatus(Ydb::StatusIds::StatusCode status) = 0;
     // Reply using "transport error code"
     virtual void ReplyWithRpcStatus(grpc::StatusCode code, const TString& msg = "", const TString& details = "") = 0;
-    virtual void ReplyWithRpcError(grpc::StatusCode code, const TString& msg, const NYdbGrpc::TGrpcErrorDetails& details) {
-        ReplyWithRpcStatus(code, msg, details.Serialize(code, msg));
+    virtual void ReplyWithRpcError(grpc::StatusCode code, const TString& msg, const NYdbGrpc::TGrpcErrorDetails&) {
+        ReplyWithRpcStatus(code, msg);
     }
     // Auth property from connection
     virtual TVector<TStringBuf> FindClientCert() const = 0;

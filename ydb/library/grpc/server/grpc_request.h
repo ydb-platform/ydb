@@ -221,6 +221,10 @@ public:
         FinishGrpcStatus(grpc::Status(code, msg, details), false);
     }
 
+    void ReplyWithRpcError(grpc::StatusCode code, const TString& msg, const TGrpcErrorDetails& details) override {
+        FinishGrpcStatus(MakeGrpcStatus(code, msg, details), false);
+    }
+
     void ReplyUnauthenticated(const TString& in) override {
         const TString message = in.empty() ? TString("unauthenticated") : TString("unauthenticated, ") + in;
         FinishGrpcStatus(grpc::Status(grpc::StatusCode::UNAUTHENTICATED, message), false);

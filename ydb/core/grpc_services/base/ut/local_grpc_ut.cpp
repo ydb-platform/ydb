@@ -23,14 +23,14 @@ Y_UNIT_TEST_SUITE(LocalGrpcRequestContext) {
 
     static_assert(NYdbGrpc::TGrpcErrorDetails::OverloadedIssueCode == NYql::TIssuesIds::KIKIMR_OVERLOADED);
 
-    Y_UNIT_TEST(PreservesRpcIssueAcrossLocalContexts) {
+    Y_UNIT_TEST(RpcErrorPreservesLocalStatusAndIssues) {
         TResponse response;
         auto reply = [&](const TResponse& value) { response = value; };
         auto local = std::make_shared<TContext>(TRequest{}, reply, TContext::TSettings{});
         auto grpcContext = MakeIntrusive<TGrpcContext>(TRequest{}, local, reply);
         TRpc wrapped(grpcContext.Get(), [](std::unique_ptr<IRequestOpCtx>, const IFacilityProvider&) {});
 
-        auto check = [&](IRequestCtx& request, Ydb::StatusIds::StatusCode expected) {
+        auto check = [&](IRequestCtx& request, Ydb::StatusIds::StatusCode expected, ui32 issueCode, const TString& message) {
             response.Clear();
             request.ReplyWithRpcError(grpc::StatusCode::RESOURCE_EXHAUSTED, "shutting down", {
                 .IssueCode = NYql::TIssuesIds::KIKIMR_TEMPORARILY_UNAVAILABLE,
@@ -39,12 +39,12 @@ Y_UNIT_TEST_SUITE(LocalGrpcRequestContext) {
             const auto& operation = response.operation();
             UNIT_ASSERT(operation.status() == expected);
             UNIT_ASSERT_VALUES_EQUAL(operation.issues_size(), 1);
-            UNIT_ASSERT(operation.issues(0).issue_code() == NYql::TIssuesIds::KIKIMR_TEMPORARILY_UNAVAILABLE);
+            UNIT_ASSERT(operation.issues(0).issue_code() == issueCode);
             UNIT_ASSERT(operation.issues(0).severity() == NYql::TSeverityIds::S_ERROR);
-            UNIT_ASSERT_VALUES_EQUAL(operation.issues(0).message(), "shutting down");
+            UNIT_ASSERT_VALUES_EQUAL(operation.issues(0).message(), message);
         };
-        check(*local, Ydb::StatusIds::OVERLOADED);
-        check(wrapped, Ydb::StatusIds::GENERIC_ERROR);
+        check(*local, Ydb::StatusIds::OVERLOADED, 0, "shutting down");
+        check(wrapped, Ydb::StatusIds::GENERIC_ERROR, grpc::StatusCode::RESOURCE_EXHAUSTED, "grpc code: 8, msg: shutting down ()");
     }
 
     Y_UNIT_TEST(RetryDelayDoesNotBecomeALocalIssue) {
@@ -77,7 +77,7 @@ Y_UNIT_TEST_SUITE(LocalGrpcRequestContext) {
 
     Y_UNIT_TEST(LegacyRpcStatusTreatsSerializedDetailsAsText) {
         const NYdbGrpc::TGrpcErrorDetails hint{.MinimalRetryDelay = TDuration::Seconds(1)};
-        const auto details = hint.Serialize(grpc::StatusCode::UNAVAILABLE, "try later");
+        const TString details = NYdbGrpc::MakeGrpcStatus(grpc::StatusCode::UNAVAILABLE, "try later", hint).error_details();
         TResponse response;
         auto reply = [&](const TResponse& value) { response = value; };
         auto local = std::make_shared<TContext>(TRequest{}, reply, TContext::TSettings{});

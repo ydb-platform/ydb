@@ -1,5 +1,7 @@
 #include "grpc_request.h"
 
+#include <ydb/public/api/protos/ydb_issue_message.pb.h>
+
 #include <google/rpc/error_details.pb.h>
 #include <google/rpc/status.pb.h>
 
@@ -8,37 +10,29 @@ namespace NYdbGrpc {
 const char* GRPC_USER_AGENT_HEADER = "user-agent";
 
 grpc::Status MakeGrpcStatus(grpc::StatusCode code, const TString& message, const TGrpcErrorDetails& details) {
-    return grpc::Status(code, message, details.Serialize(code, message));
-}
-
-Ydb::Issue::IssueMessage TGrpcErrorDetails::MakeIssue(const TString& message) const {
-    constexpr ui32 ErrorSeverity = 1;
-    Ydb::Issue::IssueMessage issue;
-    issue.set_issue_code(IssueCode.value_or(0));
-    issue.set_severity(ErrorSeverity);
-    issue.set_message(message);
-    return issue;
-}
-
-TString TGrpcErrorDetails::Serialize(grpc::StatusCode code, const TString& message) const {
-    if (!IssueCode && !MinimalRetryDelay) {
-        return {};
+    if (!details.IssueCode && !details.MinimalRetryDelay) {
+        return grpc::Status(code, message);
     }
 
     google::rpc::Status status;
     status.set_code(code);
     status.set_message(message);
-    if (MinimalRetryDelay) {
+    if (details.MinimalRetryDelay) {
         google::rpc::RetryInfo retryInfo;
         auto* delay = retryInfo.mutable_retry_delay();
-        delay->set_seconds(MinimalRetryDelay->Seconds());
-        delay->set_nanos(MinimalRetryDelay->NanoSecondsOfSecond());
+        delay->set_seconds(details.MinimalRetryDelay->Seconds());
+        delay->set_nanos(details.MinimalRetryDelay->NanoSecondsOfSecond());
         status.add_details()->PackFrom(retryInfo);
     }
-    if (IssueCode) {
-        status.add_details()->PackFrom(MakeIssue(message));
+    if (details.IssueCode) {
+        constexpr ui32 ErrorSeverity = 1;
+        Ydb::Issue::IssueMessage issue;
+        issue.set_issue_code(*details.IssueCode);
+        issue.set_severity(ErrorSeverity);
+        issue.set_message(message);
+        status.add_details()->PackFrom(issue);
     }
-    return status.SerializeAsString();
+    return grpc::Status(code, message, status.SerializeAsString());
 }
 
 class TStreamAdaptor: public IStreamAdaptor {

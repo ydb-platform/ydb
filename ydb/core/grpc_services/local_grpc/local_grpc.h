@@ -31,11 +31,6 @@ public:
         ReplyWithYdbStatus(Ydb::StatusIds::GENERIC_ERROR);
     }
 
-    void ReplyWithRpcError(grpc::StatusCode, const TString& msg, const NYdbGrpc::TGrpcErrorDetails& details) override {
-        RaiseIssue(NYql::IssueFromMessage(details.MakeIssue(msg)));
-        ReplyWithYdbStatus(Ydb::StatusIds::GENERIC_ERROR);
-    }
-
     TInstant Deadline() const override {
         return BaseRequest_->GetDeadline();
     }

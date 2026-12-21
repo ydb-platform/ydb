@@ -1,7 +1,5 @@
 #pragma once
 
-#include <ydb/public/api/protos/ydb_issue_message.pb.h>
-
 #include <google/protobuf/message.h>
 #include <library/cpp/threading/future/future.h>
 
@@ -26,9 +24,6 @@ struct TGrpcErrorDetails {
 
     std::optional<ui32> IssueCode;
     std::optional<TDuration> MinimalRetryDelay;
-
-    Ydb::Issue::IssueMessage MakeIssue(const TString& message) const;
-    TString Serialize(grpc::StatusCode code, const TString& message) const;
 };
 
 grpc::Status MakeGrpcStatus(grpc::StatusCode code, const TString& message, const TGrpcErrorDetails& details);
@@ -97,8 +92,8 @@ public:
     //! Send grpc error
     virtual void ReplyError(grpc::StatusCode code, const TString& msg, const TString& details = "") = 0;
 
-    virtual void ReplyWithRpcError(grpc::StatusCode code, const TString& msg, const TGrpcErrorDetails& details) {
-        ReplyError(code, msg, details.Serialize(code, msg));
+    virtual void ReplyWithRpcError(grpc::StatusCode code, const TString& msg, const TGrpcErrorDetails&) {
+        ReplyError(code, msg);
     }
 
     //! Returns deadline (server epoch related) if peer set it on its side, or Instanse::Max() otherwise

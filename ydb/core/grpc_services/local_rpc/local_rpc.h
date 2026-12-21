@@ -278,11 +278,6 @@ public:
         ReplyWithYdbStatus(GrpcStatusToYdbStatus(status));
     }
 
-    void ReplyWithRpcError(grpc::StatusCode status, const TString& reason, const NYdbGrpc::TGrpcErrorDetails& details) override {
-        RaiseIssue(NYql::IssueFromMessage(details.MakeIssue(reason)));
-        ReplyWithYdbStatus(GrpcStatusToYdbStatus(status));
-    }
-
     // Unimplemented methods
     void SetStreamingNotify(NYdbGrpc::IRequestContextBase::TOnNextReply&&) override {
         Y_ABORT("Unimplemented for local rpc");

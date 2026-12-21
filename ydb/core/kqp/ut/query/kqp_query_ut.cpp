@@ -769,7 +769,7 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
 
         const auto ydbCounters = kikimr.GetTestServer().GetRuntime()->GetAppData().Counters->FindSubgroup("counters", "ydb");
         UNIT_ASSERT(ydbCounters);
-        const auto hits = ydbCounters->FindNamedCounter("name", "table.query.compilation.fdw_temp_table_plan_hits");
+        const auto hits = ydbCounters->FindNamedCounter("name", "table.query.compilation.generic_plan_hits");
         UNIT_ASSERT(hits);
         enum class EHit { Miss, Exact, GenericPlan };
         auto checkQuery = [&](const TString& query, std::optional<EHit> hit, const char* expected,
@@ -1183,7 +1183,7 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
             UNIT_ASSERT_C(create.IsSuccess(), create.GetIssues().ToString());
         }
         const auto ydbCounters = kikimr.GetTestServer().GetRuntime()->GetAppData().Counters->FindSubgroup("counters", "ydb");
-        const auto hits = ydbCounters->FindNamedCounter("name", "table.query.compilation.fdw_temp_table_plan_hits");
+        const auto hits = ydbCounters->FindNamedCounter("name", "table.query.compilation.generic_plan_hits");
         UNIT_ASSERT(hits);
         auto select = [&](TStringBuf name, ui64 expectedHits) {
             const auto before = hits->Val();
@@ -1330,7 +1330,7 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
         }
         // Implicit qualifiers also stay logical when a different physical table is bound.
         const auto counters = kikimr.GetTestServer().GetRuntime()->GetAppData().Counters->FindSubgroup("counters", "ydb");
-        const auto hits = counters->FindNamedCounter("name", "table.query.compilation.fdw_temp_table_plan_hits");
+        const auto hits = counters->FindNamedCounter("name", "table.query.compilation.generic_plan_hits");
         UNIT_ASSERT(hits);
         auto checkQualified = [&](const char* right, const char* expected, ui64 expectedHits) {
             const auto sql = text({"tmp_1", right}, TStringBuilder() << "SELECT " << b0 << ".v, " << b1

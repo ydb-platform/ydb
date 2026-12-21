@@ -244,7 +244,7 @@ void TKqpCountersBase::Init() {
     CreateYdbTxKindCounters(TKqpTransactionInfo::EKind::WriteOnly, "write_only");
     CreateYdbTxKindCounters(TKqpTransactionInfo::EKind::ReadWrite, "read_write");
 
-    GenericPlanHits = YdbGroup->GetNamedCounter("name", "table.query.compilation.fdw_temp_table_plan_hits", true);
+    GenericPlanHits = YdbGroup->GetNamedCounter("name", "table.query.compilation.generic_plan_hits", true);
     CompileQueryCacheHits = YdbGroup->GetNamedCounter("name", "table.query.compilation.cache_hits", true);
     CompileQueryCacheMisses = YdbGroup->GetNamedCounter("name", "table.query.compilation.cache_misses", true);
 

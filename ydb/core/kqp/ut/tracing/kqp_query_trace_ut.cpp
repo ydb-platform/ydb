@@ -1000,7 +1000,7 @@ Y_UNIT_TEST_SUITE(TKqpQueryTrace) {
                 return reuse ? WaitForExternalTrace(runtime, traceparent, {"Compile query"})
                              : WaitForExternalTrace(runtime, traceparent, {"Compile query", "Compile physical query", "Build explain plan"});
             });
-            const auto* hit = FindAttribute(*FindSpan(trace, "Compile query"), "ydb.compile.fdw_temp_table_plan_hit");
+            const auto* hit = FindAttribute(*FindSpan(trace, "Compile query"), "ydb.compile.generic_plan_hit");
             UNIT_ASSERT_VALUES_EQUAL_C(hit && hit->value().bool_value(), reuse, trace.PrintTraces());
             UNIT_ASSERT_VALUES_EQUAL_C(FindSpan(trace, "Compile physical query") != nullptr, !reuse, trace.PrintTraces());
         };

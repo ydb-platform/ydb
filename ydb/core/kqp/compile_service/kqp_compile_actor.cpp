@@ -1,4 +1,5 @@
 #include "kqp_compile_service.h"
+#include "kqp_generic_plan_lookup.h"
 #include <ydb/core/kqp/common/warmup/warmup.h>
 
 #include <ydb/core/kqp/tracing/kqp_compile_trace.h>
@@ -10,7 +11,6 @@
 #include <ydb/core/kqp/counters/kqp_counters.h>
 #include <ydb/core/kqp/gateway/kqp_metadata_loader.h>
 #include <ydb/core/kqp/host/kqp_host.h>
-#include <ydb/core/kqp/opt/kqp_generic_plan.h>
 #include <ydb/core/path_aliasing/path_normalizer.h>
 #include <ydb/core/kqp/session_actor/kqp_worker_common.h>
 #include <ydb/core/kqp/sql/translator.h>
@@ -221,7 +221,7 @@ public:
         AsyncCompileResult.Reset();
         AsyncSplitResult.Reset();
         KqpHost.Reset();
-        Planner.reset();
+        PlanLookup.reset();
         Gateway.Reset();
         span.EndOk();
     }
@@ -376,7 +376,7 @@ private:
             Config, collect, TempTablesState, FederatedQuerySetup, CompileActorSpan.GetTraceId(), TraceParentProvider(), mode);
     }
 
-    std::shared_ptr<TGenericPlanner> MakeGenericPlanner() const {
+    std::shared_ptr<TGenericPlanLookup> MakePlanLookup() const {
         if (!GenericPlan) {
             return {};
         }
@@ -389,10 +389,10 @@ private:
         if (!bindings) {
             return {}; // The SQL translator reports invalid bindings on the regular compilation path.
         }
-        return std::make_shared<TGenericPlanner>(GenericPlan, std::move(bindings), pragma->Rest);
+        return std::make_shared<TGenericPlanLookup>(GenericPlan, std::move(bindings), pragma->Rest);
     }
 
-    TGenericPlanner::TTableLoader PlanTableLoader() {
+    TGenericPlanLookup::TTableLoader PlanTableLoader() {
         auto loader = MakeMetadataLoader(TKqpTableMetadataLoader::EStatisticsMode::Deferred);
         return {
             [this, loader](const TString& path) {
@@ -446,11 +446,11 @@ private:
                 prepareSettings.ConcurrentResults = false;
                 [[fallthrough]];
             case NKikimrKqp::QUERY_TYPE_SQL_GENERIC_CONCURRENT_QUERY:
-                Planner = MakeGenericPlanner();
-                if (Planner) {
+                PlanLookup = MakePlanLookup();
+                if (PlanLookup) {
                     // Lookup needs only metadata. Create the gateway and compiler contexts on a miss.
-                    prepareSettings.GenericPlanner = Planner;
-                    AsyncCompileResult = TGenericPlanner::ReuseOrPrepare(Planner, PlanTableLoader(), QueryRef.Text,
+                    prepareSettings.GenericPlanner = PlanLookup;
+                    AsyncCompileResult = TGenericPlanLookup::ReuseOrPrepare(PlanLookup, PlanTableLoader(), QueryRef.Text,
                         CompileTrace, [this, prepareSettings] {
                             return GetHost().PrepareGenericQuery(QueryRef, prepareSettings);
                         });
@@ -494,7 +494,7 @@ private:
         Config->FeatureFlags.SetDisablePgCompatibility(QueryId.DisablePgCompatibility());
 
         KqpHost.Reset();
-        Planner.reset();
+        PlanLookup.reset();
 
         IKqpHost::TPrepareSettings prepareSettings;
         prepareSettings.DocumentApiRestricted = QueryId.Settings().DocumentApiRestricted;
@@ -608,7 +608,7 @@ private:
         if (GenericPlan && KqpCompileResult->Status == Ydb::StatusIds::SUCCESS) {
             responseEv->CapturedGenericPlan = std::move(GenericPlanResult.Captured);
         }
-        responseEv->TableBindings = Planner || (KqpHost && KqpHost->HasTableBindings());
+        responseEv->TableBindings = PlanLookup || (KqpHost && KqpHost->HasTableBindings());
         responseEv->ReplayMessage = std::move(ReplayMessage);
         ReplayMessage = std::nullopt;
         ReplayMessageUserView = std::nullopt;
@@ -617,7 +617,7 @@ private:
         stats.FromCache = GenericPlanResult.Reused && KqpCompileResult->Status == Ydb::StatusIds::SUCCESS;
         if (stats.FromCache) {
             Counters->ReportGenericPlanHit(DbCounters);
-            CompileActorSpan.Attribute("ydb.compile.fdw_temp_table_plan_hit", true);
+            CompileActorSpan.Attribute("ydb.compile.generic_plan_hit", true);
         }
         stats.DurationUs = (TInstant::Now() - StartTime).MicroSeconds();
         stats.CpuTimeUs = CompileCpuTime.MicroSeconds();
@@ -697,8 +697,8 @@ private:
         }
 
         auto kqpResult = std::move(AsyncCompileResult->GetResult());
-        if (Planner) {
-            GenericPlanResult = Planner->TakeResult();
+        if (PlanLookup) {
+            GenericPlanResult = PlanLookup->TakeResult();
         }
         // Native frontend fallback can switch optimizers during asynchronous
         // preparation, after the initial Prepare call has returned.
@@ -936,7 +936,7 @@ private:
     bool UsePessimisticLocks;
     TOptimizerInput OptimizerInput;
     std::shared_ptr<const TGenericPlanSettings> GenericPlan;
-    std::shared_ptr<TGenericPlanner> Planner;
+    std::shared_ptr<TGenericPlanLookup> PlanLookup;
     TGenericPlanResult GenericPlanResult;
 };
 

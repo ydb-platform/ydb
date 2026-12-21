@@ -2754,6 +2754,8 @@ namespace NKikimr {
             Hull = std::make_shared<THull>(Db->LsnMngr, PDiskCtx, HugeBlobCtx, MinHugeBlobInBytes,
                 Db->SkeletonID, Config->BalancingEnableDelete, std::move(*ev->Get()->Uncond),
                 TActivationContext::ActorSystem(), Config->BarrierValidation, Db->HugeKeeperID);
+            // A generation change may have arrived during local recovery.
+            Hull->UpdateBarrierGroupInfo(GInfo);
             ActiveActors.Insert(Hull->RunHullServices(Config, HullLogCtx, Db->SyncLogFirstLsnToKeep,
                 Db->LoggerID, Db->LogCutterID, ctx), ctx, NKikimrServices::BLOBSTORAGE);
 
@@ -3258,6 +3260,7 @@ namespace NKikimr {
             // Save locally
             GInfo = msg->NewInfo;
             if (Hull) {
+                Hull->UpdateBarrierGroupInfo(GInfo);
                 ApplyHugeBlobSize(ctx);
             }
             LeaderState.AdvanceGeneration(msg->NewVDiskId);
@@ -3377,7 +3380,7 @@ namespace NKikimr {
             // generation independent self VDisk Id
             auto genIndSelfVDiskId = SelfVDiskId;
             genIndSelfVDiskId.GroupGeneration = -1;
-            LocalDbRecoveryID = ctx.Register(CreateDatabaseLocalRecoveryActor(VCtx, Config, genIndSelfVDiskId, SelfId(),
+            LocalDbRecoveryID = ctx.Register(CreateDatabaseLocalRecoveryActor(VCtx, GInfo, Config, genIndSelfVDiskId, SelfId(),
                 *SkeletonFrontIDPtr, Arena));
             ActiveActors.Insert(LocalDbRecoveryID, __FILE__, __LINE__, ctx, NKikimrServices::BLOBSTORAGE);
             UpdateWhiteboard(ctx);

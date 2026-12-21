@@ -159,7 +159,7 @@ namespace NKikimr {
                 const TMemRecBarrier& memRec = iter;
                 if (next.TabletId != key.TabletId || next.Channel != key.Channel) {
                     break;
-                } else if (memRec.Ingress.IsQuorum(Snap.HullCtx->IngressCache.Get())) {
+                } else if (memRec.Ingress.IsQuorum(Snap.BarriersSnap.GetGroupInfo())) {
                     const bool hadBefore = next.Hard ? pb->HasHard() : pb->HasSoft();
                     auto *value = next.Hard ? pb->MutableHard() : pb->MutableSoft();
                     if (IsForward || !hadBefore ||

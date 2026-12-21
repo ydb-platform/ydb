@@ -497,32 +497,10 @@ namespace NKikimr {
         return ingress;
     }
 
-    bool TBarrierIngress::IsQuorum(const TIngressCache *cache) const {
-        /*
-           BlobStorage Group
-           fd -- fail domain, i.e. rack
-           0, 1, 2, etc -- vdisk order number
-
-            fd0     fd1     fd2     fd3
-           +---+   +---+   +---+   +---+
-           | 0 |   | 2 |   | 4 |   | 6 |
-           +---+   +---+   +---+   +---+
-           +---+   +---+   +---+   +---+
-           | 1 |   | 3 |   | 5 |   | 7 |
-           +---+   +---+   +---+   +---+
-
-           When we syncronize barriers, we synchronize keep/dontkeep flags.
-           Our purpose is _not to miss these flags_. How to achieve this?
-           We need that barrier record were present at 'majority' of disks.
-           What is 'majority'? Simple TotalVDisks / 2 + 1 is not enough
-           because of our data layout (we put each part in its own faildomain).
-           So, we need majority in _terms of faildomains_, i.e. number of fully
-           synced racks minus handoff parts.
-         */
-
-        auto& topology = *cache->Topology;
-        auto synced = TBlobStorageGroupInfo::TGroupVDisks::CreateFromMask(&topology, Data & cache->BarrierIngressValueMask);
-        return TBlobStorageGroupInfo::CheckGeometryQuorumForGroup(synced);
+    bool TBarrierIngress::IsQuorum(const TBlobStorageGroupInfo& info) const {
+        // Use the same metadata quorum as DSProxy CollectGarbage.
+        const auto synced = TBlobStorageGroupInfo::TGroupVDisks::CreateFromMask(&info.GetTopology(), Data);
+        return info.CheckQuorumForGroup(synced);
     }
 
     TString TBarrierIngress::ToString(const TIngressCache *cache) const {

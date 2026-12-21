@@ -511,10 +511,26 @@ namespace NKikimr {
             UNIT_ASSERT(cache->BarrierIngressDomainMask == 0x3);
         }
 
+        Y_UNIT_TEST(BarrierIngressQuorumUsesIncludedRealm) {
+            using TDC = NKikimrBlobStorage::TDataCenterState;
+            for (ui32 included = 0; included < 3; ++included) {
+                TBlobStorageGroupInfo::TDynamicInfo dynamic(TGroupId::Zero(), 1);
+                dynamic.Mirror3dcState = {NKikimrBlobStorage::TGroupState::DC_SOLO_INV1,
+                    {TDC::EXCLUDED, TDC::EXCLUDED, TDC::EXCLUDED}};
+                dynamic.Mirror3dcState.FailRealmStates[included] = TDC::INCLUDED;
+                TBlobStorageGroupInfo info(TBlobStorageGroupInfo::TTopology(
+                    TBlobStorageGroupType::ErasureMirror3dc, 3, 3, 1), std::move(dynamic), "");
+                const ui32 active = 0b111u << (included * 3);
+                UNIT_ASSERT(TBarrierIngress::CreateFromRaw(active).IsQuorum(info));
+                for (ui32 disk = 0; disk < 3; ++disk) {
+                    const ui32 missing = 1u << (included * 3 + disk);
+                    UNIT_ASSERT(!TBarrierIngress::CreateFromRaw(0x1ffu ^ missing).IsQuorum(info));
+                }
+            }
+        }
+
         Y_UNIT_TEST(BarrierIngressQuorumBasic4Plus2_8_1) {
             TBlobStorageGroupInfo info(TBlobStorageGroupType::Erasure4Plus2Block, 1, 8);
-            TVDiskID vdisk(TGroupId::Zero(), 1, 0, 4 /*domain*/, 0 /*vdisk*/);
-            TIngressCachePtr cache = TIngressCache::Create(info.PickTopology(), vdisk);
 
             TBarrierIngress i1(2);
             TBarrierIngress i2(5);
@@ -524,33 +540,33 @@ namespace NKikimr {
             TBarrierIngress::Merge(merged, i1);
             TBarrierIngress::Merge(merged, i2);
             TBarrierIngress::Merge(merged, i3);
-            UNIT_ASSERT(!merged.IsQuorum(cache.Get()));
+            UNIT_ASSERT(!merged.IsQuorum(info));
 
             TBarrierIngress i4(ui8(0));
             TBarrierIngress::Merge(merged, i4);
-            UNIT_ASSERT(!merged.IsQuorum(cache.Get()));
+            UNIT_ASSERT(!merged.IsQuorum(info));
 
             TBarrierIngress::Merge(merged, i4);
             TBarrierIngress::Merge(merged, i1);
             TBarrierIngress::Merge(merged, i2);
             TBarrierIngress::Merge(merged, i3);
-            UNIT_ASSERT(!merged.IsQuorum(cache.Get()));
+            UNIT_ASSERT(!merged.IsQuorum(info));
 
             TBarrierIngress i5(1);
             TBarrierIngress::Merge(merged, i5);
-            UNIT_ASSERT(!merged.IsQuorum(cache.Get()));
+            UNIT_ASSERT(!merged.IsQuorum(info));
 
             TBarrierIngress i6(3);
             TBarrierIngress::Merge(merged, i6);
-            UNIT_ASSERT(merged.IsQuorum(cache.Get()));
+            UNIT_ASSERT(merged.IsQuorum(info));
 
             TBarrierIngress i7(7);
             TBarrierIngress::Merge(merged, i7);
-            UNIT_ASSERT(merged.IsQuorum(cache.Get()));
+            UNIT_ASSERT(merged.IsQuorum(info));
 
             TBarrierIngress i8(4);
             TBarrierIngress::Merge(merged, i8);
-            UNIT_ASSERT(merged.IsQuorum(cache.Get()));
+            UNIT_ASSERT(merged.IsQuorum(info));
         }
 
         Y_UNIT_TEST(IngressPrintDistribution) {

@@ -43,7 +43,6 @@ namespace NKikimr {
                 , MyFailDomainOrderNumber(Top->GetFailDomainOrderNumber(selfVDisk))
                 , IncludeMyFailDomain(includeMyFailDomain)
                 , SyncedDisks(Top.get())
-                , Erasure(Top->GType.GetErasure())
             {
             }
 
@@ -54,17 +53,13 @@ namespace NKikimr {
                 }
             }
 
-            bool HasQuorum() const {
-                return TBlobStorageGroupInfo::CheckGeometryQuorumForGroup(SyncedDisks);
-            }
-
             bool HasQuorum(const TBlobStorageGroupInfo& info) const {
-                if (info.Type.GetErasure() == TBlobStorageGroupType::ErasureMirror3dc
-                        && info.GetTopology().GetTotalFailRealmsNum() == 3) {
-                    return info.CheckQuorumForGroup(SyncedDisks);
+                // Only mirror-3-dc restarts the GUID survey on a generation change.
+                // Other schemes keep replies on the original survey topology.
+                if (Top.get() != &info.GetTopology() && info.Type.GetErasure() != TBlobStorageGroupType::ErasureMirror3dc) {
+                    return TBlobStorageGroupInfo::CheckGeometryQuorumForGroup(SyncedDisks);
                 }
-                // Ordinary groups keep their tracker and collected replies across generation changes.
-                return HasQuorum();
+                return info.CheckQuorumForGroup(SyncedDisks);
             }
 
             void ResetTopology(const TBlobStorageGroupInfo& info) {
@@ -93,9 +88,6 @@ namespace NKikimr {
             const bool IncludeMyFailDomain;
             TQuorumTrackerDebug Debug;
             TBlobStorageGroupInfo::TGroupVDisks SyncedDisks;
-
-        public:
-            const TBlobStorageGroupType::EErasureSpecies Erasure;
         };
 
     } // NSync

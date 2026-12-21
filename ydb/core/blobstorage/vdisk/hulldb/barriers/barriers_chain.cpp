@@ -72,7 +72,7 @@ namespace NKikimr {
         // TBarrierChain
         ////////////////////////////////////////////////////////////////////////////////////////////
         void TBarrierChain::Update(
-                const TIngressCache *ingrCache,
+                const TBlobStorageGroupInfo& info,
                 bool gcOnlySynced,
                 const TKeyBarrier &key,
                 const TMemRecBarrier &memRec)
@@ -92,21 +92,39 @@ namespace NKikimr {
                 TBarrierIngress::Merge(val.Ingress, memRec.Ingress);
             }
 
-            const bool noSync = !gcOnlySynced;
-            if (val.Ingress.IsQuorum(ingrCache) || noSync || key.Hard) {
-                if (CurrentBarrier.Empty() ||
-                        std::make_tuple(CurrentBarrier->CollectGen, CurrentBarrier->CollectStep) <=
-                        std::make_tuple(val.BarrierValue.CollectGen, val.BarrierValue.CollectStep)) {
+            if (!gcOnlySynced || key.Hard || val.Ingress.IsQuorum(info)) {
+                Advance({key.Gen, key.GenCounter, val.BarrierValue.CollectGen, val.BarrierValue.CollectStep});
+            }
+        }
 
-                    CurrentBarrier = TCurrentBarrier(key.Gen, key.GenCounter, val.BarrierValue.CollectGen,
-                            val.BarrierValue.CollectStep);
-                    // remove prevs
-                    for (auto b = Chain.begin(); b->first < it->first; b = Chain.begin()) {
-                        Chain.erase(b);
-                    }
-                } else {
-                    // TODO: tablet invalidates blobstorage contract
+        TMaybe<TCurrentBarrier> TBarrierChain::FindNewQuorum(const TBlobStorageGroupInfo& info) const {
+            // A change of realm roles can complete a pending command without another sync.
+            // Never undo a barrier that has already been applied.
+            for (auto it = Chain.rbegin(); it != Chain.rend(); ++it) {
+                const auto& [id, value] = *it;
+                if (CurrentBarrier && !(TTabletCmdId(CurrentBarrier->Gen, CurrentBarrier->GenCounter) < id)) {
+                    break;
                 }
+                if (CurrentBarrier && std::tie(CurrentBarrier->CollectGen, CurrentBarrier->CollectStep) >
+                        std::tie(value.BarrierValue.CollectGen, value.BarrierValue.CollectStep)) {
+                    continue;
+                }
+                if (value.Ingress.IsQuorum(info)) {
+                    return TCurrentBarrier(id.Gen, id.GenCounter, value.BarrierValue.CollectGen, value.BarrierValue.CollectStep);
+                }
+            }
+            return {};
+        }
+
+        void TBarrierChain::Advance(const TCurrentBarrier& barrier) {
+            if (CurrentBarrier && std::tie(CurrentBarrier->CollectGen, CurrentBarrier->CollectStep) >
+                    std::tie(barrier.CollectGen, barrier.CollectStep)) {
+                return;
+            }
+            CurrentBarrier = barrier;
+            const TTabletCmdId id(barrier.Gen, barrier.GenCounter);
+            while (!Chain.empty() && Chain.begin()->first < id) {
+                Chain.erase(Chain.begin());
             }
         }
 

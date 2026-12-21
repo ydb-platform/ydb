@@ -60,8 +60,7 @@ namespace NKikimr {
             TIndexRecordMerger<TKeyBarrier, TMemRecBarrier> merger(hullDs->HullCtx->VCtx->Top->GType);
             auto callback = [&] (TKeyBarrier key, auto* merger) -> bool {
                 const TMemRecBarrier& memRec = merger->GetMemRec();
-                if (!hullDs->HullCtx->GCOnlySynced || memRec.Ingress.IsQuorum(hullDs->HullCtx->IngressCache.Get()) ||
-                        key.Hard) {
+                if (!hullDs->HullCtx->GCOnlySynced || key.Hard || memRec.Ingress.IsQuorum(snapshot.GetGroupInfo())) {
                     Update(key.TabletId, key.Channel, key.Hard, memRec.CollectGen, memRec.CollectStep);
                 }
                 return true;

@@ -71,10 +71,12 @@ namespace NKikimr {
 
             ///////////////////////////////////////////////////////////////////////////////////////
             void Update(
-                const TIngressCache *ingrCache,
+                const TBlobStorageGroupInfo& info,
                 bool gcOnlySynced,
                 const TKeyBarrier &key,
                 const TMemRecBarrier &memRec);
+            TMaybe<TCurrentBarrier> FindNewQuorum(const TBlobStorageGroupInfo& info) const;
+            void Advance(const TCurrentBarrier& barrier);
             TMaybe<TCurrentBarrier> GetBarrier() const {
                 return CurrentBarrier;
             }

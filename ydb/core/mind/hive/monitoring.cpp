@@ -4068,7 +4068,6 @@ public:
         ui64 tablets = 0;
         ui64 runningTablets = 0;
         ui64 aliveNodes = 0;
-        THashMap<ui32, TVector<TTabletsRunningInfo>> tabletsByNodeByType;
 
         TSet<TTabletTypes::EType> reassignTabletTypes;
 
@@ -4092,30 +4091,6 @@ public:
             }
             if (!pr.second.IsUnknown()) {
                 ++nodes;
-            }
-            auto& tabletsByType = tabletsByNodeByType[pr.first];
-            tabletsByType.reserve(Self->SeenTabletTypes.size());
-            for (auto tabletType : Self->SeenTabletTypes) {
-                tabletsByType.emplace_back(pr.first, tabletType);
-                auto& current = tabletsByType.back();
-                current.MaxCount = pr.second.GetMaxCountForTabletType(tabletType);
-                if (auto itAvailability = pr.second.TabletAvailability.find(tabletType); itAvailability != pr.second.TabletAvailability.end()) {
-                    current.Explicit = itAvailability->second.IsSet;
-                }
-                auto tabletsRunningIt = pr.second.TabletsRunningByType.find(tabletType);
-                if (tabletsRunningIt == pr.second.TabletsRunningByType.end()) {
-                    continue;
-                }
-                for (const auto* tablet : tabletsRunningIt->second) {
-                    if (tablet == nullptr) {
-                        continue;
-                    }
-                    if (tablet->IsLeader()) {
-                        ++current.LeaderCount;
-                    } else {
-                        ++current.FollowerCount;
-                    }
-                }
             }
         }
 
@@ -4214,14 +4189,29 @@ public:
                 jsonNode["Running"] = node.Tablets[TTabletInfo::EVolatileState::TABLET_VOLATILE_STATE_RUNNING].size();
                 {
                     TString types;
-                    auto nodeTabletTypes = tabletsByNodeByType.find(node.Id);
-                    if (nodeTabletTypes != tabletsByNodeByType.end()) {
-                        for (auto it = nodeTabletTypes->second.begin(); it != nodeTabletTypes->second.end(); ++it) {
-                            if (!types.empty()) {
-                                types += ' ';
-                            }
-                            types += it->ToHTML();
+                    for (auto tabletType : Self->SeenTabletTypes) {
+                        TTabletsRunningInfo current(node.Id, tabletType);
+                        current.MaxCount = node.GetMaxCountForTabletType(tabletType);
+                        if (auto it = node.TabletAvailability.find(tabletType); it != node.TabletAvailability.end()) {
+                            current.Explicit = it->second.IsSet;
                         }
+                        if (auto it = node.TabletsRunningByType.find(tabletType); it != node.TabletsRunningByType.end()) {
+                            for (const auto* tablet : it->second) {
+                                if (tablet == nullptr) {
+                                    continue;
+                                }
+                                if (tablet->IsLeader()) {
+                                    ++current.LeaderCount;
+                                } else {
+                                    ++current.FollowerCount;
+                                }
+                            }
+                        }
+
+                        if (!types.empty()) {
+                            types += ' ';
+                        }
+                        types += current.ToHTML();
                     }
                     jsonNode["Types"] = types;
                 }

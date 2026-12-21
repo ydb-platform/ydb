@@ -183,8 +183,6 @@ message DescribeReplicationResult {
         uint64 object_count = 5;
         // Tracked objects that are not active, and active ones kept at DONE with not replicated indexes or an issue.
         repeated Object objects = 6;
-        reserved 7;
-        reserved "not_replicated";
         // Objects in scope that are not replicated, identified by source path, with reasons: other kinds, nested databases, indexes of kinds not followed.
         repeated NotReplicatedObject not_replicated_objects = 8;
     }

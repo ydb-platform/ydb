@@ -16,7 +16,6 @@
 #include <ydb/core/formats/arrow/arrow_batch_builder.h>
 #include <ydb/core/protos/table_stats.pb.h>
 #include <ydb/core/protos/long_tx_service_config.pb.h>
-#include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/scheme/scheme_types_proto.h>
 #include <ydb/library/testlib/helpers.h>
 #include <yql/essentials/ast/yql_ast_escaping.h>
@@ -4613,7 +4612,7 @@ Y_UNIT_TEST_SUITE(TOlapNaming) {
         GracefulRestartTablet(runtime, TTestTxConfig::SchemeShard, sender);
 
         // The migrator runs schema operations asynchronously; allow time for
-        // TEvAllocateTxId / TEvModifySchemeTransaction / TEvNotifyTxCompletion round-trips.
+        // TxId allocation, local index registration and transaction completion.
         runtime.SimulateSleep(TDuration::Seconds(5));
 
         // After migration: inline-created index appears as scheme object
@@ -4686,15 +4685,11 @@ Y_UNIT_TEST_SUITE(TOlapNaming) {
         TestAlterColumnTable(runtime, ++txId, "/MyRoot", AlterUpsertBloomFilterIndex("Table", "value_idx", "value", 0.01));
         env.TestWaitNotification(runtime, txId);
 
-        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> migration(runtime, [](const auto& ev) {
-            const auto& record = ev->Get()->Record;
-            return record.TransactionSize() == 1 && record.GetTransaction(0).GetInternal()
-                && record.GetTransaction(0).GetOperationType() == NKikimrSchemeOp::ESchemeOpAlterColumnTable;
-        });
+        TBlockEvents<TEvPrivate::TEvRegisterColumnTableLocalIndex> migration(runtime);
         flags.SetEnableLocalIndexAsSchemeObject(true);
         GracefulRestartTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
         runtime.WaitFor("local index migration proposal", [&] { return !migration.empty(); });
-        const auto migrationTxId = migration.front()->Get()->Record.GetTxId();
+        const auto migrationTxId = static_cast<ui64>(migration.front()->Get()->TxId);
 
         TestAlterColumnTable(runtime, ++txId, "/MyRoot", R"(Name: "Table" AlterSchema { DropIndexes: "value_idx" })");
         env.TestWaitNotification(runtime, txId);

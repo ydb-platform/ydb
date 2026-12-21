@@ -116,11 +116,6 @@ private:
             {"remaining", PendingItems.size() - 1},
         );
 
-        // Create and send ModifySchemeTransaction
-        auto request = MakeHolder<TEvSchemeShard::TEvModifySchemeTransaction>();
-        auto& record = request->Record;
-        record.SetTxId(static_cast<ui64>(txId));
-
         // Extract table name from working directory
         auto pathParts = SplitPath(item.WorkingDir);
         if (pathParts.empty()) {
@@ -147,21 +142,20 @@ private:
         pathParts.pop_back();
         TString parentDir = JoinPath(pathParts);
 
-        auto& modifyScheme = *record.AddTransaction();
-        modifyScheme.SetWorkingDir(parentDir);
-        modifyScheme.SetInternal(true);
-        modifyScheme.SetFailOnExist(false);
-
+        THolder<IEventBase> request;
         if (const auto* columnIndex = std::get_if<TLocalIndexMigrationItem::TColumnIndex>(&item.Index)) {
-            modifyScheme.SetOperationType(NKikimrSchemeOp::ESchemeOpAlterColumnTable);
-
-            auto& alterColumnTable = *modifyScheme.MutableAlterColumnTable();
-            alterColumnTable.SetName(tableName);
-
-            auto& registration = *alterColumnTable.MutableRegisterLocalIndex();
-            columnIndex->TablePathId.ToProto(registration.MutableTablePathId());
-            registration.SetIndexId(columnIndex->Id);
+            request.Reset(new TEvPrivate::TEvRegisterColumnTableLocalIndex(
+                txId, columnIndex->TablePathId, columnIndex->Id, std::move(parentDir), std::move(tableName)));
         } else {
+            auto modifyRequest = MakeHolder<TEvSchemeShard::TEvModifySchemeTransaction>();
+            auto& record = modifyRequest->Record;
+            record.SetTxId(static_cast<ui64>(txId));
+
+            auto& modifyScheme = *record.AddTransaction();
+            modifyScheme.SetWorkingDir(parentDir);
+            modifyScheme.SetInternal(true);
+            modifyScheme.SetFailOnExist(false);
+
             // Row table: register the scheme object only; ByKeyFilterPrefixes already exists.
             modifyScheme.SetOperationType(NKikimrSchemeOp::ESchemeOpAlterTable);
             auto& alterTable = *modifyScheme.MutableAlterTable();
@@ -177,6 +171,7 @@ private:
             if (cfg.HasBloomFilterDescription()) {
                 *indexDesc.MutableBloomFilterDescription() = cfg.GetBloomFilterDescription();
             }
+            request.Reset(modifyRequest.Release());
         }
 
         AwaitingRequests.emplace(txId, std::move(item));
@@ -262,6 +257,27 @@ private:
 };
 
 } // anonymous namespace
+
+void TSchemeShard::Handle(TEvPrivate::TEvRegisterColumnTableLocalIndex::TPtr& ev, const TActorContext& ctx) {
+    const auto& registration = *ev->Get();
+    auto request = MakeHolder<TEvSchemeShard::TEvModifySchemeTransaction>();
+    auto& record = request->Record;
+    record.SetTxId(static_cast<ui64>(registration.TxId));
+
+    auto& transaction = *record.AddTransaction();
+    transaction.SetWorkingDir(registration.WorkingDir);
+    transaction.SetInternal(true);
+    transaction.SetFailOnExist(false);
+    transaction.SetOperationType(NKikimrSchemeOp::ESchemeOpAlterColumnTable);
+    auto& alter = *transaction.MutableAlterColumnTable();
+    alter.SetName(registration.TableName);
+    alter.MutableAlterSchema();
+
+    auto proposal = IEventHandle::Downcast<TEvSchemeShard::TEvModifySchemeTransaction>(
+        TAutoPtr<IEventHandle>(new IEventHandle(SelfId(), ev->Sender, request.Release(), 0, ev->Cookie)));
+    HandleModifySchemeTransaction(proposal, ctx, TProposeContext::TColumnTableLocalIndexRegistration{
+        registration.TablePathId, registration.IndexId});
+}
 
 THolder<IActor> CreateLocalIndexMigrator(TTabletId selfTabletId, TActorId selfActorId,
                                          TSchemeShard* schemeshard,

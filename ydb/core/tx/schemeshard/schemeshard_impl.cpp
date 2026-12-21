@@ -6141,6 +6141,7 @@ void TSchemeShard::StateConfigure(STFUNC_SIG) {
 
         //operation initiate msg, must return error
         HFuncTraced(TEvSchemeShard::TEvModifySchemeTransaction, Handle);
+        HFuncTraced(TEvPrivate::TEvRegisterColumnTableLocalIndex, Handle);
         HFuncTraced(TEvSchemeShard::TEvDescribeScheme, Handle);
         HFuncTraced(TEvSchemeShard::TEvNotifyTxCompletion, Handle);
         HFuncTraced(TEvSchemeShard::TEvCancelTx, Handle);
@@ -6181,6 +6182,7 @@ void TSchemeShard::StateWork(STFUNC_SIG) {
 
         //operation initiate msg
         HFuncTraced(TEvSchemeShard::TEvModifySchemeTransaction, Handle);
+        HFuncTraced(TEvPrivate::TEvRegisterColumnTableLocalIndex, Handle);
         HFuncTraced(TEvSchemeShard::TEvDescribeScheme, Handle);
         HFuncTraced(TEvSchemeShard::TEvNotifyTxCompletion, Handle);
         HFuncTraced(TEvSchemeShard::TEvCancelTx, Handle);
@@ -7061,6 +7063,12 @@ void TSchemeShard::Handle(TEvSchemeShard::TEvInitTenantSchemeShard::TPtr &ev, co
 }
 
 void TSchemeShard::Handle(TEvSchemeShard::TEvModifySchemeTransaction::TPtr &ev, const TActorContext &ctx) {
+    HandleModifySchemeTransaction(ev, ctx, std::nullopt);
+}
+
+void TSchemeShard::HandleModifySchemeTransaction(TEvSchemeShard::TEvModifySchemeTransaction::TPtr& ev, const TActorContext& ctx,
+    std::optional<TProposeContext::TColumnTableLocalIndexRegistration> registration)
+{
     if (IsReadOnlyMode) {
         ui64 txId = ev->Get()->Record.GetTxId();
         ui64 selfId = TabletID();
@@ -7076,7 +7084,7 @@ void TSchemeShard::Handle(TEvSchemeShard::TEvModifySchemeTransaction::TPtr &ev, 
         return;
     }
 
-    Execute(CreateTxOperationPropose(ev), ctx);
+    Execute(CreateTxOperationPropose(ev, std::move(registration)), ctx);
 }
 
 void TSchemeShard::Handle(TEvSchemeShard::TEvProcessingRequest::TPtr& ev, const TActorContext& ctx) {

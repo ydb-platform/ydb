@@ -1164,11 +1164,6 @@ message TColumnTableDescription {
 }
 
 message TAlterColumnTable {
-    message TRegisterLocalIndex {
-        optional NKikimrProto.TPathID TablePathId = 1;
-        optional uint32 IndexId = 2;
-    }
-
     optional string Name = 1;
 
     optional TAlterColumnTableSchema AlterSchema = 2;
@@ -1182,7 +1177,6 @@ message TAlterColumnTable {
 
     repeated TMultiColumnStatisticsDescription UpsertMultiColumnStatistics = 8;
     repeated string DropMultiColumnStatistics = 9;
-    optional TRegisterLocalIndex RegisterLocalIndex = 10;
 }
 
 message TReshardColumnTable {

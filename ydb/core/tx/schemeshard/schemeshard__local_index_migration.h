@@ -21,7 +21,7 @@ struct TLocalIndexMigrationItem {
     };
 
     TString WorkingDir;
-    // TColumnIndex identifies an existing ColumnShard index for ESchemeOpAlterColumnTable.
+    // TColumnIndex identifies an existing ColumnShard index for registration via a local event.
     // TIndexCreationConfig describes the scheme object to register for an existing DataShard index via ESchemeOpAlterTable.
     std::variant<TColumnIndex, NKikimrSchemeOp::TIndexCreationConfig> Index;
     TBackoff Backoff{10};

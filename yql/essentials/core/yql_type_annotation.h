@@ -114,6 +114,8 @@ public:
         UserData_ = userData;
     }
 
+    void SetQueryLangVer(TLangVersion langVer);
+
     void SetUrlLoader(IUrlLoader::TPtr loader) {
         UrlLoader_ = loader;
     }
@@ -163,16 +165,18 @@ public:
     TString GetFileAliasPrefix() const override;
 
 private:
-    bool AddFromMemory(const TString& fullName, const TString& moduleName, bool sExpr, const TString& body, TExprContext& ctx, ui16 syntaxVersion, ui32 packageVersion, TPosition pos, TMaybe<TLangVersion> langVer = Nothing(), std::vector<TString>* exports = nullptr, std::vector<TString>* imports = nullptr);
+    bool AddFromMemory(const TString& fullName, const TString& moduleName, bool sExpr, const TString& body, TExprContext& ctx, ui16 syntaxVersion, ui32 packageVersion, TPosition pos, TLangVersion langVer, std::vector<TString>* exports = nullptr, std::vector<TString>* imports = nullptr);
     THashMap<TString, TLibraryCohesion> FilterLibsByVersion() const;
     static TString ExtractPackageNameFromModule(TStringBuf moduleName);
     TString SubstParameters(const TString& str);
     bool IsSExpr(bool isYql, bool isYqls, const TString& body) const;
+    TLangVersion GetAttachedLibraryLangVer() const;
 
     const NSQLTranslation::TTranslators Translators_;
     THolder<TExprContext> OwnedCtx_;
     const TModulesTable* ParentModules_ = nullptr;
     TUserDataStorage::TPtr UserData_;
+    TLangVersion QueryLangVer_ = UnknownLangVersion;
     IUrlLoader::TPtr UrlLoader_;
     TMaybe<NYT::TNode> Parameters_;
     TCredentials::TPtr Credentials_;
@@ -212,6 +216,8 @@ struct TYqlOperationOptions {
     TMaybe<TString> AttrsYson;
     TMaybe<NYT::TNode> ParametersYson;
     TMaybe<TString> ProjectSlug;
+    bool IsAgent = false;
+    TMaybe<TString> AgentOwner;
 };
 
 class TColumnOrder {
@@ -408,6 +414,14 @@ struct TEvaluationStats {
 };
 
 struct TLineageSettings {
+    bool DistinctReadSchemas() const {
+        return Flags.contains("distinctreadschemas");
+    }
+
+    bool FixFlattenColumns() const {
+        return Flags.contains("fixflattencolumns");
+    }
+
     THashSet<TString> Flags;
     bool EnableLineage = false;
     bool EnableStandaloneLineage = false;
@@ -510,10 +524,13 @@ struct TTypeAnnotationContext: public TThrRefBase {
     THashMap<std::tuple<TString, TString, const TTypeAnnotationNode*>, TUdfCachedInfo> UdfTypeCache; // (name,typecfg,type)->info
     bool UseTableMetaFromGraph = false;
     bool FixedPartitionsByKeysAndLMapBehavior = false;
+    bool FixedSwitchBehavior = false;
     bool DiscoveryMode = false;
     bool WindowNewPipeline = true;
     bool ForceDq = false;
     bool DqCaptured = false; // TODO: Add before/after recapture transformers
+    // The current run or the recorded capture encountered DQ fallback.
+    bool IsDqFallback = false;
     bool EnableEvaluateExprCache = false;
     EFallbackPolicy DqFallbackPolicy = EFallbackPolicy::Default;
     bool StrictTableProps = true;
@@ -522,9 +539,8 @@ struct TTypeAnnotationContext: public TThrRefBase {
     bool CaseInsensitiveNamedArgs = false;
     ui32 FolderSubDirsLimit = 1000;
     bool UseBlocks = false;
+    bool SimulateUseBlocks = false;
     EBlockEngineMode BlockEngineMode = EBlockEngineMode::Disable;
-    THashMap<TString, size_t> NoBlockRewriteCallableStats;
-    THashMap<TString, size_t> NoBlockRewriteTypeStats;
     TMaybe<bool> PgEmitAggApply;
     IArrowResolver::TPtr ArrowResolver;
     TFileStoragePtr FileStorage;
@@ -557,6 +573,8 @@ struct TTypeAnnotationContext: public TThrRefBase {
     NYT::TNode FlexibleStats = NYT::TNode::CreateMap();
     TLineageStats LineageStats;
     TLineageSettings LineageSettings;
+    // Report comparison failures after stages that can trigger DQ fallback.
+    bool HasLineageReplayMismatch = false;
     bool FuzzUntypedLambda = false;
     bool FuzzUniversal = false;
     TRuntimeSettings::TConstPtr RuntimeSettings;
@@ -708,9 +726,6 @@ struct TTypeAnnotationContext: public TThrRefBase {
     void IncNoBlockType(const TTypeAnnotationNode& type);
     void IncNoBlockType(ETypeAnnotationKind kind);
     void IncNoBlockType(NUdf::EDataSlot slot);
-
-    TVector<TString> GetTopNoBlocksCallables(size_t maxCount) const;
-    TVector<TString> GetTopNoBlocksTypes(size_t maxCount) const;
 
 private:
     EDecimalConversionMode DecimalConversionMode_ = EDecimalConversionMode::WithCommonTypeFixup;

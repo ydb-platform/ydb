@@ -1,6 +1,10 @@
 #pragma once
 
+#include "replication.h"
+
 #include <util/datetime/base.h>
+#include <util/generic/hash.h>
+#include <util/generic/hash_set.h>
 #include <util/generic/map.h>
 #include <util/generic/string.h>
 #include <util/generic/vector.h>
@@ -36,9 +40,15 @@ struct TSchemaObject {
     ui32 MissingCount = 0;
     TString Issue;
     TVector<TString> NotReplicatedIndexes; // source indexes left out of the destination
-    // Not persisted: a blocked join is retried with a growing delay.
+    TReplication::ETargetKind Kind = TReplication::ETargetKind::Table;
+    ui32 PartitionCount = 0; // topics: the last source partition count acted on
+    // A blocked join is retried with a growing delay.
     TInstant RetryAfter;
     TDuration RetryDelay;
+    // A failed removal of its targets is retried by rounds with a growing delay.
+    TInstant RemovalRetryAfter;
+    TDuration RemovalRetryDelay;
+    bool RemovalAttemptDelayed = false; // a failure of the current attempt has advanced the delay
 };
 
 struct TSchemaSyncState {
@@ -50,12 +60,34 @@ struct TSchemaSyncState {
     ui64 NextObjectId = 1;
     TMap<ui64, TSchemaObject> Objects;
     TVector<TString> NotReplicated; // last round only, not persisted
+    ui64 NotReplicatedCount = 0; // size of NotReplicated at the last walk, persisted
+    THashSet<ui64> Unadoptable; // unlinked targets the last walk did not defer: not persisted, so a boot waits for a walk
+    THashSet<ui64> Identified; // linked targets with a known source identity: rebuilt by each walk and at boot
 
     TSchemaObject* FindBySrcPath(const TString& path);
     TSchemaObject* FindByDstPath(const TString& path);
     TSchemaObject* FindByTargetId(ui64 targetId);
+    THashMap<ui64, TString> CollectTopicIssues() const;
     void Serialize(NKikimrReplication::TSchemaSyncState& out) const; // Enabled not set here
 };
+
+// Wall-clock checks that a backward clock step cannot stall: a deadline beyond its interval is due.
+bool IsIntervalDue(TInstant last, TInstant now, TDuration interval);
+bool IsBlockedRetryDue(const TSchemaObject& object, TInstant now);
+bool IsRemovalRetryDue(const TSchemaObject& object, TInstant now);
+// Failures of sibling targets within one attempt (until failed targets are retried) advance the delay once.
+void DelaySchemaObjectRemoval(TSchemaObject& object, TInstant now);
+// failedRemovalTables: TReplication::CollectFailedRemovalTables.
+bool IsRemovalBackingOff(const TSchemaObject& object, TInstant now, const THashSet<ui64>& failedRemovalTables);
+// A failed drop of our destination or of the source stream, with no stream work left.
+bool IsFailedTargetRemoval(const TReplication::ITarget& target);
+
+ui64 CountFailedTargets(const TReplication& replication); // destination or source stream in error, not while dropping the stream
+
+// A federated source lists a topic consumer by its public name, e.g. shared/<name>; that form counts only when marked as replication's.
+bool IsTopicConsumerListed(const TVector<TString>& listed, const TString& marked, const TString& consumer);
+// Listed only by its public name, not marked: a federated source after the marker was cleared, or an unrelated consumer.
+bool IsTopicConsumerUnmarked(const TVector<TString>& listed, const TString& marked, const TString& consumer);
 
 bool SetNotReplicatedIndexes(TSchemaObject& object, const std::optional<TVector<TString>>& indexes); // nullopt: unknown, keep
 void PersistSchemaObject(NIceDb::TNiceDb& db, ui64 rid, const TSchemaObject& object);

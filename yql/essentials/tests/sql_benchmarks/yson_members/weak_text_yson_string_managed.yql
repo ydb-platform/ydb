@@ -1,0 +1,5 @@
+SELECT
+    WeakField(field, Yson) AS result
+FROM
+    Input
+;

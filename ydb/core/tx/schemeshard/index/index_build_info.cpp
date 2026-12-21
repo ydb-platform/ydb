@@ -323,6 +323,29 @@ TString TIndexBuildInfo::TKMeans::DebugString() const {
         << " }";
 }
 
+void TIndexBuildInfo::TKMeans::AddCompactFilterBorder(NKikimrTxDataShard::TKMeansFilterBorder& border) {
+    auto& group = CompactFilterBorders[border.GetSourceKey()];
+    TVector<size_t> payloadIndices;
+    payloadIndices.reserve(border.PayloadsSize());
+    for (auto& payload : *border.MutablePayloads()) {
+        payloadIndices.push_back(group.AddPayload(std::move(payload)));
+    }
+    for (const auto& candidate : border.GetCandidates()) {
+        group.Candidates.push_back({candidate.GetParent(), candidate.GetDistance(),
+            candidate.HasForeign() ? TCell::Make(candidate.GetForeign()) : TCell{},
+            payloadIndices.at(candidate.GetPayloadIndex())});
+    }
+}
+
+void TIndexBuildInfo::TKMeans::EraseStoredCompactFilterBorders(NIceDb::TNiceDb& db, TIndexBuildId buildId) const {
+    for (const auto& [key, count] : StoredCompactFilterBorders) {
+        const auto& [level, shardIdx] = key;
+        for (ui32 part = 0; part < count; ++part) {
+            db.Table<Schema::KMeansFilterBorders>().Key(buildId, level, shardIdx.GetOwnerId(), shardIdx.GetLocalId(), part).Delete();
+        }
+    }
+}
+
 bool TIndexBuildInfo::TKMeans::NeedsAnotherLevel() const noexcept {
     return Level < Levels;
 }

@@ -258,6 +258,8 @@ private:
                     ctx, "ScalarHashJoinPacked",
                     TSides<const NPackedTuple::TTupleLayout*>{.Build = Converters_.Build->GetTupleLayout(),
                                                               .Probe = Converters_.Probe->GetTupleLayout()},
+                    SidesForLeftBuild(meta->Settings.LeftIsBuild(), IsAnyJoinLeft(meta->Settings.Any),
+                                      IsAnyJoinRight(meta->Settings.Any)),
                     std::move(markKeys))
             , Output_(meta, {.Build = MarkConverter_ ? MarkConverter_.get() : Converters_.Build.get(),
                              .Probe = Converters_.Probe.get()})
@@ -520,6 +522,7 @@ IComputationWideFlowNode* WrapDqScalarHashJoin(TCallable& callable, const TCompu
 
     const auto flows = SidesForLeftBuild(leftIsBuild, leftFlow, rightFlow);
     TJoinFilters filters = ParseJoinFiltersForBuildSide(ctx, callable, filterStart, leftIsBuild);
+    MKQL_ENSURE(meta.Settings.Any == EAnyJoinSettings::None || !filters, "ANY join does not support join filters");
 
     if (meta.Settings.Mark) {
         ValidateMarkJoin(meta.Settings, joinKind, meta.KeyColumns.Build.size(), filters);

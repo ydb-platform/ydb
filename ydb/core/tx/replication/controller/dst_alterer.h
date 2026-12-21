@@ -1,17 +1,37 @@
 #pragma once
 
 #include "replication.h"
+#include "required.h"
 
 namespace NKikimr::NReplication::NController {
 
 struct TTopicMirrorSettings;
 
+struct TDstAltererSettings {
+    TRequired<TActorId> Parent;
+    TRequired<ui64> SchemeShardId;
+    TRequired<ui64> ReplicationId;
+    TRequired<ui64> TargetId;
+    TRequired<TReplication::ETargetKind> Kind;
+    TRequired<TPathId> DstPathId;
+    TRequired<TReplication::EState> DesiredState;
+    TPathId ReplicationPathId;
+};
+
+struct TDstTopicAltererSettings {
+    TRequired<TActorId> Parent;
+    TRequired<ui64> SchemeShardId;
+    TRequired<ui64> ReplicationId;
+    TRequired<ui64> TargetId;
+    TRequired<TPathId> DstPathId;
+    TRequired<TReplication::EState> DesiredState;
+    bool Switchover = false;
+    TPathId ReplicationPathId;
+    ui32 PartitionCount = 0;
+};
+
 IActor* CreateDstAlterer(TReplication* replication, ui64 targetId, const TActorContext& ctx);
-IActor* CreateDstAlterer(const TActorId& parent, ui64 schemeShardId,
-    ui64 rid, ui64 tid, TReplication::ETargetKind kind, const TPathId& dstPathId, TReplication::EState desiredState,
-    const TPathId& replicationPathId = {});
-IActor* CreateDstTopicAlterer(const TActorId& parent, ui64 schemeShardId,
-    ui64 rid, ui64 tid, const TPathId& dstPathId, TReplication::EState desiredState,
-    TTopicMirrorSettings&& topicMirror, bool switchover = false, const TPathId& replicationPathId = {});
+IActor* CreateDstAlterer(TDstAltererSettings settings);
+IActor* CreateDstTopicAlterer(TDstTopicAltererSettings settings, TTopicMirrorSettings&& topicMirror);
 
 }

@@ -282,7 +282,6 @@ protected:
 
     friend struct TStoragePoolInfo;
 
-    bool IsSafeOperation(NMon::TEvRemoteHttpInfo::TPtr& ev, const TActorContext& ctx);
     bool IsItPossibleToStartBalancer(EBalancerType balancerType);
     // balancerType is empty when the suppression is not about a specific type
     void LogBalancerNotStarted(const TString& balancerType, EBalancerSuppressReason reason);
@@ -1258,6 +1257,10 @@ public:
 
     ui64 GetMaxPingsInFlight() const {
         return CurrentConfig.GetMaxPingsInFlight();
+    }
+
+    TDuration GetNodeRestartPenaltyCooldown() const {
+        return TDuration::Seconds(CurrentConfig.GetNodeRestartPenaltyCooldownSeconds());
     }
 
     ui64 GetNodeRestartsForPenalty() const {

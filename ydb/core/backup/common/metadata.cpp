@@ -1,13 +1,16 @@
 #include "metadata.h"
 
 #include <ydb/core/base/path.h>
+#include <ydb/public/api/protos/ydb_export.pb.h>
 
 #include <library/cpp/json/json_writer.h>
 #include <library/cpp/json/json_reader.h>
 
-#include <util/string/cast.h>
-#include <util/string/builder.h>
+#include <util/generic/yexception.h>
 #include <util/string/ascii.h>
+#include <util/string/builder.h>
+#include <util/string/cast.h>
+#include <util/string/split.h>
 
 namespace NKikimr::NBackup {
 
@@ -57,21 +60,14 @@ std::vector<TAsyncReplicationFeedMetadata> DeserializeAsyncReplicationFeeds(cons
         return result;
     }
 
-    TTableChecksum ParseTableChecksum(const NJson::TJsonValue& value) {
+    ui64 ReadTableChecksumVersion(const NJson::TJsonValue& value) {
         Y_ENSURE(value.IsMap(), "table_checksum must be an object");
         const auto& version = value["version"];
         Y_ENSURE(version.IsUInteger(), "table_checksum.version must be an unsigned integer");
-        // Preserve the error without interpreting a payload from another version
-        if (version.GetUIntegerSafe() != TTableChecksum::Version) {
-            return TTableChecksum{
-                .Error = TTableChecksum::TError{
-                    .Code = "UNSUPPORTED_CHECKSUM_VERSION",
-                    .Message = TStringBuilder()
-                        << "unsupported table checksum version "
-                        << version.GetUIntegerSafe(),
-                },
-            };
-        }
+        return version.GetUIntegerSafe();
+    }
+
+    TTableChecksum ParseTableChecksumPayload(const NJson::TJsonValue& value) {
         if (value.Has("error")) {
             Y_ENSURE(
                 !value.Has("count") && !value.Has("hash"),
@@ -127,7 +123,11 @@ TString SerializeTableChecksumFile(const TTableChecksum& checksum) {
 TTableChecksum ParseTableChecksumFile(const TString& content) {
     NJson::TJsonValue json;
     Y_ENSURE(NJson::ReadJsonTree(content, &json), "invalid table checksum JSON");
-    return ParseTableChecksum(json);
+    const ui64 version = ReadTableChecksumVersion(json);
+    Y_ENSURE(version == TTableChecksum::Version, "unsupported table checksum version " << version);
+    auto checksum = ParseTableChecksumPayload(json);
+    Y_ENSURE(!checksum.Error, "exported checksum unavailable: " << checksum.ToString());
+    return checksum;
 }
 
 TString TTableChecksum::ToString() const {
@@ -154,6 +154,10 @@ bool TMetadata::IsTableChecksumEnabled() const {
 
 const std::optional<TTableChecksum>& TMetadata::GetTableChecksum() const {
     return TableChecksum;
+}
+
+const TString& TMetadata::GetTableChecksumParseError() const {
+    return TableChecksumParseError;
 }
 
 TString TMetadata::WithTableChecksum(const TString& metadata, const TTableChecksum& checksum) {
@@ -336,7 +340,7 @@ TString TMetadata::Serialize() const {
     return NJson::WriteJson(&m, false);
 }
 
-TMetadata TMetadata::Deserialize(const TString& metadata, bool readTableChecksum) {
+TMetadata TMetadata::Deserialize(const TString& metadata) {
     NJson::TJsonValue json;
     NJson::ReadJsonTree(metadata, &json);
     const auto& value = json["version"];
@@ -345,13 +349,33 @@ TMetadata TMetadata::Deserialize(const TString& metadata, bool readTableChecksum
     if (json.Has("source_database")) {
         result.SourceDatabase = json["source_database"].GetStringSafe();
     }
-    if (readTableChecksum && json.Has("table_checksum")) {
-        result.TableChecksum = ParseTableChecksum(json["table_checksum"]);
+    if (json.Has("table_checksum")) {
+        try {
+            const auto& checksum = json["table_checksum"];
+            const ui64 version = ReadTableChecksumVersion(checksum);
+            if (version == TTableChecksum::Version) {
+                result.TableChecksum = ParseTableChecksumPayload(checksum);
+            } else {
+                // Embedded metadata preserves an error for versions it cannot interpret
+                result.TableChecksum = TTableChecksum{
+                    .Error = TTableChecksum::TError{
+                        .Code = "UNSUPPORTED_CHECKSUM_VERSION",
+                        .Message = TStringBuilder()
+                            << "unsupported table checksum version " << version,
+                    },
+                };
+            }
+        } catch (const yexception& e) {
+            result.TableChecksumParseError = e.what();
+        }
     }
     if (json.Has("table_checksum_enabled")) {
         const auto& enabled = json["table_checksum_enabled"];
-        Y_ENSURE(!readTableChecksum || enabled.IsBoolean(), "table_checksum_enabled must be a boolean");
-        result.TableChecksumEnabled = enabled.IsBoolean() && enabled.GetBooleanSafe();
+        if (enabled.IsBoolean()) {
+            result.TableChecksumEnabled = enabled.GetBooleanSafe();
+        } else if (result.TableChecksumParseError.empty()) {
+            result.TableChecksumParseError = "table_checksum_enabled must be a boolean";
+        }
     }
     if (value.IsUInteger()) {
         result.Version = value.GetUIntegerSafe();
@@ -430,6 +454,22 @@ TString TSchemaMapping::Serialize() const {
         if (item.IV) {
             writer.Write("iv", item.IV->GetHexString());
         }
+        if (!item.IndexIVs.empty()) {
+            writer.WriteKey("indexIVs");
+            writer.OpenMap();
+            for (const auto& [path, iv] : item.IndexIVs) {
+                writer.Write(path, iv.GetHexString());
+            }
+            writer.CloseMap();
+        }
+        if (!item.IndexExportPrefixes.empty()) {
+            writer.WriteKey("indexExportPrefixes");
+            writer.OpenMap();
+            for (const auto& [path, prefix] : item.IndexExportPrefixes) {
+                writer.Write(path, prefix);
+            }
+            writer.CloseMap();
+        }
         writer.CloseMap();
     }
     writer.CloseMap();
@@ -452,33 +492,68 @@ bool TSchemaMapping::Deserialize(const TString& jsonContent, TString& error) {
         return false;
     }
 
-    bool hasIV = false;
-    bool first = true;
-    for (const auto& [exportObject, info] : mapping.GetMap()) {
+    const auto& objects = mapping.GetMap();
+    const bool encrypted = !objects.empty() && objects.begin()->second.Has("iv");
+    const auto parseIV = [&](const NJson::TJsonValue& value, TEncryptionIV& result) {
+        if (!value.IsString()) {
+            error = "IV in schema mapping json is not a string";
+            return false;
+        }
+        try {
+            result = TEncryptionIV::FromHexString(value.GetString());
+            if (result.Size() == TEncryptionIV::SIZE) {
+                return true;
+            }
+            error = "Invalid IV size in schema mapping json";
+        } catch (const std::exception& e) {
+            error = TStringBuilder() << "Invalid IV in schema mapping json: " << e.what();
+        }
+        return false;
+    };
+    for (const auto& [exportObject, info] : objects) {
         const NJson::TJsonValue& exportPrefix = info["exportPrefix"];
-        const NJson::TJsonValue& iv = info["iv"];
         if (!exportPrefix.IsString()) {
             error = "Incorrect exportPrefix";
             return false;
         }
-        if (first) {
-            hasIV = info.Has("iv");
-        } else {
-            first = false;
-            if (hasIV != info.Has("iv")) {
-                error = "Incorrect iv in schema mapping json";
-                return false;
-            }
-        }
-        if (hasIV && !iv.IsString()) {
-            error = "IV in schema mapping json is not a string";
+        if (info.Has("iv") != encrypted) {
+            error = "Inconsistent encryption settings in schema mapping json";
             return false;
         }
         TItem& item = Items.emplace_back();
         item.ExportPrefix = exportPrefix.GetString();
         item.ObjectPath = exportObject;
-        if (hasIV) {
-            item.IV = TEncryptionIV::FromHexString(iv.GetString());
+        if (encrypted && !parseIV(info["iv"], item.IV.ConstructInPlace())) {
+            return false;
+        }
+        if (info.Has("indexIVs")) {
+            const auto& indexIVs = info["indexIVs"];
+            if (!encrypted || !indexIVs.IsMap()) {
+                error = "Incorrect indexIVs in schema mapping json";
+                return false;
+            }
+            for (const auto& [path, indexIV] : indexIVs.GetMap()) {
+                TEncryptionIV parsedIV;
+                if (!parseIV(indexIV, parsedIV)) {
+                    return false;
+                }
+                item.IndexIVs.emplace(path, std::move(parsedIV));
+            }
+        }
+        if (info.Has("indexExportPrefixes")) {
+            const auto& prefixes = info["indexExportPrefixes"];
+            if (!encrypted || !prefixes.IsMap()) {
+                error = "Incorrect indexExportPrefixes in schema mapping json";
+                return false;
+            }
+            for (const auto& [path, prefix] : prefixes.GetMap()) {
+                // Encrypted implementation tables are stored in numbered subdirectories.
+                if (!prefix.IsString() || prefix.GetString().empty() || prefix.GetString().find_first_not_of("0123456789") != TString::npos) {
+                    error = "Invalid index export prefix in schema mapping json";
+                    return false;
+                }
+                item.IndexExportPrefixes.emplace(path, prefix.GetString());
+            }
         }
     }
     return true;
@@ -508,10 +583,65 @@ TString NormalizeItemPrefix(TString prefix) {
     return prefix;
 }
 
+bool TryNormalizeObjectPrefix(const TString& prefix, TString& normalized, TString& error) {
+    // Leaves room in S3's 1024-byte keys for the generated <id>/attempt-<n>/<target>/<file> suffix.
+    static constexpr size_t MaxPrefixSize = 512;
+    if (prefix.size() > MaxPrefixSize) {
+        error = TStringBuilder() << "is longer than " << MaxPrefixSize << " bytes";
+        return false;
+    }
+    for (const char c : prefix) {
+        if (static_cast<unsigned char>(c) < 0x20 || c == 0x7f) {
+            error = "contains a control character";
+            return false;
+        }
+    }
+    for (const auto& segment : StringSplitter(prefix).Split('/')) {
+        if (segment.Token() == "." || segment.Token() == "..") {
+            error = "contains a '.' or '..' segment";
+            return false;
+        }
+    }
+    TString result = NormalizeItemPrefix(NormalizeItemPath(prefix));
+    if (prefix && !result) {
+        error = "has no path segments";
+        return false;
+    }
+    normalized = std::move(result);
+    return true;
+}
+
 TString NormalizeExportPrefix(TString prefix) {
     while (prefix && prefix.back() == '/') {
         prefix.pop_back();
     }
+    return prefix;
+}
+
+TString GetExportCompletionPrefix(const Ydb::Export::ExportToS3Settings& settings) {
+    const auto normalize = [](const TString& prefix) {
+        return NBackup::NormalizeItemPrefix(NBackup::NormalizeItemPath(prefix));
+    };
+    const auto contains = [](const TString& prefix, const TString& destination) {
+        return destination == prefix || destination.StartsWith(prefix + '/');
+    };
+
+    if (settings.destination_prefix()) {
+        return normalize(settings.destination_prefix());
+    }
+    if (settings.items().empty()) {
+        return {};
+    }
+
+    TString prefix = normalize(settings.items(0).destination_prefix());
+    for (const auto& item : settings.items()) {
+        const TString destination = normalize(item.destination_prefix());
+        while (prefix && !contains(prefix, destination)) {
+            const size_t slash = prefix.rfind('/');
+            prefix = slash == TString::npos ? TString() : prefix.substr(0, slash);
+        }
+    }
+
     return prefix;
 }
 

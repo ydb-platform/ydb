@@ -22,7 +22,7 @@ namespace NKikimr {
         struct TConfigFitAction {
             std::set<TBoxId> Boxes;
             std::multiset<std::tuple<TBoxStoragePoolId, std::optional<TGroupId>>> PoolsAndGroups; // nullopt goes first and means 'cover all groups in the pool'
-            THashSet<TGroupId> GroupsToAllocate;
+            THashMap<TGroupId, ui64> GroupsToAllocate; // logical bytes to restore
             bool OnlyToLessOccupiedPDisk = false;
             bool PreferLessOccupiedRack = false;
             bool WithAttentionToReplication = false;
@@ -498,6 +498,7 @@ namespace NKikimr {
             void ExecuteStep(const NKikimrBlobStorage::TDeleteStoragePool& cmd, TStatus& status);
             void ExecuteStep(const NKikimrBlobStorage::TUpdateStoragePoolSettings& cmd, TStatus& status);
             void ExecuteStep(const NKikimrBlobStorage::TChangeStoragePoolBridgeMode& cmd, TStatus& status);
+            void ExecuteStep(const NKikimrBlobStorage::TUpdateStoragePoolPDiskFilters& cmd, TStatus& status);
             void ExecuteStep(const NKikimrBlobStorage::TProposeStoragePools& cmd, TStatus& status);
             void ExecuteStep(const NKikimrBlobStorage::TReassignGroupDisk& cmd, TStatus& status);
             void ExecuteStep(const NKikimrBlobStorage::TMoveGroups& cmd, TStatus& status);

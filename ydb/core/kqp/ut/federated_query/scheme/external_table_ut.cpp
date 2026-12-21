@@ -10,6 +10,7 @@
 #include <grpcpp/security/credentials.h>
 
 #include <chrono>
+#include <optional>
 #include <string>
 
 namespace NKikimr::NKqp {
@@ -65,11 +66,15 @@ Y_UNIT_TEST_SUITE(KqpSchemeExternalTable) {
         const TString endpoint = kikimr.GetEndpoint();
         NYdb::TDriver driver(NYdb::TDriverConfig().SetEndpoint(endpoint).SetDatabase("/Root/physical").SetAuthToken("root@builtin"));
         NYdb::NQuery::TQueryClient queryClient(driver);
-        const auto sessionResult = queryClient.GetSession().GetValueSync();
-        UNIT_ASSERT_C(sessionResult.IsSuccess(), sessionResult.GetIssues().ToString());
-        auto session = sessionResult.GetSession();
+        // Tenant creation can finish before its endpoints are published by discovery.
+        std::optional<NYdb::NQuery::TSession> session;
+        const auto sessionStatus = queryClient.RetryQuerySync([&session](NYdb::NQuery::TSession readySession) {
+            session.emplace(std::move(readySession));
+            return NYdb::TStatus(NYdb::EStatus::SUCCESS, NYdb::NIssue::TIssues{});
+        }, NYdb::NQuery::TRetryOperationSettings().MaxTimeout(TDuration::Seconds(30)));
+        UNIT_ASSERT_C(sessionStatus.IsSuccess(), sessionStatus.GetIssues().ToString());
         const auto created = session
-                                 .ExecuteQuery(R"(
+                                 ->ExecuteQuery(R"(
             CREATE EXTERNAL DATA SOURCE `/Root/physical/DataSource` WITH (
                 SOURCE_TYPE = "ObjectStorage",
                 LOCATION = "https://storage.example/Root/physical/bucket/",

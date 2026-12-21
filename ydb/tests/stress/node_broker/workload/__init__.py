@@ -1,4 +1,5 @@
 # -*- coding: utf-8 -*-
+import hashlib
 import threading
 import time
 import ydb
@@ -64,8 +65,14 @@ class WorkloadCacheMiss(WorkloadBase):
 class WorkloadRegisterNode(WorkloadBase):
     NODE_POOL_SIZE = 10_000
 
-    def __init__(self, client, stop):
+    def __init__(self, client, stop, *, bridge_pile_name=None):
         super().__init__(client, "", "register_node", stop)
+        self.bridge_pile_name = bridge_pile_name
+        self.host = "localhost"
+        if bridge_pile_name is not None:
+            # NodeBroker keys registrations by endpoint. Each pile reuses the same port range.
+            pile_digest = hashlib.sha256(bridge_pile_name.encode("utf-8")).hexdigest()[:32]
+            self.host = f"node-broker-{pile_digest}.localhost"
         self.registered = 0
         self.next_port = 0
         self.lock = threading.Lock()
@@ -85,7 +92,7 @@ class WorkloadRegisterNode(WorkloadBase):
 
     def _register_node(self, node_port):
         request = ydb_discovery_pb2.NodeRegistrationRequest(
-            host="localhost",
+            host=self.host,
             port=node_port,
             resolve_host="localhost",
             address="594f:10c7:ad54:eada:99eb:7b5b:eec2:4490",
@@ -97,6 +104,8 @@ class WorkloadRegisterNode(WorkloadBase):
             ),
             path=self.client.database,
         )
+        if self.bridge_pile_name is not None:
+            request.location.bridge_pile_name = self.bridge_pile_name
 
         self.client.driver(
             request,
@@ -118,10 +127,11 @@ class WorkloadRegisterNode(WorkloadBase):
 
 
 class WorkloadRunner:
-    def __init__(self, client, mon_endpoint, duration):
+    def __init__(self, client, mon_endpoint, duration, *, bridge_pile_name=None):
         self.client = client
         self.mon_endpoint = mon_endpoint
         self.duration = duration
+        self.bridge_pile_name = bridge_pile_name
         ydb.interceptor.monkey_patch_event_handler()
 
     def __enter__(self):
@@ -134,7 +144,7 @@ class WorkloadRunner:
         stop = threading.Event()
         workloads = [
             WorkloadCacheMiss(self.client, self.mon_endpoint, stop),
-            WorkloadRegisterNode(self.client, stop),
+            WorkloadRegisterNode(self.client, stop, bridge_pile_name=self.bridge_pile_name),
         ]
 
         for w in workloads:

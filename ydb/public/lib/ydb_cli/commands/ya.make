@@ -21,7 +21,9 @@ SRCS(
     ydb_debug.cpp
     ydb_diagnostics.cpp
     ydb_diagnostics.h
+    ydb_default_codecs.cpp
     ydb_dynamic_config.cpp
+    ydb_embedded.cpp
     ydb_latency.cpp
     ydb_node_config.cpp
     ydb_ping.cpp
@@ -38,6 +40,7 @@ SRCS(
     ydb_service_table.cpp
     ydb_sql.cpp
     ydb_storage_config.cpp
+    ydb_tablet.cpp
     ydb_tools_infer.cpp
     ydb_tools.cpp
     ydb_workload.cpp
@@ -61,6 +64,7 @@ PEERDIR(
     ydb/library/workload
     ydb/library/yaml_config/public
     ydb/library/yverify_stream
+    ydb/public/lib/json_value
     ydb/public/lib/stat_visualization
     ydb/public/lib/ydb_cli/commands/command_base
     ydb/public/lib/ydb_cli/commands/interactive
@@ -80,6 +84,7 @@ PEERDIR(
     ydb/public/sdk/cpp/src/client/debug
     ydb/public/sdk/cpp/src/client/draft
     ydb/public/sdk/cpp/src/client/export
+    ydb/public/sdk/cpp/src/client/iam
     ydb/public/sdk/cpp/src/client/import
     ydb/public/sdk/cpp/src/client/monitoring
     ydb/public/sdk/cpp/src/client/operation

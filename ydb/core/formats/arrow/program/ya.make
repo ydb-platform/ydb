@@ -8,6 +8,7 @@ PEERDIR(
     ydb/core/formats/arrow/program/index_check
     ydb/library/actors/core
     ydb/library/conclusion
+    ydb/library/conclusion/verify
     ydb/library/services
     yql/essentials/core/arrow_kernels/registry
     yql/essentials/core/arrow_kernels/request
@@ -35,7 +36,6 @@ SRCS(
     short_circuit_logic.cpp
     visitor.cpp
     index.cpp
-    header.cpp
     execution.cpp
     graph_optimization.cpp
     graph_execute.cpp

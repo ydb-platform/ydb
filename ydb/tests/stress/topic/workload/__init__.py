@@ -3,6 +3,7 @@ import logging
 import os
 import stat
 import tempfile
+import threading
 import time
 from library.python import resource
 import ydb
@@ -27,7 +28,8 @@ class StartFromOffsetsEventHandler(ydb.TopicReaderEvents.EventHandler):
 class YdbTopicWorkload(WorkloadBase):
     def __init__(self, endpoint, database, duration, consumers, producers, tables_prefix, *, limit_memory_usage=False, config=None,
                  chunk_index=None, chunk_size=None):
-        super().__init__(None, tables_prefix, 'topic', None)
+        super().__init__(None, tables_prefix, 'topic', threading.Event())
+        self.topic_directory = tables_prefix
         self.endpoint = endpoint
         self.database = database
         self.duration = str(duration)
@@ -84,6 +86,12 @@ class YdbTopicWorkload(WorkloadBase):
             *self._get_cli_common_args(),
             'workload', 'topic'
         ] + subcmds
+
+    def create_directory(self):
+        self.cmd_run([*self._get_cli_common_args(), 'scheme', 'mkdir', self.topic_directory])
+
+    def remove_directory(self):
+        self.cmd_run([*self._get_cli_common_args(), 'scheme', 'rmdir', '--recursive', '--force', self.topic_directory])
 
     def _create_test_topic(self, topic_name, consumers=None, partitions=None,
                            partitions_per_tablet=None,
@@ -220,7 +228,8 @@ class YdbTopicWorkload(WorkloadBase):
         if use_tx:
             args.extend(['--use-tx', '--tx-commit-interval', tx_commit_interval])
             if tx_commit_messages is not None:
-                args.extend(['--tx-commit-messages', str(tx_commit_messages)])
+                # Older CLI versions apply the unused alias's default to the same setting.
+                args.extend(['--tx-commit-messages', str(tx_commit_messages), '--commit-messages', str(tx_commit_messages)])
         if keyed_writes:
             args.append('--keyed-writes')
         if producer_keys_count is not None:
@@ -603,7 +612,7 @@ class YdbTopicWorkload(WorkloadBase):
     def __keyed_producer_auto_partitioning_workload(self):
         # Write with workload keyed-writes so the CLI uses IProducer, then read the
         # whole auto-partitioned topic and verify per-key ordering and partition lineage.
-        topic_name = "workload_keyed_producer_auto_partitioning"
+        topic_name = f"{self.topic_directory}/workload_keyed_producer_auto_partitioning"
         producer_keys_count = 32
         read_timeout = max(30, int(self.duration))
         retention_seconds = int(self.duration) + read_timeout + 120
@@ -642,7 +651,7 @@ class YdbTopicWorkload(WorkloadBase):
             self._cleanup_test_topic(topic_name)
 
     def __keyed_producer_transactions_after_split_workload(self):
-        topic_name = "workload_keyed_producer_transactions_after_split"
+        topic_name = f"{self.topic_directory}/workload_keyed_producer_transactions_after_split"
         keys_count = 32
         duration = max(10, int(self.duration))
         read_timeout = duration + 30
@@ -758,7 +767,7 @@ class YdbTopicWorkload(WorkloadBase):
     # so one topic contains a live mix of regular messages, physical batches, committed tx writes,
     # and non-tx writes while independent readers consume the interleaved stream.
     def __mixed_transactional_and_batched_workload(self):
-        topic_name = "workload_mixed_tx_ntx_raw_kafka_batch"
+        topic_name = f"{self.topic_directory}/workload_mixed_tx_ntx_raw_kafka_batch"
         phase_consumers = 4
         availability_period = (
             int(self.duration)
@@ -811,7 +820,7 @@ class YdbTopicWorkload(WorkloadBase):
     # Write the same mixed raw/kafka-batch and tx/non-tx stream first, then drain it with
     # a fresh consumer and verify that every logical message written to the topic is read.
     def __mixed_transactional_and_batched_validated_workload(self):
-        topic_name = "workload_mixed_tx_ntx_raw_kafka_batch_validated"
+        topic_name = f"{self.topic_directory}/workload_mixed_tx_ntx_raw_kafka_batch_validated"
         phases = self._mixed_transactional_and_batched_phases()
         read_duration = max(30, int(self.duration))
         retention_seconds = int(self.duration) + read_duration + 120
@@ -888,7 +897,7 @@ class YdbTopicWorkload(WorkloadBase):
         self._cleanup_test_topic(self.workload_topic_name)
 
     def run_topic_write_with_tx(self, test_config: TestConfig):
-        topic_name = f'workload_topic{self._test_config_suffix(test_config)}'
+        topic_name = f'{self.topic_directory}/workload_topic{self._test_config_suffix(test_config)}'
 
         # Создаем тестовый топик
         self._create_test_topic(
@@ -923,7 +932,7 @@ class YdbTopicWorkload(WorkloadBase):
         self._cleanup_test_topic(topic_name)
 
     def run_topic_write_without_tx(self, test_config: TestConfig):
-        topic_name = f'workload_ntx{self._test_config_suffix(test_config)}'
+        topic_name = f'{self.topic_directory}/workload_ntx{self._test_config_suffix(test_config)}'
 
         # Создаем тестовый топик
         self._create_test_topic(

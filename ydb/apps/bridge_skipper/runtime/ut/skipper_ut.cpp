@@ -11,6 +11,7 @@
 #include <library/cpp/testing/unittest/registar.h>
 
 #include <util/folder/tempdir.h>
+#include <util/string/cast.h>
 
 #include <algorithm>
 
@@ -231,7 +232,7 @@ struct THarness {
     // The runtime and its logger are destroyed before their captured records.
     std::vector<TString> Records;
     NActors::TTestActorRuntimeBase Runtime;
-    TTempDir Directory;
+    std::shared_ptr<TTempDir> Directory;
     std::shared_ptr<TStateFile> File;
     std::shared_ptr<TFakeClients> Clients = std::make_shared<TFakeClients>();
     std::shared_ptr<TSnapshotStore> Store = std::make_shared<TSnapshotStore>();
@@ -279,6 +280,17 @@ struct THarness {
         size_t survivorEndpoints = 1,
         const TString& timing = FastRounds,
         size_t healthEndpointsPerPile = 2)
+        : THarness(std::make_shared<TTempDir>(), mode, survivorEndpoints, timing, healthEndpointsPerPile, std::move(restored))
+    {}
+
+    explicit THarness(
+        std::shared_ptr<TTempDir> directory,
+        std::optional<EMode> mode = {},
+        size_t survivorEndpoints = 1,
+        const TString& timing = FastRounds,
+        size_t healthEndpointsPerPile = 2,
+        std::optional<TPersistentState> restored = {})
+        : Directory(std::move(directory))
     {
         Runtime.SetLogBackend(new TRecordLogBackend(Records));
         Runtime.Initialize();
@@ -291,15 +303,17 @@ struct THarness {
         settings->Format = NActors::NLog::TSettings::JSON_FORMAT;
         settings->SetEnableStructuredLogInJson(true);
         Runtime.SetLogPriority(SkipperLogComponent, NActors::NLog::PRI_DEBUG);
-        File = TStateFile::Open(Directory.Name(), "test");
+        File = TStateFile::Open(Directory->Name(), "test");
         if (restored) {
             UNIT_ASSERT_VALUES_EQUAL(File->Write(*restored), "");
         }
         Config = ParseConfig(TString("cluster_id: test\nendpoints: {a: [grpc://a:1], b: [grpc://b:1]}\ntiming: ") + timing + "\n");
         Config.HealthEndpointsPerPile = healthEndpointsPerPile;
-        auto state = File->GetState();
-        state.Mode = mode;
-        UNIT_ASSERT_VALUES_EQUAL(File->Write(state), "");
+        if (mode) {
+            auto state = File->GetState();
+            state.Mode = *mode;
+            UNIT_ASSERT_VALUES_EQUAL(File->Write(state), "");
+        }
         for (const auto& extra : {A2, A3}) {
             if (Config.Endpoints["a"].size() < survivorEndpoints) {
                 Config.Endpoints["a"].push_back(ParseEndpoint(extra));
@@ -392,11 +406,11 @@ struct THarness {
 
     // A directory in place of the temporary file fails every state write.
     void BreakWrites() {
-        UNIT_ASSERT_VALUES_EQUAL(mkdir((Directory.Name() + "/state.json.tmp").c_str(), 0700), 0);
+        UNIT_ASSERT_VALUES_EQUAL(mkdir((Directory->Name() + "/state.json.tmp").c_str(), 0700), 0);
     }
 
     void RestoreWrites() {
-        UNIT_ASSERT_VALUES_EQUAL(rmdir((Directory.Name() + "/state.json.tmp").c_str()), 0);
+        UNIT_ASSERT_VALUES_EQUAL(rmdir((Directory->Name() + "/state.json.tmp").c_str()), 0);
     }
 
     TRpcResult Rpc(const TRpcRequest& request, EYdbMethod method, TMonotonic sentAt) {
@@ -1052,7 +1066,8 @@ Y_UNIT_TEST_SUITE(TSkipperActor) {
         h.Clients->Inventory.push_back({ParseEndpoint(replacement), "c", 3});
         h.Run(50);
         UNIT_ASSERT(h.Endpoint(replacement).Identity == EEndpointIdentity::Verified);
-        UNIT_ASSERT(!h.Clients->Removed.empty());
+        UNIT_ASSERT_VALUES_EQUAL(h.Clients->Removed.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(h.Clients->Removed.front(), C);
     }
 
     Y_UNIT_TEST(DiscoveryReverifiesChangedNodeAtTheSameLearnedAddress) {
@@ -2177,6 +2192,32 @@ Y_UNIT_TEST_SUITE(TSkipperActor) {
         UNIT_ASSERT(f.Clients->Updates.empty());
     }
 
+    Y_UNIT_TEST(ReviewExpiryAccountsForTimeSpentPreparingThePlan) {
+        THarness f(EMode::Manual);
+        f.Run(22);
+        f.BreakWrites();
+        UNIT_ASSERT_VALUES_EQUAL(f.Mode(EMode::Manual, "failed-save").Status, 503);
+        f.RestoreWrites();
+
+        // The command retries the pending write before planning. Recovery
+        // advances the snapshot revision once, and the write takes three seconds.
+        const auto blocked = f.Store->Read();
+        const auto separator = blocked->SnapshotRevision.rfind(':');
+        const auto revision = FromString<ui64>(blocked->SnapshotRevision.substr(separator + 1));
+        TControllerCommand command;
+        command.Action = EOperationKind::Failover;
+        command.SnapshotRevision = blocked->SnapshotRevision.substr(0, separator + 1) + ::ToString(revision + 1);
+        const auto startedAt = f.Runtime.GetCurrentTime();
+        f.AfterWrite = [&](const TPersistentState&) {
+            f.Runtime.AdvanceCurrentTime(TDuration::Seconds(3));
+        };
+
+        const auto review = f.Command(command);
+        UNIT_ASSERT_VALUES_EQUAL(review.Status, 200);
+        UNIT_ASSERT_VALUES_EQUAL(f.Runtime.GetCurrentTime(), startedAt + TDuration::Seconds(3));
+        UNIT_ASSERT_VALUES_EQUAL(review.Body["expires_at"].GetString(), (startedAt + TDuration::Seconds(120)).ToString());
+    }
+
     Y_UNIT_TEST(ExecuteExpiresEvidenceWithoutAnInterveningTickAndConsumesPlan) {
         THarness f(EMode::Manual);
         f.Run(22);
@@ -2189,7 +2230,9 @@ Y_UNIT_TEST_SUITE(TSkipperActor) {
         UNIT_ASSERT_VALUES_EQUAL(refused.Body["error"].GetString(), "PLAN_CHANGED");
         UNIT_ASSERT(f.Clients->Updates.empty());
         UNIT_ASSERT(!f.File->GetState().PendingMutation);
-        UNIT_ASSERT_VALUES_EQUAL(f.Execute(plan, "another").Status, 409);
+        const auto retry = f.Execute(plan, "another");
+        UNIT_ASSERT_VALUES_EQUAL(retry.Status, 409);
+        UNIT_ASSERT_VALUES_EQUAL(retry.Body["error"].GetString(), "PLAN_CONSUMED");
     }
 
     Y_UNIT_TEST(ModeRevisionIsConsumedOnRefusalAndOffSaveFailureStopsDispatch) {
@@ -2451,6 +2494,30 @@ Y_UNIT_TEST_SUITE(TSkipperActor) {
         UNIT_ASSERT(f.Store->Read()->PersistentState.PendingMutation);
         UNIT_ASSERT(f.Store->Read()->MayApplyElsewhere);
         UNIT_ASSERT_VALUES_EQUAL(f.Review().Body["error"].GetString(), "REJECTED_AT_GENERATION");
+    }
+
+    Y_UNIT_TEST(EvictedReviewIsUnknownAndCannotDispatch) {
+        THarness f(EMode::Manual);
+        f.Run(22);
+        const auto first = f.Review();
+        UNIT_ASSERT_VALUES_EQUAL(first.Status, 200);
+        const auto evicted = first.Body["plan_id"].GetString();
+
+        TString newest;
+        for (ui64 n = 0; n < 256; ++n) {
+            const auto review = f.Review();
+            UNIT_ASSERT_VALUES_EQUAL(review.Status, 200);
+            newest = review.Body["plan_id"].GetString();
+        }
+
+        const auto refused = f.Execute(evicted, "evicted");
+        UNIT_ASSERT_VALUES_EQUAL(refused.Status, 409);
+        UNIT_ASSERT_VALUES_EQUAL(refused.Body["error"].GetString(), "PLAN_UNKNOWN");
+        UNIT_ASSERT(f.Clients->Updates.empty());
+
+        UNIT_ASSERT_VALUES_EQUAL(f.Execute(newest, "retained").Status, 202);
+        UNIT_ASSERT_VALUES_EQUAL(f.Execute(newest, "retained-again").Body["error"].GetString(), "PLAN_CONSUMED");
+        UNIT_ASSERT_VALUES_EQUAL(f.Clients->Updates.size(), 1);
     }
 
     Y_UNIT_TEST(ReceiptEvictionCannotReviveConsumedPlanAndConflictingPayloadIsRejected) {
@@ -2900,6 +2967,13 @@ Y_UNIT_TEST_SUITE(TSkipperActor) {
         UNIT_ASSERT_VALUES_EQUAL(f.Clients->Updates.size(), 1);
         review = f.Review(EOperationKind::TakeOffline, TString("b"));
         UNIT_ASSERT_VALUES_EQUAL(review.Status, 200);
+        UNIT_ASSERT_VALUES_EQUAL(review.Body["plan"]["endpoint"].GetString(), A2);
+        const auto& pending = review.Body["pending_mutation"];
+        UNIT_ASSERT(!pending.Has("endpoint"));
+        UNIT_ASSERT_VALUES_EQUAL(pending["expected_generation"].GetString(), ::ToString(f.Clients->Updates[0].Plan.ExpectedGeneration));
+        UNIT_ASSERT_VALUES_EQUAL(pending["update"]["b"].GetString(), "SUSPENDED");
+        UNIT_ASSERT_VALUES_EQUAL(pending["kind"].GetString(), "take_offline");
+        UNIT_ASSERT_VALUES_EQUAL(pending["origin"].GetString(), "manual");
         UNIT_ASSERT_VALUES_EQUAL(f.Execute(review.Body["plan_id"].GetString(), "alternative").Status, 202);
         UNIT_ASSERT_VALUES_EQUAL(f.Clients->Updates[1].Plan.Endpoint, A2);
         f.Outcome(1, NYdb::EStatus::PRECONDITION_FAILED);
@@ -3050,57 +3124,71 @@ Y_UNIT_TEST_SUITE(TSkipperActor) {
         ambiguous.Run(5);
         UNIT_ASSERT_VALUES_EQUAL(ambiguous.Clients->Updates.size(), 3);
         UNIT_ASSERT_VALUES_EQUAL(ambiguous.Store->Read()->LastMutation->AmbiguousResends, 2);
-        THarness rejected;
-        rejected.Run(22);
-        rejected.Outcome(0, NYdb::EStatus::BAD_REQUEST);
-        rejected.Run(40);
-        UNIT_ASSERT_VALUES_EQUAL(rejected.Clients->Updates.size(), 1);
-        THarness restart(EMode::Auto, rejected.File->GetState());
+        const auto directory = std::make_shared<TTempDir>();
+        {
+            THarness rejected(directory, EMode::Auto);
+            rejected.Run(22);
+            rejected.Outcome(0, NYdb::EStatus::BAD_REQUEST);
+            rejected.Run(40);
+            UNIT_ASSERT_VALUES_EQUAL(rejected.Clients->Updates.size(), 1);
+        }
+        THarness restart(directory);
+        UNIT_ASSERT(restart.Store->Read()->Mode == EMode::Auto);
         restart.Run(22);
         UNIT_ASSERT_VALUES_EQUAL(restart.Clients->Updates.size(), 1);
     }
 
     Y_UNIT_TEST(RejectedRetryCannotForgetAmbiguousAttemptAcrossRestart) {
-        THarness fixture;
-        fixture.Run(22);
-        UNIT_ASSERT_VALUES_EQUAL(fixture.Clients->Updates.size(), 1);
-        const auto original = fixture.Clients->Updates.front().Plan.Update;
-        fixture.Outcome(0, NYdb::EStatus::TIMEOUT);
-        fixture.Run(30);
-        UNIT_ASSERT_VALUES_EQUAL(fixture.Clients->Updates.size(), 2);
-        UNIT_ASSERT(fixture.Clients->Updates.back().Plan.Update == original);
-        fixture.Outcome(1, NYdb::EStatus::UNAUTHORIZED);
-        fixture.Run(5);
-        UNIT_ASSERT_VALUES_EQUAL(fixture.Clients->Updates.size(), 2);
+        const auto directory = std::make_shared<TTempDir>();
+        const auto original = [&] {
+            THarness fixture(directory, EMode::Auto);
+            fixture.Run(22);
+            UNIT_ASSERT_VALUES_EQUAL(fixture.Clients->Updates.size(), 1);
+            fixture.Outcome(0, NYdb::EStatus::TIMEOUT);
+            fixture.Run(30);
+            UNIT_ASSERT_VALUES_EQUAL(fixture.Clients->Updates.size(), 2);
+            UNIT_ASSERT(fixture.Clients->Updates.back().Plan.Update == fixture.Clients->Updates.front().Plan.Update);
+            fixture.Outcome(1, NYdb::EStatus::UNAUTHORIZED);
+            fixture.Run(5);
+            UNIT_ASSERT_VALUES_EQUAL(fixture.Clients->Updates.size(), 2);
+            return fixture.Clients->Updates.front().Plan.Update;
+        }();
 
         // The first invocation can still commit after its client timed out.
         // Restart with observations that would instead promote b at the same G.
-        THarness restart(EMode::Auto, fixture.File->GetState());
+        THarness restart(directory);
+        UNIT_ASSERT(restart.Store->Read()->Mode == EMode::Auto);
         restart.Failed = {"a"};
         restart.Run(25);
         UNIT_ASSERT(restart.Clients->Updates.empty());
         UNIT_ASSERT(restart.Store->Read()->Decision.Blocker == EBlockerReason::PendingMutation);
+        UNIT_ASSERT(restart.File->GetState().PendingMutation);
         UNIT_ASSERT(restart.File->GetState().PendingMutation->Update == original);
     }
 
     Y_UNIT_TEST(RejectedSupersetCannotForgetOutstandingAttemptAcrossRestart) {
-        THarness fixture(EMode::Auto, {}, 2);
-        fixture.Piles["c"] = EPileState::Synchronized;
-        fixture.Run(22);
-        UNIT_ASSERT_VALUES_EQUAL(fixture.Clients->Updates.size(), 1);
-        fixture.Failed.insert("c");
-        fixture.Run(5);
-        UNIT_ASSERT_VALUES_EQUAL(fixture.Clients->Updates.size(), 2);
-        UNIT_ASSERT(!fixture.Clients->Updates.front().Done);
-        const auto superset = fixture.Clients->Updates.back().Plan.Update;
-        fixture.Outcome(1, NYdb::EStatus::BAD_REQUEST);
+        const auto directory = std::make_shared<TTempDir>();
+        const auto superset = [&] {
+            THarness fixture(directory, EMode::Auto, 2);
+            fixture.Piles["c"] = EPileState::Synchronized;
+            fixture.Run(22);
+            UNIT_ASSERT_VALUES_EQUAL(fixture.Clients->Updates.size(), 1);
+            fixture.Failed.insert("c");
+            fixture.Run(5);
+            UNIT_ASSERT_VALUES_EQUAL(fixture.Clients->Updates.size(), 2);
+            UNIT_ASSERT(!fixture.Clients->Updates.front().Done);
+            fixture.Outcome(1, NYdb::EStatus::BAD_REQUEST);
+            return fixture.Clients->Updates.back().Plan.Update;
+        }();
 
-        THarness restart(EMode::Auto, fixture.File->GetState());
+        THarness restart(directory);
+        UNIT_ASSERT(restart.Store->Read()->Mode == EMode::Auto);
         restart.Piles["c"] = EPileState::Synchronized;
         restart.Failed = {"a"};
         restart.Run(25);
         UNIT_ASSERT(restart.Clients->Updates.empty());
         UNIT_ASSERT(restart.Store->Read()->Decision.Blocker == EBlockerReason::PendingMutation);
+        UNIT_ASSERT(restart.File->GetState().PendingMutation);
         UNIT_ASSERT(restart.File->GetState().PendingMutation->Update == superset);
     }
 

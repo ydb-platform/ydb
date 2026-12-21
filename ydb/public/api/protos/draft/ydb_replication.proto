@@ -126,6 +126,8 @@ message DescribeReplicationResult {
 
     message RunningState {
         Stats stats = 1;
+        // Warnings: the replication runs, but part of it does not.
+        repeated Ydb.Issue.IssueMessage issues = 2;
     }
 
     message ErrorState {

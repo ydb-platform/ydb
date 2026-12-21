@@ -650,10 +650,22 @@ public:
         const bool isServerless = context.SS->IsServerlessDomain(TPath::Init(context.SS->RootPathId(), context.SS));
 
         std::optional<TString> defaultPoolKind = InferDefaultPoolKind(domainInfo->EffectiveStoragePools(), schema.GetPartitionConfig());
+        const bool physicalBloomFilters = !AppData()->FeatureFlags.GetEnableLocalIndexAsSchemeObject();
+        if (physicalBloomFilters) {
+            for (const auto& prefix : schema.GetPartitionConfig().GetByKeyFilterPrefixes()) {
+                if (prefix.GetPrefixLength() > static_cast<ui32>(schema.KeyColumnNamesSize())) {
+                    result->SetError(NKikimrScheme::StatusInvalidParameter,
+                        TStringBuilder() << "Invalid bloom filter prefix length " << prefix.GetPrefixLength()
+                            << " for primary key with " << schema.KeyColumnNamesSize() << " columns");
+                    return result;
+                }
+            }
+        }
+
         NKikimrSchemeOp::TPartitionConfig compilationPartitionConfig;
         const bool tieringPolicySpecified = schema.GetPartitionConfig().HasTieringPolicy();
         if (!TPartitionConfigMerger::ApplyChanges(compilationPartitionConfig, TPartitionConfigMerger::DefaultConfig(AppData(), defaultPoolKind),
-                schema.GetPartitionConfig(), schema.GetColumns(), AppData(), isServerless, errStr)
+                schema.GetPartitionConfig(), schema.GetColumns(), AppData(), isServerless, errStr, physicalBloomFilters)
             || !TPartitionConfigMerger::VerifyCreateParams(compilationPartitionConfig, AppData(), IsShadowDataAllowed(), errStr)) {
             result->SetError(NKikimrScheme::StatusInvalidParameter, errStr);
             return result;

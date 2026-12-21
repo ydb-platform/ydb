@@ -333,6 +333,25 @@ private:
                 throw TAnnotationError{};
             }
         }
+        // Type parameters in polymorphic lambdas become literals only after Apply
+        // expansion. Resolve literal atoms locally; arbitrary compile-time evaluation
+        // still belongs to the legacy pipeline.
+        TOptimizeExprSettings atomSettings(nullptr);
+        bool deferredAtom = false;
+        if (OptimizeExpr(root, root, [&](const TNode& node, TExprContext&) -> TNode {
+            if (!node->IsCallable("EvaluateAtom")) { return node; }
+            if (node->ChildrenSize() == 1 && node->Head().IsCallable("String")
+                && node->Head().ChildrenSize() == 1 && node->Head().Head().IsAtom()) {
+                return node->Head().HeadPtr();
+            }
+            deferredAtom = true;
+            return node;
+        }, Ctx, atomSettings).Level == IGraphTransformer::TStatus::Error) {
+            throw TAnnotationError{};
+        }
+        // OptimizeExpr converts callback exceptions into issues, so request frontend
+        // fallback outside the callback to preserve the enclosing host contract.
+        if (deferredAtom) { Unsupported(range, "non-literal bound Decimal parameters"); }
         // Expansion rebuilds enclosing lambdas and can clear their argument
         // annotations. Restore the relational scope on the rewritten root.
         if (root->IsLambda()) { UpdateLambdaAllArgumentsTypes(root, argumentTypes, Ctx); }
@@ -980,6 +999,15 @@ private:
                     add(name, columnValue(targetColumns.at(name), rowType->FindItemType(name)));
                 }
             }
+            if (write.Kind == EWriteKind::Insert) {
+                for (const auto& column : table.Columns) {
+                    if (column.System || written.contains(column.Name) || !column.HasSequenceDefault) { continue; }
+                    // The conflict branches cannot yet share sequence allocation.
+                    if (write.OnConflict == "revert") { Unsupported(range, "sequenced INSERT OR REVERT"); }
+                    Result.WriteSequences[&write].push_back(column.Name);
+                    written.insert(column.Name);
+                }
+            }
             for (const auto& key : table.KeyColumns) {
                 if (!written.contains(key)) {
                     for (const auto& column : table.Columns) {
@@ -1157,11 +1185,22 @@ private:
             }
         } else if (const auto* expression = std::get_if<TExpressionSource>(&source.Value)) {
             const auto* type = Expression(*expression->Expression, {}, EUse::Value);
-            if (type->GetKind() != ETypeAnnotationKind::List
-                || type->Cast<TListExprType>()->GetItemType()->GetKind() != ETypeAnnotationKind::Struct) {
+            if (type->GetKind() != ETypeAnnotationKind::List) {
+                // Computed inputs can retain optional/empty-list wrappers.
+                // Leave their ToList conversion to the legacy frontend.
+                Unsupported(source.Range, "AS_TABLE sources without a list type");
+            }
+            if (type->Cast<TListExprType>()->GetItemType()->GetKind() != ETypeAnnotationKind::Struct) {
                 Error(source.Range, "AS_TABLE expects a list of structs");
             }
             const auto* row = type->Cast<TListExprType>()->GetItemType()->Cast<TStructExprType>();
+            for (const auto* field : row->GetItems()) {
+                // FIXME: support untyped NULL fields in native AS_TABLE sources.
+                // Typed nullable fields already have a concrete item type.
+                if (field->GetItemType()->GetKind() == ETypeAnnotationKind::Null) {
+                    Unsupported(source.Range, "AS_TABLE fields with Null type");
+                }
+            }
             for (const auto id : SourceColumns[&source]) {
                 const auto& column = Names.Columns[id];
                 auto field = column.Input ? Column(*column.Input) : row->FindItemType(column.Name);

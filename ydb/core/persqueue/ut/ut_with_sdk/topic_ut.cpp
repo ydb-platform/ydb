@@ -3,6 +3,7 @@
 #include <ydb/core/persqueue/events/global.h>
 #include <ydb/core/persqueue/ut/common/pq_ut_common.h>
 #include <ydb/core/protos/grpc_pq_old.pb.h>
+#include <ydb/library/testlib/helpers.h>
 #include <ydb/public/sdk/cpp/src/library/kafka/kafka_messages_int.h>
 #include <ydb/public/sdk/cpp/src/library/kafka/kafka_records.h>
 
@@ -1234,14 +1235,14 @@ Y_UNIT_TEST_SUITE(WithSDK) {
         }
     }
 
-    Y_UNIT_TEST(KafkaBatchMessagesWriteRead) {
+    Y_UNIT_TEST_TWIN(KafkaBatchMessagesWriteRead, largeBatch) {
         TTopicSdkTestSetup setup = CreateBatchingSetup();
         setup.GetRuntime().SetScheduledLimit(5000);
 
         TTopicClient client(setup.MakeDriver());
 
         const TString producerId = "sourceid_batch_read";
-        constexpr size_t dataSize = 16;
+        constexpr size_t dataSize = largeBatch ? 256_KB : 16;
         constexpr ui64 maxBatchMessageCount = 5;
 
         const TVector<std::tuple<ui64, ui32, char>> writes = {
@@ -1258,6 +1259,7 @@ Y_UNIT_TEST_SUITE(WithSDK) {
                 .AppendTopics(TTopicReadSettings(setup.GetFullTopicPath()).AppendPartitionIds(0))
                 .Decompress(false));
             ui64 encodedBatchCount = 0;
+            bool sawLargeBatch = false;
             ui64 received = 0;
             const TInstant deadline = TInstant::Now() + TDuration::Seconds(30);
             while (received < 9 && TInstant::Now() < deadline) {
@@ -1279,6 +1281,7 @@ Y_UNIT_TEST_SUITE(WithSDK) {
                             UNIT_ASSERT_VALUES_EQUAL(header->RecordsCount, message.GetLogicalMessageCount());
                             UNIT_ASSERT_VALUES_EQUAL(header->BaseTimestamp, message.GetCreateTime().MilliSeconds());
                             ++encodedBatchCount;
+                            sawLargeBatch |= message.GetData().size() > 512_KB;
                         } else {
                             UNIT_ASSERT_VALUES_EQUAL(message.GetCodec(), ECodec::RAW);
                             UNIT_ASSERT_VALUES_EQUAL(message.GetLogicalMessageCount(), 1u);
@@ -1291,6 +1294,7 @@ Y_UNIT_TEST_SUITE(WithSDK) {
             }
             UNIT_ASSERT_VALUES_EQUAL(received, 9u);
             UNIT_ASSERT(encodedBatchCount > 0);
+            UNIT_ASSERT_VALUES_EQUAL(sawLargeBatch, largeBatch);
             UNIT_ASSERT(compressedReader->Close(TDuration::Seconds(5)));
         }
 

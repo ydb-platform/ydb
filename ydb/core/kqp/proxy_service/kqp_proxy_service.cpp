@@ -11,6 +11,7 @@
 #include <ydb/core/base/interconnect_channels.h>
 #include <ydb/core/base/location.h>
 #include <ydb/core/base/path.h>
+#include <ydb/core/base/request_types.h>
 #include <ydb/core/base/statestorage.h>
 #include <ydb/core/cms/console/configs_dispatcher.h>
 #include <ydb/core/cms/console/console.h>
@@ -39,6 +40,7 @@
 #include <ydb/core/kqp/session_actor/kqp_worker_common.h>
 #include <ydb/core/mon/mon.h>
 #include <ydb/core/node_whiteboard/node_whiteboard.h>
+#include <ydb/core/protos/tx_datashard.pb.h>
 #include <ydb/core/protos/workload_manager_config.pb.h>
 #include <ydb/core/resource_pools/resource_pool_settings.h>
 #include <ydb/core/sys_view/common/registry.h>
@@ -871,9 +873,12 @@ public:
         span.Attribute("db.operation.name", FallbackQueryTraceName(queryType, queryAction));
         ev->TraceId = span.GetTraceId();
         // Hold external client queries until warmup finishes; warmup's own traffic (PREPARE compilations, internal calls, the Metadata-system-user sysview fetch) must pass or it self-deadlocks.
+        // Only queries that would run here are held: a session missing from this node is either lost in a restart (BAD_SESSION below) or owned by another node (forwarded below).
         if (!WarmupGateOpen && !ev->Get()->GetIsWarmupCompilation() && !ev->Get()->IsInternalCall()) {
             const auto& userToken = ev->Get()->GetUserToken();
-            if (!userToken || !userToken->IsSystemUser()) {
+            const TString& sessionId = ev->Get()->GetSessionId();
+            const bool runsHere = sessionId.empty() || LocalSessions->FindPtr(sessionId);
+            if (runsHere && (!userToken || !userToken->IsSystemUser())) {
                 ReplyProcessError(Ydb::StatusIds::UNAVAILABLE,
                     "Node is warming up the compile cache, retry shortly", requestId);
                 return;
@@ -899,6 +904,20 @@ public:
 
         if (!ev->Get()->GetUserRequestContext()) {
             ev->Get()->SetUserRequestContext(MakeIntrusive<TUserRequestContext>(traceId, database, sessionId));
+        }
+
+        const bool isChecksumTable = ev->Get()->IsInternalCall()
+            && ev->Get()->GetRequestType() == NRequestTypes::ChecksumTable
+            && (queryType == NKikimrKqp::QUERY_TYPE_SQL_DML
+                || queryType == NKikimrKqp::QUERY_TYPE_PREPARED_DML
+                || queryType == NKikimrKqp::QUERY_TYPE_AST_DML);
+        ev->Get()->GetUserRequestContext()->ReadHints = isChecksumTable
+            ? NKikimrTxDataShard::TEvRead::HINT_BATCH | NKikimrTxDataShard::TEvRead::HINT_LOW_PRIORITY
+            : 0;
+        if (isChecksumTable) {
+            // This flag is local to the event. Reapply it at each proxy hop before
+            // calculating deadlines, including when the session is on another node.
+            ev->Get()->SetDisableDefaultTimeout(true);
         }
 
         const TKqpSessionInfo* sessionInfo = LocalSessions->FindPtr(sessionId);

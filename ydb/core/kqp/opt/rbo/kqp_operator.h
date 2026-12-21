@@ -128,7 +128,7 @@ struct TPhysicalOpProps {
     std::optional<bool> UseBlockHashJoin;
     std::optional<double> Cost;
 
-    // CBO decision for this join's input edges.
+    // CBO chooses the input shuffles. The cast stage finalizes them before stage assignment.
     // std::nullopt means there was no explicit decision.
     // Empty vector means shuffle is eliminated.
     std::optional<TOrderedIUs<>> LeftShuffleBy;
@@ -1053,6 +1053,9 @@ public:
 
     TOpJoin(TIntrusivePtr<IOperator> leftArg, TIntrusivePtr<IOperator> rightArg, TPositionHandle pos, TString joinKind,
             TJoinIUs joinKeys, const TVector<TExpression>& joinFilters);
+
+    // Effective keys for a physical input. An empty list means no shuffle.
+    TOrderedIUs<> GetInputShuffle(ui32 inputIndex) const;
 
     const TUnorderedIUs& GetUniqueRawInputIUs() const override;
     virtual TUnorderedIUs GetUsedIUs(TPlanProps& props) override;

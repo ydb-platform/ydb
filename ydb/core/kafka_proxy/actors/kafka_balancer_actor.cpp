@@ -434,13 +434,13 @@ void TKafkaBalancerActor::JoinStepCreateNewOrJoinGroup(NKqp::TEvKqp::TEvQueryRes
             {"state", groupStatus->State});
     }
 
+    LastSuccessGeneration = groupStatus->LastSuccessGeneration;
     if (!groupStatus->Exists) {
         KqpReqCookie++;
         IsMaster = true;
         Master = MemberId;
         GenerationId = 0;
         CurrentStep = JOIN_CHECK_GROUPS_COUNT;
-        LastSuccessGeneration = std::numeric_limits<ui64>::max();
         NYdb::TParamsBuilder params = BuildCheckGroupsCountParams();
         Kqp->SendYqlRequest(Sprintf(CHECK_GROUPS_COUNT.c_str(),
                             TKafkaConsumerGroupsMetaInitManager::GetInstant()->FormPathToResourceTable(GetMetadataDatabasePath()).c_str()),

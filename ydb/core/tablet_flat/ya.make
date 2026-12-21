@@ -130,6 +130,7 @@ PEERDIR(
     library/cpp/lwtrace
     library/cpp/lwtrace/mon
     library/cpp/openssl/crypto
+    library/cpp/string_utils/base64
     ydb/core/base
     ydb/core/control/lib
     ydb/core/protos
@@ -139,6 +140,7 @@ PEERDIR(
     ydb/core/io_formats/json
     yql/essentials/types/binary_json
     yql/essentials/types/dynumber
+    yql/essentials/utils
     ydb/library/mkql_proto/protos
 )
 

@@ -51,11 +51,13 @@ class TChargeBTreeIndex : public ICharge {
     };
 
 public:
-    TChargeBTreeIndex(IPages *env, const TPart &part, TTagsRef tags, bool includeHistory)
+    TChargeBTreeIndex(IPages *env, const TPart &part, TTagsRef tags, bool includeHistory, ui64 flags = 0)
         : Part(&part)
         , Scheme(*Part->Scheme)
         , Env(env)
-        , IncludeHistory(includeHistory &&  Part->HistoricGroupsCount)
+        , IncludeHistory(includeHistory && Part->HistoricGroupsCount)
+        , FirstSliceOnly(flags & EHint::FirstSliceOnly)
+        , StartSeek(flags & EHint::ExclusiveStart ? ESeek::Upper : ESeek::Lower)
     {
         TDynBitMap seen;
         for (TTag tag : tags) {
@@ -110,7 +112,12 @@ public:
 
                 for (TRecIdx pos : xrange(from, to)) {
                     auto childState = BuildChildState(node, pos, isLeafLevel);
-                    if (LimitExceeded(firstChild.Items, childState.PrevItems, itemsLimit) || LimitExceeded(firstChild.Bytes, childState.PrevBytes, bytesLimit)) {
+                    // Count both ends of a speculative read, but always allow the seek page.
+                    const bool speculative = FirstSliceOnly && isLeafLevel && childState.BeginRowId > firstChild.BeginRowId;
+                    const bool overLimit = speculative
+                        ? LimitExceeded(firstChild.PrevItems, childState.PrevItems, itemsLimit) || LimitExceeded(firstChild.PrevBytes, childState.Bytes, bytesLimit)
+                        : LimitExceeded(firstChild.Items, childState.PrevItems, itemsLimit) || LimitExceeded(firstChild.Bytes, childState.PrevBytes, bytesLimit);
+                    if (overLimit) {
                         endRowId = Min(endRowId, childState.BeginRowId);
                         return;
                     }
@@ -136,7 +143,7 @@ public:
                 if (TryLoadNode(child, nextLevel, meta.HasRootV2())) {
                     const auto& node = nextLevel.back();
                     if (child.Ref == key1Ref) {
-                        TRecIdx pos = node.Seek(ESeek::Lower, key1, Scheme.Groups[0].ColsKeyIdx, &keyDefaults);
+                        TRecIdx pos = node.Seek(StartSeek, key1, Scheme.Groups[0].ColsKeyIdx, &keyDefaults);
                         key1Ref = node.GetChild( pos, isDataBelow);
                         if (pos) {
                             beginRowId = Max(beginRowId, node.GetChildRowCount(pos - 1)); // move beginRowId to the first key >= key1
@@ -176,7 +183,7 @@ public:
                 if (page) {
                     auto data = NPage::TDataPage(page);
                     if (child.Ref == key1Ref) {
-                        TRowId key1RowId = data.BaseRow() + data.LookupKey(key1, Scheme.Groups[0], ESeek::Lower, &keyDefaults).Off();
+                        TRowId key1RowId = data.BaseRow() + data.LookupKey(key1, Scheme.Groups[0], StartSeek, &keyDefaults).Off();
                         beginRowId = Max(beginRowId, key1RowId);
                     }
                     if (child.Ref == key2Ref) {
@@ -280,7 +287,11 @@ public:
 
                 for (TRecIdx posExt = to + 1; posExt > from; posExt--) {
                     auto childState = BuildChildState(node, posExt - 1, isLeafLevel);
-                    if (LimitExceeded(childState.Items, lastChild.PrevItems, itemsLimit) || LimitExceeded(childState.Bytes, lastChild.PrevBytes, bytesLimit)) {
+                    const bool speculative = FirstSliceOnly && isLeafLevel && childState.EndRowId < lastChild.EndRowId;
+                    const bool overLimit = speculative
+                        ? LimitExceeded(childState.Items, lastChild.Items, itemsLimit) || LimitExceeded(childState.PrevBytes, lastChild.Bytes, bytesLimit)
+                        : LimitExceeded(childState.Items, lastChild.PrevItems, itemsLimit) || LimitExceeded(childState.Bytes, lastChild.PrevBytes, bytesLimit);
+                    if (overLimit) {
                         beginRowId = Max(beginRowId, childState.EndRowId);
                         return;
                     }
@@ -306,7 +317,7 @@ public:
                 if (TryLoadNode(child, nextLevel, meta.HasRootV2())) {
                     const auto& node = nextLevel.back();
                     if (child.Ref == key1Ref) {
-                        TRecIdx pos = node.SeekReverse(ESeek::Lower, key1, Scheme.Groups[0].ColsKeyIdx, &keyDefaults);
+                        TRecIdx pos = node.SeekReverse(StartSeek, key1, Scheme.Groups[0].ColsKeyIdx, &keyDefaults);
                         key1Ref = node.GetChild( pos, isDataBelow);
                         endRowId = Min(endRowId, node.GetChildRowCount(pos)); // move endRowId - 1 to the last key <= key1
                     }
@@ -346,7 +357,7 @@ public:
                 if (page) {
                     auto data = NPage::TDataPage(page);
                     if (child.Ref == key1Ref) {
-                        auto iter = data.LookupKeyReverse(key1, Scheme.Groups[0], ESeek::Lower, &keyDefaults);
+                        auto iter = data.LookupKeyReverse(key1, Scheme.Groups[0], StartSeek, &keyDefaults);
                         if (iter) {
                             TRowId key1RowId = data.BaseRow() + iter.Off();
                             endRowId = Min(endRowId, key1RowId + 1);
@@ -867,6 +878,8 @@ private:
     IPages* const Env;
     TSmallVec<ui32> Groups;
     bool IncludeHistory;
+    const bool FirstSliceOnly;
+    const ESeek StartSeek;
 };
 
 }

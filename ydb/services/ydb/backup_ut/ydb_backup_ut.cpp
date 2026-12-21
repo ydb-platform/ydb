@@ -42,6 +42,7 @@
 
 #include <util/string/subst.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <limits>
@@ -2410,6 +2411,119 @@ Y_UNIT_TEST_SUITE(BackupRestore) {
         };
     }
 
+    Y_UNIT_TEST(DumpTableWithDotComponents) {
+        NKikimrConfig::TAppConfig config;
+        config.MutableFeatureFlags()->SetEnableRelativePaths(true);
+        TKikimrWithGrpcAndRootSchema server(config);
+        auto driver = TDriver(TDriverConfig().SetEndpoint(Sprintf("localhost:%u", server.GetPort())).SetDatabase("/Root"));
+        TTableClient tableClient(driver);
+        auto session = tableClient.GetSession().ExtractValueSync().GetSession();
+        ExecuteDataDefinitionQuery(session, R"(
+            CREATE TABLE `/Root/orders` (Key Uint32, Value Utf8, PRIMARY KEY (Key));
+        )");
+        ExecuteDataModificationQuery(session, R"(
+            UPSERT INTO `/Root/orders` (Key, Value) VALUES (1u, "one"), (2u, "two");
+        )");
+
+        NDump::TClient client(driver);
+        const auto settings = NDump::TDumpSettings().Database("/Root").AvoidCopy(true).Ordered(true);
+        TTempDir expected;
+        const auto result = client.Dump("orders", expected.Path(), settings);
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        for (const TString source : {"orders/.", "./orders", "orders/./", "orders//.", "/Root/orders/."}) {
+            TTempDir actual;
+            const auto dump = client.Dump(source, actual.Path(), settings);
+            UNIT_ASSERT_C(dump.IsSuccess(), source << ": " << dump.GetIssues().ToString());
+            for (const TString file : {"scheme.pb", "data_00.csv"}) {
+                UNIT_ASSERT_VALUES_EQUAL(
+                    TFileInput(TFsPath(actual.Path()) / "orders" / file).ReadAll(),
+                    TFileInput(TFsPath(expected.Path()) / "orders" / file).ReadAll());
+            }
+        }
+    }
+
+    Y_UNIT_TEST(DumpAbsoluteSourceWithUnsetDatabase) {
+        NKikimrConfig::TAppConfig config;
+        config.MutableFeatureFlags()->SetEnableRelativePaths(true);
+        auto* alias = config.MutableResourcePathPrefixMapping()->AddRules();
+        alias->SetSrc("/orders");
+        alias->SetDst("/Root/renamed");
+        auto* domainAlias = config.MutableResourcePathPrefixMapping()->AddRules();
+        domainAlias->SetSrc("/virtual");
+        domainAlias->SetDst("/Root");
+        TKikimrWithGrpcAndRootSchema server(config);
+        auto driver = TDriver(TDriverConfig().SetEndpoint(Sprintf("localhost:%u", server.GetPort())).SetDatabase("/Root"));
+        TSchemeClient scheme(driver);
+        const auto directory = scheme.MakeDirectory("/Root/Root").ExtractValueSync();
+        UNIT_ASSERT_C(directory.IsSuccess(), directory.GetIssues().ToString());
+
+        TTableClient tables(driver);
+        auto session = tables.GetSession().ExtractValueSync().GetSession();
+        ExecuteDataDefinitionQuery(session, "CREATE TABLE `/Root/orders` (SourceKey Uint32, PRIMARY KEY (SourceKey));");
+        ExecuteDataDefinitionQuery(session, "CREATE TABLE `/Root/Root/orders` (DecoyKey Uint32, PRIMARY KEY (DecoyKey));");
+        ExecuteDataDefinitionQuery(session, "CREATE TABLE `/Root/renamed` (AliasKey Uint32, PRIMARY KEY (AliasKey));");
+        const auto acl = scheme.ModifyPermissions("/Root/renamed",
+            TModifyPermissionsSettings().AddGrantPermissions(TPermissions("dump@builtin", {"ydb.granular.describe_schema"}))).ExtractValueSync();
+        UNIT_ASSERT_C(acl.IsSuccess(), acl.GetIssues().ToString());
+
+        NDump::TClient client(driver);
+        for (const TString& source : TVector<TString>{"/Root/orders", "/orders", "orders", "./orders"}) {
+            TTempDir dump;
+            const bool throughAlias = source == "/orders";
+            NDump::TDumpSettings settings;
+            if (source.StartsWith('/')) {
+                settings.ExclusionPatterns({TRegExMatch("^" + source + "$")});
+            } else {
+                settings.Database("/");
+            }
+            const auto result = client.Dump(source, dump.Path(), settings.SchemaOnly(true));
+            UNIT_ASSERT_C(result.IsSuccess(), source << ": " << result.GetIssues().ToString());
+
+            const auto table = dump.Path().Child("orders");
+            Ydb::Table::CreateTableRequest schema;
+            UNIT_ASSERT(google::protobuf::TextFormat::ParseFromString(
+                TFileInput(table.Child(NDump::NFiles::TableScheme().FileName)).ReadAll(), &schema));
+            UNIT_ASSERT_VALUES_EQUAL(schema.primary_key_size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(schema.primary_key(0), throughAlias ? "AliasKey" : "SourceKey");
+            Ydb::Scheme::ModifyPermissionsRequest permissions;
+            UNIT_ASSERT(google::protobuf::TextFormat::ParseFromString(
+                TFileInput(table.Child(NDump::NFiles::Permissions().FileName)).ReadAll(), &permissions));
+            const auto& actions = permissions.actions();
+            UNIT_ASSERT_VALUES_EQUAL(std::any_of(actions.begin(), actions.end(), [](const auto& action) {
+                return action.has_grant() && action.grant().subject() == "dump@builtin";
+            }), throughAlias);
+        }
+
+        TTempDir excluded;
+        const auto excludedResult = client.Dump("/orders", excluded.Path(), NDump::TDumpSettings().Database("/")
+            .AvoidCopy(false).ExclusionPatterns({TRegExMatch("^orders$")}));
+        UNIT_ASSERT_C(excludedResult.IsSuccess(), excludedResult.GetIssues().ToString());
+        UNIT_ASSERT(!excluded.Path().Child("orders").Exists());
+
+        TTempDir direct;
+        NBackup::BackupFolder(driver, "", "/Root/orders", direct.Path(), {TRegExMatch("^/Root/orders$")}, true, false);
+        UNIT_ASSERT(!direct.Path().Child("orders").Exists());
+        TTempDir directRoot;
+        NBackup::BackupFolder(driver, "/", "/orders", directRoot.Path(), {TRegExMatch("^orders$")}, true, false);
+        UNIT_ASSERT(!directRoot.Path().Child("orders").Exists());
+
+        TTempDir dotted;
+        const auto result = client.Dump("/./", dotted.Path(), NDump::TDumpSettings().AvoidCopy(true)
+            .ExclusionPatterns({TRegExMatch(R"(^\./orders$)")}));
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        UNIT_ASSERT(!dotted.Path().Child("orders").Exists());
+        UNIT_ASSERT((dotted.Path() / "Root" / "orders" / NDump::NFiles::TableScheme().FileName).Exists());
+        UNIT_ASSERT((dotted.Path() / "renamed" / NDump::NFiles::TableScheme().FileName).Exists());
+
+        auto virtualDriver = TDriver(driver.GetConfig().SetDatabase("/virtual"));
+        NDump::TClient virtualClient(virtualDriver);
+        TTempDir root;
+        const auto rootResult = virtualClient.Dump("/", root.Path(), NDump::TDumpSettings().SchemaOnly(true)
+            .ExclusionPatterns({TRegExMatch("^/virtual/")}));
+        UNIT_ASSERT_C(rootResult.IsSuccess(), rootResult.GetIssues().ToString());
+        UNIT_ASSERT((root.Path() / "virtual" / NDump::NFiles::Permissions().FileName).Exists());
+    }
+
     Y_UNIT_TEST(RestoreTablePartitioningSettings) {
         TKikimrWithGrpcAndRootSchema server;
         auto driver = TDriver(TDriverConfig().SetEndpoint(Sprintf("localhost:%u", server.GetPort())).SetDatabase("/Root"));
@@ -2753,8 +2867,10 @@ Y_UNIT_TEST_SUITE(BackupRestore) {
 
     // TO DO: test index impl table split boundaries restoration from a backup
 
-    Y_UNIT_TEST(RestoreViewQueryText) {
-        TBasicKikimrWithGrpcAndRootSchema<TTenantsTestSettings> server;
+    Y_UNIT_TEST_TWIN(RestoreViewQueryText, RelativePaths) {
+        NKikimrConfig::TAppConfig config;
+        config.MutableFeatureFlags()->SetEnableRelativePaths(RelativePaths);
+        TBasicKikimrWithGrpcAndRootSchema<TTenantsTestSettings> server(config);
         // note: tenant is needed to work around the issue of "/Root" having a dir scheme entry type when described on restore
         CreateDatabase(*server.Tenants_, "/Root/tenant", "ssd");
         auto driver = TDriver(TDriverConfig()
@@ -2777,6 +2893,32 @@ Y_UNIT_TEST_SUITE(BackupRestore) {
             CreateBackupLambda(driver, pathToBackup, "/Root/tenant", "/Root/tenant"),
             CreateRestoreLambda(driver, pathToBackup, "/Root/tenant")
         );
+
+        auto relativeConfig = driver.GetConfig();
+        relativeConfig.SetDatabase(RelativePaths ? "tenant" : "/Root/tenant");
+        auto relativeDriver = TDriver(relativeConfig);
+        CreateRestoreLambda(relativeDriver, pathToBackup, "restoration/point")();
+        CompareResults(
+            ExecuteQuery(session, "SELECT * FROM `/Root/tenant/view`;"),
+            ExecuteQuery(session, "SELECT * FROM `/Root/tenant/restoration/point/view`;")
+        );
+        CreateRestoreLambda(relativeDriver, pathToBackup, "/Root/tenant")();
+
+        NDump::TClient backupClient(relativeDriver);
+        UNIT_ASSERT_VALUES_EQUAL(backupClient.Restore(pathToBackup, "").GetStatus(), EStatus::BAD_REQUEST);
+
+        for (const TString database : {"/Root/tenant", "tenant"}) {
+            TTempDir rootBackup;
+            NBackup::BackupFolder(driver, database, "/", rootBackup.Path(), {}, true, false);
+            UNIT_ASSERT((TFsPath(rootBackup.Path()) / "view" / NDump::NFiles::CreateView().FileName).Exists());
+            for (const TString path : {"/", "/Root"}) {
+                const auto rejectedBackup = TFsPath(rootBackup.Path()) / "outside";
+                const auto result = backupClient.Dump(path, rejectedBackup,
+                    NDump::TDumpSettings().Database(database).SchemaOnly(true).SavePartialResult(true));
+                UNIT_ASSERT_VALUES_EQUAL(result.GetStatus(), EStatus::INTERNAL_ERROR);
+                UNIT_ASSERT(!rejectedBackup.Exists());
+            }
+        }
     }
 
     Y_UNIT_TEST(RestoreViewWithNamedExpressions) {
@@ -2869,8 +3011,8 @@ Y_UNIT_TEST_SUITE(BackupRestore) {
         TTempDir tempDir;
         const auto& pathToBackup = tempDir.Path();
 
-        const TString view = JoinFsPaths(alice, "view");
-        const TString table = JoinFsPaths(alice, "a", "b", "c", "table");
+        const TString view = JoinFsPaths(alice, "src", "view");
+        const TString table = JoinFsPaths(alice, "src", "a", "b", "c", "table");
         const TString restoredView = JoinFsPaths(bob, "view");
 
         TestViewReferenceTableIsPreserved(
@@ -2879,7 +3021,7 @@ Y_UNIT_TEST_SUITE(BackupRestore) {
             restoredView.c_str(),
             aliceSession,
             bobSession,
-            CreateBackupLambda(aliceDriver, pathToBackup, alice, alice),
+            CreateBackupLambda(aliceDriver, pathToBackup, "src", ""),
             CreateRestoreLambda(bobDriver, pathToBackup, bob),
             false
         );

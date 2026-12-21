@@ -254,6 +254,8 @@ public:
         return Record.GetRequestType();
     }
 
+    TMaybe<TString> GetMvccVersion() const;
+
     const TIntrusiveConstPtr<NACLib::TUserToken>& GetUserToken() const {
         if (RequestCtx && RequestCtx->GetInternalToken()) {
             return RequestCtx->GetInternalToken();
@@ -482,6 +484,7 @@ public:
     }
 
     mutable NKikimrKqp::TEvQueryRequest Record;
+    bool ParentReportsSysViewStats = false; // Local subquery whose execution stats are included in its parent's report.
 
 private:
     void PrepareRemote() const;

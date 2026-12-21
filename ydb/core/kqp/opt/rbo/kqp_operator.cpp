@@ -481,6 +481,18 @@ TOpJoin::TOpJoin(TIntrusivePtr<IOperator> left, TIntrusivePtr<IOperator> right, 
     , JoinFilters(filters)
 {}
 
+TOrderedIUs<> TOpJoin::GetInputShuffle(ui32 inputIndex) const {
+    const auto& shuffle = inputIndex == 0 ? Props.LeftShuffleBy : Props.RightShuffleBy;
+    if (shuffle) {
+        return *shuffle;
+    }
+    TOrderedIUs<> keys;
+    for (const auto& key : JoinKeys.Items()) {
+        keys.Append(inputIndex == 0 ? key.first : key.second);
+    }
+    return keys;
+}
+
 void TOpJoin::ComputeOutputIUs() {
     Y_ENSURE(!GetLeftInput()->GetOutputIUs().HasAny(GetRightInput()->GetOutputIUs()),
         "Join input IDs overlap: shared producers require distinct Replicate ports");

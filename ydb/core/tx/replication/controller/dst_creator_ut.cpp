@@ -192,9 +192,11 @@ Y_UNIT_TEST_SUITE(DstCreator) {
         UNIT_ASSERT(!missingRoot->Get()->IsSuccess());
         UNIT_ASSERT_STRING_CONTAINS(missingRoot->Get()->Error, "missing root partition 1");
 
-        // Discovery must let a switchover graph reach the creator's compatibility check.
+        // Both bootstrap modes accept a split source. The creator checks the destination on switchover.
         for (const bool switchover : {false, true}) {
             NKikimrReplication::TReplicationConfig config;
+            config.MutableSrcConnectionParams()->SetEndpoint(env.GetEndpoint());
+            config.MutableSrcConnectionParams()->SetDatabase(env.GetDatabase());
             config.MutableConsistencySettings()->MutableRow();
             if (switchover) {
                 config.SetBootstrap(NKikimrReplication::TReplicationConfig::BOOTSTRAP_MODE_SWITCHOVER);
@@ -204,7 +206,10 @@ Y_UNIT_TEST_SUITE(DstCreator) {
             target->SetDstPath("/Root/Replica");
             runtime.Register(CreateTargetDiscoverer(env.GetSender(), 1, env.GetYdbProxy(), config));
             const auto discovered = runtime.GrabEdgeEvent<TEvPrivate::TEvDiscoveryTargetsResult>(env.GetSender());
-            UNIT_ASSERT_VALUES_EQUAL(discovered->Get()->IsSuccess(), switchover);
+            UNIT_ASSERT_C(discovered->Get()->IsSuccess(),
+                "switchover=" << switchover << " " << discovered->Get()->ToString());
+            UNIT_ASSERT_VALUES_EQUAL(discovered->Get()->ToAdd.size(), 1);
+            UNIT_ASSERT(discovered->Get()->ToAdd.front().Kind == TReplication::ETargetKind::Topic);
         }
 
         const auto described = env.Send<TEvYdbProxy::TEvDescribeTopicResponse>(env.GetYdbProxy(),

@@ -57,7 +57,6 @@ SRCS(
     datashard__init.cpp
     datashard_active_transaction.cpp
     datashard_change_sending.cpp
-    datashard_database_freeze.cpp
     datashard_outreadset.cpp
     datashard_s3_uploads.cpp
     datashard_snapshots.cpp
@@ -128,6 +127,7 @@ JOIN_SRCS(
     create_cdc_stream_unit.cpp
     create_persistent_snapshot_unit.cpp
     create_table_unit.cpp
+    publish_checksum_result.cpp
     create_volatile_snapshot_unit.cpp
 )
 
@@ -495,6 +495,7 @@ PEERDIR(
     ydb/library/backup/proto
     ydb/library/chunks_limiter
     ydb/library/protobuf_printer
+    ydb/library/table_digest
     ydb/library/yql/dq/actors/compute
     yql/essentials/types/binary_json
     yql/essentials/types/dynumber
@@ -539,7 +540,6 @@ RECURSE_FOR_TESTS(
     ut_change_collector
     ut_change_exchange
     ut_compaction
-    ut_database_freeze
     ut_disk_quotas
     ut_direct_restore
     ut_erase_rows

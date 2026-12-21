@@ -410,21 +410,16 @@ namespace TEvDataShard {
         EvS3DirectWriteFinishResult,
         EvS3DirectWriteAbort,
 
-        EvDatabaseFreeze,
-        EvDatabaseFreezeResult,
         EvDeltaKMeansRequest = EvS3DirectWriteAbort + 3,
         EvDeltaKMeansResponse = EvDeltaKMeansRequest + 1,
+
+        EvPublishChecksumResult = EvS3DirectWriteAbort + 5,
+        EvPublishChecksumResultResponse,
 
         EvEnd
     };
 
     static_assert(EvEnd < EventSpaceEnd(TKikimrEvents::ES_TX_DATASHARD), "expect EvEnd < EventSpaceEnd(TKikimrEvents::ES_TX_DATASHARD)");
-    struct TEvDatabaseFreeze : public TEventPB<TEvDatabaseFreeze,
-        NKikimrTxDataShard::TEvDatabaseFreeze, EvDatabaseFreeze> {};
-
-    struct TEvDatabaseFreezeResult : public TEventPB<TEvDatabaseFreezeResult,
-        NKikimrTxDataShard::TEvDatabaseFreezeResult, EvDatabaseFreezeResult> {};
-
     struct TEvGetShardState : public TEventPB<TEvGetShardState, NKikimrTxDataShard::TEvGetShardState,
         TEvDataShard::EvGetShardState> {
         TEvGetShardState()
@@ -1295,6 +1290,12 @@ namespace TEvDataShard {
                                                          NKikimrTxDataShard::TEvGetDataHistogramResponse,
                                                          TEvDataShard::EvGetDataHistogramResponse> {
     };
+
+    struct TEvPublishChecksumResult: TEventPB<TEvPublishChecksumResult, NKikimrTxDataShard::TEvPublishChecksumResult, EvPublishChecksumResult> {
+    };
+
+    struct TEvPublishChecksumResultResponse
+        : TEventPB<TEvPublishChecksumResultResponse, NKikimrTxDataShard::TEvPublishChecksumResultResponse, EvPublishChecksumResultResponse> {};
 
     struct TEvRefreshVolatileSnapshotRequest
         : public TEventPB<TEvRefreshVolatileSnapshotRequest,

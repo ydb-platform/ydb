@@ -53,6 +53,10 @@ class TKafkaTestClient {
 
         void SetSocketTimeout(ui32 seconds);
 
+        SOCKET GetRawSocket() const {
+            return (SOCKET)Socket;
+        }
+
         template <std::derived_from<TApiMessage> T>
         void WriteToSocket(TRequestHeaderData& header, T& request) {
             Write(So, &header, &request);
@@ -81,7 +85,7 @@ class TKafkaTestClient {
         TMessagePtr<TOffsetCommitResponseData> OffsetCommit(TString groupId,
                             std::unordered_map<TString, std::vector<NKafka::TEvKafka::PartitionConsumerOffset>> topicToConsumerOffsets,
                             std::optional<i32> generationId = std::nullopt);
-        
+
         TMessagePtr<TProduceResponseData> Produce(const TString& topicName, ui32 partition, const TKafkaRecordBatch& batch);
 
         TMessagePtr<TProduceResponseData> Produce(const TString& topicName, const std::vector<std::pair<ui32, TKafkaRecordBatch>>& msgs, const std::optional<TString>& transactionalId = {});

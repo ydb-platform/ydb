@@ -339,8 +339,13 @@ TVector<TExprNode::TPtr> TPhysicalQueryBuilder::BuildPhysicalStageGraph(int root
 
             auto stageGUID = graphStage->Guid();
             if (graphStage->IsSink()) {
-                stage = BuildDqPhySinkStage(stageInputConnections, stageInputArgs, Stages[rootIdx].at(id), NYql::NDq::TDqStageSettings().New(stageGUID).BuildNode(ctx, StagePos[rootIdx].at(id)),
-                                    graphStage->SinkSettings(), CastOperator<TOpTableEffect>(*Roots[rootIdx]->GetInput()), ctx, StagePos[rootIdx].at(id));
+                auto settings = NYql::NDq::TDqStageSettings::New(stageGUID);
+                if (Roots[rootIdx]->GetInput()->Kind == EOperator::UnsafeTruncate) {
+                    settings.SetPartitionMode(NYql::NDq::TDqStageSettings::EPartitionMode::Single);
+                }
+                const auto pos = StagePos[rootIdx].at(id);
+                stage = BuildDqPhySinkStage(stageInputConnections, stageInputArgs, Stages[rootIdx].at(id), settings.BuildNode(ctx, pos),
+                    graphStage->SinkSettings(), *Roots[rootIdx], ctx, pos);
             }
             else {
                 stage = BuildDqPhyStage(stageInputConnections, stageInputArgs, Stages[rootIdx].at(id), NYql::NDq::TDqStageSettings().New(stageGUID).BuildNode(ctx, StagePos[rootIdx].at(id)),
@@ -696,10 +701,18 @@ TExprNode::TPtr TPhysicalQueryBuilder::BuildPhysicalQuery(TVector<TVector<TExprN
 
         TVector<TExprNode::TPtr> stages;
         TVector<TExprNode::TPtr> results;
-        const auto settings = GetPhysicalTxSettings(begin);
+        auto settings = GetPhysicalTxSettings(begin);
         for (size_t i = begin; i < end; ++i) {
             Y_ENSURE(Roots[i]->PlanProps.WithEffects == settings.WithEffects);
             stages.insert(stages.end(), physicalStages[i].begin(), physicalStages[i].end());
+            if (Roots[i]->GetInput()->Kind == EOperator::UnsafeTruncate) {
+                // The provider isolates truncate in its own block. The session
+                // executes it immediately, outside the user's deferred writes.
+                Y_ENSURE(end == begin + 1 && stages.size() == 1 && paramBindings.empty());
+                settings.Type = EPhysicalTxType::Generic;
+                settings.WithEffects = false;
+                continue;
+            }
             if (settings.WithEffects && !Roots[i]->PlanProps.WithReturning) {
                 continue;
             }
@@ -806,10 +819,10 @@ TExprNode::TPtr TPhysicalQueryBuilder::BuildDqPhyStage(const TVector<TExprNode::
 }
 
 TExprNode::TPtr TPhysicalQueryBuilder::BuildDqPhySinkStage(const TVector<TExprNode::TPtr>& inputs, const TVector<TExprNode::TPtr>& args,
-                                                       TExprNode::TPtr physicalStageBody, NNodes::TCoNameValueTupleList&& settings, 
-                                                       const TExprNode::TPtr& sinkSettings, const TOpTableEffect& effect,
-                                                       TExprContext& ctx, TPositionHandle pos) {
-    if (!effect.GetReturningColumns().Items().empty()) {
+    TExprNode::TPtr physicalStageBody, NNodes::TCoNameValueTupleList&& settings, const TExprNode::TPtr& sinkSettings, const TOpRoot& root,
+    TExprContext& ctx, TPositionHandle pos) {
+    if (root.PlanProps.WithReturning) {
+        const auto& effect = CastOperator<TOpTableEffect>(*root.GetInput());
         auto stage = BuildDqPhyStage(inputs, args, physicalStageBody, std::move(settings), ctx, pos);
         TypeAnnotate(stage);
         TVector<const TItemExprType*> items;
@@ -835,7 +848,8 @@ TExprNode::TPtr TPhysicalQueryBuilder::BuildDqPhySinkStage(const TVector<TExprNo
     }
 
     TVector<TExprNode::TPtr> outputs;
-    auto dataSink = ctx.NewCallable(pos, "DataSink", {ctx.NewAtom(pos, "KqpTableSink"), ctx.NewAtom(pos, "db")});
+    const auto category = root.GetInput()->Kind == EOperator::UnsafeTruncate ? KqpTableTruncateSinkName : KqpTableSinkName;
+    auto dataSink = ctx.NewCallable(pos, "DataSink", { ctx.NewAtom(pos, category), ctx.NewAtom(pos, "db") });
     outputs.push_back(Build<TDqSink>(ctx, pos)
                         .Index().Value("0").Build()
                         .DataSink(dataSink)

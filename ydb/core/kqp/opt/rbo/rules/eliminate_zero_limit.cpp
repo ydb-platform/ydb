@@ -10,7 +10,7 @@ bool CanDropInput(TOpLimit& limit, TPlanProps& props) {
     const auto hasEffects = [](const TExprNode::TPtr& node) { return node->HasSideEffects(); };
     for (const auto& item : IterateSubtreeWithSubplans(&limit, props)) {
         const auto& op = *item.Current;
-        if (op.Kind == EOperator::TableEffect || op.Kind == EOperator::Sequencer) {
+        if (op.Kind == EOperator::TableEffect || op.Kind == EOperator::UnsafeTruncate || op.Kind == EOperator::Sequencer) {
             return false;
         }
         if (op.Kind == EOperator::EmptySource) {

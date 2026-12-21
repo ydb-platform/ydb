@@ -315,6 +315,12 @@ void AssignStage(IOperator* input, TRBOContext& ctx, TPlanProps& props) {
                 exprCtx.NewList(pos, std::move(columns)), exprCtx.NewList(pos, std::move(generatedColumns)),
                 ExpandType(pos, *exprCtx.MakeType<TListExprType>(exprCtx.MakeType<TStructExprType>(inputItems)), exprCtx))));
         YQL_CLOG(TRACE, CoreDq) << "Assign stages sequencer";
+    } else if (input->Kind == EOperator::UnsafeTruncate) {
+        const auto& truncate = CastOperator<TOpUnsafeTruncate>(*input);
+        auto settings = NNodes::Build<NNodes::TKqpTableTruncateSettings>(ctx.ExprCtx, truncate.Pos)
+            .TablePath(truncate.Table.Path())
+            .Done();
+        input->Props.StageId = props.StageGraph.AddSinkStage(settings.Ptr()).Id();
     } else if (input->Kind == EOperator::TableEffect) {
         auto tableEffect = CastOperator<TOpTableEffect>(input);
         // OLAP sinks use the direct-write actor, which requires priority zero.

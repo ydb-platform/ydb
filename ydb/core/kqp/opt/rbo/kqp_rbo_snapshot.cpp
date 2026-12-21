@@ -617,6 +617,9 @@ private:
             case EOperator::TableLookup:
                 WriteTableLookup(CastOperator<TOpTableLookup>(op), *proto.MutableTableLookup());
                 break;
+            case EOperator::UnsafeTruncate:
+                proto.SetUnsafeTruncate(AddExpr(CastOperator<TOpUnsafeTruncate>(op).Table.Ptr()));
+                break;
             case EOperator::TableEffect:
                 WriteTableEffect(CastOperator<TOpTableEffect>(op), *proto.MutableTableEffect());
                 break;
@@ -1173,6 +1176,9 @@ private:
             case TKind::kTableLookup:
                 expectInputs(1);
                 return ReadTableLookup(proto.GetTableLookup(), inputs[0], pos);
+            case TKind::kUnsafeTruncate:
+                expectInputs(0);
+                return MakeIntrusive<TOpUnsafeTruncate>(pos, NNodes::TKqpTable(GetExpr(proto.GetUnsafeTruncate())));
             case TKind::kTableEffect:
                 expectInputs(1);
                 return ReadTableEffect(proto.GetTableEffect(), inputs[0], pos);

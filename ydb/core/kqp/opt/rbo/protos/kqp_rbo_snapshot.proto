@@ -283,6 +283,7 @@ message TOperator {
         TTableEffect TableEffect = 22;
         TReplicatePort Replicate = 23;
         TSequencer Sequencer = 24;
+        uint32 UnsafeTruncate = 25; // KqpTable expression index
     }
 }
 

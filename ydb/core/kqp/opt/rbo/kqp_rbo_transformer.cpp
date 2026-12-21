@@ -3,6 +3,7 @@
 #include "kqp_plan_observer.h"
 #include "kqp_operator.h"
 #include "kqp_plan_conversion_utils.h"
+#include "kqp_rbo_lookup_join.h"
 #include "kqp_rbo_rules.h"
 #include "kqp_rbo_snapshot.h"
 #include "traces/kqp_rbo_trace_output.h"
@@ -273,6 +274,17 @@ IGraphTransformer::TStatus TKqpRewriteSelectTransformer::DoTransform(TExprNode::
                 return RewriteSelect(node, ctx, TypeCtx, KqpCtx, UniqueSourceIdCounter, UniqueColumnIdCounter, translated, true);
             }  else if (TCoTake::Match(node.Get())) {
                 return PushTakeIntoPlan(node, ctx, TypeCtx);
+            } else if (auto truncate = TMaybeNode<TKqlUnsafeTruncate>(node)) {
+                const auto& table = KqpCtx.Tables->ExistingTable(KqpCtx.Cluster, truncate.Cast().TablePath());
+                Y_ENSURE(table.Metadata);
+                // clang-format off
+                return Build<TKqpOpRoot>(ctx, node->Pos())
+                    .Input<TKqpOpUnsafeTruncate>()
+                        .Table(TKqpTable(BuildTableCallable(*table.Metadata, node->Pos(), ctx)))
+                    .Build()
+                    .ColumnOrder().Build()
+                .Done().Ptr();
+                // clang-format on
             } else if (TKqlTableEffect::Match(node.Get())) {
                 return RewriteTableEffect(node, ctx, KqpCtx, UniqueSourceIdCounter);
             } else {

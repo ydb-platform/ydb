@@ -251,6 +251,17 @@ void IUnaryOperator::ComputeStatistics(TRBOContext& ctx, TPlanProps& planProps) 
     Props.Cost = GetInput()->Props.Cost;
 }
 
+void TOpUnsafeTruncate::ComputeMetadata(TRBOContext&, TPlanProps&) {
+    Props.Metadata.emplace();
+    Props.Metadata->LogicalCard = ELogicalCardinality::Zero;
+}
+
+void TOpUnsafeTruncate::ComputeStatistics(TRBOContext&, TPlanProps&) {
+    // There are no input or output rows to cost.
+    Props.Statistics.emplace();
+    Props.Cost = 0.0;
+}
+
 void TOpTableEffect::ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) {
     IUnaryOperator::ComputeMetadata(ctx, planProps);
     if (!Props.Metadata) {

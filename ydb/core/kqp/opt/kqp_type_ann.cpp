@@ -4259,7 +4259,7 @@ public:
         AddHandler({TKqpOpGroupingSets::CallableName()}, Hndl(&AnnotateOpGroupingSets));
         AddHandler({TKqpOpWindow::CallableName()}, Hndl(&AnnotateOpWindow));
         AddHandler({TKqpOpRoot::CallableName()}, Hndl(&AnnotateOpRoot));
-        AddHandler({TKqpOpTableEffect::CallableName()}, Hndl(&AnnotateOpTableEffect));
+        AddHandler({ TKqpOpTableEffect::CallableName(), TKqpOpUnsafeTruncate::CallableName() }, Hndl(&AnnotateOpTableEffect));
     }
 
 private:

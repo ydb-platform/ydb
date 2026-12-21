@@ -33,6 +33,25 @@ TKikimrRunner MakeRunner(bool enableUnsafeTruncate) {
     return TKikimrRunner(settings);
 }
 
+TKikimrRunner MakeOptimizerRunner(bool newRbo, bool compilerOptimizations = true) {
+    auto settings = TKikimrSettings().SetWithSampleTables(false);
+    settings.FeatureFlags.SetEnableUnsafeTruncateTable(true);
+    auto* config = settings.AppConfig.MutableTableServiceConfig();
+    config->SetEnableNewRBO(newRbo);
+    if (!newRbo) {
+        return TKikimrRunner(settings);
+    }
+    config->SetEnableIndexStreamWrite(true);
+    config->SetNewRBORolloutRatio(1.0);
+    config->SetEnableCompilerOptimizations(compilerOptimizations);
+    config->SetEnableNewRboPreCboSnapshot(true);
+    config->SetEnableFallbackToYqlOptimizer(false);
+    config->SetEnableFallbackOnRowTables(false);
+    config->SetEnableFallbackOnDML(false);
+    config->SetEnableFallbackOnMultipleStatements(false);
+    return TKikimrRunner(settings);
+}
+
 struct TKqpActorCrash final : TActorRunnableItem::TImpl<TKqpActorCrash> {
     void DoRun(IActor* actor) noexcept {
         if (actor) {
@@ -362,41 +381,6 @@ Y_UNIT_TEST_SUITE(KqpUnsafeTruncate) {
         UNIT_ASSERT_VALUES_EQUAL(CountRows(session), 0u);
     }
 
-    Y_UNIT_TEST_QUAD(StandaloneTruncateWithNewRbo, UseQueryService, CompilerOptimizations) {
-        using TTxControl = TTxControlFor<UseQueryService>;
-        auto settings = TKikimrSettings().SetWithSampleTables(false);
-        settings.FeatureFlags.SetEnableUnsafeTruncateTable(true);
-        auto* config = settings.AppConfig.MutableTableServiceConfig();
-        config->SetEnableNewRBO(true);
-        config->SetNewRBORolloutRatio(1.0);
-        config->SetEnableCompilerOptimizations(CompilerOptimizations);
-        config->SetEnableFallbackOnRowTables(false);
-        config->SetEnableFallbackOnDML(false);
-        config->SetEnableFallbackToYqlOptimizer(true);
-        TKikimrRunner kikimr(settings);
-        auto client = GetClient<UseQueryService>(kikimr);
-        auto session = client.GetSession().GetValueSync().GetSession();
-        CreateAndFill(session);
-
-        auto read = ExecuteQuery(session, CountQuery(), TTxControl::BeginTx()).ExtractValueSync();
-        UNIT_ASSERT_C(read.IsSuccess(), read.GetIssues().ToString());
-        UNIT_ASSERT_VALUES_EQUAL(ReadCount(read), 3u);
-        auto tx = read.GetTransaction();
-        UNIT_ASSERT(tx);
-
-        // A successful execution alone would also pass after a legacy retry.
-        const auto before = NYqlTests::GetNewRBOCompileCounters(kikimr);
-        auto truncate = ExecuteQuery(session, UnsafeTruncateQuery(), TTxControl::Tx(*tx)).ExtractValueSync();
-        UNIT_ASSERT_C(truncate.IsSuccess(), truncate.GetIssues().ToString());
-        const auto after = NYqlTests::GetNewRBOCompileCounters(kikimr);
-        UNIT_ASSERT(after.first > before.first);
-        UNIT_ASSERT_VALUES_EQUAL(after.second, before.second);
-
-        auto rollback = tx->Rollback().ExtractValueSync();
-        UNIT_ASSERT_C(rollback.IsSuccess(), rollback.GetIssues().ToString());
-        UNIT_ASSERT_VALUES_EQUAL(CountRows(session), 0u);
-    }
-
     // The point of the whole feature: the statement runs inside T_user without aborting it.
     Y_UNIT_TEST_TWIN(InsideTransaction, UseQueryService) {
         using TTxControl = TTxControlFor<UseQueryService>;
@@ -425,10 +409,36 @@ Y_UNIT_TEST_SUITE(KqpUnsafeTruncate) {
         UNIT_ASSERT_VALUES_EQUAL(CountRows(session), 0u);
     }
 
+    Y_UNIT_TEST_TWIN(ExplainUnsafeTruncateWithNewRbo, CompilerOptimizations) {
+        auto kikimr = MakeOptimizerRunner(/* newRbo */ true, CompilerOptimizations);
+        auto client = kikimr.GetQueryClient();
+        auto session = client.GetSession().GetValueSync().GetSession();
+        CreateAndFill(session);
+
+        // Restoring the optimizer snapshot must retain the truncate between both reads.
+        const auto sql = Sprintf(R"(
+            PRAGMA ydb.OptRboSnapshotRoundTrip = "true";
+            PRAGMA kikimr.EnableUnsafeTruncateTable = "true";
+            SELECT COUNT(*) AS cnt FROM `%s`;
+            TRUNCATE TABLE `%s` WITH (unsafe = true);
+            SELECT COUNT(*) AS cnt FROM `%s`;
+        )",
+            TablePath, TablePath, TablePath);
+        auto result = session
+                          .ExecuteQuery(sql, NYdb::NQuery::TTxControl::NoTx(),
+                              NYdb::NQuery::TExecuteQuerySettings().ExecMode(NYdb::NQuery::EExecMode::Explain))
+                          .ExtractValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        UNIT_ASSERT(result.GetStats() && result.GetStats()->GetPlan() && result.GetStats()->GetAst());
+        UNIT_ASSERT_STRING_CONTAINS(TString(*result.GetStats()->GetPlan()), "\"UnsafeTruncate\"");
+        UNIT_ASSERT_STRING_CONTAINS(TString(*result.GetStats()->GetAst()), "KqpTableTruncateSink");
+        UNIT_ASSERT_VALUES_EQUAL(CountRows(session), 3u);
+    }
+
     // Anomaly (a): T_trunc is committed on its own, so rolling T_user back does not bring rows back.
-    Y_UNIT_TEST_TWIN(SurvivesRollback, UseQueryService) {
+    Y_UNIT_TEST_QUAD(SurvivesRollback, UseQueryService, NewRbo) {
         using TTxControl = TTxControlFor<UseQueryService>;
-        auto kikimr = MakeRunner(/* enableUnsafeTruncate */ true);
+        auto kikimr = MakeOptimizerRunner(NewRbo);
         auto client = GetClient<UseQueryService>(kikimr);
         auto session = client.GetSession().GetValueSync().GetSession();
         CreateAndFill(session);
@@ -439,8 +449,15 @@ Y_UNIT_TEST_SUITE(KqpUnsafeTruncate) {
         auto tx = before.GetTransaction();
         UNIT_ASSERT(tx);
 
+        const auto counters = NYqlTests::GetNewRBOCompileCounters(kikimr);
         auto trunc = ExecuteQuery(session, UnsafeTruncateQuery(), TTxControl::Tx(*tx)).ExtractValueSync();
         UNIT_ASSERT_VALUES_EQUAL_C(trunc.GetStatus(), EStatus::SUCCESS, trunc.GetIssues().ToString());
+
+        if constexpr (NewRbo) {
+            const auto after = NYqlTests::GetNewRBOCompileCounters(kikimr);
+            UNIT_ASSERT(after.first > counters.first);
+            UNIT_ASSERT_VALUES_EQUAL(after.second, counters.second);
+        }
 
         auto rollback = tx->Rollback().ExtractValueSync();
         UNIT_ASSERT_VALUES_EQUAL_C(rollback.GetStatus(), EStatus::SUCCESS, rollback.GetIssues().ToString());
@@ -449,9 +466,9 @@ Y_UNIT_TEST_SUITE(KqpUnsafeTruncate) {
     }
 
     // Anomaly (b): the effect is visible outside T_user before T_user commits.
-    Y_UNIT_TEST_TWIN(VisibleInConcurrentTransaction, UseQueryService) {
+    Y_UNIT_TEST_QUAD(VisibleInConcurrentTransaction, UseQueryService, NewRbo) {
         using TTxControl = TTxControlFor<UseQueryService>;
-        auto kikimr = MakeRunner(/* enableUnsafeTruncate */ true);
+        auto kikimr = MakeOptimizerRunner(NewRbo);
         auto client = GetClient<UseQueryService>(kikimr);
         auto session1 = client.GetSession().GetValueSync().GetSession();
         auto session2 = client.GetSession().GetValueSync().GetSession();
@@ -554,9 +571,9 @@ Y_UNIT_TEST_SUITE(KqpUnsafeTruncate) {
             "the index impl table must be wiped together with the main table");
     }
 
-    Y_UNIT_TEST_TWIN(WithUniqueIndexInsideTransaction, UseQueryService) {
+    Y_UNIT_TEST_QUAD(WithUniqueIndexInsideTransaction, UseQueryService, NewRbo) {
         using TTxControl = TTxControlFor<UseQueryService>;
-        auto kikimr = MakeRunner(/* enableUnsafeTruncate */ true);
+        auto kikimr = MakeOptimizerRunner(NewRbo);
         auto client = GetClient<UseQueryService>(kikimr);
         auto session = client.GetSession().GetValueSync().GetSession();
 
@@ -816,8 +833,8 @@ Y_UNIT_TEST_SUITE(KqpUnsafeTruncate) {
     // The shape the feature exists for: writes, reads and the truncate in one query text, executed
     // in statement order. The truncate is compiled as a transaction of the data query, not through
     // the scheme path, which is what lets it sit between them at all.
-    Y_UNIT_TEST_TWIN(MixedWithDataInOneQuery, UseQueryService) {
-        auto kikimr = MakeRunner(/* enableUnsafeTruncate */ true);
+    Y_UNIT_TEST_QUAD(MixedWithDataInOneQuery, UseQueryService, NewRbo) {
+        auto kikimr = MakeOptimizerRunner(NewRbo);
         auto client = GetClient<UseQueryService>(kikimr);
         auto session = client.GetSession().GetValueSync().GetSession();
         CreateAndFill(session);
@@ -2078,8 +2095,8 @@ Y_UNIT_TEST_SUITE(KqpUnsafeTruncate) {
 
     // Several truncates interleaved with writes and reads in one query text. Each truncate gets a
     // query block of its own, so this is what would break if a block ever held anything else.
-    Y_UNIT_TEST_TWIN(InterleavedTruncatesInOneQuery, UseQueryService) {
-        auto kikimr = MakeRunner(/* enableUnsafeTruncate */ true);
+    Y_UNIT_TEST_QUAD(InterleavedTruncatesInOneQuery, UseQueryService, NewRbo) {
+        auto kikimr = MakeOptimizerRunner(NewRbo);
         auto client = GetClient<UseQueryService>(kikimr);
         auto session = client.GetSession().GetValueSync().GetSession();
         CreateAndFill(session);

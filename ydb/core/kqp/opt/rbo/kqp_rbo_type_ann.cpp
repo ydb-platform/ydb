@@ -858,6 +858,9 @@ TStatus ComputeTypes(TIntrusivePtr<IOperator> op, TRBOContext& ctx, TPlanProps& 
         return ComputeTypes(CastOperator<TOpCBOTree>(op), ctx, props);
     } else if (MatchOperator<TOpSequencer>(op)) {
         return ComputeTypes(CastOperator<TOpSequencer>(op), ctx);
+    } else if (MatchOperator<TOpUnsafeTruncate>(op)) {
+        op->Type = ctx.ExprCtx.MakeType<TListExprType>(ctx.ExprCtx.MakeType<TResourceExprType>(KqpEffectTag));
+        return TStatus::Ok;
     } else if (MatchOperator<TOpTableEffect>(op)) {
         return ComputeTypes(CastOperator<TOpTableEffect>(op), ctx, props);
     }

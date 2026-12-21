@@ -1224,6 +1224,14 @@
             ]
         },
         {
+            "Name": "TKqpOpUnsafeTruncate",
+            "Base": "TCallable",
+            "Match": {"Type": "Callable", "Name": "KqpOpUnsafeTruncate"},
+            "Children": [
+                {"Index": 0, "Name": "Table", "Type": "TKqpTable"}
+            ]
+        },
+        {
             "Name" : "TKqpOpTableEffect",
             "Base" : "TCallable",
             "Match" : {"Type": "Callable", "Name": "KqpOpTableEffect"},

@@ -28,7 +28,7 @@ class TExplainContext;
 
 using namespace NYql;
 
-enum EOperator : ui32 { EmptySource, Source, Map, AddDependencies, Filter, Join, DependentJoin, Aggregate, GroupingSets, Window, Limit, Sort, UnionAll, TableLookup, IndexLookupJoin, CBOTree, TableEffect, Root, Replicate, Sequencer };
+enum EOperator : ui32 { EmptySource, Source, Map, AddDependencies, Filter, Join, DependentJoin, Aggregate, GroupingSets, Window, Limit, Sort, UnionAll, TableLookup, IndexLookupJoin, CBOTree, TableEffect, Root, Replicate, Sequencer, UnsafeTruncate };
 
 // clang-format off
 #define PHASE_ENUM(X) \
@@ -1532,6 +1532,32 @@ struct TEffectOptions {
     std::optional<TString> OnConflict;
     std::optional<bool> IsBatch;
     std::optional<TVector<TExprNode::TPtr>> Settings;
+};
+
+// An unsafe truncate is a statement in its own transaction. It consumes no
+// rows and must never be copied into another branch of the plan.
+class TOpUnsafeTruncate final: public IOperator {
+public:
+    TOpUnsafeTruncate(TPositionHandle pos, NNodes::TKqpTable table)
+        : IOperator(EOperator::UnsafeTruncate, pos)
+        , Table(std::move(table)) {
+    }
+
+    const TUnorderedIUs& GetOutputIUs() override {
+        static const TUnorderedIUs empty;
+        return empty;
+    }
+
+    TString GetExplainName() const override {
+        return "UnsafeTruncate";
+    }
+
+    TString ToString(TExprContext&, const TInfoUnitRegistry&, TExplainContext* = nullptr) override;
+    NJson::TJsonValue ToJson(ui32 explainFlags, const TInfoUnitRegistry& registry, TExplainContext* explain = nullptr) override;
+    void ComputeMetadata(TRBOContext&, TPlanProps&) override;
+    void ComputeStatistics(TRBOContext&, TPlanProps&) override;
+
+    const NNodes::TKqpTable Table;
 };
 
 class TOpTableEffect: public IUnaryOperator {

@@ -684,6 +684,16 @@ TString TOpSequencer::ToString(TExprContext& ctx, const TInfoUnitRegistry& regis
     return result << "]";
 }
 
+TString TOpUnsafeTruncate::ToString(TExprContext&, const TInfoUnitRegistry&, TExplainContext*) {
+    return TStringBuilder() << GetExplainName() << " " << Table.Path().Value();
+}
+
+NJson::TJsonValue TOpUnsafeTruncate::ToJson(ui32 explainFlags, const TInfoUnitRegistry& registry, TExplainContext* explain) {
+    auto result = IOperator::ToJson(explainFlags, registry, explain);
+    result["Path"] = Table.Path().StringValue();
+    return result;
+}
+
 TString TOpTableEffect::GetExplainName() const {
     switch (EffectType) {
         case EEffectType::InsertRows:

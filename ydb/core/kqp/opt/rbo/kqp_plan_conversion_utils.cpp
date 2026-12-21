@@ -455,6 +455,10 @@ TIntrusivePtr<IOperator> PlanConverter::ExprNodeToOperator(TExprNode::TPtr node)
         result = ConvertTKqpOpReplaceAlias(node);
     } else if (NYql::NNodes::TKqpOpReplaceColumns::Match(node.Get())) {
         result = ConvertTKqpOpReplaceColumns(node);
+    } else if (auto truncate = TMaybeNode<TKqpOpUnsafeTruncate>(node)) {
+        PlanProps.WithEffects = true;
+        OutputBindings[key] = std::make_shared<TExpression::TBindings>();
+        result = MakeIntrusive<TOpUnsafeTruncate>(node->Pos(), truncate.Cast().Table());
     } else if (NYql::NNodes::TKqpOpTableEffect::Match(node.Get())){
         result = ConvertTKqpOpTableEffect(node);
     } else {

@@ -19,6 +19,7 @@
 #include <ydb/library/yql/dq/opt/dq_opt_peephole.h>
 
 #include <yql/essentials/core/yql_expr_optimize.h>
+#include <yql/essentials/core/yql_expr_type_annotation.h>
 #include <yql/essentials/core/yql_graph_transformer.h>
 #include <yql/essentials/core/yql_opt_utils.h>
 #include <yql/essentials/utils/log/log.h>
@@ -432,6 +433,16 @@ TExprNode::TPtr ConvertToPhysical(const TVector<TIntrusivePtr<TOpRoot>>& roots, 
                 currentStageBody = NPhysicalConvertionUtils::TStageBody::Narrow(
                     NPhysicalConvertionUtils::BuildRenameMap(stream, outputRenames, ctx, /*ordered=*/true));
                 stageBodies[opStageId] = currentStageBody;
+                stagePos[opStageId] = op->Pos;
+            } else if (op->Kind == EOperator::UnsafeTruncate) {
+                // The executer reads the sink settings directly. Its stage has
+                // no upstream connection and produces no rows.
+                const auto* row = ctx.MakeType<TStructExprType>(TVector<const TItemExprType*>{});
+                auto rows = Build<TCoList>(ctx, op->Pos)
+                    .ListType(ExpandType(op->Pos, *ctx.MakeType<TListExprType>(row), ctx))
+                    .Done();
+                stageBodies[opStageId] = NPhysicalConvertionUtils::TStageBody::Narrow(
+                    Build<TCoIterator>(ctx, op->Pos).List(rows).Done().Ptr());
                 stagePos[opStageId] = op->Pos;
             } else if (op->Kind == EOperator::TableEffect) {
                 auto& tableEffect = CastOperator<TOpTableEffect>(*op);

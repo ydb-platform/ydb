@@ -30,6 +30,7 @@ class TBlobStorageGroupMultiGetRequest : public TBlobStorageGroupRequestActor {
 
     const bool MustRestoreFirst;
     const NKikimrBlobStorage::EGetHandleClass GetHandleClass;
+    const std::optional<TEvBlobStorage::TEvGet::TReaderTabletData> ReaderTabletData;
     const std::optional<TEvBlobStorage::TEvGet::TForceBlockTabletData> ForceBlockTabletData;
 
     static constexpr ui64 MaxRequestsInFlight = 3;
@@ -37,8 +38,6 @@ class TBlobStorageGroupMultiGetRequest : public TBlobStorageGroupRequestActor {
     std::deque<std::pair<std::unique_ptr<TEvBlobStorage::TEvGet>, ui64>> PendingGets;
 
     TStackVec<TRequestInfo, TypicalDisksInGroup> RequestInfos;
-
-    std::optional<TEvBlobStorage::TEvGet::TReaderTabletData> ReaderTabletData;
 
     void Handle(TEvBlobStorage::TEvGetResult::TPtr &ev) {
         RequestsInFlight--;
@@ -105,6 +104,7 @@ public:
         , Responses(new TEvBlobStorage::TEvGetResult::TResponse[QuerySize])
         , MustRestoreFirst(params.Common.Event->MustRestoreFirst)
         , GetHandleClass(params.Common.Event->GetHandleClass)
+        , ReaderTabletData(params.Common.Event->ReaderTabletData)
         , ForceBlockTabletData(params.Common.Event->ForceBlockTabletData)
     {}
 

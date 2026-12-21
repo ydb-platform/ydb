@@ -284,13 +284,13 @@ Y_UNIT_TEST_SUITE(YdbTableBulkUpsertOlap) {
             arrow::field("id", arrow::uint64(), false),
             arrow::field("amount", arrow::fixed_size_binary(16))
         });
-        auto upsert = [&](std::initializer_list<std::optional<i64>> coefficients) {
+        auto upsert = [&](std::initializer_list<std::optional<arrow::Decimal128>> coefficients) {
             arrow::UInt64Builder ids;
             arrow::FixedSizeBinaryBuilder amounts(schema->field(1)->type());
             for (const auto& coefficient : coefficients) {
                 UNIT_ASSERT(ids.Append(ids.length()).ok());
                 if (coefficient) {
-                    UNIT_ASSERT(amounts.Append(arrow::Decimal128(*coefficient).ToBytes()).ok());
+                    UNIT_ASSERT(amounts.Append(coefficient->ToBytes()).ok());
                 } else {
                     UNIT_ASSERT(amounts.AppendNull().ok());
                 }
@@ -316,9 +316,12 @@ Y_UNIT_TEST_SUITE(YdbTableBulkUpsertOlap) {
             UNIT_ASSERT_C(overflow.IsSuccess(), overflow.GetIssues().ToString());
         }
 
-        auto accepted = upsert({999, -999, std::nullopt});
+        // YDB reserves ±10^35 for infinities and 10^35 + 1 for NaN.
+        const auto inf = arrow::Decimal128::GetScaleMultiplier(NKikimr::NScheme::DECIMAL_MAX_PRECISION);
+        auto accepted = upsert({999, -999, std::nullopt, inf, -inf, inf + 1});
         UNIT_ASSERT_C(accepted.IsSuccess(), accepted.GetIssues().ToString());
-        UNIT_ASSERT_VALUES_EQUAL(NYdb::FormatResultSetYson(read()), R"([[["99.9"]];[["-99.9"]];[#]])");
+        UNIT_ASSERT_VALUES_EQUAL(NYdb::FormatResultSetYson(read()),
+            R"([[["99.9"]];[["-99.9"]];[#];[["inf"]];[["-inf"]];[["nan"]]])");
     }
 
     Y_UNIT_TEST(UpsertArrowDupField) {

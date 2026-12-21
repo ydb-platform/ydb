@@ -127,7 +127,7 @@ public:
 
     std::vector<TSplittedBlob> GroupChunksByBlobs(const NSplitter::TEntityGroups& groups) {
         std::vector<TSplittedBlob> blobs;
-        YDB_LOG_ENSURE(GroupBlobs(blobs, groups));
+        YDB_LOG_VERIFY(GroupBlobs(blobs, groups));
         return blobs;
     }
 

@@ -608,17 +608,18 @@ Y_UNIT_TEST_SUITE(KqpOlapWrite) {
             return queryClient.ExecuteQuery(TString(query), NYdb::NQuery::TTxControl::BeginTx().CommitTx()).ExtractValueSync();
         };
 
+        // a sub column of one row takes about 300 bytes besides its value, so 8 keys with short values are under 3 KiB
         {
-            const auto result = upsertDocument(1, 1, RandomText(1000));
+            const auto result = upsertDocument(1, 1, RandomText(2000));
             UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
         }
         {
-            const auto result = upsertDocument(2, 64, RandomText(10));
+            const auto result = upsertDocument(2, 8, RandomText(10));
             UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
         }
         {
-            // about 2 KiB in the write, 64 KiB in the sub columns
-            const auto result = upsertDocument(3, 64, RandomText(1000));
+            // about 2 KiB in the write, 18 KiB in the sub columns
+            const auto result = upsertDocument(3, 8, RandomText(2000));
             UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), NYdb::EStatus::BAD_REQUEST, result.GetIssues().ToString());
             UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "cannot split data for appropriate blobs size");
         }

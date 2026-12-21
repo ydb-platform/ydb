@@ -1978,14 +1978,14 @@ Y_UNIT_TEST_SUITE(DataShardReplication) {
                 transferredKeys.insert(ReadLockChangeRecordKey(record.GetBody()));
             }
         });
-        ui32 snapshotAcks = 0;
-        auto acks = runtime.AddObserver<TEvDataShard::TEvSplitTransferSnapshotAck>([&](auto&) {
-            ++snapshotAcks;
+        THashSet<ui64> ackedDstTabletIds;
+        auto acks = runtime.AddObserver<TEvDataShard::TEvSplitTransferSnapshotAck>([&](auto& ev) {
+            ackedDstTabletIds.insert(ev->Get()->Record.GetTabletId());
         });
 
         // when
         AsyncSplitTable(server, splitSender, "/Root/table-1", shard, 5);
-        runtime.WaitFor("split snapshots applied", [&] { return snapshotAcks >= 2; });
+        runtime.WaitFor("split snapshots applied", [&] { return ackedDstTabletIds.size() >= 2; });
 
         // then
         UNIT_ASSERT_VALUES_EQUAL(JoinSeq(",", transferredKeys), "5");

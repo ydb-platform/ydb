@@ -73,7 +73,9 @@ ui64 FindRecordDstTabletId(
                     primaryKey, PrefixModeLeftBorderInclusive,
                     dst.Range.To.GetCells(), PrefixModeRightBorderNonInclusive) < 0);
     });
-    Y_ENSURE(owner != dstRanges.end(), "Staged index record key is outside of all split destination ranges");
+    Y_ENSURE(owner != dstRanges.end(), "Staged index record is outside of all split destination ranges"
+        << ", writeTxId# " << record.GetWriteTxId()
+        << ", recordIndex# " << record.GetRecordIndex());
     return owner->TabletId;
 }
 

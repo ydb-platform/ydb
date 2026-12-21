@@ -186,8 +186,6 @@ public:
     std::shared_ptr<NCompaction::TGeneralCompactColumnEngineChanges> GetNextCompactionTask(
         const std::shared_ptr<NDataLocks::TManager>& dataLocksManager) noexcept override;
     bool UsesPullCompactionScheduling() const noexcept override;
-    std::vector<std::pair<TInternalPathId, TSnapshot>> CollectTruncatesForCleanup(
-        const ISnapshotHolders& snapshotHolders, const TSnapshot& lastCompletedTx) const;
     std::shared_ptr<TCleanupPortionsColumnEngineChanges> StartCleanupPortions(const ISnapshotHolders& snapshotHolders,
         const TSnapshot& lastCompletedTx, const std::map<TSnapshot, THashSet<TInternalPathId>>& pathsToDrop,
         const std::shared_ptr<NDataLocks::TManager>& dataLocksManager) noexcept override;
@@ -303,6 +301,8 @@ private:
     bool Loaded = false;
 
 private:
+    std::vector<std::pair<TInternalPathId, TSnapshot>> CollectTruncatesForCleanup(
+        const ISnapshotHolders& snapshotHolders, const TSnapshot& lastCompletedTx) const;
     bool ErasePortion(const TPortionInfo& portionInfo);
 
     template <class TPortionPtr>

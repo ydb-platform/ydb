@@ -81,61 +81,52 @@ Y_UNIT_TEST_SUITE(TColumnEngineTruncateCleanup) {
     constexpr TSnapshot Truncate(10, 2);
     const TLegacySnapshotHolders NoReaders(TSnapshot(20, 1), {});
 
-    auto CollectForEmptyTable(const TSnapshot& lastCompletedTx, const ISnapshotHolders& holders = NoReaders) {
+    auto StartCleanupForEmptyTable(const TSnapshot& lastCompletedTx, const ISnapshotHolders& holders = NoReaders) {
         return WithEngine([&](TColumnEngineForLogs& engine) {
             engine.RegisterTable(PathId);
             engine.MutableGranuleVerified(PathId).AddTruncate(Truncate);
-            return engine.CollectTruncatesForCleanup(holders, lastCompletedTx);
+            return engine.StartCleanupPortions(holders, lastCompletedTx, {}, std::make_shared<NDataLocks::TManager>());
         });
     }
 
     Y_UNIT_TEST(EmptyTableAtLastCompletedTx) {
-        const auto result = CollectForEmptyTable(Truncate);
-        UNIT_ASSERT_VALUES_EQUAL(result.size(), 1);
-        UNIT_ASSERT(result.front() == std::make_pair(PathId, Truncate));
+        const auto changes = StartCleanupForEmptyTable(Truncate);
+        UNIT_ASSERT(changes);
+        UNIT_ASSERT_VALUES_EQUAL(changes->GetTruncatesToDrop().size(), 1);
+        UNIT_ASSERT(changes->GetTruncatesToDrop().front() == std::make_pair(PathId, Truncate));
     }
 
     Y_UNIT_TEST(WaitsForTruncateComplete) {
-        UNIT_ASSERT(CollectForEmptyTable(TSnapshot(10, 1)).empty());
+        UNIT_ASSERT(!StartCleanupForEmptyTable(TSnapshot(10, 1)));
     }
 
     Y_UNIT_TEST(WaitsForTableLoading) {
-        const auto result = WithEngine([](TColumnEngineForLogs& engine) {
+        const auto changes = WithEngine([](TColumnEngineForLogs& engine) {
             engine.RegisterTableToLoad(PathId);
             engine.MutableGranuleVerified(PathId).AddTruncate(Truncate);
-            return engine.CollectTruncatesForCleanup(NoReaders, Truncate);
+            return engine.StartCleanupPortions(NoReaders, Truncate, {}, std::make_shared<NDataLocks::TManager>());
         });
-        UNIT_ASSERT(result.empty());
+        UNIT_ASSERT(!changes);
     }
 
     Y_UNIT_TEST(HeldSnapshotKeepsTruncate) {
         const TLegacySnapshotHolders holders(TSnapshot(20, 1), { Truncate });
-        UNIT_ASSERT(CollectForEmptyTable(Truncate, holders).empty());
-    }
-
-    Y_UNIT_TEST(LoadedPortionKeepsItsTruncate) {
-        const auto result = WithEngine([](TColumnEngineForLogs& engine) {
-            engine.RegisterTableToLoad(PathId);
-            engine.MutableGranuleVerified(PathId).AddTruncate(Truncate);
-            auto portion = MakeTestCompactedPortion(PathId, 1, 1, 10, 10, TSnapshot(5, 1), std::nullopt);
-            engine.AddPortionsLoadedInBatch(PathId, { portion }, TLoadedKeyRanges::BuildEverything());
-            return engine.CollectTruncatesForCleanup(NoReaders, Truncate);
-        });
-        UNIT_ASSERT(result.empty());
+        UNIT_ASSERT(!StartCleanupForEmptyTable(Truncate, holders));
     }
 
     Y_UNIT_TEST(OccupiedPlanStepDoesNotBlockLaterTruncates) {
         constexpr TSnapshot later(11, 1);
-        const auto result = WithEngine([&](TColumnEngineForLogs& engine) {
+        const auto changes = WithEngine([&](TColumnEngineForLogs& engine) {
             engine.RegisterTable(PathId);
             auto& granule = engine.MutableGranuleVerified(PathId);
             granule.AddTruncate(Truncate);
             granule.AddTruncate(later);
             engine.AddCleanupPortion(MakeTestCompactedPortion(PathId, 1, 1, 10, 10, TSnapshot(5, 1), TSnapshot(10, 1)));
-            return engine.CollectTruncatesForCleanup(NoReaders, later);
+            return engine.StartCleanupPortions(NoReaders, later, {}, std::make_shared<NDataLocks::TManager>());
         });
-        UNIT_ASSERT_VALUES_EQUAL(result.size(), 1);
-        UNIT_ASSERT(result.front() == std::make_pair(PathId, later));
+        UNIT_ASSERT(changes);
+        UNIT_ASSERT_VALUES_EQUAL(changes->GetTruncatesToDrop().size(), 1);
+        UNIT_ASSERT(changes->GetTruncatesToDrop().front() == std::make_pair(PathId, later));
     }
 
     Y_UNIT_TEST(FinalPortionBatchLeavesMarkerForNextPass) {

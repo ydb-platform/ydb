@@ -148,9 +148,9 @@ struct TTestCtx : public TTestCtxBase {
         TActorId skeletonFront = groupInfo->GetActorId(0);
         AllocateEdgeActorOnSpecificNode(skeletonFront.NodeId());
         Env->Runtime->WrapInActorContext(Edge, [&]{
-            TAutoPtr<IEventHandle> ev = IEventHandle::Create(skeletonFront, Edge, NActors::NewEvent<TEvGetSkeletonState>());
+            auto ev = IEventHandle::CreateUnique(skeletonFront, Edge, NActors::NewEvent<TEvGetSkeletonState>());
             ev->Rewrite(TEvBlobStorage::EvForwardToSkeleton, skeletonFront);
-            TActivationContext::Send(ev);
+            TActivationContext::Send(std::move(ev));
         });
         auto res = Env->WaitForEdgeActorEvent<TEvGetSkeletonStateResult>(Edge, false);
         UNIT_ASSERT(res);

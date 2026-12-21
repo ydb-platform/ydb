@@ -68,12 +68,12 @@ class TVDiskLeaderPeerSession : public TActorBootstrapped<TVDiskLeaderPeerSessio
     void SendToTarget(std::unique_ptr<IEventBase> event, const TActorContext& ctx) {
         const ui32 flags = IEventHandle::MakeFlags(TInterconnectChannels::IC_BLOBSTORAGE_SMALL_MSG,
             IEventHandle::FlagTrackDelivery | IEventHandle::FlagSubscribeOnSession);
-        TAutoPtr<IEventHandle> handle = IEventHandle::Create(TargetActorId, SelfId(), event.release(), flags,
+        auto handle = IEventHandle::CreateUnique(TargetActorId, SelfId(), event.release(), flags,
             ConnectionEpoch);
         if (SessionId) {
             handle->Rewrite(TEvInterconnect::EvForward, SessionId);
         }
-        ctx.Send(handle);
+        ctx.Send(std::move(handle));
     }
 
     void RequestReadiness(const TActorContext& ctx) {

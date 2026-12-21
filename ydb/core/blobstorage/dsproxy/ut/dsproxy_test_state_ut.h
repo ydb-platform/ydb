@@ -134,8 +134,7 @@ struct TTestState {
     ////////////////////////////////////////////////////////////////////////////
     template <typename TEvent>
     typename TEvent::TPtr CreateEventPtr(TActorId recipient, TActorId sender, TEvent *ev, ui64 cookie) {
-        TAutoPtr<IEventHandle> handle = IEventHandle::Create(recipient, sender, ev, 0, cookie);
-        return static_cast<TEventHandle<TEvent>*>(handle.Release());
+        return static_cast<TEventHandle<TEvent>*>(IEventHandle::Create(recipient, sender, ev, 0, cookie));
     }
 
     template <typename TEvent>

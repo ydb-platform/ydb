@@ -62,9 +62,9 @@ public:
         const TActorId front = Info->GetActorId(orderNumber);
         for (ui32 attempt = 0; attempt != 100; ++attempt) {
             const TActorId edge = Env.Runtime->AllocateEdgeActor(front.NodeId(), __FILE__, __LINE__);
-            TAutoPtr<IEventHandle> event = IEventHandle::Create(front, edge, NActors::NewEvent<TEvGetSkeletonState>());
+            auto event = IEventHandle::CreateUnique(front, edge, NActors::NewEvent<TEvGetSkeletonState>());
             event->Rewrite(TEvBlobStorage::EvForwardToSkeleton, front);
-            Env.Runtime->Send(event, front.NodeId());
+            Env.Runtime->Send(std::move(event), front.NodeId());
             auto result = Env.WaitForEdgeActorEvent<TEvGetSkeletonStateResult>(edge, false,
                 Env.Runtime->GetClock() + TDuration::Seconds(1));
             Env.Runtime->DestroyActor(edge);

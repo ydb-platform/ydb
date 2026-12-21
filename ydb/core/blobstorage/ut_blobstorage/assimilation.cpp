@@ -271,9 +271,9 @@ void RunVDiskIterationTest(bool reverse) {
         } else {
             Cerr << "compacting" << Endl;
             const TActorId actorId = info->GetDynamicInfo().ServiceIdForOrderNumber.front();
-            TAutoPtr<IEventHandle> ev = IEventHandle::Create(actorId, edge, TEvCompactVDisk::Create(EHullDbType::LogoBlobs));
+            auto ev = IEventHandle::CreateUnique(actorId, edge, TEvCompactVDisk::Create(EHullDbType::LogoBlobs));
             ev->Rewrite(TEvBlobStorage::EvForwardToSkeleton, actorId);
-            env.Runtime->Send(ev, edge.NodeId());
+            env.Runtime->Send(std::move(ev), edge.NodeId());
             env.WaitForEdgeActorEvent<TEvCompactVDiskResult>(edge, false);
         }
 

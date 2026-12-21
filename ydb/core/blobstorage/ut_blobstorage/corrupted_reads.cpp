@@ -57,9 +57,9 @@ Y_UNIT_TEST_SUITE(CorruptedReads) {
             get->IsInternal = true;
             get->SuppressCorruptedBlobRestoration = suppressRestoration;
             // Bypass the queue, which clones TEvVGet without its local flags.
-            TAutoPtr<IEventHandle> ev = IEventHandle::Create(actorId, edge, get.release());
+            auto ev = IEventHandle::CreateUnique(actorId, edge, get.release());
             ev->Rewrite(TEvBlobStorage::EvForwardToSkeleton, actorId);
-            env.Runtime->Send(ev, edge.NodeId());
+            env.Runtime->Send(std::move(ev), edge.NodeId());
             const auto result = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvVGetResult>(edge);
             const auto& record = result->Get()->Record;
             UNIT_ASSERT_VALUES_EQUAL(record.GetStatus(), NKikimrProto::OK);
@@ -146,9 +146,9 @@ Y_UNIT_TEST_SUITE(CorruptedReads) {
             const TActorId& actorId = info->GetActorId(orderNum);
             UNIT_ASSERT_VALUES_EQUAL(actorId.NodeId(), writer.NodeId());
 
-            TAutoPtr<IEventHandle> ev = IEventHandle::Create(actorId, writer, TEvCompactVDisk::Create(EHullDbType::LogoBlobs));
+            auto ev = IEventHandle::CreateUnique(actorId, writer, TEvCompactVDisk::Create(EHullDbType::LogoBlobs));
             ev->Rewrite(TEvBlobStorage::EvForwardToSkeleton, actorId);
-            env.Runtime->Send(ev, writer.NodeId());
+            env.Runtime->Send(std::move(ev), writer.NodeId());
             env.WaitForEdgeActorEvent<TEvCompactVDiskResult>(writer, false);
 
             env.Sim(TDuration::Seconds(10));
@@ -296,9 +296,9 @@ Y_UNIT_TEST_SUITE(CorruptedReads) {
                 UNIT_ASSERT_VALUES_EQUAL(res->Get()->Status, NKikimrProto::OK);
             }
 
-            TAutoPtr<IEventHandle> ev = IEventHandle::Create(actorId, writer, TEvCompactVDisk::Create(EHullDbType::LogoBlobs));
+            auto ev = IEventHandle::CreateUnique(actorId, writer, TEvCompactVDisk::Create(EHullDbType::LogoBlobs));
             ev->Rewrite(TEvBlobStorage::EvForwardToSkeleton, actorId);
-            env.Runtime->Send(ev, writer.NodeId());
+            env.Runtime->Send(std::move(ev), writer.NodeId());
             env.WaitForEdgeActorEvent<TEvCompactVDiskResult>(writer, false);
 
             TIntrusivePtr<TPDiskMockState> state;

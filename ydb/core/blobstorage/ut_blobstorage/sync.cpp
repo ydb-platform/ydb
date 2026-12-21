@@ -811,9 +811,9 @@ Y_UNIT_TEST_SUITE(BlobStorageSync) {
             const TActorId actorId = info->GetActorId(i);
             if (actorId.NodeId() != suspendedNodeId) {
                 const auto& sender = env.Runtime->AllocateEdgeActor(actorId.NodeId());
-                TAutoPtr<IEventHandle> ev = IEventHandle::Create(actorId, sender, TEvCompactVDisk::Create(EHullDbType::LogoBlobs));
+                auto ev = IEventHandle::CreateUnique(actorId, sender, TEvCompactVDisk::Create(EHullDbType::LogoBlobs));
                 ev->Rewrite(TEvBlobStorage::EvForwardToSkeleton, actorId);
-                runtime->Send(ev, sender.NodeId());
+                runtime->Send(std::move(ev), sender.NodeId());
                 auto res = env.WaitForEdgeActorEvent<TEvCompactVDiskResult>(sender);
             }
         }

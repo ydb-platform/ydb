@@ -171,9 +171,9 @@ Y_UNIT_TEST_SUITE(GarbageCollection) {
             for (const auto& vdisk : info->GetVDisks()) {
                 const auto& actorId = info->GetActorId(vdisk.VDiskIdShort);
                 const auto& sender = env.Runtime->AllocateEdgeActor(actorId.NodeId());
-                TAutoPtr<IEventHandle> ev = IEventHandle::Create(actorId, sender, TEvCompactVDisk::Create(EHullDbType::LogoBlobs));
+                auto ev = IEventHandle::CreateUnique(actorId, sender, TEvCompactVDisk::Create(EHullDbType::LogoBlobs));
                 ev->Rewrite(TEvBlobStorage::EvForwardToSkeleton, actorId);
-                env.Runtime->Send(ev, sender.NodeId());
+                env.Runtime->Send(std::move(ev), sender.NodeId());
                 auto res = env.WaitForEdgeActorEvent<TEvCompactVDiskResult>(sender);
             }
 

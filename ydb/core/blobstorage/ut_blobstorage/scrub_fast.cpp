@@ -282,9 +282,9 @@ Y_UNIT_TEST_SUITE(ScrubFast) {
         auto request = NActors::MakeEventUnique<TEvRecoverBlob>();
         request->Deadline = deadline;
         request->Items.emplace_back(id, NMatrix::TVectorType::MakeOneHot(0, 3), info->Type, TDiskPart());
-        TAutoPtr<IEventHandle> event = IEventHandle::Create(vdisk, edge, request.release());
+        auto event = IEventHandle::CreateUnique(vdisk, edge, request.release());
         event->Rewrite(TEvBlobStorage::EvForwardToSkeleton, vdisk);
-        env.Runtime->Send(event, edge.NodeId());
+        env.Runtime->Send(std::move(event), edge.NodeId());
         const auto result = env.WaitForEdgeActorEvent<TEvRecoverBlobResult>(edge, true, deadline + TDuration::Seconds(1));
         UNIT_ASSERT_C(result, "Timed out waiting for TEvRecoverBlobResult");
         UNIT_ASSERT_VALUES_EQUAL(result->Get()->Items.size(), 1);

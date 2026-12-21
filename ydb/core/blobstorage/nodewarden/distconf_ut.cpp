@@ -11964,10 +11964,10 @@ selector_config: []
                     auto reply = std::make_unique<NStorage::TEvNodeConfigInvokeOnRootResult>();
                     reply->Record.SetStatus(NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult::ERROR);
                     reply->Record.SetErrorReason("Request field not set");
-                    TAutoPtr<IEventHandle> handle = IEventHandle::Create(ev->Sender, fixture.Keepers.front(),
+                    auto handle = IEventHandle::CreateUnique(ev->Sender, fixture.Keepers.front(),
                         reply.release(), 0, ev->Cookie);
                     handle->Rewrite(TEvInterconnect::EvForward, ev->InterconnectSession);
-                    runtime.Send(handle, nodeId);
+                    runtime.Send(std::move(handle), nodeId);
                     return false;
                 }
             }

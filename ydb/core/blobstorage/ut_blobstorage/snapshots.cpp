@@ -99,9 +99,9 @@ Y_UNIT_TEST_SUITE(SnapshotTesting) {
             Cerr << "doCompact" << Endl;
             const TInstant begin = runtime->GetClock();
 
-            TAutoPtr<IEventHandle> ev = IEventHandle::Create(vdiskActorId, edge, TEvCompactVDisk::Create(EHullDbType::LogoBlobs));
+            auto ev = IEventHandle::CreateUnique(vdiskActorId, edge, TEvCompactVDisk::Create(EHullDbType::LogoBlobs));
             ev->Rewrite(TEvBlobStorage::EvForwardToSkeleton, vdiskActorId);
-            runtime->Send(ev, edge.NodeId());
+            runtime->Send(std::move(ev), edge.NodeId());
             env.WaitForEdgeActorEvent<TEvCompactVDiskResult>(edge, false);
 
             Cerr << "doCompact done duration# " << runtime->GetClock() - begin << Endl;

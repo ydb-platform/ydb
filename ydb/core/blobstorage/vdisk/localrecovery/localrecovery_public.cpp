@@ -703,15 +703,15 @@ namespace NKikimr {
         }
 
         void SendYardInit(const TActorContext &ctx, TDuration yardInitDelay) {
-            TAutoPtr<IEventHandle> handle = IEventHandle::Create(Config->BaseInfo.PDiskActorID, SelfId(),
+            auto handle = IEventHandle::CreateUnique(Config->BaseInfo.PDiskActorID, SelfId(),
                 NActors::NewEvent<NPDisk::TEvYardInit>(Config->BaseInfo.InitOwnerRound, SelfVDiskId,
                     Config->BaseInfo.PDiskGuid, SkeletonId, SkeletonFrontId,
                     Config->BaseInfo.VDiskSlotId, Config->GroupSizeInUnits),
                 IEventHandle::FlagTrackDelivery);
             if (yardInitDelay != TDuration::Zero()) {
-                TActivationContext::Schedule(yardInitDelay, handle);
+                TActivationContext::Schedule(yardInitDelay, std::move(handle));
             } else {
-                ctx.Send(handle);
+                ctx.Send(std::move(handle));
             }
 
             YDB_LOG_DEBUG_CTX_COMP(ctx, BS_LOCALRECOVERY, VDISKP(LocRecCtx->VCtx->VDiskLogPrefix, "Sending TEvYardInit: pdiskGuid# %" PRIu64 " skeletonid# %s selfid# %s delay %lf sec", ui64(Config->BaseInfo.PDiskGuid), SkeletonId.ToString().data(), ctx.SelfID.ToString().data(), yardInitDelay.SecondsFloat()));

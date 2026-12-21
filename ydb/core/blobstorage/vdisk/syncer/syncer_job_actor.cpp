@@ -115,12 +115,12 @@ namespace NKikimr {
                 SyncerCtx->MonGroup.SyncerVSyncFullBytesSent() += request->CalculateSerializedSizeCached();
                 ++SyncerCtx->MonGroup.SyncerVSyncFullMessagesSent();
             }
-            TAutoPtr<IEventHandle> handle = IEventHandle::Create(to, SelfId(), request.release(),
+            auto handle = IEventHandle::CreateUnique(to, SelfId(), request.release(),
                     IEventHandle::MakeFlags(TInterconnectChannels::IC_BLOBSTORAGE_SYNCER, flags), cookie);
             if (transport) {
                 handle->Rewrite(TEvInterconnect::EvForward, transport);
             }
-            Send(handle);
+            Send(handle.release());
         }
 
         void SendSessionControl(NKikimrBlobStorage::EFullSyncSessionAction action, ui32 flags) {

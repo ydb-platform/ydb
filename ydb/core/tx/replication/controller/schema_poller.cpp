@@ -562,7 +562,9 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
                 Waiting.emplace(id, std::move(*req));
                 return;
             }
-            if (const auto& topic = Result->Objects[req->ObjectIdx]; Known.contains(std::make_pair(topic.SrcPath, topic.Identity))) {
+            if (const auto& topic = Result->Objects[req->ObjectIdx];
+                Known.contains(std::make_pair(topic.SrcPath, topic.Identity)) || req->ExpectedStream)
+            {
                 KeepUndescribed(*req);
                 return MaybeDone();
             }
@@ -904,7 +906,7 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
         YDB_LOG_WARN("Topic cannot be described",
             {"path", failed.SrcPath},
             {"error", failed.Error});
-        if (Known.contains(std::make_pair(topic.SrcPath, topic.Identity))) {
+        if (Known.contains(std::make_pair(topic.SrcPath, topic.Identity)) || failed.ExpectedStream) {
             // An error has no creation step to tie it to the listed topic: never fail a followed topic on it.
             if (failed.Backoff.HasMore()) {
                 auto retry = failed;
@@ -958,13 +960,13 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
         }
         Result->Objects[req.ObjectIdx].Undescribed = true;
         if (const auto& seen = Result->Objects[req.ObjectIdx];
-            KnownKinds.contains(seen.SrcPath) && !Known.contains(std::make_pair(seen.SrcPath, seen.Identity)))
+            Known.contains(std::make_pair(seen.SrcPath, seen.Identity)) || req.ExpectedStream)
         {
+            KeepUndescribed(req); // no source identity is adopted on it; an unchecked stream defers the adoption too
+        } else if (KnownKinds.contains(seen.SrcPath)) {
             // Only the listing says the known object was replaced: it may be stale, so decide nothing this round.
             VanishedObjects.insert(req.ObjectIdx);
             SeenObjects.erase(req.SrcPath);
-        } else if (Known.contains(std::make_pair(seen.SrcPath, seen.Identity))) {
-            KeepUndescribed(req); // no source identity is adopted on it
         }
         MaybeDone();
     }

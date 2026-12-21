@@ -2293,6 +2293,48 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
         UNIT_ASSERT(!result->Error);
     }
 
+    // A legacy topic without an identity whose consumer check did not finish defers the adoption.
+    Y_UNIT_TEST(UncheckedUnidentifiedTopicDefersAdoption) {
+        using EKind = TReplication::ETargetKind;
+        TFixture f;
+        f.State->Paths["/Root/app/topic"] = EType::Topic;
+        f.State->Dirs["/Root/app"] = {Entry("t", EType::Table, 10, 20), Entry("topic", EType::Topic, 10, 30)};
+        auto table = TableProto(false);
+        table.add_changefeeds()->set_name("feed");
+        f.State->Tables["/Root/app/t"] = table;
+        auto topic = CreatedAt(TopicProto(1), 30);
+        topic.add_consumers()->set_name("consumer");
+        f.State->Topics["/Root/app/topic"] = topic;
+        const TVector<TSchemaRoundRequest::TKnown> adopting = {
+            {"/Root/app/t", "20", EKind::Table, "feed"}, {"/Root/app/topic", "", EKind::Topic, "consumer"}};
+
+        auto check = [&](TStringBuf what) {
+            auto result = f.Run(f.TopicRequest(adopting));
+            UNIT_ASSERT_C(result->Success, result->Error);
+            UNIT_ASSERT_C(FindTable(*result, "/Root/app/t").StreamVerified, what);
+            UNIT_ASSERT_VALUES_EQUAL_C(result->UndescribedFollowed, "/Root/app/topic", what);
+            UNIT_ASSERT_C(FindTable(*result, "/Root/app/topic").Undescribed, what);
+            UNIT_ASSERT_C(!AnyOf(result->Absent, [](const auto& a) { return a.SrcPath == "/Root/app/topic"; }), what);
+            return result;
+        };
+
+        f.State->Errors["topic:/Root/app/topic"] = TDeque<NYdb::EStatus>(20, NYdb::EStatus::UNAVAILABLE);
+        UNIT_ASSERT_STRING_CONTAINS(check("exhausted retries")->Error, "/Root/app/topic");
+
+        f.State->Errors["topic:/Root/app/topic"] = TDeque<NYdb::EStatus>(40, NYdb::EStatus::SCHEME_ERROR);
+        check("not describable");
+
+        f.State->Errors.erase("topic:/Root/app/topic");
+        f.State->Topics["/Root/app/topic"] = CreatedAt(topic, 30, 99);
+        UNIT_ASSERT_VALUES_EQUAL(check("disputed")->DisputedCreation, "/Root/app/topic");
+
+        f.State->Topics["/Root/app/topic"] = topic;
+        auto result = f.Run(f.TopicRequest(adopting));
+        UNIT_ASSERT_C(result->Success, result->Error);
+        UNIT_ASSERT_VALUES_EQUAL(result->UndescribedFollowed, "");
+        UNIT_ASSERT(FindTable(*result, "/Root/app/topic").StreamVerified);
+    }
+
     // B lists the table, A answers DescribeTable with the changefeed: same TxId, another plan step proves nothing.
     Y_UNIT_TEST(ExpectedChangefeedCountsOnlyOnTheListedCreation) {
         TFixture f;

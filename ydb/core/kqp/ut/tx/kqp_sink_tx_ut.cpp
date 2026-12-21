@@ -2847,7 +2847,31 @@ Y_UNIT_TEST_SUITE(KqpSinkTx) {
                 senders.insert(record.GetTabletSource());
                 receivers.insert(record.GetTabletDest());
             });
-            if (nonFatalAbort) {
+            if (splitElectsArbiter) {
+                TBlockEvents<TEvTxProcessing::TEvReadSet> lastVote(runtime, [&](const auto& ev) {
+                    const auto& record = ev->Get()->Record;
+                    // The right child has no writes. If it is the arbiter, hold the left child's vote instead.
+                    const ui64 voter = current[1] == retryArbiter ? current[0] : current[1];
+                    return attempts.size() == 2 && record.GetTxId() == attempts.back().TxId
+                        && record.GetTabletSource() == voter && record.GetTabletDest() == retryArbiter
+                        && !record.GetReadSet().empty();
+                });
+                replies.Stop().Unblock();
+                runtime.WaitFor("last vote blocked", [&] { return !lastVote.empty(); }, TDuration::Seconds(30));
+                auto* arbiter = dynamic_cast<NDataShard::TDataShard*>(runtime.FindActor(ResolveTablet(runtime, retryArbiter)));
+                UNIT_ASSERT(arbiter);
+                const auto& blocked = lastVote.front()->Get()->Record;
+                runtime.WaitFor("arbiter waiting only for the blocked vote", [&] {
+                    UNIT_ASSERT(!senders.contains(retryArbiter));
+                    const auto* info = arbiter->GetVolatileTxManager().FindByTxId(blocked.GetTxId());
+                    return info && info->AddCommitted && info->Participants.size() == 1
+                        && info->Participants.contains(blocked.GetTabletSource());
+                }, TDuration::Seconds(30));
+                runtime.SimulateSleep(TDuration::MilliSeconds(10));
+                UNIT_ASSERT(!senders.contains(retryArbiter));
+                UNIT_ASSERT(!commit.IsReady() && cleanup.empty());
+                lastVote.Stop().Unblock();
+            } else if (nonFatalAbort) {
                 replies.Stop().Unblock();
             } else {
                 // Lose both fatal replies. The original shard is gone, the other one has completed T1.

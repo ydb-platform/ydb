@@ -82,7 +82,7 @@ static std::optional<TString> GetUint64Literal(const TExprNode::TPtr& node) {
     return std::nullopt;
 }
 
-static void SetReadTable(NJson::TJsonValue& res, const TString& path) {
+void SetRboReadTable(NJson::TJsonValue& res, const TString& path) {
     res["Path"] = path;
     auto slash = path.rfind('/');
     res["Table"] = (slash == TString::npos) ? path : path.substr(slash + 1);
@@ -105,7 +105,7 @@ void BindRboPlanTables(NJson::TJsonValue& plan, const TTableBindings& bindings) 
         for (auto& op : operators->GetArraySafe()) {
             auto& fields = op.GetMapSafe();
             if (auto* path = fields.FindPtr("Path")) {
-                SetReadTable(op, bindings.Resolve(path->GetStringSafe()));
+                SetRboReadTable(op, bindings.Resolve(path->GetStringSafe()));
             } else if (auto* table = fields.FindPtr("Table")) {
                 // A lookup stores the full path in Table.
                 *table = bindings.Resolve(table->GetStringSafe());
@@ -125,7 +125,7 @@ void BindRboPlanTables(NJson::TJsonValue& plan, const TTableBindings& bindings) 
 NJson::TJsonValue TOpRead::ToJson(ui32 explainFlags, const TInfoUnitRegistry& registry, TExplainContext* explain) {
     auto res = IOperator::ToJson(explainFlags, registry, explain);
 
-    SetReadTable(res, TKqpTable(TableCallable).Path().StringValue());
+    SetRboReadTable(res, TKqpTable(TableCallable).Path().StringValue());
     res["Storage"] = StorageType == NYql::EStorageType::RowStorage ? "Row" : "Column";
     if (RequireSortedRead) {
         res["RequireSortedRead"] = true;

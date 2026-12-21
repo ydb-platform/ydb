@@ -91,7 +91,7 @@ public:
     NCommon::TConfSetting<TString, Static> OptOverrideStatistics;
     NCommon::TConfSetting<NKikimr::NKqp::TOptimizerHints, Static> OptimizerHints;
     // Logical table names of this request bound to physical paths; see TTableBindings.
-    NCommon::TConfSetting<NKikimr::NKqp::TTableBindings, Static> TableBindings;
+    NCommon::TConfSetting<NKikimr::NKqp::TTableBindings::TPtr, Static> TableBindings;
 
     /* Disable optimizer rules */
     NCommon::TConfSetting<bool, Static> OptDisableTopSort;

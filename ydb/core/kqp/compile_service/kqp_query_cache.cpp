@@ -19,7 +19,7 @@ TGenericPlanFuture TGenericPlanBuildRegistry::JoinOrStartLocked(const TGenericPl
 {
     auto& builds = Pending[key];
     for (const auto& pending : builds) {
-        if (TGenericPlanTableStats::Compatible(sizes, pending->Sizes)) {
+        if (TGenericPlanTableStats::MayMatch(sizes, pending->Sizes)) {
             return pending->Result.GetFuture();
         }
     }
@@ -191,7 +191,7 @@ public:
         TGenericPlanPtr hit;
         FindEntryLocked(key, [&](const TCacheEntry& entry) {
             const auto& plan = std::get<TGenericPlanPtr>(entry);
-            if (TGenericPlanTableStats::Compatible(sizes, plan->Sizes)) {
+            if (TGenericPlanTableStats::MayMatch(sizes, plan->Sizes)) {
                 hit = plan;
             }
             return bool(hit);

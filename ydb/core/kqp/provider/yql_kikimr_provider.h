@@ -272,7 +272,8 @@ public:
     void AddIndexImplTableToMainTableMapping(const TString& mainTable, const TString& indexTable);
 
     const TKikimrTableDescription* GetMainTableIfTableIsImplTableOfIndex(const TStringBuf& cluster, const TStringBuf& id) {
-        auto it = IndexTableToMainTable.find(TableKey(cluster, id));
+        const auto* alias = FindTableAlias(cluster, id);
+        auto it = IndexTableToMainTable.find(alias ? TStringBuf(*alias) : id);
         if (it == IndexTableToMainTable.end()) {
             return nullptr;
         }
@@ -285,9 +286,13 @@ public:
 
     void Reset() {
         Tables.clear();
+        ResetBindings();
+        TableSlots.clear();
+    }
+
+    void ResetBindings() {
         Bindings.reset();
         BindingsDeclaredAt.Clear();
-        TableSlots.clear();
     }
 
     void SetTempTables(NKikimr::NKqp::TKqpTempTablesState::TConstPtr tempTablesState) {
@@ -316,6 +321,7 @@ public:
     bool IsBoundPath(TStringBuf path) const {
         return Bindings && Bindings->IsBound(path);
     }
+    bool CheckSchemeTable(TPositionHandle pos, TStringBuf table, TExprContext& ctx) const;
     // Physical path of a logical name or of a table under it; any other path unchanged.
     TString ResolveTableSlotPath(TStringBuf path) const;
     TKikimrTableMetadataPtr RegisterTableSlot(const TString& cluster, const TString& slotPath, const TKikimrTableMetadata& loaded);
@@ -325,7 +331,11 @@ public:
     void BindTableSlots();
 
 private:
-    TString TableKey(TStringBuf cluster, TStringBuf table) const;
+    const TString* FindTableAlias(TStringBuf cluster, TStringBuf table) const;
+    const TString& TableKey(const TString& cluster, const TString& table) const {
+        const auto* alias = FindTableAlias(cluster, table);
+        return alias ? *alias : table;
+    }
 
     THashMap<std::pair<TString, TString>, TKikimrTableDescription> Tables;
     NKikimr::NKqp::TKqpTempTablesState::TConstPtr TempTablesState;
@@ -333,7 +343,7 @@ private:
     TMaybe<std::pair<ui32, ui32>> BindingsDeclaredAt; // row, column of the pragma
     // Every logical name has its own entry in Tables. After binding, any alias of a physical
     // table can supply its metadata. An explicit reference by physical path takes precedence.
-    THashMap<std::pair<TString, TString>, TVector<TString>> TableSlots;
+    THashMap<std::pair<TString, TString>, TString> TableSlots;
 
     THashMap<TString, TString> IndexTableToMainTable;
 };

@@ -164,6 +164,9 @@ TExprNode::TPtr RewriteChecksumTable(
             return nullptr;
         }
         const auto path = key.GetTablePath();
+        if (!session.Tables().CheckSchemeTable(pos, path, ctx)) {
+            return nullptr;
+        }
         auto* tx = physical.AddTransactions();
         tx->SetType(NKqpProto::TKqpPhyTx::TYPE_SCHEME);
         auto* publication = tx->MutableSchemeOperation()->MutablePublishChecksum();
@@ -540,14 +543,15 @@ public:
             if (res.Success()) {
                 res.ReportIssues(ctx.IssueManager);
                 TString cluster = it.first.first;
-                TString tablePath;
-                if (res.Metadata->Temporary) {
-                    tablePath = *res.Metadata->QueryName;
-                } else {
-                    tablePath = it.first.second;
-                }
+                TString tablePath = table.second;
                 if (SessionCtx->Tables().IsBoundPath(tablePath)) {
+                    if (res.Metadata->Temporary) {
+                        ctx.AddError(TIssue(ctx.GetPosition(input->Pos()), "Cannot bind a session temporary table"));
+                        return TStatus::Error;
+                    }
                     res.Metadata = SessionCtx->Tables().RegisterTableSlot(cluster, tablePath, *res.Metadata);
+                } else if (res.Metadata->Temporary) {
+                    tablePath = *res.Metadata->QueryName;
                 }
                 TKikimrTableDescription* tableDesc = &SessionCtx->Tables().GetTable(cluster, tablePath);
 
@@ -670,7 +674,7 @@ protected:
             }
             // One declaration per request: a second one would silently replace the first.
             if (const auto& bindings = SessionCtx->Config().TableBindings.Get()) {
-                if (!SessionCtx->Tables().SetBindings(std::make_shared<const NKikimr::NKqp::TTableBindings>(*bindings), ctx.GetPosition(pos))) {
+                if (!SessionCtx->Tables().SetBindings(*bindings, ctx.GetPosition(pos))) {
                     ctx.AddError(YqlIssue(ctx.GetPosition(pos), TIssuesIds::KIKIMR_PRAGMA_NOT_SUPPORTED,
                         "Table bindings are declared twice"));
                     return false;

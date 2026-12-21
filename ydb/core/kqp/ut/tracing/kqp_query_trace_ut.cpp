@@ -942,7 +942,7 @@ Y_UNIT_TEST_SUITE(TKqpQueryTrace) {
         UNIT_ASSERT_C(dir.IsSuccess(), dir.GetIssues().ToString());
         const auto tx = NYdb::NQuery::TTxControl::BeginTx().CommitTx();
         auto path = [](ui32 table) -> TString { return TStringBuilder() << "`/Root/_temp/tmp_" << table << "`"; };
-        for (ui32 table : {17, 93}) {
+        for (ui32 table : {17, 93, 42}) {
             const auto create = runtime.WaitFuture(client.ExecuteQuery("CREATE TABLE " + path(table) + " (id Uint32 NOT NULL, PRIMARY KEY (id))",
                 NYdb::NQuery::TTxControl::NoTx()));
             UNIT_ASSERT_C(create.IsSuccess(), create.GetIssues().ToString());
@@ -998,11 +998,11 @@ Y_UNIT_TEST_SUITE(TKqpQueryTrace) {
             // A reused plan is bound without the optimizer and the explain builder.
             const auto trace = kikimr.RunCall([&] {
                 return reuse ? WaitForExternalTrace(runtime, traceparent, {"Compile query"})
-                             : WaitForExternalTrace(runtime, traceparent, {"Compile query", "Build explain plan"});
+                             : WaitForExternalTrace(runtime, traceparent, {"Compile query", "Compile physical query", "Build explain plan"});
             });
             const auto* hit = FindAttribute(*FindSpan(trace, "Compile query"), "ydb.compile.fdw_temp_table_plan_hit");
             UNIT_ASSERT_VALUES_EQUAL_C(hit && hit->value().bool_value(), reuse, trace.PrintTraces());
-            UNIT_ASSERT_VALUES_EQUAL_C(FindSpan(trace, "Build MiniKQL stage program") != nullptr, !reuse, trace.PrintTraces());
+            UNIT_ASSERT_VALUES_EQUAL_C(FindSpan(trace, "Compile physical query") != nullptr, !reuse, trace.PrintTraces());
         };
         // The second request found the plan under construction and waited for it inside the compiler.
         check(first, 17, firstTrace, false);
@@ -1010,11 +1010,6 @@ Y_UNIT_TEST_SUITE(TKqpQueryTrace) {
         UNIT_ASSERT(!cacheRecipients.empty());
 
         // A published plan is reused for the third table without the optimizer.
-        const auto create = runtime.WaitFuture(client.ExecuteQuery("CREATE TABLE " + path(42) + " (id Uint32 NOT NULL, PRIMARY KEY (id))",
-            NYdb::NQuery::TTxControl::NoTx()));
-        UNIT_ASSERT_C(create.IsSuccess(), create.GetIssues().ToString());
-        const auto write = runtime.WaitFuture(client.ExecuteQuery("UPSERT INTO " + path(42) + " (id) VALUES (42u)", tx));
-        UNIT_ASSERT_C(write.IsSuccess(), write.GetIssues().ToString());
         const TString thirdTrace = "00-42424242424242424242424242424242-4242424242424242-01";
         check(read(42, thirdTrace), 42, thirdTrace, true);
     }

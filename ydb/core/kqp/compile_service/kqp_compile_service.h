@@ -241,7 +241,8 @@ public:
 
     virtual TQueryCachePublication Publish(const TKqpCompileResult::TConstPtr& result, const TQueryCacheWrite& write = {}) = 0;
 
-    // A compatible plan or a future of the current build. An empty future elects the caller to build.
+    // A candidate or a future of the current build. Empty sizes defer the statistics check to the caller.
+    // An empty future elects the caller to build.
     virtual TGenericPlanFuture FindOrStartGenericPlanBuild(const TGenericPlanKey& key, const TVector<TGenericPlanTableStats>& sizes, TGenericPlanBuild& build) = 0;
     virtual bool PublishGenericPlan(const TGenericPlanPtr& plan) = 0; // true on capacity eviction
     virtual void EraseIfCurrent(const TGenericPlan& candidate) = 0;
@@ -488,7 +489,7 @@ IActor* CreateKqpCompileActor(const TActorId& owner, const TKqpSettings::TConstP
     std::shared_ptr<NYql::TExprContext> ctx = nullptr,
     NYql::TExprNode::TPtr expr = nullptr,
     bool usePessimisticLocks = false, TOptimizerInput optimizerInput = {},
-    std::shared_ptr<const TGenericPlanSettings> genericPlan = {});
+    std::shared_ptr<const TGenericPlanSettings> genericPlan = {}, bool collectReplay = false);
 
 IActor* CreateKqpCompileRequestActor(const TActorId& owner, const TIntrusiveConstPtr<NACLib::TUserToken>& userToken, const TMaybe<TString>& uid,
     TMaybe<TKqpQueryId>&& query, bool keepInCache, const TInstant& deadline, TKqpDbCountersPtr dbCounters,

@@ -275,9 +275,7 @@ TKikimrTableDescription& TKikimrTablesData::GetOrAddTable(const TString& cluster
 }
 
 TKikimrTableDescription& TKikimrTablesData::GetTable(const TString& cluster, const TString& table) {
-    const TString tablePath = TableKey(cluster, table);
-
-    auto desc = Tables.FindPtr(std::make_pair(cluster, tablePath));
+    auto desc = Tables.FindPtr(std::make_pair(cluster, TableKey(cluster, table)));
     YQL_ENSURE(desc, "Unexpected empty metadata, cluster '" << cluster << "', table '" << table << "'");
 
     return *desc;
@@ -310,25 +308,31 @@ bool TKikimrTablesData::IsTableImmutable(const TStringBuf& cluster, const TStrin
 const TKikimrTableDescription& TKikimrTablesData::ExistingTable(const TStringBuf& cluster,
     const TStringBuf& table) const
 {
-    const TString tablePath = TableKey(cluster, table);
-
-    auto desc = Tables.FindPtr(std::make_pair(TString(cluster), tablePath));
+    const auto* alias = FindTableAlias(cluster, table);
+    auto desc = Tables.FindPtr(std::make_pair(TString(cluster), alias ? *alias : TString(table)));
     YQL_ENSURE(desc);
     YQL_ENSURE(desc->DoesExist());
 
     return *desc;
 }
 
-TString TKikimrTablesData::TableKey(TStringBuf cluster, TStringBuf table) const {
+const TString* TKikimrTablesData::FindTableAlias(TStringBuf cluster, TStringBuf table) const {
     if (const auto* temp = FindTempTableKey(TempTablesState, table)) {
-        return *temp;
+        return temp;
     }
-    if (!TableSlots.empty() && !Tables.contains(std::make_pair(TString(cluster), TString(table)))) {
-        if (const auto* slots = TableSlots.FindPtr(std::make_pair(TString(cluster), NKikimr::CanonizePath(TString(table))))) {
-            return slots->front();
-        }
+    if (TableSlots.empty() || Tables.contains(std::make_pair(TString(cluster), TString(table)))) {
+        return nullptr;
     }
-    return TString(table);
+    return TableSlots.FindPtr(std::make_pair(TString(cluster), NKikimr::CanonizePath(TString(table))));
+}
+
+bool TKikimrTablesData::CheckSchemeTable(TPositionHandle pos, TStringBuf table, TExprContext& ctx) const {
+    if (!IsBoundPath(table)) {
+        return true;
+    }
+    ctx.AddError(TIssue(ctx.GetPosition(pos), TStringBuilder()
+        << "Scheme operations are not supported for bound table name: " << table));
+    return false;
 }
 
 bool TKikimrTablesData::IsSlotTable(const TString& cluster, TStringBuf path) const {
@@ -358,14 +362,14 @@ TKikimrTableMetadataPtr TKikimrTablesData::RegisterTableSlot(const TString& clus
     auto table = MakeIntrusive<TKikimrTableMetadata>(loaded);
     const auto realPath = NKikimr::CanonizePath(loaded.Name);
     table->Name = slotPath;
-    TableSlots[std::make_pair(cluster, realPath)].push_back(slotPath);
+    TableSlots.emplace(std::make_pair(cluster, realPath), slotPath);
     for (auto& impl : table->ImplTables) {
         for (auto* link = &impl; *link; link = &(*link)->Next) {
             auto copy = MakeIntrusive<TKikimrTableMetadata>(**link);
             const auto implPath = NKikimr::CanonizePath(copy->Name);
-            if (implPath.size() > realPath.size() && implPath[realPath.size()] == '/' && implPath.StartsWith(realPath)) {
-                copy->Name = slotPath + implPath.substr(realPath.size());
-                TableSlots[std::make_pair(cluster, implPath)].push_back(copy->Name);
+            if (auto slot = NKikimr::NKqp::TTableBindings::IndexSlot(slotPath, realPath, implPath)) {
+                copy->Name = std::move(*slot);
+                TableSlots.emplace(std::make_pair(cluster, implPath), copy->Name);
             }
             *link = std::move(copy);
         }
@@ -991,17 +995,6 @@ void TableDescriptionToTableInfoImpl(const TKikimrTableDescription& desc, TYdbOp
             }
         }
     }
-}
-
-void AddQueryTableAccess(NKqpProto::TKqpTableOp op, const TString& cluster, TKikimrTablesData& tables,
-        NKqpProto::TKqpPhyQuery& query) {
-    const auto& desc = tables.GetTable(cluster, op.GetTable());
-    const auto operation = static_cast<TYdbOperation>(op.GetOperation());
-    if (tables.HasTableSlots()) {
-        op.SetTable(tables.ResolveTableSlotPath(op.GetTable()));
-    }
-    *query.AddTableOps() = std::move(op);
-    TableDescriptionToTableInfo(desc, operation, *query.MutableTableInfos());
 }
 
 void TableDescriptionToTableInfo(const TKikimrTableDescription& desc, TYdbOperation op, NProtoBuf::RepeatedPtrField<NKqpProto::TKqpTableInfo>& infos) {

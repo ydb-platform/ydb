@@ -486,12 +486,9 @@ public:
 
         prepareResult.AllowCache = TransformCtx->FrontendKeepInCache.GetOrElse(KeepInCache);
         prepareResult.CommandTagName = TransformCtx->FrontendKeepInCache ? TransformCtx->FrontendCommandTag : CommandTagName;
-        // The generic plan keeps the result columns of the logical tables.
         if (const auto& planner = QueryCtx->GenericPlanner) {
-            planner->Capture(*QueryCtx->PreparingQuery, *TransformCtx->Tables, prepareResult.AllowCache, prepareResult.CommandTagName);
-        }
-        if (const auto* bindings = TransformCtx->Tables->GetBindings()) {
-            ResolveResultColumns(*QueryCtx->PreparingQuery->MutablePhysicalQuery(), *bindings);
+            planner->Capture(*QueryCtx->PreparingQuery, *TransformCtx->Tables,
+                prepareResult.AllowCache, prepareResult.CommandTagName);
         }
         FillColumnMeta(QueryCtx->PreparingQuery->GetPhysicalQuery(), prepareResult);
 
@@ -1340,10 +1337,8 @@ private:
 
 class TKqpHost : public IKqpHost {
 public:
-    TGenericPlanResult TakeGenericPlanResult() override {
-        auto result = GenericPlanner ? GenericPlanner->TakeResult() : TGenericPlanResult{};
-        result.TableBindings = (GenericPlanner && GenericPlanner->DeclaresBindings()) || SessionCtx->Tables().GetBindings();
-        return result;
+    bool HasTableBindings() const override {
+        return SessionCtx->Tables().GetBindings() != nullptr;
     }
 
     TOptimizerCacheOutput TakeOptimizerCacheOutput() override {
@@ -1485,19 +1480,10 @@ public:
     }
 
     IAsyncQueryResultPtr PrepareGenericQuery(const TKqpQueryRef& query, const TPrepareSettings& settings, NYql::TExprNode::TPtr expr = nullptr) override {
-        // The query text and parameter types belong to the compile actor and outlive a deferred preparation.
-        auto prepare = [this, query, settings, expr] {
-            return CheckedProcessQuery(*ExprCtx,
-                [this, &query, &settings, &expr] (TExprContext& ctx) mutable {
-                    return PrepareQueryInternal(query, expr, EKikimrQueryType::Query, settings, ctx);
-                });
-        };
-        GenericPlanner.reset();
-        if (!settings.GenericPlan || expr) {
-            return prepare();
-        }
-        GenericPlanner = std::make_shared<TGenericPlanner>(settings.GenericPlan);
-        return TGenericPlanner::ReuseOrPrepare(GenericPlanner, Gateway, Cluster, query.Text, settings.CompileTrace, std::move(prepare));
+        return CheckedProcessQuery(*ExprCtx,
+            [this, &query, settings, expr] (TExprContext& ctx) mutable {
+                return PrepareQueryInternal(query, expr, EKikimrQueryType::Query, settings, ctx);
+            });
     }
 
     IAsyncQueryResultPtr PrepareGenericScript(const TKqpQueryRef& query, const TPrepareSettings& settings, NYql::TExprNode::TPtr expr = nullptr) override {
@@ -2002,9 +1988,7 @@ private:
                 .SetFromConfig(SessionCtx->Config())
                 .SetValidateViewStatement(!settings.IsInternalCall.GetOrElse(false))
                 .SetYqlSelect(GetYqlSelect(settings));
-            if (queryType == EKikimrQueryType::Query) {
-                SessionCtx->Query().GenericPlanner = GenericPlanner;
-            }
+            SessionCtx->Query().GenericPlanner = settings.GenericPlanner;
             auto compileResult = CompileYqlQuery(query, /* isSql */ true, ctx, sqlVersion, settingsBuilder);
 
             if (compileResult.NeedToSplit) {
@@ -3077,6 +3061,8 @@ private:
                 // Literal provider settings apply to the whole compilation.
                 // The legacy configuration pass replays them in source order,
                 // including any configuration emitted by SQL translation.
+                // Each frontend reports its own source position for a declaration.
+                SessionCtx->Tables().ResetBindings();
                 input = LegacyCompile(ctx);
                 if (!input) { return {nullptr, false}; }
                 return {&GetYqlTransformer(SessionCtx->Config().GetEnableNewRBO()), false};
@@ -3158,7 +3144,6 @@ private:
     NKikimrConfig::TQueryServiceConfig QueryServiceConfig;
     bool UsePessimisticLocks = false;
     TOptimizerInput OptimizerInput;
-    std::shared_ptr<TGenericPlanner> GenericPlanner;
 };
 
 } // anonymous namespace

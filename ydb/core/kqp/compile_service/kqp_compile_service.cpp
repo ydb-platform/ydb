@@ -170,7 +170,11 @@ struct TKqpCompileRequest {
     // prevent generic reuse. PREPARE and UID recompilations keep their exact entries.
     // Whether the query declares bindings is known only after the compile actor parses it.
     bool CanBindTables(bool bindingsEnabled) const {
-        return bindingsEnabled && CompileSettings.KeepInCache && !CompileSettings.IsQueryActionPrepare
+        // Table API ExecuteDataQuery also returns a reusable UID when KeepInCache is set.
+        const auto type = Query.Settings().QueryType;
+        return bindingsEnabled && (type == NKikimrKqp::QUERY_TYPE_SQL_GENERIC_QUERY
+            || type == NKikimrKqp::QUERY_TYPE_SQL_GENERIC_CONCURRENT_QUERY)
+            && CompileSettings.KeepInCache && !CompileSettings.IsQueryActionPrepare
             && !Attempt.RecompileByUid && !Attempt.SourceEntry && CompileSettings.Action == ECompileActorAction::COMPILE;
     }
 
@@ -179,10 +183,7 @@ struct TKqpCompileRequest {
         if (!Attempt.MayBindTables || CollectDiagnostics || SplitExpr || HasTempTables()) {
             return false;
         }
-        const auto& settings = Query.Settings();
-        if (settings.Syntax != Ydb::Query::Syntax::SYNTAX_YQL_V1
-            || (settings.QueryType != NKikimrKqp::QUERY_TYPE_SQL_GENERIC_QUERY
-                && settings.QueryType != NKikimrKqp::QUERY_TYPE_SQL_GENERIC_CONCURRENT_QUERY)) {
+        if (Query.Settings().Syntax != Ydb::Query::Syntax::SYNTAX_YQL_V1) {
             return false;
         }
         // Only a prefix filter. The SQL parser validates the pragma and finds its end.
@@ -1273,6 +1274,7 @@ private:
                     } else {
                         if (compileRequest.GenericPlanBuild && ev->Get()->CapturedGenericPlan && rule.OnMiss != ECacheMissPolicy::Skip) {
                             const auto& plan = ev->Get()->CapturedGenericPlan;
+                            YQL_ENSURE(plan->Execution.Llvm);
                             if (QueryCache->PublishGenericPlan(plan)) {
                                 Counters->CompileQueryCacheEvicted->Inc();
                             }
@@ -1650,7 +1652,8 @@ private:
         auto compileActor = CreateKqpCompileActor(ctx.SelfID, KqpSettings, TableServiceConfig, PathNormalizer, QueryServiceConfig, ModuleResolverState, Counters,
             request.Uid, request.Query, request.UserToken, request.ClientAddress, FederatedQuerySetup, request.DbCounters, request.GUCSettings, request.ApplicationName, request.UserRequestContext,
             request.CompileServiceSpan.GetTraceId(), request.TempTablesState, request.CompileSettings.Action, request.CollectDiagnostics,
-            request.SplitCtx, std::move(request.SplitExpr), request.UsePessimisticLocks, std::move(optimizerInput), std::move(genericPlan));
+            request.SplitCtx, std::move(request.SplitExpr), request.UsePessimisticLocks, std::move(optimizerInput), std::move(genericPlan),
+            !QueryReplayBackend->IsNull());
         auto compileActorId = ctx.Register(compileActor, TMailboxType::HTSwap,
             AppData(ctx)->UserPoolId);
         request.WaitSpan = request.CompileServiceSpan.CreateChild(
@@ -1888,7 +1891,7 @@ TGenericPlanFuture TKqpQueryCacheV1::FindOrStartGenericPlanBuild(const TGenericP
     if (auto it = Index.find(TQueryCacheKey(key)); it != Index.end()) {
         auto& item = const_cast<TItem&>(*it);
         const auto& plan = std::get<TGenericPlanPtr>(item.Value.Body);
-        if (TGenericPlanTableStats::Compatible(sizes, plan->Sizes)) {
+        if (TGenericPlanTableStats::MayMatch(sizes, plan->Sizes)) {
             item.Value.ExpiredAt = TAppData::TimeProvider->Now() + Ttl;
             List.Promote(&item);
             return NThreading::MakeFuture(plan);

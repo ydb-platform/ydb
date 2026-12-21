@@ -22,8 +22,10 @@ PEERDIR(
     ydb/core/kqp/counters
     ydb/core/kqp/federated_query
     ydb/core/kqp/host
+    ydb/core/kqp/opt
     ydb/core/kqp/provider
     ydb/core/kqp/provider/generated_columns
+    ydb/core/kqp/sql
     ydb/core/kqp/tracing
     ydb/core/mind
     ydb/core/path_aliasing

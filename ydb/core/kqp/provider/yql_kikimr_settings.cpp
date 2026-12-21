@@ -108,7 +108,7 @@ TKikimrConfiguration::TKikimrConfiguration() {
         if (!bindings) {
             throw yexception() << error;
         }
-        return *bindings;
+        return bindings;
     });
     REGISTER_SETTING(*this, OptShuffleElimination);
     REGISTER_SETTING(*this, OptShuffleEliminationWithMap);

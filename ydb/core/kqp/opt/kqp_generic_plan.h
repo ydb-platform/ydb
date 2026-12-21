@@ -5,7 +5,6 @@
 #include <ydb/core/kqp/provider/yql_kikimr_expr_nodes.h>
 #include <ydb/core/kqp/provider/yql_kikimr_gateway.h>
 #include <ydb/core/kqp/tracing/kqp_compile_trace.h>
-#include <ydb/core/protos/kqp_physical.pb.h>
 
 #include <functional>
 #include <utility>
@@ -24,13 +23,20 @@ public:
     using TQueryResult = NYql::IKikimrGateway::TQueryResult;
     using TAsyncQueryResult = NYql::IKikimrAsyncResult<TQueryResult>;
     using TPrepare = std::function<TIntrusivePtr<TAsyncQueryResult>()>;
+    using TMetadata = NYql::IKikimrGateway::TTableMetadataResult;
+    struct TTableLoader {
+        std::function<NThreading::TFuture<TMetadata>(const TString&)> Schema;
+        std::function<NThreading::TFuture<TMetadata>(const NYql::TKikimrTableMetadataPtr&)> Statistics;
+    };
 
-    explicit TGenericPlanner(std::shared_ptr<const TGenericPlanSettings> settings)
+    TGenericPlanner(std::shared_ptr<const TGenericPlanSettings> settings, TTableBindings::TPtr bindings, TStringBuf logicalText)
         : Settings(std::move(settings))
+        , Bindings(std::move(bindings))
+        , LogicalText(logicalText)
     {}
 
     static TIntrusivePtr<TAsyncQueryResult> ReuseOrPrepare(std::shared_ptr<TGenericPlanner> planner,
-        TIntrusivePtr<NYql::IKikimrGateway> gateway, const TString& cluster, const TString& sql, TCompileTrace::TPtr trace,
+        TTableLoader loader, const TString& sql, TCompileTrace::TPtr trace,
         TPrepare prepare);
 
     // A prepared query becomes a plan only if both its program and its optimizer input fit.
@@ -39,25 +45,20 @@ public:
     void Capture(const NKikimrKqp::TPreparedQuery& query, const NYql::TKikimrTablesData& tables, bool allowCache,
         const TMaybe<TString>& commandTagName);
 
-    bool DeclaresBindings() const { return Bindings != nullptr; }
     TGenericPlanResult TakeResult() { return std::exchange(Result, {}); }
 
 private:
     class TReuse;
 
     const std::shared_ptr<const TGenericPlanSettings> Settings;
-    TTableBindings::TPtr Bindings;
-    TString LogicalText;
-    TString Cluster;
+    const TTableBindings::TPtr Bindings;
+    const TString LogicalText;
     bool ProgramFits = false;
     bool InputFits = false;
     bool CompareStatistics = false;
     const NYql::TTypeAnnotationContext* Types = nullptr;
     TGenericPlanResult Result;
 };
-
-// Result columns of a bound table are qualified by its physical path for the client.
-void ResolveResultColumns(NKqpProto::TKqpPhyQuery& query, const TTableBindings& bindings);
 
 // Bind storage operands before the physical build. Row member names remain stable across tables.
 TAutoPtr<NYql::IGraphTransformer> CreateKqpBindTableSlotsTransformer(

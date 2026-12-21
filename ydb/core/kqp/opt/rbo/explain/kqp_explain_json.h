@@ -6,6 +6,7 @@ namespace NKikimr::NKqp {
 
 class TTableBindings;
 
+void SetRboReadTable(NJson::TJsonValue& op, const TString& path);
 void BindRboPlanTables(NJson::TJsonValue& plan, const TTableBindings& bindings);
 
 template <typename TRange>

@@ -172,14 +172,39 @@ Y_UNIT_TEST_SUITE(KqpNewYqlOptimizerPragma) {
         }
     }
 
+    Y_UNIT_TEST(NativeTableBindingsReusePlan) {
+        TCapturedLog logs(true);
+        auto settings = Settings(true, 0, logs);
+        settings.FeatureFlags.SetEnableFdwTempTableCache(true);
+        settings.AppConfig.MutableTableServiceConfig()->SetCompileQueryCacheSize(10);
+        TKikimrRunner kikimr(settings);
+        CreateTables(kikimr);
+        auto session = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
+        auto select = [&](const TString& path, bool hit) {
+            const auto start = logs.Snapshot().size();
+            const auto result = session.ExecuteQuery(BindTables({path}) + "SELECT id FROM " + BoundTable(0),
+                NQuery::TTxControl::BeginTx().CommitTx(),
+                NQuery::TExecuteQuerySettings().StatsMode(NQuery::EStatsMode::Basic).TraceId("native-binding")).GetValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            UNIT_ASSERT_VALUES_EQUAL(result.GetStats()->GetCompilation()->IsFromCache(), hit);
+            if (!hit) {
+                CheckNative(logs, start, "native-binding", true);
+            }
+        };
+        select("/Root/a", false);
+        select("/Root/b", true);
+    }
+
     Y_UNIT_TEST_TWIN(ProviderPragmasSurviveLateFallback, Native) {
         TCapturedLog logs(true);
-        TKikimrRunner kikimr(Settings(Native, 4, logs));
+        auto settings = Settings(Native, 4, logs);
+        settings.FeatureFlags.SetEnableFdwTempTableCache(true);
+        TKikimrRunner kikimr(settings);
         auto session = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
         const auto start = logs.Snapshot().size();
         // Shared volatile calls request fallback during annotation, after the
         // native configuration pass has already applied all provider pragmas.
-        const auto result = session.ExecuteQuery(
+        const auto result = session.ExecuteQuery(BindTables({"/Root/a"}) +
             "PRAGMA config.flags('DecimalCommonTypeConversionMode', 'without_common_type_fixup'); "
             "PRAGMA config.flags('DecimalCommonTypeConversionMode', 'with_common_type_fixup'); "
             "PRAGMA ydb.OptDisableTopSort = 'true'; "

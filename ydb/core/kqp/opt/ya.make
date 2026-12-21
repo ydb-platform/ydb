@@ -34,7 +34,6 @@ PEERDIR(
     ydb/core/kqp/opt/rbo
     ydb/core/kqp/provider
     ydb/core/kqp/query_plan
-    ydb/core/kqp/sql
     ydb/core/kqp/tracing
     ydb/library/formats/arrow/protos
     ydb/library/json_index

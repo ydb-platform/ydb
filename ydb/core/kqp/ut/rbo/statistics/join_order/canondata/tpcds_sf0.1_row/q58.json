@@ -20,7 +20,7 @@
                             [
                               {
                                 "op_name":"TableFullScan",
-                                "table":"store_sales"
+                                "table":"catalog_sales"
                               },
                               {
                                 "op_name":"LeftSemiJoin (BlockHash)",
@@ -122,7 +122,7 @@
                       [
                         {
                           "op_name":"TableFullScan",
-                          "table":"catalog_sales"
+                          "table":"store_sales"
                         },
                         {
                           "op_name":"LeftSemiJoin (BlockHash)",

@@ -4,6 +4,8 @@
 #include <ydb/core/kqp/common/kqp_yql.h>
 #include <ydb/core/kqp/provider/yql_kikimr_settings.h>
 
+#include <algorithm>
+
 #include <yql/essentials/core/histogram/eq_height_histogram_reader.h>
 #include <yql/essentials/core/yql_opt_utils.h>
 #include <yql/essentials/utils/log/log.h>
@@ -441,7 +443,9 @@ TMaybe<double> ComputeTupleSelectivityCorrection(
         return Nothing();
     }
 
-    auto selectivityCorrection = leftStats.Nrows / std::max(static_cast<double>(overlapCard.GetRef()), 1.0);
+    // Ratios only: the histograms come from the last ANALYZE, while Nrows is the current (or overridden) row count
+    const double histogramRows = static_cast<double>(leftTuple->EqHeightHistogram->GetTotalCount());
+    auto selectivityCorrection = leftStats.Selectivity * histogramRows / std::max(static_cast<double>(overlapCard.GetRef()), 1.0);
     return std::min(selectivityCorrection, 1.0);
 }
 
@@ -480,11 +484,31 @@ TMaybe<double> ComputeSelectivityCorrection(
             if (!overlapCard.Defined() || overlapCard.GetRef() == 0) {
                 YQL_CLOG(TRACE, CoreDq) << "Skipping selectivity correction: no overlap";
             } else {
-                // correction = total PK column tuples / overlapping FK column tuples
-                auto selectivityCorrection = leftStats.Nrows / std::max(static_cast<double>(overlapCard.GetRef()), 1.0);
+                // correction = PK filter share * PK rows / PK rows within the FK domain, all from the same histogram
+                const double histogramRows = static_cast<double>(leftHist->GetNumElements());
+                auto selectivityCorrection = leftStats.Selectivity * histogramRows / std::max(static_cast<double>(overlapCard.GetRef()), 1.0);
                 return std::min(selectivityCorrection, 1.0);
             }
         }
+    }
+    return Nothing();
+}
+
+// The distinct count of the first join key of a side, capped by the rows of the side (the count comes from the last ANALYZE).
+// Column statistics exist on base tables only, a join output has none.
+TMaybe<double> GetJoinKeyUniqueVals(const TOptimizerStatistics& stats, const TVector<TJoinColumn>& joinKeys) {
+    if (!stats.ColumnStatistics || joinKeys.empty()) {
+        return Nothing();
+    }
+
+    const auto& data = stats.ColumnStatistics->Data;
+    const auto it = data.find(joinKeys[0].AttributeName);
+    if (it == data.end()) {
+        return Nothing();
+    }
+
+    if (const auto ndv = it->second.GetDistinctCount()) {
+        return std::min(*ndv, std::max(stats.Nrows, 1.0));
     }
     return Nothing();
 }
@@ -495,32 +519,7 @@ std::pair<TMaybe<double>, TMaybe<double>> GetJoinKeyUniqueVals(
     const TVector<TJoinColumn>& leftJoinKeys,
     const TVector<TJoinColumn>& rightJoinKeys
 ) {
-    TMaybe<double> lhsUniqueVals;
-    TMaybe<double> rhsUniqueVals;
-    if (leftStats.ColumnStatistics && rightStats.ColumnStatistics && !leftJoinKeys.empty() && !rightJoinKeys.empty()) {
-        auto lhs = leftJoinKeys[0].AttributeName;
-        auto rhs = rightJoinKeys[0].AttributeName;
-
-        const auto& leftData = leftStats.ColumnStatistics->Data;
-        const auto& rightData = rightStats.ColumnStatistics->Data;
-
-        auto lhsIt = leftData.find(lhs);
-        auto rhsIt = rightData.find(rhs);
-
-        if (lhsIt != leftData.end()) {
-            if (const auto ndv = lhsIt->second.GetDistinctCount()) {
-                lhsUniqueVals = *ndv;
-            }
-        }
-
-        if (rhsIt != rightData.end()) {
-            if (const auto ndv = rhsIt->second.GetDistinctCount()) {
-                rhsUniqueVals = *ndv;
-            }
-        }
-    }
-
-    return {lhsUniqueVals, rhsUniqueVals};
+    return {GetJoinKeyUniqueVals(leftStats, leftJoinKeys), GetJoinKeyUniqueVals(rightStats, rightJoinKeys)};
 }
 
 double TKqpProviderContext::ComputeBothSidesByteSize(
@@ -570,6 +569,9 @@ TOptimizerStatistics TKqpProviderContext::ComputeJoinStats(
     bool rightKeyColumns = false;
     double newCard{};
     double newByteSize{};
+    // Nrows of an input already reflects every filter below it. Selectivity is the share of the rows of the table
+    // whose key the input keeps (KeyColumns) that survived those filters, it is applied only when that input is the
+    // PK side of a join. Here it holds the Selectivity of the output.
     double selectivity = 1.0;
 
     /* only columns used within a given query */
@@ -585,8 +587,8 @@ TOptimizerStatistics TKqpProviderContext::ComputeJoinStats(
     bool isLeftPKJoin = !isAntiOrSemiJoin && !isCrossJoin && IsPKJoin(leftStats, leftJoinKeys);
 
     if (isRightPKJoin && isLeftPKJoin) {
-        auto rightPKJoinCard = leftStats.Nrows * leftStats.Selectivity;
-        auto leftPKJoinCard = rightStats.Nrows * rightStats.Selectivity;
+        auto rightPKJoinCard = leftStats.Nrows * rightStats.Selectivity;
+        auto leftPKJoinCard = rightStats.Nrows * leftStats.Selectivity;
         if (rightPKJoinCard > leftPKJoinCard) {
             isRightPKJoin = false;
         } else {
@@ -598,16 +600,15 @@ TOptimizerStatistics TKqpProviderContext::ComputeJoinStats(
         switch (joinKind) {
             case EJoinKind::LeftJoin:
                 selectivity = leftStats.Selectivity;
-                newCard = leftStats.Nrows * selectivity;
+                newCard = leftStats.Nrows;
                 break;
             default: { // when left side is FK
-                TMaybe<double> correction = ComputeSelectivityCorrection(rightStats, leftStats, rightJoinKeys, leftJoinKeys);
-                if (correction.Defined()) {
-                    selectivity = correction.GetRef();
-                } else {
-                    selectivity = leftStats.Selectivity * rightStats.Selectivity;
-                }
-                newCard = leftStats.Nrows * selectivity;
+                // The share of FK rows that find a PK row: the histogram correction (it compares the filtered PK
+                // rows with the FK domain, so it already includes the PK filters), otherwise the PK filters alone
+                const double matchShare = ComputeSelectivityCorrection(rightStats, leftStats, rightJoinKeys, leftJoinKeys)
+                    .GetOrElse(rightStats.Selectivity);
+                selectivity = leftStats.Selectivity * matchShare;
+                newCard = leftStats.Nrows * matchShare;
             }
         }
 
@@ -623,16 +624,13 @@ TOptimizerStatistics TKqpProviderContext::ComputeJoinStats(
         switch (joinKind) {
             case EJoinKind::RightJoin:
                 selectivity = rightStats.Selectivity;
-                newCard = rightStats.Nrows * selectivity;
+                newCard = rightStats.Nrows;
                 break;
             default: { // when right side is FK
-                TMaybe<double> correction = ComputeSelectivityCorrection(leftStats, rightStats, leftJoinKeys, rightJoinKeys);
-                if (correction.Defined()) {
-                    selectivity = correction.GetRef();
-                } else {
-                    selectivity = leftStats.Selectivity * rightStats.Selectivity;
-                }
-                newCard = rightStats.Nrows * selectivity;
+                const double matchShare = ComputeSelectivityCorrection(leftStats, rightStats, leftJoinKeys, rightJoinKeys)
+                    .GetOrElse(leftStats.Selectivity);
+                selectivity = rightStats.Selectivity * matchShare;
+                newCard = rightStats.Nrows * matchShare;
             }
         }
 
@@ -645,14 +643,13 @@ TOptimizerStatistics TKqpProviderContext::ComputeJoinStats(
             outputType = rightStats.Type;
         }
     } else if (isCrossJoin) {
-        selectivity = std::min(1.0, leftStats.Selectivity * rightStats.Selectivity);
         const bool lhsConst = leftStats.Type == EStatisticsType::Constant;
         const bool rhsConst = rightStats.Type == EStatisticsType::Constant;
         if (lhsConst != rhsConst) {
             const auto& largeSide = lhsConst ? rightStats : leftStats;
-            newCard = largeSide.Nrows * selectivity;
+            newCard = largeSide.Nrows;
         } else {
-            newCard = leftStats.Nrows * rightStats.Nrows * selectivity;
+            newCard = leftStats.Nrows * rightStats.Nrows;
         }
 
         newByteSize = ComputeBothSidesByteSize(newCard, leftStats, rightStats, commonJoinKeys);
@@ -660,14 +657,14 @@ TOptimizerStatistics TKqpProviderContext::ComputeJoinStats(
     } else if (isAntiOrSemiJoin) {
         if (joinKind == EJoinKind::LeftSemi || joinKind == EJoinKind::LeftOnly) {
             selectivity = leftStats.Selectivity;
-            newCard = leftStats.Nrows * selectivity;
+            newCard = leftStats.Nrows;
 
             leftKeyColumns = true;
             newNCols = leftStats.Ncols;
             newByteSize = ComputeOneSideByteSize(newCard, leftStats);
         } else {
             selectivity = rightStats.Selectivity;
-            newCard = rightStats.Nrows * selectivity;
+            newCard = rightStats.Nrows;
 
             rightKeyColumns = true;
             newNCols = rightStats.Ncols;
@@ -678,8 +675,8 @@ TOptimizerStatistics TKqpProviderContext::ComputeJoinStats(
     } else {
         auto [lhsUniqueVals, rhsUniqueVals] = GetJoinKeyUniqueVals(leftStats, rightStats, leftJoinKeys, rightJoinKeys);
 
-        double effectiveLeft = leftStats.Nrows * leftStats.Selectivity;
-        double effectiveRight = rightStats.Nrows * rightStats.Selectivity;
+        const double effectiveLeft = leftStats.Nrows;
+        const double effectiveRight = rightStats.Nrows;
 
         if (lhsUniqueVals.Defined() && rhsUniqueVals.Defined()) {
             newCard = effectiveLeft * effectiveRight / std::max(std::max(lhsUniqueVals.GetRef(), rhsUniqueVals.GetRef()), 1.0);
@@ -694,8 +691,6 @@ TOptimizerStatistics TKqpProviderContext::ComputeJoinStats(
             /* for example, join predicate between a column and a scalar aggregate */
             newCard = 0.2 * effectiveLeft * effectiveRight;
         }
-
-        selectivity = std::min(1.0, newCard / std::max((leftStats.Nrows * rightStats.Nrows), 1.0));
 
         newByteSize = ComputeBothSidesByteSize(newCard, leftStats, rightStats, commonJoinKeys);
         outputType = EStatisticsType::ManyManyJoin;
@@ -720,18 +715,8 @@ TOptimizerStatistics TKqpProviderContext::ComputeJoinStats(
 
     result.JoinDepth = std::max(leftStats.JoinDepth, rightStats.JoinDepth) + 1;
 
-    /*
-        - avoid selectivity underflow and stop over-propagation,
-        - prevent exponential collapse,
-        - avoid keeping early joins from dominating plan choice
-    */
-    const ui32 MAX_DEPTH = CONSTS_MAX_DEPTH;
-    if (result.JoinDepth > MAX_DEPTH) {
-        result.Selectivity = 1.0;
-    } else {
-        result.Selectivity = std::min(1.0, CONSTS_SEL_MULT * std::pow(selectivity, CONSTS_SEL_POW));
-        result.Selectivity = std::max(result.Selectivity, 1e-4);
-    }
+    // Selectivity is applied once, to the PK side, so it does not compound over the joins and needs no damping
+    result.Selectivity = std::clamp(selectivity, 1e-4, 1.0);
 
     return result;
 }

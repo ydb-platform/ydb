@@ -68,7 +68,9 @@ Driver=YDB;Endpoint=grpc://localhost:2136;Database=/local;AuthMode=Anonymous;Ans
 
 This application creates the [TV series database](../../dev/example-app/index.md) and lists the episodes that aired in the first 15 days of season five of Silicon Valley.
 
-The example uses Ubuntu 24.04 and the local `/local` database running in Docker. Use a database where the `series`, `seasons`, and `episodes` tables don't already exist. Install PHP with the [PDO_ODBC](https://www.php.net/manual/en/ref.pdo-odbc.php) extension and check that PHP loads it.
+Before running the example on Ubuntu 24.04, [install the {{ ydb-short-name }} ODBC driver](#install) and [start a local database in Docker](../../quickstart.md#install). Make sure the `/local` database has no tables named `series`, `seasons`, or `episodes`.
+
+Install PHP with the [PDO_ODBC](https://www.php.net/manual/en/ref.pdo-odbc.php) extension and check that PHP loads it.
 
 ```bash
 sudo apt install php-cli php-odbc

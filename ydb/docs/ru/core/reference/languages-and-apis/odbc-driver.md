@@ -68,7 +68,9 @@ Driver=YDB;Endpoint=grpc://localhost:2136;Database=/local;AuthMode=Anonymous;Ans
 
 Приложение создаёт [справочник сериалов](../../dev/example-app/index.md) и выводит эпизоды, вышедшие за первые 15 дней пятого сезона сериала Silicon Valley.
 
-В примере используется Ubuntu 24.04 и локальная база `/local` в Docker. Выберите базу, в которой ещё нет таблиц `series`, `seasons` и `episodes`. Установите PHP с расширением [PDO_ODBC](https://www.php.net/manual/ru/ref.pdo-odbc.php) и проверьте, что оно загружено.
+Перед запуском примера в Ubuntu 24.04 [установите ODBC-драйвер {{ ydb-short-name }}](#install) и [запустите локальную базу в Docker](../../quickstart.md#install). Убедитесь, что в базе `/local` нет таблиц `series`, `seasons` и `episodes`.
+
+Установите PHP с расширением [PDO_ODBC](https://www.php.net/manual/ru/ref.pdo-odbc.php) и проверьте, что оно загружено.
 
 ```bash
 sudo apt install php-cli php-odbc

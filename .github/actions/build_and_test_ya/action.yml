@@ -66,16 +66,6 @@ defaults:
 runs:
   using: "composite"
   steps:
-    - name: Prepare tmp
-      shell: bash
-      run: |
-        if [ -z "${TMP_DIR:-}" ]; then
-          export TMP_DIR=$(pwd)/tmp
-          rm -rf "$TMP_DIR"
-          echo "TMP_DIR=$TMP_DIR" >> "$GITHUB_ENV"
-        fi
-        mkdir -p "$TMP_DIR"
-
     - name: Configure runner limits
       shell: bash
       run: |
@@ -196,6 +186,11 @@ runs:
 
         echo "$(pwd)/ydb/ci/scripts" >> $GITHUB_PATH
 
+        export TMP_DIR=$(pwd)/tmp
+        rm -rf $TMP_DIR
+        mkdir -p $TMP_DIR
+        echo "TMP_DIR=$TMP_DIR" >> $GITHUB_ENV
+
         # The whole dir will be uploaded to s3 with public (=wild internet) ACL
         export PUBLIC_DIR=$TMP_DIR/results
         echo "PUBLIC_DIR=$PUBLIC_DIR" >> $GITHUB_ENV
@@ -209,6 +204,7 @@ runs:
         ANALYTICS_FILE=$TMP_DIR/analytics.jsonl
         export ANALYTICS_FILE
         echo "ANALYTICS_FILE=$ANALYTICS_FILE" >> $GITHUB_ENV
+        mkdir -p "$(dirname "$ANALYTICS_FILE")"
         touch "$ANALYTICS_FILE"
         . .github/scripts/utils/analytics/github_actions/analytics.sh
         analytics start init
@@ -241,11 +237,11 @@ runs:
       run: |
         . .github/scripts/utils/analytics/github_actions/analytics.sh
         analytics start setup_cache
-        export BAZEL_REMOTE_PASSWORD_FILE=$(mktemp "$TMP_DIR/bazel_remote_password_XXXXXX")
+        export BAZEL_REMOTE_PASSWORD_FILE=$(mktemp)
         echo -n "${{ fromJSON( inputs.secs ).REMOTE_CACHE_PASSWORD || '' }}" > $BAZEL_REMOTE_PASSWORD_FILE
         echo "BAZEL_REMOTE_PASSWORD_FILE=$BAZEL_REMOTE_PASSWORD_FILE" >> $GITHUB_ENV
 
-        export TELEGRAM_BOT_TOKEN_FILE=$(mktemp "$TMP_DIR/telegram_bot_token_XXXXXX")
+        export TELEGRAM_BOT_TOKEN_FILE=$(mktemp)
         echo -n "${{ fromJSON( inputs.secs ).YDBOT_TELEGRAM_BOT_TOKEN || '' }}" > $TELEGRAM_BOT_TOKEN_FILE
         echo "TELEGRAM_BOT_TOKEN_FILE=$TELEGRAM_BOT_TOKEN_FILE" >> $GITHUB_ENV
         analytics end setup_cache --conclusion success
@@ -442,8 +438,8 @@ runs:
             params+=(-A)
         fi
         YA_MAKE_COMMAND="./ya make ${params[@]}"
-        GRAPH_PATH="$TMP_DIR/graph.json"
-        CONTEXT_PATH="$TMP_DIR/context.json"
+        GRAPH_PATH=$(realpath graph.json)
+        CONTEXT_PATH=$(realpath context.json)
         if [ "${{ inputs.increment }}" = "true" ]; then
           GRAPH_COMPARE_OUTPUT="$PUBLIC_DIR/graph_compare_log.txt"
           GRAPH_COMPARE_OUTPUT_URL="$PUBLIC_DIR_URL/graph_compare_log.txt"
@@ -451,7 +447,7 @@ runs:
           GRAPH_COMPARE_WORKDIR=$(mktemp -d "$TMP_DIR/graph_compare_XXXXXX")
           analytics start graph_compare
           set +e
-          ./.github/scripts/graph_compare.py --ya-make-command="$YA_MAKE_COMMAND" --result-graph-path="$GRAPH_PATH" --result-context-path="$CONTEXT_PATH" --workdir="$GRAPH_COMPARE_WORKDIR" $ORIGINAL_HEAD~1 $ORIGINAL_HEAD |& tee "$GRAPH_COMPARE_OUTPUT"
+          ./.github/scripts/graph_compare.py --ya-make-command="$YA_MAKE_COMMAND" --result-graph-path=$GRAPH_PATH --result-context-path=$CONTEXT_PATH --workdir="$GRAPH_COMPARE_WORKDIR" $ORIGINAL_HEAD~1 $ORIGINAL_HEAD |& tee $GRAPH_COMPARE_OUTPUT
           RC=${PIPESTATUS[0]}
           set -e
           analytics end graph_compare --rc "$RC"
@@ -558,11 +554,11 @@ runs:
 
           monitor_memory() {
               set +x
-              rm -f "$TMP_DIR/ram_usage.txt"
+              rm -f ram_usage.txt
               while true; do
                   used_kb=$(grep -E 'MemTotal|MemAvailable' /proc/meminfo |
                             awk 'NR==1{t=$2} NR==2{a=$2} END{print t - a}')
-                  echo "$(date +%s) $used_kb" >> "$TMP_DIR/ram_usage.txt"
+                  echo "$(date +%s) $used_kb" >> ram_usage.txt
                   sleep 3
               done
           }
@@ -666,7 +662,7 @@ runs:
             --report-file "$CURRENT_REPORT" \
             --output-file $CURRENT_PUBLIC_DIR/ram_report.html \
             --output-file-url $CURRENT_PUBLIC_DIR_URL/ram_report.html \
-            --ram-usage-file "$TMP_DIR/ram_usage.txt" \
+            --ram-usage-file ram_usage.txt \
             --bot-token-file "$TELEGRAM_BOT_TOKEN_FILE" \
             --chat-id '${{ fromJSON( inputs.vars ).GH_ALERTS_TG_CHAT || '' }}' \
             --memory-threshold 97 || POSTPROCESS_RC=$?
@@ -764,12 +760,12 @@ runs:
               --public_dir_url "$PUBLIC_DIR_URL" \
               --build_preset "$BUILD_PRESET" \
               --branch "$BRANCH_NAME" \
-              --status_report_file "$TMP_DIR/statusrep.txt" \
+              --status_report_file statusrep.txt \
               --is_retry $IS_RETRY \
               --is_last_retry $IS_LAST_RETRY \
               --is_test_result_ignored $IS_TEST_RESULT_IGNORED \
-              --comment_color_file "$TMP_DIR/summary_color.txt" \
-              --comment_text_file "$TMP_DIR/summary_text.txt" \
+              --comment_color_file summary_color.txt \
+              --comment_text_file summary_text.txt \
               $PR_ARG \
               --workflow_run_id "${{ github.run_id }}" \
               --oom_dmesg_log "$OOM_DMESG_LOG" \
@@ -787,7 +783,7 @@ runs:
           analytics flush
 
           if [ "${{ inputs.run_tests }}" = "true" ]; then
-            cat "$TMP_DIR/summary_text.txt" | GITHUB_TOKEN="${{ github.token }}" .github/scripts/tests/comment-pr.py --color `cat "$TMP_DIR/summary_color.txt"`
+            cat summary_text.txt | GITHUB_TOKEN="${{ github.token }}" .github/scripts/tests/comment-pr.py --color `cat summary_color.txt`
           fi
 
           # upload tests results to YDB
@@ -891,7 +887,7 @@ runs:
       run: |
         set -x
         if [ true = ${{ inputs.run_tests }} ]; then
-          teststatus=$(cat "$TMP_DIR/statusrep.txt")
+          teststatus=$(cat statusrep.txt)
           if [[ $teststatus == "success" ]]; then
             testmessage="The check has been completed successfully"
           else
@@ -1022,8 +1018,14 @@ runs:
       run:  echo "Check cancelled" | .github/scripts/tests/comment-pr.py --color black
 
     - name: cleanup tmp
-      if: always()
+      if: always() && steps.prepare_s3cmd.outcome == 'success'
       shell: bash
       run: |
+        set +e
         set -x
-        rm -rf "${TMP_DIR:-$(pwd)/tmp}"
+        if [ -n "${TMP_DIR:-}" ]; then
+          rm -rf "$TMP_DIR"
+        fi
+        # mktemp / graph_compare leftovers; does not match /tmp/systemd-private-*
+        rm -rf /tmp/tmp*
+        df -h / || true

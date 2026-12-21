@@ -8,6 +8,7 @@
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/cms/cms.h>
 
 #include <library/cpp/getopt/small/completer.h>
+#include <library/cpp/retry/retry_policy.h>
 
 #include <util/generic/guid.h>
 #include <util/string/builder.h>
@@ -272,33 +273,43 @@ private:
     TString Quota;
 };
 
-class TIdempotentDatabaseCommand : public TDatabaseCommand {
-public:
-    using TDatabaseCommand::TDatabaseCommand;
+template <typename TSettings, typename TSend>
+void ExecuteDatabaseWrite(TSettings settings, TSend send) {
+    // Retry only the write. Re-reading the generation or rebuilding a quota patch
+    // after a lost reply would turn a retry into a different operation.
+    settings.IdempotencyKey(std::string(CreateGuidAsString()));
+    const auto deadline = TDeadline::AfterDuration(settings.ClientTimeout_);
+    settings.Deadline(deadline);
+    auto retry = IRetryPolicy<EStatus>::GetExponentialBackoffPolicy(
+        [](EStatus status) {
+            switch (status) {
+                case EStatus::TRANSPORT_UNAVAILABLE:
+                case EStatus::CLIENT_DEADLINE_EXCEEDED:
+                    return ERetryErrorClass::ShortRetry;
+                case EStatus::UNAVAILABLE:
+                case EStatus::OVERLOADED:
+                    return ERetryErrorClass::LongRetry;
+                default:
+                    return ERetryErrorClass::NoRetry;
+            }
+        }, TDuration::MilliSeconds(100), TDuration::MilliSeconds(500),
+        TDuration::Seconds(2), /* maxRetries */ 2)->CreateRetryState();
 
-    void Config(TConfig& config) override {
-        TDatabaseCommand::Config(config);
-        config.Opts->AddLongOption("idempotency-key", "Key identifying this request. A new key is generated if omitted.")
-            .RequiredArgument("KEY").StoreResult(&IdempotencyKey);
-    }
-
-    void Parse(TConfig& config) override {
-        TDatabaseCommand::Parse(config);
-        if (config.ParseResult->Has("idempotency-key") && IdempotencyKey.empty()) {
-            throw TMisuseException() << "--idempotency-key must not be empty.";
+    auto status = send(settings).GetValueSync();
+    while (const auto delay = retry->GetNextRetryDelay(status.GetStatus())) {
+        if (deadline <= TDeadline::AfterDuration(*delay)) {
+            break;
         }
+        Sleep(*delay);
+        if (deadline <= TDeadline::Now()) {
+            break;
+        }
+        status = send(settings).GetValueSync();
     }
+    NStatusHelpers::ThrowOnErrorOrPrintIssues(status);
+}
 
-protected:
-    TString GetIdempotencyKey() const {
-        return IdempotencyKey.empty() ? CreateGuidAsString() : IdempotencyKey;
-    }
-
-private:
-    TString IdempotencyKey;
-};
-
-class TDatabaseCreate final : public TIdempotentDatabaseCommand {
+class TDatabaseCreate final : public TDatabaseCommand {
 public:
     enum class EType {
         Dedicated,
@@ -307,12 +318,12 @@ public:
     };
 
     TDatabaseCreate(EType type, const TString& name, const TString& description)
-        : TIdempotentDatabaseCommand(name, {}, description, EScope::NewDatabase)
+        : TDatabaseCommand(name, {}, description, EScope::NewDatabase)
         , Type(type)
     {}
 
     void Config(TConfig& config) override {
-        TIdempotentDatabaseCommand::Config(config);
+        TDatabaseCommand::Config(config);
         if (Type == EType::Serverless) {
             config.Opts->AddLongOption("shared-database-path", "Absolute path to the running shared database providing resources.")
                 .Required().RequiredArgument("PATH").StoreResult(&SharedDatabasePath)
@@ -360,11 +371,11 @@ public:
         if (const auto quotas = ParseQuotaOptions(config, HardQuota, SoftQuota)) {
             quotas.Apply(*request.mutable_database_quotas());
         }
-        request.set_idempotency_key(GetIdempotencyKey());
         auto driver = CreateDriver(config);
         NCms::TCmsClient client(driver);
-        const auto status = client.CreateDatabase(TargetDatabase(config), FillSettings(NCms::TCreateDatabaseSettings(request))).GetValueSync();
-        NStatusHelpers::ThrowOnErrorOrPrintIssues(status);
+        ExecuteDatabaseWrite(FillSettings(NCms::TCreateDatabaseSettings(request)), [&](const auto& settings) {
+            return client.CreateDatabase(TargetDatabase(config), settings);
+        });
         return EXIT_SUCCESS;
     }
 
@@ -401,18 +412,18 @@ public:
     }
 };
 
-class TDatabaseAlterCommand : public TIdempotentDatabaseCommand {
+class TDatabaseAlterCommand : public TDatabaseCommand {
 public:
-    using TIdempotentDatabaseCommand::TIdempotentDatabaseCommand;
+    using TDatabaseCommand::TDatabaseCommand;
 
     void Config(TConfig& config) override {
-        TIdempotentDatabaseCommand::Config(config);
-        config.Opts->AddLongOption("expected-generation", "Apply the change only at this database generation.")
+        TDatabaseCommand::Config(config);
+        config.Opts->AddLongOption("expected-generation", "Apply only if the generation from 'admin database status' still matches.")
             .RequiredArgument("N").StoreResult(&ExpectedGeneration);
     }
 
     void Parse(TConfig& config) override {
-        TIdempotentDatabaseCommand::Parse(config);
+        TDatabaseCommand::Parse(config);
         if (config.ParseResult->Has("expected-generation")) {
             Generation = ParseNumber(ExpectedGeneration, "expected generation");
         }
@@ -430,12 +441,11 @@ protected:
         if (!initial.GetGeneration()) {
             throw yexception() << "The server did not report a database generation. Cannot safely update the database.";
         }
-        // A lower generation may be a replay. CMS checks the last key before the generation.
-        if (Generation && *Generation > initial.GetGeneration()) {
+        if (Generation && *Generation != initial.GetGeneration()) {
             throw yexception() << "Database generation is " << initial.GetGeneration() << ", expected " << *Generation << ".";
         }
         initial.SerializeTo(before);
-        request.set_generation(Generation.value_or(before.generation()));
+        request.set_generation(before.generation());
         if (quotas) {
             request.mutable_database_quotas()->CopyFrom(before.database_quotas());
             quotas.Apply(*request.mutable_database_quotas());
@@ -444,9 +454,9 @@ protected:
                 ? before.required_shared_resources() : before.required_resources();
             ValidateStorageCounts(request.storage_units_to_add(), resources.storage_units());
         }
-        request.set_idempotency_key(GetIdempotencyKey());
-        const auto status = client.AlterDatabase(path, FillSettings(NCms::TAlterDatabaseSettings(request))).GetValueSync();
-        NStatusHelpers::ThrowOnErrorOrPrintIssues(status);
+        ExecuteDatabaseWrite(FillSettings(NCms::TAlterDatabaseSettings(request)), [&](const auto& settings) {
+            return client.AlterDatabase(path, settings);
+        });
         if (removing) {
             // Older servers acknowledge AlterDatabase but ignore storage_units_to_remove.
             // Verify requested counts; physically releasing groups is asynchronous.
@@ -513,8 +523,6 @@ public:
             ? "Storage groups to add, e.g. ssd:2 hdd:1. Shared databases can only expand existing pools."
             : "Storage groups to remove, e.g. ssd:2 hdd:1. At least one group must remain in each pool.");
         auto& opts = config.Opts->GetOpts();
-        opts.GetLongOption("idempotency-key").Help("Requires --expected-generation. Retry with the same key and original "
-            "generation. A new key is generated if omitted.");
         for (auto* spec : {&opts.GetFreeArgSpec(0), &opts.GetTrailingArgSpec()}) {
             spec->CompletionArgHelp("Storage kind and group count, e.g. ssd:2")
                 .Completer(NLastGetopt::NComp::Choice({}));
@@ -522,10 +530,6 @@ public:
     }
 
     int Run(TConfig& config) override {
-        if (config.ParseResult->Has("idempotency-key") && !config.ParseResult->Has("expected-generation")) {
-            throw TMisuseException() << "--idempotency-key requires --expected-generation for storage changes."
-                << " Use the original generation when retrying.";
-        }
         Ydb::Cms::AlterDatabaseRequest request;
         auto* units = Action == EAction::Add ? request.mutable_storage_units_to_add() : request.mutable_storage_units_to_remove();
         ParseStorageUnits(config.ParseResult->GetFreeArgs(), *units);

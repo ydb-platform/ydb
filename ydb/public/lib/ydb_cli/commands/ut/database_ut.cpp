@@ -24,6 +24,12 @@ public:
     Ydb::Cms::GetDatabaseStatusResult Status;
     Ydb::Cms::GetDatabaseStatusResult AfterRemoval;
     bool FailVerification = false;
+    size_t StatusCalls = 0;
+    size_t LostCreateReplies = 0;
+    bool LoseFirstAlterReply = false;
+    bool InterveningAlter = false;
+    TVector<Ydb::Cms::CreateDatabaseRequest> CreateAttempts;
+    TVector<Ydb::Cms::AlterDatabaseRequest> AlterAttempts;
     Ydb::Cms::CreateDatabaseRequest Create;
     Ydb::Cms::RemoveDatabaseRequest Remove;
     Ydb::Cms::AlterDatabaseRequest Alter;
@@ -57,6 +63,7 @@ public:
         Ydb::Cms::GetDatabaseStatusResponse* response) override
     {
         StatusPath = request->path();
+        ++StatusCalls;
         auto* operation = Success(response);
         if (Alter.storage_units_to_remove_size() && FailVerification) {
             operation->set_status(Ydb::StatusIds::UNAVAILABLE);
@@ -71,6 +78,10 @@ public:
         Ydb::Cms::CreateDatabaseResponse* response) override
     {
         Create = *request;
+        CreateAttempts.push_back(*request);
+        if (CreateAttempts.size() <= LostCreateReplies) {
+            return grpc::Status(grpc::StatusCode::UNAVAILABLE, "Lost create reply");
+        }
         Success(response);
         return grpc::Status::OK;
     }
@@ -78,12 +89,21 @@ public:
     grpc::Status AlterDatabase(grpc::ServerContext*, const Ydb::Cms::AlterDatabaseRequest* request,
         Ydb::Cms::AlterDatabaseResponse* response) override
     {
+        AlterAttempts.push_back(*request);
         auto* operation = Success(response);
+        // Console recognizes the most recent key before checking the generation.
+        if (!InterveningAlter && !request->idempotency_key().empty() && request->idempotency_key() == Alter.idempotency_key()) {
+            return grpc::Status::OK;
+        }
         if (request->generation() && request->generation() != Status.generation()) {
-            operation->set_status(Ydb::StatusIds::PRECONDITION_FAILED);
+            operation->set_status(Ydb::StatusIds::BAD_REQUEST);
             operation->add_issues()->set_message("Database generation changed");
         } else {
             Alter = *request;
+            if (LoseFirstAlterReply && AlterAttempts.size() == 1) {
+                Status.set_generation(Status.generation() + (InterveningAlter ? 2 : 1));
+                return grpc::Status(grpc::StatusCode::UNAVAILABLE, "Lost alter reply");
+            }
         }
         return grpc::Status::OK;
     }
@@ -189,6 +209,19 @@ struct TDatabaseFixture {
     }
 };
 
+template <typename TRequest>
+void CheckReplay(TVector<TRequest> attempts, size_t count = 2) {
+    UNIT_ASSERT_VALUES_EQUAL(attempts.size(), count);
+    UNIT_ASSERT(!attempts.front().idempotency_key().empty());
+    // Per-attempt deadlines may differ, but the mutation itself must not.
+    for (auto& request : attempts) {
+        request.clear_operation_params();
+    }
+    for (size_t i = 1; i < attempts.size(); ++i) {
+        UNIT_ASSERT_VALUES_EQUAL(attempts.front().SerializeAsString(), attempts[i].SerializeAsString());
+    }
+}
+
 } // namespace
 
 Y_UNIT_TEST_SUITE(DatabaseCommands) {
@@ -216,6 +249,7 @@ Y_UNIT_TEST_SUITE(DatabaseCommands) {
             const auto& resource = opts.GetLongOption(serverless ? "shared-database-path" : "storage-units");
             UNIT_ASSERT(resource.IsRequired());
             UNIT_ASSERT(resource.Completer_);
+            UNIT_ASSERT(!opts.HasLongOption("idempotency-key"));
             UNIT_ASSERT(!opts.HasLongOption("file"));
             UNIT_ASSERT(!opts.HasLongOption("shared"));
             UNIT_ASSERT(!opts.HasLongOption("serverless-from"));
@@ -229,10 +263,14 @@ Y_UNIT_TEST_SUITE(DatabaseCommands) {
         UNIT_ASSERT(quotaName.Completer_);
         UNIT_ASSERT(quotaName.GetChoicesHelp().Contains("data-size-hard-quota"));
         UNIT_ASSERT(quotaName.GetChoicesHelp().Contains("data-size-soft-quota"));
+        auto* set = commands.FindNextCommand("quotas")->FindNextCommand("set");
+        set->PrepareOptions(config, false);
+        UNIT_ASSERT(!set->Opts.GetOpts().HasLongOption("idempotency-key"));
         for (const TString& action : {TString("add"), TString("remove")}) {
             auto* command = commands.FindNextCommand("storage-units")->FindNextCommand(action);
             command->PrepareOptions(config, false);
             const auto& opts = command->Opts.GetOpts();
+            UNIT_ASSERT(!opts.HasLongOption("idempotency-key"));
             UNIT_ASSERT(opts.GetFreeArgSpecs().at(0).Completer_);
             UNIT_ASSERT(opts.GetTrailingArgSpec().Completer_);
         }
@@ -289,7 +327,7 @@ Y_UNIT_TEST_SUITE(DatabaseCommands) {
         TDatabaseFixture f;
         const auto& request = f.Service.Create;
         f.Run({"create", "dedicated", "--database-path", "/Root/new", "--storage-units", "ssd:8",
-            "--storage-units", "rot:2", "--no-tx", "--attribute", "project=a=b", "--idempotency-key", "key",
+            "--storage-units", "rot:2", "--no-tx", "--attribute", "project=a=b",
             "--data-size-hard-quota", "18446744073709551615", "--data-size-soft-quota", "0"}, "");
         UNIT_ASSERT_VALUES_EQUAL(request.path(), "/Root/new");
         UNIT_ASSERT_VALUES_EQUAL(request.resources().storage_units_size(), 2);
@@ -299,12 +337,14 @@ Y_UNIT_TEST_SUITE(DatabaseCommands) {
         UNIT_ASSERT_VALUES_EQUAL(request.resources().storage_units(1).count(), 2);
         UNIT_ASSERT(request.options().disable_tx_service());
         UNIT_ASSERT_VALUES_EQUAL(request.attributes().at("project"), "a=b");
-        UNIT_ASSERT_VALUES_EQUAL(request.idempotency_key(), "key");
+        const auto key = request.idempotency_key();
+        UNIT_ASSERT(!key.empty());
         UNIT_ASSERT_VALUES_EQUAL(request.database_quotas().data_size_hard_quota(), std::numeric_limits<ui64>::max());
 
         f.Run({"create", "shared", "--database-path", "/Root/shared", "--storage-units", "ssd:3"});
         UNIT_ASSERT_VALUES_EQUAL(request.shared_resources().storage_units_size(), 1);
         UNIT_ASSERT(!request.idempotency_key().empty());
+        UNIT_ASSERT(request.idempotency_key() != key);
         UNIT_ASSERT(!request.has_database_quotas());
         f.Run({"create", "serverless", "--database-path", "/Root/new", "--shared-database-path", "/Root/shared"});
         UNIT_ASSERT_VALUES_EQUAL(request.serverless_resources().shared_database_path(), "/Root/shared");
@@ -358,11 +398,11 @@ Y_UNIT_TEST_SUITE(DatabaseCommands) {
         UNIT_ASSERT_STRING_CONTAINS(f.Run({"quotas", "get", "--format", "json"}), "100");
         UNIT_ASSERT_VALUES_EQUAL(f.Run({"quotas", "get", "--name", "data-size-hard-quota"}), "100\n");
         UNIT_ASSERT_VALUES_EQUAL(f.Run({"quotas", "get", "--name", "data-size-soft-quota"}), "50\n");
-        f.Run({"quotas", "set", "--data-size-soft-quota", "0", "--database-path", "/Root/sales", "--idempotency-key", "abc"});
+        f.Run({"quotas", "set", "--data-size-soft-quota", "0", "--database-path", "/Root/sales"});
         const auto& request = f.Service.Alter;
         UNIT_ASSERT_VALUES_EQUAL(f.Service.StatusPath, "/Root/sales");
         UNIT_ASSERT_VALUES_EQUAL(request.path(), "/Root/sales");
-        UNIT_ASSERT_VALUES_EQUAL(request.idempotency_key(), "abc");
+        UNIT_ASSERT(!request.idempotency_key().empty());
         UNIT_ASSERT_VALUES_EQUAL(request.generation(), 5);
         UNIT_ASSERT_VALUES_EQUAL(request.database_quotas().data_size_hard_quota(), 100);
         UNIT_ASSERT_VALUES_EQUAL(request.database_quotas().data_size_soft_quota(), 0);
@@ -405,27 +445,50 @@ Y_UNIT_TEST_SUITE(DatabaseCommands) {
         UNIT_ASSERT_EXCEPTION_CONTAINS(f.Run({"storage-units", "add", "ssd"}), TMisuseException, "KIND:COUNT");
         UNIT_ASSERT_EXCEPTION_CONTAINS(f.Run({"storage-units", "add", "ssd:0"}), TMisuseException, "positive");
         UNIT_ASSERT_EXCEPTION_CONTAINS(f.Run({"storage-units", "add", "ssd:18446744073709551616"}), TMisuseException, "positive");
-        UNIT_ASSERT_EXCEPTION_CONTAINS(f.Run({"storage-units", "add", "--idempotency-key", "", "ssd:1"}), TMisuseException, "must not be empty");
+        UNIT_ASSERT_EXCEPTION_CONTAINS(f.Run({"storage-units", "add", "--expected-generation", "4", "ssd:1"}), yexception, "expected 4");
+        UNIT_ASSERT(f.Service.AlterAttempts.empty());
         UNIT_ASSERT(f.Service.Alter.path().empty());
     }
 
-    Y_UNIT_TEST(RetryStorageChangeWithOriginalGeneration) {
-        for (const TString& action : {TString("add"), TString("remove")}) {
-            TDatabaseFixture f;
-            TVector<TString> args = {"storage-units", action, "ssd:2", "--idempotency-key", "change-1"};
-            UNIT_ASSERT_EXCEPTION_CONTAINS(f.Run(args), TMisuseException, "--expected-generation");
-            UNIT_ASSERT(f.Service.Alter.path().empty());
-            args.insert(args.end(), {"--expected-generation", "5"});
-            f.Run(args);
-            UNIT_ASSERT_VALUES_EQUAL(f.Service.Alter.generation(), 5);
-            UNIT_ASSERT_VALUES_EQUAL(f.Service.Alter.idempotency_key(), "change-1");
+    Y_UNIT_TEST(RetryCreateAfterLostReply) {
+        TDatabaseFixture f;
+        f.Service.LostCreateReplies = 1;
+        f.Run({"create", "dedicated", "--database-path", "/Root/new", "--storage-units", "ssd:2"});
+        CheckReplay(f.Service.CreateAttempts);
+    }
 
-            // An intervening alteration replaced the last key and advanced the generation.
-            f.Service.Alter.Clear();
-            f.Service.Status.set_generation(7);
-            UNIT_ASSERT_EXCEPTION(f.Run(args), std::exception);
-            UNIT_ASSERT(f.Service.Alter.path().empty());
+    Y_UNIT_TEST(BoundedCreateRetries) {
+        TDatabaseFixture f;
+        f.Service.LostCreateReplies = 4;
+        UNIT_ASSERT_EXCEPTION(f.Run({"create", "shared", "--database-path", "/Root/new", "--storage-units", "ssd:1"}), std::exception);
+        CheckReplay(f.Service.CreateAttempts, 3);
+    }
+
+    Y_UNIT_TEST(RetryAlterWithOriginalGenerationAndPayload) {
+        const TVector<TString> commands[] = {
+            {"storage-units", "add", "ssd:2"},
+            {"storage-units", "remove", "ssd:2"},
+            {"quotas", "set", "--data-size-hard-quota", "200"},
+        };
+        for (const auto& args : commands) {
+            TDatabaseFixture f;
+            f.Service.LoseFirstAlterReply = true;
+            f.Run(args);
+            CheckReplay(f.Service.AlterAttempts);
+            UNIT_ASSERT_VALUES_EQUAL(f.Service.Alter.generation(), 5);
+            // Only removal needs a second read, to verify the result.
+            UNIT_ASSERT_VALUES_EQUAL(f.Service.StatusCalls, args[1] == "remove" ? 2 : 1);
         }
+    }
+
+    Y_UNIT_TEST(InterveningAlterStopsRetries) {
+        TDatabaseFixture f;
+        f.Service.LoseFirstAlterReply = true;
+        f.Service.InterveningAlter = true;
+        UNIT_ASSERT_EXCEPTION(f.Run({"storage-units", "add", "ssd:2"}), std::exception);
+        CheckReplay(f.Service.AlterAttempts);
+        UNIT_ASSERT_VALUES_EQUAL(f.Service.Alter.generation(), 5);
+        UNIT_ASSERT_VALUES_EQUAL(f.Service.StatusCalls, 1);
     }
 
     Y_UNIT_TEST(StorageGroupCountLimitPerKind) {
@@ -463,7 +526,9 @@ Y_UNIT_TEST_SUITE(DatabaseCommands) {
         check("ssd:1", 6, "counts do not match");
         f.Service.Alter.Clear();
         f.Service.FailVerification = true;
+        f.Service.AlterAttempts.clear();
         UNIT_ASSERT_EXCEPTION(f.Run({"storage-units", "remove", "ssd:2"}), std::exception);
+        UNIT_ASSERT_VALUES_EQUAL(f.Service.AlterAttempts.size(), 1);
     }
 
     Y_UNIT_TEST(AttributeTargetFromRelativeConnectionDatabase) {

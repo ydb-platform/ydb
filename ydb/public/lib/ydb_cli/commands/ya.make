@@ -57,6 +57,7 @@ PEERDIR(
     library/cpp/histogram/hdr
     library/cpp/protobuf/json
     library/cpp/regex/pcre
+    library/cpp/retry
     library/cpp/threading/local_executor
     ydb/library/arrow_inference
     ydb/library/backup

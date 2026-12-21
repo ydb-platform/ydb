@@ -1155,6 +1155,48 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
         UNIT_ASSERT(!IsTopicConsumerListed(unmarked.Streams, unmarked.ReplicationConsumer, "c1"));
     }
 
+    Y_UNIT_TEST(NamedConsumerIsCheckedOnlyForNewTopicIdentities) {
+        TFixture f;
+        const TString path = "/Root/app/topic";
+        f.State->Dirs["/Root/app"] = {Entry("topic", EType::Topic, 10, 20)};
+        auto& topic = f.State->Topics[path];
+        topic = TopicProto(1);
+        topic.add_consumers()->set_name("reader");
+
+        auto request = f.TopicRequest({{path, "20", TReplication::ETargetKind::Topic}});
+        request.ConsumerName = "/shared/reader/";
+        auto result = f.Run(request);
+        UNIT_ASSERT_C(result->Success, result->Error);
+        UNIT_ASSERT(FindTable(*result, path).Issue.empty());
+
+        // A legacy mirror needs the full description to adopt its existing consumer.
+        auto legacy = f.TopicRequest();
+        legacy.LegacyTopics.insert(path);
+        legacy.ConsumerName = request.ConsumerName;
+        (*topic.mutable_attributes())["_ydb_replication_consumer"] = "reader";
+        result = f.Run(legacy);
+        UNIT_ASSERT_C(result->Success, result->Error);
+        const auto& mirror = FindTable(*result, path);
+        UNIT_ASSERT(mirror.Issue.empty());
+        UNIT_ASSERT_VALUES_EQUAL(mirror.Targets.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(mirror.Streams, (TVector<TString>{"reader"}));
+        UNIT_ASSERT_VALUES_EQUAL(mirror.ReplicationConsumer, "reader");
+
+        // A topic recreated at the same path does not own the old target's consumer.
+        topic.clear_attributes();
+        f.State->Dirs["/Root/app"] = {Entry("topic", EType::Topic, 10, 21)};
+        result = f.Run(request);
+        UNIT_ASSERT_C(result->Success, result->Error);
+        const auto& replacement = FindTable(*result, path);
+        UNIT_ASSERT(replacement.Targets.empty());
+        UNIT_ASSERT_STRING_CONTAINS(replacement.Issue, "CONSUMER '/shared/reader/' already exists");
+
+        request.ConsumerName.clear();
+        result = f.Run(request);
+        UNIT_ASSERT_C(result->Success, result->Error);
+        UNIT_ASSERT_VALUES_EQUAL(FindTable(*result, path).Targets.size(), 1);
+    }
+
     Y_UNIT_TEST(TopicsNotReplicatedWithoutFollowTopics) {
         TFixture f;
         f.State->Dirs["/Root/app"] = {Entry("topic", EType::Topic, 10, 20), Entry("pq", EType::PqGroup, 10, 21)};

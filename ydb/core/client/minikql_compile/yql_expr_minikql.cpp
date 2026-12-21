@@ -910,6 +910,22 @@ static void FillKeyPosition(TVector<bool>& arr, const TExprNode::TPtr& listNode,
     }
 }
 
+static TVector<NScheme::TTypeInfo> GetKeyColumnTypes(const IDbSchemeResolver::TTableResult& table, size_t count) {
+    TVector<NScheme::TTypeInfo> types(count);
+    for (const auto& [name, column] : table.Columns) {
+        if (column.KeyPosition >= 0 && static_cast<size_t>(column.KeyPosition) < count) {
+            types[column.KeyPosition] = column.Type;
+        }
+    }
+    return types;
+}
+
+static void FillNullsForMissingColumnsIfNeeded(TVector<TRuntimeNode>& bound, bool needed, ui32 keyColumnCount, TProgramBuilder& builder) {
+    if (needed && bound.size() < keyColumnCount) {
+        bound.resize(keyColumnCount, builder.NewNull());
+    }
+}
+
 TIntrusivePtr<NCommon::IMkqlCallableCompiler> CreateMkqlCompiler(TContext::TPtr mkqlContext) {
     auto compiler = MakeIntrusive<NCommon::TMkqlCommonCallableCompiler>();
 
@@ -1006,7 +1022,6 @@ TIntrusivePtr<NCommon::IMkqlCallableCompiler> CreateMkqlCompiler(TContext::TPtr 
             }
 
             TTableRangeOptions options = mkqlContext->PgmBuilder->GetDefaultTableRangeOptions();
-            TVector<NScheme::TTypeInfo> keyTypes(Max(fromComponents, toComponents));
             TVector<TRuntimeNode> from(fromComponents);
             TVector<TRuntimeNode> to(toComponents);
             ui32 keyIndex = 0;
@@ -1033,9 +1048,11 @@ TIntrusivePtr<NCommon::IMkqlCallableCompiler> CreateMkqlCompiler(TContext::TPtr 
                     to[keyIndex] = toKeyValue;
                 }
 
-                keyTypes[keyIndex] = column->Type;
                 ++keyIndex;
             }
+
+            FillNullsForMissingColumnsIfNeeded(from, includeFrom, lookup->KeyColumnCount, ctx.ProgramBuilder);
+            auto keyTypes = GetKeyColumnTypes(*lookup, Max(from.size(), to.size()));
 
             const ui32 flags = (includeFrom ? TReadRangeOptions::TFlags::IncludeInitValue : TReadRangeOptions::TFlags::ExcludeInitValue) |
                 (includeTo ? TReadRangeOptions::TFlags::IncludeTermValue : TReadRangeOptions::TFlags::ExcludeTermValue);

@@ -605,7 +605,7 @@ namespace {
             }
         }
 
-        void CheckCancelledExportCleanup(bool dropDirectory) {
+        void CheckCancelledExportCleanup(bool dropDirectory, bool exhaustRetries = false) {
             using namespace NKikimr::NWrappers::NExternalStorage;
             Env();
             TBlockEvents<TEvPutObjectRequest> markers(Runtime(), [](auto& ev) {
@@ -618,14 +618,37 @@ namespace {
             const ui64 exportId = StartCompletionMarkerExport();
             Runtime().WaitFor("table marker upload", [&] { return !markers.empty(); });
             TestCancelExport(Runtime(), 102, "/MyRoot", exportId);
-            Runtime().WaitFor("cancelled export cleanup", [&] { return !drops.empty(); });
+            const auto rejectDrop = [&] {
+                Runtime().WaitFor("cancelled export cleanup", [&] { return !drops.empty(); });
+                const auto rejected = std::move(drops.front());
+                drops.pop_front();
+                auto reply = MakeHolder<TEvSchemeShard::TEvModifySchemeTransactionResult>();
+                reply->Record.SetTxId(rejected->Get()->Record.GetTxId());
+                reply->Record.SetStatus(NKikimrScheme::StatusResourceExhausted);
+                reply->Record.SetReason("in-flight limit exceeded");
+                Runtime().Send(new IEventHandle(rejected->Sender, rejected->Recipient, reply.Release()), 0, true);
+            };
+            rejectDrop();
+            if (exhaustRetries) {
+                for (ui32 retry = 0; retry < 3; ++retry) {
+                    rejectDrop();
+                }
+                Env().TestWaitNotification(Runtime(), exportId);
+                const auto entry = TestGetExport(Runtime(), exportId, "/MyRoot", Ydb::StatusIds::CANCELLED)
+                    .GetResponse().GetEntry();
+                UNIT_ASSERT_VALUES_EQUAL(entry.IssuesSize(), 2);
+                UNIT_ASSERT_VALUES_EQUAL(entry.GetIssues(0).message(), "Cancelled manually");
+                UNIT_ASSERT_STRING_CONTAINS(entry.GetIssues(1).message(), "in-flight limit exceeded");
 
-            const auto rejected = std::move(drops.front());
-            drops.pop_front();
-            auto reply = MakeHolder<TEvSchemeShard::TEvModifySchemeTransactionResult>();
-            reply->Record.SetTxId(rejected->Get()->Record.GetTxId());
-            reply->Record.SetStatus(NKikimrScheme::StatusResourceExhausted);
-            Runtime().Send(new IEventHandle(rejected->Sender, rejected->Recipient, reply.Release()), 0, true);
+                // A new cleanup attempt has its own retry budget.
+                TestForgetExport(Runtime(), 103, "/MyRoot", exportId);
+                rejectDrop();
+                drops.Stop();
+                Env().TestWaitNotification(Runtime(), exportId);
+                TestGetExport(Runtime(), exportId, "/MyRoot", Ydb::StatusIds::NOT_FOUND);
+                TestDescribeResult(DescribePath(Runtime(), "/MyRoot/export-" + ToString(exportId)), {NLs::PathNotExist});
+                return;
+            }
             Runtime().WaitFor("retry after reaching the in-flight limit", [&] { return !drops.empty(); });
 
             const auto status = TestGetExport(Runtime(), exportId, "/MyRoot");
@@ -2906,6 +2929,9 @@ Y_UNIT_TEST_SUITE_F(TExportToS3Tests, TExportFixture) {
 
     Y_UNIT_TEST(CancelledExportCleanupRebootDuringDropTable) { CheckCancelledExportCleanup(false); }
     Y_UNIT_TEST(CancelledExportCleanupRebootDuringDropDirectory) { CheckCancelledExportCleanup(true); }
+    Y_UNIT_TEST_TWIN(CancelledExportCleanupRetriesExhausted, DropDirectory) {
+        CheckCancelledExportCleanup(DropDirectory, true);
+    }
     Y_UNIT_TEST(CancelledExportCleanupDuringMetadataUpload) { ExportMetadataCleanup(true); }
     Y_UNIT_TEST(CancelledExportCleanupAfterMetadataUploadFailure) { ExportMetadataCleanup(false); }
 
@@ -3330,7 +3356,7 @@ Y_UNIT_TEST_SUITE_F(TExportToS3Tests, TExportFixture) {
             return;
         }
         TestGetExport(Runtime(), exportId, "/MyRoot", Ydb::StatusIds::CANCELLED);
-        CheckNoSuchS3Files({ "/backup/table/data_complete.json", "/backup/export_complete.json" });
+        CheckNoSuchS3Files({ "/backup/table/data_complete.json", "/backup/table/export_complete.json" });
 
         if (!CancelBeforeReply) {
             competingShards.Stop().Unblock();
@@ -5357,6 +5383,78 @@ partitioning_settings {
         TestForgetExport(Runtime(), ++txId, "/MyRoot", exportId);
         Env().TestWaitNotification(Runtime(), exportId);
         TestGetExport(Runtime(), exportId, "/MyRoot", Ydb::StatusIds::NOT_FOUND);
+    }
+
+    Y_UNIT_TEST(CancelExportWaitsForIndexBackups) {
+        using namespace NKikimr::NWrappers::NExternalStorage;
+        EnvOptions().EnableIndexMaterialization(true);
+        Env();
+        TestCreateIndexedTable(Runtime(), 100, "/MyRoot", R"(
+            TableDescription {
+                Name: "Table"
+                Columns { Name: "key" Type: "Uint32" }
+                Columns { Name: "a" Type: "Uint32" }
+                Columns { Name: "b" Type: "Uint32" }
+                KeyColumnNames: ["key"]
+            }
+            IndexDescription { Name: "by_a" KeyColumnNames: ["a"] }
+            IndexDescription { Name: "by_b" KeyColumnNames: ["b"] }
+        )");
+        Env().TestWaitNotification(Runtime(), 100);
+
+        THashSet<ui64> indexBackups;
+        ui32 dropAttempts = 0;
+        auto observer = Runtime().AddObserver<TEvSchemeShard::TEvModifySchemeTransaction>([&](auto& ev) {
+            const auto& record = ev->Get()->Record;
+            const auto& tx = record.GetTransaction(0);
+            if (tx.GetOperationType() == NKikimrSchemeOp::ESchemeOpBackup && tx.GetBackup().GetTableName() == NTableIndex::ImplTable) {
+                indexBackups.insert(record.GetTxId());
+            } else if (tx.GetOperationType() == NKikimrSchemeOp::ESchemeOpDropTable) {
+                ++dropAttempts;
+            }
+        });
+        THashSet<ui64> blockedBackups;
+        TBlockEvents<TEvDataShard::TEvSchemaChanged> indexResults(Runtime(), [&](auto& ev) {
+            const auto txId = ev->Get()->Record.GetTxId();
+            if (!indexBackups.contains(txId)) {
+                return false;
+            }
+            blockedBackups.insert(txId);
+            return true;
+        });
+        TBlockEvents<TEvPutObjectRequest> markers(Runtime(), [](auto& ev) {
+            return TString(ev->Get()->Request.GetKey()).EndsWith("data_complete.json");
+        });
+        TestExport(Runtime(), 101, "/MyRoot", Sprintf(R"(
+            ExportToS3Settings {
+                endpoint: "localhost:%d"
+                scheme: HTTP
+                include_index_data: true
+                items { source_path: "/MyRoot/Table" destination_prefix: "table" }
+            }
+        )", S3Port()));
+        Runtime().WaitFor("table marker and both index backups", [&] {
+            return !markers.empty() && blockedBackups.size() == 2;
+        });
+
+        TBlockEvents<TEvSchemeShard::TEvNotifyTxCompletion> subscriptions(Runtime(), [&](auto& ev) {
+            return indexBackups.contains(ev->Get()->Record.GetTxId());
+        });
+        TestCancelExport(Runtime(), 102, "/MyRoot", 101);
+        Runtime().WaitFor("cleanup subscribed to both index backups", [&] { return subscriptions.size() == 2; });
+        subscriptions.Stop().Unblock();
+        const auto first = indexResults.front()->Get()->Record.GetTxId();
+        indexResults.Unblock(1);
+        Env().TestWaitNotification(Runtime(), first);
+        const auto cancelling = TestGetExport(Runtime(), 101, "/MyRoot");
+        UNIT_ASSERT_VALUES_EQUAL(cancelling.GetResponse().GetEntry().GetProgress(), Ydb::Export::ExportProgress::PROGRESS_CANCELLATION);
+        UNIT_ASSERT_VALUES_EQUAL(dropAttempts, 0u);
+
+        indexResults.Stop().Unblock();
+        Env().TestWaitNotification(Runtime(), 101);
+        UNIT_ASSERT_VALUES_EQUAL(dropAttempts, 1u);
+        TestGetExport(Runtime(), 101, "/MyRoot", Ydb::StatusIds::CANCELLED);
+        TestDescribeResult(DescribePath(Runtime(), "/MyRoot/export-101"), {NLs::PathNotExist});
     }
 
     Y_UNIT_TEST_TWIN(CancelExportInReadOnlyMode, DelayBackupReply) {

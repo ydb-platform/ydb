@@ -636,6 +636,7 @@ void PrepareDropping(
 
     ss->TxIdToExport.erase(exportInfo.WaitTxId);
     exportInfo.DropIssue.clear();
+    exportInfo.DropDirRetries = 0;
     exportInfo.PendingDropItems.clear();
     exportInfo.WaitTxId = InvalidTxId;
     exportInfo.State = droppingState;
@@ -646,6 +647,7 @@ void PrepareDropping(
 
         ss->TxIdToExport.erase(item.WaitTxId);
         item.WaitTxId = InvalidTxId;
+        item.DropRetries = 0;
         item.State = TExportInfo::EState::Dropped;
         const TPath itemPath = TPath::Resolve(ExportItemPathName(ss, exportInfo, itemIdx), ss);
         if (IsPathTypeTable(item) && itemPath.IsResolved() && !itemPath.IsDeleted()) {

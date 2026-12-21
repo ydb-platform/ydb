@@ -165,15 +165,71 @@ Y_UNIT_TEST_SUITE(PropertyJoinSearch) {
         lhs.LogicalOrderings = fsm.CreateState(edge.LeftJoinKeysShuffleOrderingIdx);
         rhs.LogicalOrderings = fsm.CreateState(edge.RightJoinKeysShuffleOrderingIdx);
         const auto rule = TDistributionProperty(fsm).Bind(edge, EJoinAlgoType::GraceJoin);
-        TJoinActions actions;
-        rule.Enforce(actions, lhs, rhs);
-        UNIT_ASSERT(actions.ShuffleLeft && !actions.ShuffleRight);
+        auto choices = rule.Choices(lhs, rhs, {});
+        UNIT_ASSERT_VALUES_EQUAL(choices.size(), 2);
+        UNIT_ASSERT(choices[0].ShuffleLeft && !choices[0].ShuffleRight);
+        UNIT_ASSERT(choices[1].ShuffleRight && !choices[1].ShuffleLeft);
 
         lhs.LogicalOrderings.SetShuffleHashFuncArgsCount(2);
         rhs.LogicalOrderings.SetShuffleHashFuncArgsCount(2);
-        actions = {};
-        rule.Enforce(actions, lhs, rhs);
-        UNIT_ASSERT(actions.ShuffleLeft && actions.ShuffleRight);
+        choices = rule.Choices(lhs, rhs, {});
+        UNIT_ASSERT_VALUES_EQUAL(choices.size(), 1);
+        UNIT_ASSERT(choices[0].ShuffleLeft && choices[0].ShuffleRight);
+    }
+
+    Y_UNIT_TEST(ChooseExchangeByCostWhenBothInputsMatch) {
+        TGraph graph;
+        graph.AddNode(std::make_shared<TRelOptimizerNode>("a", TOptimizerStatistics(BaseTable, 10, 1, 1000)));
+        graph.AddNode(std::make_shared<TRelOptimizerNode>("b", TOptimizerStatistics(BaseTable, 50, 1, 100)));
+        graph.AddEdge({TSet(1), TSet(2), InnerJoin, false, false, false, {{"a", "x"}}, {{"b", "y"}}});
+        auto fsm = ShuffleOrderings(graph);
+        TOrderingStatesAssigner<TSet>(graph, nullptr).Assign(fsm);
+        const auto& edge = graph.GetEdge(0);
+        graph.GetNodes()[0].RelationOptimizerNode->Stats.LogicalOrderings = fsm.CreateState(edge.LeftJoinKeysShuffleOrderingIdx);
+        graph.GetNodes()[1].RelationOptimizerNode->Stats.LogicalOrderings = fsm.CreateState(edge.RightJoinKeysShuffleOrderingIdx);
+
+        // This provider charges by row. The wider input has fewer rows.
+        TProvider provider;
+        provider.MapSurcharge = 10;
+        auto root = TPropertyJoinSolver(graph, provider, Timeout, TDistributionProperty(fsm)).Solve();
+        UNIT_ASSERT_VALUES_EQUAL(root->Stats.Cost, 220);
+        UNIT_ASSERT_VALUES_EQUAL(root->ShuffleLeftSideByOrderingIdx, edge.LeftJoinKeysShuffleOrderingIdx);
+        UNIT_ASSERT(root->ShuffleRightSideByOrderingIdx == TJoinOptimizerNodeInternal::DontShuffle);
+    }
+
+    Y_UNIT_TEST(RejectedIntermediateDoesNotBlockOtherCuts) {
+        // A second rule can reject every implementation of AB. On the path
+        // A-B-C this leaves only the cut A | BC, in either orientation.
+        using TStats = TOptimizerStatistics;
+        struct TFilter {
+            struct TInput {
+                bool Covers(const TStats&, const TStats&) const { return true; }
+            } Left, Right;
+
+            bool Reject = false;
+            TFilter ForCut(TGraph&, TSet left, TSet right) const {
+                return {.Reject = (left | right) == TSet(3)};
+            }
+            const TFilter& Bind(const TGraph::TEdge&, EJoinAlgoType) const { return *this; }
+            bool Covers(const TStats&, const TStats&) const { return true; }
+            TStackVec<TJoinActions, 1> Choices(const TStats&, const TStats&, TJoinActions actions) const {
+                TStackVec<TJoinActions, 1> result;
+                if (!Reject) {
+                    result.push_back(actions);
+                }
+                return result;
+            }
+            void Deliver(TStats&, const TStats&, const TStats&, const TJoinActions&) const {}
+        };
+
+        TRNG rng(42);
+        auto graph = MakeGraph(GeneratePath(rng, 3, {.Theta = 2.0}));
+        auto fsm = ShuffleOrderings(graph);
+        TOrderingStatesAssigner<TSet>(graph, nullptr).Assign(fsm);
+        TProvider provider;
+        const auto best = TPropertyJoinSolver(graph, provider, Timeout, TDistributionProperty(fsm), TFilter{}).Solve();
+        const auto& leaf = best->LeftArg->Kind == RelNodeType ? best->LeftArg : best->RightArg;
+        UNIT_ASSERT_VALUES_EQUAL(Order(leaf), "0");
     }
 
     Y_UNIT_TEST(OuterJoinDoesNotEstablishEqualityOnNullExtendedRows) {

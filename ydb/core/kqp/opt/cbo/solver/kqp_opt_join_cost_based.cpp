@@ -516,8 +516,7 @@ private:
 
         const TDistributionProperty distribution(fsm, OptimizerSettings_.ShuffleEliminationBothSides);
         const auto rule = distribution.ForCut(graph, lhsNodes, rhsNodes).Bind(*edge, joinNode->JoinAlgo);
-        TJoinActions actions;
-        rule.Enforce(actions, left->Stats, right->Stats);
+        const auto actions = rule.Choices(left->Stats, right->Stats, {}).front();
         rule.Deliver(joinNode->Stats, left->Stats, right->Stats, actions);
         actions.Apply(*joinNode);
     }

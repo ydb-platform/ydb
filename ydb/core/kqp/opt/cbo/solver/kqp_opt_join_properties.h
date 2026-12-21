@@ -17,6 +17,21 @@ struct TJoinActions {
     std::optional<i64> ShuffleLeft;
     std::optional<i64> ShuffleRight;
 
+    // Each rule can reject this partial implementation, extend it once, or
+    // offer alternatives. Only complete implementations reach the provider.
+    template <class F>
+    void ForEach(const TOptimizerStatistics&, const TOptimizerStatistics&, F& visit) const {
+        visit(*this);
+    }
+
+    template <class F, class TRule, class... TRest>
+    void ForEach(const TOptimizerStatistics& left, const TOptimizerStatistics& right, F& visit,
+                 const TRule& rule, const TRest&... rest) const {
+        for (const auto& next : rule.Choices(left, right, *this)) {
+            next.ForEach(left, right, visit, rest...);
+        }
+    }
+
     void Apply(TJoinOptimizerNodeInternal& node) const {
         if (HasShuffleDecision) {
             node.ShuffleLeftSideByOrderingIdx = ShuffleLeft.value_or(TJoinOptimizerNodeInternal::DontShuffle);
@@ -25,12 +40,12 @@ struct TJoinActions {
     }
 };
 
-// A covers B when every consumer of B can use A. Keep a plan unless another
-// covers it at no greater cost. With no properties this keeps one minimum.
+// A covers B when every consumer of B can use A. Rank by cost, then by
+// discovery order. An earlier plan wins a tie wherever both can be used.
 class TJoinFrontier {
 public:
     template <class TMake>
-    void KeepCheapest(double cost, TMake make) {
+    Y_FORCE_INLINE void KeepCheapest(double cost, TMake make) {
         if (Plans_.empty()) {
             Plans_.push_back(make());
         } else if (cost < Plans_.front()->Stats.Cost) {
@@ -46,10 +61,9 @@ public:
             }
         }
         auto dominated = [&](const TJoinPlan& plan) {
-            return candidate.Cost <= plan->Stats.Cost && covers(candidate, plan->Stats);
+            return candidate.Cost < plan->Stats.Cost && covers(candidate, plan->Stats);
         };
-        // A replacement takes its own position in enumeration order. Reusing
-        // the slot of a discarded plan can change which equal-cost plan wins.
+        // Preserve the discovery order among survivors.
         Plans_.erase(std::remove_if(Plans_.begin(), Plans_.end(), dominated), Plans_.end());
         Plans_.push_back(make());
     }
@@ -70,7 +84,7 @@ public:
     // Before pairing inputs, discard differences this operator cannot see.
     // For example, a map join ignores the build side's partitioning.
     template <class F, class... TRules>
-    static void ForEachPair(const TJoinFrontier& left, const TJoinFrontier& right, F visit, const TRules&... rules) {
+    static Y_FORCE_INLINE void ForEachPair(const TJoinFrontier& left, const TJoinFrontier& right, F visit, const TRules&... rules) {
         if (sizeof...(rules) == 0 || (left.Plans_.size() == 1 && right.Plans_.size() == 1)) {
             visit(left.OnlyPlan(), right.OnlyPlan(), rules...);
             return;

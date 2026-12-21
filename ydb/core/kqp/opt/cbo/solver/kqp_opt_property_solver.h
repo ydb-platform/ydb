@@ -70,6 +70,7 @@ public:
         }
 
         TDPHypEnumerator(Graph_, *this).Enumerate();
+        Y_ENSURE(Contains(Root_), "No complete join plan");
         return std::static_pointer_cast<TJoinOptimizerNodeInternal>(Memo_.at(Root_).OnlyPlan());
     }
 
@@ -82,7 +83,8 @@ private:
     }
 
     bool Contains(const TNodeSet& set) const {
-        return Memo_.contains(set);
+        const auto* plans = Memo_.FindPtr(set);
+        return plans && !plans->Empty();
     }
 
     void CheckTimeout() {
@@ -109,7 +111,6 @@ private:
             }
         };
         ForEachAlgorithm(edge.JoinKind, cut.Hints.Algorithm, consider);
-        Y_ENSURE(!cut.Output.Empty(), "No applicable join algorithm");
     }
 
     // Preserve the existing algorithm sets, hint orientation and cross-join convention.
@@ -140,31 +141,38 @@ private:
             if (!forced && !Provider_.IsJoinApplicable(lhs, rhs, edge.LeftJoinKeys, edge.RightJoinKeys, algo, edge.JoinKind)) {
                 return;
             }
-            if constexpr (sizeof...(rules) != 0) {
-                CheckTimeout();
-            }
-            TJoinActions actions;
-            (rules.Enforce(actions, lhs->Stats, rhs->Stats), ...);
-            auto stats = Provider_.ComputeJoinStatsV2(lhs->Stats, rhs->Stats, edge.LeftJoinKeys, edge.RightJoinKeys,
-                algo, edge.JoinKind, cut.Hints.Rows, actions.ShuffleLeft.has_value(), actions.ShuffleRight.has_value(), cut.Hints.Bytes);
-            (rules.Deliver(stats, lhs->Stats, rhs->Stats, actions), ...);
-
-            auto make = [&] {
-                auto node = MakeJoinInternal(std::move(stats), lhs, rhs, edge.LeftJoinKeys, edge.RightJoinKeys,
-                    edge.JoinKind, algo, edge.LeftAny, edge.RightAny, std::nullopt);
-                actions.Apply(*node);
-                return node;
+            auto cost = [&](const TJoinActions& actions) {
+                Cost(cut, lhs, rhs, edge, algo, actions, rules...);
             };
-            // No parent can use a different property at the root.
-            if (cut.Root || sizeof...(TProperties) == 0) {
-                cut.Output.KeepCheapest(stats.Cost, make);
-            } else {
-                cut.Output.Insert(stats, [&](const auto& a, const auto& b) {
-                    return (std::get<TProperties>(Properties_).Covers(a, b) && ...);
-                }, make);
-            }
+            TJoinActions{}.ForEach(lhs->Stats, rhs->Stats, cost, rules...);
         };
         TJoinFrontier::ForEachPair(left, right, visit, std::get<TProperties>(cut.Properties).Bind(edge, algo)...);
+    }
+
+    template <class... TRules>
+    Y_FORCE_INLINE void Cost(const TCut& cut, const TJoinPlan& lhs, const TJoinPlan& rhs, const TEdge& edge,
+              EJoinAlgoType algo, const TJoinActions& actions, const TRules&... rules) {
+        if constexpr (sizeof...(rules) != 0) {
+            CheckTimeout();
+        }
+        auto stats = Provider_.ComputeJoinStatsV2(lhs->Stats, rhs->Stats, edge.LeftJoinKeys, edge.RightJoinKeys,
+            algo, edge.JoinKind, cut.Hints.Rows, actions.ShuffleLeft.has_value(), actions.ShuffleRight.has_value(), cut.Hints.Bytes);
+        (rules.Deliver(stats, lhs->Stats, rhs->Stats, actions), ...);
+
+        auto make = [&] {
+            auto node = MakeJoinInternal(std::move(stats), lhs, rhs, edge.LeftJoinKeys, edge.RightJoinKeys,
+                edge.JoinKind, algo, edge.LeftAny, edge.RightAny, std::nullopt);
+            actions.Apply(*node);
+            return node;
+        };
+        // No parent can use a different property at the root.
+        if (cut.Root || sizeof...(TProperties) == 0) {
+            cut.Output.KeepCheapest(stats.Cost, make);
+        } else {
+            cut.Output.Insert(stats, [&](const auto& a, const auto& b) {
+                return (std::get<TProperties>(Properties_).Covers(a, b) && ...);
+            }, make);
+        }
     }
 
     TGraph& Graph_;

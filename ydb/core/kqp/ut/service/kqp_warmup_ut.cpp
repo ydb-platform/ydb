@@ -947,6 +947,7 @@ namespace {
             params.FillImplicitParams = false;
             auto settings = MakeWarmupTestSettings(params);
             settings.AppConfig.MutableTableServiceConfig()->SetCompileMaxActiveRequests(1);
+            settings.AppConfig.MutableTableServiceConfig()->SetCompileMaxActiveTasks(3);
             TKikimrRunner kikimr(settings);
             auto& runtime = *kikimr.GetTestServer().GetRuntime();
             GrantPermissions(kikimr, "/Root/KeyValue", {"warmup-user"}, true);
@@ -1002,6 +1003,69 @@ namespace {
             UNIT_ASSERT(complete);
             UNIT_ASSERT_C(complete->Get()->Success, complete->Get()->Message);
             UNIT_ASSERT_VALUES_EQUAL(complete->Get()->EntriesLoaded, QueryCount);
+        }
+
+        Y_UNIT_TEST(CompileQueueSharesQueriesAcrossIndependentSlots) {
+            TKikimrSettings settings;
+            settings.SetUseRealThreads(false).SetWithSampleTables(false);
+            auto* config = settings.AppConfig.MutableTableServiceConfig();
+            config->SetCompileMaxActiveRequests(1);
+            config->SetCompileMaxActiveTasks(3);
+            config->MutableCompileCacheWarmupConfig()->SetMaxConcurrentCompilations(1);
+            TKikimrRunner kikimr(settings);
+            UNIT_ASSERT(kikimr.RunCall([&] { return kikimr.GetQueryClient().GetSession().GetValueSync().IsSuccess(); }));
+
+            auto& runtime = *kikimr.GetTestServer().GetRuntime();
+            TKqpCounters counters(runtime.GetAppData().Counters);
+            const auto service = MakeKqpCompileServiceID(runtime.GetNodeId());
+            const auto serviceActor = runtime.GetLocalServiceId(service);
+            TIntrusiveConstPtr<NACLib::TUserToken> token = new NACLib::TUserToken("root@builtin", {});
+            auto guc = std::make_shared<TGUCSettings>();
+            auto context = MakeIntrusive<TUserRequestContext>("compile-slots", "/Root", "compile-slots");
+            auto prepare = [&](const TString& text, bool warmup) {
+                TMaybe<TKqpQueryId> query = TKqpQueryId(TString(DefaultKikimrPublicClusterName), "/Root", "", "root@builtin",
+                    text, TKqpQuerySettings(NKikimrKqp::QUERY_TYPE_SQL_DML), nullptr, *guc);
+                auto request = MakeHolder<TEvKqp::TEvCompileRequest>(token, "", Nothing(), std::move(query), true, true,
+                    TInstant::Max(), nullptr, guc, Nothing(), std::make_shared<std::atomic<bool>>(true), context);
+                request->IsWarmupCompilation = warmup;
+                const auto edge = runtime.AllocateEdgeActor();
+                runtime.Send(new IEventHandle(service, edge, request.Release()));
+                return edge;
+            };
+            auto receive = [&](const TActorId& edge) {
+                auto reply = runtime.GrabEdgeEvent<TEvKqp::TEvCompileResponse>(edge, TDuration::Seconds(30));
+                UNIT_ASSERT(reply && reply->Get()->CompileResult);
+                UNIT_ASSERT_VALUES_EQUAL(reply->Get()->CompileResult->Status, Ydb::StatusIds::SUCCESS);
+                return reply->Get()->CompileResult->Uid;
+            };
+            NActors::TBlockEvents<TEvKqp::TEvCompileResponse> held(runtime, [&](const auto& ev) {
+                const auto& result = ev->Get()->CompileResult;
+                return ev->GetRecipientRewrite() == serviceActor && result && result->Query
+                    && result->Query->Text().Contains("slot_probe");
+            });
+
+            const TString shared = "SELECT 1 AS slot_probe";
+            const auto client = prepare(shared, false);
+            runtime.WaitFor("client slot occupied", [&] { return held.size() == 1; }, TDuration::Seconds(30));
+            const auto nextClient = prepare("SELECT 2 AS slot_probe", false);
+            const auto duplicate = prepare(shared, true);
+            runtime.WaitFor("client and duplicate queued", [&] { return counters.CompileQueueSize->Val() == 2; }, TDuration::Seconds(30));
+
+            // A distinct warmup query can pass both waiters. The next one must wait for its own slot.
+            const auto warmup = prepare("SELECT 3 AS slot_probe", true);
+            runtime.WaitFor("warmup slot occupied", [&] { return held.size() == 2; }, TDuration::Seconds(30));
+            const auto nextWarmup = prepare("SELECT 4 AS slot_probe", true);
+            runtime.WaitFor("both slots occupied", [&] { return counters.CompileQueueSize->Val() == 3; }, TDuration::Seconds(30));
+
+            held.Unblock(1);
+            const auto uid = receive(client);
+            UNIT_ASSERT_VALUES_EQUAL(receive(duplicate), uid);
+            runtime.WaitFor("next client started", [&] { return held.size() == 2; }, TDuration::Seconds(30));
+            UNIT_ASSERT_VALUES_EQUAL(held.back()->Get()->CompileResult->Query->Text(), "SELECT 2 AS slot_probe");
+            held.Stop().Unblock();
+            receive(nextClient);
+            receive(warmup);
+            receive(nextWarmup);
         }
 
         // MaxConcurrentCompilations = 0 takes one compilation per user pool thread.

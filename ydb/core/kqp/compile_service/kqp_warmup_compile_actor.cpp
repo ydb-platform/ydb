@@ -1,4 +1,5 @@
 #include "kqp_warmup_compile_actor.h"
+#include "kqp_compile_service.h"
 
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/kqp/common/compilation/events.h>
@@ -17,7 +18,6 @@
 #include <ydb/library/actors/core/scheduler_cookie.h>
 
 #include <util/random/shuffle.h>
-#include <util/system/info.h>
 
 #include <optional>
 
@@ -354,7 +354,7 @@ public:
         Counters = MakeIntrusive<TKqpCounters>(AppData()->Counters, &TlsActivationContext->AsActorContext());
         const auto softDeadline = Config.SoftDeadline;
         const auto hardDeadline = std::max(Config.HardDeadline, softDeadline);
-        MaxConcurrentCompilations = ResolveWarmupMaxConcurrentCompilations(Config.MaxConcurrentCompilations);
+        MaxConcurrentCompilations = ResolveCompileConcurrency(Config.MaxConcurrentCompilations);
         HardDeadlineTimestamp = TActivationContext::Now() + hardDeadline;
 
         YDB_LOG_INFO("Warmup actor started, self-orchestrating topology discovery",
@@ -893,17 +893,6 @@ NActors::IActor* CreateKqpWarmupActor(
     TVector<NActors::TActorId> notifyActorIds)
 {
     return new TKqpCompileCacheWarmupActor(config, database, cluster, std::move(notifyActorIds));
-}
-
-ui32 ResolveWarmupMaxConcurrentCompilations(ui32 configured) {
-    if (configured > 0) {
-        return configured;
-    }
-    std::optional<ui32> userPoolThreads;
-    if (HasAppData() && TlsActivationContext && TlsActivationContext->ActorSystem()) {
-        userPoolThreads = TlsActivationContext->ActorSystem()->GetPoolThreadsCount(AppData()->UserPoolId);
-    }
-    return std::max<ui32>(1u, userPoolThreads.value_or(NSystemInfo::NumberOfCpus()));
 }
 
 } // namespace NKikimr::NKqp

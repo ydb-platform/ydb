@@ -22,6 +22,9 @@ namespace NKqp {
 
 class TKqpDbCounters;
 
+// On an actor thread, resolve zero to the default size of the user pool (at least one).
+ui32 ResolveCompileConcurrency(ui32 configured);
+
 enum class ECompileActorAction {
     COMPILE,
     SPLIT,

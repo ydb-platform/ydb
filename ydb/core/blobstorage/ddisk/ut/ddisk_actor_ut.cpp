@@ -12410,8 +12410,27 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         return disk;
     }
 
+    // Updates the checksum of a data header after the test changed it.
+    void SealDataHeader(void* sector) {
+        auto* header = static_cast<NDDisk::TPersistentBufferHeader*>(sector);
+        header->Checksum = 0;
+        header->Checksum = NDDisk::CalculateRawChecksum(header, header->HeaderDataSize) ^ header->PersistentBufferUniqueId;
+    }
+
 #if defined(__linux__)
     Y_UNIT_TEST(PersistentBufferActualRestoreFailureStopsAdmissions) {
+        // Every chunk starts with the header of a record without data.
+        TString chunkData(TTestContext::ChunkSize, '\0');
+        auto* header = reinterpret_cast<NDDisk::TPersistentBufferHeader*>(chunkData.Detach());
+        memcpy(header->Signature, NDDisk::TPersistentBufferHeader::PersistentBufferHeaderSignature, sizeof(header->Signature));
+        header->RecordLsn = 1;
+        header->PersistentBufferUniqueId = 123;
+        header->NodeId = NodeId;
+        header->PDiskId = 108;
+        header->SlotId = 1;
+        header->BatchSize = 1;
+        header->HeaderDataSize = sizeof(NDDisk::TPersistentBufferHeader) + sizeof(NDDisk::TPersistentBufferLsnRecordHeader);
+        SealDataHeader(header);
         for (const bool useRouter : {false, true}) {
             for (const bool afterSuccess : {false, true}) {
                 TTestContext ctx;
@@ -12436,14 +12455,15 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
                 auto complete = [&](TRead& read, bool success) {
                     if (router) {
                         if (success) {
-                            memset(const_cast<void*>(read.Op->GetIovBase()), 0, read.Op->GetOperationBytes());
+                            UNIT_ASSERT_VALUES_EQUAL(read.Op->GetOperationBytes(), chunkData.size());
+                            memcpy(const_cast<void*>(read.Op->GetIovBase()), chunkData.data(), chunkData.size());
                             router->CompleteSuccessfully(read.Op);
                         } else {
                             router->Complete(read.Op, -EINVAL);
                         }
                     } else {
                         ctx.SendPDiskResponse(disk, *read.Raw, success
-                            ? NActors::NewEvent<NPDisk::TEvChunkReadRawResult>(TRope(TString(TTestContext::ChunkSize, '\0')))
+                            ? NActors::NewEvent<NPDisk::TEvChunkReadRawResult>(TRope(chunkData))
                             : NActors::NewEvent<NPDisk::TEvChunkReadRawResult>(NKikimrProto::ERROR, "restore EIO"));
                     }
                 };
@@ -12471,6 +12491,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
                     auto& pb = *static_cast<NDDisk::TDDiskActor*>(actor);
                     scheduled = pb.PersistentBufferRestoringChunks.size();
                     UNIT_ASSERT_VALUES_EQUAL(scheduled, afterSuccess ? 3 : 2);
+                    UNIT_ASSERT_VALUES_EQUAL(pb.PersistentBufferRestoreRecords.size(), afterSuccess ? 1 : 0);
                 });
                 bool errorResultObserved = false;
                 ctx.Runtime.FilterEnqueue = [&](ui32, std::unique_ptr<IEventHandle>& ev, ISchedulerCookie*, TInstant) {
@@ -12509,26 +12530,23 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
                 AssertStatus(SendToDDiskAndWait<NDDisk::TEvConnectResult>(ctx, disk.PBServiceId,
                     new NDDisk::TEvConnect()), TReplyStatus::ERROR);
                 bool broken = false, ready = true;
-                size_t pending = 0, restoring = 0, restored = 0;
+                size_t pending = 0, restoring = 0, records = 0, chunks = 0;
                 UNIT_ASSERT(ctx.Runtime.WrapInActorContext(pbId, [&](IActor* actor) {
                     auto& pb = *static_cast<NDDisk::TDDiskActor*>(actor);
                     broken = NDDisk::TDDiskActorTestPeer::IsBroken(pb);
                     ready = pb.PersistentBufferReady;
                     pending = pb.PendingPersistentBufferEvents.size();
                     restoring = pb.PersistentBufferRestoringChunks.size();
-                    for (const auto& [chunkIdx, chunk] : pb.PersistentBufferRestoreChunks) {
-                        Y_UNUSED(chunkIdx);
-                        const auto& checksums = chunk.DataSectorChecksums;
-                        restored += std::any_of(checksums.begin(), checksums.end(), [](ui64 checksum) {
-                            return checksum != 0;
-                        });
-                    }
+                    records = pb.PersistentBufferRestoreRecords.size();
+                    chunks = pb.PersistentBufferRestoreChunks.size();
                 }));
                 UNIT_ASSERT(broken);
                 UNIT_ASSERT(!ready);
                 UNIT_ASSERT_VALUES_EQUAL(pending, 0);
                 UNIT_ASSERT_VALUES_EQUAL(restoring, scheduled);
-                UNIT_ASSERT_VALUES_EQUAL(restored, afterSuccess ? 1 : 0);
+                // The actor can stay broken for long, so it must not keep the state of the failed restore.
+                UNIT_ASSERT_VALUES_EQUAL(records, 0);
+                UNIT_ASSERT_VALUES_EQUAL(chunks, 0);
                 if (router) {
                     UNIT_ASSERT_VALUES_EQUAL(router->Outstanding.load(), 0);
                 }
@@ -12840,13 +12858,6 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         UNIT_ASSERT_VALUES_EQUAL(GetPersistentBufferCounters(ctx, disk2)->GetCounter("AllocatedChunks", false)->Val(),
             persistentBufferChunks.size());
         readRestored(disk2, creds2, 1, firstPayload);
-    }
-
-    // Updates the checksum of a data header after the test changed it.
-    void SealDataHeader(void* sector) {
-        auto* header = static_cast<NDDisk::TPersistentBufferHeader*>(sector);
-        header->Checksum = 0;
-        header->Checksum = NDDisk::CalculateRawChecksum(header, header->HeaderDataSize) ^ header->PersistentBufferUniqueId;
     }
 
     using TWriteRaw = std::unique_ptr<TEventHandle<NPDisk::TEvChunkWriteRaw>>;
@@ -13316,13 +13327,21 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         CheckRestoreAfterSectorReuse(ESectorReuseScenario::BarrierErase);
     }
 
-    // A stale header can point to a chunk that the persistent buffer does not own any more.
+    // A header can point to a chunk that the persistent buffer does not own any more. Its record is not
+    // restored, but still rules out an older intact attempt with the same key.
     Y_UNIT_TEST(PersistentBufferRestoreDropsRecordInForeignChunk) {
         TTestContext ctx;
         TPersistentBufferImage pb(ctx, 94, 94);
         const TString payload = MakeData('A', BlockSize);
         pb.Write(1, payload);
+        // The attempt runs next to a write that fails too, so the retry takes the sectors of that write.
+        const auto blocker = pb.SendWrite(3, MakeData('B', BlockSize));
+        const auto attempt = pb.SendWrite(2, MakeData('S', BlockSize));
+        pb.Persist(*attempt->Get(), attempt->Get()->Data.size());
+        pb.CompleteWrite(*attempt, true);
+        pb.CompleteWrite(*blocker, true);
         const auto stale = pb.Write(2, MakeData('S', BlockSize));
+        UNIT_ASSERT_VALUES_UNEQUAL(stale->Get()->ChunkIdx, attempt->Get()->ChunkIdx);
 
         char* header = pb.Chunk(stale->Get()->ChunkIdx).Detach() + stale->Get()->Offset;
         char* location = header + sizeof(NDDisk::TPersistentBufferHeader) + sizeof(NDDisk::TPersistentBufferLsnRecordHeader);

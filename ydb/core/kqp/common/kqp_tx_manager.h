@@ -50,7 +50,7 @@ public:
 
     virtual TTableInfo GetShardTableInfo(ui64 shardId) const = 0;
 
-    virtual bool ShouldReattach(ui64 shardId, TInstant now) = 0;
+    virtual bool ShouldReattach(ui64 shardId, TInstant now, bool notDelivered) = 0;
     virtual void Reattached(ui64 shardId) = 0;
     virtual void SetRestarting(ui64 shardId) = 0;
 

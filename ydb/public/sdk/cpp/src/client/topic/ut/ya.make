@@ -45,6 +45,7 @@ SRCS(
     reader_metrics_ut.cpp
     reset_offset_ut.cpp
     topic_deferred_publish_ut.cpp
+    topic_metrics_integration_ut.cpp
     topic_path_ut.cpp
     topic_to_table_ut.cpp
     topic_tx_skip_conflict_ut.cpp

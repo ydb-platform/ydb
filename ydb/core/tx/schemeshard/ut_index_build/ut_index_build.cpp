@@ -2,6 +2,7 @@
 
 #include <ydb/core/base/table_index.h>
 #include <ydb/core/metering/metering.h>
+#include <ydb/core/protos/counters_schemeshard.pb.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/testlib/actors/wait_events.h>
@@ -12,6 +13,7 @@
 #include <ydb/core/tx/schemeshard/schemeshard_billing_helpers.h>
 #include <ydb/core/tx/tx_allocator_client/actor_client.h>
 #include <ydb/core/tx/schemeshard/ut_helpers/helpers.h>
+#include <ydb/core/tx/tx_processing.h>
 #include <ydb/library/aclib/aclib.h>
 
 using namespace NKikimr;
@@ -1506,6 +1508,78 @@ Y_UNIT_TEST_SUITE(IndexBuildTest) {
 
     Y_UNIT_TEST(RetryGlobalSyncRebuildAfterBackfillError) {
         TestRetryGlobalSyncRebuildFillingCleanup(/* rejectBackfill */ true);
+    }
+
+    Y_UNIT_TEST(RetryGlobalSyncRebuildCleanupAtDropTableLimit) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        const auto schemeShard = TTestTxConfig::SchemeShard;
+
+        auto* limit = runtime.GetAppData().SchemeShardConfig.AddInFlightCounterConfig();
+        limit->SetType(COUNTER_IN_FLIGHT_OPS_TxDropTable);
+        limit->SetInFlightLimit(1);
+        RebootTablet(runtime, schemeShard, runtime.AllocateEdgeActor());
+
+        ui64 txId = 100;
+        CreateGlobalSyncRebuildTestTable(runtime, env, txId);
+        const auto sourceId = DescribeGlobalSyncImplTable(runtime).GetPathId();
+        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "OtherTable"
+            Columns { Name: "key" Type: "Uint64" }
+            KeyColumnNames: ["key"]
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        const auto buildId = ++txId;
+        TBlockEvents<TEvDataShard::TEvBuildIndexCreateRequest> scan(runtime);
+        StartGlobalSyncRebuild(runtime, buildId);
+        runtime.WaitFor("rebuild scan request", [&] { return !scan.empty(); });
+
+        const auto dropTxId = ++txId;
+        TBlockEvents<TEvTxProcessing::TEvPlanStep> dropPlan(runtime, [dropTxId](const auto& ev) {
+            for (const auto& tx : ev->Get()->Record.GetTransactions()) {
+                if (tx.GetTxId() == dropTxId) {
+                    return true;
+                }
+            }
+            return false;
+        });
+        TestDropTable(runtime, dropTxId, "/MyRoot", "OtherTable");
+        runtime.WaitFor("other table drop at planning", [&] { return !dropPlan.empty(); });
+
+        TString replacementName;
+        size_t cleanupAttempts = 0;
+        auto observeCleanup = runtime.AddObserver<TEvSchemeShard::TEvModifySchemeTransaction>([&](auto& ev) {
+            const auto& record = ev->Get()->Record;
+            if (ev->Cookie == buildId && record.TransactionSize() == 1 && record.GetTransaction(0).HasCancelIndexBuild()) {
+                replacementName = record.GetTransaction(0).GetCancelIndexBuild().GetIndexName();
+                ++cleanupAttempts;
+            }
+        });
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransactionResult> cleanupResult(runtime, [buildId](const auto& ev) {
+            return ev->Cookie == buildId;
+        });
+        TestCancelBuildIndex(runtime, ++txId, schemeShard, "/MyRoot", buildId);
+        scan.Stop().Unblock();
+        runtime.WaitFor("cleanup proposal result", [&] { return !cleanupResult.empty(); });
+
+        const auto& result = cleanupResult.front()->Get()->Record;
+        UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), NKikimrScheme::StatusResourceExhausted, result.DebugString());
+        UNIT_ASSERT_STRING_CONTAINS(result.GetReason(), "TxDropTable");
+
+        dropPlan.Stop().Unblock();
+        env.TestWaitNotification(runtime, dropTxId);
+        cleanupResult.Stop().Unblock();
+        env.TestWaitNotification(runtime, buildId);
+
+        const auto cancelled = TestGetBuildIndex(runtime, schemeShard, "/MyRoot", buildId);
+        UNIT_ASSERT_VALUES_EQUAL_C(cancelled.GetIndexBuild().GetState(), Ydb::Table::IndexBuildState::STATE_CANCELLED, cancelled.DebugString());
+        UNIT_ASSERT_VALUES_EQUAL(cleanupAttempts, 2);
+        TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/Table/" + replacementName), {NLs::PathNotExist});
+        UNIT_ASSERT_VALUES_EQUAL(DescribeGlobalSyncImplTable(runtime).GetPathId(), sourceId);
+
+        const auto rebuilt = RebuildGlobalSyncIndex(runtime, env, ++txId);
+        UNIT_ASSERT_VALUES_EQUAL_C(rebuilt.GetIndexBuild().GetState(), Ydb::Table::IndexBuildState::STATE_DONE, rebuilt.DebugString());
     }
 
     void DropIndex(NKikimrSchemeOp::EIndexType indexType) {

@@ -3,9 +3,9 @@
 #include "schemeshard_info_types.h"
 #include "schemeshard_table_scheme_snapshot.h"
 
-#include <ydb/core/base/table_index.h>
-
+#include <ydb/core/backup/common/index_metadata_scheme.h>
 #include <ydb/core/base/path.h>
+#include <ydb/core/base/table_index.h>
 #include <ydb/core/protos/flat_scheme_op.pb.h>
 #include <ydb/core/protos/flat_tx_scheme.pb.h>
 
@@ -152,6 +152,7 @@ bool CreateConsistentCopyTables(
     Y_ABORT_UNLESS(tx.GetOperationType() == NKikimrSchemeOp::EOperationType::ESchemeOpCreateConsistentCopyTables);
 
     const auto& op = tx.GetCreateConsistentCopyTables();
+    const bool isExport = tx.GetInternal() && context.SS->TxIdToExport.contains(nextId.GetTxId());
 
     if (0 == op.CopyTableDescriptionsSize()) {
         TString msg = TStringBuilder() << "no task to do, empty list CopyTableDescriptions";
@@ -404,7 +405,9 @@ bool CreateConsistentCopyTables(
 
                 indexDescr.SetOmitFollowers(descr.GetOmitFollowers());
                 indexDescr.SetIsBackup(descr.GetIsBackup());
-                indexDescr.SetCaptureTableSchemeSnapshot(descr.GetCaptureTableSchemeSnapshot());
+                // Rebuilt indexes keep their definition in the parent snapshot and have no backup task.
+                indexDescr.SetCaptureTableSchemeSnapshot(descr.GetCaptureTableSchemeSnapshot()
+                    && (!isExport || !NBackup::RequiresIndexRebuild(indexInfo->Type)));
                 indexDescr.SetAllowUnderSameOperation(descr.GetAllowUnderSameOperation());
 
                 if (descr.HasTargetPathTargetState()) {

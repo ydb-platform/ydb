@@ -1496,21 +1496,26 @@ Y_UNIT_TEST_SUITE(TSchemeShardExportTableSchemeSnapshotTests) {
 
     Y_UNIT_TEST(RegularCopyCanCaptureTableSchemeSnapshot) {
         TExportEnv test(false);
-        test.CreateTable();
+        TestCreateIndexedTable(test.Runtime, ++test.TxId, "/MyRoot", Sprintf(R"(
+            TableDescription { %s }
+            IndexDescription { Name: "async_idx" Type: EIndexTypeGlobalAsync KeyColumnNames: ["value"] }
+        )", TExportEnv::RowTableDescription().c_str()));
+        test.Env.TestWaitNotification(test.Runtime, test.TxId);
 
         TestConsistentCopyTables(test.Runtime, ++test.TxId, "/MyRoot", R"(
             CopyTableDescriptions {
                 SrcPath: "/MyRoot/Table"
                 DstPath: "/MyRoot/Copy"
                 CaptureTableSchemeSnapshot: true
-                OmitIndexes: true
+                OmitIndexes: false
             }
         )");
         test.Env.TestWaitNotification(test.Runtime, test.TxId);
-        UNIT_ASSERT_VALUES_EQUAL(test.SnapshotCount(), 1);
+        // An explicit copy outside export still captures the asynchronous index table.
+        UNIT_ASSERT_VALUES_EQUAL(test.SnapshotCount(), 2);
 
         test.Reboot();
-        UNIT_ASSERT_VALUES_EQUAL(test.SnapshotCount(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(test.SnapshotCount(), 2);
 
         TestDropTable(test.Runtime, ++test.TxId, "/MyRoot", "Copy");
         test.Env.TestWaitNotification(test.Runtime, test.TxId);
@@ -2895,6 +2900,50 @@ Y_UNIT_TEST_SUITE(TSchemeShardExportTableSchemeSnapshotTests) {
         UNIT_ASSERT_VALUES_EQUAL(test.ReadScheme().indexes_size(), 1);
         UNIT_ASSERT(test.HasFile("index/indexImplTable/scheme.pb"));
         UNIT_ASSERT(test.HasFile("index/indexImplTable/data_00.csv"));
+        test.Forget(exportId);
+    }
+
+    Y_UNIT_TEST_TWIN(OnlyExportedIndexTablesGetSchemeSnapshots, IsFs) {
+        TExportEnv test(IsFs, &CreateFlatTxSchemeShard, TTestEnvOptions().EnableIndexMaterialization(true));
+        test.Runtime.GetAppData().FeatureFlags.SetEnableHnswIndex(true);
+        test.Reboot();
+        TestCreateIndexedTable(test.Runtime, ++test.TxId, "/MyRoot", R"(
+            TableDescription {
+                Name: "Table"
+                Columns { Name: "key" Type: "Uint64" }
+                Columns { Name: "embedding" Type: "String" }
+                KeyColumnNames: ["key"]
+            }
+            IndexDescription { Name: "sync_idx" Type: EIndexTypeGlobal KeyColumnNames: ["embedding"] }
+            IndexDescription { Name: "async_idx" Type: EIndexTypeGlobalAsync KeyColumnNames: ["embedding"] }
+            IndexDescription {
+                Name: "hnsw_idx" Type: EIndexTypeGlobalHnsw KeyColumnNames: ["key", "embedding"]
+                HnswIndexDescription { Settings {
+                    settings { metric: DISTANCE_COSINE vector_type: VECTOR_TYPE_UINT8 vector_dimension: 2 m: 24 }
+                    clusters: 1 levels: 1
+                } }
+            }
+        )");
+        test.Env.TestWaitNotification(test.Runtime, test.TxId);
+
+        TDelayedCopy copy(test);
+        const auto exportId = test.Export("include_index_data: true");
+        copy.WaitForCopy();
+
+        // All three indexes are copied, but only the synchronous index has its own backup.
+        const auto root = test.TableCopyPath(exportId);
+        const auto sync = DescribePrivatePath(test.Runtime, root + "/sync_idx/indexImplTable");
+        UNIT_ASSERT_VALUES_EQUAL(sync.GetStatus(), NKikimrScheme::StatusSuccess);
+        UNIT_ASSERT_VALUES_EQUAL(DescribePrivatePath(test.Runtime, root + "/async_idx/indexImplTable").GetStatus(), NKikimrScheme::StatusSuccess);
+        UNIT_ASSERT_VALUES_EQUAL(DescribePrivatePath(test.Runtime, root + "/hnsw_idx/indexImplPostingTable").GetStatus(), NKikimrScheme::StatusSuccess);
+        UNIT_ASSERT_VALUES_EQUAL(test.SnapshotCount(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(ReadTableSchemeSnapshot(test, test.TableCopyPathId(exportId)).GetTable().TableIndexesSize(), 3);
+        UNIT_ASSERT(ReadTableSchemeSnapshot(test, sync.GetPathId()).HasTable());
+
+        copy.RebootAndResume();
+        test.WaitForExport(exportId);
+        UNIT_ASSERT_VALUES_EQUAL(test.ReadScheme().indexes_size(), 3);
+        UNIT_ASSERT(test.HasFile("sync_idx/indexImplTable/scheme.pb"));
         test.Forget(exportId);
     }
 

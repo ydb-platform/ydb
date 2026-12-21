@@ -6,6 +6,9 @@ PEERDIR(
     ydb/core/base
     ydb/core/discovery
     ydb/core/engine/minikql
+    ydb/core/kqp/common/column_expression_validation
+    ydb/core/kqp/common/compilation
+    ydb/core/kqp/common/simple
     ydb/core/kqp/common/events
     ydb/services/scheme_secret
     ydb/core/persqueue/public/schema

@@ -137,20 +137,6 @@ THashSet<EAlterOperationKind> GetAlterOperationKinds(const NKikimrKqp::TKqpAlter
     return GetAlterOperationKindsImpl(req);
 }
 
-template <typename TRequest>
-static THashSet<EAlterOperationKind> GetColumnTableAlterOperationKindsImpl(const TRequest* req) {
-    auto ops = GetAlterOperationKinds(req);
-    if (req->drop_columns_size()) {
-        // A Common alter can drop columns and indexes atomically, including when resetting TTL.
-        ops.erase(EAlterOperationKind::DropIndex);
-    }
-    return ops;
-}
-
-THashSet<EAlterOperationKind> GetColumnTableAlterOperationKinds(const NKikimrKqp::TKqpAlterTableRequest* req) {
-    return GetColumnTableAlterOperationKindsImpl(req);
-}
-
 namespace {
 
 bool SplitPathIntoWorkingDirAndName(const TString& path, std::pair<TString, TString>& result, TString& error) {
@@ -2115,7 +2101,7 @@ static bool BuildAlterColumnTableModifySchemeImpl(const TString& path, const TRe
         return false;
     }
 
-    const auto ops = GetColumnTableAlterOperationKindsImpl(req);
+    const auto ops = GetAlterOperationKinds(req);
 
     if (ops.empty()) {
         status = Ydb::StatusIds::BAD_REQUEST;
@@ -2148,10 +2134,6 @@ static bool BuildAlterColumnTableModifySchemeImpl(const TString& path, const TRe
 
         for (const auto& drop : req->drop_columns()) {
             alterColumnTable->MutableAlterSchema()->AddDropColumns()->SetName(drop);
-        }
-
-        for (const auto& drop : req->drop_indexes()) {
-            alterColumnTable->MutableAlterSchema()->AddDropIndexes(drop);
         }
 
         if (!FillColumnDescription(*alterColumnTable, req->add_columns(), status, error)) {

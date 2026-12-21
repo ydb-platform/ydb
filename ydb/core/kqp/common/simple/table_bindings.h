@@ -17,7 +17,9 @@ namespace NKikimr::NKqp {
 //
 // The JSON is an object with the format version (1) and the map `tables`; other top level fields are
 // an error, so that a typo does not pass silently. A logical name is `__ydb_bind/` followed by letters,
-// digits, underscores or hyphens.
+// digits, underscores or hyphens. The __ydb_bind/ prefix denotes logical slots within this request.
+// Bindings are for data queries only. Send scheme operations, SHOW CREATE, TRUNCATE (including
+// the unsafe form) and checksum publication without this pragma, even for physical table names.
 // A physical path replaces the whole translated path, including TablePathPrefix.
 // Result column names keep their SQL qualifiers and aliases across bindings.
 // For generic plan reuse, declare exactly the slots used by the query. Unused bindings are valid

@@ -1320,9 +1320,11 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
         const auto result = literal.GetResultSet(0);
         CompareYsonUnordered(R"([["__ydb_bind/0"]])", FormatResultSetYson(result));
         UNIT_ASSERT_VALUES_EQUAL(result.GetColumnsMeta().at(0).Name, "tag=__ydb_bind/0");
-        // A user-specified alias can be identical to an implicit table qualifier.
+        // Only the legacy translator needs AllowDotInAlias. YqlSelect accepts a quoted alias directly.
+        const TString aliasQuery = TStringBuilder() << (NewRbo ? "" : "PRAGMA AllowDotInAlias; ")
+            << "SELECT v AS `__ydb_bind/0.v` FROM " << b0;
         for (const auto* name : {"tmp_1", "tmp_2"}) {
-            const auto alias = session.ExecuteQuery(text({name}, "PRAGMA AllowDotInAlias; SELECT v AS `__ydb_bind/0.v` FROM " + b0),
+            const auto alias = session.ExecuteQuery(text({name}, aliasQuery),
                 tx, NQuery::TExecuteQuerySettings().StatsMode(NQuery::EStatsMode::Basic)).GetValueSync();
             UNIT_ASSERT_C(alias.IsSuccess(), alias.GetIssues().ToString());
             UNIT_ASSERT_VALUES_EQUAL(alias.GetStats()->GetCompilation()->IsFromCache(), TStringBuf(name) == "tmp_2");
@@ -1348,7 +1350,7 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
         };
         checkQualified("tmp_2", "[[12u;22u]]", 0);
         checkQualified(poolC, "[[12u;33u]]", 1);
-        // DDL through the query service works on physical names; a logical name is rejected.
+        // Send DDL separately from queries with bindings, even when it uses a physical path.
         auto scheme = [&](const TString& sql) {
             const auto result = session.ExecuteQuery(prelude + sql, NQuery::TTxControl::NoTx()).GetValueSync();
             UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
@@ -1356,17 +1358,28 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
         scheme("CREATE TABLE `_temp/tmp_9` (id Uint64 NOT NULL, v Uint64 NOT NULL, PRIMARY KEY (id))");
         write(text({"tmp_9"}, "UPSERT INTO " + b0 + " (id, v) VALUES (1ul, 99ul)"));
         check(text({"tmp_9"}, "SELECT t.v FROM " + b0 + " AS t"), "[[99u]]", {"tmp_9"});
-        // A real table at the logical path must not be changed by a bound scheme operation.
-        UNIT_ASSERT(kikimr.GetSchemeClient().MakeDirectory("/Root/__ydb_bind").GetValueSync().IsSuccess());
-        scheme("CREATE TABLE `/Root/__ydb_bind/0` (id Uint64 NOT NULL, PRIMARY KEY (id))");
-        write("UPSERT INTO `/Root/__ydb_bind/0` (id) VALUES (42ul)");
-        for (const auto* sql : {"DROP TABLE `/Root/__ydb_bind/0`", "TRUNCATE TABLE `/Root/__ydb_bind/0`",
-                "PRAGMA ydb.EnableUnsafeTruncateTable = 'true'; TRUNCATE TABLE `/Root/__ydb_bind/0` WITH (unsafe = true)",
-                "ANALYZE `/Root/__ydb_bind/0`", "CHECKSUM TABLE `__ydb_bind/0` WITH (PUBLISH_TO_CHANGEFEEDS = ('feed'))"}) {
+        auto rejectScheme = [&](const TString& sql) {
             const auto rejected = session.ExecuteQuery(text({"tmp_9"}, sql), NQuery::TTxControl::NoTx()).GetValueSync();
             UNIT_ASSERT_C(!rejected.IsSuccess(), sql);
-            UNIT_ASSERT_STRING_CONTAINS(rejected.GetIssues().ToString(), "bound table name");
-        }
+            UNIT_ASSERT_STRING_CONTAINS_C(rejected.GetIssues().ToString(), "not supported with PRAGMA ydb.TableBindings", sql);
+        };
+        // A scheme request can execute directly, without going through a prepared query.
+        const auto direct = schema.ExecuteSchemeQuery(BindTables({"/Root/_temp/tmp_9"}) +
+            "ALTER TABLE `/Root/_temp/tmp_9` ADD COLUMN extra Uint64").GetValueSync();
+        UNIT_ASSERT(!direct.IsSuccess());
+        UNIT_ASSERT_STRING_CONTAINS(direct.GetIssues().ToString(), "not supported with PRAGMA ydb.TableBindings");
+
+        UNIT_ASSERT(kikimr.GetSchemeClient().MakeDirectory("/Root/__ydb_bind").GetValueSync().IsSuccess());
+        rejectScheme("ALTER TABLE `/Root/_temp/tmp_9` RENAME TO `/Root/__ydb_bind/0`");
+        // Even when a real table exists at the logical path, neither table may be affected.
+        scheme("CREATE TABLE `/Root/__ydb_bind/0` (id Uint64 NOT NULL, PRIMARY KEY (id))");
+        write("UPSERT INTO `/Root/__ydb_bind/0` (id) VALUES (42ul)");
+        rejectScheme("SHOW CREATE TABLE `/Root/__ydb_bind/0`");
+        rejectScheme("DROP TABLE `/Root/__ydb_bind/0`");
+        rejectScheme("TRUNCATE TABLE `/Root/__ydb_bind/0`");
+        rejectScheme("PRAGMA ydb.EnableUnsafeTruncateTable = 'true'; TRUNCATE TABLE `/Root/__ydb_bind/0` WITH (unsafe = true)");
+        rejectScheme("ANALYZE `/Root/_temp/tmp_9`");
+        rejectScheme("CHECKSUM TABLE `__ydb_bind/0` WITH (PUBLISH_TO_CHANGEFEEDS = ('feed'))");
         const auto intact = session.ExecuteQuery("SELECT id FROM `/Root/__ydb_bind/0`", tx).GetValueSync();
         UNIT_ASSERT_C(intact.IsSuccess(), intact.GetIssues().ToString());
         CompareYsonUnordered("[[42u]]", FormatResultSetYson(intact.GetResultSet(0)));

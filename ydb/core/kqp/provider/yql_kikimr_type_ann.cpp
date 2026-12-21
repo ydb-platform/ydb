@@ -1753,13 +1753,9 @@ private:
         return true;
     }
 
-    // Table bindings describe data access only: a scheme operation on a logical name has no table to act on.
     virtual TStatus HandleCreateTable(TKiCreateTable create, TExprContext& ctx) override {
         TString cluster = TString(create.DataSink().Cluster());
         TString table = TString(create.Table());
-        if (!SessionCtx->Tables().CheckSchemeTable(create.Pos(), table, ctx)) {
-            return TStatus::Error;
-        }
         TString tableType = TString(create.TableType());
 
         auto columnTypeError = GetColumnTypeErrorFn(ctx);
@@ -2507,9 +2503,6 @@ private:
 
 
     virtual TStatus HandleDropTable(TKiDropTable node, TExprContext& ctx) override {
-        if (!SessionCtx->Tables().CheckSchemeTable(node.Pos(), node.Table().Value(), ctx)) {
-            return TStatus::Error;
-        }
         bool missingOk = (node.MissingOk().Value() == "1");
         if (!missingOk) {
             auto table = SessionCtx->Tables().EnsureTableExists(TString(node.DataSink().Cluster()), TString(node.Table().Value()), node.Pos(), ctx);
@@ -2529,9 +2522,6 @@ private:
     }
 
     virtual TStatus HandleAlterTable(TKiAlterTable node, TExprContext& ctx) override {
-        if (!SessionCtx->Tables().CheckSchemeTable(node.Pos(), node.Table().Value(), ctx)) {
-            return TStatus::Error;
-        }
         auto table = SessionCtx->Tables().EnsureTableExists(TString(node.DataSink().Cluster()), TString(node.Table().Value()), node.Pos(), ctx);
         if (!table) {
             return TStatus::Error;
@@ -3567,7 +3557,9 @@ private:
     }
 
     virtual TStatus HandleTruncateTable(NNodes::TKiTruncateTable node, TExprContext& ctx) override {
-        if (!SessionCtx->Tables().CheckSchemeTable(node.Pos(), node.TablePath().Value(), ctx)) {
+        // The unsafe form is a data effect and bypasses the DDL gateway.
+        if (SessionCtx->Tables().GetBindings()) {
+            ctx.AddError(TIssue(ctx.GetPosition(node.Pos()), "TRUNCATE TABLE is not supported with PRAGMA ydb.TableBindings"));
             return TStatus::Error;
         }
         node.Ptr()->SetTypeAnn(node.World().Ref().GetTypeAnn());
@@ -4049,9 +4041,6 @@ private:
     }
 
     virtual TStatus HandleAnalyze(NNodes::TKiAnalyzeTable node, TExprContext& ctx) override {
-        if (!SessionCtx->Tables().CheckSchemeTable(node.Pos(), node.Table().Value(), ctx)) {
-            return TStatus::Error;
-        }
         if (auto sampleRate = node.SampleRate(); sampleRate) {
             if (!sampleRate.Maybe<TCoDouble>()) {
                 ctx.AddError(TIssue(ctx.GetPosition(sampleRate.Cast().Pos()),

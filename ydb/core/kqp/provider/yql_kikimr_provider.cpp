@@ -326,15 +326,6 @@ const TString* TKikimrTablesData::FindTableAlias(TStringBuf cluster, TStringBuf 
     return TableSlots.FindPtr(std::make_pair(TString(cluster), NKikimr::CanonizePath(TString(table))));
 }
 
-bool TKikimrTablesData::CheckSchemeTable(TPositionHandle pos, TStringBuf table, TExprContext& ctx) const {
-    if (!IsBoundPath(table)) {
-        return true;
-    }
-    ctx.AddError(TIssue(ctx.GetPosition(pos), TStringBuilder()
-        << "Scheme operations are not supported for bound table name: " << table));
-    return false;
-}
-
 bool TKikimrTablesData::IsSlotTable(const TString& cluster, TStringBuf path) const {
     return !TableSlots.empty() && (IsBoundPath(path)
         || TableSlots.contains(std::make_pair(cluster, NKikimr::CanonizePath(TString(path)))));

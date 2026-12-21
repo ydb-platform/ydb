@@ -321,7 +321,6 @@ public:
     bool IsBoundPath(TStringBuf path) const {
         return Bindings && Bindings->IsBound(path);
     }
-    bool CheckSchemeTable(TPositionHandle pos, TStringBuf table, TExprContext& ctx) const;
     // Physical path of a logical name or of a table under it; any other path unchanged.
     TString ResolveTableSlotPath(TStringBuf path) const;
     TKikimrTableMetadataPtr RegisterTableSlot(const TString& cluster, const TString& slotPath, const TKikimrTableMetadata& loaded);

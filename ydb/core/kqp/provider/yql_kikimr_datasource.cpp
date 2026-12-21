@@ -141,6 +141,11 @@ TExprNode::TPtr RewriteChecksumTable(
 
     const auto publishOption = GetSetting(*settings, "publishtochangefeeds");
     if (publishOption) {
+        // Publication adds a scheme transaction directly, without calling the DDL gateway.
+        if (session.Tables().GetBindings()) {
+            ctx.AddError(TIssue(ctx.GetPosition(pos), "Checksum publication is not supported with PRAGMA ydb.TableBindings"));
+            return nullptr;
+        }
         if (!EnsureTupleSize(*publishOption, 2, ctx) || !EnsureTupleMinSize(*publishOption->Child(1), 1, ctx)) {
             return nullptr;
         }
@@ -164,9 +169,6 @@ TExprNode::TPtr RewriteChecksumTable(
             return nullptr;
         }
         const auto path = key.GetTablePath();
-        if (!session.Tables().CheckSchemeTable(pos, path, ctx)) {
-            return nullptr;
-        }
         auto* tx = physical.AddTransactions();
         tx->SetType(NKqpProto::TKqpPhyTx::TYPE_SCHEME);
         auto* publication = tx->MutableSchemeOperation()->MutablePublishChecksum();
@@ -216,6 +218,13 @@ public:
         if (input->IsCallable(TKiChecksumTable::CallableName())) {
             output = RewriteChecksumTable(input, *SessionCtx, Types, ctx);
             return output ? TStatus::Repeat : TStatus::Error;
+        }
+        // SHOW CREATE becomes a system view read before the gateway sees it.
+        if (SessionCtx->Tables().GetBindings() && (input->IsCallable(ReadName) || input->IsCallable(TKiReadTable::CallableName()))
+            && IsShowCreate(*input))
+        {
+            ctx.AddError(TIssue(ctx.GetPosition(input->Pos()), "SHOW CREATE is not supported with PRAGMA ydb.TableBindings"));
+            return TStatus::Error;
         }
         return TKiSourceVisitorTransformer::DoTransform(input, output, ctx);
     }

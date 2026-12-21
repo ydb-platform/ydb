@@ -1825,6 +1825,65 @@ Y_UNIT_TEST_SUITE(KqpVectorIndexes) {
         }
     }
 
+    Y_UNIT_TEST(StreamLookupLosesFollowerSnapshotAfterFirstBatch) {
+        auto settings = TKikimrSettings().SetUseRealThreads(false).SetWithSampleTables(false);
+        // Use StreamLookup for the non-covering index's posting table.
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableVectorSearchActor(false);
+        TKikimrRunner kikimr(settings);
+        auto& server = kikimr.GetTestServer();
+        auto& runtime = *server.GetRuntime();
+        auto db = kikimr.GetTableClient();
+        auto session = kikimr.RunCall([&] { return DoCreateTableAndVectorIndex(db, F_NON_PARTITIONED); });
+        const auto postingShards = GetTableShards(&server, runtime.AllocateEdgeActor(),
+            "/Root/TestTable/index1/indexImplPostingTable");
+
+        TActorId reader;
+        ui64 readId = 0;
+        auto requests = runtime.AddObserver<TEvPipeCache::TEvForward>([&](auto& ev) {
+            auto* forward = ev->Get();
+            if (reader || ev->Recipient != MakePipePerNodeCacheID(true) || !IsIn(postingShards, forward->TabletId)) {
+                return;
+            }
+            if (forward->Ev->Type() == TEvDataShard::TEvRead::EventType) {
+                auto& read = static_cast<TEvDataShard::TEvRead*>(forward->Ev.Get())->Record;
+                UNIT_ASSERT(!read.HasVectorTopK());
+                read.SetMaxRows(1);
+            } else if (forward->Ev->Type() == TEvDataShard::TEvReadAck::EventType) {
+                UNIT_ASSERT_VALUES_EQUAL(runtime.FindActorName(ev->Sender), "KQP_STREAM_LOOKUP_ACTOR");
+                const auto& ack = static_cast<TEvDataShard::TEvReadAck*>(forward->Ev.Get())->Record;
+                UNIT_ASSERT_VALUES_EQUAL(ack.GetSeqNo(), 1u);
+                reader = ev->Sender;
+                readId = ack.GetReadId();
+            }
+        });
+        bool injected = false;
+        auto results = runtime.AddObserver<TEvDataShard::TEvReadResult>([&](auto& ev) {
+            auto& record = ev->Get()->Record;
+            if (ev->GetRecipientRewrite() != reader || record.GetReadId() != readId) {
+                return;
+            }
+            UNIT_ASSERT_VALUES_EQUAL(record.GetStatus().GetCode(), Ydb::StatusIds::SUCCESS);
+            UNIT_ASSERT_VALUES_EQUAL(record.GetSeqNo(), 2u);
+            record.Clear();
+            record.SetReadId(readId);
+            record.SetSeqNo(2);
+            NDataShard::SetStatusError(record, Ydb::StatusIds::BAD_REQUEST, "Posting table lost snapshot");
+            injected = true;
+        });
+
+        const auto result = kikimr.RunCall([&] {
+            return session.ExecuteDataQuery(Q_(R"(
+                PRAGMA ydb.KMeansTreeSearchTopSize = "10";
+                $TargetEmbedding = String::HexDecode("677102");
+                SELECT * FROM `/Root/TestTable` VIEW index1
+                ORDER BY Knn::CosineDistance(emb, $TargetEmbedding) LIMIT 10;
+            )"), TTxControl::BeginTx(TTxSettings::StaleRO()).CommitTx()).ExtractValueSync();
+        });
+        UNIT_ASSERT(injected);
+        UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::ABORTED, result.GetIssues().ToString());
+        UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "Posting table lost snapshot");
+    }
+
     Y_UNIT_TEST_TWIN(CoveredVectorIndexWithFollowers, StaleRO) {
         const TString mainTableName = "/Root/TestTable";
         const TString levelTableName = "/Root/TestTable/index/indexImplLevelTable";

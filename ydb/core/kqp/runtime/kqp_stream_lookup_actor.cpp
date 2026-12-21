@@ -766,6 +766,10 @@ private:
                 return RetryTableRead(read);
             }
             case Ydb::StatusIds::BAD_REQUEST:
+                // Retrying the query lets the follower choose a fresh snapshot.
+                if (UseFollowers) {
+                    return replyError("Failed to read from follower", NYql::NDqProto::StatusIds::ABORTED);
+                }
                 // Scripting derives the status from the issue code.
                 return RuntimeError("Read request failed", NYql::NDqProto::StatusIds::BAD_REQUEST,
                     getIssues(), NYql::TIssuesIds::KIKIMR_BAD_REQUEST);

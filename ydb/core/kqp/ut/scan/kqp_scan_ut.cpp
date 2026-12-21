@@ -1,6 +1,7 @@
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
 #include <ydb/core/kqp/counters/kqp_counters.h>
 #include <ydb/core/base/hive.h>
+#include <ydb/core/base/tablet_pipecache.h>
 
 #include <ydb/core/tx/datashard/datashard_failpoints.h>
 #include <ydb/core/tx/datashard/datashard_impl.h>
@@ -3457,6 +3458,55 @@ Y_UNIT_TEST_SUITE(KqpScan) {
 
         UNIT_ASSERT_VALUES_EQUAL(throttleResponded, kThrottleCount);
         UNIT_ASSERT_VALUES_EQUAL(nonThrottleResponded, 1);
+    }
+
+    Y_UNIT_TEST_TWIN(FollowerLosesSnapshot, AfterFirstBatch) {
+        TKikimrRunner kikimr(TKikimrSettings().SetUseRealThreads(false));
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        auto db = kikimr.GetQueryClient();
+
+        // Limit the first batch so the reader must acknowledge it before fetching the second row.
+        TActorId reader;
+        auto requests = runtime.AddObserver<TEvPipeCache::TEvForward>([&](auto& ev) {
+            auto* request = ev->Get()->Ev.Get();
+            if (ev->Recipient == MakePipePerNodeCacheID(true) && request->Type() == TEvDataShard::TEvRead::EventType) {
+                UNIT_ASSERT(!reader);
+                reader = ev->Sender;
+                if (AfterFirstBatch) {
+                    static_cast<TEvDataShard::TEvRead*>(request)->Record.SetMaxRows(1);
+                }
+            }
+        });
+        ui32 batches = 0;
+        auto results = runtime.AddObserver<TEvDataShard::TEvReadResult>([&](auto& ev) {
+            if (ev->GetRecipientRewrite() != reader) {
+                return;
+            }
+            auto& record = ev->Get()->Record;
+            UNIT_ASSERT_VALUES_EQUAL(record.GetStatus().GetCode(), Ydb::StatusIds::SUCCESS);
+            ++batches;
+            UNIT_ASSERT_VALUES_EQUAL(record.GetSeqNo(), batches);
+            if (AfterFirstBatch && batches == 1) {
+                UNIT_ASSERT_VALUES_EQUAL(record.GetRowCount(), 1u);
+                UNIT_ASSERT(!record.GetFinished());
+            } else {
+                const auto readId = record.GetReadId();
+                record.Clear();
+                record.SetReadId(readId);
+                record.SetSeqNo(batches);
+                NDataShard::SetStatusError(record, Ydb::StatusIds::BAD_REQUEST, "Follower lost snapshot");
+            }
+        });
+
+        const auto result = kikimr.RunCall([&] {
+            return db.ExecuteQuery("SELECT * FROM KeyValue",
+                NQuery::TTxControl::BeginTx(NQuery::TTxSettings::StaleRO()).CommitTx(),
+                NoRetryExecuteQuerySettings()).ExtractValueSync();
+        });
+        UNIT_ASSERT_VALUES_EQUAL(batches, AfterFirstBatch ? 2u : 1u);
+        const auto expected = AfterFirstBatch ? EStatus::UNAVAILABLE : EStatus::ABORTED;
+        UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), expected, result.GetIssues().ToString());
+        UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "Follower lost snapshot");
     }
 
     Y_UNIT_TEST(BufferLookupPreservesBadRequest) {

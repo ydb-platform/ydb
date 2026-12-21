@@ -1173,8 +1173,7 @@ public:
             }
         }
 
-        if (UseFollowers && Reads[id].Shard->SuccessBatches > 0 &&
-            status != Ydb::StatusIds::SUCCESS && status != Ydb::StatusIds::BAD_REQUEST) {
+        if (UseFollowers && record.GetStatus().GetCode() != Ydb::StatusIds::SUCCESS && Reads[id].Shard->SuccessBatches > 0) {
             // read from follower is interrupted with error after several successful responses.
             // in this case read is not safe because we can return inconsistent data.
             return replyError("Failed to read from follower", NYql::NDqProto::StatusIds::UNAVAILABLE);
@@ -1186,6 +1185,10 @@ public:
                 break;
             }
             case Ydb::StatusIds::BAD_REQUEST:
+                // A follower can lose its own snapshot even before sending the first batch.
+                if (UseFollowers) {
+                    return replyError("Failed to read from follower", NYql::NDqProto::StatusIds::ABORTED);
+                }
                 // Scripting derives the status from the issue code.
                 return replyError("Read request failed", NYql::NDqProto::StatusIds::BAD_REQUEST,
                     NYql::TIssuesIds::KIKIMR_BAD_REQUEST);

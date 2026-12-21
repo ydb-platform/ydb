@@ -24,7 +24,7 @@ private:
     const ui64 Cookie;
     const NOlap::TSnapshot MvccSnapshot;
     const ui64 LockId;
-    const ui32 LockNodeId;
+    const std::optional<ui32> LockNodeId;
     const NKikimrDataEvents::ELockMode LockMode;
     const NEvWrite::EModificationType ModificationType;
     const EOperationBehaviour Behaviour;
@@ -46,10 +46,17 @@ public:
     }
 
     TWriteTask(const std::shared_ptr<TArrowData>& arrowData, const NOlap::ISnapshotSchema::TPtr& schema, const NActors::TActorId sourceId,
+<<<<<<< HEAD:ydb/core/tx/columnshard/tablet/write_queue.h
         const NActors::TActorId recipientId, const std::optional<ui32>& granuleShardingVersionId, const TUnifiedPathId pathId, const ui64 cookie,
         const NOlap::TSnapshot& mvccSnapshot, const ui64 lockId, const ui64 lockNodeId, const NKikimrDataEvents::ELockMode lockMode,
         const NEvWrite::EModificationType modificationType, const EOperationBehaviour behaviour, const std::optional<TDuration> timeout,
         const ui64 txId, const bool isBulk, const std::optional<ui64>& overloadSubscribeSeqNo, std::shared_ptr<NLWTrace::TOrbit> orbit,
+=======
+        const std::optional<ui32>& granuleShardingVersionId, const TUnifiedPathId pathId, const ui64 cookie,
+        const NOlap::TSnapshot& mvccSnapshot, const ui64 lockId, const std::optional<ui32> lockNodeId,
+        const NKikimrDataEvents::ELockMode lockMode, const NEvWrite::EModificationType modificationType, const EOperationBehaviour behaviour,
+        const std::optional<TDuration> timeout, const ui64 txId, const bool isBulk, std::shared_ptr<NLWTrace::TOrbit> orbit,
+>>>>>>> cedc42a585f (CS: Snapshot ordering: NoTx writes (#62938)):ydb/core/tx/columnshard/operations/write_task.h
         const TMonotonic receivedAt)
         : ArrowData(arrowData)
         , Schema(schema)

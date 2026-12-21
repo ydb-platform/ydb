@@ -96,6 +96,19 @@ public:
         return &LastPortion;
     }
 
+<<<<<<< HEAD
+=======
+    ui64 BuildNextPortionId(IDbWrapper& db) {
+        db.WriteCounter(LAST_PORTION, ++LastPortion);
+        return LastPortion;
+    }
+
+    TInsertWriteId BuildNextInsertWriteId(IDbWrapper& db) {
+        db.WriteCounter(LAST_INSERT_WRITE_ID, ++LastInsertWriteId);
+        return TInsertWriteId(LastInsertWriteId);
+    }
+
+>>>>>>> cedc42a585f (CS: Snapshot ordering: NoTx writes (#62938))
     enum ETableIdx {
         GRANULES = 0,
     };

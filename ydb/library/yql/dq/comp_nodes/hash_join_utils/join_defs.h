@@ -93,7 +93,7 @@ struct TBucket {
 
     TPackResult BuildingPage;
     std::optional<TMKQLVector<ISpiller::TKey>> SpilledPages;
-    const TMKQLVector<TPackResult>& InMemoryPages() const {
+    const TMKQLDeque<TPackResult>& InMemoryPages() const {
         return InMemoryPages_;
     }
     // Spill the oldest page first, so that spilled pages always precede the ones left in memory.
@@ -102,21 +102,17 @@ struct TBucket {
             return std::nullopt;
         }
         TPackResult page = std::move(InMemoryPages_.front());
-        InMemoryPages_.erase(InMemoryPages_.begin());
+        InMemoryPages_.pop_front();
         return page;
     }
-    TMKQLVector<TPackResult> ReleaseInMemoryPages() {
-        return std::move(InMemoryPages_);
+    TMKQLDeque<TPackResult> ReleaseInMemoryPages() {
+        auto pages = std::move(InMemoryPages_);
+        InMemoryPages_.clear();
+        return pages;
     }
 
     bool DetatchBuildingPage() {
         return DetatchBuildingPageIfLimitReached<0>();
-    }
-
-    TMKQLVector<TPackResult> DetatchPages() {
-        auto pages = std::move(InMemoryPages_);
-        InMemoryPages_.clear();
-        return pages;
     }
 
 
@@ -132,7 +128,7 @@ struct TBucket {
         return false;
     }
 private:
-TMKQLVector<TPackResult> InMemoryPages_;
+    TMKQLDeque<TPackResult> InMemoryPages_;
 };
 
 using TBuckets = TMKQLVector<TBucket>;

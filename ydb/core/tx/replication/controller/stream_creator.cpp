@@ -23,6 +23,7 @@ namespace NKikimr::NReplication::NController {
 
 class TStreamCreator: public TActorBootstrapped<TStreamCreator> {
     static constexpr TDuration RetryDelay = TDuration::Seconds(10);
+    static constexpr ui32 MaxSchemeErrorRetries = 6;
 
     static NYdb::NTable::TChangefeedDescription MakeChangefeed(
             const TString& name,
@@ -128,7 +129,7 @@ class TStreamCreator: public TActorBootstrapped<TStreamCreator> {
         auto& result = ev->Get()->Result;
 
         if (!result.IsSuccess()) {
-            if (IsRetryableError(result)) {
+            if (ShouldRetry(result)) {
                 YDB_LOG_DEBUG("Retry CreateStream");
                 return Retry();
             }
@@ -218,7 +219,7 @@ class TStreamCreator: public TActorBootstrapped<TStreamCreator> {
         }
 
         if (!result.IsSuccess()) {
-            if (IsRetryableError(result)) {
+            if (ShouldRetry(result)) {
                 YDB_LOG_DEBUG("Retry AlterTopic");
                 return Retry();
             }
@@ -264,7 +265,7 @@ class TStreamCreator: public TActorBootstrapped<TStreamCreator> {
 
         const auto& result = ev->Get()->Result;
         if (!result.IsSuccess()) {
-            if (IsRetryableError(result)) {
+            if (ShouldRetry(result)) {
                 YDB_LOG_WARN("Error of resolving topic",
                     {"streamPath", SrcStreamPath},
                     {"ev", ev->Get()->ToString()},
@@ -344,7 +345,7 @@ class TStreamCreator: public TActorBootstrapped<TStreamCreator> {
         }
         const auto& result = ev->Get()->Result;
         if (!result.IsSuccess()) {
-            if (IsRetryableError(result)) {
+            if (ShouldRetry(result)) {
                 return Retry();
             }
 
@@ -360,6 +361,14 @@ class TStreamCreator: public TActorBootstrapped<TStreamCreator> {
         NYdb::NIssue::TIssues issues;
         issues.AddIssue(TStringBuilder() << "changefeed '" << Changefeed.GetName() << "' does not exist");
         Finish(NYdb::TStatus(NYdb::EStatus::SCHEME_ERROR, std::move(issues)));
+    }
+
+    bool ShouldRetry(const NYdb::TStatus& status) {
+        // A schema-aware base feed may still deliver the DROP for a missing
+        // backing table. Permanent lookup failures must eventually surface.
+        return IsRetryableError(status)
+            || (RetryOnSchemeError && status.GetStatus() == NYdb::EStatus::SCHEME_ERROR
+                && SchemeErrorRetries++ < MaxSchemeErrorRetries);
     }
 
     void Retry() {
@@ -450,6 +459,7 @@ public:
         , ConsumerImportant(settings.ConsumerImportant)
         , NeedCreate(settings.NeedCreate)
         , DescribeOnly(settings.DescribeOnly)
+        , RetryOnSchemeError(settings.RetryOnSchemeError)
         , LogPrefix(CreateActorLogPrefix("StreamCreator", ReplicationId, TargetId))
     {
     }
@@ -503,6 +513,8 @@ private:
     TReceiveFunc ResumeState = nullptr; // the operation to replay once permitted again
     const bool NeedCreate;
     const bool DescribeOnly;
+    const bool RetryOnSchemeError;
+    ui32 SchemeErrorRetries = 0;
     const NActors::NStructuredLog::TStructuredMessage LogPrefix;
 
 }; // TStreamCreator
@@ -537,6 +549,10 @@ IActor* CreateStreamCreator(TReplication* replication, ui64 targetId, const TAct
         : config.GetAvailabilityPeriod().HasDuration() ? GetDuration(config.GetAvailabilityPeriod().GetDuration())
         : TDuration::Seconds(AppData()->ReplicationConfig.GetConsumerAvailabilityPeriodSeconds());
 
+    const auto& targetConfig = *target->GetConfig();
+    const auto* base = (targetConfig.IsFulltextOrJsonIndex() || targetConfig.IsRowIdIndex())
+        ? replication->FindBaseTableTarget(*target) : nullptr;
+    const bool retryOnSchemeError = base && base->GetStreamSchemaChanges().value_or(false);
     return CreateStreamCreator({
         .Parent = ctx.SelfID,
         .Proxy = replication->GetYdbProxy(),
@@ -558,6 +574,7 @@ IActor* CreateStreamCreator(TReplication* replication, ui64 targetId, const TAct
         .ConsumerImportant = consumerImportant,
         .EnableOmitBackupAttribute = AppData()->ReplicationConfig.GetEnableOmitBackupAttribute(),
         .SupportsKeyRangeAutopartitioning = supportsKeyRangeAutopartitioning,
+        .RetryOnSchemeError = retryOnSchemeError,
     });
 }
 

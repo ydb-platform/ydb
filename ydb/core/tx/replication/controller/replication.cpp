@@ -176,9 +176,13 @@ class TReplication::TImpl: public TLagProvider {
             return nullptr;
         }
 
-        const auto path = CanonizePath(TString(ExtractParent(indexTarget.GetSrcIndexPath())));
+        const auto src = BaseTablePath(indexTarget);
+        const auto dstIndex = TString(ExtractParent(indexTarget.GetDstPath()));
+        const auto dst = CanonizePath(TString(ExtractParent(dstIndex)));
         for (const auto& [_, target] : Targets) {
-            if (target->GetKind() == ETargetKind::Table && CanonizePath(target->GetSrcPath()) == path) {
+            if (target->GetKind() == ETargetKind::Table
+                && CanonizePath(target->GetSrcPath()) == src && CanonizePath(target->GetDstPath()) == dst)
+            {
                 return target.Ptr.Get();
             }
         }

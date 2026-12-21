@@ -55,6 +55,7 @@ struct TEvPrivate {
         EvRunSchemaSyncRound,
         EvJoinTargetDescriber,
         EvResolveSecretsResult,
+        EvSourceStatus,
 
         EvEnd,
     };
@@ -164,10 +165,28 @@ struct TEvPrivate {
         }
     };
 
+    struct TEvSourceStatus: public TEventLocal<TEvSourceStatus, EvSourceStatus> {
+        const ui64 ReplicationId;
+        // Discovery reports replication-wide status before target IDs exist.
+        const std::optional<ui64> TargetId;
+        const TString Issue;
+
+        TEvSourceStatus(ui64 rid, std::optional<ui64> tid, const TString& issue)
+            : ReplicationId(rid)
+            , TargetId(tid)
+            , Issue(issue)
+        {}
+    };
+
     struct TEvCreateDstResult: public TGenericSchemeResult<TEvCreateDstResult, EvCreateDstResult> {
         const TPathId DstPathId;
         const bool WaitingImport = false;
         TVector<TString> NotReplicatedIndexes; // source indexes left out of the destination
+        struct TBootstrapIndexTarget {
+            TReplication::ITarget::IConfig::TPtr Config;
+            TPathId DstPathId;
+        };
+        TVector<TBootstrapIndexTarget> BootstrapIndexTargets;
 
         explicit TEvCreateDstResult(ui64 rid, ui64 tid, const TPathId& dstPathId, bool waitingImport);
         explicit TEvCreateDstResult(ui64 rid, ui64 tid, NKikimrScheme::EStatus status, const TString& error,
@@ -267,6 +286,8 @@ struct TEvPrivate {
     };
 
     struct TEvAlterDstResult: public TGenericSchemeResult<TEvAlterDstResult, EvAlterDstResult> {
+        std::optional<TReplication::EIndexTableType> IndexType;
+
         explicit TEvAlterDstResult(ui64 rid, ui64 tid,
             NKikimrScheme::EStatus status = NKikimrScheme::StatusSuccess, const TString& error = {});
         TString ToString() const override;
@@ -292,6 +313,7 @@ struct TEvPrivate {
         const ui64 TxId;
         ui64 ReplacedTxId = 0; // a recovered id this one supersedes
         TString BuildIndex; // sync index this id builds
+        ui64 PreviousTxId = 0; // Completed row-id sequence preparation, if any.
 
         TEvSchemaChangeDstAlterTxId(ui64 rid, ui64 tid, ui64 txId);
         TString ToString() const override;

@@ -1,4 +1,5 @@
 #include "controller_impl.h"
+#include "target_table.h"
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::REPLICATION_CONTROLLER
 
@@ -61,7 +62,15 @@ public:
             return true;
         }
 
+        NIceDb::TNiceDb db(txc.DB);
         if (Ev->Get()->IsSuccess()) {
+            if (const auto indexType = Ev->Get()->IndexType; indexType && target->GetKind() == TReplication::ETargetKind::IndexTable) {
+                static_cast<TTargetIndexTable*>(target)->SetIndexTableType(*indexType);
+                db.Table<Schema::Targets>().Key(rid, tid).Update(
+                    NIceDb::TUpdate<Schema::Targets::RowIdIndex>(target->GetConfig()->IsRowIdIndex()),
+                    NIceDb::TUpdate<Schema::Targets::FulltextOrJsonIndex>(target->GetConfig()->IsFulltextOrJsonIndex())
+                );
+            }
             const bool removing = Replication->GetState() == TReplication::EState::Removing;
             if (removing) {
                 target->SetDstState(TReplication::EDstState::Done);
@@ -125,7 +134,6 @@ public:
                 {"error", Ev->Get()->Error});
         }
 
-        NIceDb::TNiceDb db(txc.DB);
         Self->EraseSchemaSyncOnDone(db, *Replication);
         db.Table<Schema::Replications>().Key(rid).Update(
             NIceDb::TUpdate<Schema::Replications::State>(Replication->GetState()),
@@ -136,8 +144,12 @@ public:
             NIceDb::TUpdate<Schema::Targets::Issue>(target->GetIssue())
         );
 
+        // Completing a paused replication can leave its base target waiting
+        // for index targets to detach. Resume it after each dependency finishes.
         if (Replication->GetState() != TReplication::EState::Ready
-            && Replication->GetState() != TReplication::EState::Removing)
+            && Replication->GetState() != TReplication::EState::Removing
+            && !(Replication->GetState() == TReplication::EState::Paused
+                && Replication->GetDesiredState() == TReplication::EState::Done))
         {
             Replication.Reset();
         }

@@ -485,7 +485,32 @@ message TFeatureFlags {
     // exist before the node starts, otherwise the node fails. Only the session directory is created inside it.
     // When disabled, a missing root is created.
     optional bool EnableStrictSpillingRoot = 429 [default = false, (RequireRestart) = true];
+<<<<<<< HEAD
     // Enables configuring column-table TTL on DyNumber, Date32, Datetime64 and Timestamp64.
     // Existing TTL settings continue to execute when the flag is disabled.
     optional bool EnableColumnShardExtendedTtlTypes = 366 [default = false];
+=======
+    // Allow creating INTEROPERABLE_JSON changefeeds. Existing streams keep their format.
+    optional bool EnableChangefeedInteroperableJsonFormat = 430 [default = false];
+    // Request INTEROPERABLE_JSON for new replication changefeeds on the source cluster.
+    optional bool EnableAsyncReplicationInteroperableJson = 431 [default = false];
+    optional bool EnablePartitionMappingTableMigrationPhase1 = 432 [default = false];
+    optional bool EnableKqpPeepholeCache = 433 [default = false];
+    // Replicate ADD SYNC INDEX under ROW consistency; enable once every controller supports it.
+    optional bool EnableAsyncReplicationRowSyncIndex = 434 [default = false];
+    // When a NORMAL group loses one DC, expand MinLatency writes from 2+2 to 3+3
+    // where possible. This leaves the initial 2+2+2 plan and the 2+2 quorum unchanged.
+    optional bool Enable3Plus3RequestsForMirror3DCMinLatencyPut = 435 [default = false];
+    optional bool EnablePartitionMappingTableMigrationPhase2 = 436 [default = false];
+     // Skip topics with restricted write mode when starting a read session with eligible topics.
+    optional bool EnableSkipReadTopicsWithRestrictedWriteMode = 437 [default = false];
+    // In NORMAL mirror-3-dc groups, let Osiris accept 2+2 as well as 1+1+1.
+    // Until either layout is complete, handoffs can also restore a missing copy.
+    optional bool EnableMirror3DCNormalOsirisLayout111Or22 = 438 [default = false];
+    optional bool EnableGlobalReplicationAsyncIndexCommit = 439 [default = false, (RequireRestart) = true];
+    // Enable only after all nodes support restoring a decommitted group to physical storage.
+    optional bool EnableGroupRecommission = 440 [default = false];
+    // PersQueue cluster discovery returns only the local cluster.
+    optional bool EnablePQClusterDiscoveryLocalOnly = 441 [default = false];
+>>>>>>> 37c7169be14 (Return only the local cluster from PersQueue discovery (#64060))
 }

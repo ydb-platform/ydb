@@ -82,8 +82,12 @@ public:
 
         txState->ClearShardsInProgress();
 
-        const TTxId snapshotTxId = ResolveFinalizeSnapshotTxId(context.SS, pathId, txState->BuildIndexId);
-        const TStepId snapshotStepId = context.SS->SnapshotsStepIds.at(snapshotTxId);
+        TTxId snapshotTxId;
+        TStepId snapshotStepId;
+        if (!txState->BuildColumnId) {
+            snapshotTxId = ResolveFinalizeSnapshotTxId(context.SS, pathId, txState->BuildIndexId);
+            snapshotStepId = context.SS->SnapshotsStepIds.at(snapshotTxId);
+        }
 
         for (ui32 i = 0; i < txState->Shards.size(); ++i) {
             TShardIdx shardIdx = txState->Shards[i].Idx;
@@ -95,11 +99,15 @@ public:
             auto* op = tx.MutableFinalizeBuildIndex();
             pathId.ToProto(op->MutablePathId());
 
-            op->SetSnapshotTxId(ui64(snapshotTxId));
-            op->SetSnapshotStep(ui64(snapshotStepId));
-            if (const auto extraTxId = GetExtraSnapshotTxId(context.SS, txState, pathId)) {
-                op->SetExtraSnapshotTxId(ui64(extraTxId));
-                op->SetExtraSnapshotStep(ui64(context.SS->SnapshotsStepIds.at(extraTxId)));
+            if (txState->BuildColumnId) {
+                op->SetBuildColumnId(txState->BuildColumnId);
+            } else {
+                op->SetSnapshotTxId(ui64(snapshotTxId));
+                op->SetSnapshotStep(ui64(snapshotStepId));
+                if (const auto extraTxId = GetExtraSnapshotTxId(context.SS, txState, pathId)) {
+                    op->SetExtraSnapshotTxId(ui64(extraTxId));
+                    op->SetExtraSnapshotStep(ui64(context.SS->SnapshotsStepIds.at(extraTxId)));
+                }
             }
             op->SetTableSchemaVersion(table->AlterVersion+1);
             op->SetBuildIndexId(ui64(txState->BuildIndexId));
@@ -158,10 +166,12 @@ public:
 
         NIceDb::TNiceDb db(context.GetDB());
         TPathId tableId = txState->TargetPathId;
-        const TTxId snapshotTxId = ResolveFinalizeSnapshotTxId(context.SS, tableId, txState->BuildIndexId);
-        context.SS->RemoveTableSnapshot(tableId, snapshotTxId);
-
-        context.SS->PersistDropSnapshot(db, snapshotTxId, tableId);
+        if (!txState->BuildColumnId) {
+            const TTxId snapshotTxId = ResolveFinalizeSnapshotTxId(context.SS, tableId, txState->BuildIndexId);
+            context.SS->RemoveTableSnapshot(tableId, snapshotTxId);
+            context.SS->PersistDropSnapshot(db, snapshotTxId, tableId);
+            context.SS->TabletCounters->Simple()[COUNTER_SNAPSHOTS_COUNT].Sub(1);
+        }
 
         if (const TTxId extraTxId = GetExtraSnapshotTxId(context.SS, txState, tableId)) {
             context.SS->RemoveTableSnapshot(tableId, extraTxId);
@@ -172,7 +182,14 @@ public:
         const TTableInfo::TPtr tableInfo = context.SS->Tables.at(txState->TargetPathId);
         tableInfo->AlterVersion += 1;
 
-        for(auto& column: tableInfo->Columns) {
+        const bool applyColumn = txState->BuildIndexOutcome && txState->BuildIndexOutcome->HasApplyColumn();
+        for (auto& column : tableInfo->Columns) {
+            if (txState->BuildColumnId && (column.first != txState->BuildColumnId || !applyColumn)) {
+                continue;
+            }
+            if (!txState->BuildColumnId && column.second.IsGenerated()) {
+                continue;
+            }
             if (column.second.IsDropped())
                 continue;
 
@@ -189,8 +206,6 @@ public:
         tableInfo->ResetDescriptionCache();
 
         context.SS->PersistTableAlterVersion(db, txState->TargetPathId, tableInfo);
-
-        context.SS->TabletCounters->Simple()[COUNTER_SNAPSHOTS_COUNT].Sub(1);
 
         auto tablePath = context.SS->PathsById.at(tableId);
         context.SS->ClearDescribePathCaches(tablePath);
@@ -369,8 +384,30 @@ public:
             return result;
         }
 
+        if (finalizeMainTable.GetBuildColumnId()) {
+            const auto* build = context.SS->IndexBuilds.FindPtr(TIndexBuildId(finalizeMainTable.GetBuildIndexId()));
+            const auto* column = context.SS->Tables.at(tablePathId)->Columns.FindPtr(finalizeMainTable.GetBuildColumnId());
+            const bool apply = finalizeMainTable.HasOutcome() && finalizeMainTable.GetOutcome().HasApplyColumn();
+            const bool cancel = !finalizeMainTable.HasOutcome();
+            if (!Transaction.GetInternal() || !build || !(*build)->IsBuildGeneratedColumn() || (*build)->IsBroken
+                || (*build)->ApplyTxId != OperationId.GetTxId() || (*build)->ApplyTxDone
+                || (*build)->ApplyTxStatus == NKikimrScheme::StatusAccepted
+                || (*build)->TablePathId != tablePathId || !(*build)->LockTxId
+                || Transaction.GetLockGuard().GetOwnerTxId() != ui64((*build)->LockTxId)
+                || finalizeMainTable.GetBuildColumnId() != (*build)->BuildColumns.front().ColumnId
+                || !(apply && (*build)->State == TIndexBuildInfo::EState::Applying
+                    || cancel && ((*build)->State == TIndexBuildInfo::EState::Cancellation_Applying
+                        || (*build)->State == TIndexBuildInfo::EState::Rejection_Applying))
+                || (apply && (!column || column->IsDropped() || !column->IsBuildInProgress))
+                || (cancel && column && !column->IsDropped() && !column->IsBuildInProgress))
+            {
+                result->SetError(NKikimrScheme::StatusInvalidParameter, "Generated-column finalization target changed or published");
+                return result;
+            }
+        }
+
         const TTxId snapshotTxId = TTxId(finalizeMainTable.GetSnapshotTxId());
-        if (!context.SS->HasTableSnapshot(tablePathId, snapshotTxId)) {
+        if (!finalizeMainTable.GetBuildColumnId() && !context.SS->HasTableSnapshot(tablePathId, snapshotTxId)) {
             errStr = TStringBuilder()
                 << "No snapshot with requested txId presents for table"
                 << ", tableId:" << tablePathId
@@ -387,6 +424,7 @@ public:
 
         TTxState& txState = context.SS->CreateTx(OperationId, TTxState::TxFinalizeBuildIndex, tablePathId);
         txState.BuildIndexId = TTxId(finalizeMainTable.GetBuildIndexId());
+        txState.BuildColumnId = finalizeMainTable.GetBuildColumnId();
 
         if (finalizeMainTable.HasOutcome()) {
             txState.BuildIndexOutcome = std::make_shared<NKikimrSchemeOp::TBuildIndexOutcome>();

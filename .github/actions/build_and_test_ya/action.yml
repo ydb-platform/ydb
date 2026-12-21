@@ -237,11 +237,11 @@ runs:
       run: |
         . .github/scripts/utils/analytics/github_actions/analytics.sh
         analytics start setup_cache
-        export BAZEL_REMOTE_PASSWORD_FILE=$(mktemp)
+        export BAZEL_REMOTE_PASSWORD_FILE=$(mktemp "$TMP_DIR/bazel_remote_password_XXXXXX")
         echo -n "${{ fromJSON( inputs.secs ).REMOTE_CACHE_PASSWORD || '' }}" > $BAZEL_REMOTE_PASSWORD_FILE
         echo "BAZEL_REMOTE_PASSWORD_FILE=$BAZEL_REMOTE_PASSWORD_FILE" >> $GITHUB_ENV
 
-        export TELEGRAM_BOT_TOKEN_FILE=$(mktemp)
+        export TELEGRAM_BOT_TOKEN_FILE=$(mktemp "$TMP_DIR/telegram_bot_token_XXXXXX")
         echo -n "${{ fromJSON( inputs.secs ).YDBOT_TELEGRAM_BOT_TOKEN || '' }}" > $TELEGRAM_BOT_TOKEN_FILE
         echo "TELEGRAM_BOT_TOKEN_FILE=$TELEGRAM_BOT_TOKEN_FILE" >> $GITHUB_ENV
         analytics end setup_cache --conclusion success
@@ -1018,7 +1018,7 @@ runs:
       run:  echo "Check cancelled" | .github/scripts/tests/comment-pr.py --color black
 
     - name: cleanup tmp
-      if: always() && steps.prepare_s3cmd.outcome == 'success'
+      if: always()
       shell: bash
       run: |
         set +e
@@ -1026,6 +1026,7 @@ runs:
         if [ -n "${TMP_DIR:-}" ]; then
           rm -rf "$TMP_DIR"
         fi
-        # mktemp / graph_compare leftovers; does not match /tmp/systemd-private-*
-        rm -rf /tmp/tmp*
-        df -h / || true
+        # s3cmd config is created before TMP_DIR exists
+        if [ -n "${S3CMD_CONFIG:-}" ]; then
+          rm -f "$S3CMD_CONFIG"
+        fi

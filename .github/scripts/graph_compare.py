@@ -2,7 +2,7 @@
 
 # Compares build graphs for two given refs in the current directory git repo
 # Select affected targets and run tests with directory outputs.
-# Parameters: base_commit_sha head_commit_sha
+# Requires --workdir for intermediate dumps.
 
 import argparse
 import json

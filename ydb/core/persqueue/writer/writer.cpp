@@ -480,6 +480,8 @@ class TPartitionWriter : public TActorBootstrapped<TPartitionWriter>, public TPa
         }
 
         if (NKikimrPQ::ETopicPartitionStatus::Active != response.GetCmdGetOwnershipResult().GetStatus()) {
+            record.SetErrorCode(NPersQueue::NErrorCode::WRITE_ERROR_PARTITION_INACTIVE);
+            record.SetErrorReason("Partition is inactive");
             return InitResult("Partition is inactive", std::move(record));
         }
 

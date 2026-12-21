@@ -324,7 +324,7 @@ namespace NKikimr {
         };
 
         bool PassFindingParts(TVPatchTestGeneralData &testData, NKikimrProto::EReplyStatus vGetStatus,
-                const TVector<ui8> &foundParts, ui32 nodeId = 0) {
+                const TVector<ui8> &foundParts, ui32 nodeId = 0, bool emptyRange = false) {
             TTestActorRuntimeBase &runtime = testData.Runtime;
             TActorId edgeActor = testData.EdgeActors[nodeId];
             TActorId vPatchActorId = testData.VPatchActorIds[nodeId];
@@ -338,9 +338,11 @@ namespace NKikimr {
                     vGetStatus, testData.VDiskIds[nodeId], testData.Now, evVGetRange->GetCachedByteSize(), &evVGetRange->Record,
                     nullptr, nullptr, nullptr, evVGetRange->Record.GetCookie(), handle->GetChannel(), 0);
 
-            evVGetRangeResult->AddResult(NKikimrProto::OK, TLogoBlobID(testData.OriginalBlobId, 0));
-            for (ui8 partId : foundParts) {
-                evVGetRangeResult->Record.MutableResult(0)->AddParts(partId);
+            if (!emptyRange) {
+                evVGetRangeResult->AddResult(NKikimrProto::OK, TLogoBlobID(testData.OriginalBlobId, 0));
+                for (ui8 partId : foundParts) {
+                    evVGetRangeResult->Record.MutableResult(0)->AddParts(partId);
+                }
             }
             handle = new IEventHandle(vPatchActorId, edgeActor, evVGetRangeResult.release());
             runtime.Send(handle.Release());
@@ -349,10 +351,11 @@ namespace NKikimr {
             NKikimrBlobStorage::TEvVPatchFoundParts &vPatchFoundParts = evVPatchFoundParts->Record;
             UNIT_ASSERT(vPatchFoundParts.HasCookie());
             UNIT_ASSERT(vPatchFoundParts.GetCookie() == nodeId);
+            UNIT_ASSERT(vPatchFoundParts.HasStatus());
+            UNIT_ASSERT_VALUES_EQUAL(vPatchFoundParts.GetStatus(),
+                    vGetStatus == NKikimrProto::OK ? NKikimrProto::OK : NKikimrProto::ERROR);
+            UNIT_ASSERT_VALUES_EQUAL(vPatchFoundParts.OriginalPartsSize(), foundParts.size());
             if (vPatchFoundParts.OriginalPartsSize()) {
-                UNIT_ASSERT(vPatchFoundParts.HasStatus());
-                UNIT_ASSERT(vPatchFoundParts.GetStatus() == NKikimrProto::OK);
-
                 TVector<ui8> parts;
                 parts.reserve(vPatchFoundParts.OriginalPartsSize());
                 for (ui64 part : vPatchFoundParts.GetOriginalParts()) {
@@ -362,13 +365,12 @@ namespace NKikimr {
                 UNIT_ASSERT(foundParts == parts);
                 return false;
             } else {
-                UNIT_ASSERT(vPatchFoundParts.HasStatus());
                 return true;
             }
         }
 
         void MakeVPatchFindingPartsTest(NKikimrProto::EReplyStatus vGetStatus, const TVector<ui8> &foundParts,
-                TVector<ui64> &&receivingEvents, TVector<ui64> &&sendingEvents)
+                TVector<ui64> &&receivingEvents, TVector<ui64> &&sendingEvents, bool emptyRange = false)
         {
             TBlobStorageGroupType type(TErasureType::Erasure4Plus2Block);
             TVPatchTestGeneralData testData(type, 10);
@@ -382,7 +384,7 @@ namespace NKikimr {
             TEvBlobStorage::TEvVPatchStart::TPtr ev = CreateEventHandle(edgeActor, edgeActor, std::move(start));
             TActorId vPatchActorId = testData.CreateTVPatchActor<TVPatchDecorator>(std::move(ev));
 
-            bool isKilled = PassFindingParts(testData, vGetStatus, foundParts);
+            bool isKilled = PassFindingParts(testData, vGetStatus, foundParts, 0, emptyRange);
             TAutoPtr<IEventHandle> handle;
             if (!isKilled) {
                 std::unique_ptr<TEvBlobStorage::TEvVPatchDiff> diff = testData.CreateForceEndVPatchDiff(1, 0);
@@ -403,6 +405,20 @@ namespace NKikimr {
             }
 
             testData.WaitEndTest();
+        }
+
+        Y_UNIT_TEST(FindingPartsWithEmptyRange) {
+            for (NKikimrProto::EReplyStatus status : {NKikimrProto::OK, NKikimrProto::ERROR}) {
+                MakeVPatchFindingPartsTest(status, {}, {
+                    TEvents::TSystem::Bootstrap,
+                    TEvBlobStorage::EvVGetResult,
+                    TEvBlobStorage::EvVPatchDyingConfirm,
+                }, {
+                    TEvBlobStorage::EvVGet,
+                    TEvBlobStorage::EvVPatchFoundParts,
+                    TEvBlobStorage::EvVPatchDyingRequest,
+                }, /*emptyRange=*/true);
+            }
         }
 
         Y_UNIT_TEST(FindingPartsWhenPartsAreDontExist) {

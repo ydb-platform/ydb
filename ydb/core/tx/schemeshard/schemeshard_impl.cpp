@@ -5940,6 +5940,7 @@ bool TSchemeShard::IsSchemeShardConfigured() const {
 }
 
 void TSchemeShard::Die(const TActorContext &ctx) {
+    ImportSchemeGetterContext.reset();
     ctx.Send(SchemeBoardPopulator, new TEvents::TEvPoisonPill());
     ctx.Send(TxAllocatorClient, new TEvents::TEvPoisonPill());
     ctx.Send(SysPartitionStatsCollector, new TEvents::TEvPoisonPill());

@@ -393,6 +393,7 @@ PEERDIR(
     ydb/core/blob_depot
     ydb/core/blobstorage/base
     ydb/core/blockstore/core
+    ydb/core/discovery
     ydb/core/engine
     ydb/core/engine/minikql
     ydb/core/external_sources
@@ -400,6 +401,7 @@ PEERDIR(
     ydb/core/kesus/tablet
     ydb/core/keyvalue
     ydb/core/keyvalue/protos
+    ydb/core/kqp/common/column_expression_validation
     ydb/core/kqp/common/compilation
     ydb/core/kqp/common/simple
     ydb/core/kqp/query_data

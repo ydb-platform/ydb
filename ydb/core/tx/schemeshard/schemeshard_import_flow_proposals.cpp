@@ -262,7 +262,7 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateTablePropose(
 
         Y_ABORT_UNLESS(ss->TableProfilesLoaded);
         Ydb::StatusIds::StatusCode status;
-        if (!FillTableDescription(modifyScheme, *item.Table, ss->TableProfiles, status, error, true)) {
+        if (!FillTableDescription(modifyScheme, *item.Table, ss->TableProfiles, status, error, true, item.ValidatedTableColumns.Get())) {
             return nullptr;
         }
 
@@ -453,6 +453,10 @@ static NKikimrSchemeOp::TTableDescription RebuildTableDescription(
     }
 
     for (const auto& column : scheme.columns()) {
+        if (column.has_generated_from_expression()
+            && column.generated_from_expression().mode() != Ydb::Table::GeneratedExpression::MODE_STORED) {
+            continue;
+        }
         auto it = columnNameToIdx.find(column.name());
         Y_ABORT_UNLESS(it != columnNameToIdx.end());
 

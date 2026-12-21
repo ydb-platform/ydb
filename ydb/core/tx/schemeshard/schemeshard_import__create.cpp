@@ -134,6 +134,14 @@ TString GetDatabase(TSchemeShard& ss) {
     return CanonizePath(ss.RootPathElements);
 }
 
+TMaybe<TPath> ResolveImportDatabase(TSchemeShard* schemeShard, TPathId databaseId) {
+    auto database = TPath::Init(databaseId, schemeShard);
+    if (database.IsResolved() && !database.IsDeleted() && !database.IsUnderDeleting()) {
+        return database;
+    }
+    return Nothing();
+}
+
 bool ShouldDelayObjectCreationOnError(
     NKikimrSchemeOp::EOperationType operationType,
     NKikimrScheme::EStatus status)
@@ -682,16 +690,27 @@ private:
         }
     }
 
-    void GetScheme(TImportInfo::TPtr importInfo, ui32 itemIdx, const TActorContext& ctx) {
+    void GetScheme(TImportInfo::TPtr importInfo, ui32 itemIdx, NIceDb::TNiceDb& db, const TActorContext& ctx) {
         Y_ABORT_UNLESS(itemIdx < importInfo->Items.size());
         auto& item = importInfo->Items.at(itemIdx);
+        const auto database = ResolveImportDatabase(Self, importInfo->DomainPathId);
+        if (!database) {
+            return CancelAndPersist(db, importInfo, itemIdx, "Import database no longer exists", "cannot get scheme");
+        }
 
         YDB_LOG_INFO("TImport::TTxProgress: Get scheme",
             {"info", importInfo->ToString()},
             {"item", item.ToString(itemIdx)},
         );
 
-        item.SchemeGetter = ctx.RegisterWithSameMailbox(CreateSchemeGetter(Self->SelfId(), importInfo, itemIdx, item.ExportItemIV));
+        if (!Self->ImportSchemeGetterContext) {
+            // Getters share SchemeShard's mailbox. Resolve the current path because rollback can replace it.
+            Self->ImportSchemeGetterContext = std::make_shared<TImportSchemeGetterContext>([schemeShard = Self](TPathId databaseId) {
+                return ResolveImportDatabase(schemeShard, databaseId).Defined();
+            });
+        }
+        item.SchemeGetter = ctx.RegisterWithSameMailbox(CreateSchemeGetter(
+            Self->SelfId(), importInfo, itemIdx, item.ExportItemIV, database->PathString(), Self->ImportSchemeGetterContext));
         Self->RunningImportSchemeGetters.emplace(item.SchemeGetter);
     }
 
@@ -1854,7 +1873,7 @@ private:
                     if (!Self->TableProfilesLoaded) {
                         Self->WaitForTableProfiles(Id, itemIdx);
                     } else {
-                        GetScheme(importInfo, itemIdx, ctx);
+                        GetScheme(importInfo, itemIdx, db, ctx);
                     }
                     break;
 
@@ -2002,22 +2021,24 @@ private:
             return;
         }
 
-        NIceDb::TNiceDb db(txc.DB);
-
         auto& item = importInfo->Items.at(msg.ItemIdx);
-        Self->RunningImportSchemeGetters.erase(std::exchange(item.SchemeGetter, {}));
-
-        if (importInfo->State == EState::Cancelled || importInfo->State == EState::Done) {
-            // A late getter reply must not resurrect a finished import
-            YDB_LOG_DEBUG("TImport::TTxProgress: OnSchemeResult dropped, import is finished",
+        if (importInfo->State != EState::Waiting || item.SchemeGetter != SchemeResult->Sender) {
+            Self->RunningImportSchemeGetters.erase(SchemeResult->Sender);
+            YDB_LOG_DEBUG("TImport::TTxProgress: OnSchemeResult ignored stale getter reply",
                 {"id", msg.ImportId},
                 {"item", msg.ItemIdx},
+                {"sender", SchemeResult->Sender},
             );
             return;
         }
+        Self->RunningImportSchemeGetters.erase(std::exchange(item.SchemeGetter, {}));
 
+        NIceDb::TNiceDb db(txc.DB);
         if (!msg.Success) {
             return CancelAndPersist(db, importInfo, msg.ItemIdx, msg.Error, "cannot get scheme");
+        }
+        if (!ResolveImportDatabase(Self, importInfo->DomainPathId)) {
+            return CancelAndPersist(db, importInfo, msg.ItemIdx, "Import database no longer exists", "cannot get scheme");
         }
 
         if (IsCreatedByQuery(item)) {

@@ -354,6 +354,48 @@ public:
         return TableId;
     }
 
+    THolder<TEvDataShard::TEvBuildIndexCreateRequest> MakeDefaultScan(ui64 round, const TRowVersion& snapshot) {
+        auto request = MakeHolder<TEvDataShard::TEvBuildIndexCreateRequest>();
+        auto& record = request->Record;
+        record.SetId(BuildId);
+        record.SetTabletId(GetShardId());
+        record.SetOwnerId(TableId.PathId.OwnerId);
+        record.SetPathId(TableId.PathId.LocalPathId);
+        record.SetDatabaseName("/Root");
+        record.SetTargetName("/Root/Table");
+        record.SetSeqNoGeneration(1);
+        record.SetSeqNoRound(round);
+        record.SetSnapshotStep(snapshot.Step);
+        record.SetSnapshotTxId(snapshot.TxId);
+        FirstShard().GetUserTables().at(TableId.PathId.LocalPathId)->Range.Serialize(*record.MutableKeyRange());
+
+        auto* column = record.MutableColumnBuildSettings()->add_column();
+        column->SetColumnName("value");
+        auto* literal = column->mutable_default_from_literal();
+        literal->mutable_type()->set_type_id(Ydb::Type::UINT32);
+        literal->mutable_value()->set_uint32_value(555);
+        return request;
+    }
+
+    NKikimrTxDataShard::TEvBuildIndexProgressResponse SendAndWait(
+        THolder<TEvDataShard::TEvBuildIndexCreateRequest> request, TActorId sender = {})
+    {
+        const auto buildId = request->Record.GetId();
+        const auto round = request->Record.GetSeqNoRound();
+        std::optional<NKikimrTxDataShard::TEvBuildIndexProgressResponse> response;
+        auto observe = Runtime.AddObserver<TEvDataShard::TEvBuildIndexProgressResponse>([&](const auto& event) {
+            const auto& record = event->Get()->Record;
+            if (record.GetId() == buildId && record.GetRequestSeqNoRound() == round
+                && record.GetStatus() != NKikimrIndexBuilder::IN_PROGRESS)
+            {
+                response = record;
+            }
+        });
+        Runtime.SendToPipe(GetShardId(), sender ? sender : Runtime.AllocateEdgeActor(), request.Release(), 0, GetPipeConfigWithRetries());
+        Runtime.WaitFor("column scan response", [&] { return response.has_value(); }, TDuration::Seconds(10));
+        return *response;
+    }
+
     TRowVersion TakeSnapshot() {
         return CreateVolatileSnapshot(Server, {"/Root/Table"});
     }
@@ -525,21 +567,6 @@ public:
         return request;
     }
 
-    NKikimrTxDataShard::TEvBuildIndexProgressResponse SendAndWait(THolder<TEvDataShard::TEvBuildIndexCreateRequest> request) {
-        const auto round = request->Record.GetSeqNoRound();
-        std::optional<NKikimrTxDataShard::TEvBuildIndexProgressResponse> response;
-        auto observe = Runtime.AddObserver<TEvDataShard::TEvBuildIndexProgressResponse>([&](const auto& event) {
-            const auto& record = event->Get()->Record;
-            if (record.GetId() == BuildId && record.GetRequestSeqNoRound() == round
-                && record.GetStatus() != NKikimrIndexBuilder::IN_PROGRESS)
-            {
-                response = record;
-            }
-        });
-        Runtime.SendToPipe(GetShardId(), Runtime.AllocateEdgeActor(), request.Release(), 0, GetPipeConfigWithRetries());
-        Runtime.WaitFor("generated scan response", [&] { return response.has_value(); }, TDuration::Seconds(10));
-        return *response;
-    }
 
 private:
     static NKikimrSchemeOp::TDefaultExpressionColumnDescription MakeExpression() {
@@ -551,6 +578,103 @@ private:
         return expression;
     }
 };
+
+void CheckDeferredOrdinaryRound(bool completed, bool acceptNewerRound) {
+    constexpr ui64 buildId = 42;
+    constexpr ui64 txId = 1001;
+    TFillIfUnsetTest test(2);
+    test.InsertKeys({100});
+    const auto snapshot = test.TakeSnapshot();
+    auto& runtime = test.Runtime;
+    auto& shard = test.FirstShard();
+    const auto client = runtime.AllocateEdgeActor();
+    TBlockEvents<TUpload> uploads(runtime);
+
+    runtime.SendToPipe(test.GetShardId(), client, test.MakeDefaultScan(1, snapshot).Release(), 0, GetPipeConfigWithRetries());
+    runtime.WaitFor("original ordinary scan upload", [&] { return uploads.size() == 1; }, TDuration::Seconds(10));
+    TString terminal;
+    if (completed) {
+        uploads.Unblock();
+        runtime.WaitFor("original terminal response persisted", [&] {
+            return shard.GetBuildIndexScanManager().GetScans().at(buildId).ResponseType
+                == static_cast<ui32>(NDataShard::EBuildIndexEventType::SecondaryIndexResponseFinal);
+        }, TDuration::Seconds(10));
+        terminal = test.SendAndWait(test.MakeDefaultScan(1, snapshot), client).SerializeAsString();
+    }
+
+    TBlockEvents<TEvTxProcessing::TEvReadSet> readSets(runtime, [](const auto& event) {
+        return event->Get()->Record.GetTxId() == txId
+            && !(event->Get()->Record.GetFlags() & NKikimrTx::TEvReadSet::FLAG_NO_DATA);
+    });
+    test.StartVolatileWrite(txId, {{100, 999}});
+    runtime.WaitFor("volatile write decisions", [&] { return readSets.size() >= 2; }, TDuration::Seconds(10));
+    UNIT_ASSERT(shard.GetVolatileTxManager().HasVolatileTxsAtSnapshot(TRowVersion::Max()));
+    UNIT_ASSERT(!shard.GetVolatileTxManager().HasVolatileTxsAtSnapshot(snapshot));
+
+    // Use the same pipe to order this rejection after the preceding scan request.
+    auto synchronize = [&] {
+        auto barrier = test.MakeDefaultScan(1, snapshot);
+        barrier->Record.SetId(buildId + 1);
+        barrier->Record.MutableColumnBuildSettings()->mutable_column(0)->mutable_default_from_expression();
+        const auto response = test.SendAndWait(std::move(barrier), client);
+        UNIT_ASSERT_VALUES_EQUAL_C(response.GetStatus(), NKikimrIndexBuilder::BAD_REQUEST, response.DebugString());
+    };
+    ui32 deferredDeliveries = 0;
+    std::optional<NKikimrTxDataShard::TEvBuildIndexProgressResponse> deferredResponse;
+    auto observeRequests = runtime.AddObserver<TEvDataShard::TEvBuildIndexCreateRequest>([&](const auto& event) {
+        const auto& record = event->Get()->Record;
+        deferredDeliveries += record.GetId() == buildId && record.GetSeqNoRound() == 2;
+    });
+    auto observeResponses = runtime.AddObserver<TEvDataShard::TEvBuildIndexProgressResponse>([&](const auto& event) {
+        const auto& record = event->Get()->Record;
+        if (record.GetId() == buildId && record.GetRequestSeqNoRound() == 2) {
+            deferredResponse = record;
+        }
+    });
+
+    // A nonexistent snapshot defers first, then fails validation after the write commits.
+    runtime.SendToPipe(test.GetShardId(), client, test.MakeDefaultScan(2, TRowVersion::Max()).Release(), 0, GetPipeConfigWithRetries());
+    synchronize();
+    UNIT_ASSERT_VALUES_EQUAL(deferredDeliveries, 1u);
+    UNIT_ASSERT(!deferredResponse);
+    const auto& original = shard.GetBuildIndexScanManager().GetScans().at(buildId);
+    UNIT_ASSERT_VALUES_EQUAL(original.SeqNoRound, 1u);
+    UNIT_ASSERT_VALUES_EQUAL(shard.GetScanManager().Get(buildId)->SeqNo.Round, 1u);
+    if (completed) {
+        UNIT_ASSERT_VALUES_EQUAL(original.FinalProgressRecordSerialized, terminal);
+        UNIT_ASSERT_VALUES_EQUAL(test.SendAndWait(test.MakeDefaultScan(1, snapshot), client).SerializeAsString(), terminal);
+    }
+
+    if (acceptNewerRound) {
+        runtime.SendToPipe(test.GetShardId(), client, test.MakeDefaultScan(3, snapshot).Release(), 0, GetPipeConfigWithRetries());
+        synchronize();
+        UNIT_ASSERT_VALUES_EQUAL(shard.GetScanManager().Get(buildId)->SeqNo.Round, 3u);
+        UNIT_ASSERT_VALUES_EQUAL(shard.GetBuildIndexScanManager().GetScans().at(buildId).SeqNoRound, 3u);
+    }
+
+    readSets.Stop().Unblock();
+    test.WaitVolatileWrite();
+    runtime.WaitFor("deferred scan request resumed", [&] { return deferredDeliveries == 2; }, TDuration::Seconds(10));
+    synchronize();
+    UNIT_ASSERT_VALUES_EQUAL(shard.GetBuildIndexScanManager().GetScans().at(buildId).SeqNoRound, acceptNewerRound ? 3u : 1u);
+    if (acceptNewerRound) {
+        UNIT_ASSERT(!deferredResponse); // The resumed round 2 is now stale.
+    } else {
+        UNIT_ASSERT(deferredResponse);
+        UNIT_ASSERT_VALUES_EQUAL_C(deferredResponse->GetStatus(), NKikimrIndexBuilder::BAD_REQUEST, deferredResponse->DebugString());
+        UNIT_ASSERT_STRING_CONTAINS(deferredResponse->DebugString(), "Unknown snapshot");
+    }
+
+    uploads.Stop().Unblock();
+    const auto acceptedRound = acceptNewerRound ? 3u : 1u;
+    const auto response = test.SendAndWait(test.MakeDefaultScan(acceptedRound, snapshot), client);
+    UNIT_ASSERT_VALUES_EQUAL_C(response.GetStatus(), NKikimrIndexBuilder::DONE, response.DebugString());
+    if (completed && !acceptNewerRound) {
+        UNIT_ASSERT_VALUES_EQUAL(response.SerializeAsString(), terminal);
+        test.RestartShard();
+        UNIT_ASSERT_VALUES_EQUAL(test.SendAndWait(test.MakeDefaultScan(1, snapshot)).SerializeAsString(), terminal);
+    }
+}
 
 void CheckFillWaitsForVolatileWrite(bool commit) {
     TFillIfUnsetTest test(2);
@@ -601,6 +725,14 @@ void CheckFillWaitsForVolatileWrite(bool commit) {
 } // namespace
 
 Y_UNIT_TEST_SUITE(DataShardFillIfUnset) {
+    Y_UNIT_TEST_TWIN(DeferredOrdinaryRoundPreservesActiveScan, AcceptNewerRound) {
+        CheckDeferredOrdinaryRound(false, AcceptNewerRound);
+    }
+
+    Y_UNIT_TEST_TWIN(DeferredOrdinaryRoundPreservesTerminalResponse, AcceptNewerRound) {
+        CheckDeferredOrdinaryRound(true, AcceptNewerRound);
+    }
+
     Y_UNIT_TEST_TWIN(GeneratedScanRejectsMixedColumnBuilds, ExpressionFirst) {
         TGeneratedColumnScanTest test;
         auto request = test.MakeScan();

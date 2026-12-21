@@ -1017,12 +1017,7 @@ public:
             }
         }
 
-        Self->HandleSafe(Ev, ctx);
-
-        // A volatile snapshot wait consumes Ev. Rejected requests leave it intact,
-        // and may leave an older scan running under the same build id.
-        const auto& scanManager = Self->GetScanManager();
-        if (Ev && (!scanManager.Has(buildId) || scanManager.Get(buildId)->SeqNo != requested)) {
+        if (Self->HandleSafe(Ev, ctx) != EBuildIndexScanStartResult::Accepted) {
             return true;
         }
 
@@ -1149,7 +1144,9 @@ static TString ValidateGeneratedColumnBuild(const TUserTable& table,
     return {};
 }
 
-void TDataShard::HandleSafe(TEvDataShard::TEvBuildIndexCreateRequest::TPtr& ev, const TActorContext& ctx) {
+TDataShard::EBuildIndexScanStartResult TDataShard::HandleSafe(
+    TEvDataShard::TEvBuildIndexCreateRequest::TPtr& ev, const TActorContext& ctx)
+{
     auto& request = ev->Get()->Record;
     const ui64 buildIndexId = request.GetId();
     const auto& columns = request.GetColumnBuildSettings();
@@ -1178,7 +1175,7 @@ void TDataShard::HandleSafe(TEvDataShard::TEvBuildIndexCreateRequest::TPtr& ev, 
         // Note: it's very unlikely that we have volatile txs before this snapshot
         if (!generated && VolatileTxManager.HasVolatileTxsAtSnapshot(rowVersion)) {
             VolatileTxManager.AttachWaitingSnapshotEvent(rowVersion, std::unique_ptr<IEventHandle>(ev.Release()));
-            return;
+            return EBuildIndexScanStartResult::Deferred;
         }
 
         auto badRequest = [&](const TString& error) {
@@ -1213,7 +1210,7 @@ void TDataShard::HandleSafe(TEvDataShard::TEvBuildIndexCreateRequest::TPtr& ev, 
             badRequest(TStringBuilder() << "Unknown table id: " << tableId.PathId.LocalPathId);
         }
         if (trySendBadRequest()) {
-            return;
+            return EBuildIndexScanStartResult::Rejected;
         }
 
         const auto& userTable = *GetUserTables().at(tableId.PathId.LocalPathId);
@@ -1260,13 +1257,13 @@ void TDataShard::HandleSafe(TEvDataShard::TEvBuildIndexCreateRequest::TPtr& ev, 
         }
 
         if (trySendBadRequest()) {
-            return;
+            return EBuildIndexScanStartResult::Rejected;
         }
 
         // 3. Creating scan
         if (generated) {
             if (const auto* active = GetScanManager().Get(buildIndexId); active && active->SeqNo == seqNo) {
-                return;
+                return EBuildIndexScanStartResult::Accepted;
             }
 
             auto scan = MakeHolder<TGeneratedColumnScan>(buildIndexId, request.GetDatabaseName(),
@@ -1274,11 +1271,11 @@ void TDataShard::HandleSafe(TEvDataShard::TEvBuildIndexCreateRequest::TPtr& ev, 
                 requestedRange, columns, userTable, tags, request.GetScanSettings());
             if (scan->ReportPreparationError(response->Record)) {
                 ctx.Send(ev->Sender, std::move(response));
-                return;
+                return EBuildIndexScanStartResult::Rejected;
             }
 
             StartScan(this, TAutoPtr<NTable::IScan>(scan.Release()), buildIndexId, seqNo, rowVersion, userTable.LocalTid);
-            return;
+            return EBuildIndexScanStartResult::Accepted;
         }
 
         TAutoPtr<NTable::IScan> scan = CreateBuildIndexScan(buildIndexId,
@@ -1295,8 +1292,10 @@ void TDataShard::HandleSafe(TEvDataShard::TEvBuildIndexCreateRequest::TPtr& ev, 
             request.GetScanSettings());
 
         StartScan(this, std::move(scan), buildIndexId, seqNo, rowVersion, userTable.LocalTid);
+        return EBuildIndexScanStartResult::Accepted;
     } catch (const std::exception& exc) {
         FailScan<TEvDataShard::TEvBuildIndexProgressResponse>(buildIndexId, TabletID(), ev->Sender, seqNo, exc, "TBuildIndexScan");
+        return EBuildIndexScanStartResult::Rejected;
     }
 }
 

@@ -33,9 +33,9 @@ namespace {
 struct TJoinTestData {
     TJoinTestData() {
         Setup->Alloc.SetLimit(1);
-        Setup->Alloc.Ref().SetIncreaseMemoryLimitCallback([&](ui64 limit, ui64 required) {
-            auto newLimit = std::max(required, limit);
-            Setup->Alloc.SetLimit(newLimit);
+        // The allocator stays in place when TJoinTestData is moved into Test().
+        Setup->Alloc.Ref().SetIncreaseMemoryLimitCallback([&alloc = Setup->Alloc](ui64 limit, ui64 required) {
+            alloc.SetLimit(std::max(required, limit));
         });
     }
 
@@ -3342,6 +3342,221 @@ Y_UNIT_TEST_SUITE(TDqHashJoinDispatchTest) {
 }
 
 Y_UNIT_TEST_SUITE(TDqHashJoinBasicTest) {
+    Y_UNIT_TEST_TWIN(TestAnyJoinSides, BlockJoin) {
+        for (const auto side : {EBuildSide::Right, EBuildSide::Left}) {
+            for (const auto any : {EAnyJoinSettings::Left, EAnyJoinSettings::Right, EAnyJoinSettings::Both}) {
+                TJoinTestData td;
+                auto& setup = *td.Setup;
+                td.Kind = EJoinKind::Inner;
+                td.JoinSettings.BuildSide = side;
+                td.JoinSettings.Any = any;
+                td.BlockSize = 1;
+                td.Left = ConvertVectorsToTuples(setup, TVector<ui64>{1, 2, 1}, TVector<ui64>{10, 20, 11});
+                td.Right = ConvertVectorsToTuples(setup, TVector<ui64>{1, 1, 2, 1}, TVector<ui64>{30, 31, 40, 32});
+
+                TVector<ui64> keys = {2}, left = {20}, right = {40};
+                for (ui64 l = 10; l <= (IsAnyJoinLeft(any) ? 10 : 11); ++l) {
+                    for (ui64 r = 30; r <= (IsAnyJoinRight(any) ? 30 : 32); ++r) {
+                        keys.push_back(1);
+                        left.push_back(l);
+                        right.push_back(r);
+                    }
+                }
+                td.Result = ConvertVectorsToTuples(setup, keys, left, keys, right);
+                Test(std::move(td), BlockJoin);
+            }
+        }
+    }
+
+    Y_UNIT_TEST_TWIN(TestAnyJoinPreservedRows, BlockJoin) {
+        using TKeys = TVector<std::optional<ui64>>;
+        for (const auto side : {EBuildSide::Right, EBuildSide::Left}) {
+            for (const auto kind : {EJoinKind::Left, EJoinKind::LeftSemi, EJoinKind::LeftOnly}) {
+                for (const bool equalNulls : {false, true}) {
+                    TJoinTestData td;
+                    auto& setup = *td.Setup;
+                    td.Kind = kind;
+                    td.JoinSettings.BuildSide = side;
+                    td.JoinSettings.Any = EAnyJoinSettings::Both;
+                    if (equalNulls) {
+                        td.JoinSettings.EqualNullsKeys = {0};
+                    }
+                    const auto null = std::nullopt;
+                    td.Left = ConvertVectorsToTuples(setup, TKeys{1, 2, null, 2, 1, null}, TVector<ui64>{1, 2, 3, 4, 5, 6});
+                    td.Right = ConvertVectorsToTuples(setup, TKeys{1, null, 1, null}, TVector<ui64>{7, 8, 9, 10});
+                    if (kind == EJoinKind::Left) {
+                        td.Result = equalNulls
+                            ? ConvertVectorsToTuples(setup, TKeys{1, 2, null}, TVector<ui64>{1, 2, 3},
+                                                     TKeys{1, null, null}, TKeys{7, null, 8})
+                            : ConvertVectorsToTuples(setup, TKeys{1, 2, null, null}, TVector<ui64>{1, 2, 3, 6},
+                                                     TKeys{1, null, null, null}, TKeys{7, null, null, null});
+                    } else if (kind == EJoinKind::LeftSemi) {
+                        td.Result = equalNulls
+                            ? ConvertVectorsToTuples(setup, TKeys{1, null}, TVector<ui64>{1, 3})
+                            : ConvertVectorsToTuples(setup, TKeys{1}, TVector<ui64>{1});
+                    } else {
+                        td.Result = equalNulls
+                            ? ConvertVectorsToTuples(setup, TKeys{2}, TVector<ui64>{2})
+                            : ConvertVectorsToTuples(setup, TKeys{2, null, null}, TVector<ui64>{2, 3, 6});
+                    }
+                    Test(std::move(td), BlockJoin);
+                }
+            }
+        }
+    }
+
+    Y_UNIT_TEST_TWIN(TestAnyJoinVariableKeys, BlockJoin) {
+        for (const bool spill : {false, true}) {
+            TJoinTestData td;
+            auto& setup = *td.Setup;
+            td.Kind = EJoinKind::Inner;
+            td.JoinSettings.Any = EAnyJoinSettings::Both;
+            td.LeftKeyColmns = td.RightKeyColmns = {0, 1};
+            const TString prefix(100, 'x');
+            TVector<TString> first, second;
+            constexpr int keyCount = 32 * 63;
+            for (int i = 0; i < keyCount * 4; ++i) {
+                first.push_back(prefix + ToString(i % 32));
+                second.push_back(prefix + ToString(i % 63));
+            }
+            td.Left = ConvertVectorsToTuples(setup, first, second);
+            td.Right = ConvertVectorsToTuples(setup, first, second);
+            first.resize(keyCount);
+            second.resize(keyCount);
+            td.Result = ConvertVectorsToTuples(setup, first, second, first, second);
+            if (spill) {
+                td.JoinMemoryConstraint = 1_MB;
+                td.ExpectsSpilling = true;
+            }
+            Test(std::move(td), BlockJoin);
+        }
+    }
+
+    Y_UNIT_TEST_QUAD(TestAnyJoinSpillsProbeWithTinyBuild, BlockJoin, SlowSpiller) {
+        TJoinTestData td;
+        td.Kind = EJoinKind::LeftOnly;
+        td.JoinSettings.Any = EAnyJoinSettings::Left;
+        td.JoinMemoryConstraint = 1_MB;
+        td.ExpectsSpilling = true;
+        // A single build row cannot trigger regular join spilling. Every other
+        // key is unmatched and appears twice, with a different payload. The probe
+        // side has to fill whole spilling pages in every bucket.
+        constexpr ui64 keyCount = 1 << 17;
+        TVector<ui64> keys, values;
+        for (ui64 i = 0; i < 2 * keyCount; ++i) {
+            keys.push_back(i % keyCount);
+            values.push_back(i);
+        }
+        td.Left = ConvertVectorsToTuples(*td.Setup, keys, values);
+        td.Right = ConvertVectorsToTuples(*td.Setup, TVector<ui64>{0}, TVector<ui64>{0});
+        keys.resize(keyCount);
+        keys.erase(keys.begin());
+        td.Result = ConvertVectorsToTuples(*td.Setup, keys, keys);
+        if (SlowSpiller) {
+            TestWithSlowSpiller(std::move(td), BlockJoin);
+        } else {
+            Test(std::move(td), BlockJoin);
+        }
+    }
+
+    TVector<ui64> FirstKeys(ui64 count) {
+        TVector<ui64> keys(count);
+        std::iota(keys.begin(), keys.end(), 0);
+        return keys;
+    }
+
+    struct TAnyJoinTestSource {
+        THolder<NPackedTuple::TTupleLayout> Layout = NPackedTuple::TTupleLayout::Create({
+            {.Role = NPackedTuple::EColumnRole::Key, .DataSize = sizeof(ui64)}});
+        TMKQLDeque<TPackResult> Pages;
+
+        void AddKeys(ui32 count, bool collide = false) {
+            const TVector<ui64> keys = FirstKeys(count);
+            const ui8* columns[] = {reinterpret_cast<const ui8*>(keys.data())};
+            const ui8* valid[] = {nullptr};
+            auto& page = Pages.emplace_back();
+            page.NTuples = count;
+            page.PackedTuples.resize(count * Layout->TotalRowSize);
+            Layout->Pack(columns, valid, page.PackedTuples.data(), page.Overflow, 0, count);
+            if (collide) {
+                for (ui32 i = 0; i < count; ++i) {
+                    WriteUnaligned<ui32>(page.PackedTuples.data() + i * Layout->TotalRowSize, 0);
+                }
+            }
+        }
+
+        FetchResult<TPackResult> FetchRow() {
+            if (auto page = GetFrontOrNull(Pages)) {
+                return One<TPackResult>{std::move(*page)};
+            }
+            return Finish{};
+        }
+
+        TVector<ui64> FetchDistinctKeys(const std::shared_ptr<TControlledWriteSpiller>& spiller, bool lowMemory) {
+            constexpr TSpillerSettings settings{.Buckets = 8, .BucketSizeBytes = 128, .SpillingPagesAtTime = 2};
+            NJoinPackedTuples::TAnyRows<settings> distinct(spiller, Layout.Get());
+            TVector<ui64> keys;
+            for (;;) {
+                auto page = distinct.FetchRow(*this, [&] { return lowMemory; });
+                if (std::holds_alternative<Finish>(page)) {
+                    break;
+                }
+                if (std::holds_alternative<Yield>(page)) {
+                    spiller->CompletePendingPuts();
+                    continue;
+                }
+                for (auto row : GetPayload(page)) {
+                    keys.push_back(ReadUnaligned<ui64>(row.PackedData + Layout->KeyColumnsOffset));
+                }
+            }
+            Sort(keys);
+            return keys;
+        }
+    };
+
+    Y_UNIT_TEST(TestAnyRowsSpillCollidingKeys) {
+        TScopedAlloc alloc(__LOCATION__);
+        TAnyJoinTestSource source;
+        // All rows land in one bucket, which spills, and their hashes collide.
+        source.AddKeys(32, /*collide=*/true);
+        source.AddKeys(64, /*collide=*/true);
+        auto spiller = std::make_shared<TControlledWriteSpiller>(CreateMockSpiller());
+        UNIT_ASSERT_VALUES_EQUAL(source.FetchDistinctKeys(spiller, /*lowMemory=*/true), FirstKeys(64));
+        UNIT_ASSERT_GT(spiller->TotalPuts(), 0u);
+        UNIT_ASSERT_LE(spiller->MaxPendingPuts(), 2u);
+    }
+
+    Y_UNIT_TEST(TestAnyRowsDedupInMemory) {
+        TScopedAlloc alloc(__LOCATION__);
+        TAnyJoinTestSource source;
+        source.AddKeys(5000);
+        source.AddKeys(5000);
+        auto spiller = std::make_shared<TControlledWriteSpiller>(CreateMockSpiller());
+        UNIT_ASSERT_VALUES_EQUAL(source.FetchDistinctKeys(spiller, /*lowMemory=*/false), FirstKeys(5000));
+        UNIT_ASSERT_VALUES_EQUAL(spiller->TotalPuts(), 0u);
+    }
+
+    Y_UNIT_TEST_TWIN(TestAnyJoinResumeProbe, BlockJoin) {
+        auto td = HighFanoutInnerJoinTestData();
+        td.JoinSettings.Any = EAnyJoinSettings::Left;
+        td.Left = ConvertVectorsToTuples(*td.Setup, TVector<ui64>{1, 1},
+                                         TVector<TString>{TString(HighFanoutValueSize, 'P'), "duplicate"});
+        Test(std::move(td), BlockJoin);
+    }
+
+    Y_UNIT_TEST_TWIN(TestAnyJoinRejectsFilters, BlockJoin) {
+        auto td = LeftFilterInnerTestData();
+        td.JoinSettings.Any = EAnyJoinSettings::Right;
+        UNIT_ASSERT_EXCEPTION_CONTAINS(Test(std::move(td), BlockJoin), yexception,
+                                       "ANY join does not support join filters");
+    }
+
+    Y_UNIT_TEST_TWIN(TestAnyJoinRejectsMark, BlockJoin) {
+        auto td = MarkJoinTwoValuedTestData();
+        td.JoinSettings.Any = EAnyJoinSettings::Right;
+        UNIT_ASSERT_EXCEPTION_CONTAINS(Test(std::move(td), BlockJoin), yexception, "mark join does not support ANY");
+    }
+
     Y_UNIT_TEST(TestSerializedListKeySpilling) {
         Test(SerializedListKeySpillingTestData(), false);
     }

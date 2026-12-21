@@ -224,11 +224,13 @@ namespace NKikimr {
     void TSyncNeighbors::ApplyChanges(
             const TVDiskID& vDiskId,
             const NSyncer::TPeerSyncState& peerSyncState,
+            TInstant now,
+            TMonotonic monotonicNow,
             TDuration syncTimeInterval) {
-        TInstant schTime = TAppData::TimeProvider->Now() + syncTimeInterval;
         NSyncer::TPeerSyncState &ref = Neighbors[vDiskId].Get().PeerSyncState;
         ref = peerSyncState;
-        ref.SchTime = schTime;
+        ref.SchTime = now + syncTimeInterval;
+        ref.SchTimeMonotonic = monotonicNow + syncTimeInterval;
     }
 
     ////////////////////////////////////////////////////////////////////////////

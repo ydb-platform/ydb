@@ -6,7 +6,6 @@
 /// Header containing options for @ref NYT::IClient methods.
 
 #include "common.h"
-#include "config.h"
 #include "format.h"
 #include "public.h"
 #include "retry_policy.h"
@@ -1214,6 +1213,13 @@ struct TCreateClientOptions
     using TSelf = TCreateClientOptions;
     /// @endcond
 
+    TCreateClientOptions() noexcept;
+    TCreateClientOptions(const TCreateClientOptions&);
+    TCreateClientOptions(TCreateClientOptions&&) noexcept;
+    TCreateClientOptions& operator=(const TCreateClientOptions&);
+    TCreateClientOptions& operator=(TCreateClientOptions&&) noexcept;
+    ~TCreateClientOptions();
+
     /// @brief Impersonated user name.
     ///
     /// If authenticated user is allowed to impersonate other YT users (e.g. yql_agent), this field may be used to override user name.
@@ -1275,7 +1281,8 @@ struct TCreateClientOptions
     /// The config contains implementation parameters such as connection timeouts,
     /// access token, api version and more.
     /// @see NYT::TConfig
-    FLUENT_FIELD_DEFAULT(TConfigPtr, Config, nullptr);
+    TConfigPtr Config_;
+    TSelf& Config(const TConfigPtr& value);
 
     /// @brief Proxy Address to be used for connection
     FLUENT_FIELD_OPTION(TString, ProxyAddress);

@@ -10,6 +10,7 @@
 || Название параметра в конфигурации | Название параметра в Hive web-viewer | Формат | Описание | Значение по умолчанию ||
 || `max_tablets_scheduled` | MaxTabletsScheduled | Целое число | Максимальное число таблеток, одновременно находящихся в процессе старта на одном узле. | 100 ||
 || `max_boot_batch_size` | MaxBootBatchSize | Целое число | Максимальное число таблеток из [очереди запуска](../../contributor/hive-booting.md#bootqueue) Hive, обрабатываемых за раз. | 1000 ||
+|| `bridge_tablet_placement` | BridgeTabletPlacement | Перечисление | Определяет [размещение лидеров таблеток баз данных в режиме bridge](../../concepts/bridge.md#tablet-leader-placement). В установившемся режиме `PRIMARY_PILE_ONLY` разрешает запуск только в `PRIMARY`, а `ALL_SYNCHRONIZED_PILES` также разрешает запуск в `SYNCHRONIZED`. | `PRIMARY_PILE_ONLY` ||
 || `node_select_strategy` | NodeSelectStrategy | Перечисление | Стратегия выбора узла для запуска таблетки. Возможные варианты:
 
 - `HIVE_NODE_SELECT_STRATEGY_WEIGHTED_RANDOM` — взвешенно-случайный выбор на основе потребления;
@@ -43,6 +44,8 @@ default_tablet_preference:
 | Пустая секция ||
 || `system_category_id` | — | Целое число | При указании любого отличного от 0 числа, все координаторы и медиаторы по возможности запускаются в одном и том же датацентре. | 1 ||
 |# {wide-content}
+
+Чтобы проверить действующую политику размещения, откройте [Settings](../ydb-ui/hive.md#settings) в веб-интерфейсе нужного Hive и посмотрите текущее значение **BridgeTabletPlacement**. Если для этого Hive задано локальное значение, нажмите **Reset** рядом с параметром, чтобы вернуться к политике кластера.
 
 ### Пример
 
@@ -82,7 +85,7 @@ hive_config:
 || `min_cpuscatter_to_balance` | MinCPUScatterToBalance | Вещественное число | Порог метрики Scatter для ресурса CPU. | 0.5 ||
 || `min_memory_scatter_to_balance` | MinMemoryScatterToBalance | Вещественное число | Порог метрики Scatter для ресурса Memory.| 0.5  ||
 || `min_network_scatter_to_balance` | MinNetworkScatterToBalance | Вещественное число | Порог метрики Scatter для ресурса Network. | 0.5 ||
-|| `min_counter_scatter_to_balance` | MinCounterScatterToBalance | Вещественное число | Порог метрики Scatter для фиктивного ресурса [Counter](../../contributor/hive.md#counter). | 0.02 ||
+|| `min_counter_scatter_to_balance` | MinCounterScatterToBalance | Вещественное число | Порог метрики Scatter для фиктивного ресурса [Counter](../../contributor/hive.md#resources). | 0.02 ||
 || `min_node_usage_to_balance` | MinNodeUsageToBalance | Вещественное число | Потребление ресурсов на узле ниже данного значения приравнивается к данному значению. Используется для того, чтобы не балансировать таблетки между малозагруженными узлами. | 0.1 ||
 || `max_node_usage_to_kick` | MaxNodeUsageToKick | Вещественное число | Порог потребления ресурсов на узле для запуска emergency-автобалансировки. | 0.9 ||
 || `node_usage_range_to_kick` | NodeUsageRangeToKick | Вещественное число | Минимальная разница в уровне потребления ресурсов между узлами, ниже которой автобалансировка считается нецелесообразной. | 0.2 ||
@@ -191,7 +194,8 @@ Hive собирает с каждого узла [метрики потребл�
 - `HIVE_STORAGE_SELECT_STRATEGY_EXACT_MIN` — выбор группы с минимальным потреблением;
 - `HIVE_STORAGE_SELECT_STRATEGY_RANDOM_MIN_7P` — выбор случайной группы среди 7% групп с наименьшим потреблением;
 - `HIVE_STORAGE_SELECT_STRATEGY_RANDOM` — выбор случайной группы;
-- `HIVE_STORAGE_SELECT_STRATEGY_ROUND_ROBIN` — выбор группы внтури пула хранения по принципу [Round-robin](https://ru.wikipedia.org/wiki/Round-robin_(%D0%B0%D0%BB%D0%B3%D0%BE%D1%80%D0%B8%D1%82%D0%BC)).
+- `HIVE_STORAGE_SELECT_STRATEGY_ROUND_ROBIN` — выбор группы внутри пула хранения по принципу [Round-robin](https://ru.wikipedia.org/wiki/Round-robin_(%D0%B0%D0%BB%D0%B3%D0%BE%D1%80%D0%B8%D1%82%D0%BC)).
+
 | `HIVE_STORAGE_SELECT_STRATEGY_WEIGHTED_RANDOM` ||
 || `min_period_between_reassign` | MinPeriodBetweenReassign | Целое число секунд | Минимальный период времени между переназначениями групп хранения для каналов одной таблетки. | 300 ||
 || `storage_pool_fresh_period` | StoragePoolFreshPeriod | Целое число миллисекунд | Периодичность обновления информации о пулах хранения. | 60000 ||

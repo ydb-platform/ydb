@@ -127,24 +127,12 @@ TString FindBuildingIndex(const NYdb::NTable::TTableDescription& desc) {
     return {};
 }
 
-TString CheckTopic(bool rowConsistency, const NYdb::NTopic::TTopicDescription& description, bool switchover) {
+TString CheckTopic(bool rowConsistency, const NYdb::NTopic::TTopicDescription& description) {
     if (!rowConsistency) {
         return "Topic replication supports row consistency only";
     }
-    const auto& partitions = description.GetPartitions();
-    if (partitions.empty()) {
+    if (description.GetPartitions().empty()) {
         return "Source topic has no partitions";
-    }
-    if (switchover) {
-        // The creator compares the source graph with the existing destination.
-        return {};
-    }
-    const auto invalidPartition = FindIf(partitions, [&](const auto& partition) {
-        return !partition.GetActive() || partition.GetPartitionId() >= partitions.size()
-            || !partition.GetParentPartitionIds().empty() || !partition.GetChildPartitionIds().empty();
-    });
-    if (invalidPartition != partitions.end()) {
-        return "Topic replication requires unsplit contiguous partitions";
     }
     return {};
 }
@@ -336,7 +324,7 @@ class TTargetDiscoverer: public TDstSchemeTxActor<TTargetDiscoverer> {
                 {"path", path.first});
 
             if (IsReplication()) {
-                if (auto error = CheckTopic(AllowsTopicMirroring(), result.GetTopicDescription(), IsSwitchover(Config))) {
+                if (auto error = CheckTopic(AllowsTopicMirroring(), result.GetTopicDescription())) {
                     return RejectTarget(ev->Cookie, error);
                 }
                 if (TopicMirrorError) {

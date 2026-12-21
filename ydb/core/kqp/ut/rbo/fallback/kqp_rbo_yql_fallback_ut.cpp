@@ -342,6 +342,68 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         UNIT_ASSERT_VALUES_EQUAL(FormatResultSetYson(remaining.GetResultSet(0)), "[[2;[21]];[1;[10]]]");
     }
 
+    // FIXME: SQL translation moves ORDER BY to the named SELECT wrapper but leaves
+    // LIMIT/OFFSET on its input. Once ExtractLimit and ExtractOffset read them from
+    // TYqlSelectNode, require these results on the new RBO without fallback.
+    Y_UNIT_TEST_TWIN(NamedSelectOrderByLimit, FallbackToYql) {
+        NKikimrConfig::TAppConfig appConfig;
+        auto* config = appConfig.MutableTableServiceConfig();
+        config->SetEnableNewRBO(true);
+        config->SetEnableFallbackToYqlOptimizer(FallbackToYql);
+        config->SetEnableFallbackOnRowTables(false);
+        config->SetEnableFallbackOnDML(false);
+        config->SetEnableFallbackOnMultipleStatements(false);
+        TKikimrRunner kikimr(TKikimrSettings(appConfig).SetWithSampleTables(false));
+        CreateSimpleTable(kikimr);
+        auto db = kikimr.GetTableClient();
+        const auto execute = [&](const TString& query) {
+            // A compilation failure with retries disabled invalidates the session.
+            auto session = db.CreateSession().GetValueSync().GetSession();
+            return session.ExecuteDataQuery(query, TTxControl::BeginTx().CommitTx()).ExtractValueSync();
+        };
+        auto seed = execute("INSERT INTO t1 (a, b) VALUES (1, 20), (2, 30), (3, 10);");
+        UNIT_ASSERT_C(seed.IsSuccess(), seed.GetIssues().ToString());
+
+        const TVector<std::pair<TString, TString>> cases = {
+            {R"(
+                $max_key = (SELECT a FROM t1 ORDER BY a DESC LIMIT 1);
+                SELECT $max_key ?? 0;
+            )", "[[3]]"},
+            {R"(
+                $page = SELECT * FROM t1 ORDER BY b LIMIT 1 OFFSET 1;
+                SELECT a FROM $page;
+            )", "[[1]]"},
+            // Common subexpression elimination can share the input of these two SELECTs.
+            {R"(
+                $any = (SELECT a FROM t1 LIMIT 1);
+                $highest = (SELECT a FROM t1 ORDER BY a DESC LIMIT 1);
+                SELECT ($any IS NOT NULL), $highest ?? 0;
+            )", "[[%true;3]]"},
+        };
+        for (const auto& [query, expected] : cases) {
+            auto result = execute(query);
+            UNIT_ASSERT_VALUES_EQUAL_C(result.IsSuccess(), FallbackToYql, query << ": " << result.GetIssues().ToString());
+            UNIT_ASSERT_VALUES_EQUAL(HasFallbackIssue(result.GetIssues()), FallbackToYql);
+            UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "cannot preserve ORDER BY before LIMIT");
+            if (FallbackToYql) {
+                UNIT_ASSERT_VALUES_EQUAL_C(FormatResultSetYson(result.GetResultSet(0)), expected, query);
+            }
+        }
+
+        // A user-written subquery may limit its rows before the outer sort.
+        const TVector<std::pair<TString, TString>> supported = {
+            {"SELECT * FROM (SELECT a FROM t1 LIMIT 3) ORDER BY a DESC;", "[[3];[2];[1]]"},
+            {"SELECT * FROM (SELECT a FROM t1 ORDER BY a LIMIT 2) AS s ORDER BY a DESC;", "[[2];[1]]"},
+            {"SELECT a FROM t1 ORDER BY a DESC LIMIT 1;", "[[3]]"},
+        };
+        for (const auto& [query, expected] : supported) {
+            auto result = execute(query);
+            UNIT_ASSERT_C(result.IsSuccess(), query << ": " << result.GetIssues().ToString());
+            UNIT_ASSERT_C(!HasFallbackIssue(result.GetIssues()), query << ": " << result.GetIssues().ToString());
+            UNIT_ASSERT_VALUES_EQUAL_C(FormatResultSetYson(result.GetResultSet(0)), expected, query);
+        }
+    }
+
     Y_UNIT_TEST_QUAD(ViewIndexRowTableFallback, FallbackOnRowTables, FallbackToYql) {
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);

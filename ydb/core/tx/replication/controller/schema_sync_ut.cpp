@@ -42,6 +42,83 @@ void SeedObjects(TSchemaSyncEnv& env, ui64 rid) {
     ))", rid, rid, rid));
 }
 
+// An added index kind that is not followed must not fail the whole replication.
+void CheckUnsupportedAddedIndex(const TString& kind, bool strict = false) {
+    auto flags = TSchemaSyncEnv::DefaultFlags();
+    flags.SetEnableAsyncIndexReplication(true);
+    TSchemaSyncEnv env(true, flags, {
+        "CREATE TABLE `/Root/src/a` (key Uint32, value Utf8, PRIMARY KEY (key));",
+        "CREATE TABLE `/Root/src/b` (key Uint32, value Utf8, PRIMARY KEY (key));",
+    });
+    if (strict) {
+        env.Destination.GetRuntime().GetAppData().ReplicationConfig.SetSchemaSyncErrorPolicy(
+            NKikimrReplication::TReplicationDefaults::SCHEMA_SYNC_ERROR_POLICY_FAIL_REPLICATION);
+    }
+    env.ExecData(env.Source, R"(
+        UPSERT INTO `/Root/src/a` (key, value) VALUES (1u, "a1"u);
+        UPSERT INTO `/Root/src/b` (key, value) VALUES (1u, "b1"u);
+    )");
+
+    const auto waitFor = [&](TStringBuf what, auto&& pred) {
+        env.WaitFor([&] {
+            const auto desc = env.Describe();
+            UNIT_ASSERT_C(!desc.GetState().HasError(), desc.ShortDebugString());
+            return pred(desc);
+        }, what);
+    };
+    const auto rows = [&](const TString& table, const TString& expected) {
+        return [&env, table, expected](const auto&) { return env.Read(env.Destination, table) == expected; };
+    };
+
+    waitFor("initial rows of a", rows("/Root/dst/a", R"([[[1u];["a1"]]])"));
+    waitFor("initial rows of b", rows("/Root/dst/b", R"([[[1u];["b1"]]])"));
+
+    const TString alter = TStringBuilder() << "ALTER TABLE `/Root/src/a` ADD INDEX by_value "
+        << kind << " ON (value);";
+    NYdb::NTable::TTableClient client(env.Source.GetDriver());
+    auto session = env.Source.RunCall([&] { return client.CreateSession().GetValueSync().GetSession(); });
+    for (int i = 0;; ++i) {
+        // the table can still be under the changefeed's operation
+        const auto result = env.Source.RunCall([&] { return session.ExecuteSchemeQuery(alter).GetValueSync(); });
+        if (result.IsSuccess()) {
+            break;
+        }
+        UNIT_ASSERT_C(i < 100, result.GetIssues().ToString());
+        Sleep(TDuration::MilliSeconds(100));
+    }
+
+    env.ExecData(env.Source, R"(
+        UPSERT INTO `/Root/src/a` (key, value) VALUES (2u, "a2"u);
+        UPSERT INTO `/Root/src/b` (key, value) VALUES (2u, "b2"u);
+    )");
+    if (strict) {
+        env.WaitFor([&] {
+            const auto desc = env.Describe();
+            return desc.GetState().HasError() && desc.ShortDebugString().Contains(kind == "GLOBAL SYNC"
+                ? "ADD SYNC INDEX replication requires global consistency"
+                : "ADD INDEX replication is not supported: by_value");
+        }, "replication error");
+        return;
+    }
+    waitFor("the index in not_replicated", [](const auto& desc) {
+        const auto& notReplicated = desc.GetSchemaSync().GetNotReplicated();
+        return notReplicated.size() == 1 && notReplicated[0] == "/Root/src/a/by_value";
+    });
+    waitFor("post-DDL rows of a", rows("/Root/dst/a", R"([[[1u];["a1"]];[[2u];["a2"]]])"));
+    waitFor("post-DDL rows of b", rows("/Root/dst/b", R"([[[1u];["b1"]];[[2u];["b2"]]])"));
+
+    env.Exec(env.Source, "CREATE TABLE `/Root/src/c` (key Uint32, value Utf8, PRIMARY KEY (key));");
+    env.ExecData(env.Source, R"(UPSERT INTO `/Root/src/c` (key, value) VALUES (3u, "c3"u);)");
+    waitFor("the new table", rows("/Root/dst/c", R"([[[3u];["c3"]]])"));
+
+    const auto dst = env.Destination.GetDescription("/Root/dst/a");
+    UNIT_ASSERT_VALUES_EQUAL(dst.GetPathDescription().GetTable().TableIndexesSize(), 0);
+    const auto desc = env.Describe();
+    for (const auto& target : desc.GetTargets()) {
+        UNIT_ASSERT_C(!TString(target.GetDstPath()).Contains("by_value"), desc.ShortDebugString());
+    }
+}
+
 ui64 CountRows(TSchemaSyncEnv& env, const TString& table, const TString& keyColumn, const TString& keyColumn2 = {}) {
     const TString range = keyColumn2
         ? Sprintf("'('%s (Null) (Void)) '('%s (Null) (Void))", keyColumn.c_str(), keyColumn2.c_str())
@@ -109,6 +186,24 @@ Y_UNIT_TEST_SUITE(SchemaSync) {
         UNIT_ASSERT_VALUES_EQUAL(ui32(out.GetObjects(0).GetKind()), ui32(NKikimrReplication::TSchemaSyncState::OBJECT_KIND_TOPIC));
         UNIT_ASSERT_VALUES_EQUAL(ui32(out.GetObjects(1).GetKind()), ui32(NKikimrReplication::TSchemaSyncState::OBJECT_KIND_TABLE));
         UNIT_ASSERT_VALUES_EQUAL(out.NotReplicatedSize(), 1);
+    }
+
+    Y_UNIT_TEST(TopicConsumerPublicNames) {
+        UNIT_ASSERT(IsTopicConsumerListed({"c1"}, "", "c1"));
+        UNIT_ASSERT(IsTopicConsumerListed({"c1"}, "other", "c1"));
+        UNIT_ASSERT(IsTopicConsumerListed({"other", "shared/c1"}, "shared/c1", "c1")); // federated
+        UNIT_ASSERT(IsTopicConsumerListed({"a/c1"}, "", "a/c1"));
+        UNIT_ASSERT(!IsTopicConsumerListed({"shared/c2", "c11", "other/c1"}, "shared/c2", "c1"));
+        UNIT_ASSERT(!IsTopicConsumerListed({}, "shared/c1", "c1"));
+        // first-class source: an application consumer shared/c1 is not c1
+        UNIT_ASSERT(!IsTopicConsumerListed({"shared/c1"}, "", "c1"));
+        UNIT_ASSERT(!IsTopicConsumerListed({"shared/c1", "r"}, "r", "c1"));
+        // prefixed only and unmarked: neither listed nor missing
+        UNIT_ASSERT(IsTopicConsumerUnmarked({"shared/c1"}, "", "c1"));
+        UNIT_ASSERT(IsTopicConsumerUnmarked({"shared/c1", "r"}, "r", "c1"));
+        UNIT_ASSERT(!IsTopicConsumerUnmarked({"shared/c1"}, "shared/c1", "c1"));
+        UNIT_ASSERT(!IsTopicConsumerUnmarked({"c1", "shared/c1"}, "", "c1"));
+        UNIT_ASSERT(!IsTopicConsumerUnmarked({"other"}, "", "c1"));
     }
 
     Y_UNIT_TEST(NotReplicatedIndexes) {
@@ -503,6 +598,26 @@ Y_UNIT_TEST_SUITE(SchemaSync) {
         const auto record = env.Describe();
         UNIT_ASSERT_VALUES_EQUAL_C(record.TargetsSize(), 1, record.ShortDebugString());
         UNIT_ASSERT_VALUES_EQUAL_C(record.GetTargets(0).IssuesSize(), 0, record.ShortDebugString());
+    }
+
+    Y_UNIT_TEST(AddedUniqueIndexKeepsReplicationRunning) {
+        CheckUnsupportedAddedIndex("GLOBAL UNIQUE SYNC");
+    }
+
+    Y_UNIT_TEST(AddedAsyncIndexKeepsReplicationRunning) {
+        CheckUnsupportedAddedIndex("GLOBAL ASYNC");
+    }
+
+    Y_UNIT_TEST(AddedSyncIndexKeepsReplicationRunning) {
+        CheckUnsupportedAddedIndex("GLOBAL SYNC");
+    }
+
+    Y_UNIT_TEST(AddedUniqueIndexFailsReplicationUnderStrictPolicy) {
+        CheckUnsupportedAddedIndex("GLOBAL UNIQUE SYNC", true);
+    }
+
+    Y_UNIT_TEST(AddedSyncIndexFailsReplicationUnderStrictPolicy) {
+        CheckUnsupportedAddedIndex("GLOBAL SYNC", true);
     }
 }
 

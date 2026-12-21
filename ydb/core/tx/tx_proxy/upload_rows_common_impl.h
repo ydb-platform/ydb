@@ -526,11 +526,6 @@ private:
 
             const Ydb::Type& typeInProto = (*reqColumns)[pos].second;
             if (disablePgCompatibility && (typeInProto.has_pg_type() || ci.PType.GetTypeId() == NScheme::NTypeIds::Pg)) {
-                TString errorMessage;
-                if (!CheckAccess(errorMessage)) {
-                    errorStatus = Ydb::StatusIds::UNAUTHORIZED;
-                    return TConclusionStatus::Fail(errorMessage);
-                }
                 errorStatus = Ydb::StatusIds::BAD_REQUEST;
                 return TConclusionStatus::Fail(TStringBuilder() << "PostgreSQL compatibility is disabled for column '" << name << "'");
             }
@@ -809,13 +804,9 @@ private:
             return ReplyWithError(Ydb::StatusIds::PRECONDITION_FAILED, "Index build upload destination table changed", ctx);
         }
 
-        if (WorkloadManager.IsAdmitted()) {
-            // Admission resumed. The prepared upload schema belongs to the original table version.
-            if (entry.TableId != ResolveNamesResult->ResultSet.front().TableId) {
-                return ReplyWithError(Ydb::StatusIds::SCHEME_ERROR, "Table changed during workload manager admission", ctx);
-            }
-            ResolveNamesResult.reset(ev->Get()->Request.Release());
-            return ContinueAfterResolve(ctx);
+        // Admission resumed. The prepared upload schema belongs to the original table version.
+        if (WorkloadManager.IsAdmitted() && entry.TableId != ResolveNamesResult->ResultSet.front().TableId) {
+            return ReplyWithError(Ydb::StatusIds::SCHEME_ERROR, "Table changed during workload manager admission", ctx);
         }
 
         TableKind = entry.Kind;
@@ -837,9 +828,15 @@ private:
                 ctx);
         }
 
-        ResolveNamesResult.reset(ev->Get()->Request.Release());
-
         TString errorMessage;
+        ResolveNamesResult.reset(ev->Get()->Request.Release());
+        if (!CheckAccess(errorMessage)) {
+            return ReplyWithError(Ydb::StatusIds::UNAUTHORIZED, errorMessage, ctx);
+        }
+        if (WorkloadManager.IsAdmitted()) {
+            return ContinueAfterResolve(ctx);
+        }
+
         if (!ValidateTable(errorMessage)) {
             return ReplyWithError(Ydb::StatusIds::SCHEME_ERROR, errorMessage, ctx);
         }
@@ -857,7 +854,6 @@ private:
             .Database = GetDatabase(),
             .Domain = entry.DomainInfo.Get(),
             .GetBulkUpsertContext = [this] { return GetBulkUpsertContext(); },
-            .CheckAccess = [this](TString& error) { return CheckAccess(error); },
             .Span = Span,
         });
         if (error) {
@@ -991,10 +987,6 @@ private:
 
     void WriteToColumnTable(const NActors::TActorContext& ctx) {
         UploadCountersGuard.OnWritingStarted();
-        TString accessCheckError;
-        if (!CheckAccess(accessCheckError)) {
-            return ReplyWithError(Ydb::StatusIds::UNAUTHORIZED, accessCheckError, ctx);
-        }
         if (IsIndexImplTable && !AllowWriteToIndexImplTable) {
             return ReplyWithError(
                 Ydb::StatusIds::BAD_REQUEST,
@@ -1267,10 +1259,6 @@ private:
             return ReplyWithError(Ydb::StatusIds::SCHEME_ERROR, "unknown table", ctx);
         }
 
-        TString accessCheckError;
-        if (!CheckAccess(accessCheckError)) {
-            return ReplyWithError(Ydb::StatusIds::UNAUTHORIZED, accessCheckError, ctx);
-        }
         if (IsIndexImplTable && !AllowWriteToIndexImplTable) {
             return ReplyWithError(
                 Ydb::StatusIds::BAD_REQUEST,

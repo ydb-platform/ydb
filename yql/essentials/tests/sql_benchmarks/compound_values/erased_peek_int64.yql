@@ -1,0 +1,5 @@
+SELECT
+    PeekErased(AsErased(value), Int64) AS result
+FROM
+    Input
+;

@@ -3,6 +3,8 @@ import asyncio
 import tempfile
 import time
 import unittest
+from contextlib import asynccontextmanager
+from unittest.mock import patch
 
 import grpc
 import yaml
@@ -48,6 +50,29 @@ class GrpcCase(unittest.IsolatedAsyncioTestCase):
         resp = await c.bridge(label).GetClusterState(ydb_bridge_pb2.GetClusterStateRequest())
         self.assertEqual(resp.operation.status, model.SUCCESS)
         return operations.unpack(resp.operation, ydb_bridge_pb2.GetClusterStateResult)
+
+    @asynccontextmanager
+    async def silenced_get_state(self, c, pile, label):
+        node = c.topo.node_by_label(label)
+        runtime = c.procs[pile].runtimes[node.index_in_pile]
+        await self.control(c, pile, label=label, op="silence", on=True, methods=["GetClusterState"])
+
+        waiting = asyncio.Event()
+        wait_silence = runtime._wait_silence
+
+        async def observe_wait():
+            waiting.set()
+            await wait_silence()
+
+        with patch.object(runtime, "_wait_silence", observe_wait):
+            pending = asyncio.create_task(self.get_state(c, label))
+            try:
+                await asyncio.wait_for(waiting.wait(), timeout=5.0)
+                self.assertFalse(pending.done())
+                yield pending
+            finally:
+                pending.cancel()
+                await asyncio.gather(pending, return_exceptions=True)
 
     async def update(self, c, label, *pairs, quorum=(), metadata=None):
         resp = await c.bridge(label).UpdateClusterState(update_request(*pairs, quorum=quorum), metadata=metadata)
@@ -342,13 +367,10 @@ class FaultTest(GrpcCase):
     async def test_silence_is_released_by_clear(self):
         c = await self.make()
         label = c.label("pile1")
-        await self.control(c, "pile1", label=label, op="silence", on=True)
-        pending = asyncio.ensure_future(self.get_state(c, label))
-        await asyncio.sleep(0.3)
-        self.assertFalse(pending.done())
-        await self.control(c, "pile1", label=label, op="silence", on=False)
-        got = await asyncio.wait_for(pending, 2.0)
-        self.assertEqual(got.generation, 1)
+        async with self.silenced_get_state(c, "pile1", label) as pending:
+            await self.control(c, "pile1", label=label, op="silence", on=False)
+            got = await asyncio.wait_for(pending, 2.0)
+            self.assertEqual(got.generation, 1)
 
     async def test_silence_max_clears_itself(self):
         c = await self.make()
@@ -386,12 +408,10 @@ class FaultTest(GrpcCase):
     async def test_silence_cancelled_by_down(self):
         c = await self.make()
         label = c.label("pile1", 2)
-        await self.control(c, "pile1", label=label, op="silence", on=True)
-        pending = asyncio.ensure_future(self.get_state(c, label))
-        await asyncio.sleep(0.2)
-        await self.control(c, "pile1", label=label, op="down", on=True)
-        with self.assertRaises(grpc.aio.AioRpcError):
-            await asyncio.wait_for(pending, 3.0)
+        async with self.silenced_get_state(c, "pile1", label) as pending:
+            await self.control(c, "pile1", label=label, op="down", on=True)
+            with self.assertRaises(grpc.aio.AioRpcError):
+                await asyncio.wait_for(pending, 3.0)
 
     async def test_unavailable_on_every_node_does_not_break_the_peer_links(self):
         c = await self.make()
@@ -655,13 +675,11 @@ class DisconnectedPileStopsServingTest(GrpcCase):
     async def test_disconnect_does_not_wait_for_a_silenced_read_rpc(self):
         c = await self.make()
         label = c.label("pile2")
-        await self.control(c, "pile2", label=label, op="silence", on=True)
-        pending = asyncio.create_task(self.get_state(c, label))
-        await asyncio.sleep(0.1)
-        op = await asyncio.wait_for(self.update(c, c.label("pile1"), ("pile2", DISC)), timeout=2.0)
-        self.assertEqual(op.status, model.SUCCESS, op.issues)
-        with self.assertRaises(grpc.aio.AioRpcError):
-            await asyncio.wait_for(pending, timeout=3.0)
+        async with self.silenced_get_state(c, "pile2", label) as pending:
+            op = await asyncio.wait_for(self.update(c, c.label("pile1"), ("pile2", DISC)), timeout=2.0)
+            self.assertEqual(op.status, model.SUCCESS, op.issues)
+            with self.assertRaises(grpc.aio.AioRpcError):
+                await asyncio.wait_for(pending, timeout=3.0)
         await wait_until(lambda: self.refused(c, label), timeout=3.0, message="silent reader is drained")
 
     async def test_a_rejoining_pile_serves_again_once_it_is_not_synchronized_2(self):

@@ -208,7 +208,7 @@ namespace NKikimr {
 
         struct TGreater {
             bool operator() (const TVDiskInfoPtr &x, const TVDiskInfoPtr &y) {
-                return x->Get().PeerSyncState.SchTime > y->Get().PeerSyncState.SchTime;
+                return x->Get().PeerSyncState.SchTimeMonotonic > y->Get().PeerSyncState.SchTimeMonotonic;
             }
         };
 
@@ -293,8 +293,10 @@ namespace NKikimr {
                 RequestFullSyncWithAvailablePeers();
             }
             // fill in SchedulerQueue
-            for (const auto &x : *SyncerData->Neighbors) {
+            const TMonotonic monotonicNow = ctx.Monotonic();
+            for (auto &x : *SyncerData->Neighbors) {
                 if (!x.Myself) {
+                    x.Get().PeerSyncState.SchTimeMonotonic = monotonicNow;
                     Y_DEBUG_ABORT_UNLESS(x.Get().PeerSyncState.LastSyncStatus != TSyncStatusVal::Running);
                     if (auto it = RecoveredPeers.find(x.OrderNumber); it != RecoveredPeers.end()) {
                         // This peer has already completed a full scan in this generation.
@@ -360,7 +362,8 @@ namespace NKikimr {
             } else {
                 interval = SyncTimeInterval;
             }
-            SyncerData->Neighbors->ApplyChanges(vDiskId, peerSyncState, interval);
+            SyncerData->Neighbors->ApplyChanges(vDiskId, peerSyncState,
+                TAppData::TimeProvider->Now(), ctx.Monotonic(), interval);
             ActualizeUnsyncedDisksNum();
             FinishStartupPeer(peerOrderNumber, ctx);
             SchedulerQueue.push(&(*SyncerData->Neighbors)[vDiskId]);
@@ -488,12 +491,12 @@ namespace NKikimr {
         void Schedule(const TActorContext &ctx) {
             Become(&TThis::StateFunc);
 
-            TInstant now = TAppData::TimeProvider->Now();
+            const TMonotonic now = ctx.Monotonic();
             // NOTE: After full recovery we run sync op immediately. We achieve this by setting
-            //       SchTime to 'now' in ApplyChanges and running sync op below
-            //       (SchTime <= now is always true):
+            //       SchTimeMonotonic to 'now' in ApplyChanges and running sync op below
+            //       (SchTimeMonotonic <= now is always true):
             while (!SchedulerQueue.empty() &&
-                   SchedulerQueue.top()->Get().PeerSyncState.SchTime <= now) {
+                   SchedulerQueue.top()->Get().PeerSyncState.SchTimeMonotonic <= now) {
                 TVDiskInfoPtr info = SchedulerQueue.top();
                 SchedulerQueue.pop();
                 Y_DEBUG_ABORT_UNLESS(info->Get().PeerSyncState.LastSyncStatus != TSyncStatusVal::Running);
@@ -501,7 +504,7 @@ namespace NKikimr {
             }
 
             if (!SchedulerQueue.empty() && !Scheduled) {
-                TDuration waitTime = SchedulerQueue.top()->Get().PeerSyncState.SchTime - now;
+                TDuration waitTime = SchedulerQueue.top()->Get().PeerSyncState.SchTimeMonotonic - now;
                 Scheduled = true;
                 ctx.Schedule(waitTime, new TEvents::TEvWakeup());
             }
@@ -561,10 +564,12 @@ namespace NKikimr {
                 SchedulerQueue.pop();
             }
             const TInstant now = TAppData::TimeProvider->Now();
+            const TMonotonic monotonicNow = ctx.Monotonic();
             for (TVDiskInfoPtr peer : queued) {
                 if (FullSyncRequested.contains(peer->OrderNumber)) {
                     NSyncer::TPeerSyncState& peerState = (*SyncerData->Neighbors)[GInfo->GetVDiskId(peer->OrderNumber)].Get().PeerSyncState;
                     peerState.SchTime = now;
+                    peerState.SchTimeMonotonic = monotonicNow;
                 }
                 SchedulerQueue.push(peer);
             }

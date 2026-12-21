@@ -1,0 +1,5 @@
+SELECT
+    left_value AND right_value AS value
+FROM
+    Input
+;

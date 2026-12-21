@@ -282,7 +282,6 @@ RECURSE(
     local_grpc
     local_rpc
     tablet
-    ydb_over_fq
 )
 
 RECURSE_FOR_TESTS(

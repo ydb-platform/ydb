@@ -2,7 +2,6 @@
 #include "distconf_quorum.h"
 #include "node_warden_impl.h"
 
-#include <ydb/core/blobstorage/base/data_center_states.h>
 #include <ydb/core/config/validation/validators.h>
 #include <ydb/core/mind/bscontroller/bsc.h>
 
@@ -13,7 +12,6 @@
 #include <ydb/library/yaml_json/yaml_to_json.h>
 
 #include <library/cpp/protobuf/json/proto2json.h>
-#include <library/cpp/streams/zstd/zstd.h>
 
 #include <google/protobuf/util/message_differencer.h>
 
@@ -142,39 +140,24 @@ namespace NKikimr::NStorage {
             if (request.GetMainConfig()) {
                 res->SetYAML(Self->MainConfigYaml);
             }
-            if (request.GetStorageConfig() && Self->StorageConfigYaml) {
-                res->SetStorageYAML(*Self->StorageConfigYaml);
-            }
-
             const bool addV1 = request.GetAddSectionsForMigrationToV1();
             const bool addExplicitMgmtSections = request.GetAddExplicitConfigs();
 
             if (addExplicitMgmtSections && addV1) {
                 throw TExError() << "Can't provide both explicit sections and config suitable for downgrade to v1";
-            } else if (Self->StorageConfigYaml && addV1) {
-                throw TExError() << "Can't downgrade to v1 when dedicated storage section is enabled";
-            } else if (addExplicitMgmtSections && Self->StorageConfigYaml && !request.GetStorageConfig()) {
-                throw TExError() << "Can't add explicit sections to storage config as it is not fetched";
             }
 
             auto enrich = [&](auto&& protobuf, auto&& callback) {
-                TString *yaml = nullptr;
-
-                if (res->HasStorageYAML()) {
-                    yaml = res->MutableStorageYAML();
-                } else if (res->HasYAML()) {
-                    yaml = res->MutableYAML();
-                } else {
+                if (!res->HasYAML()) {
                     throw TExError() << "Can't add explicit sections to main config as it is not fetched";
                 }
-
-                auto doc = NFyaml::TDocument::Parse(*yaml);
+                auto doc = NFyaml::TDocument::Parse(res->GetYAML());
 
                 NJson::TJsonValue json;
                 NProtobufJson::Proto2Json(protobuf, json, NYamlConfig::GetProto2JsonConfig());
                 auto inserted = NFyaml::TDocument::Parse(YAML::Dump(Json2Yaml(json)));
                 callback(doc.Root(), inserted.Root().Copy(doc), doc);
-                *yaml = TString(doc.EmitToCharArray().get());
+                res->SetYAML(doc.EmitToCharArray().get());
             };
 
             auto replace = [&](const char *section) {
@@ -265,18 +248,13 @@ namespace NKikimr::NStorage {
                     {"selfId", SelfId()});
 
                 std::optional<TString> mainConfigYaml;
-                std::optional<TString> storageConfigYaml;
 
                 if (cmd.GetMainConfig() && config.HasConfigComposite()) {
                     if (DecomposeConfig(config.GetConfigComposite(), &mainConfigYaml.emplace(), nullptr, nullptr)) {
                         mainConfigYaml.reset(); // error has occured during config decomposition
                     }
                 }
-                if (cmd.GetStorageConfig()) {
-                    storageConfigYaml = GetStorageYaml(config);
-                }
-
-                ReplyToFetchStorageConfig(mainConfigYaml, storageConfigYaml, transient);
+                ReplyToFetchStorageConfig(mainConfigYaml, transient);
 
                 return PassAway();
             }
@@ -287,21 +265,6 @@ namespace NKikimr::NStorage {
     }
 
     void TInvokeRequestHandlerActor::HandleWakeup(STFUNC_SIG) {
-        if (ev->Cookie == DataCenterRetryCookie) {
-            if (DataCenterReconciliationDeadline) {
-                SendDataCenterSnapshot();
-            }
-            return;
-        }
-        if (ev->Cookie == DataCenterTimeoutCookie) {
-            if (DataCenterReconciliationDeadline && TActivationContext::Monotonic() >= DataCenterReconciliationDeadline) {
-                if (DataCenterPreflight) {
-                    throw TExError() << "Timed out waiting for BSC to acknowledge the previous DC state snapshot";
-                }
-                throw TExError() << "Timed out waiting for BSC to acknowledge the committed DC state snapshot";
-            }
-            return;
-        }
         if (ev->Cookie == VStatusTimeoutCookie) {
             if (!PendingVDiskIds.empty()) {
                 if (DropAllDonorsBase) {
@@ -322,7 +285,7 @@ namespace NKikimr::NStorage {
     }
 
     void TInvokeRequestHandlerActor::HandleWakeup() {
-        if (RecoveryProposition) {
+        if (PropositionMode == EPropositionMode::Recovery) {
             return;
         }
         if (ConfigAwaitingCommit) {
@@ -352,12 +315,11 @@ namespace NKikimr::NStorage {
         YDB_LOG_DEBUG("FetchStorageConfig: timed out",
             {"marker", "NWDC87"},
             {"selfId", SelfId()});
-        ReplyToFetchStorageConfig(std::nullopt, std::nullopt, false);
+        ReplyToFetchStorageConfig(std::nullopt, false);
         PassAway();
     }
 
-    void TInvokeRequestHandlerActor::ReplyToFetchStorageConfig(const std::optional<TString>& mainConfigYaml,
-            const std::optional<TString>& storageConfigYaml, bool transient) {
+    void TInvokeRequestHandlerActor::ReplyToFetchStorageConfig(const std::optional<TString>& mainConfigYaml, bool transient) {
         auto ev = std::make_unique<TEvNodeConfigInvokeOnRootResult>();
 
         // prepare record
@@ -366,9 +328,6 @@ namespace NKikimr::NStorage {
         auto *res = record.MutableFetchStorageConfig();
         if (mainConfigYaml) {
             res->SetYAML(*mainConfigYaml);
-        }
-        if (storageConfigYaml) {
-            res->SetStorageYAML(*storageConfigYaml);
         }
         if (transient) {
             res->SetTransient(true);
@@ -384,23 +343,6 @@ namespace NKikimr::NStorage {
         TActivationContext::Send(handle.release());
     }
 
-    NKikimrConfig::TBridgeConfig GetMergedBridgeConfig(const NJson::TJsonValue& mainConfig,
-            const NJson::TJsonValue *storageConfig, bool allowUnknownFields) {
-        NJson::TJsonValue json(NJson::JSON_MAP);
-        for (const NJson::TJsonValue *item : {&mainConfig, storageConfig}) {
-            const NJson::TJsonValue *config;
-            const NJson::TJsonValue *bridgeConfig;
-            if (item && item->GetValuePointer("config", &config) &&
-                    config->GetValuePointer("bridge_config", &bridgeConfig)) {
-                json["bridge_config"] = *bridgeConfig;
-                break; // main config has precedence, the same way as when the node starts
-            }
-        }
-        NKikimrConfig::TAppConfig appConfig;
-        NYaml::Parse(json, NYaml::GetJsonToProtoConfig(allowUnknownFields), appConfig, false);
-        return appConfig.GetBridgeConfig();
-    }
-
     void TInvokeRequestHandlerActor::ReplaceStorageConfig(const TQuery::TReplaceStorageConfig& request) {
         RunCommonChecks();
         if (ConfigAwaitingCommit && TStorageConfigMeta(*ConfigAwaitingCommit) != TStorageConfigMeta(*Self->StorageConfig)) {
@@ -409,25 +351,19 @@ namespace NKikimr::NStorage {
 
         IsDryRun = request.GetDryRun();
 
-        // extract YAML files provided by the user
-        NewYaml = request.HasYAML() ? std::make_optional(request.GetYAML()) : std::nullopt;
-        NewStorageYaml = request.HasStorageYAML() ? std::make_optional(request.GetStorageYAML()) : std::nullopt;
-
-        // check if we are really changing something?
+        if (request.HasStorageYAML() || request.HasSwitchDedicatedStorageSection() || request.GetDedicatedStorageSectionConfigMode()) {
+            throw TExError() << UnsupportedStorageYaml;
+        }
+        if (!request.HasYAML()) {
+            throw TExError() << "Missing main config YAML";
+        }
+        NewYaml = request.GetYAML();
         if (NewYaml == Self->MainConfigYaml) {
-            NewYaml.reset();
-        }
-        if (NewStorageYaml == Self->StorageConfigYaml) {
-            NewStorageYaml.reset();
-        }
-        if (!NewYaml && !NewStorageYaml) {
-            if (request.HasSwitchDedicatedStorageSection()) {
-                throw TExError() << "Switching dedicated storage section mode without providing any new config";
-            } else if (!IsDryRun && Self->StorageConfig->GetGeneration()
+            if (!IsDryRun && Self->StorageConfig->GetGeneration()
                     && (Self->SelfManagementEnabled || IsDisablingDistconf(*Self->StorageConfig))) {
                 if (Self->UsesConfigBallot(*Self->StorageConfig)) {
                     if (CommitQuorumConfirmed) {
-                        return FinishConfigChange();
+                        return FinishConfigChange(*Self->StorageConfig);
                     }
                     ConfigAwaitingCommit = Self->StorageConfig;
                     return PrepareConfigBallot();
@@ -442,101 +378,55 @@ namespace NKikimr::NStorage {
         TString state;
         NKikimrBlobStorage::TStorageConfig config(*Self->StorageConfig);
         bool pileListChanged = false;
+        ui32 levelBeforeLocalLeases = 0;
 
         try {
-            auto load = [&](const TString& yaml, ui64& version, const char *expectedKind) {
-                state = TStringBuilder() << "loading " << expectedKind << " YAML";
-                const auto document = YAML::Load(yaml);
-                NJson::TJsonValue json = NYaml::Yaml2Json(document, true);
+            state = "loading MainConfig YAML";
+            const auto document = YAML::Load(NewYaml);
+            const auto main = NYaml::Yaml2Json(document, true);
 
-                state = TStringBuilder() << "extracting " << expectedKind << " metadata";
-                if (!json.Has("metadata") || !json["metadata"].IsMap()) {
-                    throw yexception() << "no metadata section";
-                }
-                auto& metadata = json["metadata"];
-                NYaml::ValidateMetadata(metadata);
-                if (!metadata.Has("kind") || metadata["kind"] != expectedKind) {
-                    throw yexception() << "missing or invalid kind provided";
-                }
-                version = metadata["version"].GetUIntegerRobust();
-                const TString clusterName(document["metadata"]["cluster"].Scalar());
-                if (clusterName != AppData()->ClusterName) {
-                    throw yexception() << "cluster name mismatch: provided# " << NJson::TJsonValue(clusterName)
-                        << " expected# " << AppData()->ClusterName;
-                }
-
-                state = TStringBuilder() << "validating " << expectedKind << " config section";
-                if (!json.Has("config") || !json["config"].IsMap()) {
-                    throw yexception() << "missing config section";
-                }
-
-                return json;
-            };
-
-            NJson::TJsonValue main;
-            NJson::TJsonValue storage;
-            const NJson::TJsonValue *effective = nullptr;
-
-            if (NewStorageYaml) {
-                storage = load(*NewStorageYaml, StorageYamlVersion.emplace(), "StorageConfig");
-                config.SetExpectedStorageYamlVersion(*StorageYamlVersion + 1);
-                effective = &storage;
+            state = "extracting MainConfig metadata";
+            if (!main.Has("metadata") || !main["metadata"].IsMap()) {
+                throw yexception() << "no metadata section";
+            }
+            const auto& metadata = main["metadata"];
+            NYaml::ValidateMetadata(metadata);
+            if (!metadata.Has("kind") || metadata["kind"] != "MainConfig") {
+                throw yexception() << "missing or invalid kind provided";
+            }
+            MainYamlVersion = metadata["version"].GetUIntegerRobust();
+            const TString clusterName(document["metadata"]["cluster"].Scalar());
+            if (clusterName != AppData()->ClusterName) {
+                throw yexception() << "cluster name mismatch: provided# " << NJson::TJsonValue(clusterName)
+                    << " expected# " << AppData()->ClusterName;
             }
 
-            if (NewYaml) {
-                main = load(*NewYaml, MainYamlVersion.emplace(), "MainConfig");
-                if (!effective && !request.GetDedicatedStorageSectionConfigMode()) {
-                    // we will parse main config as distconf's one, as the user is not expecting us to have two
-                    // separate configs; we'll check if this is correct later
-                    effective = &main;
-                }
+            state = "validating MainConfig config section";
+            if (!main.Has("config") || !main["config"].IsMap()) {
+                throw yexception() << "missing config section";
             }
 
+            state = "parsing final config";
             NKikimrConfig::TAppConfig appConfig;
-            if (effective) {
-                state = "parsing final config";
-                NYaml::Parse(*effective, NYaml::GetJsonToProtoConfig(request.GetAllowUnknownFields()), appConfig, true);
-            }
+            NYaml::Parse(main, NYaml::GetJsonToProtoConfig(request.GetAllowUnknownFields()), appConfig, true);
             const auto& domains = appConfig.GetDomainsConfig();
             const bool compareDeclaredLayouts = Self->SelfManagementEnabled && (domains.StateStorageSize() ||
                 domains.HasExplicitStateStorageConfig() || domains.HasExplicitStateStorageBoardConfig() ||
                 domains.HasExplicitSchemeBoardConfig());
-            const auto parse = [](const TString& yaml) { return NYaml::Yaml2Json(YAML::Load(yaml), true); };
-            const auto currentMain = Self->MainConfigYaml && (config.HasClusterState() ||
-                (compareDeclaredLayouts && !Self->StorageConfigYaml)) ? parse(Self->MainConfigYaml) : NJson::TJsonValue();
-            const auto currentStorage = Self->StorageConfigYaml && (config.HasClusterState() || compareDeclaredLayouts)
-                ? parse(*Self->StorageConfigYaml) : NJson::TJsonValue();
-
-            if (effective) {
-                NKikimrConfig::TAppConfig previous;
-                const auto& previousJson = Self->StorageConfigYaml ? currentStorage : currentMain;
-                if (compareDeclaredLayouts && previousJson.IsMap()) {
-                    NYaml::Parse(previousJson, NYaml::GetJsonToProtoConfig(true), previous, true);
-                }
-                if (TString errorReason; !DeriveStorageConfig(appConfig, &config, &errorReason,
-                        previous.HasDomainsConfig() ? &previous.GetDomainsConfig() : nullptr)) {
-                    throw TExError() << "Error while deriving StorageConfig: " << errorReason;
-                }
+            NKikimrConfig::TAppConfig previous;
+            if (Self->MainConfigYaml && (compareDeclaredLayouts || config.HasClusterState())) {
+                const auto current = NYaml::Yaml2Json(YAML::Load(Self->MainConfigYaml), true);
+                NYaml::Parse(current, NYaml::GetJsonToProtoConfig(true), previous, true);
+            }
+            if (TString errorReason; !DeriveStorageConfig(appConfig, &config, &errorReason,
+                    compareDeclaredLayouts && previous.HasDomainsConfig() ? &previous.GetDomainsConfig() : nullptr)) {
+                throw TExError() << "Error while deriving StorageConfig: " << errorReason;
             }
 
-            // nodes take bridge config from the main config merged with the storage one, so piles are checked against
-            // this view whichever of the configs is replaced; bridged cluster can't lose its bridge config
             if (config.HasClusterState()) {
                 state = "checking bridge config";
-                if (!NewYaml) {
-                    main = currentMain;
-                }
-                const bool dedicatedStorageSection = request.GetDedicatedStorageSectionConfigMode();
-                if (!NewStorageYaml && dedicatedStorageSection) {
-                    storage = currentStorage;
-                }
-                const auto bridgeConfig = GetMergedBridgeConfig(main, dedicatedStorageSection ? &storage : nullptr,
-                    request.GetAllowUnknownFields());
-                // the bridge config of the configs being replaced, to see if positions of piles change
-                const auto currentBridgeConfig = GetMergedBridgeConfig(currentMain,
-                    Self->StorageConfigYaml ? &currentStorage : nullptr, true);
-                if (auto error = UpdatePileRegistry(bridgeConfig, &config, Self->Cfg->BridgeConfig.get(),
-                        Self->MainConfigYaml ? &currentBridgeConfig : nullptr, &pileListChanged)) {
+                if (auto error = UpdatePileRegistry(appConfig.GetBridgeConfig(), &config, Self->Cfg->BridgeConfig.get(),
+                        Self->MainConfigYaml ? &previous.GetBridgeConfig() : nullptr, &pileListChanged, &levelBeforeLocalLeases)) {
                     throw TExError() << *error;
                 }
             }
@@ -571,8 +461,9 @@ namespace NKikimr::NStorage {
             }
         };
 
+        const ui32 currentFeatureLevel = GetRequiredBridgeFeatureLevel(*Self->StorageConfig);
         const ui32 requiredFeatureLevel = GetRequiredBridgeFeatureLevel(ProposedStorageConfig);
-        if (pileListChanged || requiredFeatureLevel > GetRequiredBridgeFeatureLevel(*Self->StorageConfig)) {
+        if (pileListChanged || levelBeforeLocalLeases > currentFeatureLevel) {
             // every node connected to the cluster must take pile ids from pile registry; static nodes being removed
             // from the config, as well as the nodes of piles not allowing connections (INACTIVE and DISCONNECTED ones),
             // don't take part in the cluster; the ones of lower feature level are refused when their pile is back
@@ -600,51 +491,19 @@ namespace NKikimr::NStorage {
             RequireBridgeCapability(Max<ui32>(BridgeFeatureLevelPileOps, requiredFeatureLevel),
                 std::move(requiredNodeIds), std::move(ignoredNodeIds),
                 std::move(proceed));
+        } else if (requiredFeatureLevel > currentFeatureLevel) {
+            // Only local leases raised the required level. As in ConvertToBridge, check all connected nodes.
+            // Returning nodes catch up through config exchange or are refused until upgraded.
+            RequireBridgeCapability(requiredFeatureLevel, {}, {}, std::move(proceed));
         } else {
             proceed();
         }
     }
 
-    void TInvokeRequestHandlerActor::ValidateReplaceStorageConfig(const std::optional<TString>& storageConfigYaml,
-            ui64 expectedMainYamlVersion, ui64 expectedStorageYamlVersion) {
-        auto *op = std::get_if<TInvokeExternalOperation>(&Query);
-        Y_ABORT_UNLESS(op);
-        const auto& request = op->Command.GetReplaceStorageConfig();
-
-        auto switchDedicatedStorageSection = request.HasSwitchDedicatedStorageSection()
-            ? std::make_optional(request.GetSwitchDedicatedStorageSection())
-            : std::nullopt;
-
-        const bool targetDedicatedStorageSection = switchDedicatedStorageSection.value_or(storageConfigYaml.has_value());
-
-        if (switchDedicatedStorageSection) {
-            // check that configs are explicitly defined when we are switching dual-config mode
-            if (!NewYaml) {
-                throw TExError() << "Main config must be specified when switching dedicated storage section mode";
-            } else if (*switchDedicatedStorageSection && !NewStorageYaml) {
-                throw TExError() << "Storage config must be specified when turning on dedicated storage section mode";
-            }
-        }
-
-        if (request.GetDedicatedStorageSectionConfigMode() != targetDedicatedStorageSection) {
-            throw TExError() << "DedicatedStorageSectionConfigMode does not match target state";
-        } else if (NewStorageYaml && !targetDedicatedStorageSection) {
-            // we are going to end up in single-config mode, but explicit storage yaml is provided
-            throw TExError() << "Unexpected dedicated storage config section in request";
-        } else if (switchDedicatedStorageSection && *switchDedicatedStorageSection == storageConfigYaml.has_value()) {
-            // this enable/disable command does not change the state
-            throw TExError() << "Dedicated storage config section is already in requested state";
-        }
-
-        if (StorageYamlVersion && *StorageYamlVersion != expectedStorageYamlVersion) {
-            throw TExError() << "Storage config version must be increasing by one"
-                << " new version# " << *StorageYamlVersion
-                << " expected version# " << expectedStorageYamlVersion;
-        }
-
-        if (MainYamlVersion && *MainYamlVersion != expectedMainYamlVersion) {
+    void TInvokeRequestHandlerActor::ValidateReplaceStorageConfig(ui64 expectedMainYamlVersion) {
+        if (MainYamlVersion != expectedMainYamlVersion) {
             throw TExError() << "Main config version must be increasing by one"
-                << " new version# " << *MainYamlVersion
+                << " new version# " << MainYamlVersion
                 << " expected version# " << expectedMainYamlVersion;
         }
 
@@ -655,51 +514,31 @@ namespace NKikimr::NStorage {
         }
     }
 
-    void TInvokeRequestHandlerActor::ReplaceStorageConfigResume(const std::optional<TString>& storageConfigYaml,
-            ui64 expectedMainYamlVersion, ui64 expectedStorageYamlVersion, bool enablingDistconf) {
-        ValidateReplaceStorageConfig(storageConfigYaml, expectedMainYamlVersion, expectedStorageYamlVersion);
+    void TInvokeRequestHandlerActor::ReplaceStorageConfigResume(ui64 expectedMainYamlVersion, bool enablingDistconf) {
+        ValidateReplaceStorageConfig(expectedMainYamlVersion);
 
         auto *op = std::get_if<TInvokeExternalOperation>(&Query);
         Y_ABORT_UNLESS(op);
         const auto& request = op->Command.GetReplaceStorageConfig();
-        const bool targetDedicatedStorageSection = request.HasSwitchDedicatedStorageSection()
-            ? request.GetSwitchDedicatedStorageSection()
-            : storageConfigYaml.has_value();
-
-        // update main config yaml in the StorageConfig
-        if (NewYaml) {
-            if (const auto& error = UpdateConfigComposite(ProposedStorageConfig, *NewYaml, std::nullopt)) {
-                throw TExError() << "Failed to update config yaml: " << *error;
-            }
-        }
-
-        // do the same thing for storage config yaml
-        if (NewStorageYaml) {
-            TString s;
-            if (TStringOutput output(s); true) {
-                TZstdCompress zstd(&output);
-                zstd << *NewStorageYaml;
-            }
-            ProposedStorageConfig.SetCompressedStorageYaml(s);
-        } else if (!targetDedicatedStorageSection) {
-            ProposedStorageConfig.ClearCompressedStorageYaml();
+        if (const auto& error = UpdateConfigComposite(ProposedStorageConfig, NewYaml, std::nullopt)) {
+            throw TExError() << "Failed to update config yaml: " << *error;
         }
 
         EnablingDistconf = enablingDistconf;
-        if (request.GetSkipConsoleValidation() || !NewYaml) {
+        if (request.GetSkipConsoleValidation()) {
             ReplaceStorageConfigExecute();
-        } else if (!Self->EnqueueConsoleConfigValidation(SelfId(), enablingDistconf, *NewYaml, request.GetAllowUnknownFields())) {
+        } else if (!Self->EnqueueConsoleConfigValidation(SelfId(), enablingDistconf, NewYaml, request.GetAllowUnknownFields())) {
             throw TExRace() << "Console pipe is not available";
         }
     }
 
     void TInvokeRequestHandlerActor::ReplaceStorageConfigExecute() {
         Y_ABORT_UNLESS(!LifetimeToken.expired());
-        WaitingForConfigValidation = false;
-
         if (IsDryRun) {
             return Finish(TResult::OK, std::nullopt);
         }
+        HandleFailoverQueued();
+        WaitingForConfigValidation = false;
 
         if (!Self->StorageConfig->GetSelfManagementConfig().GetEnableDistconfCommitBarrier()) {
             for (const auto& actorId : Self->DetachedQueries) {
@@ -859,7 +698,7 @@ namespace NKikimr::NStorage {
                 }
             }
             if (committedQuorum) {
-                FinishConfigChange();
+                FinishConfigChange(*ConfigAwaitingCommit);
             }
         }, CommitConfirmationDeadline);
     }
@@ -889,33 +728,22 @@ namespace NKikimr::NStorage {
         });
     }
 
-    void TInvokeRequestHandlerActor::StartDataCenterReconciliation(TStorageConfigMeta config) {
-        DataCenterConfigToConfirm = std::move(config);
-        DataCenterReconciliationDeadline = TActivationContext::Monotonic() + TDuration::Minutes(10);
-        TActivationContext::Schedule(DataCenterReconciliationDeadline, new IEventHandle(TEvents::TSystem::Wakeup, 0,
-            SelfId(), {}, nullptr, DataCenterTimeoutCookie));
-        ControllerPipeId = Register(NTabletPipe::CreateClient(SelfId(), MakeBSControllerID(),
-            NTabletPipe::TClientRetryPolicy::WithRetries()));
-        SendDataCenterSnapshot();
-    }
-
-    void TInvokeRequestHandlerActor::SendDataCenterSnapshot() {
-        if (*DataCenterConfigToConfirm != TStorageConfigMeta(*Self->StorageConfig)) {
-            throw TExRace() << "Configuration changed while reconciling DC state with BSC";
-        }
-        auto request = std::make_unique<TEvBlobStorage::TEvControllerConfigRequest>();
-        auto *command = request->Record.MutableRequest()->AddCommand()->MutableDefineDataCenterStates();
-        command->MutableDataCenter()->CopyFrom(Self->StorageConfig->GetDataCenterStates().GetDataCenter());
-        NTabletPipe::SendData(SelfId(), ControllerPipeId, request.release());
-    }
-
     void TInvokeRequestHandlerActor::HandleFailoverQueued() const {
-        if (OnLeasesRetired && Self->IsFailoverQueuedBehind(SelfId())) {
+        using EKind = TInvokeOperation::EKind;
+        std::optional<EKind> failover = Self->QueuedFailover(SelfId());
+        if (!failover) {
+            return;
+        }
+        if (OnLeasesRetired && failover == EKind::BridgeFailover) {
             // the operation of any kind waiting out pile leases has proposed nothing, and the failover has to wait too
             throw TExRace() << "Waiting out pile leases interrupted by bridge failover";
-        } else if (Self->ShouldYieldToFailover(SelfId()) && WaitingForConfigValidation &&
-                ControllerOp == EControllerOp::OTHER) {
-            throw TExRace() << "Config validation interrupted by bridge failover";
+        }
+        if (WaitingForConfigValidation && ControllerOp == EControllerOp::OTHER) {
+            const char *kind = failover == EKind::BridgeFailover ? "bridge" : "data center";
+            throw TExRace() << "Config validation interrupted by " << kind << " failover";
+        }
+        if (WaitingForReassignInputs && failover == EKind::DataCenterFailover) {
+            throw TExRace() << "Disk reassignment interrupted by data center failover";
         }
     }
 
@@ -987,30 +815,6 @@ namespace NKikimr::NStorage {
 
     void TInvokeRequestHandlerActor::Handle(TEvBlobStorage::TEvControllerConfigResponse::TPtr ev) {
         const auto& response = ev->Get()->Record.GetResponse();
-        if (DataCenterReconciliationDeadline) {
-            if (!response.GetSuccess()) {
-                TActivationContext::Schedule(TDuration::Seconds(1), new IEventHandle(TEvents::TSystem::Wakeup, 0,
-                    SelfId(), {}, nullptr, DataCenterRetryCookie));
-                return;
-            }
-            if (*DataCenterConfigToConfirm != TStorageConfigMeta(*Self->StorageConfig)) {
-                throw TExRace() << "Configuration changed while reconciling DC state with BSC";
-            }
-            std::expected<TDataCenterStates, TString> applied = ParseDataCenterStates(response.GetAppliedDataCenterStates());
-            std::expected<TDataCenterStates, TString> desired = ParseDataCenterStates(Self->StorageConfig->GetDataCenterStates());
-            if (!response.HasAppliedDataCenterStates() || !applied || !desired || *applied != *desired) {
-                throw TExError() << "BSC did not acknowledge the current DC state snapshot";
-            }
-            DataCenterReconciliationDeadline = {};
-            if (DataCenterPreflight) {
-                DataCenterPreflight = false;
-                NTabletPipe::CloseAndForgetClient(SelfId(), ControllerPipeId);
-                return StartProposition(&ProposedStorageConfig);
-            }
-            AppliedDataCenterStates.emplace(response.GetAppliedDataCenterStates());
-            return StartCommitConfirmation();
-        }
-
         YDB_LOG_DEBUG("Received TEvControllerConfigResponse",
             {"marker", "NWDC80"},
             {"selfId", SelfId()},
@@ -1049,21 +853,7 @@ namespace NKikimr::NStorage {
         Y_ABORT_UNLESS(op);
         const auto& replaceStorageConfig = op->Command.GetReplaceStorageConfig();
 
-        // provide the full main config to the recipient (in case when user changes it, or when we are managing it)
-        if (NewYaml) {
-            record.SetCompressedMainConfig(NYamlConfig::CompressYamlString(*NewYaml));
-        } else if (Self->SelfManagementEnabled) {
-            record.SetCompressedMainConfig(NYamlConfig::CompressYamlString(Self->MainConfigYaml));
-        }
-
-        // do the same thing to the storage config
-        if (NewStorageYaml) {
-            record.SetCompressedStorageConfig(NYamlConfig::CompressYamlString(*NewStorageYaml));
-        } else if (Self->SelfManagementEnabled && Self->StorageConfigYaml) {
-            record.SetCompressedStorageConfig(NYamlConfig::CompressYamlString(*Self->StorageConfigYaml));
-        }
-
-        record.SetDedicatedConfigMode(replaceStorageConfig.GetDedicatedStorageSectionConfigMode());
+        record.SetCompressedMainConfig(NYamlConfig::CompressYamlString(NewYaml));
 
         // fill in operation and operation-dependent fields
         switch (ControllerOp) {
@@ -1072,16 +862,11 @@ namespace NKikimr::NStorage {
                 break;
 
             case EControllerOp::DISABLE_DISTCONF:
-                ValidateReplaceStorageConfig(Self->StorageConfigYaml,
-                    Self->MainConfigYamlVersion ? *Self->MainConfigYamlVersion + 1 : 0,
-                    Self->StorageConfig->GetExpectedStorageYamlVersion());
+                ValidateReplaceStorageConfig(Self->MainConfigYamlVersion ? *Self->MainConfigYamlVersion + 1 : 0);
                 record.SetOperation(NKikimrBlobStorage::TEvControllerDistconfRequest::DisableDistconf);
                 record.SetDryRun(IsDryRun);
-                if (ProposedStorageConfig.HasExpectedStorageYamlVersion()) {
-                    record.SetExpectedStorageConfigVersion(ProposedStorageConfig.GetExpectedStorageYamlVersion());
-                    record.SetPeerName(replaceStorageConfig.GetPeerName());
-                    record.SetUserToken(replaceStorageConfig.GetUserToken());
-                }
+                record.SetPeerName(replaceStorageConfig.GetPeerName());
+                record.SetUserToken(replaceStorageConfig.GetUserToken());
                 break;
 
             case EControllerOp::OTHER:
@@ -1102,30 +887,14 @@ namespace NKikimr::NStorage {
     void TInvokeRequestHandlerActor::Handle(TEvBlobStorage::TEvControllerDistconfResponse::TPtr ev) {
         auto& record = ev->Get()->Record;
 
-        std::optional<TString> mainYaml;
-        std::optional<TString> storageYaml;
-
-        if (record.HasCompressedMainConfig()) {
-            mainYaml = NYamlConfig::DecompressYamlString(record.GetCompressedMainConfig());
-        }
-        if (record.HasCompressedStorageConfig()) {
-            storageYaml = NYamlConfig::DecompressYamlString(record.GetCompressedStorageConfig());
-        }
-
-        auto getRecord = [&] {
-            if (mainYaml) {
-                record.SetCompressedMainConfig(*mainYaml);
-            }
-            if (storageYaml) {
-                record.SetCompressedStorageConfig(*storageYaml);
-            }
-            return record;
-        };
-
         YDB_LOG_DEBUG("Received TEvControllerDistconfResponse",
             {"marker", "NWDC81"},
             {"selfId", SelfId()},
-            {"record", getRecord()});
+            {"status", record.GetStatus()});
+
+        if (record.HasCompressedStorageConfig()) {
+            throw TExError() << UnsupportedStorageYaml;
+        }
 
         if (GetBridgePileControllerOp()) {
             if (record.GetStatus() != NKikimrBlobStorage::TEvControllerDistconfResponse::OK) {
@@ -1147,15 +916,9 @@ namespace NKikimr::NStorage {
                 << " ErrorReason# " << record.GetErrorReason();
         }
 
-        if (ControllerOp == EControllerOp::ENABLE_DISTCONF && !NewYaml) {
-            // in case we are enabling distconf through dedicated storage section
-            NewYaml = std::move(mainYaml);
-        }
-
         switch (ControllerOp) {
             case EControllerOp::ENABLE_DISTCONF:
-                ReplaceStorageConfigResume(storageYaml, record.GetExpectedMainConfigVersion(),
-                    record.GetExpectedStorageConfigVersion(), true);
+                ReplaceStorageConfigResume(record.GetExpectedMainConfigVersion(), true);
                 break;
 
             case EControllerOp::DISABLE_DISTCONF:
@@ -1163,11 +926,8 @@ namespace NKikimr::NStorage {
                 const ui64 expectedMainYamlVersion = Self->MainConfigYamlVersion
                     ? *Self->MainConfigYamlVersion + 1
                     : 0;
-                ReplaceStorageConfigResume(Self->StorageConfigYaml, expectedMainYamlVersion,
-                    Self->StorageConfig->GetExpectedStorageYamlVersion(), false);
+                ReplaceStorageConfigResume(expectedMainYamlVersion, false);
                 ProposedStorageConfig.ClearConfigComposite();
-                ProposedStorageConfig.ClearCompressedStorageYaml();
-                ProposedStorageConfig.ClearExpectedStorageYamlVersion();
                 break;
             }
 
@@ -1201,7 +961,7 @@ namespace NKikimr::NStorage {
                 throw TExError() << "Console config validation failed: " << record.GetErrorReason();
 
             case NKikimrBlobStorage::TEvControllerValidateConfigResponse::ConfigIsValid:
-                if (const auto& error = UpdateConfigComposite(ProposedStorageConfig, *NewYaml, record.GetYAML())) {
+                if (const auto& error = UpdateConfigComposite(ProposedStorageConfig, NewYaml, record.GetYAML())) {
                     throw TExError() << "Failed to update config yaml: " << *error;
                 }
                 return ReplaceStorageConfigExecute();

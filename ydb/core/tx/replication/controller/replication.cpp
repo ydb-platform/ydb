@@ -276,11 +276,27 @@ class TReplication::TImpl: public TLagProvider {
         for (const auto& target : Config.GetSpecific().GetTargets()) {
             request.Roots.emplace_back(target.GetSrcPath(), target.GetDstPath());
         }
+        THashSet<ui64> linked;
         for (const auto& [_, object] : SchemaSync.Objects) {
+            linked.insert(object.TargetId);
             if (object.State == ESchemaObjectState::Active) {
                 request.Known.push_back({object.SrcPath, object.SrcIdentity, object.Kind});
             }
         }
+        for (const auto& [tid, target] : Targets) {
+            if (linked.contains(tid) || target->GetKind() == ETargetKind::IndexTable) {
+                continue;
+            }
+            if (target->GetKind() == ETargetKind::Table) {
+                request.LegacyDstPaths.push_back(CanonizePath(target->GetDstPath()));
+            } else if (target->GetKind() == ETargetKind::Topic) {
+                request.LegacyTopics.insert(CanonizePath(target->GetSrcPath()));
+            }
+            if (target->GetStreamState() == EStreamState::Ready) {
+                request.LegacyReadyStreams.insert(tid);
+            }
+        }
+        request.Database = Database;
         request.SourceDatabase = Config.GetSrcConnectionParams().GetDatabase();
         request.KnownVersion = SchemaSync.Version;
         request.WalkDue = IsWalkDue(now);
@@ -638,6 +654,7 @@ public:
 
 private:
     std::function<void()> LagChangedCallback;
+    std::function<void()> ProgressCallback;
     const ui64 ReplicationId;
     const TPathId PathId;
 
@@ -671,6 +688,7 @@ private:
     ui64 ResourceIdResolverRevision = 0;
     TActorId YdbProxy;
     THashSet<TActorId> TargetDescribers;
+    ui64 TargetDescriberCursor = 0;
     TActorId TargetDiscoverer;
     ui64 TargetDiscovererRevision = 0;
     bool TargetDiscoveryComplete = false;
@@ -757,6 +775,9 @@ bool IsTopicTarget(TReplication::ETargetKind kind) {
 
 void TReplication::Progress(const TActorContext& ctx) {
     Impl->Progress(ctx);
+    if (Impl->ProgressCallback) {
+        Impl->ProgressCallback();
+    }
 }
 
 bool TReplication::IsExpectedTargetDiscoverer(const TActorId& actorId) const {
@@ -800,6 +821,22 @@ void TReplication::AddTargetDescriber(const TActorId& actorId) {
 
 void TReplication::RemoveTargetDescriber(const TActorId& actorId) {
     Impl->TargetDescribers.erase(actorId);
+}
+
+const THashSet<TActorId>& TReplication::GetTargetDescribers() const {
+    return Impl->TargetDescribers;
+}
+
+ui64 TReplication::GetTargetDescriberCursor() const {
+    return Impl->TargetDescriberCursor;
+}
+
+void TReplication::SetTargetDescriberCursor(ui64 value) {
+    Impl->TargetDescriberCursor = value;
+}
+
+ui64 TReplication::GetCredentialsRevision() const {
+    return Impl->CredentialsRevision;
 }
 
 ui64 TReplication::GetSchemeShardId() const {
@@ -1091,6 +1128,10 @@ void TReplication::SetLagChangedCallback(std::function<void()> callback) {
     Impl->LagChangedCallback = std::move(callback);
 }
 
+void TReplication::SetProgressCallback(std::function<void()> callback) {
+    Impl->ProgressCallback = std::move(callback);
+}
+
 void TReplication::SetLocation(const NKikimrReplication::TReplicationLocationConfig& location) {
     Impl->SetLocation(location);
 }
@@ -1105,6 +1146,11 @@ bool IsSwitchover(const NKikimrReplication::TReplicationConfig& config) {
 
 bool IsSchemaSync(const NKikimrReplication::TReplicationConfig& config) {
     return config.GetSchemaSync().GetEnabled();
+}
+
+bool FailsReplicationOnObjectError() {
+    return AppData()->ReplicationConfig.GetSchemaSyncErrorPolicy()
+        == NKikimrReplication::TReplicationDefaults::SCHEMA_SYNC_ERROR_POLICY_FAIL_REPLICATION;
 }
 
 TReplication::EState InitialReplicationState(const NKikimrReplication::TReplicationConfig& config) {

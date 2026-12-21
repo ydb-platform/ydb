@@ -490,7 +490,7 @@ Y_FORCE_INLINE void ConvertData(NUdf::TDataTypeId typeId, const Ydb::Value& valu
             break;
         case NUdf::TDataType<NUdf::TInterval>::Id:
             CheckTypeId(value.value_case(), Ydb::Value::kInt64Value, "Interval");
-            if ((ui64)std::abs(value.int64_value()) >= NUdf::MAX_TIMESTAMP) {
+            if (!NUdf::IsValidLayoutValue<NUdf::TInterval>(value.int64_value())) {
                 throw yexception() << "Invalid Interval value";
             }
             res.SetInt64(value.int64_value());
@@ -518,7 +518,7 @@ Y_FORCE_INLINE void ConvertData(NUdf::TDataTypeId typeId, const Ydb::Value& valu
             break;
         case NUdf::TDataType<NUdf::TInterval64>::Id:
             CheckTypeId(value.value_case(), Ydb::Value::kInt64Value, "Interval64");
-            if (std::abs(value.int64_value()) > NUdf::MAX_INTERVAL64) {
+            if (!NUdf::IsValidLayoutValue<NUdf::TInterval64>(value.int64_value())) {
                 throw yexception() << "Invalid Interval64 value";
             }
             res.SetInt64(value.int64_value());
@@ -1170,7 +1170,7 @@ bool CheckValueData(NScheme::TTypeInfo type, const TCell& cell, TString& err) {
         break;
 
     case NScheme::NTypeIds::Interval:
-        ok = (ui64)std::abs(cell.AsValue<i64>()) < NUdf::MAX_TIMESTAMP;
+        ok = NUdf::IsValidLayoutValue<NUdf::TInterval>(cell.AsValue<i64>());
         break;
 
     case NScheme::NTypeIds::Date32:
@@ -1186,7 +1186,7 @@ bool CheckValueData(NScheme::TTypeInfo type, const TCell& cell, TString& err) {
         break;
 
     case NScheme::NTypeIds::Interval64:
-        ok = std::abs(cell.AsValue<i64>()) <= NUdf::MAX_INTERVAL64;
+        ok = NUdf::IsValidLayoutValue<NUdf::TInterval64>(cell.AsValue<i64>());
         break;
 
     case NScheme::NTypeIds::Utf8:
@@ -1354,23 +1354,20 @@ bool CellFromProtoVal(const NScheme::TTypeInfo& type, i32 typmod, const Ydb::Val
         break;
     }
     case NScheme::NTypeIds::Pg : {
+        const auto* desc = type.GetPgTypeDesc();
         TString binary;
-        bool isText = false;
-        TString text = val.Gettext_value();
+        const auto& text = val.Gettext_value();
         if (!text.empty()) {
-            isText = true;
-            auto desc = type.GetPgTypeDesc();
             auto res = NPg::PgNativeBinaryFromNativeText(text, desc);
             if (res.Error) {
                 err = TStringBuilder() << "Invalid text value for "
                     << NPg::PgTypeNameFromTypeDesc(desc) << ": " << *res.Error;
                 return false;
             }
-            binary = res.Str;
+            binary = std::move(res.Str);
         } else {
             binary = val.Getbytes_value();
         }
-        auto* desc = type.GetPgTypeDesc();
         if (typmod != -1 && NPg::TypeDescNeedsCoercion(desc)) {
             auto res = NPg::PgNativeBinaryCoerce(TStringBuf(binary), desc, typmod);
             if (res.Error) {
@@ -1379,13 +1376,7 @@ bool CellFromProtoVal(const NScheme::TTypeInfo& type, i32 typmod, const Ydb::Val
                 return false;
             }
             if (res.NewValue) {
-                const auto valueInPool = valueDataPool.AppendString(TStringBuf(*res.NewValue));
-                c = TCell(valueInPool.data(), valueInPool.size());
-            } else if (isText) {
-                const auto valueInPool = valueDataPool.AppendString(TStringBuf(binary));
-                c = TCell(valueInPool.data(), valueInPool.size());
-            } else {
-                c = TCell(binary.data(), binary.size());
+                binary = std::move(*res.NewValue);
             }
         } else {
             auto error = NPg::PgNativeBinaryValidate(TStringBuf(binary), desc);
@@ -1394,13 +1385,12 @@ bool CellFromProtoVal(const NScheme::TTypeInfo& type, i32 typmod, const Ydb::Val
                     << NPg::PgTypeNameFromTypeDesc(desc) << ": " << *error;
                 return false;
             }
-            if (isText) {
-                const auto valueInPool = valueDataPool.AppendString(TStringBuf(binary));
-                c = TCell(valueInPool.data(), valueInPool.size());
-            } else {
-                c = TCell(binary.data(), binary.size());
-            }
         }
+        TStringBuf value(binary);
+        if (!TCell::CanInline(value.size())) {
+            value = valueDataPool.AppendString(value);
+        }
+        c = TCell(value.data(), value.size());
         break;
     }
     default:

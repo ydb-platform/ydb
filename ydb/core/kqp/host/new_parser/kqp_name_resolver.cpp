@@ -13,6 +13,7 @@
 #include <util/string/cast.h>
 #include <yql/essentials/public/issue/yql_warning.h>
 
+#include <algorithm>
 #include <type_traits>
 
 namespace NKikimr::NKqp::NNewYql {
@@ -633,6 +634,74 @@ private:
         }, expression.Value);
     }
 
+    const TExpression& BoundValue(const TExpression& expression) const {
+        const auto* binding = Result.BindingReferences.FindPtr(&expression);
+        const auto* definition = binding ? Result.Definitions.FindPtr(*binding) : nullptr;
+        // Definitions only capture preceding bindings, so following these
+        // identities cannot introduce a cycle or observe a later reassignment.
+        return definition ? BoundValue(**definition) : expression;
+    }
+
+    bool IsCall(const TCall& call, TStringBuf name) const {
+        const auto* target = std::get_if<TName>(&call.Callable->Value);
+        if (!target || target->Module) { return false; }
+        auto spelling = Name(target->Name);
+        return !NYql::NormalizeName(NYql::TPosition(), spelling) && AsciiEqualsIgnoreCase(spelling, name);
+    }
+
+    TVector<TString> StructFields(const TExpression& expression) const {
+        const auto& value = BoundValue(expression);
+        const auto* call = std::get_if<TCall>(&value.Value);
+        if (!call || !IsCall(*call, "AsStruct")) {
+            Unsupported(value.Range, "AS_TABLE computed struct fields");
+        }
+        TVector<TString> fields;
+        THashSet<TString> seen;
+        for (const auto& member : call->Arguments) {
+            if (!member.Alias) { Error(value.Range, "AsStruct requires all arguments to be named"); }
+            auto name = Name(*member.Alias);
+            if (!seen.insert(name).second) { Error(member.Alias->Range, "Duplicate struct member '" + name + "'"); }
+            fields.push_back(std::move(name));
+        }
+        // AsStruct's annotated type orders its members by name. AS_TABLE
+        // column aliases and star expansion must use that same order.
+        std::sort(fields.begin(), fields.end());
+        return fields;
+    }
+
+    // Discover names only when constructors determine the complete row shape.
+    // The ordinary scalar annotator still validates the list, mapper and field
+    // types, including an empty mapped list. Never guess a schema from a value
+    // or from the columns referenced by the surrounding SELECT.
+    TVector<TString> ListFields(const TExpression& expression) const {
+        const auto& value = BoundValue(expression);
+        const auto* call = std::get_if<TCall>(&value.Value);
+        if (call && IsCall(*call, "ListMap") && call->Arguments.size() == 2) {
+            const auto& mapper = BoundValue(*call->Arguments[1].Expression);
+            if (const auto* lambda = std::get_if<TLambda>(&mapper.Value)) {
+                return StructFields(*lambda->Body);
+            }
+        }
+        TVector<TString> fields;
+        bool first = true;
+        const auto addRow = [&](const TExpression& row) {
+            auto names = StructFields(row);
+            if (first) {
+                fields = std::move(names);
+                first = false;
+            } else if (names != fields) {
+                Unsupported(value.Range, "AS_TABLE lists with different struct fields");
+            }
+        };
+        if (const auto* list = std::get_if<TList>(&value.Value)) {
+            for (const auto& row : list->Elements) { addRow(*row); }
+        } else if (call && (IsCall(*call, "AsList") || IsCall(*call, "AsListStrict"))) {
+            for (const auto& row : call->Arguments) { addRow(*row.Expression); }
+        }
+        if (first) { Unsupported(value.Range, "AS_TABLE schema inference without DECLARE"); }
+        return fields;
+    }
+
     // Resolve both inputs before ON so the condition can reference either side.
     // Only after binding ON is the visible scope narrowed for SEMI/ONLY joins.
     // USING retains qualified input keys and exposes a separate merged key.
@@ -759,11 +828,13 @@ private:
         } else if (const auto* expression = std::get_if<TExpressionSource>(&source.Value)) {
             Expression(*expression->Expression, {}, ctes, {});
             const auto* parameter = std::get_if<TParameter>(&expression->Expression->Value);
-            if (!parameter || Result.BindingReferences.contains(expression->Expression.get())) {
-                Unsupported(source.Range, "AS_TABLE schema inference without DECLARE");
-            }
-            const auto parameterName = ParameterName(*parameter, expression->Expression->Range);
-            if (const auto* declared = DeclaredTypes.FindPtr(parameterName)) {
+            const bool computed = !parameter || Result.BindingReferences.contains(expression->Expression.get());
+            const auto parameterName = computed ? TString() : ParameterName(*parameter, expression->Expression->Range);
+            if (computed) {
+                for (const auto& name : ListFields(*expression->Expression)) {
+                    inputs.push_back(AddColumn({name, &source, {}, {}, nullptr, {}}));
+                }
+            } else if (const auto* declared = DeclaredTypes.FindPtr(parameterName)) {
                 if (!AsciiEqualsIgnoreCase((*declared)->Name.Spelling, "List")
                     || (*declared)->OptionalDepth || (*declared)->Arguments.size() != 1) {
                     Unsupported(source.Range, "AS_TABLE without a declared list type");

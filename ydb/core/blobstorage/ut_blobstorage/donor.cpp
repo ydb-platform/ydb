@@ -412,9 +412,13 @@ Y_UNIT_TEST_SUITE(Donor) {
         std::tie(nodeId, pdiskId, std::ignore) = DecomposeVDiskServiceId(vdiskActorId);
 
         ui32 donorRequestsCount = 0;
+        bool requestedFromPeers = false;
 
         env.Runtime->FilterFunction = [&](ui32 nodeId, std::unique_ptr<IEventHandle>& ev) {
-            if (ev->GetTypeRewrite() == TEvBlobStorage::EvVGet) {
+            if (ev->GetTypeRewrite() == TEvBlobStorage::EvGet) {
+                const auto* msg = ev->Get<TEvBlobStorage::TEvGet>();
+                requestedFromPeers |= msg->ReplicationTarget == 0;
+            } else if (ev->GetTypeRewrite() == TEvBlobStorage::EvVGet) {
                 Y_UNUSED(nodeId);
                 auto* msg = ev->Get<TEvBlobStorage::TEvVGet>();
 
@@ -433,6 +437,7 @@ Y_UNIT_TEST_SUITE(Donor) {
         env.CommenceReplication();
 
         UNIT_ASSERT_EQUAL(donorRequestsCount, 3);
+        UNIT_ASSERT_C(requestedFromPeers, "The acceptor must recover from peers through DSProxy after donor failures");
     }
 
     Y_UNIT_TEST(ContinueWithFaultyDonor) {
@@ -488,11 +493,8 @@ Y_UNIT_TEST_SUITE(Donor) {
 
                 TVDiskID vdid = VDiskIDFromVDiskID(msg->Record.GetVDiskID());
 
-                auto senderActor = env.Runtime->GetActor(ev->Sender);
-
-                auto senderType = senderActor->GetActivityType().GetName();
-
-                if (vdid == vdiskId && senderType == "BS_VDISK_REPL_PROXY") {
+                const auto* sender = env.Runtime->GetActor(ev->Sender);
+                if (vdid == vdiskId && sender && sender->GetActivityType() == NKikimrServices::TActivity::BS_VDISK_REPL_PROXY) {
                     if (respondError) {
                         // Will drop current request.
                         respondError = false;
@@ -513,6 +515,8 @@ Y_UNIT_TEST_SUITE(Donor) {
         };
 
         env.CommenceReplication();
+        UNIT_ASSERT(droppedDonorRequestsCount);
+        UNIT_ASSERT(succeededDonorRequestsCount);
     }
 
     Y_UNIT_TEST(ConsistentWritesWhenSwitchingToDonorMode) {

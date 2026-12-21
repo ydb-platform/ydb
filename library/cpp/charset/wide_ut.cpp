@@ -126,6 +126,9 @@ private:
 private:
     UNIT_TEST_SUITE(TConversionTest);
     UNIT_TEST(TestCharToWide);
+    UNIT_TEST(TestYandexToUTF8);
+    UNIT_TEST(TestYandexToUTF8Buffers);
+    UNIT_TEST(TestYandexToUTF8ExactCapacity);
     UNIT_TEST(TestWideToChar);
     UNIT_TEST(TestYandexEncoding);
     UNIT_TEST(TestRecodeIntoString);
@@ -144,6 +147,9 @@ public:
     }
 
     void TestCharToWide();
+    void TestYandexToUTF8();
+    void TestYandexToUTF8Buffers();
+    void TestYandexToUTF8ExactCapacity();
     void TestWideToChar();
     void TestYandexEncoding();
     void TestRecodeIntoString();
@@ -183,6 +189,55 @@ void TConversionTest::TestCharToWide() {
 
     for (int i = 0; i < 256; ++i) {
         UNIT_ASSERT_VALUES_EQUAL(w[i], UnicodeText[i]);
+    }
+}
+
+void TConversionTest::TestYandexToUTF8() {
+    // Include all 256 byte values, including NUL, both in the bulk and at the tail.
+    UNIT_ASSERT_VALUES_EQUAL(Recode(CODES_YANDEX, CODES_UTF8, YandexText), UTF8Text);
+    for (size_t i = 0; i < YandexText.size(); ++i) {
+        const TString input(8, YandexText[i]);
+        UNIT_ASSERT_VALUES_EQUAL(Recode(CODES_YANDEX, CODES_UTF8, input), WideToUTF8(CharToWide(input, csYandex)));
+    }
+}
+
+void TConversionTest::TestYandexToUTF8Buffers() {
+    const TString input = "\xB7\xC0\xB7" "abcdef";
+    for (size_t length = 0; length <= input.size(); ++length) {
+        const auto expected = WideToUTF8(CharToWide(input.data(), length, csYandex));
+        for (size_t capacity : {expected.size(), 3 * length, 4 * length}) {
+            TString output(capacity + 2, '!');
+            size_t read = 0, written = 0;
+            UNIT_ASSERT_EQUAL(Recode(CODES_YANDEX, CODES_UTF8, input.data(), output.begin() + 1,
+                                     length, capacity, read, written), RECODE_OK);
+            UNIT_ASSERT_VALUES_EQUAL(read, length);
+            UNIT_ASSERT_VALUES_EQUAL(written, expected.size());
+            UNIT_ASSERT_VALUES_EQUAL(output, "!" + expected + TString(capacity + 1 - written, '!'));
+        }
+    }
+
+    // The second character needs two bytes; a partial character must not be emitted.
+    char small[5] = {};
+    size_t read = 0, written = 0;
+    UNIT_ASSERT_EQUAL(Recode(CODES_YANDEX, CODES_UTF8, input.data(), small, input.size(), 4, read, written), RECODE_EOOUTPUT);
+    UNIT_ASSERT_VALUES_EQUAL(read, 2);
+    UNIT_ASSERT_VALUES_EQUAL(written, 3);
+    UNIT_ASSERT_VALUES_EQUAL(TStringBuf(small, written), "№");
+    UNIT_ASSERT_EQUAL(small[3], 0);
+}
+
+void TConversionTest::TestYandexToUTF8ExactCapacity() {
+    // Every input byte expands to three UTF-8 bytes (U+2116, numero sign).
+    for (size_t length : {4, 13, 4096}) {
+        const TString input(length, '\xB7');
+        const size_t capacity = 3 * length;
+        TString output(capacity + 2, '!');
+        size_t read = 0, written = 0;
+        UNIT_ASSERT_EQUAL(Recode(CODES_YANDEX, CODES_UTF8, input.data(), output.begin() + 1,
+                                 length, capacity, read, written), RECODE_OK);
+        UNIT_ASSERT_VALUES_EQUAL(read, length);
+        UNIT_ASSERT_VALUES_EQUAL(written, capacity);
+        UNIT_ASSERT_VALUES_EQUAL(output, "!" + WideToUTF8(TUtf16String(length, u'№')) + "!");
     }
 }
 

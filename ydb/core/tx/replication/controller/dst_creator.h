@@ -71,6 +71,12 @@ struct TDstCreatorSettings {
     std::optional<THashSet<TString>> IndexTargets; // src paths of the table's index targets relative to it; unset skips the check
 };
 
+enum class ETopicBootstrap {
+    Create,
+    Import,
+    Switchover,
+};
+
 struct TDstTopicCreatorSettings {
     TRequired<TActorId> Parent;
     TRequired<ui64> SchemeShardId;
@@ -81,7 +87,7 @@ struct TDstTopicCreatorSettings {
     TRequired<ui64> TargetId;
     TRequired<TString> SrcPath;
     TRequired<TString> DstPath;
-    bool Switchover = false;
+    ETopicBootstrap Bootstrap = ETopicBootstrap::Create;
 };
 
 IActor* CreateDstCreator(TDstCreatorSettings settings);

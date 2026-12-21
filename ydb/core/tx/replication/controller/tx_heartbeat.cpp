@@ -28,6 +28,12 @@ bool AllTablesHaveCompleteWorkerSets(const TReplication& replication,
     return true;
 }
 
+size_t CountHeartbeatTargets(const TReplication& replication) {
+    return CountIf(replication.GetTargets(), [](const auto* target) {
+        return target->GetDstState() != TReplication::EDstState::Removing && !target->IsIndexBuild();
+    });
+}
+
 } // anonymous namespace
 
 THolder<TEvTxUserProxy::TEvProposeTransaction> MakeCommitProposal(ui64 writeTxId, const TVector<TString>& tables) {
@@ -51,6 +57,26 @@ size_t TController::CountHeartbeatParticipants() const {
     return CountIf(Workers, [this](const auto& item) {
         return IsHeartbeatParticipant(item.first);
     });
+}
+
+bool TController::IsBeforeFirstInitialScanCommit(const TReplication& replication) const {
+    return replication.GetConfig().GetInitialScan() && IndexBuilds.empty()
+        && !ReplicationsWithProposedFirstCommit.contains(replication.GetId())
+        && CommittedVersions.Value(replication.GetId(), TRowVersion::Min()) == TRowVersion::Min();
+}
+
+bool TController::ShouldShareFirstWriteTx(const TReplication& replication) const {
+    if (!ShouldJoinFirstWriteTx(replication)) {
+        return false;
+    }
+
+    const auto participants = CountHeartbeatParticipants();
+    return !participants || participants != WorkersWithHeartbeat.size()
+        || !AllTablesHaveCompleteWorkerSets(replication, CompleteWorkerSets);
+}
+
+bool TController::ShouldJoinFirstWriteTx(const TReplication& replication) const {
+    return IsBeforeFirstInitialScanCommit(replication) && CountHeartbeatTargets(replication) >= 2;
 }
 
 bool TController::HasFreshHeartbeatQuorum(const TSchemaBarrier& barrier) const {
@@ -218,6 +244,10 @@ public:
         }
 
         Self->CommittingTxId = nextWriteTx->WriteTxId;
+        if (Self->ReplicationsWithProposedFirstCommit.insert(replication->GetId()).second) {
+            db.Table<Schema::Replications>().Key(replication->GetId()).Update(
+                NIceDb::TUpdate<Schema::Replications::FirstCommitProposed>(true));
+        }
         CommitProposal = MakeCommitProposal(Self->CommittingTxId, Self->GetCommitTablePaths(nextWriteTx->Version));
 
         return true;

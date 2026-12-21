@@ -56,7 +56,6 @@ namespace NKikimr::NStorage {
     constexpr TDuration SlayRetryInitialDelay = TDuration::Seconds(5);
     constexpr const char *MockDevicesPath = "/Berkanavt/kikimr/testing/mock_devices.txt";
     constexpr const char *YamlConfigFileName = "config.yaml";
-    constexpr const char *StorageConfigFileName = "storage.yaml";
 
     template<typename T, typename TPred>
     T *FindOrCreateProtoItem(google::protobuf::RepeatedPtrField<T> *collection, TPred&& pred) {
@@ -269,17 +268,12 @@ namespace NKikimr::NStorage {
             };
 
             struct TEvRetrySaveConfig : TEventLocal<TEvRetrySaveConfig, EvRetrySaveConfig> {
-                std::optional<TString> MainYaml;
+                TString MainYaml;
                 ui64 MainYamlVersion;
-                std::optional<TString> StorageYaml;
-                std::optional<ui64> StorageYamlVersion;
 
-                TEvRetrySaveConfig(std::optional<TString> mainYaml, ui64 mainYamlVersion, std::optional<TString> storageYaml,
-                        std::optional<ui64> storageYamlVersion)
+                TEvRetrySaveConfig(TString mainYaml, ui64 mainYamlVersion)
                     : MainYaml(std::move(mainYaml))
                     , MainYamlVersion(mainYamlVersion)
-                    , StorageYaml(std::move(storageYaml))
-                    , StorageYamlVersion(storageYamlVersion)
                 {}
             };
 
@@ -473,7 +467,7 @@ namespace NKikimr::NStorage {
         TActorId StartEjectedProxy(ui32 groupId);
         void StartInvalidGroupProxy();
         void StopInvalidGroupProxy();
-        void StartLocalProxy(ui32 groupId);
+        TActorId StartLocalProxy(ui32 groupId, bool privateOnly = false);
         void StartVirtualGroupAgent(ui32 groupId);
         void StartRequestReportingThrottler();
 
@@ -757,7 +751,8 @@ namespace NKikimr::NStorage {
             NKikimrBlobStorage::TGroupInfo EncryptionParams; // latest encryption parameters; set only when encryption enabled; overlay in respect to Group
             TActorId ProxyId; // actor id of running DS proxy or agent
             bool MustSubscribe = false; // keep RegisterNode subscription for this group even when proxy is not running
-            bool AgentProxy = false; // was the group started as an BlobDepot agent proxy?
+            std::optional<ui64> AgentTabletId; // zero for a virtual group waiting for its binding
+            bool AgentHasProxy = false; // the agent owns a physical proxy
             bool InlinePileProxy = false; // is the bridge proxy put in front of the DS proxy of the inline pile?
             bool GetGroupRequestPending = false; // if true, then we are waiting for GetGroup response for this group
             bool ProposeRequestPending = false; // if true, then we have sent ProposeKey request and waiting for the group
@@ -789,7 +784,7 @@ namespace NKikimr::NStorage {
 
         // Returns whether local syncers changed and their gauges need to be refreshed after the batch.
         [[nodiscard]] bool ApplyGroupInfo(ui32 groupId, ui32 generation, const NKikimrBlobStorage::TGroupInfo *newGroup,
-            bool fromController, bool fromResolver);
+            bool fromController, bool fromResolver, THashMap<TGroupId, bool> *pendingLayouts = nullptr);
 
         // issue GetGroup request to BSC/GroupResolver actor
         void RequestGroupConfig(ui32 groupId, TGroupRecord& group);
@@ -858,8 +853,7 @@ namespace NKikimr::NStorage {
         void Handle(NPDisk::TEvChangeExpectedSlotCountResult::TPtr ev);
         void ProcessShredStatus(ui64 cookie, ui64 generation, std::optional<TString> error);
 
-        void PersistConfig(std::optional<TString> mainYaml, ui64 mainYamlVersion, std::optional<TString> storageYaml,
-            std::optional<ui64> storageYamlVersion);
+        void PersistConfig(TString mainYaml, ui64 mainYamlVersion);
         void LoadConfigVersion();
 
         void Handle(TEvRegisterPDiskLoadActor::TPtr ev);

@@ -2,9 +2,11 @@
 #include "schema_sync.h"
 
 #include <ydb/core/protos/replication.pb.h>
+#include <ydb/public/sdk/cpp/src/library/persqueue/topic_parser_public/topic_parser.h>
 
 #include <google/protobuf/timestamp.pb.h>
 
+#include <util/generic/algorithm.h>
 #include <util/string/builder.h>
 #include <util/string/join.h>
 
@@ -55,6 +57,16 @@ TSchemaObject* TSchemaSyncState::FindByTargetId(ui64 targetId) {
     return FindObject(Objects, [&](const TSchemaObject& o) { return o.TargetId == targetId; });
 }
 
+THashMap<ui64, TString> TSchemaSyncState::CollectTopicIssues() const {
+    THashMap<ui64, TString> issues;
+    for (const auto& [_, object] : Objects) {
+        if (object.Kind == TReplication::ETargetKind::Topic && object.State == ESchemaObjectState::Active && object.Issue) {
+            issues.emplace(object.TargetId, object.Issue);
+        }
+    }
+    return issues;
+}
+
 bool IsIntervalDue(TInstant last, TInstant now, TDuration interval) {
     return last > now || now >= last + interval;
 }
@@ -89,6 +101,31 @@ bool IsFailedTargetRemoval(const TReplication::ITarget& target) {
     return target.GetDstState() == TReplication::EDstState::Error
         && (target.GetDstPathId() || stream == TReplication::EStreamState::Error)
         && stream != TReplication::EStreamState::Creating && stream != TReplication::EStreamState::Removing;
+}
+
+ui64 CountFailedTargets(const TReplication& replication) {
+    ui64 count = 0;
+    for (const auto* target : replication.GetTargets()) {
+        // A target whose stream is being dropped is cleanup in progress, e.g. a stopped index creator.
+        const auto stream = target->GetStreamState();
+        count += stream == TReplication::EStreamState::Error
+            || (target->GetDstState() == TReplication::EDstState::Error && stream != TReplication::EStreamState::Removing);
+    }
+    return count;
+}
+
+static TString TopicConsumerPublicName(const TString& consumer) {
+    return TString(NPersQueue::ConvertOldConsumerName(NPersQueue::ConvertNewConsumerName(consumer)));
+}
+
+bool IsTopicConsumerListed(const TVector<TString>& listed, const TString& marked, const TString& consumer) {
+    const auto publicName = TopicConsumerPublicName(consumer);
+    return IsIn(listed, consumer) || (publicName == marked && IsIn(listed, publicName));
+}
+
+bool IsTopicConsumerUnmarked(const TVector<TString>& listed, const TString& marked, const TString& consumer) {
+    const auto publicName = TopicConsumerPublicName(consumer);
+    return !IsIn(listed, consumer) && publicName != marked && IsIn(listed, publicName);
 }
 
 bool SetNotReplicatedIndexes(TSchemaObject& object, const std::optional<TVector<TString>>& indexes) {
@@ -172,7 +209,8 @@ void PersistSchemaSyncState(NIceDb::TNiceDb& db, ui64 rid, const TSchemaSyncStat
         NIceDb::TUpdate<Schema::SchemaSync::LastWalkTime>(state.LastWalkTime.MicroSeconds()),
         NIceDb::TUpdate<Schema::SchemaSync::InitialRoundDone>(state.InitialRoundDone),
         NIceDb::TUpdate<Schema::SchemaSync::RoundIssue>(state.RoundIssue),
-        NIceDb::TUpdate<Schema::SchemaSync::NextObjectId>(state.NextObjectId));
+        NIceDb::TUpdate<Schema::SchemaSync::NextObjectId>(state.NextObjectId),
+        NIceDb::TUpdate<Schema::SchemaSync::NotReplicatedCount>(state.NotReplicatedCount));
     if (state.Version) {
         row.Update(NIceDb::TUpdate<Schema::SchemaSync::Version>(*state.Version));
     } else {

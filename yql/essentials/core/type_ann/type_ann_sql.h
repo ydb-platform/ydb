@@ -41,6 +41,10 @@ using TUsingColumns = THashMap<TString, TUsingColumn>;
 
 const TUsingColumn* FindUsingColumn(const TUsingColumns& columns, TStringBuf name, TStringBuf alias, TStringBuf physicalName);
 
+TStringBuf ResolveUnqualifiedColumnSource(const TExprNode& reference, const TInputs& inputs);
+
+bool MatchesCurrentInputColumn(const TExprNode& reference, const TInputs& inputs);
+
 bool ScanSqlLambdaColumns(
     const TExprNode::TPtr& lambda, TInputs& inputs, const THashSet<TString>& aliases,
     TNodeSet& sublinks, bool& isUniversal, bool& rebuildSublinks, TExtContext& ctx);

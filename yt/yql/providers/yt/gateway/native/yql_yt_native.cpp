@@ -2268,7 +2268,7 @@ private:
                         tablesToSLock.erase(std::unique(tablesToSLock.begin(), tablesToSLock.end()), tablesToSLock.end());
                     }
 
-                    auto snapshotTx = entry->GetSnapshotTx(epoch != 0);
+                    auto snapshotTx = entry->GetSnapshotTx(epoch != 0, grp.second.ExecContext->Options_.PassiveExecution());
                     auto snapshotTxId = snapshotTx->GetId();
                     auto snapshotTxIdStr = GetGuidAsString(snapshotTxId);
 
@@ -3677,7 +3677,7 @@ private:
         TMemoryUsageHolder memInfo("Pull");
         TTypeEnvironment env(alloc);
         THolderFactory holderFactory(alloc.Ref(), memInfo, execCtx->FunctionRegistry_);
-        NCommon::TCodecContext codecCtx(env, *execCtx->FunctionRegistry_, &holderFactory);
+        NCommon::TCodecContext codecCtx(env, &holderFactory);
 
         bool useSkiff = execCtx->Options_.Config()->UseSkiff.Get(execCtx->Cluster_).GetOrElse(DEFAULT_USE_SKIFF);
 
@@ -5155,7 +5155,7 @@ private:
             writerOptions.Config(config);
         }
 
-        NCommon::TCodecContext codecCtx(builder.GetTypeEnvironment(), *execCtx->FunctionRegistry_);
+        NCommon::TCodecContext codecCtx(builder.GetTypeEnvironment());
         TMkqlIOSpecs specs;
         if (execCtx->Options_.Config()->UseSkiff.Get(execCtx->Cluster_).GetOrElse(DEFAULT_USE_SKIFF)) {
             specs.SetUseSkiff(execCtx->Options_.OptLLVM());
@@ -5981,7 +5981,7 @@ private:
             root = builder.TransformAndOptimizeProgram(root, transform);
             if (transform.HasSecondPhase()) {
                 root = builder.TransformAndOptimizeProgram(root, transform);
-                codecCtx.Reset(new TCodecContext(builder.GetTypeEnvironment(), *execCtx->FunctionRegistry_));
+                codecCtx.Reset(new TCodecContext(builder.GetTypeEnvironment()));
                 pathPrefix = tmpFiles->TmpDir.GetPath() + '/';
             }
             size_t nodeCount = 0;
@@ -6016,7 +6016,7 @@ private:
                     case IDataProvider::EResultFormat::Skiff: {
                         TMemoryUsageHolder memInfo("Calc");
                         THolderFactory holderFactory(alloc.Ref(), memInfo, execCtx->FunctionRegistry_);
-                        TCodecContext codecCtx(builder.GetTypeEnvironment(), *execCtx->FunctionRegistry_, &holderFactory);
+                        TCodecContext codecCtx(builder.GetTypeEnvironment(), &holderFactory);
 
                         auto skiffBuilder = factory.Create(codecCtx, holderFactory);
                         skiffBuilder->WriteValue(value, root.GetStaticType());
@@ -6121,7 +6121,7 @@ private:
 
                 switch (format) {
                     case IDataProvider::EResultFormat::Skiff: {
-                        TCodecContext codecCtx(env, *execCtx->FunctionRegistry_, &holderFactory);
+                        TCodecContext codecCtx(env, &holderFactory);
 
                         auto skiffBuilder = factory.Create(codecCtx, holderFactory);
                         for (; reader->IsValid(); reader->Next()) {

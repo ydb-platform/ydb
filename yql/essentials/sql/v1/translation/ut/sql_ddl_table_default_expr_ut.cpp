@@ -1,5 +1,6 @@
 #include "sql_ut.h"
 
+#include <yql/essentials/ast/yql_expr.h>
 #include <yql/essentials/providers/common/provider/yql_provider_names.h>
 #include <yql/essentials/sql/v1/lexer/antlr4/lexer.h>
 #include <yql/essentials/sql/v1/proto_parser/antlr4/proto_parser.h>
@@ -82,6 +83,76 @@ const NYql::TAstNode* FindListWithQuotedHead(const NYql::TAstNode* root, TString
         }
     }
     return nullptr;
+}
+
+TString SetDefaultQuery(const TString& expression) {
+    return "USE ydb; ALTER TABLE tbl ALTER COLUMN v SET DEFAULT " + expression + ";";
+}
+
+const NYql::TExprNode* FindExprListWithHead(const NYql::TExprNode& root, TStringBuf head) {
+    if (root.IsList() && root.ChildrenSize() && root.Head().IsAtom() && root.Head().Content() == head) {
+        return &root;
+    }
+    for (const auto& child : root.Children()) {
+        if (const auto* found = FindExprListWithHead(*child, head)) {
+            return found;
+        }
+    }
+    return nullptr;
+}
+
+void AssertQueryErrorContains(const TString& query, TStringBuf expectedError) {
+    const auto result = SqlToYql(query);
+
+    UNIT_ASSERT_C(!result.IsOk(), query);
+    UNIT_ASSERT_STRING_CONTAINS_C(Err2Str(result), expectedError, query);
+}
+
+TString CompiledDefaultBody(const NYql::TAstParseResult& result, TStringBuf constraintName = "setDefaultValue") {
+    UNIT_ASSERT_C(result.IsOk(), Err2Str(result));
+
+    NYql::TExprContext ctx;
+    NYql::TExprNode::TPtr root;
+    UNIT_ASSERT_C(NYql::CompileExpr(*result.Root, root, ctx, nullptr, nullptr), ctx.IssueManager.GetIssues().ToString());
+
+    const auto* compiledConstraint = FindExprListWithHead(*root, constraintName);
+    UNIT_ASSERT_C(compiledConstraint, GetPrettyPrint(result));
+    UNIT_ASSERT_C(!compiledConstraint->Child(1)->IsLambda(), "DEFAULT must be a value, not a lambda");
+
+    const auto* constraint = FindListWithQuotedHead(result.Root, constraintName);
+    UNIT_ASSERT_C(constraint, GetPrettyPrint(result));
+
+    const auto* value = constraint->GetChild(1);
+    UNIT_ASSERT(value->IsList());
+    UNIT_ASSERT_VALUES_EQUAL(value->GetChildrenCount(), 3);
+    UNIT_ASSERT_VALUES_EQUAL(value->GetChild(0)->GetContent(), "Apply");
+
+    const auto* lambda = value->GetChild(1);
+    UNIT_ASSERT_VALUES_EQUAL(lambda->GetChild(0)->GetContent(), "lambda");
+    UNIT_ASSERT_VALUES_EQUAL(lambda->GetChild(1)->ToString(), "'(row)");
+    UNIT_ASSERT_VALUES_EQUAL(value->GetChild(2)->ToString(), "(AsStruct)");
+    return lambda->GetChild(2)->ToString();
+}
+
+void AssertDefaultInAllTableStatements(const TString& columnType, const TString& expression, TStringBuf expectedValue) {
+    const TString column = "v " + columnType + " DEFAULT " + expression;
+    const std::pair<TString, TStringBuf> statements[] = {
+        {"USE ydb; CREATE TABLE tbl (key Uint32, " + column + ", PRIMARY KEY (key));", "default"},
+        {"USE ydb; ALTER TABLE tbl ADD COLUMN " + column + ";", "default"},
+        {SetDefaultQuery(expression), "setDefaultValue"},
+    };
+
+    for (const auto& [query, constraintName] : statements) {
+        const auto result = SqlToYql(query);
+
+        UNIT_ASSERT_VALUES_EQUAL_C(CompiledDefaultBody(result, constraintName), expectedValue, query);
+        UNIT_ASSERT_STRING_CONTAINS_C(GetPrettyPrint(result), Quote(expression.c_str()), query);
+    }
+}
+
+void AssertFunctionDefaultWithTableRow(const TString& name, const TString& columnType) {
+    const TString expected = "(" + name + " (DependsOn (RemoveSystemMembers row)))";
+    AssertDefaultInAllTableStatements(columnType, name + "(TableRow())", expected);
 }
 
 const NYql::TAstNode* Unquote(const NYql::TAstNode* node) {
@@ -624,7 +695,7 @@ Y_UNIT_TEST(CreateTableDefaultKeepsExprTreeAndText) {
     UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
 
     const auto program = GetPrettyPrint(res);
-    UNIT_ASSERT_STRING_CONTAINS(program, R"#('('default (Int32 '"5"))#");
+    UNIT_ASSERT_VALUES_EQUAL(CompiledDefaultBody(res, "default"), R"#((Int32 '"5"))#");
     UNIT_ASSERT_STRING_CONTAINS(program, R"#('('defaultSource '('"USE ydb;\n" '"5"))#");
 }
 
@@ -671,6 +742,283 @@ Y_UNIT_TEST(CreateTableDefaultFunctionCall) {
 
     const auto program = GetPrettyPrint(res);
     UNIT_ASSERT_STRING_CONTAINS(program, R"#('"USE ydb;\n" '"RandomNumber(1)"))#");
+}
+
+Y_UNIT_TEST(DefaultLiteralsKeepScalarValue) {
+    AssertDefaultInAllTableStatements("Int32", "42", R"#((Int32 '"42"))#");
+    AssertDefaultInAllTableStatements("Int32", "NULL", "(Null)");
+}
+
+Y_UNIT_TEST(DefaultRandomFunctions) {
+    const std::pair<TString, TString> functions[] = {
+        {"Random", "Double"},
+        {"RandomNumber", "Uint64"},
+        {"RandomUuid", "Uuid"},
+    };
+
+    for (const auto& [name, columnType] : functions) {
+        AssertFunctionDefaultWithTableRow(name, columnType);
+
+        const TString scalarValue = "(" + name + R"yql( (DependsOn (Int32 '"1"))))yql";
+        AssertDefaultInAllTableStatements(columnType, name + "(1)", scalarValue);
+    }
+}
+
+Y_UNIT_TEST(DefaultCurrentUtcFunctions) {
+    const std::pair<TString, TString> functions[] = {
+        {"CurrentUtcDate", "Date"},
+        {"CurrentUtcDatetime", "Datetime"},
+        {"CurrentUtcTimestamp", "Timestamp"},
+    };
+
+    for (const auto& [name, columnType] : functions) {
+        AssertFunctionDefaultWithTableRow(name, columnType);
+        AssertDefaultInAllTableStatements(columnType, name + "()", "(" + name + ")");
+    }
+}
+
+Y_UNIT_TEST(DefaultTableRowInMultipleDependencyPositions) {
+    const auto expected = NYql::ParseAst(R"yql(
+        ("+MayWarn"
+            (Random (DependsOn (Int32 '"1")) (DependsOn (RemoveSystemMembers row)))
+            (Random (DependsOn (RemoveSystemMembers row)) (DependsOn (Int32 '"2"))))
+    )yql");
+    UNIT_ASSERT_C(expected.IsOk(), Err2Str(expected));
+
+    AssertDefaultInAllTableStatements("Double", "Random(1, TableRow()) + Random(TableRow(), 2)", expected.Root->ToString());
+}
+
+Y_UNIT_TEST(DefaultTableRowScopeIsPerColumn) {
+    const auto result = SqlToYql(R"sql(
+        USE ydb;
+        CREATE TABLE tbl (
+            key Uint32,
+            v Double DEFAULT Random(TableRow()),
+            w Uint64 DEFAULT RandomNumber(3),
+            PRIMARY KEY (key)
+        );
+    )sql");
+
+    UNIT_ASSERT_VALUES_EQUAL(CompiledDefaultBody(result, "default"), "(Random (DependsOn (RemoveSystemMembers row)))");
+    UNIT_ASSERT_STRING_CONTAINS(GetPrettyPrint(result), R"#((RandomNumber (DependsOn (Int32 '"3"))))#");
+}
+
+Y_UNIT_TEST(DefaultTableRowInValueArguments) {
+    const TString expressions[] = {
+        "TableRow()",
+        "Just(TableRow())",
+        "TableRow().key",
+        "AsTuple(Random(TableRow()), TableRow())",
+    };
+
+    for (const auto& expression : expressions) {
+        const auto result = SqlToYql(SetDefaultQuery(expression));
+        CompiledDefaultBody(result);
+    }
+}
+
+Y_UNIT_TEST(DefaultColumnReferencesRejected) {
+    for (const TString expression : {"key", "Random(key)", "Random(ListCreate(TypeOf(key)))"}) {
+        const TString column = "v Double DEFAULT " + expression;
+        const TString queries[] = {
+            "USE ydb; CREATE TABLE tbl (key Uint32, " + column + ", PRIMARY KEY (key));",
+            "USE ydb; ALTER TABLE tbl ADD COLUMN " + column + ";",
+            SetDefaultQuery(expression),
+        };
+
+        for (const auto& query : queries) {
+            AssertQueryErrorContains(query, R"(Column reference "key" is not allowed)");
+        }
+    }
+}
+
+Y_UNIT_TEST(DefaultStructColumnReferenceRejected) {
+    AssertQueryErrorContains(SetDefaultQuery("payload.field"), "Column reference");
+}
+
+Y_UNIT_TEST(DefaultRowInConstantCall) {
+    for (const TString expression : {
+             "Random(ListCreate(TypeOf(TableRow())))",
+             "Random(MutDictCreate(String, Int32, TableRow()))",
+         }) {
+        const auto result = SqlToYql(SetDefaultQuery(expression));
+        CompiledDefaultBody(result);
+    }
+}
+
+Y_UNIT_TEST(DefaultMetadataInConstantCall) {
+    for (const TString expression : {
+             "Random(ListCreate(TypeOf(TableName())))",
+             "Random(MutDictCreate(String, Int32, TablePath()))",
+         }) {
+        const auto result = SqlToYql(SetDefaultQuery(expression));
+        CompiledDefaultBody(result);
+    }
+}
+
+Y_UNIT_TEST(DefaultTableRowAndSubqueryColumns) {
+    const auto result = SqlToYql(SetDefaultQuery("TableRow().key IN (SELECT key FROM src)"));
+    const auto value = CompiledDefaultBody(result);
+
+    UNIT_ASSERT_STRING_CONTAINS(value, R"#((SqlAccess 'struct (RemoveSystemMembers row) '"key")#");
+    UNIT_ASSERT_STRING_CONTAINS(value, "(SqlIn subquery0");
+}
+
+Y_UNIT_TEST(DefaultTableRowInExplicitDependency) {
+    AssertDefaultInAllTableStatements("Double", "YQL::Random(YQL::DependsOn(TableRow()))",
+                                      "(Random (DependsOn (RemoveSystemMembers row)))");
+}
+
+Y_UNIT_TEST(DefaultTableRowInNestedDependencyExpression) {
+    const auto result = SqlToYql(SetDefaultQuery("Random(Just(TableRow().key))"));
+
+    UNIT_ASSERT_STRING_CONTAINS(CompiledDefaultBody(result), R"#((DependsOn (Just (SqlAccess 'struct (RemoveSystemMembers row) '"key")#");
+}
+
+Y_UNIT_TEST(DefaultTableRowInStructTypeDependency) {
+    const auto result = SqlToYql(SetDefaultQuery("Random(FormatType(StructType(TypeOf(TableRow()) AS r)))"));
+    const auto value = CompiledDefaultBody(result);
+
+    UNIT_ASSERT_STRING_CONTAINS(value, "(Random (DependsOn (FormatType (StructType");
+    UNIT_ASSERT_STRING_CONTAINS(value, "(TypeOf (RemoveSystemMembers row))");
+}
+
+Y_UNIT_TEST(DefaultTableRowInCurrentTzDate) {
+    const auto result = SqlToYql(SetDefaultQuery("CurrentTzDate('UTC', TableRow())"));
+
+    UNIT_ASSERT_VALUES_EQUAL(CompiledDefaultBody(result), R"#((CurrentTzDate (String '"UTC") (DependsOn (RemoveSystemMembers row))))#");
+
+    const auto rowArgument = SqlToYql(SetDefaultQuery("CurrentTzDate(TableRow())"));
+    UNIT_ASSERT_VALUES_EQUAL(CompiledDefaultBody(rowArgument), "(CurrentTzDate (RemoveSystemMembers row))");
+}
+
+Y_UNIT_TEST(DefaultJoinTableRow) {
+    AssertDefaultInAllTableStatements("Double", "Random(JoinTableRow())",
+                                      "(Random (DependsOn (RemoveSystemMembers row)))");
+}
+
+Y_UNIT_TEST(DefaultTableRowRequiresZeroArguments) {
+    AssertQueryErrorContains(SetDefaultQuery("Random(TableRow(1))"), "TableRow requires exactly 0 arguments");
+}
+
+Y_UNIT_TEST(DefaultTableMetadataFunctions) {
+    for (const TString expression : {"TableName()", "TablePath()", "TableRecordIndex()"}) {
+        const TString query = "USE ydb; PRAGMA DisableCompactNamedExprs; "
+                              "ALTER TABLE tbl ALTER COLUMN v SET DEFAULT AsTuple(RandomNumber(TableRow()), " +
+                              expression + ");";
+
+        CompiledDefaultBody(SqlToYql(query));
+        CompiledDefaultBody(SqlToYql(SetDefaultQuery("Random(" + expression + ")")));
+    }
+}
+
+Y_UNIT_TEST(DefaultRejectsAggregationsAndWindowFunctions) {
+    const std::pair<TString, TStringBuf> cases[] = {
+        {"Count(*)", "aggregation function"},
+        {"Row_Number()", "Failed to use window function RowNumber without window specification"},
+        {"Row_Number() OVER w", "Unable to find window specification for window 'w'"},
+    };
+
+    for (const auto& [expression, error] : cases) {
+        const TString query = "USE ydb; PRAGMA DisableCompactNamedExprs; "
+                              "ALTER TABLE tbl ALTER COLUMN v SET DEFAULT AsTuple(RandomNumber(TableRow()), " +
+                              expression + ");";
+
+        AssertQueryErrorContains(query, error);
+        AssertQueryErrorContains(SetDefaultQuery("Random(" + expression + ")"), error);
+    }
+}
+
+Y_UNIT_TEST(DefaultTableRowInNamedDependencyRejectedByDefault) {
+    const TString query = R"sql(
+        USE ydb;
+        $x = TableRow();
+        ALTER TABLE tbl ALTER COLUMN v SET DEFAULT Random($x);
+    )sql";
+    AssertQueryErrorContains(query, "TableRow requires data source");
+}
+
+Y_UNIT_TEST(DefaultTableRowInNamedDependencyWithCompactNamedExprsDisabled) {
+    const TString declarations = R"sql(
+        USE ydb;
+        PRAGMA DisableCompactNamedExprs;
+        $x, $y = AsTuple(Just(TableRow().key), 1);
+    )sql";
+
+    const auto dependency = SqlToYql(declarations + "ALTER TABLE tbl ALTER COLUMN v SET DEFAULT Random($x);");
+    UNIT_ASSERT_STRING_CONTAINS(CompiledDefaultBody(dependency), "(Random (DependsOn ");
+
+    const TString mixedUse = declarations + "ALTER TABLE tbl ALTER COLUMN v SET DEFAULT AsTuple(Random($x), $x);";
+    UNIT_ASSERT_STRING_CONTAINS(CompiledDefaultBody(SqlToYql(mixedUse)), "'((Random (DependsOn ");
+}
+
+Y_UNIT_TEST(DefaultAggregationFactoryValueRequiresASource) {
+    const TString query = R"sql(
+        USE ydb;
+        $identity = ($x) -> ($x);
+        $add = ($x, $y) -> ($x + $y);
+
+        ALTER TABLE tbl ALTER COLUMN v SET DEFAULT
+            ListAggregate(
+                [1],
+                AggregationFactory("UDAF", $identity, $add, $add, $identity, $identity, $identity, TableRow().key)
+            );
+    )sql";
+
+    AssertQueryErrorContains(query, "TableRow requires data source");
+}
+
+Y_UNIT_TEST(DefaultTableRowScopeEndsAfterExpression) {
+    const TString query =
+        "USE ydb;\n"
+        "ALTER TABLE tbl ALTER COLUMN v SET DEFAULT RandomNumber(TableRow());\n"
+        "SELECT RandomNumber(TableRow());";
+
+    ExpectFailWithError(query, "<main>:3:21: Error: TableRow requires data source\n");
+}
+
+Y_UNIT_TEST(DefaultTableRowAndSubqueryRow) {
+    NSQLTranslation::TTranslationSettings settings;
+    settings.LangVer = NYql::NFeature::InlineSubquery.MinLangVer;
+
+    const TString subquery = "(SELECT RandomNumber(TableRow()) FROM src)";
+    const auto innerOnly = SqlToYqlWithSettings(SetDefaultQuery(subquery), settings);
+    const auto innerValue = CompiledDefaultBody(innerOnly);
+
+    UNIT_ASSERT_STRING_CONTAINS(innerValue, "(RandomNumber (DependsOn (RemoveSystemMembers row)))");
+    UNIT_ASSERT_STRING_CONTAINS(innerValue, "SingleMember");
+
+    const auto nestedDependency = SqlToYqlWithSettings(SetDefaultQuery("RandomNumber(" + subquery + ")"), settings);
+    const auto nestedValue = CompiledDefaultBody(nestedDependency);
+    UNIT_ASSERT_STRING_CONTAINS(nestedValue, "(RandomNumber (DependsOn (RemoveSystemMembers row)))");
+
+    const auto innerAndOuter = SqlToYqlWithSettings(SetDefaultQuery(subquery + " + RandomNumber(TableRow())"), settings);
+    const auto combinedValue = CompiledDefaultBody(innerAndOuter);
+
+    UNIT_ASSERT_STRING_CONTAINS(combinedValue, R"#(("+MayWarn")#");
+    const TString dependency = "(RandomNumber (DependsOn (RemoveSystemMembers row)))";
+    UNIT_ASSERT_STRING_CONTAINS(combinedValue, dependency);
+    UNIT_ASSERT_UNEQUAL(combinedValue.find(dependency), combinedValue.rfind(dependency));
+    UNIT_ASSERT_STRING_CONTAINS(combinedValue, "SingleMember");
+}
+
+Y_UNIT_TEST(DefaultTableRowInLambda) {
+    AssertQueryErrorContains(SetDefaultQuery("ListMap([1], ($x) -> (Random(TableRow())))"), "TableRow requires data source");
+    AssertQueryErrorContains(SetDefaultQuery("Random(ListMap([1], ($x) -> (TableRow())))"), "TableRow requires data source");
+}
+
+Y_UNIT_TEST(DefaultTableRowDoesNotLeakIntoReduceHaving) {
+    const TString query = R"sql(
+        USE ydb;
+        $f = ($k, $_) -> (<|v: $k|>);
+
+        ALTER TABLE tbl ALTER COLUMN v SET DEFAULT 1 IN (
+            REDUCE src ON k USING $f(TableRow())
+            HAVING Random(TableRow()) > 0.5
+        );
+    )sql";
+
+    AssertQueryErrorContains(query, "TableRow requires data source");
 }
 
 Y_UNIT_TEST(CreateTableDefaultExtraWhitespaceStripped) {
@@ -902,8 +1250,8 @@ Y_UNIT_TEST(AlterTableAlterColumnSetDefaultKeepsExprTree) {
     UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
 
     const auto program = GetPrettyPrint(res);
-    UNIT_ASSERT_STRING_CONTAINS(program, R"#('('setDefaultValue (Int32 '"42")#");
-    UNIT_ASSERT_STRING_CONTAINS(program, R"#((Int32 '"42") '"USE ydb;\n" '"42"))#");
+    UNIT_ASSERT_VALUES_EQUAL(CompiledDefaultBody(res), R"#((Int32 '"42"))#");
+    UNIT_ASSERT_STRING_CONTAINS(program, R"#('"USE ydb;\n" '"42")#");
 }
 
 Y_UNIT_TEST(AlterTableSetDefaultBeforeNextAction) {
@@ -956,7 +1304,7 @@ Y_UNIT_TEST(CreateTableDefaultWithNamedNodeRefNoRead) {
     UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
 
     const auto program = GetPrettyPrint(res);
-    UNIT_ASSERT_STRING_CONTAINS(program, R"#('('default ("+MayWarn" namedexprnode0 (Int32 '"1"))))#");
+    UNIT_ASSERT_VALUES_EQUAL(CompiledDefaultBody(res, "default"), R"#(("+MayWarn" namedexprnode0 (Int32 '"1")))#");
     UNIT_ASSERT_STRING_CONTAINS(program, R"#('('defaultSource '('"USE ydb;\n$base = 100;\n" '"$base + 1")))#");
     UNIT_ASSERT(!program.Contains("Read!"));
 }
@@ -971,7 +1319,7 @@ Y_UNIT_TEST(AlterTableAddColumnDefaultWithNamedLambdaRefNoRead) {
 
     const auto program = GetPrettyPrint(res);
     UNIT_ASSERT_STRING_CONTAINS(program, "addColumns");
-    UNIT_ASSERT_STRING_CONTAINS(program, R"#('('default (Apply namedexprnode0 (Int32 '"3"))))#");
+    UNIT_ASSERT_VALUES_EQUAL(CompiledDefaultBody(res, "default"), R"#((Apply namedexprnode0 (Int32 '"3")))#");
     UNIT_ASSERT_STRING_CONTAINS(program, R"#('('defaultSource '('"USE ydb;\n$f = ($x) -> ($x * 2);\n" '"$f(3)")))#");
     UNIT_ASSERT(!program.Contains("Read!"));
 }
@@ -990,7 +1338,7 @@ Y_UNIT_TEST(CreateTableDefaultWithSubqueryNamedNodeRefKeepsRead) {
 
     const auto program = GetPrettyPrint(res);
     UNIT_ASSERT_STRING_CONTAINS(program, R"#((Read! world (DataSource '"ydb" '"ydb") (Key '('table (String '"other"))))#");
-    UNIT_ASSERT_STRING_CONTAINS(program, R"#('('default (SqlIn subquery0 (Int32 '"1") '('('tableSource) '('warnNoAnsi)))))#");
+    UNIT_ASSERT_VALUES_EQUAL(CompiledDefaultBody(res, "default"), R"#((SqlIn subquery0 (Int32 '"1") '('('tableSource) '('warnNoAnsi))))#");
     UNIT_ASSERT_STRING_CONTAINS(program, R"#('('defaultSource '('"USE ydb;\n$ids = (SELECT id FROM other);\n" '"1 IN $ids")))#");
 }
 
@@ -1004,7 +1352,7 @@ Y_UNIT_TEST(AlterTableAlterColumnSetDefaultWithSubqueryNamedNodeRefKeepsRead) {
 
     const auto program = GetPrettyPrint(res);
     UNIT_ASSERT_STRING_CONTAINS(program, R"#((Read! world (DataSource '"ydb" '"ydb") (Key '('table (String '"other"))))#");
-    UNIT_ASSERT_STRING_CONTAINS(program, R"#('('setDefaultValue (SqlIn subquery0 (Int32 '"1") '('('tableSource) '('warnNoAnsi))#");
+    UNIT_ASSERT_STRING_CONTAINS(CompiledDefaultBody(res, "setDefaultValue"), R"#((SqlIn subquery0 (Int32 '"1") '('('tableSource) '('warnNoAnsi))#");
     UNIT_ASSERT_STRING_CONTAINS(program, R"#('"USE ydb;\n$ids = (SELECT id FROM other);\n" '"1 IN $ids")#");
 }
 
@@ -1021,7 +1369,7 @@ Y_UNIT_TEST(CreateTableDefaultWithInlineSubqueryKeepsRead) {
 
     const auto program = GetPrettyPrint(res);
     UNIT_ASSERT_STRING_CONTAINS(program, R"#((Read! world (DataSource '"ydb" '"ydb") (Key '('table (String '"other"))))#");
-    UNIT_ASSERT_STRING_CONTAINS(program, R"#('('default (SqlIn subquery0 (Int32 '"1") '('('tableSource) '('warnNoAnsi)))))#");
+    UNIT_ASSERT_VALUES_EQUAL(CompiledDefaultBody(res, "default"), R"#((SqlIn subquery0 (Int32 '"1") '('('tableSource) '('warnNoAnsi))))#");
     UNIT_ASSERT_STRING_CONTAINS(program, R"#('('defaultSource '('"USE ydb;\n" '"1 IN (SELECT id FROM other)")))#");
 }
 
@@ -1035,7 +1383,7 @@ Y_UNIT_TEST(AlterTableAddColumnDefaultWithInlineSubqueryKeepsRead) {
     const auto program = GetPrettyPrint(res);
     UNIT_ASSERT_STRING_CONTAINS(program, "addColumns");
     UNIT_ASSERT_STRING_CONTAINS(program, R"#((Read! world (DataSource '"ydb" '"ydb") (Key '('table (String '"other"))))#");
-    UNIT_ASSERT_STRING_CONTAINS(program, R"#('('default (SqlIn subquery0 (Int32 '"1") '('('tableSource) '('warnNoAnsi)))))#");
+    UNIT_ASSERT_VALUES_EQUAL(CompiledDefaultBody(res, "default"), R"#((SqlIn subquery0 (Int32 '"1") '('('tableSource) '('warnNoAnsi))))#");
     UNIT_ASSERT_STRING_CONTAINS(program, R"#('('defaultSource '('"USE ydb;\n" '"1 IN (SELECT id FROM other)")))#");
 }
 

@@ -25,8 +25,8 @@ void TKvBodyReadActor::Bootstrap() {
         ReplyError(TStringBuilder() << "UDF '" << Name << "' has zero size in metadata");
         return;
     }
-    if (!IsSafeUdfFileName(Name)) {
-        ReplyError(TStringBuilder() << "UDF name '" << Name << "' is not usable as a file name");
+    if (Manifest.empty() ? !IsSafeUdfFileName(Name) : !NWasm::IsValidNativeModuleName(Name)) {
+        ReplyError(TStringBuilder() << "Invalid native UDF name '" << Name << "'");
         return;
     }
     Become(&TKvBodyReadActor::StateResolve);

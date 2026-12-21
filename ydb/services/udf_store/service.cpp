@@ -6,6 +6,7 @@
 #include "metadata_subscription/storage_paths.h"
 #include "wasm/manifest.h"
 #include "wasm/module_catalog.h"
+#include "wasm/native_host.h"
 
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/base/counters.h>
@@ -142,18 +143,17 @@ void TUdfStoreService::EnqueueNativeUdfIfNeeded(const TUdfModule& udf) {
             {"name", name});
         return;
     }
-    // The name becomes a path under UnsafeNativeUdfDir once the body arrives.
-    if (!IsSafeUdfFileName(name)) {
-        YDB_LOG_ERROR("TUdfStoreService: UDF is not usable as a file name, skipping fetch",
-            {"name", name});
-        return;
-    }
     if (LoadedUdfs.contains(name) || IsNamePending(name, EUdfType::NATIVE_UNSAFE)) {
         return;
     }
-    // Never pass a disabled host provider to the legacy MiniKQL loader.
-    // Check here so requeues after a concurrent replacement are covered too.
-    if (!EnableWasmNativeHostImportsFlag && IsNativeHost(udf.GetManifest())) {
+    const bool host = IsNativeHost(udf.GetManifest());
+    // Never pass a disabled provider to the legacy MiniKQL loader, even on a requeue.
+    if (host && !EnableWasmNativeHostImportsFlag) {
+        return;
+    }
+    if (host ? !NWasm::IsValidNativeModuleName(name) : !IsSafeUdfFileName(name)) {
+        YDB_LOG_ERROR("TUdfStoreService: invalid native UDF name, skipping fetch",
+            {"name", name});
         return;
     }
     PendingNativeUdfs.push_back(TPendingUdf{
@@ -484,7 +484,6 @@ void TUdfStoreService::UnloadWasmUdf(const TString& name) {
     if (auto* dynamicRegistry = NKqp::AsDynamicFunctionRegistry(FunctionRegistry.Get())) {
         dynamicRegistry->RemoveModuleIfOwned(name, TStringBuilder() << "wasm:" << name);
     }
-    LoadedUdfs.erase(name);
     NWasm::GetWasmModuleCatalog().Unregister(name);
 }
 
@@ -672,6 +671,20 @@ void TUdfStoreService::Handle(TEvReadBodyResponse::TPtr& ev) {
         WasmLoadInProgress = false;
     }
 
+    if (fromWasm && CurrentSnapshot) {
+        const auto* current = CurrentSnapshot->GetUdfByName(pending.Name);
+        if (!current || current->GetType() != EUdfType::WASM || current->GetUid() != pending.Uid) {
+            // The loader may have registered the previous version after the
+            // snapshot changed. Never mark the new version loaded by name or
+            // retry the old one. Only one WASM loader runs at a time.
+            UnloadWasmUdf(pending.Name);
+            if (current && current->GetType() == EUdfType::WASM) {
+                EnqueueWasmCompileIfNeeded(*current);
+            }
+            FetchNextWasmLoad();
+            return;
+        }
+    }
     if (fromNative && CurrentSnapshot) {
         // A delete or replacement may have overtaken the KV read. Only the
         // service actor can publish a provider, after checking the snapshot.

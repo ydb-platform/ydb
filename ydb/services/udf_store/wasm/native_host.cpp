@@ -61,8 +61,13 @@ EWebAssemblyValueType ParseType(const NJson::TJsonValue& value) {
 
 }   // namespace
 
+bool IsValidNativeModuleName(TStringBuf name) {
+    constexpr size_t MaxKvKeySize = 4000;   // ydb/core/keyvalue/keyvalue_state.cpp
+    return name.size() <= MaxKvKeySize && IsIdentifier(name) && name != "env" && name != "wasi_snapshot_preview1";
+}
+
 void ValidateNativeModuleName(TStringBuf name) {
-    Y_ENSURE(IsIdentifier(name) && name != "env" && name != "wasi_snapshot_preview1", "Invalid or reserved native host module name: " << name);
+    Y_ENSURE(IsValidNativeModuleName(name), "Invalid or reserved native host module name: " << name);
 }
 
 TNativeHostModulePtr LoadNativeHostModule(const TString& path, const TString& name, TStringBuf manifest) {

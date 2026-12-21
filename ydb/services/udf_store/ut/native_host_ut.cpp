@@ -219,6 +219,13 @@ Y_UNIT_TEST_SUITE(TWasmNativeHost) {
         UNIT_ASSERT_EXCEPTION_CONTAINS(manager.Acquire({ "Test" }), std::exception, "host_add");
     }
 
+    Y_UNIT_TEST(NativeProviderNamesUseTheKvKeyLimit) {
+        for (size_t size : { 251, 252, 4000 }) {
+            ValidateNativeModuleName(TString(size, 'a'));
+        }
+        UNIT_ASSERT_EXCEPTION_CONTAINS(ValidateNativeModuleName(TString(4001, 'a')), yexception, "native host module name");
+    }
+
     Y_UNIT_TEST(RejectMalformedManifestsBeforeOpeningLibrary) {
         TTempDir dir;
         const TString path = (dir.Path() / "missing.so").GetPath();

@@ -314,6 +314,12 @@ void TUdfStoreService::Handle(TEvCompileController::TEvAssignCompile::TPtr& ev) 
         // The same id twice is just a re-delivery and is already accounted for.
         return;
     }
+    if (!isLibrary && IsNamePending(name, EUdfType::WASM)) {
+        // A previous generation is still loading. Claiming an assignment
+        // without queuing a compile would keep its controller slot forever.
+        RejectAssignment(record, "a module of the same name is still loading");
+        return;
+    }
     assignments[name] = TActiveAssignment{
         .AssignmentId = record.GetAssignmentId(),
         .Key = key,
@@ -339,18 +345,15 @@ void TUdfStoreService::Handle(TEvCompileController::TEvAssignCompile::TPtr& ev) 
     for (const auto& libraryUid : record.GetLibraryUids()) {
         libraryUids[libraryUid.GetName()] = libraryUid.GetUid();
     }
-    if (!IsNamePending(name, EUdfType::WASM)) {
-        PendingWasmCompile.push_back(TPendingUdf{
-            .Name = name,
-            .Uid = key.GetUid(),
-            .Type = EUdfType::WASM,   // The manifest travels with the assignment: this node must compile
-            // the upload the controller decided on, not whatever its own
-            // snapshot happens to show right now.
-            .Manifest = record.GetManifest(),
-            .ModuleExtension = GetModuleExtensionFromManifest(record.GetManifest()),
-            .LibraryUids = std::move(libraryUids),
-        });
-    }
+    // Compile the upload chosen by the controller even if our snapshot is behind.
+    PendingWasmCompile.push_back(TPendingUdf{
+        .Name = name,
+        .Uid = key.GetUid(),
+        .Type = EUdfType::WASM,
+        .Manifest = record.GetManifest(),
+        .ModuleExtension = GetModuleExtensionFromManifest(record.GetManifest()),
+        .LibraryUids = std::move(libraryUids),
+    });
     if (!WasmCompileInProgress) {
         FetchNextWasmCompile();
     }

@@ -24,6 +24,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 import uuid
@@ -384,6 +385,12 @@ def _do_upload(args) -> str:
             or not manifest.get("host_exports")
         ):
             raise RuntimeError("expected a native library manifest with host_exports")
+        if (
+            udf_name != manifest["module_name"]
+            or not re.fullmatch(r"[a-zA-Z0-9_]{1,4000}", udf_name)
+            or udf_name in ("env", "wasi_snapshot_preview1")
+        ):
+            raise RuntimeError("invalid or reserved native host module name")
 
     md5, size = _compute_md5(args.udf_file)
     body = _read_file(args.udf_file)

@@ -520,18 +520,51 @@ def test_using_wasm_native_host(native_http_response, native_host_imports):
         assert _wait_for_condition(missing_provider, description="native_math removed")
         upload_provider("native_math")
         wait_result(query, 30)
+
+        # A provider's name is a KV key. Its temporary file has a generated
+        # name, independent of the legacy filename limit (255 minus ".tmp").
+        base = "ydb/tests/functional/udf_store/data/wasm/with_native_host"
+        with open(yatest.common.source_path(base + ".wat")) as src:
+            guest = src.read()
+        with open(yatest.common.source_path(base + "_manifest.json")) as src:
+            functions = json.load(src)["functions"]
+        for length in (251, 252):
+            provider = "a" * length
+            upload_provider(
+                "native_math",
+                _write_manifest(
+                    provider,
+                    file_stem=f"provider_{length}",
+                    module_kind="native",
+                    host_exports=[dict(name="host_add", symbol="native_add", params=["i64", "i64"], results=["i64"])],
+                ),
+            )
+            name = "LongProvider" + str(length)
+            wat = yatest.common.output_path(name + ".wat")
+            with open(wat, "w") as out:
+                out.write(guest.replace('"native_math"', f'"{provider}"'))
+            _run_upload_udf(
+                endpoint,
+                database,
+                wat,
+                udf_type="WASM",
+                manifest_path=_write_manifest(
+                    name, module_type="module", required_native_modules=[provider], functions=functions
+                ),
+            )
+            wait_result(f"SELECT {name}::udf_add(20l, 10l) AS value;", 30)
     finally:
         cluster.remove_database(database)
         cluster.unregister_and_stop_slots(db_nodes)
         cluster.stop()
 
 
-def _write_manifest(name, module_type="library", module_kind="wasm", **fields):
+def _write_manifest(name, module_type="library", module_kind="wasm", *, file_stem=None, **fields):
     manifest = dict(module_name=name, module_type=module_type, module_kind=module_kind)
     if module_kind == "wasm":
         manifest["module_extension"] = "wat"
     manifest.update(fields)
-    path = yatest.common.output_path(name + ".manifest.json")
+    path = yatest.common.output_path((file_stem or name) + ".manifest.json")
     with open(path, "w") as output:
         json.dump(manifest, output)
     return path

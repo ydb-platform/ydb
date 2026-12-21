@@ -69,6 +69,8 @@ The manifest distinguishes a host provider from a MiniKQL plugin.
 ```
 
 The WASM module manifest adds `"required_native_modules": ["native_math"]`.
+Provider names are KV keys of up to 4000 ASCII letters, digits or underscores.
+The names `env` and `wasi_snapshot_preview1` are reserved.
 The corresponding WAT import is
 `(import "native_math" "host_add" (func $add (param i64 i64) (result i64)))`.
 Each import must match the declared signature. A guest cannot directly
@@ -90,9 +92,9 @@ per generation. On Unix the loader unlinks the file as soon as the library
 is mapped. The node compiles the native wrappers once for each generation
 and instantiates them separately in each compartment. The catalog resolves
 the guest and its native imports together when creating a query compartment.
-A metadata change retires the previous
-generation. New acquisitions fail while a required provider is missing. Once
-the replacement loads, new compartments use it without recompiling the guest.
+A metadata change retires the previous generation. New acquisitions fail
+while a required provider is missing. Once the replacement loads, new
+compartments use it without recompiling the guest.
 Existing compartments and their clones keep their original code until the
 last owner releases it. The loader then closes the library.
 Native providers bypass the MiniKQL plugin registry. Ordinary MiniKQL plugins

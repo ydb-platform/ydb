@@ -357,6 +357,42 @@ Y_UNIT_TEST_SUITE(WasmCompileControllerClient) {
         UNIT_ASSERT_VALUES_EQUAL(env.ArtifactLoads(), 1);
     }
 
+    Y_UNIT_TEST(LateWasmLoadDoesNotHideReplacement) {
+        TDinodeEnv env;
+        env.InitializeService();
+        const auto manifest = MakeManifest("M");
+        env.SendSnapshot({ { .Name = "M", .Uid = "u1" } });
+        env.SendAssignment("M", "u1", 42, TestCpuSpec, false, Nothing(), manifest);
+        env.ReportCompileResult("M", true);
+        UNIT_ASSERT_VALUES_EQUAL(env.ArtifactLoads(), 1);
+
+        // The metadata update overtakes the old loader's response.
+        env.SendSnapshot({ { .Name = "M", .Uid = "u2" } });
+        env.SendAssignment("M", "u2", 43, TestCpuSpec, false, Nothing(), manifest);
+        UNIT_ASSERT_VALUES_EQUAL(env.Failed().size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(env.Failed().front().GetAssignmentId(), 43);
+        UNIT_ASSERT(env.Failed().front().GetStale());
+
+        env.SendToService(new TEvReadBodyResponse(true, "M", EUdfType::WASM));
+        env.Settle();
+        env.SendAssignment("M", "u2", 44, TestCpuSpec, false, Nothing(), manifest);
+        env.ReportCompileResult("M", true);
+        UNIT_ASSERT_VALUES_EQUAL(env.Done().size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(env.ArtifactLoads(), 2);
+
+        env.SendToService(new TEvReadBodyResponse(true, "M", EUdfType::WASM));
+        env.Settle();
+        auto ready = std::make_unique<TEvCompileController::TEvArtifactReady>();
+        auto& key = *ready->Record.MutableKey();
+        key.SetName("M");
+        key.SetKind(NKikimrUdfStore::ARTIFACT_KIND_MODULE);
+        key.SetUid("u2");
+        key.SetCpuSpec(TestCpuSpec);
+        env.SendToService(ready.release());
+        env.Settle();
+        UNIT_ASSERT_VALUES_EQUAL(env.ArtifactLoads(), 2);
+    }
+
     Y_UNIT_TEST(GapIsReportedOncePerUid) {
         TDinodeEnv env;
         env.InitializeService();

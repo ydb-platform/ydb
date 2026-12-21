@@ -5,6 +5,7 @@
 #include <util/system/types.h>
 #include <util/generic/bitops.h>
 #include <util/generic/yexception.h>
+#include <optional>
 #include <span>
 #include <utility>
 
@@ -115,6 +116,20 @@ public:
         NYql::PrefetchForWrite(MakeIterator(hash, Data_, CapacityShift_));
     }
 
+    Y_FORCE_INLINE std::optional<TKey> ProbeHash(ui32 hash) const {
+        auto* ptr = MakeIterator(hash, Data_, CapacityShift_);
+        for (i32 distance = 0; ; ++distance) {
+            const auto psl = ReadUnaligned<TPSLStorage>(GetPslPtr(ptr));
+            if (psl.Distance < distance) {
+                return std::nullopt;
+            }
+            if (psl.Hash == hash) {
+                return GetKeyValue(ptr);
+            }
+            AdvancePointer(ptr, Data_, DataEnd_);
+        }
+    }
+
     // should be called after Insert if isNew is true
     Y_FORCE_INLINE void CheckGrow() {
         if (RHHashTableNeedsGrow(Size_, Capacity_)) {
@@ -204,7 +219,7 @@ private:
         char* OriginalIterator;
     };
 
-    Y_FORCE_INLINE char* MakeIterator(const ui32 hash, char* data, ui32 capacityShift) {
+    static Y_FORCE_INLINE char* MakeIterator(const ui32 hash, char* data, ui32 capacityShift) {
         // Use most significant bits; only top 32 bits of (hash << 32) can be non-zero, lower bits of the bucket will be zeroes when growing beyond 32-bit capacities.
         // Affects performance somewhat but at least you can have humongous hash maps
         ui64 bucket = (static_cast<ui64>(hash) << 32) >> capacityShift;

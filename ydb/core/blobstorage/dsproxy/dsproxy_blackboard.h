@@ -86,6 +86,7 @@ struct TBlobState {
     TVector<TEvBlobStorage::TEvGetResult::TPartMapItem> PartMap;
     size_t BlobIdx;
     bool IsChanged = false;
+    ui32 NeededPartsMask = 0; // complete physical parts requested for replication
 
     void Init(const TLogoBlobID &id, const TBlobStorageGroupInfo &Info);
     void AddNeeded(ui64 begin, ui64 size);

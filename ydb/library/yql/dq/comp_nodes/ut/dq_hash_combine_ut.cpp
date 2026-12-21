@@ -1777,14 +1777,15 @@ void RunDqAggregateZeroWidthTest(TDqSetup<UseLLVM, Spilling>& setup, const bool 
 
 
 enum class EStringKeyUse { None, Direct, Repeated, InitKey, InitItem, UpdateKey, UpdateItem, Finish };
+enum class EStringKeySpilling { Disabled, Enabled, Forced };
 
 using TStringKeyReference = std::map<std::optional<std::string>, std::pair<ui64, ui64>>;
 
 class TStringKeyBlockStream final: public NUdf::TBoxedValue {
 public:
     TStringKeyBlockStream(TComputationContext& ctx, std::vector<TType*> types, TStringKeyReference& reference,
-        std::function<void(size_t)> callback)
-        : Ctx(ctx), Types(std::move(types)), Reference(reference), Callback(std::move(callback))
+        std::function<void(size_t)> callback, size_t prefillRows)
+        : Ctx(ctx), Types(std::move(types)), Reference(reference), Callback(std::move(callback)), PrefillRows(prefillRows)
     {}
 
     NUdf::EFetchStatus WideFetch(NUdf::TUnboxedValue* output, ui32 width) final {
@@ -1793,8 +1794,9 @@ public:
             YieldPending = false;
             return NUdf::EFetchStatus::Yield;
         }
-        if (Row == 217) return NUdf::EFetchStatus::Finish;
-        const size_t count = std::min<size_t>(Row ? 21 : 7, 217 - Row);
+        if (Row == PrefillRows + 217) return NUdf::EFetchStatus::Finish;
+        const size_t count = Row < PrefillRows ? std::min<size_t>(1024, PrefillRows - Row)
+            : std::min<size_t>(Row == PrefillRows ? 7 : 21, PrefillRows + 217 - Row);
         TTypeInfoHelper helper;
         std::vector<std::unique_ptr<IArrayBuilder>> builders;
         for (auto* type : Types) {
@@ -1804,14 +1806,18 @@ public:
         builders[1]->Add(NUdf::TUnboxedValuePod(ui64{0}));
         builders[2]->Add(NUdf::TUnboxedValuePod{});
         const NUdf::TUnboxedValue other = MakeString("another long string key");
-        const size_t lengths[] = {0, 0, 1, 12, 14, 15, 16, 24, 64};
+        const size_t lengths[] = {0, 0, 1, 12, 14, 15, 16, 24, 64, 65, 129, 257};
         for (size_t i = 0; i < count; ++i, ++Row) {
             const auto group = Row % std::size(lengths);
             std::optional<std::string> key;
             NUdf::TUnboxedValue value;
-            if (group) {
+            if (Row < PrefillRows) {
+                key = "long string group " + std::to_string(Row / 2);
+            } else if (group) {
                 key = std::string(lengths[group], 'a' + group);
                 if (key->size() > 1) (*key)[key->size() / 2] = '\0';
+            }
+            if (key) {
                 value = MakeString(NUdf::TStringRef(*key));
             }
             const ui64 number = Row % 13 + 1;
@@ -1819,7 +1825,7 @@ public:
             builders[1]->Add(NUdf::TUnboxedValuePod(number));
             builders[2]->Add(other);
             auto& expected = Reference[key];
-            expected.first += number;
+            expected.first = (PrefillRows ? 2 : 1) * expected.first + number;
             ++expected.second;
         }
         for (size_t i = 0; i < Types.size(); ++i) {
@@ -1837,12 +1843,15 @@ private:
     std::vector<TType*> Types;
     TStringKeyReference& Reference;
     std::function<void(size_t)> Callback;
+    const size_t PrefillRows;
     size_t Row = 0;
     bool YieldPending = false;
 };
 
 template <bool LLVM>
-void RunNativeStringKeyTest(bool useFlow, EStringKeyUse use, bool spilling = false, bool earlyStop = false) {
+void RunNativeStringKeyTest(bool useFlow, EStringKeyUse use, EStringKeySpilling spill = EStringKeySpilling::Disabled,
+    bool earlyStop = false, size_t prefillRows = 0) {
+    const bool spilling = spill != EStringKeySpilling::Disabled;
     const bool fastFinalize = use == EStringKeyUse::Direct;
     TDqSetup<LLVM, true> setup(GetHashCombineNodeFactory());
     setup.Alloc.Ref().ForcefullySetMemoryYellowZone(false);
@@ -1871,7 +1880,8 @@ void RunNativeStringKeyTest(bool useFlow, EStringKeyUse use, bool spilling = fal
         [&](TRuntimeNode::TList keys, TRuntimeNode::TList items, TRuntimeNode::TList state) -> TRuntimeNode::TList {
             auto string = use == EStringKeyUse::UpdateKey ? pb.NewTuple({keys[0]}) :
                 use == EStringKeyUse::UpdateItem ? pb.NewTuple({items[0]}) : state[2];
-            return {pb.AggrAdd(state[0], items[1]), pb.Increment(state[1]), string};
+            const auto prior = prefillRows ? pb.AggrAdd(state[0], state[0]) : state[0];
+            return {pb.AggrAdd(prior, items[1]), pb.Increment(state[1]), string};
         },
         [&](TRuntimeNode::TList keys, TRuntimeNode::TList state) -> TRuntimeNode::TList {
             if (fastFinalize) {
@@ -1888,7 +1898,13 @@ void RunNativeStringKeyTest(bool useFlow, EStringKeyUse use, bool spilling = fal
     root = pb.WideFromBlocks(root);
     auto graph = setup.BuildGraph(root, {source});
     auto storage = std::make_shared<TPreallocatedSpillerFactory>(32_MB);
-    if (spilling) graph->GetContext().SpillerFactory = std::make_shared<TSlowSpillerFactory>(storage);
+    if (spilling) {
+        if (prefillRows && useFlow) {
+            graph->GetContext().SpillerFactory = storage;
+        } else {
+            graph->GetContext().SpillerFactory = std::make_shared<TSlowSpillerFactory>(storage);
+        }
+    }
     size_t callbacks = 0, bucketsRead = 0;
     SetTestStateCallback(graph, [&](const TDqHashCombineTestState& state) {
         ++callbacks;
@@ -1899,8 +1915,8 @@ void RunNativeStringKeyTest(bool useFlow, EStringKeyUse use, bool spilling = fal
     TStringKeyReference reference;
     graph->GetEntryPoint(0, true)->SetValue(graph->GetContext(), NUdf::TUnboxedValuePod(new TStringKeyBlockStream(
         graph->GetContext(), {stringType, numberType, stringType}, reference, [&](size_t row) {
-            if (spilling && row == 49) setup.Alloc.Ref().ForcefullySetMemoryYellowZone(true);
-        })));
+            if (spill == EStringKeySpilling::Forced && row == prefillRows + 49) setup.Alloc.Ref().ForcefullySetMemoryYellowZone(true);
+        }, prefillRows)));
     auto stream = graph->GetValue();
     std::vector<NUdf::TUnboxedValue> output(fastFinalize ? 4 : 6);
     std::vector<std::vector<NUdf::TUnboxedValue>> rows;
@@ -1915,9 +1931,12 @@ void RunNativeStringKeyTest(bool useFlow, EStringKeyUse use, bool spilling = fal
         if (earlyStop) break;
     }
     UNIT_ASSERT(callbacks);
-    if (spilling) {
+    if (spill == EStringKeySpilling::Forced) {
         UNIT_ASSERT(bucketsRead);
         UNIT_ASSERT_VALUES_EQUAL(storage->GetCreatedSpillers().size(), 1);
+    } else {
+        UNIT_ASSERT(!bucketsRead);
+        UNIT_ASSERT(storage->GetCreatedSpillers().empty());
     }
     stream = {};
     graph.Destroy();
@@ -1945,9 +1964,20 @@ void RunNativeStringKeyTest(bool useFlow, EStringKeyUse use, bool spilling = fal
 } // anonymous namespace
 
 Y_UNIT_TEST_SUITE(TDqHashCombineTest) {
+    Y_UNIT_TEST_QUAD(TestNativeStringKeyPrefetch, UseLLVM, UseFlow) {
+        RunNativeStringKeyTest<UseLLVM>(UseFlow, EStringKeyUse::Direct, EStringKeySpilling::Disabled, false, 10000);
+        RunNativeStringKeyTest<UseLLVM>(UseFlow, EStringKeyUse::Repeated, EStringKeySpilling::Forced, false, 10000);
+    }
+
+    Y_UNIT_TEST_QUAD(TestNativeStringDrainPrefetch, UseLLVM, UseFlow) {
+        RunNativeStringKeyTest<UseLLVM>(UseFlow, EStringKeyUse::Direct, EStringKeySpilling::Enabled, false, 24576);
+        RunNativeStringKeyTest<UseLLVM>(UseFlow, EStringKeyUse::None, EStringKeySpilling::Enabled, false, 24576);
+        RunNativeStringKeyTest<UseLLVM>(UseFlow, EStringKeyUse::None, EStringKeySpilling::Enabled, true, 24576);
+    }
+
     Y_UNIT_TEST_QUAD(TestNativeStringKeysWithFastFinalize, UseLLVM, UseFlow) {
         RunNativeStringKeyTest<UseLLVM>(UseFlow, EStringKeyUse::Direct);
-        RunNativeStringKeyTest<UseLLVM>(UseFlow, EStringKeyUse::Direct, true);
+        RunNativeStringKeyTest<UseLLVM>(UseFlow, EStringKeyUse::Direct, EStringKeySpilling::Forced);
     }
 
     Y_UNIT_TEST_QUAD(TestNativeStringKeysWithGenericFinalize, UseLLVM, UseFlow) {
@@ -1958,9 +1988,9 @@ Y_UNIT_TEST_SUITE(TDqHashCombineTest) {
     }
 
     Y_UNIT_TEST_QUAD(TestNativeStringKeysWithSpilling, UseLLVM, UseFlow) {
-        RunNativeStringKeyTest<UseLLVM>(UseFlow, EStringKeyUse::None, true);
-        RunNativeStringKeyTest<UseLLVM>(UseFlow, EStringKeyUse::None, true, true);
-        RunNativeStringKeyTest<UseLLVM>(UseFlow, EStringKeyUse::Repeated, true);
+        RunNativeStringKeyTest<UseLLVM>(UseFlow, EStringKeyUse::None, EStringKeySpilling::Forced);
+        RunNativeStringKeyTest<UseLLVM>(UseFlow, EStringKeyUse::None, EStringKeySpilling::Forced, true);
+        RunNativeStringKeyTest<UseLLVM>(UseFlow, EStringKeyUse::Repeated, EStringKeySpilling::Forced);
     }
 
     Y_UNIT_TEST_QUAD(TestSampledRowLimit, UseLLVM, UseFlow) {

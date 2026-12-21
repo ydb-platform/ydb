@@ -209,7 +209,9 @@ public:
                 Y_UNUSED(id);
                 columnHints.push_back(name);
             }
-        } else if (const auto* set = std::get_if<TSetOperation>(&query.Body)) {
+        } else if (const auto* set = std::get_if<TSetOperation>(&query.Body); set && query.OrderBy.empty()) {
+            // Legacy wraps a name-based set with an outer ORDER BY in SELECT *,
+            // so YqlSelectWriteOptions omits its presentation hints as well.
             columnHints = NamedSetColumnHints(*set);
         }
         auto root = MakeIntrusive<TOpRoot>(std::move(plan.Op), Pos(query.Range), std::move(columns), std::move(columnHints));
@@ -1133,7 +1135,13 @@ private:
             definitions.Add(id, std::move(expression));
             return id;
         };
-        for (const auto& [column, expression] : grouping->Keys) {
+        // FIXME: SQL does not require a specific aggregate key order. For now, match
+        // the legacy parser by emitting unnamed keys before aliases, each in source order.
+        auto orderedKeys = grouping->Keys;
+        std::ranges::sort(orderedKeys, {}, [&](const auto& key) {
+            return std::pair{Names.GroupAliases.contains(key.second), key.second->Range.Begin};
+        });
+        for (const auto& [column, expression] : orderedKeys) {
             const auto id = map(Expression(*expression, input.ColumnMappings), "group_key");
             keys.Append(id); outputs[column] = id;
         }

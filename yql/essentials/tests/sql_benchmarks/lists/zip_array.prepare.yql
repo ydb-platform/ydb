@@ -1,0 +1,6 @@
+SELECT
+    AsList(index, index + 1L, index + 2L, index + 3L) AS items,
+    AsList(index + 4L, index + 5L, index + 6L) AS more
+FROM
+    Input
+;

@@ -1,0 +1,5 @@
+SELECT
+    ListFromRange(-1L, 5L) AS values
+FROM
+    Input
+;

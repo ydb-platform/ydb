@@ -15,6 +15,7 @@ SRCS(
     oidc_credentials_ut.cpp
     completion_ut.cpp
     embedded_client_ut.cpp
+    tablet_ut.cpp
 )
 
 END()

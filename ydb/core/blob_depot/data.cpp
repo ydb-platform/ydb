@@ -333,6 +333,20 @@ namespace NKikimr::NBlobDepot {
                 }
             }
 
+            if (outcome != EUpdateOutcome::NO_CHANGE && Self->Config.HasRecommissionGeneration() &&
+                    !Self->Config.GetPrepareRecommission() && !Self->Config.GetCancelRecommission()) {
+                const TLogoBlobID& id = key.GetBlobId();
+                auto change = NIceDb::TNiceDb(txc.DB).Table<Schema::RecommissionChanges>().Key(id.AsBinaryString());
+                if (outcome == EUpdateOutcome::DROP && value.KeepState != EKeepState::DoNotKeep) {
+                    // The barrier alone collects an unflagged blob, or a Keep under hard GC.
+                    Self->RecommissionDirtyBlobs.erase(id);
+                    change.Delete();
+                } else {
+                    Self->RecommissionDirtyBlobs[id] = ++Self->RecommissionRevision;
+                    change.Update();
+                }
+            }
+
             auto row = NIceDb::TNiceDb(txc.DB).Table<Schema::Data>().Key(key.MakeBinaryKey());
             switch (outcome) {
                 case EUpdateOutcome::DROP:
@@ -626,6 +640,10 @@ namespace NKikimr::NBlobDepot {
         Y_ABORT_UNLESS(it != Data.end());
         TValue& value = it->second;
         value.UncertainWrite = false;
+        if (Self->RecommissionerId) {
+            // A restart always rescans the complete index, including uncertain writes.
+            Self->RecommissionDirtyBlobs[key.GetBlobId()] = ++Self->RecommissionRevision;
+        }
         KeysMadeCertain.push_back(key);
         if (!CommitCertainKeysScheduled) {
             TActivationContext::Schedule(TDuration::Seconds(1), new IEventHandle(TEvPrivate::EvCommitCertainKeys, 0,

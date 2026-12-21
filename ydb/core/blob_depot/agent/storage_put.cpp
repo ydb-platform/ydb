@@ -275,6 +275,9 @@ namespace NKikimr::NBlobDepot {
                     put(EBlobType::VG_FOOTER_BLOB, TRope(std::move(footerData)));
                 }
 
+                // The proxy owns the payload now. Keep the query metadata charged through commit.
+                ReleaseCharge(Request.Id.BlobSize());
+
                 if (IssueUncertainWrites) {
                     IssueCommitBlobSeq(true);
                 }

@@ -18,7 +18,7 @@ namespace {
      */
     THashSet<TString> ConstantFoldingWhiteList = {
         "Concat", "Just", "Optional", "SafeCast", "AsList", "Size", "IfPresent",
-        "+", "-", "*", "/", "%", ">", "<", ">=", "<=", "=="};
+        "+", "-", "*", "/", "%", ">", "<", ">=", "<=", "==", "!="};
 
     THashSet<TString> PgConstantFoldingWhiteList = {
         "PgResolvedOp", "PgResolvedCall", "PgCast", "PgConst", "PgArray", "PgType"};

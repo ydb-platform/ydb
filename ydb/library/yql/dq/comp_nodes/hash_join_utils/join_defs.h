@@ -96,8 +96,14 @@ struct TBucket {
     const TMKQLVector<TPackResult>& InMemoryPages() const {
         return InMemoryPages_;
     }
+    // Spill the oldest page first, so that spilled pages always precede the ones left in memory.
     std::optional<TPackResult> ReleaseAtMostOnePage() {
-        return GetBackOrNull(InMemoryPages_);
+        if (InMemoryPages_.empty()) {
+            return std::nullopt;
+        }
+        TPackResult page = std::move(InMemoryPages_.front());
+        InMemoryPages_.erase(InMemoryPages_.begin());
+        return page;
     }
     TMKQLVector<TPackResult> ReleaseInMemoryPages() {
         return std::move(InMemoryPages_);

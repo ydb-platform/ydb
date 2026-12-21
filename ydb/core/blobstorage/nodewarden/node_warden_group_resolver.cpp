@@ -42,13 +42,13 @@ namespace NKikimr::NStorage {
 
     private:
         struct TQueryTimeout {
-            TInstant Expires;
+            TMonotonic Expires;
             ui32 NodeId;
             ui64 Cookie;
         };
 
         struct TNodeTimeout {
-            TInstant Expires;
+            TMonotonic Expires;
             ui32 NodeId;
         };
 
@@ -142,7 +142,7 @@ namespace NKikimr::NStorage {
                 // register in flight request and push it into timeout queue
                 const ui64 cookie = NextCookie++;
                 QueriesInFlight.emplace(nodeId, cookie);
-                QueryTimeoutQ.push_back(TQueryTimeout{TActivationContext::Now() + QueryTimeout, nodeId, cookie});
+                QueryTimeoutQ.push_back(TQueryTimeout{TActivationContext::Monotonic() + QueryTimeout, nodeId, cookie});
                 if (QueryTimeoutQ.size() == 1) {
                     Schedule(QueryTimeoutQ.front().Expires, new TEvPrivate::TEvQueryTimeout);
                 }
@@ -225,7 +225,7 @@ namespace NKikimr::NStorage {
         }
 
         void HandleQueryTimeout() {
-            const TInstant now = TActivationContext::Now();
+            const TMonotonic now = TActivationContext::Monotonic();
             std::deque<TQueryTimeout>::iterator it;
             for (it = QueryTimeoutQ.begin(); it != QueryTimeoutQ.end() && it->Expires <= now; ++it) {
                 if (const auto inflightIt = QueriesInFlight.find(it->NodeId); inflightIt != QueriesInFlight.end() &&
@@ -306,14 +306,14 @@ namespace NKikimr::NStorage {
                 {"groupId", GroupId},
                 {"nodeId", ev->Get()->NodeId});
             QueriesInFlight.erase(nodeId);
-            NodeTimeoutQ.push_back(TNodeTimeout{TActivationContext::Now() + NodeTimeout, nodeId});
+            NodeTimeoutQ.push_back(TNodeTimeout{TActivationContext::Monotonic() + NodeTimeout, nodeId});
             if (NodeTimeoutQ.size() == 1) {
                 Schedule(NodeTimeoutQ.front().Expires, new TEvPrivate::TEvNodeTimeout);
             }
         }
 
         void HandleNodeTimeout() {
-            const TInstant now = TActivationContext::Now();
+            const TMonotonic now = TActivationContext::Monotonic();
             std::deque<TNodeTimeout>::iterator it;
             for (it = NodeTimeoutQ.begin(); it != NodeTimeoutQ.end() && it->Expires <= now; ++it) {
                 NodeIdsUnprocessed.insert(it->NodeId); // try processing for this node

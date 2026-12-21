@@ -71,7 +71,8 @@ ImagingPcxEncode(Imaging im, ImagingCodecState state, UINT8 *buf, int bytes) {
                     state->buffer,
                     (UINT8 *)im->image[state->y + state->yoff] +
                         state->xoff * im->pixelsize,
-                    state->xsize);
+                    state->xsize
+                );
 
                 state->y += 1;
 
@@ -175,9 +176,9 @@ ImagingPcxEncode(Imaging im, ImagingCodecState state, UINT8 *buf, int bytes) {
                     if (state->x < planes * bytes_per_line) {
                         state->count = 1;
                         state->LAST = state->buffer[state->x];
-                        state->x += 1;
                     }
-                } while (state->x < planes * bytes_per_line);
+                    state->x += 1;
+                } while (state->x <= planes * bytes_per_line);
 
                 /* read next line */
                 state->state = FETCH;

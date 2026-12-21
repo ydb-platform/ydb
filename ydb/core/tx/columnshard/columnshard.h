@@ -109,11 +109,18 @@ enum EEv {
 static_assert(EvEnd < EventSpaceEnd(TKikimrEvents::ES_TX_COLUMNSHARD), "expect EvEnd < EventSpaceEnd(TKikimrEvents::ES_TX_COLUMNSHARD)");
 
 struct TEvInternalScan: public TEventLocal<TEvInternalScan, EvInternalScan> {
+    enum class EReadMode {
+        NoScan,
+        RowsOnly,
+        RowsAndConflicts,
+        ConflictsOnly,
+    };
+
 private:
     YDB_READONLY_DEF(NColumnShard::TUnifiedPathId, PathId);
     YDB_READONLY(NOlap::TSnapshot, Snapshot, NOlap::TSnapshot::Zero());
-    YDB_READONLY_DEF(std::optional<ui64>, LockId);
-    YDB_READONLY_DEF(bool, ReadOnlyConflicts);
+    YDB_READONLY_DEF(ui64, LockId);
+    YDB_READONLY_DEF(EReadMode, ReadMode);
     YDB_ACCESSOR(bool, Reverse, false);
     YDB_ACCESSOR(ui32, ItemsLimit, 0);
     YDB_READONLY_DEF(std::vector<ui32>, ColumnIds);
@@ -125,19 +132,23 @@ public:
     std::shared_ptr<NOlap::TPKRangesFilter> RangesFilter;
 
 public:
+    bool ReadsConflicts() const {
+        return ReadMode == EReadMode::RowsAndConflicts || ReadMode == EReadMode::ConflictsOnly;
+    }
+
     void AddColumn(const ui32 id) {
         YDB_LOG_VERIFY(ColumnIdsSet.emplace(id).second);
         ColumnIds.emplace_back(id);
     }
 
-    TEvInternalScan(const NColumnShard::TUnifiedPathId pathId, const NOlap::TSnapshot& snapshot, const std::optional<ui64> lockId,
-        const bool readOnlyConflicts)
+    TEvInternalScan(const NColumnShard::TUnifiedPathId pathId, const NOlap::TSnapshot& snapshot, const ui64 lockId, const EReadMode readMode)
         : PathId(pathId)
         , Snapshot(snapshot)
         , LockId(lockId)
-        , ReadOnlyConflicts(readOnlyConflicts)
+        , ReadMode(readMode)
     {
         YDB_LOG_VERIFY(Snapshot.Valid());
+        YDB_LOG_VERIFY(ReadMode != EReadMode::NoScan);
     }
 
     TString ToString() const {

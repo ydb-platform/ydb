@@ -427,7 +427,8 @@ namespace NKikimr {
             LocalSyncerState = ev->Get()->LocalSyncerState;
             for (const auto& [disk, peer] : ev->Get()->Peers) {
                 if (peer.FullSyncGeneration) {
-                    SyncerData->Neighbors->ApplyChanges(GInfo->GetVDiskId(disk), peer.State, TDuration::Zero());
+                    SyncerData->Neighbors->ApplyChanges(GInfo->GetVDiskId(disk), peer.State,
+                        TAppData::TimeProvider->Now(), ctx.Monotonic(), TDuration::Zero());
                     if (*peer.FullSyncGeneration == GInfo->GroupGeneration && !SyncerCtx->Config->BaseInfo.ReadOnly) {
                         RecoveredPeers.emplace(GInfo->GetOrderNumber(disk), peer.Tail);
                     } else if (peer.Tail) {

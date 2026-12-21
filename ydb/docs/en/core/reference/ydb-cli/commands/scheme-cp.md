@@ -19,11 +19,11 @@ The parent directory of the copy must exist. The command does not overwrite exis
 
 | Option | Description |
 | --- | --- |
-| `-r`, `--recursive` | Copy a directory and the row tables directly inside it. The directory can be empty. |
+| `-r`, `--recursive` | Copy a directory with all its subdirectories and row tables, including empty directories. |
 | `--best-effort` | When copying a directory, skip unsupported objects. The command writes their paths to standard error and returns a nonzero exit code if it skips any objects. |
 | `--timeout DURATION` | Timeout for each server request, for example, `30s` or `1m`. A number without a unit specifies milliseconds. |
 
-By default, the command checks the directory contents before copying. If it finds an unsupported object, it fails without creating the destination directory.
+The command checks the entire source tree before copying. By default, if it finds an unsupported object, it fails without creating the destination directory.
 
 A table copy error stops the command even with `--best-effort`. Objects already created remain in place because the command copies each table in a separate request. To copy multiple tables in a single transaction, use [`tools copy`](../tools-copy.md).
 

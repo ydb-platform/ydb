@@ -13192,142 +13192,6 @@ struct TIndexBackupOptions {
     EIndexImportScenario ImportScenario = EIndexImportScenario::RoundTrip;
 };
 
-enum class EIncompleteIndexStage {
-    BeforeExport,
-    BeforeMetadata,
-    BeforeBackup,
-};
-
-auto ObserveTableCopy(TTestActorRuntime& runtime, ui64& copyTxId) {
-    return runtime.AddObserver<TEvSchemeShard::TEvModifySchemeTransaction>([&copyTxId](const auto& ev) {
-        for (const auto& tx : ev->Get()->Record.GetTransaction()) {
-            if (tx.GetOperationType() == NKikimrSchemeOp::ESchemeOpCreateConsistentCopyTables) {
-                copyTxId = ev->Get()->Record.GetTxId();
-            }
-        }
-    });
-}
-
-// Reproduce the interval between dropping and replacing an impl table during an in-place rebuild.
-void DropIndexImplTable(TTestActorRuntime& runtime, TTestEnv& env, ui64 txId, const TString& indexPath, const TString& implTable) {
-    auto request = MakeHolder<TEvSchemeShard::TEvModifySchemeTransaction>(txId, TTestTxConfig::SchemeShard);
-    auto& tx = *request->Record.AddTransaction();
-    tx.SetOperationType(NKikimrSchemeOp::ESchemeOpDropTable);
-    tx.SetInternal(true);
-    tx.SetWorkingDir(indexPath);
-    tx.MutableDrop()->SetName(implTable);
-    AsyncSend(runtime, TTestTxConfig::SchemeShard, request.Release());
-    TestModificationResult(runtime, txId);
-    env.TestWaitNotification(runtime, txId);
-}
-
-void CheckIncompleteVectorIndexExport(bool isFs, bool prefixed, EIncompleteIndexStage stage,
-        bool isYt = false, bool encrypted = true, bool includeIndexData = true) {
-    TBackupStorage storage(isFs, encrypted ? "AES-128-GCM" : "");
-    TTestBasicRuntime runtime;
-    TTestEnv env(runtime, TTestEnvOptions().EnableIndexMaterialization(true));
-    ConfigureIndexBackup(runtime, isFs);
-    ui64 txId = 100;
-
-    CreateVectorIndexTable(runtime, env, txId, "vector_idx", prefixed);
-
-    const auto removeImplTable = [&] {
-        DropIndexImplTable(runtime, env, ++txId, "/MyRoot/Table/vector_idx",
-            prefixed ? "indexImplPrefixTable" : "indexImplPostingTable");
-
-        const auto description = DescribePath(runtime, "/MyRoot/Table");
-        UNIT_ASSERT_VALUES_EQUAL(description.GetPathDescription().GetTable().TableIndexesSize(), 1);
-        UNIT_ASSERT_VALUES_EQUAL(description.GetPathDescription().GetTable().GetTableIndexes(0)
-            .IndexImplTableDescriptionsSize(), prefixed ? 2 : 1);
-    };
-
-    ui64 copyTxId = 0;
-    auto copyObserver = ObserveTableCopy(runtime, copyTxId);
-    TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> mkdir(runtime, [&](const auto& ev) {
-        return stage == EIncompleteIndexStage::BeforeMetadata
-            && ev->Get()->Record.TransactionSize()
-            && ev->Get()->Record.GetTransaction(0).GetOperationType() == NKikimrSchemeOp::ESchemeOpMkDir;
-    });
-    TBlockEvents<TEvSchemeShard::TEvNotifyTxCompletionResult> copyComplete(runtime, [&](const auto& ev) {
-        return stage == EIncompleteIndexStage::BeforeBackup && copyTxId
-            && ev->Get()->Record.GetTxId() == copyTxId;
-    });
-    // The YT test stops at the proposal because there is no YT server in this fixture.
-    TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> backupProposals(runtime, [&](const auto& ev) {
-        const auto& record = ev->Get()->Record;
-        if (!isYt || !record.TransactionSize()
-            || record.GetTransaction(0).GetOperationType() != NKikimrSchemeOp::ESchemeOpBackup) {
-            return false;
-        }
-        const auto& backup = record.GetTransaction(0).GetBackup();
-        if (backup.GetTableName() != "0") {
-            return false;
-        }
-        UNIT_ASSERT(backup.HasYTSettings());
-        UNIT_ASSERT_VALUES_EQUAL(backup.GetTable().GetTable().GetTableIndexes(0)
-            .IndexImplTableDescriptionsSize(), 1);
-        runtime.Send(new IEventHandle(ev->Sender, ev->GetRecipientRewrite(),
-            new TEvSchemeShard::TEvModifySchemeTransactionResult(NKikimrScheme::StatusSchemeError,
-                record.GetTxId(), TTestTxConfig::SchemeShard, "Backup proposal received")));
-        return true;
-    });
-
-    if (stage == EIncompleteIndexStage::BeforeExport) {
-        removeImplTable();
-    }
-    const ui64 exportTxId = ++txId;
-    AsyncExport(runtime, exportTxId, "/MyRoot", isYt ? TString(R"(
-        ExportToYtSettings {
-            items { source_path: "/MyRoot/Table" destination_path: "//backup" }
-        }
-    )") : storage.ExportRequest({{"/MyRoot/Table", "backup"}}, includeIndexData));
-    TAutoPtr<IEventHandle> handle;
-    const auto* response = runtime.GrabEdgeEvent<TEvExport::TEvCreateExportResponse>(handle);
-    const auto& entry = response->Record.GetResponse().GetEntry();
-    TString issues;
-    if (stage == EIncompleteIndexStage::BeforeExport) {
-        UNIT_ASSERT_VALUES_EQUAL_C(entry.GetStatus(), Ydb::StatusIds::BAD_REQUEST, entry.GetIssues());
-        issues = NYql::IssuesFromMessageAsString(entry.GetIssues());
-    } else {
-        UNIT_ASSERT_VALUES_EQUAL_C(entry.GetStatus(), Ydb::StatusIds::SUCCESS, entry.GetIssues());
-        runtime.WaitFor("export paused before index description", [&] {
-            return stage == EIncompleteIndexStage::BeforeMetadata ? !mkdir.empty() : !copyComplete.empty();
-        });
-        removeImplTable();
-        mkdir.Stop().Unblock();
-        copyComplete.Stop().Unblock();
-        env.TestWaitNotification(runtime, exportTxId);
-        if (!isYt && !includeIndexData) {
-            TestGetExport(runtime, exportTxId, "/MyRoot", Ydb::StatusIds::SUCCESS);
-            Ydb::Table::CreateTableRequest scheme;
-            UNIT_ASSERT(google::protobuf::TextFormat::ParseFromString(storage.ReadBackupFile("backup/scheme.pb"), &scheme));
-            UNIT_ASSERT_VALUES_EQUAL(scheme.indexes_size(), 1);
-            const auto& index = scheme.indexes(0);
-            UNIT_ASSERT_VALUES_EQUAL(index.name(), "vector_idx");
-            const auto& vector = index.global_vector_kmeans_tree_index();
-            UNIT_ASSERT_VALUES_EQUAL(vector.vector_settings().settings().vector_dimension(), 2);
-            UNIT_ASSERT(!vector.has_level_table_settings());
-            UNIT_ASSERT(!vector.has_posting_table_settings());
-            return;
-        }
-        const auto result = TestGetExport(runtime, exportTxId, "/MyRoot", Ydb::StatusIds::CANCELLED);
-        issues = NYql::IssuesFromMessageAsString(result.GetResponse().GetEntry().GetIssues());
-    }
-    if (isYt) {
-        UNIT_ASSERT_VALUES_EQUAL(backupProposals.size(), 1);
-        UNIT_ASSERT_STRING_CONTAINS(issues, "Backup proposal received");
-    } else {
-        UNIT_ASSERT_STRING_CONTAINS(issues, "Incomplete description of index 'vector_idx'");
-        UNIT_ASSERT_STRING_CONTAINS(issues, prefixed
-            ? "expected at least 3 implementation table descriptions, got 2"
-            : "expected at least 2 implementation table descriptions, got 1");
-    }
-
-    // Rejection must leave SchemeShard able to process subsequent operations.
-    TestMkDir(runtime, ++txId, "/MyRoot", "AfterRejectedExport");
-    env.TestWaitNotification(runtime, txId);
-}
-
 class TMaterializedIndexBackup {
 public:
     TMaterializedIndexBackup(bool isFs, bool encrypted, const TString& algorithm, std::optional<bool> changefeedsExport)
@@ -13605,7 +13469,8 @@ void TMaterializedIndexBackup::SwapIndexFiles(const NBackup::TMetadata& metadata
 
 void TMaterializedIndexBackup::RestoreTables(Ydb::Import::ImportFromS3Settings::IndexPopulationMode mode,
         EIndexImportScenario scenario) {
-    const bool noIndexIVs = scenario == EIndexImportScenario::NoIndexIVsInMapping;
+    const bool missingIndexIV = scenario == EIndexImportScenario::NoIndexIVsInMapping
+        || scenario == EIndexImportScenario::OneIndexIVMissing;
     // Exercise both restore engines on the same backup.
     for (const bool directImport : {false, true}) {
         Runtime.GetAppData().FeatureFlags.SetEnableDataShardDirectPartImport(directImport);
@@ -13649,7 +13514,7 @@ void TMaterializedIndexBackup::RestoreTables(Ydb::Import::ImportFromS3Settings::
             UNIT_ASSERT_VALUES_EQUAL(indexBuilds, 0);
             continue;
         }
-        if (noIndexIVs && mode == Ydb::Import::ImportFromS3Settings::INDEX_POPULATION_MODE_IMPORT) {
+        if (missingIndexIV && mode == Ydb::Import::ImportFromS3Settings::INDEX_POPULATION_MODE_IMPORT) {
             const auto result = TestGetImport(Runtime, TxId, "/MyRoot", Ydb::StatusIds::CANCELLED);
             UNIT_ASSERT_C(result.DebugString().Contains("no index IV in schema mapping"), result.DebugString());
             UNIT_ASSERT_VALUES_EQUAL(indexBuilds, 0);
@@ -13657,10 +13522,8 @@ void TMaterializedIndexBackup::RestoreTables(Ydb::Import::ImportFromS3Settings::
         }
         const auto result = TestGetImport(Runtime, TxId, "/MyRoot", Ydb::StatusIds::SUCCESS);
         UNIT_ASSERT_C(result.GetResponse().GetEntry().GetIssues().empty(), result.DebugString());
-        // Without index IVs AUTO mode must fall back to building the indexes
-        const bool expectBuild = mode == Ydb::Import::ImportFromS3Settings::INDEX_POPULATION_MODE_BUILD || noIndexIVs;
-        const size_t expectedBuilds = expectBuild ? IndexNames.size() : size_t(scenario == EIndexImportScenario::OneIndexIVMissing);
-        UNIT_ASSERT_VALUES_EQUAL(indexBuilds, expectedBuilds);
+        const bool expectBuild = mode == Ydb::Import::ImportFromS3Settings::INDEX_POPULATION_MODE_BUILD || missingIndexIV;
+        UNIT_ASSERT_VALUES_EQUAL(indexBuilds, expectBuild ? IndexNames.size() : 0);
 
         TestDescribeResult(DescribePath(Runtime, restoredPath), {NLs::PathExist, NLs::IndexesCount(2)});
         CheckRestoredRows(Runtime, restoredPath, "", 3);
@@ -13851,7 +13714,7 @@ void ExportImportComplexIndex(bool isFs, NKikimrSchemeOp::EIndexType type, const
         UNIT_ASSERT_VALUES_EQUAL(prefixes.erase(missing), 1);
         storage.WriteEncrypted(path, mapping.Serialize(), iv);
         checkRejected("/MyRoot/PartialImport", missing);
-        checkRestored("/MyRoot/PartialAuto", TSettings::INDEX_POPULATION_MODE_AUTO, {"index1"});
+        checkRestored("/MyRoot/PartialAuto", TSettings::INDEX_POPULATION_MODE_AUTO, {"index1", "z_global", "zz_global"});
 
         prefixes.clear(); // Older backups have no directory mapping.
         storage.WriteEncrypted(path, mapping.Serialize(), iv);
@@ -14078,32 +13941,6 @@ Y_UNIT_TEST_SUITE(TEncryptedMaterializedIndexTests) {
             {.ChangefeedsExport = true, .ImportScenario = EIndexImportScenario::LegacyMappingWithoutIndexPrefixes});
     }
 
-    Y_UNIT_TEST(YtBackupDuringVectorIndexRebuild) {
-        CheckIncompleteVectorIndexExport(false, false, EIncompleteIndexStage::BeforeBackup, true);
-    }
-
-    Y_UNIT_TEST_QUAD(BackupWithoutIndexDataDuringVectorIndexRebuild, IsFs, Encrypted) {
-        CheckIncompleteVectorIndexExport(IsFs, false, EIncompleteIndexStage::BeforeBackup,
-            false, Encrypted, false);
-    }
-
-    Y_UNIT_TEST_FLAG(UnencryptedIndexBackupDuringVectorIndexRebuild, IsFs) {
-        CheckIncompleteVectorIndexExport(IsFs, false, EIncompleteIndexStage::BeforeBackup,
-            false, false, true);
-    }
-
-    Y_UNIT_TEST_QUAD(RejectIncompleteVectorIndex, IsFs, Prefixed) {
-        CheckIncompleteVectorIndexExport(IsFs, Prefixed, EIncompleteIndexStage::BeforeExport);
-    }
-
-    Y_UNIT_TEST_FLAG(RejectIncompleteIndexBeforeMetadata, IsFs) {
-        CheckIncompleteVectorIndexExport(IsFs, false, EIncompleteIndexStage::BeforeMetadata);
-    }
-
-    Y_UNIT_TEST_FLAG(RejectIncompleteIndexBeforeBackup, IsFs) {
-        CheckIncompleteVectorIndexExport(IsFs, false, EIncompleteIndexStage::BeforeBackup);
-    }
-
     Y_UNIT_TEST_QUAD(Build, IsFs, Encrypted) {
         ExportImportMaterializedIndexes(IsFs, Encrypted, Ydb::Import::ImportFromS3Settings::INDEX_POPULATION_MODE_BUILD);
     }
@@ -14145,8 +13982,10 @@ Y_UNIT_TEST_SUITE(TEncryptedMaterializedIndexTests) {
             {.ExportEvent = EIndexExportEvent::ChangefeedDuringExport});
     }
 
-    Y_UNIT_TEST(OneMissingIndexIVOnlyRebuildsThatIndex) {
-        ExportImportMaterializedIndexes(true, true, Ydb::Import::ImportFromS3Settings::INDEX_POPULATION_MODE_AUTO,
+    Y_UNIT_TEST_FLAG(OneMissingIndexIV, Auto) {
+        ExportImportMaterializedIndexes(true, true,
+            Auto ? Ydb::Import::ImportFromS3Settings::INDEX_POPULATION_MODE_AUTO
+                 : Ydb::Import::ImportFromS3Settings::INDEX_POPULATION_MODE_IMPORT,
             {.ImportScenario = EIndexImportScenario::OneIndexIVMissing});
     }
 

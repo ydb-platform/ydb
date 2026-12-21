@@ -22,7 +22,6 @@ PEERDIR(
     contrib/libs/apache/arrow
     contrib/libs/fmt
     library/cpp/streams/zstd
-    ydb/core/protos/schemeshard
     ydb/core/testlib/pg
     ydb/core/tx/columnshard/hooks/testing
     ydb/core/tx/columnshard/test_helper

@@ -51,7 +51,8 @@ void NPrivate::TWorkloadManagerGateway::TrackPool(const TString& databaseId, con
     }
 }
 
-std::optional<NResourcePool::TPoolSettings> NPrivate::TWorkloadManagerGateway::GetPoolSettings(const TString& databaseId, const TString& poolId) {
+std::optional<NResourcePool::TPoolSettings> NPrivate::TWorkloadManagerGateway::GetPoolSettings(
+    const TString& databaseId, const TString& poolId) {
     TSnapshotPtr snapshot = Snapshot_;
     if (!snapshot || !snapshot->IsResourcePoolsEnabled(databaseId)) {
         return std::nullopt;

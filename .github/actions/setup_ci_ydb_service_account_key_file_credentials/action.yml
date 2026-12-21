@@ -15,8 +15,14 @@ runs:
       shell: bash
       run: |
         set -eu
-        export CI_YDB_SERVICE_ACCOUNT_KEY_FILE_CREDENTIALS=/tmp/ydb_service_account.json
-        cat << EOF > $CI_YDB_SERVICE_ACCOUNT_KEY_FILE_CREDENTIALS
+        if [ -z "${TMP_DIR:-}" ]; then
+          export TMP_DIR=$(pwd)/tmp
+          rm -rf "$TMP_DIR"
+          echo "TMP_DIR=$TMP_DIR" >> "$GITHUB_ENV"
+        fi
+        mkdir -p "$TMP_DIR"
+        export CI_YDB_SERVICE_ACCOUNT_KEY_FILE_CREDENTIALS="$TMP_DIR/ydb_service_account.json"
+        cat << EOF > "$CI_YDB_SERVICE_ACCOUNT_KEY_FILE_CREDENTIALS"
         ${{ inputs.ci_ydb_service_account_key_file_credentials}}
         EOF
 

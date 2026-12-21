@@ -372,9 +372,9 @@ jobs:
           branch: ${{ needs.detect.outputs.report_branch }}
           storage_prefix: ${{ needs.detect.outputs.storage_prefix }}
 
-      - name: Remove YDB credentials
+      - name: cleanup tmp
         if: always()
-        run: rm -f -- /tmp/ydb_service_account.json
+        run: rm -rf "${TMP_DIR:-$(pwd)/tmp}"
 
   patch:
     name: Publish coverage statuses

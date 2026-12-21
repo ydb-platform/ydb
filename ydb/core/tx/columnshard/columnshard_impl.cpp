@@ -733,7 +733,8 @@ void TColumnShard::StartOneCompactionTask(const std::shared_ptr<NOlap::NCompacti
     auto env = std::make_shared<NOlap::NDataFetcher::TEnvironment>(DataAccessorsManager.GetObjectPtrVerified(), StoragesManager);
     NOlap::NDataFetcher::TPortionsDataFetcher::StartFullPortionsFetching(std::move(rInput),
         std::make_shared<TCompactionExecutor>(TabletID(), SelfId(), indexChanges, actualIndexInfo, Counters.GetIndexationCounters(),
-            SnapshotOrdering.GetLastCompletedTx(), TabletActivityImpl), env, NConveyorComposite::ESpecialTaskCategory::Compaction, std::move(cpu));
+            SnapshotOrdering.GetLastCompletedTx(), TabletActivityImpl), env, NConveyorComposite::ESpecialTaskCategory::Compaction,
+        std::move(cpu));
 }
 
 void TColumnShard::StartCompactionTasksUpToLimit() {

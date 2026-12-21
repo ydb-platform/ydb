@@ -141,7 +141,7 @@
 [workload log init](../workload-log.md#init) | Создание и инициализация [таблиц](../../../concepts/glossary.md#table) для `Log` нагрузки
 [workload log import generator](../workload-log.md#load-generator) | Генератор случайных данных в `Log` нагрузке
 [workload log run bulk-upsert](../workload-log.md#run-bulk-upsert) | Массовая вставка случайных строк в [таблицу](../../../concepts/glossary.md#table) около текущего времени в `Log` нагрузке
-[workload log run delete](../workload-log.md#run-delete) | Удаление случайных строк из [таблицы](../../../concepts/glossary.md#table) около текущего времени в `Log` нагрузке
+[workload log run delete](../workload-log.md#run-delete) | Выполнение запросов `DELETE` по сгенерированным значениям в нагрузке `Log`
 [workload log run insert](../workload-log.md#run-insert) | Вставка случайных строк в [таблицу](../../../concepts/glossary.md#table) около текущего времени в `Log` нагрузке с помощью команды `INSERT`
 [workload log run upsert](../workload-log.md#run-upsert) | Вставка случайных строк в [таблицу](../../../concepts/glossary.md#table) около текущего времени в `Log` нагрузке с помощью команды `UPSERT`
 [workload log run select](../workload-log.md#run-select) | Выполнение набора аналитических запросов для анализа логов: подсчет записей, агрегация по уровням, сервисам и компонентам, анализ метаданных и временные диапазоны в `Log` нагрузке

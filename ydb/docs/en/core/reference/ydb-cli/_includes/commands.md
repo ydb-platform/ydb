@@ -141,7 +141,7 @@ Run `{{ ydb-cli }} -hh` to see the command tree for your installed {{ ydb-short-
 | [workload log init](../workload-log.md#init) | Creating and initializing [tables](../../../concepts/glossary.md#table) for the `Log` workload |
 | [workload log import generator](../workload-log.md#load-generator) | Random data generator in the `Log` workload |
 | [workload log run bulk-upsert](../workload-log.md#run-bulk-upsert) | Bulk inserting random rows into a [table](../../../concepts/glossary.md#table) near the current time in the `Log` workload |
-| [workload log run delete](../workload-log.md#run-delete) | Deleting random rows from a [table](../../../concepts/glossary.md#table) near the current time in the `Log` workload |
+| [workload log run delete](../workload-log.md#run-delete) | Running `DELETE` queries with generated values in the `Log` workload |
 | [workload log run insert](../workload-log.md#run-insert) | Inserting random rows into a [table](../../../concepts/glossary.md#table) near the current time in the `Log` workload using `INSERT` |
 | [workload log run upsert](../workload-log.md#run-upsert) | Inserting random rows into a [table](../../../concepts/glossary.md#table) near the current time in the `Log` workload using `UPSERT` |
 | [workload log run select](../workload-log.md#run-select) | Executing a set of analytical queries for log analysis: record counting, aggregation by levels, services, and components, metadata analysis, and time ranges in the `Log` workload |

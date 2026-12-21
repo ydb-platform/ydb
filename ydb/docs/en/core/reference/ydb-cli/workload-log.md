@@ -96,9 +96,9 @@ The command runs `UPSERT` queries to insert new rows or update existing rows by 
 {{ ydb-cli }} workload log run upsert [options...]
 ```
 
-### Deleting rows {#run-delete}
+### `DELETE` queries {#run-delete}
 
-The command builds `DELETE` queries using generated column values without first selecting rows from the table. Check the counts of successful operations (`Txs`) and errors (`Errors`) in the final statistics. Exit code `0` does not guarantee that the queries succeeded.
+The command runs `DELETE` queries with generated column values. Each generated row has a new `log_id`, so the queries usually match no rows. In the final statistics, `Txs` counts successful queries, not deleted rows. `Errors` counts failed queries.
 
 ```bash
 {{ ydb-cli }} workload log run delete [options...]

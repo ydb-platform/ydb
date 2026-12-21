@@ -47,7 +47,7 @@ Select exactly one source: `-f FILE` (`--filename FILE`) for a YAML file, `--dir
 Option | Description
 --- | ---
 `--label NAME=VALUE` | Specify a label. You can repeat this option.
-`--node-id ID` | Use the node’s labels. Even for a local file, the command requests labels from the server. This requires the `enable_get_node_labels` flag, which is off by default. If it is off, use `--label` without `--node-id`. [Check availability](../../../configuration/feature_flags.md#check-availability).
+`--node-id ID` | Use the node’s labels and ignore all labels supplied with `--label`. Even for a local file, the command requests labels from the server. This requires the `enable_get_node_labels` flag, which is off by default. If it is off, use `--label` without `--node-id`. [Check availability](../../../configuration/feature_flags.md#check-availability).
 `--all` | Resolve all label combinations. Cannot be combined with `--label` or `--node-id`.
 `--remote-resolve` | Resolve the configuration on the server instead of in the CLI.
 `--skip-volatile` | Exclude volatile configurations when resolving locally.

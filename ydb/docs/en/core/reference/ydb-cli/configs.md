@@ -50,7 +50,7 @@ This section contains commands for managing the {{ ydb-short-name }} [cluster co
     {{ ydb-cli }} admin cluster config resolve -f dynconfig.yaml --node-id 100
     ```
 
-    The `--node-id` option requires the `enable_get_node_labels` flag on the server. The flag is off by default. You can specify labels manually with `--label`. [Check availability](../configuration/feature_flags.md#check-availability).
+    The `--node-id` option requires the `enable_get_node_labels` flag on the server. The flag is off by default. To specify labels manually, use `--label` without `--node-id`. With `--node-id`, the command ignores all labels supplied with `--label`. [Check availability](../configuration/feature_flags.md#check-availability).
 
 - Generate a dynamic configuration file, based on a static configuration on the cluster:
 

@@ -1,13 +1,14 @@
 #include "volume_actor.h"
 
 #include <ydb/core/nbs/cloud/blockstore/libs/storage/core/request_info.h>
-#include <ydb/core/nbs/cloud/blockstore/libs/storage/model/nbs1_compat/classic_volume.h>
 #include <ydb/core/nbs/cloud/blockstore/libs/storage/model/nbs1_compat/mount_validation.h>
 
 #include <ydb/core/base/tablet_pipe.h>
 #include <ydb/core/node_whiteboard/node_whiteboard.h>
 
+#include <ydb/library/actors/core/event_local.h>
 #include <ydb/library/actors/core/event_pb.h>
+#include <ydb/library/actors/core/events.h>
 
 #include <util/system/hostname.h>
 
@@ -18,6 +19,21 @@ using namespace NKikimr;
 
 using TNbs1Volume = NNbs1CompatApi::NBlockStore::TEvVolume;
 using TNbs1Service = NNbs1CompatApi::NBlockStore::TEvService;
+
+namespace {
+
+enum EPrivateEvents
+{
+    // Retry StatVolume after a transient partition error.
+    EvRetryVolumeMetadata = EventSpaceBegin(TEvents::ES_PRIVATE),
+};
+
+struct TEvRetryVolumeMetadata final
+    : TEventLocal<TEvRetryVolumeMetadata, EvRetryVolumeMetadata>
+{
+};
+
+}   // namespace
 
 TVolumeActor::TVolumeActor(
     const TActorId& tablet,
@@ -37,6 +53,15 @@ void TVolumeActor::Bootstrap(const TActorContext& ctx)
         NKikimrServices::NBS_VOLUME,
         "Started NBS volume: tablet id %s",
         SelfId().ToString().data());
+}
+
+void TVolumeActor::PassAway()
+{
+    // The pipe client is a separate actor and can outlive the volume.
+    // Close it here in case the volume stops before the last reply
+    // triggers cleanup in ReleasePendingEvent.
+    NTabletPipe::CloseAndForgetClient(SelfId(), PartitionPipeClient);
+    TActor::PassAway();
 }
 
 void TVolumeActor::OnDetach(const TActorContext& ctx)
@@ -109,6 +134,11 @@ STFUNC(TVolumeActor::StateWork)
         HFunc(
             NKikimr::TEvBlockStore::TEvUpdateVolumeConfigResponse,
             HandleUpdateVolumeConfigResponse);
+
+        HFunc(
+            TNbs1Service::TEvStatVolumeResponse,
+            HandlePartitionStatVolumeResponse);
+        SFunc(TEvRetryVolumeMetadata, RequestVolumeMetadata);
 
         HFunc(
             NNbs1CompatApi::NBlockStore::TEvService::TEvStatVolumeRequest,
@@ -243,7 +273,8 @@ ui64 TVolumeActor::SendPendingEventToPartition(
         ctx,
         PartitionPipeClient,
         stored.EventType,
-        stored.Data);
+        stored.Data,
+        pendingEventId);
     return pendingEventId;
 }
 
@@ -286,12 +317,12 @@ void TVolumeActor::ResendPendingEventsToPartition(
 
     OpenPartitionPipe(ctx);
     for (const auto& [pendingEventId, pendingEvent]: PendingEvents) {
-        Y_UNUSED(pendingEventId);
         NTabletPipe::SendData(
             ctx,
             PartitionPipeClient,
             pendingEvent.EventType,
-            pendingEvent.Data);
+            pendingEvent.Data,
+            pendingEventId);
     }
 }
 
@@ -306,6 +337,61 @@ void TVolumeActor::ReleasePendingEvent(
 
     NTabletPipe::CloseClient(ctx, PartitionPipeClient);
     PartitionPipeClient = {};
+}
+
+void TVolumeActor::RequestVolumeMetadata(const TActorContext& ctx)
+{
+    // At startup only the partition tablet id is known. StatVolume on the
+    // partition identifies the disk by the target tablet, without a DiskId.
+    auto request = std::make_unique<TNbs1Service::TEvStatVolumeRequest>();
+    request->Record.SetNoPartition(true);
+    MetadataRequestId =
+        SendPendingEventToPartition(ctx, PartitionTabletId, std::move(request));
+}
+
+void TVolumeActor::HandlePartitionStatVolumeResponse(
+    const TNbs1Service::TEvStatVolumeResponse::TPtr& ev,
+    const TActorContext& ctx)
+{
+    // A reply from the previous pipe may arrive after a resend.
+    if (ev->Cookie != MetadataRequestId || !PendingEvents.contains(ev->Cookie))
+    {
+        return;
+    }
+
+    ReleasePendingEvent(ctx, MetadataRequestId);
+
+    const auto& error = ev->Get()->GetError();
+    if (GetErrorKind(error) == EErrorKind::ErrorRetriable) {
+        // The partition may acknowledge UpdateVolumeConfig before commit.
+        ctx.Schedule(
+            TDuration::MilliSeconds(100),
+            new TEvRetryVolumeMetadata());
+        return;
+    }
+
+    MetadataRequestId = 0;
+    if (HasError(error)) {
+        LOG_ERROR_S(
+            ctx,
+            NKikimrServices::NBS_VOLUME,
+            "StatVolume failed for partition " << PartitionTabletId << ": "
+                                               << FormatError(error));
+        return;
+    }
+
+    const auto& volume = ev->Get()->Record.GetVolume();
+    if (volume.GetDiskId().empty() || !volume.GetBlockSize() ||
+        volume.GetPartitionsCount() != 1 || !volume.GetBlocksCount())
+    {
+        LOG_ERROR_S(
+            ctx,
+            NKikimrServices::NBS_VOLUME,
+            "Invalid disk metadata from partition " << PartitionTabletId);
+        return;
+    }
+
+    Volume = volume;
 }
 
 void TVolumeActor::HandleUpdateVolumeConfig(
@@ -421,6 +507,13 @@ void TVolumeActor::HandleUpdateVolumeConfigResponse(
 
     TUpdateVolumeConfigRequest& request = it->second;
 
+    // Reuse the open pipe before releasing the configuration request.
+    if (msg->Record.GetStatus() == NKikimrBlockStore::OK && !Volume &&
+        !MetadataRequestId)
+    {
+        RequestVolumeMetadata(ctx);
+    }
+
     ReleasePendingEvent(ctx, request.PendingEventId);
 
     // Send response to original sender
@@ -449,14 +542,11 @@ NProto::TError TVolumeActor::CheckVolume(const TString& diskId) const
         return MakeError(E_ARGUMENT, "DiskId is required");
     }
 
-    if (!PartitionTabletId || VolumeConfig.GetDiskId().empty() ||
-        !VolumeConfig.GetBlockSize() || VolumeConfig.PartitionsSize() != 1 ||
-        !VolumeConfig.GetPartitions(0).GetBlockCount())
-    {
+    if (!Volume) {
         return MakeError(E_REJECTED, "NBS2 volume metadata is not ready");
     }
 
-    if (diskId != VolumeConfig.GetDiskId()) {
+    if (diskId != Volume->GetDiskId()) {
         return MakeError(
             E_NOT_FOUND,
             "DiskId does not match the volume tablet");
@@ -475,8 +565,7 @@ void TVolumeActor::HandleStatVolume(
     auto response = std::make_unique<TNbs1Service::TEvStatVolumeResponse>(
         CheckVolume(ev->Get()->Record.GetDiskId()));
     if (!HasError(response->GetError())) {
-        *response->Record.MutableVolume() =
-            NBlockStore::MakeClassicVolume(VolumeConfig);
+        *response->Record.MutableVolume() = *Volume;
     }
 
     NYdb::NBS::Reply(ctx, *ev, std::move(response));
@@ -491,8 +580,7 @@ void TVolumeActor::HandleWaitReady(
     auto response = std::make_unique<TNbs1Volume::TEvWaitReadyResponse>(
         CheckVolume(ev->Get()->Record.GetDiskId()));
     if (!HasError(response->GetError())) {
-        *response->Record.MutableVolume() =
-            NBlockStore::MakeClassicVolume(VolumeConfig);
+        *response->Record.MutableVolume() = *Volume;
     }
 
     NYdb::NBS::Reply(ctx, *ev, std::move(response));
@@ -532,8 +620,7 @@ void TVolumeActor::HandleAddClient(
         response->Record.SetTabletId(TabletID());
         response->Record.SetClientId(clientId);
         response->Record.SetTabletHost(FQDNHostName());
-        *response->Record.MutableVolume() =
-            NBlockStore::MakeClassicVolume(VolumeConfig);
+        *response->Record.MutableVolume() = *Volume;
     }
 
     NYdb::NBS::Reply(ctx, *ev, std::move(response));

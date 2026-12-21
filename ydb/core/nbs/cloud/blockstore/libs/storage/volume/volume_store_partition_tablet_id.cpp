@@ -30,12 +30,6 @@ void TVolumeActor::ExecuteStorePartitionTabletId(
 
     TVolumeDatabase db(tx.DB);
     db.StorePartitionTabletId(args.PartitionTabletId);
-
-    // TODO: Load the disk metadata from the partition's applied configuration
-    // at volume startup instead of persisting a separate VolumeConfig copy
-    // in the volume database. Until the metadata is available, the control API
-    // should return a not-ready error.
-    db.StoreVolumeConfig(args.Record.GetVolumeConfig());
 }
 
 void TVolumeActor::CompleteStorePartitionTabletId(
@@ -43,8 +37,6 @@ void TVolumeActor::CompleteStorePartitionTabletId(
     TTxVolume::TStorePartitionTabletId& args)
 {
     PartitionTabletId = args.PartitionTabletId;
-    VolumeConfig = args.Record.GetVolumeConfig();
-
     ForwardUpdateVolumeConfig(ctx, args.Record);
 }
 

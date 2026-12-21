@@ -4,6 +4,8 @@
 #include <ydb/core/testlib/basics/runtime.h>
 #include <ydb/core/testlib/tablet_helpers.h>
 
+#include <ydb/library/actors/core/events.h>
+
 #include <library/cpp/testing/unittest/registar.h>
 
 #include <util/generic/vector.h>
@@ -20,16 +22,27 @@ namespace {
 
 ////////////////////////////////////////////////////////////////////////////////
 
-// Partition tablet that accepts UpdateVolumeConfig and replies OK.
+using TNbs1Volume = NNbs1CompatApi::NBlockStore::TEvVolume;
+using TNbs1Service = NNbs1CompatApi::NBlockStore::TEvService;
+
+namespace NCompatProto = NNbs1CompatApi::NBlockStore::NProto;
+
+// The test controls when the applied disk description becomes available.
 class TFakePartitionActor final
     : public NKikimr::NTabletFlatExecutor::TTabletActor<
           TActor<TFakePartitionActor>>
     , public NTabletFlatExecutor::TTabletExecutedFlat
 {
+    const NCompatProto::TStatVolumeResponse& Stat;
+
 public:
-    TFakePartitionActor(const TActorId& tablet, TTabletStorageInfo* info)
+    TFakePartitionActor(
+        const TActorId& tablet,
+        TTabletStorageInfo* info,
+        const NCompatProto::TStatVolumeResponse& stat)
         : TTabletActor(&TThis::StateInit)
         , TTabletExecutedFlat(info, tablet, new NMiniKQL::TMiniKQLFactory)
+        , Stat(stat)
     {}
 
 private:
@@ -66,6 +79,7 @@ private:
             HFunc(
                 TEvBlockStore::TEvUpdateVolumeConfig,
                 HandleUpdateVolumeConfig);
+            HFunc(TNbs1Service::TEvStatVolumeRequest, HandleStatVolume);
             default:
                 HandleDefaultEvents(ev, SelfId());
                 break;
@@ -82,6 +96,17 @@ private:
         response->Record.SetOrigin(TabletID());
         response->Record.SetStatus(NKikimrBlockStore::OK);
         ctx.Send(ev->Sender, response.release());
+    }
+
+    void HandleStatVolume(
+        const TNbs1Service::TEvStatVolumeRequest::TPtr& ev,
+        const TActorContext& ctx)
+    {
+        UNIT_ASSERT(ev->Get()->Record.GetNoPartition());
+
+        auto response = std::make_unique<TNbs1Service::TEvStatVolumeResponse>();
+        response->Record = Stat;
+        ctx.Send(ev->Sender, response.release(), 0, ev->Cookie);
     }
 };
 
@@ -100,11 +125,25 @@ public:
         SetupTabletServices(Runtime);
         Runtime.SetLogPriority(NKikimrServices::NBS_VOLUME, NLog::PRI_DEBUG);
 
+        auto* volume = PartitionStat.MutableVolume();
+        volume->SetDiskId("test-volume");
+        volume->SetBlockSize(4096);
+        volume->SetBlocksCount(1024);
+        volume->SetPartitionsCount(1);
+
         BootObserver = Runtime.AddObserver<TEvTablet::TEvBoot>(
             [this](TEvTablet::TEvBoot::TPtr& ev)
             {
                 if (ev->Get()->TabletID == PartitionTabletId) {
                     PartitionActor = ev->GetRecipientRewrite();
+                }
+            });
+
+        StatObserver = Runtime.AddObserver<TNbs1Service::TEvStatVolumeResponse>(
+            [this](TNbs1Service::TEvStatVolumeResponse::TPtr& ev)
+            {
+                if (ev->Sender == PartitionActor) {
+                    ++StatResponses;
                 }
             });
 
@@ -165,8 +204,8 @@ public:
         Boot(
             PartitionTabletId,
             TTabletTypes::BlockStorePartitionDirect,
-            [](const TActorId& tablet, TTabletStorageInfo* info) -> IActor*
-            { return new TFakePartitionActor(tablet, info); });
+            [this](const TActorId& tablet, TTabletStorageInfo* info) -> IActor*
+            { return new TFakePartitionActor(tablet, info, PartitionStat); });
         UNIT_ASSERT(PartitionActor);
     }
 
@@ -219,6 +258,38 @@ public:
         return response->Get()->Record;
     }
 
+    // Waits for replies from the partition, including retriable errors.
+    void WaitForStatResponses(ui32 count)
+    {
+        Runtime.WaitFor(
+            "partition StatVolume response",
+            [this, count] { return StatResponses >= count; },
+            TDuration::Seconds(2));
+        UNIT_ASSERT_VALUES_EQUAL(count, StatResponses);
+    }
+
+    // The configuration acknowledgement may precede the metadata reply.
+    void ConfigureVolume()
+    {
+        GrabResponse(SendUpdate(1));
+        WaitForStatResponses(1);
+    }
+
+    // Queries the disk description through the NBS1 control API.
+    auto WaitReady()
+    {
+        auto request = std::make_unique<TNbs1Volume::TEvWaitReadyRequest>();
+        request->Record.SetDiskId("test-volume");
+
+        const auto edge = Runtime.AllocateEdgeActor();
+        Runtime.SendToPipe(VolumeTabletId, edge, request.release());
+        auto response =
+            Runtime.GrabEdgeEvent<TNbs1Volume::TEvWaitReadyResponse>(edge);
+        UNIT_ASSERT(response);
+
+        return response->Get()->Record;
+    }
+
     // Restarts the partition tablet.
     void RebootPartition()
     {
@@ -234,8 +305,10 @@ public:
         Runtime.DispatchEvents(options, timeout);
     }
 
+    NCompatProto::TStatVolumeResponse PartitionStat;
     TTestBasicRuntime Runtime;
     TActorId PartitionActor;
+    ui32 StatResponses = 0;
     ui32 Deliveries = 0;
     ui32 DropDeliveries = 0;
     bool FailNextPartitionConnect = false;
@@ -257,16 +330,12 @@ private:
     }
 
     TTestActorRuntime::TEventObserverHolder BootObserver;
+    TTestActorRuntime::TEventObserverHolder StatObserver;
     TTestActorRuntime::TEventObserverHolder ForwardObserver;
     TTestActorRuntime::TEventObserverHolder ConnectObserver;
 };
 
 ////////////////////////////////////////////////////////////////////////////////
-
-using TNbs1Volume = NNbs1CompatApi::NBlockStore::TEvVolume;
-using TNbs1Service = NNbs1CompatApi::NBlockStore::TEvService;
-
-namespace NCompatProto = NNbs1CompatApi::NBlockStore::NProto;
 
 // Uses one explicit pipe per service host, preserving the response cookie.
 template <typename TResponse, typename TRequest>
@@ -290,10 +359,114 @@ auto SendVolumeRequest(
 
 Y_UNIT_TEST_SUITE(TVolumeTest)
 {
+    Y_UNIT_TEST(ShouldRetryStatVolumeUntilPartitionMetadataIsReady)
+    {
+        TVolumeTestEnv env;
+        env.Runtime.EnableScheduleForActor(
+            ResolveTablet(env.Runtime, TVolumeTestEnv::VolumeTabletId));
+        *env.PartitionStat.MutableError() =
+            MakeError(E_REJECTED, "volume config is not loaded");
+
+        env.ConfigureVolume();
+
+        const auto pending = env.WaitReady();
+        UNIT_ASSERT_VALUES_EQUAL(E_REJECTED, pending.GetError().GetCode());
+        UNIT_ASSERT(!pending.HasVolume());
+
+        // The applied size can differ from the requested size.
+        env.PartitionStat.ClearError();
+        env.PartitionStat.MutableVolume()->SetBlocksCount(512);
+        env.WaitForStatResponses(2);
+
+        const auto ready = env.WaitReady();
+        UNIT_ASSERT_VALUES_EQUAL(S_OK, ready.GetError().GetCode());
+        UNIT_ASSERT_VALUES_EQUAL(512u, ready.GetVolume().GetBlocksCount());
+        UNIT_ASSERT_VALUES_EQUAL(1u, env.Deliveries);
+
+        env.DispatchFor(TDuration::Seconds(1));
+        UNIT_ASSERT_VALUES_EQUAL(2u, env.StatResponses);
+    }
+
+    Y_UNIT_TEST(ShouldNotReloadMetadataOnUnrelatedWakeup)
+    {
+        TVolumeTestEnv env;
+        env.ConfigureVolume();
+        const auto volumeActorId =
+            ResolveTablet(env.Runtime, TVolumeTestEnv::VolumeTabletId);
+
+        env.Runtime.Send(volumeActorId, TActorId(), new TEvents::TEvWakeup());
+        env.DispatchFor(TDuration::Seconds(1));
+
+        UNIT_ASSERT_VALUES_EQUAL(1u, env.StatResponses);
+    }
+
+    Y_UNIT_TEST(ShouldReloadVolumeMetadataFromPartitionAfterRestart)
+    {
+        TVolumeTestEnv env;
+        env.ConfigureVolume();
+
+        env.PartitionStat.MutableVolume()->SetConfigVersion(7);
+        const auto edge = env.Runtime.AllocateEdgeActor();
+        RebootTablet(env.Runtime, TVolumeTestEnv::VolumeTabletId, edge);
+        env.WaitForStatResponses(2);
+
+        const auto ready = env.WaitReady();
+        UNIT_ASSERT_VALUES_EQUAL(S_OK, ready.GetError().GetCode());
+        UNIT_ASSERT_VALUES_EQUAL("test-volume", ready.GetVolume().GetDiskId());
+        UNIT_ASSERT_VALUES_EQUAL(4096u, ready.GetVolume().GetBlockSize());
+        UNIT_ASSERT_VALUES_EQUAL(1024u, ready.GetVolume().GetBlocksCount());
+        UNIT_ASSERT_VALUES_EQUAL(7u, ready.GetVolume().GetConfigVersion());
+        UNIT_ASSERT_VALUES_EQUAL(1u, env.Deliveries);
+    }
+
+    Y_UNIT_TEST(ShouldRecoverFromTabletRestartDuringStatVolume)
+    {
+        using TStatRequest = TNbs1Service::TEvStatVolumeRequest;
+        constexpr std::array tablets = {
+            TVolumeTestEnv::PartitionTabletId,
+            TVolumeTestEnv::VolumeTabletId};
+
+        for (const auto tablet: tablets) {
+            TVolumeTestEnv env;
+            TActorId firstServer;
+            ui32 requests = 0;
+            auto observer = env.Runtime.AddObserver<TStatRequest>(
+                [&](TStatRequest::TPtr& ev)
+                {
+                    if (ev->GetRecipientRewrite() != env.PartitionActor) {
+                        return;
+                    }
+
+                    ++requests;
+                    if (requests == 1) {
+                        firstServer = ev->Recipient;
+                        ev.Reset();
+                    }
+                });
+
+            env.GrabResponse(env.SendUpdate(1));
+            env.Runtime.WaitFor(
+                "first StatVolume request",
+                [&] { return requests == 1; },
+                TDuration::Seconds(2));
+            UNIT_ASSERT(env.Runtime.FindActor(firstServer));
+
+            const auto edge = env.Runtime.AllocateEdgeActor();
+            RebootTablet(env.Runtime, tablet, edge);
+            env.WaitForStatResponses(1);
+
+            const auto ready = env.WaitReady();
+            UNIT_ASSERT_VALUES_EQUAL(S_OK, ready.GetError().GetCode());
+            UNIT_ASSERT_VALUES_EQUAL(2u, requests);
+            UNIT_ASSERT_VALUES_EQUAL(1u, env.Deliveries);
+            UNIT_ASSERT_C(!env.Runtime.FindActor(firstServer), tablet);
+        }
+    }
+
     Y_UNIT_TEST(ShouldAnswerStatVolume)
     {
         TVolumeTestEnv env;
-        env.GrabResponse(env.SendUpdate(1));
+        env.ConfigureVolume();
 
         const auto edge = env.Runtime.AllocateEdgeActor();
         const auto pipe = env.Runtime.ConnectToPipe(
@@ -325,7 +498,7 @@ Y_UNIT_TEST_SUITE(TVolumeTest)
     Y_UNIT_TEST(ShouldRejectStatVolumeWithInvalidDiskId)
     {
         TVolumeTestEnv env;
-        env.GrabResponse(env.SendUpdate(1));
+        env.ConfigureVolume();
 
         const auto edge = env.Runtime.AllocateEdgeActor();
         const auto pipe = env.Runtime.ConnectToPipe(
@@ -359,7 +532,7 @@ Y_UNIT_TEST_SUITE(TVolumeTest)
     Y_UNIT_TEST(ShouldKeepNewClientPipeWhenOldServiceUnmounts)
     {
         TVolumeTestEnv env;
-        env.GrabResponse(env.SendUpdate(1));
+        env.ConfigureVolume();
 
         const auto edge = env.Runtime.AllocateEdgeActor();
         const auto pipeA = env.Runtime.ConnectToPipe(
@@ -437,7 +610,7 @@ Y_UNIT_TEST_SUITE(TVolumeTest)
     Y_UNIT_TEST(ShouldRejectAnotherRegisteredClient)
     {
         TVolumeTestEnv env;
-        env.GrabResponse(env.SendUpdate(1));
+        env.ConfigureVolume();
 
         const auto edge = env.Runtime.AllocateEdgeActor();
         const auto pipeA = env.Runtime.ConnectToPipe(
@@ -538,7 +711,7 @@ Y_UNIT_TEST_SUITE(TVolumeTest)
         invalid.emplace_back().SetThrottlingDisabled(true);
 
         TVolumeTestEnv env;
-        env.GrabResponse(env.SendUpdate(1));
+        env.ConfigureVolume();
 
         const auto edge = env.Runtime.AllocateEdgeActor();
         const auto registeredPipe = env.Runtime.ConnectToPipe(
@@ -616,7 +789,7 @@ Y_UNIT_TEST_SUITE(TVolumeTest)
     Y_UNIT_TEST(ShouldAcceptSupportedMountModes)
     {
         TVolumeTestEnv env;
-        env.GrabResponse(env.SendUpdate(1));
+        env.ConfigureVolume();
 
         const auto edge = env.Runtime.AllocateEdgeActor();
         const auto pipe = env.Runtime.ConnectToPipe(
@@ -652,7 +825,7 @@ Y_UNIT_TEST_SUITE(TVolumeTest)
     Y_UNIT_TEST(ShouldRejectMissingClientAndWrongDisk)
     {
         TVolumeTestEnv env;
-        env.GrabResponse(env.SendUpdate(1));
+        env.ConfigureVolume();
 
         const auto edge = env.Runtime.AllocateEdgeActor();
         const auto pipe = env.Runtime.ConnectToPipe(

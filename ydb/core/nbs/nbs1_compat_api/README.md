@@ -36,8 +36,15 @@ session commands to the partition, which owns that session.
 flags and sequence/generation numbers, rejecting unsupported values. Full
 writer generation handling and fencing are not implemented.
 
-`WaitReady` and `StatVolume` validate stored volume metadata and return the
-disk description or an error without waiting for partition readiness.
+The volume tablet persists only its partition tablet id. After the first
+successful `UpdateVolumeConfig` and on restart, it requests the applied disk
+description from the partition via `StatVolume` with `NoPartition`. It retries
+transient errors and caches the result in memory. The MVP assumes one
+partition and an immutable disk configuration.
+
+Until the description is available, valid `WaitReady`, `StatVolume`,
+`AddClient` and `RemoveClient` requests return `E_REJECTED`. The description
+does not guarantee that the partition is ready for I/O.
 `StatVolume` does not report partition statistics or active partition sessions.
 Tablet I/O replies with `E_NOT_IMPLEMENTED`: the partition backend is not
 connected to this tablet interface.

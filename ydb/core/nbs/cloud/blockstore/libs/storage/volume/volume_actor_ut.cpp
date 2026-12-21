@@ -191,17 +191,14 @@ Y_UNIT_TEST_SUITE(TVolumeDirectTest)
         runtime.SendToPipe(VolumeTabletId, edge, ready.release());
         auto response =
             runtime.GrabEdgeEvent<TNbs1Volume::TEvWaitReadyResponse>(edge);
-        UNIT_ASSERT(!HasError(response->Get()->GetError()));
+        UNIT_ASSERT(response);
 
+        // This test never boots the partition. Its id alone cannot establish
+        // which configuration the partition has applied.
         UNIT_ASSERT_VALUES_EQUAL(
-            "test-volume",
-            response->Get()->Record.GetVolume().GetDiskId());
-        UNIT_ASSERT_VALUES_EQUAL(
-            4096u,
-            response->Get()->Record.GetVolume().GetBlockSize());
-        UNIT_ASSERT_VALUES_EQUAL(
-            1024u,
-            response->Get()->Record.GetVolume().GetBlocksCount());
+            E_REJECTED,
+            response->Get()->GetError().GetCode());
+        UNIT_ASSERT(!response->Get()->Record.HasVolume());
     }
 }
 

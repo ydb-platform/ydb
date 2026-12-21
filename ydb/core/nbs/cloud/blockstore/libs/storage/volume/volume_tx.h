@@ -40,12 +40,10 @@ struct TTxVolume
     struct TLoadState
     {
         ui64 PartitionTabletId = 0;
-        NKikimrBlockStore::TVolumeConfig VolumeConfig;
 
         void Clear()
         {
             PartitionTabletId = 0;
-            VolumeConfig.Clear();
         }
     };
 

@@ -17,8 +17,7 @@ bool TVolumeActor::PrepareLoadState(
     Y_UNUSED(ctx);
 
     TVolumeDatabase db(tx.DB);
-    return db.ReadPartitionTabletId(&args.PartitionTabletId) &&
-           db.ReadVolumeConfig(&args.VolumeConfig);
+    return db.ReadPartitionTabletId(&args.PartitionTabletId);
 }
 
 void TVolumeActor::ExecuteLoadState(
@@ -36,7 +35,6 @@ void TVolumeActor::CompleteLoadState(
     TTxVolume::TLoadState& args)
 {
     PartitionTabletId = args.PartitionTabletId;
-    VolumeConfig = std::move(args.VolumeConfig);
 
     LOG_INFO(
         ctx,
@@ -44,7 +42,19 @@ void TVolumeActor::CompleteLoadState(
         "Loaded partition tablet id %lu",
         PartitionTabletId);
 
-    // Pipes open only after the id has been loaded.
+    if (PartitionTabletId) {
+        RequestVolumeMetadata(ctx);
+    }
+
+    // The partition stores the disk configuration that SchemeShard sends
+    // through the volume. On restart, the volume requests metadata from the
+    // partition because SchemeShard does not resend UpdateVolumeConfig on
+    // every restart.
+    //
+    // Activate the volume without waiting for the reply to avoid a deadlock.
+    // If the volume restarts after persisting PartitionTabletId but before
+    // forwarding UpdateVolumeConfig, the partition cannot return metadata
+    // and the volume cannot receive SchemeShard's retry until it is active.
     SignalTabletActive(ctx);
 }
 

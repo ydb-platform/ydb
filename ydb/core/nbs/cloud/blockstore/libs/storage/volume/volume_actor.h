@@ -20,6 +20,7 @@
 
 #include <util/generic/hash_set.h>
 #include <util/generic/map.h>
+#include <util/generic/maybe.h>
 #include <util/generic/string.h>
 
 namespace NYdb::NBS::NStorage {
@@ -29,8 +30,8 @@ using namespace NKikimr;
 
 class TVolumeActorTestAccessor;
 
-// NBS 2.0 volume tablet. Stores volume metadata and its single partition id
-// from UpdateVolumeConfig. NBS1 client registration is local to this actor;
+// NBS 2.0 volume tablet. Persists the partition id and gets the applied disk
+// description from that partition. NBS1 registration is local to this actor;
 // the frontend owns a separate data-path session. Pipes open after LoadState.
 class TVolumeActor
     : public NKikimr::NTabletFlatExecutor::TTabletActor<
@@ -68,7 +69,15 @@ class TVolumeActor
     // received any UpdateVolumeConfig. Every pending event shares the
     // pipe to this tablet.
     ui64 PartitionTabletId = 0;
-    NKikimrBlockStore::TVolumeConfig VolumeConfig;
+
+    // The MVP has one immutable partition. Cache its description until the
+    // volume tablet restarts, including across duplicate config deliveries.
+    TMaybe<NNbs1CompatApi::NBlockStore::NProto::TVolume> Volume;
+
+    // Cookie of the active StatVolume request, zero when idle.
+    // Stays non-zero while a retry is scheduled to prevent
+    // concurrent metadata requests.
+    ui64 MetadataRequestId = 0;
 
     // The MVP tracks one client in memory. A remount through another NBS1
     // service can register a new pipe before the previous one closes.
@@ -92,6 +101,7 @@ public:
 private:
     STFUNC(StateWork);
 
+    void PassAway() override;
     void OnDetach(const TActorContext& ctx) override;
     void OnTabletDead(
         TEvTablet::TEvTabletDead::TPtr& ev,
@@ -146,6 +156,14 @@ private:
         const NActors::TActorContext& ctx,
         ui64 pendingEventId);
 
+    // Fetches the applied metadata without waiting for I/O readiness.
+    void RequestVolumeMetadata(const NActors::TActorContext& ctx);
+
+    void HandlePartitionStatVolumeResponse(
+        const NNbs1CompatApi::NBlockStore::TEvService::TEvStatVolumeResponse::
+            TPtr& ev,
+        const NActors::TActorContext& ctx);
+
     void HandleUpdateVolumeConfig(
         const NKikimr::TEvBlockStore::TEvUpdateVolumeConfig::TPtr& ev,
         const NActors::TActorContext& ctx);
@@ -160,7 +178,7 @@ private:
         const NKikimr::TEvBlockStore::TEvUpdateVolumeConfigResponse::TPtr& ev,
         const NActors::TActorContext& ctx);
 
-    // Validates that the requested disk has usable stored metadata.
+    // The partition must have reported metadata for the requested disk.
     NProto::TError CheckVolume(const TString& diskId) const;
 
     // MVP exposes configured disk metadata; partition statistics and active

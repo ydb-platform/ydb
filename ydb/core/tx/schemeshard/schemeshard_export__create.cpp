@@ -665,6 +665,21 @@ private:
         }
     }
 
+    bool RequiresSavedBackupTxId(TExportInfo& exportInfo, ui32 itemIdx) {
+        if (exportInfo.ShouldComputeTableChecksum(itemIdx)) {
+            return true;
+        }
+        return DispatchByExportKind([&]<typename TSettings>() {
+            if constexpr (requires(const TSettings& settings) { settings.has_encryption_settings(); }) {
+                TSettings settings;
+                return !settings.ParseFromString(exportInfo.Settings)
+                    || !settings.compression().empty()
+                    || settings.has_encryption_settings();
+            }
+            return false;
+        }, exportInfo);
+    }
+
     bool FillExportMetadata(TExportInfo& exportInfo, ui64 metadataBudget, TString& issues) {
         return DispatchByExportKind([&]<typename TSettings>() {
             return FillExportMetadata<TSettings>(exportInfo, metadataBudget, issues);
@@ -1450,8 +1465,7 @@ private:
                 break;
             }
             exportInfo->State = EState::Cancelled;
-            // Only a backup saved with this item belongs to the export. Cleanup
-            // will wait for any other backup holding the table.
+            // Cancel only the saved backup. Cleanup waits for any other backup holding the table.
             for (ui32 itemIdx : xrange(exportInfo->Items.size())) {
                 auto& item = exportInfo->Items.at(itemIdx);
 
@@ -1652,10 +1666,9 @@ private:
             const bool isNotExist = status == NKikimrScheme::StatusPathDoesNotExist;
 
             switch (exportInfo->State) {
-            case EState::Transferring:
             case EState::Cancellation:
                 if (itemIdx < exportInfo->Items.size()) {
-                    // A different backup may be holding the table. Only follow our proposal.
+                    // A different backup may be holding the table. Only cancel our proposal.
                     const TTxId proposedTxId(record.GetTxId());
                     if (isMultipleMods && GetActiveBackupTxId(*exportInfo, itemIdx) == proposedTxId) {
                         txId = proposedTxId;
@@ -1670,6 +1683,17 @@ private:
                         txId = TTxId(record.GetPathCreateTxId());
                     } else {
                         txId = GetActiveCopyingTxId(*exportInfo);
+                    }
+                }
+                break;
+
+            case EState::Transferring:
+                if (isMultipleMods) {
+                    txId = GetActiveBackupTxId(*exportInfo, itemIdx);
+                    if (RequiresSavedBackupTxId(*exportInfo, itemIdx)
+                        && txId != exportInfo->Items.at(itemIdx).WaitTxId)
+                    {
+                        txId = InvalidTxId;
                     }
                 }
                 break;

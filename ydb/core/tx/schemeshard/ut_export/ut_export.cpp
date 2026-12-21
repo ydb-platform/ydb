@@ -3260,7 +3260,7 @@ Y_UNIT_TEST_SUITE_F(TExportToS3Tests, TExportFixture) {
         CheckNoS3Prefix({ "/backup/" });
     }
 
-    Y_UNIT_TEST_OCTET(ChecksumExportRejectsUnrelatedBackup, CancelBeforeReply, Reboot, TableChecksum) {
+    Y_UNIT_TEST_OCTET(ExportBackupProposalConflict, CancelBeforeReply, Reboot, TableChecksum) {
         Env();
         Runtime().GetAppData().FeatureFlags.SetEnableExportCancelledAutoDropping(CancelBeforeReply);
         Runtime().GetAppData().FeatureFlags.SetEnableBackupTableChecksum(TableChecksum);
@@ -3281,7 +3281,12 @@ Y_UNIT_TEST_SUITE_F(TExportToS3Tests, TExportFixture) {
         transaction.CopyFrom(proposals.front()->Get()->Record.GetTransaction(0));
         UNIT_ASSERT_VALUES_EQUAL(transaction.GetBackup().GetComputeTableChecksum(), TableChecksum);
         transaction.MutableBackup()->ClearComputeTableChecksum();
-        transaction.MutableBackup()->MutableS3Settings()->SetObjectKeyPattern("other-destination");
+        // An identical task with an untracked tx id models a plain backup accepted
+        // by an older SchemeShard before it saved the proposal reply.
+        constexpr bool resumeBackup = !CancelBeforeReply && !TableChecksum;
+        if (!resumeBackup) {
+            transaction.MutableBackup()->MutableS3Settings()->SetObjectKeyPattern("other-destination");
+        }
         AsyncSend(Runtime(), TTestTxConfig::SchemeShard, competing.Release());
         TestModificationResult(Runtime(), competingTxId);
         Runtime().WaitFor("both competing shard proposals", [&] { return competingShards.size() >= 2; });
@@ -3312,12 +3317,18 @@ Y_UNIT_TEST_SUITE_F(TExportToS3Tests, TExportFixture) {
         } else {
             replies.Stop().Unblock();
         }
-        if (CancelBeforeReply) {
-            Runtime().WaitFor("cleanup waiting for competing backup", [&] { return !subscriptions.empty(); });
+        if (CancelBeforeReply || resumeBackup) {
+            Runtime().WaitFor("subscription to active backup", [&] { return !subscriptions.empty(); });
             competingShards.Stop().Unblock();
         }
         subscriptions.Stop().Unblock();
         Env().TestWaitNotification(Runtime(), exportId);
+        if (resumeBackup) {
+            TestGetExport(Runtime(), exportId, "/MyRoot", Ydb::StatusIds::SUCCESS);
+            CheckHasAllS3Files({ "/backup/table/data_00.csv", "/backup/table/data_01.csv" });
+            CheckCompletionMarkerContents(exportId);
+            return;
+        }
         TestGetExport(Runtime(), exportId, "/MyRoot", Ydb::StatusIds::CANCELLED);
         CheckNoSuchS3Files({ "/backup/table/data_complete.json", "/backup/export_complete.json" });
 

@@ -46,6 +46,7 @@ SRCS(
 >>>>>>> ea0b19ff42a (CS: initialize mediator time properly (#61110))
     ut_columnshard_read_write.cpp
     ut_not_proposed_transactions.cpp
+    ut_read_locks.cpp
     ut_snapshot_ordering.cpp
     ut_snapshot_ordering_unit.cpp
     ut_scan_snapshot_guard_integration.cpp

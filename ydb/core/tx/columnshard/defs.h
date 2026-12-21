@@ -14,7 +14,12 @@
 
 namespace NKikimr::NColumnShard {
 
+<<<<<<< HEAD
 using TLogThis = TCtorLogger<NKikimrServices::TX_COLUMNSHARD>;
+=======
+inline constexpr ui32 FirstDataChannel = 2;
+inline constexpr ui64 FirstDistributedTxId = ui64{ 1 } << 48;
+>>>>>>> cedc42a585f (CS: Snapshot ordering: NoTx writes (#62938))
 
 struct TLimits {
 private:

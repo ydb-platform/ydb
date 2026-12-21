@@ -30,4 +30,80 @@ public:
         WriteData.MutableWriteMeta().OnStage(NEvWrite::EWriteStage::BuildBatch);
     }
 };
+<<<<<<< HEAD
+=======
+
+void StartWritingPreparedBatch(
+    NEvWrite::TWriteData&& writeData, const NArrow::TContainerWithIndexes<arrow::RecordBatch>& batch, const TWritingContext& context);
+
+class TStartWritingPreparedBatchTask: public NConveyor::ITask, public NColumnShard::TMonitoringObjectsCounter<TStartWritingPreparedBatchTask> {
+private:
+    NEvWrite::TWriteData WriteData;
+    const NArrow::TContainerWithIndexes<arrow::RecordBatch> Batch;
+    const TWritingContext Context;
+
+protected:
+    virtual void DoExecute(const std::shared_ptr<ITask>& /*taskPtr*/) override {
+        StartWritingPreparedBatch(std::move(WriteData), Batch, Context);
+    }
+
+public:
+    virtual TString GetTaskClassIdentifier() const override {
+        return "Write::StartWritingPreparedBatch";
+    }
+
+    TStartWritingPreparedBatchTask(
+        NEvWrite::TWriteData&& writeData, const NArrow::TContainerWithIndexes<arrow::RecordBatch>& batch, const TWritingContext& context)
+        : WriteData(std::move(writeData))
+        , Batch(batch)
+        , Context(context)
+    {
+    }
+};
+
+class TEvPassWriteGate: public NActors::TEventLocal<TEvPassWriteGate, NColumnShard::TEvPrivate::EvPassWriteGate> {
+private:
+    NEvWrite::TWriteData WriteData;
+    const NArrow::TContainerWithIndexes<arrow::RecordBatch> Batch;
+    const TWritingContext Context;
+    const NArrow::TSimpleRow MinKey;
+    const bool InternalScanRequired;
+
+public:
+    const NEvWrite::TWriteData& GetWriteData() const {
+        return WriteData;
+    }
+
+    NEvWrite::TWriteData& MutableWriteData() {
+        return WriteData;
+    }
+
+    const NArrow::TContainerWithIndexes<arrow::RecordBatch>& GetBatch() const {
+        return Batch;
+    }
+
+    const TWritingContext& GetContext() const {
+        return Context;
+    }
+
+    const NArrow::TSimpleRow& GetMinKey() const {
+        return MinKey;
+    }
+
+    bool NeedsInternalScan() const {
+        return InternalScanRequired;
+    }
+
+    TEvPassWriteGate(NEvWrite::TWriteData&& writeData, NArrow::TContainerWithIndexes<arrow::RecordBatch>&& batch, const TWritingContext& context,
+        NArrow::TSimpleRow&& minKey, const bool needsInternalScan)
+        : WriteData(std::move(writeData))
+        , Batch(std::move(batch))
+        , Context(context)
+        , MinKey(std::move(minKey))
+        , InternalScanRequired(needsInternalScan)
+    {
+    }
+};
+
+>>>>>>> cedc42a585f (CS: Snapshot ordering: NoTx writes (#62938))
 }   // namespace NKikimr::NOlap

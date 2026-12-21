@@ -194,8 +194,12 @@ void TColumnShard::RescheduleWaitingReads() {
         WaitPlanStep(minWaitingStep);
 =======
     if (const std::optional<ui64> step = ScanGate.ReleaseReadableSnapshot(SnapshotOrdering.GetMaxAllowedScanSnapshot(*ProgressTxController))) {
+<<<<<<< HEAD
         WaitPlanStep(*step);
 >>>>>>> bf65ab22f99 (CS: Snapshot ordering: refactoring, some fixes for scan snapshot selection (#62051))
+=======
+        WaitForScanPlanStep(*step);
+>>>>>>> cedc42a585f (CS: Snapshot ordering: NoTx writes (#62938))
     }
 }
 
@@ -584,7 +588,6 @@ private:
     std::shared_ptr<const NOlap::TVersionedIndex> VersionedIndex;
     std::shared_ptr<NOlap::NResourceBroker::NSubscribe::TResourcesGuard> ResourcesGuard;
     const TIndexationCounters Counters;
-    const NOlap::TSnapshot SnapshotModification;
     const bool NeedBlobs = true;
     const std::shared_ptr<TAtomicCounter> TabletActivity;
 
@@ -636,7 +639,7 @@ private:
         auto ev = std::make_unique<TEvPrivate::TEvWriteIndex>(Changes, false);
         Changes->FetchingContext.emplace(std::move(context));
         {
-            NOlap::TConstructionContext context(*VersionedIndex, Counters, SnapshotModification);
+            NOlap::TConstructionContext context(*VersionedIndex, Counters);
             if (NeedBlobs) {
                 Changes->ConstructBlobs(context).Validate();
             }
@@ -678,13 +681,12 @@ private:
 public:
     TCompactionExecutor(const ui64 tabletId, const NActors::TActorId parentActorId, const std::shared_ptr<NOlap::TColumnEngineChanges>& changes,
         const std::shared_ptr<const NOlap::TVersionedIndex>& versionedIndex, const TIndexationCounters& counters,
-        const NOlap::TSnapshot snapshotModification, const std::shared_ptr<TAtomicCounter>& tabletActivity, const bool needBlobs = true)
+        const std::shared_ptr<TAtomicCounter>& tabletActivity, const bool needBlobs = true)
         : TabletId(tabletId)
         , ParentActorId(parentActorId)
         , Changes(changes)
         , VersionedIndex(versionedIndex)
         , Counters(counters)
-        , SnapshotModification(snapshotModification)
         , NeedBlobs(needBlobs)
         , TabletActivity(tabletActivity)
     {
@@ -708,9 +710,9 @@ void TColumnShard::StartOneCompactionTask(const std::shared_ptr<NOlap::NCompacti
     NOlap::NDataFetcher::TRequestInput rInput(indexChanges->GetSwitchedPortions(), actualIndexInfo,
         NOlap::NBlobOperations::EConsumer::GENERAL_COMPACTION, indexChanges->GetTaskIdentifier(), processGuard, TabletID());
     auto env = std::make_shared<NOlap::NDataFetcher::TEnvironment>(DataAccessorsManager.GetObjectPtrVerified(), StoragesManager);
-    NOlap::NDataFetcher::TPortionsDataFetcher::StartFullPortionsFetching(std::move(rInput),
-        std::make_shared<TCompactionExecutor>(TabletID(), SelfId(), indexChanges, actualIndexInfo, Counters.GetIndexationCounters(),
-            SnapshotOrdering.GetLastCompletedTx(), TabletActivityImpl), env, NConveyorComposite::ESpecialTaskCategory::Compaction);
+    NOlap::NDataFetcher::TPortionsDataFetcher::StartFullPortionsFetching(
+        std::move(rInput), std::make_shared<TCompactionExecutor>(TabletID(), SelfId(), indexChanges, actualIndexInfo,
+                               Counters.GetIndexationCounters(), TabletActivityImpl), env, NConveyorComposite::ESpecialTaskCategory::Compaction);
 }
 
 void TColumnShard::StartCompactionTasksUpToLimit() {
@@ -787,7 +789,7 @@ void TColumnShard::StartCompaction(const std::shared_ptr<NPrioritiesQueue::TAllo
         auto env = std::make_shared<NOlap::NDataFetcher::TEnvironment>(DataAccessorsManager.GetObjectPtrVerified(), StoragesManager);
         NOlap::NDataFetcher::TPortionsDataFetcher::StartFullPortionsFetching(std::move(rInput),
             std::make_shared<TCompactionExecutor>(TabletID(), SelfId(), indexChanges, actualIndexInfo, Counters.GetIndexationCounters(),
-                SnapshotOrdering.GetLastCompletedTx(), TabletActivityImpl), env, NConveyorComposite::ESpecialTaskCategory::Compaction);
+                TabletActivityImpl), env, NConveyorComposite::ESpecialTaskCategory::Compaction);
     }
 }
 
@@ -920,12 +922,11 @@ bool TColumnShard::SetupTtl() {
         if (i->NeedConstruction()) {
             NOlap::NDataFetcher::TPortionsDataFetcher::StartFullPortionsFetching(std::move(rInput),
                 std::make_shared<TCompactionExecutor>(TabletID(), SelfId(), i, actualIndexInfo, Counters.GetIndexationCounters(),
-                    SnapshotOrdering.GetLastCompletedTx(), TabletActivityImpl, true), env, NConveyorComposite::ESpecialTaskCategory::Compaction);
+                    TabletActivityImpl, true), env, NConveyorComposite::ESpecialTaskCategory::Compaction);
         } else {
             NOlap::NDataFetcher::TPortionsDataFetcher::StartAccessorPortionsFetching(std::move(rInput),
                 std::make_shared<TCompactionExecutor>(TabletID(), SelfId(), i, actualIndexInfo, Counters.GetIndexationCounters(),
-                    SnapshotOrdering.GetLastCompletedTx(), TabletActivityImpl, false), env,
-                NConveyorComposite::ESpecialTaskCategory::Compaction);
+                    TabletActivityImpl, false), env, NConveyorComposite::ESpecialTaskCategory::Compaction);
         }
     }
     return true;
@@ -968,7 +969,7 @@ void TColumnShard::SetupCleanupPortions() {
     auto env = std::make_shared<NOlap::NDataFetcher::TEnvironment>(DataAccessorsManager.GetObjectPtrVerified(), StoragesManager);
     NOlap::NDataFetcher::TPortionsDataFetcher::StartAccessorPortionsFetching(std::move(rInput),
         std::make_shared<TCompactionExecutor>(TabletID(), SelfId(), changes, actualIndexInfo, Counters.GetIndexationCounters(),
-            SnapshotOrdering.GetLastCompletedTx(), TabletActivityImpl, false), env, NConveyorComposite::ESpecialTaskCategory::Compaction);
+            TabletActivityImpl, false), env, NConveyorComposite::ESpecialTaskCategory::Compaction);
 }
 
 void TColumnShard::SetupCleanupTables() {

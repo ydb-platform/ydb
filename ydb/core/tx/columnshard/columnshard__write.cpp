@@ -90,10 +90,10 @@ void TColumnShard::Handle(NPrivateEvents::NWrite::TEvWritePortionResult::TPtr& e
     YDB_LOG_CREATE_CONTEXT_COMP(NKikimrServices::TX_COLUMNSHARD_WRITE,
         {"tabletId", TabletID()},
         {"event", "TEvWritePortionResult"});
-    TInsertedPortions writtenData = ev->Get()->DetachInsertedData();
+    TInsertedPortions portionsToInsert = ev->Get()->DetachInsertedData();
     if (ev->Get()->GetWriteStatus() == NKikimrProto::OK) {
         const TMonotonic now = TMonotonic::Now();
-        for (auto&& i : writtenData.GetWriteResults()) {
+        for (auto&& i : portionsToInsert.GetWriteResults()) {
             YDB_LOG_DEBUG_COMP(NKikimrServices::TX_COLUMNSHARD_WRITE, "",
                 {"writingSize", i.GetDataSize()},
                 {"event", "data_write_finished"},
@@ -105,12 +105,11 @@ void TColumnShard::Handle(NPrivateEvents::NWrite::TEvWritePortionResult::TPtr& e
             } else {
                 Counters.OnWritePutBlobsSuccess(now - i.GetWriteMeta().GetWriteStartInstant(), i.GetRecordsCount(), isDelete);
             }
-            Counters.GetWritesMonitor()->OnFinishWrite(i.GetDataSize(), 1);
         }
-        Execute(new TTxBlobsWritingFinished(this, ev->Get()->GetWriteStatus(), ev->Get()->GetWriteAction(), std::move(writtenData)), ctx);
+        Execute(new TTxBlobsWritingFinished(this, ev->Get()->GetWriteAction(), std::move(portionsToInsert)), ctx);
     } else {
         const TMonotonic now = TMonotonic::Now();
-        for (auto&& i : writtenData.GetWriteResults()) {
+        for (auto&& i : portionsToInsert.GetWriteResults()) {
             i.MutableWriteMeta().OnStage(NEvWrite::EWriteStage::FailWritingToLocalDB);
             if (i.GetWriteMeta().IsBulk()) {
                 Counters.OnWritePutBulkBlobsFailed(now - i.GetWriteMeta().GetWriteStartInstant(), i.GetRecordsCount());
@@ -126,7 +125,7 @@ void TColumnShard::Handle(NPrivateEvents::NWrite::TEvWritePortionResult::TPtr& e
             Counters.GetWritesMonitor()->OnFinishWrite(i.GetDataSize(), 1);
         }
 
-        Execute(new TTxBlobsWritingFailed(this, std::move(writtenData)), ctx);
+        Execute(new TTxBlobsWritingFailed(this, std::move(portionsToInsert)), ctx);
     }
 }
 
@@ -157,13 +156,21 @@ void TColumnShard::Handle(TEvPrivate::TEvWriteBlobsResult::TPtr& ev, const TActo
 
         AFL_VERIFY(!writeMeta.HasLongTxId());
         auto operation = OperationsManager->GetOperationVerified((TOperationWriteId)writeMeta.GetWriteId());
+<<<<<<< HEAD
         LWPROBE(EvWriteResult, TabletID(), writeMeta.GetSource().ToString(), 0, operation->GetCookie(), "write_blob_result", false,
             ev->Get()->GetErrorMessage() ? ev->Get()->GetErrorMessage() : "put data fails");
         auto result = NEvents::TDataEvents::TEvWriteResult::BuildError(TabletID(), operation->GetLockId(), ev->Get()->GetWriteResultStatus(),
             ev->Get()->GetErrorMessage() ? ev->Get()->GetErrorMessage() : "put data fails");
+=======
+        const TString errorMessage = ev->Get()->GetErrorMessage() ? ev->Get()->GetErrorMessage() : "put data fails";
+        NColumnShard::TrackWriteFailed(writeMeta, "write_blob_result", ToString(ev->Get()->GetWriteResultStatus()), errorMessage);
+        auto result = NEvents::TDataEvents::TEvWriteResult::BuildError(
+            TabletID(), operation->GetErrorReplyTxId(writeMeta), ev->Get()->GetWriteResultStatus(), errorMessage);
+>>>>>>> cedc42a585f (CS: Snapshot ordering: NoTx writes (#62938))
         ctx.Send(writeMeta.GetSource(), result.release(), 0, operation->GetCookie());
         Counters.GetCSCounters().OnFailedWriteResponse(EWriteFailReason::PutBlob);
         wBuffer.RemoveData(aggr, StoragesManager->GetInsertOperator());
+        FinishFailedWrite(*operation);
     }
     AFL_VERIFY(wBuffer.IsEmpty());
 }
@@ -342,6 +349,37 @@ bool TColumnShard::ProposeTransaction(std::shared_ptr<TCommitOperation> op, cons
     }
     Execute(new TProposeWriteTransaction(this, op, source, cookie));
     return true;
+}
+
+static TConclusionStatus ValidateWriteSchema(const NEvents::TDataEvents::TEvWrite::TPtr& ev, const TUnifiedPathId& pathId,
+    const NOlap::TVersionedIndex& versionedIndex, ui64 requestSchemaVersion, const NOlap::TSnapshot& mvccSnapshot) {
+    if (mvccSnapshot == NOlap::TSnapshot::Zero()) {
+        return TConclusionStatus::Success();
+    }
+
+    const auto snapshotSchemaVersion = versionedIndex.GetSchemaVerified(mvccSnapshot)->GetVersion();
+    if (snapshotSchemaVersion == requestSchemaVersion) {
+        return TConclusionStatus::Success();
+    }
+
+    const auto& record = ev->Get()->Record;
+    const auto tableId = pathId.GetSchemeShardLocalPathId();
+    YDB_LOG_ERROR_COMP(NKikimrServices::TX_COLUMNSHARD_WRITE, "",
+        {"event", "schema_version_mismatch"},
+        {"txId", record.GetTxId()},
+        {"snapshot", TStringBuilder() << mvccSnapshot},
+        {"snapshotSchemaVersion", snapshotSchemaVersion},
+        {"requestSchemaVersion", requestSchemaVersion},
+        {"tableId", tableId},
+        {"lockId", record.GetLockTxId()},
+        {"pathId", pathId},
+        {"source", ev->Sender},
+        {"cookie", ev->Cookie});
+
+    return TConclusionStatus::Fail(TStringBuilder() << "schema version mismatch with snapshot: "
+                                                    << "tx_id=" << record.GetTxId() << ", snapshot=" << mvccSnapshot
+                                                    << ", snapshot_schema_version=" << snapshotSchemaVersion << ", request_schema_version="
+                                                    << requestSchemaVersion << ", table_id=" << tableId << ", lock_id=" << record.GetLockTxId());
 }
 
 void TColumnShard::Handle(NEvents::TDataEvents::TEvWrite::TPtr& ev, const TActorContext& ctx) {
@@ -523,7 +561,8 @@ void TColumnShard::Handle(NEvents::TDataEvents::TEvWrite::TPtr& ev, const TActor
         return;
     }
 
-    auto schema = TablesManager.GetPrimaryIndex()->GetVersionedIndex().GetSchemaOptional(operation.GetTableId().GetSchemaVersion());
+    const auto& versionedIndex = TablesManager.GetPrimaryIndex()->GetVersionedIndex();
+    auto schema = versionedIndex.GetSchemaOptional(operation.GetTableId().GetSchemaVersion());
     if (!schema) {
         LWPROBE(EvWrite, TabletID(), source.ToString(), cookie, record.GetTxId(), writeTimeout.value_or(TDuration::Max()), 0, "", false,
             operation.GetIsBulk(), ToString(NKikimrDataEvents::TEvWriteResult::STATUS_SCHEME_CHANGED), "unknown schema version");
@@ -574,6 +613,17 @@ void TColumnShard::Handle(NEvents::TDataEvents::TEvWrite::TPtr& ev, const TActor
         return;
     }
 
+    const auto& mvccSnapshot = record.HasMvccSnapshot()
+                                   ? NOlap::TSnapshot{ record.GetMvccSnapshot().GetStep(), record.GetMvccSnapshot().GetTxId() }
+                                   : NOlap::TSnapshot::Zero();
+
+    const auto validation = ValidateWriteSchema(ev, pathId, versionedIndex, schema->GetVersion(), mvccSnapshot);
+    if (validation.IsFail()) {
+        sendError(validation.GetErrorMessage(), NKikimrDataEvents::TEvWriteResult::STATUS_BAD_REQUEST, internalPathId->GetRawValue(), 0, "",
+            operation.GetIsBulk());
+        return;
+    }
+
     const bool isDelete = *mType == NEvWrite::EModificationType::Delete;
     const bool outOfSpace = SpaceWatcher->SubDomainOutOfSpace && !isDelete;
     if (outOfSpace) {
@@ -621,16 +671,19 @@ void TColumnShard::Handle(NEvents::TDataEvents::TEvWrite::TPtr& ev, const TActor
     }
 
     ui64 lockId = 0;
+    std::optional<ui32> lockNodeId;
     if (behaviour == EOperationBehaviour::NoTxWrite) {
-        lockId = BuildEphemeralTxId();
+        lockId = OperationsManager->AllocateNoTxLockId();
     } else {
         lockId = record.GetLockTxId();
+        lockNodeId = record.GetLockNodeId();
     }
     // Serializable by default
     NKikimrDataEvents::ELockMode lockMode = record.HasLockMode() ? record.GetLockMode() : NKikimrDataEvents::OPTIMISTIC;
 
     const bool isBulk = operation.HasIsBulk() && operation.GetIsBulk();
 
+<<<<<<< HEAD
     const auto& mvccSnapshot = record.HasMvccSnapshot()
                                    ? NOlap::TSnapshot{ record.GetMvccSnapshot().GetStep(), record.GetMvccSnapshot().GetTxId() }
                                    : NOlap::TSnapshot::Zero();
@@ -670,6 +723,80 @@ void TColumnShard::Handle(NEvents::TDataEvents::TEvWrite::TPtr& ev, const TActor
         record.GetLockNodeId(), lockMode, *mType, behaviour, writeTimeout, record.GetTxId(), isBulk,
         record.HasOverloadSubscribe() ? record.GetOverloadSubscribe() : std::optional<ui64>()));
     WriteTasksQueue->Drain(false, ctx);
+=======
+    const ui64 rawPathId = internalPathId->GetRawValue();
+    const TString modificationType = NKikimrDataEvents::TEvWrite::TOperation::EOperationType_Name(operation.GetType());
+    trackStart(rawPathId, arrowData->GetSize(), modificationType, isBulk);
+    LWTRACK(WriteEnqueued, *orbit, rawPathId, TabletID(), record.GetTxId(), cookie, TMonotonic::Now() - receivedAt);
+
+    GetWriteGate().AddToWriteQueue(TWriteTask(arrowData, schema, source, granuleShardingVersionId, pathId, cookie, mvccSnapshot, lockId,
+        lockNodeId, lockMode, *mType, behaviour, writeTimeout, record.GetTxId(), isBulk, std::move(orbit), receivedAt));
+    DrainWriteQueue(ctx);
+}
+
+void TColumnShard::DrainWriteQueue(const TActorContext& ctx, const bool isRetryWakeup) {
+    TWriteGate::TDrainedWrites drained = GetWriteGate().DrainWriteQueue(ctx, isRetryWakeup);
+    for (const TWriteTask& task : drained.TableDropped) {
+        task.Abort(this, "table is dropped", ctx, NKikimrDataEvents::TEvWriteResult::STATUS_SCHEME_CHANGED);
+    }
+    for (const TWriteTask& task : drained.LockAborted) {
+        task.Abort(this, "transaction is aborted", ctx, NKikimrDataEvents::TEvWriteResult::STATUS_LOCKS_BROKEN);
+    }
+    for (const auto& [task, overload] : drained.TimedOut) {
+        if (overload != EOverloadStatus::None) {
+            task.FailByOverload(this, overload, ctx);
+        } else {
+            task.Abort(this, "timeout", ctx, NKikimrDataEvents::TEvWriteResult::STATUS_OVERLOADED);
+        }
+    }
+    for (const NOlap::TEvPassWriteGate::TPtr& ev : drained.TimedOutWaitingForLoadedPortions) {
+        FailStartedWrite(*ev->Get(), NKikimrDataEvents::TEvWriteResult::STATUS_OVERLOADED, "timeout", ctx);
+    }
+    for (const TWriteTask& task : drained.ToStart) {
+        task.Execute(this, ctx);
+    }
+}
+
+void TColumnShard::FailStartedWrite(const NOlap::TEvPassWriteGate& batch, const NKikimrDataEvents::TEvWriteResult::EStatus status,
+    const TString& reason, const TActorContext& ctx) {
+    const NEvWrite::TWriteData& writeData = batch.GetWriteData();
+    const NEvWrite::TWriteMeta& writeMeta = writeData.GetWriteMeta();
+    const TWriteOperation::TPtr operation = OperationsManager->GetOperationVerified((TOperationWriteId)writeMeta.GetWriteId());
+    Counters.GetWritesMonitor()->OnFinishWrite(writeData.GetSize(), 1);
+    TrackWriteFailed(writeMeta, "wait_loaded_portions", ToString(status), reason);
+    writeMeta.OnStage(NEvWrite::EWriteStage::Replied);
+    ctx.Send(writeMeta.GetSource(),
+        NEvents::TDataEvents::TEvWriteResult::BuildError(TabletID(), operation->GetErrorReplyTxId(writeMeta), status, reason).release(), 0,
+        operation->GetCookie());
+    writeMeta.OnStage(NEvWrite::EWriteStage::Aborted);
+    FinishFailedWrite(*operation);
+}
+
+void TColumnShard::FinishFailedWrite(const TWriteOperation& operation) {
+    OperationsManager->SetOperationFinished(operation.GetWriteId());
+    if (operation.GetBehaviour() == EOperationBehaviour::NoTxWrite) {
+        TransactionToAbort(operation.GetLockId());
+    } else {
+        MaybeAbortTransaction(operation.GetLockId());
+    }
+}
+
+void TColumnShard::Handle(NOlap::TEvPassWriteGate::TPtr& ev, const TActorContext& ctx) {
+    switch (GetWriteGate().PassPreparedBatch(ev, ctx)) {
+        case TWriteGate::EBatchDecision::Pass:
+            NConveyorComposite::TInsertServiceOperator::SendTaskToExecute(std::make_shared<NOlap::TStartWritingPreparedBatchTask>(
+                std::move(ev->Get()->MutableWriteData()), ev->Get()->GetBatch(), ev->Get()->GetContext()));
+            return;
+        case TWriteGate::EBatchDecision::Hold:
+            return;
+        case TWriteGate::EBatchDecision::TableDropped:
+            FailStartedWrite(*ev->Get(), NKikimrDataEvents::TEvWriteResult::STATUS_SCHEME_CHANGED, "table is dropped", ctx);
+            return;
+        case TWriteGate::EBatchDecision::LockAborted:
+            FailStartedWrite(*ev->Get(), NKikimrDataEvents::TEvWriteResult::STATUS_LOCKS_BROKEN, "transaction is aborted", ctx);
+            return;
+    }
+>>>>>>> cedc42a585f (CS: Snapshot ordering: NoTx writes (#62938))
 }
 
 }   // namespace NKikimr::NColumnShard

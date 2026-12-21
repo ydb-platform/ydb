@@ -13,6 +13,11 @@ private:
     using TDiagnosticsEvent = NColumnShard::TEvPrivate::TEvReportScanDiagnostics;
 
     const TEvColumnShard::TEvInternalScan::TPtr InternalScanEvent;
+<<<<<<< HEAD
+=======
+    const TScanTarget Target;
+    std::shared_ptr<NColumnShard::TLockSharingInfo> ScanLock;
+>>>>>>> cedc42a585f (CS: Snapshot ordering: NoTx writes (#62938))
     const ui32 ScanGen = 1;
     const ui32 ScanId = 1;
 

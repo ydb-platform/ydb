@@ -81,8 +81,6 @@ private:
         ctx.Send(txInfo.Source, evResult.release(), 0, txInfo.Cookie);
     }
 
-    std::optional<NOlap::TSnapshot> Version;
-
 public:
     using TBase::TBase;
 
@@ -102,18 +100,14 @@ public:
 
     virtual bool ProgressOnExecute(
         TColumnShard& owner, const NOlap::TSnapshot& version, NTabletFlatExecutor::TTransactionContext& txc) override {
-        Version = version;
         YDB_LOG_DEBUG_COMP(NKikimrServices::TX_COLUMNSHARD, "",
             {"progressTxId", GetTxId()},
             {"lockId", LockId},
             {"broken", IsTxBroken()});
         if (IsTxBroken()) {
-            auto& lock = owner.GetOperationsManager().GetLockVerified(GetLockId());
-            lock.SetNeedsAborting();
-            lock.SetAborting();
             owner.GetOperationsManager().AbortTransactionOnExecute(owner, GetTxId(), GetLockId(), txc);
         } else {
-            owner.GetOperationsManager().CommitTransactionOnExecute(owner, GetTxId(), txc, version);
+            owner.GetOperationsManager().CommitTransactionOnExecute(owner, GetTxId(), GetLockId(), txc, version);
         }
         return true;
     }
@@ -123,7 +117,10 @@ public:
             {"progressTxId", GetTxId()},
             {"lockId", LockId},
             {"broken", IsTxBroken()});
+<<<<<<< HEAD
         AFL_VERIFY(Version);
+=======
+>>>>>>> cedc42a585f (CS: Snapshot ordering: NoTx writes (#62938))
         if (IsTxBroken()) {
             owner.GetOperationsManager().AbortTransactionOnComplete(owner, GetTxId(), GetLockId());
             LWPROBE(
@@ -132,8 +129,13 @@ public:
                 owner.TabletID(), GetTxId(), NKikimrDataEvents::TEvWriteResult::STATUS_LOCKS_BROKEN, "lock invalidated");
             ctx.Send(TxInfo.Source, result.release(), 0, TxInfo.Cookie);
         } else {
+<<<<<<< HEAD
             LWPROBE(EvWriteResult, owner.TabletID(), TxInfo.Source.ToString(), GetTxId(), TxInfo.Cookie, "on_complete", true, "");
             owner.GetOperationsManager().CommitTransactionOnComplete(owner, GetTxId(), GetLockId(), *Version);
+=======
+            TrackCommitWriteResult(owner.TabletID(), GetTxId(), TxInfo.Cookie, TxInfo.Source.ToString(), true, "on_complete", "", "");
+            owner.GetOperationsManager().CommitTransactionOnComplete(owner, GetTxId(), GetLockId());
+>>>>>>> cedc42a585f (CS: Snapshot ordering: NoTx writes (#62938))
             auto result = NEvents::TDataEvents::TEvWriteResult::BuildCompleted(owner.TabletID(), GetTxId());
             ctx.Send(TxInfo.Source, result.release(), 0, TxInfo.Cookie);
         }
@@ -141,7 +143,7 @@ public:
     }
 
     virtual bool ExecuteOnAbort(TColumnShard& owner, NTabletFlatExecutor::TTransactionContext& txc) override {
-        owner.GetOperationsManager().AbortTransactionOnExecute(owner, GetTxId(), GetLockId(), txc);
+        owner.GetOperationsManager().DoAbortTransactionOnExecute(owner, GetTxId(), GetLockId(), txc);
         return true;
     }
 

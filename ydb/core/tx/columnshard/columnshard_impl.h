@@ -197,6 +197,10 @@ class TColumnShard: public TActor<TColumnShard>, public NTabletFlatExecutor::TTa
     friend class TTxPlanStep;
     friend class TTxWrite;
     friend class TTxBlobsWritingFinished;
+    friend class TWriteBase;
+    friend class TWriteWithLock;
+    friend class TNoTxWrite;
+    friend class TQueuedNoTxWrite;
     friend class TTxBlobsWritingFailed;
     friend class TTxReadBase;
     friend class TTxRead;
@@ -339,7 +343,7 @@ class TColumnShard: public TActor<TColumnShard>, public NTabletFlatExecutor::TTa
 
     void Handle(TEvColumnShard::TEvOverloadUnsubscribe::TPtr& ev, const TActorContext& ctx);
     void Handle(NLongTxService::TEvLongTxService::TEvLockStatus::TPtr& ev, const TActorContext& ctx);
-    void SubscribeLockIfNotAlready(const ui64 lockId, const ui32 lockNodeId) const;
+    const TLockFeatures& RegisterLock(ui64 lockId, std::optional<ui32> lockNodeId);
     [[nodiscard]] bool ProposeTransaction(std::shared_ptr<TCommitOperation> op, const TActorId source, const ui64 cookie);
     void TransactionToAbort(const ui64 lockId);
     void AbortNotProposedTransactions();
@@ -392,12 +396,6 @@ public:
         return *Counters.GetTabletCounters();
     }
 
-    ui64 BuildEphemeralTxId() {
-        static TAtomicCounter Counter = 0;
-        static constexpr ui64 shift = (ui64)1 << 47;
-        return shift | Counter.Inc();
-    }
-
     using EOverloadStatus = EOverloadStatus;
     using TOverloadStatus = TOverloadStatus;
 
@@ -428,6 +426,13 @@ public:
     }
 
 private:
+<<<<<<< HEAD
+=======
+    void DrainWriteQueue(const TActorContext& ctx, const bool isRetryWakeup = false);
+    void FailStartedWrite(const NOlap::TEvPassWriteGate& batch, const NKikimrDataEvents::TEvWriteResult::EStatus status, const TString& reason,
+        const TActorContext& ctx);
+    void FinishFailedWrite(const TWriteOperation& operation);
+>>>>>>> cedc42a585f (CS: Snapshot ordering: NoTx writes (#62938))
     void OverloadWriteFail(const EOverloadStatus overloadReason, const NEvWrite::TWriteMeta& writeMeta, const ui64 writeSize, const ui64 cookie,
         std::unique_ptr<NActors::IEventBase>&& event, const TActorContext& ctx);
     TOverloadStatus ResourcesStatusToOverloadStatus(const NOverload::EResourcesStatus status) const;
@@ -622,8 +627,11 @@ private:
     ui32 ExecutorStatsEvInflight = 0;
     void TryMakeMediatorTimeReady(const TActorContext& ctx);
     void OnMediatorTimeReady();
+    void OnPlanStepAdvanced(const TActorContext& ctx);
 
-    void WaitPlanStep(ui64 step);
+    void WaitForScanPlanStep(ui64 step);
+    [[nodiscard]] bool WaitForPlanStep(ui64 step, const TActorContext& ctx);
+
     void RescheduleWaitingReads();
     void PublishMinSnapshotForNewScans(const IScanSnapshotGuard& guard) const;
     NOlap::TSnapshot GetMinSnapshotForNewReads() const;
@@ -669,9 +677,15 @@ private:
     void SetupCleanupSchemas();
     void SetupGC();
 
+<<<<<<< HEAD
     void UpdateIndexCounters();
     void UpdateResourceMetrics(const TActorContext& ctx, const TUsage& usage);
     ui64 MemoryUsage() const;
+=======
+    void PublishShardCounters();
+    void PublishTabletResourceUsage(const TActorContext& ctx);
+    ui64 GetMemoryUsage() const override;
+>>>>>>> cedc42a585f (CS: Snapshot ordering: NoTx writes (#62938))
 
     void SendPeriodicStats(bool);
     void ScheduleBaseStatistics();

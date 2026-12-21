@@ -49,6 +49,8 @@ enum class EOperationBehaviour: ui32 {
 
 class TWriteOperation: public TMonitoringObjectsCounter<TWriteOperation> {
 private:
+    friend class TOperationsManager;
+
     YDB_READONLY(TString, Identifier, TGUID::CreateTimebased().AsGuidString());
     YDB_READONLY_DEF(TUnifiedPathId, PathId);
     YDB_READONLY(EOperationStatus, Status, EOperationStatus::Draft);
@@ -63,8 +65,15 @@ private:
     YDB_READONLY_FLAG(Bulk, false);
     const std::shared_ptr<NOlap::TActivityChecker> Activity = std::make_shared<NOlap::TActivityChecker>();
 
+    void PrepareAndPersist(
+        NTabletFlatExecutor::TTransactionContext& txc, const std::vector<TInsertWriteId>& insertWriteIds, const std::vector<ui64>& portionIds);
+
 public:
     using TPtr = std::shared_ptr<TWriteOperation>;
+
+    ui64 GetErrorReplyTxId(const NEvWrite::TWriteMeta& request) const {
+        return Behaviour == EOperationBehaviour::NoTxWrite ? request.GetTxId() : LockId;
+    }
 
     void StopWriting(const TString& errorMessage) const {
         Activity->StopWriting(errorMessage);
@@ -74,12 +83,19 @@ public:
         const EOperationStatus& status, const TInstant createdAt, const std::optional<ui32> granuleShardingVersionId,
         const NEvWrite::EModificationType mType, const bool isBulk);
 
+<<<<<<< HEAD
     void Start(
         TColumnShard& owner, const NEvWrite::IDataContainer::TPtr& data, const NActors::TActorId& source, const NOlap::TWritingContext& context);
     void OnWriteFinish(
         NTabletFlatExecutor::TTransactionContext& txc, const std::vector<TInsertWriteId>& insertWriteIds, const bool ephemeralFlag);
+=======
+    void Start(TColumnShard& owner, const NEvWrite::IDataContainer::TPtr& data, const NActors::TActorId& source,
+        const NOlap::TWritingContext& context, const std::shared_ptr<NLWTrace::TOrbit>& orbit, const ui64 txId,
+        const TMonotonic orbitStartInstant);
+    void PrepareImmediate();
+>>>>>>> cedc42a585f (CS: Snapshot ordering: NoTx writes (#62938))
     void CommitOnExecute(TColumnShard& owner, NTabletFlatExecutor::TTransactionContext& txc, const NOlap::TSnapshot& snapshot) const;
-    void CommitOnComplete(TColumnShard& owner, const NOlap::TSnapshot& snapshot) const;
+    void CommitOnComplete(TColumnShard& owner) const;
     void AbortOnExecute(TColumnShard& owner, NTabletFlatExecutor::TTransactionContext& txc) const;
     void AbortOnComplete(TColumnShard& owner) const;
 

@@ -89,7 +89,15 @@ void TTester::Setup(TTestActorRuntime& runtime) {
     runtime.SetTxAllocatorTabletIds(ids);
 
     app.AddDomain(domain.Release());
+<<<<<<< HEAD
     SetupTabletServices(runtime, &app);
+=======
+    const bool mockDisk = !dsProxies.empty();
+    SetupTabletServices(runtime, &app, mockDisk, {}, nullptr, false, std::move(dsProxies));
+    if (!runtime.IsRealThreads()) {
+        SetFakeMediatorAutoAdvance(runtime, true);
+    }
+>>>>>>> cedc42a585f (CS: Snapshot ordering: NoTx writes (#62938))
 
     // No LongTxService actor is created in this basic test runtime, so install a stand-in registry with a
     // live OldestCollectionTime; otherwise TRegistryScanSnapshotGuard sees a frozen Zero freshness and

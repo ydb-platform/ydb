@@ -12,6 +12,8 @@
 - [Python](../python/index.md)
 - [Rust](../rust/index.md)
 
+Пример работы со справочником сериалов через ODBC см. в разделе [Тестовое приложение на PHP](../../../reference/languages-and-apis/odbc-driver.md#example).
+
 {% note info %}
 
 Дополнительную информацию о том, как работают эти примеры приложений, можно найти в [справочной документации {{ ydb-short-name }} SDK](../../../reference/ydb-sdk/index.md).

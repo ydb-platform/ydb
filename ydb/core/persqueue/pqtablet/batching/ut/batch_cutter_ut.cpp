@@ -216,11 +216,10 @@ Y_UNIT_TEST_SUITE(TBatchCutterTest) {
         const auto readResult = MakeKafkaBatchReadResult(NKafka::WriteKafkaRecordBatch(batch));
         const auto cut = TKafkaBatchCutter().Cut(
             TBatchCutterData(readResult, NKikimr::GetDeserializedData(readResult.GetData())), 10);
-        UNIT_ASSERT_C(cut.has_value(), cut.error());
-        UNIT_ASSERT_VALUES_EQUAL(cut->size(), seqNos.size());
-        for (size_t i = 0; i < cut->size(); ++i) {
-            UNIT_ASSERT_VALUES_EQUAL((*cut)[i].GetSeqNo(), seqNos[i]);
-            const auto chunk = NKikimr::GetDeserializedData((*cut)[i].GetData());
+        UNIT_ASSERT_VALUES_EQUAL(cut.size(), seqNos.size());
+        for (size_t i = 0; i < cut.size(); ++i) {
+            UNIT_ASSERT_VALUES_EQUAL(cut[i].GetSeqNo(), seqNos[i]);
+            const auto chunk = NKikimr::GetDeserializedData(cut[i].GetData());
             UNIT_ASSERT_VALUES_EQUAL(chunk.GetSeqNo(), seqNos[i]);
             for (const auto& meta : chunk.GetMessageMeta()) {
                 UNIT_ASSERT(meta.key() != NKafka::YDB_SEQ_NO_HEADER);

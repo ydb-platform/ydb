@@ -11,8 +11,6 @@
 
 #include <ydb/library/yql/dq/actors/compute/dq_compute_memory_quota.h>
 
-#include <ydb/library/yql/dq/comp_nodes/operator_memory_quota/dq_operator_memory_quota.h>
-
 #include <ydb/library/yql/dq/actors/task_runner/task_runner_actor.h>
 
 #include <ydb/library/yql/dq/runtime/dq_tasks_runner.h>
@@ -127,7 +125,7 @@ private:
 
     void PassAway() override {
         if (MemoryQuota) {
-            MemoryQuota->UnbindOperatorQuota(); // the graph dies without a quota, maybe under the execution scope
+            MemoryQuota->UnbindExecutionQuotas();
             MemoryQuota->TryReleaseQuota();
         }
         TaskRunner.Reset();
@@ -168,8 +166,7 @@ private:
 
     void OnContinueRun(TEvContinueRun::TPtr& ev) {
         auto guard = TaskRunner->BindAllocator(MemoryQuota ? MemoryQuota->GetMkqlMemoryLimit() : ev->Get()->MemLimit);
-        // memory hungry operators reach the task memory quota through this thread-local binding
-        TDqOperatorMemoryQuotaScope operatorQuotaScope(MemoryQuota ? MemoryQuota->GetOperatorQuota() : nullptr);
+        TDqMemoryQuota::TExecutionScope quotaScope(MemoryQuota.Get());
         const auto& inputMap = ev->Get()->AskFreeSpace
             ? Inputs
             : ev->Get()->InputChannels;

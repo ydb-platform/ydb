@@ -676,6 +676,9 @@ std::unique_ptr<IEventHandle> TKqpPlanner::ExecuteDataComputeTask(ui64 taskId, u
 
     TActorId actorId;
     try {
+        if (!ArrowQuotaManager) {
+            ArrowQuotaManager = CreateArrowQuotaManager(QueryQuotaManager);
+        }
         actorId = CaFactory_->CreateKqpComputeActor({
             .ExecuterId = ExecuterId,
             .TxId = TxId,
@@ -686,6 +689,7 @@ std::unique_ptr<IEventHandle> TKqpPlanner::ExecuteDataComputeTask(ui64 taskId, u
             .TxInfo = QueryQuotaManager->GetTx(),
             .TaskQuotaManager = CreateTaskQuotaManager(QueryQuotaManager, taskId, initialMemoryLimit),
             .ChannelQuotaManager = nullptr,
+            .ArrowQuotaManager = ArrowQuotaManager,
             .ReportStatsSettings = StatsReportingSettings.LocalReportStatsSettings,
             .TraceId = NWilson::TTraceId(ExecuterSpan.GetTraceId()),
             .Arena = TasksGraph.GetMeta().GetArenaIntrusivePtr(),

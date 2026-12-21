@@ -2,7 +2,11 @@
 
 #include <util/system/types.h>
 
+#include <memory>
+
 namespace NYql::NDq {
+
+struct IMemoryQuotaManager;
 
 // Operator-facing view of the compute actor memory quota (RFC dq_memory_quota_20, section 3).
 // Implemented by TDqMemoryQuota (ydb/library/yql/dq/actors/compute/dq_compute_memory_quota.h).
@@ -51,6 +55,20 @@ public:
 
     TDqOperatorMemoryQuotaScope(const TDqOperatorMemoryQuotaScope&) = delete;
     TDqOperatorMemoryQuotaScope& operator=(const TDqOperatorMemoryQuotaScope&) = delete;
+};
+
+// The Arrow pool uses the executing query's manager for new buffers. Each task has its own binding
+// even when several tasks share the manager, so early teardown must identify the owning task.
+const std::shared_ptr<IMemoryQuotaManager>& GetDqArrowMemoryQuota();
+void UnbindDqArrowMemoryQuota(const IDqOperatorMemoryQuota* owner);
+
+class TDqArrowMemoryQuotaScope {
+public:
+    explicit TDqArrowMemoryQuotaScope(std::shared_ptr<IMemoryQuotaManager> manager, const IDqOperatorMemoryQuota* owner = nullptr);
+    ~TDqArrowMemoryQuotaScope();
+
+    TDqArrowMemoryQuotaScope(const TDqArrowMemoryQuotaScope&) = delete;
+    TDqArrowMemoryQuotaScope& operator=(const TDqArrowMemoryQuotaScope&) = delete;
 };
 
 } // namespace NYql::NDq

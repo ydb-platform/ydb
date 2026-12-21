@@ -514,11 +514,19 @@ private:
         auto edge = graph.FindEdgeBetween(lhsNodes, rhsNodes);
         Y_ASSERT(edge != nullptr);
 
-        const TDistributionProperty distribution(fsm, OptimizerSettings_.ShuffleEliminationBothSides);
-        const auto rule = distribution.ForCut(graph, lhsNodes, rhsNodes).Bind(*edge, joinNode->JoinAlgo);
-        const auto actions = rule.Choices(left->Stats, right->Stats, {}).front();
-        rule.Deliver(joinNode->Stats, left->Stats, right->Stats, actions);
-        actions.Apply(*joinNode);
+        const TJoinCut cut(graph, lhsNodes, rhsNodes, *edge);
+        double best = std::numeric_limits<double>::infinity();
+        TDistributionProperty(fsm, OptimizerSettings_.ShuffleEliminationBothSides).Bind(cut.Orient(false), joinNode->JoinAlgo, [&](const auto& rule) {
+            for (const auto& actions : rule.Choices(left->Stats, right->Stats, {})) {
+                const auto bytes = (actions.ShuffleLeft ? left->Stats.ByteSize : 0.) +
+                                   (actions.ShuffleRight ? right->Stats.ByteSize : 0.);
+                if (bytes < best) {
+                    best = bytes;
+                    rule.Deliver(joinNode->Stats, left->Stats, right->Stats, actions);
+                    actions.Apply(*joinNode);
+                }
+            }
+        });
     }
 
 private:

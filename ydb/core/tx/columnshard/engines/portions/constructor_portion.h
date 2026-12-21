@@ -151,13 +151,12 @@ public:
 class TCompactedPortionInfoConstructor: public TPortionInfoConstructor {
 private:
     using TBase = TPortionInfoConstructor;
-    YDB_READONLY_DEF(std::optional<TSnapshot>, AppearanceSnapshot);
+    std::optional<TSnapshot> AppearanceSnapshot;
 
 public:
     using TBase::TBase;
 
     void SetAppearanceSnapshot(const TSnapshot snapshot) {
-        YDB_LOG_VERIFY(!AppearanceSnapshot);
         AppearanceSnapshot = snapshot;
     }
 

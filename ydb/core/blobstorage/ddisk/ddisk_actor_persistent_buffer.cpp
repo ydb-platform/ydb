@@ -772,6 +772,12 @@ namespace NKikimr::NDDisk {
                 candidate.Valid = PersistentBufferBarriersManager.HasBarrier(id.TabletId, id.DirectBlockGroupIndex)
                     && !PersistentBufferBarriersManager.IsErased(id)
                     && isRestoredRecordValid(candidate.Record);
+                if (!candidate.Valid) {
+                    // Records to keep have no sectors in released chunks, so the selection need not track them.
+                    std::erase_if(candidate.Record.Sectors, [this](const auto& sector) {
+                        return !PersistentBufferRestoreChunks.contains(sector.ChunkIdx);
+                    });
+                }
             }
             PersistentBufferRestoreChunks.clear();
             const auto live = SelectRestoredPersistentBufferRecords(PersistentBufferRestoreRecords);

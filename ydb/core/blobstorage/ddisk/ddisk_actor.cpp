@@ -457,6 +457,9 @@ namespace {
             PendingPersistentBufferEvents.pop();
             RejectQuery(*ev, NKikimrBlobStorage::NDDisk::TReplyStatus::ERROR, GetBrokenReason());
         }
+        // An unfinished restore never resumes, and its candidates can take gigabytes.
+        PersistentBufferRestoreRecords.clear();
+        PersistentBufferRestoreChunks.clear();
 
         // Complete actor-owned fallback operations immediately. Submitted io_uring operations
         // post their result events later; the actor normalizes those to ERROR because Broken is

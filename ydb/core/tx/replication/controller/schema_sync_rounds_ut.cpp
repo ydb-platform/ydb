@@ -2029,10 +2029,24 @@ Y_UNIT_TEST_SUITE(SchemaSyncRounds) {
         env.WaitFor([&] { return env.Describe().GetSchemaSync().GetObjectCount() == 1 && StoredDatabaseIdentity(env); },
             "adopted with an identity");
 
-        // The catalog of a controller from before identities: the first identity needs the replicated topic's consumer.
-        SetStoredDatabaseIdentity(env, "");
-        ClearStoredRootIdentities(env);
-        env.RebootController();
+        // Paused, nothing polls: the catalog loses its identities as one from before identities were stored.
+        NKikimrSchemeOp::TReplicationDescription resume;
+        resume.MutableState()->MutableStandBy();
+        // The scheme shard still holds the first pause.
+        UNIT_ASSERT_VALUES_EQUAL(env.AlterReplication(resume), NKikimrScheme::StatusAccepted);
+        UNIT_ASSERT_VALUES_EQUAL(env.AlterReplication(pause), NKikimrScheme::StatusAccepted);
+        env.WaitFor([&] { return env.Describe().GetState().HasPaused(); }, "paused again");
+        for (int attempt = 0; attempt < 10 && (attempt == 0 || StoredDatabaseIdentity(env)); ++attempt) {
+            SetStoredDatabaseIdentity(env, ""); // a round in flight before the pause may write it back
+            ClearStoredRootIdentities(env);
+            env.RebootController();
+            Sleep(TDuration::Seconds(2));
+        }
+        UNIT_ASSERT_VALUES_EQUAL(StoredDatabaseIdentity(env), "");
+        UNIT_ASSERT_VALUES_EQUAL(StoredRootIdentities(env), "");
+
+        // The first identity needs the replicated topic's consumer.
+        UNIT_ASSERT_VALUES_EQUAL(env.AlterReplication(resume), NKikimrScheme::StatusAccepted);
         env.WaitFor([&] {
             desc = env.Describe();
             return StoredDatabaseIdentity(env) || desc.GetSchemaSync().GetRoundIssue().Contains("not adopted");

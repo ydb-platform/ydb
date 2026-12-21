@@ -1085,7 +1085,7 @@ void ExecuteConcat(TTestContext &tc, const TString &newKey, const TDeque<TString
 
 
 template <NKikimrKeyValue::Statuses::ReplyStatus ExpectedStatus = NKikimrKeyValue::Statuses::RSTATUS_OK>
-void ExecuteRead(TTestContext &tc, const TString &key, const TString &expectedValue, ui32 offset, ui32 size,
+void ExecuteRead(TTestContext &tc, const TString &key, const TString &expectedValue, ui64 offset, ui32 size,
         ui64 lock_generation, ui64 limit_bytes=0)
 {
     TDesiredPair<TEvKeyValue::TEvRead> dp;
@@ -1220,6 +1220,20 @@ Y_UNIT_TEST(TestBasicWriteRead) {
         tc.Prepare(dispatchName, setup, activeZone);
         ExecuteWrite(tc, {{"key", "value"}}, 0, 2, NKikimrKeyValue::Priorities::PRIORITY_REALTIME);
         ExecuteRead(tc, "key", "value", 0, 0, 0);
+    });
+}
+
+Y_UNIT_TEST(TestBasicWriteReadWithOffset) {
+    TTestContext tc;
+    RunTestWithReboots(tc.TabletIds, [&]() {
+        return tc.InitialEventsFilter.Prepare();
+    }, [&](const TString &dispatchName, std::function<void(TTestActorRuntime&)> setup, bool &activeZone) {
+        TFinalizer finalizer(tc);
+        tc.Prepare(dispatchName, setup, activeZone);
+        ExecuteWrite(tc, {{"key", "value"}}, 0, 2, NKikimrKeyValue::Priorities::PRIORITY_REALTIME);
+        ExecuteRead(tc, "key", "lue", 2, 0, 0);
+        ExecuteRead(tc, "key", "al", 1, 2, 0);
+        ExecuteRead<NKikimrKeyValue::Statuses::RSTATUS_NOT_FOUND>(tc, "missing", "", (1ULL << 32) + 3, 0, 0);
     });
 }
 

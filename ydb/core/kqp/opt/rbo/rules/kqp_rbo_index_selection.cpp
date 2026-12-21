@@ -139,10 +139,11 @@ double EstimateAccessPathCost(const TReadCandidate& candidate, double mainRows) 
     return traceCost;
 }
 
-bool EstimateCandidateCosts(TVector<TReadCandidate>& candidates, TOpRead& read, const std::shared_ptr<TTreeNode>& predicate,
-                            double mainRows, TRBOContext& rboCtx, TPlanProps& props) {
-    if (mainRows <= 0 || !predicate) {
-        return false;
+namespace {
+
+std::shared_ptr<TOptimizerStatistics> BuildAccessPathStatistics(TOpRead& read, double mainRows, TRBOContext& rboCtx, TPlanProps& props) {
+    if (mainRows <= 0) {
+        return nullptr;
     }
 
     // The rule does not require plan metadata. A plan-wide pass has usually computed it, and computing it again would map the
@@ -150,17 +151,31 @@ bool EstimateCandidateCosts(TVector<TReadCandidate>& candidates, TOpRead& read, 
     if (!read.Props.Metadata) {
         const auto& columns = read.GetColumns();
         if (std::any_of(columns.begin(), columns.end(), [&](TInfoUnitId id) { return props.ColumnLineage.Find(id) != nullptr; })) {
-            return false;
+            return nullptr;
         }
         read.ComputeMetadata(rboCtx, props);
         if (!read.Props.Metadata) {
-            return false;
+            return nullptr;
         }
     }
 
     auto stats = std::make_shared<TOptimizerStatistics>(BuildOptimizerStatistics(read, props.ColumnLineage, false, rboCtx.TypeCtx));
-
     stats->Nrows = mainRows;
+    return stats;
+}
+
+} // anonymous namespace
+
+bool EstimateCandidateCosts(TVector<TReadCandidate>& candidates, TOpRead& read, const std::shared_ptr<TTreeNode>& predicate,
+                            double mainRows, TRBOContext& rboCtx, TPlanProps& props) {
+    if (!predicate) {
+        return false;
+    }
+
+    const auto stats = BuildAccessPathStatistics(read, mainRows, rboCtx, props);
+    if (!stats) {
+        return false;
+    }
 
     TPredicateSelectivityComputer computer(stats);
     const double selTotal = computer.ComputeSelectivity(predicate);
@@ -184,6 +199,29 @@ bool EstimateCandidateCosts(TVector<TReadCandidate>& candidates, TOpRead& read, 
     }
 
     return true;
+}
+
+TVector<TMaybe<double>> EstimatePredicateSelectivities(const TVector<std::shared_ptr<TTreeNode>>& predicates, TOpRead& read,
+                                                       double mainRows, TRBOContext& rboCtx, TPlanProps& props) {
+    TVector<TMaybe<double>> result(predicates.size());
+
+    if (std::none_of(predicates.begin(), predicates.end(), [](const auto& predicate) { return !!predicate; })) {
+        return result;
+    }
+
+    const auto stats = BuildAccessPathStatistics(read, mainRows, rboCtx, props);
+    if (!stats) {
+        return result;
+    }
+
+    TPredicateSelectivityComputer computer(stats);
+    for (size_t i = 0; i < predicates.size(); ++i) {
+        if (predicates[i]) {
+            result[i] = std::min(1.0, computer.ComputeSelectivity(predicates[i]));
+        }
+    }
+
+    return result;
 }
 
 void LogCandidates(const TVector<TReadCandidate>& candidates, const TVector<size_t>& order, bool costBased) {

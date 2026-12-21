@@ -19,6 +19,7 @@ SRCS(
     type_ann_yql.cpp
     type_ann_yql_aggregation.cpp
     type_ann_yql_flatten.cpp
+    type_ann_yql_group_by.cpp
     type_ann_yql_projection.cpp
     type_ann_yql_without.cpp
     type_ann_match_recognize.cpp

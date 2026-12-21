@@ -1,0 +1,5 @@
+SELECT
+    ListTop(items, 2UL) AS value
+FROM
+    Input
+;

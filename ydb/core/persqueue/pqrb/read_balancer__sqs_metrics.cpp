@@ -108,22 +108,6 @@ ui64 GetTimelagMetricMs(const TTabletLabeledCountersBase& metrics, EClientLabele
     return value < now ? now - value : 0;
 }
 
-void SetHistogram(
-    NMonitoring::THistogramPtr& counter,
-    TConstArrayRef<ui64> values,
-    const NMonitoring::TBucketBounds& bounds
-) {
-    if (!counter || values.size() != bounds.size() + 1) {
-        return;
-    }
-
-    counter->Reset();
-    for (size_t i = 0; i < bounds.size(); ++i) {
-        counter->Collect(bounds[i], values[i]);
-    }
-    counter->Collect(Max<double>(), values[values.size() - 1]);
-}
-
 NMonitoring::TDynamicCounterPtr GetSqsQueueCountersRoot(
     const NMonitoring::TDynamicCounterPtr& countersRoot,
     const TString& account,
@@ -256,9 +240,9 @@ void InitSqsLeaderCounters(
     counters.SendMessage_Count = MakeSqsCounter(root, "SendMessage_Count", true, true);
     counters.SendMessage_BytesWritten = MakeSqsCounter(root, "SendMessage_BytesWritten", true, true);
 
-    counters.MessagesCount = MakeSqsCounter(root, "MessagesCount", false, true);
-    counters.InflyMessagesCount = MakeSqsCounter(root, "InflyMessagesCount", false, true);
-    counters.OldestMessageAgeSeconds = MakeSqsCounter(root, "OldestMessageAgeSeconds", false, true);
+    counters.MessagesCount = TShadowCounter(MakeSqsCounter(root, "MessagesCount", false, true));
+    counters.InflyMessagesCount = TShadowCounter(MakeSqsCounter(root, "InflyMessagesCount", false, true));
+    counters.OldestMessageAgeSeconds = TShadowCounter(MakeSqsCounter(root, "OldestMessageAgeSeconds", false, true));
 
     counters.ReceiveMessageImmediate_Duration = MakeSqsHistogram(root, "ReceiveMessageImmediate_Duration", DurationBucketsMs, true);
 
@@ -273,10 +257,8 @@ void InitYmqLeaderCounters(
 ) {
     counters.MessagesPurged = MakeYmqCounter(root, YmqQueueCounterName("purged_count_per_second"), true);
     counters.MessageReceiveAttempts = MakeYmqHistogram(root, YmqQueueCounterName("receive_attempts_count_rate"), MLP_LOCKS_BOUNDS);
-    counters.ClientMessageProcessing_Duration = MakeYmqHistogram(
-        root, YmqQueueCounterName("client_processing_duration_milliseconds"), SLOW_LATENCY_BOUNDS);
-    counters.MessageReside_Duration = MakeYmqHistogram(
-        root, YmqQueueCounterName("reside_duration_milliseconds"), SLOW_LATENCY_BOUNDS);
+    counters.ClientMessageProcessing_Duration = MakeYmqHistogram(root, YmqQueueCounterName("client_processing_duration_milliseconds"), SLOW_LATENCY_BOUNDS);
+    counters.MessageReside_Duration = MakeYmqHistogram(root, YmqQueueCounterName("reside_duration_milliseconds"), SLOW_LATENCY_BOUNDS);
 
     counters.DeleteMessage_Count = MakeYmqCounter(root, YmqQueueCounterName("deleted_count_per_second"), true);
     counters.ReceiveMessage_EmptyCount = MakeYmqCounter(root, YmqQueueCounterName("empty_receive_attempts_count_per_second"), true);
@@ -287,81 +269,129 @@ void InitYmqLeaderCounters(
     counters.SendMessage_Count = MakeYmqCounter(root, YmqQueueCounterName("sent_count_per_second"), true);
     counters.SendMessage_BytesWritten = MakeYmqCounter(root, YmqQueueCounterName("sent_bytes_per_second"), true);
 
-    counters.MessagesCount = MakeYmqCounter(root, YmqQueueCounterName("stored_count"), false);
-    counters.InflyMessagesCount = MakeYmqCounter(root, YmqQueueCounterName("inflight_count"), false);
-    counters.OldestMessageAgeSeconds = MakeYmqCounter(root, YmqQueueCounterName("oldest_age_milliseconds"), false);
+    counters.MessagesCount = TShadowCounter(MakeYmqCounter(root, YmqQueueCounterName("stored_count"), false));
+    counters.InflyMessagesCount = TShadowCounter(MakeYmqCounter(root, YmqQueueCounterName("inflight_count"), false));
+    counters.OldestMessageAgeSeconds = TShadowCounter(MakeYmqCounter(root, YmqQueueCounterName("oldest_age_milliseconds"), false));
 
     for (const auto& action : YmqQueueProxyActions) {
         InitYmqActionCounters(counters, root, action);
     }
 }
 
+// A restarted partition counts its cumulative values from zero.
+ui64 CumulativeDeriv(ui64 previous, ui64 current) {
+    return current >= previous ? current - previous : current;
+}
+
+void AddDeriv(const NMonitoring::TDynamicCounters::TCounterPtr& counter, ui64 previous, ui64 current) {
+    if (const ui64 growth = CumulativeDeriv(previous, current); counter && growth > 0) {
+        counter->Add(growth);
+    }
+}
+
+// Empty previous values are zeros.
+void CollectDeriv(const NMonitoring::THistogramPtr& histogram, const NMonitoring::TBucketBounds& bounds, TConstArrayRef<ui64> previous, TConstArrayRef<ui64> current) {
+    if (!histogram || current.size() != bounds.size() + 1 || (!previous.empty() && previous.size() != current.size())) {
+        return;
+    }
+    for (size_t i = 0; i < current.size(); ++i) {
+        if (const ui64 growth = CumulativeDeriv(previous.empty() ? 0 : previous[i], current[i]); growth > 0) {
+            histogram->Collect(i < bounds.size() ? bounds[i] : Max<double>(), growth);
+        }
+    }
+}
+
+TTopicSqsPartitionMetrics MakePartitionMetrics(const NKikimrPQ::TAggregatedCounters::TMLPConsumerCounters& consumerCounters) {
+    const auto& counters = consumerCounters.GetCountersValues();
+    return {
+        .MessageLocks = TVector<ui64>(consumerCounters.GetMessageLocksValues().begin(), consumerCounters.GetMessageLocksValues().end()),
+        .MessageLockingDuration = TVector<ui64>(consumerCounters.GetMessageLockingDurationValues().begin(), consumerCounters.GetMessageLockingDurationValues().end()),
+        .WaitingLockingDuration = TVector<ui64>(consumerCounters.GetWaitingLockingDurationValues().begin(), consumerCounters.GetWaitingLockingDurationValues().end()),
+        .MovedToDLQ = consumerCounters.GetDeletedByMovedToDLQ(),
+        .Purged = counters.size() > METRIC_PURGED_COUNT ? counters.Get(METRIC_PURGED_COUNT) : 0,
+    };
+}
+
 } // namespace
+
+TShadowCounter::TShadowCounter(::NMonitoring::TDynamicCounters::TCounterPtr counter)
+    : Counter_(std::move(counter))
+{
+}
+
+void TShadowCounter::Set(i64 value) {
+    Counter_->Add(value - std::exchange(Written_, value));
+}
 
 bool TTopicSqsMetricsHandler::IsApplicable(const NKikimrPQ::TPQTabletConfig& tabletConfig) {
     return tabletConfig.GetSqsExportMetrics() && !tabletConfig.GetSqsQueueName().empty();
 }
 
-TTopicSqsMetricsHandler::TTopicSqsMetricsHandler(const NKikimrPQ::TPQTabletConfig& tabletConfig, const NActors::TActorContext& ctx) {
+TTopicSqsMetricsHandler::TTopicSqsMetricsHandler(const NKikimrPQ::TPQTabletConfig& tabletConfig, const NActors::TActorContext& ctx)
+    : Account_(tabletConfig.GetSqsAccountName())
+    , QueueName_(tabletConfig.GetSqsQueueName())
+    , FolderId_(tabletConfig.GetSqsFolderId())
+    , Backend_(FolderId_.empty() ? ETopicSqsCountersBackend::Sqs : ETopicSqsCountersBackend::Ymq)
+{
     YDB_LOG_ENSURE(IsApplicable(tabletConfig),
         {"sqsQueue", tabletConfig.GetSqsQueueName()},
         {"sqsExportMetrics", tabletConfig.GetSqsExportMetrics()});
 
-    const TString& account = tabletConfig.GetSqsAccountName();
-    const TString& queueName = tabletConfig.GetSqsQueueName();
-    const TString& folderId = tabletConfig.GetSqsFolderId();
-    const auto& cfg = AppData(ctx)->SqsConfig;
-
-    Backend_ = folderId.empty() ? ETopicSqsCountersBackend::Sqs : ETopicSqsCountersBackend::Ymq;
-
     if (Backend_ == ETopicSqsCountersBackend::Sqs) {
-        const auto root = GetSqsQueueCountersRoot(AppData(ctx)->Counters, account, queueName);
-        InitSqsLeaderCounters(Counters_, root, cfg);
+        const auto root = GetSqsQueueCountersRoot(AppData(ctx)->Counters, Account_, QueueName_);
+        InitSqsLeaderCounters(Counters_, root, AppData(ctx)->SqsConfig);
     } else {
-        const auto root = GetYmqQueueCountersRoot(AppData(ctx)->Counters, account, folderId, queueName);
+        const auto root = GetYmqQueueCountersRoot(AppData(ctx)->Counters, Account_, FolderId_, QueueName_);
         InitYmqLeaderCounters(Counters_, root);
     }
 }
 
-void TTopicSqsMetricsHandler::Update(
-    const TTabletLabeledCountersBase& clientLabeledCounters,
-    const TTabletLabeledCountersBase& mlpConsumerLabeledCounters,
-    TConstArrayRef<ui64> messageLockAttemptsValues,
-    TConstArrayRef<ui64> messageLockingDurationValues,
-    TConstArrayRef<ui64> waitingLockingDurationValues,
-    ui64 deletedByMovedToDlq
-) {
-    const ui64 messagesCount = GetLabeledMetric(clientLabeledCounters, METRIC_TOTAL_COMMIT_MESSAGE_LAG);
+bool TTopicSqsMetricsHandler::NeedsRecreation(const NKikimrPQ::TPQTabletConfig& tabletConfig) const {
+    return Account_ != tabletConfig.GetSqsAccountName() || QueueName_ != tabletConfig.GetSqsQueueName() || FolderId_ != tabletConfig.GetSqsFolderId();
+}
+
+void TTopicSqsMetricsHandler::UpdatePartition(ui32 partitionId, const NKikimrPQ::TAggregatedCounters::TMLPConsumerCounters& consumerCounters) {
+    TTopicSqsPartitionMetrics current = MakePartitionMetrics(consumerCounters);
+    const auto [it, inserted] = PartitionMetrics_.try_emplace(partitionId);
+    if (!inserted) { // values of a partition seen for the first time (e.g. after a PQRB restart) only set the baseline
+        const TTopicSqsPartitionMetrics& previous = it->second;
+        CollectDeriv(Counters_.MessageReceiveAttempts, MLP_LOCKS_BOUNDS, previous.MessageLocks, current.MessageLocks);
+        CollectDeriv(Counters_.ClientMessageProcessing_Duration, SLOW_LATENCY_BOUNDS, previous.MessageLockingDuration, current.MessageLockingDuration);
+        CollectDeriv(Counters_.MessageReside_Duration, SLOW_LATENCY_BOUNDS, previous.WaitingLockingDuration, current.WaitingLockingDuration);
+        AddDeriv(Counters_.MessagesMovedToDLQ, previous.MovedToDLQ, current.MovedToDLQ);
+        AddDeriv(Counters_.MessagesPurged, previous.Purged, current.Purged);
+    }
+    it->second = std::move(current);
+}
+
+void TTopicSqsMetricsHandler::AddUnreportedPartition(ui32 partitionId) {
+    PartitionMetrics_.try_emplace(partitionId);
+}
+
+TTopicSqsMetricsHandler::~TTopicSqsMetricsHandler() {
+    for (auto* gauge : {&Counters_.MessagesCount, &Counters_.InflyMessagesCount, &Counters_.OldestMessageAgeSeconds}) {
+        if (*gauge) {
+            gauge->Set(0);
+        }
+    }
+}
+
+void TTopicSqsMetricsHandler::Update(const TTabletLabeledCountersBase& clientLabeledCounters, const TTabletLabeledCountersBase& mlpConsumerLabeledCounters) {
+    const ui64 messagesCount = GetLabeledMetric(mlpConsumerLabeledCounters, EMLPConsumerLabeledCounters::METRIC_MESSAGE_COUNT);
     const ui64 inflightMessagesCount = GetLabeledMetric(mlpConsumerLabeledCounters, METRIC_INFLIGHT_LOCKED_COUNT);
     const ui64 committedReadLagMs = GetTimelagMetricMs(clientLabeledCounters, METRIC_COMMIT_WRITE_TIME);
 
     if (Counters_.MessagesCount) {
-        Counters_.MessagesCount->Set(messagesCount);
+        Counters_.MessagesCount.Set(messagesCount);
     }
     if (Counters_.InflyMessagesCount) {
-        Counters_.InflyMessagesCount->Set(inflightMessagesCount);
+        Counters_.InflyMessagesCount.Set(inflightMessagesCount);
     }
     if (Counters_.OldestMessageAgeSeconds) {
         const ui64 oldestMessageAge = Backend_ == ETopicSqsCountersBackend::Sqs
             ? committedReadLagMs / 1000
             : committedReadLagMs;
-        Counters_.OldestMessageAgeSeconds->Set(oldestMessageAge);
-    }
-    SetHistogram(Counters_.MessageReceiveAttempts, messageLockAttemptsValues, MLP_LOCKS_BOUNDS);
-    SetHistogram(Counters_.ClientMessageProcessing_Duration, messageLockingDurationValues, SLOW_LATENCY_BOUNDS);
-    SetHistogram(Counters_.MessageReside_Duration, waitingLockingDurationValues, SLOW_LATENCY_BOUNDS);
-    if (Counters_.MessagesMovedToDLQ) {
-        Counters_.MessagesMovedToDLQ->Set(deletedByMovedToDlq);
-    }
-    if (Counters_.MessagesPurged) {
-        const ui64 purgedMessageCount = GetLabeledMetric(mlpConsumerLabeledCounters, METRIC_PURGED_COUNT);
-        const ui64 delta = purgedMessageCount >= PreviousPurgedMessageCount_
-            ? purgedMessageCount - PreviousPurgedMessageCount_
-            : purgedMessageCount;
-        if (delta > 0) {
-            Counters_.MessagesPurged->Add(delta);
-        }
-        PreviousPurgedMessageCount_ = purgedMessageCount;
+        Counters_.OldestMessageAgeSeconds.Set(oldestMessageAge);
     }
     FlushPendingActionMetrics();
 }

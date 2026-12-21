@@ -6,6 +6,7 @@
 #include <ydb/core/formats/arrow/arrow_helpers.h>
 #include <ydb/core/formats/arrow/program/collection.h>
 #include <ydb/core/formats/arrow/program/execution.h>
+#include <ydb/library/conclusion/verify/verify.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::TX_COLUMNSHARD
 
@@ -30,7 +31,7 @@ const THashSet<ui32>& TProgramContainer::GetEarlyFilterColumns() const {
 }
 
 TConclusionStatus TProgramContainer::Init(
-    const NArrow::NSSA::IColumnResolver& columnResolver, const NKikimrSSA::TProgram& programProto) noexcept {
+    const NArrow::NSSA::IColumnResolver& columnResolver, const NKikimrSSA::TProgram& programProto) try {
     ProgramProto = programProto;
     if (IS_DEBUG_LOG_ENABLED(NKikimrServices::TX_COLUMNSHARD)) {
         TString out;
@@ -61,10 +62,12 @@ TConclusionStatus TProgramContainer::Init(
         {"event", "program_parsed"},
         {"result", DebugString()});
     return TConclusionStatus::Success();
+} catch (const NConclusion::TVerifyFailedException& e) {
+    return TConclusionStatus::Fail(e.what());
 }
 
 TConclusionStatus TProgramContainer::Init(
-    const NArrow::NSSA::IColumnResolver& columnResolver, const NKikimrSSA::TOlapProgram& olapProgramProto) noexcept {
+    const NArrow::NSSA::IColumnResolver& columnResolver, const NKikimrSSA::TOlapProgram& olapProgramProto) try {
     NKikimrSSA::TProgram programProto;
     if (!programProto.ParseFromString(olapProgramProto.GetProgram())) {
         return TConclusionStatus::Fail("Can't parse TProgram protobuf");
@@ -84,10 +87,12 @@ TConclusionStatus TProgramContainer::Init(
         return initStatus;
     }
     return TConclusionStatus::Success();
+} catch (const NConclusion::TVerifyFailedException& e) {
+    return TConclusionStatus::Fail(e.what());
 }
 
 TConclusionStatus TProgramContainer::Init(
-    const NArrow::NSSA::IColumnResolver& columnResolver, NKikimrSchemeOp::EOlapProgramType programType, TString serializedProgram) noexcept {
+    const NArrow::NSSA::IColumnResolver& columnResolver, NKikimrSchemeOp::EOlapProgramType programType, TString serializedProgram) {
     Y_ABORT_UNLESS(serializedProgram);
     Y_ABORT_UNLESS(!OverrideProcessingColumnsVector);
 

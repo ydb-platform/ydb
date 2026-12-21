@@ -28,6 +28,7 @@
 #include <util/digest/numeric.h>
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <deque>
 #include <mutex>
@@ -140,6 +141,10 @@ public:
     void Add(TDataDecompressionInfoPtr<UseMigrationProtocol> info, i64 decompressedSize, size_t messagesCount = 1);
     void OnUserRetrievedEvent() const;
 
+    const auto& GetCounters() const {
+        return Counters;
+    }
+
 private:
     struct TCounter {
         i64 DecompressedSize = 0;
@@ -250,6 +255,9 @@ public:
     using TPtr = std::shared_ptr<TDataDecompressionInfo<UseMigrationProtocol>>;
     using TMessage = typename TADataReceivedEvent<UseMigrationProtocol>::TMessage;
     using TCompressedMessage = typename TADataReceivedEvent<UseMigrationProtocol>::TCompressedMessage;
+
+    // Set before tasks are planned; zero without metrics.
+    std::chrono::steady_clock::time_point ReceivedAt;
 
     struct TDecompressedData {
         std::vector<TMessage> Messages;
@@ -1456,7 +1464,7 @@ private:
 
     // TODO(qyryq) Is it possible to revert back to the approach without TLockFreeQueue?
     // void OnDirectReadDone(Ydb::Topic::StreamDirectReadMessage::DirectReadResponse&&, TDeferredActions<false>&);
-    void OnDirectReadDone(std::shared_ptr<TLockFreeQueue<Ydb::Topic::StreamDirectReadMessage::DirectReadResponse>>); //, TDeferredActions<false>&);
+    void OnDirectReadDone(std::shared_ptr<TLockFreeQueue<TDirectReadResponse>>); //, TDeferredActions<false>&);
 
     void StopPartitionSession(TPartitionSessionId);
     void StopPartitionSessionImpl(TIntrusivePtr<TPartitionStreamImpl<false>>, bool graceful, TDeferredActions<false>&);

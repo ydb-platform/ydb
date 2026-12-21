@@ -45,6 +45,7 @@ namespace NKikimr {
             ESyncStatus LastSyncStatus = TSyncStatusVal::Unknown;
             TSyncState SyncState = {};
             TInstant SchTime = {};
+            TMonotonic SchTimeMonotonic = {};
             TInstant LastTry = {};
             TInstant LastGood = {};
 
@@ -69,6 +70,9 @@ namespace NKikimr {
         ////////////////////////////////////////////////////////////////////////
         struct TPeerGuidInfo {
             NKikimrBlobStorage::TSyncGuidInfo Info;
+            // load the Final GUID from the recovery log at startup
+            // update it when queuing a peer GUID commit on a writable VDisk
+            ui64 FinalGuidForReply = 0;
 
             void Serialize(NKikimrVDiskData::TSyncerVDiskEntry &pb) const;
             void Parse(const NKikimrVDiskData::TSyncerVDiskEntry &pb);
@@ -184,6 +188,8 @@ namespace NKikimr {
         void ApplyChanges(
             const TVDiskID& vDiskId,
             const NSyncer::TPeerSyncState& peerSyncState,
+            TInstant now,
+            TMonotonic monotonicNow,
             TDuration syncTimeInterval);
     };
 

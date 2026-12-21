@@ -5,12 +5,15 @@
 #include <ydb/core/protos/change_exchange.pb.h>
 #include <ydb/core/protos/grpc_pq_old.pb.h>
 #include <ydb/core/protos/msgbus_pq.pb.h>
+#include <ydb/core/protos/pqconfig.pb.h>
 #include <ydb/core/protos/replication.pb.h>
 #include <ydb/core/protos/tx_datashard.pb.h>
 #include <ydb/core/tx/datashard/change_record.h>
 #include <ydb/core/tx/datashard/change_record_cdc_serializer.h>
 #include <ydb/library/aclib/user_context.h>
 #include <ydb/library/testlib/helpers.h>
+#include <ydb/public/api/protos/ydb_issue_message.pb.h>
+#include <ydb/public/api/protos/ydb_status_codes.pb.h>
 
 #include <contrib/libs/zstd/include/zstd.h>
 
@@ -31,6 +34,25 @@ namespace NKikimr::NReplication::NService {
 using TFamily = NKikimrReplication::TSchemaChange::TFamily;
 
 namespace {
+
+NJson::TJsonValue SerializeChecksumRecord(TChangeRecord::EKind kind, const google::protobuf::Message& body) {
+    auto record = NDataShard::TChangeRecordBuilder(kind).WithOrder(1).WithBody(body.SerializeAsString()).Build();
+    THolder<NDataShard::IChangeRecordSerializer> serializer(NDataShard::CreateChangeRecordSerializer({
+        .StreamFormat = NKikimrSchemeOp::ECdcStreamFormatJson,
+        .StreamMode = NKikimrSchemeOp::ECdcStreamModeUpdate,
+    }));
+
+    NKikimrClient::TPersQueuePartitionRequest::TCmdWrite command;
+    serializer->Serialize(command, *record);
+    UNIT_ASSERT_VALUES_EQUAL(command.HasSchemaChange(), kind == TChangeRecord::EKind::CdcChecksumCheckpoint);
+
+    NKikimrPQClient::TDataChunk chunk;
+    UNIT_ASSERT(chunk.ParseFromString(command.HasSchemaChange() ? command.GetSchemaChange().GetData() : command.GetData()));
+
+    NJson::TJsonValue json;
+    UNIT_ASSERT(NJson::ReadJsonTree(chunk.GetData(), &json));
+    return json;
+}
 
 auto MakeIndexSchemaChangeRecord(TStringBuf indexes = {}) {
     TStringBuilder body;
@@ -656,6 +678,136 @@ Y_UNIT_TEST_SUITE(JsonChangeRecord) {
         UNIT_ASSERT_VALUES_EQUAL(record->GetKind(), TChangeRecord::EKind::CdcHeartbeat);
         UNIT_ASSERT_VALUES_EQUAL(record->GetStep(), 10);
         UNIT_ASSERT_VALUES_EQUAL(record->GetTxId(), 20);
+    }
+
+    Y_UNIT_TEST(ChecksumControlRoundTrip) {
+        NKikimrChangeExchange::TCdcChecksumCheckpoint checkpoint;
+        auto* metadata = checkpoint.MutableMeta();
+        metadata->MutableTableId()->SetOwnerId(42);
+        metadata->MutableTableId()->SetLocalId(17);
+        metadata->SetSnapshotStep(100);
+        metadata->SetSnapshotTxId(20);
+        metadata->SetAlgorithm("CityHash64");
+        metadata->SetAlgorithmVersion(1);
+        NKikimrChangeExchange::TCdcChecksumResult terminal;
+        *terminal.MutableMeta() = *metadata;
+        terminal.SetStatus(Ydb::StatusIds::SUCCESS);
+        terminal.MutableChecksum()->SetRowCount(7);
+        terminal.MutableChecksum()->SetHash("0123456789ABCDEF");
+        for (const bool result : {false, true}) {
+            const auto json = result
+                ? SerializeChecksumRecord(TChangeRecord::EKind::CdcChecksumResult, terminal)
+                : SerializeChecksumRecord(TChangeRecord::EKind::CdcChecksumCheckpoint, checkpoint);
+            const auto& value = json[result ? "checksum_result" : "checksum_checkpoint"];
+            for (const auto* removed : { "id", "table", "schema", "snapshot", "partitions", "partition_count", "version" }) {
+                UNIT_ASSERT(!value.Has(removed));
+            }
+            UNIT_ASSERT_VALUES_EQUAL(value["ts"][0].GetUInteger(), 100);
+            UNIT_ASSERT_VALUES_EQUAL(value["ts"][1].GetUInteger(), 20);
+            auto record = TChangeRecordBuilder().WithBody(NJson::WriteJson(json)).Build();
+            UNIT_ASSERT_VALUES_EQUAL(record->GetKind(), result
+                ? TChangeRecord::EKind::CdcChecksumResult
+                : TChangeRecord::EKind::CdcChecksumCheckpoint);
+            UNIT_ASSERT_VALUES_EQUAL(record->GetStep(), 100);
+            UNIT_ASSERT_VALUES_EQUAL(record->GetTxId(), 20);
+            NKikimrReplication::TSchemaChange parsed;
+            TString error;
+            UNIT_ASSERT_C(record->TryGetSchemaChange(parsed, error), error);
+            UNIT_ASSERT_VALUES_EQUAL(parsed.HasChecksumCheckpoint(), !result);
+            UNIT_ASSERT(!(result ? parsed.GetChecksumResult().GetMeta() : parsed.GetChecksumCheckpoint().GetMeta()).HasTableId());
+            UNIT_ASSERT_VALUES_EQUAL(parsed.HasChecksumResult(), result);
+            if (result) {
+                UNIT_ASSERT_VALUES_EQUAL(value["status"].GetString(), "SUCCESS");
+                UNIT_ASSERT_VALUES_EQUAL(
+                    parsed.GetChecksumResult().GetChecksum().SerializeAsString(), terminal.GetChecksum().SerializeAsString());
+            }
+        }
+    }
+
+    Y_UNIT_TEST(RejectMalformedChecksumControls) {
+        NKikimrChangeExchange::TCdcChecksumResult control;
+        control.MutableMeta()->SetSnapshotStep(100);
+        control.MutableMeta()->SetSnapshotTxId(20);
+        control.SetStatus(Ydb::StatusIds::SUCCESS);
+        control.MutableChecksum()->SetHash("0123456789ABCDEF");
+        const auto valid = SerializeChecksumRecord(TChangeRecord::EKind::CdcChecksumResult, control);
+        for (ui32 mutation = 0; mutation < 13; ++mutation) {
+            auto json = valid;
+            auto& value = json["checksum_result"];
+            switch (mutation) {
+                case 0:
+                    value.EraseValue("algorithm_version");
+                    break;
+                case 1:
+                    value["ts"] = "100:20";
+                    break;
+                case 2:
+                    value["hash"] = "0123456789abcdef";
+                    break;
+                case 3: value["row_count"] = -1; break;
+            case 4: json["checksum_checkpoint"] = value; break;
+            case 5:
+                value["status"] = "STATUS_CODE_UNSPECIFIED";
+                break;
+            case 6:
+                value["status"] = 400000;
+                break;
+            case 7:
+                value["status"] = "UNKNOWN_STATUS";
+                break;
+            case 8:
+                value["ts"][0] = 0;
+                break;
+            case 9:
+                value["ts"][1] = -1;
+                break;
+            case 10:
+                value["algorithm"] = "UnknownHash";
+                break;
+            case 11:
+                value["algorithm_version"] = 2;
+                break;
+            case 12:
+                value["algorithm"] = "CityHash128"; // The hash is only 16 digits.
+                break;
+            }
+            auto record = TChangeRecordBuilder().WithBody(NJson::WriteJson(json)).Build();
+            NKikimrReplication::TSchemaChange parsed;
+            TString error;
+            UNIT_ASSERT(!record->TryGetSchemaChange(parsed, error));
+            UNIT_ASSERT(!error.empty());
+        }
+    }
+
+    Y_UNIT_TEST(ChecksumFailureStatuses) {
+        for (const auto status : {
+            Ydb::StatusIds::ABORTED,
+            Ydb::StatusIds::CANCELLED,
+            Ydb::StatusIds::TIMEOUT,
+            Ydb::StatusIds::UNAVAILABLE,
+            Ydb::StatusIds::PRECONDITION_FAILED,
+        }) {
+            NKikimrChangeExchange::TCdcChecksumResult control;
+            control.MutableMeta()->SetSnapshotStep(Max<ui64>());
+            control.MutableMeta()->SetSnapshotTxId(Max<ui64>());
+            control.SetStatus(status);
+            control.AddIssues()->set_message("Source checksum failed");
+            const auto json = SerializeChecksumRecord(TChangeRecord::EKind::CdcChecksumResult, control);
+            const auto& value = json["checksum_result"];
+            UNIT_ASSERT_VALUES_EQUAL(value["status"].GetString(), Ydb::StatusIds::StatusCode_Name(status));
+            UNIT_ASSERT(!value.Has("hash"));
+            UNIT_ASSERT(!value.Has("row_count"));
+            const auto record = TChangeRecordBuilder().WithBody(NJson::WriteJson(json)).Build();
+            NKikimrReplication::TSchemaChange schema;
+            TString error;
+            UNIT_ASSERT_C(record->TryGetSchemaChange(schema, error), error);
+            UNIT_ASSERT(schema.HasChecksumResult());
+            const auto& parsed = schema.GetChecksumResult();
+            UNIT_ASSERT_VALUES_EQUAL(parsed.GetStatus(), status);
+            UNIT_ASSERT_VALUES_EQUAL(parsed.GetMeta().GetSnapshotStep(), Max<ui64>());
+            UNIT_ASSERT_VALUES_EQUAL(parsed.GetMeta().GetSnapshotTxId(), Max<ui64>());
+            UNIT_ASSERT_VALUES_EQUAL(parsed.GetIssues(0).message(), "Source checksum failed");
+        }
     }
 
     Y_UNIT_TEST(SchemaChange) {

@@ -98,6 +98,10 @@ bool TTopicKeyParser::Parse(const TExprNode& expr, TExprNode::TPtr readSettings,
                 StreamingTopicRead = readSettings->Child(i);
                 continue;
             }
+            if (readSettings->Child(i)->Head().IsAtom("consumer")) {
+                Consumer = readSettings->Child(i);
+                continue;
+            }
         }
     }
 

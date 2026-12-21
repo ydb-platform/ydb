@@ -139,7 +139,7 @@ TExprNode::TPtr ConvertToPhysical(const TVector<TIntrusivePtr<TOpRoot>>& roots, 
                 carrierColumn = table.Metadata->KeyColumnNames.front();
             }
             TPhysicalSourceBuilder builder(opRead, ctx, opRead.Pos, names, root->PlanProps.InfoUnitRegistry,
-                table.Metadata->Kind == NYql::EKikimrTableKind::SysView, std::move(carrierColumn));
+                table.Metadata->Kind == NYql::EKikimrTableKind::SysView, std::move(carrierColumn), config.MaxSequentialReadsInFlight.Get());
             if (olapAggregate) {
                 builder.WithOlapAggregate(*olapAggregate);
             } else if (const auto* olapDistinct = olapDistincts.FindPtr(&opRead)) {
@@ -367,30 +367,29 @@ TExprNode::TPtr ConvertToPhysical(const TVector<TIntrusivePtr<TOpRoot>>& roots, 
                 auto* edge = root->PlanProps.GetStageInputEdge(lookup, 0);
                 Y_ENSURE(edge && IsConnection<TStreamLookupConnection>(edge->Connection()),
                     "A table lookup must be fed by a stream lookup connection");
+                TExprNode::TPtr inputType;
                 if (lookup.KeysFromInputLookup) {
                     // The output of the input lookup is passed as is: the rows it fetched are the lookup keys.
                     const auto inputLookup = CastOperator<TOpTableLookup>(lookup.GetInput());
                     const auto* leftRowType = lookupJoinLeftRowTypes.at(inputLookup.Get());
                     lookupJoinLeftRowTypes[&lookup] = leftRowType;
-                    edge->SetStreamLookupInputType(NLookupJoinBuilder::BuildKeysFromInputLookupType(
-                        *inputLookup, leftRowType, names, root->PlanProps.InfoUnitRegistry, ctx));
+                    inputType = NLookupJoinBuilder::BuildKeysFromInputLookupType(
+                        *inputLookup, leftRowType, names, root->PlanProps.InfoUnitRegistry, ctx);
                 } else {
                     auto keys = NLookupJoinBuilder::BuildLookupKeys(lookup, stageBodies.at(inputStageId).AsNarrow(ctx), ctx, names);
                     stageBodies[inputStageId] = NPhysicalConvertionUtils::TStageBody::Narrow(keys.InputStage);
-                    edge->SetStreamLookupInputType(keys.InputType);
+                    inputType = std::move(keys.InputType);
                     lookupJoinLeftRowTypes[&lookup] = keys.LeftRowType;
                 }
 
+                auto projection = NLookupJoinBuilder::BuildLookupProjection(lookup, names, root->PlanProps.InfoUnitRegistry, ctx);
+                edge->SetStreamLookupSchema(std::move(inputType), std::move(projection.Columns));
                 if (lookup.IsJoin()) {
                     YQL_CLOG(TRACE, CoreDq) << "Converted TableLookupJoin " << opStageId;
                 } else {
                     auto streamInput = Build<TCoToStream>(ctx, op->Pos).Input(currentStageBody.AsNarrow(ctx)).Done().Ptr();
-                    TVector<std::pair<TString, TString>> renames;
-                    for (const auto id : lookup.GetColumns()) {
-                        renames.emplace_back(root->PlanProps.InfoUnitRegistry.Get(id).GetColumnName(), names.Get(id));
-                    }
                     currentStageBody = NPhysicalConvertionUtils::TStageBody::Narrow(
-                        NPhysicalConvertionUtils::BuildRenameMap(streamInput, renames, ctx));
+                        NPhysicalConvertionUtils::BuildRenameMap(streamInput, projection.Renames, ctx));
 
                     YQL_CLOG(TRACE, CoreDq) << "Converted TableLookup " << opStageId;
                 }

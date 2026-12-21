@@ -810,7 +810,7 @@ bool TColumnEngineForLogs::ErasePortion(const TPortionInfo& portionInfo) {
             {"tabletId", TabletId});
         return false;
     } else {
-        Y_ABORT_UNLESS(spg.ErasePortion(portion));
+        Y_ABORT_UNLESS(spg.ErasePortionOnComplete(portion));
         return true;
     }
 }
@@ -904,24 +904,6 @@ void TColumnEngineForLogs::DoRegisterTable(const TInternalPathId pathId, TLoaded
         g->StartActualizationIndex();
         g->RefreshScheme();
     }
-}
-
-bool TColumnEngineForLogs::TestingLoad(IDbWrapper& db) {
-    {
-        TMemoryProfileGuard g("TTxInit/LoadShardingInfo");
-        if (!MutableVersionedIndex().LoadShardingInfo(db)) {
-            return false;
-        }
-    }
-
-    if (!LoadCounters(db)) {
-        return false;
-    }
-    for (auto&& [_, i] : GranulesStorage->GetTables()) {
-        i->TestingLoad(db, *this);
-    }
-    FinishLoading();
-    return true;
 }
 
 bool TColumnEngineForLogs::LoadCounters(IDbWrapper& db) {

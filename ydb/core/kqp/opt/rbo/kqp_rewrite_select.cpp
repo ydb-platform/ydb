@@ -1200,27 +1200,23 @@ void ProcessAggregations(TExprNode::TPtr lambdaToProcess, TString&& resultColNam
             distinctAggregationTraitsPostAggregate.KeyColumns.push_back(TInfoUnit(resultColName));
         }
     } else if (distinctAll) {
-        // This case covers distinct all on just columns without aggregation functions.
-        auto groupRef = GetCallable(lambda.Body().Ptr(), "YqlGroupRef");
-        TInfoUnit originalColName;
-        if (groupRef) {
-            originalColName = TInfoUnit(GetColumnNameFromGroupRef(groupRef, groupByKeysExpressionsMap));
-            resultColName = originalColName.GetFullName();
-        } else {
-            auto body = lambda.Body().Ptr();
-            if (IsExpression(body)) {
-                originalColName = TInfoUnit(resultColName);
-                expressionsMapPreAgg.emplace_back(resultColName, lambda.Ptr(), false);
-            } else {
-                auto member = TCoMember(body);
-                originalColName = TInfoUnit(member.Name().StringValue());
-                expressionsMapPreAgg.emplace_back(originalColName.GetFullName(), lambda.Ptr(), false);
-            }
+        const auto body = lambda.Body().Ptr();
+        if (!groupByKeysExpressionsMap.empty() && GetCallable(body, "YqlGroupRef")) {
+            // ProcessAggregationsInResultItems adds each GROUP BY key once.
+            return;
         }
 
-        const auto distinctAggTraits = BuildAggregationTraits(originalColName.GetFullName(), "distinct", resultColName, ctx, pos);
+        const bool isExpression = IsExpression(body);
+        const TInfoUnit key(isExpression ? resultColName : TCoMember(body).Name().StringValue());
+        const auto keyName = key.GetFullName();
+        // Aliases of the same column share a Map field and DISTINCT key.
+        if (isExpression || aggregationUniqueColNames.insert(keyName).second) {
+            expressionsMapPreAgg.emplace_back(key, lambda.Ptr(), false);
+            distinctAggregationTraitsPostAggregate.KeyColumns.push_back(key);
+        }
+
+        const auto distinctAggTraits = BuildAggregationTraits(keyName, "distinct", resultColName, ctx, pos);
         distinctAggregationTraitsPostAggregate.AggTraitsList.push_back(distinctAggTraits);
-        distinctAggregationTraitsPostAggregate.KeyColumns.push_back(originalColName.GetFullName());
     }
 }
 
@@ -1526,8 +1522,6 @@ TExprNode::TPtr BuildWindowOperators(TExprNode::TPtr input, const THashMap<TStri
 }
 
 bool CanHashDistinctProjection(const TExprNode& setItem) {
-    // Keep the existing lowering if a projected value cannot be a DqPhyHashCombine key.
-    // An outer query may discard that value and still use the grouped rows.
     const auto type = setItem.GetTypeAnn();
     if (!type) {
         return false;
@@ -1650,6 +1644,28 @@ TExprNode::TPtr BuildLimit(TExprNode::TPtr input, TExprNode::TPtr limit, TExprNo
     return limitBuilder.Done().Ptr();
 }
 
+bool HasSplitOrderByAndLimit(const TExprNode& from, const TExprNode& projection, const TExprContext& ctx) {
+    // ToTableExpression builds SELECT * at a single SQL position. In an
+    // explicit SELECT * the star has its own position. The source position
+    // is unreliable because identical limited inputs can be shared.
+    if (from.Child(1)->ChildrenSize() != 1 || projection.Pos(ctx) != projection.Head().Pos(ctx)) {
+        return false;
+    }
+
+    const auto& source = from.Child(1)->Head().Head();
+    if (!source.IsCallable("YqlSelect") || !GetSetting(source.Head(), "limit")) {
+        return false;
+    }
+
+    // FIXME: For a single SELECT, FinalizeOnly stores LIMIT/OFFSET on TYqlSelectNode,
+    // but ExtractLimit and ExtractOffset read them from TYqlSetItemNode. As a result,
+    // ToTableExpression moves only ORDER BY to the wrapper and we limit before sorting.
+    // Remove this guard once SQL translation moves all three clauses together.
+    const auto& items = GetSetting(source.Head(), "set_items")->Tail();
+    return items.ChildrenSize() == 1 && !GetSetting(items.Head().Tail(), "sort")
+        && !GetSetting(source.Head(), "sort");
+}
+
 bool HasRollup(const TVector<TVector<TVector<ui32>>>& groupingSetComponents) {
     bool hasRollup = false;
     for (const auto& component : groupingSetComponents) {
@@ -1670,6 +1686,22 @@ TExprNode::TListType FindSublinks(const TExprNode::TPtr& node) {
 bool IsAsTable(const TExprNode::TPtr input) {
     return TCoParameter::Match(input.Get()) ||
            (input->IsCallable("ToList") && TCoParameter::Match(input->HeadPtr().Get()));
+}
+
+// ReplaceNodes rebuilds the path to a sublink without type annotations. The
+// replacement preserves SELECT outputs, so retain the row type used to choose
+// DISTINCT keys. Leave rewritten expressions for the normal annotation pass.
+void PreserveSetItemTypes(const TExprNode& original, TExprNode& rewritten, const TExprNode& sublink, TNodeSet& visited) {
+    if (&original == &rewritten || &original == &sublink || !visited.insert(&rewritten).second) {
+        return;
+    }
+    YQL_ENSURE(original.ChildrenSize() == rewritten.ChildrenSize());
+    if (original.IsCallable("YqlSetItem")) {
+        rewritten.SetTypeAnn(original.GetTypeAnn());
+    }
+    for (ui32 i = 0; i < original.ChildrenSize(); ++i) {
+        PreserveSetItemTypes(*original.Child(i), *rewritten.Child(i), sublink, visited);
+    }
 }
 
 TExprNode::TPtr RewriteSublinks(TExprNode::TPtr& node, TExprContext& ctx, const TTypeAnnotationContext& typeCtx, const TKqpOptimizeContext& kqpCtx,
@@ -1716,7 +1748,10 @@ TExprNode::TPtr RewriteSublinks(TExprNode::TPtr& node, TExprContext& ctx, const 
         }
 
         nodeReplacementMap[sublink.Get()] = newNode;
-        node = ctx.ReplaceNodes(std::move(node), nodeReplacementMap);
+        auto rewritten = ctx.ReplaceNodes(TExprNode::TPtr(node), nodeReplacementMap);
+        TNodeSet visited;
+        PreserveSetItemTypes(*node, *rewritten, *sublink, visited);
+        node = std::move(rewritten);
         sublinks = FindSublinks(node);
     }
     return node;
@@ -2491,9 +2526,15 @@ TExprNode::TPtr RewriteSelect(const TExprNode::TPtr& input, TExprContext& ctx, c
         starResult = result->Child(1)->ChildrenSize() == 1 && result->Child(1)->Head().Head().IsList();
 
         auto sort = GetSetting(setItem->Tail(), "sort");
-        // Different groups can produce the same SELECT expression. Deduplicate its evaluated value.
-        const bool groupedDistinct = distinctAll && !hasRollup && !groupByKeysExpressionsMap.empty()
-            && CanHashDistinctProjection(*originalSetItems.Child(i));
+        if (starResult && sort && !limit && !offset && from && setItems->ChildrenSize() == 1) {
+            Y_ENSURE(!HasSplitOrderByAndLimit(*from, result->Child(1)->Head(), ctx),
+                     "New RBO cannot preserve ORDER BY before LIMIT in a named SELECT");
+        }
+
+        // Different groups can project the same row. Including unselected grouping keys would keep duplicates.
+        const bool groupedDistinct = distinctAll && !hasRollup && !groupByKeysExpressionsMap.empty();
+        Y_ENSURE(!groupedDistinct || CanHashDistinctProjection(*originalSetItems.Child(i)),
+                 "New RBO cannot hash all projected columns for grouped SELECT DISTINCT");
         const bool bindDistinctSort = groupedDistinct && sort && GetSetting(setItem->Tail(), "final_extra_sort_keys");
         const bool distinctInAggregate = distinctAll && !groupedDistinct;
 

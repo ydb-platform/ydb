@@ -59,7 +59,7 @@ struct TWorkerGraph {
 };
 
 template <typename TBase>
-class TWorker: public TBase {
+class TWorkerImpl: public TBase {
 public:
     using TWorkerFactoryPtr = std::weak_ptr<IWorkerFactory>;
 
@@ -69,9 +69,14 @@ private:
 
 protected:
     TWorkerGraph Graph_;
+    TVector<const NKikimr::NUdf::TType*> AbiInputTypes_;
+    TVector<const NKikimr::NUdf::TType*> AbiOriginalInputTypes_;
+    TVector<const NKikimr::NUdf::TType*> AbiRawInputTypes_;
 
 public:
-    TWorker(
+    virtual ~TWorkerImpl() = default;
+
+    TWorkerImpl(
         TWorkerFactoryPtr factory,
         const TExprNode::TPtr& exprRoot,
         TExprContext& exprCtx,
@@ -90,35 +95,37 @@ public:
         TLangVersion langver,
         NYql::TRuntimeSettings::TConstPtr runtimeSettings);
 
-    ui32 GetInputsCount() const override;
-    const NKikimr::NMiniKQL::TStructType* GetInputType(ui32, bool) const override;
-    const NKikimr::NMiniKQL::TStructType* GetInputType(bool) const override;
-    const NKikimr::NMiniKQL::TStructType* GetRawInputType(ui32) const override;
-    const NKikimr::NMiniKQL::TStructType* GetRawInputType() const override;
-    const NKikimr::NMiniKQL::TType* GetOutputType() const override;
-    const NKikimr::NMiniKQL::TType* GetRawOutputType() const override;
-    NYT::TNode MakeInputSchema() const override;
-    NYT::TNode MakeInputSchema(ui32) const override;
-    NYT::TNode MakeOutputSchema() const override;
-    NYT::TNode MakeOutputSchema(ui32) const override;
-    NYT::TNode MakeOutputSchema(TStringBuf) const override;
-    NYT::TNode MakeFullOutputSchema() const override;
-    NKikimr::NMiniKQL::TScopedAlloc& GetScopedAlloc() override;
-    NKikimr::NMiniKQL::IComputationGraph& GetGraph() override;
-    const NKikimr::NMiniKQL::IFunctionRegistry& GetFunctionRegistry() const override;
-    NKikimr::NMiniKQL::TTypeEnvironment& GetTypeEnvironment() override;
-    const TString& GetLLVMSettings() const override;
-    ui64 GetNativeYtTypeFlags() const override;
-    ITimeProvider* GetTimeProvider() const override;
-    void Invalidate() override;
-    void CheckState(bool finish) override;
+    void InitializeAbi();
+    void InitializeAbiTypes();
+
+    ui32 GetInputsCount() const;
+    const NKikimr::NMiniKQL::TStructType* GetInputType(ui32, bool) const;
+    const NKikimr::NMiniKQL::TStructType* GetInputType(bool) const;
+    const NKikimr::NMiniKQL::TStructType* GetRawInputType(ui32) const;
+    const NKikimr::NMiniKQL::TStructType* GetRawInputType() const;
+    const NKikimr::NMiniKQL::TType* GetOutputType() const;
+    const NKikimr::NMiniKQL::TType* GetRawOutputType() const;
+    NYT::TNode MakeInputSchema() const;
+    NYT::TNode MakeInputSchema(ui32) const;
+    NYT::TNode MakeOutputSchema() const;
+    NYT::TNode MakeOutputSchema(ui32) const;
+    NYT::TNode MakeOutputSchema(TStringBuf) const;
+    NYT::TNode MakeFullOutputSchema() const;
+    NKikimr::NMiniKQL::TScopedAlloc& GetScopedAlloc();
+    NKikimr::NMiniKQL::IComputationGraph& GetGraph();
+    const NKikimr::NMiniKQL::IFunctionRegistry& GetFunctionRegistry() const;
+    NKikimr::NMiniKQL::TTypeEnvironment& GetTypeEnvironment();
+    const TString& GetLLVMSettings() const;
+    ui64 GetNativeYtTypeFlags() const;
+    ITimeProvider* GetTimeProvider() const;
+    void Invalidate();
+    void CheckState(bool finish);
     virtual void PrepareCheckState(bool finish) = 0;
 
-protected:
-    void Release() override;
+    void Release();
 };
 
-class TPullStreamWorker final: public TWorker<IPullStreamWorker> {
+class TPullStreamWorker final: public TWorkerImpl<IPullStreamWorker> {
 private:
     NKikimr::NUdf::TUnboxedValue Output_ = NKikimr::NUdf::TUnboxedValue::Invalid();
     TVector<bool> HasInput_;
@@ -128,18 +135,17 @@ private:
     }
 
 public:
-    using TWorker::TWorker;
+    using TWorkerImpl::TWorkerImpl;
     ~TPullStreamWorker() override;
 
-    void SetInput(NKikimr::NUdf::TUnboxedValue&&, ui32) override;
-    NKikimr::NUdf::TUnboxedValue& GetOutput() override;
+    void SetInput(NKikimr::NUdf::TUnboxedValue&&, ui32);
+    NKikimr::NUdf::TUnboxedValue& GetOutput();
     void PrepareCheckState(bool finish) final;
 
-protected:
-    void Release() override;
+    void Release();
 };
 
-class TPullListWorker final: public TWorker<IPullListWorker> {
+class TPullListWorker final: public TWorkerImpl<IPullListWorker> {
 private:
     NKikimr::NUdf::TUnboxedValue Output_ = NKikimr::NUdf::TUnboxedValue::Invalid();
     NKikimr::NUdf::TUnboxedValue OutputIterator_ = NKikimr::NUdf::TUnboxedValue::Invalid();
@@ -150,27 +156,26 @@ private:
     }
 
 public:
-    using TWorker::TWorker;
+    using TWorkerImpl::TWorkerImpl;
     ~TPullListWorker() override;
 
-    void SetInput(NKikimr::NUdf::TUnboxedValue&&, ui32) override;
-    NKikimr::NUdf::TUnboxedValue& GetOutput() override;
-    NKikimr::NUdf::TUnboxedValue& GetOutputIterator() override;
-    void ResetOutputIterator() override;
+    void SetInput(NKikimr::NUdf::TUnboxedValue&&, ui32);
+    NKikimr::NUdf::TUnboxedValue& GetOutput();
+    NKikimr::NUdf::TUnboxedValue& GetOutputIterator();
+    void ResetOutputIterator();
     void PrepareCheckState(bool finish) final;
 
-protected:
-    void Release() override;
+    void Release();
 };
 
-class TPushStreamWorker final: public TWorker<IPushStreamWorker> {
+class TPushStreamWorker final: public TWorkerImpl<IPushStreamWorker> {
 private:
     THolder<IConsumer<const NKikimr::NUdf::TUnboxedValue*>> Consumer_{};
     bool Finished_ = false;
     NKikimr::NMiniKQL::IComputationExternalNode* SelfNode_ = nullptr;
 
 public:
-    using TWorker::TWorker;
+    using TWorkerImpl::TWorkerImpl;
 
 private:
     void FeedToConsumer();
@@ -178,11 +183,10 @@ private:
     void PrepareCheckState(bool finish) final;
 
 public:
-    void SetConsumer(THolder<IConsumer<const NKikimr::NUdf::TUnboxedValue*>>) override;
-    void Push(NKikimr::NUdf::TUnboxedValue&&) override;
-    void OnFinish() override;
+    void SetConsumer(THolder<IConsumer<const NKikimr::NUdf::TUnboxedValue*>>);
+    void Push(NKikimr::NUdf::TUnboxedValue&&);
+    void OnFinish();
 
-protected:
-    void Release() override;
+    void Release();
 };
 } // namespace NYql::NPureCalc

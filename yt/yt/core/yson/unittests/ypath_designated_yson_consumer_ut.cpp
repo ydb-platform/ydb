@@ -310,6 +310,9 @@ TEST_F(TYPathDesignatedYsonConsumerTest, FlushResetsForReuseEmptyPath)
 
     auto consumer = CreateYPathDesignatedConsumer("", EMissingPathMode::EmitEntity, &Mock);
 
+    EXPECT_CALL(Mock, OnEntity());
+    consumer->Flush();
+
     EXPECT_CALL(Mock, OnStringScalar("first"));
     BuildYsonFluently(consumer.get()).Value("first");
     consumer->Flush();

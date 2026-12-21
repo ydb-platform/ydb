@@ -36,7 +36,8 @@ TConclusion<NErrorCodes::TOperator::TYdbStatusInfo> TOperator::GetStatusInfo(
         case NKikimrDataEvents::TEvWriteResult::STATUS_ABORTED:
             return TYdbStatusInfo(Ydb::StatusIds::ABORTED, NYql::TIssuesIds::KIKIMR_OPERATION_ABORTED, "Request aborted");
         case NKikimrDataEvents::TEvWriteResult::STATUS_DATABASE_DISK_SPACE_QUOTA_EXCEEDED:
-            return TYdbStatusInfo(Ydb::StatusIds::UNAVAILABLE, NYql::TIssuesIds::KIKIMR_DATABASE_DISK_SPACE_QUOTA_EXCEEDED, TString(DatabaseDiskQuotaExceededMessage));
+            // Tablets also return this status for storage exhaustion in legacy reporting mode.
+            return TYdbStatusInfo(Ydb::StatusIds::UNAVAILABLE, NYql::TIssuesIds::KIKIMR_DATABASE_DISK_SPACE_QUOTA_EXCEEDED, "Disk space exhausted");
         case NKikimrDataEvents::TEvWriteResult::STATUS_DATABASE_STORAGE_SPACE_EXHAUSTED:
             return TYdbStatusInfo(Ydb::StatusIds::UNAVAILABLE, NYql::TIssuesIds::KIKIMR_DATABASE_STORAGE_SPACE_EXHAUSTED, TString(DatabaseStorageSpaceExhaustedMessage));
         case NKikimrDataEvents::TEvWriteResult::STATUS_DISK_GROUP_OUT_OF_SPACE:

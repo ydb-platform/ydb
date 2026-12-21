@@ -200,7 +200,7 @@ Y_UNIT_TEST(ProposeErrorEvWrite) {
     test(NKikimrDataEvents::TEvWriteResult::STATUS_DATABASE_DISK_SPACE_QUOTA_EXCEEDED,
          Ydb::StatusIds::UNAVAILABLE,
          NYql::TIssuesIds::KIKIMR_DATABASE_DISK_SPACE_QUOTA_EXCEEDED,
-         "Database disk space quota exceeded.");
+         "Disk space exhausted.");
 
     test(NKikimrDataEvents::TEvWriteResult::STATUS_DATABASE_STORAGE_SPACE_EXHAUSTED,
          Ydb::StatusIds::UNAVAILABLE,
@@ -211,10 +211,12 @@ Y_UNIT_TEST(ProposeErrorEvWrite) {
         NKikimrDataEvents::TEvWriteResult::STATUS_DATABASE_DISK_SPACE_QUOTA_EXCEEDED,
         Ydb::StatusIds::UNAVAILABLE,
         NYql::TIssuesIds::KIKIMR_DATABASE_DISK_SPACE_QUOTA_EXCEEDED,
-        "Database disk space quota exceeded.",
+        "Disk space exhausted.",
         [](auto& record) {
             NYql::IssuesToMessage(NEvWrite::NErrorCodes::DatabaseSpaceIssues(true, true), record.MutableIssues());
         });
+    UNIT_ASSERT(HasIssueContains(both, NYql::TIssuesIds::KIKIMR_DATABASE_DISK_SPACE_QUOTA_EXCEEDED,
+        "Database disk space quota exceeded"));
     UNIT_ASSERT(HasIssueContains(both, NYql::TIssuesIds::KIKIMR_DATABASE_STORAGE_SPACE_EXHAUSTED,
         "Database storage space exhausted"));
 

@@ -333,13 +333,13 @@ Y_UNIT_TEST_SUITE(KqpWorkloadService) {
             result = ydb->ExecuteQuery(insertQuery, settings);
         } while (result.GetStatus() == NYdb::EStatus::SUCCESS);
 
-        UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "Database disk space quota exceeded");
+        UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "database is out of disk space");
 
         result = ydb->ExecuteQuery(TSampleQueries::TSelect42::Query, settings);
 
         UNIT_ASSERT_VALUES_EQUAL(result.GetStatus(), NYdb::EStatus::SUCCESS);
         UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(),
-            TStringBuilder() << "Error: Database disk space quota exceeded. Table `/Root/test-dedicated/.metadata/workload_manager/" << table);
+            TStringBuilder() << "Error: Disk space exhausted. Table `/Root/test-dedicated/.metadata/workload_manager/" << table);
 
         UNIT_ASSERT_VALUES_EQUAL(result.GetIssues().begin()->GetCode(), (ui32)NYql::TIssuesIds::KIKIMR_DATABASE_DISK_SPACE_QUOTA_EXCEEDED);
     }

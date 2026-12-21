@@ -551,6 +551,43 @@ Y_UNIT_TEST_SUITE(TColumnShardTruncate) {
         UNIT_ASSERT(granule.GetActivePortions().empty());
     }
 
+    Y_UNIT_TEST(DeferredBatchRegistersBetweenTruncateExecuteAndComplete) {
+        TTruncateShard shard;
+        shard.AllowBatches(1);
+        shard.Reboot();
+        shard.WaitBatchesLoaded(1);
+        const auto& granule = *shard.Engine().GetTables().begin()->second;
+        UNIT_ASSERT_VALUES_EQUAL(granule.GetPortions().size(), 1);
+        const auto first = granule.GetPortions().begin()->second;
+        const auto proposal = shard.ProposeTruncate();
+        const NOlap::TSnapshot truncate(proposal.GetPlanStep() + 1, proposal.GetTxId());
+
+        // The read-only batch completes with the preceding write, here an empty plan step.
+        auto commits = shard.BlockCommitCompletion();
+        shard.Plan(TTestTxConfig::TxTablet0, proposal.GetPlanStep(), {});
+        shard.Runtime.WaitFor("empty plan step awaiting completion", [&] {
+            return !commits.empty();
+        }, TDuration::Seconds(10));
+        shard.AllowBatches(2);
+        shard.ExecutePlannedTruncate(truncate);
+        UNIT_ASSERT_VALUES_EQUAL(granule.GetPortions().size(), 1);
+
+        commits.Unblock(1);
+        shard.WaitBatchesLoaded(2);
+        UNIT_ASSERT(!first->HasRemoveSnapshot());
+        UNIT_ASSERT_VALUES_EQUAL(granule.GetPortions().size(), 2);
+        for (const auto& [_, portion] : granule.GetPortions()) {
+            if (portion != first) {
+                UNIT_ASSERT_VALUES_EQUAL(portion->GetRemoveSnapshotVerified(), truncate);
+            }
+        }
+        UNIT_ASSERT_VALUES_EQUAL(granule.GetDataStats().GetRemoved().GetRecordsCount(), 200);
+        commits.Stop().Unblock();
+        shard.Runtime.WaitFor("truncate completed", [&] {
+            return first->HasRemoveSnapshot();
+        }, TDuration::Seconds(10));
+    }
+
     Y_UNIT_TEST(DeferredLoadAccountsForTruncatedPortions) {
         TTruncateShard shard;
         const auto truncate = shard.Snapshot;

@@ -1,6 +1,7 @@
 YQL_LIBRARY()
 
 PEERDIR(
+    ydb/library/conclusion/verify
     contrib/libs/apache/arrow
     ydb/core/formats/arrow/serializer
     ydb/core/scheme

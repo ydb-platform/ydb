@@ -4,6 +4,14 @@
 
 namespace NKikimr {
 
+    static TMirror3dcPutOptions GetMirror3dcPutOptions() {
+        const auto& flags = NKikimr::AppData(TActivationContext::AsActorContext())->FeatureFlags;
+        return {
+            .EnableRequestMod3x3ForMinLatency = flags.GetEnable3x3RequestsForMirror3DCMinLatencyPut(),
+            .Enable3Plus3ForMinLatency = flags.GetEnable3Plus3RequestsForMirror3DCMinLatencyPut(),
+        };
+    }
+
     void TBlobStorageGroupProxy::PushRequest(IActor *actor, TInstant deadline) {
         const TActorId actorId = Register(actor);
         if (deadline != TInstant::Max()) {
@@ -92,8 +100,43 @@ namespace NKikimr {
         }
     }
 
+    static bool IsValidReplicationGet(const TEvBlobStorage::TEvGet& get, const TBlobStorageGroupInfo& info) {
+        if (!get.ForceGroupGeneration || *get.ReplicationTarget >= info.GetTotalVDisksNum()
+                || get.GetHandleClass != NKikimrBlobStorage::AsyncRead || get.MustRestoreFirst || get.IsIndexOnly
+                || get.PhantomCheck || get.IsInternal || get.Decommission || get.VerifyKeepFlags || get.TabletId
+                || get.AcquireBlockedGeneration || get.ReaderTabletData || get.ForceBlockTabletData) {
+            return false;
+        }
+        const auto target = info.GetVDiskId(*get.ReplicationTarget);
+        ui64 replyBytes = 0;
+        for (ui32 i = 0; i < get.QuerySize; ++i) {
+            const auto& query = get.Queries[i];
+            const auto& id = query.Id;
+            if (query.Shift || query.Size || !id || !id.BlobSize() || !id.PartId()
+                    || id.PartId() > info.Type.TotalPartCount() || !TErasureType::IsCrcModeValid(id.CrcMode())) {
+                return false;
+            }
+            const ui32 size = info.Type.PartSize(id);
+            replyBytes += size;
+            if (!size || replyBytes > MaxProtobufSize) {
+                return false;
+            }
+            const ui32 idx = info.GetIdxInSubgroup(target, id.Hash());
+            if (idx >= info.Type.BlobSubgroupSize() || !info.Type.PartFits(id.PartId(), idx)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     void TBlobStorageGroupProxy::HandleNormal(TEvBlobStorage::TEvGet::TPtr &ev) {
-        if (IsLimitedKeyless && !ev->Get()->PhantomCheck) {
+        const bool replication = ev->Get()->ReplicationTarget.has_value();
+        if (replication && !IsValidReplicationGet(*ev->Get(), *Info)) {
+            ErrorDescription = "invalid replication part request";
+            HandleError(ev);
+            return;
+        }
+        if (IsLimitedKeyless && !ev->Get()->PhantomCheck && !replication) {
             ErrorDescription = "Created as LIMITED without keys. It happens when tenant keys are missing on the node.";
             HandleError(ev);
             return;
@@ -138,14 +181,25 @@ namespace NKikimr {
             resultSize.Init();
             for (ui32 queryIdx = 0; queryIdx < querySize; ++queryIdx) {
                 const TEvBlobStorage::TEvGet::TQuery &query = queries[queryIdx];
-                if (lastBlobId == query.Id && queryIdx != 0) {
+                if (!replication && query.Id.PartId()) {
+                    ErrorDescription = "GET requires a full blob ID";
+                    HandleError(ev);
+                    return;
+                }
+                if (lastBlobId.IsSameBlob(query.Id) && queryIdx != 0) {
                     continue;
                 }
                 lastBlobId = query.Id;
                 resultSize.AddAllPartsOfLogoBlob(Info->Type, query.Id);
                 differentBlobCount++;
             }
-            bool isSmall = !resultSize.IsOverflow() && querySize <= 10000;
+            const bool isSmall = !resultSize.IsOverflow() && querySize <= 10000;
+            // Keep all parts of a replication batch in one blackboard.
+            if (replication && !isSmall) {
+                ErrorDescription = "replication part request exceeds single GET limits";
+                HandleError(ev);
+                return;
+            }
 
             TMaybe<TGroupStat::EKind> kind;
             switch (ev->Get()->GetHandleClass) {
@@ -303,9 +357,6 @@ namespace NKikimr {
         } else {
             TMaybe<TGroupStat::EKind> kind = PutHandleClassToGroupStatKind(ev->Get()->HandleClass);
 
-            TAppData *app = NKikimr::AppData(TActivationContext::AsActorContext());
-            bool enableRequestMod3x3ForMinLatency = app->FeatureFlags.GetEnable3x3RequestsForMirror3DCMinLatencyPut();
-            // TODO(alexvru): MinLatency support
             PushRequest(CreateBlobStorageGroupPutRequest(
                 TBlobStorageGroupPutParameters{
                     .Common = {
@@ -328,7 +379,7 @@ namespace NKikimr {
                     },
                     .TimeStatsEnabled = Mon->TimeStats.IsEnabled(),
                     .Stats = PerDiskStats,
-                    .EnableRequestMod3x3ForMinLatency = enableRequestMod3x3ForMinLatency,
+                    .Mirror3dcPutOptions = GetMirror3dcPutOptions(),
                     .AccelerationParams = GetAccelerationParams(),
                     .LongRequestThreshold = TDuration::MilliSeconds(Controls.LongRequestThresholdMs.Update(now)),
                     .MaxTimeout = TDuration::Seconds(Controls.MaxPutTimeoutSeconds.Update(now)),
@@ -647,10 +698,8 @@ namespace NKikimr {
 
         if (Info) {
             if (CurrentStateFunc() == &TThis::StateWork) {
-                TAppData *app = NKikimr::AppData(TActivationContext::AsActorContext());
-                bool enableRequestMod3x3ForMinLatency = app->FeatureFlags.GetEnable3x3RequestsForMirror3DCMinLatencyPut();
+                const auto mirror3dcPutOptions = GetMirror3dcPutOptions();
                 TInstant now = TActivationContext::Now();
-                // TODO(alexvru): MinLatency support
                 auto process = [&](std::optional<ui32> forceGroupGeneration, TBatchedPutQueue& batch) {
                     if (batch.Queue.size() == 1) {
                         auto& ev = batch.Queue.front();
@@ -676,7 +725,7 @@ namespace NKikimr {
                                 },
                                 .TimeStatsEnabled = Mon->TimeStats.IsEnabled(),
                                 .Stats = PerDiskStats,
-                                .EnableRequestMod3x3ForMinLatency = enableRequestMod3x3ForMinLatency,
+                                .Mirror3dcPutOptions = mirror3dcPutOptions,
                                 .AccelerationParams = GetAccelerationParams(),
                                 .LongRequestThreshold = TDuration::MilliSeconds(Controls.LongRequestThresholdMs.Update(now)),
                                 .MaxTimeout = TDuration::Seconds(Controls.MaxPutTimeoutSeconds.Update(now)),
@@ -704,7 +753,7 @@ namespace NKikimr {
                                 .Stats = PerDiskStats,
                                 .HandleClass = handleClass,
                                 .Tactic = tactic,
-                                .EnableRequestMod3x3ForMinLatency = enableRequestMod3x3ForMinLatency,
+                                .Mirror3dcPutOptions = mirror3dcPutOptions,
                                 .AccelerationParams = GetAccelerationParams(),
                                 .LongRequestThreshold = TDuration::MilliSeconds(Controls.LongRequestThresholdMs.Update(now)),
                                 .MaxTimeout = TDuration::Seconds(Controls.MaxPutTimeoutSeconds.Update(now)),
@@ -869,8 +918,13 @@ namespace NKikimr {
         if (vdiskId.GroupGeneration < Info->GroupGeneration) { // vdisk is older than our group
             RacingDomains |= {&Info->GetTopology(), vdiskId};
             if (RacingDomains.GetNumSetItems() <= 1) {
-                setRaceToError = true;
-                return false;
+                // In mirror-3-dc SOLO even one stale domain may require a restart.
+                const bool canTreatAsDiskError = Info->IsInNormalState()
+                    || Info->CheckFailureModelForGroup({&Info->GetTopology(), vdiskId});
+                if (canTreatAsDiskError) {
+                    setRaceToError = true;
+                    return false;
+                }
             }
         } else if (Info->GroupGeneration < vdiskId.GroupGeneration) { // our config is older that vdisk's one
             if (group && (group->GetGroupID() != Info->GroupID.GetRawId() || group->GetGroupGeneration() != vdiskId.GroupGeneration)) {

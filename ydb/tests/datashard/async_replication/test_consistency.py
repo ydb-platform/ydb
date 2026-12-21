@@ -14,6 +14,10 @@ from ydb.tests.sql.lib.test_query import Query
 
 class TestAsyncReplicationConsistency(MulticlusterTestBase):
     @classmethod
+    def get_extra_feature_flags(cls):
+        return super().get_extra_feature_flags() + ["enable_cdc_key_range_partitioning"]
+
+    @classmethod
     def get_extra_grpc_services(cls):
         return ["replication"]
 

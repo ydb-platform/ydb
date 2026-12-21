@@ -1,5 +1,6 @@
 #include "private_events.h"
 #include "schema_poller.h"
+#include "schema_sync.h"
 #include "topic_mirror.h"
 
 #include <ydb/core/testlib/actors/test_runtime.h>
@@ -60,10 +61,12 @@ Ydb::Topic::DescribeTopicResult TopicProto(ui32 partitions,
 }
 
 Ydb::Topic::DescribeTopicResult SplitTopicProto() {
-    auto desc = TopicProto(3);
+    auto desc = TopicProto(3, Ydb::Topic::AUTO_PARTITIONING_STRATEGY_SCALE_UP);
     desc.mutable_partitions(0)->set_active(false);
     desc.mutable_partitions(0)->add_child_partition_ids(1);
     desc.mutable_partitions(0)->add_child_partition_ids(2);
+    desc.mutable_partitions(1)->add_parent_partition_ids(0);
+    desc.mutable_partitions(2)->add_parent_partition_ids(0);
     return desc;
 }
 
@@ -425,6 +428,36 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
         request.WalkDue = false;
         auto result = f.Run(std::move(request));
         UNIT_ASSERT_C(result->Success, result->Error);
+        UNIT_ASSERT(result->Walked);
+        UNIT_ASSERT_VALUES_EQUAL(result->Version.value_or(0), 43);
+        UNIT_ASSERT_VALUES_EQUAL(f.Calls("list:/Root/app"), 1);
+    }
+
+    Y_UNIT_TEST(ThrottledVersionChangeSkipsTheWalk) {
+        TFixture f;
+        f.State->Paths["/Root"] = EType::Directory;
+        f.State->Versions["/Root"] = 43;
+        auto request = f.Request();
+        request.KnownVersion = 42;
+        request.WalkDue = false;
+        request.VersionWalkAllowed = false;
+        auto result = f.Run(std::move(request));
+        UNIT_ASSERT_C(result->Success, result->Error);
+        UNIT_ASSERT(!result->Walked);
+        // The new version is not reported, so the next allowed round still walks.
+        UNIT_ASSERT_VALUES_EQUAL(result->Version.value_or(0), 42);
+        UNIT_ASSERT_VALUES_EQUAL(f.Calls("list:/Root/app"), 0);
+    }
+
+    Y_UNIT_TEST(ThrottleDoesNotDelayDueWalk) {
+        TFixture f;
+        f.State->Paths["/Root"] = EType::Directory;
+        f.State->Versions["/Root"] = 43;
+        auto request = f.Request();
+        request.KnownVersion = 42;
+        request.WalkDue = true;
+        request.VersionWalkAllowed = false;
+        auto result = f.Run(std::move(request));
         UNIT_ASSERT(result->Walked);
         UNIT_ASSERT_VALUES_EQUAL(result->Version.value_or(0), 43);
         UNIT_ASSERT_VALUES_EQUAL(f.Calls("list:/Root/app"), 1);
@@ -798,6 +831,7 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
         UNIT_ASSERT_C(result->Success, result->Error);
         UNIT_ASSERT(result->Walked);
         UNIT_ASSERT_VALUES_EQUAL(result->Objects.size(), 1);
+        UNIT_ASSERT(result->Indeterminate == THashSet<TString>{"/Root/app/t"});
         UNIT_ASSERT(!result->Version);
         UNIT_ASSERT(!result->VersionCoversScope);
 
@@ -892,6 +926,29 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
         UNIT_ASSERT_VALUES_EQUAL(FindTable(*result, "/Root/app/t").Kind, TReplication::ETargetKind::Table);
     }
 
+    Y_UNIT_TEST(TopicReplicationConsumerMarker) {
+        TFixture f;
+        f.State->Dirs["/Root/app"] = {Entry("federated", EType::Topic, 10, 20), Entry("plain", EType::Topic, 10, 21)};
+        auto federated = TopicProto(1);
+        federated.add_consumers()->set_name("shared/app");
+        federated.add_consumers()->set_name("shared/c1");
+        (*federated.mutable_attributes())["_ydb_replication_consumer"] = "shared/c1";
+        f.State->Topics["/Root/app/federated"] = federated;
+        auto plain = TopicProto(1);
+        plain.add_consumers()->set_name("shared/c1");
+        f.State->Topics["/Root/app/plain"] = plain;
+
+        auto result = f.Run(f.TopicRequest());
+        UNIT_ASSERT_C(result->Success, result->Error);
+        const auto& marked = FindTable(*result, "/Root/app/federated");
+        UNIT_ASSERT_VALUES_EQUAL(marked.ReplicationConsumer, "shared/c1");
+        UNIT_ASSERT(IsTopicConsumerListed(marked.Streams, marked.ReplicationConsumer, "c1"));
+        const auto& unmarked = FindTable(*result, "/Root/app/plain");
+        UNIT_ASSERT_VALUES_EQUAL(unmarked.ReplicationConsumer, "");
+        UNIT_ASSERT_VALUES_EQUAL(unmarked.Streams.size(), 1);
+        UNIT_ASSERT(!IsTopicConsumerListed(unmarked.Streams, unmarked.ReplicationConsumer, "c1"));
+    }
+
     Y_UNIT_TEST(TopicsNotReplicatedWithoutFollowTopics) {
         TFixture f;
         f.State->Dirs["/Root/app"] = {Entry("topic", EType::Topic, 10, 20), Entry("pq", EType::PqGroup, 10, 21)};
@@ -923,12 +980,12 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
 
         auto result = f.Run(f.TopicRequest());
         UNIT_ASSERT_C(result->Success, result->Error);
-        // An autopartitioned topic is followed while its partitions are unsplit.
-        UNIT_ASSERT_VALUES_EQUAL(result->Objects.size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(result->Objects.size(), 3);
+        // The inactive parent is the only root. Neither active child is a new root.
+        UNIT_ASSERT_VALUES_EQUAL(FindTable(*result, "/Root/app/split").PartitionCount, 1);
         UNIT_ASSERT_VALUES_EQUAL(FindTable(*result, "/Root/app/ok").PartitionCount, 1);
         UNIT_ASSERT_VALUES_EQUAL(FindTable(*result, "/Root/app/auto").PartitionCount, 2);
-        UNIT_ASSERT_VALUES_EQUAL(Sorted(result->NotReplicated),
-            (TVector<TString>{"/Root/app/gap", "/Root/app/split"}));
+        UNIT_ASSERT_VALUES_EQUAL(result->NotReplicated, (TVector<TString>{"/Root/app/gap"}));
         UNIT_ASSERT(result->Absent.empty());
 
         auto global = f.TopicRequest();
@@ -1107,6 +1164,7 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
 
     Y_UNIT_TEST(KnownPathHoldingIneligibleTopicIsChecked) {
         TFixture f;
+        f.Runtime.GetAppData().FeatureFlags.SetEnableMirroredTopicSplitMerge(false);
         f.State->Paths["/Root/app/t"] = EType::Topic;
         f.State->Paths["/Root/app/topic"] = EType::Topic;
         f.State->Dirs["/Root/app"] = {Entry("t", EType::Topic, 10, 30), Entry("topic", EType::Topic, 10, 20)};
@@ -1124,7 +1182,7 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
         const auto& topic = result->Objects.front();
         UNIT_ASSERT_VALUES_EQUAL(topic.SrcPath, "/Root/app/topic");
         UNIT_ASSERT(topic.Targets.empty());
-        UNIT_ASSERT_STRING_CONTAINS(topic.Issue, "unsplit contiguous partitions");
+        UNIT_ASSERT_STRING_CONTAINS(topic.Issue, "split replay is disabled");
         UNIT_ASSERT(!IsIn(result->NotReplicated, "/Root/app/topic"));
         UNIT_ASSERT(!AnyOf(result->Absent, [](const auto& a) { return a.SrcPath == "/Root/app/topic"; }));
     }
@@ -1138,6 +1196,7 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
     // Dropped, re-created and split between walks: the replacement is skipped and the known topic retires.
     Y_UNIT_TEST(SkippedReplacementRetiresKnownTopic) {
         TFixture f;
+        f.Runtime.GetAppData().FeatureFlags.SetEnableMirroredTopicSplitMerge(false);
         f.State->Paths["/Root/app/topic"] = EType::Topic;
         f.State->Dirs["/Root/app"] = {Entry("topic", EType::Topic, 10, 40)};
         f.State->Topics["/Root/app/topic"] = CreatedAt(SplitTopicProto(), 40);
@@ -1201,6 +1260,7 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
         f.State->Topics["/Root/app/topic"] = SplitTopicProto();
         result = f.Run(f.TopicRequest({{"/Root/app/topic", "20", TReplication::ETargetKind::Topic}}));
         UNIT_ASSERT_VALUES_EQUAL(FindTable(*result, "/Root/app/topic").Issue, "");
+        UNIT_ASSERT_VALUES_EQUAL(FindTable(*result, "/Root/app/topic").PartitionCount, 1);
     }
 
     // Listed but not describable: a known topic gets the error, a new one is not replicated; neither forces a walk.

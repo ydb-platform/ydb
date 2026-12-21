@@ -564,6 +564,91 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         UNIT_ASSERT(map->Props.Metadata->ShuffledByColumns == TOrderedIUs<>{id});
     }
 
+    Y_UNIT_TEST(JoinShuffleReuseAfterCastsRequiresOrderedIds) {
+        auto check = [](TVector<TString> partition, bool reuse, bool useAlias = false, EDataSlot rightType = EDataSlot::Int16) {
+            NTests::TIdTestContext f;
+            auto& table = f.Tables->GetOrAddTable(f.KqpCtx.Cluster, "/Root", "/Root/table");
+            table.Metadata = MakeIntrusive<TKikimrTableMetadata>();
+            table.Metadata->DoesExist = true;
+            table.Metadata->Kind = EKikimrTableKind::Olap;
+            table.Metadata->PartitionedByColumns = std::move(partition);
+            const auto a = f.Id("a"), b = f.Id("b"), alias = f.Id(), x = f.Id("x"), y = f.Id("y");
+            auto left = f.Copies(f.Read({a, b}), {{alias, a}});
+            auto right = f.Read({x, y});
+            auto join = MakeIntrusive<TOpJoin>(left, right, f.Pos, "Inner", TJoinIUs{{useAlias ? alias : a, x}, {b, y}});
+            join->Props.JoinAlgo = EJoinAlgoType::GraceJoin;
+            join->Props.LeftShuffleBy.emplace();
+            join->Props.RightShuffleBy = TOrderedIUs<>{x, y};
+            auto root = f.Root(join, {});
+            f.SetType(*left);
+            auto& ctx = f.ExprCtx;
+            const auto* type = ctx.MakeType<TDataExprType>(rightType);
+            const TVector<const TItemExprType*> fields = {
+                ctx.MakeType<TItemExprType>(ctx.GetIndexAsString(x), type),
+                ctx.MakeType<TItemExprType>(ctx.GetIndexAsString(y), type)
+            };
+            right->Type = ctx.MakeType<TListExprType>(ctx.MakeType<TStructExprType>(fields));
+
+            TMaterializeJoinKeyCastsStage().RunStage(*root, f.RboCtx);
+            const auto lhs = join->Props.LeftShuffleBy;
+            const auto rhs = join->Props.RightShuffleBy;
+            UNIT_ASSERT(lhs && rhs);
+            UNIT_ASSERT_VALUES_EQUAL(lhs->Items().empty(), reuse);
+            root->ComputePlanMetadata(f.RboCtx);
+            UNIT_ASSERT(join->Props.LeftShuffleBy == lhs && join->Props.RightShuffleBy == rhs);
+            UNIT_ASSERT(join->Props.Metadata->ShuffledByColumns == (reuse ? left->Props.Metadata->ShuffledByColumns : *lhs));
+        };
+        // Casting the right input preserves the left hash only on an exact match.
+        check({"a", "b"}, true);
+        check({"b", "a"}, false);
+        check({"a"}, false);
+        check({}, false);
+        // Only a type-preserving path can rely on CBO's inferred alias equivalence.
+        check({"a", "b"}, false, true);
+        check({"a", "b"}, true, true, EDataSlot::Int32);
+    }
+
+    Y_UNIT_TEST(ShuffleReuseAcrossMixedBroadcasts) {
+        NTests::TIdTestContext f;
+        auto& table = f.Tables->GetOrAddTable(f.KqpCtx.Cluster, "/Root", "/Root/table");
+        table.Metadata = MakeIntrusive<TKikimrTableMetadata>();
+        table.Metadata->DoesExist = true;
+        table.Metadata->Kind = EKikimrTableKind::Olap;
+        table.Metadata->PartitionedByColumns = {"a"};
+        const auto a = f.Id("a"), b = f.Id(), c = f.Id(), d = f.Id(), e = f.Id();
+        auto ab = MakeIntrusive<TOpJoin>(f.Read({a}), f.Read({b}), f.Pos, "Inner", TJoinIUs{{a, b}});
+        auto abc = MakeIntrusive<TOpJoin>(ab, f.Read({c}), f.Pos, "Inner", TJoinIUs{{b, c}});
+        auto join = MakeIntrusive<TOpJoin>(abc, f.Read({d}), f.Pos, "Inner", TJoinIUs{{c, d}});
+        auto map = f.Copies(join, {{f.Id(), a}});
+        auto parent = MakeIntrusive<TOpJoin>(map, f.Read({e}), f.Pos, "Inner", TJoinIUs{{c, e}});
+        ab->Props.JoinAlgo = abc->Props.JoinAlgo = EJoinAlgoType::MapJoin;
+        join->Props.JoinAlgo = parent->Props.JoinAlgo = EJoinAlgoType::GraceJoin;
+        join->Props.LeftShuffleBy.emplace();
+        join->Props.RightShuffleBy = TOrderedIUs<>{d};
+        parent->Props.LeftShuffleBy.emplace();
+        parent->Props.RightShuffleBy = TOrderedIUs<>{e};
+        auto root = f.Root(parent, {});
+
+        // Equal Double representations of a and c do not imply equal Int64 values.
+        for (const auto& item : *root) {
+            auto& op = *item.Current;
+            TVector<const TItemExprType*> fields;
+            for (auto id : op.GetOutputIUs()) {
+                auto type = f.ExprCtx.MakeType<TDataExprType>(id == b ? EDataSlot::Double : EDataSlot::Int64);
+                fields.push_back(f.ExprCtx.MakeType<TItemExprType>(f.ExprCtx.GetIndexAsString(id), type));
+            }
+            op.Type = f.ExprCtx.MakeType<TListExprType>(f.ExprCtx.MakeType<TStructExprType>(fields));
+        }
+        TMaterializeJoinKeyCastsStage().RunStage(*root, f.RboCtx);
+        UNIT_ASSERT(join->Props.LeftShuffleBy == TOrderedIUs<>{c});
+        UNIT_ASSERT(join->Props.RightShuffleBy == TOrderedIUs<>{d});
+        // The parent can reuse the corrected hash through the intervening Map.
+        UNIT_ASSERT(parent->Props.LeftShuffleBy == TOrderedIUs<>{});
+        root->ComputePlanMetadata(f.RboCtx);
+        UNIT_ASSERT(abc->Props.Metadata->ShuffledByColumns == TOrderedIUs<>{a});
+        UNIT_ASSERT(parent->Props.Metadata->ShuffledByColumns == TOrderedIUs<>{c});
+    }
+
     Y_UNIT_TEST(LimitZeroInputTypeAnnotation) {
         NTests::TIdTestContext f;
         auto annotator = NYql::CreateTypeAnnotationTransformer(

@@ -1,0 +1,5 @@
+SELECT
+    AsList(AsTuple(AsTuple(0, Just(10L), -1), AsTuple(0, Just(11L), 0)), AsTuple(AsTuple(0, Just(20L), -1), AsTuple(0, Just(21L), 0))) AS left_ranges
+FROM
+    Input
+;

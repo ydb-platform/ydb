@@ -1,0 +1,8 @@
+$input = YQL::Iterator(YQL::Self(AsAtom('0')));
+$shifted = YQL::MapNext($input, ($row, $next) -> ($next ?? $row));
+
+SELECT
+    index
+FROM
+    AS_TABLE(YQL::ForwardList($shifted))
+;

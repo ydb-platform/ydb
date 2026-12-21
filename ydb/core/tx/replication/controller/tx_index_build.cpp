@@ -3,6 +3,8 @@
 
 #include <ydb/core/base/path.h>
 
+#include <util/generic/algorithm.h>
+
 #include <algorithm>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::REPLICATION_CONTROLLER
@@ -261,6 +263,24 @@ class TController::TTxIndexBuild: public TTxBase {
     }
 
     void Progress(NIceDb::TNiceDb& db) {
+        const auto isBaseTableAlterPending = [this](const TReplication& replication, const TReplication::ITarget& target) {
+            const auto* base = replication.FindBaseTableTarget(target);
+            const auto* barrier = base
+                ? Self->SchemaBarriers.FindPtr(std::make_pair(replication.GetId(), base->GetId()))
+                : nullptr;
+            return barrier && barrier->IsInProgress() && !barrier->IsDestinationSchemaReady();
+        };
+        // Without a GLOBAL replication nothing commits the write txs of a join left by an older controller.
+        const bool hasGlobal = AnyOf(Self->Replications, [](const auto& item) {
+            return item.second->GetConfig().GetConsistencySettings().HasGlobal();
+        });
+        const auto dropAbandonedJoin = [&](const auto& build) {
+            if (build.GetPhase() == TBuild::JOINING && !hasGlobal) {
+                Self->GlobalWriteTxs.DropIndexJoin(TRowVersion::FromProto(build.GetJoinVersion()), Self->CommittingTxId);
+                Self->SaveGlobalWriteTxs(db);
+            }
+        };
+
         for (auto& [key, build] : Self->IndexBuilds) {
             auto replication = Self->Find(key.first);
             auto* target = replication ? replication->FindTarget(key.second) : nullptr;
@@ -272,9 +292,10 @@ class TController::TTxIndexBuild: public TTxBase {
 
             const bool unfinished = build.GetPhase() == TBuild::FILLING || build.GetPhase() == TBuild::JOINING;
             const bool finishing = replication->GetDesiredState() == TReplication::EState::Done;
-            if (unfinished && finishing && !Self->HasActiveSchemaBarrier(key.first)) {
+            if (unfinished && finishing && !isBaseTableAlterPending(*replication, *target)) {
                 // Stop every writer before dropping its table. Persist this
                 // phase and its paused destination before starting cancellation.
+                dropAbandonedJoin(build);
                 build.SetPhase(TBuild::CANCELLING);
                 target->SetDstState(TReplication::EDstState::Paused);
                 db.Table<Schema::Targets>().Key(key.first, key.second).Update(
@@ -283,7 +304,8 @@ class TController::TTxIndexBuild: public TTxBase {
                 Self->SaveIndexBuild(db, key, build);
             }
 
-            if (IsCancelledIndexBuild(build)) {
+            if (IsCancelledIndexBuild(build) || build.GetPhase() == TBuild::READY) {
+                // Nothing left to do: skip before scanning all worker progress below.
                 continue;
             }
 
@@ -328,6 +350,19 @@ class TController::TTxIndexBuild: public TTxBase {
             }
 
             if (!complete) {
+                continue;
+            }
+
+            if (!replication->GetConfig().GetConsistencySettings().HasGlobal()) {
+                // ROW: every partition is past its first heartbeat, so the scan is applied.
+                // JOINING here was left by a controller that predates ROW index builds.
+                if (build.GetPhase() == TBuild::FILLING || build.GetPhase() == TBuild::JOINING) {
+                    dropAbandonedJoin(build);
+                    build.ClearJoinVersion();
+                    build.ClearAssignments();
+                    build.SetPhase(TBuild::MAKING_READY);
+                    Self->SaveIndexBuild(db, key, build);
+                }
                 continue;
             }
 
@@ -489,6 +524,39 @@ class TController::TTxIndexReady: public TTxBase {
     bool Finished = false;
     TReplication::TPtr Replication;
 
+    void AddNotReplicatedIndex(NIceDb::TNiceDb& db, const TReplication::ITarget& index, const TActorContext& ctx) {
+        const auto* found = Replication->FindBaseTableTarget(index);
+        auto* base = found ? Replication->FindTarget(found->GetId()) : nullptr;
+        if (!base) {
+            return;
+        }
+
+        const TString name(ExtractBase(index.GetSrcIndexPath()));
+        const auto* barrier = Self->SchemaBarriers.FindPtr(std::make_pair(Replication->GetId(), base->GetId()));
+        if (barrier && barrier->Schema.HasIndexes() && !AnyOf(barrier->Schema.GetIndexes().GetItems(), [&](const auto& item) {
+            return item.GetName() == name;
+        })) {
+            return;
+        }
+
+        auto indexes = base->GetNotReplicatedIndexes();
+        if (IsIn(indexes, name)) {
+            return;
+        }
+
+        indexes.push_back(name);
+        Sort(indexes);
+        Self->SaveNotReplicatedIndexes(db, Replication->GetId(), *base, indexes, ctx);
+        if (!IsSchemaSync(Replication->GetConfig())) {
+            return;
+        }
+
+        auto* object = Self->FindSchemaObject(*Replication, *base);
+        if (object && SetNotReplicatedIndexes(*object, indexes)) {
+            PersistSchemaObject(db, Replication->GetId(), *object);
+        }
+    }
+
 public:
     TTxIndexReady(TController* self, TEvPrivate::TEvSchemaChangeDstAlterTxId::TPtr& ev)
         : TTxBase("TxIndexReadyTxId", self)
@@ -504,7 +572,7 @@ public:
         return TXTYPE_SCHEMA_CHANGE_REPORT;
     }
 
-    bool Execute(TTransactionContext& txc, const TActorContext&) override {
+    bool Execute(TTransactionContext& txc, const TActorContext& ctx) override {
         const auto key = TxIdEvent
             ? std::make_pair(TxIdEvent->Get()->ReplicationId, TxIdEvent->Get()->TargetId)
             : std::make_pair(ResultEvent->Get()->ReplicationId, ResultEvent->Get()->TargetId);
@@ -550,6 +618,7 @@ public:
                         NIceDb::TUpdate<Schema::Targets::DstPathOwnerId>(InvalidOwnerId),
                         NIceDb::TUpdate<Schema::Targets::DstPathLocalId>(InvalidLocalPathId)
                     );
+                    AddNotReplicatedIndex(db, *target, ctx);
                     for (auto progress = Self->IndexBuildProgress.begin(); progress != Self->IndexBuildProgress.end();) {
                         const auto& id = progress->first;
                         if (id.ReplicationId() == key.first && id.TargetId() == key.second) {

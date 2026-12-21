@@ -25,6 +25,7 @@
 #include <ydb/public/lib/ydb_cli/common/cert_format_converter.h>
 #include <ydb/public/lib/ydb_cli/common/colors.h>
 #include <ydb/public/lib/ydb_cli/common/log.h>
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/iam/iam.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/types/credentials/oauth2_token_exchange/credentials.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/types/credentials/oauth2_token_exchange/from_file.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/types/credentials/oauth2_token_exchange/jwt_token_source.h>
@@ -33,6 +34,7 @@
 
 #include <util/folder/path.h>
 #include <util/folder/dirut.h>
+#include <util/generic/algorithm.h>
 #include <util/string/strip.h>
 #include <util/string/builder.h>
 #include <util/system/env.h>
@@ -226,11 +228,29 @@ int TClientCommandRootCommon::Process(TConfig& config) {
     return TClientCommand::Process(config);
 }
 
+TClientSettings MakeYdbClientSettings() {
+    TClientSettings settings;
+    settings.EnableSsl = true;
+    settings.UseAccessToken = true;
+    settings.UseDefaultTokenFile = false;
+    settings.UseIamAuth = true;
+    settings.UseStaticCredentials = true;
+    settings.UseOauth2TokenExchange = true;
+    settings.UseExportToYt = false;
+    settings.MentionUserAccount = false;
+    settings.YdbDir = "ydb";
+    settings.EnableSvnRevision = false;
+    return settings;
+}
+
 TClientCommandRootCommon::TClientCommandRootCommon(const TString& name, const TClientSettings& settings)
     : TClientCommandRootBase(name)
     , Settings(settings)
 {
     ValidateSettings();
+    if (!Settings.EnableSvnRevision) {
+        EraseIf(Opts.GetOpts().Opts_, [](const auto& opt) { return opt->GetName() == "svnrevision"; });
+    }
     AddDangerousCommand(std::make_unique<TCommandAdmin>());
     AddCommand(std::make_unique<TCommandAuth>());
     AddCommand(std::make_unique<TCommandDiscovery>());
@@ -241,7 +261,7 @@ TClientCommandRootCommon::TClientCommandRootCommon(const TString& name, const TC
     AddCommand(std::make_unique<TCommandImport>());
     AddCommand(std::make_unique<TCommandMonitoring>());
     AddCommand(std::make_unique<TCommandOperation>());
-    AddCommand(std::make_unique<TCommandConfig>(this));
+    AddCommand(std::make_unique<TCommandConfig>(Settings.EnableShellCompletion ? this : nullptr));
     AddCommand(std::make_unique<TCommandInit>());
     AddCommand(std::make_unique<TCommandSql>());
     AddCommand(std::make_unique<TCommandTopic>());
@@ -303,6 +323,9 @@ void TClientCommandRootCommon::ValidateSettings() {
 void TClientCommandRootCommon::FillConfig(TConfig& config) {
     config.UseAccessToken = Settings.UseAccessToken.GetRef();
     config.UseIamAuth = Settings.UseIamAuth.GetRef();
+    if (config.UseIamAuth) {
+        config.IamEndpoint = NYdb::NIam::DEFAULT_ENDPOINT;
+    }
     config.UseStaticCredentials = Settings.UseStaticCredentials.GetRef();
     config.UseOauth2TokenExchange = Settings.UseOauth2TokenExchange.GetRef();
     config.UseExportToYt = Settings.UseExportToYt.GetRef();
@@ -340,6 +363,24 @@ void TClientCommandRootCommon::SetCredentialsGetter(TConfig& config) {
         if (config.UseOauth2TokenExchange) {
             if (config.Oauth2KeyFile) {
                 return CreateOauth2TokenExchangeFileCredentialsProviderFactory(config.Oauth2KeyFile, config.IamEndpoint);
+            }
+        }
+
+        if (config.UseIamAuth) {
+            if (config.YCToken) {
+                return CreateIamOAuthCredentialsProviderFactory(
+                    { {.Endpoint = config.IamEndpoint, .CaCerts = config.CaCerts}, config.YCToken });
+            }
+            if (config.UseMetadataCredentials) {
+                return CreateIamCredentialsProviderFactory();
+            }
+            if (config.SaKeyParams) {
+                return CreateIamJwtParamsCredentialsProviderFactory(
+                    { {.Endpoint = config.IamEndpoint, .CaCerts = config.CaCerts}, config.SaKeyParams });
+            }
+            if (config.SaKeyFile) {
+                return CreateIamJwtFileCredentialsProviderFactory(
+                    { {.Endpoint = config.IamEndpoint, .CaCerts = config.CaCerts}, config.SaKeyFile });
             }
         }
 
@@ -904,7 +945,7 @@ void TClientCommandRootCommon::ParseProfile() {
             Profile = ProfileManager->GetProfile(ProfileName);
         } else {
             MisuseErrors.push_back(TStringBuilder() << "Profile " << ProfileName << " does not exist." << Endl
-                << "Run \"ydb config profile list\" to see existing profiles");
+                << "Run \"" << Name << " config profile list\" to see existing profiles");
             return;
         }
     }

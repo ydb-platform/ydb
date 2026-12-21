@@ -573,6 +573,7 @@ void TBlobStorageController::Handle(TEvNodeWardenStorageConfig::TPtr ev) {
     }
 
     ApplyStaticGroupUpdateForSyncers(prevStaticGroups);
+    ScheduleSyncers();
     UpdateWaitingGroups(groupsToCheck);
 
     if (Loaded && BridgeInfo && (!prevStorageConfig || prevStorageConfig->GetClusterState().GetGeneration() <
@@ -921,17 +922,17 @@ void TBlobStorageController::Handle(TEvBlobStorage::TEvControllerDistconfRequest
         h->Rewrite(TEvInterconnect::EvForward, ev->InterconnectSession);
     }
 
-    rr.SetStatus(NKikimrBlobStorage::TEvControllerDistconfResponse::OK);
+    if (record.GetDedicatedConfigMode() || record.HasCompressedStorageConfig()) {
+        rr.SetStatus(NKikimrBlobStorage::TEvControllerDistconfResponse::Error);
+        rr.SetErrorReason("Dedicated storage configuration (storage.yaml) is no longer supported");
+        TActivationContext::Send(h.release());
+        return;
+    }
 
-    bool putConfigs = false;
-    bool lock = false;
+    rr.SetStatus(NKikimrBlobStorage::TEvControllerDistconfResponse::OK);
 
     std::optional<TString> mainYaml = record.HasCompressedMainConfig()
         ? std::make_optional(NYamlConfig::DecompressYamlString(record.GetCompressedMainConfig()))
-        : std::nullopt;
-
-    std::optional<TString> storageYaml = record.HasCompressedStorageConfig()
-        ? std::make_optional(NYamlConfig::DecompressYamlString(record.GetCompressedStorageConfig()))
         : std::nullopt;
 
     switch (record.GetOperation()) {
@@ -939,11 +940,12 @@ void TBlobStorageController::Handle(TEvBlobStorage::TEvControllerDistconfRequest
             if (ConsoleInteraction->RequestIsBeingProcessed()) {
                 rr.SetStatus(NKikimrBlobStorage::TEvControllerDistconfResponse::Error);
                 rr.SetErrorReason("a request is being processed right now");
-            } else if (record.GetDedicatedConfigMode() != StorageYamlConfig.has_value()) {
-                rr.SetStatus(NKikimrBlobStorage::TEvControllerDistconfResponse::Error);
-                rr.SetErrorReason("can't switch dedicated storage config section along with enabling distconf");
             } else {
-                putConfigs = lock = true;
+                if (YamlConfig) {
+                    rr.SetCompressedMainConfig(CompressSingleConfig(*YamlConfig));
+                    rr.SetExpectedMainConfigVersion(GetVersion(*YamlConfig) + 1);
+                }
+                ConfigLock.insert(ev->Recipient);
             }
             break;
 
@@ -952,10 +954,6 @@ void TBlobStorageController::Handle(TEvBlobStorage::TEvControllerDistconfRequest
             if (!mainYaml) {
                 rr.SetStatus(NKikimrBlobStorage::TEvControllerDistconfResponse::Error);
                 rr.SetErrorReason("missing main config yaml while disabling distconf");
-                break;
-            } else if (storageYaml.has_value() != record.GetDedicatedConfigMode()) {
-                rr.SetStatus(NKikimrBlobStorage::TEvControllerDistconfResponse::Error);
-                rr.SetErrorReason("storage yaml setting does not match desired dedicated storage config section mode");
                 break;
             }
 
@@ -966,12 +964,6 @@ void TBlobStorageController::Handle(TEvBlobStorage::TEvControllerDistconfRequest
             updatedMetadata.Version.emplace(mainYamlVersion + 1);
             TYamlConfig yamlConfig(*mainYaml, mainYamlVersion, NYamlConfig::ReplaceMetadata(*mainYaml, updatedMetadata));
 
-            // check if we have storage yaml expected version
-            std::optional<ui64> expectedStorageYamlConfigVersion;
-            if (record.HasExpectedStorageConfigVersion()) {
-                expectedStorageYamlConfigVersion.emplace(record.GetExpectedStorageConfigVersion());
-            }
-
             // in dry run mode, skip the actual commit and return success
             if (record.GetDryRun()) {
                 rr.SetStatus(NKikimrBlobStorage::TEvControllerDistconfResponse::OK);
@@ -979,8 +971,7 @@ void TBlobStorageController::Handle(TEvBlobStorage::TEvControllerDistconfRequest
             }
 
             // commit it
-            Execute(CreateTxCommitConfig(std::move(yamlConfig), std::make_optional(std::move(storageYaml)), std::nullopt,
-                expectedStorageYamlConfigVersion, std::exchange(h, {}), std::nullopt,
+            Execute(CreateTxCommitConfig(std::move(yamlConfig), std::nullopt, std::exchange(h, {}), std::nullopt,
                 TAuditLogInfo{record.GetPeerName(), NACLib::TUserToken{record.GetUserToken()}}));
             break;
         }
@@ -1040,9 +1031,8 @@ void TBlobStorageController::Handle(TEvBlobStorage::TEvControllerDistconfRequest
             if (record.HasStorageConfig()) {
                 record.GetStorageConfig().UnpackTo(&storageConfig);
             } else {
-                const TString& effectiveConfig = storageYaml ? *storageYaml : *mainYaml;
                 try {
-                    NKikimrConfig::TAppConfig appConfig = NYaml::Parse(effectiveConfig);
+                    NKikimrConfig::TAppConfig appConfig = NYaml::Parse(*mainYaml);
                     TString errorReason;
                     if (!NKikimr::NStorage::DeriveStorageConfig(appConfig, &storageConfig, &errorReason)) {
                         rr.SetStatus(NKikimrBlobStorage::TEvControllerDistconfResponse::Error);
@@ -1080,21 +1070,6 @@ void TBlobStorageController::Handle(TEvBlobStorage::TEvControllerDistconfRequest
             }
             break;
         }
-    }
-
-    if (putConfigs) {
-        if (YamlConfig) {
-            rr.SetCompressedMainConfig(CompressSingleConfig(*YamlConfig));
-            rr.SetExpectedMainConfigVersion(GetVersion(*YamlConfig) + 1);
-        }
-        if (StorageYamlConfig) {
-            rr.SetCompressedStorageConfig(CompressStorageYamlConfig(*StorageYamlConfig));
-        }
-        rr.SetExpectedStorageConfigVersion(ExpectedStorageYamlConfigVersion);
-    }
-
-    if (lock) {
-        ConfigLock.insert(ev->Recipient);
     }
 
     TActivationContext::Send(h.release());
@@ -1304,6 +1279,7 @@ STFUNC(TBlobStorageController::StateWork) {
         cFunc(TEvPrivate::EvRetryBridgePileOperation, HandleRetryBridgePileOperation);
         cFunc(TEvPrivate::EvRetryBridgeGroupModes, HandleRetryBridgeGroupModes);
         cFunc(TEvPrivate::EvCheckBridgeGroupModes, HandleCheckBridgeGroupModes);
+        cFunc(TEvPrivate::EvProcessSyncers, HandleProcessSyncers);
         cFunc(TEvPrivate::EvRetrySyncers, HandleRetrySyncers);
         cFunc(TEvPrivate::EvReconcileDataCenterStates, RetryDataCenterStates);
         hFunc(TEvBlobStorage::TEvControllerUpdateSyncerState, Handle);
@@ -1321,9 +1297,6 @@ STFUNC(TBlobStorageController::StateWork) {
             }
         break;
     }
-
-    // start any pending bridge syncers
-    ProcessSyncers();
 
     if (const TDuration time = TDuration::Seconds(timer.Passed()); time >= TDuration::MilliSeconds(100)) {
         YDB_LOG_ERROR("StateWork event processing took too much time",

@@ -4,8 +4,10 @@
 
 #include <yql/essentials/core/type_ann/type_ann_impl.h>
 #include <yql/essentials/core/type_ann/type_ann_pg.h>
+#include <yql/essentials/core/type_ann/type_ann_sql.h>
 #include <yql/essentials/core/type_ann/type_ann_yql.h>
 #include <yql/essentials/core/type_ann/type_ann_yql_flatten.h>
+#include <yql/essentials/core/type_ann/type_ann_yql_group_by.h>
 
 #include <yql/essentials/core/yql_expr_optimize.h>
 #include <yql/essentials/core/yql_join.h>
@@ -19,6 +21,49 @@
 namespace NYql {
 
 namespace {
+
+THashMap<TString, TString> BuildSortKeyRenames(const TStructExprType& projectionType, const TExprNode::TPtr& extraSortKeys,
+                                               const TVector<TString>& extraColumns) {
+    THashMap<TString, TString> renames;
+    if (!extraSortKeys) {
+        return renames;
+    }
+    THashSet<TString> usedNames(extraColumns.begin(), extraColumns.end());
+    for (const auto* field : projectionType.GetItems()) {
+        usedNames.emplace(field->GetName());
+    }
+    for (const auto& key : extraSortKeys->Tail().Children()) {
+        if (projectionType.FindItem(key->Content())) {
+            renames.emplace(key->Content(), NTypeAnnImpl::AllocateSqlColumnName(0, usedNames));
+        }
+    }
+    return renames;
+}
+
+TExprNode::TPtr RenameSortGroupRefs(const TExprNode::TPtr& root, const THashMap<TString, TString>& renames, TExprContext& ctx) {
+    TNodeOnNodeOwnedMap replacements;
+    VisitExpr(root, [&](const TExprNode::TPtr& node) {
+        if (node->IsCallable({"PgSubLink", "YqlSubLink"})) {
+            // Only the test expression reads the outer sort row; the query has its own grouping keys.
+            if (!node->Child(3)->IsCallable("Void")) {
+                replacements[node.Get()] = ctx.ChangeChild(*node, 3, RenameSortGroupRefs(node->ChildPtr(3), renames, ctx));
+            }
+            return false;
+        }
+        if (node->IsCallable({"PgGroupRef", "YqlGroupRef"})) {
+            const TString name = node->ChildrenSize() == 3 ? "_yql_agg_key_" + ToString(node->Tail().Content()) : TString(node->Tail().Content());
+            if (const auto* renamed = renames.FindPtr(name)) {
+                auto children = node->ChildrenList();
+                children.resize(4);
+                children[3] = ctx.NewAtom(node->Pos(), *renamed);
+                replacements[node.Get()] = ctx.ChangeChildren(*node, std::move(children));
+            }
+            return false;
+        }
+        return true;
+    });
+    return ctx.ReplaceNodes(TExprNode::TPtr(root), replacements);
+}
 
 TExprNode::TPtr BuildSqlSourceRenameLambda(
     TPositionHandle pos,
@@ -1304,7 +1349,8 @@ void GatherUsedWindows(const TExprNode::TPtr& window, const TExprNode::TPtr& pro
 
 TUsedColumns GatherUsedColumns(const TExprNode::TPtr& result, const TExprNode::TPtr& joinOps,
     const TExprNode::TPtr& filter, const TExprNode::TPtr& groupExprs, const TExprNode::TPtr& having, const TExprNode::TPtr& extraSortColumns,
-    const TExprNode::TPtr& window, const TWindowsCtx& winCtx, TVector<std::pair<TString, TString>>& joinUsingColumns) {
+    const TExprNode::TPtr& window, const TWindowsCtx& winCtx, TVector<std::pair<TString, TString>>& joinUsingColumns,
+    bool explicitYqlUsing) {
     TUsedColumns usedColumns;
     for (const auto& x : result->Tail().Children()) {
         AddColumnsFromType(x->Child(1)->GetTypeAnn(), usedColumns);
@@ -1339,7 +1385,10 @@ TUsedColumns GatherUsedColumns(const TExprNode::TPtr& result, const TExprNode::T
                     const auto outputName = join->ChildrenSize() > 4
                         ? join->Child(4)->Child(col)->Content()
                         : join->Child(2)->Child(col)->Content();
-                    usedColumns.erase(TString(outputName));
+                    // Retain native merged-key usage until columns from every clause have been collected.
+                    if (!explicitYqlUsing) {
+                        usedColumns.erase(TString(outputName));
+                    }
                     if (lr->Child(0)->IsAtom()) {
                         usedColumns.insert(std::make_pair(TString(lr->Child(0)->Content()), std::make_pair(Max<ui32>(), TString())));
                     }
@@ -1984,7 +2033,8 @@ TExprNode::TPtr BuildUsingCoalesceLambda(
     size_t size,
     std::invocable<size_t> auto usingEntry,
     TExprContext& ctx,
-    TStringBuf joinType)
+    TStringBuf joinType,
+    const THashSet<TString>* requiredColumns = nullptr)
 {
     // clang-format off
     return ctx.Builder(pos)
@@ -1992,10 +2042,16 @@ TExprNode::TPtr BuildUsingCoalesceLambda(
             .Param("row")
             .Callable("AsStruct")
                 .Do([&](TExprNodeBuilder& parent) -> TExprNodeBuilder& {
+                    size_t columnIndex = 0;
                     for (size_t i = 0; i < size; ++i) {
                         auto [name, lhs, rhs] = usingEntry(i);
+                        // Join keys need not be coalescible when their merged value is unused.
+                        if (requiredColumns && !requiredColumns->contains(name)) {
+                            continue;
+                        }
+                        const auto outputIndex = columnIndex++;
                         if (joinType != "full") {
-                            parent.List(i)
+                            parent.List(outputIndex)
                                 .Atom(0, name)
                                 .Callable(1, "Member")
                                     .Arg(0, "row")
@@ -2004,7 +2060,7 @@ TExprNode::TPtr BuildUsingCoalesceLambda(
                             .Seal();
                             continue;
                         }
-                        parent.List(i)
+                        parent.List(outputIndex)
                             .Atom(0, name)
                             .Callable(1, "Coalesce")
                                 .Callable(0, "Member")
@@ -2072,6 +2128,7 @@ std::tuple<TVector<ui32>, TExprNode::TListType> BuildJoinGroups(
     const TExprNode::TListType& cleanedInputs,
     const TExprNode::TPtr& joinOps,
     THashMap<TString, ui32> memberToInput,
+    const THashSet<TString>& usedUsingColumns,
     TExprContext& ctx,
     TOptimizeContext& optCtx,
     bool isYql,
@@ -2203,12 +2260,13 @@ std::tuple<TVector<ui32>, TExprNode::TListType> BuildJoinGroups(
 
                 current = BuildEquiJoin(pos, joinType, left, right, leftColumns, rightColumns, ctx);
 
+                const bool hasPhysicalUsingNames = join->ChildrenSize() > 4;
                 auto secondStruct = BuildUsingCoalesceLambda(pos, leftColumns.size(), [&](size_t i) {
                     return std::make_tuple(
-                        ansiJoins ? join->Child(4)->Child(i)->Content() : join->Child(2)->Child(i)->Content(),
+                        hasPhysicalUsingNames ? join->Child(4)->Child(i)->Content() : join->Child(2)->Child(i)->Content(),
                         leftColumns[i],
                         rightColumns[i]);
-                }, ctx, ansiJoins ? joinType : "full");
+                }, ctx, ansiJoins ? joinType : "full", isYql && !ansiJoins ? &usedUsingColumns : nullptr);
 
                 current = BuildUsingMap(
                     pos,
@@ -2217,7 +2275,7 @@ std::tuple<TVector<ui32>, TExprNode::TListType> BuildJoinGroups(
                     std::move(toRemove),
                     ctx);
 
-                if (ansiJoins) {
+                if (hasPhysicalUsingNames) {
                     for (const auto& column : join->Child(4)->Children()) {
                         memberToInput[TString(column->Content())] = *leftIdxs.begin();
                     }
@@ -2813,7 +2871,7 @@ TExprNode::TPtr BuildAggregationTraits(
 }
 
 TExprNode::TPtr MakeAbsentGroupingKey(const TExprNode& group, TExprContext& ctx) {
-    const TTypeAnnotationNode* type = group.Tail().GetTypeAnn().Get();
+    const TTypeAnnotationNode* type = group.Child(1)->GetTypeAnn().Get();
     if (type->GetKind() == ETypeAnnotationKind::Null) {
         return ctx.NewCallable(group.Pos(), "Null", {});
     }
@@ -2823,11 +2881,73 @@ TExprNode::TPtr MakeAbsentGroupingKey(const TExprNode& group, TExprContext& ctx)
     return ctx.NewCallable(group.Pos(), "Nothing", {ExpandType(group.Pos(), *type, ctx)});
 }
 
+TExprNode::TPtr BuildKeyExprsLambda(
+    TPositionHandle pos,
+    const TExprNode& groups,
+    bool isAnyGroupByAliasPresent,
+    TExprNode::TListType& groupKeysItems,
+    TExprContext& ctx)
+{
+    if (!groups.ChildrenSize()) {
+        return {};
+    }
+
+    auto arg = ctx.NewArgument(pos, "row");
+    auto arguments = ctx.NewArguments(pos, {arg});
+
+    TExprNode::TListType newColumns;
+    for (ui32 i = 0; i < groups.ChildrenSize(); ++i) {
+        const auto& group = groups.Child(i);
+        const auto& lambda = *group->Child(1);
+        TStringBuf columnName;
+
+        if (!isAnyGroupByAliasPresent && NTypeAnnImpl::IsPlainMemberOverArg(lambda.Tail(), columnName)) {
+            groupKeysItems.push_back(ctx.NewAtom(pos, columnName));
+            continue;
+        }
+
+        auto name = "_yql_agg_key_" + ToString(i);
+        groupKeysItems.push_back(ctx.NewAtom(pos, name));
+
+        // clang-format off
+        newColumns.push_back(ctx.Builder(pos)
+            .List()
+                .Atom(0, name)
+                .Apply(1, lambda)
+                    .With(0, arg)
+                .Seal()
+            .Seal()
+            .Build());
+        // clang-format on
+    }
+
+    auto newColumnsNode = ctx.NewCallable(pos, "AsStruct", std::move(newColumns));
+
+    // clang-format off
+    auto root = ctx.Builder(pos)
+        .Callable("FlattenMembers")
+            .List(0)
+                .Atom(0, "")
+                .Add(1, arg)
+            .Seal()
+            .List(1)
+                .Atom(0, "")
+                .Add(1, newColumnsNode)
+            .Seal()
+        .Seal()
+        .Build();
+    // clang-format on
+
+    return ctx.NewLambda(pos, std::move(arguments), std::move(root));
+}
+
 TExprNode::TPtr BuildGroup(
     TPositionHandle pos,
     TExprNode::TPtr list,
     const TAggs& aggs,
     const TExprNode::TPtr& groupExprs,
+    const TExprNode::TListType& groupKeysItems,
+    TExprNode::TPtr keyExprsLambda,
     const TExprNode::TPtr& groupSets,
     bool isCompact,
     const TExprNode::TPtr& finalExtTypes,
@@ -2973,61 +3093,8 @@ TExprNode::TPtr BuildGroup(
         }
     }
 
-    TExprNode::TListType groupKeysItems;
-    if (groupExprs->Tail().ChildrenSize()) {
-        auto arg = ctx.NewArgument(pos, "row");
-        auto arguments = ctx.NewArguments(pos, { arg });
-
-        TExprNode::TListType newColumns;
-        for (ui32 i = 0; i < groupExprs->Tail().ChildrenSize(); ++i) {
-            const auto& group = groupExprs->Tail().Child(i);
-            const auto& lambda = group->Tail();
-            TStringBuf columnName;
-            if (NTypeAnnImpl::IsPlainMemberOverArg(lambda.Tail(), columnName)) {
-                groupKeysItems.push_back(ctx.NewAtom(pos, columnName));
-                continue;
-            }
-
-            auto name = "_yql_agg_key_" + ToString(i);
-            groupKeysItems.push_back(ctx.NewAtom(pos, name));
-            // clang-format off
-            newColumns.push_back(ctx.Builder(pos)
-                .List()
-                    .Atom(0, name)
-                    .Apply(1, lambda)
-                        .With(0, arg)
-                    .Seal()
-                .Seal()
-                .Build());
-            // clang-format on
-        }
-
-        auto newColumnsNode = ctx.NewCallable(pos, "AsStruct", std::move(newColumns));
-        // clang-format off
-        auto root = ctx.Builder(pos)
-            .Callable("FlattenMembers")
-                .List(0)
-                    .Atom(0, "")
-                    .Add(1, arg)
-                .Seal()
-                .List(1)
-                    .Atom(0, "")
-                    .Add(1, newColumnsNode)
-                .Seal()
-            .Seal()
-            .Build();
-        // clang-format on
-
-        auto keyExprsLambda = ctx.NewLambda(pos, std::move(arguments), std::move(root));
-
-        // clang-format off
-        list = ctx.Builder(pos)
-            .Callable("OrderedMap")
-                .Add(0, list)
-                .Add(1, keyExprsLambda)
-            .Seal()
-            .Build();
-        // clang-format on
+    if (keyExprsLambda) {
+        list = ctx.NewCallable(pos, "OrderedMap", {std::move(list), std::move(keyExprsLambda)});
     }
 
     TVector<ui32> currentSetIndices;
@@ -4373,7 +4440,7 @@ void BuildExtraSortColumns(const TExprNode::TPtr& groupExprs,
 
 TExprNode::TPtr AddExtraSortColumns(const TExprNode::TPtr& root, const TExprNode::TPtr& originalArg, const TExprNode::TPtr& groupExprs,
     const TExprNode::TPtr& extraSortColumns, const TExprNode::TPtr& extraSortKeys,
-    size_t aggIndexBegin, size_t aggIndexEnd, TExprContext& ctx) {
+    size_t aggIndexBegin, size_t aggIndexEnd, const THashMap<TString, TString>& keyRenames, TExprContext& ctx) {
     // clang-format off
     return ctx.Builder(root->Pos())
         .Callable("FlattenMembers")
@@ -4391,9 +4458,10 @@ TExprNode::TPtr AddExtraSortColumns(const TExprNode::TPtr& root, const TExprNode
                         for (ui32 i = 0; i < list.size(); ++i) {
                             TStringBuf from = list[i];
                             from.SkipPrefix("_yql_extra_");
+                            const auto* renamed = keyRenames.FindPtr(list[i]);
                             // clang-format off
                             parent.List(i)
-                                .Atom(0, list[i])
+                                .Atom(0, renamed ? *renamed : list[i])
                                 .Callable(1, "Member")
                                     .Add(0, originalArg)
                                     .Atom(1, from)
@@ -4414,7 +4482,8 @@ TExprNode::TPtr AddExtraSortColumns(const TExprNode::TPtr& root, const TExprNode
 
 TExprNode::TPtr RemoveExtraSortColumns(const TExprNode::TPtr& list, const TExprNode::TPtr& groupExprs,
     const TExprNode::TPtr& extraSortColumns, const TExprNode::TPtr& extraSortKeys,
-    size_t aggIndexBegin, size_t aggIndexEnd, const TVector<TString>& sublinkColumns, TExprContext& ctx) {
+    size_t aggIndexBegin, size_t aggIndexEnd, const THashMap<TString, TString>& keyRenames,
+    const TVector<TString>& sublinkColumns, TExprContext& ctx) {
     // clang-format off
     return ctx.Builder(list->Pos())
         .Callable("OrderedMap")
@@ -4428,6 +4497,11 @@ TExprNode::TPtr RemoveExtraSortColumns(const TExprNode::TPtr& list, const TExprN
                             // clang-format on
                             TVector<TString> list;
                             BuildExtraSortColumns(groupExprs, extraSortColumns, extraSortKeys, aggIndexBegin, aggIndexEnd, list);
+                            for (auto& name : list) {
+                                if (const auto* renamed = keyRenames.FindPtr(name)) {
+                                    name = *renamed;
+                                }
+                            }
                             list.insert(list.end(), sublinkColumns.begin(), sublinkColumns.end());
                             for (ui32 i = 0; i < list.size(); ++i) {
                                 parent.Atom(i, list[i]);
@@ -4740,6 +4814,19 @@ TExprNode::TPtr CombineSetItems(TPositionHandle pos, const TExprNode::TPtr& left
     return ret;
 }
 
+TExprNode::TPtr PreserveUnionExternalColumns(
+    const TExprNode::TPtr& rename, const TColumnOrder& order, size_t externalCount, TExprContext& ctx)
+{
+    YQL_ENSURE(externalCount <= order.Size(), "External columns must be present in union output order");
+    auto members = rename->Tail().ChildrenList();
+    for (size_t index = order.Size() - externalCount; index < order.Size(); ++index) {
+        auto name = ctx.NewAtom(rename->Pos(), order.at(index).PhysicalName);
+        auto value = ctx.NewCallable(rename->Pos(), "Member", {rename->Head().HeadPtr(), name});
+        members.push_back(ctx.NewList(rename->Pos(), {name, std::move(value)}));
+    }
+    return ctx.ChangeChild(*rename, 1, ctx.NewCallable(rename->Pos(), "AsStruct", std::move(members)));
+}
+
 /// @param originalNode is the fully-typed original node, see YQL-20895.
 TExprNode::TPtr ExpandSqlSelectImpl(
     const TExprNode::TPtr& node,
@@ -4887,11 +4974,20 @@ TExprNode::TPtr ExpandSqlSelectImpl(
             } else {
                 // extract all used columns
                 TVector<std::pair<TString, TString>> joinUsingColumns;
-                auto usedColumns = GatherUsedColumns(result, joinOps, filter, groupExprs, having, extraSortColumns, window, winCtx, joinUsingColumns);
                 const bool ansiJoins = isYql && HasSetting(setItem->Tail(), "ansi_joins");
-                if (ansiJoins) {
-                    for (const auto& [group, column] : joinUsingColumns) {
-                        usedColumns.erase(column);
+                const bool explicitYqlUsing = isYql && !ansiJoins;
+                auto usedColumns = GatherUsedColumns(result, joinOps, filter, groupExprs, having, extraSortColumns, window, winCtx,
+                    joinUsingColumns, explicitYqlUsing);
+                THashSet<TString> usedUsingColumns;
+                for (const auto& [group, column] : joinUsingColumns) {
+                    const auto* operations = joinOps->Tail().Child(FromString<ui32>(group));
+                    if (ansiJoins || AnyOf(operations->Children(), [](const auto& join) {
+                            return join->ChildrenSize() > 1 && join->Child(1)->IsAtom("using");
+                        })) {
+                        // Explicit USING keys are computed by the join, rather than read from a source.
+                        if (usedColumns.erase(column) && explicitYqlUsing) {
+                            usedUsingColumns.insert(column);
+                        }
                     }
                 }
 
@@ -4905,7 +5001,7 @@ TExprNode::TPtr ExpandSqlSelectImpl(
                 } else {
                     TVector<ui32> groupForIndex;
                     TExprNode::TListType joinGroups;
-                    std::tie(groupForIndex, joinGroups) = BuildJoinGroups(node->Pos(), cleanedInputs, joinOps, memberToInput, ctx, optCtx, /*isYql=*/isYql,
+                    std::tie(groupForIndex, joinGroups) = BuildJoinGroups(node->Pos(), cleanedInputs, joinOps, memberToInput, usedUsingColumns, ctx, optCtx, /*isYql=*/isYql,
                         ansiJoins);
                     if (joinGroups.size() == 1) {
                         list = joinGroups.front();
@@ -4920,7 +5016,28 @@ TExprNode::TPtr ExpandSqlSelectImpl(
                 std::tie(list, joinedUniqueExt) = JoinOuter(node->Pos(), list, finalExtTypes, outerInputs, outerInputAliases, cleanedInputs, inputAliases, ctx);
             }
 
-            if (filter) {
+            TExprNode::TListType groupKeysItems;
+            TExprNode::TPtr keyExprsLambda;
+            const bool groupByExprBeforeWhere = HasSetting(setItem->Tail(), "group_by_expr_before_where");
+            YQL_ENSURE(!groupByExprBeforeWhere || isYql);
+
+            const bool isAnyGroupByAliasPresent = groupExprs && NTypeAnnImpl::HasAnyGroupByAlias(groupExprs->Tail());
+            YQL_ENSURE(!isAnyGroupByAliasPresent || isYql);
+
+            if (groupExprs) {
+                keyExprsLambda = BuildKeyExprsLambda(node->Pos(), groupExprs->Tail(), isAnyGroupByAliasPresent, groupKeysItems, ctx);
+            }
+
+            if (filter && !groupByExprBeforeWhere) {
+                list = BuildFilter(node->Pos(), list, filter->Tail().TailPtr(), inputAliases, cleanedInputs, ctx, optCtx, /*isYql=*/isYql);
+            }
+
+            if (keyExprsLambda && (groupByExprBeforeWhere || isAnyGroupByAliasPresent)) {
+                // Aggregate arguments can read a named key, including during DISTINCT extraction.
+                list = ctx.NewCallable(node->Pos(), "OrderedMap", {std::move(list), std::move(keyExprsLambda)});
+            }
+
+            if (filter && groupByExprBeforeWhere) {
                 list = BuildFilter(node->Pos(), list, filter->Tail().TailPtr(), inputAliases, cleanedInputs, ctx, optCtx, /*isYql=*/isYql);
             }
 
@@ -4956,7 +5073,7 @@ TExprNode::TPtr ExpandSqlSelectImpl(
             }
 
             if (groupExprs) {
-                list = BuildGroup(node->Pos(), list, aggs, groupExprs, groupSets, isCompact, finalExtTypes, joinedUniqueExt, /*isYql=*/isYql, ctx, optCtx);
+                list = BuildGroup(node->Pos(), list, aggs, groupExprs, groupKeysItems, std::move(keyExprsLambda), groupSets, isCompact, finalExtTypes, joinedUniqueExt, /*isYql=*/isYql, ctx, optCtx);
             }
 
             if (having) {
@@ -4985,9 +5102,15 @@ TExprNode::TPtr ExpandSqlSelectImpl(
             }
 
             bool hasExtraSortColumns = (extraSortColumns || extraSortKeys || (aggsSizeBeforeSort < aggs.size()));
+            THashMap<TString, TString> sortKeyRenames;
             if (hasExtraSortColumns) {
                 YQL_ENSURE(!distinctAll && !distinctOn);
-                projectionRoot = AddExtraSortColumns(projectionRoot, projectionArg, groupExprs, extraSortColumns, extraSortKeys, aggsSizeBeforeSort, aggs.size(), ctx);
+                TVector<TString> extraColumns;
+                BuildExtraSortColumns(groupExprs, extraSortColumns, extraSortKeys, aggsSizeBeforeSort, aggs.size(), extraColumns);
+                const auto* projectionType = originalSetItem->GetTypeAnn()->Cast<TListExprType>()->GetItemType()->Cast<TStructExprType>();
+                sortKeyRenames = BuildSortKeyRenames(*projectionType, extraSortKeys, extraColumns);
+                projectionRoot = AddExtraSortColumns(projectionRoot, projectionArg, groupExprs, extraSortColumns, extraSortKeys,
+                                                     aggsSizeBeforeSort, aggs.size(), sortKeyRenames, ctx);
             }
 
             // clang-format off
@@ -5022,7 +5145,11 @@ TExprNode::TPtr ExpandSqlSelectImpl(
                 auto sortLambdaRoot = sortLambda->TailPtr();
                 auto originalSortLambdaRoot = sortLambdaRoot;
 
+                // Aggregate lookup uses node identity, which renaming inside a test lambda can change.
                 RewriteAggsPartial(sortLambdaRoot, sortLambda->Head().HeadPtr(), aggId, ctx, optCtx, /*testExpr=*/false);
+                if (!sortKeyRenames.empty()) {
+                    sortLambdaRoot = RenameSortGroupRefs(sortLambdaRoot, sortKeyRenames, ctx);
+                }
 
                 auto [sortSubLinks, originalSortSubLinks] =
                     GatherSubLinksWithOriginal(sortLambdaRoot, originalSortLambdaRoot);
@@ -5046,18 +5173,32 @@ TExprNode::TPtr ExpandSqlSelectImpl(
             }
 
             if (hasExtraSortColumns) {
-                list = RemoveExtraSortColumns(list, groupExprs, extraSortColumns, extraSortKeys, aggsSizeBeforeSort, aggs.size(), sublinkColumns, ctx);
+                list = RemoveExtraSortColumns(list, groupExprs, extraSortColumns, extraSortKeys,
+                                              aggsSizeBeforeSort, aggs.size(), sortKeyRenames, sublinkColumns, ctx);
             }
         }
 
         setItemNodes.push_back(list);
     }
 
+    const bool unionByName = isYql && HasSetting(node->Head(), "union_by_name");
+    if (unionByName) {
+        auto normalization = BuildYqlUnionByName(originalNode->Head(), originalSetItems->Tail().ChildrenList(), ctx, *optCtx.Types);
+        YQL_ENSURE(normalization, "Validated UNION BY NAME inputs must normalize");
+        for (size_t index = 0; index < setItemNodes.size(); ++index) {
+            auto rename = normalization->Renames[index];
+            if (columnOrder && !columnOrder->External.empty()) {
+                rename = PreserveUnionExternalColumns(rename, columnOrder->Target, columnOrder->External.size(), ctx);
+            }
+            setItemNodes[index] = ctx.NewCallable(node->Pos(), "Map", {setItemNodes[index], std::move(rename)});
+        }
+    }
+
     TExprNode::TPtr list;
     if (onlyOneSetItem == 1) {
         list = setItemNodes.front();
     } else {
-        if (!isYql || optCtx.Types->PositionalUnionAll) {
+        if (!isYql || (optCtx.Types->PositionalUnionAll && !unionByName)) {
             YQL_ENSURE(columnOrder, "Positional set operations require column order");
             for (ui32 inputIndex = 0; inputIndex < setItemNodes.size(); ++inputIndex) {
                 setItemNodes[inputIndex] = NormalizeColumnOrder(

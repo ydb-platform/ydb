@@ -1473,6 +1473,41 @@ END DO)", NQuery::TTxControl::NoTx())
         }
     }
 
+    Y_UNIT_TEST(StreamingQueriesSysViewWithSinglePoolSlot) {
+        auto ydb = NWorkloadManager::TYdbSetupSettings().PoolId("olap").ConcurrentQueryLimit(1).QueueSize(0).Create();
+        const auto settings = NWorkloadManager::TQueryRunnerSettings().PoolId("");
+        NWorkloadManager::TSampleQueries::CheckSuccess(ydb->ExecuteQuery(fmt::format(R"(
+            CREATE TOPIC MyTopic;
+            CREATE EXTERNAL DATA SOURCE MySource WITH (
+                SOURCE_TYPE = "Ydb",
+                LOCATION = "localhost:{port}",
+                DATABASE_NAME = "/Root",
+                AUTH_METHOD = "NONE"
+            );
+        )", "port"_a = ydb->GetGrpcPort()), settings));
+        NWorkloadManager::TSampleQueries::CheckSuccess(ydb->ExecuteQuery(R"(
+            CREATE STREAMING QUERY MyStreamingQuery WITH (RUN = FALSE) AS DO BEGIN
+                INSERT INTO MySource.MyTopic SELECT * FROM MySource.MyTopic
+            END DO
+        )", settings));
+
+        ydb->ExecuteSchemeQuery(R"(
+            CREATE RESOURCE POOL CLASSIFIER all_queries WITH (RESOURCE_POOL = "olap");
+        )");
+        NWorkloadManager::WaitForClassifierPropagation(*ydb->GetRuntime(), 0, "olap");
+
+        // The outer query holds the only slot. A nested scan that re-enters the pool is rejected immediately.
+        const auto result = ydb->ExecuteQuery(R"(
+            SELECT Path, Status, Run, Text, LastExecutionId FROM `.sys/streaming_queries`
+            WHERE Path = "/Root/MyStreamingQuery"
+        )", settings);
+        NWorkloadManager::TSampleQueries::CheckSuccess(result);
+        UNIT_ASSERT_VALUES_EQUAL(result.Response.GetResponse().GetEffectivePoolId(), "olap");
+        NYdb::TResultSetParser rows(result.GetResultSet(0));
+        UNIT_ASSERT(rows.TryNextRow());
+        UNIT_ASSERT_VALUES_EQUAL(*rows.ColumnParser("Path").GetOptionalUtf8(), "/Root/MyStreamingQuery");
+    }
+
     Y_UNIT_TEST(StreamingQueriesOnServerless) {
         auto ydb = NWorkloadManager::TYdbSetupSettings().CreateSampleTenants(/* value */ true).Create();
 

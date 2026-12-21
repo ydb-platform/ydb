@@ -103,6 +103,29 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
             "/Root/Topic");
     }
 
+    Y_UNIT_TEST(RowResolvedTimestampsOnlyForIndexBuildTarget) {
+        const auto check = [](const NKikimrReplication::TReplicationConfig& config,
+                std::optional<TDuration> plain, std::optional<TDuration> indexBuild) {
+            TReplication replication(1, TPathId(1, 1), config, "/Root");
+            const auto tableId = replication.AddTarget(TReplication::ETargetKind::Table,
+                std::make_shared<TTargetTable::TTableConfig>("/Root/Table", "/Root/Replica"));
+            const auto indexId = replication.AddTarget(TReplication::ETargetKind::IndexTable,
+                std::make_shared<TTargetIndexTable::TIndexTableConfig>(
+                    "/Root/Table/Index", "/Root/Replica/Index/indexImplTable", false));
+            replication.FindTarget(indexId)->SetIndexBuild(true);
+            UNIT_ASSERT_EQUAL(GetStreamResolvedTimestamps(replication, *replication.FindTarget(tableId)), plain);
+            UNIT_ASSERT_EQUAL(GetStreamResolvedTimestamps(replication, *replication.FindTarget(indexId)), indexBuild);
+        };
+
+        NKikimrReplication::TReplicationConfig row;
+        row.MutableConsistencySettings()->MutableRow();
+        check(row, std::nullopt, TDuration::Seconds(1));
+
+        NKikimrReplication::TReplicationConfig global;
+        global.MutableConsistencySettings()->MutableGlobal()->SetCommitIntervalMilliSeconds(10000);
+        check(global, TDuration::Seconds(10), TDuration::Seconds(10));
+    }
+
     enum class EBootstrapStage {
         Changefeed,
         Consumer,
@@ -961,6 +984,28 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
         setup.VerifyConsumer(false, TDuration::Days(1), streamPath);
         const auto retention = setup.Runtime.GrabEdgeEvent<TEvYdbProxy::TEvAlterTopicRequest>(setup.Proxy);
         UNIT_ASSERT_VALUES_EQUAL(std::get<TString>(retention->Get()->GetArgs()), streamPath);
+        setup.Reply<TEvYdbProxy::TEvAlterTopicResponse>(retention->Cookie);
+        setup.Finish();
+    }
+
+    Y_UNIT_TEST(StaleConsumerDescribeRetries) {
+        TStreamSetup setup(false, TDuration::Seconds(1), TDuration::Days(1));
+        const auto consumer = setup.CreateConsumer();
+        setup.Reply<TEvYdbProxy::TEvAlterTopicResponse>(consumer->Cookie);
+        // The source has not yet published the added consumer.
+        const auto stale = setup.Runtime.GrabEdgeEvent<TEvYdbProxy::TEvDescribeTopicRequest>(setup.Proxy);
+        setup.Runtime.Send(new IEventHandle(setup.Creator, setup.Proxy, new TEvYdbProxy::TEvDescribeTopicResponse(
+            NYdb::TStatus(NYdb::EStatus::SUCCESS, {}), Ydb::Topic::DescribeTopicResult()), 0, stale->Cookie));
+        UNIT_ASSERT(setup.Runtime.GrabEdgeEvent<TEvPrivate::TEvCancelCreateStream>(setup.Parent));
+        setup.Allow();
+        const auto again = setup.Runtime.GrabEdgeEvent<TEvYdbProxy::TEvAlterTopicRequest>(setup.Proxy);
+        UNIT_ASSERT_VALUES_EQUAL(TStreamSetup::Settings(again).AddConsumers_.size(), 1);
+        setup.Reply<TEvYdbProxy::TEvAlterTopicResponse>(again->Cookie, NYdb::EStatus::ALREADY_EXISTS);
+        const auto configure = setup.Runtime.GrabEdgeEvent<TEvYdbProxy::TEvAlterTopicRequest>(setup.Proxy);
+        UNIT_ASSERT_VALUES_EQUAL(TStreamSetup::Settings(configure).AlterConsumers_.size(), 1);
+        setup.Reply<TEvYdbProxy::TEvAlterTopicResponse>(configure->Cookie);
+        setup.VerifyConsumer();
+        const auto retention = setup.Runtime.GrabEdgeEvent<TEvYdbProxy::TEvAlterTopicRequest>(setup.Proxy);
         setup.Reply<TEvYdbProxy::TEvAlterTopicResponse>(retention->Cookie);
         setup.Finish();
     }

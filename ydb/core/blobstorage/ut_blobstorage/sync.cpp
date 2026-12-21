@@ -6,10 +6,48 @@
 #include <ydb/core/blobstorage/vdisk/synclog/blobstorage_synclog_public_events.h>
 #include <ydb/core/blobstorage/vdisk/synclog/blobstorage_synclogkeeper_committer.h>
 #include <util/random/random.h>
+#include <util/generic/scope.h>
 #include <deque>
 #include <utility>
 
 Y_UNIT_TEST_SUITE(BlobStorageSync) {
+
+    bool HasBlobIngress(TEnvironmentSetup& env, const TBlobStorageGroupInfo& info, ui32 orderNumber,
+            const TLogoBlobID& blobId) {
+        const auto result = env.SyncQueryFactory<TEvBlobStorage::TEvVGetResult>(info.GetActorId(orderNumber), [&] {
+            return TEvBlobStorage::TEvVGet::CreateExtremeIndexQuery(info.GetVDiskId(orderNumber), TInstant::Max(),
+                NKikimrBlobStorage::FastRead, TEvBlobStorage::TEvVGet::EFlags::ShowInternals,
+                {}, {blobId.FullID()});
+        });
+        UNIT_ASSERT_VALUES_EQUAL(result->Record.GetStatus(), NKikimrProto::OK);
+        UNIT_ASSERT_VALUES_EQUAL(result->Record.ResultSize(), 1);
+        return result->Record.GetResult(0).HasIngress();
+    }
+
+    Y_UNIT_TEST(ClockStepBackDoesNotPausePeerSync) {
+        TEnvironmentSetup env({
+            .NodeCount = 9,
+            .Erasure = TBlobStorageGroupType::ErasureMirror3dc,
+        });
+        env.CreateBoxAndPool(1, 1);
+        env.Sim(TDuration::Seconds(30));
+        const auto info = env.GetGroupInfo(env.GetGroups().front());
+        const TVDiskID peerVDisk = info->GetVDiskId(0);
+
+        const auto originalTimeProvider = std::exchange(TAppData::TimeProvider, CreateDeterministicTimeProvider(0));
+        Y_DEFER {
+            TAppData::TimeProvider = originalTimeProvider;
+        };
+
+        const TLogoBlobID blobId(1, 1, 1, 0, 16, 0, 1);
+        env.PutBlob(peerVDisk, blobId, TString(16, 'S'));
+        const auto barrier = env.Runtime->AllocateEdgeActor(info->GetActorId(6).NodeId());
+        env.Runtime->Schedule(TDuration::Seconds(10),
+            new IEventHandle(barrier, barrier, new TEvents::TEvWakeup()), nullptr, barrier.NodeId());
+        env.Runtime->WaitForEdgeActorEvent<TEvents::TEvWakeup>(barrier);
+
+        UNIT_ASSERT(HasBlobIngress(env, *info, 6, blobId));
+    }
 
     Y_UNIT_TEST(RejectedLocalSyncDataDoesNotAdvanceCheckpoint) {
         TEnvironmentSetup env({
@@ -21,7 +59,6 @@ Y_UNIT_TEST_SUITE(BlobStorageSync) {
         env.Sim(TDuration::Seconds(30));
         const auto info = env.GetGroupInfo(env.GetGroups().front());
         const TVDiskID peerVDisk = info->GetVDiskId(0);
-        const TVDiskID receiverVDisk = info->GetVDiskId(6);
         const ui32 receiverNode = info->GetActorId(6).NodeId();
 
         bool rejected = false;
@@ -46,14 +83,7 @@ Y_UNIT_TEST_SUITE(BlobStorageSync) {
         env.Runtime->FilterFunction = {};
         UNIT_ASSERT_C(rejected, "A nonempty TEvLocalSyncData must be rejected with OUT_OF_SPACE");
 
-        const auto result = env.SyncQueryFactory<TEvBlobStorage::TEvVGetResult>(info->GetActorId(6), [&] {
-            return TEvBlobStorage::TEvVGet::CreateExtremeIndexQuery(receiverVDisk, TInstant::Max(),
-                NKikimrBlobStorage::FastRead, TEvBlobStorage::TEvVGet::EFlags::ShowInternals,
-                {}, {blobId.FullID()});
-        });
-        UNIT_ASSERT_VALUES_EQUAL(result->Record.GetStatus(), NKikimrProto::OK);
-        UNIT_ASSERT_VALUES_EQUAL(result->Record.ResultSize(), 1);
-        UNIT_ASSERT_C(result->Record.GetResult(0).HasIngress(),
+        UNIT_ASSERT_C(HasBlobIngress(env, *info, 6, blobId),
             "The rejected metadata batch must be fetched again and applied");
     }
 

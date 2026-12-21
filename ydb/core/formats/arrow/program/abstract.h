@@ -9,6 +9,7 @@
 #include <util/generic/string.h>
 
 #include <optional>
+#include <ydb/library/conclusion/verify/verify.h>
 
 namespace NKikimr::NArrow::NAccessor {
 class TAccessorsCollection;
@@ -111,26 +112,26 @@ public:
 
     ui32 GetColumnIdVerified(const char* name) const {
         auto result = GetColumnIdOptional(name);
-        YDB_LOG_VERIFY(!!result);
+        YDB_LOG_VERIFY_OR_THROW(!!result);
         return *result;
     }
 
     ui32 GetColumnIdVerified(const TString& name) const {
         auto result = GetColumnIdOptional(name);
-        YDB_LOG_VERIFY(!!result);
+        YDB_LOG_VERIFY_OR_THROW(!!result);
         return *result;
     }
 
     ui32 GetColumnIdVerified(const std::string& name) const {
         auto result = GetColumnIdOptional(TString(name.data(), name.size()));
-        YDB_LOG_VERIFY(!!result);
+        YDB_LOG_VERIFY_OR_THROW(!!result);
         return *result;
     }
 
     std::set<ui32> GetColumnIdsSetVerified(const std::set<TString>& columnNames) const {
         std::set<ui32> result;
         for (auto&& i : columnNames) {
-            YDB_LOG_VERIFY(result.emplace(GetColumnIdVerified(i)).second);
+            YDB_LOG_VERIFY_OR_THROW(result.emplace(GetColumnIdVerified(i)).second);
         }
         return result;
     }
@@ -149,12 +150,12 @@ private:
 
 public:
     virtual TString GetColumnName(ui32 id, bool required = true) const override {
-        YDB_LOG_VERIFY(id);
+        YDB_LOG_VERIFY_OR_THROW(id);
         if (id < (ui32)Schema->num_fields() + 1) {
             const std::string& name = Schema->field(id - 1)->name();
             return TString(name.data(), name.size());
         } else {
-            YDB_LOG_VERIFY(!required);
+            YDB_LOG_VERIFY_OR_THROW(!required);
             return "";
         }
     }
@@ -167,7 +168,7 @@ public:
         }
     }
     virtual TColumnInfo GetDefaultColumn() const override {
-        YDB_LOG_VERIFY(false);
+        YDB_LOG_VERIFY_OR_THROW(false);
         return TColumnInfo::Generated(0, "");
     }
     TSchemaColumnResolver(const std::shared_ptr<arrow::Schema>& schema)
@@ -231,7 +232,6 @@ enum class EProcessorType {
     FetchOriginalData,
     AssembleOriginalData,
     CheckIndexData,
-    CheckHeaderData,
     ShortCircuitLogic,
     Deduplication,
     ReserveMemory
@@ -291,7 +291,7 @@ public:
     TCompositeResourcesAggregator(const std::vector<std::shared_ptr<IResourcesAggregator>>& aggregators)
         : Aggregators(aggregators)
     {
-        YDB_LOG_VERIFY(Aggregators.size());
+        YDB_LOG_VERIFY_OR_THROW(Aggregators.size());
     }
 };
 
@@ -312,7 +312,7 @@ public:
     }
 
     static TExecutionResult Pending(std::shared_ptr<IAsyncJob>&& job) {
-        YDB_LOG_VERIFY(job);
+        YDB_LOG_VERIFY_OR_THROW(job);
         TExecutionResult result;
         result.AsyncJob = std::move(job);
         return result;
@@ -323,7 +323,7 @@ public:
     }
 
     std::shared_ptr<IAsyncJob> ExtractPendingJob() {
-        YDB_LOG_VERIFY(AsyncJob);
+        YDB_LOG_VERIFY_OR_THROW(AsyncJob);
         return std::move(AsyncJob);
     }
 
@@ -376,26 +376,26 @@ public:
     void ExchangeInput(const ui32 resourceIdFrom, const ui32 resourceIdTo) {
         bool found = false;
         for (auto&& i : Input) {
-            YDB_LOG_VERIFY(i.GetColumnId() != resourceIdTo);
+            YDB_LOG_VERIFY_OR_THROW(i.GetColumnId() != resourceIdTo);
             if (i.GetColumnId() == resourceIdFrom) {
-                YDB_LOG_VERIFY(!found);
+                YDB_LOG_VERIFY_OR_THROW(!found);
                 found = true;
                 i = TColumnChainInfo(resourceIdTo);
             }
         }
-        YDB_LOG_VERIFY(found);
+        YDB_LOG_VERIFY_OR_THROW(found);
     }
 
     void AddInput(const ui32 resourceId) {
         for (auto&& i : Input) {
-            YDB_LOG_VERIFY(i.GetColumnId() != resourceId);
+            YDB_LOG_VERIFY_OR_THROW(i.GetColumnId() != resourceId);
         }
         Input.emplace_back(TColumnChainInfo(resourceId));
     }
 
     void AddOutput(const ui32 resourceId) {
         for (auto&& i : Output) {
-            YDB_LOG_VERIFY(i.GetColumnId() != resourceId);
+            YDB_LOG_VERIFY_OR_THROW(i.GetColumnId() != resourceId);
         }
         Output.emplace_back(TColumnChainInfo(resourceId));
     }
@@ -408,7 +408,7 @@ public:
                 return;
             }
         }
-        YDB_LOG_VERIFY(false);
+        YDB_LOG_VERIFY_OR_THROW(false);
     }
 
     bool HasInput(const ui32 resourceId) {
@@ -421,19 +421,19 @@ public:
     }
 
     void SetOutputResourceIdOnce(const ui32 resourceId) {
-        YDB_LOG_VERIFY(Output.size() == 1,
+        YDB_LOG_VERIFY_OR_THROW(Output.size() == 1,
             {"size", Output.size()});
         Output.front() = TColumnChainInfo(resourceId);
     }
 
     ui32 GetOutputColumnIdOnce() const {
-        YDB_LOG_VERIFY(Output.size() == 1,
+        YDB_LOG_VERIFY_OR_THROW(Output.size() == 1,
             {"size", Output.size()});
         return Output.front().GetColumnId();
     }
 
     ui32 GetInputColumnIdOnce() const {
-        YDB_LOG_VERIFY(Input.size() == 1,
+        YDB_LOG_VERIFY_OR_THROW(Input.size() == 1,
             {"size", Input.size()});
         return Input.front().GetColumnId();
     }
@@ -476,7 +476,7 @@ public:
         , ColumnsToDrop(std::move(toDrop))
         , Processor(std::move(processor))
     {
-        YDB_LOG_VERIFY(Processor);
+        YDB_LOG_VERIFY_OR_THROW(Processor);
     }
 
     const IResourceProcessor* operator->() const {

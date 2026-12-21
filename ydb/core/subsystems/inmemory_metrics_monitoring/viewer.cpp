@@ -327,7 +327,13 @@ import {createInMemoryMetricsClient,parseQuery,formatQuery} from '../static/metr
   if(fixed){[begin,end]=fixed;}else{end=series.length?Math.max(...series.map(s=>s.end)):Date.now();begin=end-Number($('period').value)*1000;}
 
   legend();for(const chart of charts)chart.destroy();charts=[];$('charts').replaceChildren();$('notes').replaceChildren();
-  if(series.some(s=>s.truncated))$('notes').append(text('p','History is truncated to the latest 65,536 points per line.','imm-note'));
+  const counts=new Set(series.filter(s=>s.truncated).map(s=>s.points.length));
+  if(counts.size){
+   const [count]=counts;
+   $('notes').append(text('p',counts.size===1&&count>0
+    ?'History is truncated: '+count.toLocaleString('en-US')+' point'+(count===1?'':'s')+' returned per truncated line.'
+    :'History is truncated for some lines.','imm-note'));
+  }
   if(limited)$('notes').append(text('p','Comparison is limited to 16 matching series per query and 64 series in total.','imm-note'));
   const separate=$('separate').checked;$('charts').classList.toggle('imm-separated',separate);$('charts').style.setProperty('--columns',$('columns').value);$('columns-label').hidden=!separate;
   // While a refresh is pending or has failed, label the charts with the queries that produced the data.

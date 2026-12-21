@@ -1,7 +1,9 @@
 LIBRARY()
 
 PEERDIR(
+    contrib/libs/zstd
     ydb/core/protos
+    ydb/core/tx/replication/common/column_mapping
     ydb/library/actors/core
     ydb/library/protobuf_printer
 )
@@ -17,3 +19,7 @@ SRCS(
 )
 
 END()
+
+RECURSE(
+    column_mapping
+)

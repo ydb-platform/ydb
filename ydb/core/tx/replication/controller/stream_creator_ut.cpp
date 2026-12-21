@@ -336,7 +336,7 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
     }
 
     void Basic(const std::optional<TDuration>& resolvedTimestamps = {}, bool enableOmitBackupAttribute = false,
-            bool supportsKeyRangeAutopartitioning = false, bool schemaChanges = false, bool initialScan = true)
+            bool supportsKeyRangeAutopartitioning = false, bool schemaChanges = false, bool initialScan = true, bool binary = false)
     {
         TEnv env;
         env.GetRuntime().SetLogPriority(NKikimrServices::REPLICATION_CONTROLLER, NLog::PRI_TRACE);
@@ -368,7 +368,7 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
             std::make_shared<TTargetTable::TTableConfig>("/Root/Table", "/Root/Replica"),
             "Stream", "/Root/Table/Stream", "replicationConsumer", TDuration::Hours(1), resolvedTimestamps,
             false, true, schemaChanges, initialScan, false, TDuration::Seconds(1), TDuration::Days(1), false,
-            enableOmitBackupAttribute, supportsKeyRangeAutopartitioning
+            enableOmitBackupAttribute, supportsKeyRangeAutopartitioning, binary
         ));
         {
             auto ev = env.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvRequestCreateStream>(env.GetSender());
@@ -378,6 +378,14 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
             auto ev = env.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvCreateStreamResult>(env.GetSender());
             UNIT_ASSERT(ev->Get()->IsSuccess());
             UNIT_ASSERT_VALUES_EQUAL(ev->Get()->SchemaChanges, schemaChanges);
+            UNIT_ASSERT_VALUES_EQUAL(ev->Get()->BinarySourceSchema.has_value(), binary);
+            if (binary) {
+                const auto& source = *ev->Get()->BinarySourceSchema;
+                UNIT_ASSERT_VALUES_EQUAL(source.ColumnsSize(), 2);
+                UNIT_ASSERT_VALUES_EQUAL(source.GetPrimaryKeyColumnNames(0), "key");
+                UNIT_ASSERT(source.GetColumns(0).GetSourceId());
+                UNIT_ASSERT(source.GetColumns(1).GetSourceId());
+            }
         }
 
         auto desc = env.GetDescription("/Root/Table");
@@ -387,7 +395,7 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
 
         const auto& stream = streams.at(0);
         UNIT_ASSERT_VALUES_EQUAL(stream.GetMode(), NKikimrSchemeOp::ECdcStreamModeUpdate);
-        UNIT_ASSERT_VALUES_EQUAL(stream.GetFormat(), NKikimrSchemeOp::ECdcStreamFormatJson);
+        UNIT_ASSERT_VALUES_EQUAL(stream.GetFormat(), binary ? NKikimrSchemeOp::ECdcStreamFormatBinary : NKikimrSchemeOp::ECdcStreamFormatJson);
         UNIT_ASSERT_VALUES_EQUAL(stream.GetSchemaChanges(), schemaChanges);
         UNIT_ASSERT_VALUES_EQUAL(stream.GetVirtualTimestamps(), resolvedTimestamps.has_value());
         UNIT_ASSERT_VALUES_EQUAL(stream.GetResolvedTimestampsIntervalMs(), resolvedTimestamps.value_or(TDuration::Zero()).MilliSeconds());
@@ -421,6 +429,10 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
 
     Y_UNIT_TEST(Basic) {
         Basic();
+    }
+
+    Y_UNIT_TEST(BinaryWithSchemaChanges) {
+        Basic(TDuration::Seconds(10), false, false, true, true, true);
     }
 
     Y_UNIT_TEST(OmitBackupAttributeEnabled) {
@@ -736,12 +748,14 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
         TActorId Proxy;
         TActorId Creator;
         bool RetentionRequested = false;
+        bool Transfer = false;
         TTestActorRuntime::TEventObserverHolder Observer;
 
         explicit TStreamSetup(bool transfer = false, TDuration retention = TDuration::Seconds(1),
                 TDuration availability = TDuration::Days(1), bool describeOnly = false, bool important = false,
                 TString streamPath = {}, bool enableOmitBackupAttribute = false)
         {
+            Transfer = transfer;
             Runtime.Initialize(TAppPrepare().Unwrap());
             Parent = Runtime.AllocateEdgeActor();
             Proxy = Runtime.AllocateEdgeActor();
@@ -808,6 +822,16 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
         }
 
         void Finish(NYdb::EStatus status = NYdb::EStatus::SUCCESS) {
+            if (!Transfer && status == NYdb::EStatus::SUCCESS) {
+                const auto request = Runtime.GrabEdgeEvent<TEvYdbProxy::TEvDescribeTableRequest>(Proxy);
+                Ydb::Table::DescribeTableResult table;
+                auto& stream = *table.add_changefeeds();
+                stream.set_name("Stream");
+                stream.set_format(Ydb::Table::ChangefeedFormat::FORMAT_JSON);
+                stream.set_mode(Ydb::Table::ChangefeedMode::MODE_UPDATES);
+                Runtime.Send(new IEventHandle(Creator, Proxy, new TEvYdbProxy::TEvDescribeTableResponse(
+                    NYdb::TStatus(status, {}), std::move(table), NYdb::NTable::TDescribeTableSettings()), 0, request->Cookie));
+            }
             const auto result = Runtime.GrabEdgeEvent<TEvPrivate::TEvCreateStreamResult>(Parent);
             UNIT_ASSERT_VALUES_EQUAL(result->Get()->Status.GetStatus(), status);
         }

@@ -1,4 +1,5 @@
 #include "base_table_writer.h"
+#include "binary_change_record.h"
 #include "json_change_record.h"
 #include "table_writer.h"
 
@@ -46,6 +47,39 @@ public:
     }
 };
 
+class TBinaryParser final: public IChangeRecordParser {
+    TLightweightSchema::TCPtr Schema;
+    const bool Consistent;
+
+public:
+    explicit TBinaryParser(EWriteMode mode)
+        : Consistent(mode == EWriteMode::Consistent)
+    {}
+
+    void SetSchema(TLightweightSchema::TCPtr schema) override {
+        Schema = std::move(schema);
+    }
+
+    TBinaryChangeRecord::TPtr Parse(const TString& source, ui64 id, TString&& body) override {
+        return MakeIntrusive<TBinaryChangeRecord>(source, id, std::move(body), *Schema, Consistent);
+    }
+
+    ESchemaChangeResult ParseSchemaChange(const NChangeExchange::IChangeRecord& record,
+            NKikimrReplication::TSchemaChange& schema, TString& error) const override
+    {
+        const auto& binary = static_cast<const TBinaryChangeRecord&>(record);
+        if (binary.GetError()) {
+            error = binary.GetError();
+            return ESchemaChangeResult::Error;
+        }
+        if (binary.GetKind() != NChangeExchange::IChangeRecord::EKind::CdcSchemaChange) {
+            return ESchemaChangeResult::NotSchemaChange;
+        }
+        schema.CopyFrom(binary.GetSchemaChange());
+        return ESchemaChangeResult::SchemaChange;
+    }
+};
+
 class TSerializer: public IChangeRecordSerializer {
     class TVisitor: public NChangeExchange::TBaseVisitor {
         TMemoryPool& MemoryPool;
@@ -60,6 +94,10 @@ class TSerializer: public IChangeRecordSerializer {
 
         void Visit(const TChangeRecord& record) override {
             record.Serialize(Record, MemoryPool);
+        }
+
+        void Visit(const TBinaryChangeRecord& record) override {
+            record.Serialize(Record);
         }
     };
 
@@ -93,6 +131,10 @@ public:
         SetPartitionId(NChangeExchange::ResolveSchemaBoundaryPartitionId(KeyDesc, record.GetKey()));
     }
 
+    void Visit(const TBinaryChangeRecord& record) override {
+        SetPartitionId(NChangeExchange::ResolveSchemaBoundaryPartitionId(KeyDesc, record.GetKey()));
+    }
+
 private:
     const NKikimr::TKeyDesc& KeyDesc;
 };
@@ -102,6 +144,9 @@ IActor* CreateLocalTableWriter(const TString& database, const TPathId& tablePath
         return new TPartitionResolver(keyDesc);
     };
 
+    if (settings && settings->HasBinarySourceSchema()) {
+        return CreateLocalTableWriter(database, tablePathId, MakeHolder<TBinaryParser>(mode), MakeHolder<TSerializer>(), createResolverFn, mode, settings);
+    }
     return CreateLocalTableWriter(database, tablePathId, MakeHolder<TParser>(), MakeHolder<TSerializer>(), createResolverFn, mode, settings);
 }
 

@@ -3945,6 +3945,9 @@ TChangefeedDescription TChangefeedDescription::FromProto(const TProto& proto) {
 
     EChangefeedFormat format;
     switch (proto.format()) {
+    case Ydb::Table::ChangefeedFormat::FORMAT_BINARY:
+        format = EChangefeedFormat::Binary;
+        break;
     case Ydb::Table::ChangefeedFormat::FORMAT_JSON:
         format = EChangefeedFormat::Json;
         break;
@@ -4074,6 +4077,9 @@ void TChangefeedDescription::SerializeCommonFields(TProto& proto) const {
     }
 
     switch (Format_) {
+    case EChangefeedFormat::Binary:
+        proto.set_format(Ydb::Table::ChangefeedFormat::FORMAT_BINARY);
+        break;
     case EChangefeedFormat::Json:
         proto.set_format(Ydb::Table::ChangefeedFormat::FORMAT_JSON);
         break;

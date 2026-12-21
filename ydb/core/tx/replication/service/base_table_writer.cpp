@@ -129,6 +129,11 @@ class TTablePartitionWriter: public TActorBootstrapped<TTablePartitionWriter> {
                 {"status", static_cast<ui32>(record.GetStatus())},
                 {"reason", static_cast<ui32>(record.GetReason())},
                 {"error", record.GetErrorDescription()});
+            if (Binary && record.GetReason() == NKikimrTxDataShard::TEvApplyReplicationChangesResult::REASON_OUTDATED_SCHEME) {
+                // The destination may have finished an index build without a source DDL.
+                // Tell the parent which version must not be used for the retry.
+                return Leave(false, TableId.SchemaVersion);
+            }
             if (IsHardError(record.GetReason())) {
                 return Leave(true);
             } else {
@@ -159,11 +164,11 @@ class TTablePartitionWriter: public TActorBootstrapped<TTablePartitionWriter> {
         Schedule(delay, new TEvents::TEvWakeup());
     }
 
-    void Leave(bool hardError = false) {
+    void Leave(bool hardError = false, ui64 rejectedVersion = 0) {
         YDB_LOG_INFO("Leave",
             {"hardError", hardError});
 
-        Send(Parent, new NChangeExchange::TEvChangeExchangePrivate::TEvGone(TabletId, hardError));
+        Send(Parent, new NChangeExchange::TEvChangeExchangePrivate::TEvGone(TabletId, hardError), 0, rejectedVersion);
         PassAway();
     }
 
@@ -189,11 +194,13 @@ public:
             const TString& database,
             ui64 tabletId,
             const TTableId& tableId,
+            bool binary,
             THolder<IChangeRecordSerializer>&& serializer)
         : Parent(parent)
         , Database(database)
         , TabletId(tabletId)
         , TableId(tableId)
+        , Binary(binary)
         , Serializer(std::move(serializer))
     {}
 
@@ -217,6 +224,7 @@ private:
     const TString Database;
     const ui64 TabletId;
     const TTableId TableId;
+    const bool Binary;
 
     TActorId LeaderPipeCache;
     ui64 SubscribeCookie = 0;
@@ -278,6 +286,17 @@ class TLocalTableWriter
 
     template <typename T>
     bool CheckEntrySucceeded(const T& entry) {
+        if (BinarySourceSchema) {
+            if constexpr (std::is_same_v<T, TNavigate::TEntry>) {
+                if (entry.Status == TNavigate::EStatus::PathNotTable || entry.Status == TNavigate::EStatus::AccessDenied) {
+                    return Check(&TSchemeCacheHelpers::CheckEntrySucceeded<T>, &TThis::LogCritAndLeave, entry);
+                }
+            } else if (entry.Status == TResolve::EStatus::TypeCheckError || entry.Status == TResolve::EStatus::AccessDenied
+                || entry.Status == TResolve::EStatus::PathErrorNotExist)
+            {
+                return Check(&TSchemeCacheHelpers::CheckEntrySucceeded<T>, &TThis::LogCritAndLeave, entry);
+            }
+        }
         return Check(&TSchemeCacheHelpers::CheckEntrySucceeded<T>, &TThis::LogWarnAndRetry, entry);
     }
 
@@ -318,7 +337,10 @@ class TLocalTableWriter
         auto request = MakeHolder<TNavigate>();
         request->DatabaseName = Database;
 
-        request->ResultSet.emplace_back(MakeNavigateEntry(TablePathId, TNavigate::OpTable));
+        auto& entry = request->ResultSet.emplace_back(MakeNavigateEntry(TablePathId, TNavigate::OpTable));
+        if (BinarySourceSchema) {
+            entry.SyncVersion = true;
+        }
         Send(MakeSchemeCacheID(), new TEvNavigate(request.Release()), 0, generation);
     }
 
@@ -354,35 +376,76 @@ class TLocalTableWriter
             return;
         }
 
-        const auto generalVersion = entry.Self->Info.GetVersion().GetGeneralVersion();
-        if (TableVersion && TableVersion == generalVersion) {
+        if (!entry.Self) {
+            return LogCritAndLeave("Missing destination table metadata");
+        }
+        const auto& version = entry.Self->Info.GetVersion();
+        const ui64 schemaVersion = version.GetTableSchemaVersion();
+        if (BinarySourceSchema && schemaVersion <= RejectedSchemaVersion) {
+            return LogCritAndLeave(TStringBuilder() << "Missing or stale destination schema version "
+                << schemaVersion << ", expected a version above " << RejectedSchemaVersion);
+        }
+        if (TableVersion && TableVersion == version.GetGeneralVersion()
+            && (!BinarySourceSchema || (Schema && Schema->Version == schemaVersion)))
+        {
             Y_ABORT_UNLESS(Initialized);
             Resolving = false;
             return CreateSenders();
         }
 
-        auto schema = MakeIntrusive<TLightweightSchema>();
-        if (entry.Self && entry.Self->Info.HasVersion()) {
-            schema->Version = entry.Self->Info.GetVersion().GetTableSchemaVersion();
+        if (BinarySourceSchema && Schema && !RefreshingSchema && Schema->Version == schemaVersion) {
+            return ResolveKeys(entry.TableId, ev->Cookie);
         }
 
-        for (const auto& [_, column] : entry.Columns) {
+        auto schema = MakeIntrusive<TLightweightSchema>();
+        schema->Version = schemaVersion;
+
+        TColumnSchema destination;
+        destination.Version = schema->Version;
+        auto& keyNames = destination.PrimaryKey;
+        for (const auto& [id, column] : entry.Columns) {
+            if (BinarySourceSchema) {
+                if (id != column.Id) {
+                    return LogCritAndLeave("Invalid destination column metadata");
+                }
+                destination.Columns.push_back({id, column.Name, NScheme::TypeName(column.PType, column.PTypeMod)});
+            }
             if (column.KeyOrder >= 0) {
+                if (static_cast<size_t>(column.KeyOrder) >= entry.Columns.size()) {
+                    return LogCritAndLeave("Invalid destination key order");
+                }
                 if (schema->KeyColumns.size() <= static_cast<ui32>(column.KeyOrder)) {
                     schema->KeyColumns.resize(column.KeyOrder + 1);
+                    keyNames.resize(column.KeyOrder + 1);
                 }
 
+                if (keyNames[column.KeyOrder]) {
+                    return LogCritAndLeave("Duplicate destination key position");
+                }
+                keyNames[column.KeyOrder] = column.Name;
                 schema->KeyColumns[column.KeyOrder] = column.PType;
-            } else {
+            } else if (!BinarySourceSchema) {
                 auto res = schema->ValueColumns.emplace(column.Name, TLightweightSchema::TColumn{
                     .Tag = column.Id,
                     .Type = column.PType,
                 });
-                Y_ABORT_UNLESS(res.second);
+                if (!res.second) {
+                    return LogCritAndLeave(TStringBuilder() << "Duplicate destination column '" << column.Name << "'");
+                }
             }
         }
 
-        if (RefreshingSchema) {
+        if (BinarySourceSchema) {
+            // Only a drained CDC barrier can advance the source. On a partition retry
+            // the unchanged source and previous mapping pin every in-flight tag.
+            const auto& current = LastAppliedSchema ? *LastAppliedSchema : *BinarySourceSchema;
+            const auto& source = RefreshingSchema ? PendingSchemaChange->Schema : current;
+            auto mapping = BuildMapping(Schema ? Schema->Mapping.Get() : nullptr, GetSourceColumns(source), destination);
+            if (const auto* error = std::get_if<TString>(&mapping)) {
+                return LogCritAndLeave(*error);
+            }
+            schema->Mapping = MakeHolder<TColumnMapping>(std::get<TColumnMapping>(std::move(mapping)));
+        } else if (RefreshingSchema) {
             Y_ABORT_UNLESS(PendingSchemaChange);
 
             THashMap<TString, TString> expectedColumns;
@@ -390,7 +453,6 @@ class TLocalTableWriter
                 expectedColumns.emplace(column.GetName(), column.GetType());
             }
 
-            TVector<TString> actualPrimaryKey(schema->KeyColumns.size());
             for (const auto& [_, column] : entry.Columns) {
                 const auto expected = expectedColumns.find(column.Name);
                 if (expected == expectedColumns.end()
@@ -399,16 +461,12 @@ class TLocalTableWriter
                     return LogWarnAndRetry("Refreshed table schema does not match CDC schema record");
                 }
                 expectedColumns.erase(expected);
-
-                if (column.KeyOrder >= 0) {
-                    actualPrimaryKey[column.KeyOrder] = column.Name;
-                }
             }
 
             const auto& expectedPrimaryKey = PendingSchemaChange->Schema.GetPrimaryKeyColumnNames();
-            bool samePrimaryKey = actualPrimaryKey.size() == static_cast<size_t>(expectedPrimaryKey.size());
-            for (size_t i = 0; samePrimaryKey && i < actualPrimaryKey.size(); ++i) {
-                samePrimaryKey = actualPrimaryKey[i] == expectedPrimaryKey[i];
+            bool samePrimaryKey = keyNames.size() == static_cast<size_t>(expectedPrimaryKey.size());
+            for (size_t i = 0; samePrimaryKey && i < keyNames.size(); ++i) {
+                samePrimaryKey = keyNames[i] == expectedPrimaryKey[i];
             }
             if (expectedColumns || !samePrimaryKey) {
                 return LogWarnAndRetry("Refreshed table schema does not match CDC schema record");
@@ -417,19 +475,19 @@ class TLocalTableWriter
 
         Schema = schema;
         Parser->SetSchema(Schema);
+        ResolveKeys(entry.TableId, ev->Cookie);
+    }
+
+    void ResolveKeys(const TTableId& tableId, ui64 generation) {
         KeyDesc = MakeHolder<TKeyDesc>(
-            entry.TableId,
-            GetFullRange(schema->KeyColumns.size()).ToTableRange(),
+            tableId,
+            GetFullRange(Schema->KeyColumns.size()).ToTableRange(),
             TKeyDesc::ERowOperation::Update,
-            schema->KeyColumns,
+            Schema->KeyColumns,
             TVector<TKeyDesc::TColumnOp>()
         );
 
         TChangeSender::SetPartitionResolver(CreateResolverFn(*KeyDesc.Get()));
-        ResolveKeys(ev->Cookie);
-    }
-
-    void ResolveKeys(ui64 generation) {
         auto request = MakeHolder<TResolve>();
         request->DatabaseName = Database;
         request->ResultSet.emplace_back(std::move(KeyDesc));
@@ -456,6 +514,9 @@ class TLocalTableWriter
 
         auto& entry = result->ResultSet.at(0);
 
+        if (!entry.KeyDescription) {
+            return LogCritAndLeave("Missing destination key description");
+        }
         if (!CheckTableId(entry, TablePathId)) {
             return;
         }
@@ -493,7 +554,7 @@ class TLocalTableWriter
     IActor* CreateSender(ui64 partitionId) const override {
         YDB_LOG_CREATE_CONTEXT(GetLogPrefix());
         const auto tableId = TTableId(TablePathId, Schema->Version);
-        return new TTablePartitionWriter(SelfId(), Database, partitionId, tableId, Serializer->Clone());
+        return new TTablePartitionWriter(SelfId(), Database, partitionId, tableId, bool(BinarySourceSchema), Serializer->Clone());
     }
 
     void Handle(TEvWorker::TEvData::TPtr& ev) {
@@ -503,9 +564,16 @@ class TLocalTableWriter
         Y_ABORT_UNLESS(PendingRecords.empty());
         TVector<NChangeExchange::TEvChangeExchange::TEvEnqueueRecords::TRecordInfo> records(::Reserve(ev->Get()->Records.size()));
         TSet<TRowVersion> versionsWithoutTxId;
+        TMaybe<ui64> lastOffset;
 
         for (auto& r : ev->Get()->Records) {
             auto offset = r.GetOffset();
+            if (BinarySourceSchema) {
+                if (lastOffset && offset <= *lastOffset) {
+                    return LogCritAndLeave("Out-of-order binary CDC offsets");
+                }
+                lastOffset = offset;
+            }
             if (IndexBuild && offset < BuildProgress.GetOffset()) {
                 continue; // Durable apply may be ahead of the CDC checkpoint.
             }
@@ -557,7 +625,7 @@ class TLocalTableWriter
                     const auto maxVersion = Max(version, TRowVersion::FromProto(BuildProgress.GetMaxVersion()));
                     maxVersion.ToProto(BuildProgress.MutableMaxVersion());
                     BuildProgress.SetOffset(offset + r.GetLogicalMessageCount());
-                    records.emplace_back(record->GetOrder(), TablePathId, record->GetBody().size());
+                    records.emplace_back(record->GetOrder(), TablePathId, record->GetBodySize());
                     Y_ABORT_UNLESS(PendingRecords.emplace(record->GetOrder(), std::move(record)).second);
                     continue;
                 }
@@ -569,7 +637,7 @@ class TLocalTableWriter
                 {
                     record->RewriteTxId(it->second.GetTxId());
                     if (PendingTxId.empty()) {
-                        records.emplace_back(record->GetOrder(), TablePathId, record->GetBody().size());
+                        records.emplace_back(record->GetOrder(), TablePathId, record->GetBodySize());
                     } else {
                         BlockedRecords.insert(record->GetOrder());
                     }
@@ -578,7 +646,7 @@ class TLocalTableWriter
                     PendingTxId.insert(record->GetOrder());
                 }
             } else {
-                records.emplace_back(record->GetOrder(), TablePathId, record->GetBody().size());
+                records.emplace_back(record->GetOrder(), TablePathId, record->GetBodySize());
             }
 
             if (IndexBuild) {
@@ -623,7 +691,7 @@ class TLocalTableWriter
                 // draining the batch only after both scopes have answered.
                 for (const auto offset : BlockedRecords) {
                     const auto& record = PendingRecords.at(offset);
-                    records.emplace_back(offset, TablePathId, record->GetBody().size());
+                    records.emplace_back(offset, TablePathId, record->GetBodySize());
                 }
                 BlockedRecords.clear();
                 if (!records.empty()) {
@@ -645,7 +713,7 @@ class TLocalTableWriter
                 && (PendingTxId.empty() || *it < *PendingTxId.begin());)
             {
                 Y_ABORT_UNLESS(PendingRecords.contains(*it));
-                records.emplace_back(*it, TablePathId, PendingRecords.at(*it)->GetBody().size());
+                records.emplace_back(*it, TablePathId, PendingRecords.at(*it)->GetBodySize());
                 it = BlockedRecords.erase(it);
             }
 
@@ -673,7 +741,7 @@ class TLocalTableWriter
                 }
 
                 record->RewriteTxId(txId);
-                records.emplace_back(record->GetOrder(), TablePathId, record->GetBody().size());
+                records.emplace_back(record->GetOrder(), TablePathId, record->GetBodySize());
 
                 it = PendingTxId.erase(it);
                 return true;
@@ -683,7 +751,7 @@ class TLocalTableWriter
                 Y_ABORT_UNLESS(PendingRecords.contains(*it));
                 auto& record = PendingRecords.at(*it);
 
-                records.emplace_back(record->GetOrder(), TablePathId, record->GetBody().size());
+                records.emplace_back(record->GetOrder(), TablePathId, record->GetBodySize());
 
                 it = BlockedRecords.erase(it);
             };
@@ -816,11 +884,10 @@ class TLocalTableWriter
         }
 
         RefreshingSchema = true;
-        // A restarted worker may already have the post-DDL destination
-        // version. Exact schema verification below is then the safety check;
-        // requiring a newer version would park replay forever.
+        // A restarted worker may already have the post-DDL destination version.
+        // Requiring a newer version would park replay forever.
         TableVersion = 0;
-        Schema = {};
+        // Keep the last accepted identities until BuildMapping has succeeded.
         Parser->SetSchema({});
         KeyDesc.Reset();
         KillSenders();
@@ -844,6 +911,13 @@ class TLocalTableWriter
         if (ev->Get()->HardError) {
             Leave(TEvWorker::TEvGone::SCHEME_ERROR, "Cannot apply changes");
         } else {
+            if (BinarySourceSchema && ev->Cookie > RejectedSchemaVersion) {
+                RejectedSchemaVersion = ev->Cookie;
+                if (Resolving && Schema->Version <= RejectedSchemaVersion) {
+                    // A concurrent partition lookup may predate the rejection.
+                    ResolveTable();
+                }
+            }
             OnGone(ev->Get()->PartitionId);
         }
     }
@@ -889,6 +963,9 @@ public:
         , Serializer(std::move(serializer))
         , CreateResolverFn(std::move(createResolverFn))
     {
+        if (settings && settings->HasBinarySourceSchema()) {
+            BinarySourceSchema = MakeHolder<NKikimrReplication::TSchemaChange>(settings->GetBinarySourceSchema());
+        }
         if (IndexBuild) {
             BuildProgress.CopyFrom(settings->GetIndexBuildProgress());
         }
@@ -932,6 +1009,7 @@ private:
 
     TActorId Worker;
     ui64 TableVersion = 0;
+    ui64 RejectedSchemaVersion = 0;
     ui64 ResolveGeneration = 0;
     THolder<TKeyDesc> KeyDesc;
     TLightweightSchema::TCPtr Schema;
@@ -947,6 +1025,7 @@ private:
     TRowVersion PendingHeartbeat = TRowVersion::Min();
     THolder<TEvWorker::TEvSchemaChange> PendingSchemaChange;
     THolder<NKikimrReplication::TSchemaChange> LastAppliedSchema;
+    THolder<NKikimrReplication::TSchemaChange> BinarySourceSchema;
 
 }; // TLocalTableWriter
 

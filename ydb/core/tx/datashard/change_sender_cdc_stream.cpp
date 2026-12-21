@@ -352,34 +352,39 @@ private:
 
 class TMd5PartitionResolver final: public NChangeExchange::TBasePartitionResolver {
 public:
-    TMd5PartitionResolver(size_t partitionCount)
+    TMd5PartitionResolver(size_t partitionCount, bool binary)
         : PartitionCount(partitionCount)
+        , Binary(binary)
     {
     }
 
     void Visit(const TChangeRecord& record) override {
         using namespace NKikimr::NDataStreams::V1;
-        const auto hashKey = HexBytesToDecimal(record.GetPartitionKey() /* MD5 */);
+        const auto hashKey = HexBytesToDecimal(record.GetPartitionKey(Binary) /* MD5 */);
         SetPartitionId(ShardFromDecimal(hashKey, PartitionCount));
     }
 
 private:
     size_t PartitionCount;
+    const bool Binary;
 };
 
 class TBoundaryPartitionResolver final: public NChangeExchange::TBasePartitionResolver {
 public:
-    TBoundaryPartitionResolver(const std::shared_ptr<NPQ::IPartitionChooser>& chooser) {
-        Chooser = chooser;
+    TBoundaryPartitionResolver(const std::shared_ptr<NPQ::IPartitionChooser>& chooser, bool binary)
+        : Chooser(chooser)
+        , Binary(binary)
+    {
     }
 
     void Visit(const TChangeRecord& record) override {
-        auto* p = Chooser->GetPartition(record.GetPartitionKey());
+        auto* p = Chooser->GetPartition(record.GetPartitionKey(Binary));
         SetPartitionId(p->PartitionId);
     }
 
 private:
     std::shared_ptr<NPQ::IPartitionChooser> Chooser;
+    const bool Binary;
 };
 
 class TCdcChangeSenderMain
@@ -648,15 +653,16 @@ class TCdcChangeSenderMain
         KeyDesc->Partitioning = std::make_shared<TPartitioning>(entry.PQGroupInfo->Partitioning);
 
         const bool shouldUseKeyRangePartitioning = ShouldUseKeyRangePartitioning(Stream.PartitioningMode, entry.PQGroupInfo->Schema);
+        const bool binary = Stream.Format == NKikimrSchemeOp::ECdcStreamFormatBinary;
         if (shouldUseKeyRangePartitioning) {
             SetPartitionResolver(CreateDefaultPartitionResolver(*KeyDesc.Get()));
         } else if (topicAutoPartitioning) {
             Y_ENSURE(entry.PQGroupInfo->PartitionChooser);
-            SetPartitionResolver(new TBoundaryPartitionResolver(entry.PQGroupInfo->PartitionChooser));
+            SetPartitionResolver(new TBoundaryPartitionResolver(entry.PQGroupInfo->PartitionChooser, binary));
         } else if (NKikimrSchemeOp::ECdcStreamFormatProto == Stream.Format) {
             SetPartitionResolver(CreateDefaultPartitionResolver(*KeyDesc.Get()));
         } else {
-            SetPartitionResolver(new TMd5PartitionResolver(KeyDesc->GetPartitions().size()));
+            SetPartitionResolver(new TMd5PartitionResolver(KeyDesc->GetPartitions().size(), binary));
         }
 
         EarliestLayoutRefresh = TMonotonic::Zero();

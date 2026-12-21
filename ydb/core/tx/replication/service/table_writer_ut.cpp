@@ -4,9 +4,11 @@
 #include "worker.h"
 
 #include <ydb/core/change_exchange/change_exchange.h>
+#include <ydb/core/tx/datashard/datashard.h>
 #include <ydb/core/tx/datashard/ut_common/datashard_ut_common.h>
 #include <ydb/core/tx/replication/ut_helpers/test_env.h>
 #include <ydb/core/tx/replication/ut_helpers/test_table.h>
+#include <ydb/public/api/protos/ydb_cdc.pb.h>
 
 #include <library/cpp/string_utils/base64/base64.h>
 #include <library/cpp/testing/unittest/registar.h>
@@ -41,6 +43,122 @@ Y_UNIT_TEST_SUITE(LocalTableWriter) {
             TRecord(2, R"({"key":[2], "reset":{"value":"20"}})"),
             TRecord(3, R"({"key":[3], "erase":{}})"),
         }));
+    }
+
+    Y_UNIT_TEST(BinaryColumnMapping) {
+        TEnv env;
+        env.CreateTable("/Root", *MakeTableDescription(TTestTableDescription{
+            .Name = "Table",
+            .KeyColumns = {"key"},
+            .Columns = {{.Name = "key", .Type = "Uint32"}, {.Name = "value", .Type = "Utf8"}},
+        }));
+        NKikimrReplication::TLocalTableWriterSettings settings;
+        auto& source = *settings.MutableBinarySourceSchema();
+        source.AddPrimaryKeyColumnNames("key");
+        auto& key = *source.AddColumns();
+        key.SetName("key");
+        key.SetSourceId(90);
+        key.SetType("Uint32");
+        auto& value = *source.AddColumns();
+        value.SetName("value");
+        value.SetSourceId(70);
+        value.SetType("Utf8");
+        const auto start = [&] {
+            return env.GetRuntime().Register(CreateLocalTableWriter("/Root", env.GetPathId("/Root/Table"),
+                EWriteMode::Simple, &settings));
+        };
+        auto writer = start();
+        env.Send<TEvWorker::TEvHandshake>(writer, new TEvWorker::TEvHandshake());
+
+        Ydb::Cdc::ChangeRecord row;
+        auto& data = *row.mutable_data_change();
+        data.mutable_key()->add_tags(90);
+        data.mutable_key()->set_data(TSerializedCellVec::Serialize(TVector<TCell>{TCell::Make(ui32(1))}));
+        data.mutable_upsert()->add_tags(70);
+        data.mutable_upsert()->set_data(TSerializedCellVec::Serialize(TVector<TCell>{TCell("one", 3)}));
+
+        Ydb::Cdc::ChangeRecord change;
+        change.set_step(100);
+        change.set_tx_id(10);
+        auto& table = *change.mutable_schema_change();
+        table.set_schema_version(2);
+        table.add_primary_key("key");
+        auto& family = *table.add_families();
+        family.set_name("default");
+        family.set_compression("off");
+        family.set_cache_mode("regular");
+        for (const auto& column : source.GetColumns()) {
+            auto& field = *table.add_columns();
+            field.set_name(column.GetName());
+            field.set_type(field.name() == "key" ? "Uint32" : "Utf8");
+            field.set_id(field.name() == "key" ? 90 : 71);
+            field.set_family("default");
+        }
+        // A fresh ID for a still-live column must fail, even if its type
+        // is the same. In particular, never accept the first row after it.
+        const auto barrier = env.Send<TEvWorker::TEvSchemaChange>(writer, new TEvWorker::TEvData(0, "source", {
+            TRecord(1, row.SerializeAsString()), TRecord(2, change.SerializeAsString()),
+        }));
+        auto release = MakeHolder<TEvService::TEvSchemaChangeResult>();
+        release->Record.MutableSchema()->CopyFrom(barrier->Get()->Schema);
+        const auto rebound = env.Send<TEvWorker::TEvGone>(writer, release.Release());
+        UNIT_ASSERT_VALUES_EQUAL(rebound->Get()->Status, TEvWorker::TEvGone::SCHEME_ERROR);
+        UNIT_ASSERT_STRING_CONTAINS(rebound->Get()->ErrorDescription, "changed identity");
+
+        writer = start();
+        env.Send<TEvWorker::TEvHandshake>(writer, new TEvWorker::TEvHandshake());
+        data.mutable_upsert()->set_tags(0, 71);
+        const auto stale = env.Send<TEvWorker::TEvGone>(writer, new TEvWorker::TEvData(0, "source", {
+            TRecord(4, row.SerializeAsString()),
+        }));
+        UNIT_ASSERT_VALUES_EQUAL(stale->Get()->Status, TEvWorker::TEvGone::SCHEME_ERROR);
+        UNIT_ASSERT_STRING_CONTAINS(stale->Get()->ErrorDescription, "71");
+
+        value.SetSourceId(90);
+        const auto invalid = env.Send<TEvWorker::TEvGone>(start(), new TEvWorker::TEvHandshake());
+        UNIT_ASSERT_VALUES_EQUAL(invalid->Get()->Status, TEvWorker::TEvGone::SCHEME_ERROR);
+        UNIT_ASSERT_STRING_CONTAINS(invalid->Get()->ErrorDescription, "duplicate");
+    }
+
+    Y_UNIT_TEST(BinaryOutdatedSchemeRequiresNewDestinationVersion) {
+        TEnv env(true, ERuntimeMode::Simulated);
+        env.CreateTable("/Root", *MakeTableDescription(TTestTableDescription{
+            .Name = "Table",
+            .KeyColumns = {"key"},
+            .Columns = {{.Name = "key", .Type = "Uint32"}},
+        }));
+        NKikimrReplication::TLocalTableWriterSettings settings;
+        auto& source = *settings.MutableBinarySourceSchema();
+        source.AddPrimaryKeyColumnNames("key");
+        auto& key = *source.AddColumns();
+        key.SetName("key");
+        key.SetSourceId(90);
+        key.SetType("Uint32");
+        auto& runtime = env.GetRuntime();
+        const auto writer = runtime.Register(CreateLocalTableWriter("/Root", env.GetPathId("/Root/Table"),
+            EWriteMode::Simple, &settings));
+        env.Send<TEvWorker::TEvHandshake>(writer, new TEvWorker::TEvHandshake());
+
+        // A contradictory response and a fresh lookup returning the same version
+        // must fail without resending the batch.
+        ui32 replies = 0;
+        auto observer = runtime.AddObserver<TEvDataShard::TEvApplyReplicationChangesResult>([&](auto& ev) {
+            UNIT_ASSERT_VALUES_EQUAL(++replies, 1u);
+            auto& record = ev->Get()->Record;
+            record.SetStatus(NKikimrTxDataShard::TEvApplyReplicationChangesResult::STATUS_REJECTED);
+            record.SetReason(NKikimrTxDataShard::TEvApplyReplicationChangesResult::REASON_OUTDATED_SCHEME);
+        });
+        Ydb::Cdc::ChangeRecord row;
+        auto& data = *row.mutable_data_change();
+        data.mutable_key()->add_tags(90);
+        data.mutable_key()->set_data(TSerializedCellVec::Serialize(TVector<TCell>{TCell::Make(ui32(1))}));
+        data.mutable_erase();
+        const auto gone = env.Send<TEvWorker::TEvGone>(writer, new TEvWorker::TEvData(0, "source", {
+            TRecord(1, row.SerializeAsString()),
+        }));
+        UNIT_ASSERT_VALUES_EQUAL(gone->Get()->Status, TEvWorker::TEvGone::SCHEME_ERROR);
+        UNIT_ASSERT_STRING_CONTAINS(gone->Get()->ErrorDescription, "stale destination schema version");
+        UNIT_ASSERT_VALUES_EQUAL(replies, 1u);
     }
 
     Y_UNIT_TEST(DuplicateSchemaReleaseAfterRefresh) {

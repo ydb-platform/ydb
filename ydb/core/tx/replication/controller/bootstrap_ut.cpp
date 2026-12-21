@@ -49,8 +49,17 @@ void WaitForOperation(NYdb::NOperation::TOperationClient& client, const TOperati
     }, "S3 operation");
 }
 
-void TestBootstrap(bool withIndex, bool materialized, bool directImport,
-        bool globalConsistency = true, bool dropCascade = false) {
+struct TBootstrapSettings {
+    bool WithIndex = false;
+    bool Materialized = false;
+    bool DirectImport = false;
+    bool GlobalConsistency = true;
+    bool DropCascade = false;
+    bool Binary = false;
+};
+
+void TestBootstrap(const TBootstrapSettings& settings) {
+    const auto& [withIndex, materialized, directImport, globalConsistency, dropCascade, binary] = settings;
     InitAwsAPI();
     Y_DEFER { ShutdownAwsAPI(); };
     TPortManager ports;
@@ -64,6 +73,10 @@ void TestBootstrap(bool withIndex, bool materialized, bool directImport,
     flags.FeatureFlags.SetEnableIndexMaterialization(true);
     flags.FeatureFlags.SetEnableChangefeedsExport(true);
     flags.FeatureFlags.SetEnableChangefeedsImport(true);
+    if (binary) {
+        flags.FeatureFlags.SetEnableAsyncReplicationBinaryFormat(true);
+        flags.FeatureFlags.SetEnableAsyncReplicationSchemaChanges(true);
+    }
     flags.FeatureFlags.SetEnableDataShardDirectPartImport(directImport);
     NTestHelpers::TEnv env(flags);
     auto& runtime = env.GetRuntime();
@@ -92,13 +105,20 @@ void TestBootstrap(bool withIndex, bool materialized, bool directImport,
 
     scheme(Sprintf(R"(
         CREATE TABLE `/Root/source` (
-            key Uint32, value Utf8, payload Utf8, PRIMARY KEY (key)%s
+            key Uint32, %svalue Utf8, payload Utf8, PRIMARY KEY (key)%s%s
         );
-    )", withIndex ? ", INDEX by_value GLOBAL SYNC ON (value)" : ""));
+    )", binary ? "retired Utf8, " : "", withIndex ? ", INDEX by_value GLOBAL SYNC ON (value)" : "",
+        withIndex && binary ? " COVER (payload)" : ""));
+    if (binary) {
+        // Force different column tags on restore, including a non-key column covered by the index.
+        scheme("ALTER TABLE `/Root/source` DROP COLUMN retired;");
+    }
 
     NYdb::NTopic::TTopicClient topicClient(env.GetDriver());
     if (!withIndex) {
-        scheme(R"(ALTER TABLE `/Root/source` ADD CHANGEFEED updates WITH (MODE='UPDATES', FORMAT='JSON');)");
+        scheme(binary
+            ? "ALTER TABLE `/Root/source` ADD CHANGEFEED updates WITH (MODE='UPDATES', FORMAT='BINARY', SCHEMA_CHANGES=TRUE);"
+            : "ALTER TABLE `/Root/source` ADD CHANGEFEED updates WITH (MODE='UPDATES', FORMAT='JSON');");
         const auto result = topicClient.AlterTopic("/Root/source/updates", NYdb::NTopic::TAlterTopicSettings()
             .BeginAddConsumer().ConsumerName("consumer").EndAddConsumer()).ExtractValueSync();
         UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
@@ -156,6 +176,27 @@ void TestBootstrap(bool withIndex, bool materialized, bool directImport,
     UNIT_ASSERT(env.GetPathId("/Root/replica") != placeholderId);
     UNIT_ASSERT(checkConfig("/Root/replica", TReplicationConfig::IMPORTED));
     UNIT_ASSERT_VALUES_EQUAL(read("`/Root/replica`"), snapshot);
+    const auto getPayloadTag = [&](const TString& path) -> ui32 {
+        const auto description = env.GetDescription(path);
+        const auto& table = description.GetPathDescription().GetTable();
+        for (const auto& column : table.GetColumns()) {
+            if (column.GetName() == "payload") {
+                return column.GetId();
+            }
+        }
+        return 0;
+    };
+    if (binary) {
+        const auto srcTag = getPayloadTag("/Root/source");
+        const auto dstTag = getPayloadTag("/Root/replica");
+        UNIT_ASSERT(srcTag && dstTag && srcTag != dstTag);
+    }
+    if (binary && withIndex) {
+        const auto sourceIndex = env.GetDescription("/Root/source/by_value/indexImplTable");
+        const auto& impl = sourceIndex.GetPathDescription().GetTable();
+        UNIT_ASSERT_VALUES_EQUAL(impl.CdcStreamsSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(impl.GetCdcStreams(0).GetFormat(), NKikimrSchemeOp::ECdcStreamFormatBinary);
+    }
     const auto checkRestoredObjects = [&](TStringBuf phase) {
         if (withIndex) {
             const auto description = env.GetDescription("/Root/replica/by_value/indexImplTable");
@@ -165,8 +206,8 @@ void TestBootstrap(bool withIndex, bool materialized, bool directImport,
                 && config.GetImportState() == TReplicationConfig::IMPORTED,
                 phase << ": index replication config: " << config.DebugString());
             // Read only covered columns so a lookup into the base table cannot hide stale index entries.
-            UNIT_ASSERT_VALUES_EQUAL(read("`/Root/replica` VIEW by_value", "key, value"),
-                read("`/Root/replica`", "key, value"));
+            const TStringBuf covered = binary ? "key, value, payload" : "key, value";
+            UNIT_ASSERT_VALUES_EQUAL(read("`/Root/replica` VIEW by_value", covered), read("`/Root/replica`", covered));
         } else {
             const auto table = session.DescribeTable("/Root/replica").ExtractValueSync();
             UNIT_ASSERT_C(table.IsSuccess(), table.GetIssues().ToString());
@@ -175,7 +216,9 @@ void TestBootstrap(bool withIndex, bool materialized, bool directImport,
                 if (feed.GetName() == "updates") {
                     found = true;
                     UNIT_ASSERT_VALUES_EQUAL(feed.GetMode(), NYdb::NTable::EChangefeedMode::Updates);
-                    UNIT_ASSERT_VALUES_EQUAL(feed.GetFormat(), NYdb::NTable::EChangefeedFormat::Json);
+                    UNIT_ASSERT_VALUES_EQUAL(feed.GetFormat(),
+                        binary ? NYdb::NTable::EChangefeedFormat::Binary : NYdb::NTable::EChangefeedFormat::Json);
+                    UNIT_ASSERT_VALUES_EQUAL(feed.GetSchemaChanges(), binary);
                 }
             }
             UNIT_ASSERT_C(found, "Imported table has no updates changefeed");
@@ -250,15 +293,23 @@ void TestBootstrap(bool withIndex, bool materialized, bool directImport,
 
 Y_UNIT_TEST_SUITE(BootstrapImport) {
     Y_UNIT_TEST_QUAD(SourceWithIndex, Materialized, DirectImport) {
-        TestBootstrap(true, Materialized, DirectImport);
+        TestBootstrap({.WithIndex = true, .Materialized = Materialized, .DirectImport = DirectImport});
     }
 
     Y_UNIT_TEST_TWIN(SourceWithCdc, DirectImport) {
-        TestBootstrap(false, false, DirectImport);
+        TestBootstrap({.DirectImport = DirectImport});
+    }
+
+    Y_UNIT_TEST_QUAD(BinarySourceWithIndex, Materialized, DirectImport) {
+        TestBootstrap({.WithIndex = true, .Materialized = Materialized, .DirectImport = DirectImport, .Binary = true});
+    }
+
+    Y_UNIT_TEST_TWIN(BinarySourceWithCdc, DirectImport) {
+        TestBootstrap({.DirectImport = DirectImport, .Binary = true});
     }
 
     Y_UNIT_TEST_TWIN(DropCascadeWithDestinationCdc, GlobalConsistency) {
-        TestBootstrap(false, false, false, GlobalConsistency, true);
+        TestBootstrap({.GlobalConsistency = GlobalConsistency, .DropCascade = true});
     }
 }
 

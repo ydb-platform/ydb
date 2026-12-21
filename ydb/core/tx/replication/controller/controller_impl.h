@@ -361,6 +361,13 @@ private:
     static constexpr TDuration WorkerLagTimeout = TDuration::Seconds(60);
     THashSet<std::pair<ui64, ui64>> CompleteWorkerSets;
     TMap<std::pair<ui64, ui64>, TSchemaBarrier> SchemaBarriers;
+    struct TBinarySource {
+        NKikimrReplication::TSchemaChange Schema;
+        ui32 MaxColumnId = 0;
+
+        void Save(const NKikimrReplication::TSchemaChange& schema, NIceDb::TNiceDb& db, ui64 rid, ui64 tid);
+    };
+    TMap<std::pair<ui64, ui64>, TBinarySource> BinarySourceSchemas;
     THashMap<std::pair<ui64, ui64>, TActorId> SchemaChangeDstAlterers;
     THashSet<ui64> DeferredAlters;
     THashSet<TWorkerId> BootQueue;

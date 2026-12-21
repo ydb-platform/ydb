@@ -4385,12 +4385,13 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
     }
 
     void CheckSourceDropIndex(NKikimrSchemeOp::EIndexType type, bool globalConsistency,
-            bool schemaChanges = true, bool enableAfterCreation = false)
+            bool schemaChanges = true, bool enableAfterCreation = false, bool binary = false)
     {
         TFeatureFlags flags;
         flags.SetEnableChangefeedsOnIndexTables(true);
         flags.SetEnableAsyncIndexReplication(true);
         flags.FeatureFlags.SetEnableAsyncReplicationSchemaChanges(schemaChanges);
+        flags.FeatureFlags.SetEnableAsyncReplicationBinaryFormat(binary);
         TEnv env(flags);
         const auto info = StartReplication(env, 1, "root@builtin", globalConsistency, true, type, false);
         NYdb::NTable::TTableClient client(env.GetDriver(), NYdb::NTable::TClientSettings()
@@ -4735,6 +4736,10 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         CheckSourceDropIndex(NKikimrSchemeOp::EIndexTypeGlobal, true);
     }
 
+    Y_UNIT_TEST(BinarySourceDropSyncIndexWithGlobalConsistency) {
+        CheckSourceDropIndex(NKikimrSchemeOp::EIndexTypeGlobal, true, true, false, true);
+    }
+
     Y_UNIT_TEST(SourceDropAsyncIndexWithRowConsistency) {
         CheckSourceDropIndex(NKikimrSchemeOp::EIndexTypeGlobalAsync, false);
     }
@@ -4745,6 +4750,122 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
 
     Y_UNIT_TEST(SourceDropIndexWithSchemaChangesEnabledAfterCreationReportsError) {
         CheckSourceDropIndex(NKikimrSchemeOp::EIndexTypeGlobal, true, false, true);
+    }
+
+    Y_UNIT_TEST(BinaryRowsAcrossSchemaChange) {
+        TFeatureFlags flags;
+        flags.FeatureFlags.SetEnableAsyncReplicationBinaryFormat(true);
+        flags.FeatureFlags.SetEnableAsyncReplicationSchemaChanges(true);
+        TEnv env(flags);
+        const auto info = StartReplication(env, 1, "root@builtin", false, false,
+            NKikimrSchemeOp::EIndexTypeGlobal, false);
+        auto client = CreateTableClient(env);
+        auto session = CreateTableSession(env, client);
+        const auto query = [&](const TString& sql) {
+            return session.ExecuteDataQuery(sql, NYdb::NTable::TTxControl::BeginTx().CommitTx()).GetValueSync();
+        };
+        const auto waitForRow = [&](const TString& sql) {
+            UNIT_ASSERT_C(WaitFor([&] {
+                const auto state = DescribeReplication(env, info)->Get()->Record.GetState();
+                UNIT_ASSERT_C(!state.HasError(), state.DebugString());
+                const auto read = query(sql);
+                if (read.GetStatus() == NYdb::EStatus::SCHEME_ERROR || read.GetStatus() == NYdb::EStatus::ABORTED) {
+                    return false;
+                }
+                UNIT_ASSERT_C(read.IsSuccess(), read.GetIssues().ToString());
+                return read.GetResultSet(0).RowsCount() == 1;
+            }, 300), sql);
+        };
+        UNIT_ASSERT(WaitFor([&] { return SourceStreamsReady(env, info, 1); }));
+        const auto table = env.GetDescription("/Root/table1").GetPathDescription().GetTable();
+        UNIT_ASSERT_VALUES_EQUAL(table.CdcStreamsSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(table.GetCdcStreams(0).GetFormat(), NKikimrSchemeOp::ECdcStreamFormatBinary);
+        const auto first = query("UPSERT INTO `/Root/table1` (key, value) VALUES (1, 'before')");
+        UNIT_ASSERT_C(first.IsSuccess(), first.GetIssues().ToString());
+        waitForRow("SELECT key FROM `/Root/replica1` WHERE key = 1 AND value = 'before'");
+        const auto alter = session.ExecuteSchemeQuery("ALTER TABLE `/Root/table1` ADD COLUMN extra Uint64").GetValueSync();
+        UNIT_ASSERT_C(alter.IsSuccess(), alter.GetIssues().ToString());
+        const auto second = query("UPSERT INTO `/Root/table1` (key, extra) VALUES (1, 123ul)");
+        UNIT_ASSERT_C(second.IsSuccess(), second.GetIssues().ToString());
+        waitForRow("SELECT key FROM `/Root/replica1` WHERE key = 1 AND value = 'before' AND extra = 123ul");
+    }
+
+    Y_UNIT_TEST(BinaryInvalidMappingFailsReplication) {
+        TFeatureFlags flags;
+        flags.FeatureFlags.SetEnableAsyncReplicationBinaryFormat(true);
+        TEnv env(flags, true, NTestHelpers::ERuntimeMode::Simulated);
+        auto& runtime = env.GetRuntime();
+        bool injected = false;
+        auto observer = runtime.AddObserver<TEvService::TEvRunWorker>([&](TEvService::TEvRunWorker::TPtr& ev) {
+            auto& record = ev->Get()->Record;
+            if (record.GetCommand().GetLocalTableWriter().HasBinarySourceSchema()) {
+                auto& source = *record.MutableCommand()->MutableLocalTableWriter()->MutableBinarySourceSchema();
+                UNIT_ASSERT_VALUES_EQUAL(source.ColumnsSize(), 2);
+                source.MutableColumns(1)->SetSourceId(source.GetColumns(0).GetSourceId());
+                injected = true;
+            }
+        });
+        const auto info = StartReplication(env, 1, "root@builtin", false, false,
+            NKikimrSchemeOp::EIndexTypeGlobal, false);
+        runtime.WaitFor("binary worker command", [&] { return injected; }, TDuration::Seconds(60));
+        UNIT_ASSERT(WaitFor([&] { return DescribeReplication(env, info)->Get()->Record.GetState().HasError(); }));
+        const auto state = DescribeReplication(env, info)->Get()->Record.GetState();
+        UNIT_ASSERT_STRING_CONTAINS(state.GetError().DebugString(), "duplicate CDC column");
+    }
+
+    Y_UNIT_TEST(BinaryMappingSurvivesSchemaChangeAndRestart) {
+        TFeatureFlags flags;
+        flags.FeatureFlags.SetEnableAsyncReplicationBinaryFormat(true);
+        flags.FeatureFlags.SetEnableAsyncReplicationSchemaChanges(true);
+        TEnv env(flags);
+        const auto info = StartReplication(env);
+        auto& runtime = env.GetRuntime();
+        const auto run = runtime.GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender());
+        const auto worker = TWorkerId::Parse(run->Get()->Record.GetWorker());
+        const auto& initial = run->Get()->Record.GetCommand().GetLocalTableWriter().GetBinarySourceSchema();
+        UNIT_ASSERT_VALUES_EQUAL(initial.ColumnsSize(), 2);
+        AttachWorkers(env, info.ControllerId, {worker});
+        auto schema = MakeSchemaChange();
+        for (auto& column : *schema.MutableColumns()) {
+            column.SetSourceId(100);
+            for (const auto& source : initial.GetColumns()) {
+                if (source.GetName() == column.GetName()) {
+                    column.SetSourceId(source.GetSourceId());
+                }
+            }
+        }
+        env.SendAsync(info.ControllerId, MakeSchemaChangeReport(worker, schema));
+        UNIT_ASSERT(runtime.GrabEdgeEvent<TEvService::TEvSchemaChangeResult>(env.GetSender()));
+        CompleteSchemaChange(env, info.ControllerId, worker, schema);
+
+        runtime.GetAppData().FeatureFlags.SetEnableAsyncReplicationBinaryFormat(false);
+        RestartController(env, info.ControllerId);
+        env.SendAsync(info.ControllerId, new TEvService::TEvStatus());
+        const auto restarted = runtime.GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender());
+        const auto& saved = restarted->Get()->Record.GetCommand().GetLocalTableWriter().GetBinarySourceSchema();
+        UNIT_ASSERT_VALUES_EQUAL(saved.SerializeAsString(), schema.SerializeAsString());
+
+        AttachWorkers(env, info.ControllerId, {worker});
+        auto dropped = schema;
+        dropped.MutableColumns()->RemoveLast();
+        dropped.SetSourceSchemaVersion(schema.GetSourceSchemaVersion() + 1);
+        dropped.MutableVersion()->SetStep(schema.GetVersion().GetStep() + 1);
+        env.SendAsync(info.ControllerId, MakeSchemaChangeReport(worker, dropped));
+        UNIT_ASSERT(runtime.GrabEdgeEvent<TEvService::TEvSchemaChangeResult>(env.GetSender()));
+        CompleteSchemaChange(env, info.ControllerId, worker, dropped);
+
+        // The last snapshot alone no longer contains id 100. Its reuse must
+        // still fail after recovery, before ALTER can add the wrong column.
+        RestartController(env, info.ControllerId);
+        AttachWorkers(env, info.ControllerId, {worker});
+        schema.MutableColumns(2)->SetName("other");
+        schema.SetSourceSchemaVersion(dropped.GetSourceSchemaVersion() + 1);
+        schema.MutableVersion()->SetStep(dropped.GetVersion().GetStep() + 1);
+        env.SendAsync(info.ControllerId, MakeSchemaChangeReport(worker, schema));
+        UNIT_ASSERT(WaitFor([&] { return DescribeReplication(env, info)->Get()->Record.GetState().HasError(); }));
+        const auto state = DescribeReplication(env, info)->Get()->Record.GetState();
+        UNIT_ASSERT_STRING_CONTAINS(state.GetError().DebugString(), "reused id 100");
+        UNIT_ASSERT_VALUES_EQUAL(env.GetDescription("/Root/replica1").GetPathDescription().GetTable().ColumnsSize(), 2);
     }
 
     Y_UNIT_TEST(IndexRetryPolicySurvivesControllerRestartAndFlagChange) {
@@ -7028,8 +7149,10 @@ Y_UNIT_TEST_SUITE(IndexBuild) {
         AssertEventuallyDone(env, env.Info);
     }
 
-    Y_UNIT_TEST(SourceAddSyncIndexWithGlobalConsistency) {
-        TEnv env(MakeIndexReplicationFlags());
+    void CheckSourceAddSyncIndexWithGlobalConsistency(bool binary) {
+        auto flags = MakeIndexReplicationFlags();
+        flags.FeatureFlags.SetEnableAsyncReplicationBinaryFormat(binary);
+        TEnv env(flags);
         const auto info = StartReplication(env, 1, "root@builtin", true, false,
             NKikimrSchemeOp::EIndexTypeGlobal, false);
         NYdb::NTable::TTableClient client(env.GetDriver(), NYdb::NTable::TClientSettings()
@@ -7116,6 +7239,14 @@ Y_UNIT_TEST_SUITE(IndexBuild) {
             const auto result = execute("SELECT key FROM `/Root/replica1` VIEW by_value WHERE value = 'after-restart';");
             return result.GetResultSet(0).RowsCount() == 1;
         }, 600), "Index did not resume after controller restart");
+    }
+
+    Y_UNIT_TEST(SourceAddSyncIndexWithGlobalConsistency) {
+        CheckSourceAddSyncIndexWithGlobalConsistency(false);
+    }
+
+    Y_UNIT_TEST(BinarySourceAddSyncIndexWithGlobalConsistency) {
+        CheckSourceAddSyncIndexWithGlobalConsistency(true);
     }
 
 }

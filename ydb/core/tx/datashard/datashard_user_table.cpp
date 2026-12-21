@@ -209,8 +209,9 @@ bool TUserTable::HasAsyncIndexes() const {
     return AsyncIndexCount > 0;
 }
 
-static bool IsJsonCdcStream(TUserTable::TCdcStream::EFormat format) {
+static bool RequiresSchemaSnapshot(TUserTable::TCdcStream::EFormat format) {
     switch (format) {
+    case TUserTable::TCdcStream::EFormat::ECdcStreamFormatBinary:
     case TUserTable::TCdcStream::EFormat::ECdcStreamFormatJson:
     case TUserTable::TCdcStream::EFormat::ECdcStreamFormatDynamoDBStreamsJson:
     case TUserTable::TCdcStream::EFormat::ECdcStreamFormatDebeziumJson:
@@ -229,7 +230,7 @@ void TUserTable::AddCdcStream(const NKikimrSchemeOp::TCdcStreamDescription& stre
     }
 
     CdcStreams.emplace(streamPathId, TCdcStream(streamDesc));
-    JsonCdcStreamCount += ui32(IsJsonCdcStream(streamDesc.GetFormat()));
+    CdcStreamsRequiringSchema += ui32(RequiresSchemaSnapshot(streamDesc.GetFormat()));
     if (streamDesc.GetSchemaChanges()) {
         SchemaChangesCdcStreams.insert(streamPathId);
     }
@@ -272,7 +273,7 @@ void TUserTable::DropCdcStream(const TPathId& streamPathId) {
         return;
     }
 
-    JsonCdcStreamCount -= ui32(IsJsonCdcStream(it->second.Format));
+    CdcStreamsRequiringSchema -= ui32(RequiresSchemaSnapshot(it->second.Format));
     SchemaChangesCdcStreams.erase(streamPathId);
     CdcStreams.erase(it);
 
@@ -298,7 +299,7 @@ bool TUserTable::HasCdcStreams() const {
 }
 
 bool TUserTable::NeedSchemaSnapshots() const {
-    return JsonCdcStreamCount > 0;
+    return CdcStreamsRequiringSchema > 0;
 }
 
 const TSet<TPathId>& TUserTable::GetSchemaChangesCdcStreams() const {
@@ -439,7 +440,7 @@ void TUserTable::ParseProto(const NKikimrSchemeOp::TTableDescription& descr)
         Y_ENSURE(streamDesc.HasPathId());
         const auto streamPathId = TPathId::FromProto(streamDesc.GetPathId());
         CdcStreams.emplace(streamPathId, TCdcStream(streamDesc));
-        JsonCdcStreamCount += ui32(IsJsonCdcStream(streamDesc.GetFormat()));
+        CdcStreamsRequiringSchema += ui32(RequiresSchemaSnapshot(streamDesc.GetFormat()));
         if (streamDesc.GetSchemaChanges()) {
             SchemaChangesCdcStreams.insert(streamPathId);
         }

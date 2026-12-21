@@ -4,101 +4,14 @@
 
 #include <ydb/core/base/path.h>
 
-#include <ydb/core/tx/replication/common/family_settings.h>
 #include <ydb/core/tx/replication/common/schema_change.h>
 #include <ydb/core/tx/replication/controller/protos/schema_barrier.pb.h>
-
-#include <contrib/libs/zstd/include/zstd.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::REPLICATION_CONTROLLER
 
 namespace NKikimr::NReplication::NController {
 
 namespace {
-
-using TFamily = NKikimrReplication::TSchemaChange::TFamily;
-
-bool IsValidSchemaChange(const NKikimrReplication::TSchemaChange& schema) {
-    if (!schema.HasVersion() || !schema.GetSourceSchemaVersion()) {
-        return false;
-    }
-
-    if (!schema.ColumnsSize() || !schema.PrimaryKeyColumnNamesSize()) {
-        return false;
-    }
-
-    THashSet<TString> families;
-    if (schema.FamiliesSize()) {
-        for (const auto& family : schema.GetFamilies()) {
-            if (!family.GetName() || !families.insert(family.GetName()).second) {
-                return false;
-            }
-
-            if (!IsValidCompression(family.GetCompression()) || !IsValidCacheMode(family.GetCacheMode())) {
-                return false;
-            }
-
-            if (family.HasCompressionLevel()) {
-                if (family.GetCompression() != TFamily::COMPRESSION_ZSTD) {
-                    return false;
-                }
-                if (family.GetCompressionLevel() > static_cast<ui32>(ZSTD_maxCLevel())) {
-                    return false;
-                }
-            }
-
-            if (family.HasMedia() && family.GetMedia().empty()) {
-                return false;
-            }
-        }
-
-        if (!families.contains(DefaultFamilyName)) {
-            return false;
-        }
-    }
-
-    THashSet<TString> columns;
-    for (const auto& column : schema.GetColumns()) {
-        if (!column.GetName() || !column.GetType() || !columns.insert(column.GetName()).second) {
-            return false;
-        }
-
-        if (schema.FamiliesSize() && !families.contains(column.GetFamily())) {
-            return false;
-        }
-
-        if (!schema.FamiliesSize() && column.HasFamily()) {
-            return false;
-        }
-    }
-
-    for (const auto& key : schema.GetPrimaryKeyColumnNames()) {
-        if (!columns.contains(key)) {
-            return false;
-        }
-    }
-
-    THashSet<TString> indexes;
-    for (const auto& index : schema.GetIndexes().GetItems()) {
-        if (!index.GetName() || !index.GetType() || !index.IndexColumnsSize() || !indexes.insert(index.GetName()).second) {
-            return false;
-        }
-
-        THashSet<TString> indexColumns;
-        for (const auto& name : index.GetIndexColumns()) {
-            if (!columns.contains(name) || !indexColumns.insert(name).second) {
-                return false;
-            }
-        }
-        for (const auto& name : index.GetDataColumns()) {
-            if (!columns.contains(name) || !indexColumns.insert(name).second) {
-                return false;
-            }
-        }
-    }
-
-    return true;
-}
 
 bool IsNewerSchemaChange(const NKikimrReplication::TSchemaChange& lhs, const NKikimrReplication::TSchemaChange& rhs) {
     const auto l = TRowVersion::FromProto(lhs.GetVersion());
@@ -671,6 +584,25 @@ class TController::TTxSchemaChangeReport: public TTxBase {
             return;
         }
 
+        // Check before dropping index targets or proposing any table changes.
+        // On restart the release snapshot becomes the initial worker schema,
+        // so validation only in the live writer would lose the old identities.
+        if (const auto* source = Self->BinarySourceSchemas.FindPtr(key); source && barrier.ReportedWorkers.empty()) {
+            auto current = AdvanceColumns(nullptr, GetSourceColumns(source->Schema));
+            if (const auto* error = std::get_if<TString>(&current)) {
+                return FailBarrier(barrier, key, db, *error);
+            }
+            auto& history = std::get<TColumnHistory>(current);
+            if (history.MaxId > source->MaxColumnId) {
+                return FailBarrier(barrier, key, db, "Invalid stored CDC column id limit");
+            }
+            history.MaxId = source->MaxColumnId;
+            const auto next = AdvanceColumns(&history, GetSourceColumns(barrier.Schema));
+            if (const auto* error = std::get_if<TString>(&next)) {
+                return FailBarrier(barrier, key, db, *error);
+            }
+        }
+
         if (!barrier.Schema.HasIndexes() && record.GetSchema().HasIndexes()) {
             barrier.Schema.MutableIndexes()->CopyFrom(record.GetSchema().GetIndexes());
             db.Table<Schema::Targets>().Key(key.first, key.second).Update(
@@ -1157,6 +1089,9 @@ public:
             ? ESchemaBarrierPhase::Verifying
             : ESchemaBarrierPhase::Applied;
         Schema.CopyFrom(it->second.Schema);
+        if (auto* saved = Self->BinarySourceSchemas.FindPtr(key)) {
+            saved->Save(Schema, db, key.first, key.second);
+        }
         Release.assign(it->second.ExpectedWorkers.begin(), it->second.ExpectedWorkers.end());
         ReleaseOffsets = it->second.WorkerOffsets;
         db.Table<Schema::Targets>().Key(key.first, key.second).Update(

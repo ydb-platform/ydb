@@ -204,6 +204,14 @@ class TController::TTxInit: public TTxBase {
             target->SetStreamName(name);
             target->SetStreamState(state);
             target->SetStreamConsumerName(consumerName);
+            if (rowset.HaveValue<Schema::SrcStreams::BinarySourceSchema>()) {
+                auto& source = Self->BinarySourceSchemas[{rid, tid}];
+                source.MaxColumnId = rowset.GetValueOrDefault<Schema::SrcStreams::MaxSourceColumnId>(0);
+                if (!source.MaxColumnId || !source.Schema.ParseFromString(rowset.GetValue<Schema::SrcStreams::BinarySourceSchema>())) {
+                    // Keep the binary format selected. The writer will fail initialization.
+                    source.Schema.Clear();
+                }
+            }
             if (rowset.HaveValue<Schema::SrcStreams::SchemaChanges>()) {
                 target->SetStreamSchemaChanges(rowset.GetValue<Schema::SrcStreams::SchemaChanges>());
             }

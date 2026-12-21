@@ -4,6 +4,19 @@
 
 namespace NKikimr::NReplication::NController {
 
+void TController::TBinarySource::Save(const NKikimrReplication::TSchemaChange& schema, NIceDb::TNiceDb& db,
+        ui64 rid, ui64 tid)
+{
+    Schema.CopyFrom(schema);
+    for (const auto& column : schema.GetColumns()) {
+        MaxColumnId = Max(MaxColumnId, column.GetSourceId());
+    }
+    using TStreams = TControllerSchema::SrcStreams;
+    db.Table<TStreams>().Key(rid, tid).Update(
+        NIceDb::TUpdate<TStreams::BinarySourceSchema>(schema.SerializeAsString()),
+        NIceDb::TUpdate<TStreams::MaxSourceColumnId>(MaxColumnId));
+}
+
 class TController::TTxCreateStreamResult: public TTxBase {
     TEvPrivate::TEvCreateStreamResult::TPtr Ev;
     TReplication::TPtr Replication;
@@ -107,6 +120,9 @@ public:
         }
 
         NIceDb::TNiceDb db(txc.DB);
+        if (const auto& schema = Ev->Get()->BinarySourceSchema) {
+            Self->BinarySourceSchemas[{rid, tid}].Save(*schema, db, rid, tid);
+        }
         db.Table<Schema::SrcStreams>().Key(rid, tid).Update(
             NIceDb::TUpdate<Schema::SrcStreams::State>(target->GetStreamState()),
             NIceDb::TUpdate<Schema::SrcStreams::SchemaChanges>(target->GetStreamSchemaChanges().value_or(false))

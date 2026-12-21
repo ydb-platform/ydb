@@ -1424,6 +1424,11 @@ void TCreateTableFormatter::Format(const TString& tablePath, const NKikimrScheme
     }
 
     switch (cdcStream.GetFormat()) {
+        case NKikimrSchemeOp::ECdcStreamFormat::ECdcStreamFormatBinary: {
+            Stream << del << "FORMAT = 'BINARY'";
+            del = ", ";
+            break;
+        }
         case NKikimrSchemeOp::ECdcStreamFormat::ECdcStreamFormatJson: {
             Stream << del << "FORMAT = \'JSON\'";
             del = ", ";

@@ -94,7 +94,8 @@ public:
             {"tid", WorkerId.TargetId()},
             {"error", Error});
 
-        StopReplicationWorkers = replication->GetConfig().HasTransferSpecific();
+        StopReplicationWorkers = replication->GetConfig().HasTransferSpecific()
+            || Self->BinarySourceSchemas.contains({WorkerId.ReplicationId(), WorkerId.TargetId()});
         target->SetDstState(TReplication::EDstState::Error);
         target->SetIssue(Error);
 

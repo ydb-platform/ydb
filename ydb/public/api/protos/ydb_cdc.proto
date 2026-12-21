@@ -1,0 +1,70 @@
+syntax = "proto3";
+
+package Ydb.Cdc;
+option java_package = "tech.ydb.proto.cdc";
+option cc_enable_arenas = true;
+
+import "google/protobuf/empty.proto";
+
+// Column ids are local to the source table. Obtain the initial ids from
+// DescribeTable and replace the mapping on each SchemaChange.
+message SerializedCells {
+    repeated uint32 tags = 1 [packed = false];
+    // Native TSerializedCellVec. An empty vector is encoded as empty bytes.
+    // Otherwise a little-endian uint16 count precedes the cells, in tag order.
+    // Each cell has a little-endian uint32 byte length followed by its value.
+    // The high bit of the length denotes NULL (no value bytes).
+    bytes data = 2;
+}
+
+message DataChange {
+    SerializedCells key = 1;
+    SerializedCells old_image = 2;
+    SerializedCells new_image = 3;
+    oneof operation {
+        SerializedCells upsert = 4;
+        google.protobuf.Empty erase = 5;
+        SerializedCells reset = 6;
+    }
+}
+
+// Complete snapshot after the change. Types use YQL names, including parameters.
+message SchemaChange {
+    message Column {
+        uint32 id = 1;
+        string name = 2;
+        string type = 3;
+        string family = 4;
+        bool not_null = 5;
+    }
+    message Family {
+        string name = 1;
+        string media = 2;
+        string compression = 3;
+        string cache_mode = 4;
+        optional uint32 compression_level = 5;
+    }
+    message Index {
+        string name = 1;
+        string type = 2;
+        repeated string index_columns = 3;
+        repeated string data_columns = 4;
+    }
+
+    uint64 schema_version = 1;
+    repeated Column columns = 2;
+    repeated string primary_key = 3;
+    repeated Family families = 4;
+    repeated Index indexes = 5;
+}
+
+message ChangeRecord {
+    // Virtual timestamp. Always present for heartbeats and schema changes.
+    optional uint64 step = 3;
+    optional uint64 tx_id = 4;
+    oneof kind {
+        DataChange data_change = 8;
+        google.protobuf.Empty heartbeat = 9;
+        SchemaChange schema_change = 11;
+    }
+}

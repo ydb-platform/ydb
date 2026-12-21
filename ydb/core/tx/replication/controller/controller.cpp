@@ -212,6 +212,7 @@ void TController::Reset() {
     WorkersByHeartbeat.clear();
     CompleteWorkerSets.clear();
     SchemaBarriers.clear();
+    BinarySourceSchemas.clear();
     DeferredAlters.clear();
     WriteTxIdToCommitBackoff.clear();
     IndexBuilds.clear();
@@ -898,6 +899,15 @@ void TController::ProcessBootQueue(const TActorContext&) {
 
         const auto* target = replication->FindTarget(id.TargetId());
         const auto* base = replication->FindBaseTableTarget(*target);
+        const auto key = std::make_pair(id.ReplicationId(), id.TargetId());
+        // DDL may already have committed while the saved mapping still describes
+        // the old columns. The alterer will publish the new snapshot on release.
+        if (const auto* barrier = SchemaBarriers.FindPtr(key);
+            barrier && barrier->Phase == ESchemaBarrierPhase::Altering && BinarySourceSchemas.contains(key))
+        {
+            ++iter;
+            continue;
+        }
         const bool awaitingBaseStream = base && base->GetStreamState() == TReplication::EStreamState::Creating;
         const bool awaitingBaseCapabilities = base && !base->GetStreamSchemaChanges().has_value();
         if (awaitingBaseStream || awaitingBaseCapabilities) {
@@ -952,6 +962,9 @@ void TController::BootWorker(ui32 nodeId, const TWorkerId& id, const NKikimrRepl
     controller.SetGeneration(Executor()->Generation());
     id.Serialize(*record.MutableWorker());
     record.MutableCommand()->CopyFrom(cmd);
+    if (const auto* source = BinarySourceSchemas.FindPtr(std::make_pair(id.ReplicationId(), id.TargetId()))) {
+        record.MutableCommand()->MutableLocalTableWriter()->MutableBinarySourceSchema()->CopyFrom(source->Schema);
+    }
     record.MutableCommand()->SetTrackSourceOffsets(TracksSourceOffsets(id) && session.SupportsSourceOffsets);
     record.MutableCommand()->ClearProcessedSourceOffset();
     if (const auto* saved = ProcessedSourceOffsets.FindPtr(id); saved && saved->PersistedNextOffset) {

@@ -278,6 +278,19 @@ TEST(TableTest, ColumnFamilyCompressionLevelRoundTrip) {
     }
 }
 
+TEST(TableTest, BinaryChangefeedRoundTrip) {
+    using namespace NTable;
+
+    Ydb::Table::Changefeed proto;
+    TChangefeedDescription("feed", EChangefeedMode::Updates, EChangefeedFormat::Binary)
+        .WithSchemaChanges()
+        .SerializeTo(proto);
+    ASSERT_EQ(proto.format(), Ydb::Table::ChangefeedFormat::FORMAT_BINARY);
+    const auto description = TProtoAccessor::FromProto(proto);
+    EXPECT_EQ(description.GetFormat(), EChangefeedFormat::Binary);
+    EXPECT_TRUE(description.GetSchemaChanges());
+}
+
 TEST(TableTest, ChangefeedCompressionRoundTripAndOverwrite) {
     using namespace NTable;
 

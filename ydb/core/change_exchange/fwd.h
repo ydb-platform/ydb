@@ -7,6 +7,7 @@ namespace NDataShard {
 }
 
 namespace NReplication::NService {
+    class TBinaryChangeRecord;
     class TChangeRecord;
 }
 

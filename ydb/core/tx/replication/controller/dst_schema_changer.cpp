@@ -339,6 +339,9 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
             auto* added = Alter.MutableAlterTable()->AddColumns();
             added->SetName(desired.GetName());
             added->SetType(desired.GetType());
+            if (desired.HasNotNull()) {
+                added->SetNotNull(desired.GetNotNull());
+            }
             if (hasFamilies) {
                 added->SetFamilyName(desired.GetFamily());
             }

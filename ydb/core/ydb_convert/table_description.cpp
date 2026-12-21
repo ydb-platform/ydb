@@ -1182,6 +1182,9 @@ void FillColumnDescriptionImpl(TYdbProto& out,
         splitKeyType.MutableTuple()->AddElement();
     }
 
+    const bool binaryChangefeed = AnyOf(in.GetCdcStreams(), [](const auto& stream) {
+        return stream.GetFormat() == NKikimrSchemeOp::ECdcStreamFormatBinary;
+    });
     for (const auto& column : in.GetColumns()) {
         // DescribeTable exposes ready columns and has no public build-state field.
         // Other output protos retain the full schema for schema-copying and system-view flows.
@@ -1192,6 +1195,9 @@ void FillColumnDescriptionImpl(TYdbProto& out,
         }
         auto newColumn = out.add_columns();
         Ydb::Type* columnType = AddColumn(newColumn, column);
+        if (binaryChangefeed && std::is_same_v<TYdbProto, Ydb::Table::DescribeTableResult>) {
+            newColumn->set_column_id(column.GetId());
+        }
 
         if (columnIdToKeyPos.count(column.GetId())) {
             size_t keyPos = columnIdToKeyPos[column.GetId()];
@@ -3001,6 +3007,9 @@ void FillChangefeedDescription(Ydb::Table::ChangefeedDescription& out,
     }
 
     switch (in.GetFormat()) {
+    case NKikimrSchemeOp::ECdcStreamFormat::ECdcStreamFormatBinary:
+        out.set_format(Ydb::Table::ChangefeedFormat::FORMAT_BINARY);
+        break;
     case NKikimrSchemeOp::ECdcStreamFormat::ECdcStreamFormatJson:
         out.set_format(Ydb::Table::ChangefeedFormat::FORMAT_JSON);
         break;
@@ -3104,6 +3113,9 @@ bool FillChangefeedDescriptionCommon(NKikimrSchemeOp::TCdcStreamDescription& out
     }
 
     switch (in.format()) {
+    case Ydb::Table::ChangefeedFormat::FORMAT_BINARY:
+        out.SetFormat(NKikimrSchemeOp::ECdcStreamFormatBinary);
+        break;
     case Ydb::Table::ChangefeedFormat::FORMAT_JSON:
         out.SetFormat(NKikimrSchemeOp::ECdcStreamFormat::ECdcStreamFormatJson);
         break;

@@ -6,6 +6,7 @@
 #include <ydb/core/base/events.h>
 #include <ydb/core/scheme/scheme_pathid.h>
 #include <ydb/core/protos/flat_tx_scheme.pb.h>
+#include <ydb/core/protos/replication.pb.h>
 #include <ydb/core/tx/replication/common/worker_id.h>
 #include <ydb/core/tx/tx_proxy/proxy.h>
 
@@ -123,6 +124,7 @@ struct TEvPrivate {
     struct TEvCreateStreamResult: public TGenericYdbProxyResult<TEvCreateStreamResult, EvCreateStreamResult> {
         using TBase::TBase;
         bool SchemaChanges = false;
+        std::optional<NKikimrReplication::TSchemaChange> BinarySourceSchema;
     };
 
     struct TEvDropStreamResult: public TGenericYdbProxyResult<TEvDropStreamResult, EvDropStreamResult> {

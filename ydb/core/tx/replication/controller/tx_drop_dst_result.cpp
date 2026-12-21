@@ -120,6 +120,7 @@ void TController::RemoveTarget(NIceDb::TNiceDb& db, TReplication& replication, u
     DeleteCompletedSplitMergeWorkers(db, SplitMergeTransitions.ClearTarget(rid, targetId));
     db.Table<Schema::Targets>().Key(rid, targetId).Delete();
     db.Table<Schema::SrcStreams>().Key(rid, targetId).Delete();
+    BinarySourceSchemas.erase({rid, targetId});
     for (const auto wid : replication.FindTarget(targetId)->GetWorkers()) {
         db.Table<Schema::Workers>().Key(rid, targetId, wid).Delete();
     }

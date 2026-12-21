@@ -12,6 +12,7 @@ PEERDIR(
 )
 
 SRCS(
+    binary_change_record_ut.cpp
     json_change_record_ut.cpp
 )
 

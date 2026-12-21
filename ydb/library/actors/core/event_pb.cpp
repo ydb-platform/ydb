@@ -354,7 +354,7 @@ namespace NActors {
         size_t res = 0;
         size_t offset = 0;
         for (;;) {
-            if (!iter.Valid()) {
+            if (offset >= sizeof(size_t) * CHAR_BIT || !iter.Valid()) {
                 return Max<size_t>();
             }
             const char byte = *iter.ContiguousData();

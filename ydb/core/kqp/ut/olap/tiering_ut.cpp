@@ -1209,6 +1209,92 @@ Y_UNIT_TEST_SUITE(KqpOlapTiering) {
         }
     }
 
+    Y_UNIT_TEST_DUO(TtlPreservesNullsInMixedPortion, UseIndex) {
+        TTieringTestHelper tieringHelper{true, [](TKikimrSettings& settings) {
+            settings.AppConfig.MutableColumnShardConfig()->SetAllowNullableColumnsInPK(true);
+        }};
+        auto& helper = tieringHelper.GetTestHelper();
+        auto& controller = tieringHelper.GetCsController();
+        auto tableClient = helper.GetKikimr().GetTableClient();
+        const TString path = "/Root/ttl_mixed_nulls";
+
+        const auto create = helper.GetSession().ExecuteSchemeQuery(TStringBuilder()
+            << "CREATE TABLE `" << path << "` (id Uint64 NOT NULL, deleted_at Timestamp, "
+            << "INDEX idx LOCAL USING min_max ON (deleted_at), PRIMARY KEY ("
+            << (UseIndex ? "id" : "deleted_at, id") << ")) PARTITION BY HASH(id) "
+            << "WITH (STORE = COLUMN, AUTO_PARTITIONING_MIN_PARTITIONS_COUNT = 1);").GetValueSync();
+        UNIT_ASSERT_VALUES_EQUAL_C(create.GetStatus(), NYdb::EStatus::SUCCESS, create.GetIssues().ToString());
+
+        controller->DisableBackground(NYDBTest::ICSController::EBackground::Compaction);
+        helper.ExecuteQuery(R"(
+            UPSERT INTO `/Root/ttl_mixed_nulls` (id, deleted_at) VALUES (1ul, NULL);
+        )");
+        helper.ExecuteQuery(R"(
+            UPSERT INTO `/Root/ttl_mixed_nulls` (id, deleted_at) VALUES (2ul, Timestamp("2020-01-01T00:00:00Z"));
+        )");
+        controller->EnableBackground(NYDBTest::ICSController::EBackground::Compaction);
+        CompactColumnTable(helper.GetKikimr(), path);
+
+        // Both rows must share the indexed portion before TTL is enabled.
+        const auto chunks = ExecuteScanQuery(tableClient, TStringBuilder()
+            << "SELECT Rows FROM `" << path << "/.sys/primary_index_stats` WHERE Activity == 1 AND EntityName == \"idx\";");
+        UNIT_ASSERT_VALUES_EQUAL(chunks.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(GetUint64(chunks[0].at("Rows")), 2);
+
+        const auto getMetadataUsage = [&]() {
+            return UseIndex ? controller->GetStatisticsUsageCount().Val() : controller->GetMaxValueUsageCount().Val();
+        };
+        const i64 metadataUsage = getMetadataUsage();
+        const auto ttl = helper.GetSession().ExecuteSchemeQuery(TStringBuilder()
+            << "ALTER TABLE `" << path << "` SET TTL Interval(\"PT24H\") ON deleted_at;").GetValueSync();
+        UNIT_ASSERT_VALUES_EQUAL_C(ttl.GetStatus(), NYdb::EStatus::SUCCESS, ttl.GetIssues().ToString());
+        controller->WaitCondition(TDuration::Seconds(30), [&]() {
+            return getMetadataUsage() > metadataUsage;
+        });
+        controller->WaitTtl(TDuration::Seconds(5));
+
+        // TTL removes whole portions: a NULL makes this portion non-expiring.
+        const auto checkRows = [&]() {
+            const auto rows = ExecuteScanQuery(tableClient, TStringBuilder() << "SELECT id FROM `" << path << "` ORDER BY id;");
+            UNIT_ASSERT_VALUES_EQUAL(rows.size(), 2);
+            UNIT_ASSERT_VALUES_EQUAL(GetUint64(rows[0].at("id")), 1);
+            UNIT_ASSERT_VALUES_EQUAL(GetUint64(rows[1].at("id")), 2);
+            const auto datedRows = ExecuteScanQuery(tableClient, TStringBuilder()
+                << "SELECT id FROM `" << path << "` WHERE deleted_at == Timestamp(\"2020-01-01T00:00:00Z\");");
+            UNIT_ASSERT_VALUES_EQUAL(datedRows.size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(GetUint64(datedRows[0].at("id")), 2);
+        };
+        checkRows();
+
+        const i64 metadataUsageBeforeReboot = getMetadataUsage();
+        helper.RebootTablets(path);
+        controller->WaitCondition(TDuration::Seconds(30), [&]() {
+            return getMetadataUsage() > metadataUsageBeforeReboot;
+        });
+        controller->WaitTtl(TDuration::Seconds(5));
+        checkRows();
+
+        if (UseIndex) {
+            // Replacing the NULL must allow the rebuilt portion to expire.
+            controller->DisableBackground(NYDBTest::ICSController::EBackground::TTL);
+            helper.ExecuteQuery(R"(
+                UPSERT INTO `/Root/ttl_mixed_nulls` (id, deleted_at)
+                VALUES (1ul, Timestamp("2020-01-01T00:00:00Z"));
+            )");
+            CompactColumnTable(helper.GetKikimr(), path);
+            const auto updatedChunks = ExecuteScanQuery(tableClient, TStringBuilder()
+                << "SELECT Rows FROM `" << path << "/.sys/primary_index_stats` WHERE Activity == 1 AND EntityName == \"idx\";");
+            UNIT_ASSERT_VALUES_EQUAL(updatedChunks.size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(GetUint64(updatedChunks[0].at("Rows")), 2);
+            UNIT_ASSERT(ExecuteScanQuery(tableClient, TStringBuilder()
+                << "SELECT id FROM `" << path << "` WHERE deleted_at IS NULL;").empty());
+            controller->EnableBackground(NYDBTest::ICSController::EBackground::TTL);
+            controller->WaitCondition(TDuration::Seconds(60), [&]() {
+                return ExecuteScanQuery(tableClient, TStringBuilder() << "SELECT id FROM `" << path << "`;").empty();
+            });
+        }
+    }
+
     // Portions written before `ts` existed are compacted after `ts` and a min_max index on it were added:
     // the index is built without the column data. TTL on `ts` then reads that index for every portion.
     Y_UNIT_TEST(TtlOnMinMaxIndexColumnAddedAfterData) {

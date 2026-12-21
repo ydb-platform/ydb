@@ -155,4 +155,24 @@ TMinMax TDictionaryArray::DoGetMinMaxScalars() const {
     return TMinMax::Compute(ArrayDictionary);
 }
 
+std::optional<bool> TDictionaryArray::DoHasNulls() const {
+    if (!GetRecordsCount()) {
+        return false;
+    }
+    if (HasOnlyNullValue() || ArrayPositions->null_count()) {
+        return true;
+    }
+    if (!ArrayDictionary->null_count()) {
+        return false;
+    }
+
+    // A NULL dictionary entry may be unused. Inspect references without expanding the values.
+    for (ui32 i = 0; i < GetRecordsCount(); ++i) {
+        if (ArrayDictionary->IsNull(GetIndexImpl(i))) {
+            return true;
+        }
+    }
+    return false;
+}
+
 }   // namespace NKikimr::NArrow::NAccessor

@@ -1085,7 +1085,7 @@ void TWriteSessionActor<UseMigrationProtocol>::Handle(NPQ::TEvPartitionWriter::T
 
     if (!result.IsSuccess()) {
         const auto& error = result.GetError();
-        if (error.Response.HasErrorCode()) {
+        if (error.Response.HasErrorCode() && error.Response.GetErrorCode() != NPersQueue::NErrorCode::OK) {
             return CloseSession("status is not ok: " + error.Response.GetErrorReason(), ConvertOldCode(error.Response.GetErrorCode()), ctx);
         } else {
             return CloseSession("error at writer init: " + error.Reason, PersQueue::ErrorCode::ERROR, ctx);

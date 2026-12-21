@@ -7,12 +7,16 @@
 ```yql
 ALTER TABLE <table_name>
   ADD INDEX <index_name>
-    { GLOBAL [UNIQUE] [SYNC | ASYNC] | LOCAL }
-    [USING <index_type>]
+    { GLOBAL [SYNC | ASYNC]
+    | GLOBAL UNIQUE [SYNC]
+    | GLOBAL [SYNC] USING <index_type>
+    | LOCAL USING <index_type> }
     ON ( <index_columns> )
     [COVER ( <cover_columns> )]
-    [WITH ( <parameter_name> = <parameter_value> [, ...] )]
+    [WITH ( <index_parameter> [, ...] )]
 ```
+
+где `<index_parameter>` — это `<parameter_name> = <parameter_value>`.
 
 {% include [index_grammar_explanation.md](../_includes/index_grammar_explanation.md) %}
 
@@ -156,8 +160,10 @@ ALTER TABLE `/Root/Table`
 
 ```yql
 ALTER TABLE <table_name> ALTER INDEX <index_name> SET <setting_name> <value>;
-ALTER TABLE <table_name> ALTER INDEX <index_name> SET ( <setting_name> = <value> [, ...] );
+ALTER TABLE <table_name> ALTER INDEX <index_name> SET ( <setting> [, ...] );
 ```
+
+где `<setting>` — это `<setting_name> = <value>`.
 
 * `<table_name>` - имя таблицы, индекс которой нужно изменить.
 * `<index_name>` - имя индекса, который нужно изменить.

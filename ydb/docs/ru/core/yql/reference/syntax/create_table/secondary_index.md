@@ -4,15 +4,29 @@
 
 ```yql
 CREATE TABLE <table_name> (
-    ...
-    INDEX <index_name>
-        { GLOBAL [UNIQUE] [SYNC | ASYNC] | LOCAL }
-        [USING <index_type>]
-        ON ( <index_columns> )
-        [COVER ( <cover_columns> )]
-        [WITH ( <parameter_name> = <parameter_value> [, ...] )]
-    [, ...]
+    <column_definition> [, ...]
+    , <index_definition> [, ...]
+    , PRIMARY KEY ( <column_name> [, ...] )
 )
+```
+
+где `<index_definition>` — это:
+
+```yql
+INDEX <index_name>
+    { GLOBAL [SYNC | ASYNC]
+    | GLOBAL UNIQUE [SYNC]
+    | GLOBAL [SYNC] USING <index_type>
+    | LOCAL USING <index_type> }
+    ON ( <index_columns> )
+    [COVER ( <cover_columns> )]
+    [WITH ( <index_parameter> [, ...] )]
+```
+
+`<index_parameter>` — это:
+
+```yql
+<parameter_name> = <parameter_value>
 ```
 
 где:

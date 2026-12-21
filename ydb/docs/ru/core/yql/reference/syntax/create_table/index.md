@@ -23,14 +23,13 @@ CREATE TABLE [IF NOT EXISTS] <table_name> (
     [, <family_definition> [, ...]]
 )
 [PARTITION BY HASH ( <column_name> [, ...] )]
-[WITH ( <setting_name> = <setting_value> [, ...] )]
-[AS <select>]
+[WITH ( <table_setting> [, ...] )]
 ```
 
 где `<column_definition>` — это:
 
 ```yql
-<column_name> <column_data_type> [<column_option> ...]
+<column_name> <column_data_type> [ <column_option> ... | ( <column_option> [, ...] ) ]
 ```
 
 `<column_option>` — это:
@@ -49,11 +48,19 @@ CREATE TABLE [IF NOT EXISTS] <table_name> (
 
 ```yql
 INDEX <index_name>
-    { GLOBAL [UNIQUE] [SYNC | ASYNC] | LOCAL }
-    [USING <index_type>]
+    { GLOBAL [SYNC | ASYNC]
+    | GLOBAL UNIQUE [SYNC]
+    | GLOBAL [SYNC] USING <index_type>
+    | LOCAL USING <index_type> }
     ON ( <index_columns> )
     [COVER ( <cover_columns> )]
-    [WITH ( <parameter_name> = <parameter_value> [, ...] )]
+    [WITH ( <index_parameter> [, ...] )]
+```
+
+`<index_parameter>` — это:
+
+```yql
+<parameter_name> = <parameter_value>
 ```
 
 `<statistics_definition>` — это:
@@ -70,7 +77,15 @@ STATISTICS <statistics_name>
 FAMILY <family_name> ( [ <family_option> [, ...] ] )
 ```
 
+`<table_setting>` — это:
+
+```yql
+<setting_name> = <setting_value>
+```
+
 {% if oss == true and backend_name == "YDB" %}
+
+Порядок элементов определения таблицы внутри скобок не фиксирован. Например, группу колонок можно объявить до или после колонок, которые к ней относятся.
 
 ## Параметры запроса
 

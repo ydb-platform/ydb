@@ -1693,11 +1693,16 @@ Y_UNIT_TEST_SUITE(FulltextIndexBuildTest) {
             });
         };
 
-        // Special compact and unique implementation tables follow the same explicit split contract as
-        // ordinary index implementation tables. Every operation is fenced by its SchemeShard notification.
+        // The auto-provisioned unique index over __ydb_row_id starts with uniform partitions
+        // (max_shards_in_flight = 2 in this harness), so it is already split.
+        TestDescribeResult(DescribePath(runtime, rowIdImpl, true, true, true), {
+            NLs::PathExist,
+            NLs::PartitionCount(2),
+        });
+        // The compact implementation table still starts with one partition and follows the explicit
+        // split contract. Every operation is fenced by its SchemeShard notification.
         split("/MyRoot/texts", R"(Tuple { Optional { Text: "ptwo" } })");
         split(compactImpl, R"(Tuple { Optional { Bytes: "red" } })");
-        split(rowIdImpl, R"(Tuple { Optional { Uint64: 9223372036854775808 } })");
 
         RebootTableShardsAndAssertPartitions(runtime, "/MyRoot/texts", 2);
         RebootTableShardsAndAssertPartitions(runtime, compactImpl, 2);

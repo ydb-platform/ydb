@@ -492,6 +492,8 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
             return changefeed.GetName() == req.ExpectedStream;
         })) {
             NoteMissingStream(req, "changefeed");
+        } else {
+            Result->Objects[req.ObjectIdx].StreamVerified = true;
         }
         MaybeDone();
     }
@@ -576,6 +578,8 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
                 req->ExpectedStream))
             {
                 NoteMissingStream(*req, "consumer");
+            } else {
+                Result->Objects[req->ObjectIdx].StreamVerified = true;
             }
         }
         auto error = CheckTopic(Request.RowConsistency, description);

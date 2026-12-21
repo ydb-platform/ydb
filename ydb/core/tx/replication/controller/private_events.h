@@ -414,6 +414,7 @@ struct TEvPrivate {
             TString ReplicationConsumer; // topics only: the consumer marked by _ydb_replication_consumer
             TString Issue; // a known topic that can no longer be followed, or why a new object waits
             bool Undescribed = false; // Issue and PartitionCount were not checked this round
+            bool StreamVerified = false; // the expected stream was found on the listed creation
         };
 
         struct TGoneCheck {

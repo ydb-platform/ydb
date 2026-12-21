@@ -89,7 +89,7 @@ public:
             return true;
         }
 
-        if (const auto conflict = AdoptionConflict(result, state)) {
+        if (const auto conflict = AdoptionConflict(result, state, *Replication)) {
             YDB_LOG_ERROR_CTX(ctx, "Source identity not adopted", {"rid", rid}, {"conflict", conflict});
             Replication->RevokeSourceVerified();
             Replication->FinishSchemaRound(ctx.Monotonic(), false); // retry like a failed round
@@ -377,7 +377,9 @@ private:
     }
 
     // A catalog filled before any identity was stored (an upgrade) adopts one only from a source holding its objects.
-    static TString AdoptionConflict(const TEvPrivate::TEvSchemaRoundResult& result, const TSchemaSyncState& state) {
+    static TString AdoptionConflict(const TEvPrivate::TEvSchemaRoundResult& result, const TSchemaSyncState& state,
+            const TReplication& replication)
+    {
         if (!result.Walked || !state.InitialRoundDone || state.SourceDatabaseIdentity || !state.SourceRootIdentities.empty()
             || (!result.SourceDatabaseIdentity && result.SourceRootIdentities.empty()))
         {
@@ -401,7 +403,10 @@ private:
             seenByPath[seen.SrcPath] = &seen;
         }
         // Creation TxIds can repeat across clusters: every replicated object must match in kind and TxId.
+        bool linked = false;
+        bool verified = false;
         for (const auto& [_, object] : state.Objects) {
+            linked |= object.State == ESchemaObjectState::Active && object.TargetId;
             // No identity: a legacy target adopted from an earlier incarnation, which the next walk replaces.
             if (object.State != ESchemaObjectState::Active || !object.TargetId || !object.SrcIdentity) {
                 continue;
@@ -419,6 +424,12 @@ private:
                 return TStringBuilder() << "Source identity not adopted: " << object.SrcPath
                     << " is another " << ObjectNoun(object) << " than the replicated one";
             }
+            // A stream not created yet leaves the TxId as the only check.
+            const auto* target = replication.FindTarget(object.TargetId);
+            verified |= seen->StreamVerified || (target && target->GetStreamState() == TReplication::EStreamState::Creating);
+        }
+        if (linked && !verified) {
+            return "Source identity not adopted: no replicated object was verified at the source";
         }
         return {};
     }

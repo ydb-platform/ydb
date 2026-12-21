@@ -435,7 +435,7 @@ void ClearStoredRootIdentities(TSchemaSyncEnv& env) {
     ))", env.GetReplicationId()));
 }
 
-void SetStoredObjectKind(TSchemaSyncEnv& env, const TString& srcPath, TReplication::ETargetKind kind) {
+void UpdateStoredObject(TSchemaSyncEnv& env, const TString& srcPath, const TString& columns) {
     const auto rid = env.GetReplicationId();
     const auto rows = env.LocalQuery(Sprintf(R"((
         (let range '('('ReplicationId (Uint64 '%lu) (Uint64 '%lu)) '('Id (Null) (Void))))
@@ -448,11 +448,15 @@ void SetStoredObjectKind(TSchemaSyncEnv& env, const TString& srcPath, TReplicati
         }
         env.LocalQuery(Sprintf(R"((
             (let key '('('ReplicationId (Uint64 '%lu)) '('Id (Uint64 '%lu))))
-            (return (AsList (UpdateRow 'SchemaObjects key '('('Kind (Uint8 '%u))))))
-        ))", rid, row.GetStruct(0).GetOptional().GetUint64(), static_cast<ui32>(kind)));
+            (return (AsList (UpdateRow 'SchemaObjects key '(%s))))
+        ))", rid, row.GetStruct(0).GetOptional().GetUint64(), columns.c_str()));
         return;
     }
     UNIT_FAIL("no schema object " << srcPath);
+}
+
+void SetStoredObjectKind(TSchemaSyncEnv& env, const TString& srcPath, TReplication::ETargetKind kind) {
+    UpdateStoredObject(env, srcPath, Sprintf("'('Kind (Uint8 '%u))", static_cast<ui32>(kind)));
 }
 
 // Rounds before the reboot persist the identity they hold: reboot until the controller loads none.
@@ -1020,6 +1024,44 @@ Y_UNIT_TEST_SUITE(SchemaSyncRounds) {
         UNIT_ASSERT_GT(env.Counters()["SchemaSyncRoundFailures"], 0);
         UNIT_ASSERT_VALUES_EQUAL(StoredDatabaseIdentity(env), "");
         UNIT_ASSERT_VALUES_EQUAL(StoredRootIdentities(env), "");
+    }
+
+    // An object without a stored identity proves nothing: a catalog of only such targets adopts no source.
+    Y_UNIT_TEST(UpgradedCatalogNeedsAVerifiedObject) {
+        TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {CreateT1});
+        env.ExecData(env.Source, OwnRow);
+        env.WaitFor([&] { return env.Read(env.Destination, "/Root/dst/t1") == OwnRowYson; }, "own row replicated");
+        env.WaitRound();
+        const auto ids = TargetsByPath(env.Describe());
+        UNIT_ASSERT_VALUES_EQUAL(env.Describe().TargetsSize(), 1);
+
+        NKikimrSchemeOp::TReplicationDescription pause;
+        pause.MutableState()->MutablePaused();
+        UNIT_ASSERT_VALUES_EQUAL(env.AlterReplication(pause), NKikimrScheme::StatusAccepted);
+        env.WaitFor([&] { return env.Describe().GetState().HasPaused(); }, "paused");
+        SetStoredDatabaseIdentity(env, "");
+        ClearStoredRootIdentities(env);
+        UpdateStoredObject(env, "/Root/src/t1", "'('SrcIdentity (String '\"\"))"); // adopted, replacement walk pending
+        // Another database with a finished t1 answers at the endpoint.
+        env.Exec(env.Destination, CreateT1);
+        SetStoredEndpoint(env, env.Destination.GetEndpoint());
+        env.RebootController();
+
+        NKikimrSchemeOp::TReplicationDescription resume;
+        resume.MutableState()->MutableStandBy();
+        UNIT_ASSERT_VALUES_EQUAL(env.AlterReplication(resume), NKikimrScheme::StatusAccepted);
+        const TString issue = "Source identity not adopted: no replicated object was verified at the source";
+        env.WaitFor([&] { return env.Describe().GetSchemaSync().GetRoundIssue().Contains(issue); }, issue);
+        for (int i = 0; i < 5; ++i) {
+            Sleep(TDuration::Seconds(1));
+            const auto desc = env.Describe();
+            UNIT_ASSERT_STRING_CONTAINS_C(desc.GetSchemaSync().GetRoundIssue(), issue, desc.ShortDebugString());
+            UNIT_ASSERT_VALUES_EQUAL_C(desc.GetSchemaSync().GetObjectCount(), 1, desc.ShortDebugString());
+            UNIT_ASSERT_VALUES_EQUAL_C(TargetsByPath(desc), ids, desc.ShortDebugString());
+            UNIT_ASSERT_VALUES_EQUAL(StoredDatabaseIdentity(env), "");
+            UNIT_ASSERT_VALUES_EQUAL(StoredRootIdentities(env), "");
+        }
+        UNIT_ASSERT_VALUES_EQUAL(env.Read(env.Destination, "/Root/dst/t1"), OwnRowYson);
     }
 
     // A cluster-local TxId match is not enough: the object at the path must be of the replicated kind.

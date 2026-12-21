@@ -44,46 +44,62 @@ The build process using the source code is described in the source code reposito
 
 - C++
 
-  ## Debian packages (Ubuntu 24.04)
+  Choose an installation method for your platform. Look for packages and archives under **Assets** in the [SDK release on GitHub](https://github.com/ydb-platform/ydb-cpp-sdk/releases). If the release doesn't include the file you need, build the SDK from source.
 
-  Pre-built `.deb` packages for Ubuntu 24.04 (Noble), amd64 are attached to each [GitHub release](https://github.com/ydb-platform/ydb-cpp-sdk/releases). Download and install them locally:
+  ## Ubuntu 24.04 (amd64)
+
+  Install both packages from the same release. The example uses `v3.28.0`. To install a different version, change `TAG`.
 
   {% include [install/cmd_cpp_deb.md](install/cmd_cpp_deb.md) %}
 
-  Available packages:
+  The `yandex-googleapis-api-common-protos` package provides a required dependency. The `libydb-cpp-dev` package contains the static library, headers, and CMake configuration. Pass `-DCMAKE_PREFIX_PATH=/usr/share/yandex` when configuring your project.
 
-  - `yandex-googleapis-api-common-protos` — required protobuf dependency;
-  - `libydb-cpp-dev` — core SDK: static library, public headers, and CMake package files;
-  - `libydb-cpp-iam-dev` — IAM credentials plugin (optional);
-  - `libydb-cpp-otel-metrics-dev` — OpenTelemetry metrics plugin (optional);
-  - `libydb-cpp-otel-tracing-dev` — OpenTelemetry tracing plugin (optional; requires `libydb-cpp-otel-metrics-dev` for OTel headers and libraries).
+  Download any optional plugins you need from the same release and install them with `sudo apt install ./filename.deb`.
 
-  {% note info %}
+  - `libydb-cpp-iam-dev` provides IAM authentication.
+  - `libydb-cpp-otel-metrics-dev` provides OpenTelemetry metrics.
+  - `libydb-cpp-otel-tracing-dev` provides OpenTelemetry tracing. Install it together with the metrics plugin.
 
-  - Supported platform: Ubuntu 24.04 (Noble), amd64.
-  - The `.deb` packages do not declare apt dependencies on each other; install `yandex-googleapis-api-common-protos` together with the core SDK package.
-  - For other platforms, use the build-from-source instructions below.
+  ## macOS (Apple Silicon)
 
-  {% endnote %}
+  To build the latest code from the `main` branch, add the SDK repository as a [Homebrew](https://brew.sh/) tap and install the formula with `--HEAD`.
 
-  ## Using the SDK in CMake
+  ```bash
+  brew tap ydb-platform/ydb-cpp-sdk https://github.com/ydb-platform/ydb-cpp-sdk.git
+  brew install --HEAD ydb-platform/ydb-cpp-sdk/ydb-cpp-sdk
+  ```
 
-  After installing the packages, use the SDK in your CMake project:
+  Copy the `CMAKE_PREFIX_PATH` value from the Homebrew output. To update the SDK, run `brew upgrade --fetch-HEAD ydb-platform/ydb-cpp-sdk/ydb-cpp-sdk`.
 
-  {% include [install/cmd_cpp_cmake.md](install/cmd_cpp_cmake.md) %}
+  To use a specific release on macOS 26 or later, extract `ydb-cpp-sdk-<version>-macos-arm64.tar.gz` from that release. Run `brew install libidn libidn2 libnghttp2 openssl@3` to install the dependencies. Add the extracted SDK directory and the dependency prefixes to `CMAKE_PREFIX_PATH`. Use `brew --prefix` to find each prefix, for example, `brew --prefix libidn`.
 
-  Pass `-DCMAKE_PREFIX_PATH=/usr/share/yandex` when configuring your project, since the packages install under the Yandex prefix.
+  ## Windows (x64)
+
+  To install with [Chocolatey](https://chocolatey.org/), download `ydb-cpp-sdk.<version>.nupkg` from the release. Open PowerShell as an administrator in the directory containing the package and use that directory as the source.
+
+  ```powershell
+  choco install ydb-cpp-sdk --source="$PWD"
+  ```
+
+  Chocolatey installs the SDK in `$env:ChocolateyInstall\lib\ydb-cpp-sdk\tools\sdk`. To upgrade, download the new package into the same directory and run `choco upgrade ydb-cpp-sdk --source="$PWD"`.
+
+  To install without Chocolatey, extract `ydb-cpp-sdk-<version>-windows-x64.zip` from the release.
+
+  For both methods, use `clang-cl` with the Visual Studio 2022 x64 toolchain and a Release build with `-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded`. Set `CMAKE_PREFIX_PATH` to a semicolon-separated list of the SDK directory and the prefixes of compatible static x64 Release builds of OpenSSL and GNU libiconv.
 
   ## Build from source
 
-  Clone the [ydb-cpp-sdk](https://github.com/ydb-platform/ydb-cpp-sdk) repository and run the following commands from the command line:
+  Install the [build dependencies](https://github.com/ydb-platform/ydb-cpp-sdk#prerequisites), clone the [SDK repository](https://github.com/ydb-platform/ydb-cpp-sdk), and switch to its root directory. The example uses Clang. For GCC, replace `release-clang` with `release-gcc`.
 
   {% include [install/cmd_cpp_build.md](install/cmd_cpp_build.md) %}
 
-  - `compiler` — your compiler (`clang` or `gcc`);
-  - `ydb_install_dir` — the path where you want to install the SDK.
+  Pass `-DCMAKE_PREFIX_PATH="$HOME/ydb-cpp-sdk-install"` when configuring your project.
 
-  Make sure all dependencies are installed before running the commands. See the [README](https://github.com/ydb-platform/ydb-cpp-sdk/blob/main/README.md) in the source repository for the full list of build dependencies and instructions.
+  ## Use the SDK in a CMake project
+
+  Add the following calls to `CMakeLists.txt` after defining the `myapp` target to find the SDK and link the `Driver` and `Table` components. Replace `myapp` with your application's target name.
+
+  {% include [install/cmd_cpp_cmake.md](install/cmd_cpp_cmake.md) %}
 
 - PHP
 

@@ -1,18 +1,11 @@
-``` bash
-# Replace <TAG> with a release tag from GitHub releases
-TAG=<TAG>
+```bash
+TAG=v3.28.0
 BASE="https://github.com/ydb-platform/ydb-cpp-sdk/releases/download/${TAG}"
 
-wget "${BASE}/yandex-googleapis-api-common-protos-1.0.0-Linux.deb"
+wget "${BASE}/yandex-googleapis-api-common-protos_1.0.0_amd64.deb"
 wget "${BASE}/libydb-cpp-dev_${TAG#v}_amd64.deb"
-# Optional plugins:
-wget "${BASE}/libydb-cpp-iam-dev_${TAG#v}_amd64.deb"
-wget "${BASE}/libydb-cpp-otel-metrics-dev_${TAG#v}_amd64.deb"
-wget "${BASE}/libydb-cpp-otel-tracing-dev_${TAG#v}_amd64.deb"
 
 sudo apt-get update
-sudo apt-get install -y \
-    ./yandex-googleapis-api-common-protos-*.deb \
-    ./libydb-cpp-dev_*.deb ./libydb-cpp-iam-dev_*.deb \
-    ./libydb-cpp-otel-metrics-dev_*.deb ./libydb-cpp-otel-tracing-dev_*.deb
+sudo apt-get install ./yandex-googleapis-api-common-protos_1.0.0_amd64.deb \
+    "./libydb-cpp-dev_${TAG#v}_amd64.deb"
 ```

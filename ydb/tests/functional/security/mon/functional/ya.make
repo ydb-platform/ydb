@@ -8,6 +8,7 @@ TEST_SRCS(
     test_mon_tls_startup.py
     test_mon_viewer_access_controls.py
     test_tablets_dev_ui_mon_auth.py
+    test_ticket_parser.py
 )
 
 SPLIT_FACTOR(20)

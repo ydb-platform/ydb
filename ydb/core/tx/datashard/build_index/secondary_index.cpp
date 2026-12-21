@@ -39,7 +39,9 @@
 
 namespace NKikimr::NDataShard {
 
-static std::shared_ptr<NTxProxy::TUploadTypes> BuildTypes(const TUserTable& tableInfo, const NKikimrIndexBuilder::TColumnBuildSettings& buildSettings) {
+static std::shared_ptr<NTxProxy::TUploadTypes> BuildTypes(const TUserTable& tableInfo,
+    const NKikimrIndexBuilder::TColumnBuildSettings& buildSettings)
+{
     Y_ENSURE(buildSettings.columnSize() > 0);
     auto result = std::make_shared<NTxProxy::TUploadTypes>();
     result->reserve(tableInfo.KeyColumnIds.size() + buildSettings.columnSize());
@@ -58,7 +60,9 @@ static std::shared_ptr<NTxProxy::TUploadTypes> BuildTypes(const TUserTable& tabl
     return result;
 }
 
-static std::shared_ptr<NTxProxy::TUploadTypes> BuildTypes(const TUserTable& tableInfo, TProtoColumnsCRef indexColumns, TProtoColumnsCRef dataColumns) {
+static std::shared_ptr<NTxProxy::TUploadTypes> BuildTypes(const TUserTable& tableInfo,
+    TProtoColumnsCRef indexColumns, TProtoColumnsCRef dataColumns)
+{
     auto types = GetAllTypes(tableInfo);
 
     auto result = std::make_shared<NTxProxy::TUploadTypes>();
@@ -77,7 +81,9 @@ static std::shared_ptr<NTxProxy::TUploadTypes> BuildTypes(const TUserTable& tabl
     return result;
 }
 
-bool BuildExtraColumns(TVector<TCell>& cells, const NKikimrIndexBuilder::TColumnBuildSettings& buildSettings, TString& err, TMemoryPool& valueDataPool) {
+bool BuildExtraColumns(TVector<TCell>& cells, const NKikimrIndexBuilder::TColumnBuildSettings& buildSettings,
+    TString& err, TMemoryPool& valueDataPool)
+{
     cells.clear();
     cells.reserve(buildSettings.columnSize());
     for (size_t i = 0; i < buildSettings.columnSize(); i++) {
@@ -397,38 +403,7 @@ protected:
         }
 
         if (UploadStatus.IsSuccess()) {
-            Stats.Aggr(WriteBuf.GetRows(), WriteBuf.GetRowCellBytes());
-            LastUploadedKey = WriteBuf.ExtractLastKey();
-
-            //send progress
-            TAutoPtr<TEvDataShard::TEvBuildIndexProgressResponse> progress = new TEvDataShard::TEvBuildIndexProgressResponse;
-            FillScanResponseCommonFields(*progress, BuildIndexId, DataShardId, SeqNo);
-
-            // TODO(mbkkt) ReleaseBuffer isn't possible, we use LastUploadedKey for logging
-            progress->Record.SetLastKeyAck(LastUploadedKey.GetBuffer());
-            progress->Record.SetRowsDelta(WriteBuf.GetRows());
-            // TODO: use GetRowCellBytes method?
-            progress->Record.SetBytesDelta(WriteBuf.GetBufferBytes());
-            if (const auto& readBytes = WriteBuf.GetReadBytes()) {
-                AcknowledgedMetering.SetUploadRows(AcknowledgedMetering.GetUploadRows() + WriteBuf.GetRows());
-                AcknowledgedMetering.SetUploadBytes(AcknowledgedMetering.GetUploadBytes() + WriteBuf.GetBufferBytes());
-                AcknowledgedMetering.SetReadRows(AcknowledgedMetering.GetReadRows() + WriteBuf.GetRows());
-                AcknowledgedMetering.SetReadBytes(AcknowledgedMetering.GetReadBytes() + *readBytes);
-                progress->Record.MutableMeteringStats()->CopyFrom(AcknowledgedMetering);
-            }
-            WriteBuf.Clear();
-
-            progress->Record.SetStatus(NKikimrIndexBuilder::EBuildStatus::IN_PROGRESS);
-            UploadStatusToMessage(progress->Record);
-
-            this->Send(ProgressActorId, progress.Release());
-
-            if (ReadBuf.HasReachedLimits(ScanSettings)) {
-                ReadBuf.FlushTo(WriteBuf);
-                Upload();
-            }
-
-            Driver->Touch(EScan::Feed);
+            HandleSuccessfulUpload();
             return;
         }
 
@@ -445,10 +420,46 @@ protected:
         Driver->Touch(EScan::Final);
     }
 
+    void HandleSuccessfulUpload() {
+        Stats.Aggr(WriteBuf.GetRows(), WriteBuf.GetRowCellBytes());
+        LastUploadedKey = WriteBuf.ExtractLastKey();
+
+        TAutoPtr<TEvDataShard::TEvBuildIndexProgressResponse> progress = new TEvDataShard::TEvBuildIndexProgressResponse;
+        FillScanResponseCommonFields(*progress, BuildIndexId, DataShardId, SeqNo);
+
+        // TODO(mbkkt) ReleaseBuffer isn't possible, we use LastUploadedKey for logging
+        progress->Record.SetLastKeyAck(LastUploadedKey.GetBuffer());
+        progress->Record.SetRowsDelta(WriteBuf.GetRows());
+        // TODO: use GetRowCellBytes method?
+        progress->Record.SetBytesDelta(WriteBuf.GetBufferBytes());
+        if (const auto& readBytes = WriteBuf.GetReadBytes()) {
+            AcknowledgedMetering.SetUploadRows(AcknowledgedMetering.GetUploadRows() + WriteBuf.GetRows());
+            AcknowledgedMetering.SetUploadBytes(AcknowledgedMetering.GetUploadBytes() + WriteBuf.GetBufferBytes());
+            AcknowledgedMetering.SetReadRows(AcknowledgedMetering.GetReadRows() + WriteBuf.GetRows());
+            AcknowledgedMetering.SetReadBytes(AcknowledgedMetering.GetReadBytes() + *readBytes);
+            progress->Record.MutableMeteringStats()->CopyFrom(AcknowledgedMetering);
+        }
+
+        WriteBuf.Clear();
+
+        progress->Record.SetStatus(NKikimrIndexBuilder::EBuildStatus::IN_PROGRESS);
+        UploadStatusToMessage(progress->Record);
+
+        this->Send(ProgressActorId, progress.Release());
+
+        if (ReadBuf.HasReachedLimits(ScanSettings)) {
+            ReadBuf.FlushTo(WriteBuf);
+            Upload();
+        }
+
+        Driver->Touch(EScan::Feed);
+    }
+
     bool ScheduleRetry(const TActorContext& ctx) {
         if (RetryCount >= ScanSettings.GetMaxBatchRetries()) {
             return false;
         }
+
         ctx.Schedule(GetRetryWakeupTimeoutBackoff(RetryCount), new TEvents::TEvWakeup());
         return true;
     }
@@ -558,6 +569,7 @@ public:
         Y_ENSURE(columnBuildSettings.columnSize() == 1);
         const auto& column = columnBuildSettings.column(0);
         ColumnBuild = NTxProxy::TColumnBuildTarget{buildIndexId, column.GetColumnId(), dataShardId};
+
         const auto bytecodeBytes = column.GetGeneratedProgram().size();
         if (!Config.GetMaxInputRowBytes() || !Config.GetMaxResultRowBytes()
             || !Config.GetProgramMemoryLimitBytes()) {
@@ -568,17 +580,49 @@ public:
             SetBuildError("Generated column program exceeds the configured byte limit");
             return;
         }
-        const auto& dependencies = column.default_from_expression().GetDependencyColumnNames();
-        if (static_cast<size_t>(dependencies.size()) > tableInfo.Columns.size()) {
-            SetBuildError("Generated column program lists too many dependencies");
+
+        if (!PrepareRowSchema(column.default_from_expression(), tableInfo, tags)) {
             return;
         }
+
+        UploadColumnsTypes = BuildTypes(tableInfo, columnBuildSettings);
+        Bytecode = column.GetGeneratedProgram();
+    }
+
+    EScan Seek(TLead& lead, ui64 seq) override {
+        if (!Program && (!UploadStatus.IsNone() || !PrepareProgram())) {
+            return EScan::Final;
+        }
+
+        return TBuildScanUpload::Seek(lead, seq);
+    }
+
+    bool ReportPreparationError(NKikimrTxDataShard::TEvBuildIndexProgressResponse& response) {
+        if (UploadStatus.IsNone()) {
+            return false;
+        }
+
+        response.SetStatus(NKikimrIndexBuilder::BUILD_ERROR);
+        UploadStatusToMessage(response);
+        return true;
+    }
+
+private:
+    bool PrepareRowSchema(const NKikimrSchemeOp::TDefaultExpressionColumnDescription& expression,
+        const TUserTable& tableInfo, const TColumnsTags& tags)
+    {
+        const auto& dependencies = expression.GetDependencyColumnNames();
+        if (static_cast<size_t>(dependencies.size()) > tableInfo.Columns.size()) {
+            SetBuildError("Generated column program lists too many dependencies");
+            return false;
+        }
+
         OutputSchema = MakeColumnSchema(tableInfo.Columns.at(ColumnBuild->ColumnId));
         for (const auto& name : dependencies) {
             const auto* id = tags.FindPtr(name);
             if (!id) {
                 SetBuildError(TStringBuilder() << "Unknown generated dependency: " << name);
-                return;
+                return false;
             }
 
             InputSchema.push_back(MakeColumnSchema(tableInfo.Columns.at(*id)));
@@ -590,37 +634,22 @@ public:
                 ScanTags.push_back(*id);
             }
         }
-        UploadColumnsTypes = BuildTypes(tableInfo, columnBuildSettings);
-        Bytecode = column.GetGeneratedProgram();
-    }
 
-    EScan Seek(TLead& lead, ui64 seq) override {
-        if (!Program && (!UploadStatus.IsNone() || !PrepareProgram())) {
-            return EScan::Final;
-        }
-        return TBuildScanUpload::Seek(lead, seq);
-    }
-
-    bool ReportPreparationError(NKikimrTxDataShard::TEvBuildIndexProgressResponse& response) {
-        if (UploadStatus.IsNone()) {
-            return false;
-        }
-        response.SetStatus(NKikimrIndexBuilder::BUILD_ERROR);
-        UploadStatusToMessage(response);
         return true;
     }
 
-private:
     bool PrepareProgram() {
         const TAlignedPagePoolCounters counters(AppData()->Counters, "generated_column_backfill");
         auto result = NGeneratedColumns::PrepareRowProgram(
             Bytecode, InputSchema, OutputSchema, *AppData()->FunctionRegistry, Config.GetProgramMemoryLimitBytes(), &counters);
         Bytecode = {};
+
         if (!result.Program) {
             UploadStatus.StatusCode = Ydb::StatusIds::BAD_REQUEST;
             UploadStatus.Issues.AddIssues(result.Issues);
             return false;
         }
+
         Program = std::move(result.Program);
         InputCells.reserve(InputColumns.size());
 
@@ -639,6 +668,7 @@ private:
             SetBuildError("Generated column input exceeds the maximum supported row key size");
             return EScan::Final;
         }
+
         const auto inputBytes = keyBytes
             + (cells.empty() ? 0 : TSerializedCellVec::SerializedSize(cells));
         if (inputBytes > inputLimit) {
@@ -673,6 +703,7 @@ private:
         for (const auto& column : InputColumns) {
             InputCells.push_back((column.Key ? key : cells)[column.Position]);
         }
+
         return Program->Evaluate(InputCells, limit - keyBytes);
     }
 
@@ -951,7 +982,8 @@ TAutoPtr<NTable::IScan> CreateBuildIndexScan(
             buildIndexId, databaseName, target, seqNo, dataShardId, progressActorId, range, columnsToBuild, tableInfo, scanSettings);
     }
     return new TBuildIndexScan(
-        buildIndexId, databaseName, target, seqNo, dataShardId, progressActorId, range, targetIndexColumns, targetDataColumns, tableInfo, scanSettings);
+        buildIndexId, databaseName, target, seqNo, dataShardId, progressActorId, range,
+        targetIndexColumns, targetDataColumns, tableInfo, scanSettings);
 }
 
 class TDataShard::TTxHandleSafeBuildIndexScan: public NTabletFlatExecutor::TTransactionBase<TDataShard> {
@@ -1082,6 +1114,41 @@ void TDataShard::Handle(TEvDataShard::TEvBuildIndexCreateRequest::TPtr& ev, cons
     Execute(new TTxHandleSafeBuildIndexScan(this, std::move(ev)));
 }
 
+static TString ValidateGeneratedColumnBuild(const TUserTable& table,
+    const NKikimrIndexBuilder::TColumnBuildSettings& settings, ui64 buildId)
+{
+    if (settings.columnSize() != 1) {
+        return "Generated-column builds require exactly one column";
+    }
+
+    const auto& columnSetting = settings.column(0);
+    const ui32 columnId = columnSetting.GetColumnId();
+    const auto* column = table.Columns.FindPtr(columnId);
+    if (settings.GetBuildIndexId() != buildId || !columnId || !column
+        || !column->MatchesActiveBuild(buildId) || !column->IsStoredGenerated
+        || column->Name != columnSetting.GetColumnName())
+    {
+        return "Generated-column build is no longer active for this column";
+    }
+
+    NKikimrSchemeOp::TTableDescription schema;
+    table.GetSchema(schema);
+    const auto* description = FindIfPtr(schema.GetColumns(), [columnId](const auto& column) {
+        return column.GetId() == columnId;
+    });
+    if (!description || !description->HasDefaultFromExpression()) {
+        return "Generated-column build dependencies do not match the table schema";
+    }
+
+    const auto& dependencies = columnSetting.default_from_expression().GetDependencyColumnNames();
+    const auto& schemaDependencies = description->GetDefaultFromExpression().GetDependencyColumnNames();
+    if (!std::equal(dependencies.begin(), dependencies.end(), schemaDependencies.begin(), schemaDependencies.end())) {
+        return "Generated-column build dependencies do not match the table schema";
+    }
+
+    return {};
+}
+
 void TDataShard::HandleSafe(TEvDataShard::TEvBuildIndexCreateRequest::TPtr& ev, const TActorContext& ctx) {
     auto& request = ev->Get()->Record;
     const ui64 buildIndexId = request.GetId();
@@ -1089,6 +1156,7 @@ void TDataShard::HandleSafe(TEvDataShard::TEvBuildIndexCreateRequest::TPtr& ev, 
     const bool generated = AnyOf(columns.column(), [](const auto& column) {
         return column.has_default_from_expression();
     });
+
     // Use the local current view: generated backfill has no durable scheme snapshot.
     // Concurrent writers maintain STORED values during the build; FillIfUnset only
     // protects those values and cannot repair dependency updates leaving the target Empty.
@@ -1119,6 +1187,7 @@ void TDataShard::HandleSafe(TEvDataShard::TEvBuildIndexCreateRequest::TPtr& ev, 
             issue->set_severity(NYql::TSeverityIds::S_ERROR);
             issue->set_message(error);
         };
+
         auto trySendBadRequest = [&] {
             if (response->Record.GetStatus() == NKikimrIndexBuilder::EBuildStatus::BAD_REQUEST) {
                 YDB_LOG_ERROR("Rejecting invalid secondary index build scan request",
@@ -1146,34 +1215,13 @@ void TDataShard::HandleSafe(TEvDataShard::TEvBuildIndexCreateRequest::TPtr& ev, 
         if (trySendBadRequest()) {
             return;
         }
+
         const auto& userTable = *GetUserTables().at(tableId.PathId.LocalPathId);
 
         // 2. Validating request fields
-        if (generated && columns.columnSize() != 1) {
-            badRequest("Generated-column builds require exactly one column");
-        } else if (generated) {
-            const auto& columnSetting = columns.column(0);
-            const ui32 columnId = columnSetting.GetColumnId();
-            const auto* column = userTable.Columns.FindPtr(columnId);
-            if (columns.GetBuildIndexId() != buildIndexId || !columnId || !column
-                || !column->MatchesActiveBuild(buildIndexId) || !column->IsStoredGenerated
-                || column->Name != columnSetting.GetColumnName())
-            {
-                badRequest("Generated-column build is no longer active for this column");
-            } else {
-                NKikimrSchemeOp::TTableDescription schema;
-                userTable.GetSchema(schema);
-                const auto* description = FindIfPtr(schema.GetColumns(), [columnId](const auto& column) {
-                    return column.GetId() == columnId;
-                });
-                const auto& dependencies = columnSetting.default_from_expression().GetDependencyColumnNames();
-                if (!description || !description->HasDefaultFromExpression()
-                    || !std::equal(dependencies.begin(), dependencies.end(),
-                        description->GetDefaultFromExpression().GetDependencyColumnNames().begin(),
-                        description->GetDefaultFromExpression().GetDependencyColumnNames().end()))
-                {
-                    badRequest("Generated-column build dependencies do not match the table schema");
-                }
+        if (generated) {
+            if (const auto error = ValidateGeneratedColumnBuild(userTable, columns, buildIndexId); !error.empty()) {
+                badRequest(error);
             }
         } else if (!request.HasSnapshotStep() || !request.HasSnapshotTxId()) {
             badRequest(TStringBuilder() << "Missing snapshot");
@@ -1220,6 +1268,7 @@ void TDataShard::HandleSafe(TEvDataShard::TEvBuildIndexCreateRequest::TPtr& ev, 
             if (const auto* active = GetScanManager().Get(buildIndexId); active && active->SeqNo == seqNo) {
                 return;
             }
+
             auto scan = MakeHolder<TGeneratedColumnScan>(buildIndexId, request.GetDatabaseName(),
                 request.GetTargetName(), seqNo, request.GetTabletId(), SelfId(),
                 requestedRange, columns, userTable, tags, request.GetScanSettings());
@@ -1227,6 +1276,7 @@ void TDataShard::HandleSafe(TEvDataShard::TEvBuildIndexCreateRequest::TPtr& ev, 
                 ctx.Send(ev->Sender, std::move(response));
                 return;
             }
+
             StartScan(this, TAutoPtr<NTable::IScan>(scan.Release()), buildIndexId, seqNo, rowVersion, userTable.LocalTid);
             return;
         }

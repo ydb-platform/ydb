@@ -501,6 +501,7 @@ public:
         record.SetTargetName("/Root/Table");
         record.SetSeqNoGeneration(1);
         record.SetSeqNoRound(round);
+
         auto* settings = record.MutableColumnBuildSettings();
         settings->SetBuildIndexId(BuildId);
         auto* column = settings->add_column();
@@ -605,23 +606,29 @@ Y_UNIT_TEST_SUITE(DataShardFillIfUnset) {
         auto request = test.MakeScan();
         auto* settings = request->Record.MutableColumnBuildSettings();
         settings->mutable_column(0)->mutable_default_from_literal()->mutable_value()->set_uint32_value(777);
+
         auto* literal = settings->add_column();
         literal->SetColumnId(4);
         literal->SetColumnName("b");
         literal->mutable_default_from_literal()->mutable_type()->set_type_id(Ydb::Type::UINT32);
         literal->mutable_default_from_literal()->mutable_value()->set_uint32_value(999);
+
         if (!ExpressionFirst) {
             settings->mutable_column()->SwapElements(0, 1);
         }
+
         // A valid snapshot lets a misclassified request reach the ordinary scan.
         const auto snapshot = test.TakeSnapshot();
         request->Record.SetSnapshotStep(snapshot.Step);
         request->Record.SetSnapshotTxId(snapshot.TxId);
+
         ui32 uploads = 0;
         auto observeUploads = test.Runtime.AddObserver<TUpload>([&](const auto&) {
             ++uploads;
         });
+
         const auto response = test.SendAndWait(std::move(request));
+
         UNIT_ASSERT_VALUES_EQUAL_C(response.GetStatus(), NKikimrIndexBuilder::BAD_REQUEST, response.DebugString());
         UNIT_ASSERT_STRING_CONTAINS(response.DebugString(), "Generated-column builds require exactly one column");
         UNIT_ASSERT_VALUES_EQUAL(uploads, 0u);
@@ -635,8 +642,10 @@ Y_UNIT_TEST_SUITE(DataShardFillIfUnset) {
         auto observeUploads = test.Runtime.AddObserver<TUpload>([&](const auto& event) {
             uploads += event->Get()->Record.HasFillIfUnset();
         });
+
         const auto response = test.SendAndWait(test.MakeScan(1,
             Reordered ? TVector<TString>{"a", "key"} : TVector<TString>{"key", "b"}));
+
         UNIT_ASSERT_VALUES_EQUAL_C(response.GetStatus(), NKikimrIndexBuilder::BAD_REQUEST, response.DebugString());
         UNIT_ASSERT_STRING_CONTAINS(response.DebugString(), "dependencies");
         UNIT_ASSERT_VALUES_EQUAL(uploads, 0u);
@@ -653,6 +662,7 @@ Y_UNIT_TEST_SUITE(DataShardFillIfUnset) {
         auto& runtime = test.Runtime;
         const auto client = runtime.AllocateEdgeActor();
         auto& shard = test.FirstShard();
+
         TBlockEvents<TUpload> uploads(runtime, [](const auto& event) {
             return event->Get()->Record.HasFillIfUnset();
         });
@@ -663,6 +673,7 @@ Y_UNIT_TEST_SUITE(DataShardFillIfUnset) {
         auto rejectReplacement = [&](ui64 round) {
             auto request = test.MakeScan(round);
             auto* column = request->Record.MutableColumnBuildSettings()->mutable_column(0);
+
             auto& config = *runtime.GetAppData().DataShardConfig.MutableGeneratedColumnBuild();
             const auto maxProgramBytes = config.GetMaxProgramBytes();
             if (PreparationError) {
@@ -671,14 +682,17 @@ Y_UNIT_TEST_SUITE(DataShardFillIfUnset) {
                 column->SetColumnId(3);
                 column->SetColumnName("a");
             }
+
             const auto response = test.SendAndWait(std::move(request));
             config.SetMaxProgramBytes(maxProgramBytes);
+
             UNIT_ASSERT_VALUES_EQUAL_C(response.GetStatus(),
                 PreparationError ? NKikimrIndexBuilder::BUILD_ERROR : NKikimrIndexBuilder::BAD_REQUEST,
                 response.DebugString());
         };
 
         rejectReplacement(2);
+
         const auto* active = shard.GetScanManager().Get(TGeneratedColumnScanTest::BuildId);
         UNIT_ASSERT(active);
         UNIT_ASSERT_VALUES_EQUAL(active->SeqNo.Round, 1u);
@@ -694,9 +708,11 @@ Y_UNIT_TEST_SUITE(DataShardFillIfUnset) {
             const auto& info = shard.GetBuildIndexScanManager().GetScans().at(TGeneratedColumnScanTest::BuildId);
             return info.ResponseType == static_cast<ui32>(NDataShard::EBuildIndexEventType::SecondaryIndexResponseFinal);
         }, TDuration::Seconds(10));
+
         const auto terminal = shard.GetBuildIndexScanManager().GetScans()
             .at(TGeneratedColumnScanTest::BuildId).FinalProgressRecordSerialized;
         const auto replay = test.SendAndWait(test.MakeScan());
+
         UNIT_ASSERT_VALUES_EQUAL(replay.GetStatus(), NKikimrIndexBuilder::DONE);
         UNIT_ASSERT_VALUES_EQUAL(replay.GetRequestSeqNoRound(), 1u);
         UNIT_ASSERT_VALUES_EQUAL(replay.GetLastKeyAck(), TSerializedCellVec::Serialize({TCell::Make<ui32>(100)}));

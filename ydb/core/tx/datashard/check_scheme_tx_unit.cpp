@@ -150,6 +150,7 @@ TCheckSchemeTxUnit::EBuildRetry TCheckSchemeTxUnit::CheckPreparedBuildRetry(
     Y_ENSURE(!row.EndOfSet(), "Cannot find details for tx " << txId);
     NKikimrTxDataShard::TFlatSchemeTransaction prepared;
     Y_ENSURE(prepared.ParseFromString(row.GetValue<TTxDetails::Body>()), "Invalid build details for tx " << txId);
+
     using google::protobuf::util::MessageDifferencer;
     if (retry.HasInitiateBuildIndex()) {
         Y_ENSURE(prepared.HasInitiateBuildIndex());
@@ -167,6 +168,7 @@ TCheckSchemeTxUnit::EBuildRetry TCheckSchemeTxUnit::CheckPreparedBuildRetry(
             return MessageDifferencer::Equals(original, updated) ? EBuildRetry::Proceed : EBuildRetry::Reject;
         }
     }
+
     return EBuildRetry::Proceed;
 }
 
@@ -701,7 +703,8 @@ bool TCheckSchemeTxUnit::CheckAlter(TActiveTransaction *activeTx)
 
     if (alter.HasPartitionConfig() && alter.GetPartitionConfig().HasFreezeState()) {
         if (alter.ColumnsSize() || alter.DropColumnsSize()) {
-            YDB_LOG_DEBUG_CTX(TActivationContext::AsActorContext(), "TCheckSchemeTxUnit::CheckAlter: ignoring alter, combine freeze with other actions is forbidden",
+            YDB_LOG_DEBUG_CTX(TActivationContext::AsActorContext(),
+                "TCheckSchemeTxUnit::CheckAlter: ignoring alter, combine freeze with other actions is forbidden",
                 {"tabletId", DataShard.TabletID()},
                 {"activeTxId", activeTx->GetTxId()},
                 {"currentSchemaTxId", Pipeline.CurrentSchemaTxId()});
@@ -917,19 +920,27 @@ bool TCheckSchemeTxUnit::CheckGeneratedBuildIdentity(TActiveTransaction *activeT
     const auto buildId = starting ? initiate.GetBuildIndexId() : finalize.GetBuildIndexId();
     const auto version = starting ? initiate.GetTableSchemaVersion() : finalize.GetTableSchemaVersion();
     const auto* column = table ? table->Columns.FindPtr(columnId) : nullptr;
+
     const bool validShape = starting
         ? !initiate.HasIndexDescription() && !initiate.HasSnapshotName()
         : !finalize.HasSnapshotStep() && !finalize.HasSnapshotTxId()
             && !finalize.HasExtraSnapshotStep() && !finalize.HasExtraSnapshotTxId()
             && !finalize.GetOutcome().HasApply() && !finalize.GetOutcome().HasCancel();
-    // Cancellation can finalize after the hidden column is dropped.
-    const bool validColumn = starting
-        ? column && column->IsStoredGenerated && column->IsBuildInProgress
-            && (!column->BuildIndexId || column->BuildIndexId == buildId)
-        : (column ? column->MatchesActiveBuild(buildId)
-            : !finalize.GetOutcome().HasApplyColumn() && table && !AnyOf(table->Columns, [&](const auto& entry) {
+
+    bool validColumn;
+    if (starting) {
+        validColumn = column && column->IsStoredGenerated && column->IsBuildInProgress
+            && (!column->BuildIndexId || column->BuildIndexId == buildId);
+    } else if (column) {
+        validColumn = column->MatchesActiveBuild(buildId);
+    } else {
+        // Cancellation can finalize after the hidden column is dropped.
+        validColumn = !finalize.GetOutcome().HasApplyColumn() && table
+            && !AnyOf(table->Columns, [&](const auto& entry) {
                 return entry.second.MatchesActiveBuild(buildId);
-            }));
+            });
+    }
+
     if (validShape && table && columnId && buildId && validColumn
             && version && version == table->GetTableSchemaVersion() + 1) {
         return true;
@@ -955,7 +966,8 @@ bool TCheckSchemeTxUnit::CheckFinalizeBuildIndex(TActiveTransaction *activeTx) {
     const auto snapshotKey = TSnapshotKey(pathId, finalize.GetSnapshotStep(), finalize.GetSnapshotTxId());
 
     if (!finalize.GetBuildColumnId() && DataShard.GetSnapshotManager().FindAvailable(snapshotKey) == nullptr) {
-        YDB_LOG_DEBUG_CTX(TActivationContext::AsActorContext(), "TCheckSchemeTxUnit::CheckFinalizeBuildIndex: description has nonexistent snapshot key",
+        YDB_LOG_DEBUG_CTX(TActivationContext::AsActorContext(),
+            "TCheckSchemeTxUnit::CheckFinalizeBuildIndex: description has nonexistent snapshot key",
             {"tabletId", DataShard.TabletID()},
             {"activeTxId", activeTx->GetTxId()},
             {"pathId", pathId},

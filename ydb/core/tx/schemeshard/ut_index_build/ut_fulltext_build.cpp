@@ -2132,6 +2132,15 @@ Y_UNIT_TEST_SUITE(FulltextIndexBuildTest) {
             UNIT_ASSERT_VALUES_EQUAL(tablePartitions.size(), 4);
         }
 
+        // The auto-provisioned unique index over __ydb_row_id uses uniform partitioning: 4 partitions (same as max_shards_in_flight)
+        {
+            auto tableDesc = DescribePath(runtime,
+                TStringBuilder() << "/MyRoot/texts/" << NTableIndex::NFulltext::RowIdUniqueIndexName << "/indexImplTable",
+                /*returnPartitioning*/ true, /*returnBoundaries*/ true);
+            const auto& tablePartitions = tableDesc.GetPathDescription().GetTablePartitions();
+            UNIT_ASSERT_VALUES_EQUAL(tablePartitions.size(), 4);
+        }
+
         // Check indexImplTable partitioning - minParts = 2 (same as the main table) but actually 1 partition
         ui64 implTabletId = 0;
         {

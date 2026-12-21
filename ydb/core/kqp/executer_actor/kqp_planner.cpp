@@ -2,10 +2,13 @@
 #include "kqp_planner.h"
 #include "kqp_planner_strategy.h"
 
+#include <ydb/core/kqp/common/control.h>
 #include <ydb/core/kqp/common/kqp_yql.h>
 #include <ydb/core/base/appdata.h>
 
 #include <util/generic/set.h>
+
+#include <atomic>
 
 #include <ydb/core/kqp/compute_actor/kqp_pure_compute_actor.h>
 #include <ydb/core/fq/libs/checkpointing/events/events.h>
@@ -14,25 +17,14 @@ using namespace NActors;
 
 namespace NKikimr::NKqp {
 
-<<<<<<< HEAD
 #define LOG_T(stream) LOG_DEBUG_S(*TlsActivationContext, NKikimrServices::KQP_EXECUTER, "TxId: " << TxId << ". " << "Ctx: " << *UserRequestContext << ". " << stream)
 #define LOG_D(stream) LOG_DEBUG_S(*TlsActivationContext, NKikimrServices::KQP_EXECUTER, "TxId: " << TxId << ". " << "Ctx: " << *UserRequestContext << ". " << stream)
 #define LOG_I(stream) LOG_INFO_S(*TlsActivationContext, NKikimrServices::KQP_EXECUTER, "TxId: " << TxId << ". " << "Ctx: " << *UserRequestContext << ". " << stream)
 #define LOG_C(stream) LOG_CRIT_S(*TlsActivationContext, NKikimrServices::KQP_EXECUTER, "TxId: " << TxId << ". " << "Ctx: " << *UserRequestContext << ". " << stream)
 #define LOG_E(stream) LOG_ERROR_S(*TlsActivationContext, NKikimrServices::KQP_EXECUTER, "TxId: " << TxId << ". " << "Ctx: " << *UserRequestContext << ". " << stream)
 #define LOG_W(stream) LOG_WARN_S(*TlsActivationContext, NKikimrServices::KQP_EXECUTER, "TxId: " << TxId << ". " << "Ctx: " << *UserRequestContext << ". " << stream)
-=======
-static std::atomic<ui64> MaxTaskSize = 48_MB;
+
 static std::atomic<ui64> MaxStartKqpTasksRequestSize = 128_MB;
-
-void SetMaxTaskSize(ui64 size) {
-    MaxTaskSize.store(size, std::memory_order_relaxed);
-}
-
-ui64 GetMaxTaskSize() {
-    return MaxTaskSize.load(std::memory_order_relaxed);
-}
->>>>>>> 9b3111a8a26 (Limit TEvStartKqpTasksRequest size (#64028))
 
 void SetMaxStartKqpTasksRequestSize(ui64 size) {
     MaxStartKqpTasksRequestSize.store(size, std::memory_order_relaxed);
@@ -46,31 +38,16 @@ using namespace NYql;
 
 namespace {
 
-<<<<<<< HEAD
 const ui64 MaxTaskSize = 48_MB;
 
-template <class TCollection>
-std::unique_ptr<TEvKqp::TEvAbortExecution> CheckTaskSize(ui64 TxId, const TIntrusivePtr<TUserRequestContext>& UserRequestContext, const TCollection& tasks) {
-    for (const auto& task : tasks) {
-        if (ui32 size = task.ByteSize(); size > MaxTaskSize) {
-            LOG_E("Abort execution. Task #" << task.GetId() << " size is too big: " << size << " > " << MaxTaskSize);
-            return std::make_unique<TEvKqp::TEvAbortExecution>(NYql::NDqProto::StatusIds::ABORTED,
-                TStringBuilder() << "Datashard program size limit exceeded (" << size << " > " << MaxTaskSize << ")");
-=======
 std::unique_ptr<TEvKqp::TEvAbortExecution> CheckRequestSize(ui64 TxId, const TIntrusivePtr<TUserRequestContext>& UserRequestContext,
         ui64 nodeId, const TEvKqpNode::TEvStartKqpTasksRequest& request) {
     for (const auto& task : request.Record.GetTasks()) {
         const auto size = task.ByteSizeLong();
-        if (size > GetMaxTaskSize()) {
-            YDB_LOG_ERROR("Abort execution: task size exceeds limit",
-                {"txId", TxId},
-                {"ctx", *UserRequestContext},
-                {"taskId", task.GetId()},
-                {"taskSize", size},
-                {"maxTaskSize", GetMaxTaskSize()});
-            return std::make_unique<TEvKqp::TEvAbortExecution>(NYql::NDqProto::StatusIds::LIMIT_EXCEEDED,
-                TStringBuilder() << "Datashard program size limit exceeded (" << size << " > " << GetMaxTaskSize() << ")");
->>>>>>> 9b3111a8a26 (Limit TEvStartKqpTasksRequest size (#64028))
+        if (size > MaxTaskSize) {
+            LOG_E("Abort execution. Task #" << task.GetId() << " size is too big: " << size << " > " << MaxTaskSize);
+            return std::make_unique<TEvKqp::TEvAbortExecution>(NYql::NDqProto::StatusIds::ABORTED,
+                TStringBuilder() << "Datashard program size limit exceeded (" << size << " > " << MaxTaskSize << ")");
         }
     }
 
@@ -78,13 +55,8 @@ std::unique_ptr<TEvKqp::TEvAbortExecution> CheckRequestSize(ui64 TxId, const TIn
     const auto limit = GetMaxStartKqpTasksRequestSize();
     const auto size = request.Record.ByteSizeLong();
     if (size > limit) {
-        YDB_LOG_ERROR("Abort execution: TEvStartKqpTasksRequest size exceeds limit",
-            {"txId", TxId},
-            {"traceId", UserRequestContext->TraceId},
-            {"nodeId", nodeId},
-            {"tasksCount", request.Record.TasksSize()},
-            {"requestSize", size},
-            {"maxRequestSize", limit});
+        LOG_E("Abort execution. TEvStartKqpTasksRequest size is too big: " << size << " > " << limit
+            << ", nodeId: " << nodeId << ", tasksCount: " << request.Record.TasksSize());
         return std::make_unique<TEvKqp::TEvAbortExecution>(NYql::NDqProto::StatusIds::LIMIT_EXCEEDED,
             TStringBuilder() << "TEvStartKqpTasksRequest size limit exceeded (" << size << " > " << limit << ")");
     }
@@ -214,7 +186,9 @@ std::pair<bool, std::unique_ptr<TEvKqp::TEvAbortExecution>> TKqpPlanner::SendSta
         ev = SerializeRequest(requestData);
         if (auto error = CheckRequestSize(TxId, UserRequestContext, target.NodeId(), *ev)) {
             // Once these tasks leave the pending set, the executer must abort before processing another FINISHED.
-            RequestNotStarted(requestId);
+            for (ui64 taskId : requestData.TaskIds) {
+                PendingComputeTasks.erase(taskId);
+            }
             return {false, std::move(error)};
         }
     }
@@ -247,16 +221,8 @@ std::pair<bool, std::unique_ptr<TEvKqp::TEvAbortExecution>> TKqpPlanner::SendSta
             requestData.RetryNumber++;
             return {true, nullptr};
         }
-<<<<<<< HEAD
         LOG_E("Retry failed because all nodes are busy, requestId: " << requestId);
-        return false;
-=======
-        YDB_LOG_ERROR("Retry failed because all nodes are busy",
-            {"txId", TxId},
-            {"ctx", *UserRequestContext},
-            {"requestId", requestId});
         return {false, nullptr};
->>>>>>> 9b3111a8a26 (Limit TEvStartKqpTasksRequest size (#64028))
     }
 
     if (requestData.RetryNumber >= 1) {

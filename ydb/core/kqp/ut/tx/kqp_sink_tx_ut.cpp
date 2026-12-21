@@ -2210,7 +2210,7 @@ Y_UNIT_TEST_SUITE(KqpSinkTx) {
     }
 
     enum class EImmediateDelivery {
-        NotDelivered, LostReply, Split, Merge, MergeAfterNotDelivered, Overload, ReadyBeforeOverload,
+        NotDelivered, LostReply, Split, SplitAfterUnknownDelivery, Merge, MergeAfterNotDelivered, Overload, ReadyBeforeOverload,
         DisconnectBeforeReady, LatePrepareOverload, OverloadWithoutSubscription, SplitWithoutVolatile, RetryRejected,
     };
 
@@ -2260,10 +2260,12 @@ Y_UNIT_TEST_SUITE(KqpSinkTx) {
         using TWrite = NEvents::TDataEvents::TEvWrite;
         using TResult = NEvents::TDataEvents::TEvWriteResult;
         using TStatus = NKikimrDataEvents::TEvWriteResult;
-        const bool split = delivery == EImmediateDelivery::Split || noVolatile;
+        const bool splitAfterUnknownDelivery = delivery == EImmediateDelivery::SplitAfterUnknownDelivery;
+        const bool splitWithHistory = delivery == EImmediateDelivery::Split || noVolatile;
+        const bool split = splitWithHistory || splitAfterUnknownDelivery;
         const bool changeParticipants = split || merge;
         const bool rejectRetry = delivery == EImmediateDelivery::RetryRejected;
-        const bool loseReply = split || delivery == EImmediateDelivery::Merge
+        const bool loseReply = splitWithHistory || delivery == EImmediateDelivery::Merge
             || rejectRetry || delivery == EImmediateDelivery::LostReply;
         const bool readyFirst = delivery == EImmediateDelivery::ReadyBeforeOverload;
         const bool resendOnReady = readyFirst || delivery == EImmediateDelivery::Overload;
@@ -2327,7 +2329,14 @@ Y_UNIT_TEST_SUITE(KqpSinkTx) {
             }
             UNIT_ASSERT_VALUES_EQUAL(ev->Sender, buffer);
             UNIT_ASSERT_VALUES_EQUAL(write.GetCommitId(), commitId);
-            UNIT_ASSERT_VALUES_EQUAL(write.GetMayHaveCommittedBefore(), loseReply);
+            // Unknown delivery looks like a lost reply to KQP even when T1 never ran.
+            UNIT_ASSERT_VALUES_EQUAL(write.GetMayHaveCommittedBefore(), loseReply || splitAfterUnknownDelivery);
+            if (splitAfterUnknownDelivery) {
+                UNIT_ASSERT_UNEQUAL(fwd.TabletId, source);
+                for (const auto& lock : write.GetLocks().GetLocks()) {
+                    UNIT_ASSERT_VALUES_EQUAL(lock.GetDataShard(), source);
+                }
+            }
             UNIT_ASSERT_VALUES_EQUAL(write.GetTxMode(), changeParticipants
                 ? NKikimrDataEvents::TEvWrite::MODE_VOLATILE_PREPARE : NKikimrDataEvents::TEvWrite::MODE_IMMEDIATE);
             UNIT_ASSERT_UNEQUAL(fwd.Options.SubscribeCookie, subscription);
@@ -2360,7 +2369,7 @@ Y_UNIT_TEST_SUITE(KqpSinkTx) {
 
         TActorId right;
         bool leftFinished = false;
-        size_t completed = 0;
+        THashSet<ui64> completedOrigins;
         TBlockEvents<TResult> results(runtime, [&](const auto& ev) {
             if (!buffer || ev->GetRecipientRewrite() != buffer) {
                 return false;
@@ -2376,12 +2385,12 @@ Y_UNIT_TEST_SUITE(KqpSinkTx) {
                     || record.GetStatus() == TStatus::STATUS_PREPARED) {
                 return false;
             }
-            if (mergeAfterNotDelivered) {
-                // T1 never reached the source. The merged shard must commit T2 itself.
-                UNIT_ASSERT_VALUES_EQUAL(record.GetOrigin(), shards.front());
+            if (mergeAfterNotDelivered || splitAfterUnknownDelivery) {
+                // T1 never reached the source. Each new shard must commit T2 without replay.
+                UNIT_ASSERT(IsIn(shards, record.GetOrigin()));
                 UNIT_ASSERT_VALUES_EQUAL(record.GetTxId(), retryTxId);
                 UNIT_ASSERT_VALUES_EQUAL(record.GetStatus(), TStatus::STATUS_COMPLETED);
-                ++completed;
+                UNIT_ASSERT(completedOrigins.insert(record.GetOrigin()).second);
                 return latePrepareOverload;
             } else if (record.GetStatus() == TStatus::STATUS_COMPLETED) {
                 if (loseReply) {
@@ -2389,10 +2398,10 @@ Y_UNIT_TEST_SUITE(KqpSinkTx) {
                 }
                 UNIT_ASSERT_VALUES_EQUAL(record.GetOrigin(), source);
                 // Only the left child delivers the historical success. Keep both T2 finals.
-                if (split && ev->Sender == right) {
+                if (splitWithHistory && ev->Sender == right) {
                     return true;
                 }
-                ++completed;
+                UNIT_ASSERT(completedOrigins.insert(record.GetOrigin()).second);
                 // Deliver the stale rejection while the resend is still pending.
                 return readyFirst;
             } else {
@@ -2429,7 +2438,7 @@ Y_UNIT_TEST_SUITE(KqpSinkTx) {
         }
         TBlockEvents<TResult> lastFinal(runtime, [&](const auto& ev) {
             const auto& record = ev->Get()->Record;
-            return split && ev->GetRecipientRewrite() == buffer && record.GetOrigin() == shards.back()
+            return splitWithHistory && ev->GetRecipientRewrite() == buffer && record.GetOrigin() == shards.back()
                 && record.GetTxId() == retryTxId && record.GetStatus() == TStatus::STATUS_ABORTED_NOT_FATAL;
         });
         disconnects.Stop();
@@ -2471,7 +2480,7 @@ Y_UNIT_TEST_SUITE(KqpSinkTx) {
         if (delivery == EImmediateDelivery::Split) {
             // T1 is confirmed, but KQP must still finish collecting the current attempt.
             runtime.WaitFor("left reply and delayed right final", [&] {
-                return completed && leftFinished && !lastFinal.empty();
+                return !completedOrigins.empty() && leftFinished && !lastFinal.empty();
             }, TDuration::Seconds(30));
             runtime.SimulateSleep(TDuration::MilliSeconds(1));
             UNIT_ASSERT(!commit.IsReady() && cleanup.empty());
@@ -2487,11 +2496,11 @@ Y_UNIT_TEST_SUITE(KqpSinkTx) {
             return;
         }
         UNIT_ASSERT_VALUES_EQUAL_C(outcome.GetStatus(), EStatus::SUCCESS, outcome.GetIssues().ToString());
-        UNIT_ASSERT_VALUES_EQUAL(completed, 1);
+        UNIT_ASSERT_VALUES_EQUAL(completedOrigins.size(), splitAfterUnknownDelivery ? 2u : 1u);
         if (changeParticipants && loseReply) {
             UNIT_ASSERT(leftFinished);
         }
-        UNIT_ASSERT_VALUES_EQUAL(results.size(), split ? 2u : loseReply ? 1u : 0u);
+        UNIT_ASSERT_VALUES_EQUAL(results.size(), splitWithHistory ? 2u : loseReply ? 1u : 0u);
         for (ui64 shard : shards) {
             UNIT_ASSERT(retries.contains(shard));
             UNIT_ASSERT(cleanup.contains(shard));
@@ -2523,6 +2532,7 @@ Y_UNIT_TEST_SUITE(KqpSinkTx) {
     Y_UNIT_TEST(CommitRetryImmediateNotDelivered) { CheckImmediateCommitRetry(EImmediateDelivery::NotDelivered); }
     Y_UNIT_TEST(CommitRetryImmediateLostReply) { CheckImmediateCommitRetry(EImmediateDelivery::LostReply); }
     Y_UNIT_TEST(CommitRetryImmediateSplit) { CheckImmediateCommitRetry(EImmediateDelivery::Split); }
+    Y_UNIT_TEST(CommitRetryImmediateSplitAfterUnknownDelivery) { CheckImmediateCommitRetry(EImmediateDelivery::SplitAfterUnknownDelivery); }
     Y_UNIT_TEST(CommitRetryImmediateMerge) { CheckImmediateCommitRetry(EImmediateDelivery::Merge); }
     Y_UNIT_TEST(CommitRetryImmediateMergeAfterNotDelivered) { CheckImmediateCommitRetry(EImmediateDelivery::MergeAfterNotDelivered); }
     Y_UNIT_TEST(CommitRetryImmediateOverload) { CheckImmediateCommitRetry(EImmediateDelivery::Overload); }

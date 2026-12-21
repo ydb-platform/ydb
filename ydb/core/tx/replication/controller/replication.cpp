@@ -291,6 +291,9 @@ class TReplication::TImpl: public TLagProvider {
                     // A topic's stream is its consumer: an adopted legacy one may predate the stream-named consumer.
                     known.StreamName = target->GetKind() == ETargetKind::Topic
                         ? target->GetStreamConsumerName() : target->GetStreamName();
+                    if (known.StreamName == ReplicationConsumerName) {
+                        known.StreamName.clear(); // every legacy replication shares it: it identifies no source
+                    }
                 }
             }
         }

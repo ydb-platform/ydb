@@ -1999,8 +1999,8 @@ Y_UNIT_TEST_SUITE(SchemaSyncRounds) {
         UNIT_ASSERT_C(!desc.GetSchemaSync().HasRoundIssue(), desc.ShortDebugString());
     }
 
-    // An adopted legacy topic may read through a consumer older than its stream name: that consumer proves the source.
-    Y_UNIT_TEST(UpgradedCatalogFindsAdoptedTopicConsumer) {
+    // An adopted legacy topic may read through the consumer every legacy replication shares: it proves no source.
+    Y_UNIT_TEST(UpgradedCatalogDefersOnSharedTopicConsumer) {
         TSchemaSyncEnv env(false, LegacyTopicFlags(), {"CREATE TOPIC `/Root/src/topic`;"}, "/Root/src", {}, "[::1]");
         env.WriteTopic(env.Source, SrcTopic, {"a"});
         env.WaitFor([&] { return DstEndOffset(env) == 1u; }, "legacy mirror");
@@ -2045,16 +2045,23 @@ Y_UNIT_TEST_SUITE(SchemaSyncRounds) {
         UNIT_ASSERT_VALUES_EQUAL(StoredDatabaseIdentity(env), "");
         UNIT_ASSERT_VALUES_EQUAL(StoredRootIdentities(env), "");
 
-        // The first identity needs the replicated topic's consumer.
+        // Another database may hold a topic with the same TxId and consumer: the original source is not told apart.
         UNIT_ASSERT_VALUES_EQUAL(env.AlterReplication(resume), NKikimrScheme::StatusAccepted);
+        const TString issue = "Source identity not adopted: no replicated object was verified at the source"
+            " (/Root/src/topic reads through the shared consumer replicationConsumer)";
         env.WaitFor([&] {
+            UNIT_ASSERT_VALUES_EQUAL(StoredDatabaseIdentity(env), "");
+            return env.Describe().GetSchemaSync().GetRoundIssue().Contains(issue);
+        }, issue);
+        for (int i = 0; i < 5; ++i) {
+            Sleep(TDuration::Seconds(1));
             desc = env.Describe();
-            return StoredDatabaseIdentity(env) || desc.GetSchemaSync().GetRoundIssue().Contains("not adopted");
-        }, "identity adopted or refused");
-        UNIT_ASSERT_C(!desc.GetSchemaSync().GetRoundIssue().Contains("not adopted"), desc.ShortDebugString());
-        desc = env.Describe();
-        UNIT_ASSERT_C(TargetIds(desc) == legacy, desc.ShortDebugString());
-        UNIT_ASSERT_VALUES_EQUAL_C(desc.GetSchemaSync().ObjectsSize(), 0, desc.ShortDebugString()); // still adopted
+            UNIT_ASSERT_STRING_CONTAINS_C(desc.GetSchemaSync().GetRoundIssue(), issue, desc.ShortDebugString());
+            UNIT_ASSERT_C(TargetIds(desc) == legacy, desc.ShortDebugString());
+            UNIT_ASSERT_VALUES_EQUAL_C(desc.GetSchemaSync().ObjectsSize(), 0, desc.ShortDebugString()); // still adopted
+            UNIT_ASSERT_VALUES_EQUAL(StoredDatabaseIdentity(env), "");
+            UNIT_ASSERT_VALUES_EQUAL(StoredRootIdentities(env), "");
+        }
     }
 }
 

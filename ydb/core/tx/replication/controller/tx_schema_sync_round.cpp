@@ -1,5 +1,6 @@
 #include "controller_impl.h"
 #include "schema_sync.h"
+#include "target_with_stream.h"
 #include "util.h"
 
 #include <ydb/core/base/path.h>
@@ -405,6 +406,7 @@ private:
         // Creation TxIds can repeat across clusters: every replicated object must match in kind and TxId.
         bool linked = false;
         bool verified = false;
+        TString shared;
         for (const auto& [_, object] : state.Objects) {
             linked |= object.State == ESchemaObjectState::Active && object.TargetId;
             // No identity: a legacy target adopted from an earlier incarnation, which the next walk replaces.
@@ -427,9 +429,19 @@ private:
             // A stream not created yet leaves the TxId as the only check.
             const auto* target = replication.FindTarget(object.TargetId);
             verified |= seen->StreamVerified || (target && target->GetStreamState() == TReplication::EStreamState::Creating);
+            if (target && target->GetKind() == TReplication::ETargetKind::Topic
+                && target->GetStreamConsumerName() == ReplicationConsumerName)
+            {
+                shared = object.SrcPath;
+            }
         }
         if (linked && !verified) {
-            return "Source identity not adopted: no replicated object was verified at the source";
+            TStringBuilder issue;
+            issue << "Source identity not adopted: no replicated object was verified at the source";
+            if (shared) {
+                issue << " (" << shared << " reads through the shared consumer " << ReplicationConsumerName << ')';
+            }
+            return issue;
         }
         return {};
     }

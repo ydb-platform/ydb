@@ -254,11 +254,12 @@ class TReplication::TImpl: public TLagProvider {
         bool verifyOnly = false;
         const bool done = DesiredState == EState::Done;
         if (done || (SchemaSync.InitialRoundDone && (State == EState::Paused || DesiredState == EState::Paused))) {
-            // PAUSED and DONE run no walks, but a stream create still needs its source checked.
-            const bool createWaits = AnyOf(Targets, [](const auto& target) {
-                return target.second->GetStreamState() == EStreamState::Creating;
+            // PAUSED and DONE run no walks, but a stream create or drop still needs its source checked.
+            const bool streamWaits = AnyOf(Targets, [](const auto& target) {
+                const auto state = target.second->GetStreamState();
+                return state == EStreamState::Creating || state == EStreamState::Removing;
             });
-            if (SourceVerifiedRevision == CredentialsRevision || !createWaits
+            if (SourceVerifiedRevision == CredentialsRevision || !streamWaits
                 || (done && SourceCheckFailedRevision == CredentialsRevision))
             {
                 return;
@@ -445,7 +446,7 @@ public:
                 }
             }
             if (IsSchemaSync(Config)) {
-                ProgressSchemaSync(ctx); // a check-only round for a pending stream create
+                ProgressSchemaSync(ctx); // a check-only round for a pending stream create or drop
             }
             return ProgressTargets(ctx);
         }

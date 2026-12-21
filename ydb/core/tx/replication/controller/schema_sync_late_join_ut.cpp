@@ -669,12 +669,41 @@ Y_UNIT_TEST_SUITE(SchemaSyncLateJoin) {
         DoneWaitsForIndexStreamCreate(true);
     }
 
+    TString CreatingStreamName(TSchemaSyncEnv& env) {
+        const auto rid = env.GetReplicationId();
+        const auto rows = env.LocalQuery(Sprintf(R"((
+            (let range '('('ReplicationId (Uint64 '%lu) (Uint64 '%lu)) '('TargetId (Null) (Void))))
+            (return (AsList (SetResult 'R (SelectRange 'SrcStreams range '('Name 'State) '()))))
+        ))", rid, rid)).GetValue().GetStruct(0).GetOptional().GetStruct(0);
+        for (size_t i = 0; i < rows.ListSize(); ++i) {
+            const auto& row = rows.GetList(i);
+            if (row.GetStruct(1).GetOptional().GetUint32() == static_cast<ui8>(TReplication::EStreamState::Creating)) {
+                return row.GetStruct(0).GetOptional().GetText();
+            }
+        }
+        UNIT_FAIL("no creating stream");
+        return {};
+    }
+
     // After a restart DONE checks the source: another database fails the check and the pending create is cancelled.
     Y_UNIT_TEST(DoneAfterRebootOnAnotherSourceCancelsIndexStreamCreate) {
         TSchemaSyncEnv env;
         ParkIndexTargetWithStreamCreate(env);
-        // The endpoint now reaches another database with the same paths.
+        // The endpoint now reaches another database with the same paths and a same-named changefeed.
         env.Exec(env.Destination, CreateLateIndexed);
+        const auto name = CreatingStreamName(env);
+        UNIT_ASSERT(!name.empty());
+        {
+            NYdb::NTable::TTableClient client(env.Destination.GetDriver());
+            const auto result = env.Destination.RunCall([&] {
+                return client.RetryOperationSync([&](NYdb::NTable::TSession session) -> NYdb::TStatus {
+                    return session.AlterTable("/Root/src/late/by_value", NYdb::NTable::TAlterTableSettings()
+                        .AppendAddChangefeeds(NYdb::NTable::TChangefeedDescription(name,
+                            NYdb::NTable::EChangefeedMode::Updates, NYdb::NTable::EChangefeedFormat::Json))).GetValueSync();
+                });
+            });
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        }
         SetSourceEndpoint(env, env.Destination.GetEndpoint());
         env.SetDropStreamLimit(0); // a changefeed created on the foreign table would stay there
         env.RebootController();
@@ -687,7 +716,7 @@ Y_UNIT_TEST_SUITE(SchemaSyncLateJoin) {
             return env.Destination.GetDescription("/Root/src/late/by_value/indexImplTable")
                 .GetPathDescription().GetTable().CdcStreamsSize();
         };
-        UNIT_ASSERT_VALUES_EQUAL(foreignStreams(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(foreignStreams(), 1);
 
         env.SetDropStreamLimit(1);
         NKikimrReplication::TEvDescribeReplicationResult desc;
@@ -698,7 +727,8 @@ Y_UNIT_TEST_SUITE(SchemaSyncLateJoin) {
         }, "done");
         UNIT_ASSERT_VALUES_EQUAL_C(desc.TargetsSize(), 0, desc.ShortDebugString());
         UNIT_ASSERT_VALUES_EQUAL(desc.GetSchemaSync().GetObjectCount(), 0);
-        UNIT_ASSERT_VALUES_EQUAL(foreignStreams(), 0);
+        // The cleanup never reached the database that failed the check.
+        UNIT_ASSERT_VALUES_EQUAL(foreignStreams(), 1);
         UNIT_ASSERT_VALUES_EQUAL(SrcStreams(env, "/Root/src/late/by_value/indexImplTable"), 0);
     }
 
@@ -716,7 +746,7 @@ Y_UNIT_TEST_SUITE(SchemaSyncLateJoin) {
         return creating;
     }
 
-    // A source that does not answer fails DONE's check: the create is cancelled, never sent to it.
+    // A source that does not answer fails DONE's check: the create is cancelled and its drop left behind, neither sent.
     Y_UNIT_TEST(DoneWithUnreachableSourceCancelsIndexStreamCreate) {
         TSchemaSyncEnv env;
         ParkIndexTargetWithStreamCreate(env);
@@ -724,22 +754,13 @@ Y_UNIT_TEST_SUITE(SchemaSyncLateJoin) {
         SetSourceEndpoint(env, TSchemaSyncEnv::UnreachableEndpoint);
         env.RebootController();
         env.SetCreateStreamLimit(1);
-        env.WaitFor([&] {
-            env.PokeCreateStreamQueue();
-            return CreatingStreams(env) == 0;
-        }, "create cancelled", TDuration::Seconds(120));
-        UNIT_ASSERT_STRING_CONTAINS(env.Describe().GetSchemaSync().GetRoundIssue(), "TRANSPORT_UNAVAILABLE");
-
-        // The stream drop after it still waits for the source, as before; once it answers, DONE completes.
-        SetSourceEndpoint(env, env.Source.GetEndpoint());
-        env.RebootController();
         NKikimrReplication::TEvDescribeReplicationResult desc;
         env.WaitFor([&] {
             env.PokeCreateStreamQueue();
             env.PokeDropStreamQueue();
             desc = env.Describe();
             return desc.GetState().HasDone();
-        }, "done");
+        }, "done", TDuration::Seconds(120));
         UNIT_ASSERT_VALUES_EQUAL_C(desc.TargetsSize(), 0, desc.ShortDebugString());
         UNIT_ASSERT_VALUES_EQUAL(SrcStreams(env, "/Root/src/late/by_value/indexImplTable"), 0);
     }
@@ -915,6 +936,33 @@ Y_UNIT_TEST_SUITE(SchemaSyncLateJoin) {
         CheckBlockedListedAtDone(desc);
     }
 
+    // Refuses every changefeed drop proposed to the source while armed.
+    class TDropStreamRefusal: public TActor<TDropStreamRefusal> {
+    public:
+        TDropStreamRefusal(const TActorId& proxy, std::shared_ptr<std::atomic<bool>> armed)
+            : TActor(&TThis::StateWork)
+            , Proxy(proxy)
+            , Armed(std::move(armed))
+        {
+        }
+
+        STATEFN(StateWork) {
+            if (ev->GetTypeRewrite() == TEvTxUserProxy::EvProposeTransaction && Armed->load()
+                && ev->Get<TEvTxUserProxy::TEvProposeTransaction>()->Record.GetTransaction().GetModifyScheme()
+                    .GetOperationType() == NKikimrSchemeOp::ESchemeOpDropCdcStream)
+            {
+                Send(ev->Sender, new TEvTxUserProxy::TEvProposeTransactionStatus(
+                    TEvTxUserProxy::TResultStatus::AccessDenied), 0, ev->Cookie);
+                return;
+            }
+            TActivationContext::Forward(ev, Proxy);
+        }
+
+    private:
+        const TActorId Proxy;
+        std::shared_ptr<std::atomic<bool>> Armed;
+    };
+
     // The real remover fails and exits: the retry of a later round must start a new one for the same stream.
     Y_UNIT_TEST(FailedStreamDropOfBlockedJoinIsRetriedByNewRemover) {
         TSchemaSyncEnv env;
@@ -936,21 +984,16 @@ Y_UNIT_TEST_SUITE(SchemaSyncLateJoin) {
             UNIT_ASSERT_C(row.HasOptional(), "stream row removed");
             return row.GetOptional().GetStruct(0).GetOptional().GetUint32();
         };
-        const auto alter = [&](const TString& settings) {
-            env.Exec(env.Destination, TStringBuilder() << "ALTER ASYNC REPLICATION `" << TSchemaSyncEnv::ReplicationPath
-                << "` SET (" << settings << ");");
-        };
-
-        alter("STATE = 'PAUSED'");
-        env.WaitFor([&] { return env.Describe().GetState().HasPaused(); }, "paused");
-        alter("TOKEN = 'nobody@builtin'");
+        auto& source = env.Source.GetRuntime();
+        auto refuse = std::make_shared<std::atomic<bool>>(true);
+        source.RegisterService(MakeTxProxyID(), source.Register(
+            new TDropStreamRefusal(source.GetLocalServiceId(MakeTxProxyID()), refuse)));
         env.SetDropStreamLimit(1);
         env.PokeDropStreamQueue();
         env.WaitFor([&] { return streamState() == ui32(TReplication::EStreamState::Error); }, "stream drop failed");
         UNIT_ASSERT_VALUES_EQUAL(SrcStreams(env, "/Root/src/late"), 1);
 
-        alter("TOKEN = 'root@builtin'");
-        alter("STATE = 'STANDBY'");
+        refuse->store(false);
         env.WaitFor([&] {
             return env.Describe().TargetsSize() == 0 && SrcStreams(env, "/Root/src/late") == 0;
         }, "stream dropped by a new remover");

@@ -1900,7 +1900,7 @@ void TestMirroredOffsetSurvivesRestart(bool kafkaBatch) {
             CmdWriteKafkaBatch(0, "sourceid_after_gap", 1, values, tc);
             NKikimrPQClient::TDataChunk chunk;
             chunk.SetChunkType(NKikimrPQClient::TDataChunk::REGULAR);
-            chunk.SetCodec(static_cast<NPersQueueCommon::ECodec>(static_cast<int>(Ydb::Topic::CODEC_KAFKA_BATCH) - 1));
+            chunk.SetCodec(static_cast<NPersQueueCommon::ECodec>(static_cast<int>(Ydb::Topic::CODEC_BATCH_KAFKA) - 1));
             chunk.SetData(MakeKafkaBatchPayload(values));
             expected.push_back({.SeqNo = 1, .LogicalMessageCount = 2,
                 .Offset = mirroredOffset, .Data = chunk.SerializeAsString()});

@@ -2,6 +2,8 @@
 
 #include "public.h"
 
+#include <util/generic/array_ref.h>
+
 #include <optional>
 #include <vector>
 
@@ -28,7 +30,7 @@ struct ICodec {
      *  The size of #blocks must be equal to #GetDataPartCount.
      *  The size of the returned array is equal to #GetParityPartCount.
      */
-    virtual std::vector<TBlobType> Encode(const std::vector<TBlobType>& blocks) const = 0;
+    virtual std::vector<TBlobType> Encode(TConstArrayRef<TBlobType> blocks) const = 0;
 
     //! Decodes (repairs) missing blocks.
     /*!

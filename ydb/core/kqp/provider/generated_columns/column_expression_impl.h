@@ -31,6 +31,8 @@ namespace NYql::NColumnExpression {
 bool ExpandColumnLambdas(TExprNode::TPtr& lambda, TExprContext& ctx, TTypeAnnotationContext& types);
 bool CheckColumnExpressionMemoryBudget(const TExprNode& root, TExprContext& ctx, const TColumnExpressionSql& sql);
 
+inline constexpr TStringBuf DefaultSourceClause = "\nFROM AS_TABLE([<||>])";
+
 TStringBuf GetEvaluationCallName(TStringBuf name);
 struct TStoredExpression {};
 struct TGeneratedExpression {

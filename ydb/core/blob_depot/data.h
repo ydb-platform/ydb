@@ -565,6 +565,7 @@ namespace NKikimr::NBlobDepot {
         TString TrashLoadFrom;
 
         friend class TGroupAssimilator;
+        friend class TRecommissioner;
 
         THashMultiMap<void*, TLogoBlobID> InFlightTrashBlobs; // being committed, but not yet confirmed
         struct TS3TrashItem {

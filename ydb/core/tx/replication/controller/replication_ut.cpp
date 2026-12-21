@@ -221,6 +221,8 @@ Y_UNIT_TEST_SUITE(Replication) {
         const NKikimrReplication::TReplicationDefaults defaults;
         UNIT_ASSERT_VALUES_EQUAL(defaults.GetSchemaSyncPollIntervalSeconds(), 60);
         UNIT_ASSERT_VALUES_EQUAL(defaults.GetSchemaSyncWalkIntervalSeconds(), 600);
+        UNIT_ASSERT_EQUAL(defaults.GetSchemaSyncErrorPolicy(),
+            NKikimrReplication::TReplicationDefaults::SCHEMA_SYNC_ERROR_POLICY_FAIL_OBJECT);
     }
 
     Y_UNIT_TEST(InitialStateFollowsInitialScanAndSwitchover) {

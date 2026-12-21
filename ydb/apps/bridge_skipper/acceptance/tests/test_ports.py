@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
+from library.python.filelock import FileLock
 from library.python.port_manager import PortManager, PortManagerException
 from ydb.apps.bridge_skipper.acceptance.lib.harness import Environment
 
@@ -80,6 +81,8 @@ class PortReservationTest(unittest.IsolatedAsyncioTestCase):
                 finally:
                     await environment.close()
                 for port in ports:
-                    with patch.dict(os.environ, {"VALID_PORT_RANGE": "%d:%d" % (port, port + 1)}):
-                        with PortManager() as competitor:
-                            self.assertEqual(competitor.get_port(), port)
+                    with self.subTest(port=port):
+                        # Another listener may bind after close; only the reservation must be gone.
+                        reservation = FileLock(os.path.join(root, str(port)))
+                        self.assertTrue(reservation.acquire(blocking=False))
+                        reservation.release()

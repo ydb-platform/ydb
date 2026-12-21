@@ -371,14 +371,7 @@ namespace TEvSchemeShard {
         // That could be expensive for NKikimrScheme::TEvDescribeSchemeResult (e.g.
         // table with huge number of partitions).
         // Override ToString() to avoid unintentional message reconstruction.
-        TString ToString() const override {
-            TStringStream str;
-            str << ToStringHeader()
-                << " PreSerializedData size# " << PreSerializedData.size()
-                << " Record# " << Record.ShortDebugString()
-            ;
-            return str.Str();
-        }
+        TString ToString() const override;
     };
 
     struct TEvDescribeSchemeResultBuilder : TEvDescribeSchemeResult {

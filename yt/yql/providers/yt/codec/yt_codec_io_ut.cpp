@@ -133,7 +133,7 @@ struct TMkqlCodecFixture {
         , Env(Alloc)
         , MemInfo("Test")
         , HolderFactory(Alloc.Ref(), MemInfo, FunctionRegistry.Get())
-        , CodecCtx(Env, *FunctionRegistry, &HolderFactory)
+        , CodecCtx(Env, &HolderFactory)
     {
         Specs.Init(CodecCtx, INPUT_SPEC, {}, Nothing());
     }

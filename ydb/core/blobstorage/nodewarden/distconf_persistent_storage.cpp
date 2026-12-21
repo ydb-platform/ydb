@@ -152,6 +152,9 @@ namespace NKikimr::NStorage {
         NKikimrBlobStorage::TStorageConfig prev;
         prev.SetGeneration(parent.GetGeneration());
         prev.SetFingerprint(parent.GetFingerprint());
+        if (parent.HasDataCenterStates()) {
+            prev.MutableDataCenterStates()->CopyFrom(parent.GetDataCenterStates());
+        }
         if (parent.GetSelfManagementConfig().GetEnableDistconfCommitBarrier()) {
             prev.MutableSelfManagementConfig()->SetEnableDistconfCommitBarrier(true);
         }
@@ -753,7 +756,9 @@ namespace NKikimr::NStorage {
                 PrevDrivesToRead = std::move(drivesToRead);
             } else {
                 // apply locally committed storage configuration if any, or else apply startup YAML config
-                ApplyStorageConfig(*(LocalCommittedStorageConfig ?: BaseConfig));
+                if (!ApplyStorageConfig(*(LocalCommittedStorageConfig ?: BaseConfig))) {
+                    return PassAway();
+                }
                 for (const auto& [path, record] : MetadataByPath) {
                     ObservePendingCommit(record);
                 }

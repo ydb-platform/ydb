@@ -199,9 +199,11 @@ bool TBlobStorageGroupInfo::TBlobQuorum::CheckEnsuredLayout(const TSubgroupPartL
     return CheckEnsuredLayout(possible);
 }
 
-ui32 TBlobStorageGroupInfo::TBlobQuorum::GetPartsToResurrect(const TSubgroupPartLayout& parts, ui32 idxInSubgroup) const {
+ui32 TBlobStorageGroupInfo::TBlobQuorum::GetPartsToResurrect(const TSubgroupPartLayout& parts, ui32 idxInSubgroup,
+        bool allowNormalOsiris22) const {
     Y_ABORT_UNLESS(idxInSubgroup < 9);
-    EMirror3dcLayout durability = Layouts.Durability;
+    const bool use111Or22 = allowNormalOsiris22 && State == NKikimrBlobStorage::TGroupState::NORMAL;
+    const EMirror3dcLayout durability = use111Or22 ? EMirror3dcLayout::LAYOUT_111_22 : Layouts.Durability;
     std::array<ui32, 3> copies = CountParts(parts);
     ui32 localRealm = idxInSubgroup % 3;
     // Single-copy recovery states explicitly target R even when I already has a copy.
@@ -209,6 +211,13 @@ ui32 TBlobStorageGroupInfo::TBlobQuorum::GetPartsToResurrect(const TSubgroupPart
     bool localPartAlreadyPresent = (parts.GetDisksWithPart(localRealm) & (1u << idxInSubgroup)) != 0;
     if (!IsMirror3dcReplicationTarget(State, Realms[localRealm]) || durabilitySatisfied || localPartAlreadyPresent) {
         return 0;
+    }
+
+    const ui32 present = parts.GetDisksWithPart(0) | parts.GetDisksWithPart(1) | parts.GetDisksWithPart(2);
+    if (use111Or22) {
+        // In NORMAL all realms are readable. Until either layout is complete,
+        // any missing disk (including a handoff) can supply a first or second copy.
+        return present && copies[localRealm] < 2 ? 1u << localRealm : 0;
     }
 
     const auto [requirement, alternative] = GetLayoutRequirements(durability);
@@ -230,7 +239,6 @@ ui32 TBlobStorageGroupInfo::TBlobQuorum::GetPartsToResurrect(const TSubgroupPart
     bool layoutRequiresMultipleRealms = requiredRealms > 1;
     bool skipRecoveringRealm = IsRecovering(Realms[localRealm])
         && layoutRequiresMultipleRealms && includedRealmsCoverLayout;
-    ui32 present = parts.GetDisksWithPart(0) | parts.GetDisksWithPart(1) | parts.GetDisksWithPart(2);
     bool hasActiveSource = (present & activeDisks) != 0;
     if (!hasActiveSource || skipRecoveringRealm) {
         return 0;

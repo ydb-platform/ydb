@@ -1367,6 +1367,51 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         UNIT_ASSERT(!parser.TryNextRow());
     }
 
+    Y_UNIT_TEST_OCTET(SinglePartitionRowRead, Simple, Broad, NewRbo) {
+        NKikimrConfig::TAppConfig appConfig;
+        auto* config = appConfig.MutableTableServiceConfig();
+        config->SetEnableNewRBO(NewRbo);
+        config->SetEnableFallbackOnRowTables(false);
+        config->SetEnableFallbackOnDML(false);
+        config->SetEnableFallbackToYqlOptimizer(false);
+        config->SetEnableSimpleProgramsSinglePartitionOptimization(Simple);
+        config->SetEnableSimpleProgramsSinglePartitionOptimizationBroadPrograms(Broad);
+        TKikimrRunner kikimr(TKikimrSettings(appConfig).SetWithSampleTables(false));
+        auto tableSession = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
+        auto schema = tableSession.ExecuteSchemeQuery(R"(
+            CREATE TABLE t (a Int64 NOT NULL, b Int64 NOT NULL, PRIMARY KEY (a))
+                WITH (PARTITION_AT_KEYS = (2, 3));
+        )").GetValueSync();
+        UNIT_ASSERT_C(schema.IsSuccess(), schema.GetIssues().ToString());
+
+        auto session = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
+        auto seed = session.ExecuteQuery("INSERT INTO t (a, b) VALUES (1, 10), (2, 20), (3, 30);",
+            NQuery::TTxControl::NoTx()).ExtractValueSync();
+        UNIT_ASSERT_C(seed.IsSuccess(), seed.GetIssues().ToString());
+
+        const auto check = [&](const TString& query, const TString& expected, bool single) {
+            auto result = session.ExecuteQuery(query, NQuery::TTxControl::NoTx(),
+                NQuery::TExecuteQuerySettings().StatsMode(NQuery::EStatsMode::Full)).ExtractValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), query << ": " << result.GetIssues().ToString());
+            CompareYsonUnordered(expected, FormatResultSetYson(result.GetResultSet(0)), query);
+            UNIT_ASSERT_C(result.GetStats() && result.GetStats()->GetAst(), query);
+            const auto ast = *result.GetStats()->GetAst();
+            UNIT_ASSERT_VALUES_EQUAL_C(ast.find(R"("_partition_mode" '"single")") != std::string::npos, single, query << ": " << ast);
+            if (single) {
+                UNIT_ASSERT_VALUES_EQUAL_C(CountNumberOfCallables(ast, "DqPhyStage"), 1, ast);
+            }
+        };
+        check("SELECT * FROM t;", "[[1;10];[2;20];[3;30]]", Simple || Broad);
+        check("SELECT * FROM t WHERE a >= 2;", "[[2;20];[3;30]]", Simple || Broad);
+        check("SELECT a AS x FROM t;", "[[1];[2];[3]]", Broad);
+        check("SELECT a + b AS total FROM t;", "[[11];[22];[33]]", Broad);
+        check("SELECT * FROM t WHERE b > 10;", "[[2;20];[3;30]]", false);
+        check("SELECT a FROM t WHERE b > 10;", "[[2];[3]]", Broad);
+        check("SELECT a + b AS total FROM t WHERE b > 10;", "[[22];[33]]", Broad);
+        check("SELECT COUNT(*) FROM t;", "[[3u]]", false);
+        check("SELECT a FROM t ORDER BY a DESC LIMIT 2;", "[[3];[2]]", false);
+    }
+
     Y_UNIT_TEST(RowReadStageRunsFiltersAndMaps) {
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);

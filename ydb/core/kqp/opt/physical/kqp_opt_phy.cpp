@@ -798,7 +798,8 @@ protected:
             rightCollectStage,
             KqpCtx.Config->BlockHashJoinSwapLeftJoinSides.Get().GetOrElse(false),
             KqpCtx.Config->GetUseScalarHashJoin(),
-            KqpCtx.Config->GetUseScalarHashJoinForMap()
+            KqpCtx.Config->GetUseScalarHashJoinForMap(),
+            KqpCtx.Config->GetEnableHashJoinAny()
         );
         DumpAppliedRule("BuildJoin", node.Ptr(), output.Ptr(), ctx);
         return output;

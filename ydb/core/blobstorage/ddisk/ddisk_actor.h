@@ -484,13 +484,21 @@ namespace NKikimr::NDDisk {
         void FailDirectIoOp(std::unique_ptr<TDirectIoOpBase> op, TString reason = {});
 
     public:
+        // A chunk owned by the persistent buffer.
+        struct TPersistentBufferChunk {
+            ui32 ChunkIdx = 0;
+            // Restore ignores data headers of the chunk up to this write sequence: they were left there
+            // before the chunk was released and acquired again. Fixed while the chunk is owned.
+            ui64 IgnoreHeadersThroughSequence = 0;
+        };
+
         TDDiskActor(TVDiskConfig::TBaseInfo&& baseInfo, TIntrusivePtr<TBlobStorageGroupInfo> info,
             TPersistentBufferFormat&& pbFormat, TDDiskConfig&& ddiskConfig,
             TIntrusivePtr<NMonitoring::TDynamicCounters> counters, bool isPersistentBufferActor = false);
 
         TDDiskActor(TVDiskConfig::TBaseInfo&& baseInfo, TIntrusivePtr<TBlobStorageGroupInfo> info,
             TPersistentBufferFormat&& pbFormat, TDDiskConfig&& ddiskConfig,
-            TIntrusivePtr<NMonitoring::TDynamicCounters> counters, const std::vector<ui32>& initPersistentBufferChunks,
+            TIntrusivePtr<NMonitoring::TDynamicCounters> counters, const std::vector<TPersistentBufferChunk>& initPersistentBufferChunks,
             ui64 persistentBufferUniqueId, ui64 persistentBufferWriteSequenceAtLastChunkRelease,
             TIntrusivePtr<TPDiskParams> pDiskParams, NPDisk::TDiskFormatPtr diskFormat
 #if defined(__linux__)
@@ -1476,7 +1484,7 @@ namespace NKikimr::NDDisk {
         absl::flat_hash_map<TPersistentBufferRecordId, TPersistentBufferEraseInflight> PersistentBufferEraseInflightsByRecord;
 
         ui32 PersistentBufferRestoreChunksInflight = 0;
-        std::vector<ui32> PersistentBufferChunks;
+        std::vector<TPersistentBufferChunk> PersistentBufferChunks;
         ui64 PersistentBufferUniqueId = 0;
         // DDisk: persisted in the chunk map.
         ui64 PersistentBufferWriteSequenceAtLastChunkRelease = 0;
@@ -1525,7 +1533,11 @@ namespace NKikimr::NDDisk {
         std::queue<TPendingEvent> PendingPersistentBufferEvents;
         bool PersistentBufferReady = false;
 
-        absl::flat_hash_map<ui64, std::vector<ui64>> PersistentBufferDataSectorChecksums;
+        struct TPersistentBufferRestoreChunk {
+            ui64 IgnoreHeadersThroughSequence = 0;
+            std::vector<ui64> DataSectorChecksums;
+        };
+        absl::flat_hash_map<ui32, TPersistentBufferRestoreChunk> PersistentBufferRestoreChunks;
         // Records parsed during restore, in scan order, before data validation.
         TPersistentBufferRestoreCandidates PersistentBufferRestoreRecords;
         absl::flat_hash_set<ui32> PersistentBufferAllocatedChunks;

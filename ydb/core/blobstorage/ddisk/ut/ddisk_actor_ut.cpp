@@ -12516,9 +12516,10 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
                     ready = pb.PersistentBufferReady;
                     pending = pb.PendingPersistentBufferEvents.size();
                     restoring = pb.PersistentBufferRestoringChunks.size();
-                    for (const auto& [chunk, sectors] : pb.PersistentBufferDataSectorChecksums) {
-                        Y_UNUSED(chunk);
-                        restored += std::any_of(sectors.begin(), sectors.end(), [](ui64 checksum) {
+                    for (const auto& [chunkIdx, chunk] : pb.PersistentBufferRestoreChunks) {
+                        Y_UNUSED(chunkIdx);
+                        const auto& checksums = chunk.DataSectorChecksums;
+                        restored += std::any_of(checksums.begin(), checksums.end(), [](ui64 checksum) {
                             return checksum != 0;
                         });
                     }
@@ -13048,6 +13049,20 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
             }
         }
 
+        bool OwnsChunk(ui32 chunkIdx) const {
+            const auto& chunks = ChunkMap.GetChunkIdxs();
+            return std::find(chunks.begin(), chunks.end(), chunkIdx) != chunks.end();
+        }
+
+        // Makes DDisk write a new snapshot of the chunk map.
+        void CutLog() {
+            Drain();
+            ChunkMap.Clear();
+            Ctx.Runtime.Send(new IEventHandle(Disk.ServiceId, Disk.PDiskEdge,
+                new NPDisk::TEvCutLog(0, 0, Max<ui64>(), 0, 0, 0, 0)), NodeId);
+            ServeUntil([&] { return ChunkMap.HasUniqueId(); });
+        }
+
         // Serves the requests that PDisk has already received.
         void Drain() {
             const TActorId sentinel = Ctx.Runtime.AllocateEdgeActor(NodeId, __FILE__, __LINE__);
@@ -13433,11 +13448,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
                 pb.BatchErase({NeighborLsn});
                 pb.BatchErase({ReuserLsn});
             }
-            const auto ownsReturningChunk = [&] {
-                const auto& chunks = pb.ChunkMap.GetChunkIdxs();
-                return std::find(chunks.begin(), chunks.end(), returningChunk) != chunks.end();
-            };
-            pb.ServeUntil([&] { return !ownsReturningChunk(); });
+            pb.ServeUntil([&] { return !pb.OwnsChunk(returningChunk); });
 
             pb.Restart(reverseChunkReads);
             pb.SetTablet(TImage::Tablet);
@@ -13451,7 +13462,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
             pb.OtherRecords[NewLsn] = TImage::MakeRecord('D', 6);
             const auto newRaw = pb.Write(NewLsn, pb.OtherRecords[NewLsn]);
             UNIT_ASSERT_VALUES_EQUAL(newRaw->Get()->ChunkIdx, returningChunk);
-            UNIT_ASSERT(ownsReturningChunk());
+            UNIT_ASSERT(pb.OwnsChunk(returningChunk));
             UNIT_ASSERT_VALUES_EQUAL_C(WrittenHeader(*newRaw->Get()).RecordLsn, reuserSequence + 1,
                 "the duplicate must not get a new header");
             if (erase == EReuserErase::Barrier) {
@@ -13494,6 +13505,79 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
 
     Y_UNIT_TEST(PersistentBufferRestoreKeepsAcknowledgedDuplicateAfterChunkReacquisitionBehindBarrier) {
         CheckAcknowledgedDuplicateAfterChunkReacquisition(EReuserErase::Barrier, 'S');
+    }
+
+    // A chunk keeps the cutoff of its acquisition while it is owned, whatever happens to other chunks.
+    Y_UNIT_TEST(PersistentBufferChunkCutoffIsFixedUntilRelease) {
+        TTestContext ctx;
+        TPersistentBufferImage pb(ctx, 98, 98, TCrossChunkImage::SectorsInChunk * BlockSize, TCrossChunkImage::MakeFormat());
+        const TString wholeChunk = TCrossChunkImage::MakeRecord('W', TCrossChunkImage::SectorsInChunk);
+        std::map<ui64, TString> expected;
+        // Leave no room for a record of a whole chunk in the initial chunks.
+        for (ui64 lsn : {1, 2, 3}) {
+            pb.Write(lsn, wholeChunk);
+            expected[lsn] = wholeChunk;
+        }
+        const auto acquire = [&](ui64 lsn) {
+            const auto raw = pb.Write(lsn, wholeChunk);
+            UNIT_ASSERT(raw->Get()->ChunkIdx >= pb.Disk.FirstChunkId + PersistentBufferInitChunks);
+            UNIT_ASSERT(pb.OwnsChunk(raw->Get()->ChunkIdx));
+            return std::pair{raw->Get()->ChunkIdx, WrittenHeader(*raw->Get()).RecordLsn};
+        };
+        const auto release = [&](ui64 lsn, ui32 chunkIdx) {
+            pb.BatchErase({lsn});
+            pb.ServeUntil([&] { return !pb.OwnsChunk(chunkIdx); });
+        };
+        const auto checkChunkMap = [&](ui64 released, const std::map<ui32, ui64>& cutoffs) {
+            UNIT_ASSERT_VALUES_EQUAL(pb.ChunkMap.GetWriteSequenceAtLastChunkRelease(), released);
+            const auto& actual = pb.ChunkMap.GetIgnoreHeadersThroughSequence();
+            UNIT_ASSERT_C((std::map<ui32, ui64>(actual.begin(), actual.end()) == cutoffs), pb.ChunkMap.DebugString());
+        };
+
+        const auto [firstChunk, firstSequence] = acquire(10);
+        checkChunkMap(0, {});
+        release(10, firstChunk);
+        checkChunkMap(firstSequence, {});
+
+        const auto [keptChunk, keptSequence] = acquire(11);
+        expected[11] = wholeChunk;
+        const auto [lastChunk, lastSequence] = acquire(12);
+        checkChunkMap(firstSequence, {{keptChunk, firstSequence}, {lastChunk, firstSequence}});
+        release(12, lastChunk);
+        // The kept record is older than the last release, but newer than the cutoff of its chunk.
+        UNIT_ASSERT(firstSequence < keptSequence && keptSequence < lastSequence);
+        checkChunkMap(lastSequence, {{keptChunk, firstSequence}});
+
+        pb.CutLog();
+        checkChunkMap(lastSequence, {{keptChunk, firstSequence}});
+        pb.Restart();
+        pb.CheckRecords(expected);
+        pb.CutLog();
+        checkChunkMap(lastSequence, {{keptChunk, firstSequence}});
+        const auto [newChunk, newSequence] = acquire(13);
+        UNIT_ASSERT_VALUES_EQUAL(newSequence, lastSequence + 1);
+        checkChunkMap(lastSequence, {{keptChunk, firstSequence}, {newChunk, lastSequence}});
+    }
+
+    // The cutoff of a chunk is inclusive and applies only to data headers in that chunk.
+    Y_UNIT_TEST(PersistentBufferRestoreIgnoresHeadersThroughChunkCutoff) {
+        for (bool ignored : {false, true}) {
+            TTestContext ctx;
+            TPersistentBufferImage pb(ctx, 99, 99);
+            const TString payload = MakeData('P', BlockSize);
+            const auto older = pb.Write(1, payload);
+            const auto newer = pb.Write(2, payload);
+            UNIT_ASSERT_VALUES_UNEQUAL(older->Get()->ChunkIdx, newer->Get()->ChunkIdx);
+            const ui64 sequence = WrittenHeader(*newer->Get()).RecordLsn;
+            const ui64 cutoff = ignored ? sequence : sequence - 1;
+            UNIT_ASSERT(WrittenHeader(*older->Get()).RecordLsn <= cutoff);
+            pb.ChunkMap.SetWriteSequenceAtLastChunkRelease(cutoff);
+            (*pb.ChunkMap.MutableIgnoreHeadersThroughSequence())[newer->Get()->ChunkIdx] = cutoff;
+
+            pb.Restart();
+            pb.CheckRecords(ignored ? std::map<ui64, TString>{{1, payload}} : std::map<ui64, TString>{{1, payload}, {2, payload}});
+            UNIT_ASSERT_VALUES_EQUAL(WrittenHeader(*pb.Write(3, payload)->Get()).RecordLsn, sequence + 1);
+        }
     }
 
     // New data headers continue the write sequence found at restore: past every data header on disk,

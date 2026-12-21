@@ -161,8 +161,13 @@ namespace NKikimr::NDDisk {
             NKikimrBlobStorage::NDDisk::NInternal::TPersistentBufferChunkMapLogRecord chunkMap;
             const bool success = chunkMap.ParseFromArray(record.Data.data(), record.Data.size());
             Y_ABORT_UNLESS(success);
+            const auto& ignoreHeadersThroughSequence = chunkMap.GetIgnoreHeadersThroughSequence();
             for (auto idx : chunkMap.GetChunkIdxs()) {
-                PersistentBufferChunks.emplace_back(idx);
+                const auto it = ignoreHeadersThroughSequence.find(idx);
+                PersistentBufferChunks.push_back({
+                    .ChunkIdx = idx,
+                    .IgnoreHeadersThroughSequence = it != ignoreHeadersThroughSequence.end() ? it->second : 0,
+                });
             }
             PersistentBufferUniqueId = chunkMap.GetUniqueId();
             PersistentBufferWriteSequenceAtLastChunkRelease = chunkMap.GetWriteSequenceAtLastChunkRelease();
@@ -248,7 +253,10 @@ namespace NKikimr::NDDisk {
         // Snapshot the complete recovered live set before boot-time integrity reclamation
         // changes it. Failed recovery cannot establish which owned chunks are orphans.
         if (!IsBroken()) {
-            absl::flat_hash_set<TChunkIdx> live(PersistentBufferChunks.begin(), PersistentBufferChunks.end());
+            absl::flat_hash_set<TChunkIdx> live;
+            for (const auto& chunk : PersistentBufferChunks) {
+                live.insert(chunk.ChunkIdx);
+            }
             for (const auto& [tabletId, tablet] : Tablets) {
                 const auto& chunks = tablet.ChunkRefs;
                 Y_UNUSED(tabletId);
@@ -335,7 +343,8 @@ namespace NKikimr::NDDisk {
         }
         auto pbActor = std::make_unique<TDDiskActor>(TVDiskConfig::TBaseInfo(BaseInfo),
             Info, TPersistentBufferFormat(PersistentBufferFormat), TDDiskConfig(Config), CountersParent,
-            PersistentBufferChunks, PersistentBufferUniqueId, PersistentBufferWriteSequenceAtLastChunkRelease, PDiskParams, std::move(format)
+            PersistentBufferChunks, PersistentBufferUniqueId, PersistentBufferWriteSequenceAtLastChunkRelease,
+            PDiskParams, std::move(format)
 #if defined(__linux__)
             , UringRouter
 #endif

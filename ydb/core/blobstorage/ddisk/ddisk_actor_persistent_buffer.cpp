@@ -640,6 +640,7 @@ namespace NKikimr::NDDisk {
         ui32 chunkIdx = ev->Get()->PartCookie;
         auto& data = ev->Get()->Data;
         Y_ABORT_UNLESS(data.size() == ChunkSize);
+        auto& restoreChunk = PersistentBufferRestoreChunks.at(chunkIdx);
         for (ui32 sectorIdx = 0; sectorIdx < SectorInChunk; sectorIdx++) {
             auto dataPos = data.Position(sectorIdx * SectorSize);
             auto headerData = TRcBuf::UninitializedPageAligned(SectorSize);
@@ -685,7 +686,10 @@ namespace NKikimr::NDDisk {
                     PersistentBufferBarriersManager.AddErase(header, chunkIdx, sectorIdx);
                     continue;
                 }
-                if (!header->RecordLsn) {
+                // Skip a header left by the previous use of the chunk as a whole: even an invalid candidate
+                // would rule out older records with its keys or sectors. The counter is already past it.
+                // This also skips headers without a write sequence.
+                if (header->RecordLsn <= restoreChunk.IgnoreHeadersThroughSequence) {
                     continue;
                 }
                 // New data headers must order after every data header on disk, including the ones
@@ -729,7 +733,7 @@ namespace NKikimr::NDDisk {
                     }
                 }
             } else {
-                PersistentBufferDataSectorChecksums[chunkIdx][sectorIdx] = CalculateChecksum(dataPos);
+                restoreChunk.DataSectorChecksums[sectorIdx] = CalculateChecksum(dataPos);
             }
         }
 
@@ -738,15 +742,18 @@ namespace NKikimr::NDDisk {
             auto isRestoredRecordValid = [this](const TPersistentBuffer::TRecord& record) {
                 // Sectors[0] is the header sector itself (see the push_back at chunk restore
                 // time above), not a payload data sector - it is never populated in
-                // PersistentBufferDataSectorChecksums (that map is only filled for sectors that do
-                // NOT match the header signature). Validation below only applies to the actual
-                // payload sectors, i.e. indices [1, Sectors.size()).
+                // DataSectorChecksums (that vector is only filled for sectors that do NOT match
+                // the header signature). Validation below only applies to the actual payload
+                // sectors, i.e. indices [1, Sectors.size()).
                 // A stale header may point outside the restored chunks; such a record is invalid.
                 for (size_t i = 1; i < record.Sectors.size(); ++i) {
                     const auto& sector = record.Sectors[i];
-                    const auto chunk = PersistentBufferDataSectorChecksums.find(sector.ChunkIdx);
-                    if (chunk == PersistentBufferDataSectorChecksums.end() || sector.SectorIdx >= chunk->second.size()
-                            || chunk->second[sector.SectorIdx] != sector.Checksum) {
+                    const auto chunk = PersistentBufferRestoreChunks.find(sector.ChunkIdx);
+                    if (chunk == PersistentBufferRestoreChunks.end()) {
+                        return false;
+                    }
+                    const auto& checksums = chunk->second.DataSectorChecksums;
+                    if (sector.SectorIdx >= checksums.size() || checksums[sector.SectorIdx] != sector.Checksum) {
                         return false;
                     }
                 }
@@ -762,7 +769,7 @@ namespace NKikimr::NDDisk {
                     && !PersistentBufferBarriersManager.IsErased(id)
                     && isRestoredRecordValid(candidate.Record);
             }
-            PersistentBufferDataSectorChecksums.clear();
+            PersistentBufferRestoreChunks.clear();
             const auto live = SelectRestoredPersistentBufferRecords(PersistentBufferRestoreRecords);
             for (bool keep : live) {
                 // Free the candidates on the way: with millions of records they take gigabytes.

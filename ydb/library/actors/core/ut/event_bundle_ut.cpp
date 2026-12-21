@@ -1,4 +1,5 @@
 #include "event_bundle.h"
+#include "events.h"
 #include "scheduler_queue.h"
 
 #include <library/cpp/testing/unittest/registar.h>
@@ -226,6 +227,29 @@ Y_UNIT_TEST_SUITE(EventBundle) {
         event.reset();
         UNIT_ASSERT_VALUES_EQUAL(destroyed.load(), 0);
         forwarded.Reset();
+        UNIT_ASSERT_VALUES_EQUAL(destroyed.load(), 1);
+    }
+
+    Y_UNIT_TEST(NondeliveryTransfersBundledPayloadToFallback) {
+        std::atomic<unsigned> destroyed = 0;
+        const TActorId original(1, "original");
+        const TActorId fallback(1, "fallback");
+        auto event = MakeBundled<TEvTracked>({
+            .Recipient = original,
+            .Flags = IEventHandle::FlagForwardOnNondelivery,
+            .Cookie = 42,
+            .ForwardOnNondelivery = &fallback,
+        }, destroyed);
+        auto* payload = event->Get<TEvTracked>();
+        auto forwarded = IEventHandle::ForwardOnNondelivery(std::move(event), TEvents::TEvUndelivered::ReasonActorUnknown);
+        event.reset();
+        UNIT_ASSERT_VALUES_EQUAL(destroyed.load(), 0);
+        UNIT_ASSERT(forwarded);
+        UNIT_ASSERT_VALUES_EQUAL(forwarded->Recipient, fallback);
+        UNIT_ASSERT_VALUES_EQUAL(forwarded->GetForwardOnNondeliveryRecipient(), original);
+        UNIT_ASSERT_VALUES_EQUAL(forwarded->Cookie, 42);
+        UNIT_ASSERT_VALUES_EQUAL(forwarded->Get<TEvTracked>(), payload);
+        forwarded.reset();
         UNIT_ASSERT_VALUES_EQUAL(destroyed.load(), 1);
     }
 

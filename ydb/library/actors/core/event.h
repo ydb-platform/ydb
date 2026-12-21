@@ -239,7 +239,7 @@ namespace NActors {
         ui32 RewriteType;
         bool Bundled = false;
 
-        THolder<TOnNondelivery> OnNondeliveryHolder; // only for local events
+        std::unique_ptr<TOnNondelivery> OnNondeliveryHolder; // only for local events
 
         static void DestroyBundled(IEventHandle* event) noexcept;
 
@@ -263,7 +263,7 @@ namespace NActors {
         }
 
         TActorId GetForwardOnNondeliveryRecipient() const {
-            return OnNondeliveryHolder.Get() ? OnNondeliveryHolder->Recipient : TActorId();
+            return OnNondeliveryHolder ? OnNondeliveryHolder->Recipient : TActorId();
         }
 
 #ifndef NDEBUG
@@ -329,7 +329,7 @@ namespace NActors {
             , Bundled(bundled)
         {
             if (forwardOnNondelivery)
-                OnNondeliveryHolder.Reset(new TOnNondelivery(*forwardOnNondelivery));
+                OnNondeliveryHolder = std::make_unique<TOnNondelivery>(*forwardOnNondelivery);
             Event = std::move(ev);
         }
 
@@ -389,7 +389,7 @@ namespace NActors {
             , RewriteType(Type)
         {
             if (forwardOnNondelivery)
-                OnNondeliveryHolder.Reset(new TOnNondelivery(*forwardOnNondelivery));
+                OnNondeliveryHolder = std::make_unique<TOnNondelivery>(*forwardOnNondelivery);
         }
 
         // Special ctor for events from interconnect.

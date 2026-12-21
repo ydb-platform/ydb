@@ -1002,6 +1002,57 @@ NSchemeCache::TSchemeCacheNavigate::TEntry& InferEntry(NKikimr::NSchemeCache::TS
         : resultSet[0];
 }
 
+namespace {
+
+TFuture<TTableMetadataResult> RequestTableStatistics(
+        TActorSystem* actorSystem, const TTableMetadataResult& result, const TString& database, const TString& table, const char* purpose,
+        const NWilson::TTraceId& traceParent, const NWilson::TTraceId& metadataDependency) {
+    using TResult = TTableMetadataResult;
+    if (!result.Success()) {
+        return MakeFuture(result);
+    }
+
+    if (!result.Metadata->DoesExist) {
+        return MakeFuture(result);
+    }
+
+    if (result.Metadata->Kind != NYql::EKikimrTableKind::Datashard &&
+        result.Metadata->Kind != NYql::EKikimrTableKind::Olap) {
+        return MakeFuture(result);
+    }
+
+    NKikimr::NStat::TRequest t;
+    t.PathId = NKikimr::TPathId(result.Metadata->PathId.OwnerId(), result.Metadata->PathId.TableId());
+
+    auto event = MakeHolder<NStat::TEvStatistics::TEvGetStatistics>();
+    event->Database = database;
+    event->StatType = NKikimr::NStat::EStatType::SIMPLE;
+    event->StatRequests.push_back(t);
+
+    auto statServiceId = NStat::MakeStatServiceID(actorSystem->NodeId);
+
+    return SendActorRequest<NStat::TEvStatistics::TEvGetStatistics, NStat::TEvStatistics::TEvGetStatisticsResult, TResult>(
+        actorSystem,
+        statServiceId,
+        event.Release(),
+        [result](TPromise<TResult> promise, NStat::TEvStatistics::TEvGetStatisticsResult&& response, const NWilson::TTraceId&){
+            result.Metadata->StatsLoaded = false;
+            if (response.Success && !response.StatResponses.empty()) {
+                const auto& resp = response.StatResponses.front();
+                result.Metadata->RecordsCount = resp.Simple.RowCount;
+                result.Metadata->DataSize = resp.Simple.BytesSize;
+                result.Metadata->StatsLoaded = resp.Success;
+            }
+            promise.SetValue(result);
+    }, traceParent, EMetadataTraceOperation::LoadStatistics, table, purpose,
+    [](const TResult& result) {
+        return result.Success() && result.Metadata && result.Metadata->DoesExist && result.Metadata->StatsLoaded
+            ? Ydb::StatusIds::SUCCESS : Ydb::StatusIds::UNAVAILABLE;
+    }, nullptr, metadataDependency);
+}
+
+} // namespace
+
 // The type is TString or std::pair<TIndexId, TString>
 template<typename TPath>
 NThreading::TFuture<TTableMetadataResult> TKqpTableMetadataLoader::LoadTableMetadataCache(
@@ -1388,11 +1439,15 @@ NThreading::TFuture<TTableMetadataResult> TKqpTableMetadataLoader::LoadTableMeta
     if (StatisticsMode == EStatisticsMode::Deferred || !Config || !Config->FeatureFlags.GetEnableStatistics()) {
         return future;
     }
-    return future.Apply([loader = std::static_pointer_cast<TKqpTableMetadataLoader>(shared_from_this()), database, table, purpose,
-            metadataDependency = NWilson::TTraceId(metadataDependency), traceParent = NWilson::TTraceId(traceParent)]
-            (const TFuture<TTableMetadataResult>& f) {
-        return loader->RequestTableStatistics(
-            f.GetValue(), database, table, purpose, traceParent, metadataDependency);
+
+    TActorSystem* actorSystem = ActorSystem;
+
+    return future.Apply([actorSystem, database, table, purpose, metadataDependency = NWilson::TTraceId(metadataDependency),
+            traceParent = NWilson::TTraceId(traceParent),
+            loader = shared_from_this()](const TFuture<TTableMetadataResult>& f) {
+        // Keep the loader alive through the same request chain as before.
+        Y_UNUSED(loader);
+        return RequestTableStatistics(actorSystem, f.GetValue(), database, table, purpose, traceParent, metadataDependency);
     });
 }
 
@@ -1403,54 +1458,7 @@ TFuture<TTableMetadataResult> TKqpTableMetadataLoader::LoadTableStatistics(
     if (!Config || !Config->FeatureFlags.GetEnableStatistics()) {
         return MakeFuture(result);
     }
-    return RequestTableStatistics(result, database, table->Name, table->IsIndexImplTable ? "index_implementation" : "query_table", GetTraceParent(), {});
-}
-
-TFuture<TTableMetadataResult> TKqpTableMetadataLoader::RequestTableStatistics(
-        const TTableMetadataResult& result, const TString& database, const TString& table, const char* purpose,
-        const NWilson::TTraceId& traceParent, const NWilson::TTraceId& metadataDependency) {
-    using TResult = TTableMetadataResult;
-    if (!result.Success()) {
-        return MakeFuture(result);
-    }
-
-    if (!result.Metadata->DoesExist) {
-        return MakeFuture(result);
-    }
-
-    if (result.Metadata->Kind != NYql::EKikimrTableKind::Datashard &&
-        result.Metadata->Kind != NYql::EKikimrTableKind::Olap) {
-        return MakeFuture(result);
-    }
-
-    NKikimr::NStat::TRequest t;
-    t.PathId = NKikimr::TPathId(result.Metadata->PathId.OwnerId(), result.Metadata->PathId.TableId());
-
-    auto event = MakeHolder<NStat::TEvStatistics::TEvGetStatistics>();
-    event->Database = database;
-    event->StatType = NKikimr::NStat::EStatType::SIMPLE;
-    event->StatRequests.push_back(t);
-
-    auto statServiceId = NStat::MakeStatServiceID(ActorSystem->NodeId);
-
-    return SendActorRequest<NStat::TEvStatistics::TEvGetStatistics, NStat::TEvStatistics::TEvGetStatisticsResult, TResult>(
-        ActorSystem,
-        statServiceId,
-        event.Release(),
-        [result](TPromise<TResult> promise, NStat::TEvStatistics::TEvGetStatisticsResult&& response, const NWilson::TTraceId&){
-            result.Metadata->StatsLoaded = false;
-            if (response.Success && !response.StatResponses.empty()) {
-                const auto& resp = response.StatResponses.front();
-                result.Metadata->RecordsCount = resp.Simple.RowCount;
-                result.Metadata->DataSize = resp.Simple.BytesSize;
-                result.Metadata->StatsLoaded = resp.Success;
-            }
-            promise.SetValue(result);
-    }, traceParent, EMetadataTraceOperation::LoadStatistics, table, purpose,
-    [](const TResult& result) {
-        return result.Success() && result.Metadata && result.Metadata->DoesExist && result.Metadata->StatsLoaded
-            ? Ydb::StatusIds::SUCCESS : Ydb::StatusIds::UNAVAILABLE;
-    }, nullptr, metadataDependency);
+    return RequestTableStatistics(ActorSystem, result, database, table->Name, table->IsIndexImplTable ? "index_implementation" : "query_table", GetTraceParent(), {});
 }
 
 }  // namespace NKikimr::NKqp

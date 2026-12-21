@@ -153,7 +153,7 @@ struct TEvCompileResponse: public TEventLocal<TEvCompileResponse, TKqpEvents::Ev
     std::shared_ptr<const TGenericPlan> CapturedGenericPlan;
     // The query declared table bindings, so its plan names the tables of this request.
     bool TableBindings = false;
-    // Exact cache hits and joined PREPAREs can have metadata older than the request.
+    // A joined PREPARE can receive metadata loaded before its request arrived.
     bool CheckTableVersions = false;
     TQueryCacheEntryToken PublishedEntry;
     TOptimizerCacheOutput CacheOutput; // compile actor to compile service only

@@ -1652,8 +1652,7 @@ private:
         auto compileActor = CreateKqpCompileActor(ctx.SelfID, KqpSettings, TableServiceConfig, PathNormalizer, QueryServiceConfig, ModuleResolverState, Counters,
             request.Uid, request.Query, request.UserToken, request.ClientAddress, FederatedQuerySetup, request.DbCounters, request.GUCSettings, request.ApplicationName, request.UserRequestContext,
             request.CompileServiceSpan.GetTraceId(), request.TempTablesState, request.CompileSettings.Action, request.CollectDiagnostics,
-            request.SplitCtx, std::move(request.SplitExpr), request.UsePessimisticLocks, std::move(optimizerInput), std::move(genericPlan),
-            !QueryReplayBackend->IsNull());
+            request.SplitCtx, std::move(request.SplitExpr), request.UsePessimisticLocks, std::move(optimizerInput), std::move(genericPlan));
         auto compileActorId = ctx.Register(compileActor, TMailboxType::HTSwap,
             AppData(ctx)->UserPoolId);
         request.WaitSpan = request.CompileServiceSpan.CreateChild(
@@ -1697,7 +1696,7 @@ private:
 
         if (span) {
             span.Attribute("ydb.actor.type", TString("TKqpCompileService"));
-            span.Attribute("ydb.compile.cache_hit", compileStats.FromCache);
+            span.Attribute("ydb.compile.cache_hit", compileStats.IsCacheHit());
             span.Attribute("ydb.compile.pre_cbo_graph", TString(graphStatus));
             span.Attribute("ydb.cpu_us", static_cast<i64>(compileStats.CpuTimeUs));
             EndQueryTraceSpan(span, compileResult->Status);
@@ -1717,8 +1716,7 @@ private:
         }
 
         LWTRACK(KqpCompileServiceReplyFromCache, orbit);
-        Reply(sender, compileResult, stats, ctx, cookie, std::move(orbit), std::move(span),
-            /*source=*/nullptr, /*checkTableVersions=*/true);
+        Reply(sender, compileResult, stats, ctx, cookie, std::move(orbit), std::move(span));
     }
 
     void ReplyError(const TActorId& sender, const TString& uid, Ydb::StatusIds::StatusCode status,

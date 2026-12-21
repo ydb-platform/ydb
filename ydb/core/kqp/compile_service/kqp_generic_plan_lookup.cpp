@@ -4,6 +4,7 @@
 #include <ydb/core/kqp/common/kqp_yql.h>
 #include <ydb/core/kqp/opt/rbo/explain/kqp_explain_json.h>
 #include <ydb/core/kqp/provider/yql_kikimr_provider.h>
+#include <ydb/core/kqp/sql/translator.h>
 #include <ydb/core/protos/kqp.pb.h>
 #include <ydb/core/protos/kqp_physical.pb.h>
 
@@ -340,6 +341,19 @@ bool BindTables(NKqpProto::TKqpPhyQuery& query, const TBoundTables& tables) {
 
 // Loads the bound tables, looks the plan up by their schema, checks the fixed tables of the plan and
 // binds it. Any miss or mismatch compiles the query instead; a stale plan leaves the cache first.
+std::shared_ptr<TGenericPlanLookup> TGenericPlanLookup::TryCreate(std::shared_ptr<const TGenericPlanSettings> settings, TStringBuf sql) {
+    const auto pragma = SplitTableBindings(sql);
+    if (!pragma || pragma->Rest.size() + settings->QueryContext.size() > TGenericPlan::MaxBytes) {
+        return {};
+    }
+    TString error;
+    auto bindings = TTableBindings::Parse(pragma->Value, error);
+    if (!bindings) {
+        return {}; // The regular SQL translator reports invalid bindings.
+    }
+    return std::make_shared<TGenericPlanLookup>(std::move(settings), std::move(bindings), pragma->Rest);
+}
+
 class TGenericPlanLookup::TReuse : public TAsyncQueryResult {
 public:
     TReuse(std::shared_ptr<TGenericPlanLookup> lookup, TTableLoader loader, TString sql, TCompileTrace::TPtr trace,
@@ -491,16 +505,8 @@ private:
                     settings.Reject(*Plan);
                     return std::nullopt;
                 }
-                auto& physical = *prepared->MutablePhysicalQuery();
                 prepared->SetText(std::move(Sql));
-                for (const auto& binding : physical.GetResultBindings()) {
-                    Result.ResultSetsMeta.Add()->CopyFrom(binding.GetResultSetMeta());
-                }
-                Result.QueryPlan = physical.GetQueryPlan();
                 Result.PreparingQuery = std::move(prepared);
-                Result.SqlVersion = 1;
-                Result.AllowCache = Plan->AllowCache;
-                Result.CommandTagName = Plan->CommandTagName;
                 Result.SetSuccess();
                 Lookup->Result.Reused = std::move(Plan);
                 Done = true;

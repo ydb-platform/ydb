@@ -74,6 +74,12 @@ struct TKqpStatsCompile {
     ui64 DurationUs = 0;
     ui64 CpuTimeUs = 0;
     bool UsedNewRbo = false;
+    // A generic hit already validated metadata. Only exact hits require a session recheck.
+    bool GenericPlanHit = false;
+
+    bool IsCacheHit() const {
+        return FromCache || GenericPlanHit;
+    }
 };
 } // namespace NKikimr::NKqp
 

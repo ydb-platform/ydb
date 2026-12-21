@@ -320,7 +320,11 @@ const TString* TKikimrTablesData::FindTableAlias(TStringBuf cluster, TStringBuf 
     if (const auto* temp = FindTempTableKey(TempTablesState, table)) {
         return temp;
     }
-    if (TableSlots.empty() || Tables.contains(std::make_pair(TString(cluster), TString(table)))) {
+    return HasTableSlots() ? FindTableSlot(cluster, table) : nullptr;
+}
+
+const TString* TKikimrTablesData::FindTableSlot(TStringBuf cluster, TStringBuf table) const {
+    if (Tables.contains(std::make_pair(TString(cluster), TString(table)))) {
         return nullptr;
     }
     return TableSlots.FindPtr(std::make_pair(TString(cluster), NKikimr::CanonizePath(TString(table))));

@@ -293,7 +293,7 @@ private:
     }
 
 private:
-    TStatus HandleKey(const TStringBuf& cluster, const TKikimrKey& key, bool sysViewRewritten) {
+    TStatus HandleKey(const TStringBuf& cluster, const TKikimrKey& key, bool sysViewRewritten = false) {
         switch (key.GetKeyType()) {
             case TKikimrKey::Type::Database:
                 return TStatus::Ok;
@@ -415,7 +415,11 @@ public:
                         trace->Pop(dependency);
                     }
                 };
-                return Gateway->LoadTableMetadata(clusterName, SessionCtx->Tables().ResolveTableSlotPath(tableName),
+                TMaybe<TString> boundPath;
+                if (const auto* bindings = SessionCtx->Tables().GetBindings()) {
+                    boundPath = bindings->Resolve(tableName);
+                }
+                return Gateway->LoadTableMetadata(clusterName, boundPath.GetOrElse(tableName),
                     IKikimrGateway::TLoadTableMetadataSettings()
                                 .WithTableStats(table.GetNeedsStats())
                                 .WithPrivateTables(IsInternalCall)

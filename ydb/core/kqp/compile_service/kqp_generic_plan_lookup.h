@@ -30,6 +30,8 @@ public:
         , LogicalText(logicalText)
     {}
 
+    static std::shared_ptr<TGenericPlanLookup> TryCreate(std::shared_ptr<const TGenericPlanSettings> settings, TStringBuf sql);
+
     static TIntrusivePtr<TAsyncQueryResult> ReuseOrPrepare(std::shared_ptr<TGenericPlanLookup> lookup,
         TTableLoader loader, const TString& sql, TCompileTrace::TPtr trace,
         TPrepare prepare);

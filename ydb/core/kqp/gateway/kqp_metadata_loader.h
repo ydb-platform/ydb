@@ -100,11 +100,6 @@ private:
     std::function<NWilson::TTraceId()> TraceParentProvider;
     const EStatisticsMode StatisticsMode;
 
-    NThreading::TFuture<NYql::IKikimrGateway::TTableMetadataResult> RequestTableStatistics(
-        const NYql::IKikimrGateway::TTableMetadataResult& result, const TString& database,
-        const TString& table, const char* purpose, const NWilson::TTraceId& traceParent,
-        const NWilson::TTraceId& metadataDependency);
-
     NWilson::TTraceId GetTraceParent() const {
         return TraceParentProvider ? TraceParentProvider() : NWilson::TTraceId(TraceId);
     }

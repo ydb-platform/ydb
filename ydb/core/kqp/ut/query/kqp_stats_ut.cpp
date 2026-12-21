@@ -157,9 +157,7 @@ Y_UNIT_TEST_TWIN(CompilationCacheHitMissCounters, CompileCacheV2) {
     const TString uid = receive()->Get()->CompileResult->Uid;
     check(0, 1);
     send(text);
-    const auto exactHit = receive();
-    UNIT_ASSERT(exactHit->Get()->Stats.FromCache);
-    UNIT_ASSERT(exactHit->Get()->CheckTableVersions);
+    UNIT_ASSERT(receive()->Get()->Stats.FromCache);
     check(1, 0);
 
     // Different SQL text requires a separate compilation, even when its AST is identical.

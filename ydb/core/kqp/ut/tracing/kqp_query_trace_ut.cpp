@@ -974,7 +974,9 @@ Y_UNIT_TEST_SUITE(TKqpQueryTrace) {
         });
         THashSet<TActorId> cacheRecipients;
         const auto responses = runtime.AddObserver<NKqp::TEvKqp::TEvCompileResponse>([&](auto& ev) {
-            if (ev->Get()->Stats.FromCache) {
+            if (ev->Get()->Stats.GenericPlanHit) {
+                UNIT_ASSERT(!ev->Get()->Stats.FromCache);
+                UNIT_ASSERT(!ev->Get()->CheckTableVersions);
                 cacheRecipients.insert(ev->Recipient);
             }
         });

@@ -272,8 +272,8 @@ public:
     void AddIndexImplTableToMainTableMapping(const TString& mainTable, const TString& indexTable);
 
     const TKikimrTableDescription* GetMainTableIfTableIsImplTableOfIndex(const TStringBuf& cluster, const TStringBuf& id) {
-        const auto* alias = FindTableAlias(cluster, id);
-        auto it = IndexTableToMainTable.find(alias ? TStringBuf(*alias) : id);
+        const auto* slot = HasTableSlots() ? FindTableSlot(cluster, id) : nullptr;
+        auto it = IndexTableToMainTable.find(slot ? TStringBuf(*slot) : id);
         if (it == IndexTableToMainTable.end()) {
             return nullptr;
         }
@@ -330,6 +330,7 @@ public:
     void BindTableSlots();
 
 private:
+    const TString* FindTableSlot(TStringBuf cluster, TStringBuf table) const;
     const TString* FindTableAlias(TStringBuf cluster, TStringBuf table) const;
     const TString& TableKey(const TString& cluster, const TString& table) const {
         const auto* alias = FindTableAlias(cluster, table);

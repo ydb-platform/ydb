@@ -113,7 +113,7 @@ void TKvBodyReadActor::CreatePipeAndSendRead() {
 void TKvBodyReadActor::SendNextChunkRead() {
     auto req = std::make_unique<TEvKeyValue::TEvRead>();
     req->Record.set_tablet_id(KVTabletId);
-    req->Record.set_key(Name);
+    req->Record.set_key(Manifest.empty() ? Name : NWasm::NativeHostKvKey(Name));
     req->Record.set_offset(CurrentOffset);
     req->Record.set_size(ReadChunkSize);
     NTabletPipe::SendData(SelfId(), PipeClient, req.release());

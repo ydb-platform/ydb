@@ -69,9 +69,11 @@ The manifest distinguishes a host provider from a MiniKQL plugin.
 ```
 
 The WASM module manifest adds `"required_native_modules": ["native_math"]`.
-Provider names use up to 3974 ASCII letters, digits or underscores.
-This leaves 26 bytes of the 4000-byte KV key for the multipart uploader's
-suffix (`_part_` followed by a decimal part number).
+Provider names use up to 3969 ASCII letters, digits or underscores.
+The KV key is `<name>/host`. The slash separates provider bodies from MiniKQL
+keys and prevents temporary keys such as `foo/host_part_0` from overwriting
+`foo_part_0/host`. The 4000-byte key limit includes `/host` and reserves
+26 bytes for `_part_` and a decimal part number.
 The names `env` and `wasi_snapshot_preview1` are reserved.
 The corresponding WAT import is
 `(import "native_math" "host_add" (func $add (param i64 i64) (result i64)))`.

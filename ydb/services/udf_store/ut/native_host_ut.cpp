@@ -221,7 +221,10 @@ Y_UNIT_TEST_SUITE(TWasmNativeHost) {
 
     Y_UNIT_TEST(NativeProviderNamesLeaveRoomForKvPartKeys) {
         const TString suffix = "_part_18446744073709551615";
-        const TString longest(4000 - suffix.size(), 'a');
+        const TString longest(3969, 'a');
+        UNIT_ASSERT_VALUES_EQUAL((NativeHostKvKey(longest) + suffix).size(), 4000);
+        UNIT_ASSERT_VALUES_EQUAL(NativeHostKvKey("foo"), "foo/host");
+        UNIT_ASSERT_UNEQUAL(NativeHostKvKey("foo_part_0"), NativeHostKvKey("foo") + "_part_0");
         for (size_t size : { 251, 252 }) {
             ValidateNativeModuleName(TString(size, 'a'));
         }

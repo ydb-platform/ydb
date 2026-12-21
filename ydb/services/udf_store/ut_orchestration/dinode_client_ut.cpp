@@ -182,6 +182,22 @@ public:
         Settle();
     }
 
+    void SendReady(const TString& name, const TString& uid, bool library = false) {
+        auto ready = std::make_unique<TEvCompileController::TEvArtifactReady>();
+        auto& key = *ready->Record.MutableKey();
+        key.SetName(name);
+        key.SetKind(library ? NKikimrUdfStore::ARTIFACT_KIND_LIBRARY : NKikimrUdfStore::ARTIFACT_KIND_MODULE);
+        key.SetUid(uid);
+        key.SetCpuSpec(TestCpuSpec);
+        SendToService(ready.release());
+        Settle();
+    }
+
+    void FinishLoad(const TString& name) {
+        SendToService(new TEvReadBodyResponse(true, name, EUdfType::WASM));
+        Settle();
+    }
+
     void Settle(TDuration duration = SettleTime) {
         Runtime.SimulateSleep(duration);
     }
@@ -376,8 +392,7 @@ Y_UNIT_TEST_SUITE(WasmCompileControllerClient) {
             UNIT_ASSERT_VALUES_EQUAL(env.Done().size(), 2);
             UNIT_ASSERT_VALUES_EQUAL(env.ArtifactLoads(), 1);
         }
-        env.SendToService(new TEvReadBodyResponse(true, "M", EUdfType::WASM));
-        env.Settle();
+        env.FinishLoad("M");
         if (!compileFirst) {
             env.ReportCompileResult("M", true);
         }
@@ -385,16 +400,8 @@ Y_UNIT_TEST_SUITE(WasmCompileControllerClient) {
         UNIT_ASSERT_VALUES_EQUAL(env.Done().back().GetAssignmentId(), 43);
         UNIT_ASSERT_VALUES_EQUAL(env.ArtifactLoads(), 2);
 
-        env.SendToService(new TEvReadBodyResponse(true, "M", EUdfType::WASM));
-        env.Settle();
-        auto ready = std::make_unique<TEvCompileController::TEvArtifactReady>();
-        auto& key = *ready->Record.MutableKey();
-        key.SetName("M");
-        key.SetKind(NKikimrUdfStore::ARTIFACT_KIND_MODULE);
-        key.SetUid("u2");
-        key.SetCpuSpec(TestCpuSpec);
-        env.SendToService(ready.release());
-        env.Settle();
+        env.FinishLoad("M");
+        env.SendReady("M", "u2");
         UNIT_ASSERT_VALUES_EQUAL(env.ArtifactLoads(), 2);
     }
 
@@ -420,12 +427,43 @@ Y_UNIT_TEST_SUITE(WasmCompileControllerClient) {
         UNIT_ASSERT_VALUES_EQUAL(env.Done().size(), 3);
         UNIT_ASSERT_VALUES_EQUAL(env.ArtifactLoads(), 1);
         // Once u1 finishes, only u3 is still current.
-        env.SendToService(new TEvReadBodyResponse(true, "M", EUdfType::WASM));
-        env.Settle();
+        env.FinishLoad("M");
         UNIT_ASSERT_VALUES_EQUAL(env.ArtifactLoads(), 2);
-        env.SendToService(new TEvReadBodyResponse(true, "M", EUdfType::WASM));
-        env.Settle();
+        env.FinishLoad("M");
         UNIT_ASSERT_VALUES_EQUAL(env.ArtifactLoads(), 2);
+    }
+
+    Y_UNIT_TEST(QueuedAndActiveWasmLoadsTrackLibraryVersions) {
+        TDinodeEnv env;
+        env.InitializeService();
+        const auto snapshot = [&](const TString& uid, const TString& libraryUid) {
+            env.SendSnapshot({
+                { .Name = "L", .Uid = libraryUid, .Type = EUdfType::LIBRARY },
+                { .Name = "M", .Uid = uid, .Manifest = MakeManifest("M", { "L" }) },
+            });
+        };
+        snapshot("u1", "v1");
+        env.SendReady("L", "v1", true);
+        env.SendReady("M", "u1");
+        UNIT_ASSERT_VALUES_EQUAL(env.ArtifactLoads(), 1);
+        snapshot("u2", "v1");
+        env.SendReady("M", "u2");
+        // The queued u2 still refers to v1 when its dependency changes.
+        snapshot("u2", "v2");
+        env.FinishLoad("M");
+        UNIT_ASSERT_VALUES_EQUAL(env.ArtifactLoads(), 1);
+        env.SendReady("L", "v2", true);
+        env.SendReady("M", "u2");
+        UNIT_ASSERT_VALUES_EQUAL(env.ArtifactLoads(), 2);
+        // A ready replacement also has to survive a late reply from v2.
+        snapshot("u2", "v3");
+        env.SendReady("L", "v3", true);
+        env.SendReady("M", "u2");
+        env.FinishLoad("M");
+        UNIT_ASSERT_VALUES_EQUAL(env.ArtifactLoads(), 3);
+        env.FinishLoad("M");
+        env.SendReady("M", "u2");
+        UNIT_ASSERT_VALUES_EQUAL(env.ArtifactLoads(), 3);
     }
 
     Y_UNIT_TEST(GapIsReportedOncePerUid) {

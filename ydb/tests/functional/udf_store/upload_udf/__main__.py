@@ -10,7 +10,7 @@ handle to delete that row. `md5` is only a checksum of the uploaded body,
 checked when the chunks are joined back together.
 
 Upload:
-  NATIVE_UNSAFE: KV volume (key=name) + modules row (chunk_count=0)
+  NATIVE_UNSAFE: KV volume (key=name for MiniKQL, name/host for providers) + modules row (chunk_count=0)
   WASM udf / library: modules row + module_chunks
 
 Delete:
@@ -41,7 +41,8 @@ from ydb.tests.functional.udf_store.lib.constants import (
 
 _HASH_CHUNK_SIZE = 4 * 1024 * 1024  # 4 MiB
 # kv_volume_tool appends "_part_" and a decimal uint64 for multipart uploads.
-_MAX_PROVIDER_NAME = 4000 - len("_part_") - 20
+_HOST_KEY_SUFFIX = "/host"
+_MAX_PROVIDER_NAME = 4000 - len(_HOST_KEY_SUFFIX) - len("_part_") - 20
 
 
 def _uint64(value: int):
@@ -94,7 +95,8 @@ def _upload_to_kv(endpoint: str, database: str, udf_file: str, key: str) -> None
         database,
         "-p",
         full_volume_path,
-        "-v",
+        # Verbose mode dumps entire binary chunks to the captured stderr.
+        *([] if key.endswith(_HOST_KEY_SUFFIX) else ["-v"]),
         "--partition-id",
         "0",
         "--key",
@@ -440,7 +442,8 @@ def _do_upload(args) -> str:
                 return udf_name
 
             uid = str(uuid.uuid4())
-            _upload_to_kv(args.endpoint, args.database, args.udf_file, udf_name)
+            kv_key = udf_name + _HOST_KEY_SUFFIX if manifest_text else udf_name
+            _upload_to_kv(args.endpoint, args.database, args.udf_file, kv_key)
             _upsert_module_row(
                 pool,
                 args.database,

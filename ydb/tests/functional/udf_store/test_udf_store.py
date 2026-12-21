@@ -441,12 +441,12 @@ def test_using_wasm_native_host(native_http_response, native_host_imports):
             description="UDF Store tables and KV volume",
         )
 
-        def upload_provider(name, manifest=None):
+        def upload_provider(name, manifest=None, binary=None):
             base = f"ydb/tests/functional/udf_store/examples/{name}"
             return _run_upload_udf(
                 endpoint,
                 database,
-                yatest.common.binary_path(f"{base}/lib{name}_host.so"),
+                binary or yatest.common.binary_path(f"{base}/lib{name}_host.so"),
                 manifest_path=manifest or yatest.common.source_path(f"{base}/manifest.json"),
             )
 
@@ -521,7 +521,7 @@ def test_using_wasm_native_host(native_http_response, native_host_imports):
         upload_provider("native_math")
         wait_result(query, 30)
 
-        # A provider's name is a KV key. Its temporary file has a generated
+        # A provider's temporary file has a generated
         # name, independent of the legacy filename limit (255 minus ".tmp").
         base = "ydb/tests/functional/udf_store/data/wasm/with_native_host"
         with open(yatest.common.source_path(base + ".wat")) as src:
@@ -529,7 +529,7 @@ def test_using_wasm_native_host(native_http_response, native_host_imports):
         with open(yatest.common.source_path(base + "_manifest.json")) as src:
             functions = json.load(src)["functions"]
 
-        def upload_long_provider(provider):
+        def upload_long_provider(provider, binary=None):
             upload_provider(
                 "native_math",
                 _write_manifest(
@@ -538,15 +538,22 @@ def test_using_wasm_native_host(native_http_response, native_host_imports):
                     module_kind="native",
                     host_exports=[dict(name="host_add", symbol="native_add", params=["i64", "i64"], results=["i64"])],
                 ),
+                binary=binary,
             )
 
         # The longest temporary KV key must fit even with the part suffix.
-        max_length = 4000 - len("_part_18446744073709551615")
+        max_length = 4000 - len("/host_part_18446744073709551615")
         with pytest.raises(RuntimeError, match="invalid or reserved native host module name"):
             upload_long_provider("a" * (max_length + 1))
+        # Pad the ELF past kv_volume_tool's 32 MiB single-write threshold.
+        multipart = yatest.common.output_path("multipart.so")
+        source = yatest.common.binary_path("ydb/tests/functional/udf_store/examples/native_math/libnative_math_host.so")
+        shutil.copyfile(source, multipart)
+        with open(multipart, "ab") as out:
+            out.truncate(max(os.path.getsize(multipart), 32 * 1024 * 1024 + 1))
         for length in (251, 252, max_length):
             provider = "a" * length
-            upload_long_provider(provider)
+            upload_long_provider(provider, multipart if length == max_length else None)
             name = "LongProvider" + str(length)
             wat = yatest.common.output_path(name + ".wat")
             with open(wat, "w") as out:

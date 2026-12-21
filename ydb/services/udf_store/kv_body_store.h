@@ -30,7 +30,7 @@ private:
     NActors::TActorId ReplyTo;
 
     TString VolumePath;
-    //! Identity of the module: KV key, legacy UDF filename, and the reply.
+    //! Module name used in replies and as the legacy MiniKQL filename and key.
     TString Name;
     //! Checksum of the uploaded body, verified after download. Not an identity.
     TString Md5;

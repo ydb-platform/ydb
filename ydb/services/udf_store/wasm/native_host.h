@@ -4,7 +4,8 @@
 
 namespace NKikimr::NUdfStore::NWasm {
 
-// Provider names are KV keys. Only legacy MiniKQL names become filenames.
+// Keep provider bodies separate from MiniKQL keys and multipart upload keys.
+TString NativeHostKvKey(TStringBuf name);
 bool IsValidNativeModuleName(TStringBuf name);
 void ValidateNativeModuleName(TStringBuf name);
 

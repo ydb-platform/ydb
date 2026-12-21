@@ -1086,7 +1086,9 @@ void TDataShard::HandleSafe(TEvDataShard::TEvBuildIndexCreateRequest::TPtr& ev, 
     auto& request = ev->Get()->Record;
     const ui64 buildIndexId = request.GetId();
     const auto& columns = request.GetColumnBuildSettings();
-    const bool generated = columns.columnSize() == 1 && columns.column(0).has_default_from_expression();
+    const bool generated = AnyOf(columns.column(), [](const auto& column) {
+        return column.has_default_from_expression();
+    });
     // Use the local current view: generated backfill has no durable scheme snapshot.
     // Concurrent writers maintain STORED values during the build; FillIfUnset only
     // protects those values and cannot repair dependency updates leaving the target Empty.
@@ -1147,7 +1149,7 @@ void TDataShard::HandleSafe(TEvDataShard::TEvBuildIndexCreateRequest::TPtr& ev, 
         const auto& userTable = *GetUserTables().at(tableId.PathId.LocalPathId);
 
         // 2. Validating request fields
-        if (columns.columnSize() > 1 && columns.column(0).has_default_from_expression()) {
+        if (generated && columns.columnSize() != 1) {
             badRequest("Generated-column builds require exactly one column");
         } else if (generated) {
             const auto& columnSetting = columns.column(0);

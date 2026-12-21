@@ -600,6 +600,35 @@ void CheckFillWaitsForVolatileWrite(bool commit) {
 } // namespace
 
 Y_UNIT_TEST_SUITE(DataShardFillIfUnset) {
+    Y_UNIT_TEST_TWIN(GeneratedScanRejectsMixedColumnBuilds, ExpressionFirst) {
+        TGeneratedColumnScanTest test;
+        auto request = test.MakeScan();
+        auto* settings = request->Record.MutableColumnBuildSettings();
+        settings->mutable_column(0)->mutable_default_from_literal()->mutable_value()->set_uint32_value(777);
+        auto* literal = settings->add_column();
+        literal->SetColumnId(4);
+        literal->SetColumnName("b");
+        literal->mutable_default_from_literal()->mutable_type()->set_type_id(Ydb::Type::UINT32);
+        literal->mutable_default_from_literal()->mutable_value()->set_uint32_value(999);
+        if (!ExpressionFirst) {
+            settings->mutable_column()->SwapElements(0, 1);
+        }
+        // A valid snapshot lets a misclassified request reach the ordinary scan.
+        const auto snapshot = test.TakeSnapshot();
+        request->Record.SetSnapshotStep(snapshot.Step);
+        request->Record.SetSnapshotTxId(snapshot.TxId);
+        ui32 uploads = 0;
+        auto observeUploads = test.Runtime.AddObserver<TUpload>([&](const auto&) {
+            ++uploads;
+        });
+        const auto response = test.SendAndWait(std::move(request));
+        UNIT_ASSERT_VALUES_EQUAL_C(response.GetStatus(), NKikimrIndexBuilder::BAD_REQUEST, response.DebugString());
+        UNIT_ASSERT_STRING_CONTAINS(response.DebugString(), "Generated-column builds require exactly one column");
+        UNIT_ASSERT_VALUES_EQUAL(uploads, 0u);
+        UNIT_ASSERT(!test.FirstShard().GetScanManager().Has(TGeneratedColumnScanTest::BuildId));
+        test.ExpectRows({{100, std::nullopt}});
+    }
+
     Y_UNIT_TEST_TWIN(GeneratedScanRejectsChangedDependencies, Reordered) {
         TGeneratedColumnScanTest test;
         ui32 uploads = 0;

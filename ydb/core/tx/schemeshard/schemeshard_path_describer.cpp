@@ -1930,13 +1930,13 @@ static void CompactIndexImplTableDescriptions(NKikimrSchemeOp::TTableDescription
     for (auto& index : *table.MutableTableIndexes()) {
         for (auto& implTable : *index.MutableIndexImplTableDescriptions()) {
             // Nested descriptions need only the key columns for converting split boundaries.
+            auto& columns = *implTable.MutableColumns();
             if (!implTable.SplitBoundarySize()) {
-                implTable.ClearColumns();
+                columns.erase(columns.begin(), columns.end());
                 continue;
             }
 
             const THashSet<ui32> keyIds(implTable.GetKeyColumnIds().begin(), implTable.GetKeyColumnIds().end());
-            auto& columns = *implTable.MutableColumns();
             columns.erase(std::remove_if(columns.begin(), columns.end(), [&](const auto& column) {
                 return !keyIds.contains(column.GetId());
             }), columns.end());

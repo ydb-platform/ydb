@@ -132,14 +132,11 @@ private:
                 .Offset = InitialReadOffset,
                 .Count = cmdRead.HasCount() ? static_cast<ui32>(cmdRead.GetCount()) : std::numeric_limits<ui32>::max(),
                 .LastOffset = cmdRead.GetLastOffset() > 0 ? static_cast<ui64>(cmdRead.GetLastOffset()) : 0,
-<<<<<<< HEAD
                 .PartNo = 0,
                 .Size = static_cast<ui64>(proxyEvent->Response->ByteSize()),
                 .IsInternal = false,
                 .ReplyTo = TActorId{},
-=======
                 .SupportedBatchCodecs = SupportedBatchCodecs,
->>>>>>> f4afded291a (LOGBROKER-10406 Add new batching api (#61504))
                 .ResponseActor = SelfId(),
                 .Event = std::move(proxyEvent)}));
             return;

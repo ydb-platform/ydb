@@ -30,13 +30,8 @@ TPartitionActor::TPartitionActor(
         const TString& session, const TPartitionId& partition, const ui32 generation, const ui32 step,
         const ui64 tabletID, const TTopicCounters& counters,
         const TString& clientDC, bool rangesMode, const NPersQueue::TTopicConverterPtr& topic, const TString& database,
-<<<<<<< HEAD
         bool directRead, bool useMigrationProtocol, ui32 maxTimeLagMs, ui64 readTimestampMs, const TTopicHolder::TPtr& topicHolder,
-        const std::unordered_set<ui64>& notCommitedToFinishParents, ui64 partitionMaxInFlightBytes, bool canReadBatches
-=======
-        bool directRead, EProtocol protocol, ui32 maxTimeLagMs, ui64 readTimestampMs, const TTopicHolder::TPtr& topicHolder,
         const std::unordered_set<ui64>& notCommitedToFinishParents, ui64 partitionMaxInFlightBytes, const THashSet<i32>& supportedBatchCodecs
->>>>>>> f4afded291a (LOGBROKER-10406 Add new batching api (#61504))
 )
     : ParentId(parentId)
     , ClientId(clientId)
@@ -636,22 +631,12 @@ bool FillBatchedData(
             }
         }
 
-<<<<<<< HEAD
-        auto* message = currentBatch->add_message_data();
-
-        message->set_seq_no(r.GetSeqNo());
-        message->set_offset(r.GetOffset());
-        message->set_data(proto.GetData());
-        message->set_uncompressed_size(r.GetUncompressedSize());
         if constexpr (UseMigrationProtocol) {
-=======
-        if constexpr (Protocol == EProtocol::PQv1) {
             auto* message = currentBatch->add_message_data();
             message->set_seq_no(r.GetSeqNo());
             message->set_offset(r.GetOffset());
             message->set_data(proto.GetData());
             message->set_uncompressed_size(r.GetUncompressedSize());
->>>>>>> f4afded291a (LOGBROKER-10406 Add new batching api (#61504))
             message->set_create_timestamp_ms(r.GetCreateTimestampMS());
 
             message->set_explicit_hash(r.GetExplicitHash());

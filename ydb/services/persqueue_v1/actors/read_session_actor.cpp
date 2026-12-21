@@ -6,11 +6,8 @@
 
 #include <ydb/core/persqueue/public/constants.h>
 #include <ydb/library/persqueue/topic_parser/counters.h>
-<<<<<<< HEAD
 #include <ydb/library/persqueue/topic_parser/topic_parser.h>
-=======
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/codecs.h>
->>>>>>> f4afded291a (LOGBROKER-10406 Add new batching api (#61504))
 
 #include <library/cpp/protobuf/util/repeated_field_utils.h>
 #include <library/cpp/random_provider/random_provider.h>
@@ -1420,13 +1417,8 @@ void TReadSessionActor<UseMigrationProtocol>::Handle(TEvPersQueue::TEvLockPartit
     const TActorId actorId = ctx.Register(new TPartitionActor(
         ctx.SelfID, ClientId, ClientPath, Cookie, Session, partitionId, record.GetGeneration(),
         record.GetStep(), record.GetTabletId(), it->second, ClientDC, RangesMode,
-<<<<<<< HEAD
         converterIter->second, database, DirectRead, UseMigrationProtocol, maxLag, readTimestampMs,
-        topic, notCommitedToFinishParents, PartitionMaxInFlightBytes, BatchingSupported));
-=======
-        converterIter->second, database, DirectRead, Protocol, maxLag, readTimestampMs,
         topic, notCommitedToFinishParents, PartitionMaxInFlightBytes, SupportedBatchCodecs));
->>>>>>> f4afded291a (LOGBROKER-10406 Add new batching api (#61504))
 
     if (SessionsActive) {
         PartsPerSession.DecFor(Partitions.size(), 1);

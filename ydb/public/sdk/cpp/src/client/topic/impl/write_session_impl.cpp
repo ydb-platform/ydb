@@ -677,8 +677,6 @@ void TWriteSessionImpl::DeleteTx(const TTransactionId& txId)
 }
 
 void TWriteSessionImpl::WriteInternal(TContinuationToken&&, TWriteMessage&& message) {
-<<<<<<< HEAD
-=======
     if (message.Codec && IsBatchCodec(*message.Codec)) {
         with_lock(Lock) {
             CloseImpl(EStatus::BAD_REQUEST, "Writing pre-encoded batches through TWriteMessage is not supported");
@@ -686,15 +684,6 @@ void TWriteSessionImpl::WriteInternal(TContinuationToken&&, TWriteMessage&& mess
         return;
     }
 
-    auto issues = ValidateDeferredPublicationMessage(message);
-    if (!issues.Empty()) {
-        with_lock(Lock) {
-            CloseImpl(EStatus::BAD_REQUEST, std::move(issues));
-        }
-        return;
-    }
-
->>>>>>> f4afded291a (LOGBROKER-10406 Add new batching api (#61504))
     TInstant createdAtValue = message.CreateTimestamp_.value_or(TInstant::Now());
     bool readyToAccept = false;
     size_t bufferSize = message.Data.size();
@@ -1379,22 +1368,6 @@ void TWriteSessionImpl::CompressImpl(TBlock&& block_) {
                    client = Client]() mutable {
         Y_ABORT_UNLESS(!blockPtr->Compressed);
 
-<<<<<<< HEAD
-        const ICodec* codecImpl = TCodecMap::GetTheCodecMap().GetOrThrow(static_cast<ui32>(codec));
-        TWriteBlockCompression compression{
-            .Codec = codec,
-            .Payloads = blockPtr->OriginalDataRefs,
-            .CreatedAt = blockPtr->CreatedAt,
-            .MessageKeys = blockPtr->MessageKeys,
-            .Data = blockPtr->Data,
-            .CodecID = blockPtr->CodecID,
-            .Compressed = blockPtr->Compressed,
-            .BaseSequence = baseSequence,
-            .BatchInnerCodec = batchInnerCodec,
-            .CompressionLevel = level,
-        };
-        codecImpl->CompressWriteBlock(compression);
-=======
         if (codec != ECodec::RAW) {
             const ICodec* codecImpl = TCodecMap::GetTheCodecMap().GetOrThrow(static_cast<ui32>(codec));
             TWriteBlockCompression compression{
@@ -1411,16 +1384,9 @@ void TWriteSessionImpl::CompressImpl(TBlock&& block_) {
                 .MessageMetadata = blockPtr->MessageMetadata,
                 .MessageSeqNos = blockPtr->MessageSeqNos,
             };
-            if (timing) {
-                timing->OnStarted();
-            }
             codecImpl->CompressWriteBlock(compression);
-            if (timing) {
-                timing->OnFinished();
-            }
         }
         blockPtr->MessageMetadata.clear();
->>>>>>> f4afded291a (LOGBROKER-10406 Add new batching api (#61504))
         if (auto self = cbContext->LockShared()) {
             self->OnCompressed(std::move(*blockPtr), isSyncCompression);
         }
@@ -1722,26 +1688,7 @@ bool TWriteSessionImpl::TxIsChanged(const Ydb::Topic::StreamWriteMessage_WriteRe
 
     Y_ABORT_UNLESS(!OriginalMessagesToSend.empty());
 
-<<<<<<< HEAD
     return GetTransactionId(*writeRequest) != GetTransactionId(OriginalMessagesToSend.front().Tx);
-=======
-    return GetTransactionId(*writeRequest) != GetTransactionId(OriginalMessagesToSend.front().WriteContext);
-}
-
-bool TWriteSessionImpl::DeferredPublishIsChanged(const Ydb::Topic::StreamWriteMessage_WriteRequest& writeRequest) const
-{
-    Y_ABORT_UNLESS(Lock.IsLocked());
-
-    if (!HasWriteRequestData(writeRequest)) {
-        return false;
-    }
-
-    Y_ABORT_UNLESS(!OriginalMessagesToSend.empty());
-
-    return DeferredPublishIdentityChanged(
-        writeRequest,
-        OriginalMessagesToSend.front().WriteContext);
->>>>>>> f4afded291a (LOGBROKER-10406 Add new batching api (#61504))
 }
 
 void TWriteSessionImpl::SendBatchBlock(
@@ -1766,26 +1713,16 @@ void TWriteSessionImpl::SendBatchBlock(
     }
 
     const auto& firstMessage = batchMessages.front();
-<<<<<<< HEAD
-    auto* msgData = writeRequest->add_messages();
-
     if (firstMessage.Tx) {
         writeRequest->mutable_tx()->set_id(firstMessage.Tx->TxId);
         writeRequest->mutable_tx()->set_session(firstMessage.Tx->SessionId);
     }
 
-    msgData->set_seq_no(static_cast<i64>(GetSeqNoImpl(batchMessages.back().Id)));
-    *msgData->mutable_created_at() =
-=======
-    if (!HasWriteRequestData(*writeRequest)) {
-        SetWriteContext(*writeRequest, firstMessage.WriteContext);
-    }
     auto* encodedBatch = writeRequest->add_encoded_batch();
     encodedBatch->set_min_seq_no(static_cast<i64>(GetSeqNoImpl(firstMessage.Id)));
     encodedBatch->set_max_seq_no(static_cast<i64>(GetSeqNoImpl(batchMessages.back().Id)));
     encodedBatch->set_messages_count(static_cast<i64>(batchMessages.size()));
     *encodedBatch->mutable_created_at() =
->>>>>>> f4afded291a (LOGBROKER-10406 Add new batching api (#61504))
         ::google::protobuf::util::TimeUtil::MillisecondsToTimestamp(firstMessage.CreatedAt.MilliSeconds());
 
     for (const auto& key : block.PartitionKeysSample) {
@@ -1812,12 +1749,6 @@ void TWriteSessionImpl::SendStandardBlock(
         Y_ABORT_UNLESS(!OriginalMessagesToSend.empty());
 
         auto& message = OriginalMessagesToSend.front();
-<<<<<<< HEAD
-=======
-        if (!HasWriteRequestData(*writeRequest)) {
-            SetWriteContext(*writeRequest, message.WriteContext);
-        }
->>>>>>> f4afded291a (LOGBROKER-10406 Add new batching api (#61504))
         auto* msgData = writeRequest->add_messages();
 
         if (message.Tx) {

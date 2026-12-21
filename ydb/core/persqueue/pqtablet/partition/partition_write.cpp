@@ -367,25 +367,7 @@ void TPartition::AnswerCurrentWrites(const TActorContext& ctx) {
                     SourceIdStorage.RegisterSourceId(s, storedSeqNo, storedOffset, CurrentTimestamp, producerEpoch);
                 } else if (const auto& hbVersion = writeResponse.Msg.HeartbeatVersion) {
                     SourceIdStorage.RegisterSourceId(s, it->second.Updated(
-<<<<<<< HEAD
-                        seqNo, offset, CurrentTimestamp, THeartbeat{*hbVersion, writeResponse.Msg.Data}, producerEpoch));
-=======
                         storedSeqNo, storedOffset, CurrentTimestamp, THeartbeat{*hbVersion, writeResponse.Msg.Data}, producerEpoch));
-                } else if (const auto& scVersion = writeResponse.Msg.SchemaChangeVersion) {
-                    // Snapshot committed before RegisterSourceId: that call can advance
-                    // GetCommittedSchemaChangeVersion() (e.g. last source to reach quorum),
-                    // which must not flip the SeqNo-bump vs defer decision mid-way.
-                    scCommittedForDecision = Max(LastEmittedSchemaChange, SourceIdStorage.GetCommittedSchemaChangeVersion());
-                    if (*scVersion > *scCommittedForDecision) {
-                        // Persist LastSchemaChange without bumping SeqNo until the write is actually ACKed.
-                        SourceIdStorage.RegisterSourceId(s, it->second.Updated(
-                            TSchemaChangeInfo{*scVersion, writeResponse.Msg.Data}, storedSeqNo));
-                    } else {
-                        SourceIdStorage.RegisterSourceId(s, it->second.Updated(
-                            storedSeqNo, storedOffset, CurrentTimestamp,
-                            TSchemaChangeInfo{*scVersion, writeResponse.Msg.Data}, producerEpoch));
-                    }
->>>>>>> f4afded291a (LOGBROKER-10406 Add new batching api (#61504))
                 } else {
                     SourceIdStorage.RegisterSourceId(s, it->second.Updated(
                         storedSeqNo, storedOffset, CurrentTimestamp, producerEpoch));

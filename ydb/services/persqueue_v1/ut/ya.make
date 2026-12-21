@@ -58,18 +58,11 @@ PEERDIR(
     ydb/public/sdk/cpp/src/client/persqueue_public
     ydb/public/sdk/cpp/src/client/table
     ydb/public/sdk/cpp/src/client/topic
-<<<<<<< HEAD
     ydb/public/sdk/cpp/src/client/coordination
     ydb/public/sdk/cpp/src/client/rate_limiter
     ydb/public/sdk/cpp/src/client/proto
     ydb/services/persqueue_v1
-=======
-    ydb/public/sdk/cpp/src/client/topic/ut/ut_utils
-    ydb/public/sdk/cpp/src/client/types
     ydb/public/sdk/cpp/src/library/kafka
-    ydb/public/sdk/cpp/src/library/persqueue/obfuscate
-    ydb/services/persqueue_v1/actors
->>>>>>> f4afded291a (LOGBROKER-10406 Add new batching api (#61504))
 )
 
 YQL_LAST_ABI_VERSION()

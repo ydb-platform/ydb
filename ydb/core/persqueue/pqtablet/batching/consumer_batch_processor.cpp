@@ -8,12 +8,9 @@
 
 #include <utility>
 
-<<<<<<< HEAD
-=======
 #include <util/generic/strbuf.h>
 #include <util/string/builder.h>
 
->>>>>>> f4afded291a (LOGBROKER-10406 Add new batching api (#61504))
 #define YDB_LOG_THIS_FILE_COMPONENT Service
 
 namespace NKikimr::NPQ::NBatching {

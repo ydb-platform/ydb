@@ -84,7 +84,8 @@ TVector<TReadResult> TKafkaBatchCutter::Cut(const TBatchCutterData& data, const 
         }
 
         const auto& record = batch.Records[i];
-        const ui64 seqNo = NKafka::GetRecordSeqNo(batch, i, record);
+        const auto ydbSeqNo = NKafka::GetYdbRecordSeqNo(record);
+        const ui64 seqNo = ydbSeqNo.value_or(NKafka::GetRecordSeqNo(batch, i, record));
         TReadResult item = data.ReadResult;
         item.SetOffset(offset);
         item.SetSeqNo(seqNo);
@@ -95,68 +96,28 @@ TVector<TReadResult> TKafkaBatchCutter::Cut(const TBatchCutterData& data, const 
         NKikimrPQClient::TDataChunk itemChunk = dataChunk;
         itemChunk.SetSeqNo(seqNo);
         itemChunk.SetCodec(codec);
-<<<<<<< HEAD
         if (record.Value) {
             itemChunk.SetData(CompressPayload(TStringBuf(record.Value->data(), record.Value->size()), codec));
         } else {
             itemChunk.ClearData();
-=======
-
-        const ui64 baseOffset = data.ReadResult.GetOffset();
-        for (size_t i = 0; i < batch.Records.size(); ++i) {
-            auto offset = TryRecordOffset(baseOffset, batch.Records[i].OffsetDelta, data.ReadResult.GetOffset());
-            if (!offset) {
-                return std::unexpected(std::move(offset).error());
-            }
-            if (*offset < readStartOffset) {
+        }
+        itemChunk.ClearMessageMeta();
+        for (const auto& header : record.Headers) {
+            if (NKafka::IsYdbSeqNoHeader(header)) {
                 continue;
             }
-
-            const auto& record = batch.Records[i];
-            const auto ydbSeqNo = NKafka::GetYdbRecordSeqNo(record);
-            const ui64 seqNo = ydbSeqNo.value_or(NKafka::GetRecordSeqNo(batch, i, record));
-
-            TReadResult item(itemTemplate);
-            item.SetOffset(*offset);
-            item.SetSeqNo(seqNo);
-
-            itemChunk.SetSeqNo(seqNo);
-            if (record.Value) {
-                itemChunk.SetData(CompressPayload(TStringBuf(record.Value->data(), record.Value->size()), codec));
-            } else {
-                itemChunk.ClearData();
+            auto* meta = itemChunk.AddMessageMeta();
+            if (header.Key) {
+                meta->set_key(header.Key->data(), header.Key->size());
             }
-            itemChunk.ClearMessageMeta();
-            for (const auto& header : record.Headers) {
-                if (NKafka::IsYdbSeqNoHeader(header)) {
-                    continue;
-                }
-                auto* meta = itemChunk.AddMessageMeta();
-                if (header.Key) {
-                    meta->set_key(header.Key->data(), header.Key->size());
-                }
-                if (header.Value) {
-                    meta->set_value(header.Value->data(), header.Value->size());
-                }
+            if (header.Value) {
+                meta->set_value(header.Value->data(), header.Value->size());
             }
-            if (record.Key) {
-                auto* meta = itemChunk.AddMessageMeta();
-                meta->set_key(MESSAGE_ATTRIBUTE_KEY);
-                meta->set_value(record.Key->data(), record.Key->size());
-            }
-            TString serializedChunk;
-            Y_PROTOBUF_SUPPRESS_NODISCARD itemChunk.SerializeToString(&serializedChunk);
-            item.SetData(std::move(serializedChunk));
-
-            if (record.Key) {
-                item.SetPartitionKey(TString(record.Key->data(), record.Key->size()));
-            }
-            const i64 timestamp = NKafka::GetRecordTimestamp(batch.BaseTimestamp, record.TimestampDelta);
-            if (timestamp > 0) {
-                item.SetCreateTimestampMS(timestamp);
-            }
-            result.push_back(std::move(item));
->>>>>>> f4afded291a (LOGBROKER-10406 Add new batching api (#61504))
+        }
+        if (record.Key) {
+            auto* meta = itemChunk.AddMessageMeta();
+            meta->set_key(MESSAGE_ATTRIBUTE_KEY);
+            meta->set_value(record.Key->data(), record.Key->size());
         }
         TString serializedChunk;
         Y_ENSURE(itemChunk.SerializeToString(&serializedChunk));

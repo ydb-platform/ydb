@@ -19,14 +19,11 @@ struct TReadProcessingContext {
     ui64 Offset = 0;
     ui32 Count = std::numeric_limits<ui32>::max();
     ui64 LastOffset = 0;
-<<<<<<< HEAD
     ui16 PartNo = 0;
     ui64 Size = 0;
     bool IsInternal = false;
     NActors::TActorId ReplyTo;
-=======
     THashSet<i32> SupportedBatchCodecs;
->>>>>>> f4afded291a (LOGBROKER-10406 Add new batching api (#61504))
     NActors::TActorId ResponseActor;
     THolder<NActors::IEventBase> Event;
 };

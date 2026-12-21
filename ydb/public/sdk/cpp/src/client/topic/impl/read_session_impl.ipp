@@ -36,46 +36,6 @@
 
 namespace NYdb::inline Dev::NTopic {
 
-<<<<<<< HEAD
-namespace {
-
-using NKafka::ReadKafkaBatchHeader;
-
-size_t GetReadMessageCount(const Ydb::Topic::StreamReadMessage_ReadResponse_MessageData& messageData, int32_t codec) {
-    const auto& dataBytes = messageData.data();
-
-    switch (codec) {
-        case Ydb::Topic::CODEC_KAFKA_BATCH:
-            if (const auto header = NKafka::ReadKafkaBatchHeader(dataBytes)) {
-                return static_cast<size_t>(header->RecordsCount);
-            }
-            return 1;
-        default:
-            return 1;
-    }
-}
-
-} // namespace
-=======
-inline void CountDeliveredMessages(const TReadSessionEvent::TDataReceivedEvent& event) {
-    const auto& partitionStream = static_cast<const TPartitionStreamImpl<false>&>(*event.GetPartitionSession());
-    if (const auto& metricsTopic = partitionStream.GetMetricsTopic()) {
-        metricsTopic->DeliveredMessages.Add(event.GetLogicalMessagesCount());
-    }
-}
-
-inline void CountDeliveredMessages(const TReadSessionEvent::TEvent& event) {
-    if (const auto* data = std::get_if<TReadSessionEvent::TDataReceivedEvent>(&event)) {
-        CountDeliveredMessages(*data);
-    }
-}
-
-inline void CountDeliveredMessages(const std::vector<TReadSessionEvent::TEvent>& events) {
-    for (const auto& event : events) {
-        CountDeliveredMessages(event);
-    }
-}
->>>>>>> f4afded291a (LOGBROKER-10406 Add new batching api (#61504))
 
 static const bool RangesMode = !std::string{std::getenv("PQ_OFFSET_RANGES_MODE") ? std::getenv("PQ_OFFSET_RANGES_MODE") : ""}.empty();
 static const bool ExperimentalDirectRead = !std::string{std::getenv("PQ_EXPERIMENTAL_DIRECT_READ") ? std::getenv("PQ_EXPERIMENTAL_DIRECT_READ") : ""}.empty();
@@ -3776,12 +3736,7 @@ void TDataDecompressionInfo<UseMigrationProtocol>::TDecompressionTask::operator(
                             && batchCodec != Ydb::Topic::CODEC_UNSPECIFIED
                         ) {
                             const ICodec* codecImpl = TCodecMap::GetTheCodecMap().GetOrThrow(static_cast<ui32>(batch.codec()));
-<<<<<<< HEAD
-                            codecResult = codecImpl->DecompressData(data.data());
-=======
-                            auto timer = TReaderDecompressionMetrics::TTask::TimeCodec(timings, batch.codec());
                             codecResult = codecImpl->DecompressData(*payload);
->>>>>>> f4afded291a (LOGBROKER-10406 Add new batching api (#61504))
                         } else {
                             codecResult.Messages.push_back(TDecompressedMessage{
                                 .Data = std::string(*payload),
@@ -3795,14 +3750,6 @@ void TDataDecompressionInfo<UseMigrationProtocol>::TDecompressionTask::operator(
 
                 if (auto session = parent->CbContext->LockShared()) {
                     session->GetLog() << TLOG_INFO << "Error decompressing data: " << CurrentExceptionMessage();
-<<<<<<< HEAD
-=======
-                    if constexpr (!UseMigrationProtocol) {
-                        if (session->ReaderMetrics) {
-                            session->ReaderMetrics->GetBufferMetrics().DropUndecoded(parent.get(), batch.codec(), *payload);
-                        }
-                    }
->>>>>>> f4afded291a (LOGBROKER-10406 Add new batching api (#61504))
                 }
 
                 if (codecResult.Messages.empty()) {

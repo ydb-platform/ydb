@@ -3,6 +3,7 @@
 #include <library/cpp/streams/zstd/zstd.h>
 
 #include <array>
+#include <bit>
 #include <limits>
 
 #include <util/stream/mem.h>
@@ -1080,6 +1081,10 @@ std::optional<TKafkaBatchHeader> ReadKafkaBatchHeader(TStringBuf data, TKafkaVer
     } catch (const yexception&) {
         return std::nullopt;
     }
+}
+
+i64 GetRecordTimestamp(i64 baseTimestamp, i64 timestampDelta) {
+    return std::bit_cast<i64>(static_cast<ui64>(baseTimestamp) + static_cast<ui64>(timestampDelta));
 }
 
 ui64 GetRecordSeqNo(const TKafkaRecordBatch& batch, size_t recordIndex, const TKafkaRecord& record) {

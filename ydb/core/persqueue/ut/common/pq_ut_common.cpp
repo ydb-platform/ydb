@@ -1374,17 +1374,12 @@ void BeginCmdRead(const TPQCmdReadSettings& settings, TTestContext& tc)
     read->SetClientId(settings.User);
     read->SetCount(settings.Count);
     read->SetBytes(settings.Size);
-<<<<<<< HEAD
     if (!settings.OmitReadToBlobEndField) {
         read->SetReadToBlobEnd(settings.ReadToBlobEnd);
     }
-    read->SetCanReadBatches(settings.CanReadBatches);
-=======
-    read->SetReadToBlobEnd(settings.ReadToBlobEnd);
     for (const auto codec : settings.SupportedBatchCodecs) {
         read->AddSupportedBatchCodecs(codec);
     }
->>>>>>> f4afded291a (LOGBROKER-10406 Add new batching api (#61504))
     if (settings.MaxTimeLagMs > 0) {
         read->SetMaxTimeLagMs(settings.MaxTimeLagMs);
     }

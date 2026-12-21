@@ -1,5 +1,4 @@
 #include "persqueue_utils.h"
-#include "fill_batched_data_offset.h"
 
 #include <ydb/core/base/path.h>
 #include <ydb/core/protos/grpc_pq_old.pb.h>
@@ -205,7 +204,7 @@ void AddTopicReadResult(Ydb::Topic::StreamReadMessage_ReadResponse_Batch* batch,
                         const NKikimrClient::TCmdReadResult_TResult& result,
                         const NKikimrPQClient::TDataChunk& data) {
     if (NYdb::NTopic::IsBatchCodec(static_cast<NYdb::NTopic::ECodec>(batch->codec()))) {
-        const ui64 messageCount = BatchedResultMessageCount(result.GetLogicalMessageCount());
+        const ui64 messageCount = Max<ui64>(1, result.GetLogicalMessageCount());
         auto* encodedBatch = batch->add_encoded_batch();
         encodedBatch->set_uncompressed_size(result.GetUncompressedSize());
         encodedBatch->set_data(data.GetData());

@@ -829,6 +829,7 @@ void TController::EraseSchemaSyncOnDone(NIceDb::TNiceDb& db, TReplication& repli
     static constexpr TStringBuf notJoined = "Not replicated: DONE before the object joined";
     // A table whose initial scan was not confirmed may be incomplete on the replica: listed, unlinked from its target.
     static constexpr TStringBuf notScanned = "Replica may be incomplete: initial scan not confirmed at DONE";
+    static constexpr TStringBuf notAdopted = "Replica may not follow this source: DONE before its legacy target was adopted";
     const auto rid = replication.GetId();
     auto& state = replication.GetSchemaSync();
     // Table targets whose own initial sync or that of one of their index targets is not done.
@@ -870,12 +871,8 @@ void TController::EraseSchemaSyncOnDone(NIceDb::TNiceDb& db, TReplication& repli
     for (auto& [id, object] : state.Objects) {
         const auto* legacy = object.TargetId ? nullptr : legacyBySrcPath.Value(object.SrcPath, nullptr);
         if (legacy && legacy->GetKind() == object.Kind && CanonizePath(legacy->GetDstPath()) == CanonizePath(object.DstPath)) {
-            if (!unsyncedTables.contains(legacy->GetId())) {
-                EraseSchemaObject(db, rid, id);
-                continue;
-            }
-            object.State = ESchemaObjectState::Active;
-            object.Issue = TString(notScanned);
+            // Only adoption proves the legacy target follows this source rather than an earlier one at its path.
+            object.Issue = TString(notAdopted);
             PersistSchemaObject(db, rid, object);
             kept.emplace(id, std::move(object));
             continue;

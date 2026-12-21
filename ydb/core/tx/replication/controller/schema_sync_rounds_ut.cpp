@@ -689,7 +689,8 @@ Y_UNIT_TEST_SUITE(SchemaSyncRounds) {
     // The source was re-created while the old controller ran: the legacy target's changefeed is gone.
     // Without a persisted capability the stream probe would fail on the missing feed before adoption,
     // which the failed destination describe of the first walk defers past that walk.
-    Y_UNIT_TEST_TWIN(LegacyTargetOfRecreatedSourceIsDetached, UnknownCapability) {
+    // DONE while the describe still fails keeps the unadopted row listed: the legacy target follows the old table.
+    Y_UNIT_TEST_QUAD(LegacyTargetOfRecreatedSourceIsDetached, UnknownCapability, DoneWhileDeferred) {
         TSchemaSyncEnv env(false, LegacyFlags(), {CreateT1});
         env.ExecData(env.Source, R"(UPSERT INTO `/Root/src/t1` (key, value) VALUES (1u, "old"u);)");
         env.WaitFor([&] { return env.Read(env.Destination, "/Root/dst/t1") == R"([[[1u];["old"]]])"; }, "legacy replication");
@@ -702,9 +703,33 @@ Y_UNIT_TEST_SUITE(SchemaSyncRounds) {
             env.Exec(env.Source, CreateT1);
             env.ExecData(env.Source, R"(UPSERT INTO `/Root/src/t1` (key, value) VALUES (2u, "new"u);)");
         }, UnknownCapability ? "(UpdateRow 'SrcStreams s '('('SchemaChanges (Null))))" : "");
+        if (DoneWhileDeferred) {
+            // A confirmed scan: nothing else keeps the row listed at DONE.
+            env.LocalQuery(Sprintf(R"((
+                (let t '('('ReplicationId (Uint64 '%lu)) '('Id (Uint64 '%lu))))
+                (return (AsList (UpdateRow 'Targets t '('('InitialSyncDone (Bool 'true))))))
+            ))", env.GetReplicationId(), *legacy.begin()));
+        }
         auto gate = GateDestinationDescribe(env, "/Root/dst/t1");
-        gate.Fail->store(1);
+        gate.Fail->store(DoneWhileDeferred ? Max<ui32>() : 1);
         env.RebootController();
+
+        if (DoneWhileDeferred) {
+            env.WaitFor([&] {
+                const auto d = env.Describe();
+                return d.GetState().HasError() || (d.GetSchemaSync().GetInitialRoundDone() && d.GetSchemaSync().ObjectsSize() == 1);
+            }, "deferred adoption");
+            env.Exec(env.Destination, TStringBuilder() << "ALTER ASYNC REPLICATION `" << TSchemaSyncEnv::ReplicationPath
+                << "` SET (STATE = 'DONE', FAILOVER_MODE = 'FORCE');");
+            env.WaitFor([&] { return env.Describe().GetState().HasDone(); }, "done");
+            const auto d = env.Describe();
+            UNIT_ASSERT_VALUES_EQUAL_C(d.GetSchemaSync().ObjectsSize(), 1, d.ShortDebugString());
+            const auto& object = d.GetSchemaSync().GetObjects(0);
+            UNIT_ASSERT_C(!object.HasTargetId(), d.ShortDebugString());
+            UNIT_ASSERT_STRING_CONTAINS_C(object.GetIssue(), "DONE before its legacy target was adopted", d.ShortDebugString());
+            UNIT_ASSERT_VALUES_EQUAL(env.Read(env.Destination, "/Root/dst/t1"), R"([[[1u];["old"]]])");
+            return;
+        }
 
         // The stale target leaves; the kept unmarked destination blocks the new table's join.
         NKikimrReplication::TEvDescribeReplicationResult desc;

@@ -86,10 +86,12 @@ class TestS3ParquetPushdown:
 
     def test_s3_push_down_parquet_uuid_pragma_with_timestamp(self, s3, client, unique_prefix):
         uuid = "11111111-1111-4111-8111-111111111111"
-        table = pa.table({
-            'event_id': pa.array([self._yql_uuid_bytes(uuid)], type=pa.binary(16)),
-            'event_time': pa.array([86_400_000], type=pa.timestamp('ms')),
-        })
+        table = pa.table(
+            {
+                'event_id': pa.array([self._yql_uuid_bytes(uuid)], type=pa.binary(16)),
+                'event_time': pa.array([86_400_000], type=pa.timestamp('ms')),
+            }
+        )
         filename = 'uuid_pragma_with_timestamp.parquet'
         conn = self.setup_s3_and_connection(s3, client, unique_prefix, filename, table)
         sql = f'''
@@ -115,8 +117,7 @@ class TestS3ParquetPushdown:
             assert ("event_id" in pushed_filter) == (uuid_setting == 'true'), source
 
         uuid_only_pragmas = (
-            'PRAGMA s3.UsePredicatePushdown = "false";\n'
-            'PRAGMA s3.UseUuidPredicatePushdown = "true";\n'
+            'PRAGMA s3.UsePredicatePushdown = "false";\n' 'PRAGMA s3.UseUuidPredicatePushdown = "true";\n'
         )
         source = self._explain_s3_source(client, uuid_only_pragmas + sql.replace(' AND ', ' OR '))
         assert "Filter" not in source, source
@@ -131,10 +132,12 @@ class TestS3ParquetPushdown:
         assert "Filter" not in source, source
 
     def test_s3_push_down_parquet_uuid_nullable(self, s3, client, unique_prefix):
-        table = pa.table({
-            'event_id': pa.array([None, bytes(16)], type=pa.binary(16)),
-            'attempt': pa.array([1, 2], type=pa.int32()),
-        })
+        table = pa.table(
+            {
+                'event_id': pa.array([None, bytes(16)], type=pa.binary(16)),
+                'attempt': pa.array([1, 2], type=pa.int32()),
+            }
+        )
         filename = 'uuid_nullable.parquet'
         conn = self.setup_s3_and_connection(s3, client, unique_prefix, filename, table)
         # Neither IS NULL nor an integer comparison requires a UUID literal.
@@ -147,8 +150,7 @@ class TestS3ParquetPushdown:
 
         for general, uuid in (('true', 'false'), ('false', 'true')):
             pragmas = (
-                f'PRAGMA s3.UsePredicatePushdown = "{general}";\n'
-                f'PRAGMA s3.UseUuidPredicatePushdown = "{uuid}";\n'
+                f'PRAGMA s3.UsePredicatePushdown = "{general}";\n' f'PRAGMA s3.UseUuidPredicatePushdown = "{uuid}";\n'
             )
             source = self._explain_s3_source(client, pragmas + sql)
             assert ("event_id" in source["Filter"]) == (uuid == 'true'), source
@@ -236,9 +238,7 @@ class TestS3ParquetPushdown:
 
         # With pushdown - should also return 0 rows
         query = client.execute(
-            'PRAGMA s3.UsePredicatePushdown = "true";\n'
-            'PRAGMA s3.UseUuidPredicatePushdown = "true";\n'
-            + sql
+            'PRAGMA s3.UsePredicatePushdown = "true";\n' 'PRAGMA s3.UseUuidPredicatePushdown = "true";\n' + sql
         )
         query.check()
         data = query.result_set(index=0, limit=1000)

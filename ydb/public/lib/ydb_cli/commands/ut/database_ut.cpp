@@ -32,6 +32,7 @@ public:
     TVector<Ydb::Cms::AlterDatabaseRequest> AlterAttempts;
     Ydb::Cms::CreateDatabaseRequest Create;
     Ydb::Cms::RemoveDatabaseRequest Remove;
+    TString RemoveConnectionDatabase;
     Ydb::Cms::AlterDatabaseRequest Alter;
     TString StatusPath;
 
@@ -108,10 +109,14 @@ public:
         return grpc::Status::OK;
     }
 
-    grpc::Status RemoveDatabase(grpc::ServerContext*, const Ydb::Cms::RemoveDatabaseRequest* request,
+    grpc::Status RemoveDatabase(grpc::ServerContext* context, const Ydb::Cms::RemoveDatabaseRequest* request,
         Ydb::Cms::RemoveDatabaseResponse* response) override
     {
         Remove = *request;
+        const auto& metadata = context->client_metadata();
+        if (const auto it = metadata.find("x-ydb-database"); it != metadata.end()) {
+            RemoveConnectionDatabase.assign(it->second.data(), it->second.size());
+        }
         Success(response);
         return grpc::Status::OK;
     }
@@ -350,6 +355,16 @@ Y_UNIT_TEST_SUITE(DatabaseCommands) {
         UNIT_ASSERT_VALUES_EQUAL(request.serverless_resources().shared_database_path(), "/Root/shared");
         f.Run({"remove", "--database-path", "/Root/new"});
         UNIT_ASSERT_VALUES_EQUAL(f.Service.Remove.path(), "/Root/new");
+    }
+
+    Y_UNIT_TEST(RemoveWaitsOnServerWithoutChangingConnectionDatabase) {
+        TDatabaseFixture f;
+        f.Run({"remove", "--database-path", "/Root/orders", "--timeout", "30s"}, "/Root/orders");
+        UNIT_ASSERT_VALUES_EQUAL(f.Service.RemoveConnectionDatabase, "/Root/orders");
+        UNIT_ASSERT_VALUES_EQUAL(f.Service.Remove.path(), "/Root/orders");
+        const auto& params = f.Service.Remove.operation_params();
+        UNIT_ASSERT_VALUES_EQUAL(params.operation_mode(), Ydb::Operations::OperationParams::SYNC);
+        UNIT_ASSERT_VALUES_EQUAL(params.operation_timeout().seconds(), 30);
     }
 
     Y_UNIT_TEST(RemoveRequiresExplicitTargetAndConfirmation) {

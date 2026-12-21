@@ -406,7 +406,11 @@ public:
     int Run(TConfig& config) override {
         auto driver = CreateDriver(config);
         NCms::TCmsClient client(driver);
-        const auto status = client.RemoveDatabase(TargetDatabase(config), FillSettings(NCms::TRemoveDatabaseSettings())).GetValueSync();
+        // The connection database may be the one being removed. Polling GetOperation
+        // through it can fail after a successful removal.
+        auto settings = FillSettings(NCms::TRemoveDatabaseSettings());
+        settings.UseSyncMode();
+        const auto status = client.RemoveDatabase(TargetDatabase(config), settings).GetValueSync();
         NStatusHelpers::ThrowOnErrorOrPrintIssues(status);
         return EXIT_SUCCESS;
     }

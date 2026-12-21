@@ -1432,6 +1432,49 @@ Y_UNIT_TEST_TWIN(SchemaRestrictionsAllowResetConsumerQuota, messages) {
     UNIT_ASSERT(!NPQ::GetConsumer(DescribeTabletConfig(runtime, path), "replication"));
 }
 
+Y_UNIT_TEST_TWIN(SchemaRestrictionsProtectTopicMetricsLevelPresence, hasMetricsLevel) {
+    auto setup = CreateRestrictedSetup("CoreRestrictedTopicMetricsLevelPresence");
+    auto& runtime = setup->GetRuntime();
+    const TString path = "/Root/topic_metrics_level_presence";
+    auto create = MakeCreateTopicRequest(path);
+    if (hasMetricsLevel) {
+        create.set_metrics_level(0);
+    }
+    AssertStatus(DoCreate(runtime, create), Ydb::StatusIds::SUCCESS);
+
+    Ydb::Topic::AlterTopicRequest add;
+    add.set_path(path);
+    add.add_add_consumers()->set_name("replication");
+    (*add.mutable_alter_attributes())["_ydb_replication_consumer"] = "replication";
+    AssertStatus(DoRestrictedAlter(runtime, add), Ydb::StatusIds::SUCCESS);
+
+    const auto before = DescribeTabletConfig(runtime, path);
+    UNIT_ASSERT_VALUES_EQUAL(before.HasMetricsLevel(), hasMetricsLevel);
+    UNIT_ASSERT_VALUES_EQUAL(before.GetMetricsLevel(), 0);
+    const auto* replication = NPQ::GetConsumer(before, "replication");
+    UNIT_ASSERT(replication);
+    UNIT_ASSERT(replication->GetType() == NKikimrPQ::TPQTabletConfig::CONSUMER_TYPE_REPLICATION);
+
+    // Both representations have the scalar value zero, but different metrics behavior.
+    Ydb::Topic::AlterTopicRequest change;
+    change.set_path(path);
+    if (hasMetricsLevel) {
+        change.mutable_reset_metrics_level();
+    } else {
+        change.set_set_metrics_level(0);
+    }
+    AssertStatus(DoRestrictedAlter(runtime, change), Ydb::StatusIds::PRECONDITION_FAILED,
+        "Client schema modifications are disabled for non-administrators");
+    const auto after = DescribeTabletConfig(runtime, path);
+    UNIT_ASSERT_VALUES_EQUAL(after.DebugString(), before.DebugString());
+
+    // The same request is valid for an administrator and changes only field presence.
+    AssertStatus(DoAlter(runtime, change), Ydb::StatusIds::SUCCESS);
+    const auto changed = DescribeTabletConfig(runtime, path);
+    UNIT_ASSERT_VALUES_EQUAL(changed.HasMetricsLevel(), !hasMetricsLevel);
+    UNIT_ASSERT_VALUES_EQUAL(changed.GetMetricsLevel(), 0);
+}
+
 } // Y_UNIT_TEST_SUITE(SchemaOps)
 
 namespace {

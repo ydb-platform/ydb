@@ -2,6 +2,7 @@
 
 #include "schemeshard__dispatch_op.h"
 #include "schemeshard__op_traits.h"
+#include "schemeshard__operation_common.h"
 #include "schemeshard__operation_db_changes.h"
 #include "schemeshard__operation_memory_changes.h"
 #include "schemeshard__operation_part.h"
@@ -238,12 +239,6 @@ bool IsAsyncReplicationFeed(const NKikimrSchemeOp::TCdcStreamDescription& desc) 
     });
 }
 
-bool IsAsyncReplicationFeed(const TPath& path) {
-    return path.IsResolved()
-        && path.Base()->PathType == NKikimrSchemeOp::EPathTypeCdcStream
-        && path.Base()->UserAttrs->Attrs.contains(ATTR_ASYNC_REPLICATION);
-}
-
 // The replication controller's own changefeed operations, which it issues over the public API
 // with the replication's credentials. The topic side exempts the same marker when reading and
 // committing, in TReadInitAndAuthActor.
@@ -254,13 +249,13 @@ bool IsAsyncReplicationOperation(const NKikimrSchemeOp::TModifyScheme& tx, TSche
         return IsAsyncReplicationFeed(tx.GetCreateCdcStream().GetStreamDescription());
     case NKikimrSchemeOp::ESchemeOpAlterCdcStream: {
         const auto& op = tx.GetAlterCdcStream();
-        return IsAsyncReplicationFeed(workingDir.Child(op.GetTableName()).Child(op.GetStreamName()));
+        return NSchemeShard::IsAsyncReplicationFeed(workingDir.Child(op.GetTableName()).Child(op.GetStreamName()));
     }
     case NKikimrSchemeOp::ESchemeOpDropCdcStream: {
         const auto& op = tx.GetDropCdcStream();
         const auto table = workingDir.Child(op.GetTableName());
         return op.StreamNameSize() && AllOf(op.GetStreamName(), [&table](const auto& name) {
-            return IsAsyncReplicationFeed(table.Child(name));
+            return NSchemeShard::IsAsyncReplicationFeed(table.Child(name));
         });
     }
     case NKikimrSchemeOp::ESchemeOpAlterPersQueueGroup: {
@@ -273,7 +268,7 @@ bool IsAsyncReplicationOperation(const NKikimrSchemeOp::TModifyScheme& tx, TSche
         const auto topic = op.HasPathId()
             ? TPath::Init(ss->MakeLocalId(op.GetPathId()), ss)
             : workingDir.Child(op.GetName());
-        return IsAsyncReplicationFeed(topic.Parent());
+        return NSchemeShard::IsAsyncReplicationFeed(topic.Parent());
     }
     default:
         return false;

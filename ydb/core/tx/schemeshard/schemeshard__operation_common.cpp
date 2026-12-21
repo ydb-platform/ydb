@@ -1392,6 +1392,12 @@ void AbortUnsafeDropOperation(const TOperationId& opId, const TTxId& txId, TOper
     context.OnComplete.DoneOperation(opId);
 }
 
+bool IsAsyncReplicationFeed(const TPath& path) {
+    return path.IsResolved()
+        && path.Base()->PathType == NKikimrSchemeOp::EPathTypeCdcStream
+        && path.Base()->UserAttrs->Attrs.contains(ATTR_ASYNC_REPLICATION);
+}
+
 }
 }
 

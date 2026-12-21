@@ -776,10 +776,7 @@ public:
         if (AppData()->FeatureFlags.GetEnableClientSchemaRestrictions()
             && !IsClientSchemaModificationAllowed(AppData(), context.UserToken.Get()))
         {
-            const auto parent = path.Parent();
-            const bool replicationFeed = parent.IsResolved()
-                && parent.Base()->PathType == NKikimrSchemeOp::EPathTypeCdcStream
-                && parent.Base()->UserAttrs->Attrs.contains(ATTR_ASYNC_REPLICATION);
+            const bool replicationFeed = NSchemeShard::IsAsyncReplicationFeed(streamPath);
             if (!replicationFeed && !IsReplicationConsumerOnlyAlter(tabletConfig, newTabletConfig, *topic, *alterData, alter)) {
                 result->SetError(NKikimrScheme::StatusPreconditionFailed, ClientSchemaModificationsDisabled);
                 return result;
@@ -1522,9 +1519,11 @@ bool IsReplicationConsumerOnlyAlter(
     normalize(newConfig);
     google::protobuf::util::MessageDifferencer differencer;
     differencer.set_message_field_comparison(google::protobuf::util::MessageDifferencer::EQUIVALENT);
-    differencer.TreatAsMap(
-        NKikimrPQ::TPartitionConfig::descriptor()->FindFieldByName("ReadQuota"),
-        NKikimrPQ::TPartitionConfig::TReadQuota::descriptor()->FindFieldByName("ClientId"));
+    const auto* readQuotaField = NKikimrPQ::TPartitionConfig::descriptor()->FindFieldByName("ReadQuota");
+    const auto* clientIdField = NKikimrPQ::TPartitionConfig::TReadQuota::descriptor()->FindFieldByName("ClientId");
+    Y_ABORT_UNLESS(readQuotaField, "Missing NKikimrPQ.TPartitionConfig.ReadQuota field descriptor");
+    Y_ABORT_UNLESS(clientIdField, "Missing NKikimrPQ.TPartitionConfig.TReadQuota.ClientId field descriptor");
+    differencer.TreatAsMap(readQuotaField, clientIdField);
     return hasReplicationConsumer && differencer.Compare(oldConfig, newConfig);
 }
 

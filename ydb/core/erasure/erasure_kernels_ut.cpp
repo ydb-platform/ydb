@@ -28,8 +28,11 @@ TRope Fragmented(const TString& data) {
     return result;
 }
 
+// contiguous: every input is a single chunk, which lets the kernels take the
+// zero-copy fast path (whole buffers, nonzero offsets) instead of rope iteration.
 void CheckApi(EErasureBackend backend, TErasureType type, ui32 size, TErasureType::ECrcMode crc,
-        bool commonBlock = false) {
+        bool commonBlock = false, bool contiguous = false) {
+    const auto makeRope = [contiguous](const TString& s) { return contiguous ? TRope(s) : Fragmented(s); };
     UNIT_ASSERT(!commonBlock || crc == TErasureType::CrcModeNone);
     NPrivate::TMersenne64 random(82011);
     const TString data = GenerateRandomString(random, size);
@@ -42,11 +45,13 @@ void CheckApi(EErasureBackend backend, TErasureType type, ui32 size, TErasureTyp
         expected[part] = reference.Parts[part].OwnedString.ConvertToString();
     }
 
-    const TRope input = Fragmented(data);
-    for (bool incremental : {false, true}) {
+    const TRope input = makeRope(data);
+    // step 0: one call, otherwise the number of columns per call.
+    for (ui32 step : {0u, 1u, 3u}) {
+        const bool incremental = step;
         std::array<TRope, 10> storage;
         std::span<TRope> parts(storage.data(), count);
-        auto context = TErasureSplitContext::Init(columnBytes * 3);
+        auto context = TErasureSplitContext::Init(columnBytes * (step ? step : 1));
         ui32 calls = 0;
         const auto split = [&] {
             return commonBlock
@@ -89,7 +94,7 @@ void CheckApi(EErasureBackend backend, TErasureType type, ui32 size, TErasureTyp
                     std::span<TRope> parts(storage.data(), count);
                     for (ui32 part = 0; part < count; ++part) {
                         if (!(missing >> part & 1)) {
-                            parts[part] = Fragmented(expected[part].substr(offset, length));
+                            parts[part] = makeRope(expected[part].substr(offset, length));
                         }
                     }
                     TRope restored(TString("stale output"));
@@ -276,6 +281,18 @@ Y_UNIT_TEST_SUITE(ErasureKernels) {
             for (auto species : {TErasureType::Erasure4Plus2Block, TErasureType::Erasure8Plus2Block}) {
                 for (ui32 size : {0, 1, 31, 32, 79, 80, 127, 128, 129, 639, 640, 641, 4097}) {
                     CheckApi(backend, TErasureType(species), size, TErasureType::CrcModeNone);
+                }
+            }
+        }
+    }
+
+    Y_UNIT_TEST(ExplicitBackendsContiguousInput) {
+        // Sizes divisible by both block sizes (128 and 640) make every part one
+        // whole chunk; 641 and 4097 mix in padded parts and tails.
+        for (auto backend : Backends) {
+            for (auto species : {TErasureType::Erasure4Plus2Block, TErasureType::Erasure8Plus2Block}) {
+                for (ui32 size : {640, 1280, 4480, 641, 4097}) {
+                    CheckApi(backend, TErasureType(species), size, TErasureType::CrcModeNone, false, true);
                 }
             }
         }

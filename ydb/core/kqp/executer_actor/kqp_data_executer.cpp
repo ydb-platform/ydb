@@ -604,6 +604,10 @@ private:
 
         auto scriptExternalEffect = std::make_unique<TEvSaveScriptExternalEffectRequest>(requestContext->CustomerSuppliedId);
         for (const auto& transaction : Request.Transactions) {
+            // Row-only queries also need the node list and per-node User pool sizes.
+            if (transaction.Body->GetStageParallelism() != NKqpProto::TStageParallelism::DEFAULT) {
+                ResourceSnapshotRequired = true;
+            }
             for (const auto& secretName : transaction.Body->GetSecretNames()) {
                 SecretSnapshotRequired = true;
                 SecretNames.push_back(secretName);

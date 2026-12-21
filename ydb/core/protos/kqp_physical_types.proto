@@ -18,6 +18,16 @@ message TPartialQueryExecution {
     }
 }
 
+// Target tasks per node for parallel stages, independent of pipeline scheduling.
+message TStageParallelism {
+    enum EMode {
+        DEFAULT = 0; // Use the existing stage predictor.
+        MAXED = 1;   // One task per user-pool thread.
+        MAXED_MINUS_ONE = 2;
+        MAXED_MINUS_TWO = 3;
+    }
+}
+
 message TKqpPhyTableId {
     string Path = 1;
     uint64 OwnerId = 2;

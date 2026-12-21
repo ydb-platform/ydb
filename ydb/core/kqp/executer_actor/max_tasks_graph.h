@@ -31,6 +31,7 @@ public:
     enum EStageType : ui8 {
         FIXED, // fixed number of tasks
         COPY,  // copies number of tasks from one of previous stages
+        SHARDED, // shrink within a node, keeping a reader on every node with shards
         ANY,   // any number of tasks
     };
 

@@ -81,6 +81,10 @@ public:
         return Proto->GetEnablePartialQueryExecution();
     }
 
+    NKqpProto::TStageParallelism::EMode GetStageParallelism() const {
+        return Proto->GetStageParallelism();
+    }
+
     ui32 DqChannelVersion() const {
         return Proto->GetDqChannelVersion();
     }

@@ -1383,6 +1383,7 @@ private:
         txProto.SetType(GetPhyTxType(*txSettings.Type));
         txProto.SetEnablePartialQueryExecution(Config->EnablePartialQueryExecution.Get().GetOrElse(
             Config->GetEnablePartialQueryExecution()));
+        txProto.SetStageParallelism(Config->StageParallelism.Get().GetOrElse(Config->GetStageParallelism()));
 
         bool hasEffectStage = false;
         bool hasPqSources = false;

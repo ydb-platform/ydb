@@ -266,6 +266,43 @@ void TestPartialQueryExecution(ui32 channelVersion, bool fixedBuildSide) {
 } // namespace
 
 Y_UNIT_TEST_SUITE(KqpExecuter) {
+    Y_UNIT_TEST(StageParallelismSettings) {
+        using TMode = NKqpProto::TStageParallelism;
+        auto settings = TKikimrSettings().SetUseRealThreads(false);
+        settings.AppConfig.MutableTableServiceConfig()->SetStageParallelism(TMode::MAXED_MINUS_ONE);
+        TKikimrRunner kikimr(settings);
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        auto db = kikimr.RunCall([&] { return kikimr.GetQueryClient(); });
+        std::shared_ptr<const TPreparedQueryHolder> plan;
+        const auto observer = runtime.AddObserver<TEvKqp::TEvCompileResponse>([&](auto& ev) {
+            plan = ev->Get()->CompileResult->PreparedQuery;
+        });
+        auto execute = [&](const TString& pragma) {
+            plan.reset();
+            return kikimr.RunCall([&] {
+                return db.ExecuteQuery(pragma + "SELECT COUNT(*) FROM EightShard;",
+                    NYdb::NQuery::TTxControl::BeginTx().CommitTx()).ExtractValueSync();
+            });
+        };
+        auto check = [&](const TString& pragma, TMode::EMode mode) {
+            const auto result = execute(pragma);
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            UNIT_ASSERT(plan && plan->GetPhysicalQuery().TransactionsSize());
+            for (const auto& tx : plan->GetPhysicalQuery().GetTransactions()) {
+                UNIT_ASSERT(tx.GetStageParallelism() == mode);
+                UNIT_ASSERT(tx.GetEnablePartialQueryExecution() == NKqpProto::TPartialQueryExecution::DEFAULT);
+            }
+            return NYdb::FormatResultSetYson(result.GetResultSet(0));
+        };
+        const auto expected = check("", TMode::MAXED_MINUS_ONE);
+        UNIT_ASSERT_VALUES_EQUAL(check("PRAGMA ydb.StageParallelism = 'default';", TMode::DEFAULT), expected);
+        UNIT_ASSERT_VALUES_EQUAL(check("PRAGMA ydb.StageParallelism = 'MAXED';", TMode::MAXED), expected);
+        UNIT_ASSERT_VALUES_EQUAL(check("PRAGMA ydb.StageParallelism = 'maxed-2';", TMode::MAXED_MINUS_TWO), expected);
+        const auto invalid = execute("PRAGMA ydb.StageParallelism = 'maxed-3';");
+        UNIT_ASSERT(!invalid.IsSuccess());
+        UNIT_ASSERT_STRING_CONTAINS(invalid.GetIssues().ToString(), "Expected default, maxed, maxed-1 or maxed-2");
+    }
+
     Y_UNIT_TEST_TWIN(PartialQueryExecutionColumnScan, Separated) {
         using NScanPrivate::TEvScanExchange;
         using TMode = NKqpProto::TPartialQueryExecution;

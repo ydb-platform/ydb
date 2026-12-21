@@ -828,6 +828,7 @@ message TKqpPhyTx {
     uint32 DqChannelVersion = 11;
     bool HasPqSources = 12; // at least one stage has an external source of type "PqSource"
     TPartialQueryExecution.EMode EnablePartialQueryExecution = 13;
+    TStageParallelism.EMode StageParallelism = 14;
 }
 
 message TKqpTableInfo {

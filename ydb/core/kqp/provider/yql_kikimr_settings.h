@@ -80,6 +80,7 @@ public:
     NCommon::TConfSetting<bool, Static> EnableOrderPreservingLookupJoin;
     NCommon::TConfSetting<bool, Static> OptEnableParallelUnionAllConnectionsForExtend;
     NCommon::TConfSetting<NKqpProto::TPartialQueryExecution::EMode, Static> EnablePartialQueryExecution;
+    NCommon::TConfSetting<NKqpProto::TStageParallelism::EMode, Static> StageParallelism;
     NCommon::TConfSetting<ui32, Static> DqChannelVersion;
 
     NCommon::TConfSetting<bool, Static> DisableBlockExecution;

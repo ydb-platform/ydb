@@ -150,16 +150,35 @@ namespace NKikimr {
         ////////////////////////////////////////////////////////////////////////
         template<typename TEvent>
         bool CheckIfWriteAllowed(TAutoPtr<TEventHandle<TEvent>>& ev, const TActorContext& ctx) {
-            if (!SelfVDiskId.SameDisk(ev->Get()->Record.GetVDiskID())) {
+            const auto& record = ev->Get()->Record;
+            constexpr ui32 restoreSource = WriteSourceToProto(TWriteSource::BlobDepotRestore);
+            bool hasRestore = false;
+            bool hasOrdinary = false;
+            if constexpr (std::is_same_v<TEvent, TEvBlobStorage::TEvVMultiPut>) {
+                for (const auto& item : record.GetItems()) {
+                    hasRestore |= item.GetWriteSourceOp() == restoreSource;
+                    hasOrdinary |= item.GetWriteSourceOp() != restoreSource;
+                }
+            } else if constexpr (std::is_same_v<TEvent, TEvBlobStorage::TEvVPut> ||
+                    std::is_same_v<TEvent, TEvBlobStorage::TEvVBlock> ||
+                    std::is_same_v<TEvent, TEvBlobStorage::TEvVCollectGarbage>) {
+                hasRestore = record.GetWriteSourceOp() == restoreSource;
+            }
+            if (!SelfVDiskId.SameDisk(record.GetVDiskID())) {
                 ReplyError(NKikimrProto::RACE, "group generation mismatch", ev, ctx, TAppData::TimeProvider->Now());
             } else if (Config->BaseInfo.DonorMode) {
                 ReplyError(NKikimrProto::ERROR, "disk is in donor mode", ev, ctx, TAppData::TimeProvider->Now());
             } else if (Config->BaseInfo.ReadOnly) {
                 ReplyError(NKikimrProto::ERROR, "disk is in readonly mode", ev, ctx, TAppData::TimeProvider->Now());
+            } else if (hasRestore) {
+                if (!hasOrdinary && GInfo->DecommitStatus == NKikimrBlobStorage::TGroupDecommitStatus::RECOMMISSIONING) {
+                    return true;
+                }
+                ReplyError(NKikimrProto::ERROR, "invalid restore write", ev, ctx, TAppData::TimeProvider->Now());
             } else if (GInfo->DecommitBlocksWrites()) {
                 if constexpr (std::is_same_v<TEvent, TEvBlobStorage::TEvVCollectGarbage>) {
-                    if (const auto& r = ev->Get()->Record;
-                            TBlobStorageGroupInfo::IsAssimilationBarrier(r.GetHard(), r.GetRecordGeneration())) {
+                    if (GInfo->DecommitStatus == NKikimrBlobStorage::TGroupDecommitStatus::IN_PROGRESS &&
+                            TBlobStorageGroupInfo::IsAssimilationBarrier(record.GetHard(), record.GetRecordGeneration())) {
                         return true; // part of an assimilation process
                     }
                 }

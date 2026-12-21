@@ -1,10 +1,13 @@
 #include "defs.h"
 #include "blobstorage_repl.h"
+#include "blobstorage_replbroker.h"
 #include "blobstorage_replproxy.h"
 #include "blobstorage_replrecoverymachine.h"
 #include <ydb/core/blobstorage/vdisk/hulldb/bulksst_add/hulldb_bulksst_add.h>
 #include <ydb/core/blobstorage/vdisk/common/vdisk_private_events.h>
 #include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_partlayout.h>
+#include <ydb/core/blobstorage/backpressure/queue_backpressure_client.h>
+#include <ydb/core/blobstorage/vdisk/query/query_spacetracker.h>
 #include <ydb/core/blobstorage/vdisk/skeleton/blobstorage_takedbsnap.h>
 #include <util/datetime/cputimer.h>
 
@@ -315,6 +318,27 @@ namespace NKikimr {
         TVDiskProxySet DiskProxySet;
         ui32 NumRunningProxies = 0;
 
+        struct TPeerRead {
+            ui32 NumBlobs = 0;
+            ui32 NumQueries = 0;
+            ui64 Bytes = 0;
+            TArrayHolder<TEvBlobStorage::TEvGet::TQuery> Queries;
+            std::optional<TReplMemTokenId> Token;
+            std::unique_ptr<TEvBlobStorage::TEvGetResult> Result;
+            ui32 NextResponse = 0;
+            bool Ready = false;
+        };
+
+        // Phantom checks use 32-bit cookies. Consume peer batches in plan order even when replies race.
+        static constexpr ui64 FirstPeerCookie = 1ull << 32;
+        ui64 NextPeerCookie = FirstPeerCookie;
+        std::map<ui64, TPeerRead> PeerReads;
+        size_t PrefetchedBlobs = 0;
+        ui64 PrefetchedBytes = 0;
+        TMessageRelevanceOwner PeerReadOwner;
+        std::shared_ptr<const TReplicationQueues> ReplicationQueues;
+        TProxyStat PeerStat;
+
         using TPhantomCheck = std::tuple<TLogoBlobID, NMatrix::TVectorType, TRecoveryMachine::TPartSet, TIngress>;
         std::deque<TPhantomCheck> PhantomChecksPending;
         std::unordered_multimap<ui64, TPhantomCheck> PhantomChecksInFlight;
@@ -365,7 +389,7 @@ namespace NKikimr {
             }
             ReplInfo->Finish(LastKey, Eof, Donor && dropDonor, Donor && bsQueueNotReady, std::move(UnreplicatedBlobRecords), std::move(MilestoneQueue));
 
-            TProxyStat stat;
+            TProxyStat stat = PeerStat;
             for (const TVDiskProxyPtr& p : DiskProxySet) {
                 if (p) {
                     stat += p->Stat;
@@ -440,8 +464,16 @@ namespace NKikimr {
                 {"marker", "BSVR04"});
             TimeAccount.SetState(ETimeState::PROXY_WAIT);
 
-            // run proxies
-            SetupDiskProxies();
+            if (!Donor) {
+                PeerReadOwner = std::make_shared<TMessageRelevanceTracker>();
+                ReplicationQueues = std::make_shared<TReplicationQueues>(QueueActorMapPtr, PeerReadOwner);
+                Become(&TThis::StateMerge);
+                PrefetchPeerReads();
+                Merge();
+                return;
+            }
+
+            SetupDonorProxy();
             Y_VERIFY_S(!NumRunningProxies, ReplCtx->VCtx->VDiskLogPrefix);
             for (const TVDiskProxyPtr& p : DiskProxySet) {
                 if (p) {
@@ -458,60 +490,150 @@ namespace NKikimr {
             }
         }
 
-        void SetupDiskProxies() {
-            DiskProxySet.clear();
-            DiskProxySet.resize(Donor ? 1 : ReplCtx->VCtx->Top->GetTotalVDisksNum());
-            if (Donor) {
-                RecoveryMachine->ClearPossiblePhantom(); // no phantoms in donor mode
+        void SetupDonorProxy() {
+            RecoveryMachine->ClearPossiblePhantom();
+            DiskProxySet.resize(1);
+            TVDiskProxyPtr& proxy = DiskProxySet[0];
+            RecoveryMachine->ForEach([&](const TLogoBlobID& fullId, NMatrix::TVectorType parts, TIngress /*ingress*/) {
+                if (!proxy) {
+                    proxy = MakeIntrusive<TVDiskProxy>(ReplCtx, Donor->first, Donor->second);
+                }
+                for (ui8 i = parts.FirstPosition(); i != parts.GetSize(); i = parts.NextPosition(i)) {
+                    const TLogoBlobID id(fullId, i + 1);
+                    proxy->Put(id, GInfo->Type.PartSize(id));
+                }
+            });
+        }
+
+        void PrefetchPeerReads() {
+            constexpr size_t MaxRequestsInFlight = 3;
+            const auto& cfg = *ReplCtx->VDiskCfg;
+            ui64 maxBytes = cfg.ReplMaxResponseSize;
+            if (const auto& quoter = ReplCtx->VCtx->ReplNodeRequestQuoter) {
+                maxBytes = Min(maxBytes, quoter->GetMaxPacketSize());
             }
 
-            const TBlobStorageGroupInfo::TTopology& topology = *ReplCtx->VCtx->Top;
-            const TBlobStorageGroupType gtype = topology.GType;
+            while (PrefetchedBlobs < RecoveryMachine->NumTasks() && PeerReads.size() < MaxRequestsInFlight
+                    && (PeerReads.empty() || (PrefetchedBlobs < cfg.ReplPrefetchElements && PrefetchedBytes < cfg.ReplPrefetchDataSize))) {
+                const ui64 cookie = NextPeerCookie++;
+                auto& batch = PeerReads[cookie];
+                const ui64 tabletId = RecoveryMachine->GetTask(PrefetchedBlobs).Id.TabletID();
+                TQueryResultSizeTracker size;
+                size.Init();
 
-            if (Donor) {
-                TVDiskProxyPtr& proxy = DiskProxySet[0];
-                RecoveryMachine->ForEach([&](const TLogoBlobID& fullId, NMatrix::TVectorType parts, TIngress /*ingress*/) {
-                    if (!proxy) {
-                        proxy = MakeIntrusive<TVDiskProxy>(ReplCtx, Donor->first, Donor->second);
+                // Keep all wanted parts of one blob together. The blackboard may retain all source parts.
+                for (size_t i = PrefetchedBlobs; i < RecoveryMachine->NumTasks(); ++i) {
+                    const auto& task = RecoveryMachine->GetTask(i);
+                    const ui32 queries = batch.NumQueries + task.PartsToRecover.CountBits();
+                    if (batch.NumBlobs && (task.Id.TabletID() != tabletId || queries > Min(cfg.ReplRequestElements, 10000u)
+                            || batch.NumBlobs >= cfg.ReplRequestElements)) {
+                        break;
                     }
-                    for (ui8 i = parts.FirstPosition(); i != parts.GetSize(); i = parts.NextPosition(i)) {
-                        const TLogoBlobID id(fullId, i + 1);
-                        proxy->Put(id, gtype.PartSize(id));
+                    if (!task.PartsToRecover.Empty()) {
+                        size.AddAllPartsOfLogoBlob(GInfo->Type, task.Id);
+                        if (batch.NumQueries && (size.IsOverflow() || size.GetSize() > maxBytes)) {
+                            break;
+                        }
                     }
-                });
-            } else {
-                RecoveryMachine->ForEach([&](const TLogoBlobID& fullId, NMatrix::TVectorType /*parts*/, TIngress ingress) {
-                    // calculate subgroup layout for this blob
-                    TBlobStorageGroupInfo::TOrderNums vdiskOrderNums;
-                    topology.PickSubgroup(fullId.Hash(), vdiskOrderNums);
+                    ++batch.NumBlobs;
+                    batch.NumQueries = queries;
+                    batch.Bytes = size.GetSize();
+                }
 
-                    // traverse through all of the disks and create proxies
-                    for (ui32 idx = 0; idx < vdiskOrderNums.size(); ++idx) {
-                        const ui32 orderNum = vdiskOrderNums[idx];
-                        const TVDiskID& vdisk = GInfo->GetVDiskId(orderNum);
-                        if (TVDiskIdShort(vdisk) == ReplCtx->VCtx->ShortSelfVDisk) {
-                            continue;
+                if (batch.NumQueries) {
+                    batch.Queries.Reset(new TEvBlobStorage::TEvGet::TQuery[batch.NumQueries]);
+                    ui32 index = 0;
+                    for (size_t i = 0; i < batch.NumBlobs; ++i) {
+                        const auto& task = RecoveryMachine->GetTask(PrefetchedBlobs + i);
+                        const auto parts = task.PartsToRecover;
+                        for (ui8 j = parts.FirstPosition(); j != parts.GetSize(); j = parts.NextPosition(j)) {
+                            batch.Queries[index++].Set(TLogoBlobID(task.Id, j + 1));
                         }
-
-                        TVDiskProxyPtr &ptr = DiskProxySet.at(orderNum);
-                        if (!ptr) {
-                            auto queueIt = QueueActorMapPtr->find(vdisk);
-                            Y_VERIFY_S(queueIt != QueueActorMapPtr->end(), ReplCtx->VCtx->VDiskLogPrefix);
-                            ptr = MakeIntrusive<TVDiskProxy>(ReplCtx, vdisk, queueIt->second);
-                        }
-
-                        // count number of known parts on this disk according to ingress
-                        const NMatrix::TVectorType partsOnDisk = ingress.KnownParts(gtype, idx);
-                        ui32 expectedReplySize = 0;
-                        for (ui8 i = partsOnDisk.FirstPosition(); i != partsOnDisk.GetSize(); i = partsOnDisk.NextPosition(i)) {
-                            expectedReplySize += gtype.PartSize(TLogoBlobID(fullId, i + 1));
-                        }
-
-                        ptr->Put(fullId, expectedReplySize);
                     }
-                });
+                    if (!Send(MakeBlobStorageReplBrokerID(), new TEvQueryReplMemToken(batch.Bytes), 0, cookie)) {
+                        SendPeerRead(cookie, batch);
+                    }
+                } else {
+                    batch.Ready = true; // metadata parts are generated locally
+                }
+                PrefetchedBlobs += batch.NumBlobs;
+                PrefetchedBytes += batch.Bytes;
             }
+        }
 
+        void SendPeerRead(ui64 cookie, TPeerRead& batch) {
+            const TInstant deadline = ReplCtx->VDiskCfg->ReplRequestTimeout.ToDeadLine(TAppData::TimeProvider->Now());
+            auto get = std::make_unique<TEvBlobStorage::TEvGet>(batch.Queries, batch.NumQueries, deadline,
+                NKikimrBlobStorage::AsyncRead);
+            get->ReplicationTarget = GInfo->GetOrderNumber(ReplCtx->VCtx->ShortSelfVDisk);
+            get->ReplicationQueues = ReplicationQueues;
+            get->ForceGroupGeneration = GInfo->GroupGeneration;
+            get->ReportDetailedPartMap = true;
+            SendToBSProxy(SelfId(), GInfo->GroupID, get.release(), cookie);
+        }
+
+        void Handle(TEvReplMemToken::TPtr& ev) {
+            auto& batch = PeerReads.at(ev->Cookie);
+            batch.Token = ev->Get()->Token;
+            SendPeerRead(ev->Cookie, batch);
+        }
+
+        void HandlePeerResult(TEvBlobStorage::TEvGetResult::TPtr& ev) {
+            auto& batch = PeerReads.at(ev->Cookie);
+            batch.Result.reset(ev->Release().Release());
+            if (batch.Token) {
+                Send(MakeBlobStorageReplBrokerID(), new TEvUpdateReplMemToken(*batch.Token, batch.Result->PayloadSizeBytes()));
+            }
+            if (const auto& stat = batch.Result->ReplicationStat) {
+                PeerStat += *stat;
+            }
+            // Peer queues charge the incoming VGet bytes, including late replies to accelerated requests.
+            // Wait for that traffic here, outside the GET deadline.
+            TReplQuoter::QuoteMessage(ReplCtx->VCtx->ReplNodeRequestQuoter, std::make_unique<IEventHandle>(
+                SelfId(), SelfId(), new TEvents::TEvWakeup(ev->Cookie)), 0, 0,
+                ReplCtx->MonGroup.ReplNodeRequestThrottledMicrosecondsPtr());
+        }
+
+        void Handle(TEvents::TEvWakeup::TPtr& ev) {
+            auto& batch = PeerReads.at(ev->Get()->Tag);
+            // The writer can be blocked on disk space. Only bounded prefetch remains after admission.
+            if (batch.Token) {
+                Send(MakeBlobStorageReplBrokerID(), new TEvReleaseReplMemToken(*batch.Token));
+            }
+            batch.Ready = true;
+            Merge();
+        }
+
+        void RecoverPeerBlob() {
+            auto& batch = PeerReads.begin()->second;
+            const auto& task = RecoveryMachine->GetTask(0);
+            TRecoveryMachine::TPartSet item(task.Id, GInfo->Type);
+            if (batch.Result && batch.Result->Status == NKikimrProto::OK) {
+                Y_VERIFY_S(batch.Result->ResponseSz == batch.NumQueries, ReplCtx->VCtx->VDiskLogPrefix);
+                const auto parts = task.PartsToRecover;
+                for (ui8 i = parts.FirstPosition(); i != parts.GetSize(); i = parts.NextPosition(i)) {
+                    auto& r = batch.Result->Responses[batch.NextResponse++];
+                    Y_VERIFY_S(r.Id == TLogoBlobID(task.Id, i + 1), ReplCtx->VCtx->VDiskLogPrefix);
+                    if (r.Status == NKikimrProto::OK) {
+                        item.AddPart(r.Id, std::move(r.Buffer));
+                    }
+                    if (i == parts.FirstPosition()) {
+                        for (const auto& entry : r.PartMap) {
+                            const ui32 idx = GInfo->GetIdxInSubgroup(GInfo->GetVDiskId(entry.DiskOrderNumber), task.Id.Hash());
+                            for (const auto& [part, status] : entry.Status) {
+                                item.RecordReply(idx, part, status);
+                            }
+                        }
+                    }
+                }
+            }
+            RecoveryMachine->Recover(item, RecoveryQueue, *this);
+            --PrefetchedBlobs;
+            if (!--batch.NumBlobs) {
+                PrefetchedBytes -= batch.Bytes;
+                PeerReads.erase(PeerReads.begin());
+                PrefetchPeerReads();
+            }
         }
 
         void Merge() {
@@ -607,6 +729,20 @@ namespace NKikimr {
             { Y_DEFER {
                 RunPhantomChecks();
             };
+
+            while (!PeerReads.empty()) {
+                if (!PeerReads.begin()->second.Ready) {
+                    TimeAccount.SetState(ETimeState::PROXY_WAIT);
+                    return false;
+                }
+                TimeAccount.SetState(ETimeState::MERGE);
+                RecoverPeerBlob();
+                const auto action = ProcessQueue();
+                if (action != EProcessQueueAction::Continue) {
+                    TimeAccount.SetState(ETimeState::OTHER);
+                    return action == EProcessQueueAction::Restart;
+                }
+            }
 
             while (!MergeHeap.empty()) {
                 TimeAccount.SetState(ETimeState::MERGE);
@@ -769,6 +905,11 @@ namespace NKikimr {
         }
 
         void Handle(TEvBlobStorage::TEvGetResult::TPtr ev) {
+            if (ev->Cookie >= FirstPeerCookie) {
+                HandlePeerResult(ev);
+                return;
+            }
+
             YDB_LOG_INFO(VDISKP(ReplCtx->VCtx->VDiskLogPrefix, "Received phantom validation reply"),
                 {"marker", "BSVR34"},
                 {"msg", ev->Get()->ToString()});
@@ -815,8 +956,8 @@ namespace NKikimr {
         friend class TRecoveryMachine;
 
         void AddUnreplicatedBlobRecord(const TRecoveryMachine::TPartSet& item, TIngress ingress, bool looksLikePhantom) {
-            TUnreplicatedBlobRecord record{ingress, item.PartsMask, item.DisksRepliedOK, item.DisksRepliedNODATA,
-                item.DisksRepliedNOT_YET, item.DisksRepliedOther, looksLikePhantom};
+            TUnreplicatedBlobRecord record{ingress, item.PartsMask | item.SourcePartsMask, item.DisksRepliedOK,
+                item.DisksRepliedNODATA, item.DisksRepliedNOT_YET, item.DisksRepliedOther, looksLikePhantom};
             const auto [it, inserted] = UnreplicatedBlobRecords.try_emplace(item.Id, record);
             ReplCtx->MonGroup.ReplTotalBlobsWithProblems() += inserted;
             if (!inserted) {
@@ -1027,6 +1168,10 @@ namespace NKikimr {
         }
 
         void PassAway() override {
+            if (PeerReadOwner) {
+                PeerReadOwner.reset();
+                Send(MakeBlobStorageReplBrokerID(), new TEvPruneQueue);
+            }
             ActiveActors.KillAndClear(ActorContext());
             TActorBootstrapped::PassAway();
         }
@@ -1048,6 +1193,8 @@ namespace NKikimr {
             hFunc(NPDisk::TEvChunkWriteResult, HandleYard)
             hFunc(NPDisk::TEvChunkReserveResult, HandleYard)
 
+            hFunc(TEvReplMemToken, Handle)
+            hFunc(TEvents::TEvWakeup, Handle)
             hFunc(TEvBlobStorage::TEvGetResult, Handle)
             hFunc(TEvAddBulkSstResult, Handle)
             hFunc(TEvBlobStorage::TEvVPutResult, Handle)

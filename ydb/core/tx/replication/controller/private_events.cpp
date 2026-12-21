@@ -204,6 +204,8 @@ TString TEvPrivate::TEvSchemaChangeDstAlterTxId::ToString() const {
        << " ReplicationId: " << ReplicationId
        << " TargetId: " << TargetId
        << " TxId: " << TxId
+       << " ReplacedTxId: " << ReplacedTxId
+       << " BuildIndex: " << BuildIndex
     << " }";
 }
 

@@ -36,6 +36,36 @@ struct TStopWorkerLog {
     THashSet<TWorkerId> Workers;
 };
 
+// Forwards everything to the source tx proxy; while armed, answers the describe of one path as unavailable.
+class TDescribeGate: public TActor<TDescribeGate> {
+public:
+    TDescribeGate(const TActorId& proxy, const TString& path, std::shared_ptr<std::atomic<bool>> armed)
+        : TActor(&TThis::StateWork)
+        , Proxy(proxy)
+        , Path(path)
+        , Armed(std::move(armed))
+    {
+    }
+
+    STATEFN(StateWork) {
+        if (ev->GetTypeRewrite() == TEvTxUserProxy::EvNavigate && Armed->load()
+            && ev->Get<TEvTxUserProxy::TEvNavigate>()->Record.GetDescribePath().GetPath() == Path)
+        {
+            auto result = MakeHolder<NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResultBuilder>();
+            result->Record.SetStatus(NKikimrScheme::StatusNotAvailable);
+            result->Record.SetPath(Path);
+            Send(ev->Sender, result.Release());
+            return;
+        }
+        TActivationContext::Forward(ev, Proxy);
+    }
+
+private:
+    const TActorId Proxy;
+    const TString Path;
+    std::shared_ptr<std::atomic<bool>> Armed;
+};
+
 // Forwards everything to the replication service; holds TEvStopWorker and TEvSchemaChangeResult while closed.
 class TServiceGate: public TActor<TServiceGate> {
 public:
@@ -284,6 +314,19 @@ public:
             counters[TString(TStringBuf(counter.GetName()).After('/'))] = counter.GetValue();
         }
         return counters;
+    }
+
+    TString TargetIssue(const TString& dstPath) {
+        const auto desc = Describe();
+        TStringBuilder issues;
+        for (const auto& target : desc.GetTargets()) {
+            if (target.GetDstPath() == dstPath) {
+                for (const auto& issue : target.GetIssues()) {
+                    issues << issue.message() << ";";
+                }
+            }
+        }
+        return issues;
     }
 
     // RebootTablet() waits for TEvBoot via the test dispatcher, which does not work with real threads

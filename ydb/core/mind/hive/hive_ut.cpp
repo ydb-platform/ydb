@@ -14298,7 +14298,7 @@ Y_UNIT_TEST_SUITE(THiveTest) {
             "pile drain did not resume on a pile update after memory became available");
     }
 
-    Y_UNIT_TEST(TestBridgePileDrainResumesOnPileUpdateAfterTimeout) {
+    Y_UNIT_TEST(TestBridgePileDrainRetriesAfterTimeout) {
         TBridgeDrainTest test;
         const std::array<ui64, 2> tablets = {test.CreateTablet(0), test.CreateTablet(1)};
         TBlockEvents<TEvLocal::TEvStatus> blockNodeStatus(test.Runtime);
@@ -14309,20 +14309,15 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         test.Runtime.SimulateSleep(TDuration::MilliSeconds(100));
         const TActorId drainActor = blockComplete.front()->GetRecipientRewrite();
         test.Runtime.Send(new IEventHandle(drainActor, test.Sender, new TEvents::TEvWakeup()));
-        test.Runtime.SimulateSleep(TDuration::MilliSeconds(100));
+        UNIT_ASSERT_C(WaitUntil(test.Runtime, [&] { return blockComplete.size() == 2; }),
+            "pile drain did not retry after its timeout");
+        UNIT_ASSERT(blockComplete.back()->GetRecipientRewrite() != drainActor);
         UNIT_ASSERT_C(test.DrainPending(), "timed out drain forgot the tablets still on its source pile");
-        UNIT_ASSERT(test.IsRunningInPile(tablets[0], 0) || test.IsRunningInPile(tablets[1], 0));
 
         blockComplete.Stop().Unblock();
-        test.Runtime.SimulateSleep(TDuration::Seconds(10));
-        UNIT_ASSERT_VALUES_EQUAL(GetCumulativeCounter(test.Runtime, test.HiveTablet, NHive::COUNTER_DRAIN_EXECUTED), 1);
-        UNIT_ASSERT(test.IsRunningInPile(tablets[0], 0) || test.IsRunningInPile(tablets[1], 0));
-        UNIT_ASSERT(test.DrainPending());
-
-        test.Bridge.SetPileState(1, NKikimrBridge::TClusterState::SYNCHRONIZED);
         UNIT_ASSERT_C(WaitUntil(test.Runtime, [&] {
             return test.IsRunningInPile(tablets[0], 1) && test.IsRunningInPile(tablets[1], 1) && !test.DrainPending();
-        }), "pile drain did not resume on a pile update after its timeout");
+        }), "retried pile drain did not finish");
     }
 
     Y_UNIT_TEST(TestBridgePileDrainSkipsFillNode) {

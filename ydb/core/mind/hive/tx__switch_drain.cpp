@@ -163,7 +163,8 @@ public:
         }
         if (const auto* pileId = std::get_if<TBridgePileId>(&Target)) {
             const auto it = Self->BridgePiles.find(*pileId);
-            if (Self->BridgeInfo && it != Self->BridgePiles.end() && !it->second.DrainActor && std::exchange(it->second.DrainRetry, false)) {
+            if (Self->BridgeInfo && it != Self->BridgePiles.end() && !it->second.DrainActor &&
+                (std::exchange(it->second.DrainRetry, false) || Status == NKikimrProto::TIMEOUT)) {
                 Self->StartPileDrain(it->second);
             }
         } else {

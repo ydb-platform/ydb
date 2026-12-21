@@ -274,6 +274,9 @@ public:
 
     virtual size_t EraseExpiredQueries() = 0;
 
+    // Applies the configured capacity (0: only explicit PREPAREs) and TTL; returns the entries evicted.
+    virtual size_t Configure(size_t maxEntries, TDuration ttl) = 0;
+
     virtual void Clear() = 0;
 };
 
@@ -343,6 +346,8 @@ public:
     TVector<TQueryCacheView::TEntry> ListEntries() const override;
     size_t EraseExpiredQueries() override;
 
+    size_t Configure(size_t size, TDuration ttl) override;
+
     void Clear() override;
 
 private:
@@ -384,6 +389,8 @@ private:
     bool InsertLocked(const TQueryCacheKey& key, TCacheEntry entry, TInstant touchedAt = {});
     void ForgetLocked(const TItem& unlinked);
     void ReplaceLocked(TItem& item, const TKqpCompileResult::TConstPtr& compileResult);
+    // Forgets an item the LRU list has already removed.
+    void RetireLocked(const TItem& item);
 
 private:
     TList List;

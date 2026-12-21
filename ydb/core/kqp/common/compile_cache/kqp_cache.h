@@ -45,6 +45,13 @@ public:
         ClearWith([this] { Self().OnCleared(); });
     }
 
+    // Returns the entries the new capacity evicted.
+    size_t SetLimits(size_t maxSize, TDuration ttl) {
+        TDropped dropped;
+        TGuard<TAdaptiveLock> guard(Lock);
+        return SetLimitsLocked(maxSize, ttl, dropped);
+    }
+
     size_t Size() const {
         TGuard<TAdaptiveLock> guard(Lock);
         return Storage.Size();
@@ -95,6 +102,12 @@ protected:
         const size_t before = dropped.size();
         Storage.EraseExpired(now, dropped);
         return Notify(before, dropped) + std::exchange(LazyExpired, size_t(0));
+    }
+
+    size_t SetLimitsLocked(size_t maxSize, TDuration ttl, TDropped& dropped) {
+        const size_t before = dropped.size();
+        Storage.SetLimits(maxSize, ttl, dropped);
+        return Notify(before, dropped);
     }
 
     size_t SizeLocked() const {

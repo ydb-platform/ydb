@@ -5,6 +5,8 @@
 
 #include <ydb/core/kqp/common/compile_cache/kqp_cache.h>
 
+#include <atomic>
+
 #include <util/generic/hash.h>
 #include <util/generic/hash_set.h>
 #include <util/memory/blob.h>
@@ -55,7 +57,18 @@ public:
     {}
 
     bool SupportsPreCboCache() const override { return Enabled; }
-    bool SupportsGenericPlans() const override { return Enabled; }
+
+    size_t Configure(size_t maxEntries, TDuration ttl) override {
+        TDropped dropped;
+        TGuard<TAdaptiveLock> guard(Lock);
+        const size_t evicted = SetLimitsLocked(Max<size_t>(maxEntries, 1), ttl, dropped);
+        Enabled = maxEntries != 0;
+        if (!Enabled) {
+            // At zero capacity text lookups miss; prepared UIDs stay reachable.
+            QueryIndex.clear();
+        }
+        return evicted;
+    }
     bool CountsAccesses() const override { return true; }
 
     TQueryCachePublication Publish(const TKqpCompileResult::TConstPtr& result, const TQueryCacheWrite& write) override {
@@ -498,10 +511,8 @@ private:
 
     ui64 CacheBytes = 0;
     ui64 PreCboGraphBytes = 0;
-    size_t PreCboGraphs = 0;
-    const bool Enabled;
-    const TIntrusivePtr<TKqpCounters> Counters;
-    TGenericPlanBuildRegistry GenericBuilds{*this, Lock};
+    // Read without the lock by Publish and SupportsPreCboCache.
+    std::atomic<bool> Enabled;
     // One UID for text lookup. Other prepared UIDs remain addressable directly.
     THashMap<TKqpQueryId, TString> QueryIndex;
 

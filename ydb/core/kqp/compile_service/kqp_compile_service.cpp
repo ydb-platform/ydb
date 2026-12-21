@@ -623,9 +623,7 @@ public:
              IEventHandle::FlagTrackDelivery);
 
         Become(&TKqpCompileService::MainState);
-        if (TableServiceConfig.GetCompileQueryCacheTTLSec()) {
-            StartCheckQueriesTtlTimer();
-        }
+        StartCheckQueriesTtlTimer();
         const auto& tenant = AppData()->TenantName;
         ServingComputeDatabase = CanonizePath(tenant.empty() ? AppData()->DomainsInfo->GetDomain()->Name : tenant);
         Send(MakeTenantPoolRootID(), new TEvents::TEvSubscribe());
@@ -965,7 +963,10 @@ private:
             PathNormalizer = *ev->Get()->PathNormalizer;
         }
 
-        auto diff = ShouldInvalidateCompileCache(TableServiceConfig, event.GetConfig().GetTableServiceConfig());
+        const auto& next = event.GetConfig().GetTableServiceConfig();
+        const bool limitsChanged = next.GetCompileQueryCacheSize() != TableServiceConfig.GetCompileQueryCacheSize()
+            || next.GetCompileQueryCacheTTLSec() != TableServiceConfig.GetCompileQueryCacheTTLSec();
+        auto diff = ShouldInvalidateCompileCache(TableServiceConfig, next);
         if (aliasesChanged || diff.has_value()) {
             YDB_LOG_NOTICE("Query cache was invalidated due to config change, config change differencer",
                 {"output", diff.value_or("path aliases changed")});
@@ -975,8 +976,12 @@ private:
         }
 
         TableServiceConfig.Swap(event.MutableConfig()->MutableTableServiceConfig());
-        ValidationQueue.SetLimits(TableServiceConfig.GetColumnExpressionValidationConfig());
-        ConfigurePeepholeCache(aliasesChanged || diff.has_value());
+        if (limitsChanged) {
+            const auto evicted = QueryCache->Configure(TableServiceConfig.GetCompileQueryCacheSize(),
+                TDuration::Seconds(TableServiceConfig.GetCompileQueryCacheTTLSec()));
+            Counters->CompileQueryCacheEvicted->Add(evicted);
+            StartCheckQueriesTtlTimer();
+        }
         YDB_LOG_INFO_CTX(*TlsActivationContext, "Updated config");
         UpdatePreCboGraphEnabled();
 
@@ -1438,9 +1443,7 @@ private:
 
     void HandleTtlTimer(const TActorContext& ctx) {
         YDB_LOG_DEBUG_CTX(ctx, "Received check queries TTL timeout");
-        ReportLegacyEvictions(QueryCache->EraseExpiredQueries());
-        StartCheckQueriesTtlTimer();
-    }
+        TtlTimerScheduled = false;
 
     void ReportCacheMiss(const TKqpDbCountersPtr& dbCounters) const {
         if (QueryCache->CountsAccesses()) {
@@ -1711,7 +1714,12 @@ private:
         RequestsQueue.AddActiveRequest(std::move(request));
     }
 
+    // One sweep timer while a TTL is configured; a TTL turned off lets the scheduled one lapse.
     void StartCheckQueriesTtlTimer() {
+        if (TtlTimerScheduled || !TableServiceConfig.GetCompileQueryCacheTTLSec()) {
+            return;
+        }
+        TtlTimerScheduled = true;
         Schedule(TDuration::Seconds(TableServiceConfig.GetCompileQueryCacheTTLSec()), new TEvents::TEvWakeup());
     }
 
@@ -1808,6 +1816,7 @@ private:
     std::shared_ptr<const NPathAliasing::TPathNormalizer> PathNormalizer;
 
     ui64 ConfigGeneration = 0;
+    bool TtlTimerScheduled = false;
     TQueryServiceConfig QueryServiceConfig;
     TKqpSettings::TConstPtr KqpSettings;
     TIntrusivePtr<TModuleResolverState> ModuleResolverState;
@@ -1933,19 +1942,17 @@ bool TKqpQueryCacheV1::PublishGenericPlan(const TGenericPlanPtr& plan) {
     return InsertLocked(key, {plan, TAppData::TimeProvider->Now() + Ttl});
 }
 
-TGenericPlanFuture TKqpQueryCacheV1::FindOrStartGenericPlanBuild(const TGenericPlanKey& key,
-    const TVector<TGenericPlanTableStats>& sizes, TGenericPlanBuild& build)
-{
-    build.Finish({});
-    TGuard<TAdaptiveLock> guard(Lock);
-    if (auto it = Index.find(TQueryCacheKey(key)); it != Index.end()) {
-        auto& item = const_cast<TItem&>(*it);
-        const auto& plan = std::get<TGenericPlanPtr>(item.Value.Body);
-        if (TGenericPlanTableStats::MayMatch(sizes, plan->Sizes)) {
-            item.Value.ExpiredAt = TAppData::TimeProvider->Now() + Ttl;
-            List.Promote(&item);
-            return NThreading::MakeFuture(plan);
-        }
+    auto it = Index.emplace(compileResult->Uid, TCacheEntry{compileResult, TAppData::TimeProvider->Now() + Ttl});
+    Y_ABORT_UNLESS(it.second);
+
+    TItem* item = &const_cast<TItem&>(*it.first);
+    auto removedItem = List.Insert(item);
+
+    CacheView.Insert(compileResult->Uid, item->Value.CompileResult, ts);
+    IncBytes(item->Value.CompileResult->PreparedQuery->ByteSize());
+
+    if (removedItem) {
+        RetireLocked(*removedItem);
     }
     return GenericBuilds.JoinOrStartLocked(key, sizes, build);
 }
@@ -1987,6 +1994,30 @@ void TKqpQueryCacheV1::ForgetLocked(const TItem& unlinked) {
     }
     Index.erase(unlinked);
     Y_ABORT_UNLESS(List.GetSize() == Index.size());
+}
+
+void TKqpQueryCacheV1::RetireLocked(const TItem& item) {
+    DecBytes(item.Value.CompileResult->PreparedQuery->ByteSize());
+    CacheView.Erase(item.Value.CompileResult->Uid);
+    EraseQueryIndex(*item.Value.CompileResult);
+    auto indexIt = Index.find(item);
+    if (indexIt != Index.end()) {
+        Index.erase(indexIt);
+    }
+}
+
+size_t TKqpQueryCacheV1::Configure(size_t size, TDuration ttl) {
+    TGuard<TAdaptiveLock> guard(Lock);
+    // V1 fixes the expiry of an entry when it is stored: the TTL applies to new entries.
+    Ttl = ttl;
+    List.SetMaxSize(size);
+    size_t evicted = 0;
+    while (auto* removedItem = List.RemoveIfOverflown()) {
+        RetireLocked(*removedItem);
+        ++evicted;
+    }
+    Y_ABORT_UNLESS(List.GetSize() == Index.size());
+    return evicted;
 }
 
 void TKqpQueryCacheV1::AttachReplayMessage(const TString uid, TString replayMessage) {

@@ -498,9 +498,8 @@ namespace NKikimr {
     }
 
     bool TBarrierIngress::IsQuorum(const TBlobStorageGroupInfo& info) const {
-        // Use the same metadata quorum as DSProxy CollectGarbage.
-        const auto synced = TBlobStorageGroupInfo::TGroupVDisks::CreateFromMask(&info.GetTopology(), Data);
-        return info.CheckQuorumForGroup(synced);
+        // Barrier sync carries keep/don't-keep flags. Require the same metadata quorum as DSProxy CollectGarbage.
+        return info.CheckQuorumForGroup(TBlobStorageGroupInfo::TGroupVDisks::CreateFromMask(&info.GetTopology(), Data));
     }
 
     TString TBarrierIngress::ToString(const TIngressCache *cache) const {

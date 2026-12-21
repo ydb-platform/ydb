@@ -59,7 +59,7 @@ Y_UNIT_TEST_SUITE(HullReplWriteSst) {
         TVector<TVDiskID> vdisks;
         auto groupInfo = MakeIntrusive<TBlobStorageGroupInfo>(erasure);
         auto replCtx = CreateReplCtx(vdisks, groupInfo, chunkSize);
-        auto hullDs = CreateHullDs(groupInfo, chunkSize);
+        TIntrusivePtr<THullDs> hullDs = CreateHullDs(groupInfo, chunkSize);
         TReplSstStreamWriter writer(replCtx, hullDs);
         NMatrix::TVectorType persistedParts(0, groupInfo->Type.TotalPartCount());
         ui64 index = 1;

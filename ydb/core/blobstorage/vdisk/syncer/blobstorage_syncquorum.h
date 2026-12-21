@@ -54,12 +54,7 @@ namespace NKikimr {
             }
 
             bool HasQuorum(const TBlobStorageGroupInfo& info) const {
-                // Only mirror-3-dc restarts the GUID survey on a generation change.
-                // Other schemes keep replies on the original survey topology.
-                if (Top.get() != &info.GetTopology() && info.Type.GetErasure() != TBlobStorageGroupType::ErasureMirror3dc) {
-                    return TBlobStorageGroupInfo::CheckGeometryQuorumForGroup(SyncedDisks);
-                }
-                return info.CheckQuorumForGroup(SyncedDisks);
+                return info.CheckQuorumForGuid(SyncedDisks);
             }
 
             void ResetTopology(const TBlobStorageGroupInfo& info) {

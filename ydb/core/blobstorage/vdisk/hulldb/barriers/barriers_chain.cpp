@@ -92,7 +92,7 @@ namespace NKikimr {
                 TBarrierIngress::Merge(val.Ingress, memRec.Ingress);
             }
 
-            if (!gcOnlySynced || key.Hard || val.Ingress.IsQuorum(info)) {
+            if (CanAdvance(val.BarrierValue) && (!gcOnlySynced || key.Hard || val.Ingress.IsQuorum(info))) {
                 Advance({key.Gen, key.GenCounter, val.BarrierValue.CollectGen, val.BarrierValue.CollectStep});
             }
         }
@@ -100,29 +100,26 @@ namespace NKikimr {
         TMaybe<TCurrentBarrier> TBarrierChain::FindNewQuorum(const TBlobStorageGroupInfo& info) const {
             // A change of realm roles can complete a pending command without another sync.
             // Never undo a barrier that has already been applied.
-            for (auto it = Chain.rbegin(); it != Chain.rend(); ++it) {
+            for (TChain::const_reverse_iterator it = Chain.rbegin(); it != Chain.rend(); ++it) {
                 const auto& [id, value] = *it;
                 if (CurrentBarrier && !(TTabletCmdId(CurrentBarrier->Gen, CurrentBarrier->GenCounter) < id)) {
                     break;
                 }
-                if (CurrentBarrier && std::tie(CurrentBarrier->CollectGen, CurrentBarrier->CollectStep) >
-                        std::tie(value.BarrierValue.CollectGen, value.BarrierValue.CollectStep)) {
-                    continue;
-                }
-                if (value.Ingress.IsQuorum(info)) {
+                if (CanAdvance(value.BarrierValue) && value.Ingress.IsQuorum(info)) {
                     return TCurrentBarrier(id.Gen, id.GenCounter, value.BarrierValue.CollectGen, value.BarrierValue.CollectStep);
                 }
             }
             return {};
         }
 
+        bool TBarrierChain::CanAdvance(const TBarrierValue& value) const {
+            return !CurrentBarrier || std::tie(CurrentBarrier->CollectGen, CurrentBarrier->CollectStep) <=
+                std::tie(value.CollectGen, value.CollectStep);
+        }
+
         void TBarrierChain::Advance(const TCurrentBarrier& barrier) {
-            if (CurrentBarrier && std::tie(CurrentBarrier->CollectGen, CurrentBarrier->CollectStep) >
-                    std::tie(barrier.CollectGen, barrier.CollectStep)) {
-                return;
-            }
             CurrentBarrier = barrier;
-            const TTabletCmdId id(barrier.Gen, barrier.GenCounter);
+            TTabletCmdId id(barrier.Gen, barrier.GenCounter);
             while (!Chain.empty() && Chain.begin()->first < id) {
                 Chain.erase(Chain.begin());
             }

@@ -520,10 +520,10 @@ namespace NKikimr {
                 dynamic.Mirror3dcState.FailRealmStates[included] = TDC::INCLUDED;
                 TBlobStorageGroupInfo info(TBlobStorageGroupInfo::TTopology(
                     TBlobStorageGroupType::ErasureMirror3dc, 3, 3, 1), std::move(dynamic), "");
-                const ui32 active = 0b111u << (included * 3);
+                ui32 active = 0b111u << (included * 3);
                 UNIT_ASSERT(TBarrierIngress::CreateFromRaw(active).IsQuorum(info));
                 for (ui32 disk = 0; disk < 3; ++disk) {
-                    const ui32 missing = 1u << (included * 3 + disk);
+                    ui32 missing = 1u << (included * 3 + disk);
                     UNIT_ASSERT(!TBarrierIngress::CreateFromRaw(0x1ffu ^ missing).IsQuorum(info));
                 }
             }

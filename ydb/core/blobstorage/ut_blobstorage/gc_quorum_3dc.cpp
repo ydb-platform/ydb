@@ -12,45 +12,46 @@ Y_UNIT_TEST_SUITE(Mirror3dc) {
         });
         env.CreateBoxAndPool(1, 1);
         env.Sim(TDuration::Seconds(30));
-        const ui32 groupId = env.GetGroups().front();
-        const auto configure = [&](TState::EState state, TRole::EState secondRealm) {
+        ui32 groupId = env.GetGroups().front();
+        auto configure = [&](TState::EState state, TRole::EState secondRealm) {
             NKikimrBlobStorage::TConfigRequest request;
             request.SetIgnoreGroupFailModelChecks(true);
             request.SetIgnoreDegradedGroupsChecks(state == TState::DC_SOLO_INV1);
-            auto* group = request.AddCommand()->MutableDefineGroupState()->AddGroups();
+            NKikimrBlobStorage::TDefineGroupState::TGroupDefinition* group =
+                request.AddCommand()->MutableDefineGroupState()->AddGroups();
             group->SetGroupId(groupId);
             group->SetGroupState(state);
             group->AddFailRealmStates(TRole::EXCLUDED);
             group->AddFailRealmStates(secondRealm);
             group->AddFailRealmStates(TRole::INCLUDED);
-            const auto response = env.Invoke(request);
+            NKikimrBlobStorage::TConfigResponse response = env.Invoke(request);
             UNIT_ASSERT_C(response.GetSuccess(), response.GetErrorDescription());
             env.Sim(TDuration::Seconds(30));
         };
         configure(TState::DC_FAILURE_INV1, TRole::INCLUDED);
         configure(TState::DC_SOLO_INV1, TRole::EXCLUDED);
 
-        const auto info = env.GetGroupInfo(groupId);
+        TIntrusivePtr<TBlobStorageGroupInfo> info = env.GetGroupInfo(groupId);
         UNIT_ASSERT(info->GetMirror3dcState().State == TState::DC_SOLO_INV1);
-        const TString data(32, 'x');
-        const TLogoBlobID id(100500, 1, 1, 0, data.size(), 0);
+        TString data(32, 'x');
+        TLogoBlobID id(100500, 1, 1, 0, data.size(), 0);
         for (ui32 idx = 0; idx < 3; ++idx) {
-            const TVDiskID disk = info->GetVDiskInSubgroup(idx, id.Hash());
+            TVDiskID disk = info->GetVDiskInSubgroup(idx, id.Hash());
             if (!info->IsFailRealmIncluded(disk.FailRealm)) {
                 continue;
             }
-            const TLogoBlobID part(id, idx + 1);
-            const auto actor = info->GetActorId(disk);
+            TLogoBlobID part(id, idx + 1);
+            TActorId actor = info->GetActorId(disk);
             env.PutBlob(disk, part, data);
             env.CheckBlob(actor, disk, part, data);
 
-            const TActorId edge = env.Runtime->AllocateEdgeActor(actor.NodeId());
+            TActorId edge = env.Runtime->AllocateEdgeActor(actor.NodeId());
             env.Runtime->WrapInActorContext(edge, [&] {
                 SendToBSProxy(edge, groupId, new TEvBlobStorage::TEvCollectGarbage(id.TabletID(), 1, 1,
                     id.Channel(), true, id.Generation(), id.Step(), nullptr, nullptr, TInstant::Max(), false));
             });
-            const auto result = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvCollectGarbageResult>(edge);
-            UNIT_ASSERT_VALUES_EQUAL(result->Get()->Status, NKikimrProto::OK);
+            UNIT_ASSERT_VALUES_EQUAL(env.WaitForEdgeActorEvent<TEvBlobStorage::TEvCollectGarbageResult>(edge)->Get()->Status,
+                NKikimrProto::OK);
             env.Sim(TDuration::Seconds(30));
             env.CheckBlob(actor, disk, part, data, NKikimrProto::NODATA);
             return;
@@ -216,8 +217,8 @@ Y_UNIT_TEST_SUITE(Mirror3dc) {
                 if (currentMap.count(id)) {
                     UNIT_ASSERT_EQUAL(currentMap[id], partMap[id]); // blob is still inplace
                 } else {
-                    UNIT_ASSERT(!info->CheckQuorumForGroup(prev));
-                    UNIT_ASSERT(info->CheckQuorumForGroup(collected));
+                    UNIT_ASSERT(!TBlobStorageGroupInfo::CheckGeometryQuorumForGroup(prev));
+                    UNIT_ASSERT(TBlobStorageGroupInfo::CheckGeometryQuorumForGroup(collected));
                     Cerr << "empty@ " << i <<  " " << j << Endl;
                 }
             }

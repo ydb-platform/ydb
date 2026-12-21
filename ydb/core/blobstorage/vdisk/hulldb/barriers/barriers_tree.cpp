@@ -257,7 +257,7 @@ namespace NKikimr {
             if (Directory->GroupInfo == info) {
                 return;
             }
-            const bool recheck = GCOnlySynced && info->Type.GetErasure() == TBlobStorageGroupType::ErasureMirror3dc
+            bool recheck = GCOnlySynced && info->Type.GetErasure() == TBlobStorageGroupType::ErasureMirror3dc
                 && GetGroupInfo().GetMirror3dcState() != info->GetMirror3dcState();
             Directory.Mutable()->GroupInfo = info;
             if (!recheck) {
@@ -268,23 +268,24 @@ namespace NKikimr {
             // keep both their original quorum rules and their original cutoffs.
             TVector<std::pair<TIndexKey, TCurrentBarrier>> ready;
             for (size_t i = 0; i < TDirectory::ShardCount; ++i) {
-                const auto& shard = Directory->Shards[i];
+                const TTree* shard = Directory->Shards[i].Get();
                 if (!shard) {
                     continue;
                 }
                 for (const auto& [key, entry] : shard->Index) {
-                    if (auto barrier = entry.SoftBarrier.FindNewQuorum(*info)) {
+                    if (TMaybe<TCurrentBarrier> barrier = entry.SoftBarrier.FindNewQuorum(*info)) {
                         ready.emplace_back(key, *barrier);
                     }
                 }
-                if (!ready.empty()) {
-                    auto& index = GetWritableShard(i).Index;
-                    for (const auto& [key, barrier] : ready) {
-                        index.at(key).SoftBarrier.Advance(barrier);
-                        onAdvance(key.GetTabletId(), key.GetChannel(), barrier);
-                    }
-                    ready.clear();
+                if (ready.empty()) {
+                    continue;
                 }
+                TTree& writable = GetWritableShard(i);
+                for (const auto& [key, barrier] : ready) {
+                    writable.Index.at(key).SoftBarrier.Advance(barrier);
+                    onAdvance(key.GetTabletId(), key.GetChannel(), barrier);
+                }
+                ready.clear();
             }
         }
 

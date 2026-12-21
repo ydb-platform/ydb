@@ -46,7 +46,7 @@ namespace NKikimr {
                 return Info->Type;
             }
 
-            const TIntrusivePtr<TBlobStorageGroupInfo> Info;
+            TIntrusivePtr<TBlobStorageGroupInfo> Info;
 
         private:
             TIngressCachePtr Cache0;
@@ -64,19 +64,19 @@ namespace NKikimr {
                 return MakeIntrusive<TBlobStorageGroupInfo>(TBlobStorageGroupInfo::TTopology(
                     TBlobStorageGroupType::ErasureMirror3dc, 3, 3, 1), std::move(dynamic), "");
             };
-            const auto normal = makeInfo(1, {});
-            const auto solo = makeInfo(2, {TState::DC_SOLO_INV1, {TDC::EXCLUDED, TDC::INCLUDED, TDC::EXCLUDED}});
-            const auto restored = makeInfo(3, {});
-            auto cache = TIngressCache::Create(normal->PickTopology(), normal->GetVDiskId(3));
+            TIntrusivePtr<TBlobStorageGroupInfo> normal = makeInfo(1, {});
+            TIntrusivePtr<TBlobStorageGroupInfo> solo = makeInfo(2,
+                {TState::DC_SOLO_INV1, {TDC::EXCLUDED, TDC::INCLUDED, TDC::EXCLUDED}});
+            TIngressCachePtr cache = TIngressCache::Create(normal->PickTopology(), normal->GetVDiskId(3));
             NBarriers::TMemView view(cache, normal, true, false);
-            const TKeyBarrier key(42, 1, 15, 1, false);
-            const auto ingress = TBarrierIngress::CreateFromRaw(0b000111000);
-            view.Update(key, TMemRecBarrier(14, 100, ingress));
-            view.Update(TKeyBarrier(42, 1, 15, 2, false), TMemRecBarrier(14, 200, TBarrierIngress(ui8(3))));
-            const auto before = view.GetSnapshot();
+            TKeyBarrier pending(42, 1, 15, 2, false);
+            TBarrierIngress ingress = TBarrierIngress::CreateFromRaw(0b000111000);
+            view.Update(TKeyBarrier(42, 1, 15, 1, false), TMemRecBarrier(14, 100, ingress));
+            view.Update(pending, TMemRecBarrier(14, 200, TBarrierIngress(ui8(3))));
+            NBarriers::TMemViewSnap before = view.GetSnapshot();
 
             ui32 advances = 0;
-            const auto onAdvance = [&](ui64 tablet, ui8 channel, const NBarriers::TCurrentBarrier& barrier) {
+            auto onAdvance = [&](ui64 tablet, ui8 channel, const NBarriers::TCurrentBarrier& barrier) {
                 UNIT_ASSERT_VALUES_EQUAL(tablet, 42);
                 UNIT_ASSERT_VALUES_EQUAL(channel, 1);
                 UNIT_ASSERT_VALUES_EQUAL(barrier.CollectStep, 100);
@@ -87,14 +87,13 @@ namespace NKikimr {
             TMaybe<NBarriers::TCurrentBarrier> soft, hard;
             before.GetBarrier(42, 1, soft, hard);
             UNIT_ASSERT(!soft && !ingress.IsQuorum(before.GetGroupInfo()));
-            const auto after = view.GetSnapshot();
+            NBarriers::TMemViewSnap after = view.GetSnapshot();
             after.GetBarrier(42, 1, soft, hard);
             UNIT_ASSERT(soft && soft->CollectStep == 100 && ingress.IsQuorum(after.GetGroupInfo()));
 
             // Merge another sync with the pending command using the new generation.
-            view.Update(TKeyBarrier(42, 1, 15, 2, false),
-                TMemRecBarrier(14, 200, TBarrierIngress::CreateFromRaw(0b000110000)));
-            view.UpdateGroupInfo(restored, onAdvance);
+            view.Update(pending, TMemRecBarrier(14, 200, TBarrierIngress::CreateFromRaw(0b000110000)));
+            view.UpdateGroupInfo(makeInfo(3, {}), onAdvance);
             view.GetSnapshot().GetBarrier(42, 1, soft, hard);
             UNIT_ASSERT(soft && soft->CollectStep == 200);
             UNIT_ASSERT_VALUES_EQUAL(advances, 1);

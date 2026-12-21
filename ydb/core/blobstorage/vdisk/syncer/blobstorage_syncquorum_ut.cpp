@@ -35,8 +35,17 @@ namespace NKikimr {
                 }
             }
             UNIT_ASSERT(tracker.HasQuorum(info));
-            tracker.ResetTopology(info);
-            UNIT_ASSERT(!tracker.HasQuorum(info));
+
+            TBlobStorageGroupInfo::TDynamicInfo nextState(info.GroupID, info.GroupGeneration + 1);
+            nextState.Mirror3dcState = info.GetMirror3dcState();
+            TBlobStorageGroupInfo next(TBlobStorageGroupInfo::TTopology(info.Type, 3, 3, 1), std::move(nextState), "");
+            UNIT_ASSERT(!tracker.HasQuorum(next));
+            tracker.ResetTopology(next);
+            UNIT_ASSERT(!tracker.HasQuorum(next));
+            for (ui32 i = 0; i < 3; ++i) {
+                tracker.Update(next.GetVDiskId(i));
+            }
+            UNIT_ASSERT(tracker.HasQuorum(next));
         }
 
         Y_UNIT_TEST(ErasureNoneNeverHasQuorum_4_1) {
@@ -52,7 +61,6 @@ namespace NKikimr {
                 UNIT_ASSERT(!tracker.HasQuorum(groupInfo));
                 STR << tracker.ToString() << "\n";
             }
-            UNIT_ASSERT(!tracker.HasQuorum(groupInfo));
         }
 
         Y_UNIT_TEST(Erasure4Plus2BlockIncludingMyFailDomain_8_2) {

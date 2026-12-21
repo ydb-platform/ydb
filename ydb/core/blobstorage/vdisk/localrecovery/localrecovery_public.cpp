@@ -72,7 +72,7 @@ namespace NKikimr {
         using THullSegLoadedLogoBlob = THullSegLoaded<TLogoBlobsSst>;
 
         TIntrusivePtr<TVDiskConfig> Config;
-        const TIntrusivePtr<TBlobStorageGroupInfo> GroupInfo;
+        TIntrusivePtr<TBlobStorageGroupInfo> GroupInfo;
         // generation independent self VDiskId (it is required for Yard init only)
         const TVDiskID SelfVDiskId;
         const TActorId SkeletonId;

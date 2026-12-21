@@ -83,6 +83,7 @@ namespace NKikimr {
             void Output(IOutputStream &str, const TIngressCache *ingrCache) const;
 
         private:
+            bool CanAdvance(const TBarrierValue& value) const;
             using TChain = TMap<TTabletCmdId, TTabletCmdValue>;
             TChain Chain;
             TMaybe<TCurrentBarrier> CurrentBarrier;

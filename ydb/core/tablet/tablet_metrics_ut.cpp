@@ -1,4 +1,5 @@
 #include <library/cpp/testing/unittest/registar.h>
+#include <ydb/core/protos/tablet.pb.h>
 #include <ydb/core/tablet_flat/flat_database.h>
 #include "tablet_metrics.h"
 
@@ -6,6 +7,35 @@ namespace NKikimr {
 namespace NMetrics {
 
 Y_UNIT_TEST_SUITE(TFlatMetrics) {
+    Y_UNIT_TEST(StorageUserReportsLiveBytes) {
+        TResourceMetrics metrics(1, 0, {});
+        const TInstant now = TInstant::Seconds(100);
+        metrics.StorageSystem.Set(100);
+        metrics.StorageUser.Set(42);
+        NKikimrTabletBase::TMetrics report;
+        metrics.Fill(report);
+        UNIT_ASSERT_VALUES_EQUAL(report.GetStorage(), 142);
+        UNIT_ASSERT_VALUES_EQUAL(report.GetStorageUser(), 42);
+
+        report.Clear();
+        UNIT_ASSERT(metrics.FillChanged(report, now));
+        UNIT_ASSERT_VALUES_EQUAL(report.GetStorageUser(), 42);
+
+        // The total stays in the same reporting bucket while other metrics change.
+        metrics.StorageUser.Set(0);
+        metrics.Memory.Set(1);
+        report.Clear();
+        UNIT_ASSERT(metrics.FillChanged(report, now));
+        UNIT_ASSERT(report.HasStorageUser());
+        UNIT_ASSERT_VALUES_EQUAL(report.GetStorageUser(), 0);
+
+        report.Clear();
+        UNIT_ASSERT(metrics.FillChanged(report, now, true));
+        UNIT_ASSERT_VALUES_EQUAL(report.GetStorage(), 100);
+        UNIT_ASSERT(report.HasStorageUser());
+        UNIT_ASSERT_VALUES_EQUAL(report.GetStorageUser(), 0);
+    }
+
     Y_UNIT_TEST(TimeSeriesAvg4) {
         TTimeSeriesValue<ui64, TDuration::Minutes(1).GetValue(), 4> value;
         TInstant time = TInstant::Now();

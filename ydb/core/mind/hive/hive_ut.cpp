@@ -1269,6 +1269,64 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         }
     }
 
+    Y_UNIT_TEST(TestHiveDomainKeyValueStorage) {
+        TLocalMetricsSnapshotTest test;
+        NKikimrTabletBase::TMetrics report;
+        report.SetStorage(100);
+        report.SetStorageUser(80);
+        test.Update(report);
+        test.WaitRecords(1);
+        UNIT_ASSERT_VALUES_EQUAL(GetLocalMetricsTabletInfo(test).GetMetrics().GetStorageUser(), 80);
+
+        // The fixture's Dummy tablet reports user bytes too, but only standalone KV leaders count.
+        const TSubDomainKey domain = test.LiveHive->GetTablet(test.TabletId).ObjectDomain;
+        NHive::TLeaderTabletInfo& first = test.LiveHive->GetTablet(1);
+        first.SetType(TTabletTypes::KeyValue);
+        first.AssignDomains(domain, {});
+        first.GetMutableResourceValues().Storage = 200;
+        first.GetMutableResourceValues().StorageUser = 150;
+        first.AddFollower(first.AddFollowerGroup()).GetMutableResourceValues().StorageUser = 150;
+        NHive::TLeaderTabletInfo& second = test.LiveHive->GetTablet(2);
+        second.SetType(TTabletTypes::KeyValue);
+        second.AssignDomains(domain, {});
+        second.GetMutableResourceValues().Storage = 300;
+        second.GetMutableResourceValues().StorageUser = 250;
+        NHive::TLeaderTabletInfo& other = test.LiveHive->GetTablet(3);
+        other.SetType(TTabletTypes::KeyValue);
+        other.AssignDomains({domain.GetSchemeShard(), domain.GetPathId() + 1}, {});
+        other.GetMutableResourceValues().StorageUser = 50;
+        NHive::TLeaderTabletInfo& migrating = test.LiveHive->GetTablet(4);
+        migrating.SetType(TTabletTypes::KeyValue);
+        migrating.AssignDomains(domain, {});
+        migrating.SeizedByChild = true;
+        migrating.GetMutableResourceValues().StorageUser = 10;
+        NHive::TLeaderTabletInfo& deleting = test.LiveHive->GetTablet(5);
+        deleting.SetType(TTabletTypes::KeyValue);
+        deleting.AssignDomains(domain, {});
+        deleting.State = NHive::ETabletState::Deleting;
+        deleting.GetMutableResourceValues().StorageUser = 20;
+
+        for (const bool returnMetrics : {false, true}) {
+            THolder<TEvHive::TEvRequestHiveDomainStats> request = MakeHolder<TEvHive::TEvRequestHiveDomainStats>();
+            request->Record.SetReturnMetrics(returnMetrics);
+            request->Record.SetReturnFollowers(true);
+            test.Runtime.SendToPipe(test.HiveTablet, test.Sender, request.Release());
+            const TEvHive::TEvResponseHiveDomainStats::TPtr response =
+                test.Runtime.GrabEdgeEventRethrow<TEvHive::TEvResponseHiveDomainStats>(test.Sender);
+            const auto& record = response->Get()->Record;
+            const auto stats = std::ranges::find_if(record.GetDomainStats(), [&domain](const NKikimrHive::THiveDomainStats& entry) {
+                return TSubDomainKey(entry.GetShardId(), entry.GetPathId()) == domain;
+            });
+            UNIT_ASSERT(stats != record.GetDomainStats().end());
+            UNIT_ASSERT_VALUES_EQUAL(stats->HasKeyValueStorage(), returnMetrics);
+            if (returnMetrics) {
+                UNIT_ASSERT_VALUES_EQUAL(stats->GetKeyValueStorage(), 400);
+                UNIT_ASSERT_VALUES_EQUAL(stats->GetMetrics().GetStorageUser(), 510);
+                UNIT_ASSERT_VALUES_EQUAL(stats->GetMetrics().GetStorage(), 600);
+            }
+        }
+    }
+
     Y_UNIT_TEST(TestLocalMetricsIopsOnlyKeepsTabletHeartbeat) {
         for (bool legacy : {false, true}) {
             TLocalMetricsSnapshotTest test(legacy, 32, false);
@@ -8500,6 +8558,7 @@ Y_UNIT_TEST_SUITE(THiveTest) {
             THolder<TEvHive::TEvTabletMetrics> metrics = MakeHolder<TEvHive::TEvTabletMetrics>();
             auto* tabletMetrics = metrics->Record.AddTabletMetrics();
             tabletMetrics->SetTabletID(tabletId);
+            tabletMetrics->MutableResourceUsage()->SetStorageUser(75);
             auto* named = tabletMetrics->MutableResourceUsage()->AddNamedResources();
             named->SetName(resource);
             named->SetValue(3);
@@ -8508,13 +8567,14 @@ Y_UNIT_TEST_SUITE(THiveTest) {
             TAutoPtr<IEventHandle> handle;
             runtime.GrabEdgeEventRethrow<TEvLocal::TEvTabletMetricsAck>(handle);
         };
-        auto getValue = [&]() -> ui64 {
+        const auto getValue = [&](ui64 expectedStorageUser) -> ui64 {
             THolder<TEvHive::TEvRequestHiveInfo> request = MakeHolder<TEvHive::TEvRequestHiveInfo>();
             request->Record.SetTabletID(tabletId);
             request->Record.SetReturnMetrics(true);
             runtime.SendToPipe(hiveTablet, sender, request.Release());
             TAutoPtr<IEventHandle> handle;
             auto* response = runtime.GrabEdgeEventRethrow<TEvHive::TEvResponseHiveInfo>(handle);
+            UNIT_ASSERT_VALUES_EQUAL(response->Record.GetTablets(0).GetMetrics().GetStorageUser(), expectedStorageUser);
             for (const auto& named : response->Record.GetTablets(0).GetMetrics().GetNamedResources()) {
                 if (named.GetName() == resource) {
                     return named.GetValue();
@@ -8525,9 +8585,9 @@ Y_UNIT_TEST_SUITE(THiveTest) {
 
         // e.g. a late report from the previous node of a moved tablet
         reportUsage(1 - tabletNodeIndex);
-        UNIT_ASSERT_VALUES_EQUAL(getValue(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(getValue(0), 0);
         reportUsage(tabletNodeIndex);
-        UNIT_ASSERT_VALUES_EQUAL(getValue(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(getValue(75), 3);
     }
 
     Y_UNIT_TEST(TestHiveBalancerDifferentResources2) {

@@ -28,6 +28,7 @@ void TResourceMetricsValues::Fill(NKikimrTabletBase::TMetrics& metrics) const {
     }
     if (StorageSystem.IsValueReady() || StorageUser.IsValueReady()) {
         metrics.SetStorage(StorageSystem.GetValue() + StorageUser.GetValue());
+        metrics.SetStorageUser(StorageUser.GetValue());
     }
     {
         metrics.ClearGroupReadThroughput();
@@ -258,6 +259,14 @@ bool TResourceMetricsSendState::FillChanged(TResourceMetricsValues& src, NKikimr
             iops.SetGroupID(groupId);
             iops.SetIops(value);
         });
+
+    // Piggyback small changes on the next metrics report. The combined storage
+    // threshold alone can hide a change in user bytes, including deletion to zero.
+    const ui64 storageUser = src.StorageUser.GetValue();
+    if (have && (metrics.HasStorage() || storageUser != LastStorageUser)) {
+        metrics.SetStorageUser(storageUser);
+        LastStorageUser = storageUser;
+    }
 
     return have;
 }

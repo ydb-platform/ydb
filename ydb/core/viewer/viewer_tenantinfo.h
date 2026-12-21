@@ -32,6 +32,7 @@ class TJsonTenantInfo : public TViewerPipeClient {
     std::unordered_map<TString, TRequestResponse<NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResult>> DescribeSchemeResult;
     std::unordered_map<TTabletId, std::vector<TString>> DescribesBySchemeShard;
     std::unordered_map<TTabletId, TRequestResponse<TEvHive::TEvResponseHiveDomainStats>> HiveDomainStats;
+    std::unordered_map<TPathId, ui64> KeyValueStorageByDomain;
     std::unordered_map<TNodeId, TRequestResponse<TEvWhiteboard::TEvSystemStateResponse>> SystemStateResponse;
     std::unordered_map<TNodeId, TRequestResponse<TEvWhiteboard::TEvTabletStateResponse>> TabletStateResponse;
     std::unordered_map<TNodeId, TRequestResponse<TEvViewer::TEvViewerResponse>> OffloadedSystemStateResponse;
@@ -444,6 +445,11 @@ public:
         if (response.Set(std::move(ev))) {
             for (const NKikimrHive::THiveDomainStats& hiveStat : response.Get()->Record.GetDomainStats()) {
                 TPathId subDomainKey({hiveStat.GetShardId(), hiveStat.GetPathId()});
+                // Root Hive can reply before navigation has registered the tenant.
+                // Each Hive reports only its own leaders, keyed by their object domain.
+                if (Storage && hiveStat.GetKeyValueStorage()) {
+                    KeyValueStorageByDomain[subDomainKey] += hiveStat.GetKeyValueStorage();
+                }
                 auto itTenant = TenantBySubDomainKey.find(subDomainKey);
                 if (itTenant == TenantBySubDomainKey.end()) {
                     continue;
@@ -506,6 +512,9 @@ public:
             if (result.IsOk()) {
                 auto domainInfo = result.Get()->Request->ResultSet.begin()->DomainInfo;
                 TTabletId hiveId = domainInfo->Params.GetHive();
+                if (Storage && !hiveId) {
+                    hiveId = domainInfo->SharedHiveId;
+                }
                 // a subdomain without its own schemeshard is described by the schemeshard that owns its path
                 TTabletId schemeShardId = domainInfo->ExtractSchemeShard();
                 if (hiveId) {
@@ -1172,6 +1181,13 @@ public:
                         if (domainDescription.HasDiskSpaceUsage()) {
                             tablesStorageByType[guessedStorageType] +=
                                 domainDescription.GetDiskSpaceUsage().GetTopics().GetDataSize();
+                        }
+
+                        // Hive reports KV bytes without a media breakdown. Use the same
+                        // default type as topics and keep SchemeShard quota usage intact.
+                        if (const auto it = KeyValueStorageByDomain.find(subDomainKey); it != KeyValueStorageByDomain.end()) {
+                            tablesStorageByType[guessedStorageType] += it->second;
+                            tenant.SetKeyValueStorage(it->second);
                         }
 
                         // the raw configured database quotas on the guessed type;

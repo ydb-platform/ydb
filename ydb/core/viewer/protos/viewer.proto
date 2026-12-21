@@ -479,6 +479,8 @@ message TTenant {
     optional NKikimrSubDomains.TDomainState DomainState = 58;
     optional NKikimrSubDomains.TDiskSpaceQuotaUsage DiskSpaceQuotaUsage = 59;
     TBridgeDatabaseSyncInfo BridgeSync = 60; // present when the statistics for the database's bridge pools are available
+    // Live bytes of standalone KV tablets, already included in TablesStorage.
+    uint64 KeyValueStorage = 61;
 }
 
 message TTenants {

@@ -629,6 +629,32 @@ Y_UNIT_TEST_SUITE(THiveImplTest) {
         UNIT_ASSERT(!tablet.IsProtoMetricsDirty());
     }
 
+    Y_UNIT_TEST(StorageUserSurvivesCheckpointAndPartialUpdates) {
+        TProtoMetricsCheckpointTest test;
+        TLeaderTabletInfo& tablet = test.Tablet();
+        NKikimrTabletBase::TMetrics report;
+        report.SetStorageUser(75);
+        tablet.UpdateResourceUsage(report);
+        UNIT_ASSERT(tablet.IsProtoMetricsDirty());
+        NKikimrTabletBase::TMetrics checkpoint;
+        tablet.GetResourceValues().ToProto(&checkpoint);
+        UNIT_ASSERT_VALUES_EQUAL(checkpoint.GetStorageUser(), 75);
+
+        TLeaderTabletInfo& restored = test.Tablet(2);
+        restored.UpdateResourceUsage(checkpoint);
+        NKikimrTabletBase::TMetrics partial;
+        partial.SetStorage(100);
+        restored.UpdateResourceUsage(partial);
+        UNIT_ASSERT_VALUES_EQUAL(restored.GetResourceValues().StorageUser, 75);
+        restored.ConfirmProtoMetricsPersistence(restored.GetProtoMetricsRevision());
+
+        report.SetStorageUser(0);
+        restored.UpdateResourceUsage(report);
+        UNIT_ASSERT(restored.IsProtoMetricsDirty());
+        UNIT_ASSERT_VALUES_EQUAL(restored.GetResourceValues().StorageUser, 0);
+        UNIT_ASSERT_VALUES_EQUAL(restored.GetResourceValues().Storage, 100);
+    }
+
     Y_UNIT_TEST(ProtoMetricsThroughputComparatorMatchesSchema) {
         using TField = google::protobuf::FieldDescriptor;
         const auto* descriptor = NKikimrTabletBase::TThroughputRecord::descriptor();

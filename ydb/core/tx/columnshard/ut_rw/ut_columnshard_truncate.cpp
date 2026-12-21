@@ -38,6 +38,55 @@ class TTruncateShard: public TShardWithPortionsBase<> {
 public:
     using TShardWithPortionsBase::TShardWithPortionsBase;
 
+    NOlap::TSnapshot ProposeTruncate(ui32 round = 2) {
+        const auto txId = TxId++;
+        return { ProposeSchemaTx(Runtime, Sender, TruncateTableTxBody(TableId, round), txId), txId };
+    }
+
+    NOlap::TSnapshot Truncate(ui32 round = 2) {
+        const auto truncate = ProposeTruncate(round);
+        PlanSchemaTx(Runtime, Sender, truncate);
+        return truncate;
+    }
+
+    ui64 RowsAt(const NOlap::TSnapshot& snapshot) {
+        TShardReader reader(Runtime, TTestTxConfig::TxTablet0, TableId, snapshot);
+        reader.SetReplyColumnIds(Table.GetColumnIds({ "timestamp" }));
+        reader.ReadAll();
+        UNIT_ASSERT(reader.IsCorrectlyFinished());
+        return reader.GetRecordsCount();
+    }
+
+    TEvPrivate::TEvWriteIndex::TPtr TakeCompaction() {
+        WriteAndCommit(TableId, { 0, 100 });
+        TBlockEvents<TEvPrivate::TEvWriteIndex> publication(Runtime, [](const auto& ev) {
+            return ev->Get()->GetPutStatus() == NKikimrProto::OK &&
+                   dynamic_cast<const NOlap::TCompactColumnEngineChanges*>(ev->Get()->IndexChanges.get());
+        });
+        Controller->EnableBackground(NYDBTest::ICSController::EBackground::Compaction);
+        SendPeriodicWakeup();
+        Runtime.WaitFor("compaction ready to publish", [&] {
+            return !publication.empty();
+        }, TDuration::Seconds(30));
+        Controller->DisableBackground(NYDBTest::ICSController::EBackground::Compaction);
+        return std::move(publication.front());
+    }
+
+    auto BlockCommitCompletion() {
+        return TBlockEvents<TEvTablet::TEvCommitResult>(Runtime, [](const auto& ev) {
+            return ev->Get()->TabletID == TTestTxConfig::TxTablet0;
+        });
+    }
+
+    void ExecutePlannedTruncate(const NOlap::TSnapshot& truncate) {
+        auto plan = MakeHolder<TEvTxProcessing::TEvPlanStep>(truncate.GetPlanStep(), 0, TTestTxConfig::TxTablet0);
+        plan->Record.AddTransactions()->SetTxId(truncate.GetTxId());
+        ForwardToTablet(Runtime, TTestTxConfig::TxTablet0, Sender, plan.Release());
+        Runtime.WaitFor("truncate executed", [&] {
+            return Engine().GetTables().begin()->second->GetLastTruncate() == truncate;
+        }, TDuration::Seconds(10));
+    }
+
     void PersistTruncates(const std::vector<NOlap::TSnapshot>& snapshots) {
         class TTxSaveTruncates: public NTabletFlatExecutor::ITransaction {
             const TInternalPathId PathId;
@@ -110,9 +159,7 @@ Y_UNIT_TEST_SUITE(TColumnShardTruncate) {
     Y_UNIT_TEST(PlannedTruncateMarksLivePortions) {
         TTruncateShard shard({ .DeferredLoading = false });
         shard.Controller->DisableBackground(NYDBTest::ICSController::EBackground::Cleanup);
-        const auto txId = shard.TxId++;
-        const auto step = SetupSchema(shard.Runtime, shard.Sender, TruncateTableTxBody(TableId, 2), txId);
-        const NOlap::TSnapshot truncate(step, txId);
+        const auto truncate = shard.Truncate();
 
         const auto& portions = shard.Engine().GetTables().begin()->second->GetPortions();
         UNIT_ASSERT(!portions.empty());
@@ -128,18 +175,52 @@ Y_UNIT_TEST_SUITE(TColumnShardTruncate) {
         ProposeSchemaTxFail(shard.Runtime, shard.Sender, TruncateTableTxBody(copyId, 3), shard.TxId++);
     }
 
+    Y_UNIT_TEST(ScanKeepsItsSnapshotAcrossTruncate) {
+        TTruncateShard shard({ .DeferredLoading = false });
+        auto reader = shard.StartScan({ 0, 499 });
+        UNIT_ASSERT(reader->WaitScannerAnswer());
+        UNIT_ASSERT(!reader->IsError());
+
+        const auto truncate = shard.Truncate();
+        UNIT_ASSERT_VALUES_EQUAL(shard.RowsAt(truncate), 0);
+        UNIT_ASSERT_VALUES_EQUAL(shard.ReadRows(*reader), 300);
+    }
+
     Y_UNIT_TEST(FullLoadRestoresVisibilityBetweenTruncates) {
         TTruncateShard shard({ .DeferredLoading = false });
-        const auto first = shard.Snapshot;
+        shard.Controller->DisableBackground(NYDBTest::ICSController::EBackground::Cleanup);
+        const auto before = shard.Snapshot;
+        const auto first = shard.Truncate();
         shard.WriteAndCommit(TableId, { 600, 610 });
-        const auto second = shard.Snapshot;
-        shard.PersistTruncates({ first, second });
+        const auto between = shard.Snapshot;
+        const auto second = shard.Truncate(3);
         shard.Reboot();
 
-        shard.Snapshot = NOlap::TSnapshot(second.GetPlanStep(), shard.TxId - 1);
-        auto reader = shard.StartScan({ 0, 609 });
-        UNIT_ASSERT(reader->WaitScannerAnswer());
-        UNIT_ASSERT_VALUES_EQUAL(shard.ReadRows(*reader), 10);
+        const auto& markers = shard.Engine().GetTables().begin()->second->GetTruncates();
+        UNIT_ASSERT(markers.contains(first));
+        UNIT_ASSERT(markers.contains(second));
+        UNIT_ASSERT_VALUES_EQUAL(shard.RowsAt(before), 300);
+        UNIT_ASSERT_VALUES_EQUAL(shard.RowsAt(first), 0);
+        UNIT_ASSERT_VALUES_EQUAL(shard.RowsAt(between), 10);
+        UNIT_ASSERT_VALUES_EQUAL(shard.RowsAt(second), 0);
+    }
+
+    Y_UNIT_TEST(TruncateDuringDeferredLoading) {
+        TTruncateShard shard;
+        shard.Controller->DisableBackground(NYDBTest::ICSController::EBackground::Cleanup);
+        shard.AllowBatches(1);
+        shard.Reboot();
+        shard.WaitBatchesLoaded(1);
+        const auto& granule = *shard.Engine().GetTables().begin()->second;
+        UNIT_ASSERT_VALUES_EQUAL(granule.GetDataStats().GetWritten().GetRecordsCount(), 100);
+        UNIT_ASSERT_VALUES_EQUAL(shard.GetTableStats().GetRowCount(), 300);
+
+        shard.Truncate();
+        UNIT_ASSERT_VALUES_EQUAL(shard.GetTableStats().GetRowCount(), 0);
+        shard.AllowBatches(std::nullopt);
+        shard.WaitBatchesLoaded(3);
+        UNIT_ASSERT_VALUES_EQUAL(granule.GetDataStats().GetRemoved().GetRecordsCount(), 300);
+        UNIT_ASSERT(granule.GetActivePortions().empty());
     }
 
     Y_UNIT_TEST(DeferredLoadAccountsForTruncatedPortions) {
@@ -187,28 +268,53 @@ Y_UNIT_TEST_SUITE(TColumnShardTruncate) {
         UNIT_ASSERT_VALUES_EQUAL(portion.GetRemoveSnapshotVerified(), appearance);
     }
 
+    Y_UNIT_TEST(TruncateRemovesCompactionOutputPublishedBetweenExecuteAndComplete) {
+        TTruncateShard shard({ .DeferredLoading = false });
+        shard.Controller->DisableBackground(NYDBTest::ICSController::EBackground::Cleanup);
+        auto publication = shard.TakeCompaction();
+        const auto compaction = std::static_pointer_cast<NOlap::TCompactColumnEngineChanges>(publication->Get()->IndexChanges);
+        const auto truncate = shard.ProposeTruncate();
+        const auto& granule = *shard.Engine().GetTables().begin()->second;
+
+        auto commits = shard.BlockCommitCompletion();
+        shard.Runtime.Send(publication.Release(), 0, true);
+        shard.Runtime.WaitFor("compaction executed", [&] {
+            return granule.GetDataStats().GetCompacted().GetCount() > 0;
+        }, TDuration::Seconds(10));
+        shard.ExecutePlannedTruncate(truncate);
+        UNIT_ASSERT_VALUES_EQUAL(granule.GetDataStats().GetCompacted().GetCount(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(shard.GetTableStats().GetRowCount(), 0);
+        UNIT_ASSERT(!compaction->GetAppendedPortions().empty());
+        std::vector<ui64> outputs;
+        for (const auto& output : compaction->GetAppendedPortions()) {
+            const auto id = output.GetPortionResult().GetPortionInfo().GetPortionId();
+            UNIT_ASSERT(!granule.GetPortions().contains(id));
+            outputs.push_back(id);
+        }
+
+        commits.Stop().Unblock();
+        shard.Runtime.WaitFor("truncate completed", [&] {
+            return shard.Controller->GetTheOnlyShard()->GetSnapshotOrdering().GetLastCompletedTx() == truncate;
+        }, TDuration::Seconds(10));
+        for (const auto id : outputs) {
+            UNIT_ASSERT_VALUES_EQUAL(granule.GetPortionVerified(id).GetRemoveSnapshotVerified(), truncate);
+        }
+    }
+
     Y_UNIT_TEST(TruncateCancelsCompactionAfterSuccessfulPut) {
         TTruncateShard shard({ .DeferredLoading = false });
         shard.Controller->DisableBackground(NYDBTest::ICSController::EBackground::GC);
-        shard.WriteAndCommit(TableId, { 0, 100 });
-        TBlockEvents<TEvPrivate::TEvWriteIndex> publication(shard.Runtime, [](const auto& ev) {
-            return ev->Get()->GetPutStatus() == NKikimrProto::OK &&
-                   dynamic_cast<const NOlap::TCompactColumnEngineChanges*>(ev->Get()->IndexChanges.get());
-        });
-        shard.Controller->EnableBackground(NYDBTest::ICSController::EBackground::Compaction);
-        shard.SendPeriodicWakeup();
-        shard.Runtime.WaitFor("compaction ready to publish", [&] {
-            return !publication.empty();
-        }, TDuration::Seconds(30));
-        shard.Controller->DisableBackground(NYDBTest::ICSController::EBackground::Compaction);
+        shard.Controller->DisableBackground(NYDBTest::ICSController::EBackground::Cleanup);
+        auto publication = shard.TakeCompaction();
+        const auto truncate = shard.ProposeTruncate();
 
-        const auto changes = publication.front()->Get()->IndexChanges;
+        const auto changes = publication->Get()->IndexChanges;
         UNIT_ASSERT_GT(changes->GetBlobsAction().GetWritingBlobsCount(), 0);
         const auto* tablet = shard.Controller->GetTheOnlyShard();
         const auto& locks = tablet->GetDataLocksManager();
         const auto& input = changes->GetPortionsToAccess().front();
         UNIT_ASSERT(locks->IsLocked(input, NOlap::NDataLocks::ELockCategory::Cleanup));
-        auto& granule = shard.Engine().MutableGranuleVerified(input->GetPathId());
+        const auto& granule = shard.Engine().GetGranuleVerified(input->GetPathId());
         const auto portionsBefore = granule.GetPortions().size();
         const auto keptBlobs = [&] {
             return CountLocalDbTableRows(shard.Runtime, TTestTxConfig::TxTablet0, "BlobsToKeep", "'('('BlobId (Null) (Void)))", "'('BlobId)");
@@ -216,18 +322,21 @@ Y_UNIT_TEST_SUITE(TColumnShardTruncate) {
         const auto keptBefore = keptBlobs();
         const auto writesBefore = tablet->GetTabletCounters().GetValue(COUNTER_WRITE_SUCCESS);
 
-        granule.AddTruncate(shard.Snapshot);
-        publication.Stop().Unblock();
-        shard.Runtime.WaitFor("compaction finished", [&] {
-            return shard.Controller->GetCompactionFinishedCounter().Val() > 0;
-        }, TDuration::Seconds(30));
-
-        UNIT_ASSERT(changes->IsAborted());
-        UNIT_ASSERT_VALUES_EQUAL(granule.GetPortions().size(), portionsBefore);
+        auto commits = shard.BlockCommitCompletion();
+        shard.ExecutePlannedTruncate(truncate);
+        shard.Runtime.Send(publication.Release(), 0, true);
+        shard.Runtime.WaitFor("compaction aborted before truncate completes", [&] {
+            return changes->IsAborted();
+        }, TDuration::Seconds(10));
         for (const auto& portion : changes->GetPortionsToAccess()) {
             UNIT_ASSERT(!portion->HasRemoveSnapshot());
             UNIT_ASSERT(!locks->IsLocked(portion, NOlap::NDataLocks::ELockCategory::Cleanup));
         }
+        commits.Stop().Unblock();
+        shard.Runtime.WaitFor("cancelled compaction completed", [&] {
+            return shard.Controller->GetCompactionFinishedCounter().Val() > 0;
+        }, TDuration::Seconds(10));
+        UNIT_ASSERT_VALUES_EQUAL(granule.GetPortions().size(), portionsBefore);
         UNIT_ASSERT_VALUES_EQUAL(keptBlobs(), keptBefore);
         UNIT_ASSERT_VALUES_EQUAL(tablet->GetTabletCounters().GetValue(COUNTER_WRITE_SUCCESS), writesBefore);
     }

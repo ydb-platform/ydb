@@ -24,6 +24,7 @@ PEERDIR(
     ydb/core/tx/columnshard/hooks/abstract
     ydb/core/tx/columnshard/hooks/testing
     ydb/core/tx/columnshard/test_helper
+    ydb/core/tx/conveyor_composite/service
     ydb/core/tx/long_tx_service/public
     ydb/core/tx/tx_proxy
     ydb/library/testlib/s3_recipe_helper

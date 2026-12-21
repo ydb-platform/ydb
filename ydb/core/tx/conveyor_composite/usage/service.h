@@ -50,6 +50,11 @@ public:
 
 class TInsertServiceOperator {
 public:
+    static TProcessGuard StartProcess(
+        ui64 lockId, ui64 schedulerQueryId, const NKqp::NScheduler::NHdrf::TFullPoolId& schedulerPool) {
+        return TServiceOperator::StartProcess(ESpecialTaskCategory::Insert, "BulkUpsert", lockId, TCPULimitsConfig{}, schedulerQueryId, schedulerPool);
+    }
+
     static bool SendTaskToExecute(const std::shared_ptr<ITask>& task) {
         return TServiceOperator::SendTaskToExecute(task, ESpecialTaskCategory::Insert, 0);
     }

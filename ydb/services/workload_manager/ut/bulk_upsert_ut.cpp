@@ -27,6 +27,8 @@ struct TUploadOptions {
     bool EnablePools = true;
     bool EnableBulkUpsertPools = true;
     bool FlowControl = false;
+    ui32 ColumnShards = 1;
+    bool SubscriptionRetries = true;
 };
 
 class TUploadFixture {
@@ -42,11 +44,16 @@ public:
         }
         settings.FeatureFlags.SetEnableResourcePoolsCounters(true);
         settings.FeatureFlags.SetEnableCsFlowControl(options.FlowControl);
+        settings.FeatureFlags.SetEnableCsOverloadsSubscriptionRetries(options.SubscriptionRetries);
         *settings.AppConfig->MutableFeatureFlags() = settings.FeatureFlags;
         Server = new Tests::TServer(settings);
         NKqp::InitRoot(Server, Runtime().AllocateEdgeActor());
-        Ddl(TStringBuilder() << "CREATE TABLE `/Root/uploads` (id Uint64 NOT NULL, PRIMARY KEY (id)) "
-                             << (Column ? "PARTITION BY HASH(id) WITH (STORE=COLUMN, AUTO_PARTITIONING_MIN_PARTITIONS_COUNT=1)" : ""));
+        TStringBuilder ddl;
+        ddl << "CREATE TABLE `/Root/uploads` (id Uint64 NOT NULL, PRIMARY KEY (id))";
+        if (Column) {
+            ddl << " PARTITION BY HASH(id) WITH (STORE=COLUMN, AUTO_PARTITIONING_MIN_PARTITIONS_COUNT=" << options.ColumnShards << ")";
+        }
+        Ddl(ddl);
 
         PlaceObserver = Runtime().AddObserver<TEvPlaceRequestIntoPool>([this](auto& ev) {
             if (ev->Get()->SessionId.StartsWith("bulk-upsert/")) {
@@ -65,6 +72,12 @@ public:
         ColumnObserver = Runtime().AddObserver<TDataEvents::TEvWrite>([this](auto& ev) {
             const auto& record = ev->Get()->Record;
             if (record.OperationsSize() && record.GetOperations(0).GetIsBulk()) {
+                UNIT_ASSERT(!record.HasTxId());
+                UNIT_ASSERT_VALUES_EQUAL(record.HasSchedulerQueryId(), record.HasPoolId());
+                if (record.HasSchedulerQueryId()) {
+                    UNIT_ASSERT(record.GetSchedulerQueryId());
+                    SchedulerQueryIds.push_back(record.GetSchedulerQueryId());
+                }
                 ColumnWriters.insert(ev->Sender);
                 ObserveWrite(record);
             }
@@ -204,6 +217,7 @@ public:
     THashSet<TActorId> Workers;
     THashSet<TActorId> ColumnWriters;
     TVector<TShardPool> Writes;
+    TVector<ui64> SchedulerQueryIds;
 
 private:
     template <class TRecord>
@@ -515,6 +529,44 @@ Y_UNIT_TEST_SUITE(BulkUpsertWorkloadManager) {
         UNIT_ASSERT(retry);
         UNIT_ASSERT_VALUES_EQUAL(f.Writes.size(), 2);
         f.ExpectShardPool("uploads");
+    }
+
+    Y_UNIT_TEST_TWIN(ShouldShareSchedulerQueryIdAcrossColumnShards, FlowControl) {
+        TUploadFixture f(true, { .FlowControl = FlowControl, .ColumnShards = 2 });
+        f.CreatePool("TOTAL_CPU_LIMIT_PERCENT_PER_NODE=50");
+        f.WaitCapsSnapshot();
+        for (ui64 batch = 0; batch < 2; ++batch) {
+            auto request = f.Request();
+            TStringBuilder data;
+            data << "id\n";
+            for (ui64 i = 0; i < 128; ++i) {
+                data << batch * 128 + i << "\n";
+            }
+            request.set_data(TString(data));
+            f.Expect(f.Upload(std::move(request)));
+            UNIT_ASSERT_VALUES_EQUAL(f.SchedulerQueryIds.size(), (batch + 1) * 2);
+            UNIT_ASSERT_VALUES_EQUAL(f.SchedulerQueryIds[batch * 2], f.SchedulerQueryIds[batch * 2 + 1]);
+        }
+        UNIT_ASSERT(f.SchedulerQueryIds.front() != f.SchedulerQueryIds.back());
+        f.ExpectShardPool("uploads");
+    }
+
+    Y_UNIT_TEST_TWIN(ShouldPreserveSchedulerQueryIdOnColumnShardRetry, FlowControl) {
+        TUploadFixture f(true, { .FlowControl = FlowControl, .SubscriptionRetries = false });
+        f.CreatePool();
+        bool retry = false;
+        auto observer = f.Runtime().AddObserver<TDataEvents::TEvWriteResult>([&](auto& ev) {
+            if (!retry && f.ColumnWriters.contains(ev->GetRecipientRewrite())) {
+                auto& record = ev->Get()->Record;
+                UNIT_ASSERT_VALUES_EQUAL(record.GetStatus(), NKikimrDataEvents::TEvWriteResult::STATUS_COMPLETED);
+                record.SetStatus(NKikimrDataEvents::TEvWriteResult::STATUS_OVERLOADED);
+                retry = true;
+            }
+        });
+        f.Expect(f.Upload(f.Request()));
+        UNIT_ASSERT(retry);
+        UNIT_ASSERT_VALUES_EQUAL(f.SchedulerQueryIds.size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(f.SchedulerQueryIds.front(), f.SchedulerQueryIds.back());
     }
 
     Y_UNIT_TEST_TWIN(ShouldPassAdmittedPoolToColumnShard, FlowControl) {

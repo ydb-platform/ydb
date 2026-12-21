@@ -1,4 +1,5 @@
 #pragma once
+#include <ydb/core/kqp/runtime/scheduler/fwd.h>
 #include <ydb/core/tx/columnshard/common/path_id.h>
 #include <ydb/core/tx/columnshard/counters/columnshard.h>
 #include <ydb/core/tx/columnshard/engines/scheme/versions/abstract_scheme.h>
@@ -33,6 +34,8 @@ private:
     const bool IsBulk;
     const std::shared_ptr<NLWTrace::TOrbit> Orbit;
     const TMonotonic ReceivedAt;
+    std::optional<NKqp::NScheduler::NHdrf::TFullPoolId> SchedulerPool;
+    const ui64 SchedulerQueryId;
 
 public:
     bool operator<(const TWriteTask& item) const {
@@ -53,7 +56,8 @@ public:
         const NOlap::TSnapshot& mvccSnapshot, const ui64 lockId, const std::optional<ui32> lockNodeId,
         const NKikimrDataEvents::ELockMode lockMode, const NEvWrite::EModificationType modificationType, const EOperationBehaviour behaviour,
         const std::optional<TDuration> timeout, const ui64 txId, const bool isBulk, std::shared_ptr<NLWTrace::TOrbit> orbit,
-        const TMonotonic receivedAt)
+        const TMonotonic receivedAt,
+        std::optional<NKqp::NScheduler::NHdrf::TFullPoolId> schedulerPool, ui64 schedulerQueryId)
         : ArrowData(arrowData)
         , Schema(schema)
         , SourceId(sourceId)
@@ -71,6 +75,8 @@ public:
         , IsBulk(isBulk)
         , Orbit(std::move(orbit))
         , ReceivedAt(receivedAt)
+        , SchedulerPool(std::move(schedulerPool))
+        , SchedulerQueryId(schedulerQueryId)
     {
     }
 

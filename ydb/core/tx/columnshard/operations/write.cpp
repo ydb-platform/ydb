@@ -11,7 +11,6 @@
 #include <ydb/core/tx/columnshard/engines/column_engine_logs.h>
 #include <ydb/core/tx/columnshard/engines/writer/indexed_blob_constructor.h>
 #include <ydb/core/tx/conveyor/usage/service.h>
-#include <ydb/core/tx/conveyor_composite/usage/service.h>
 
 #include <library/cpp/lwtrace/all.h>
 
@@ -47,7 +46,7 @@ void TWriteOperation::Start(TColumnShard& owner, const NEvWrite::IDataContainer:
         (ui64)owner.Settings.CacheDataAfterCompaction != 0));
     NEvWrite::TWriteData writeData(writeMeta, data, owner.TablesManager.GetPrimaryIndex()->GetReplaceKey(), std::move(writingAction));
     std::shared_ptr<NConveyor::ITask> task = std::make_shared<NOlap::TBuildBatchesTask>(std::move(writeData), context);
-    NConveyorComposite::TInsertServiceOperator::SendTaskToExecute(task);
+    context.SendTaskToExecute(task);
 
     Status = EOperationStatus::Started;
 }

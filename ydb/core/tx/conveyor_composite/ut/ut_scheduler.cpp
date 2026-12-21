@@ -145,7 +145,7 @@ namespace NKikimr::NConveyorComposite {
 
         TTestSchedulerQuery MakeSchedulerQuery(
             const TSchedulerQueryIdentity& identity, const TDuration delay = TDuration::MicroSeconds(10), const ui64 fairShare = 1,
-            const std::optional<TDuration> minDelay = std::nullopt) {
+            const std::optional<TDuration> minDelay = std::nullopt, const TString& poolId = "pool") {
             using namespace NKqp::NScheduler;
             auto delayParams = std::make_shared<TDelayParams>(TDelayParams{
                 .MaxDelay = delay,
@@ -156,7 +156,7 @@ namespace NKikimr::NConveyorComposite {
             auto counters = MakeIntrusive<NMonitoring::TDynamicCounters>();
             auto root = std::make_shared<NHdrf::NDynamic::TRoot>(counters);
             auto database = std::make_shared<NHdrf::NDynamic::TDatabase>("database");
-            auto pool = std::make_shared<NHdrf::NDynamic::TPool>("pool", counters);
+            auto pool = std::make_shared<NHdrf::NDynamic::TPool>(poolId, counters);
             auto query = std::make_shared<NHdrf::NDynamic::TQuery>(identity.QueryId, delayParams.get(), false);
             root->AddDatabase(database);
             database->AddPool(pool);
@@ -235,17 +235,19 @@ namespace NKikimr::NConveyorComposite {
             }
 
             void RegisterProcess(const ui64 processId, const TSchedulerQueryIdentity& identity,
-                                 const ESpecialTaskCategory category = ESpecialTaskCategory::Scan, const TString& scopeId = "scope", double scopeLimit = 1000) {
-                const auto schedulerPool = identity.IsServiceQuery ? std::nullopt : std::make_optional(MakeSchedulerPool());
+                                 const ESpecialTaskCategory category = ESpecialTaskCategory::Scan, const TString& scopeId = "scope", double scopeLimit = 1000,
+                                 const NKqp::NScheduler::NHdrf::TFullPoolId& pool = MakeSchedulerPool()) {
+                const auto schedulerPool = identity.IsServiceQuery ? std::nullopt : std::make_optional(pool);
                 Runtime.Send(Distributor, Sink, new TEvExecution::TEvRegisterProcess(TCPULimitsConfig(scopeLimit), category, scopeId, processId, identity.QueryId, schedulerPool));
             }
 
-            void SendQueryResponse(const NKqp::NScheduler::NHdrf::NDynamic::TQueryPtr& query) {
+            void SendQueryResponse(const NKqp::NScheduler::NHdrf::NDynamic::TQueryPtr& query,
+                                   const NKqp::NScheduler::NHdrf::TFullPoolId& pool = MakeSchedulerPool()) {
                 auto database = Runtime.GrabEdgeEvent<NKqp::NScheduler::TEvAddDatabase>(Scheduler);
                 auto request = Runtime.GrabEdgeEvent<NKqp::NScheduler::TEvAddQuery>(Scheduler);
-                UNIT_ASSERT_VALUES_EQUAL(database->Get()->DatabaseId, "database");
-                UNIT_ASSERT_VALUES_EQUAL(request->Get()->DatabaseId, "database");
-                UNIT_ASSERT_VALUES_EQUAL(request->Get()->PoolId, "pool");
+                UNIT_ASSERT_VALUES_EQUAL(database->Get()->DatabaseId, pool.DatabaseId);
+                UNIT_ASSERT_VALUES_EQUAL(request->Get()->DatabaseId, pool.DatabaseId);
+                UNIT_ASSERT_VALUES_EQUAL(request->Get()->PoolId, pool.PoolId);
                 UNIT_ASSERT_VALUES_EQUAL(request->Cookie, request->Get()->QueryId);
                 auto response = std::make_unique<NKqp::NScheduler::TEvQueryResponse>();
                 response->Query = query;
@@ -322,6 +324,52 @@ namespace NKikimr::NConveyorComposite {
     } // namespace
 
     Y_UNIT_TEST_SUITE(CompositeConveyorScheduler) {
+        Y_UNIT_TEST(InsertSharesCpuQuotaWithinPool) {
+            using namespace NKqp::NScheduler;
+            constexpr auto insert = ESpecialTaskCategory::Insert;
+            auto config = BuildConfig({2}, {{{insert, 1}}});
+            config.MutableWorkerPools(0)->SetSchedulingMode(NConfig::TProtoWorkerPool::Schedulable);
+            auto first = MakeSchedulerQuery(MakeIdentity(1));
+            auto second = std::make_shared<NHdrf::NDynamic::TQuery>(2, first.DelayParams.get(), false);
+            first.Query->GetParent()->AddQuery(second);
+            auto snapshot = std::make_shared<NHdrf::NSnapshot::TQuery>(second);
+            snapshot->CpuMaxDemand = 1;
+            snapshot->CpuFairShare = 1;
+            second->SetSnapshot(snapshot);
+            const NHdrf::TFullPoolId poolB{"database", "other"};
+            auto other = MakeSchedulerQuery(MakeIdentity(3), TDuration::MicroSeconds(10), 1, std::nullopt, poolB.PoolId);
+            TSchedulerRuntimeFixture fixture(config, true);
+            fixture.RegisterProcess(1, MakeIdentity(1), insert);
+            fixture.SendQueryResponse(first.Query);
+            fixture.RegisterProcess(2, MakeIdentity(2), insert);
+            fixture.SendQueryResponse(second);
+            fixture.RegisterProcess(3, MakeIdentity(3), insert, "scope", 1000, poolB);
+            fixture.SendQueryResponse(other.Query, poolB);
+
+            TAtomicCounter a1, a2, b;
+            TWorkerEventBlocker<TEvInternal::TEvNewTask> held(fixture.Runtime, [](const auto& ev) {
+                return ev->Get()->GetQueryIdentity() == MakeIdentity(1);
+            });
+            fixture.Submit(a1, 1, insert);
+            fixture.WaitFor([&] { return held.size() == 1; });
+            fixture.Submit(a2, 2, insert);
+            fixture.WaitFor([&] { return second->CpuThrottle.load() == 1; });
+            fixture.Submit(b, 3, insert);
+            fixture.WaitFor([&] { return b.Val() == 1; });
+            UNIT_ASSERT_VALUES_EQUAL(a2.Val(), 0);
+            UNIT_ASSERT_VALUES_EQUAL(first.Query->GetParent()->CpuUsage.load(), 1);
+            held.Stop().Unblock();
+            fixture.WaitFor([&] {
+                return a1.Val() == 1 && a2.Val() == 1 && first.Query->GetParent()->CpuUsage.load() == 0 &&
+                    other.Query->GetParent()->CpuUsage.load() == 0;
+            });
+            for (ui64 id = 1; id <= 3; ++id) {
+                fixture.UnregisterProcess(id, insert);
+            }
+            fixture.WaitFor([&] { return fixture.Removes.size() == 3; });
+            UNIT_ASSERT(fixture.Adds == fixture.Removes);
+        }
+
         /* Scenario:
             Register and migrate through TasksManager; index all processes, including idle ones, by full identity.
             Preserve usage, queues and scopes through rehash, migration and late accounting.

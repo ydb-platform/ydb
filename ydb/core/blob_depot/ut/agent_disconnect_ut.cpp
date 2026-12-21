@@ -45,6 +45,7 @@ struct TTestEnv {
     static constexpr ui32 VirtualGroupId = 0x80000000;
     TTestBasicRuntime Runtime{3};
     ui32 DataGroupId = 0;
+    ui32 SystemGroupId = 0;
     NKikimrBlobDepot::TBlobDepotConfig Config;
     THashSet<ui64> PrepareResults;
     THashMap<TActorId, ui64> RequestIds;
@@ -87,6 +88,7 @@ struct TTestEnv {
         auto* info = CreateTestTabletInfo(TabletId, TTabletTypes::BlobDepot);
         info->Channels.resize(3); // two system channels and one data channel, matching the config below
         DataGroupId = info->GroupFor(2, 1);
+        SystemGroupId = info->GroupFor(0, 1);
         const auto bootstrapper = CreateTestBootstrapper(Runtime, info, CreateBlobDepot);
         Runtime.EnableScheduleForActor(bootstrapper);
         Config.SetName("disconnect-test");
@@ -830,6 +832,72 @@ struct TRegisteringAgentEnv : TTestEnv {
         UNIT_ASSERT_VALUES_EQUAL(result->Get()->Status, status);
     }
 };
+
+// The agent misses the push with a new block, so its cached lease is still valid when the block is reported successful.
+struct TMissedBlockEnv : TTestEnv {
+    static constexpr ui64 UserTabletId = 12345;
+    const TActorId Agent = StartAgent();
+    const TActorId Edge = Runtime.AllocateEdgeActor();
+    TBlockEvents<TEvBlobDepot::TEvPushNotify> Pushes{Runtime, [this](const auto& ev) {
+        return ev->Recipient == Agent && ev->Get()->Record.BlockedTabletsSize();
+    }};
+
+    TMissedBlockEnv()
+        : TTestEnv(TLocalMode{})
+    {
+        const auto blocker = Connect(1);
+        UNIT_ASSERT_VALUES_EQUAL(GetBlock(), 0);
+        Block(blocker, UserTabletId);
+        ExpectBlocked(blocker);
+        UNIT_ASSERT_VALUES_EQUAL(Pushes.size(), 1);
+    }
+
+    template<class TResult>
+    typename TResult::TPtr Execute(IEventBase* request) {
+        Runtime.SendAsync(new IEventHandle(Agent, Edge, request));
+        auto result = Runtime.GrabEdgeEventRethrow<TResult>(Edge, TDuration::Seconds(1));
+        UNIT_ASSERT(result);
+        return result;
+    }
+
+    ui32 GetBlock() {
+        const auto result = Execute<TEvBlobStorage::TEvGetBlockResult>(
+            new TEvBlobStorage::TEvGetBlock(UserTabletId, TInstant::Max()));
+        UNIT_ASSERT_VALUES_EQUAL(result->Get()->Status, NKikimrProto::OK);
+        return result->Get()->BlockedGeneration;
+    }
+
+    std::unique_ptr<TEvBlobStorage::TEvGet> MakeGet() const {
+        return std::make_unique<TEvBlobStorage::TEvGet>(TLogoBlobID(UserTabletId, 1, 1, 0, 100, 0), 0, 0,
+            TInstant::Max(), NKikimrBlobStorage::FastRead);
+    }
+};
+
+void CheckGetBlockDuringDepotRestart(bool reconnect) {
+    TTestEnv env(TLocalMode{});
+    const auto agent = env.StartAgent();
+    const auto edge = env.Runtime.AllocateEdgeActor();
+    const auto toAgent = [&](const auto& ev) { return ev->Recipient == agent; };
+
+    TBlockEvents<TEvBlobDepot::TEvQueryBlocksResult> replies(env.Runtime, toAgent);
+    env.Runtime.SendAsync(new IEventHandle(agent, edge, new TEvBlobStorage::TEvGetBlock(12345, TInstant::Max())));
+    env.Runtime.WaitFor("block query", [&] { return !replies.empty(); }, TDuration::Seconds(1));
+    replies.Stop();
+    replies.clear();
+
+    TBlockEvents<TEvBlobDepot::TEvRegisterAgentResult> registrations(env.Runtime, toAgent);
+    RebootTablet(env.Runtime, TTestEnv::TabletId, env.Runtime.AllocateEdgeActor());
+    env.Runtime.WaitFor("agent reconnect", [&] { return !registrations.empty(); }, TDuration::Seconds(5));
+    UNIT_ASSERT(!env.Runtime.GrabEdgeEventRethrow<TEvBlobStorage::TEvGetBlockResult>(edge, TDuration::Seconds(1)));
+
+    if (reconnect) {
+        registrations.Stop().Unblock();
+    }
+    const auto result = env.Runtime.GrabEdgeEventRethrow<TEvBlobStorage::TEvGetBlockResult>(edge,
+        reconnect ? TDuration::Seconds(1) : TDuration::Seconds(60));
+    UNIT_ASSERT(result);
+    UNIT_ASSERT_VALUES_EQUAL(result->Get()->Status, reconnect ? NKikimrProto::OK : NKikimrProto::TIMEOUT);
+}
 
 void CheckQueuedMetadataDeadlines(bool reconnectAtDeadline) {
     TRegisteringAgentEnv env;
@@ -1724,6 +1792,113 @@ Y_UNIT_TEST_SUITE(BlobDepotAgentDisconnect) {
         env.Block(blocker, tabletId);
         // The mock storage reports that the first request already installed this block.
         env.ExpectBlocked(blocker, NKikimrProto::ALREADY);
+    }
+
+    Y_UNIT_TEST(GetBlockSeesBlockMissedByAgent) {
+        TMissedBlockEnv env;
+        UNIT_ASSERT_VALUES_EQUAL(env.GetBlock(), 1);
+    }
+
+    Y_UNIT_TEST(DiscoverSeesBlockMissedByAgent) {
+        TMissedBlockEnv env;
+        const auto result = env.Execute<TEvBlobStorage::TEvDiscoverResult>(new TEvBlobStorage::TEvDiscover(
+            env.UserTabletId, 0, false, true, TInstant::Max(), 0, true));
+        UNIT_ASSERT_VALUES_EQUAL(result->Get()->Status, NKikimrProto::NODATA);
+        UNIT_ASSERT_VALUES_EQUAL(result->Get()->BlockedGeneration, 1);
+    }
+
+    Y_UNIT_TEST(ReaderIsFencedByBlockMissedByAgent) {
+        TMissedBlockEnv env;
+        for (const auto& [generation, status] : {std::pair(1, NKikimrProto::BLOCKED), {2, NKikimrProto::OK}}) {
+            auto get = env.MakeGet();
+            get->ReaderTabletData.emplace(env.UserTabletId, generation);
+            const auto result = env.Execute<TEvBlobStorage::TEvGetResult>(get.release());
+            UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->Status, status, "reader generation " << generation);
+        }
+    }
+
+    Y_UNIT_TEST(ForcedBlockAcceptsBlockMissedByAgent) {
+        TMissedBlockEnv env;
+        for (const auto& [generation, status] : {std::pair(1, NKikimrProto::OK), {2, NKikimrProto::ERROR}}) {
+            auto get = env.MakeGet();
+            get->ForceBlockTabletData.emplace(env.UserTabletId, generation);
+            const auto result = env.Execute<TEvBlobStorage::TEvGetResult>(get.release());
+            UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->Status, status, "required generation " << generation);
+        }
+    }
+
+    Y_UNIT_TEST(GetBlockIgnoresReplyToEarlierQuery) {
+        TTestEnv env(TLocalMode{});
+        constexpr ui64 tabletId = 12345;
+        const auto agent = env.StartAgent();
+        const auto edge = env.Runtime.AllocateEdgeActor();
+        const auto blocker = env.Connect(1);
+        const auto getBlock = [&](ui64 cookie) {
+            env.Runtime.SendAsync(new IEventHandle(agent, edge,
+                new TEvBlobStorage::TEvGetBlock(tabletId, TInstant::Max()), 0, cookie));
+        };
+        THashSet<ui64> queries;
+        auto observer = env.Runtime.AddObserver<TEvBlobDepot::TEvQueryBlocksResult>(
+            [&](TEvBlobDepot::TEvQueryBlocksResult::TPtr& ev) {
+                if (ev->Recipient == agent) {
+                    queries.insert(ev->Cookie);
+                }
+            });
+
+        TBlockEvents<TEvBlobDepot::TEvQueryBlocksResult> replies(env.Runtime, [&](const auto& ev) {
+            return ev->Recipient == agent;
+        });
+        TBlockEvents<TEvBlobDepot::TEvPushNotify> pushes(env.Runtime, [&](const auto& ev) {
+            return ev->Recipient == agent && ev->Get()->Record.BlockedTabletsSize();
+        });
+        getBlock(1);
+        env.Runtime.WaitFor("block query", [&] { return !replies.empty(); }, TDuration::Seconds(1));
+        env.Block(blocker, tabletId);
+        env.ExpectBlocked(blocker);
+
+        // These requests arrived after the block, so the held reply is too old for them. They share the next query.
+        getBlock(2);
+        getBlock(3);
+        env.Runtime.SimulateSleep(TDuration::MilliSeconds(100));
+        replies.Stop().Unblock();
+        THashMap<ui64, ui32> generations;
+        for (ui32 i = 0; i < 3; ++i) {
+            const auto result = env.Runtime.GrabEdgeEventRethrow<TEvBlobStorage::TEvGetBlockResult>(edge, TDuration::Seconds(1));
+            UNIT_ASSERT(result);
+            UNIT_ASSERT_VALUES_EQUAL(result->Get()->Status, NKikimrProto::OK);
+            generations[result->Cookie] = result->Get()->BlockedGeneration;
+        }
+        UNIT_ASSERT_VALUES_EQUAL(generations.at(1), 0);
+        UNIT_ASSERT_VALUES_EQUAL(generations.at(2), 1);
+        UNIT_ASSERT_VALUES_EQUAL(generations.at(3), 1);
+        UNIT_ASSERT_VALUES_EQUAL(queries.size(), 2);
+    }
+
+    Y_UNIT_TEST(GetBlockSurvivesDepotRestart) {
+        CheckGetBlockDuringDepotRestart(true);
+    }
+
+    Y_UNIT_TEST(GetBlockTimesOutWithoutDepot) {
+        CheckGetBlockDuringDepotRestart(false);
+    }
+
+    Y_UNIT_TEST(SupersededDepotDoesNotAnswerQueryBlocks) {
+        TTestEnv env(TLocalMode{});
+        const auto agent = env.Connect(1);
+        env.QueryBlocks(agent, 12345);
+
+        // A new leader starts by blocking the previous generations in the system group.
+        const auto edge = env.Runtime.AllocateEdgeActor();
+        env.Runtime.SendAsync(CreateEventForBSProxy(edge, env.SystemGroupId,
+            new TEvBlobStorage::TEvBlock(TTestEnv::TabletId, 100, TInstant::Max()), 0));
+        const auto blocked = env.Runtime.GrabEdgeEventRethrow<TEvBlobStorage::TEvBlockResult>(edge, TDuration::Seconds(1));
+        UNIT_ASSERT(blocked);
+        UNIT_ASSERT_VALUES_EQUAL(blocked->Get()->Status, NKikimrProto::OK);
+
+        // The old leader may answer until its executor lease expires.
+        env.Runtime.SimulateSleep(TDuration::Seconds(2));
+        env.SendQueryBlocks(agent, 12345);
+        UNIT_ASSERT(!env.Runtime.GrabEdgeEventRethrow<TEvBlobDepot::TEvQueryBlocksResult>(agent.Edge, TDuration::Seconds(1)));
     }
 
 #ifndef KIKIMR_DISABLE_S3_OPS

@@ -5192,8 +5192,8 @@ public:
                 return StartCommitAttempt();
             } else if (AppData()->FeatureFlags.GetEnableCommitRetry()
                     && (IsImmediateCommit ? TxManager->HasLocks() && !TxManager->HasTopics() : TxManager->IsVolatile())) {
-                AFL_ENSURE(AppData()->FeatureFlags.GetEnableDataShardUncommittedWriteSeqNum());
-                AFL_ENSURE(AppData()->FeatureFlags.GetEnableDataShardLocksTransferOnSplit());
+                YDB_LOG_ENSURE(AppData()->FeatureFlags.GetEnableDataShardUncommittedWriteSeqNum());
+                YDB_LOG_ENSURE(AppData()->FeatureFlags.GetEnableDataShardLocksTransferOnSplit());
                 CommitRetryInfo.emplace();
                 // TODO: Avoid extra TxId allocations and round trips to the TxAllocator.
                 Send(MakeTxProxyID(), new TEvTxUserProxy::TEvAllocateTxId);
@@ -5275,7 +5275,7 @@ public:
         if (!IsImmediateCommit && record.HasOverloadSubscribed()) {
             return;
         }
-        AFL_ENSURE(record.GetStatus() != NKikimrDataEvents::TEvWriteResult::STATUS_PREPARED);
+        YDB_LOG_ENSURE(record.GetStatus() != NKikimrDataEvents::TEvWriteResult::STATUS_PREPARED);
         TxManager->AddParticipantNode(ev->Sender.NodeId());
         if (IsImmediateCommit) {
             CountShardWriteResult(*Counters, ev->Sender.NodeId() == SelfId().NodeId());
@@ -7114,9 +7114,7 @@ public:
         ReplyError(statusCode, id, message, subIssues);
     }
 
-    void ReplyError(NYql::NDqProto::StatusIds::StatusCode statusCode, auto id, const TString& message, const NYql::TIssues& subIssues = {}) {
-        BufferWriteActorStateSpan.EndError(message);
-
+    static NYql::TIssues MakeErrorIssues(auto id, const TString& message, const NYql::TIssues& subIssues) {
         NYql::TIssue issue(message);
         SetIssueCode(id, issue);
         for (const auto& i : subIssues) {
@@ -7125,8 +7123,12 @@ public:
 
         NYql::TIssues issues;
         issues.AddIssue(std::move(issue));
+        return issues;
+    }
 
-        ReplyErrorImpl(statusCode, std::move(issues));
+    void ReplyError(NYql::NDqProto::StatusIds::StatusCode statusCode, auto id, const TString& message, const NYql::TIssues& subIssues = {}) {
+        BufferWriteActorStateSpan.EndError(message);
+        ReplyErrorImpl(statusCode, MakeErrorIssues(id, message, subIssues));
     }
 
     void ReplyError(NYql::NDqProto::StatusIds::StatusCode statusCode, NYql::TIssues&& issues) {
@@ -7162,8 +7164,11 @@ public:
     void ReplyErrorImpl(NYql::NDqProto::StatusIds::StatusCode statusCode, NYql::TIssues&& issues) {
         if (CommitRetryInfo) {
             // A local failure (e.g. resolving a dropped table) cannot rule out a prior commit.
-            if (TxManager->GetCommitRetryResult().State == IKqpTransactionManager::ECommitRetryState::UNDETERMINED) {
+            if (statusCode != NYql::NDqProto::StatusIds::UNDETERMINED
+                    && TxManager->GetCommitRetryResult().State == IKqpTransactionManager::ECommitRetryState::UNDETERMINED) {
                 statusCode = NYql::NDqProto::StatusIds::UNDETERMINED;
+                issues = MakeErrorIssues(NYql::TIssuesIds::KIKIMR_OPERATION_STATE_UNKNOWN,
+                    "Transaction outcome is unknown. A previous attempt may have committed.", issues);
             }
             LocksBrokenAsBreaker += CommitRetryInfo->AbortedLocksBrokenAsBreaker;
             BreakerQuerySpanIds.insert(BreakerQuerySpanIds.end(),

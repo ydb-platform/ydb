@@ -3097,6 +3097,12 @@ Y_UNIT_TEST_SUITE(KqpSinkTx) {
                 disconnect(attempts.front(), first);
                 const auto outcome = runtime.WaitFuture(commit, TDuration::Seconds(30));
                 UNIT_ASSERT_VALUES_EQUAL_C(outcome.GetStatus(), EStatus::UNDETERMINED, outcome.GetIssues().ToString());
+                UNIT_ASSERT_C(AnyOf(outcome.GetIssues(), [](const auto& issue) {
+                    return issue.GetCode() == NYql::TIssuesIds::KIKIMR_OPERATION_STATE_UNKNOWN
+                        && AnyOf(issue.GetSubIssues(), [](const auto& cause) {
+                            return cause->GetCode() == NYql::TIssuesIds::KIKIMR_SCHEME_ERROR;
+                        });
+                }), outcome.GetIssues().ToString());
                 UNIT_ASSERT_VALUES_EQUAL(failures, 2);
                 UNIT_ASSERT_VALUES_EQUAL(attempts.size(), 1);
                 return;

@@ -14746,6 +14746,49 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         UNIT_ASSERT_VALUES_EQUAL(NJson::WriteJson(test.Read(), false), original);
     }
 
+    Y_UNIT_TEST(TestMonSettingsUnsupportedFields) {
+        TMonSettingsTest test;
+        // These supported settings have no HTML controls; routing parameters remain accepted.
+        test.Update({
+            {"MaxBootBatchSize", "77"},
+            {"StorageOvercommit", "1.5"},
+            {"RequestSequenceSize", "20"},
+            {"BalancerIgnoreTabletTypes", "Hive"},
+            {"DefaultTabletLimit", "DS:17"},
+            {"allowedMetrics", "DS:000"},
+            {"TabletID", ToString(test.Tablet)},
+            {"format", "json"}});
+        const TString original = NJson::WriteJson(test.Read(), false);
+        auto operationsLog = [&]() {
+            test.Runtime.SendToPipe(test.Tablet, test.Sender,
+                new NMon::TEvRemoteHttpInfo("/app?page=OperationsLog"), 0, GetPipeConfigWithRetries());
+            return test.Runtime.GrabEdgeEventRethrow<NMon::TEvRemoteHttpInfoRes>(test.Sender)->Get()->Html;
+        };
+        const TString originalLog = operationsLog();
+        for (const TString& field : {"StoragePoolFreshPeriod", "TabletTypeToBootPriority"}) {
+            for (const TString& value : {"60001", ""}) {
+                for (bool mixed : {false, true}) {
+                    TVector<std::pair<TString, TString>> params{{field, value}};
+                    if (mixed) {
+                        params.insert(params.end(), {
+                            {"MaxBootBatchSize", "23"},
+                            {"BalancerIgnoreTabletTypes", ""},
+                            {"DefaultTabletLimit", "DS:0"},
+                            {"resetAllowedMetrics", "1"},
+                            {"allowedMetrics", "DS:111"}});
+                    }
+                    const auto result = test.Update(params, true);
+                    UNIT_ASSERT_STRING_CONTAINS(result["error"].GetString(), field);
+                    UNIT_ASSERT_VALUES_EQUAL(NJson::WriteJson(test.Read(), false), original);
+                    UNIT_ASSERT_VALUES_EQUAL(operationsLog(), originalLog);
+                }
+            }
+        }
+        RebootTablet(test.Runtime, test.Tablet, test.Sender);
+        UNIT_ASSERT_VALUES_EQUAL(NJson::WriteJson(test.Read(), false), original);
+        UNIT_ASSERT_VALUES_EQUAL(operationsLog(), originalLog);
+    }
+
     Y_UNIT_TEST(TestMonSettingsConcurrentMetricPatches) {
         TMonSettingsTest test;
         auto original = test.Read();

@@ -79,14 +79,14 @@ void DoTestCase(const TReplTestSettings& settings) {
     for (auto& [nodeId, detainedEv] : detainedMsgs) {
         TActorId edge = env.Runtime->AllocateEdgeActor(nodeId);
 
-        auto request = MakeHolder<NConsole::TEvConsole::TEvConfigNotificationRequest>();
+        auto request = std::make_unique<NConsole::TEvConsole::TEvConfigNotificationRequest>();
         auto perfConfig = NKikimrConfig::TBlobStorageConfig_TVDiskPerformanceConfig();
         perfConfig.SetPDiskType(PDiskTypeToPDiskType(env.Settings.DiskType));
         perfConfig.SetMinHugeBlobSizeInBytes(settings.MinHugeBlobSizeInRepl);
         auto* vdiskTypes = request->Record.MutableConfig()->MutableBlobStorageConfig()->MutableVDiskPerformanceSettings()->MutableVDiskTypes();
         vdiskTypes->Add(std::move(perfConfig));
 
-        env.Runtime->Send(IEventHandle::Create(NConsole::MakeConfigsDispatcherID(nodeId), edge, request.Release()), nodeId);
+        env.Runtime->Send(IEventHandle::Create(NConsole::MakeConfigsDispatcherID(nodeId), edge, request.release()), nodeId);
         Y_ABORT_UNLESS(env.Runtime->WaitForEdgeActorEvent({edge})->CastAsLocal<NConsole::TEvConsole::TEvConfigNotificationResponse>());
 
         env.Runtime->Send(detainedEv.release(), nodeId);

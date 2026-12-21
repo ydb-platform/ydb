@@ -1120,10 +1120,10 @@ void TPDisk::LogWrite(TLogWrite &evLog, TVector<ui32> &logChunksToCommit) {
             << " Marker# BPD70";
         YDB_LOG_P_LOG(PRI_ERROR, str.Str(),
             {"marker", "BPD70"});
-        evLog.Result.Reset(NActors::NewEvent<NPDisk::TEvLogResult>(NKikimrProto::OUT_OF_SPACE,
+        evLog.Result = NActors::MakeEventUnique<NPDisk::TEvLogResult>(NKikimrProto::OUT_OF_SPACE,
             NotEnoughDiskSpaceStatusFlags(evLog.Owner, evLog.OwnerGroupType), str.Str(),
-            Keeper.GetLogChunkCount()));
-        Y_VERIFY_S(evLog.Result.Get(), PCtx->PDiskLogPrefix);
+            Keeper.GetLogChunkCount());
+        Y_VERIFY_S(evLog.Result.get(), PCtx->PDiskLogPrefix);
         evLog.Result->Headroom = Keeper.GetSpaceHeadroom(evLog.Owner);
         evLog.Result->Results.push_back(NPDisk::TEvLogResult::TRecord(evLog.Lsn, evLog.Cookie));
         return;
@@ -1190,9 +1190,9 @@ void TPDisk::LogWrite(TLogWrite &evLog, TVector<ui32> &logChunksToCommit) {
     }
     Y_VERIFY_S(CommonLogger->NextChunks.empty(), PCtx->PDiskLogPrefix);
 
-    evLog.Result.Reset(NActors::NewEvent<NPDisk::TEvLogResult>(NKikimrProto::OK,
-        GetStatusFlags(OwnerSystem, evLog.OwnerGroupType), "", Keeper.GetLogChunkCount()));
-    Y_VERIFY_S(evLog.Result.Get(), PCtx->PDiskLogPrefix);
+    evLog.Result = NActors::MakeEventUnique<NPDisk::TEvLogResult>(NKikimrProto::OK,
+        GetStatusFlags(OwnerSystem, evLog.OwnerGroupType), "", Keeper.GetLogChunkCount());
+    Y_VERIFY_S(evLog.Result.get(), PCtx->PDiskLogPrefix);
     evLog.Result->Headroom = Keeper.GetSpaceHeadroom(evLog.Owner);
     evLog.Result->Results.push_back(NPDisk::TEvLogResult::TRecord(evLog.Lsn, evLog.Cookie));
 }
@@ -1637,10 +1637,10 @@ void TPDisk::InitiateReadSysLog(const TActorId &pDiskActor) {
     Y_VERIFY_S(InitPhase == EInitPhase::Uninitialized, PCtx->PDiskLogPrefix
             << "expect InitPhase to be Uninitialized, but InitPhase# " << InitPhase.load());
     ui32 formatSectorsSize = FormatSectorSize * ReplicationFactor;
-    auto evReadFormatResult = NActors::MakeEventHolder<TEvReadFormatResult>(formatSectorsSize, UseHugePages);
+    auto evReadFormatResult = NActors::MakeEventUnique<TEvReadFormatResult>(formatSectorsSize, UseHugePages);
     ui8 *formatSectors = evReadFormatResult->FormatSectors.Get();
     BlockDevice->PreadAsync(formatSectors, formatSectorsSize, 0,
-        new TCompletionEventSender(this, pDiskActor, evReadFormatResult.Release()), TReqId(TReqId::InitialFormatRead, 0), {});
+        new TCompletionEventSender(this, pDiskActor, evReadFormatResult.release()), TReqId(TReqId::InitialFormatRead, 0), {});
     *Mon.PDiskState = NKikimrBlobStorage::TPDiskState::InitialFormatRead;
     *Mon.PDiskDetailedState = TPDiskMon::TPDisk::BootingFormatRead;
     InitPhase = EInitPhase::ReadingSysLog;

@@ -91,11 +91,6 @@ namespace NActors {
         return std::unique_ptr<TEv>(NewEvent<TEv>(std::forward<TArgs>(args)...));
     }
 
-    template <class TEv, class... TArgs>
-    [[nodiscard]] inline THolder<TEv> MakeEventHolder(TArgs&&... args) {
-        return THolder<TEv>(NewEvent<TEv>(std::forward<TArgs>(args)...));
-    }
-
     template <typename TEventType>
     class TEventHandle;
 
@@ -129,12 +124,12 @@ namespace NActors {
         inline TEv* CastAsLocal() const noexcept {
             auto fits = GetTypeRewrite() == TEv::EventType;
 
-            return fits ? static_cast<TEv*>(Event.Get()) : nullptr;
+            return fits ? static_cast<TEv*>(Event.get()) : nullptr;
         }
 
         template <typename TEv>
         inline TEv* StaticCastAsLocal() const noexcept {  // blind cast
-            return static_cast<TEv*>(Event.Get());
+            return static_cast<TEv*>(Event.get());
         }
 
         template <typename TEv>
@@ -160,7 +155,7 @@ namespace NActors {
                     // Note: we require Load to return the correct derived type
                     // This makes sure static_cast below is always type-safe
                     TEventType* loaded = TEventType::Load(Buffer ? Buffer.Get() : &EmptyBuffer);
-                    Event.Reset(loaded);
+                    Event.reset(loaded);
                     Buffer.Reset();
                 } else {
                     Y_ENSURE(false, "Event type " << Type << " cannot be loaded by class " << TypeName<TEventType>());
@@ -168,7 +163,7 @@ namespace NActors {
             }
 
             if (Event) {
-                return static_cast<TEventType*>(Event.Get());
+                return static_cast<TEventType*>(Event.get());
             }
 
             Y_ENSURE(false, "Failed to Load() event type " << Type << " class " << TypeName<TEventType>());
@@ -177,7 +172,7 @@ namespace NActors {
         template <typename T>
         TAutoPtr<T> Release() {
             TAutoPtr<T> x = Get<T>();
-            Y_UNUSED(Event.Release());
+            Y_UNUSED(Event.release());
             Buffer.Reset();
             return x;
         }
@@ -237,7 +232,7 @@ namespace NActors {
         }
 
     private:
-        THolder<IEventBase> Event;
+        std::unique_ptr<IEventBase> Event;
         TIntrusivePtr<TEventSerializedData> Buffer;
 
         TActorId RewriteRecipient;
@@ -318,7 +313,7 @@ namespace NActors {
         }
 
     private:
-        IEventHandle(const TActorId& recipient, const TActorId& sender, THolder<IEventBase>&& ev, TEventFlags flags,
+        IEventHandle(const TActorId& recipient, const TActorId& sender, std::unique_ptr<IEventBase>&& ev, TEventFlags flags,
                      ui64 cookie, const TActorId* forwardOnNondelivery, NWilson::TTraceId&& traceId, bool bundled)
             : Type(ev->Type())
             , Flags(ApplyGlobals(flags))
@@ -343,7 +338,7 @@ namespace NActors {
         // migrate to Create. Only Create can use a payload's reserved storage.
         IEventHandle(const TActorId& recipient, const TActorId& sender, IEventBase* ev, TEventFlags flags = 0, ui64 cookie = 0,
                      const TActorId* forwardOnNondelivery = nullptr, NWilson::TTraceId traceId = {})
-            : IEventHandle(recipient, sender, THolder<IEventBase>(ev), flags, cookie, forwardOnNondelivery, std::move(traceId), false)
+            : IEventHandle(recipient, sender, std::unique_ptr<IEventBase>(ev), flags, cookie, forwardOnNondelivery, std::move(traceId), false)
         {}
 
         // Takes ownership of ev. Forwarding a detached payload may require another
@@ -370,11 +365,6 @@ namespace NActors {
         template <class... TArgs>
         static std::unique_ptr<IEventHandle> CreateUnique(TArgs&&... args) {
             return std::unique_ptr<IEventHandle>(Create(std::forward<TArgs>(args)...));
-        }
-
-        template <class... TArgs>
-        static THolder<IEventHandle> CreateHolder(TArgs&&... args) {
-            return THolder<IEventHandle>(Create(std::forward<TArgs>(args)...));
         }
 
         IEventHandle(ui32 type,
@@ -463,19 +453,19 @@ namespace NActors {
                     ythrow TWithBackTrace<yexception>() << "don't know how to load the event from buffer";
             }
 
-            return Event.Get();
+            return Event.get();
         }
 
         TAutoPtr<IEventBase> ReleaseBase() {
             TAutoPtr<IEventBase> x = GetBase();
-            Y_UNUSED(Event.Release());
+            Y_UNUSED(Event.release());
             Buffer.Reset();
             return x;
         }
 
         TAutoPtr<IEventHandle> Forward(const TActorId& dest) {
             if (Event)
-                return Create(dest, Sender, Event.Release(), Flags, Cookie, nullptr, std::move(TraceId));
+                return Create(dest, Sender, Event.release(), Flags, Cookie, nullptr, std::move(TraceId));
             else
                 return Create(Type, Flags, dest, Sender, Buffer, Cookie, nullptr, std::move(TraceId));
         }

@@ -860,14 +860,15 @@ public:
 
     ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
-    std::deque<std::tuple<TActorId, THolder<NPDisk::TEvLog>>> LogQ;
+    std::deque<std::tuple<TActorId, std::unique_ptr<NPDisk::TEvLog>>> LogQ;
 
     void Handle(NPDisk::TEvLog::TPtr ev) {
         Y_VERIFY(Impl.IsDiskReadOnly || !Impl.CheckIsReadOnlyOwner(ev->Get()));
         if (LogQ.empty()) {
             TActivationContext::Send(IEventHandle::Create(EvResume, 0, SelfId(), TActorId(), nullptr, 0));
         }
-        LogQ.emplace_back(ev->Sender, ev->Release());
+        std::unique_ptr<NPDisk::TEvLog> log(ev->Release().Release());
+        LogQ.emplace_back(ev->Sender, std::move(log));
     }
 
     void Handle(NPDisk::TEvMultiLog::TPtr ev) {
@@ -875,7 +876,7 @@ public:
             TActivationContext::Send(IEventHandle::Create(EvResume, 0, SelfId(), TActorId(), nullptr, 0));
         }
         for (auto& [msg, _] : ev->Get()->Logs) {
-            Y_VERIFY(Impl.IsDiskReadOnly || !Impl.CheckIsReadOnlyOwner(msg.Get()));
+            Y_VERIFY(Impl.IsDiskReadOnly || !Impl.CheckIsReadOnlyOwner(msg.get()));
             LogQ.emplace_back(ev->Sender, std::move(msg));
         }
     }
@@ -1818,18 +1819,18 @@ public:
 
     void ErrorHandle(NPDisk::TEvLog::TPtr &ev) {
         const NPDisk::TEvLog &evLog = *ev->Get();
-        auto result = NActors::MakeEventHolder<NPDisk::TEvLogResult>(NKikimrProto::CORRUPTED, 0, State->GetStateErrorReason(), 0);
+        auto result = NActors::MakeEventUnique<NPDisk::TEvLogResult>(NKikimrProto::CORRUPTED, 0, State->GetStateErrorReason(), 0);
         result->Results.push_back(NPDisk::TEvLogResult::TRecord(evLog.Lsn, evLog.Cookie));
-        Send(ev->Sender, result.Release());
+        Send(ev->Sender, std::move(result));
     }
 
     void ErrorHandle(NPDisk::TEvMultiLog::TPtr &ev) {
         const NPDisk::TEvMultiLog &evMultiLog = *ev->Get();
-        auto result = NActors::MakeEventHolder<NPDisk::TEvLogResult>(NKikimrProto::CORRUPTED, 0, State->GetStateErrorReason(), 0);
+        auto result = NActors::MakeEventUnique<NPDisk::TEvLogResult>(NKikimrProto::CORRUPTED, 0, State->GetStateErrorReason(), 0);
         for (auto &[log, _] : evMultiLog.Logs) {
             result->Results.push_back(NPDisk::TEvLogResult::TRecord(log->Lsn, log->Cookie));
         }
-        Send(ev->Sender, result.Release());
+        Send(ev->Sender, std::move(result));
     }
 
     void ErrorHandle(NPDisk::TEvReadLog::TPtr &ev) {

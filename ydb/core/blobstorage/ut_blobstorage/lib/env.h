@@ -155,9 +155,9 @@ struct TEnvironmentSetup {
             const ui64 cookie = ++LastCookie;
 
             for (auto& id : Subscribers) {
-                auto update = MakeHolder<NConsole::TEvConsole::TEvConfigNotificationRequest>();
+                auto update = std::make_unique<NConsole::TEvConsole::TEvConfigNotificationRequest>();
                 update->Record.CopyFrom(ev->Get()->Record);
-                Send(id, update.Release(), IEventHandle::FlagTrackDelivery, cookie);
+                Send(id, std::move(update), IEventHandle::FlagTrackDelivery, cookie);
                 task->RepliesPending.insert(id);
                 const auto [it, inserted] = TasksPending.emplace(std::make_tuple(id, cookie), task);
                 Y_ABORT_UNLESS(inserted);

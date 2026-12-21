@@ -391,7 +391,7 @@ void TSysLogReader::Reply() {
     if (!IsReplied) {
         YDB_LOG_P_LOG(PRI_DEBUG, Result->ToString(),
             {"marker", "BPD01"});
-        PCtx->ActorSystem->Send(PCtx->PDiskActor, Result.Release());
+        PCtx->ActorSystem->Send(PCtx->PDiskActor, Result.release());
         IsReplied = true;
     }
 }

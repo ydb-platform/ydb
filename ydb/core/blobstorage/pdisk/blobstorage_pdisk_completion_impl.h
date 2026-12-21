@@ -26,7 +26,7 @@ class TPDisk;
 class TCompletionEventSender : public TCompletionAction {
     TPDisk *PDisk;
     const TActorId Recipient;
-    THolder<IEventBase> Event;
+    std::unique_ptr<IEventBase> Event;
     ::NMonitoring::TDynamicCounters::TCounterPtr Counter;
 
 public:
@@ -68,7 +68,7 @@ public:
 
 class TCompletionChunkWrite : public TCompletionAction {
     const TActorId Recipient;
-    THolder<TEvChunkWriteResult> Event;
+    std::unique_ptr<TEvChunkWriteResult> Event;
     TPDiskMon *Mon;
     ui32 PDiskId;
     NHPTimer::STime StartTime;
@@ -162,7 +162,7 @@ public:
         }
         LWTRACK(PDiskChunkResponseTime, Orbit, PDiskId, ReqId.Id, PriorityClass, responseTimeMs, SizeBytes);
         Event->Orbit = std::move(Orbit);
-        actorSystem->Send(Recipient, Event.Release());
+        actorSystem->Send(Recipient, Event.release());
         if (Mon) {
             Mon->GetWriteCounter(PriorityClass)->CountResponse();
         }
@@ -172,7 +172,7 @@ public:
     void Release(TActorSystem *actorSystem) override {
         Event->Status = NKikimrProto::CORRUPTED;
         Event->ErrorReason = ErrorReason;
-        actorSystem->Send(Recipient, Event.Release());
+        actorSystem->Send(Recipient, Event.release());
         Span.EndError(ErrorReason);
         delete this;
     }

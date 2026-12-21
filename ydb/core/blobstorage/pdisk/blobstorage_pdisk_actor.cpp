@@ -83,7 +83,7 @@ class TPDiskActor : public TActorBootstrapped<TPDiskActor> {
 
     ui32 NextRestartRequestCookie = 0;
 
-    THolder<IEventHandle> ControledStartResult;
+    std::unique_ptr<IEventHandle> ControledStartResult;
 
     std::shared_ptr<TPDiskCtx> PCtx;
 
@@ -329,7 +329,7 @@ public:
             auto *ev = ControledStartResult->Get<TEvYardControlResult>();
             ev->Status = NKikimrProto::CORRUPTED;
             ev->ErrorReason = StateErrorReason;
-            TlsActivationContext->Send(ControledStartResult.Release());
+            TlsActivationContext->Send(std::move(ControledStartResult));
         }
 
         StartHandlingMetadata(!allowMetadataHandling);
@@ -686,7 +686,7 @@ public:
         }
         InitQueue.clear();
         if (ControledStartResult) {
-            TlsActivationContext->Send(ControledStartResult.Release());
+            TlsActivationContext->Send(std::move(ControledStartResult));
         }
         StartHandlingMetadata(false);
     }
@@ -710,7 +710,7 @@ public:
         const NPDisk::TEvYardControl &evControl = *ev->Get();
         switch (evControl.Action) {
         case TEvYardControl::PDiskStart:
-            ControledStartResult = IEventHandle::CreateHolder(ev->Sender, SelfId(),
+            ControledStartResult = IEventHandle::CreateUnique(ev->Sender, SelfId(),
                     NActors::NewEvent<TEvYardControlResult>(NKikimrProto::OK, evControl.Cookie, TString{}));
         break;
         case TEvYardControl::PDiskStop:
@@ -792,11 +792,11 @@ public:
             str << "Unknown, something went very wrong in PDisk. Marker# BSY06";
         }
         str << " StateErrorReason# " << StateErrorReason;
-        auto result = NActors::MakeEventHolder<NPDisk::TEvLogResult>(NKikimrProto::CORRUPTED, 0, str.Str(), 0);
+        auto result = NActors::MakeEventUnique<NPDisk::TEvLogResult>(NKikimrProto::CORRUPTED, 0, str.Str(), 0);
         result->Results.push_back(NPDisk::TEvLogResult::TRecord(evLog.Lsn, evLog.Cookie));
         PDisk->Mon.WriteLog.CountRequest(0);
         PDisk->Mon.CountLogWriteOpRequest(evLog.WriteSource, evLog.Data.size());
-        Send(ev->Sender, result.Release());
+        Send(ev->Sender, std::move(result));
         PDisk->Mon.WriteLog.CountResponse();
     }
 
@@ -817,13 +817,13 @@ public:
             str << "Unknown, something went very wrong in PDisk. Marker# BSY12";
         }
         str << " StateErrorReason# " << StateErrorReason;
-        auto result = NActors::MakeEventHolder<NPDisk::TEvLogResult>(NKikimrProto::CORRUPTED, 0, str.Str(), 0);
+        auto result = NActors::MakeEventUnique<NPDisk::TEvLogResult>(NKikimrProto::CORRUPTED, 0, str.Str(), 0);
         for (auto &[log, _] : evMultiLog.Logs) {
             result->Results.push_back(NPDisk::TEvLogResult::TRecord(log->Lsn, log->Cookie));
             PDisk->Mon.CountLogWriteOpRequest(log->WriteSource, log->Data.size());
         }
         PDisk->Mon.WriteLog.CountRequest(0);
-        Send(ev->Sender, result.Release());
+        Send(ev->Sender, std::move(result));
         PDisk->Mon.WriteLog.CountResponse();
     }
 
@@ -839,10 +839,10 @@ public:
         } else {
             str << "Unknown, something went very wrong in PDisk. Marker# BSY03";
         }
-        auto result = NActors::MakeEventHolder<NPDisk::TEvReadLogResult>(
+        auto result = NActors::MakeEventUnique<NPDisk::TEvReadLogResult>(
             NKikimrProto::CORRUPTED, evReadLog.Position, evReadLog.Position, true, 0, str.Str(), evReadLog.Owner);
         PDisk->Mon.LogRead.CountRequest();
-        Send(ev->Sender, result.Release());
+        Send(ev->Sender, std::move(result));
         PDisk->Mon.LogRead.CountResponse();
     }
 
@@ -869,7 +869,7 @@ public:
     void ErrorHandle(NPDisk::TEvChunkRead::TPtr &ev) {
         const NPDisk::TEvChunkRead &evChunkRead = *ev->Get();
         PDisk->Mon.GetReadCounter(evChunkRead.PriorityClass)->CountRequest(0);
-        THolder<NPDisk::TEvChunkReadResult> result = NActors::MakeEventHolder<NPDisk::TEvChunkReadResult>(NKikimrProto::CORRUPTED,
+        auto result = NActors::MakeEventUnique<NPDisk::TEvChunkReadResult>(NKikimrProto::CORRUPTED,
             evChunkRead.ChunkIdx, evChunkRead.Offset, evChunkRead.Cookie, 0, "PDisk is in error state");
         result->Data.SetDebugInfoGenerator(PDisk->DebugInfoGenerator);
 
@@ -877,7 +877,7 @@ public:
             {"marker", "BSY02"},
             {"result", result->ToString()},
             {"to", ev->Sender.LocalId()});
-        Send(ev->Sender, result.Release());
+        Send(ev->Sender, std::move(result));
         PDisk->Mon.GetReadCounter(evChunkRead.PriorityClass)->CountResponse();
     }
 
@@ -941,7 +941,7 @@ public:
             Y_VERIFY_S(mainKey, PCtx->PDiskLogPrefix);
             MainKey = *mainKey;
             StartPDiskThread();
-            ControledStartResult = IEventHandle::CreateHolder(ev->Sender, SelfId(),
+            ControledStartResult = IEventHandle::CreateUnique(ev->Sender, SelfId(),
                     NActors::NewEvent<TEvYardControlResult>(NKikimrProto::OK, evControl.Cookie, TString{}));
             break;
         }
@@ -1287,7 +1287,7 @@ public:
         }
 
         TEvWhiteboardReportResult *response = NActors::NewEvent<TEvWhiteboardReportResult>();
-        response->PDiskState = MakeHolder<NNodeWhiteboard::TEvWhiteboard::TEvPDiskStateUpdate>();
+        response->PDiskState = std::make_unique<NNodeWhiteboard::TEvWhiteboard::TEvPDiskStateUpdate>();
         response->VDiskStateVect.reserve(16); // Pessimistic upper estimate of a number of owners
         THolder<TWhiteboardReport> request(PDisk->ReqCreator.CreateFromArgs<TWhiteboardReport>(SelfId(), response));
         ui64 whiteboardReportCycles = 0;
@@ -1311,7 +1311,7 @@ public:
 
     void Handle(NPDisk::TEvWhiteboardReportResult::TPtr &ev) {
         NPDisk::TEvWhiteboardReportResult *result = ev->Get();
-        Send(NodeWhiteboardServiceId, result->PDiskState.Release());
+        Send(NodeWhiteboardServiceId, std::move(result->PDiskState));
         YDB_LOG_P_LOG(PRI_TRACE, "Handle TEvWhiteboardReportResult",
             {"marker", "BSP01"},
             {"event", result->ToString()});
@@ -1320,7 +1320,7 @@ public:
                     new NNodeWhiteboard::TEvWhiteboard::TEvVDiskStateUpdate(std::move(std::get<1>(p))));
         }
         if (result->DiskMetrics) {
-            Send(NodeWardenServiceId, result->DiskMetrics.Release());
+            Send(NodeWardenServiceId, std::move(result->DiskMetrics));
         }
         bool sendFlags = false;
         RealtimeFlag.Update(sendFlags);

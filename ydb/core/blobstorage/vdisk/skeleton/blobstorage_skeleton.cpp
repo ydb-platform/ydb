@@ -671,7 +671,7 @@ namespace NKikimr {
                     seg, loggedRecCookie, std::move(syncLogMsg), nullptr, info.WriteSource);
             // send prepared message to recovery log
             logMsg->Orbit = std::move(orbit);
-            return {THolder<NPDisk::TEvLog>(logMsg.release()), loggedRec->GetTraceId()};
+            return {std::move(logMsg), loggedRec->GetTraceId()};
         }
 
         std::unique_ptr<TEvHullWriteHugeBlob> CreateHullWriteHugeBlob(NActors::TActorId sender,
@@ -1182,7 +1182,7 @@ namespace NKikimr {
             if (!info.IsHugeBlob) {
                 NPDisk::TEvMultiLog::TItem log = CreatePutLogEvent<TLoggedRecVPut>(ctx, "TEvVPut", ev->Sender, ev->Cookie,
                     std::move(ev->Get()->Orbit), handleClass, info, std::move(result));
-                ctx.Send(Db->LoggerID, log.Event.Release(), 0, 0, std::move(log.TraceId));
+                ctx.Send(Db->LoggerID, std::move(log.Event), 0, 0, std::move(log.TraceId));
             } else if (info.Buffer) {
                 auto traceId = std::move(info.TraceId);
                 // pass the work to huge blob writer
@@ -1601,11 +1601,11 @@ namespace NKikimr {
             // send prepared message to recovery log
             if (versionLogMsg) {
                 auto multiLog = NActors::MakeEventUnique<NPDisk::TEvMultiLog>();
-                multiLog->AddLog(THolder<NPDisk::TEvLog>(versionLogMsg.release()));
-                multiLog->AddLog(THolder<NPDisk::TEvLog>(logMsg.release()), std::move(ev->TraceId));
-                ctx.Send(Db->LoggerID, multiLog.release());
+                multiLog->AddLog(std::move(versionLogMsg));
+                multiLog->AddLog(std::move(logMsg), std::move(ev->TraceId));
+                ctx.Send(Db->LoggerID, std::move(multiLog));
             } else {
-                ctx.Send(Db->LoggerID, logMsg.release(), 0, 0, std::move(ev->TraceId));
+                ctx.Send(Db->LoggerID, std::move(logMsg), 0, 0, std::move(ev->TraceId));
             }
         }
 

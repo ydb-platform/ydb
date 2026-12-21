@@ -33,7 +33,7 @@ void TCompletionLogWrite::Exec(TActorSystem *actorSystem) {
     auto sendResponse = [&] (TLogWrite *evLog) {
         Y_VERIFY_DEBUG(evLog->Result);
         ui32 results = evLog->Result->Results.size();
-        actorSystem->Send(evLog->Sender, evLog->Result.Release());
+        actorSystem->Send(evLog->Sender, evLog->Result.release());
         PDisk->Mon.WriteLog.CountMultipleResponses(results);
     };
 
@@ -104,11 +104,11 @@ void TCompletionLogWrite::Exec(TActorSystem *actorSystem) {
 
 void TCompletionLogWrite::Release(TActorSystem *actorSystem) {
     for (TLogWrite *logWrite : LogWriteQueue) {
-        auto res = NActors::MakeEventHolder<TEvLogResult>(NKikimrProto::CORRUPTED,
+        auto res = NActors::MakeEventUnique<TEvLogResult>(NKikimrProto::CORRUPTED,
             NKikimrBlobStorage::StatusIsValid, ErrorReason, PDisk->Keeper.GetLogChunkCount());
         logWrite->Replied = true;
         res->Results.emplace_back(logWrite->Lsn, logWrite->Cookie);
-        actorSystem->Send(logWrite->Sender, res.Release());
+        actorSystem->Send(logWrite->Sender, res.release());
         PDisk->Mon.WriteLog.CountResponse();
     }
 
@@ -364,7 +364,7 @@ TCompletionChunkRead::~TCompletionChunkRead() {
 
 void TCompletionChunkRead::Exec(TActorSystem *actorSystem) {
     Read->Span.Event("PDisk.CompletionChunkRead.Exec");
-    THolder<TEvChunkReadResult> result = NActors::MakeEventHolder<TEvChunkReadResult>(NKikimrProto::OK,
+    auto result = NActors::MakeEventUnique<TEvChunkReadResult>(NKikimrProto::OK,
         Read->ChunkIdx, Read->Offset, Read->Cookie, PDisk->GetStatusFlags(Read->Owner, Read->OwnerGroupType), "");
 
     if (!Read->ChunkEncrypted) {
@@ -394,7 +394,7 @@ void TCompletionChunkRead::Exec(TActorSystem *actorSystem) {
     LWTRACK(PDiskChunkResponseTime, Read->Orbit, PDisk->PCtx->PDiskId, Read->ReqId.Id, Read->PriorityClass, responseTimeMs,
             Read->Size);
 
-    actorSystem->Send(Read->Sender, result.Release());
+    actorSystem->Send(Read->Sender, result.release());
     Read->IsReplied = true;
     Read->Span.EndOk();
 
@@ -408,7 +408,7 @@ void TCompletionChunkRead::ReplyError(TActorSystem *actorSystem, TString reason)
 
     TStringStream error;
     error << "Reply Error from TCompletionChunkRead PDiskId# " << PDisk->PCtx->PDiskId << " ReqId# " << Read->ReqId << " reason# " << reason;
-    auto result = NActors::MakeEventHolder<TEvChunkReadResult>(NKikimrProto::CORRUPTED,
+    auto result = NActors::MakeEventUnique<TEvChunkReadResult>(NKikimrProto::CORRUPTED,
             Read->ChunkIdx, Read->Offset, Read->Cookie,
             PDisk->GetStatusFlags(Read->Owner, Read->OwnerGroupType), error.Str());
 
@@ -418,7 +418,7 @@ void TCompletionChunkRead::ReplyError(TActorSystem *actorSystem, TString reason)
         {"PDiskId", PDisk->PCtx->PDiskId},
         {"reqId", Read->ReqId},
         {"reason", reason});
-    actorSystem->Send(Read->Sender, result.Release());
+    actorSystem->Send(Read->Sender, result.release());
     Read->IsReplied = true;
     Read->Span.EndError(reason);
 }
@@ -449,7 +449,7 @@ void TCompletionEventSender::Exec(TActorSystem *actorSystem) {
         }
     }
     if (Event) {
-        actorSystem->Send(Recipient, Event.Release());
+        actorSystem->Send(Recipient, Event.release());
     }
     if (Req) {
         PDisk->InputRequest(Req.Release());

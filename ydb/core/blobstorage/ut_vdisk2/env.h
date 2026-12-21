@@ -60,9 +60,9 @@ namespace NKikimr {
             void Handle(NConsole::TEvConsole::TEvConfigNotificationRequest::TPtr& ev) {
                 EdgeId = ev->Sender;
                 for (auto& id : Subscribers) {
-                    auto update = MakeHolder<NConsole::TEvConsole::TEvConfigNotificationRequest>();
+                    auto update = std::make_unique<NConsole::TEvConsole::TEvConfigNotificationRequest>();
                     update->Record.CopyFrom(ev->Get()->Record);
-                    Send(id, update.Release());
+                    Send(id, std::move(update));
                 }
             }
 
@@ -185,7 +185,7 @@ namespace NKikimr {
 
         void ChangeMinHugeBlobSize(ui32 minHugeBlobSize) {
             const TActorId& edge = Runtime->AllocateEdgeActor(NodeId);
-            auto request = MakeHolder<NConsole::TEvConsole::TEvConfigNotificationRequest>();
+            auto request = std::make_unique<NConsole::TEvConsole::TEvConfigNotificationRequest>();
             auto perfConfig = NKikimrConfig::TBlobStorageConfig_TVDiskPerformanceConfig();
             perfConfig.SetPDiskType(PDiskTypeToPDiskType(VDiskConfig->BaseInfo.DeviceType));
             perfConfig.SetMinHugeBlobSizeInBytes(minHugeBlobSize);
@@ -193,7 +193,7 @@ namespace NKikimr {
             auto* vdiskTypes = request->Record.MutableConfig()->MutableBlobStorageConfig()->MutableVDiskPerformanceSettings()->MutableVDiskTypes();
             vdiskTypes->Add(std::move(perfConfig));
 
-            Runtime->Send(IEventHandle::Create(NConsole::MakeConfigsDispatcherID(NodeId), edge, request.Release()), NodeId);
+            Runtime->Send(IEventHandle::Create(NConsole::MakeConfigsDispatcherID(NodeId), edge, request.release()), NodeId);
             auto ev = Runtime->WaitForEdgeActorEvent({edge});
             Runtime->DestroyActor(edge);
             auto *msg = ev->CastAsLocal<NConsole::TEvConsole::TEvConfigNotificationResponse>();

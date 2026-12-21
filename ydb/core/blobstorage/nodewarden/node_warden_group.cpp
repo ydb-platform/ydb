@@ -394,8 +394,8 @@ namespace NKikimr::NStorage {
                 Y_ABORT_UNLESS(numErased == 1);
 
                 for (auto& [timestamp, ev] : queue) {
-                    THolder<IEventHandle> tmp(ev.release());
-                    TActivationContext::Forward(tmp, tmp->GetForwardOnNondeliveryRecipient());
+                    const TActorId recipient = ev->GetForwardOnNondeliveryRecipient();
+                    TActivationContext::Send(IEventHandle::Forward(std::move(ev), recipient));
                 }
 
                 GroupPendingQueue.erase(it);

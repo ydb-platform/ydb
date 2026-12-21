@@ -1116,10 +1116,10 @@ Y_UNIT_TEST_SUITE(PDiskMockInterfaces) {
     Y_UNIT_TEST(ReadOnlyPDiskRejectsLogWrites) {
         TMockOwner mock(false);
         const auto makeLog = [&](ui64 lsn, void* cookie) {
-            return NActors::MakeEventHolder<NPDisk::TEvLog>(mock.Owner, mock.OwnerRound, 0, TRcBuf(TString("x")),
+            return NActors::MakeEventUnique<NPDisk::TEvLog>(mock.Owner, mock.OwnerRound, 0, TRcBuf(TString("x")),
                 TLsnSeg(lsn, lsn), cookie);
         };
-        mock.Send(makeLog(1, nullptr).Release());
+        mock.Send(makeLog(1, nullptr).release());
         UNIT_ASSERT_VALUES_EQUAL(mock.Wait<NPDisk::TEvLogResult>()->Get()->Status, NKikimrProto::OK);
 
         const auto restart = [&](bool readOnly) {
@@ -1141,7 +1141,7 @@ Y_UNIT_TEST_SUITE(PDiskMockInterfaces) {
         UNIT_ASSERT_VALUES_EQUAL(mock.Wait<TEvBlobStorage::TEvNotifyWardenPDiskRestarted>()->Get()->Status, NKikimrProto::OK);
 
         char cookies[3] = {};
-        mock.Send(makeLog(2, &cookies[0]).Release());
+        mock.Send(makeLog(2, &cookies[0]).release());
         auto batch = NActors::MakeEventUnique<NPDisk::TEvMultiLog>();
         batch->AddLog(makeLog(3, &cookies[1]));
         batch->AddLog(makeLog(4, &cookies[2]));
@@ -1157,11 +1157,11 @@ Y_UNIT_TEST_SUITE(PDiskMockInterfaces) {
         UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Results.front().Lsn, 1);
 
         // The restart can run before EvResume processes this queued write.
-        mock.Send(makeLog(5, nullptr).Release());
+        mock.Send(makeLog(5, nullptr).release());
         restart(false);
         expectRejectedLog(5, nullptr);
         UNIT_ASSERT_VALUES_EQUAL(mock.Wait<TEvBlobStorage::TEvNotifyWardenPDiskRestarted>()->Get()->Status, NKikimrProto::OK);
-        mock.Send(makeLog(5, nullptr).Release());
+        mock.Send(makeLog(5, nullptr).release());
         UNIT_ASSERT_VALUES_EQUAL(mock.Wait<NPDisk::TEvLogResult>()->Get()->Status, NKikimrProto::OK);
     }
 

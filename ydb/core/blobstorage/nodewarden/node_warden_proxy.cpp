@@ -216,8 +216,7 @@ void TNodeWarden::HandleGroupPendingQueueTick() {
                 TimeoutToQueue.emplace(timestamp, ptr);
                 break;
             } else {
-                THolder<IEventHandle> tmp(ev.release());
-                TActivationContext::Forward(tmp, errorProxy);
+                TActivationContext::Send(IEventHandle::Forward(std::move(ev), errorProxy));
                 queue.pop_front();
                 if (queue.empty()) {
                     GroupPendingQueue.erase(groupId);

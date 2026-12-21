@@ -1180,7 +1180,7 @@ bool TLogReader::ProcessSectorSet(TSectorData *sector) {
                     << " pageHeader# " << pageHeader->ToString());
 
                 if (!PDisk->ProcessReadLogRecord(LastRecordHeader, LastRecordData, Owner, sectorFooter->Nonce,
-                        Result.Get(), ChunkOwnerMap.Get(), IsInitial, ParseCommits)) {
+                        Result.get(), ChunkOwnerMap.Get(), IsInitial, ParseCommits)) {
                     YDB_LOG_P_LOG(PRI_ERROR, Result->ErrorReason,
                         {"marker", "BPD103"});
                     ReplyError();
@@ -1258,7 +1258,7 @@ void TLogReader::Reply() {
         {"marker", "BPD01"},
         {"ownerId", (ui32)Owner},
         {"result", Result->ToString()});
-    PCtx->ActorSystem->Send(ReplyTo, Result.Release());
+    PCtx->ActorSystem->Send(ReplyTo, Result.release());
     if (!IsInitial) {
         PDisk->Mon.LogRead.CountResponse(ResultSize);
     }

@@ -59,8 +59,8 @@ Y_UNIT_TEST_SUITE(EventBundle) {
         typed.Reset();
         UNIT_ASSERT_VALUES_EQUAL(destroyed.load(), 1);
 
-        THolder<IEventBase> standalone(new TEvTracked(destroyed));
-        standalone.Reset();
+        std::unique_ptr<IEventBase> standalone = std::make_unique<TEvTracked>(destroyed);
+        standalone.reset();
         UNIT_ASSERT_VALUES_EQUAL(destroyed.load(), 2);
     }
 
@@ -84,9 +84,9 @@ Y_UNIT_TEST_SUITE(EventBundle) {
         UNIT_ASSERT_VALUES_EQUAL(first->Cookie, 37);
         UNIT_ASSERT_VALUES_EQUAL(reinterpret_cast<uintptr_t>(first.get()) + sizeof(IEventHandle),
             reinterpret_cast<uintptr_t>(payload));
-        auto second = IEventHandle::CreateHolder(TActorId{}, TActorId{}, first->ReleaseBase().Release());
+        auto second = IEventHandle::CreateUnique(TActorId{}, TActorId{}, first->ReleaseBase().Release());
         UNIT_ASSERT_VALUES_EQUAL(second->GetBase(), payload);
-        std::thread consumer([&] { second.Reset(); });
+        std::thread consumer([&] { second.reset(); });
         first.reset();
         consumer.join();
         UNIT_ASSERT_VALUES_EQUAL(destroyed.load(), 1);
@@ -123,19 +123,14 @@ Y_UNIT_TEST_SUITE(EventBundle) {
         UNIT_ASSERT_VALUES_EQUAL(destroyed.load(), 1);
     }
 
-    Y_UNIT_TEST(ExplicitAllocationPreservesOwnerTypes) {
+    Y_UNIT_TEST(UniqueOwnerTransfersPayloadToReservedHandle) {
         std::atomic<unsigned> destroyed = 0;
-        auto a = MakeEventUnique<TEvTracked>(destroyed);
-        auto b = MakeEventHolder<TEvTracked>(destroyed);
-        auto first = IEventHandle::CreateUnique(TActorId{}, TActorId{}, a.release());
-        auto second = IEventHandle::CreateHolder(TActorId{}, TActorId{}, b.Release());
-        UNIT_ASSERT_VALUES_EQUAL(reinterpret_cast<uintptr_t>(first.get()) + sizeof(IEventHandle),
-            reinterpret_cast<uintptr_t>(first->GetBase()));
-        UNIT_ASSERT_VALUES_EQUAL(reinterpret_cast<uintptr_t>(second.Get()) + sizeof(IEventHandle),
-            reinterpret_cast<uintptr_t>(second->GetBase()));
-        first.reset();
-        second.Reset();
-        UNIT_ASSERT_VALUES_EQUAL(destroyed.load(), 2);
+        auto event = MakeEventUnique<TEvTracked>(destroyed);
+        auto handle = IEventHandle::CreateUnique(TActorId{}, TActorId{}, event.release());
+        UNIT_ASSERT_VALUES_EQUAL(reinterpret_cast<uintptr_t>(handle.get()) + sizeof(IEventHandle),
+            reinterpret_cast<uintptr_t>(handle->GetBase()));
+        handle.reset();
+        UNIT_ASSERT_VALUES_EQUAL(destroyed.load(), 1);
     }
 
     Y_UNIT_TEST(DerivedOveralignedPayloadKeepsItsDynamicType) {
@@ -149,7 +144,7 @@ Y_UNIT_TEST_SUITE(EventBundle) {
         };
         std::atomic<unsigned> destroyed = 0;
         {
-            THolder<IEventBase> standalone(new TDerived(destroyed));
+            std::unique_ptr<IEventBase> standalone = std::make_unique<TDerived>(destroyed);
         }
         UNIT_ASSERT_VALUES_EQUAL(destroyed.load(), 2);
         auto handle = MakeBundled<TDerived>({.Recipient = {}}, destroyed);
@@ -188,12 +183,12 @@ Y_UNIT_TEST_SUITE(EventBundle) {
         };
         unsigned destroyed = 0;
         std::array<std::unique_ptr<IEventHandle>, 128> handles;
-        std::array<THolder<IEventBase>, 128> payloads;
+        std::array<std::unique_ptr<IEventBase>, 128> payloads;
         std::thread producer([&] {
             for (size_t i = 0; i < handles.size(); ++i) {
                 handles[i] = MakeBundled<TEvSmall>({.Recipient = {}}, destroyed);
                 if (i % 2) {
-                    payloads[i].Reset(handles[i]->ReleaseBase().Release());
+                    payloads[i].reset(handles[i]->ReleaseBase().Release());
                 }
             }
         });
@@ -204,7 +199,7 @@ Y_UNIT_TEST_SUITE(EventBundle) {
         }
         UNIT_ASSERT_VALUES_EQUAL(destroyed, handles.size() / 2);
         for (auto& payload : payloads) {
-            payload.Reset();
+            payload.reset();
         }
         UNIT_ASSERT_VALUES_EQUAL(destroyed, handles.size());
     }
@@ -240,7 +235,7 @@ Y_UNIT_TEST_SUITE(EventBundle) {
         UNIT_ASSERT_VALUES_EQUAL(destroyed, 0);
         UNIT_ASSERT_EXCEPTION(MakeBundledWithCookie<TEvThrowing>({.Recipient = {}}, destroyed, false), yexception);
         UNIT_ASSERT_VALUES_EQUAL(destroyed, 1);
-        UNIT_ASSERT_EXCEPTION(THolder<IEventBase>(new TEvThrowing(destroyed, true)), yexception);
+        UNIT_ASSERT_EXCEPTION(std::make_unique<TEvThrowing>(destroyed, true), yexception);
         UNIT_ASSERT_VALUES_EQUAL(destroyed, 1);
     }
 

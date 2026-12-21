@@ -62,21 +62,21 @@ namespace {
             runtime.GrabEdgeEventRethrow<TEvents::TEvWakeup>(edge);
 
             auto makeLog = [](TLogSignature::E signature, ui64 lsn) {
-                return NActors::MakeEventHolder<NPDisk::TEvLog>(NPDisk::TOwner(1), 1, TLogSignature(signature),
+                return NActors::MakeEventUnique<NPDisk::TEvLog>(NPDisk::TOwner(1), 1, TLogSignature(signature),
                     TRcBuf::Copy(TString("record")), TLsnSeg(lsn, lsn), nullptr);
             };
             auto single = makeLog(TLogSignature::SignatureBlock, 1);
             ui64 expectedBytes = single->ApproximateSize();
-            runtime.Send(IEventHandle::Create(writer, edge, single.Release()));
+            runtime.Send(IEventHandle::Create(writer, edge, single.release()));
             runtime.GrabEdgeEventRethrow<NPDisk::TEvLog>(edge);
 
-            auto batch = NActors::MakeEventHolder<NPDisk::TEvMultiLog>();
+            auto batch = NActors::MakeEventUnique<NPDisk::TEvMultiLog>();
             for (ui64 lsn : {2, 3}) {
                 auto log = makeLog(TLogSignature::SignatureGC, lsn);
                 expectedBytes += log->ApproximateSize();
                 batch->AddLog(std::move(log));
             }
-            runtime.Send(IEventHandle::Create(writer, edge, batch.Release()));
+            runtime.Send(IEventHandle::Create(writer, edge, batch.release()));
             runtime.GrabEdgeEventRethrow<NPDisk::TEvMultiLog>(edge);
 
             auto regularLogrecs = counters.Regular->FindSubgroup("subsystem", "logrecs");

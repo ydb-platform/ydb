@@ -360,7 +360,7 @@ public:
     void *Cookie;
     TCallback LogCallback;
     NPDisk::TCommitRecord CommitRecord;
-    THolder<NPDisk::TEvLogResult> Result;
+    std::unique_ptr<NPDisk::TEvLogResult> Result;
     std::function<void()> OnDestroy;
 
     bool Replied = false;

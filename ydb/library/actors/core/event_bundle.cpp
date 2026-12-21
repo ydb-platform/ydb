@@ -82,7 +82,7 @@ namespace NActors {
     IEventHandle* IEventHandle::Create(const TActorId& recipient, const TActorId& sender, IEventBase* ev,
                                        TEventFlags flags, ui64 cookie, const TActorId* forwardOnNondelivery,
                                        NWilson::TTraceId traceId) {
-        THolder<IEventBase> owner(ev);
+        std::unique_ptr<IEventBase> owner(ev);
         if (void* payload = ev->LocalPayloadStorage()) {
             auto* allocation = NEventBundle::TAllocation::FromPayload(payload);
             if (allocation->ClaimHandle()) {
@@ -104,7 +104,7 @@ namespace NActors {
         auto* allocation = NEventBundle::TAllocation::FromHandle(event);
         unsigned slots = NEventBundle::TAllocation::Handle;
         if (event->Event && event->Event->LocalPayloadStorage() == allocation->Payload()) {
-            event->Event.Release()->~IEventBase();
+            event->Event.release()->~IEventBase();
             slots |= NEventBundle::TAllocation::Event;
         }
         event->~IEventHandle();

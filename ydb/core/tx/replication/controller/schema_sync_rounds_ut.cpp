@@ -1139,12 +1139,13 @@ Y_UNIT_TEST_SUITE(SchemaSyncRounds) {
                 return target.GetDstPath() == "/Root/dst/t1" && target.GetId() != ids["/Root/dst/t1"];
             });
         }, "stale target replaced");
-        const auto after = env.Describe();
-        for (const auto& target : after.GetTargets()) {
-            if (target.GetDstPath() == "/Root/dst/d/t2") {
-                UNIT_ASSERT_VALUES_EQUAL(target.GetId(), ids["/Root/dst/d/t2"]);
-            }
+        const auto desc = env.Describe();
+        THashMap<TString, ui64> after;
+        for (const auto& target : desc.GetTargets()) {
+            after[target.GetDstPath()] = target.GetId();
         }
+        UNIT_ASSERT_C(after.contains("/Root/dst/d/t2"), "unaffected target kept");
+        UNIT_ASSERT_VALUES_EQUAL(after.at("/Root/dst/d/t2"), ids["/Root/dst/d/t2"]);
         env.ExecData(env.Source, "INSERT INTO `/Root/src/t1` (key, value) VALUES (2, 'later');");
         env.WaitFor([&] { return env.Read(env.Destination, "/Root/dst/t1") == R"([[[2u];["later"]]])"; },
             "re-created table replicated");

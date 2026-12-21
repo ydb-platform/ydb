@@ -726,6 +726,20 @@ Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
         f.Receive(false);
         f.SendByUid(current->Uid);
         UNIT_ASSERT_VALUES_EQUAL(f.ReceiveStatus(), Ydb::StatusIds::NOT_FOUND);
+
+        // An expired rejected token proves nothing about the record: the newer plan stays.
+        f.Send("root@builtin", nullptr, "SELECT 46 AS expired_token;");
+        auto old = f.Receive(false);
+        const TString uid = old->Uid;
+        f.SendRecompile(uid, "root@builtin", old);
+        const auto newer = f.Receive(false);
+        const TQueryCacheEntryToken expired = old;
+        old.reset();
+        UNIT_ASSERT(expired.expired());
+        f.SendRecompile(uid, "root@builtin", expired);
+        f.Receive(false);
+        f.SendByUid(uid);
+        UNIT_ASSERT_EQUAL(f.Receive(true), newer);
     }
 
     Y_UNIT_TEST(PhysicalPlanPrepareRetriesAfterConfigChange) {
@@ -1060,11 +1074,14 @@ Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
         UNIT_ASSERT_VALUES_EQUAL(f.Receive(true)->Uid, prepared);
 
         const TString text = "SELECT id FROM `/Root/foo` WHERE id = 1;";
+        // Holds the next compile response to a session for this text.
+        TString holdText = text;
         TAutoPtr<IEventHandle> held;
         auto hold = f.Runtime.AddObserver<TEvKqp::TEvCompileResponse>([&](TEvKqp::TEvCompileResponse::TPtr& ev) {
             const auto& query = ev->Get()->CompileResult->Query;
-            if (!held && ev->Recipient != f.Edge && ev->Recipient != f.ServiceActor && query && query->Text() == text) {
+            if (!holdText.empty() && ev->Recipient != f.Edge && ev->Recipient != f.ServiceActor && query && query->Text() == holdText) {
                 held = ev.Release();
+                holdText.clear();
             }
         });
         auto session = f.Runtime.WaitFuture(f.Kikimr.GetTableClient().CreateSession()).GetSession();
@@ -1080,6 +1097,19 @@ Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
         const auto result = f.Runtime.WaitFuture(execution);
         UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
         UNIT_ASSERT(!result.GetQuery());
+
+        // A PREPARE whose UID left the cache before the reply compiles once more: its UID executes.
+        holdText = "SELECT id FROM `/Root/foo` WHERE id = 2;";
+        auto preparation = session.PrepareDataQuery(holdText);
+        f.Runtime.DispatchEvents(captured, TDuration::Seconds(30));
+        UNIT_ASSERT(held);
+        f.Send("root@builtin", nullptr, "SELECT 47 AS takes_the_slot_again;");
+        f.Receive(false);
+        f.Runtime.Send(held.Release());
+        const auto retried = f.Runtime.WaitFuture(preparation);
+        UNIT_ASSERT_C(retried.IsSuccess(), retried.GetIssues().ToString());
+        const auto executed = f.Runtime.WaitFuture(retried.GetQuery().Execute(NYdb::NTable::TTxControl::BeginTx().CommitTx()));
+        UNIT_ASSERT_C(executed.IsSuccess(), executed.GetIssues().ToString());
     }
 
     // A SPLIT occupies the compilation slot of its query like a COMPILE: when it ends, the request queued
@@ -1279,6 +1309,16 @@ Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
         UNIT_ASSERT(!response->AllowCache);
         UNIT_ASSERT_VALUES_EQUAL(response->Uid, uid);
         UNIT_ASSERT_EQUAL(f.Receive(false), response);
+
+        // The optimizer got the graph but did not return it: the plan did not come from the graph, and
+        // rejecting the plan leaves the graph in place.
+        f.SendByUid(uid);
+        f.Hold();
+        f.ReleaseUncacheable();
+        const auto unused = f.Runtime.GrabEdgeEvent<TEvKqp::TEvCompileResponse>(f.Edge);
+        f.Runtime.Send(new IEventHandle(f.ServiceActor, f.Edge, new TEvKqp::TEvCompileInvalidateRequest(
+            uid, unused->Get()->PlanOrigin, nullptr)));
+        UNIT_ASSERT_VALUES_EQUAL(f.Row(uid).GetQueryId(), uid);
 
         // RBO rejects the graph and the result is uncacheable: the UID keeps only the query, which
         // then compiles from text.
@@ -1506,6 +1546,18 @@ Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
             UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
             UNIT_ASSERT(!result.GetQuery());
         }
+
+        // A PREPARE that lost interest takes no slot for the EXECUTE sharing its compilation: the UID
+        // prepared before stays.
+        auto interest = f.Send("root@builtin", nullptr, "SELECT 45;", /*prepare=*/true);
+        f.Hold();
+        f.Send("root@builtin", nullptr, "SELECT 45;");
+        interest->store(false);
+        f.Release();
+        f.Receive(false);
+        f.Receive(false);
+        f.SendByUid(query);
+        UNIT_ASSERT_VALUES_EQUAL(f.Receive(true)->Uid, query);
     }
 
     Y_UNIT_TEST(AbandonedQueuedPreparePreservesCachedUid) {

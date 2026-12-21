@@ -1,4 +1,4 @@
-* Added `TRemoveDatabaseSettings::UseSyncMode()` to let the server wait for database removal instead of polling from the client.
+* Fixed `TCmsClient::RemoveDatabase` reporting `Unknown database` after successfully removing the database used for the connection.
 
 ## v3.31.0
 

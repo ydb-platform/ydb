@@ -279,10 +279,7 @@ private:
     std::shared_ptr<const Ydb::Cms::AlterDatabaseRequest> SourceProto_;
 };
 
-struct TRemoveDatabaseSettings : public TOperationRequestSettings<TRemoveDatabaseSettings> {
-    // Ask the server to wait for completion instead of polling GetOperation from the client.
-    FLUENT_SETTING_FLAG(UseSyncMode);
-};
+struct TRemoveDatabaseSettings : public TOperationRequestSettings<TRemoveDatabaseSettings> {};
 struct TDescribeDatabaseOptionsSettings : public TOperationRequestSettings<TDescribeDatabaseOptionsSettings> {};
 
 class TDescribeDatabaseOptionsResult : public TStatus {

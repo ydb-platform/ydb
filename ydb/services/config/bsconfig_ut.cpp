@@ -231,10 +231,7 @@ Y_UNIT_TEST_SUITE(ConfigGRPCService) {
 
     void ReplaceConfig(
             auto &channel,
-            std::optional<TString> mainConfig,
-            std::optional<TString> storageConfig,
-            std::optional<bool> switchDedicatedStorageSection,
-            bool dedicatedConfigMode,
+            const TString& mainConfig,
             bool dryRun,
             const std::function<void(const Ydb::Config::ReplaceConfigResponse&)>& checker,
             bool bypassChecks = false) {
@@ -244,33 +241,7 @@ Y_UNIT_TEST_SUITE(ConfigGRPCService) {
 
         Ydb::Config::ReplaceConfigRequest request;
 
-        if (!dedicatedConfigMode && !switchDedicatedStorageSection) {
-            if (mainConfig) {
-                request.set_replace(*mainConfig);
-            }
-        } else if (dedicatedConfigMode && !switchDedicatedStorageSection) {
-            auto& replace = *request.mutable_replace_with_dedicated_storage_section();
-            if (mainConfig) {
-                replace.set_main_config(*mainConfig);
-            }
-            if (storageConfig) {
-                replace.set_storage_config(*storageConfig);
-            }
-        } else if (switchDedicatedStorageSection && *switchDedicatedStorageSection) {
-            auto& replace = *request.mutable_replace_enable_dedicated_storage_section();
-            if (mainConfig) {
-                replace.set_main_config(*mainConfig);
-            }
-            if (storageConfig) {
-                replace.set_storage_config(*storageConfig);
-            }
-        } else if (switchDedicatedStorageSection && !*switchDedicatedStorageSection) {
-            if (mainConfig) {
-                request.set_replace_disable_dedicated_storage_section(*mainConfig);
-            }
-        } else {
-            Y_ABORT("invariant violation");
-        }
+        request.set_replace(mainConfig);
         request.set_dry_run(dryRun);
         request.set_bypass_checks(bypassChecks);
 
@@ -315,22 +286,13 @@ config:
         }
     }
 
-    void FetchConfig(
-            auto& channel,
-            bool dedicatedStorageSection,
-            bool dedicatedClusterSection,
-            std::optional<TString>& mainConfig,
-            std::optional<TString>& storageConfig) {
+    TString FetchConfig(auto& channel) {
         std::unique_ptr<Ydb::Config::V1::ConfigService::Stub> stub;
         stub = Ydb::Config::V1::ConfigService::NewStub(channel);
 
         Ydb::Config::FetchConfigRequest request;
 
-        auto& all = *request.mutable_all();
-
-        if (dedicatedStorageSection || dedicatedClusterSection) {
-            all.mutable_detach_storage_config_section();
-        }
+        request.mutable_all();
 
         Ydb::Config::FetchConfigResponse response;
         Ydb::Config::FetchConfigResult result;
@@ -341,24 +303,41 @@ config:
         UNIT_ASSERT_CHECK_STATUS(response.operation(), Ydb::StatusIds::SUCCESS);
         response.operation().result().UnpackTo(&result);
 
-        std::optional<TString> rcvMainConfig;
-        std::optional<TString> rcvStorageConfig;
+        UNIT_ASSERT_VALUES_EQUAL(result.config_size(), 1);
+        UNIT_ASSERT(result.config(0).identity().has_main());
+        return result.config(0).config();
+    }
 
-        for (auto& entry : result.config()) {
-            if (entry.identity().type_case() == Ydb::Config::ConfigIdentity::TypeCase::kMain) {
-                rcvMainConfig = entry.config();
-            }
-
-            if (entry.identity().type_case() == Ydb::Config::ConfigIdentity::TypeCase::kStorage) {
-                rcvStorageConfig = entry.config();
-            }
+    Y_UNIT_TEST(RejectDedicatedStorageRequests) {
+        TKikimrWithGrpcAndRootSchema server;
+        auto stub = Ydb::Config::V1::ConfigService::NewStub(server.GetChannel());
+        Ydb::Config::ReplaceConfigRequest requests[4];
+        requests[0].mutable_replace_enable_dedicated_storage_section()->set_storage_config("config: {}");
+        requests[1].mutable_replace_with_dedicated_storage_section()->set_main_config("config: {}");
+        requests[2].set_replace_disable_dedicated_storage_section("config: {}");
+        // An unknown action from a newer client also decodes as an unset oneof.
+        for (const auto& request : requests) {
+            grpc::ClientContext ctx;
+            AdjustCtxForDB(ctx);
+            Ydb::Config::ReplaceConfigResponse response;
+            UNIT_ASSERT(stub->ReplaceConfig(&ctx, request, &response).ok());
+            UNIT_ASSERT_CHECK_STATUS(response.operation(), Ydb::StatusIds::BAD_REQUEST);
         }
 
-        mainConfig = rcvMainConfig;
-        storageConfig = rcvStorageConfig;
+        Ydb::Config::FetchConfigRequest fetches[2];
+        fetches[0].mutable_all()->mutable_attach_storage_config_section();
+        fetches[1].mutable_all()->mutable_detach_storage_config_section();
+        for (const auto& request : fetches) {
+            grpc::ClientContext ctx;
+            AdjustCtxForDB(ctx);
+            Ydb::Config::FetchConfigResponse response;
+            UNIT_ASSERT(stub->FetchConfig(&ctx, request, &response).ok());
+            UNIT_ASSERT_CHECK_STATUS(response.operation(), Ydb::StatusIds::BAD_REQUEST);
+        }
     }
 
     Y_UNIT_TEST(ReplaceConfig) {
+        NKikimr::TTestActorRuntimeBase::ResetFirstNodeId();
         TKikimrWithGrpcAndRootSchema server;
         EnableConfigV2(&server);
         TString pdiskPath = server.GetRuntime()->GetTempDir() + "pdisk_1.dat";
@@ -397,15 +376,11 @@ config:
     port: 12001
     host_config_id: 2
 )", pdiskPath.c_str());
-        ReplaceConfig(server.GetChannel(), yamlConfig, std::nullopt, std::nullopt, false, false,
+        ReplaceConfig(server.GetChannel(), yamlConfig, false,
             [](const auto& resp) {
                 UNIT_ASSERT_CHECK_STATUS(resp.operation(), Ydb::StatusIds::SUCCESS);
             });
-        std::optional<TString> yamlConfigFetched, storageYamlConfigFetched;
-        FetchConfig(server.GetChannel(), false, false, yamlConfigFetched, storageYamlConfigFetched);
-        UNIT_ASSERT(yamlConfigFetched);
-        UNIT_ASSERT(!storageYamlConfigFetched);
-        UNIT_ASSERT_VALUES_EQUAL(yamlConfig, *yamlConfigFetched);
+        UNIT_ASSERT_VALUES_EQUAL(yamlConfig, FetchConfig(server.GetChannel()));
     }
 
     Y_UNIT_TEST(ReplaceConfigRoutesYamlAliasToDistconf) {
@@ -434,7 +409,7 @@ config:
             }
         });
         Dispatched(runtime, [&] {
-            ReplaceConfig(server.GetChannel(), yaml, std::nullopt, std::nullopt, false, false,
+            ReplaceConfig(server.GetChannel(), yaml, false,
                 [](const auto& resp) { UNIT_ASSERT_CHECK_STATUS(resp.operation(), Ydb::StatusIds::SUCCESS); });
         });
         UNIT_ASSERT(forwardedYaml);
@@ -444,7 +419,7 @@ config:
     Y_UNIT_TEST(ReplaceConfigRejectsInvalidConfigSection) {
         TKikimrWithGrpcAndRootSchema server;
         for (const auto* yaml : {"config: []", "metadata: {kind: MainConfig}\nconfig: []"}) {
-            ReplaceConfig(server.GetChannel(), yaml, std::nullopt, std::nullopt, false, true,
+            ReplaceConfig(server.GetChannel(), yaml, true,
                 [](const auto& resp) {
                     UNIT_ASSERT_CHECK_STATUS(resp.operation(), Ydb::StatusIds::BAD_REQUEST);
                     UNIT_ASSERT_VALUES_EQUAL(resp.operation().issues_size(), 1);
@@ -459,7 +434,7 @@ config:
 metadata: {kind: MainConfig}
 config: {log_config: {default_level: 5}}
 )";
-        ReplaceConfig(server.GetChannel(), yaml, std::nullopt, std::nullopt, false, false,
+        ReplaceConfig(server.GetChannel(), yaml, false,
             [](const auto& resp) { UNIT_ASSERT_CHECK_STATUS(resp.operation(), Ydb::StatusIds::UNSUPPORTED); },
             /*bypassChecks=*/true);
 
@@ -495,7 +470,7 @@ config:
     port: 12001
     host_config_id: 1
 )", pdiskPath.c_str(), pdiskPath.c_str());
-        ReplaceConfig(server.GetChannel(), yamlConfig, std::nullopt, std::nullopt, false, false,
+        ReplaceConfig(server.GetChannel(), yamlConfig, false,
             [](const auto& resp) {
                 UNIT_ASSERT_CHECK_STATUS(resp.operation(), Ydb::StatusIds::INTERNAL_ERROR);
                 TString opDebugString = resp.operation().DebugString();
@@ -574,7 +549,7 @@ config:
     switch_to_config_v2: true
 )", pdiskPath.c_str());
 
-        ReplaceConfig(server.GetChannel(), yamlConfig, std::nullopt, std::nullopt, false, false,
+        ReplaceConfig(server.GetChannel(), yamlConfig, false,
             [](const auto& resp) {
                 UNIT_ASSERT_CHECK_STATUS(resp.operation(), Ydb::StatusIds::SUCCESS);
             });
@@ -591,11 +566,7 @@ config:
         }
         UNIT_ASSERT(switchToConfigV2);
 
-        std::optional<TString> yamlConfigFetched, storageYamlConfigFetched;
-        FetchConfig(server.GetChannel(), false, false, yamlConfigFetched, storageYamlConfigFetched);
-        UNIT_ASSERT(yamlConfigFetched);
-        UNIT_ASSERT(!storageYamlConfigFetched);
-        UNIT_ASSERT_VALUES_EQUAL(yamlConfig, *yamlConfigFetched);
+        UNIT_ASSERT_VALUES_EQUAL(yamlConfig, FetchConfig(server.GetChannel()));
 
         std::unique_ptr<Ydb::DynamicConfig::V1::DynamicConfigService::Stub> stub;
         stub = Ydb::DynamicConfig::V1::DynamicConfigService::NewStub(server.GetChannel());
@@ -648,7 +619,7 @@ config:
     switch_to_config_v2: true
 )", pdiskPath.c_str());
 
-        ReplaceConfig(server.GetChannel(), yamlConfig, std::nullopt, std::nullopt, false, false,
+        ReplaceConfig(server.GetChannel(), yamlConfig, false,
             [](const auto& resp) {
                 UNIT_ASSERT_CHECK_STATUS(resp.operation(), Ydb::StatusIds::SUCCESS);
             });
@@ -665,11 +636,7 @@ config:
         }
         UNIT_ASSERT(switchToConfigV2);
 
-        std::optional<TString> yamlConfigFetched, storageYamlConfigFetched;
-        FetchConfig(server.GetChannel(), false, false, yamlConfigFetched, storageYamlConfigFetched);
-        UNIT_ASSERT(yamlConfigFetched);
-        UNIT_ASSERT(!storageYamlConfigFetched);
-        TString originalConfig = *yamlConfigFetched;
+        TString originalConfig = FetchConfig(server.GetChannel());
 
         TString yamlConfigV2 = Sprintf(R"(
 metadata:
@@ -699,15 +666,12 @@ config:
     switch_to_config_v2: true
 )", pdiskPath.c_str());
 
-        ReplaceConfig(server.GetChannel(), yamlConfigV2, std::nullopt, std::nullopt, false, true,
+        ReplaceConfig(server.GetChannel(), yamlConfigV2, true,
             [](const auto& resp) {
                 UNIT_ASSERT_CHECK_STATUS(resp.operation(), Ydb::StatusIds::SUCCESS);
             });
 
-        FetchConfig(server.GetChannel(), false, false, yamlConfigFetched, storageYamlConfigFetched);
-        UNIT_ASSERT(yamlConfigFetched);
-        UNIT_ASSERT(!storageYamlConfigFetched);
-        UNIT_ASSERT_VALUES_EQUAL(originalConfig, *yamlConfigFetched);
+        UNIT_ASSERT_VALUES_EQUAL(originalConfig, FetchConfig(server.GetChannel()));
 
         TString invalidYamlConfig = Sprintf(R"(
 metadata:
@@ -730,17 +694,14 @@ config:
     switch_to_config_v2: true
 )", pdiskPath.c_str(), pdiskPath.c_str());
 
-        ReplaceConfig(server.GetChannel(), invalidYamlConfig, std::nullopt, std::nullopt, false, true,
+        ReplaceConfig(server.GetChannel(), invalidYamlConfig, true,
             [](const auto& resp) {
                 UNIT_ASSERT_CHECK_STATUS(resp.operation(), Ydb::StatusIds::INTERNAL_ERROR);
                 TString opDebugString = resp.operation().DebugString();
                 UNIT_ASSERT_C(opDebugString.Contains("duplicate path"), opDebugString);
             });
 
-        FetchConfig(server.GetChannel(), false, false, yamlConfigFetched, storageYamlConfigFetched);
-        UNIT_ASSERT(yamlConfigFetched);
-        UNIT_ASSERT(!storageYamlConfigFetched);
-        UNIT_ASSERT_VALUES_EQUAL(originalConfig, *yamlConfigFetched);
+        UNIT_ASSERT_VALUES_EQUAL(originalConfig, FetchConfig(server.GetChannel()));
     }
 
 }
@@ -1099,7 +1060,7 @@ Y_UNIT_TEST_SUITE(ConfigGRPCServiceReplaceRaces) {
             const TString& mainConfig, bool dryRun = false) {
         Ydb::Config::ReplaceConfigResponse response;
         Dispatched(runtime, [&] {
-            ReplaceConfig(server.GetChannel(), mainConfig, std::nullopt, std::nullopt, false, dryRun,
+            ReplaceConfig(server.GetChannel(), mainConfig, dryRun,
                 [&](const auto& resp) { response = resp; });
         });
         return response;
@@ -1109,7 +1070,7 @@ Y_UNIT_TEST_SUITE(ConfigGRPCServiceReplaceRaces) {
     std::unique_ptr<TAsyncCall> ReplaceAsync(TKikimrWithGrpcAndRootSchema& server, const TString& mainConfig,
             Ydb::Config::ReplaceConfigResponse& response) {
         return std::make_unique<TAsyncCall>([&server, &response, mainConfig] {
-            ReplaceConfig(server.GetChannel(), mainConfig, std::nullopt, std::nullopt, false, false,
+            ReplaceConfig(server.GetChannel(), mainConfig, false,
                 [&](const auto& resp) { response = resp; });
         });
     }

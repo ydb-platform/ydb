@@ -178,13 +178,21 @@ constexpr bool DEFAULT_ENABLE_RLS_TABLES_SUPPORT = false;
 
 constexpr ETmpSecurityMode DEFAULT_TMP_FOLDER_SECURITY = ETmpSecurityMode::Disable;
 
+// For TempTablesTtl and FileCacheTtl, zero means unlimited. The provider
+// omits expiration_timeout when the effective TTL is zero.
+constexpr TDuration DEFAULT_TEMP_TABLES_TTL = TDuration::Zero();
+constexpr TDuration DEFAULT_FILE_CACHE_TTL = TDuration::Days(7);
+
+// For QueryCacheTtl and _DefaultQueryCacheTtl, zero means immediate expiration.
+constexpr TDuration DEFAULT_QUERY_CACHE_TTL = TDuration::Days(7);
+
 constexpr bool DEFAULT_ENABLE_QL_FILTER = false;
 
 const ui64 DEFAULT_MIN_JOB_STATE_SIZE_TO_PASS_VIA_FILE = 32_KB;
 
 constexpr bool DEFAULT_PARSE_EXPRESSION_COLUMNS = false;
 
-constexpr TDuration DEFAULT_SECURE_TMP_TOKEN_USERS_ACCESS_PERIOD = TDuration::Days(10);
+constexpr TDuration DEFAULT_SECURE_TMP_ACCESS_PERIOD = TDuration::Days(10);
 
 constexpr bool DEFAULT_JOIN_COMMON_ANY_SIDE_FIRST = false;
 

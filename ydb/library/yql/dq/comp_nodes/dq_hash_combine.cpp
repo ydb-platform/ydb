@@ -25,6 +25,8 @@
 
 #include <yql/essentials/utils/yql_panic.h>
 
+#include <algorithm>
+#include <array>
 #include <limits>
 
 namespace NKikimr {
@@ -106,6 +108,13 @@ struct TSegmentedArena
         TPageList::iterator PageEnd;
         ui32 Index;
         ui32 AllocSize;
+
+        const void* PeekInPage(ui32 offset) const {
+            if (!Valid || offset >= Page->Used - Index) {
+                return nullptr;
+            }
+            return static_cast<const char*>(Page->Page) + AllocSize * (Index + offset);
+        }
 
         void* Next() {
             if (!Valid) {
@@ -1192,8 +1201,14 @@ protected:
     }
 
     Y_FORCE_INLINE char* FindOrInsertRecord(TArrayRef<TUnboxedValuePod> keyBuf, ui64 hash, ui32 bucketId, bool& isNew,
-        TArrayRef<const TDqHashCombineString> strings = {}) {
+        TArrayRef<const TDqHashCombineString> strings = {}, char* candidate = nullptr) {
         const auto& keyLayout = RecordLayout.GetKeyLayout();
+        // Displacement and growth move cells, but the arena keys stay put
+        if (candidate && keyLayout.EqualsLogical(candidate, keyBuf, strings)) {
+            isNew = false;
+            return candidate;
+        }
+
         const ui32 rhHash = GlobalHashToRhItemHash(hash);
         auto mapIt = Map->InsertWithEqual(reinterpret_cast<char*>(keyBuf.data()), rhHash,
             isNew, [&](char* stored, [[maybe_unused]] char* probe) {
@@ -1224,17 +1239,24 @@ protected:
         return ProcessFetchedRow(input, keyBuf, Hasher(keyBuf.data()));
     }
 
-    Y_FORCE_INLINE EFillState ProcessPrefetchedRow(TUnboxedValue* const* input, TArrayRef<TUnboxedValuePod> keyBuf, ui64 hash,
-        const TDqHashCombineString* strings) {
-        LoadItem(input);
+    Y_FORCE_INLINE EFillState ProcessPrefetchedRow(size_t slot, char* candidate = nullptr) {
+        auto* row = PrefetchRows.data() + slot * InputUnpackedWidth;
+        for (size_t i = 0; i < InputUnpackedWidth; ++i) {
+            PrefetchRowPtrs[i] = &row[i];
+        }
+        TArrayRef<TUnboxedValuePod> keyBuf(PrefetchKeys.data() + slot * KeyTypes.size(), KeyTypes.size());
+        const auto* strings = PrefetchStringKeys.empty() ? nullptr : PrefetchStringKeys.data() + slot * KeyTypes.size();
+        LoadItem(PrefetchRowPtrs.data());
         for (ui32 i = 0U; i < Nodes.KeyNodes.size(); ++i) {
             Nodes.KeyNodes[i]->RefValue(Ctx) = keyBuf[i];
         }
-        return ProcessFetchedRow(input, keyBuf, hash, strings);
+        const auto result = ProcessFetchedRow(PrefetchRowPtrs.data(), keyBuf, PrefetchHashes[slot], strings, candidate);
+        std::fill_n(row, InputUnpackedWidth, TUnboxedValue());
+        return result;
     }
 
     EFillState ProcessFetchedRow(TUnboxedValue* const* input, TArrayRef<TUnboxedValuePod> keyBuf, ui64 hash,
-        const TDqHashCombineString* stringData = nullptr) {
+        const TDqHashCombineString* stringData = nullptr, char* candidate = nullptr) {
         const TArrayRef<const TDqHashCombineString> strings(stringData, stringData ? keyBuf.size() : 0);
         ui64 bucketId = 0;
         if (EnableSpilling) {
@@ -1282,7 +1304,7 @@ protected:
         }
 
         bool isNew = false;
-        auto* record = FindOrInsertRecord(keyBuf, hash, bucketId, isNew, strings);
+        auto* record = FindOrInsertRecord(keyBuf, hash, bucketId, isNew, strings, candidate);
         auto* statePtr = record + StatesOffset;
 
         if (isNew) {
@@ -1341,25 +1363,25 @@ protected:
         return PassthroughKeys && SpillingStack.empty() && !BypassActivated;
     }
 
-    template <bool NativeStrings = false>
-    void CollectPrefetchRow(TUnboxedValue* const* input) {
-        const size_t slot = PrefetchCount;
-        TUnboxedValue* rowSlot = PrefetchRows.data() + slot * InputUnpackedWidth;
-        for (size_t i = 0; i < InputUnpackedWidth; ++i) {
-            rowSlot[i] = *input[i];
-        }
-
+    Y_FORCE_INLINE void PreparePrefetchKey(size_t slot, const TUnboxedValue* row, const TDqHashCombineString* strings = nullptr) {
         TUnboxedValuePod* keySlot = PrefetchKeys.data() + slot * KeyTypes.size();
         for (ui32 i = 0; i < KeyTypes.size(); ++i) {
-            keySlot[i] = *input[PassthroughKeysSourceItems[i]];
+            keySlot[i] = row[PassthroughKeysSourceItems[i]];
         }
 
-        if constexpr (NativeStrings) {
-            PrefetchHashes[slot] = HashKeyWithStrings({keySlot, KeyTypes.size()},
-                {PrefetchStringKeys.data() + slot * KeyTypes.size(), KeyTypes.size()});
+        if (strings) {
+            PrefetchHashes[slot] = HashKeyWithStrings({keySlot, KeyTypes.size()}, {strings, KeyTypes.size()});
         } else {
             PrefetchHashes[slot] = Hasher(keySlot);
         }
+    }
+
+    void CollectPrefetchRow(TUnboxedValue* const* input) {
+        auto* row = PrefetchRows.data() + PrefetchCount * InputUnpackedWidth;
+        for (size_t i = 0; i < InputUnpackedWidth; ++i) {
+            row[i] = *input[i];
+        }
+        PreparePrefetchKey(PrefetchCount, row);
         ++PrefetchCount;
     }
 
@@ -1379,15 +1401,7 @@ protected:
         }
 
         while (PrefetchPos < PrefetchCount) {
-            const size_t slot = PrefetchPos++;
-            TUnboxedValue* rowSlot = PrefetchRows.data() + slot * InputUnpackedWidth;
-            for (size_t i = 0; i < InputUnpackedWidth; ++i) {
-                PrefetchRowPtrs[i] = &rowSlot[i];
-            }
-            TArrayRef<TUnboxedValuePod> keyBuf(PrefetchKeys.data() + slot * KeyTypes.size(), KeyTypes.size());
-            const auto* strings = PrefetchStringKeys.empty() ? nullptr : PrefetchStringKeys.data() + slot * KeyTypes.size();
-            const EFillState result = ProcessPrefetchedRow(PrefetchRowPtrs.data(), keyBuf, PrefetchHashes[slot], strings);
-            std::fill_n(rowSlot, InputUnpackedWidth, TUnboxedValue());
+            const auto result = ProcessPrefetchedRow(PrefetchPos++);
             if (result != EFillState::ContinueFilling) {
                 return result;
             }
@@ -2053,6 +2067,9 @@ public:
                 if (key && Nodes.NativeStringKeys[*key]) {
                     NativeOutputKeys[i] = key;
                     OutputBufferPointers[i] = nullptr;
+                    if (EnableSpilling && std::find(DrainStringKeys.begin(), DrainStringKeys.end(), *key) == DrainStringKeys.end()) {
+                        DrainStringKeys.push_back(*key);
+                    }
                 }
             }
         }
@@ -2082,8 +2099,7 @@ public:
         CallTestStateCallback();
     }
 
-    template <bool NativeStrings = false>
-    void UnpackNextRowFromCurrentInputBlock() {
+    Y_FORCE_INLINE void UnpackRowFromCurrentInputBlock(size_t index, TUnboxedValue* row, TDqHashCombineString* strings = nullptr) {
         for (size_t i = 0; i < InputColumns; ++i) {
             const auto& datum = TArrowBlock::From(InputBuffer[i]).GetDatum();
             NYql::NUdf::TBlockItem blockItem;
@@ -2094,19 +2110,28 @@ public:
             } else {
                 const auto& array = datum.array();
                 MKQL_ENSURE(!!array, "Array value must not be empty");
-                blockItem = InputReaders[i]->GetItem(*array, CurrentInputBatchPtr);
+                blockItem = InputReaders[i]->GetItem(*array, index);
             }
-            if (NativeStrings && NativeInputKeys[i]) {
-                PrefetchStringKeys[PrefetchCount * KeyTypes.size() + *NativeInputKeys[i]] =
+            if (strings && NativeInputKeys[i]) {
+                strings[*NativeInputKeys[i]] =
                     blockItem ? TDqHashCombineString::Borrow(blockItem.AsStringRef()) : TDqHashCombineString{};
-                RowBuffer[i] = TUnboxedValuePod{};
+                row[i] = TUnboxedValuePod{};
             } else {
-                RowBuffer[i] = InputItemConverters[i]->MakeValue(blockItem, Ctx.HolderFactory);
+                row[i] = InputItemConverters[i]->MakeValue(blockItem, Ctx.HolderFactory);
             }
-            //RowBuffer[i].Ref(); -- might be needed if the RowBuffer is switched to a vector of TUnboxedValuePods
         }
+    }
 
+    void UnpackNextRowFromCurrentInputBlock() {
+        UnpackRowFromCurrentInputBlock(CurrentInputBatchPtr, RowBuffer.data());
         ++CurrentInputBatchPtr;
+    }
+
+    void PrepareNativeStringRow(size_t index, size_t slot) {
+        auto* row = PrefetchRows.data() + slot * InputUnpackedWidth;
+        auto* strings = PrefetchStringKeys.data() + slot * KeyTypes.size();
+        UnpackRowFromCurrentInputBlock(index, row, strings);
+        PreparePrefetchKey(slot, row, strings);
     }
 
     void OutputPendingSlicedBlock(NUdf::TUnboxedValue* const* output) {
@@ -2254,13 +2279,67 @@ public:
         }
     }
 
+    static constexpr size_t PrefetchGap = 2;
+    static constexpr size_t MinGroupsForRecordPrefetch = 4096;
+
+    EFillState ProcessPipelinedStringBlock() {
+        constexpr size_t slots = DqAggregationPrefetchBatchSize;
+        constexpr size_t gap = PrefetchGap;
+        static_assert(3 * gap < slots);
+        std::array<char*, slots> candidates;
+        const auto& layout = RecordLayout.GetKeyLayout();
+        const auto firstString = layout.GetItems()[layout.GetUnboxedCount()].LogicalIndex;
+        const size_t start = CurrentInputBatchPtr;
+        const size_t count = CurrentInputBatchSize - start;
+
+        for (size_t t = 0; t < count + 3 * gap; ++t) {
+            if (t < count) {
+                const size_t slot = t % slots;
+                PrepareNativeStringRow(start + t, slot);
+                Map->Prefetch(GlobalHashToRhItemHash(PrefetchHashes[slot]));
+            }
+            if (t >= gap && t - gap < count) {
+                const size_t slot = (t - gap) % slots;
+                const auto hash = GlobalHashToRhItemHash(PrefetchHashes[slot]);
+                candidates[slot] = Map->ProbeHash(hash).value_or(nullptr);
+                if (auto* record = candidates[slot]) {
+                    NYql::PrefetchForRead(record);
+                }
+            }
+            if (t >= 2 * gap && t - 2 * gap < count) {
+                if (auto* record = candidates[(t - 2 * gap) % slots]) {
+                    const auto& string = layout.GetString(record, firstString);
+                    if (string.IsExternal()) {
+                        NYql::PrefetchForRead(string.AsStringRef().Data());
+                    }
+                }
+            }
+            if (t >= 3 * gap) {
+                const size_t slot = (t - 3 * gap) % slots;
+                ++InputRows;
+                const auto result = ProcessPrefetchedRow(slot, candidates[slot]);
+                ++CurrentInputBatchPtr;
+                if (result != EFillState::ContinueFilling || !SpillingStack.empty()) {
+                    // Spill can invalidate the arena synchronously. Resume at the first uncommitted Arrow row
+                    std::fill(PrefetchRows.begin(), PrefetchRows.end(), TUnboxedValue());
+                    return result;
+                }
+            }
+        }
+        return EFillState::ContinueFilling;
+    }
+
     EFillState ProcessNativeStringBlock() {
         // Borrowed keys must be consumed before the input block is released
+        if (Map->GetSize() >= MinGroupsForRecordPrefetch && CurrentInputBatchSize - CurrentInputBatchPtr > 3 * PrefetchGap) {
+            return ProcessPipelinedStringBlock();
+        }
         while (CurrentInputBatchPtr < CurrentInputBatchSize) {
             do {
-                UnpackNextRowFromCurrentInputBlock<true>();
+                PrepareNativeStringRow(CurrentInputBatchPtr, PrefetchCount);
+                ++CurrentInputBatchPtr;
                 ++InputRows;
-                CollectPrefetchRow<true>(RowBufferPointers.data());
+                ++PrefetchCount;
             } while (PrefetchCount < DqAggregationPrefetchBatchSize && CurrentInputBatchPtr < CurrentInputBatchSize);
 
             const auto result = ProcessPrefetchBatch();
@@ -2324,6 +2403,21 @@ public:
         return NUdf::EFetchStatus::Ok;
     }
 
+    Y_FORCE_INLINE void PrefetchDrainStrings() const {
+        constexpr ui32 distance = 4;
+        // Next() already advanced the iterator past the record being finalized
+        if (const auto* record = DrainArenaIterator.PeekInPage(distance - 1)) {
+            for (const auto key : DrainStringKeys) {
+                const auto& string = RecordLayout.GetKeyLayout().GetString(record, key);
+                if (string.IsExternal()) {
+                    const auto view = string.AsStringRef();
+                    NYql::PrefetchForRead(view.Data());
+                    NYql::PrefetchForRead(view.Data() + (view.Size() - 1));
+                }
+            }
+        }
+    }
+
     template <bool NativeStrings>
     NUdf::EFetchStatus TryDrainInternal() {
         MKQL_ENSURE(IsDraining(), "Cannot call TryDrain() unless IsDraining()");
@@ -2336,6 +2430,8 @@ public:
         size_t currentBlockSize = 0;
         void* tuple = nullptr;
 
+        // Spill replay uses a single tag, so consecutive records usually have nearby strings
+        const bool prefetchStrings = NativeStrings && !DrainStringKeys.empty() && SpillingStack.empty();
         while (currentBlockSize < MaxOutputBlockLen) {
             tuple = DrainArenaIterator.Next();
             if (!tuple && !currentBlockSize) {
@@ -2347,6 +2443,10 @@ public:
 
             if (!tuple) {
                 break;
+            }
+
+            if (prefetchStrings) {
+                PrefetchDrainStrings();
             }
 
             try {
@@ -2416,6 +2516,7 @@ private:
 
     TUnboxedValueVector RowBuffer;
     std::vector<std::optional<ui32>> NativeOutputKeys;
+    std::vector<ui32> DrainStringKeys;
     std::vector<TUnboxedValue*> RowBufferPointers;
 
     TUnboxedValueVector OutputBuffer;

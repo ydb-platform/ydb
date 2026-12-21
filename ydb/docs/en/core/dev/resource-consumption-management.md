@@ -246,36 +246,29 @@ Useful attributes:
 - `ResourcePoolId` — name of the resource pool to which the query was assigned.
 - `QueuedTimeUs` — total query queue wait time.
 
-### Status of a running query
+### Query status
 
-Information about how a query is processed in Workload Manager can be obtained from the system view [`.sys/query_sessions`](system-views.md#query-sessions). This view contains the following fields:
+Use the [`.sys/query_sessions`](system-views.md#query-sessions) system view to find out which queries are queued and which are already running.
 
-- `WmPoolId` `(Utf8)` - ID of the pool in which the query is executed.
-- `WmState` `(Utf8)` - Query status in WM.
-- `WmEnterTime` `(Timestamp)` - Time when the query transitioned to PENDING or DELAYED status.
-- `WmExitTime` `(Timestamp)` - Time when the query was submitted for execution.
+- `State` `(Utf8)` — session state. A query is waiting in the queue when the state is `QUEUED` and running when the state is `EXECUTING`.
+- `WmPoolId` `(Utf8)` — ID of the resource pool the query was routed to.
+- `WmClassifiedBy` `(Utf8)` — how the pool was selected. For example, `CLASSIFIER: analytics_users` means the `analytics_users` classifier selected the pool.
+- `StateChangeAt` `(Timestamp)` — time of the last session state change. For a queued query, this is when it entered the queue.
+- `QueryStartAt` `(Timestamp)` — time when execution started. The value is `NULL` while the query is queued.
 
-Possible values of the WmState field:
-
-- `NONE` - Not being processed.
-- `PENDING` - Being processed (during classification/routing).
-- `DELAYED` - In queue.
-- `EXITED` - Submitted for execution.
-
-The following query outputs information about all active queries in the system:
-
+The following query lists all queued and running queries.
 
 ```yql
-select
-    Query,          -- Query
-    WmPoolId,       -- Pool ID
-    WmState,        -- Query status in WM
-    WmEnterTime,    -- Time when the query transitioned to PENDING or DELAYED status
-    WmExitTime      -- Time when the query was submitted for execution
-from `.sys/query_sessions`
-where State = 'EXECUTING'
+SELECT
+    Query,
+    State,
+    WmPoolId,
+    WmClassifiedBy,
+    StateChangeAt,
+    QueryStartAt
+FROM `.sys/query_sessions`
+WHERE State IN ('QUEUED', 'EXECUTING')
 ```
-
 
 ### Metrics
 

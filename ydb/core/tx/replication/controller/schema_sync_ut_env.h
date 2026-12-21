@@ -278,6 +278,20 @@ public:
         return record;
     }
 
+    // Simple and cumulative controller counters by name, without the tablet type prefix.
+    THashMap<TString, ui64> Counters() {
+        const auto response = Destination.Send<TEvTablet::TEvGetCountersResponse>(ControllerId, new TEvTablet::TEvGetCounters());
+        const auto& app = response->Get()->Record.GetTabletCounters().GetAppCounters();
+        THashMap<TString, ui64> counters;
+        for (const auto& counter : app.GetSimpleCounters()) {
+            counters[TString(TStringBuf(counter.GetName()).After('/'))] = counter.GetValue();
+        }
+        for (const auto& counter : app.GetCumulativeCounters()) {
+            counters[TString(TStringBuf(counter.GetName()).After('/'))] = counter.GetValue();
+        }
+        return counters;
+    }
+
     // RebootTablet() waits for TEvBoot via the test dispatcher, which does not work with real threads
     void RebootController() {
         RebootDestinationTablet(ControllerId);
@@ -338,6 +352,12 @@ public:
 
     void PokeCreateStreamQueue() {
         ForwardToTablet(Destination.GetRuntime(), ControllerId, Destination.GetSender(), new TEvPrivate::TEvCancelCreateStream());
+    }
+
+    // Another replication into /Root/dst, without schema sync.
+    void CreateLegacyReplication(const TString& name, const TString& srcRoot) {
+        auto config = MakeConfig(Source.GetEndpoint(), false, srcRoot);
+        CreateReplication(std::move(config), name, ++NextTxId);
     }
 
     // Schema barrier replies to workers wait at the service while held.
@@ -480,16 +500,16 @@ public:
     }
 
 private:
-    void CreateReplication(NKikimrReplication::TReplicationConfig config) {
+    void CreateReplication(NKikimrReplication::TReplicationConfig config,
+            const TString& name = "replication", ui64 txId = 281474976715000) {
         namespace TEvSchemeShard = NSchemeShard::TEvSchemeShard;
         const ui64 schemeShard = Destination.GetPathId("/Root").OwnerId;
-        const ui64 txId = 281474976715000;
         auto request = MakeHolder<TEvSchemeShard::TEvModifySchemeTransaction>(txId, schemeShard);
         auto& tx = *request->Record.AddTransaction();
         tx.SetOperationType(NKikimrSchemeOp::ESchemeOpCreateReplication);
         tx.SetWorkingDir("/Root");
         auto& desc = *tx.MutableReplication();
-        desc.SetName("replication");
+        desc.SetName(name);
         *desc.MutableConfig() = std::move(config);
 
         auto& runtime = Destination.GetRuntime();

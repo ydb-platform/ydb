@@ -132,7 +132,7 @@ namespace NKikimr::NKqp {
 
         TIntrusivePtr<TVectorIndexLevelsCache> MakeLevelsCache() {
             auto cache = MakeIntrusive<TVectorIndexLevelsCache>();
-            // UseLevelCache is off until the cache has a non-zero byte cap.
+            cache->SetEnabled(true);
             cache->SetMaxBytes(1 << 20);
             return cache;
         }
@@ -1132,6 +1132,54 @@ namespace NKikimr::NKqp {
             UNIT_ASSERT_VALUES_EQUAL(TString(data->BatchRows[0][1].AsBuf()), FarVec);
             UNIT_ASSERT_VALUES_EQUAL(TString(data->BatchRows[1][1].AsBuf()), WeakVec);
             UNIT_ASSERT_VALUES_EQUAL(TString(data->BatchRows[2][1].AsBuf()), NearVec);
+        }
+
+        Y_UNIT_TEST(PutSkipsEntryLargerThanCache) {
+            auto cache = MakeLevelsCache();
+            const auto tableId = LevelTablePathId();
+            const auto hugeKey = ParentCacheKey(0);
+            TString hugeCentroid(2 << 20, 'x');
+
+            {
+                auto huge = CachedChildren({{10, hugeCentroid}});
+                UNIT_ASSERT_C(EstimateCachedDataBytes(*huge) > cache->MaxBytes(),
+                    "Test entry should be larger than the cache");
+                cache->Put(tableId, hugeKey, std::move(huge));
+            }
+            UNIT_ASSERT_VALUES_EQUAL(cache->Size(), 0u);
+            UNIT_ASSERT_VALUES_EQUAL(cache->Bytes(), 0u);
+            UNIT_ASSERT(!cache->Get(tableId, hugeKey));
+
+            const auto smallKey = ParentCacheKey(1);
+            cache->Put(tableId, smallKey, CachedChildren({{20, NearVec}}));
+            UNIT_ASSERT_VALUES_EQUAL(cache->Size(), 1u);
+
+            {
+                auto huge = CachedChildren({{30, hugeCentroid}});
+                cache->Put(tableId, hugeKey, std::move(huge));
+            }
+            UNIT_ASSERT_VALUES_EQUAL(cache->Size(), 1u);
+            UNIT_ASSERT(cache->Get(tableId, smallKey));
+            UNIT_ASSERT(!cache->Get(tableId, hugeKey));
+        }
+
+        Y_UNIT_TEST(PutRemembersRejectedEntryUntilRoomAvailable) {
+            auto cache = MakeLevelsCache();
+            const auto tableId = LevelTablePathId();
+            const auto hugeKey = ParentCacheKey(2);
+            TString hugeCentroid(2 << 20, 'x');
+            auto huge = CachedChildren({{10, hugeCentroid}});
+            const size_t hugeBytes = EstimateCachedDataBytes(*huge);
+            UNIT_ASSERT_C(hugeBytes > cache->MaxBytes(), "Test entry should be larger than the cache");
+
+            cache->Put(tableId, hugeKey, std::move(huge));
+            UNIT_ASSERT_VALUES_EQUAL(cache->Size(), 0u);
+            UNIT_ASSERT_VALUES_EQUAL(cache->HasPut(), true);
+
+            cache->SetMaxBytes(hugeBytes);
+            cache->Put(tableId, hugeKey, CachedChildren({{10, hugeCentroid}}));
+            UNIT_ASSERT_VALUES_EQUAL(cache->Size(), 1u);
+            UNIT_ASSERT(cache->Get(tableId, hugeKey));
         }
 
         Y_UNIT_TEST(PutKeepsAlreadySortedRows) {

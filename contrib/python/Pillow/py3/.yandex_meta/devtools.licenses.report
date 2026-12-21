@@ -29,6 +29,18 @@
 # FILE_INCLUDE - include all file data into licenses text file
 # =======================
 
+KEEP     MIT-CMU              098b68cc7521f0f65044df13596b8877
+BELONGS ya.make
+    License text:
+        License-Expression: MIT-CMU
+    Scancode info:
+        Original SPDX id: MIT-CMU
+        Score           : 50.00
+        Match type      : REFERENCE
+        Links           : https://fedoraproject.org/wiki/Licensing:MIT?rd=Licensing/MIT#CMU_Style, https://spdx.org/licenses/MIT-CMU
+    Files with this license:
+        .dist-info/METADATA [6:6]
+
 KEEP     CC0-1.0              324630305b43bac5bb63af7b4c85b2eb
 BELONGS ya.make
     License text:
@@ -42,6 +54,19 @@ BELONGS ya.make
         Links           : http://creativecommons.org/publicdomain/zero/1.0/, http://creativecommons.org/publicdomain/zero/1.0/legalcode, https://spdx.org/licenses/CC0-1.0
     Files with this license:
         PIL/DdsImagePlugin.py [8:10]
+
+KEEP     HPND                 382cf25b74d397ee522659170b4c0e60
+BELONGS ya.make
+    License text:
+        \# Originally released under LGPL.  Graciously donated to PIL in
+        \# March 2009, for distribution under the standard PIL license
+    Scancode info:
+        Original SPDX id: LicenseRef-scancode-secret-labs-2011
+        Score           : 99.00
+        Match type      : NOTICE
+        Links           : http://www.pythonware.com/products/pil/license.htm, https://github.com/nexB/scancode-toolkit/tree/develop/src/licensedcode/data/licenses/secret-labs-2011.LICENSE
+    Files with this license:
+        PIL/ImageCms.py [7:8]
 
 KEEP     HPND                 45d87d2d576bfb7ada04935cce3d4ed6
 BELONGS ya.make
@@ -60,17 +85,24 @@ BELONGS ya.make
     Files with this license:
         libImaging/UnsharpMask.c [6:7]
 
-KEEP     HPND                 500eb513105d8ff7ba92d5b2ee7cdb42
+KEEP     MIT-CMU              4bcf5eaf19b35cb9ba83292d2c0d64f0
 BELONGS ya.make
     License text:
-        Classifier: License :: OSI Approved :: Historical Permission Notice and Disclaimer (HPND)
+        Like PIL, Pillow is licensed under the open source MIT-CMU License:
     Scancode info:
-        Original SPDX id: HPND
-        Score           : 100.00
-        Match type      : TAG
-        Links           : http://www.opensource.org/licenses/historical.php, https://spdx.org/licenses/HPND
+        Original SPDX id: LicenseRef-scancode-unknown-license-reference
+        Score           : 16.00
+        Match type      : INTRO
+        Links           : https://github.com/nexB/scancode-toolkit/tree/develop/src/licensedcode/data/licenses/unknown-license-reference.LICENSE
     Files with this license:
-        .dist-info/METADATA [17:17]
+        LICENSE [10:10]
+    Scancode info:
+        Original SPDX id: MIT-CMU
+        Score           : 50.00
+        Match type      : REFERENCE
+        Links           : https://fedoraproject.org/wiki/Licensing:MIT?rd=Licensing/MIT#CMU_Style, https://spdx.org/licenses/MIT-CMU
+    Files with this license:
+        LICENSE [10:10]
 
 KEEP     CC0-1.0              57301c6342323eec931ffd393a16b82a
 BELONGS ya.make
@@ -103,17 +135,28 @@ BELONGS ya.make
     Files with this license:
         _imagingcms.c [16:17]
 
-KEEP     HPND                 a92e506b9e306bfbeeb92ef3cb97d12a
+KEEP     MIT-CMU              718e4ec204f5f6f5e11da3c647d1d055
 BELONGS ya.make
     License text:
-        Like PIL, Pillow is licensed under the open source HPND License:
+        - Update licence to MIT-CMU #8460
     Scancode info:
-        Original SPDX id: LicenseRef-scancode-unknown-license-reference
-        Score           : 16.00
-        Match type      : INTRO
-        Links           : https://github.com/nexB/scancode-toolkit/tree/develop/src/licensedcode/data/licenses/unknown-license-reference.LICENSE
+        Original SPDX id: MIT-CMU
+        Score           : 50.00
+        Match type      : REFERENCE
+        Links           : https://fedoraproject.org/wiki/Licensing:MIT?rd=Licensing/MIT#CMU_Style, https://spdx.org/licenses/MIT-CMU
     Files with this license:
-        LICENSE [10:10]
+        CHANGES.rst [15:15]
+
+KEEP     Apache-2.0           87a3b063a58bf07da8349329b4e22ee9
+BELONGS ya.make
+    Note: matched license text is too long. Read it in the source files.
+    Scancode info:
+        Original SPDX id: Apache-2.0
+        Score           : 100.00
+        Match type      : NOTICE
+        Links           : http://www.apache.org/licenses/, http://www.apache.org/licenses/LICENSE-2.0, https://spdx.org/licenses/Apache-2.0
+    Files with this license:
+        libImaging/Arrow.h [1:16]
 
 KEEP     Public-Domain        ad085463f8601eb4485921ff5d59e008
 BELONGS ya.make
@@ -157,7 +200,39 @@ BELONGS ya.make
         Match type      : NOTICE
         Links           : http://www.pythonware.com/products/pil/license.htm, https://github.com/nexB/scancode-toolkit/tree/develop/src/licensedcode/data/licenses/secret-labs-2011.LICENSE
     Files with this license:
-        PIL/ImageCms.py [45:46]
+        PIL/ImageCms.py [56:57]
+
+KEEP     BSD-3-Clause AND 0BSD d86c0fd5345ab34e07e5e0c377fa85a9
+BELONGS ya.make
+    License text:
+        // File distributed under the Zero Clause BSD (0BSD) license.
+    Scancode info:
+        Original SPDX id: BSD-3-Clause
+        Score           : 10.87
+        Match type      : NOTICE
+        Links           : http://www.opensource.org/licenses/BSD-3-Clause, https://spdx.org/licenses/BSD-3-Clause
+    Files with this license:
+        thirdparty/pythoncapi_compat.h [4:4]
+    Scancode info:
+        Original SPDX id: 0BSD
+        Score           : 50.00
+        Match type      : REFERENCE
+        Links           : http://landley.net/toybox/license.html, https://spdx.org/licenses/0BSD
+    Files with this license:
+        thirdparty/pythoncapi_compat.h [4:4]
+
+KEEP     Apache-2.0           dabb0edcf1f0b74f1c12039fb8145783
+BELONGS ya.make
+    License text:
+        // This product includes software developed at
+        // The Apache Software Foundation (http://www.apache.org/).
+    Scancode info:
+        Original SPDX id: Apache-2.0
+        Score           : 95.00
+        Match type      : REFERENCE
+        Links           : http://www.apache.org/licenses/, http://www.apache.org/licenses/LICENSE-2.0, https://spdx.org/licenses/Apache-2.0
+    Files with this license:
+        libImaging/Arrow.h [21:22]
 
 KEEP     MIT                  df72b988aaabd56ef5353d0ec9ab39dc
 BELONGS ya.make
@@ -180,6 +255,18 @@ BELONGS ya.make
         Links           : http://www.pythonware.com/products/pil/license.htm, https://github.com/nexB/scancode-toolkit/tree/develop/src/licensedcode/data/licenses/secret-labs-2011.LICENSE
     Files with this license:
         LICENSE [12:30]
+
+KEEP     0BSD                 e7ecdbf411fbdc32d3df058d1c7bf661
+BELONGS ya.make
+    License text:
+        // SPDX-License-Identifier: 0BSD
+    Scancode info:
+        Original SPDX id: 0BSD
+        Score           : 100.00
+        Match type      : TAG
+        Links           : http://landley.net/toybox/license.html, https://spdx.org/licenses/0BSD
+    Files with this license:
+        thirdparty/pythoncapi_compat.h [16:16]
 
 SKIP     LicenseRef-scancode-warranty-disclaimer eba76575f13268026b6660e3d325d8d3
 BELONGS ya.make
@@ -206,6 +293,17 @@ BELONGS ya.make
     Files with this license:
         libImaging/GifEncode.c [28:28]
 
+KEEP     Apache-2.0           f5d8d38d42d4ba72d87ed63afc7ffd29
+BELONGS ya.make
+    Note: matched license text is too long. Read it in the source files.
+    Scancode info:
+        Original SPDX id: Apache-2.0
+        Score           : 100.00
+        Match type      : NOTICE
+        Links           : http://www.apache.org/licenses/, http://www.apache.org/licenses/LICENSE-2.0, https://spdx.org/licenses/Apache-2.0
+    Files with this license:
+        PIL/IcoImagePlugin.py [22:32]
+
 KEEP     CC-BY-4.0            fee5032592739737a90250852e172a79
 BELONGS ya.make
     License text:
@@ -216,4 +314,4 @@ BELONGS ya.make
         Match type      : REFERENCE
         Links           : http://creativecommons.org/licenses/by/4.0/, http://creativecommons.org/licenses/by/4.0/legalcode, https://spdx.org/licenses/CC-BY-4.0
     Files with this license:
-        PIL/MspImagePlugin.py [78:78]
+        PIL/MspImagePlugin.py [84:84]

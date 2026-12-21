@@ -90,9 +90,8 @@ struct TDatabaseResult {
 
 class TRedactor;
 
-// Raw MainConfig/StorageConfig supply the discovery database with main-first merging;
-// no conventional root name is assumed. Throws without copying server YAML.
-TString DiscoveryDatabase(TStringBuf yaml, TStringBuf storageYaml = {});
+// Derive the discovery database from MainConfig. Throws without copying server YAML.
+TString DiscoveryDatabase(TStringBuf yaml);
 TInventoryResult DecodeInventoryResult(const NYdb::NDiscovery::TListEndpointsResult& result,
     TRpcResult rpc, const TRedactor& redactor, TStringBuf scheme);
 

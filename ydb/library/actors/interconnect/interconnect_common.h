@@ -117,6 +117,7 @@ namespace NActors {
         ui32 MaxRdmaRetryBackoffLevel = 8;
         TString RdmaAddress;
         TString RdmaInterface;
+        ui8 RdmaTrafficClass = 0;
         bool CollectSubscriptionStackTrace = false;
         TDuration SubscriberLivenessCheckInterval = TDuration::Hours(1);
 

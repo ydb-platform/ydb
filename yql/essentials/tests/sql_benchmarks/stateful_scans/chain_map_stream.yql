@@ -1,0 +1,10 @@
+$step = ($item, $state) -> {
+    $sum = $state + $item;
+    RETURN ($sum, $sum);
+};
+
+SELECT
+    ListLast(YQL::ForwardList(YQL::FoldMap(YQL::Iterator(items), 0L, $step))) AS value
+FROM
+    Input
+;

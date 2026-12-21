@@ -305,6 +305,7 @@ class TReplication::TImpl: public TLagProvider {
         request.RowConsistency = Config.GetConsistencySettings().GetLevelCase()
             == NKikimrReplication::TConsistencySettings::kRow;
         if (request.FollowTopics) {
+            request.ConsumerName = Config.GetConsumerName();
             // The consumer name does not affect the check.
             request.TopicMirrorError = TTopicMirrorSettings(Config.GetSrcConnectionParams(), "/", "replication").Error;
         }

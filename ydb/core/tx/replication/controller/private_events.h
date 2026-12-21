@@ -409,7 +409,7 @@ struct TEvPrivate {
             std::optional<TVector<TString>> DstIndexes; // a legacy target's destination, when described
             ui32 PartitionCount = 0; // topics only
             TString ReplicationConsumer; // topics only: the consumer marked by _ydb_replication_consumer
-            TString Issue; // a known topic that can no longer be followed, or why a new table waits
+            TString Issue; // a known topic that can no longer be followed, or why a new object waits
             bool Undescribed = false; // Issue and PartitionCount were not checked this round
         };
 

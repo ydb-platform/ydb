@@ -184,7 +184,10 @@ public:
             const TVector<TString>& sourceSetup = {}, const TString& srcRoot = "/Root/src",
             const TString& endpointOverride = {}, const TString& sourceHost = {},
             const TString& sourceToken = "root@builtin", ui32 minVersionWalkIntervalSeconds = 0,
-            ui32 pollIntervalSeconds = 1)
+            ui32 pollIntervalSeconds = 1,
+            NKikimrReplication::TReplicationConfig::EBootstrapMode bootstrap =
+                NKikimrReplication::TReplicationConfig::BOOTSTRAP_MODE_UNSPECIFIED,
+            const TString& consumerName = {})
         : Source(flags)
         , Destination(flags)
     {
@@ -203,7 +206,14 @@ public:
         const auto endpoint = sourceHost
             ? sourceHost + Source.GetEndpoint().substr(Source.GetEndpoint().rfind(':'))
             : Source.GetEndpoint();
-        CreateReplication(schemaSync, srcRoot, endpointOverride ? endpointOverride : endpoint, sourceToken);
+        auto config = MakeConfig(endpointOverride ? endpointOverride : endpoint, schemaSync, srcRoot, sourceToken);
+        if (bootstrap != NKikimrReplication::TReplicationConfig::BOOTSTRAP_MODE_UNSPECIFIED) {
+            config.SetBootstrap(bootstrap);
+        }
+        if (consumerName) {
+            config.SetConsumerName(consumerName);
+        }
+        CreateReplication(std::move(config));
         ControllerId = Destination.GetDescription(ReplicationPath)
             .GetPathDescription().GetReplicationDescription().GetControllerId();
         UNIT_ASSERT(ControllerId);
@@ -393,7 +403,7 @@ public:
 
     // Another replication into /Root/dst, without schema sync.
     void CreateLegacyReplication(const TString& name, const TString& srcRoot) {
-        CreateReplication(false, srcRoot, Source.GetEndpoint(), "root@builtin", name, ++NextTxId);
+        CreateReplication(MakeConfig(Source.GetEndpoint(), false, srcRoot, "root@builtin"), name, ++NextTxId);
     }
 
     // Schema barrier replies to workers wait at the service while held.
@@ -536,7 +546,7 @@ public:
     }
 
 private:
-    void CreateReplication(bool schemaSync, const TString& srcRoot, const TString& endpoint, const TString& token,
+    void CreateReplication(NKikimrReplication::TReplicationConfig config,
             const TString& name = "replication", ui64 txId = 281474976715000) {
         namespace TEvSchemeShard = NSchemeShard::TEvSchemeShard;
         const ui64 schemeShard = Destination.GetPathId("/Root").OwnerId;
@@ -546,7 +556,7 @@ private:
         tx.SetWorkingDir("/Root");
         auto& desc = *tx.MutableReplication();
         desc.SetName(name);
-        *desc.MutableConfig() = MakeConfig(endpoint, schemaSync, srcRoot, token);
+        *desc.MutableConfig() = std::move(config);
 
         auto& runtime = Destination.GetRuntime();
         const auto edge = runtime.AllocateEdgeActor();

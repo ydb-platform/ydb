@@ -132,6 +132,21 @@ TString CheckTopic(bool rowConsistency, const NYdb::NTopic::TTopicDescription& d
     return {};
 }
 
+TString CheckTopicConsumer(const NYdb::NTopic::TTopicDescription& description, const TString& consumerName) {
+    if (consumerName.empty()) {
+        return {};
+    }
+    // Use the same canonical name as when assigning the stream name.
+    const auto name = NPersQueue::ConvertNewConsumerName(consumerName);
+    for (const auto& consumer : description.GetConsumers()) {
+        if (NPersQueue::ConvertNewConsumerName(consumer.GetConsumerName()) == name) {
+            return TStringBuilder() << "CONSUMER '" << consumerName
+                << "' already exists in the source topic; replication must create its own consumer";
+        }
+    }
+    return {};
+}
+
 class TTargetDiscoverer: public TActorBootstrapped<TTargetDiscoverer> {
     void DescribePath(ui32 idx) {
         Y_ABORT_UNLESS(idx < Paths.size());
@@ -311,16 +326,8 @@ class TTargetDiscoverer: public TActorBootstrapped<TTargetDiscoverer> {
                 if (TopicMirrorError) {
                     return RejectTarget(ev->Cookie, TopicMirrorError);
                 }
-
-                if (Config.HasConsumerName()) {
-                    // Use the same canonical name as when assigning the stream name.
-                    const auto name = NPersQueue::ConvertNewConsumerName(Config.GetConsumerName());
-                    for (const auto& consumer : result.GetTopicDescription().GetConsumers()) {
-                        if (NPersQueue::ConvertNewConsumerName(consumer.GetConsumerName()) == name) {
-                            return RejectTarget(ev->Cookie, TStringBuilder() << "CONSUMER '" << Config.GetConsumerName()
-                                << "' already exists in the source topic; replication must create its own consumer");
-                        }
-                    }
+                if (auto error = CheckTopicConsumer(result.GetTopicDescription(), Config.GetConsumerName())) {
+                    return RejectTarget(ev->Cookie, error);
                 }
 
                 ToAdd.emplace_back(TReplication::ETargetKind::Topic,

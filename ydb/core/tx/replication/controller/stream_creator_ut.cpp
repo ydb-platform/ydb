@@ -414,7 +414,7 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
             .Proxy = env.GetYdbProxy(),
             .ReplicationId = 1 /* rid */,
             .TargetId = 1 /* tid */,
-            .Config = std::make_shared<TTargetTable::TTableConfig>("/Root/Table", "/Root/Replica"),
+            .Config = targetConfig,
             .StreamName = "Stream",
             .StreamPath = "/Root/Table/Stream",
             .ConsumerName = consumerName,
@@ -976,9 +976,16 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
             setup.Reply<TEvYdbProxy::TEvAlterTopicResponse>(request->Cookie);
             setup.VerifyConsumer(false, TDuration::Days(1), streamPath, describedName);
             if (describedName == "other") {
-                setup.Finish(NYdb::EStatus::SCHEME_ERROR);
+                // A stale describe can list an unrelated consumer. Retry with the original name.
+                UNIT_ASSERT(setup.Runtime.GrabEdgeEvent<TEvPrivate::TEvCancelCreateStream>(setup.Parent));
                 UNIT_ASSERT(!setup.RetentionRequested);
-                continue;
+                setup.Allow();
+                const auto retry = setup.Runtime.GrabEdgeEvent<TEvYdbProxy::TEvAlterTopicRequest>(setup.Proxy);
+                const auto& consumers = TStreamSetup::Settings(retry).AddConsumers_;
+                UNIT_ASSERT_VALUES_EQUAL(consumers.size(), 1);
+                UNIT_ASSERT_VALUES_EQUAL(consumers[0].ConsumerName_, requestedName);
+                setup.Reply<TEvYdbProxy::TEvAlterTopicResponse>(retry->Cookie);
+                setup.VerifyConsumer(false, TDuration::Days(1), streamPath, storedName);
             }
             const auto retention = setup.Runtime.GrabEdgeEvent<TEvYdbProxy::TEvAlterTopicRequest>(setup.Proxy);
             UNIT_ASSERT_VALUES_EQUAL(*TStreamSetup::Settings(retention).SetRetentionPeriod_, TDuration::Seconds(1));

@@ -3,11 +3,16 @@
 #include <ydb/core/tx/schemeshard/index/build_index_tx_base.h>
 #include <ydb/core/tx/schemeshard/index/index_utils.h>
 #include <ydb/core/tx/schemeshard/schemeshard_cdc_stream_common.h>
+#include <ydb/core/tx/schemeshard/schemeshard_generated_column_utils.h>
 #include <ydb/core/tx/schemeshard/schemeshard_impl.h>
 #include <ydb/core/tx/schemeshard/schemeshard_xxport__helpers.h>
 
+#include <ydb/core/protos/datashard_config.pb.h>
 #include <ydb/core/protos/flat_scheme_op.pb.h>
+#include <ydb/core/protos/generated_column.pb.h>
+#include <ydb/core/ydb_convert/table_description.h>
 #include <ydb/core/ydb_convert/table_settings.h>
+#include <ydb/library/conclusion/status.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::BUILD_INDEX
 
@@ -27,8 +32,15 @@ public:
     bool DoExecute(TTransactionContext& txc, const TActorContext& ctx) override {
         const auto& request = Request->Get()->Record;
         const auto& settings = request.GetSettings();
+        size_t programBytes = 0;
+        for (const auto& column : settings.column_build_operation().column()) {
+            programBytes += column.GetGeneratedProgram().size();
+        }
         YDB_LOG_NOTICE(LogPrefix << "DoExecute",
-            {"record", request.ShortDebugString()},
+            {"buildId", BuildId},
+            {"database", request.GetDatabaseName()},
+            {"table", settings.source_path()},
+            {"programBytes", programBytes},
         );
 
         Response = MakeHolder<TEvIndexBuilder::TEvCreateResponse>(request.GetTxId());
@@ -86,6 +98,29 @@ public:
         }
 
         const auto tablePath = TPath::Resolve(settings.source_path(), Self);
+        ui64 expectedSchemaVersion = 0;
+        const bool storedGenerated = AnyOf(settings.column_build_operation().column(), [](const auto& column) {
+            const auto& expression = column.default_from_expression();
+            return column.has_default_from_expression() && expression.GetStored() && !expression.GetWritable();
+        });
+        if (storedGenerated) {
+            NKikimrSchemeOp::TModifyScheme alter;
+            if (!settings.GetAlterMainTablePayload().UnpackTo(&alter) || alter.ApplyIfSize() != 1) {
+                return Reply(Ydb::StatusIds::PRECONDITION_FAILED, "Missing generated-column table schema guard (ApplyIf)");
+            }
+            const auto& guard = alter.GetApplyIf(0);
+            if (!guard.HasPathOwnerId() || !guard.HasPathId() || !guard.GetPathVersion()
+                || !guard.GetCheckEntityVersion() || !tablePath.IsResolved()
+                || TPathId(guard.GetPathOwnerId(), guard.GetPathId()) != tablePath.Base()->PathId)
+            {
+                return Reply(Ydb::StatusIds::PRECONDITION_FAILED, "Generated-column table identity changed (ApplyIf)");
+            }
+            TString guardError;
+            if (!Self->CheckApplyIf(alter, guardError)) {
+                return Reply(Ydb::StatusIds::PRECONDITION_FAILED, guardError);
+            }
+            expectedSchemaVersion = guard.GetPathVersion();
+        }
         {
             const auto checks = tablePath.Check();
             checks
@@ -290,23 +325,30 @@ public:
                 }
             }
         } else if (settings.has_column_build_operation()) {
-            bool allFromSequence = settings.column_build_operation().column_size() > 0;
-            for (int i = 0; i < settings.column_build_operation().column_size(); i++) {
-                if (settings.column_build_operation().column(i).default_from_sequence().empty()) {
-                    allFromSequence = false;
-                    break;
+            const auto& columns = settings.column_build_operation().column();
+            const bool generated = AnyOf(columns, [](const auto& column) { return column.has_default_from_expression(); });
+            if (generated) {
+                buildInfo->ExpectedTableSchemaVersion = expectedSchemaVersion;
+                const auto validation = ValidateGeneratedColumnBuild(settings.column_build_operation(), buildInfo->TablePathId);
+                if (validation.IsFail()) {
+                    if (validation.GetStatus() == Ydb::StatusIds::BAD_REQUEST) {
+                        return makeReply(validation.GetErrorDescription());
+                    }
+                    return Reply(validation.GetStatus(), validation.GetErrorDescription());
                 }
             }
-            if (!Self->EnableAddColumsWithDefaults && !allFromSequence) {
+
+            const bool allFromSequence = !columns.empty() && AllOf(columns, [](const auto& column) {
+                return !column.default_from_sequence().empty();
+            });
+            if (!Self->EnableAddColumsWithDefaults && !allFromSequence && !generated) {
                 return Reply(Ydb::StatusIds::PRECONDITION_FAILED, "Adding columns with defaults is disabled");
             }
 
             buildInfo->TargetName = tablePath.PathString();
-            // put some validation here for the build operation
             buildInfo->BuildKind = TIndexBuildInfo::EBuildKind::BuildColumns;
-            buildInfo->BuildColumns.reserve(settings.column_build_operation().column_size());
-            for(int i = 0; i < settings.column_build_operation().column_size(); i++) {
-                const auto& colInfo = settings.column_build_operation().column(i);
+            buildInfo->BuildColumns.reserve(columns.size());
+            for (const auto& colInfo : columns) {
                 bool notNull = colInfo.HasNotNull() && colInfo.GetNotNull();
                 TString familyName = colInfo.HasFamily() ? colInfo.GetFamily() : "";
                 if (!colInfo.default_from_sequence().empty()) {
@@ -335,6 +377,12 @@ public:
                     buildInfo->BuildColumns.push_back(
                         TIndexBuildInfo::TColumnBuildInfo(
                             colInfo.GetColumnName(), literal, notNull, familyName));
+                }
+
+                if (colInfo.has_default_from_expression()) {
+                    auto& column = buildInfo->BuildColumns.back();
+                    column.DefaultFromExpression = colInfo.default_from_expression();
+                    column.GeneratedProgram = colInfo.GetGeneratedProgram();
                 }
             }
         } else {
@@ -414,6 +462,106 @@ public:
     void DoComplete(const TActorContext&) override {}
 
 private:
+    using TYdbConclusionStatus =
+        TConclusionSpecialStatus<Ydb::StatusIds::StatusCode, Ydb::StatusIds::SUCCESS, Ydb::StatusIds::BAD_REQUEST>;
+
+    TYdbConclusionStatus ValidateGeneratedColumnBuild(const NKikimrIndexBuilder::TColumnBuildSettings& settings, TPathId tablePathId) const {
+        auto status = ValidateGeneratedColumnRequest(settings);
+        if (status.IsFail()) {
+            return status;
+        }
+        const auto& column = settings.column(0);
+        status = ValidateGeneratedColumnOutputType(column);
+        if (status.IsFail()) {
+            return status;
+        }
+        status = ValidateGeneratedColumnDependencies(column, tablePathId);
+        return status.IsFail() ? status : ValidateGeneratedColumnProgram(column);
+    }
+
+    TYdbConclusionStatus ValidateGeneratedColumnRequest(const NKikimrIndexBuilder::TColumnBuildSettings& settings) const {
+        if (settings.column_size() != 1) {
+            return TYdbConclusionStatus::Fail("ADD GENERATED cannot be combined with other column additions");
+        }
+        const auto& column = settings.column(0);
+        const auto& expression = column.default_from_expression();
+        if (expression.GetWritable()) {
+            return TYdbConclusionStatus::Fail("Column addition with a DEFAULT expression is not supported");
+        }
+
+        const auto& flags = AppData()->FeatureFlags;
+        if (!flags.GetEnableGeneratedStored()) {
+            return TYdbConclusionStatus::Fail(Ydb::StatusIds::PRECONDITION_FAILED, "STORED GENERATED columns are disabled");
+        }
+        if (!flags.GetEnableAddColumnGeneratedStored()) {
+            return TYdbConclusionStatus::Fail(Ydb::StatusIds::PRECONDITION_FAILED, "Adding STORED GENERATED columns is disabled");
+        }
+        if (!expression.GetStored() || expression.GetExprText().empty()
+            || !column.default_from_sequence().empty() || column.default_from_literal().has_value())
+        {
+            return TYdbConclusionStatus::Fail("Expected a STORED GENERATED expression without DEFAULT or sequence");
+        }
+
+        return TYdbConclusionStatus::Success();
+    }
+
+    TYdbConclusionStatus ValidateGeneratedColumnOutputType(const NKikimrIndexBuilder::TColumnBuildSetting& column) const {
+        const auto& type = column.default_from_literal().type();
+        const auto& itemType = type.has_optional_type() ? type.optional_type().item() : type;
+        if (itemType.has_pg_type()) {
+            return TYdbConclusionStatus::Fail("PostgreSQL types are not supported for STORED GENERATED columns");
+        }
+        if (itemType.has_type_id()
+            && (!Ydb::Type::PrimitiveTypeId_IsValid(itemType.type_id()) || !NScheme::NTypeIds::IsYqlType(itemType.type_id())))
+        {
+            return TYdbConclusionStatus::Fail(TStringBuilder() << "Invalid primitive type for STORED GENERATED column '"
+                << column.GetColumnName() << "': " << static_cast<int>(itemType.type_id()));
+        }
+
+        NScheme::TTypeInfo typeInfo;
+        TString typeMod;
+        Ydb::StatusIds::StatusCode status;
+        TString error;
+        if (!ExtractColumnTypeInfo(typeInfo, typeMod, type, status, error)) {
+            return TYdbConclusionStatus::Fail(TStringBuilder() << "Invalid type for STORED GENERATED column '"
+                << column.GetColumnName() << "': " << error);
+        }
+
+        return TYdbConclusionStatus::Success();
+    }
+
+    TYdbConclusionStatus ValidateGeneratedColumnDependencies(const NKikimrIndexBuilder::TColumnBuildSetting& column, TPathId tablePathId) const {
+        const auto& expression = column.default_from_expression();
+        const auto table = Self->Tables.at(tablePathId);
+        for (const auto& dependency : expression.GetDependencyColumnNames()) {
+            const auto* dependencyColumn = table->Columns.FindPtr(table->GetColumnIdByNameSlow(dependency));
+            if (!dependencyColumn) {
+                return TYdbConclusionStatus::Fail(TStringBuilder() << "Generated expression references an unknown column: " << dependency);
+            }
+            if (dependencyColumn->IsGenerated()) {
+                return TYdbConclusionStatus::Fail("Generated expression references another generated column");
+            }
+            TString error;
+            if (!ValidateStoredGeneratedSerialDependency(*dependencyColumn, column.GetColumnName(), error)) {
+                return TYdbConclusionStatus::Fail(error);
+            }
+        }
+
+        return TYdbConclusionStatus::Success();
+    }
+
+    TYdbConclusionStatus ValidateGeneratedColumnProgram(const NKikimrIndexBuilder::TColumnBuildSetting& column) const {
+        if (column.GetGeneratedProgram().empty()) {
+            return TYdbConclusionStatus::Fail("Missing MiniKQL program for STORED GENERATED column");
+        }
+        const auto maxProgramBytes = AppData()->DataShardConfig.GetGeneratedColumnBuild().GetMaxProgramBytes();
+        if (column.GetGeneratedProgram().size() > maxProgramBytes) {
+            return TYdbConclusionStatus::Fail(TStringBuilder()
+                << "MiniKQL program for STORED GENERATED column exceeds " << maxProgramBytes << " bytes");
+        }
+        return TYdbConclusionStatus::Success();
+    }
+
     bool IsImportContinuation(const NKikimrIndexBuilder::TEvCreateRequest& request, const TPathId& domainId) const {
         if (!request.GetInternal() || !request.GetSettings().has_index()) {
             return false;

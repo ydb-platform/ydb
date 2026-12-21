@@ -456,8 +456,9 @@ public:
         return ParsedRowsCount > 0 && ParsedRows[ParsedRowsCount - 1] == rowId;
     }
 
-    bool ParseJsonValue(ui64 offset, size_t rowId, simdjson::builtin::ondemand::value jsonValue, NYql::NUdf::TUnboxedValue& resultValue) {
-        if (Y_UNLIKELY(!SkipErrors && Status.IsFail())) {
+    bool ParseJsonValue(ui64 offset, size_t rowId, simdjson::builtin::ondemand::value jsonValue, NYql::NUdf::TUnboxedValue& resultValue,
+        bool collectErrors = false) {
+        if (Y_UNLIKELY(!collectErrors && !SkipErrors && Status.IsFail())) {
             return false;
         }
         if (HasParsedRow(rowId)) {
@@ -465,8 +466,8 @@ public:
             return true;
         }
         ParsedRows[ParsedRowsCount++] = rowId;
-        if (SkipErrors) {
-            // Only strict mode retains a failed status across subsequent rows.
+        if (SkipErrors || collectErrors) {
+            // Legacy strict mode retains a failed status across subsequent rows.
             Status = TStatus::Success();
         }
         bool success = false;
@@ -480,7 +481,7 @@ public:
         Y_DEBUG_ABORT_UNLESS(ValidateObjectRefs(resultValue));
         resultValue = LockObject(std::move(resultValue));
 
-        if (Y_UNLIKELY(!SkipErrors && Status.IsFail())) {
+        if (Y_UNLIKELY((!SkipErrors || collectErrors) && Status.IsFail())) {
             Status.AddParentIssue(TStringBuilder() << "Failed to parse json string at offset " << offset << ", got parsing error for column '"
                                                    << TStringBuf(Name) << "' with type " << TStringBuf(TypeYson));
             return false;
@@ -1575,6 +1576,8 @@ public:
             // Release capacities here: member destructors run after this guard.
             ColumnsIndex.clear();
             Projections.clear();
+            decltype(ColumnFailures)().swap(ColumnFailures);
+            FailureMemory.reset();
             Replay.reset();
             decltype(Columns)().swap(Columns);
             decltype(ParsedValues)().swap(ParsedValues);
@@ -1590,6 +1593,7 @@ public:
 
         const std::span parsedRowsIdxSpan(ParsedRowsIdxBuffer);
 
+        ReportColumnErrors = Consumer->SupportsColumnErrors();
         NonOptionalColumnsCount = 0;
         for (ui64 i = 0; i < consumerColumns.size(); ++i) {
             const auto& name = consumerColumns[i].Name;
@@ -1702,10 +1706,21 @@ public:
     }
 
     TValueStatus<std::span<NYql::NUdf::TUnboxedValue>> GetParsedColumn(ui64 columnId) override {
+        if (ReportColumnErrors && !Config.SkipErrors && !ColumnFailures.empty() && !ColumnFailures[columnId].empty()) {
+            return ColumnFailures[columnId].front().Status;
+        }
         if (auto status = Columns[columnId].GetStatus(); !Config.SkipErrors && status.IsFail()) {
             return status;
         }
         return ParsedValues[columnId].first(OutputOffsets.size());
+    }
+
+    TValueStatus<TParsedColumnView> GetParsedColumnView(ui64 columnId) override {
+        if (!ReportColumnErrors) {
+            return ITopicParser::GetParsedColumnView(columnId);
+        }
+        return TParsedColumnView{ ParsedValues[columnId].first(OutputOffsets.size()),
+            ColumnFailures.empty() ? std::span<const TColumnFailure>() : std::span<const TColumnFailure>(ColumnFailures[columnId]) };
     }
 
 protected:
@@ -1720,6 +1735,7 @@ protected:
 
         UseSharedProjections = Config.UseSharedProjections;
         ProjectionFailed = false;
+        CollectColumnErrors = false;
         auto parse = [&]() -> TStatus {
             if (Buffer.NumberValues == 1 || ParseDocuments(values, size, Buffer.Offsets.front(), true).IsFail()) {
                 if (ProjectionFailed) {
@@ -1740,12 +1756,13 @@ protected:
         auto status = parse();
         if (ProjectionFailed) {
             // No callbacks or counters have been published. Replay the original
-            // batch with legacy semantics, including its per-message recovery.
+            // batch, preserving message recovery and collecting failures if requested.
             for (auto& [name, plan] : Projections) {
                 plan->Clear();
             }
             ClearParsedData();
             UseSharedProjections = false;
+            CollectColumnErrors = ReportColumnErrors;
             ProjectionFailed = false;
             status = parse();
         }
@@ -1757,8 +1774,10 @@ protected:
             PartitionParsingErrors->Add(ParsingFailedRowCount);
             ReadGroupParsingErrors->Add(ParsingFailedRowCount);
         }
-        for (auto& column : Columns) {
-            column.ValidateNumberValues(OutputOffsets.size(), GetOffsets());
+        if (!CollectColumnErrors) {
+            for (auto& column : Columns) {
+                column.ValidateNumberValues(OutputOffsets.size(), GetOffsets());
+            }
         }
         return TStatus::Success();
     }
@@ -1791,10 +1810,27 @@ private:
         }
 
         OutputOffsets.clear();
+        decltype(ColumnFailures)().swap(ColumnFailures);
+        FailureMemory.reset();
+        FailureBytes = 0;
         ParsingFailedRowCount = 0;
     }
 
 private:
+    void AddColumnFailure(size_t columnId, size_t rowId, TStatus status) {
+        if (!FailureMemory) {
+            FailureMemory = std::make_unique<TMemoryQuota>(Config.MemoryQuotaManager, "JsonColumnFailureMemory", ReadGroupCounters);
+        }
+        // Vectors use the parser allocator. Reserve separately for diagnostics'
+        // issue trees/strings, which do not; include conservative fixed overhead.
+        FailureBytes += 2 * status.GetErrorMessage().size() + 256;
+        FailureMemory->Reserve(FailureBytes);
+        if (ColumnFailures.empty()) {
+            ColumnFailures.resize(Columns.size());
+        }
+        ColumnFailures[columnId].push_back({ rowId, std::move(status) });
+    }
+
     // In batch mode every document must fit within its original message.
     // The isolated mode is also the fallback for malformed batches, preserving
     // error diagnostics and SkipErrors recovery at topic message boundaries.
@@ -1919,7 +1955,15 @@ private:
                         auto& column = Columns[columnId];
                         auto& value = ParsedValues[columnId][rowId];
                         const bool valueWasSet = bool(value);
-                        const bool success = column.ParseJsonValue(offset, rowId, jsonValue, value);
+                        const bool success = column.ParseJsonValue(offset, rowId, jsonValue, value, CollectColumnErrors);
+                        if (!success && CollectColumnErrors) {
+                            auto status = column.GetStatus();
+                            if (status.IsSuccess()) {
+                                status = TStatus::Fail(EStatusId::BAD_REQUEST, "Failed to decode column value");
+                            }
+                            AddColumnFailure(columnId, rowId, std::move(status));
+                            ClearObject(value);
+                        }
                         if (!column.GetIsOptional() && !valueWasSet) {
                             ++parsedNonOptional;
                         }
@@ -1927,7 +1971,7 @@ private:
                         return success;
                     };
                     bool success = true;
-                    if (Y_LIKELY(columnIds.size() == 1)) {
+                    if (Y_LIKELY(columnIds.size() == 1 && !CollectColumnErrors)) {
                         success = parseColumn(columnIds.front(), item.value());
                     } else if (UseSharedProjections) {
                         auto& projection = *Projections.at(it->first);
@@ -1992,6 +2036,10 @@ private:
                             success &= parseColumn(columnId, replayValue.value_unsafe());
                         }
                     }
+                    if (!success && ReportColumnErrors && !CollectColumnErrors) {
+                        ProjectionFailed = true;
+                        return TStatus::Fail(EStatusId::INTERNAL_ERROR, "Retry with row-level column failures");
+                    }
                     simdjson::ondemand::document& parsedDocument = document.value_unsafe();
                     if (!success && !parsedDocument.is_alive()) {
                         // Preserve the column diagnostic, but never continue an
@@ -2000,7 +2048,27 @@ private:
                         break;
                     }
                 }
-                if (Config.SkipErrors && (skipRow || parsedNonOptional != NonOptionalColumnsCount)) {
+                if (ReportColumnErrors && parsedNonOptional != NonOptionalColumnsCount) {
+                    if (!CollectColumnErrors) {
+                        ProjectionFailed = true;
+                        return TStatus::Fail(EStatusId::INTERNAL_ERROR, "Retry with missing-field failures");
+                    }
+                    for (size_t id = 0; id < Columns.size(); ++id) {
+                        if (!Columns[id].GetIsOptional() && !Columns[id].HasParsedRow(rowId)) {
+                            const auto& schema = Consumer->GetColumns()[id];
+                            AddColumnFailure(id, rowId,
+                                TStatus::Fail(EStatusId::PRECONDITION_FAILED, TStringBuilder() << "Missing non optional column '" << schema.Name
+                                                                                               << "' with type " << schema.TypeYson
+                                                                                               << " at offset " << offset));
+                            skipRow = true;
+                        }
+                    }
+                }
+                if (CollectColumnErrors) {
+                    if (Config.SkipErrors && skipRow) {
+                        ++ParsingFailedRowCount;
+                    }
+                } else if (Config.SkipErrors && (skipRow || parsedNonOptional != NonOptionalColumnsCount)) {
                     ClearRowBuffer(rowId);
                     ++ParsingFailedRowCount;
                     if (unrecoverableColumnError) {
@@ -2080,6 +2148,12 @@ private:
     }
 
     void ClearRowBuffer(size_t outputRowId) {
+        for (auto& failures : ColumnFailures) {
+            if (!failures.empty() && failures.back().Row == outputRowId) {
+                failures.pop_back();
+            }
+        }
+
         for (size_t columnId = 0; columnId < Columns.size(); ++columnId) {
             if (Columns[columnId].ClearParsedRow(outputRowId)) {
                 Y_DEBUG_ABORT_UNLESS(Columns[columnId].ValidateObjectRefs(ParsedValues[columnId][outputRowId]));
@@ -2150,6 +2224,11 @@ private:
     absl::flat_hash_map<std::string_view, std::unique_ptr<TSharedJsonProjection>> Projections;
     bool UseSharedProjections = false;
     bool ProjectionFailed = false;
+    bool ReportColumnErrors = false;
+    bool CollectColumnErrors = false;
+    TParserVector<TParserVector<TColumnFailure>> ColumnFailures;
+    std::unique_ptr<TMemoryQuota> FailureMemory;
+    size_t FailureBytes = 0;
 
     TJsonParserBuffer Buffer;
     simdjson::ondemand::parser Parser;

@@ -868,6 +868,45 @@ private:
         return false;
     }
 
+    bool DropTable(TExportInfo& exportInfo, ui32 itemIdx, TTxId txId) {
+        Y_ABORT_UNLESS(itemIdx < exportInfo.Items.size());
+        auto& item = exportInfo.Items.at(itemIdx);
+
+        // A copy may have been replaced while waiting for a tx id or restarting.
+        const auto copy = TPath::Init(exportInfo.ExportPathId, Self).Child(ToString(itemIdx));
+        if (!copy.IsResolved() || copy.IsDeleted() || copy->PathType != item.SourcePathType) {
+            return false;
+        }
+        // Older exports did not persist CopyTxId.
+        const bool owned = exportInfo.CopyTxId != InvalidTxId
+            ? copy->CreateTxId == exportInfo.CopyTxId
+            : copy.IsBackupTable() || copy.IsReadOnlyColumnTable();
+        if (!owned) {
+            return false;
+        }
+        item.DropPathId = copy->PathId;
+
+        YDB_LOG_INFO("TExport::TTxProgress: Drop propose",
+            {"info", exportInfo.ToString()},
+            {"item", item.ToString(itemIdx)},
+            {"txId", txId},
+        );
+
+        Y_ABORT_UNLESS(item.WaitTxId == InvalidTxId);
+        Send(Self->SelfId(), DropPropose(Self, txId, exportInfo, itemIdx));
+        return true;
+    }
+
+    void DropDir(const TExportInfo& exportInfo, TTxId txId) {
+        YDB_LOG_INFO("TExport::TTxProgress: Drop propose",
+            {"info", exportInfo.ToString()},
+            {"txId", txId},
+        );
+
+        Y_ABORT_UNLESS(exportInfo.WaitTxId == InvalidTxId);
+        Send(Self->SelfId(), DropPropose(Self, txId, exportInfo));
+    }
+
     void AllocateTxId(const TExportInfo& exportInfo) {
         YDB_LOG_INFO("TExport::TTxProgress: Allocate txId",
             {"info", exportInfo.ToString()},
@@ -1419,21 +1458,19 @@ private:
             break;
 
         case EState::AutoDropping:
-        case EState::Dropping: {
+        case EState::Dropping:
             if (exportInfo->PendingDropItems) {
                 itemIdx = PopFront(exportInfo->PendingDropItems);
-                Y_ABORT_UNLESS(exportInfo->Items.at(itemIdx).WaitTxId == InvalidTxId);
-            } else if (!exportInfo->AllItemsAreDropped() || exportInfo->WaitTxId != InvalidTxId) {
+                if (!DropTable(*exportInfo, itemIdx, txId)) {
+                    NIceDb::TNiceDb db(txc.DB);
+                    return FinishDropTable(*exportInfo, itemIdx, db);
+                }
+            } else if (exportInfo->AllItemsAreDropped() && exportInfo->WaitTxId == InvalidTxId) {
+                DropDir(*exportInfo, txId);
+            } else {
                 return;
             }
-            auto propose = DropPropose(Self, txId, *exportInfo, itemIdx);
-            if (!propose) {
-                NIceDb::TNiceDb db(txc.DB);
-                return FinishDrop(exportInfo, itemIdx, db);
-            }
-            Send(Self->SelfId(), std::move(propose));
             break;
-        }
 
         default:
             return;
@@ -1539,36 +1576,44 @@ private:
                 break;
 
             case EState::AutoDropping:
-            case EState::Dropping: {
-                const TTxId dropTxId(record.GetPathDropTxId());
-                if (dropTxId != InvalidTxId && !Self->TxIdToExport.contains(dropTxId)) {
-                    // The same path is already being dropped.
-                    txId = dropTxId;
-                    break;
-                }
-
-                const bool dropTable = itemIdx < exportInfo->Items.size();
-                if (isMultipleMods || (dropTxId != InvalidTxId && Self->Operations.contains(dropTxId))) {
-                    // Another operation can block more than one item. Retry using the original path ID.
-                    txId = TTxId(record.GetTxId());
-                    auto propose = DropPropose(Self, txId, *exportInfo, itemIdx);
-                    if (!propose) {
-                        return FinishDrop(exportInfo, itemIdx, db);
+            case EState::Dropping:
+                if (status == NKikimrScheme::StatusNameConflict) {
+                    // DROP by ID reports a missing path as a name conflict. RmDir also
+                    // reports it if someone added a child that we must leave intact.
+                    const bool directory = itemIdx == Max<ui32>();
+                    const auto pathId = directory ? exportInfo->ExportPathId : exportInfo->Items.at(itemIdx).DropPathId;
+                    const auto* path = Self->PathsById.FindPtr(pathId);
+                    if (!path || (directory && (*path)->GetAliveChildren())) {
+                        txId = TTxId(record.GetTxId());
+                        break;
                     }
-                    ctx.TActivationContext::Schedule(TDuration::Seconds(10),
-                        new IEventHandle(Self->SelfId(), Self->SelfId(), propose.Release()));
-                    Self->TxIdToExport[txId] = {exportInfo->Id, itemIdx};
-                    return;
                 }
+                if (isMultipleMods || isNotExist) {
+                    if (record.GetPathDropTxId()) {
+                        // We may need to wait for an earlier tx
+                        txId = TTxId(record.GetPathDropTxId());
+                    } else if (isNotExist) {
+                        // Already dropped and fully forgotten
+                        txId = TTxId(record.GetTxId());
+                    } else {
+                        // We need to wait and retry the operation
+                        txId = TTxId(record.GetTxId());
+                        THolder<IEventBase> ev;
 
-                // An ID-based DROP can report a name conflict for a path already removed
-                // from the catalog. RmDir also reports it if a child was added meanwhile.
-                if (isNotExist || (status == NKikimrScheme::StatusNameConflict
-                    && (!dropTable || !Self->PathsById.contains(exportInfo->Items.at(itemIdx).DropPathId)))) {
-                    return FinishDrop(exportInfo, itemIdx, db);
+                        if (itemIdx < exportInfo->Items.size()) {
+                            ev.Reset(DropPropose(Self, txId, *exportInfo, itemIdx).Release());
+                        } else {
+                            ev.Reset(DropPropose(Self, txId, *exportInfo).Release());
+                        }
+
+                        ctx.TActivationContext::Schedule(TDuration::Seconds(10),
+                            new IEventHandle(Self->SelfId(), Self->SelfId(), ev.Release()));
+                        Self->TxIdToExport[txId] = {exportInfo->Id, itemIdx};
+
+                        return;
+                    }
                 }
                 break;
-            }
 
             default:
                 break;
@@ -1807,27 +1852,15 @@ private:
         Self->PersistExportState(db, *exportInfo);
     }
 
-    void FinishDrop(const TExportInfo::TPtr& exportInfo, ui32 itemIdx, NIceDb::TNiceDb& db) {
-        if (itemIdx < exportInfo->Items.size()) {
-            auto& item = exportInfo->Items.at(itemIdx);
-            item.State = EState::Dropped;
-            item.WaitTxId = InvalidTxId;
-            Self->PersistExportItemState(db, *exportInfo, itemIdx);
+    void FinishDropTable(TExportInfo& exportInfo, ui32 itemIdx, NIceDb::TNiceDb& db) {
+        auto& item = exportInfo.Items.at(itemIdx);
+        item.State = EState::Dropped;
+        item.WaitTxId = InvalidTxId;
+        Self->PersistExportItemState(db, exportInfo, itemIdx);
 
-            if (exportInfo->AllItemsAreDropped()) {
-                AllocateTxId(*exportInfo);
-            }
-            return;
+        if (exportInfo.AllItemsAreDropped()) {
+            AllocateTxId(exportInfo);
         }
-
-        Y_ABORT_UNLESS(exportInfo->AllItemsAreDropped());
-        SendNotificationsIfFinished(exportInfo, true); // for tests
-
-        if (exportInfo->IsAutoDropping()) {
-            return EndExport(exportInfo, EState::Done, db);
-        }
-
-        Self->PersistRemoveExport(db, *exportInfo);
     }
 
     void OnNotifyResult(TTransactionContext& txc, const TActorContext& ctx) {
@@ -2012,7 +2045,18 @@ private:
 
         case EState::AutoDropping:
         case EState::Dropping:
-            return FinishDrop(exportInfo, itemIdx, db);
+            if (!exportInfo->AllItemsAreDropped()) {
+                FinishDropTable(*exportInfo, itemIdx, db);
+            } else {
+                SendNotificationsIfFinished(exportInfo, true); // for tests
+
+                if (exportInfo->State == EState::AutoDropping) {
+                    return EndExport(exportInfo, EState::Done, db);
+                }
+
+                Self->PersistRemoveExport(db, *exportInfo);
+            }
+            return;
 
         default:
             return SendNotificationsIfFinished(exportInfo);

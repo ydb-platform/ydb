@@ -177,6 +177,55 @@ Y_UNIT_TEST_SUITE(DatabaseSpace) {
         }
     };
 
+    Y_UNIT_TEST(StoragePoolAvailableSize) {
+        TTestContext ctx(9); // two eight-member groups and a spare node for reassignment
+        const auto config = ctx.Env.FetchBaseConfig();
+        UNIT_ASSERT_VALUES_EQUAL(config.VSlotSize(), 16);
+        const auto& first = config.GetVSlot(0);
+        const auto reportLimit = [&](const NKikimrBlobStorage::TBaseConfig::TVSlot& slot, ui64 bytes) {
+            std::unique_ptr<TEvBlobStorage::TEvControllerUpdateDiskStatus> report =
+                ctx.MakeVDiskReport(ctx.GetVDiskId(slot), slot.GetVSlotId(), TColor::GREEN, 0);
+            report->Record.MutableVDisksMetrics(0)->SetLightYellowLimitBytes(bytes);
+            ctx.SendToNodeWarden(std::move(report), slot.GetVSlotId().GetNodeId());
+        };
+        const auto checkSize = [&](i64 expected) {
+            ctx.Env.Sim(TDuration::Seconds(20)); // allow the NodeWardens to forward their periodic metrics
+            const ::NMonitoring::TDynamicCounterPtr pool = GetServiceCounters(
+                ctx.Env.Runtime->GetNode(ctx.Env.Settings.ControllerNodeId)->AppData->Counters, "storage_pool_stat")
+                ->GetSubgroup("storagePoolId", "1:1")->GetSubgroup("storagePool", ctx.Env.StoragePoolName);
+            const ::NMonitoring::TDynamicCounters::TCounterPtr gauge = pool->FindCounter("availableSize");
+            UNIT_ASSERT(gauge);
+            UNIT_ASSERT_VALUES_EQUAL(gauge->Val(), expected);
+        };
+
+        for (size_t index = 1; index < config.VSlotSize(); ++index) {
+            const auto& slot = config.GetVSlot(index);
+            if (slot.GetGroupId() == first.GetGroupId()) {
+                reportLimit(slot, 200);
+            } else {
+                reportLimit(slot, 300);
+            }
+        }
+        checkSize(8 * 300); // the first group still lacks one limit
+        reportLimit(first, 100);
+        checkSize(8 * (100 + 300));
+        reportLimit(first, 250);
+        checkSize(8 * (200 + 300));
+
+        NKikimrBlobStorage::TConfigRequest request;
+        auto* reassign = request.AddCommand()->MutableReassignGroupDisk();
+        reassign->SetGroupId(first.GetGroupId());
+        reassign->SetGroupGeneration(first.GetGroupGeneration());
+        reassign->SetFailRealmIdx(first.GetFailRealmIdx());
+        reassign->SetFailDomainIdx(first.GetFailDomainIdx());
+        reassign->SetVDiskIdx(first.GetVDiskIdx());
+        const auto response = ctx.Env.Invoke(request);
+        UNIT_ASSERT_C(response.GetSuccess(), response.GetErrorDescription());
+        checkSize(8 * 300); // a donor cannot supply capacity for its replacement
+        ctx.Env.RestartNode(ctx.Env.Settings.ControllerNodeId);
+        checkSize(8 * 300);
+    }
+
     Y_UNIT_TEST(SubscribeBlockAndUnblock) {
         TTestContext ctx;
 

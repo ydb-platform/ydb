@@ -5007,6 +5007,9 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
                 UNIT_ASSERT_VALUES_EQUAL(state.GetAllocatedSize() + state.GetAvailableSize(), ui64(quota) * chunkSize);
                 UNIT_ASSERT_VALUES_EQUAL(metrics.GetAllocatedSize(), state.GetAllocatedSize());
                 UNIT_ASSERT_VALUES_EQUAL(metrics.GetAvailableSize(), state.GetAvailableSize());
+                // Default LightYellow reserves 10% of the owner's quota plus seven chunks.
+                UNIT_ASSERT_VALUES_EQUAL(metrics.GetLightYellowLimitBytes(),
+                    static_cast<ui64>(quota - quota / 10 - 7) * chunkSize);
                 UNIT_ASSERT_DOUBLES_EQUAL(metrics.GetVDiskRawUsage(), 100.0 * 10 / quota, 1e-6);
                 UNIT_ASSERT_DOUBLES_EQUAL(state.GetVDiskRawUsage(), metrics.GetVDiskRawUsage(), 1e-6);
             }

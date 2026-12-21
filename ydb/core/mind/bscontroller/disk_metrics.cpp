@@ -63,6 +63,23 @@ public:
     void Complete(const TActorContext&) override {}
 };
 
+void TStoragePoolStat::UpdateAvailableSize(const TString& id, i64 increment) {
+    *Map.at(id).AvailableSize += increment;
+}
+
+void TBlobStorageController::UpdateStoragePoolAvailableSize(const TGroupInfo& group) {
+    // Only current members provide capacity. A missing limit contributes zero until every member has reported.
+    ui64 minLimit = Max<ui64>();
+    for (const TVSlotInfo* slot : group.VDisksInGroup) {
+        minLimit = Min(minLimit, slot->Metrics.GetLightYellowLimitBytes());
+    }
+    const i64 size = static_cast<i64>(minLimit * group.VDisksInGroup.size());
+    if (size != group.PoolAvailableSize) {
+        StoragePoolStat->UpdateAvailableSize(TStoragePoolStat::ConvertId(group.StoragePoolId), size - group.PoolAvailableSize);
+        group.PoolAvailableSize = size;
+    }
+}
+
 void TBlobStorageController::RecomputePDiskNumActiveDynamicSlots(TPDiskInfo *pdisk) {
     pdisk->NumActiveDynamicSlots = pdisk->ComputeNumActiveDynamicSlots([this](TGroupId groupId) {
         return FindGroup(groupId);
@@ -118,12 +135,16 @@ void TBlobStorageController::Handle(TEvBlobStorage::TEvControllerUpdateDiskStatu
             // update in-memory metrics
             i64 allocatedSizeIncrement;
             bool statusFlagsChanged;
+            const ui64 previousLimit = slot->Metrics.GetLightYellowLimitBytes();
             slot->UpdateVDiskMetrics(m, &allocatedSizeIncrement, &statusFlagsChanged);
             if (statusFlagsChanged && slot->Group) {
                 dirtyGroups.insert(slot->Group);
             }
             if (slot->Group) {
                 groupsToCheck.insert(slot->Group->ID);
+                if (previousLimit != slot->Metrics.GetLightYellowLimitBytes()) {
+                    UpdateStoragePoolAvailableSize(*slot->Group);
+                }
             }
             if (allocatedSizeIncrement && !slot->IsBeingDeleted()) {
                 const TGroupInfo *group = FindGroup(slot->GroupId); // we don't refer to slot->Group because we account donors too

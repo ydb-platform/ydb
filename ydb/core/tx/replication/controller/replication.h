@@ -281,6 +281,7 @@ bool IsSwitchover(const NKikimrReplication::TReplicationConfig& config);
 
 // Whether the set of tables follows the source. Decided at CREATE and never changed.
 bool IsSchemaSync(const NKikimrReplication::TReplicationConfig& config);
+bool FailsReplicationOnObjectError();
 
 // The state a replication is created in. One without an initial scan waits paused until its
 // destination tables have been filled and handed over; a switchover has nothing to wait for,

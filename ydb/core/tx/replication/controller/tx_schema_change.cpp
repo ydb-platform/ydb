@@ -10,6 +10,7 @@
 
 #include <contrib/libs/zstd/include/zstd.h>
 
+#include <util/generic/algorithm.h>
 #include <util/string/join.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::REPLICATION_CONTROLLER
@@ -401,6 +402,7 @@ class TController::TTxSchemaChangeReport: public TTxBase {
                 NIceDb::TUpdate<Schema::Targets::SchemaBarrierPhase>(0),
                 NIceDb::TUpdate<Schema::Targets::SchemaBarrierChange>(TString()),
                 NIceDb::TUpdate<Schema::Targets::DstAlterTxId>(0),
+                NIceDb::TUpdate<Schema::Targets::DstAlterBuildIndex>(TString()),
                 NIceDb::TUpdate<Schema::Targets::SchemaBarrierFlushTxIds>(TString()));
             Self->SchemaBarriers.erase(it);
             it = Self->SchemaBarriers.end();
@@ -437,6 +439,7 @@ class TController::TTxSchemaChangeReport: public TTxBase {
                 NIceDb::TUpdate<Schema::Targets::SchemaBarrierPhase>(static_cast<ui8>(barrier.Phase)),
                 NIceDb::TUpdate<Schema::Targets::SchemaBarrierChange>(barrier.Schema.SerializeAsString()),
                 NIceDb::TUpdate<Schema::Targets::DstAlterTxId>(0),
+                NIceDb::TUpdate<Schema::Targets::DstAlterBuildIndex>(TString()),
                 NIceDb::TUpdate<Schema::Targets::SchemaBarrierFlushTxIds>(TString())
             );
 
@@ -809,11 +812,13 @@ class TController::TTxSchemaChangeReport: public TTxBase {
                 // its id so the replacement waits for its completion.
                 if (!oldAlterMayBeActive) {
                     barrier.DstAlterTxId = 0;
+                    barrier.DstAlterBuildIndex.clear();
                 }
 
                 db.Table<Schema::Targets>().Key(key.first, key.second).Update(
                     NIceDb::TUpdate<Schema::Targets::SchemaBarrierPhase>(static_cast<ui8>(barrier.Phase)),
-                    NIceDb::TUpdate<Schema::Targets::DstAlterTxId>(barrier.DstAlterTxId)
+                    NIceDb::TUpdate<Schema::Targets::DstAlterTxId>(barrier.DstAlterTxId),
+                    NIceDb::TUpdate<Schema::Targets::DstAlterBuildIndex>(barrier.DstAlterBuildIndex)
                 );
                 RestartAlter = true;
             }
@@ -1011,7 +1016,10 @@ void TController::StartSchemaChangeDstAlter(const std::pair<ui64, ui64>& key, co
             && !GlobalWriteTxs.GetAssignedTxIds().empty()
             && it->second.WriteTxIdsBeforeSchemaChange.empty(),
         .GlobalConsistency = global,
+        .SchemaSync = IsSchemaSync(replication->GetConfig()),
         .CancelledIndexes = std::move(cancelledIndexes),
+        .NotReplicatedIndexes = {target->GetNotReplicatedIndexes().begin(), target->GetNotReplicatedIndexes().end()},
+        .RecoveredBuildIndex = it->second.DstAlterBuildIndex,
     };
     const auto actorId = ctx.Register(CreateSchemaChangeDstAlterer(ctx.SelfID, replication->GetSchemeShardId(),
         key.first, key.second, target->GetKind(), target->GetDstPathId(), it->second.Schema, settings));
@@ -1056,13 +1064,15 @@ public:
         }
 
         TxId = it->second.DstAlterTxId;
-        if (!TxId) {
+        if (!TxId || TxId == Event->Get()->ReplacedTxId) {
             TxId = Event->Get()->TxId;
             it->second.DstAlterTxId = TxId;
+            it->second.DstAlterBuildIndex = Event->Get()->BuildIndex;
             NIceDb::TNiceDb db(txc.DB);
             db.Table<Schema::Targets>().Key(key.first, key.second).Update(
                 NIceDb::TUpdate<Schema::Targets::SchemaBarrierPhase>(static_cast<ui8>(it->second.Phase)),
-                NIceDb::TUpdate<Schema::Targets::DstAlterTxId>(TxId));
+                NIceDb::TUpdate<Schema::Targets::DstAlterTxId>(TxId),
+                NIceDb::TUpdate<Schema::Targets::DstAlterBuildIndex>(it->second.DstAlterBuildIndex));
         }
 
         return true;
@@ -1093,6 +1103,7 @@ void TController::EraseSchemaBarrier(NIceDb::TNiceDb& db, const std::pair<ui64, 
         NIceDb::TUpdate<Schema::Targets::SchemaBarrierPhase>(0),
         NIceDb::TUpdate<Schema::Targets::SchemaBarrierChange>(TString()),
         NIceDb::TUpdate<Schema::Targets::DstAlterTxId>(0),
+        NIceDb::TUpdate<Schema::Targets::DstAlterBuildIndex>(TString()),
         NIceDb::TUpdate<Schema::Targets::SchemaBarrierFlushTxIds>(TString()));
     if (const auto alterer = SchemaChangeDstAlterers.find(key); alterer != SchemaChangeDstAlterers.end()) {
         Send(alterer->second, new TEvents::TEvPoison());
@@ -1283,7 +1294,7 @@ public:
             if (base && base->GetKind() == TReplication::ETargetKind::Table) {
                 Self->SaveNotReplicatedIndexes(db, key.first, *base, Event->Get()->NotReplicatedIndexes, ctx);
                 for (const auto& index : it->second.Schema.GetIndexes().GetItems()) {
-                    if (index.GetType() != "GlobalSync") {
+                    if (index.GetType() != "GlobalSync" || IsIn(Event->Get()->NotReplicatedIndexes, index.GetName())) {
                         continue;
                     }
 

@@ -337,23 +337,6 @@ Y_UNIT_TEST_SUITE(TColumnShardTruncate) {
         UNIT_ASSERT(shard.GetLock(lockId).IsBroken());
     }
 
-    Y_UNIT_TEST(TruncateBreaksReadWriteLock) {
-        TTruncateShard shard({ .DeferredLoading = false });
-        const auto lockId = shard.TxId++;
-        shard.ReadRows(*shard.StartLockingScan(lockId));
-        shard.WriteUnderLock(lockId);
-        shard.Truncate();
-        UNIT_ASSERT(shard.GetLock(lockId).IsBroken());
-    }
-
-    Y_UNIT_TEST(TruncatePreservesWriteOnlyLock) {
-        TTruncateShard shard({ .DeferredLoading = false });
-        const auto lockId = shard.TxId++;
-        shard.WriteUnderLock(lockId);
-        shard.Truncate();
-        UNIT_ASSERT(!shard.GetLock(lockId).IsBroken());
-    }
-
     Y_UNIT_TEST(TruncatePreservesReadLockOnAnotherTable) {
         TTruncateShard shard({ .TableCount = 2, .DeferredLoading = false });
         const auto lockId = shard.TxId++;

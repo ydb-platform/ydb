@@ -302,11 +302,8 @@ public:
                 if (isolateContexts && (!it->IsIntrestedInResult() || it->IsPastDeadline(now))) {
                     continue;
                 }
-                // A diagnostic request needs its own compilation even if the SQL text matches.
-                if (active.Attempt.SkipExactCache && active.CollectDiagnostics != it->CollectDiagnostics) {
-                    continue;
-                }
-                if ((!it->Attempt.RecompileByUid || it->Uid == active.Uid)
+                // A request that arrived after a configuration change compiles under the new configuration.
+                if ((!it->Attempt.RecompileByUid || it->Uid == active.Uid) && it->ConfigGeneration == active.ConfigGeneration
                     && (!isolateContexts || CanJoinCompilation(active, *it))) {
                     result.push_back(it);
                 }
@@ -1515,6 +1512,7 @@ private:
     }
 
     void EnqueueCompileRequest(TKqpCompileRequest&& compileRequest, const TActorContext& ctx) {
+        compileRequest.ConfigGeneration = ConfigGeneration;
         compileRequest.WaitSpan = compileRequest.CompileServiceSpan.CreateChild(
             TComponentTracingLevels::TQueryProcessor::Detailed, "Wait for compiler", NWilson::EFlags::AUTO_END);
         auto overflow = RequestsQueue.Enqueue(std::move(compileRequest));

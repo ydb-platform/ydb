@@ -594,10 +594,10 @@ std::vector<std::pair<TInternalPathId, TSnapshot>> TColumnEngineForLogs::Collect
             continue;
         }
         for (const auto& truncate : granule->GetTruncates()) {
-            if (truncate > lastCompletedTx) {
+            if (truncate > lastCompletedTx || snapshotHolders.CouldUseTruncate(pathId, truncate)) {
                 break;
             }
-            if (CleanupPortions.contains(truncate.GetPlanInstant()) || snapshotHolders.CouldUseTruncate(pathId, truncate)) {
+            if (CleanupPortions.contains(truncate.GetPlanInstant())) {
                 continue;
             }
             result.emplace_back(pathId, truncate);

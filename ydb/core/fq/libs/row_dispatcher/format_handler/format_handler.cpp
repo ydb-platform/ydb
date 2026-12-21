@@ -72,6 +72,10 @@ private:
             return ParerSchema;
         }
 
+        bool SupportsColumnErrors() const override {
+            return true;
+        }
+
         void OnParsingError(TStatus status) override {
             YDB_LOG_ERROR("Got parsing error",
                 {"logPrefix", LogPrefix},
@@ -89,10 +93,18 @@ private:
                 {"numberRows", numberRows});
 
             Self.ParsedData.assign(ParerSchema.size(), std::span<NYql::NUdf::TUnboxedValue>());
+            Self.ColumnFailures.clear();
             for (size_t i = 0; i < ParerSchema.size(); ++i) {
-                auto columnStatus = Self.Parser->GetParsedColumn(i);
+                auto columnStatus = Self.Parser->GetParsedColumnView(i);
                 if (Y_LIKELY(columnStatus.IsSuccess())) {
-                    Self.ParsedData[i] = columnStatus.DetachResult();
+                    const auto column = columnStatus.DetachResult();
+                    Self.ParsedData[i] = column.Values;
+                    if (!column.Failures.empty()) {
+                        if (Self.ColumnFailures.empty()) {
+                            Self.ColumnFailures.resize(ParerSchema.size());
+                        }
+                        Self.ColumnFailures[i] = column.Failures;
+                    }
                 } else {
                     OnColumnError(i, columnStatus);
                 }
@@ -159,7 +171,7 @@ private:
         }
 
         bool IsStarted() const override {
-            return ClientStarted;
+            return ClientStarted && !ClientFailed;
         }
 
         TStatus SetupColumns() {
@@ -228,6 +240,10 @@ private:
         }
 
         void OnClientError(TStatus status) {
+            if (ClientFailed) {
+                return;
+            }
+            ClientFailed = true;
             YDB_LOG_WARN("OnClientError",
                 {"logPrefix", LogPrefix},
                 {"error", status.GetErrorMessage()});
@@ -264,7 +280,7 @@ private:
         }
 
         void OnError(TStatus status) override {
-            Client->OnClientError(status);
+            OnClientError(std::move(status));
         }
 
         void OnStart() override {
@@ -309,7 +325,11 @@ private:
             }
 
             Y_ENSURE(rowId < Self.Offsets.size());
-            Offset = Self.Offsets[rowId];
+            const auto offset = Self.Offsets[rowId];
+            if (PendingMessage && Offset != offset) {
+                FinishMessage();
+            }
+            Offset = offset;
             if (const auto nextOffset = Client->GetNextMessageOffset(); nextOffset && Offset < *nextOffset) {
                 YDB_LOG_TRACE("OnData, skip due to next message offset",
                     {"logPrefix", LogPrefix},
@@ -318,6 +338,7 @@ private:
                 return;
             }
 
+            PendingMessage = true;
             auto newNumberRows = NumberRows;
             auto newDataPackerSize = DataPackerSize;
             if (filter) {
@@ -349,13 +370,18 @@ private:
             MessageSize += newDataPackerSize - DataPackerSize;
             NumberRows = newNumberRows;
             DataPackerSize = newDataPackerSize;
+        }
 
-            // All rows of a topic message share its offset. Advance the client
-            // and finish packing only after the last row, so the remaining rows
-            // cannot be discarded as historical or split across checkpoints.
-            if (rowId + 1 < Self.Offsets.size() && Self.Offsets[rowId + 1] == Offset) {
+        void OnBatchFinish() override {
+            FinishMessage();
+        }
+
+    private:
+        void FinishMessage() {
+            if (!PendingMessage) {
                 return;
             }
+            PendingMessage = false;
             if (MessageRows || Watermark) {
                 YDB_LOG_TRACE("OnBatchFinish",
                     {"logPrefix", LogPrefix},
@@ -422,6 +448,8 @@ private:
         TVector<ui64> ColumnsIds;
         bool Accepted = false;
         bool ClientStarted = false;
+        bool ClientFailed = false;
+        bool PendingMessage = false;
 
         // Filtered data
         ui64 Offset;
@@ -761,7 +789,9 @@ private:
 
     void CreateFilters() {
         if (!Filters) {
-            Filters = CreateTopicFilters(SelfId(), Config.FiltersConfig, Counters.Desc.CountersSubgroup);
+            auto config = Config.FiltersConfig;
+            config.MemoryQuotaManager = Config.MemoryQuotaManager;
+            Filters = CreateTopicFilters(SelfId(), config, Counters.Desc.CountersSubgroup);
         }
     }
 
@@ -780,7 +810,7 @@ private:
             {"lastOffset", lastOffset});
 
         if (Filters) {
-            Filters->ProcessData(ParserSchemaIndex, Offsets, ParsedData, numberRows);
+            Filters->ProcessData(ParserSchemaIndex, Offsets, ParsedData, numberRows, ColumnFailures, Config.JsonParserConfig.SkipErrors);
         }
 
         for (const auto& [_, client] : Clients) {
@@ -832,6 +862,7 @@ private:
     // Parsed data
     std::span<const ui64> Offsets;
     TVector<std::span<NYql::NUdf::TUnboxedValue>> ParsedData;
+    TVector<std::span<const TColumnFailure>> ColumnFailures;
     bool RefreshScheduled = false;
     std::optional<TStatus> FatalErrorStatus;
 

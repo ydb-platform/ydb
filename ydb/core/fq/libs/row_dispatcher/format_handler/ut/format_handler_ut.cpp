@@ -318,7 +318,7 @@ public:
         for (auto& client : Clients) {
             client->ExpectOffsets({ records.back().Id.Offset });
             if (client->GetClientId() == clientId) {
-                client->ExpectError(statusCode, message);
+                client->ExpectError(statusCode, message, true);
             }
         }
         FormatHandler->ParseRecords(records);
@@ -393,9 +393,270 @@ public:
     ITopicFormatHandler::TPtr FormatHandler;
 };
 
+// Exercise original row indexes, client progress and serialized values together.
+class TProjectionIsolationFixture: public TBaseFixture {
+public:
+    class TClient: public IClientDataConsumer {
+    public:
+        NActors::TActorId Id;
+        TVector<TSchemaColumn> Columns;
+        TString Filter;
+        TString Watermark;
+        std::atomic<bool> Started = false;
+        ui64 Next = 42;
+        ui64 ExpectedErrors = 0;
+        TVector<TStatus> Errors;
+        TVector<std::pair<ui64, ui64>> Notifications;
+
+        bool IsStarted() const override {
+            return Started.load();
+        }
+
+        const TVector<TSchemaColumn>& GetColumns() const override {
+            return Columns;
+        }
+
+        const TString& GetWatermarkExpr() const override {
+            return Watermark;
+        }
+
+        const TString& GetFilterExpr() const override {
+            return Filter;
+        }
+
+        TPurecalcCompileSettings GetPurecalcSettings() const override {
+            return { .EnabledLLVM = false };
+        }
+
+        NActors::TActorId GetClientId() const override {
+            return Id;
+        }
+
+        std::optional<ui64> GetNextMessageOffset() const override {
+            return Next;
+        }
+
+        void OnClientError(TStatus status) override {
+            Errors.push_back(std::move(status));
+        }
+
+        void StartClientSession() override {
+            Started.store(true);
+        }
+
+        void AddDataToClient(ui64 offset, ui64 rows, ui64, TMaybe<TInstant>) override {
+            UNIT_ASSERT(Errors.empty());
+            UNIT_ASSERT_GE(offset, Next);
+            Notifications.emplace_back(offset, rows);
+            Next = offset + 1;
+        }
+
+        void UpdateClientOffset(ui64 offset) override {
+            UNIT_ASSERT(Errors.empty());
+            Next = std::max(Next, offset + 1);
+        }
+    };
+
+    void SetUp(NUnitTest::TTestContext& ctx) override {
+        TBaseFixture::SetUp(ctx);
+        CompileService = Runtime.Register(CreatePurecalcCompileServiceMock(Runtime.AllocateEdgeActor()));
+    }
+
+    void MakeHandler(bool skip, NYql::NDq::IMemoryQuotaManager::TPtr manager = {}, bool shared = true) {
+        Handler.Reset();
+        ValidateClients();
+        Clients.clear();
+        Handler = CreateTestFormatHandler(
+            { .FunctionRegistry = FunctionRegistry,
+                .JsonParserConfig = { .FunctionRegistry = FunctionRegistry, .LatencyLimit = TDuration::Zero(), .SkipErrors = skip,
+                    .UseSharedProjections = shared },
+                .FiltersConfig = { .CompileServiceId = CompileService },
+                .MemoryQuotaManager = std::move(manager) },
+            { .ParsingFormat = "json_each_row" }, Counters);
+    }
+
+    TIntrusivePtr<TClient> AddClient(TString type, TString filter = {}, ui64 offset = 42, TString watermark = {}) {
+        auto client = MakeIntrusive<TClient>();
+        client->Id = NActors::TActorId(1, Clients.size() + 1, 0, 0);
+        client->Columns = { { "v", std::move(type) } };
+        client->Filter = std::move(filter);
+        client->Watermark = std::move(watermark);
+        client->Next = offset;
+        CheckSuccess(Handler->AddClient(client));
+        Clients.push_back(client);
+        WaitFor(WAIT_TIMEOUT, "client filter compilation", [&] {
+            return client->Started.load();
+        });
+        return client;
+    }
+
+    static TRow IntRow(i64 value, bool narrow) {
+        return TRow().AddCell(MakeIntrusive<TCheckedCell>(narrow ? "[DataType; Int32]" : "[DataType; Int64]", [=](const auto& v) {
+            UNIT_ASSERT_VALUES_EQUAL(narrow ? v.template Get<i32>() : v.template Get<i64>(), value);
+        }), false);
+    }
+
+    void CheckData(const TIntrusivePtr<TClient>& client, const TVector<ui64>& offsets, const TBatch& expected, TMaybe<TInstant> watermark = {}) {
+        auto data = Handler->ExtractClientData(client->Id, Max<ui64>());
+        if (offsets.empty()) {
+            UNIT_ASSERT(data.empty());
+            return;
+        }
+        UNIT_ASSERT_VALUES_EQUAL(data.size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(data.front().Offsets, offsets);
+        UNIT_ASSERT_VALUES_EQUAL(data.front().Watermark, watermark);
+        UNIT_ASSERT_VALUES_EQUAL(data.front().Rows, expected.Rows.size());
+        CheckMessageBatch(data.front().SerializedData, expected);
+    }
+
+    void ValidateClients() {
+        for (const auto& client : Clients) {
+            UNIT_ASSERT_VALUES_EQUAL(client->Errors.size(), client->ExpectedErrors);
+        }
+    }
+
+    void TearDown(NUnitTest::TTestContext& ctx) override {
+        ValidateClients();
+        Handler.Reset();
+        Clients.clear();
+        TBaseFixture::TearDown(ctx);
+    }
+
+    ITopicFormatHandler::TPtr Handler;
+    TVector<TIntrusivePtr<TClient>> Clients;
+    NActors::TActorId CompileService;
+    TCountersDesc Counters;
+};
+
 }   // anonymous namespace
 
 Y_UNIT_TEST_SUITE(TestFormatHandler) {
+    Y_UNIT_TEST_F(ProjectionSkipIsolatesRowsAndMessageCompletion, TProjectionIsolationFixture) {
+        for (bool shared : { false, true }) {
+            for (const TString& filter : TVector<TString>{ "", "v > 0" }) {
+                MakeHandler(true, {}, shared);
+                auto narrow = AddClient("[DataType; Int32]", filter);
+                auto wide = AddClient("[DataType; Int64]", filter);
+                Handler->ParseRecords(
+                    { GetRecord(42, R"([{"v":1},{"v":2147483648},{"v":2},{"v":2147483648}])"), GetRecord(43, R"({"v":2147483648})") });
+                CheckData(narrow, { 42, 42 }, TBatch{ IntRow(1, true), IntRow(2, true) });
+                CheckData(wide, { 42, 42, 42, 42, 43 }, TBatch{ IntRow(1, false), IntRow(2147483648LL, false), IntRow(2, false),
+                                                            IntRow(2147483648LL, false), IntRow(2147483648LL, false) });
+                UNIT_ASSERT_VALUES_EQUAL(narrow->Notifications.size(), 1);
+                UNIT_ASSERT_VALUES_EQUAL(narrow->Notifications[0], std::make_pair(ui64{ 42 }, ui64{ 2 }));
+                UNIT_ASSERT_VALUES_EQUAL(narrow->Next, 44);
+                UNIT_ASSERT_VALUES_EQUAL(wide->Next, 44);
+                Handler->ParseRecords({ GetRecord(44, R"({"v":3})") });
+                CheckData(narrow, { 44 }, TBatch{ IntRow(3, true) });
+                CheckData(wide, { 44 }, TBatch{ IntRow(3, false) });
+            }
+        }
+    }
+
+    Y_UNIT_TEST_F(ProjectionStrictFailsOnlyAffectedClient, TProjectionIsolationFixture) {
+        for (bool shared : { false, true }) {
+            MakeHandler(false, {}, shared);
+            auto narrow = AddClient("[DataType; Int32]", "v > 0");
+            auto wide = AddClient("[DataType; Int64]");
+            narrow->ExpectedErrors = 1;
+            Handler->ParseRecords({ GetRecord(42, R"({"v":1})"), GetRecord(43, R"({"v":2147483648})"), GetRecord(44, R"({"v":2})") });
+            CheckData(narrow, {}, {});
+            CheckData(wide, { 42, 43, 44 }, TBatch{ IntRow(1, false), IntRow(2147483648LL, false), IntRow(2, false) });
+            UNIT_ASSERT_VALUES_EQUAL(narrow->Next, 42);
+            UNIT_ASSERT(narrow->Errors.front().GetErrorMessage().Contains("offset 43"));
+            Handler->ParseRecords({ GetRecord(45, R"({"v":3})") });
+            CheckData(narrow, {}, {});
+            CheckData(wide, { 45 }, TBatch{ IntRow(3, false) });
+        }
+    }
+
+    Y_UNIT_TEST_F(ProjectionFailuresRespectClientOffsets, TProjectionIsolationFixture) {
+        for (bool skip : { false, true }) {
+            MakeHandler(skip);
+            auto early = AddClient("[DataType; Int32]");
+            auto late = AddClient("[DataType; Int32]", "v > 0", 100);
+            auto wide = AddClient("[DataType; Int64]");
+            early->ExpectedErrors = skip ? 0 : 1;
+            Handler->ParseRecords({ GetRecord(42, R"({"v":2147483648})"), GetRecord(99, R"({"v":2147483648})"), GetRecord(100, R"({"v":7})"),
+                GetRecord(101, R"({"v":8})") });
+            CheckData(late, { 100, 101 }, TBatch{ IntRow(7, true), IntRow(8, true) });
+            CheckData(wide, { 42, 99, 100, 101 },
+                TBatch{ IntRow(2147483648LL, false), IntRow(2147483648LL, false), IntRow(7, false), IntRow(8, false) });
+            if (skip) {
+                CheckData(early, { 100, 101 }, TBatch{ IntRow(7, true), IntRow(8, true) });
+            } else {
+                CheckData(early, {}, {});
+                UNIT_ASSERT_VALUES_EQUAL(early->Next, 42);
+            }
+            UNIT_ASSERT_VALUES_EQUAL(late->Next, 102);
+        }
+    }
+
+    Y_UNIT_TEST_F(ProjectionTimestampFailuresAndWatermarks, TProjectionIsolationFixture) {
+        MakeHandler(true);
+        auto timestamp = AddClient("[DataType; Timestamp]", "v IS NOT NULL", 42, "v");
+        auto text = AddClient("[DataType; String]");
+        Handler->ParseRecords(
+            { GetRecord(42, R"([{"v":"1970-01-01T00:00:42Z"},{"v":"not a timestamp"}])"), GetRecord(43, R"({"v":"still invalid"})") });
+        auto tsCell = MakeIntrusive<TCheckedCell>("[DataType; Timestamp]", [](const auto& v) {
+            UNIT_ASSERT_VALUES_EQUAL(v.template Get<ui64>(), 42000000);
+        });
+        CheckData(timestamp, { 42 }, TBatch{ TRow().AddCell(tsCell, false) }, TInstant::Seconds(42));
+        CheckData(text, { 42, 42, 43 },
+            TBatch{ TRow().AddString("1970-01-01T00:00:42Z"), TRow().AddString("not a timestamp"), TRow().AddString("still invalid") });
+        UNIT_ASSERT_VALUES_EQUAL(timestamp->Next, 44);
+    }
+
+    Y_UNIT_TEST_F(ProjectionMissingAndNestedFailuresAreIndependent, TProjectionIsolationFixture) {
+        MakeHandler(true);
+        auto required = AddClient("[StructType; [[x; [DataType; Int32]]]]", "v.x > 0");
+        auto optional = AddClient("[OptionalType; [DataType; Json]]");
+        Handler->ParseRecords({ GetRecord(42, R"({})"), GetRecord(43, R"({"v":null})"), GetRecord(44, R"({"v":{"x":2147483648}})"),
+            GetRecord(45, R"({"v":{"x":5}})") });
+        auto nested = MakeIntrusive<TCheckedCell>("[StructType; [[x; [DataType; Int32]]]]", [](const auto& v) {
+            UNIT_ASSERT_VALUES_EQUAL(v.GetElement(0).template Get<i32>(), 5);
+        });
+        CheckData(required, { 45 }, TBatch{ TRow().AddCell(nested, false) });
+        auto rawCell = [](TString text) {
+            return MakeIntrusive<TCheckedCell>("[OptionalType; [DataType; Json]]", [text](const auto& v) {
+                if (text.empty()) {
+                    UNIT_ASSERT(!v);
+                } else {
+                    UNIT_ASSERT_VALUES_EQUAL(TString(v.AsStringRef()), text);
+                }
+            });
+        };
+        CheckData(optional, { 42, 43, 44, 45 },
+            TBatch{ TRow().AddCell(rawCell(""), false), TRow().AddCell(rawCell("null"), false),
+                TRow().AddCell(rawCell(R"({"x":2147483648})"), false), TRow().AddCell(rawCell(R"({"x":5})"), false) });
+        // Removing the narrow schema flushes and releases its failure state.
+        Handler->RemoveClient(required->Id);
+        auto replacement = AddClient("[DataType; Json]", {}, 46);
+        Handler->ParseRecords({ GetRecord(46, R"({"v":{"x":2147483648}})") });
+        CheckData(replacement, { 46 }, TBatch{ TRow().AddCell(MakeIntrusive<TCheckedCell>("[DataType; Json]", [](const auto& v) {
+            UNIT_ASSERT_VALUES_EQUAL(TString(v.AsStringRef()), R"({"x":2147483648})");
+        }), false) });
+    }
+
+    Y_UNIT_TEST_F(ProjectionFailureQuotaAndRecovery, TProjectionIsolationFixture) {
+        auto manager = std::make_shared<NYql::NDq::TGuaranteeQuotaManager>(32_MB, 32_MB);
+        MakeHandler(true, manager);
+        auto narrow = AddClient("[DataType; Int32]");
+        auto wide = AddClient("[DataType; Int64]");
+        for (size_t i = 0; i < 3; ++i) {
+            Handler->ParseRecords({ GetRecord(42 + i, R"({"v":2147483648})") });
+            CheckData(narrow, {}, {});
+            CheckData(wide, { 42 + i }, TBatch{ IntRow(2147483648LL, false) });
+            auto memory = Counters.ReadGroupSubgroup->GetSubgroup("component", "MemoryQuota");
+            UNIT_ASSERT_VALUES_EQUAL(memory->GetCounter("JsonColumnFailureMemory")->Val(), 0);
+        }
+        Handler.Reset();
+        Clients.clear();
+        WaitFor(WAIT_TIMEOUT, "projection handler quota release", [&] {
+            return manager->GetCurrentQuota() == 0;
+        });
+    }
+
     Y_UNIT_TEST_F(FatalParsingErrorStopsAllClients, TFormatHandlerFixture) {
         CreateFormatHandler({ .FunctionRegistry = FunctionRegistry, .JsonParserConfig = { .FunctionRegistry = FunctionRegistry },
                                 .FiltersConfig = { .CompileServiceId = CompileService } },
@@ -886,8 +1147,11 @@ Y_UNIT_TEST_SUITE(TestFormatHandler) {
             UNIT_ASSERT_VALUES_EQUAL(TString(v.AsStringRef()), R"({"x":123})");
         });
         CheckSuccess(MakeClient({ { "a", type } }, "", "", BatchCheck({ { { 43 }, {}, TBatch{ TRow().AddCell(parsed, false) } } }), 1));
-        CheckSuccess(
-            MakeClient({ { "a", "[DataType; Json]" } }, "", "", BatchCheck({ { { 43 }, {}, TBatch{ TRow().AddCell(raw, false) } } }), 1));
+        auto badRaw = MakeIntrusive<TCheckedCell>("[DataType; Json]", [](const auto& v) {
+            UNIT_ASSERT_VALUES_EQUAL(TString(v.AsStringRef()), R"({"x":"bad"})");
+        });
+        CheckSuccess(MakeClient({ { "a", "[DataType; Json]" } }, "", "",
+            BatchCheck({ { { 42, 43 }, {}, TBatch{ TRow().AddCell(badRaw, false), TRow().AddCell(raw, false) } } }), 2));
         ParseRecords({ GetRecord(42, R"({"a":{"x":"bad"}})"), GetRecord(43, R"({"a":{"x":123}})") });
     }
 
@@ -946,9 +1210,7 @@ Y_UNIT_TEST_SUITE(TestFormatHandler) {
 
         CheckClientError({ GetRecord(firstOffset + 0, R"({"common": "event0", "column_1": "str_second"})") }, ClientIds[0],
             EStatusId::PRECONDITION_FAILED,
-            TStringBuilder() << "Failed to parse json messages, found 1 missing values in non optional column 'column_0' with type [DataType; "
-                                "String], buffered offsets: "
-                             << firstOffset);
+            TStringBuilder() << "Missing non optional column 'column_0' with type [DataType; String] at offset " << firstOffset);
     }
 
     Y_UNIT_TEST_F(Watermark, TFormatHandlerFixture) {

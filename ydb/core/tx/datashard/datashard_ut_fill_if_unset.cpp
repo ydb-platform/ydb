@@ -1,12 +1,16 @@
 #include "datashard_ut_common_kqp.h"
 
 #include <ydb/core/base/blobstorage.h>
+#include <ydb/core/protos/generated_column.pb.h>
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/testlib/tablet_helpers.h>
 #include <ydb/core/tx/datashard/ut_common/datashard_ut_common.h>
 #include <ydb/core/tx/tx_processing.h>
 #include <ydb/core/tx/tx_proxy/proxy.h>
 #include <ydb/core/tx/tx_proxy/upload_rows.h>
+#include <ydb/library/generated_columns/row_program.h>
+
+#include <yql/essentials/minikql/mkql_program_builder.h>
 
 #include <library/cpp/testing/unittest/registar.h>
 
@@ -33,7 +37,8 @@ public:
         : TFillIfUnsetTest(TShardedTableOptions().Shards(shardCount))
     {}
 
-    explicit TFillIfUnsetTest(const TShardedTableOptions& options)
+    explicit TFillIfUnsetTest(const TShardedTableOptions& options,
+        const NKikimrSchemeOp::TDefaultExpressionColumnDescription& expression = {})
         : Server(new TServer(TServerSettings(Ports.GetPort(2134))
             .SetDomainName("Root").SetUseRealThreads(false).SetEnableDataShardVolatileTransactions(true)))
         , Runtime(*Server->GetRuntime())
@@ -42,7 +47,7 @@ public:
     {
         InitRoot(Server, Writer);
         // Supply the active build metadata at the SchemeShard-to-DataShard boundary.
-        auto installBuild = Runtime.AddObserver<TEvDataShard::TEvProposeTransaction>([](auto& ev) {
+        auto installBuild = Runtime.AddObserver<TEvDataShard::TEvProposeTransaction>([&](auto& ev) {
             auto& record = ev->Get()->Record;
             if (record.GetTxKind() != NKikimrTxDataShard::TX_KIND_SCHEME) {
                 return;
@@ -58,6 +63,9 @@ public:
                 if (column.GetId() == ValueColumn) {
                     column.SetIsBuildInProgress(true);
                     column.SetBuildIndexId(BuildId);
+                    if (expression.GetStored()) {
+                        *column.MutableDefaultFromExpression() = expression;
+                    }
                 }
             }
             record.SetTxBody(tx.SerializeAsString());
@@ -342,6 +350,10 @@ public:
         return Shards.front();
     }
 
+    const TTableId& GetTableId() const {
+        return TableId;
+    }
+
     TRowVersion TakeSnapshot() {
         return CreateVolatileSnapshot(Server, {"/Root/Table"});
     }
@@ -456,6 +468,89 @@ private:
     ui64 ReadId = 0;
 };
 
+class TGeneratedColumnScanTest : public TFillIfUnsetTest {
+public:
+    static constexpr ui64 BuildId = 42;
+
+    TGeneratedColumnScanTest()
+        : TFillIfUnsetTest(TShardedTableOptions().Columns({
+            {"key", "Uint32", true, false},
+            {"value", "Uint32", false, false},
+            {"a", "Uint32", false, false},
+            {"b", "Uint32", false, false},
+        }), MakeExpression())
+    {
+        auto request = MakeWriteRequest(std::nullopt, TWrite::MODE_IMMEDIATE, TWrite::TOperation::OPERATION_UPSERT,
+            GetTableId(), std::vector<ui32>{1, 3, 4},
+            std::vector<TCell>{TCell::Make<ui32>(100), TCell::Make<ui32>(7), TCell::Make<ui32>(11)});
+        const auto writer = Runtime.AllocateEdgeActor();
+        Runtime.SendToPipe(GetShardId(), writer, request.release(), 0, GetPipeConfigWithRetries());
+        WaitForWriteCompleted(Runtime, writer);
+    }
+
+    THolder<TEvDataShard::TEvBuildIndexCreateRequest> MakeScan(ui64 round = 1,
+        const TVector<TString>& dependencies = {"key", "a"})
+    {
+        auto request = MakeHolder<TEvDataShard::TEvBuildIndexCreateRequest>();
+        auto& record = request->Record;
+        record.SetId(BuildId);
+        record.SetTabletId(GetShardId());
+        record.SetOwnerId(GetTableId().PathId.OwnerId);
+        record.SetPathId(GetTableId().PathId.LocalPathId);
+        record.SetDatabaseName("/Root");
+        record.SetTargetName("/Root/Table");
+        record.SetSeqNoGeneration(1);
+        record.SetSeqNoRound(round);
+        auto* settings = record.MutableColumnBuildSettings();
+        settings->SetBuildIndexId(BuildId);
+        auto* column = settings->add_column();
+        column->SetColumnId(2);
+        column->SetColumnName("value");
+        column->mutable_default_from_literal()->mutable_type()->set_type_id(Ydb::Type::UINT32);
+        *column->mutable_default_from_expression() = MakeExpression();
+        column->mutable_default_from_expression()->ClearDependencyColumnNames();
+
+        NMiniKQL::TScopedAlloc alloc(__LOCATION__);
+        NMiniKQL::TTypeEnvironment types(alloc);
+        NMiniKQL::TProgramBuilder builder(types, *Runtime.GetAppData().FunctionRegistry);
+        NMiniKQL::TStructTypeBuilder rowType(types);
+        for (const auto& name : dependencies) {
+            column->mutable_default_from_expression()->AddDependencyColumnNames(name);
+            rowType.Add(name, builder.NewOptionalType(builder.NewDataType(NUdf::EDataSlot::Uint32)));
+        }
+        const auto row = builder.Arg(rowType.Build());
+        column->SetGeneratedProgram(NGeneratedColumns::SerializeRowProgram(row,
+            builder.Sub(builder.Member(row, dependencies[0]), builder.Member(row, dependencies[1])), types));
+        return request;
+    }
+
+    NKikimrTxDataShard::TEvBuildIndexProgressResponse SendAndWait(THolder<TEvDataShard::TEvBuildIndexCreateRequest> request) {
+        const auto round = request->Record.GetSeqNoRound();
+        std::optional<NKikimrTxDataShard::TEvBuildIndexProgressResponse> response;
+        auto observe = Runtime.AddObserver<TEvDataShard::TEvBuildIndexProgressResponse>([&](const auto& event) {
+            const auto& record = event->Get()->Record;
+            if (record.GetId() == BuildId && record.GetRequestSeqNoRound() == round
+                && record.GetStatus() != NKikimrIndexBuilder::IN_PROGRESS)
+            {
+                response = record;
+            }
+        });
+        Runtime.SendToPipe(GetShardId(), Runtime.AllocateEdgeActor(), request.Release(), 0, GetPipeConfigWithRetries());
+        Runtime.WaitFor("generated scan response", [&] { return response.has_value(); }, TDuration::Seconds(10));
+        return *response;
+    }
+
+private:
+    static NKikimrSchemeOp::TDefaultExpressionColumnDescription MakeExpression() {
+        NKikimrSchemeOp::TDefaultExpressionColumnDescription expression;
+        expression.SetStored(true);
+        expression.SetExprText("key - a");
+        expression.AddDependencyColumnNames("key");
+        expression.AddDependencyColumnNames("a");
+        return expression;
+    }
+};
+
 void CheckFillWaitsForVolatileWrite(bool commit) {
     TFillIfUnsetTest test(2);
     test.InsertKeys({1, 2, 3});
@@ -505,6 +600,25 @@ void CheckFillWaitsForVolatileWrite(bool commit) {
 } // namespace
 
 Y_UNIT_TEST_SUITE(DataShardFillIfUnset) {
+    Y_UNIT_TEST_TWIN(GeneratedScanRejectsChangedDependencies, Reordered) {
+        TGeneratedColumnScanTest test;
+        ui32 uploads = 0;
+        auto observeUploads = test.Runtime.AddObserver<TUpload>([&](const auto& event) {
+            uploads += event->Get()->Record.HasFillIfUnset();
+        });
+        const auto response = test.SendAndWait(test.MakeScan(1,
+            Reordered ? TVector<TString>{"a", "key"} : TVector<TString>{"key", "b"}));
+        UNIT_ASSERT_VALUES_EQUAL_C(response.GetStatus(), NKikimrIndexBuilder::BAD_REQUEST, response.DebugString());
+        UNIT_ASSERT_STRING_CONTAINS(response.DebugString(), "dependencies");
+        UNIT_ASSERT_VALUES_EQUAL(uploads, 0u);
+        UNIT_ASSERT(!test.FirstShard().GetScanManager().Has(TGeneratedColumnScanTest::BuildId));
+
+        const auto correct = test.SendAndWait(test.MakeScan());
+        UNIT_ASSERT_VALUES_EQUAL_C(correct.GetStatus(), NKikimrIndexBuilder::DONE, correct.DebugString());
+        UNIT_ASSERT_VALUES_EQUAL(uploads, 1u);
+        test.ExpectRows({{100, 93}});
+    }
+
     Y_UNIT_TEST(FillsUnsetCellsOfExistingRows) {
         TFillIfUnsetTest test;
         test.UpsertRows({{1, 11}, {2, std::nullopt}});

@@ -1147,9 +1147,24 @@ void TDataShard::HandleSafe(TEvDataShard::TEvBuildIndexCreateRequest::TPtr& ev, 
             const ui32 columnId = columnSetting.GetColumnId();
             const auto* column = userTable.Columns.FindPtr(columnId);
             if (columns.GetBuildIndexId() != buildIndexId || !columnId || !column
-                || !column->MatchesActiveBuild(buildIndexId) || column->Name != columnSetting.GetColumnName())
+                || !column->MatchesActiveBuild(buildIndexId) || !column->IsStoredGenerated
+                || column->Name != columnSetting.GetColumnName())
             {
                 badRequest("Generated-column build is no longer active for this column");
+            } else {
+                NKikimrSchemeOp::TTableDescription schema;
+                userTable.GetSchema(schema);
+                const auto* description = FindIfPtr(schema.GetColumns(), [columnId](const auto& column) {
+                    return column.GetId() == columnId;
+                });
+                const auto& dependencies = columnSetting.default_from_expression().GetDependencyColumnNames();
+                if (!description || !description->HasDefaultFromExpression()
+                    || !std::equal(dependencies.begin(), dependencies.end(),
+                        description->GetDefaultFromExpression().GetDependencyColumnNames().begin(),
+                        description->GetDefaultFromExpression().GetDependencyColumnNames().end()))
+                {
+                    badRequest("Generated-column build dependencies do not match the table schema");
+                }
             }
         } else if (!request.HasSnapshotStep() || !request.HasSnapshotTxId()) {
             badRequest(TStringBuilder() << "Missing snapshot");

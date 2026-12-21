@@ -1026,6 +1026,6 @@ runs:
         if [ -n "${TMP_DIR:-}" ]; then
           rm -rf "$TMP_DIR"
         fi
-        # mktemp / graph_compare leftovers; does not match /tmp/systemd-private-*
+        # /tmp/tmp*: leftover mktemp files (s3cmd, cache password, telegram token)
         rm -rf /tmp/tmp*
         df -h / || true

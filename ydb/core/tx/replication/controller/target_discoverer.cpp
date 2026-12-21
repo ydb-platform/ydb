@@ -33,6 +33,126 @@
 
 namespace NKikimr::NReplication::NController {
 
+<<<<<<< HEAD
+=======
+TVector<TEvPrivate::TEvDiscoveryTargetsResult::TAddEntry> ExpandTableTargets(const TString& srcPath,
+    const TString& dstPath, const NYdb::NTable::TTableDescription& desc)
+{
+    TVector<TEvPrivate::TEvDiscoveryTargetsResult::TAddEntry> result;
+
+    const auto& target = result.emplace_back(TReplication::ETargetKind::Table,
+        std::make_shared<TTargetTable::TTableConfig>(srcPath, dstPath));
+    YDB_LOG_INFO("Add target",
+        {"srcPath", target.Config->GetSrcPath()},
+        {"dstPath", target.Config->GetDstPath()},
+        {"kind", target.Kind});
+
+    for (const auto& index : desc.GetIndexDescriptions()) {
+        const auto indexSrcPath = CanonizePath(ChildPath(SplitPath(srcPath),
+            TString{index.GetIndexName()}));
+        const auto indexDstPath = CanonizePath(ChildPath(SplitPath(dstPath),
+            TString{index.GetIndexName()}));
+
+        if (index.GetIndexType() != NYdb::NTable::EIndexType::GlobalAsync) {
+            // Async indexes are maintained by the destination's own change exchange.
+            // Other index types (fulltext, vector, json) are replicated as their impl
+            // tables: their names are defined by the index type and its keys.
+            const auto indexType = NTableIndex::TryConvertIndexType(index.GetIndexType(),
+                AppData()->FeatureFlags.GetEnableCompactFulltextIndex());
+            if (!indexType || !NTableIndex::HasReplicatedImplTables(*indexType)) {
+                YDB_LOG_DEBUG("Skip target for local index",
+                    {"path", indexSrcPath},
+                    {"type", index.GetIndexType()});
+                continue;
+            }
+
+            TVector<TString> indexColumns;
+            for (const auto& column : index.GetIndexColumns()) {
+                indexColumns.emplace_back(column.data(), column.size());
+            }
+
+            if (*indexType == NKikimrSchemeOp::EIndexTypeGlobal
+                || *indexType == NKikimrSchemeOp::EIndexTypeGlobalUnique)
+            {
+                // Secondary indexes use the legacy scheme: src is the index, dst is its impl table.
+                const auto& target = result.emplace_back(
+                    TReplication::ETargetKind::IndexTable,
+                    std::make_shared<TTargetIndexTable::TIndexTableConfig>(
+                        indexSrcPath,
+                        CanonizePath(TStringBuilder() << indexDstPath << '/' << NTableIndex::ImplTable),
+                        false));
+                YDB_LOG_INFO("Add target",
+                    {"srcPath", target.Config->GetSrcPath()},
+                    {"dstPath", target.Config->GetDstPath()},
+                    {"kind", target.Kind});
+                continue;
+            }
+
+            for (const auto implTable : NTableIndex::GetImplTables(*indexType, indexColumns)) {
+                const auto& target = result.emplace_back(
+                    TReplication::ETargetKind::IndexTable,
+                    std::make_shared<TTargetIndexTable::TIndexTableConfig>(
+                        CanonizePath(TStringBuilder() << indexSrcPath << '/' << implTable),
+                        CanonizePath(TStringBuilder() << indexDstPath << '/' << implTable),
+                        true));
+                YDB_LOG_INFO("Add target",
+                    {"srcPath", target.Config->GetSrcPath()},
+                    {"dstPath", target.Config->GetDstPath()},
+                    {"kind", target.Kind});
+            }
+        }
+    }
+
+    return result;
+}
+
+TString FindBuildingIndex(const NYdb::NTable::TTableDescription& desc) {
+    THashSet<TString> building;
+    for (const auto& index : NYdb::TProtoAccessor::GetProto(desc).indexes()) {
+        if (index.status() == Ydb::Table::TableIndexDescription::STATUS_BUILDING) {
+            building.insert(TString{index.name()});
+        }
+    }
+    for (const auto& index : desc.GetIndexDescriptions()) {
+        const TString name{index.GetIndexName()};
+        if (!building.contains(name) || index.GetIndexType() == NYdb::NTable::EIndexType::GlobalAsync) {
+            continue;
+        }
+        const auto indexType = NTableIndex::TryConvertIndexType(index.GetIndexType(),
+            AppData()->FeatureFlags.GetEnableCompactFulltextIndex());
+        if (indexType && NTableIndex::HasReplicatedImplTables(*indexType)) {
+            return name;
+        }
+    }
+    return {};
+}
+
+TString CheckTopic(bool rowConsistency, const NYdb::NTopic::TTopicDescription& description) {
+    if (!rowConsistency) {
+        return "Topic replication supports row consistency only";
+    }
+    if (description.GetPartitions().empty()) {
+        return "Source topic has no partitions";
+    }
+    return {};
+}
+
+TString CheckTopicConsumer(const NYdb::NTopic::TTopicDescription& description, const TString& consumerName) {
+    if (consumerName.empty()) {
+        return {};
+    }
+    // Use the same canonical name as when assigning the stream name.
+    const auto name = NPersQueue::ConvertNewConsumerName(consumerName);
+    for (const auto& consumer : description.GetConsumers()) {
+        if (NPersQueue::ConvertNewConsumerName(consumer.GetConsumerName()) == name) {
+            return TStringBuilder() << "CONSUMER '" << consumerName
+                << "' already exists in the source topic; replication must create its own consumer";
+        }
+    }
+    return {};
+}
+
+>>>>>>> d841671bf08 (fix existing consumer case)
 class TTargetDiscoverer: public TActorBootstrapped<TTargetDiscoverer> {
     void DescribePath(ui32 idx) {
         Y_ABORT_UNLESS(idx < Paths.size());
@@ -271,15 +391,8 @@ class TTargetDiscoverer: public TActorBootstrapped<TTargetDiscoverer> {
                 if (TopicMirrorError) {
                     return RejectTarget(ev->Cookie, TopicMirrorError);
                 }
-                if (Config.HasConsumerName()) {
-                    // Use the same canonical name as when assigning the stream name.
-                    const auto name = NPersQueue::ConvertNewConsumerName(Config.GetConsumerName());
-                    for (const auto& consumer : result.GetTopicDescription().GetConsumers()) {
-                        if (NPersQueue::ConvertNewConsumerName(consumer.GetConsumerName()) == name) {
-                            return RejectTarget(ev->Cookie, TStringBuilder() << "CONSUMER '" << Config.GetConsumerName()
-                                << "' already exists in the source topic; replication must create its own consumer");
-                        }
-                    }
+                if (auto error = CheckTopicConsumer(result.GetTopicDescription(), Config.GetConsumerName())) {
+                    return RejectTarget(ev->Cookie, error);
                 }
 
                 ToAdd.emplace_back(TReplication::ETargetKind::Topic,

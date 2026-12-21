@@ -10485,6 +10485,13 @@
             "uri": "https://{canondata_backend}/1597364/1b74bb05fc5b59f34584c9d093d475bc1362f956/resource.tar.gz#test_sql2yql.test_select_yql-from_values_limit_offset_/sql.yql"
         }
     ],
+    "test_sql2yql.test[select_yql-from_values_limit_skip_take]": [
+        {
+            "checksum": "96b02a70c229796e0268721c15b36b23",
+            "size": 1030,
+            "uri": "https://{canondata_backend}/1900335/dd94dab65dcf1f829d84b9eccd535b3cbc93bb39/resource.tar.gz#test_sql2yql.test_select_yql-from_values_limit_skip_take_/sql.yql"
+        }
+    ],
     "test_sql2yql.test[select_yql-from_values_order_by]": [
         {
             "checksum": "e9f0b1b26010080822ee308f198c873d",
@@ -20324,6 +20331,11 @@
     "test_sql_format.test[select_yql-from_values_limit_offset]": [
         {
             "uri": "file://test_sql_format.test_select_yql-from_values_limit_offset_/formatted.sql"
+        }
+    ],
+    "test_sql_format.test[select_yql-from_values_limit_skip_take]": [
+        {
+            "uri": "file://test_sql_format.test_select_yql-from_values_limit_skip_take_/formatted.sql"
         }
     ],
     "test_sql_format.test[select_yql-from_values_order_by]": [

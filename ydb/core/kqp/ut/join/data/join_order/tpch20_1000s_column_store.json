@@ -11,21 +11,15 @@
               "args":
                 [
                   {
+                    "op_name":"TableFullScan",
+                    "table":"partsupp"
+                  },
+                  {
                     "op_name":"HashShuffle",
                     "args":
                       [
                         {
-                          "op_name":"TableFullScan",
-                          "table":"partsupp"
-                        }
-                      ]
-                  },
-                  {
-                    "op_name":"InnerJoin (BlockHash)",
-                    "args":
-                      [
-                        {
-                          "op_name":"HashShuffle",
+                          "op_name":"InnerJoin (BlockHash)",
                           "args":
                             [
                               {
@@ -33,16 +27,22 @@
                                 "args":
                                   [
                                     {
-                                      "op_name":"TableFullScan",
-                                      "table":"lineitem"
+                                      "op_name":"HashShuffle",
+                                      "args":
+                                        [
+                                          {
+                                            "op_name":"TableFullScan",
+                                            "table":"lineitem"
+                                          }
+                                        ]
                                     }
                                   ]
+                              },
+                              {
+                                "op_name":"TableFullScan",
+                                "table":"part"
                               }
                             ]
-                        },
-                        {
-                          "op_name":"TableFullScan",
-                          "table":"part"
                         }
                       ]
                   }

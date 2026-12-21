@@ -1736,6 +1736,20 @@ namespace NKikimr::NKqp {
             UNIT_ASSERT_VALUES_EQUAL(env.Rows()[1][1], "2");
         }
 
+        Y_UNIT_TEST(InvalidScoreColumnSettingsRejected) {
+            for (bool covered : {false, true}) {
+                TSettingsBuilder builder;
+                builder.UnprefixedHnsw();
+                if (covered) {
+                    builder.Covered();
+                }
+                auto settings = builder.Build();
+                settings.SetScoreColumnIndex(covered ? settings.OutputColumnsSize() : 0);
+                UNIT_ASSERT_EXCEPTION_CONTAINS(TSearchEnv{settings}, yexception,
+                    "Vector score column requires a covered posting read and a valid output position");
+            }
+        }
+
         Y_UNIT_TEST(CosineScoresPreserveCanonicalRanking) {
             auto settings = TSettingsBuilder().UnprefixedHnsw().Covered().TopK(1).Build();
             settings.MutableOutputColumns()->RemoveLast();
@@ -1754,7 +1768,8 @@ namespace NKikimr::NKqp {
             UNIT_ASSERT(top.GetOmitVectorPayload());
             auto& posting = env.Read(EReadKind::Posting);
             // SQL can round distinct cosine similarities to the same float.
-            posting.Push({{ui64(7), NullCell, 1.0f, 1e-8}, {ui64(8), NullCell, 1.0f, 1e-9}}, true);
+            posting.Push({{ui64(7), NullCell, 1.0f, 1e-8}, {ui64(8), NullCell, 1.0f, 1e-9},
+                {ui64(9), NullCell, 1.0f, std::numeric_limits<double>::quiet_NaN()}}, true);
             env.Wake(posting);
             UNIT_ASSERT(env.Finished());
             UNIT_ASSERT_VALUES_EQUAL(env.Rows().size(), 1);

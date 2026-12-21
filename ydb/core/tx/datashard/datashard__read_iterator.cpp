@@ -126,7 +126,7 @@ struct TReadIteratorVectorTop {
             return;
         }
         const double distance = KMeans->CalcDistance(embedding, Target);
-        if (Rows.size() == Limit && !(distance < Rows.front().Distance)) {
+        if (std::isnan(distance) || (Rows.size() == Limit && !(distance < Rows.front().Distance))) {
             return;
         }
         const float cosineSimilarity = ReturnCosineSimilarity ? NKMeans::CalcCosineSimilarity(embedding, Target) : 0;

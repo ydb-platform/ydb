@@ -1387,10 +1387,10 @@ public:
         }
         const auto& top = Settings->GetVectorTopK();
         if (top.GetReturnScores() || top.GetReturnCosineSimilarity()) {
-            rowStats.AddStatistics({sizeof(float), sizeof(NUdf::TUnboxedValue)});
+            rowStats.AddStatistics({sizeof(NUdf::TUnboxedValue), sizeof(float)});
         }
         if (top.GetReturnCosineSimilarity()) {
-            rowStats.AddStatistics({sizeof(double), sizeof(NUdf::TUnboxedValue)});
+            rowStats.AddStatistics({sizeof(NUdf::TUnboxedValue), sizeof(double)});
         }
         return rowStats;
     }
@@ -1590,6 +1590,10 @@ public:
             packed = rowIndex + 1;
 
             if (freeSpace <= 0) {
+                if (packed < result->Get()->GetRowsCount()) {
+                    // The buffered rows need another poll even if the shard has finished.
+                    NotifyCA();
+                }
                 break;
             }
         }

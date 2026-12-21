@@ -43,6 +43,8 @@ public:
     NCommon::TConfSetting<bool, Static> _KqpAllowUnsafeCommit;
     NCommon::TConfSetting<ui32, Static> _KqpMaxComputeActors;
     NCommon::TConfSetting<bool, Static> _KqpEnableSpilling;
+    // Enable only after all KQP compute nodes support the HNSW score column layout.
+    NCommon::TConfSetting<bool, Static> _KqpEnableHnswScoreTransport;
     NCommon::TConfSetting<bool, Static> _KqpDisableLlvmForUdfStages;
     NCommon::TConfSetting<ui64, Static> _KqpYqlCombinerMemoryLimit;
     NCommon::TConfSetting<bool, Static> _KqpYqlConstraintsTransformerEnabled;

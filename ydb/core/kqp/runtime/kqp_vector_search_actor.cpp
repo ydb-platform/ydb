@@ -101,6 +101,9 @@ namespace NKikimr {
                 , InnerReadFactory(std::move(innerReadFactory))
                 , MySpan(TWilsonKqp::VectorResolveActor, NWilson::TTraceId(traceId), "VectorSearchActor")
             {
+                YQL_ENSURE(!Settings.HasScoreColumnIndex()
+                        || (PostingCovers && Settings.GetScoreColumnIndex() < Settings.OutputColumnsSize()),
+                    "Vector score column requires a covered posting read and a valid output position");
                 IngressStats.Level = statsLevel;
                 Snapshot = IKqpGateway::TKqpSnapshot(Settings.GetSnapshot().GetStep(), Settings.GetSnapshot().GetTxId());
 
@@ -443,6 +446,9 @@ namespace NKikimr {
                 const double distance = UsesSquaredCentroidDistance()
                     ? NKMeans::CalcSquaredEuclideanDistance(centroid, TargetVector)
                     : RankClusters->CalcDistance(centroid, TargetVector);
+                if (std::isnan(distance)) {
+                    return;
+                }
                 auto cmp = [](const auto& a, const auto& b) { return a.second < b.second; };
                 if (LevelCandidates.size() < LevelTop || distance < LevelCandidates.front().second) {
                     PushBoundedMaxHeap(LevelCandidates, LevelTop, std::make_pair(id, distance), cmp);
@@ -1268,6 +1274,9 @@ namespace NKikimr {
                     if (embedding.IsString() || embedding.IsEmbedded()) {
                         distance = RankClusters->CalcDistance(TargetVector, embedding.AsStringRef());
                     }
+                }
+                if (std::isnan(distance)) {
+                    return;
                 }
                 // Bounded max-heap of the TopK nearest (worst distance at the top). Once full,
                 // a row no nearer than the current worst is dropped before its output holder

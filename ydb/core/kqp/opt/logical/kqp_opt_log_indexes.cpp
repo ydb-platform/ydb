@@ -1180,7 +1180,8 @@ TMaybeNode<TExprBase> TryRewriteHnswTopSortWithScores(
     const TIndexDescription& index, const TKikimrTableMetadata* postingTable,
     const TKqpOptimizeContext& kqpCtx, TExprContext& ctx)
 {
-    if (index.Type != TIndexDescription::EType::GlobalSyncHnsw || !postingTable) {
+    if (!kqpCtx.Config->_KqpEnableHnswScoreTransport.Get().GetOrElse(false)
+            || index.Type != TIndexDescription::EType::GlobalSyncHnsw || !postingTable) {
         return {};
     }
     // The caller already matched the query's metric and ordering to the index.

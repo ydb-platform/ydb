@@ -27,11 +27,17 @@ TDataQueryResult ExecuteDataQuery(TSession& session, const TString& query) {
 } // namespace
 
 Y_UNIT_TEST_SUITE(KqpHnswIndexes) {
-    void CheckRankedScoreTransport(TStringBuf metricDDL, TStringBuf metricFunction, bool ascending) {
+    void CheckRankedScoreTransport(TStringBuf metricDDL, TStringBuf metricFunction, bool ascending, bool enableScoreTransport = true) {
         const bool innerProduct = metricFunction == "Knn::InnerProductSimilarity";
         const bool cosine = metricFunction == "Knn::CosineDistance" || metricFunction == "Knn::CosineSimilarity";
         auto settings = TKikimrSettings().SetEnableHnswIndex(true).SetNeedsStatsCollectors(true)
             .SetUseRealThreads(false);
+        if (enableScoreTransport) {
+            NKikimrKqp::TKqpSetting setting;
+            setting.SetName("_KqpEnableHnswScoreTransport");
+            setting.SetValue("true");
+            settings.SetKqpSettings({setting});
+        }
         TKikimrRunner kikimr(settings);
         auto* runtime = kikimr.GetTestServer().GetRuntime();
         auto db = kikimr.RunCall([&] { return kikimr.GetTableClient(); });
@@ -72,16 +78,27 @@ Y_UNIT_TEST_SUITE(KqpHnswIndexes) {
         scheme(TStringBuilder() << "ALTER TABLE `/Root/RankedVectors` ADD INDEX covered_idx GLOBAL USING hnsw ON (emb) COVER (payload) WITH ("
             << metricDDL << ",vector_type=\"float\",vector_dimension=2,levels=1,clusters=1,min_rows=1)");
         bool emulateLegacyShard = false;
+        bool sawVectorRead = false;
         ui64 scoredResults = 0;
         ui64 omittedVectors = 0;
         bool sawPositiveDistance = false;
         bool sawNegativeDistance = false;
         auto observer = runtime->SetObserverFunc([&](TAutoPtr<IEventHandle>& ev) {
-            if (emulateLegacyShard && ev->GetTypeRewrite() == TEvDataShard::TEvRead::EventType) {
+            if (ev->GetTypeRewrite() == TEvDataShard::TEvRead::EventType) {
                 auto* read = ev->Get<TEvDataShard::TEvRead>();
                 if (read->Record.HasVectorTopK()) {
-                    read->Record.MutableVectorTopK()->ClearReturnScores();
-                    read->Record.MutableVectorTopK()->ClearReturnCosineSimilarity();
+                    sawVectorRead = true;
+                    auto& top = *read->Record.MutableVectorTopK();
+                    if (!enableScoreTransport) {
+                        UNIT_ASSERT(!top.GetReturnScores());
+                        UNIT_ASSERT(!top.GetReturnCosineSimilarity());
+                        UNIT_ASSERT(!top.GetOmitVectorPayload());
+                        UNIT_ASSERT_UNEQUAL(read->Record.GetColumns(top.GetColumn()), 0);
+                    }
+                    if (emulateLegacyShard) {
+                        top.ClearReturnScores();
+                        top.ClearReturnCosineSimilarity();
+                    }
                 }
             }
             if (ev->GetTypeRewrite() == TEvDataShard::TEvReadResult::EventType) {
@@ -126,7 +143,7 @@ Y_UNIT_TEST_SUITE(KqpHnswIndexes) {
                         const auto omittedBeforeQuery = omittedVectors;
                         const auto actual = execute(select + " VIEW " + indexName + orderBy, snapshot);
                         UNIT_ASSERT_VALUES_EQUAL(actual, expected);
-                        if (!emulateLegacyShard && projection == "UNWRAP(CAST(pk AS String)) AS id") {
+                        if (enableScoreTransport && !emulateLegacyShard && projection == "UNWRAP(CAST(pk AS String)) AS id") {
                             UNIT_ASSERT_C(scoredResults > scoredBeforeQuery, "ID conversion did not use score transport");
                             UNIT_ASSERT_C(omittedVectors > omittedBeforeQuery, "ID conversion retained the unprojected vector");
                         }
@@ -135,6 +152,11 @@ Y_UNIT_TEST_SUITE(KqpHnswIndexes) {
             }
         };
         compare();
+        if (!enableScoreTransport) {
+            UNIT_ASSERT(sawVectorRead);
+            UNIT_ASSERT_VALUES_EQUAL(scoredResults, 0);
+            return;
+        }
         const auto scoredBeforeLegacy = scoredResults;
         emulateLegacyShard = true;
         compare();
@@ -177,6 +199,68 @@ Y_UNIT_TEST_SUITE(KqpHnswIndexes) {
 
     Y_UNIT_TEST(HnswRankedScoreTransportMatchesGenericReads) {
         CheckRankedScoreTransport("distance=euclidean", "Knn::EuclideanDistance", true);
+    }
+
+    Y_UNIT_TEST(HnswScoreTransportIsDisabledByDefault) {
+        CheckRankedScoreTransport("distance=euclidean", "Knn::EuclideanDistance", true, false);
+    }
+
+    Y_UNIT_TEST(HnswDrainsFinalPostingBatchPastReadBudget) {
+        TKikimrRunner kikimr(TKikimrSettings().SetEnableHnswIndex(true).SetUseRealThreads(false));
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        auto db = kikimr.RunCall([&] { return kikimr.GetTableClient(); });
+        auto session = kikimr.RunCall([&] { return db.CreateSession().GetValueSync().GetSession(); });
+        auto scheme = [&](const TString& query) {
+            const auto result = kikimr.RunCall([&] { return session.ExecuteSchemeQuery(query).ExtractValueSync(); });
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        };
+        scheme("CREATE TABLE `/Root/WideVectors` (pk Uint64 NOT NULL, emb String, payload String, PRIMARY KEY (pk));");
+        for (ui64 offset = 0; offset < 66; offset += 22) {
+            const auto result = kikimr.RunCall([&] { return ExecuteDataQuery(session,
+                TStringBuilder() << "$offset = " << offset << "ul;" << R"(
+                    $payload = String::LeftPad("", 524288ul, "x");
+                    $rows = ListMap(ListFromRange($offset, $offset + 22ul), ($key) -> {
+                        RETURN AsStruct($key AS pk, $payload AS payload,
+                            Untag(Knn::ToBinaryStringFloat([CAST($key AS Float), 1.0f]), "FloatVector") AS emb);
+                    });
+                    UPSERT INTO `/Root/WideVectors` SELECT * FROM AS_TABLE($rows);
+                )"); });
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        }
+        scheme(R"(
+            ALTER TABLE `/Root/WideVectors` ADD INDEX idx GLOBAL USING hnsw ON (emb) COVER (payload)
+            WITH (distance=euclidean, vector_type=float, vector_dimension=2, levels=1, clusters=1, min_rows=1);
+        )");
+
+        bool sawOversizedFinalBatch = false;
+        auto observer = runtime.AddObserver<TEvDataShard::TEvReadResult>([&](auto& ev) {
+            const auto& result = *ev->Get();
+            if (result.Record.GetFinished() && result.Record.GetResultFormat() == NKikimrDataEvents::FORMAT_CELLVEC
+                    && result.GetRowsCount() == 66 && result.Record.HasStats()) {
+                ui64 payloadBytes = 0;
+                for (ui32 i = 0; i < result.GetRowsCount(); ++i) {
+                    for (const auto& cell : result.GetCells(i)) {
+                        payloadBytes += cell.Size();
+                    }
+                }
+                sawOversizedFinalBatch |= payloadBytes > 32_MB;
+            }
+        });
+        const auto result = kikimr.RunCall([&] { return session.ExecuteDataQuery(R"(
+            $q = Knn::ToBinaryStringFloat([0.0f, 1.0f]);
+            SELECT COUNT(*) AS count, SUM(LENGTH(payload)) AS bytes FROM (
+                SELECT payload FROM `/Root/WideVectors` VIEW idx
+                ORDER BY Knn::EuclideanDistance(emb, $q) LIMIT 66
+            );
+        )", TTxControl::BeginTx(TTxSettings::SnapshotRO()).CommitTx(),
+            TExecDataQuerySettings().OperationTimeout(TDuration::Seconds(10)).ClientTimeout(TDuration::Seconds(15)))
+                .ExtractValueSync(); });
+        UNIT_ASSERT_C(sawOversizedFinalBatch, "The posting shard did not finish with a batch over the read budget");
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        TResultSetParser parser(result.GetResultSet(0));
+        UNIT_ASSERT(parser.TryNextRow());
+        UNIT_ASSERT_VALUES_EQUAL(parser.ColumnParser("count").GetUint64(), 66u);
+        UNIT_ASSERT_VALUES_EQUAL(parser.ColumnParser("bytes").GetOptionalUint64(), 66 * 512_KB);
     }
 
     Y_UNIT_TEST(HnswRankedInnerProductScoreTransportMatchesGenericReads) {

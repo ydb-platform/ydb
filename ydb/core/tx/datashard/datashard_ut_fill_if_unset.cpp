@@ -733,6 +733,61 @@ Y_UNIT_TEST_SUITE(DataShardFillIfUnset) {
         CheckDeferredOrdinaryRound(true, AcceptNewerRound);
     }
 
+    Y_UNIT_TEST_TWIN(GeneratedScanRejectsWrongOwner, Completed) {
+        constexpr ui64 buildId = TGeneratedColumnScanTest::BuildId;
+        TGeneratedColumnScanTest test;
+        auto& runtime = test.Runtime;
+        const auto client = runtime.AllocateEdgeActor();
+        ui32 uploadCount = 0;
+        auto observeUploads = runtime.AddObserver<TUpload>([&](const auto&) { ++uploadCount; });
+        auto rejectWrongOwner = [&](ui64 round) {
+            auto request = test.MakeScan(round);
+            request->Record.SetOwnerId(test.GetTableId().PathId.OwnerId + 1);
+            const auto response = test.SendAndWait(std::move(request));
+            UNIT_ASSERT_VALUES_EQUAL_C(response.GetStatus(), NKikimrIndexBuilder::BAD_REQUEST, response.DebugString());
+            UNIT_ASSERT_VALUES_EQUAL(response.IssuesSize(), 1);
+            UNIT_ASSERT_STRING_CONTAINS(response.GetIssues(0).message(), "owner");
+        };
+
+        rejectWrongOwner(1);
+        UNIT_ASSERT_VALUES_EQUAL(uploadCount, 0u);
+        UNIT_ASSERT(!test.FirstShard().GetScanManager().Has(buildId));
+        UNIT_ASSERT(!test.FirstShard().GetBuildIndexScanManager().GetScans().contains(buildId));
+        test.ExpectRows({{100, std::nullopt}});
+
+        TBlockEvents<TUpload> uploads(runtime);
+        runtime.SendToPipe(test.GetShardId(), client, test.MakeScan().Release(), 0, GetPipeConfigWithRetries());
+        runtime.WaitFor("correct-owner scan upload", [&] { return uploads.size() == 1; }, TDuration::Seconds(10));
+        TString terminal;
+        if (Completed) {
+            uploads.Unblock();
+            runtime.WaitFor("correct-owner terminal response persisted", [&] {
+                return test.FirstShard().GetBuildIndexScanManager().GetScans().at(buildId).ResponseType
+                    == static_cast<ui32>(NDataShard::EBuildIndexEventType::SecondaryIndexResponseFinal);
+            }, TDuration::Seconds(10));
+            terminal = test.SendAndWait(test.MakeScan()).SerializeAsString();
+        }
+
+        const auto before = uploadCount;
+        for (ui64 round : {0, 1, 2}) {
+            rejectWrongOwner(round);
+            UNIT_ASSERT_VALUES_EQUAL(uploadCount, before);
+            UNIT_ASSERT_VALUES_EQUAL(test.FirstShard().GetScanManager().Get(buildId)->SeqNo.Round, 1u);
+            const auto& durable = test.FirstShard().GetBuildIndexScanManager().GetScans().at(buildId);
+            UNIT_ASSERT_VALUES_EQUAL(durable.SeqNoRound, 1u);
+            if (Completed) {
+                UNIT_ASSERT_VALUES_EQUAL(durable.FinalProgressRecordSerialized, terminal);
+            }
+        }
+
+        uploads.Stop().Unblock();
+        const auto response = test.SendAndWait(test.MakeScan());
+        UNIT_ASSERT_VALUES_EQUAL_C(response.GetStatus(), NKikimrIndexBuilder::DONE, response.DebugString());
+        test.ExpectRows({{100, 93}});
+        test.RestartShard();
+        UNIT_ASSERT_VALUES_EQUAL(test.SendAndWait(test.MakeScan()).SerializeAsString(), response.SerializeAsString());
+    }
+
     Y_UNIT_TEST_TWIN(GeneratedScanRejectsMixedColumnBuilds, ExpressionFirst) {
         TGeneratedColumnScanTest test;
         auto request = test.MakeScan();

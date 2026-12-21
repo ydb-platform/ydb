@@ -986,6 +986,12 @@ TAutoPtr<NTable::IScan> CreateBuildIndexScan(
         targetIndexColumns, targetDataColumns, tableInfo, scanSettings);
 }
 
+static bool IsGeneratedColumnBuild(const NKikimrIndexBuilder::TColumnBuildSettings& settings) {
+    return AnyOf(settings.column(), [](const auto& column) {
+        return column.has_default_from_expression();
+    });
+}
+
 class TDataShard::TTxHandleSafeBuildIndexScan: public NTabletFlatExecutor::TTransactionBase<TDataShard> {
 public:
     TTxHandleSafeBuildIndexScan(TDataShard* self, TEvDataShard::TEvBuildIndexCreateRequest::TPtr&& ev)
@@ -1001,6 +1007,12 @@ public:
         const ui64 seqNoGeneration = request.GetSeqNoGeneration();
         const ui64 seqNoRound = request.GetSeqNoRound();
         const TScanRecord::TSeqNo requested = {seqNoGeneration, seqNoRound};
+
+        // Validate ownership before stale-round filtering and terminal replay.
+        if (IsGeneratedColumnBuild(request.GetColumnBuildSettings()) && request.GetOwnerId() != Self->GetPathOwnerId()) {
+            Self->HandleSafe(Ev, ctx);
+            return true;
+        }
 
         const auto& scans = Self->BuildIndexScanManager.GetScans();
         if (const auto* old = scans.FindPtr(buildId)) {
@@ -1150,9 +1162,7 @@ TDataShard::EBuildIndexScanStartResult TDataShard::HandleSafe(
     auto& request = ev->Get()->Record;
     const ui64 buildIndexId = request.GetId();
     const auto& columns = request.GetColumnBuildSettings();
-    const bool generated = AnyOf(columns.column(), [](const auto& column) {
-        return column.has_default_from_expression();
-    });
+    const bool generated = IsGeneratedColumnBuild(columns);
 
     // Use the local current view: generated backfill has no durable scheme snapshot.
     // Concurrent writers maintain STORED values during the build; FillIfUnset only
@@ -1202,6 +1212,9 @@ TDataShard::EBuildIndexScanStartResult TDataShard::HandleSafe(
         const auto tableId = TTableId(request.GetOwnerId(), request.GetPathId());
         if (request.GetTabletId() != TabletID()) {
             badRequest(TStringBuilder() << "Wrong shard " << request.GetTabletId() << " this is " << TabletID());
+        }
+        if (generated && request.GetOwnerId() != GetPathOwnerId()) {
+            badRequest(TStringBuilder() << "Wrong table owner " << request.GetOwnerId() << ", expected " << GetPathOwnerId());
         }
         if (!IsStateActive() || IsUserTableWriteBlocked()) {
             badRequest(TStringBuilder() << "Shard " << TabletID() << " is " << State << " and not ready for requests");

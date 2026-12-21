@@ -1,4 +1,6 @@
+#include <util/generic/algorithm.h>
 #include <util/system/env.h>
+#include <util/random/random.h>
 #include <util/string/printf.h>
 #include <util/stream/file.h>
 
@@ -38,7 +40,7 @@ static TString GetWorkLoadList() {
         if (--i)
             res += " ";
     }
-    return res;
+    return res + " | stress";
 }
 
 static ui32 ParseCmd(int argc, char** argv) {
@@ -116,10 +118,7 @@ static void UploadData(TDriver driver, const TString& tablePath, ui32 rows) {
     uploader->Run(CreateDataProvider(rows, 1, desc.GetRef()));
 }
 */
-static void RunOperations(TDriver driver, const TString& tablePath, ui32 op, const IWorkLoader::TRunSettings& settings, const TString& json) {
-    auto tracker = CreateStderrProgressTracker(500, "OPERATIONS LOADER");
-    auto workLoader = CreateWorkLoader(driver, std::move(tracker));
-    auto report = workLoader->Run(tablePath, op, settings);
+static void SaveReport(const NJson::TJsonValue& report, const TString& json) {
     if (json) {
         TOFStream jStream{json};
         NJson::WriteJson(&jStream, &report, /*formatOutput*/ true);
@@ -140,6 +139,8 @@ int main(int argc, char** argv) {
     ui32 createUniformTable = 0;
     ui32 infly = 100;
     bool skipCheck = false;
+    TStressSettings stress;
+    stress.Seed = RandomNumber<ui64>();
 
     TOpts opts = TOpts::Default();
 
@@ -149,7 +150,7 @@ int main(int argc, char** argv) {
         .StoreResult(&database);
     opts.AddLongOption('p', "prefix", "Base prefix for tables").Optional().RequiredArgument("PATH")
         .StoreResult(&prefix);
-    opts.AddLongOption('t', "table", "Table name to use").Optional().RequiredArgument("NAME")
+    opts.AddLongOption('t', "table", "Table name (required for stress)").Optional().RequiredArgument("NAME")
         .StoreResult(&table);
     opts.AddLongOption('i', "infly", "Number of requests infly").Optional().RequiredArgument("NUM")
         .StoreResult(&infly);
@@ -162,10 +163,37 @@ int main(int argc, char** argv) {
         .StoreTrue(&skipCheck);
     opts.AddLongOption("create_uniform", "Create table with uniform partitioning using given number of shards")
         .Optional().RequiredArgument("SHARD_COUNT").StoreResult(&createUniformTable);
-    opts.AddLongOption("rows", "Number of string to touch").Optional()
+    opts.AddLongOption("rows", "Number of requests, or transactions in stress mode").Optional()
         .StoreResult(&rows);
-    opts.AddLongOption("ops", "Number of operations per transaction").Optional()
+    opts.AddLongOption("ops", "Operations per transaction (maximum in stress mode, default 4)").Optional()
         .StoreResult(&opsPerTx);
+    opts.AddLongOption("seed", "Stress generator seed").RequiredArgument("N").StoreResult(&stress.Seed);
+    opts.AddLongOption("max-rows", "Maximum rows per batch").RequiredArgument("N").StoreResult(&stress.MaxRows);
+    opts.AddLongOption("key-pool", "Number of generated keys before adding split points").RequiredArgument("N").StoreResult(&stress.KeyPoolSize);
+    opts.AddLongOption("online-indexes", "Number of online sync index builds").RequiredArgument("N").StoreResult(&stress.OnlineIndexes);
+    opts.AddLongOption("online-unique-indexes", "Number of online unique index build attempts").RequiredArgument("N").StoreResult(&stress.OnlineUniqueIndexes);
+    opts.AddLongOption("max-table-key-columns", "Database key column limit for online index builds (default 30)")
+        .RequiredArgument("N").StoreResult(&stress.MaxTableKeyColumns);
+    opts.AddLongOption("query-log", "Log stress transactions with parameters").RequiredArgument("PATH").StoreResult(&stress.LogPath);
+    auto percentage = [&](const char* name, const char* help, ui32& value) {
+        opts.AddLongOption(name, help).RequiredArgument("PERCENT").StoreResult(&value);
+    };
+    percentage("unique-reuse", "Transactions releasing and reusing UNIQUE keys (default 4%)", stress.UniqueReuse);
+    percentage("serial-duplicates", "Transactions with duplicate PKs and omitted indexed Serial (default 4%)", stress.SerialDuplicates);
+    percentage("previous", "Reuse the previous DML", stress.PreviousOperation);
+    percentage("history", "Reuse any earlier DML", stress.AnyOperation);
+    percentage("duplicate-pk", "Force duplicate primary keys", stress.DuplicatePk);
+    percentage("duplicate-index", "Force duplicate secondary keys", stress.DuplicateIndex);
+    percentage("duplicate-row", "Force identical rows", stress.DuplicateRow);
+    percentage("null-pk", "Generate NULL in nullable primary keys", stress.NullPk);
+    percentage("null-value", "Generate NULL in other nullable columns", stress.NullValue);
+    percentage("returning", "Add RETURNING *", stress.Returning);
+    percentage("all-columns", "Write all columns", stress.AllColumns);
+    percentage("omit-all-defaults", "Omit non-key defaults and sequences", stress.OmitAllDefaults);
+    percentage("omit-default", "Omit a default column in partial writes", stress.OmitDefault);
+    percentage("omit-serial", "Omit a non-key Serial in partial writes", stress.OmitSerial);
+    percentage("omit-serial-pk", "Omit a Serial PK in eligible partial writes", stress.OmitSerialPk);
+    percentage("omit-column", "Omit a regular column in partial writes", stress.OmitColumn);
 
     opts.SetFreeArgsMin(0);
     opts.SetFreeArgTitle(0, "<WORKLOAD>", GetWorkLoadList());
@@ -176,6 +204,11 @@ int main(int argc, char** argv) {
     argv += freeArgsPos;
 
     ui32 op = ParseCmd(argc - freeArgsPos, argv);
+    const bool runStress = IsIn(res.GetFreeArgs(), TString("stress"));
+    if (runStress && (!res.Has("table") || table.empty())) {
+        Cerr << "Stress requires an explicit non-empty table name (-t, --table)" << Endl;
+        return 1;
+    }
 
     auto driver = TDriver(
         TDriverConfig()
@@ -194,6 +227,9 @@ int main(int argc, char** argv) {
     const auto tablePath = database + "/" + prefix + table;
 
     try {
+        if (runStress && (res.GetFreeArgCount() != 1 || createTable || createUniformTable)) {
+            ythrow yexception() << "Use stress alone with an existing table";
+        }
         if (createTable && createUniformTable) {
             Cerr << "Only one option create or create_uniform allowed" << Endl;
             return 1;
@@ -209,14 +245,36 @@ int main(int argc, char** argv) {
             Cerr << "Table created" << Endl;
         }
 
-        if (op) {
-            RunOperations(driver, tablePath, op, IWorkLoader::TRunSettings{rows, infly, opsPerTx}, json);
+        auto scope = IChecker::EIndexScope::All;
+        if (runStress) {
+            stress.Transactions = rows;
+            stress.RequireIndex = !skipCheck;
+            if (res.Has("infly")) {
+                stress.Workers = infly;
+            }
+            if (res.Has("ops")) {
+                stress.MaxOperations = opsPerTx;
+            }
+            const auto report = RunStress(driver, tablePath, stress);
+            Cerr << NJson::WriteJson(report) << Endl;
+            SaveReport(report, json);
+            scope = IChecker::EIndexScope::Synchronous;
+            if (!report["initial_sync_indexes"].GetUInteger()
+                    && !report["built_indexes"].GetUInteger() && report["rejected_unique_builds"].GetUInteger()) {
+                // Another client may have added an index during the workload.
+                // Only the checker's final DescribeTable can establish that none exist.
+                scope = IChecker::EIndexScope::SynchronousAllowEmpty;
+            }
+        } else if (op) {
+            auto tracker = CreateStderrProgressTracker(500, "OPERATIONS LOADER");
+            auto workLoader = CreateWorkLoader(driver, std::move(tracker));
+            SaveReport(workLoader->Run(tablePath, op, IWorkLoader::TRunSettings{rows, infly, opsPerTx}), json);
         }
 
         if (!skipCheck) {
             auto tracker = CreateStderrProgressTracker(500, "CHECKER");
             auto checker = CreateChecker(driver, std::move(tracker));
-            checker->Run(tablePath);
+            checker->Run(tablePath, scope);
         }
     } catch (const std::exception& ex) {
         driver.Stop(true);

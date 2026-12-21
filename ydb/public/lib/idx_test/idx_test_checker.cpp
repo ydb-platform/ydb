@@ -1,223 +1,179 @@
-#include "idx_test.h"
+#include "idx_test_checker.h"
 #include "idx_test_common.h"
 
+#include <ydb/public/api/protos/ydb_value.pb.h>
 #include <ydb/public/lib/yson_value/ydb_yson_value.h>
 
+#include <util/generic/algorithm.h>
 #include <util/generic/hash.h>
+#include <util/generic/hash_set.h>
+#include <util/generic/yexception.h>
+#include <util/stream/output.h>
+#include <util/string/builder.h>
 
 using namespace NYdb;
 using namespace NYdb::NTable;
 
 namespace NIdxTest {
+namespace NDetail {
+
+static TString FormatCell(const TValue& value) {
+    // The implementation table may wrap a NOT NULL base column in Optional.
+    const auto& type = value.GetType().GetProto();
+    if (type.has_optional_type() && !value.GetProto().has_null_flag_value()) {
+        return FormatValueYson(TValue(TType(type.optional_type().item()), value.GetProto()));
+    }
+    return FormatValueYson(value);
+}
+
+struct TProjection {
+    TColumns Names;
+    THashMap<std::string, size_t> Positions;
+
+    void Add(const TColumns& columns) {
+        for (const auto& name : columns) {
+            if (Positions.emplace(name, Names.size()).second) {
+                Names.push_back(name);
+            }
+        }
+    }
+
+    TString Key(const TRow& row, const TColumns& columns) const {
+        TStringBuilder key;
+        for (const auto& column : columns) {
+            key << FormatCell(row[Positions.at(column)]) << ";";
+        }
+        return key;
+    }
+};
+
+void CheckIndexes(const TString& tableName, const TTableDescription& description,
+                  IChecker::EIndexScope scope, const TReadRows& read) {
+    auto indexes = description.GetIndexDescriptions();
+    if (scope != IChecker::EIndexScope::All) {
+        EnsureSynchronousIndexesReady(tableName, description);
+        // Stress checks immediately after writes, before asynchronous indexes can catch up.
+        EraseIf(indexes, [](const auto& index) {
+            return index.GetIndexType() != EIndexType::GlobalSync && index.GetIndexType() != EIndexType::GlobalUnique;
+        });
+        if (indexes.empty() && scope == IChecker::EIndexScope::SynchronousAllowEmpty) {
+            Cerr << "No synchronous indexes to check on " << tableName << " after rejected UNIQUE builds" << Endl;
+            return;
+        }
+    }
+    Y_ENSURE(!indexes.empty(), "No matching secondary indexes found on " << tableName);
+
+    const auto& pk = description.GetPrimaryKeyColumns();
+    TProjection base;
+    for (const auto& index : indexes) {
+        base.Add(index.GetIndexColumns());
+        base.Add(index.GetDataColumns());
+    }
+    const auto dataColumns = base.Names.size();
+    base.Add(pk);
+
+    THashMap<TString, TVector<TString>> mainTable;
+    read(tableName, base.Names, [&](const TRow& row) {
+        TVector<TString> values;
+        values.reserve(dataColumns);
+        for (size_t i = 0; i < dataColumns; ++i) {
+            values.push_back(FormatCell(row[i]));
+        }
+        Y_ENSURE(mainTable.emplace(base.Key(row, pk), std::move(values)).second, "Duplicate PK in " << tableName);
+    });
+
+    for (const auto& index : indexes) {
+        const TString path = tableName + "/" + index.GetIndexName() + "/indexImplTable";
+        TProjection projection;
+        projection.Add(index.GetIndexColumns());
+        projection.Add(index.GetDataColumns());
+        const auto compared = projection.Names.size();
+        // An index can already contain part of the PK, in a different order.
+        projection.Add(pk);
+
+        THashSet<TString> primaryKeys;
+        THashSet<TString> uniqueKeys;
+        read(path, projection.Names, [&](const TRow& row) {
+            const auto key = projection.Key(row, pk);
+            Y_ENSURE(primaryKeys.insert(key).second, path << " has duplicate primary key: " << key);
+            const auto it = mainTable.find(key);
+            Y_ENSURE(it != mainTable.end(), path << " has unknown key: " << key);
+
+            if (index.GetIndexType() == EIndexType::GlobalUnique) {
+                // Appended PK and COVER do not participate. Any NULL exempts the tuple.
+                const auto& columns = index.GetIndexColumns();
+                if (!AnyOf(columns, [&](const auto& name) {
+                    return row[projection.Positions.at(name)].GetProto().has_null_flag_value();
+                })) {
+                    const auto uniqueKey = projection.Key(row, columns);
+                    Y_ENSURE(uniqueKeys.insert(uniqueKey).second, path << " has duplicate unique key: " << uniqueKey);
+                }
+            }
+            for (size_t i = 0; i < compared; ++i) {
+                const auto& column = projection.Names[i];
+                const auto& expected = it->second[base.Positions.at(column)];
+                const auto actual = FormatCell(row[i]);
+                Y_ENSURE(actual == expected, path << " mismatch for PK " << key << " column " << column
+                    << ", expected " << expected << ", got " << actual);
+            }
+        });
+        Y_ENSURE(primaryKeys.size() == mainTable.size(), path << " has " << primaryKeys.size()
+            << " rows, but main table has " << mainTable.size() << " rows");
+    }
+}
+
+} // namespace NDetail
 
 class TChecker : public IChecker {
 public:
-    TChecker(NYdb::NTable::TTableClient&& client, IProgressTracker::TPtr&& progressTracker)
+    TChecker(TTableClient&& client, IProgressTracker::TPtr&& progressTracker)
         : Client_(std::move(client))
         , ProgressTracker_(std::move(progressTracker))
     {}
 
-    void Run(const TString& tableName) {
-        DescribeTable(tableName);
-
-        if (!TableDescription_) {
-            throw yexception() << "Unable to load table description";
-        }
-        if (TableDescription_.GetRef().GetIndexDescriptions().empty()) {
-            throw yexception() << "Index metadata was not found";
-        }
-        CheckIndexes(tableName);
+    void Run(const TString& tableName, EIndexScope scope) override {
+        const auto description = DescribeTable(tableName, Client_);
+        Y_ENSURE(description, "Unable to load table description for " << tableName);
+        NDetail::CheckIndexes(tableName, *description, scope, [this](const auto& path, const auto& columns, const auto& consume) {
+            ReadTable(path, columns, consume);
+        });
     }
 
 private:
-    void CheckIndexData(const TString& tableName,
-                        const TIndexDescription& indexDesc,
-                        const THashMap<std::string, size_t>& indexedColumnsMap,
-                        const THashMap<std::string, std::vector<TValue>>& mainTable) {
-        TMaybe<TTablePartIterator> tableIterator;
-
-        auto settings = TReadTableSettings();
-
-        // map indexTableColumn id -> dataTableColumnId
-        TVector<size_t> checkColumnsMap;
-        checkColumnsMap.resize(indexDesc.GetIndexColumns().size() + indexDesc.GetDataColumns().size());
-
-        THashMap<TString, size_t> indexColumns;
-
-        {
-            size_t j = 0;
-            for (size_t i = 0; i < indexDesc.GetIndexColumns().size(); i++, j++) {
-                const auto& col = indexDesc.GetIndexColumns()[i];
-                auto it = indexedColumnsMap.find(col);
-                Y_ABORT_UNLESS(it != indexedColumnsMap.end());
-                settings.AppendColumns(col);
-                checkColumnsMap[j] = it->second;
-                indexColumns[col] = i;
-            }
-
-            for (size_t i = 0; i < indexDesc.GetDataColumns().size(); i++, j++) {
-                const auto& col = indexDesc.GetDataColumns()[i];
-                auto it = indexedColumnsMap.find(col);
-                Y_ABORT_UNLESS(it != indexedColumnsMap.end());
-                settings.AppendColumns(col);
-                checkColumnsMap[j] = it->second;
-            }
+    void ReadTable(const TString& path, const NDetail::TColumns& columns, const NDetail::TConsumeRow& consume) {
+        TMaybe<TTablePartIterator> iterator;
+        TReadTableSettings settings;
+        for (const auto& column : columns) {
+            settings.AppendColumns(column);
         }
-
-
-        TVector<size_t> pkColumnIdx;
-        size_t includedColumns = 0; // count of PK columns included in the index (before i-th PK column)
-        for (size_t i = 0; i < TableDescription_.GetRef().GetPrimaryKeyColumns().size(); i++) {
-            const auto& col = TableDescription_.GetRef().GetPrimaryKeyColumns()[i];
-            auto it = indexColumns.find(col);
-            if (it != indexColumns.end()) {
-                // PK column is included in the secondary index
-                pkColumnIdx.push_back(it->second);
-                ++includedColumns;
-            } else {
-                settings.AppendColumns(col);
-                pkColumnIdx.push_back(checkColumnsMap.size() + i - includedColumns);
-            }
-        }
-
-
-        const TString indexTableName = tableName + "/" + indexDesc.GetIndexName() + "/indexImplTable";
-
         if (ProgressTracker_) {
-            ProgressTracker_->Start("rows read", "Reading indexTable table " + indexTableName + "...");
+            ProgressTracker_->Start("rows read", "Reading " + path + "...");
         }
-        NStatusHelpers::ThrowOnError(Client_.RetryOperationSync([indexTableName, settings, &tableIterator](TSession session) {
-            auto result = session.ReadTable(indexTableName, settings).GetValueSync();
-
+        NStatusHelpers::ThrowOnError(Client_.RetryOperationSync([&](TSession session) {
+            auto result = session.ReadTable(path, settings).GetValueSync();
             if (result.IsSuccess()) {
-                tableIterator = result;
+                iterator = result;
             }
-
-            return result;
-        }));
-
-        size_t totalRows = 0;
-        for (;;) {
-            auto tablePart = tableIterator->ReadNext().GetValueSync();
-            if (!tablePart.IsSuccess()) {
-                if (tablePart.EOS()) {
-                    break;
-                }
-
-                NStatusHelpers::ThrowOnError(tablePart);
-            }
-
-            auto rsParser = TResultSetParser(tablePart.ExtractPart());
-            while (rsParser.TryNextRow()) {
-                if (ProgressTracker_) {
-                    ProgressTracker_->Update(totalRows);
-                }
-                totalRows++;
-                TString key;
-
-                for (const auto& id : pkColumnIdx) {
-                    auto value = rsParser.GetValue(id);
-                    key += NYdb::FormatValueYson(value);
-                }
-
-                auto mainTableRow = mainTable.find(key);
-                if (mainTableRow == mainTable.end()) {
-                    throw yexception() << "index table has unknown key: " << key;
-                }
-
-                for (size_t id = 0; id < checkColumnsMap.size(); id++) {
-                    auto value = rsParser.GetValue(id);
-                    const auto mainTableColumnId = checkColumnsMap[id];
-
-                    const auto& valueFromMain = mainTableRow->second[mainTableColumnId];
-
-                    if (NYdb::FormatValueYson(value) != NYdb::FormatValueYson(valueFromMain)) {
-                        throw yexception() << " value missmatch for row with key: " << key;
-                    }
-                }
-            }
-        }
-
-        if (totalRows != mainTable.size()) {
-            throw yexception() << "rows count missmatch, index table "
-                             << indexTableName << " has " << totalRows
-                             << " rows, but main table has " << mainTable.size() << " rows.";
-        }
-        if (ProgressTracker_) {
-            ProgressTracker_->Finish("Done.");
-        }
-    }
-
-    void ReadMainTable(
-        const TString& tableName,
-        const std::vector<std::string>& columns,
-        const THashMap<std::string, size_t>& columnMap,
-        THashMap<std::string, std::vector<TValue>>& buf)
-    {
-        TMaybe<TTablePartIterator> tableIterator;
-
-        auto settings = TReadTableSettings();
-
-        for (const auto& col : columns) {
-            settings.AppendColumns(col);
-        }
-
-        if (ProgressTracker_) {
-            ProgressTracker_->Start("rows read", "Reading main table " + tableName + "...");
-        }
-
-        // columnsMap.size() columns will be readed, but probably there are no pk here
-        // so append pk column in this case
-        size_t pkPos = columnMap.size();
-        TVector<size_t> pkMap;
-
-        for (const auto& col : TableDescription_.GetRef().GetPrimaryKeyColumns()) {
-            const auto it = columnMap.find(col);
-            if (it == columnMap.end()) {
-                settings.AppendColumns(col);
-                pkMap.push_back(pkPos);
-                pkPos++;
-            } else {
-                pkMap.push_back(it->second);
-            }
-        }
-
-        NStatusHelpers::ThrowOnError(Client_.RetryOperationSync([tableName, settings, &tableIterator](TSession session) {
-            auto result = session.ReadTable(tableName, settings).GetValueSync();
-
-            if (result.IsSuccess()) {
-                tableIterator = result;
-            }
-
             return result;
         }));
 
         size_t rows = 0;
         for (;;) {
-            auto tablePart = tableIterator->ReadNext().GetValueSync();
-            if (!tablePart.IsSuccess()) {
-                if (tablePart.EOS()) {
+            auto part = iterator->ReadNext().GetValueSync();
+            if (!part.IsSuccess()) {
+                if (part.EOS()) {
                     break;
                 }
-
-                NStatusHelpers::ThrowOnError(tablePart);
+                NStatusHelpers::ThrowOnError(part);
             }
-
-            auto rsParser = TResultSetParser(tablePart.ExtractPart());
-
-            while (rsParser.TryNextRow()) {
-                TString key;
-                TVector<TValue> values;
-
-                for (size_t i = 0; i < columns.size(); i++) {
-                    values.push_back(rsParser.GetValue(i));
+            TResultSetParser parser(part.ExtractPart());
+            while (parser.TryNextRow()) {
+                NDetail::TRow row;
+                row.reserve(columns.size());
+                for (size_t i = 0; i < columns.size(); ++i) {
+                    row.push_back(parser.GetValue(i));
                 }
-
-                for (auto i : pkMap) {
-                    auto value = rsParser.GetValue(i);
-                    key += NYdb::FormatValueYson(value);
-                }
-                Y_ABORT_UNLESS(buf.insert(std::make_pair(key, values)).second);
+                consume(row);
                 if (ProgressTracker_) {
                     ProgressTracker_->Update(rows++);
                 }
@@ -228,51 +184,8 @@ private:
         }
     }
 
-    void CheckIndexes(const TString& tableName) {
-
-        // Some magic for case of using same columns for multiple indexes
-        // or pk and indexes
-
-        // Columns need to check index
-        std::vector<std::string> indexedColumns;
-        // Map column name -> position in result row in data table
-        THashMap<std::string, size_t> indexedColumnsMap;
-
-        size_t id = 0;
-        for (const auto& index : TableDescription_.GetRef().GetIndexDescriptions()) {
-            for (const auto& col : index.GetIndexColumns()) {
-                auto it = indexedColumnsMap.insert({col, id});
-                if (it.second) {
-                    indexedColumns.push_back(col);
-                    id++;
-                }
-            }
-
-            for (const auto& col : index.GetDataColumns()) {
-                auto it = indexedColumnsMap.insert({col, id});
-                if (it.second) {
-                    indexedColumns.push_back(col);
-                    id++;
-                }
-            }
-        }
-
-        // Data table
-        THashMap<std::string, std::vector<TValue>> mainTable;
-
-        ReadMainTable(tableName, indexedColumns, indexedColumnsMap, mainTable);
-        for (const auto& index : TableDescription_.GetRef().GetIndexDescriptions()) {
-            CheckIndexData(tableName, index, indexedColumnsMap, mainTable);
-        }
-    }
-
-    void DescribeTable(const TString& tableName) {
-        TableDescription_ = ::NIdxTest::DescribeTable(tableName, Client_);
-    }
-
     TTableClient Client_;
     IProgressTracker::TPtr ProgressTracker_;
-    TMaybe<TTableDescription> TableDescription_;
 };
 
 IChecker::TPtr CreateChecker(NYdb::TDriver& driver, IProgressTracker::TPtr&& progressTracker) {

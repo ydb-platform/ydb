@@ -4,7 +4,10 @@
 #include <grpcpp/client_context.h>
 #include <grpcpp/create_channel.h>
 
+#include <contrib/libs/apache/arrow/cpp/src/arrow/scalar.h>
+
 #include <ydb/core/base/storage_pools.h>
+#include <ydb/core/formats/arrow/arrow_helpers.h>
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
 #include <ydb/core/protos/flat_scheme_op.pb.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
@@ -16,6 +19,7 @@
 #include <ydb/public/api/grpc/ydb_operation_v1.grpc.pb.h>
 #include <ydb/public/api/grpc/ydb_table_v1.grpc.pb.h>
 #include <ydb/public/api/grpc/draft/dummy.grpc.pb.h>
+#include <ydb/public/api/protos/ydb_formats.pb.h>
 #include <ydb/public/api/protos/ydb_table.pb.h>
 #include <ydb/core/protos/follower_group.pb.h>
 #include <ydb/core/protos/console_config.pb.h>
@@ -3100,30 +3104,75 @@ tx_meta {
             CREATE TABLE `/Root/Mixed` (
                 id Uint64 NOT NULL,
                 legacy PgInt4,
+                label PgText,
+                payload PgBytea,
                 PRIMARY KEY (id)
             );
         )").ExtractValueSync();
         UNIT_ASSERT_C(scheme.IsSuccess(), scheme.GetIssues().ToString());
+
+        const auto expectPgError = [](const TBulkUpsertResult& result, const TString& column) {
+            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::BAD_REQUEST, result.GetIssues().ToString());
+            UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "do not support PostgreSQL column " + column);
+        };
+        const auto upsertArrow = [&](const std::shared_ptr<arrow::RecordBatch>& batch) {
+            return client.BulkUpsert("/Root/Mixed", EDataFormat::ApacheArrow,
+                NArrow::SerializeBatchNoCompression(batch), NArrow::SerializeSchema(*batch->schema())).ExtractValueSync();
+        };
+        const auto ids = arrow::RecordBatch::Make(arrow::schema({arrow::field("id", arrow::uint64(), false)}),
+            1, NArrow::TArrayVec{NArrow::MakeUI64Array(1, 1)});
+        const auto withoutPg = upsertArrow(ids);
+        UNIT_ASSERT_C(withoutPg.IsSuccess(), withoutPg.GetIssues().ToString());
+
+        const auto values = arrow::MakeArrayFromScalar(arrow::Int32Scalar(42), 1).ValueOrDie();
+        const auto legacy = ids->AddColumn(1, "legacy", values).ValueOrDie();
+        expectPgError(upsertArrow(legacy), "legacy");
+        const auto schema = NArrow::SerializeSchema(*legacy->schema());
+        expectPgError(client.BulkUpsert("/Root/Mixed", EDataFormat::ApacheArrow, "bad", schema).ExtractValueSync(), "legacy");
+        const auto typedNull = arrow::MakeArrayOfNull(arrow::int32(), 1).ValueOrDie();
+        expectPgError(upsertArrow(ids->AddColumn(1, "legacy", typedNull).ValueOrDie()), "legacy");
+
+        const auto untypedNull = arrow::MakeArrayOfNull(arrow::null(), 1).ValueOrDie();
+        const auto result = upsertArrow(ids->AddColumn(1, "legacy", untypedNull).ValueOrDie());
+        UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::SCHEME_ERROR, result.GetIssues().ToString());
+
+        Ydb::Formats::CsvSettings csv;
+        csv.set_header(true);
+        TBulkUpsertSettings settings;
+        settings.FormatSettings(csv.SerializeAsString());
+        for (const TString column : {"legacy", "label", "payload"}) {
+            const auto data = "id," + column + "\n1,42\n";
+            expectPgError(client.BulkUpsert("/Root/Mixed", EDataFormat::CSV, data, {}, settings).ExtractValueSync(), column);
+        }
+
+        const auto upsertProto = [&] {
+            auto rows = TValueBuilder()
+                            .BeginList()
+                            .AddListItem()
+                            .BeginStruct()
+                            .AddMember("id")
+                            .Uint64(2)
+                            .AddMember("legacy")
+                            .Pg(TPgValue(TPgValue::VK_TEXT, "42", TPgType("pgint4")))
+                            .EndStruct()
+                            .EndList()
+                            .Build();
+            return client.BulkUpsert("/Root/Mixed", std::move(rows)).ExtractValueSync();
+        };
+        const auto typed = upsertProto();
+        UNIT_ASSERT_C(typed.IsSuccess(), typed.GetIssues().ToString());
 
         auto& appData = server.Server_->GetRuntime()->GetAppData();
         NKikimrConfig::TFeatureFlags flags = appData.FeatureFlags;
         flags.SetDisablePgCompatibility(true);
         appData.UpdateRuntimeFlags(flags);
 
-        auto rows = TValueBuilder()
-                        .BeginList()
-                        .AddListItem()
-                        .BeginStruct()
-                        .AddMember("id")
-                        .Uint64(2)
-                        .AddMember("legacy")
-                        .Pg(TPgValue(TPgValue::VK_TEXT, "42", TPgType("pgint4")))
-                        .EndStruct()
-                        .EndList()
-                        .Build();
-        const auto bulk = client.BulkUpsert("/Root/Mixed", std::move(rows)).ExtractValueSync();
+        const auto bulk = upsertProto();
         UNIT_ASSERT_VALUES_EQUAL_C(bulk.GetStatus(), EStatus::BAD_REQUEST, bulk.GetIssues().ToString());
         UNIT_ASSERT_STRING_CONTAINS(bulk.GetIssues().ToString(), "PostgreSQL compatibility is disabled for column 'legacy'");
+        const auto arrowDisabled = client.BulkUpsert("/Root/Mixed", EDataFormat::ApacheArrow, "bad", schema).ExtractValueSync();
+        UNIT_ASSERT_VALUES_EQUAL_C(arrowDisabled.GetStatus(), EStatus::BAD_REQUEST, arrowDisabled.GetIssues().ToString());
+        UNIT_ASSERT_STRING_CONTAINS(arrowDisabled.GetIssues().ToString(), "PostgreSQL compatibility is disabled for column 'legacy'");
     }
 
     Y_UNIT_TEST(ReadTable) {

@@ -4667,6 +4667,49 @@ Y_UNIT_TEST_SUITE(TImportTests) {
         UNIT_ASSERT_STRING_CONTAINS(ImportIssues(runtime, importId, Ydb::StatusIds::CANCELLED), "uses CurrentLanguageVersion");
     }
 
+    using TColumnExpressionResponse = NKqp::NPrivateEvents::TEvValidateColumnExpressionsResponse;
+
+    void CheckImportValidationSlotHeldOnRetry(TTestBasicRuntime& runtime, TBlockEvents<TColumnExpressionResponse>& replies,
+        const ui32& sent, ui32 limit)
+    {
+        const auto getter = replies.front()->GetRecipientRewrite();
+        const auto compiler = replies.front()->Sender;
+        const auto cookie = replies.front()->Cookie;
+        runtime.EnableScheduleForActor(getter);
+
+        TBlockEvents<TEvents::TEvWakeup> retries(runtime, [getter](const auto& ev) { return ev->Recipient == getter; });
+        size_t readyCount = 0;
+        auto schemeReady = runtime.AddObserver<TEvPrivate::TEvImportSchemeReady>([&](const auto& ev) {
+            if (ev->Sender == getter) {
+                ++readyCount;
+            }
+        });
+
+        auto overloaded = MakeHolder<TColumnExpressionResponse>();
+        overloaded->Record.SetStatus(Ydb::StatusIds::OVERLOADED);
+        runtime.Send(new IEventHandle(getter, compiler, overloaded.Release(), 0, cookie));
+        runtime.WaitFor("validation slot owner enters retry backoff", [&] { return !retries.empty(); });
+
+        // Release the original valid result while its attempt is already in backoff.
+        replies.Unblock(1);
+        runtime.SimulateSleep(TDuration::MilliSeconds(1));
+        UNIT_ASSERT_VALUES_EQUAL(sent, limit);
+        UNIT_ASSERT_VALUES_EQUAL(readyCount, 0u);
+
+        retries.Stop().Unblock();
+        runtime.WaitFor("retry result is ready", [&] { return replies.size() >= limit; });
+        UNIT_ASSERT_VALUES_EQUAL(sent, limit + 1);
+        UNIT_ASSERT_VALUES_EQUAL(readyCount, 0u);
+        UNIT_ASSERT_VALUES_EQUAL(replies.back()->GetRecipientRewrite(), getter);
+        UNIT_ASSERT_UNEQUAL(replies.back()->Cookie, cookie);
+
+        // Hand off only the retry result. All other validation slots stay occupied.
+        std::swap(replies.front(), replies.back());
+        replies.Unblock(1);
+        runtime.WaitFor("first waiting getter receives a validation slot", [&] { return sent > limit + 1; });
+        UNIT_ASSERT_VALUES_EQUAL(sent, limit + 2);
+    }
+
     Y_UNIT_TEST_TWIN(ImportsShareColumnExpressionValidationLimit, CancelWaiting) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions().RunFakeConfigDispatcher(true).SetupKqpProxy(true));
@@ -4688,8 +4731,9 @@ Y_UNIT_TEST_SUITE(TImportTests) {
             for (auto& [file, contents] : ColumnExpressionBackup()) {
                 objects.emplace(TStringBuilder() << '/' << name << file, std::move(contents));
             }
-            const size_t import = CancelWaiting ? size_t(i >= limit) : i % imports.size();
-            auto* item = imports[import].MutableImportFromS3Settings()->add_items();
+            // In the cancellation case the second import must contain only waiters.
+            const size_t importIndex = CancelWaiting ? size_t(i >= limit) : i % imports.size();
+            auto* item = imports[importIndex].MutableImportFromS3Settings()->add_items();
             item->set_source_prefix(name);
             item->set_destination_path(TStringBuilder() << "/MyRoot/" << name);
         }
@@ -4707,7 +4751,9 @@ Y_UNIT_TEST_SUITE(TImportTests) {
         auto requests = runtime.AddObserver<NKqp::NPrivateEvents::TEvValidateColumnExpressionsRequest>([&](const auto&) {
             ++sent;
         });
-        NActors::TBlockEvents<NKqp::NPrivateEvents::TEvValidateColumnExpressionsResponse> replies(runtime);
+        TBlockEvents<TColumnExpressionResponse> replies(runtime, [](const auto& ev) {
+            return ev->Get()->Record.GetStatus() == Ydb::StatusIds::SUCCESS;
+        });
         constexpr ui64 firstImport = 100;
         TestImport(runtime, firstImport, "/MyRoot", imports[0].DebugString());
         if constexpr (CancelWaiting) {
@@ -4735,15 +4781,14 @@ Y_UNIT_TEST_SUITE(TImportTests) {
             return;
         }
 
-        replies.Unblock(1);
-        runtime.WaitFor("next column expression validation", [&] { return sent > limit; });
-        UNIT_ASSERT_VALUES_EQUAL(sent, limit + 1);
+        CheckImportValidationSlotHeldOnRetry(runtime, replies, sent, limit);
+
         replies.Stop().Unblock();
         for (ui32 i = 0; i < imports.size(); ++i) {
             env.TestWaitNotification(runtime, firstImport + i);
             TestGetImport(runtime, firstImport + i, "/MyRoot");
         }
-        UNIT_ASSERT_VALUES_EQUAL(sent, tables);
+        UNIT_ASSERT_VALUES_EQUAL(sent, tables + 1);
     }
 
     Y_UNIT_TEST_TWIN(ColumnExpressionValidationRetriesAfterOverload, CancelBeforeRetry) {
@@ -4901,7 +4946,9 @@ Y_UNIT_TEST_SUITE(TImportTests) {
         UNIT_ASSERT_VALUES_EQUAL(deadline, firstDeadline + TDuration::Minutes(2));
         const auto finalCookie = requests.front()->Cookie;
         requests.clear();
+
         TBlockEvents<IEventHandle> pendingTimers(runtime, [getter](const auto& ev) {
+            // The runtime stamps scheduled events with an empty sender.
             return DeliverLateSuccess && ev->Recipient == getter && !ev->Sender
                 && ev->GetTypeRewrite() != TEvents::TEvWakeup::EventType;
         });
@@ -4917,8 +4964,8 @@ Y_UNIT_TEST_SUITE(TImportTests) {
 
         constexpr TStringBuf detail = DeliverLateSuccess
             ? "No validation result before the deadline" : "KQP column expression validation timed out";
-        UNIT_ASSERT_STRING_CONTAINS(ImportIssues(runtime, importId, Ydb::StatusIds::CANCELLED),
-            TStringBuilder() << "Column expression validation ran out of time: " << detail);
+        UNIT_ASSERT_STRING_CONTAINS(ImportIssues(runtime, importId, Ydb::StatusIds::CANCELLED), TStringBuilder()
+            << "Column expression validation ran out of time: " << detail);
         UNIT_ASSERT(requests.empty());
         TestLs(runtime, "/MyRoot/Table", false, NLs::PathNotExist);
         pendingTimers.Stop().Unblock();

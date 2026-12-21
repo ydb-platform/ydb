@@ -894,6 +894,15 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
         return {};
     }
 
+    bool CheckColumnExpressionOwner() {
+        if (!IsCurrentSchemeGetter()) {
+            PassAway();
+            return false;
+        }
+
+        return bool(CheckColumnExpressionDatabase());
+    }
+
     void ValidateColumnExpressions() {
         if (ColumnExpressionValidation.IsActive() || !IsCurrentSchemeGetter()) {
             return;
@@ -931,7 +940,7 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
         Schedule(deadline - now, new TEvColumnExpressionTimeout(cookie));
 
         using EMode = TValidationClient::ERouteMode;
-        const auto mode = std::exchange(DiscoverColumnExpressionService, false) ? EMode::BoardOnly : EMode::PreferLocal;
+        const auto mode = std::exchange(ForceBoardLookupOnRetry, false) ? EMode::BoardOnly : EMode::PreferLocal;
         const auto& ctx = TActivationContext::AsActorContext();
         HandleColumnExpressionStep(ctx, ColumnExpressionValidation.Begin(ctx, {Database, deadline, cookie, mode}, schema));
     }
@@ -943,27 +952,24 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
 
     void HandleColumnExpressionStep(const TActorContext& ctx, TValidationClient::TStep step) {
         if (std::holds_alternative<TValidationClient::TReadyToSend>(step)) {
-            if (!IsCurrentSchemeGetter()) {
-                return PassAway();
-            }
-            if (!CheckColumnExpressionDatabase()) {
+            if (!CheckColumnExpressionOwner()) {
                 return;
             }
             step = ColumnExpressionValidation.Dispatch(ctx);
         }
+
         if (auto* failure = std::get_if<TValidationClient::TFailure>(&step)) {
-            DiscoverColumnExpressionService = failure->IsLocalKqpUnavailable();
+            ForceBoardLookupOnRetry = failure->IsLocalKqpUnavailable();
             const auto error = failure->Kind == TValidationClient::EFailure::EmptyBoard
                 ? TString("No KQP node found for import database") : failure->GetErrorMessage();
             return RetryColumnExpressions(failure->Status, error);
         }
+
         if (auto* success = std::get_if<TValidationClient::TSuccess>(&step)) {
-            if (!IsCurrentSchemeGetter()) {
-                return PassAway();
-            }
-            if (!CheckColumnExpressionDatabase()) {
+            if (!CheckColumnExpressionOwner()) {
                 return;
             }
+
             ImportInfo->Items.at(ItemIdx).ValidatedTableColumns = std::move(success->Columns);
             ReleaseColumnExpressionSlot();
             DownloadSchemeDependencies();
@@ -971,10 +977,7 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
     }
 
     void RetryColumnExpressions(Ydb::StatusIds::StatusCode status, const TString& error) {
-        if (!IsCurrentSchemeGetter()) {
-            return PassAway();
-        }
-        if (!CheckColumnExpressionDatabase()) {
+        if (!CheckColumnExpressionOwner()) {
             return;
         }
         if (!NKqp::IsRetryableColumnExpressionValidationStatus(status)) {
@@ -1671,6 +1674,7 @@ public:
         if (!std::holds_alternative<TValidationClient::TNotHandled>(step)) {
             return HandleColumnExpressionStep(ctx, std::move(step));
         }
+
         switch (ev->GetTypeRewrite()) {
             hFunc(TEvColumnExpressionTimeout, HandleColumnExpressionTimeout);
             sFunc(TEvents::TEvWakeup, ValidateColumnExpressions);
@@ -1729,7 +1733,7 @@ private:
     TValidationClient ColumnExpressionValidation;
     TInstant ColumnExpressionValidationDeadline;
     ui64 ColumnExpressionCookie = 0;
-    bool DiscoverColumnExpressionService = false;
+    bool ForceBoardLookupOnRetry = false;
 
     const TString MetadataKey;
     TString TableChecksumKey;

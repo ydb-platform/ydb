@@ -26,17 +26,20 @@
 
 namespace NKikimr::NMiniKQL {
 
-// The join a hash join node actually computes: the SQL kind plus the physical side whose rows that
-// kind preserves. Passed as a single template argument so nothing has to carry the side at runtime.
+constexpr bool PadsWithNulls(EJoinKind kind, ESide preserved, ESide side) {
+    return kind == EJoinKind::Full || (kind == EJoinKind::Left && side != preserved);
+}
+
+// Preserved identifies the logical left input after the build-side swap. Full preserves both inputs.
 struct TPhysicalJoin {
     EJoinKind Kind;
-    ESide Preserved = ESide::Probe;
+    ESide Preserved;
     // empty equality keys turn the hash lookup into a cartesian scan
-    bool IsGrid = Kind == EJoinKind::Cross;
+    bool IsGrid;
     bool Mark = false;
 
-    constexpr ESide NullSupplying() const {
-        return OtherSide(Preserved);
+    constexpr bool PreservesRows(ESide side) const {
+        return Kind == EJoinKind::Full || (side == Preserved && (Kind == EJoinKind::Left || LeftSemiOrOnly(Kind)));
     }
 
     constexpr bool OutputsPreservedSideOnly() const {
@@ -615,11 +618,11 @@ template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class 
 
     // Row-preserving side is hashed, so its rows are emitted by scanning the table after the probe is done
     static constexpr bool PreservedRowsInBuildTable() {
-        return Join.Preserved == ESide::Build && (Join.Kind == EJoinKind::Left || LeftSemiOrOnly(Join.Kind));
+        return Join.PreservesRows(ESide::Build);
     }
 
     static constexpr bool PreservedRowsInProbeStream() {
-        return Join.Preserved == ESide::Probe && (Join.Kind == EJoinKind::Left || LeftSemiOrOnly(Join.Kind));
+        return Join.PreservesRows(ESide::Probe);
     }
 
     // Keep the same per-row representation for keyed and grid joins. A keyed probe page is consumed
@@ -930,15 +933,13 @@ template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class 
                 } else if (const std::optional<EMarkValue> mark = Mark_->Unmatched(probeRow)) {
                     consume(probeRow, *mark);
                 }
+            } else if constexpr (PreservedRowsInProbeStream() && Join.Kind == EJoinKind::LeftSemi) {
+                if (found) {
+                    consume(probeRow, ESide::Probe);
+                }
             } else if constexpr (PreservedRowsInProbeStream()) {
-                if constexpr (Join.Kind == EJoinKind::Left || Join.Kind == EJoinKind::LeftOnly) {
-                    if (!found) {
-                        consume(probeRow);
-                    }
-                } else if constexpr (Join.Kind == EJoinKind::LeftSemi) {
-                    if (found) {
-                        consume(probeRow);
-                    }
+                if (!found) {
+                    consume(probeRow, ESide::Probe);
                 }
             }
         };
@@ -960,7 +961,7 @@ template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class 
                 found = true;
                 table.MarkUsed(tableMatch);
                 if constexpr (Join.Kind == EJoinKind::Inner || Join.Kind == EJoinKind::Left ||
-                              Join.Kind == EJoinKind::Cross) {
+                              Join.Kind == EJoinKind::Full || Join.Kind == EJoinKind::Cross) {
                     consume(TSides<TSingleTuple>{.Build = tableMatch, .Probe = probeRow});
                 }
             };
@@ -1434,7 +1435,8 @@ template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class 
     // Both emit helpers return false when they stopped on a full output; the caller must return
     // control to the batch loop and call MatchRows again to pick the scan up where it left off.
     bool EmitPreservedBuildRows(TTable& table, size_t& resumeIndex, auto consume, auto isFull) {
-        return table.ForEachWhereUsed(Join.Kind == EJoinKind::LeftSemi, resumeIndex, consume, isFull);
+        return table.ForEachWhereUsed(Join.Kind == EJoinKind::LeftSemi, resumeIndex,
+                                      [&](TSingleTuple row) { consume(row, ESide::Build); }, isFull);
     }
 
     template <typename TSpiller>
@@ -1578,6 +1580,9 @@ TResult* DispatchHashJoinByKind(EJoinKind kind, ESide preservedSide, bool isGrid
                                                                   std::forward<Args>(args)...);
     case Left:
         return DispatchHashJoinByMode<Wrapper, TResult, Left>(preservedSide, isGrid,
+                                                              std::forward<Args>(args)...);
+    case Full:
+        return DispatchHashJoinByMode<Wrapper, TResult, Full>(preservedSide, isGrid,
                                                               std::forward<Args>(args)...);
     case Cross:
         return DispatchHashJoinByMode<Wrapper, TResult, Cross>(preservedSide, isGrid,
@@ -1766,12 +1771,12 @@ void ApplyKeyColumnPermutation(TSides<TKeyCols>& keyColumns, TSides<TInputTypes>
     }
 }
 
-inline TSides<TVector<TType*>> ForceOptionalOnNullableSide(const TSides<TVector<TType*>>& itemTypes, EJoinKind kind,
-                                                           ESide nullableSide, const TTypeEnvironment& env) {
+inline TSides<TVector<TType*>> MakeHashJoinUserTypes(const TSides<TVector<TType*>>& itemTypes, EJoinKind kind,
+                                                    ESide preserved, const TTypeEnvironment& env) {
     TSides<TVector<TType*>> userTypes;
     for (ESide side : EachSide) {
         for (TType* thisType : itemTypes.SelectSide(side)) {
-            if (kind == EJoinKind::Left && side == nullableSide && !thisType->IsOptional() && !thisType->IsNull()) {
+            if (PadsWithNulls(kind, preserved, side) && !thisType->IsOptional() && !thisType->IsNull()) {
                 userTypes.SelectSide(side).push_back(TOptionalType::Create(thisType, env));
             } else {
                 userTypes.SelectSide(side).push_back(thisType);
@@ -1784,7 +1789,8 @@ inline TSides<TVector<TType*>> ForceOptionalOnNullableSide(const TSides<TVector<
 template <TPhysicalJoin Join, typename Converter>
 struct TPackedTupleOutputBase : NNonCopyable::TMoveOnly {
     struct Empty {};
-    using BuildNullIfNeeded = std::conditional_t<Join.Kind == EJoinKind::Left, TPackResult, Empty>;
+    static constexpr bool Outer = Join.Kind == EJoinKind::Left || Join.Kind == EJoinKind::Full;
+    using TNullRows = std::conditional_t<Outer, TSides<TPackResult>, Empty>;
     using MarksIfNeeded = std::conditional_t<Join.Mark, TPackResult, Empty>;
 
     TPackedTupleOutputBase(const TDqRenames<ESide>* renames, TSides<Converter*> converters)
@@ -1805,6 +1811,29 @@ struct TPackedTupleOutputBase : NNonCopyable::TMoveOnly {
         return Output_.Build.AllocatedBytes() + Output_.Probe.AllocatedBytes();
     }
 
+    void InitNullRows(const TSides<TVector<TType*>>& types, auto pack) {
+        if constexpr (Outer) {
+            for (const auto side : EachSide) {
+                if (!PadsWithNulls(Join.Kind, Join.Preserved, side)) {
+                    continue;
+                }
+                const auto& columns = types.SelectSide(side);
+                auto& row = Nulls_.SelectSide(side);
+                auto* converter = Converters_.SelectSide(side);
+                if (columns.empty()) {
+                    // A keyless input can have only a row count, with no columns to pack.
+                    row.PackedTuples.resize(converter->GetTupleLayout()->TotalRowSize, 0);
+                    row.NTuples = 1;
+                    continue;
+                }
+                for (auto* type : columns) {
+                    MKQL_ENSURE(type->IsOptional() || type->IsNull(), "Expected an optional or null outer join column");
+                }
+                pack(converter, columns, row);
+            }
+        }
+    }
+
     auto MakeConsumeFn() {
         struct ConsumeFn {
             TPackedTupleOutputBase& Self;
@@ -1816,15 +1845,15 @@ struct TPackedTupleOutputBase : NNonCopyable::TMoveOnly {
                 }
             }
 
-            void operator()(TSingleTuple tuple) {
-                if constexpr (Join.Kind == EJoinKind::Left) {
-                    const TSingleTuple null{.PackedData = Self.Nulls_.PackedTuples.data(),
-                                            .OverflowBegin = Self.Nulls_.Overflow.data()};
+            void operator()(TSingleTuple tuple, ESide side) {
+                if constexpr (Outer) {
+                    const auto& nulls = Self.Nulls_.SelectSide(OtherSide(side));
                     TSides<TSingleTuple> row;
-                    row.SelectSide(Join.Preserved) = tuple;
-                    row.SelectSide(Join.NullSupplying()) = null;
+                    row.SelectSide(side) = tuple;
+                    row.SelectSide(OtherSide(side)) = {.PackedData = nulls.PackedTuples.data(),
+                                                       .OverflowBegin = nulls.Overflow.data()};
                     (*this)(row);
-                } else if constexpr (SemiOrOnlyJoin(Join.Kind)) {
+                } else if constexpr (Join.OutputsPreservedSideOnly()) {
                     Self.Output_.SelectSide(Join.Preserved)
                         .AppendTuple(tuple, Self.Converters_.SelectSide(Join.Preserved)->GetTupleLayout());
                 }
@@ -1849,19 +1878,18 @@ struct TPackedTupleOutputBase : NNonCopyable::TMoveOnly {
 protected:
     void AssertSizeIsSane() const {
         if constexpr (Join.OutputsPreservedSideOnly()) {
-            MKQL_ENSURE(Output_.SelectSide(Join.NullSupplying()).NTuples == 0,
+            MKQL_ENSURE(Output_.SelectSide(OtherSide(Join.Preserved)).NTuples == 0,
                         "Left Only and Left Semi join types shouldn't collect any tuples on the non-output side");
-        } else if constexpr (Join.Kind == EJoinKind::Left || Join.Kind == EJoinKind::Inner ||
-                             Join.Kind == EJoinKind::Cross || Join.Mark) {
+        } else {
             MKQL_ENSURE(Output_.Build.NTuples == Output_.Probe.NTuples,
-                        "Inner, Left, Cross and Mark join types must collect same amount of tuples from build and probe");
+                        "Join output must have the same number of rows on both sides");
         }
     }
 
     const TDqRenames<ESide>* Renames_;
     TSides<Converter*> Converters_;
     TSides<TPackResult> Output_;
-    BuildNullIfNeeded Nulls_;
+    TNullRows Nulls_;
     MarksIfNeeded Marks_;
 };
 

@@ -152,17 +152,11 @@ struct TRenamesScalarOutput : TPackedTupleOutputBase<Join, IScalarLayoutConverte
             }
         }
 
-        if constexpr (!std::is_same_v<typename TBase::BuildNullIfNeeded, typename TBase::Empty>) {
-            const auto& nullTypes = meta->UserTypes.SelectSide(Join.NullSupplying());
-            for (int i = 0; i < std::ssize(nullTypes); ++i) {
-                auto* type = nullTypes[i];
-                MKQL_ENSURE(type->IsOptional() || type->IsNull(),
-                            Sprintf("expected every type of the null-supplying side to be optional or null when join type is Left, got type #%i: %s",
-                                    i + 1, type->GetKindAsStr().data()));
-            }
-            TMKQLVector<NUdf::TUnboxedValue> nulls(std::ssize(nullTypes));
-            this->Converters_.SelectSide(Join.NullSupplying())->Pack(nulls.data(), this->Nulls_);
-        }
+        this->InitNullRows(meta->UserTypes, [](IScalarLayoutConverter* converter, const TVector<TType*>& types,
+                                               TPackResult& row) {
+            TMKQLVector<NUdf::TUnboxedValue> nulls(types.size());
+            converter->Pack(nulls.data(), row);
+        });
     }
 
     TFlushResult Flush() {
@@ -515,7 +509,7 @@ IComputationWideFlowNode* WrapDqScalarHashJoin(TCallable& callable, const TCompu
         meta.MarkType = TOptionalType::Create(TDataType::Create(NUdf::TDataType<bool>::Id, ctx.Env), ctx.Env);
     }
     const ESide preservedSide = PreservedSideForLeftBuild(leftIsBuild);
-    meta.UserTypes = ForceOptionalOnNullableSide(meta.InputTypes, joinKind, OtherSide(preservedSide), ctx.Env);
+    meta.UserTypes = MakeHashJoinUserTypes(meta.InputTypes, joinKind, preservedSide, ctx.Env);
     for (ESide side : EachSide) {
         EnsureNoResourceKeys(meta.UserTypes.SelectSide(side), meta.KeyColumns.SelectSide(side));
     }

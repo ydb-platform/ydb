@@ -542,6 +542,9 @@ private:
             Token(block.GetToken1());
             if (auto result = Build(block.GetRule_expr2(), EColumnRefState::Deny)) {
                 select.Offset = std::move(*result);
+                if (IS_TOKEN(block.GetToken1().GetId(), COMMA)) {
+                    select.Limit.Swap(select.Offset);
+                }
             } else {
                 return std::unexpected(result.error());
             }

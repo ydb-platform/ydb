@@ -79,6 +79,7 @@ private:
 
     bool MatchesReply(const NActors::IEventHandle& event) const;
     TReadyToSend SetRoute(const NActors::TActorContext& ctx, ERouteOrigin origin, ui32 node, const TString& computeDatabase);
+    TStep HandleValidationResponse(const NActors::TActorContext& ctx, NKikimrKqp::TEvValidateColumnExpressionsResponse& response);
     TFailure Expire(const NActors::TActorContext& ctx);
     TFailure Fail(const NActors::TActorContext& ctx, EFailure kind, Ydb::StatusIds::StatusCode status, TString message);
 

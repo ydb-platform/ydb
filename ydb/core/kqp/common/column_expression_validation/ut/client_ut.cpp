@@ -221,13 +221,13 @@ Y_UNIT_TEST_SUITE(ColumnExpressionValidationClient) {
             const auto navigation = fixture.GrabNavigation();
             UNIT_ASSERT_VALUES_EQUAL(navigation->Get()->Request->ResultSet.size(), scenario.NavigationPaths);
 
+            const auto compiler = scenario.Local ? fixture.LocalCompiler : fixture.RemoteCompiler;
             auto result = MakeHolder<TEvDiscovery::TEvDiscoveryData>();
             result->Database = scenario.Compute;
             if (scenario.Origin == EOrigin::DiscoveredLocal) {
                 result->LocalNodeId = fixture.Runtime.GetNodeId();
             } else {
-                const auto actor = scenario.Local ? fixture.LocalCompiler : fixture.RemoteCompiler;
-                result->InfoEntries[actor] = {};
+                result->InfoEntries[compiler] = {};
             }
             CheckStep<TClient::TReadyToSend>(fixture.Deliver(navigation->Sender, result.Release()));
 
@@ -243,11 +243,11 @@ Y_UNIT_TEST_SUITE(ColumnExpressionValidationClient) {
                 fixture.Runtime.WaitFor("remote validation request", [&] { return !forwards.empty(); }, TDuration::Seconds(5));
                 fixture.CheckRequest(*forwards.front(), service, database, scenario.Compute, 1, 1);
             }
+
             auto response = MakeHolder<TResponse>();
             response->Record.SetStatus(StatusIds::SUCCESS);
             response->Record.MutableResult();
-            const auto actor = scenario.Local ? fixture.LocalCompiler : fixture.RemoteCompiler;
-            const auto outcome = fixture.Deliver(actor, response.Release(), 1);
+            const auto outcome = fixture.Deliver(compiler, response.Release(), 1);
             const auto& success = std::get<TClient::TSuccess>(outcome);
             UNIT_ASSERT(success.Route.Origin == scenario.Origin);
             UNIT_ASSERT_VALUES_EQUAL(success.Route.IsLocal, scenario.Local);

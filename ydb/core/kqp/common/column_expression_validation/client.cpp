@@ -20,8 +20,7 @@ using Ydb::StatusIds;
 } // namespace
 
 bool TColumnExpressionValidationClient::TFailure::IsLocalKqpUnavailable() const {
-    return Route && Route->IsLocal && Status == StatusIds::UNAVAILABLE
-        && (Kind == EFailure::Undelivered || Kind == EFailure::KqpError);
+    return Route && Route->IsLocal && Status == StatusIds::UNAVAILABLE && (Kind == EFailure::Undelivered || Kind == EFailure::KqpError);
 }
 
 TString TColumnExpressionValidationClient::TFailure::GetErrorMessage() const {
@@ -41,9 +40,9 @@ TColumnExpressionValidationClient::TStep TColumnExpressionValidationClient::Begi
 
     const auto& database = options.LogicalDatabase;
     if (database.empty() || CanonizePath(database) != database) {
-        return Fail(ctx, EFailure::InvalidDatabase, StatusIds::BAD_REQUEST,
-            "Column expression validation requires a canonical database path");
+        return Fail(ctx, EFailure::InvalidDatabase, StatusIds::BAD_REQUEST, "Column expression validation requires a canonical database path");
     }
+
     Request = MakeHolder<TEvValidateColumnExpressionsRequest>(schema, Deadline, targets);
     Request->Record.SetLogicalDatabase(database);
 
@@ -119,29 +118,35 @@ TColumnExpressionValidationClient::TStep TColumnExpressionValidationClient::Hand
                 return TPending{};
             }
             return Fail(ctx, EFailure::Undelivered, StatusIds::UNAVAILABLE, "Cannot deliver column expression validation request");
-        case TEvValidateColumnExpressionsResponse::EventType: {
+        case TEvValidateColumnExpressionsResponse::EventType:
             if (!MatchesReply(event)) {
                 return TPending{};
             }
-            auto& response = event.Get<TEvValidateColumnExpressionsResponse>()->Record;
-            if (response.GetStatus() != StatusIds::SUCCESS) {
-                auto failure = Fail(ctx, EFailure::KqpError, response.GetStatus(), {});
-                NYql::IssuesFromMessage(response.GetIssues(), failure.Issues);
-                return failure;
-            }
-            if (ctx.Now() >= Deadline) {
-                return Fail(ctx, EFailure::LateSuccess, StatusIds::UNAVAILABLE, "No validation result before the deadline");
-            }
-            if (!response.HasResult()) {
-                return Fail(ctx, EFailure::MissingResult, StatusIds::UNAVAILABLE, "No validation result before the deadline");
-            }
-            TSuccess result{Cookie, *Route, std::move(*response.MutableResult())};
-            Stop(ctx);
-            return result;
-        }
+            return HandleValidationResponse(ctx, event.Get<TEvValidateColumnExpressionsResponse>()->Record);
         default:
             return TNotHandled{};
     }
+}
+
+TColumnExpressionValidationClient::TStep TColumnExpressionValidationClient::HandleValidationResponse(const TActorContext& ctx,
+    NKikimrKqp::TEvValidateColumnExpressionsResponse& response)
+{
+    if (response.GetStatus() != StatusIds::SUCCESS) {
+        auto failure = Fail(ctx, EFailure::KqpError, response.GetStatus(), {});
+        NYql::IssuesFromMessage(response.GetIssues(), failure.Issues);
+        return failure;
+    }
+
+    if (ctx.Now() >= Deadline) {
+        return Fail(ctx, EFailure::LateSuccess, StatusIds::UNAVAILABLE, "No validation result before the deadline");
+    }
+    if (!response.HasResult()) {
+        return Fail(ctx, EFailure::MissingResult, StatusIds::UNAVAILABLE, "No validation result before the deadline");
+    }
+
+    TSuccess result{Cookie, *Route, std::move(*response.MutableResult())};
+    Stop(ctx);
+    return result;
 }
 
 TColumnExpressionValidationClient::TStep TColumnExpressionValidationClient::OnTimeout(const TActorContext& ctx, ui64 cookie) {

@@ -11,6 +11,10 @@
 #include <ydb/services/workload_manager/gateway.h>
 #include <ydb/services/workload_manager/tables/table_queries.h>
 
+#include <yql/essentials/public/udf/udf_data_type.h>
+
+#include <limits>
+
 namespace NKikimr::NWorkloadManager {
 namespace {
 
@@ -274,16 +278,16 @@ Y_UNIT_TEST_SUITE(BulkUpsertWorkloadManager) {
         dateMember->mutable_type()->set_type_id(Ydb::Type::DATE);
         auto* date = rows->mutable_value()->mutable_items(0)->add_items();
 
-        date->set_uint32_value(65536);
+        date->set_uint32_value(std::numeric_limits<ui16>::max() + 1);
         f.Expect(f.Upload(request), Ydb::StatusIds::BAD_REQUEST);
         UNIT_ASSERT(f.Writes.empty());
         f.WaitPool(0, 0);
 
-        date->set_uint32_value(49672);
+        date->set_uint32_value(NYql::NUdf::MAX_DATE - 1);
         f.Expect(f.Upload(request));
-        date->set_uint32_value(49673);
+        date->set_uint32_value(NYql::NUdf::MAX_DATE);
         f.Expect(f.Upload(request), Ydb::StatusIds::BAD_REQUEST);
-        date->set_uint32_value(0);
+        date->set_uint32_value(std::numeric_limits<ui16>::min());
         f.Expect(f.Upload(std::move(request)));
         f.ExpectShardPool("uploads");
     }
@@ -321,35 +325,35 @@ Y_UNIT_TEST_SUITE(BulkUpsertWorkloadManager) {
         i16Value->set_int32_value(0);
         u16Value->set_uint32_value(0);
 
-        i8Value->set_int32_value(128);
+        i8Value->set_int32_value(std::numeric_limits<i8>::max() + 1);
         f.Expect(f.Upload(request), Ydb::StatusIds::BAD_REQUEST);
-        i8Value->set_int32_value(-129);
+        i8Value->set_int32_value(std::numeric_limits<i8>::min() - 1);
         f.Expect(f.Upload(request), Ydb::StatusIds::BAD_REQUEST);
         i8Value->set_int32_value(0);
 
-        u8Value->set_uint32_value(256);
+        u8Value->set_uint32_value(std::numeric_limits<ui8>::max() + 1);
         f.Expect(f.Upload(request), Ydb::StatusIds::BAD_REQUEST);
         u8Value->set_uint32_value(0);
 
-        i16Value->set_int32_value(32768);
+        i16Value->set_int32_value(std::numeric_limits<i16>::max() + 1);
         f.Expect(f.Upload(request), Ydb::StatusIds::BAD_REQUEST);
-        i16Value->set_int32_value(-32769);
+        i16Value->set_int32_value(std::numeric_limits<i16>::min() - 1);
         f.Expect(f.Upload(request), Ydb::StatusIds::BAD_REQUEST);
         i16Value->set_int32_value(0);
 
-        u16Value->set_uint32_value(65536);
+        u16Value->set_uint32_value(std::numeric_limits<ui16>::max() + 1);
         f.Expect(f.Upload(request), Ydb::StatusIds::BAD_REQUEST);
         u16Value->set_uint32_value(0);
         UNIT_ASSERT(f.Writes.empty());
 
-        i8Value->set_int32_value(127);
-        u8Value->set_uint32_value(255);
-        i16Value->set_int32_value(32767);
-        u16Value->set_uint32_value(65535);
+        i8Value->set_int32_value(std::numeric_limits<i8>::max());
+        u8Value->set_uint32_value(std::numeric_limits<ui8>::max());
+        i16Value->set_int32_value(std::numeric_limits<i16>::max());
+        u16Value->set_uint32_value(std::numeric_limits<ui16>::max());
         f.Expect(f.Upload(request));
 
-        i8Value->set_int32_value(-128);
-        i16Value->set_int32_value(-32768);
+        i8Value->set_int32_value(std::numeric_limits<i8>::min());
+        i16Value->set_int32_value(std::numeric_limits<i16>::min());
         f.Expect(f.Upload(request));
     }
 

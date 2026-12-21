@@ -1233,7 +1233,7 @@ bool CheckValueData(NScheme::TTypeInfo type, const TCell& cell, TString& err) {
 }
 
 template <typename TTo, typename TFrom>
-static bool FitsCellType(TFrom value) {
+static bool FitsCellType(const TFrom& value) {
     if constexpr (std::is_integral_v<TFrom> && !std::is_same_v<TFrom, bool>) {
         return std::in_range<TTo>(value);
     }
@@ -1259,7 +1259,7 @@ bool CellFromProtoVal(const NScheme::TTypeInfo& type, i32 typmod, const Ydb::Val
     case NScheme::NTypeIds::cellType : { \
         bool valuePresent = val.Has##protoType##_value(); \
         if (valuePresent) { \
-            const auto value = val.Get##protoType##_value(); \
+            const auto& value = val.Get##protoType##_value(); \
             if (!FitsCellType<cppType>(value)) { \
                 err = TStringBuilder() << #cellType " value " << value << " is outside the valid range"; \
                 return false; \

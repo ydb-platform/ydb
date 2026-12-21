@@ -2545,6 +2545,7 @@ Y_UNIT_TEST_SUITE(KqpSinkTx) {
         Split,
         Merge,
         SplitAfterNonFatalAbort,
+        SplitElectsArbiter,
         SplitAfterNonFatalAbortWithCdc,
         MergeAfterNonFatalAbort,
         ReplayBrokenLocksAfterSplit,
@@ -2599,8 +2600,9 @@ Y_UNIT_TEST_SUITE(KqpSinkTx) {
         const bool coordinatorRestart = coordinatorMove || scenario == ECommitRetryCase::CoordinatorRestart
             || scenario == ECommitRetryCase::DelayedCoordinatorRestart;
         const bool partialPrepare = scenario == ECommitRetryCase::PartialPrepare;
+        const bool splitElectsArbiter = scenario == ECommitRetryCase::SplitElectsArbiter;
         const bool withCdc = scenario == ECommitRetryCase::SplitAfterNonFatalAbortWithCdc;
-        const bool nonFatalAbort = withCdc || scenario == ECommitRetryCase::SplitAfterNonFatalAbort
+        const bool nonFatalAbort = withCdc || splitElectsArbiter || scenario == ECommitRetryCase::SplitAfterNonFatalAbort
             || scenario == ECommitRetryCase::MergeAfterNonFatalAbort;
         const bool replayBrokenLocks = scenario == ECommitRetryCase::ReplayBrokenLocksAfterSplit;
         auto settings = TKikimrSettings().SetWithSampleTables(false).SetUseRealThreads(false);
@@ -2624,20 +2626,23 @@ Y_UNIT_TEST_SUITE(KqpSinkTx) {
             UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
             return result;
         };
-        execute(R"(
+        const ui32 initialShardCount = splitElectsArbiter ? 4 : 2;
+        execute(TStringBuilder() << R"(
             CREATE TABLE Items (Key Uint32 NOT NULL, Value Uint32 NOT NULL, PRIMARY KEY (Key))
                 WITH (AUTO_PARTITIONING_BY_SIZE = DISABLED, AUTO_PARTITIONING_BY_LOAD = DISABLED,
-                      AUTO_PARTITIONING_MIN_PARTITIONS_COUNT = 1, UNIFORM_PARTITIONS = 2);
-        )", TTxControl::NoTx());
+                      AUTO_PARTITIONING_MIN_PARTITIONS_COUNT = 1, UNIFORM_PARTITIONS = )" << initialShardCount << ");",
+            TTxControl::NoTx());
         if (withCdc) {
             execute("ALTER TABLE Items ADD CHANGEFEED feed WITH (MODE = 'UPDATES', FORMAT = 'JSON')", TTxControl::NoTx());
             execute("ALTER TOPIC `/Root/Items/feed` ADD CONSUMER test_consumer", TTxControl::NoTx());
         }
         const TString path = "/Root/Items";
         const auto shards = GetTableShards(&server, edge, path);
-        UNIT_ASSERT_VALUES_EQUAL(shards.size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(shards.size(), initialShardCount);
         const ui64 first = shards.front();
-        auto written = execute("UPSERT INTO Items (Key, Value) VALUES (1u, 10u), (3000000000u, 20u)",
+        auto written = execute(splitElectsArbiter
+            ? "UPSERT INTO Items (Key, Value) VALUES (1u, 10u), (1100000000u, 20u), (2200000000u, 30u), (3500000000u, 40u)"
+            : "UPSERT INTO Items (Key, Value) VALUES (1u, 10u), (3000000000u, 20u)",
             TTxControl::BeginTx(TTxSettings::ReadCommittedRW()));
         auto tx = written.GetTransaction();
         UNIT_ASSERT(tx);
@@ -2653,6 +2658,7 @@ Y_UNIT_TEST_SUITE(KqpSinkTx) {
         ui64 overloadSeqNo = 0;
         THashSet<ui64> cleanup;
         THashSet<ui64> prepared;
+        ui64 retryArbiter = 0;
         auto writes = runtime.AddObserver<TEvPipeCache::TEvForward>([&](auto& ev) {
             const auto& fwd = *ev->Get();
             if (buffer && ev->Sender == buffer && fwd.Ev->Type() == TEvDataShard::TEvProposeTransactionAttach::EventType) {
@@ -2697,6 +2703,18 @@ Y_UNIT_TEST_SUITE(KqpSinkTx) {
             UNIT_ASSERT_UNEQUAL(write.GetLocks().GetLocks(0).GetLockId(), commitId);
             UNIT_ASSERT(IsIn(write.GetLocks().GetSendingShards(), fwd.TabletId));
             UNIT_ASSERT(IsIn(write.GetLocks().GetReceivingShards(), fwd.TabletId));
+            if (splitElectsArbiter) {
+                const auto& locks = write.GetLocks();
+                if (attempts.empty() || write.GetTxId() == attempts.front().TxId) {
+                    UNIT_ASSERT(!locks.HasArbiterShard());
+                } else {
+                    UNIT_ASSERT(locks.HasArbiterShard());
+                    if (!retryArbiter) {
+                        retryArbiter = locks.GetArbiterShard();
+                    }
+                    UNIT_ASSERT_VALUES_EQUAL(locks.GetArbiterShard(), retryArbiter);
+                }
+            }
             if ((scenario == ECommitRetryCase::FatalAbort || replayBrokenLocks) && fwd.TabletId == first) {
                 // Make lock validation fail on one shard so it persists STATUS_LOCKS_BROKEN.
                 auto* lock = write.MutableLocks()->MutableLocks(0);
@@ -2743,7 +2761,7 @@ Y_UNIT_TEST_SUITE(KqpSinkTx) {
         }
 
         if (nonFatalAbort || replayBrokenLocks) {
-            // Let both shards finish T1, but keep KQP from retrying until the new partitioning is visible.
+            // Let all shards finish T1, but keep KQP from retrying until the new partitioning is visible.
             TBlockEvents<TResult> replies(runtime, [&](const auto& ev) {
                 return buffer && ev->GetRecipientRewrite() == buffer && ev->Cookie == attempts.front().Cookie
                     && ev->Get()->GetStatus() != TStatus::STATUS_PREPARED;
@@ -2766,7 +2784,7 @@ Y_UNIT_TEST_SUITE(KqpSinkTx) {
                 runtime.Send(new IEventHandle(ResolveTablet(runtime, first), edge, vote.release()), 0, /* viaActorSystem */ false);
                 plans.Stop().Unblock();
             }
-            runtime.WaitFor("both T1 aborts", [&] { return replies.size() == shards.size(); });
+            runtime.WaitFor("all T1 aborts", [&] { return replies.size() == shards.size(); });
             UNIT_ASSERT_UNEQUAL(replies.front()->Get()->Record.GetOrigin(), replies.back()->Get()->Record.GetOrigin());
             for (const auto& reply : replies) {
                 const auto& record = reply->Get()->Record;
@@ -2782,7 +2800,7 @@ Y_UNIT_TEST_SUITE(KqpSinkTx) {
                 WaitTxNotification(server, edge, AsyncSplitTable(server, edge, path, first, 10u));
             }
             const auto current = GetTableShards(&server, edge, path);
-            UNIT_ASSERT_VALUES_EQUAL(current.size(), scenario == ECommitRetryCase::MergeAfterNonFatalAbort ? 1u : 3u);
+            UNIT_ASSERT_VALUES_EQUAL(current.size(), scenario == ECommitRetryCase::MergeAfterNonFatalAbort ? 1u : shards.size() + 1);
             UNIT_ASSERT(!IsIn(current, first));
             auto readRows = [&] {
                 auto result = kikimr.RunCall([&] {
@@ -2817,6 +2835,18 @@ Y_UNIT_TEST_SUITE(KqpSinkTx) {
                 }
                 return record.GetOrigin() == shards.back();
             });
+            // Both split children must vote, including the one with no rows in the write set.
+            THashSet<ui64> senders, receivers;
+            auto votes = runtime.AddObserver<TEvTxProcessing::TEvReadSet>([&](auto& ev) {
+                const auto& record = ev->Get()->Record;
+                if (!splitElectsArbiter || attempts.size() != 2 || record.GetTxId() != attempts.back().TxId
+                        || record.GetReadSet().empty()) {
+                    return;
+                }
+                UNIT_ASSERT(record.GetTabletSource() == retryArbiter || record.GetTabletDest() == retryArbiter);
+                senders.insert(record.GetTabletSource());
+                receivers.insert(record.GetTabletDest());
+            });
             if (nonFatalAbort) {
                 replies.Stop().Unblock();
             } else {
@@ -2844,7 +2874,15 @@ Y_UNIT_TEST_SUITE(KqpSinkTx) {
                     [&](const auto& issue) { return issue.GetMessage().contains(path); }), outcome.GetIssues().ToString());
                 UNIT_ASSERT_VALUES_EQUAL(extra.GetLockStats().GetBrokenAsVictim(), 1);
             }
-            CompareYson(nonFatalAbort ? "[[1u;10u];[3000000000u;20u]]" : "[]", readRows());
+            if (splitElectsArbiter) {
+                UNIT_ASSERT(IsIn(current, retryArbiter));
+                const THashSet<ui64> expected(current.begin(), current.end());
+                UNIT_ASSERT_VALUES_EQUAL(senders, expected);
+                UNIT_ASSERT_VALUES_EQUAL(receivers, expected);
+                CompareYson("[[1u;10u];[1100000000u;20u];[2200000000u;30u];[3500000000u;40u]]", readRows());
+            } else {
+                CompareYson(nonFatalAbort ? "[[1u;10u];[3000000000u;20u]]" : "[]", readRows());
+            }
             if (withCdc) {
                 writes.Remove();
                 execute("UPSERT INTO Items (Key, Value) VALUES (1u, 11u), (3000000000u, 21u)",
@@ -3163,6 +3201,7 @@ Y_UNIT_TEST_SUITE(KqpSinkTx) {
     Y_UNIT_TEST(CommitRetrySplit) { CheckDistributedCommitRetry(ECommitRetryCase::Split); }
     Y_UNIT_TEST(CommitRetryMerge) { CheckDistributedCommitRetry(ECommitRetryCase::Merge); }
     Y_UNIT_TEST(CommitRetrySplitAfterNonFatalAbort) { CheckDistributedCommitRetry(ECommitRetryCase::SplitAfterNonFatalAbort); }
+    Y_UNIT_TEST(CommitRetrySplitElectsArbiter) { CheckDistributedCommitRetry(ECommitRetryCase::SplitElectsArbiter); }
     Y_UNIT_TEST(CommitRetrySplitAfterNonFatalAbortWithCdc) {
         return; // TODO: Re-enable once split transfers pending CDC records with locks after a non-fatal abort.
         CheckDistributedCommitRetry(ECommitRetryCase::SplitAfterNonFatalAbortWithCdc);

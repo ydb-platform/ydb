@@ -788,6 +788,47 @@ Y_UNIT_TEST_SUITE(TxManagerCommitRetry) {
         UNIT_ASSERT_VALUES_EQUAL(commit.ShardsInfo.size(), 1);
     }
 
+    Y_UNIT_TEST(RetryDropsArbiterAfterMerge) {
+        auto manager = CreateKqpTransactionManager();
+        manager->SetAllowVolatile(true);
+        const TPathId table(1, 100);
+        const auto initial = MakePartitioning({{10, 10}, {20, 20}, {30, 30}, {40, 40}, {50, Max<ui32>()}}, 1);
+        THashSet<ui64> participants{10, 20, 30, 40, 50};
+        for (ui64 shard : participants) {
+            manager->AddShard(shard, false, "/Root/Table", table, MakeShardMeta(table, initial, shard, 1));
+            manager->AddAction(shard, IKqpTransactionManager::WRITE);
+            UNIT_ASSERT(manager->AddLock(shard, MakeWriteLock(shard, shard)));
+        }
+        manager->StartPrepare(true);
+        const auto first = manager->GetPrepareTransactionInfo();
+        UNIT_ASSERT_VALUES_EQUAL(first.SendingShards, participants);
+        UNIT_ASSERT_VALUES_EQUAL(first.ReceivingShards, participants);
+        UNIT_ASSERT(first.Arbiter && participants.contains(*first.Arbiter));
+        UNIT_ASSERT(!manager->StartCommitAttempt(1, participants));
+
+        // The arbiter is random. Merge it with a neighbour, keeping the right border.
+        TVector<TKeyDesc::TPartitionInfo> merged(initial->begin(), initial->end());
+        auto right = FindIf(merged, [&](const auto& part) { return part.ShardId == *first.Arbiter; });
+        UNIT_ASSERT(right != merged.end());
+        if (right == merged.begin()) {
+            ++right;
+        }
+        participants.erase((right - 1)->ShardId);
+        participants.erase(right->ShardId);
+        participants.insert(60);
+        right->ShardId = 60;
+        merged.erase(right - 1);
+
+        manager->ResetForCommitRetry();
+        const TShardPartitionIndex current(std::make_shared<TPartitioning>(std::move(merged), 2));
+        UNIT_ASSERT(manager->UpdateTableParticipants(table, current, Uint32KeyColumnTypes()));
+        manager->StartPrepare(true);
+        const auto retry = manager->GetPrepareTransactionInfo();
+        UNIT_ASSERT(!retry.Arbiter);
+        UNIT_ASSERT_VALUES_EQUAL(retry.SendingShards, participants);
+        UNIT_ASSERT_VALUES_EQUAL(retry.ReceivingShards, participants);
+    }
+
     TWriteResult MakeResult(ui64 txId, ui64 origin, TWriteResult::EStatus status) {
         TWriteResult result;
         result.SetTxId(txId);

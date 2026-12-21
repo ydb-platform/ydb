@@ -1404,6 +1404,21 @@ Y_UNIT_TEST_SUITE(DataShardLockRows) {
         UNIT_ASSERT_VALUES_EQUAL(test.Pipe.GetOpenTxs(test.TableId).contains(owner.GetLockId()), MayHaveCommittedBefore);
     }
 
+    ui64 CheckPessimisticOwnerAndBlockCompetitor(TRetryableCommitTest& test, const TLockHandle& owner,
+            const TLockHandle& competitor, const TWaitGraphInterceptor& waiting) {
+        const auto skipped = test.LockRows.SendRequest(competitor, test.TableId, TKeysBuilder().Add(1).Build(),
+            [](auto* request) { request->Record.SetSkipLocked(true); });
+        const auto skippedResult = test.LockRows.ExpectResult(skipped);
+        UNIT_ASSERT_VALUES_EQUAL(JoinSeq(",", skippedResult->Record.GetSkippedLockedKeys()), "0");
+        UNIT_ASSERT_VALUES_EQUAL(skippedResult->Record.LockedKeysSize(), 0);
+
+        const auto request = test.LockRows.SendRequest(competitor, test.TableId, TKeysBuilder().Add(1).Build());
+        test.Runtime.WaitFor("competitor blocked on the commit lock", [&] { return !waiting.empty(); });
+        UNIT_ASSERT_VALUES_EQUAL(waiting.begin()->second.LockId, competitor.GetLockId());
+        UNIT_ASSERT_VALUES_EQUAL(waiting.begin()->second.OtherLockId, owner.GetLockId());
+        return request;
+    }
+
     void TestRetryableCommitKeepsPessimisticOwnerUntilFinalVote(TRetryableCommitTest::TDecision::EDecision decision) {
         TPortManager pm;
         auto [runtime, server, sender] = TestCreateServer(pm);
@@ -1414,16 +1429,8 @@ Y_UNIT_TEST_SUITE(DataShardLockRows) {
 
         test.Plan(test.Prepare(1001, lock));
         const auto step = test.WaitForLocalVote();
-        const auto skipped = test.LockRows.SendRequest(competitor, test.TableId, TKeysBuilder().Add(1).Build(),
-            [](auto* request) { request->Record.SetSkipLocked(true); });
-        const auto skippedResult = test.LockRows.ExpectResult(skipped);
-        UNIT_ASSERT_VALUES_EQUAL(JoinSeq(",", skippedResult->Record.GetSkippedLockedKeys()), "0");
-        UNIT_ASSERT_VALUES_EQUAL(skippedResult->Record.LockedKeysSize(), 0);
-
         TWaitGraphInterceptor waiting(runtime);
-        const auto request = test.LockRows.SendRequest(competitor, test.TableId, TKeysBuilder().Add(1).Build());
-        runtime.WaitFor("competitor blocked on the commit lock", [&] { return !waiting.empty(); });
-        UNIT_ASSERT_VALUES_EQUAL(waiting.begin()->second.OtherLockId, owner.GetLockId());
+        const auto request = CheckPessimisticOwnerAndBlockCompetitor(test, owner, competitor, waiting);
 
         // Both final outcomes must wake the waiter while the owner's handle is live.
         test.SendVote(step, decision);
@@ -1440,6 +1447,61 @@ Y_UNIT_TEST_SUITE(DataShardLockRows) {
 
     Y_UNIT_TEST(RetryableCommitReleasesPessimisticOwnerOnCommit) {
         TestRetryableCommitKeepsPessimisticOwnerUntilFinalVote(TRetryableCommitTest::TDecision::DECISION_COMMIT);
+    }
+
+    Y_UNIT_TEST_TWIN(RetryableCommitKeepsPessimisticOwnerBetweenAttempts, Reboot) {
+        TPortManager pm;
+        auto [runtime, server, sender] = TestCreateServer(pm);
+        TRetryableCommitTest test(runtime, server, sender);
+        TLockHandle owner(123, runtime.GetActorSystem(0));
+        TLockHandle competitor(234, runtime.GetActorSystem(0));
+        test.LockRow(owner);
+        const auto lock = test.Flush(owner);
+
+        test.Plan(test.Prepare(1001, lock));
+        test.SendVote(test.WaitForLocalVote(), TRetryableCommitTest::TDecision::DECISION_UNKNOWN,
+            TRetryableCommitTest::TReadSet::FLAG_NO_DATA);
+        test.ExpectResult(TRetryableCommitTest::TWriteResult::STATUS_ABORTED_NOT_FATAL);
+        if (Reboot) {
+            test.Reboot();
+        }
+
+        UNIT_ASSERT(test.Pipe.GetOpenTxs(test.TableId).contains(owner.GetLockId()));
+        TWaitGraphInterceptor waiting(runtime);
+        const auto request = CheckPessimisticOwnerAndBlockCompetitor(test, owner, competitor, waiting);
+        test.Plan(test.Prepare(1002, lock));
+        const auto step = test.WaitForLocalVote();
+        test.LockRows.ExpectNoResult(TDuration::MilliSeconds(100));
+        test.SendVote(step, TRetryableCommitTest::TDecision::DECISION_COMMIT);
+        test.ExpectResult(TRetryableCommitTest::TWriteResult::STATUS_COMPLETED);
+        const auto result = test.LockRows.ExpectResult(request);
+        UNIT_ASSERT_VALUES_EQUAL(JoinSeq(",", result->Record.GetLockedKeys()), "0");
+        UNIT_ASSERT_VALUES_EQUAL(ReadShardedTable(server, "/Root/retryable_commit"), "key = 1, value = 42\n");
+    }
+
+    Y_UNIT_TEST(RetryableCommitKeepsWaiterAcrossNonFatalAbort) {
+        TPortManager pm;
+        auto [runtime, server, sender] = TestCreateServer(pm);
+        TRetryableCommitTest test(runtime, server, sender);
+        TLockHandle owner(123, runtime.GetActorSystem(0));
+        TLockHandle competitor(234, runtime.GetActorSystem(0));
+        const auto lock = test.LockRow(owner);
+
+        test.Plan(test.Prepare(1001, lock));
+        const auto step = test.WaitForLocalVote();
+        TWaitGraphInterceptor waiting(runtime);
+        const auto request = CheckPessimisticOwnerAndBlockCompetitor(test, owner, competitor, waiting);
+        test.SendVote(step, TRetryableCommitTest::TDecision::DECISION_UNKNOWN, TRetryableCommitTest::TReadSet::FLAG_NO_DATA);
+        test.ExpectResult(TRetryableCommitTest::TWriteResult::STATUS_ABORTED_NOT_FATAL);
+        test.LockRows.ExpectNoResult(TDuration::MilliSeconds(100));
+        UNIT_ASSERT(!waiting.empty());
+
+        // Only the fatal decision of T2 releases the waiter registered during T1.
+        test.Plan(test.Prepare(1002, lock));
+        test.SendVote(test.WaitForLocalVote(), TRetryableCommitTest::TDecision::DECISION_ABORT);
+        test.ExpectResult(TRetryableCommitTest::TWriteResult::STATUS_ABORTED);
+        const auto result = test.LockRows.ExpectResult(request);
+        UNIT_ASSERT_VALUES_EQUAL(JoinSeq(",", result->Record.GetLockedKeys()), "0");
     }
 
     Y_UNIT_TEST(RetryableCommitKeepsDeltasAfterRebootAndResendsArbiterDecision) {

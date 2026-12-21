@@ -147,6 +147,15 @@ static TString GetTabletInfoLink(ui64 hiveId, TFullTabletId tabletId) {
     return str;
 }
 
+// Preserve the external proxy prefix when switching to another node's monitoring pages.
+static TString GetNodeMonitoringScript() {
+    return R"___(<script>
+function nodeMonitoringUrl(path) {
+    return window.location.pathname.replace(/\/(?:node\/\d+\/)?tablets\/app(?:\/secure)?\/?$/, path);
+}
+</script>)___";
+}
+
 // Keep Hive configuration separate from the shared monlib table initializers.
 static TString GetHiveTableScript() {
     return R"___(<script>
@@ -2749,7 +2758,7 @@ public:
                    </div>
                </div>
                )___";
-        out << "<script>";
+        out << GetNodeMonitoringScript() << "<script>";
         out << "var hiveId = '" << Self->HiveId << "';";
         out << "var maxReassigns = " << MAX_REASSIGNS_WITHOUT_CONFIRMATION << ";";
         out << "var reassignConfirmationMargin = " << REASSIGN_CONFIRMATION_ERROR_MARGIN << ";";
@@ -3398,7 +3407,7 @@ function kickNode(element, nodeId) {
 
 // node monitoring through the mon proxy, it needs neither the node's host nor its port
 function nodeMonitoringLink(node) {
-    const href = window.location.pathname.replace(/\/(?:node\/\d+\/)?tablets\/app(?:\/secure)?\/?$/, '/node/' + node.Id + '/internal');
+    const href = nodeMonitoringUrl('/node/' + node.Id + '/internal');
     return $('<a>', {href, text: node.Name})[0].outerHTML;
 }
 
@@ -6100,6 +6109,7 @@ public:
         out << "<body>";
         if (Result.Has("error")) {
             out << "<p>Tablet " << TabletId << ": " << EncodeHtmlPcdata(Result["error"].GetStringRobust()) << "</p>";
+            out << GetHivePagesLine(Self->TabletID(), Event.Get());
         } else {
             out << "<h3>Tablet " << TabletId << " " << EncodeHtmlPcdata(Result["Type"].GetStringRobust()) << "</h3>";
             // The same pages the standard tablet page (tablet_flat_executed.cpp) links to.
@@ -7297,14 +7307,20 @@ public:
         out << "<body>";
         if (node == nullptr) {
             out << "<p>Node " << NodeId << " is not known to this Hive.</p>";
+            out << GetHivePagesLine(Self->TabletID(), Event.Get());
         } else {
             out << "<h3>Node " << NodeId << " " << EncodeHtmlPcdata(node->Name) << "</h3>";
-            // node monitoring through the mon proxy (/node/<id>/..., as other Hive-adjacent pages do) and directly on the host (as the Nodes tab does)
-            out << "<p>Node pages: <a href='/node/" << NodeId << "/'>Monitoring</a>"
+            out << GetNodeMonitoringScript();
+            out << "<p id='node-pages'>Node pages: <a href='/node/" << NodeId << "/'>Monitoring</a>"
                 << " | <a href='/node/" << NodeId << "/tablets'>Tablets</a>"
                 << " | <a href='/node/" << NodeId << "/actors/nodewarden'>Node warden</a>"
                 << " | <a href='/node/" << NodeId << "/counters'>Counters</a>";
             out << "</p>";
+            out << R"___(<script>
+document.querySelectorAll('#node-pages a').forEach(function(link) {
+    link.setAttribute('href', nodeMonitoringUrl(link.getAttribute('href')));
+});
+</script>)___";
             out << GetHivePagesLine(Self->TabletID(), Event.Get(), TStringBuilder()
                 << "<a href='?TabletID=" << Self->TabletID() << "&page=Events&kind=node'>All recent node events</a>"
                 << " | <a href='?TabletID=" << Self->TabletID() << "&page=NodeInfo&node=" << NodeId << "&format=json'>JSON</a>");

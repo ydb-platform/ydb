@@ -50,6 +50,9 @@ static std::shared_ptr<NTxProxy::TUploadTypes> BuildTypes(const TUserTable& tabl
         const auto& it = tableInfo.Columns.at(keyColId);
         Ydb::Type type;
         NScheme::ProtoFromTypeInfo(it.Type, type);
+        if (type.has_pg_type()) {
+            type.mutable_pg_type()->set_type_modifier(it.TypeMod);
+        }
         result->emplace_back(it.Name, type);
     }
     for (size_t i = 0; i < buildSettings.columnSize(); i++) {

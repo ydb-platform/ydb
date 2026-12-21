@@ -11,6 +11,8 @@
 #include <ydb/library/generated_columns/row_program.h>
 
 #include <yql/essentials/minikql/mkql_program_builder.h>
+#include <yql/essentials/parser/pg_wrapper/interface/type_desc.h>
+#include <yql/essentials/public/decimal/yql_decimal.h>
 
 #include <library/cpp/testing/unittest/registar.h>
 
@@ -38,13 +40,15 @@ public:
     {}
 
     explicit TFillIfUnsetTest(const TShardedTableOptions& options,
-        const NKikimrSchemeOp::TDefaultExpressionColumnDescription& expression = {})
+        const NKikimrSchemeOp::TDefaultExpressionColumnDescription& expression = {},
+        const NKikimrConfig::TFeatureFlags& featureFlags = {})
         : Server(new TServer(TServerSettings(Ports.GetPort(2134))
             .SetDomainName("Root").SetUseRealThreads(false).SetEnableDataShardVolatileTransactions(true)))
         , Runtime(*Server->GetRuntime())
         , Writer(Runtime.AllocateEdgeActor())
         , Uploader(Runtime.AllocateEdgeActor())
     {
+        Runtime.GetAppData().FeatureFlags.MergeFrom(featureFlags);
         InitRoot(Server, Writer);
         // Supply the active build metadata at the SchemeShard-to-DataShard boundary.
         auto installBuild = Runtime.AddObserver<TEvDataShard::TEvProposeTransaction>([&](auto& ev) {
@@ -420,10 +424,16 @@ public:
         shard.SetUserTable(TableId.PathId, std::move(ready));
     }
 
-    std::unique_ptr<TEvDataShard::TEvReadResult> ReadRows(const TRowVersion& snapshot = {}) {
+    std::unique_ptr<TEvDataShard::TEvReadResult> ReadRows(const TRowVersion& snapshot = {}, const TVector<ui32>& columns = {}) {
         const auto tables = GetTables(Server, Shards.front()).first;
         const auto& description = tables.at("Table").GetDescription();
         auto request = GetBaseReadRequest(TableId, description, ++ReadId, NKikimrDataEvents::FORMAT_CELLVEC, snapshot);
+        if (!columns.empty()) {
+            request->Record.ClearColumns();
+            for (ui32 column : columns) {
+                request->Record.AddColumns(column);
+            }
+        }
         AddFullRangeQuery(*request);
         auto response = SendRead(Server, Shards.front(), request.release(), Writer);
         UNIT_ASSERT(response);
@@ -579,6 +589,94 @@ private:
     }
 };
 
+TString MakeIncrementProgram(TTestActorRuntime& runtime) {
+    NMiniKQL::TScopedAlloc alloc(__LOCATION__);
+    NMiniKQL::TTypeEnvironment types(alloc);
+    NMiniKQL::TProgramBuilder builder(types, *runtime.GetAppData().FunctionRegistry);
+    NMiniKQL::TStructTypeBuilder rowType(types);
+    rowType.Add("a", builder.NewOptionalType(builder.NewDataType(NUdf::EDataSlot::Uint32)));
+    const auto row = builder.Arg(rowType.Build());
+    const auto value = builder.Add(builder.Member(row, "a"), builder.NewOptional(builder.NewDataLiteral<ui32>(1)));
+    return NGeneratedColumns::SerializeRowProgram(row, value, types);
+}
+
+void CheckGeneratedKeyBackfill(const TString& keyType, const TVector<TString>& keys, bool composite) {
+    NKikimrConfig::TFeatureFlags flags;
+    if (keyType.StartsWith("pg")) {
+        flags.SetEnableTablePgTypes(true);
+        flags.SetDisablePgCompatibility(false);
+    }
+    NKikimrSchemeOp::TDefaultExpressionColumnDescription expression;
+    expression.SetStored(true);
+    expression.SetExprText("a + 1");
+    expression.AddDependencyColumnNames("a");
+    auto columns = TShardedTableOptions::DefaultColumns();
+    columns[0].Type = keyType;
+    columns.push_back({"a", "Uint32", false, false});
+    if (composite) {
+        columns.push_back({"part", "Uint32", true, false});
+    }
+    TFillIfUnsetTest test(TShardedTableOptions().Columns(columns), expression, flags);
+    if (keyType.StartsWith("pg")) {
+        const auto& column = test.FirstShard().GetUserTables().at(test.GetTableId().PathId.LocalPathId)->Columns.at(1);
+        UNIT_ASSERT(!column.TypeMod.empty());
+        UNIT_ASSERT(NPg::TypeDescNeedsCoercion(column.Type.GetPgTypeDesc()));
+    }
+
+    using TKey = std::pair<TString, ui32>;
+    using TRows = TMap<TKey, std::pair<ui32, ui32>>;
+    TRows expected;
+    std::vector<TCell> cells;
+    for (size_t i = 0; i < keys.size(); ++i) {
+        const ui32 input = 10 * (i + 1);
+        const ui32 part = i + 1;
+        cells.emplace_back(keys[i].data(), keys[i].size());
+        if (composite) {
+            cells.push_back(TCell::Make(part));
+        }
+        cells.push_back(TCell::Make(input));
+        expected[{keys[i], composite ? part : 0}] = {input, input + 1};
+    }
+    std::vector<ui32> writeColumns = {1};
+    if (composite) {
+        writeColumns.push_back(4);
+    }
+    writeColumns.push_back(3);
+    auto write = MakeWriteRequest(std::nullopt, TWrite::MODE_IMMEDIATE, TWrite::TOperation::OPERATION_UPSERT,
+        test.GetTableId(), writeColumns, cells);
+    const auto writer = test.Runtime.AllocateEdgeActor();
+    test.Runtime.SendToPipe(test.GetShardId(), writer, write.release(), 0, GetPipeConfigWithRetries());
+    WaitForWriteCompleted(test.Runtime, writer);
+
+    auto request = test.MakeDefaultScan(1, TRowVersion::Max());
+    auto* settings = request->Record.MutableColumnBuildSettings();
+    settings->SetBuildIndexId(42);
+    auto* column = settings->mutable_column(0);
+    column->SetColumnId(2);
+    *column->mutable_default_from_expression() = expression;
+    column->SetGeneratedProgram(MakeIncrementProgram(test.Runtime));
+    const auto response = test.SendAndWait(std::move(request));
+    UNIT_ASSERT_VALUES_EQUAL_C(response.GetStatus(), NKikimrIndexBuilder::DONE, response.DebugString());
+    UNIT_ASSERT_VALUES_EQUAL(response.GetMeteringStats().GetUploadRows(), keys.size());
+
+    test.PublishColumnForReads();
+    TVector<ui32> readColumns = {1, 2, 3};
+    if (composite) {
+        readColumns.push_back(4);
+    }
+    const auto rows = test.ReadRows({}, readColumns);
+    TRows actual;
+    for (size_t i = 0; i < rows->GetRowsCount(); ++i) {
+        const auto values = rows->GetCells(i);
+        UNIT_ASSERT_VALUES_EQUAL(values.size(), readColumns.size());
+        UNIT_ASSERT(!values[0].IsNull());
+        const auto key = TString(values[0].Data(), values[0].Size());
+        const ui32 part = composite ? values[3].AsValue<ui32>() : 0;
+        actual[{key, part}] = {values[2].AsValue<ui32>(), values[1].AsValue<ui32>()};
+    }
+    UNIT_ASSERT_C(actual == expected, rows->Record.DebugString());
+}
+
 void CheckDeferredOrdinaryRound(bool completed, bool acceptNewerRound) {
     constexpr ui64 buildId = 42;
     constexpr ui64 txId = 1001;
@@ -731,6 +829,27 @@ Y_UNIT_TEST_SUITE(DataShardFillIfUnset) {
 
     Y_UNIT_TEST_TWIN(DeferredOrdinaryRoundPreservesTerminalResponse, AcceptNewerRound) {
         CheckDeferredOrdinaryRound(true, AcceptNewerRound);
+    }
+
+    Y_UNIT_TEST_TWIN(GeneratedScanPreservesPgKeyTypeMod, CompositeKey) {
+        TVector<TString> keys;
+        const auto* type = NPg::TypeDescFromPgTypeName("pgvarchar");
+        for (const TString& key : {TString("alpha"), TString(CompositeKey ? "alpha" : "beta"), TString("gamma")}) {
+            auto binary = NPg::PgNativeBinaryFromNativeText(key, type);
+            UNIT_ASSERT_C(!binary.Error, binary.Error.GetOrElse(""));
+            keys.push_back(std::move(binary.Str));
+        }
+        CheckGeneratedKeyBackfill("pgvarchar:10", keys, CompositeKey);
+    }
+
+    Y_UNIT_TEST(GeneratedScanPreservesDecimalKey) {
+        TVector<TString> keys;
+        for (const TString& key : {TString("-1.25"), TString("2.50"), TString("3.75")}) {
+            const auto value = NYql::NDecimal::FromString(key, 22, 9);
+            UNIT_ASSERT(NYql::NDecimal::IsNormal(value));
+            keys.emplace_back(reinterpret_cast<const char*>(&value), sizeof(value));
+        }
+        CheckGeneratedKeyBackfill("Decimal", keys, false);
     }
 
     Y_UNIT_TEST_TWIN(GeneratedScanRejectsWrongOwner, Completed) {

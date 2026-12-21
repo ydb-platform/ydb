@@ -24,6 +24,7 @@
 #include <library/cpp/monlib/dynamic_counters/counters.h>
 
 #include <util/generic/scope.h>
+#include <util/string/join.h>
 
 #include <algorithm>
 #include <array>
@@ -12876,8 +12877,6 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         NDDisk::TQueryCredentials Creds;
         std::unordered_map<ui32, TString> ChunkData;
         bool FailNextWritePart = false;
-        // Persist data headers the way a binary without write sequences stores them.
-        bool LegacyHeaders = false;
 
         TPersistentBufferImageWriter(TTestContext& ctx, ui32 pdiskId, ui64 tabletId)
             : Ctx(ctx)
@@ -12911,11 +12910,6 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
             auto& chunk = ChunkData.try_emplace(raw.ChunkIdx, TTestContext::ChunkSize, '\0').first->second;
             UNIT_ASSERT(raw.Offset + bytes <= chunk.size());
             memcpy(chunk.Detach() + raw.Offset, data.data(), bytes);
-            auto* header = reinterpret_cast<NDDisk::TPersistentBufferHeader*>(chunk.Detach() + raw.Offset);
-            if (LegacyHeaders && header->Flags == NDDisk::TPersistentBufferHeader::NONE && header->BatchSize) {
-                header->RecordLsn = 0;
-                SealDataHeader(header);
-            }
         }
 
         void PostWrite(ui64 lsn, const TString& data) {
@@ -13065,22 +13059,16 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
 
     // A record reuses, with the same bytes, a data sector of an erased batch record whose header stays on
     // disk because of a live sibling. The erased record looks intact again, and restore must not prefer it.
-    struct TSectorReuseScenario {
-        // The batch is written without a write sequence. The reuser always is.
-        bool LegacyBatch = false;
-        // Erase with a barrier instead of zeroing the records.
-        bool BarrierErase = false;
-        // The erased record is written again after the reuse.
-        bool Rewrite = false;
-        // The header of the reuser lands outside the batch, as in fragmented space, so that nothing on disk
-        // tells which of the two headers is older.
-        bool DetachedReuserHeader = false;
+    enum class ESectorReuseScenario {
+        ZeroingErase,
+        Rewrite,
+        BarrierErase,
     };
 
-    // Returns which of the erased record and the reuser are restored.
-    TString RestoreAfterSectorReuse(const TSectorReuseScenario& scenario) {
+    void CheckRestoreAfterSectorReuse(ESectorReuseScenario scenario) {
         constexpr ui64 OverwrittenLsn = 1;
-        constexpr ui64 ErasedLsn = 2;
+        // A zeroing erase allows the reuser to have a smaller LSN. A barrier requires a larger one.
+        const ui64 erasedLsn = scenario == ESectorReuseScenario::BarrierErase ? 2 : 9;
         constexpr ui64 SiblingLsn = 3;
         constexpr ui64 BlockerLsn = 4;
         constexpr ui64 ReuserLsn = 5;
@@ -13089,10 +13077,9 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         TPersistentBufferImageWriter writer(ctx, 93, 93);
         const TString payload = MakeData('S', BlockSize);
 
-        writer.LegacyHeaders = scenario.LegacyBatch;
         const auto batch = writer.WriteBatch(BlockerLsn, {
             {OverwrittenLsn, MakeData('O', BlockSize)},
-            {ErasedLsn, payload},
+            {erasedLsn, payload},
             {SiblingLsn, MakeData('L', BlockSize)},
         });
         UNIT_ASSERT_VALUES_EQUAL(batch->Get()->Data.size(), 4 * BlockSize);
@@ -13101,66 +13088,52 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
             const auto filler = writer.Write(lsn, MakeData('W', 8 * BlockSize));
             UNIT_ASSERT_VALUES_UNEQUAL(filler->Get()->ChunkIdx, batch->Get()->ChunkIdx);
         }
-        if (scenario.BarrierErase) {
-            writer.BarrierErase(ErasedLsn);
+        if (scenario == ESectorReuseScenario::BarrierErase) {
+            writer.BarrierErase(erasedLsn);
         } else {
             writer.ZeroingErase(OverwrittenLsn);
-            writer.ZeroingErase(ErasedLsn);
+            writer.ZeroingErase(erasedLsn);
         }
 
-        writer.LegacyHeaders = true;
         const auto reuser = writer.SendWrite(ReuserLsn, payload);
         UNIT_ASSERT_VALUES_EQUAL(reuser->Get()->ChunkIdx, batch->Get()->ChunkIdx);
         UNIT_ASSERT_VALUES_EQUAL(reuser->Get()->Offset, batch->Get()->Offset + BlockSize);
+        const auto batchHeader = WrittenHeader(*batch->Get());
+        UNIT_ASSERT(batchHeader.RecordLsn > 0);
+        UNIT_ASSERT(WrittenHeader(*reuser->Get()).RecordLsn > batchHeader.RecordLsn);
         auto& image = writer.ChunkData.at(batch->Get()->ChunkIdx);
         const TString headerSectorBefore = image.substr(reuser->Get()->Offset, BlockSize);
         writer.Persist(*reuser->Get(), reuser->Get()->Data.size());
         writer.CompleteWrite(*reuser, false);
-        if (scenario.DetachedReuserHeader) {
+        if (scenario == ESectorReuseScenario::BarrierErase) {
+            // Move the header so the first record is intact and only the barrier suppresses it.
             char* chunk = image.Detach();
             memcpy(chunk + TTestContext::ChunkSize - BlockSize, chunk + reuser->Get()->Offset, BlockSize);
             memcpy(chunk + reuser->Get()->Offset, headerSectorBefore.data(), BlockSize);
         }
-        if (scenario.Rewrite) {
-            writer.Write(ErasedLsn, payload);
+        std::set<ui64> expected(fillerLsns.begin(), fillerLsns.end());
+        expected.insert({SiblingLsn, BlockerLsn, ReuserLsn});
+        if (scenario == ESectorReuseScenario::Rewrite) {
+            writer.Write(erasedLsn, payload);
+            expected.insert(erasedLsn);
         }
 
         const TDiskHandle disk2 = RestartPersistentBuffer(ctx, writer.Disk,
-            WrittenHeader(*batch->Get()).PersistentBufferUniqueId, 0, writer.ChunkData);
-        std::set<ui64> lsns = ListPersistentBufferLsns(ctx, disk2, Connect(ctx, disk2.PBServiceId, 93, 1));
-        for (ui64 lsn : {SiblingLsn, BlockerLsn, fillerLsns[0], fillerLsns[1], fillerLsns[2]}) {
-            UNIT_ASSERT_C(lsns.erase(lsn), "lsn " << lsn << " must survive restore");
-        }
-        TStringBuilder restored;
-        for (ui64 lsn : lsns) {
-            restored << (lsn == ErasedLsn ? "erased " : lsn == ReuserLsn ? "reuser " : "unexpected ");
-        }
-        return restored;
+            batchHeader.PersistentBufferUniqueId, 0, writer.ChunkData);
+        const auto lsns = ListPersistentBufferLsns(ctx, disk2, Connect(ctx, disk2.PBServiceId, 93, 1));
+        UNIT_ASSERT_C(lsns == expected, "restored " << JoinSeq(" ", lsns) << ", expected " << JoinSeq(" ", expected));
     }
 
-    Y_UNIT_TEST(PersistentBufferRestoreKeepsLegacyReuserOfErasedSector) {
-        UNIT_ASSERT_VALUES_EQUAL(RestoreAfterSectorReuse({.LegacyBatch = true}), "reuser ");
+    Y_UNIT_TEST(PersistentBufferRestoreKeepsReuserWithSmallerLsn) {
+        CheckRestoreAfterSectorReuse(ESectorReuseScenario::ZeroingErase);
     }
 
-    Y_UNIT_TEST(PersistentBufferRestoreKeepsLegacyRewriteAndReuserOfErasedSector) {
-        UNIT_ASSERT_VALUES_EQUAL(RestoreAfterSectorReuse({.LegacyBatch = true, .Rewrite = true}), "erased reuser ");
+    Y_UNIT_TEST(PersistentBufferRestoreKeepsRewriteAndReuserOfErasedSector) {
+        CheckRestoreAfterSectorReuse(ESectorReuseScenario::Rewrite);
     }
 
-    // The batch is written with a sequence, and an older binary writes the reuser after a rollback.
-    Y_UNIT_TEST(PersistentBufferRestoreKeepsReuserWrittenAfterRollback) {
-        UNIT_ASSERT_VALUES_EQUAL(RestoreAfterSectorReuse({}), "reuser ");
-    }
-
-    // Here only the barrier tells that the batch record is erased.
     Y_UNIT_TEST(PersistentBufferRestoreIgnoresRecordsBehindBarrier) {
-        UNIT_ASSERT_VALUES_EQUAL(
-            RestoreAfterSectorReuse({.BarrierErase = true, .DetachedReuserHeader = true}), "reuser ");
-    }
-
-    // Nothing tells which record is live: restore does not abort and keeps the one with the greater LSN.
-    Y_UNIT_TEST(PersistentBufferRestoreSurvivesUnorderedSectorConflict) {
-        UNIT_ASSERT_VALUES_EQUAL(
-            RestoreAfterSectorReuse({.LegacyBatch = true, .DetachedReuserHeader = true}), "reuser ");
+        CheckRestoreAfterSectorReuse(ESectorReuseScenario::BarrierErase);
     }
 
     // A stale header can point to a chunk that the persistent buffer does not own any more.

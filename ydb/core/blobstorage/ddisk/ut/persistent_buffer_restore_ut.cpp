@@ -37,14 +37,12 @@ namespace {
         for (size_t i : order) {
             candidates.push_back(labeled[i].Candidate);
         }
-        const auto verdicts = SelectRestoredPersistentBufferRecords(candidates);
-        UNIT_ASSERT_VALUES_EQUAL(verdicts.size(), candidates.size());
+        const auto keep = SelectRestoredPersistentBufferRecords(candidates);
+        UNIT_ASSERT_VALUES_EQUAL(keep.size(), candidates.size());
         std::vector<TString> labels;
-        for (size_t i = 0; i < verdicts.size(); ++i) {
-            if (verdicts[i] == EPersistentBufferRestoreVerdict::Keep) {
+        for (size_t i = 0; i < keep.size(); ++i) {
+            if (keep[i]) {
                 labels.push_back(labeled[order[i]].Label);
-            } else if (verdicts[i] == EPersistentBufferRestoreVerdict::Conflict) {
-                labels.push_back("conflict:" + labeled[order[i]].Label);
             }
         }
         std::sort(labels.begin(), labels.end());
@@ -156,6 +154,17 @@ Y_UNIT_TEST_SUITE(TPersistentBufferRestoreTest) {
         }, {});
     }
 
+    // The newer batch left the older header in sector 10. Sector 11 could still contain the
+    // older write's bytes even though they pass the checksum of the newer batch's second record.
+    Y_UNIT_TEST(TornBatchDoesNotRestoreSiblingFromOlderWrite) {
+        CheckEveryScanOrder({
+            Candidate("older", 1, 1, 10, {11}, true),
+            Candidate("torn", 2, 2, 20, {10}, false),
+            Candidate("overlap", 3, 2, 20, {11}, true),
+            Candidate("independent", 4, 2, 20, {21}, true),
+        }, {"independent"});
+    }
+
     Y_UNIT_TEST(BatchSiblingsAreKept) {
         CheckEveryScanOrder({
             Candidate("first", 1, 3, 10, {11, 12}, true),
@@ -163,134 +172,42 @@ Y_UNIT_TEST_SUITE(TPersistentBufferRestoreTest) {
         }, {"first", "second"});
     }
 
-    Y_UNIT_TEST(SequencedHeaderWinsOverLegacyHeader) {
+    // A client can reuse a sector with a smaller LSN. Only the header sequence orders writes.
+    Y_UNIT_TEST(NewerWriteWinsWithSmallerClientLsn) {
         CheckEveryScanOrder({
-            Candidate("legacy", 1, 0, 10, {11}, true),
-            Candidate("sequenced", 1, 5, 20, {21}, true),
-        }, {"sequenced"});
+            Candidate("old", 9, 1, 10, {11}, true),
+            Candidate("reuser", 1, 2, 20, {21, 11}, true),
+        }, {"reuser"});
     }
 
-    // A record written without a sequence after a rollback to an older binary reused the sectors of
-    // erased records whose descriptors stay in a live batch header. Only intact newer records
-    // supersede a legacy record.
-    Y_UNIT_TEST(LegacyRecordKeepsSectorsOfErasedSequencedRecords) {
+    Y_UNIT_TEST(NewestIntactCopyWinsByRecordId) {
         CheckEveryScanOrder({
-            Candidate("erased-first", 1, 5, 10, {11}, false),
-            Candidate("erased-second", 2, 5, 10, {12}, false),
-            Candidate("live", 3, 5, 10, {13}, true),
-            Candidate("legacy", 4, 0, 11, {12}, true),
-        }, {"legacy", "live"});
+            Candidate("old", 1, 1, 10, {11}, true),
+            Candidate("rewrite", 1, 2, 20, {21}, true),
+        }, {"rewrite"});
     }
 
-    // The same key written again without a sequence after an erase of its sequenced record.
-    Y_UNIT_TEST(LegacyRewriteSurvivesErasedSequencedRecord) {
+    Y_UNIT_TEST(SameLsnInDifferentNamespacesIsIndependent) {
+        auto otherTablet = Candidate("tablet", 1, 2, 20, {21}, true);
+        otherTablet.Candidate.Id.TabletId = 2;
+        auto otherGroup = Candidate("group", 1, 3, 30, {31}, true);
+        otherGroup.Candidate.Id.DirectBlockGroupIndex = 1;
         CheckEveryScanOrder({
-            Candidate("erased", 1, 5, 10, {11}, false),
-            Candidate("legacy-rewrite", 1, 0, 20, {21}, true),
-        }, {"legacy-rewrite"});
+            Candidate("original", 1, 1, 10, {11}, true),
+            otherTablet,
+            otherGroup,
+            Candidate("generation", 1, 4, 40, {41}, true, 2),
+        }, {"original", "tablet", "group", "generation"});
     }
 
-    // Two intact legacy copies of a key: one was dropped by an earlier restore, and a newer record wrote
-    // identical bytes into its freed data sector. The dead copy must not hide the live one.
-    // It is reported only if it is read first: otherwise its key is already restored.
-    Y_UNIT_TEST(DeadLegacyCopyDoesNotHideLiveLegacyCopy) {
-        const std::vector<TLabeledCandidate> copies{
-            Candidate("dead-copy", 1, 0, 10, {11}, true),
-            Candidate("live-copy", 1, 0, 20, {21}, true),
-            Candidate("reuser", 2, 5, 12, {11}, true),
-        };
-        UNIT_ASSERT_VALUES_EQUAL(JoinSeq(" ", Select(copies, {0, 1, 2})), "conflict:dead-copy live-copy reuser");
-        UNIT_ASSERT_VALUES_EQUAL(JoinSeq(" ", Select(copies, {1, 0, 2})), "live-copy reuser");
-    }
-
-    // An intact but superseded sequenced copy is dead and does not hide a legacy record: neither by key...
-    Y_UNIT_TEST(SupersededSequencedCopyDoesNotHideLegacyKey) {
+    // Even a superseded write proves that both its key and its sectors were free.
+    Y_UNIT_TEST(SupersededWriteStillSuppressesOlderKeyAndSectors) {
         CheckEveryScanOrder({
-            Candidate("failed", 1, 3, 10, {11}, true),
-            Candidate("erased-retry", 1, 5, 20, {21}, false),
-            Candidate("legacy", 1, 0, 30, {31}, true),
-        }, {"legacy"});
-    }
-
-    // ...nor by a shared sector.
-    Y_UNIT_TEST(SupersededSequencedCopyDoesNotHideLegacySector) {
-        CheckEveryScanOrder({
-            Candidate("failed", 1, 3, 10, {11}, true),
-            Candidate("erased-retry", 1, 5, 20, {21}, false),
-            Candidate("legacy", 2, 0, 30, {11}, true),
-        }, {"legacy"});
-    }
-
-    // Headers without a sequence: a batch record was erased, and a later record took its sectors, so that
-    // the header of the later record sits in a data sector of the batch. That proves which header is older,
-    // although both records are intact because they have identical bytes. Neither the reused data sector
-    // nor the record that reused it has to be the first one.
-    Y_UNIT_TEST(LegacyReuserOwnsSectorOfErasedBatchRecord) {
-        CheckEveryScanOrder({
-            Candidate("overwritten", 1, 0, 10, {11, 12}, false),
-            Candidate("revalidated", 2, 0, 10, {13}, true),
-            Candidate("sibling", 3, 0, 10, {14}, true),
-            Candidate("reuser-sibling", 4, 0, 12, {15}, true),
-            Candidate("reuser", 5, 0, 12, {13}, true),
-        }, {"reuser", "reuser-sibling", "sibling"});
-    }
-
-    // The same when the erased record was written again: the rewrite is kept, not the old copy.
-    Y_UNIT_TEST(LegacyRewriteWinsOverRevalidatedCopy) {
-        CheckEveryScanOrder({
-            Candidate("overwritten", 1, 0, 10, {11}, false),
-            Candidate("revalidated", 2, 0, 10, {12}, true),
-            Candidate("sibling", 3, 0, 10, {13}, true),
-            Candidate("reuser", 4, 0, 11, {12}, true),
-            Candidate("rewrite", 2, 0, 14, {15}, true),
-        }, {"reuser", "rewrite", "sibling"});
-    }
-
-    // The same after a rollback: the older header has a sequence, and the newer one does not.
-    Y_UNIT_TEST(LegacyReuserOwnsSectorOfErasedSequencedRecord) {
-        CheckEveryScanOrder({
-            Candidate("overwritten", 1, 5, 10, {11}, false),
-            Candidate("revalidated", 2, 5, 10, {12}, true),
-            Candidate("sibling", 3, 5, 10, {13}, true),
-            Candidate("reuser", 4, 0, 11, {12}, true),
-        }, {"reuser", "sibling"});
-    }
-
-    // Nothing orders two intact headers without a sequence that share a data sector. Only one of the
-    // records may own it: the one with the greater LSN is more likely live, and the other is reported.
-    Y_UNIT_TEST(UnorderedLegacyRecordsNeverShareDataSector) {
-        CheckEveryScanOrder({
-            Candidate("smaller-lsn", 1, 0, 10, {11}, true),
-            Candidate("greater-lsn", 2, 0, 20, {21, 11}, true),
-        }, {"conflict:smaller-lsn", "greater-lsn"});
-        // LSNs of different generations are not comparable.
-        CheckEveryScanOrder({
-            Candidate("older-generation", 2, 0, 10, {11}, true, 1),
-            Candidate("newer-generation", 1, 0, 20, {11}, true, 2),
-        }, {"conflict:older-generation", "newer-generation"});
-    }
-
-    // After a rollback the header without a sequence may be the newer one. Nothing tells, so it is reported.
-    Y_UNIT_TEST(LegacyRecordLosesDataSectorWithConflict) {
-        CheckEveryScanOrder({
-            Candidate("sequenced", 1, 5, 10, {11}, true),
-            Candidate("legacy", 2, 0, 20, {11}, true),
-        }, {"conflict:legacy", "sequenced"});
-    }
-
-    // Headers written before the sequence existed keep the first valid candidate for a key.
-    Y_UNIT_TEST(LegacyHeadersKeepFirstValidCandidate) {
-        CheckEveryScanOrder({
-            Candidate("torn", 1, 0, 10, {11}, false),
-            Candidate("retry", 1, 0, 20, {21}, true),
-        }, {"retry"});
-
-        const std::vector<TLabeledCandidate> bothValid{
-            Candidate("first", 1, 0, 10, {11}, true),
-            Candidate("second", 1, 0, 20, {21}, true),
-        };
-        UNIT_ASSERT_VALUES_EQUAL(JoinSeq(" ", Select(bothValid, {0, 1})), "first");
-        UNIT_ASSERT_VALUES_EQUAL(JoinSeq(" ", Select(bothValid, {1, 0})), "second");
+            Candidate("old-key", 1, 1, 10, {11}, true),
+            Candidate("old-sector", 2, 2, 20, {21}, true),
+            Candidate("superseded", 1, 3, 30, {31, 21}, true),
+            Candidate("newest", 3, 4, 40, {31}, true),
+        }, {"newest"});
     }
 }
 

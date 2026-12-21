@@ -685,6 +685,9 @@ namespace NKikimr::NDDisk {
                     PersistentBufferBarriersManager.AddErase(header, chunkIdx, sectorIdx);
                     continue;
                 }
+                if (!header->RecordLsn) {
+                    continue;
+                }
                 // New data headers must order after every data header on disk, including the ones
                 // that restore drops.
                 PersistentBufferWriteSequence = Max(PersistentBufferWriteSequence, header->RecordLsn);
@@ -755,26 +758,23 @@ namespace NKikimr::NDDisk {
             for (auto& candidate : PersistentBufferRestoreRecords) {
                 const auto& id = candidate.Id;
                 // Without an ownership marker, remnants of a retired registration are not live data.
-                // An erased record must not take the place of a live one, so erases go before the selection.
                 candidate.Valid = PersistentBufferBarriersManager.HasBarrier(id.TabletId, id.DirectBlockGroupIndex)
                     && !PersistentBufferBarriersManager.IsErased(id)
                     && isRestoredRecordValid(candidate.Record);
             }
             PersistentBufferDataSectorChecksums.clear();
-            const auto verdicts = SelectRestoredPersistentBufferRecords(PersistentBufferRestoreRecords);
-            for (const auto verdict : verdicts) {
+            const auto live = SelectRestoredPersistentBufferRecords(PersistentBufferRestoreRecords);
+            for (bool keep : live) {
                 // Free the candidates on the way: with millions of records they take gigabytes.
                 auto candidate = std::move(PersistentBufferRestoreRecords.front());
                 PersistentBufferRestoreRecords.pop_front();
                 const auto& id = candidate.Id;
                 auto& record = candidate.Record;
-                if (verdict != EPersistentBufferRestoreVerdict::Keep) {
+                if (!keep) {
                     if (candidate.Valid) {
-                        const bool conflict = verdict == EPersistentBufferRestoreVerdict::Conflict;
-                        YDB_LOG_COMP(conflict ? PRI_ERROR : PRI_DEBUG, NKikimrServices::BS_PERSISTENT_BUFFER, "TDDiskActor::StartRestorePersistentBuffer dropped an intact record",
+                        YDB_LOG_DEBUG_COMP(NKikimrServices::BS_PERSISTENT_BUFFER, "TDDiskActor::StartRestorePersistentBuffer dropped an intact record",
                             {"marker", "BSPB"},
                             {"PBufferId", SelfId()},
-                            {"reason", (conflict ? "shares a data sector with a restored record, their order is unknown" : "superseded")},
                             {"tabletId", id.TabletId},
                             {"generation", id.Generation},
                             {"directBlockGroupIndex", id.DirectBlockGroupIndex},

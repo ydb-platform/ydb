@@ -1316,7 +1316,7 @@ protected:
         QuitCounter.BlockB();
         TString fullInfo = TStringBuilder() << IoContext->GetPDiskInfo() << info;
         if (PCtx) {
-            PCtx->ActorSystem->Send(PCtx->PDiskActor, new TEvDeviceError(fullInfo));
+            PCtx->ActorSystem->Send(PCtx->PDiskActor, NActors::NewEvent<TEvDeviceError>(fullInfo));
         } else {
             Y_FAIL_S(fullInfo);
         }
@@ -1482,7 +1482,7 @@ class TCachedBlockDevice : public TRealBlockDevice {
             if (currentIt == CurrentReads.end()) {
                 auto ptr = std::make_shared<TCachedReadCompletion>(*this, read.Data, read.Size, read.Offset, read.ReqId);
                 CurrentReads[read.Offset] = ptr;
-                PCtx->ActorSystem->Send(PCtx->PDiskActor, new TEvReadLogContinue(read.Data, read.Size, read.Offset, ptr, read.ReqId));
+                PCtx->ActorSystem->Send(PCtx->PDiskActor, NActors::NewEvent<TEvReadLogContinue>(read.Data, read.Size, read.Offset, ptr, read.ReqId));
                 ReadsInFly++;
                 if (ReadsInFly >= MaxReadsInFly) {
                     return;

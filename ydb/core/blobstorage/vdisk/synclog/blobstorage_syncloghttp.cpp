@@ -35,9 +35,9 @@ namespace NKikimr {
                 Become(&TThis::StateFunc);
                 // obtain snapshot
                 const bool introspection = true;
-                ctx.Send(KeeperId, new TEvSyncLogSnapshot(introspection));
+                ctx.Send(KeeperId, NActors::NewEvent<TEvSyncLogSnapshot>(introspection));
                 // obtain nodes list
-                ctx.Send(GetNameserviceActorId(), new TEvInterconnect::TEvListNodes());
+                ctx.Send(GetNameserviceActorId(), NActors::NewEvent<TEvInterconnect::TEvListNodes>());
             }
 
             void Handle(TEvSyncLogSnapshotResult::TPtr &ev, const TActorContext &ctx) {
@@ -88,8 +88,8 @@ namespace NKikimr {
                 }
                 str << "\n";
 
-                ctx.Send(Ev->Sender, new NMon::TEvHttpInfoRes(str.Str(), TDbMon::SyncLogId));
-                ctx.Send(NotifyId, new TEvents::TEvCompleted());
+                ctx.Send(Ev->Sender, NActors::NewEvent<NMon::TEvHttpInfoRes>(str.Str(), TDbMon::SyncLogId));
+                ctx.Send(NotifyId, NActors::NewEvent<TEvents::TEvCompleted>());
                 Die(ctx);
             }
 

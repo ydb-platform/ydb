@@ -183,14 +183,14 @@ namespace NKikimr::NDDisk {
             reply->AddSegmentResult(input.Status, input.ErrorReason);
         }
         Counters.Interface.Sync.Reply(!hasErrors);
-        auto h = std::make_unique<IEventHandle>(write.Reply.OriginalRequester, SelfId(), reply.release(),
+        TAutoPtr<IEventHandle> h = IEventHandle::Create(write.Reply.OriginalRequester, SelfId(), reply.release(),
             0, write.Reply.Cookie, nullptr, write.Span.GetTraceId());
         if (write.Reply.InterconnectSession) {
             h->Rewrite(TEvInterconnect::EvForward, write.Reply.InterconnectSession);
         }
         write.Span.End();
         SyncsInFlight.erase(sync.Id);
-        TActivationContext::Send(h.release());
+        TActivationContext::Send(h);
     }
 
     void TDDiskActor::QueueSync(ui64 id) {

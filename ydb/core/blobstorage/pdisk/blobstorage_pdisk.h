@@ -1906,7 +1906,7 @@ struct TEvCutLog : TEventLocal<TEvCutLog, TEvBlobStorage::EvCutLog> {
     {}
 
     TEvCutLog *Clone() const {
-        return new TEvCutLog(Owner, OwnerRound, FreeUpToLsn,
+        return NActors::NewEvent<TEvCutLog>(Owner, OwnerRound, FreeUpToLsn,
                 LogSizeChunks, OwnedLogChunks, YellowZoneChunks, RedZoneChunks);
     }
 

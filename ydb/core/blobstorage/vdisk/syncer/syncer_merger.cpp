@@ -230,7 +230,7 @@ class TIndexMergerActor : public TActorBootstrapped<TIndexMergerActor> {
             {"marker", "BSFS03"},
             {"type", (ui64)type});
 
-        auto msg = std::make_unique<NPDisk::TEvChunkReserve>(
+        auto msg = NActors::MakeEventUnique<NPDisk::TEvChunkReserve>(
             PDiskCtx->Dsk->Owner,
             PDiskCtx->Dsk->OwnerRound,
             1);
@@ -343,14 +343,13 @@ class TIndexMergerActor : public TActorBootstrapped<TIndexMergerActor> {
         BlockMerger.EndOfStream(vdiskId);
         BarrierMerger.EndOfStream(vdiskId);
 
-        auto msg = std::make_unique<TEvSyncerFullSyncDiskCancelled>(vdiskId, sync.Current);
-        Send(SchedulerActorId, msg.release());
+        Send(SchedulerActorId, NActors::NewEvent<TEvSyncerFullSyncDiskCancelled>(vdiskId, sync.Current));
 
         Progress();
     }
 
     void NotifySchedulerAndDie() {
-        auto msg = std::make_unique<TEvSyncerFullSyncFinished>();
+        auto msg = NActors::MakeEventUnique<TEvSyncerFullSyncFinished>();
         for (const auto& [vDiskId, sync] : Syncs) {
             if (sync.Cancelled) {
                 continue;
@@ -412,7 +411,7 @@ class TIndexMergerActor : public TActorBootstrapped<TIndexMergerActor> {
         }
 
         if (!data.empty()) {
-            auto msg = std::make_unique<TEvLocalSyncData>(vDiskId, syncState, data);
+            auto msg = NActors::MakeEventUnique<TEvLocalSyncData>(vDiskId, syncState, data);
             msg->UnpackData(VCtx);
 
             if (msg->Extracted.LogoBlobs && !msg->Extracted.LogoBlobs->Empty()) {

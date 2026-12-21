@@ -156,7 +156,7 @@ namespace NBalancing {
                         {"marker", "BSVB04"},
                         {"collected", cnt},
                         {"passed", timer.Passed()});
-                    Send(SelfId(), new NActors::TEvents::TEvWakeup());
+                    Send(SelfId(), NActors::NewEvent<NActors::TEvents::TEvWakeup>());
                     return;
                 }
 
@@ -248,7 +248,7 @@ namespace NBalancing {
                 {"marker", "BSVB01"},
                 {"selfId", SelfId()},
                 {"PDiskId", Ctx->VDiskCfg->BaseInfo.PDiskId});
-            Send(MakeBlobStorageReplBrokerID(), new TEvQueryReplToken(Ctx->VDiskCfg->BaseInfo.PDiskId), NActors::IEventHandle::FlagTrackDelivery);
+            Send(MakeBlobStorageReplBrokerID(), NActors::NewEvent<TEvQueryReplToken>(Ctx->VDiskCfg->BaseInfo.PDiskId), NActors::IEventHandle::FlagTrackDelivery);
             RequestedReplToken = true;
         }
 
@@ -293,7 +293,7 @@ namespace NBalancing {
             if (BatchManager.IsBatchCompleted()) {
                 Y_VERIFY_DEBUG_S(AquiredReplToken, Ctx->VCtx->VDiskLogPrefix);
                 AquiredReplToken = false;
-                Send(MakeBlobStorageReplBrokerID(), new TEvReleaseReplToken);
+                Send(MakeBlobStorageReplBrokerID(), NActors::NewEvent<TEvReleaseReplToken>());
 
                 ContinueBalancing();
             }
@@ -380,7 +380,7 @@ namespace NBalancing {
                 {"tryDeleteParts", TryDeleteParts.Data.size()},
                 {"secondsBeforeNextLaunch", timeoutBeforeNextLaunch.Seconds()});
 
-            TlsActivationContext->Schedule(timeoutBeforeNextLaunch, new IEventHandle(Ctx->SkeletonId, SelfId(), new TEvStartBalancing()));
+            TlsActivationContext->Schedule(timeoutBeforeNextLaunch, IEventHandle::Create(Ctx->SkeletonId, SelfId(), NActors::NewEvent<TEvStartBalancing>()));
             PassAway();
         }
 
@@ -388,7 +388,7 @@ namespace NBalancing {
             // the broker does not track dead actors: a token granted or requested here and not released blocks
             // replication and balancing of every VDisk on this PDisk
             if (RequestedReplToken || AquiredReplToken) {
-                Send(MakeBlobStorageReplBrokerID(), new TEvReleaseReplToken);
+                Send(MakeBlobStorageReplBrokerID(), NActors::NewEvent<TEvReleaseReplToken>());
                 RequestedReplToken = false;
                 AquiredReplToken = false;
             }
@@ -438,7 +438,7 @@ namespace NBalancing {
             It.SeekToFirst();
             ++Ctx->MonGroup.BalancingIterations();
             SendCheckVDisksStatusRequests();
-            Schedule(TDuration::Seconds(10), new NActors::TEvents::TEvWakeup());
+            Schedule(TDuration::Seconds(10), NActors::NewEvent<NActors::TEvents::TEvWakeup>());
         }
     };
 

@@ -136,7 +136,7 @@ namespace NKikimr::NDDisk {
 
         if (ev->InterconnectSession && SubscribedInterconnectSessions.insert(ev->InterconnectSession).second) {
             // the session reports its loss with TEvNodeDisconnected, or the subscription comes back undelivered
-            Send(ev->InterconnectSession, new TEvents::TEvSubscribe, IEventHandle::FlagTrackDelivery);
+            Send(ev->InterconnectSession, NActors::NewEvent<TEvents::TEvSubscribe>(), IEventHandle::FlagTrackDelivery);
         }
     }
 
@@ -394,11 +394,11 @@ namespace NKikimr::NDDisk {
     }
 
     void TDDiskActor::SendReply(const IEventHandle& queryEv, std::unique_ptr<IEventBase> replyEv) const {
-        auto h = std::make_unique<IEventHandle>(queryEv.Sender, SelfId(), replyEv.release(), 0, queryEv.Cookie);
+        TAutoPtr<IEventHandle> h = IEventHandle::Create(queryEv.Sender, SelfId(), replyEv.release(), 0, queryEv.Cookie);
         if (queryEv.InterconnectSession) {
             h->Rewrite(TEvInterconnect::EvForward, queryEv.InterconnectSession);
         }
-        TActivationContext::Send(h.release());
+        TActivationContext::Send(h);
     }
 
 } // NKikimr::NDDisk

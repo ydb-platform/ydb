@@ -116,8 +116,7 @@ void TChunkRead::Abort(TActorSystem* actorSystem) {
         Y_VERIFY(!IsReplied);
         TStringStream error;
         error << "ReqId# " << ReqId << " ChunkRead is deleted because of PDisk stoppage";
-        THolder<NPDisk::TEvChunkReadResult> result = MakeHolder
-            <NPDisk::TEvChunkReadResult>(NKikimrProto::ERROR,
+        THolder<NPDisk::TEvChunkReadResult> result = NActors::MakeEventHolder<NPDisk::TEvChunkReadResult>(NKikimrProto::ERROR,
                     ChunkIdx, Offset, Cookie,
                     NKikimrBlobStorage::StatusIsValid, error.Str());
         result->Data.SetDebugInfoGenerator(std::move(DebugInfoGenerator));

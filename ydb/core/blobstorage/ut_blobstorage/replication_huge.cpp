@@ -40,7 +40,7 @@ void DoTestCase(const TReplTestSettings& settings) {
     auto checkBlob = [&] {
         TActorId edge = env.Runtime->AllocateEdgeActor(env.Settings.ControllerNodeId);
         env.Runtime->WrapInActorContext(edge, [&] {
-            SendToBSProxy(edge, groupId, new TEvBlobStorage::TEvGet(id, 0, 0, TInstant::Max(),
+            SendToBSProxy(edge, groupId, NActors::NewEvent<TEvBlobStorage::TEvGet>(id, 0, 0, TInstant::Max(),
                 NKikimrBlobStorage::EGetHandleClass::FastRead));
         });
         auto res = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvGetResult>(edge);
@@ -86,7 +86,7 @@ void DoTestCase(const TReplTestSettings& settings) {
         auto* vdiskTypes = request->Record.MutableConfig()->MutableBlobStorageConfig()->MutableVDiskPerformanceSettings()->MutableVDiskTypes();
         vdiskTypes->Add(std::move(perfConfig));
 
-        env.Runtime->Send(new IEventHandle(NConsole::MakeConfigsDispatcherID(nodeId), edge, request.Release()), nodeId);
+        env.Runtime->Send(IEventHandle::Create(NConsole::MakeConfigsDispatcherID(nodeId), edge, request.Release()), nodeId);
         Y_ABORT_UNLESS(env.Runtime->WaitForEdgeActorEvent({edge})->CastAsLocal<NConsole::TEvConsole::TEvConfigNotificationResponse>());
 
         env.Runtime->Send(detainedEv.release(), nodeId);

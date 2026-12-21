@@ -56,7 +56,7 @@ namespace NKikimr {
               hullLogCtx->SyncLogId, hullLogCtx->HugeKeeperId, std::move(syncLogMsg),
               std::move(hugeKeeperNotice));
 
-        return std::make_unique<NPDisk::TEvLog>(hullLogCtx->PDiskCtx->Dsk->Owner,
+        return NActors::MakeEventUnique<NPDisk::TEvLog>(hullLogCtx->PDiskCtx->Dsk->Owner,
                                   hullLogCtx->PDiskCtx->Dsk->OwnerRound,
                                   signature,
                                   TRcBuf(data), //FIXME(innokentii) wrapping
@@ -79,7 +79,7 @@ namespace NKikimr {
         auto callback = std::make_unique<THullCallback>(seg, hullLogCtx->VCtx, hullLogCtx->SkeletonId,
               hullLogCtx->SyncLogId, TActorId(), std::move(syncLogMsg), nullptr);
 
-        return std::make_unique<NPDisk::TEvLog>(hullLogCtx->PDiskCtx->Dsk->Owner,
+        return NActors::MakeEventUnique<NPDisk::TEvLog>(hullLogCtx->PDiskCtx->Dsk->Owner,
                                   hullLogCtx->PDiskCtx->Dsk->OwnerRound,
                                   signature,
                                   commitRecord,
@@ -102,7 +102,7 @@ namespace NKikimr {
               hullLogCtx->SyncLogId, hullLogCtx->HugeKeeperId, std::move(syncLogMsg),
               std::move(hugeKeeperNotice));
 
-        return std::make_unique<NPDisk::TEvLog>(hullLogCtx->PDiskCtx->Dsk->Owner,
+        return NActors::MakeEventUnique<NPDisk::TEvLog>(hullLogCtx->PDiskCtx->Dsk->Owner,
                                   hullLogCtx->PDiskCtx->Dsk->OwnerRound,
                                   signature,
                                   data,
@@ -125,7 +125,7 @@ namespace NKikimr {
         auto callback = std::make_unique<THullCallback>(seg, hullLogCtx->VCtx, hullLogCtx->SkeletonId,
               hullLogCtx->SyncLogId, TActorId(), std::move(syncLogMsg), nullptr);
 
-        return std::make_unique<NPDisk::TEvLog>(hullLogCtx->PDiskCtx->Dsk->Owner,
+        return NActors::MakeEventUnique<NPDisk::TEvLog>(hullLogCtx->PDiskCtx->Dsk->Owner,
                                   hullLogCtx->PDiskCtx->Dsk->OwnerRound,
                                   signature,
                                   commitRecord,

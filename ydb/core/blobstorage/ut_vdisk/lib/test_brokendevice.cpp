@@ -50,12 +50,12 @@ protected:
 
         void GoodState_BrakeDevice(const TActorContext &ctx) {
             Y_UNUSED(ctx);
-            ctx.Send(PDiskId, new NPDisk::TEvYardControl(NPDisk::TEvYardControl::Brake, nullptr));
+            ctx.Send(PDiskId, NActors::NewEvent<NPDisk::TEvYardControl>(NPDisk::TEvYardControl::Brake, nullptr));
         }
 
         void BrokenState_Put(const TActorContext &ctx) {
             Send(ctx);
-            ctx.Schedule(TDuration::MilliSeconds(100), new TEvents::TEvWakeup());
+            ctx.Schedule(TDuration::MilliSeconds(100), NActors::NewEvent<TEvents::TEvWakeup>());
         }
     };
 

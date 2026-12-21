@@ -48,7 +48,7 @@ class TMetadataActor : public TActor<TMetadataActor> {
 
         TLsnSeg seg = LogCtx->LsnMngr->AllocLsnForLocalUse();
 
-        auto msg = std::make_unique<NPDisk::TEvLog>(LogCtx->PDiskCtx->Dsk->Owner,
+        auto msg = NActors::MakeEventUnique<NPDisk::TEvLog>(LogCtx->PDiskCtx->Dsk->Owner,
             LogCtx->PDiskCtx->Dsk->OwnerRound, TLogSignature::SignatureMetadata,
             commitRecord, data, seg, nullptr, TWriteSource::MetadataCommit,
             NPDisk::TEvLog::TCallback());
@@ -61,7 +61,7 @@ class TMetadataActor : public TActor<TMetadataActor> {
     void Handle(TEvCommitVDiskMetadata::TPtr& ev) {
         if (!LogCtx->WriteMetadata) {
             const auto status = ev->Get()->ElectionState ? NKikimrProto::ERROR : NKikimrProto::OK;
-            Send(ev->Sender, new TEvCommitVDiskMetadataDone(status), 0, ev->Cookie);
+            Send(ev->Sender, NActors::NewEvent<TEvCommitVDiskMetadataDone>(status), 0, ev->Cookie);
             return;
         }
 
@@ -78,10 +78,10 @@ class TMetadataActor : public TActor<TMetadataActor> {
         if (ev->Get()->Status == NKikimrProto::OK) {
             CurEntryPointLsn = ev->Get()->Results.back().Lsn;
             if (inFlightCommit) {
-                Send(inFlightCommit->Sender, new TEvCommitVDiskMetadataDone(NKikimrProto::OK), 0,
+                Send(inFlightCommit->Sender, NActors::NewEvent<TEvCommitVDiskMetadataDone>(NKikimrProto::OK), 0,
                     inFlightCommit->Cookie);
             }
-            Send(LogCtx->LogCutterId, new TEvVDiskCutLog(TEvVDiskCutLog::Metadata, CurEntryPointLsn));
+            Send(LogCtx->LogCutterId, NActors::NewEvent<TEvVDiskCutLog>(TEvVDiskCutLog::Metadata, CurEntryPointLsn));
             if (!PendingCommits.empty() || CurEntryPointLsn < DeferredCutLsn) {
                 WriteEntryPoint();
             }

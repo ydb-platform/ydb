@@ -19,7 +19,7 @@ Y_UNIT_TEST_SUITE(TPDiskRaces) {
         const TVDiskID secondVDisk(2, 1, 0, 0, 0);
         for (const auto& vdisk : {firstVDisk, secondVDisk}) {
             testCtx.TestResponse<NPDisk::TEvYardInitResult>(
-                new NPDisk::TEvYardInit(2, vdisk, testCtx.TestCtx.PDiskGuid), NKikimrProto::OK);
+                NActors::NewEvent<NPDisk::TEvYardInit>(2, vdisk, testCtx.TestCtx.PDiskGuid), NKikimrProto::OK);
         }
 
         auto* pdisk = testCtx.GetPDisk();
@@ -77,7 +77,7 @@ Y_UNIT_TEST_SUITE(TPDiskRaces) {
             const TString data = PrepareData(4096);
 
             auto logNoTest = [&](TVDiskMock& mock, NPDisk::TCommitRecord rec) {
-                auto evLog = MakeHolder<NPDisk::TEvLog>(mock.PDiskParams->Owner, mock.PDiskParams->OwnerRound, 0, TRcBuf(PrepareData(1)),
+                auto evLog = NActors::MakeEventHolder<NPDisk::TEvLog>(mock.PDiskParams->Owner, mock.PDiskParams->OwnerRound, 0, TRcBuf(PrepareData(1)),
                         mock.GetLsnSeg(), nullptr);
                 evLog->Signature.SetCommitRecord();
                 evLog->CommitRecord = std::move(rec);
@@ -102,7 +102,7 @@ Y_UNIT_TEST_SUITE(TPDiskRaces) {
             while (mock.Chunks[EChunkState::COMMITTED].size() > 0) {
                 auto it = mock.Chunks[EChunkState::COMMITTED].begin();
                 for (ui32 i = 0; i < inflight; ++i) {
-                    testCtx.Send(new NPDisk::TEvChunkWrite(mock.PDiskParams->Owner, mock.PDiskParams->OwnerRound,
+                    testCtx.Send(NActors::NewEvent<NPDisk::TEvChunkWrite>(mock.PDiskParams->Owner, mock.PDiskParams->OwnerRound,
                         *it, 0, new NPDisk::TEvChunkWrite::TAlignedParts(TString(data)), nullptr, false, 0));
                 }
                 NPDisk::TCommitRecord rec;
@@ -112,10 +112,10 @@ Y_UNIT_TEST_SUITE(TPDiskRaces) {
             }
             mock.Chunks[EChunkState::COMMITTED].clear();
 
-            testCtx.Send(new NPDisk::TEvHarakiri(mock.PDiskParams->Owner, mock.PDiskParams->OwnerRound));
+            testCtx.Send(NActors::NewEvent<NPDisk::TEvHarakiri>(mock.PDiskParams->Owner, mock.PDiskParams->OwnerRound));
 
             for (ui32 c = 0, i = 0; i < 300; c = (c + 1) % mocks.size(), ++i) {
-                testCtx.Send(new NPDisk::TEvChunkReserve(mocks[c].PDiskParams->Owner, mocks[c].PDiskParams->OwnerRound, 1));
+                testCtx.Send(NActors::NewEvent<NPDisk::TEvChunkReserve>(mocks[c].PDiskParams->Owner, mocks[c].PDiskParams->OwnerRound, 1));
                 THolder<NPDisk::TEvChunkReserveResult> evRes = testCtx.Recv<NPDisk::TEvChunkReserveResult>();
                 if (!evRes || evRes->Status != NKikimrProto::OK) {
                     break;
@@ -155,7 +155,7 @@ Y_UNIT_TEST_SUITE(TPDiskRaces) {
             const TString data = PrepareData(4096);
 
             auto logNoTest = [&](TVDiskMock& mock, NPDisk::TCommitRecord rec) {
-                auto evLog = MakeHolder<NPDisk::TEvLog>(mock.PDiskParams->Owner, mock.PDiskParams->OwnerRound, 0, TRcBuf(PrepareData(1)),
+                auto evLog = NActors::MakeEventHolder<NPDisk::TEvLog>(mock.PDiskParams->Owner, mock.PDiskParams->OwnerRound, 0, TRcBuf(PrepareData(1)),
                         mock.GetLsnSeg(), nullptr);
                 evLog->Signature.SetCommitRecord();
                 evLog->CommitRecord = std::move(rec);
@@ -164,14 +164,14 @@ Y_UNIT_TEST_SUITE(TPDiskRaces) {
 
             auto sendManyReads = [&](TVDiskMock& mock, TChunkIdx chunk, ui32 number, ui64& cookie) {
                 for (ui32 i = 0; i < number; ++i) {
-                    testCtx.Send(new NPDisk::TEvChunkRead(mock.PDiskParams->Owner, mock.PDiskParams->OwnerRound,
+                    testCtx.Send(NActors::NewEvent<NPDisk::TEvChunkRead>(mock.PDiskParams->Owner, mock.PDiskParams->OwnerRound,
                         chunk, 0, data.size(), 0, (void*)(cookie++)));
                 }
             };
 
             auto sendManyWrites = [&](TVDiskMock& mock, TChunkIdx chunk, ui32 number, ui64& cookie) {
                 for (ui32 i = 0; i < number; ++i) {
-                    testCtx.Send(new NPDisk::TEvChunkWrite(mock.PDiskParams->Owner, mock.PDiskParams->OwnerRound,
+                    testCtx.Send(NActors::NewEvent<NPDisk::TEvChunkWrite>(mock.PDiskParams->Owner, mock.PDiskParams->OwnerRound,
                         chunk, 0, new NPDisk::TEvChunkWrite::TAlignedParts(TString(data)), (void*)(cookie++), false, 0));
                 }
             };
@@ -186,7 +186,7 @@ Y_UNIT_TEST_SUITE(TPDiskRaces) {
             {
                 auto& chunkIds = mock.Chunks[EChunkState::COMMITTED];
                 for (auto it = chunkIds.begin(); it != chunkIds.end(); ++it) {
-                    testCtx.TestResponse<NPDisk::TEvChunkWriteResult>(new NPDisk::TEvChunkWrite(mock.PDiskParams->Owner, mock.PDiskParams->OwnerRound,
+                    testCtx.TestResponse<NPDisk::TEvChunkWriteResult>(NActors::NewEvent<NPDisk::TEvChunkWrite>(mock.PDiskParams->Owner, mock.PDiskParams->OwnerRound,
                         *it, 0, new NPDisk::TEvChunkWrite::TAlignedParts(TString(data)), (void*)10, false, 0),
                         NKikimrProto::OK);
                 }
@@ -223,7 +223,7 @@ Y_UNIT_TEST_SUITE(TPDiskRaces) {
                 }
             }
             for (ui32 i = 0; i < reservedChunks; ++i) {
-                testCtx.TestResponse<NPDisk::TEvChunkForgetResult>(new NPDisk::TEvChunkForget(mock.PDiskParams->Owner, mock.PDiskParams->OwnerRound),
+                testCtx.TestResponse<NPDisk::TEvChunkForgetResult>(NActors::NewEvent<NPDisk::TEvChunkForget>(mock.PDiskParams->Owner, mock.PDiskParams->OwnerRound),
                         NKikimrProto::OK);
             }
         }
@@ -251,7 +251,7 @@ Y_UNIT_TEST_SUITE(TPDiskRaces) {
             const TString data = PrepareData(4096);
 
             auto logNoTest = [&](TVDiskMock& mock, NPDisk::TCommitRecord rec) {
-                auto evLog = MakeHolder<NPDisk::TEvLog>(mock.PDiskParams->Owner, mock.PDiskParams->OwnerRound, 0, TRcBuf(PrepareData(1)),
+                auto evLog = NActors::MakeEventHolder<NPDisk::TEvLog>(mock.PDiskParams->Owner, mock.PDiskParams->OwnerRound, 0, TRcBuf(PrepareData(1)),
                         mock.GetLsnSeg(), nullptr);
                 evLog->Signature.SetCommitRecord();
                 evLog->CommitRecord = std::move(rec);
@@ -276,7 +276,7 @@ Y_UNIT_TEST_SUITE(TPDiskRaces) {
             while (mock.Chunks[EChunkState::COMMITTED].size() > 0) {
                 auto it = mock.Chunks[EChunkState::COMMITTED].begin();
                 for (ui32 i = 0; i < inflight; ++i) {
-                    testCtx.Send(new NPDisk::TEvChunkWrite(mock.PDiskParams->Owner, mock.PDiskParams->OwnerRound,
+                    testCtx.Send(NActors::NewEvent<NPDisk::TEvChunkWrite>(mock.PDiskParams->Owner, mock.PDiskParams->OwnerRound,
                         *it, 0, new NPDisk::TEvChunkWrite::TAlignedParts(TString(data)), nullptr, false, 0));
                 }
                 NPDisk::TCommitRecord rec;
@@ -287,10 +287,10 @@ Y_UNIT_TEST_SUITE(TPDiskRaces) {
             }
             mock.Chunks[EChunkState::COMMITTED].clear();
 
-            testCtx.Send(new NPDisk::TEvHarakiri(mock.PDiskParams->Owner, mock.PDiskParams->OwnerRound));
+            testCtx.Send(NActors::NewEvent<NPDisk::TEvHarakiri>(mock.PDiskParams->Owner, mock.PDiskParams->OwnerRound));
 
             for (ui32 c = 0, i = 0; i < 300; c = (c + 1) % mocks.size(), ++i) {
-                testCtx.Send(new NPDisk::TEvChunkReserve(mocks[c].PDiskParams->Owner, mocks[c].PDiskParams->OwnerRound, 1));
+                testCtx.Send(NActors::NewEvent<NPDisk::TEvChunkReserve>(mocks[c].PDiskParams->Owner, mocks[c].PDiskParams->OwnerRound, 1));
                 THolder<NPDisk::TEvChunkReserveResult> evRes = testCtx.Recv<NPDisk::TEvChunkReserveResult>();
                 if (!evRes || evRes->Status != NKikimrProto::OK) {
                     break;
@@ -344,7 +344,7 @@ Y_UNIT_TEST_SUITE(TPDiskRaces) {
             ui32 i = RandomNumber(vdisksNum);
             ui32 action = RandomNumber<ui32>(10);
             if (action != 0 && mocks[i].PDiskParams) {
-                auto evLog = MakeHolder<NPDisk::TEvLog>(mocks[i].PDiskParams->Owner, mocks[i].PDiskParams->OwnerRound, 0, TRcBuf(PrepareData(1)),
+                auto evLog = NActors::MakeEventHolder<NPDisk::TEvLog>(mocks[i].PDiskParams->Owner, mocks[i].PDiskParams->OwnerRound, 0, TRcBuf(PrepareData(1)),
                         mocks[i].GetLsnSeg(), nullptr);
                 evLog->Signature = TLogSignature::SignatureLogoBlobOpt;
                 testCtx.Send(evLog.Release());
@@ -361,7 +361,7 @@ Y_UNIT_TEST_SUITE(TPDiskRaces) {
                     break;
                 case EMockState::InitFinished:
                     {
-                        auto evSlay = MakeHolder<NPDisk::TEvSlay>(mocks[i].VDiskID, mocks[i].OwnerRound++, 0, 0);
+                        auto evSlay = NActors::MakeEventHolder<NPDisk::TEvSlay>(mocks[i].VDiskID, mocks[i].OwnerRound++, 0, 0);
                         testCtx.Send(evSlay.Release());
                         mockState[i] = EMockState::KillStarted;
                     }
@@ -374,7 +374,7 @@ Y_UNIT_TEST_SUITE(TPDiskRaces) {
                     break;
                 case EMockState::Empty: case EMockState::KillFinished:
                     {
-                        auto evInit = MakeHolder<NPDisk::TEvYardInit>(mocks[i].OwnerRound++, mocks[i].VDiskID, testCtx.TestCtx.PDiskGuid);
+                        auto evInit = NActors::MakeEventHolder<NPDisk::TEvYardInit>(mocks[i].OwnerRound++, mocks[i].VDiskID, testCtx.TestCtx.PDiskGuid);
                         testCtx.Send(evInit.Release());
                         mockState[i] = EMockState::InitStarted;
                     }
@@ -407,7 +407,7 @@ Y_UNIT_TEST_SUITE(TPDiskRaces) {
 
             auto logNoTest = [&](TVDiskMock& mock, NPDisk::TCommitRecord rec) {
                 TString dataCopy = data;
-                auto evLog = MakeHolder<NPDisk::TEvLog>(mock.PDiskParams->Owner, mock.PDiskParams->OwnerRound, 0, TRcBuf(dataCopy),
+                auto evLog = NActors::MakeEventHolder<NPDisk::TEvLog>(mock.PDiskParams->Owner, mock.PDiskParams->OwnerRound, 0, TRcBuf(dataCopy),
                         mock.GetLsnSeg(), nullptr);
                 evLog->Signature.SetCommitRecord();
                 evLog->CommitRecord = std::move(rec);
@@ -435,11 +435,11 @@ Y_UNIT_TEST_SUITE(TPDiskRaces) {
                 if (!readCallbackCalled) {
                     readCallbackCalled = true;
 
-                    testCtx.Send(new NPDisk::TEvHarakiri(mock.PDiskParams->Owner, mock.PDiskParams->OwnerRound));
+                    testCtx.Send(NActors::NewEvent<NPDisk::TEvHarakiri>(mock.PDiskParams->Owner, mock.PDiskParams->OwnerRound));
                 }
             });
 
-            testCtx.Send(new NPDisk::TEvReadLog(mock.PDiskParams->Owner, mock.PDiskParams->OwnerRound, position));
+            testCtx.Send(NActors::NewEvent<NPDisk::TEvReadLog>(mock.PDiskParams->Owner, mock.PDiskParams->OwnerRound, position));
 
             testCtx.Recv<NPDisk::TEvHarakiriResult>();
 
@@ -482,7 +482,7 @@ Y_UNIT_TEST_SUITE(TPDiskRaces) {
 
             auto logNoTest = [&](TVDiskMock& mock, NPDisk::TCommitRecord rec) {
                 TString dataCopy = data;
-                auto evLog = MakeHolder<NPDisk::TEvLog>(mock.PDiskParams->Owner, mock.PDiskParams->OwnerRound, 0, TRcBuf(dataCopy),
+                auto evLog = NActors::MakeEventHolder<NPDisk::TEvLog>(mock.PDiskParams->Owner, mock.PDiskParams->OwnerRound, 0, TRcBuf(dataCopy),
                         mock.GetLsnSeg(), nullptr);
                 evLog->Signature.SetCommitRecord();
                 evLog->CommitRecord = std::move(rec);
@@ -521,12 +521,12 @@ Y_UNIT_TEST_SUITE(TPDiskRaces) {
                 if (!readCallbackCalled) {
                     readCallbackCalled = true;
 
-                    testCtx.Send(new NPDisk::TEvHarakiri(mock1.PDiskParams->Owner, mock1.PDiskParams->OwnerRound));
-                    testCtx.Send(new NPDisk::TEvHarakiri(mock2.PDiskParams->Owner, mock2.PDiskParams->OwnerRound));
+                    testCtx.Send(NActors::NewEvent<NPDisk::TEvHarakiri>(mock1.PDiskParams->Owner, mock1.PDiskParams->OwnerRound));
+                    testCtx.Send(NActors::NewEvent<NPDisk::TEvHarakiri>(mock2.PDiskParams->Owner, mock2.PDiskParams->OwnerRound));
                 }
             });
 
-            testCtx.Send(new NPDisk::TEvReadLog(mock1.PDiskParams->Owner, mock1.PDiskParams->OwnerRound, position));
+            testCtx.Send(NActors::NewEvent<NPDisk::TEvReadLog>(mock1.PDiskParams->Owner, mock1.PDiskParams->OwnerRound, position));
 
             testCtx.Recv<NPDisk::TEvHarakiriResult>();
             testCtx.Recv<NPDisk::TEvHarakiriResult>();

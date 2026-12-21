@@ -24,21 +24,21 @@ struct TEvVMockCtlRequest : public TEventLocal<TEvVMockCtlRequest, TEvBlobStorag
     bool LostMode = false;
 
     static TEvVMockCtlRequest *CreateDeleteBlobsRequest(const TLogoBlobID& first, const TLogoBlobID& last) {
-        TEvVMockCtlRequest *request = new TEvVMockCtlRequest(EAction::DeleteBlobs);
+        TEvVMockCtlRequest *request = NActors::NewEvent<TEvVMockCtlRequest>(EAction::DeleteBlobs);
         request->First = first;
         request->Last = last;
         return request;
     }
 
     static TEvVMockCtlRequest *CreateErrorModeRequest(bool errorMode, bool lostMode = false) {
-        TEvVMockCtlRequest *request = new TEvVMockCtlRequest(EAction::SetErrorMode);
+        TEvVMockCtlRequest *request = NActors::NewEvent<TEvVMockCtlRequest>(EAction::SetErrorMode);
         request->ErrorMode = errorMode;
         request->LostMode = lostMode;
         return request;
     }
 
     static TEvVMockCtlRequest *CreateWipeOutBlobsRequest(const TLogoBlobID& first, const TLogoBlobID& last) {
-        TEvVMockCtlRequest *request = new TEvVMockCtlRequest(EAction::WipeOutBlobs);
+        TEvVMockCtlRequest *request = NActors::NewEvent<TEvVMockCtlRequest>(EAction::WipeOutBlobs);
         request->First = first;
         request->Last = last;
         return request;

@@ -349,7 +349,7 @@ TLogReader::TLogReader(bool isInitial,TPDisk *pDisk, TActorSystem * const actorS
     , OwnerLogStartPosition(ownerLogStartPosition)
     , Position(position)
     , SizeLimit(sizeLimit)
-    , Result(new NPDisk::TEvReadLogResult(
+    , Result(NActors::NewEvent<NPDisk::TEvReadLogResult>(
         NKikimrProto::ERROR, position, TLogPosition::Invalid(), false,
         pDisk->GetStatusFlags(owner, ownerGroupType), "", owner))
     , ChunkInfo(nullptr)

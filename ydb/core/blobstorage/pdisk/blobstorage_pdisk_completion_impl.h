@@ -7,6 +7,7 @@
 #include "blobstorage_pdisk_util_signal_event.h"
 
 #include <ydb/core/blobstorage/lwtrace_probes/blobstorage_probes.h>
+#include <ydb/library/actors/core/event_bundle.h>
 
 #include <library/cpp/containers/stack_vector/stack_vec.h>
 
@@ -514,9 +515,9 @@ public:
 
     void Exec(TActorSystem *actorSystem) override {
         auto ev = Result != EIoResult::Ok
-            ? std::make_unique<TEvChunkReadRawResult>(NKikimrProto::ERROR, "I/O error")
-            : std::make_unique<TEvChunkReadRawResult>(std::move(Buffer));
-        actorSystem->Send(new IEventHandle(Sender, {}, ev.release(), 0, Cookie));
+            ? MakeBundled<TEvChunkReadRawResult>({.Recipient = Sender, .Cookie = Cookie}, NKikimrProto::ERROR, "I/O error")
+            : MakeBundled<TEvChunkReadRawResult>({.Recipient = Sender, .Cookie = Cookie}, std::move(Buffer));
+        actorSystem->Send(std::move(ev));
         Release(actorSystem);
     }
 
@@ -551,10 +552,10 @@ public:
     }
 
     void Exec(TActorSystem *actorSystem) override {
-        auto ev = Result != EIoResult::Ok
-            ? std::make_unique<TEvChunkWriteRawResult>(NKikimrProto::ERROR, "I/O error")
-            : std::make_unique<TEvChunkWriteRawResult>(NKikimrProto::OK, TString());
-        actorSystem->Send(new IEventHandle(Sender, {}, ev.release(), 0, Cookie));
+        const bool ok = Result == EIoResult::Ok;
+        auto ev = MakeBundled<TEvChunkWriteRawResult>({.Recipient = Sender, .Cookie = Cookie},
+            ok ? NKikimrProto::OK : NKikimrProto::ERROR, ok ? TString() : TString("I/O error"));
+        actorSystem->Send(std::move(ev));
         Release(actorSystem);
     }
 

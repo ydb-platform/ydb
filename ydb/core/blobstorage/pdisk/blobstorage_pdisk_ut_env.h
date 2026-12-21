@@ -171,10 +171,10 @@ public:
     void UpdateConfigRecreatePDisk(TIntrusivePtr<TPDiskConfig> cfg, bool reformat = false) {
         if (PDiskActor) {
             TestResponse<NPDisk::TEvYardControlResult>(
-                    new NPDisk::TEvYardControl(NPDisk::TEvYardControl::PDiskStop, nullptr),
+                    NActors::NewEvent<NPDisk::TEvYardControl>(NPDisk::TEvYardControl::PDiskStop, nullptr),
                     NKikimrProto::OK);
             PDisk = nullptr;
-            Runtime->Send(new IEventHandle(*PDiskActor, Sender, new TKikimrEvents::TEvPoisonPill));
+            Runtime->Send(IEventHandle::Create(*PDiskActor, Sender, new TKikimrEvents::TEvPoisonPill));
         }
 
         if (reformat) {
@@ -194,7 +194,7 @@ public:
     }
 
     void Send(IEventBase* ev, ui64 cookie = 0) {
-        auto evh = new IEventHandle(*PDiskActor, Sender, ev, 0, cookie);
+        auto evh = IEventHandle::Create(*PDiskActor, Sender, ev, 0, cookie);
         // trace all events to check there is no VERIFY could happen
         evh->TraceId = NWilson::TTraceId::NewTraceId(NWilson::TTraceId::MAX_VERBOSITY, 4095);
         Runtime->Send(evh);
@@ -204,11 +204,11 @@ public:
         if (!PDisk && !Settings.UsePDiskMock) {
             // To be sure that pdisk actor is in StateOnline
             TestResponse<NPDisk::TEvYardControlResult>(
-                    new NPDisk::TEvYardControl(NPDisk::TEvYardControl::PDiskStart, (void*)(&MainKey)),
+                    NActors::NewEvent<NPDisk::TEvYardControl>(NPDisk::TEvYardControl::PDiskStart, (void*)(&MainKey)),
                     NKikimrProto::OK);
 
             const auto evControlRes = TestResponse<NPDisk::TEvYardControlResult>(
-                    new NPDisk::TEvYardControl(NPDisk::TEvYardControl::GetPDiskPointer, nullptr),
+                    NActors::NewEvent<NPDisk::TEvYardControl>(NPDisk::TEvYardControl::GetPDiskPointer, nullptr),
                     NKikimrProto::OK);
             PDisk = reinterpret_cast<NPDisk::TPDisk*>(evControlRes->Cookie);
 
@@ -220,7 +220,7 @@ public:
     void GracefulPDiskRestart(bool waitForRestart = true) {
         ui32 pdiskId = GetPDisk()->PCtx->PDiskId;
 
-        Send(new TEvBlobStorage::TEvAskWardenRestartPDiskResult(pdiskId, MainKey, true, nullptr));
+        Send(NActors::NewEvent<TEvBlobStorage::TEvAskWardenRestartPDiskResult>(pdiskId, MainKey, true, nullptr));
 
         if (waitForRestart) {
             const auto evInitRes = Recv<TEvBlobStorage::TEvNotifyWardenPDiskRestarted>();
@@ -246,7 +246,7 @@ public:
     void RestartPDiskSync() {
         if (!Settings.UsePDiskMock) {
             TestResponse<NPDisk::TEvYardControlResult>(
-                    new NPDisk::TEvYardControl(NPDisk::TEvYardControl::PDiskStop, nullptr),
+                    NActors::NewEvent<NPDisk::TEvYardControl>(NPDisk::TEvYardControl::PDiskStop, nullptr),
                     NKikimrProto::OK);
             PDisk = nullptr;
             // wait initialization and update this->PDisk
@@ -334,7 +334,7 @@ struct TVDiskMock {
 
     void Init(ui32 groupSizeInUnits = 0) {
         const auto evInitRes = TestCtx->TestResponse<NPDisk::TEvYardInitResult>(
-                new NPDisk::TEvYardInit(OwnerRound.fetch_add(1), VDiskID,
+                NActors::NewEvent<NPDisk::TEvYardInit>(OwnerRound.fetch_add(1), VDiskID,
                     TestCtx->TestCtx.PDiskGuid, TestCtx->Sender,
                     WhiteboardProxyId, Max<ui32>(), groupSizeInUnits),
                 NKikimrProto::OK);
@@ -353,7 +353,7 @@ struct TVDiskMock {
 
     void ReserveChunk(ui32 chunkCountToReserve = 1) {
         const auto evReserveRes = TestCtx->TestResponse<NPDisk::TEvChunkReserveResult>(
-                new NPDisk::TEvChunkReserve(PDiskParams->Owner, PDiskParams->OwnerRound, chunkCountToReserve),
+                NActors::NewEvent<NPDisk::TEvChunkReserve>(PDiskParams->Owner, PDiskParams->OwnerRound, chunkCountToReserve),
                 NKikimrProto::OK);
         UNIT_ASSERT(evReserveRes->ChunkIds.size() == chunkCountToReserve);
         for (const ui32 reservedChunk : evReserveRes->ChunkIds) {
@@ -410,7 +410,7 @@ struct TVDiskMock {
         do {
             UNIT_ASSERT(PDiskParams);
             auto logReadRes = TestCtx->TestResponse<NPDisk::TEvReadLogResult>(
-                new NPDisk::TEvReadLog(PDiskParams->Owner, PDiskParams->OwnerRound, position));
+                NActors::NewEvent<NPDisk::TEvReadLog>(PDiskParams->Owner, PDiskParams->OwnerRound, position));
 
             if (logReadRes->Status != NKikimrProto::OK && quietStopOnError) {
                 return logRecordsRead;
@@ -446,7 +446,7 @@ struct TVDiskMock {
 
     void PerformHarakiri() {
         TestCtx->TestResponse<NPDisk::TEvHarakiriResult>(
-            new NPDisk::TEvHarakiri(PDiskParams->Owner, PDiskParams->OwnerRound),
+            NActors::NewEvent<NPDisk::TEvHarakiri>(PDiskParams->Owner, PDiskParams->OwnerRound),
             NKikimrProto::OK);
     }
 
@@ -461,7 +461,7 @@ struct TVDiskMock {
     void RespondToPreShredCompact(ui64 shredGeneration, NKikimrProto::EReplyStatus status, const TString& errorReason) {
         THolder<NPDisk::TEvPreShredCompactVDisk> evReq = TestCtx->Recv<NPDisk::TEvPreShredCompactVDisk>();
         if (evReq) {
-            TestCtx->Send(new NPDisk::TEvPreShredCompactVDiskResult(PDiskParams->Owner, PDiskParams->OwnerRound,
+            TestCtx->Send(NActors::NewEvent<NPDisk::TEvPreShredCompactVDiskResult>(PDiskParams->Owner, PDiskParams->OwnerRound,
                 shredGeneration, status, errorReason));
         }
     }
@@ -482,14 +482,14 @@ struct TVDiskMock {
                 }
                 SendEvLogImpl(1, rec);
             }
-            TestCtx->Send(new NPDisk::TEvShredVDiskResult(PDiskParams->Owner, PDiskParams->OwnerRound,
+            TestCtx->Send(NActors::NewEvent<NPDisk::TEvShredVDiskResult>(PDiskParams->Owner, PDiskParams->OwnerRound,
                 shredGeneration, status, errorReason));
         }
     }
 
 private:
     void SendEvLogImpl(const ui64 size, TMaybe<NPDisk::TCommitRecord> commitRec) {
-        auto evLog = MakeHolder<NPDisk::TEvLog>(PDiskParams->Owner, PDiskParams->OwnerRound, 0, TRcBuf(PrepareData(size)),
+        auto evLog = NActors::MakeEventHolder<NPDisk::TEvLog>(PDiskParams->Owner, PDiskParams->OwnerRound, 0, TRcBuf(PrepareData(size)),
                 GetLsnSeg(), nullptr);
 
         if (commitRec) {

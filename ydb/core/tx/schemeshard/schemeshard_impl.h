@@ -324,6 +324,9 @@ public:
     TDbRefMap<TReplicationInfo::TPtr> Replications{"Replications", this, DbRefMaps};
     TDbRefMap<TBlobDepotInfo::TPtr> BlobDepots{"BlobDepots", this, DbRefMaps};
 
+    // Copy-time schemas keyed by destination path, independent of backup tasks.
+    THashMap<TPathId, const NKikimrSchemeOp::TBackupTask> TableSchemeSnapshots;
+
     THashMap<TPathId, TSet<TTxId>> TablesWithSnapshots;
     THashMap<TTxId, TSet<TPathId>> SnapshotTables;
     THashMap<TTxId, TStepId> SnapshotsStepIds;
@@ -986,7 +989,7 @@ public:
     void PersistShardDeleted(NIceDb::TNiceDb& db, TShardIdx shardIdx, const TChannelsBindings& bindedChannels);
     void PersistUnknownShardDeleted(NIceDb::TNiceDb& db, TShardIdx shardIdx);
     void PersistTxShardStatus(NIceDb::TNiceDb& db, TOperationId opId, TShardIdx shardIdx, const TTxState::TShardStatus& status);
-    void PersistTableSchemeSnapshot(NIceDb::TNiceDb& db, TPathId pathId, const NKikimrSchemeOp::TBackupTask& settings);
+    void PersistTableSchemeSnapshot(NIceDb::TNiceDb& db, TPathId pathId);
     void RemoveTableSchemeSnapshot(NIceDb::TNiceDb& db, TPathId pathId);
     void PersistBackupSettings(NIceDb::TNiceDb& db, TPathId pathId, const NKikimrSchemeOp::TBackupTask& settings);
     void PersistBackupDone(NIceDb::TNiceDb& db, TPathId pathId);

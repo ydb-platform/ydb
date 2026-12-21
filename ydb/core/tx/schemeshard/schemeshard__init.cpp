@@ -2,7 +2,6 @@
 #include "schemeshard__root_shred_manager.h"
 #include "schemeshard__tenant_shred_manager.h"
 #include "schemeshard_impl.h"
-#include "schemeshard_table_scheme_snapshot.h"
 #include "schemeshard_pq_helpers.h"  // for PQGroupReserve
 
 #include <ydb/core/base/path.h>
@@ -1062,29 +1061,25 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
         );
 
         for (const auto& [pathId, tableDesc, changefeedUnderlyingTopics] : snapshots) {
-            auto* backupSettings = FindTableBackupSettings(Self, pathId);
-            if (!backupSettings) {
+            if (!Self->Tables.contains(pathId) && !Self->ColumnTables.contains(pathId)) {
                 // Old binaries may remove the private copy and leave its snapshot behind.
                 Self->RemoveTableSchemeSnapshot(db, pathId);
                 YDB_LOG_WARN_CTX(ctx, "Removed obsolete table scheme snapshot", {"pathId", pathId});
                 continue;
             }
 
-            NKikimrSchemeOp::TPathDescription description;
+            NKikimrSchemeOp::TBackupTask snapshot;
             NKikimrSchemeOp::TChangefeedUnderlyingTopics topics;
-            if (auto error = ParseTableSchemeSnapshot(tableDesc, changefeedUnderlyingTopics, description, topics)) {
+            if (auto error = ParseTableSchemeSnapshot(tableDesc, changefeedUnderlyingTopics, *snapshot.MutableTable(), topics)) {
                 errors.emplace(pathId, error);
                 YDB_LOG_ERROR_CTX(ctx, "Cannot restore table scheme snapshot", {"pathId", pathId}, {"error", error});
                 continue;
             }
 
-            const bool restored = !backupSettings->HasTable();
-            if (restored) {
-                *backupSettings->MutableTable() = std::move(description);
-                *backupSettings->MutableChangefeedUnderlyingTopics() = std::move(*topics.MutableChangefeedUnderlyingTopics());
-            }
+            snapshot.MutableChangefeedUnderlyingTopics()->Swap(topics.MutableChangefeedUnderlyingTopics());
+            Self->TableSchemeSnapshots.emplace(pathId, std::move(snapshot));
 
-            YDB_LOG_DEBUG_CTX(ctx, (restored ? "Loaded table scheme snapshot" : "Retained table scheme snapshot"), {"pathId", pathId});
+            YDB_LOG_DEBUG_CTX(ctx, "Loaded table scheme snapshot", {"pathId", pathId});
         }
 
         return true;

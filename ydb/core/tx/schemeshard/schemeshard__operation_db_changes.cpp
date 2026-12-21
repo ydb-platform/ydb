@@ -184,7 +184,7 @@ void TStorageChanges::Apply(TSchemeShard* ss, NTabletFlatExecutor::TTransactionC
     }
 
     for (const auto& pathId : TableSchemeSnapshots) {
-        ss->PersistTableSchemeSnapshot(db, pathId, GetTableBackupSettings(ss, pathId));
+        ss->PersistTableSchemeSnapshot(db, pathId);
     }
 }
 

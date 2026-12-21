@@ -577,7 +577,7 @@ public:
             tableInfo->Stats = {};
 
             if (captureTableSchemeSnapshot) {
-                tableInfo->BackupSettings.Swap(&tableSchemeSnapshot);
+                context.SS->TableSchemeSnapshots.emplace(dstPath.Base()->PathId, std::move(tableSchemeSnapshot));
                 context.DbChanges.PersistTableSchemeSnapshot(dstPath.Base()->PathId);
             }
 

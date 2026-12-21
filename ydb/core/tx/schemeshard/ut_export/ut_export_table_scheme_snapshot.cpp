@@ -1,3 +1,4 @@
+#include <ydb/core/protos/data_format_settings.pb.h>
 #include <ydb/core/protos/fs_settings.pb.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/sys_view/common/events.h>
@@ -1438,7 +1439,7 @@ void SchemeAttributeAfterVersionSwitch(bool isFs, ESchemeShardVersionSwitch vers
         const auto pathId = test.TableCopyPathId(exportId);
         // Model an old SchemeShard ignoring the additive snapshot table on startup.
         // Leave the persisted row intact; only discard the snapshot loaded in memory.
-        schemeShard->Tables.at(TPathId(TTestTxConfig::SchemeShard, pathId))->BackupSettings.Clear();
+        UNIT_ASSERT_VALUES_EQUAL(schemeShard->TableSchemeSnapshots.erase(TPathId(TTestTxConfig::SchemeShard, pathId)), 1);
         UNIT_ASSERT_VALUES_EQUAL(test.SnapshotCount(), 1);
     }
     copy.Resume();
@@ -1451,6 +1452,7 @@ void SchemeAttributeAfterVersionSwitch(bool isFs, ESchemeShardVersionSwitch vers
     UNIT_ASSERT_VALUES_EQUAL(test.SnapshotCount(), snapshotCount);
 
     test.Forget(exportId);
+    UNIT_ASSERT(schemeShard->TableSchemeSnapshots.empty());
 }
 
 } // namespace
@@ -1546,6 +1548,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardExportTableSchemeSnapshotTests) {
         TestModificationResults(test.Runtime, txId, {{NKikimrScheme::StatusSchemeError}});
         maxCommitRedoMB = initialMaxCommitRedoMB;
         UNIT_ASSERT_VALUES_EQUAL(test.SnapshotCount(), 0);
+        UNIT_ASSERT(schemeShard->TableSchemeSnapshots.empty());
         TestDescribeResult(DescribePath(test.Runtime, "/MyRoot/Copy"), {NLs::PathNotExist});
         checkpoint.CheckUnchanged();
     }
@@ -2809,6 +2812,54 @@ Y_UNIT_TEST_SUITE(TSchemeShardExportTableSchemeSnapshotTests) {
         test.Env.TestWaitNotification(test.Runtime, unrelatedTxId);
         UNIT_ASSERT_VALUES_EQUAL(test.ReadFile("data_00.csv"), "1,\"before\"\n");
         UNIT_ASSERT(cancellations.empty());
+        test.Forget(exportId);
+    }
+
+    Y_UNIT_TEST_TWIN(CompletedUnrelatedBackupPreservesCapturedAttributes, IsFs) {
+        TExportEnv test(IsFs);
+        test.CreateTable();
+        TestUserAttrs(test.Runtime, ++test.TxId, "/MyRoot", "Table", AlterUserAttrs({{"captured", "original"}}));
+        test.Env.TestWaitNotification(test.Runtime, test.TxId);
+
+        TDelayedCopy copy(test);
+        const auto exportId = test.Export();
+        copy.WaitForCopy();
+        TBlockEvents<TEvTxAllocatorClient::TEvAllocateResult> allocations(test.Runtime, [exportId](const auto& ev) {
+            return ev->Cookie == exportId;
+        });
+        copy.Resume();
+        test.Runtime.WaitFor("backup allocation", [&] { return !allocations.empty(); });
+
+        // Finish a different task on the same table before the export constructs its task.
+        const ui64 unrelatedTxId = ++test.TxId;
+        auto request = MakeHolder<TEvSchemeShard::TEvModifySchemeTransaction>(unrelatedTxId, TTestTxConfig::SchemeShard);
+        auto& transaction = *request->Record.AddTransaction();
+        transaction.SetWorkingDir(Sprintf("/MyRoot/export-%lu", exportId));
+        transaction.SetOperationType(NKikimrSchemeOp::ESchemeOpBackup);
+        transaction.SetInternal(true);
+        auto& task = *transaction.MutableBackup();
+        task.SetTableName("0");
+        *task.MutableTable() = DescribePath(test.Runtime, "/MyRoot/Table").GetPathDescription();
+        task.MutableTable()->ClearUserAttributes();
+        if (IsFs) {
+            task.MutableFSSettings()->SetBasePath(test.Directory.Path().c_str());
+            task.MutableFSSettings()->SetPath("unrelated");
+        } else {
+            auto& s3 = *task.MutableS3Settings();
+            s3.SetEndpoint(Sprintf("localhost:%u", test.Port));
+            s3.SetScheme(NKikimrSchemeOp::TS3Settings::HTTP);
+            s3.SetObjectKeyPattern("unrelated");
+            s3.MutableExportDataSettings()->MutableYdbDump();
+        }
+        test.Env.ReliablePropose(test.Runtime, request.Release(), {NKikimrScheme::StatusAccepted});
+        test.Env.TestWaitNotification(test.Runtime, unrelatedTxId);
+        UNIT_ASSERT(!test.ReadScheme("scheme.pb", "unrelated").attributes().contains("captured"));
+
+        allocations.Stop().Unblock();
+        test.WaitForExport(exportId);
+        const auto scheme = test.ReadScheme();
+        UNIT_ASSERT_C(scheme.attributes().contains("captured"), scheme.DebugString());
+        UNIT_ASSERT_VALUES_EQUAL(scheme.attributes().at("captured"), "original");
         test.Forget(exportId);
     }
 

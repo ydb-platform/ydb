@@ -102,8 +102,7 @@ static const NKikimrSchemeOp::TBackupTask* FindTableSchemeSnapshot(TSchemeShard*
         return nullptr;
     }
 
-    const auto* settings = FindTableBackupSettings(ss, path.Base()->PathId);
-    return settings && settings->HasTable() ? settings : nullptr;
+    return ss->TableSchemeSnapshots.FindPtr(path.Base()->PathId);
 }
 
 static bool ValidateMaterializedIndexDescriptions(const NKikimrSchemeOp::TTableDescription& table, TString& error) {

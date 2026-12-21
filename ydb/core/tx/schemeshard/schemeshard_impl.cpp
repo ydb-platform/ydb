@@ -768,6 +768,7 @@ void TSchemeShard::Clear() {
     }
 
     TTLEnabledTables.clear();
+    TableSchemeSnapshots.clear();
     TablesWithSnapshots.clear();
     SnapshotTables.clear();
     SnapshotsStepIds.clear();
@@ -4612,17 +4613,19 @@ NKikimrSchemeOp::TBackupTask& GetTableBackupSettings(TSchemeShard* ss, const TPa
     return *settings;
 }
 
-void TSchemeShard::PersistTableSchemeSnapshot(NIceDb::TNiceDb& db, TPathId pathId, const NKikimrSchemeOp::TBackupTask& settings) {
-    Y_ABORT_UNLESS(settings.HasTable());
+void TSchemeShard::PersistTableSchemeSnapshot(NIceDb::TNiceDb& db, TPathId pathId) {
+    const auto& snapshot = TableSchemeSnapshots.at(pathId);
+    Y_ABORT_UNLESS(snapshot.HasTable());
 
-    const auto topics = ConvertChangefeedUnderlyingTopics(settings.GetChangefeedUnderlyingTopics());
+    const auto topics = ConvertChangefeedUnderlyingTopics(snapshot.GetChangefeedUnderlyingTopics());
     db.Table<Schema::TableSchemeSnapshots>().Key(pathId.OwnerId, pathId.LocalPathId).Update(
-        NIceDb::TUpdate<Schema::TableSchemeSnapshots::TableDescription>(settings.GetTable().SerializeAsString()),
+        NIceDb::TUpdate<Schema::TableSchemeSnapshots::TableDescription>(snapshot.GetTable().SerializeAsString()),
         NIceDb::TUpdate<Schema::TableSchemeSnapshots::ChangefeedUnderlyingTopics>(topics.SerializeAsString()));
 }
 
 void TSchemeShard::RemoveTableSchemeSnapshot(NIceDb::TNiceDb& db, TPathId pathId) {
     db.Table<Schema::TableSchemeSnapshots>().Key(pathId.OwnerId, pathId.LocalPathId).Delete();
+    TableSchemeSnapshots.erase(pathId);
 }
 
 static TString SerializeIfPresent(bool present, const google::protobuf::Message& message) {

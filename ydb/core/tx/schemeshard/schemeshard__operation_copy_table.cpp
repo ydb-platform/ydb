@@ -1071,10 +1071,6 @@ public:
         TTableInfo::TPtr tableInfo = new TTableInfo(std::move(*alterData));
         alterData.Reset();
 
-        if (captureTableSchemeSnapshot) {
-            tableInfo->BackupSettings.Swap(&tableSchemeSnapshot);
-        }
-
         // Preserve table partitions storage format from source table.
         tableInfo->PartitionsInShardIdxFormat = srcTableInfo->PartitionsInShardIdxFormat;
 
@@ -1178,6 +1174,7 @@ public:
 
         context.SS->Tables.Set(newTable->PathId, tableInfo);
         if (captureTableSchemeSnapshot) {
+            context.SS->TableSchemeSnapshots.emplace(newTable->PathId, std::move(tableSchemeSnapshot));
             context.DbChanges.PersistTableSchemeSnapshot(newTable->PathId);
         }
 

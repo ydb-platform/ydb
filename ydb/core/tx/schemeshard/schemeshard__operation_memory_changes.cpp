@@ -266,6 +266,7 @@ void TMemoryChanges::UnDo(TSchemeShard* ss) {
                 ss->OwnDbRefs.erase(it);
             }
             ss->PathsById.erase(id);
+            ss->TableSchemeSnapshots.erase(id);
         }
         Paths.pop();
     }

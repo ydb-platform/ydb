@@ -1,4 +1,5 @@
 #include "dq_type_ann.h"
+#include "dq_native_aggregation.h"
 
 #include <ydb/library/yql/dq/common/dq_common.h>
 #include <yql/essentials/core/yql_expr_type_annotation.h>
@@ -1509,6 +1510,13 @@ TStatus AnnotateDqPhyLength(const TExprNode::TPtr& node, TExprContext& ctx) {
 
 TStatus AnnotateDqHashCombine(const TExprNode::TPtr& input, TExprContext& ctx) {
     if (!EnsureMinArgsCount(*input, 6, ctx)) {
+        return TStatus::Error;
+    }
+
+    NKikimr::NMiniKQL::TDqNativeAggregationParams native;
+    TString metadataError;
+    if (!ParseNativeAggregationMetadata(*input, native, metadataError)) {
+        ctx.AddError(TIssue(ctx.GetPosition(input->Pos()), metadataError));
         return TStatus::Error;
     }
 

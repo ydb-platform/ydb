@@ -15,6 +15,7 @@
 
 #include <google/protobuf/port_def.inc>
 
+#include <util/generic/algorithm.h>
 #include <util/stream/format.h>
 #include <util/string/builder.h>
 #include <util/string/join.h>
@@ -376,8 +377,15 @@ int TCommandCopySchemeObject::Run(TConfig& config) {
     const auto mkdirSettings = FillSettings(NScheme::TMakeDirectorySettings());
     for (const auto& directory : plan.Directories) {
         const auto dst = destinationPath(directory);
-        NStatusHelpers::ThrowOnErrorOrPrintIssues(schemeClient.MakeDirectory(dst, mkdirSettings).ExtractValueSync());
-        // MakeDirectory also succeeds for an existing directory. Do not merge with a concurrent writer.
+        const auto mkdir = schemeClient.MakeDirectory(dst, mkdirSettings).ExtractValueSync();
+        // MakeDirectory maps AlreadyExists to SUCCESS with an error issue. An empty
+        // directory created by another client would pass the listing check below.
+        if (mkdir.IsSuccess() && AnyOf(mkdir.GetIssues(), [](const auto& issue) {
+            return issue.GetSeverity() <= NIssue::ESeverity::Error;
+        })) {
+            throw yexception() << "Cannot confirm creation of a new directory: " << dst << Endl << mkdir.GetIssues().ToString();
+        }
+        NStatusHelpers::ThrowOnErrorOrPrintIssues(mkdir);
         const auto created = schemeClient.ListDirectory(dst, listSettings).ExtractValueSync();
         NStatusHelpers::ThrowOnErrorOrPrintIssues(created);
         if (created.GetEntry().Type != ESchemeEntryType::Directory || !created.GetChildren().empty()) {

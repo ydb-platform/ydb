@@ -677,6 +677,16 @@ class TestSchemeOperations:
             rows = session.transaction().execute("SELECT key, value FROM `target/source`;", commit_tx=True)[0].rows
         assert [(row.key, row.value) for row in rows] == [(1, "kept")]
 
+    def test_mkdir_reports_existing_empty_directory(self, ydb_cluster, ydb_database):
+        # Recursive copy relies on MakeDirectory reporting a conflict even when it returns SUCCESS.
+        node = ydb_cluster.nodes[1]
+        args = ["scheme", "mkdir", "target/nested"]
+        created = run_ydb_cli_command(node, ydb_database, args)
+        assert b"Error:" not in created.std_err
+        repeated = run_ydb_cli_command(node, ydb_database, args)
+        assert repeated.exit_code == 0
+        assert b"Error:" in repeated.std_err and b"target/nested" in repeated.std_err, repeated.std_err
+
     def test_copy_directory_checks_before_writing(self, ydb_cluster, ydb_database, ydb_client_session, ydb_client):
         node = ydb_cluster.nodes[1]
         execute_ydb_cli_command(node, ydb_database, ["scheme", "mkdir", "source/nested/empty"])

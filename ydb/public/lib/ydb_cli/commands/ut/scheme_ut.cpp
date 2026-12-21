@@ -29,6 +29,8 @@ public:
     Entry::Type ListedSourceType = Entry::DIRECTORY;
     Entry::Type ChildType = Entry::TABLE;
     bool DestinationPopulated = false;
+    TString ConcurrentDirectory;
+    bool WarnOnMkdir = false;
     Ydb::StatusIds::StatusCode SessionStatus = Ydb::StatusIds::SUCCESS;
     Ydb::StatusIds::StatusCode CopyStatus = Ydb::StatusIds::SCHEME_ERROR;
     Ydb::StatusIds::StatusCode LeafListStatus = Ydb::StatusIds::SUCCESS;
@@ -181,9 +183,21 @@ private:
         return Reply(response);
     }
 
-    grpc::Status MakeDirectory(grpc::ServerContext*, const Ydb::Scheme::MakeDirectoryRequest*,
+    grpc::Status MakeDirectory(grpc::ServerContext*, const Ydb::Scheme::MakeDirectoryRequest* request,
         Ydb::Scheme::MakeDirectoryResponse* response) override
     {
+        if (request->path() == ConcurrentDirectory) {
+            // Another client created the directory after preflight. It is still empty.
+            auto* issue = response->mutable_operation()->add_issues();
+            issue->set_severity(static_cast<ui32>(NIssue::ESeverity::Error));
+            issue->set_message("Directory already exists");
+            return Reply(response);
+        }
+        if (WarnOnMkdir) {
+            auto* issue = response->mutable_operation()->add_issues();
+            issue->set_severity(static_cast<ui32>(NIssue::ESeverity::Warning));
+            issue->set_message("Unrelated warning");
+        }
         ++DirectoryCreations;
         return Reply(response);
     }
@@ -204,8 +218,9 @@ private:
         ++CopyAttempts;
         if (request->tables_size() != 1
             || (request->tables(0).source_path() != "/Root/src" && request->tables(0).source_path() != "/Root/src/a"
-                && request->tables(0).source_path() != "/Root/tree/a")
-            || (request->tables(0).destination_path() != "/Root/dst" && request->tables(0).destination_path() != "/Root/dst/a"))
+                && request->tables(0).source_path() != "/Root/src/b" && request->tables(0).source_path() != "/Root/tree/a")
+            || (request->tables(0).destination_path() != "/Root/dst" && request->tables(0).destination_path() != "/Root/dst/a"
+                && request->tables(0).destination_path() != "/Root/dst/b"))
         {
             ++UnexpectedRequests;
         }
@@ -305,6 +320,32 @@ Y_UNIT_TEST_SUITE(SchemeOperations) {
         UNIT_ASSERT_EXCEPTION_CONTAINS(replaced.Run({"cp", "-r", "--best-effort", "tree", "dst"}), yexception,
             "Destination is no longer an empty directory: /Root/dst/branch/leaf");
         UNIT_ASSERT_VALUES_EQUAL(replaced.CopyAttempts.load(), 0);
+    }
+
+    Y_UNIT_TEST(RecursiveCopyRejectsConcurrentEmptyDirectory) {
+        const auto checkConflict = [](const TString& path, TVector<TString> args) {
+            TServer server;
+            server.ConcurrentDirectory = path;
+            server.CopyStatus = Ydb::StatusIds::SUCCESS;
+            UNIT_ASSERT_EXCEPTION_CONTAINS(server.Run(std::move(args)), yexception,
+                TString("Cannot confirm creation of a new directory: ") + path);
+            UNIT_ASSERT_VALUES_EQUAL(server.SessionAttempts.load(), 0);
+            UNIT_ASSERT_VALUES_EQUAL(server.CopyAttempts.load(), 0);
+            UNIT_ASSERT_VALUES_EQUAL(server.UnexpectedRequests.load(), 0);
+        };
+        for (const auto* path : {"/Root/dst", "/Root/dst/branch", "/Root/dst/branch/leaf"}) {
+            checkConflict(path, {"cp", "-r", "tree", "dst"});
+            checkConflict(path, {"cp", "-r", "--best-effort", "tree", "dst"});
+        }
+    }
+
+    Y_UNIT_TEST(RecursiveCopyAllowsMkdirWarnings) {
+        TServer server;
+        server.WarnOnMkdir = true;
+        server.CopyStatus = Ydb::StatusIds::SUCCESS;
+        UNIT_ASSERT_VALUES_EQUAL(server.Run({"cp", "-r", "src", "dst"}), EXIT_SUCCESS);
+        UNIT_ASSERT_VALUES_EQUAL(server.CopyAttempts.load(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(server.UnexpectedRequests.load(), 0);
     }
 
     Y_UNIT_TEST(RecursiveCopyPreflightsTheWholeTreeBeforeWriting) {

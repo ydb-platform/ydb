@@ -152,6 +152,8 @@ TContext::TContext(TLexers lexers, TParsers parsers,
     , WarningPolicy(settings.IsReplay)
     , BlockEngineEnable(Settings.BlockDefaultAuto->Allow())
 {
+    StrictSqlPragmaArgsValidation = IsAvailable(NYql::NFeature::StrictSqlPragmaArgsValidation);
+
     if (IsAvailable(NYql::NFeature::GroupByExprAfterWhere)) {
         GroupByExprAfterWhere = true;
     }

@@ -4174,11 +4174,14 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesDdl) {
                     PRAGMA pq.Consumer = "test_consumer";
                     INSERT INTO rewindSource.`{output_topic}`
                     SELECT Data FROM rewindSource.`{input_topic}` WITH (CONSUMER = "{consumer}");
-                END DO;)", "input_topic"_a = InputTopic, "output_topic"_a = OutputTopic, "consumer"_a = consumer),
-                EStatus::GENERIC_ERROR, issue);
+                END DO;)", "input_topic"_a = InputTopic, "output_topic"_a = OutputTopic, "consumer"_a = consumer), EStatus::GENERIC_ERROR,
+                issue);
         };
         checkError("", "CONSUMER must not be empty");
         checkError("missing", "Consumer `missing` does not exist in topic");
+
+        ExecQuery(fmt::format(R"(SELECT Data FROM rewindSource.`{}` WITH (CONSUMER = "test_consumer"))", InputTopic), EStatus::GENERIC_ERROR,
+            "CONSUMER hint is only supported in streaming queries");
     }
 
     Y_UNIT_TEST_TWIN_F(StreamingQueryConsumerRewindDisabled, SharedReading, TConsumerRewindFixture) {

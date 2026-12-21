@@ -2339,6 +2339,8 @@ private:
         state->EnableSettingsValidation = true;
         state->EnableUserAttributesInTopicQuery = Config->FeatureFlags.GetEnableUserAttributesInTopicQuery();
         state->StreamingTopicsReadByDefault = false;
+        // CREATE/ALTER STREAMING QUERY validates the body before IsStreamingQuery is set.
+        state->EnableConsumerHint = true;
         state->EnableTopicsPredicatePushdown = Config->FeatureFlags.GetEnableTopicsPredicatePushdown();
         state->ForbidYqlSysColumnsAndSystemMetadata = QueryServiceConfig.GetStreamingQueries().GetForbidYqlSysColumnsAndSystemMetadata();
         state->EnablePqConstraintsTransformer = Config->_KqpYqlConstraintsTransformerEnabled.Get().GetOrElse(false);
@@ -2358,7 +2360,6 @@ private:
         if (const auto requestContext = SessionCtx->GetUserRequestContext()) {
             if (requestContext->IsStreamingQuery) {
                 state->StreamingTopicsReadByDefault = true;
-                state->EnableConsumerHint = true;
 
                 if (Config->FeatureFlags.GetEnableExactlyOnceTopicsWriting()) {
                     state->DeferredPublicationExtIdPrefix = TStringBuilder() << "__ydb_streaming:" << requestContext->StreamingQueryPath << ":" << requestContext->CurrentExecutionId;

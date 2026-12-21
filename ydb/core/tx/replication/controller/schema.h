@@ -107,7 +107,7 @@ struct TControllerSchema: NIceDb::Schema {
         // Set while a schema-sync round has to decide on this worker error.
         struct HeldError: Column<22, NScheme::NTypeIds::Utf8> {};
         // A schema-sync round saw the source changefeed finish its initial scan.
-        struct InitialSyncDone: Column<23, NScheme::NTypeIds::Bool> {};
+        struct InitialSyncDone: Column<25, NScheme::NTypeIds::Bool> {};
         struct NotReplicatedIndexes: Column<26, NScheme::NTypeIds::Utf8> {};
         struct DstAlterBuildIndex: Column<27, NScheme::NTypeIds::Utf8> {}; // sync index DstAlterTxId was saved for
 

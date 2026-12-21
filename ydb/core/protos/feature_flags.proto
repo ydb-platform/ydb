@@ -472,9 +472,7 @@ message TFeatureFlags {
     optional bool EnableChecksumTable = 402 [default = false];
     optional bool EnableCdcKeyRangePartitioning = 407 [default = false];
     optional bool EnableDiscoveryLongPolling = 408 [default = false];
-    // Preparation only: unused until the lock-free page cache is integrated.
-    optional bool EnableLockFreePageCache = 409 [default = false, (RequireRestart) = true];
-    optional bool EnableVectorIndexTtl = 410 [default = true];
+    optional bool EnableVectorIndexTtl = 410 [default = false];
     // ChooseProxy and ListEndpoints prefix hostnames with "tmp-" for authorities in
     // PQConfig.TemporaryBalancers, no prefix for GoodBalancers, and "bad-" otherwise.
     // TemporaryBalancers takes precedence. All node IDs remain available.

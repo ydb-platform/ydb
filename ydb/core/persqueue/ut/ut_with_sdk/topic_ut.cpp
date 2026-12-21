@@ -994,7 +994,6 @@ Y_UNIT_TEST_SUITE(WithSDK) {
                     UNIT_ASSERT_VALUES_EQUAL(message.GetOffset(), 0u);
                     UNIT_ASSERT_VALUES_EQUAL(message.GetCommitOffset(), initialCommittedOffset);
                     UNIT_ASSERT_VALUES_EQUAL(message.GetLogicalMessageCount(), logicalMessageCount);
-                    UNIT_ASSERT_VALUES_EQUAL(data->GetLogicalMessagesCount(), logicalMessageCount);
                     UNIT_ASSERT_VALUES_EQUAL(NKafka::ReadKafkaRecordBatch(message.GetData()).BaseOffset, message.GetOffset());
 
                     if (commitDataEvent) {

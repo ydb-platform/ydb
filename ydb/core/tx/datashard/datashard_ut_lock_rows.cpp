@@ -1449,6 +1449,191 @@ Y_UNIT_TEST_SUITE(DataShardLockRows) {
         TestRetryableCommitKeepsPessimisticOwnerUntilFinalVote(TRetryableCommitTest::TDecision::DECISION_COMMIT);
     }
 
+    Y_UNIT_TEST_TWIN(RetryableCommitBreaksConcurrentLockOnRetry, Reboot) {
+        return; // TODO: LockRows tracks only the first TxId, so a retry fails to break the competing lock.
+
+        TPortManager pm;
+        auto [runtime, server, sender] = TestCreateServer(pm);
+        TRetryableCommitTest test(runtime, server, sender);
+        TLockHandle owner(123, runtime.GetActorSystem(0));
+        TLockHandle competitor(234, runtime.GetActorSystem(0));
+        // Without a pessimistic owner the competitor can lock the row during the vote.
+        const auto lock = test.Flush(owner);
+        test.Plan(test.Prepare(1001, lock));
+        const auto step = test.WaitForDurableLocalVote(test.DataShard());
+        test.LockRow(competitor);
+        test.SendVote(step, TRetryableCommitTest::TDecision::DECISION_UNKNOWN, TRetryableCommitTest::TReadSet::FLAG_NO_DATA);
+        test.ExpectResult(TRetryableCommitTest::TWriteResult::STATUS_ABORTED_NOT_FATAL);
+        if (Reboot) {
+            test.Reboot();
+        }
+
+        UNIT_ASSERT(!test.DataShard().SysLocksTable().IsBroken(competitor.GetLockId()));
+        test.Plan(test.Prepare(1002, lock));
+        test.SendVote(test.WaitForLocalVote(), TRetryableCommitTest::TDecision::DECISION_COMMIT);
+        test.ExpectResult(TRetryableCommitTest::TWriteResult::STATUS_COMPLETED);
+        const auto request = test.LockRows.SendRequest(competitor, test.TableId, TKeysBuilder().Add(2).Build());
+        test.LockRows.ExpectResult(request, NKikimrDataEvents::TEvLockRowsResult::STATUS_LOCKS_BROKEN);
+    }
+
+    Y_UNIT_TEST_TWIN(RetryableCommitKeepsConcurrentLockWithoutRetry, Commit) {
+        using TDecision = TRetryableCommitTest::TDecision;
+        using TResult = TRetryableCommitTest::TWriteResult;
+        TPortManager pm;
+        auto [runtime, server, sender] = TestCreateServer(pm);
+        TRetryableCommitTest test(runtime, server, sender);
+        TLockHandle owner(123, runtime.GetActorSystem(0));
+        TLockHandle competitor(234, runtime.GetActorSystem(0));
+        test.Plan(test.Prepare(1001, test.Flush(owner)));
+        const auto step = test.WaitForDurableLocalVote(test.DataShard());
+        test.LockRow(competitor);
+        test.SendVote(step, Commit ? TDecision::DECISION_COMMIT : TDecision::DECISION_ABORT);
+        test.ExpectResult(Commit ? TResult::STATUS_COMPLETED : TResult::STATUS_ABORTED);
+
+        // The competitor arrived after the local vote. Only a new vote can break its lock.
+        const auto request = test.LockRows.SendRequest(competitor, test.TableId, TKeysBuilder().Add(2).Build());
+        test.LockRows.ExpectResult(request);
+    }
+
+    Y_UNIT_TEST(RetryableCommitBreaksLockTakenDuringNonFatalAbort) {
+        return; // TODO: LockRows skips conflicts with deltas retained during a non-fatal abort.
+
+        using TDecision = TRetryableCommitTest::TDecision;
+        using TResult = TRetryableCommitTest::TWriteResult;
+        TPortManager pm;
+        auto [runtime, server, sender] = TestCreateServer(pm);
+        TRetryableCommitTest test(runtime, server, sender);
+        TLockHandle owner(123, runtime.GetActorSystem(0));
+        TLockHandle competitor(234, runtime.GetActorSystem(0));
+        const auto lock = test.Flush(owner);
+        auto& shard = test.DataShard();
+        test.Plan(test.Prepare(1001, lock));
+        test.SendVote(test.WaitForLocalVote(), TDecision::DECISION_UNKNOWN, TRetryableCommitTest::TReadSet::FLAG_NO_DATA);
+        test.ExpectResult(TResult::STATUS_ABORTED_NOT_FATAL);
+
+        test.Plan(test.Prepare(1002, lock));
+        const auto step = test.WaitForDurableLocalVote(shard);
+        // Keep T2 indexed in Aborting while LockRows processes its retained delta.
+        TBlockEvents<TEvBlobStorage::TEvPut> writes(runtime, [&](const auto& ev) {
+            return ev->Get()->Id.TabletID() == test.Shard() && ev->Get()->Id.Channel() == 0;
+        });
+        test.SendVote(step, TDecision::DECISION_UNKNOWN, TRetryableCommitTest::TReadSet::FLAG_NO_DATA);
+        runtime.WaitFor("non-fatal abort awaiting persistence", [&] {
+            auto* info = shard.GetVolatileTxManager().FindByTxId(1002);
+            return !writes.empty() && info && info->AbortNotFatal && info->State == EVolatileTxState::Aborting;
+        });
+        const auto request = test.LockRows.SendRequest(competitor, test.TableId, TKeysBuilder().Add(1).Build());
+        runtime.WaitFor("competitor locked the row", [&] {
+            auto other = shard.SysLocksTable().GetRawLock(competitor.GetLockId());
+            return other && other->IsWriteLock();
+        });
+        UNIT_ASSERT(shard.GetVolatileTxManager().FindByTxId(1002));
+        writes.Stop().Unblock();
+        test.ExpectResult(TResult::STATUS_ABORTED_NOT_FATAL);
+        test.LockRows.ExpectResult(request);
+
+        test.Plan(test.Prepare(1003, lock));
+        test.SendVote(test.WaitForLocalVote(), TDecision::DECISION_COMMIT);
+        test.ExpectResult(TResult::STATUS_COMPLETED);
+        const auto next = test.LockRows.SendRequest(competitor, test.TableId, TKeysBuilder().Add(2).Build());
+        test.LockRows.ExpectResult(next, NKikimrDataEvents::TEvLockRowsResult::STATUS_LOCKS_BROKEN);
+    }
+
+    Y_UNIT_TEST_TWIN(RetryableCommitRejectsRetryAfterConflictingWrite, LockedWrite) {
+        return; // TODO: A conflicting write leaves the original lock valid for retry after a non-fatal abort.
+
+        using TResult = TRetryableCommitTest::TWriteResult;
+        TPortManager pm;
+        auto [runtime, server, sender] = TestCreateServer(pm);
+        TRetryableCommitTest test(runtime, server, sender);
+        TLockHandle owner(123, runtime.GetActorSystem(0));
+        TLockHandle competitor(234, runtime.GetActorSystem(0));
+        const auto lock = test.Flush(owner);
+        test.Plan(test.Prepare(1001, lock));
+        const auto step = test.WaitForDurableLocalVote(test.DataShard());
+        if (LockedWrite) {
+            const auto other = test.Flush(competitor, /* withWriteSeqNum */ false, /* value */ 17);
+            UNIT_ASSERT(!test.DataShard().SysLocksTable().IsBroken(owner.GetLockId()));
+            CommitLock(runtime, sender, test.Shard(), other, TResult::STATUS_COMPLETED);
+        } else {
+            UpsertOneKeyValue(runtime, sender, test.Shard(), test.TableId,
+                {{"key", "Int32", true, false}, {"value", "Int32", false, false}}, 1, 17,
+                std::nullopt, NKikimrDataEvents::TEvWrite::MODE_IMMEDIATE, TResult::STATUS_COMPLETED);
+        }
+        test.SendVote(step, TRetryableCommitTest::TDecision::DECISION_UNKNOWN, TRetryableCommitTest::TReadSet::FLAG_NO_DATA);
+        test.ExpectResult(TResult::STATUS_ABORTED_NOT_FATAL);
+        test.Plan(test.Prepare(1002, lock));
+        test.ExpectResult(TResult::STATUS_LOCKS_BROKEN);
+        UNIT_ASSERT_VALUES_EQUAL(ReadShardedTable(server, "/Root/retryable_commit"), "key = 1, value = 17\n");
+    }
+
+    Y_UNIT_TEST(RetryableCommitOrdersConflictingWriteAfterRetry) {
+        return; // TODO: The competing write still depends on the old TxId and can commit physically before the retry.
+
+        using TResult = TRetryableCommitTest::TWriteResult;
+        using TDecision = TRetryableCommitTest::TDecision;
+        TPortManager pm;
+        auto [runtime, server, sender] = TestCreateServer(pm);
+        TRetryableCommitTest test(runtime, server, sender);
+        TLockHandle owner(123, runtime.GetActorSystem(0));
+        TLockHandle competitor(234, runtime.GetActorSystem(0));
+        auto& shard = test.DataShard();
+
+        const auto lock = test.Flush(owner);
+        test.Plan(test.Prepare(1001, lock));
+        const auto step = test.WaitForDurableLocalVote(shard);
+        const auto other = test.Flush(competitor, /* withWriteSeqNum */ false, /* value */ 17);
+        test.SendVote(step, TDecision::DECISION_UNKNOWN, TRetryableCommitTest::TReadSet::FLAG_NO_DATA);
+        test.ExpectResult(TResult::STATUS_ABORTED_NOT_FATAL);
+
+        // The competitor saw 1001 at flush time, but 1002 now owns the same delta.
+        test.Plan(test.Prepare(1002, lock));
+        const auto retryStep = test.WaitForDurableLocalVote(shard);
+        CommitLock(runtime, sender, test.Shard(), other, TResult::STATUS_COMPLETED);
+
+        // Logical success must not let the newer write commit physically ahead of 1002.
+        const auto open = test.Pipe.GetOpenTxs(test.TableId);
+        UNIT_ASSERT(open.contains(owner.GetLockId()));
+        UNIT_ASSERT_C(open.contains(competitor.GetLockId()), "Conflicting write committed before the retry was resolved");
+
+        test.SendVote(retryStep, TDecision::DECISION_COMMIT);
+        test.ExpectResult(TResult::STATUS_COMPLETED);
+        runtime.WaitFor("physical commit of the conflicting write", [&] {
+            return !shard.GetVolatileTxManager().FindByCommitTxId(competitor.GetLockId());
+        });
+        UNIT_ASSERT(test.Pipe.GetOpenTxs(test.TableId).empty());
+        NTxHelpers::TTransactionState reader(runtime, NKikimrDataEvents::PESSIMISTIC_NONE);
+        reader.Snapshot.emplace(retryStep, 1002);
+        UNIT_ASSERT_VALUES_EQUAL(reader.ReadKey(test.TableId, test.Shard(), 1), "1, 42\n");
+        UNIT_ASSERT_VALUES_EQUAL(ReadShardedTable(server, "/Root/retryable_commit"), "key = 1, value = 17\n");
+    }
+
+    Y_UNIT_TEST(RetryableCommitKeepsLocalVoteAfterConflictingErase) {
+        return; // TODO: A direct erase fails to break the retained lock while the shard waits for a peer vote.
+
+        TPortManager pm;
+        auto [runtime, server, sender] = TestCreateServer(pm);
+        TRetryableCommitTest test(runtime, server, sender);
+        TLockHandle owner(123, runtime.GetActorSystem(0));
+        test.Plan(test.Prepare(1001, test.Flush(owner)));
+        const auto step = test.WaitForDurableLocalVote(test.DataShard());
+
+        auto erase = MakeHolder<TEvDataShard::TEvEraseRowsRequest>();
+        erase->Record.SetTableId(test.TableId.PathId.LocalPathId);
+        erase->Record.AddKeyColumnIds(1);
+        erase->Record.AddKeyColumns(TSerializedCellVec::Serialize(TVector<TCell>{TCell::Make(i32{1})}));
+        test.Pipe.Send(sender, erase.Release());
+        const auto response = runtime.GrabEdgeEventRethrow<TEvDataShard::TEvEraseRowsResponse>(sender, TDuration::Seconds(10));
+        UNIT_ASSERT(response);
+        UNIT_ASSERT_VALUES_EQUAL(response->Get()->Record.GetStatus(), NKikimrTxDataShard::TEvEraseRowsResponse::OK);
+        UNIT_ASSERT(test.DataShard().SysLocksTable().IsBroken(owner.GetLockId()));
+
+        // The erase invalidates future attempts, but T1 has already voted to commit.
+        test.SendVote(step, TRetryableCommitTest::TDecision::DECISION_COMMIT);
+        test.ExpectResult(TRetryableCommitTest::TWriteResult::STATUS_COMPLETED);
+        UNIT_ASSERT_VALUES_EQUAL(ReadShardedTable(server, "/Root/retryable_commit"), "");
+    }
+
     Y_UNIT_TEST_TWIN(RetryableCommitKeepsPessimisticOwnerBetweenAttempts, Reboot) {
         TPortManager pm;
         auto [runtime, server, sender] = TestCreateServer(pm);

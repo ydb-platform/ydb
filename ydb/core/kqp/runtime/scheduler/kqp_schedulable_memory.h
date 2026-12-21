@@ -12,19 +12,15 @@ namespace NKikimr::NKqp::NScheduler {
 
 class TSchedulableMemory {
 public:
-    // The elastic memory percent is the part of the fair-shares and the total limit
-    // given for the elastic growth of the tasks (E): the optional memory is given only within it, and the availability
-    // is the bytes left in it. The rest is kept for the mandatory memory. The scheduler itself knows nothing about it.
-    // TODO: the same elastic part for every task of the tx - give each task its own budget of E instead.
-    explicit TSchedulableMemory(const NHdrf::NDynamic::TQueryPtr& query, double elasticMemoryPercent = 100);
+    explicit TSchedulableMemory(const NHdrf::NDynamic::TQueryPtr& query);
 
     // Without the query - only for the cheap accounting of the default pool, which may have no query nodes.
     // Then the fair-share of the pool isn't checked, only the total limit. Passing a named pool throws.
-    explicit TSchedulableMemory(const NHdrf::NDynamic::TPoolPtr& pool, double elasticMemoryPercent = 100);
+    explicit TSchedulableMemory(const NHdrf::NDynamic::TPoolPtr& pool);
     ~TSchedulableMemory();
 
-    // Refused when the memory doesn't fit into the fair-shares or the total limit; the optional
-    // memory - into their elastic parts.
+    // Refused when the memory doesn't fit into AllMemoryFairShare; optional memory is refused past
+    // ElasticMemoryFairShare.
     bool TryIncreaseUsage(ui64 bytes, bool optional);
     void DecreaseUsage(ui64 bytes, bool optional);
 
@@ -35,7 +31,7 @@ public:
     void IncreaseDemand(ui64 bytes);
     void DecreaseDemand(ui64 bytes);
 
-    // The least memory left in the elastic parts of the fair-shares and the node limit.
+    // The least memory left within ElasticMemoryFairShare across the leaf and compressed ancestors.
     // Negative on overuse, |value| is the overuse.
     i64 GetAvailability() const;
 
@@ -52,7 +48,6 @@ private:
     // Set for default-pool consumers so their usage is accounted on the default pool and node root without
     // consuming or checking the database's named-pool memory share.
     const NHdrf::NDynamic::TTreeElement* SkippedDatabase = nullptr;
-    const double ElasticMemoryPercent;
     std::atomic<ui64> AllMemoryDemand = 0;
     std::atomic<ui64> ElasticMemoryDemand = 0;
 };
@@ -63,7 +58,6 @@ bool IsMemoryScheduled();
 
 // The memory of a tx: of its query node, if there is one, otherwise of the default pool of its database
 // (an empty database means the database of the node). Without the scheduler - nullptr. Must be called from an actor.
-TSchedulableMemoryPtr CreateSchedulableMemory(const NHdrf::NDynamic::TQueryPtr& query, const NHdrf::TDatabaseId& databaseId,
-    double elasticMemoryPercent);
+TSchedulableMemoryPtr CreateSchedulableMemory(const NHdrf::NDynamic::TQueryPtr& query, const NHdrf::TDatabaseId& databaseId);
 
 } // namespace NKikimr::NKqp::NScheduler

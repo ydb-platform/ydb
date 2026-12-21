@@ -50,8 +50,8 @@ const TDuration KQP_TASK_DEFAULT_DURATION = TDuration::Seconds(5);
 // with a memory limit - its fair-share comes to the queries of the pool with the snapshot
 constexpr ui64 QUERY_MEMORY_LIMIT = 1'000;
 constexpr ui64 POOL_MEMORY_LIMIT = 500;
-// the part of the limits given for the optional memory, like the default SpillingPercent
-constexpr double ELASTIC_MEMORY_PERCENT = 80;
+// the part of the limits reserved for mandatory memory, matching the default 100 - SpillingPercent
+constexpr double MANDATORY_MEMORY_RESERVE_PERCENT = 20;
 const TString DATABASE_ID = "db";
 const TString POOL_ID = "pool";
 
@@ -183,6 +183,7 @@ NScheduler::TComputeSchedulerPtr MakeComputeScheduler() {
             },
         });
     auto configuration = std::make_unique<NScheduler::NHdrf::NStatic::TRoot>(12, QUERY_MEMORY_LIMIT);
+    configuration->MandatoryMemoryReservePercent = MANDATORY_MEMORY_RESERVE_PERCENT;
     configuration->GetOrCreateDatabase(DATABASE_ID).GetOrCreatePool(POOL_ID).MemoryLimit = POOL_MEMORY_LIMIT;
     scheduler->UpdateConfiguration(std::move(configuration));
     return scheduler;
@@ -999,7 +1000,7 @@ void KqpRm::SchedulerQueryMemoryAccounting() {
     auto scheduler = MakeComputeScheduler();
     auto schedulerQuery = scheduler->AddOrUpdateQuery(DATABASE_ID, POOL_ID, 1);
     scheduler->UpdateFairShare();
-    auto memory = std::make_shared<NScheduler::TSchedulableMemory>(schedulerQuery, ELASTIC_MEMORY_PERCENT);
+    auto memory = std::make_shared<NScheduler::TSchedulableMemory>(schedulerQuery);
     CheckQueryMemoryAccounting(CreateQueryQuotaManager(MakeTx(1, rm, POOL_ID, 100, DATABASE_ID), memory));
     CheckQueryMemoryAccounting(CreateQueryQuotaManager(MakeTx(2, rm, POOL_ID, 100, DATABASE_ID), memory, false), false);
 }
@@ -3603,7 +3604,7 @@ void KqpRm::SchedulerQueryQuotaManager() {
 
     {
         auto tx = MakeTx(1, rm, POOL_ID, 100, DATABASE_ID);
-        auto memory = std::make_shared<NScheduler::TSchedulableMemory>(schedulerQuery, ELASTIC_MEMORY_PERCENT);
+        auto memory = std::make_shared<NScheduler::TSchedulableMemory>(schedulerQuery);
         auto query = CreateQueryQuotaManager(tx, memory);
         auto usage = [&]() -> ui64 {
             return scheduler->GetTotalMemoryUsage();
@@ -3742,7 +3743,7 @@ void KqpRm::SchedulerQueryQuotaManagerGrowthUpdatesDemand() {
 
     {
         auto tx = MakeTx(1, rm, POOL_ID, 100, DATABASE_ID);
-        auto memory = std::make_shared<NScheduler::TSchedulableMemory>(schedulerQuery, ELASTIC_MEMORY_PERCENT);
+        auto memory = std::make_shared<NScheduler::TSchedulableMemory>(schedulerQuery);
         auto query = CreateQueryQuotaManager(tx, memory);
 
         // Light task with zero elastic estimate grows via TaskQuotaManager allocations.
@@ -3786,8 +3787,8 @@ void KqpRm::SchedulerQueryQuotaManagerGrowthUpdatesDemand() {
     {
         auto tx1 = MakeTx(2, rm, "", 100, DATABASE_ID);
         auto tx2 = MakeTx(3, rm, "", 100, DATABASE_ID);
-        auto q1 = CreateQueryQuotaManager(tx1, std::make_shared<NScheduler::TSchedulableMemory>(defaultPool, ELASTIC_MEMORY_PERCENT));
-        auto q2 = CreateQueryQuotaManager(tx2, std::make_shared<NScheduler::TSchedulableMemory>(defaultPool, ELASTIC_MEMORY_PERCENT));
+        auto q1 = CreateQueryQuotaManager(tx1, std::make_shared<NScheduler::TSchedulableMemory>(defaultPool));
+        auto q2 = CreateQueryQuotaManager(tx2, std::make_shared<NScheduler::TSchedulableMemory>(defaultPool));
 
         UNIT_ASSERT(q1->AllocateTasks(1, 100, /* elasticMemory = */ 0));
         UNIT_ASSERT(q1->AllocateQuota(500, /* isOptional = */ false)); // used=600, declared=100
@@ -3824,7 +3825,7 @@ void KqpRm::SchedulerQueryQuotaManagerDefaultPool() {
 
     {
         auto tx = MakeTx(1, rm, "", 100, DATABASE_ID);
-        auto memory = std::make_shared<NScheduler::TSchedulableMemory>(pool, ELASTIC_MEMORY_PERCENT);
+        auto memory = std::make_shared<NScheduler::TSchedulableMemory>(pool);
         auto query = CreateQueryQuotaManager(tx, memory);
 
         UNIT_ASSERT(query->AllocateTasks(1, 700));
@@ -3918,7 +3919,7 @@ void KqpRm::SchedulerTaskQuotaManagerOptional() {
     auto rm = GetKqpResourceManager(ResourceManagers.front().NodeId());
     auto scheduler = MakeComputeScheduler();
     auto memory = std::make_shared<NScheduler::TSchedulableMemory>(
-        scheduler->GetOrCreateMemoryPool(DATABASE_ID, ""), ELASTIC_MEMORY_PERCENT);
+        scheduler->GetOrCreateMemoryPool(DATABASE_ID, ""));
     scheduler->UpdateFairShare();
     auto usage = [&]() -> ui64 {
         return scheduler->GetTotalMemoryUsage();
@@ -4026,7 +4027,7 @@ void KqpRm::SchedulerConcurrentChannels() {
     auto rm = GetKqpResourceManager(ResourceManagers.front().NodeId());
     auto scheduler = MakeComputeScheduler();
     auto memory = std::make_shared<NScheduler::TSchedulableMemory>(
-        scheduler->GetOrCreateMemoryPool(DATABASE_ID, ""), ELASTIC_MEMORY_PERCENT);
+        scheduler->GetOrCreateMemoryPool(DATABASE_ID, ""));
     scheduler->UpdateFairShare();
 
     {

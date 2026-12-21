@@ -3484,6 +3484,7 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerMemory) {
             - Named pools still have default pool's usage subtracted from their share.
         */
         auto scheduler = MakeScheduler(1'000);
+        scheduler->SetMandatoryMemoryReserve(20.0);
         scheduler->AddOrUpdatePool("db1", NResourcePool::DEFAULT_POOL_ID, {.MemoryLimit = 100});
         scheduler->AddOrUpdatePool("db1", "pool1", {.MemoryLimit = 1'000});
 
@@ -3491,9 +3492,9 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerMemory) {
         auto q2 = scheduler->AddOrUpdateQuery("db1", NResourcePool::DEFAULT_POOL_ID, 2);
         auto qNamed = scheduler->AddOrUpdateQuery("db1", "pool1", 3);
 
-        TSchedulableMemory m1(q1, /* elasticMemoryPercent */ 80);
-        TSchedulableMemory m2(q2, /* elasticMemoryPercent */ 80);
-        TSchedulableMemory mNamed(qNamed, /* elasticMemoryPercent */ 80);
+        TSchedulableMemory m1(q1);
+        TSchedulableMemory m2(q2);
+        TSchedulableMemory mNamed(qNamed);
 
         m1.IncreaseDemand(1'000);
         UNIT_ASSERT(m1.TryIncreaseUsage(200, false));
@@ -3668,12 +3669,13 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerMemory) {
             - The availability is the rest of the nearest elastic part, negative past it
         */
         auto scheduler = MakeScheduler(1'000);
+        scheduler->SetMandatoryMemoryReserve(20.0);
         scheduler->AddOrUpdatePool("db1", "pool1", {.MemoryLimit = 500});
         auto query = scheduler->AddOrUpdateQuery("db1", "pool1", 1);
         scheduler->UpdateFairShare();
 
-        TSchedulableMemory poolMemory(query, /* elasticMemoryPercent */ 80);
-        TSchedulableMemory defaultMemory(scheduler->GetOrCreateMemoryPool("db1", ""), /* elasticMemoryPercent */ 80);
+        TSchedulableMemory poolMemory(query);
+        TSchedulableMemory defaultMemory(scheduler->GetOrCreateMemoryPool("db1", ""));
 
         UNIT_ASSERT_VALUES_EQUAL(query->GetSnapshot()->AllMemoryFairShare, 500);
 
@@ -3997,6 +3999,7 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerMemory) {
             - When all pools become idle, the full budget is split among them.
         */
         auto scheduler = MakeScheduler(1'000);
+        scheduler->SetMandatoryMemoryReserve(20.0);
         for (int i = 0; i < 10; ++i) {
             const TString poolId = TStringBuilder() << "p" << i;
             scheduler->AddOrUpdatePool("db1", poolId, {.MemoryLimit = 1'000});
@@ -4004,7 +4007,7 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerMemory) {
             UNIT_ASSERT(scheduler->GetReadQuery("db1", poolId));
         }
         auto query1 = scheduler->AddOrUpdateQuery("db1", "p0", 1);
-        TSchedulableMemory memory1(query1, /* elasticMemoryPercent */ 80);
+        TSchedulableMemory memory1(query1);
         memory1.IncreaseDemand(10);
         scheduler->UpdateFairShare();
 
@@ -4041,8 +4044,9 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerMemory) {
         memory1.IncreaseDemand(90);
         memory2.IncreaseDemand(100);
         scheduler->UpdateFairShare();
-        UNIT_ASSERT_VALUES_EQUAL(query1->GetSnapshot()->AllMemoryFairShare, 300);
-        UNIT_ASSERT_VALUES_EQUAL(query2->GetSnapshot()->AllMemoryFairShare, 700);
+        // Inflated demands 125 + 125 = 250; remaining 750 headroom splits 1:3 -> 125+188=313 and 125+562=687.
+        UNIT_ASSERT_VALUES_EQUAL(query1->GetSnapshot()->AllMemoryFairShare, 313);
+        UNIT_ASSERT_VALUES_EQUAL(query2->GetSnapshot()->AllMemoryFairShare, 687);
         UNIT_ASSERT_VALUES_EQUAL(scheduler->GetSnapshotPool("db1", "p2")->AllMemoryFairShare, 0);
 
         // Default-pool activity in db2 subtracts from total budget (1000 - 200 = 800),
@@ -4079,6 +4083,7 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerMemory) {
             - Across databases, an idle db2 propagates its AllMemoryStartShare to its child pools.
         */
         auto scheduler = MakeScheduler(1'000);
+        scheduler->SetMandatoryMemoryReserve(20.0);
         scheduler->AddOrUpdatePool("db1", "p0", {.Weight = 3.0, .MemoryLimit = 1'000});
         scheduler->AddOrUpdatePool("db1", "p1", {.Weight = 1.0, .MemoryLimit = 1'000});
         scheduler->AddOrUpdatePool("db1", "p_small", {.Weight = 1.0, .MemoryLimit = 100});
@@ -4091,7 +4096,7 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerMemory) {
         UNIT_ASSERT(scheduler->GetReadQuery("db2", "p_db2"));
 
         auto query1 = scheduler->AddOrUpdateQuery("db1", "p0", 1);
-        TSchedulableMemory memory1(query1, /* elasticMemoryPercent */ 80);
+        TSchedulableMemory memory1(query1);
         memory1.IncreaseDemand(10);
         scheduler->UpdateFairShare();
 
@@ -4376,6 +4381,7 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerMemory) {
         auto root = std::make_shared<NHdrf::NDynamic::TRoot>(counters);
 
         auto staticTree = std::make_shared<NHdrf::NStatic::TRoot>(12, 1'000);
+        staticTree->MandatoryMemoryReservePercent = 20.0;
         auto& staticDb = staticTree->GetOrCreateDatabase("db1");
         auto& staticParent = staticDb.GetOrCreatePool("parent");
         staticParent.MemoryLimit = 500;
@@ -4399,9 +4405,9 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerMemory) {
         childPool1->AddQuery(q1);
         childPool2->AddQuery(q2);
 
-        TSchedulableMemory m1(q1, /* elasticMemoryPercent */ 80);
-        TSchedulableMemory m2(q2, /* elasticMemoryPercent */ 80);
-        TSchedulableMemory mDefault(defaultPool, /* elasticMemoryPercent */ 80);
+        TSchedulableMemory m1(q1);
+        TSchedulableMemory m2(q2);
+        TSchedulableMemory mDefault(defaultPool);
 
         auto update = [&] {
             NHdrf::NSnapshot::TRootPtr snap(root->TakeSnapshot());
@@ -4457,6 +4463,7 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerMemory) {
 
         // Lowering TotalMemoryLimit via SetStaticTree takes effect immediately without UpdateFairShare().
         auto tighterTree = std::make_shared<NHdrf::NStatic::TRoot>(12, 900);
+        tighterTree->MandatoryMemoryReservePercent = 20.0;
         root->SetStaticTree(tighterTree);
         UNIT_ASSERT_VALUES_EQUAL(root->AllMemoryFairShare.load(), 900);
         UNIT_ASSERT_VALUES_EQUAL(mDefault.GetAvailability(), -280); // 80% of 900 = 720; 720 - 1000 = -280
@@ -4481,6 +4488,7 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerMemory) {
               so all 5 optional consumers combined stop at 200 and preserve the 50 mandatory cushion without drift.
         */
         auto scheduler = MakeScheduler(1'000);
+        scheduler->SetMandatoryMemoryReserve(20.0);
         scheduler->AddOrUpdatePool("db1", "pA", {.Weight = 1.0, .MemoryLimit = 1'000});
         scheduler->AddOrUpdatePool("db1", "pB", {.Weight = 1.0, .MemoryLimit = 1'000});
 
@@ -4488,9 +4496,9 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerMemory) {
         auto qNoble = scheduler->AddOrUpdateQuery("db1", "pA", 1);
         auto qPeerSamePool = scheduler->AddOrUpdateQuery("db1", "pA", 2);
         auto qPeerOtherPool = scheduler->AddOrUpdateQuery("db1", "pB", 3);
-        TSchedulableMemory mNoble(qNoble, 80);
-        TSchedulableMemory mPeerSame(qPeerSamePool, 80);
-        TSchedulableMemory mPeerOther(qPeerOtherPool, 80);
+        TSchedulableMemory mNoble(qNoble);
+        TSchedulableMemory mPeerSame(qPeerSamePool);
+        TSchedulableMemory mPeerOther(qPeerOtherPool);
 
         mNoble.IncreaseDemand(250);
         mPeerSame.IncreaseDemand(250);
@@ -4521,7 +4529,7 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerMemory) {
         std::vector<std::unique_ptr<TSchedulableMemory>> memories;
         for (ui64 i = 0; i < 5; ++i) {
             queries.push_back(scheduler->AddOrUpdateQuery("db1", "pA", 10 + i));
-            memories.push_back(std::make_unique<TSchedulableMemory>(queries.back(), 80));
+            memories.push_back(std::make_unique<TSchedulableMemory>(queries.back()));
             memories.back()->IncreaseDemand(100);
         }
         scheduler->UpdateFairShare();
@@ -4643,24 +4651,27 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerMemory) {
               the consumer clears ElasticMemoryDemand without leaks.
         */
         auto scheduler = MakeScheduler(1'000);
+        scheduler->SetMandatoryMemoryReserve(20.0);
         scheduler->AddOrUpdatePool("db1", "pA", {.MemoryLimit = 1'000});
         scheduler->AddOrUpdatePool("db1", "pB", {.MemoryLimit = 1'000});
 
         auto q1 = scheduler->AddOrUpdateQuery("db1", "pA", 1);
         auto q2 = scheduler->AddOrUpdateQuery("db1", "pB", 2);
-        TSchedulableMemory m1(q1, 80);
-        TSchedulableMemory m2(q2, 100);
+        TSchedulableMemory m1(q1);
+        TSchedulableMemory m2(q2);
 
         m1.IncreaseDemand(100);
         m2.IncreaseDemand(100);
         scheduler->UpdateFairShare();
-        // Equal pools split 1000 as 500 / 500 (100 demand + 400 headroom each); q1 elastic ceiling is 80% * 500 = 400.
+        // Equal pools split 1000 as 500 / 500; q1 elastic ceiling is 80% * 500 = 400.
         UNIT_ASSERT_VALUES_EQUAL(q1->AllMemoryFairShare.load(), 500);
+        UNIT_ASSERT_VALUES_EQUAL(q1->ElasticMemoryFairShare.load(), 400);
         UNIT_ASSERT_VALUES_EQUAL(q2->AllMemoryFairShare.load(), 500);
+        UNIT_ASSERT_VALUES_EQUAL(q2->ElasticMemoryFairShare.load(), 400);
 
         // 1. Separate M and E usage and typed release order (freeing M does not touch E).
         UNIT_ASSERT(m1.TryIncreaseUsage(120, /* optional */ false)); // M = 120, E = 0
-        UNIT_ASSERT(m1.TryIncreaseUsage(280, /* optional */ true));  // M = 120, E = 280 -> All = 400 (hits 80% ceiling)
+        UNIT_ASSERT(m1.TryIncreaseUsage(280, /* optional */ true));  // M = 120, E = 280 -> All = 400 (hits ElasticMemoryFairShare)
         UNIT_ASSERT_VALUES_EQUAL(q1->AllMemoryUsage.load(), 400);
         UNIT_ASSERT_VALUES_EQUAL(q1->ElasticMemoryUsage.load(), 280);
         UNIT_ASSERT_VALUES_EQUAL(q1->GetMandatoryMemoryUsage(), 120);
@@ -4673,23 +4684,26 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerMemory) {
         UNIT_ASSERT_VALUES_EQUAL(q1->GetMandatoryMemoryUsage(), 100);
         UNIT_ASSERT(m1.TryIncreaseUsage(20, /* optional */ true)); // M = 100, E = 300 -> All = 400
 
-        // 2. Repeated refused optional requests set ElasticMemoryDemand idempotently (no += accumulation, no /0.8).
+        // 2. Repeated refused optional requests set ElasticMemoryDemand idempotently (no += accumulation).
         UNIT_ASSERT(!m1.TryIncreaseUsage(200, /* optional */ true));
         UNIT_ASSERT(!m1.TryIncreaseUsage(200, /* optional */ true));
         UNIT_ASSERT_VALUES_EQUAL(q1->ElasticMemoryDemand.load(), 200);
 
+        m2.IncreaseDemand(100); // q2 raw demand becomes 200 -> pB inflated demand = 250
         const auto snap = scheduler->UpdateFairShare();
-        // Demand of q1 = M(100) + E_demand(300 + 200) = 600; q2 demands 100 -> total = 700.
-        UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 700);
+        // Raw query demands: q1 = M(100) + E_demand(300 + 200) = 600; q2 = 200 -> TotalMemoryDemand = 800.
+        // Leaf-pool demands with 20% reserve: pA = 600 / 0.8 = 750, pB = 200 / 0.8 = 250 -> exact 750 / 250 split!
+        UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 800);
         const auto pASnap = std::static_pointer_cast<NHdrf::NSnapshot::TPool>(snap->GetDatabase("db1")->GetPool("pA"));
         UNIT_ASSERT_VALUES_EQUAL(q1->GetSnapshot()->MandatoryMemoryUsage, 100);
         UNIT_ASSERT_VALUES_EQUAL(q1->GetSnapshot()->ElasticMemoryUsage, 300);
         UNIT_ASSERT_VALUES_EQUAL(q1->GetSnapshot()->ElasticMemoryDemand, 500);
         UNIT_ASSERT_VALUES_EQUAL(q1->GetSnapshot()->AllMemoryDemand, 600);
         UNIT_ASSERT_VALUES_EQUAL(pASnap->ElasticMemoryDemand, 500);
-        // Demand 600 + 100 = 700, remaining 300 headroom splits 150 / 150 -> pA gets 750 (80% = 600!), pB gets 250!
         UNIT_ASSERT_VALUES_EQUAL(q1->AllMemoryFairShare.load(), 750);
+        UNIT_ASSERT_VALUES_EQUAL(q1->ElasticMemoryFairShare.load(), 600);
         UNIT_ASSERT_VALUES_EQUAL(q2->AllMemoryFairShare.load(), 250);
+        UNIT_ASSERT_VALUES_EQUAL(q2->ElasticMemoryFairShare.load(), 200);
 
         // 3. Once fair-share expands, optional grant succeeds and clears ElasticMemoryDemand immediately.
         UNIT_ASSERT(m1.TryIncreaseUsage(200, /* optional */ true)); // M = 100, E = 500 -> All = 600
@@ -4697,7 +4711,7 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerMemory) {
         UNIT_ASSERT_VALUES_EQUAL(q1->ElasticMemoryUsage.load(), 500);
         UNIT_ASSERT_VALUES_EQUAL(q1->GetMandatoryMemoryUsage(), 100);
         scheduler->UpdateFairShare();
-        UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 700);
+        UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 800);
 
         // 4. Shrinking optional usage clears any new refused ElasticMemoryDemand.
         UNIT_ASSERT(!m1.TryIncreaseUsage(50, /* optional */ true));
@@ -4705,11 +4719,11 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerMemory) {
         m1.DecreaseUsage(100, /* optional */ true); // M = 100, E = 400 -> All = 500, ElasticMemoryDemand = 0
         UNIT_ASSERT_VALUES_EQUAL(q1->ElasticMemoryDemand.load(), 0);
         scheduler->UpdateFairShare();
-        UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 600);
+        UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 700);
 
         // 5. Destroying a consumer cleans up ElasticMemoryDemand; freeing all E and M resets ElasticMemoryDemand and usage.
         {
-            TSchedulableMemory transient(q2, 80); // 80% * 250 = 200
+            TSchedulableMemory transient(q2); // ElasticMemoryFairShare = 200
             UNIT_ASSERT(!transient.TryIncreaseUsage(250, /* optional */ true));
             UNIT_ASSERT_VALUES_EQUAL(q2->ElasticMemoryDemand.load(), 250);
         }
@@ -4721,7 +4735,7 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerMemory) {
         UNIT_ASSERT_VALUES_EQUAL(q1->GetMandatoryMemoryUsage(), 50);
         m1.DecreaseUsage(50, /* optional */ false);
         m1.DecreaseDemand(100);
-        m2.DecreaseDemand(100);
+        m2.DecreaseDemand(200);
         scheduler->UpdateFairShare();
         UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryUsage(), 0);
         UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 0);

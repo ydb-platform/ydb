@@ -147,9 +147,10 @@ public:
             if (arg(2) == NResourcePool::DEFAULT_POOL_ID) {
                 DefaultPool = Scheduler.GetOrCreateMemoryPool(kDatabaseId, arg(2)).get();
             }
+            (void)elasticPercent;
             auto [query, initialMemory] = Scheduler.AddOrUpdateQuery(kDatabaseId, arg(2), qid, initialDemand);
             Memories[qid] = TMemoryEntry{
-                .Memory = std::make_shared<TSchedulableMemory>(query, elasticPercent),
+                .Memory = std::make_shared<TSchedulableMemory>(query),
                 .InitialMemory = std::move(initialMemory),
                 .Pool = query->GetParent(),
             };
@@ -164,11 +165,12 @@ public:
             const auto elasticPercent = FromString<double>(arg(2));
             Y_ENSURE(std::isfinite(elasticPercent) && elasticPercent >= 0 && elasticPercent <= 100,
                 "Elastic percent must be between 0 and 100");
+            (void)elasticPercent;
             const TString defaultPoolId(NResourcePool::DEFAULT_POOL_ID);
             auto pool = Scheduler.GetOrCreateMemoryPool(kDatabaseId, defaultPoolId);
             DefaultPool = pool.get();
             Memories[qid] = TMemoryEntry{
-                .Memory = std::make_shared<TSchedulableMemory>(pool, elasticPercent),
+                .Memory = std::make_shared<TSchedulableMemory>(pool),
                 .Pool = pool.get(),
             };
             if (std::ranges::find(Pools, defaultPoolId) == Pools.end()) {

@@ -1,6 +1,6 @@
 # Measuring request latency
 
-Use `debug ping` to time sequential requests. Use `debug latency` to measure latency and throughput at different concurrency levels. Specify [global options](global-options.md), including connection settings, before `debug`.
+Use `debug ping` to time sequential requests. Use `debug latency` to measure latency and throughput at different concurrency levels. Specify the [connection parameters](../connect.md).
 
 ## debug ping {#ping}
 

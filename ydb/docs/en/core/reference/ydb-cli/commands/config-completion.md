@@ -16,10 +16,10 @@ Save the Bash script to `ydb-completion.bash` in the current directory:
 {{ ydb-cli }} config completion bash > ydb-completion.bash
 ```
 
-Check the first line of the Zsh script without saving it to a file. The `sed` command prints only the first line:
+Print the first line of the Zsh script without saving it to a file:
 
 ```bash
-{{ ydb-cli }} config completion zsh | sed -n '1p'
+{{ ydb-cli }} config completion zsh | head -1
 ```
 
 Result:

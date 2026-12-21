@@ -2,7 +2,7 @@
 
 Use `admin database config` to fetch and replace a database's YAML configuration. The `generate` and `version` subcommands return cluster information, not settings for an individual database.
 
-Specify the [connection parameters](../../connect.md) before `admin`: the endpoint and database path (`-e` and `-d`) or a [profile](../../profile/index.md) containing them (`-p`). These commands do not use the active profile by default.
+Specify the [connection parameters](../../connect.md): the endpoint and database path (`-e` and `-d`) or a [profile](../../profile/index.md) containing them (`-p`). These commands do not use the active profile by default.
 
 ## Fetch the configuration {#fetch}
 
@@ -22,7 +22,7 @@ To replace a database configuration, the cluster must have the `database_yaml_co
 
 The `replace` command replaces the entire database configuration. In the YAML document, set `metadata.kind` to `DatabaseConfig` and specify the database path in `metadata.database`. The path must match the database you connect to. When editing the output of [fetch](#fetch), leave `metadata.version` unchanged. The server checks this version to prevent overwriting concurrent changes.
 
-The command asks for confirmation before replacing the database configuration. To skip the prompt, specify `-y` (`--assume-yes`) before `admin`.
+The command asks for confirmation before replacing the database configuration. To skip the prompt, use the [global option](../global-options.md) `-y` (`--assume-yes`).
 
 ```bash
 {{ ydb-cli }} [global options...] admin database config replace -f FILE [options...]

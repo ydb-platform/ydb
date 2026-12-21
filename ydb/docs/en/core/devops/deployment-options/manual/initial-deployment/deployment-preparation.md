@@ -167,7 +167,7 @@ The names of block devices depend on the operating system settings provided by t
 
   To streamline the next setup step, it makes sense to use the same disk labels on cluster servers having the same disk configuration.
 
-2. Clear the disk with [`ydbd admin bs disk obliterate`](../../../../reference/ydbd.md#admin):
+2. Clear the disk by this command built-in the `ydbd` executable:
 
 {% note warning %}
 

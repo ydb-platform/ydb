@@ -2,9 +2,9 @@
 
 Use `admin database attribute` to view, set, or delete database attributes. Each attribute has a name and a string value. You can use `attr` as an alias for `attribute`.
 
-Specify the [connection parameters](../connect.md) before `admin`. For example, pass the endpoint and database path using the [global options](global-options.md) `-e` (`--endpoint`) and `-d` (`--database`), or explicitly select a [profile](../profile/index.md) with `-p` (`--profile`). These commands do not use the active profile by default. Do not pass a separate database path after the command.
+Specify the [connection parameters](../connect.md): the endpoint and database path (`-e` and `-d`) or a [profile](../profile/index.md) containing them (`-p`). These commands do not use the active profile by default.
 
-The `set` and `delete` commands prompt for confirmation before making changes. To skip the prompt, specify `-y` (`--assume-yes`) before `admin`.
+The `set` and `delete` commands prompt for confirmation before making changes. To skip the prompt, use the [global option](global-options.md) `-y` (`--assume-yes`).
 
 ## View attributes {#get}
 
@@ -32,7 +32,7 @@ The `delete` command (aliases: `del`, `remove`, `rm`) deletes one or more attrib
 
 ## Example {#example}
 
-The `/Root/test` database initially has no attributes. Set `stage` to `test` and list the attributes. The `-y` option skips the confirmation prompt.
+The `/Root/test` database initially has no attributes. Set `stage` to `test` and list the attributes.
 
 ```bash
 {{ ydb-cli }} -e grpc://localhost:2136 -d /Root/test -y admin database attribute set stage=test

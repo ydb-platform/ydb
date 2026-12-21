@@ -1,0 +1,45 @@
+# ydbd tools
+
+The `ydbd tools` utilities work with local configuration files and disks and perform administrative operations using internal server APIs.
+
+## Validate a configuration {#config}
+
+The `ydbd tools config validate` command checks changes to the [static group](../../concepts/glossary.md#static-group) in two local YAML files without applying them. Use `--current` for the current configuration and `--candidate` for the proposed configuration.
+
+```bash
+ydbd tools config validate --current current.yaml --candidate candidate.yaml
+```
+
+The command writes the result to stderr. Exit code `0` means validation passed (`OK`), `1` indicates an error, and `2` indicates a warning.
+
+## Manage local disks {#disk}
+
+The `ydbd tools disk` commands operate on a [physical disk (PDisk)](../../concepts/glossary.md#pdisk) on the server where you run the utility. Use the path to the block device as `PATH`.
+
+Command | Description
+--- | ---
+`ydbd tools disk info --main-key NUM PATH` | Displays disk format information. Use `--verbose` for details and `--lock` to lock the device while reading it.
+`ydbd tools disk format --guid NUM --main-key NUM PATH` | Formats the disk using the specified identifier (`--guid`) and encryption key (`--main-key`).
+`ydbd tools disk obliterate PATH` | Clears {{ ydb-short-name }} metadata so that the server can reformat the disk on startup.
+
+{% note warning %}
+
+Check the device path before running `format` or `obliterate`. These commands make existing data on the disk inaccessible.
+
+{% endnote %}
+
+## Schema operations {#scheme}
+
+The `ydbd tools scheme execute` command sends administrative operations to the internal [SchemeShard](../../concepts/glossary.md#scheme-shard) API. Pass a `TModifyScript` message in protobuf text format or the path to a file containing the message. For routine schema operations, use [`ydbd client scheme` commands](../ydb-cli/commands.md).
+
+```bash
+ydbd tools scheme execute -e ENDPOINT SCRIPT [--txid]
+```
+
+- `-e ENDPOINT` specifies the server endpoint for the internal API. Place connection options after `execute`.
+- `SCRIPT` is the message text or a file path, such as `schema-script.pb.txt`.
+- `-t`, `--txid` prints the transaction ID if the server returns one.
+
+## Temporary administration commands {#admin}
+
+The `ydbd tools admin bs` commands for distributed storage and the `ydbd tools admin console` commands for Console use internal server APIs. As the public API adds equivalent operations, the plan is to move them to `ydbd client` and remove commands that are no longer needed.

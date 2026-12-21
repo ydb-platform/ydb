@@ -6,7 +6,7 @@ The `topic consumer describe` command displays [topic consumer](../../concepts/d
 {{ ydb-cli }} [global options] topic consumer describe --consumer <name> [options] <topic-path>
 ```
 
-Specify [global options](commands/global-options.md) before `topic`. The required `<topic-path>` argument specifies the path to the topic.
+Specify the [connection parameters](connect.md) and the topic path (`<topic-path>`).
 
 ## Options {#options}
 

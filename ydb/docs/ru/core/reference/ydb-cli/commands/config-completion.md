@@ -16,10 +16,10 @@
 {{ ydb-cli }} config completion bash > ydb-completion.bash
 ```
 
-Проверить первую строку скрипта для Zsh, не сохраняя его в файл. Команда `sed` выводит только первую строку:
+Вывести первую строку скрипта для Zsh без сохранения в файл:
 
 ```bash
-{{ ydb-cli }} config completion zsh | sed -n '1p'
+{{ ydb-cli }} config completion zsh | head -1
 ```
 
 Результат:

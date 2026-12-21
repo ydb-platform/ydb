@@ -2,7 +2,7 @@
 
 The {{ ydb-short-name }} CLI provides software for managing your data in {{ ydb-short-name }}.
 
-[Install {{ ydb-short-name }} CLI](../install.md) or use the [embedded `ydbd client`](../../ydbd.md#client). To work with a database, configure the [connection and authentication](../connect.md).
+[Install {{ ydb-short-name }} CLI](../install.md) or use the [embedded `ydbd client`](../../ydbd/client.md). To work with a database, configure the [connection and authentication](../connect.md).
 
 Browse [all commands](../commands.md) or go directly to an operation:
 

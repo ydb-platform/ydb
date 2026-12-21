@@ -6,7 +6,7 @@
 
 1. Перейти в узел по ssh.
 
-1. Выполнить команду [`ydbd cms request restart host`](../../reference/ydbd.md#cms):
+1. Выполнить команду
 
     ```bash
     ydbd cms request restart host {node_id} --user {user} --duration 60 --dry --reason 'some-reason'

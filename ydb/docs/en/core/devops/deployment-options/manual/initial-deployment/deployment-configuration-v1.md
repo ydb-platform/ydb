@@ -594,7 +594,7 @@ sudo chmod 700 /opt/ydb/certs
 
 - Manually
 
-  Run the {{ ydb-short-name }} data storage service on each static cluster node with [`ydbd server`](../../../../reference/ydbd.md#server):
+  Run the {{ ydb-short-name }} data storage service on each static cluster node with [`ydbd server`](../../../../reference/ydbd/server.md):
 
   ```bash
   sudo su - ydb
@@ -669,7 +669,7 @@ First, obtain an authentication token for request authorization. Run the command
 /opt/ydb/bin/ydb --ca-file ca.crt -e grpcs://`hostname -f`:2135 -d /Root --user root --no-password auth get-token -f > auth_token
 ```
 
-Initialize the cluster with [`ydbd admin blobstorage config init`](../../../../reference/ydbd.md#admin) using the token:
+Initialize the cluster using the obtained token:
 
 ```bash
 export LD_LIBRARY_PATH=/opt/ydb/lib
@@ -686,7 +686,7 @@ To work with row-oriented or column-oriented tables, you need to create at least
 
 To run the administrative database creation command, you need the Certificate Authority `ca.crt` file, same as for cluster initialization above.
 
-When creating the database with [`ydbd admin database`](../../../../reference/ydbd.md#admin), you set the initial number of storage groups, which determines the available I/O throughput and maximum storage capacity. The number of storage groups can be increased after database creation if needed.
+When creating the database, you set the initial number of storage groups, which determines the available I/O throughput and maximum storage capacity. The number of storage groups can be increased after database creation if needed.
 
 On one of the storage servers in the cluster, run the following commands:
 

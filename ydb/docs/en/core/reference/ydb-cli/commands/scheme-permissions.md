@@ -159,7 +159,7 @@ The `chown` command changes the owner of a schema object. By default, it leaves 
 {{ ydb-cli }} [global options] scheme permissions chown [options] <path> <owner>
 ```
 
-Specify [connection options](../connect.md) before `scheme`. The `<path>` argument specifies the object path. The `<owner>` argument is the name of the new owner, a user or a group.
+Specify [connection options](../connect.md). The `<path>` argument specifies the object path. The `<owner>` argument is the name of the new owner, a user or a group.
 
 With `-R` (`--recursive`), the client first lists the objects and then changes the owner of each object in a separate request. The operation is not transactional. The command stops at the first error without rolling back earlier changes.
 

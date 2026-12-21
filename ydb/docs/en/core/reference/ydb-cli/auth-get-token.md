@@ -6,7 +6,7 @@ The `auth get-token` command prints the token for the [authentication method](co
 {{ ydb-cli }} [global options] auth get-token [options]
 ```
 
-Specify [global options](commands/global-options.md) before `auth` and [command options](#options) after `get-token`. The command does not accept positional arguments.
+The command accepts [global options](commands/global-options.md) and [command options](#options), but no positional arguments.
 
 ## Options {#options}
 

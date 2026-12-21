@@ -33,7 +33,7 @@
     | `--grpc-cert`              | Путь к файлу сертификата узла `node.crt`. |
     | `--grpc-key`               | Путь к файлу секретного ключа узла `node.key`. |
 
-    Пример запуска узла базы данных командой [`ydbd server`](../../../reference/ydbd.md#server) с указанием путей к ключам и сертификатам TLS для gRPC:
+    Пример запуска узла базы данных командой [`ydbd server`](../../../reference/ydbd/server.md) с указанием путей к ключам и сертификатам TLS для gRPC:
 
     ```bash
     /opt/ydb/bin/ydbd server --config-dir /opt/ydb/cfg --tenant /Root/testdb \

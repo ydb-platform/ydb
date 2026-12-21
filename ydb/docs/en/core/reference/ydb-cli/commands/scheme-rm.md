@@ -6,7 +6,7 @@ The `scheme rm` command removes an object by its path in the database. You do no
 {{ ydb-cli }} [global options] scheme rm [options] <path>
 ```
 
-Specify [connection options](../connect.md) before `scheme`. The `<path>` argument accepts an absolute path or a path relative to the database root. For example, in the `/Root/test` database, `shop/orders` and `/Root/test/shop/orders` refer to the same object. You cannot use a `..` component, cross database boundaries, or remove the database itself.
+Specify [connection options](../connect.md). The `<path>` argument accepts an absolute path or a path relative to the database root. For example, in the `/Root/test` database, `shop/orders` and `/Root/test/shop/orders` refer to the same object. You cannot use a `..` component, cross database boundaries, or remove the database itself.
 
 ## Options {#options}
 
@@ -20,10 +20,6 @@ Specify [connection options](../connect.md) before `scheme`. The `<path>` argume
 | `--timeout DURATION` | Timeout for each server request, for example, `30s` or `1m`. A number without a unit specifies milliseconds. |
 
 If you answer `n`, press Enter without answering, or reach the end of standard input, the command skips removal. Declining removal is not an error, so exit code `0` does not guarantee that the object was removed. With `-i`, the command also preserves the parent directories of any skipped object.
-
-## Object types {#types}
-
-Supported objects include row and column tables, column stores, topics, views, external tables and data sources, coordination nodes, replications, transfers, streaming queries, secrets, resource pools, `SolomonVolume` volumes, directories, and backup collections.
 
 Recursive removal uses separate requests. If a request fails, previously removed objects are not restored.
 

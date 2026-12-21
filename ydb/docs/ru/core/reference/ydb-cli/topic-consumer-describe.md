@@ -6,7 +6,7 @@
 {{ ydb-cli }} [global options] topic consumer describe --consumer <name> [options] <topic-path>
 ```
 
-Укажите [глобальные параметры](commands/global-options.md) перед `topic`. Обязательный аргумент `<topic-path>` задаёт путь к топику.
+Укажите [параметры подключения](connect.md) и путь к топику (`<topic-path>`).
 
 ## Параметры {#options}
 

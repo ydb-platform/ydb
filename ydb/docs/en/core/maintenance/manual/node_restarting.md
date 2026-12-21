@@ -6,7 +6,7 @@ To make sure that the process is stoppable, follow these steps.
 
 1. Access the node via SSH.
 
-1. Run [`ydbd cms request restart host`](../../reference/ydbd.md#cms):
+1. Execute the command
 
    ```bash
    ydbd cms request restart host {node_id} --user {user} --duration 60 --dry --reason 'some-reason'

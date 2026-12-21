@@ -6,7 +6,7 @@ The `scheme cp` command (alias: `scheme copy`) copies a row table or a directory
 {{ ydb-cli }} [global options] scheme cp [options] <source> <destination>
 ```
 
-Specify [connection options](../connect.md) before `scheme`. Both paths can be absolute or relative to the database root. Neither path can contain a `..` component.
+Specify [connection options](../connect.md). Both paths can be absolute or relative to the database root. Neither path can contain a `..` component.
 
 | Argument | Description |
 | --- | --- |
@@ -19,8 +19,8 @@ The parent directory of the copy must exist. The command does not overwrite exis
 
 | Option | Description |
 | --- | --- |
-| `-r`, `--recursive` | Copy a directory and the row tables directly inside it. The directory can be empty. This version does not support nested directories. |
-| `--best-effort` | When copying a directory, skip unsupported objects, including nested directories. The command writes their paths to standard error and returns a nonzero exit code if it skips any objects. |
+| `-r`, `--recursive` | Copy a directory and the row tables directly inside it. The directory can be empty. |
+| `--best-effort` | When copying a directory, skip unsupported objects. The command writes their paths to standard error and returns a nonzero exit code if it skips any objects. |
 | `--timeout DURATION` | Timeout for each server request, for example, `30s` or `1m`. A number without a unit specifies milliseconds. |
 
 By default, the command checks the directory contents before copying. If it finds an unsupported object, it fails without creating the destination directory.

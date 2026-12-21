@@ -784,6 +784,13 @@ Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
         UNIT_ASSERT_VALUES_EQUAL(f.Row(uid).GetCompiledQueryAt(), prepared->CompiledAt.MicroSeconds());
         UNIT_ASSERT_VALUES_EQUAL(f.Row(uid).GetAccessCount(), 3);
 
+        // A private plan was not compiled from the shared graph: rejecting it leaves the graph in place.
+        f.SendByUid(uid, "root@builtin", /*usePessimisticLocks=*/true);
+        const auto privatePlan = f.Runtime.GrabEdgeEvent<TEvKqp::TEvCompileResponse>(f.Edge);
+        f.Runtime.Send(new IEventHandle(f.ServiceActor, f.Edge, new TEvKqp::TEvCompileInvalidateRequest(
+            uid, privatePlan->Get()->PublishedEntry, nullptr)));
+        UNIT_ASSERT_VALUES_EQUAL(f.Row(uid).GetCompiledQueryAt(), prepared->CompiledAt.MicroSeconds());
+
         f.SendByUid(uid);
         const auto normal = f.Receive(false);
         UNIT_ASSERT_VALUES_EQUAL(normal->Uid, uid);
@@ -1023,6 +1030,38 @@ Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
         f.Runtime.AdvanceCurrentTime(TDuration::Seconds(3));
         f.SendByUid(newer);
         UNIT_ASSERT_VALUES_EQUAL(f.ReceiveStatus(), Ydb::StatusIds::NOT_FOUND);
+    }
+
+    // At capacity one: a PREPARE keeps its UID over the typed alias of its query, and an EXECUTE kept in
+    // cache returns no query ID that went away during its execution.
+    Y_UNIT_TEST(QueryIdsAtCapacityOne) {
+        TPreCboFixture f(true, true, /*cacheSize=*/1);
+        f.Send("root@builtin", nullptr, "DECLARE $id AS Int64; SELECT name FROM `/Root/foo` WHERE id = $id;", /*prepare=*/true);
+        const TString prepared = f.Receive(false)->Uid;
+        f.SendByUid(prepared);
+        UNIT_ASSERT_VALUES_EQUAL(f.Receive(true)->Uid, prepared);
+
+        const TString text = "SELECT id FROM `/Root/foo` WHERE id = 1;";
+        TAutoPtr<IEventHandle> held;
+        auto hold = f.Runtime.AddObserver<TEvKqp::TEvCompileResponse>([&](TEvKqp::TEvCompileResponse::TPtr& ev) {
+            const auto& query = ev->Get()->CompileResult->Query;
+            if (!held && ev->Recipient != f.Edge && ev->Recipient != f.ServiceActor && query && query->Text() == text) {
+                held = ev.Release();
+            }
+        });
+        auto session = f.Runtime.WaitFuture(f.Kikimr.GetTableClient().CreateSession()).GetSession();
+        auto execution = session.ExecuteDataQuery(text, NYdb::NTable::TTxControl::BeginTx().CommitTx(),
+            NYdb::NTable::TExecDataQuerySettings().KeepInQueryCache(true));
+        TDispatchOptions captured;
+        captured.CustomFinalCondition = [&] { return bool(held); };
+        f.Runtime.DispatchEvents(captured, TDuration::Seconds(30));
+        UNIT_ASSERT(held);
+        f.Send("root@builtin", nullptr, "SELECT 43 AS takes_the_slot;");
+        f.Receive(false);
+        f.Runtime.Send(held.Release());
+        const auto result = f.Runtime.WaitFuture(execution);
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        UNIT_ASSERT(!result.GetQuery());
     }
 
     Y_UNIT_TEST(JoinedGraphPrepareChecksDroppedTable) {

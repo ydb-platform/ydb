@@ -46,8 +46,10 @@ std::shared_ptr<NChunks::TChunkPreparation> BuildColumnChunkFromArray(
     const auto loadContext = loader->BuildAccessorContext(accessor->GetRecordsCount());
     const auto arrToWrite = accessorConstructor->Construct(accessor, loadContext);
     UNIT_ASSERT(arrToWrite.IsSuccess());
-    return std::make_shared<NChunks::TChunkPreparation>(accessorConstructor->SerializeToString(*arrToWrite, loadContext),
-        *arrToWrite, TChunkAddress(columnId, 0), indexInfo.GetColumnFeaturesVerified(columnId));
+    const auto& columnFeatures = indexInfo.GetColumnFeaturesVerified(columnId);
+    auto blobAndMeta = accessorConstructor->SerializeToBlobAndMeta(*arrToWrite, loadContext);
+    return std::make_shared<NChunks::TChunkPreparation>(
+        std::move(blobAndMeta.Blob), *arrToWrite, TChunkAddress(columnId, 0), columnFeatures, std::move(blobAndMeta.Meta));
 }
 
 }   // namespace

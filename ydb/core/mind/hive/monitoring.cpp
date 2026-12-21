@@ -163,6 +163,12 @@ $(function() {
     });
     var params = new URLSearchParams(location.search);
     $('.hive-table-sortable').each(function(index) {
+        // Server-selected modes need separate sort histories, independent of query spelling.
+        var sortMode = $(this).attr('data-sort-mode');
+        var tableId = 'hive-' + params.get('TabletID') + '-' + (params.get('page') || 'Landing') + '-' + index;
+        if (sortMode) {
+            tableId += '-' + sortMode;
+        }
         var textSorters = {};
         $(this).find('thead tr:first-child th').each(function(column) {
             if ($(this).hasClass('sorter-hive-tablet-id')) {
@@ -180,7 +186,7 @@ $(function() {
                 filter_useParsedData: false,
                 zebra: ['even', 'odd'],
                 // Hive routes share a pathname; filters and top-N must not change the key.
-                storage_tableId: 'hive-' + params.get('TabletID') + '-' + (params.get('page') || 'Landing') + '-' + index
+                storage_tableId: tableId
             }
         });
     });
@@ -467,7 +473,7 @@ public:
 
         out << "<script>$('.container').css('width', 'auto');</script>";
         out << GetHivePagesLine(Self->TabletID(), Event.Get());
-        out << "<table class='table hive-table-sortable'>";
+        out << "<table class='table hive-table-sortable'" << (Sort == "weight" ? " data-sort-mode='weight'" : "") << ">";
         out << "<thead>";
         out << "<tr><th>Tablet</th><th class='sorter-hive-tablet-id'>ID</th><th>Generation</th><th>Node</th><th>State</th><th>VolatileState</th><th>LastAlive</th><th>Restarts</th><th>BootState</th><th>Weight</th><th>Resources</th>"
             << "<th>AllowedMetrics</th><th class='sorter-false'></th></tr>";
@@ -6578,7 +6584,7 @@ public:
         } else {
             out << "<p><a href=\"?TabletID=" << Self->HiveId << "&page=Storage&kinds=true\">Turn on kinds grouping</a></p>";
         }
-        out << "<table class='table hive-table-sortable'>";
+        out << "<table class='table hive-table-sortable'" << (Kinds ? " data-sort-mode='kinds'" : "") << ">";
         out << "<thead>";
         if (Kinds) {
             out << "<tr><th>Storage Pool</th><th>Group ID</th><th>Binding Kind</th><th>AUs</th><th>Acq. IOPS</th><th>Max. IOPS</th><th>Acq. Size</th><th>Max. Size</th>"

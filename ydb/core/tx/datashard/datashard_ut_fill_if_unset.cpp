@@ -5,6 +5,7 @@
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/testlib/tablet_helpers.h>
 #include <ydb/core/tx/datashard/ut_common/datashard_ut_common.h>
+#include <ydb/core/tx/scheme_cache/scheme_cache.h>
 #include <ydb/core/tx/tx_processing.h>
 #include <ydb/core/tx/tx_proxy/proxy.h>
 #include <ydb/core/tx/tx_proxy/upload_rows.h>
@@ -81,6 +82,10 @@ public:
         WriteKeys(TWrite::TOperation::OPERATION_UPSERT, keys);
     }
 
+    void InsertKeyOnShard(ui32 key, size_t shardIndex) {
+        Write(TWrite::TOperation::OPERATION_UPSERT, {KeyColumn}, {TCell::Make(key)}, shardIndex);
+    }
+
     void DeleteKeys(std::initializer_list<ui32> keys) {
         WriteKeys(TWrite::TOperation::OPERATION_DELETE, keys);
     }
@@ -141,7 +146,7 @@ public:
         UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->Status, Ydb::StatusIds::SUCCESS, result->Get()->Issues.ToString());
     }
 
-    TActorId StartFillWithUploadActor(std::initializer_list<ui32> keys, ui32 value) {
+    TActorId StartFillWithUploadActor(std::initializer_list<ui32> keys, ui32 value, ui64 sourceTabletId = 0) {
         Ydb::Type type;
         type.set_type_id(Ydb::Type::UINT32);
         auto types = std::make_shared<NTxProxy::TUploadTypes>(NTxProxy::TUploadTypes{{"key", type}, {"value", type}});
@@ -152,7 +157,38 @@ public:
         }
 
         return Runtime.Register(NTxProxy::CreateUploadColumnBuild(Uploader, "/Root", "/Root/Table", std::move(types), std::move(rows),
-            NTxProxy::TColumnBuildTarget{BuildId, ValueColumn}));
+            NTxProxy::TColumnBuildTarget{BuildId, ValueColumn, sourceTabletId}));
+    }
+
+    TEvTxUserProxy::TEvUploadRowsResponse::TPtr WaitUploadActorResponse() {
+        return Runtime.GrabEdgeEventRethrow<TEvTxUserProxy::TEvUploadRowsResponse>(Uploader);
+    }
+
+    void CheckUploadAfterSourceSplit() {
+        InsertKeys({1, 100});
+        const auto sourceTablet = GetShardId();
+        TActorId uploader;
+        TBlockEvents<TEvTxProxySchemeCache::TEvNavigateKeySet> resolving(Runtime, [&](const auto& event) {
+            return event->Sender == uploader;
+        });
+        ui32 uploadCount = 0;
+        auto observeUploads = Runtime.AddObserver<TUpload>([&](const auto&) { ++uploadCount; });
+        uploader = StartFillWithUploadActor({1}, 555, sourceTablet);
+        Runtime.WaitFor("uploader schema lookup", [&] { return !resolving.empty(); }, TDuration::Seconds(10));
+
+        SetSplitMergePartCountLimit(&Runtime, -1);
+        WaitTxNotification(Server, Writer, AsyncSplitTable(Server, Writer, "/Root/Table", sourceTablet, 50));
+        Shards = GetTableShards(Server, Writer, "/Root/Table");
+        UNIT_ASSERT_VALUES_EQUAL(Shards.size(), 2u);
+        UNIT_ASSERT(Shards[0] != sourceTablet && Shards[1] != sourceTablet);
+
+        resolving.Stop().Unblock();
+        const auto response = WaitUploadActorResponse();
+        UNIT_ASSERT_VALUES_EQUAL_C(response->Get()->Status, Ydb::StatusIds::UNAVAILABLE, response->Get()->Issues.ToString());
+        UNIT_ASSERT_STRING_CONTAINS(response->Get()->Issues.ToString(), "source partition changed");
+        UNIT_ASSERT_VALUES_EQUAL(uploadCount, 0u);
+        ExpectRows({{1, std::nullopt}});
+        ExpectRows({{100, std::nullopt}}, 1);
     }
 
     void FillWithUploadActor(std::initializer_list<ui32> keys, ui32 value) {
@@ -350,8 +386,8 @@ public:
         TableId = ResolveTableId(Server, Writer, "/Root/Table");
     }
 
-    ui64 GetShardId() const {
-        return Shards.front();
+    ui64 GetShardId(size_t shardIndex = 0) const {
+        return Shards.at(shardIndex);
     }
 
     const TTableId& GetTableId() const {
@@ -455,7 +491,7 @@ public:
         UNIT_ASSERT_C(actual == expected, response->Record.DebugString());
     }
 
-    void ExpectRows(const TRows& expected) {
+    void ExpectRows(const TRows& expected, size_t shardIndex = 0) {
         // Inspect the building column through the tablet's local MiniKQL test interface.
         auto request = MakeHolder<TEvTablet::TEvLocalMKQL>();
         request->Record.MutableProgram()->MutableProgram()->SetText(R"((
@@ -463,7 +499,7 @@ public:
             (let result (SelectRange '__user__Table range '('key 'value) '()))
             (return (AsList (SetResult 'Result result)))
         ))");
-        Runtime.SendToPipe(Shards.front(), Writer, request.Release(), 0, GetPipeConfigWithRetries());
+        Runtime.SendToPipe(Shards.at(shardIndex), Writer, request.Release(), 0, GetPipeConfigWithRetries());
         const auto response = Runtime.GrabEdgeEventRethrow<TEvTablet::TEvLocalMKQLResponse>(Writer);
         const auto& record = response->Get()->Record;
         UNIT_ASSERT_VALUES_EQUAL_C(record.GetStatus(), NKikimrProto::OK, record.DebugString());
@@ -500,9 +536,11 @@ private:
         Write(op, {KeyColumn}, cells);
     }
 
-    void Write(TWrite::TOperation::EOperationType op, const std::vector<ui32>& columns, const std::vector<TCell>& cells) {
+    void Write(TWrite::TOperation::EOperationType op, const std::vector<ui32>& columns,
+        const std::vector<TCell>& cells, size_t shardIndex = 0)
+    {
         auto request = MakeWriteRequest(std::nullopt, TWrite::MODE_IMMEDIATE, op, TableId, columns, cells);
-        Runtime.SendToPipe(Shards.front(), Writer, request.release(), 0, GetPipeConfigWithRetries());
+        Runtime.SendToPipe(Shards.at(shardIndex), Writer, request.release(), 0, GetPipeConfigWithRetries());
         WaitForWriteCompleted(Runtime, Writer);
     }
 
@@ -1055,6 +1093,49 @@ Y_UNIT_TEST_SUITE(DataShardFillIfUnset) {
 
         test.FillWithUploadActor({1, 2, 3, 4, 5}, 100);
         test.ExpectRows({{1, 11}, {2, std::nullopt}, {3, 100}});
+    }
+
+    Y_UNIT_TEST(UploadActorAcceptsMatchingSourceShard) {
+        TFillIfUnsetTest test;
+        test.InsertKeys({1});
+        ui32 uploads = 0;
+        auto observe = test.Runtime.AddObserver<TUpload>([&](const auto&) { ++uploads; });
+
+        test.StartFillWithUploadActor({1}, 555, test.GetShardId());
+        const auto response = test.WaitUploadActorResponse();
+        UNIT_ASSERT_VALUES_EQUAL_C(response->Get()->Status, Ydb::StatusIds::SUCCESS, response->Get()->Issues.ToString());
+        UNIT_ASSERT_VALUES_EQUAL(uploads, 1u);
+        test.ExpectRows({{1, 555}});
+    }
+
+    Y_UNIT_TEST_TWIN(UploadActorRejectsChangedSourcePartition, MultipleShards) {
+        constexpr ui32 secondKey = 1u << 31;
+        TFillIfUnsetTest test(MultipleShards ? 2 : 1);
+        test.InsertKeys({1});
+        if (MultipleShards) {
+            test.InsertKeyOnShard(secondKey, 1);
+        }
+        ui32 uploads = 0;
+        auto observe = test.Runtime.AddObserver<TUpload>([&](const auto&) { ++uploads; });
+
+        if (MultipleShards) {
+            test.StartFillWithUploadActor({1, secondKey}, 555, test.GetShardId());
+        } else {
+            test.StartFillWithUploadActor({1}, 555, test.GetShardId() + 1);
+        }
+        const auto response = test.WaitUploadActorResponse();
+        UNIT_ASSERT_VALUES_EQUAL_C(response->Get()->Status, Ydb::StatusIds::UNAVAILABLE, response->Get()->Issues.ToString());
+        UNIT_ASSERT_STRING_CONTAINS(response->Get()->Issues.ToString(), "source partition changed");
+        UNIT_ASSERT_VALUES_EQUAL(uploads, 0u);
+        test.ExpectRows({{1, std::nullopt}});
+        if (MultipleShards) {
+            test.ExpectRows({{secondKey, std::nullopt}}, 1);
+        }
+    }
+
+    Y_UNIT_TEST(UploadActorRejectsSplitSourceBeforeResolving) {
+        TFillIfUnsetTest test;
+        test.CheckUploadAfterSourceSplit();
     }
 
     Y_UNIT_TEST(UploadActorRetriesAllOverloadedShardsTogether) {

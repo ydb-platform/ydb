@@ -692,9 +692,11 @@ struct Schema: NIceDb::Schema {
 
         struct InsertWriteId: Column<12, NScheme::NTypeIds::Uint64> {};
 
+        struct Aborted: Column<13, NScheme::NTypeIds::Bool> {};
+
         using TKey = TableKey<PathId, PortionId>;
         using TColumns = TableColumns<PathId, PortionId, SchemaVersion, XPlanStep, XTxId, Metadata, ShardingVersion, MinSnapshotPlanStep,
-            MinSnapshotTxId, CommitPlanStep, CommitTxId, InsertWriteId>;
+            MinSnapshotTxId, CommitPlanStep, CommitTxId, InsertWriteId, Aborted>;
     };
 
     struct BackgroundSessions: Table<BackgroundSessionsTableId> {

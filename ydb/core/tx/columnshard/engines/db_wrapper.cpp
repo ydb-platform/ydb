@@ -23,14 +23,18 @@ std::pair<std::unique_ptr<NOlap::TPortionInfoConstructor>, NKikimrTxColumnShard:
     YDB_LOG_VERIFY(metaProto.ParseFromArray(metadata.data(), metadata.size()),
         {"event", "cannot parse metadata as protobuf"});
 
+    const TSnapshot removeSnapshot(rowset.template GetValue<IndexPortions::XPlanStep>(), rowset.template GetValue<IndexPortions::XTxId>());
     if (rowset.template GetValueOrDefault<IndexPortions::InsertWriteId>(0)) {
         auto portionImpl =
             std::make_unique<TWrittenPortionInfoConstructor>(TInternalPathId::FromRawValue(rowset.template GetValue<IndexPortions::PathId>()),
                 rowset.template GetValue<IndexPortions::PortionId>());
         portionImpl->SetInsertWriteId((TInsertWriteId)rowset.template GetValue<IndexPortions::InsertWriteId>());
         if (rowset.template GetValueOrDefault<IndexPortions::CommitPlanStep>(0)) {
-            portionImpl->SetCommitSnapshot(
-                TSnapshot(rowset.template GetValue<IndexPortions::CommitPlanStep>(), rowset.template GetValue<IndexPortions::CommitTxId>()));
+            const TSnapshot commitSnapshot(
+                rowset.template GetValue<IndexPortions::CommitPlanStep>(), rowset.template GetValue<IndexPortions::CommitTxId>());
+            // Remove the snapshot comparison once we can no longer load portions that older binaries aborted without setting the flag.
+            const bool aborted = rowset.template GetValueOrDefault<IndexPortions::Aborted>(removeSnapshot == commitSnapshot);
+            portionImpl->SetWriteResult(commitSnapshot, aborted);
         } else {
             YDB_LOG_VERIFY(!rowset.template GetValueOrDefault<IndexPortions::CommitTxId>(0));
         }
@@ -50,7 +54,7 @@ std::pair<std::unique_ptr<NOlap::TPortionInfoConstructor>, NKikimrTxColumnShard:
     if (rowset.template HaveValue<IndexPortions::ShardingVersion>() && rowset.template GetValue<IndexPortions::ShardingVersion>()) {
         portion->SetShardingVersion(rowset.template GetValue<IndexPortions::ShardingVersion>());
     }
-    portion->SetRemoveSnapshot(rowset.template GetValue<IndexPortions::XPlanStep>(), rowset.template GetValue<IndexPortions::XTxId>());
+    portion->SetRemoveSnapshot(removeSnapshot);
     return std::make_pair(std::move(portion), std::move(metaProto));
 }
 
@@ -102,7 +106,8 @@ void TDbWrapper::CommitPortion(const NOlap::TPortionInfo& portion, const TSnapsh
     if (portion.HasRemoveSnapshot()) {
         db.Table<IndexPortions>()
             .Key(portion.GetPathId().GetRawValue(), portion.GetPortionId())
-            .Update(NIceDb::TUpdate<IndexPortions::CommitPlanStep>(commitSnapshot.GetPlanStep()),
+            .Update(NIceDb::TUpdate<IndexPortions::Aborted>(portion.IsAborted()),
+                NIceDb::TUpdate<IndexPortions::CommitPlanStep>(commitSnapshot.GetPlanStep()),
                 NIceDb::TUpdate<IndexPortions::CommitTxId>(commitSnapshot.GetTxId()),
                 NIceDb::TUpdate<IndexPortions::XPlanStep>(portion.GetRemoveSnapshotVerified().GetPlanStep()),
                 NIceDb::TUpdate<IndexPortions::XTxId>(portion.GetRemoveSnapshotVerified().GetTxId()));

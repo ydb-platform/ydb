@@ -19,6 +19,7 @@ SRCS(
 )
 
 PEERDIR(
+    library/cpp/yt/system
     ydb/core/formats/arrow/filter
     ydb/core/tx/columnshard/engines/scheme
     ydb/core/tx/columnshard/splitter

@@ -479,7 +479,8 @@ class TPeepholePredicate : public ISimplifiedRule {
 class TPushRangesRule: public ISimplifiedRule {
 public:
     TPushRangesRule(NYql::EStorageType applicableTableType)
-        : ISimplifiedRule("Push ranges", ERuleProperties::RequireParents | ERuleProperties::RequireTypes | ERuleProperties::RequireMetadata)
+        : ISimplifiedRule("Push ranges", ERuleProperties::RequireParents | ERuleProperties::RequireTypes | ERuleProperties::RequireMetadata
+            | (applicableTableType == NYql::EStorageType::RowStorage ? ERuleProperties::RequireLiveness : 0u))
         , ApplicableTableType(applicableTableType) {
     }
 

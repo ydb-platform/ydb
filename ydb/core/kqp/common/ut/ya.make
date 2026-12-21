@@ -7,6 +7,7 @@ SIZE(SMALL)
 SRCS(
     kqp_query_request_ut.cpp
     kqp_tli_ut.cpp
+    kqp_tx_manager_ut.cpp
     dynamic_function_registry_ut.cpp
 )
 

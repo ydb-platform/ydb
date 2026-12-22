@@ -14,7 +14,7 @@ The snippets come from the runnable examples linked below. Each example sets up 
 
 - Go
 
-  [Executable example on GitHub](https://github.com/ydb-platform/ydb-go-sdk/tree/366936eb9a29ac1908ae1de09fb428d7de693eb4/examples/ydb_tech/topic)
+  [Executable example on GitHub](https://github.com/ydb-platform/ydb-go-sdk/tree/2c00cc43088598488f1d29269fc2475c2cac2e27/examples/ydb_tech/topic)
 
 - Java
 
@@ -30,7 +30,7 @@ The snippets come from the runnable examples linked below. Each example sets up 
 
 - JavaScript
 
-  [Executable example on GitHub](https://github.com/ydb-platform/ydb-js-sdk/tree/70c261863d00498e809798002e675b31f3d7626a/examples/ydb_tech/topic)
+  [Executable example on GitHub](https://github.com/ydb-platform/ydb-js-sdk/tree/143debbe93af10d316782eacfa26b24d74ff7902/examples/ydb_tech/topic)
 
 - Rust
 
@@ -996,7 +996,7 @@ The metadata size limit is no more than 1000 keys.
 
   To write to a topic in a transaction, you need to create a transactional writer by calling [TopicClient.StartTransactionalWriter](https://pkg.go.dev/github.com/ydb-platform/ydb-go-sdk/v3/topic#Client.StartTransactionalWriter). After that, you can send messages as usual. There is no need to close the transactional writer — it happens automatically when the transaction completes.
 
-  [Example on GitHub](https://github.com/ydb-platform/ydb-go-sdk/tree/366936eb9a29ac1908ae1de09fb428d7de693eb4/examples/ydb_tech/topic)
+  [Example on GitHub](https://github.com/ydb-platform/ydb-go-sdk/tree/2c00cc43088598488f1d29269fc2475c2cac2e27/examples/ydb_tech/topic)
 
   {% code "/.generated/sdk-snippets/go/examples/ydb_tech/topic/main.go#topic_write_tx" lang="go" %}
 
@@ -1666,7 +1666,7 @@ Typically, the topic read progress is stored on the server in each `Consumer`. H
 
   To read messages within a transaction, use the [`Reader.PopMessagesBatchTx`](https://pkg.go.dev/github.com/ydb-platform/ydb-go-sdk/v3/topic/topicreader#Reader.PopMessagesBatchTx) method. It reads a batch of messages and adds their commit to the transaction, so you do not need to commit these messages separately. The message reader can be reused in different transactions. However, it is important that the order of transaction commits matches the order of messages received from the reader, because message commits in a topic must be performed strictly in order. The easiest way to do this is to use the reader in a loop.
 
-  [Example on GitHub](https://github.com/ydb-platform/ydb-go-sdk/tree/366936eb9a29ac1908ae1de09fb428d7de693eb4/examples/ydb_tech/topic)
+  [Example on GitHub](https://github.com/ydb-platform/ydb-go-sdk/tree/2c00cc43088598488f1d29269fc2475c2cac2e27/examples/ydb_tech/topic)
 
   {% code "/.generated/sdk-snippets/go/examples/ydb_tech/topic/main.go#topic_read_tx" lang="go" %}
 

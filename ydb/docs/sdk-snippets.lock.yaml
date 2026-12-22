@@ -5,7 +5,7 @@ sources:
     requested-ref:
       kind: branch
       name: docs/topic-snippets
-    resolved-commit: 366936eb9a29ac1908ae1de09fb428d7de693eb4
+    resolved-commit: 2c00cc43088598488f1d29269fc2475c2cac2e27
     include:
     - examples/ydb_tech/topic/main.go
     files:
@@ -62,7 +62,7 @@ sources:
     requested-ref:
       kind: branch
       name: docs/topic-snippets
-    resolved-commit: 70c261863d00498e809798002e675b31f3d7626a
+    resolved-commit: 143debbe93af10d316782eacfa26b24d74ff7902
     include:
     - examples/ydb_tech/topic/main.ts
     files:

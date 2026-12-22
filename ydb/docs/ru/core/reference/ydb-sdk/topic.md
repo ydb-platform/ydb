@@ -14,7 +14,7 @@
 
 - Go
 
-  [Исполняемый пример на GitHub](https://github.com/ydb-platform/ydb-go-sdk/tree/366936eb9a29ac1908ae1de09fb428d7de693eb4/examples/ydb_tech/topic)
+  [Исполняемый пример на GitHub](https://github.com/ydb-platform/ydb-go-sdk/tree/2c00cc43088598488f1d29269fc2475c2cac2e27/examples/ydb_tech/topic)
 
 - Java
 
@@ -30,7 +30,7 @@
 
 - JavaScript
 
-  [Исполняемый пример на GitHub](https://github.com/ydb-platform/ydb-js-sdk/tree/70c261863d00498e809798002e675b31f3d7626a/examples/ydb_tech/topic)
+  [Исполняемый пример на GitHub](https://github.com/ydb-platform/ydb-js-sdk/tree/143debbe93af10d316782eacfa26b24d74ff7902/examples/ydb_tech/topic)
 
 - Rust
 
@@ -1012,7 +1012,7 @@
 
   Для записи в топик в транзакции необходимо создать транзакционного писателя через вызов [TopicClient.StartTransactionalWriter](https://pkg.go.dev/github.com/ydb-platform/ydb-go-sdk/v3/topic#Client.StartTransactionalWriter). После этого можно отправлять сообщения, как обычно. Закрывать транзакционного писателя не требуется — это происходит автоматически при завершении транзакции.
 
-  [Пример на GitHub](https://github.com/ydb-platform/ydb-go-sdk/tree/366936eb9a29ac1908ae1de09fb428d7de693eb4/examples/ydb_tech/topic)
+  [Пример на GitHub](https://github.com/ydb-platform/ydb-go-sdk/tree/2c00cc43088598488f1d29269fc2475c2cac2e27/examples/ydb_tech/topic)
 
   {% code "/.generated/sdk-snippets/go/examples/ydb_tech/topic/main.go#topic_write_tx" lang="go" %}
 
@@ -1720,7 +1720,7 @@
 
   Для чтения сообщений в рамках транзакции следует использовать метод [`Reader.PopMessagesBatchTx`](https://pkg.go.dev/github.com/ydb-platform/ydb-go-sdk/v3/topic/topicreader#Reader.PopMessagesBatchTx). Он прочитает пакет сообщений и добавит их коммит в транзакцию, при этом отдельно коммитить эти сообщения не требуется. Читателя сообщений можно использовать повторно в разных транзакциях. При этом важно, чтобы порядок коммита транзакций соответствовал порядку получения сообщений от читателя, так как коммиты сообщений в топике должны выполняться строго по порядку. Проще всего это сделать если использовать читателя в цикле.
 
-  [Пример на GitHub](https://github.com/ydb-platform/ydb-go-sdk/tree/366936eb9a29ac1908ae1de09fb428d7de693eb4/examples/ydb_tech/topic)
+  [Пример на GitHub](https://github.com/ydb-platform/ydb-go-sdk/tree/2c00cc43088598488f1d29269fc2475c2cac2e27/examples/ydb_tech/topic)
 
   {% code "/.generated/sdk-snippets/go/examples/ydb_tech/topic/main.go#topic_read_tx" lang="go" %}
 

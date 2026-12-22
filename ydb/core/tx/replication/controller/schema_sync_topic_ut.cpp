@@ -75,24 +75,29 @@ void InstallUndescribedTopicGate(TSchemaSyncEnv& env) {
 }
 
 // Forwards everything to the pipe cache; while armed, answers a topic alter that clears MirrorFrom with an error.
+// An armed attach rejects the next topic alter that sets MirrorFrom once.
 class TDetachRejectGate: public TActor<TDetachRejectGate> {
 public:
-    TDetachRejectGate(const TActorId& pipeCache, std::shared_ptr<std::atomic<bool>> armed)
+    TDetachRejectGate(const TActorId& pipeCache, std::shared_ptr<std::atomic<bool>> armed,
+            std::shared_ptr<std::atomic<bool>> attachArmed)
         : TActor(&TThis::StateWork)
         , PipeCache(pipeCache)
         , Armed(std::move(armed))
+        , AttachArmed(std::move(attachArmed))
     {
     }
 
     STATEFN(StateWork) {
-        if (ev->GetTypeRewrite() == TEvPipeCache::EvForward && Armed->load()) {
+        if (ev->GetTypeRewrite() == TEvPipeCache::EvForward) {
             namespace TEvSchemeShard = NSchemeShard::TEvSchemeShard;
             auto* forward = ev->Get<TEvPipeCache::TEvForward>();
             if (forward->Ev && forward->Ev->Type() == TEvSchemeShard::EvModifySchemeTransaction) {
                 const auto& record = static_cast<TEvSchemeShard::TEvModifySchemeTransaction*>(forward->Ev.Get())->Record;
+                const bool attach = record.TransactionSize()
+                    && record.GetTransaction(0).GetAlterPersQueueGroup().GetPQTabletConfig().GetPartitionConfig().HasMirrorFrom();
                 if (record.TransactionSize()
                     && record.GetTransaction(0).GetOperationType() == NKikimrSchemeOp::ESchemeOpAlterPersQueueGroup
-                    && !record.GetTransaction(0).GetAlterPersQueueGroup().GetPQTabletConfig().GetPartitionConfig().HasMirrorFrom())
+                    && (attach ? AttachArmed->exchange(false) : Armed->load()))
                 {
                     Send(ev->Sender, new TEvSchemeShard::TEvModifySchemeTransactionResult(
                         NKikimrScheme::StatusSchemeError, record.GetTxId(), forward->TabletId, "injected"));
@@ -106,14 +111,16 @@ public:
 private:
     const TActorId PipeCache;
     std::shared_ptr<std::atomic<bool>> Armed;
+    std::shared_ptr<std::atomic<bool>> AttachArmed;
 };
 
 class TTopicSyncEnv: public TSchemaSyncEnv {
 public:
     explicit TTopicSyncEnv(const TVector<TString>& sourceSetup = {}, const TFeatureFlags& flags = TopicFlags(),
             const TString& sourceToken = "root@builtin", ui32 minVersionWalkIntervalSeconds = 0,
-            const TString& srcRoot = "/Root/src")
-        : TSchemaSyncEnv(true, flags, sourceSetup, srcRoot, {}, "[::1]", sourceToken, minVersionWalkIntervalSeconds)
+            const TString& srcRoot = "/Root/src", const TString& consumerName = {})
+        : TSchemaSyncEnv(true, flags, sourceSetup, srcRoot, {}, "[::1]", sourceToken, minVersionWalkIntervalSeconds,
+            1, NKikimrReplication::TReplicationConfig::BOOTSTRAP_MODE_UNSPECIFIED, consumerName)
     {
     }
 
@@ -214,13 +221,24 @@ public:
         auto& runtime = Destination.GetRuntime();
         if (!DetachGate) {
             const auto pipeCache = runtime.GetLocalServiceId(MakePipePerNodeCacheID(false));
-            DetachGate = runtime.Register(new TDetachRejectGate(pipeCache, DetachRejected));
+            DetachGate = runtime.Register(new TDetachRejectGate(pipeCache, DetachRejected, AttachRejected));
             runtime.RegisterService(MakePipePerNodeCacheID(false), DetachGate);
         }
         DetachRejected->store(reject);
     }
 
+    void RejectNextAttach() {
+        RejectDetach(false);
+        AttachRejected->store(true);
+    }
+
+    void SetState(TStringBuf state) {
+        Exec(Destination, TStringBuilder() << "ALTER ASYNC REPLICATION `" << TSchemaSyncEnv::ReplicationPath
+            << "` SET (STATE = '" << state << "');");
+    }
+
     std::shared_ptr<std::atomic<bool>> DetachRejected = std::make_shared<std::atomic<bool>>(false);
+    std::shared_ptr<std::atomic<bool>> AttachRejected = std::make_shared<std::atomic<bool>>(false);
     TActorId DetachGate;
 
     TVector<TString> Consumers(const TString& path) {
@@ -284,6 +302,35 @@ Y_UNIT_TEST_SUITE(SchemaSyncTopics) {
         UNIT_ASSERT(env.EndOffset(env.Destination, DstTopic) == 2u);
         mirrorReader.Resume();
         env.WaitMirrored({"first", "second", "third"});
+    }
+
+    Y_UNIT_TEST(LateTopicWaitsForNamedConsumer) {
+        TTopicSyncEnv env({}, TSchemaSyncEnv::TopicFlags(), "root@builtin", 0, "/Root/src", "reader");
+        env.WaitInitialRound();
+        env.Exec(env.Source, "CREATE TOPIC `/Root/src/topic` (CONSUMER reader);");
+        env.CreateTopic(env.Source, "/Root/src/other");
+        env.WriteTopic(env.Source, SrcTopic, {"before"});
+        env.WriteTopic(env.Source, "/Root/src/other", {"other"});
+
+        NKikimrReplication::TEvDescribeReplicationResult desc;
+        env.WaitFor([&] {
+            desc = env.Describe();
+            return desc.GetSchemaSync().ObjectsSize() == 1 && desc.GetSchemaSync().GetObjects(0).GetSrcPath() == SrcTopic
+                && env.EndOffset(env.Destination, "/Root/dst/other") == 1u;
+        }, "pending topic and other topic mirrored");
+        UNIT_ASSERT_VALUES_EQUAL_C(desc.TargetsSize(), 1, desc.ShortDebugString());
+        const auto& object = desc.GetSchemaSync().GetObjects(0);
+        UNIT_ASSERT_EQUAL(object.GetState(), NKikimrReplication::TSchemaSyncState::OBJECT_STATE_PENDING);
+        UNIT_ASSERT_STRING_CONTAINS(object.GetIssue(), "CONSUMER 'reader' already exists");
+        UNIT_ASSERT(!env.DstExists(DstTopic));
+        UNIT_ASSERT_VALUES_EQUAL(env.Consumers(SrcTopic), (TVector<TString>{"reader"}));
+
+        env.Exec(env.Source, "ALTER TOPIC `/Root/src/topic` DROP CONSUMER reader;");
+        env.WaitMirrored({"before"});
+        UNIT_ASSERT_VALUES_EQUAL(env.MirrorConsumer(DstTopic), "reader");
+        const auto joined = env.Describe();
+        UNIT_ASSERT_VALUES_EQUAL_C(joined.TargetsSize(), 2, joined.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL_C(joined.GetSchemaSync().ObjectsSize(), 0, joined.ShortDebugString());
     }
 
     Y_UNIT_TEST(SourceDropDropsDestinationAndConsumer) {
@@ -663,6 +710,33 @@ Y_UNIT_TEST_SUITE(SchemaSyncTopics) {
         env.WaitFor([&] { return env.Describe().TargetsSize() == 2; }, "table joined");
         env.WaitRound();
         UNIT_ASSERT(env.HasTopicIssue("split replay is disabled"));
+    }
+
+    // A retried alter clears its error before the next walk and keeps the confirmed split warning.
+    Y_UNIT_TEST(RetriedAlterClearsItsErrorAndKeepsSplitIssue) {
+        TTopicSyncEnv env({"CREATE TOPIC `/Root/src/topic`;"}, WithoutSplitReplay());
+        env.WriteTopic(env.Source, SrcTopic, {"a"});
+        env.WaitMirrored({"a"});
+        env.SplitSourcePartition(SrcTopic, 0);
+        env.WaitFor([&] { return env.HasTopicIssue("split replay is disabled"); }, "split issue");
+        InstallUndescribedTopicGate(env); // no walk rewrites the topic issue
+
+        env.SetState("PAUSED");
+        env.WaitFor([&] { return env.Describe().GetState().HasPaused(); }, "paused");
+        env.RejectNextAttach();
+        env.SetState("STANDBY");
+        env.WaitFor([&] { return env.TargetIssue(DstTopic).Contains("Alter dst error"); }, "attach rejected");
+
+        env.SetState("PAUSED");
+        env.WaitFor([&] { return env.Describe().GetState().HasPaused(); }, "paused again");
+        env.SetState("STANDBY");
+        env.WaitFor([&] {
+            return !env.MirrorConsumer(DstTopic).empty() && env.Describe().GetState().HasStandBy();
+        }, "mirror attached by the retry");
+        const auto issues = env.TargetIssue(DstTopic);
+        UNIT_ASSERT_C(!issues.Contains("Alter dst error"), issues);
+        UNIT_ASSERT_STRING_CONTAINS(issues, "split replay is disabled");
+        UNIT_ASSERT_STRING_CONTAINS(env.StoredTopicIssue(), "split replay is disabled");
     }
 
     // A split during the mirror create waits for the create: failing it earlier would orphan the mirror.

@@ -24,9 +24,8 @@ Y_UNIT_TEST_SUITE(Mirror3of4) {
 
         const TActorId& edge = runtime->AllocateEdgeActor(1);
         runtime->WrapInActorContext(edge, [&] {
-            auto ev = std::make_unique<TEvBlobStorage::TEvPut>(id, blob, TInstant::Max(),
-                NKikimrBlobStorage::EPutHandleClass::TabletLog, TEvBlobStorage::TEvPut::TacticMaxThroughput);
-            SendToBSProxy(edge, groupId, ev.release());
+            SendToBSProxy(edge, groupId, NActors::NewEvent<TEvBlobStorage::TEvPut>(id, blob, TInstant::Max(),
+                NKikimrBlobStorage::EPutHandleClass::TabletLog, TEvBlobStorage::TEvPut::TacticMaxThroughput));
         });
         auto res = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvPutResult>(edge, false);
         UNIT_ASSERT_VALUES_EQUAL(res->Get()->Status, NKikimrProto::OK);
@@ -40,9 +39,8 @@ Y_UNIT_TEST_SUITE(Mirror3of4) {
             memset(data.Detach(), 1, size);
             const TLogoBlobID xid(tabletId, gen, step++, channel, size, 0);
             runtime->WrapInActorContext(edge, [&] {
-                auto ev = std::make_unique<TEvBlobStorage::TEvPut>(xid, data, TInstant::Max(),
-                    NKikimrBlobStorage::EPutHandleClass::TabletLog, TEvBlobStorage::TEvPut::TacticMaxThroughput);
-                SendToBSProxy(edge, groupId, ev.release());
+                SendToBSProxy(edge, groupId, NActors::NewEvent<TEvBlobStorage::TEvPut>(xid, data, TInstant::Max(),
+                    NKikimrBlobStorage::EPutHandleClass::TabletLog, TEvBlobStorage::TEvPut::TacticMaxThroughput));
             });
             auto res = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvPutResult>(edge, false);
             UNIT_ASSERT_VALUES_EQUAL(res->Get()->Status, NKikimrProto::OK);
@@ -58,7 +56,7 @@ Y_UNIT_TEST_SUITE(Mirror3of4) {
                 if (i < 200) {
                     keep.push_back(id);
                 }
-                auto ev = std::make_unique<TEvBlobStorage::TEvCollectGarbage>(tabletId, gen, i, channel, true, gen,
+                auto ev = NActors::MakeEventUnique<TEvBlobStorage::TEvCollectGarbage>(tabletId, gen, i, channel, true, gen,
                     step - 1, keep ? new TVector<TLogoBlobID>(keep) : nullptr, nullptr, TInstant::Max(), true);
                 runtime->WrapInActorContext(edge, [&] { SendToBSProxy(edge, groupId, ev.release()); });
                 auto res = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvCollectGarbageResult>(edge, false);
@@ -84,7 +82,7 @@ Y_UNIT_TEST_SUITE(Mirror3of4) {
             auto query = TEvBlobStorage::TEvVGet::CreateExtremeDataQuery(info->GetVDiskId(i), TInstant::Max(),
                 NKikimrBlobStorage::EGetHandleClass::FastRead);
             query->AddExtremeQuery(id, 0, 0);
-            runtime->Send(new IEventHandle(queues[i], edge, query.release()), queues[i].NodeId());
+            runtime->Send(IEventHandle::Create(queues[i], edge, query.release()), queues[i].NodeId());
             auto res = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvVGetResult>(edge, false);
             Cerr << res->Get()->ToString() << Endl;
             auto& record = res->Get()->Record;

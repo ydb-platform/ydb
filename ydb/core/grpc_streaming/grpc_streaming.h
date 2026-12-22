@@ -267,7 +267,10 @@ private:
             AcceptCallback(std::move(facade));
         } else {
             // There is no facade, so after finish completes we will be freed
-            FinishInternal(grpc::Status(grpc::StatusCode::RESOURCE_EXHAUSTED, "Too many requests"));
+            FinishInternal(NYdbGrpc::MakeGrpcStatus(grpc::StatusCode::RESOURCE_EXHAUSTED, "Too many requests", {
+                .IssueCode = NYdbGrpc::TGrpcErrorDetails::OverloadedIssueCode,
+                .MinimalRetryDelay = TDuration::Seconds(1),
+            }));
         }
     }
 

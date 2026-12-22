@@ -984,7 +984,9 @@ TNode SerializeParamsForGetTablePartitions(
         result["paths"].Add(PathToNode(path));
     }
     result["partition_mode"] = ToString(options.PartitionMode_);
-    result["data_weight_per_partition"] = options.DataWeightPerPartition_;
+    if (options.DataWeightPerPartition_) {
+        result["data_weight_per_partition"] = *options.DataWeightPerPartition_;
+    }
     if (options.MaxPartitionCount_) {
         result["max_partition_count"] = *options.MaxPartitionCount_;
     }

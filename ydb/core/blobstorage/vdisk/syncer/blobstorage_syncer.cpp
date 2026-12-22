@@ -110,8 +110,8 @@ namespace NKikimr {
             }
             str << "\n";
 
-            ctx.Send(ReplyId, new NMon::TEvHttpInfoRes(str.Str(), TDbMon::SyncerInfoId));
-            ctx.Send(NotifyId, new TEvents::TEvGone());
+            ctx.Send(ReplyId, NActors::NewEvent<NMon::TEvHttpInfoRes>(str.Str(), TDbMon::SyncerInfoId));
+            ctx.Send(NotifyId, NActors::NewEvent<TEvents::TEvGone>());
             Die(ctx);
         }
 
@@ -214,7 +214,7 @@ namespace NKikimr {
         void QueryStartupDataSyncToken(const TActorContext& ctx) {
             Y_ABORT_UNLESS(StartupDataSyncTokenState == EStartupDataSyncTokenState::None);
             ctx.Send(MakeBlobStorageStartupDataSyncBrokerID(),
-                new TEvAcquireVDiskOperationToken(GetVDiskServiceId(), SyncerCtx->Config->BaseInfo.PDiskId),
+                NActors::NewEvent<TEvAcquireVDiskOperationToken>(GetVDiskServiceId(), SyncerCtx->Config->BaseInfo.PDiskId),
                 IEventHandle::FlagTrackDelivery);
             StartupDataSyncTokenState = EStartupDataSyncTokenState::Requested;
         }
@@ -222,7 +222,7 @@ namespace NKikimr {
         void ReleaseStartupDataSyncToken(const TActorContext& ctx) {
             if (StartupDataSyncTokenState != EStartupDataSyncTokenState::None) {
                 ctx.Send(MakeBlobStorageStartupDataSyncBrokerID(),
-                    new TEvReleaseVDiskOperationToken(GetVDiskServiceId(), SyncerCtx->Config->BaseInfo.PDiskId));
+                    NActors::NewEvent<TEvReleaseVDiskOperationToken>(GetVDiskServiceId(), SyncerCtx->Config->BaseInfo.PDiskId));
                 StartupDataSyncTokenState = EStartupDataSyncTokenState::None;
             }
         }
@@ -244,7 +244,7 @@ namespace NKikimr {
                 return;
             }
 
-            ctx.Send(SyncerCtx->PDiskCtx->PDiskId, new NPDisk::TEvAskForCutLog(
+            ctx.Send(SyncerCtx->PDiskCtx->PDiskId, NActors::NewEvent<NPDisk::TEvAskForCutLog>(
                 SyncerCtx->PDiskCtx->Dsk->Owner,
                 SyncerCtx->PDiskCtx->Dsk->OwnerRound));
             StartupDataSyncCutRequested = true;
@@ -357,7 +357,7 @@ namespace NKikimr {
             Become(&TThis::InconsistentancyStateFunc);
             Phase = TPhaseVal::PhaseInconsistency;
             // notify Skeleton about SyncGuid recovery state
-            ctx.Send(SyncerData->NotifyId, new TEvSyncGuidRecoveryDone(NKikimrProto::ERROR, 0));
+            ctx.Send(SyncerData->NotifyId, NActors::NewEvent<TEvSyncGuidRecoveryDone>(NKikimrProto::ERROR, 0));
         }
 
         STRICT_STFUNC(InconsistentancyStateFunc,
@@ -392,7 +392,7 @@ namespace NKikimr {
             }
 
             if (SyncerCtx->Config->EnableVDiskCooldownTimeout) {
-                Schedule(SyncerCtx->Config->BaseInfo.YardInitDelay, new TEvents::TEvWakeup);
+                Schedule(SyncerCtx->Config->BaseInfo.YardInitDelay, NActors::NewEvent<TEvents::TEvWakeup>());
             } else {
                 TryStartRecoverLostData(ctx);
             }
@@ -436,7 +436,7 @@ namespace NKikimr {
                     }
                 }
             }
-            ctx.Send(ev->Sender, new TEvents::TEvCompleted);
+            ctx.Send(ev->Sender, NActors::NewEvent<TEvents::TEvCompleted>());
             StandardMode(ctx);
         }
 
@@ -460,13 +460,12 @@ namespace NKikimr {
         ////////////////////////////////////////////////////////////////////////
         void StandardMode(const TActorContext &ctx) {
             // notify synclog that it can start serving requests, tell him the DbBirthLsn
-            auto msg = std::make_unique<NSyncLog::TEvSyncLogDbBirthLsn>(LocalSyncerState.DbBirthLsn);
-            ctx.Send(SyncerCtx->SyncLogId, msg.release());
+            ctx.Send(SyncerCtx->SyncLogId, NActors::NewEvent<NSyncLog::TEvSyncLogDbBirthLsn>(LocalSyncerState.DbBirthLsn));
 
             RunPropagators(ctx);
             // notify Skeleton about SyncGuid recovery state
             ctx.Send(SyncerData->NotifyId,
-                     new TEvSyncGuidRecoveryDone(NKikimrProto::OK, LocalSyncerState.DbBirthLsn));
+                     NActors::NewEvent<TEvSyncGuidRecoveryDone>(NKikimrProto::OK, LocalSyncerState.DbBirthLsn));
             SyncerData->Neighbors->DbBirthLsn = LocalSyncerState.DbBirthLsn;
             Phase = TPhaseVal::PhaseStandardMode;
             if (!SyncerCtx->Config->BaseInfo.ReadOnly) {

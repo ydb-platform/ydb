@@ -120,7 +120,7 @@ public:
             return {};
         }
 
-        auto msg = std::make_unique<TEvAddFullSyncSsts>();
+        auto msg = NActors::MakeEventUnique<TEvAddFullSyncSsts>();
         msg->CommitChunks = std::move(Chunks);
         msg->LevelSegments = std::move(LevelSegments);
         msg->SstWriterId = sstWriterId;

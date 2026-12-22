@@ -67,7 +67,7 @@ class TLogReader : public TLogReaderBase {
     TLogPosition OwnerLogStartPosition;
     TLogPosition Position;
     ui64 SizeLimit;
-    THolder<TEvReadLogResult> Result;
+    std::unique_ptr<TEvReadLogResult> Result;
     TLogChunkInfo *ChunkInfo;
 
     const ui32 BufferSizeSectors;

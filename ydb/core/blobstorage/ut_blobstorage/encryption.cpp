@@ -33,7 +33,7 @@ Y_UNIT_TEST_SUITE(ProxyEncryption) {
         {
             TActorId edge = runtime->AllocateEdgeActor(9);
             runtime->WrapInActorContext(edge, [&] {
-                SendToBSProxy(edge, groups[0], new TEvBlobStorage::TEvPut(id, data, TInstant::Max()));
+                SendToBSProxy(edge, groups[0], NActors::NewEvent<TEvBlobStorage::TEvPut>(id, data, TInstant::Max()));
             });
             auto res = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvPutResult>(edge);
             UNIT_ASSERT_VALUES_EQUAL(res->Get()->Status, NKikimrProto::OK);
@@ -42,7 +42,7 @@ Y_UNIT_TEST_SUITE(ProxyEncryption) {
         auto tryToRead = [&](ui32 nodeId) {
             TActorId edge = runtime->AllocateEdgeActor(nodeId);
             runtime->WrapInActorContext(edge, [&] {
-                SendToBSProxy(edge, groups[0], new TEvBlobStorage::TEvGet(id, 0, 0, TInstant::Max(),
+                SendToBSProxy(edge, groups[0], NActors::NewEvent<TEvBlobStorage::TEvGet>(id, 0, 0, TInstant::Max(),
                     NKikimrBlobStorage::EGetHandleClass::FastRead));
             });
             auto res = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvGetResult>(edge);
@@ -63,7 +63,7 @@ Y_UNIT_TEST_SUITE(ProxyEncryption) {
         auto getPart = [&](ui32 nodeId, const TEvBlobStorage::TEvGet& get) {
             const auto edge = runtime->AllocateEdgeActor(nodeId);
             runtime->WrapInActorContext(edge, [&] {
-                SendToBSProxy(edge, groups[0], new TEvBlobStorage::TEvGet(TEvBlobStorage::CloneEventPolicy, get));
+                SendToBSProxy(edge, groups[0], NActors::NewEvent<TEvBlobStorage::TEvGet>(TEvBlobStorage::CloneEventPolicy, get));
             });
             return env.WaitForEdgeActorEvent<TEvBlobStorage::TEvGetResult>(edge);
         };

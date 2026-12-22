@@ -10,7 +10,7 @@ class TTableParameters {
 public:
     using TArguments = NYql::TKikimrTablesData::TTableArguments;
 
-    TTableParameters(const NKqpProto::TKqpPhyQuery& query, const TTableBindings& bindings, TString database);
+    TTableParameters(const NKqpProto::TKqpPhyQuery& query, const TTableBindings& bindings);
 
     // Strip the first execution's table IDs and versions before caching.
     bool PrepareTemplate(NKqpProto::TKqpPhyQuery& query, const TArguments& arguments) const;
@@ -33,7 +33,6 @@ private:
 
     void Collect(const google::protobuf::Message& message, const TTableBindings& bindings, TVector<TField>& path);
 
-    TString Database;
     TVector<TOperand> Operands;
     TVector<std::pair<int, TString>> TableOps;
     TVector<std::pair<int, TString>> TableInfos;

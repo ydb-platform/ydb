@@ -1,4 +1,5 @@
 #include "query_plan.h"
+#include "table_label.h"
 
 #include <ydb/core/protos/kqp_stats.pb.h>
 #include <ydb/library/actors/core/log.h>
@@ -125,12 +126,10 @@ class TQueryPlanReconstructor {
 public:
     TQueryPlanReconstructor(
         const THashMap<int, const NJson::TJsonValue*>& planIndex,
-        const THashMap<TString, const NJson::TJsonValue*>& precomputes,
-        bool keepTablePaths
+        const THashMap<TString, const NJson::TJsonValue*>& precomputes
     )
         : PlanIndex(planIndex)
         , Precomputes(precomputes)
-        , KeepTablePaths(keepTablePaths)
         , NodeIDCounter(0)
         , Budget(10'000)
     {}
@@ -537,10 +536,8 @@ private:
         if (op.IsMap()) {
             auto& map = op.GetMapSafe();
 
-            // A parameterized plan needs the full path until the physical table is known.
-            if (!KeepTablePaths && map.contains("Table") && map.contains("Path")) {
-                TFsPath path = map.at("Path").GetString();
-                op["Table"] = path.GetName();
+            if (map.contains("Table") && map.contains("Path")) {
+                SimplifyTableLabel(map.at("Table"), map.at("Path").GetString());
                 map.erase("Path");
             }
 
@@ -571,7 +568,6 @@ private:
 private:
     const THashMap<int, const NJson::TJsonValue*>& PlanIndex;
     const THashMap<TString, const NJson::TJsonValue*>& Precomputes;
-    const bool KeepTablePaths;
     ui32 NodeIDCounter;
     i32 Budget; // Prevent bugs with inf recursion
 };
@@ -597,7 +593,7 @@ double ComputeCpuTimes(NJson::TJsonValue& plan) {
     return currCpuTime;
 }
 
-NJson::TJsonValue SimplifyQueryPlan(NJson::TJsonValue& plan, bool keepTablePaths = false) {
+NJson::TJsonValue SimplifyQueryPlan(NJson::TJsonValue& plan) {
      static const THashSet<TString> redundantNodes = {
         "UnionAll",
         "Broadcast",
@@ -620,7 +616,7 @@ NJson::TJsonValue SimplifyQueryPlan(NJson::TJsonValue& plan, bool keepTablePaths
 
         BuildPlanIndex(plan, planIndex, precomputes);
 
-        TQueryPlanReconstructor reconstructor(planIndex, precomputes, keepTablePaths);
+        TQueryPlanReconstructor reconstructor(planIndex, precomputes);
         reconstructedPlan = reconstructor.Reconstruct(plan);
     }
     plan = std::move(reconstructedPlan);
@@ -631,7 +627,8 @@ NJson::TJsonValue SimplifyQueryPlan(NJson::TJsonValue& plan, bool keepTablePaths
     return plan;
 }
 
-TString AddSimplifiedPlan(const TString& planText, bool keepTablePaths = false, const NJson::TJsonValue& optimizerStats = {}) {
+TString AddSimplifiedPlan(const TString& planText, bool analyzeMode, const NJson::TJsonValue& optimizerStats = {}) {
+    Y_UNUSED(analyzeMode);
     NJson::TJsonValue planJson;
     NJson::ReadJsonTree(planText, &planJson, true);
     if (!planJson.GetMapSafe().contains("Plan")){
@@ -641,7 +638,7 @@ TString AddSimplifiedPlan(const TString& planText, bool keepTablePaths = false, 
     NJson::TJsonValue planCopy;
     NJson::ReadJsonTree(planText, &planCopy, true);
 
-    auto simplifiedPlan = SimplifyQueryPlan(planCopy.GetMapSafe().at("Plan"), keepTablePaths);
+    auto simplifiedPlan = SimplifyQueryPlan(planCopy.GetMapSafe().at("Plan"));
     if (optimizerStats.IsDefined()) {
         simplifiedPlan["OptimizerStats"] = optimizerStats;
     }
@@ -656,8 +653,7 @@ TString SerializeTxPlans(
     const TVector<const TString>& txPlans,
     const TString commonPlanInfo,
     const TString& queryStats,
-    const NJson::TJsonValue& optimizerStats,
-    bool keepTablePaths)
+    const NJson::TJsonValue& optimizerStats)
 {
     YQL_CVLOG(NYql::NLog::ELevel::TRACE, NYql::NLog::EComponent::Core) << "JSON_PLAN: SerializeTxPlans";
     NJsonWriter::TBuf writer;
@@ -720,7 +716,7 @@ TString SerializeTxPlans(
     writer.EndObject();
 
     auto resultPlan =  writer.Str();
-    return AddSimplifiedPlan(resultPlan, keepTablePaths, optimizerStats);
+    return AddSimplifiedPlan(resultPlan, false, optimizerStats);
 }
 
 void FillAggrStat(NJson::TJsonValue& node, const NYql::NDqProto::TDqStatsAggr& aggr, const TString& name, bool keepZero = false) {
@@ -1314,7 +1310,7 @@ TString AddExecStatsToTxPlan(const TString& txPlanJson, const NYql::NDqProto::TD
     txWriter.WriteJsonValue(&root, true, PREC_NDIGITS, 17);
     auto resultPlan = txWriter.Str();
     if (!newRboEnabled) {
-        return AddSimplifiedPlan(resultPlan);
+        return AddSimplifiedPlan(resultPlan, true);
     } else {
         return resultPlan;
     }

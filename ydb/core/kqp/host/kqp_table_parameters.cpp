@@ -1,9 +1,7 @@
 #include "kqp_table_parameters.h"
 
-#include <ydb/core/base/path.h>
 #include <ydb/core/kqp/opt/rbo/explain/kqp_explain_json.h>
-
-#include <util/folder/path.h>
+#include <ydb/core/kqp/query_plan/table_label.h>
 
 #include <library/cpp/json/json_reader.h>
 #include <library/cpp/json/writer/json.h>
@@ -11,88 +9,48 @@
 namespace NKikimr::NKqp {
 namespace {
 
-enum class EPlanFormat {
-    Legacy,
-    LegacySimplified,
-    Rbo,
-};
-
-TString LegacyTableName(const TString& path, const TString& database) {
-    std::pair<TString, TString> parts;
-    TString error;
-    return TrySplitPathByDb(path, database, parts, error) ? std::move(parts.second) : path;
-}
-
 // Only rewrite table properties. The same text can be a string literal, a column or an alias.
-void BindPlanTables(NJson::TJsonValue& value, const TTableBindings& bindings, const TString& database, EPlanFormat format) {
+void BindPlanTables(NJson::TJsonValue& value, const TTableBindings& bindings) {
     if (value.IsArray()) {
         for (auto& item : value.GetArraySafe()) {
-            BindPlanTables(item, bindings, database, format);
+            BindPlanTables(item, bindings);
         }
-        return;
-    }
-    if (!value.IsMap()) {
-        return;
-    }
-
-    auto& fields = value.GetMapSafe();
-    auto* path = fields.FindPtr("Path");
-    auto* table = fields.FindPtr("Table");
-    const bool hasTablePath = path && path->IsString() && table && table->IsString();
-    if (hasTablePath) {
-        const auto& logical = path->GetStringSafe();
-        if (format == EPlanFormat::LegacySimplified) {
-            // Finish the shortening deferred by the legacy serializer, including for fixed tables.
-            *table = TFsPath(bindings.Resolve(logical)).GetName();
-            fields.erase("Path");
-        } else if (bindings.IsBound(logical)) {
-            auto physical = bindings.Resolve(logical);
-            if (format == EPlanFormat::Rbo) {
-                SetRboReadTable(value, physical);
-            } else {
-                *table = LegacyTableName(physical, database);
-                *path = std::move(physical);
-            }
+    } else if (value.IsMap()) {
+        const auto resolve = [&](const TString& path) { return bindings.Resolve(path); };
+        auto& fields = value.GetMapSafe();
+        auto* path = fields.FindPtr("Path");
+        auto* table = fields.FindPtr("Table");
+        if (path && path->IsString() && table && table->IsString() && bindings.IsBound(path->GetStringSafe())) {
+            SetRboReadTable(value, bindings.Resolve(path->GetStringSafe()));
         }
-    }
-
-    auto bindName = [&](NJson::TJsonValue& name, bool relative) {
-        if (name.IsString() && bindings.IsBound(name.GetStringSafe())) {
-            auto physical = bindings.Resolve(name.GetStringSafe());
-            name = relative ? LegacyTableName(physical, database) : std::move(physical);
-        }
-    };
-    for (auto& [key, item] : fields) {
-        if (key == "Table" || key == "Path") {
-            if (!hasTablePath) {
-                // A simplified lookup copies the legacy display name without its Path.
-                const auto* op = fields.FindPtr("Name");
-                bindName(item, key == "Table" && format == EPlanFormat::LegacySimplified && op && *op == "TableLookup");
-            }
-        } else if (key == "name") {
-            bindName(item, false);
-        } else if (key == "Tables" && item.IsArray()) {
-            for (auto& name : item.GetArraySafe()) {
-                if (name.IsString()) {
-                    bindName(name, format != EPlanFormat::Rbo);
-                } else {
-                    BindPlanTables(name, bindings, database, format);
+        for (auto& [key, item] : fields) {
+            if ((key == "Path" || key == "Table" || key == "name") && item.IsString()) {
+                const auto& text = item.GetStringSafe();
+                if (bindings.IsBound(text)) {
+                    item = bindings.Resolve(text);
                 }
+            } else if (key == "Table" && item.IsMap()) {
+                BindTableLabel(item, resolve);
+            } else if (key == "Tables" && item.IsArray()) {
+                for (auto& name : item.GetArraySafe()) {
+                    if (name.IsString()) {
+                        name = bindings.Resolve(name.GetStringSafe());
+                    } else if (!BindTableLabel(name, resolve)) {
+                        BindPlanTables(name, bindings);
+                    }
+                }
+            } else {
+                BindPlanTables(item, bindings);
             }
-        } else if (item.IsMap() || item.IsArray()) {
-            const auto childFormat = key == "SimplifiedPlan" && format == EPlanFormat::Legacy
-                ? EPlanFormat::LegacySimplified : format;
-            BindPlanTables(item, bindings, database, childFormat);
         }
     }
 }
 
-bool BindPlans(NKqpProto::TKqpPhyQuery& query, const TTableBindings& bindings, const TString& database) {
+bool BindPlans(NKqpProto::TKqpPhyQuery& query, const TTableBindings& bindings) {
     // New RBO attaches the same plan to every transaction. Rewrite consecutive copies once.
     TString previous;
     TString rewritten;
-    EPlanFormat format = EPlanFormat::Legacy;
-    auto rewrite = [&](TString& json, bool transaction) {
+    auto rewrite = [&](TString& json) {
         if (json == previous) {
             json = rewritten;
             return true;
@@ -101,11 +59,7 @@ bool BindPlans(NKqpProto::TKqpPhyQuery& query, const TTableBindings& bindings, c
         if (!NJson::ReadJsonTree(json, &plan)) {
             return false;
         }
-        // Only RBO transaction plans carry SimplifiedPlan. The query plan has it in both formats.
-        if (transaction && plan.Has("SimplifiedPlan")) {
-            format = EPlanFormat::Rbo;
-        }
-        BindPlanTables(plan, bindings, database, format);
+        BindPlanTables(plan, bindings);
         NJsonWriter::TBuf writer;
         writer.WriteJsonValue(&plan, /*sortKeys=*/true, PREC_NDIGITS, 17);
         previous = std::move(json);
@@ -114,18 +68,16 @@ bool BindPlans(NKqpProto::TKqpPhyQuery& query, const TTableBindings& bindings, c
         return true;
     };
     for (auto& tx : *query.MutableTransactions()) {
-        if (!tx.GetPlan().empty() && !rewrite(*tx.MutablePlan(), true)) {
+        if (!tx.GetPlan().empty() && !rewrite(*tx.MutablePlan())) {
             return false;
         }
     }
-    return query.GetQueryPlan().empty() || rewrite(*query.MutableQueryPlan(), false);
+    return query.GetQueryPlan().empty() || rewrite(*query.MutableQueryPlan());
 }
 
 } // namespace
 
-TTableParameters::TTableParameters(const NKqpProto::TKqpPhyQuery& query, const TTableBindings& bindings, TString database)
-    : Database(std::move(database))
-{
+TTableParameters::TTableParameters(const NKqpProto::TKqpPhyQuery& query, const TTableBindings& bindings) {
     TVector<TField> path;
     Collect(query, bindings, path);
     for (int i = 0; i < query.GetTableOps().size(); ++i) {
@@ -237,11 +189,11 @@ bool TTableParameters::Bind(NKqpProto::TKqpPhyQuery& query, const TTableBindings
         info.MutableTableId()->SetTableId((*arg)->PathId.TableId());
         info.SetSchemaVersion((*arg)->SchemaVersion);
     }
-    return BindPlans(query, bindings, Database);
+    return BindPlans(query, bindings);
 }
 
 size_t TTableParameters::ByteSize() const {
-    size_t bytes = sizeof(*this) + Database.size();
+    size_t bytes = sizeof(*this);
     for (const auto& operand : Operands) {
         bytes += sizeof(operand) + operand.Name.size() + operand.Path.size() * sizeof(TField);
     }

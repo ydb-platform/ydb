@@ -470,7 +470,7 @@ public:
         if (tables.HasTableArguments()) {
             auto& query = *queryResult.PreparingQuery->MutablePhysicalQuery();
             const auto& bindings = *tables.GetBindings();
-            const TTableParameters parameters(query, bindings, SessionCtx->GetDatabase());
+            const TTableParameters parameters(query, bindings);
             YQL_ENSURE(parameters.Bind(query, bindings, tables.GetTableArguments()),
                 "Cannot bind physical query table parameters");
         }
@@ -492,10 +492,10 @@ public:
     using TResult = IKqpHost::TQueryResult;
 
     TAsyncPrepareYqlResult(TExprNode::TPtr queryRoot, TExprContext& exprCtx, IGraphTransformer& transformer,
-        TIntrusivePtr<TKikimrSessionContext> sessionCtx, const TKqpQueryRef& query, TMaybe<TSqlVersion> sqlVersion,
+        TIntrusivePtr<TKikimrQueryContext> queryCtx, const TKqpQueryRef& query, TMaybe<TSqlVersion> sqlVersion,
         TIntrusivePtr<TKqlTransformContext> transformCtx, bool keepInCache, const TMaybe<TString>& commandTagName, TAsyncTransformStatusCallback asyncTransformCallback)
         : TKqpAsyncResultBase(std::move(queryRoot), exprCtx, transformer, asyncTransformCallback)
-        , SessionCtx(std::move(sessionCtx))
+        , QueryCtx(queryCtx)
         , ExprCtx(exprCtx)
         , TransformCtx(transformCtx)
         , QueryText(query.Text)
@@ -504,39 +504,38 @@ public:
         , CommandTagName(commandTagName) {}
 
     void FillResult(TResult& prepareResult) const override {
-        auto& queryCtx = SessionCtx->Query();
         if (!prepareResult.Success()) {
             auto exprRoot = GetExprRoot();
             if (TransformCtx && TransformCtx->ExplainTransformerInput) {
                 exprRoot = TransformCtx->ExplainTransformerInput;
             }
             if (exprRoot) {
-                prepareResult.PreparingQuery = std::move(queryCtx.PreparingQuery);
+                prepareResult.PreparingQuery = std::move(QueryCtx->PreparingQuery);
                 prepareResult.PreparingQuery->MutablePhysicalQuery()->SetQueryAst(KqpExprToPrettyString(*exprRoot, ExprCtx, TransformCtx && TransformCtx->Config->GetEnableCompilerOptimizations()));
             }
             return;
         }
 
-        YQL_ENSURE(queryCtx.PrepareOnly);
-        YQL_ENSURE(queryCtx.PreparingQuery);
+        YQL_ENSURE(QueryCtx->PrepareOnly);
+        YQL_ENSURE(QueryCtx->PreparingQuery);
 
         prepareResult.AllowCache = TransformCtx->FrontendKeepInCache.GetOrElse(KeepInCache);
         prepareResult.CommandTagName = TransformCtx->FrontendKeepInCache ? TransformCtx->FrontendCommandTag : CommandTagName;
         const auto& tables = *TransformCtx->Tables;
         if (tables.HasTableArguments()) {
-            auto& query = *queryCtx.PreparingQuery;
+            auto& query = *QueryCtx->PreparingQuery;
             const auto& bindings = *tables.GetBindings();
-            const TTableParameters parameters(query.GetPhysicalQuery(), bindings, SessionCtx->GetDatabase());
-            if (const auto& planner = queryCtx.GenericPlanner) {
+            const TTableParameters parameters(query.GetPhysicalQuery(), bindings);
+            if (const auto& planner = QueryCtx->GenericPlanner) {
                 planner->Capture(query, tables, parameters, prepareResult.AllowCache, prepareResult.CommandTagName);
             }
             YQL_ENSURE(parameters.Bind(*query.MutablePhysicalQuery(), bindings, tables.GetTableArguments()),
                 "Cannot bind physical query table parameters");
         }
-        FillColumnMeta(queryCtx.PreparingQuery->GetPhysicalQuery(), prepareResult);
+        FillColumnMeta(QueryCtx->PreparingQuery->GetPhysicalQuery(), prepareResult);
 
         // TODO: it's a const function, why do we move from class members?
-        prepareResult.PreparingQuery = std::move(queryCtx.PreparingQuery);
+        prepareResult.PreparingQuery = std::move(QueryCtx->PreparingQuery);
         prepareResult.PreparingQuery->SetText(std::move(QueryText));
         prepareResult.SqlVersion = SqlVersion;
 
@@ -551,7 +550,7 @@ public:
     }
 
 private:
-    TIntrusivePtr<TKikimrSessionContext> SessionCtx;
+    TIntrusivePtr<TKikimrQueryContext> QueryCtx;
     NYql::TExprContext& ExprCtx;
     TIntrusivePtr<TKqlTransformContext> TransformCtx;
     TString QueryText;
@@ -1949,7 +1948,7 @@ private:
 
         auto& yqlTransformer = NativeFrontendActive ? GetNativeFrontend()
             : GetYqlTransformer(SessionCtx->Config().GetEnableNewRBO());
-        return MakeIntrusive<TAsyncPrepareYqlResult>(compileResult.QueryExpr.Get(), ctx, yqlTransformer, SessionCtx,
+        return MakeIntrusive<TAsyncPrepareYqlResult>(compileResult.QueryExpr.Get(), ctx, yqlTransformer, SessionCtx->QueryPtr(),
             query.Text, sqlVersion, TransformCtx, compileResult.KeepInCache, compileResult.CommandTagName, DataProvidersFinalizer);
     }
 
@@ -2046,11 +2045,11 @@ private:
                 }
                 auto& yqlTransformer = NativeFrontendActive ? GetNativeFrontend()
             : GetYqlTransformer(SessionCtx->Config().GetEnableNewRBO());
-                return MakeIntrusive<TAsyncPrepareYqlResult>(compileResult.QueryExpr.Get(), ctx, yqlTransformer, SessionCtx,
+                return MakeIntrusive<TAsyncPrepareYqlResult>(compileResult.QueryExpr.Get(), ctx, yqlTransformer, SessionCtx->QueryPtr(),
                     query.Text, sqlVersion, TransformCtx, compileResult.KeepInCache, compileResult.CommandTagName, DataProvidersFinalizer);
             }
         } else {
-            return MakeIntrusive<TAsyncPrepareYqlResult>(expr, ctx, GetYqlTransformer(), SessionCtx,
+            return MakeIntrusive<TAsyncPrepareYqlResult>(expr, ctx, GetYqlTransformer(), SessionCtx->QueryPtr(),
                 query.Text, sqlVersion, TransformCtx, false, Nothing(), DataProvidersFinalizer);
         }
     }
@@ -2124,7 +2123,7 @@ private:
 
         auto& yqlTransformer = NativeFrontendActive ? GetNativeFrontend()
             : GetYqlTransformer(SessionCtx->Config().GetEnableNewRBO());
-        return MakeIntrusive<TAsyncPrepareYqlResult>(compileResult.QueryExpr.Get(), ctx, yqlTransformer, SessionCtx,
+        return MakeIntrusive<TAsyncPrepareYqlResult>(compileResult.QueryExpr.Get(), ctx, yqlTransformer, SessionCtx->QueryPtr(),
             query.Text, sqlVersion, TransformCtx, compileResult.KeepInCache, compileResult.CommandTagName, DataProvidersFinalizer);
     }
 

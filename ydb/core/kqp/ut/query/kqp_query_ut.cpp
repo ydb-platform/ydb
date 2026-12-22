@@ -587,12 +587,15 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
         run("/Root//pool_a/t", false);
         run("/Root//pool_b/t/", true);
         // Progress uses the per-transaction JSON even when only BASIC stats were requested.
-        TString progress;
+        THashSet<TString> paths;
         for (const auto& tx : compiled->PreparedQuery->GetPhysicalQuery().GetTransactions()) {
-            progress += AddExecStatsToTxPlan(tx.GetPlan(), {}, compiled->UsedNewRbo);
+            NJson::TJsonValue progress;
+            NJson::ReadJsonTree(AddExecStatsToTxPlan(tx.GetPlan(), {}, compiled->UsedNewRbo), &progress, true);
+            for (const auto& path : FindPlanNodes(progress, "Path")) {
+                paths.insert(path.GetStringSafe());
+            }
         }
-        UNIT_ASSERT_STRING_CONTAINS(progress, "/Root/pool_b/t");
-        UNIT_ASSERT_C(!progress.Contains("pool_a"), progress);
+        UNIT_ASSERT_VALUES_EQUAL(paths, THashSet<TString>{"/Root/pool_b/t"});
     }
 
     Y_UNIT_TEST_TWIN(GenericPlanInvalidation, CompileCacheV2) {

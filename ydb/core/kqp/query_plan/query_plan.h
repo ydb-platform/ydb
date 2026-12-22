@@ -16,7 +16,7 @@ class TDqExecutionStats;
 namespace NKikimr::NKqp {
 
 TString SerializeTxPlans(const TVector<const TString>& txPlans, const TString commonPlanInfo = "",
-    const TString& queryStats = "", const NJson::TJsonValue& optimizerStats = {}, bool keepTablePaths = false);
+    const TString& queryStats = "", const NJson::TJsonValue& optimizerStats = {});
 
 /*
  * Fill stages in given txPlan with ExecutionStats fields. Each plan stage stores StageGuid which is

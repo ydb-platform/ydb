@@ -82,7 +82,7 @@ TNavigate::TEntry TCacheTestBase::TestNavigateImpl(THolder<TNavigate> request, T
     }
 
     const TActorId edge = Context->AllocateEdgeActor();
-    Context->Send(SchemeCache, edge, NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySet>(TAutoPtr(request.Release())), 0, cookie, 0, true);
+    Context->Send(SchemeCache, edge, NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySet>(std::move(request)), 0, cookie, 0, true);
     auto ev = Context->GrabEdgeEvent<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(edge);
 
     UNIT_ASSERT(ev->Get());
@@ -140,7 +140,7 @@ TResolve::TEntry TCacheTestBase::TestResolve(const TTableId& tableId, TResolve::
     }
 
     const TActorId edge = Context->AllocateEdgeActor();
-    Context->Send(SchemeCache, edge, NActors::NewEvent<TEvTxProxySchemeCache::TEvResolveKeySet>(TAutoPtr(request.Release())), 0, 0, 0, true);
+    Context->Send(SchemeCache, edge, NActors::NewEvent<TEvTxProxySchemeCache::TEvResolveKeySet>(std::move(request)), 0, 0, 0, true);
     auto ev = Context->GrabEdgeEvent<TEvTxProxySchemeCache::TEvResolveKeySetResult>(edge);
 
     UNIT_ASSERT(ev->Get());
@@ -377,7 +377,7 @@ void TCacheTest::RacyCreateAndSync() {
     request->ResultSet.push_back(entry);
 
     const TActorId edge = Context->AllocateEdgeActor();
-    Context->Send(SchemeCache, edge, NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySet>(TAutoPtr(request.Release())), 0, 0, 0, true);
+    Context->Send(SchemeCache, edge, NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySet>(std::move(request)), 0, 0, 0, true);
 
     if (!delayedSyncRequest) {
         TDispatchOptions opts;
@@ -431,7 +431,7 @@ void TCacheTest::RacyRecreateAndSync() {
     request->ResultSet.push_back(entry);
 
     const TActorId edge = Context->AllocateEdgeActor();
-    Context->Send(SchemeCache, edge, NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySet>(TAutoPtr(request.Release())), 0, 0, 0, true);
+    Context->Send(SchemeCache, edge, NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySet>(std::move(request)), 0, 0, 0, true);
 
     if (!delayedSyncRequest) {
         TDispatchOptions opts;

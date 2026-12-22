@@ -475,7 +475,7 @@ namespace NSchemeShardUT_Private {
         entry.RequestType = TNavigate::TEntry::ERequestType::ByPath;
         entry.Operation = op;
         entry.ShowPrivatePath = true;
-        runtime.Send(IEventHandle::Create(MakeSchemeCacheID(), sender, NActors::NewEvent<TEvRequest>(TAutoPtr(request.Release()))));
+        runtime.Send(IEventHandle::Create(MakeSchemeCacheID(), sender, NActors::NewEvent<TEvRequest>(std::move(request))));
 
         auto ev = runtime.GrabEdgeEventRethrow<TEvResponse>(sender);
         UNIT_ASSERT(ev);

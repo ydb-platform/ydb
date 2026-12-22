@@ -29,6 +29,8 @@ Y_UNIT_TEST_SUITE(TDSProxyStatus) {
                 bool healthy = !IsIncluded(role) || disk.FailDomain < healthyIncludedDisksPerRealm;
                 auto status = healthy ? NKikimrProto::OK : NKikimrProto::ERROR;
                 auto reply = std::make_unique<TEvBlobStorage::TEvVStatusResult>(status, disk, true, /*replicated=*/false, false, 1);
+                reply->Record.SetStatusFlags(NKikimrBlobStorage::StatusIsValid |
+                    (IsIncluded(role) ? 0u : NKikimrBlobStorage::StatusDiskSpaceRed));
                 reply->Record.SetApproximateFreeSpaceShare(IsIncluded(role) ? 0.5f : 0.125f);
                 runtime.Send(IEventHandle::Create(request->Sender, request->Recipient, reply.release(), 0, request->Cookie), 0);
             }
@@ -36,6 +38,7 @@ Y_UNIT_TEST_SUITE(TDSProxyStatus) {
             UNIT_ASSERT_VALUES_EQUAL(result->Get()->Status, expected);
             if (expected == NKikimrProto::OK) {
                 UNIT_ASSERT_VALUES_EQUAL(result->Get()->ApproximateFreeSpaceShare, expectedSpace);
+                UNIT_ASSERT_VALUES_EQUAL(result->Get()->StatusFlags.Raw, ui32(NKikimrBlobStorage::StatusIsValid));
             }
         };
         check({G::DC_FAILURE, {DC::LEAVING, DC::INCLUDED, DC::INCLUDED}}, 3, NKikimrProto::OK, 0.5f);

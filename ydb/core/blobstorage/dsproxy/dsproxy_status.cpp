@@ -32,11 +32,12 @@ class TBlobStorageGroupStatusRequest : public TBlobStorageGroupRequestActor {
             << " StatusFlags# " << (record.HasStatusFlags() ? Sprintf("%" PRIx32, record.GetStatusFlags()).data() : "NA")
             << " NodeId# " << Info->GetActorId(vdisk).NodeId());
 
-        const bool included = Info->IsInNormalState() || Info->IsFailRealmIncluded(vdisk.FailRealm);
-        if (included && record.HasStatusFlags()) {
+        // A recovering realm can already take writes before it contributes to the group color.
+        const bool normal = Info->IsInNormalState();
+        if (record.HasStatusFlags() && (normal || Info->IsFailRealmIncluded(vdisk.FailRealm))) {
             StatusFlags.Merge(record.GetStatusFlags());
         }
-        if (included && record.HasApproximateFreeSpaceShare()) {
+        if (record.HasApproximateFreeSpaceShare() && (normal || Info->IsWriteTargetRealm(vdisk.FailRealm))) {
             const float value = record.GetApproximateFreeSpaceShare();
             ApproximateFreeSpaceShare = Min(ApproximateFreeSpaceShare.value_or(value), value);
         }

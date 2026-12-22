@@ -400,13 +400,11 @@ protected:
         Y_ABORT_UNLESS(record.HasStatus());
         const NKikimrProto::EReplyStatus status = record.GetStatus();
         Y_ABORT_UNLESS(status != NKikimrProto::RACE);
-        if (!Info->IsInNormalState() && !Info->IsFailRealmIncluded(disk.FailRealm)) {
-            return;
-        }
-        if (record.HasStatusFlags()) {
+        const bool normal = Info->IsInNormalState();
+        if (record.HasStatusFlags() && (normal || Info->IsFailRealmIncluded(disk.FailRealm))) {
             StatusFlags.Merge(record.GetStatusFlags());
         }
-        if (record.HasApproximateFreeSpaceShare()) {
+        if (record.HasApproximateFreeSpaceShare() && (normal || Info->IsWriteTargetRealm(disk.FailRealm))) {
             float share = record.GetApproximateFreeSpaceShare();
             if (ApproximateFreeSpaceShare == 0.f || share < ApproximateFreeSpaceShare) {
                 ApproximateFreeSpaceShare = share;

@@ -395,6 +395,7 @@ protected:
             Stats.Aggr(WriteBuf.GetRows(), WriteBuf.GetRowCellBytes());
             LastUploadedKey = WriteBuf.ExtractLastKey();
 
+            //send progress
             TAutoPtr<TEvDataShard::TEvBuildIndexProgressResponse> progress = new TEvDataShard::TEvBuildIndexProgressResponse;
             FillScanResponseCommonFields(*progress, BuildIndexId, DataShardId, SeqNo);
 
@@ -755,6 +756,7 @@ public:
             return state;
         }
 
+        // Switch to a StateWork that also handles TEvNextValResult.
         this->Become(&TBuildColumnsScan::SequenceStateFunc);
         ScanWaitingForSequences = true;
         TopUpSequenceRequests();
@@ -989,7 +991,7 @@ public:
             if (requested == current
                 && old->ResponseType == static_cast<ui32>(EBuildIndexEventType::SecondaryIndexResponseFinal))
             {
-                // Preserve the result for the existing SchemeShard pipe recovery path.
+                // PersistAdd would clear this retained result. Preserve it for the existing SchemeShard pipe recovery path.
                 return true;
             }
         }
@@ -1012,6 +1014,7 @@ public:
     }
 
     void Complete(const TActorContext&) override {
+        // nothing
     }
 
 private:

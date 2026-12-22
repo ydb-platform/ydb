@@ -80,6 +80,7 @@ ydb/core/persqueue/public/schema/ut DlqAcl.CreateTopicWithSqsStyleDlqSkipsScheme
 ydb/core/persqueue/ut/ut_with_sdk TAccountWriteWeights.PQv0WriteOverrideOnDisabledCluster+removeOverride
 ydb/core/persqueue/ut/ut_with_sdk TAccountWriteWeights.PQv1WriteOverrideOnDisabledCluster+removeOverride
 ydb/core/persqueue/ut/ut_with_sdk TAccountWriteWeights.TopicWriteOverrideOnDisabledCluster+removeOverride
+ydb/core/persqueue/ut/ut_with_sdk TTopicReplication.WriteAndCommitAfterDisablingActiveReplicationWithConsumerOffsets
 ydb/core/statistics/aggregator/ut AnalyzeStatistics.MigratedTableUsesReportingSchemeShard
 ydb/core/statistics/database/ut StatisticsSaveLoad.OlderTraversalCannotOverwriteOrDeleteNewStatistics
 ydb/core/sys_view/ut AuthSystemView.AuthGroupMembers_Access
@@ -109,9 +110,11 @@ ydb/public/sdk/cpp/src/client/federated_topic/ut BasicUsage.GetAllStartPartition
 ydb/public/sdk/cpp/src/client/federated_topic/ut BasicUsage.WriteSessionSwitchDatabases
 ydb/public/sdk/cpp/src/client/topic/ut Describe.DescribePartitionPermissions
 ydb/public/sdk/cpp/src/client/topic/ut TResetOffsetSdkTests.ResetLatestAllPartitionsCommitted
+ydb/public/sdk/cpp/src/client/topic/ut TopicDurationHistogram.FinalPassTakesSamplesRecordedBehindAWaitingBatch
 ydb/public/sdk/cpp/src/client/topic/ut TxUsage.ReadRuleGeneration
 ydb/public/sdk/cpp/src/client/topic/ut unittest.[*/*] chunk
 ydb/public/sdk/cpp/src/client/topic/ut/with_direct_read_ut Describe.DescribePartitionPermissions
+ydb/public/sdk/cpp/src/client/topic/ut/with_direct_read_ut TopicDurationHistogram.FinalPassTakesSamplesRecordedBehindAWaitingBatch
 ydb/public/sdk/cpp/src/client/topic/ut/with_direct_read_ut TxUsage.ReadRuleGeneration
 ydb/public/sdk/cpp/tests/integration/topic TxUsageTable.WriteToTopic_Invalid_Session
 ydb/public/sdk/cpp/tests/integration/topic/with_direct_read TxUsageTable.DirectRead_WriteToTopic_Invalid_Session

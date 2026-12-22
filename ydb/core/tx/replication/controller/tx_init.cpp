@@ -24,8 +24,6 @@ void DeleteCompletedSplitMergeWorkers(NIceDb::TNiceDb& db, const TVector<TWorker
 }
 
 class TController::TTxInit: public TTxBase {
-    bool HasStoredCommittingTxId = false;
-
     template <typename TRowset>
     class TSysParamLoader: public ISysParamLoader {
     public:
@@ -93,11 +91,6 @@ class TController::TTxInit: public TTxBase {
             }
             if (rowset.GetValueOrDefault<Schema::Replications::DeferredAlter>(false)) {
                 Self->DeferredAlters.insert(rid);
-            }
-            HasStoredCommittingTxId = rowset.HaveValue<Schema::Replications::CommittingTxId>();
-            if (const auto committingTxId = rowset.GetValueOrDefault<Schema::Replications::CommittingTxId>(0)) {
-                Self->CommittingTxId = committingTxId;
-                Self->CommitOutcomeUnknown = true;
             }
 
             if (!rowset.Next()) {
@@ -532,23 +525,7 @@ class TController::TTxInit: public TTxBase {
             && LoadProcessedSourceOffsets(db)
             && LoadChecksumResults(db)
             && ForgetTransitionsOfLoadedWorkers(db)
-            && MarkCatalogTargetsLate()
-            && RestoreCommitOfOlderVersion();
-    }
-
-    bool RestoreCommitOfOlderVersion() {
-        const auto replication = Self->GetSingle();
-        if (HasStoredCommittingTxId || !replication
-            || !Self->ReplicationsWithProposedFirstCommit.contains(replication->GetId()))
-        {
-            return true;
-        }
-
-        if (const auto writeTx = Self->FindGlobalWriteTxToCommit(*replication)) {
-            Self->CommittingTxId = writeTx->WriteTxId;
-            Self->CommitOutcomeUnknown = true;
-        }
-        return true;
+            && MarkCatalogTargetsLate();
     }
 
     // Whether a catalog target joined late is not persisted: after a restart none of them hides the lag until it reports.

@@ -13,6 +13,7 @@
 #include <ydb/core/tx/sequenceproxy/public/events.h>
 #include <ydb/core/tx/tx_proxy/proxy.h>
 
+#include <util/generic/algorithm.h>
 #include <util/string/strip.h>
 
 #include <functional>
@@ -1757,6 +1758,100 @@ Y_UNIT_TEST_SUITE(DataShardReplication) {
         // then
         UNIT_ASSERT_VALUES_EQUAL(ReadShardedTable(server, "/Root/table-1"), "");
         UNIT_ASSERT_VALUES_EQUAL(ReadShardedTable(server, "/Root/table-1/by_value/indexImplTable"), "");
+    }
+
+    ui64 CreateReplicaWithUncommittedRow(Tests::TServer::TPtr server, const TString& name, ui32 value) {
+        const auto sender = server->GetRuntime()->AllocateEdgeActor();
+        const auto [shards, tableId] = CreateShardedTable(server, sender, "/Root", name, TShardedTableOptions()
+            .Replicated(true)
+            .ReplicationConsistencyLevel(EConsistencyLevel::Global));
+        ApplyChanges(server, shards.at(0), tableId, "source", {
+            TChange{.Offset = 0, .WriteTxId = 123, .Key = 1, .Value = value},
+        });
+        return shards.at(0);
+    }
+
+    TActorId SendCommitWrites(TTestActorRuntime& runtime, const TVector<TString>& tables, ui64 writeTxId) {
+        const auto sender = runtime.AllocateEdgeActor();
+        auto request = MakeHolder<TEvTxUserProxy::TEvProposeTransaction>();
+        auto* tx = request->Record.MutableTransaction()->MutableCommitWrites();
+        for (const auto& path : tables) {
+            tx->AddTables()->SetTablePath(path);
+        }
+        tx->SetWriteTxId(writeTxId);
+        runtime.Send(new IEventHandle(MakeTxProxyID(), sender, request.Release()));
+        return sender;
+    }
+
+    Y_UNIT_TEST_TWIN(ShouldKeepGroupWholeWhenReplicationStopsBeforeItsCommitIsPlanned, PlanLost) {
+        // given
+        TPortManager pm;
+        TServerSettings settings(pm.GetPort(2134));
+        settings.SetDomainName("Root").SetUseRealThreads(false);
+        Tests::TServer::TPtr server = new TServer(settings);
+        auto& runtime = *server->GetRuntime();
+        const auto sender = runtime.AllocateEdgeActor();
+        InitRoot(server, sender);
+        const auto first = CreateReplicaWithUncommittedRow(server, "table-1", 11);
+        const auto second = CreateReplicaWithUncommittedRow(server, "table-2", 22);
+        TBlockEvents<TEvTxProxy::TEvProposeTransaction> plans(runtime, [&](const auto& ev) {
+            return AllOf(ev->Get()->Record.GetTransaction().GetAffectedSet(), [&](const auto& item) {
+                return item.GetTabletId() == first || item.GetTabletId() == second;
+            });
+        });
+        const auto committer = SendCommitWrites(runtime, {"/Root/table-1", "/Root/table-2"}, 123);
+        runtime.WaitFor("commit prepared in both tables", [&] { return plans.size() == 1; });
+
+        // when
+        const auto alterTxId = AsyncAlterDropReplicationConfig(server, "/Root", "table-1");
+        SimulateSleep(server, TDuration::Seconds(1));
+        plans.Stop();
+        if (PlanLost) {
+            plans.clear();
+        } else {
+            plans.Unblock();
+        }
+        WaitTxNotification(server, sender, alterTxId);
+
+        // then
+        if (!PlanLost) {
+            const auto status = runtime.GrabEdgeEventRethrow<TEvTxUserProxy::TEvProposeTransactionStatus>(committer);
+            UNIT_ASSERT_VALUES_EQUAL(status->Get()->Record.GetStatus(),
+                static_cast<ui32>(TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecComplete));
+        }
+        UNIT_ASSERT_VALUES_EQUAL(ReadShardedTable(server, "/Root/table-1"), PlanLost ? "" : "key = 1, value = 11\n");
+        UNIT_ASSERT_VALUES_EQUAL(ReadShardedTable(server, "/Root/table-2"), PlanLost ? "" : "key = 1, value = 22\n");
+    }
+
+    Y_UNIT_TEST(ShouldRejectCommitInAllTablesWhenReplicationOfOneTableStopsBeforeItIsPrepared) {
+        // given
+        TPortManager pm;
+        TServerSettings settings(pm.GetPort(2134));
+        settings.SetDomainName("Root").SetUseRealThreads(false);
+        Tests::TServer::TPtr server = new TServer(settings);
+        auto& runtime = *server->GetRuntime();
+        const auto sender = runtime.AllocateEdgeActor();
+        InitRoot(server, sender);
+        const auto stoppedShard = CreateReplicaWithUncommittedRow(server, "table-1", 11);
+        CreateReplicaWithUncommittedRow(server, "table-2", 22);
+        const auto stoppedShardActor = ResolveTablet(runtime, stoppedShard);
+        TBlockEvents<TEvDataShard::TEvProposeTransaction> proposals(runtime, [&](const auto& ev) {
+            return ev->GetRecipientRewrite() == stoppedShardActor
+                && ev->Get()->GetTxKind() == NKikimrTxDataShard::TX_KIND_COMMIT_WRITES;
+        });
+        const auto committer = SendCommitWrites(runtime, {"/Root/table-1", "/Root/table-2"}, 123);
+        runtime.WaitFor("commit proposal to the stopped table", [&] { return proposals.size() == 1; });
+        WaitTxNotification(server, sender, AsyncAlterDropReplicationConfig(server, "/Root", "table-1"));
+
+        // when
+        proposals.Stop().Unblock();
+
+        // then
+        const auto status = runtime.GrabEdgeEventRethrow<TEvTxUserProxy::TEvProposeTransactionStatus>(committer);
+        UNIT_ASSERT_VALUES_EQUAL(status->Get()->Record.GetStatus(),
+            static_cast<ui32>(TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ProxyShardNotAvailable));
+        UNIT_ASSERT_VALUES_EQUAL(ReadShardedTable(server, "/Root/table-1"), "");
+        UNIT_ASSERT_VALUES_EQUAL(ReadShardedTable(server, "/Root/table-2"), "");
     }
 
     Y_UNIT_TEST(AsyncIndexNewSourceAfterPageFault) {

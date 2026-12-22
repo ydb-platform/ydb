@@ -191,7 +191,6 @@ void TController::SwitchToWork(const TActorContext& ctx) {
     // running on nodes are re-adopted from TEvStatus first instead of being doubled.
     Schedule(BootPersistedWorkersDelay, new TEvPrivate::TEvBootPersistedWorkers());
 
-    ResumeGlobalCommit(ctx);
     ProgressChecksumsAndAlters(ctx);
     RunTxIndexBuild(ctx);
     if (!GlobalWriteTxs.GetAssignedTxIds().empty()) {
@@ -199,30 +198,8 @@ void TController::SwitchToWork(const TActorContext& ctx) {
     }
 }
 
-void TController::ResumeGlobalCommit(const TActorContext& ctx) {
-    if (!CommittingTxId) {
-        return;
-    }
-
-    const auto replication = GetSingle();
-    const auto writeTx = GlobalWriteTxs.FindWriteTx(CommittingTxId);
-    if (!replication || replication->GetState() == TReplication::EState::Removing || !writeTx
-        || !ReplicationsWithSourceOffsetMismatch.empty() || !CanProposeGlobalCommit(*replication))
-    {
-        CommittingTxId = 0;
-        CommitOutcomeUnknown = false;
-        return;
-    }
-
-    YDB_LOG_NOTICE_CTX(ctx, "Propose commit after restart",
-        {"writeTxId", CommittingTxId});
-    ctx.Send(MakeTxProxyID(), MakeCommitProposal(CommittingTxId, GetCommitTablePaths(writeTx->Version)), 0, CommittingTxId);
-}
-
 void TController::Reset() {
     SysParams.Reset();
-    CommittingTxId = 0;
-    CommitOutcomeUnknown = false;
     ProcessedSourceOffsets.clear();
     ReplicationsWithSourceOffsetMismatch.clear();
     for (auto& [_, replication] : Replications) {
@@ -312,7 +289,7 @@ bool TController::HasPendingAlter(ui64 replicationId) const {
     {
         return false;
     }
-    if (CommittingTxId && (!CommitRetryScheduled || CommitOutcomeUnknown)) {
+    if (CommittingTxId && !CommitRetryScheduled) {
         return true;
     }
 
@@ -355,7 +332,6 @@ void TController::UpdateDoneWait(ui64 replicationId, const TActorContext& ctx) {
     YDB_LOG_WARN_CTX(ctx, "Stop waiting for GLOBAL commits before DONE on timeout",
         {"rid", replicationId},
         {"committingTxId", CommittingTxId},
-        {"outcomeUnknown", CommitOutcomeUnknown},
         {"committed", CommittedVersions.Value(replicationId, TRowVersion::Min())});
 }
 

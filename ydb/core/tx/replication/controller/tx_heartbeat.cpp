@@ -34,20 +34,6 @@ size_t CountHeartbeatTargets(const TReplication& replication) {
     });
 }
 
-bool IsRejectedWithoutSideEffects(TEvTxUserProxy::TEvProposeTransactionStatus::EStatus status) {
-    using TResultStatus = TEvTxUserProxy::TResultStatus;
-    switch (status) {
-        case TResultStatus::WrongRequest:
-        case TResultStatus::NotImplemented:
-        case TResultStatus::ResolveError:
-        case TResultStatus::AccessDenied:
-        case TResultStatus::DomainLocalityError:
-            return true;
-        default:
-            return TResultStatus::IsSoftErrorWithoutSideEffects(status);
-    }
-}
-
 } // anonymous namespace
 
 THolder<TEvTxUserProxy::TEvProposeTransaction> MakeCommitProposal(ui64 writeTxId, const TVector<TString>& tables) {
@@ -171,19 +157,6 @@ std::optional<TAssignedWriteTx> TController::FindGlobalWriteTxToCommit(const TRe
     return nextWriteTx;
 }
 
-bool TController::ShouldRetryGlobalCommit(TEvTxUserProxy::TEvProposeTransactionStatus::EStatus status) const {
-    const auto replication = GetSingle();
-    if (!replication || replication->GetDesiredState() != TReplication::EState::Done) {
-        return true;
-    }
-    if (!DeferredAlters.contains(replication->GetId())) {
-        return false;
-    }
-
-    const auto* wait = DoneWaits.FindPtr(replication->GetId());
-    return !wait || !wait->Expired || !IsRejectedWithoutSideEffects(status) || CommitOutcomeUnknown;
-}
-
 class TController::TTxHeartbeat: public TTxBase {
     // TODO(ilnaz): configurable
     static constexpr ui32 MaxBatchSize = 1000;
@@ -285,8 +258,6 @@ public:
         }
 
         Self->CommittingTxId = nextWriteTx->WriteTxId;
-        db.Table<Schema::Replications>().Key(replication->GetId()).Update(
-            NIceDb::TUpdate<Schema::Replications::CommittingTxId>(Self->CommittingTxId));
         if (Self->ReplicationsWithProposedFirstCommit.insert(replication->GetId()).second) {
             db.Table<Schema::Replications>().Key(replication->GetId()).Update(
                 NIceDb::TUpdate<Schema::Replications::FirstCommitProposed>(true));
@@ -378,7 +349,6 @@ public:
 
         const auto& record = Status->Get()->Record;
         const auto status = static_cast<TEvTxUserProxy::TEvProposeTransactionStatus::EStatus>(record.GetStatus());
-        NIceDb::TNiceDb db(txc.DB);
         if (status != TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecComplete) {
             YDB_LOG_WARN_CTX(ctx, "Error committing changes",
                 {"writeTxId", Self->CommittingTxId},
@@ -386,18 +356,17 @@ public:
             Self->TabletCounters->Cumulative()[COUNTER_ERROR_COMMITTING_CHANGES] += 1;
 
             if (!Self->ReplicationsWithSourceOffsetMismatch.contains(replication->GetId())
-                && Self->ShouldRetryGlobalCommit(status))
+                && Self->CanProposeGlobalCommit(*replication))
             {
                 CommitProposal = MakeCommitProposal(Self->CommittingTxId, Self->GetCommitTablePaths(writeTxEnd));
             } else {
                 Self->WriteTxIdToCommitBackoff.erase(Self->CommittingTxId);
                 Self->CommittingTxId = 0;
-                Self->CommitOutcomeUnknown = false;
             }
-            db.Table<Schema::Replications>().Key(replication->GetId()).Update(
-                NIceDb::TUpdate<Schema::Replications::CommittingTxId>(Self->CommittingTxId));
             return true;
         }
+
+        NIceDb::TNiceDb db(txc.DB);
 
         for (auto& [key, build] : Self->IndexBuilds) {
             const bool joining = build.GetPhase() == NKikimrReplication::TIndexBuildState::JOINING;
@@ -410,13 +379,11 @@ public:
         frontier = Max(frontier, writeTxEnd);
         db.Table<Schema::Replications>().Key(replication->GetId()).Update(
             NIceDb::TUpdate<Schema::Replications::CommittedStep>(frontier.Step),
-            NIceDb::TUpdate<Schema::Replications::CommittedTxId>(frontier.TxId),
-            NIceDb::TUpdate<Schema::Replications::CommittingTxId>(0)
+            NIceDb::TUpdate<Schema::Replications::CommittedTxId>(frontier.TxId)
         );
         Self->GlobalWriteTxs.ConfirmWriteTxCommit(Self->CommittingTxId);
         Self->SaveGlobalWriteTxs(db);
         Self->CommittingTxId = 0;
-        Self->CommitOutcomeUnknown = false;
         if (Self->ReplicationsWithSourceOffsetMismatch.contains(replication->GetId())) {
             return true;
         }
@@ -429,8 +396,6 @@ public:
         }
 
         Self->CommittingTxId = nextWriteTx->WriteTxId;
-        db.Table<Schema::Replications>().Key(replication->GetId()).Update(
-            NIceDb::TUpdate<Schema::Replications::CommittingTxId>(Self->CommittingTxId));
         CommitProposal = MakeCommitProposal(Self->CommittingTxId, Self->GetCommitTablePaths(nextWriteTx->Version));
 
         return true;
@@ -467,45 +432,6 @@ public:
 
 }; // TTxCommitChanges
 
-class TController::TTxForgetCommittingTxId: public TTxBase {
-public:
-    explicit TTxForgetCommittingTxId(TController* self)
-        : TTxBase("TxForgetCommittingTxId", self)
-    {
-    }
-
-    TTxType GetTxType() const override {
-        return TXTYPE_COMMIT_CHANGES;
-    }
-
-    bool Execute(TTransactionContext& txc, const TActorContext& ctx) override {
-        YDB_LOG_CREATE_CONTEXT(TxLogPrefix);
-        YDB_LOG_DEBUG_CTX(ctx, "Execute",
-            {"writeTxId", Self->CommittingTxId});
-
-        if (!Self->CommitRetryScheduled || Self->CommitOutcomeUnknown) {
-            return true;
-        }
-
-        const auto replication = Self->GetSingle();
-        if (!replication) {
-            YDB_LOG_ERROR_CTX(ctx, "Ambiguous replication instance");
-            return true;
-        }
-
-        NIceDb::TNiceDb db(txc.DB);
-        db.Table<Schema::Replications>().Key(replication->GetId()).Update(
-            NIceDb::TUpdate<Schema::Replications::CommittingTxId>(0));
-        return true;
-    }
-
-    void Complete(const TActorContext& ctx) override {
-        YDB_LOG_CREATE_CONTEXT(TxLogPrefix);
-        YDB_LOG_DEBUG_CTX(ctx, "Complete");
-    }
-
-}; // TTxForgetCommittingTxId
-
 void TController::Handle(TEvTxUserProxy::TEvProposeTransactionStatus::TPtr& ev, const TActorContext& ctx) {
     YDB_LOG_TRACE_CTX(ctx, "Handle",
         {"ev", ev->Get()->ToString()});
@@ -519,10 +445,8 @@ void TController::Handle(TEvTxUserProxy::TEvProposeTransactionStatus::TPtr& ev, 
 
     const auto kind = FindCommitKind(ev->Cookie);
     const bool global = kind == TEvPrivate::TEvRetryCommit::EKind::Global;
-    if (global && !IsRejectedWithoutSideEffects(status)) {
-        CommitOutcomeUnknown = true;
-    }
-    if (!kind || (global && !ShouldRetryGlobalCommit(status))) {
+    const auto replication = GetSingle();
+    if (!kind || (global && replication && !CanProposeGlobalCommit(*replication))) {
         WriteTxIdToCommitBackoff.erase(ev->Cookie);
         ProcessCommitStatus(ev, ctx);
         return;
@@ -538,9 +462,6 @@ void TController::Handle(TEvTxUserProxy::TEvProposeTransactionStatus::TPtr& ev, 
         {"delayMs", delay.MilliSeconds()});
     if (global) {
         CommitRetryScheduled = true;
-        if (!CommitOutcomeUnknown) {
-            Execute(new TTxForgetCommittingTxId(this), ctx);
-        }
     }
     ctx.Schedule(delay, new TEvPrivate::TEvRetryCommit(*kind, std::move(ev)));
 }

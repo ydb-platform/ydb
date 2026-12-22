@@ -314,7 +314,6 @@ private:
     class TTxIndexBuild;
     class TTxIndexReady;
     class TTxCommitChanges;
-    class TTxForgetCommittingTxId;
     class TTxRunWorker;
     class TTxRemoveWorker;
     class TTxCompleteWorkerSet;
@@ -396,10 +395,8 @@ private:
     bool HasWorkBeforeAlter(ui64 replicationId) const;
     bool HasPendingAlter(ui64 replicationId) const;
     void UpdateDoneWait(ui64 replicationId, const TActorContext& ctx);
-    void ResumeGlobalCommit(const TActorContext& ctx);
     bool CanProposeGlobalCommit(const TReplication& replication) const;
     std::optional<TAssignedWriteTx> FindGlobalWriteTxToCommit(const TReplication& replication) const;
-    bool ShouldRetryGlobalCommit(TEvTxUserProxy::TEvProposeTransactionStatus::EStatus status) const;
     bool IsReadingWorker(const TWorkerId& id) const;
     void AddReadingSchemaBarrierWorker(TSchemaBarrier& barrier, const TWorkerId& id, NIceDb::TNiceDb& db);
     bool EraseSchemaBarrierWorker(const TWorkerId& id, NIceDb::TNiceDb& db, const TActorContext& ctx);
@@ -561,7 +558,6 @@ private:
     bool ProcessHeartbeatsInFlight = false;
     ui64 CommittingTxId = 0;
     bool CommitRetryScheduled = false;
-    bool CommitOutcomeUnknown = false;
     THashMap<ui64, TBackoff> WriteTxIdToCommitBackoff;
     static constexpr TDuration CommitRetryInitialDelay = TDuration::MilliSeconds(100);
     static constexpr TDuration CommitRetryMaxDelay = TDuration::Seconds(10);

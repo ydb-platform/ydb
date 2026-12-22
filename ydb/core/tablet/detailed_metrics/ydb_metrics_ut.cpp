@@ -896,7 +896,7 @@ R"json(
         const NSysView::TEvSysView::TEvRegisterDbCounters* registration =
             runtime.GrabEdgeEvent<NSysView::TEvSysView::TEvRegisterDbCounters>(handle, TDuration::Seconds(1));
         UNIT_ASSERT(registration);
-        UNIT_ASSERT_VALUES_EQUAL(registration->Service, NKikimrSysView::TABLETS);
+        UNIT_ASSERT(registration->Service == NKikimrSysView::TABLETS);
         const NMonitoring::TDynamicCounterPtr external = MakeIntrusive<NMonitoring::TDynamicCounters>();
         const TIntrusivePtr<NSysView::IDbCounters> processor = CreateTabletDbCounters(
             external, MakeIntrusive<NMonitoring::TDynamicCounters>(), MakeHolder<TExecutorCounters>());

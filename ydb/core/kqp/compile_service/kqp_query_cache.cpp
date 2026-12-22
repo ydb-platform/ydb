@@ -8,6 +8,7 @@
 #include <util/generic/algorithm.h>
 #include <util/generic/hash.h>
 #include <util/generic/hash_set.h>
+#include <util/memory/blob.h>
 #include <util/system/spinlock.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::KQP_COMPILE_SERVICE
@@ -58,11 +59,14 @@ struct TQueryCacheEntryV2 {
     TString ReplayMessage;
     TInstant LastReplayTime = TInstant::Zero();
     ui64 BodyBytes = 0;
+    // The index borrows this UID. Its storage survives moves and in-place Record replacement.
+    TBlob Uid = {};
 
     ui64 Size() const { return BodyBytes + ReplayMessage.size(); }
     ui64 PreCboGraphBytes() const { return Record.GetPreCboEntry() ? BodyBytes : 0; }
 };
 
+using TQueryCacheKey = std::variant<TStringBuf, TGenericPlanKey>;
 using TCacheEntry = std::variant<TQueryCacheEntryV2, TGenericPlanPtr>;
 
 class TKqpQueryCacheV2 final
@@ -134,8 +138,10 @@ public:
                 fresh.ReplayMessage = entry->ReplayMessage;
                 fresh.LastReplayTime = entry->LastReplayTime;
             }
+            fresh.Uid = TBlob::Copy(result->Uid.data(), result->Uid.size());
+            const auto uid = fresh.Uid.AsStringBuf();
             // Drop hooks remove the old text mapping and return the bytes of all retired entries.
-            auto stored = InsertLocked(result->Uid, std::move(fresh), now, dropped);
+            auto stored = InsertLocked(uid, std::move(fresh), now, dropped);
             entry = &std::get<TQueryCacheEntryV2>(stored.Value);
             evicted = stored.Evicted;
             if (Enabled) {
@@ -428,7 +434,7 @@ private:
         // Only if the text still maps to this uid: a late drop of a replaced entry must not take
         // the live mapping with it.
         auto it = QueryIndex.find(entry.Record.GetQuery());
-        if (it != QueryIndex.end() && it->second == std::get<TString>(evicted.Key)) {
+        if (it != QueryIndex.end() && it->second == std::get<TStringBuf>(evicted.Key)) {
             QueryIndex.erase(it);
         }
     }

@@ -1890,7 +1890,8 @@ TQueryCachePublication TKqpQueryCacheV1::Publish(const TKqpCompileResult::TConst
         return {};
     }
     TGuard<TAdaptiveLock> guard(Lock);
-    auto it = Index.find(TQueryCacheKey(result->Uid));
+    const TQueryCacheKey key = result->Uid;
+    auto it = Index.find(key);
     if (it != Index.end()) {
         ReplaceLocked(const_cast<TItem&>(*it), result);
         return {.Record = result};
@@ -1898,10 +1899,9 @@ TQueryCachePublication TKqpQueryCacheV1::Publish(const TKqpCompileResult::TConst
     if (write.OnMiss == ECacheMissPolicy::Skip) {
         return {};
     }
+    const auto ts = TInstant::Now();
     InsertQuery(result);
-    CacheView.Insert(result->Uid, result, TInstant::Now());
-    IncBytes(result->PreparedQuery->ByteSize());
-    return {.Record = result, .Inserted = true, .Evicted = InsertLocked(result->Uid, {result, TAppData::TimeProvider->Now() + Ttl})};
+    return {.Record = result, .Inserted = true, .Evicted = InsertLocked(key, {result, TAppData::TimeProvider->Now() + Ttl}, ts)};
 }
 
 bool TKqpQueryCacheV1::PublishGenericPlan(const TGenericPlanPtr& plan) {
@@ -1945,13 +1945,19 @@ void TKqpQueryCacheV1::EraseIfCurrent(const TGenericPlan& candidate) {
     }
 }
 
-bool TKqpQueryCacheV1::InsertLocked(const TQueryCacheKey& key, TCacheEntry entry) {
+bool TKqpQueryCacheV1::InsertLocked(const TQueryCacheKey& key, TCacheEntry entry, TInstant touchedAt) {
     auto [it, inserted] = Index.emplace(key, std::move(entry));
     Y_ABORT_UNLESS(inserted);
-    if (auto* victim = List.Insert(&const_cast<TItem&>(*it))) {
+    auto* victim = List.Insert(&const_cast<TItem&>(*it));
+    if (const auto* result = std::get_if<TKqpCompileResult::TConstPtr>(&it->Value.Body)) {
+        CacheView.Insert((*result)->Uid, *result, touchedAt);
+        IncBytes((*result)->PreparedQuery->ByteSize());
+    }
+    if (victim) {
         ForgetLocked(*victim);
         return true;
     }
+    Y_ABORT_UNLESS(List.GetSize() == Index.size());
     return false;
 }
 

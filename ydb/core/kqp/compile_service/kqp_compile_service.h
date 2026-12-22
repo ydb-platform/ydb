@@ -220,9 +220,6 @@ private:
     std::function<void(TGenericPlanPtr)> OnFinish;
 };
 
-// Only UID entries participate in text lookup, replay and the compile cache view.
-using TQueryCacheKey = std::variant<TString, TGenericPlanKey>;
-
 // Node-wide cache of compiled queries, shared by the session actors, the compile service and the
 // KQP proxy. Thread-safe. Two implementations live behind this interface, selected once at node
 // start by the EnableCompileCacheV2 feature flag: TKqpQueryCacheV1 below and the one built on
@@ -407,10 +404,11 @@ private:
         TInstant LastReplayTime = TInstant::Zero();
     };
 
+    using TQueryCacheKey = std::variant<TString, TGenericPlanKey>;
     using TList = TLRUList<TQueryCacheKey, TCacheEntry>;
     using TItem = TList::TItem;
 
-    bool InsertLocked(const TQueryCacheKey& key, TCacheEntry entry);
+    bool InsertLocked(const TQueryCacheKey& key, TCacheEntry entry, TInstant touchedAt = {});
     void ForgetLocked(const TItem& unlinked);
     void ReplaceLocked(TItem& item, const TKqpCompileResult::TConstPtr& compileResult);
 

@@ -300,8 +300,7 @@ struct TKiExploreTxResults {
         curBlock.HasUncommittedChangesRead = uncommittedChangesRead;
 
         for (const auto& [table, op] : ops) {
-            auto& currentOps = curBlock.TablePrimitiveOps[BoundTables ? BoundTables->DependencyKey(Cluster, table) : table];
-            currentOps |= op;
+            TableOps(table) |= op;
         }
     }
 
@@ -322,14 +321,17 @@ struct TKiExploreTxResults {
         curBlock.Results.push_back(result);
     }
 
-    bool HasWriteOps(const TString& table) const {
+    TPrimitiveYdbOperations& TableOps(const TString& table) {
+        auto& ops = QueryBlocks.back().TablePrimitiveOps;
+        return BoundTables ? ops[BoundTables->DependencyKey(Cluster, table)] : ops[table];
+    }
+
+    bool HasWriteOps(const TString& table) {
         if (QueryBlocks.empty()) {
             return false;
         }
 
-        const auto& ops = QueryBlocks.back().TablePrimitiveOps;
-        const auto* current = BoundTables ? ops.FindPtr(BoundTables->DependencyKey(Cluster, table)) : ops.FindPtr(table);
-        return current && (*current & TPrimitiveYdbOperation::Write);
+        return TableOps(table) & TPrimitiveYdbOperation::Write;
     }
 
     void AddQueryBlock() {

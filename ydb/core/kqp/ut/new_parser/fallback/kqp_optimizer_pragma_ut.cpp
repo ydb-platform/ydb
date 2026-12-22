@@ -195,7 +195,7 @@ Y_UNIT_TEST_SUITE(KqpNewYqlOptimizerPragma) {
         select("/Root/b", true);
     }
 
-    Y_UNIT_TEST_TWIN(ProviderPragmasSurviveLateFallback, Native) {
+    Y_UNIT_TEST_TWIN(TableBindingsSurviveLateFallback, Native) {
         TCapturedLog logs(true);
         auto settings = Settings(Native, 4, logs);
         settings.FeatureFlags.SetEnableFdwTempTableCache(true);
@@ -203,12 +203,7 @@ Y_UNIT_TEST_SUITE(KqpNewYqlOptimizerPragma) {
         CreateTables(kikimr);
         auto session = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
         const auto start = logs.Snapshot().size();
-        // Shared volatile calls request fallback during annotation, after the
-        // native configuration pass has already applied all provider pragmas.
         const auto result = session.ExecuteQuery(BindTables({"/Root/a"}) +
-            "PRAGMA config.flags('DecimalCommonTypeConversionMode', 'without_common_type_fixup'); "
-            "PRAGMA config.flags('DecimalCommonTypeConversionMode', 'with_common_type_fixup'); "
-            "PRAGMA ydb.OptDisableTopSort = 'true'; "
             "$x = RandomNumber(1); SELECT id FROM " + BoundTable(0), NQuery::TTxControl::NoTx(),
             NQuery::TExecuteQuerySettings().ExecMode(NQuery::EExecMode::Explain)).GetValueSync();
         UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
@@ -218,6 +213,27 @@ Y_UNIT_TEST_SUITE(KqpNewYqlOptimizerPragma) {
         const auto& tables = plan["tables"].GetArraySafe();
         UNIT_ASSERT_VALUES_EQUAL_C(tables.size(), 1, plan);
         UNIT_ASSERT_VALUES_EQUAL_C(tables.front()["name"].GetStringSafe(), "/Root/a", plan);
+        if (Native) {
+            const auto evidence = logs.Snapshot().substr(start);
+            UNIT_ASSERT_STRING_CONTAINS(evidence, "New YQL pragma configuration started");
+            UNIT_ASSERT_STRING_CONTAINS(evidence, "Legacy YQL graph compilation started");
+        }
+    }
+
+    Y_UNIT_TEST_TWIN(ProviderPragmasSurviveLateFallback, Native) {
+        TCapturedLog logs(true);
+        TKikimrRunner kikimr(Settings(Native, 4, logs));
+        auto session = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
+        const auto start = logs.Snapshot().size();
+        // Shared volatile calls request fallback during annotation, after the
+        // native configuration pass has already applied all provider pragmas.
+        const auto result = session.ExecuteQuery(
+            "PRAGMA config.flags('DecimalCommonTypeConversionMode', 'without_common_type_fixup'); "
+            "PRAGMA config.flags('DecimalCommonTypeConversionMode', 'with_common_type_fixup'); "
+            "PRAGMA ydb.OptDisableTopSort = 'true'; "
+            "$x = RandomNumber(1); SELECT 1;", NQuery::TTxControl::BeginTx().CommitTx()).GetValueSync();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL(FormatResultSetYson(result.GetResultSet(0)), "[[1]]");
         if (Native) {
             const auto evidence = logs.Snapshot().substr(start);
             UNIT_ASSERT_STRING_CONTAINS(evidence, "New YQL pragma configuration started");

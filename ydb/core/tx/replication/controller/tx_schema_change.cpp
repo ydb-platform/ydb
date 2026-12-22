@@ -476,8 +476,7 @@ class TController::TTxSchemaChangeReport: public TTxBase {
         ProgressReplication = true;
         target->SetDstState(TReplication::EDstState::Error);
         target->SetIssue(TString(error));
-        replication->SetState(TReplication::EState::Error,
-            TStringBuilder() << "Error in target #" << target->GetId() << ": " << target->GetIssue());
+        Self->SetReplicationError(*replication, *target);
         db.Table<Schema::Replications>().Key(key.first).Update(
             NIceDb::TUpdate<Schema::Replications::State>(replication->GetState()),
             NIceDb::TUpdate<Schema::Replications::Issue>(replication->GetIssue()));

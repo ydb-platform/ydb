@@ -40,16 +40,29 @@ public:
         const auto& tableInfo = *DataShard.GetUserTables().at(tableId.GetTableId());
         const ui64 writeTxId = commitTx.GetWriteTxId();
 
-        if (!tableInfo.IsReplicated() && !tableInfo.IsIncrementalRestore()) {
+        auto buildUnsuccessfulResult = [&](const TString& reason) {
             op->SetAbortedFlag();
             BuildResult(op, NKikimrTxDataShard::TEvProposeTransactionResult::EXEC_ERROR)->AddError(
-                NKikimrTxDataShard::TError::WRONG_SHARD_STATE,
+                NKikimrTxDataShard::TError::WRONG_SHARD_STATE, reason);
+            return EExecutionStatus::Executed;
+        };
+
+        if (!tableInfo.IsReplicated() && !tableInfo.IsIncrementalRestore()) {
+            return buildUnsuccessfulResult(
                 TStringBuilder()
                     << "CommitWrites refers to table "
                     << tableId.GetOwnerId() << ":" << tableId.GetTableId()
                     << " that is not replicated at shard "
                     << DataShard.TabletID());
-            return EExecutionStatus::Executed;
+        }
+
+        if (txc.DB.HasRemovedTx(tableInfo.LocalTid, writeTxId)) {
+            return buildUnsuccessfulResult(
+                TStringBuilder()
+                    << "CommitWrites refers to WriteTxId " << writeTxId
+                    << " that is already removed from table "
+                    << tableId.GetOwnerId() << ":" << tableId.GetTableId()
+                    << " at shard " << DataShard.TabletID());
         }
 
         const TTableId fullTableId(tableId.GetOwnerId(), tableId.GetTableId());

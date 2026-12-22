@@ -199,7 +199,7 @@ public:
             Self->PendingHeartbeats.clear();
             return true;
         }
-        Self->UpdateDoneWait(replication->GetId(), ctx);
+        Self->UpdateDoneWait(replication->GetId(), db, ctx);
 
         ui32 i = 0;
         while (!Self->PendingHeartbeats.empty() && i++ < MaxBatchSize) {
@@ -345,7 +345,8 @@ public:
         const auto committingWriteTx = Self->GlobalWriteTxs.FindWriteTx(Self->CommittingTxId);
         Y_ABORT_UNLESS(committingWriteTx);
         const auto writeTxEnd = committingWriteTx->Version;
-        Self->UpdateDoneWait(replication->GetId(), ctx);
+        NIceDb::TNiceDb db(txc.DB);
+        Self->UpdateDoneWait(replication->GetId(), db, ctx);
 
         const auto& record = Status->Get()->Record;
         const auto status = static_cast<TEvTxUserProxy::TEvProposeTransactionStatus::EStatus>(record.GetStatus());
@@ -365,8 +366,6 @@ public:
             }
             return true;
         }
-
-        NIceDb::TNiceDb db(txc.DB);
 
         for (auto& [key, build] : Self->IndexBuilds) {
             const bool joining = build.GetPhase() == NKikimrReplication::TIndexBuildState::JOINING;

@@ -995,6 +995,44 @@ Y_UNIT_TEST_SUITE(DataShardReplication) {
         WaitForContent(server, indexPath, "value = 33, key = 1");
     }
 
+    Y_UNIT_TEST_TWIN(ShouldRejectRemovedCommitWhenReplicationIsReenabled, Reboot) {
+        // given
+        TPortManager pm;
+        TServerSettings settings(pm.GetPort(2134));
+        settings.FeatureFlags.SetEnableGlobalReplicationAsyncIndexCommit(true);
+        settings.SetDomainName("Root").SetUseRealThreads(false);
+        Tests::TServer::TPtr server = new TServer(settings);
+        auto& runtime = *server->GetRuntime();
+        const auto sender = runtime.AllocateEdgeActor();
+        InitRoot(server, sender);
+        const auto [shards, tableId] = CreateShardedTable(server, sender, "/Root", "table-1", TShardedTableOptions()
+            .Replicated(true)
+            .ReplicationConsistencyLevel(EConsistencyLevel::Global)
+            .Indexes({{"by_value", {"value"}, {}, NKikimrSchemeOp::EIndexTypeGlobalAsync}})
+        );
+        const TString indexPath = "/Root/table-1/by_value/indexImplTable";
+        ApplyChanges(server, shards.at(0), tableId, "source", {
+            TChange{.Offset = 0, .WriteTxId = 123, .Key = 1, .Value = 11},
+        });
+        CommitWrites(server, {"/Root/table-1"}, 123);
+        WaitForContent(server, indexPath, "value = 11, key = 1");
+        ApplyChanges(server, shards.at(0), tableId, "source", {
+            TChange{.Offset = 1, .WriteTxId = 234, .Key = 1, .Value = 22},
+        });
+        WaitTxNotification(server, sender, AsyncAlterDropReplicationConfig(server, "/Root", "table-1"));
+        EnableReplication(server, NKikimrSchemeOp::TTableReplicationConfig::CONSISTENCY_LEVEL_GLOBAL);
+        if (Reboot) {
+            RebootTablet(runtime, shards.at(0), sender);
+        }
+
+        // when
+        CommitWrites(server, {"/Root/table-1"}, 234, TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ProxyShardNotAvailable);
+
+        // then
+        UNIT_ASSERT_VALUES_EQUAL(ReadShardedTable(server, "/Root/table-1"), "key = 1, value = 11\n");
+        UNIT_ASSERT_VALUES_EQUAL(ReadShardedTable(server, indexPath), "value = 11, key = 1\n");
+    }
+
 
     Y_UNIT_TEST(AttachReplicationClearsLegacySplitOffsets) {
         TPortManager pm;

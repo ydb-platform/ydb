@@ -166,8 +166,7 @@ public:
         target->SetDstState(TReplication::EDstState::Error);
         target->SetIssue(Error);
 
-        replication->SetState(TReplication::EState::Error, TStringBuilder() << "Error in target #" << target->GetId()
-            << ": " << target->GetIssue());
+        Self->SetReplicationError(*replication, *target);
 
         NIceDb::TNiceDb db(txc.DB);
         db.Table<Schema::Replications>().Key(WorkerId.ReplicationId()).Update(

@@ -4105,6 +4105,208 @@ Y_UNIT_TEST_SUITE(AttachmentLifecycle) {
         AssertDestinationWritable(env);
     }
 
+    Y_UNIT_TEST(ShouldDetachAllDestinationsWhenDoneArrivesWhileOnlySomeArePaused) {
+        // given
+        TTestEnv env(true, NTestHelpers::ERuntimeMode::Simulated);
+        auto& runtime = env.GetRuntime();
+        const auto info = StartReplication(env, 2, "root@builtin", true);
+        const auto workers = AttachWorkersOfTwoTargets(env, info);
+        TEvTxUserProxy::TEvProposeTransaction::TPtr commit;
+        auto commits = runtime.AddObserver<TEvTxUserProxy::TEvProposeTransaction>([&](TEvTxUserProxy::TEvProposeTransaction::TPtr& ev) {
+            if (ev->Get()->Record.GetTransaction().HasCommitWrites()) {
+                commit = std::move(ev);
+            }
+        });
+        env.Send<TEvService::TEvTxIdResult>(info.ControllerId,
+            new TEvService::TEvGetTxId(TVector<TRowVersion>{TRowVersion(5000, 0)}));
+        SendHeartbeat(env, info.ControllerId, workers.first, TRowVersion(10000, 0));
+        SendHeartbeat(env, info.ControllerId, workers.second, TRowVersion(10000, 0));
+        runtime.WaitFor("GLOBAL commit", [&] { return bool(commit); }, TDuration::Seconds(30));
+        RequestPause(env, info, 134);
+        for (ui32 i = 0; i < 2; ++i) {
+            UNIT_ASSERT_C(runtime.GrabEdgeEvent<TEvService::TEvStopWorker>(env.GetSender(), TDuration::Seconds(30)),
+                "PAUSE did not stop both workers");
+        }
+        SendWorkerStopped(env, info.ControllerId, workers.first);
+        runtime.WaitFor("first destination paused", [&] {
+            return ReadPersistedDstState(runtime, info.ControllerId, workers.first) == TReplication::EDstState::Paused;
+        }, TDuration::Seconds(30));
+        const auto done = env.Send<TEvController::TEvAlterReplicationResult>(info.ControllerId, MakeDoneRequest(info, 135));
+        UNIT_ASSERT_VALUES_EQUAL(done->Get()->Record.GetStatus(), NKikimrReplication::TEvAlterReplicationResult::SUCCESS);
+
+        // when
+        SendWorkerStopped(env, info.ControllerId, workers.second);
+
+        // then
+        runtime.SimulateSleep(TDuration::Seconds(10));
+        UNIT_ASSERT_C(!DescribeReplication(env, info)->Get()->Record.GetState().HasDone(),
+            "DONE completed while the destination paused before it was still read-only");
+        auto success = MakeHolder<TEvTxUserProxy::TEvProposeTransactionStatus>();
+        success->Record.SetStatus(TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecComplete);
+        runtime.Send(new IEventHandle(commit->Sender, env.GetSender(), success.Release(), 0, commit->Cookie));
+        runtime.WaitFor("completed DONE", [&] {
+            return DescribeReplication(env, info)->Get()->Record.GetState().HasDone();
+        }, TDuration::Seconds(60));
+        for (const auto* path : {"/Root/replica1", "/Root/replica2"}) {
+            AssertDestinationMode(env, path, NKikimrSchemeOp::TTableReplicationConfig::REPLICATION_MODE_NONE);
+        }
+    }
+
+    Y_UNIT_TEST_TWIN(ShouldFinishDoneWhenWorkerFailsWhileGlobalCommitIsInFlight, CommitStartsAtSchemaBarrierEnd) {
+        // given
+        TTestEnv env(true, NTestHelpers::ERuntimeMode::Simulated);
+        auto& runtime = env.GetRuntime();
+        const auto info = StartReplication(env, 1, "root@builtin", true);
+        const auto run = runtime.GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender());
+        const auto worker = TWorkerId::Parse(run->Get()->Record.GetWorker());
+        AttachWorkers(env, info.ControllerId, {worker});
+        TEvTxUserProxy::TEvProposeTransaction::TPtr commit;
+        auto commits = runtime.AddObserver<TEvTxUserProxy::TEvProposeTransaction>([&](TEvTxUserProxy::TEvProposeTransaction::TPtr& ev) {
+            if (ev->Get()->Record.GetTransaction().HasCommitWrites()) {
+                commit = std::move(ev);
+            }
+        });
+        const auto schema = MakeSchemaChange();
+        if (CommitStartsAtSchemaBarrierEnd) {
+            env.Send<TEvService::TEvSchemaChangeResult>(info.ControllerId, MakeSchemaChangeReport(worker, schema));
+        }
+        env.Send<TEvService::TEvTxIdResult>(info.ControllerId,
+            new TEvService::TEvGetTxId(TVector<TRowVersion>{TRowVersion(5000, 0)}));
+        const auto done = env.Send<TEvController::TEvAlterReplicationResult>(info.ControllerId, MakeDoneRequest(info, 139));
+        UNIT_ASSERT_VALUES_EQUAL(done->Get()->Record.GetStatus(), NKikimrReplication::TEvAlterReplicationResult::SUCCESS);
+        if (CommitStartsAtSchemaBarrierEnd) {
+            CompleteSchemaChange(env, info.ControllerId, worker, schema);
+        }
+        SendHeartbeat(env, info.ControllerId, worker, TRowVersion(10000, 0));
+        runtime.WaitFor("GLOBAL commit", [&] { return bool(commit); }, TDuration::Seconds(30));
+
+        // when
+        env.SendAsync(info.ControllerId, new TEvService::TEvWorkerStatus(worker,
+            NKikimrReplication::TEvWorkerStatus::STATUS_STOPPED,
+            NKikimrReplication::TEvWorkerStatus::REASON_ERROR, "write failed"));
+
+        // then
+        runtime.SimulateSleep(TDuration::Seconds(10));
+        const auto state = DescribeReplication(env, info)->Get()->Record.GetState();
+        UNIT_ASSERT_C(!state.HasError(), "A worker error during the DONE wait failed the replication: " << state.DebugString());
+        UNIT_ASSERT_C(!state.HasDone(), "DONE did not wait for the GLOBAL commit in flight after a worker error");
+        auto success = MakeHolder<TEvTxUserProxy::TEvProposeTransactionStatus>();
+        success->Record.SetStatus(TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecComplete);
+        runtime.Send(new IEventHandle(commit->Sender, env.GetSender(), success.Release(), 0, commit->Cookie));
+        UNIT_ASSERT_C(runtime.GrabEdgeEvent<TEvService::TEvStopWorker>(env.GetSender(), TDuration::Seconds(30)),
+            "DONE did not stop the failed worker after the GLOBAL commit completed");
+        SendWorkerStopped(env, info.ControllerId, worker);
+        runtime.WaitFor("completed DONE", [&] {
+            return DescribeReplication(env, info)->Get()->Record.GetState().HasDone();
+        }, TDuration::Seconds(60));
+        AssertDestinationWritable(env);
+    }
+
+    class TSecondDestinationGate {
+        static constexpr ui64 TargetId = 2;
+
+        TTestActorRuntime& Runtime;
+        bool Hold = true;
+        TAutoPtr<IEventHandle> Held;
+        TTestActorRuntime::TEventObserverHolder Observer;
+
+    public:
+        explicit TSecondDestinationGate(TTestActorRuntime& runtime)
+            : Runtime(runtime)
+            , Observer(runtime.AddObserver([this](IEventHandle::TPtr& ev) {
+                if (!Hold || !ev->HasEvent()) {
+                    return;
+                }
+                const auto* result = dynamic_cast<TEvPrivate::TEvCreateDstResult*>(ev->GetBase());
+                if (result && result->TargetId == TargetId) {
+                    Held = std::move(ev);
+                }
+            }))
+        {
+        }
+
+        void Wait() {
+            Runtime.WaitFor("creation result of the second destination", [&] { return bool(Held); });
+        }
+
+        void Drop() {
+            Held.Destroy();
+        }
+
+        void Deliver() {
+            Hold = false;
+            Runtime.Send(Held.Release());
+        }
+    };
+
+    Y_UNIT_TEST(ShouldDetachDestinationWhenItsCreationResultArrivesAfterPauseAndDeferredDone) {
+        // given
+        TTestEnv env(true, NTestHelpers::ERuntimeMode::Simulated);
+        auto& runtime = env.GetRuntime();
+        TSecondDestinationGate gate(runtime);
+        const auto info = StartReplication(env, 2, "root@builtin", true);
+        const auto run = runtime.GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender());
+        const auto worker = TWorkerId::Parse(run->Get()->Record.GetWorker());
+        AttachWorkers(env, info.ControllerId, {worker});
+        gate.Wait();
+        gate.Drop();
+        env.Send<TEvService::TEvTxIdResult>(info.ControllerId,
+            new TEvService::TEvGetTxId(TVector<TRowVersion>{TRowVersion(5000, 0)}));
+        RequestPause(env, info, 143);
+        UNIT_ASSERT_C(runtime.GrabEdgeEvent<TEvService::TEvStopWorker>(env.GetSender(), TDuration::Seconds(30)),
+            "PAUSE did not stop the worker");
+        gate.Wait();
+        const auto done = env.Send<TEvController::TEvAlterReplicationResult>(info.ControllerId, MakeDoneRequest(info, 144));
+        UNIT_ASSERT_VALUES_EQUAL(done->Get()->Record.GetStatus(), NKikimrReplication::TEvAlterReplicationResult::SUCCESS);
+
+        // when
+        gate.Deliver();
+
+        // then
+        runtime.SimulateSleep(TDuration::Seconds(1));
+        SendWorkerStopped(env, info.ControllerId, worker);
+        runtime.WaitFor("completed DONE", [&] {
+            return DescribeReplication(env, info)->Get()->Record.GetState().HasDone();
+        }, TDuration::Seconds(60));
+        for (const auto* path : {"/Root/replica1", "/Root/replica2"}) {
+            AssertDestinationMode(env, path, NKikimrSchemeOp::TTableReplicationConfig::REPLICATION_MODE_NONE);
+        }
+    }
+
+    Y_UNIT_TEST(ShouldDetachAllDestinationsWhenOneIsCreatedDuringDeferredDone) {
+        // given
+        TTestEnv env(true, NTestHelpers::ERuntimeMode::Simulated);
+        auto& runtime = env.GetRuntime();
+        TSecondDestinationGate gate(runtime);
+        const auto info = StartReplication(env, 2, "root@builtin", true);
+        const auto run = runtime.GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender());
+        const auto worker = TWorkerId::Parse(run->Get()->Record.GetWorker());
+        AttachWorkers(env, info.ControllerId, {worker});
+        gate.Wait();
+        env.Send<TEvService::TEvTxIdResult>(info.ControllerId,
+            new TEvService::TEvGetTxId(TVector<TRowVersion>{TRowVersion(5000, 0)}));
+        const auto done = env.Send<TEvController::TEvAlterReplicationResult>(info.ControllerId, MakeDoneRequest(info, 136));
+        UNIT_ASSERT_VALUES_EQUAL(done->Get()->Record.GetStatus(), NKikimrReplication::TEvAlterReplicationResult::SUCCESS);
+
+        // when
+        gate.Deliver();
+
+        // then
+        runtime.SimulateSleep(TDuration::Seconds(10));
+        UNIT_ASSERT_C(!DescribeReplication(env, info)->Get()->Record.GetState().HasDone(),
+            "DONE completed after detaching only the destination created during its wait");
+        SendHeartbeat(env, info.ControllerId, worker, TRowVersion(10000, 0));
+        UNIT_ASSERT_C(runtime.GrabEdgeEvent<TEvService::TEvStopWorker>(env.GetSender(), TDuration::Seconds(10)),
+            "DONE did not stop the worker after all workers reported heartbeats");
+        SendWorkerStopped(env, info.ControllerId, worker);
+        runtime.WaitFor("completed DONE", [&] {
+            return DescribeReplication(env, info)->Get()->Record.GetState().HasDone();
+        }, TDuration::Seconds(60));
+        for (const auto* path : {"/Root/replica1", "/Root/replica2"}) {
+            AssertDestinationMode(env, path, NKikimrSchemeOp::TTableReplicationConfig::REPLICATION_MODE_NONE);
+        }
+    }
+
     Y_UNIT_TEST_TWIN(StreamLimiterCancellation, Create) {
         using TCancel = std::conditional_t<
             Create,
@@ -7225,6 +7427,7 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         const auto txId = env.Send<TEvService::TEvTxIdResult>(controllerId,
             new TEvService::TEvGetTxId(TVector<TRowVersion>{TRowVersion(5000, 0)}))->Get()->Record.GetVersionTxIds(0).GetTxId();
         Sleep(TDuration::Seconds(2));
+        TControlBoard::SetValue(30, runtime.GetAppData().Icb->ReplicationControls.DoneCommitTimeoutSeconds);
         CompleteSchemaChange(env, controllerId, worker, schema);
         SendHeartbeat(env, controllerId, worker, TRowVersion(10000, 0));
         const auto commit = runtime.GrabEdgeEvent<TEvTxUserProxy::TEvProposeTransaction>(env.GetSender());

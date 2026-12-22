@@ -394,7 +394,9 @@ private:
     bool HasActiveSchemaBarrier(ui64 replicationId) const;
     bool HasWorkBeforeAlter(ui64 replicationId) const;
     bool HasPendingAlter(ui64 replicationId) const;
-    void UpdateDoneWait(ui64 replicationId, const TActorContext& ctx);
+    bool ShouldPauseTargetsUntilDone(const TReplication& replication) const;
+    void PauseAlteringTargets(NIceDb::TNiceDb& db, const TReplication& replication) const;
+    void UpdateDoneWait(ui64 replicationId, NIceDb::TNiceDb& db, const TActorContext& ctx);
     bool CanProposeGlobalCommit(const TReplication& replication) const;
     std::optional<TAssignedWriteTx> FindGlobalWriteTxToCommit(const TReplication& replication) const;
     bool IsReadingWorker(const TWorkerId& id) const;

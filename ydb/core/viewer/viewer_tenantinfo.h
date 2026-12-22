@@ -6,12 +6,18 @@
 #include "viewer_bridge_storage.h"
 #include "viewer_request.h"
 #include "viewer_tabletinfo.h"
-#include "viewer_tenantinfo_access.h"
 #include "wb_aggregate.h"
 #include "wb_merge.h"
 #include <ydb/core/base/memory_stats.h>
+#include <ydb/core/base/ticket_parser.h>
 #include <ydb/core/blobstorage/base/bridge_events.h>
 #include <ydb/core/blobstorage/pdisk/blobstorage_pdisk_config.h>
+#include <ydb/core/mon/audit/audit.h>
+#include <ydb/library/ycloud/api/access_service.h>
+#include <library/cpp/json/json_reader.h>
+#include <util/generic/guid.h>
+#include <util/generic/hash.h>
+#include <util/generic/hash_set.h>
 #include <util/string/strip.h>
 
 namespace NKikimr::NViewer {
@@ -24,6 +30,7 @@ class TJsonTenantInfo : public TViewerPipeClient {
     using TThis = TJsonTenantInfo;
     using TBase = TViewerPipeClient;
     using TBase::ReplyAndPassAway;
+    using TEvAccessService = NCloud::TEvAccessService;
     using TPDiskId = std::pair<TNodeId, ui32>;
     using TGroupId = ui32;
     using TStoragePoolId = ui64;
@@ -73,6 +80,13 @@ class TJsonTenantInfo : public TViewerPipeClient {
     TTabletId RootSchemeShardId = 0;
     TString RootId; // id of root domain (tenant)
     NKikimrViewer::TTenantInfo Result;
+
+    static constexpr size_t MaxDatabases = 1000;
+    static constexpr auto MetadataPermission = "ydb.schemas.getMetadata";
+    static constexpr auto DatabaseResourceType = "ydb.database";
+    static constexpr auto FolderResourceType = "resource-manager.folder";
+    THashMap<std::pair<TString, TString>, size_t> DatabaseIndex;
+    std::vector<TString> DatabaseIds;
 
     struct TStorageQuota {
         uint64 SoftQuota = 0;
@@ -127,28 +141,158 @@ public:
         return TBase::MakeRequestSchemeShardDescribe(schemeShardId, path, options);
     }
 
-    void ReplyAccessDenied(TStringBuf status, TStringBuf reason) {
+private:
+    THolder<TEvAccessService::TEvBulkAuthorizeRequest> MakeAccessRequest(TStringBuf subjectToken) {
+        // TViewerPipeClient populates PostData only for application/json.
+        auto postData = std::move(PostData);
+        if (!postData.IsDefined() && !NJson::ReadJsonTree(HttpEvent->Get()->Request->Body, &postData)) {
+            return {};
+        }
+        const auto& databases = postData["databases"].GetArray();
+        if (databases.empty() || databases.size() > MaxDatabases) {
+            return {};
+        }
+
+        auto request = MakeHolder<TEvAccessService::TEvBulkAuthorizeRequest>();
+        request->Request.set_iam_token(TString(subjectToken));
+        request->Request.set_result_filter(yandex::cloud::priv::accessservice::v2::BulkAuthorizeRequest::ALL_FAILED);
+        auto* actions = request->Request.mutable_actions();
+        DatabaseIds.reserve(databases.size());
+        for (const auto& database : databases) {
+            const auto& databaseId = database["database_id"].GetString();
+            const auto& folderId = database["folder_id"].GetString();
+            if (StripString(databaseId).empty() || StripString(folderId).empty()) {
+                return {};
+            }
+            if (!DatabaseIndex.emplace(std::make_pair(databaseId, folderId), DatabaseIds.size()).second) {
+                continue;
+            }
+            DatabaseIds.push_back(databaseId);
+            auto* action = actions->add_items();
+            action->set_permission(MetadataPermission);
+            auto* db = action->add_resource_path();
+            db->set_type(DatabaseResourceType);
+            db->set_id(databaseId);
+            auto* folder = action->add_resource_path();
+            folder->set_type(FolderResourceType);
+            folder->set_id(folderId);
+        }
+        return request;
+    }
+
+    std::optional<NJson::TJsonValue> MakeAccessResponse(const TEvAccessService::TEvBulkAuthorizeResponse& result) {
+        const auto& response = result.Response;
+        if (!result.Status.Ok() || response.has_unauthenticated_error()) {
+            return std::nullopt;
+        }
+
+        // ALL_FAILED returns only denials, in no particular order. A denial
+        // that cannot be matched to a requested resource invalidates the batch.
+        for (const auto& denial : response.results().items()) {
+            if (!denial.has_permission_denied_error() || denial.permission() != MetadataPermission
+                || denial.resource_path_size() < 2 || denial.resource_path(0).type() != DatabaseResourceType
+                || denial.resource_path(1).type() != FolderResourceType) {
+                return std::nullopt;
+            }
+            auto it = DatabaseIndex.find(std::make_pair(denial.resource_path(0).id(), denial.resource_path(1).id()));
+            if (it == DatabaseIndex.end()) {
+                return std::nullopt;
+            }
+            DatabaseIds[it->second].clear();
+            DatabaseIndex.erase(it);
+        }
+        if (!DatabaseIndex.empty() && response.subject().user_account().id().empty()
+            && response.subject().service_account().id().empty()) {
+            return std::nullopt;
+        }
+
+        NJson::TJsonValue json;
+        auto& allowed = json["allowed_database_ids"];
+        allowed.SetType(NJson::JSON_ARRAY);
+        THashSet<TString> emitted;
+        for (const auto& id : DatabaseIds) {
+            if (!id.empty() && emitted.insert(id).second) {
+                allowed.AppendValue(id);
+            }
+        }
+        return json;
+    }
+
+    void ReplyAccessError(TStringBuf status, TStringBuf reason, TStringBuf body = {}) {
         Error = reason;
-        auto response = HttpEvent->Get()->Request->CreateResponse(status, reason);
+        auto response = HttpEvent->Get()->Request->CreateResponse(status, reason, "text/plain", body);
         Send(HttpEvent->Sender, new NHttp::TEvHttpProxy::TEvHttpOutgoingResponse(std::move(response)));
         PassAway();
     }
 
+    void CheckDatabaseAccess() {
+        const auto& http = *HttpEvent->Get()->Request;
+        const NHttp::THeaders headers(http.Headers);
+        auto authorization = headers.Get("Authorization");
+        if (authorization.empty()) {
+            return ReplyAccessError("401", "Unauthorized");
+        }
+        if (!authorization.SkipPrefix("Bearer ") || StripString(authorization).empty()
+            || HttpEvent->Get()->UserToken.empty() || !Viewer->CheckViewerAllowedSIDs(GetRequest())) {
+            return ReplyAccessError("403", "Forbidden");
+        }
+        const auto subjectToken = StripString(headers.Get("X-YaCloud-SubjectToken"));
+        if (subjectToken.empty() || subjectToken.find_first_of(" \t") != TStringBuf::npos) {
+            return ReplyAndPassAway(GetHTTPBADREQUEST("text/plain", "Expected X-YaCloud-SubjectToken without Bearer"));
+        }
+
+        auto request = MakeAccessRequest(subjectToken);
+        if (!request) {
+            return ReplyAndPassAway(GetHTTPBADREQUEST("text/plain", "Expected 1 to 1000 databases with database_id and folder_id"));
+        }
+        request->RequestId = headers.Get("X-Request-Id");
+        if (request->RequestId.empty()) {
+            request->RequestId = CreateGuidAsString();
+        }
+        request->PeerName = NMonitoring::NAudit::ExtractRemoteAddress(&http);
+        Send(HttpEvent->Sender, new NHttp::TEvHttpProxy::TEvSubscribeForCancel(), IEventHandle::FlagTrackDelivery);
+        Send(MakeTicketParserID(), request.Release(), IEventHandle::FlagTrackDelivery);
+        Become(&TThis::StateCheckingAccess, TDuration::Seconds(10), new TEvents::TEvWakeup());
+    }
+
+    STATEFN(StateCheckingAccess) {
+        switch (ev->GetTypeRewrite()) {
+            hFunc(TEvAccessService::TEvBulkAuthorizeResponse, Handle);
+            hFunc(TEvents::TEvUndelivered, HandleAccessUndelivered);
+            cFunc(TEvents::TSystem::Wakeup, HandleAccessTimeout);
+            default:
+                return TBase::StateWork(ev);
+        }
+    }
+
+    void Handle(TEvAccessService::TEvBulkAuthorizeResponse::TPtr& ev) {
+        if (ev->Get()->Status.GRpcStatusCode == grpc::StatusCode::DEADLINE_EXCEEDED) {
+            return HandleAccessTimeout();
+        }
+        auto response = MakeAccessResponse(*ev->Get());
+        if (!response) {
+            return ReplyAccessError("502", "Bad Gateway", "IAM authorization failed");
+        }
+        ReplyAndPassAway(GetHTTPOKJSON(*response));
+    }
+
+    void HandleAccessUndelivered(TEvents::TEvUndelivered::TPtr& ev) {
+        if (ev->Get()->SourceType == TEvAccessService::EvBulkAuthorizeRequest) {
+            return ReplyAccessError("502", "Bad Gateway", "IAM authorization failed");
+        }
+        TBase::Undelivered(ev);
+    }
+
+    void HandleAccessTimeout() {
+        ReplyAndPassAway(GetHTTPGATEWAYTIMEOUT("text/plain", "IAM authorization timed out"));
+    }
+
+public:
     void Bootstrap() override {
         const auto& http = *HttpEvent->Get()->Request;
         if (http.Method == "POST") {
-            const NHttp::THeaders headers(http.Headers);
-            auto authorization = headers.Get("Authorization");
-            if (authorization.empty()) {
-                return ReplyAccessDenied("401", "Unauthorized");
-            }
-            if (!authorization.SkipPrefix("Bearer ") || StripString(authorization).empty()
-                || HttpEvent->Get()->UserToken.empty() || !Viewer->CheckViewerAllowedSIDs(GetRequest())) {
-                return ReplyAccessDenied("403", "Forbidden");
-            }
             // A batch can span several databases. Never redirect it to a single database.
-            Register(CreateTenantInfoAccessActor(HttpEvent, std::move(PostData), std::move(Span)));
-            return PassAway();
+            return CheckDatabaseAccess();
         }
         // Database also accepts tenant and path, but database-only callers must specify database explicitly.
         if (AppData()->FeatureFlags.GetEnableExtraSidsControlForHttpViewer() && IsStrictDatabaseOnlyRequest()
@@ -1515,6 +1659,55 @@ public:
             .Type = "integer",
         });
         yaml.SetResponseSchema(TProtoToYaml::ProtoToYamlSchema<NKikimrViewer::TTenantInfo>());
+        yaml.Root["post"] = YAML::Load(R"(
+            tags: [viewer]
+            summary: Check access to database metadata
+            description: Requires a bearer token with viewer access or higher. Checks ydb.schemas.getMetadata for the subject.
+            security:
+              - bearerAuth: []
+            parameters:
+              - name: X-YaCloud-SubjectToken
+                in: header
+                required: true
+                description: User IAM token without the Bearer prefix
+                schema: {type: string}
+            requestBody:
+                required: true
+                content:
+                    application/json:
+                        schema:
+                            type: object
+                            required: [databases]
+                            properties:
+                                databases:
+                                    type: array
+                                    minItems: 1
+                                    maxItems: 1000
+                                    items:
+                                        type: object
+                                        required: [database_id, folder_id]
+                                        properties:
+                                            database_id: {type: string, minLength: 1}
+                                            folder_id: {type: string, minLength: 1}
+            responses:
+                200:
+                    description: Databases accessible to the subject
+                    content:
+                        application/json:
+                            schema:
+                                type: object
+                                required: [allowed_database_ids]
+                                properties:
+                                    allowed_database_ids:
+                                        type: array
+                                        uniqueItems: true
+                                        items: {type: string}
+                400: {description: Invalid batch or subject token header}
+                401: {description: Missing Authorization header}
+                403: {description: Caller lacks viewer access or supplied invalid credentials}
+                502: {description: IAM authorization failed}
+                504: {description: IAM authorization timed out}
+        )");
         return yaml;
     }
 };

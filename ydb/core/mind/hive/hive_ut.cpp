@@ -19875,7 +19875,8 @@ Y_UNIT_TEST_SUITE(THiveTest) {
                 ev->Record.SetGroupID(group);
                 runtime.SendToPipe(hiveTablet, senderA, ev.release(), 0, GetPipeConfigWithRetries());
             }
-            runtime.DispatchEvents({}, TDuration::MilliSeconds(100));
+            // The earlier cuts disappear when Hive's log flush is acknowledged.
+            runtime.SimulateSleep(TDuration::MilliSeconds(100));
         };
         auto channelsReferencingGroup = [&] {
             for (int attempt = 0;; ++attempt) {
@@ -19929,11 +19930,14 @@ Y_UNIT_TEST_SUITE(THiveTest) {
             });
             allowLastCut = true;
             runtime.SendToPipe(hiveTablet, senderA, new TEvTablet::TEvCutTabletHistory(cut), 0, GetPipeConfigWithRetries());
-            runtime.WaitFor("final history entry cut with Hive commit acknowledgements blocked", [&] {
-                return !hasHeldEntry() && !commitResults.empty();
+            const NHive::TStoragePoolInfo::THistoryEntry key{cut.GetTabletID(), cut.GetChannel(), cut.GetFromGeneration()};
+            runtime.WaitFor("final history cut in flight with Hive commit acknowledgements blocked", [&] {
+                return hive->IsHistoryCutInFlight(key) && !commitResults.empty();
             }, TDuration::Seconds(30));
+            UNIT_ASSERT_C(hasHeldEntry(), "Hive removed history before committing " << cut.ShortDebugString());
             UNIT_ASSERT_C(sentDoneGroups.empty(), "Hive sent ShrinkStoragePoolDone before committing " << cut.ShortDebugString());
             commitResults.Stop().Unblock();
+            runtime.WaitFor("committed final history cut", [&] { return !hasHeldEntry(); }, TDuration::Seconds(30));
         }
         runtime.WaitFor("ShrinkStoragePoolDone after all history cuts", [&] { return done; }, TDuration::Minutes(2));
         UNIT_ASSERT_VALUES_EQUAL(receivedMoves, expectedMoves);

@@ -430,6 +430,7 @@ protected:
     TNamedResourceRegistry NamedResourceRegistry; // configured from CurrentConfig
     size_t NextNamedResourceToCheck = 0; // round robin over named resources in balancer triggers
     std::unordered_map<TString, TStoragePoolInfo> StoragePools;
+    THashSet<TStoragePoolInfo::THistoryEntry, TStoragePoolInfo::THistoryHash> HistoryCutsInFlight;
     struct TStoragePoolRequest {
         TVector<TString> Pools;
         ui64 BackupPileRevision = 0;
@@ -853,6 +854,9 @@ public:
     TTabletInfo* FindTabletEvenInDeleting(TTabletId tabletId, TFollowerId followerId);
     TStoragePoolInfo& GetStoragePool(const TString& name);
     TStoragePoolInfo* FindStoragePool(const TString& name);
+    bool IsHistoryCutInFlight(const TStoragePoolInfo::THistoryEntry& cut) const {
+        return HistoryCutsInFlight.contains(cut);
+    }
     TDomainInfo* FindDomain(TSubDomainKey key);
     const TDomainInfo* FindDomain(TSubDomainKey key) const;
     const TNodeLocation& GetNodeLocation(TNodeId nodeId) const;

@@ -1,8 +1,6 @@
 #pragma once
 
-#include "yt_codec_io.h"
-
-#include <yt/cpp/mapreduce/io/stream_table_reader.h>
+#include <yt/yql/providers/yt/codec/yt_codec_io.h>
 
 #include <util/system/file.h>
 #include <util/stream/file.h>
@@ -14,13 +12,9 @@ namespace NPrivate {
     class TInStreamHolder {
     public:
         TInStreamHolder(const TFile& inHandle);
-        NYT::TRawTableReader& GetYtStream() {
-            return Proxy;
-        }
 
     protected:
-        TUnbufferedFileInput Input;
-        NYT::NDetail::TInputStreamProxy Proxy;
+        TMkqlInput Input;
     };
 
     class TOutStreamsHolder {

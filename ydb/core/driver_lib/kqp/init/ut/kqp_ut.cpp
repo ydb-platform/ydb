@@ -117,7 +117,7 @@ namespace NKikimr {
                     }
                     UNIT_ASSERT(fixture.AppData.WorkloadManagerGateway);
                     initializers.InitializeServices(&fixture.ActorSetup, &fixture.AppData);
-                    UNIT_ASSERT_VALUES_EQUAL(fixture.ActorSetup.LocalServices.size(), enableWorkloadManager ? 5 : 3);
+                    UNIT_ASSERT_VALUES_EQUAL(fixture.ActorSetup.LocalServices.size(), enableWorkloadManager ? 6 : 3);
                     fixture.CheckService(NKqp::MakeKqpProxyID(TFixture::NodeId));
                 }
             }

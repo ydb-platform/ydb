@@ -329,6 +329,12 @@ public:
                     }
                     if (opt && opt->GetHasArg() == NLastGetopt::NO_ARGUMENT) {
                         optionArgument = false;
+                    } else if (opt && opt->GetHasArg() == NLastGetopt::REQUIRED_ARGUMENT) {
+                        // A separate required value is never an option, even in "--priority -10".
+                        if (optionArgument && (*pos == '-' || pos[1] == '\0')) {
+                            ++i;
+                        }
+                        optionArgument = false;
                     }
                 } else {
                     if (optionArgument) {

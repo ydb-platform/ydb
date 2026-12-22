@@ -65,6 +65,22 @@ TResult Check(NThreading::TFuture<TResult> future) {
     return result;
 }
 
+TString RequireUserSid(const TDriver& driver, const TClientCommand::TConfig& config, TDuration timeout, bool forList) {
+    NDiscovery::TDiscoveryClient discovery(driver);
+    auto result = discovery.WhoAmI(NDiscovery::TWhoAmISettings().ClientTimeout(timeout)).ExtractValueSync();
+    if (result.GetStatus() == EStatus::BAD_REQUEST && config.Database.empty()) {
+        // Unlike Maintenance, WhoAmI may require a database on this cluster.
+        Cerr << "If WhoAmI requires a database, specify -d <root-domain>"
+             << (forList ? " or use 'maintenance list --user SID' to skip WhoAmI." : ".") << Endl;
+    }
+    NStatusHelpers::ThrowOnErrorOrPrintIssues(result);
+    if (result.GetUserName().empty()) {
+        throw yexception() << "Could not determine the current user SID. "
+                           << (forList ? "Specify --user SID." : "Authenticate before changing tablet placement.");
+    }
+    return TString(result.GetUserName());
+}
+
 TString ShellQuoteCommandArgument(TStringBuf argument) {
     constexpr TStringBuf safe = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._/:";
     if (!argument.empty() && argument.find_first_not_of(safe) == TStringBuf::npos) {
@@ -169,7 +185,10 @@ TStringBuf ActionName(EActionType type) {
 }
 
 TString DeadlineUtc(const TActionState& state) {
-    return state.Deadline ? state.Deadline->FormatGmTime("%Y-%m-%d %H:%M:%S") : "-";
+    if (!state.Deadline || *state.Deadline == TInstant::Max()) {
+        return "-";
+    }
+    return state.Deadline->FormatGmTime("%Y-%m-%d %H:%M:%S");
 }
 
 void PrintDetails(const TGroups& groups) {
@@ -542,12 +561,8 @@ public:
         const auto timeout = RequestTimeout();
         auto driver = CreateDriver(config);
         if (User.empty()) {
-            NDiscovery::TDiscoveryClient discovery(driver);
-            User = Check(discovery.WhoAmI(NDiscovery::TWhoAmISettings().ClientTimeout(timeout))).GetUserName();
-            if (User.empty()) {
-                // An empty filter would return tasks belonging to all users.
-                throw yexception() << "Could not determine the current user SID. Specify --user SID.";
-            }
+            // An empty filter would return tasks belonging to all users.
+            User = RequireUserSid(driver, config, timeout, /* forList */ true);
         }
         TMaintenanceClient client(driver);
         const auto tasks = Check(client.ListMaintenanceTasks(
@@ -819,7 +834,8 @@ class TNodeActionCommand : public TMaintenanceCommand {
 public:
     explicit TNodeActionCommand(bool drain)
         : TMaintenanceCommand(drain ? "drain" : "cordon",
-            drain ? "Move tablets off a node and prevent new tablet placement" : "Prevent new tablet placement on a node")
+            drain ? "Move tablets off a node. Tablet placement may resume after the node restarts."
+                  : "Prevent new tablet placement on a node")
         , Drain(drain)
     {}
 
@@ -857,11 +873,16 @@ public:
         auto driver = CreateDriver(config);
         TMaintenanceClient client(driver);
         const ui32 nodeId = Host ? ResolveHost(client, timeout) : NodeId;
+        // Older servers can change tablet placement before rejecting a task with an empty user SID.
+        RequireUserSid(driver, config, timeout, /* forList */ false);
         const TAction action{Drain ? EActionType::Drain : EActionType::Cordon, nodeId};
         auto result = CreateTask(client, {}, {{action}}, timeout, config);
         const TString actualTaskId(result.GetTaskUid());
         Cout << actualTaskId << Endl;
         const auto& states = result.GetActionGroupStates();
+        if (Drain) {
+            Cerr << "Tablet placement may resume when node " << nodeId << " restarts." << Endl;
+        }
         if (states.size() == 1 && states.front().size() == 1 && states.front().front().Status == EActionStatus::PERFORMED) {
             Cerr << "To allow tablet placement on node " << nodeId << " again, run: ";
         } else {

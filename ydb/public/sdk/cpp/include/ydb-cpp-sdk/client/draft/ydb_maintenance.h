@@ -26,7 +26,7 @@ struct TCompleteActionSettings : public TOperationRequestSettings<TCompleteActio
 struct TDropMaintenanceTaskSettings : public TOperationRequestSettings<TDropMaintenanceTaskSettings> {};
 
 struct TListMaintenanceTasksSettings : public TOperationRequestSettings<TListMaintenanceTasksSettings> {
-    // Filter by the task creator's SID. Omit to list all tasks.
+    // Filter by the task creator's non-empty SID. Omit to list all tasks.
     FLUENT_SETTING_OPTIONAL(std::string, User);
 };
 
@@ -79,7 +79,8 @@ struct TMaintenanceTaskOptions {
     // Check permissions without taking locks. Only supported for lock actions.
     bool DryRun = false;
     int32_t Priority = 0;
-    // Limit simultaneously granted independent actions. Zero means no limit.
+    // Limit simultaneously granted independent locks. Zero means no limit.
+    // A nonzero limit is not supported for drain or cordon actions.
     uint32_t MaxInflightActions = 0;
 };
 
@@ -117,11 +118,12 @@ enum class EActionType {
 struct TAction {
     EActionType Type = EActionType::Unknown;
     TActionScope Scope;
-    TDuration Duration = TDuration::Zero(); // Lock only.
+    TDuration Duration = TDuration::Zero(); // Must be positive for a lock. Ignored for drain and cordon.
 };
 
-// The service grants all actions within a group together. Use a single group
-// for an atomic grant, or one group per action for independent grants.
+// Group locks for an atomic grant, or use one group per lock for independent grants.
+// Drain and cordon may reach Hive before permission checks and are not atomic
+// with the other actions in a group.
 using TActionGroup = std::vector<TAction>;
 
 struct TActionUid {
@@ -280,6 +282,8 @@ public:
 
     // Read the current state without attempting to grant pending actions.
     // For drains, PERFORMED means Hive finished the drain attempt, not that the node is empty.
+    // If tablet placement was enabled before the drain, it may resume on node restart
+    // even while the task still reports PERFORMED.
     TAsyncMaintenanceTaskResult GetMaintenanceTask(const std::string& taskUid,
         const TGetMaintenanceTaskSettings& settings = {});
 

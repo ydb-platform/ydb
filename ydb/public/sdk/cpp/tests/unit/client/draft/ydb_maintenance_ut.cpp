@@ -8,6 +8,8 @@
 
 #include <util/string/cast.h>
 
+#include <atomic>
+
 using namespace NYdb;
 using namespace NYdb::NMaintenance;
 
@@ -53,11 +55,12 @@ public:
     grpc::Status ListMaintenanceTasks(grpc::ServerContext*, const NProto::ListMaintenanceTasksRequest* request,
         NProto::ListMaintenanceTasksResponse* response) override
     {
+        ++ListCalls;
         NProto::ListMaintenanceTasksResult result;
-        if (!request->has_user() || request->user() == "ops") {
+        if (request->user().empty() || request->user() == "ops") {
             result.add_tasks_uids("task-1");
         }
-        if (!request->has_user()) {
+        if (request->user().empty()) {
             result.add_tasks_uids("task-2");
         }
         return Reply(response, result);
@@ -172,6 +175,7 @@ public:
         return grpc::Status::OK;
     }
 
+    std::atomic<int> ListCalls = 0;
     NThreading::TPromise<NProto::CreateMaintenanceTaskRequest> CreateRequest =
         NThreading::NewPromise<NProto::CreateMaintenanceTaskRequest>();
 };
@@ -226,8 +230,10 @@ Y_UNIT_TEST_SUITE(MaintenanceClient) {
         UNIT_ASSERT_VALUES_EQUAL(ops.GetTaskUids().size(), 1);
         UNIT_ASSERT_VALUES_EQUAL(ops.GetTaskUids().at(0), "task-1");
         const auto empty = f.Client.ListMaintenanceTasks(TListMaintenanceTasksSettings().User("")).GetValueSync();
-        UNIT_ASSERT(empty.IsSuccess());
+        UNIT_ASSERT(empty.GetStatus() == EStatus::BAD_REQUEST);
+        UNIT_ASSERT_STRING_CONTAINS(empty.GetIssues().ToString(), "User SID");
         UNIT_ASSERT(empty.GetTaskUids().empty());
+        UNIT_ASSERT_VALUES_EQUAL(f.Service.ListCalls.load(), 2);
     }
 
     Y_UNIT_TEST(CreateSerializesOptionsGroupsAndLockScopes) {
@@ -296,13 +302,38 @@ Y_UNIT_TEST_SUITE(MaintenanceClient) {
         }
     }
 
+    Y_UNIT_TEST(MaxInflightActionsRejectsHiveActionsBeforeSendingAnyRequest) {
+        TFixture f;
+        TMaintenanceTaskOptions options;
+        options.TaskUid = "limited";
+        options.MaxInflightActions = 1;
+        for (auto action : {EActionType::Drain, EActionType::Cordon}) {
+            const auto result = f.Client.CreateMaintenanceTask(options, {
+                {{EActionType::Lock, 17u, TDuration::Minutes(5)}}, {{action, 42u}}}).GetValueSync();
+            UNIT_ASSERT(result.GetStatus() == EStatus::BAD_REQUEST);
+            UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "MaxInflightActions");
+            UNIT_ASSERT(!f.Service.CreateRequest.HasValue());
+        }
+    }
+
+    Y_UNIT_TEST(RejectsLockWithoutDurationBeforeSendingAnyRequest) {
+        TFixture f;
+        TMaintenanceTaskOptions options;
+        options.TaskUid = "zero-duration";
+        const auto result = f.Client.CreateMaintenanceTask(options, {{{EActionType::Lock, 42u}}}).GetValueSync();
+        UNIT_ASSERT(result.GetStatus() == EStatus::BAD_REQUEST);
+        UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "duration");
+        UNIT_ASSERT(!f.Service.CreateRequest.HasValue());
+    }
+
     Y_UNIT_TEST(ActionKindsAndUnsetFields) {
         TFixture f;
         TMaintenanceTaskOptions options;
         options.TaskUid = "node-actions";
         // Exercise the wire mapping independently of server-side restrictions on action combinations.
         const auto result = f.Client.CreateMaintenanceTask(options, {
-            {{EActionType::Drain, 42u}}, {{EActionType::Cordon, 17u}}, {{EActionType::Lock, {}}}, {TAction{}}}).GetValueSync();
+            {{EActionType::Drain, 42u}}, {{EActionType::Cordon, 17u}},
+            {{EActionType::Lock, {}, TDuration::Minutes(5)}}, {TAction{}}}).GetValueSync();
         UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
         const auto& groups = result.GetActionGroupStates();
         UNIT_ASSERT(groups.at(0).at(0).Action.Type == EActionType::Drain);

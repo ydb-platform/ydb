@@ -180,6 +180,11 @@ TMaintenanceTaskResult TaskUpdateFromProto(TStatus&& status, const NProto::Maint
     return TaskFromProto(std::move(status), result, result.task_uid(), retryAfter, std::nullopt);
 }
 
+TAsyncMaintenanceTaskResult InvalidTask(const char* message) {
+    TPlainStatus error(EStatus::BAD_REQUEST, message);
+    return NThreading::MakeFuture(TaskUpdateFromProto(TStatus(std::move(error)), {}));
+}
+
 TMaintenanceTaskResult TaskDetailsFromProto(TStatus&& status, const NProto::GetMaintenanceTaskResult& result) {
     std::optional<TMaintenanceTaskInfo> options;
     if (result.has_task_options()) {
@@ -253,6 +258,11 @@ TAsyncListClusterNodesResult TMaintenanceClient::ListClusterNodes(const TListClu
 TAsyncListMaintenanceTasksResult TMaintenanceClient::ListMaintenanceTasks(const TListMaintenanceTasksSettings& settings) {
     auto request = MakeOperationRequest<NProto::ListMaintenanceTasksRequest>(settings);
     if (settings.User_) {
+        // CMS treats an empty SID as no filter.
+        if (settings.User_->empty()) {
+            TPlainStatus error(EStatus::BAD_REQUEST, "User SID must not be empty");
+            return NThreading::MakeFuture(TaskListFromProto(TStatus(std::move(error)), {}));
+        }
         request.set_user(*settings.User_);
     }
     return Impl_->Run<NProto::ListMaintenanceTasksResponse>(std::move(request),
@@ -273,10 +283,18 @@ TAsyncMaintenanceTaskResult TMaintenanceClient::CreateMaintenanceTask(const TMai
     for (const auto& group : groups) {
         auto* target = request.add_action_groups();
         for (const auto& action : group) {
-            // The service sends drain and cordon to Hive before CMS checks dry_run.
-            if (options.DryRun && action.Type != EActionType::Lock) {
-                TPlainStatus error(EStatus::BAD_REQUEST, "DryRun is only supported for lock actions");
-                return NThreading::MakeFuture(TaskUpdateFromProto(TStatus(std::move(error)), {}));
+            if (action.Type == EActionType::Lock) {
+                if (action.Duration == TDuration::Zero()) {
+                    return InvalidTask("Lock duration must be positive");
+                }
+            } else {
+                // Drain and cordon reach Hive before CMS checks dry_run and max_inflight_actions.
+                if (options.DryRun) {
+                    return InvalidTask("DryRun is only supported for lock actions");
+                }
+                if (options.MaxInflightActions != 0) {
+                    return InvalidTask("MaxInflightActions is only supported for lock actions");
+                }
             }
             ActionToProto(action, *target->add_actions());
         }

@@ -36,11 +36,19 @@ class TDiscoveryService : public Ydb::Discovery::V1::DiscoveryService::Service {
 public:
     std::atomic<int> Calls = 0;
     TString User = "me@builtin";
+    bool RequireDatabase = false;
 
     grpc::Status WhoAmI(grpc::ServerContext*, const Ydb::Discovery::WhoAmIRequest*,
         Ydb::Discovery::WhoAmIResponse* response) override
     {
         ++Calls;
+        if (RequireDatabase) {
+            auto* operation = response->mutable_operation();
+            operation->set_ready(true);
+            operation->set_status(Ydb::StatusIds::BAD_REQUEST);
+            operation->add_issues()->set_message("Requests without specified database are not allowed");
+            return grpc::Status::OK;
+        }
         Ydb::Discovery::WhoAmIResult result;
         result.set_user(User);
         return Reply(response, result);
@@ -225,8 +233,14 @@ private:
                     state->set_details("Too many unavailable nodes");
                 } else {
                     state->set_status(ActionState::ACTION_STATUS_PERFORMED);
-                    state->mutable_deadline()->set_seconds(4102444800LL);
-                    state->mutable_deadline()->set_nanos(123000000);
+                    if (action.has_lock_action()) {
+                        state->mutable_deadline()->set_seconds(4102444800LL);
+                        state->mutable_deadline()->set_nanos(123000000);
+                    } else {
+                        // -1 microsecond maps to TInstant::Max(), the no-deadline sentinel.
+                        state->mutable_deadline()->set_seconds(-1);
+                        state->mutable_deadline()->set_nanos(999999000);
+                    }
                     auto* uid = state->mutable_action_uid();
                     uid->set_task_uid(result.task_uid());
                     uid->set_group_id(TStringBuilder() << "group-" << groupIdx);
@@ -397,6 +411,20 @@ Y_UNIT_TEST_SUITE(MaintenanceCli) {
         UNIT_ASSERT(server.Service.Dropped);
     }
 
+    Y_UNIT_TEST(NodeActionsHaveNoDeadlineAndOnlyDrainMentionsRestart) {
+        TMockServer server;
+        server.Start();
+        for (const auto* action : {"drain", "cordon"}) {
+            const auto result = RunAndCapture({"node", action, "42"}, server.Port);
+            const TString id(server.Service.CreatedTask().task_options().task_uid());
+            UNIT_ASSERT_STRING_CONTAINS(result.Hints, "maintenance drop " + id);
+            UNIT_ASSERT_VALUES_EQUAL(result.Hints.Contains("may resume when node 42 restarts"), TStringBuf(action) == "drain");
+            const auto output = CommandOutput({"maintenance", "get", id}, server.Port);
+            UNIT_ASSERT_STRING_CONTAINS(output, "PERFORMED");
+            UNIT_ASSERT_STRING_CONTAINS(output, " - ");
+        }
+    }
+
     Y_UNIT_TEST(RefreshChecksDrainProgressWithGet) {
         TMockServer server;
         server.Service.InProgress = true;
@@ -540,6 +568,17 @@ Y_UNIT_TEST_SUITE(MaintenanceCli) {
             UNIT_ASSERT_VALUES_EQUAL(options.priority(), priority);
             UNIT_ASSERT_VALUES_EQUAL(options.description(), reason);
         }
+    }
+
+    Y_UNIT_TEST(NegativePriorityBeforeSingleNodeId) {
+        TMockServer server;
+        server.Start();
+        UNIT_ASSERT_VALUES_EQUAL(RunCommand(
+            {"maintenance", "lock", "node", "--duration", "1h", "--priority", "-10", "42"}, server.Port), EXIT_SUCCESS);
+        const auto request = server.Service.CreatedTask();
+        UNIT_ASSERT_VALUES_EQUAL(request.task_options().priority(), -10);
+        UNIT_ASSERT_VALUES_EQUAL(request.action_groups_size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(request.action_groups(0).actions(0).lock_action().scope().node_id(), 42);
     }
 
     Y_UNIT_TEST(DryRunDoesNotAdvertiseARealPermission) {
@@ -769,6 +808,41 @@ Y_UNIT_TEST_SUITE(MaintenanceCli) {
         server.Start();
         UNIT_ASSERT_EXCEPTION_CONTAINS(RunCommand({"maintenance", "list"}, server.Port), yexception, "--user SID");
         UNIT_ASSERT_VALUES_EQUAL(server.Service.ListCalls.load(), 0);
+    }
+
+    Y_UNIT_TEST(EmptyCurrentUserMustNotChangeTabletPlacement) {
+        TMockServer server;
+        server.Discovery.User.clear();
+        server.Start();
+        for (const auto* action : {"drain", "cordon"}) {
+            UNIT_ASSERT_EXCEPTION_CONTAINS(RunCommand({"node", action, "42"}, server.Port), yexception, "current user SID");
+        }
+        UNIT_ASSERT_VALUES_EQUAL(server.Discovery.Calls.load(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(server.Service.CreateCalls.load(), 0);
+    }
+
+    Y_UNIT_TEST(WhoAmIErrorKeepsServerMessageAndSuggestsRootDomain) {
+        TMockServer server;
+        server.Discovery.RequireDatabase = true;
+        server.Start();
+        const auto hints = [&](TVector<TString> args) {
+            return CaptureCommand([&] {
+                UNIT_ASSERT_EXCEPTION_CONTAINS(RunCommand(std::move(args), server.Port), yexception,
+                    "Requests without specified database are not allowed");
+                return EXIT_SUCCESS;
+            }).Hints;
+        };
+        const auto list = hints({"maintenance", "list"});
+        UNIT_ASSERT_STRING_CONTAINS(list, "-d <root-domain>");
+        UNIT_ASSERT_STRING_CONTAINS(list, "list --user SID");
+        const auto drain = hints({"node", "drain", "42"});
+        UNIT_ASSERT_STRING_CONTAINS(drain, "-d <root-domain>");
+        UNIT_ASSERT(!drain.Contains("--user"));
+        UNIT_ASSERT_VALUES_EQUAL(server.Service.ListCalls.load(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(server.Service.CreateCalls.load(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(RunCommand({"maintenance", "list", "--user", "ops"}, server.Port), EXIT_SUCCESS);
+        UNIT_ASSERT_VALUES_EQUAL(server.Discovery.Calls.load(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(server.Service.ListedUser(), "ops");
     }
 
     Y_UNIT_TEST(GetOnlyReadsAndRefreshRetriesPendingActions) {

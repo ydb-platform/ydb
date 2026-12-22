@@ -63,7 +63,7 @@ inputs:
   ignore_test_result:
     type: boolean
     default: false
-    description: "If true, failed tests do not fail the job. PR-check uses this for non-blocking release-asan."
+    description: "If true, failed tests do not fail the job."
 defaults:
   run:
     shell: bash

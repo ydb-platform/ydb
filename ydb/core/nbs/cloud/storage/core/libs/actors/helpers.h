@@ -89,16 +89,14 @@ inline void SendWithUndeliveryTracking(
     if (subscribeOnSession == ESubscribeOnSession::Yes) {
         flags |= NActors::IEventHandle::FlagSubscribeOnSession;
     }
-    auto ev = std::make_unique<NActors::IEventHandle>(
+    ctx.Send(NActors::IEventHandle::Create(
         recipient,
         ctx.SelfID,
         event.release(),
         flags,
         cookie,        // cookie
         &ctx.SelfID,   // forwardOnNondelivery
-        std::move(traceId));
-
-    ctx.Send(ev.release());
+        std::move(traceId)));
 }
 
 template <typename T>

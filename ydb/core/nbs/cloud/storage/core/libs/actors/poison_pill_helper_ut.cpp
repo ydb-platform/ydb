@@ -40,7 +40,7 @@ public:
     void Send(const TActorId& recipient, IEventBasePtr event, ui64 cookie)
     {
         Runtime.Send(
-            new IEventHandle(recipient, Sender, event.release(), 0, cookie));
+            IEventHandle::Create(recipient, Sender, event.release(), 0, cookie));
     }
 
     void DispatchEvents(TDuration timeout)
@@ -79,7 +79,7 @@ private:
     {
         ctx.Send(
             ev->Sender,
-            std::make_unique<TEvents::TEvPoisonTaken>(),
+            NActors::NewEvent<TEvents::TEvPoisonTaken>(),
             0,
             ev->Cookie);
     }
@@ -153,7 +153,7 @@ Y_UNIT_TEST_SUITE(TPoisonPillHelperTest)
 
         auto actorId = testEnv.Register(std::make_unique<TParentActor>(10));
 
-        testEnv.Send(actorId, std::make_unique<TEvents::TEvBootstrap>(), 0);
+        testEnv.Send(actorId, NActors::MakeEventUnique<TEvents::TEvBootstrap>(), 0);
 
         testEnv.Send(actorId, std::make_unique<TEvents::TEvPoisonPill>(), 1000);
 
@@ -169,7 +169,7 @@ Y_UNIT_TEST_SUITE(TPoisonPillHelperTest)
 
         auto actorId = testEnv.Register(std::make_unique<TParentActor>(0));
 
-        testEnv.Send(actorId, std::make_unique<TEvents::TEvBootstrap>(), 0);
+        testEnv.Send(actorId, NActors::MakeEventUnique<TEvents::TEvBootstrap>(), 0);
 
         testEnv.Send(actorId, std::make_unique<TEvents::TEvPoisonPill>(), 1000);
 

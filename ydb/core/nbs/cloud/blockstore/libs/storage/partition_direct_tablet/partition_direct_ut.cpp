@@ -251,7 +251,7 @@ TPersistResultFuture SendVChunkConfigUpdate(
     TDirtyMapStateProto dirtyMapState = {})
 {
     auto request =
-        std::make_unique<TEvPartitionDirectPrivate::TEvUpdateVChunkConfig>(
+        NActors::MakeEventUnique<TEvPartitionDirectPrivate::TEvUpdateVChunkConfig>(
             std::move(config),
             std::move(dirtyMapState));
     auto future = request->UpdateCompleted.GetFuture();
@@ -294,7 +294,7 @@ TPersistResultFuture SendDirtyMapStateUpdate(
     TDirtyMapStateProto state;
 
     auto request =
-        std::make_unique<TEvPartitionDirectPrivate::TEvUpdateDirtyMapState>(
+        NActors::MakeEventUnique<TEvPartitionDirectPrivate::TEvUpdateDirtyMapState>(
             vChunkIndex,
             std::move(state));
     auto future = request->UpdateCompleted.GetFuture();
@@ -320,7 +320,7 @@ void PersistDDiskTouch(
     ui32 vChunkIndex)
 {
     auto request =
-        std::make_unique<TEvPartitionDirectPrivate::TEvSetVChunkTouched>(
+        NActors::MakeEventUnique<TEvPartitionDirectPrivate::TEvSetVChunkTouched>(
             vChunkIndex);
     auto future = request->UpdateCompleted.GetFuture();
 
@@ -446,12 +446,10 @@ void StopFastPathService(
     ui64 partitionTabletId,
     const TActorId& edge)
 {
-    auto request = std::make_unique<
-        TEvPartitionDirectPrivate::TEvFastPathServiceShutdown>();
     env.Runtime->SendToPipe(
         partitionTabletId,
         edge,
-        request.release(),
+        NActors::NewEvent<TEvPartitionDirectPrivate::TEvFastPathServiceShutdown>(),
         0,
         TTestActorSystem::GetPipeConfigWithRetries());
 
@@ -506,7 +504,7 @@ void WriteBlock(
     request->Record.MutableBlocks()->AddBuffers(data);
 
     env.Runtime->Send(
-        new IEventHandle(loadActorAdapter, edge, request.release()),
+        IEventHandle::Create(loadActorAdapter, edge, request.release()),
         edge.NodeId());
 
     auto res = env.WaitForEdgeActorEvent<TEvService::TEvWriteBlocksResponse>(
@@ -530,7 +528,7 @@ void WriteBlockExpectFailure(
     request->Record.MutableBlocks()->AddBuffers(data);
 
     env.Runtime->Send(
-        new IEventHandle(
+        IEventHandle::Create(
             loadActorAdapter,
             edge,
             request.release(),
@@ -576,7 +574,7 @@ TString ReadBlock(
     request->Record.SetBlocksCount(1);
 
     env.Runtime->Send(
-        new IEventHandle(loadActorAdapter, edge, request.release()),
+        IEventHandle::Create(loadActorAdapter, edge, request.release()),
         edge.NodeId());
 
     auto res = env.WaitForEdgeActorEvent<TEvService::TEvReadBlocksResponse>(
@@ -618,7 +616,7 @@ void SendAddHostToDBG(
     env.Runtime->SendToPipe(
         partition,
         sender,
-        new TEvPartitionDirectPrivate::TEvAddHostToDBG(
+        NActors::NewEvent<TEvPartitionDirectPrivate::TEvAddHostToDBG>(
             dbgId,
             dbgConnectionsConfigGeneration),
         0,
@@ -640,7 +638,7 @@ void SendRemoveHostFromDBG(
     env.Runtime->SendToPipe(
         partition,
         sender,
-        new TEvPartitionDirectPrivate::TEvRemoveHostFromDBG(
+        NActors::NewEvent<TEvPartitionDirectPrivate::TEvRemoveHostFromDBG>(
             dbgId,
             hostIndex,
             dbgConnectionsConfigGeneration),
@@ -684,7 +682,7 @@ void BasicWriteRead(EWriteMode writeMode)
         request->Record.SetBlocksCount(1);
 
         runtime->Send(
-            new IEventHandle(loadActorAdapter, edge, request.release()),
+            IEventHandle::Create(loadActorAdapter, edge, request.release()),
             edge.NodeId());
 
         auto res = env.WaitForEdgeActorEvent<TEvService::TEvReadBlocksResponse>(
@@ -727,7 +725,7 @@ void BasicWriteRead(EWriteMode writeMode)
         request->Record.MutableBlocks()->AddBuffers(expectedData);
 
         runtime->Send(
-            new IEventHandle(loadActorAdapter, edge, request.release()),
+            IEventHandle::Create(loadActorAdapter, edge, request.release()),
             edge.NodeId());
 
         auto res =
@@ -744,7 +742,7 @@ void BasicWriteRead(EWriteMode writeMode)
         request->Record.SetBlocksCount(1);
 
         runtime->Send(
-            new IEventHandle(loadActorAdapter, edge, request.release()),
+            IEventHandle::Create(loadActorAdapter, edge, request.release()),
             edge.NodeId());
 
         auto res = env.WaitForEdgeActorEvent<TEvService::TEvReadBlocksResponse>(
@@ -769,7 +767,7 @@ void BasicWriteRead(EWriteMode writeMode)
         request->Record.SetBlocksCount(1);
 
         runtime->Send(
-            new IEventHandle(loadActorAdapter, edge, request.release()),
+            IEventHandle::Create(loadActorAdapter, edge, request.release()),
             edge.NodeId());
 
         auto res = env.WaitForEdgeActorEvent<TEvService::TEvReadBlocksResponse>(
@@ -791,7 +789,7 @@ void BasicWriteRead(EWriteMode writeMode)
         request->Record.SetBlocksCount(1);
 
         runtime->Send(
-            new IEventHandle(loadActorAdapter, edge, request.release()),
+            IEventHandle::Create(loadActorAdapter, edge, request.release()),
             edge.NodeId());
 
         auto res = env.WaitForEdgeActorEvent<TEvService::TEvReadBlocksResponse>(
@@ -851,7 +849,7 @@ void ShouldWriteAndReadBlocksInDifferentRegions(
         request->Record.MutableBlocks()->AddBuffers(expectedData[i]);
 
         runtime->Send(
-            new IEventHandle(loadActorAdapter, edge, request.release()),
+            IEventHandle::Create(loadActorAdapter, edge, request.release()),
             edge.NodeId());
 
         auto res =
@@ -871,7 +869,7 @@ void ShouldWriteAndReadBlocksInDifferentRegions(
         request->Record.SetBlocksCount(1);
 
         runtime->Send(
-            new IEventHandle(loadActorAdapter, edge, request.release()),
+            IEventHandle::Create(loadActorAdapter, edge, request.release()),
             edge.NodeId());
 
         auto res = env.WaitForEdgeActorEvent<TEvService::TEvReadBlocksResponse>(
@@ -922,7 +920,7 @@ void RandomWrites(EWriteMode writeMode)
         request->Record.MutableBlocks()->AddBuffers(std::move(data));
 
         runtime->Send(
-            new IEventHandle(loadActorAdapter, edge, request.release()),
+            IEventHandle::Create(loadActorAdapter, edge, request.release()),
             edge.NodeId());
 
         auto res =
@@ -940,7 +938,7 @@ void RandomWrites(EWriteMode writeMode)
         request->Record.SetBlocksCount(1);
 
         runtime->Send(
-            new IEventHandle(loadActorAdapter, edge, request.release()),
+            IEventHandle::Create(loadActorAdapter, edge, request.release()),
             edge.NodeId());
 
         auto res = env.WaitForEdgeActorEvent<TEvService::TEvReadBlocksResponse>(
@@ -999,7 +997,7 @@ void ShouldWriteAndReadMultipleBlocks(
         request->Record.MutableBlocks()->AddBuffers(expectedData);
 
         runtime->Send(
-            new IEventHandle(loadActorAdapter, edge, request.release()),
+            IEventHandle::Create(loadActorAdapter, edge, request.release()),
             edge.NodeId());
 
         auto res =
@@ -1017,7 +1015,7 @@ void ShouldWriteAndReadMultipleBlocks(
         request->Record.SetBlocksCount(blocksToWrite);
 
         runtime->Send(
-            new IEventHandle(loadActorAdapter, edge, request.release()),
+            IEventHandle::Create(loadActorAdapter, edge, request.release()),
             edge.NodeId());
 
         auto res = env.WaitForEdgeActorEvent<TEvService::TEvReadBlocksResponse>(
@@ -1385,7 +1383,7 @@ Y_UNIT_TEST_SUITE(TPartitionDirectTest)
         env.Runtime->SendToPipe(
             partition,
             sender,
-            new TEvPartitionDirectPrivate::TEvAddHostToDBG(0, 0),
+            NActors::NewEvent<TEvPartitionDirectPrivate::TEvAddHostToDBG>(0, 0),
             0,
             TTestActorSystem::GetPipeConfigWithRetries());
         runtime->DestroyActor(sender);
@@ -1453,7 +1451,7 @@ Y_UNIT_TEST_SUITE(TPartitionDirectTest)
             env.Runtime->SendToPipe(
                 partition,
                 sender,
-                new TEvPartitionDirectPrivate::TEvAddHostToDBG(0, 0),
+                NActors::NewEvent<TEvPartitionDirectPrivate::TEvAddHostToDBG>(0, 0),
                 0,
                 TTestActorSystem::GetPipeConfigWithRetries());
             runtime->DestroyActor(sender);
@@ -1809,7 +1807,7 @@ Y_UNIT_TEST_SUITE(TPartitionDirectTest)
         runtime->SendToPipe(
             partition,
             sender,
-            new TEvPartitionDirectPrivate::TEvPoison("test shutdown"),
+            NActors::NewEvent<TEvPartitionDirectPrivate::TEvPoison>("test shutdown"),
             0,
             TTestActorSystem::GetPipeConfigWithRetries());
         runtime->DestroyActor(sender);
@@ -2637,7 +2635,7 @@ Y_UNIT_TEST_SUITE(TPartitionDirectTest)
             request->Record.MutableBlocks()->AddBuffers(expectedData);
 
             runtime->Send(
-                new IEventHandle(loadActorAdapter, edge, request.release()),
+                IEventHandle::Create(loadActorAdapter, edge, request.release()),
                 edge.NodeId());
 
             auto res =
@@ -2661,7 +2659,7 @@ Y_UNIT_TEST_SUITE(TPartitionDirectTest)
             request->Record.SetBlocksCount(1);
 
             runtime->Send(
-                new IEventHandle(loadActorAdapter, edge, request.release()),
+                IEventHandle::Create(loadActorAdapter, edge, request.release()),
                 edge.NodeId());
 
             auto res =
@@ -2753,7 +2751,7 @@ Y_UNIT_TEST_SUITE(TPartitionDirectTest)
             request->Record.SetStartIndex(startIndex);
             request->Record.MutableBlocks()->AddBuffers(TString(4096, fill));
             runtime->Send(
-                new IEventHandle(loadActorAdapter, edge, request.release()),
+                IEventHandle::Create(loadActorAdapter, edge, request.release()),
                 edge.NodeId());
         };
 
@@ -2789,7 +2787,7 @@ Y_UNIT_TEST_SUITE(TPartitionDirectTest)
             request->Record.SetStartIndex(startIndex);
             request->Record.SetBlocksCount(1);
             runtime->Send(
-                new IEventHandle(loadActorAdapter, edge, request.release()),
+                IEventHandle::Create(loadActorAdapter, edge, request.release()),
                 edge.NodeId());
 
             auto res =
@@ -2879,7 +2877,7 @@ Y_UNIT_TEST_SUITE(TPartitionDirectTest)
                             "Disk not found");
 
                     runtime->Send(
-                        new IEventHandle(
+                        IEventHandle::Create(
                             ev->Sender,
                             ev->Recipient,
                             response.release(),
@@ -2903,7 +2901,7 @@ Y_UNIT_TEST_SUITE(TPartitionDirectTest)
             request->Record.MutableBlocks()->AddBuffers(expectedData);
 
             runtime->Send(
-                new IEventHandle(loadActorAdapter, edge, request.release()),
+                IEventHandle::Create(loadActorAdapter, edge, request.release()),
                 edge.NodeId());
 
             auto res =
@@ -2920,7 +2918,7 @@ Y_UNIT_TEST_SUITE(TPartitionDirectTest)
             request->Record.SetBlocksCount(1);
 
             runtime->Send(
-                new IEventHandle(loadActorAdapter, edge, request.release()),
+                IEventHandle::Create(loadActorAdapter, edge, request.release()),
                 edge.NodeId());
 
             auto res =
@@ -2975,7 +2973,7 @@ Y_UNIT_TEST_SUITE(TPartitionDirectTest)
             request->Record.MutableBlocks()->AddBuffers(expectedData);
 
             runtime->Send(
-                new IEventHandle(loadActorAdapter, edge, request.release()),
+                IEventHandle::Create(loadActorAdapter, edge, request.release()),
                 edge.NodeId());
 
             auto res =
@@ -3004,7 +3002,7 @@ Y_UNIT_TEST_SUITE(TPartitionDirectTest)
             request->Record.SetBlocksCount(1);
 
             runtime->Send(
-                new IEventHandle(loadActorAdapter, edge, request.release()),
+                IEventHandle::Create(loadActorAdapter, edge, request.release()),
                 edge.NodeId());
 
             auto res =
@@ -3641,8 +3639,7 @@ Y_UNIT_TEST_SUITE(TPartitionDirectTest)
         runtime->SendToPipe(
             tabletId,
             edge,
-            std::make_unique<TEvPartitionDirectPrivate::TEvPoison>("test")
-                .release(),
+            NActors::NewEvent<TEvPartitionDirectPrivate::TEvPoison>("test"),
             0,
             TTestActorSystem::GetPipeConfigWithRetries());
 
@@ -3812,7 +3809,7 @@ Y_UNIT_TEST_SUITE(TPartitionDirectTest)
             env.Runtime->SendToPipe(
                 partition,
                 sender,
-                new TEvPartitionDirectPrivate::TEvAddHostToDBG(
+                NActors::NewEvent<TEvPartitionDirectPrivate::TEvAddHostToDBG>(
                     dbgId,
                     dbgConnectionsConfigGeneration),
                 0,
@@ -4186,10 +4183,10 @@ Y_UNIT_TEST_SUITE(TPartitionDirectTest)
                     // the cleanup actor that owns the BSC pipe.
                     runtime->Schedule(
                         TDuration::MilliSeconds(1),
-                        new IEventHandle(
+                        IEventHandle::Create(
                             lastBscPipeOwner,
                             lastBscPipeClient,
-                            new TEvTabletPipe::TEvClientDestroyed(
+                            NActors::NewEvent<TEvTabletPipe::TEvClientDestroyed>(
                                 MakeBSControllerID(),
                                 lastBscPipeClient,
                                 TActorId())),
@@ -4306,7 +4303,7 @@ Y_UNIT_TEST_SUITE(TPartitionDirectTest)
             }
             injectUndelivery = false;
             runtime->Send(
-                new IEventHandle(
+                IEventHandle::Create(
                     ev->Sender,
                     ev->GetRecipientRewrite(),
                     new NActors::TEvents::TEvUndelivered(

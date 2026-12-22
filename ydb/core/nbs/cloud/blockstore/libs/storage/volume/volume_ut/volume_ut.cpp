@@ -181,10 +181,10 @@ public:
 
                     FailNextPartitionConnect = false;
                     Runtime.Schedule(
-                        new IEventHandle(
+                        IEventHandle::Create(
                             ev->Recipient,
                             ev->Sender,
-                            new TEvTabletPipe::TEvClientConnected(
+                            NActors::NewEvent<TEvTabletPipe::TEvClientConnected>(
                                 msg->TabletId,
                                 NKikimrProto::ERROR,
                                 msg->ClientId,

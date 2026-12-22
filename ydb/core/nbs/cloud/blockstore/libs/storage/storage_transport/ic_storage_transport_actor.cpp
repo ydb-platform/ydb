@@ -431,7 +431,7 @@ void TICStorageTransportActor::HandleRegisterPersistentBufferResult(
         // lifetime or revive a registration after its removal.
         ctx.Schedule(
             TDuration::MilliSeconds(100),
-            new TEvents::TEvWakeup(ev->Cookie));
+            NActors::NewEvent<TEvents::TEvWakeup>(ev->Cookie));
         return;
     }
     if (result.GetStatus() != TStatus::OK &&
@@ -522,7 +522,7 @@ void TICStorageTransportActor::HandleWritePersistentBuffer(
         std::make_unique<NDDisk::TEvWritePersistentBufferResult>();
     SetCantAcquireStatus(errorResponse->Record);
 
-    ctx.Send(MakeHolder<IEventHandle>(
+    ctx.Send(IEventHandle::Create(
         ctx.SelfID,
         ctx.SelfID,
         errorResponse.release(),
@@ -668,7 +668,7 @@ void TICStorageTransportActor::HandleWriteToManyPersistentBuffers(
         NKikimrBlobStorage::NDDisk::TReplyStatus::UNKNOWN,
         CantAcquireDataErrorMessage,
         msg->PersistentBufferIds);
-    ctx.Send(MakeHolder<IEventHandle>(
+    ctx.Send(IEventHandle::Create(
         ctx.SelfID,
         ctx.SelfID,
         errorResponse.release(),
@@ -804,10 +804,10 @@ void TICStorageTransportActor::HandleWriteToDDisk(
         LogTitle.GetWithTime().c_str(),
         requestId);
 
-    auto errorResponse = std::make_unique<NKikimr::NDDisk::TEvWriteResult>();
+    auto errorResponse = NActors::MakeEventUnique<NKikimr::NDDisk::TEvWriteResult>();
     SetCantAcquireStatus(errorResponse->Record);
 
-    ctx.Send(MakeHolder<IEventHandle>(
+    ctx.Send(IEventHandle::Create(
         ctx.SelfID,
         ctx.SelfID,
         errorResponse.release(),
@@ -900,7 +900,7 @@ void TICStorageTransportActor::HandleBatchErasePersistentBuffer(
         request->AddErase(pBufferKey.Lsn, pBufferKey.Generation);
     }
 
-    ctx.Send(MakeHolder<IEventHandle>(
+    ctx.Send(IEventHandle::Create(
         msg->ServiceId,
         ctx.SelfID,
         request.release(),
@@ -1563,7 +1563,7 @@ void TICStorageTransportActor::PassAway()
         if (nodeId != SelfId().NodeId()) {
             Send(
                 TActivationContext::InterconnectProxy(nodeId),
-                std::make_unique<TEvents::TEvUnsubscribe>().release());
+                NActors::NewEvent<TEvents::TEvUnsubscribe>());
         }
     }
     ICSubscribedNodes.clear();

@@ -142,7 +142,7 @@ public:
             "%s Become StateWipe",
             LogTitle.GetWithTime().c_str());
 
-        ctx.Schedule(PartitionCleanupTimeout, new TEvents::TEvWakeup());
+        ctx.Schedule(PartitionCleanupTimeout, NActors::NewEvent<TEvents::TEvWakeup>());
         StartPBufferUnregister(ctx);
     }
 
@@ -285,14 +285,13 @@ private:
             target.ToString().c_str(),
             cookie);
 
-        auto ev = std::make_unique<IEventHandle>(
+        ctx.Send(IEventHandle::Create(
             target,
             ctx.SelfID,
             event.release(),
             IEventHandle::FlagTrackDelivery |
                 IEventHandle::FlagSubscribeOnSession,
-            cookie);
-        ctx.Send(ev.release());
+            cookie));
     }
 
     void OnWipeResult(
@@ -346,7 +345,7 @@ private:
         {
             ctx.Schedule(
                 TDuration::MilliSeconds(100),
-                new TEvents::TEvWakeup(ev->Cookie));
+                NActors::NewEvent<TEvents::TEvWakeup>(ev->Cookie));
             return;
         }
         const bool absent =
@@ -429,7 +428,7 @@ private:
                     Params.Generation,
                     std::nullopt,
                     request->DBGIndex);
-                ctx.Send(new IEventHandle(
+                ctx.Send(IEventHandle::Create(
                     request->Target,
                     ctx.SelfID,
                     new NDDisk::TEvUnregisterPersistentBuffer(creds),
@@ -471,7 +470,7 @@ private:
         BscProxy = ctx.Register(new TBscProxy(SelfId(), LogTitle));
         ctx.Send(
             BscProxy,
-            new TBscProxy::TEvSend(THolder<IEventBase>(request.release())));
+            NActors::NewEvent<TBscProxy::TEvSend>(THolder<IEventBase>(request.release())));
     }
 
     void HandleDeallocateResult(
@@ -507,7 +506,7 @@ private:
 
         ctx.Send(
             Params.Parent,
-            new TEvPartitionDirectPrivate::TEvPartitionCleanupCompleted(
+            NActors::NewEvent<TEvPartitionDirectPrivate::TEvPartitionCleanupCompleted>(
                 std::move(error)));
         PassAway();
     }

@@ -15,8 +15,10 @@
 #include <ydb/core/discovery/discovery.h>
 #include <ydb/core/kesus/tablet/events.h>
 #include <ydb/core/kqp/common/compilation/column_expressions.h>
+#include <ydb/core/kqp/common/simple/services.h>
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
 #include <ydb/core/metering/metering.h>
+#include <ydb/core/mind/tenant_pool.h>
 #include <ydb/core/persqueue/public/constants.h>
 #include <ydb/core/persqueue/public/utils.h>
 #include <ydb/core/protos/generated_column.pb.h>
@@ -5641,6 +5643,198 @@ Y_UNIT_TEST_SUITE(TImportTests) {
             KeyColumnNames: "key"
         )pb", {{NKikimrScheme::StatusInvalidParameter, "explicit 'IsBackup' property"}});
         TestLs(runtime, database + "/RolledBack", false, NLs::PathNotExist);
+    }
+
+    void CreateImportTestDatabase(TTestBasicRuntime& runtime, TTestEnv& env, ui64 txId,
+        const TString& parent, const TString& name)
+    {
+        TestCreateSubDomain(runtime, txId, parent, Sprintf(R"pb(
+            Name: "%s"
+            PlanResolution: 50
+            Coordinators: 1
+            Mediators: 1
+            TimeCastBucketsPerMediator: 2
+        )pb", name.c_str()));
+        env.TestWaitNotification(runtime, txId);
+    }
+
+    void StartColumnExpressionImport(TTestBasicRuntime& runtime, ui64 importId, const TString& database,
+        const TString& destination, ui16 port)
+    {
+        if (database != "/MyRoot") {
+            // The KQP proxy in the fixture serves the import's tenant locally.
+            runtime.GetAppData().TenantName = database;
+            const auto service = NKqp::MakeKqpCompileServiceID(runtime.GetNodeId());
+            runtime.WaitFor("local KQP compile service", [&] { return bool(runtime.GetLocalServiceId(service)); },
+                TDuration::Seconds(30));
+            auto assignment = MakeHolder<TEvTenantPool::TEvTenantPoolStatus>();
+            assignment->Record.AddSlots()->SetAssignedTenant(database);
+            runtime.Send(new IEventHandle(runtime.GetLocalServiceId(service), runtime.AllocateEdgeActor(), assignment.Release()));
+        }
+
+        TestImport(runtime, importId, database, Sprintf(R"pb(
+            ImportFromS3Settings {
+                endpoint: "localhost:%d"
+                scheme: HTTP
+                items { destination_path: "%s" }
+            }
+        )pb", port, destination.c_str()));
+    }
+
+    Y_UNIT_TEST_FLAGS(ColumnExpressionImportBindsNestedDatabaseAtAllocation, ReplaceDatabase, Reboot) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().RunFakeConfigDispatcher(true).SetupKqpProxy(true));
+        runtime.GetAppData().FeatureFlags.SetEnableDefaultFromExpression(true);
+
+        ui64 txId = 100;
+        const TString database = "/MyRoot/Tenant";
+        const TString destination = database + "/Table";
+        CreateImportTestDatabase(runtime, env, ++txId, "/MyRoot", "Tenant");
+        const auto databaseId = DescribePath(runtime, database).GetPathId();
+
+        TPortManager ports;
+        const auto port = ports.GetPort();
+        TS3Mock s3(ConvertTestData(ColumnExpressionLookupBackup()), TS3Mock::TSettings(port));
+        UNIT_ASSERT(s3.Start());
+
+        const ui64 importId = ++txId;
+        TBlockEvents<TEvPrivate::TEvImportColumnExpressionValidationResult> validation(runtime, [importId](const auto& ev) {
+            return ev->Get()->ImportId == importId;
+        });
+        TBlockEvents<TEvTxAllocatorClient::TEvAllocateResult> allocate(runtime, [importId](const auto& ev) {
+            return ev->Cookie == importId;
+        });
+        ui32 validationRequests = 0;
+        auto observeValidation = runtime.AddObserver<NKqp::NPrivateEvents::TEvValidateColumnExpressionsRequest>([&](const auto& ev) {
+            ++validationRequests;
+            UNIT_ASSERT_VALUES_EQUAL(ev->Get()->Record.GetLogicalDatabase(), database);
+            UNIT_ASSERT_VALUES_EQUAL(ev->Get()->Record.GetExpectedComputeDatabase(), database);
+        });
+        ui32 createProposals = 0;
+        auto observeCreates = runtime.AddObserver<TEvSchemeShard::TEvModifySchemeTransaction>([&](const auto& ev) {
+            createProposals += AnyOf(ev->Get()->Record.GetTransaction(), [](const auto& tx) {
+                return tx.HasCreateIndexedTable() && tx.GetCreateIndexedTable().GetTableDescription().GetIsRestore();
+            });
+        });
+
+        StartColumnExpressionImport(runtime, importId, database, destination, port);
+        runtime.WaitFor("nested database KQP result", [&] { return !validation.empty(); }, TDuration::Seconds(60));
+        UNIT_ASSERT_VALUES_EQUAL_C(validation.front()->Get()->Status, Ydb::StatusIds::SUCCESS, validation.front()->Get()->Error);
+
+        validation.Stop().Unblock();
+        runtime.WaitFor("allocation after nested database validation", [&] { return !allocate.empty(); }, TDuration::Seconds(60));
+
+        if constexpr (ReplaceDatabase) {
+            TestDropSubDomain(runtime, ++txId, "/MyRoot", "Tenant");
+            env.TestWaitNotification(runtime, txId);
+            CreateImportTestDatabase(runtime, env, ++txId, "/MyRoot", "Tenant");
+            UNIT_ASSERT_VALUES_UNEQUAL(DescribePath(runtime, database).GetPathId(), databaseId);
+        }
+        if constexpr (Reboot) {
+            allocate.clear();
+            RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        }
+        allocate.Stop().Unblock();
+        env.TestWaitNotification(runtime, importId);
+        UNIT_ASSERT_VALUES_EQUAL(validationRequests, 1u);
+
+        if constexpr (ReplaceDatabase) {
+            const auto response = TestGetImport(runtime, importId, "", Ydb::StatusIds::CANCELLED);
+            UNIT_ASSERT_STRING_CONTAINS(NYql::IssuesFromMessageAsString(response.GetResponse().GetEntry().GetIssues()),
+                "Import database no longer exists");
+            UNIT_ASSERT_VALUES_EQUAL(createProposals, 0u);
+            TestLs(runtime, destination, false, NLs::PathNotExist);
+        } else {
+            TestGetImport(runtime, importId, database);
+            UNIT_ASSERT_VALUES_EQUAL(createProposals, 1u);
+            const auto description = DescribePath(runtime, destination);
+            UNIT_ASSERT_VALUES_EQUAL(description.GetStatus(), NKikimrScheme::StatusSuccess);
+            UNIT_ASSERT_VALUES_EQUAL(description.GetPathDescription().GetTable().GetColumns(1).GetDefaultFromExpression().GetExprText(),
+                "RandomNumber(1)");
+        }
+    }
+
+    Y_UNIT_TEST_FLAGS(ColumnExpressionImportRejectsRetargetedCreateProposal, InterveningDatabase, ExistingTable) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().RunFakeConfigDispatcher(true).SetupKqpProxy(true));
+        runtime.GetAppData().FeatureFlags.SetEnableDefaultFromExpression(true);
+
+        ui64 txId = 100;
+        const TString database = InterveningDatabase ? "/MyRoot" : "/MyRoot/Tenant";
+        const TString parent = database + "/Branch";
+        const TString destination = parent + "/Table";
+        if constexpr (!InterveningDatabase) {
+            CreateImportTestDatabase(runtime, env, ++txId, "/MyRoot", "Tenant");
+        }
+        const auto databaseId = DescribePath(runtime, database).GetPathId();
+
+        TPortManager ports;
+        const auto port = ports.GetPort();
+        TS3Mock s3(ConvertTestData(ColumnExpressionLookupBackup()), TS3Mock::TSettings(port));
+        UNIT_ASSERT(s3.Start());
+
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> create(runtime, [](const auto& ev) {
+            return AnyOf(ev->Get()->Record.GetTransaction(), [](const auto& tx) {
+                return tx.HasCreateIndexedTable() && tx.GetCreateIndexedTable().GetTableDescription().GetIsRestore();
+            });
+        });
+        const ui64 importId = ++txId;
+        bool validated = false;
+        auto observeValidation = runtime.AddObserver<TEvPrivate::TEvImportColumnExpressionValidationResult>([&](const auto& ev) {
+            if (ev->Get()->ImportId == importId) {
+                UNIT_ASSERT_VALUES_EQUAL_C(ev->Get()->Status, Ydb::StatusIds::SUCCESS, ev->Get()->Error);
+                validated = true;
+            }
+        });
+        StartColumnExpressionImport(runtime, importId, database, destination, port);
+        runtime.WaitFor("CREATE following database validation", [&] { return !create.empty(); }, TDuration::Seconds(60));
+        UNIT_ASSERT(validated);
+        const auto createTxId = create.front()->Get()->Record.GetTxId();
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransactionResult> result(runtime, [createTxId](const auto& ev) {
+            return ev->Get()->Record.GetTxId() == createTxId;
+        });
+
+        if constexpr (InterveningDatabase) {
+            CreateImportTestDatabase(runtime, env, ++txId, database, "Branch");
+        } else {
+            TestDropSubDomain(runtime, ++txId, "/MyRoot", "Tenant");
+            env.TestWaitNotification(runtime, txId);
+            CreateImportTestDatabase(runtime, env, ++txId, "/MyRoot", "Tenant");
+        }
+        ui64 existingPathId = 0;
+        if constexpr (ExistingTable) {
+            TestCreateTable(runtime, ++txId, InterveningDatabase ? parent : database, Sprintf(R"pb(
+                Name: "%s"
+                Columns { Name: "key" Type: "Uint64" }
+                KeyColumnNames: "key"
+            )pb", InterveningDatabase ? "Table" : "Branch/Table"));
+            env.TestWaitNotification(runtime, txId);
+            existingPathId = DescribePath(runtime, destination).GetPathId();
+            UNIT_ASSERT(existingPathId);
+        }
+
+        create.Stop().Unblock();
+        runtime.WaitFor("reject CREATE in another database", [&] { return !result.empty(); }, TDuration::Seconds(60));
+        const auto& response = result.front()->Get()->Record;
+        UNIT_ASSERT_VALUES_EQUAL_C(response.GetStatus(), NKikimrScheme::StatusPreconditionFailed, response.ShortDebugString());
+        UNIT_ASSERT_STRING_CONTAINS(response.GetReason(), "Import destination database has changed");
+        result.Stop().Unblock();
+
+        env.TestWaitNotification(runtime, importId);
+        TestGetImport(runtime, importId, InterveningDatabase ? database : "", Ydb::StatusIds::CANCELLED);
+        if constexpr (InterveningDatabase) {
+            UNIT_ASSERT_VALUES_EQUAL(DescribePath(runtime, database).GetPathId(), databaseId);
+        } else {
+            UNIT_ASSERT_VALUES_UNEQUAL(DescribePath(runtime, database).GetPathId(), databaseId);
+        }
+        if constexpr (ExistingTable) {
+            const auto description = DescribePath(runtime, destination);
+            UNIT_ASSERT_VALUES_EQUAL(description.GetStatus(), NKikimrScheme::StatusSuccess);
+            UNIT_ASSERT_VALUES_EQUAL(description.GetPathId(), existingPathId);
+            UNIT_ASSERT_VALUES_EQUAL(description.GetPathDescription().GetTable().ColumnsSize(), 1);
+        } else {
+            TestLs(runtime, InterveningDatabase ? destination : parent, false, NLs::PathNotExist);
+        }
     }
 
     Y_UNIT_TEST(PlainTableImportRejectsReplacedDatabaseAfterSchemeDownload) {

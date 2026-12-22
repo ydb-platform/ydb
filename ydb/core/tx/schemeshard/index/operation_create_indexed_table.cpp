@@ -425,6 +425,9 @@ TVector<ISubOperation::TPtr> CreateIndexedTable(TOperationId nextId, const TTxTr
         scheme.SetFailOnExist(tx.GetFailOnExist());
         scheme.SetAllowCreateInTempDir(tx.GetAllowCreateInTempDir());
         scheme.SetInternal(tx.GetInternal());
+        if (tx.GetInternal() && baseTableDescription.GetIsRestore()) {
+            scheme.MutableApplyIf()->CopyFrom(tx.GetApplyIf());
+        }
 
         scheme.MutableCreateTable()->CopyFrom(baseTableDescription);
         if (tx.HasAlterUserAttributes()) {

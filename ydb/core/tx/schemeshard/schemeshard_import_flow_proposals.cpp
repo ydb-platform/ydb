@@ -28,6 +28,17 @@
 namespace NKikimr {
 namespace NSchemeShard {
 
+bool IsImportDatabaseAvailable(const TSchemeShard& schemeShard, TPathId databaseId) {
+    const auto* path = schemeShard.PathsById.FindPtr(databaseId);
+    return path && !(*path)->Dropped() && !(*path)->PlannedToDrop();
+}
+
+void AddImportDatabaseCondition(NKikimrSchemeOp::TModifyScheme& scheme, TPathId databaseId) {
+    auto& condition = *scheme.AddApplyIf();
+    condition.SetPathOwnerId(databaseId.OwnerId);
+    condition.SetPathId(databaseId.LocalPathId);
+}
+
 NKikimrCompaction::TCompactionPolicy GetIndexImplTableCompactionPolicy(
     const NKikimrSchemeOp::TPartitionConfig& basePartitionConfig)
 {
@@ -226,6 +237,11 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateTablePropose(
     const auto& item = importInfo.Items.at(itemIdx);
     Y_ABORT_UNLESS(item.Table);
 
+    if (!IsImportDatabaseAvailable(*ss, importInfo.DomainPathId)) {
+        error = "Import database no longer exists";
+        return nullptr;
+    }
+
     auto propose = MakeModifySchemeTransaction(ss, txId, importInfo);
     auto& record = propose->Record;
 
@@ -255,6 +271,15 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateTablePropose(
             return nullptr;
         }
     } else {
+        if (item.ValidatedTableColumns) {
+            const auto dst = TPath::Resolve(item.DstPathName, ss).FirstExistedParent();
+            if (!dst.IsResolved() || dst.GetPathIdForDomain() != importInfo.DomainPathId) {
+                error = "Import destination is outside the validated database";
+                return nullptr;
+            }
+            AddImportDatabaseCondition(modifyScheme, importInfo.DomainPathId);
+        }
+
         auto& indexedTable = *modifyScheme.MutableCreateIndexedTable();
         auto& tableDesc = *indexedTable.MutableTableDescription();
         tableDesc.SetName(wdAndPath.second);

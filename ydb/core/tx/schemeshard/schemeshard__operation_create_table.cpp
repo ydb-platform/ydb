@@ -3,6 +3,7 @@
 #include "schemeshard__operation_part.h"
 #include "schemeshard_generated_column_utils.h"
 #include "schemeshard_impl.h"
+#include "schemeshard_import_flow_proposals.h"
 
 #include <ydb/core/base/kmeans_clusters.h>
 #include <ydb/core/base/subdomain.h>
@@ -486,6 +487,19 @@ public:
 
             if (!checks) {
                 result->SetError(checks.GetStatus(), checks.GetError());
+                return result;
+            }
+        }
+
+        // Check the database selected by the import before reporting a conflict for the name.
+        if (Transaction.GetInternal() && schema.GetIsRestore() && Transaction.ApplyIfSize()) {
+            const auto domainId = parentPath.GetPathIdForDomain();
+            const bool sameDatabase = AnyOf(Transaction.GetApplyIf(), [&](const auto& condition) {
+                return condition.HasPathOwnerId() && condition.HasPathId()
+                    && condition.GetPathOwnerId() == domainId.OwnerId && condition.GetPathId() == domainId.LocalPathId;
+            });
+            if (!sameDatabase || !IsImportDatabaseAvailable(*context.SS, domainId)) {
+                result->SetError(NKikimrScheme::StatusPreconditionFailed, "Import destination database has changed");
                 return result;
             }
         }

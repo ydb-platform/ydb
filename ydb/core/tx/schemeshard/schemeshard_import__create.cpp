@@ -135,11 +135,6 @@ TString GetDatabase(TSchemeShard& ss) {
     return CanonizePath(ss.RootPathElements);
 }
 
-bool IsImportDatabaseAvailable(const TSchemeShard& schemeShard, TPathId databaseId) {
-    const auto* path = schemeShard.PathsById.FindPtr(databaseId);
-    return path && !(*path)->Dropped() && !(*path)->PlannedToDrop();
-}
-
 bool ShouldDelayObjectCreationOnError(
     NKikimrSchemeOp::EOperationType operationType,
     NKikimrScheme::EStatus status)
@@ -737,6 +732,9 @@ private:
         tx.SetInternal(true);
         tx.MutableDrop()->SetName(path.LeafName());
         tx.MutableDrop()->SetId(item.DstPathId.LocalPathId);
+        if (item.ValidatedTableColumns) {
+            AddImportDatabaseCondition(tx, importInfo.DomainPathId);
+        }
         item.SubState = ESubState::Proposed;
         Send(Self->SelfId(), std::move(propose));
         return true;

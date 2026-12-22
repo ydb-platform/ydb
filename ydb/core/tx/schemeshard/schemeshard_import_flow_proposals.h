@@ -5,6 +5,10 @@
 namespace NKikimr {
 namespace NSchemeShard {
 
+bool IsImportDatabaseAvailable(const TSchemeShard& schemeShard, TPathId databaseId);
+
+void AddImportDatabaseCondition(NKikimrSchemeOp::TModifyScheme& scheme, TPathId databaseId);
+
 THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateKesusPropose(
     TSchemeShard* ss,
     TTxId txId,

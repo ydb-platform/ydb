@@ -265,6 +265,63 @@ Y_UNIT_TEST_SUITE(BootstrapImport) {
 }
 
 Y_UNIT_TEST_SUITE(AttachmentCompatibility) {
+    Y_UNIT_TEST(GlobalScanRejectsDestinationRetainedAfterDrop) {
+        NTestHelpers::TFeatureFlags flags;
+        flags.FeatureFlags.SetEnableAsyncReplicationTableOwnership(false);
+        NTestHelpers::TEnv env(flags);
+        auto& runtime = env.GetRuntime();
+        const auto service = runtime.Register(CreateReplicationService());
+        runtime.RegisterService(MakeReplicationServiceId(runtime.GetNodeId(0)), service);
+
+        NTestHelpers::CreateSourceTable(env, "source");
+        auto client = NTestHelpers::CreateTableClient(env);
+        auto session = NTestHelpers::CreateTableSession(env, client);
+        const auto write = [&](const TString& query) {
+            auto result = session.ExecuteDataQuery(query,
+                NYdb::NTable::TTxControl::BeginTx().CommitTx()).ExtractValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        };
+        const auto create = [&](const char* name) {
+            const auto result = session.ExecuteSchemeQuery(Sprintf(R"(
+                CREATE ASYNC REPLICATION `/Root/%s` FOR `/Root/source` AS `/Root/replica`
+                WITH (CONNECTION_STRING="grpc://%s/?database=/Root", TOKEN="root@builtin",
+                      CONSISTENCY_LEVEL="GLOBAL", COMMIT_INTERVAL=Interval("PT1S"), INITIAL_SCAN=TRUE);
+            )", name, env.GetEndpoint().c_str())).ExtractValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        };
+        const auto hasOriginalRow = [&] {
+            const auto result = session.ExecuteDataQuery(R"(
+                SELECT key FROM `/Root/replica` WHERE key = 1u AND value = "old"u;
+            )", NYdb::NTable::TTxControl::BeginTx().CommitTx()).ExtractValueSync();
+            return result.IsSuccess() && result.GetResultSet(0).RowsCount() == 1;
+        };
+
+        write(R"(UPSERT INTO `/Root/source` (key, value) VALUES (1u, "old"u);)");
+        create("original");
+        WaitFor(hasOriginalRow, "original GLOBAL scan");
+        const auto destination = env.GetPathId("/Root/replica");
+        const auto drop = session.ExecuteSchemeQuery("DROP ASYNC REPLICATION `/Root/original`;").ExtractValueSync();
+        UNIT_ASSERT_C(drop.IsSuccess(), drop.GetIssues().ToString());
+        write("DELETE FROM `/Root/source` WHERE key = 1u;");
+
+        create("replacement");
+        NTestHelpers::TReplicationTestInfo info;
+        info.PathId = env.GetPathId("/Root/replacement");
+        info.ControllerId = env.GetDescription("/Root/replacement").GetPathDescription()
+            .GetReplicationDescription().GetControllerId();
+        WaitFor([&] {
+            return NTestHelpers::DescribeReplication(env, info)->Get()->Record.GetState().HasError();
+        }, "replacement replication to reject the retained destination");
+        const auto error = NTestHelpers::DescribeReplication(env, info)->Get()->Record.GetState().GetError().ShortDebugString();
+        UNIT_ASSERT_STRING_CONTAINS(error, "GLOBAL initial scan");
+        UNIT_ASSERT_STRING_CONTAINS(error, "/Root/replica");
+
+        const auto cleanup = session.ExecuteSchemeQuery("DROP ASYNC REPLICATION `/Root/replacement` CASCADE;").ExtractValueSync();
+        UNIT_ASSERT_C(cleanup.IsSuccess(), cleanup.GetIssues().ToString());
+        UNIT_ASSERT_VALUES_EQUAL(env.GetPathId("/Root/replica"), destination);
+        UNIT_ASSERT(hasOriginalRow());
+    }
+
     Y_UNIT_TEST_TWIN(LegacyAttachingFailsValidationAndCanBeDropped, MissingConfig) {
         NTestHelpers::TEnv env;
         auto& runtime = env.GetRuntime();

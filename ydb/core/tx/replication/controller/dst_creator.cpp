@@ -684,8 +684,7 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
 
             DstPathId = TPathId(record.GetPathOwnerId(), record.GetPathId());
             if (!IsOwnedByThisReplication(desc.GetTable())) {
-                return Error(NKikimrScheme::StatusPreconditionFailed, TStringBuilder()
-                    << "`" << DstPath << "` is owned by another replication");
+                return OwnershipError();
             }
             if (NeedsSwitchover(desc.GetTable())) {
                 return PrepareSwitchover(record);
@@ -820,13 +819,36 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
         return true;
     }
 
+    bool IsGlobalScan() const {
+        return InitialScan && Consistency == EConsistencyLevel::Global;
+    }
+
+    bool RequiresTableOwner() const {
+        // DROP without CASCADE preserves rows and stream offsets. A GLOBAL scan
+        // can reuse its own table on retry, but cannot reconcile an older replica.
+        return StrictOwnership || IsGlobalScan();
+    }
+
+    void OwnershipError() {
+        if (IsGlobalScan()) {
+            return Error(NKikimrScheme::StatusPreconditionFailed, TStringBuilder()
+                << "Cannot reuse destination table '" << DstPath
+                << "' for a GLOBAL initial scan because it is not owned by this replication. Choose a new destination path");
+        }
+
+        if (Kind == TReplication::ETargetKind::IndexTable) {
+            return Error(NKikimrScheme::StatusPreconditionFailed, "Index table is not owned by this replication");
+        }
+
+        return Error(NKikimrScheme::StatusPreconditionFailed, TStringBuilder()
+            << "`" << DstPath << "` is owned by another replication");
+    }
+
     bool IsOwnedByThisReplication(const NKikimrSchemeOp::TTableDescription& table) const {
-        const auto& config = table.GetReplicationConfig();
-        if (StrictOwnership && Kind == TReplication::ETargetKind::Table) {
-            // Schema sync creates and never adopts: only a table carrying this replication's mark is ours.
+        if (Kind == TReplication::ETargetKind::Table && RequiresTableOwner()) {
             return HasOwnMark(table);
         }
-        // Tables without an owner keep the legacy behavior.
+        const auto& config = table.GetReplicationConfig();
         return !config.HasOwnerPathId() || TPathId::FromProto(config.GetOwnerPathId()) == PathId;
     }
 
@@ -1181,7 +1203,7 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
         }
 
         if (Kind == TReplication::ETargetKind::IndexTable && !IsOwnedByThisReplication(desc.GetPathDescription().GetTable())) {
-            return Error(NKikimrScheme::StatusPreconditionFailed, "Index table is not owned by this replication");
+            return OwnershipError();
         }
         DstPathId = ev->Get()->PathId;
         if (Kind == TReplication::ETargetKind::IndexTable && NeedsIndexParentCheck(desc.GetPathDescription().GetTable())) {
@@ -1192,7 +1214,7 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
 
     // An unmarked impl table (built by an index build) is ours only when its table is.
     bool NeedsIndexParentCheck(const NKikimrSchemeOp::TTableDescription& table) const {
-        return StrictOwnership && Kind == TReplication::ETargetKind::IndexTable
+        return RequiresTableOwner() && Kind == TReplication::ETargetKind::IndexTable
             && !table.GetReplicationConfig().HasOwnerPathId();
     }
 
@@ -1231,7 +1253,7 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
         case NKikimrScheme::StatusNameConflict:
         case NKikimrScheme::StatusInvalidParameter:
         case NKikimrScheme::StatusPreconditionFailed:
-            return Error(NKikimrScheme::StatusPreconditionFailed, "Index table is not owned by this replication");
+            return OwnershipError();
         default:
             return Retry();
         }
@@ -1462,7 +1484,7 @@ public:
             return Error(NKikimrScheme::StatusNotAvailable, "Destination create stopped by DONE");
         }
 
-        AssignOwner = StrictOwnership || AppData()->FeatureFlags.GetEnableAsyncReplicationTableOwnership();
+        AssignOwner = RequiresTableOwner() || AppData()->FeatureFlags.GetEnableAsyncReplicationTableOwnership();
         // An index implementation table inherits the base table's settings at the time its index is created.
         RestoreBloomPrefixes = Kind == TReplication::ETargetKind::Table
             && !AppData()->FeatureFlags.GetEnableLocalIndexAsSchemeObject();

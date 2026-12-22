@@ -1460,7 +1460,7 @@ Y_UNIT_TEST_SUITE(DstCreator) {
         UNIT_ASSERT_C(result->Get()->IsSuccess(), result->Get()->Error);
     }
 
-    Y_UNIT_TEST_TWIN(ReplicaOwnership, TableOwnership) {
+    void CheckReplicaOwnership(bool tableOwnership, EConsistencyLevel consistency) {
         enum class EOwner { Fresh, Legacy, Current, Foreign };
         struct TCase { EOwner Owner; bool InitialScan; };
         UNIT_ASSERT(!NKikimrConfig::TFeatureFlags().GetEnableAsyncReplicationTableOwnership());
@@ -1472,7 +1472,7 @@ Y_UNIT_TEST_SUITE(DstCreator) {
         };
         for (const auto& test : cases) {
             TFeatureFlags flags;
-            flags.FeatureFlags.SetEnableAsyncReplicationTableOwnership(TableOwnership);
+            flags.FeatureFlags.SetEnableAsyncReplicationTableOwnership(tableOwnership);
             TEnv env(flags);
             const auto owner = env.GetPathId("/Root");
             auto table = MakeTableDescription({.Name = "Source", .KeyColumns = {"key"},
@@ -1480,7 +1480,7 @@ Y_UNIT_TEST_SUITE(DstCreator) {
             env.CreateTable("/Root", *table);
             if (test.Owner != EOwner::Fresh) {
                 table->SetName("Dst");
-                FillReplicationConfig(*table->MutableReplicationConfig(), EReplicationMode::ReadOnly, EConsistencyLevel::Row);
+                FillReplicationConfig(*table->MutableReplicationConfig(), EReplicationMode::ReadOnly, consistency);
                 if (test.Owner != EOwner::Legacy) {
                     owner.ToProto(table->MutableReplicationConfig()->MutableOwnerPathId());
                 }
@@ -1499,26 +1499,41 @@ Y_UNIT_TEST_SUITE(DstCreator) {
                 .SrcPath = "/Root/Source",
                 .DstPath = "/Root/Dst",
                 .Mode = EReplicationMode::ReadOnly,
-                .Consistency = EConsistencyLevel::Row,
+                .Consistency = consistency,
                 .InitialScan = test.InitialScan,
-                .DesiredState = TReplication::EState::Paused,
+                .DesiredState = test.InitialScan ? TReplication::EState::Ready : TReplication::EState::Paused,
             }));
             const auto result = env.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvCreateDstResult>(env.GetSender());
-            if (test.Owner == EOwner::Foreign) {
+
+            const bool globalScan = test.InitialScan && consistency == EConsistencyLevel::Global;
+            if (globalScan && EqualToOneOf(test.Owner, EOwner::Legacy, EOwner::Foreign)) {
+                UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->Status, NKikimrScheme::StatusPreconditionFailed, result->Get()->Error);
+                UNIT_ASSERT_STRING_CONTAINS(result->Get()->Error, "initial scan");
+                UNIT_ASSERT_STRING_CONTAINS(result->Get()->Error, "/Root/Dst");
+            } else if (test.Owner == EOwner::Foreign) {
                 UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->Status, NKikimrScheme::StatusPreconditionFailed, result->Get()->Error);
                 UNIT_ASSERT_STRING_CONTAINS(result->Get()->Error, "owned by another replication");
             } else {
                 UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->Status, NKikimrScheme::StatusSuccess, result->Get()->Error);
                 UNIT_ASSERT_VALUES_EQUAL(result->Get()->DstPathId, env.GetPathId("/Root/Dst"));
             }
+
             const auto config = env.GetDescription("/Root/Dst").GetPathDescription().GetTable().GetReplicationConfig();
-            const bool owned = test.Owner == EOwner::Fresh ? TableOwnership : test.Owner != EOwner::Legacy;
+            const bool owned = test.Owner == EOwner::Fresh ? (tableOwnership || globalScan) : test.Owner != EOwner::Legacy;
             UNIT_ASSERT_VALUES_EQUAL(config.HasOwnerPathId(), owned);
             if (owned) {
                 UNIT_ASSERT_VALUES_EQUAL(TPathId::FromProto(config.GetOwnerPathId()), owner);
             }
             UNIT_ASSERT_VALUES_EQUAL(config.GetMode(), NKikimrSchemeOp::TTableReplicationConfig::REPLICATION_MODE_READ_ONLY);
         }
+    }
+
+    Y_UNIT_TEST_TWIN(ReplicaOwnership, TableOwnership) {
+        CheckReplicaOwnership(TableOwnership, EConsistencyLevel::Row);
+    }
+
+    Y_UNIT_TEST_TWIN(GlobalReplicaOwnership, TableOwnership) {
+        CheckReplicaOwnership(TableOwnership, EConsistencyLevel::Global);
     }
 
     Y_UNIT_TEST(AttachTable) {
@@ -2517,7 +2532,9 @@ Y_UNIT_TEST_SUITE(DstCreator) {
         UNIT_ASSERT_VALUES_EQUAL(originalTable.TablePartitionsSize(), replicatedTable.TablePartitionsSize());
     }
 
-    void StampOwner(TEnv<>& env, const TString& path, const TPathId& owner) {
+    void StampOwner(TEnv<>& env, const TString& path, const TPathId& owner,
+            EConsistencyLevel consistency = EConsistencyLevel::Row)
+    {
         const auto schemeShardId = env.GetSchemeshardId(path);
         static std::atomic<ui64> nextTxId{300500};
         const ui64 txId = nextTxId++;
@@ -2527,8 +2544,10 @@ Y_UNIT_TEST_SUITE(DstCreator) {
         tx.SetInternal(true);
         env.GetPathId(path).ToProto(tx.MutableAlterTable()->MutablePathId());
         auto& config = *tx.MutableAlterTable()->MutableReplicationConfig();
-        FillReplicationConfig(config, EReplicationMode::ReadOnly, EConsistencyLevel::Row);
-        owner.ToProto(config.MutableOwnerPathId());
+        FillReplicationConfig(config, EReplicationMode::ReadOnly, consistency);
+        if (owner) {
+            owner.ToProto(config.MutableOwnerPathId());
+        }
         auto result = env.Send<NSchemeShard::TEvSchemeShard::TEvModifySchemeTransactionResult>(schemeShardId, std::move(request));
         UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->Record.GetStatus(), NKikimrScheme::StatusAccepted, result->Get()->Record.GetReason());
         env.Send<NSchemeShard::TEvSchemeShard::TEvNotifyTxCompletionResult>(schemeShardId,
@@ -2578,6 +2597,44 @@ Y_UNIT_TEST_SUITE(DstCreator) {
             table.Name = "Dst";
             env.CreateTableWithIndex("/Root", *MakeTableDescription(table),
                 "by_value", TVector<TString>{"value"}, NKikimrSchemeOp::EIndexTypeGlobal);
+        }
+    }
+
+    Y_UNIT_TEST_TWIN(GlobalScanChecksUnmarkedIndexParent, OwnParent) {
+        TFeatureFlags flags;
+        flags.SetEnableChangefeedsOnIndexTables(true);
+        flags.FeatureFlags.SetEnableAsyncReplicationTableOwnership(false);
+        TEnv env(flags);
+        CreateIndexedPair(env, true);
+        const auto owner = env.GetPathId("/Root");
+        StampOwner(env, "/Root/Dst", OwnParent ? owner : TPathId{}, EConsistencyLevel::Global);
+
+        const TString dst = "/Root/Dst/by_value/indexImplTable";
+        UNIT_ASSERT(!env.GetDescription(dst).GetPathDescription().GetTable().GetReplicationConfig().HasOwnerPathId());
+        env.GetRuntime().Register(CreateDstCreator({
+            .Parent = env.GetSender(),
+            .SchemeShardId = owner.OwnerId,
+            .Proxy = env.GetYdbProxy(),
+            .Database = "/Root",
+            .PathId = owner,
+            .ReplicationId = 1,
+            .TargetId = 2,
+            .Kind = TReplication::ETargetKind::IndexTable,
+            .SrcPath = "/Root/Source/by_value",
+            .DstPath = dst,
+            .Consistency = EConsistencyLevel::Global,
+            .InitialScan = true,
+        }));
+
+        const auto result = env.GetRuntime().GrabEdgeEvent<TEvPrivate::TEvCreateDstResult>(env.GetSender());
+        if (OwnParent) {
+            UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->Status, NKikimrScheme::StatusSuccess, result->Get()->Error);
+            UNIT_ASSERT_VALUES_EQUAL(result->Get()->DstPathId, env.GetPathId(dst));
+        } else {
+            UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->Status, NKikimrScheme::StatusPreconditionFailed, result->Get()->Error);
+            UNIT_ASSERT_STRING_CONTAINS(result->Get()->Error, "GLOBAL initial scan");
+            UNIT_ASSERT_STRING_CONTAINS(result->Get()->Error, dst);
+            UNIT_ASSERT(!result->Get()->DstPathId);
         }
     }
 

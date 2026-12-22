@@ -6065,9 +6065,6 @@ public:
             return;
         }
         if (*result) {
-            if (CommitRetryInfo) {
-                TxManager->GetReattachState(tabletId).ReattachInfo = {};
-            }
             YDB_LOG_DEBUG("Reattached to shard.",
                 {"logPrefix", this->LogPrefix},
                 {"tabletId", tabletId});

@@ -829,8 +829,7 @@ template <typename TNodeSet> std::shared_ptr<IBaseOptimizerNode> TDPHypSolverShu
 ) {
     auto bestJoin = PickBestJoin(left, right, edge, false, false, maybeCardHint, maybeJoinAlgoHint, maybeBytesHint);
 
-    // NOTE: Seems like there should be no difference between starting with left ordering and inducing right FDs
-    // or doing it the other way around in either case, so we just do it like in LeftSideShuffled
+    // Keep the physical left input's ordering even when the join equivalence is absent from the FSM.
     if (!bestJoin.IsReversed) {
         auto tree = MakeJoinInternal(std::move(bestJoin.Stats), left, right, edge.LeftJoinKeys, edge.RightJoinKeys, edge.JoinKind, bestJoin.Algo, edge.LeftAny, edge.RightAny, left->Stats.LogicalOrderings);
         tree->Stats.LogicalOrderings.InduceNewOrderings(edge.FDs | right->Stats.LogicalOrderings.GetFDs());
@@ -838,8 +837,8 @@ template <typename TNodeSet> std::shared_ptr<IBaseOptimizerNode> TDPHypSolverShu
         tree->ShuffleRightSideByOrderingIdx = TJoinOptimizerNodeInternal::DontShuffle;
         return tree;
     } else {
-        auto tree = MakeJoinInternal(std::move(bestJoin.Stats), right, left, edge.RightJoinKeys, edge.LeftJoinKeys, edge.JoinKind, bestJoin.Algo, edge.RightAny, edge.LeftAny, left->Stats.LogicalOrderings);
-        tree->Stats.LogicalOrderings.InduceNewOrderings(edge.FDs | right->Stats.LogicalOrderings.GetFDs());
+        auto tree = MakeJoinInternal(std::move(bestJoin.Stats), right, left, edge.RightJoinKeys, edge.LeftJoinKeys, edge.JoinKind, bestJoin.Algo, edge.RightAny, edge.LeftAny, right->Stats.LogicalOrderings);
+        tree->Stats.LogicalOrderings.InduceNewOrderings(edge.FDs | left->Stats.LogicalOrderings.GetFDs());
         tree->ShuffleRightSideByOrderingIdx = TJoinOptimizerNodeInternal::DontShuffle;
         tree->ShuffleLeftSideByOrderingIdx = TJoinOptimizerNodeInternal::DontShuffle;
         return tree;

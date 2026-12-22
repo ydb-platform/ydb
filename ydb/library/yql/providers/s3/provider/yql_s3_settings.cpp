@@ -34,6 +34,7 @@ TS3Configuration::TS3Configuration(bool strictConfigValidation)
     REGISTER_SETTING(*this, FileQueuePrefetchSize);
     REGISTER_SETTING(*this, AsyncDecoding);
     REGISTER_SETTING(*this, UsePredicatePushdown);
+    REGISTER_SETTING(*this, UseUuidPredicatePushdown);
     REGISTER_SETTING(*this, AsyncDecompressing);
     REGISTER_SETTING(*this, OutputKeyFlushTimeout);
 }

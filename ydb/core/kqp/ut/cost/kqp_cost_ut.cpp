@@ -2304,7 +2304,7 @@ Y_UNIT_TEST_SUITE(KqpCost) {
                     // Send several duplicates
                     auto copy = std::make_unique<NEvents::TDataEvents::TEvWriteResult>();
                     copy->Record = msg->Record;
-                    runtime.Send(IEventHandle::Create(ev->Recipient, ev->Sender, copy.release(), ev->Flags, ev->Cookie));
+                    runtime.Send(new IEventHandle(ev->Recipient, ev->Sender, copy.release(), ev->Flags, ev->Cookie));
                 }
             }
             return TTestActorRuntime::EEventAction::PROCESS;

@@ -2848,7 +2848,7 @@ Y_UNIT_TEST_SUITE(KqpScan) {
                 auto resp = MakeHolder<NKqp::TEvKqpExecuter::TEvStreamDataAck>(record.GetSeqNo(), record.GetChannelId());
                 resp->Record.SetEnough(false);
                 // Queue the ACK to avoid re-entering the executer while the event filter holds the runtime mutex.
-                runtime->SendAsync(IEventHandle::Create(ev->Sender, sender, resp.Release()));
+                runtime->SendAsync(new IEventHandle(ev->Sender, sender, resp.Release()));
                 return true;
             } else if (ev->GetTypeRewrite() == NKikimr::TEvDataShard::TEvRead::EventType) {
                 if (captureEvRead) {
@@ -2857,7 +2857,7 @@ Y_UNIT_TEST_SUITE(KqpScan) {
                     resp->Record.SetReadId(record.GetReadId());
                     resp->Record.MutableStatus()->SetCode(Ydb::StatusIds::NOT_FOUND);
 
-                    runtime->Send(IEventHandle::Create(ev->Sender, sender, resp.Release()));
+                    runtime->Send(new IEventHandle(ev->Sender, sender, resp.Release()));
 
                     captured.push_back(ev.Release());
 
@@ -2870,7 +2870,7 @@ Y_UNIT_TEST_SUITE(KqpScan) {
         };
 
         auto createSession = [&]() {
-            runtime->Send(IEventHandle::Create(kqpProxy, sender, new TEvKqp::TEvCreateSessionRequest()));
+            runtime->Send(new IEventHandle(kqpProxy, sender, new TEvKqp::TEvCreateSessionRequest()));
             auto reply = runtime->GrabEdgeEventRethrow<TEvKqp::TEvCreateSessionResponse>(sender);
             auto record = reply->Get()->Record;
             UNIT_ASSERT_VALUES_EQUAL(record.GetYdbStatus(), Ydb::StatusIds::SUCCESS);
@@ -2965,7 +2965,7 @@ Y_UNIT_TEST_SUITE(KqpScan) {
                     resp->Record.SetReadId(record.GetReadId());
                     resp->Record.MutableStatus()->SetCode(Ydb::StatusIds::OVERLOADED);
                     resp->Record.SetThrottleDelayMs(1);
-                    runtime->Send(IEventHandle::Create(ev->Sender, ev->GetRecipientRewrite(), resp.Release()));
+                    runtime->Send(new IEventHandle(ev->Sender, ev->GetRecipientRewrite(), resp.Release()));
                     ++throttleResponded;
                     return true;
                 }
@@ -2974,7 +2974,7 @@ Y_UNIT_TEST_SUITE(KqpScan) {
         };
 
         auto createSession = [&]() {
-            runtime->Send(IEventHandle::Create(kqpProxy, sender, new TEvKqp::TEvCreateSessionRequest()));
+            runtime->Send(new IEventHandle(kqpProxy, sender, new TEvKqp::TEvCreateSessionRequest()));
             auto reply = runtime->GrabEdgeEventRethrow<TEvKqp::TEvCreateSessionResponse>(sender);
             UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Record.GetYdbStatus(), Ydb::StatusIds::SUCCESS);
             return reply->Get()->Record.GetResponse().GetSessionId();
@@ -3068,7 +3068,7 @@ Y_UNIT_TEST_SUITE(KqpScan) {
                     resp->Record.SetReadId(record.GetReadId());
                     resp->Record.MutableStatus()->SetCode(Ydb::StatusIds::OVERLOADED);
                     resp->Record.SetThrottleDelayMs(1);
-                    runtime->Send(IEventHandle::Create(ev->Sender, ev->GetRecipientRewrite(), resp.Release()));
+                    runtime->Send(new IEventHandle(ev->Sender, ev->GetRecipientRewrite(), resp.Release()));
                     ++throttleResponded;
                     return true;
                 }
@@ -3077,7 +3077,7 @@ Y_UNIT_TEST_SUITE(KqpScan) {
                     resp->Record.SetReadId(record.GetReadId());
                     resp->Record.MutableStatus()->SetCode(Ydb::StatusIds::OVERLOADED);
                     // No Throttled flag.
-                    runtime->Send(IEventHandle::Create(ev->Sender, ev->GetRecipientRewrite(), resp.Release()));
+                    runtime->Send(new IEventHandle(ev->Sender, ev->GetRecipientRewrite(), resp.Release()));
                     ++nonThrottleResponded;
                     return true;
                 }
@@ -3086,7 +3086,7 @@ Y_UNIT_TEST_SUITE(KqpScan) {
         };
 
         auto createSession = [&]() {
-            runtime->Send(IEventHandle::Create(kqpProxy, sender, new TEvKqp::TEvCreateSessionRequest()));
+            runtime->Send(new IEventHandle(kqpProxy, sender, new TEvKqp::TEvCreateSessionRequest()));
             auto reply = runtime->GrabEdgeEventRethrow<TEvKqp::TEvCreateSessionResponse>(sender);
             UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Record.GetYdbStatus(), Ydb::StatusIds::SUCCESS);
             return reply->Get()->Record.GetResponse().GetSessionId();
@@ -3176,7 +3176,7 @@ Y_UNIT_TEST_SUITE(KqpScan) {
                     resp->Record.SetReadId(record.GetReadId());
                     resp->Record.MutableStatus()->SetCode(Ydb::StatusIds::OVERLOADED);
                     resp->Record.SetThrottleDelayMs(1);
-                    runtime->Send(IEventHandle::Create(ev->Sender, ev->GetRecipientRewrite(), resp.Release()));
+                    runtime->Send(new IEventHandle(ev->Sender, ev->GetRecipientRewrite(), resp.Release()));
                     ++throttleResponded;
                     return true;
                 }
@@ -3185,7 +3185,7 @@ Y_UNIT_TEST_SUITE(KqpScan) {
         };
 
         auto createSession = [&]() {
-            runtime->Send(IEventHandle::Create(kqpProxy, sender, new TEvKqp::TEvCreateSessionRequest()));
+            runtime->Send(new IEventHandle(kqpProxy, sender, new TEvKqp::TEvCreateSessionRequest()));
             auto reply = runtime->GrabEdgeEventRethrow<TEvKqp::TEvCreateSessionResponse>(sender);
             UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Record.GetYdbStatus(), Ydb::StatusIds::SUCCESS);
             return reply->Get()->Record.GetResponse().GetSessionId();
@@ -3274,7 +3274,7 @@ Y_UNIT_TEST_SUITE(KqpScan) {
                     resp->Record.SetReadId(record.GetReadId());
                     resp->Record.MutableStatus()->SetCode(Ydb::StatusIds::OVERLOADED);
                     resp->Record.SetThrottleDelayMs(1);
-                    runtime->Send(IEventHandle::Create(ev->Sender, ev->GetRecipientRewrite(), resp.Release()));
+                    runtime->Send(new IEventHandle(ev->Sender, ev->GetRecipientRewrite(), resp.Release()));
                     ++throttleResponded;
                     return true;
                 }
@@ -3283,7 +3283,7 @@ Y_UNIT_TEST_SUITE(KqpScan) {
                     resp->Record.SetReadId(record.GetReadId());
                     resp->Record.MutableStatus()->SetCode(Ydb::StatusIds::OVERLOADED);
                     // No Throttled flag.
-                    runtime->Send(IEventHandle::Create(ev->Sender, ev->GetRecipientRewrite(), resp.Release()));
+                    runtime->Send(new IEventHandle(ev->Sender, ev->GetRecipientRewrite(), resp.Release()));
                     ++nonThrottleResponded;
                     return true;
                 }
@@ -3292,7 +3292,7 @@ Y_UNIT_TEST_SUITE(KqpScan) {
         };
 
         auto createSession = [&]() {
-            runtime->Send(IEventHandle::Create(kqpProxy, sender, new TEvKqp::TEvCreateSessionRequest()));
+            runtime->Send(new IEventHandle(kqpProxy, sender, new TEvKqp::TEvCreateSessionRequest()));
             auto reply = runtime->GrabEdgeEventRethrow<TEvKqp::TEvCreateSessionResponse>(sender);
             UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Record.GetYdbStatus(), Ydb::StatusIds::SUCCESS);
             return reply->Get()->Record.GetResponse().GetSessionId();
@@ -3388,7 +3388,7 @@ Y_UNIT_TEST_SUITE(KqpScan) {
                     resp->Record.SetReadId(record.GetReadId());
                     resp->Record.MutableStatus()->SetCode(Ydb::StatusIds::OVERLOADED);
                     resp->Record.SetThrottleDelayMs(1);
-                    runtime->Send(IEventHandle::Create(ev->Sender, ev->GetRecipientRewrite(), resp.Release()));
+                    runtime->Send(new IEventHandle(ev->Sender, ev->GetRecipientRewrite(), resp.Release()));
                     ++throttleResponded;
                     return true;
                 }
@@ -3397,7 +3397,7 @@ Y_UNIT_TEST_SUITE(KqpScan) {
                     resp->Record.SetReadId(record.GetReadId());
                     resp->Record.MutableStatus()->SetCode(Ydb::StatusIds::OVERLOADED);
                     // No Throttled flag.
-                    runtime->Send(IEventHandle::Create(ev->Sender, ev->GetRecipientRewrite(), resp.Release()));
+                    runtime->Send(new IEventHandle(ev->Sender, ev->GetRecipientRewrite(), resp.Release()));
                     ++nonThrottleResponded;
                     return true;
                 }
@@ -3406,7 +3406,7 @@ Y_UNIT_TEST_SUITE(KqpScan) {
         };
 
         auto createSession = [&]() {
-            runtime->Send(IEventHandle::Create(kqpProxy, sender, new TEvKqp::TEvCreateSessionRequest()));
+            runtime->Send(new IEventHandle(kqpProxy, sender, new TEvKqp::TEvCreateSessionRequest()));
             auto reply = runtime->GrabEdgeEventRethrow<TEvKqp::TEvCreateSessionResponse>(sender);
             UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Record.GetYdbStatus(), Ydb::StatusIds::SUCCESS);
             return reply->Get()->Record.GetResponse().GetSessionId();

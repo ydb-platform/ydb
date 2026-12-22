@@ -1613,7 +1613,7 @@ protected:
     void GetResourcesSnapshot() {
         GetKqpResourceManager()->RequestClusterResourcesInfo(
             [as = TlsActivationContext->ActorSystem(), self = SelfId()](TVector<NKikimrKqp::TKqpNodeResources>&& resources) {
-                TAutoPtr<IEventHandle> eh = IEventHandle::Create(self, self, new typename TEvPrivate::TEvResourcesSnapshot(std::move(resources)));
+                TAutoPtr<IEventHandle> eh = new IEventHandle(self, self, new typename TEvPrivate::TEvResourcesSnapshot(std::move(resources)));
                 as->Send(eh);
             });
     }
@@ -1981,7 +1981,7 @@ protected:
                 {"proxyActor", channelPair.second->SelfId()},
                 {"traceId", TraceId()});
 
-            TAutoPtr<IEventHandle> ev = IEventHandle::Create(
+            TAutoPtr<IEventHandle> ev = new IEventHandle(
                 channelPair.second->SelfId(), SelfId(), new TEvents::TEvPoison
             );
             channelPair.second->Receive(ev);

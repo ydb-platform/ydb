@@ -1853,7 +1853,7 @@ private:
             return Send(SelfId(), response.release(), 0, requestId);
         }
 
-        auto response = NActors::MakeEventUnique<TEvKqp::TEvQueryResponse>();
+        auto response = std::make_unique<TEvKqp::TEvQueryResponse>();
         response->Record.SetYdbStatus(ydbStatus);
 
         if (request->Span && !request->QueryDispatched) {
@@ -2057,7 +2057,7 @@ private:
     void HandleDelayedRequestError(EDelayedRequestType requestType, THolder<IEventHandle> requestEvent, Ydb::StatusIds::StatusCode status, NYql::TIssues issues) {
         switch (requestType) {
             case EDelayedRequestType::QueryRequest: {
-                auto response = NActors::MakeEventUnique<TEvKqp::TEvQueryResponse>();
+                auto response = std::make_unique<TEvKqp::TEvQueryResponse>();
                 response->Record.SetYdbStatus(status);
                 NYql::IssuesToMessage(issues, response->Record.MutableResponse()->MutableQueryIssues());
                 Send(requestEvent->Sender, std::move(response), 0, requestEvent->Cookie);

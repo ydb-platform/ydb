@@ -1429,7 +1429,7 @@ namespace {
                     NYql::TIssues issues;
                     issues.AddIssue(std::move(issue));
                     NYql::IssuesToMessage(issues, response->Record.MutableIssues());
-                    env.Runtime.Send(IEventHandle::Create(ev->Sender, ev->Recipient, response.release()));
+                    env.Runtime.Send(new IEventHandle(ev->Sender, ev->Recipient, response.release()));
                     ev.Reset();
                 });
 
@@ -1482,7 +1482,7 @@ namespace {
                     NYql::TIssues issues;
                     issues.AddIssue(std::move(issue));
                     NYql::IssuesToMessage(issues, response->Record.MutableIssues());
-                    env.Runtime.Send(IEventHandle::Create(ev->Sender, ev->Recipient, response.release()));
+                    env.Runtime.Send(new IEventHandle(ev->Sender, ev->Recipient, response.release()));
                     ev.Reset();
                 });
 
@@ -1592,7 +1592,7 @@ namespace {
                 auto* request = new TEvKqp::TEvListQueryCacheQueriesRequest();
                 request->Record.SetTenantName("/Root");
                 request->Record.SetFreeSpace(1024 * 1024);
-                runtime.Send(IEventHandle::Create(compileServiceId, edgeActor, request), 0);
+                runtime.Send(new IEventHandle(compileServiceId, edgeActor, request), 0);
 
                 auto response = runtime.GrabEdgeEvent<TEvKqp::TEvListQueryCacheQueriesResponse>(
                     edgeActor, TDuration::Seconds(5));

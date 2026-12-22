@@ -354,13 +354,13 @@ public:
     }
 
     void Acknowledge(const TWrite& write) {
-        Runtime.Send(IEventHandle::Create(write->Sender, PipeCache,
+        Runtime.Send(new IEventHandle(write->Sender, PipeCache,
             NEvents::TDataEvents::TEvWriteResult::BuildCompleted(write->Get()->TabletId).release(), 0, write->Cookie));
         Execute();
     }
 
     void SendWriteError(const TWrite& write, const NKikimrDataEvents::TEvWriteResult::EStatus& status) {
-        Runtime.Send(IEventHandle::Create(write->Sender, PipeCache,
+        Runtime.Send(new IEventHandle(write->Sender, PipeCache,
             NEvents::TDataEvents::TEvWriteResult::BuildError(
                 write->Get()->TabletId, /*txId*/ 0, status, "Shard is overloaded").release(),
             0, write->Cookie));
@@ -392,7 +392,7 @@ public:
             write->Get()->TabletId, /*txId*/ 0, NKikimrDataEvents::TEvWriteResult::STATUS_OVERLOADED,
             "Shard is overloaded");
         result->Record.SetOverloadSubscribed(sent->Record.GetOverloadSubscribe());
-        Runtime.Send(IEventHandle::Create(write->Sender, PipeCache, result.release(), 0, write->Cookie));
+        Runtime.Send(new IEventHandle(write->Sender, PipeCache, result.release(), 0, write->Cookie));
         Execute();
     }
 
@@ -400,7 +400,7 @@ public:
         const auto* sent = static_cast<NEvents::TDataEvents::TEvWrite*>(write->Get()->Ev.Get());
         // Mimics the shard's NotifyOverloadSubscribers for the acknowledged
         // subscription: TEvOverloadReady with the subscribed seqNo.
-        Runtime.Send(IEventHandle::Create(write->Sender, Edge,
+        Runtime.Send(new IEventHandle(write->Sender, Edge,
             new TEvDataShard::TEvOverloadReady(write->Get()->TabletId, sent->Record.GetOverloadSubscribe())));
         Execute();
     }
@@ -625,7 +625,7 @@ Y_UNIT_TEST_SUITE(KqpBufferWriteActor) {
             auto write = runtime.GrabEdgeEvent<TEvPipeCache::TEvForward>(pipe);
             UNIT_ASSERT(write);
             UNIT_ASSERT_VALUES_EQUAL(write->Get()->TabletId, ShardId);
-            runtime.Send(IEventHandle::Create(write->Sender, pipe,
+            runtime.Send(new IEventHandle(write->Sender, pipe,
                 NEvents::TDataEvents::TEvWriteResult::BuildCompleted(ShardId).release(), 0, write->Cookie));
         };
         TActorId waiter;
@@ -723,7 +723,7 @@ Y_UNIT_TEST_SUITE(KqpBufferWriteActor) {
             SendBufferFrame(runtime, edge, owner, {42}, true);
             auto request = runtime.GrabEdgeEvent<TEvPipeCache::TEvForward>(pipe);
             UNIT_ASSERT(request);
-            runtime.Send(IEventHandle::Create(request->Sender, pipe,
+            runtime.Send(new IEventHandle(request->Sender, pipe,
                 NEvents::TDataEvents::TEvWriteResult::BuildCompleted(ShardId).release(), 0, request->Cookie));
             runtime.WaitFor("write finished", [&] { return callbacks.Finished || !callbacks.Errors.Empty(); });
             UNIT_ASSERT_C(callbacks.Errors.Empty(), callbacks.Errors.ToOneLineString());
@@ -815,7 +815,7 @@ Y_UNIT_TEST_SUITE(KqpBufferWriteActor) {
 
         auto request = runtime.GrabEdgeEvent<TEvPipeCache::TEvForward>(pipe);
         UNIT_ASSERT(request);
-        runtime.Send(IEventHandle::Create(request->Sender, pipe,
+        runtime.Send(new IEventHandle(request->Sender, pipe,
             NEvents::TDataEvents::TEvWriteResult::BuildCompleted(ShardId).release(), 0, request->Cookie));
         runtime.WaitFor("closing ACK delivered after quota error", [&] { return replies.begin()->second == 3; });
         runtime.Send(owner, edge, NActors::NewEvent<TSinkOwner::TEvExecute>([](auto& sink, auto&) {
@@ -946,7 +946,7 @@ Y_UNIT_TEST_SUITE(KqpBufferWriteActor) {
         UNIT_ASSERT_VALUES_EQUAL(writeA->Get()->TabletId, ShardId);
         UNIT_ASSERT_VALUES_EQUAL(writeB->Get()->TabletId, OtherShardId);
         auto acknowledge = [&](const auto& write) {
-            runtime.Send(IEventHandle::Create(write->Sender, pipe,
+            runtime.Send(new IEventHandle(write->Sender, pipe,
                 NEvents::TDataEvents::TEvWriteResult::BuildCompleted(write->Get()->TabletId).release(), 0, write->Cookie));
         };
         runtime.WaitFor("both open producers receive their rows", [&] {
@@ -1107,7 +1107,7 @@ Y_UNIT_TEST_SUITE(KqpBufferWriteActor) {
         lock.SetHasWrites(true);
         *lock.AddWriteSeqNums() = operation.GetWriteSeqNum();
         // Delivery was uncertain: the original write can still ACK while resolving.
-        runtime.Send(IEventHandle::Create(write->Sender, pipe,
+        runtime.Send(new IEventHandle(write->Sender, pipe,
             TResult::BuildCompleted(ShardId, 0, lock).release(), 0, write->Cookie));
         runtime.WaitFor("ordinary write lock collected", [&] { return manager->GetLocks(ShardId).size() == 1; });
 
@@ -1142,7 +1142,7 @@ Y_UNIT_TEST_SUITE(KqpBufferWriteActor) {
         UNIT_ASSERT(locks.GetOp() == NKikimrDataEvents::TKqpLocks::Commit);
         UNIT_ASSERT_VALUES_EQUAL(locks.LocksSize(), 1);
         UNIT_ASSERT_VALUES_EQUAL(locks.GetLocks(0).GetLockId(), lock.GetLockId());
-        runtime.Send(IEventHandle::Create(commitWrite->Sender, pipe,
+        runtime.Send(new IEventHandle(commitWrite->Sender, pipe,
             TResult::BuildCompleted(ShardId, 99).release(), 0, commitWrite->Cookie));
         UNIT_ASSERT(runtime.GrabEdgeEvent<TEvKqpBuffer::TEvResult>(edge));
         UNIT_ASSERT(manager->IsTxFinished());
@@ -1197,7 +1197,7 @@ Y_UNIT_TEST_SUITE(KqpBufferWriteActor) {
         for (const auto& event : runtime.CaptureMailboxEvents(pipeCache.Hint(), pipeCache.NodeId())) {
             UNIT_ASSERT(event->GetTypeRewrite() != TEvPipeCache::EvForward);
         }
-        runtime.Send(IEventHandle::Create(writer, pipeCache,
+        runtime.Send(new IEventHandle(writer, pipeCache,
             NEvents::TDataEvents::TEvWriteResult::BuildCompleted(ShardId).release(), 0, rollbackWrite->Cookie));
         UNIT_ASSERT(runtime.GrabEdgeEvent<TEvKqpBuffer::TEvResult>(edge));
     }
@@ -1320,7 +1320,7 @@ Y_UNIT_TEST_SUITE(KqpBufferWriteActor) {
         lock.SetCounter(4);
         lock.SetHasWrites(true);
         *lock.AddWriteSeqNums() = record.GetOperations(0).GetWriteSeqNum();
-        runtime.Send(IEventHandle::Create(dataWrite->Sender, pipeCache,
+        runtime.Send(new IEventHandle(dataWrite->Sender, pipeCache,
             NEvents::TDataEvents::TEvWriteResult::BuildCompleted(ShardId, 0, lock).release(),
             0, dataWrite->Cookie));
         UNIT_ASSERT(runtime.GrabEdgeEvent<TEvKqpBuffer::TEvResult>(edge));
@@ -1378,7 +1378,7 @@ Y_UNIT_TEST_SUITE(KqpBufferWriteActor) {
             const auto& expected = committed.GetLocks().GetLocks(0);
             UNIT_ASSERT_VALUES_EQUAL(expected.GetCreatedOn(), ShardId);
             UNIT_ASSERT_VALUES_EQUAL(expected.GetWriteSeqNums(0).GetWriteSeqNum(), lock.GetWriteSeqNums(0).GetWriteSeqNum());
-            runtime.Send(IEventHandle::Create(commitWrite->Sender, pipeCache,
+            runtime.Send(new IEventHandle(commitWrite->Sender, pipeCache,
                 NEvents::TDataEvents::TEvWriteResult::BuildCompleted(ShardId, 99).release(), 0, commitWrite->Cookie));
             UNIT_ASSERT(runtime.GrabEdgeEvent<TEvKqpBuffer::TEvResult>(edge));
             UNIT_ASSERT(manager->IsTxFinished());
@@ -1458,7 +1458,7 @@ Y_UNIT_TEST_SUITE(KqpBufferWriteActor) {
             const auto& record = static_cast<const NEvents::TDataEvents::TEvWrite&>(*write->Get()->Ev).Record;
             UNIT_ASSERT_VALUES_EQUAL(record.GetLocks().LocksSize(), 1);
             UNIT_ASSERT_EQUAL(record.GetLocks().GetOp(), NKikimrDataEvents::TKqpLocks::Commit);
-            runtime.Send(IEventHandle::Create(write->Sender, pipeCache,
+            runtime.Send(new IEventHandle(write->Sender, pipeCache,
                 NEvents::TDataEvents::TEvWriteResult::BuildCompleted(ShardId, 99).release(), 0, write->Cookie));
             UNIT_ASSERT(runtime.GrabEdgeEvent<TEvKqpBuffer::TEvResult>(edge));
             UNIT_ASSERT(manager->IsTxFinished());
@@ -1612,7 +1612,7 @@ Y_UNIT_TEST_SUITE(KqpBufferWriteActor) {
             lock.SetSchemeShard(TableId.PathId.OwnerId);
             lock.SetPathId(TableId.PathId.LocalPathId);
             lock.SetHasWrites(true);
-            Runtime.Send(IEventHandle::Create(event->Sender, Pipe,
+            Runtime.Send(new IEventHandle(event->Sender, Pipe,
                 NEvents::TDataEvents::TEvWriteResult::BuildCompleted(shard, 0, lock).release(), 0, event->Cookie));
         }
 
@@ -1623,9 +1623,9 @@ Y_UNIT_TEST_SUITE(KqpBufferWriteActor) {
             auto overloaded = NEvents::TDataEvents::TEvWriteResult::BuildError(
                 shard, 0, NKikimrDataEvents::TEvWriteResult::STATUS_OVERLOADED, "Shard is overloaded");
             overloaded->Record.SetOverloadSubscribed(seqNo);
-            Runtime.Send(IEventHandle::Create(event->Sender, Pipe, overloaded.release(), 0, event->Cookie));
+            Runtime.Send(new IEventHandle(event->Sender, Pipe, overloaded.release(), 0, event->Cookie));
             CheckNoWrite();
-            Runtime.Send(IEventHandle::Create(event->Sender, Pipe, new TEvDataShard::TEvOverloadReady(shard, seqNo)));
+            Runtime.Send(new IEventHandle(event->Sender, Pipe, new TEvDataShard::TEvOverloadReady(shard, seqNo)));
         }
 
         void CompleteImmediateCommitWithLock() {
@@ -1640,7 +1640,7 @@ Y_UNIT_TEST_SUITE(KqpBufferWriteActor) {
             UNIT_ASSERT_VALUES_EQUAL(record.GetLocks().LocksSize(), 1);
             UNIT_ASSERT_VALUES_EQUAL(record.GetLocks().GetLocks(0).GetLockId(), 17);
             UNIT_ASSERT_VALUES_EQUAL(record.GetLocks().GetLocks(0).GetDataShard(), ShardId);
-            Runtime.Send(IEventHandle::Create(final->Sender, Pipe,
+            Runtime.Send(new IEventHandle(final->Sender, Pipe,
                 NEvents::TDataEvents::TEvWriteResult::BuildCompleted(ShardId, 99).release(), 0, final->Cookie));
             UNIT_ASSERT(Runtime.GrabEdgeEvent<TEvKqpBuffer::TEvResult>(Edge));
             UNIT_ASSERT(Manager->IsTxFinished());
@@ -1911,7 +1911,7 @@ Y_UNIT_TEST_SUITE(KqpBufferWriteActor) {
             }
             UNIT_ASSERT(bytes > limit);
             if (!Distributed) {
-                fixture.Runtime.Send(IEventHandle::Create(ev->Sender, fixture.Pipe,
+                fixture.Runtime.Send(new IEventHandle(ev->Sender, fixture.Pipe,
                     NEvents::TDataEvents::TEvWriteResult::BuildCompleted(shard, 0).release(), 0, ev->Cookie));
                 UNIT_ASSERT(fixture.Runtime.GrabEdgeEvent<TEvKqpBuffer::TEvResult>(fixture.Edge));
             }
@@ -2058,7 +2058,7 @@ Y_UNIT_TEST_SUITE(KqpBufferWriteActor) {
             auto result = TEvWriteResult::BuildCompleted(shard, record.GetTxId());
             result->AddTxLock(lockTxId, shard, 3, 4, TableId.PathId.OwnerId, TableId.PathId.LocalPathId, true,
                 seqNum.GetWriterIndex(), seqNum.GetWriteSeqNum());
-            runtime.Send(IEventHandle::Create(write->Sender, pipeCache, result.release(), 0, write->Cookie));
+            runtime.Send(new IEventHandle(write->Sender, pipeCache, result.release(), 0, write->Cookie));
         };
 
         TCallbacks firstCallbacks;
@@ -2212,7 +2212,7 @@ Y_UNIT_TEST_SUITE(KqpBufferWriteActor) {
             auto result = TEvWriteResult::BuildCompleted(shard, 0);
             result->AddTxLock(lockTxId, shard, 3, 4, table.PathId.OwnerId, table.PathId.LocalPathId, true,
                 seqNum.GetWriterIndex(), seqNum.GetWriteSeqNum());
-            runtime.Send(IEventHandle::Create(write->Sender, pipeCache, result.release(), 0, write->Cookie));
+            runtime.Send(new IEventHandle(write->Sender, pipeCache, result.release(), 0, write->Cookie));
         };
 
         acknowledgeWrite(otherWrite, otherTable);
@@ -2251,21 +2251,21 @@ Y_UNIT_TEST_SUITE(KqpBufferWriteActor) {
                 UNIT_ASSERT_VALUES_EQUAL(rows.GetRowCount(), 1u);
                 UNIT_ASSERT_VALUES_EQUAL(rows.GetCell(0, 0).AsValue<ui64>(), 4u);
             }
-            auto result = THolder<TEvWriteResult>(NActors::NewEvent<TEvWriteResult>());
+            auto result = MakeHolder<TEvWriteResult>();
             result->Record.SetOrigin(shard);
             result->Record.SetTxId(commitTxId);
             result->Record.SetStatus(NKikimrDataEvents::TEvWriteResult::STATUS_PREPARED);
             result->Record.SetMinStep(100);
             result->Record.SetMaxStep(200);
             result->Record.AddDomainCoordinators(777);
-            runtime.Send(IEventHandle::Create(write->Sender, pipeCache, result.Release(), 0, write->Cookie));
+            runtime.Send(new IEventHandle(write->Sender, pipeCache, result.Release(), 0, write->Cookie));
         }
         const auto proposal = runtime.GrabEdgeEvent<TEvPipeCache::TEvForward>(pipeCache);
         UNIT_ASSERT(proposal);
         UNIT_ASSERT_VALUES_EQUAL(proposal->Get()->Ev->Type(), TEvTxProxy::TEvProposeTransaction::EventType);
         for (const auto& [shard, delivery] : prepared) {
             const auto& [recipient, cookie] = delivery;
-            runtime.Send(IEventHandle::Create(recipient, pipeCache,
+            runtime.Send(new IEventHandle(recipient, pipeCache,
                 TEvWriteResult::BuildCompleted(shard, commitTxId).release(), 0, cookie));
         }
         UNIT_ASSERT(runtime.GrabEdgeEvent<TEvKqpBuffer::TEvResult>(edge));

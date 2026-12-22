@@ -30,7 +30,7 @@ inline TEvKqp::TEvListQueryCacheQueriesResponse::TPtr ListQueryCache(
     auto request = MakeHolder<TEvKqp::TEvListQueryCacheQueriesRequest>();
     request->Record.SetTenantName(tenant);
     request->Record.SetFreeSpace(1024 * 1024);
-    runtime.Send(NActors::IEventHandle::Create(service, edge, request.Release()), nodeIndex);
+    runtime.Send(new NActors::IEventHandle(service, edge, request.Release()), nodeIndex);
     auto response = runtime.GrabEdgeEvent<TEvKqp::TEvListQueryCacheQueriesResponse>(edge, TDuration::Seconds(5));
     UNIT_ASSERT_C(response, "No query cache response from node " << nodeIndex);
     return response;

@@ -1513,7 +1513,7 @@ order by SessionId;)", "%Y-%m-%d %H:%M:%S %Z", sessionsSet.front().GetId().data(
                     runtime.Send(IEventHandle::Create(ev->Sender, ev->Recipient,
                         NActors::NewEvent<TEvInterconnect::TEvNodeDisconnected>(deadNodeId), 0, ev->Cookie));
                 } else {
-                    runtime.Send(IEventHandle::Create(ev->Sender, ev->Recipient,
+                    runtime.Send(new IEventHandle(ev->Sender, ev->Recipient,
                         new TEvents::TEvUndelivered(TEvKqp::TEvListQueryCacheQueriesRequest::EventType,
                             TEvents::TEvUndelivered::Disconnected), 0, ev->Cookie));
                 }
@@ -1573,7 +1573,7 @@ order by SessionId;)", "%Y-%m-%d %H:%M:%S %Z", sessionsSet.front().GetId().data(
                     return;
                 }
                 ++failedRequests;
-                runtime.Send(IEventHandle::Create(ev->Sender, ev->Recipient,
+                runtime.Send(new IEventHandle(ev->Sender, ev->Recipient,
                     new TEvents::TEvUndelivered(TEvKqp::TEvListQueryCacheQueriesRequest::EventType,
                         TEvents::TEvUndelivered::Disconnected), 0, ev->Cookie));
                 ev.Reset();
@@ -1877,7 +1877,7 @@ order by SessionId;)", "%Y-%m-%d %H:%M:%S %Z", sessionsSet.front().GetId().data(
         req->Record.SetTenantName("/Root/some-db");
         req->Record.SetFreeSpace(1024 * 1024);
 
-        runtime.Send(IEventHandle::Create(compileServiceId, edgeActor, req.release()), 0);
+        runtime.Send(new IEventHandle(compileServiceId, edgeActor, req.release()), 0);
 
         auto response = runtime.GrabEdgeEvent<NKikimr::NKqp::TEvKqp::TEvListQueryCacheQueriesResponse>(
             edgeActor, TDuration::Seconds(5));
@@ -1921,7 +1921,7 @@ order by SessionId;)", "%Y-%m-%d %H:%M:%S %Z", sessionsSet.front().GetId().data(
                 auto request = MakeHolder<TEvKqp::TEvListQueryCacheQueriesRequest>();
                 request->Record.SetTenantName(database);
                 request->Record.SetFreeSpace(1024 * 1024);
-                runtime.Send(IEventHandle::Create(serviceId, edge, request.Release()), nodeIndex);
+                runtime.Send(new IEventHandle(serviceId, edge, request.Release()), nodeIndex);
                 auto response = runtime.GrabEdgeEvent<TEvKqp::TEvListQueryCacheQueriesResponse>(edge, TDuration::Seconds(5));
                 UNIT_ASSERT(response);
                 const auto& record = response->Get()->Record;

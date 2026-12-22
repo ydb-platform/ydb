@@ -70,7 +70,7 @@ TString CreateSession(TTestActorRuntime* runtime, const TActorId& kqpProxy, cons
                       const TString& database = {}) {
     auto request = MakeHolder<TEvKqp::TEvCreateSessionRequest>();
     request->Record.MutableRequest()->SetDatabase(database);
-    runtime->Send(IEventHandle::Create(kqpProxy, sender, request.Release()));
+    runtime->Send(new IEventHandle(kqpProxy, sender, request.Release()));
     auto reply = runtime->GrabEdgeEventRethrow<TEvKqp::TEvCreateSessionResponse>(sender);
     auto record = reply->Get()->Record;
     UNIT_ASSERT_VALUES_EQUAL(record.GetYdbStatus(), Ydb::StatusIds::SUCCESS);
@@ -327,7 +327,7 @@ Y_UNIT_TEST_SUITE(KqpProxy) {
         runtime.RegisterService(WM::MakeServiceId(runtime.GetNodeId()), workload);
         const auto sessionId = CreateSession(&runtime, proxy, sender, "/Root");
 
-        runtime.Send(IEventHandle::Create(proxy, sender, MakeWmQuery(sessionId, "SELECT 1;").Release(), 0, 101));
+        runtime.Send(new IEventHandle(proxy, sender, MakeWmQuery(sessionId, "SELECT 1;").Release(), 0, 101));
         auto placement = runtime.GrabEdgeEvent<WM::TEvPlaceRequestIntoPool>(workload);
         auto oldUpdater = placement->Get()->WmSessionUpdater;
         UNIT_ASSERT(oldUpdater);
@@ -356,7 +356,7 @@ Y_UNIT_TEST_SUITE(KqpProxy) {
             }
             return TTestActorRuntime::EEventAction::PROCESS;
         });
-        runtime.Send(IEventHandle::Create(proxy, replacementSender,
+        runtime.Send(new IEventHandle(proxy, replacementSender,
             MakeWmQuery(sessionId, "SELECT 2;").Release(), 0, 202));
         runtime.WaitFor("replacement request rejected while cleanup is pending", [&] { return bool(heldBusy); });
         UNIT_ASSERT(replacementUpdater);
@@ -392,7 +392,7 @@ Y_UNIT_TEST_SUITE(KqpProxy) {
         const auto workload = runtime.AllocateEdgeActor(1);
         runtime.RegisterService(WM::MakeServiceId(runtime.GetNodeId(1)), workload, 1);
         const auto sessionId = CreateSession(&runtime, MakeKqpProxyID(runtime.GetNodeId(1)), sender, "/Root");
-        runtime.Send(IEventHandle::Create(MakeKqpProxyID(runtime.GetNodeId()), sender,
+        runtime.Send(new IEventHandle(MakeKqpProxyID(runtime.GetNodeId()), sender,
             MakeWmQuery(sessionId, "SELECT 1;").Release(), 0, 101));
         auto placement = runtime.GrabEdgeEvent<WM::TEvPlaceRequestIntoPool>(workload);
         for (auto state : {EState::PENDING, EState::DELAYED, EState::NONE}) {
@@ -818,7 +818,7 @@ Y_UNIT_TEST_SUITE(KqpProxy) {
                 auto ev = MakeHolder<NKqp::TEvKqp::TEvPingSessionRequest>();
                 ev->Record.MutableRequest()->SetSessionId(sessionId);
                 ev->Record.MutableRequest()->SetTimeoutMs(1);
-                runtime->Send(IEventHandle::Create(kqpProxy1, sender, ev.Release()));
+                runtime->Send(new IEventHandle(kqpProxy1, sender, ev.Release()));
 
                 TAutoPtr<IEventHandle> handle;
                 auto reply = runtime->GrabEdgeEventRethrow<TEvKqp::TEvPingSessionResponse>(handle);
@@ -1082,7 +1082,7 @@ Y_UNIT_TEST_SUITE(KqpProxy) {
 
             auto closeEv = MakeHolder<TEvKqp::TEvCloseSessionRequest>();
             closeEv->Record.MutableRequest()->SetSessionId(sessionId);
-            runtime->Send(IEventHandle::Create(kqpProxy, sender, closeEv.Release()));
+            runtime->Send(new IEventHandle(kqpProxy, sender, closeEv.Release()));
         }
 
         double elapsed = timer.Passed();

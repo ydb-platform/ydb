@@ -15447,7 +15447,7 @@ Y_UNIT_TEST_SUITE(KqpScheme) {
 
         runtime.Send(MakeTabletResolverID(), edgeActor, NActors::NewEvent<TEvTabletResolver::TEvForward>(
             Tests::SchemeRoot,
-            IEventHandle::Create(TActorId(), edgeActor, new TEvents::TEvPoisonPill())));
+            new IEventHandle(TActorId(), edgeActor, new TEvents::TEvPoisonPill())));
         runtime.Send(MakeTabletResolverID(), TActorId(), NActors::NewEvent<TEvTabletResolver::TEvTabletProblem>(Tests::SchemeRoot, TActorId()));
 
         // Check delete first directory

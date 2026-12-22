@@ -5508,7 +5508,7 @@ CREATE TABLE TestTable (
             split.AddSourceTabletId(splitShard);
             split.AddSplitBoundary()->MutableKeyPrefix()->AddTuple()->MutableOptional()->SetUint32(10u);
 
-            runtime.Send(IEventHandle::Create(MakeTxProxyID(), edgeActor, request.Release()), 0, true);
+            runtime.Send(new IEventHandle(MakeTxProxyID(), edgeActor, request.Release()), 0, true);
             auto response = runtime.GrabEdgeEventRethrow<TEvTxUserProxy::TEvProposeTransactionStatus>(edgeActor);
             if (response->Get()->Record.GetStatus() == TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecInProgress) {
                 splitTxId = response->Get()->Record.GetTxId();

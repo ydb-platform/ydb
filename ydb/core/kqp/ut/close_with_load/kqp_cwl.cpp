@@ -157,7 +157,7 @@ Y_UNIT_TEST_SUITE(KqpService) {
             if (!abortSent &&
                 ev->GetTypeRewrite() == NYql::NDq::TEvDqCompute::TEvState::EventType) {
                 abortSent = true;
-                ev = IEventHandle::Create(ev->Recipient, ev->Sender,
+                ev = new IEventHandle(ev->Recipient, ev->Sender,
                     new TEvKqp::TEvAbortExecution(
                         NYql::NDqProto::StatusIds::CANCELLED, NYql::TIssues()));
             }
@@ -198,7 +198,7 @@ Y_UNIT_TEST_SUITE(KqpService) {
         {
             auto close = std::make_unique<TEvKqp::TEvCloseSessionRequest>();
             close->Record.MutableRequest()->SetSessionId(TString(session.GetId()));
-            runtime->Send(IEventHandle::Create(sessionActorId, TActorId(), close.release()));
+            runtime->Send(new IEventHandle(sessionActorId, TActorId(), close.release()));
         }
 
         // Now release the held rollback response.
@@ -343,7 +343,7 @@ Y_UNIT_TEST_SUITE(KqpService) {
         UNIT_ASSERT_VALUES_EQUAL(atLimit.GetStatus(), EStatus::OVERLOADED);
 
         runtime->SetObserverFunc(TTestActorRuntime::DefaultObserverFunc);
-        runtime->Send(IEventHandle::Create(
+        runtime->Send(new IEventHandle(
             proxyId,
             sessionActorId,
             new TEvents::TEvUndelivered(
@@ -368,7 +368,7 @@ Y_UNIT_TEST_SUITE(KqpService) {
         for (ui32 i = 0; i < 2; ++i) {
             auto create = MakeHolder<TEvKqp::TEvCreateSessionRequest>();
             create->Record.MutableRequest()->SetDatabase("/Root");
-            runtime->Send(IEventHandle::Create(proxy, sender, create.Release()));
+            runtime->Send(new IEventHandle(proxy, sender, create.Release()));
             auto created = runtime->GrabEdgeEventRethrow<TEvKqp::TEvCreateSessionResponse>(sender);
             UNIT_ASSERT_VALUES_EQUAL(created->Get()->Record.GetYdbStatus(), Ydb::StatusIds::SUCCESS);
             sessions.push_back(created->Get()->Record.GetResponse().GetSessionId());
@@ -378,7 +378,7 @@ Y_UNIT_TEST_SUITE(KqpService) {
             auto ping = MakeHolder<TEvKqp::TEvPingSessionRequest>();
             ping->Record.MutableRequest()->SetSessionId(sessions.back());
             ActorIdToProto(rpc, ping->Record.MutableRequest()->MutableExtSessionCtrlActorId());
-            runtime->Send(IEventHandle::Create(proxy, rpc, ping.Release()), 1);
+            runtime->Send(new IEventHandle(proxy, rpc, ping.Release()), 1);
             auto attached = runtime->GrabEdgeEventRethrow<TEvKqp::TEvPingSessionResponse>(rpc);
             UNIT_ASSERT_VALUES_EQUAL(attached->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS);
         }
@@ -405,13 +405,13 @@ Y_UNIT_TEST_SUITE(KqpService) {
             worker = {};
             auto close = MakeHolder<TEvKqp::TEvCloseSessionRequest>();
             close->Record.MutableRequest()->SetSessionId(sessions[i]);
-            runtime->Send(IEventHandle::Create(proxy, sender, close.Release()));
+            runtime->Send(new IEventHandle(proxy, sender, close.Release()));
             TDispatchOptions opts;
             opts.FinalEvents.emplace_back([&](IEventHandle&) { return bool{worker}; });
             UNIT_ASSERT(runtime->DispatchEvents(opts, TDuration::Seconds(5)));
 
             // Exercise removal by worker id, as on an undelivered idle close.
-            runtime->Send(IEventHandle::Create(proxyActor, worker, new TEvents::TEvUndelivered(
+            runtime->Send(new IEventHandle(proxyActor, worker, new TEvents::TEvUndelivered(
                 TEvKqp::TEvCloseSessionRequest::EventType, TEvents::TEvUndelivered::ReasonActorUnknown)));
             auto closed = runtime->GrabEdgeEventRethrow<TEvKqp::TEvCloseSessionResponse>(
                 rpcActors[i], TDuration::Seconds(5));
@@ -495,7 +495,7 @@ Y_UNIT_TEST_SUITE(KqpService) {
         const bool repliedToUndelivered = replied;
         if (!repliedToUndelivered) {
             // Bound the negative control: release the SDK call even with the old handler.
-            runtime->Send(IEventHandle::Create(executer, runtime->AllocateEdgeActor(),
+            runtime->Send(new IEventHandle(executer, runtime->AllocateEdgeActor(),
                 new TEvKqp::TEvAbortExecution(NYql::NDqProto::StatusIds::TIMEOUT, "Test cleanup")));
         }
         auto result = runtime->WaitFuture(future);

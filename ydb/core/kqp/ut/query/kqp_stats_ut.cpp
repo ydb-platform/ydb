@@ -461,7 +461,7 @@ Y_UNIT_TEST_TWIN(PathAliasesInvalidateCompilationCache, CompileCacheV2) {
         auto notification = MakeHolder<NConsole::TEvConsole::TEvConfigNotificationRequest>();
         *notification->Record.MutableConfig()->MutableTableServiceConfig() = *config;
         notification->PathNormalizer = std::move(normalizer);
-        runtime.Send(IEventHandle::Create(service, edge, notification.Release()));
+        runtime.Send(new IEventHandle(service, edge, notification.Release()));
         UNIT_ASSERT(runtime.GrabEdgeEvent<NConsole::TEvConsole::TEvConfigNotificationResponse>(edge, TDuration::Seconds(30)));
     };
 
@@ -526,7 +526,7 @@ Y_UNIT_TEST_TWIN(InFlightCompileResultDroppedFromCacheOnConfigChange, CompileCac
             newConfig.GetResourceManager().GetMkqlHeavyProgramMemoryLimit() + ++configDelta);
         auto notification = MakeHolder<NConsole::TEvConsole::TEvConfigNotificationRequest>();
         *notification->Record.MutableConfig()->MutableTableServiceConfig() = newConfig;
-        runtime.Send(IEventHandle::Create(service, edge, notification.Release()));
+        runtime.Send(new IEventHandle(service, edge, notification.Release()));
         UNIT_ASSERT(runtime.GrabEdgeEvent<NConsole::TEvConsole::TEvConfigNotificationResponse>(edge, TDuration::Seconds(30)));
     };
 

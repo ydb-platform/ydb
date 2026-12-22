@@ -110,7 +110,7 @@ Y_UNIT_TEST_SUITE(TKqpQueryTrace) {
         if (level) {
             traceId = NWilson::TTraceId::NewTraceId(level, 4095);
         }
-        runtime.Send(IEventHandle::Create(NKqp::MakeKqpProxyID(runtime.GetNodeId(proxyNode)), sender,
+        runtime.Send(new IEventHandle(NKqp::MakeKqpProxyID(runtime.GetNodeId(proxyNode)), sender,
             request.Release(), 0, 0, nullptr, std::move(traceId)));
         while (true) {
             TAutoPtr<IEventHandle> handle;
@@ -125,7 +125,7 @@ Y_UNIT_TEST_SUITE(TKqpQueryTrace) {
             const auto& data = std::get<NKqp::TEvKqpExecuter::TEvStreamData*>(replies)->Record;
             auto ack = MakeHolder<NKqp::TEvKqpExecuter::TEvStreamDataAck>(data.GetSeqNo(), data.GetChannelId());
             ack->Record.SetFreeSpace(1 << 20);
-            runtime.Send(IEventHandle::Create(handle->Sender, sender, ack.Release()));
+            runtime.Send(new IEventHandle(handle->Sender, sender, ack.Release()));
         }
     }
 
@@ -146,7 +146,7 @@ Y_UNIT_TEST_SUITE(TKqpQueryTrace) {
     }
 
     TString CreateSession(TTestActorRuntime& runtime, TActorId sender, NKikimrKqp::EQueryType type) {
-        runtime.Send(IEventHandle::Create(NKqp::MakeKqpProxyID(runtime.GetNodeId()), sender,
+        runtime.Send(new IEventHandle(NKqp::MakeKqpProxyID(runtime.GetNodeId()), sender,
             new NKqp::TEvKqp::TEvCreateSessionRequest()));
         auto created = runtime.GrabEdgeEventRethrow<NKqp::TEvKqp::TEvCreateSessionResponse>(sender);
         UNIT_ASSERT_VALUES_EQUAL(created->Get()->Record.GetYdbStatus(), Ydb::StatusIds::SUCCESS);
@@ -156,7 +156,7 @@ Y_UNIT_TEST_SUITE(TKqpQueryTrace) {
             auto& request = *attach->Record.MutableRequest();
             request.SetSessionId(sessionId);
             ActorIdToProto(sender, request.MutableExtSessionCtrlActorId());
-            runtime.Send(IEventHandle::Create(NKqp::MakeKqpProxyID(runtime.GetNodeId()), sender,
+            runtime.Send(new IEventHandle(NKqp::MakeKqpProxyID(runtime.GetNodeId()), sender,
                 attach.Release()));
             auto attached = runtime.GrabEdgeEventRethrow<NKqp::TEvKqp::TEvPingSessionResponse>(sender);
             UNIT_ASSERT_VALUES_EQUAL(attached->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS);
@@ -1412,7 +1412,7 @@ Y_UNIT_TEST_SUITE(TKqpQueryTrace) {
                     const auto& data = std::get<NKqp::TEvKqpExecuter::TEvStreamData*>(replies)->Record;
                     auto ack = MakeHolder<NKqp::TEvKqpExecuter::TEvStreamDataAck>(data.GetSeqNo(), data.GetChannelId());
                     ack->Record.SetFreeSpace(1 << 20);
-                    runtime.Send(IEventHandle::Create(handle->Sender, handle->Recipient, ack.Release()));
+                    runtime.Send(new IEventHandle(handle->Sender, handle->Recipient, ack.Release()));
                 }
                 runtime.SimulateSleep(TDuration::Seconds(1));
                 UNIT_ASSERT_VALUES_EQUAL(metadataRequests, 1u);
@@ -1550,7 +1550,7 @@ Y_UNIT_TEST_SUITE(TKqpQueryTrace) {
                     "rejected_before_query_state");
             }
             runtime.SetEventFilter(std::move(previous));
-            runtime.Send(IEventHandle::Create(compile->Sender, firstSender, new NGRpcService::TEvClientLost()), 0, true);
+            runtime.Send(new IEventHandle(compile->Sender, firstSender, new NGRpcService::TEvClientLost()), 0, true);
             const auto response = runtime.GrabEdgeEventRethrow<NKqp::TEvKqp::TEvQueryResponse>(firstSender);
             UNIT_ASSERT_VALUES_EQUAL(response->Get()->Record.GetYdbStatus(), Ydb::StatusIds::CANCELLED);
         }
@@ -1621,7 +1621,7 @@ Y_UNIT_TEST_SUITE(TKqpQueryTrace) {
                 auto error = NEvents::TDataEvents::TEvWriteResult::BuildError(result->Record.GetOrigin(),
                     result->Record.GetTxId(), NKikimrDataEvents::TEvWriteResult::STATUS_DISK_GROUP_OUT_OF_SPACE,
                     "injected commit failure");
-                runtime.Send(IEventHandle::Create(ev->Recipient, ev->Sender, error.release(), 0, ev->Cookie));
+                runtime.Send(new IEventHandle(ev->Recipient, ev->Sender, error.release(), 0, ev->Cookie));
                 injected = true;
                 return true;
             }
@@ -2193,14 +2193,14 @@ Y_UNIT_TEST_SUITE(TKqpQueryTrace) {
                 }
                 return previous ? previous(rt, ev) : false;
             });
-            runtime.Send(IEventHandle::Create(NKqp::MakeKqpProxyID(runtime.GetNodeId()), sender,
+            runtime.Send(new IEventHandle(NKqp::MakeKqpProxyID(runtime.GetNodeId()), sender,
                 makeRequest().Release(), 0, 0, nullptr, NWilson::TTraceId::NewTraceId(15, 4095)));
             TDispatchOptions blocked;
             blocked.FinalEvents.emplace_back([&](IEventHandle&) { return bool(blockedSnapshot); });
             runtime.DispatchEvents(blocked);
             runtime.SetEventFilter(std::move(previous));
             UNIT_ASSERT(snapshotForwarded);
-            runtime.Send(IEventHandle::Create(blockedSnapshot->Recipient, sender, new NGRpcService::TEvClientLost()));
+            runtime.Send(new IEventHandle(blockedSnapshot->Recipient, sender, new NGRpcService::TEvClientLost()));
             const auto cancelled = runtime.GrabEdgeEventRethrow<NKqp::TEvKqp::TEvQueryResponse>(sender);
             UNIT_ASSERT_VALUES_EQUAL(cancelled->Get()->Record.GetYdbStatus(), Ydb::StatusIds::CANCELLED);
             runtime.SimulateSleep(TDuration::Seconds(1));
@@ -2228,7 +2228,7 @@ Y_UNIT_TEST_SUITE(TKqpQueryTrace) {
             bool tracing, ui32 requestNode) {
         ClearUploader(*uploader);
 
-        runtime.Send(IEventHandle::Create(NKqp::MakeKqpProxyID(runtime.GetNodeId(0)), sender,
+        runtime.Send(new IEventHandle(NKqp::MakeKqpProxyID(runtime.GetNodeId(0)), sender,
             new NKqp::TEvKqp::TEvCreateSessionRequest()));
         auto createSession = runtime.GrabEdgeEventRethrow<NKqp::TEvKqp::TEvCreateSessionResponse>(sender);
         UNIT_ASSERT_VALUES_EQUAL(createSession->Get()->Record.GetYdbStatus(), Ydb::StatusIds::SUCCESS);
@@ -2262,7 +2262,7 @@ Y_UNIT_TEST_SUITE(TKqpQueryTrace) {
         runtime.DispatchEvents(compileBlocked);
         runtime.SetEventFilter(std::move(previousFilter));
 
-        runtime.Send(IEventHandle::Create(sessionActor, sender,
+        runtime.Send(new IEventHandle(sessionActor, sender,
             new NGRpcService::TEvClientLost()));
         runtime.SimulateSleep(TDuration::Seconds(1));
 
@@ -2281,7 +2281,7 @@ Y_UNIT_TEST_SUITE(TKqpQueryTrace) {
         list->Record.AddColumns(1);
         list->Record.AddColumns(3);
         list->Record.AddColumns(4);
-        runtime.Send(IEventHandle::Create(NKqp::MakeKqpProxyID(runtime.GetNodeId(0)), sender,
+        runtime.Send(new IEventHandle(NKqp::MakeKqpProxyID(runtime.GetNodeId(0)), sender,
             list.Release()));
         const auto sessions = runtime.GrabEdgeEventRethrow<NKqp::TEvKqp::TEvListSessionsResponse>(sender);
         const TString sessionId = createSession->Get()->Record.GetResponse().GetSessionId();
@@ -2308,7 +2308,7 @@ Y_UNIT_TEST_SUITE(TKqpQueryTrace) {
                 auto list = MakeHolder<NKqp::TEvKqp::TEvListSessionsRequest>();
                 list->Record.SetFreeSpace(1000000);
                 list->Record.AddColumns(1);
-                runtime.Send(IEventHandle::Create(NKqp::MakeKqpProxyID(runtime.GetNodeId(0)),
+                runtime.Send(new IEventHandle(NKqp::MakeKqpProxyID(runtime.GetNodeId(0)),
                     sender, list.Release()));
                 const auto sessions = runtime.GrabEdgeEventRethrow<NKqp::TEvKqp::TEvListSessionsResponse>(sender);
                 UNIT_ASSERT_C(std::ranges::none_of(sessions->Get()->Record.GetSessions(),

@@ -170,7 +170,7 @@ Y_UNIT_TEST_SUITE(KqpBatchPEA) {
             if (runtime.FindActorName(ev->GetRecipientRewrite()) == "KQP_PARTITIONED_EXECUTER") {
                 // There is only one sender of abort execution in this state: SessionActor, but it does not matter
                 auto abort = TEvKqp::TEvAbortExecution::Aborted("Test abort execution");
-                runtime.Send(IEventHandle::Create(ev->Recipient, ev->Sender, abort.Release()));
+                runtime.Send(new IEventHandle(ev->Recipient, ev->Sender, abort.Release()));
 
                 // Drop the event to stay in the PrepareState and get abort execution
                 ev.Reset();
@@ -269,7 +269,7 @@ Y_UNIT_TEST_SUITE(KqpBatchPEA) {
                 // Send abort to the PartitionedExecuterActor while the executer actors are not finished yet
                 if (!abortSent) {
                     auto abort = TEvKqp::TEvAbortExecution::Aborted("Test abort before any response");
-                    runtime.Send(IEventHandle::Create(*partitionedId, ev->Recipient, abort.Release()));
+                    runtime.Send(new IEventHandle(*partitionedId, ev->Recipient, abort.Release()));
                     abortSent = true;
                 }
 
@@ -343,7 +343,7 @@ Y_UNIT_TEST_SUITE(KqpBatchPEA) {
                 // Send abort to the PartitionedExecuterActor while half of the ExecuterActors are not finished
                 if (!abortSent) {
                     auto abort = TEvKqp::TEvAbortExecution::Aborted("Test abort after partial completion");
-                    runtime.Send(IEventHandle::Create(*partitionedId, ev->Recipient, abort.Release()));
+                    runtime.Send(new IEventHandle(*partitionedId, ev->Recipient, abort.Release()));
                     abortSent = true;
                 }
 
@@ -418,7 +418,7 @@ Y_UNIT_TEST_SUITE(KqpBatchPEA) {
                     // 1. From PartitionedExecuterActor or SessionActor (parents, do not forward the event)
                     // 2. From some compute actors (the event forwards to the parent)
                     auto abort = MakeHolder<TEvKqp::TEvAbortExecution>(NYql::NDqProto::StatusIds::TIMEOUT, "Test child executer abort", NYql::TIssues{});
-                    runtime.Send(IEventHandle::Create(ev->Recipient, MakeSchemeCacheID(), abort.Release()));
+                    runtime.Send(new IEventHandle(ev->Recipient, MakeSchemeCacheID(), abort.Release()));
                 }
 
                 // Events are dropped to freeze the execution
@@ -503,7 +503,7 @@ Y_UNIT_TEST_SUITE(KqpBatchPEA) {
 
         // Send abort to partitioned executer while responses are delayed
         auto abort = TEvKqp::TEvAbortExecution::Aborted("Test abort before delayed responses");
-        runtime.Send(IEventHandle::Create(*partitionedId, MakeSchemeCacheID(), abort.Release()));
+        runtime.Send(new IEventHandle(*partitionedId, MakeSchemeCacheID(), abort.Release()));
 
         // Disable capture and send delayed responses
         enableCapture = false;
@@ -672,7 +672,7 @@ Y_UNIT_TEST_SUITE(KqpBatchPEA) {
 
         // Send abort to partitioned executer while delayed events are captured
         auto abort = TEvKqp::TEvAbortExecution::Aborted("Test abort during retry");
-        runtime.Send(IEventHandle::Create(*partitionedId, MakeSchemeCacheID(), abort.Release()));
+        runtime.Send(new IEventHandle(*partitionedId, MakeSchemeCacheID(), abort.Release()));
 
         // Disable capture and send delayed events
         enableCapture = false;
@@ -1012,7 +1012,7 @@ Y_UNIT_TEST_SUITE(KqpBatchPEA) {
                 // Send abort to the PartitionedExecuterActor while the executer actors are not finished yet
                 if (!abortSent) {
                     auto abort = TEvKqp::TEvAbortExecution::Aborted("Test abort before any response");
-                    runtime.Send(IEventHandle::Create(*partitionedId, MakeSchemeCacheID(), abort.Release()));
+                    runtime.Send(new IEventHandle(*partitionedId, MakeSchemeCacheID(), abort.Release()));
                     abortSent = true;
                 }
 
@@ -1049,7 +1049,7 @@ Y_UNIT_TEST_SUITE(KqpBatchPEA) {
 
         // Send second abort to the PartitionedExecuterActor while it is in the AbortState
         auto abort = TEvKqp::TEvAbortExecution::Aborted("Test double abort");
-        runtime.Send(IEventHandle::Create(*partitionedId, MakeSchemeCacheID(), abort.Release()));
+        runtime.Send(new IEventHandle(*partitionedId, MakeSchemeCacheID(), abort.Release()));
 
         // Disable capture and send abort events
         enableCapture = false;
@@ -1110,7 +1110,7 @@ Y_UNIT_TEST_SUITE(KqpBatchPEA) {
                 // Send abort to the PartitionedExecuterActor while the executer actors are not finished yet
                 if (!abortSent) {
                     auto abort = TEvKqp::TEvAbortExecution::Aborted("Test abort before any response");
-                    runtime.Send(IEventHandle::Create(*partitionedId, MakeSchemeCacheID(), abort.Release()));
+                    runtime.Send(new IEventHandle(*partitionedId, MakeSchemeCacheID(), abort.Release()));
                     abortSent = true;
                 }
 
@@ -1148,7 +1148,7 @@ Y_UNIT_TEST_SUITE(KqpBatchPEA) {
         // Send second abort to the PartitionedExecuterActor while it is in the AbortState
         // from the child ExecuterActor (!!!)
         auto abort = TEvKqp::TEvAbortExecution::Aborted("Test double abort");
-        runtime.Send(IEventHandle::Create(*partitionedId, *executerIds.begin(), abort.Release()));
+        runtime.Send(new IEventHandle(*partitionedId, *executerIds.begin(), abort.Release()));
 
         // Disable capture and send abort events
         enableCapture = false;
@@ -1209,7 +1209,7 @@ Y_UNIT_TEST_SUITE(KqpBatchPEA) {
                 // Send abort to the PartitionedExecuterActor while the executer actors are not finished yet
                 if (!abortSent) {
                     auto abort = TEvKqp::TEvAbortExecution::Aborted("Test abort before any response");
-                    runtime.Send(IEventHandle::Create(*partitionedId, MakeSchemeCacheID(), abort.Release()));
+                    runtime.Send(new IEventHandle(*partitionedId, MakeSchemeCacheID(), abort.Release()));
                     abortSent = true;
                 }
 

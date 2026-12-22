@@ -1918,7 +1918,7 @@ Y_UNIT_TEST_SUITE(KqpNotNullColumns) {
             auto request = MakeHolder<TEvTxUserProxy::TEvNavigate>();
             request->Record.MutableDescribePath()->SetPath(path);
             request->Record.MutableDescribePath()->MutableOptions()->SetShowPrivateTable(true);
-            runtime.Send(IEventHandle::Create(MakeTxProxyID(), sender, request.Release()));
+            runtime.Send(new IEventHandle(MakeTxProxyID(), sender, request.Release()));
             auto reply = runtime.GrabEdgeEventRethrow<NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResult>(handle);
 
             return *reply->MutableRecord();

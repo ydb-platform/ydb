@@ -136,7 +136,7 @@ void TestLateRemoteTaskStart(ui32 channelVersion, ELateRemoteTaskStart outcome) 
     UNIT_ASSERT_VALUES_EQUAL(start.GetTasks(0).GetDqChannelVersion(), channelVersion);
 
     // The local actor reports a failure through the same path as a failing query expression.
-    runtime.Send(IEventHandle::Create(localComputeActor, executer, new TEvKqp::TEvAbortExecution(failureStatus, failureMessage)),
+    runtime.Send(new IEventHandle(localComputeActor, executer, new TEvKqp::TEvAbortExecution(failureStatus, failureMessage)),
         executer.NodeId() - runtime.GetFirstNodeId(), true);
     runtime.WaitFor("executer waiting for compute actors to shut down", [&] { return bool(shutdownDeadline); }, TDuration::Seconds(5));
 
@@ -157,14 +157,14 @@ void TestLateRemoteTaskStart(ui32 channelVersion, ELateRemoteTaskStart outcome) 
                 notStarted->SetRequestId(heldRequest->Cookie);
                 notStarted->SetReason(reason);
             }
-            runtime.Send(IEventHandle::Create(executer, heldRequest->Recipient, reply.Release(), 0, heldRequest->Cookie),
+            runtime.Send(new IEventHandle(executer, heldRequest->Recipient, reply.Release(), 0, heldRequest->Cookie),
                 remoteNodeIndex, true);
             break;
         }
         case ELateRemoteTaskStart::Undelivered: {
             auto reply = MakeHolder<TEvents::TEvUndelivered>(TEvKqpNode::TEvStartKqpTasksRequest::EventType,
                 TEvents::TEvUndelivered::ReasonActorUnknown);
-            runtime.Send(IEventHandle::Create(executer, heldRequest->Recipient, reply.Release(), 0, heldRequest->Cookie),
+            runtime.Send(new IEventHandle(executer, heldRequest->Recipient, reply.Release(), 0, heldRequest->Cookie),
                 remoteNodeIndex, true);
             break;
         }
@@ -231,7 +231,7 @@ Y_UNIT_TEST_SUITE(KqpExecuter) {
             failed->SetReason(NKikimrKqp::TEvStartKqpTasksResponse::INTERNAL_ERROR);
             failed->SetRequestId(request->Cookie);
         }
-        runtime.Send(IEventHandle::Create(executer, request->Recipient, reply.Release(), 0, request->Cookie), nodeIndex, true);
+        runtime.Send(new IEventHandle(executer, request->Recipient, reply.Release(), 0, request->Cookie), nodeIndex, true);
 
         auto abort = runtime.GrabEdgeEventRethrow<TEvKqp::TEvAbortExecution>(computeActor, TDuration::MilliSeconds(100));
         UNIT_ASSERT_C(abort, "The executer must abort the actor from the mixed start reply");
@@ -243,7 +243,7 @@ Y_UNIT_TEST_SUITE(KqpExecuter) {
         auto state = MakeHolder<NYql::NDq::TEvDqCompute::TEvState>();
         state->Record.SetTaskId(tasks[0].GetId());
         state->Record.SetState(NYql::NDqProto::COMPUTE_STATE_FAILURE);
-        runtime.Send(IEventHandle::Create(executer, computeActor, state.Release()), nodeIndex, true);
+        runtime.Send(new IEventHandle(executer, computeActor, state.Release()), nodeIndex, true);
         auto result = runtime.GrabEdgeEventRethrow<TEvKqp::TEvQueryResponse>(client, TDuration::MilliSeconds(100));
         UNIT_ASSERT_C(result, "The executer waited for tasks that never started");
         UNIT_ASSERT_VALUES_EQUAL(result->Get()->Record.GetYdbStatus(), Ydb::StatusIds::INTERNAL_ERROR);
@@ -278,7 +278,7 @@ Y_UNIT_TEST_SUITE(KqpExecuter) {
                 ++queries;
                 executerId = ev->Sender;
                 auto* abortExecution = new TEvKqp::TEvAbortExecution(NYql::NDqProto::StatusIds::UNSPECIFIED, NYql::TIssues());
-                runtime.Send(IEventHandle::Create(ev->Sender, targetId, abortExecution));
+                runtime.Send(new IEventHandle(ev->Sender, targetId, abortExecution));
             }
 
             if (ev->GetTypeRewrite() == NActors::TEvents::TEvPoison::EventType && ev->Sender == executerId && ev->Recipient == executerId) {
@@ -362,7 +362,7 @@ Y_UNIT_TEST_SUITE(KqpExecuter) {
                     resp->Record.SetFreeSpace(100_MB);
                 }
 
-                runtime.Send(IEventHandle::Create(ev->Sender, sender, resp.Release()));
+                runtime.Send(new IEventHandle(ev->Sender, sender, resp.Release()));
                 return TTestActorRuntime::EEventAction::DROP;
             }
             return TTestActorRuntime::EEventAction::PROCESS;
@@ -393,7 +393,7 @@ Y_UNIT_TEST_SUITE(KqpExecuter) {
         auto resumeAck = MakeHolder<TEvKqpExecuter::TEvStreamDataAck>(0, 0);
         resumeAck->Record.SetEnough(false);
         resumeAck->Record.SetFreeSpace(100_MB);
-        runtime.Send(IEventHandle::Create(executerId, sender, resumeAck.Release()));
+        runtime.Send(new IEventHandle(executerId, sender, resumeAck.Release()));
 
         auto reply = runtime.GrabEdgeEventRethrow<TEvKqp::TEvQueryResponse>(streamSender);
         UNIT_ASSERT_VALUES_EQUAL_C(reply->Get()->Record.GetYdbStatus(), Ydb::StatusIds::SUCCESS,
@@ -569,7 +569,7 @@ Y_UNIT_TEST_SUITE(KqpExecuter) {
         const auto nodeIndex = request->GetRecipientRewrite().NodeId() - runtime.GetFirstNodeId();
         auto undelivered = MakeHolder<TEvents::TEvUndelivered>(TEvKqpNode::TEvStartKqpTasksRequest::EventType,
             TEvents::TEvUndelivered::ReasonActorUnknown);
-        runtime.Send(IEventHandle::Create(request->Sender, request->Recipient, undelivered.Release(), 0, request->Cookie),
+        runtime.Send(new IEventHandle(request->Sender, request->Recipient, undelivered.Release(), 0, request->Cookie),
             nodeIndex, true);
 
         auto reply = runtime.GrabEdgeEventRethrow<TEvKqp::TEvQueryResponse>(client, TDuration::Seconds(5));

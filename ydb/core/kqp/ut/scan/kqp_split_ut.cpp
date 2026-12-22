@@ -39,7 +39,7 @@ Y_UNIT_TEST_SUITE(KqpSplit) {
             sender = runtime.AllocateEdgeActor();
         }
 
-        runtime.Send(IEventHandle::Create(MakeTxProxyID(), sender, request.Release()), 0, viaActorSystem);
+        runtime.Send(new IEventHandle(MakeTxProxyID(), sender, request.Release()), 0, viaActorSystem);
         auto ev = runtime.GrabEdgeEventRethrow<TEvTxUserProxy::TEvProposeTransactionStatus>(sender);
         Cerr << (TStringBuilder() << "scheme op " << ev->Get()->Record.ShortDebugString()) << Endl;
         UNIT_ASSERT_VALUES_EQUAL(ev->Get()->Record.GetStatus(), expectedStatus);
@@ -355,7 +355,7 @@ Y_UNIT_TEST_SUITE(KqpSplit) {
                 auto resp = MakeHolder<NKqp::TEvKqpExecuter::TEvStreamDataAck>(record.GetSeqNo(), record.GetChannelId());
                 resp->Record.SetEnough(false);
                 // Queue the ACK to avoid re-entering the executer while the event filter holds the runtime mutex.
-                runtime->SendAsync(IEventHandle::Create(ev->Sender, sender, resp.Release()));
+                runtime->SendAsync(new IEventHandle(ev->Sender, sender, resp.Release()));
                 return true;
             }
             if (ev->GetTypeRewrite() == NKqp::TEvKqp::TEvQueryResponse::EventType) {
@@ -904,7 +904,7 @@ Y_UNIT_TEST_SUITE(KqpSplit) {
         stopped->Record.SetContinuationToken(token.SerializeAsString());
         // The exhausted reader cannot advance while its ACK is held. The retry
         // cancels it; discard that ACK and allow ACKs for the replacement reader.
-        setup.Runtime->Send(IEventHandle::Create(reader, shard, stopped.Release()));
+        setup.Runtime->Send(new IEventHandle(reader, shard, stopped.Release()));
         blockedAcks.Stop();
         setup.AssertSuccess();
         AssertSamplingKeys(setup, 10);
@@ -969,7 +969,7 @@ Y_UNIT_TEST_SUITE(KqpSplit) {
                 *record.MutableSnapshot() = ev->Get()->Record.GetSnapshot();
                 record.MutableSamplingStats();
                 record.SetContinuationToken(token.SerializeAsString());
-                setup.Runtime->Send(IEventHandle::Create(ev->Sender, ev->GetRecipientRewrite(), reply.Release()));
+                setup.Runtime->Send(new IEventHandle(ev->Sender, ev->GetRecipientRewrite(), reply.Release()));
                 initialRead = std::move(ev);
             } else {
                 UNIT_ASSERT(ev->Get()->Record.GetSampling().HasContinuation());
@@ -993,7 +993,7 @@ Y_UNIT_TEST_SUITE(KqpSplit) {
         stopped->Record.SetSeqNo(2);
         stopped->Record.MutableStatus()->SetCode(Ydb::StatusIds::NOT_FOUND);
         stopped->Record.SetContinuationToken(token.SerializeAsString());
-        setup.Runtime->Send(IEventHandle::Create(initialRead->Sender, initialRead->GetRecipientRewrite(), stopped.Release()));
+        setup.Runtime->Send(new IEventHandle(initialRead->Sender, initialRead->GetRecipientRewrite(), stopped.Release()));
         blockedAcks.Stop();
         setup.AssertSuccess();
         AssertSamplingKeys(setup, 5, 5);

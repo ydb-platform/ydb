@@ -258,7 +258,7 @@ public:
         request->Record.MutableConfig()->MutableTableServiceConfig()->MutableResourceManager()->CopyFrom(config);
 
         auto edge = Runtime->AllocateEdgeActor();
-        Runtime->Send(IEventHandle::Create(ResourceManagers.front(), edge, request.Release()), 0, true);
+        Runtime->Send(new IEventHandle(ResourceManagers.front(), edge, request.Release()), 0, true);
         Runtime->GrabEdgeEvent<NConsole::TEvConsole::TEvConfigNotificationResponse>(edge);
     }
 
@@ -1255,7 +1255,7 @@ void KqpRm::SpillingPercentReconfigure() {
         config->CopyFrom(MakeKqpResourceManagerConfig());
         config->SetSpillingPercent(spillingPercent);
         const TActorId edge = Runtime->AllocateEdgeActor();
-        Runtime->Send(IEventHandle::Create(ResourceManagers.front(), edge, request.Release()));
+        Runtime->Send(new IEventHandle(ResourceManagers.front(), edge, request.Release()));
         Runtime->GrabEdgeEvent<NConsole::TEvConsole::TEvConfigNotificationResponse>(edge);
     };
 
@@ -1836,7 +1836,7 @@ void KqpRm::NodesMembership() {
     CheckSnapshot(1, {{1000, 100}, {1000, 100}}, rm_second);
 
     const TActorId edge = Runtime->AllocateEdgeActor(1);
-    Runtime->Send(IEventHandle::Create(
+    Runtime->Send(new IEventHandle(
         ResourceManagers[1], edge, new TEvents::TEvPoison, IEventHandle::FlagTrackDelivery, 0),
         1, false);
 
@@ -2877,7 +2877,7 @@ void KqpRm::ArenaStoppedAfterRmPoison() {
     AssertResourceManagerStats(rm_second, 900, 99);
 
     const TActorId edge = Runtime->AllocateEdgeActor(1);
-    Runtime->Send(IEventHandle::Create(
+    Runtime->Send(new IEventHandle(
         ResourceManagers[1], edge, new TEvents::TEvPoison, IEventHandle::FlagTrackDelivery, 0),
         1, false);
 
@@ -2961,7 +2961,7 @@ void KqpRm::ArenaDeficitRetriedOnQueueLimitRaise() {
     limit->SetMemory(100'000);
     auto configure = MakeHolder<TEvResourceBroker::TEvConfigure>();
     configure->Record.CopyFrom(brokerConfig);
-    Runtime->Send(IEventHandle::Create(ResourceBrokers[0], Runtime->AllocateEdgeActor(), configure.Release()));
+    Runtime->Send(new IEventHandle(ResourceBrokers[0], Runtime->AllocateEdgeActor(), configure.Release()));
     TDispatchOptions pushed;
     pushed.FinalEvents.emplace_back(TEvResourceBroker::EvConfigResponse, 1);
     UNIT_ASSERT(Runtime->DispatchEvents(pushed));
@@ -3286,7 +3286,7 @@ void KqpRm::ArenaDefaultsAgainstASmallQueue() {
     brokerConfig.MutableResourceLimit()->AddResource(queue);
     auto configure = MakeHolder<TEvResourceBroker::TEvConfigure>();
     configure->Record.CopyFrom(brokerConfig);
-    Runtime->Send(IEventHandle::Create(ResourceBrokers[0], Runtime->AllocateEdgeActor(), configure.Release()));
+    Runtime->Send(new IEventHandle(ResourceBrokers[0], Runtime->AllocateEdgeActor(), configure.Release()));
     TDispatchOptions pushed;
     pushed.FinalEvents.emplace_back(TEvResourceBroker::EvConfigResponse, 1);
     UNIT_ASSERT(Runtime->DispatchEvents(pushed));

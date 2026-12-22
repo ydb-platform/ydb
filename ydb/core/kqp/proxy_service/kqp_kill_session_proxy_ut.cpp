@@ -34,7 +34,7 @@ public:
         auto request = MakeHolder<TEvKqp::TEvCreateSessionRequest>();
         request->Record.MutableRequest()->SetDatabase("/Root");
         request->Record.SetUserSID(sid);
-        Runtime->Send(IEventHandle::Create(Proxy(nodeIndex), Sender, request.Release()));
+        Runtime->Send(new IEventHandle(Proxy(nodeIndex), Sender, request.Release()));
         auto response = Runtime->GrabEdgeEventRethrow<TEvKqp::TEvCreateSessionResponse>(Sender);
         UNIT_ASSERT_VALUES_EQUAL(response->Get()->Record.GetYdbStatus(), Ydb::StatusIds::SUCCESS);
         return response->Get()->Record.GetResponse().GetSessionId();
@@ -52,7 +52,7 @@ public:
         NACLibProto::TUserToken token;
         token.SetUserSID(sid);
         record.SetUserToken(token.SerializeAsString());
-        Runtime->Send(IEventHandle::Create(Proxy(), Sender, request.Release(), 0, cookie));
+        Runtime->Send(new IEventHandle(Proxy(), Sender, request.Release(), 0, cookie));
     }
 
     NKikimrKqp::TEvKillSessionResponse ExpectKill(ui64 cookie, Ydb::StatusIds::StatusCode status) {
@@ -71,7 +71,7 @@ public:
     void ExpectSessionAlive(const TString& sessionId, ui32 nodeIndex) {
         auto request = MakeHolder<TEvKqp::TEvPingSessionRequest>();
         request->Record.MutableRequest()->SetSessionId(sessionId);
-        Runtime->Send(IEventHandle::Create(Proxy(nodeIndex), Sender, request.Release()));
+        Runtime->Send(new IEventHandle(Proxy(nodeIndex), Sender, request.Release()));
         auto response = Runtime->GrabEdgeEventRethrow<TEvKqp::TEvPingSessionResponse>(Sender);
         UNIT_ASSERT_VALUES_EQUAL(response->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS);
     }
@@ -187,7 +187,7 @@ Y_UNIT_TEST_SUITE(KqpKillSessionProxy) {
         malformed->Record.SetDatabase("/Root");
         malformed->Record.SetUserToken("not a serialized user token");
         malformed->Record.SetCanKillAnySession(true);
-        fixture.Runtime->Send(IEventHandle::Create(fixture.Proxy(), fixture.Sender, malformed.Release(), 0, 3));
+        fixture.Runtime->Send(new IEventHandle(fixture.Proxy(), fixture.Sender, malformed.Release(), 0, 3));
         fixture.ExpectKill(3, Ydb::StatusIds::UNAUTHORIZED);
 
         fixture.Kill(sessionId, 4);
@@ -243,7 +243,7 @@ Y_UNIT_TEST_SUITE(KqpKillSessionProxy) {
         auto attach = MakeHolder<TEvKqp::TEvPingSessionRequest>();
         attach->Record.MutableRequest()->SetSessionId(attachedSession);
         ActorIdToProto(remoteRpc, attach->Record.MutableRequest()->MutableExtSessionCtrlActorId());
-        fixture.Runtime->Send(IEventHandle::Create(fixture.Proxy(), remoteRpc, attach.Release()), 1, true);
+        fixture.Runtime->Send(new IEventHandle(fixture.Proxy(), remoteRpc, attach.Release()), 1, true);
         auto attached = fixture.Runtime->GrabEdgeEventRethrow<TEvKqp::TEvPingSessionResponse>(remoteRpc);
         UNIT_ASSERT_VALUES_EQUAL(attached->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS);
 
@@ -314,7 +314,7 @@ Y_UNIT_TEST_SUITE(KqpKillSessionProxy) {
             });
         fixture.Kill(sessionId, 42);
         fixture.Runtime->WaitFor("forwarded KILL", [&] { return bool(forwarded); }, TDuration::Seconds(5));
-        fixture.Runtime->Send(IEventHandle::Create(forwarded->Sender, fixture.Proxy(1),
+        fixture.Runtime->Send(new IEventHandle(forwarded->Sender, fixture.Proxy(1),
             new TEvents::TEvUndelivered(TEvKqp::TEvKillSessionRequest::EventType,
                 TEvents::TEvUndelivered::ReasonActorUnknown)));
         const auto result = fixture.ExpectKill(42, Ydb::StatusIds::UNAVAILABLE);

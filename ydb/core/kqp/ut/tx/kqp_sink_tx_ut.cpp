@@ -115,7 +115,7 @@ Y_UNIT_TEST_SUITE(KqpSinkTx) {
             if (subscribe) {
                 result->Record.SetOverloadSubscribed(record.GetOverloadSubscribe());
             }
-            runtime.Send(IEventHandle::Create(write->Sender, write->GetRecipientRewrite(), result.release(), 0, write->Cookie));
+            runtime.Send(new IEventHandle(write->Sender, write->GetRecipientRewrite(), result.release(), 0, write->Cookie));
         };
 
         TEvPipeCache::TEvForward::TPtr lateWrite;
@@ -144,7 +144,7 @@ Y_UNIT_TEST_SUITE(KqpSinkTx) {
             const auto otherShard = otherWrite->Get()->TabletId;
             const auto& otherRecord = static_cast<const TEvWrite&>(*otherWrite->Get()->Ev).Record;
             reject(otherWrite, /* subscribe */ true);
-            runtime.Send(IEventHandle::Create(writer, otherWrite->GetRecipientRewrite(),
+            runtime.Send(new IEventHandle(writer, otherWrite->GetRecipientRewrite(),
                 new TEvDataShard::TEvOverloadReady(otherShard, otherRecord.GetOverloadSubscribe())));
             runtime.WaitFor("other shard retries while resolve is pending", [&] {
                 return !writes.empty() || future.IsReady();
@@ -572,7 +572,7 @@ Y_UNIT_TEST_SUITE(KqpSinkTx) {
             auto rejected = TWriteResult::BuildError(shardId, record.GetTxId(),
                 NKikimrDataEvents::TEvWriteResult::STATUS_OVERLOADED, "Test overload");
             rejected->Record.SetOverloadSubscribed(overloadSeqNo);
-            runtime.Send(IEventHandle::Create(writer, ev->GetRecipientRewrite(), rejected.release(), 0, ev->Cookie), 0, true);
+            runtime.Send(new IEventHandle(writer, ev->GetRecipientRewrite(), rejected.release(), 0, ev->Cookie), 0, true);
             ev.Reset();
         });
 
@@ -608,7 +608,7 @@ Y_UNIT_TEST_SUITE(KqpSinkTx) {
         UNIT_ASSERT_VALUES_EQUAL(prepareSends.at(firstShard), 1);
         UNIT_ASSERT_VALUES_EQUAL(prepareSends.at(overloadedShard), 1);
 
-        runtime.Send(IEventHandle::Create(writer, {},
+        runtime.Send(new IEventHandle(writer, {},
             new TEvDataShard::TEvOverloadReady(overloadedShard, overloadSeqNo)), 0, true);
         auto result = runtime.WaitFuture(query, TDuration::Seconds(30));
         UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
@@ -1418,7 +1418,7 @@ Y_UNIT_TEST_SUITE(KqpSinkTx) {
                     {
                         auto again = std::make_unique<NEvents::TDataEvents::TEvWriteResult>();
                         again->Record = record;
-                        runtime.Send(IEventHandle::Create(ev->GetRecipientRewrite(), ev->Sender,
+                        runtime.Send(new IEventHandle(ev->GetRecipientRewrite(), ev->Sender,
                             again.release(), 0, ev->Cookie));
                         ++answeredTwice;
                     }
@@ -1845,7 +1845,7 @@ Y_UNIT_TEST_SUITE(KqpSinkTx) {
             desc.AddSourceTabletId(sourceTablet);
             desc.AddSplitBoundary()->MutableKeyPrefix()->AddTuple()->MutableOptional()->SetUint32(splitKey);
 
-            runtime.Send(IEventHandle::Create(MakeTxProxyID(), sender, request.Release()), 0, true);
+            runtime.Send(new IEventHandle(MakeTxProxyID(), sender, request.Release()), 0, true);
             auto ev = runtime.GrabEdgeEventRethrow<TEvTxUserProxy::TEvProposeTransactionStatus>(sender);
             if (ev->Get()->Record.GetStatus() == TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecInProgress) {
                 return ev->Get()->Record.GetTxId();
@@ -1890,7 +1890,7 @@ Y_UNIT_TEST_SUITE(KqpSinkTx) {
                 desc.AddSourceTabletId(tabletId);
             }
 
-            runtime.Send(IEventHandle::Create(MakeTxProxyID(), sender, request.Release()), 0, true);
+            runtime.Send(new IEventHandle(MakeTxProxyID(), sender, request.Release()), 0, true);
             auto ev = runtime.GrabEdgeEventRethrow<TEvTxUserProxy::TEvProposeTransactionStatus>(sender);
             if (ev->Get()->Record.GetStatus() == TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecInProgress) {
                 return ev->Get()->Record.GetTxId();
@@ -2529,10 +2529,10 @@ Y_UNIT_TEST_SUITE(KqpSinkTx) {
             auto lateError = NEvents::TDataEvents::TEvWriteResult::BuildError(
                 splitShard, 0, NKikimrDataEvents::TEvWriteResult::STATUS_INTERNAL_ERROR,
                 "late result for a shard removed by a reroute");
-            runtime.Send(IEventHandle::Create(
+            runtime.Send(new IEventHandle(
                 writeActorId, writeActorId, lateError.release(), /*flags*/ 0, /*cookie*/ 1));
             auto lateCompleted = NEvents::TDataEvents::TEvWriteResult::BuildCompleted(splitShard);
-            runtime.Send(IEventHandle::Create(
+            runtime.Send(new IEventHandle(
                 writeActorId, writeActorId, lateCompleted.release(), /*flags*/ 0, /*cookie*/ 1));
 
             // Release the held re-routed batch: the write proceeds to the new shard
@@ -5188,10 +5188,10 @@ Y_UNIT_TEST_SUITE(KqpSinkTx) {
             auto lateError = NEvents::TDataEvents::TEvWriteResult::BuildError(
                 splitShard, 0, NKikimrDataEvents::TEvWriteResult::STATUS_INTERNAL_ERROR,
                 "late result for a shard removed by a reroute");
-            runtime.Send(IEventHandle::Create(
+            runtime.Send(new IEventHandle(
                 writeActorId, writeActorId, lateError.release(), /*flags*/ 0, /*cookie*/ 1));
             auto lateCompleted = NEvents::TDataEvents::TEvWriteResult::BuildCompleted(splitShard);
-            runtime.Send(IEventHandle::Create(
+            runtime.Send(new IEventHandle(
                 writeActorId, writeActorId, lateCompleted.release(), /*flags*/ 0, /*cookie*/ 1));
 
             // Release the held re-routed batch: the write proceeds to the new shard

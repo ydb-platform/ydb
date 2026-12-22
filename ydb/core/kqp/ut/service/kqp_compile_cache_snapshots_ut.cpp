@@ -663,7 +663,7 @@ Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
         auto& config = *change->Record.MutableConfig()->MutableTableServiceConfig();
         config = f.Kikimr.GetTestServer().GetSettings().AppConfig->GetTableServiceConfig();
         config.SetEnableKqpScanQuerySourceRead(!config.GetEnableKqpScanQuerySourceRead());
-        f.Runtime.Send(IEventHandle::Create(f.ServiceActor, f.Edge, change.Release()));
+        f.Runtime.Send(new IEventHandle(f.ServiceActor, f.Edge, change.Release()));
         UNIT_ASSERT(f.Runtime.GrabEdgeEvent<NConsole::TEvConsole::TEvConfigNotificationResponse>(f.Edge, TDuration::Seconds(30)));
         f.Release();
 

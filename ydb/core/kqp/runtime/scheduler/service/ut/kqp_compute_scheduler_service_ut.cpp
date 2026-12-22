@@ -861,7 +861,7 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerService) {
         auto request = MakeHolder<NConsole::TEvConsole::TEvConfigNotificationRequest>();
         request->Record.MutableConfig()->MutableFeatureFlags()->SetEnableResourcePoolsScheduler(false);
         const TActorId sender = runtime.AllocateEdgeActor();
-        runtime.Send(IEventHandle::Create(service, sender, request.Release()), 0, true);
+        runtime.Send(new IEventHandle(service, sender, request.Release()), 0, true);
         runtime.GrabEdgeEvent<NConsole::TEvConsole::TEvConfigNotificationResponse>(sender);
 
         UNIT_ASSERT_VALUES_EQUAL(scheduler->IsEnabled(), MemoryEnabled);

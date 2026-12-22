@@ -1142,7 +1142,7 @@ Y_UNIT_TEST_SUITE(KqpLimits) {
                 }
                 if (!executerId) {
                     executerId = ev->Recipient;
-                    ev = IEventHandle::Create(ev->Recipient, ev->Sender,
+                    ev = new IEventHandle(ev->Recipient, ev->Sender,
                             new NKikimr::NKqp::TEvKqp::TEvAbortExecution(NYql::NDqProto::StatusIds::UNSPECIFIED, NYql::TIssues()));
                 } else if (terminal && dropTerminalStates) {
                     return TTestActorRuntime::EEventAction::DROP;

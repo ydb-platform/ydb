@@ -254,7 +254,7 @@ Y_UNIT_TEST_SUITE(KqpService) {
         auto close = std::make_unique<TEvKqp::TEvCloseSessionRequest>();
         close->Record.MutableRequest()->SetSessionId(TString(session.GetId()));
         auto sender = kikimr.GetTestServer().GetRuntime()->AllocateEdgeActor();
-        runtime->Send(IEventHandle::Create(MakeKqpProxyID(kikimr.GetTestServer().GetRuntime()->GetNodeId(0)), sender, close.release()));
+        runtime->Send(new IEventHandle(MakeKqpProxyID(kikimr.GetTestServer().GetRuntime()->GetNodeId(0)), sender, close.release()));
 
         auto result = kikimr.GetTestServer().GetRuntime()->WaitFuture(future);
         UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::CANCELLED, result.GetIssues().ToString());
@@ -379,7 +379,7 @@ Y_UNIT_TEST_SUITE(KqpService) {
         auto close = std::make_unique<TEvKqp::TEvCloseSessionRequest>();
         close->Record.MutableRequest()->SetSessionId(TString(session.GetId()));
         auto sender = runtime->AllocateEdgeActor();
-        runtime->Send(IEventHandle::Create(MakeKqpProxyID(runtime->GetNodeId(0)), sender, close.release()));
+        runtime->Send(new IEventHandle(MakeKqpProxyID(runtime->GetNodeId(0)), sender, close.release()));
 
         auto result = runtime->WaitFuture(future);
         UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::CANCELLED, result.GetIssues().ToString());
@@ -1122,7 +1122,7 @@ struct TDictCase {
                     TEvKqpNode::TEvStartKqpTasksRequest::EventType,
                     TEvents::TEvUndelivered::ReasonActorUnknown);
                 auto senderNodeIndex = ev->Recipient.NodeId() - runtime.GetNodeId(0);
-                runtime.Send(IEventHandle::Create(ev->Sender, ev->Recipient, undeliveredEv, 0, ev->Cookie),
+                runtime.Send(new IEventHandle(ev->Sender, ev->Recipient, undeliveredEv, 0, ev->Cookie),
                     senderNodeIndex, true);
                 return TTestActorRuntime::EEventAction::DROP;
             }

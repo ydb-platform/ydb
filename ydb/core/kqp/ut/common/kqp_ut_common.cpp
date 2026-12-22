@@ -63,7 +63,7 @@ void RestartSchemeShardAndSyncCache(TTestActorRuntime& runtime, const TString& t
     const auto [newPipe, newGeneration] = connect(TDuration::Seconds(30));
     UNIT_ASSERT_C(newGeneration > oldGeneration,
         "SchemeShard generation did not change after restart: " << oldGeneration);
-    runtime.Send(IEventHandle::Create(newPipe, sender, new TEvents::TEvPoisonPill()));
+    runtime.Send(new IEventHandle(newPipe, sender, new TEvents::TEvPoisonPill()));
 
     auto request = MakeHolder<NSchemeCache::TSchemeCacheNavigate>();
     auto& entry = request->ResultSet.emplace_back();
@@ -1746,7 +1746,7 @@ THolder<NSchemeCache::TSchemeCacheNavigate> Navigate(TTestActorRuntime& runtime,
     auto request = MakeHolder<TEvTxUserProxy::TEvNavigate>();
     request->Record.MutableDescribePath()->SetPath(path);
     request->Record.MutableDescribePath()->MutableOptions()->SetShowPrivateTable(true);
-    runtime.Send(IEventHandle::Create(MakeTxProxyID(), sender, request.Release()));
+    runtime.Send(new IEventHandle(MakeTxProxyID(), sender, request.Release()));
     auto reply = runtime.GrabEdgeEventRethrow<NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResult>(handle);
 
     return *reply->MutableRecord();

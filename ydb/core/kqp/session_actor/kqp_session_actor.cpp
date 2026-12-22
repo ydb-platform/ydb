@@ -368,7 +368,7 @@ public:
         }
         QueryState->RequestEv->DisablePgCompatibility = QueryState->GetDisablePgCompatibility();
         WorkerStatsMode = QueryState->GetStatsMode();
-        TlsActivationContext->Send(IEventHandle::Create(*WorkerId, SelfId(), QueryState->RequestEv.release(), ev->Flags, ev->Cookie,
+        TlsActivationContext->Send(new IEventHandle(*WorkerId, SelfId(), QueryState->RequestEv.release(), ev->Flags, ev->Cookie,
                     nullptr, QueryState->KqpSessionSpan.GetTraceId()));
         Become(&TKqpSessionActor::ExecuteState);
     }
@@ -1932,7 +1932,7 @@ public:
 
     void ReplyPrepareResult() {
         YQL_ENSURE(QueryState);
-        QueryResponse = NActors::MakeEventUnique<TEvKqp::TEvQueryResponse>();
+        QueryResponse = std::make_unique<TEvKqp::TEvQueryResponse>();
         FillCompileStatus(QueryState->CompileResult, QueryResponse->Record);
 
         auto ru = NRuCalc::CpuTimeToUnit(TDuration::MicroSeconds(QueryState->CompileStats.CpuTimeUs));
@@ -3560,7 +3560,7 @@ public:
 
     void ReplySuccess() {
         YQL_ENSURE(QueryState);
-        auto resEv = NActors::MakeEventUnique<TEvKqp::TEvQueryResponse>();
+        auto resEv = std::make_unique<TEvKqp::TEvQueryResponse>();
         auto *record = &resEv->Record;
         auto *response = record->MutableResponse();
 
@@ -3718,7 +3718,7 @@ public:
 
     void ReplyQueryCompileError() {
         YQL_ENSURE(QueryState);
-        QueryResponse = NActors::MakeEventUnique<TEvKqp::TEvQueryResponse>();
+        QueryResponse = std::make_unique<TEvKqp::TEvQueryResponse>();
         FillCompileStatus(QueryState->CompileResult, QueryResponse->Record);
 
         auto txId = TTxId();
@@ -3752,7 +3752,7 @@ public:
     }
 
     void ReplySplitError(TEvKqp::TEvSplitResponse* ev) {
-        QueryResponse = NActors::MakeEventUnique<TEvKqp::TEvQueryResponse>();
+        QueryResponse = std::make_unique<TEvKqp::TEvQueryResponse>();
         auto& record = QueryResponse->Record;
 
         record.SetYdbStatus(ev->Status);
@@ -3781,7 +3781,7 @@ public:
             {"msg", message},
             {"proxyRequestId", proxyRequestId},
             {"traceId", TraceId()});
-        auto response = NActors::MakeEventUnique<TEvKqp::TEvQueryResponse>();
+        auto response = std::make_unique<TEvKqp::TEvQueryResponse>();
         response->Record.SetYdbStatus(ydbStatus);
         if (request->TraceId) {
             response->Record.SetRejectionStage(NKikimrKqp::TEvQueryResponse::REJECTION_STAGE_SESSION);
@@ -3804,7 +3804,7 @@ public:
     }
 
     void ReplyResolveError(const TEvKqpExecuter::TEvTableResolveStatus& ev) {
-        QueryResponse = NActors::MakeEventUnique<TEvKqp::TEvQueryResponse>();
+        QueryResponse = std::make_unique<TEvKqp::TEvQueryResponse>();
         auto& record = QueryResponse->Record;
 
         record.SetYdbStatus(ev.Status);
@@ -3824,7 +3824,7 @@ public:
     }
 
     void ReplyResolveError(const NShardResolver::TEvShardsResolveStatus& ev) {
-        QueryResponse = NActors::MakeEventUnique<TEvKqp::TEvQueryResponse>();
+        QueryResponse = std::make_unique<TEvKqp::TEvQueryResponse>();
         auto& record = QueryResponse->Record;
 
         record.SetYdbStatus(ev.Status);
@@ -4240,7 +4240,7 @@ public:
             {"traceId", TraceId()});
 
         if (QueryState && !QueryResponse) {
-            QueryResponse = NActors::MakeEventUnique<TEvKqp::TEvQueryResponse>();
+            QueryResponse = std::make_unique<TEvKqp::TEvQueryResponse>();
             QueryResponse->Record.SetYdbStatus(Ydb::StatusIds::CANCELLED);
         }
         if (QueryResponse) {
@@ -4300,7 +4300,7 @@ public:
             {"status", ydbStatus},
             {"issues", issues ? Join(", ", *issues) : TString()},
             {"traceId", TraceId()});
-        QueryResponse = NActors::MakeEventUnique<TEvKqp::TEvQueryResponse>();
+        QueryResponse = std::make_unique<TEvKqp::TEvQueryResponse>();
         QueryResponse->Record.SetYdbStatus(ydbStatus);
 
         auto* response = QueryResponse->Record.MutableResponse();

@@ -1066,8 +1066,15 @@ class Validator(_Validator):
         super(Validator, self).__init__(schema, format_checker=format_checker)
 
 
-def default_validator():
-    return Validator(copy.deepcopy(TEMPLATE_SCHEMA))
+def default_validator(nbs_enums=None):
+    """Apply optional {section: {field: enum_names}} constraints to both nbs and nbs_control."""
+    schema = copy.deepcopy(TEMPLATE_SCHEMA)
+    for section, fields in (nbs_enums or {}).items():
+        constraints = {field: {"type": "string", "enum": list(names)} for field, names in fields.items()}
+        for service in ("nbs", "nbs_control"):
+            section_schema = schema["properties"][service]["properties"][section]
+            section_schema.setdefault("properties", {}).update(copy.deepcopy(constraints))
+    return Validator(schema)
 
 
 def validate(template):

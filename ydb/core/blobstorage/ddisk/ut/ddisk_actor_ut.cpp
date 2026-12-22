@@ -13526,6 +13526,47 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         CheckAcknowledgedDuplicateAfterChunkReacquisition(EReuserErase::Barrier, 'S');
     }
 
+    Y_UNIT_TEST(PersistentBufferRestoreIgnoresErasedZeroBlockAfterChunkReacquisition) {
+        TTestContext ctx;
+        auto format = TCrossChunkImage::MakeFormat();
+        format.InitChunks = 1;
+        format.EnableFastErases = false;
+        TPersistentBufferImage pb(ctx, 101, 101, 256 * BlockSize, format);
+
+        // Fill the initial chunk together with the registration sector. The next write opens a new chunk.
+        const TString first = TCrossChunkImage::MakeRecord('A', 128);
+        const TString second = TCrossChunkImage::MakeRecord('B', 127);
+        pb.Write(1, first);
+        pb.Write(2, second);
+        const ui32 chunkIdx = pb.Write(3, MakeData('C', BlockSize))->Get()->ChunkIdx;
+
+        // Leave room for a new write before the shared header when the chunk returns.
+        const TString zeros = MakeData('\0', BlockSize);
+        const auto batch = pb.WriteBatch(4, {{5, zeros}, {6, MakeData('D', BlockSize)}});
+        UNIT_ASSERT_VALUES_EQUAL(batch->Get()->ChunkIdx, chunkIdx);
+        UNIT_ASSERT_VALUES_EQUAL(WrittenHeader(*batch->Get()).BatchSize, 2);
+        const ui32 headerOffset = batch->Get()->Offset;
+        const ui32 dataOffset = headerOffset + BlockSize;
+        const TString header = pb.Chunk(chunkIdx).substr(headerOffset, BlockSize);
+
+        pb.BatchErase({3, 4, 5, 6});
+        pb.ServeUntil([&] { return !pb.OwnsChunk(chunkIdx); });
+        const auto& signature = NDDisk::TPersistentBufferHeader::PersistentBufferHeaderSignature;
+        UNIT_ASSERT(memcmp(pb.Chunk(chunkIdx).data() + dataOffset, signature, sizeof(signature)) == 0);
+
+        // Another owner replaces just the marker with ordinary zeros, restoring the original checksum.
+        memset(pb.Chunk(chunkIdx).Detach() + dataOffset, 0, BlockSize);
+        pb.Restart();
+        const TString fresh = MakeData('E', BlockSize);
+        UNIT_ASSERT_VALUES_EQUAL(pb.Write(7, fresh)->Get()->ChunkIdx, chunkIdx);
+        UNIT_ASSERT(pb.Chunk(chunkIdx).substr(headerOffset, BlockSize) == header);
+        UNIT_ASSERT(pb.Chunk(chunkIdx).substr(dataOffset, BlockSize) == zeros);
+
+        pb.Restart();
+        pb.CheckRecords({{1, first}, {2, second}, {7, fresh}});
+        AssertStatus(pb.Read(5, BlockSize), TReplyStatus::MISSING_RECORD);
+    }
+
     // Another tablet reuses a sector of a failed attempt with the same bytes, generation and LSN, so both
     // records look intact. Only the write sequence tells that the sector belongs to the second one.
     Y_UNIT_TEST(PersistentBufferRestoreSequencedConflictAcrossTablets) {

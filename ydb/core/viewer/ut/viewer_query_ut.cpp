@@ -46,8 +46,8 @@ void CheckFetchResultsError(EFetchStage stage, const TString& contentType) {
             UNIT_ASSERT_VALUES_EQUAL(ev->Get<NKqp::TEvGetScriptExecutionOperation>()->OperationId.ToString(),
                 NKqp::ScriptExecutionOperationFromExecutionId(executionId));
             if (missing) {
-                runtime.Send(new IEventHandle(ev->Sender, ev->Recipient,
-                    new NKqp::TEvGetScriptExecutionOperationResponse(Ydb::StatusIds::NOT_FOUND, NYql::TIssues{}), /* flags */ 0, ev->Cookie));
+                runtime.Send(IEventHandle::Create(ev->Sender, ev->Recipient,
+                    NActors::NewEvent<NKqp::TEvGetScriptExecutionOperationResponse>(Ydb::StatusIds::NOT_FOUND, NYql::TIssues{}), /* flags */ 0, ev->Cookie));
                 return TTestActorRuntime::EEventAction::DROP;
             }
 
@@ -61,8 +61,8 @@ void CheckFetchResultsError(EFetchStage stage, const TString& contentType) {
 
             NKqp::TEvGetScriptExecutionOperationResponse::TInfo info{ .Ready = true };
             info.Metadata.ConstructInPlace().PackFrom(metadata);
-            runtime.Send(new IEventHandle(ev->Sender, ev->Recipient,
-                new NKqp::TEvGetScriptExecutionOperationResponse(Ydb::StatusIds::SUCCESS, std::move(info), {}), /* flags */ 0, ev->Cookie));
+            runtime.Send(IEventHandle::Create(ev->Sender, ev->Recipient,
+                NActors::NewEvent<NKqp::TEvGetScriptExecutionOperationResponse>(Ydb::StatusIds::SUCCESS, std::move(info), NYql::TIssues{}), /* flags */ 0, ev->Cookie));
             return TTestActorRuntime::EEventAction::DROP;
         }
 
@@ -80,8 +80,8 @@ void CheckFetchResultsError(EFetchStage stage, const TString& contentType) {
                 column->set_name("value");
                 column->mutable_type()->set_type_id(Ydb::Type::INT32);
                 resultSet.add_rows()->add_items()->set_int32_value(42);
-                runtime.Send(new IEventHandle(ev->Sender, ev->Recipient, new NKqp::TEvFetchScriptResultsResponse(Ydb::StatusIds::SUCCESS,
-                                                                             std::move(resultSet), stage == EFetchStage::NextChunk, {})));
+                runtime.Send(IEventHandle::Create(ev->Sender, ev->Recipient, NActors::NewEvent<NKqp::TEvFetchScriptResultsResponse>(Ydb::StatusIds::SUCCESS,
+                                                                             std::move(resultSet), stage == EFetchStage::NextChunk, NYql::TIssues{})));
             } else {
                 const TActorId unavailableProxy(runtime.GetNodeId(), "missing-kqp");
                 runtime.Send(ev->Forward(unavailableProxy).Release());
@@ -112,7 +112,7 @@ void CheckFetchResultsError(EFetchStage stage, const TString& contentType) {
     auto endpoint = std::make_shared<NHttp::THttpEndpointInfo>();
     NHttp::THttpIncomingRequestPtr request =
         new NHttp::THttpIncomingRequest(TStringBuilder() << "GET " << url << " HTTP/1.1\r\nAccept: " << contentType << "\r\n\r\n", endpoint, {});
-    runtime.Send(new IEventHandle(MakeViewerID(/* nodeId */ 0), sender, new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(request)));
+    runtime.Send(IEventHandle::Create(MakeViewerID(/* nodeId */ 0), sender, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(request)));
 
     const auto response = runtime.GrabEdgeEventRethrow<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(sender, TDuration::Seconds(5));
     UNIT_ASSERT(response);
@@ -210,7 +210,7 @@ public:
         auto endpoint = std::make_shared<NHttp::THttpEndpointInfo>();
         NHttp::THttpIncomingRequestPtr request =
             new NHttp::THttpIncomingRequest(TStringBuilder() << "GET " << url << " HTTP/1.1\r\nAccept: " << accept << "\r\n\r\n", endpoint, {});
-        Runtime.Send(new IEventHandle(MakeViewerID(/* nodeId */ 0), Sender, new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(request)));
+        Runtime.Send(IEventHandle::Create(MakeViewerID(/* nodeId */ 0), Sender, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(request)));
     }
 
     void ReplyMetadata(std::initializer_list<TSet> sets, bool ready, bool afterDelay, Ydb::StatusIds::StatusCode status = Ydb::StatusIds::SUCCESS) {
@@ -234,8 +234,8 @@ public:
         NKqp::TEvGetScriptExecutionOperationResponse::TInfo info{ .Ready = ready, .RequestStatus = Ydb::StatusIds::SUCCESS };
         info.Metadata.ConstructInPlace().PackFrom(meta);
         LastReply = Runtime.GetCurrentTime();
-        Runtime.Send(new IEventHandle(get->Sender, Proxy,
-            new NKqp::TEvGetScriptExecutionOperationResponse(status, std::move(info), {}), /* flags */ 0, get->Cookie));
+        Runtime.Send(IEventHandle::Create(get->Sender, Proxy,
+            NActors::NewEvent<NKqp::TEvGetScriptExecutionOperationResponse>(status, std::move(info), NYql::TIssues{}), /* flags */ 0, get->Cookie));
     }
 
     void ReplyPage(i32 index, i64 offset, std::optional<i32> value, bool moreRows, bool truncated = false) {
@@ -250,15 +250,15 @@ public:
             result.add_rows()->add_items()->set_int32_value(*value);
         }
 
-        Runtime.Send(new IEventHandle(
-            viewer, Proxy, new NKqp::TEvFetchScriptResultsResponse(Ydb::StatusIds::SUCCESS, std::move(result), moreRows, {})));
+        Runtime.Send(IEventHandle::Create(
+            viewer, Proxy, NActors::NewEvent<NKqp::TEvFetchScriptResultsResponse>(Ydb::StatusIds::SUCCESS, std::move(result), moreRows, NYql::TIssues{})));
     }
 
     void ReplyBadRequest(bool resultSetNotReady) {
         const auto viewer = ExpectFetch(/* index */ 0, /* offset */ 0);
-        auto reply = std::make_unique<NKqp::TEvFetchScriptResultsResponse>(Ydb::StatusIds::BAD_REQUEST, NYql::TIssues{});
+        auto reply = NActors::MakeEventUnique<NKqp::TEvFetchScriptResultsResponse>(Ydb::StatusIds::BAD_REQUEST, NYql::TIssues{});
         reply->ResultSetNotReady = resultSetNotReady;
-        Runtime.Send(new IEventHandle(viewer, Proxy, reply.release()));
+        Runtime.Send(IEventHandle::Create(viewer, Proxy, reply.release()));
     }
 
     NHttp::THttpOutgoingResponsePtr GetResponse() {

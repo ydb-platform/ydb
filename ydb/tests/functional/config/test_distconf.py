@@ -592,6 +592,93 @@ class TestKiKiMRDistConfBasic(DistConfKiKiMRTest):
         assert_that(replace_config_response.operation.status == StatusIds.INTERNAL_ERROR)
         assert_that("failed to remove PDisk# 1:1 as it has active VSlots" in replace_config_response.operation.issues[0].message)
 
+    def test_voting_offline_recovery(self, tmp_path):
+        nodes = list(self.cluster.nodes.values())
+        paths = [self.swagger_client.pdisk_info(n.node_id)["PDiskStateInfo"][0]["Path"] for n in nodes]
+        current = yaml.safe_load(fetch_config(self.cluster.config_client))
+        policy = current["config"]["self_management_config"]
+        policy["enable_distconf_commit_barrier"] = True
+        bump_config_version(current)
+        assert self.cluster.config_client.replace_config(yaml.safe_dump(current)).operation.status == StatusIds.SUCCESS
+
+        def settled():
+            result = None
+            for node in nodes:
+                try:
+                    state = requests.get(f"http://{node.host}:{node.mon_port}/actors/nodewarden",
+                                         params={"page": "distconf", "json": ""}, timeout=3).json()
+                    committed = state["configs"]["local_committed"]
+                    assert committed and (result is None or committed == result), state["configs"]
+                    assert not state["metadata_writes_pending"]
+                    assert node.get_config_version() == current["metadata"]["version"]
+                    result = committed
+                except (requests.RequestException, OSError, ValueError) as error:
+                    raise AssertionError(str(error)) from error
+            assert yaml.safe_load(fetch_config(self.cluster.config_client)) == current
+            return result
+
+        old = retry_assertions(settled, timeout_seconds=90)
+        for node in nodes:
+            node.force_stop()
+
+        cli = [nodes[0].binary_path, "admin", "blobstorage", "disk", "metadata"]
+
+        def read(path):
+            return json.loads(yatest.common.execute([*cli, "read", path, "--json"]).std_out)
+
+        source = tmp_path / "source.json"
+        original = read(paths[0])
+        source.write_text(json.dumps(original))
+        edited = tmp_path / "fixed.yaml"
+        new_gen = old["generation"] + 2
+        write = ["--from-json", str(source), "--committed-yaml", str(edited)]
+        recovery = [*write, "--offline-recovery", str(new_gen)]
+
+        def reject(*args):
+            result = yatest.common.execute([*cli, "write", paths[0], *args], check_exit_code=False)
+            assert result.exit_code != 0
+            assert read(paths[0]) == original
+
+        edited.write_text(yaml.safe_dump(current))
+        reject(*recovery)
+        bump_config_version(current)
+        current["metadata"]["cluster"] = "foreign"
+        edited.write_text(yaml.safe_dump(current))
+        reject(*recovery)
+        current["metadata"]["cluster"] = self.metadata_section["cluster"]
+        policy["enable_distconf_commit_barrier"] = False
+        edited.write_text(yaml.safe_dump(current))
+        reject(*recovery)
+        policy["enable_distconf_commit_barrier"] = True
+        policy["automatic_state_storage_management"] = False
+        edited.write_text(yaml.safe_dump(current))
+        reject(*write)
+        reject(*write, "--offline-recovery", str(old["generation"]))
+
+        previews = {yatest.common.execute([*cli, "write", p, *recovery, "--dry-run"]).std_out for p in paths}
+        assert len(previews) == 1
+        assert read(paths[0]) == original
+        for path in [*paths, paths[0]]:
+            yatest.common.execute([*cli, "write", path, *recovery])
+        restored = read(paths[0])["CommittedStorageConfig"]
+        assert int(restored["Generation"]) == new_gen
+        assert restored["PrevConfig"]["Fingerprint"] == original["CommittedStorageConfig"]["Fingerprint"]
+        assert restored["SelfManagementConfig"]["AutomaticStateStorageManagement"] is False
+        for path in paths:
+            record = read(path)
+            assert record["CommittedStorageConfig"] == restored
+            if path == paths[0]:
+                assert record.get("PromisedBallot") == original.get("PromisedBallot")
+            assert not {"ProposedStorageConfig", "AcceptedBallot", "CommitPendingFingerprint"}.intersection(record)
+
+        for node in nodes:
+            node.start()
+        assert retry_assertions(settled, timeout_seconds=90)["generation"] == new_gen
+        policy["automatic_state_storage_management"] = True
+        bump_config_version(current)
+        assert self.cluster.config_client.replace_config(yaml.safe_dump(current)).operation.status == StatusIds.SUCCESS
+        assert retry_assertions(settled, timeout_seconds=90)["generation"] == new_gen + 1
+
     def test_v1_blocked_when_v2_is_enabled(self):
         fetched_config = fetch_config(self.cluster.config_client)
         replace_config_response = self.dynconfig_client.replace_config(fetched_config)

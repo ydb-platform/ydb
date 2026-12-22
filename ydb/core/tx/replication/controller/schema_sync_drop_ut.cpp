@@ -378,11 +378,10 @@ Y_UNIT_TEST_SUITE(SchemaSyncDrop) {
     }
 
     Y_UNIT_TEST(RestartDuringDstCreateThenSourceDropDropsDestination) {
-        TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {CreateT});
+        // Rounds slow enough that the old incarnation cannot see the drop twice before the restart.
+        TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {CreateT}, "/Root/src", {}, {}, "root@builtin", 0, 5);
         env.ExecData(env.Source, R"(UPSERT INTO `/Root/src/t` (key, value) VALUES (1u, "a"u);)");
         WaitReplicated(env, R"([[[1u];["a"]]])");
-        // Rounds slow enough that the old incarnation cannot see the drop twice before the restart.
-        env.Destination.GetRuntime().GetAppData().ReplicationConfig.SetSchemaSyncPollIntervalSeconds(5);
 
         // The state a restart leaves when CreateTable committed but its result was not persisted.
         const auto desc = env.Describe();
@@ -502,11 +501,10 @@ Y_UNIT_TEST_SUITE(SchemaSyncDrop) {
 
     // No round runs under DONE: DONE itself retries the failed destination drop and waits for it.
     Y_UNIT_TEST(DoneRetriesFailedDstDrop) {
-        TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {CreateT, CreateKeep});
+        TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {CreateT, CreateKeep}, "/Root/src", {}, {}, "root@builtin", 0, 3);
         env.WaitFor([&] { return env.Describe().TargetsSize() == 2 && DstExists(env, "/Root/dst/t"); }, "targets");
         const auto rid = env.GetReplicationId();
         const auto tid = TargetId(env.Describe(), "/Root/dst/t");
-        env.Destination.GetRuntime().GetAppData().ReplicationConfig.SetSchemaSyncPollIntervalSeconds(3);
         FailDstDrop(env, rid, tid);
         env.HoldAllocateTxId(false);
 
@@ -521,11 +519,10 @@ Y_UNIT_TEST_SUITE(SchemaSyncDrop) {
 
     // From PAUSED no round timer is left: the DONE that restarts the removal must start its remover itself.
     Y_UNIT_TEST(DoneFromPausedRetriesFailedDstDrop) {
-        TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {CreateT, CreateKeep});
+        TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {CreateT, CreateKeep}, "/Root/src", {}, {}, "root@builtin", 0, 3);
         env.WaitFor([&] { return env.Describe().TargetsSize() == 2 && DstExists(env, "/Root/dst/t"); }, "targets");
         const auto rid = env.GetReplicationId();
         const auto tid = TargetId(env.Describe(), "/Root/dst/t");
-        env.Destination.GetRuntime().GetAppData().ReplicationConfig.SetSchemaSyncPollIntervalSeconds(3);
         FailDstDrop(env, rid, tid);
 
         NKikimrSchemeOp::TReplicationDescription pause;
@@ -549,11 +546,10 @@ Y_UNIT_TEST_SUITE(SchemaSyncDrop) {
 
     // A failed changefeed drop keeps the stream for the next round; the retry confirms it is gone with the table.
     Y_UNIT_TEST(FailedStreamDropIsRetried) {
-        TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {CreateT, CreateKeep});
+        TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {CreateT, CreateKeep}, "/Root/src", {}, {}, "root@builtin", 0, 3);
         env.WaitFor([&] { return env.Describe().TargetsSize() == 2 && DstExists(env, "/Root/dst/t"); }, "targets");
         const auto rid = env.GetReplicationId();
         const auto tid = TargetId(env.Describe(), "/Root/dst/t");
-        env.Destination.GetRuntime().GetAppData().ReplicationConfig.SetSchemaSyncPollIntervalSeconds(3);
         // The real drop waits for permission: the injected failure answers first.
         env.SetDropStreamLimit(0);
 
@@ -794,11 +790,10 @@ Y_UNIT_TEST_SUITE(SchemaSyncDrop) {
 
     // A replication DROP CASCADE does not wait for a round to retry a failed destination drop.
     Y_UNIT_TEST(DropCascadeAfterFailedDstDrop) {
-        TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {CreateT, CreateKeep});
+        TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {CreateT, CreateKeep}, "/Root/src", {}, {}, "root@builtin", 0, 3);
         env.WaitFor([&] { return env.Describe().TargetsSize() == 2 && DstExists(env, "/Root/dst/t"); }, "targets");
         const auto rid = env.GetReplicationId();
         const auto tid = TargetId(env.Describe(), "/Root/dst/t");
-        env.Destination.GetRuntime().GetAppData().ReplicationConfig.SetSchemaSyncPollIntervalSeconds(3);
         FailDstDrop(env, rid, tid);
 
         auto& runtime = env.Destination.GetRuntime();
@@ -827,9 +822,10 @@ Y_UNIT_TEST_SUITE(SchemaSyncDrop) {
     }
 
     Y_UNIT_TEST(RemovalErasesBarrierBeforeDstDrop) {
+        // Rounds far enough apart that a round in flight at PAUSE is the last one.
         TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {
             "CREATE TABLE `/Root/src/t` (key Uint32, value Utf8, PRIMARY KEY (key)) WITH (UNIFORM_PARTITIONS = 2);",
-            CreateKeep});
+            CreateKeep}, "/Root/src", {}, {}, "root@builtin", 0, 3);
         env.WaitFor([&] { return env.Describe().TargetsSize() == 2 && DstExists(env, "/Root/dst/t"); }, "targets");
         const auto rid = env.GetReplicationId();
         const auto tid = TargetId(env.Describe(), "/Root/dst/t");
@@ -840,8 +836,6 @@ Y_UNIT_TEST_SUITE(SchemaSyncDrop) {
             Sleep(TDuration::MilliSeconds(200));
             return CountBarrierWorkers(env, rid) == 2;
         }, "collecting barrier");
-        // Rounds far enough apart that a round in flight at PAUSE is the last one.
-        env.Destination.GetRuntime().GetAppData().ReplicationConfig.SetSchemaSyncPollIntervalSeconds(3);
 
         FailDstDrop(env, rid, tid);
         UNIT_ASSERT(IsDropping(env));

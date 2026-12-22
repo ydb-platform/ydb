@@ -1127,8 +1127,8 @@ Y_UNIT_TEST_SUITE(SchemaSyncLateJoin) {
             }, "source index under build");
 
             Alter("STATE = 'STANDBY'");
-            Env.WaitRound();
-            Env.WaitRound();
+            ForceRound();
+            ForceRound();
             const auto desc = Env.Describe();
             UNIT_ASSERT_VALUES_EQUAL_C(desc.TargetsSize(), 0, desc.ShortDebugString());
             UNIT_ASSERT_C(HasObject(Env, NKikimrReplication::TSchemaSyncState::OBJECT_STATE_PENDING), desc.ShortDebugString());
@@ -1141,6 +1141,18 @@ Y_UNIT_TEST_SUITE(SchemaSyncLateJoin) {
         void Alter(const TString& settings) {
             Env.Exec(Env.Destination, TStringBuilder() << "ALTER ASYNC REPLICATION `" << TSchemaSyncEnv::ReplicationPath
                 << "` SET (" << settings << ");");
+        }
+
+        // Requested: the poll interval may be too long to wait for.
+        void ForceRound() {
+            const auto since = TInstant::Now();
+            Env.WaitFor([&] {
+                ForwardToTablet(Env.Destination.GetRuntime(), Env.ControllerId, Env.Destination.GetSender(),
+                    new TEvPrivate::TEvRunSchemaSyncRound(Env.GetReplicationId(), true));
+                Sleep(TDuration::MilliSeconds(200));
+                const auto last = Env.Describe().GetSchemaSync().GetLastRoundTime();
+                return TInstant::Seconds(last.seconds()) + TDuration::MicroSeconds(last.nanos() / 1000) > since;
+            }, "requested round");
         }
 
         void Release() {
@@ -1170,12 +1182,11 @@ Y_UNIT_TEST_SUITE(SchemaSyncLateJoin) {
 
     // The round never takes a table's deferred-join issue for a topic that cannot be followed.
     Y_UNIT_TEST(BuildingIndexIssueNeverFailsTableTarget) {
-        TSchemaSyncEnv env;
+        // Only requested rounds run.
+        TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {}, "/Root/src", {}, {}, "root@builtin", 0, 600);
         TDeferredJoin join(env);
 
         // A table row that holds a target but is not Active is still described by every round.
-        auto& appData = env.Destination.GetRuntime().GetAppData();
-        appData.ReplicationConfig.SetSchemaSyncPollIntervalSeconds(600);
         InjectTargets(env, {
             {TReplication::ETargetKind::Table, "/Root/src/late", "/Root/dst/late",
                 TReplication::EDstState::Paused, TReplication::EStreamState::Error},

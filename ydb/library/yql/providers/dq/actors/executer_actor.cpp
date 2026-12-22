@@ -244,7 +244,7 @@ private:
             StartCounter("AllocateWorkersUs");
         }
 
-        TActivationContext::Send(IEventHandle::Create(
+        TActivationContext::Send(new IEventHandle(
             GwmActorId,
             resourceAllocator,
             allocateRequest.Release(),
@@ -299,7 +299,7 @@ private:
             IssuesToMessage(Issues, result.MutableIssues());
             result.SetStatusCode(statusCode);
             result.SetTimeout(timeout);
-            Send(ControlId, NActors::NewEvent<TEvQueryResponse>(std::move(result)));
+            Send(ControlId, MakeHolder<TEvQueryResponse>(std::move(result)));
             Finished = true;
         }
     }
@@ -424,7 +424,7 @@ private:
 
         YQL_ENSURE(workers.size() == tasks.size());
 
-        auto res = THolder<TEvReadyState>(NActors::NewEvent<TEvReadyState>(ExecutionPlanner->GetSourceID(), ExecutionPlanner->GetResultType(), StatsMode));
+        auto res = MakeHolder<TEvReadyState>(ExecutionPlanner->GetSourceID(), ExecutionPlanner->GetResultType(), StatsMode);
 
         if (Settings->EnableComputeActor.Get().GetOrElse(false) == false) {
             for (size_t i = 0; i < tasks.size(); i++) {
@@ -458,7 +458,7 @@ private:
         auto readyState1 = res->Record;
         Send(ControlId, res.Release());
         if (ResultId != SelfId() && ResultId != ControlId) {
-            Send(ResultId, NActors::NewEvent<TEvReadyState>(std::move(readyState1)));
+            Send(ResultId, new TEvReadyState(std::move(readyState1)));
         }
 
         if (Timeout) {

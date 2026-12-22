@@ -1,5 +1,7 @@
 #pragma once
 
+#include <util/generic/yexception.h>
+#include <util/stream/fwd.h>
 #include <util/system/types.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/table/table.h>
 
@@ -67,6 +69,9 @@ public:
     virtual void Finish(const TString& freeMessage) = 0;
 };
 
+// A proven data inconsistency, distinct from a failed SDK read.
+class TIndexMismatch : public yexception {};
+
 class IChecker {
 public:
     using TPtr = std::unique_ptr<IChecker>;
@@ -123,6 +128,9 @@ struct TStressSettings {
 // failing request. Successful DML may still roll back. Transaction totals count
 // each logical transaction once, irrespective of retries.
 NJson::TJsonValue RunStress(NYdb::TDriver& driver, const TString& table, const TStressSettings& settings);
+
+// Generate against the current schema without executing any statements.
+void PrintStressQueries(NYdb::TDriver& driver, const TString& table, const TStressSettings& settings, IOutputStream& out);
 
 IUploader::TPtr CreateUploader(NYdb::TDriver& driver, const TString& table, const TUploaderParams& params);
 IDataProvider::TPtr CreateDataProvider(ui32 rowsCount, ui32 shardsCount, NYdb::NTable::TTableDescription tableDesc);

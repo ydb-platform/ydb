@@ -29,6 +29,9 @@ logger = logging.getLogger(__name__)
 # worker join, directory cleanup and driver shutdown.
 _DROP_TIMEOUT = 60
 
+# Dedicated exit codes from ydb/tests/tools/idx_test/main.cpp.
+_CHECKER_ERRORS = {3: "IndexMismatch", 4: "CheckerReadFailed"}
+
 
 @dataclass
 class WorkloadConfig:
@@ -207,9 +210,11 @@ class WorkloadSecondaryIndex(WorkloadBase):
         operation = "idx_test_process"
         error = "TimeoutExpired" if exit_code is None else "ProcessFailed"
         try:
+            if exit_code in _CHECKER_ERRORS:
+                operation, error = "idx_test_checker", _CHECKER_ERRORS[exit_code]
             if report.is_file():
-                # Only a valid report followed by exit code 1 identifies a checker failure.
                 self._record_report(path, table, dml_seed, json.loads(report.read_text()), checked=False)
+                # Generic failures and older binaries have no dedicated exit code.
                 if exit_code == 1:
                     operation, error = "idx_test_checker", "CheckerFailed"
         except Exception:
@@ -232,12 +237,13 @@ class WorkloadSecondaryIndex(WorkloadBase):
             report = Path(tmp) / "report.json"
             stop_file = Path(tmp) / "stop"
             log = Path(tmp) / "idx_test.log"
+            # Only persistent workload arguments belong in the replay commands.
             command = [
-                str(binary), "-e", self.client.endpoint,
+                "-e", self.client.endpoint,
                 "-d", self.client.database, "-p", self.table_prefix, "-t", table_name,
                 "--infly", str(self.config.workers_per_table),
                 "--rows", str(self.config.transactions_per_table),
-                "--seed", str(dml_seed), "--json", str(report), "--stop-file", str(stop_file),
+                "--seed", str(dml_seed),
             ]
             if table.online:
                 command.extend(["--online-indexes", "1", "--online-unique-indexes", "1"])
@@ -251,8 +257,10 @@ class WorkloadSecondaryIndex(WorkloadBase):
                     return
                 try:
                     with log.open("wb") as output:
-                        # Keep the transient parent PID out of the replay command logged below.
-                        args = [command[0], "--subprocess", str(os.getpid()), *command[1:]]
+                        args = [
+                            str(binary), "--subprocess", str(os.getpid()),
+                            "--json", str(report), "--stop-file", str(stop_file), *command,
+                        ]
                         code = _run_process(args, self.stop, stop_file, output, self.config.timeout_seconds,
                                             partial(self._record_start, schema))
                 except subprocess.TimeoutExpired:
@@ -269,11 +277,24 @@ class WorkloadSecondaryIndex(WorkloadBase):
                     with self._stats_lock:
                         self._pending_drops.remove(path)
             except Exception:
-                logger.error(
-                    "Failed %s schema=%s schema_seed=%d dml_seed=%d\n%s\n%s\n%s",
-                    path, schema, schema_seed, dml_seed, ddl, shlex.join(command),
-                    log.read_text(errors="replace") if log.exists() else "",
-                )
+                # Stability filters physical lines by severity and shows the last
+                # ten by default. Keep the failure and replay steps together at the end.
+                if log.exists():
+                    try:
+                        output = log.read_text(errors="replace")
+                        progress, marker, failure = output.partition("Test failed:")
+                        if marker:
+                            logger.error("idx_test output for %s:\n%s", path, progress)
+                            output = marker + failure
+                        logger.error("idx_test for %s: %s", path, " | ".join(output.splitlines()))
+                    except OSError:
+                        logger.exception("Cannot read idx_test output for %s", path)
+                # The bundled executable disappears with the workload's temp directory.
+                replay = str(self.config.idx_test_path or "idx_test")
+                logger.error("Failed %s schema=%s schema_seed=%d dml_seed=%d", path, schema, schema_seed, dml_seed)
+                logger.error("Table DDL for %s: %s", path, " ".join(line.strip() for line in ddl.splitlines()))
+                logger.error("Print generated queries for %s: %s", path, shlex.join([replay, "--print-queries", *command]))
+                logger.error("Run stress for %s: %s", path, shlex.join([replay, *command]))
                 raise
 
     def _loop(self):

@@ -27,6 +27,10 @@ using namespace NYdb::NScheme;
 using namespace NIdxTest;
 using namespace NLastGetopt;
 
+// Also consumed by the secondary index workload after the DML report is saved.
+static constexpr int IndexMismatchExitCode = 3;
+static constexpr int CheckerReadFailedExitCode = 4;
+
 static TMap<TString, IWorkLoader::ELoadCommand> Cmds {
     {"upsert", IWorkLoader::LC_UPSERT},
     {"insert", IWorkLoader::LC_INSERT},
@@ -184,6 +188,8 @@ int main(int argc, char** argv) {
     opts.AddLongOption("max-table-key-columns", "Database key column limit for online index builds (default 30)")
         .RequiredArgument("N").StoreResult(&stress.MaxTableKeyColumns);
     opts.AddLongOption("query-log", "Log stress transactions with parameters").RequiredArgument("PATH").StoreResult(&stress.LogPath);
+    opts.AddLongOption("print-queries", "Print stress SQL and parameters to stderr for the current schema without running them (requires --seed)")
+        .NoArgument();
     opts.AddLongOption("stop-file", "Stop scheduling stress work when this file appears, then run the usual checks")
         .RequiredArgument("PATH").StoreResult(&stress.StopFile);
     opts.AddLongOption("subprocess", "Terminate when the parent process exits (Linux only)")
@@ -235,6 +241,11 @@ int main(int argc, char** argv) {
 
     ui32 op = ParseCmd(argc - freeArgsPos, argv);
     const bool runStress = IsIn(res.GetFreeArgs(), TString("stress"));
+    const bool printQueries = res.Has("print-queries");
+    if (printQueries && (!runStress || !res.Has("seed"))) {
+        Cerr << "--print-queries requires stress and an explicit --seed" << Endl;
+        return 1;
+    }
     if (runStress && (!res.Has("table") || table.empty())) {
         Cerr << "Stress requires an explicit non-empty table name (-t, --table)" << Endl;
         return 1;
@@ -262,6 +273,7 @@ int main(int argc, char** argv) {
         }
     }
     const auto tablePath = database + "/" + prefix + table;
+    bool checking = false;
 
     try {
         if (runStress && (res.GetFreeArgCount() != 1 || createTable || createUniformTable)) {
@@ -292,6 +304,11 @@ int main(int argc, char** argv) {
             if (res.Has("ops")) {
                 stress.MaxOperations = opsPerTx;
             }
+            if (printQueries) {
+                PrintStressQueries(driver, tablePath, stress, Cerr);
+                driver.Stop(true);
+                return 0;
+            }
             const auto report = RunStress(driver, tablePath, stress);
             Cerr << NJson::WriteJson(report) << Endl;
             SaveReport(report, json);
@@ -311,6 +328,7 @@ int main(int argc, char** argv) {
         if (!skipCheck) {
             auto tracker = CreateStderrProgressTracker(500, "CHECKER");
             auto checker = CreateChecker(driver, std::move(tracker));
+            checking = true;
             checker->Run(tablePath, scope);
         }
     } catch (const std::exception& ex) {
@@ -320,6 +338,14 @@ int main(int argc, char** argv) {
         auto ydbEx = dynamic_cast<const NStatusHelpers::TYdbErrorException*>(&ex);
         if (ydbEx) {
             Cerr << *ydbEx << Endl;
+        }
+        if (runStress && checking) {
+            if (dynamic_cast<const TIndexMismatch*>(&ex)) {
+                return IndexMismatchExitCode;
+            }
+            if (ydbEx) {
+                return CheckerReadFailedExitCode;
+            }
         }
         return 1;
     }

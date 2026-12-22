@@ -26,9 +26,12 @@ static TString FormatCell(const TValue& value) {
     return FormatValueYson(value);
 }
 
+using TCells = TVector<TString>;
+
 struct TProjection {
     TColumns Names;
     THashMap<std::string, size_t> Positions;
+    TVector<std::string> Types;
 
     void Add(const TColumns& columns) {
         for (const auto& name : columns) {
@@ -38,12 +41,43 @@ struct TProjection {
         }
     }
 
-    TString Key(const TRow& row, const TColumns& columns) const {
+    TCells Collect(const TRow& row) {
+        Y_ENSURE(row.size() == Names.size(), "Unexpected number of columns in checker row");
+        // All rows in one stream share the same types. Keep labels out of the
+        // comparison keys: the index can wrap a NOT NULL column in Optional.
+        if (Types.empty()) {
+            for (const auto& cell : row) {
+                Types.push_back(cell.GetType().ToString());
+            }
+        }
+        TCells values;
+        values.reserve(row.size());
+        for (const auto& cell : row) {
+            values.push_back(FormatCell(cell));
+        }
+        return values;
+    }
+
+    TString Key(const TCells& values, const TColumns& columns) const {
         TStringBuilder key;
         for (const auto& column : columns) {
-            key << FormatCell(row[Positions.at(column)]) << ";";
+            key << values[Positions.at(column)] << ";";
         }
         return key;
+    }
+
+    TString Describe(const TCells& values, const TColumns& columns) const {
+        TStringBuilder out;
+        out << "{";
+        for (size_t i = 0; i < columns.size(); ++i) {
+            if (i) {
+                out << ", ";
+            }
+            const auto& column = columns[i];
+            const auto pos = Positions.at(column);
+            out << column << ":" << Types[pos] << "=" << values[pos];
+        }
+        return out << "}";
     }
 };
 
@@ -69,17 +103,18 @@ void CheckIndexes(const TString& tableName, const TTableDescription& description
         base.Add(index.GetIndexColumns());
         base.Add(index.GetDataColumns());
     }
-    const auto dataColumns = base.Names.size();
     base.Add(pk);
 
-    THashMap<TString, TVector<TString>> mainTable;
+    THashMap<TString, TCells> mainTable;
     read(tableName, base.Names, [&](const TRow& row) {
-        TVector<TString> values;
-        values.reserve(dataColumns);
-        for (size_t i = 0; i < dataColumns; ++i) {
-            values.push_back(FormatCell(row[i]));
+        auto values = base.Collect(row);
+        auto key = base.Key(values, pk);
+        const auto [it, inserted] = mainTable.try_emplace(std::move(key), std::move(values));
+        if (!inserted) {
+            ythrow TIndexMismatch() << "Duplicate PK in " << tableName << ": " << base.Describe(values, pk)
+                << "\n  first:  " << base.Describe(it->second, base.Names)
+                << "\n  second: " << base.Describe(values, base.Names);
         }
-        Y_ENSURE(mainTable.emplace(base.Key(row, pk), std::move(values)).second, "Duplicate PK in " << tableName);
     });
 
     for (const auto& index : indexes) {
@@ -92,12 +127,22 @@ void CheckIndexes(const TString& tableName, const TTableDescription& description
         projection.Add(pk);
 
         THashSet<TString> primaryKeys;
-        THashSet<TString> uniqueKeys;
+        // The first row for a key has already matched its base row, otherwise
+        // checking would have stopped. Reuse that projection for diagnostics.
+        THashMap<TString, const TCells*> uniqueKeys;
         read(path, projection.Names, [&](const TRow& row) {
-            const auto key = projection.Key(row, pk);
-            Y_ENSURE(primaryKeys.insert(key).second, path << " has duplicate primary key: " << key);
+            const auto values = projection.Collect(row);
+            const auto key = projection.Key(values, pk);
             const auto it = mainTable.find(key);
-            Y_ENSURE(it != mainTable.end(), path << " has unknown key: " << key);
+            if (it == mainTable.end()) {
+                ythrow TIndexMismatch() << path << " has unknown key: " << projection.Describe(values, pk)
+                    << "\n  unexpected: " << projection.Describe(values, projection.Names);
+            }
+            if (!primaryKeys.insert(key).second) {
+                ythrow TIndexMismatch() << path << " has duplicate primary key: " << projection.Describe(values, pk)
+                    << "\n  first:  " << base.Describe(it->second, projection.Names)
+                    << "\n  second: " << projection.Describe(values, projection.Names);
+            }
 
             if (index.GetIndexType() == EIndexType::GlobalUnique) {
                 // Appended PK and COVER do not participate. Any NULL exempts the tuple.
@@ -105,20 +150,36 @@ void CheckIndexes(const TString& tableName, const TTableDescription& description
                 if (!AnyOf(columns, [&](const auto& name) {
                     return row[projection.Positions.at(name)].GetProto().has_null_flag_value();
                 })) {
-                    const auto uniqueKey = projection.Key(row, columns);
-                    Y_ENSURE(uniqueKeys.insert(uniqueKey).second, path << " has duplicate unique key: " << uniqueKey);
+                    const auto [owner, inserted] = uniqueKeys.emplace(projection.Key(values, columns), &it->second);
+                    if (!inserted) {
+                        ythrow TIndexMismatch() << path << " has duplicate unique key: " << projection.Describe(values, columns)
+                            << "\n  first PK:  " << base.Describe(*owner->second, pk)
+                            << "\n  second PK: " << projection.Describe(values, pk)
+                            << "\n  first:  " << base.Describe(*owner->second, projection.Names)
+                            << "\n  second: " << projection.Describe(values, projection.Names);
+                    }
                 }
             }
             for (size_t i = 0; i < compared; ++i) {
                 const auto& column = projection.Names[i];
                 const auto& expected = it->second[base.Positions.at(column)];
-                const auto actual = FormatCell(row[i]);
-                Y_ENSURE(actual == expected, path << " mismatch for PK " << key << " column " << column
-                    << ", expected " << expected << ", got " << actual);
+                if (values[i] != expected) {
+                    const auto role = i < index.GetIndexColumns().size() ? "key" : "COVER";
+                    ythrow TIndexMismatch() << path << " mismatch for PK " << projection.Describe(values, pk)
+                        << " column " << column << " (" << role << "), expected " << expected << ", got " << values[i]
+                        << "\n  expected: " << base.Describe(it->second, projection.Names)
+                        << "\n  actual:   " << projection.Describe(values, projection.Names);
+                }
             }
         });
-        Y_ENSURE(primaryKeys.size() == mainTable.size(), path << " has " << primaryKeys.size()
-            << " rows, but main table has " << mainTable.size() << " rows");
+        if (primaryKeys.size() != mainTable.size()) {
+            // Unknown and duplicate PKs were rejected while streaming the index.
+            const auto missing = FindIf(mainTable, [&](const auto& item) { return !primaryKeys.contains(item.first); });
+            Y_ENSURE(missing != mainTable.end());
+            ythrow TIndexMismatch() << path << " has " << primaryKeys.size() << " rows, but main table has "
+                << mainTable.size() << " rows, missing PK " << base.Describe(missing->second, pk)
+                << "\n  expected: " << base.Describe(missing->second, projection.Names);
+        }
     }
 }
 

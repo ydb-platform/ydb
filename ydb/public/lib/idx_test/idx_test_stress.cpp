@@ -31,9 +31,13 @@ bool IsKeyConflict(const TStatus& status) {
         || issues.find("Conflict with existing key.") != TString::npos;
 }
 
-TString DescribeTransaction(ui64 seed, const NStress::TTransaction& tx, size_t executed, const TStatus& status) {
+TString DescribeTransaction(ui64 seed, const NStress::TTransaction& tx, size_t executed, const TStatus* status = nullptr) {
     TStringBuilder out;
-    out << "Transaction seed " << seed << ", " << status.GetStatus() << "\n";
+    out << "Transaction seed " << seed;
+    if (status) {
+        out << ", " << status->GetStatus();
+    }
+    out << "\n";
     for (size_t i = 0; i < executed; ++i) {
         out << tx[i].Sql << "\n";
         for (const auto& [name, value] : tx[i].Params.GetValues()) {
@@ -41,6 +45,21 @@ TString DescribeTransaction(ui64 seed, const NStress::TTransaction& tx, size_t e
         }
     }
     return out;
+}
+
+std::shared_ptr<const NStress::TGenerator> MakeGenerator(const TString& table, NTable::TTableClient& tables,
+        const TStressSettings& settings, const std::string& builtIndex = {}) {
+    // Ordinary DescribeTable hides DEFAULT and GENERATED expressions. The
+    // replication request type makes this read fail on either kind of expression
+    // without imposing the dump request's restrictions on data tiering.
+    auto description = DescribeTable(table, tables, NTable::TDescribeTableSettings().RequestType("replication"));
+    Y_ENSURE(description, "No description for " << table);
+    if (!builtIndex.empty()) {
+        Y_ENSURE(AnyOf(description->GetIndexDescriptions(), [&](const auto& index) {
+            return index.GetIndexName() == builtIndex;
+        }), "Missing index after successful build: " << builtIndex);
+    }
+    return std::make_shared<NStress::TGenerator>(table, *description, settings);
 }
 
 class TStressRunner {
@@ -51,7 +70,7 @@ public:
         , Tables(driver)
         , Queries(driver, NQuery::TClientSettings().SessionPoolSettings(
             NQuery::TSessionPoolSettings().MaxActiveSessions(Max<ui32>(settings.Workers, 10))))
-        , Generator(Describe())
+        , Generator(MakeGenerator(Table, Tables, Settings))
         , RemainingBuilds(ui64(settings.OnlineIndexes) + settings.OnlineUniqueIndexes)
     {
         Y_ENSURE(Settings.Workers && Settings.Transactions, "Expected positive worker and transaction counts");
@@ -110,20 +129,6 @@ public:
     }
 
 private:
-    std::shared_ptr<const NStress::TGenerator> Describe(const std::string& builtIndex = {}) {
-        // Ordinary DescribeTable hides DEFAULT and GENERATED expressions. The
-        // replication request type makes this read fail on either kind of expression
-        // without imposing the dump request's restrictions on data tiering.
-        auto description = DescribeTable(Table, Tables, NTable::TDescribeTableSettings().RequestType("replication"));
-        Y_ENSURE(description, "No description for " << Table);
-        if (!builtIndex.empty()) {
-            Y_ENSURE(AnyOf(description->GetIndexDescriptions(), [&](const auto& index) {
-                return index.GetIndexName() == builtIndex;
-            }), "Missing index after successful build: " << builtIndex);
-        }
-        return std::make_shared<NStress::TGenerator>(Table, *description, Settings);
-    }
-
     void Stop() {
         std::lock_guard guard(Mutex);
         Stopped = true;
@@ -188,7 +193,7 @@ private:
     void RecordAttempt(ui64 seed, const NStress::TTransaction& tx, const TAttempt& attempt,
                        const TStatus& status, TCounters& stats) {
         if (Log) {
-            const auto text = DescribeTransaction(seed, tx, attempt.Executed, status);
+            const auto text = DescribeTransaction(seed, tx, attempt.Executed, &status);
             std::lock_guard guard(LogMutex);
             *Log << text;
         }
@@ -274,14 +279,14 @@ private:
                 // Never pass an ambiguous Commit outcome to the idempotent retry loop.
                 if (attempt.UnknownCommitReason) {
                     ythrow yexception() << "Unknown Commit outcome, refusing to replay: " << attempt.UnknownCommitReason << "\n"
-                        << DescribeTransaction(seed, tx, attempt.Executed, result) << result.GetIssues().ToString();
+                        << DescribeTransaction(seed, tx, attempt.Executed, &result) << result.GetIssues().ToString();
                 }
                 return result;
             }, NQuery::TRetryOperationSettings().Idempotent(true));
 
             const bool aborted = status.GetStatus() == EStatus::ABORTED;
             if (!status.IsSuccess() && !aborted && !IsKeyConflict(status)) {
-                ythrow yexception() << DescribeTransaction(seed, tx, attempt.Executed, status) << status.GetIssues().ToString();
+                ythrow yexception() << DescribeTransaction(seed, tx, attempt.Executed, &status) << status.GetIssues().ToString();
             }
 
             // Retries replay the same parameters. Count logical transactions once.
@@ -338,7 +343,7 @@ private:
                 lock.lock();
                 ++Stats["rejected_unique_builds"];
             } else {
-                auto refreshed = Describe(index.GetIndexName());
+                auto refreshed = MakeGenerator(Table, Tables, Settings, index.GetIndexName());
                 lock.lock();
                 Generator = std::move(refreshed);
                 ++Stats["built_indexes"];
@@ -370,6 +375,21 @@ private:
 
 NJson::TJsonValue RunStress(TDriver& driver, const TString& table, const TStressSettings& settings) {
     return TStressRunner(driver, table, settings).Run();
+}
+
+void PrintStressQueries(TDriver& driver, const TString& table, const TStressSettings& settings, IOutputStream& out) {
+    Y_ENSURE(settings.Transactions, "Expected a positive transaction count");
+    NTable::TTableClient tables(driver);
+    const auto generator = MakeGenerator(table, tables, settings);
+    if (settings.OnlineIndexes || settings.OnlineUniqueIndexes) {
+        out << "Printing DML for the current schema only. Online builds can change subsequent queries.\n";
+    }
+    // Match the worker's logical transaction seeds, independent of retries and scheduling.
+    for (ui32 i = 0; i < settings.Transactions; ++i) {
+        const auto seed = settings.Seed + i;
+        const auto tx = generator->Generate(seed);
+        out << DescribeTransaction(seed, tx, tx.size()) << "\n";
+    }
 }
 
 } // namespace NIdxTest

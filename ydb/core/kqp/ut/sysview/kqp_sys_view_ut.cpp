@@ -1985,7 +1985,7 @@ order by SessionId;)", "%Y-%m-%d %H:%M:%S %Z", sessionsSet.front().GetId().data(
         UNIT_ASSERT_C(session.IsSuccess(), session.GetIssues().ToString());
 
         const TString probe = "read_columns_probe";
-        const TString padding(512, 'x');
+        const TString padding(1_KB, 'x');
         const ui32 queries = 16;
         for (ui32 i = 0; i < queries; ++i) {
             auto populated = kikimr.RunCall([&] {
@@ -2014,29 +2014,48 @@ order by SessionId;)", "%Y-%m-%d %H:%M:%S %Z", sessionsSet.front().GetId().data(
         request.set_table("/Root/.sys/compile_cache_queries");
         request.add_columns("NodeId");
         request.add_columns("QueryId");
-        request.set_max_bytes(maxBytes);
-        const auto response = kikimr.RunCall([&] {
-            auto channel = grpc::CreateChannel(kikimr.GetEndpoint(), grpc::InsecureChannelCredentials());
-            auto stub = Ydb::ClickhouseInternal::V1::ClickhouseInternalService::NewStub(channel);
+        auto channel = grpc::CreateChannel(kikimr.GetEndpoint(), grpc::InsecureChannelCredentials());
+        auto stub = Ydb::ClickhouseInternal::V1::ClickhouseInternalService::NewStub(channel);
+        auto read = [&] {
             grpc::ClientContext context;
             context.AddMetadata("x-ydb-database", "/Root");
             Ydb::ClickhouseInternal::ScanResponse response;
-            const auto status = stub->Scan(&context, request, &response);
+            const auto status = kikimr.RunCall([&] { return stub->Scan(&context, request, &response); });
             UNIT_ASSERT_C(status.ok(), status.error_message());
-            return response;
-        });
-        UNIT_ASSERT_VALUES_EQUAL_C(response.operation().status(), Ydb::StatusIds::SUCCESS,
-            response.operation().DebugString());
-        Ydb::ClickhouseInternal::ScanResult scan;
-        UNIT_ASSERT(response.operation().result().UnpackTo(&scan));
-        UNIT_ASSERT_C(scan.eos(), scan.DebugString());
-        UNIT_ASSERT(!scan.blocks().empty());
+            UNIT_ASSERT_VALUES_EQUAL_C(response.operation().status(), Ydb::StatusIds::SUCCESS,
+                response.operation().DebugString());
+            Ydb::ClickhouseInternal::ScanResult scan;
+            UNIT_ASSERT(response.operation().result().UnpackTo(&scan));
+            UNIT_ASSERT(!scan.blocks().empty());
+            return scan;
+        };
 
         // Every cached probe reached the RPC across several pages, each bounded by the budget.
+        request.set_max_bytes(maxBytes);
+        const auto scan = read();
+        UNIT_ASSERT_C(scan.eos(), scan.DebugString());
         UNIT_ASSERT_VALUES_EQUAL(listedProbes, queries);
         UNIT_ASSERT_C(pageBudgets.size() >= 2, pageBudgets.size());
         for (ui64 budget : pageBudgets) {
             UNIT_ASSERT_C(budget > 0 && budget <= maxBytes, budget);
+        }
+
+        // Each probe exceeds 1 KiB. Resume after the first row and check that
+        // the next RPC reduces its credit as it consumes the two requested rows.
+        request.clear_max_bytes();
+        for (ui32 maxRows : {1u, 2u}) {
+            request.set_max_rows(maxRows);
+            pageBudgets.clear();
+            listedProbes = 0;
+            const auto page = read();
+            UNIT_ASSERT(!page.eos());
+            UNIT_ASSERT_VALUES_EQUAL(listedProbes, maxRows);
+            UNIT_ASSERT_VALUES_EQUAL(pageBudgets.size(), maxRows);
+            for (ui32 i = 0; i < maxRows; ++i) {
+                UNIT_ASSERT_VALUES_EQUAL(pageBudgets[i], (maxRows - i) * 1_KB);
+            }
+            UNIT_ASSERT(page.last_key() != request.from_key());
+            request.set_from_key(page.last_key());
         }
     }
 

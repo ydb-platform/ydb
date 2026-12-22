@@ -16,7 +16,10 @@
 #include <ydb/core/tablet_flat/tablet_flat_executed.h>
 #include <ydb/public/api/protos/ydb_clickhouse_internal.pb.h>
 
+#include <util/generic/size_literals.h>
 #include <util/string/vector.h>
+
+#include <algorithm>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::RPC_REQUEST
 
@@ -67,6 +70,7 @@ private:
     ui32 ShardReplyCount;
 
     TActorId SysViewScanActor;
+    bool IsCompileCacheScan = false;
     std::unique_ptr<IBlockBuilder> BlockBuilder;
     TVector<NScheme::TTypeInfo> ValueColumnTypes;
     ui64 SysViewMaxRows;
@@ -243,6 +247,18 @@ private:
         }
     }
 
+    void AckSystemView(const NActors::TActorContext& ctx, const TActorId& recipient) const {
+        ui64 credit = 0;
+        if (IsCompileCacheScan) {
+            // The compile cache scanner pauses on zero credit. ACKs carry only bytes,
+            // so budget its former 1 KiB fallback per remaining row.
+            const ui64 rowsLeft = SysViewMaxRows - SysViewRowsReceived;
+            const ui64 bytesLeft = SysViewMaxBytes - BlockBuilder->Bytes();
+            credit = std::min(bytesLeft, rowsLeft * 1_KB);
+        }
+        ctx.Send(recipient, NActors::NewEvent<NKqp::TEvKqpCompute::TEvScanDataAck>(credit));
+    }
+
     void ScanSystemView(const NActors::TActorContext& ctx) {
         if (SnapshotId) {
             Request->RaiseIssue(
@@ -344,10 +360,11 @@ private:
                                       ctx);
             }
 
+            IsCompileCacheScan = sysViewInfo
+                ? sysViewInfo->GetType() == NKikimrSysView::ECompileCacheQueries
+                : entry.TableId.SysViewInfo == "compile_cache_queries";
             SysViewScanActor = ctx.Register(tableScanActor.Release());
-
-            // Zero credit pauses scanners that use it for backpressure; grant the whole budget.
-            ctx.Send(SysViewScanActor, NActors::NewEvent<NKqp::TEvKqpCompute::TEvScanDataAck>(SysViewMaxBytes));
+            AckSystemView(ctx, SysViewScanActor);
         }
 
         TBase::Become(&TThis::StateSysViewScan);
@@ -444,10 +461,11 @@ private:
                 SysViewRowsReceived >= SysViewMaxRows ||
                 BlockBuilder->Bytes() >= SysViewMaxBytes;
 
-        if (!done) {
-            // Ask for the next page with the remaining byte budget.
-            ctx.Send(ev->Sender, NActors::NewEvent<NKqp::TEvKqpCompute::TEvScanDataAck>(SysViewMaxBytes - BlockBuilder->Bytes()));
-        } else {
+        if (!done || !IsCompileCacheScan) {
+            AckSystemView(ctx, ev->Sender);
+        }
+
+        if (done) {
             TString buffer = BlockBuilder->Finish();
             buffer.resize(BlockBuilder->Bytes());
 

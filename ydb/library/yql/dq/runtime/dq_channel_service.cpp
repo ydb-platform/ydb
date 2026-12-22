@@ -1464,14 +1464,14 @@ void TNodeState::SendDataEvent(THolder<TEvDqCompute::TEvChannelDataV2> ev, const
             auto ev2 = MakeHolder<TEvDqCompute::TEvChannelDataV2>();
             ev2->Record = ev->Record;
             // one subscription per flag: two dropped ones would bring two TEvNodeDisconnected
-            ActorSystem->Send(NActors::IEventHandle::Create(InputNodeActorId, NodeActorId, ev2.Release(),
+            ActorSystem->Send(new NActors::IEventHandle(InputNodeActorId, NodeActorId, ev2.Release(),
                 flags & ~NActors::IEventHandle::FlagSubscribeOnSession, item.SeqNo));
         }
 #endif
         LOG_T(LogPrefix << "SEND DATA, G=" << GenMajor << '.' << GenMinor << ", SeqNo=" << item.SeqNo
             << ", ChannelSeqNo=" << item.ChannelSeqNo << ", ChannelId=" << item.Descriptor->Info.ChannelId
             << ", Leading=" << item.Leading << ", Finished=" << item.Data.Finished << ", Bytes=" << item.Data.Bytes);
-        ActorSystem->Send(NActors::IEventHandle::Create(InputNodeActorId, NodeActorId, ev.Release(), flags, item.SeqNo));
+        ActorSystem->Send(new NActors::IEventHandle(InputNodeActorId, NodeActorId, ev.Release(), flags, item.SeqNo));
 #if !defined(NDEBUG)
     }
 #endif
@@ -1557,7 +1557,7 @@ void TNodeState::FailOutputs(const TString& reason) {
 void TNodeState::SendAck(THolder<TEvDqCompute::TEvChannelAckV2>& evAck, ui64 cookie) {
     ui32 flags = SendFlags(DqIcChannelControl);
 
-    ActorSystem->Send(NActors::IEventHandle::Create(OutputNodeActorId, NodeActorId, evAck.Release(), flags, cookie));
+    ActorSystem->Send(new NActors::IEventHandle(OutputNodeActorId, NodeActorId, evAck.Release(), flags, cookie));
 }
 
 void TNodeState::SendAckWithError(ui64 cookie, const TString& message) {
@@ -1821,7 +1821,7 @@ void TNodeState::HandleDiscovery(TEvDqCompute::TEvChannelDiscoveryV2::TPtr& ev) 
 
     ui32 flags = SendFlags(DqIcChannelControl);
 
-    ActorSystem->Send(NActors::IEventHandle::Create(OutputNodeActorId, NodeActorId, evAck.Release(), flags, ev->Cookie));
+    ActorSystem->Send(new NActors::IEventHandle(OutputNodeActorId, NodeActorId, evAck.Release(), flags, ev->Cookie));
 
     ResendUpdates();
 }
@@ -1884,7 +1884,7 @@ void TNodeState::HandleData(TEvDqCompute::TEvChannelDataV2::TPtr& ev) {
 
             ui32 flags = SendFlags(DqIcChannelControl);
 
-            ActorSystem->Send(NActors::IEventHandle::Create(OutputNodeActorId, NodeActorId, evAck.Release(), flags, ev->Cookie));
+            ActorSystem->Send(new NActors::IEventHandle(OutputNodeActorId, NodeActorId, evAck.Release(), flags, ev->Cookie));
         }
         return;
     }
@@ -2311,7 +2311,7 @@ void TNodeState::SendUpdateProgress(std::shared_ptr<TInputDescriptor>& descripto
         << ", EarlyFinished=" << descriptor->EarlyFinished.load() << ", PopBytes=" << descriptor->PopStats.Bytes.load()
         << ", Finishing=" << descriptor->Finishing.load() << ", MemoryPressure=" << memoryPressure);
 
-    ActorSystem->Send(NActors::IEventHandle::Create(peer.ActorId, NodeActorId, evUpdate.Release(), flags));
+    ActorSystem->Send(new NActors::IEventHandle(peer.ActorId, NodeActorId, evUpdate.Release(), flags));
 }
 
 std::shared_ptr<TOutputDescriptor> TNodeState::GetOrCreateOutputDescriptor(const TChannelFullInfo& info, IMemoryQuotaManager::TPtr quotaManager, bool bound, bool leading) {
@@ -2649,7 +2649,7 @@ void TNodeState::SendDiscovery() {
     ui32 flags = SendFlags(DqIcChannelData);
 
     // the cookie 0 is what the reply echoes, and how HandleAck tells it from a gap RESEND
-    ActorSystem->Send(NActors::IEventHandle::Create(MakeChannelServiceActorID(NodeId), NodeActorId, evDiscovery.Release(), flags, 0));
+    ActorSystem->Send(new NActors::IEventHandle(MakeChannelServiceActorID(NodeId), NodeActorId, evDiscovery.Release(), flags, 0));
 }
 
 void TDebugNodeState::HandleNullMode(TEvDqCompute::TEvChannelDataV2::TPtr& ev) {

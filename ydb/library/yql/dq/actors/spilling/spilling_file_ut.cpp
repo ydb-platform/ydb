@@ -276,7 +276,7 @@ Y_UNIT_TEST_SUITE(DqSpillingFileTests) {
 
         // terminate
         {
-            runtime.Send(IEventHandle::Create(spillingActor, tester, new TEvents::TEvPoison));
+            runtime.Send(new IEventHandle(spillingActor, tester, new TEvents::TEvPoison));
 
             std::atomic<bool> done = false;
             runtime.SetObserverFunc([&](TAutoPtr<IEventHandle>& event) {
@@ -547,7 +547,7 @@ Y_UNIT_TEST_SUITE(DqSpillingFileTests) {
 
         // close everything
         {
-            runtime.Send(IEventHandle::Create(spillingActor, tester, new TEvents::TEvPoison));
+            runtime.Send(new IEventHandle(spillingActor, tester, new TEvents::TEvPoison));
 
             std::atomic<bool> done = false;
             runtime.SetObserverFunc([&](TAutoPtr<IEventHandle>& event) {
@@ -771,7 +771,7 @@ Y_UNIT_TEST_SUITE(DqSpillingFileTests) {
         }
 
         void CloseFile() {
-            Runtime.Send(IEventHandle::Create(Actor, Tester, new TEvents::TEvPoison));
+            Runtime.Send(new IEventHandle(Actor, Tester, new TEvents::TEvPoison));
             TDispatchOptions options;
             options.FinalEvents.emplace_back(EvCloseFile);
             UNIT_ASSERT(Runtime.DispatchEvents(options));

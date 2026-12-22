@@ -411,7 +411,10 @@ class TestAsyncReplicationSerial(TestAsyncReplicationBase):
 class TestColumnExpressionBackups(TestColumnExpressionsBase):
     @classmethod
     def get_extra_feature_flags(cls):
-        return super().get_extra_feature_flags() + ["enable_fs_backups"]
+        return super().get_extra_feature_flags() + [
+            "enable_fs_backups",
+            "enable_add_column_generated_virtual",
+        ]
 
     def round_trip_s3_backup(self, cluster, source_path, restored_path):
         bucket = f"expression-backup-{self.hash_short}"
@@ -449,6 +452,17 @@ class TestColumnExpressionBackups(TestColumnExpressionsBase):
         restored = f"{table}_restored"
         self.create_table_with_expressions(query, table, expressions)
 
+        logical = list(expressions)
+        virtual = {"v"}
+        if expressions == "dvs":
+            query.query(f"ALTER TABLE `{table}` ADD COLUMN v2 Uint64 GENERATED ALWAYS AS (d + 31ul) VIRTUAL")
+            query.query(f"ALTER TABLE `{table}` ADD COLUMN unused Uint64")
+            query.query(f"ALTER TABLE `{table}` DROP COLUMN unused")
+            query.query(f"ALTER TABLE `{table}` ADD COLUMN tail Uint64")
+            query.query(f"UPDATE `{table}` SET tail = key + 100ul")
+            logical.extend(["v2", "tail"])
+            virtual.add("v2")
+
         source_path = f"{database}/{table}"
         restored_path = f"{database}/{restored}"
         if backend == "s3":
@@ -456,12 +470,16 @@ class TestColumnExpressionBackups(TestColumnExpressionsBase):
         else:
             data = self.round_trip_nfs_backup(cluster, source_path, restored_path, tmp_path)
 
-        physical = [name for name in expressions if name != "v"]
+        physical = [name for name in logical if name not in virtual]
         assert [tuple(map(int, row.split(","))) for row in data.splitlines()] == self.select_rows(query, table, physical)
-        assert self.select_rows(query, restored, expressions) == self.select_rows(query, table, expressions)
+        assert self.select_rows(query, restored, logical) == self.select_rows(query, table, logical)
 
         query.query(f"INSERT INTO `{restored}` (key, value) VALUES (3, 9)")
         self.check_new_row(query, restored, expressions)
+        if "v2" in virtual:
+            assert self.select_rows(query, restored, ["v2"])[-1] == (3, 9, 73)
+            with pytest.raises(ydb.issues.Error, match="(?i)used by generated column"):
+                query.query(f"ALTER TABLE `{restored}` DROP COLUMN d")
 
 
 class TestAsyncReplicationFulltextRowId(TestAsyncReplicationBase):

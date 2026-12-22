@@ -1285,7 +1285,10 @@ TRestoreResult TRestoreClient::DropAndRestoreExternals(const TVector<TFsBackupEn
     return Result<TRestoreResult>();
 }
 
-TRestoreResult TRestoreClient::DropAndRestoreTablesAndDependents(const TVector<TFsBackupEntry>& backupEntries, const THashMap<TString, size_t>& tables, const TVector<size_t>& views, const THashMap<TString, size_t>& replications, const TVector<size_t>& transfers, const TString& dbRestoreRoot, const TRestoreSettings& settings) {
+TRestoreResult TRestoreClient::DropAndRestoreTablesAndDependents(const TVector<TFsBackupEntry>& backupEntries,
+    const THashMap<TString, size_t>& tables, const TVector<size_t>& streamingQueries, const TVector<size_t>& views,
+    const THashMap<TString, size_t>& replications, const TVector<size_t>& transfers, const TString& dbRestoreRoot, const TRestoreSettings& settings)
+{
     // to do: verify that no replication in the entire database (not just the restore root!) depends on the tables we are going to drop
     for (const auto& [dbPath, type] : ExistingEntries) {
         if (type == ESchemeEntryType::Replication && !replications.contains(dbPath)) {
@@ -1300,6 +1303,15 @@ TRestoreResult TRestoreClient::DropAndRestoreTablesAndDependents(const TVector<T
                         TStringBuilder() << "Cannot replace the table: " << source << ", because the replication: " << dbPath << " depends on it."
                     );
                 }
+            }
+        }
+    }
+
+    for (size_t i : streamingQueries) {
+        const auto& entry = backupEntries[i];
+        if (ExistingEntries.contains(entry.DbPath)) {
+            if (auto result = Drop(entry.Type, entry.DbPath, settings); !result.IsSuccess()) {
+                return result;
             }
         }
     }
@@ -1457,16 +1469,8 @@ TRestoreResult TRestoreClient::DropAndRestore(const TFsPath& fsBackupRoot, const
         return result;
     }
 
-    for (size_t i : streamingQueries) {
-        const auto& entry = backupEntries[i];
-        if (ExistingEntries.contains(entry.DbPath)) {
-            if (auto result = Drop(entry.Type, entry.DbPath, settings); !result.IsSuccess()) {
-                return result;
-            }
-        }
-    }
-
-    if (auto result = DropAndRestoreTablesAndDependents(backupEntries, tables, views, replications, transfers, dbRestoreRoot, settings); !result.IsSuccess()) {
+    if (auto result = DropAndRestoreTablesAndDependents(backupEntries, tables, streamingQueries, views, replications, transfers, dbRestoreRoot, settings);
+        !result.IsSuccess()) {
         return result;
     }
 

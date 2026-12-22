@@ -88,6 +88,7 @@ private:
         ui32 TokenIndex;
         TString Path;
         const TCteBinding* VisibleCte;
+        TString RelocatedPath;
     };
 
     void BindCte(TString name);
@@ -98,6 +99,7 @@ private:
     void VisitScopedReferences(const google::protobuf::Message& root, const google::protobuf::Message* parameters = nullptr);
     void VisitReferences(const google::protobuf::Message& root);
     void RewriteTables();
+    TString CommonTablePrefix() const;
     TString PragmaStringValue(TStringBuf token);
     TString QuotePrefix(TStringBuf path) const;
     TString IdentifierValue(TStringBuf token);
@@ -126,6 +128,8 @@ private:
     NYql::TIssues& Issues;
     bool Failed = false;
     bool NeedsImplicitPrefix = false;
+    bool HasPathPrefixPragma = false;
+    TString LiteralTablePrefix;
 };
 
 TString RewriteAbsolutePath(const TString& path, TStringBuf backupRoot, TStringBuf restoreRoot);

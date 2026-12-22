@@ -493,6 +493,10 @@ void TReferenceRewriterBase::UseImplicitPrefix() {
 }
 
 TString TReferenceRewriterBase::ImplicitPrefixPragma() const {
+    if (LiteralTablePrefix) {
+        return TStringBuilder() << "PRAGMA TablePathPrefix('db', " << QuotePrefix(LiteralTablePrefix) << ");";
+    }
+
     if (NeedsImplicitPrefix && !GlobalPrefixReset) {
         return TStringBuilder() << "PRAGMA TablePathPrefix = " << QuotePrefix(RestoreRoot) << ';';
     }
@@ -603,7 +607,24 @@ void TReferenceRewriterBase::VisitTable(const TRule_cluster_expr* cluster, bool 
         }
     }
 
-    Tables.push_back({*pathToken, std::move(path), cluster ? nullptr : VisibleCte});
+    Tables.push_back({*pathToken, std::move(path), cluster ? nullptr : VisibleCte, {}});
+}
+
+TString TReferenceRewriterBase::CommonTablePrefix() const {
+    TStringBuf common;
+    for (const auto& table : Tables) {
+        if (table.Path.StartsWith('/')) {
+            continue;
+        }
+
+        TStringBuf prefix(table.RelocatedPath);
+        if (!prefix.ChopSuffix(table.Path) || !prefix.ChopSuffix("/") || prefix.empty() || (common && prefix != common)) {
+            return {};
+        }
+        common = prefix;
+    }
+
+    return common ? AbsolutePath(common, RestoreDatabase) : TString{};
 }
 
 void TReferenceRewriterBase::RewriteTables() {
@@ -625,9 +646,18 @@ void TReferenceRewriterBase::RewriteTables() {
         Paths->SetPathPrefix(base, NeedsImplicitPrefix ? TString(RestoreRoot) : base);
     }
 
+    for (auto& table : Tables) {
+        table.RelocatedPath = Paths->Relocate(table.Path);
+    }
+
+    if (!HasPathPrefixPragma && !NeedsImplicitPrefix && RestoreDatabase) {
+        // A shared prefix keeps the original relative names, including implicit aliases used by qualified columns.
+        LiteralTablePrefix = CommonTablePrefix();
+    }
+
     for (const auto& table : Tables) {
         auto& token = Tokens.at(table.TokenIndex).Content;
-        const auto relocated = Paths->Relocate(table.Path);
+        const auto& relocated = LiteralTablePrefix && !table.Path.StartsWith('/') ? table.Path : table.RelocatedPath;
         if (relocated != table.Path) {
             token = NKikimr::QuoteYqlIdentifier(relocated);
         }
@@ -661,12 +691,15 @@ bool TReferenceRewriterBase::RewriteCluster(const TRule_cluster_expr& cluster, b
 
     auto& token = Tokens.at(nameNode.GetStartTokenIndex()).Content;
     const auto name = IdentifierValue(token);
+    if (allowBinding && !cluster.HasBlock1() && AsciiEqualsIgnoreCase(name, "bindings")) {
+        return ExternalCluster;
+    }
+
     if (name == "db") {
         return false;
     }
 
-    if (AsciiEqualsIgnoreCase(name, "pg_catalog") || AsciiEqualsIgnoreCase(name, "information_schema") ||
-        (allowBinding && !cluster.HasBlock1() && AsciiEqualsIgnoreCase(name, "bindings"))) {
+    if (AsciiEqualsIgnoreCase(name, "pg_catalog") || AsciiEqualsIgnoreCase(name, "information_schema")) {
         return true;
     }
 
@@ -699,6 +732,7 @@ void TReferenceRewriterBase::RewritePragma(const TRule_pragma_stmt& stmt) {
     }
 
     if (!stmt.HasBlock4()) {
+        HasPathPrefixPragma = true;
         Warn(GetTokenIndexRange(stmt));
         return;
     }
@@ -720,6 +754,7 @@ void TReferenceRewriterBase::RewritePragma(const TRule_pragma_stmt& stmt) {
         value = &args.GetAlt2().GetBlock3(0).GetRule_pragma_value2();
     }
 
+    HasPathPrefixPragma = true;
     if (!value->HasAlt_pragma_value3()) {
         Warn(GetTokenIndexRange(stmt));
         return;

@@ -126,6 +126,35 @@ INSERT INTO `src/ends\x5C` SELECT * FROM `/db/src/\u00E9`;)", issues);
         UNIT_ASSERT_STRING_CONTAINS(sql, R"(INSERT INTO `copy/ends\x5C` SELECT * FROM `/db/copy/\u00E9`)");
     }
 
+    Y_UNIT_TEST(BindingsUseTheCurrentCluster) {
+        NYql::TIssues issues;
+        auto sql = Archive(
+            "INSERT INTO BiNdInGs.`src/output` SELECT * FROM bindings.`/db/src/input`; "
+            "USE `src/remote`; SELECT * FROM bindings.`/db/src/input`;", issues);
+        UNIT_ASSERT_C(RewriteCreateStreamingQuery(sql, "/db", "/db/dst", "/db/dst/q", issues), issues.ToString());
+        UNIT_ASSERT_C(issues.Empty(), issues.ToString());
+        UNIT_ASSERT_STRING_CONTAINS(sql, "INSERT INTO BiNdInGs.`dst/output` SELECT * FROM bindings.`/db/dst/input`;");
+        UNIT_ASSERT_STRING_CONTAINS(sql, "USE `/db/dst/remote`; SELECT * FROM bindings.`/db/src/input`;");
+    }
+
+    Y_UNIT_TEST(ViewRelativeNamesShareALocalTablePrefix) {
+        NYql::TIssues issues;
+        auto sql = BuildCreateViewQuery("v", "/db/v", R"(
+            SELECT l.k FROM l JOIN `nested/r` AS r ON l.k = r.k
+            UNION ALL SELECT k FROM `/db/absolute`
+            UNION ALL SELECT k FROM `/db/external`.`remote/key`;
+        )", "/db", "/db", issues);
+        UNIT_ASSERT_C(RewriteCreateViewQueryWithDatabase(sql, "/other", "/other/copy", "/other/copy/v", issues), issues.ToString());
+        UNIT_ASSERT_C(issues.Empty(), issues.ToString());
+        UNIT_ASSERT_STRING_CONTAINS(sql, "TablePathPrefix(");
+        UNIT_ASSERT_STRING_CONTAINS(sql, "/other/copy");
+        UNIT_ASSERT_STRING_CONTAINS(sql, "l.k");
+        UNIT_ASSERT(!sql.Contains("`copy/l`"));
+        UNIT_ASSERT_STRING_CONTAINS(sql, "`nested/r`");
+        UNIT_ASSERT_STRING_CONTAINS(sql, "`/other/copy/absolute`");
+        UNIT_ASSERT_STRING_CONTAINS(sql, "`/other/copy/external`.`remote/key`");
+    }
+
     Y_UNIT_TEST(ViewTableReferencesUseTheSameIdentifierEncoding) {
         NYql::TIssues issues;
         TString sql = BuildCreateViewQuery("v`1", "/db/src/v`1", R"(SELECT * FROM `\x2fdb/src/t\x60x`;)", "/db", "/db/src", issues);
@@ -514,6 +543,93 @@ SELECT * FROM plain_name;)", issues);
         UNIT_ASSERT(!RewriteCreateViewQuery(sql, "/new", /* restoreRootIsDatabase */ true, "/new/v", issues));
         UNIT_ASSERT_VALUES_EQUAL(sql, original);
         UNIT_ASSERT_STRING_CONTAINS(issues.ToString(), "Unexpected statement in the view context");
+    }
+
+    Y_UNIT_TEST(ViewBackupAndRestoreValidateDifferentStatements) {
+        NYql::TIssues backupIssues;
+        UNIT_ASSERT(BuildCreateViewQuery("v", "/db/v", "PRAGMA OrderedColumns; DROP VIEW v;", "/db", "/db", backupIssues).empty());
+        UNIT_ASSERT_STRING_CONTAINS(backupIssues.ToString(), "Expected SELECT after the view context statements");
+
+        for (const auto& [original, error] :
+            TVector<std::pair<TString, TString>>{
+                { "PRAGMA OrderedColumns; SELECT 1;", "Expected CREATE VIEW after the view context statements" },
+                { "CREATE VIEW @v WITH security_invoker = TRUE AS SELECT 1;", "Expected a literal view name" },
+            })
+        {
+            NYql::TIssues issues;
+            auto sql = original;
+            UNIT_ASSERT(!RewriteCreateViewQueryWithDatabase(sql, "/db", "/db/copy", "/db/copy/v", issues));
+            UNIT_ASSERT_STRING_CONTAINS(issues.ToString(), error);
+            UNIT_ASSERT_VALUES_EQUAL(sql, original);
+        }
+    }
+
+    Y_UNIT_TEST(InvalidClusterIdentifierRejectsViewAndStreamingQueryBackup) {
+        const TString select = R"(SELECT * FROM `src/\xzz`.events;)";
+        NYql::TIssues viewIssues;
+        UNIT_ASSERT(BuildCreateViewQuery("v", "/db/src/v", select, "/db", "/db/src", viewIssues).empty());
+        UNIT_ASSERT_STRING_CONTAINS(viewIssues.ToString(), "Invalid quoted identifier");
+
+        NYql::TIssues streamingIssues;
+        UNIT_ASSERT(Archive(select, streamingIssues).empty());
+        UNIT_ASSERT_STRING_CONTAINS(streamingIssues.ToString(), "Invalid quoted identifier");
+    }
+
+    Y_UNIT_TEST(InvalidArchiveRootsPreserveReferencesAndReportWhy) {
+        for (const auto& [root, warning] :
+            TVector<std::pair<TString, TString>>{
+                { "/db2/src", "outside backup database" },
+                { "/db/src/../sibling", "contains dot only segments" },
+            })
+        {
+            TString sql = TStringBuilder() << "-- database: \"/db\"\n-- backup root: \"" << root << "\"\n"
+                                           << "CREATE STREAMING QUERY q AS DO BEGIN SELECT * FROM `/db/src/t` JOIN `src/u` ON true; END DO;";
+            NYql::TIssues issues;
+            UNIT_ASSERT_C(RewriteCreateStreamingQuery(sql, "/db", "/db/copy", "/db/copy/q", issues), issues.ToString());
+            UNIT_ASSERT_STRING_CONTAINS(sql, "FROM `/db/src/t` JOIN `src/u`");
+            UNIT_ASSERT_STRING_CONTAINS(issues.ToString(), warning);
+            UNIT_ASSERT(issues.begin()->Severity == NYql::TSeverityIds::S_WARNING);
+        }
+    }
+
+    Y_UNIT_TEST(ExplicitPrefixWithMultilineStringQuoting) {
+        NYql::TIssues issues;
+        auto sql = Archive("PRAGMA TablePathPrefix = @@/db/src/nested@@; SELECT * FROM input;", issues);
+        UNIT_ASSERT_C(RewriteCreateStreamingQuery(sql, "/db", "/db/copy", "/db/copy/q", issues), issues.ToString());
+        UNIT_ASSERT_C(issues.Empty(), issues.ToString());
+        UNIT_ASSERT_STRING_CONTAINS(sql, R"(PRAGMA TablePathPrefix = "/db/copy/nested"; SELECT * FROM input;)");
+    }
+
+    Y_UNIT_TEST(LoopParameterShadowsNamedSourceOnlyInLoopBody) {
+        const TString body = R"(
+            $rows = SELECT * FROM `/db/src/input`;
+            EVALUATE FOR $rows IN AsList('topic') DO BEGIN
+                SELECT * FROM $rows;
+            END DO ELSE DO BEGIN
+                SELECT * FROM $rows;
+            END DO;
+            SELECT * FROM $rows;
+        )";
+        NYql::TIssues backupIssues;
+        auto sql = Archive(body, backupIssues);
+        UNIT_ASSERT_C(!sql.empty(), backupIssues.ToString());
+        NYql::TIssues issues;
+        UNIT_ASSERT_C(RewriteCreateStreamingQuery(sql, "/db", "/db/copy", "/db/copy/q", issues), issues.ToString());
+        UNIT_ASSERT_VALUES_EQUAL_C(issues.Size(), 1, issues.ToString());
+        UNIT_ASSERT_STRING_CONTAINS(issues.ToString(), R"(Check computed reference "$rows")");
+        UNIT_ASSERT_STRING_CONTAINS(sql, "`/db/copy/input`");
+        UNIT_ASSERT_STRING_CONTAINS(sql, R"(PRAGMA TablePathPrefix = "/db/copy";)");
+    }
+
+    Y_UNIT_TEST(RecursiveCteKeepsItsOwnNameAndRelocatesSeedTable) {
+        NYql::TIssues issues;
+        auto sql = Archive(R"(WITH RECURSIVE `src/rows` AS (
+            SELECT k FROM `src/seed` UNION ALL SELECT k + 1 FROM `src/rows` WHERE k < 10
+        ) SELECT * FROM `src/rows`;)", issues);
+        UNIT_ASSERT_C(RewriteCreateStreamingQuery(sql, "/db", "/db/dst", "/db/dst/q", issues), issues.ToString());
+        UNIT_ASSERT_C(issues.Empty(), issues.ToString());
+        UNIT_ASSERT_STRING_CONTAINS(sql, "`dst/seed`");
+        UNIT_ASSERT_VALUES_EQUAL_C(StringSplitter(sql).SplitByString("`src/rows`").Count() - 1, 3, sql);
     }
 
     Y_UNIT_TEST(RejectMalformedIdentifierOnRestore) {

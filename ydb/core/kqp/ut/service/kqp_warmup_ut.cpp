@@ -1109,6 +1109,54 @@ namespace {
                 "Warmup should fail due to hard deadline: " << warmupComplete->Get()->Message);
         }
 
+        Y_UNIT_TEST_TWIN(WarmupDoesNotDispatchAfterDeadline, HardDeadline) {
+            TWarmupTestParams params;
+            params.UseRealThreads = false;
+            params.UserSids = {"user0"};
+            params.FillImplicitParams = false;
+            TKikimrRunner kikimr(MakeWarmupTestSettings(params));
+            auto env = PrepareWarmupTest(kikimr, params);
+            UNIT_ASSERT(env.ExpectedUniqueCount > 1);
+            auto& runtime = env.Runtime;
+
+            TKqpWarmupConfig config;
+            config.SoftDeadline = TDuration::Seconds(5);
+            config.HardDeadline = TDuration::Seconds(15);
+            config.MaxConcurrentCompilations = 1;
+            const auto edge = runtime.AllocateEdgeActor(env.NodeId);
+            const auto actor = runtime.Register(CreateKqpWarmupActor(config, "/Root", "", {edge}), env.NodeId);
+            ui32 prepares = 0;
+            const auto observer = runtime.AddObserver<TEvKqp::TEvQueryRequest>(
+                [&](TEvKqp::TEvQueryRequest::TPtr& ev) {
+                    if (ev->Recipient == MakeKqpProxyID(runtime.GetNodeId(env.NodeId))
+                            && ev->Get()->Record.GetRequest().GetIsWarmupCompilation()) {
+                        ++prepares;
+                    }
+                });
+            NActors::TBlockEvents<TEvKqp::TEvQueryResponse> replies(runtime,
+                [&](const auto& ev) { return ev->Recipient == actor; });
+
+            TDispatchOptions opts;
+            opts.FinalEvents.emplace_back(TEvents::TSystem::Bootstrap, 1);
+            runtime.DispatchEvents(opts, TDuration::Seconds(1));
+            runtime.Send(new IEventHandle(actor, edge,
+                new TEvStartWarmup(env.NodeCount, CollectNodeIds(env))), env.NodeId);
+            runtime.WaitFor("first warmup reply", [&] { return replies.size() == 1; }, config.SoftDeadline);
+
+            UNIT_ASSERT_VALUES_EQUAL(prepares, 1u);
+            // Free the only slot after the deadline, keeping timer events out of the mailbox.
+            NActors::TBlockEvents<IEventHandle> timers(runtime, [&](const auto& ev) {
+                return ev->Recipient == actor && ev->Sender == actor;
+            });
+            runtime.AdvanceCurrentTime(HardDeadline ? config.HardDeadline : config.SoftDeadline);
+            replies.Stop().Unblock();
+            auto complete = runtime.GrabEdgeEvent<TEvKqpWarmupComplete>(edge, TDuration::Seconds(1));
+            UNIT_ASSERT(complete);
+            UNIT_ASSERT_VALUES_EQUAL(complete->Get()->Success, !HardDeadline);
+            UNIT_ASSERT_VALUES_EQUAL(complete->Get()->EntriesLoaded, HardDeadline ? 0u : 1u);
+            UNIT_ASSERT_VALUES_EQUAL(prepares, 1u);
+        }
+
         Y_UNIT_TEST(WarmupFetchHardDeadline) {
             TWarmupTestParams params;
             params.UseRealThreads = false;
@@ -1131,9 +1179,11 @@ namespace {
                     }
                 });
 
-            TKqpWarmupConfig config;
-            config.SoftDeadline = TDuration::Seconds(1);
-            config.HardDeadline = TDuration::Seconds(1);
+            NKikimrConfig::TTableServiceConfig::TCompileCacheWarmupConfig proto;
+            proto.SetSoftDeadlineSeconds(1);
+            proto.SetHardDeadlineSeconds(0);
+            const auto config = ImportWarmupConfigFromProto(proto);
+            UNIT_ASSERT_VALUES_EQUAL(config.HardDeadline, config.SoftDeadline);
             const auto start = env.Runtime.GetCurrentTime();
             auto complete = RunWarmup(env, config, TDuration::Seconds(5), true);
             UNIT_ASSERT(complete);

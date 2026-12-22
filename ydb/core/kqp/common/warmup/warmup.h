@@ -9,6 +9,8 @@
 
 #include <util/datetime/base.h>
 
+#include <algorithm>
+
 namespace NKikimr::NKqp {
 
 inline constexpr size_t MaxWarmupGroupSids = 256;
@@ -39,7 +41,7 @@ struct TEvStartWarmup : public NActors::TEventLocal<TEvStartWarmup, TKqpEvents::
 };
 
 struct TKqpWarmupConfig {
-    TDuration SoftDeadline = TDuration::Seconds(10);       // Soft deadline: time for discovery + compilation after warmup actor start
+    TDuration SoftDeadline = TDuration::Seconds(10);       // Armed after board sync and restarted once for fetch + compilation.
     TDuration HardDeadline = TDuration::Seconds(20);       // Hard deadline: max time from actor start (must be >= SoftDeadline)
     ui32 MaxConcurrentCompilations = 5;
     ui32 MaxQueriesToLoad = 1000;
@@ -50,7 +52,8 @@ struct TKqpWarmupConfig {
 inline TKqpWarmupConfig ImportWarmupConfigFromProto(const NKikimrConfig::TTableServiceConfig::TCompileCacheWarmupConfig& proto) {
     TKqpWarmupConfig config;
     config.SoftDeadline = TDuration::Seconds(proto.GetSoftDeadlineSeconds());
-    config.HardDeadline = TDuration::Seconds(proto.GetHardDeadlineSeconds());
+    // Use the same hard limit for the actor and all fallback timers that open the node to clients.
+    config.HardDeadline = std::max(config.SoftDeadline, TDuration::Seconds(proto.GetHardDeadlineSeconds()));
     config.MaxConcurrentCompilations = proto.GetMaxConcurrentCompilations();
     config.MaxQueriesToLoad = proto.GetMaxQueriesToLoad();
     config.MaxNodesToRequest = proto.GetMaxNodesToRequest();

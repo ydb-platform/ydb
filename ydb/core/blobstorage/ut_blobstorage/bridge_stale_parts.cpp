@@ -352,14 +352,12 @@ namespace {
         env.Runtime->FilterFunction = {};
     }
 
-} // anonymous
-
-Y_UNIT_TEST_SUITE(BridgeStaleParts) {
-
     // the nodes of pile 2 know the newest cluster state, but not the group states made since pile 1 started to get synced;
     // the only part to ask by the group state they have is the one of pile 2, which is still being synced and lacks the
-    // last blob; discovery must not take its answer, and has to wait for the newer group state
-    Y_UNIT_TEST(DiscoverWaitsForTrustedPile) {
+    // last blob; the read must not take its answer, and has to wait for the newer group state
+    template<typename TResult>
+    void CheckReadWaitsForTrustedPile(const std::function<IEventBase*(const TLogoBlobID& last)>& makeRequest,
+            const std::function<void(const TResult& result, const TLogoBlobID& last, const TString& data)>& check) {
         TEnvironmentSetup env({
             .NodeCount = 24,
             .Erasure = TBlobStorageGroupType::Erasure4Plus2Block,
@@ -422,18 +420,50 @@ Y_UNIT_TEST_SUITE(BridgeStaleParts) {
 
         const TActorId edge = env.Runtime->AllocateEdgeActor(nodeId, __FILE__, __LINE__);
         env.Runtime->WrapInActorContext(edge, [&] {
-            SendToBSProxy(edge, groupId, NActors::NewEvent<TEvBlobStorage::TEvDiscover>(id.TabletID(), 0, /*readBody=*/ true,
-                /*discoverBlockedGeneration=*/ false, TInstant::Max(), 0, /*fromLeader=*/ true));
+            SendToBSProxy(edge, groupId, makeRequest(id));
         });
-        auto res = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvDiscoverResult>(edge, false,
-            env.Runtime->GetClock() + TDuration::Seconds(1));
-        UNIT_ASSERT_C(!res, "discovery answered by the part being synced: " << res->Get()->ToString());
+        auto res = env.WaitForEdgeActorEvent<TResult>(edge, false, env.Runtime->GetClock() + TDuration::Seconds(1));
+        UNIT_ASSERT_C(!res, "read answered by the part being synced: " << res->Get()->ToString());
 
         groupStates.Release();
-        res = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvDiscoverResult>(edge, false);
-        UNIT_ASSERT_VALUES_EQUAL_C(res->Get()->Status, NKikimrProto::OK, res->Get()->ToString());
-        UNIT_ASSERT_VALUES_EQUAL(res->Get()->Id, id);
-        UNIT_ASSERT_VALUES_EQUAL(res->Get()->Buffer, data);
+        res = env.WaitForEdgeActorEvent<TResult>(edge, false);
+        check(*res->Get(), id, data);
+    }
+
+} // anonymous
+
+Y_UNIT_TEST_SUITE(BridgeStaleParts) {
+
+    Y_UNIT_TEST(DiscoverWaitsForTrustedPile) {
+        CheckReadWaitsForTrustedPile<TEvBlobStorage::TEvDiscoverResult>([](const TLogoBlobID& last) {
+            return NActors::NewEvent<TEvBlobStorage::TEvDiscover>(last.TabletID(), 0, /*readBody=*/ true,
+                /*discoverBlockedGeneration=*/ false, TInstant::Max(), 0, /*fromLeader=*/ true);
+        }, [](const auto& result, const TLogoBlobID& last, const TString& data) {
+            UNIT_ASSERT_VALUES_EQUAL_C(result.Status, NKikimrProto::OK, result.ToString());
+            UNIT_ASSERT_VALUES_EQUAL(result.Id, last);
+            UNIT_ASSERT_VALUES_EQUAL(result.Buffer, data);
+        });
+    }
+
+    Y_UNIT_TEST(RangeWithRestoreWaitsForTrustedPile) {
+        CheckReadWaitsForTrustedPile<TEvBlobStorage::TEvRangeResult>([](const TLogoBlobID& last) {
+            return NActors::NewEvent<TEvBlobStorage::TEvRange>(last.TabletID(), TLogoBlobID(last.TabletID(), 0, 0, 0, 0, 0),
+                last, /*mustRestoreFirst=*/ true, TInstant::Max());
+        }, [](const auto& result, const TLogoBlobID& last, const TString& data) {
+            UNIT_ASSERT_VALUES_EQUAL_C(result.Status, NKikimrProto::OK, result.ToString());
+            UNIT_ASSERT_VALUES_EQUAL_C(result.Responses.size(), 2, result.ToString());
+            UNIT_ASSERT_VALUES_EQUAL(result.Responses.back().Id, last);
+            UNIT_ASSERT_VALUES_EQUAL(result.Responses.back().Buffer, data);
+        });
+    }
+
+    Y_UNIT_TEST(GetWithRestoreWaitsForTrustedPile) {
+        CheckReadWaitsForTrustedPile<TEvBlobStorage::TEvGetResult>([](const TLogoBlobID& last) {
+            return NActors::NewEvent<TEvBlobStorage::TEvGet>(last, 0, 0, TInstant::Max(), NKikimrBlobStorage::FastRead,
+                /*mustRestoreFirst=*/ true);
+        }, [](const auto& result, const TLogoBlobID& /*last*/, const TString& data) {
+            CheckGetResult(result, data);
+        });
     }
 
     Y_UNIT_TEST_TWIN(AssimilateWaitsForCompleteInventory, reverse) {

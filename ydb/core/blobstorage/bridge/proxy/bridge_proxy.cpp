@@ -1808,9 +1808,13 @@ namespace NKikimr {
             std::vector<TBridgePileId> deferredGetPiles;
             std::vector<std::tuple<TBridgePileId, std::unique_ptr<IEventBase>>> backgroundWrites;
             std::vector<TGroupId> garbageHeldBack; // the parts of HOT_STANDBY piles not getting garbage collection
-            // the parts being synced may lack blobs, so these requests need the answer of the part holding everything
-            constexpr bool needsTrustedPile = std::is_same_v<TEvent, TEvBlobStorage::TEvAssimilate> ||
+            // the parts being synced may lack blobs, so these requests need the answer of the part holding everything; reads
+            // without MustRestoreFirst check that they have got it when they complete
+            bool needsTrustedPile = std::is_same_v<TEvent, TEvBlobStorage::TEvAssimilate> ||
                 std::is_same_v<TEvent, TEvBlobStorage::TEvDiscover>;
+            if constexpr (std::is_same_v<TEvent, TEvBlobStorage::TEvGet> || std::is_same_v<TEvent, TEvBlobStorage::TEvRange>) {
+                needsTrustedPile = ev->Get()->MustRestoreFirst;
+            }
             bool hasTrustedPile = false;
             bool reachesAuthority = !authorityPileId;
 
@@ -1868,7 +1872,7 @@ namespace NKikimr {
                     }
                 }
                 if (auto eventToSend = PrepareEvent(groupPileInfo, *ev->Get(), pile->BridgePileId)) {
-                    if constexpr (needsTrustedPile) {
+                    if (needsTrustedPile) {
                         // A DATA part may already be the sole writer in a newer view. Its reply (or generation fence)
                         // is needed even though this view still trusts another part for completeness.
                         hasTrustedPile |= PartHoldsEverything(state, *pile, authorityPileId);

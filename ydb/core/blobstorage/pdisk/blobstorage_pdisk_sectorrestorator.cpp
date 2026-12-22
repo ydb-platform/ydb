@@ -188,7 +188,7 @@ void TSectorRestorator::WriteSector(ui8 *sectorData, ui64 writeOffset) {
         Y_VERIFY_S(Format.SectorSize <= buffer->Size(), PCtx->PDiskLogPrefix);
         memcpy(buffer->Data(), sectorData, (size_t)Format.SectorSize);
         REQUEST_VALGRIND_CHECK_MEM_IS_DEFINED(buffer->Data(), Format.SectorSize);
-        PCtx->ActorSystem->Send(PCtx->PDiskActor, new TEvLogSectorRestore(buffer->Data(), Format.SectorSize, writeOffset, buffer));
+        PCtx->ActorSystem->Send(PCtx->PDiskActor, NActors::NewEvent<TEvLogSectorRestore>(buffer->Data(), Format.SectorSize, writeOffset, buffer));
     }
 }
 

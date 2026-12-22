@@ -48,7 +48,7 @@ namespace NKikimr {
             {"housekeeping", housekeeping},
             {"purpose", NPDisk::AllocationPurposeName(purpose)},
             {"marker", "BSVSFA01"});
-        ctx.Send(PDiskCtx->PDiskId, new NPDisk::TEvChunkReserve(PDiskCtx->Dsk->Owner, PDiskCtx->Dsk->OwnerRound,
+        ctx.Send(PDiskCtx->PDiskId, NActors::NewEvent<NPDisk::TEvChunkReserve>(PDiskCtx->Dsk->Owner, PDiskCtx->Dsk->OwnerRound,
             ui32(shortfall.Total()), housekeeping, refuseAtColor, purpose));
         return EDecision::Wait;
     }

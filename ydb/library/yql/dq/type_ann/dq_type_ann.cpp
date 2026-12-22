@@ -634,7 +634,7 @@ bool EnsureHashJoinCoreKindAndKeys(const TExprNode& joinTypeNode, TExprNode& lef
                                 "Specifying key columns is not allowed for cross join"));
             return false;
         }
-    } else if (joinType != "Full" && leftKeysNode.ChildrenSize() == 0) {
+    } else if ((joinType == "Inner" || joinType == MarkJoinKind) && leftKeysNode.ChildrenSize() == 0) {
         ctx.AddError(TIssue(ctx.GetPosition(leftKeysNode.Pos()), "At least one key column must be specified"));
         return false;
     }

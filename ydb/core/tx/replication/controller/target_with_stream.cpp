@@ -283,6 +283,13 @@ void TTargetWithStream::Progress(const TActorContext& ctx) {
         // A queued or retrying create must not reach a source no round has checked on this connection.
         Reset(StreamCreator);
     }
+    // A drop, like a create, reaches only a source checked on this connection: stop it before the proxy refresh.
+    const bool holdDrop = GetStreamState() == EStreamState::Removing && IsSchemaSync(replication->GetConfig())
+        && replication->GetState() != TReplication::EState::Removing
+        && (!replication->GetYdbProxy() || sourceUnverified);
+    if (holdDrop) {
+        Reset(StreamRemover);
+    }
 
     // Source setup can return before destination progress, including while the
     // replication is initially PAUSED. Refresh retained source actors first.
@@ -329,11 +336,7 @@ void TTargetWithStream::Progress(const TActorContext& ctx) {
     case EStreamState::Removing:
         if (HasWorkers()) {
             RemoveWorkers(ctx);
-        } else if (IsSchemaSync(replication->GetConfig()) && replication->GetState() != TReplication::EState::Removing
-            && (!replication->GetYdbProxy() || sourceUnverified))
-        {
-            // A drop, like a create, reaches only a source checked on this connection.
-            Reset(StreamRemover);
+        } else if (holdDrop) {
             if (replication->GetDesiredState() == TReplication::EState::Done
                 && (!replication->GetYdbProxy() || replication->IsSourceCheckFailed()))
             {

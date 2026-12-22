@@ -1000,6 +1000,88 @@ Y_UNIT_TEST_SUITE(SchemaSyncLateJoin) {
         UNIT_ASSERT(HasObject(env, NKikimrReplication::TSchemaSyncState::OBJECT_STATE_BLOCKED));
     }
 
+    // Counts changefeed drops proposed to the source and holds the first one; refuses navigates while blind.
+    class TDropStreamHold: public TActor<TDropStreamHold> {
+    public:
+        TDropStreamHold(const TActorId& proxy, std::shared_ptr<std::atomic<ui32>> drops,
+                std::shared_ptr<std::atomic<bool>> blind)
+            : TActor(&TThis::StateWork)
+            , Proxy(proxy)
+            , Drops(std::move(drops))
+            , Blind(std::move(blind))
+        {
+        }
+
+        STATEFN(StateWork) {
+            if (ev->GetTypeRewrite() == TEvTxUserProxy::EvProposeTransaction
+                && ev->Get<TEvTxUserProxy::TEvProposeTransaction>()->Record.GetTransaction().GetModifyScheme()
+                    .GetOperationType() == NKikimrSchemeOp::ESchemeOpDropCdcStream
+                && Drops->fetch_add(1) == 0)
+            {
+                Held = ev;
+                return;
+            }
+            if (ev->GetTypeRewrite() == TEvTxUserProxy::EvNavigate && Blind->load()) {
+                auto result = MakeHolder<NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResultBuilder>();
+                result->Record.SetStatus(NKikimrScheme::StatusNotAvailable);
+                Send(ev->Sender, result.Release());
+                return;
+            }
+            TActivationContext::Forward(ev, Proxy);
+        }
+
+    private:
+        const TActorId Proxy;
+        std::shared_ptr<std::atomic<ui32>> Drops;
+        std::shared_ptr<std::atomic<bool>> Blind;
+        TAutoPtr<IEventHandle> Held;
+    };
+
+    // A credentials ALTER replaces the proxy while a drop is in flight: the remover must not resend it unchecked.
+    Y_UNIT_TEST(ProxyChangeDuringStreamDropWaitsForSourceCheck) {
+        TSchemaSyncEnv env;
+        env.Exec(env.Destination, "CREATE TABLE `/Root/dst/late` (key Uint32, value Utf8, PRIMARY KEY (key));");
+        env.WaitFor([&] { return env.Describe().GetSchemaSync().GetInitialRoundDone(); }, "initial round");
+        env.SetDropStreamLimit(0);
+        env.Exec(env.Source, "CREATE TABLE `/Root/src/late` (key Uint32, value Utf8, PRIMARY KEY (key));");
+        env.WaitFor([&] {
+            return HasObject(env, NKikimrReplication::TSchemaSyncState::OBJECT_STATE_BLOCKED)
+                && env.Describe().TargetsSize() == 1 && SrcStreams(env, "/Root/src/late") == 1;
+        }, "blocked join holding its stream drop");
+        auto& source = env.Source.GetRuntime();
+        auto drops = std::make_shared<std::atomic<ui32>>(0);
+        auto blind = std::make_shared<std::atomic<bool>>(false);
+        source.RegisterService(MakeTxProxyID(), source.Register(
+            new TDropStreamHold(source.GetLocalServiceId(MakeTxProxyID()), drops, blind)));
+        env.SetDropStreamLimit(1);
+        env.PokeDropStreamQueue();
+        env.WaitFor([&] { return drops->load() == 1; }, "drop held");
+
+        // No round can check the new connection while blind.
+        blind->store(true);
+        const auto alter = [&](const TString& settings) {
+            env.Exec(env.Destination, TStringBuilder() << "ALTER ASYNC REPLICATION `" << TSchemaSyncEnv::ReplicationPath
+                << "` SET (" << settings << ");");
+        };
+        alter("STATE = 'PAUSED'");
+        env.WaitFor([&] { return env.Describe().GetState().HasPaused(); }, "paused");
+        alter("TOKEN = 'root@builtin'");
+        for (int i = 0; i < 5; ++i) {
+            env.PokeDropStreamQueue();
+            Sleep(TDuration::Seconds(1));
+        }
+        UNIT_ASSERT_VALUES_EQUAL(drops->load(), 1);
+
+        // The ALTER cleared the stored identity: only a walk after resume checks the new connection.
+        blind->store(false);
+        alter("STATE = 'STANDBY'");
+        env.WaitFor([&] {
+            env.PokeDropStreamQueue();
+            return env.Describe().TargetsSize() == 0 && SrcStreams(env, "/Root/src/late") == 0;
+        }, "stream dropped after the check");
+        UNIT_ASSERT_GE(drops->load(), 2u);
+    }
+
     // A failed cleanup of a blocked join backs off on its own: the join keeps its 30 s delay.
     Y_UNIT_TEST(FailedCleanupKeepsJoinBackoff) {
         TSchemaSyncEnv env;

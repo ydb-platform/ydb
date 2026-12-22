@@ -2021,13 +2021,18 @@ protected:
 
     // sync CA only
     ui32 SendDataChunkToAsyncOutput(ui64 outputIndex, TAsyncOutputInfoBase& outputInfo, ui64 bytes) {
+        const ui64 freeRows = outputInfo.AsyncOutput->GetFreeRows();
+        if (!freeRows && !outputInfo.Finished) {
+            return 0;
+        }
+
         auto sink = outputInfo.Buffer;
 
         NKikimr::NMiniKQL::TUnboxedValueBatch dataBatch(sink->GetOutputType());
         NDqProto::TWatermark watermark;
         NDqProto::TCheckpoint checkpoint;
 
-        const ui64 dataSize = !outputInfo.Finished ? sink->Pop(dataBatch, bytes) : 0;
+        const ui64 dataSize = !outputInfo.Finished ? sink->Pop(dataBatch, bytes, freeRows) : 0;
         const bool hasWatermark = sink->Pop(watermark);
         const bool hasCheckpoint = sink->Pop(checkpoint);
         if (!dataSize && !hasCheckpoint) {

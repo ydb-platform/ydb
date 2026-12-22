@@ -164,6 +164,8 @@ struct TMockSinkState: public TThrRefBase {
     using TPtr = TIntrusivePtr<TMockSinkState>;
 
     std::atomic<ui64> SendDataCalls = 0;
+    std::atomic<ui64> FreeRows = std::numeric_limits<ui64>::max();
+    std::atomic<bool> RowLimitReached = false;
     std::atomic<ui64> Rows = 0;
     std::atomic<bool> Finished = false;
 
@@ -226,6 +228,14 @@ private:
         return 1_MB;
     }
 
+    ui64 GetFreeRows() const override {
+        const auto rows = State->FreeRows.load();
+        if (!rows) {
+            State->RowLimitReached = true;
+        }
+        return rows;
+    }
+
     const TDqAsyncStats& GetEgressStats() const override {
         return EgressStats;
     }
@@ -238,6 +248,7 @@ private:
     ) override {
         ++State->SendDataCalls;
         State->Rows += batch.RowCount();
+        State->FreeRows -= batch.RowCount();
         batch.clear();
         if (finished) {
             State->Finished = true;
@@ -1774,6 +1785,39 @@ Y_UNIT_TEST_SUITE(TSyncComputeActorTest) {
         UNIT_ASSERT_EQUAL_C(SinkState->Rows.load(), 0, "no rows were sent to the task, got " << SinkState->Rows.load());
         // the only expected send is the finishing one: watermark itself is not passed to the sink
         UNIT_ASSERT_EQUAL_C(SinkState->SendDataCalls.load(), 1, "unexpected number of sends: " << SinkState->SendDataCalls.load());
+    }
+
+    Y_UNIT_TEST_F(SinkRowLimitPausesAndResumesWithFreeBytes, TSyncComputeActorTestFixture) {
+        SinkState->FreeRows = 1;
+        NDqProto::TDqTask task;
+        GenerateSquareProgram(task, [](TExprContext& ctx) {
+            return ctx.MakeType<TDataExprType>(EDataSlot::Int32);
+        });
+        auto channel = AddDummyInputChannel(task, InputChannelId);
+        AddMockSinkOutput(task);
+        auto syncCA = CreateTestSyncComputeActor(task);
+        ActorSystem.EnableScheduleForActor(syncCA, true);
+        ActorSystem.GrabEdgeEvent<TEvDqCompute::TEvState>(EdgeActor);
+
+        ui32 seqNo = 0;
+        SendData([&](ui32 packet, bool) {
+            for (ui32 row = 1; row <= 3; ++row) {
+                PushRow(CreateRow(row, packet), channel);
+            }
+            return std::pair{channel, &seqNo};
+        }, syncCA, 1, true);
+
+        WaitFor([&] { return SinkState->RowLimitReached.load() || SinkState->Finished.load(); },
+            "compute actor did not recheck the row limit");
+        UNIT_ASSERT_VALUES_EQUAL(SinkState->Rows.load(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(SinkState->SendDataCalls.load(), 1);
+        UNIT_ASSERT(!SinkState->Finished.load());
+
+        SinkState->FreeRows = 2;
+        ActorSystem.Send(syncCA, EdgeActor, new TEvDqCompute::TEvResumeExecution());
+        WaitForSinkFinished();
+        UNIT_ASSERT_VALUES_EQUAL(SinkState->Rows.load(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(SinkState->SendDataCalls.load(), 2);
     }
 
     Y_UNIT_TEST_F(DataWithWatermarkToSink, TSyncComputeActorTestFixture) {

@@ -189,11 +189,11 @@ struct IDqComputeActorAsyncOutput {
 
     virtual i64 GetFreeSpace() const = 0;
 
-    // Outputs with hard admission limits must not receive channel overcommit.
-    // GetFreeSpace still uses estimated bytes; buffer Pop may include the last
-    // whole row, so such outputs must reserve capacity for that row as well.
-    virtual bool AllowFreeSpaceOvercommit() const {
-        return true;
+    // Hard limit on batch.RowCount() for the next unboxed SendData, independent
+    // of byte estimates and channel overcommit. Resume execution when space
+    // becomes available after returning zero.
+    virtual ui64 GetFreeRows() const {
+        return std::numeric_limits<ui64>::max();
     }
 
     virtual const TDqAsyncStats& GetEgressStats() const = 0;

@@ -59,7 +59,7 @@ class TBlobStorageGroupStatusRequest : public TBlobStorageGroupRequestActor {
     }
 
     void ReplyAndDie(NKikimrProto::EReplyStatus status) override {
-        auto result = std::make_unique<TEvBlobStorage::TEvStatusResult>(status, StatusFlags.Raw);
+        auto result = NActors::MakeEventUnique<TEvBlobStorage::TEvStatusResult>(status, StatusFlags.Raw);
         if (ApproximateFreeSpaceShare) {
             result->ApproximateFreeSpaceShare = *ApproximateFreeSpaceShare;
         }
@@ -70,7 +70,7 @@ class TBlobStorageGroupStatusRequest : public TBlobStorageGroupRequestActor {
 
     std::unique_ptr<IEventBase> RestartQuery(ui32 counter) override {
         ++*Mon->NodeMon->RestartStatus;
-        auto ev = std::make_unique<TEvBlobStorage::TEvStatus>(Deadline);
+        auto ev = NActors::MakeEventUnique<TEvBlobStorage::TEvStatus>(Deadline);
         ev->RestartCounter = counter;
         return ev;
     }

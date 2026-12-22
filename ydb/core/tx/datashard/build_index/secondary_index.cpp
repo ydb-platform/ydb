@@ -552,14 +552,15 @@ public:
                 SequenceColumns.push_back({
                     .ColumnIdx = i,
                     .SequencePath = column.default_from_sequence(),
-                    .BitReverse = column.bit_reverse_sequence_value(),
+                    // __ydb_row_id is never created by the user and it's always bitreverse
+                    .BitReverse = column.bit_reverse_sequence_value()
+                        || column.GetColumnName() == NKikimr::NTableIndex::NFulltext::RowIdColumn,
                 });
             }
         }
 
-        if (SequenceColumns.empty()) {
-            ValueSerialized = TSerializedCellVec::Serialize(Value);
-        }
+        ValueSerialized = TSerializedCellVec::Serialize(Value);
+        Y_ENSURE(TSerializedCellVec::TryParseCells(ValueSerialized, Value));
     }
 
     TInitialState Prepare(IDriver* driver, TIntrusiveConstPtr<TScheme> scheme) override {

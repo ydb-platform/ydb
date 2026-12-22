@@ -41,7 +41,7 @@ private:
     ui32 VMultiPutRequests = 0;
     ui32 VMultiPutResponses = 0;
     NActors::NLog::EPriority ResultPriority = NActors::NLog::PRI_DEBUG;
-    bool EnableRequestMod3x3ForMinLatecy = false;
+    const TMirror3dcPutOptions Mirror3dcPutOptions;
     bool EnableChecksumCalcAndValidation = false;
 
     const TEvBlobStorage::TEvPut::ETactic Tactic;
@@ -123,7 +123,7 @@ private:
 public:
     TPutImpl(const TIntrusivePtr<TBlobStorageGroupInfo> &info, const TIntrusivePtr<TGroupQueues> &state,
             TEvBlobStorage::TEvPut *ev, const TIntrusivePtr<TBlobStorageGroupProxyMon> &mon,
-            bool enableRequestMod3x3ForMinLatecy, TActorId recipient, ui64 cookie, NWilson::TTraceId traceId,
+            TMirror3dcPutOptions mirror3dcPutOptions, TActorId recipient, ui64 cookie, NWilson::TTraceId traceId,
             const TAccelerationParams& accelerationParams, bool enableChecksumCalcAndValidation)
         : Info(info)
         , Blackboard(info, state, ev->HandleClass, NKikimrBlobStorage::EGetHandleClass::AsyncRead)
@@ -132,7 +132,7 @@ public:
         , StatusFlags(0)
         , ApproximateFreeSpaceShare(0.f)
         , Mon(mon)
-        , EnableRequestMod3x3ForMinLatecy(enableRequestMod3x3ForMinLatecy)
+        , Mirror3dcPutOptions(mirror3dcPutOptions)
         , EnableChecksumCalcAndValidation(enableChecksumCalcAndValidation)
         , Tactic(ev->Tactic)
         , AccelerationParams(accelerationParams)
@@ -149,7 +149,7 @@ public:
     TPutImpl(const TIntrusivePtr<TBlobStorageGroupInfo> &info, const TIntrusivePtr<TGroupQueues> &state,
             TBatchedVec<TEvBlobStorage::TEvPut::TPtr> &events, const TIntrusivePtr<TBlobStorageGroupProxyMon> &mon,
             NKikimrBlobStorage::EPutHandleClass putHandleClass, TEvBlobStorage::TEvPut::ETactic tactic,
-            bool enableRequestMod3x3ForMinLatecy, const TAccelerationParams& accelerationParams, bool enableChecksumCalcAndValidation)
+            TMirror3dcPutOptions mirror3dcPutOptions, const TAccelerationParams& accelerationParams, bool enableChecksumCalcAndValidation)
         : Info(info)
         , Blackboard(info, state, putHandleClass, NKikimrBlobStorage::EGetHandleClass::AsyncRead)
         , IsDone(events.size())
@@ -157,7 +157,7 @@ public:
         , StatusFlags(0)
         , ApproximateFreeSpaceShare(0.f)
         , Mon(mon)
-        , EnableRequestMod3x3ForMinLatecy(enableRequestMod3x3ForMinLatecy)
+        , Mirror3dcPutOptions(mirror3dcPutOptions)
         , EnableChecksumCalcAndValidation(enableChecksumCalcAndValidation)
         , Tactic(tactic)
         , AccelerationParams(accelerationParams)

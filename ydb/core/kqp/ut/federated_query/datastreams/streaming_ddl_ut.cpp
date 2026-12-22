@@ -3466,7 +3466,7 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesDdl) {
                 /* some comment */
                 {text}
             END DO;)", "query_name"_a = info.QueryName, "text"_a = info.QueryText), EStatus::NOT_FOUND,
-            "Resource pool unknown_pool not found or you don't have access permissions");
+            R"(Resource pool "unknown_pool" does not exist or you do not have permission to describe it.)");
 
         Sleep(TDuration::Seconds(1));
         WriteTopicMessage(info.InputTopicName, R"({"time": "2025-08-25T00:00:00.000000Z", "event": "B"})");

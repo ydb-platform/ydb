@@ -11,6 +11,9 @@ namespace NKikimr::NBlobDepot {
         class TGetQuery : public TBlobStorageQuery<TEvBlobStorage::TEvGet> {
             std::unique_ptr<TEvBlobStorage::TEvGetResult> Response;
             ui32 AnswersRemain;
+            // The response waits for these blocks, but the reads do not. A query confirms one block at a time.
+            std::vector<ui64> BlocksToConfirm;
+
             struct TBridgeLookup : TRequestContext {
                 std::vector<bool> Found;
                 explicit TBridgeLookup(size_t count) : Found(count) {}
@@ -28,24 +31,20 @@ namespace NKikimr::NBlobDepot {
             using TBlobStorageQuery::TBlobStorageQuery;
 
             void Initiate() override {
+                // Blocked generation never decreases, so the cached one is enough to reject a reader or to satisfy a
+                // forced block. The opposite answers have to come from the tablet.
                 if (const auto& blk = Request.ReaderTabletData) {
-                    if (CheckBlockForTablet(blk->Id, blk->Generation) != NKikimrProto::OK) {
-                        return;
+                    if (blk->Generation <= GetKnownBlock(blk->Id)) {
+                        return EndWithError(NKikimrProto::BLOCKED, "block race detected");
                     }
+                    BlocksToConfirm.push_back(blk->Id);
                 }
-
-                if (const auto& blk = Request.ForceBlockTabletData; blk && blk->Generation) {
-                    ui32 blockedGeneration;
-                    if (CheckBlockForTablet(blk->Id, std::nullopt, &blockedGeneration) != NKikimrProto::OK) {
-                        return;
-                    }
-                    if (blockedGeneration < blk->Generation) {
-                        // this can happen only in distributed storage, but not possible in BlobDepot
-                        return EndWithError(NKikimrProto::ERROR, TStringBuilder() << "incorrect blocked generation"
-                            " provided for ForceBlockTabletData in TEvGet query to BlobDepot"
-                            << " Id# " << blk->Id << " required Generation# " << blk->Generation
-                            << " actual Generation# " << blockedGeneration);
-                    }
+                if (const auto& blk = Request.ForceBlockTabletData; blk && GetKnownBlock(blk->Id) < blk->Generation &&
+                        (BlocksToConfirm.empty() || BlocksToConfirm.back() != blk->Id)) {
+                    BlocksToConfirm.push_back(blk->Id);
+                }
+                if (!BlocksToConfirm.empty()) {
+                    ConfirmBlock(BlocksToConfirm.back());
                 }
 
                 if (IS_LOG_PRIORITY_ENABLED(NLog::PRI_TRACE, NKikimrServices::BLOB_DEPOT_EVENTS)) {
@@ -107,8 +106,26 @@ namespace NKikimr::NBlobDepot {
                 CheckAndFinish();
             }
 
-            void OnUpdateBlock() override {
-                Initiate();
+            void OnBlockConfirmed(ui32 blockedGeneration) override {
+                const ui64 tabletId = BlocksToConfirm.back();
+                if (const auto& blk = Request.ReaderTabletData; blk && blk->Id == tabletId &&
+                        blk->Generation <= blockedGeneration) {
+                    return EndWithError(NKikimrProto::BLOCKED, "block race detected");
+                }
+                if (const auto& blk = Request.ForceBlockTabletData; blk && blk->Id == tabletId &&
+                        blockedGeneration < blk->Generation) {
+                    // this can happen only in distributed storage, but not possible in BlobDepot
+                    return EndWithError(NKikimrProto::ERROR, TStringBuilder() << "incorrect blocked generation"
+                        " provided for ForceBlockTabletData in TEvGet query to BlobDepot"
+                        << " Id# " << blk->Id << " required Generation# " << blk->Generation
+                        << " actual Generation# " << blockedGeneration);
+                }
+                BlocksToConfirm.pop_back();
+                if (BlocksToConfirm.empty()) {
+                    CheckAndFinish();
+                } else {
+                    ConfirmBlock(BlocksToConfirm.back());
+                }
             }
 
             bool ProcessSingleResult(ui32 queryIdx, const TKeyResolved& result) {
@@ -192,7 +209,7 @@ namespace NKikimr::NBlobDepot {
             }
 
             void CheckAndFinish() {
-                if (!AnswersRemain && Response) {
+                if (!AnswersRemain && Response && BlocksToConfirm.empty()) {
                     if (!Request.IsIndexOnly) {
                         for (size_t i = 0, count = Response->ResponseSz; i < count; ++i) {
                             const auto& item = Response->Responses[i];

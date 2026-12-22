@@ -82,12 +82,16 @@ Y_UNIT_TEST(ReturningTwice) {
             DECLARE $expiration_ts AS Timestamp;
             DECLARE $limit AS Int32;
 
+            -- FIXME: Remove the subquery once SQL translation keeps ORDER BY and LIMIT
+            -- together for a named SELECT.
             $to_move = (
                 SELECT $expiration_ts AS expiration_ts, eta, hashed_key, queue_name, task_id
-                FROM tasks_eta_002
-                WHERE eta <= $eta
-                ORDER BY eta, hashed_key, queue_name, task_id
-                LIMIT $limit
+                FROM (
+                    SELECT * FROM tasks_eta_002
+                    WHERE eta <= $eta
+                    ORDER BY eta, hashed_key, queue_name, task_id
+                    LIMIT $limit
+                ) AS due
             );
 
             UPSERT INTO tasks_processing_002 (expiration_ts, hashed_key, queue_name, task_id)

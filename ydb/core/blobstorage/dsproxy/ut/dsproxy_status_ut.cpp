@@ -18,7 +18,7 @@ Y_UNIT_TEST_SUITE(TDSProxyStatus) {
                 TBlobStorageGroupInfo::EEM_NONE, DormantTimeoutDefaultControl, false,
                 {config.FailRealmStates.begin(), config.FailRealmStates.end()}, config.State);
             TTestState state(runtime, env.Info);
-            runtime.Send(new IEventHandle(env.RealProxyActorId, state.EdgeActor, new TEvBlobStorage::TEvStatus(TInstant::Max())), 0);
+            runtime.Send(IEventHandle::Create(env.RealProxyActorId, state.EdgeActor, NActors::NewEvent<TEvBlobStorage::TEvStatus>(TInstant::Max())), 0);
             const auto requested = 3 * std::count_if(config.FailRealmStates.begin(), config.FailRealmStates.end(),
                 [](auto role) { return !IsExcluded(role); });
             for (auto i = 0; i < requested; ++i) {
@@ -30,7 +30,7 @@ Y_UNIT_TEST_SUITE(TDSProxyStatus) {
                 auto status = healthy ? NKikimrProto::OK : NKikimrProto::ERROR;
                 auto reply = std::make_unique<TEvBlobStorage::TEvVStatusResult>(status, disk, true, /*replicated=*/false, false, 1);
                 reply->Record.SetApproximateFreeSpaceShare(IsIncluded(role) ? 0.5f : 0.125f);
-                runtime.Send(new IEventHandle(request->Sender, request->Recipient, reply.release(), 0, request->Cookie), 0);
+                runtime.Send(IEventHandle::Create(request->Sender, request->Recipient, reply.release(), 0, request->Cookie), 0);
             }
             auto result = state.GrabEventPtr<TEvBlobStorage::TEvStatusResult>();
             UNIT_ASSERT_VALUES_EQUAL(result->Get()->Status, expected);

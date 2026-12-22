@@ -18,6 +18,7 @@
 #include <ydb/core/util/hp_timer_helpers.h>
 #include <ydb/core/blobstorage/pdisk/blobstorage_pdisk.h>
 
+#include <ydb/library/actors/core/interconnect.h>
 #include <ydb/library/actors/core/mon.h>
 #include <ydb/library/actors/core/subsystems/metric_system.h>
 #include <ydb/library/actors/async/event.h>
@@ -1069,6 +1070,9 @@ namespace NKikimr::NDDisk {
         enum class EConnectionTokenInvalidationReason : ui8 {
             Reconnect,
             Disconnect,
+            InterconnectSessionLost,
+            TabletChunksDeleted,
+            PersistentBufferUnregistered,
         };
 
         struct TPreviousConnectionTokenInfo {
@@ -1099,9 +1103,30 @@ namespace NKikimr::NDDisk {
         TVector<TConnectionInfo> Connections;
         THashMap<TConnectionKey, ui32> ConnectionIndexBySession;
         TVector<ui32> FreeConnectionIndices;
+        // interconnect sessions of remote clients that this actor has subscribed to
+        THashSet<TActorId> SubscribedInterconnectSessions;
+
+        // The session of a connection lost with its interconnect session, kept until the tablet connects again,
+        // deletes its chunks or unregisters the persistent buffer. The client did not disconnect, so meanwhile a
+        // connect from an older generation (or DDisk session) is still BLOCKED and a request with internal
+        // credentials of an older generation is rejected.
+        struct TLostConnection {
+            ui32 Generation = 0;
+            ui64 DDiskSessionSeqNo = 0;
+        };
+        THashMap<TConnectionKey, TLostConnection> LostConnections;
 
         void Handle(TEvConnect::TPtr ev);
         void Handle(TEvDisconnect::TPtr ev);
+        void Handle(TEvInterconnect::TEvNodeDisconnected::TPtr ev);
+
+        void DeactivateConnection(THashMap<TConnectionKey, ui32>::iterator it, EConnectionTokenInvalidationReason reason);
+        // deactivates the connections established over the lost interconnect session
+        void HandleInterconnectSessionLost(const TActorId& sessionId);
+        // deactivates the tablet's connections of every direct block group, or only of the given one, except those
+        // of a newer generation
+        void DropTabletConnections(ui64 tabletId, ui32 generation, EConnectionTokenInvalidationReason reason,
+            std::optional<ui32> directBlockGroupIndex = std::nullopt);
 
         TConnectionToken IssueConnectionToken(ui32 connectionIndex, TConnectionInfo& connection);
 
@@ -1121,6 +1146,8 @@ namespace NKikimr::NDDisk {
 
         // a general way to send reply to any incoming message
         void SendReply(const IEventHandle& queryEv, std::unique_ptr<IEventBase> replyEv) const;
+        void SendReply(const TActorId& recipient, ui64 cookie, const TActorId& session,
+            std::unique_ptr<IEventBase> replyEv) const;
 
         // common function to validate any incoming event's credentials
         template<typename TEvent, typename TCountersPtr>
@@ -1453,7 +1480,7 @@ namespace NKikimr::NDDisk {
         struct TPersistentBufferRemoval {
             enum class EStage { Drain, Close, Wait, Remove };
             EStage Stage = EStage::Drain;
-            TInstant Deadline;
+            TMonotonic Deadline;
             TAutoPtr<IEventHandle> Request;
         };
         std::map<TPersistentBufferTabletKey, TPersistentBufferRemoval> PersistentBufferRemovals;

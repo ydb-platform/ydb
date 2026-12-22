@@ -231,7 +231,7 @@ namespace NKikimr {
 
         TSjOutcome TSyncerJobTask::WriteLocalData(const TVDiskID& vdisk, TString data, const TSyncState& previous,
                 const TSyncState& next, const TActorId& parentId, ui32 maxChunksInFlight) {
-            auto msg = std::make_unique<TEvLocalSyncData>(vdisk, next, std::move(data));
+            auto msg = NActors::MakeEventUnique<TEvLocalSyncData>(vdisk, next, std::move(data));
             auto& sc = *Ctx->SyncerCtx;
             if (sc.Config->EnableLocalSyncLogDataCutting) {
                 return TSjOutcome::Actor(std::unique_ptr<IActor>(CreateLocalSyncDataCutter(sc.Config, sc.VCtx,

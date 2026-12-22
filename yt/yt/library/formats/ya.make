@@ -43,6 +43,7 @@ PEERDIR(
     yt/yt/client/formats
     yt/yt/core/yaml
     yt/yt/library/column_converters
+    yt/yt/library/tz_types
 
     contrib/libs/apache/arrow_next
 )

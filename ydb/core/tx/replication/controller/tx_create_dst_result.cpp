@@ -73,7 +73,7 @@ public:
                 {
                     PersistSchemaObject(db, rid, *object);
                 }
-                Self->SaveNotReplicatedIndexes(db, rid, *target, Ev->Get()->NotReplicatedIndexes, ctx);
+                Self->SaveNotReplicatedIndexes(db, rid, *target, SrcPaths(Ev->Get()->NotReplicatedIndexes), ctx);
             }
             if (target->GetKind() == TReplication::ETargetKind::Topic) {
                 // Topics always go through ALTER after creation.
@@ -165,7 +165,7 @@ public:
             NIceDb::TUpdate<Schema::Targets::DstState>(target->GetDstState()),
             NIceDb::TUpdate<Schema::Targets::Issue>(target->GetIssue())
         );
-        Self->ResumeSchemaObjectRemoval(db, *Replication, *target);
+        Self->ResumeSchemaObjectRemoval(db, *Replication, *target, ctx.Now());
 
         return true;
     }

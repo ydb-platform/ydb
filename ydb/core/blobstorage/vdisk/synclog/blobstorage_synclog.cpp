@@ -39,7 +39,7 @@ namespace NKikimr {
 
             void Bootstrap(const TActorContext &ctx) {
                 Become(&TThis::StateFunc);
-                ctx.Send(KeeperId, new TEvSyncLogLocalStatus());
+                ctx.Send(KeeperId, NActors::NewEvent<TEvSyncLogLocalStatus>());
             }
 
             void Handle(TEvSyncLogLocalStatusResult::TPtr &ev, const TActorContext &ctx) {
@@ -55,7 +55,7 @@ namespace NKikimr {
                 rec->SetLastDiskLsn(e.LastDiskLsn);
 
                 ctx.Send(Ev->Sender, result.release());
-                ctx.Send(NotifyId, new TEvents::TEvCompleted());
+                ctx.Send(NotifyId, NActors::NewEvent<TEvents::TEvCompleted>());
                 Die(ctx);
             }
 
@@ -236,11 +236,11 @@ namespace NKikimr {
                             << " syncedLsn# " << syncedLsn << " vdisk# " << vdisk.ToString()
                             << " prevMinLsn# " << prevMinLsn << " curMinLsn# " << curMinLsn);
                     if (prevMinLsn < curMinLsn) {
-                        ctx.Send(KeeperId, new TEvSyncLogTrim(curMinLsn));
+                        ctx.Send(KeeperId, NActors::NewEvent<TEvSyncLogTrim>(curMinLsn));
                     }
                 }
                 const ui32 orderNumber = SlCtx->VCtx->Top->GetOrderNumber(TVDiskIdShort(vdisk));
-                ctx.Send(KeeperId, new TEvSyncLogUpdateNeighbourSyncedLsn(orderNumber, syncedLsn));
+                ctx.Send(KeeperId, NActors::NewEvent<TEvSyncLogUpdateNeighbourSyncedLsn>(orderNumber, syncedLsn));
             }
 
             void Handle(NPDisk::TEvCutLog::TPtr &ev, const TActorContext &ctx) {

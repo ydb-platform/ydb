@@ -151,7 +151,7 @@ Y_UNIT_TEST_SUITE(DatabaseSpace) {
         }
 
         void SendToNodeWarden(std::unique_ptr<TEvBlobStorage::TEvControllerUpdateDiskStatus> ev, ui32 nodeId) {
-            Env.Runtime->Send(new IEventHandle(MakeBlobStorageNodeWardenID(nodeId), TActorId(), ev.release()), nodeId);
+            Env.Runtime->Send(IEventHandle::Create(MakeBlobStorageNodeWardenID(nodeId), TActorId(), ev.release()), nodeId);
         }
 
         // report VDisk's space color through its NodeWarden the way VDisk does
@@ -487,6 +487,73 @@ Y_UNIT_TEST_SUITE(DatabaseSpace) {
         // and the restored subscription gets notified about changes
         ctx.SetThresholds(TColor::GREEN, TColor::GREEN);
         ctx.WaitState(subscriber, false, TDuration::Seconds(10));
+    }
+
+    Y_UNIT_TEST(DelayedRegistrationReplyAfterReconnect) {
+        TTestContext ctx;
+        auto& env = ctx.Env;
+        const ui32 controller = env.Settings.ControllerNodeId;
+        const ui32 node = controller + 1;
+        const auto subscriber = ctx.Subscribe(node);
+        ctx.WaitState(subscriber, false, TDuration::Seconds(10));
+        const size_t numStates = subscriber.States->size();
+
+        TActorId pipe;
+        std::unique_ptr<IEventHandle> reply;
+        bool holdReply = true;
+        ui32 subscriptions = 0;
+        ui32 reports = 0;
+        Y_DEFER { env.Runtime->FilterFunction = {}; };
+        env.Runtime->FilterFunction = [&](ui32 nodeId, std::unique_ptr<IEventHandle>& ev) {
+            if (nodeId != node) {
+                return true;
+            }
+            if (ev->GetTypeRewrite() == TEvTabletPipe::EvSend) {
+                if (ev->Type == TEvBlobStorage::EvControllerRegisterNode) {
+                    pipe = ev->Recipient;
+                }
+                subscriptions += ev->Type == TEvBlobStorage::EvControllerSubscribeDatabaseSpace;
+                reports += ev->Type == TEvBlobStorage::EvControllerUpdateGroupStat;
+            } else if (holdReply && ev->GetTypeRewrite() == TEvBlobStorage::EvControllerNodeServiceSetUpdate &&
+                    ev->Get<TEvBlobStorage::TEvControllerNodeServiceSetUpdate>()->Record.GetComprehensive()) {
+                UNIT_ASSERT(!reply);
+                reply = std::move(ev);
+                return false;
+            }
+            return true;
+        };
+
+        // Keep the registration reply in flight until the pipe that requested it is gone.
+        env.RestartNode(controller);
+        env.Sim(TDuration::Seconds(20));
+        UNIT_ASSERT(pipe && reply);
+        const auto oldPipe = pipe;
+        env.StopNode(controller);
+        env.Sim(TDuration::Seconds(5));
+        UNIT_ASSERT(pipe != oldPipe);
+        UNIT_ASSERT_VALUES_EQUAL(subscriptions, 0);
+
+        reports = 0;
+        holdReply = false;
+        env.Runtime->Send(reply.release(), node);
+        env.Sim(TDuration::Seconds(15));
+        UNIT_ASSERT_VALUES_EQUAL(subscriptions, 0);
+        UNIT_ASSERT_VALUES_EQUAL(reports, 0);
+
+        // Even a connected pipe must wait for its own registration reply.
+        holdReply = true;
+        env.StartNode(controller);
+        env.Sim(TDuration::Seconds(20));
+        UNIT_ASSERT(reply);
+        UNIT_ASSERT_VALUES_EQUAL(subscriptions, 0);
+        UNIT_ASSERT_VALUES_EQUAL(reports, 0);
+
+        holdReply = false;
+        env.Runtime->Send(reply.release(), node);
+        ctx.WaitState(subscriber, false, TDuration::Seconds(10), numStates);
+        env.Sim(TDuration::Seconds(11));
+        UNIT_ASSERT_VALUES_EQUAL(subscriptions, 1);
+        UNIT_ASSERT(reports > 0);
     }
 
     Y_UNIT_TEST(BridgedGroupUsesDataQuorumParts) {

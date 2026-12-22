@@ -160,7 +160,7 @@ namespace NKikimr {
                 Become(&TThis::StateInitFunc);
                 const auto* request = Ev->Get();
                 const ui32 orderNumber = SlCtx->VCtx->Top->GetOrderNumber(TVDiskIdShort(SourceVDisk));
-                ctx.Send(KeeperId, new TEvSyncLogSnapshot(orderNumber, request->GetReadCursor().SyncedLsn,
+                ctx.Send(KeeperId, NActors::NewEvent<TEvSyncLogSnapshot>(orderNumber, request->GetReadCursor().SyncedLsn,
                         request->Record.HasReadAfter()));
             }
 
@@ -187,7 +187,7 @@ namespace NKikimr {
                 }
 
                 // Queue the unlock before the peer can issue its next read.
-                ctx.Send(ParentId, new TEvSyncLogReadFinished(SourceVDisk));
+                ctx.Send(ParentId, NActors::NewEvent<TEvSyncLogReadFinished>(SourceVDisk));
                 SendVDiskResponse(ctx, Ev->Sender, result.release(), Ev->Cookie, SlCtx->VCtx, {});
                 Die(ctx);
             }
@@ -337,7 +337,7 @@ namespace NKikimr {
                     DiskReads++;
                     // send read request
                     ctx.Send(SlCtx->PDiskCtx->PDiskId,
-                             new NPDisk::TEvChunkRead(SlCtx->PDiskCtx->Dsk->Owner, SlCtx->PDiskCtx->Dsk->OwnerRound,
+                             NActors::NewEvent<NPDisk::TEvChunkRead>(SlCtx->PDiskCtx->Dsk->Owner, SlCtx->PDiskCtx->Dsk->OwnerRound,
                                                       chunkIdx, offs, size,
                                                       NPriRead::SyncLog, nullptr));
                 }

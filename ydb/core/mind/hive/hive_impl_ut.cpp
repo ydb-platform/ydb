@@ -1,17 +1,24 @@
+#include "balancer.h"
+#include "hive_impl.h"
+#include "monitoring.h"
+#include "ut_common.h"
+
 #include <ydb/core/testlib/actor_helpers.h>
 #include <ydb/core/testlib/basics/appdata.h>
 #include <ydb/core/testlib/tablet_helpers.h>
-#include <library/cpp/testing/unittest/registar.h>
-#include <library/cpp/testing/unittest/tests_data.h>
 #include <ydb/library/actors/helpers/selfping_actor.h>
-#include <util/stream/null.h>
-#include <util/datetime/cputimer.h>
-#include <util/system/compiler.h>
-#include "hive_impl.h"
-#include "balancer.h"
-#include "ut_common.h"
+#include <ydb/library/actors/protos/actors.pb.h>
+
 #include <google/protobuf/descriptor.h>
 #include <google/protobuf/unknown_field_set.h>
+
+#include <library/cpp/digest/md5/md5.h>
+#include <library/cpp/testing/unittest/registar.h>
+#include <library/cpp/testing/unittest/tests_data.h>
+
+#include <util/datetime/cputimer.h>
+#include <util/stream/null.h>
+#include <util/system/compiler.h>
 
 #ifdef NDEBUG
 #define Ctest Cnull
@@ -431,6 +438,31 @@ Y_UNIT_TEST_SUITE(THiveImplTest) {
             return tablet;
         }
     };
+
+    Y_UNIT_TEST(NodeRestartPenaltyCooldown) {
+        TTabletStateTest test(1);
+        auto& node = test.Hive.Node(1);
+        auto& tablet = test.CreateStoppedTablet(1);
+        TDataCenterPriority dcPriority;
+        const auto start = TInstant::Hours(2);
+        auto restart = [&](ui32 seconds) {
+            node.Statistics.AddRestartTimestamp((start + TDuration::Seconds(seconds)).MilliSeconds());
+        };
+        auto priority = [&](ui32 seconds) {
+            return node.GetPriorityForTablet(tablet, dcPriority, start + TDuration::Seconds(seconds));
+        };
+        const i32 normal = priority(0);
+        restart(0);
+        restart(1);
+        UNIT_ASSERT_VALUES_EQUAL(priority(1), normal);
+        restart(2);
+        UNIT_ASSERT_VALUES_EQUAL(priority(601), normal - 1);
+        UNIT_ASSERT_VALUES_EQUAL(priority(602), normal);
+        restart(603);
+        UNIT_ASSERT_VALUES_EQUAL(priority(603), normal - 1);
+        restart(4204);
+        UNIT_ASSERT_VALUES_EQUAL(priority(4204), normal);
+    }
 
     struct TProtoMetricsCheckpointTest {
         class THiveWithRecreation : public TTestHive {
@@ -1111,5 +1143,125 @@ Y_UNIT_TEST_SUITE(THiveScatterThresholdStatsTest) {
         const auto stats = hive.GetStats();
         UNIT_ASSERT(stats.Values.empty());
         UNIT_ASSERT_VALUES_EQUAL(max(stats.MinResourceNormValues), 0);
+    }
+}
+
+// These tests only parse requests. No reset or delete operation is dispatched.
+Y_UNIT_TEST_SUITE(THiveMonDestroyRequestTest) {
+    static NActorsProto::TRemoteHttpInfo MakeRequest(const TString& page, const TString& target,
+            const TString& keyData, bool form, bool queryPage = false)
+    {
+        NActorsProto::TRemoteHttpInfo request;
+        request.SetMethod(HTTP_METHOD_POST);
+        request.SetPath("/app");
+        TCgiParameters params(target);
+        params.emplace("key", MD5::Data(keyData));
+        if (queryPage) {
+            auto* param = request.AddQueryParams();
+            param->SetKey("page");
+            param->SetValue(page);
+        } else {
+            params.emplace("page", page);
+        }
+        for (const auto& [key, value] : params) {
+            auto* param = form ? request.AddPostParams() : request.AddQueryParams();
+            param->SetKey(key);
+            param->SetValue(value);
+        }
+        return request;
+    }
+
+    static TMaybe<TMonDestroyTarget> Validate(NActorsProto::TRemoteHttpInfo request,
+            TString& error, bool enabled = true)
+    {
+        NMon::TEvRemoteHttpInfo event(std::move(request));
+        return ValidateMonDestroyRequest(event.GetMethod(), enabled, GetParams(&event), error);
+    }
+
+    Y_UNIT_TEST(TabletFormAndQueryCompatibility) {
+        for (const TString page : {"ResetTablet", "DeleteTablet"}) {
+            for (const bool form : {false, true}) {
+                for (const bool queryPage : {false, true}) {
+                    TString error;
+                    const auto target = Validate(MakeRequest(page, "tablet=42", "42", form, queryPage), error);
+                    UNIT_ASSERT_C(target, error);
+                    UNIT_ASSERT_VALUES_EQUAL(target->TabletId, 42);
+                    UNIT_ASSERT_VALUES_EQUAL(target->Owner, 0);
+                }
+            }
+        }
+    }
+
+    Y_UNIT_TEST(OwnerFormAndQueryCompatibility) {
+        for (const bool form : {false, true}) {
+            for (const ui64 owner : {0, 7}) {
+                const TString params = TStringBuilder() << "tablet=&owner=" << owner << "&owner_idx=0";
+                const TString keyData = TStringBuilder() << owner << "0";
+                TString error;
+                const auto target = Validate(MakeRequest("DeleteTablet", params, keyData, form), error);
+                UNIT_ASSERT_C(target, error);
+                UNIT_ASSERT_VALUES_EQUAL(target->TabletId, 0);
+                UNIT_ASSERT_VALUES_EQUAL(target->Owner, owner);
+                UNIT_ASSERT_VALUES_EQUAL(target->OwnerIdx, 0);
+            }
+        }
+    }
+
+    Y_UNIT_TEST(SafetyChecks) {
+        for (const TString page : {"ResetTablet", "DeleteTablet"}) {
+            auto request = MakeRequest(page, "tablet=42", "42", true);
+            TString error;
+            UNIT_ASSERT(!Validate(request, error, false));
+            UNIT_ASSERT_VALUES_EQUAL(error, "destroy operations are disabled");
+            request.SetMethod(HTTP_METHOD_GET);
+            UNIT_ASSERT(!Validate(request, error));
+            UNIT_ASSERT_VALUES_EQUAL(error, "Must use POST request");
+            request = MakeRequest(page, "tablet=42", "incorrect", true);
+            UNIT_ASSERT(!Validate(request, error));
+            UNIT_ASSERT_VALUES_EQUAL(error, "key parameter is incorrect");
+            request = MakeRequest(page, "tablet=42", "42", true);
+            // Explicitly remove the confirmation, independent of parameter order.
+            for (auto& param : *request.MutablePostParams()) {
+                if (param.GetKey() == "key") {
+                    param.SetValue("");
+                }
+            }
+            UNIT_ASSERT(!Validate(request, error));
+        }
+    }
+
+    Y_UNIT_TEST(RejectInvalidTargets) {
+        for (const TString target : {
+                "",
+                "tablet=",
+                "tablet=0",
+                "tablet=-1",
+                "tablet=abc",
+                "tablet=18446744073709551616",
+                "owner=7",
+                "owner_idx=0",
+                "owner=7&owner_idx=-1",
+                "tablet=42&owner=7&owner_idx=0",
+                "tablet=42&tablet=42",
+        }) {
+            TString error;
+            UNIT_ASSERT(!Validate(MakeRequest("DeleteTablet", target, "unused", true), error));
+            UNIT_ASSERT_C(!error.empty(), target);
+            UNIT_ASSERT_C(error != "key parameter is incorrect", target);
+        }
+        for (const TString name : {"tablet", "key", "page"}) {
+            auto request = MakeRequest("DeleteTablet", "tablet=42", "42", true);
+            for (const auto& param : request.GetPostParams()) {
+                if (param.GetKey() == name) {
+                    *request.AddQueryParams() = param;
+                    break;
+                }
+            }
+            TString error;
+            UNIT_ASSERT(!Validate(request, error));
+            UNIT_ASSERT_VALUES_EQUAL(error, "duplicate operation parameters");
+        }
+        TString error;
+        UNIT_ASSERT(!Validate(MakeRequest("ResetTablet", "owner=7&owner_idx=0", "70", true), error));
     }
 }

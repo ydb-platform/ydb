@@ -32,7 +32,7 @@ class TBlobStorageGroupCheckIntegrityRequest : public TBlobStorageGroupRequestAc
 
     void ReplyAndDie(NKikimrProto::EReplyStatus status) override {
         if (status != NKikimrProto::OK) {
-            PendingResult.reset(new TEvCheckIntegrityResult(status));
+            PendingResult.reset(NActors::NewEvent<TEvCheckIntegrityResult>(status));
             PendingResult->ErrorReason = ErrorReason;
             PendingResult->PlacementStatus = TEvCheckIntegrityResult::PS_UNKNOWN;
             PendingResult->DataStatus = TEvCheckIntegrityResult::DS_UNKNOWN;
@@ -141,7 +141,7 @@ class TBlobStorageGroupCheckIntegrityRequest : public TBlobStorageGroupRequestAc
     }
 
     void Analyze() {
-        PendingResult.reset(new TEvCheckIntegrityResult(NKikimrProto::OK));
+        PendingResult.reset(NActors::NewEvent<TEvCheckIntegrityResult>(NKikimrProto::OK));
         PendingResult->DataStatus = TEvCheckIntegrityResult::DS_UNKNOWN;
 
         const TBlobStorageGroupInfo::TSubgroupVDisks faultyDisks(&Info->GetTopology());
@@ -220,7 +220,7 @@ class TBlobStorageGroupCheckIntegrityRequest : public TBlobStorageGroupRequestAc
     std::unique_ptr<IEventBase> RestartQuery(ui32 counter) override {
         ++*Mon->NodeMon->RestartCheckIntegrity;
 
-        auto ev = std::make_unique<TEvBlobStorage::TEvCheckIntegrity>(
+        auto ev = NActors::MakeEventUnique<TEvBlobStorage::TEvCheckIntegrity>(
             Id, Deadline, GetHandleClass, SingleLine, OmitDataInfoUnlessError);
         ev->RestartCounter = counter;
         return ev;

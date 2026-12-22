@@ -55,6 +55,7 @@ namespace NKikimr {
             ESyncStatus LastSyncStatus = TSyncStatusVal::Unknown;
             TSyncState SyncState = {};
             TInstant SchTime = {};
+            TMonotonic SchTimeMonotonic = {};
             TInstant LastTry = {};
             TInstant LastGood = {};
             // Local to this Skeleton lifetime. A restart must collect fresh evidence.
@@ -199,6 +200,8 @@ namespace NKikimr {
         void ApplyChanges(
             const TVDiskID& vDiskId,
             const NSyncer::TPeerSyncState& peerSyncState,
+            TInstant now,
+            TMonotonic monotonicNow,
             TDuration syncTimeInterval);
     };
 

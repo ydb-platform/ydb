@@ -162,7 +162,6 @@ def validate_cfg(result):
             "canonize_peephole",
             "canonize_lineage",
             "peephole_use_blocks",
-            "with_final_result_issues",
             "xsqlfail",
             "xfail",
             "pragma",

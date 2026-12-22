@@ -1,0 +1,5 @@
+SELECT
+    ListMap(AsList(EvaluateExpr(Unwrap(ListConcat(ListReplicate('abcdefghijklmno', 8u))) || 'abcdefgh'), EvaluateExpr(Unwrap(ListConcat(ListReplicate('abcdefghijklmn0', 8u))) || 'abcdefgh')), ($item) -> (AsTuple($item, Void()))) AS values
+FROM
+    Input
+;

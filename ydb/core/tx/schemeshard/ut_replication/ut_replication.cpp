@@ -71,6 +71,50 @@ Y_UNIT_TEST_SUITE(TReplicationTests) {
         });
     }
 
+    Y_UNIT_TEST(ConsumerNamePersistsAcrossReboots) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().InitYdbDriver(true));
+        auto scheme = DefaultScheme("Replication");
+        scheme.insert(scheme.find("Config {") + TStringBuf("Config {").size(),
+            R"( ConsumerName: "account/replication-reader" )");
+        TestCreateReplication(runtime, 101, "/MyRoot", scheme);
+        env.TestWaitNotification(runtime, 101);
+        const auto controller = ExtractControllerId(DescribePath(runtime, "/MyRoot/Replication").GetPathDescription());
+
+        const auto check = [&] {
+            const auto description = DescribePath(runtime, "/MyRoot/Replication");
+            UNIT_ASSERT_VALUES_EQUAL(description.GetPathDescription().GetReplicationDescription()
+                .GetConfig().GetConsumerName(), "account/replication-reader");
+            const auto stored = ReadSystemTable(runtime, controller, "Replications", {"Id"}, {"Config"});
+            const auto& rows = stored.GetValue().GetStruct(0).GetOptional().GetStruct(0);
+            UNIT_ASSERT_VALUES_EQUAL(rows.ListSize(), 1);
+            NKikimrReplication::TReplicationConfig config;
+            UNIT_ASSERT(config.ParseFromString(rows.GetList(0).GetStruct(0).GetOptional().GetBytes()));
+            UNIT_ASSERT_VALUES_EQUAL(config.GetConsumerName(), "account/replication-reader");
+        };
+        check();
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        RebootTablet(runtime, controller, runtime.AllocateEdgeActor());
+        check();
+
+        TestAlterReplication(runtime, 102, "/MyRoot", R"(
+            Name: "Replication"
+            Config { ConsumerName: "another-reader" }
+        )", {NKikimrScheme::StatusInvalidParameter});
+        env.TestWaitNotification(runtime, 102);
+        check();
+    }
+
+    Y_UNIT_TEST(ConsumerNameRejectsEmptyName) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().InitYdbDriver(true));
+        auto scheme = DefaultScheme("Replication");
+        scheme.insert(scheme.find("Config {") + TStringBuf("Config {").size(), R"( ConsumerName: "" )");
+        TestCreateReplication(runtime, 101, "/MyRoot", scheme, {NKikimrScheme::StatusInvalidParameter});
+        env.TestWaitNotification(runtime, 101);
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/Replication"), {NLs::PathNotExist});
+    }
+
     TString AvailabilityScheme(const TString& name, const TString& period) {
         auto scheme = DefaultScheme(name);
         scheme.insert(scheme.find("Config {") + TStringBuf("Config {").size(),
@@ -298,6 +342,49 @@ Y_UNIT_TEST_SUITE(TReplicationTests) {
         });
     }
 
+    Y_UNIT_TEST(RefusedBootstrapLeavesNoPath) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().InitYdbDriver(true));
+        ui64 txId = 100;
+
+        SetupLogging(runtime);
+        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            Columns { Name: "key" Type: "Uint32" }
+            KeyColumnNames: ["key"]
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        const auto withConfig = [](const TString& fields) {
+            auto scheme = DefaultScheme("Replication");
+            scheme.insert(scheme.find("Config {") + TStringBuf("Config {").size(), " " + fields + " ");
+            return scheme;
+        };
+        TestCreateReplication(runtime, ++txId, "/MyRoot",
+            withConfig("Bootstrap: BOOTSTRAP_MODE_SCAN InitialScan: false"),
+            {{NKikimrScheme::StatusInvalidParameter, "contradict"}});
+        env.TestWaitNotification(runtime, txId);
+        TestCreateReplication(runtime, ++txId, "/MyRoot", withConfig("Bootstrap: BOOTSTRAP_MODE_SWITCHOVER"),
+            {{NKikimrScheme::StatusAccessDenied, "cluster administrator"}});
+        env.TestWaitNotification(runtime, txId);
+        TestCreateTransfer(runtime, ++txId, "/MyRoot", R"(
+            Name: "Transfer"
+            Config {
+              SrcConnectionParams { Endpoint: "localhost:1" Database: "/Source" }
+              Bootstrap: BOOTSTRAP_MODE_SCAN
+              TransferSpecific { Target { SrcPath: "/Source/Topic" DstPath: "/MyRoot/Table" } }
+            }
+        )", {{NKikimrScheme::StatusInvalidParameter, "not supported for a transfer"}});
+        env.TestWaitNotification(runtime, txId);
+
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/Replication"), {NLs::PathNotExist});
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/Transfer"), {NLs::PathNotExist});
+
+        TestCreateReplication(runtime, ++txId, "/MyRoot", DefaultScheme("Replication"));
+        env.TestWaitNotification(runtime, txId);
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/Replication"), {NLs::PathExist});
+    }
+
     Y_UNIT_TEST(CreateSequential) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions().InitYdbDriver(true));
@@ -416,7 +503,7 @@ Y_UNIT_TEST_SUITE(TReplicationTests) {
 
     Y_UNIT_TEST(ConsistencyLevel) {
         TTestBasicRuntime runtime;
-        TTestEnv env(runtime, TTestEnvOptions().InitYdbDriver(true));
+        TTestEnv env(runtime, TTestEnvOptions().InitYdbDriver(true).EnableCdcKeyRangePartitioning(true));
         ui64 txId = 100;
 
         SetupLogging(runtime);
@@ -487,7 +574,7 @@ Y_UNIT_TEST_SUITE(TReplicationTests) {
 
     Y_UNIT_TEST(CommitInterval) {
         TTestBasicRuntime runtime;
-        TTestEnv env(runtime, TTestEnvOptions().InitYdbDriver(true));
+        TTestEnv env(runtime, TTestEnvOptions().InitYdbDriver(true).EnableCdcKeyRangePartitioning(true));
         ui64 txId = 100;
 
         SetupLogging(runtime);
@@ -537,6 +624,144 @@ Y_UNIT_TEST_SUITE(TReplicationTests) {
             UNIT_ASSERT(config.GetConsistencySettings().HasGlobal());
             UNIT_ASSERT_VALUES_EQUAL(config.GetConsistencySettings().GetGlobal().GetCommitIntervalMilliSeconds(), 15000);
         }
+    }
+
+    Y_UNIT_TEST(ShouldRejectGlobalConsistencyWhenKeyRangePartitioningDisabled) {
+        // given
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().InitYdbDriver(true).EnableCdcKeyRangePartitioning(false));
+        ui64 txId = 100;
+
+        SetupLogging(runtime);
+
+        // when
+        TestCreateReplication(runtime, ++txId, "/MyRoot", R"(
+            Name: "Replication"
+            Config {
+              Specific {
+                Targets {
+                  SrcPath: "/MyRoot1/Table"
+                  DstPath: "/MyRoot2/Table"
+                }
+              }
+              ConsistencySettings {
+                Global {}
+              }
+            }
+        )", {{NKikimrScheme::StatusPreconditionFailed, "GLOBAL consistency level is disabled (EnableCdcKeyRangePartitioning)"}});
+        env.TestWaitNotification(runtime, txId);
+
+        // then
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/Replication"), {
+            NLs::PathNotExist,
+        });
+    }
+
+    Y_UNIT_TEST(ShouldAlterGlobalReplicationWhenKeyRangePartitioningDisabled) {
+        // given
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().InitYdbDriver(true).EnableCdcKeyRangePartitioning(true));
+        ui64 txId = 100;
+
+        SetupLogging(runtime);
+
+        TestCreateReplication(runtime, ++txId, "/MyRoot", R"(
+            Name: "Replication"
+            Config {
+              Specific {
+                Targets {
+                  SrcPath: "/MyRoot1/Table"
+                  DstPath: "/MyRoot2/Table"
+                }
+              }
+              ConsistencySettings {
+                Global {}
+              }
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+        runtime.GetAppData().FeatureFlags.SetEnableCdcKeyRangePartitioning(false);
+
+        // when
+        TestAlterReplication(runtime, ++txId, "/MyRoot", R"(
+            Name: "Replication"
+            State { Paused {} }
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        // then
+        const auto desc = DescribePath(runtime, "/MyRoot/Replication");
+        TestDescribeResult(desc, {
+            NLs::PathExist,
+            NLs::ReplicationState(NKikimrReplication::TReplicationState::kPaused),
+        });
+        UNIT_ASSERT(desc.GetPathDescription().GetReplicationDescription().GetConfig().GetConsistencySettings().HasGlobal());
+    }
+
+    TString GlobalConsistencyScheme(const TString& name) {
+        return Sprintf(R"(
+            Name: "%s"
+            Config {
+              Specific {
+                Targets {
+                  SrcPath: "/MyRoot1/Table"
+                  DstPath: "/MyRoot2/Table"
+                }
+              }
+              ConsistencySettings {
+                Global {}
+              }
+            }
+        )", name.c_str());
+    }
+
+    Y_UNIT_TEST(ShouldAcceptRepeatedGlobalCreateWhenKeyRangePartitioningDisabled) {
+        // given
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().InitYdbDriver(true).EnableCdcKeyRangePartitioning(true));
+        ui64 txId = 100;
+
+        SetupLogging(runtime);
+
+        TestCreateReplication(runtime, ++txId, "/MyRoot", GlobalConsistencyScheme("Replication"));
+        env.TestWaitNotification(runtime, txId);
+        runtime.GetAppData().FeatureFlags.SetEnableCdcKeyRangePartitioning(false);
+
+        // when
+        TestCreateReplication(runtime, ++txId, "/MyRoot", GlobalConsistencyScheme("Replication"),
+            {NKikimrScheme::StatusAlreadyExists});
+        env.TestWaitNotification(runtime, txId);
+
+        // then
+        const auto desc = DescribePath(runtime, "/MyRoot/Replication");
+        TestDescribeResult(desc, {
+            NLs::PathExist,
+            NLs::Finished,
+        });
+        UNIT_ASSERT(desc.GetPathDescription().GetReplicationDescription().GetConfig().GetConsistencySettings().HasGlobal());
+    }
+
+    Y_UNIT_TEST(ShouldRejectGlobalCreateUnderNewNameWhenKeyRangePartitioningDisabled) {
+        // given
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().InitYdbDriver(true).EnableCdcKeyRangePartitioning(true));
+        ui64 txId = 100;
+
+        SetupLogging(runtime);
+
+        TestCreateReplication(runtime, ++txId, "/MyRoot", GlobalConsistencyScheme("Replication"));
+        env.TestWaitNotification(runtime, txId);
+        runtime.GetAppData().FeatureFlags.SetEnableCdcKeyRangePartitioning(false);
+
+        // when
+        TestCreateReplication(runtime, ++txId, "/MyRoot", GlobalConsistencyScheme("Replication2"),
+            {{NKikimrScheme::StatusPreconditionFailed, "GLOBAL consistency level is disabled (EnableCdcKeyRangePartitioning)"}});
+        env.TestWaitNotification(runtime, txId);
+
+        // then
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/Replication2"), {
+            NLs::PathNotExist,
+        });
     }
 
     Y_UNIT_TEST(SecureMode) {
@@ -700,7 +925,7 @@ Y_UNIT_TEST_SUITE(TReplicationTests) {
 
     Y_UNIT_TEST(SchemaSyncModeAtCreate) {
         TTestBasicRuntime runtime;
-        TTestEnv env(runtime, TTestEnvOptions().InitYdbDriver(true));
+        TTestEnv env(runtime, TTestEnvOptions().InitYdbDriver(true).EnableCdcKeyRangePartitioning(true));
         auto& flags = runtime.GetAppData().FeatureFlags;
         flags.SetEnableAsyncReplicationSchemaSync(true);
         flags.SetEnableAsyncReplicationSchemaChanges(true);
@@ -758,7 +983,7 @@ Y_UNIT_TEST_SUITE(TReplicationTests) {
 
     Y_UNIT_TEST(SchemaSyncFollowTopicsAtCreate) {
         TTestBasicRuntime runtime;
-        TTestEnv env(runtime, TTestEnvOptions().InitYdbDriver(true));
+        TTestEnv env(runtime, TTestEnvOptions().InitYdbDriver(true).EnableCdcKeyRangePartitioning(true));
         auto& flags = runtime.GetAppData().FeatureFlags;
         flags.SetEnableAsyncReplicationSchemaSync(true);
         flags.SetEnableAsyncReplicationSchemaChanges(true);

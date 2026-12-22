@@ -101,10 +101,10 @@ namespace NKikimr {
 #ifndef USE_MERGE_FULL_SYNC_SCHEME
                 if (Task->IsFullRecoveryTask() && !QuorumCancelled) {
                     TVDiskIdShort vd = Task->VDiskId;
-                    ctx.Send(SyncerCtx->AnubisRunnerId, new TEvFullSyncedWith(vd));
+                    ctx.Send(SyncerCtx->AnubisRunnerId, NActors::NewEvent<TEvFullSyncedWith>(vd));
                 }
 #endif
-                ctx.Send(NotifyId, new TEvSyncerJobDone(std::move(Task)));
+                ctx.Send(NotifyId, NActors::NewEvent<TEvSyncerJobDone>(std::move(Task)));
                 Die(ctx);
             }
         }
@@ -115,7 +115,7 @@ namespace NKikimr {
                 SyncerCtx->MonGroup.SyncerVSyncFullBytesSent() += request->CalculateSerializedSizeCached();
                 ++SyncerCtx->MonGroup.SyncerVSyncFullMessagesSent();
             }
-            auto handle = std::make_unique<IEventHandle>(to, SelfId(), request.release(),
+            auto handle = IEventHandle::CreateUnique(to, SelfId(), request.release(),
                     IEventHandle::MakeFlags(TInterconnectChannels::IC_BLOBSTORAGE_SYNCER, flags), cookie);
             if (transport) {
                 handle->Rewrite(TEvInterconnect::EvForward, transport);
@@ -175,7 +175,7 @@ namespace NKikimr {
 
         void RequestSyncToken(const TActorContext& ctx) {
             SyncTokenRequested = true;
-            ctx.Send(MakeBlobStorageSyncBrokerID(), new TEvQuerySyncToken(SyncerCtx->VCtx->VDiskActorId),
+            ctx.Send(MakeBlobStorageSyncBrokerID(), NActors::NewEvent<TEvQuerySyncToken>(SyncerCtx->VCtx->VDiskActorId),
                     IEventHandle::FlagTrackDelivery);
         }
 
@@ -193,7 +193,7 @@ namespace NKikimr {
         void ReleaseSyncToken(const TActorContext& ctx) {
             if (SyncTokenRequested) {
                 SyncTokenRequested = false;
-                ctx.Send(MakeBlobStorageSyncBrokerID(), new TEvReleaseSyncToken(SyncerCtx->VCtx->VDiskActorId));
+                ctx.Send(MakeBlobStorageSyncBrokerID(), NActors::NewEvent<TEvReleaseSyncToken>(SyncerCtx->VCtx->VDiskActorId));
             }
         }
 
@@ -204,7 +204,7 @@ namespace NKikimr {
             ReleaseSyncToken(ctx);
             // unsubscribe on session when die
             ctx.Send(TActivationContext::InterconnectProxy(NodeId),
-                     new TEvents::TEvUnsubscribe);
+                     NActors::NewEvent<TEvents::TEvUnsubscribe>());
             TBase::Die(ctx);
         }
 
@@ -284,7 +284,7 @@ namespace NKikimr {
         void ReportGenerationSync(const NKikimrBlobStorage::TEvVSyncResult& reply, const TSyncState& applied,
                 const TActorContext& ctx) {
             if (Task->MarkGenerationSynced(reply, applied)) {
-                ctx.Send(SyncerCtx->SkeletonId, new TEvPeerSyncedForGeneration(Task->VDiskId));
+                ctx.Send(SyncerCtx->SkeletonId, NActors::NewEvent<TEvPeerSyncedForGeneration>(Task->VDiskId));
             }
         }
 
@@ -373,7 +373,7 @@ namespace NKikimr {
             Tail->AtEnd = atEnd;
             if (end != Tail->Staged) {
                 Tail->Reader = ETailReader::Appending;
-                Send(Tail->Spool, new TEvTailAppend(end, std::move(*record.MutableData())));
+                Send(Tail->Spool, NActors::NewEvent<TEvTailAppend>(end, std::move(*record.MutableData())));
             } else {
                 ContinueTailRead(ctx);
             }
@@ -407,7 +407,7 @@ namespace NKikimr {
             if (Purpose == EFullSyncPurpose::LostDataRecovery) {
                 ReleaseSyncToken(ctx);
                 Tail->Phase = ETailPhase::WaitQuorum;
-                ctx.Send(NotifyId, new TEvFullSyncBaselineReady);
+                ctx.Send(NotifyId, NActors::NewEvent<TEvFullSyncBaselineReady>());
                 return;
             }
             Tail->Phase = ETailPhase::Replay;
@@ -470,7 +470,7 @@ namespace NKikimr {
                 Send(CommitterId, TEvSyncerCommit::Remote(Task->VDiskId, state).release());
             } else if (Tail->Applied != Tail->Staged) {
                 Tail->Apply = ETailApply::Reading;
-                Send(Tail->Spool, new TEvTailRead);
+                Send(Tail->Spool, NActors::NewEvent<TEvTailRead>());
             }
         }
 
@@ -504,7 +504,7 @@ namespace NKikimr {
             }
             ReleaseSyncToken(ctx);
             Tail->Phase = Purpose == EFullSyncPurpose::LostDataRecovery ? ETailPhase::WaitScheduler : ETailPhase::Handoff;
-            ctx.Send(NotifyId, new TEvFullSyncTailCommitted(Task->VDiskId, Task->GetCurrent()));
+            ctx.Send(NotifyId, NActors::NewEvent<TEvFullSyncTailCommitted>(Task->VDiskId, Task->GetCurrent()));
             AdvanceTail(ctx);
         }
 
@@ -556,7 +556,7 @@ namespace NKikimr {
         void Bootstrap(const TActorContext &ctx) {
             // don't run sync job for too long
             if (const auto timeout = SyncerCtx->Config->SyncJobTimeout; timeout != TDuration::Max()) {
-                ctx.Schedule(timeout, new TEvents::TEvWakeup());
+                ctx.Schedule(timeout, NActors::NewEvent<TEvents::TEvWakeup>());
             }
 
             // initiate requests

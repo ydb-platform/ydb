@@ -102,8 +102,13 @@ public:
         const auto alreadyCommittedVersion = FindAlreadyCommittedVersion(Self->CommittedVersions, replication);
 
         NIceDb::TNiceDb db(txc.DB);
-        const auto assignment = Self->GlobalWriteTxs.AssignTableWriteTxs(
-            Self->PendingTxId, Self->IndexBuilds, Self->CommittingTxId, alreadyCommittedVersion);
+        if (replication && Self->ShouldJoinFirstWriteTx(*replication)) {
+            Self->GlobalWriteTxs.JoinEarliestWriteTx(Self->PendingTxId);
+        }
+        const auto assignment = replication && Self->ShouldShareFirstWriteTx(*replication)
+            ? Self->GlobalWriteTxs.AssignSharedWriteTx(Self->PendingTxId)
+            : Self->GlobalWriteTxs.AssignTableWriteTxs(
+                Self->PendingTxId, Self->IndexBuilds, Self->CommittingTxId, alreadyCommittedVersion);
         Self->SaveGlobalWriteTxs(db);
         Reply(assignment.PendingWriteTxIds);
 

@@ -62,7 +62,7 @@ class TTestActorSystem {
         }
 
         void AdjustClock(TInstant clock) {
-            *CurrentTimestampPtr = clock.MicroSeconds();
+            *CurrentTimestampPtr = (clock + Context->WallClockOffset).MicroSeconds();
             *CurrentMonotonicPtr = clock.MicroSeconds();
         }
 
@@ -131,6 +131,7 @@ class TTestActorSystem {
     const ui32 MaxNodeId;
     std::map<TInstant, std::deque<TScheduleItem>> ScheduleQ;
     TInstant Clock = TInstant::Zero();
+    TDuration WallClockOffset = TDuration::Zero();
     ui64 ActorLocalId = 1;
     std::unordered_map<TMailboxId, TMailboxInfo, THash<std::tuple<ui32, ui32, ui32>>> Mailboxes;
     TProgramShouldContinue ProgramShouldContinue;
@@ -913,6 +914,10 @@ public:
     }
 
     TInstant GetClock() const { return Clock; }
+
+    // Shift actor wall time without changing the simulated scheduler clock.
+    void SetWallClockOffset(TDuration offset) { WallClockOffset = offset; }
+
     ui64 GetEventsProcessed() const { return EventsProcessed; }
 
     ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////

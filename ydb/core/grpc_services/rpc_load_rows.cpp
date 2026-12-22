@@ -601,7 +601,105 @@ private:
 
     bool ValidateInputBatch(TString& errorMessage) {
         return ValidateNotNullColumns(errorMessage) &&
-            ValidateUtf8(errorMessage);
+            ValidateUtf8(errorMessage) &&
+            (!IsBulkUpsertValidationEnabled() || ValidateTemporalColumns(errorMessage));
+    }
+
+    template <typename TYdb, typename TArray>
+    bool ValidateTemporalColumn(const TString& columnName, TString& errorMessage) {
+        const auto column = Batch->GetColumnByName(columnName);
+        if (!column) {
+            // With a CSV header YdbSchema can include columns absent from the batch.
+            if (GetSourceType() == EUploadSource::CSV && GetCsvSettings().header()) {
+                return true;
+            }
+            errorMessage = "Missing temporal column: " + columnName;
+            return false;
+        }
+
+        const auto validate = [&](const auto& array) {
+            for (int64_t row = 0; row < column->length(); ++row) {
+                if (array.IsValid(row) && !NUdf::IsValidLayoutValue<TYdb>(array.Value(row))) {
+                    errorMessage = TStringBuilder() << "Invalid " << NUdf::GetDataTypeInfo(NUdf::TDataType<TYdb>::Slot).Name
+                        << " value in column " << columnName << " at row " << row;
+                    return false;
+                }
+            }
+            return true;
+        };
+        if (column->type_id() == TArray::TypeClass::type_id) {
+            return validate(static_cast<const TArray&>(*column));
+        }
+        if constexpr (std::is_same_v<TYdb, NUdf::TInterval>) {
+            if (column->type_id() == arrow::Type::DURATION) {
+                if (static_cast<const arrow::DurationType&>(*column->type()).unit() != arrow::TimeUnit::MICRO) {
+                    errorMessage = TStringBuilder() << "Expected duration[us] for Interval column " << columnName
+                        << ", got " << column->type()->ToString();
+                    return false;
+                }
+                return validate(static_cast<const arrow::DurationArray&>(*column));
+            }
+        }
+        // InplaceConvertColumns reuses the signed integer buffers after validation.
+        if constexpr (std::is_same_v<TYdb, NUdf::TDatetime>) {
+            if (column->type_id() == arrow::Type::INT32) {
+                return validate(static_cast<const arrow::Int32Array&>(*column));
+            }
+        }
+        if constexpr (std::is_same_v<TYdb, NUdf::TTimestamp>) {
+            if (column->type_id() == arrow::Type::INT64) {
+                return validate(static_cast<const arrow::Int64Array&>(*column));
+            }
+            if (column->type_id() == arrow::Type::TIMESTAMP) {
+                if (static_cast<const arrow::TimestampType&>(*column->type()).unit() != arrow::TimeUnit::MICRO) {
+                    errorMessage = TStringBuilder() << "Expected timestamp[us] for Timestamp column " << columnName
+                        << ", got " << column->type()->ToString();
+                    return false;
+                }
+                return validate(static_cast<const arrow::TimestampArray&>(*column));
+            }
+        }
+        errorMessage = TStringBuilder() << "Unexpected Arrow type " << column->type()->ToString()
+            << " for " << NUdf::GetDataTypeInfo(NUdf::TDataType<TYdb>::Slot).Name << " column " << columnName;
+        return false;
+    }
+
+    bool ValidateTemporalColumns(TString& errorMessage) {
+        for (const auto& [name, type] : YdbSchema) {
+            bool valid;
+            switch (type.GetTypeId()) {
+                case NScheme::NTypeIds::Date:
+                    valid = ValidateTemporalColumn<NUdf::TDate, arrow::UInt16Array>(name, errorMessage);
+                    break;
+                case NScheme::NTypeIds::Datetime:
+                    valid = ValidateTemporalColumn<NUdf::TDatetime, arrow::UInt32Array>(name, errorMessage);
+                    break;
+                case NScheme::NTypeIds::Timestamp:
+                    valid = ValidateTemporalColumn<NUdf::TTimestamp, arrow::UInt64Array>(name, errorMessage);
+                    break;
+                case NScheme::NTypeIds::Interval:
+                    valid = ValidateTemporalColumn<NUdf::TInterval, arrow::Int64Array>(name, errorMessage);
+                    break;
+                case NScheme::NTypeIds::Date32:
+                    valid = ValidateTemporalColumn<NUdf::TDate32, arrow::Int32Array>(name, errorMessage);
+                    break;
+                case NScheme::NTypeIds::Datetime64:
+                    valid = ValidateTemporalColumn<NUdf::TDatetime64, arrow::Int64Array>(name, errorMessage);
+                    break;
+                case NScheme::NTypeIds::Timestamp64:
+                    valid = ValidateTemporalColumn<NUdf::TTimestamp64, arrow::Int64Array>(name, errorMessage);
+                    break;
+                case NScheme::NTypeIds::Interval64:
+                    valid = ValidateTemporalColumn<NUdf::TInterval64, arrow::Int64Array>(name, errorMessage);
+                    break;
+                default:
+                    continue;
+            }
+            if (!valid) {
+                return false;
+            }
+        }
+        return true;
     }
 
     bool ValidateNotNullColumns(TString& errorMessage) {

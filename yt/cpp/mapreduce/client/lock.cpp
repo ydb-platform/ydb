@@ -65,8 +65,8 @@ private:
 
 ////////////////////////////////////////////////////////////////////////////////
 
-TLock::TLock(const TLockId& lockId, TClientPtr client, bool waitable)
-    : LockId_(lockId)
+TLock::TLock(TRawLockResult lockResult, TClientPtr client, bool waitable)
+    : LockResult_(std::move(lockResult))
     , Client_(std::move(client))
 {
     if (!waitable) {
@@ -76,13 +76,17 @@ TLock::TLock(const TLockId& lockId, TClientPtr client, bool waitable)
 
 const TLockId& TLock::GetId() const
 {
-    return LockId_;
+    return LockResult_.LockId;
 }
 
 TNodeId TLock::GetLockedNodeId() const
 {
+    if (LockResult_.NodeId) {
+        return LockResult_.NodeId;
+    }
+
     auto nodeIdNode = Client_->Get(
-        ::TStringBuilder() << '#' << GetGuidAsString(LockId_) << "/@node_id",
+        ::TStringBuilder() << '#' << GetGuidAsString(LockResult_.LockId) << "/@node_id",
         TGetOptions());
     return GetGuid(nodeIdNode.AsString());
 }
@@ -91,7 +95,7 @@ const ::NThreading::TFuture<void>& TLock::GetAcquiredFuture() const
 {
     if (!Acquired_) {
         auto promise = ::NThreading::NewPromise<void>();
-        Client_->GetYtPoller().Watch(::MakeIntrusive<TLockPollerItem>(LockId_, promise));
+        Client_->GetYtPoller().Watch(::MakeIntrusive<TLockPollerItem>(LockResult_.LockId, promise));
         Acquired_ = promise.GetFuture();
     }
     return *Acquired_;

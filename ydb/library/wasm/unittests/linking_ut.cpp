@@ -55,6 +55,52 @@ ui64 Call(IWebAssemblyCompartment* compartment, const TString& name)
     }
 }
 
+TEST(TWasmLinking, NativeWrappersCompileOncePerGeneration)
+{
+    struct TCountingCache final: WAVM::Runtime::ObjectCacheInterface {
+        size_t Compilations = 0;
+
+        std::vector<WAVM::U8> getCachedObject(const WAVM::U8*, WAVM::Uptr, std::function<std::vector<WAVM::U8>()>&& compile) override {
+            ++Compilations;
+            return compile();
+        }
+    };
+
+    auto first = CreateEmptyImage();
+    auto second = CreateEmptyImage();
+    constexpr char source[] = R"((module
+        (import "math" "one" (func $one (result i64)))
+        (import "math" "double" (func $double (param i64) (result i64)))
+        (func (export "two") (result i64) (call $double (call $one)))))";
+    WAVM::IR::Module ir;
+    std::vector<WAVM::WAST::Error> errors;
+    ASSERT_TRUE(WAVM::WAST::parseModule(source, sizeof(source), ir, errors));
+    const auto code = WAVM::Runtime::getObjectCode(WAVM::Runtime::compileModule(ir));
+    const TModuleBytecode guest{ EBytecodeFormat::HumanReadable, TSharedRef::FromString(TString(source)),
+        TSharedRef::MakeCopy<TLinkingTestTag>(TRef(code.data(), code.size())) };
+
+    // Count actual compilations, including any from repeated instantiation.
+    auto counter = std::make_shared<TCountingCache>();
+    WAVM::Runtime::setGlobalObjectCache(counter);
+    Y_DEFER {
+        WAVM::Runtime::setGlobalObjectCache(nullptr);
+    };
+    const auto one = +[](WAVM::Runtime::ContextRuntimeData*) -> ui64 {
+        return 1;
+    };
+    const auto twice = +[](WAVM::Runtime::ContextRuntimeData*, ui64 n) -> ui64 {
+        return n * 2;
+    };
+    const TNativeHostFunction exports[] = { { "one", reinterpret_cast<void*>(one), {}, EWebAssemblyValueType::Int64 },
+        { "double", reinterpret_cast<void*>(twice), { EWebAssemblyValueType::Int64 }, EWebAssemblyValueType::Int64 } };
+    const TNativeHostModulePtr providers[] = { std::make_shared<TNativeHostModule>("math", exports) };
+    for (auto* compartment : { first.get(), second.get() }) {
+        compartment->AddPrecompiledModule(guest, "guest", providers);
+        EXPECT_EQ(Call(compartment, "two"), 2u);
+        EXPECT_EQ(counter->Compilations, 1u);
+    }
+}
+
 void CheckInitializers(const TString& extra)
 {
     for (bool precompiled : { false, true }) {

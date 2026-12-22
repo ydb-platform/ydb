@@ -1,0 +1,58 @@
+--- contrib/python/Flask/py3/flask/helpers.py	(index)
++++ contrib/python/Flask/py3/flask/helpers.py	(working tree)
+@@ -1,5 +1,5 @@
+ import os
+-import pkgutil
++import importlib.util
+ import socket
+ import sys
+ import typing as t
+@@ -607,13 +607,15 @@
+     if mod is not None and hasattr(mod, "__file__") and mod.__file__ is not None:
+         return os.path.dirname(os.path.abspath(mod.__file__))
+ 
++    if import_name == "__main__":
++        return os.getcwd()
++
+     # Next attempt: check the loader.
+-    loader = pkgutil.get_loader(import_name)
++    spec = importlib.util.find_spec(import_name)
++    loader = spec.loader if spec is not None else None
+ 
+-    # Loader does not exist or we're referring to an unloaded main
+-    # module or a main module without path (interactive sessions), go
+-    # with the current working directory.
+-    if loader is None or import_name == "__main__":
++    # Loader does not exist, go with the current working directory.
++    if loader is None:
+         return os.getcwd()
+ 
+     if hasattr(loader, "get_filename"):
+--- contrib/python/Flask/py3/flask/scaffold.py	(index)
++++ contrib/python/Flask/py3/flask/scaffold.py	(working tree)
+@@ -3,7 +3,6 @@
+ import json
+ import os
+ import pathlib
+-import pkgutil
+ import sys
+ import typing as t
+ from collections import defaultdict
+@@ -903,10 +902,14 @@
+             return os.path.dirname(root_spec.origin)
+ 
+     # we were unable to find the `package_path` using PEP 451 loaders
+-    loader = pkgutil.get_loader(root_mod_name)
++    if root_mod_name == "__main__":
++        return os.getcwd()
++
++    spec = importlib.util.find_spec(root_mod_name)
++    loader = spec.loader if spec is not None else None
+ 
+-    if loader is None or root_mod_name == "__main__":
+-        # import name is not found, or interactive/main module
++    if loader is None:
++        # import name is not found
+         return os.getcwd()
+ 
+     if hasattr(loader, "get_filename"):

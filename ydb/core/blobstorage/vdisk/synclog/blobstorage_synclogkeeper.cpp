@@ -50,7 +50,7 @@ namespace NKikimr {
                     auto it = LogWatches.begin();
                     while (it != LogWatches.end() && std::get<0>(*it) < last) {
                         const auto& [_, actor, cookie] = *it;
-                        Send(actor, new TEvSyncLogChanged, 0, cookie);
+                        Send(actor, NActors::NewEvent<TEvSyncLogChanged>(), 0, cookie);
                         it = LogWatches.erase(it);
                     }
                 }
@@ -110,7 +110,7 @@ namespace NKikimr {
                 KeepState.UpdateAtomics(TActivationContext::Now());
 
                 if (auto v = KeepState.GetChunksToForget(); !v.empty()) {
-                    Send(SlCtx->PDiskCtx->PDiskId, new NPDisk::TEvChunkForget(SlCtx->PDiskCtx->Dsk->Owner,
+                    Send(SlCtx->PDiskCtx->PDiskId, NActors::NewEvent<NPDisk::TEvChunkForget>(SlCtx->PDiskCtx->Dsk->Owner,
                         SlCtx->PDiskCtx->Dsk->OwnerRound, std::move(v)));
                 }
 
@@ -158,7 +158,7 @@ namespace NKikimr {
 
                 if (LastReportedFirstLsnToKeep.Empty() || firstLsnToKeep > *LastReportedFirstLsnToKeep) {
                     SlCtx->SyncLogFirstLsnToKeep->Set(firstLsnToKeep);
-                    ctx.Send(SlCtx->LogCutterID, new TEvVDiskCutLog(TEvVDiskCutLog::SyncLog, firstLsnToKeep));
+                    ctx.Send(SlCtx->LogCutterID, NActors::NewEvent<TEvVDiskCutLog>(TEvVDiskCutLog::SyncLog, firstLsnToKeep));
                     LastReportedFirstLsnToKeep = firstLsnToKeep;
 
                     YDB_LOG_DEBUG_CTX_COMP(ctx, BS_SYNCLOG, VDISKP(SlCtx->VCtx->VDiskLogPrefix, "KEEPER: FixateFirstLsnToKeep: CutLog: firstLsnToKeep# %" PRIu64 " decomposed# %s", firstLsnToKeep, KeepState.CalculateFirstLsnToKeepDecomposed().data()));
@@ -267,18 +267,18 @@ namespace NKikimr {
                 TString sublogContent;
                 if (ev->Get()->IntrospectionInfo)
                     sublogContent = Sublog.Get();
-                ctx.Send(ev->Sender, new TEvSyncLogSnapshotResult(snap, sublogContent));
+                ctx.Send(ev->Sender, NActors::NewEvent<TEvSyncLogSnapshotResult>(snap, sublogContent));
             }
 
             void Handle(TEvSyncLogLocalStatus::TPtr &ev, const TActorContext &ctx) {
                 ++SlCtx->IFaceMonGroup.SyncLogLocalStatus();
                 TLogEssence e;
                 KeepState.FillInSyncLogEssence(&e);
-                ctx.Send(ev->Sender, new TEvSyncLogLocalStatusResult(e));
+                ctx.Send(ev->Sender, NActors::NewEvent<TEvSyncLogLocalStatusResult>(e));
             }
 
             void Handle(TEvSyncLogSpaceStat::TPtr &ev, const TActorContext &ctx) {
-                auto result = std::make_unique<TEvSyncLogSpaceStatResult>();
+                auto result = NActors::MakeEventUnique<TEvSyncLogSpaceStatResult>();
                 KeepState.FillInSpaceStat(result.get());
                 ctx.Send(ev->Sender, result.release(), 0, ev->Cookie);
             }
@@ -303,7 +303,7 @@ namespace NKikimr {
             }
 
             void Handle(TEvListChunks::TPtr ev, const TActorContext& ctx) {
-                auto response = std::make_unique<TEvListChunksResult>();
+                auto response = NActors::MakeEventUnique<TEvListChunksResult>();
                 KeepState.ListChunks(ev->Get()->ChunksOfInterest, response->ChunksSyncLog);
                 ctx.Send(ev->Sender, response.release(), 0, ev->Cookie);
             }
@@ -323,7 +323,7 @@ namespace NKikimr {
                 auto* msg = ev->Get();
                 KeepState.RecoverPhantomFlagStorage(std::move(msg->Thresholds), msg->Eof);
                 if (!msg->Eof) {
-                    auto next = std::make_unique<TEvPhantomFlagStorageGetSnapshot>();
+                    auto next = NActors::MakeEventUnique<TEvPhantomFlagStorageGetSnapshot>();
                     next->ProcessedChunks = std::move(msg->ProcessedChunks);
                     KeepState.ContinuePhantomFlagStorageSnapshot(std::move(next));
                 }
@@ -338,7 +338,7 @@ namespace NKikimr {
             void Handle(const TEvSyncLogReserveFullSync::TPtr& ev) {
                 const auto* msg = ev->Get();
                 const bool reserved = KeepState.ReserveFullSync(msg->OrderNumber, msg->Lsn);
-                Send(ev->Sender, new TEvSyncLogReserveFullSyncResult(reserved), 0, ev->Cookie);
+                Send(ev->Sender, NActors::NewEvent<TEvSyncLogReserveFullSyncResult>(reserved), 0, ev->Cookie);
             }
 
             void Handle(const TEvSyncLogUpdateNeighbourSyncedLsn::TPtr& ev) {
@@ -352,7 +352,7 @@ namespace NKikimr {
 
             void UpdateCounters() {
                 KeepState.UpdateMetrics();
-                Schedule(TDuration::Seconds(15), new TEvents::TEvWakeup);
+                Schedule(TDuration::Seconds(15), NActors::NewEvent<TEvents::TEvWakeup>());
             }
 
             STRICT_STFUNC(StateFunc,

@@ -5090,8 +5090,6 @@ Y_UNIT_TEST(HasRetentionExpiredMessages) {
     UNIT_ASSERT(utils.Storage.begin() == utils.Storage.end());
 }
 
-<<<<<<< HEAD
-=======
 Y_UNIT_TEST(GetMessageCountInQueueWithLockedHeadAndUnreadTail) {
     constexpr size_t maxMessages = 64;
     constexpr ui64 lockedOffset = 50;
@@ -5181,7 +5179,6 @@ Y_UNIT_TEST(RejectsTruncatedSerializedData) {
     }
 }
 
->>>>>>> 04b71600dc2 (Fix MLP MessageCount after a locked head pins the commit offset.)
 }
 
 } // namespace NKikimr::NPQ::NMLP

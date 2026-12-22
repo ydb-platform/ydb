@@ -87,6 +87,7 @@ struct TProxyState {
     THashMap<TString, EType> Paths;
     THashMap<TString, std::vector<NYdb::NScheme::TSchemeEntry>> Dirs;
     THashMap<TString, Ydb::Table::DescribeTableResult> Tables;
+    THashMap<TString, std::pair<TString, Ydb::Table::DescribeTableResult>> TablesBefore; // until that path is described
     THashMap<TString, Ydb::Topic::DescribeTopicResult> Topics;
     THashMap<TString, ui64> Versions; // the database schema version in a path's entry
     THashMap<TString, std::pair<ui64, ui64>> CreatedAt; // step, txId of a path's entry; 1:1 when absent
@@ -235,6 +236,10 @@ class TMockProxy: public TActor<TMockProxy> {
             status = NYdb::EStatus::SCHEME_ERROR;
         }
         auto desc = status ? Ydb::Table::DescribeTableResult() : State->Tables.at(path);
+        const auto* before = State->TablesBefore.FindPtr(path);
+        if (!status && before && !State->Calls.Value("path:" + before->first, 0)) {
+            desc = before->second;
+        }
         Reply<TEvYdbProxy::TEvDescribeTableResponse>(ev,
             TProxyState::Status(status.value_or(NYdb::EStatus::SUCCESS)), std::move(desc),
             NYdb::NTable::TDescribeTableSettings());
@@ -2337,7 +2342,7 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
             == result.Objects.end());
     }
 
-    // Scan checks that time out while holding every slot free them for the queued version request.
+    // Scan checks that time out while holding every slot free them for the queued one.
     Y_UNIT_TEST(ScanCheckTimeoutsSendQueuedRequests) {
         TFixture f;
         f.State->Paths["/Root"] = EType::Directory;
@@ -2347,7 +2352,7 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
         request.WalkDue = false;
         request.MaxInflight = 2;
         request.SourceDatabaseIdentity = "1:1"; // stored: the unchanged version skips the walk
-        for (ui32 i : {1, 2}) {
+        for (ui32 i : {1, 2, 3}) {
             const TString path = TStringBuilder() << "/Root/app/t" << i;
             f.State->Silent.insert("table:" + path);
             request.ScanChecks.push_back({i, path, "cf"});
@@ -2414,6 +2419,43 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
             UNIT_ASSERT(!result->Walked);
             UNIT_ASSERT(result->ScanDone.empty());
             UNIT_ASSERT_VALUES_EQUAL(result->LastScanCheck, 1);
+        }
+    }
+
+    // A scan answered before the opening identity check may come from another database: it confirms nothing.
+    Y_UNIT_TEST(ScanChecksStartAfterOpeningIdentityCheck) {
+        auto changefeed = [](Ydb::Table::ChangefeedDescription::State state) {
+            auto desc = TableProto(false);
+            auto& cf = *desc.add_changefeeds();
+            cf.set_name("cf");
+            cf.set_state(state);
+            return desc;
+        };
+        for (const bool walk : {false, true}) {
+            for (const bool verifyOnly : {false, true}) {
+                if (walk && verifyOnly) {
+                    continue;
+                }
+                TFixture f;
+                f.State->Paths["/Root"] = EType::Directory;
+                f.State->Versions["/Root"] = 42;
+                f.State->CreatedAt["/Root"] = {100, 1};
+                f.State->Tables["/Root/app/t"] = changefeed(Ydb::Table::ChangefeedDescription::STATE_INITIAL_SCAN);
+                f.State->TablesBefore["/Root/app/t"] = {"/Root", changefeed(Ydb::Table::ChangefeedDescription::STATE_ENABLED)};
+                auto request = f.Request();
+                request.KnownVersion = 42;
+                request.WalkDue = walk;
+                request.VerifyOnly = verifyOnly;
+                request.MaxInflight = 1;
+                request.SourceDatabaseIdentity = "100:1";
+                request.ScanChecks.push_back({1, "/Root/app/t", "cf"});
+                auto result = f.Run(std::move(request));
+                UNIT_ASSERT_C(result->Success, result->Error);
+                UNIT_ASSERT_VALUES_EQUAL(result->Walked, walk);
+                UNIT_ASSERT_C(result->ScanDone.empty(), "walk=" << walk << " verifyOnly=" << verifyOnly);
+                UNIT_ASSERT_VALUES_EQUAL(result->LastScanCheck, 1);
+                UNIT_ASSERT_VALUES_EQUAL(f.Calls("table:/Root/app/t"), 1);
+            }
         }
     }
 

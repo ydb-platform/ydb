@@ -584,6 +584,7 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
             return FailMismatch(TStringBuilder() << "Source database identity changed: "
                 << IdentityChange(Request.SourceDatabaseIdentity, identity));
         }
+        StartScanChecks();
         // A new identity is stored only after a walk that checked the stored roots.
         const bool newIdentity = identity && !Request.SourceDatabaseIdentity;
         const bool throttled = !Request.VersionWalkAllowed && Request.KnownVersion;
@@ -1063,6 +1064,12 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
                 return;
             }
         }
+        if (Request.VerifyOnly && !ScanChecksStarted && Request.ScanChecks) {
+            // The stored identities answered: the scans are checked now and the identities again after them.
+            StartScanChecks();
+            Rechecked = false;
+            return MaybeDone();
+        }
         if (Result->Walked && Request.LegacyDstPaths && !DestinationsDescribed) {
             // After the source walk: a stream Ready by now was Ready before its describe.
             return DescribeLegacyDestinations();
@@ -1158,17 +1165,6 @@ public:
         if (!Request.Paths.empty()) {
             return Fail("Path-scoped rounds are not supported yet");
         }
-        auto checks = Request.ScanChecks;
-        SortBy(checks, [](const auto& check) { return check.TargetId; });
-        std::rotate(checks.begin(), FindIf(checks, [&](const auto& check) {
-            return check.TargetId > Request.ScanCheckAfter;
-        }), checks.end());
-        checks.resize(Min<size_t>(checks.size(), Max<ui32>(Request.MaxScanChecks, 1)));
-        for (const auto& check : checks) {
-            SendRequest(TRequest{.Kind = EKind::CheckScan, .SrcPath = check.SrcPath, .TargetId = check.TargetId,
-                .StreamName = check.StreamName});
-            Result->LastScanCheck = check.TargetId;
-        }
         if (Request.VerifyOnly) {
             if (!Request.SourceDatabaseIdentity && Request.SourceRootIdentities.empty()) {
                 // Nothing to check the source against: only a walk can establish its identity.
@@ -1185,7 +1181,24 @@ public:
             // Read before the walk: a change made during the walk moves the version past this value.
             return SendRequest(TRequest{.Kind = EKind::DescribeDatabase, .SrcPath = CanonizePath(Request.SourceDatabase)});
         }
+        StartScanChecks();
         StartWalk();
+    }
+
+    // Sent after the opening identity check, so the closing one brackets every confirmation.
+    void StartScanChecks() {
+        ScanChecksStarted = true;
+        auto checks = Request.ScanChecks;
+        SortBy(checks, [](const auto& check) { return check.TargetId; });
+        std::rotate(checks.begin(), FindIf(checks, [&](const auto& check) {
+            return check.TargetId > Request.ScanCheckAfter;
+        }), checks.end());
+        checks.resize(Min<size_t>(checks.size(), Max<ui32>(Request.MaxScanChecks, 1)));
+        for (const auto& check : checks) {
+            SendRequest(TRequest{.Kind = EKind::CheckScan, .SrcPath = check.SrcPath, .TargetId = check.TargetId,
+                .StreamName = check.StreamName});
+            Result->LastScanCheck = check.TargetId;
+        }
     }
 
     void StartWalk() {
@@ -1243,6 +1256,7 @@ private:
     bool Checking = false;
     bool Partial = false; // an object was left undescribed
     bool Rechecked = false;
+    bool ScanChecksStarted = false;
     bool WalkSkipped = false; // the version answered: nothing is listed or rechecked
     bool RootNotDirectory = false;
     static constexpr ui64 DestinationsTimeoutTag = 0; // request ids start at 1

@@ -157,6 +157,10 @@ public:
 
         auto consumerName = State_->Configuration->Consumer.Get();
         if (auto consumer = topicKeyParser.GetConsumer()) {
+            if (!State_->EnableConsumerHint) {
+                ctx.AddError(TIssue(ctx.GetPosition(consumer->Pos()), "CONSUMER hint is not supported"));
+                return nullptr;
+            }
             if (!EnsureTupleSize(*consumer, 2, ctx) || !EnsureAtom(*consumer->Child(1), ctx)) {
                 return nullptr;
             }
@@ -164,9 +168,7 @@ public:
                 ctx.AddError(TIssue(ctx.GetPosition(consumer->Pos()), "CONSUMER must not be empty"));
                 return nullptr;
             }
-            if (State_->EnableConsumerHint) {
-                consumerName = TString(consumer->Child(1)->Content());
-            }
+            consumerName = TString(consumer->Child(1)->Content());
             settings.Add(std::move(consumer));
         }
 

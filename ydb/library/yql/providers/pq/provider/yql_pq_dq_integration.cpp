@@ -761,10 +761,6 @@ public:
 
         auto consumer = State_->Configuration->Consumer.Get();
         if (auto hint = GetSetting(settings.Ref(), "consumer")) {
-            if (!State_->EnableConsumerHint) {
-                ctx.AddError(TIssue(ctx.GetPosition(hint->Pos()), "CONSUMER hint is not supported"));
-                return {};
-            }
             if (!State_->StreamingTopicsReadByDefault) {
                 ctx.AddError(TIssue(ctx.GetPosition(hint->Pos()), "CONSUMER hint is only supported in streaming queries"));
                 return {};

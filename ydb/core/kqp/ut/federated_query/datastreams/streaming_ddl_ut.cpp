@@ -3987,11 +3987,12 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesDdl) {
             DropTopic(OutputTopic);
         }
 
-        void InitConsumerRewind(bool sharedReading, bool enableReadFrom = true) {
+        void InitConsumerRewind(bool sharedReading, bool enableReadFrom = true, bool enableConsumerHint = false) {
             UsesSharedReading = sharedReading;
             auto* featureFlags = SetupAppConfig().MutableFeatureFlags();
             featureFlags->SetEnableStreamingQueryDisposition(true);
             featureFlags->SetEnableStreamingQueryReadFrom(enableReadFrom);
+            featureFlags->SetEnableStreamingQueryConsumerHint(enableConsumerHint);
             featureFlags->SetEnableSharedReadingInStreamingQueries(true);
             ExecQuery("GRANT ALL ON `/Root` TO `" BUILTIN_ACL_ROOT "`");
             CreateTopic(InputTopic);
@@ -4095,7 +4096,7 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesDdl) {
     };
 
     Y_UNIT_TEST_TWIN_F(StreamingQueryConsumerHint, SharedReading, TConsumerRewindFixture) {
-        InitConsumerRewind(SharedReading);
+        InitConsumerRewind(SharedReading, /* enableReadFrom */ true, /* enableConsumerHint */ true);
         Y_DEFER {
             DropTopics();
         };
@@ -4113,7 +4114,7 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesDdl) {
     }
 
     Y_UNIT_TEST_F(StreamingQueryConsumerHintSeparateSessions, TConsumerRewindFixture) {
-        InitConsumerRewind(true);
+        InitConsumerRewind(true, /* enableReadFrom */ true, /* enableConsumerHint */ true);
         Y_DEFER {
             DropTopics();
         };
@@ -4134,7 +4135,7 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesDdl) {
     }
 
     Y_UNIT_TEST_TWIN_F(StreamingQueryConsumerHintUnionAll, SecondConsumerExists, TConsumerRewindFixture) {
-        InitConsumerRewind(false);
+        InitConsumerRewind(false, /* enableReadFrom */ true, /* enableConsumerHint */ true);
         Y_DEFER {
             DropTopics();
         };
@@ -4163,7 +4164,7 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesDdl) {
     }
 
     Y_UNIT_TEST_F(StreamingQueryConsumerHintValidation, TConsumerRewindFixture) {
-        InitConsumerRewind(false);
+        InitConsumerRewind(false, /* enableReadFrom */ true, /* enableConsumerHint */ true);
         Y_DEFER {
             DropTopics();
         };
@@ -4182,6 +4183,19 @@ Y_UNIT_TEST_SUITE(KqpStreamingQueriesDdl) {
 
         ExecQuery(fmt::format(R"(SELECT Data FROM rewindSource.`{}` WITH (CONSUMER = "test_consumer"))", InputTopic), EStatus::GENERIC_ERROR,
             "CONSUMER hint is only supported in streaming queries");
+    }
+
+    Y_UNIT_TEST_F(StreamingQueryConsumerHintDisabled, TConsumerRewindFixture) {
+        InitConsumerRewind(false);
+        Y_DEFER {
+            DropTopics();
+        };
+
+        ExecQuery(fmt::format(R"(
+            CREATE STREAMING QUERY rewindQuery AS DO BEGIN
+                INSERT INTO rewindSource.`{output_topic}`
+                SELECT Data FROM rewindSource.`{input_topic}` WITH (CONSUMER = "test_consumer");
+            END DO;)", "input_topic"_a = InputTopic, "output_topic"_a = OutputTopic), EStatus::GENERIC_ERROR, "CONSUMER hint is not supported");
     }
 
     Y_UNIT_TEST_TWIN_F(StreamingQueryConsumerRewindDisabled, SharedReading, TConsumerRewindFixture) {

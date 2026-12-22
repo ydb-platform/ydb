@@ -3731,7 +3731,7 @@ Y_UNIT_TEST_SUITE(TDqHashJoinBasicTest) {
         Test(std::move(td), BlockJoin);
     }
 
-    Y_UNIT_TEST_QUAD(TestAnyJoinFiltersAndEqualNulls, BlockJoin, WithSpilling) {
+    Y_UNIT_TEST_QUAD(TestAnyJoinEqualNulls, BlockJoin, WithSpilling) {
         using TKeys = TVector<std::optional<ui64>>;
         for (auto build : {EBuildSide::Left, EBuildSide::Right}) {
             TJoinTestData td;
@@ -3739,17 +3739,15 @@ Y_UNIT_TEST_SUITE(TDqHashJoinBasicTest) {
             td.JoinSettings.BuildSide = build;
             td.JoinSettings.Any = EAnyJoinSettings::Both;
             td.JoinSettings.EqualNullsKeys = {0};
-            td.CommonFilter = RightGreaterThanLeftFilter(td.Setup.get(), 1);
             const auto null = std::nullopt;
             const TKeys left = {null, 1, 2, 8192, 9000};
             const TVector<ui64> values = {10, 15, 20, 30, 5};
             td.Left = ConvertVectorsToTuples(*td.Setup, left, values);
 
-            // The first NULL matches. Key 1 fails the pair filter. Neither
-            // duplicate may be reconsidered after restoring the ANY filter.
-            TKeys right = {null, 1};
-            TVector<ui64> payload = {30, 5};
-            for (ui64 i = 2; i <= 8192; ++i) {
+            // Duplicates after the spill must not replace the first row, including for NULL.
+            TKeys right = {null};
+            TVector<ui64> payload = {30};
+            for (ui64 i = 1; i <= 8192; ++i) {
                 right.push_back(i);
                 payload.push_back(40);
             }
@@ -3757,7 +3755,7 @@ Y_UNIT_TEST_SUITE(TDqHashJoinBasicTest) {
             payload.insert(payload.end(), {60, 60, 60, 60});
             td.Right = ConvertVectorsToTuples(*td.Setup, right, payload);
             td.Result = ConvertVectorsToTuples(*td.Setup, left, values,
-                TKeys{null, null, 2, 8192, null}, TKeys{30, null, 40, 40, null});
+                TKeys{null, 1, 2, 8192, null}, TKeys{30, 40, 40, 40, null});
             if (WithSpilling) {
                 td.JoinMemoryConstraint = 1_MB;
                 td.ExpectsSpilling = true;
@@ -3766,10 +3764,11 @@ Y_UNIT_TEST_SUITE(TDqHashJoinBasicTest) {
         }
     }
 
-    Y_UNIT_TEST_TWIN(TestAnyJoinAllFilters, BlockJoin) {
-        auto td = AllFiltersInnerTestData();
-        td.JoinSettings.Any = EAnyJoinSettings::Both;
-        Test(std::move(td), BlockJoin);
+    Y_UNIT_TEST_TWIN(TestAnyJoinRejectsFilters, BlockJoin) {
+        auto td = LeftFilterInnerTestData();
+        td.JoinSettings.Any = EAnyJoinSettings::Right;
+        UNIT_ASSERT_EXCEPTION_CONTAINS(Test(std::move(td), BlockJoin), yexception,
+                                       "ANY join does not support join filters");
     }
 
     Y_UNIT_TEST_TWIN(TestAnyJoinRejectsMark, BlockJoin) {

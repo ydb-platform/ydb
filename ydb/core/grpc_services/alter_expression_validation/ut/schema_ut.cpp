@@ -203,6 +203,49 @@ Y_UNIT_TEST_SUITE(AlterExpressionValidationSchema) {
         UNIT_ASSERT_VALUES_EQUAL(request.Record.GetInput().ContextColumnsSize(), 3u);
     }
 
+    Y_UNIT_TEST(ValidationTargetsFollowRequestOrder) {
+        const auto snapshot = MakeSnapshot();
+        for (const bool reverseOrder : {false, true}) {
+            const auto* firstDefault = reverseOrder ? "w" : "v";
+            const auto* secondDefault = reverseOrder ? "v" : "w";
+            const auto* firstGenerated = reverseOrder ? "i" : "h";
+            const auto* secondGenerated = reverseOrder ? "h" : "i";
+            TTable delta;
+            SetDefault(delta, firstDefault);
+            AddGenerated(delta, firstGenerated, "k + 1ul");
+            SetDefault(delta, secondDefault);
+            AddGenerated(delta, secondGenerated, "k + 2ul");
+
+            const auto result = BuildAlterValidationInput(snapshot, delta);
+            const auto& input = std::get<TAlterValidationInput>(result);
+            const TRequest request(input.Schema, TInstant::Max(), &input.ColumnsToValidate);
+            const auto& validation = request.Record.GetInput();
+
+            UNIT_ASSERT_VALUES_EQUAL(validation.ArbitraryDefaultsSize(), 2u);
+            UNIT_ASSERT_VALUES_EQUAL(validation.GeneratedSize(), 2u);
+            UNIT_ASSERT_VALUES_EQUAL(validation.GetArbitraryDefaults(0).GetName(), firstDefault);
+            UNIT_ASSERT_VALUES_EQUAL(validation.GetArbitraryDefaults(1).GetName(), secondDefault);
+            UNIT_ASSERT_VALUES_EQUAL(validation.GetGenerated(0).GetName(), firstGenerated);
+            UNIT_ASSERT_VALUES_EQUAL(validation.GetGenerated(1).GetName(), secondGenerated);
+
+            TVector<TString> projectedTargets;
+            for (const auto& column : input.Schema.GetColumns()) {
+                if (input.ColumnsToValidate.contains(column.GetName())) {
+                    projectedTargets.push_back(column.GetName());
+                }
+            }
+            UNIT_ASSERT_VALUES_EQUAL(projectedTargets,
+                (TVector<TString>{firstDefault, firstGenerated, secondDefault, secondGenerated}));
+        }
+    }
+
+    Y_UNIT_TEST(InvalidValidationTargetsAreReportedInRequestOrder) {
+        TTable delta;
+        SetDefault(delta, "missing");
+        AddGenerated(delta, "v", "k + 1ul");
+        CheckError(delta, StatusIds::SCHEME_ERROR, "Unknown column: missing");
+    }
+
     Y_UNIT_TEST(DuplicateExpressionsAreRejected) {
         TTable delta;
         SetDefault(delta, "v");

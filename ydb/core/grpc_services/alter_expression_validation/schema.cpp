@@ -46,7 +46,6 @@ TAlterValidationResult BuildAlterValidationInput(const NSchemeCache::TSchemeCach
     const TTableDescription& alterDelta)
 {
     TAlterValidationInput input;
-    THashMap<TStringBuf, const TColumnDescription*> pendingExpressions;
     THashMap<TStringBuf, bool> notNullOverrides;
     bool needsRowContext = false;
     for (const auto& column : alterDelta.GetColumns()) {
@@ -58,45 +57,51 @@ TAlterValidationResult BuildAlterValidationInput(const NSchemeCache::TSchemeCach
             continue;
         }
 
-        if (!pendingExpressions.emplace(name, &column).second) {
+        if (!input.ColumnsToValidate.insert(name).second) {
             return Error(StatusIds::BAD_REQUEST, TStringBuilder() << "Duplicate column: " << name);
         }
-        input.ColumnsToValidate.insert(name);
         needsRowContext |= !column.GetDefaultFromExpression().GetWritable();
     }
-    if (pendingExpressions.empty()) {
+    if (input.ColumnsToValidate.empty()) {
         return input;
     }
 
-    for (const auto& [_, column] : snapshot.Columns) {
-        const auto* change = pendingExpressions.Value(column.Name, nullptr);
-        if (!change && !needsRowContext) {
-            continue;
-        }
-        if (change && change->HasType()) {
-            return Error(StatusIds::SCHEME_ERROR, TStringBuilder() << "Column already exists: " << column.Name);
-        }
-
+    const auto addExistingColumn = [&](const TSysTables::TTableColumnInfo& column) -> TColumnDescription& {
         auto& description = *input.Schema.AddColumns();
         CopyExistingType(description, column);
         description.SetNotNull(snapshot.NotNullColumns.contains(column.Name));
+        return description;
+    };
 
-        if (!change) {
+    THashMap<TStringBuf, const TSysTables::TTableColumnInfo*> existingTargets;
+    for (const auto& [_, column] : snapshot.Columns) {
+        if (input.ColumnsToValidate.contains(column.Name)) {
+            existingTargets.emplace(column.Name, &column);
+        } else if (needsRowContext) {
+            auto& description = addExistingColumn(column);
             if (column.IsDefaultFromExpression() && column.DefaultExpression->IsGenerated()) {
                 description.MutableDefaultFromExpression()->SetWritable(false);
             }
+        }
+    }
+
+    // KQP collects validation targets in the order they appear in the projected schema.
+    for (const auto& change : alterDelta.GetColumns()) {
+        if (!change.HasDefaultFromExpression()) {
             continue;
         }
 
-        ApplyExpressionChange(description, *change, notNullOverrides);
-        pendingExpressions.erase(column.Name);
-    }
-
-    for (const auto& [name, column] : pendingExpressions) {
-        if (!column->HasType()) {
+        const auto& name = change.GetName();
+        if (const auto* existing = existingTargets.Value(name, nullptr)) {
+            if (change.HasType()) {
+                return Error(StatusIds::SCHEME_ERROR, TStringBuilder() << "Column already exists: " << name);
+            }
+            ApplyExpressionChange(addExistingColumn(*existing), change, notNullOverrides);
+        } else if (change.HasType()) {
+            *input.Schema.AddColumns() = change;
+        } else {
             return Error(StatusIds::SCHEME_ERROR, TStringBuilder() << "Unknown column: " << name);
         }
-        *input.Schema.AddColumns() = *column;
     }
     return input;
 }

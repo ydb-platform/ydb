@@ -244,6 +244,7 @@ void TKqpCountersBase::Init() {
     CreateYdbTxKindCounters(TKqpTransactionInfo::EKind::WriteOnly, "write_only");
     CreateYdbTxKindCounters(TKqpTransactionInfo::EKind::ReadWrite, "read_write");
 
+    GenericPlanHits = YdbGroup->GetNamedCounter("name", "table.query.compilation.generic_plan_hits", true);
     CompileQueryCacheHits = YdbGroup->GetNamedCounter("name", "table.query.compilation.cache_hits", true);
     CompileQueryCacheMisses = YdbGroup->GetNamedCounter("name", "table.query.compilation.cache_misses", true);
 
@@ -599,6 +600,10 @@ void TKqpCountersBase::ReportRecompileRequestGet() {
     CompileRequestsRecompile->Inc();
 }
 
+void TKqpCountersBase::ReportGenericPlanHit() {
+    GenericPlanHits->Inc();
+}
+
 void TKqpCountersBase::ReportCompileNewRBOSuccess() {
     CompileNewRBOSuccess->Inc();
 }
@@ -880,6 +885,9 @@ TKqpCounters::TKqpCounters(const ::NMonitoring::TDynamicCounterPtr& counters, co
     DataShardIteratorFails = KqpGroup->GetCounter("IteratorReads/DatashardFails", true);
     DataShardIteratorMessages = KqpGroup->GetCounter("IteratorReads/DatashardMessages", true);
     IteratorDeliveryProblems = KqpGroup->GetCounter("IteratorReads/DeliveryProblems", true);
+    VectorScoreRows = KqpGroup->GetCounter("IteratorReads/VectorScoreRows", true);
+    VectorScoreEmbeddingPayloadBytes = KqpGroup->GetCounter("IteratorReads/VectorScoreEmbeddingPayloadBytes", true);
+    VectorScoreOmittedRows = KqpGroup->GetCounter("IteratorReads/VectorScoreOmittedRows", true);
     StreamLookupIteratorTotalQuotaBytesInFlight = KqpGroup->GetCounter("IteratorReads/StreamLookupIteratorTotalQuotaBytesInFlight", false);
     StreamLookupIteratorTotalQuotaBytesExceeded = KqpGroup->GetCounter("IteratorReads/StreamLookupIteratorTotalQuotaBytesExceeded", true);
     
@@ -1398,6 +1406,13 @@ void TKqpCounters::ReportCompileRequestTimeout(TKqpDbCountersPtr dbCounters) {
     TKqpCountersBase::ReportCompileRequestTimeout();
     if (dbCounters) {
         dbCounters->ReportCompileRequestTimeout();
+    }
+}
+
+void TKqpCounters::ReportGenericPlanHit(TKqpDbCountersPtr dbCounters) {
+    TKqpCountersBase::ReportGenericPlanHit();
+    if (dbCounters) {
+        dbCounters->ReportGenericPlanHit();
     }
 }
 

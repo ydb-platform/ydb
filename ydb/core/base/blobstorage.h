@@ -452,6 +452,7 @@ struct TEvBlobStorage {
         EvSyncerTailRead,
         EvSyncerTailFragment,
         EvSyncerTailSpoolError,
+        EvPeerSyncedForGeneration,
 
         EvYardInitResult = EvPut + 9 * 512,                     /// 268 636 672
         EvLogResult,
@@ -536,6 +537,7 @@ struct TEvBlobStorage {
         EvDrainFullSyncTail,
         EvCancelFullSyncJob,
         EvAdoptFullSyncTail,
+        EvSyncerFullSyncQuorumReady,
 
         // internal proxy interface
         EvUnusedLocal1 = EvPut + 10 * 512, // Not used.    /// 268 637 184
@@ -865,6 +867,7 @@ struct TEvBlobStorage {
         const bool IsZeroEntry = false;
         const bool FailOnSlowDown = false; // when set, fail the request with ERROR/"SlowDown" instead of retrying
         mutable NLWTrace::TOrbit Orbit;
+        bool WrittenBeyondBarrier = false; // preserve a warning from an earlier attempt when restarting
         std::vector<std::pair<ui64, ui32>> ExtraBlockChecks; // (TabletId, Generation) pairs
         std::optional<TMessageRelevanceWatcher> ExternalRelevanceWatcher;
 
@@ -902,6 +905,7 @@ struct TEvBlobStorage {
             , ReduceInterpileTraffic(reduceInterpileTraffic.value_or(origin.ReduceInterpileTraffic))
             , IsZeroEntry(origin.IsZeroEntry)
             , FailOnSlowDown(origin.FailOnSlowDown)
+            , WrittenBeyondBarrier(origin.WrittenBeyondBarrier)
             , ExtraBlockChecks(origin.ExtraBlockChecks)
             , ExternalRelevanceWatcher(origin.ExternalRelevanceWatcher)
         {}

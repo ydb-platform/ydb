@@ -514,6 +514,7 @@ PEERDIR(
     ydb/library/protobuf_printer
     ydb/library/table_digest
     ydb/library/yql/dq/actors
+    ydb/library/generated_columns
     ydb/public/api/protos
     ydb/services/lib/sharding
     yql/essentials/core/minsketch

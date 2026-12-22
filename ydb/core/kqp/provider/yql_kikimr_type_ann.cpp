@@ -3558,6 +3558,11 @@ private:
     }
 
     virtual TStatus HandleTruncateTable(NNodes::TKiTruncateTable node, TExprContext& ctx) override {
+        // The unsafe form is a data effect and bypasses the DDL gateway.
+        if (SessionCtx->Tables().GetBindings()) {
+            ctx.AddError(TIssue(ctx.GetPosition(node.Pos()), "TRUNCATE TABLE is not supported with PRAGMA ydb.TableBindings"));
+            return TStatus::Error;
+        }
         node.Ptr()->SetTypeAnn(node.World().Ref().GetTypeAnn());
 
         if (!node.TablePath().Value()) {

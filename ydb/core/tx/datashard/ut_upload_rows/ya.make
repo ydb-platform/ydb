@@ -13,8 +13,11 @@ PEERDIR(
     library/cpp/regex/pcre
     library/cpp/svnversion
     ydb/core/kqp/ut/common
-    ydb/core/testlib/default
+    ydb/core/testlib/pg
     ydb/core/tx
+    ydb/library/generated_columns
+    yql/essentials/parser/pg_wrapper/interface
+    yql/essentials/public/decimal
     yql/essentials/public/udf/service/exception_policy
     ydb/public/lib/yson_value
     ydb/public/sdk/cpp/src/client/result

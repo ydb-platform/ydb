@@ -432,6 +432,39 @@ Y_UNIT_TEST_SUITE(ReplicationTransactions) {
         UNIT_ASSERT_LT_C(capped, retryCap + tolerance, "Commit retry delay must not exceed its cap");
     }
 
+    Y_UNIT_TEST(ShouldExtendOpenWriteTxWhenOpenWriteTxLimitIsLowered) {
+        // given
+        TTransactionsEnv env;
+        TControlBoard::SetValue(1, env.GetRuntime().GetAppData().Icb->ReplicationControls.GlobalMaxOpenWriteTxs);
+        const auto first = env.Assign(1);
+
+        // when
+        const auto second = env.Assign(10001);
+
+        // then
+        UNIT_ASSERT_VALUES_EQUAL(second, first);
+    }
+
+    Y_UNIT_TEST(ShouldUseNewCommitBackoffWhenItChangesWhileCommitKeepsFailing) {
+        // given
+        TTransactionsEnv env(true, ERuntimeMode::Simulated);
+        TCommitProposals proposals(env);
+        const auto txId = env.Assign(1);
+        env.Heartbeat();
+        proposals.WaitForProposals(1);
+        constexpr ui32 failuresBeforeChange = 8;
+        for (ui32 failure = 0; failure < failuresBeforeChange; ++failure) {
+            proposals.FailAndWaitForRetry(txId);
+        }
+        TControlBoard::SetValue(200, env.GetRuntime().GetAppData().Icb->ReplicationControls.GlobalCommitBackoff.MaxDelayMs);
+
+        // when
+        const auto delay = proposals.FailAndWaitForRetry(txId);
+
+        // then
+        UNIT_ASSERT_LT_C(delay, TDuration::MilliSeconds(300), "The new commit retry delay must apply to the failing commit");
+    }
+
     Y_UNIT_TEST(ShouldKeepWorkersWhenDoneIsRequestedDuringGlobalCommit) {
         // given
         TTransactionsEnv env(true, ERuntimeMode::Simulated);

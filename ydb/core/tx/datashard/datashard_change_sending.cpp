@@ -246,6 +246,7 @@ class TDataShard::TTxRequestChangeRecords: public TTransactionBase<TDataShard> {
 public:
     explicit TTxRequestChangeRecords(TDataShard* self)
         : TTransactionBase(self)
+        , MemLimit(self->ChangeRecordsReadBytes)
     {
     }
 
@@ -335,7 +336,7 @@ public:
     }
 
 private:
-    static constexpr size_t MemLimit = 512_KB;
+    const ui64 MemLimit;
     size_t MemUsage = 0;
 
     THashMap<TActorId, TVector<TChangeRecord::TPtr>> RecordsToSend;

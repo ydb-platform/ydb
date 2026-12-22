@@ -410,6 +410,7 @@ public:
 
     bool Execute(TTransactionContext& txc, const TActorContext&) override {
         NIceDb::TNiceDb db(txc.DB);
+        Self->GlobalWriteTxs.SetMaxOpenWriteTxs(Self->GlobalMaxOpenWriteTxs);
         Checkpoint(db);
         Progress(db);
         Assign(db);

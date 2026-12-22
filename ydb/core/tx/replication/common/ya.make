@@ -1,12 +1,16 @@
 LIBRARY()
 
 PEERDIR(
+    ydb/core/control/lib
     ydb/core/protos
+    ydb/core/util
     ydb/library/actors/core
     ydb/library/protobuf_printer
 )
 
 SRCS(
+    adjustable_backoff.cpp
+    adjustable_backoff.h
     family_settings.cpp
     family_settings.h
     schema_change.cpp
@@ -17,3 +21,7 @@ SRCS(
 )
 
 END()
+
+RECURSE_FOR_TESTS(
+    ut
+)

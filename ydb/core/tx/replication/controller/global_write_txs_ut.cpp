@@ -559,6 +559,34 @@ Y_UNIT_TEST_SUITE(GlobalWriteTxs) {
         UNIT_ASSERT(writeTxs.GetAssignedTxIds().empty());
         UNIT_ASSERT(writeTxs.ExtractChanges().Inserted.empty());
     }
+
+    Y_UNIT_TEST(ShouldOpenWriteTxWhenLimitIsRaised) {
+        // given
+        auto writeTxs = MakeWriteTxs(1, {1, 2});
+        writeTxs.AssignTableWriteTxs(Pending({Version(10)}), {}, 0, TRowVersion::Min());
+        writeTxs.SetMaxOpenWriteTxs(2);
+
+        // when
+        const auto assignment = writeTxs.AssignTableWriteTxs(Pending({Version(20)}), {}, 0, TRowVersion::Min());
+
+        // then
+        UNIT_ASSERT_VALUES_EQUAL(assignment.PendingWriteTxIds, TVector<ui64>{2});
+        UNIT_ASSERT_VALUES_EQUAL(writeTxs.GetAssignedTxIds().size(), 2);
+    }
+
+    Y_UNIT_TEST(ShouldExtendLastWriteTxWhenLimitIsLoweredBelowOpenOnes) {
+        // given
+        auto writeTxs = MakeWriteTxs(5, {1, 2, 3, 4});
+        writeTxs.AssignTableWriteTxs(Pending({Version(10), Version(20), Version(30)}), {}, 0, TRowVersion::Min());
+        writeTxs.SetMaxOpenWriteTxs(1);
+
+        // when
+        const auto assignment = writeTxs.AssignTableWriteTxs(Pending({Version(40)}), {}, 0, TRowVersion::Min());
+
+        // then
+        UNIT_ASSERT_VALUES_EQUAL(assignment.PendingWriteTxIds, TVector<ui64>{3});
+        UNIT_ASSERT_VALUES_EQUAL(writeTxs.GetAssignedTxIds().size(), 3);
+    }
 }
 
 }

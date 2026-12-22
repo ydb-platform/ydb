@@ -47,7 +47,10 @@ void TController::OnActivateExecutor(const TActorContext& ctx) {
     YDB_LOG_CREATE_CONTEXT(LogPrefix);
     YDB_LOG_TRACE_CTX(ctx, "OnActivateExecutor");
     Executor()->RegisterExternalTabletCounters(TabletCountersPtr.Release());
-    TControlBoard::RegisterSharedControl(DoneCommitTimeoutSeconds, AppData(ctx)->Icb->ReplicationControls.DoneCommitTimeoutSeconds);
+    auto& controls = AppData(ctx)->Icb->ReplicationControls;
+    TControlBoard::RegisterSharedControl(DoneCommitTimeoutSeconds, controls.DoneCommitTimeoutSeconds);
+    TControlBoard::RegisterSharedControl(GlobalMaxOpenWriteTxs, controls.GlobalMaxOpenWriteTxs);
+    CommitBackoffControls.Register(controls.GlobalCommitBackoff);
     RunTxInitSchema(ctx);
 }
 

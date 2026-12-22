@@ -4,6 +4,7 @@
 #include "worker.h"
 
 #include <ydb/core/change_exchange/change_exchange.h>
+#include <ydb/core/control/lib/immediate_control_board_impl.h>
 #include <ydb/core/tx/datashard/ut_common/datashard_ut_common.h>
 #include <ydb/core/tx/replication/ut_helpers/test_env.h>
 #include <ydb/core/tx/replication/ut_helpers/test_table.h>
@@ -11,6 +12,7 @@
 #include <library/cpp/string_utils/base64/base64.h>
 #include <library/cpp/testing/unittest/registar.h>
 
+#include <util/generic/algorithm.h>
 #include <util/string/printf.h>
 #include <util/string/strip.h>
 
@@ -772,6 +774,132 @@ Y_UNIT_TEST_SUITE(LocalTableWriter) {
 
         auto content = ReadShardedTable(env.GetRuntime(), "/Root/Table");
         UNIT_ASSERT_STRINGS_EQUAL(StripInPlace(content), "key = 1, value = 10\nkey = 2, value = 20\nkey = 3, value = 30");
+    }
+
+    void CreateKeyValueTable(TEnv<>& env) {
+        env.CreateTable("/Root", *MakeTableDescription(TTestTableDescription{
+            .Name = "Table",
+            .KeyColumns = {"key"},
+            .Columns = {
+                {.Name = "key", .Type = "Uint32"},
+                {.Name = "value", .Type = "Utf8"},
+            },
+        }));
+    }
+
+    Y_UNIT_TEST(ShouldSlowDownRetriesWhenShardStaysOverloaded) {
+        // given
+        TEnv<> env(true, ERuntimeMode::Simulated);
+        auto& runtime = env.GetRuntime();
+        CreateKeyValueTable(env);
+        const auto writer = runtime.Register(CreateLocalTableWriter("/Root", env.GetPathId("/Root/Table")));
+        env.Send<TEvWorker::TEvHandshake>(writer, new TEvWorker::TEvHandshake());
+        TVector<TInstant> rejectedAt;
+        auto rejectApplies = runtime.AddObserver<TEvDataShard::TEvApplyReplicationChangesResult>([&](auto& ev) {
+            ev->Get()->Record.SetStatus(NKikimrTxDataShard::TEvApplyReplicationChangesResult::STATUS_REJECTED);
+            ev->Get()->Record.SetReason(NKikimrTxDataShard::TEvApplyReplicationChangesResult::REASON_OVERLOADED);
+            rejectedAt.push_back(runtime.GetCurrentTime());
+        });
+
+        // when
+        env.SendAsync(writer, new TEvWorker::TEvData(0, "TestSource", {
+            TRecord(1, R"({"key":[1], "update":{"value":"10"}})"),
+        }));
+        runtime.WaitFor("rejected applies", [&] { return rejectedAt.size() >= 14; });
+
+        // then
+        UNIT_ASSERT_LT_C(rejectedAt.at(1) - rejectedAt.at(0), TDuration::MilliSeconds(200), "The first retry must stay fast");
+        UNIT_ASSERT_GE_C(rejectedAt.at(13) - rejectedAt.at(12), TDuration::Seconds(2), "Retries must slow down under overload");
+        UNIT_ASSERT_LT_C(rejectedAt.at(13) - rejectedAt.at(12), TDuration::Seconds(3), "The retry delay must stay capped");
+    }
+
+    Y_UNIT_TEST(ShouldUseNewBackoffWhenItChangesDuringOverload) {
+        // given
+        TEnv<> env(true, ERuntimeMode::Simulated);
+        auto& runtime = env.GetRuntime();
+        CreateKeyValueTable(env);
+        const auto writer = runtime.Register(CreateLocalTableWriter("/Root", env.GetPathId("/Root/Table")));
+        env.Send<TEvWorker::TEvHandshake>(writer, new TEvWorker::TEvHandshake());
+        TVector<TInstant> rejectedAt;
+        auto rejectApplies = runtime.AddObserver<TEvDataShard::TEvApplyReplicationChangesResult>([&](auto& ev) {
+            ev->Get()->Record.SetStatus(NKikimrTxDataShard::TEvApplyReplicationChangesResult::STATUS_REJECTED);
+            ev->Get()->Record.SetReason(NKikimrTxDataShard::TEvApplyReplicationChangesResult::REASON_OVERLOADED);
+            rejectedAt.push_back(runtime.GetCurrentTime());
+        });
+        env.SendAsync(writer, new TEvWorker::TEvData(0, "TestSource", {
+            TRecord(1, R"({"key":[1], "update":{"value":"10"}})"),
+        }));
+        runtime.WaitFor("rejected applies", [&] { return rejectedAt.size() >= 14; });
+
+        // when
+        TControlBoard::SetValue(100, runtime.GetAppData().Icb->ReplicationControls.WriterBackoff.MaxDelayMs);
+        const auto rejectedBefore = rejectedAt.size();
+        runtime.WaitFor("applies rejected with the new backoff", [&] { return rejectedAt.size() >= rejectedBefore + 4; });
+
+        // then
+        UNIT_ASSERT_LT_C(rejectedAt.back() - rejectedAt.at(rejectedAt.size() - 2), TDuration::MilliSeconds(300),
+            "The new delay must apply without waiting for a successful write");
+    }
+
+    Y_UNIT_TEST(ShouldRetryFastAgainWhenShardRecoversBetweenOverloads) {
+        // given
+        TEnv<> env(true, ERuntimeMode::Simulated);
+        auto& runtime = env.GetRuntime();
+        CreateKeyValueTable(env);
+        const auto writer = runtime.Register(CreateLocalTableWriter("/Root", env.GetPathId("/Root/Table")));
+        env.Send<TEvWorker::TEvHandshake>(writer, new TEvWorker::TEvHandshake());
+        bool overloaded = true;
+        TVector<TInstant> rejectedAt;
+        auto rejectApplies = runtime.AddObserver<TEvDataShard::TEvApplyReplicationChangesResult>([&](auto& ev) {
+            if (overloaded) {
+                ev->Get()->Record.SetStatus(NKikimrTxDataShard::TEvApplyReplicationChangesResult::STATUS_REJECTED);
+                ev->Get()->Record.SetReason(NKikimrTxDataShard::TEvApplyReplicationChangesResult::REASON_OVERLOADED);
+                rejectedAt.push_back(runtime.GetCurrentTime());
+            }
+        });
+        env.SendAsync(writer, new TEvWorker::TEvData(0, "TestSource", {
+            TRecord(1, R"({"key":[1], "update":{"value":"10"}})"),
+        }));
+        runtime.WaitFor("rejected applies", [&] { return rejectedAt.size() >= 10; });
+        overloaded = false;
+        runtime.GrabEdgeEvent<TEvWorker::TEvPoll>(env.GetSender());
+        overloaded = true;
+        rejectedAt.clear();
+
+        // when
+        env.SendAsync(writer, new TEvWorker::TEvData(0, "TestSource", {
+            TRecord(2, R"({"key":[2], "update":{"value":"20"}})"),
+        }));
+        runtime.WaitFor("applies rejected again", [&] { return rejectedAt.size() >= 2; });
+
+        // then
+        UNIT_ASSERT_LT_C(rejectedAt.at(1) - rejectedAt.at(0), TDuration::MilliSeconds(200),
+            "A successful write must reset the retry delay");
+    }
+
+    Y_UNIT_TEST(ShouldWriteSmallerBatchesWhenWriterBatchBytesIsLowered) {
+        // given
+        TEnv<> env(true, ERuntimeMode::Simulated);
+        auto& runtime = env.GetRuntime();
+        CreateKeyValueTable(env);
+        const auto writer = runtime.Register(CreateLocalTableWriter("/Root", env.GetPathId("/Root/Table")));
+        env.Send<TEvWorker::TEvHandshake>(writer, new TEvWorker::TEvHandshake());
+        TVector<size_t> batches;
+        auto countChanges = runtime.AddObserver<TEvDataShard::TEvApplyReplicationChanges>([&](auto& ev) {
+            batches.push_back(ev->Get()->Record.ChangesSize());
+        });
+        TControlBoard::SetValue(1, runtime.GetAppData().Icb->ReplicationControls.WriterBatchBytes);
+
+        // when
+        env.Send<TEvWorker::TEvPoll>(writer, new TEvWorker::TEvData(0, "TestSource", {
+            TRecord(1, R"({"key":[1], "update":{"value":"10"}})"),
+            TRecord(2, R"({"key":[2], "update":{"value":"20"}})"),
+            TRecord(3, R"({"key":[3], "update":{"value":"30"}})"),
+        }));
+
+        // then
+        UNIT_ASSERT_GE(batches.size(), 3);
+        UNIT_ASSERT_C(AllOf(batches, [](size_t changes) { return changes == 1; }), "Every batch must hold one change");
     }
 }
 

@@ -3,11 +3,13 @@
 #include "service.h"
 #include "worker.h"
 
+#include <ydb/core/base/appdata.h>
 #include <ydb/core/base/tablet_pipecache.h>
 #include <ydb/core/change_exchange/change_sender.h>
 #include <ydb/core/change_exchange/util.h>
 #include <ydb/core/tablet_flat/base/flat_row_eggs.h>
 #include <ydb/core/tx/datashard/datashard.h>
+#include <ydb/core/tx/replication/common/adjustable_backoff.h>
 #include <ydb/core/tx/replication/common/schema_change.h>
 #include <ydb/core/tx/replication/ydb_proxy/topic_message.h>
 #include <ydb/core/tx/scheme_cache/helpers.h>
@@ -24,9 +26,33 @@
 #include <util/generic/set.h>
 #include <util/string/builder.h>
 
+#include <memory>
+
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::REPLICATION_SERVICE
 
 namespace NKikimr::NReplication::NService {
+
+class TApplyBackoff {
+public:
+    void RegisterControls() {
+        Controls.Register(AppData()->Icb->ReplicationControls.WriterBackoff);
+    }
+
+    TDuration GetNextDelay(ui64 tabletId) {
+        return TabletIdToBackoff[tabletId].Next(Controls.GetSettings());
+    }
+
+    void Reset(ui64 tabletId) {
+        TabletIdToBackoff.erase(tabletId);
+    }
+
+private:
+    TBackoffControls Controls{
+        .InitialDelayMs = {50, 1, 60000},
+        .MaxDelayMs = {2000, 1, 60000},
+    };
+    THashMap<ui64, TAdjustableBackoff> TabletIdToBackoff;
+};
 
 class TTablePartitionWriter: public TActorBootstrapped<TTablePartitionWriter> {
     NActors::NStructuredLog::TStructuredMessage GetLogPrefix() const {
@@ -123,6 +149,7 @@ class TTablePartitionWriter: public TActorBootstrapped<TTablePartitionWriter> {
         const auto& record = ev->Get()->Record;
         switch (record.GetStatus()) {
         case NKikimrTxDataShard::TEvApplyReplicationChangesResult::STATUS_OK:
+            Backoff->Reset(TabletId);
             return Ready();
         default:
             YDB_LOG_ERROR("Apply result",
@@ -155,8 +182,7 @@ class TTablePartitionWriter: public TActorBootstrapped<TTablePartitionWriter> {
     }
 
     void DelayedLeave() {
-        static constexpr TDuration delay = TDuration::MilliSeconds(50);
-        Schedule(delay, new TEvents::TEvWakeup());
+        Schedule(Backoff->GetNextDelay(TabletId), new TEvents::TEvWakeup());
     }
 
     void Leave(bool hardError = false) {
@@ -189,12 +215,14 @@ public:
             const TString& database,
             ui64 tabletId,
             const TTableId& tableId,
-            THolder<IChangeRecordSerializer>&& serializer)
+            THolder<IChangeRecordSerializer>&& serializer,
+            std::shared_ptr<TApplyBackoff> backoff)
         : Parent(parent)
         , Database(database)
         , TabletId(tabletId)
         , TableId(tableId)
         , Serializer(std::move(serializer))
+        , Backoff(std::move(backoff))
     {}
 
     void Bootstrap() {
@@ -221,6 +249,7 @@ private:
     TActorId LeaderPipeCache;
     ui64 SubscribeCookie = 0;
     THolder<IChangeRecordSerializer> Serializer;
+    const std::shared_ptr<TApplyBackoff> Backoff;
 
 }; // TTablePartitionWriter
 
@@ -308,6 +337,8 @@ class TLocalTableWriter
         YDB_LOG_DEBUG("Handshake",
             {"worker", Worker});
 
+        Backoff->RegisterControls();
+        TControlBoard::RegisterSharedControl(MemLimit, AppData()->Icb->ReplicationControls.WriterBatchBytes);
         ResolveTable();
     }
 
@@ -493,7 +524,7 @@ class TLocalTableWriter
     IActor* CreateSender(ui64 partitionId) const override {
         YDB_LOG_CREATE_CONTEXT(GetLogPrefix());
         const auto tableId = TTableId(TablePathId, Schema->Version);
-        return new TTablePartitionWriter(SelfId(), Database, partitionId, tableId, Serializer->Clone());
+        return new TTablePartitionWriter(SelfId(), Database, partitionId, tableId, Serializer->Clone(), Backoff);
     }
 
     void Handle(TEvWorker::TEvData::TPtr& ev) {
@@ -956,6 +987,7 @@ private:
     THolder<IChangeRecordParser> Parser;
     THolder<IChangeRecordSerializer> Serializer;
     std::function<NChangeExchange::IPartitionResolverVisitor*(const NKikimr::TKeyDesc&)> CreateResolverFn;
+    const std::shared_ptr<TApplyBackoff> Backoff = std::make_shared<TApplyBackoff>();
 
     TActorId Worker;
     ui64 TableVersion = 0;

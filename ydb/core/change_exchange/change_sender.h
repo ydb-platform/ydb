@@ -3,6 +3,8 @@
 #include "change_exchange.h"
 #include "visitor.h"
 
+#include <ydb/core/control/lib/immediate_control_board_wrapper.h>
+
 #include <ydb/library/actors/core/actor.h>
 #include <ydb/library/actors/core/mon.h>
 
@@ -198,9 +200,9 @@ private:
 
 protected:
     TActorId ChangeServer;
+    TControlWrapper MemLimit;
 
 private:
-    const ui64 MemLimit;
     ui64 MemUsage;
 
     THashMap<ui64, TSender> Senders; // ui64 is partition id

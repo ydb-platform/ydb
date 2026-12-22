@@ -22,10 +22,10 @@
 #include <ydb/core/tablet/tablet_counters.h>
 #include <ydb/core/tablet_flat/tablet_flat_executed.h>
 #include <ydb/core/tx/replication/checksum/checksum.h>
+#include <ydb/core/tx/replication/common/adjustable_backoff.h>
 #include <ydb/core/tx/replication/service/service.h>
 #include <ydb/core/tx/tx_allocator_client/actor_client.h>
 #include <ydb/core/tx/tx_proxy/proxy.h>
-#include <ydb/core/util/backoff.h>
 
 #include <ydb/library/actors/core/interconnect.h>
 #include <ydb/library/yverify_stream/yverify_stream.h>
@@ -548,6 +548,7 @@ private:
     TMap<ui64, TRowVersion> CommittedVersions; // Completed global frontier per replication.
     THashSet<ui64> ReplicationsWithProposedFirstCommit;
     TGlobalWriteTxs GlobalWriteTxs{GlobalWriteTxsConfig, AllocatedTxIds}; // tx ids assigned to version
+    TControlWrapper GlobalMaxOpenWriteTxs{MaxOpenTxIds, 1, 100};
     TMap<TRowVersion, THashSet<ui32>> PendingTxId;
     bool AssignTxIdInFlight = false;
 
@@ -558,9 +559,11 @@ private:
     bool ProcessHeartbeatsInFlight = false;
     ui64 CommittingTxId = 0;
     bool CommitRetryScheduled = false;
-    THashMap<ui64, TBackoff> WriteTxIdToCommitBackoff;
-    static constexpr TDuration CommitRetryInitialDelay = TDuration::MilliSeconds(100);
-    static constexpr TDuration CommitRetryMaxDelay = TDuration::Seconds(10);
+    THashMap<ui64, TAdjustableBackoff> WriteTxIdToCommitBackoff;
+    TBackoffControls CommitBackoffControls{
+        .InitialDelayMs = {100, 1, 60000},
+        .MaxDelayMs = {10000, 1, 60000},
+    };
 
 }; // TController
 

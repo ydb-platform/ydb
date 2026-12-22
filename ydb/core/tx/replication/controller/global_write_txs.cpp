@@ -85,6 +85,11 @@ TGlobalWriteTxs::TGlobalWriteTxs(
     Y_ABORT_UNLESS(Config.MaxOpenWriteTxs > 0);
 }
 
+void TGlobalWriteTxs::SetMaxOpenWriteTxs(ui64 maxOpenWriteTxs) {
+    Y_ABORT_UNLESS(maxOpenWriteTxs > 0);
+    Config.MaxOpenWriteTxs = maxOpenWriteTxs;
+}
+
 TWriteTxAssignment TGlobalWriteTxs::AssignTableWriteTxs(
     const TPendingWriteVersions& pendingVersions,
     const TIndexBuilds& indexBuilds,

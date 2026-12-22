@@ -2,6 +2,7 @@
 
 #include "index_utils.h"
 
+#include <ydb/core/protos/generated_column.pb.h>
 #include <ydb/core/tx/schemeshard/schemeshard_impl.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::BUILD_INDEX
@@ -155,11 +156,14 @@ struct TIndexBuildInfo: public TSimpleRefCount<TIndexBuildInfo> {
 
     struct TColumnBuildInfo {
         TString ColumnName;
+        ui32 ColumnId = 0;
         Ydb::TypedValue DefaultFromLiteral;
         bool NotNull = false;
         TString FamilyName;
         TString DefaultFromSequence;
         bool BitReverseSequenceValue = false;
+        TMaybe<NKikimrSchemeOp::TDefaultExpressionColumnDescription> DefaultFromExpression;
+        TString GeneratedProgram;
 
         TColumnBuildInfo(const TString& name, const TString& serializedLiteral, bool notNull, const TString& familyName)
             : ColumnName(name)
@@ -193,8 +197,13 @@ struct TIndexBuildInfo: public TSimpleRefCount<TIndexBuildInfo> {
             return !DefaultFromSequence.empty();
         }
 
+        bool FillAlterColumnDescription(NKikimrSchemeOp::TColumnDescription& column) const;
+
         void SerializeToProto(NKikimrIndexBuilder::TColumnBuildSetting* setting, const TString& tablePath) const {
             setting->SetColumnName(ColumnName);
+            if (ColumnId) {
+                setting->SetColumnId(ColumnId);
+            }
             if (IsFromSequence()) {
                 setting->set_default_from_sequence(JoinPath({tablePath, DefaultFromSequence}));
                 setting->set_bit_reverse_sequence_value(BitReverseSequenceValue);
@@ -204,6 +213,11 @@ struct TIndexBuildInfo: public TSimpleRefCount<TIndexBuildInfo> {
             } else {
                 setting->mutable_default_from_literal()->CopyFrom(DefaultFromLiteral);
             }
+
+            if (DefaultFromExpression) {
+                *setting->mutable_default_from_expression() = *DefaultFromExpression;
+            }
+
             setting->SetNotNull(NotNull);
             setting->SetFamily(FamilyName);
         }
@@ -228,6 +242,9 @@ struct TIndexBuildInfo: public TSimpleRefCount<TIndexBuildInfo> {
 
     TPathId DomainPathId;
     TPathId TablePathId;
+    // Schema version resolved by KQP before compiling a STORED expression.
+    // Zero for builds created without a schema guard.
+    ui64 ExpectedTableSchemaVersion = 0;
     NKikimrSchemeOp::EIndexType IndexType = NKikimrSchemeOp::EIndexTypeInvalid;
 
     EBuildKind BuildKind = EBuildKind::BuildKindUnspecified;
@@ -612,9 +629,16 @@ public:
         TString familyName = row.template GetValue<Schema::BuildColumnOperationSettings::FamilyName>();
         TString defaultFromSequence = row.template GetValueOrDefault<Schema::BuildColumnOperationSettings::DefaultFromSequence>(TString{});
         bool bitReverseSequenceValue = row.template GetValueOrDefault<Schema::BuildColumnOperationSettings::BitReverseSequenceValue>(false);
-        auto& back = BuildColumns.emplace_back(columnName, defaultFromLiteral, notNull, familyName);
-        back.DefaultFromSequence = defaultFromSequence;
-        back.BitReverseSequenceValue = bitReverseSequenceValue;
+        auto& column = BuildColumns.emplace_back(columnName, defaultFromLiteral, notNull, familyName);
+        column.ColumnId = row.template GetValueOrDefault<Schema::BuildColumnOperationSettings::BuildColumnId>();
+        column.DefaultFromSequence = defaultFromSequence;
+        column.BitReverseSequenceValue = bitReverseSequenceValue;
+
+        const auto expression = row.template GetValueOrDefault<Schema::BuildColumnOperationSettings::DefaultFromExpression>(TString{});
+        if (!expression.empty()) {
+            Y_ENSURE(column.DefaultFromExpression.ConstructInPlace().ParseFromString(expression));
+        }
+        column.GeneratedProgram = row.template GetValueOrDefault<Schema::BuildColumnOperationSettings::GeneratedProgram>();
     }
 
     template<class TRowSetType>
@@ -694,6 +718,8 @@ public:
             TPathId(row.template GetValue<Schema::IndexBuild::TableOwnerId>(),
                     row.template GetValue<Schema::IndexBuild::TableLocalId>());
 
+        indexInfo->ExpectedTableSchemaVersion = row.template GetValueOrDefault<Schema::IndexBuild::ExpectedTableSchemaVersion>();
+        indexInfo->TargetName = row.template GetValueOrDefault<Schema::IndexBuild::ColumnBuildTargetName>();
         indexInfo->IndexName = row.template GetValue<Schema::IndexBuild::IndexName>();
         indexInfo->RebuildIndexName = row.template GetValueOrDefault<Schema::IndexBuild::RebuildIndexName>();
         indexInfo->IndexType = row.template GetValue<Schema::IndexBuild::IndexType>();
@@ -967,6 +993,10 @@ public:
 
     bool IsBuildColumns() const {
         return BuildKind == EBuildKind::BuildColumns;
+    }
+
+    bool IsBuildGeneratedColumn() const {
+        return IsBuildColumns() && BuildColumns.size() == 1 && BuildColumns.front().DefaultFromExpression;
     }
 
     bool HasFromSequenceBuildColumn() const {

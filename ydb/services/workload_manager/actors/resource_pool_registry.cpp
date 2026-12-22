@@ -11,8 +11,10 @@
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/services/workload_manager/common/helpers.h>
 
+#include <util/generic/algorithm.h>
 #include <util/generic/hash.h>
 #include <util/generic/hash_set.h>
+#include <util/generic/vector.h>
 #include <util/string/builder.h>
 
 namespace NKikimr::NWorkloadManager {
@@ -52,6 +54,14 @@ class TResourcePoolRegistry: public TActorBootstrapped<TResourcePoolRegistry> {
         TString PoolId;
     };
 
+    struct TPendingPool {
+        TActorId Watcher;
+        TPathId PathId;
+    };
+
+    static constexpr TDuration InitialRetryDelay = TDuration::MilliSeconds(100);
+    static constexpr ui64 RegistrationRetry = 0;   // Database watch keys start at 1.
+
 public:
     void Bootstrap() {
         Become(&TThis::StateWork);
@@ -74,7 +84,12 @@ private:
     void Handle(TEvTrackPool::TPtr& ev) {
         const auto& msg = *ev->Get();
         auto& pool = WatchPool(msg.DatabaseId, msg.PoolId);
-        pool.Tracked = true;
+        if (!pool.Tracked) {
+            pool.Tracked = true;
+            if (pool.Config) {
+                QueueSchedulerRegistration(pool);
+            }
+        }
     }
 
     void Handle(TEvSubscribeOnPoolChanges::TPtr& ev) {
@@ -161,7 +176,43 @@ private:
         return subscriber;
     }
 
+    void QueueSchedulerRegistration(const TPool& pool) {
+        PendingPools.push_back({ pool.Watcher, pool.PathId });
+        // A non-empty queue already has a retry scheduled.
+        if (PendingPools.size() == 1) {
+            RegisterPoolsInScheduler();
+        }
+    }
+
+    void RegisterPoolsInScheduler() {
+        const auto scheduler = NKqp::MakeKqpSchedulerServiceId(SelfId().NodeId());
+        EraseIf(PendingPools, [&](const TPendingPool& pending) {
+            const auto it = Watchers.find(pending.Watcher);
+            if (it == Watchers.end()) {
+                return true;
+            }
+            const auto& [databaseId, poolId] = it->second;
+            const auto& pool = Databases.at(databaseId).Pools.at(poolId);
+            if (!pool.Tracked || !pool.Config || pool.PathId != pending.PathId) {
+                return true;
+            }
+            // KQP may register the scheduler after the registry starts.
+            return Send(scheduler, new NKqp::NScheduler::TEvAddPool(databaseId, poolId, *pool.Config));
+        });
+
+        if (PendingPools.empty()) {
+            RetryDelay = InitialRetryDelay;
+        } else {
+            Schedule(RetryDelay, new TEvents::TEvWakeup(RegistrationRetry));
+            RetryDelay = Min(RetryDelay * 2, TDuration::Seconds(5));
+        }
+    }
+
     void Handle(TEvents::TEvWakeup::TPtr& ev) {
+        if (ev->Get()->Tag == RegistrationRetry) {
+            RegisterPoolsInScheduler();
+            return;
+        }
         auto it = DatabaseByKey.find(ev->Get()->Tag);
         if (it != DatabaseByKey.end()) {
             Resolve(it->second);
@@ -182,11 +233,13 @@ private:
         const auto& [databaseId, poolId] = it->second;
         auto& pool = Databases.at(databaseId).Pools.at(poolId);
         ParsePoolSettings(result.GetPathDescription().GetResourcePoolDescription(), pool.Config.emplace());
-        if (pool.Tracked && pool.PathId != pathId) {
-            Send(NKqp::MakeKqpSchedulerServiceId(SelfId().NodeId()), new NKqp::NScheduler::TEvAddPool(databaseId, poolId, *pool.Config));
-        }
-        pool.PathId = pathId;
         pool.Deleted = false;
+        if (pool.PathId != pathId) {
+            pool.PathId = pathId;
+            if (pool.Tracked) {
+                QueueSchedulerRegistration(pool);
+            }
+        }
         Notify(databaseId, poolId, pool);
     }
 
@@ -283,6 +336,8 @@ private:
         sFunc(TEvents::TEvPoison, PassAway);
     )
 
+    TVector<TPendingPool> PendingPools;
+    TDuration RetryDelay = InitialRetryDelay;
     ui64 NextKey = 0;
     THashMap<TString, TDatabase> Databases;
     THashMap<ui64, TString> DatabaseByKey;

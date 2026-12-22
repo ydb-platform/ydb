@@ -97,6 +97,35 @@ private:
     const TActorId Edge;
 };
 
+class TRegistryServer {
+public:
+    TRegistryServer() {
+        Tests::TServerSettings settings(Ports.GetPort());
+        settings.SetDomainName("Root").SetUseRealThreads(false);
+        settings.FeatureFlags.SetEnableResourcePools(true);
+        *settings.AppConfig->MutableFeatureFlags() = settings.FeatureFlags;
+        Server = new Tests::TServer(settings);
+        NKqp::InitRoot(Server, Runtime().AllocateEdgeActor());
+    }
+
+    TTestActorRuntime& Runtime() {
+        return *Server->GetRuntime();
+    }
+
+    void Ddl(const TString& sql) {
+        using TScript = NGRpcService::TGrpcRequestOperationCall<Ydb::Scripting::ExecuteYqlRequest, Ydb::Scripting::ExecuteYqlResponse>;
+        Ydb::Scripting::ExecuteYqlRequest request;
+        request.set_script(sql);
+        auto response =
+            Runtime().WaitFuture(NRpcService::DoLocalRpc<TScript>(std::move(request), "/Root", Nothing(), Runtime().GetActorSystem(0)));
+        UNIT_ASSERT_VALUES_EQUAL_C(response.operation().status(), Ydb::StatusIds::SUCCESS, response.operation().DebugString());
+    }
+
+private:
+    TPortManager Ports;
+    Tests::TServer::TPtr Server;
+};
+
 }   // anonymous namespace
 
 Y_UNIT_TEST_SUITE(KqpWorkloadServiceActors) {
@@ -173,24 +202,63 @@ Y_UNIT_TEST_SUITE(KqpWorkloadServiceActors) {
         UNIT_ASSERT(removed && !removed->Get()->Config);
     }
 
-    Y_UNIT_TEST_TWIN(RegistryDeletionAfterRecreation, MissedGeneration) {
-        TPortManager ports;
-        Tests::TServerSettings settings(ports.GetPort());
-        settings.SetDomainName("Root").SetUseRealThreads(false);
-        settings.FeatureFlags.SetEnableResourcePools(true);
-        *settings.AppConfig->MutableFeatureFlags() = settings.FeatureFlags;
-        Tests::TServer::TPtr server = new Tests::TServer(settings);
-        auto& runtime = *server->GetRuntime();
-        NKqp::InitRoot(server, runtime.AllocateEdgeActor());
-        auto ddl = [&](const TString& sql) {
-            using TScript = NGRpcService::TGrpcRequestOperationCall<Ydb::Scripting::ExecuteYqlRequest, Ydb::Scripting::ExecuteYqlResponse>;
-            Ydb::Scripting::ExecuteYqlRequest request;
-            request.set_script(sql);
-            auto response =
-                runtime.WaitFuture(NRpcService::DoLocalRpc<TScript>(std::move(request), "/Root", Nothing(), runtime.GetActorSystem(0)));
-            UNIT_ASSERT_VALUES_EQUAL_C(response.operation().status(), Ydb::StatusIds::SUCCESS, response.operation().DebugString());
-        };
+    Y_UNIT_TEST(RegistryRetriesUntilSchedulerStarts) {
+        TRegistryServer server;
+        auto& runtime = server.Runtime();
+        const auto registry = runtime.GetLocalServiceId(MakeResourcePoolRegistryId(runtime.GetNodeId()));
+        const auto scheduler = NKqp::MakeKqpSchedulerServiceId(runtime.GetNodeId());
+        const auto edge = runtime.AllocateEdgeActor();
+        runtime.EnableScheduleForActor(registry);
+        server.Ddl("CREATE RESOURCE POOL retry_pool WITH (TOTAL_CPU_LIMIT_PERCENT_PER_NODE=20);");
+        server.Ddl("CREATE RESOURCE POOL removed_pool WITH (TOTAL_CPU_LIMIT_PERCENT_PER_NODE=10);");
 
+        NActors::TBlockEvents<TEvents::TEvWakeup> retries(runtime, [&](const auto& ev) {
+            return ev->Recipient == registry;
+        });
+        auto* system = runtime.GetActorSystem(0);
+        const auto original = system->RegisterLocalService(scheduler, {});
+        UNIT_ASSERT(original);
+        for (const auto* poolId : { "retry_pool", "removed_pool" }) {
+            runtime.Send(registry, edge, new TEvTrackPool("/Root", poolId));
+            runtime.Send(registry, edge, new TEvSubscribeOnPoolChanges("/Root", poolId));
+            auto info = runtime.GrabEdgeEvent<TEvUpdatePoolInfo>(edge, FUTURE_WAIT_TIMEOUT);
+            UNIT_ASSERT(info && info->Get()->Config);
+        }
+        runtime.WaitFor("registry retry", [&] {
+            return !retries.empty();
+        }, FUTURE_WAIT_TIMEOUT);
+        retries.Unblock();
+        runtime.WaitFor("second retry", [&] {
+            return !retries.empty();
+        }, FUTURE_WAIT_TIMEOUT);
+        system->RegisterLocalService(scheduler, original);
+
+        server.Ddl("ALTER RESOURCE POOL retry_pool SET (TOTAL_CPU_LIMIT_PERCENT_PER_NODE=30);");
+        auto altered = runtime.GrabEdgeEvent<TEvUpdatePoolInfo>(edge, FUTURE_WAIT_TIMEOUT);
+        UNIT_ASSERT(altered && altered->Get()->Config);
+        server.Ddl("DROP RESOURCE POOL removed_pool;");
+        auto removed = runtime.GrabEdgeEvent<TEvUpdatePoolInfo>(edge, FUTURE_WAIT_TIMEOUT);
+        UNIT_ASSERT(removed && !removed->Get()->Config);
+
+        NActors::TBlockEvents<NKqp::NScheduler::TEvAddPool> registrations(runtime, [&](const auto& ev) {
+            return ev->Sender == registry;
+        });
+        UNIT_ASSERT_VALUES_EQUAL(retries.size(), 1);
+        retries.Unblock();
+        runtime.WaitFor("pool registration", [&] {
+            return !registrations.empty();
+        }, FUTURE_WAIT_TIMEOUT);
+        runtime.SimulateSleep(TDuration::Seconds(6));
+        UNIT_ASSERT(retries.empty());
+        UNIT_ASSERT_VALUES_EQUAL(registrations.size(), 1);
+        const auto& pool = *registrations.front()->Get();
+        UNIT_ASSERT_VALUES_EQUAL(pool.PoolId, "retry_pool");
+        UNIT_ASSERT_VALUES_EQUAL(pool.Params.TotalCpuLimitPercentPerNode, 30);
+    }
+
+    Y_UNIT_TEST_TWIN(RegistryDeletionAfterRecreation, MissedGeneration) {
+        TRegistryServer server;
+        auto& runtime = server.Runtime();
         const auto registry = runtime.GetLocalServiceId(MakeResourcePoolRegistryId(runtime.GetNodeId()));
         const auto edge = runtime.AllocateEdgeActor();
         auto expectLimit = [&](double limit) {
@@ -198,7 +266,7 @@ Y_UNIT_TEST_SUITE(KqpWorkloadServiceActors) {
             UNIT_ASSERT(update && update->Get()->Config);
             UNIT_ASSERT_VALUES_EQUAL(update->Get()->Config->TotalCpuLimitPercentPerNode, limit);
         };
-        ddl("CREATE RESOURCE POOL generations WITH (TOTAL_CPU_LIMIT_PERCENT_PER_NODE=20);");
+        server.Ddl("CREATE RESOURCE POOL generations WITH (TOTAL_CPU_LIMIT_PERCENT_PER_NODE=20);");
         runtime.Send(registry, edge, new TEvSubscribeOnPoolChanges("/Root", "generations"));
         expectLimit(20);
 
@@ -208,11 +276,11 @@ Y_UNIT_TEST_SUITE(KqpWorkloadServiceActors) {
         };
         NActors::TBlockEvents<TSchemeBoardEvents::TEvNotifyDelete> deletes(runtime, forPool);
         NActors::TBlockEvents<TSchemeBoardEvents::TEvNotifyUpdate> updates(runtime, forPool);
-        ddl("DROP RESOURCE POOL generations;");
+        server.Ddl("DROP RESOURCE POOL generations;");
         runtime.WaitFor("first deletion", [&] {
             return !deletes.empty();
         }, FUTURE_WAIT_TIMEOUT);
-        ddl("CREATE RESOURCE POOL generations WITH (TOTAL_CPU_LIMIT_PERCENT_PER_NODE=30);");
+        server.Ddl("CREATE RESOURCE POOL generations WITH (TOTAL_CPU_LIMIT_PERCENT_PER_NODE=30);");
         runtime.WaitFor("new generation", [&] {
             return !updates.empty();
         }, FUTURE_WAIT_TIMEOUT);
@@ -234,7 +302,7 @@ Y_UNIT_TEST_SUITE(KqpWorkloadServiceActors) {
             runtime.Send(registry, watcher, new TSchemeBoardEvents::TEvNotifyDelete(path, foreignId, true));
             expectLimit(30);
         }
-        ddl("DROP RESOURCE POOL generations;");
+        server.Ddl("DROP RESOURCE POOL generations;");
         if (MissedGeneration) {
             runtime.WaitFor("final deletion", [&] {
                 return !deletes.empty();

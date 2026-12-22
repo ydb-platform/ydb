@@ -923,14 +923,14 @@ namespace NKikimr::NBsController {
 
         void TBlobStorageController::CommitSelfHealUpdates(TConfigState& state) {
             auto ev = NActors::MakeEventUnique<TEvControllerNotifyGroupChange>();
-            auto sh = THolder<TEvControllerUpdateSelfHealInfo>(NActors::NewEvent<TEvControllerUpdateSelfHealInfo>());
+            decltype(TEvControllerUpdateSelfHealInfo::GroupsToUpdate) groupsToUpdate;
 
             for (auto&& [base, overlay] : state.Groups.Diff()) {
                 const TGroupId groupId = overlay->first;
                 if (!overlay->second) { // item was deleted, drop it from the cache
                     const ui32 erased = GroupLookup.erase(groupId);
                     Y_ABORT_UNLESS(erased);
-                    sh->GroupsToUpdate[groupId].reset();
+                    groupsToUpdate[groupId].reset();
                     ev->Deleted.push_back(groupId);
                 } else if (base) { // item was overwritten, just update pointer in the lookup cache
                     const auto it = GroupLookup.find(groupId);
@@ -940,17 +940,17 @@ namespace NKikimr::NBsController {
                     if (base->second->Generation != overlay->second->Generation) {
                         if (overlay->second->VDisksInGroup) {
                             // this group still contains VDisks
-                            sh->GroupsToUpdate[groupId].emplace();
+                            groupsToUpdate[groupId].emplace();
                         } else if (base->second->VDisksInGroup) {
                             // delete group without VDisks from SelfHeal
-                            sh->GroupsToUpdate[groupId].reset();
+                            groupsToUpdate[groupId].reset();
                         }
                     }
                 } else { // a new item was inserted
                     auto&& [it, inserted] = GroupLookup.emplace(groupId, overlay->second.Get());
                     Y_ABORT_UNLESS(inserted);
                     if (overlay->second->VDisksInGroup) {
-                        sh->GroupsToUpdate[groupId].emplace();
+                        groupsToUpdate[groupId].emplace();
                     }
                     ev->Created.push_back(groupId);
                 }
@@ -963,7 +963,7 @@ namespace NKikimr::NBsController {
                 } else {
                     for (const auto& [id, slot] : overlay->second->VSlotsOnPDisk) {
                         if (slot->Group) {
-                            sh->GroupsToUpdate[slot->GroupId].emplace();
+                            groupsToUpdate[slot->GroupId].emplace();
                         }
                     }
                     if (StaticPDisks.contains(overlay->first)) {
@@ -975,7 +975,9 @@ namespace NKikimr::NBsController {
             if (ev->Created || ev->Deleted) {
                 state.StatProcessorOutbox.push_back(std::move(ev));
             }
-            if (sh->GroupsToUpdate) {
+            if (groupsToUpdate) {
+                auto sh = THolder(NActors::NewEvent<TEvControllerUpdateSelfHealInfo>());
+                sh->GroupsToUpdate = std::move(groupsToUpdate);
                 FillInSelfHealGroups(*sh, &state);
                 state.UpdateSelfHealInfoMsg = std::move(sh);
             }
@@ -1159,7 +1161,7 @@ namespace NKikimr::NBsController {
 
             if (UpdateSelfHealInfoMsg) {
                 UpdateSelfHealInfoMsg->ConfigTxSeqNo = Self.NextConfigTxSeqNo;
-                TActivationContext::Send(std::make_unique<IEventHandle>(Self.SelfHealId, Self.SelfId(), UpdateSelfHealInfoMsg.Release()));
+                TActivationContext::Send(IEventHandle::Create(Self.SelfHealId, Self.SelfId(), UpdateSelfHealInfoMsg.Release()));
             }
 
             for (ui32 groupId : GroupStateUpdates) {

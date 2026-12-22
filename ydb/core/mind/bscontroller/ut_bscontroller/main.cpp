@@ -639,7 +639,7 @@ namespace {
                 const auto& location = hosts->GetLocation(id);
                 nodes->emplace_back(id, host, host, host, port, location);
             }
-            Runtime->SendToPipe(TabletId, Runtime->AllocateEdgeActor(), NActors::NewEvent<TEvInterconnect::TEvNodesInfo>(nodes), NodeId);
+            Runtime->SendToPipe(TabletId, Runtime->AllocateEdgeActor(), new TEvInterconnect::TEvNodesInfo(nodes), NodeId);
             Runtime->SimulateSleep(TDuration::MilliSeconds(1));
         }
 
@@ -750,7 +750,7 @@ Y_UNIT_TEST_SUITE(BsControllerNodeReports) {
             SetupStorage();
             SetupTablet();
             if (staticGroup) {
-                Runtime->SendToPipe(TabletId, Runtime->AllocateEdgeActor(), NActors::NewEvent<TEvNodeWardenStorageConfig>(
+                Runtime->SendToPipe(TabletId, Runtime->AllocateEdgeActor(), new TEvNodeWardenStorageConfig(
                     MakeStaticConfigWithDonor(Runtime->GetNodeId(0)), false, nullptr), NodeId, GetPipeConfigWithRetries());
             } else {
                 NKikimrBlobStorage::TConfigRequest request;

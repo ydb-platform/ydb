@@ -220,7 +220,7 @@ Y_UNIT_TEST_SUITE(TPDiskToolOracle) {
 
         TString payload(4096, 'Z');
         yard.Call<TEvChunkWriteResult>(NActors::NewEvent<TEvChunkWrite>(owner, round, chunk, 0,
-            new TEvChunkWrite::TAlignedParts(TString(payload)), nullptr, true, 1));
+            MakeIntrusive<TEvChunkWrite::TAlignedParts>(TString(payload)), nullptr, true, 1));
 
         NPDisk::TCommitRecord del;
         del.DeleteChunks.push_back(chunk);
@@ -431,7 +431,7 @@ Y_UNIT_TEST_SUITE(TPDiskToolOracle) {
         // Second half differs, so two locations give two different copies of the same part.
         memset(payload.Detach() + 8192, 'B', payload.size() - 8192);
         yard.Call<TEvChunkWriteResult>(NActors::NewEvent<TEvChunkWrite>(owner, round, chunk, 0,
-            new TEvChunkWrite::TAlignedParts(TString(payload)), nullptr, true, 1));
+            MakeIntrusive<TEvChunkWrite::TAlignedParts>(TString(payload)), nullptr, true, 1));
         yard.Stop();
 
         auto session = OpenTool(yard.Map);
@@ -530,7 +530,7 @@ Y_UNIT_TEST_SUITE(TPDiskToolOracle) {
             TRcBuf(TString()), TLsnSeg(1, 1), nullptr));
         TString payload(8192, 'X');
         yard.Call<TEvChunkWriteResult>(NActors::NewEvent<TEvChunkWrite>(owner, round, chunk, 0,
-            new TEvChunkWrite::TAlignedParts(TString(payload)), nullptr, true, 1));
+            MakeIntrusive<TEvChunkWrite::TAlignedParts>(TString(payload)), nullptr, true, 1));
         yard.Stop();
 
         ui64 firstSectorOffset = 0;
@@ -575,7 +575,7 @@ Y_UNIT_TEST_SUITE(TPDiskToolOracle) {
         // or the free space in an SST.
         TString payload(8192, 'X');
         yard.Call<TEvChunkWriteResult>(NActors::NewEvent<TEvChunkWrite>(owner, round, chunk, 0,
-            new TEvChunkWrite::TAlignedParts(TString(payload)), nullptr, true, 1));
+            MakeIntrusive<TEvChunkWrite::TAlignedParts>(TString(payload)), nullptr, true, 1));
         yard.Stop();
 
         auto hasBadHash = [](const TIssueLog& issues) {
@@ -888,7 +888,7 @@ Y_UNIT_TEST_SUITE(TPDiskToolOracle) {
             memcpy(image.Detach() + 2 * fragmentSize - sizeof(ph), &ph, sizeof(ph));
         }
         yard.Call<TEvChunkWriteResult>(NActors::NewEvent<TEvChunkWrite>(owner, round, chunk, 0,
-            new TEvChunkWrite::TAlignedParts(TString(image)), nullptr, true, 1));
+            MakeIntrusive<TEvChunkWrite::TAlignedParts>(TString(image)), nullptr, true, 1));
 
         NKikimrVDiskData::THullDbEntryPoint pb;
         auto* level0 = pb.MutableLevelIndex()->MutableLevel0();

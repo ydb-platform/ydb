@@ -261,7 +261,7 @@ namespace NKikimr::NBlobDepot {
 
             Y_ABORT_UNLESS(agent.Connection);
             agent.PushCallbacks.emplace(id, std::bind(&TData::OnPushNotifyResult, this, std::placeholders::_1));
-            TActivationContext::Send(IEventHandle::Create(agent.Connection->AgentId, agent.Connection->PipeServerId, ev.release(), 0, id));
+            TActivationContext::Send(new IEventHandle(agent.Connection->AgentId, agent.Connection->PipeServerId, ev.release(), 0, id));
         }
     }
 

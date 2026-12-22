@@ -1148,8 +1148,10 @@ Y_UNIT_TEST_SUITE(BlobDepotAgentDisconnect) {
         for (ui32 step = 1; step <= count; ++step) {
             keep->emplace_back(12345, 1, step, 0, 1, 0);
         }
-        env.Queue(NActors::NewEvent<TEvBlobStorage::TEvCollectGarbage>(12345, 1, 0, 0, true, 1, count, keep.Release(), nullptr,
-            TInstant::Max(), true, false, true));
+        auto gc = NActors::MakeEventUnique<TEvBlobStorage::TEvCollectGarbage>(12345, 1, 0, 0, true, 1, count, nullptr, nullptr,
+            TInstant::Max(), true, false, true);
+        gc->Keep = std::move(keep);
+        env.Queue(gc.release());
         env.Runtime.WaitFor("first GC chunk", [&] { return !chunks.empty(); }, TDuration::Seconds(1));
         UNIT_ASSERT_VALUES_EQUAL(chunks.front()->Get()->Record.KeepSize(), MaxCollectGarbageFlagsPerMessage);
         env.Queue(NActors::NewEvent<TEvBlobStorage::TEvDiscover>(12345, 1, true, true, TInstant::Max(), 0, true));

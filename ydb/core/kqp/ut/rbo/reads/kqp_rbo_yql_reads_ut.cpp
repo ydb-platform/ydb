@@ -562,6 +562,61 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         }
     }
 
+    Y_UNIT_TEST(QualifiedStarBindsColumnsByName) {
+        NKikimrConfig::TAppConfig appConfig;
+        auto* config = appConfig.MutableTableServiceConfig();
+        config->SetEnableNewRBO(true);
+        config->SetEnableFallbackOnRowTables(false);
+        config->SetEnableFallbackToYqlOptimizer(false);
+        config->SetDefaultCostBasedOptimizationLevel(0);
+        TKikimrRunner kikimr(NKqp::TKikimrSettings(appConfig).SetWithSampleTables(false));
+        auto session = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
+
+        // Same-typed fields in non-alphabetical order make a positional mix-up silent.
+        const auto schema = session.ExecuteSchemeQuery(R"(
+            CREATE TABLE t (
+                doc Uint64, id Uint64, line Uint64, flag Uint64,
+                PRIMARY KEY (doc, id)
+            );
+        )").GetValueSync();
+        UNIT_ASSERT_C(schema.IsSuccess(), schema.GetIssues().ToString());
+        const auto seed = session.ExecuteDataQuery(R"(
+            UPSERT INTO t (doc, id, line, flag) VALUES (1ul, 3ul, 0ul, 7ul), (1ul, 2ul, 2ul, 8ul);
+        )", TTxControl::BeginTx().CommitTx()).GetValueSync();
+        UNIT_ASSERT_C(seed.IsSuccess(), seed.GetIssues().ToString());
+
+        for (const bool ordered : {false, true}) {
+            const TString pragma = ordered ? "PRAGMA OrderedColumns; " : "";
+            for (const auto* sql : {
+                "SELECT t.* FROM t WHERE doc = 1 AND id = 3;",
+                "SELECT t.* FROM t WHERE doc = 1 ORDER BY line LIMIT 1;",
+            }) {
+                const auto query = pragma + sql;
+                const auto before = GetNewRBOCompileCounters(kikimr);
+                const auto result = session.ExecuteDataQuery(query, TTxControl::BeginTx().CommitTx()).GetValueSync();
+                UNIT_ASSERT_C(result.IsSuccess(), query << ": " << result.GetIssues().ToString());
+                const auto after = GetNewRBOCompileCounters(kikimr);
+                UNIT_ASSERT_VALUES_EQUAL_C(after.first, before.first + 1, query);
+                UNIT_ASSERT_VALUES_EQUAL_C(after.second, before.second, query);
+
+                auto row = result.GetResultSetParser(0);
+                UNIT_ASSERT_VALUES_EQUAL_C(row.ColumnsCount(), 4, query);
+                UNIT_ASSERT_VALUES_EQUAL_C(row.RowsCount(), 1, query);
+                UNIT_ASSERT_C(row.TryNextRow(), query);
+                UNIT_ASSERT_VALUES_EQUAL_C(row.ColumnParser("doc").GetOptionalUint64().value(), 1, query);
+                UNIT_ASSERT_VALUES_EQUAL_C(row.ColumnParser("id").GetOptionalUint64().value(), 3, query);
+                UNIT_ASSERT_VALUES_EQUAL_C(row.ColumnParser("line").GetOptionalUint64().value(), 0, query);
+                UNIT_ASSERT_VALUES_EQUAL_C(row.ColumnParser("flag").GetOptionalUint64().value(), 7, query);
+                if (ordered) {
+                    UNIT_ASSERT_VALUES_EQUAL_C(row.ColumnIndex("doc"), 0, query);
+                    UNIT_ASSERT_VALUES_EQUAL_C(row.ColumnIndex("id"), 1, query);
+                    UNIT_ASSERT_VALUES_EQUAL_C(row.ColumnIndex("line"), 2, query);
+                    UNIT_ASSERT_VALUES_EQUAL_C(row.ColumnIndex("flag"), 3, query);
+                }
+            }
+        }
+    }
+
     Y_UNIT_TEST(TopSortPushedToRowRead) {
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);

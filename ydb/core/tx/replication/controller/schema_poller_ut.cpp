@@ -379,7 +379,7 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
         UNIT_ASSERT(result->ListedDirs.contains("/Root/app/sub"));
         UNIT_ASSERT(result->ListedDirs.contains("/Root/app/sub/deeper"));
 
-        auto notReplicated = result->NotReplicated;
+        auto notReplicated = SrcPaths(result->NotReplicatedObjects);
         Sort(notReplicated);
         UNIT_ASSERT_VALUES_EQUAL(notReplicated, (TVector<TString>{"/Root/app/db2", "/Root/app/topic"}));
         UNIT_ASSERT_VALUES_EQUAL(f.Calls("list:/Root/app/db2"), 0);
@@ -1105,7 +1105,7 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
 
         auto result = f.Run(f.TopicRequest());
         UNIT_ASSERT_C(result->Success, result->Error);
-        UNIT_ASSERT(result->NotReplicated.empty());
+        UNIT_ASSERT(result->NotReplicatedObjects.empty());
         UNIT_ASSERT_VALUES_EQUAL(result->Objects.size(), 4);
 
         const auto& topic = FindTable(*result, "/Root/app/topic");
@@ -1207,7 +1207,8 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
         auto result = f.Run(std::move(request));
         UNIT_ASSERT_C(result->Success, result->Error);
         UNIT_ASSERT(result->Objects.empty());
-        UNIT_ASSERT_VALUES_EQUAL(Sorted(result->NotReplicated), (TVector<TString>{"/Root/app/pq", "/Root/app/topic"}));
+        UNIT_ASSERT_VALUES_EQUAL(Sorted(SrcPaths(result->NotReplicatedObjects)), (TVector<TString>{"/Root/app/pq", "/Root/app/topic"}));
+        UNIT_ASSERT(AllOf(result->NotReplicatedObjects, [](const auto& e) { return e.Topic && e.Reason == "Topics are not followed"; }));
         UNIT_ASSERT_VALUES_EQUAL(f.Calls("topic:/Root/app/topic"), 0);
     }
 
@@ -1233,7 +1234,7 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
         UNIT_ASSERT_VALUES_EQUAL(FindTable(*result, "/Root/app/split").PartitionCount, 1);
         UNIT_ASSERT_VALUES_EQUAL(FindTable(*result, "/Root/app/ok").PartitionCount, 1);
         UNIT_ASSERT_VALUES_EQUAL(FindTable(*result, "/Root/app/auto").PartitionCount, 2);
-        UNIT_ASSERT_VALUES_EQUAL(result->NotReplicated, (TVector<TString>{"/Root/app/gap"}));
+        UNIT_ASSERT_VALUES_EQUAL(SrcPaths(result->NotReplicatedObjects), (TVector<TString>{"/Root/app/gap"}));
         UNIT_ASSERT(result->Absent.empty());
 
         auto global = f.TopicRequest();
@@ -1241,7 +1242,7 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
         auto refused = f.Run(std::move(global));
         UNIT_ASSERT_C(refused->Success, refused->Error);
         UNIT_ASSERT(refused->Objects.empty());
-        UNIT_ASSERT_VALUES_EQUAL(refused->NotReplicated.size(), 4);
+        UNIT_ASSERT_VALUES_EQUAL(refused->NotReplicatedObjects.size(), 4);
     }
 
     // Connections a topic mirror cannot use; the round gets the reason from the replication.
@@ -1278,7 +1279,7 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
             request.TopicMirrorError = "cannot mirror";
             auto result = f.Run(std::move(request));
             UNIT_ASSERT_C(result->Success, result->Error);
-            UNIT_ASSERT_VALUES_EQUAL(result->NotReplicated, (TVector<TString>{"/Root/app/topic"}));
+            UNIT_ASSERT_VALUES_EQUAL(result->NotReplicatedObjects, (TVector<TNotReplicatedObject>{{"/Root/app/topic", "cannot mirror", true}}));
             UNIT_ASSERT_VALUES_EQUAL(result->Objects.size(), 1);
             UNIT_ASSERT_VALUES_EQUAL(FindTable(*result, "/Root/app/t").Kind, TReplication::ETargetKind::Table);
             UNIT_ASSERT_VALUES_EQUAL(f.Calls("topic:/Root/app/topic"), 0);
@@ -1289,7 +1290,7 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
         f.State->Topics["/Root/app/topic"] = TopicProto(1);
         auto result = f.Run(f.TopicRequest());
         UNIT_ASSERT_C(result->Success, result->Error);
-        UNIT_ASSERT(result->NotReplicated.empty());
+        UNIT_ASSERT(result->NotReplicatedObjects.empty());
         UNIT_ASSERT(FindSeen(*result, "/Root/app/topic"));
     }
 
@@ -1306,7 +1307,7 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
         UNIT_ASSERT_C(result->Success, result->Error);
         UNIT_ASSERT(FindSeen(*result, "/Root/app/known"));
         UNIT_ASSERT(!FindSeen(*result, "/Root/app/fresh"));
-        UNIT_ASSERT_VALUES_EQUAL(result->NotReplicated, (TVector<TString>{"/Root/app/fresh"}));
+        UNIT_ASSERT_VALUES_EQUAL(SrcPaths(result->NotReplicatedObjects), (TVector<TString>{"/Root/app/fresh"}));
         UNIT_ASSERT_VALUES_EQUAL(f.Calls("topic:/Root/app/fresh"), 0);
     }
 
@@ -1322,7 +1323,7 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
         auto result = f.Run(std::move(request));
         UNIT_ASSERT_C(result->Success, result->Error);
         UNIT_ASSERT(!FindSeen(*result, "/Root/app/topic"));
-        UNIT_ASSERT_VALUES_EQUAL(result->NotReplicated, (TVector<TString>{"/Root/app/topic"}));
+        UNIT_ASSERT_VALUES_EQUAL(SrcPaths(result->NotReplicatedObjects), (TVector<TString>{"/Root/app/topic"}));
         UNIT_ASSERT(FindAbsent(*result, "/Root/app/topic").Gone);
         UNIT_ASSERT_VALUES_EQUAL(f.Calls("topic:/Root/app/topic"), 0);
     }
@@ -1431,7 +1432,7 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
         UNIT_ASSERT_VALUES_EQUAL(topic.SrcPath, "/Root/app/topic");
         UNIT_ASSERT(topic.Targets.empty());
         UNIT_ASSERT_STRING_CONTAINS(topic.Issue, "split replay is disabled");
-        UNIT_ASSERT(!IsIn(result->NotReplicated, "/Root/app/topic"));
+        UNIT_ASSERT(!IsIn(SrcPaths(result->NotReplicatedObjects), "/Root/app/topic"));
         UNIT_ASSERT(!AnyOf(result->Absent, [](const auto& a) { return a.SrcPath == "/Root/app/topic"; }));
     }
 
@@ -1452,7 +1453,7 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
         auto result = f.Run(f.TopicRequest({{"/Root/app/topic", "20", TReplication::ETargetKind::Topic}}));
         UNIT_ASSERT_C(result->Success, result->Error);
         UNIT_ASSERT(result->Objects.empty());
-        UNIT_ASSERT(IsIn(result->NotReplicated, "/Root/app/topic"));
+        UNIT_ASSERT(IsIn(SrcPaths(result->NotReplicatedObjects), "/Root/app/topic"));
         UNIT_ASSERT(FindAbsent(*result, "/Root/app/topic").Gone);
         UNIT_ASSERT_VALUES_EQUAL(f.Calls("path:/Root/app/topic"), 0);
     }
@@ -1526,7 +1527,7 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
         auto result = f.Run(std::move(request));
         UNIT_ASSERT_C(result->Success, result->Error);
         UNIT_ASSERT_STRING_CONTAINS(FindTable(*result, "/Root/app/known").Issue, "Cannot describe topic");
-        UNIT_ASSERT(IsIn(result->NotReplicated, "/Root/app/fresh"));
+        UNIT_ASSERT(IsIn(SrcPaths(result->NotReplicatedObjects), "/Root/app/fresh"));
         UNIT_ASSERT_VALUES_EQUAL(result->Version.value_or(0), 42);
     }
 
@@ -1554,7 +1555,7 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
         auto result = f.Run(f.TopicRequest({{"/Root/app/topic", "20", TReplication::ETargetKind::Topic}}));
         UNIT_ASSERT_C(result->Success, result->Error);
         UNIT_ASSERT(result->Objects.empty());
-        UNIT_ASSERT(IsIn(result->NotReplicated, "/Root/app/topic"));
+        UNIT_ASSERT(IsIn(SrcPaths(result->NotReplicatedObjects), "/Root/app/topic"));
         UNIT_ASSERT(FindAbsent(*result, "/Root/app/topic").Gone);
         UNIT_ASSERT_VALUES_EQUAL(f.Calls("path:/Root/app/topic"), 0);
     }
@@ -1570,7 +1571,7 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
 
         auto result = f.Run(f.TopicRequest());
         UNIT_ASSERT_C(result->Success, result->Error);
-        UNIT_ASSERT_VALUES_EQUAL(result->NotReplicated.size(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(result->NotReplicatedObjects.size(), 3);
         UNIT_ASSERT_VALUES_EQUAL(f.Calls("list:/Root/app"), 2);
     }
 
@@ -1634,6 +1635,81 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
         UNIT_ASSERT(FindAbsent(result, "/Root/Missing").Gone);
         UNIT_ASSERT(FindIf(result.Objects, [](const auto& t) { return t.SrcPath.StartsWith("/Root/.sys"); })
             == result.Objects.end());
+    }
+
+    // Scan checks that time out while holding every slot free them for the queued version request.
+    Y_UNIT_TEST(ScanCheckTimeoutsSendQueuedRequests) {
+        TFixture f;
+        f.State->Paths["/Root"] = EType::Directory;
+        f.State->Versions["/Root"] = 42;
+        auto request = f.Request();
+        request.KnownVersion = 42;
+        request.WalkDue = false;
+        request.MaxInflight = 2;
+        for (ui32 i : {1, 2}) {
+            const TString path = TStringBuilder() << "/Root/app/t" << i;
+            f.State->Silent.insert("table:" + path);
+            request.ScanChecks.push_back({i, path, "cf"});
+        }
+
+        f.Start(std::move(request));
+        auto ev = f.Runtime.GrabEdgeEvent<TResult>(f.Parent, TDuration::Seconds(60));
+        UNIT_ASSERT_C(ev, "round stalled");
+        UNIT_ASSERT_C(ev->Get()->Success, ev->Get()->Error);
+        UNIT_ASSERT(ev->Get()->ScanDone.empty());
+        UNIT_ASSERT_VALUES_EQUAL(f.Calls("path:/Root"), 1);
+    }
+
+    // A capped round checks the scans after the last one checked and wraps; confirmed targets leave the request.
+    Y_UNIT_TEST(ScanChecksRotateUnderTheCap) {
+        TFixture f;
+        f.State->Paths["/Root"] = EType::Directory;
+        f.State->Versions["/Root"] = 42;
+        auto setScan = [&](ui32 i, bool done) {
+            auto desc = TableProto(false);
+            auto& cf = *desc.add_changefeeds();
+            cf.set_name("cf");
+            cf.set_state(done ? Ydb::Table::ChangefeedDescription::STATE_ENABLED
+                : Ydb::Table::ChangefeedDescription::STATE_INITIAL_SCAN);
+            f.State->Tables[TStringBuilder() << "/Root/app/t" << i] = desc;
+        };
+        TVector<TSchemaRoundRequest::TScanCheck> pending;
+        for (ui32 i : {5, 3, 1, 4, 2}) {
+            setScan(i, i != 3);
+            pending.push_back({i, TStringBuilder() << "/Root/app/t" << i, "cf"});
+        }
+
+        ui64 cursor = 0;
+        auto round = [&] {
+            auto request = f.Request();
+            request.KnownVersion = 42;
+            request.WalkDue = false;
+            request.MaxScanChecks = 2;
+            request.ScanChecks = pending;
+            request.ScanCheckAfter = cursor;
+            auto* result = f.Run(std::move(request));
+            UNIT_ASSERT_C(result->Success, result->Error);
+            cursor = result->LastScanCheck;
+            EraseIf(pending, [&](const auto& check) { return IsIn(result->ScanDone, check.TargetId); });
+            auto done = result->ScanDone;
+            Sort(done);
+            return done;
+        };
+
+        UNIT_ASSERT_VALUES_EQUAL(round(), TVector<ui64>({1, 2}));
+        UNIT_ASSERT_VALUES_EQUAL(cursor, 2);
+        UNIT_ASSERT_VALUES_EQUAL(round(), TVector<ui64>({4}));
+        UNIT_ASSERT_VALUES_EQUAL(cursor, 4);
+        // t3 still scans: the round takes t5 and wraps to t3.
+        UNIT_ASSERT_VALUES_EQUAL(round(), TVector<ui64>({5}));
+        UNIT_ASSERT_VALUES_EQUAL(cursor, 3);
+        UNIT_ASSERT_VALUES_EQUAL(f.Calls("table:/Root/app/t3"), 2);
+        setScan(3, true);
+        UNIT_ASSERT_VALUES_EQUAL(round(), TVector<ui64>({3}));
+        UNIT_ASSERT(pending.empty());
+        for (ui32 i : {1, 2, 4, 5}) {
+            UNIT_ASSERT_VALUES_EQUAL(f.Calls(TStringBuilder() << "table:/Root/app/t" << i), 1);
+        }
     }
 }
 

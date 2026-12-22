@@ -88,7 +88,7 @@ public:
                 {
                     PersistSchemaObject(db, rid, *object);
                 }
-                Self->SaveNotReplicatedIndexes(db, rid, *target, Ev->Get()->NotReplicatedIndexes, ctx);
+                Self->SaveNotReplicatedIndexes(db, rid, *target, SrcPaths(Ev->Get()->NotReplicatedIndexes), ctx);
             }
             if (target->GetKind() == TReplication::ETargetKind::Topic) {
 >>>>>>> 7c5ddc215ae (feat: follow the row tables under a directory in async replication schema sync (#61977))

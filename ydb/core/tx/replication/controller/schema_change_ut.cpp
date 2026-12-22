@@ -5452,7 +5452,8 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         env.ReplyMatchingDescription();
         const auto result = env.Runtime.GrabEdgeEvent<TEvPrivate::TEvSchemaChangeDstAlterResult>(env.Parent);
         UNIT_ASSERT(result->Get()->IsSuccess());
-        UNIT_ASSERT_VALUES_EQUAL(JoinSeq(",", result->Get()->NotReplicatedIndexes), "by_async,by_vector");
+        UNIT_ASSERT_VALUES_EQUAL(JoinSeq(",", result->Get()->NotReplicatedIndexes),
+            "by_async (Async index replication is not enabled),by_vector (ADD INDEX of type GlobalVectorKmeansTree is not replicated)");
         env.ExpectUnlink();
     }
 
@@ -5477,7 +5478,11 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
                 const auto result = env.Runtime.GrabEdgeEvent<TEvPrivate::TEvSchemaChangeDstAlterResult>(env.Parent);
                 UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->IsSuccess(), schemaSync, type << ": " << result->Get()->Error);
                 if (schemaSync) {
-                    UNIT_ASSERT_VALUES_EQUAL(JoinSeq(",", result->Get()->NotReplicatedIndexes), "by_value");
+                    const TString reason = type == "GlobalSync" ? "ADD SYNC INDEX replication requires global consistency"
+                        : type == "GlobalAsync" && !env.Runtime.GetAppData().FeatureFlags.GetEnableAsyncIndexReplication()
+                            ? "Async index replication is not enabled"
+                            : TString(TStringBuilder() << "ADD INDEX of type " << type << " is not replicated");
+                    UNIT_ASSERT_VALUES_EQUAL(JoinSeq(",", result->Get()->NotReplicatedIndexes), "by_value (" + reason + ")");
                 } else {
                     UNIT_ASSERT_STRING_CONTAINS(result->Get()->Error, type == "GlobalSync"
                         ? "ADD SYNC INDEX replication requires global consistency"
@@ -5552,7 +5557,8 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         env.ReplyMatchingDescription();
         const auto result = env.Runtime.GrabEdgeEvent<TEvPrivate::TEvSchemaChangeDstAlterResult>(env.Parent);
         UNIT_ASSERT_C(result->Get()->IsSuccess(), result->Get()->Error);
-        UNIT_ASSERT_VALUES_EQUAL(JoinSeq(",", result->Get()->NotReplicatedIndexes), "by_value");
+        UNIT_ASSERT_VALUES_EQUAL(JoinSeq(",", result->Get()->NotReplicatedIndexes),
+            "by_value (ADD SYNC INDEX combined with other schema changes is not replicated)");
         env.ExpectUnlink();
     }
 
@@ -5579,7 +5585,8 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         const auto result = env.Runtime.GrabEdgeEvent<TEvPrivate::TEvSchemaChangeDstAlterResult>(env.Parent);
         UNIT_ASSERT_C(result->Get()->IsSuccess(), result->Get()->Error);
         UNIT_ASSERT_VALUES_EQUAL(result->Get()->DstAlterTxId, dstAlterTxId);
-        UNIT_ASSERT_VALUES_EQUAL(JoinSeq(",", result->Get()->NotReplicatedIndexes), IndexBuilt ? "" : "by_value");
+        UNIT_ASSERT_VALUES_EQUAL(JoinSeq(",", result->Get()->NotReplicatedIndexes), IndexBuilt ? ""
+            : "by_value (ADD SYNC INDEX was left out of an earlier schema change)");
         env.ExpectUnlink();
     }
 
@@ -5688,7 +5695,8 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         env.ReplyMatchingDescription(false, true);
         const auto result = env.Runtime.GrabEdgeEvent<TEvPrivate::TEvSchemaChangeDstAlterResult>(env.Parent);
         UNIT_ASSERT_C(result->Get()->IsSuccess(), result->Get()->Error);
-        UNIT_ASSERT_VALUES_EQUAL(JoinSeq(",", result->Get()->NotReplicatedIndexes), "by_unique");
+        UNIT_ASSERT_VALUES_EQUAL(JoinSeq(",", result->Get()->NotReplicatedIndexes),
+            "by_unique (ADD INDEX of type GlobalUnique is not replicated)");
         env.ExpectUnlink();
     }
 
@@ -5718,7 +5726,8 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         UNIT_ASSERT_C(!save, "second sync index build requested under tx " << save->TxId);
         UNIT_ASSERT_C(result->IsSuccess(), result->Error);
         UNIT_ASSERT_VALUES_EQUAL(result->DstAlterTxId, dstAlterTxId);
-        UNIT_ASSERT_VALUES_EQUAL(JoinSeq(",", result->NotReplicatedIndexes), "by_other");
+        UNIT_ASSERT_VALUES_EQUAL(JoinSeq(",", result->NotReplicatedIndexes),
+            "by_other (ADD SYNC INDEX waits for another index build)");
         env.ExpectUnlink();
     }
 

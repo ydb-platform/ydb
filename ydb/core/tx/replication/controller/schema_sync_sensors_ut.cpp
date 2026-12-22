@@ -38,6 +38,22 @@ ui32 TargetColumn(TSchemaSyncEnv& env, ui64 tid, TStringBuf table, TStringBuf ke
     return row.HasOptional() ? row.GetOptional().GetStruct(0).GetOptional().GetUint32() : 0;
 }
 
+ui64 StoredNotReplicatedCount(TSchemaSyncEnv& env) {
+    const auto row = env.LocalQuery(Sprintf(R"((
+        (let key '('('ReplicationId (Uint64 '%lu))))
+        (return (AsList (SetResult 'R (SelectRow 'SchemaSync key '('NotReplicatedCount)))))
+    ))", env.GetReplicationId())).GetValue().GetStruct(0).GetOptional();
+    return row.HasOptional() ? row.GetOptional().GetStruct(0).GetOptional().GetUint64() : 0;
+}
+
+// An older controller stored only the count, no list.
+void WriteLegacyNotReplicatedCount(TSchemaSyncEnv& env, ui64 count) {
+    env.LocalQuery(Sprintf(R"((
+        (let key '('('ReplicationId (Uint64 '%lu))))
+        (return (AsList (UpdateRow 'SchemaSync key '('('InitialRoundDone (Bool 'true)) '('NotReplicatedCount (Uint64 '%lu))))))
+    ))", env.GetReplicationId(), count));
+}
+
 TVector<TString> Warnings(TSchemaSyncEnv& env) {
     const auto desc = env.Describe();
     UNIT_ASSERT_C(desc.GetState().HasStandBy(), desc.ShortDebugString());
@@ -167,6 +183,32 @@ Y_UNIT_TEST_SUITE(SchemaSyncSensors) {
         env.PokeDropStreamQueue();
         env.WaitFor([&] { return env.Describe().TargetsSize() == 0; }, "targets removed");
         ExpectCounters(env, 0, 0, 1, 0);
+    }
+
+    Y_UNIT_TEST(LegacyNotReplicatedCountSurvivesFailedRounds) {
+        TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {}, "/Root/src", TSchemaSyncEnv::UnreachableEndpoint);
+        env.WaitFor([&] { return env.Describe().GetSchemaSync().HasRoundIssue(); }, "failed round"); // the next one backs off
+        WriteLegacyNotReplicatedCount(env, 3);
+
+        env.RebootController();
+        ExpectCounters(env, 0, 3, 0, 0);
+        const ui64 failures = env.Counters()["SchemaSyncRoundFailures"];
+        env.WaitFor([&] { return env.Counters()["SchemaSyncRoundFailures"] > failures; }, "a failed round after the reboot");
+        ExpectCounters(env, 0, 3, 0, 0);
+        UNIT_ASSERT_VALUES_EQUAL(StoredNotReplicatedCount(env), 3);
+
+        env.RebootController();
+        ExpectCounters(env, 0, 3, 0, 0);
+    }
+
+    Y_UNIT_TEST(LegacyNotReplicatedCountReplacedByWalk) {
+        TSchemaSyncEnv env;
+        env.WaitFor([&] { return env.Describe().GetSchemaSync().GetInitialRoundDone(); }, "initial round");
+        WriteLegacyNotReplicatedCount(env, 3);
+
+        env.RebootController();
+        ExpectCounters(env, 0, 0, 0, 0); // an empty walk replaces it
+        env.WaitFor([&] { return StoredNotReplicatedCount(env) == 0; }, "count replaced");
     }
 }
 

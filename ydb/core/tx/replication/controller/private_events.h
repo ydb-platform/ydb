@@ -1,6 +1,7 @@
 #pragma once
 
 #include "replication.h"
+#include "schema_sync.h"
 
 #include <ydb/core/base/defs.h>
 #include <ydb/core/base/events.h>
@@ -168,10 +169,14 @@ struct TEvPrivate {
         const TPathId DstPathId;
         const bool WaitingImport = false;
 <<<<<<< HEAD
+<<<<<<< HEAD
         TVector<TString> NotReplicatedIndexes;
 =======
         TVector<TString> NotReplicatedIndexes; // source indexes left out of the destination
 >>>>>>> 7c5ddc215ae (feat: follow the row tables under a directory in async replication schema sync (#61977))
+=======
+        TVector<TNotReplicatedObject> NotReplicatedIndexes; // source indexes left out of the destination
+>>>>>>> a5e3c63ade0 (fix: keep unjoined schema-sync objects in describe after DONE (#63127))
 
         explicit TEvCreateDstResult(ui64 rid, ui64 tid, const TPathId& dstPathId, bool waitingImport);
         explicit TEvCreateDstResult(ui64 rid, ui64 tid, NKikimrScheme::EStatus status, const TString& error,
@@ -281,10 +286,14 @@ struct TEvPrivate {
         const ui64 DstAlterTxId;
         bool StoppedBeforeTableChange = false;
 <<<<<<< HEAD
+<<<<<<< HEAD
         TVector<TString> NotReplicatedIndexes;
 =======
         TVector<TString> NotReplicatedIndexes; // source indexes of kinds that are not followed
 >>>>>>> 7c5ddc215ae (feat: follow the row tables under a directory in async replication schema sync (#61977))
+=======
+        TVector<TNotReplicatedObject> NotReplicatedIndexes; // source indexes of kinds that are not followed
+>>>>>>> a5e3c63ade0 (fix: keep unjoined schema-sync objects in describe after DONE (#63127))
 
         explicit TEvSchemaChangeDstAlterResult(ui64 rid, ui64 tid, ui64 dstAlterTxId,
             NKikimrScheme::EStatus status = NKikimrScheme::StatusSuccess, const TString& error = {});
@@ -433,7 +442,7 @@ struct TEvPrivate {
         TVector<TSeenObject> Objects;
         THashSet<TString> ListedDirs;
         TVector<TGoneCheck> Absent;
-        TVector<TString> NotReplicated;
+        TVector<TNotReplicatedObject> NotReplicatedObjects;
         std::optional<ui64> Version;
         bool Walked = true;
         bool RootNotDirectory = false;
@@ -441,6 +450,8 @@ struct TEvPrivate {
         bool VersionCoversScope = false;
         THashSet<ui64> LegacyReadyStreams; // unlinked targets whose stream was Ready before the round
         THashSet<TString> Indeterminate; // listed but left out undescribed: the walk says nothing about them
+        TVector<ui64> ScanDone; // targets whose source changefeed finished its initial scan
+        ui64 LastScanCheck = 0; // the last target checked: the next round starts after it
 
         explicit TEvSchemaRoundResult(ui64 rid, ui64 roundId);
         explicit TEvSchemaRoundResult(ui64 rid, ui64 roundId, const TString& error);

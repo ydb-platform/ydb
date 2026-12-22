@@ -30,6 +30,35 @@ TString CheckUploadValueSizeLimit(TConstArrayRef<TCell> values) {
     return {};
 }
 
+namespace {
+
+bool OnlyBuildingOrdinaryColumns(const TUserTable& table, const google::protobuf::RepeatedField<ui32>& columnIds) {
+    if (columnIds.empty()) {
+        return false;
+    }
+
+    for (const auto id : columnIds) {
+        const auto* column = table.Columns.FindPtr(id);
+        if (!column || !column->IsBuildInProgress || column->IsStoredGenerated) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+bool AllStoredColumnsReadyAndProvided(const TUserTable& table, const google::protobuf::RepeatedField<ui32>& columnIds) {
+    for (const auto& [id, column] : table.Columns) {
+        if (column.IsStoredGenerated && (column.IsBuildInProgress || !IsIn(columnIds, id))) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+} // namespace
+
 template <typename TEvRequest, typename TEvResponse>
 TCommonUploadOps<TEvRequest, TEvResponse>::TCommonUploadOps(typename TEvRequest::TPtr& ev, bool breakLocks, bool collectChanges)
     : Ev(ev)
@@ -154,16 +183,9 @@ bool TCommonUploadOps<TEvRequest, TEvResponse>::Execute(TDataShard* self, TTrans
 
     if (!fillIfUnset && writeTableId == localTableId) {
         const auto& valueIds = record.GetRowScheme().GetValueColumnIds();
-        const bool fillsOrdinaryDefaults = upsertIfExists && !valueIds.empty()
-            && AllOf(valueIds, [&](ui32 id) {
-                const auto* column = tableInfo.Columns.FindPtr(id);
-                return column && column->IsBuildInProgress && !column->IsStoredGenerated;
-            });
-        if (!fillsOrdinaryDefaults && AnyOf(tableInfo.Columns, [&](const auto& entry) {
-            const auto& [id, column] = entry;
-            return column.IsStoredGenerated && (column.IsBuildInProgress || !IsIn(valueIds, id));
-        })) {
-            // A raw upload does not evaluate generated expressions. Old imports may
+        const bool defaultBackfill = upsertIfExists && OnlyBuildingOrdinaryColumns(tableInfo, valueIds);
+        if (!defaultBackfill && !AllStoredColumnsReadyAndProvided(tableInfo, valueIds)) {
+            // A raw upload does not evaluate generated expressions. Raw imports may
             // omit the schema version, so enforce this against the live table.
             SetError(NKikimrTxDataShard::TError::SCHEME_ERROR,
                 "Upload requires a ready table and values for all STORED generated columns");

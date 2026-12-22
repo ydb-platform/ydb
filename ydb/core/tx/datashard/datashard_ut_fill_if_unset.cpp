@@ -1058,7 +1058,6 @@ Y_UNIT_TEST_SUITE(DataShardFillIfUnset) {
 
         UNIT_ASSERT_VALUES_EQUAL(replay.GetStatus(), NKikimrIndexBuilder::DONE);
         UNIT_ASSERT_VALUES_EQUAL(replay.GetRequestSeqNoRound(), 1u);
-        UNIT_ASSERT_VALUES_EQUAL(replay.GetLastKeyAck(), TSerializedCellVec::Serialize({TCell::Make<ui32>(100)}));
         UNIT_ASSERT_VALUES_EQUAL(replay.SerializeAsString(), terminal);
 
         // Rejection must also preserve an already retained terminal response.

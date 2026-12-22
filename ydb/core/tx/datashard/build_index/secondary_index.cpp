@@ -287,13 +287,6 @@ public:
 
         UploadStatusToMessage(progress->Record);
 
-        if (ColumnBuild && progress->Record.GetStatus() != NKikimrIndexBuilder::ABORTED) {
-            // Retain the acknowledged checkpoint in durable terminal replies.
-            if (!LastUploadedKey.GetBuffer().empty()) {
-                progress->Record.SetLastKeyAck(LastUploadedKey.GetBuffer());
-            }
-        }
-
         if (progress->Record.GetStatus() == NKikimrIndexBuilder::DONE) {
             YDB_LOG_NOTICE("Scan completed successfully",
                 {"debug", Debug()},
@@ -375,11 +368,6 @@ protected:
             {"debug", Debug()},
             {"uploaderActorId", Uploader},
             {"senderActorId", ev->Sender});
-
-        // A completed or retried generated upload may deliver its response again.
-        if (ColumnBuild && Uploader != ev->Sender) {
-            return;
-        }
 
         if (Uploader) {
             Y_ENSURE(Uploader == ev->Sender,
@@ -1001,8 +989,10 @@ public:
             if (requested == current
                 && old->ResponseType == static_cast<ui32>(EBuildIndexEventType::SecondaryIndexResponseFinal))
             {
-                FinalResponse = MakeHolder<TEvDataShard::TEvBuildIndexProgressResponse>();
-                FinalResponse->Record.ParseFromStringOrThrow(old->FinalProgressRecordSerialized);
+                // PersistAdd would clear this retained result. Keep a snapshot and reply from
+                // Complete(), after preceding writes have committed.
+                ReplayedFinalResponse = MakeHolder<TEvDataShard::TEvBuildIndexProgressResponse>();
+                ReplayedFinalResponse->Record.ParseFromStringOrThrow(old->FinalProgressRecordSerialized);
                 return true;
             }
         }
@@ -1025,14 +1015,14 @@ public:
     }
 
     void Complete(const TActorContext& ctx) override {
-        if (FinalResponse) {
-            ctx.Send(Ev->Sender, FinalResponse.Release());
+        if (ReplayedFinalResponse) {
+            ctx.Send(Ev->Sender, ReplayedFinalResponse.Release());
         }
     }
 
 private:
     TEvDataShard::TEvBuildIndexCreateRequest::TPtr Ev;
-    THolder<TEvDataShard::TEvBuildIndexProgressResponse> FinalResponse;
+    THolder<TEvDataShard::TEvBuildIndexProgressResponse> ReplayedFinalResponse;
 };
 
 class TDataShard::TTxHandleBuildIndexScanProgress: public NTabletFlatExecutor::TTransactionBase<TDataShard> {

@@ -268,7 +268,7 @@ private:
             {"tablePath", path},
             {"syncVersion", syncVersion});
 
-        Send(MakeSchemeCacheID(), NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySet>(TAutoPtr(request.Release())), IEventHandle::FlagTrackDelivery);
+        Send(MakeSchemeCacheID(), NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySet>(std::move(request)), IEventHandle::FlagTrackDelivery);
     }
 
     void Handle(TEvTxProxySchemeCache::TEvNavigateKeySetResult::TPtr& ev) {
@@ -381,7 +381,7 @@ private:
             {"tablePath", path},
             {"syncVersion", scheme.Refresh});
 
-        Send(MakeSchemeCacheID(), NActors::NewEvent<TEvTxProxySchemeCache::TEvResolveKeySet>(TAutoPtr(request.Release())), IEventHandle::FlagTrackDelivery);
+        Send(MakeSchemeCacheID(), NActors::NewEvent<TEvTxProxySchemeCache::TEvResolveKeySet>(std::move(request)), IEventHandle::FlagTrackDelivery);
     }
 
     void Handle(TEvTxProxySchemeCache::TEvResolveKeySetResult::TPtr& ev) {

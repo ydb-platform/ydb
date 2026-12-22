@@ -369,7 +369,7 @@ namespace NKikimr {
 
     ui64 GetFreePDiskSize(TTestActorRuntime& runtime, const TActorId& sender) {
         TActorId pdiskServiceId = MakeBlobStoragePDiskID(runtime.GetNodeId(0), 0);
-        runtime.Send(IEventHandle::Create(pdiskServiceId, sender, nullptr));
+        runtime.Send(new IEventHandle(pdiskServiceId, sender, nullptr));
         TAutoPtr<IEventHandle> handle;
         auto event = runtime.GrabEdgeEvent<NMon::TEvHttpInfoRes>(handle);
         UNIT_ASSERT(event);

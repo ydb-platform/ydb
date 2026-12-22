@@ -190,7 +190,7 @@ public:
         }
 
         // transit to self-destruction state
-        Proxy->Mock->TestActorSystem->Send(IEventHandle::Create(TEvents::TSystem::Poison, 0, SelfId(), {}, nullptr, 0),
+        Proxy->Mock->TestActorSystem->Send(new IEventHandle(TEvents::TSystem::Poison, 0, SelfId(), {}, nullptr, 0),
             Proxy->Node->NodeId);
         Become(&TThis::StateUndelivered); // do not handle further events
 
@@ -327,7 +327,7 @@ public:
             const TInstant now = TActivationContext::Now();
             Y_ABORT_UNLESS(now == NextReceiveTimestamp);
 
-            auto fw = IEventHandle::CreateUnique(
+            auto fw = std::make_unique<IEventHandle>(
                 SelfId(),
                 ev->Type,
                 ev->Flags & ~(IEventHandle::FlagForwardOnNondelivery | IEventHandle::FlagSubscribeOnSession),
@@ -442,7 +442,7 @@ void TMock::TProxyActor::ForwardToSession(TAutoPtr<IEventHandle> ev) {
         const bool first = PendingEvents.empty();
         PendingEvents.emplace_back(ev.Release());
         if (first) {
-            TActivationContext::Schedule(TDuration::Seconds(5), IEventHandle::Create(EvDropPendingEvents, 0, SelfId(), {},
+            TActivationContext::Schedule(TDuration::Seconds(5), new IEventHandle(EvDropPendingEvents, 0, SelfId(), {},
                 nullptr, ++DropPendingEventsCookie));
         }
     }

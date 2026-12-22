@@ -100,7 +100,7 @@ struct TSimulatedProxy {
 
     void AddListeningPort(THolder<NHttp::TEvHttpProxy::TEvAddListeningPort> add) {
         add->Address = "127.0.0.1";
-        Runtime.Send(NActors::IEventHandle::Create(ProxyId, EdgeId, add.Release()), 0, true);
+        Runtime.Send(new NActors::IEventHandle(ProxyId, EdgeId, add.Release()), 0, true);
     }
 
     bool NoConfirmListenWithin(TDuration simTimeout) {

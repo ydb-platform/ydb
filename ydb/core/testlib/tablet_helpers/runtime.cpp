@@ -204,7 +204,7 @@ namespace NKikimr {
 
             // We synchronously kill user part of the tablet to stop user-level logic at current event
             // However we don't kill the system part because tests historically expect pending commits to finish
-            runtime.Send(IEventHandle::Create(targetActorId, TActorId(), new TEvents::TEvPoisonPill()));
+            runtime.Send(new IEventHandle(targetActorId, TActorId(), new TEvents::TEvPoisonPill()));
             // Wait for the tablet to boot or to become deleted
             TDispatchOptions rebootOptions;
             rebootOptions.FinalEvents.push_back(TDispatchOptions::TFinalEventCondition(TEvTablet::EvRestored, 2));
@@ -278,7 +278,7 @@ namespace NKikimr {
             }
 
             // Replace the event with PoisonPill in order to kill PipeClient or PipeServer
-            runtime.Send(IEventHandle::Create(targetActorId, TActorId(), new TEvents::TEvPoisonPill()));
+            runtime.Send(new IEventHandle(targetActorId, TActorId(), new TEvents::TEvPoisonPill()));
 
             return TTestActorRuntime::EEventAction::DROP;
         }

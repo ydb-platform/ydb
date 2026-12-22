@@ -22,7 +22,7 @@ void THelperSchemaless::ExecuteModifyScheme(NKikimrSchemeOp::TModifyScheme& modi
     request->Record.SetExecTimeoutPeriod(Max<ui64>());
     *request->Record.MutableTransaction()->MutableModifyScheme() = modifyScheme;
     TActorId sender = Server.GetRuntime()->AllocateEdgeActor();
-    Server.GetRuntime()->Send(IEventHandle::Create(MakeTxProxyID(), sender, request.release()));
+    Server.GetRuntime()->Send(new IEventHandle(MakeTxProxyID(), sender, request.release()));
     auto ev = Server.GetRuntime()->GrabEdgeEventRethrow<TEvTxUserProxy::TEvProposeTransactionStatus>(sender);
     auto status = ev->Get()->Record.GetStatus();
     ui64 txId = ev->Get()->Record.GetTxId();

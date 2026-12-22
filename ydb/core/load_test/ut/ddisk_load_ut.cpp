@@ -102,7 +102,7 @@ struct TControlledLoad {
         if (!cmd.GetSimulate()) {
             const auto connect = Runtime.WaitForEdgeActorEvent<NDDisk::TEvConnect>(Fake, false);
             UNIT_ASSERT(connect);
-            Runtime.Send(IEventHandle::Create(Load, Fake,
+            Runtime.Send(new IEventHandle(Load, Fake,
                 new NDDisk::TEvConnectResult(TStatus::OK, std::nullopt, 1,
                     NDDisk::TConnectionToken(1, 1)), 0, connect->Cookie), 1);
         }
@@ -163,7 +163,7 @@ struct TControlledLoad {
         IEventBase* result = ev->GetTypeRewrite() == NDDisk::TEvWrite::EventType
             ? static_cast<IEventBase*>(new NDDisk::TEvWriteResult(status, reason))
             : static_cast<IEventBase*>(new NDDisk::TEvReadResult(status, reason));
-        Runtime.Send(IEventHandle::Create(ev->Sender, Fake, result, 0, ev->Cookie), 1);
+        Runtime.Send(new IEventHandle(ev->Sender, Fake, result, 0, ev->Cookie), 1);
         Pump();
     }
 
@@ -173,7 +173,7 @@ struct TControlledLoad {
     }
 
     void Poison() {
-        Runtime.Send(IEventHandle::Create(Load, Parent, new TEvents::TEvPoisonPill()), 1);
+        Runtime.Send(new IEventHandle(Load, Parent, new TEvents::TEvPoisonPill()), 1);
         Pump();
     }
 
@@ -181,7 +181,7 @@ struct TControlledLoad {
         UNIT_ASSERT_VALUES_EQUAL(Disconnects.size(), 1);
         auto ev = std::move(Disconnects.back());
         Disconnects.clear();
-        Runtime.Send(IEventHandle::Create(ev->Sender, Fake,
+        Runtime.Send(new IEventHandle(ev->Sender, Fake,
             new NDDisk::TEvDisconnectResult(TStatus::OK), 0, ev->Cookie), 1);
         Pump();
         UNIT_ASSERT_VALUES_EQUAL(Finished.size(), 1);
@@ -274,7 +274,7 @@ Y_UNIT_TEST_SUITE(DDiskLoadRangeAdmission) {
             f.Reply(std::move(first));
             auto replacement0 = f.TakeWrite(0);
             UNIT_ASSERT(replacement0);
-            f.Runtime.Send(IEventHandle::Create(f.Load, f.Fake,
+            f.Runtime.Send(new IEventHandle(f.Load, f.Fake,
                 new NDDisk::TEvWriteResult(TStatus::ERROR), 0, retiredCookie), 1);
             f.Pump();
             UNIT_ASSERT(f.Disconnects.empty());
@@ -301,7 +301,7 @@ Y_UNIT_TEST_SUITE(DDiskLoadRangeAdmission) {
             f.Reply(std::move(first));
             auto replacement = f.TakeRead(0);
             UNIT_ASSERT(replacement);
-            f.Runtime.Send(IEventHandle::Create(f.Load, f.Fake,
+            f.Runtime.Send(new IEventHandle(f.Load, f.Fake,
                 new NDDisk::TEvReadResult(TStatus::ERROR), 0, retiredCookie), 1);
             f.Pump();
             UNIT_ASSERT(f.Disconnects.empty());
@@ -377,7 +377,7 @@ Y_UNIT_TEST_SUITE(DDiskLoadRangeAdmission) {
             auto second = f.TakeWrite(4096);
             UNIT_ASSERT(first && second);
             for (auto status : {TStatus::OK, TStatus::ERROR}) {
-                f.Runtime.Send(IEventHandle::Create(f.Load, f.Fake,
+                f.Runtime.Send(new IEventHandle(f.Load, f.Fake,
                     new NDDisk::TEvReadResult(status), 0, first->Cookie), 1);
                 f.Pump();
                 f.Wakeup();
@@ -405,7 +405,7 @@ Y_UNIT_TEST_SUITE(DDiskLoadRangeAdmission) {
             auto third = f.TakeRead(0);
             UNIT_ASSERT(first && second && third);
             for (auto status : {TStatus::OK, TStatus::ERROR}) {
-                f.Runtime.Send(IEventHandle::Create(f.Load, f.Fake,
+                f.Runtime.Send(new IEventHandle(f.Load, f.Fake,
                     new NDDisk::TEvWriteResult(status), 0, first->Cookie), 1);
                 f.Pump();
                 UNIT_ASSERT_VALUES_EQUAL(f.ReadSubmissions, 3);

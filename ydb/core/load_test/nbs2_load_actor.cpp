@@ -63,7 +63,7 @@ inline void SendWithUndeliveryTracking(
     ui64 cookie,
     NWilson::TSpan& span)
 {
-    TAutoPtr<NActors::IEventHandle> ev = NActors::IEventHandle::Create(
+    auto ev = std::make_unique<NActors::IEventHandle>(
         recipient,
         ctx.SelfID,
         event.release(),
@@ -74,7 +74,7 @@ inline void SendWithUndeliveryTracking(
     );
 
     span.Event("SendRequest");
-    ctx.Send(ev);
+    ctx.Send(ev.release());
 }
 
 } // namespace

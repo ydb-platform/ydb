@@ -174,7 +174,7 @@ public:
     }
 
     void OnBeforeStop(TActorSystem& system) override {
-        system.Send(IEventHandle::Create(Viewer, {}, new TEvents::TEvPoison()));
+        system.Send(new IEventHandle(Viewer, {}, new TEvents::TEvPoison()));
     }
 };
 } // namespace

@@ -642,7 +642,7 @@ Y_UNIT_TEST(ResourceBroker_QueryExecutionLimitNotLessThanActivitiesLimit) {
     memoryControllerConfig->SetQueryExecutionLimitPercent(10);
     auto request = MakeHolder<NConsole::TEvConsole::TEvConfigNotificationRequest>();
     request->Record.MutableConfig()->MutableMemoryControllerConfig()->CopyFrom(*memoryControllerConfig);
-    runtime.Send(IEventHandle::Create(MakeMemoryControllerId(), sender, request.Release()));
+    runtime.Send(new IEventHandle(MakeMemoryControllerId(), sender, request.Release()));
 
     runtime.SimulateSleep(TDuration::Seconds(2));
     UNIT_ASSERT_VALUES_EQUAL(server->MemoryControllerCounters->GetCounter("Consumer/QueryExecution/Limit")->Val(), 100_MB);
@@ -1691,7 +1691,7 @@ Y_UNIT_TEST(DeadRegistrantLeavesTheSum) {
     UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Consumer/SharedCache/Consumption"), 30_MB);
 
     // The poisoned registrant stops existing; the next tracked limit send detects the death
-    fixture.Runtime.Send(IEventHandle::Create(doomed, TActorId(), new TEvents::TEvPoison));
+    fixture.Runtime.Send(new IEventHandle(doomed, TActorId(), new TEvents::TEvPoison));
     fixture.Runtime.SimulateSleep(TDuration::Seconds(3));
     UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Stats/ConsumerRegistrantDeaths", true), 1);
     UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Consumer/SharedCache/Consumption"), 5_MB);

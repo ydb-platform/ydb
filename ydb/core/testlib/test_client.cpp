@@ -340,7 +340,7 @@ public:
             case NKikimrTxUserProxy::TMiniKQLTransaction::COMPILE_AND_EXEC: {
                 TAutoPtr<TEvTxUserProxy::TEvProposeTransaction> ev = new TEvTxUserProxy::TEvProposeTransaction();
                 ev->Record.CopyFrom(Proposal->Record);
-                Runtime->Send(IEventHandle::Create(
+                Runtime->Send(new IEventHandle(
                     MakeTxProxyID(), Sender, ev.Release()
                 ));
 
@@ -403,7 +403,7 @@ public:
             return AllRequestsCompleted();
         }
 
-        Runtime->Send(IEventHandle::Create(
+        Runtime->Send(new IEventHandle(
             MakeTxProxyID(), Sender, Proposal.Release()
         ));
 
@@ -1185,7 +1185,7 @@ namespace Tests {
     void TServer::DestroyDynamicLocalService(ui32 nodeIdx) {
         Y_ABORT_UNLESS(nodeIdx >= StaticNodes());
         TActorId local = MakeLocalID(Runtime->GetNodeId(nodeIdx)); // MakeTenantPoolRootID?
-        Runtime->Send(IEventHandle::Create(local, TActorId(), new TEvents::TEvPoisonPill()));
+        Runtime->Send(new IEventHandle(local, TActorId(), new TEvents::TEvPoisonPill()));
     }
 
     void TServer::SetupLocalConfig(TLocalConfig &localConfig, const NKikimr::TAppData &appData) {
@@ -3398,7 +3398,7 @@ namespace Tests {
             }
         } catch (TEmptyEventQueueException &) {}
 
-        runtime->Send(IEventHandle::Create(pipeClient, TActorId(), new TEvents::TEvPoisonPill()));
+        runtime->Send(new IEventHandle(pipeClient, TActorId(), new TEvents::TEvPoisonPill()));
         return res;
     }
 
@@ -3443,7 +3443,7 @@ namespace Tests {
             }
         } catch (TEmptyEventQueueException &) {}
 
-        runtime->Send(IEventHandle::Create(pipeClient, edge, new TEvents::TEvPoisonPill()));
+        runtime->Send(new IEventHandle(pipeClient, edge, new TEvents::TEvPoisonPill()));
         return res;
     }
 

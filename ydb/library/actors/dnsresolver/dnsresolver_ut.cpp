@@ -110,7 +110,7 @@ Y_UNIT_TEST_SUITE(DnsResolver) {
         auto resolver = runtime.Register(CreateSimpleDnsResolver(options));
         runtime.Send(IEventHandle::Create(resolver, sender, NActors::NewEvent<TEvDns::TEvGetHostByName>("timeout.yandex.ru", AF_INET)),
                 0, true);
-        runtime.Send(IEventHandle::Create(resolver, sender, new TEvents::TEvPoison), 0, true);
+        runtime.Send(new IEventHandle(resolver, sender, new TEvents::TEvPoison), 0, true);
         auto ev = runtime.GrabEdgeEventRethrow<TEvDns::TEvGetHostByNameResult>(sender);
         UNIT_ASSERT_VALUES_EQUAL_C(ev->Get()->Status, ARES_ECANCELLED, ev->Get()->ErrorText);
     }

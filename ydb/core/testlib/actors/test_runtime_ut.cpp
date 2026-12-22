@@ -62,7 +62,7 @@ Y_UNIT_TEST_SUITE(TActorTest) {
         runtime.Initialize(MakeEgg());
         TActorId sender = runtime.AllocateEdgeActor();
         TActorId actorId = runtime.Register(new TMyActor);
-        runtime.Send(IEventHandle::Create(actorId, sender, new TEvents::TEvPoisonPill));
+        runtime.Send(new IEventHandle(actorId, sender, new TEvents::TEvPoisonPill));
     }
 
     Y_UNIT_TEST(TestStateSwitch) {
@@ -99,9 +99,9 @@ Y_UNIT_TEST_SUITE(TActorTest) {
         TActorId sender = runtime.AllocateEdgeActor();
         auto actor = new TMyActor;
         TActorId actorId = runtime.Register(actor);
-        runtime.Send(IEventHandle::Create(actorId, sender, new TEvents::TEvPing));
+        runtime.Send(new IEventHandle(actorId, sender, new TEvents::TEvPing));
         UNIT_ASSERT_EQUAL(actor->IsStateChanged(), false);
-        runtime.Send(IEventHandle::Create(actorId, sender, new TEvents::TEvPong));
+        runtime.Send(new IEventHandle(actorId, sender, new TEvents::TEvPong));
         UNIT_ASSERT_EQUAL(actor->IsStateChanged(), true);
     }
 
@@ -123,7 +123,7 @@ Y_UNIT_TEST_SUITE(TActorTest) {
         runtime.Initialize(MakeEgg());
         TActorId sender = runtime.AllocateEdgeActor();
         TActorId actorId = runtime.Register(new TMyActor);
-        runtime.Send(IEventHandle::Create(actorId, sender, new TEvents::TEvPing));
+        runtime.Send(new IEventHandle(actorId, sender, new TEvents::TEvPing));
         auto events = runtime.CaptureEvents();
         bool passed = false;
         for (const auto& event : events) {
@@ -162,7 +162,7 @@ Y_UNIT_TEST_SUITE(TActorTest) {
 
         TActorId sender = runtime.AllocateEdgeActor();
         TActorId actorId = runtime.Register(new TMyActor);
-        runtime.Send(IEventHandle::Create(actorId, sender, new TEvents::TEvPing));
+        runtime.Send(new IEventHandle(actorId, sender, new TEvents::TEvPing));
         auto scheduledEvents = runtime.CaptureScheduledEvents();
         UNIT_ASSERT_EQUAL_C(scheduledEvents.size(), 1, "check scheduled count");
         UNIT_ASSERT_C(scheduledEvents.begin()->Deadline == (runtime.GetCurrentTime() + TDuration::Seconds(1)), "scheduled delay check");
@@ -253,7 +253,7 @@ Y_UNIT_TEST_SUITE(TActorTest) {
                     with_lock(*syncMutex) {
                         Sleep(TDuration::MilliSeconds(100));
                         CurrentTime = actorSystem->Timestamp();
-                        actorSystem->Send(IEventHandle::Create(sender, selfID, new TEvents::TEvPong()));
+                        actorSystem->Send(new IEventHandle(sender, selfID, new TEvents::TEvPong()));
                     }
                 });
 
@@ -271,7 +271,7 @@ Y_UNIT_TEST_SUITE(TActorTest) {
             TActorId sender = runtime.AllocateEdgeActor();
             auto myActor = new TMyActor(&syncMutex);
             TActorId actorId = runtime.Register(myActor);
-            runtime.Send(IEventHandle::Create(actorId, sender, new TEvents::TEvPing));
+            runtime.Send(new IEventHandle(actorId, sender, new TEvents::TEvPing));
             runtime.DispatchEvents();
             auto events = runtime.CaptureEvents();
             UNIT_ASSERT_EQUAL_C(events.size(), 1, "check sent count");
@@ -334,7 +334,7 @@ Y_UNIT_TEST_SUITE(TActorTest) {
         TActorId sender = runtime.AllocateEdgeActor();
         auto myActor = new TMyActor;
         TActorId actorId = runtime.Register(myActor);
-        runtime.Send(IEventHandle::Create(actorId, sender, new TEvents::TEvPing));
+        runtime.Send(new IEventHandle(actorId, sender, new TEvents::TEvPing));
         runtime.DispatchEvents();
         auto events = runtime.CaptureEvents();
         UNIT_ASSERT_EQUAL_C(events.size(), 1, "check sent count");
@@ -447,7 +447,7 @@ Y_UNIT_TEST_SUITE(TActorTest) {
 
             auto producerActor = new TProducerActor(count, consumerIds);
             TActorId producerId = runtime.Register(producerActor);
-            runtime.Send(IEventHandle::Create(producerId, sender, new TEvents::TEvPing));
+            runtime.Send(new IEventHandle(producerId, sender, new TEvents::TEvPing));
             runtime.SetObserverFunc([](TAutoPtr<IEventHandle>& event) {
                 Y_UNUSED(event);
                 return TTestActorRuntime::EEventAction::PROCESS;
@@ -518,7 +518,7 @@ Y_UNIT_TEST_SUITE(TActorTest) {
         runtime.Send(IEventHandle::Create(actorId, sender, NActors::NewEvent<TEvents::TEvBootstrap>()));
         TAutoPtr<IEventHandle> handle;
         UNIT_ASSERT(runtime.GrabEdgeEventRethrow<TEvents::TEvCompleted>(handle));
-        runtime.Send(IEventHandle::Create(actorId, TActorId(), new TEvents::TEvPing()));
+        runtime.Send(new IEventHandle(actorId, TActorId(), new TEvents::TEvPing()));
         runtime.Schedule(IEventHandle::Create(sender, TActorId(), NActors::NewEvent<TEvents::TEvWakeup>()),
             TDuration::MilliSeconds(1000000));
         do {

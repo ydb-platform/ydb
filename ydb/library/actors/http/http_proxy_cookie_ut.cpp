@@ -130,7 +130,7 @@ struct TConnectionTimeoutFixture : TSocketFixture {
     }
 
     void Barrier(TActorId actor) {
-        Runtime.Send(IEventHandle::Create(TEvents::TSystem::CheckActorLiveness,
+        Runtime.Send(new IEventHandle(TEvents::TSystem::CheckActorLiveness,
             TEvents::TEvCheckActorLiveness::RequestFlags, actor, Control, nullptr, 0), 0, true);
         Receive<TEvents::TEvActorAlive>(Runtime, Control);
     }
@@ -347,7 +347,7 @@ Y_UNIT_TEST_SUITE(HttpProxyCookies) {
             if (i != 2) {
                 // The actor's preceding turn enqueues connection availability before this barrier.
                 const auto control = f.Runtime.AllocateEdgeActor();
-                f.Runtime.Send(IEventHandle::Create(TEvents::TSystem::CheckActorLiveness,
+                f.Runtime.Send(new IEventHandle(TEvents::TSystem::CheckActorLiveness,
                     TEvents::TEvCheckActorLiveness::RequestFlags, sender, control, nullptr, 0), 0, true);
                 Receive<TEvents::TEvActorAlive>(f.Runtime, control);
             }
@@ -428,7 +428,7 @@ Y_UNIT_TEST_SUITE(HttpProxyCookies) {
 
             f.Runtime.AdvanceCurrentTime(TDuration::Seconds(1));
             f.Runtime.Send(f.TakeTimer(connection), 0, true);
-            f.Runtime.Send(IEventHandle::Create(TEvents::TSystem::CheckActorLiveness,
+            f.Runtime.Send(new IEventHandle(TEvents::TSystem::CheckActorLiveness,
                 TEvents::TEvCheckActorLiveness::RequestFlags, connection, f.Control, nullptr, 0), 0, true);
             Receive<TEvents::TEvActorDead>(f.Runtime, f.Control);
         }
@@ -478,7 +478,7 @@ Y_UNIT_TEST_SUITE(HttpProxyCookies) {
         UNIT_ASSERT_VALUES_EQUAL(f.ExpectResponse(legacy, 0, "h2-zero"), connection);
         f.Reply(incomingB, "h2-b");
         UNIT_ASSERT_VALUES_EQUAL(f.ExpectResponse(requestB, CookieB, "h2-b"), connection);
-        f.Runtime.Send(IEventHandle::Create(connection, f.Caller, new TEvents::TEvPoison()), 0, true);
+        f.Runtime.Send(new IEventHandle(connection, f.Caller, new TEvents::TEvPoison()), 0, true);
     }
 
     Y_UNIT_TEST(ClosingConnectionEchoesEachPendingRequestCookie) {
@@ -486,7 +486,7 @@ Y_UNIT_TEST_SUITE(HttpProxyCookies) {
         const std::array<ui64, 3> cookies{CookieA, CookieB, 0};
         std::array<THttpOutgoingRequestPtr, 3> requests{f.Request("a"), f.Request("b"), f.Request("legacy")};
         TEv::TEvHttpOutgoingRequest::TPtr envelope = static_cast<TEventHandle<TEv::TEvHttpOutgoingRequest>*>(
-            IEventHandle::Create(f.Proxy, f.Caller, f.RequestEvent(requests[0]), 0, CookieA));
+            new IEventHandle(f.Proxy, f.Caller, f.RequestEvent(requests[0]), 0, CookieA));
         const auto connection = f.Runtime.Register(CreateOutgoingConnectionActor(f.Proxy, envelope));
         auto first = Receive<TEv::TEvHttpIncomingRequest>(f.Runtime, f.Server);
         f.SendRequest(connection, requests[1], CookieB);
@@ -495,7 +495,7 @@ Y_UNIT_TEST_SUITE(HttpProxyCookies) {
             auto incoming = Receive<TEv::TEvHttpIncomingRequest>(f.Runtime, f.Server);
             UNIT_ASSERT_VALUES_EQUAL(incoming->Sender, first->Sender);
         }
-        f.Runtime.Send(IEventHandle::Create(connection, f.Caller, new TEvents::TEvPoison()), 0, true);
+        f.Runtime.Send(new IEventHandle(connection, f.Caller, new TEvents::TEvPoison()), 0, true);
         std::array<bool, 3> seen{};
         for (size_t count = 0; count < requests.size(); ++count) {
             TAutoPtr<IEventHandle> handle;
@@ -537,7 +537,7 @@ Y_UNIT_TEST_SUITE(HttpProxyCookies) {
         UNIT_ASSERT(replyA->Cookie != 0);
         UNIT_ASSERT(replyB->Cookie != 0);
         UNIT_ASSERT(replyA->Cookie != replyB->Cookie);
-        f.Runtime.Send(IEventHandle::Create(client, f.Caller, new TEvents::TEvPoison()), 0, true);
+        f.Runtime.Send(new IEventHandle(client, f.Caller, new TEvents::TEvPoison()), 0, true);
     }
 
     Y_UNIT_TEST(CoroutineDeadlineRetryIgnoresLateFirstResponse) {
@@ -567,7 +567,7 @@ Y_UNIT_TEST_SUITE(HttpProxyCookies) {
         UNIT_ASSERT(late->Cookie != 0);
         UNIT_ASSERT(reply->Cookie != 0);
         UNIT_ASSERT(late->Cookie != reply->Cookie);
-        f.Runtime.Send(IEventHandle::Create(client, f.Caller, new TEvents::TEvPoison()), 0, true);
+        f.Runtime.Send(new IEventHandle(client, f.Caller, new TEvents::TEvPoison()), 0, true);
     }
 
     Y_UNIT_TEST(CoalescedWaitersAndHitsEchoCallerCookies) {

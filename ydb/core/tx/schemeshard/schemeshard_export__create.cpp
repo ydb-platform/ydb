@@ -1182,7 +1182,7 @@ private:
     }
 
     static TPathId ItemPathId(TSchemeShard* ss, const TExportInfo& exportInfo, ui32 itemIdx) {
-        const TPath itemPath = TPath::Resolve(ExportItemPathName(ss, exportInfo, itemIdx), ss);
+        const TPath itemPath = ExportItemPath(ss, exportInfo, itemIdx);
 
         if (!itemPath.IsResolved()) {
             return {};

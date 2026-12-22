@@ -50,7 +50,7 @@ THolder<TEvSchemeShard::TEvCancelTx> CancelPropose(
     TTxId backupTxId
 );
 
-TString ExportItemPathName(TSchemeShard* ss, const TExportInfo& exportInfo, ui32 itemIdx);
+TPath ExportItemPath(TSchemeShard* ss, const TExportInfo& exportInfo, ui32 itemIdx);
 TTableInfo*
 FindExportBackupPublication(TSchemeShard* ss, const TExportInfo& exportInfo, ui32 itemIdx);
 TString RestoreExportBackupEncoding(

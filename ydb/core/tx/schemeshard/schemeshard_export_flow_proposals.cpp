@@ -71,7 +71,7 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> CopyTablesPropose(
 
         auto& desc = *copyTables.Add();
         desc.SetSrcPath(item.SourcePathName);
-        desc.SetDstPath(ExportItemPathName(ss, exportInfo, itemIdx));
+        desc.SetDstPath(ExportItemPath(ss, exportInfo, itemIdx).PathString());
         desc.SetOmitIndexes(!exportInfo.IncludeIndexData);
         desc.SetOmitFollowers(true);
         desc.SetIsBackup(true);
@@ -227,7 +227,7 @@ TTableInfo* FindExportBackupPublication(
     {
         return nullptr;
     }
-    const auto path = TPath::Resolve(ExportItemPathName(ss, exportInfo, itemIdx), ss);
+    const auto path = ExportItemPath(ss, exportInfo, itemIdx);
     if (!path.IsResolved()) {
         return nullptr;
     }
@@ -625,16 +625,20 @@ THolder<TEvSchemeShard::TEvCancelTx> CancelPropose(
     return propose;
 }
 
-TString ExportItemPathName(TSchemeShard* ss, const TExportInfo& exportInfo, ui32 itemIdx) {
+TPath ExportItemPath(TSchemeShard* ss, const TExportInfo& exportInfo, ui32 itemIdx) {
     Y_ABORT_UNLESS(itemIdx < exportInfo.Items.size());
     const auto& item = exportInfo.Items[itemIdx];
 
     const TPath exportPath = TPath::Init(exportInfo.ExportPathId, ss);
-    if (item.ParentIdx == Max<ui32>()) {
-        return TStringBuilder() << exportPath.PathString() << "/" << itemIdx;
-    } else {
-        return TStringBuilder() << exportPath.PathString() << "/" << item.ParentIdx << "/" << item.SourcePathName;
+    // Looking the directory up again by name could attach recovery to a
+    // transaction running on a replacement table under a different directory.
+    if (!exportPath.Check().IsResolved().NotDeleted()) {
+        return TPath(ss);
     }
+    if (item.ParentIdx == Max<ui32>()) {
+        return exportPath.Child(ToString(itemIdx));
+    }
+    return exportPath.Child(ToString(item.ParentIdx)).Child(item.SourcePathName, TPath::TSplitChildTag{});
 }
 
 void PrepareDropping(
@@ -655,7 +659,7 @@ void PrepareDropping(
 
         item.WaitTxId = InvalidTxId;
         item.State = TExportInfo::EState::Dropped;
-        const TPath itemPath = TPath::Resolve(ExportItemPathName(ss, exportInfo, itemIdx), ss);
+        const TPath itemPath = ExportItemPath(ss, exportInfo, itemIdx);
         if (IsPathTypeTable(item) && itemPath.IsResolved() && !itemPath.IsDeleted()) {
             item.State = TExportInfo::EState::Dropping;
             if (exportInfo.State == TExportInfo::EState::AutoDropping) {

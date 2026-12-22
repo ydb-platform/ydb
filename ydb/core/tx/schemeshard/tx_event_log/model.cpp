@@ -11,6 +11,7 @@ TTxEventLog::TTxEventLog(ui64 startSeqNo, ui64 endSeqNo, bool overflowed, bool r
     , EndSeqNo(std::max(StartSeqNo, endSeqNo))
     , Overflowed(overflowed)
     , ResyncRequired(overflowed || resyncRequired)
+    , Activated(true)
 {
     if (Overflowed) {
         StartSeqNo = EndSeqNo;
@@ -36,6 +37,7 @@ std::optional<NKikimrScheme::TTxEvent> TTxEventLog::RegisterTxEvent(
         StartSeqNo = EndSeqNo;
         Overflowed = true;
         ResyncRequired = true;
+        ResyncPositionReported = false;
         PendingChanges.HeaderDirty = true;
         return std::nullopt;
     }
@@ -43,6 +45,7 @@ std::optional<NKikimrScheme::TTxEvent> TTxEventLog::RegisterTxEvent(
     event.SetSeqNo(EndSeqNo);
     ++EndSeqNo;
 
+    Activated = true;
     PendingChanges.InsertedEvents.push_back(event);
     PendingChanges.HeaderDirty = true;
     return event;
@@ -70,6 +73,30 @@ void TTxEventLog::ConfirmSentUpTo(ui64 seqNo, const TTxEventLogSettings& setting
     }
     PendingChanges.DeleteToSeqNo = std::max(PendingChanges.DeleteToSeqNo, oldStart + inlineCount - 1);
     PendingChanges.HeaderDirty = true;
+}
+
+void TTxEventLog::Activate() {
+    if (Activated) {
+        return;
+    }
+    Activated = true;
+    PendingChanges.HeaderDirty = true;
+}
+
+bool TTxEventLog::SkipTxEvent() {
+    if (!Activated || (ResyncRequired && !ResyncPositionReported)) {
+        return false;
+    }
+    ++EndSeqNo;
+    StartSeqNo = EndSeqNo;
+    ResyncRequired = true;
+    ResyncPositionReported = false;
+    PendingChanges.HeaderDirty = true;
+    return true;
+}
+
+void TTxEventLog::ReportResyncPosition() {
+    ResyncPositionReported = true;
 }
 
 void TTxEventLog::RequireResync() {
@@ -102,10 +129,6 @@ bool TTxEventLog::IsOverflowed() const {
 
 bool TTxEventLog::IsResyncRequired() const {
     return ResyncRequired;
-}
-
-bool TTxEventLog::IsEmptySinceCreation() const {
-    return EndSeqNo == 1;
 }
 
 }

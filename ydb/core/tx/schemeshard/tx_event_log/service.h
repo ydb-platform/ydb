@@ -73,6 +73,7 @@ private:
     struct TTxReadEventBatch;
     struct TTxDeleteStaleEvents;
 
+    void ReleaseReplacedReader(const NActors::TActorId& newReader, const NActors::TActorContext& ctx);
     ui64 ComputeThrottleDelayMs(TInstant now, const TTxEventLogSettings& settings) const;
     void SendOverloaded(
         const NActors::TActorId& recipient,

@@ -438,6 +438,77 @@ Y_UNIT_TEST_SUITE(TSchemeShardTxEventLogTest) {
         UNIT_ASSERT_VALUES_EQUAL(reply.GetStatus(), NKikimrScheme::TEvTxEventsBatch::STATUS_RESYNC_REQUIRED);
     }
 
+    Y_UNIT_TEST(ShouldRequireResyncAgainWhenOperationIsSkippedDuringResync) {
+        // given
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        auto& featureFlags = runtime.GetAppData().FeatureFlags;
+        featureFlags.SetEnableSchemeShardTxEventLog(true);
+        ui64 txId = 100;
+        TestMkDir(runtime, ++txId, "/MyRoot", "Before");
+        env.TestWaitNotification(runtime, txId);
+        featureFlags.SetEnableSchemeShardTxEventLog(false);
+        TestMkDir(runtime, ++txId, "/MyRoot", "SkippedBeforeResync");
+        env.TestWaitNotification(runtime, txId);
+        const auto reader = runtime.AllocateEdgeActor();
+        const ui64 resumeSeqNo = ReadTxEvents(runtime, reader, 0).GetEndSeqNo();
+        TestMkDir(runtime, ++txId, "/MyRoot", "SkippedDuringResync");
+        env.TestWaitNotification(runtime, txId);
+
+        // when
+        const auto reply = CompleteResync(runtime, reader, resumeSeqNo);
+
+        // then
+        UNIT_ASSERT_VALUES_EQUAL(reply.GetStatus(), NKikimrScheme::TEvTxEventsBatch::STATUS_RESYNC_REQUIRED);
+        UNIT_ASSERT_GT(reply.GetEndSeqNo(), resumeSeqNo);
+    }
+
+    Y_UNIT_TEST(ShouldTellWaitingReaderToResyncWhenOperationWasSkipped) {
+        // given
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        auto& featureFlags = runtime.GetAppData().FeatureFlags;
+        featureFlags.SetEnableSchemeShardTxEventLog(true);
+        ui64 txId = 100;
+        const auto reader = runtime.AllocateEdgeActor();
+        SendReadTxEvents(runtime, reader, 0);
+        runtime.SimulateSleep(TDuration::MilliSeconds(100));
+        featureFlags.SetEnableSchemeShardTxEventLog(false);
+        TestMkDir(runtime, ++txId, "/MyRoot", "Skipped");
+        env.TestWaitNotification(runtime, txId);
+        featureFlags.SetEnableSchemeShardTxEventLog(true);
+
+        // when
+        TestMkDir(runtime, ++txId, "/MyRoot", "Recorded");
+        env.TestWaitNotification(runtime, txId);
+
+        // then
+        const auto reply = runtime.GrabEdgeEventRethrow<TEvSchemeShard::TEvTxEventsBatch>(reader);
+        UNIT_ASSERT_VALUES_EQUAL(
+            reply->Get()->Record.GetStatus(),
+            NKikimrScheme::TEvTxEventsBatch::STATUS_RESYNC_REQUIRED);
+        UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Record.ItemsSize(), 0u);
+    }
+
+    Y_UNIT_TEST(ShouldAnswerReplacedReaderWhenAnotherOneStartsWaiting) {
+        // given
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        runtime.GetAppData().FeatureFlags.SetEnableSchemeShardTxEventLog(true);
+        const auto oldReader = runtime.AllocateEdgeActor();
+        SendReadTxEvents(runtime, oldReader, 0);
+        runtime.SimulateSleep(TDuration::MilliSeconds(100));
+
+        // when
+        SendReadTxEvents(runtime, runtime.AllocateEdgeActor(), 0);
+
+        // then
+        const auto reply = runtime.GrabEdgeEventRethrow<TEvSchemeShard::TEvTxEventsBatch>(oldReader);
+        UNIT_ASSERT_VALUES_EQUAL(
+            reply->Get()->Record.GetStatus(),
+            NKikimrScheme::TEvTxEventsBatch::STATUS_OVERLOADED);
+    }
+
     Y_UNIT_TEST(ShouldContinueFromFirstUnconfirmedWhenResyncIsFinished) {
         // given
         TTestBasicRuntime runtime;

@@ -143,6 +143,7 @@ struct TTxEventLogService::TTxReadEventBatch : public NTabletFlatExecutor::TTran
         }
 
         const auto settings = Service.Controls.Snapshot();
+        Service.Log.Activate();
         if (Service.Log.IsOverflowed()) {
             Service.Log = TTxEventLog::OpenFromSeqNo(Service.Log.GetEndSeqNo());
             Service.Repository.SaveLogChanges(db, Service.Log);
@@ -160,6 +161,9 @@ struct TTxEventLogService::TTxReadEventBatch : public NTabletFlatExecutor::TTran
             Service.Repository.SaveLogChanges(db, Service.Log);
         }
 
+        if (NeedsResync) {
+            Service.Log.ReportResyncPosition();
+        }
         StartSeqNo = Service.Log.GetStartSeqNo();
         EndSeqNo = Service.Log.GetEndSeqNo();
         return true;
@@ -176,6 +180,7 @@ struct TTxEventLogService::TTxReadEventBatch : public NTabletFlatExecutor::TTran
         }
 
         const TActorId pipeServerId = ExtractPipeServerId(Event->Recipient, Self->SelfId());
+        Service.ReleaseReplacedReader(Event->Sender, ctx);
         if (ShouldWait) {
             Service.WaitingReader = TWaitingReader{Event->Sender, pipeServerId, Event->Cookie};
         } else {
@@ -268,11 +273,10 @@ std::optional<NKikimrScheme::TTxEvent> TTxEventLogService::RegisterTxEvent(
 }
 
 void TTxEventLogService::SkipTxEvent(NIceDb::TNiceDb& db) {
-    if (Log.IsEmptySinceCreation()) {
-        return;
+    if (Log.SkipTxEvent()) {
+        Repository.SaveLogChanges(db, Log);
+        CleanupPending = true;
     }
-    Log.RequireResync();
-    Repository.SaveLogChanges(db, Log);
 }
 
 void TTxEventLogService::PublishTxEvents(
@@ -292,6 +296,20 @@ void TTxEventLogService::PublishTxEvents(
     }
 
     LastReadAt = ctx.Now();
+    if (Log.IsResyncRequired()) {
+        Log.ReportResyncPosition();
+        SendBatch(
+            reader.ActorId,
+            reader.Cookie,
+            NKikimrScheme::TEvTxEventsBatch::STATUS_RESYNC_REQUIRED,
+            {},
+            Log.GetStartSeqNo(),
+            Log.GetEndSeqNo(),
+            0,
+            ctx);
+        return;
+    }
+
     SendBatch(
         reader.ActorId,
         reader.Cookie,
@@ -335,6 +353,16 @@ void TTxEventLogService::StartStaleEventsCleanup(const NActors::TActorContext& c
     }
     CleanupInFlight = true;
     Self.Execute(new TTxDeleteStaleEvents(&Self, *this), ctx);
+}
+
+void TTxEventLogService::ReleaseReplacedReader(
+    const NActors::TActorId& newReader,
+    const NActors::TActorContext& ctx)
+{
+    if (WaitingReader && WaitingReader->ActorId != newReader) {
+        SendOverloaded(WaitingReader->ActorId, WaitingReader->Cookie, 0, ctx);
+        WaitingReader.reset();
+    }
 }
 
 void TTxEventLogService::DisconnectPipe(const NActors::TActorId& pipeServerId) {

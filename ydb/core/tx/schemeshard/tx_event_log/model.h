@@ -30,14 +30,16 @@ public:
         NKikimrScheme::TTxEvent event,
         const TTxEventLogSettings& settings);
     void ConfirmSentUpTo(ui64 seqNo, const TTxEventLogSettings& settings);
+    void Activate();
+    bool SkipTxEvent();
     void RequireResync();
+    void ReportResyncPosition();
     void CompleteResync();
 
     ui64 GetStartSeqNo() const;
     ui64 GetEndSeqNo() const;
     bool IsOverflowed() const;
     bool IsResyncRequired() const;
-    bool IsEmptySinceCreation() const;
 
 private:
     friend class TTxEventLogRepository;
@@ -53,6 +55,8 @@ private:
     ui64 EndSeqNo = 1;
     bool Overflowed = false;
     bool ResyncRequired = false;
+    bool ResyncPositionReported = true;
+    bool Activated = false;
     TPendingChanges PendingChanges;
 };
 

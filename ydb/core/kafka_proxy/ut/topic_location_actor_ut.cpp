@@ -66,7 +66,7 @@ namespace NKafka::NTests {
                     self->Info.SetSchemeshardId(7);
                     entry.Self = self;
                 }
-                Send(ev->Sender, new TEvTxProxySchemeCache::TEvNavigateKeySetResult(std::move(request)));
+                Send(ev->Sender, NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(std::move(request)));
             }
 
             ui32 Partitions;
@@ -229,10 +229,10 @@ namespace NKafka::NTests {
                     ++broken;
                     const ui64 tabletId = ev->Get()->TabletId;
                     const ui64 subscribeCookie = ev->Get()->Options.SubscribeCookie;
-                    rt->Send(new IEventHandle(
+                    rt->Send(IEventHandle::Create(
                         ev->Sender,
                         ev->Recipient,
-                        new TEvPipeCache::TEvDeliveryProblem(tabletId, true /*notDelivered*/),
+                        NActors::NewEvent<TEvPipeCache::TEvDeliveryProblem>(tabletId, true /*notDelivered*/),
                         0,
                         subscribeCookie));
                     ev.Reset();
@@ -345,7 +345,7 @@ namespace NKafka::NTests {
                         ++injected;
                         auto* rejected = new TEvPersQueue::TEvGetPartitionsLocationResponse();
                         rejected->Record.SetStatus(false);
-                        rt->Send(new IEventHandle(ev->Sender, ev->Recipient, rejected, 0, ev->Cookie));
+                        rt->Send(IEventHandle::Create(ev->Sender, ev->Recipient, rejected, 0, ev->Cookie));
 
                         // Stale complete success must not win while the actor is waiting to retry.
                         auto* stale = new TEvPersQueue::TEvGetPartitionsLocationResponse();
@@ -354,7 +354,7 @@ namespace NKafka::NTests {
                         location->SetPartitionId(0);
                         location->SetNodeId(999);
                         location->SetGeneration(1);
-                        rt->Send(new IEventHandle(ev->Sender, ev->Recipient, stale, 0, ev->Cookie));
+                        rt->Send(IEventHandle::Create(ev->Sender, ev->Recipient, stale, 0, ev->Cookie));
                         ev.Reset();
                         return;
                     }
@@ -366,7 +366,7 @@ namespace NKafka::NTests {
                         location->SetPartitionId(0);
                         location->SetNodeId(888);
                         location->SetGeneration(1);
-                        rt->Send(new IEventHandle(ev->Sender, ev->Recipient, staleGen, 0, firstCookie));
+                        rt->Send(IEventHandle::Create(ev->Sender, ev->Recipient, staleGen, 0, firstCookie));
                     }
                 });
             auto ev = RunTopicLocationAfterInjection(runtime, path, [&] {
@@ -403,7 +403,7 @@ namespace NKafka::NTests {
                     location->SetNodeId(42);
                     location->SetGeneration(7);
                     // Cookie 0: old PQRB does not echo the request cookie.
-                    rt->Send(new IEventHandle(ev->Sender, ev->Recipient, response, 0, 0));
+                    rt->Send(IEventHandle::Create(ev->Sender, ev->Recipient, response, 0, 0));
                     ev.Reset();
                 });
             auto ev = RunTopicLocationAfterInjection(runtime, path, [&] {
@@ -441,7 +441,7 @@ namespace NKafka::NTests {
                     location->SetPartitionId(0);
                     location->SetNodeId(1);
                     location->SetGeneration(1);
-                    rt->Send(new IEventHandle(ev->Sender, ev->Recipient, response));
+                    rt->Send(IEventHandle::Create(ev->Sender, ev->Recipient, response));
                     ev.Reset();
                 });
 
@@ -499,7 +499,7 @@ namespace NKafka::NTests {
                 return dropped >= 1;
             };
             runtime.DispatchEvents(options, TDuration::Seconds(5));
-            runtime.Send(new IEventHandle(schedule.GetRoot(), edge, new NActors::TEvents::TEvPoison()));
+            runtime.Send(IEventHandle::Create(schedule.GetRoot(), edge, new NActors::TEvents::TEvPoison()));
 
             auto handle = runtime.GrabEdgeEvent<TEvLocationResponse>(edge, TDuration::Seconds(5));
             UNIT_ASSERT(handle);

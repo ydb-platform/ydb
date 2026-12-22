@@ -53,7 +53,7 @@ private:
 private:
     template<class TEvent>
     void ScheduleWithIncreasingTimeout(const TActorId& recipient, TDuration& timeout, const TDuration& maxTimeout, const TActorContext &ctx) {
-        ctx.Schedule(timeout, std::make_unique<IEventHandle>(recipient, SelfId(), new TEvent()));
+        ctx.Schedule(timeout, IEventHandle::CreateUnique(recipient, SelfId(), NActors::NewEvent<TEvent>()));
         timeout = Min(timeout * 2, maxTimeout);
     }
 

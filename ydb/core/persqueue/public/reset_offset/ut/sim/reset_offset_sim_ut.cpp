@@ -189,10 +189,10 @@ public:
 
                 broken->fetch_add(1);
                 const ui64 subscribeCookie = ev->Get()->Options.SubscribeCookie;
-                rt->Send(new IEventHandle(
+                rt->Send(IEventHandle::Create(
                     ev->Sender,
                     ev->Recipient,
-                    new NKikimr::TEvPipeCache::TEvDeliveryProblem(tabletId, true),
+                    NActors::NewEvent<NKikimr::TEvPipeCache::TEvDeliveryProblem>(tabletId, true),
                     0,
                     subscribeCookie));
                 ev.Reset();
@@ -237,7 +237,7 @@ Y_UNIT_TEST(StaleSuccessAcceptedRegardlessOfCookie) {
     runtime.DispatchEvents(opts, TDuration::Seconds(10));
     UNIT_ASSERT(requested);
 
-    runtime.Send(new IEventHandle(actor.Actor, TActorId(),
+    runtime.Send(IEventHandle::Create(actor.Actor, TActorId(),
         new TEvPQ::TEvResetOffsetResponse(0, Ydb::StatusIds::SUCCESS, {}, 999)));
     AssertAllPartitionsSuccess(WaitResult(runtime, actor));
 }
@@ -266,7 +266,7 @@ Y_UNIT_TEST(SuccessAfterPipeBreakAccepted) {
     // without advancing the retry wakeup.
     runtime.DispatchEvents(NActors::TDispatchOptions(), TDuration::Zero());
 
-    runtime.Send(new IEventHandle(actor.Actor, TActorId(),
+    runtime.Send(IEventHandle::Create(actor.Actor, TActorId(),
         new TEvPQ::TEvResetOffsetResponse(0, Ydb::StatusIds::SUCCESS, {}, 999)));
     AssertAllPartitionsSuccess(WaitResult(runtime, actor));
 }
@@ -308,7 +308,7 @@ Y_UNIT_TEST(LateSuccessDuringWaitRetry) {
             ev.Reset();
         }
     });
-    runtime.Send(new IEventHandle(actor.Actor, TActorId(),
+    runtime.Send(IEventHandle::Create(actor.Actor, TActorId(),
         new TEvPQ::TEvResetOffsetResponse(0, Ydb::StatusIds::SUCCESS, {}, requestCookie)));
     AssertAllPartitionsSuccess(WaitResult(runtime, actor, TDuration::Seconds(5)));
 }
@@ -326,7 +326,7 @@ Y_UNIT_TEST(PoisonDuringDescribe) {
         .Consumer = "consumer",
         .Position = NKikimrPQ::TEvResetOffsetRequest::kEarliest,
     });
-    runtime.Send(new IEventHandle(actor.Actor, TActorId(), new NActors::TEvents::TEvPoison()));
+    runtime.Send(IEventHandle::Create(actor.Actor, TActorId(), new NActors::TEvents::TEvPoison()));
     ExpectNoResetResult(runtime, actor.Edge);
 }
 
@@ -354,7 +354,7 @@ Y_UNIT_TEST(PoisonDuringReset) {
     runtime.DispatchEvents(opts, TDuration::Seconds(10));
     UNIT_ASSERT(requested);
 
-    runtime.Send(new IEventHandle(actor.Actor, TActorId(), new NActors::TEvents::TEvPoison()));
+    runtime.Send(IEventHandle::Create(actor.Actor, TActorId(), new NActors::TEvents::TEvPoison()));
     ExpectNoResetResult(runtime, actor.Edge);
 }
 
@@ -442,7 +442,7 @@ Y_UNIT_TEST(SchemeErrorFailsWholeRequest) {
     });
     UNIT_ASSERT(DispatchUntil(runtime, [&] { return requestCookie != 0; }));
 
-    runtime.Send(new IEventHandle(actor.Actor, TActorId(),
+    runtime.Send(IEventHandle::Create(actor.Actor, TActorId(),
         new TEvPQ::TEvResetOffsetResponse(0, Ydb::StatusIds::SCHEME_ERROR, "Partition 0 not found", requestCookie)));
     auto result = WaitResult(runtime, actor);
     UNIT_ASSERT_VALUES_EQUAL(result->Status, Ydb::StatusIds::SCHEME_ERROR);
@@ -472,11 +472,11 @@ Y_UNIT_TEST(UnknownPartitionResponseIgnored) {
     });
     UNIT_ASSERT(DispatchUntil(runtime, [&] { return requested; }));
 
-    runtime.Send(new IEventHandle(actor.Actor, TActorId(),
+    runtime.Send(IEventHandle::Create(actor.Actor, TActorId(),
         new TEvPQ::TEvResetOffsetResponse(99, Ydb::StatusIds::SUCCESS, {}, 999)));
     ExpectNoResetResult(runtime, actor.Edge);
 
-    runtime.Send(new IEventHandle(actor.Actor, TActorId(),
+    runtime.Send(IEventHandle::Create(actor.Actor, TActorId(),
         new TEvPQ::TEvResetOffsetResponse(0, Ydb::StatusIds::SUCCESS, {}, 999)));
     AssertAllPartitionsSuccess(WaitResult(runtime, actor));
 }
@@ -506,10 +506,10 @@ Y_UNIT_TEST(StaleDeliveryProblemIgnored) {
     UNIT_ASSERT(DispatchUntil(runtime, [&] { return forwards >= 1 && tabletId != 0; }));
     UNIT_ASSERT_VALUES_EQUAL(forwards, 1u);
 
-    runtime.Send(new IEventHandle(
+    runtime.Send(IEventHandle::Create(
         actor.Actor,
         TActorId(),
-        new NKikimr::TEvPipeCache::TEvDeliveryProblem(tabletId, true),
+        NActors::NewEvent<NKikimr::TEvPipeCache::TEvDeliveryProblem>(tabletId, true),
         0,
         /*stale subscribe cookie*/ 999));
     runtime.DispatchEvents(NActors::TDispatchOptions(), TDuration::MilliSeconds(200));

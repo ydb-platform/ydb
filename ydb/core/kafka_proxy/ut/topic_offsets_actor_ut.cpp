@@ -64,7 +64,7 @@ namespace NKafka::NTests {
                     self->Info.SetSchemeshardId(7);
                     entry.Self = self;
                 }
-                Send(ev->Sender, new TEvTxProxySchemeCache::TEvNavigateKeySetResult(std::move(request)));
+                Send(ev->Sender, NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(std::move(request)));
             }
 
             ui32 Partitions;
@@ -252,10 +252,10 @@ namespace NKafka::NTests {
                     ++broken;
                     const ui64 tabletId = ev->Get()->TabletId;
                     const ui64 subscribeCookie = ev->Get()->Options.SubscribeCookie;
-                    rt->Send(new IEventHandle(
+                    rt->Send(IEventHandle::Create(
                         ev->Sender,
                         ev->Recipient,
-                        new TEvPipeCache::TEvDeliveryProblem(tabletId, true /*notDelivered*/),
+                        NActors::NewEvent<TEvPipeCache::TEvDeliveryProblem>(tabletId, true /*notDelivered*/),
                         0,
                         subscribeCookie));
                     ev.Reset();
@@ -296,7 +296,7 @@ namespace NKafka::NTests {
                     ++injected;
                     auto* response = new TEvPersQueue::TEvStatusResponse();
                     fill(*response);
-                    rt->Send(new IEventHandle(ev->Sender, ev->Recipient, response, 0, ev->Cookie));
+                    rt->Send(IEventHandle::Create(ev->Sender, ev->Recipient, response, 0, ev->Cookie));
                     ev.Reset();
                 });
         }
@@ -599,7 +599,7 @@ namespace NKafka::NTests {
             auto* part = late->Record.AddPartResult();
             part->SetPartition(0);
             part->SetStatus(NKikimrPQ::TStatusResponse::STATUS_OK);
-            runtime.Send(new IEventHandle(schedule.GetRoot(), edge, late, 0, /*cookie=*/1));
+            runtime.Send(IEventHandle::Create(schedule.GetRoot(), edge, late, 0, /*cookie=*/1));
             const auto prevTimeout = runtime.SetDispatchTimeout(TDuration::MilliSeconds(200));
             bool gotLate = false;
             try {
@@ -627,7 +627,7 @@ namespace NKafka::NTests {
                 return dropped >= 1;
             };
             runtime.DispatchEvents(options, TDuration::Seconds(5));
-            runtime.Send(new IEventHandle(schedule.GetRoot(), edge, new NActors::TEvents::TEvPoison()));
+            runtime.Send(IEventHandle::Create(schedule.GetRoot(), edge, new NActors::TEvents::TEvPoison()));
 
             auto handle = runtime.GrabEdgeEvent<TEvKafka::TEvTopicOffsetsResponse>(edge, TDuration::Seconds(5));
             UNIT_ASSERT(handle);

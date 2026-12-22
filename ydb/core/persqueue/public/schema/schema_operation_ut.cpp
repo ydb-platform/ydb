@@ -59,7 +59,7 @@ private:
             (Mode == EMode::FailThenComplete && Stats->NotifyForwards <= 2))
         {
             ++Stats->DeliveryProblems;
-            Send(ev->Sender, new TEvPipeCache::TEvDeliveryProblem(tabletId, true), 0, subscribeCookie);
+            Send(ev->Sender, NActors::NewEvent<TEvPipeCache::TEvDeliveryProblem>(tabletId, true), 0, subscribeCookie);
             return;
         }
 
@@ -130,7 +130,7 @@ struct TSchemaOpEnv {
         ev->Record.SetSchemeShardTabletId(SCHEME_SHARD_TABLET);
         ev->Record.SetTxId(TX_ID);
         ev->Record.SetSchemeShardStatus(ssStatus);
-        Runtime.Send(new IEventHandle(ActorId, Edge, ev.Release()));
+        Runtime.Send(IEventHandle::Create(ActorId, Edge, ev.Release()));
     }
 
     THolder<TEvSchemaOperationResponse> GrabResponse(TDuration timeout = TDuration::Seconds(5)) {

@@ -89,7 +89,7 @@ private:
             self->Info.SetPathType(NKikimrSchemeOp::EPathTypePersQueueGroup);
             entry.Self = self;
         }
-        Send(ev->Sender, new TEvTxProxySchemeCache::TEvNavigateKeySetResult(std::move(request)));
+        Send(ev->Sender, NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(std::move(request)));
     }
 
     EFakeNavigateKind Kind;
@@ -127,7 +127,7 @@ private:
                 return;
             }
             if (Config.Location == TIsolatedPipeConfig::ELocation::FailOnce && Stats->LocationForwards == 1) {
-                Send(ev->Sender, new TEvPipeCache::TEvDeliveryProblem(tabletId, true), 0, subscribeCookie);
+                Send(ev->Sender, NActors::NewEvent<TEvPipeCache::TEvDeliveryProblem>(tabletId, true), 0, subscribeCookie);
                 return;
             }
             auto* response = new TEvPersQueue::TEvGetPartitionsLocationResponse();
@@ -586,7 +586,7 @@ Y_UNIT_TEST(PoisonRepliesCancelled) {
         return env.PipeStats.LocationForwards >= 1;
     };
     runtime.DispatchEvents(options);
-    runtime.Send(new IEventHandle(schedule.GetRoot(), edge, new NActors::TEvents::TEvPoison()));
+    runtime.Send(IEventHandle::Create(schedule.GetRoot(), edge, new NActors::TEvents::TEvPoison()));
 
     auto handle = runtime.GrabEdgeEvent<TEvDescribeOperationResponse>(edge, TDuration::Seconds(5));
     UNIT_ASSERT(handle);

@@ -197,7 +197,7 @@ private:
     )
 
     void Handle(NMetadata::NProvider::TEvPrepareManager::TPtr& ev, const TActorContext& ctx) {
-        ctx.Send(ev->Sender, new NMetadata::NProvider::TEvManagerPrepared(ev->Get()->GetManager()));
+        ctx.Send(ev->Sender, NActors::NewEvent<NMetadata::NProvider::TEvManagerPrepared>(ev->Get()->GetManager()));
     }
 };
 
@@ -315,7 +315,7 @@ private:
         }
         const bool nameKey = Settings.Migration && query.Topic != "0+42";
         Queries.push_back(std::move(query));
-        auto response = MakeHolder<NKqp::TEvKqp::TEvQueryResponse>();
+        auto response = THolder<NKqp::TEvKqp::TEvQueryResponse>(NActors::NewEvent<NKqp::TEvKqp::TEvQueryResponse>());
 
         if (request.GetType() == NKikimrKqp::QUERY_TYPE_SQL_DDL) {
             UNIT_ASSERT_VALUES_EQUAL(ev->Get()->Record.GetUserToken(), NACLib::TSystemUsers::Metadata().SerializeAsString());
@@ -387,7 +387,7 @@ public:
     }
 
     void Bootstrap(const TActorContext& ctx) {
-        ctx.Send(Owner, new TEvTabletPipe::TEvClientConnected(
+        ctx.Send(Owner, NActors::NewEvent<TEvTabletPipe::TEvClientConnected>(
             TabletId, NKikimrProto::ERROR, SelfId(), SelfId(), true, false, 0));
         PassAway();
     }
@@ -412,9 +412,9 @@ public:
     }
 
     void Bootstrap(const TActorContext& ctx) {
-        ctx.Send(Owner, new TEvTabletPipe::TEvClientConnected(
+        ctx.Send(Owner, NActors::NewEvent<TEvTabletPipe::TEvClientConnected>(
             TabletId, NKikimrProto::OK, SelfId(), SelfId(), true, false, 1));
-        ctx.Send(Owner, new TEvTabletPipe::TEvClientDestroyed(TabletId, SelfId(), SelfId()));
+        ctx.Send(Owner, NActors::NewEvent<TEvTabletPipe::TEvClientDestroyed>(TabletId, SelfId(), SelfId()));
         PassAway();
     }
 
@@ -1103,7 +1103,7 @@ Y_UNIT_TEST(RefreshRequest_UpdatesAccessTimeWithoutSecondResult) {
         return TTestActorRuntimeBase::EEventAction::PROCESS;
     });
 
-    env.Runtime.Send(new IEventHandle(actorId, env.Edge, new TEvPartitionChooser::TEvRefreshRequest()));
+    env.Runtime.Send(IEventHandle::Create(actorId, env.Edge, NActors::NewEvent<TEvPartitionChooser::TEvRefreshRequest>()));
 
     TDispatchOptions options;
     options.CustomFinalCondition = [&]() {
@@ -1190,7 +1190,7 @@ Y_UNIT_TEST(MigrationPhase2_LocalHitUpdatesAndRefreshesOnlyLocalRow) {
     const auto& queries = env.Kqp->Queries;
     UNIT_ASSERT_VALUES_EQUAL(queries.size(), 2);
     UNIT_ASSERT_VALUES_EQUAL(queries[1].Tx, "/Root/local-tx");
-    env.Runtime.Send(new IEventHandle(actor, env.Edge, new TEvPartitionChooser::TEvRefreshRequest()));
+    env.Runtime.Send(IEventHandle::Create(actor, env.Edge, NActors::NewEvent<TEvPartitionChooser::TEvRefreshRequest>()));
     TDispatchOptions options;
     options.FinalEvents.emplace_back(NKqp::TEvKqp::TEvQueryResponse::EventType);
     UNIT_ASSERT(env.Runtime.DispatchEvents(options, TDuration::Seconds(1)));
@@ -1277,7 +1277,7 @@ Y_UNIT_TEST(MigrationPhase1_LocalHitUpdatesAccessTimeAndRefreshesBoth) {
     });
     // Wait for the replies to reach the chooser, not just for KQP to receive UPDATEs.
     const ui32 updatesBeforeRefresh = env.Kqp->UpdateRequests;
-    env.Runtime.Send(new IEventHandle(actor, env.Edge, new TEvPartitionChooser::TEvRefreshRequest()));
+    env.Runtime.Send(IEventHandle::Create(actor, env.Edge, NActors::NewEvent<TEvPartitionChooser::TEvRefreshRequest>()));
     TDispatchOptions options;
     options.CustomFinalCondition = [&]() {
         return refreshResponses >= 2;
@@ -1294,7 +1294,7 @@ Y_UNIT_TEST(MigrationPhase1_LocalHitUpdatesAccessTimeAndRefreshesBoth) {
     UNIT_ASSERT_VALUES_EQUAL(queries[3].AccessTime, queries[4].AccessTime);
     env.Runtime.AdvanceCurrentTime(TDuration::Seconds(1));
     const ui64 nextAccessTime = env.Runtime.GetCurrentTime().MilliSeconds();
-    env.Runtime.Send(new IEventHandle(actor, env.Edge, new TEvPartitionChooser::TEvRefreshRequest()));
+    env.Runtime.Send(IEventHandle::Create(actor, env.Edge, NActors::NewEvent<TEvPartitionChooser::TEvRefreshRequest>()));
     options.CustomFinalCondition = [&]() { return refreshResponses >= 4; };
     env.Runtime.DispatchEvents(options, TDuration::Seconds(1));
     UNIT_ASSERT_VALUES_EQUAL(queries.size(), 7);
@@ -1398,7 +1398,7 @@ Y_UNIT_TEST(MigrationPhase1_ExistingLocalTableWaitsForAclBeforeSelect) {
 
     auto response = MakeHolder<TEvTxUserProxy::TEvProposeTransactionStatus>(TEvTxUserProxy::TResultStatus::ExecComplete);
     response->Record.SetSchemeShardStatus(NKikimrScheme::StatusSuccess);
-    env.Runtime.Send(new IEventHandle(env.Acl->PendingSender, env.Edge, response.Release()));
+    env.Runtime.Send(IEventHandle::Create(env.Acl->PendingSender, env.Edge, response.Release()));
     UNIT_ASSERT(env.WaitResult());
     UNIT_ASSERT(!env.Kqp->Queries.empty());
     UNIT_ASSERT_VALUES_EQUAL(env.Acl->Requests.size(), 1);
@@ -1469,7 +1469,7 @@ Y_UNIT_TEST(MigrationPhase1_MissingLocalTableWaitsForAclAndRetries) {
 
     auto response = MakeHolder<TEvTxUserProxy::TEvProposeTransactionStatus>(TEvTxUserProxy::TResultStatus::ExecComplete);
     response->Record.SetSchemeShardStatus(NKikimrScheme::StatusSuccess);
-    env.Runtime.Send(new IEventHandle(env.Acl->PendingSender, env.Edge, response.Release()));
+    env.Runtime.Send(IEventHandle::Create(env.Acl->PendingSender, env.Edge, response.Release()));
     auto result = env.WaitResult();
     UNIT_ASSERT(result);
     UNIT_ASSERT_VALUES_EQUAL(result->PartitionId, 1);
@@ -1498,7 +1498,7 @@ Y_UNIT_TEST(MigrationPhase1_LocalDatabaseWithBacktickUsesRelativeSqlPaths) {
     UNIT_ASSERT(env.WaitResult());
 
     const ui32 updatesBeforeRefresh = env.Kqp->UpdateRequests;
-    env.Runtime.Send(new IEventHandle(actor, env.Edge, new TEvPartitionChooser::TEvRefreshRequest()));
+    env.Runtime.Send(IEventHandle::Create(actor, env.Edge, NActors::NewEvent<TEvPartitionChooser::TEvRefreshRequest>()));
     TDispatchOptions options;
     options.CustomFinalCondition = [&]() { return env.Kqp->UpdateRequests >= updatesBeforeRefresh + 2; };
     env.Runtime.DispatchEvents(options, TDuration::Seconds(1));

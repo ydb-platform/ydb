@@ -46,7 +46,7 @@ namespace {
                     entry.TableId = {};
                     response->ResultSet.push_back(entry);
                 }
-                Send(ev->Sender, MakeHolder<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(response.release()));
+                Send(ev->Sender, NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(response.release()));
             }
 
             void Handle(TEvReplyTopicNotFound::TPtr&, const TActorContext&) {
@@ -153,8 +153,8 @@ namespace {
                     topicData.PartitionData.push_back(partitionData);
                 }
                 message->TopicData.push_back(topicData);
-                auto event = MakeHolder<TEvKafka::TEvProduceRequest>(0, NKafka::TMessagePtr<NKafka::TProduceRequestData>(recordsBuffer, message));
-                Ctx->Runtime->SingleSys()->Send(new IEventHandle(ActorId, Ctx->Edge, event.Release()));
+                Ctx->Runtime->SingleSys()->Send(IEventHandle::Create(ActorId, Ctx->Edge,
+                    NActors::NewEvent<TEvKafka::TEvProduceRequest>(0, NKafka::TMessagePtr<NKafka::TProduceRequestData>(recordsBuffer, message))));
             }
 
             void AssertCorrectOptsInPartitionWriter(const TActorId& writerId, const TProducerInstanceId& producerInstanceId, const TMaybe<TString>& transactionalId) {
@@ -181,8 +181,8 @@ namespace {
             }
 
             void SetSchemeCacheReplyTopicNotFound() {
-                auto ev = std::make_unique<TDummySchemeCacheActor::TEvReplyTopicNotFound>();
-                Ctx->Runtime->SingleSys()->Send(new IEventHandle(MakeSchemeCacheID(), Ctx->Edge, ev.release()));
+                Ctx->Runtime->SingleSys()->Send(IEventHandle::Create(MakeSchemeCacheID(), Ctx->Edge,
+                    NActors::NewEvent<TDummySchemeCacheActor::TEvReplyTopicNotFound>()));
             }
 
             NSchemeCache::TDescribeResult::TPtr MakeDescribeResult(
@@ -206,14 +206,14 @@ namespace {
             }
 
             void SendWatchNotifyUpdated(NSchemeCache::TDescribeResult::TCPtr result) {
-                auto ev = MakeHolder<TEvTxProxySchemeCache::TEvWatchNotifyUpdated>(
-                    0, TopicPath, TPathId{}, std::move(result));
-                Ctx->Runtime->SingleSys()->Send(new IEventHandle(ActorId, Ctx->Edge, ev.Release()));
+                Ctx->Runtime->SingleSys()->Send(IEventHandle::Create(ActorId, Ctx->Edge,
+                    NActors::NewEvent<TEvTxProxySchemeCache::TEvWatchNotifyUpdated>(
+                        0, TopicPath, TPathId{}, std::move(result))));
             }
 
             void SendWatchNotifyDeleted() {
-                auto ev = MakeHolder<TEvTxProxySchemeCache::TEvWatchNotifyDeleted>(0, TopicPath, TPathId{});
-                Ctx->Runtime->SingleSys()->Send(new IEventHandle(ActorId, Ctx->Edge, ev.Release()));
+                Ctx->Runtime->SingleSys()->Send(IEventHandle::Create(ActorId, Ctx->Edge,
+                    NActors::NewEvent<TEvTxProxySchemeCache::TEvWatchNotifyDeleted>(0, TopicPath, TPathId{})));
             }
 
             THolder<NKafka::TEvKafka::TEvResponse> GrabProduceResponse() {
@@ -351,7 +351,7 @@ namespace {
                     writeRequestsCounter++;
                 } else if (auto* event = input->CastAsLocal<TEvPersQueue::TEvRequest>()) {
                     if (event->Record.GetPartitionRequest().HasCmdReserveBytes()) {
-                        Ctx->Runtime->Send(new IEventHandle(firstWriteRequestReceiver, input->Sender, CreateMissingSupPartitionErrorResponse(event->Record.GetPartitionRequest().GetCookie()).Release()));
+                        Ctx->Runtime->Send(IEventHandle::Create(firstWriteRequestReceiver, input->Sender, CreateMissingSupPartitionErrorResponse(event->Record.GetPartitionRequest().GetCookie()).Release()));
                         return TTestActorRuntimeBase::EEventAction::DROP;
                     }
                 } else if (input->CastAsLocal<TEvents::TEvPoison>()) {
@@ -433,7 +433,7 @@ namespace {
             record.SetErrorCode(::NPersQueue::NErrorCode::EErrorCode::KAFKA_TRANSACTION_MISSING_SUPPORTIVE_PARTITION);
             record.MutablePartitionResponse()->SetCookie(writes[0].Cookie);
             auto ev = MakeHolder<TEvPartitionWriter::TEvWriteResponse>("", "", std::move(record));
-            Ctx->Runtime->Send(new IEventHandle(writes[0].ProduceActor, Ctx->Edge, ev.Release()));
+            Ctx->Runtime->Send(IEventHandle::Create(writes[0].ProduceActor, Ctx->Edge, ev.Release()));
 
             auto response = GrabProduceResponse();
             UNIT_ASSERT_VALUES_EQUAL(response->ErrorCode, NKafka::EKafkaErrors::UNKNOWN_TOPIC_OR_PARTITION);
@@ -507,7 +507,7 @@ namespace {
 
             Ctx->Runtime->AdvanceCurrentTime(TDuration::Seconds(31));
 
-            Ctx->Runtime->SingleSys()->Send(new IEventHandle(ActorId, Ctx->Edge, new TEvKafka::TEvWakeup()));
+            Ctx->Runtime->SingleSys()->Send(IEventHandle::Create(ActorId, Ctx->Edge, NActors::NewEvent<TEvKafka::TEvWakeup>()));
 
             auto response = Ctx->Runtime->GrabEdgeEvent<NKafka::TEvKafka::TEvResponse>();
 
@@ -543,7 +543,7 @@ namespace {
             UNIT_ASSERT(Ctx->Runtime->DispatchEvents(options));
 
             Ctx->Runtime->AdvanceCurrentTime(TDuration::Seconds(31));
-            Ctx->Runtime->SingleSys()->Send(new IEventHandle(ActorId, Ctx->Edge, new TEvKafka::TEvWakeup()));
+            Ctx->Runtime->SingleSys()->Send(IEventHandle::Create(ActorId, Ctx->Edge, NActors::NewEvent<TEvKafka::TEvWakeup>()));
 
             auto response = GrabProduceResponse();
             const auto produceResponse = std::dynamic_pointer_cast<NKafka::TProduceResponseData>(response->Response);
@@ -587,7 +587,7 @@ namespace {
             UNIT_ASSERT(Ctx->Runtime->DispatchEvents(options));
 
             Ctx->Runtime->AdvanceCurrentTime(TDuration::Seconds(31));
-            Ctx->Runtime->SingleSys()->Send(new IEventHandle(ActorId, Ctx->Edge, new TEvKafka::TEvWakeup()));
+            Ctx->Runtime->SingleSys()->Send(IEventHandle::Create(ActorId, Ctx->Edge, NActors::NewEvent<TEvKafka::TEvWakeup>()));
 
             auto response = GrabProduceResponse();
             const auto produceResponse = std::dynamic_pointer_cast<NKafka::TProduceResponseData>(response->Response);
@@ -615,8 +615,8 @@ namespace {
             auto observer = [&](TAutoPtr<IEventHandle>& input) {
                 if (input->CastAsLocal<TEvPartitionWriter::TEvWriteRequest>()) {
                     if (writeRequestsCounter++ == 0) {
-                        auto r = std::make_unique<TEvPartitionWriter::TEvDisconnected>(TEvPartitionWriter::TEvWriteResponse::EErrorCode::InternalError);
-                        Ctx->Runtime->Send(new IEventHandle(input->Sender, input->Recipient, r.release()));
+                        Ctx->Runtime->Send(IEventHandle::Create(input->Sender, input->Recipient,
+                            NActors::NewEvent<TEvPartitionWriter::TEvDisconnected>(TEvPartitionWriter::TEvWriteResponse::EErrorCode::InternalError)));
                         return TTestActorRuntimeBase::EEventAction::DROP;
                     }
                 } else if (input->CastAsLocal<TEvents::TEvPoison>()) {
@@ -671,7 +671,7 @@ namespace {
                 TEvPartitionWriter::TEvWriteResponse::EErrorCode::InternalError,
                 "test write error",
                 std::move(record));
-            Ctx->Runtime->Send(new IEventHandle(writes[0].ProduceActor, Ctx->Edge, ev.Release()));
+            Ctx->Runtime->Send(IEventHandle::Create(writes[0].ProduceActor, Ctx->Edge, ev.Release()));
 
             auto response = GrabProduceResponse();
             UNIT_ASSERT_VALUES_EQUAL(response->ErrorCode, NKafka::EKafkaErrors::UNKNOWN_SERVER_ERROR);

@@ -264,10 +264,10 @@ auto BreakFirstLocationForward(NActors::TTestActorRuntime& runtime, size_t& brok
             ++broken;
             const ui64 tabletId = ev->Get()->TabletId;
             const ui64 subscribeCookie = ev->Get()->Options.SubscribeCookie;
-            rt->Send(new IEventHandle(
+            rt->Send(IEventHandle::Create(
                 ev->Sender,
                 ev->Recipient,
-                new TEvPipeCache::TEvDeliveryProblem(tabletId, true /*notDelivered*/),
+                NActors::NewEvent<TEvPipeCache::TEvDeliveryProblem>(tabletId, true /*notDelivered*/),
                 0,
                 subscribeCookie));
             ev.Reset();
@@ -290,7 +290,7 @@ auto InjectFalseLocationStatusOnce(NActors::TTestActorRuntime& runtime, size_t& 
             ++injected;
             auto* response = new TEvPersQueue::TEvGetPartitionsLocationResponse();
             response->Record.SetStatus(false);
-            rt->Send(new IEventHandle(ev->Sender, ev->Recipient, response));
+            rt->Send(IEventHandle::Create(ev->Sender, ev->Recipient, response));
             ev.Reset();
         });
 }

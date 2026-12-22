@@ -159,7 +159,7 @@ struct TConsumerEnv {
 
         auto kvReq = Runtime.GrabEdgeEvent<TEvKeyValue::TEvRequest>(TDuration::Seconds(5));
         UNIT_ASSERT(kvReq);
-        Runtime.Send(new IEventHandle(Consumer, Tablet, MakeEmptySnapshotResponse(kvReq->Record.GetCookie()).Release()));
+        Runtime.Send(IEventHandle::Create(Consumer, Tablet, MakeEmptySnapshotResponse(kvReq->Record.GetCookie()).Release()));
         Runtime.DispatchEvents();
         UNIT_ASSERT_VALUES_EQUAL(Forwards.size(), 2u);
     }
@@ -191,7 +191,7 @@ Y_UNIT_TEST(ErrorResponseRetriesBlacklistByPartitionId) {
     TConsumerEnv env;
     const size_t before = env.Forwards.size();
 
-    env.Runtime.Send(new IEventHandle(
+    env.Runtime.Send(IEventHandle::Create(
         env.Consumer,
         TActorId(),
         new TEvPQ::TEvMLPErrorResponse(1, Ydb::StatusIds::SCHEME_ERROR, "Partition 1 not found")));
@@ -208,7 +208,7 @@ Y_UNIT_TEST(UnknownPartitionErrorDoesNotVerify) {
     TConsumerEnv env;
     const size_t before = env.Forwards.size();
 
-    env.Runtime.Send(new IEventHandle(
+    env.Runtime.Send(IEventHandle::Create(
         env.Consumer,
         TActorId(),
         new TEvPQ::TEvMLPErrorResponse(99, Ydb::StatusIds::SCHEME_ERROR, "Consumer 'mlp-consumer' does not exist")));
@@ -225,10 +225,10 @@ Y_UNIT_TEST(DeliveryProblemRetriesBlacklistByCookie) {
     UNIT_ASSERT(child2);
 
     const size_t before = env.Forwards.size();
-    env.Runtime.Send(new IEventHandle(
+    env.Runtime.Send(IEventHandle::Create(
         env.Consumer,
         TActorId(),
-        new TEvPipeCache::TEvDeliveryProblem(child2->TabletId, true),
+        NActors::NewEvent<TEvPipeCache::TEvDeliveryProblem>(child2->TabletId, true),
         0,
         child2->Cookie));
     env.Runtime.DispatchEvents();
@@ -264,7 +264,7 @@ Y_UNIT_TEST(MlpRequestsWaitForConfigThenDeliver) {
     holdKv = true;
     RebootTablet(*tc.Runtime, tc.TabletId, tc.Edge);
 
-    ForwardToTablet(*tc.Runtime, tc.TabletId, tc.Edge, new TEvPQ::TEvGetMLPConsumerStateRequest(
+    ForwardToTablet(*tc.Runtime, tc.TabletId, tc.Edge, NActors::NewEvent<TEvPQ::TEvGetMLPConsumerStateRequest>(
         "topic", kConsumer, 0));
     tc.Runtime->DispatchEvents(TDispatchOptions(), TDuration::MilliSeconds(50));
 
@@ -280,7 +280,7 @@ Y_UNIT_TEST(MlpRequestsWaitForConfigThenDeliver) {
     UNIT_ASSERT(response);
     UNIT_ASSERT_VALUES_EQUAL(response->Config.GetName(), kConsumer);
 
-    ForwardToTablet(*tc.Runtime, tc.TabletId, tc.Edge, new TEvPQ::TEvGetMLPConsumerStateRequest(
+    ForwardToTablet(*tc.Runtime, tc.TabletId, tc.Edge, NActors::NewEvent<TEvPQ::TEvGetMLPConsumerStateRequest>(
         "topic", kConsumer, 99));
     auto unknown = tc.Runtime->GrabEdgeEvent<TEvPQ::TEvMLPErrorResponse>(TDuration::Seconds(10));
     UNIT_ASSERT(unknown);

@@ -123,7 +123,7 @@ void TPartitionWriterCacheActorFixture::SetupEventObserver()
                 // If a request comes from TPartitionWriter, then we emulate the response from KQP.
                 // TPartitionWriter only needs a couple of fields
                 //
-                auto response = std::make_unique<NKqp::TEvKqp::TEvQueryResponse>();
+                auto response = NActors::MakeEventUnique<NKqp::TEvKqp::TEvQueryResponse>();
                 response->Record.SetYdbStatus(Ydb::StatusIds::SUCCESS);
                 NPQ::SetWriteId(*response->Record.MutableResponse()->MutableTopicOperations(),
                                 NPQ::TWriteId(0, NextWriteId++));
@@ -142,12 +142,12 @@ void TPartitionWriterCacheActorFixture::SendTxWriteRequest(const TActorId& recip
                                                            const TSendTxWriteRequestParams& params)
 {
     auto write =
-        std::make_unique<NPQ::TEvPartitionWriter::TEvTxWriteRequest>(params.SessionId, params.TxId,
+        NActors::MakeEventUnique<NPQ::TEvPartitionWriter::TEvTxWriteRequest>(params.SessionId, params.TxId,
                                                                      MakeHolder<NPQ::TEvPartitionWriter::TEvWriteRequest>(params.Cookie));
     auto* w = write->Request->Record.MutablePartitionRequest()->AddCmdWrite();
     Y_UNUSED(w);
 
-    Ctx->Runtime->Send(new IEventHandle(
+    Ctx->Runtime->Send(IEventHandle::Create(
         recipient,
         Ctx->Edge,
         write.release(),
@@ -189,7 +189,7 @@ void TPartitionWriterCacheActorFixture::EnsureNoDisconnected()
 
 void TPartitionWriterCacheActorFixture::CompleteDelayedGetOwnership()
 {
-    Ctx->Runtime->Send(PQTablet->SelfId(), Ctx->Edge, new TPQTabletMock::TEvCompleteDelayedGetOwnership(), 0, true);
+    Ctx->Runtime->Send(PQTablet->SelfId(), Ctx->Edge, NActors::NewEvent<TPQTabletMock::TEvCompleteDelayedGetOwnership>(), 0, true);
 }
 
 void TPartitionWriterCacheActorFixture::WaitForPartitionWriterOps(const TWaitForPartitionWriterOpsParams& params)

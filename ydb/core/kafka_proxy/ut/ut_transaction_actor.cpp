@@ -47,7 +47,7 @@ namespace {
             void ReleaseHeldCommit(TTestActorRuntime& runtime) {
                 Y_ABORT_UNLESS(HeldCommitSender.Defined());
                 auto response = MakeStatusResponse(CommitStatus);
-                runtime.Send(new IEventHandle(
+                runtime.Send(IEventHandle::Create(
                     *HeldCommitSender,
                     SelfId(),
                     response.Release(),
@@ -72,7 +72,7 @@ namespace {
                 if (ReturnSuccessOnCreateSession) {
                     response->Record.MutableResponse()->SetSessionId("123");
                 }
-                Send(new IEventHandle(ev->Sender, ctx.SelfID, response.Release(), 0, ev->Cookie));
+                Send(IEventHandle::Create(ev->Sender, ctx.SelfID, response.Release(), 0, ev->Cookie));
             }
 
             void Handle(NKqp::TEvKqp::TEvQueryRequest::TPtr& ev, const TActorContext& ctx) {
@@ -94,7 +94,7 @@ namespace {
                     Cout << "Sending response on select from dummy kqp" << Endl;
                     response = MakeResponseOnSelectFromKqp();
                 }
-                Send(new IEventHandle(
+                Send(IEventHandle::Create(
                     ev->Sender,
                     ctx.SelfID,
                     response.Release(),
@@ -104,13 +104,13 @@ namespace {
             }
 
             THolder<NKqp::TEvKqp::TEvQueryResponse> MakeStatusResponse(Ydb::StatusIds::StatusCode status) {
-                auto response = MakeHolder<NKqp::TEvKqp::TEvQueryResponse>();
+                auto response = THolder<NKqp::TEvKqp::TEvQueryResponse>(NActors::NewEvent<NKqp::TEvKqp::TEvQueryResponse>());
                 response->Record.SetYdbStatus(status);
                 return response;
             }
 
             THolder<NKqp::TEvKqp::TEvQueryResponse> MakeResponseOnSelectFromKqp() {
-                auto response = MakeHolder<NKqp::TEvKqp::TEvQueryResponse>();
+                auto response = THolder<NKqp::TEvKqp::TEvQueryResponse>(NActors::NewEvent<NKqp::TEvKqp::TEvQueryResponse>());
                 NKikimrKqp::TEvQueryResponse record;
 
                 record.SetYdbStatus(Ydb::StatusIds::SUCCESS);
@@ -282,9 +282,9 @@ namespace {
                     }
                     message->Topics.push_back(topic);
                 }
-                auto event = MakeHolder<NKafka::TEvKafka::TEvAddPartitionsToTxnRequest>(correlationId, NKafka::TMessagePtr<NKafka::TAddPartitionsToTxnRequestData>({}, message), Ctx->Edge, Database, Database);
+                auto event = THolder<NKafka::TEvKafka::TEvAddPartitionsToTxnRequest>(NActors::NewEvent<NKafka::TEvKafka::TEvAddPartitionsToTxnRequest>(correlationId, NKafka::TMessagePtr<NKafka::TAddPartitionsToTxnRequestData>({}, message), Ctx->Edge, Database, Database));
 
-                Ctx->Runtime->SingleSys()->Send(new IEventHandle(ActorId, Ctx->Edge, event.Release()));
+                Ctx->Runtime->SingleSys()->Send(IEventHandle::Create(ActorId, Ctx->Edge, event.Release()));
 
                 return Ctx->Runtime->GrabEdgeEvent<NKafka::TEvKafka::TEvResponse>();
             }
@@ -295,14 +295,14 @@ namespace {
                 message->ProducerId = ProducerId;
                 message->ProducerEpoch = ProducerEpoch;
                 message->GroupId = groupId;
-                auto event = MakeHolder<NKafka::TEvKafka::TEvAddOffsetsToTxnRequest>(
+                auto event = THolder<NKafka::TEvKafka::TEvAddOffsetsToTxnRequest>(NActors::NewEvent<NKafka::TEvKafka::TEvAddOffsetsToTxnRequest>(
                     correlationId,
                     NKafka::TMessagePtr<NKafka::TAddOffsetsToTxnRequestData>({}, message),
                     Ctx->Edge,
                     Database,
-                    Database);
+                    Database));
 
-                Ctx->Runtime->SingleSys()->Send(new IEventHandle(ActorId, Ctx->Edge, event.Release()));
+                Ctx->Runtime->SingleSys()->Send(IEventHandle::Create(ActorId, Ctx->Edge, event.Release()));
 
                 return Ctx->Runtime->GrabEdgeEvent<NKafka::TEvKafka::TEvResponse>();
             }
@@ -325,9 +325,9 @@ namespace {
                     }
                     message->Topics.push_back(topic);
                 }
-                auto event = MakeHolder<NKafka::TEvKafka::TEvTxnOffsetCommitRequest>(correlationId, NKafka::TMessagePtr<NKafka::TTxnOffsetCommitRequestData>({}, message), Ctx->Edge, Database, Database);
+                auto event = THolder<NKafka::TEvKafka::TEvTxnOffsetCommitRequest>(NActors::NewEvent<NKafka::TEvKafka::TEvTxnOffsetCommitRequest>(correlationId, NKafka::TMessagePtr<NKafka::TTxnOffsetCommitRequestData>({}, message), Ctx->Edge, Database, Database));
 
-                Ctx->Runtime->SingleSys()->Send(new IEventHandle(ActorId, Ctx->Edge, event.Release()));
+                Ctx->Runtime->SingleSys()->Send(IEventHandle::Create(ActorId, Ctx->Edge, event.Release()));
 
                 return Ctx->Runtime->GrabEdgeEvent<NKafka::TEvKafka::TEvResponse>();
             }
@@ -338,15 +338,15 @@ namespace {
                 message->ProducerId = ProducerId;
                 message->ProducerEpoch = ProducerEpoch;
                 message->Committed = commit;
-                auto event = MakeHolder<NKafka::TEvKafka::TEvEndTxnRequest>(
+                auto event = THolder<NKafka::TEvKafka::TEvEndTxnRequest>(NActors::NewEvent<NKafka::TEvKafka::TEvEndTxnRequest>(
                     correlationId,
                     NKafka::TMessagePtr<NKafka::TEndTxnRequestData>({}, message),
                     Ctx->Edge,
                     Database,
                     Database,
-                    enableKafkaServerlessTransactionsFlag);
+                    enableKafkaServerlessTransactionsFlag));
 
-                Ctx->Runtime->SingleSys()->Send(new IEventHandle(ActorId, Ctx->Edge, event.Release()));
+                Ctx->Runtime->SingleSys()->Send(IEventHandle::Create(ActorId, Ctx->Edge, event.Release()));
             }
 
             THolder<NKafka::TEvKafka::TEvResponse> SendEndTxnRequest(bool commit = false, ui64 correlationId = 0) {
@@ -355,7 +355,7 @@ namespace {
             }
 
             void SendPoisonPill() {
-                Ctx->Runtime->SingleSys()->Send(new IEventHandle(ActorId, Ctx->Edge, new NActors::TEvents::TEvPoison()));
+                Ctx->Runtime->SingleSys()->Send(IEventHandle::Create(ActorId, Ctx->Edge, new NActors::TEvents::TEvPoison()));
             }
 
             void PrepareHeldCommit(ui32& endTxnSeen) {

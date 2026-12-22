@@ -130,7 +130,7 @@ NKikimrSchemeOp::TPersQueueGroupDescription NavigatePqGroup(
     navigate->ResultSet.push_back(std::move(entry));
 
     runtime.Send(MakeSchemeCacheID(), edge,
-        new TEvTxProxySchemeCache::TEvNavigateKeySet(navigate.release()),
+        NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySet>(navigate.release()),
         0, true);
     auto response = runtime.GrabEdgeEvent<TEvTxProxySchemeCache::TEvNavigateKeySetResult>();
     UNIT_ASSERT(response);
@@ -1824,7 +1824,7 @@ Y_UNIT_TEST(DispatchFailureDuringGrpcShutdown) {
         ythrow NActors::TSchedulingLimitReachedException(100'000);
     });
     const auto edge = runtime.AllocateEdgeActor();
-    runtime.Schedule(new IEventHandle(edge, edge, new NActors::TEvents::TEvWakeup()),
+    runtime.Schedule(IEventHandle::Create(edge, edge, NActors::NewEvent<NActors::TEvents::TEvWakeup>()),
                      TDuration::MicroSeconds(1));
 
     UNIT_ASSERT_EXCEPTION(TearDownGrpcAndServer(env), NActors::TSchedulingLimitReachedException);

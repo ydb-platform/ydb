@@ -163,7 +163,7 @@ public:
 
 private:
     void HandleDeferredDestinationUpsert(TEvPartitionWriter::TEvRequestDeferredDestinationUpsert::TPtr&) {
-        auto* result = new TEvPartitionWriter::TEvDeferredDestinationUpsertResult;
+        auto* result = NActors::NewEvent<TEvPartitionWriter::TEvDeferredDestinationUpsertResult>();
         result->Success = true;
         Send(WriterId, result);
     }
@@ -2660,7 +2660,7 @@ Y_UNIT_TEST_F(Ignore_Late_TransactionCompleted_For_Unknown_WriteId, TPQTabletFix
 {
     PQTabletPrepare({.partitions=1}, {}, *Ctx);
 
-    SendToPipe(Ctx->Edge, new TEvPQ::TEvTransactionCompleted(TWriteId(0, 3)));
+    SendToPipe(Ctx->Edge, NActors::NewEvent<TEvPQ::TEvTransactionCompleted>(TWriteId(0, 3)));
 
     AssertTabletIsAlive();
 }
@@ -3120,7 +3120,7 @@ Y_UNIT_TEST_F(TEvReadSet_For_A_Non_Existent_Tablet, TPQTabletFixture)
             if (r.GetTabletSource() == Ctx->TabletId) {
                 runtime.Send(event->Sender,
                              Ctx->Edge,
-                             new TEvTabletPipe::TEvClientConnected(mockTabletId,
+                             NActors::NewEvent<TEvTabletPipe::TEvClientConnected>(mockTabletId,
                                                                    NKikimrProto::ERROR,
                                                                    event->Sender,
                                                                    TActorId(),
@@ -4145,7 +4145,7 @@ Y_UNIT_TEST_F(Kafka_Transaction_Supportive_Partitions_Should_Be_Deleted_After_Ti
     ui64 kafkaTxnTimeoutMs = Ctx->Runtime->GetAppData(0).KafkaProxyConfig.GetTransactionTimeoutMs()
         + KAFKA_TRANSACTION_DELETE_DELAY_MS;
     Ctx->Runtime->AdvanceCurrentTime(TDuration::MilliSeconds(kafkaTxnTimeoutMs + 1));
-    SendToPipe(Ctx->Edge, MakeHolder<TEvents::TEvWakeup>().Release());
+    SendToPipe(Ctx->Edge, NActors::NewEvent<TEvents::TEvWakeup>());
 
     // wait till supportive partition for this kafka transaction is deleted
     WaitForExactSupportivePartitionsCount(0);
@@ -4171,7 +4171,7 @@ Y_UNIT_TEST_F(Kafka_Transaction_Supportive_Partitions_Should_Be_Deleted_With_Del
     ui64 kafkaTxnTimeoutMs = Ctx->Runtime->GetAppData(0).KafkaProxyConfig.GetTransactionTimeoutMs()
         + KAFKA_TRANSACTION_DELETE_DELAY_MS;
     Ctx->Runtime->AdvanceCurrentTime(TDuration::MilliSeconds(kafkaTxnTimeoutMs + 1));
-    SendToPipe(Ctx->Edge, MakeHolder<TEvents::TEvWakeup>().Release());
+    SendToPipe(Ctx->Edge, NActors::NewEvent<TEvents::TEvWakeup>());
     TAutoPtr<TEvPQ::TEvDeletePartitionDone> deleteDoneEvent;
     bool seenEvent = false;
     // add observer for TEvPQ::TEvDeletePartitionDone request and skip it
@@ -4212,7 +4212,7 @@ Y_UNIT_TEST_F(Non_Kafka_Transaction_Supportive_Partitions_Should_Not_Be_Deleted_
     ui64 kafkaTxnTimeoutMs = Ctx->Runtime->GetAppData(0).KafkaProxyConfig.GetTransactionTimeoutMs()
         + KAFKA_TRANSACTION_DELETE_DELAY_MS;
     Ctx->Runtime->AdvanceCurrentTime(TDuration::MilliSeconds(kafkaTxnTimeoutMs + 1));
-    SendToPipe(Ctx->Edge, MakeHolder<TEvents::TEvWakeup>().Release());
+    SendToPipe(Ctx->Edge, NActors::NewEvent<TEvents::TEvWakeup>());
 
     // wait till supportive partition for this kafka transaction is deleted
     auto txInfo3 = WaitForExactTxWritesCount(1);
@@ -4246,7 +4246,7 @@ Y_UNIT_TEST_F(In_Kafka_Txn_Only_Supportive_Partitions_That_Exceeded_Timeout_Shou
     Ctx->Runtime->AdvanceCurrentTime(TDuration::MilliSeconds(
         Ctx->Runtime->GetAppData(0).KafkaProxyConfig.GetTransactionTimeoutMs() + testTimeAdvanceMs + 1));
     // trigger expired transactions cleanup
-    SendToPipe(Ctx->Edge, MakeHolder<TEvents::TEvWakeup>().Release());
+    SendToPipe(Ctx->Edge, NActors::NewEvent<TEvents::TEvWakeup>());
 
     // wait till supportive partition for first kafka transaction is deleted
     WaitForExactSupportivePartitionsCount(1);
@@ -5484,20 +5484,13 @@ void TPQTabletFixture::SendAcquireExclusiveLock()
 
     Ctx->Runtime->Send(ReadQuoter->Quoter,
                        Ctx->Edge,
-                       new TEvPQ::TEvAcquireExclusiveLock());
+                       NActors::NewEvent<TEvPQ::TEvAcquireExclusiveLock>());
 }
-
-class TEvReadTestEventHandle: public NActors::IEventHandle {
-public:
-    TEvReadTestEventHandle(THolder<TEvPQ::TEvRead>&& event, const TActorId& sender)
-        : NActors::IEventHandle(TActorId{}, sender, event.Release())
-    {}
-};
 
 void TPQTabletFixture::SendAcquireReadQuota(ui64 cookie, const TActorId& sender) {
     EnsureReadQuoterExists();
 
-    auto request = MakeHolder<TEvPQ::TEvRead>(
+    auto request = THolder<TEvPQ::TEvRead>(NActors::NewEvent<TEvPQ::TEvRead>(
         cookie,
         0, // offset
         99999, // lastOffset
@@ -5513,11 +5506,11 @@ void TPQTabletFixture::SendAcquireReadQuota(ui64 cookie, const TActorId& sender)
         "", // clientDC
         false, // externalOperation
         TActorId{} // pipeClient
-    );
-    auto handle = new TEvReadTestEventHandle(std::move(request), sender);
+    ));
+    auto handle = NActors::IEventHandle::Create({}, sender, request.Release());
     Ctx->Runtime->Send(ReadQuoter->Quoter,
                        Ctx->Edge,
-                       new TEvPQ::TEvRequestQuota(cookie, handle));
+                       NActors::NewEvent<TEvPQ::TEvRequestQuota>(cookie, handle));
 }
 
 void TPQTabletFixture::SendReadQuotaConsumed(ui64 cookie)
@@ -5526,7 +5519,7 @@ void TPQTabletFixture::SendReadQuotaConsumed(ui64 cookie)
 
     Ctx->Runtime->Send(ReadQuoter->Quoter,
                        Ctx->Edge,
-                       new TEvPQ::TEvConsumed(1024, 0, cookie, "client"));
+                       NActors::NewEvent<TEvPQ::TEvConsumed>(1024, 0, cookie, "client"));
 }
 
 void TPQTabletFixture::SendReleaseExclusiveLock()
@@ -5535,7 +5528,7 @@ void TPQTabletFixture::SendReleaseExclusiveLock()
 
     Ctx->Runtime->Send(ReadQuoter->Quoter,
                        Ctx->Edge,
-                       new TEvPQ::TEvReleaseExclusiveLock());
+                       NActors::NewEvent<TEvPQ::TEvReleaseExclusiveLock>());
 }
 
 void TPQTabletFixture::WaitExclusiveLockAcquired()
@@ -5570,7 +5563,7 @@ void TPQTabletFixture::EnsureReadQuoterExists()
                                                                      1234567890, // TabletId
                                                                      ReadQuoter->Counters));
     Ctx->Runtime->EnableScheduleForActor(ReadQuoter->Quoter);
-    Ctx->Runtime->Send(ReadQuoter->Quoter, TActorId{}, new TEvents::TEvBootstrap());
+    Ctx->Runtime->Send(ReadQuoter->Quoter, TActorId{}, NActors::NewEvent<TEvents::TEvBootstrap>());
     //Ctx->Runtime->DispatchEvents();
 }
 

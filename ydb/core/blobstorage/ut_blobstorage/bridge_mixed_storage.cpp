@@ -309,6 +309,12 @@ Y_UNIT_TEST_SUITE(BridgeMixedStorage) {
         checker.Write(ordinary);
         checker.Write(bridged);
 
+        // Pool creation and writes can finish before distconf commits the initial config.
+        WaitUntil(env, [&] {
+            const auto config = QueryStorageConfig(env);
+            return config.GetGeneration() != 0 && config.GetClusterState().PerPileStateSize() == 3;
+        }, "automatic bootstrap of all three piles");
+
         auto disconnect = [&](ui32 pile) {
             // Like BridgeFailover, pause the test bootstrapper's immediate retries
             // while distconf commits the state that makes static storage available again.

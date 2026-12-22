@@ -789,12 +789,32 @@ public:
         const ui64 buildId = request.GetId();
         const ui64 seqNoGeneration = request.GetSeqNoGeneration();
         const ui64 seqNoRound = request.GetSeqNoRound();
-
-        NIceDb::TNiceDb db(txc.DB);
+        const TScanRecord::TSeqNo requested = {seqNoGeneration, seqNoRound};
 
         const auto& scans = Self->BuildIndexScanManager.GetScans();
         if (const auto* old = scans.FindPtr(buildId)) {
-            if (old->SeqNoGeneration != seqNoGeneration || old->SeqNoRound != seqNoRound) {
+            const TScanRecord::TSeqNo current = {old->SeqNoGeneration, old->SeqNoRound};
+            if (requested < current) {
+                return true;
+            }
+            if (requested == current
+                && old->ResponseType == static_cast<ui32>(EBuildIndexEventType::SecondaryIndexResponseFinal))
+            {
+                // PersistAdd would clear this retained result. Keep a snapshot and reply from
+                // Complete(), after preceding writes have committed.
+                ReplayedFinalResponse = MakeHolder<TEvDataShard::TEvBuildIndexProgressResponse>();
+                ReplayedFinalResponse->Record.ParseFromStringOrThrow(old->FinalProgressRecordSerialized);
+                return true;
+            }
+        }
+
+        if (!Self->HandleSafe(Ev, ctx)) {
+            return true;
+        }
+
+        NIceDb::TNiceDb db(txc.DB);
+        if (const auto* old = scans.FindPtr(buildId)) {
+            if (requested > TScanRecord::TSeqNo{old->SeqNoGeneration, old->SeqNoRound}) {
                 Self->BuildIndexScanManager.PersistRemove(db, buildId, old->SeqNoGeneration, old->SeqNoRound);
                 Self->PendingBuildIndexFinalResponses.erase(buildId);
             }
@@ -803,21 +823,18 @@ public:
         Self->BuildIndexScanManager.PersistAdd(db, buildId, seqNoGeneration, seqNoRound,
             static_cast<ui32>(EBuildIndexEventType::SecondaryIndexProgressResponse));
 
-        Self->HandleSafe(Ev, ctx);
-
-        if (Ev && !Self->GetScanManager().Get(buildId)) {
-            Self->BuildIndexScanManager.PersistRemove(db, buildId, seqNoGeneration, seqNoRound);
-        }
-
         return true;
     }
 
-    void Complete(const TActorContext&) override {
-        // nothing
+    void Complete(const TActorContext& ctx) override {
+        if (ReplayedFinalResponse) {
+            ctx.Send(Ev->Sender, ReplayedFinalResponse.Release());
+        }
     }
 
 private:
     TEvDataShard::TEvBuildIndexCreateRequest::TPtr Ev;
+    THolder<TEvDataShard::TEvBuildIndexProgressResponse> ReplayedFinalResponse;
 };
 
 class TDataShard::TTxHandleBuildIndexScanProgress: public NTabletFlatExecutor::TTransactionBase<TDataShard> {
@@ -884,7 +901,7 @@ void TDataShard::Handle(TEvDataShard::TEvBuildIndexCreateRequest::TPtr& ev, cons
     Execute(new TTxHandleSafeBuildIndexScan(this, std::move(ev)));
 }
 
-void TDataShard::HandleSafe(TEvDataShard::TEvBuildIndexCreateRequest::TPtr& ev, const TActorContext& ctx) {
+bool TDataShard::HandleSafe(TEvDataShard::TEvBuildIndexCreateRequest::TPtr& ev, const TActorContext& ctx) {
     auto& request = ev->Get()->Record;
     const ui64 id = request.GetId();
     TRowVersion rowVersion(request.GetSnapshotStep(), request.GetSnapshotTxId());
@@ -902,7 +919,7 @@ void TDataShard::HandleSafe(TEvDataShard::TEvBuildIndexCreateRequest::TPtr& ev, 
         // Note: it's very unlikely that we have volatile txs before this snapshot
         if (VolatileTxManager.HasVolatileTxsAtSnapshot(rowVersion)) {
             VolatileTxManager.AttachWaitingSnapshotEvent(rowVersion, std::unique_ptr<IEventHandle>(ev.Release()));
-            return;
+            return false;
         }
 
         auto badRequest = [&](const TString& error) {
@@ -936,7 +953,7 @@ void TDataShard::HandleSafe(TEvDataShard::TEvBuildIndexCreateRequest::TPtr& ev, 
             badRequest(TStringBuilder() << "Unknown table id: " << tableId.PathId.LocalPathId);
         }
         if (trySendBadRequest()) {
-            return;
+            return false;
         }
         const auto& userTable = *GetUserTables().at(tableId.PathId.LocalPathId);
 
@@ -978,7 +995,7 @@ void TDataShard::HandleSafe(TEvDataShard::TEvBuildIndexCreateRequest::TPtr& ev, 
         }
 
         if (trySendBadRequest()) {
-            return;
+            return false;
         }
 
         // 3. Creating scan
@@ -996,8 +1013,10 @@ void TDataShard::HandleSafe(TEvDataShard::TEvBuildIndexCreateRequest::TPtr& ev, 
             request.GetScanSettings());
 
         StartScan(this, std::move(scan), id, seqNo, rowVersion, userTable.LocalTid);
+        return true;
     } catch (const std::exception& exc) {
         FailScan<TEvDataShard::TEvBuildIndexProgressResponse>(id, TabletID(), ev->Sender, seqNo, exc, "TBuildIndexScan");
+        return false;
     }
 }
 

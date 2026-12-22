@@ -1318,14 +1318,6 @@ void TPipeline::ProposeTxImpl(TOp& op, TTransactionContext& txc, const TActorCon
     }
 }
 
-void TPipeline::ProposeComplete(const TOperation::TPtr &op, const TActorContext &ctx)
-{
-    // Operation is now confirmed to be stored in the database
-    op->SetStoredFlag();
-    // Restart notifications are currently sent in FinishPropose
-    Y_UNUSED(ctx);
-}
-
 void TPipeline::PersistTxFlags(TOperation::TPtr op, TTransactionContext &txc)
 {
     NIceDb::TNiceDb db(txc.DB);

@@ -89,10 +89,8 @@ EExecutionStatus TStoreSchemeTxUnit::Execute(TOperation::TPtr op,
     return EExecutionStatus::DelayCompleteNoMoreRestarts;
 }
 
-void TStoreSchemeTxUnit::Complete(TOperation::TPtr op,
-                                  const TActorContext &ctx)
+void TStoreSchemeTxUnit::Complete(TOperation::TPtr, const TActorContext &)
 {
-    Pipeline.ProposeComplete(op, ctx);
 }
 
 THolder<TExecutionUnit> CreateStoreSchemeTxUnit(TDataShard &dataShard,

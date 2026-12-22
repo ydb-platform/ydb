@@ -203,7 +203,6 @@ public:
 
     void ProposeTx(TActiveTransaction& op, TTransactionContext& txc, const TActorContext& ctx);
     void ProposeTx(TWriteOperation& op, TTransactionContext& txc, const TActorContext& ctx);
-    void ProposeComplete(const TOperation::TPtr &op, const TActorContext &ctx);
     void PersistTxFlags(TOperation::TPtr op, TTransactionContext &txc);
     void UpdateSchemeTxBody(ui64 txId, const TStringBuf &txBody, TTransactionContext &txc);
     void ProposeSchemeTx(const TSchemaOperation &op, TTransactionContext &txc);

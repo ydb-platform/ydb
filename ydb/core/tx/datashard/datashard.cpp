@@ -3456,8 +3456,10 @@ void TDataShard::Handle(TEvDataShard::TEvProposeTransactionAttach::TPtr &ev, con
         op = Pipeline.FindCompletingOp(txId);
     }
 
-    if (op && op->GetTarget() == ev->Sender && !op->IsImmediate() && op->HasStoredFlag() && !op->HasResultSentFlag()) {
-        // This transaction is expected to send reply eventually
+    if (op && op->GetTarget() == ev->Sender && !op->IsImmediate() && !op->HasResultSentFlag()) {
+        // The transaction is in flight and its reply is still outstanding.
+        // A volatile prepare reports its result before the step commits, so
+        // the op must be answered here, not only after the step confirms.
         status = NKikimrProto::OK;
     }
 

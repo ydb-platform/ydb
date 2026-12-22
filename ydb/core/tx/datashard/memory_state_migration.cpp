@@ -238,7 +238,6 @@ private:
                     // Cannot restore non-volatile transactions
                     continue;
                 }
-                flags |= TTxFlags::Stored; // Volatile transactions also have a Stored flag (stored in memory, not on disk)
                 ui64 maxStep = protoTx.GetMaxStep();
                 ui64 receivedAt = protoTx.GetReceivedAt();
                 TBasicOpInfo info(txId, kind, flags, maxStep, TInstant::MicroSeconds(receivedAt), Owner->NextTieBreakerIndex++);

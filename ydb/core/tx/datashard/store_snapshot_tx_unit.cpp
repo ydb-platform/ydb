@@ -27,8 +27,7 @@ public:
         return EExecutionStatus::DelayCompleteNoMoreRestarts;
     }
 
-    void Complete(TOperation::TPtr op, const TActorContext& ctx) override {
-        Pipeline.ProposeComplete(op, ctx);
+    void Complete(TOperation::TPtr, const TActorContext&) override {
     }
 };
 

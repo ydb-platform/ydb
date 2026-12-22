@@ -85,9 +85,6 @@ bool TTransQueue::Load(NIceDb::TNiceDb& db) {
                 flags |= TTxFlags::ForceOnline;
             }
 
-            // We have loaded transaction from the database
-            flags |= TTxFlags::Stored;
-
             TBasicOpInfo info(txId, kind, flags, maxStep, TInstant::FromValue(received), Self->NextTieBreakerIndex++);
 
             TOperation::TPtr op = NEvWrite::TConvertor::MakeOperation(kind, info, Self->TabletID());

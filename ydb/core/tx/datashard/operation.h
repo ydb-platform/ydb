@@ -361,9 +361,6 @@ public:
     bool HasResultSentFlag() const { return HasFlag(TTxFlags::ResultSent); }
     void SetResultSentFlag(bool val = true) { SetFlag(TTxFlags::ResultSent, val); }
 
-    bool HasStoredFlag() const { return HasFlag(TTxFlags::Stored); }
-    void SetStoredFlag(bool val = true) { SetFlag(TTxFlags::Stored, val); }
-
     bool HasWaitCompletionFlag() const { return HasFlag(TTxFlags::WaitCompletion); }
     void SetWaitCompletionFlag(bool val = true) { SetFlag(TTxFlags::WaitCompletion, val); }
 

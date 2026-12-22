@@ -135,8 +135,6 @@ namespace NDataShard {
             AcquiredSnapshotReference = 1ULL << 40,
             // Operation's final result has already been sent
             ResultSent = 1ULL << 41,
-            // Operation is confirmed to be stored in shard's local database
-            Stored = 1ULL << 42,
             // Operation is waiting for async job to finish
             WaitingForAsyncJob = 1ULL << 43,
             // Operation must complete before results sending

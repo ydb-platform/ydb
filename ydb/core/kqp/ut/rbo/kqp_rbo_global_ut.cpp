@@ -162,10 +162,11 @@ Y_UNIT_TEST_SUITE(KqpRboRuleMatching) {
 }
 
 Y_UNIT_TEST_SUITE(KqpRboGlobalIUs) {
-    Y_UNIT_TEST(KeylessJoinKeysPreserveInputsAndFilters) {
+    Y_UNIT_TEST_TWIN(KeylessJoinKeysPreserveInputsAndFilters, UseBlockHashJoin) {
         for (const TString kind : {"Left", "LeftSemi", "LeftOnly", "Full", "Inner", "Right", "RightSemi", "RightOnly", "Cross"}) {
             for (const bool keyed : {false, true}) {
                 TIdTestContext f;
+                f.Config->SetUseBlockHashJoin(UseBlockHashJoin);
                 const auto a = f.Id(), b = f.Id();
                 const auto left = f.Read({a}), right = f.Read({b});
                 TJoinIUs keys;
@@ -176,14 +177,16 @@ Y_UNIT_TEST_SUITE(KqpRboGlobalIUs) {
                 auto join = MakeIntrusive<TOpJoin>(left, right, f.Pos, kind, std::move(keys), TVector<TExpression>{predicate});
                 TIntrusivePtr<IOperator> input = join;
                 TAddKeylessJoinKeysRule rule;
-                const bool expected = !keyed && (kind == "Left" || kind == "LeftSemi" || kind == "LeftOnly" || kind == "Full");
-                UNIT_ASSERT_VALUES_EQUAL(rule.QuickMatch(input), expected);
+                const bool candidate = !keyed && (kind == "Left" || kind == "LeftSemi" || kind == "LeftOnly" || kind == "Full");
+                UNIT_ASSERT_VALUES_EQUAL(rule.QuickMatch(input), candidate);
+                const bool expected = candidate && !UseBlockHashJoin;
                 UNIT_ASSERT_VALUES_EQUAL(rule.MatchAndApply(input, f.RboCtx, f.Props), expected);
                 UNIT_ASSERT(input == join);
                 UNIT_ASSERT_VALUES_EQUAL(join->JoinKind, kind);
                 UNIT_ASSERT_VALUES_EQUAL(join->JoinFilters.size(), 1);
                 UNIT_ASSERT(join->JoinFilters.front().GetExpressionBody() == predicate.GetExpressionBody());
                 if (!expected) {
+                    UNIT_ASSERT_VALUES_EQUAL(join->JoinKeys.Items().empty(), !keyed);
                     UNIT_ASSERT(join->GetLeftInput() == left && join->GetRightInput() == right);
                     continue;
                 }

@@ -113,7 +113,7 @@ public:
             } catch (...) {
                 exception = std::current_exception();
             }
-            Send(Edge, new TEvTestFinished(exception));
+            Send(Edge, NActors::NewEvent<TEvTestFinished>(exception));
         }
 
         void ProcessUnexpectedEvent(TAutoPtr<IEventHandle> /*ev*/) {
@@ -178,7 +178,7 @@ public:
         }
 
         void Sleep(TDuration timeout) {
-            Schedule(timeout, new TEvents::TEvWakeup);
+            Schedule(timeout, NActors::NewEvent<TEvents::TEvWakeup>());
             WaitForSpecificEvent<TEvents::TEvWakeup>(&TCoro::ProcessUnexpectedEvent);
         }
 

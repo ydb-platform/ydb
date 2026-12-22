@@ -59,7 +59,7 @@ namespace NKikimr {
 
         void SendLocalStatusRequest(const TActorContext &ctx, const TActorId &actor) {
             if (actor != TActorId()) {
-                ctx.Send(actor, new TEvLocalStatus());
+                ctx.Send(actor, NActors::NewEvent<TEvLocalStatus>());
                 Counter++;
             }
         }
@@ -71,7 +71,7 @@ namespace NKikimr {
             Result->Record.MergeFrom(ev->Get()->Record);
 
             if (Counter == 0) {
-                ctx.Send(NotifyId, new TEvents::TEvGone());
+                ctx.Send(NotifyId, NActors::NewEvent<TEvents::TEvGone>());
                 YDB_LOG_DEBUG_CTX_COMP(ctx, BS_VDISK_GET, VDISKP(VCtx->VDiskLogPrefix, "TEvVStatusResult"));
                 SendVDiskResponse(ctx, Ev->Sender, Result.release(), Ev->Cookie, Ev->GetChannel(), VCtx, {});
                 Die(ctx);

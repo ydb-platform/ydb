@@ -87,16 +87,21 @@ class TPrintingResultCollector : public TTestResultCollector {
         }
         Cout << Endl;
 
-        Cout << "Graph runtime is: " << result.ResultTime;
+        const auto execution = result.Execution.value_or(TRunResult::TExecutionStats{});
+        Cout << "Graph runtime is: " << execution.ThreadTime;
         if (!dqBlock) {
             Cout << " vs. reference C++ implementation: " << result.ReferenceTime;
         }
         Cout << Endl;
 
+        if (dqBlock && result.Execution) {
+            Cout << "Graph cycles: " << execution.Cycles << ", instructions: " << execution.Instructions << Endl;
+        }
+
         if (result.GeneratorTime) {
             Cout << "Input stream own iteration time: " << result.GeneratorTime << Endl;
             Cout << "Graph time - stream own time = "
-                 << (result.GeneratorTime <= result.ResultTime ? result.ResultTime - result.GeneratorTime
+                 << (result.GeneratorTime <= execution.ThreadTime ? execution.ThreadTime - result.GeneratorTime
                                                                : TDuration::Zero())
                  << Endl;
             Cout << "C++ implementation time - devnull time = "
@@ -155,7 +160,10 @@ NJson::TJsonValue MakeJsonMetrics(const TRunParams& runParams, const TRunResult&
     }
 
     out["generatorTime"] = result.GeneratorTime.MilliSeconds();
-    out["resultTime"] = result.ResultTime.MilliSeconds();
+    const auto execution = result.Execution.value_or(TRunResult::TExecutionStats{});
+    out["resultTime"] = execution.ThreadTime.MilliSeconds();
+    out["resultCycles"] = execution.Cycles;
+    out["resultInsns"] = execution.Instructions;
     out["refTime"] = result.ReferenceTime.MilliSeconds();
     out["maxRssDelta"] = result.MaxRSSDelta;
     out["referenceMaxRssDelta"] = result.ReferenceMaxRSSDelta;

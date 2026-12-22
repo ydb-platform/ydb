@@ -71,6 +71,8 @@ TChunkWrite::TChunkWrite(const NPDisk::TEvChunkWrite &ev, const TActorId &sender
     SlackSize = Max<ui32>();
 }
 
+TChunkWrite::~TChunkWrite() = default;
+
 void TChunkWrite::AbortPiece(TActorSystem *actorSystem) {
     PieceAborted.store(true);
     if (PreformattedSectors && PreformattedPieceCount) {
@@ -98,7 +100,7 @@ void TChunkWrite::ReplyAborted(TActorSystem *actorSystem) {
         // with this write, unanswered a second time
         return;
     }
-    TCompletionChunkWrite *completion = Completion.Release();
+    TCompletionChunkWrite *completion = Completion.release();
     completion->ErrorReason = "TChunkWrite is being aborted";
     completion->Release(actorSystem); // replies CORRUPTED, as Abort does, and deletes itself
     IsReplied = true;
@@ -116,12 +118,11 @@ void TChunkRead::Abort(TActorSystem* actorSystem) {
         Y_VERIFY(!IsReplied);
         TStringStream error;
         error << "ReqId# " << ReqId << " ChunkRead is deleted because of PDisk stoppage";
-        THolder<NPDisk::TEvChunkReadResult> result = MakeHolder
-            <NPDisk::TEvChunkReadResult>(NKikimrProto::ERROR,
+        auto result = NActors::MakeEventUnique<NPDisk::TEvChunkReadResult>(NKikimrProto::ERROR,
                     ChunkIdx, Offset, Cookie,
                     NKikimrBlobStorage::StatusIsValid, error.Str());
         result->Data.SetDebugInfoGenerator(std::move(DebugInfoGenerator));
-        actorSystem->Send(Sender, result.Release());
+        actorSystem->Send(Sender, result.release());
         IsReplied = true;
     }
 }

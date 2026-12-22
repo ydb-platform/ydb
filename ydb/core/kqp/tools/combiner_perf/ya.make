@@ -53,6 +53,7 @@ SRCS(
     dq_combine_vs.cpp
     factories.cpp
     fs_utils.cpp
+    perf_counters.cpp
     printout.cpp
     simple.cpp
     simple_grace_join.cpp

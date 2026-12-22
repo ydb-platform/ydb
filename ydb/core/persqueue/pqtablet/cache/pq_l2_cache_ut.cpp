@@ -24,6 +24,7 @@ struct TCacheProbe {
     TActorId Cache;
     NMonitoring::TDynamicCounters::TCounterPtr SizeBytes;
     NMonitoring::TDynamicCounters::TCounterPtr SizeBlobs;
+    NMonitoring::TDynamicCounters::TCounterPtr Evictions;
 
     explicit TCacheProbe(bool catchExceptions = true) {
         TAppPrepare app;
@@ -34,6 +35,7 @@ struct TCacheProbe {
         auto counters = MakeIntrusive<NMonitoring::TDynamicCounters>();
         SizeBytes = counters->GetCounter("NodeCacheSizeBytes", false);
         SizeBlobs = counters->GetCounter("NodeCacheSizeBlobs", false);
+        Evictions = counters->GetCounter("NodeCacheEvictions", true);
 
         TCacheL2Parameters params;
         params.MaxSizeMB = MaxSizeMB;
@@ -179,8 +181,9 @@ Y_UNIT_TEST(CountLimitEvictionKeepsByteCount) {
 
     probe.AddMany(MaxBlobCount, Extra, BlobSize);
     probe.Sync();
-    UNIT_ASSERT_LE(static_cast<ui64>(probe.SizeBlobs->Val()), MaxBlobCount);
-    UNIT_ASSERT_VALUES_EQUAL(probe.SizeBytes->Val(), probe.SizeBlobs->Val() * BlobSize);
+    UNIT_ASSERT_VALUES_EQUAL(probe.SizeBlobs->Val(), MaxBlobCount);
+    UNIT_ASSERT_VALUES_EQUAL(probe.SizeBytes->Val(), MaxBlobCount * BlobSize);
+    UNIT_ASSERT_VALUES_EQUAL(probe.Evictions->Val(), Extra);
 }
 
 Y_UNIT_TEST(LargeBlobsAfterCountLimitEviction) {

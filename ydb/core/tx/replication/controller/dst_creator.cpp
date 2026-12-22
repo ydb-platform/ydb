@@ -822,8 +822,8 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
 
     bool IsOwnedByThisReplication(const NKikimrSchemeOp::TTableDescription& table) const {
         const auto& config = table.GetReplicationConfig();
-        if (StrictOwnership && Kind == TReplication::ETargetKind::Table) {
-            // Schema sync creates and never adopts: only a table carrying this replication's mark is ours.
+        if (RequireOwnMark && Kind == TReplication::ETargetKind::Table) {
+            // Schema sync and GLOBAL initial scans create and never adopt: only a table carrying this replication's mark is ours.
             return HasOwnMark(table);
         }
         // Tables without an owner keep the legacy behavior.
@@ -1192,7 +1192,7 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
 
     // An unmarked impl table (built by an index build) is ours only when its table is.
     bool NeedsIndexParentCheck(const NKikimrSchemeOp::TTableDescription& table) const {
-        return StrictOwnership && Kind == TReplication::ETargetKind::IndexTable
+        return RequireOwnMark && Kind == TReplication::ETargetKind::IndexTable
             && !table.GetReplicationConfig().HasOwnerPathId();
     }
 
@@ -1447,6 +1447,7 @@ public:
         , LogPrefix(CreateActorLogPrefix("DstCreator", ReplicationId, TargetId))
         , Database(settings.Database)
         , StrictOwnership(settings.StrictOwnership)
+        , RequireOwnMark(StrictOwnership || (InitialScan && Consistency == EConsistencyLevel::Global))
         , ProbeOnly(settings.ProbeOnly)
         , IndexTargets(settings.IndexTargets)
     {
@@ -1462,7 +1463,7 @@ public:
             return Error(NKikimrScheme::StatusNotAvailable, "Destination create stopped by DONE");
         }
 
-        AssignOwner = StrictOwnership || AppData()->FeatureFlags.GetEnableAsyncReplicationTableOwnership();
+        AssignOwner = RequireOwnMark || AppData()->FeatureFlags.GetEnableAsyncReplicationTableOwnership();
         // An index implementation table inherits the base table's settings at the time its index is created.
         RestoreBloomPrefixes = Kind == TReplication::ETargetKind::Table
             && !AppData()->FeatureFlags.GetEnableLocalIndexAsSchemeObject();
@@ -1580,6 +1581,7 @@ private:
     bool NeedToCheck = false;
     bool AssignOwner = false;
     const bool StrictOwnership;
+    const bool RequireOwnMark;
     const bool ProbeOnly;
     const std::optional<THashSet<TString>> IndexTargets;
     bool RestoreBloomPrefixes = false;

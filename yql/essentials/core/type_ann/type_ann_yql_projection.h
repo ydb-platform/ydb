@@ -37,7 +37,7 @@ struct TProjectionInputs {
 };
 
 // Reserve star outputs and explicit labels before assigning names by SELECT-list position.
-TExprNode::TPtr AssignYqlSyntheticNames(const TExprNode& result, THashSet<TString> starNames, TExprContext& ctx);
+TExprNode::TPtr AssignYqlSyntheticNames(const TExprNode& result, THashSet<TString> used, TExprContext& ctx);
 
 // Nothing means a projection error was reported. A null pointer means no rewrite.
 TMaybe<TExprNode::TPtr> RewriteYqlProjection(

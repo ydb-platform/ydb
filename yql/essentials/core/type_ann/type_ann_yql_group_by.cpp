@@ -395,30 +395,4 @@ TExprNode::TPtr BindYqlGroupAliasRef(const TExprNode& node, const TExprNode::TPt
     return ctx.NewCallable(node.Pos(), "YqlGroupRef", std::move(children));
 }
 
-IGraphTransformer::TStatus YqlGroupAliasRefWrapper(const TExprNode::TPtr& input, TExprNode::TPtr& output, TContext& ctx) {
-    Y_UNUSED(output);
-
-    // Before normalization only the name is known. Afterwards the marker
-    // carries the group reference children until its lambda receives a row.
-    const bool bound = (input->ChildrenSize() != 1);
-    if (bound && !EnsureArgsCount(*input, 3, ctx.Expr)) {
-        return IGraphTransformer::TStatus::Error;
-    }
-
-    for (const auto& child : input->Children()) {
-        if (child->GetTypeAnn() && child->GetTypeAnn()->GetKind() == ETypeAnnotationKind::Universal) {
-            input->SetTypeAnn(child->GetTypeAnn());
-            return IGraphTransformer::TStatus::Ok;
-        }
-    }
-
-    if (!EnsureAtom(input->Head(), ctx.Expr) ||
-        (bound && (!EnsureType(*input->Child(1), ctx.Expr) || !EnsureAtom(*input->Child(2), ctx.Expr)))) {
-        return IGraphTransformer::TStatus::Error;
-    }
-
-    input->SetTypeAnn(ctx.Expr.MakeType<TUnitExprType>());
-    return IGraphTransformer::TStatus::Ok;
-}
-
 } // namespace NYql::NTypeAnnImpl

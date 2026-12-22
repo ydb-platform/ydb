@@ -4779,6 +4779,134 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Cold) {
         }
     };
 
+    TActorId BootMoveDataBorrower(TMyEnvBase& env, TString& snapBody) {
+        struct TDestinationStarter : NFake::TStarter {
+            NFake::TStorageInfo* MakeTabletInfo(ui64 tablet, ui32 channels) override {
+                auto* info = TStarter::MakeTabletInfo(tablet, channels);
+                // The lender uses group 1. The borrower writes channel 1 to group 3.
+                info->Channels[1].History.back().GroupID = 3;
+                return info;
+            }
+        } destination;
+
+        TRowsModel rows;
+        auto fire = [&](NFake::TStarter* starter) {
+            env.FireTablet(env.Edge, env.Tablet, [&env](const TActorId& tablet, TTabletStorageInfo* info) {
+                return new TTestFlatTablet(env.Edge, tablet, info);
+            }, 0, starter);
+            return env.GrabEdgeEvent<TEvents::TEvWakeup>()->Sender;
+        };
+
+        fire(nullptr);
+        env.SendSync(rows.MakeScheme(new TCompactionPolicy));
+        env.SendSync(rows.MakeRows(1));
+        env.SendSync(new NFake::TEvCompact(TRowsModel::TableId));
+        env.WaitFor<NFake::TEvCompacted>();
+        env.SendSync(new NFake::TEvExecute{new TTxMakeSnapshot});
+        auto snapshot = env.GrabEdgeEvent<TEvTestFlatTablet::TEvSnapshotComplete>();
+        env.SendSync(new NFake::TEvExecute{new TTxBorrowSnapshot(snapBody, snapshot->Get()->SnapContext, env.Tablet + 1)});
+        env.SendSync(new TEvents::TEvPoison, false, true);
+        env.WaitForGone();
+
+        ++env.Tablet;
+        return fire(&destination);
+    }
+
+    Y_UNIT_TEST(RepeatedMoveDataAfterLoan) {
+        TMyEnvBase env;
+        TString snapBody;
+        const auto tablet = BootMoveDataBorrower(env, snapBody);
+        env.SendSync(new NFake::TEvExecute{new TTxInitColdSchema(new TCompactionPolicy)});
+        TBlockEvents<TEvTablet::TEvGcForStepAckResponse> gcAck(env.Env);
+        env.SendEv(tablet, new TEvTablet::TEvMoveData({1}));
+        env->WaitFor("first vacuum GC acknowledgement", [&] { return !gcAck.empty(); });
+
+        env.SendSync(new NFake::TEvExecute{new TTxLoanSnapshot(snapBody)});
+        env.SendSync(new NFake::TEvExecute{new TTxCheckOnlyColdParts});
+        const auto second = env->AllocateEdgeActor();
+        env->Send(new IEventHandle(tablet, second, new TEvTablet::TEvMoveData({1})));
+        env.SendEv(tablet, new NFake::TEvExecute{new TTxDummy});
+        env.WaitForWakeUp();
+        gcAck.Stop().Unblock();
+
+        for (const auto subscriber : {env.Edge, second}) {
+            auto response = env->GrabEdgeEventRethrow<TEvTablet::TEvMoveDataResponse>(subscriber);
+            UNIT_ASSERT_EQUAL(response->Get()->Record.GetStatus(), NKikimrTabletBase::TEvMoveDataResponse::Success);
+        }
+        env.SendSync(new NFake::TEvExecute{new TTxCheckNoColdParts});
+    }
+
+    void CheckMoveDataDuringHotLoanLoad(bool repeat) {
+        TMyEnvBase env;
+        const ui64 lender = env.Tablet;
+        TString snapBody;
+        const auto tablet = BootMoveDataBorrower(env, snapBody);
+        TRowsModel rows;
+        env.SendSync(rows.MakeScheme(new TCompactionPolicy));
+        env.SendSync(new NFake::TEvExecute{[](auto* executor, const auto& ctx) {
+            executor->SetPreloadTablesData({TRowsModel::TableId});
+            ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+        }});
+
+        TBlockEvents<TEvTablet::TEvGcForStepAckResponse> gcAck(env.Env);
+        if (repeat) {
+            env.SendEv(tablet, new TEvTablet::TEvMoveData({1}));
+            env->WaitFor("first vacuum GC acknowledgement", [&] { return !gcAck.empty(); });
+        }
+        TBlockEvents<NSharedCache::TEvRequest> cacheRead(env.Env, [&](const auto& ev) {
+            return ev->Get()->PageCollection->Label().TabletID() == lender;
+        });
+        TBlockEvents<TEvBlobStorage::TEvGet> blobRead(env.Env, [&](const auto& ev) {
+            return ev->Get()->QuerySize && ev->Get()->Queries[0].Id.TabletID() == lender;
+        });
+        env.SendSync(new NFake::TEvExecute{new TTxLoanSnapshot(snapBody)});
+        env->WaitFor("committed loan is still loading", [&] { return !cacheRead.empty() || !blobRead.empty(); });
+
+        const auto requester = env->AllocateEdgeActor();
+        env->Send(new IEventHandle(tablet, requester, new TEvTablet::TEvMoveData({1})));
+        // A direct callback runs even while database transactions wait for the switch.
+        env.SendEv(tablet, new NFake::TEvExecute{[](auto*, const auto& ctx) {
+            ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+        }});
+        env.WaitForWakeUp();
+        if (!repeat) {
+            // Allow a prematurely scheduled compaction to run on the empty table.
+            env->SimulateSleep(TDuration::MilliSeconds(10));
+        }
+        cacheRead.Stop().Unblock();
+        blobRead.Stop().Unblock();
+        if (repeat) {
+            env.SendSync(new NFake::TEvExecute{new TTxDummy});
+            env.SendSync(new NFake::TEvExecute{[&](auto* executor, const auto& ctx) {
+                UNIT_ASSERT(executor->HasBorrowed(TRowsModel::TableId, env.Tablet));
+                ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+            }});
+        }
+        gcAck.Stop().Unblock();
+
+        auto checkSuccess = [&](const TActorId& recipient) {
+            auto response = env->GrabEdgeEventRethrow<TEvTablet::TEvMoveDataResponse>(recipient);
+            UNIT_ASSERT_EQUAL(response->Get()->Record.GetStatus(), NKikimrTabletBase::TEvMoveDataResponse::Success);
+        };
+        if (repeat) {
+            checkSuccess(env.Edge);
+        }
+        checkSuccess(requester);
+        env.SendSync(new NFake::TEvExecute{[&](auto* executor, const auto& ctx) {
+            UNIT_ASSERT_C(!executor->HasBorrowed(TRowsModel::TableId, env.Tablet),
+                "MoveData completed with a lender-owned part still in group 1");
+            ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+        }});
+    }
+
+    Y_UNIT_TEST(MoveDataDuringCommittedHotLoanLoad) {
+        CheckMoveDataDuringHotLoanLoad(false);
+    }
+
+    Y_UNIT_TEST(RepeatedMoveDataDuringCommittedHotLoanLoad) {
+        CheckMoveDataDuringHotLoanLoad(true);
+    }
+
     Y_UNIT_TEST(ColdBorrowScan) {
         TMyEnvBase env;
         TRowsModel rows;

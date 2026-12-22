@@ -186,7 +186,8 @@ public:
             const TString& sourceToken = "root@builtin", ui32 minVersionWalkIntervalSeconds = 0,
             ui32 pollIntervalSeconds = 1,
             NKikimrReplication::TReplicationConfig::EBootstrapMode bootstrap =
-                NKikimrReplication::TReplicationConfig::BOOTSTRAP_MODE_UNSPECIFIED)
+                NKikimrReplication::TReplicationConfig::BOOTSTRAP_MODE_UNSPECIFIED,
+            const TString& consumerName = {})
         : Source(flags)
         , Destination(flags)
     {
@@ -208,6 +209,9 @@ public:
         auto config = MakeConfig(endpointOverride ? endpointOverride : endpoint, schemaSync, srcRoot, sourceToken);
         if (bootstrap != NKikimrReplication::TReplicationConfig::BOOTSTRAP_MODE_UNSPECIFIED) {
             config.SetBootstrap(bootstrap);
+        }
+        if (consumerName) {
+            config.SetConsumerName(consumerName);
         }
         CreateReplication(std::move(config));
         ControllerId = Destination.GetDescription(ReplicationPath)

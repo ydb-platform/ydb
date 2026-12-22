@@ -14,6 +14,7 @@ namespace NKikimrSchemeOp {
 
 namespace NKikimr::NReplication::NTestHelpers {
 
+class TFeatureFlags;
 template <bool UseDatabase> class TEnv;
 
 std::optional<TDuration> DescribeTopicLag(TEnv<true>& env, const TString& replication, const TString& target,
@@ -26,9 +27,6 @@ struct TTestTopicDescription {
 };
 
 THolder<NKikimrSchemeOp::TPersQueueGroupDescription> MakeTopicDescription(const TTestTopicDescription& desc);
-
-class TFeatureFlags;
-template <bool UseDatabase> class TEnv;
 
 TFeatureFlags TopicReplicationFlags();
 void AdminExec(TEnv<true>& env, const TString& query);

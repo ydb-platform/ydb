@@ -244,7 +244,7 @@ private:
             StartCounter("AllocateWorkersUs");
         }
 
-        TActivationContext::Send(new IEventHandle(
+        TActivationContext::Send(IEventHandle::Create(
             GwmActorId,
             resourceAllocator,
             allocateRequest.Release(),
@@ -257,7 +257,7 @@ private:
 
         if (Timeout) {
             if (StartTime - RequestStartTime > Timeout) {
-                Send(SelfId(), new TEvents::TEvBootstrap());
+                Send(SelfId(), NActors::NewEvent<TEvents::TEvBootstrap>());
             } else {
                 Timeout -= StartTime - RequestStartTime;
             }
@@ -299,7 +299,7 @@ private:
             IssuesToMessage(Issues, result.MutableIssues());
             result.SetStatusCode(statusCode);
             result.SetTimeout(timeout);
-            Send(ControlId, MakeHolder<TEvQueryResponse>(std::move(result)));
+            Send(ControlId, NActors::NewEvent<TEvQueryResponse>(std::move(result)));
             Finished = true;
         }
     }
@@ -424,7 +424,7 @@ private:
 
         YQL_ENSURE(workers.size() == tasks.size());
 
-        auto res = MakeHolder<TEvReadyState>(ExecutionPlanner->GetSourceID(), ExecutionPlanner->GetResultType(), StatsMode);
+        auto res = THolder<TEvReadyState>(NActors::NewEvent<TEvReadyState>(ExecutionPlanner->GetSourceID(), ExecutionPlanner->GetResultType(), StatsMode));
 
         if (Settings->EnableComputeActor.Get().GetOrElse(false) == false) {
             for (size_t i = 0; i < tasks.size(); i++) {
@@ -458,17 +458,17 @@ private:
         auto readyState1 = res->Record;
         Send(ControlId, res.Release());
         if (ResultId != SelfId() && ResultId != ControlId) {
-            Send(ResultId, new TEvReadyState(std::move(readyState1)));
+            Send(ResultId, NActors::NewEvent<TEvReadyState>(std::move(readyState1)));
         }
 
         if (Timeout) {
             ExecutionTimeoutCookieHolder.Reset(ISchedulerCookie::Make2Way());
-            Schedule(Timeout, new TEvents::TEvBootstrap, ExecutionTimeoutCookieHolder.Get());
+            Schedule(Timeout, NActors::NewEvent<TEvents::TEvBootstrap>(), ExecutionTimeoutCookieHolder.Get());
         }
     }
 
     TAutoPtr<IEventHandle> AfterRegister(const TActorId& self, const TActorId& parentId) override {
-        return new IEventHandle(self, parentId, new TEvents::TEvWakeup(), 0);
+        return IEventHandle::Create(self, parentId, NActors::NewEvent<TEvents::TEvWakeup>(), 0);
     }
 
     void OnWakeup() {
@@ -478,7 +478,7 @@ private:
             MaybeSetAllocationWarnCounter();
             MaybeFailOnWorkersAllocation();
             CheckStateCookieHolder.Reset(ISchedulerCookie::Make2Way());
-            Schedule(TDuration::Seconds(1), new TEvents::TEvWakeup, CheckStateCookieHolder.Get());
+            Schedule(TDuration::Seconds(1), NActors::NewEvent<TEvents::TEvWakeup>(), CheckStateCookieHolder.Get());
         }
     }
 
@@ -493,7 +493,7 @@ private:
         if (TInstant::Now() - StartTime > WorkersAllocationFailTimeout)
         {
             YQL_CLOG(ERROR, ProviderDq) << "Timeout on workers allocation has reached";
-            Send(SelfId(), new TEvents::TEvBootstrap);
+            Send(SelfId(), NActors::NewEvent<TEvents::TEvBootstrap>());
         }
     }
 

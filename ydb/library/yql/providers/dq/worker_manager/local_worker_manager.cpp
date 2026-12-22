@@ -108,14 +108,14 @@ private:
     })
 
     TAutoPtr<IEventHandle> AfterRegister(const TActorId& self, const TActorId& parentId) override {
-        return new IEventHandle(self, parentId, new TEvents::TEvBootstrap(), 0);
+        return IEventHandle::Create(self, parentId, NActors::NewEvent<TEvents::TEvBootstrap>(), 0);
     }
 
     void Bootstrap() {
         ResourceId.Seed = static_cast<ui16>(RandomNumber<ui64>());
         ResourceId.Counter = 0;
 
-        Send(SelfId(), new TEvents::TEvWakeup());
+        Send(SelfId(), NActors::NewEvent<TEvents::TEvWakeup>());
     }
 
     void OnMonitoringPage(NActors::NMon::TEvHttpInfo::TPtr& ev) {
@@ -201,7 +201,7 @@ private:
 
         html << "</tbody></table>";
 
-        Send(ev->Sender, new NActors::NMon::TEvHttpInfoRes(html.Str()));
+        Send(ev->Sender, NActors::NewEvent<NActors::NMon::TEvHttpInfoRes>(html.Str()));
     }
 
     void WakeUp() {
@@ -219,7 +219,7 @@ private:
 
         FreeOnDeadline();
 
-        TActivationContext::Schedule(TDuration::MilliSeconds(800), new IEventHandle(SelfId(), SelfId(), new TEvents::TEvWakeup(), 0));
+        TActivationContext::Schedule(TDuration::MilliSeconds(800), IEventHandle::Create(SelfId(), SelfId(), NActors::NewEvent<TEvents::TEvWakeup>(), 0));
     }
 
     void DoPassAway() override {

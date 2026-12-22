@@ -83,7 +83,8 @@ public:
         if (IsAlterTable()) {
             return RequestAlterTableSchema();
         }
-        if (Database.empty()) {
+        // A table path below the header database can cross into another database.
+        if (Database.empty() || FindRowTable(ModifyScheme())->GetName().find('/') != TString::npos) {
             return StartCreateDirectoryLookup();
         }
         StartValidation();
@@ -148,7 +149,7 @@ private:
 
     void StartCreateDirectoryLookup() {
         const auto& scheme = ModifyScheme();
-        // Without a database header, the table name holds the full path relative to the scheme root.
+        // The proposal stores the table name relative to the working directory.
         CreateDirectoryPath = NKikimr::SplitPath(JoinPath({scheme.GetWorkingDir(), FindRowTable(scheme)->GetName()}));
         if (!CreateDirectoryPath.empty()) {
             CreateDirectoryPath.pop_back();

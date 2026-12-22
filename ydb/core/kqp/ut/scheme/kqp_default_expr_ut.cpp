@@ -6651,6 +6651,18 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         fixture.CheckDefaultExpression(create.path(), DefaultExpr);
     }
 
+    Y_UNIT_TEST(TenantCreateTableWithExpressionWithRootDatabaseHeader) {
+        TTenantTableRpcFixture fixture;
+        auto plain = MakeRpcCreateTable("Tenant/PlainTable");
+        SetOptionalUint64Column(*plain.add_columns(), "v");
+        CheckRpcStatus(fixture.Call(&TTableServiceStub::CreateTable, plain, "/Root"), StatusIds::SUCCESS);
+
+        auto create = MakeRpcCreateTable("Tenant/ExpressionTable");
+        AddRpcDefaultColumn(create, "v", DefaultExpr);
+        CheckRpcStatus(fixture.Call(&TTableServiceStub::CreateTable, create, "/Root"), StatusIds::SUCCESS);
+        fixture.CheckDefaultExpression(create.path(), DefaultExpr);
+    }
+
     Y_UNIT_TEST(TenantAlterTableWithExpressionWithoutDatabaseHeader) {
         TTenantTableRpcFixture fixture;
         auto create = MakeRpcCreateTable("Tenant/ExistingTable");

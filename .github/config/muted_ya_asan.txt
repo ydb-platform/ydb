@@ -1,5 +1,6 @@
 ydb/core/blobstorage/nodewarden/ut TDistconfNodeRoleTest.RecoveredLayoutChangeNeedsPileLeaseQuorum
 ydb/core/blobstorage/ut_blobstorage/ut_bridge BridgeRemovePile.ConvertedGroupCreatedWhileOriginalPileOut
+ydb/core/blobstorage/ut_blobstorage/ut_bridge BridgeRemovePile.ConvertedNewGroupsStayInline
 ydb/core/blobstorage/ut_blobstorage/ut_bridge BridgeRemovePile.Refusals
 ydb/core/blobstorage/ut_blobstorage/ut_bridge BridgeRemovePile.RemovalWaitsForBsc
 ydb/core/blobstorage/ut_blobstorage/ut_bridge BridgeRemovePile.RemovedPileDrivesActiveAgain

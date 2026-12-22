@@ -1817,7 +1817,7 @@ TFuture<IGraphTransformer::TStatus> TProgram::AsyncTransformWithFallback(bool ap
             ++FallbackCounter_;
             TypeCtx_->IsDqFallback = true;
             if (QContext_.CanWrite()) {
-                QContext_.GetWriter()->Put({FacadeComponent, IsDqFallbackLabel}, "1").GetValueSync();
+                QContext_.GetWriter()->Put({.Component = FacadeComponent, .Label = IsDqFallbackLabel}, "1").GetValueSync();
             }
             // don't execute recapture again
             ExprCtx_->Step.Done(TExprStep::Recapture);
@@ -2293,7 +2293,7 @@ TTypeAnnotationContextPtr TProgram::BuildTypeAnnotationContext(const TString& us
     typeAnnotationContext->FileStorage = FileStorage_;
     typeAnnotationContext->QContext = QContext_;
     if (QContext_.CanRead()) {
-        const auto fallback = QContext_.GetReader()->Get({FacadeComponent, IsDqFallbackLabel}).GetValueSync();
+        const auto fallback = QContext_.GetReader()->Get({.Component = FacadeComponent, .Label = IsDqFallbackLabel}).GetValueSync();
         typeAnnotationContext->IsDqFallback = fallback && fallback->Value == "1";
     }
     typeAnnotationContext->HiddenMode = HiddenMode_;

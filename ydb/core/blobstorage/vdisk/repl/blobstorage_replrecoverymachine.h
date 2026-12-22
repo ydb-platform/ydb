@@ -139,26 +139,10 @@ namespace NKikimr {
             void Recover(TPartSet& item, TRecoveredBlobsQueue& rbq, TBlobProcessor&& processor) {
                 const TLogoBlobID& id = item.Id;
                 Y_VERIFY_S(!id.PartId(), ReplCtx->VCtx->VDiskLogPrefix);
-                Y_VERIFY_S(!LastRecoveredId || *LastRecoveredId < id, ReplCtx->VCtx->VDiskLogPrefix);
-                LastRecoveredId = id;
-
+                Y_VERIFY_S(!LostVec.empty() && LostVec.front().Id == id, ReplCtx->VCtx->VDiskLogPrefix);
                 RecoverMetadata(id, rbq);
 
-                while (!LostVec.empty() && LostVec.front().Id < id) {
-                    SkipItem(LostVec.front(), processor);
-                    LostVec.pop_front();
-                }
-
-                if (LostVec.empty() || LostVec.front().Id != id) {
-                    YDB_LOG_ERROR_COMP(BS_REPL, VDISKP(ReplCtx->VCtx->VDiskLogPrefix, "blob not in LostVec"),
-                        {"marker", "BSVR27"},
-                        {"blobId", id});
-                    return;
-                }
-
                 const TLost& lost = LostVec.front();
-                Y_VERIFY_S(lost.Id == id, ReplCtx->VCtx->VDiskLogPrefix);
-
                 const NMatrix::TVectorType parts = lost.PartsToRecover;
 
                 const TBlobStorageGroupType groupType = ReplCtx->VCtx->Top->GType;
@@ -360,25 +344,12 @@ namespace NKikimr {
                 return LostVec.at(index);
             }
 
-            void ClearPossiblePhantom() {
-                for (TLost& item : LostVec) {
-                    item.PossiblePhantom = false;
-                }
-            }
-
-            template<typename TCallback>
-            void ForEach(TCallback&& callback) {
-                for (const TLost& item : LostVec) {
-                    callback(item.Id, item.PartsToRecover, item.Ingress);
-                }
-            }
-
         private:
             // structure for a lost part
             struct TLost {
                 const TLogoBlobID Id;
                 const NMatrix::TVectorType PartsToRecover;
-                bool PossiblePhantom;
+                const bool PossiblePhantom;
                 const TIngress Ingress;
 
                 TLost(const TLogoBlobID &id, const NMatrix::TVectorType &partsToRecover, const bool possiblePhantom,
@@ -398,7 +369,6 @@ namespace NKikimr {
             TLostVec LostVec;
             TDeque<TLogoBlobID> MetadataParts;
             TRopeArena Arena;
-            std::optional<TLogoBlobID> LastRecoveredId;
 
             void AddBlobToQueue(const TLogoBlobID& id, TRope blob, NMatrix::TVectorType parts, bool isHugeBlob,
                     TRecoveredBlobsQueue& rbq) {

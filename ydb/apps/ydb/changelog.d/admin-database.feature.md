@@ -1,0 +1,1 @@
+Added `ydb admin database` commands to list databases and resource options, check status, create and remove databases, and manage storage groups and quotas. Database attribute commands now also accept `--database-path`.

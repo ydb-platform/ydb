@@ -1,4 +1,5 @@
 #include <util/generic/algorithm.h>
+#include <util/generic/strbuf.h>
 #include <util/system/env.h>
 #include <util/random/random.h>
 #include <util/string/printf.h>
@@ -144,7 +145,7 @@ int main(int argc, char** argv) {
 
     TOpts opts = TOpts::Default();
 
-    opts.AddLongOption('e', "endpoint", "YDB endpoint").Required().RequiredArgument("HOST:PORT")
+    opts.AddLongOption('e', "endpoint", "YDB endpoint (optional grpc:// or grpcs:// prefix)").Required().RequiredArgument("HOST:PORT")
         .StoreResult(&endpoint);
     opts.AddLongOption('d', "database", "YDB database").Required().RequiredArgument("PATH")
         .StoreResult(&database);
@@ -175,6 +176,8 @@ int main(int argc, char** argv) {
     opts.AddLongOption("max-table-key-columns", "Database key column limit for online index builds (default 30)")
         .RequiredArgument("N").StoreResult(&stress.MaxTableKeyColumns);
     opts.AddLongOption("query-log", "Log stress transactions with parameters").RequiredArgument("PATH").StoreResult(&stress.LogPath);
+    opts.AddLongOption("stop-file", "Stop scheduling stress work when this file appears, then run the usual checks")
+        .RequiredArgument("PATH").StoreResult(&stress.StopFile);
     auto percentage = [&](const char* name, const char* help, ui32& value) {
         opts.AddLongOption(name, help).RequiredArgument("PERCENT").StoreResult(&value);
     };
@@ -210,9 +213,16 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    // Keep bare HOST:PORT plaintext, just like the Python workload driver.
+    TStringBuf address(endpoint);
+    TDriverConfig config;
+    if (address.SkipPrefix("grpcs://")) {
+        config.UseSecureConnection();
+    } else {
+        address.SkipPrefix("grpc://");
+    }
     auto driver = TDriver(
-        TDriverConfig()
-            .SetEndpoint(endpoint)
+        config.SetEndpoint(std::string(address))
             .SetDatabase(database)
             .SetAuthToken(GetEnv("YDB_TOKEN"))
             .SetGRpcKeepAliveTimeout(TDuration::Seconds(20))

@@ -9,6 +9,7 @@
 #include <util/generic/yexception.h>
 #include <util/stream/file.h>
 #include <util/string/builder.h>
+#include <util/system/fs.h>
 
 #include <atomic>
 #include <condition_variable>
@@ -57,7 +58,9 @@ public:
         Y_ENSURE(!Settings.RequireIndex || Generator->IndexCount() || RemainingBuilds,
             "No synchronous secondary indexes on " << Table << " and no online index builds requested");
         Stats["initial_sync_indexes"] = Generator->IndexCount();
-        for (const auto* name : {"committed", "aborted", "key_conflicts", "built_indexes", "rejected_unique_builds", "index_build_attempts",
+        // A stop during startup can produce a valid report without a single attempt.
+        for (const auto* name : {"committed", "aborted", "key_conflicts", "dml", "successful_dml",
+                                 "built_indexes", "rejected_unique_builds", "index_build_attempts",
                                  "unique_reuse_transactions", "committed_unique_reuse", "serial_duplicates_transactions",
                                  "committed_serial_duplicates", "serial_duplicates_returning",
                                  "requested_duplicate_pk", "requested_duplicate_index", "requested_duplicate_row",
@@ -97,6 +100,9 @@ public:
         }
         NJson::TJsonValue report(NJson::JSON_MAP);
         report["seed"] = Settings.Seed;
+        const bool incomplete = Completed < Settings.Transactions || RemainingBuilds != 0;
+        Y_ENSURE(Completed == Started && (!incomplete || Stopped), "Unexpected incomplete stress workload");
+        Stats["stopped_early"] = incomplete;
         for (const auto& [name, count] : Stats) {
             report[name] = count;
         }
@@ -122,6 +128,16 @@ private:
         std::lock_guard guard(Mutex);
         Stopped = true;
         Progress.notify_all();
+    }
+
+    // Check under Mutex at dispatch boundaries only. In particular, never
+    // interrupt a transaction or leave the builder waiting for a skipped one.
+    bool StopRequestedLocked() {
+        if (!Stopped && Settings.StopFile && NFs::Exists(Settings.StopFile)) {
+            Stopped = true;
+            Progress.notify_all();
+        }
+        return Stopped;
     }
 
     struct TAttempt {
@@ -221,7 +237,7 @@ private:
                 // Reserve work for the refreshed schema even if a slow build outlasts
                 // the rest of the workload. Never block the first warm-up transaction.
                 Progress.wait(lock, [&] {
-                    return Stopped || Started == Settings.Transactions || !Started
+                    return StopRequestedLocked() || Started == Settings.Transactions || !Started
                         || Started + RemainingBuilds < Settings.Transactions;
                 });
                 if (Stopped || Started == Settings.Transactions) {
@@ -274,7 +290,7 @@ private:
         for (ui64 i = 0; i < count; ++i) {
             std::unique_lock lock(Mutex);
             const auto threshold = 1 + (i + 1) * interval;
-            Progress.wait(lock, [&] { return Stopped || Completed >= threshold; });
+            Progress.wait(lock, [&] { return StopRequestedLocked() || Completed >= threshold; });
             if (Stopped) {
                 return;
             }

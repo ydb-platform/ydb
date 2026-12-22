@@ -18,6 +18,7 @@ _WORKER_SHUTDOWN_TIMEOUT = 90
 
 class YdbClient:
     def __init__(self, endpoint, database, use_query_service=False, sessions=100):
+        self.endpoint = endpoint
         self.driver = ydb.Driver(endpoint=endpoint, database=database, oauth=None)
         self.database = database
         self.use_query_service = use_query_service
@@ -159,11 +160,14 @@ class WorkloadBase:
                     p.terminate()
 
 
-def run_thread_workloads(workloads, stop, duration):
+def run_thread_workloads(workloads, stop, duration, *, stop_requested=None):
     """Stop peers on the first worker error and let the owner clean its schema after they exit."""
     errors = []
     try:
         for workload in workloads:
+            # A signal may arrive between launches, before the watcher wakes up.
+            if stop_requested is not None and stop_requested():
+                stop.set()
             if stop.is_set():
                 break
             workload.start(thread_errors=errors)

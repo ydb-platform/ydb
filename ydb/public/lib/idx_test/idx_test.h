@@ -95,6 +95,8 @@ struct TStressSettings {
     // The caller runs the final checker unless --skip-check was requested.
     bool RequireIndex = true;
     TString LogPath;
+    // When this file appears, finish in-flight work and return to the checker.
+    TString StopFile;
 
     // Percentages within each group leave the remainder for independent random input.
     ui32 UniqueReuse = 4;

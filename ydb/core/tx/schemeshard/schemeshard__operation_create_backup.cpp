@@ -426,22 +426,30 @@ struct TBackup {
         NIceDb::TNiceDb& db)
     {
         const auto& backup = tx.GetBackup();
-        if (!tx.GetInternal()
-            || (!backup.GetComputeTableChecksum()
-                && !backup.HasCompression()
-                && !backup.HasEncryptionSettings()))
-        {
+        if (!tx.GetInternal()) {
             return;
         }
-        // Save WaitTxId with the backup task in case SchemeShard reboots before OnModifyResult.
         const auto backupTxId = context.SS->PathsById.at(pathId)->LastTxId;
         const auto exportItem = FindExportBackupItem(context.SS, backupTxId);
         if (!exportItem || !MatchesExportBackupKind(*exportItem->first, backup)) {
             return;
         }
         const auto& [info, itemIdx] = *exportItem;
+        // A delayed proposal can arrive during Forget. Persist cancellation
+        // with the task, before a reboot can lose the in-memory export route.
+        if (info->IsFinished() || info->IsDropping() || info->IsAutoDropping()) {
+            const TOperationId opId(backupTxId, FirstSubTxId);
+            auto& state = context.SS->TxInFlight.at(opId);
+            state.Cancel = true;
+            context.SS->PersistCancelTx(db, opId, state);
+            return;
+        }
+        // Save WaitTxId with the backup task in case SchemeShard reboots before OnModifyResult.
+        if (!backup.GetComputeTableChecksum() && !backup.HasCompression() && !backup.HasEncryptionSettings()) {
+            return;
+        }
         auto& item = info->Items.at(itemIdx);
-        if (info->IsDropping() || info->IsAutoDropping() || item.WaitTxId != InvalidTxId) {
+        if (item.WaitTxId != InvalidTxId) {
             return;
         }
         item.WaitTxId = backupTxId;

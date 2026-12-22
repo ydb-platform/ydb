@@ -1201,6 +1201,71 @@ Y_UNIT_TEST_SUITE(Osiris) {
         env.Runtime->FilterFunction = {};
     }
 
+    Y_UNIT_TEST(Mirror3dcRetriesOsirisAfterPeerRed) {
+        TEnvironmentSetup env({.NodeCount = 9, .Erasure = TBlobStorageGroupType::ErasureMirror3dc});
+        env.CreateBoxAndPool(1, 1);
+        env.Sim(TDuration::Seconds(30));
+        TIntrusivePtr<TBlobStorageGroupInfo> info = env.GetGroupInfo(env.GetGroups().front());
+        TString data = "Osiris retry";
+        TLogoBlobID blobId(1, 1, 1, 0, data.size(), 0);
+        TBlobStorageGroupInfo::TOrderNums subgroup;
+        info->GetTopology().PickSubgroup(blobId.Hash(), subgroup);
+        // The write quorum is 2+2. The third realm's primary needs an Osiris write on restart.
+        for (ui32 disk : {0u, 3u, 1u, 4u}) {
+            env.PutBlob(info->GetVDiskId(subgroup[disk]), TLogoBlobID(blobId, disk % 3 + 1), data);
+        }
+        env.Sim(TDuration::Seconds(30));
+        TActorId service = info->GetActorId(subgroup[2]);
+        ui32 node = service.NodeId();
+        env.StopNode(node);
+        ui32 redPeer = 0;
+        bool red = true;
+        ui32 refused = 0;
+        ui32 accepted = 0;
+        ui32 done = 0;
+        Y_DEFER { env.Runtime->FilterFunction = {}; };
+        env.Runtime->FilterFunction = [&](ui32 dst, std::unique_ptr<IEventHandle>& event) {
+            if (dst != node) {
+                return true;
+            }
+            if (event->GetTypeRewrite() == TEvBlobStorage::EvVSyncResult && red) {
+                NKikimrBlobStorage::TEvVSyncResult& reply = event->Get<TEvBlobStorage::TEvVSyncResult>()->Record;
+                if (!redPeer && (reply.GetStatus() == NKikimrProto::OK || reply.GetStatus() == NKikimrProto::ALREADY)) {
+                    redPeer = event->Sender.NodeId();
+                }
+                if (event->Sender.NodeId() == redPeer) {
+                    reply.SetStatusFlags(NKikimrBlobStorage::StatusIsValid | NKikimrBlobStorage::StatusDiskSpaceRed);
+                }
+            } else if (event->GetTypeRewrite() == TEvBlobStorage::EvAnubisOsirisPutResult) {
+                NKikimrProto::EReplyStatus status = event->Get<TEvAnubisOsirisPutResult>()->Status;
+                refused += status == NKikimrProto::OUT_OF_SPACE;
+                accepted += status == NKikimrProto::OK;
+            } else if (event->GetTypeRewrite() == TEvBlobStorage::EvOsirisDone) {
+                ++done;
+            }
+            return true;
+        };
+        env.StartNode(node);
+        std::function<bool()> replicated = [&] {
+            TActorId edge = env.Runtime->AllocateEdgeActor(node);
+            env.Runtime->Send(new IEventHandle(service, edge,
+                new TEvBlobStorage::TEvVStatus(info->GetVDiskId(subgroup[2]))), node);
+            TEvBlobStorage::TEvVStatusResult::TPtr reply = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvVStatusResult>(edge);
+            UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Record.GetStatus(), NKikimrProto::OK);
+            return reply->Get()->Record.GetDurabilityReplicated();
+        };
+        env.Sim(TDuration::Seconds(30));
+        UNIT_ASSERT_VALUES_EQUAL(refused, 1);
+        UNIT_ASSERT_VALUES_EQUAL(accepted, 0);
+        UNIT_ASSERT_VALUES_EQUAL(done, 0);
+        UNIT_ASSERT(!replicated());
+        red = false;
+        env.Sim(TDuration::Minutes(1));
+        UNIT_ASSERT_VALUES_EQUAL(accepted, 1);
+        UNIT_ASSERT_VALUES_EQUAL(done, 1);
+        UNIT_ASSERT(replicated());
+    }
+
     Y_UNIT_TEST(Mirror3dcRestoresDurabilityBeyondWriteQuorum) {
         TEnvironmentSetup env(TEnvironmentSetup::TSettings{
             .NodeCount = 9,

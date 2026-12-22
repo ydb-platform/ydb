@@ -46,6 +46,7 @@ public:
     ui32 SignatureUpdateCount = 0;
     NKikimrProto::EReplyStatus Status = NKikimrProto::UNKNOWN;
     TActorId ReplyLeader;
+    TActorId ReplyLeaderTablet;
     ui64 ReplyClusterStateGeneration = Max<ui64>();
     ui64 ReplyClusterStateGuid = Max<ui64>();
     TEvStateStorage::TSignature Signatures;
@@ -98,6 +99,7 @@ public:
                     ++ReplyCount;
                     Status = reply->Status;
                     ReplyLeader = reply->CurrentLeader;
+                    ReplyLeaderTablet = reply->CurrentLeaderTablet;
                     ReplyClusterStateGeneration = reply->ClusterStateGeneration;
                     ReplyClusterStateGuid = reply->ClusterStateGuid;
                     Signatures = reply->Signature;
@@ -777,19 +779,52 @@ Y_UNIT_TEST_SUITE(TStateStorageProxyLookup) {
         UNIT_ASSERT_VALUES_EQUAL(f.Signatures.GetReplicaSignature(f.Replicas[4]), 5);
     }
 
-    Y_UNIT_TEST(ConflictingLeaderTabletDoesNotCompleteQuorum) {
+    Y_UNIT_TEST(LeaderTabletMajoritySurvivesConflictingReplies) {
+        auto check = [](ui32 generation, ui32 step) {
+            TLookupFixture f;
+            auto reply = [&](ui32 index, const TActorId& tablet, ui32 gen, ui32 currentStep) {
+                f.Reply(index, MakeHolder<TEvStateStorage::TEvReplicaInfo>(
+                    f.TabletId, f.Leader, tablet, gen, currentStep, false, 0, 0, 0));
+            };
+            reply(0, f.Edge, 100, 0);
+            reply(1, f.Edge, 100, 0);
+            reply(2, f.OtherLeader, generation, step);
+            reply(3, f.OtherLeader, generation, step);
+            f.ExpectPending();
+            reply(4, f.OtherLeader, generation, step);
+            f.ExpectReply(NKikimrProto::OK);
+            UNIT_ASSERT_VALUES_EQUAL(f.ReplyLeaderTablet, f.OtherLeader);
+        };
+        check(100, 0);
+        check(100, 1);
+        check(101, 0);
+    }
+
+    Y_UNIT_TEST(SigSyncRetainsLeaderTabletMajorityAfterLateConflict) {
+        TLookupFixture f(TEvStateStorage::TProxyOptions::SigSync);
+        for (ui32 i = 0; i < 5; ++i) {
+            f.Reply(i, MakeHolder<TEvStateStorage::TEvReplicaInfo>(
+                f.TabletId, f.Leader, i < 3 ? f.Edge : f.OtherLeader, 100, 0, false, 0, 0, 0));
+        }
+        f.ExpectReply(NKikimrProto::OK);
+        UNIT_ASSERT_VALUES_EQUAL(f.ReplyLeaderTablet, f.Edge);
+        UNIT_ASSERT_VALUES_EQUAL(f.Signatures.Size(), 5);
+    }
+
+    Y_UNIT_TEST(ConflictingLeaderTabletsNeedDistinctVotes) {
         TLookupFixture f;
         auto reply = [&](ui32 index, const TActorId& tablet) {
             f.Reply(index, MakeHolder<TEvStateStorage::TEvReplicaInfo>(
                 f.TabletId, f.Leader, tablet, 100, 0, false, 0, 0, 0));
         };
         reply(0, f.Edge);
-        reply(1, f.Edge);
-        reply(2, f.OtherLeader);
-        f.ExpectPending();
+        reply(1, f.OtherLeader);
         reply(2, f.Edge);
-        f.ExpectReply(NKikimrProto::OK);
-        UNIT_ASSERT_VALUES_EQUAL(f.ReplyLeader, f.Leader);
+        reply(2, f.Edge);
+        reply(3, f.OtherLeader);
+        f.ExpectPending();
+        f.KnownLeader(4);
+        f.ExpectReply(NKikimrProto::RACE);
     }
 
     Y_UNIT_TEST(DuplicateEmptyReplyDoesNotCountTwice) {

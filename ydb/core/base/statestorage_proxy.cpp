@@ -68,6 +68,8 @@ class TStateStorageProxyRequest : public TActor<TStateStorageProxyRequest> {
 
     TActorId ReplyLeader;
     TActorId ReplyLeaderTablet;
+    ui32 LeaderTabletVotes = 0;
+    TMap<TActorId, ui32> ConflictingTabletVotes;
     ui32 ReplyGeneration;
     ui32 ReplyStep;
     bool ReplyLocked;
@@ -267,6 +269,37 @@ class TStateStorageProxyRequest : public TActor<TStateStorageProxyRequest> {
         return CheckConfigVersion(sender, ev);
     }
 
+    void MergeLeaderTablet(const TActorId& tablet) {
+        // A replica may not know the tablet actor yet. Keep that compatible
+        // with a single known actor, but never use it to break a tie.
+        if (!tablet) {
+            return;
+        }
+        if (ConflictingTabletVotes.empty()) {
+            if (!ReplyLeaderTablet || ReplyLeaderTablet == tablet) {
+                ReplyLeaderTablet = tablet;
+                ++LeaderTabletVotes;
+                return;
+            }
+            // Allocate per-actor counters only on an actual conflict.
+            ConflictingTabletVotes[ReplyLeaderTablet] = LeaderTabletVotes;
+            if (LeaderTabletVotes < Majority()) {
+                ReplyLeaderTablet = {};
+            }
+        }
+        if (++ConflictingTabletVotes[tablet] >= Majority()) {
+            ReplyLeaderTablet = tablet;
+        }
+    }
+
+    TStateStorageInfo::TSelection::EStatus EffectiveReplyStatus() const {
+        using TSelection = TStateStorageInfo::TSelection;
+        if (ReplyStatus == TSelection::StatusOk && !ConflictingTabletVotes.empty() && !ReplyLeaderTablet) {
+            return AccountedReplicasCount() == Replicas ? TSelection::StatusOutdated : TSelection::StatusUnknown;
+        }
+        return ReplyStatus;
+    }
+
     bool MergeReply(TActorId &sender, TEvStateStorage::TEvReplicaInfo *ev) {
         if (!ValidateReply(sender, ev)) {
             return false;
@@ -295,21 +328,16 @@ class TStateStorageProxyRequest : public TActor<TStateStorageProxyRequest> {
                 const bool reset = gen > ReplyGeneration || step > ReplyStep || leader != ReplyLeader;
                 const TActorId replyLeaderTablet = ActorIdFromProto(record.GetCurrentLeaderTablet());
 
-                if (leader == ReplyLeader && ReplyLeaderTablet && replyLeaderTablet && ReplyLeaderTablet != replyLeaderTablet) {
-                    YDB_LOG_ERROR("StateStorageProxy ignored conflicting leader tablet",
-                        {"replica", replicaId}, {"tabletId", TabletID}, {"leader", leader});
-                    return false;
-                }
-
-                ReplyGeneration = gen;
-                ReplyStep = step;
-
-                if (ReplyLeader != leader) {
+                if (reset) {
+                    ReplyStatus = TStateStorageInfo::TSelection::StatusUnknown;
                     ReplyLeader = leader;
-                    ReplyLeaderTablet = replyLeaderTablet;
-                } else if (!ReplyLeaderTablet) {
-                    ReplyLeaderTablet = replyLeaderTablet;
+                    ReplyGeneration = gen;
+                    ReplyStep = step;
+                    ReplyLeaderTablet = {};
+                    LeaderTabletVotes = 0;
+                    ConflictingTabletVotes.clear();
                 }
+                MergeLeaderTablet(replyLeaderTablet);
 
                 // todo: accurate handling of locked flag
                 ReplyLocked = (reset ? false : ReplyLocked) || record.GetLocked();
@@ -442,7 +470,7 @@ class TStateStorageProxyRequest : public TActor<TStateStorageProxyRequest> {
 
     void HandleLookupTimeout() {
         YDB_LOG_DEBUG("ProxyRequest::HandleLookupTimeout");
-        switch (ReplyStatus) {
+        switch (EffectiveReplyStatus()) {
         case TStateStorageInfo::TSelection::StatusUnknown:
             ReplyAndDie(NKikimrProto::TIMEOUT);
             return;
@@ -469,7 +497,7 @@ class TStateStorageProxyRequest : public TActor<TStateStorageProxyRequest> {
             || AccountedReplicasCount() == Replicas;
 
         if (allowReply) {
-            switch (ReplyStatus) {
+            switch (EffectiveReplyStatus()) {
             case TStateStorageInfo::TSelection::StatusUnknown:
                 return; // not yet ready, do nothing
             case TStateStorageInfo::TSelection::StatusOk:
@@ -526,7 +554,7 @@ class TStateStorageProxyRequest : public TActor<TStateStorageProxyRequest> {
     void HandleUpdateTimeout() {
         YDB_LOG_DEBUG("ProxyRequest::HandleUpdateTimeout",
             {"ringGroup", RingGroupIndex});
-        switch (ReplyStatus) {
+        switch (EffectiveReplyStatus()) {
         case TStateStorageInfo::TSelection::StatusUnknown:
             ReplyAndDie(NKikimrProto::TIMEOUT);
             return;
@@ -554,7 +582,7 @@ class TStateStorageProxyRequest : public TActor<TStateStorageProxyRequest> {
         const bool allowReply = ProxyOptions.SigWaitMode != ProxyOptions.SigSync || AccountedReplicasCount() == Replicas;
 
         if (allowReply) {
-            switch (ReplyStatus) {
+            switch (EffectiveReplyStatus()) {
             case TStateStorageInfo::TSelection::StatusUnknown:
                 return;
             case TStateStorageInfo::TSelection::StatusOk:

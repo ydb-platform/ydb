@@ -38,7 +38,7 @@ private:
     TAutoPtr<NActors::IEventHandle> AfterRegister(const NActors::TActorId& self, const NActors::TActorId& parentId) override {
         Y_UNUSED(parentId);
         Become(&TQuerySession::StateWork);
-        return new NActors::IEventHandle(self, self, new NActors::TEvents::TEvBootstrap());
+        return NActors::IEventHandle::Create(self, self, NActors::NewEvent<NActors::TEvents::TEvBootstrap>());
     }
 
     STATEFN(StateWork) {

@@ -144,20 +144,20 @@ private:
                 return;
             }
         }
-        auto ev = new IDqAsyncLookupSource::TEvLookupResult(Request);
+        auto ev = NActors::NewEvent<IDqAsyncLookupSource::TEvLookupResult>(Request);
         Request.reset();
-        TActivationContext::ActorSystem()->Send(new NActors::IEventHandle(ParentId, SelfId(), ev));
+        TActivationContext::ActorSystem()->Send(NActors::IEventHandle::Create(ParentId, SelfId(), ev));
     }
 
     void SendError() {
         auto actorSystem = TActivationContext::ActorSystem();
         TIssues issues;
         issues.AddIssue(TString("User touched mousetrap"));
-        auto errEv = std::make_unique<IDqComputeActorAsyncInput::TEvAsyncInputError>(
-                -1,
-                issues,
-                NYql::NDqProto::StatusIds::GENERIC_ERROR);
-        actorSystem->Send(new NActors::IEventHandle(ParentId, SelfId(), errEv.release()));
+        actorSystem->Send(NActors::IEventHandle::Create(ParentId, SelfId(),
+            NActors::NewEvent<IDqComputeActorAsyncInput::TEvAsyncInputError>(
+                    -1,
+                    issues,
+                    NYql::NDqProto::StatusIds::GENERIC_ERROR)));
     }
 
 private:

@@ -72,7 +72,7 @@ public:
                 break;
             case NConfig::TYdbComputeControlPlane::kCms:
             case NConfig::TYdbComputeControlPlane::kYdbcp:
-                Send(NFq::ControlPlaneStorageServiceActorId(), new TEvControlPlaneStorage::TEvDescribeDatabaseRequest{ CloudId, Scope });
+                Send(NFq::ControlPlaneStorageServiceActorId(), NActors::NewEvent<TEvControlPlaneStorage::TEvDescribeDatabaseRequest>(CloudId, Scope));
                 return;
         }
     }
@@ -369,7 +369,7 @@ private:
 
         SchemeClient->ModifyPermissions(sysPath, settings).Subscribe([actorSystem = TActivationContext::ActorSystem(),
                                                                          self = SelfId()](const NYdb::TAsyncStatus& future) {
-            actorSystem->Send(self, new TEvYdbCompute::TEvUpdateAclResponse(ExtractStatus(future)));
+            actorSystem->Send(self, NActors::NewEvent<TEvYdbCompute::TEvUpdateAclResponse>(ExtractStatus(future)));
         });
     }
 
@@ -537,8 +537,8 @@ private:
             FederatedQuery::CreateConnectionRequest proto;
             *proto.mutable_content() = connection.second.content();
             TEvControlPlaneProxy::TEvCreateConnectionRequest::TPtr request =
-                (NActors::TEventHandle<TEvControlPlaneProxy::TEvCreateConnectionRequest>*)new IEventHandle(
-                    SelfId(), SelfId(), new TEvControlPlaneProxy::TEvCreateConnectionRequest{ {}, proto, {}, {}, {} });
+                (NActors::TEventHandle<TEvControlPlaneProxy::TEvCreateConnectionRequest>*)IEventHandle::Create(
+                    SelfId(), SelfId(), NActors::NewEvent<TEvControlPlaneProxy::TEvCreateConnectionRequest>(TString{}, proto, TString{}, TString{}, TVector<TString>{}));
 
             request.Get()->Get()->YDBClient = Client;
             request.Get()->Get()->ComputeDatabase = ComputeDatabase;
@@ -557,8 +557,8 @@ private:
             FederatedQuery::CreateBindingRequest proto;
             *proto.mutable_content() = binding.second.content();
             TEvControlPlaneProxy::TEvCreateBindingRequest::TPtr request =
-                (NActors::TEventHandle<TEvControlPlaneProxy::TEvCreateBindingRequest>*)new IEventHandle(
-                    SelfId(), SelfId(), new TEvControlPlaneProxy::TEvCreateBindingRequest{ {}, proto, {}, {}, {} });
+                (NActors::TEventHandle<TEvControlPlaneProxy::TEvCreateBindingRequest>*)IEventHandle::Create(
+                    SelfId(), SelfId(), NActors::NewEvent<TEvControlPlaneProxy::TEvCreateBindingRequest>(TString{}, proto, TString{}, TString{}, TVector<TString>{}));
 
             request.Get()->Get()->YDBClient = Client;
             request.Get()->Get()->ComputeDatabase = ComputeDatabase;
@@ -584,7 +584,7 @@ private:
     }
 
     void ReplyAndPassAway() {
-        Send(ParentActorId, new TEvYdbCompute::TEvSynchronizeResponse{ Scope, Issues });
+        Send(ParentActorId, NActors::NewEvent<TEvYdbCompute::TEvSynchronizeResponse>(Scope, Issues));
         PassAway();
     }
 
@@ -592,7 +592,7 @@ private:
         if (errorMessage) {
             issues.AddIssue(errorMessage);
         }
-        Send(ParentActorId, new TEvYdbCompute::TEvSynchronizeResponse{ Scope, issues, NYdb::EStatus::GENERIC_ERROR });
+        Send(ParentActorId, NActors::NewEvent<TEvYdbCompute::TEvSynchronizeResponse>(Scope, issues, NYdb::EStatus::GENERIC_ERROR));
         PassAway();
     }
 
@@ -602,8 +602,9 @@ private:
             {"pageToken", PageToken});
         auto request = CreateListRequest<FederatedQuery::ListConnectionsRequest>(PageToken);
         TPermissions permissions = CreateSuperUserPermissions();
-        std::unique_ptr<TEvControlPlaneStorage::TEvListConnectionsRequest> event{ new TEvControlPlaneStorage::TEvListConnectionsRequest{
-            Scope, request, "internal@user", "internal@token", {}, permissions, {}, {}, {} } };
+        std::unique_ptr<TEvControlPlaneStorage::TEvListConnectionsRequest> event{ NActors::NewEvent<TEvControlPlaneStorage::TEvListConnectionsRequest>(
+            Scope, request, "internal@user", "internal@token", TString{}, permissions, Nothing(), nullptr,
+            FederatedQuery::Internal::ComputeDatabaseInternal{}) };
         event->ExtractSensitiveFields = true;
         Send(ControlPlaneStorageServiceActorId(), event.release());
     }
@@ -614,8 +615,9 @@ private:
             {"pageToken", PageToken});
         auto request = CreateListRequest<FederatedQuery::ListBindingsRequest>(PageToken);
         TPermissions permissions = CreateSuperUserPermissions();
-        std::unique_ptr<TEvControlPlaneStorage::TEvListBindingsRequest> event{ new TEvControlPlaneStorage::TEvListBindingsRequest{
-            Scope, request, "internal@user", "internal@token", {}, permissions, {}, {}, {} } };
+        std::unique_ptr<TEvControlPlaneStorage::TEvListBindingsRequest> event{ NActors::NewEvent<TEvControlPlaneStorage::TEvListBindingsRequest>(
+            Scope, request, "internal@user", "internal@token", TString{}, permissions, Nothing(), nullptr,
+            FederatedQuery::Internal::ComputeDatabaseInternal{}) };
         event->ExtractSensitiveFields = true;
         Send(ControlPlaneStorageServiceActorId(), event.release());
     }
@@ -640,8 +642,9 @@ private:
         FederatedQuery::DescribeBindingRequest request;
         request.set_binding_id(bindingId);
         TPermissions permissions = CreateSuperUserPermissions();
-        std::unique_ptr<TEvControlPlaneStorage::TEvDescribeBindingRequest> event{ new TEvControlPlaneStorage::TEvDescribeBindingRequest{
-            Scope, request, "internal@user", "internal@token", {}, permissions, {}, {}, {} } };
+        std::unique_ptr<TEvControlPlaneStorage::TEvDescribeBindingRequest> event{ NActors::NewEvent<TEvControlPlaneStorage::TEvDescribeBindingRequest>(
+            Scope, request, "internal@user", "internal@token", TString{}, permissions, Nothing(), nullptr,
+            FederatedQuery::Internal::ComputeDatabaseInternal{}) };
         event->ExtractSensitiveFields = true;
         Send(ControlPlaneStorageServiceActorId(), event.release());
     }
@@ -681,8 +684,8 @@ private:
                 break;
             case NConfig::TYdbComputeControlPlane::kCms:
             case NConfig::TYdbComputeControlPlane::kYdbcp:
-                std::unique_ptr<TEvControlPlaneStorage::TEvModifyDatabaseRequest> event{ new TEvControlPlaneStorage::TEvModifyDatabaseRequest{
-                    CloudId, Scope } };
+                std::unique_ptr<TEvControlPlaneStorage::TEvModifyDatabaseRequest> event{ NActors::NewEvent<TEvControlPlaneStorage::TEvModifyDatabaseRequest>(
+                    CloudId, Scope ) };
                 event->Synchronized = true;
                 if (WorkloadManagerConfig.GetEnable()) {
                     event->WorkloadManagerSynchronized = true;
@@ -725,7 +728,7 @@ private:
                         "total_cpu_limit_percent_per_node"_a = resourcePool.GetTotalCpuLimitPercentPerNode()));
                 })
                 .Subscribe([actorSystem = TActivationContext::ActorSystem(), self = SelfId(), i](const NYdb::TAsyncStatus& future) {
-                    actorSystem->Send(self, new TEvYdbCompute::TEvCreateResourcePoolResponse(ExtractStatus(future)), 0, i);
+                    actorSystem->Send(self, NActors::NewEvent<TEvYdbCompute::TEvCreateResourcePoolResponse>(ExtractStatus(future)), 0, i);
                 });
         }
 
@@ -763,7 +766,7 @@ private:
                     "total_cpu_limit_percent_per_node"_a = resourcePool.GetTotalCpuLimitPercentPerNode()));
             })
             .Subscribe([actorSystem = TActivationContext::ActorSystem(), self = SelfId(), index](const NYdb::TAsyncStatus& future) {
-                actorSystem->Send(self, new TEvYdbCompute::TEvCreateResourcePoolResponse(ExtractStatus(future)), 0, index);
+                actorSystem->Send(self, NActors::NewEvent<TEvYdbCompute::TEvCreateResourcePoolResponse>(ExtractStatus(future)), 0, index);
             });
         return true;
     }
@@ -893,7 +896,7 @@ public:
         const TString& cloudId = ev->Get()->CloudId;
         const TString& scope = ev->Get()->Scope;
         if (!ComputeConfig.GetYdb().GetSynchronizationService().GetEnable()) {
-            Send(ev->Sender, new TEvYdbCompute::TEvSynchronizeResponse{ scope }, 0, ev->Cookie);
+            Send(ev->Sender, NActors::NewEvent<TEvYdbCompute::TEvSynchronizeResponse>(scope), 0, ev->Cookie);
             return;
         }
 
@@ -911,7 +914,7 @@ public:
 
         switch (it->second.Status) {
             case EScopeStatus::SYNCHRONIZED: {
-                Send(ev->Sender, new TEvYdbCompute::TEvSynchronizeResponse{ scope }, 0, ev->Cookie);
+                Send(ev->Sender, NActors::NewEvent<TEvYdbCompute::TEvSynchronizeResponse>(scope), 0, ev->Cookie);
                 break;
             }
             case EScopeStatus::IN_PROGRESS: {
@@ -930,7 +933,7 @@ public:
         }
 
         for (const auto& request : it->second.Requests) {
-            Send(request->Sender, new TEvYdbCompute::TEvSynchronizeResponse{ ev->Get()->Scope, ev->Get()->Issues, ev->Get()->Status }, 0,
+            Send(request->Sender, NActors::NewEvent<TEvYdbCompute::TEvSynchronizeResponse>(ev->Get()->Scope, ev->Get()->Issues, ev->Get()->Status), 0,
                 request->Cookie);
         }
 
@@ -957,13 +960,13 @@ public:
     void Handle(TEvYdbCompute::TEvInvalidateSynchronizationRequest::TPtr& ev) {
         const TString& scope = ev->Get()->Scope;
         if (!ComputeConfig.GetYdb().GetSynchronizationService().GetEnable()) {
-            Send(ev->Sender, new TEvYdbCompute::TEvInvalidateSynchronizationResponse{ {} }, 0, ev->Cookie);
+            Send(ev->Sender, NActors::NewEvent<TEvYdbCompute::TEvInvalidateSynchronizationResponse>(NYql::TIssues{}), 0, ev->Cookie);
             return;
         }
 
         auto it = Cache.find(scope);
         if (it == Cache.end()) {
-            Send(ev->Sender, new TEvYdbCompute::TEvInvalidateSynchronizationResponse{ {} }, 0, ev->Cookie);
+            Send(ev->Sender, NActors::NewEvent<TEvYdbCompute::TEvInvalidateSynchronizationResponse>(NYql::TIssues{}), 0, ev->Cookie);
             return;
         }
 
@@ -976,7 +979,7 @@ public:
                 break;
             }
         }
-        Send(ev->Sender, new TEvYdbCompute::TEvInvalidateSynchronizationResponse{ {} }, 0, ev->Cookie);
+        Send(ev->Sender, NActors::NewEvent<TEvYdbCompute::TEvInvalidateSynchronizationResponse>(NYql::TIssues{}), 0, ev->Cookie);
     }
 
 private:

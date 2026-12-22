@@ -86,10 +86,10 @@ Y_UNIT_TEST_SUITE(MessageStreamReadActor) {
             }
             UNIT_ASSERT(condition());
         };
-        runtime.Send(new IEventHandle(actorId, TActorId(), new TEvExecuteMessageStreamCallback([&] {
+        runtime.Send(IEventHandle::Create(actorId, TActorId(), NActors::NewEvent<TEvExecuteMessageStreamCallback>([&] {
             callbacks.push_back(1);
         })));
-        runtime.Send(new IEventHandle(actorId, TActorId(), new TEvExecuteMessageStreamCallback([&] {
+        runtime.Send(IEventHandle::Create(actorId, TActorId(), NActors::NewEvent<TEvExecuteMessageStreamCallback>([&] {
             callbacks.push_back(2);
         })));
         dispatchUntil([&] {
@@ -100,7 +100,7 @@ Y_UNIT_TEST_SUITE(MessageStreamReadActor) {
 
         // Resume the first callback, then block on the second one with a new timer.
         factory->Permits = 1;
-        runtime.Send(new IEventHandle(actorId, TActorId(), new TEvents::TEvWakeup(201)));
+        runtime.Send(IEventHandle::Create(actorId, TActorId(), NActors::NewEvent<TEvents::TEvWakeup>(201)));
         dispatchUntil([&] {
             return timers.size() == 2;
         });

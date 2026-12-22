@@ -92,7 +92,7 @@ struct TFixture {
                 UsedPipes.push_back(ev->Recipient);
                 Proposals += ev->Type == TEvSchemeShard::TEvModifySchemeTransaction::EventType;
                 Subscriptions += ev->Type == TEvSchemeShard::TEvNotifyTxCompletion::EventType;
-                Runtime.Send(new IEventHandle(Tablet, ev->Sender, ev->ReleaseBase().Release(), 0, ev->Cookie));
+                Runtime.Send(IEventHandle::Create(Tablet, ev->Sender, ev->ReleaseBase().Release(), 0, ev->Cookie));
             }
             // Suppress the actual pipe, including its bootstrap and shutdown.
             ev.Reset();
@@ -119,7 +119,7 @@ struct TFixture {
             request = Request();
         }
         TEvTxUserProxy::TEvProposeTransaction::TPtr event = reinterpret_cast<TEventHandle<TEvTxUserProxy::TEvProposeTransaction>*>(
-            new IEventHandle(MakeServiceId(Runtime.GetNodeId()), Client, request.Release(), 0, Cookie));
+            IEventHandle::Create(MakeServiceId(Runtime.GetNodeId()), Client, request.Release(), 0, Cookie));
         const auto operation = event->Get()->Record.GetTransaction().GetModifyScheme().GetOperationType();
         const THolder<ISchemeTransactionFactory> factory(ISchemeTransactionFactory::TFactory::Construct(
             operation == NKikimrSchemeOp::ESchemeOpAlterStreamingQuery ? operation : NKikimrSchemeOp::ESchemeOpCreateStreamingQuery));
@@ -136,7 +136,7 @@ struct TFixture {
     }
 
     void ReplyNavigation(TEvTxProxySchemeCache::TEvNavigateKeySet::TPtr ev) {
-        Runtime.Send(new IEventHandle(Actor, Cache, new TEvTxProxySchemeCache::TEvNavigateKeySetResult(ev->Get()->Request.Release())));
+        Runtime.Send(IEventHandle::Create(Actor, Cache, NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(ev->Get()->Request.Release())));
     }
 
     static void Allow(TNavigate::TEntry& entry, ui32 access = NACLib::CreateTable | NACLib::AlterSchema) {
@@ -166,13 +166,13 @@ struct TFixture {
 
     void Connect(ui32 node = 0, size_t index = 0, ui64 generation = Generation, NKikimrProto::EReplyStatus status = NKikimrProto::OK,
         bool leader = true) {
-        Runtime.Send(new IEventHandle(Actor, Pipe(index),
-            new TEvTabletPipe::TEvClientConnected(SchemeShard, status, Pipe(index), node ? RemoteMetadata : Tablet, leader, false, generation)));
+        Runtime.Send(IEventHandle::Create(Actor, Pipe(index),
+            NActors::NewEvent<TEvTabletPipe::TEvClientConnected>(SchemeShard, status, Pipe(index), node ? RemoteMetadata : Tablet, leader, false, generation)));
     }
 
     void Allocate() {
         Runtime.GrabEdgeEvent<TEvTxUserProxy::TEvAllocateTxId>(Proxy);
-        Runtime.Send(new IEventHandle(Actor, Proxy, new TEvTxUserProxy::TEvAllocateTxIdResult(TxId, {}, {})));
+        Runtime.Send(IEventHandle::Create(Actor, Proxy, NActors::NewEvent<TEvTxUserProxy::TEvAllocateTxIdResult>(TxId, NTxProxy::TTxProxyServices{}, TIntrusivePtr<NTxProxy::TTxProxyMon>{})));
     }
 
     auto Proposal() {
@@ -190,14 +190,14 @@ struct TFixture {
     void Accept(NKikimrScheme::EStatus status = NKikimrScheme::StatusAccepted) {
         auto response = MakeHolder<TEvSchemeShard::TEvModifySchemeTransactionResult>(status, TxId, SchemeShard);
         response->Record.SetPathId(10);
-        Runtime.Send(new IEventHandle(Actor, Tablet, response.Release()));
+        Runtime.Send(IEventHandle::Create(Actor, Tablet, response.Release()));
         auto notify = Runtime.GrabEdgeEvent<TEvSchemeShard::TEvNotifyTxCompletion>(Tablet);
         UNIT_ASSERT_VALUES_EQUAL(notify->Get()->Record.GetTxId(), TxId);
         UNIT_ASSERT_VALUES_EQUAL(Trackers, 0);
     }
 
     void Complete() {
-        Runtime.Send(new IEventHandle(Actor, Tablet, new TEvSchemeShard::TEvNotifyTxCompletionResult(TxId)));
+        Runtime.Send(IEventHandle::Create(Actor, Tablet, new TEvSchemeShard::TEvNotifyTxCompletionResult(TxId)));
     }
 
     void FillQuery(TNavigate::TEntry& entry, TActorId owner = {}) {
@@ -255,8 +255,8 @@ Y_UNIT_TEST_SUITE(StreamingQuerySchemeTransaction) {
             f.Allocate();
             f.Proposal();
         }
-        f.Runtime.Send(new IEventHandle(
-            f.Actor, f.Client, new TEvents::TEvResumeRunnable(new TInvokeExceptionHandler()), TEvents::TEvResumeRunnable::EventFlags));
+        f.Runtime.Send(IEventHandle::Create(
+            f.Actor, f.Client, NActors::NewEvent<TEvents::TEvResumeRunnable>(new TInvokeExceptionHandler()), TEvents::TEvResumeRunnable::EventFlags));
         const auto response = f.Response(TStatus::ExecError, NKikimrScheme::StatusSchemeError);
         UNIT_ASSERT_STRING_CONTAINS(response->Get()->Record.GetSchemeShardReason(), "Unhandled exception: injected failure");
         UNIT_ASSERT_VALUES_EQUAL(f.Trackers, 0);
@@ -457,12 +457,12 @@ Y_UNIT_TEST_SUITE(StreamingQuerySchemeTransaction) {
         f.Connect();
         f.Runtime.GrabEdgeEvent<TEvTxUserProxy::TEvAllocateTxId>(f.Proxy);
         const auto oldPipe = f.Pipe();
-        f.Runtime.Send(new IEventHandle(f.Actor, oldPipe, new TEvTabletPipe::TEvClientDestroyed(TFixture::SchemeShard, oldPipe, f.Tablet)));
+        f.Runtime.Send(IEventHandle::Create(f.Actor, oldPipe, NActors::NewEvent<TEvTabletPipe::TEvClientDestroyed>(TFixture::SchemeShard, oldPipe, f.Tablet)));
         const auto newPipe = f.Pipe(1);
-        f.Runtime.Send(new IEventHandle(f.Actor, f.Proxy, new TEvTxUserProxy::TEvAllocateTxIdResult(TFixture::TxId, {}, {})));
+        f.Runtime.Send(IEventHandle::Create(f.Actor, f.Proxy, NActors::NewEvent<TEvTxUserProxy::TEvAllocateTxIdResult>(TFixture::TxId, NTxProxy::TTxProxyServices{}, TIntrusivePtr<NTxProxy::TTxProxyMon>{})));
         // Late notifications from the old pipe must not reconnect or fail the actor.
         f.Connect();
-        f.Runtime.Send(new IEventHandle(f.Actor, oldPipe, new TEvTabletPipe::TEvClientDestroyed(TFixture::SchemeShard, oldPipe, f.Tablet)));
+        f.Runtime.Send(IEventHandle::Create(f.Actor, oldPipe, NActors::NewEvent<TEvTabletPipe::TEvClientDestroyed>(TFixture::SchemeShard, oldPipe, f.Tablet)));
         f.Runtime.SimulateSleep(TDuration::MilliSeconds(1));
         UNIT_ASSERT_VALUES_EQUAL(f.Proposals, 0);
         f.Connect(0, 1, TFixture::Generation + 1);
@@ -486,7 +486,7 @@ Y_UNIT_TEST_SUITE(StreamingQuerySchemeTransaction) {
         if constexpr (Accepted) {
             f.Accept();
         }
-        f.Runtime.Send(new IEventHandle(f.Actor, f.Pipe(), new TEvTabletPipe::TEvClientDestroyed(TFixture::SchemeShard, f.Pipe(), f.Tablet)));
+        f.Runtime.Send(IEventHandle::Create(f.Actor, f.Pipe(), NActors::NewEvent<TEvTabletPipe::TEvClientDestroyed>(TFixture::SchemeShard, f.Pipe(), f.Tablet)));
         f.Response(TStatus::ProxyShardNotAvailable, NKikimrScheme::StatusNotAvailable);
         UNIT_ASSERT_VALUES_EQUAL(f.Pipes.size(), 1);
         UNIT_ASSERT_VALUES_EQUAL(f.Proposals, 1);
@@ -508,7 +508,7 @@ Y_UNIT_TEST_SUITE(StreamingQuerySchemeTransaction) {
         response->Record.SetSchemeShardStatus(NKikimrScheme::StatusSuccess);
         response->Record.SetTxId(TFixture::TxId);
         const auto expected = response->Record.SerializeAsString();
-        f.Runtime.Send(new IEventHandle(f.Actor, f.RemoteMetadata, response.Release()), 1);
+        f.Runtime.Send(IEventHandle::Create(f.Actor, f.RemoteMetadata, response.Release()), 1);
         const auto actual = f.Response(TStatus::ExecComplete, NKikimrScheme::StatusSuccess);
         UNIT_ASSERT_VALUES_EQUAL(actual->Get()->Record.SerializeAsString(), expected);
         f.Runtime.WaitFor("session unsubscribed", [&] {
@@ -539,7 +539,7 @@ Y_UNIT_TEST_SUITE(StreamingQuerySchemeTransaction) {
         if constexpr (Disconnect) {
             f.Runtime.DisconnectNodes(0, 1);
         } else {
-            f.Runtime.Send(new IEventHandle(f.Actor, f.RemoteMetadata,
+            f.Runtime.Send(IEventHandle::Create(f.Actor, f.RemoteMetadata,
                 new TEvents::TEvUndelivered(TEvTxUserProxy::TEvProposeTransaction::EventType, TEvents::TEvUndelivered::ReasonActorUnknown)));
         }
         f.Response(TStatus::ProxyShardNotAvailable, NKikimrScheme::StatusNotAvailable);
@@ -559,7 +559,7 @@ Y_UNIT_TEST_SUITE(StreamingQuerySchemeTransaction) {
                 MakeHolder<TEvSchemeShard::TEvModifySchemeTransactionResult>(status, TFixture::TxId, TFixture::SchemeShard, "reason");
             response->Record.SetPathId(10);
             response->Record.AddIssues()->set_message("issue");
-            f.Runtime.Send(new IEventHandle(f.Actor, f.Tablet, response.Release()));
+            f.Runtime.Send(IEventHandle::Create(f.Actor, f.Tablet, response.Release()));
             const auto result = f.Response(status == NKikimrScheme::StatusAlreadyExists ? TStatus::ExecComplete : TStatus::ExecError, status);
             UNIT_ASSERT_VALUES_EQUAL(result->Get()->Record.GetTxId(), TFixture::TxId);
             UNIT_ASSERT_VALUES_EQUAL(result->Get()->Record.GetSchemeShardTabletId(), TFixture::SchemeShard);
@@ -576,7 +576,7 @@ Y_UNIT_TEST_SUITE(StreamingQuerySchemeTransaction) {
         f.Submit(3);   // Reaching the redirect limit still allows execution on the local SchemeShard.
         UNIT_ASSERT_VALUES_EQUAL(f.Subscriptions, 0);
         f.Accept(ImmediateSuccess ? NKikimrScheme::StatusSuccess : NKikimrScheme::StatusAccepted);
-        f.Runtime.Send(new IEventHandle(f.Actor, f.Tablet, new TEvSchemeShard::TEvNotifyTxCompletionResult(TFixture::TxId + 1)));
+        f.Runtime.Send(IEventHandle::Create(f.Actor, f.Tablet, new TEvSchemeShard::TEvNotifyTxCompletionResult(TFixture::TxId + 1)));
         f.Runtime.SimulateSleep(TDuration::MilliSeconds(1));
         UNIT_ASSERT_VALUES_EQUAL(f.Trackers, 0);
         f.Complete();

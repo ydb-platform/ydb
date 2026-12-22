@@ -135,17 +135,17 @@ struct TFixture: public NUnitTest::TBaseFixture {
     void Send(T* event, ui64 seqNo, ui64 confirmed = 0, TActorId consumer = {}) {
         event->Record.MutableTransportMeta()->SetSeqNo(seqNo);
         event->Record.MutableTransportMeta()->SetConfirmedSeqNo(confirmed);
-        Runtime.Send(new IEventHandle(QueueId, consumer ? consumer : Consumer, event));
+        Runtime.Send(IEventHandle::Create(QueueId, consumer ? consumer : Consumer, event));
         Pump();
     }
 
     void Connect() {
-        Runtime.Send(new IEventHandle(QueueId, Consumer, new TEvInterconnect::TEvNodeConnected(Consumer.NodeId())));
+        Runtime.Send(IEventHandle::Create(QueueId, Consumer, NActors::NewEvent<TEvInterconnect::TEvNodeConnected>(Consumer.NodeId())));
         Pump();
     }
 
     void Disconnect() {
-        Runtime.Send(new IEventHandle(QueueId, Consumer, new TEvInterconnect::TEvNodeDisconnected(Consumer.NodeId())));
+        Runtime.Send(IEventHandle::Create(QueueId, Consumer, NActors::NewEvent<TEvInterconnect::TEvNodeDisconnected>(Consumer.NodeId())));
         Pump();
     }
 
@@ -157,7 +157,7 @@ struct TFixture: public NUnitTest::TBaseFixture {
     }
 
     void Reconnect() {
-        Runtime.Send(new IEventHandle(QueueId, Consumer, new TEvInterconnect::TEvNodeDisconnected(Consumer.NodeId())));
+        Runtime.Send(IEventHandle::Create(QueueId, Consumer, NActors::NewEvent<TEvInterconnect::TEvNodeDisconnected>(Consumer.NodeId())));
         Pump();
         Connect();
     }
@@ -177,7 +177,7 @@ struct TFixture: public NUnitTest::TBaseFixture {
 
     void AssertStopped() {
         auto edge = Runtime.AllocateEdgeActor();
-        Runtime.Send(new IEventHandle(QueueId, edge, new TEvents::TEvWakeup(), IEventHandle::FlagTrackDelivery));
+        Runtime.Send(IEventHandle::Create(QueueId, edge, NActors::NewEvent<TEvents::TEvWakeup>(), IEventHandle::FlagTrackDelivery));
         auto event = Runtime.GrabEdgeEvent<TEvents::TEvUndelivered>(edge, TDuration::Seconds(1));
         UNIT_ASSERT(event);
         UNIT_ASSERT_VALUES_EQUAL(event->Get()->Reason, TEvents::TEvUndelivered::ReasonActorUnknown);
@@ -208,7 +208,7 @@ Y_UNIT_TEST_SUITE(TSolomonMetricsQueueRetry) {
         // Returning consumers cannot obtain successful completion from a new
         // session after their unacknowledged data was discarded.
         // Use the local consumer to observe ActorUnknown without live interconnect.
-        Runtime.Send(new IEventHandle(QueueId, survivor, new TRequest(), IEventHandle::FlagTrackDelivery));
+        Runtime.Send(IEventHandle::Create(QueueId, survivor, new TRequest(), IEventHandle::FlagTrackDelivery));
         auto undelivered = Runtime.GrabEdgeEvent<TEvents::TEvUndelivered>(survivor, TDuration::Seconds(1));
         UNIT_ASSERT(undelivered);
         UNIT_ASSERT_VALUES_EQUAL(undelivered->Get()->Reason, TEvents::TEvUndelivered::ReasonActorUnknown);
@@ -239,7 +239,7 @@ Y_UNIT_TEST_SUITE(TSolomonMetricsQueueRetry) {
         Pop(1, 1);
         for (unsigned i = 0; i != 2; ++i) {
             Runtime.Send(
-                new IEventHandle(QueueId, Consumer, new TEvents::TEvUndelivered(TBatch::EventType, TEvents::TEvUndelivered::Disconnected)));
+                IEventHandle::Create(QueueId, Consumer, new TEvents::TEvUndelivered(TBatch::EventType, TEvents::TEvUndelivered::Disconnected)));
             Pump();
         }
         UNIT_ASSERT_VALUES_EQUAL(DisconnectDeadlines.size(), 1);
@@ -348,7 +348,7 @@ Y_UNIT_TEST_SUITE(TSolomonMetricsQueueRetry) {
         Connect();
         Responses.clear();
         Runtime.Send(
-            new IEventHandle(QueueId, Consumer, new TEvents::TEvUndelivered(TBatch::EventType, TEvents::TEvUndelivered::ReasonActorUnknown)));
+            IEventHandle::Create(QueueId, Consumer, new TEvents::TEvUndelivered(TBatch::EventType, TEvents::TEvUndelivered::ReasonActorUnknown)));
         Pump();
         UNIT_ASSERT_VALUES_EQUAL(Unsubscribes, 0);
         Reconnect();

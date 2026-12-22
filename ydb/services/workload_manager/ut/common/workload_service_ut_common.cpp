@@ -106,7 +106,7 @@ public:
         if (!Settings_.HangUpDuringExecution_ || ExecutionContinued) {
             Send(ev->Sender, response.release());
         } else {
-            DelayedAckQueue.emplace(new IEventHandle(ev->Sender, SelfId(), response.release()));
+            DelayedAckQueue.emplace(IEventHandle::Create(ev->Sender, SelfId(), response.release()));
         }
     }
 
@@ -138,9 +138,9 @@ public:
 private:
     template <typename TEvent>
     void SendNotification() const {
-        Send(Owner, new TEvent());
+        Send(Owner, NActors::NewEvent<TEvent>());
         if (Settings_.InFlightCoordinatorActorId_) {
-            Send(*Settings_.InFlightCoordinatorActorId_, new TEvent());
+            Send(*Settings_.InFlightCoordinatorActorId_, NActors::NewEvent<TEvent>());
         }
     }
 
@@ -212,7 +212,7 @@ private:
             const auto runnerId = *PendingRequests.begin();
             PendingRequests.erase(runnerId);
 
-            Send(runnerId, new TEvQueryRunner::TEvContinueExecution(NewPromise()));
+            Send(runnerId, NActors::NewEvent<TEvQueryRunner::TEvContinueExecution>(NewPromise()));
             RunningRequests.insert(runnerId);
         }
     }
@@ -242,7 +242,7 @@ struct TFakeTicketParserActor: public TActor<TFakeTicketParserActor> {
         NACLib::TUserToken::TUserTokenInitFields args;
         args.UserSID = ev->Get()->Ticket;
         TIntrusivePtr<NACLib::TUserToken> userToken = MakeIntrusive<NACLib::TUserToken>(args);
-        Send(ev->Sender, new TEvTicketParser::TEvAuthorizeTicketResult(ev->Get()->Ticket, userToken));
+        Send(ev->Sender, NActors::NewEvent<TEvTicketParser::TEvAuthorizeTicketResult>(ev->Get()->Ticket, userToken));
     }
 };
 
@@ -540,7 +540,7 @@ public:
 
     void ContinueQueryExecution(const TQueryRunnerResultAsync& query) const override {
         auto promise = NewPromise();
-        GetRuntime()->Send(query.QueryRunnerActor, query.EdgeActor, new TEvQueryRunner::TEvContinueExecution(promise));
+        GetRuntime()->Send(query.QueryRunnerActor, query.EdgeActor, NActors::NewEvent<TEvQueryRunner::TEvContinueExecution>(promise));
         promise.GetFuture().GetValue(FUTURE_WAIT_TIMEOUT);
     }
 
@@ -698,7 +698,7 @@ private:
     std::unique_ptr<NKqp::TEvKqp::TEvQueryRequest> GetQueryRequest(const TString& query, const TQueryRunnerSettings& settings) const {
         UNIT_ASSERT_C(settings.PoolId_, "Query pool id is not specified");
 
-        auto event = std::make_unique<NKqp::TEvKqp::TEvQueryRequest>();
+        auto event = NActors::MakeEventUnique<NKqp::TEvKqp::TEvQueryRequest>();
         event->Record.SetUserToken(NACLib::TUserToken("", settings.UserSID_, settings.GroupSIDs_).SerializeAsString());
 
         auto request = event->Record.MutableRequest();
@@ -877,7 +877,7 @@ void WaitForClassifierPropagation(TTestActorRuntime& runtime, ui32 nodeIndex, co
     const TActorId edgeActor = runtime.AllocateEdgeActor(nodeIndex);
 
     runtime.Send(NMetadata::NProvider::MakeServiceId(nodeId), edgeActor,
-        new NMetadata::NProvider::TEvAskSnapshot(std::make_shared<TResourcePoolClassifierSnapshotsFetcher>()), nodeIndex);
+        NActors::NewEvent<NMetadata::NProvider::TEvAskSnapshot>(std::make_shared<TResourcePoolClassifierSnapshotsFetcher>()), nodeIndex);
 
     const auto response = runtime.GrabEdgeEvent<NMetadata::NProvider::TEvRefreshSubscriberData>(edgeActor, FUTURE_WAIT_TIMEOUT);
     UNIT_ASSERT_C(response, "Timed out waiting for resource pool classifier snapshot refresh");
@@ -894,11 +894,11 @@ void WaitForClassifierPropagation(TTestActorRuntime& runtime, ui32 nodeIndex, co
                     continue;
                 }
                 found = true;
-                runtime.Send(MakeServiceId(nodeId), edgeActor, new TEvSubscribeOnPoolChanges(databaseId, poolId), nodeIndex);
+                runtime.Send(MakeServiceId(nodeId), edgeActor, NActors::NewEvent<TEvSubscribeOnPoolChanges>(databaseId, poolId), nodeIndex);
                 const auto pool = runtime.GrabEdgeEvent<TEvUpdatePoolInfo>(edgeActor, FUTURE_WAIT_TIMEOUT);
                 UNIT_ASSERT_C(pool && pool->Get()->Config, "Failed to load resource pool " << poolId);
                 runtime.Send(MakeWorkloadManagerStateActorId(nodeId), edgeActor,
-                    new TEvUpdatePoolInfo(databaseId, poolId, pool->Get()->Config, pool->Get()->SecurityObject), nodeIndex);
+                    NActors::NewEvent<TEvUpdatePoolInfo>(databaseId, poolId, pool->Get()->Config, pool->Get()->SecurityObject), nodeIndex);
                 break;
             }
         }
@@ -906,7 +906,7 @@ void WaitForClassifierPropagation(TTestActorRuntime& runtime, ui32 nodeIndex, co
     }
 
     runtime.Send(MakeWorkloadManagerStateActorId(nodeId), edgeActor,
-        new NMetadata::NProvider::TEvRefreshSubscriberData(response->Get()->GetSnapshot()), nodeIndex);
+        NActors::NewEvent<NMetadata::NProvider::TEvRefreshSubscriberData>(response->Get()->GetSnapshot()), nodeIndex);
 }
 
 }   // namespace NKikimr::NWorkloadManager

@@ -96,7 +96,7 @@ public:
         if (LocalRecipient) {
             LastSentDataTime = TInstant::Now();
             NActors::TActivationContext::Send(
-                new NActors::IEventHandle(RecipientId, SenderId, ev.Release(), /* flags */ NActors::IEventHandle::FlagTrackDelivery, cookie));
+                NActors::IEventHandle::Create(RecipientId, SenderId, ev.Release(), /* flags */ NActors::IEventHandle::FlagTrackDelivery, cookie));
             return;
         }
 
@@ -200,7 +200,7 @@ private:
             for (ui32 i = 0; i < Event->GetPayloadCount(); ++i) {
                 ev->AddPayload(TRope(Event->GetPayload(i)));
             }
-            return MakeHolder<NActors::IEventHandle>(Recipient, Sender, ev.Release(), NActors::IEventHandle::FlagTrackDelivery, Cookie);
+            return THolder<NActors::IEventHandle>(NActors::IEventHandle::Create(Recipient, Sender, ev.Release(), NActors::IEventHandle::FlagTrackDelivery, Cookie));
         }
 
     private:

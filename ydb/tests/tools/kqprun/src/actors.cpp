@@ -40,7 +40,7 @@ public:
         Trace_.Attribute("query.name", QueryLabel_);
         Trace_.Attribute("query.index", static_cast<i64>(QueryId_));
         NActors::ActorIdToProto(SelfId(), Request_->Record.MutableRequestActorId());
-        Send(new NActors::IEventHandle(
+        Send(NActors::IEventHandle::Create(
             NKikimr::NKqp::MakeKqpProxyID(TargetNode_), SelfId(), Request_.release(), 0, 0, nullptr, Trace_.GetTraceId()));
 
         Become(&TRunScriptActorMock::StateFunc);
@@ -160,7 +160,7 @@ public:
     void Bootstrap() {
         Become(&TResourcesWaiterActor::StateFunc);
 
-        Schedule(Settings_.HealthCheckTimeout, new NActors::TEvents::TEvWakeup());
+        Schedule(Settings_.HealthCheckTimeout, NActors::NewEvent<NActors::TEvents::TEvWakeup>());
 
         HealthCheckStage_ = EHealthCheck::NodesCount;
         DoHealthCheck();
@@ -252,7 +252,7 @@ private:
     }
 
     void StartScriptQuery() {
-        auto event = MakeHolder<NKikimr::NKqp::TEvKqp::TEvScriptRequest>();
+        auto event = THolder<NKikimr::NKqp::TEvKqp::TEvScriptRequest>(NActors::NewEvent<NKikimr::NKqp::TEvKqp::TEvScriptRequest>());
         event->Record.SetUserToken(NACLib::TUserToken("", BUILTIN_ACL_ROOT, {}).SerializeAsString());
 
         auto request = event->Record.MutableRequest();
@@ -275,7 +275,7 @@ private:
                                                      << " " << message << CoutColors_.Default();
                 Cout << str << Endl;
             }
-            Schedule(*delay, new NActors::TEvents::TEvWakeup());
+            Schedule(*delay, NActors::NewEvent<NActors::TEvents::TEvWakeup>());
         } else {
             FailTimeout();
         }
@@ -371,7 +371,7 @@ public:
             OpenPromise_.SetValue(SessionId_);
         }
 
-        Schedule(TDuration::Seconds(1), new NActors::TEvents::TEvWakeup());
+        Schedule(TDuration::Seconds(1), NActors::NewEvent<NActors::TEvents::TEvWakeup>());
     }
 
     void CloseSession() {

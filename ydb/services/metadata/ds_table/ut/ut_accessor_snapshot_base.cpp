@@ -114,7 +114,7 @@ std::unique_ptr<NRequest::TEvRequestResult<NRequest::TDialogYQLRequest>> CreateY
     op->set_status(Ydb::StatusIds::SUCCESS);
     op->mutable_result()->PackFrom(qResult);
 
-    return std::make_unique<NRequest::TEvRequestResult<NRequest::TDialogYQLRequest>>(std::move(response));
+    return NActors::MakeEventUnique<NRequest::TEvRequestResult<NRequest::TDialogYQLRequest>>(std::move(response));
 }
 
 template <typename TExtractor>
@@ -146,7 +146,7 @@ Y_UNIT_TEST_SUITE(TDSAccessorPathDrift) {
                 auto& entry = nav->ResultSet.emplace_back();
                 entry.Status = NSchemeCache::TSchemeCacheNavigate::EStatus::Ok;
                 entry.Kind = NSchemeCache::TSchemeCacheNavigate::EKind::KindTable;
-                runtime.Send(new IEventHandle(ev->Sender, ev->Recipient, new TEvTxProxySchemeCache::TEvNavigateKeySetResult(nav.Release())));
+                runtime.Send(IEventHandle::Create(ev->Sender, ev->Recipient, NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(nav.Release())));
 
                 return TTestActorRuntimeBase::EEventAction::DROP;
             }
@@ -201,7 +201,7 @@ Y_UNIT_TEST_SUITE(TDSAccessorPathDrift) {
 
         // As YQL is missing in the runtime and TDSAccessorBase does not receive answer
         // make it manually. Check that TDSAccessorBase works after path mutation.
-        runtime.Send(new IEventHandle(accessorId, sender, CreateYQLResponse(1).release()));
+        runtime.Send(IEventHandle::Create(accessorId, sender, CreateYQLResponse(1).release()));
 
         auto res = runtime.GrabEdgeEvent<TDSAccessorSimple::TEvController::TEvResult>(sender);
         UNIT_ASSERT(res);

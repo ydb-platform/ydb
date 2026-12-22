@@ -126,13 +126,13 @@ struct TTestBootstrap: public TTestActorRuntime {
                          .Release());
 
         auto ev = BuildEvReadyState();
-        Send(new IEventHandle(CheckpointCoordinator, RunActor, ev.release()));
+        Send(IEventHandle::Create(CheckpointCoordinator, RunActor, ev.release()));
 
         EnableScheduleForActor(CheckpointCoordinator);
     }
 
     std::unique_ptr<NFq::TEvCheckpointCoordinator::TEvReadyState> BuildEvReadyState() {
-        auto event = std::make_unique<NFq::TEvCheckpointCoordinator::TEvReadyState>();
+        auto event = NActors::MakeEventUnique<NFq::TEvCheckpointCoordinator::TEvReadyState>();
         auto& tasks = *GraphState.MutableTask();
         const auto& actorIds = GraphState.GetActorId();
         for (int i = 0; i < static_cast<int>(tasks.size()); ++i) {
@@ -211,21 +211,21 @@ struct TTestBootstrap: public TTestActorRuntime {
     }
 
     void MockRegisterCoordinatorResponseEvent(NYql::TIssues issues = NYql::TIssues()) {
-        Send(new IEventHandle(CheckpointCoordinator, StorageProxy, new TEvCheckpointStorage::TEvRegisterCoordinatorResponse(std::move(issues))));
+        Send(IEventHandle::Create(CheckpointCoordinator, StorageProxy, NActors::NewEvent<TEvCheckpointStorage::TEvRegisterCoordinatorResponse>(std::move(issues))));
     }
 
     void MockNewCheckpointCoordinatorAckEvent(TActorId& sender) {
-        Send(new IEventHandle(CheckpointCoordinator, sender, new NYql::NDq::TEvDqCompute::TEvNewCheckpointCoordinatorAck()));
+        Send(IEventHandle::Create(CheckpointCoordinator, sender, new NYql::NDq::TEvDqCompute::TEvNewCheckpointCoordinatorAck()));
     }
 
     void MockCheckpointsMetadataResponse(NYql::TIssues issues = NYql::TIssues(), TVector<TCheckpointMetadata> checkpoints = {}) {
-        Send(new IEventHandle(CheckpointCoordinator, StorageProxy,
-            new TEvCheckpointStorage::TEvGetCheckpointsMetadataResponse(std::move(checkpoints), std::move(issues))));
+        Send(IEventHandle::Create(CheckpointCoordinator, StorageProxy,
+            NActors::NewEvent<TEvCheckpointStorage::TEvGetCheckpointsMetadataResponse>(std::move(checkpoints), std::move(issues))));
     }
 
     void MockCreateCheckpointResponse(TCheckpointId& checkpointId, NYql::TIssues issues = NYql::TIssues()) {
-        Send(new IEventHandle(CheckpointCoordinator, StorageProxy,
-            new TEvCheckpointStorage::TEvCreateCheckpointResponse(checkpointId, std::move(issues), GraphDescId, 0)));
+        Send(IEventHandle::Create(CheckpointCoordinator, StorageProxy,
+            NActors::NewEvent<TEvCheckpointStorage::TEvCreateCheckpointResponse>(checkpointId, std::move(issues), GraphDescId, 0)));
     }
 
     void MockNodeStateSavedEvent(TCheckpointId& checkpointId, TActorId& sender) {
@@ -234,7 +234,7 @@ struct TTestBootstrap: public TTestActorRuntime {
         ev->Record.MutableCheckpoint()->SetId(checkpointId.SeqNo);
         ev->Record.SetStatus(NYql::NDqProto::TEvSaveTaskStateResult::OK);
         ev->Record.SetStateSizeBytes(100);
-        Send(new IEventHandle(CheckpointCoordinator, sender, ev.release()));
+        Send(IEventHandle::Create(CheckpointCoordinator, sender, ev.release()));
     }
 
     void MockNodeStateSaveFailedEvent(TCheckpointId& checkpointId, TActorId& sender) {
@@ -242,36 +242,36 @@ struct TTestBootstrap: public TTestActorRuntime {
         ev->Record.MutableCheckpoint()->SetGeneration(checkpointId.CoordinatorGeneration);
         ev->Record.MutableCheckpoint()->SetId(checkpointId.SeqNo);
         ev->Record.SetStatus(NYql::NDqProto::TEvSaveTaskStateResult::STORAGE_ERROR);
-        Send(new IEventHandle(CheckpointCoordinator, sender, ev.release()));
+        Send(IEventHandle::Create(CheckpointCoordinator, sender, ev.release()));
     }
 
     void MockSetCheckpointPendingCommitStatusResponse(TCheckpointId& checkpointId, NYql::TIssues issues = NYql::TIssues()) {
-        Send(new IEventHandle(CheckpointCoordinator, StorageProxy,
-            new TEvCheckpointStorage::TEvSetCheckpointPendingCommitStatusResponse(checkpointId, std::move(issues))));
+        Send(IEventHandle::Create(CheckpointCoordinator, StorageProxy,
+            NActors::NewEvent<TEvCheckpointStorage::TEvSetCheckpointPendingCommitStatusResponse>(checkpointId, std::move(issues))));
     }
 
     void MockChangesCommittedEvent(TCheckpointId& checkpointId, TActorId& sender) {
-        Send(new IEventHandle(CheckpointCoordinator, sender,
+        Send(IEventHandle::Create(CheckpointCoordinator, sender,
             new NYql::NDq::TEvDqCompute::TEvStateCommitted(checkpointId.SeqNo, checkpointId.CoordinatorGeneration, ActorToTask[sender])));
     }
 
     void MockCompleteCheckpointResponse(TCheckpointId& checkpointId, NYql::TIssues issues = NYql::TIssues()) {
-        Send(new IEventHandle(
-            CheckpointCoordinator, StorageProxy, new TEvCheckpointStorage::TEvCompleteCheckpointResponse(checkpointId, std::move(issues))));
+        Send(IEventHandle::Create(
+            CheckpointCoordinator, StorageProxy, NActors::NewEvent<TEvCheckpointStorage::TEvCompleteCheckpointResponse>(checkpointId, std::move(issues))));
     }
 
     void MockAbortCheckpointResponse(TCheckpointId& checkpointId, NYql::TIssues issues = NYql::TIssues()) {
-        Send(new IEventHandle(
-            CheckpointCoordinator, StorageProxy, new TEvCheckpointStorage::TEvAbortCheckpointResponse(checkpointId, std::move(issues))));
+        Send(IEventHandle::Create(
+            CheckpointCoordinator, StorageProxy, NActors::NewEvent<TEvCheckpointStorage::TEvAbortCheckpointResponse>(checkpointId, std::move(issues))));
     }
 
     void MockScheduleCheckpointing() {
-        Send(new IEventHandle(
-            CheckpointCoordinator, CheckpointCoordinator, new TEvCheckpointCoordinator::TEvScheduleCheckpointing(/* waitStatistics */ false)));
+        Send(IEventHandle::Create(
+            CheckpointCoordinator, CheckpointCoordinator, NActors::NewEvent<TEvCheckpointCoordinator::TEvScheduleCheckpointing>(/* waitStatistics */ false)));
     }
 
     void MockRunGraph() {
-        Send(new IEventHandle(CheckpointCoordinator, CheckpointCoordinator, new TEvCheckpointCoordinator::TEvRunGraph{}));
+        Send(IEventHandle::Create(CheckpointCoordinator, CheckpointCoordinator, NActors::NewEvent<TEvCheckpointCoordinator::TEvRunGraph>()));
     }
 };
 }   // anonymous namespace
@@ -405,7 +405,7 @@ Y_UNIT_TEST_SUITE(TCheckpointCoordinatorTests) {
             UNIT_ASSERT(restore);
             UNIT_ASSERT_VALUES_EQUAL(restore->Get()->Record.GetCheckpoint().GetGeneration(), checkpointId.CoordinatorGeneration);
             UNIT_ASSERT_VALUES_EQUAL(restore->Get()->Record.GetCheckpoint().GetId(), checkpointId.SeqNo);
-            test.Send(new IEventHandle(test.CheckpointCoordinator, actor,
+            test.Send(IEventHandle::Create(test.CheckpointCoordinator, actor,
                 new NYql::NDq::TEvDqCompute::TEvRestoreFromCheckpointResult(restore->Get()->Record.GetCheckpoint(), test.ActorToTask.at(actor),
                     NYql::NDqProto::TEvRestoreFromCheckpointResult::OK, {})));
         }

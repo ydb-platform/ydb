@@ -43,7 +43,7 @@ using NMetadata::NProvider::TEvTrackOperationCompletion;
 using NMetadata::NProvider::TEvTrackOperationFinished;
 
 THolder<TEvTrackOperationCompletion> CopyTracking(const TEvTrackOperationCompletion& request) {
-    auto result = MakeHolder<TEvTrackOperationCompletion>();
+    auto result = THolder<TEvTrackOperationCompletion>(NActors::NewEvent<TEvTrackOperationCompletion>());
     result->SetDatabase(request.GetDatabase());
     result->SetDatabaseId(request.GetDatabaseId());
     result->SetTypeId(request.GetTypeId());
@@ -162,7 +162,7 @@ struct TContinuationTest {
 
     TActorId StartOnNode(const TString& query, ui32 node) {
         const auto edge = Runtime.AllocateEdgeActor(node);
-        auto request = MakeHolder<TEvKqp::TEvQueryRequest>();
+        auto request = THolder<TEvKqp::TEvQueryRequest>(NActors::NewEvent<TEvKqp::TEvQueryRequest>());
         ActorIdToProto(edge, request->Record.MutableRequestActorId());
         request->Record.MutableRequest()->SetAction(NKikimrKqp::QUERY_ACTION_EXECUTE);
         request->Record.MutableRequest()->SetType(NKikimrKqp::QUERY_TYPE_SQL_GENERIC_QUERY);
@@ -171,7 +171,7 @@ struct TContinuationTest {
         NACLib::TUserToken token(BUILTIN_ACL_ROOT, TVector<NACLib::TSID>{});
         token.SaveSerializationInfo();
         request->Record.SetUserToken(token.GetSerializedToken());
-        Runtime.Send(new IEventHandle(MakeKqpProxyID(Runtime.GetNodeId(node)), edge, request.Release()), node);
+        Runtime.Send(IEventHandle::Create(MakeKqpProxyID(Runtime.GetNodeId(node)), edge, request.Release()), node);
         return edge;
     }
 
@@ -195,7 +195,7 @@ struct TContinuationTest {
     }
 
     void Replay(const TEvTrackOperationCompletion& request, ui32 node = 0) {
-        Runtime.Send(new IEventHandle(NMetadata::NProvider::MakeServiceId(Runtime.GetNodeId(node)), Runtime.AllocateEdgeActor(node),
+        Runtime.Send(IEventHandle::Create(NMetadata::NProvider::MakeServiceId(Runtime.GetNodeId(node)), Runtime.AllocateEdgeActor(node),
                          CopyTracking(request).Release()), node);
     }
 
@@ -270,7 +270,7 @@ struct TContinuationTest {
         // Simulate owner loss without running operation cleanup or acknowledging the client.
         UNIT_ASSERT(Runtime.FindActor(owner));
         const auto node = owner.NodeId() - Runtime.GetFirstNodeId();
-        Runtime.Send(new IEventHandle(owner, Runtime.AllocateEdgeActor(node), new TEvents::TEvResumeRunnable(new TOwnerCrash()),
+        Runtime.Send(IEventHandle::Create(owner, Runtime.AllocateEdgeActor(node), NActors::NewEvent<TEvents::TEvResumeRunnable>(new TOwnerCrash()),
                          TEvents::TEvResumeRunnable::EventFlags), node);
         WaitFor("operation owner unregistered", [&] {
             return !Runtime.FindActor(owner);
@@ -285,7 +285,7 @@ struct TContinuationTest {
         tx.SetWorkingDir("/Root");
         tx.SetOperationType(NKikimrSchemeOp::ESchemeOpDropStreamingQuery);
         tx.MutableDrop()->SetName(TString(QueryName));
-        Runtime.Send(new IEventHandle(MakeTxProxyID(), edge, request.Release()));
+        Runtime.Send(IEventHandle::Create(MakeTxProxyID(), edge, request.Release()));
         auto response = Runtime.GrabEdgeEvent<TEvTxUserProxy::TEvProposeTransactionStatus>(edge);
         UNIT_ASSERT(response);
         UNIT_ASSERT_VALUES_EQUAL(response->Get()->Status(), NTxProxy::TResultStatus::ExecInProgress);
@@ -328,7 +328,7 @@ Y_UNIT_TEST_SUITE(KqpStreamingOperationContinuation) {
                 return;
             }
             // Deserialize at the receiver, as Interconnect does between different versions.
-            ev.Reset(new IEventHandle(ev->GetTypeRewrite(), ev->Flags, ev->Recipient, ev->Sender, ev->ReleaseChainBuffer(), ev->Cookie));
+            ev.Reset(IEventHandle::Create(ev->GetTypeRewrite(), ev->Flags, ev->Recipient, ev->Sender, ev->ReleaseChainBuffer(), ev->Cookie));
         });
         tracking.Unblock().Stop();
         f.WaitFor("owner answered the compatible liveness probe", [&] {
@@ -794,7 +794,7 @@ Y_UNIT_TEST_SUITE(KqpStreamingOperationContinuation) {
                 auto response = MakeHolder<TEvTxUserProxy::TEvProposeTransactionStatus>();
                 response->Record.SetStatus(NTxProxy::TResultStatus::ProxyShardNotAvailable);
                 response->Record.SetSchemeShardStatus(NKikimrScheme::StatusNotAvailable);
-                f.Runtime.Send(new IEventHandle(ev->Sender, ev->Recipient, response.Release(), 0, ev->Cookie));
+                f.Runtime.Send(IEventHandle::Create(ev->Sender, ev->Recipient, response.Release(), 0, ev->Cookie));
                 ev.Reset();
             }
         });
@@ -829,9 +829,9 @@ Y_UNIT_TEST_SUITE(KqpStreamingOperationContinuation) {
             NProtobufJson::Json2Proto(json, state);
             if (state.GetStatus() == NKikimrKqp::TStreamingQueryState::STATUS_CREATED) {
                 stateError = true;
-                auto response = MakeHolder<TEvKqp::TEvQueryResponse>();
+                auto response = THolder<TEvKqp::TEvQueryResponse>(NActors::NewEvent<TEvKqp::TEvQueryResponse>());
                 response->Record.SetYdbStatus(Ydb::StatusIds::BAD_REQUEST);
-                f.Runtime.Send(new IEventHandle(ev->Sender, ev->Recipient, response.Release(), 0, ev->Cookie));
+                f.Runtime.Send(IEventHandle::Create(ev->Sender, ev->Recipient, response.Release(), 0, ev->Cookie));
                 ev.Reset();
             }
         });
@@ -846,7 +846,7 @@ Y_UNIT_TEST_SUITE(KqpStreamingOperationContinuation) {
                 auto response = MakeHolder<TEvTxUserProxy::TEvProposeTransactionStatus>();
                 response->Record.SetStatus(NTxProxy::TResultStatus::ProxyShardNotAvailable);
                 response->Record.SetSchemeShardStatus(NKikimrScheme::StatusNotAvailable);
-                f.Runtime.Send(new IEventHandle(ev->Sender, ev->Recipient, response.Release(), 0, ev->Cookie));
+                f.Runtime.Send(IEventHandle::Create(ev->Sender, ev->Recipient, response.Release(), 0, ev->Cookie));
                 ev.Reset();
             }
         });
@@ -915,9 +915,9 @@ Y_UNIT_TEST_SUITE(KqpStreamingOperationContinuation) {
         auto failure = f.Runtime.AddObserver<TEvKqp::TEvQueryRequest>([&](auto& ev) {
             if (ev->Get()->GetQuery().Contains("-- TUnlockStreamingQueryRequestActor::ReadQueryInfo")) {
                 ++unlocks;
-                auto response = MakeHolder<TEvKqp::TEvQueryResponse>();
+                auto response = THolder<TEvKqp::TEvQueryResponse>(NActors::NewEvent<TEvKqp::TEvQueryResponse>());
                 response->Record.SetYdbStatus(Ydb::StatusIds::BAD_REQUEST);
-                f.Runtime.Send(new IEventHandle(ev->Sender, ev->Recipient, response.Release(), 0, ev->Cookie));
+                f.Runtime.Send(IEventHandle::Create(ev->Sender, ev->Recipient, response.Release(), 0, ev->Cookie));
                 ev.Reset();
             }
         });
@@ -972,7 +972,7 @@ Y_UNIT_TEST_SUITE(KqpStreamingOperationContinuation) {
                 transactionActor = ev->Sender;
                 auto response = MakeHolder<TEvTxUserProxy::TEvProposeTransactionStatus>(
                     TryLater ? NTxProxy::TResultStatus::ProxyShardTryLater : NTxProxy::TResultStatus::ProxyNotReady);
-                f.Runtime.Send(new IEventHandle(ev->Sender, ev->Recipient, response.Release(), 0, ev->Cookie));
+                f.Runtime.Send(IEventHandle::Create(ev->Sender, ev->Recipient, response.Release(), 0, ev->Cookie));
                 ev.Reset();
             } else {
                 UNIT_ASSERT_VALUES_EQUAL(ev->Sender, transactionActor);
@@ -1071,7 +1071,7 @@ Y_UNIT_TEST_SUITE(KqpStreamingOperationContinuation) {
                 auto response = MakeHolder<TEvTxUserProxy::TEvProposeTransactionStatus>();
                 response->Record.SetStatus(NTxProxy::TResultStatus::ExecError);
                 response->Record.SetSchemeShardStatus(errors[requests - 1]);
-                f.Runtime.Send(new IEventHandle(ev->Sender, ev->Recipient, response.Release(), 0, ev->Cookie));
+                f.Runtime.Send(IEventHandle::Create(ev->Sender, ev->Recipient, response.Release(), 0, ev->Cookie));
                 ev.Reset();
             }
         });
@@ -1127,7 +1127,7 @@ Y_UNIT_TEST_SUITE(KqpStreamingOperationContinuation) {
                 auto response = MakeHolder<TEvTxUserProxy::TEvProposeTransactionStatus>();
                 response->Record.SetStatus(NTxProxy::TResultStatus::ProxyShardNotAvailable);
                 response->Record.SetSchemeShardStatus(NKikimrScheme::StatusNotAvailable);
-                f.Runtime.Send(new IEventHandle(ev->Sender, ev->Recipient, response.Release(), 0, ev->Cookie));
+                f.Runtime.Send(IEventHandle::Create(ev->Sender, ev->Recipient, response.Release(), 0, ev->Cookie));
                 ev.Reset();
             }
         });
@@ -1321,7 +1321,7 @@ Y_UNIT_TEST_SUITE(KqpStreamingOperationContinuation) {
                 auto response = MakeHolder<TEvTxUserProxy::TEvProposeTransactionStatus>();
                 response->Record.SetStatus(NTxProxy::TResultStatus::ExecError);
                 response->Record.SetSchemeShardStatus(NKikimrScheme::StatusPreconditionFailed);
-                f.Runtime.Send(new IEventHandle(ev->Sender, ev->Recipient, response.Release(), 0, ev->Cookie));
+                f.Runtime.Send(IEventHandle::Create(ev->Sender, ev->Recipient, response.Release(), 0, ev->Cookie));
                 ev.Reset();
             }
         });
@@ -1483,9 +1483,9 @@ Y_UNIT_TEST_SUITE(KqpStreamingOperationContinuation) {
         UNIT_ASSERT(state.HasOperationActorId());
         auto request = std::move(validating.front());
         validating.pop_front();
-        auto response = MakeHolder<TEvKqp::TEvQueryResponse>();
+        auto response = THolder<TEvKqp::TEvQueryResponse>(NActors::NewEvent<TEvKqp::TEvQueryResponse>());
         response->Record.SetYdbStatus(Ydb::StatusIds::BAD_REQUEST);
-        f.Runtime.Send(new IEventHandle(request->Sender, request->Recipient, response.Release(), 0, request->Cookie));
+        f.Runtime.Send(IEventHandle::Create(request->Sender, request->Recipient, response.Release(), 0, request->Cookie));
         f.WaitFor("same tracker retries provisional validation", [&] {
             return !validating.empty();
         });
@@ -1946,9 +1946,9 @@ Y_UNIT_TEST_SUITE(KqpStreamingOperationContinuation) {
         auto failure = f.Runtime.AddObserver<TEvKqp::TEvQueryRequest>([&](auto& ev) {
             if (!failed && ev->Get()->GetQuery().Contains("-- TUpdateStreamingQueryStateRequestActor::ReadQueryInfo")) {
                 failed = true;
-                auto response = MakeHolder<TEvKqp::TEvQueryResponse>();
+                auto response = THolder<TEvKqp::TEvQueryResponse>(NActors::NewEvent<TEvKqp::TEvQueryResponse>());
                 response->Record.SetYdbStatus(Ydb::StatusIds::BAD_REQUEST);
-                f.Runtime.Send(new IEventHandle(ev->Sender, ev->Recipient, response.Release(), 0, ev->Cookie));
+                f.Runtime.Send(IEventHandle::Create(ev->Sender, ev->Recipient, response.Release(), 0, ev->Cookie));
                 ev.Reset();
             }
         });
@@ -2064,8 +2064,8 @@ Y_UNIT_TEST_SUITE(KqpStreamingOperationContinuation) {
         });
         auto request = std::move(starting.front());
         starting.pop_front();
-        f.Runtime.Send(new IEventHandle(request->Sender, request->Recipient,
-            new TEvKqp::TEvScriptResponse(Ydb::StatusIds::UNAVAILABLE, { NYql::TIssue("Injected transient script creation failure") }), 0,
+        f.Runtime.Send(IEventHandle::Create(request->Sender, request->Recipient,
+            NActors::NewEvent<TEvKqp::TEvScriptResponse>(Ydb::StatusIds::UNAVAILABLE, NYql::TIssues{ NYql::TIssue("Injected transient script creation failure") }), 0,
             request->Cookie));
         f.WaitFinished(1);
         UNIT_ASSERT(starting.empty());
@@ -2086,8 +2086,8 @@ Y_UNIT_TEST_SUITE(KqpStreamingOperationContinuation) {
         f.Runtime.SetFastSimulatedTime(false);
         f.Exec(f.CreateQuery());
         auto denied = f.Runtime.AddObserver<TEvGetScriptExecutionOperation>([&](auto& ev) {
-            f.Runtime.Send(new IEventHandle(ev->Sender, ev->Recipient,
-                new TEvGetScriptExecutionOperationResponse(Ydb::StatusIds::UNAUTHORIZED, { NYql::TIssue("Script lookup denied") }),
+            f.Runtime.Send(IEventHandle::Create(ev->Sender, ev->Recipient,
+                NActors::NewEvent<TEvGetScriptExecutionOperationResponse>(Ydb::StatusIds::UNAUTHORIZED, NYql::TIssues{ NYql::TIssue("Script lookup denied") }),
                 /* flags */ 0, ev->Cookie));
             ev.Reset();
         });
@@ -2114,8 +2114,8 @@ Y_UNIT_TEST_SUITE(KqpStreamingOperationContinuation) {
         f.Exec(f.CreateQuery());
         auto acknowledgeWithoutCreating = f.Runtime.AddObserver<TEvKqp::TEvScriptRequest>([&](auto& ev) {
             const auto& id = ev->Get()->ExecutionId.value();
-            f.Runtime.Send(new IEventHandle(
-                ev->Sender, ev->Recipient, new TEvKqp::TEvScriptResponse(ScriptExecutionOperationFromExecutionId(id), id,
+            f.Runtime.Send(IEventHandle::Create(
+                ev->Sender, ev->Recipient, NActors::NewEvent<TEvKqp::TEvScriptResponse>(ScriptExecutionOperationFromExecutionId(id), id,
                                                Ydb::Query::EXEC_STATUS_STARTING, Ydb::Query::EXEC_MODE_EXECUTE), /* flags */ 0, ev->Cookie));
             ev.Reset();
         });
@@ -2136,7 +2136,7 @@ Y_UNIT_TEST_SUITE(KqpStreamingOperationContinuation) {
         f.Runtime.SetFastSimulatedTime(false);
         const auto setSecure = [&](bool secure) {
             f.Runtime.GetAppData().FeatureFlags.SetEnableSecureScriptExecutions(secure);
-            f.Runtime.Send(MakeKqpProxyID(f.Runtime.GetNodeId()), f.Runtime.AllocateEdgeActor(), new TEvFeatureFlags::TEvChanged());
+            f.Runtime.Send(MakeKqpProxyID(f.Runtime.GetNodeId()), f.Runtime.AllocateEdgeActor(), NActors::NewEvent<TEvFeatureFlags::TEvChanged>());
         };
         setSecure(false);
         f.Exec(f.CreateQuery());
@@ -2201,8 +2201,8 @@ Y_UNIT_TEST_SUITE(KqpStreamingOperationContinuation) {
         TTestActorRuntime::TEventObserverHolder failure;
         if constexpr (ScriptError) {
             failure = f.Runtime.AddObserver<TEvKqp::TEvScriptRequest>([&](auto& ev) {
-                f.Runtime.Send(new IEventHandle(ev->Sender, ev->Recipient,
-                    new TEvKqp::TEvScriptResponse(Ydb::StatusIds::BAD_REQUEST, { NYql::TIssue("Injected script creation failure") }), 0,
+                f.Runtime.Send(IEventHandle::Create(ev->Sender, ev->Recipient,
+                    NActors::NewEvent<TEvKqp::TEvScriptResponse>(Ydb::StatusIds::BAD_REQUEST, NYql::TIssues{ NYql::TIssue("Injected script creation failure") }), 0,
                     ev->Cookie));
                 ev.Reset();
             });

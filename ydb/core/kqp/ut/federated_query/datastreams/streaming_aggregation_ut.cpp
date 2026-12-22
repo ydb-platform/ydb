@@ -60,7 +60,7 @@ public:
         if (ev->GetTypeRewrite() == TEvKqp::TEvQueryRequest::EventType) {
             const auto& request = *ev->Get<TEvKqp::TEvQueryRequest>();
             if (request.GetQuery().Contains("DECLARE $key") && request.GetQuery().Contains(TStringBuilder() << '`' << TablePath << '`')) {
-                auto response = MakeHolder<TEvKqp::TEvQueryResponse>(MakeIntrusive<NActors::TProtoArenaHolder>());
+                auto response = THolder<TEvKqp::TEvQueryResponse>(NActors::NewEvent<TEvKqp::TEvQueryResponse>(MakeIntrusive<NActors::TProtoArenaHolder>()));
                 if (Handler(request, *response)) {
                     Send(ev->Sender, response.Release(), 0, ev->Cookie);
                     return;
@@ -101,7 +101,7 @@ public:
     }
 
     void Resume() {
-        ActorSystem.Send(Proxy, new TEvents::TEvWakeup());
+        ActorSystem.Send(Proxy, NActors::NewEvent<TEvents::TEvWakeup>());
     }
 
 private:
@@ -171,7 +171,7 @@ private:
                 const auto cookie = ++NextCookie;
                 Replies.emplace(cookie, std::pair(ev->Sender, ev->Cookie));
                 // Store PendingCommit durably, but hold the reply which enables commit notifications.
-                Send(Storage, new TEvents::TEvSetCheckpointPendingCommitStatusRequest(request.CoordinatorId, request.CheckpointId,
+                Send(Storage, NActors::NewEvent<TEvents::TEvSetCheckpointPendingCommitStatusRequest>(request.CoordinatorId, request.CheckpointId,
                                   request.StateSizeBytes), 0, cookie);
                 return;
             }
@@ -183,7 +183,7 @@ private:
             }
             const auto [recipient, cookie] = Replies.at(ev->Cookie);
             Replies.erase(ev->Cookie);
-            auto reply = MakeHolder<IEventHandle>(recipient, ev->Sender, ev->ReleaseBase().Release(), 0, cookie);
+            auto reply = THolder<IEventHandle>(IEventHandle::Create(recipient, ev->Sender, ev->ReleaseBase().Release(), 0, cookie));
             if (BlockCommit) {
                 PendingCommit.emplace_back(std::move(reply));
             } else {
@@ -235,11 +235,11 @@ public:
     }
 
     void ResumeCreation() {
-        ActorSystem.Send(Proxy, new TEvents::TEvWakeup(0));
+        ActorSystem.Send(Proxy, NActors::NewEvent<TEvents::TEvWakeup>(0));
     }
 
     void ResumeCommit() {
-        ActorSystem.Send(Proxy, new TEvents::TEvWakeup(1));
+        ActorSystem.Send(Proxy, NActors::NewEvent<TEvents::TEvWakeup>(1));
     }
 
     const std::shared_ptr<TPendingCommitCheckpointProxy::TState> State = std::make_shared<TPendingCommitCheckpointProxy::TState>();

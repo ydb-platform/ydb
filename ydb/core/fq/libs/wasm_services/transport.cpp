@@ -163,7 +163,7 @@ struct TTransportExecutor::TImpl {
             if (!Closed) {
                 Pending.push_back(std::move(job));
                 if (!std::exchange(WakePosted, true)) {
-                    System->Send(new NActors::IEventHandle(Actor, {}, new TEvRun));
+                    System->Send(NActors::IEventHandle::Create(Actor, {}, NActors::NewEvent<TEvRun>()));
                 }
                 return;
             }
@@ -241,7 +241,7 @@ private:
             active.Generation = ++Generation;
             if (due != TInstant::Max()) {
                 active.Cookie.Reset(NActors::ISchedulerCookie::Make2Way());
-                Schedule(due, new TEvDeadline(job, active.Generation), active.Cookie.Get());
+                Schedule(due, NActors::NewEvent<TEvDeadline>(job, active.Generation), active.Cookie.Get());
             }
         }
     }
@@ -267,7 +267,7 @@ private:
             }
             State->WakePosted = !State->Pending.empty();
             if (State->WakePosted) {
-                Send(SelfId(), new TEvRun);
+                Send(SelfId(), NActors::NewEvent<TEvRun>());
             }
         }
         for (auto& job : jobs) {

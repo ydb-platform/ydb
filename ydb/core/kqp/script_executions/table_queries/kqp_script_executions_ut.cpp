@@ -169,13 +169,13 @@ struct TScriptExecutionsYdbSetup {
 
     TEvKqp::TEvScriptResponse::TPtr RunQueryInDb(const TString& query = "SELECT 42", TDuration resultsTtl = TestResultsTtl,
         const std::vector<NKikimrKqp::TScriptExecutionRetryState::TMapping> retryMapping = {}) {
-        auto ev = MakeHolder<TEvKqp::TEvScriptRequest>();
+        auto ev = THolder<TEvKqp::TEvScriptRequest>(NActors::NewEvent<TEvKqp::TEvScriptRequest>());
         ev->Record = GetQueryRequest(query);
         ev->ResultsTtl = resultsTtl;
         ev->RetryMapping = retryMapping;
 
         const auto edgeActor = GetRuntime()->AllocateEdgeActor();
-        GetRuntime()->Send(new IEventHandle(MakeKqpProxyID(GetRuntime()->GetNodeId()), edgeActor, ev.Release()));
+        GetRuntime()->Send(IEventHandle::Create(MakeKqpProxyID(GetRuntime()->GetNodeId()), edgeActor, ev.Release()));
 
         const auto reply = GetRuntime()->GrabEdgeEvent<TEvKqp::TEvScriptResponse>(edgeActor, TestTimeout);
         UNIT_ASSERT_C(reply, "CreateScript response is empty");
@@ -375,7 +375,7 @@ struct TScriptExecutionsYdbSetup {
 
         const auto edgeActor = GetRuntime()->AllocateEdgeActor();
         GetRuntime()->Send(MakeKqpProxyID(GetRuntime()->GetFirstNodeId()), edgeActor,
-            new TEvGetScriptExecutionOperation(
+            NActors::NewEvent<TEvGetScriptExecutionOperation>(
                 TestDatabase, NOperationId::TOperationId(ScriptExecutionOperationFromExecutionId(executionId)), BUILTIN_ACL_ROOT));
 
         auto reply = GetRuntime()->GrabEdgeEvent<TEvGetScriptExecutionOperationResponse>(edgeActor, TestTimeout);
@@ -388,7 +388,7 @@ struct TScriptExecutionsYdbSetup {
         const TString& executionId, i32 resultSetId, i64 offset = 0, i64 rowsLimit = 0, std::optional<TString> userSID = BUILTIN_ACL_ROOT) {
         const auto edgeActor = GetRuntime()->AllocateEdgeActor();
         GetRuntime()->Send(MakeKqpProxyID(GetRuntime()->GetFirstNodeId()), edgeActor,
-            new TEvFetchScriptResultsRequest(TestDatabase, executionId, std::move(userSID), resultSetId, offset, rowsLimit, 0, TInstant::Max()));
+            NActors::NewEvent<TEvFetchScriptResultsRequest>(TestDatabase, executionId, std::move(userSID), resultSetId, offset, rowsLimit, 0, TInstant::Max()));
 
         auto reply = GetRuntime()->GrabEdgeEvent<TEvFetchScriptResultsResponse>(edgeActor, TestTimeout);
         UNIT_ASSERT_C(reply, "FetchScriptResults response is empty");
@@ -725,7 +725,7 @@ Y_UNIT_TEST_SUITE(ScriptExecutionsTest) {
             UNIT_ASSERT_VALUES_EQUAL(lookup->Get()->GraphId, graphId);
             UNIT_ASSERT(lookup->Get()->Statuses ==
                         TVector<NFq::ECheckpointStatus>({ NFq::ECheckpointStatus::PendingCommit, NFq::ECheckpointStatus::Completed }));
-            runtime.Send(lookup->Sender, storage, new TStorage::TEvGetCheckpointsMetadataResponse(std::move(checkpoints), {}));
+            runtime.Send(lookup->Sender, storage, NActors::NewEvent<TStorage::TEvGetCheckpointsMetadataResponse>(std::move(checkpoints), NYql::TIssues{}));
 
             const auto finalized = runtime.GrabEdgeEvent<NPrivate::TEvPrivate::TEvFinalizeScriptLeaseResult>(owner, TestTimeout);
             UNIT_ASSERT(finalized);
@@ -1055,7 +1055,7 @@ Y_UNIT_TEST_SUITE(ScriptExecutionsTest) {
             }
 
             const auto edge = runtime.AllocateEdgeActor();
-            runtime.Send(MakeSchemeCacheID(), edge, new TEvTxProxySchemeCache::TEvNavigateKeySet(request.Release()));
+            runtime.Send(MakeSchemeCacheID(), edge, NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySet>(request.Release()));
             const auto response = runtime.GrabEdgeEvent<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(edge, TestTimeout);
             UNIT_ASSERT(response);
 
@@ -1078,8 +1078,8 @@ Y_UNIT_TEST_SUITE(ScriptExecutionsTest) {
             runtime.GetAppData().FeatureFlags.SetEnableSecureScriptExecutions(!allowed);
             const auto proxy = MakeKqpProxyID(runtime.GetNodeId());
             const auto edgeActor = runtime.AllocateEdgeActor();
-            runtime.Send(proxy, edgeActor, new TEvFeatureFlags::TEvChanged());
-            runtime.Send(proxy, edgeActor, new TEvEnsureScriptExecutionTables());
+            runtime.Send(proxy, edgeActor, NActors::NewEvent<TEvFeatureFlags::TEvChanged>());
+            runtime.Send(proxy, edgeActor, NActors::NewEvent<TEvEnsureScriptExecutionTables>());
             const auto response = runtime.GrabEdgeEvent<TEvScriptExecutionsTablesCreationFinished>(edgeActor, TestTimeout);
             UNIT_ASSERT(response);
             UNIT_ASSERT_C(response->Get()->Success, response->Get()->Issues.ToOneLineString());

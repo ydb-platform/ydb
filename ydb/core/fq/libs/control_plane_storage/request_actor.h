@@ -147,15 +147,15 @@ protected:
                 {"name", name},
                 {"request", TrimForLogs(Request->Get()->Request.DebugString())},
                 {"ERROR", internalIssues.ToOneLineString()});
-            event = std::make_unique<TResponseEvent>(issues);
+            event = NActors::MakeEventUnique<TResponseEvent>(issues);
         } else {
             YDB_LOG_WARN_COMP(::NKikimrServices::YQ_CONTROL_PLANE_STORAGE, "SUCCESS",
                 {"name", name},
                 {"request", TrimForLogs(Request->Get()->Request.DebugString())});
             if constexpr (TResponseEvent::Auditable) {
-                event = std::make_unique<TResponseEvent>(result, auditDetails);
+                event = NActors::MakeEventUnique<TResponseEvent>(result, auditDetails);
             } else {
-                event = std::make_unique<TResponseEvent>(result);
+                event = NActors::MakeEventUnique<TResponseEvent>(result);
             }
         }
         SendResponseEventAndPassAway(std::move(event), !issues);
@@ -174,7 +174,7 @@ protected:
         status.Subscribe([actorSystem = NActors::TActivationContext::ActorSystem(), selfId = this->SelfId(), resultSets](
                              const NYdb::TAsyncStatus& status) mutable {
             actorSystem->Send(
-                new IEventHandle(selfId, selfId, new TEvControlPlaneStorageInternal::TEvDbRequestResult(status, std::move(resultSets))));
+                IEventHandle::Create(selfId, selfId, NActors::NewEvent<TEvControlPlaneStorageInternal::TEvDbRequestResult>(status, std::move(resultSets))));
         });
     }
 

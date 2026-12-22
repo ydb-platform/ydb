@@ -91,10 +91,10 @@ struct TQueryClassifierFixture: public NUnitTest::TBaseFixture {
     }
 
     NKqp::TEvKqp::TEvQueryResponse::TPtr Send(std::function<void(NKikimrKqp::TQueryRequest&)> fill) {
-        auto ev = MakeHolder<NKqp::TEvKqp::TEvQueryRequest>();
+        auto ev = THolder<NKqp::TEvKqp::TEvQueryRequest>(NActors::NewEvent<NKqp::TEvKqp::TEvQueryRequest>());
         ev->Record.MutableRequest()->SetTimeoutMs(30000);
         fill(*ev->Record.MutableRequest());
-        Runtime->Send(new IEventHandle(ProxyId, Sender, ev.Release()));
+        Runtime->Send(IEventHandle::Create(ProxyId, Sender, ev.Release()));
         auto reply = Runtime->GrabEdgeEventRethrow<NKqp::TEvKqp::TEvQueryResponse>(Sender, TDuration::Seconds(30));
         UNIT_ASSERT(reply);
         return reply;
@@ -148,7 +148,7 @@ struct TQueryClassifierFixture: public NUnitTest::TBaseFixture {
 
     TString CreateSession() {
         auto request = MakeHolder<NKqp::TEvKqp::TEvCreateSessionRequest>();
-        Runtime->Send(new IEventHandle(ProxyId, Sender, request.Release()));
+        Runtime->Send(IEventHandle::Create(ProxyId, Sender, request.Release()));
         auto reply = Runtime->GrabEdgeEventRethrow<NKqp::TEvKqp::TEvCreateSessionResponse>(Sender, TDuration::Seconds(30));
         UNIT_ASSERT(reply);
         UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Record.GetYdbStatus(), Ydb::StatusIds::SUCCESS);

@@ -57,7 +57,7 @@ public:
             [computeActorId = ComputeActorId_, inputIndex = InputIndex_, actorSystem = TActivationContext::ActorSystem(), selfId = SelfId()](
                 const NThreading::TFuture<TGenericCredentials>& future) {
                 try {
-                    actorSystem->Send(selfId, new TEvGotCredentials(ExtractFromConstFuture(future)));
+                    actorSystem->Send(selfId, NActors::NewEvent<TEvGotCredentials>(ExtractFromConstFuture(future)));
                 } catch (std::exception& ex) {
                     // GetAuthInfoAsync handles retries internally
                     NConnector::NApi::TError error;
@@ -184,10 +184,10 @@ private:
                 if (result.Status.Ok()) {
                     YQL_ENSURE(result.Response, "empty response");
                     auto ev = new TEventPart(std::move(*result.Response));
-                    actorSystem->Send(new NActors::IEventHandle(selfId, selfId, ev));
+                    actorSystem->Send(NActors::IEventHandle::Create(selfId, selfId, ev));
                 } else {
                     auto ev = new TEventFinished(std::move(result.Status));
-                    actorSystem->Send(new NActors::IEventHandle(selfId, selfId, ev));
+                    actorSystem->Send(NActors::IEventHandle::Create(selfId, selfId, ev));
                 }
             });
     }
@@ -199,7 +199,7 @@ private:
         if (result.Status.Ok()) {
             YQL_ENSURE(result.Iterator, "uninitialized iterator");
             auto ev = new TIteratorEvent(std::move(result.Iterator));
-            actorSystem->Send(new NActors::IEventHandle(selfId, {}, ev));
+            actorSystem->Send(NActors::IEventHandle::Create(selfId, {}, ev));
         } else {
             NotifyComputeActorWithError(actorSystem, computeActorId, inputIndex, NConnector::ErrorFromGRPCStatus(result.Status));
         }
@@ -225,18 +225,18 @@ private:
     }
 
     void NotifyComputeActorWithData() {
-        Send(ComputeActorId_, new TEvNewAsyncInputDataArrived(InputIndex_));
+        Send(ComputeActorId_, NActors::NewEvent<TEvNewAsyncInputDataArrived>(InputIndex_));
     }
 
     static void NotifyComputeActorWithError(
         TActorSystem* actorSystem, NActors::TActorId computeActorId, ui64 inputIndex, const NConnector::NApi::TError& error) {
         actorSystem->Send(
-            computeActorId, new TEvAsyncInputError(inputIndex, NConnector::ErrorToIssues(error), NConnector::ErrorToDqStatus(error)));
+            computeActorId, NActors::NewEvent<TEvAsyncInputError>(inputIndex, NConnector::ErrorToIssues(error), NConnector::ErrorToDqStatus(error)));
         return;
     }
 
     static void NotifyComputeActorWithIssue(TActorSystem* actorSystem, NActors::TActorId computeActorId, ui64 inputIndex, TIssue issue) {
-        actorSystem->Send(computeActorId, new TEvAsyncInputError(inputIndex, TIssues{ std::move(issue) },
+        actorSystem->Send(computeActorId, NActors::NewEvent<TEvAsyncInputError>(inputIndex, TIssues{ std::move(issue) },
                                               NDqProto::StatusIds::StatusCode::StatusIds_StatusCode_INTERNAL_ERROR));
         return;
     }

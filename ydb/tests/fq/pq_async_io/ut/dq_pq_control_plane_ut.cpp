@@ -70,7 +70,7 @@ public:
     {
         UNIT_ASSERT(settings.IncludeStats);
         ++Calls;
-        TActivationContext::ActorSystem()->Send(Observer, new TEvDescribeCalled());
+        TActivationContext::ActorSystem()->Send(Observer, NActors::NewEvent<TEvDescribeCalled>());
         if (ThrowOnDescribe) {
             throw std::runtime_error("describe exception");
         }
@@ -92,7 +92,7 @@ public:
         const TString&, NFq::TMessageStreamPartitionId partitionId, const TString&, ui64 offset)
     {
         UNIT_ASSERT_C(CommitResult, "Unexpected CommitOffset");
-        TActivationContext::ActorSystem()->Send(Observer, new TEvCommitCalled());
+        TActivationContext::ActorSystem()->Send(Observer, NActors::NewEvent<TEvCommitCalled>());
         if (ThrowOnCommit) {
             throw std::runtime_error("rewind exception");
         }
@@ -225,7 +225,7 @@ protected:
         const auto reader = Runtime.AllocateEdgeActor();
         auto event = MakeHolder<TPqControlPlaneEvents::TEvDescribeConsumer>();
         event->Record = record;
-        Runtime.Send(new IEventHandle(ControlPlaneId, reader, event.Release(), 0, cookie));
+        Runtime.Send(IEventHandle::Create(ControlPlaneId, reader, event.Release(), 0, cookie));
         return reader;
     }
 
@@ -312,7 +312,7 @@ private:
     }
 
     void OnConsumerOffsetsInitialized() override {
-        Send(ComputeActorId, new TEvents::TEvWakeup());
+        Send(ComputeActorId, NActors::NewEvent<TEvents::TEvWakeup>());
     }
 
     void CommitState(const NDqProto::TCheckpoint&) override {
@@ -474,7 +474,7 @@ Y_UNIT_TEST_SUITE(TDqPqControlPlaneTest) {
         auto event = MakeHolder<TPqControlPlaneEvents::TEvDescribeConsumer>();
         event->Record = readyRequest;
         const TActorId missingReader(Runtime.GetNodeId(0), "gone-reader");
-        Runtime.Send(new IEventHandle(ControlPlaneId, missingReader, event.Release(), 0, 12));
+        Runtime.Send(IEventHandle::Create(ControlPlaneId, missingReader, event.Release(), 0, 12));
         WaitForDescribe();
 
         constexpr char error[] = "Failed to deliver PQ control-plane event";
@@ -502,7 +502,7 @@ Y_UNIT_TEST_SUITE(TDqPqControlPlaneTest) {
 
         TString fatalError;
         for (ui32 attempt = 0; attempt < 3; ++attempt) {
-            Runtime.Send(new IEventHandle(
+            Runtime.Send(IEventHandle::Create(
                 ControlPlaneId, reader, new TEvents::TEvUndelivered(TEvResult::EventType, TEvents::TEvUndelivered::Disconnected), 0, 71));
             response = Runtime.GrabEdgeEvent<TEvResult>(reader);
             UNIT_ASSERT(response);
@@ -529,13 +529,13 @@ Y_UNIT_TEST_SUITE(TDqPqControlPlaneTest) {
 
         auto event = MakeHolder<TPqControlPlaneEvents::TEvDescribeConsumer>();
         event->Record = MakeRequest();
-        Runtime.Send(new IEventHandle(ControlPlaneId, reader, event.Release(), 0, 72));
+        Runtime.Send(IEventHandle::Create(ControlPlaneId, reader, event.Release(), 0, 72));
         const auto second = Runtime.GrabEdgeEvent<TEvResult>(reader);
         UNIT_ASSERT(second);
         UNIT_ASSERT_VALUES_EQUAL(second->Cookie, 72);
 
         for (ui64 cookie : { 71, 72 }) {
-            Runtime.Send(new IEventHandle(
+            Runtime.Send(IEventHandle::Create(
                 ControlPlaneId, reader, new TEvents::TEvUndelivered(TEvResult::EventType, TEvents::TEvUndelivered::Disconnected), 0, cookie));
         }
         THashSet<ui64> cookies;
@@ -557,13 +557,13 @@ Y_UNIT_TEST_SUITE(TDqPqControlPlaneTest) {
         CheckResponse(first, 0, 71);
         CheckResponse(second, 0, 72);
 
-        Runtime.Send(new IEventHandle(
+        Runtime.Send(IEventHandle::Create(
             ControlPlaneId, first, new TEvents::TEvUndelivered(TEvResult::EventType, TEvents::TEvUndelivered::Disconnected), 0, 71));
         const auto firstError = Runtime.GrabEdgeEvent<TEvResult>(first);
         UNIT_ASSERT(firstError);
         UNIT_ASSERT_VALUES_EQUAL(firstError->Get()->Record.GetStatus(), Ydb::StatusIds::UNAVAILABLE);
 
-        Runtime.Send(new IEventHandle(
+        Runtime.Send(IEventHandle::Create(
             ControlPlaneId, second, new TEvents::TEvUndelivered(TEvResult::EventType, TEvents::TEvUndelivered::Disconnected), 0, 72));
         const auto secondError = Runtime.GrabEdgeEvent<TEvResult>(second);
         UNIT_ASSERT(secondError);
@@ -583,7 +583,7 @@ Y_UNIT_TEST_SUITE(TDqPqControlPlaneTest) {
             runtime.Register(CreateDqPqControlPlaneActor(driver, std::make_shared<TCredentialsFactory>(), MakeIntrusive<TGateway>(client), {}));
         const auto reader = runtime.AllocateEdgeActor();
         const auto barrier = runtime.AllocateEdgeActor();
-        runtime.Send(new IEventHandle(controlPlane, reader, new TPqControlPlaneEvents::TEvDescribeConsumer(), 0, 71));
+        runtime.Send(IEventHandle::Create(controlPlane, reader, new TPqControlPlaneEvents::TEvDescribeConsumer(), 0, 71));
         const auto original = runtime.GrabEdgeEvent<TEvResult>(reader);
         UNIT_ASSERT(original);
         UNIT_ASSERT_VALUES_EQUAL(original->Get()->Record.GetStatus(), Ydb::StatusIds::INTERNAL_ERROR);
@@ -602,10 +602,10 @@ Y_UNIT_TEST_SUITE(TDqPqControlPlaneTest) {
 
         for (ui32 attempt = 0; attempt < 20; ++attempt) {
             for (ui32 duplicate = 0; duplicate < 2; ++duplicate) {
-                runtime.Send(new IEventHandle(
+                runtime.Send(IEventHandle::Create(
                     controlPlane, reader, new TEvents::TEvUndelivered(TEvResult::EventType, TEvents::TEvUndelivered::Disconnected), 0, 71));
             }
-            runtime.Send(new IEventHandle(controlPlane, barrier, new TPqControlPlaneEvents::TEvDescribeConsumer()));
+            runtime.Send(IEventHandle::Create(controlPlane, barrier, new TPqControlPlaneEvents::TEvDescribeConsumer()));
             UNIT_ASSERT(runtime.GrabEdgeEvent<TEvResult>(barrier));
             UNIT_ASSERT_VALUES_EQUAL(retries.size(), 1);
             runtime.Send(retries.back().Release());
@@ -616,18 +616,18 @@ Y_UNIT_TEST_SUITE(TDqPqControlPlaneTest) {
             UNIT_ASSERT_VALUES_EQUAL(response->Get()->Record.SerializeAsString(), original->Get()->Record.SerializeAsString());
         }
 
-        runtime.Send(new IEventHandle(
+        runtime.Send(IEventHandle::Create(
             controlPlane, reader, new TEvents::TEvUndelivered(TEvResult::EventType, TEvents::TEvUndelivered::Disconnected), 0, 71));
-        runtime.Send(new IEventHandle(controlPlane, barrier, new TPqControlPlaneEvents::TEvDescribeConsumer()));
+        runtime.Send(IEventHandle::Create(controlPlane, barrier, new TPqControlPlaneEvents::TEvDescribeConsumer()));
         UNIT_ASSERT(runtime.GrabEdgeEvent<TEvResult>(barrier));
         UNIT_ASSERT_VALUES_EQUAL(retries.size(), 1);
 
         // A pending retry must not revive the actor after its owner stops it.
-        runtime.Send(new IEventHandle(controlPlane, reader, new TEvents::TEvPoison()));
+        runtime.Send(IEventHandle::Create(controlPlane, reader, new TEvents::TEvPoison()));
         runtime.Send(retries.back().Release());
         retries.clear();
         runtime.Send(
-            new IEventHandle(controlPlane, reader, new TPqControlPlaneEvents::TEvDescribeConsumer(), IEventHandle::FlagTrackDelivery, 72));
+            IEventHandle::Create(controlPlane, reader, new TPqControlPlaneEvents::TEvDescribeConsumer(), IEventHandle::FlagTrackDelivery, 72));
         const auto undelivered = runtime.GrabEdgeEvent<TEvents::TEvUndelivered>(reader);
         UNIT_ASSERT(undelivered);
         UNIT_ASSERT_VALUES_EQUAL(undelivered->Cookie, 72);
@@ -650,7 +650,7 @@ Y_UNIT_TEST_SUITE(TDqPqControlPlaneTest) {
             const auto reader = runtime.AllocateEdgeActor(nodeIndex);
             auto event = MakeHolder<TPqControlPlaneEvents::TEvDescribeConsumer>();
             event->Record.MutableConnection()->SetTopicPath(topic);
-            runtime.Send(new IEventHandle(controlPlane, reader, event.Release(), 0, cookie), nodeIndex);
+            runtime.Send(IEventHandle::Create(controlPlane, reader, event.Release(), 0, cookie), nodeIndex);
             return reader;
         };
 
@@ -711,13 +711,13 @@ Y_UNIT_TEST_SUITE(TDqPqControlPlaneTest) {
         const auto reader = runtime.Register(new TReader(compute, controlPlane, client));
         const auto request = runtime.GrabEdgeEvent<TPqControlPlaneEvents::TEvDescribeConsumer>(controlPlane);
         UNIT_ASSERT(request);
-        auto response = MakeHolder<TEvResult>();
+        auto response = THolder<TEvResult>(NActors::NewEvent<TEvResult>());
         response->Record.SetStatus(Ydb::StatusIds::SUCCESS);
         auto* partition = response->Record.AddPartitions();
         partition->SetPartitionId(0);
         partition->SetStartOffset(0);
         partition->SetCommittedOffset(1);
-        runtime.Send(new IEventHandle(request->Sender, controlPlane, response.Release(), 0, request->Cookie));
+        runtime.Send(IEventHandle::Create(request->Sender, controlPlane, response.Release(), 0, request->Cookie));
         UNIT_ASSERT(runtime.GrabEdgeEvent<TEvCommitCalled>(client->Observer));
         if constexpr (!Synchronous) {
             commit.SetException(std::make_exception_ptr(std::runtime_error("rewind exception")));
@@ -726,7 +726,7 @@ Y_UNIT_TEST_SUITE(TDqPqControlPlaneTest) {
         const auto error = runtime.GrabEdgeEvent<IDqComputeActorAsyncInput::TEvAsyncInputError>(compute);
         UNIT_ASSERT(error);
         UNIT_ASSERT_STRING_CONTAINS(error->Get()->Issues.ToString(), "rewind exception");
-        runtime.Send(new IEventHandle(reader, compute, new TEvents::TEvPing()));
+        runtime.Send(IEventHandle::Create(reader, compute, new TEvents::TEvPing()));
         const auto pong = runtime.GrabEdgeEvent<TEvents::TEvPong>(compute);
         UNIT_ASSERT(pong);
         UNIT_ASSERT_VALUES_EQUAL(pong->Cookie, 0);
@@ -768,15 +768,15 @@ Y_UNIT_TEST_SUITE(TDqPqControlPlaneTest) {
         const auto error = runtime.GrabEdgeEvent<IDqComputeActorAsyncInput::TEvAsyncInputError>(compute);
         UNIT_ASSERT(error);
         UNIT_ASSERT_STRING_CONTAINS(error->Get()->Issues.ToString(), "control-plane actor disconnected");
-        auto response = MakeHolder<TEvResult>();
+        auto response = THolder<TEvResult>(NActors::NewEvent<TEvResult>());
         response->Record.SetStatus(Ydb::StatusIds::SUCCESS);
         auto* partition = response->Record.AddPartitions();
         partition->SetPartitionId(0);
         partition->SetStartOffset(0);
         partition->SetCommittedOffset(0);
         // Model a response already queued locally when the disconnect was reported.
-        runtime.Send(new IEventHandle(request->Sender, controlPlane, response.Release(), 0, request->Cookie));
-        runtime.Send(new IEventHandle(reader, compute, new TEvents::TEvPing()));
+        runtime.Send(IEventHandle::Create(request->Sender, controlPlane, response.Release(), 0, request->Cookie));
+        runtime.Send(IEventHandle::Create(reader, compute, new TEvents::TEvPing()));
         const auto pong = runtime.GrabEdgeEvent<TEvents::TEvPong>(compute);
         UNIT_ASSERT(pong);
         UNIT_ASSERT_VALUES_EQUAL(pong->Cookie, 0);

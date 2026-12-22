@@ -261,7 +261,7 @@ public:
     }
 
     std::unique_ptr<NKikimr::NFolderService::TEvFolderService::TEvGetCloudByFolderRequest> CreateRequest() {
-        auto request = std::make_unique<NKikimr::NFolderService::TEvFolderService::TEvGetCloudByFolderRequest>();
+        auto request = NActors::MakeEventUnique<NKikimr::NFolderService::TEvFolderService::TEvGetCloudByFolderRequest>();
         request->FolderId = ExtraInfo.FolderId;
         request->Token = ExtraInfo.Token;
         return request;
@@ -286,7 +286,7 @@ private:
                     {"statusMessage", status.Msg},
                     {"details", status.Details});
                 NActors::TActivationContext::Schedule(
-                    *delay, new IEventHandle(NKikimr::NFolderService::FolderServiceActorId(), Base::SelfId(), CreateRequest().release()));
+                    *delay, IEventHandle::Create(NKikimr::NFolderService::FolderServiceActorId(), Base::SelfId(), CreateRequest().release()));
                 return;
             }
             AuditServiceSensors->ReportCloudIdResolvedError();

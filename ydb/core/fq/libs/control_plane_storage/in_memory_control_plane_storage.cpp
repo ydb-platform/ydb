@@ -822,7 +822,7 @@ private:
         if (IsTerminalStatus(ctx.Request.status())) {
             FillQueryStatistics(finalStatus, query->Query, query->QueryInternal, pendingQuery->RetryLimiter);
         }
-        Send(SelfId(), new TEvControlPlaneStorage::TEvFinalStatusReport(queryId, finalStatus->JobId, finalStatus->CloudId, scope,
+        Send(SelfId(), NActors::NewEvent<TEvControlPlaneStorage::TEvFinalStatusReport>(queryId, finalStatus->JobId, finalStatus->CloudId, scope,
                            std::move(finalStatus->FinalStatistics), finalStatus->Status, finalStatus->StatusCode, finalStatus->QueryType,
                            finalStatus->Issues, finalStatus->TransientIssues));
     }
@@ -919,7 +919,7 @@ private:
     void Handle(NActors::NMon::TEvHttpInfo::TPtr& ev) {
         YDB_LOG_CRIT("Unimplemented");
         TStringStream str;
-        Send(ev->Sender, new NActors::NMon::TEvHttpInfoRes(str.Str()));
+        Send(ev->Sender, NActors::NewEvent<NActors::NMon::TEvHttpInfoRes>(str.Str()));
     }
 
     template <typename TRequest, typename TResult, typename TEvResult>
@@ -929,8 +929,8 @@ private:
             {"logText", logText});
 
         TResult result = {};
-        auto event = std::make_unique<TEvResult>(result);
-        NActors::TActivationContext::ActorSystem()->Send(new IEventHandle(ev->Sender, SelfId(), event.release(), 0, ev->Cookie));
+        NActors::TActivationContext::ActorSystem()->Send(IEventHandle::Create(ev->Sender, SelfId(),
+            NActors::NewEvent<TEvResult>(result), 0, ev->Cookie));
     }
 
     template <typename TRequest, typename TResult, typename TEvResult, typename TAuditDetails>
@@ -941,8 +941,8 @@ private:
 
         TResult result = {};
         TAuditDetails auditDetails = {};
-        auto event = std::make_unique<TEvResult>(result, auditDetails);
-        NActors::TActivationContext::ActorSystem()->Send(new IEventHandle(ev->Sender, SelfId(), event.release(), 0, ev->Cookie));
+        NActors::TActivationContext::ActorSystem()->Send(IEventHandle::Create(ev->Sender, SelfId(),
+            NActors::NewEvent<TEvResult>(result, auditDetails), 0, ev->Cookie));
     }
 
 private:

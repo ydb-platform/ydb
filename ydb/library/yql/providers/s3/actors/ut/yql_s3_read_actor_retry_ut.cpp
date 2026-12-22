@@ -274,8 +274,8 @@ struct TSimulatedCA {
                 *exception = std::current_exception();
             }
         };
-        Runtime.Send(new IEventHandle(
-            FakeActorId, Runtime.AllocateEdgeActor(), new TEvPrivate::TEvExecute(promise, std::move(ownedCallback), *exception)));
+        Runtime.Send(IEventHandle::Create(
+            FakeActorId, Runtime.AllocateEdgeActor(), NActors::NewEvent<TEvPrivate::TEvExecute>(promise, std::move(ownedCallback), *exception)));
         if (RealThreads) {
             promise.GetFuture().Wait(timeout);
         } else {
@@ -722,7 +722,7 @@ Y_UNIT_TEST_SUITE(TS3ReadCoro) {
         ca.CreateReader(gateway, std::move(source), 1, 100, retryPolicy);
         const bool retryEntered = entered.GetFuture().Wait(TDuration::Seconds(10));
         if (retryEntered) {
-            ca.Runtime.Send(new IEventHandle(owner.GetFuture().GetValue(), {}, new TEvents::TEvPoison()));
+            ca.Runtime.Send(IEventHandle::Create(owner.GetFuture().GetValue(), {}, new TEvents::TEvPoison()));
         }
         release.TrySetValue();   // also unblock worker teardown if the precondition failed
         UNIT_ASSERT_C(retryEntered, "retry did not reach hook publication");

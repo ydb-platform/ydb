@@ -32,6 +32,7 @@ from ydb.tools.cfg.templates import (
     dynamic_cfg_new_style,
     kikimr_cfg_for_dynamic_node,
     kikimr_cfg_for_dynamic_node_new_style,
+    kikimr_cfg_for_dynamic_node_v2,
     kikimr_cfg_for_dynamic_slot,
     kikimr_cfg_for_static_node,
     kikimr_cfg_for_static_node_new_style,
@@ -585,6 +586,23 @@ class StaticConfigGenerator(object):
     @property
     def kikimr_cfg(self):
         if self.__is_dynamic_node:
+            if self.__cluster_details.use_config_v2:
+                return kikimr_cfg_for_dynamic_node_v2(
+                    self.__cluster_details.node_broker_addresses(self.__node_broker_port),
+                    self._database,
+                    ic_port=self.__ic_port,
+                    grpc_port=self.__grpc_port,
+                    mon_port=self.__mon_port,
+                    kikimr_home=self.__kikimr_home,
+                    enable_cores=self._enable_cores,
+                    mon_address=self.__cluster_details.monitor_address,
+                    cert_params=self.__cluster_details.ic_cert_params,
+                    use_auth_token_file=self._use_auth_token_file,
+                    dynamic_node=self.__cluster_details.get_service("dynamic_node"),
+                    grpcs_port=self.__grpcs_port,
+                    grpc_client_cert_params=self.__cluster_details.grpc_client_cert_params,
+                )
+
             if self.__cluster_details.use_new_style_kikimr_cfg:
                 return kikimr_cfg_for_dynamic_node_new_style(
                     self.__cluster_details.node_broker_port or self.__node_broker_port,
@@ -657,6 +675,9 @@ class StaticConfigGenerator(object):
         )
 
     def get_all_configs(self):
+        if self.__is_dynamic_node and self.__cluster_details.use_config_v2:
+            return {"kikimr.cfg": self.kikimr_cfg}
+
         all_configs = {}
         for file_name in self.__config_file_to_generate_callable.keys():
             field_name = file_name.replace(".", "_")

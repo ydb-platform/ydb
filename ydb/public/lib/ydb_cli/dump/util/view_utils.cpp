@@ -19,6 +19,22 @@ using namespace NSQLTranslation;
 using namespace NSQLTranslationV1;
 using namespace NSQLv1Generated;
 
+bool IsViewContextStatement(const TRule_sql_stmt_core& statement) {
+    // Keep in sync with NeedUseForAllStatements without linking the SQL translator into the CLI.
+    switch (statement.GetAltCase()) {
+        case TRule_sql_stmt_core::kAltSqlStmtCore1:   // PRAGMA
+        case TRule_sql_stmt_core::kAltSqlStmtCore3:   // named expression
+        case TRule_sql_stmt_core::kAltSqlStmtCore6:   // USE
+        case TRule_sql_stmt_core::kAltSqlStmtCore12:   // DECLARE
+        case TRule_sql_stmt_core::kAltSqlStmtCore13:   // IMPORT
+        case TRule_sql_stmt_core::kAltSqlStmtCore14:   // EXPORT
+        case TRule_sql_stmt_core::kAltSqlStmtCore18:   // DEFINE ACTION or SUBQUERY
+            return true;
+        default:
+            return false;
+    }
+}
+
 namespace {
 
 const TRule_sql_stmt_core* FinalViewStatement(const TRule_sql_query& ast, TRule_sql_stmt_core::AltCase expected, NYql::TIssues& issues) {
@@ -26,20 +42,11 @@ const TRule_sql_stmt_core* FinalViewStatement(const TRule_sql_query& ast, TRule_
     const auto* stmt = &list.GetRule_sql_stmt1();
 
     for (const auto& next : list.GetBlock2()) {
-        // These are the statements that NeedUseForAllStatements saves in a view's context.
-        switch (stmt->GetRule_sql_stmt_core2().GetAltCase()) {
-            case TRule_sql_stmt_core::kAltSqlStmtCore1:   // PRAGMA
-            case TRule_sql_stmt_core::kAltSqlStmtCore3:   // named expression
-            case TRule_sql_stmt_core::kAltSqlStmtCore6:   // USE
-            case TRule_sql_stmt_core::kAltSqlStmtCore12:   // DECLARE
-            case TRule_sql_stmt_core::kAltSqlStmtCore13:   // IMPORT
-            case TRule_sql_stmt_core::kAltSqlStmtCore14:   // EXPORT
-            case TRule_sql_stmt_core::kAltSqlStmtCore18:   // DEFINE ACTION or SUBQUERY
-                break;
-            default:
-                issues.AddIssue("Unexpected statement in the view context");
-                return nullptr;
+        if (!IsViewContextStatement(stmt->GetRule_sql_stmt_core2())) {
+            issues.AddIssue("Unexpected statement in the view context");
+            return nullptr;
         }
+
         stmt = &next.GetRule_sql_stmt2();
     }
 

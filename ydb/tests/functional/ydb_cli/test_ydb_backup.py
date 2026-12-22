@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 
 from ydb.tests.functional.ydb_cli.ydb_cli_helpers import ydb_bin as backup_bin, BaseCliTestWithDatabase
+from ydb.tests.library.common.wait_for import retry_assertions
 from ydb.tests.library.harness.kikimr_config import KikimrConfigGenerator
 from ydb.tests.library.harness.kikimr_runner import KiKiMR
 from ydb.tests.oss.ydb_sdk_import import ydb
@@ -2394,6 +2395,33 @@ class TestDatabaseBackupRestore(BaseTestMultipleClusterBackupInFiles):
         assert original and read_table(self.restore_driver, self.restore_database) == original
 
 
+class TestStandaloneTableRestore(BaseTestBackupInFiles):
+    def test_replace_standalone_table(self, tmp_path):
+        target = "/Root/target"
+        table = f"{target}/t"
+        archive = tmp_path / "archive"
+        self.driver.scheme_client.make_directory(path=target)
+        with ydb.QuerySessionPool(self.driver, size=1) as pool:
+            pool.execute_with_retries(query="CREATE TABLE `/Root/t` (k Uint32, PRIMARY KEY (k));")
+            pool.execute_with_retries(query="UPSERT INTO `/Root/t` (k) VALUES (1u);")
+            self.execute_ydb_cli_command(args=["tools", "dump", "--path", "/Root/t", "--output", str(archive)])
+            restore = ["tools", "restore", "--input", str(archive / "t"), "--path", target, "--replace"]
+
+            missing = self.execute_ydb_cli_command(args=[*restore, "--verify-existence"], check_exit_code=False)
+            assert missing.exit_code != 0 and "missing from the database" in missing.stderr, missing.stderr
+
+            self.driver.scheme_client.make_directory(path=table)
+            mismatch = self.execute_ydb_cli_command(args=restore, check_exit_code=False)
+            assert mismatch.exit_code != 0 and f'Type mismatch: "{table}"' in mismatch.stderr, mismatch.stderr
+            self.driver.scheme_client.remove_directory(path=table)
+
+            self.execute_ydb_cli_command(args=restore)
+            pool.execute_with_retries(query=f"UPSERT INTO `{table}` (k) VALUES (2u);")
+            self.execute_ydb_cli_command(args=[*restore, "--verify-existence"])
+            rows = pool.execute_with_retries(query=f"SELECT k FROM `{table}`;")[0].rows
+            assert [row.k for row in rows] == [1]
+
+
 class TestRestoreReplaceOption(BaseTestBackupInFiles):
     def test_table_replacement(self):
         source = "/Root/workspace"
@@ -2571,6 +2599,14 @@ class TestStreamingQueryPathRestore(BaseCliTestWithDatabase):
                 WITH (CONNECTION_STRING = '{self.grpc_endpoint()}/?database=/Root');
             """)
 
+            def check_replication_source():
+                result = self.execute_ydb_cli_command(
+                    args=["scheme", "describe", f"{source}/replication", "--stats", "--format", "proto-json-base64"]
+                )
+                topology = json.loads(result.stdout)
+                assert f"{source}/t" in [item["source_path"] for item in topology.get("items", [])], topology
+
+            retry_assertions(check_replication_source, timeout_seconds=60)
             rejected = self.restore(archive, source, options=("--replace",), check_exit_code=False)
             assert rejected.exit_code != 0
             expected = f"Cannot replace the table: {source}/t, because the replication: {source}/replication depends on it."
@@ -2825,6 +2861,35 @@ class TestStreamingQueryPathRestore(BaseCliTestWithDatabase):
         assert self.archived_body(same / "root_query") == (
             f"INSERT INTO `single/nested/topics/output` SELECT * FROM `{src}/topics/input`;"
         )
+
+    def test_replace_standalone_query(self, tmp_path):
+        source = "/Root/standalone/source"
+        target = "/Root/standalone/target"
+        for directory in (source, target):
+            self.driver.scheme_client.make_directory(path=directory)
+            for name in ("input", "output"):
+                self.driver.topic_client.create_topic(path=f"{directory}/{name}")
+
+        with ydb.QuerySessionPool(self.driver, size=1) as pool:
+            self.create_query(
+                pool, path=f"{source}/q", body=f"INSERT INTO `{source}/output` SELECT * FROM `{source}/input`;"
+            )
+            archive = tmp_path / "archive"
+            self.dump(database_path=f"{source}/q", directory=archive)
+            standalone = archive / "q"
+            self.restore(directory=standalone, database_path=target)
+            show = f"SHOW CREATE STREAMING QUERY `{target}/q`;"
+            original = pool.execute_with_retries(query=show)[0].rows[0].CreateQuery
+            pool.execute_with_retries(query=f'ALTER STREAMING QUERY `{target}/q` SET (RESOURCE_POOL = "local_pool");')
+            modified = pool.execute_with_retries(query=show)[0].rows[0].CreateQuery
+            assert modified != original
+
+            self.restore(
+                directory=standalone, database_path=target, options=("--replace", "--verify-existence", "--dry-run")
+            )
+            assert pool.execute_with_retries(query=show)[0].rows[0].CreateQuery == modified
+            self.restore(directory=standalone, database_path=target, options=("--replace",))
+            assert pool.execute_with_retries(query=show)[0].rows[0].CreateQuery == original
 
     def test_external_topics_and_use(self, tmp_path):
         src = "/Root/external/nested"

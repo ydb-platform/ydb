@@ -5327,7 +5327,7 @@ Y_UNIT_TEST_SUITE(BackupRestoreS3) {
     Y_UNIT_TEST(ShowCreateTableDuringVectorIndexRebuild) {
         TS3TestEnv env;
         CreateTableWithVectorIndexMissingPostingTable(env);
-        const auto ddl = FetchShowCreateTableDdl(env.GetQuerySession(), "/Root/articles");
+        const auto ddl = FetchShowCreateDdl(env.GetQuerySession(), "TABLE", "/Root/articles");
         UNIT_ASSERT_STRING_CONTAINS(ddl, "by_embedding");
         UNIT_ASSERT_STRING_CONTAINS(ddl, "vector_kmeans_tree");
     }

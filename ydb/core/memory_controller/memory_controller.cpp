@@ -945,12 +945,13 @@ TResidentBudget GetResidentBudget(
         // Host-wide accounting already includes non-anonymous pages in external consumption
         const ui64 observedRss =
             hasMemTotalHardLimit ? anonRss : Max(info.Rss.value_or(0), anonRss);
-        // Consumer reports can also include outstanding loads that need growth headroom
-        const ui64 liveBytes = Max(info.AllocatedMemory, consumersConsumption);
-        const ui64 budgetedResidentBytes = Max(observedRss, liveBytes + retainedBytes);
+        const ui64 residentBytes = Max(observedRss, allocatorFootprint);
+        // Outstanding loads need headroom in addition to measured residency
+        const ui64 outstandingBytes = SafeDiff(consumersConsumption, info.AllocatedMemory);
         const ui64 processGrowthLimit = SafeDiff(
             GetPercent(ResidentGrowthLimitPercent, hardLimitBytes), budget.ExternalConsumption);
-        budget.GrowthHeadroom = SafeDiff(processGrowthLimit, budgetedResidentBytes);
+        budget.GrowthHeadroom =
+            SafeDiff(SafeDiff(processGrowthLimit, residentBytes), outstandingBytes);
     }
 
     return budget;

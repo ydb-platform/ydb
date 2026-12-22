@@ -1117,6 +1117,9 @@ Y_UNIT_TEST(AllocatorGrowthAccountsForOutstandingConsumerUsage) {
     // Measured residency is 650 MiB, but outstanding usage fills the 750 MiB growth budget
     UNIT_ASSERT_VALUES_EQUAL(headroom(350_MB), 0);
     UNIT_ASSERT_VALUES_EQUAL(headroom(325_MB), 25_MB);
+
+    memory.Rss = 700_MB;
+    UNIT_ASSERT_VALUES_EQUAL(headroom(325_MB), 0);
 }
 
 Y_UNIT_TEST(AllocatorPressureGrowthLimitIsIndependentOfLiveSoftLimit) {

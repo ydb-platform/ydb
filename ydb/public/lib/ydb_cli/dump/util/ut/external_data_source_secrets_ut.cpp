@@ -54,10 +54,7 @@ WITH (
 
         NYql::TIssues issues;
         UNIT_ASSERT_C(RewriteCreateExternalDataSourceQuery(query, "/New", "/New/source", issues), issues.ToString());
-        const auto secrets = GetSecretSettings(query);
-        UNIT_ASSERT_VALUES_EQUAL(secrets.size(), 1);
-        UNIT_ASSERT_VALUES_EQUAL(secrets.front().Name, "INITIAL_TOKEN_SECRET_NAME");
-        UNIT_ASSERT_VALUES_EQUAL(secrets.front().Value, "token");
+        UNIT_ASSERT_STRING_CONTAINS(query, "INITIAL_TOKEN_SECRET_NAME = 'token'");
     }
 }
 

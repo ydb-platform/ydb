@@ -261,7 +261,6 @@ TVector<TSecretSetting> GetSecretSettings(const TString& query) {
     static const TVector<TString> SECRET_SETTING_NAMES = [] {
         static const TVector<TString> settings = {
             "TOKEN_SECRET",
-            "INITIAL_TOKEN_SECRET",
             "PASSWORD_SECRET",
             "SERVICE_ACCOUNT_SECRET",
             "AWS_ACCESS_KEY_ID_SECRET",
@@ -272,6 +271,8 @@ TVector<TSecretSetting> GetSecretSettings(const TString& query) {
             result.push_back(name + "_NAME");
             result.push_back(name + "_PATH");
         }
+        // Only paths need rewriting. Preserve legacy initial token names verbatim.
+        result.push_back("INITIAL_TOKEN_SECRET_PATH");
 
         return result;
     }();

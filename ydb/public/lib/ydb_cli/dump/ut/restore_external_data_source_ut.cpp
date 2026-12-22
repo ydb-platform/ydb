@@ -1,7 +1,7 @@
-#include <ydb/public/api/grpc/ydb_scheme_v1.grpc.pb.h>
+#include "restore_scheme_service.h"
+
 #include <ydb/public/lib/ydb_cli/dump/dump.h>
 #include <ydb/public/lib/ydb_cli/dump/files/files.h>
-#include <ydb/public/lib/ydb_cli/dump/util/query_utils.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/driver/driver.h>
 #include <ydb/public/sdk/cpp/tests/unit/client/query/mock_query_service.h>
 
@@ -12,37 +12,10 @@
 #include <util/stream/file.h>
 #include <util/string/builder.h>
 
+#include <atomic>
+
 namespace NYdb::NDump {
 namespace {
-
-class TRestoreSchemeService : public Ydb::Scheme::V1::SchemeService::Service {
-public:
-    grpc::Status DescribePath(grpc::ServerContext*, const Ydb::Scheme::DescribePathRequest* request,
-        Ydb::Scheme::DescribePathResponse* response) override
-    {
-        Ydb::Scheme::DescribePathResult result;
-        result.mutable_self()->set_name(request->path());
-        result.mutable_self()->set_type(Ydb::Scheme::Entry::DATABASE);
-        auto& operation = *response->mutable_operation();
-        operation.set_ready(true);
-        operation.set_status(Ydb::StatusIds::SUCCESS);
-        operation.mutable_result()->PackFrom(result);
-        return grpc::Status::OK;
-    }
-
-    grpc::Status ListDirectory(grpc::ServerContext*, const Ydb::Scheme::ListDirectoryRequest* request,
-        Ydb::Scheme::ListDirectoryResponse* response) override
-    {
-        Ydb::Scheme::ListDirectoryResult result;
-        result.mutable_self()->set_name(request->path());
-        result.mutable_self()->set_type(Ydb::Scheme::Entry::DATABASE);
-        auto& operation = *response->mutable_operation();
-        operation.set_ready(true);
-        operation.set_status(Ydb::StatusIds::SUCCESS);
-        operation.mutable_result()->PackFrom(result);
-        return grpc::Status::OK;
-    }
-};
 
 class TRestoreQueryService : public NTests::TMockQueryService {
 public:
@@ -59,11 +32,9 @@ public:
         Ydb::Query::ExecuteQueryResponsePart response;
         const TString query = request->query_content().text();
         const auto token = context->client_metadata().find("x-ydb-auth-ticket");
-        const auto secrets = GetSecretSettings(query);
         if (token != context->client_metadata().end() && token->second == "restore-user@builtin"
             && query.Contains("CREATE EXTERNAL DATA SOURCE IF NOT EXISTS `" + ExpectedPath + "`")
-            && secrets.size() == 1 && secrets.front().Name == ExpectedSetting
-            && secrets.front().Value == ExpectedSecret)
+            && query.Contains(ExpectedSetting + " = '" + ExpectedSecret + "'"))
         {
             ++CreateRequests;
             response.set_status(CreateStatus);
@@ -119,7 +90,7 @@ void CheckRestore(const TString& root, bool schemaSecret, Ydb::StatusIds::Status
     const auto expectedStatus = malformedQuery ? EStatus::BAD_REQUEST : static_cast<EStatus>(createStatus);
     UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), expectedStatus, result.GetIssues().ToString());
     if (malformedQuery) {
-        UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "was not found");
+        UNIT_ASSERT(!result.GetIssues().Empty());
     } else if (createStatus != Ydb::StatusIds::SUCCESS) {
         UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "Secret is missing or inaccessible");
     }

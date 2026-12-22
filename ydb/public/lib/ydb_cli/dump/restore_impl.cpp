@@ -1551,6 +1551,11 @@ TRestoreResult TRestoreClient::CheckSecretsAndRewriteTheirPathsIfNeeded(TString&
     auto secretSettings = GetSecretSettings(query);
     RewriteSecretSettings(secretSettings, GetDatabase(query), dbRestoreRoot);
     for (const auto& secretSetting : secretSettings) {
+        // Restoring an IAM source only requires access to the initial token.
+        // Probing its existence with GRANT would require additional privileges.
+        if (secretSetting.Name == "INITIAL_TOKEN_SECRET_PATH") {
+            continue;
+        }
         if (auto result = CheckSecretExistence(secretSetting.Value, log, queryClient); !result.IsSuccess()) {
             return Result<TRestoreResult>(fsPath.GetPath(), std::move(result));
         }
@@ -1739,9 +1744,12 @@ TRestoreResult TRestoreClient::RestoreExternalDataSource(
     }
 
     TString query = ReadExternalDataSourceQuery(fsPath, Log.get());
+    if (const auto result = CheckSecretsAndRewriteTheirPathsIfNeeded(query, dbRestoreRoot, fsPath,  Log.get(), QueryClient); !result.IsSuccess()) {
+        return result;
+    }
+
     NYql::TIssues issues;
-    // CREATE validates secret access on the server; probing it with GRANT requires extra privileges.
-    if (!RewriteCreateExternalDataSourceQuery(query, dbRestoreRoot, dbPath, issues)) {
+    if (!RewriteCreateExternalDataSourceQueryNoSecrets(query, dbPath, issues)) {
         return Result<TRestoreResult>(fsPath.GetPath(), EStatus::BAD_REQUEST, issues.ToString());
     }
 

@@ -3648,14 +3648,7 @@ Y_UNIT_TEST_SUITE(BackupRestore) {
         ExecuteQuery(querySession, "DROP EXTERNAL DATA SOURCE `/Root/externalDataSource`;", true);
         {
             const auto result = backupClient.Restore(pathToBackup, "/Root");
-            // Restore propagates CREATE's status without probing secrets through GRANT.
-            // Legacy secret names are resolved when the data source is used; schema
-            // secret paths are validated when the data source is created.
-            const auto expected = UseSchemeSecret ? EStatus::BAD_REQUEST : EStatus::SUCCESS;
-            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), expected, result.GetIssues().ToString());
-            if constexpr (UseSchemeSecret) {
-                UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "secret `/Root/secret` not found");
-            }
+            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::PRECONDITION_FAILED, result.GetIssues().ToString());
         }
     }
 

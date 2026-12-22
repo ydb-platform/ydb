@@ -27,8 +27,7 @@ private:
 
     template <typename TArray>
     TCell MakeCellFromValue(const std::shared_ptr<arrow::Array>& column, i64 row) {
-        auto array = std::static_pointer_cast<TArray>(column);
-        return TCell::Make(array->Value(row));
+        return TCell::Make(column->data()->GetValues<typename TArray::value_type>(1)[row]);
     }
 
     template <typename TArray>

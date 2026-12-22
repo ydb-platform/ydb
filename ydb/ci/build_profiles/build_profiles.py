@@ -22,13 +22,7 @@ class BuildProfile(TypedDict):
 _PROFILES: dict[str, BuildProfile] = {
     'release': {
         "legacy_build_preset": 'release',
-        "args": (
-            '--build=release',
-            '--thinlto',
-            '-DDEBUGINFO_LINES_ONLY=yes',
-            '-DHARDENING=yes',
-            '-DCFLAGS=-fno-omit-frame-pointer -fdebug-info-for-profiling',
-        ),
+        "args": ('--build=release',),
     },
     'ci-tests': {
         "legacy_build_preset": 'relwithdebinfo',

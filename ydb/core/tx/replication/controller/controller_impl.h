@@ -132,7 +132,7 @@ private:
     };
 
     struct TDoneWait {
-        TInstant Deadline;
+        TMonotonic Deadline;
         bool Expired = false;
     };
 

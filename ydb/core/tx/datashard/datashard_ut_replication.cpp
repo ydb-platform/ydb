@@ -13,9 +13,9 @@
 #include <ydb/core/tx/sequenceproxy/public/events.h>
 #include <ydb/core/tx/tx_proxy/proxy.h>
 
-#include <util/generic/algorithm.h>
 #include <util/string/strip.h>
 
+#include <algorithm>
 #include <functional>
 
 namespace NKikimr {
@@ -1795,7 +1795,8 @@ Y_UNIT_TEST_SUITE(DataShardReplication) {
         const auto first = CreateReplicaWithUncommittedRow(server, "table-1", 11);
         const auto second = CreateReplicaWithUncommittedRow(server, "table-2", 22);
         TBlockEvents<TEvTxProxy::TEvProposeTransaction> plans(runtime, [&](const auto& ev) {
-            return AllOf(ev->Get()->Record.GetTransaction().GetAffectedSet(), [&](const auto& item) {
+            const auto& affectedSet = ev->Get()->Record.GetTransaction().GetAffectedSet();
+            return std::all_of(affectedSet.begin(), affectedSet.end(), [&](const auto& item) {
                 return item.GetTabletId() == first || item.GetTabletId() == second;
             });
         });

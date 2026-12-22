@@ -666,6 +666,54 @@ Y_UNIT_TEST_SUITE(ReplicationTransactions) {
         UNIT_ASSERT_GT_C(proposals, proposedBeforeRestart, "A ready GLOBAL commit was not proposed after restart");
     }
 
+    Y_UNIT_TEST(ShouldStartDoneTimeoutAgainWhenControllerRestartsDuringDone) {
+        // given
+        TTransactionsEnv env(true, ERuntimeMode::Simulated);
+        auto& runtime = env.GetRuntime();
+        TControlBoard::SetValue(3600, runtime.GetAppData().Icb->ReplicationControls.DoneCommitTimeoutSeconds);
+        THashSet<TActorId> proposers;
+        auto rejectCommits = runtime.AddObserver<TEvTxUserProxy::TEvProposeTransaction>([&](auto& ev) {
+            if (ev->Get()->Record.GetTransaction().HasCommitWrites()) {
+                proposers.insert(ev->Sender);
+                env.CommitStatus(ev->Sender, ev->Cookie, TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::AccessDenied);
+                ev.Reset();
+            }
+        });
+        env.Assign(1);
+        env.Heartbeat();
+        runtime.WaitFor("rejected GLOBAL commit", [&] { return !proposers.empty(); });
+        env.RequestDone();
+        TControlBoard::SetValue(30, runtime.GetAppData().Icb->ReplicationControls.DoneCommitTimeoutSeconds);
+
+        // when
+        env.RestartWithRunningWorker();
+
+        // then
+        UNIT_ASSERT_C(!runtime.GrabEdgeEvent<TEvService::TEvStopWorker>(env.GetSender(), TDuration::Seconds(1)),
+            "DONE resumed after restart without waiting for the ready GLOBAL commit");
+        UNIT_ASSERT_C(runtime.GrabEdgeEvent<TEvService::TEvStopWorker>(env.GetSender(), TDuration::Seconds(60)),
+            "DONE did not count its timeout from the controller restart");
+        UNIT_ASSERT_C(proposers.contains(env.Controller), "The restarted controller did not propose the ready GLOBAL commit");
+    }
+
+    Y_UNIT_TEST(ShouldStopWorkersAfterDoneTimeoutWhenWallClockStepsBack) {
+        // given
+        TTransactionsEnv env(true, ERuntimeMode::Simulated);
+        auto& runtime = env.GetRuntime();
+        TControlBoard::SetValue(3600, runtime.GetAppData().Icb->ReplicationControls.DoneCommitTimeoutSeconds);
+        env.Assign(1);
+        env.RequestDone();
+        TControlBoard::SetValue(30, runtime.GetAppData().Icb->ReplicationControls.DoneCommitTimeoutSeconds);
+        env.RestartWithRunningWorker();
+
+        // when
+        runtime.UpdateCurrentWallTime(runtime.GetCurrentTime() - TDuration::Minutes(1));
+
+        // then
+        UNIT_ASSERT_C(runtime.GrabEdgeEvent<TEvService::TEvStopWorker>(env.GetSender(), TDuration::Seconds(60)),
+            "DONE did not resume after its timeout because the wall clock stepped back");
+    }
+
     Y_UNIT_TEST(ShouldWaitForHeartbeatsOfAllWorkersWhenControllerRestartsDuringDone) {
         // given
         TTransactionsEnv env(true, ERuntimeMode::Simulated);

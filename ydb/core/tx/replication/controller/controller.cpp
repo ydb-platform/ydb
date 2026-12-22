@@ -320,11 +320,11 @@ void TController::UpdateDoneWait(ui64 replicationId, const TActorContext& ctx) {
     auto& wait = it->second;
     if (started) {
         const auto timeout = TDuration::Seconds(DoneCommitTimeoutSeconds);
-        wait.Deadline = ctx.Now() + timeout;
+        wait.Deadline = ctx.Monotonic() + timeout;
         ctx.Schedule(timeout, new TEvPrivate::TEvResumeDeferredAlter(replicationId));
         return;
     }
-    if (wait.Expired || ctx.Now() < wait.Deadline) {
+    if (wait.Expired || ctx.Monotonic() < wait.Deadline) {
         return;
     }
 

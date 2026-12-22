@@ -167,7 +167,7 @@ Y_UNIT_TEST_SUITE(TQuoterServiceTest) {
         entry.Operation = NSchemeCache::TSchemeCacheNavigate::OpPath;
 
         runtime->Send(IEventHandle::Create(MakeSchemeCacheID(), sender,
-            NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySet>(TAutoPtr(request.Release()))));
+            NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySet>(std::move(request))));
 
         TAutoPtr<IEventHandle> handle;
         runtime->GrabEdgeEventRethrow<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(handle);

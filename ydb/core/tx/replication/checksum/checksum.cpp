@@ -142,7 +142,7 @@ class TVerifiedChecksum: public TActorBootstrapped<TVerifiedChecksum> {
         entry.SyncVersion = true;
         entry.ShowPrivatePath = Settings.ShowPrivatePath;
 
-        Send(MakeSchemeCacheID(), NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySet>(TAutoPtr(request.Release())));
+        Send(MakeSchemeCacheID(), NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySet>(std::move(request)));
     }
 
     void Fail(Ydb::StatusIds::StatusCode status, const TString& error) {

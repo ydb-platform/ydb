@@ -244,7 +244,7 @@ public:
                 for (auto& entry : request->ResultSet) {
                     entry.Status = NSchemeCache::TSchemeCacheNavigate::EStatus::LookupError;
                 }
-                Send(ev->Sender, NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(TAutoPtr(request.Release())));
+                Send(ev->Sender, NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(std::move(request)));
                 return;
             }
             if (matches && Closed->load()) {
@@ -310,7 +310,7 @@ public:
                 ++*Failed;
                 request->ResultSet[0].Status = NSchemeCache::TSchemeCacheNavigate::EStatus::PathErrorUnknown;
                 request->ErrorCount = 1;
-                Send(ev->Sender, NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(TAutoPtr(request.Release())));
+                Send(ev->Sender, NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(std::move(request)));
                 return;
             }
         }

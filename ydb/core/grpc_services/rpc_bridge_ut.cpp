@@ -811,7 +811,7 @@ struct TStorageMetadataSetup : TStorageSetup {
         }
         const auto edge = Runtime.AllocateEdgeActor();
         Runtime.Send(IEventHandle::Create(SchemeCache, edge,
-            NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySet>(TAutoPtr(request.Release()))), 0, true);
+            NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySet>(std::move(request))), 0, true);
 
         NKikimrScheme::TEvDescribeSchemeResult description;
         description.SetStatus(NKikimrScheme::StatusSuccess);

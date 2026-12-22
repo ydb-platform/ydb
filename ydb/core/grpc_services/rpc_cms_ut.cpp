@@ -237,7 +237,7 @@ namespace NKikimr::NGRpcService {
                 entry.Operation = NSchemeCache::TSchemeCacheNavigate::OpTable;
                 entry.SyncVersion = true;
                 Runtime.Send(IEventHandle::Create(MakeSchemeCacheID(), Sender,
-                                              NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySet>(TAutoPtr(request.Release()))));
+                                              NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySet>(std::move(request))));
                 auto response = Runtime.GrabEdgeEventRethrow<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(Sender);
                 const auto& navigation = *response->Get()->Request;
                 UNIT_ASSERT_VALUES_EQUAL(navigation.ResultSet.size(), 1);
@@ -2075,7 +2075,7 @@ namespace NKikimr::NGRpcService {
             UNIT_ASSERT_VALUES_EQUAL(requests.size(), 1);
             auto failed = std::move(requests.front());
             requests.pop_front();
-            auto response = NActors::MakeEventUnique<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(TAutoPtr(failed->Get()->Request.Release()));
+            auto response = NActors::MakeEventUnique<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(std::move(failed->Get()->Request));
             response->Request->ErrorCount = 1;
             response->Request->ResultSet.front().Status = NSchemeCache::TSchemeCacheNavigate::EStatus::LookupError;
             env.Runtime.Send(IEventHandle::Create(worker, failed->GetRecipientRewrite(), response.release(), 0, failed->Cookie), nodeIndex, true);

@@ -1,3 +1,4 @@
+#include <ydb/core/base/blobstorage.h>
 #include <ydb/core/base/counters.h>
 #include <ydb/core/grpc_services/local_rpc/local_rpc.h>
 #include <ydb/core/grpc_services/service_import.h>
@@ -638,6 +639,107 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         for (size_t i = 0; i < rows.Size(); ++i) {
             UNIT_ASSERT_VALUES_EQUAL(static_cast<i32>(rows[i]["g"]), 42);
         }
+    }
+
+    Y_UNIT_TEST_TWIN(GeneratedAbortPreservesAcknowledgedProgress, DeliverProgress) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        const auto planStepObservers = AdvanceFakeMediatorSteps(runtime);
+        EnableStoredGeneratedBackfill(runtime);
+
+        ui64 txId = 100;
+        ui64 owner = 0;
+        TestCreateServerLessDb(runtime, env, txId, owner);
+        const TString database = "/MyRoot/ServerLessDB";
+        const TString path = database + "/Table";
+        TestCreateTable(runtime, owner, ++txId, database, R"(
+            Name: "Table"
+            Columns { Name: "key" Type: "Uint32" }
+            Columns { Name: "a" Type: "Int32" }
+            KeyColumnNames: ["key"]
+        )");
+        env.TestWaitNotification(runtime, txId, owner);
+        const auto table = DescribePath(runtime, owner, path, true);
+        const auto shard = table.GetPathDescription().GetTablePartitions(0).GetDatashardId();
+        constexpr ui32 rowCount = 4;
+        SeedGeneratedInt32Rows(runtime, shard, rowCount);
+
+        const auto schemeShard = ResolveTablet(runtime, owner);
+        const auto buildId = ++txId;
+        TActorId scanner;
+        auto observeScanner = runtime.AddObserver<TEvents::TEvBootstrap>([&](const auto& event) {
+            const auto actor = event->GetRecipientRewrite();
+            if (!scanner && runtime.FindActorName(actor) == "TABLET_OPS_HOST_A") {
+                scanner = actor;
+            }
+        });
+        TBlockEvents<TEvDataShard::TEvUploadRowsRequest> uploads(runtime, IsGeneratedUpload);
+        TBlockEvents<TEvDataShard::TEvBuildIndexProgressResponse> reports(runtime, [&](const auto& event) {
+            return event->GetRecipientRewrite() == schemeShard && event->Get()->Record.GetId() == buildId;
+        });
+        auto request = MakeStoredGeneratedIncrementRequest(runtime, buildId);
+        request->Record.SetDatabaseName(database);
+        request->Record.MutableSettings()->set_source_path(path);
+        request->Record.MutableSettings()->MutableScanSettings()->SetMaxBatchRows(1);
+        const auto client = runtime.AllocateEdgeActor();
+        ForwardStoredGeneratedBuildRequest(runtime, owner, client, std::move(request));
+        const auto created = runtime.GrabEdgeEventRethrow<TEvIndexBuilder::TEvCreateResponse>(client);
+        UNIT_ASSERT_VALUES_EQUAL(created->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS);
+        runtime.WaitFor("first upload and scan actor", [&] { return !uploads.empty() && scanner; });
+        uploads.Unblock(1);
+        runtime.WaitFor("first acknowledgement", [&] { return !reports.empty(); });
+        const auto prefix = reports.front()->Get()->Record;
+        UNIT_ASSERT_VALUES_EQUAL(prefix.GetStatus(), NKikimrIndexBuilder::IN_PROGRESS);
+        UNIT_ASSERT_VALUES_EQUAL(prefix.GetMeteringStats().GetUploadRows(), 2u);
+
+        if (DeliverProgress) {
+            reports.Unblock(1);
+            const auto stats = ReadSystemTable(runtime, owner, "IndexBuildShardStatus",
+                {"Id", "OwnerShardIdx", "LocalShardIdx"}, {"LastKeyAck"});
+            const auto rows = NClient::TValue::Create(stats)["Result"]["List"];
+            UNIT_ASSERT_VALUES_EQUAL(TString(rows[0]["LastKeyAck"]), prefix.GetLastKeyAck());
+        } else {
+            reports.clear();
+        }
+
+        runtime.Send(new IEventHandle(scanner, client, new TEvBlobStorage::TEvGetResult(NKikimrProto::ERROR, 0, 0)), 0, true);
+        runtime.WaitFor("scan storage abort", [&] { return !reports.empty(); });
+        const auto& abort = reports.front()->Get()->Record;
+        UNIT_ASSERT_VALUES_EQUAL(abort.GetStatus(), NKikimrIndexBuilder::ABORTED);
+        UNIT_ASSERT(abort.HasMeteringStats());
+        UNIT_ASSERT_VALUES_EQUAL(abort.GetLastKeyAck(), prefix.GetLastKeyAck());
+        UNIT_ASSERT_VALUES_EQUAL(abort.GetMeteringStats().SerializeAsString(), prefix.GetMeteringStats().SerializeAsString());
+        uploads.Stop().clear();
+
+        TString retryFrom;
+        bool retryInclusive = true;
+        ui64 retryRound = 0;
+        auto observeRetry = runtime.AddObserver<TEvDataShard::TEvBuildIndexCreateRequest>([&](const auto& event) {
+            const auto& record = event->Get()->Record;
+            if (record.GetId() == buildId) {
+                retryFrom = record.GetKeyRange().GetFrom();
+                retryInclusive = record.GetKeyRange().GetFromInclusive();
+                retryRound = record.GetSeqNoRound();
+            }
+        });
+        reports.Stop().Unblock();
+        env.TestWaitNotification(runtime, buildId, owner);
+        UNIT_ASSERT_GT(retryRound, prefix.GetRequestSeqNoRound());
+        UNIT_ASSERT_VALUES_EQUAL(retryFrom, prefix.GetLastKeyAck());
+        UNIT_ASSERT(!retryInclusive);
+
+        const auto build = TestGetBuildIndex(runtime, owner, database, buildId);
+        UNIT_ASSERT_VALUES_EQUAL(build.GetIndexBuild().GetState(), Ydb::Table::IndexBuildState::STATE_DONE);
+        const ui64 rowBytes = TSerializedCellVec::SerializedSize({TCell::Make<ui32>(1)})
+            + TSerializedCellVec::SerializedSize({TCell::Make<i32>(41)});
+        const auto billing = ReadSystemTable(runtime, owner, "IndexBuild", {"Id"},
+            {"RowsBilled", "ReadRowsBilled", "BytesBilled", "ReadBytesBilled"});
+        const auto totals = NClient::TValue::Create(billing)["Result"]["List"];
+        UNIT_ASSERT_VALUES_EQUAL(totals.Size(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(static_cast<ui64>(totals[0]["RowsBilled"]), ui64(rowCount));
+        UNIT_ASSERT_VALUES_EQUAL(static_cast<ui64>(totals[0]["ReadRowsBilled"]), ui64(rowCount));
+        UNIT_ASSERT_VALUES_EQUAL(static_cast<ui64>(totals[0]["BytesBilled"]), rowCount * rowBytes);
+        UNIT_ASSERT_VALUES_EQUAL(static_cast<ui64>(totals[0]["ReadBytesBilled"]), rowCount * rowBytes);
     }
 
     Y_UNIT_TEST(GeneratedReadBytesFollowAcknowledgedInput) {

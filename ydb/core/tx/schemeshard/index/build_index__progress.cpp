@@ -4830,9 +4830,7 @@ public:
 
         auto stats = GetMeteringStats();
         if constexpr (std::is_same_v<TEvResponse, TEvDataShard::TEvBuildIndexProgressResponse>) {
-            if (buildInfo.IsBuildGeneratedColumn() && record.HasMeteringStats()
-                && record.GetStatus() != NKikimrIndexBuilder::ABORTED)
-            {
+            if (buildInfo.IsBuildGeneratedColumn() && record.HasMeteringStats()) {
                 const auto& received = record.GetMeteringStats();
                 auto& previous = shardStatus.ReceivedMetering;
                 const bool stale = received.GetUploadRows() < previous.GetUploadRows()

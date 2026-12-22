@@ -383,13 +383,7 @@ protected:
         }
 
         UploadStatus.StatusCode = ev->Get()->Status;
-        if (ColumnBuild) {
-            // Generated progress describes the acknowledged batch. Keep only the current
-            // attempt's diagnostics for progress and terminal failures.
-            UploadStatus.Issues = ev->Get()->Issues;
-        } else {
-            UploadStatus.Issues.AddIssues(ev->Get()->Issues);
-        }
+        UploadStatus.Issues.AddIssues(ev->Get()->Issues);
 
         if (UploadStatus.IsSuccess()) {
             Stats.Aggr(WriteBuf.GetRows(), WriteBuf.GetRowCellBytes());
@@ -974,35 +968,14 @@ public:
         const ui64 buildId = request.GetId();
         const ui64 seqNoGeneration = request.GetSeqNoGeneration();
         const ui64 seqNoRound = request.GetSeqNoRound();
-        const TScanRecord::TSeqNo requested = {seqNoGeneration, seqNoRound};
-
-        // Validate ownership before stale-round filtering and terminal replay.
-        if (IsGeneratedColumnBuild(request.GetColumnBuildSettings()) && request.GetOwnerId() != Self->GetPathOwnerId()) {
-            Self->HandleSafe(Ev, ctx);
-            return true;
-        }
-
-        const auto& scans = Self->BuildIndexScanManager.GetScans();
-        if (const auto* old = scans.FindPtr(buildId)) {
-            const TScanRecord::TSeqNo current = {old->SeqNoGeneration, old->SeqNoRound};
-            if (requested < current) {
-                return true;
-            }
-            if (requested == current
-                && old->ResponseType == static_cast<ui32>(EBuildIndexEventType::SecondaryIndexResponseFinal))
-            {
-                // PersistAdd would clear this retained result. Preserve it for the existing SchemeShard pipe recovery path.
-                return true;
-            }
-        }
-
-        if (Self->HandleSafe(Ev, ctx) != EBuildIndexScanStartResult::Accepted) {
+        if (!Self->HandleSafe(Ev, ctx)) {
             return true;
         }
 
         NIceDb::TNiceDb db(txc.DB);
+        const auto& scans = Self->BuildIndexScanManager.GetScans();
         if (const auto* old = scans.FindPtr(buildId)) {
-            if (requested > TScanRecord::TSeqNo{old->SeqNoGeneration, old->SeqNoRound}) {
+            if (old->SeqNoGeneration != seqNoGeneration || old->SeqNoRound != seqNoRound) {
                 Self->BuildIndexScanManager.PersistRemove(db, buildId, old->SeqNoGeneration, old->SeqNoRound);
                 Self->PendingBuildIndexFinalResponses.erase(buildId);
             }
@@ -1120,8 +1093,7 @@ static TString ValidateGeneratedColumnBuild(const TUserTable& table,
     return {};
 }
 
-TDataShard::EBuildIndexScanStartResult TDataShard::HandleSafe(
-    TEvDataShard::TEvBuildIndexCreateRequest::TPtr& ev, const TActorContext& ctx)
+bool TDataShard::HandleSafe(TEvDataShard::TEvBuildIndexCreateRequest::TPtr& ev, const TActorContext& ctx)
 {
     auto& request = ev->Get()->Record;
     const ui64 buildIndexId = request.GetId();
@@ -1149,7 +1121,7 @@ TDataShard::EBuildIndexScanStartResult TDataShard::HandleSafe(
         // Note: it's very unlikely that we have volatile txs before this snapshot
         if (!generated && VolatileTxManager.HasVolatileTxsAtSnapshot(rowVersion)) {
             VolatileTxManager.AttachWaitingSnapshotEvent(rowVersion, std::unique_ptr<IEventHandle>(ev.Release()));
-            return EBuildIndexScanStartResult::Deferred;
+            return false;
         }
 
         auto badRequest = [&](const TString& error) {
@@ -1187,7 +1159,7 @@ TDataShard::EBuildIndexScanStartResult TDataShard::HandleSafe(
             badRequest(TStringBuilder() << "Unknown table id: " << tableId.PathId.LocalPathId);
         }
         if (trySendBadRequest()) {
-            return EBuildIndexScanStartResult::Rejected;
+            return false;
         }
 
         const auto& userTable = *GetUserTables().at(tableId.PathId.LocalPathId);
@@ -1234,13 +1206,13 @@ TDataShard::EBuildIndexScanStartResult TDataShard::HandleSafe(
         }
 
         if (trySendBadRequest()) {
-            return EBuildIndexScanStartResult::Rejected;
+            return false;
         }
 
         // 3. Creating scan
         if (generated) {
             if (const auto* active = GetScanManager().Get(buildIndexId); active && active->SeqNo == seqNo) {
-                return EBuildIndexScanStartResult::Accepted;
+                return true;
             }
 
             auto scan = MakeHolder<TGeneratedColumnScan>(buildIndexId, request.GetDatabaseName(),
@@ -1248,11 +1220,11 @@ TDataShard::EBuildIndexScanStartResult TDataShard::HandleSafe(
                 requestedRange, columns, userTable, tags, request.GetScanSettings());
             if (scan->ReportPreparationError(response->Record)) {
                 ctx.Send(ev->Sender, std::move(response));
-                return EBuildIndexScanStartResult::Rejected;
+                return false;
             }
 
             StartScan(this, TAutoPtr<NTable::IScan>(scan.Release()), buildIndexId, seqNo, rowVersion, userTable.LocalTid);
-            return EBuildIndexScanStartResult::Accepted;
+            return true;
         }
 
         TAutoPtr<NTable::IScan> scan = CreateBuildIndexScan(buildIndexId,
@@ -1269,10 +1241,10 @@ TDataShard::EBuildIndexScanStartResult TDataShard::HandleSafe(
             request.GetScanSettings());
 
         StartScan(this, std::move(scan), buildIndexId, seqNo, rowVersion, userTable.LocalTid);
-        return EBuildIndexScanStartResult::Accepted;
+        return true;
     } catch (const std::exception& exc) {
         FailScan<TEvDataShard::TEvBuildIndexProgressResponse>(buildIndexId, TabletID(), ev->Sender, seqNo, exc, "TBuildIndexScan");
-        return EBuildIndexScanStartResult::Rejected;
+        return false;
     }
 }
 

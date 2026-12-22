@@ -47,9 +47,9 @@ bool OnlyBuildingOrdinaryColumns(const TUserTable& table, const google::protobuf
     return true;
 }
 
-bool AllStoredColumnsReadyAndProvided(const TUserTable& table, const google::protobuf::RepeatedField<ui32>& columnIds) {
+bool AllStoredColumnsProvided(const TUserTable& table, const google::protobuf::RepeatedField<ui32>& columnIds) {
     for (const auto& [id, column] : table.Columns) {
-        if (column.IsStoredGenerated && (column.IsBuildInProgress || !IsIn(columnIds, id))) {
+        if (column.IsStoredGenerated && !IsIn(columnIds, id)) {
             return false;
         }
     }
@@ -184,11 +184,11 @@ bool TCommonUploadOps<TEvRequest, TEvResponse>::Execute(TDataShard* self, TTrans
     if (!fillIfUnset && writeTableId == localTableId) {
         const auto& valueIds = record.GetRowScheme().GetValueColumnIds();
         const bool defaultBackfill = upsertIfExists && OnlyBuildingOrdinaryColumns(tableInfo, valueIds);
-        if (!defaultBackfill && !AllStoredColumnsReadyAndProvided(tableInfo, valueIds)) {
+        if (!defaultBackfill && !AllStoredColumnsProvided(tableInfo, valueIds)) {
             // A raw upload does not evaluate generated expressions. Raw imports may
             // omit the schema version, so enforce this against the live table.
             SetError(NKikimrTxDataShard::TError::SCHEME_ERROR,
-                "Upload requires a ready table and values for all STORED generated columns");
+                "Upload requires values for all STORED generated columns");
             return true;
         }
     }

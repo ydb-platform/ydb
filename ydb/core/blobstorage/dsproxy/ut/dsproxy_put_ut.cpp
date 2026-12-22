@@ -373,10 +373,10 @@ struct TTestPutAllOk {
             Group.Wipe();
             TBatchedVec<TEvBlobStorage::TEvPut::TPtr> events;
             for (auto &blobId : BlobIds) {
-                std::unique_ptr<TEvBlobStorage::TEvPut> vPut(new TEvBlobStorage::TEvPut(blobId, Data, TInstant::Max(),
-                        NKikimrBlobStorage::TabletLog, TEvBlobStorage::TEvPut::TacticDefault));
+                auto vPut = NActors::MakeEventUnique<TEvBlobStorage::TEvPut>(blobId, Data, TInstant::Max(),
+                        NKikimrBlobStorage::TabletLog, TEvBlobStorage::TEvPut::TacticDefault);
                 events.emplace_back(static_cast<TEventHandle<TEvBlobStorage::TEvPut> *>(
-                        new IEventHandle(TActorId(), TActorId(), vPut.release())));
+                        IEventHandle::Create(TActorId(), TActorId(), vPut.release())));
             }
 
             TMaybe<TPutImpl> putImpl;

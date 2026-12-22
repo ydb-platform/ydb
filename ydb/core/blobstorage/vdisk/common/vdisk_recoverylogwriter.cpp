@@ -178,7 +178,7 @@ LWTRACE_USING(BLOBSTORAGE_PROVIDER);
         void Handle(TEvBlobStorage::TEvVCompact::TPtr &ev, const TActorContext &ctx) {
             Y_UNUSED(ev);
             ui64 lsn = CurSentLsn + 1;
-            ctx.Send(SkeletonID, new NPDisk::TEvCutLog(Owner, OwnerRound, lsn, 0, 0, 0, 0));
+            ctx.Send(SkeletonID, NActors::NewEvent<NPDisk::TEvCutLog>(Owner, OwnerRound, lsn, 0, 0, 0, 0));
         }
 
         void HandlePoison(TEvents::TEvPoisonPill::TPtr &ev, const TActorContext &ctx) {

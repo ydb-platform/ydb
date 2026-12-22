@@ -1,6 +1,7 @@
 const palette=['#2678bc','#e77b28','#42a16c','#9062c4','#d45575','#399b9b','#a28735','#647aa6'];
 const numeric=v=>v===null||v===undefined?null:Number.isFinite(Number(v))?Number(v):null;
 const labelText=ls=>(ls||[]).map(l=>l.name+'='+l.value).join(', ');
+const labelKey=labels=>labels.map(({name,value})=>[name,value]).sort((a,b)=>a[0]<b[0]?-1:a[0]>b[0]?1:0);
 const color=(k,line)=>{const pool=(line.labels||[]).find(l=>l.name==='pool_id');if(pool&&/^\d+$/.test(pool.value))return palette[Number(pool.value)%palette.length];let h=0;for(const c of k)h=(h*31+c.charCodeAt(0))>>>0;return palette[h%palette.length];};
 export function parseQuery(source) {
   if(source.length>2048)throw Error('Query is limited to 2048 characters.');
@@ -102,12 +103,13 @@ export function createInMemoryMetricsClient({endpoint}){
      if(!selected.has(id)){
       if(selected.size>=limit){limited=true;continue;}
       hasSelectedHistory||=mergeHistory;
-      selected.set(id,{line,metric,labels,sampled,mergeHistory,parts:[]});
+      selected.set(id,{line,metric,fieldLabels:field.labels,labels,sampled,mergeHistory,parts:[]});
      }
      selected.get(id).parts.push({lineId:line.id,index});
     }
    }
-   for(const [id,{line,metric,labels:labelValues,sampled,mergeHistory,parts}] of selected){
+   const occurrences=new Map();
+   for(const [id,{line,metric,fieldLabels,labels:labelValues,sampled,mergeHistory,parts}] of selected){
     // Visit the preferred (live or most recently closed) page last so it
     // wins if multiple generations contain the same sampling timestamp.
     const samples=new Map(),points=[],intervals=[];let end=catalog.timestamp_ms??0,truncated=false,closed=line.closed;
@@ -151,7 +153,15 @@ export function createInMemoryMetricsClient({endpoint}){
       points.push(point);
      }
     }
-    const k=mergeHistory?JSON.stringify([query.id,id]):query.id+'|'+query.metric+'|'+line.name+'|'+JSON.stringify([...line.labels].sort((a,b)=>a.name.localeCompare(b.name)))+'|'+parts[0].index;
+    let k=JSON.stringify([query.id,id]);
+    if(!mergeHistory){
+     // Physical line IDs and field indexes address history, not series settings.
+     const identity=JSON.stringify([query.id,query.metric,line.name,labelKey(line.labels),labelKey(fieldLabels)]);
+     // Identically labelled fields remain separate by occurrence, as in main.
+     const occurrence=occurrences.get(identity)??0;
+     k=identity+'|'+occurrence;
+     occurrences.set(identity,occurrence+1);
+    }
     const labels=labelText(labelValues),queryLabel=String.fromCharCode(65+queryIndex);
     result.push({key:k,queryId:query.id,color:queries.length===1?color(k,{...line,labels:labelValues}):palette[result.length%palette.length],
      name:line.name,metric,queryLabel,labelValues,labels,display:queryLabel+' · '+metric+(labels?' · '+labels:''),

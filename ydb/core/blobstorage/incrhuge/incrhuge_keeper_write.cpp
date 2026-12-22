@@ -123,7 +123,7 @@ namespace NKikimr {
 
             // fill in callback
             auto callback = [it](NKikimrProto::EReplyStatus status, IEventBase* /*msg*/, const TActorContext& ctx) {
-                ctx.Send(it->Sender, new TEvIncrHugeWriteResult(status, it->Id, std::move(it->Payload)), 0, it->Cookie);
+                ctx.Send(it->Sender, NActors::NewEvent<TEvIncrHugeWriteResult>(status, it->Id, std::move(it->Payload)), 0, it->Cookie);
             };
             it->Callback = MakeCallback(std::move(callback));
 
@@ -320,12 +320,12 @@ namespace NKikimr {
 
             // prepare and send write message to yard
             const ui32 offset = CurrentChunkOffsetInBlocks * Keeper.State.BlockSize;
-            auto writeMsg = std::make_unique<NPDisk::TEvChunkWrite>(Keeper.State.PDiskParams->Owner,
-                    Keeper.State.PDiskParams->OwnerRound, item.ChunkIdx, offset,
-                    new NPDisk::TEvChunkWrite::TNonOwningParts(item.Parts.data(), numParts), Keeper.RegisterYardCallback(
-                    MakeCallback(std::move(callback))), true, NPriWrite::HullHugeUserData, TWriteSource::IncrHugeWrite,
-                    true);
-            ctx.Send(Keeper.State.Settings.PDiskActorId, writeMsg.release());
+            ctx.Send(Keeper.State.Settings.PDiskActorId,
+                NActors::NewEvent<NPDisk::TEvChunkWrite>(Keeper.State.PDiskParams->Owner,
+                        Keeper.State.PDiskParams->OwnerRound, item.ChunkIdx, offset,
+                        new NPDisk::TEvChunkWrite::TNonOwningParts(item.Parts.data(), numParts), Keeper.RegisterYardCallback(
+                        MakeCallback(std::move(callback))), true, NPriWrite::HullHugeUserData, TWriteSource::IncrHugeWrite,
+                        true));
             ++CurrentChunkWritesInFlight;
 
             YDB_LOG_DEBUG_CTX((ctx), "ProcessWriteItem",
@@ -569,7 +569,7 @@ namespace NKikimr {
                 {"end", offset + totalSize});
 
             // send write message to yard
-            ctx.Send(Keeper.State.Settings.PDiskActorId, new NPDisk::TEvChunkWrite(Keeper.State.PDiskParams->Owner,
+            ctx.Send(Keeper.State.Settings.PDiskActorId, NActors::NewEvent<NPDisk::TEvChunkWrite>(Keeper.State.PDiskParams->Owner,
                     Keeper.State.PDiskParams->OwnerRound, item.ChunkIdx, offset,
                     new NPDisk::TEvChunkWrite::TNonOwningParts(item.Parts.data(), numParts),
                     Keeper.RegisterYardCallback(MakeCallback(std::move(callback))), true, NPriWrite::HullHugeUserData,

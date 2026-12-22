@@ -128,8 +128,8 @@ namespace NKikimr::NStorage {
                     {"selfId", SelfId()},
                     {"request", request});
                 DetachQuery();
-                Send(MakeBlobStorageNodeWardenID(SelfId().NodeId()), new TEvNodeWardenQueryStorageConfig(true));
-                TActivationContext::Schedule(TDuration::Seconds(3), new IEventHandle(TEvents::TSystem::Wakeup, 0,
+                Send(MakeBlobStorageNodeWardenID(SelfId().NodeId()), NActors::NewEvent<TEvNodeWardenQueryStorageConfig>(true));
+                TActivationContext::Schedule(TDuration::Seconds(3), IEventHandle::Create(TEvents::TSystem::Wakeup, 0,
                     SelfId(), {}, nullptr, 0));
                 return;
             }
@@ -307,7 +307,7 @@ namespace NKikimr::NStorage {
             if (ScatterTasks.empty()) {
                 CollectCommittedConfig();
             }
-            TActivationContext::Schedule(TDuration::Seconds(1), new IEventHandle(TEvents::TSystem::Wakeup, 0,
+            TActivationContext::Schedule(TDuration::Seconds(1), IEventHandle::Create(TEvents::TSystem::Wakeup, 0,
                                                                               SelfId(), {}, nullptr, 0));
             return;
         }
@@ -336,11 +336,11 @@ namespace NKikimr::NStorage {
         // issue it to the sender
         auto& op = std::get<TInvokeExternalOperation>(Query);
         Y_ABORT_UNLESS(op.Command.HasFetchStorageConfig());
-        auto handle = std::make_unique<IEventHandle>(op.Sender, SelfId(), ev.release(), 0, op.Cookie);
+        auto handle = IEventHandle::CreateUnique(op.Sender, SelfId(), ev.release(), 0, op.Cookie);
         if (op.SessionId) {
             handle->Rewrite(TEvInterconnect::EvForward, op.SessionId);
         }
-        TActivationContext::Send(handle.release());
+        TActivationContext::Send(std::move(handle));
     }
 
     void TInvokeRequestHandlerActor::ReplaceStorageConfig(const TQuery::TReplaceStorageConfig& request) {
@@ -542,7 +542,7 @@ namespace NKikimr::NStorage {
 
         if (!Self->StorageConfig->GetSelfManagementConfig().GetEnableDistconfCommitBarrier()) {
             for (const auto& actorId : Self->DetachedQueries) {
-                Send(actorId, new TEvNodeWardenStorageConfig(std::make_shared<const NKikimrBlobStorage::TStorageConfig>(
+                Send(actorId, NActors::NewEvent<TEvNodeWardenStorageConfig>(std::make_shared<const NKikimrBlobStorage::TStorageConfig>(
                     ProposedStorageConfig), false, nullptr, nullptr), 0, 1);
             }
         }
@@ -612,7 +612,7 @@ namespace NKikimr::NStorage {
         const ui64 recoveryGeneration = Self->ConfigRecoveryGeneration;
         IssueScatterTask(std::move(task), [this, &op, recoveryGeneration, metadataOnly, needsRecovery](TEvGather *res) {
             if (TActivationContext::Monotonic() >= CommitConfirmationDeadline) {
-                Send(SelfId(), new TEvents::TEvWakeup);
+                Send(SelfId(), NActors::NewEvent<TEvents::TEvWakeup>());
             }
             if (!res->HasCollectConfigs() || res->GetCollectConfigs().GetMetadataOnly() != metadataOnly) {
                 throw TExError() << "Incorrect CollectConfigs response";
@@ -759,7 +759,7 @@ namespace NKikimr::NStorage {
     void TInvokeRequestHandlerActor::ConnectToController() {
         WaitingForConfigValidation = true;
         HandleFailoverQueued();
-        TActivationContext::Schedule(TDuration::Minutes(10), new IEventHandle(TEvents::TSystem::Wakeup, 0,
+        TActivationContext::Schedule(TDuration::Minutes(10), IEventHandle::Create(TEvents::TSystem::Wakeup, 0,
             SelfId(), {}, nullptr, ConfigValidationTimeoutCookie));
         ControllerPipeId = Register(NTabletPipe::CreateClient(SelfId(), MakeBSControllerID(),
             NTabletPipe::TClientRetryPolicy::WithRetries()));

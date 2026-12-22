@@ -544,6 +544,19 @@ class TCreateMaintenanceTask
         }
 
         const ui32 actionGroupCount = request.action_groups().size();
+        if (request.task_options().evict_vdisks()) {
+            if (actionGroupCount != 1 || request.action_groups(0).actions_size() != 1) {
+                Reply(Ydb::StatusIds::BAD_REQUEST, "evict_vdisks requires exactly one action");
+                return false;
+            }
+            const auto& action = request.action_groups(0).actions(0);
+            const auto& scope = action.lock_action().scope();
+            if (!action.has_lock_action() || (!scope.has_host() && !scope.has_node_id())) {
+                Reply(Ydb::StatusIds::BAD_REQUEST, "evict_vdisks requires a lock on a host or node");
+                return false;
+            }
+        }
+
         for (const auto& group : request.action_groups()) {
             const ui32 actionCount = group.actions().size();
             if (actionCount < 1) {
@@ -656,6 +669,7 @@ class TCreateMaintenanceTask
         cmsRequest.SetDryRun(opts.dry_run());
         cmsRequest.SetReason(opts.description());
         cmsRequest.SetAvailabilityMode(ConvertAvailabilityMode(opts.availability_mode()));
+        cmsRequest.SetEvictVDisks(opts.evict_vdisks());
         cmsRequest.SetSchedule(true);
 
         i32 priority = opts.priority();
@@ -812,7 +826,8 @@ public:
         HasSingleCompositeActionGroup = task.HasSingleCompositeActionGroup;
 
         auto rit = cmsState->ScheduledRequests.find(task.RequestId);
-        if (rit == cmsState->ScheduledRequests.end()) {
+        // CMS retains an empty eviction request until the lock is released.
+        if (rit == cmsState->ScheduledRequests.end() || !rit->second.Request.ActionsSize()) {
             auto response = MakeHolder<TEvCms::TEvMaintenanceTaskResponse>();
             response->Record.SetStatus(Ydb::StatusIds::SUCCESS);
 
@@ -891,8 +906,9 @@ public:
         ConvertInstant(task.LastRefreshTime, *result.mutable_last_refresh_time());
         ConvertPermissions(task, result);
 
-
-        if (cmsState->ScheduledRequests.contains(task.RequestId)) {
+        auto request = cmsState->ScheduledRequests.find(task.RequestId);
+        if (request != cmsState->ScheduledRequests.end()) {
+            result.mutable_task_options()->set_evict_vdisks(request->second.Request.GetEvictVDisks());
             auto cmsRequest = MakeHolder<TEvCms::TEvManageRequestRequest>();
             cmsRequest->Record.SetUser(task.Owner);
             cmsRequest->Record.SetRequestId(task.RequestId);
@@ -1098,6 +1114,14 @@ class TDropMaintenanceTask
         }
     }
 
+    bool HasPendingActions(const TTaskInfo& task) const {
+        const auto& requests = GetCmsState()->ScheduledRequests;
+        auto it = requests.find(task.RequestId);
+        // A granted eviction lock retains an empty request. Removing the
+        // permission clears both that request and the host marker.
+        return it != requests.end() && it->second.Request.ActionsSize();
+    }
+
     void MaybeContinueDrop() {
         if (Requests > 0) {
             return;
@@ -1112,7 +1136,7 @@ class TDropMaintenanceTask
 
         if (DropScheduledRequest) {
             DropScheduledRequest = false;
-            if (cmsState->ScheduledRequests.contains(it->second.RequestId)) {
+            if (HasPendingActions(it->second)) {
                 DropRequest(it->second);
                 return;
             }
@@ -1199,7 +1223,7 @@ public:
         if (status.GetCode() == NKikimrCms::TStatus::WRONG_REQUEST) {
             auto cmsState = GetCmsState();
             auto it = cmsState->MaintenanceTasks.find(GetTaskUid());
-            if (it == cmsState->MaintenanceTasks.end() || !cmsState->ScheduledRequests.contains(it->second.RequestId)) {
+            if (it == cmsState->MaintenanceTasks.end() || !HasPendingActions(it->second)) {
                 MaybeContinueDrop();
                 return;
             }

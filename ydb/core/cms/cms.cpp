@@ -3126,8 +3126,9 @@ void TCms::Handle(TEvCms::TEvPermissionRequest::TPtr &ev,
         State->NextRequestId++;
         resp->Record.SetRequestId(reqId);
 
-        // Only pending actions or a granted permission need the eviction marker.
-        if (!scheduled.Request.ActionsSize() && !resp->Record.PermissionsSize()) {
+        // Only pending actions or granted permissions need an eviction marker or a maintenance task.
+        const bool hasActions = scheduled.Request.ActionsSize() || resp->Record.PermissionsSize();
+        if (!hasActions) {
             scheduled.Request.ClearEvictVDisks();
         }
 
@@ -3152,7 +3153,7 @@ void TCms::Handle(TEvCms::TEvPermissionRequest::TPtr &ev,
             AcceptPermissions(resp->Record, reqId, user, priority, ctx);
 
         TMaybe<TString> maintenanceTaskId;
-        if (rec.HasMaintenanceTaskId()) {
+        if (rec.HasMaintenanceTaskId() && hasActions) {
             maintenanceTaskId.ConstructInPlace(rec.GetMaintenanceTaskId());
         }
 

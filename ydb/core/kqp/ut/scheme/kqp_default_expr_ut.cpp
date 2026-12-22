@@ -1,3 +1,5 @@
+#include "kqp_simulated_tenant_ut.h"
+
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
 #include <ydb/core/change_exchange/change_exchange.h>
 #include <ydb/core/cms/console/console.h>
@@ -6557,15 +6559,24 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
 
     class TTenantTableRpcFixture {
     public:
-        TTenantTableRpcFixture()
-            : Runner(Settings())
+        explicit TTenantTableRpcFixture(bool useRealThreads = true)
+            : Runner(Settings(useRealThreads))
             , Stub(Ydb::Table::V1::TableService::NewStub(grpc::CreateChannel(Runner.GetEndpoint(), grpc::InsecureChannelCredentials())))
         {
-            Runner.CreateDatabase("Tenant", "hdd", {});
+            if (useRealThreads) {
+                Runner.CreateDatabase("Tenant", "hdd", {});
+            } else {
+                SimulatedTenants.emplace(&Runner.GetTestServer());
+                CreateTenantInSimulatedRuntime(Runtime(), *SimulatedTenants, "/Root/Tenant", "hdd");
+            }
             WaitForTenantCompute();
 
             // Only the tenant can validate DEFAULT expressions.
             Runner.GetTestServer().GetRuntime()->GetAppData(0).FeatureFlags.SetEnableDefaultFromExpression(false);
+        }
+
+        NActors::TTestActorRuntime& Runtime() {
+            return *Runner.GetTestServer().GetRuntime();
         }
 
         template <class TRequest, class TResponse>
@@ -6598,12 +6609,13 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         }
 
     private:
-        static TKikimrSettings Settings() {
+        static TKikimrSettings Settings(bool useRealThreads) {
             auto config = DefaultExprAppConfig();
             config.MutableFeatureFlags()->SetAllowYdbRequestsWithoutDatabase(true);
             return TKikimrSettings(config)
                 .SetFeatureFlags(config.GetFeatureFlags())
                 .SetWithSampleTables(false)
+                .SetUseRealThreads(useRealThreads)
                 .SetDynamicNodeCount(1)
                 .SetStoragePoolTypes({"hdd"});
         }
@@ -6631,6 +6643,7 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         }
 
         TKikimrRunner Runner;
+        std::optional<Tests::TTenants> SimulatedTenants;
         std::unique_ptr<TTableServiceStub> Stub;
     };
 
@@ -6661,6 +6674,33 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         AddRpcDefaultColumn(create, "v", DefaultExpr);
         CheckRpcStatus(fixture.Call(&TTableServiceStub::CreateTable, create, "/Root"), StatusIds::SUCCESS);
         fixture.CheckDefaultExpression(create.path(), DefaultExpr);
+    }
+
+    Y_UNIT_TEST_TWIN(TenantNestedCreateTableValidationDirectoryLookup, WithTenantHeader) {
+        TTenantTableRpcFixture fixture(/*useRealThreads=*/false);
+        auto& runtime = fixture.Runtime();
+        auto request = MakeRpcCreateTable("Tenant/NewDirectory/NewTable");
+        AddRpcDefaultColumn(request, "v", DefaultExpr);
+
+        THashMap<TActorId, TVector<TString>> lookups;
+        auto navigate = runtime.AddObserver<TEvTxProxySchemeCache::TEvNavigateKeySet>([&](const auto& ev) {
+            lookups[ev->Sender].push_back(ev->Get()->Request->DatabaseName);
+        });
+        TActorId preparation;
+        auto prepared = runtime.AddObserver<NGRpcService::TEvTableExpressionsPrepared>([&](const auto& ev) {
+            preparation = ev->Sender;
+        });
+
+        const TString database = WithTenantHeader ? "/Root/Tenant" : "/Root";
+        auto future = NRpcService::DoLocalRpc<TCreateTableRpc>(std::move(request), database, Nothing(), runtime.GetActorSystem(0));
+        const auto operation = runtime.WaitFuture(future, TableRpcWait).operation();
+        UNIT_ASSERT(preparation);
+        if constexpr (WithTenantHeader) {
+            UNIT_ASSERT_VALUES_EQUAL(lookups[preparation].size(), 0u);
+        } else {
+            UNIT_ASSERT_VALUES_EQUAL(lookups[preparation], (TVector<TString>{database, database}));
+        }
+        CheckRpcStatus(operation, StatusIds::SUCCESS);
     }
 
     Y_UNIT_TEST(TenantAlterTableWithExpressionWithoutDatabaseHeader) {

@@ -1,7 +1,9 @@
 #include "rpc_table_expression_preparation.h"
 
 #include "alter_expression_validation/schema.h"
+#include "base/base.h"
 
+#include <ydb/core/base/appdata.h>
 #include <ydb/core/base/path.h>
 #include <ydb/core/kqp/common/column_expression_validation/client.h>
 #include <ydb/core/kqp/gateway/utils/scheme_helpers.h>
@@ -83,8 +85,9 @@ public:
         if (IsAlterTable()) {
             return RequestAlterTableSchema();
         }
-        // A table path below the header database can cross into another database.
-        if (Database.empty() || FindRowTable(ModifyScheme())->GetName().find('/') != TString::npos) {
+        // A nested path below the root database can cross into a tenant.
+        if (Database.empty() || (Database == DatabaseFromDomain(AppData())
+                && FindRowTable(ModifyScheme())->GetName().find('/') != TString::npos)) {
             return StartCreateDirectoryLookup();
         }
         StartValidation();
@@ -130,13 +133,13 @@ private:
     }
 
     void SendSchemaLookup(THolder<TNavigate> navigate, ESchemaLookup purpose) {
+        navigate->DatabaseName = Proposal->Record.GetDatabaseName();
         Send(MakeSchemeCacheID(), new TEvTxProxySchemeCache::TEvNavigateKeySet(navigate.Release()),
             IEventHandle::FlagTrackDelivery, static_cast<ui64>(purpose));
     }
 
     void RequestAlterTableSchema() {
         auto navigate = MakeHolder<TNavigate>();
-        navigate->DatabaseName = Proposal->Record.GetDatabaseName();
         navigate->UserToken = UserToken;
 
         auto& entry = navigate->ResultSet.emplace_back();

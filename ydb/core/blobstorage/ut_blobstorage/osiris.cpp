@@ -734,17 +734,10 @@ Y_UNIT_TEST_SUITE(Osiris) {
 
     Y_UNIT_TEST(Mirror3dcControllerPromotesReplicatedRealms) {
         using TDataCenterState = NKikimrBlobStorage::TDataCenterState;
-        bool allowPromotion = false;
         TEnvironmentSetup env(TEnvironmentSetup::TSettings{
             .NodeCount = 9,
             .Erasure = TBlobStorageGroupType::ErasureMirror3dc,
         });
-        env.Runtime->FilterFunction = [&](ui32, std::unique_ptr<IEventHandle>& event) {
-            if (!allowPromotion && event->GetTypeRewrite() == TEvBlobStorage::EvVStatusResult) {
-                event->Get<TEvBlobStorage::TEvVStatusResult>()->Record.SetDurabilityReplicated(false);
-            }
-            return true;
-        };
         env.CreateBoxAndPool(1, 1);
         env.Sim(TDuration::Seconds(30));
         const ui32 groupId = env.GetGroups().front();
@@ -781,8 +774,16 @@ Y_UNIT_TEST_SUITE(Osiris) {
         }
         env.Sim(TDuration::Seconds(30));
         definition->SetGroupState(NKikimrBlobStorage::TGroupState::DC_FAILURE_INV2_PENDING);
+        env.Runtime->FilterFunction = [](ui32, std::unique_ptr<IEventHandle>& event) {
+            if (event->GetTypeRewrite() == TEvBlobStorage::EvVSyncResult) {
+                event->Get<TEvBlobStorage::TEvVSyncResult>()->Record.ClearGenerationStartLsn();
+            }
+            return true;
+        };
         UNIT_ASSERT(env.Invoke(request).GetSuccess());
-        allowPromotion = true;
+        env.Sim(TDuration::Seconds(60));
+        UNIT_ASSERT_VALUES_EQUAL(env.GetGroupInfo(groupId)->GroupGeneration, initialInfo->GroupGeneration + 1);
+        env.Runtime->FilterFunction = {};
         env.Sim(TDuration::Seconds(60));
         const TIntrusivePtr<TBlobStorageGroupInfo> finalInfo = env.GetGroupInfo(groupId);
         // GetGroupInfo reconstructs topology from BaseConfig, which omits realm states.
@@ -825,7 +826,6 @@ Y_UNIT_TEST_SUITE(Osiris) {
             }
         }
         UNIT_ASSERT(copies[0] >= 2 && copies[1] >= 2);
-        env.Runtime->FilterFunction = {};
     }
 
     Y_UNIT_TEST(Mirror3dcIntactRestartWithLegacyPeers) {

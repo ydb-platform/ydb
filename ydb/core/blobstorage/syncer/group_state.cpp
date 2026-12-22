@@ -55,6 +55,10 @@ class TGroupStateActor : public TActorBootstrapped<TGroupStateActor> {
         EStage Stage = EStage::ConfirmConfig;
         std::unique_ptr<TGroupStateBarrier> Barrier;
 
+        bool CanProposeAfterStatusRound() const {
+            return Stage == EStage::CheckPromotion || WaitForRecoveringVDiskStartup(*Info.GroupState);
+        }
+
         bool RequiresStartupConfirmation(ui32 realm) const {
             return WaitForRecoveringVDiskStartup(*Info.GroupState) && IsRecovering(Info.States[realm]);
         }
@@ -240,7 +244,7 @@ class TGroupStateActor : public TActorBootstrapped<TGroupStateActor> {
         }
         EraseQueries(groupId);
         group->Pending = 0;
-        if (group->Stage == EStage::CheckPromotion || WaitForRecoveringVDiskStartup(*group->Info.GroupState)) {
+        if (group->CanProposeAfterStatusRound()) {
             ProposeState(groupId, group);
             return;
         }
@@ -295,7 +299,7 @@ class TGroupStateActor : public TActorBootstrapped<TGroupStateActor> {
                     continue;
                 }
                 bool checkPromotion = group.Stage == EStage::CheckPromotion;
-                if (checkPromotion || WaitForRecoveringVDiskStartup(*group.Info.GroupState)) {
+                if (group.CanProposeAfterStatusRound()) {
                     // These transitions require a fresh set of replies, including on proposal retries.
                     group.ConfirmedDisks.assign(group.Info.VDisks.size(), false);
                 }
@@ -346,6 +350,7 @@ class TGroupStateActor : public TActorBootstrapped<TGroupStateActor> {
         bool allowReadOnly = group.Stage == EStage::CheckPromotion || IsLeaving(role);
         group.ConfirmedDisks[query.Disk] = record.HasVDiskID() && reported == expected
             && record.GetStatus() == NKikimrProto::OK && record.GetJoinedGroup() && record.GetReplicated()
+            && (!group.CanProposeAfterStatusRound() || record.GetDurabilityReplicated())
             && (!record.GetIsReadOnly() || allowReadOnly);
         if (!--group.Pending) {
             FinishStatusRound(query.GroupId, &group);

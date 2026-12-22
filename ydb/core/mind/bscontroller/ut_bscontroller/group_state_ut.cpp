@@ -223,6 +223,15 @@ Y_UNIT_TEST_SUITE(BsControllerGroupState) {
         NGroupSyncer::TEvRunMirror3dcRepair::TPtr repair = fixture.GetRepair();
         fixture.AssertNoProposal();
         fixture.ReplyRepair(repair, NKikimrProto::OK);
+        // Repair can start before generation sync finishes, but promotion needs explicit confirmation.
+        fixture.ReplyRound(6, status);
+        fixture.Runtime.SimulateSleep(TDuration::Seconds(5));
+        fixture.AssertNoProposal();
+        status.DurabilityReplicated.reset();
+        fixture.ReplyRound(6, status);
+        fixture.Runtime.SimulateSleep(TDuration::Seconds(5));
+        fixture.AssertNoProposal();
+        status.DurabilityReplicated = true;
         // With an unhealthy disk in each Included realm, the next E=1+1 can still be hidden.
         status.ReplicatingRealm = 1;
         status.ErrorDisk.emplace(0, 0, 0);
@@ -247,7 +256,11 @@ Y_UNIT_TEST_SUITE(BsControllerGroupState) {
                 std::pair{S::DC_SOLO_RECOVERY_INV2_PENDING, S::DC_SOLO_RECOVERY_INV2}}) {
             TGroupStateFixture fixture;
             fixture.Update(3, pending, {TFailRealm::INCLUDED, TFailRealm::RECOVERING, TFailRealm::EXCLUDED});
+            TVDiskReplicationStatus syncing;
+            syncing.DurabilityReplicated = false;
+            fixture.ReplyRound(6, syncing);
             fixture.Runtime.SimulateSleep(TDuration::Seconds(6));
+            fixture.AssertNoProposal();
             auto first = fixture.CaptureStatusRound();
             // Every disk replies, but R3 has not finished replicating.
             for (const auto& [disk, request] : first) {

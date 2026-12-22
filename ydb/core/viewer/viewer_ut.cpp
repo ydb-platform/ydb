@@ -482,9 +482,9 @@ Y_UNIT_TEST_SUITE(Viewer) {
             }
             auto page = MakeHolder<TMonPage>("viewer", "title");
             TMonService2HttpRequest monReq(nullptr, &httpReq, nullptr, page.Get(), "/json/nodelist", nullptr);
-            auto request = THolder<NMon::TEvHttpInfo>(NActors::NewEvent<NMon::TEvHttpInfo>(monReq));
+            auto request = NActors::MakeEventUnique<NMon::TEvHttpInfo>(monReq);
 
-            runtime.Send(IEventHandle::Create(MakeViewerID(0), sender, request.Release(), 0));
+            runtime.Send(IEventHandle::Create(MakeViewerID(0), sender, request.release(), 0));
             runtime.GrabEdgeEvent<NMon::TEvHttpInfoRes>();
 
             UNIT_ASSERT(traceVerbosity);
@@ -774,7 +774,7 @@ Y_UNIT_TEST_SUITE(Viewer) {
         httpReq.CgiParameters.emplace("tablets", "true");
         auto page = MakeHolder<TMonPage>("viewer", "title");
         TMonService2HttpRequest monReq(nullptr, &httpReq, nullptr, page.Get(), "/json/cluster", nullptr);
-        auto request = THolder<NMon::TEvHttpInfo>(NActors::NewEvent<NMon::TEvHttpInfo>(monReq));
+        auto request = THolder(NActors::NewEvent<NMon::TEvHttpInfo>(monReq));
 
         int tabletIdCount = 1;
         int nodeIdCount = 1;
@@ -844,7 +844,7 @@ Y_UNIT_TEST_SUITE(Viewer) {
         httpReq.CgiParameters.emplace("storage", "true");
         auto page = MakeHolder<TMonPage>("viewer", "title");
         TMonService2HttpRequest monReq(nullptr, &httpReq, nullptr, page.Get(), "/json/tenantinfo", nullptr);
-        auto request = THolder<NMon::TEvHttpInfo>(NActors::NewEvent<NMon::TEvHttpInfo>(monReq));
+        auto request = THolder(NActors::NewEvent<NMon::TEvHttpInfo>(monReq));
 
         int tabletIdCount = 1;
         int nodeIdCount = 1;
@@ -1213,7 +1213,7 @@ Y_UNIT_TEST_SUITE(Viewer) {
         httpReq.CgiParameters.emplace("version", "v2");
         auto page = MakeHolder<TMonPage>("viewer", "title");
         TMonService2HttpRequest monReq(nullptr, &httpReq, nullptr, page.Get(), "/json/storage", nullptr);
-        auto request = THolder<NMon::TEvHttpInfo>(NActors::NewEvent<NMon::TEvHttpInfo>(monReq));
+        auto request = THolder(NActors::NewEvent<NMon::TEvHttpInfo>(monReq));
 
         auto observerFunc = [&](TAutoPtr<IEventHandle>& ev) {
             Y_UNUSED(ev);
@@ -1807,7 +1807,7 @@ Y_UNIT_TEST_SUITE(Viewer) {
                     entry.DomainDescription = description;
                 }
                 runtime.Send(IEventHandle::Create(ev->Sender, ev->Recipient,
-                    NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(request.release()), 0, ev->Cookie));
+                    NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(TAutoPtr(request.release())), 0, ev->Cookie));
                 return TTestActorRuntime::EEventAction::DROP;
             }
             if (ev->GetTypeRewrite() == NConsole::TEvConsole::EvListTenantsResponse &&
@@ -5411,7 +5411,7 @@ Y_UNIT_TEST_SUITE(Viewer) {
             entry.Path = SplitPath("/Root");
             entry.DomainInfo = new NSchemeCache::TDomainInfo(rootKey, rootKey);
             runtime.Send(IEventHandle::Create(ev->Sender, ev->Recipient,
-                NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(result.release()), 0, ev->Cookie));
+                NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(TAutoPtr(result.release())), 0, ev->Cookie));
             ev.Reset();
         });
         auto board = runtime.AddObserver<TEvStateStorage::TEvBoardInfo>([&](auto& ev) {
@@ -8325,7 +8325,7 @@ Y_UNIT_TEST_SUITE(Viewer) {
         }
         auto page = MakeHolder<TMonPage>("viewer", "title");
         TMonService2HttpRequest monReq(nullptr, &httpReq, nullptr, page.Get(), "/json/storage", nullptr);
-        auto request = THolder<NMon::TEvHttpInfo>(NActors::NewEvent<NMon::TEvHttpInfo>(monReq));
+        auto request = THolder(NActors::NewEvent<NMon::TEvHttpInfo>(monReq));
 
         auto observerFunc = [&](TAutoPtr<IEventHandle>& ev) {
             Y_UNUSED(ev);

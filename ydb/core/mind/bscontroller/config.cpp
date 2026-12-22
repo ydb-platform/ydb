@@ -1018,6 +1018,17 @@ namespace NKikimr::NBsController {
             // apply created/deleted groups and the ones moved to another storage pool: their status and the space
             // allocated by their remaining VDisks, donors included, go along with them
             for (const auto& [base, overlay] : state.Groups.Diff()) {
+                if (base && (!overlay->second || base->second->StoragePoolId != overlay->second->StoragePoolId)) {
+                    StoragePoolStat->UpdateAvailableSize(TStoragePoolStat::ConvertId(base->second->StoragePoolId),
+                        -base->second->PoolAvailableSize);
+                    if (overlay->second) {
+                        overlay->second->PoolAvailableSize = 0;
+                    }
+                }
+                if (overlay->second) {
+                    UpdateStoragePoolAvailableSize(*overlay->second);
+                }
+
                 if (!base) { // newly created group
                     overlay->second->StatusFlags = overlay->second->GetStorageStatusFlags();
                     StoragePoolStat->Update(TStoragePoolStat::ConvertId(overlay->second->StoragePoolId),

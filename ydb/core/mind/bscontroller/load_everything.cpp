@@ -609,6 +609,7 @@ public:
         for (const auto& [groupId, group] : Self->GroupMap) {
             group->StatusFlags = group->GetStorageStatusFlags();
             Self->StoragePoolStat->Update(TStoragePoolStat::ConvertId(group->StoragePoolId), std::nullopt, group->StatusFlags);
+            Self->UpdateStoragePoolAvailableSize(*group);
         }
 
         // fill in correct relations between bridged groups before rebuilding database space state

@@ -1993,6 +1993,13 @@ void TPDisk::WhiteboardReport(TWhiteboardReport &whiteboardReport) {
             vdiskMetrics->SetNormalizedOccupancy(occupancy);
             vdiskMetrics->SetVDiskSlotUsage(vdiskSlotUsage);
             vdiskMetrics->SetVDiskRawUsage(vdiskRawUsage);
+            const ui32 lightYellow = Keeper.ColorFlagLimit(owner, NKikimrBlobStorage::TPDiskSpaceColor::LIGHT_YELLOW);
+            // ColorFlagLimit is unsigned, but the reserved chunks can exceed a tiny owner's quota.
+            ui64 capacity = 0;
+            if (lightYellow <= Keeper.GetOwnerHardLimit(owner)) {
+                capacity = static_cast<ui64>(lightYellow) * Format.ChunkSize;
+            }
+            vdiskMetrics->SetLightYellowLimitBytes(capacity);
             vdiskMetrics->SetCapacityAlert(spaceColor);
 
             vdiskInfo.SetNormalizedOccupancy(occupancy);

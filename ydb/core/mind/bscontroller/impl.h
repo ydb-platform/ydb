@@ -754,6 +754,7 @@ public:
         TGroupLatencyStats LatencyStats;
         TBoxStoragePoolId StoragePoolId;
         mutable TStorageStatusFlags StatusFlags;
+        mutable i64 PoolAvailableSize = 0; // last contribution to the storage pool gauge
 
         TActorId VirtualGroupSetupMachineId;
 
@@ -2046,6 +2047,7 @@ private:
     void CommitSelfHealUpdates(TConfigState& state);
     void CommitScrubUpdates(TConfigState& state, TTransactionContext& txc);
     void CommitStoragePoolStatUpdates(TConfigState& state);
+    void UpdateStoragePoolAvailableSize(const TGroupInfo& group);
     void CommitDatabaseSpaceUpdates(TConfigState& state, NIceDb::TNiceDb& db);
     void CommitSysViewUpdates(TConfigState& state);
     void CommitShredUpdates(TConfigState& state);

@@ -19,6 +19,11 @@ void ThrowUnexpectedYsonTokenException(
     const NYson::TYsonPullParserCursor& cursor,
     const std::vector<NYson::EYsonItemType>& expected);
 
+//! Throws if #cursor points to the end of a variant list, i.e. the variant value is missing.
+void EnsureVariantValuePresent(
+    const NTableClient::TComplexTypeFieldDescriptor& descriptor,
+    const NYson::TYsonPullParserCursor& cursor);
+
 ////////////////////////////////////////////////////////////////////////////////
 
 } // namespace NYT::NComplexTypes

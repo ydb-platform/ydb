@@ -21,10 +21,12 @@
 #include <ydb/core/statistics/ut_common/ut_common.h>
 #include <ydb/core/tx/columnshard/engines/scheme/objects_cache.h>
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
-#include <ydb/core/kqp/common/kqp_user_request_context.h>
+#include <ydb/core/kqp/common/simple/user_request_context.h>
 #include <ydb/library/actors/testlib/test_runtime.h>
 #include <ydb/library/aclib/aclib.h>
 #include <yql/essentials/core/pg_settings/guc_settings.h>
+#include <yql/essentials/core/type_ann/type_ann_core.h>
+#include <yql/essentials/core/type_ann/type_ann_expr.h>
 #include <yql/essentials/core/yql_graph_transformer.h>
 #include <yql/essentials/core/yql_type_annotation.h>
 #include <yql/essentials/parser/pg_catalog/catalog.h>
@@ -67,6 +69,16 @@ using namespace NYql::NNodes;
 using namespace NStat;
 using namespace NKikimr::NKqp::NYqlTests;
 
+void AssertLogicalCardinality(ELogicalCardinality actual, ELogicalCardinality expected) {
+    UNIT_ASSERT_VALUES_EQUAL(ui32(actual), ui32(expected));
+}
+
+void EliminateZeroLimits(TOpRoot& root, TRBOContext& ctx) {
+    TVector<std::unique_ptr<IRule>> rules;
+    rules.emplace_back(std::make_unique<TEliminateZeroLimitRule>());
+    TRuleBasedStage("Eliminate zero limits", std::move(rules)).RunStage(root, ctx);
+}
+
 size_t CountOperatorInTraversal(TOpRoot& root, const IOperator* expected) {
     size_t count = 0;
     for (const auto& item : root) {
@@ -79,7 +91,7 @@ TString LoadTPCHYqlQuery(ui32 queryId) {
     const TString toDecimal = R"($to_decimal = ($x) -> { return cast($x as Decimal(12, 2)); };)";
     const TString toDecimalMax = R"($to_decimal_max_precision = ($x) -> { return cast($x as Decimal(35, 2)); };)";
     return toDecimal + "\n" + toDecimalMax + "\n"
-        + GetFullPath(BenchmarkQueryPath[EBenchType::TPCH], ToString(queryId) + ".yql");
+        + ReadBenchmarkQuery(EBenchType::TPCH, queryId);
 }
 
 } // namespace
@@ -331,6 +343,7 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
     Y_UNIT_TEST(ReplaceAliasSubqueryDoesNotDuplicateVisibleColumns) {
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
         appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
         appConfig.MutableTableServiceConfig()->SetAllowOlapDataQuery(true);
         appConfig.MutableTableServiceConfig()->SetDefaultLangVer(NYql::GetMaxLangVersion());
@@ -373,6 +386,7 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
     Y_UNIT_TEST(DistinctAllTypeMatchesLogicalOutputColumns) {
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
         appConfig.MutableTableServiceConfig()->SetEnableNewRBOPhysicalStagePeephole(false);
         appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
         appConfig.MutableTableServiceConfig()->SetAllowOlapDataQuery(true);
@@ -443,6 +457,7 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
     Y_UNIT_TEST(TPCH_YQL_CBO4_ColumnLineageMapping) {
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
         appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
         appConfig.MutableTableServiceConfig()->SetAllowOlapDataQuery(true);
         appConfig.MutableTableServiceConfig()->SetDefaultLangVer(NYql::GetMaxLangVersion());
@@ -474,6 +489,7 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
     Y_UNIT_TEST(MapAliasCleanupSemanticRenameAndDeadSortKey) {
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
         appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
         appConfig.MutableTableServiceConfig()->SetAllowOlapDataQuery(true);
         appConfig.MutableTableServiceConfig()->SetDefaultLangVer(NYql::GetMaxLangVersion());
@@ -546,6 +562,440 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         UNIT_ASSERT(map->Props.Metadata);
         UNIT_ASSERT(map->Props.Metadata->KeyColumns == TOrderedIUs<>{id});
         UNIT_ASSERT(map->Props.Metadata->ShuffledByColumns == TOrderedIUs<>{id});
+    }
+
+    Y_UNIT_TEST(JoinShuffleReuseAfterCastsRequiresOrderedIds) {
+        auto check = [](TVector<TString> partition, bool reuse, bool useAlias = false, EDataSlot rightType = EDataSlot::Int16) {
+            NTests::TIdTestContext f;
+            auto& table = f.Tables->GetOrAddTable(f.KqpCtx.Cluster, "/Root", "/Root/table");
+            table.Metadata = MakeIntrusive<TKikimrTableMetadata>();
+            table.Metadata->DoesExist = true;
+            table.Metadata->Kind = EKikimrTableKind::Olap;
+            table.Metadata->PartitionedByColumns = std::move(partition);
+            const auto a = f.Id("a"), b = f.Id("b"), alias = f.Id(), x = f.Id("x"), y = f.Id("y");
+            auto left = f.Copies(f.Read({a, b}), {{alias, a}});
+            auto right = f.Read({x, y});
+            auto join = MakeIntrusive<TOpJoin>(left, right, f.Pos, "Inner", TJoinIUs{{useAlias ? alias : a, x}, {b, y}});
+            join->Props.JoinAlgo = EJoinAlgoType::GraceJoin;
+            join->Props.LeftShuffleBy.emplace();
+            join->Props.RightShuffleBy = TOrderedIUs<>{x, y};
+            auto root = f.Root(join, {});
+            f.SetType(*left);
+            auto& ctx = f.ExprCtx;
+            const auto* type = ctx.MakeType<TDataExprType>(rightType);
+            const TVector<const TItemExprType*> fields = {
+                ctx.MakeType<TItemExprType>(ctx.GetIndexAsString(x), type),
+                ctx.MakeType<TItemExprType>(ctx.GetIndexAsString(y), type)
+            };
+            right->Type = ctx.MakeType<TListExprType>(ctx.MakeType<TStructExprType>(fields));
+
+            TMaterializeJoinKeyCastsStage().RunStage(*root, f.RboCtx);
+            const auto lhs = join->Props.LeftShuffleBy;
+            const auto rhs = join->Props.RightShuffleBy;
+            UNIT_ASSERT(lhs && rhs);
+            UNIT_ASSERT_VALUES_EQUAL(lhs->Items().empty(), reuse);
+            root->ComputePlanMetadata(f.RboCtx);
+            UNIT_ASSERT(join->Props.LeftShuffleBy == lhs && join->Props.RightShuffleBy == rhs);
+            UNIT_ASSERT(join->Props.Metadata->ShuffledByColumns == (reuse ? left->Props.Metadata->ShuffledByColumns : *lhs));
+        };
+        // Casting the right input preserves the left hash only on an exact match.
+        check({"a", "b"}, true);
+        check({"b", "a"}, false);
+        check({"a"}, false);
+        check({}, false);
+        // Only a type-preserving path can rely on CBO's inferred alias equivalence.
+        check({"a", "b"}, false, true);
+        check({"a", "b"}, true, true, EDataSlot::Int32);
+    }
+
+    Y_UNIT_TEST(ShuffleReuseAcrossMixedBroadcasts) {
+        NTests::TIdTestContext f;
+        auto& table = f.Tables->GetOrAddTable(f.KqpCtx.Cluster, "/Root", "/Root/table");
+        table.Metadata = MakeIntrusive<TKikimrTableMetadata>();
+        table.Metadata->DoesExist = true;
+        table.Metadata->Kind = EKikimrTableKind::Olap;
+        table.Metadata->PartitionedByColumns = {"a"};
+        const auto a = f.Id("a"), b = f.Id(), c = f.Id(), d = f.Id(), e = f.Id();
+        auto ab = MakeIntrusive<TOpJoin>(f.Read({a}), f.Read({b}), f.Pos, "Inner", TJoinIUs{{a, b}});
+        auto abc = MakeIntrusive<TOpJoin>(ab, f.Read({c}), f.Pos, "Inner", TJoinIUs{{b, c}});
+        auto join = MakeIntrusive<TOpJoin>(abc, f.Read({d}), f.Pos, "Inner", TJoinIUs{{c, d}});
+        auto map = f.Copies(join, {{f.Id(), a}});
+        auto parent = MakeIntrusive<TOpJoin>(map, f.Read({e}), f.Pos, "Inner", TJoinIUs{{c, e}});
+        ab->Props.JoinAlgo = abc->Props.JoinAlgo = EJoinAlgoType::MapJoin;
+        join->Props.JoinAlgo = parent->Props.JoinAlgo = EJoinAlgoType::GraceJoin;
+        join->Props.LeftShuffleBy.emplace();
+        join->Props.RightShuffleBy = TOrderedIUs<>{d};
+        parent->Props.LeftShuffleBy.emplace();
+        parent->Props.RightShuffleBy = TOrderedIUs<>{e};
+        auto root = f.Root(parent, {});
+
+        // Equal Double representations of a and c do not imply equal Int64 values.
+        for (const auto& item : *root) {
+            auto& op = *item.Current;
+            TVector<const TItemExprType*> fields;
+            for (auto id : op.GetOutputIUs()) {
+                auto type = f.ExprCtx.MakeType<TDataExprType>(id == b ? EDataSlot::Double : EDataSlot::Int64);
+                fields.push_back(f.ExprCtx.MakeType<TItemExprType>(f.ExprCtx.GetIndexAsString(id), type));
+            }
+            op.Type = f.ExprCtx.MakeType<TListExprType>(f.ExprCtx.MakeType<TStructExprType>(fields));
+        }
+        TMaterializeJoinKeyCastsStage().RunStage(*root, f.RboCtx);
+        UNIT_ASSERT(join->Props.LeftShuffleBy == TOrderedIUs<>{c});
+        UNIT_ASSERT(join->Props.RightShuffleBy == TOrderedIUs<>{d});
+        // The parent can reuse the corrected hash through the intervening Map.
+        UNIT_ASSERT(parent->Props.LeftShuffleBy == TOrderedIUs<>{});
+        root->ComputePlanMetadata(f.RboCtx);
+        UNIT_ASSERT(abc->Props.Metadata->ShuffledByColumns == TOrderedIUs<>{a});
+        UNIT_ASSERT(parent->Props.Metadata->ShuffledByColumns == TOrderedIUs<>{c});
+    }
+
+    Y_UNIT_TEST(LimitZeroInputTypeAnnotation) {
+        NTests::TIdTestContext f;
+        auto annotator = NYql::CreateTypeAnnotationTransformer(
+            NYql::CreateExtCallableTypeAnnotationTransformer(f.TypeCtx, true), f.TypeCtx);
+        TRBOContext ctx(f.KqpCtx, f.ExprCtx, f.TypeCtx, *annotator, *f.FuncRegistry);
+        const auto zero = MakeConstant("Uint64", "0", f.Pos, &f.ExprCtx);
+        auto limit = MakeIntrusive<TOpLimit>(MakeIntrusive<TOpEmptySource>(f.Pos), f.Pos, zero, EOpPhase::Undefined);
+        auto root = f.Root(limit, {});
+        EliminateZeroLimits(*root, ctx);
+
+        const auto& rows = CastOperator<TOpEmptySource>(*root->GetInput()).Input;
+        UNIT_ASSERT(rows && !rows->GetTypeAnn());
+        UNIT_ASSERT_C(root->ComputeTypes(ctx) == IGraphTransformer::TStatus::Ok, f.ExprCtx.IssueManager.GetIssues().ToString());
+        UNIT_ASSERT(rows->GetTypeAnn());
+        UNIT_ASSERT(rows->Head().GetTypeAnn());
+    }
+
+    Y_UNIT_TEST(LimitZeroCardinality) {
+        NTests::TIdTestContext f;
+        const auto zero = MakeConstant("Uint32", "0", f.Pos, &f.ExprCtx);
+        auto limit = MakeIntrusive<TOpLimit>(MakeIntrusive<TOpEmptySource>(f.Pos), f.Pos, zero, EOpPhase::Undefined);
+        auto root = f.Root(limit, {});
+        EliminateZeroLimits(*root, f.RboCtx);
+
+        const auto check = [&](const TIntrusivePtr<IOperator>& source, ELogicalCardinality card, double rows) {
+            UNIT_ASSERT(source->Kind == EOperator::EmptySource);
+            source->ComputeMetadata(f.RboCtx, root->PlanProps);
+            source->ComputeStatistics(f.RboCtx, root->PlanProps);
+            AssertLogicalCardinality(source->Props.Metadata->LogicalCard, card);
+            UNIT_ASSERT_VALUES_EQUAL(source->Props.Statistics->ERows, rows);
+            UNIT_ASSERT_VALUES_EQUAL(source->Props.Statistics->EBytes, rows);
+        };
+        check(root->GetInput(), ELogicalCardinality::Zero, 0);
+        check(MakeIntrusive<TOpEmptySource>(f.Pos), ELogicalCardinality::One, 1);
+        auto parameter = f.ExprCtx.NewCallable(f.Pos, "Parameter", {f.ExprCtx.NewAtom(f.Pos, "$rows")});
+        check(MakeIntrusive<TOpEmptySource>(f.Pos, parameter), ELogicalCardinality::ZeroOrMore, 1);
+    }
+
+    Y_UNIT_TEST(LimitZeroOnPrimaryReplicatePort) {
+        NTests::TIdTestContext f;
+        const auto value = f.Id("value"), output = f.Id();
+        const auto* field = f.ExprCtx.MakeType<TItemExprType>("value", f.ExprCtx.MakeType<TDataExprType>(EDataSlot::Int32));
+        const auto* row = f.ExprCtx.MakeType<TStructExprType>(TVector<const TItemExprType*>{field});
+        auto parameter = f.ExprCtx.NewCallable(f.Pos, "Parameter", {f.ExprCtx.NewAtom(f.Pos, "$rows")});
+        parameter->SetTypeAnn(f.ExprCtx.MakeType<TListExprType>(row));
+        auto input = MakeIntrusive<TOpEmptySource>(f.Pos, parameter, TUnorderedIUs{value});
+        auto hub = TReplicate::Create(input, f.Pos, f.Props.InfoUnitRegistry);
+        auto first = hub->AddOutput(), second = hub->AddOutput();
+        const auto other = second->GetRebindings().At(value);
+        const auto zero = MakeConstant("Uint64", "0", f.Pos, &f.ExprCtx);
+        auto limit = MakeIntrusive<TOpLimit>(first, f.Pos, zero, EOpPhase::Undefined);
+        auto root = f.Root(f.Union(limit, second, {{output, value, other}}), {{output, "result"}});
+
+        EliminateZeroLimits(*root, f.RboCtx);
+        TGlobalInliningStage("Inline copies").RunStage(*root, f.RboCtx);
+        NTests::AssertIdInvariants(*root, root->PlanProps);
+        const auto& merge = CastOperator<TOpUnionAll>(*root->GetInput());
+        UNIT_ASSERT(merge.GetInput(1) == input);
+        UNIT_ASSERT_VALUES_EQUAL(merge.GetColumns().At(output).Inputs[1], value);
+    }
+
+    Y_UNIT_TEST(LimitZeroPreservesEffectfulOffset) {
+        NTests::TIdTestContext f;
+        const auto zero = MakeConstant("Uint64", "0", f.Pos, &f.ExprCtx);
+        const auto offset = f.Constant();
+        offset.GetExpressionBody()->SetSideEffects(NYql::ESideEffects::General);
+        auto limit = MakeIntrusive<TOpLimit>(MakeIntrusive<TOpEmptySource>(f.Pos), f.Pos, zero, offset, EOpPhase::Undefined);
+        auto root = f.Root(limit, {});
+        EliminateZeroLimits(*root, f.RboCtx);
+        UNIT_ASSERT(root->GetInput() == limit);
+    }
+
+    Y_UNIT_TEST(LogicalCardinalityLimits) {
+        using C = ELogicalCardinality;
+        struct TCase {
+            C Input;
+            std::optional<ui64> Limit; // nullopt represents a runtime expression
+            std::optional<ui64> Offset;
+            C Complete;
+            C Intermediate;
+        };
+        const TCase cases[] = {
+            {C::One, 0, 0, C::Zero, C::Zero},
+            {C::One, 1, 1, C::Zero, C::Zero},
+            {C::One, 2, 0, C::One, C::One},
+            {C::One, std::nullopt, 0, C::ZeroOrOne, C::ZeroOrOne},
+            {C::One, 1, std::nullopt, C::ZeroOrOne, C::ZeroOrOne},
+            {C::Zero, std::nullopt, std::nullopt, C::Zero, C::Zero},
+            {C::ZeroOrOne, 2, 1, C::Zero, C::Zero},
+            {C::ZeroOrMore, 0, std::nullopt, C::Zero, C::Zero},
+            {C::ZeroOrMore, 1, 0, C::ZeroOrOne, C::ZeroOrMore},
+            {C::ZeroOrMore, 2, 0, C::ZeroOrMore, C::ZeroOrMore},
+            {C::OneOrMore, 1, 0, C::One, C::OneOrMore},
+            {C::OneOrMore, 2, 0, C::OneOrMore, C::OneOrMore},
+            {C::OneOrMore, 1, 1, C::ZeroOrOne, C::ZeroOrMore},
+            {C::OneOrMore, 2, std::nullopt, C::ZeroOrMore, C::ZeroOrMore},
+            {C::OneOrMore, std::nullopt, 0, C::ZeroOrMore, C::ZeroOrMore},
+        };
+        NTests::TIdTestContext f;
+        const auto parameter = f.Column(f.Id("parameter"));
+        for (const auto& test : cases) {
+            for (const TString type : {"Uint32", "Uint64"}) {
+                const auto expression = [&](std::optional<ui64> value) {
+                    return value ? MakeConstant(type, ToString(*value), f.Pos, &f.ExprCtx) : parameter;
+                };
+                auto input = f.Read({});
+                input->Props.Metadata.emplace();
+                input->Props.Metadata->LogicalCard = test.Input;
+                for (const auto phase : {EOpPhase::Undefined, EOpPhase::Final, EOpPhase::Intermediate}) {
+                    const auto expected = phase == EOpPhase::Intermediate ? test.Intermediate : test.Complete;
+                    TOpLimit limit(input, f.Pos, expression(test.Limit), expression(test.Offset), phase);
+                    limit.ComputeMetadata(f.RboCtx, f.Props);
+                    AssertLogicalCardinality(limit.Props.Metadata->LogicalCard, expected);
+                    if (test.Offset == std::optional<ui64>{0}) {
+                        TOpLimit noOffset(input, f.Pos, expression(test.Limit), phase);
+                        noOffset.ComputeMetadata(f.RboCtx, f.Props);
+                        AssertLogicalCardinality(noOffset.Props.Metadata->LogicalCard, expected);
+                        TOpSort top(input, f.Pos, TSortIUs{}, expression(test.Limit));
+                        top.SetSortPhase(phase);
+                        top.ComputeMetadata(f.RboCtx, f.Props);
+                        AssertLogicalCardinality(top.Props.Metadata->LogicalCard, expected);
+                    }
+                }
+            }
+        }
+        UNIT_ASSERT(f.Constant().IsLiteralOne());
+        const auto maxCount = MakeConstant("Uint64", "18446744073709551615", f.Pos, &f.ExprCtx);
+        UNIT_ASSERT_VALUES_EQUAL(*maxCount.GetUnsignedLiteral(), Max<ui64>());
+        auto input = f.Read({});
+        TOpLimit limit(input, f.Pos, f.Constant(), EOpPhase::Undefined);
+        TOpSort top(input, f.Pos, TSortIUs{}, f.Constant());
+        limit.ComputeMetadata(f.RboCtx, f.Props);
+        top.ComputeMetadata(f.RboCtx, f.Props);
+        UNIT_ASSERT(!limit.Props.Metadata);
+        UNIT_ASSERT(!top.Props.Metadata);
+    }
+
+    Y_UNIT_TEST(LogicalCardinalityLimitBoundsContainConcreteResults) {
+        using C = ELogicalCardinality;
+        const auto contains = [](C card, ui64 rows) {
+            switch (card) {
+                case C::Zero: return rows == 0;
+                case C::One: return rows == 1;
+                case C::ZeroOrOne: return rows <= 1;
+                case C::OneOrMore: return rows >= 1;
+                case C::ZeroOrMore: return true;
+            }
+            return false;
+        };
+        NTests::TIdTestContext f;
+        const auto parameter = f.Column(f.Id("parameter"));
+        for (const auto card : {C::Zero, C::One, C::ZeroOrOne, C::OneOrMore, C::ZeroOrMore}) {
+            auto input = f.Read({});
+            input->Props.Metadata.emplace();
+            input->Props.Metadata->LogicalCard = card;
+            // -1 is unknown at compilation time. Enumerate actual runtime
+            // counts independently, including two-partition intermediate limits.
+            for (int count = -1; count <= 2; ++count) {
+                for (int offset = -1; offset <= 2; ++offset) {
+                    const auto expression = [&](int value) {
+                        return value < 0 ? parameter : MakeConstant("Uint64", ToString(value), f.Pos, &f.ExprCtx);
+                    };
+                    for (const auto phase : {EOpPhase::Undefined, EOpPhase::Intermediate}) {
+                        TOpLimit limit(input, f.Pos, expression(count), expression(offset), phase);
+                        limit.ComputeMetadata(f.RboCtx, f.Props);
+                        for (ui64 a = 0; a <= 4; ++a) {
+                            for (ui64 b = 0; b <= 4; ++b) {
+                                if (!contains(card, a + b)) {
+                                    continue;
+                                }
+                                for (ui64 n = 0; n <= 3; ++n) {
+                                    for (ui64 skip = 0; skip <= 3; ++skip) {
+                                        if ((count >= 0 && n != ui64(count)) || (offset >= 0 && skip != ui64(offset))) {
+                                            continue;
+                                        }
+                                        const auto execute = [&](ui64 rows) { return Min(rows > skip ? rows - skip : 0, n); };
+                                        const auto rows = phase == EOpPhase::Intermediate ? execute(a) + execute(b) : execute(a + b);
+                                        UNIT_ASSERT_C(contains(limit.Props.Metadata->LogicalCard, rows),
+                                            "input=" << ui32(card) << " limit=" << count << " offset=" << offset
+                                            << " partitions=" << a << "," << b << " rows=" << rows);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Y_UNIT_TEST(LogicalCardinalityAggregationPhasesAndGroupingSets) {
+        using C = ELogicalCardinality;
+        NTests::TIdTestContext f;
+        const auto key = f.Id("key"), value = f.Id("value");
+        for (const auto card : {C::Zero, C::One, C::ZeroOrOne, C::OneOrMore, C::ZeroOrMore}) {
+            auto input = f.Read({key, value});
+            input->Props.Metadata.emplace();
+            input->Props.Metadata->LogicalCard = card;
+            for (const auto phase : {EOpPhase::Undefined, EOpPhase::Final, EOpPhase::Intermediate}) {
+                TAggregationIUs scalarTraits;
+                scalarTraits.Add(f.Id("scalar"), TOpAggregationTraits{value, "max"});
+                auto scalar = MakeIntrusive<TOpAggregate>(input, scalarTraits, TOrderedIUs<>{}, phase, false, f.Pos);
+                scalar->ComputeMetadata(f.RboCtx, f.Props);
+                AssertLogicalCardinality(scalar->Props.Metadata->LogicalCard, phase == EOpPhase::Intermediate ? card : C::One);
+                TAggregationIUs groupedTraits;
+                groupedTraits.Add(f.Id("grouped"), TOpAggregationTraits{value, "max"});
+                auto grouped = MakeIntrusive<TOpAggregate>(input, groupedTraits, TOrderedIUs<>{key}, phase, false, f.Pos);
+                grouped->ComputeMetadata(f.RboCtx, f.Props);
+                AssertLogicalCardinality(grouped->Props.Metadata->LogicalCard, card);
+
+                TOpGroupingSets single(grouped, {{key}}, {}, f.Pos);
+                single.ComputeMetadata(f.RboCtx, f.Props);
+                AssertLogicalCardinality(single.Props.Metadata->LogicalCard, card);
+                TOpGroupingSets mixed(grouped, {{key}, {}}, {}, f.Pos);
+                mixed.ComputeMetadata(f.RboCtx, f.Props);
+                const auto expected = phase != EOpPhase::Intermediate
+                    ? (card == C::Zero ? C::One : C::OneOrMore)
+                    : (card == C::Zero ? C::Zero : card == C::One || card == C::OneOrMore ? C::OneOrMore : C::ZeroOrMore);
+                AssertLogicalCardinality(mixed.Props.Metadata->LogicalCard, expected);
+                TOpGroupingSets emptySets(grouped, {{}, {}}, {}, f.Pos);
+                emptySets.ComputeMetadata(f.RboCtx, f.Props);
+                AssertLogicalCardinality(emptySets.Props.Metadata->LogicalCard,
+                    phase == EOpPhase::Intermediate ? expected : C::OneOrMore);
+            }
+        }
+    }
+
+    Y_UNIT_TEST(LogicalCardinalityLookupJoins) {
+        using C = ELogicalCardinality;
+        NTests::TIdTestContext f;
+        auto& table = f.Tables->GetOrAddTable(f.KqpCtx.Cluster, "/Root", "/Root/table");
+        table.Metadata = MakeIntrusive<TKikimrTableMetadata>();
+        table.Metadata->DoesExist = true;
+        table.Metadata->KeyColumnNames = {"key", "subkey"};
+        const auto key = f.Id("key");
+        for (const auto card : {C::Zero, C::One, C::ZeroOrOne, C::OneOrMore, C::ZeroOrMore}) {
+            auto input = f.Read({key});
+            input->Props.Metadata.emplace();
+            input->Props.Metadata->LogicalCard = card;
+            for (const TString kind : {"Inner", "Left", "LeftSemi", "LeftOnly"}) {
+                auto lookup = MakeIntrusive<TOpTableLookup>(input, f.Pos, input->TableCallable,
+                    TUnorderedIUs{}, TOpTableLookup::TLookupKeys{{key, "key"}}, kind, std::nullopt);
+                lookup->ComputeMetadata(f.RboCtx, f.Props);
+                AssertLogicalCardinality(lookup->Props.Metadata->LogicalCard, card == C::Zero ? C::Zero : C::ZeroOrMore);
+                TOpIndexLookupJoin join(lookup, f.Pos, kind, TJoinIUs{});
+                join.ComputeMetadata(f.RboCtx, f.Props);
+                AssertLogicalCardinality(join.Props.Metadata->LogicalCard, C::ZeroOrMore);
+            }
+        }
+    }
+
+    Y_UNIT_TEST(LogicalCardinalityScalarSubqueryLimitKeepsOuterRow) {
+        NKikimrConfig::TAppConfig appConfig;
+        appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
+        appConfig.MutableTableServiceConfig()->SetDefaultLangVer(NYql::GetMaxLangVersion());
+        appConfig.MutableTableServiceConfig()->SetBackportMode(NKikimrConfig::TTableServiceConfig_EBackportMode_All);
+        TKikimrRunner kikimr(NKqp::TKikimrSettings(appConfig).SetWithSampleTables(false));
+        auto tableSession = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
+        const auto scheme = tableSession.ExecuteSchemeQuery(
+            "CREATE TABLE `/Root/t` (key Uint64, PRIMARY KEY(key));").GetValueSync();
+        UNIT_ASSERT_C(scheme.IsSuccess(), scheme.GetIssues().ToString());
+        auto session = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
+        for (const TString order : {"", " ORDER BY cnt"}) {
+            const TString query = TStringBuilder() << R"(
+                PRAGMA YqlSelect = 'force';
+                DECLARE $n AS Uint64;
+                DECLARE $skip AS Uint64;
+                SELECT (SELECT COUNT(*) AS cnt FROM `/Root/t`
+            )" << order << " LIMIT $n OFFSET $skip) AS value;";
+            for (const ui64 count : {0, 1, 2}) {
+                for (const ui64 offset : {0, 1}) {
+                    const auto params = TParamsBuilder()
+                        .AddParam("$n").Uint64(count).Build()
+                        .AddParam("$skip").Uint64(offset).Build().Build();
+                    const auto result = session.ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx(), params).GetValueSync();
+                    UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+                    UNIT_ASSERT_VALUES_EQUAL(FormatResultSetYson(result.GetResultSet(0)),
+                        count && !offset ? "[[[0u]]]" : "[[#]]");
+                }
+            }
+        }
+    }
+
+    Y_UNIT_TEST_TWIN(ReadStatisticsUseDefaultsForZeroTableEstimates, ColumnStore) {
+        struct TCase {
+            ui64 Rows;
+            ui64 Bytes;
+            double ExpectedRows;
+            double ExpectedBytes;
+        };
+        const TCase cases[] = {
+            {0, 0, 1000, 100000},
+            {0, 4000, 1000, 100000},
+            {10, 0, 1000, 100000},
+            {10, 4000, 10, 4000},
+            {1, 1, 1, 1},
+        };
+        for (const auto& test : cases) {
+            NTests::TIdTestContext f;
+            auto& table = f.Tables->GetOrAddTable(f.KqpCtx.Cluster, "/Root", "/Root/table");
+            table.Metadata = MakeIntrusive<TKikimrTableMetadata>();
+            table.Metadata->DoesExist = true;
+            table.Metadata->Kind = ColumnStore ? EKikimrTableKind::Olap : EKikimrTableKind::Datashard;
+            table.Metadata->RecordsCount = test.Rows;
+            table.Metadata->DataSize = test.Bytes;
+            table.Metadata->Columns["key"].Id = 1;
+            auto read = f.Read({f.Id("key")});
+            read->ComputeMetadata(f.RboCtx, f.Props);
+            read->ComputeStatistics(f.RboCtx, f.Props);
+
+            UNIT_ASSERT_VALUES_EQUAL(read->Props.Statistics->ERows, test.ExpectedRows);
+            UNIT_ASSERT_VALUES_EQUAL(read->Props.Statistics->EBytes, test.ExpectedBytes);
+            UNIT_ASSERT_VALUES_EQUAL(table.Metadata->RecordsCount, test.Rows);
+            UNIT_ASSERT_VALUES_EQUAL(table.Metadata->DataSize, test.Bytes);
+        }
+    }
+
+    Y_UNIT_TEST(ReadStatisticsDefaultsBeforeAdjustments) {
+        NTests::TIdTestContext f;
+        auto& table = f.Tables->GetOrAddTable(f.KqpCtx.Cluster, "/Root", "/Root/table");
+        table.Metadata = MakeIntrusive<TKikimrTableMetadata>();
+        table.Metadata->DoesExist = true;
+        table.Metadata->Kind = EKikimrTableKind::Datashard;
+        table.Metadata->RecordsCount = 0;
+        table.Metadata->DataSize = 0;
+        table.Metadata->Columns["key"].Id = 1;
+        table.Metadata->Columns["value"].Id = 2;
+        auto read = f.Read({f.Id("key")});
+        read->ComputeMetadata(f.RboCtx, f.Props);
+        read->ComputeStatistics(f.RboCtx, f.Props);
+        UNIT_ASSERT_VALUES_EQUAL(read->Props.Statistics->ERows, 1000);
+        UNIT_ASSERT_VALUES_EQUAL(read->Props.Statistics->EBytes, 50000);
+
+        read->OriginalPredicate = TExpression(f.ExprCtx.NewLambda(f.Pos,
+            f.ExprCtx.NewArguments(f.Pos, {f.ExprCtx.NewArgument(f.Pos, "row")}),
+            f.ExprCtx.NewCallable(f.Pos, "Bool", {f.ExprCtx.NewAtom(f.Pos, "false")})), &f.ExprCtx, &f.Props);
+        read->ComputeStatistics(f.RboCtx, f.Props);
+        UNIT_ASSERT_VALUES_EQUAL(read->Props.Statistics->ERows, 0);
+        UNIT_ASSERT_VALUES_EQUAL(read->Props.Statistics->EBytes, 0);
+
+        read->OriginalPredicate.reset();
+        f.Config->OptOverrideStatistics = R"({"/Root/table": {"n_rows": 0, "byte_size": 84}})";
+        read->ComputeStatistics(f.RboCtx, f.Props);
+        UNIT_ASSERT_VALUES_EQUAL(read->Props.Statistics->ERows, 0);
+        UNIT_ASSERT_VALUES_EQUAL(read->Props.Statistics->EBytes, 42);
     }
 
     Y_UNIT_TEST(GlobalAggregateStatisticsEstimateOneRow) {
@@ -784,6 +1234,7 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
     Y_UNIT_TEST_TWIN(ColumnStatistics, ColumnStore) {
         auto enableNewRbo = [](Tests::TServerSettings& settings) {
             settings.AppConfig->MutableTableServiceConfig()->SetEnableNewRBO(true);
+            settings.AppConfig->MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
             // Fallback is enabled, because analyze uses UDAF which are not supported in NEW RBO.
             settings.AppConfig->MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(true);
             settings.AppConfig->MutableTableServiceConfig()->SetAllowOlapDataQuery(true);
@@ -851,6 +1302,7 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
     Y_UNIT_TEST(AggregateKeyColumnsNotLeakedToInputMap) {
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
         appConfig.MutableTableServiceConfig()->SetAllowOlapDataQuery(true);
         appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
         appConfig.MutableTableServiceConfig()->SetDefaultLangVer(NYql::GetMaxLangVersion());
@@ -897,6 +1349,7 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
     Y_UNIT_TEST(MapAliasCleanupComplexQuery) {
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);
+        appConfig.MutableTableServiceConfig()->SetEnableFallbackOnRowTables(false);
         appConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(false);
         appConfig.MutableTableServiceConfig()->SetAllowOlapDataQuery(true);
         appConfig.MutableTableServiceConfig()->SetDefaultLangVer(NYql::GetMaxLangVersion());

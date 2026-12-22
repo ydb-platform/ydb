@@ -16,6 +16,7 @@
 #include <util/generic/overloaded.h>
 
 #include <variant>
+#include <ydb/library/conclusion/verify/verify.h>
 
 namespace NKikimr::NArrow::NAccessor::NSubColumns {
 
@@ -126,7 +127,7 @@ public:
             if (recordIndex <= CurrentIndex) {
                 return true;
             }
-            AFL_VERIFY(IsValid());
+            YDB_LOG_VERIFY_OR_THROW(IsValid());
             CurrentIndex = recordIndex;
             for (; CurrentIndex < GetCurrentFinishPosition(); ++CurrentIndex) {
                 if (IsCurrentNull()) {
@@ -139,7 +140,7 @@ public:
         }
 
         bool Next() {
-            AFL_VERIFY(IsValid());
+            YDB_LOG_VERIFY_OR_THROW(IsValid());
             ++CurrentIndex;
             for (; CurrentIndex < GetCurrentFinishPosition(); ++CurrentIndex) {
                 if (IsCurrentNull()) {
@@ -163,10 +164,13 @@ public:
     TColumnsData(const TDictStats& dict, const std::shared_ptr<TGeneralContainer>& data)
         : Stats(dict)
         , Records(data) {
-        AFL_VERIFY(Records->num_columns() == Stats.GetColumnsCount())("records", Records->num_columns())("stats", Stats.GetColumnsCount());
+        YDB_LOG_VERIFY_OR_THROW(Records->num_columns() == Stats.GetColumnsCount(),
+            {"records", Records->num_columns()},
+            {"stats", Stats.GetColumnsCount()});
         for (ui32 i = 0; i < (ui32)Records->num_columns(); ++i) {
-            AFL_VERIFY(Records->GetColumnVerified(i)->GetDataType()->id() == Stats.GetField(i)->type()->id())(
-                "column", Records->GetColumnVerified(i)->GetDataType()->ToString())("stats", Stats.GetField(i)->type()->ToString());
+            YDB_LOG_VERIFY_OR_THROW(Records->GetColumnVerified(i)->GetDataType()->id() == Stats.GetField(i)->type()->id(),
+                {"column", Records->GetColumnVerified(i)->GetDataType()->ToString()},
+                {"stats", Stats.GetField(i)->type()->ToString()});
         }
     }
 };

@@ -27,6 +27,8 @@
 #include <yt/yt/core/https/client.h>
 #include <yt/yt/core/https/config.h>
 
+#include <yt/yt/core/net/config.h>
+
 #include <library/cpp/yson/node/node_io.h>
 
 #include <util/stream/str.h>
@@ -640,8 +642,25 @@ private:
     TIntrusivePtr<TClientConfig> CreateConfig(const TConfigPtr& config)
     {
         auto clientConfig = NYT::New<TClientConfig>();
-        clientConfig->MaxIdleConnections = config->ConnectionPoolSize;
         clientConfig->DnsResolveOptions = GetDnsResolveOptions(config);
+        // TODO(achains): Make the core HTTP and HTTPS client factories honor the configured connect timeout.
+        // Both factories currently create their own dialer config.
+        clientConfig->Dialer->ConnectTimeout = config->ConnectTimeout;
+
+        auto socketTimeout = config->SocketTimeout;
+        if (socketTimeout) {
+            clientConfig->MaxIdleConnections = config->ConnectionPoolSize;
+            clientConfig->ConnectionIdleTimeout = socketTimeout;
+        } else {
+            // The legacy client disables socket I/O timeouts
+            // and expires idle connections immediately when SocketTimeout is zero.
+            clientConfig->MaxIdleConnections = 0;
+            socketTimeout = TDuration::Max();
+        }
+        clientConfig->HeaderReadTimeout = socketTimeout;
+        clientConfig->BodyReadIdleTimeout = socketTimeout;
+        clientConfig->WriteIdleTimeout = socketTimeout;
+
         return clientConfig;
     }
 

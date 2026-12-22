@@ -9,6 +9,7 @@
 #include <ydb/core/tx/scheme_cache/scheme_cache.h>
 #include <ydb/core/blobstorage/base/blobstorage_events.h>
 #include <ydb/core/blobstorage/base/blobstorage_console_events.h>
+#include <ydb/core/blobstorage/nodewarden/node_warden_events.h>
 #include <ydb/core/base/tablet_pipe.h>
 
 #include <atomic>
@@ -230,46 +231,19 @@ Y_UNIT_TEST_SUITE(ConfigGRPCService) {
 
     void ReplaceConfig(
             auto &channel,
-            std::optional<TString> mainConfig,
-            std::optional<TString> storageConfig,
-            std::optional<bool> switchDedicatedStorageSection,
-            bool dedicatedConfigMode,
+            const TString& mainConfig,
             bool dryRun,
-            const std::function<void(const Ydb::Config::ReplaceConfigResponse&)>& checker) {
+            const std::function<void(const Ydb::Config::ReplaceConfigResponse&)>& checker,
+            bool bypassChecks = false) {
 
         std::unique_ptr<Ydb::Config::V1::ConfigService::Stub> stub;
         stub = Ydb::Config::V1::ConfigService::NewStub(channel);
 
         Ydb::Config::ReplaceConfigRequest request;
 
-        if (!dedicatedConfigMode && !switchDedicatedStorageSection) {
-            if (mainConfig) {
-                request.set_replace(*mainConfig);
-            }
-        } else if (dedicatedConfigMode && !switchDedicatedStorageSection) {
-            auto& replace = *request.mutable_replace_with_dedicated_storage_section();
-            if (mainConfig) {
-                replace.set_main_config(*mainConfig);
-            }
-            if (storageConfig) {
-                replace.set_storage_config(*storageConfig);
-            }
-        } else if (switchDedicatedStorageSection && *switchDedicatedStorageSection) {
-            auto& replace = *request.mutable_replace_enable_dedicated_storage_section();
-            if (mainConfig) {
-                replace.set_main_config(*mainConfig);
-            }
-            if (storageConfig) {
-                replace.set_storage_config(*storageConfig);
-            }
-        } else if (switchDedicatedStorageSection && !*switchDedicatedStorageSection) {
-            if (mainConfig) {
-                request.set_replace_disable_dedicated_storage_section(*mainConfig);
-            }
-        } else {
-            Y_ABORT("invariant violation");
-        }
+        request.set_replace(mainConfig);
         request.set_dry_run(dryRun);
+        request.set_bypass_checks(bypassChecks);
 
         Ydb::Config::ReplaceConfigResponse response;
 
@@ -312,22 +286,13 @@ config:
         }
     }
 
-    void FetchConfig(
-            auto& channel,
-            bool dedicatedStorageSection,
-            bool dedicatedClusterSection,
-            std::optional<TString>& mainConfig,
-            std::optional<TString>& storageConfig) {
+    TString FetchConfig(auto& channel) {
         std::unique_ptr<Ydb::Config::V1::ConfigService::Stub> stub;
         stub = Ydb::Config::V1::ConfigService::NewStub(channel);
 
         Ydb::Config::FetchConfigRequest request;
 
-        auto& all = *request.mutable_all();
-
-        if (dedicatedStorageSection || dedicatedClusterSection) {
-            all.mutable_detach_storage_config_section();
-        }
+        request.mutable_all();
 
         Ydb::Config::FetchConfigResponse response;
         Ydb::Config::FetchConfigResult result;
@@ -338,24 +303,41 @@ config:
         UNIT_ASSERT_CHECK_STATUS(response.operation(), Ydb::StatusIds::SUCCESS);
         response.operation().result().UnpackTo(&result);
 
-        std::optional<TString> rcvMainConfig;
-        std::optional<TString> rcvStorageConfig;
+        UNIT_ASSERT_VALUES_EQUAL(result.config_size(), 1);
+        UNIT_ASSERT(result.config(0).identity().has_main());
+        return result.config(0).config();
+    }
 
-        for (auto& entry : result.config()) {
-            if (entry.identity().type_case() == Ydb::Config::ConfigIdentity::TypeCase::kMain) {
-                rcvMainConfig = entry.config();
-            }
-
-            if (entry.identity().type_case() == Ydb::Config::ConfigIdentity::TypeCase::kStorage) {
-                rcvStorageConfig = entry.config();
-            }
+    Y_UNIT_TEST(RejectDedicatedStorageRequests) {
+        TKikimrWithGrpcAndRootSchema server;
+        auto stub = Ydb::Config::V1::ConfigService::NewStub(server.GetChannel());
+        Ydb::Config::ReplaceConfigRequest requests[4];
+        requests[0].mutable_replace_enable_dedicated_storage_section()->set_storage_config("config: {}");
+        requests[1].mutable_replace_with_dedicated_storage_section()->set_main_config("config: {}");
+        requests[2].set_replace_disable_dedicated_storage_section("config: {}");
+        // An unknown action from a newer client also decodes as an unset oneof.
+        for (const auto& request : requests) {
+            grpc::ClientContext ctx;
+            AdjustCtxForDB(ctx);
+            Ydb::Config::ReplaceConfigResponse response;
+            UNIT_ASSERT(stub->ReplaceConfig(&ctx, request, &response).ok());
+            UNIT_ASSERT_CHECK_STATUS(response.operation(), Ydb::StatusIds::BAD_REQUEST);
         }
 
-        mainConfig = rcvMainConfig;
-        storageConfig = rcvStorageConfig;
+        Ydb::Config::FetchConfigRequest fetches[2];
+        fetches[0].mutable_all()->mutable_attach_storage_config_section();
+        fetches[1].mutable_all()->mutable_detach_storage_config_section();
+        for (const auto& request : fetches) {
+            grpc::ClientContext ctx;
+            AdjustCtxForDB(ctx);
+            Ydb::Config::FetchConfigResponse response;
+            UNIT_ASSERT(stub->FetchConfig(&ctx, request, &response).ok());
+            UNIT_ASSERT_CHECK_STATUS(response.operation(), Ydb::StatusIds::BAD_REQUEST);
+        }
     }
 
     Y_UNIT_TEST(ReplaceConfig) {
+        NKikimr::TTestActorRuntimeBase::ResetFirstNodeId();
         TKikimrWithGrpcAndRootSchema server;
         EnableConfigV2(&server);
         TString pdiskPath = server.GetRuntime()->GetTempDir() + "pdisk_1.dat";
@@ -394,15 +376,76 @@ config:
     port: 12001
     host_config_id: 2
 )", pdiskPath.c_str());
-        ReplaceConfig(server.GetChannel(), yamlConfig, std::nullopt, std::nullopt, false, false,
+        ReplaceConfig(server.GetChannel(), yamlConfig, false,
             [](const auto& resp) {
                 UNIT_ASSERT_CHECK_STATUS(resp.operation(), Ydb::StatusIds::SUCCESS);
             });
-        std::optional<TString> yamlConfigFetched, storageYamlConfigFetched;
-        FetchConfig(server.GetChannel(), false, false, yamlConfigFetched, storageYamlConfigFetched);
-        UNIT_ASSERT(yamlConfigFetched);
-        UNIT_ASSERT(!storageYamlConfigFetched);
-        UNIT_ASSERT_VALUES_EQUAL(yamlConfig, *yamlConfigFetched);
+        UNIT_ASSERT_VALUES_EQUAL(yamlConfig, FetchConfig(server.GetChannel()));
+    }
+
+    Y_UNIT_TEST(ReplaceConfigRoutesYamlAliasToDistconf) {
+        TKikimrWithGrpcAndRootSchema server({}, {}, false);
+        auto& runtime = *server.GetRuntime();
+        const TString yaml = R"(
+metadata: {kind: MainConfig, cluster: "", version: 1}
+config:
+  static_erasure: none
+  feature_flags: {switch_to_config_v2: &enabled true}
+  self_management_config: {enabled: *enabled}
+  host_configs:
+  - host_config_id: 1
+    drive: [{path: "SectorMap:1:64", type: ROT}]
+  hosts: [{host: "::1", port: 12001, host_config_id: 1}]
+)";
+        std::optional<TString> forwardedYaml;
+        auto observer = runtime.AddObserver<NStorage::TEvNodeConfigInvokeOnRoot>([&](auto& ev) {
+            const auto& record = ev->Get()->Record;
+            if (record.HasReplaceStorageConfig()) {
+                forwardedYaml = record.GetReplaceStorageConfig().GetYAML();
+                auto reply = std::make_unique<NStorage::TEvNodeConfigInvokeOnRootResult>();
+                reply->Record.SetStatus(NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult::OK);
+                runtime.Send(new IEventHandle(ev->Sender, ev->Recipient, reply.release(), 0, ev->Cookie));
+                ev.Reset();
+            }
+        });
+        Dispatched(runtime, [&] {
+            ReplaceConfig(server.GetChannel(), yaml, false,
+                [](const auto& resp) { UNIT_ASSERT_CHECK_STATUS(resp.operation(), Ydb::StatusIds::SUCCESS); });
+        });
+        UNIT_ASSERT(forwardedYaml);
+        UNIT_ASSERT_VALUES_EQUAL(*forwardedYaml, yaml);
+    }
+
+    Y_UNIT_TEST(ReplaceConfigRejectsInvalidConfigSection) {
+        TKikimrWithGrpcAndRootSchema server;
+        for (const auto* yaml : {"config: []", "metadata: {kind: MainConfig}\nconfig: []"}) {
+            ReplaceConfig(server.GetChannel(), yaml, true,
+                [](const auto& resp) {
+                    UNIT_ASSERT_CHECK_STATUS(resp.operation(), Ydb::StatusIds::BAD_REQUEST);
+                    UNIT_ASSERT_VALUES_EQUAL(resp.operation().issues_size(), 1);
+                    UNIT_ASSERT_STRING_CONTAINS(resp.operation().issues(0).message(), "'config' must be an object");
+                });
+        }
+    }
+
+    Y_UNIT_TEST(ForceReplaceOnV1WithoutClusterAndVersion) {
+        TKikimrWithGrpcAndRootSchema server;
+        const TString yaml = R"(
+metadata: {kind: MainConfig}
+config: {log_config: {default_level: 5}}
+)";
+        ReplaceConfig(server.GetChannel(), yaml, false,
+            [](const auto& resp) { UNIT_ASSERT_CHECK_STATUS(resp.operation(), Ydb::StatusIds::UNSUPPORTED); },
+            /*bypassChecks=*/true);
+
+        auto legacy = Ydb::DynamicConfig::V1::DynamicConfigService::NewStub(server.GetChannel());
+        Ydb::DynamicConfig::SetConfigRequest request;
+        request.set_config(yaml);
+        Ydb::DynamicConfig::SetConfigResponse response;
+        grpc::ClientContext ctx;
+        AdjustCtxForDB(ctx);
+        UNIT_ASSERT(legacy->SetConfig(&ctx, request, &response).ok());
+        UNIT_ASSERT_CHECK_STATUS(response.operation(), Ydb::StatusIds::SUCCESS);
     }
 
     Y_UNIT_TEST(ReplaceConfigWithInvalidHostConfig) {
@@ -427,7 +470,7 @@ config:
     port: 12001
     host_config_id: 1
 )", pdiskPath.c_str(), pdiskPath.c_str());
-        ReplaceConfig(server.GetChannel(), yamlConfig, std::nullopt, std::nullopt, false, false,
+        ReplaceConfig(server.GetChannel(), yamlConfig, false,
             [](const auto& resp) {
                 UNIT_ASSERT_CHECK_STATUS(resp.operation(), Ydb::StatusIds::INTERNAL_ERROR);
                 TString opDebugString = resp.operation().DebugString();
@@ -506,7 +549,7 @@ config:
     switch_to_config_v2: true
 )", pdiskPath.c_str());
 
-        ReplaceConfig(server.GetChannel(), yamlConfig, std::nullopt, std::nullopt, false, false,
+        ReplaceConfig(server.GetChannel(), yamlConfig, false,
             [](const auto& resp) {
                 UNIT_ASSERT_CHECK_STATUS(resp.operation(), Ydb::StatusIds::SUCCESS);
             });
@@ -523,11 +566,7 @@ config:
         }
         UNIT_ASSERT(switchToConfigV2);
 
-        std::optional<TString> yamlConfigFetched, storageYamlConfigFetched;
-        FetchConfig(server.GetChannel(), false, false, yamlConfigFetched, storageYamlConfigFetched);
-        UNIT_ASSERT(yamlConfigFetched);
-        UNIT_ASSERT(!storageYamlConfigFetched);
-        UNIT_ASSERT_VALUES_EQUAL(yamlConfig, *yamlConfigFetched);
+        UNIT_ASSERT_VALUES_EQUAL(yamlConfig, FetchConfig(server.GetChannel()));
 
         std::unique_ptr<Ydb::DynamicConfig::V1::DynamicConfigService::Stub> stub;
         stub = Ydb::DynamicConfig::V1::DynamicConfigService::NewStub(server.GetChannel());
@@ -580,7 +619,7 @@ config:
     switch_to_config_v2: true
 )", pdiskPath.c_str());
 
-        ReplaceConfig(server.GetChannel(), yamlConfig, std::nullopt, std::nullopt, false, false,
+        ReplaceConfig(server.GetChannel(), yamlConfig, false,
             [](const auto& resp) {
                 UNIT_ASSERT_CHECK_STATUS(resp.operation(), Ydb::StatusIds::SUCCESS);
             });
@@ -597,11 +636,7 @@ config:
         }
         UNIT_ASSERT(switchToConfigV2);
 
-        std::optional<TString> yamlConfigFetched, storageYamlConfigFetched;
-        FetchConfig(server.GetChannel(), false, false, yamlConfigFetched, storageYamlConfigFetched);
-        UNIT_ASSERT(yamlConfigFetched);
-        UNIT_ASSERT(!storageYamlConfigFetched);
-        TString originalConfig = *yamlConfigFetched;
+        TString originalConfig = FetchConfig(server.GetChannel());
 
         TString yamlConfigV2 = Sprintf(R"(
 metadata:
@@ -631,15 +666,12 @@ config:
     switch_to_config_v2: true
 )", pdiskPath.c_str());
 
-        ReplaceConfig(server.GetChannel(), yamlConfigV2, std::nullopt, std::nullopt, false, true,
+        ReplaceConfig(server.GetChannel(), yamlConfigV2, true,
             [](const auto& resp) {
                 UNIT_ASSERT_CHECK_STATUS(resp.operation(), Ydb::StatusIds::SUCCESS);
             });
 
-        FetchConfig(server.GetChannel(), false, false, yamlConfigFetched, storageYamlConfigFetched);
-        UNIT_ASSERT(yamlConfigFetched);
-        UNIT_ASSERT(!storageYamlConfigFetched);
-        UNIT_ASSERT_VALUES_EQUAL(originalConfig, *yamlConfigFetched);
+        UNIT_ASSERT_VALUES_EQUAL(originalConfig, FetchConfig(server.GetChannel()));
 
         TString invalidYamlConfig = Sprintf(R"(
 metadata:
@@ -662,17 +694,14 @@ config:
     switch_to_config_v2: true
 )", pdiskPath.c_str(), pdiskPath.c_str());
 
-        ReplaceConfig(server.GetChannel(), invalidYamlConfig, std::nullopt, std::nullopt, false, true,
+        ReplaceConfig(server.GetChannel(), invalidYamlConfig, true,
             [](const auto& resp) {
                 UNIT_ASSERT_CHECK_STATUS(resp.operation(), Ydb::StatusIds::INTERNAL_ERROR);
                 TString opDebugString = resp.operation().DebugString();
                 UNIT_ASSERT_C(opDebugString.Contains("duplicate path"), opDebugString);
             });
 
-        FetchConfig(server.GetChannel(), false, false, yamlConfigFetched, storageYamlConfigFetched);
-        UNIT_ASSERT(yamlConfigFetched);
-        UNIT_ASSERT(!storageYamlConfigFetched);
-        UNIT_ASSERT_VALUES_EQUAL(originalConfig, *yamlConfigFetched);
+        UNIT_ASSERT_VALUES_EQUAL(originalConfig, FetchConfig(server.GetChannel()));
     }
 
 }
@@ -712,14 +741,21 @@ Y_UNIT_TEST_SUITE(ConfigGRPCServiceAuth) {
         return path;
     }
 
+    Ydb::Config::FetchConfigRequest MakeFetchConfigRequest(bool seedNode = false) {
+        Ydb::Config::FetchConfigRequest request;
+        request.mutable_all();
+        if (seedNode) {
+            request.mutable_seed_node_fetch_requestor();
+        }
+        return request;
+    }
+
     Ydb::Config::FetchConfigResponse DoFetchConfig(
             auto& channel,
             std::optional<TString> token,
-            std::optional<TString> database) {
+            std::optional<TString> database,
+            const Ydb::Config::FetchConfigRequest& request = MakeFetchConfigRequest()) {
         auto stub = Ydb::Config::V1::ConfigService::NewStub(channel);
-
-        Ydb::Config::FetchConfigRequest request;
-        request.mutable_all();
 
         Ydb::Config::FetchConfigResponse response;
         grpc::ClientContext ctx;
@@ -729,7 +765,8 @@ Y_UNIT_TEST_SUITE(ConfigGRPCServiceAuth) {
         if (database) {
             ctx.AddMetadata(NYdb::YDB_DATABASE_HEADER, *database);
         }
-        stub->FetchConfig(&ctx, request, &response);
+        const auto status = stub->FetchConfig(&ctx, request, &response);
+        UNIT_ASSERT_C(status.ok(), status.error_message());
         return response;
     }
 
@@ -792,6 +829,8 @@ config:
 
     static constexpr const char* NOT_CLUSTER_ADMIN_MSG = "User is not a cluster administrator.";
     static constexpr const char* NOT_DATABASE_ADMIN_MSG = "User is not a database administrator.";
+    static constexpr const char* NODE_BOOTSTRAP_ACCESS_DENIED_MSG =
+        "User is not a cluster administrator and is not authorized to register dynamic nodes.";
 
     void AssertDenied(const auto& op, const TString& what, std::optional<TString> expectedMessage = std::nullopt) {
         UNIT_ASSERT_C(op.status() == Ydb::StatusIds::UNAUTHORIZED,
@@ -858,6 +897,91 @@ config:
         TServerWithAuth server;
         ConfigureAuth(server, /*adminSids*/ {"user@builtin"}, /*enableDatabaseAdmin*/ false);
         CheckClusterConfigAccess(server.GetChannel(), "user@builtin", /*allowed*/ true);
+    }
+
+    Y_UNIT_TEST(SeedNodeFetchAllowedForRegistrationSid) {
+        TServerWithAuth server;
+        ConfigureAuth(server, /*adminSids*/ {"root@builtin"}, /*enableDatabaseAdmin*/ false);
+        server.GetRuntime()->GetAppData(0).RegisterDynamicNodeAllowedSIDs = {"node@builtin"};
+
+        // Dynamic nodes identify seed requests with an empty message, without hostname or IC port.
+        auto request = MakeFetchConfigRequest(/*seedNode*/ true);
+        auto fetch = DoFetchConfig(server.GetChannel(), "node@builtin", std::nullopt, request);
+        AssertAllowed(fetch.operation(), "Seed node FetchConfig");
+        request.mutable_all()->mutable_none();
+        auto explicitNoneFetch = DoFetchConfig(server.GetChannel(), "node@builtin", std::nullopt, request);
+        AssertAllowed(explicitNoneFetch.operation(), "Seed node FetchConfig without transform");
+        CheckClusterConfigAccess(server.GetChannel(), "node@builtin", /*allowed*/ false);
+    }
+
+    Y_UNIT_TEST(SeedNodeFetchAllowedForClusterAdmin) {
+        TServerWithAuth server;
+        ConfigureAuth(server, /*adminSids*/ {"root@builtin"}, /*enableDatabaseAdmin*/ false);
+        server.GetRuntime()->GetAppData(0).RegisterDynamicNodeAllowedSIDs = {"node@builtin"};
+
+        auto fetch = DoFetchConfig(server.GetChannel(), "root@builtin", std::nullopt, MakeFetchConfigRequest(/*seedNode*/ true));
+        AssertAllowed(fetch.operation(), "Seed node FetchConfig");
+    }
+
+    Y_UNIT_TEST(SeedNodeFetchDeniedWhenRegistrationRestricted) {
+        TServerWithAuth server;
+        ConfigureAuth(server, /*adminSids*/ {"root@builtin"}, /*enableDatabaseAdmin*/ false);
+        server.GetRuntime()->GetAppData(0).RegisterDynamicNodeAllowedSIDs = {"node@builtin"};
+
+        const auto request = MakeFetchConfigRequest(/*seedNode*/ true);
+        auto userFetch = DoFetchConfig(server.GetChannel(), "user@builtin", std::nullopt, request);
+        AssertDenied(userFetch.operation(), "Seed node FetchConfig", NODE_BOOTSTRAP_ACCESS_DENIED_MSG);
+        auto anonymousFetch = DoFetchConfig(server.GetChannel(), std::nullopt, std::nullopt, request);
+        AssertDenied(anonymousFetch.operation(), "Anonymous seed node FetchConfig", NODE_BOOTSTRAP_ACCESS_DENIED_MSG);
+    }
+
+    Y_UNIT_TEST(SeedNodeFetchAllowedWhenRegistrationSidsEmpty) {
+        TServerWithAuth server;
+        ConfigureAuth(server, /*adminSids*/ {"root@builtin"}, /*enableDatabaseAdmin*/ false);
+        server.GetRuntime()->GetAppData(0).RegisterDynamicNodeAllowedSIDs.clear();
+
+        const auto request = MakeFetchConfigRequest(/*seedNode*/ true);
+        auto userFetch = DoFetchConfig(server.GetChannel(), "user@builtin", std::nullopt, request);
+        AssertAllowed(userFetch.operation(), "Seed node FetchConfig");
+        auto anonymousFetch = DoFetchConfig(server.GetChannel(), std::nullopt, std::nullopt, request);
+        AssertAllowed(anonymousFetch.operation(), "Anonymous seed node FetchConfig");
+        CheckClusterConfigAccess(server.GetChannel(), "user@builtin", /*allowed*/ false);
+        CheckClusterConfigAccess(server.GetChannel(), std::nullopt, /*allowed*/ false);
+    }
+
+    Y_UNIT_TEST(SeedNodeFetchTransformRequiresClusterAdmin) {
+        TServerWithAuth server;
+        ConfigureAuth(server, /*adminSids*/ {"root@builtin"}, /*enableDatabaseAdmin*/ false);
+        server.GetRuntime()->GetAppData(0).RegisterDynamicNodeAllowedSIDs = {"node@builtin"};
+
+        TVector<Ydb::Config::FetchConfigRequest> requests(2, MakeFetchConfigRequest(/*seedNode*/ true));
+        requests[0].mutable_all()->mutable_add_blob_storage_and_domains_config();
+        requests[1].mutable_all()->mutable_add_explicit_sections();
+        for (const auto& request : requests) {
+            auto fetch = DoFetchConfig(server.GetChannel(), "node@builtin", std::nullopt, request);
+            AssertDenied(fetch.operation(), "Transformed seed node FetchConfig", NOT_CLUSTER_ADMIN_MSG);
+            auto adminFetch = DoFetchConfig(server.GetChannel(), "root@builtin", std::nullopt, request);
+            AssertAllowed(adminFetch.operation(), "Transformed seed node FetchConfig");
+        }
+    }
+
+    Y_UNIT_TEST(SeedNodeFetchDomainContextRequiresClusterAdmin) {
+        TServerWithAuth server;
+        ConfigureAuth(server, /*adminSids*/ {"root@builtin"}, /*enableDatabaseAdmin*/ false);
+        server.GetRuntime()->GetAppData(0).RegisterDynamicNodeAllowedSIDs = {"node@builtin"};
+
+        auto fetch = DoFetchConfig(server.GetChannel(), "node@builtin", "/Root", MakeFetchConfigRequest(/*seedNode*/ true));
+        AssertDenied(fetch.operation(), "Seed node FetchConfig for domain", NOT_CLUSTER_ADMIN_MSG);
+    }
+
+    Y_UNIT_TEST(SeedNodeFetchDatabaseContextRequiresDatabaseAdmin) {
+        TServerWithAuthDynamicPools server;
+        const TString database = CreateDatabaseWithOwner(server, "db_owner_root", "root@builtin");
+        ConfigureAuth(server, /*adminSids*/ {"root@builtin"}, /*enableDatabaseAdmin*/ true);
+        server.GetRuntime()->GetAppData(0).RegisterDynamicNodeAllowedSIDs = {"node@builtin"};
+
+        auto fetch = DoFetchConfig(server.GetChannel(), "node@builtin", database, MakeFetchConfigRequest(/*seedNode*/ true));
+        AssertDenied(fetch.operation(), "Seed node FetchConfig for database", NOT_DATABASE_ADMIN_MSG);
     }
 
     Y_UNIT_TEST(DatabaseConfigDeniedForOwnerWhenDatabaseAdminDisabled) {
@@ -936,7 +1060,7 @@ Y_UNIT_TEST_SUITE(ConfigGRPCServiceReplaceRaces) {
             const TString& mainConfig, bool dryRun = false) {
         Ydb::Config::ReplaceConfigResponse response;
         Dispatched(runtime, [&] {
-            ReplaceConfig(server.GetChannel(), mainConfig, std::nullopt, std::nullopt, false, dryRun,
+            ReplaceConfig(server.GetChannel(), mainConfig, dryRun,
                 [&](const auto& resp) { response = resp; });
         });
         return response;
@@ -946,7 +1070,7 @@ Y_UNIT_TEST_SUITE(ConfigGRPCServiceReplaceRaces) {
     std::unique_ptr<TAsyncCall> ReplaceAsync(TKikimrWithGrpcAndRootSchema& server, const TString& mainConfig,
             Ydb::Config::ReplaceConfigResponse& response) {
         return std::make_unique<TAsyncCall>([&server, &response, mainConfig] {
-            ReplaceConfig(server.GetChannel(), mainConfig, std::nullopt, std::nullopt, false, false,
+            ReplaceConfig(server.GetChannel(), mainConfig, false,
                 [&](const auto& resp) { response = resp; });
         });
     }

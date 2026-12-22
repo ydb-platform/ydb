@@ -415,7 +415,7 @@ namespace NActors {
     bool TActorSystem::GenericSend<&IExecutorPool::SpecificSend>(std::unique_ptr<IEventHandle>&& ev) const;
 
     bool TActorSystem::Send(const TActorId& recipient, IEventBase* ev, ui32 flags, ui64 cookie) const {
-        return this->Send(new IEventHandle(recipient, DefSelfID, ev, flags, cookie));
+        return this->Send(IEventHandle::Create(recipient, DefSelfID, ev, flags, cookie));
     }
 
     bool TActorSystem::SpecificSend(std::unique_ptr<IEventHandle>&& ev) const {
@@ -482,9 +482,10 @@ namespace NActors {
     }
 
     TActorId TActorSystem::InterconnectProxy(ui32 destinationNode) const {
-        if (destinationNode < InterconnectCount)
+        // Sparse startup tables may have no proxy for a node added later.
+        if (destinationNode < InterconnectCount && Interconnect[destinationNode])
             return Interconnect[destinationNode];
-        else if (destinationNode != NodeId)
+        else if (destinationNode && destinationNode != NodeId)
             return MakeInterconnectProxyId(destinationNode);
         else
             return TActorId();

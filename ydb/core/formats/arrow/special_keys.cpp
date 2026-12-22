@@ -6,6 +6,7 @@
 
 #include <ydb/core/formats/arrow/arrow_helpers.h>
 #include <ydb/core/formats/arrow/serializer/abstract.h>
+#include <ydb/library/conclusion/verify/verify.h>
 
 namespace NKikimr::NArrow {
 
@@ -13,7 +14,7 @@ bool TSpecialKeys::DeserializeFromString(const TString& data) {
     if (!data) {
         return false;
     }
-    auto rbData = NArrow::TStatusValidator::GetValid(NArrow::NSerialization::TSerializerContainer::GetDefaultSerializer()->Deserialize(data));
+    auto rbData = NArrow::TStatusValidator::GetValidOrThrow(NArrow::NSerialization::TSerializerContainer::GetDefaultSerializer()->Deserialize(data));
     Initialize(rbData);
     return true;
 }
@@ -54,8 +55,8 @@ void TSpecialKeys::Reallocate() {
 
 TFirstLastSpecialKeys::TFirstLastSpecialKeys(
     const std::shared_ptr<arrow::RecordBatch>& batch, const std::vector<TString>& columnNames /*= {}*/) {
-    Y_ABORT_UNLESS(batch);
-    Y_ABORT_UNLESS(batch->num_rows());
+    YDB_ABORT_UNLESS_OR_THROW(batch);
+    YDB_ABORT_UNLESS_OR_THROW(batch->num_rows());
     std::shared_ptr<arrow::RecordBatch> keyBatch = batch;
     if (columnNames.size()) {
         keyBatch = NArrow::TColumnOperator().VerifyIfAbsent().Extract(batch, columnNames);
@@ -73,9 +74,9 @@ TFirstLastSpecialKeys::TFirstLastSpecialKeys(
 }
 
 TMinMaxSpecialKeys::TMinMaxSpecialKeys(std::shared_ptr<arrow::RecordBatch> batch, const std::shared_ptr<arrow::Schema>& schema) {
-    Y_ABORT_UNLESS(batch);
-    Y_ABORT_UNLESS(batch->num_rows());
-    Y_ABORT_UNLESS(schema);
+    YDB_ABORT_UNLESS_OR_THROW(batch);
+    YDB_ABORT_UNLESS_OR_THROW(batch->num_rows());
+    YDB_ABORT_UNLESS_OR_THROW(schema);
 
     NMerger::TRWSortableBatchPosition record(batch, 0, schema->field_names(), {}, false);
     std::optional<NMerger::TCursor> minValue;
@@ -91,7 +92,7 @@ TMinMaxSpecialKeys::TMinMaxSpecialKeys(std::shared_ptr<arrow::RecordBatch> batch
             break;
         }
     }
-    Y_ABORT_UNLESS(minValue && maxValue);
+    YDB_ABORT_UNLESS_OR_THROW(minValue && maxValue);
     std::vector<ui64> indexes;
     indexes.emplace_back(minValue->GetPosition());
     if (maxValue->GetPosition() != minValue->GetPosition()) {

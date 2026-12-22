@@ -9,6 +9,9 @@ SRCS(
 PEERDIR(
     ydb/core/formats
     ydb/core/kqp/common
+    ydb/core/kqp/common/simple
+    ydb/core/kqp/predictor
+    ydb/core/kqp/query_compiler/remote_embedder
     ydb/core/kqp/runtime/common
     ydb/core/kqp/tracing
     ydb/core/protos
@@ -26,8 +29,13 @@ PEERDIR(
     yql/essentials/core/dq_integration
     yql/essentials/minikql
     yql/essentials/providers/common/mkql
+    yql/essentials/utils
 )
 
 YQL_LAST_ABI_VERSION()
 
 END()
+
+RECURSE_FOR_TESTS(
+    remote_embedder
+)

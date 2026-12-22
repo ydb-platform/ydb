@@ -3,8 +3,8 @@
 #include <ydb/core/fq/libs/checkpointing/events/events.h>
 #include <ydb/core/fq/libs/common/util.h>
 #include <ydb/core/kqp/common/events/script_executions.h>
-#include <ydb/core/kqp/common/kqp_user_request_context.h>
 #include <ydb/core/kqp/common/simple/services.h>
+#include <ydb/core/kqp/common/simple/user_request_context.h>
 #include <ydb/core/kqp/executer_actor/kqp_executer.h>
 #include <ydb/core/kqp/federated_query/kqp_federated_query_helpers.h>
 #include <ydb/core/kqp/script_executions/common/kqp_script_executions.h>
@@ -39,8 +39,8 @@ namespace {
 
 using namespace NActors;
 
-class TScriptResultHandlerActor final: public TActorBootstrapped<TScriptResultHandlerActor>, IActorExceptionHandler {
-    using TBase = TActorBootstrapped<TScriptResultHandlerActor>;
+class TScriptResultHandlerActor final: public NActors::TActorWithExceptionHandler<TActorBootstrapped<TScriptResultHandlerActor>> {
+    using TBase = NActors::TActorWithExceptionHandler<TActorBootstrapped<TScriptResultHandlerActor>>;
 
     static constexpr ui64 RUN_SCRIPT_ACTOR_BUFFER_SIZE = 40_MB;
     static constexpr ui64 MIN_SAVE_RESULT_BATCH_SIZE = 5_MB;

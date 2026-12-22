@@ -649,7 +649,7 @@ auto TAsyncSlruCacheBase<TKey, TValue, THash>::BeginInsert(const TKey& key, i64 
                 auto weight = GetWeight(value);
                 shard->SmallGhost.Resurrect(value, weight);
                 shard->LargeGhost.Resurrect(value, weight);
-            } else if (valueFuture.IsSet() && valueFuture.GetOrCrash().IsOK()) {
+            } else if (valueFuture.IsSetOK()) {
                 bool smallInserted = shard->SmallGhost.BeginInsert(key, cookieWeight);
                 bool largeInserted = shard->LargeGhost.BeginInsert(key, cookieWeight);
                 if (smallInserted || largeInserted) {

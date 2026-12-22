@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <ydb/core/protos/blobstorage_ddisk_internal.pb.h>
 #include <ydb/core/blobstorage/pdisk/blobstorage_pdisk_data.h>
+#include <ydb/core/blobstorage/pdisk/blobstorage_pdisk_format_context.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT BS_DDISK
 
@@ -60,7 +61,7 @@ namespace NKikimr::NDDisk {
             {"marker", "BSDD01"},
             {"DDiskId", DDiskId},
             {"PDiskActorId", BaseInfo.PDiskActorID});
-        Send(BaseInfo.PDiskActorID, new NPDisk::TEvYardInit(BaseInfo.InitOwnerRound, TVDiskID(Info->GroupID,
+        Send(BaseInfo.PDiskActorID, NActors::NewEvent<NPDisk::TEvYardInit>(BaseInfo.InitOwnerRound, TVDiskID(Info->GroupID,
             Info->GroupGeneration, BaseInfo.VDiskIdShort), BaseInfo.PDiskGuid, SelfId(), SelfId(), BaseInfo.VDiskSlotId,
             0 /*groupSizeInUnits*/, !Config.ForcePDiskFallback /*getUringRouterClient*/,
             Config.IdleSpinUs, Config.DevNullMode));
@@ -160,12 +161,18 @@ namespace NKikimr::NDDisk {
             NKikimrBlobStorage::NDDisk::NInternal::TPersistentBufferChunkMapLogRecord chunkMap;
             const bool success = chunkMap.ParseFromArray(record.Data.data(), record.Data.size());
             Y_ABORT_UNLESS(success);
+            const auto& ignoreHeadersThroughSequence = chunkMap.GetIgnoreHeadersThroughSequence();
             for (auto idx : chunkMap.GetChunkIdxs()) {
-                PersistentBufferChunks.emplace_back(idx);
+                const auto cutoff = ignoreHeadersThroughSequence.find(idx);
+                PersistentBufferChunks.push_back({
+                    .ChunkIdx = idx,
+                    .IgnoreHeadersThroughSequence = cutoff != ignoreHeadersThroughSequence.end() ? cutoff->second : 0,
+                });
             }
             PersistentBufferUniqueId = chunkMap.GetUniqueId();
+            PersistentBufferWriteSequence = chunkMap.GetWriteSequenceAtLastChunkRelease();
         }
-        Send(BaseInfo.PDiskActorID, new NPDisk::TEvReadLog(PDiskParams->Owner, PDiskParams->OwnerRound));
+        Send(BaseInfo.PDiskActorID, NActors::NewEvent<NPDisk::TEvReadLog>(PDiskParams->Owner, PDiskParams->OwnerRound));
     }
 
     void TDDiskActor::Handle(NPDisk::TEvReadLogResult::TPtr ev) {
@@ -236,7 +243,7 @@ namespace NKikimr::NDDisk {
             ValidateChecksumsModeAfterLogReplay();
             ReconcileStartupReservations();
         } else {
-            Send(BaseInfo.PDiskActorID, new NPDisk::TEvReadLog(PDiskParams->Owner, PDiskParams->OwnerRound,
+            Send(BaseInfo.PDiskActorID, NActors::NewEvent<NPDisk::TEvReadLog>(PDiskParams->Owner, PDiskParams->OwnerRound,
                 msg.NextPosition));
         }
     }
@@ -246,7 +253,10 @@ namespace NKikimr::NDDisk {
         // Snapshot the complete recovered live set before boot-time integrity reclamation
         // changes it. Failed recovery cannot establish which owned chunks are orphans.
         if (!IsBroken()) {
-            absl::flat_hash_set<TChunkIdx> live(PersistentBufferChunks.begin(), PersistentBufferChunks.end());
+            absl::flat_hash_set<TChunkIdx> live;
+            for (const auto& chunk : PersistentBufferChunks) {
+                live.insert(chunk.ChunkIdx);
+            }
             for (const auto& [tabletId, tablet] : Tablets) {
                 const auto& chunks = tablet.ChunkRefs;
                 Y_UNUSED(tabletId);
@@ -275,7 +285,7 @@ namespace NKikimr::NDDisk {
             if (Stopping) {
                 co_return;
             }
-            auto request = std::make_unique<NPDisk::TEvChunkForget>(PDiskParams->Owner,
+            auto request = NActors::MakeEventUnique<NPDisk::TEvChunkForget>(PDiskParams->Owner,
                 PDiskParams->OwnerRound, TVector<TChunkIdx>{chunk});
             request->IsDDisk = true;
             const ui64 cookie = NActors::AllocateWaitCookie();
@@ -317,6 +327,7 @@ namespace NKikimr::NDDisk {
         CreatePersistentBuffer();
 
         LogReplayComplete = true;
+        PublishHealth();
         if (DeferredCutLogFreeUpToLsn) {
             const ui64 freeUpToLsn = *DeferredCutLogFreeUpToLsn;
             DeferredCutLogFreeUpToLsn.reset();
@@ -326,15 +337,14 @@ namespace NKikimr::NDDisk {
     }
 
     void TDDiskActor::CreatePersistentBuffer() {
-        auto format = NPDisk::TDiskFormatPtr(new NPDisk::TDiskFormat(*DiskFormat), +[](NPDisk::TDiskFormat* ptr) {
-            delete ptr;
-        });
+        NPDisk::TDiskFormatPtr format = NPDisk::MakeDiskFormatCopy(*DiskFormat);
         if (PersistentBufferUniqueId == 0) {
             PersistentBufferUniqueId = RandomNumber<ui64>();
         }
         auto pbActor = std::make_unique<TDDiskActor>(TVDiskConfig::TBaseInfo(BaseInfo),
             Info, TPersistentBufferFormat(PersistentBufferFormat), TDDiskConfig(Config), CountersParent,
-            PersistentBufferChunks, PersistentBufferUniqueId, PDiskParams, std::move(format)
+            PersistentBufferChunks, PersistentBufferUniqueId, PersistentBufferWriteSequence,
+            PDiskParams, std::move(format)
 #if defined(__linux__)
             , UringRouter
 #endif
@@ -367,7 +377,7 @@ namespace NKikimr::NDDisk {
 
     void TDDiskActor::StartHandlingQueries() {
         InitUring();
-        TActivationContext::Send(new IEventHandle(TEvPrivate::EvHandleSingleQuery, 0, SelfId(), SelfId(), nullptr, 0));
+        TActivationContext::Send(IEventHandle::Create(TEvPrivate::EvHandleSingleQuery, 0, SelfId(), SelfId(), nullptr, 0));
     }
 
     void TDDiskActor::HandleSingleQuery() {
@@ -424,8 +434,8 @@ namespace NKikimr::NDDisk {
             .IsDDisk = signature == TLogSignature::SignatureDDiskChunkMap,
             .Ticket = std::move(ticket),
         }).second);
-        Send(BaseInfo.PDiskActorID, new NPDisk::TEvLog(PDiskParams->Owner, PDiskParams->OwnerRound, signature, cr,
-            TRcBuf(std::move(buffer)), {lsn, lsn}, nullptr, TWriteSource::DDiskBoot),
+        Send(BaseInfo.PDiskActorID, NActors::NewEvent<NPDisk::TEvLog>(PDiskParams->Owner, PDiskParams->OwnerRound, signature, cr,
+            TRcBuf(std::move(buffer)), TLsnSeg{lsn, lsn}, nullptr, TWriteSource::DDiskBoot),
             IEventHandle::FlagTrackDelivery, cookie);
     }
 

@@ -170,7 +170,7 @@ void TPartitionSourceManager::TSourceManager::Update(THeartbeat&& heartbeat) {
     Batch.HeartbeatEmitter.Process(SourceId, std::move(heartbeat));
 }
 
-void TPartitionSourceManager::TSourceManager::Update(TSchemaChangeInfo&& schemaChange) {
+void TPartitionSourceManager::TSourceManager::Update(TSchemaChangeInfo&& schemaChange, ui64 schemaChangeSeqNo) {
     // Unlike heartbeats (emitter-only until AnswerCurrentWrites), schema changes also
     // persist LastSchemaChange via SourceIdWriter so crash recovery can advance
     // GetCommittedSchemaChangeVersion() without waiting for a re-ACK.
@@ -190,7 +190,7 @@ void TPartitionSourceManager::TSourceManager::Update(TSchemaChangeInfo&& schemaC
     // ExecRequest rejects schema changes without an explicit in-memory/writer source.
     Y_DEBUG_ABORT_UNLESS(info);
     if (info && (!info->LastSchemaChange || schemaChange.Version > info->LastSchemaChange->Version)) {
-        Batch.SourceIdWriter.RegisterSourceId(SourceId, info->Updated(std::move(schemaChange)));
+        Batch.SourceIdWriter.RegisterSourceId(SourceId, info->Updated(std::move(schemaChange), schemaChangeSeqNo));
     }
 }
 

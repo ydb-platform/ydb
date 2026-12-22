@@ -5,12 +5,12 @@
 #include <ydb/core/actorlib_impl/long_timer.h>
 #include <ydb/core/formats/arrow/arrow_batch_builder.h>
 #include <ydb/core/formats/arrow/size_calcer.h>
-#include <ydb/core/kqp/compute_actor/kqp_compute_events.h>
+#include <ydb/core/kqp/common/events/scan.h>
 #include <ydb/core/scheme/scheme_types_proto.h>
 #include <ydb/core/tablet_flat/flat_row_celled.h>
 
 #include <ydb/library/chunks_limiter/chunks_limiter.h>
-#include <ydb/library/yql/dq/actors/compute/dq_compute_actor_impl.h>
+#include <ydb/library/yql/dq/actors/dq.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::TX_DATASHARD
 
@@ -32,7 +32,7 @@ constexpr TDuration SCAN_HARD_TIMEOUT_GAP = TDuration::Seconds(5);
 
 class TKqpScanResult : public IDestructable {};
 
-class TKqpScan : public TActor<TKqpScan>, public IActorExceptionHandler, public NTable::IScan {
+class TKqpScan : public NActors::TActorWithExceptionHandler<TActor<TKqpScan>>, public NTable::IScan {
 public:
     static constexpr auto ActorActivityType() {
         return NKikimrServices::TActivity::KQP_TABLE_SCAN;
@@ -44,7 +44,7 @@ public:
         const TSmallVec<NTable::TTag>&& columnTags, const TSmallVec<bool>&& skipNullKeys,
         const NYql::NDqProto::EDqStatsMode& statsMode, ui64 timeoutMs, ui32 generation,
         NKikimrDataEvents::EDataFormat dataFormat, const ui64 tabletId)
-        : TActor(&TKqpScan::StateScan)
+        : TActorWithExceptionHandler(&TKqpScan::StateScan)
         , ComputeActorId(computeActorId)
         , DatashardActorId(datashardActorId)
         , ScanId(scanId)
@@ -585,12 +585,14 @@ public:
         , Ev(std::move(ev))
     {}
 
-    bool Execute(TTransactionContext&, const TActorContext& ctx) {
+    bool IsKeyedOperation() const override { return false; }
+
+    bool Execute(TTransactionContext&, const TActorContext& ctx) override {
         Self->HandleSafe(Ev, ctx);
         return true;
     }
 
-    void Complete(const TActorContext&) {
+    void Complete(const TActorContext&) override {
         // nothing
     }
 
@@ -652,6 +654,12 @@ void TDataShard::HandleSafe(TEvDataShard::TEvKqpScan::TPtr& ev, const TActorCont
             reportError(NYql::TIssuesIds::KIKIMR_SCHEME_MISMATCH, TStringBuilder() << "TxId: " << request.GetTxId() << "."
                 << " Cant find table '" << request.GetTablePath() << "'"
                 << " column " << request.GetColumnTags(i)  << " at " << TabletID());
+            return;
+        }
+        if (column->IsBuildInProgress) {
+            reportError(NYql::TIssuesIds::KIKIMR_SCHEME_MISMATCH, TStringBuilder() << "TxId: " << request.GetTxId() << "."
+                << " Cannot read table '" << request.GetTablePath() << "' column '" << column->Name
+                << "' (" << request.GetColumnTags(i) << ") at " << TabletID() << ": column build is in progress");
             return;
         }
 

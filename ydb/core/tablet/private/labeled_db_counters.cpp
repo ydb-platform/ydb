@@ -85,6 +85,7 @@ void TDbLabeledCounters::ToProto(NKikimr::NSysView::TDbServiceCounters& counters
 }
 
 void TDbLabeledCounters::FromProto(NKikimr::NSysView::TDbServiceCounters& counters) {
+    THashMap<TString, TExportedTopic> currentTopics;
     for (auto& proto : *counters.Proto().MutableLabeledCounters()) {
         TVector<TString> groups;
         TVector<TString> groupNames = {"topic", "important", "consumer"};
@@ -96,6 +97,13 @@ void TDbLabeledCounters::FromProto(NKikimr::NSysView::TDbServiceCounters& counte
         // this comes from: ydb/core/persqueue/user_info.h:310 (TUserInfo::TUserInfo)
         std::reverse(groups.begin(), groups.end());
 
+        auto& topic = currentTopics[groups.front()];
+        if (groups.size() == 3) {
+            topic.Consumers.insert(groups.back());
+        } else {
+            topic.HasPartitionCounters = true;
+        }
+
         for (size_t i = 0; i < groups.size(); ++i) {
             if (i != 1) {
                 countersGroup = countersGroup->GetSubgroup(groupNames[i], groups[i]);
@@ -106,6 +114,30 @@ void TDbLabeledCounters::FromProto(NKikimr::NSysView::TDbServiceCounters& counte
         LabeledCountersByGroupReference.at(groupNamesStr)->FromProto(countersGroup,
                                                                      proto.GetAggregatedPerTablets());
     }
+
+    for (const auto& [topic, previous] : ExportedTopics) {
+        const auto current = currentTopics.find(topic);
+        if (current == currentTopics.end()) {
+            Group->RemoveSubgroup("topic", topic);
+            continue;
+        }
+        auto topicGroup = Group->FindSubgroup("topic", topic);
+        if (!topicGroup) {
+            continue;
+        }
+        for (const auto& consumer : previous.Consumers) {
+            if (!current->second.Consumers.contains(consumer)) {
+                topicGroup->RemoveSubgroup("consumer", consumer);
+            }
+        }
+        if (previous.HasPartitionCounters && !current->second.HasPartitionCounters) {
+            // Consumer groups can outlive the topic's own counters in node snapshots.
+            for (ui32 i = 0; i < PartitionCounters.GetCounters().Size(); ++i) {
+                topicGroup->RemoveNamedCounter("name", PartitionCounters.GetCounterName(i));
+            }
+        }
+    }
+    ExportedTopics.swap(currentTopics);
 }
 
 } // namespace NKikimr::NPrivate

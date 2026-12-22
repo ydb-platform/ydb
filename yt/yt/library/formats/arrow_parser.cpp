@@ -1,18 +1,22 @@
 #include "arrow_parser.h"
+
+#include "arrow_columnar_converter.h"
+#include "arrow_conversion.h"
 #include "arrow_metadata_constants.h"
-#include "arrow_helpers.h"
+
+#include <yt/yt/core/yson/pull_parser.h>
 
 #include <yt/yt/client/formats/parser.h>
 
 #include <yt/yt/client/table_client/helpers.h>
 #include <yt/yt/client/table_client/logical_type.h>
+#include <yt/yt/client/table_client/schema.h>
 #include <yt/yt/client/table_client/table_consumer.h>
 #include <yt/yt/client/table_client/unversioned_row.h>
+#include <yt/yt/client/table_client/value_consumer.h>
 #include <yt/yt/client/table_client/validate_logical_type.h>
 
 #include <yt/yt/library/decimal/decimal.h>
-
-#include <yt/yt/library/numeric/util.h>
 
 #include <yt/yt/library/tz_types/tz_types.h>
 
@@ -21,6 +25,7 @@
 #include <util/generic/buffer.h>
 
 #include <util/stream/buffer.h>
+#include <util/stream/mem.h>
 
 #include <contrib/libs/apache/arrow_next/cpp/src/arrow/api.h>
 #include <contrib/libs/apache/arrow_next/cpp/src/arrow/type_fwd.h>
@@ -35,634 +40,18 @@
 
 namespace NYT::NFormats {
 
-using namespace NTableClient;
-using TUnversionedRowValues = std::vector<NTableClient::TUnversionedValue>;
+using namespace NArrowConversion;
 using namespace NDecimal;
+using namespace NTableClient;
 using namespace NTzTypes;
+
+////////////////////////////////////////////////////////////////////////////////
 
 namespace {
 
 ////////////////////////////////////////////////////////////////////////////////
 
-static constexpr i64 SecondsToMicroCoefficient = 1'000'000;
-static constexpr i64 MilliToMicroCoefficient = 1'000;
-static constexpr i64 MicroToNanoCoefficient = 1'000;
-
-static constexpr i64 SecondsToMilliCoefficient = 1'000;
-static constexpr i64 SecondsToNanoCoefficient = 1'000'000'000;
-
-////////////////////////////////////////////////////////////////////////////////
-
-void ThrowOnError(const arrow20::Status& status)
-{
-    if (!status.ok()) {
-        THROW_ERROR_EXCEPTION("Arrow error [%v]: %Qv", status.CodeAsString(), status.message());
-    }
-}
-
-////////////////////////////////////////////////////////////////////////////////
-
-void CheckArrowType(
-    auto ytTypeOrMetatype,
-    const std::initializer_list<arrow20::Type::type>& allowedArrowTypes,
-    const std::string& arrowTypeName,
-    arrow20::Type::type arrowType)
-{
-    if (std::find(allowedArrowTypes.begin(), allowedArrowTypes.end(), arrowType) == allowedArrowTypes.end()) {
-        THROW_ERROR_EXCEPTION("Unexpected arrow type %Qv for YT metatype %Qlv",
-            arrowTypeName,
-            ytTypeOrMetatype);
-    }
-}
-
-void CheckTzArrowType(
-    ESimpleLogicalValueType columnType,
-    const std::string& arrowTypeName,
-    const std::shared_ptr<arrow20::DataType>& arrowDataType)
-{
-    CheckArrowType(
-        columnType,
-        {
-            arrow20::Type::BINARY,
-            arrow20::Type::STRUCT,
-            arrow20::Type::DICTIONARY,
-        },
-        arrowTypeName,
-        arrowDataType->id());
-
-    if (arrowDataType->id() != arrow20::Type::STRUCT) {
-        return;
-    }
-
-    if (arrowDataType->num_fields() != 2) {
-        THROW_ERROR_EXCEPTION("Struct is expected to have two fields for the TzType representation");
-    }
-
-    auto timestampType = arrowDataType->field(0)->type();
-    auto tzIndexType = arrowDataType->field(1)->type();
-    if (tzIndexType->id() != arrow20::Type::UINT16 && tzIndexType->id() != arrow20::Type::BINARY) {
-        THROW_ERROR_EXCEPTION("The second field in the struct is expected to be a uint16 or binary");
-    }
-
-    switch (columnType) {
-        case ESimpleLogicalValueType::TzDate:
-            CheckArrowType(
-                columnType,
-                {
-                    arrow20::Type::UINT16,
-                },
-                arrowTypeName,
-                timestampType->id());
-            break;
-        case ESimpleLogicalValueType::TzDatetime:
-            CheckArrowType(
-                columnType,
-                {
-                    arrow20::Type::UINT32,
-                },
-                arrowTypeName,
-                timestampType->id());
-            break;
-        case ESimpleLogicalValueType::TzTimestamp:
-            CheckArrowType(
-                columnType,
-                {
-                    arrow20::Type::UINT64,
-                },
-                arrowTypeName,
-                timestampType->id());
-            break;
-        case ESimpleLogicalValueType::TzDate32:
-            CheckArrowType(
-                columnType,
-                {
-                    arrow20::Type::INT32,
-                },
-                arrowTypeName,
-                timestampType->id());
-            break;
-        case ESimpleLogicalValueType::TzDatetime64:
-            CheckArrowType(
-                columnType,
-                {
-                    arrow20::Type::INT64,
-                },
-                arrowTypeName,
-                timestampType->id());
-            break;
-        case ESimpleLogicalValueType::TzTimestamp64:
-            CheckArrowType(
-                columnType,
-                {
-                    arrow20::Type::INT64,
-                },
-                arrowTypeName,
-                timestampType->id());
-            break;
-        default:
-            YT_ABORT();
-    }
-}
-
-void CheckArrowTypeMatch(
-    const ESimpleLogicalValueType& columnType,
-    const std::string& arrowTypeName,
-    const std::shared_ptr<arrow20::DataType>& arrowDataType)
-{
-    auto arrowTypeId = arrowDataType->id();
-    switch (columnType) {
-        case ESimpleLogicalValueType::Int8:
-            CheckArrowType(
-                columnType,
-                {
-                    arrow20::Type::INT8,
-                },
-                arrowTypeName,
-                arrowTypeId);
-            break;
-
-        case ESimpleLogicalValueType::Int16:
-            CheckArrowType(
-                columnType,
-                {
-                    arrow20::Type::INT8,
-                    arrow20::Type::INT16,
-                },
-                arrowTypeName,
-                arrowTypeId);
-            break;
-        case ESimpleLogicalValueType::Int32:
-            CheckArrowType(
-                columnType,
-                {
-                    arrow20::Type::INT8,
-                    arrow20::Type::INT16,
-                    arrow20::Type::INT32,
-                    arrow20::Type::DATE32,
-                    arrow20::Type::TIME32,
-                },
-                arrowTypeName,
-                arrowTypeId);
-            break;
-
-        case ESimpleLogicalValueType::Int64:
-            CheckArrowType(
-                columnType,
-                {
-                    arrow20::Type::INT8,
-                    arrow20::Type::INT16,
-                    arrow20::Type::INT32,
-                    arrow20::Type::INT64,
-                    arrow20::Type::DATE32,
-                    arrow20::Type::DATE64,
-                    arrow20::Type::TIMESTAMP,
-                    arrow20::Type::TIME32,
-                    arrow20::Type::TIME64,
-                },
-                arrowTypeName,
-                arrowTypeId);
-            break;
-
-        case ESimpleLogicalValueType::Interval:
-            CheckArrowType(
-                columnType,
-                {
-                    arrow20::Type::INT8,
-                    arrow20::Type::INT16,
-                    arrow20::Type::INT32,
-                    arrow20::Type::INT64,
-                },
-                arrowTypeName,
-                arrowTypeId);
-            break;
-
-        case ESimpleLogicalValueType::Uint8:
-            CheckArrowType(
-                columnType,
-                {
-                    arrow20::Type::UINT8,
-                },
-                arrowTypeName,
-                arrowTypeId);
-            break;
-
-        case ESimpleLogicalValueType::Uint16:
-            CheckArrowType(
-                columnType,
-                {
-                    arrow20::Type::UINT8,
-                    arrow20::Type::UINT16,
-                },
-                arrowTypeName,
-                arrowTypeId);
-            break;
-
-        case ESimpleLogicalValueType::Uint32:
-            CheckArrowType(
-                columnType,
-                {
-                    arrow20::Type::UINT8,
-                    arrow20::Type::UINT16,
-                    arrow20::Type::UINT32,
-                },
-                arrowTypeName,
-                arrowTypeId);
-            break;
-
-        case ESimpleLogicalValueType::Uint64:
-            CheckArrowType(
-                columnType,
-                {
-                    arrow20::Type::UINT8,
-                    arrow20::Type::UINT16,
-                    arrow20::Type::UINT32,
-                    arrow20::Type::UINT64,
-                },
-                arrowTypeName,
-                arrowTypeId);
-            break;
-
-        case ESimpleLogicalValueType::Date:
-            CheckArrowType(
-                columnType,
-                {
-                    arrow20::Type::UINT32,
-                    arrow20::Type::DATE32,
-                },
-                arrowTypeName,
-                arrowTypeId);
-            break;
-
-        case ESimpleLogicalValueType::Datetime:
-            CheckArrowType(
-                columnType,
-                {
-                    arrow20::Type::UINT32,
-                    arrow20::Type::UINT64,
-                    arrow20::Type::DATE64,
-                    arrow20::Type::TIMESTAMP,
-                },
-                arrowTypeName,
-                arrowTypeId);
-            break;
-
-        case ESimpleLogicalValueType::Timestamp:
-            CheckArrowType(
-                columnType,
-                {
-                    arrow20::Type::UINT64,
-                    arrow20::Type::TIMESTAMP,
-                },
-                arrowTypeName,
-                arrowTypeId);
-            break;
-
-        case ESimpleLogicalValueType::TzDate:
-        case ESimpleLogicalValueType::TzDatetime:
-        case ESimpleLogicalValueType::TzTimestamp:
-        case ESimpleLogicalValueType::TzDate32:
-        case ESimpleLogicalValueType::TzDatetime64:
-        case ESimpleLogicalValueType::TzTimestamp64:
-            CheckTzArrowType(
-                columnType,
-                arrowTypeName,
-                arrowDataType);
-            break;
-
-        case ESimpleLogicalValueType::Date32:
-            CheckArrowType(
-                columnType,
-                {
-                    arrow20::Type::INT32,
-                    arrow20::Type::DATE32,
-                },
-                arrowTypeName,
-                arrowTypeId);
-            break;
-
-        case ESimpleLogicalValueType::Datetime64:
-            CheckArrowType(
-                columnType,
-                {
-                    arrow20::Type::INT32,
-                    arrow20::Type::INT64,
-                    arrow20::Type::DATE64,
-                    arrow20::Type::TIMESTAMP,
-                },
-                arrowTypeName,
-                arrowTypeId);
-            break;
-
-        case ESimpleLogicalValueType::Timestamp64:
-            CheckArrowType(
-                columnType,
-                {
-                    arrow20::Type::INT32,
-                    arrow20::Type::INT64,
-                    arrow20::Type::TIMESTAMP,
-                },
-                arrowTypeName,
-                arrowTypeId);
-            break;
-
-        case ESimpleLogicalValueType::String:
-            CheckArrowType(
-                columnType,
-                {
-                    arrow20::Type::STRING,
-                    arrow20::Type::BINARY,
-                    arrow20::Type::LARGE_STRING,
-                    arrow20::Type::LARGE_BINARY,
-                    arrow20::Type::FIXED_SIZE_BINARY,
-                    arrow20::Type::DECIMAL128,
-                    arrow20::Type::DECIMAL256,
-                },
-                arrowTypeName,
-                arrowTypeId);
-            break;
-
-        case ESimpleLogicalValueType::Json:
-        case ESimpleLogicalValueType::Utf8:
-            CheckArrowType(
-                columnType,
-                {
-                    arrow20::Type::STRING,
-                    arrow20::Type::LARGE_STRING,
-                    arrow20::Type::BINARY,
-                    arrow20::Type::LARGE_BINARY,
-                },
-                arrowTypeName,
-                arrowTypeId);
-            break;
-
-        case ESimpleLogicalValueType::Float:
-        case ESimpleLogicalValueType::Double:
-            CheckArrowType(
-                columnType,
-                {
-                    arrow20::Type::HALF_FLOAT,
-                    arrow20::Type::FLOAT,
-                    arrow20::Type::DOUBLE,
-                },
-                arrowTypeName,
-                arrowTypeId);
-            break;
-
-        case ESimpleLogicalValueType::Boolean:
-            CheckArrowType(
-                columnType,
-                {arrow20::Type::BOOL},
-                arrowTypeName,
-                arrowTypeId);
-            break;
-
-        case ESimpleLogicalValueType::Any:
-            CheckArrowType(
-                columnType,
-                {
-                    arrow20::Type::INT8,
-                    arrow20::Type::INT16,
-                    arrow20::Type::INT32,
-                    arrow20::Type::INT64,
-                    arrow20::Type::DATE32,
-                    arrow20::Type::DATE64,
-                    arrow20::Type::TIMESTAMP,
-                    arrow20::Type::TIME32,
-                    arrow20::Type::TIME64,
-
-                    arrow20::Type::UINT8,
-                    arrow20::Type::UINT16,
-                    arrow20::Type::UINT32,
-                    arrow20::Type::UINT64,
-
-                    arrow20::Type::HALF_FLOAT,
-                    arrow20::Type::FLOAT,
-                    arrow20::Type::DOUBLE,
-
-                    arrow20::Type::STRING,
-                    arrow20::Type::BINARY,
-                    arrow20::Type::LARGE_STRING,
-                    arrow20::Type::LARGE_BINARY,
-                    arrow20::Type::FIXED_SIZE_BINARY,
-
-                    arrow20::Type::BOOL,
-
-                    arrow20::Type::NA,
-                },
-                arrowTypeName,
-                arrowTypeId);
-            break;
-
-        case ESimpleLogicalValueType::Null:
-        case ESimpleLogicalValueType::Void:
-            CheckArrowType(
-                columnType,
-                {
-                    arrow20::Type::NA,
-                },
-                arrowTypeName,
-                arrowTypeId);
-            break;
-
-        case ESimpleLogicalValueType::Uuid:
-            CheckArrowType(
-                columnType,
-                {
-                    arrow20::Type::STRING,
-                    arrow20::Type::BINARY,
-                    arrow20::Type::LARGE_STRING,
-                    arrow20::Type::LARGE_BINARY,
-                    arrow20::Type::FIXED_SIZE_BINARY,
-                },
-                arrowTypeName,
-                arrowTypeId);
-            break;
-
-        case ESimpleLogicalValueType::Interval64:
-            THROW_ERROR_EXCEPTION("Unexpected column type %Qv",
-                columnType);
-    }
-}
-
-void CheckArrowTypeMatch(
-    const ESimpleLogicalValueType& columnType,
-    const std::shared_ptr<arrow20::Array>& column)
-{
-    CheckArrowTypeMatch(columnType, column->type()->name(), column->type());
-}
-
-////////////////////////////////////////////////////////////////////////////////
-
-template <class TUnderlyingValueType>
-TStringBuf SerializeDecimalBinary(TStringBuf value, int precision, char* buffer, size_t bufferLength)
-{
-    // NB: Arrow wire representation of Decimal128 is little-endian and (obviously) 128 bit,
-    // while YT in-memory representation of Decimal is big-endian, variadic-length of either 32 bit, 64 bit or 128 bit,
-    // and MSB-flipped to ensure lexical sorting order.
-    // Representation of Decimal256 is similar, but the upper limit for a length is 256 bit.
-    TUnderlyingValueType decimalValue;
-    YT_VERIFY(value.size() == sizeof(decimalValue));
-    std::memcpy(&decimalValue, value.data(), value.size());
-
-    TStringBuf decimalBinary;
-    if constexpr (std::is_same_v<TUnderlyingValueType, TDecimal::TValue128>) {
-        decimalBinary = TDecimal::WriteBinary128Variadic(precision, decimalValue, buffer, bufferLength);
-    } else if constexpr (std::is_same_v<TUnderlyingValueType, TDecimal::TValue256>) {
-        decimalBinary = TDecimal::WriteBinary256Variadic(precision, decimalValue, buffer, bufferLength);
-    } else {
-        static_assert(std::is_same_v<TUnderlyingValueType, TDecimal::TValue256>, "Unexpected decimal type");
-    }
-    return decimalBinary;
-}
-
-////////////////////////////////////////////////////////////////////////////////
-
-i64 CheckAndTransformDate(i64 arrowValue, i64 minAllowedDate, i64 maxAllowedDate)
-{
-    if (arrowValue < minAllowedDate || arrowValue > maxAllowedDate) {
-        THROW_ERROR_EXCEPTION(
-            "Arrow date32 value %v is incompatible with the YT date type, value should be in range [%v, %v]",
-            arrowValue,
-            minAllowedDate,
-            maxAllowedDate);
-    }
-    return arrowValue;
-}
-
-i64 CheckAndTransformDateToDatetime(i64 arrowValue, i64 minAllowedDate, i64 maxAllowedDate)
-{
-    auto minarrowValue = SignedSaturationArithmeticMultiply(minAllowedDate, SecondsToMilliCoefficient);
-    auto maxarrowValue = SignedSaturationArithmeticMultiply(maxAllowedDate, SecondsToMilliCoefficient);
-    if (arrowValue < minarrowValue || arrowValue > maxarrowValue) {
-        THROW_ERROR_EXCEPTION(
-            "Arrow date64 value %v is incompatible with the YT datetime type, value should be in range [%v, %v]",
-            arrowValue,
-            minarrowValue,
-            maxarrowValue);
-    }
-    // Сonverting from seconds to milliseconds.
-    return arrowValue / SecondsToMilliCoefficient;
-}
-
-i64 CheckAndTransformDatetime(i64 arrowValue, arrow20::TimeUnit::type timeUnit, i64 minAllowedDate, i64 maxAllowedDate)
-{
-    i64 resultValue;
-    i64 minArrowAllowedDatetime;
-    i64 maxArrowAllowedDatetime;
-
-    switch (timeUnit) {
-        case arrow20::TimeUnit::type::SECOND:
-            resultValue = arrowValue;
-            minArrowAllowedDatetime = minAllowedDate;
-            maxArrowAllowedDatetime = maxAllowedDate;
-            break;
-
-        case arrow20::TimeUnit::type::MILLI:
-            resultValue = arrowValue / SecondsToMilliCoefficient;
-            minArrowAllowedDatetime = SignedSaturationArithmeticMultiply(minAllowedDate, SecondsToMilliCoefficient);
-            maxArrowAllowedDatetime = SignedSaturationArithmeticMultiply(maxAllowedDate, SecondsToMilliCoefficient);
-            break;
-
-        case arrow20::TimeUnit::type::MICRO:
-            resultValue = arrowValue / SecondsToMicroCoefficient;
-            minArrowAllowedDatetime = SignedSaturationArithmeticMultiply(minAllowedDate, SecondsToMicroCoefficient);
-            maxArrowAllowedDatetime = SignedSaturationArithmeticMultiply(maxAllowedDate, SecondsToMicroCoefficient);
-            break;
-
-        case arrow20::TimeUnit::type::NANO:
-            resultValue = arrowValue / SecondsToNanoCoefficient;
-            minArrowAllowedDatetime = SignedSaturationArithmeticMultiply(minAllowedDate, SecondsToNanoCoefficient);
-            maxArrowAllowedDatetime = SignedSaturationArithmeticMultiply(maxAllowedDate, SecondsToNanoCoefficient);
-            break;
-        default:
-            THROW_ERROR_EXCEPTION("Unexpected arrow time unit %Qv", static_cast<int>(timeUnit));
-    }
-
-    if (resultValue < minArrowAllowedDatetime || resultValue > maxArrowAllowedDatetime) {
-        THROW_ERROR_EXCEPTION(
-            "Arrow timestamp value %v is incompatible with the YT datetime type, value should be in range [%v, %v]",
-            arrowValue,
-            minArrowAllowedDatetime,
-            maxArrowAllowedDatetime);
-    }
-
-    return resultValue;
-}
-
-i64 CheckAndTransformTimestamp(i64 arrowValue, arrow20::TimeUnit::type timeUnit, i64 minAllowedTimestamp, i64 maxAllowedTimestamp)
-{
-    i64 resultValue;
-    i64 minArrowAllowedTimestamp;
-    i64 maxArrowAllowedTimestamp;
-
-    switch (timeUnit) {
-        case arrow20::TimeUnit::type::NANO:
-            resultValue = arrowValue / MicroToNanoCoefficient;
-            minArrowAllowedTimestamp = SignedSaturationArithmeticMultiply(minAllowedTimestamp, MicroToNanoCoefficient);
-            maxArrowAllowedTimestamp = SignedSaturationArithmeticMultiply(maxAllowedTimestamp, MicroToNanoCoefficient);
-            break;
-
-        case arrow20::TimeUnit::type::SECOND:
-            resultValue = SignedSaturationArithmeticMultiply(arrowValue, SecondsToMicroCoefficient);
-            minArrowAllowedTimestamp = minAllowedTimestamp / SecondsToMicroCoefficient;
-            maxArrowAllowedTimestamp = maxAllowedTimestamp / SecondsToMicroCoefficient;
-            break;
-
-        case arrow20::TimeUnit::type::MILLI:
-            resultValue = SignedSaturationArithmeticMultiply(arrowValue, MilliToMicroCoefficient);
-            minArrowAllowedTimestamp = minAllowedTimestamp / MilliToMicroCoefficient;
-            maxArrowAllowedTimestamp = maxAllowedTimestamp / MilliToMicroCoefficient;
-            break;
-
-        case arrow20::TimeUnit::type::MICRO:
-            resultValue = arrowValue;
-            minArrowAllowedTimestamp = minAllowedTimestamp;
-            maxArrowAllowedTimestamp = maxAllowedTimestamp;
-            break;
-
-        default:
-            THROW_ERROR_EXCEPTION("Unexpected arrow time unit %Qv", static_cast<int>(timeUnit));
-    }
-
-    if (resultValue < minAllowedTimestamp || resultValue > maxAllowedTimestamp) {
-        THROW_ERROR_EXCEPTION(
-            "Arrow timestamp value %v is incompatible with the YT timestamp type, value should be in range [%v, %v]",
-            arrowValue,
-            minArrowAllowedTimestamp,
-            maxArrowAllowedTimestamp);
-    }
-
-    return resultValue;
-}
-
-////////////////////////////////////////////////////////////////////////////////
-
-bool HasEmptyStructTypeInMetadata(const std::shared_ptr<arrow20::Field>& schemaField)
-{
-    return GetArrowMetadataYTType(schemaField) == YTTypeMetadataValueEmptyStruct;
-}
-
-bool HasNestedOptionalTypeInMetadata(const std::shared_ptr<arrow20::Field>& schemaField)
-{
-    return GetArrowMetadataYTType(schemaField) == YTTypeMetadataValueNestedOptional;
-}
-
-bool HasYsonTypeInMetadata(const std::shared_ptr<arrow20::Field>& schemaField)
-{
-    return GetArrowMetadataYTType(schemaField) == YTTypeMetadataValueYson;
-}
-
-void ValidateYsonValue(TStringBuf value)
-{
-    try {
-        ValidateAnyValue(value);
-    } catch (const std::exception& ex) {
-        THROW_ERROR_EXCEPTION("Value of a column with metadata %Qv=%Qv is not a valid YSON",
-            YTTypeMetadataKey,
-            YTTypeMetadataValueYson)
-            .With(ex);
-    }
-}
+using TUnversionedRowValues = std::vector<TUnversionedValue>;
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -793,27 +182,27 @@ public:
     // String types.
     arrow20::Status Visit(const arrow20::StringType& /*type*/) override
     {
-        return ParseStringLikeArray<arrow20::StringArray>();
+        return VisitStringLike<arrow20::StringArray>();
     }
 
     arrow20::Status Visit(const arrow20::LargeStringType& /*type*/) override
     {
-        return ParseStringLikeArray<arrow20::LargeStringArray>();
+        return VisitStringLike<arrow20::LargeStringArray>();
     }
 
     arrow20::Status Visit(const arrow20::BinaryType& /*type*/) override
     {
-        return ParseStringLikeArray<arrow20::BinaryArray>();
+        return VisitStringLike<arrow20::BinaryArray>();
     }
 
     arrow20::Status Visit(const arrow20::LargeBinaryType& /*type*/) override
     {
-        return ParseStringLikeArray<arrow20::LargeBinaryArray>();
+        return VisitStringLike<arrow20::LargeBinaryArray>();
     }
 
     arrow20::Status Visit(const arrow20::FixedSizeBinaryType& /*type*/) override
     {
-        return ParseStringLikeArray<arrow20::FixedSizeBinaryArray>();
+        return VisitStringLike<arrow20::FixedSizeBinaryArray>();
     }
 
     // Boolean type.
@@ -830,14 +219,14 @@ public:
 
     arrow20::Status Visit(const arrow20::Decimal128Type& type) override
     {
-        return ParseStringLikeArray<arrow20::Decimal128Array>([&] (TStringBuf value, i64 columnId) {
+        return ParseStringLike<arrow20::Decimal128Array>([&] (TStringBuf value, i64 columnId) {
             return MakeDecimalBinaryValue<TDecimal::TValue128>(value, columnId, type.precision());
         });
     }
 
     arrow20::Status Visit(const arrow20::Decimal256Type& type) override
     {
-        return ParseStringLikeArray<arrow20::Decimal256Array>([&] (TStringBuf value, i64 columnId) {
+        return ParseStringLike<arrow20::Decimal256Array>([&] (TStringBuf value, i64 columnId) {
             return MakeDecimalBinaryValue<TDecimal::TValue256>(value, columnId, type.precision());
         });
     }
@@ -1009,7 +398,7 @@ private:
     }
 
     template <typename ArrayType>
-    arrow20::Status ParseStringLikeArray(auto makeUnversionedValueFunc)
+    arrow20::Status ParseStringLike(auto makeUnversionedValueFunc)
     {
         auto array = std::static_pointer_cast<ArrayType>(Array_);
         YT_VERIFY(array->length() <= std::ssize(*RowValues_));
@@ -1033,18 +422,31 @@ private:
     }
 
     template <typename ArrayType>
-    arrow20::Status ParseStringLikeArray()
+    arrow20::Status VisitStringLike()
     {
-        // Note that MakeUnversionedValue actually has third argument in its signature,
-        // which leads to a "too few arguments" in the point of its invocation if we try to pass
-        // it directly to ParseStringLikeArray.
-        return ParseStringLikeArray<ArrayType>([this] (TStringBuf value, i64 columnId) {
-            if (HasYsonTypeInMetadata(SchemaField_)) {
-                ValidateYsonValue(value);
-                return MakeUnversionedAnyValue(value, columnId);
-            } else {
-                return MakeUnversionedStringValue(value, columnId);
-            }
+        if ((!ColumnType_ || *ColumnType_ == ESimpleLogicalValueType::Any) &&
+            HasYsonTypeInMetadata(SchemaField_))
+        {
+            return ParseYson<ArrayType>();
+        } else {
+            return ParseString<ArrayType>();
+        }
+    }
+
+    template <typename ArrayType>
+    arrow20::Status ParseYson()
+    {
+        return ParseStringLike<ArrayType>([] (TStringBuf value, i64 columnId) {
+            ValidateYsonValue(value);
+            return MakeUnversionedAnyValue(value, columnId);
+        });
+    }
+
+    template <typename ArrayType>
+    arrow20::Status ParseString()
+    {
+        return ParseStringLike<ArrayType>([] (TStringBuf value, i64 columnId) {
+            return MakeUnversionedStringValue(value, columnId);
         });
     }
 
@@ -1276,31 +678,31 @@ public:
     arrow20::Status Visit(const arrow20::StringType& type) override
     {
         CheckArrowTypeMatch(YTType_->AsSimpleTypeRef().GetElement(), type.type_name(), Array_->type());
-        return ParseStringLikeArray<arrow20::StringArray>();
+        return VisitStringLike<arrow20::StringArray>();
     }
 
     arrow20::Status Visit(const arrow20::LargeStringType& type) override
     {
         CheckArrowTypeMatch(YTType_->AsSimpleTypeRef().GetElement(), type.type_name(), Array_->type());
-        return ParseStringLikeArray<arrow20::LargeStringArray>();
+        return VisitStringLike<arrow20::LargeStringArray>();
     }
 
     arrow20::Status Visit(const arrow20::BinaryType& type) override
     {
         CheckArrowTypeMatch(YTType_->AsSimpleTypeRef().GetElement(), type.type_name(), Array_->type());
-        return ParseStringLikeArray<arrow20::BinaryArray>();
+        return VisitStringLike<arrow20::BinaryArray>();
     }
 
     arrow20::Status Visit(const arrow20::LargeBinaryType& type) override
     {
         CheckArrowTypeMatch(YTType_->AsSimpleTypeRef().GetElement(), type.type_name(), Array_->type());
-        return ParseStringLikeArray<arrow20::LargeBinaryArray>();
+        return VisitStringLike<arrow20::LargeBinaryArray>();
     }
 
     arrow20::Status Visit(const arrow20::FixedSizeBinaryType& type) override
     {
         CheckArrowTypeMatch(YTType_->AsSimpleTypeRef().GetElement(), type.type_name(), Array_->type());
-        return ParseStringLikeArray<arrow20::FixedSizeBinaryArray>();
+        return VisitStringLike<arrow20::FixedSizeBinaryArray>();
     }
 
     // Boolean types.
@@ -1339,14 +741,14 @@ public:
 
     arrow20::Status Visit(const arrow20::Decimal128Type& type) override
     {
-        return ParseStringLikeArray<arrow20::Decimal128Array>([&] (TStringBuf value) {
+        return ParseStringLike<arrow20::Decimal128Array>([&] (TStringBuf value) {
             WriteDecimalBinary<TDecimal::TValue128>(value, type.precision());
         });
     }
 
     arrow20::Status Visit(const arrow20::Decimal256Type& type) override
     {
-        return ParseStringLikeArray<arrow20::Decimal256Array>([&] (TStringBuf value) {
+        return ParseStringLike<arrow20::Decimal256Array>([&] (TStringBuf value) {
             WriteDecimalBinary<TDecimal::TValue256>(value, type.precision());
         });
     }
@@ -1401,22 +803,45 @@ private:
     }
 
     template <typename ArrayType>
-    arrow20::Status ParseStringLikeArray()
+    arrow20::Status VisitStringLike()
     {
-        return ParseStringLikeArray<ArrayType>([&] (TStringBuf value) {
+        if (YTType_->AsSimpleTypeRef().GetElement() == ESimpleLogicalValueType::Any &&
+            HasYsonTypeInMetadata(SchemaField_))
+        {
+            return ParseYson<ArrayType>();
+        } else {
+            return ParseString<ArrayType>();
+        }
+    }
+
+    template <typename ArrayType>
+    arrow20::Status ParseYson()
+    {
+        return ParseStringLike<ArrayType>([&] (TStringBuf value) {
+            ValidateYsonValue(value);
+            TMemoryInput input(value);
+            NYson::TYsonPullParser parser(&input, NYson::EYsonType::Node);
+            parser.TransferComplexValue(Writer_);
+        });
+    }
+
+    template <typename ArrayType>
+    arrow20::Status ParseString()
+    {
+        return ParseStringLike<ArrayType>([&] (TStringBuf value) {
             Writer_->WriteBinaryString(value);
         });
     }
 
     template <typename ArrayType>
-    arrow20::Status ParseStringLikeArray(auto writeStringValue)
+    arrow20::Status ParseStringLike(auto writeValue)
     {
         auto array = std::static_pointer_cast<ArrayType>(Array_);
         if (array->IsNull(RowIndex_)) {
             Writer_->WriteEntity();
         } else {
             auto element = array->GetView(RowIndex_);
-            writeStringValue(TStringBuf(element.data(), element.size()));
+            writeValue(TStringBuf(element.data(), element.size()));
         }
         return arrow20::Status::OK();
     }
@@ -1975,12 +1400,29 @@ enum class EListenerState
     Empty,
 };
 
+////////////////////////////////////////////////////////////////////////////////
+
+IColumnarValueConsumer* GetColumnarConsumerOrThrow(IValueConsumer* consumer)
+{
+    ValidateArrowColumnarSchema(consumer->GetSchema());
+
+    auto* columnarConsumer = dynamic_cast<IColumnarValueConsumer*>(consumer);
+    if (!columnarConsumer) {
+        THROW_ERROR_EXCEPTION("Consumer does not support columnar Arrow batches");
+    }
+
+    return columnarConsumer;
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
 class TListener
     : public arrow20::ipc::Listener
 {
 public:
-    explicit TListener(IValueConsumer* valueConsumer, TArrowParserOptions options)
-        : Consumer_(valueConsumer)
+    TListener(IValueConsumer* consumer, TArrowParserOptions options)
+        : Consumer_(consumer)
+        , ColumnarConsumer_(options.UseColumnarBatch ? GetColumnarConsumerOrThrow(consumer) : nullptr)
         , Options_(std::move(options))
     { }
 
@@ -1993,6 +1435,15 @@ public:
     arrow20::Status OnRecordBatchDecoded(std::shared_ptr<arrow20::RecordBatch> batch) override
     {
         CurrentState_ = EListenerState::RecordBatch;
+
+        if (ColumnarConsumer_) {
+            ColumnarConsumer_->Write(ConvertArrowColumnarBatch(
+                batch,
+                ColumnarConsumer_->GetSchema(),
+                ColumnarConsumer_->GetNameTable(),
+                Options_));
+            return arrow20::Status::OK();
+        }
 
         struct TArrowParserTag
         { };
@@ -2071,6 +1522,7 @@ public:
 
 private:
     IValueConsumer* const Consumer_;
+    IColumnarValueConsumer* const ColumnarConsumer_;
     const TArrowParserOptions Options_;
 
     EListenerState CurrentState_ = EListenerState::InProgress;
@@ -2096,7 +1548,7 @@ class TLimitingArrowMemoryPool
     : public arrow20::MemoryPool
 {
 public:
-    explicit TLimitingArrowMemoryPool(int64_t maxSingleAllocationBytes)
+    explicit TLimitingArrowMemoryPool(i64 maxSingleAllocationBytes)
         : MaxSingleAllocationBytes_(maxSingleAllocationBytes)
     { }
 
@@ -2146,7 +1598,7 @@ public:
     }
 
 private:
-    const int64_t MaxSingleAllocationBytes_;
+    const i64 MaxSingleAllocationBytes_;
 };
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -2155,7 +1607,7 @@ class TArrowParser
     : public IParser
 {
 public:
-    explicit TArrowParser(IValueConsumer* valueConsumer, TArrowParserOptions options = {})
+    TArrowParser(IValueConsumer* valueConsumer, TArrowParserOptions options)
         : Listener_(std::make_shared<TListener>(valueConsumer, options))
         , Options_(std::move(options))
         , MemoryPool_(Options_.MaxAllocationBytes.value_or(std::numeric_limits<int64_t>::max()))
@@ -2212,6 +1664,13 @@ public:
     }
 
 private:
+    const std::shared_ptr<TListener> Listener_;
+    const TArrowParserOptions Options_;
+
+    TLimitingArrowMemoryPool MemoryPool_;
+    std::shared_ptr<arrow20::ipc::StreamDecoder> Decoder_;
+    EListenerState LastState_ = EListenerState::Empty;
+
     std::shared_ptr<arrow20::ipc::StreamDecoder> MakeDecoder()
     {
         arrow20::ipc::IpcReadOptions ipcOptions;
@@ -2220,18 +1679,12 @@ private:
             // Limit the number of variadic buffers per BinaryView column.
             // A crafted IPC stream can declare a huge variadic_buffer_count, causing
             // std::vector<shared_ptr<Buffer>>::resize() to allocate via operator new
-            // (not the memory pool). Cap at MaxAllocationBytes / sizeof(shared_ptr<Buffer>).
+            // (not the memory pool).
             ipcOptions.max_variadic_buffer_count =
                 *Options_.MaxAllocationBytes / static_cast<int64_t>(sizeof(std::shared_ptr<arrow20::Buffer>));
         }
         return std::make_shared<arrow20::ipc::StreamDecoder>(Listener_, ipcOptions);
     }
-
-    const std::shared_ptr<TListener> Listener_;
-    const TArrowParserOptions Options_;
-    TLimitingArrowMemoryPool MemoryPool_;
-    std::shared_ptr<arrow20::ipc::StreamDecoder> Decoder_;
-    EListenerState LastState_ = EListenerState::Empty;
 };
 
 } // namespace
@@ -2240,7 +1693,7 @@ private:
 
 std::unique_ptr<IParser> CreateParserForArrow(IValueConsumer* consumer, const TArrowParserOptions& options)
 {
-    return std::make_unique<TArrowParser>(consumer, std::move(options));
+    return std::make_unique<TArrowParser>(consumer, options);
 }
 
 ////////////////////////////////////////////////////////////////////////////////

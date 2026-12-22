@@ -14,41 +14,46 @@ class TPortionToMerge {
 private:
     YDB_READONLY_DEF(std::shared_ptr<NArrow::TGeneralContainer>, Batch);
     YDB_READONLY_DEF(std::shared_ptr<NArrow::TColumnFilter>, Filter);
+    YDB_READONLY_DEF(ISnapshotSchema::TPtr, Schema);
 
 public:
-    TPortionToMerge(const std::shared_ptr<NArrow::TGeneralContainer>& batch, const std::shared_ptr<NArrow::TColumnFilter>& filter)
+    TPortionToMerge(const std::shared_ptr<NArrow::TGeneralContainer>& batch, const std::shared_ptr<NArrow::TColumnFilter>& filter,
+        const ISnapshotSchema::TPtr& schema)
         : Batch(batch)
         , Filter(filter)
+        , Schema(schema)
     {
     }
 };
 
 class ISubsetToMerge {
 private:
-    virtual std::vector<TPortionToMerge> DoBuildPortionsToMerge(const TConstructionContext& context, const std::set<ui32>& seqDataColumnIds,
-        const std::shared_ptr<TFilteredSnapshotSchema>& resultFiltered, const THashSet<ui64>& usedPortionIds,
-        const bool useDeletionFilter) const = 0;
+    virtual TConclusion<std::vector<TPortionToMerge>> DoBuildPortionsToMerge(const TConstructionContext& context,
+        const std::set<ui32>& seqDataColumnIds, const std::shared_ptr<TFilteredSnapshotSchema>& resultFiltered,
+        const THashSet<ui64>& usedPortionIds, const bool useDeletionFilter) const = 0;
 
 protected:
     const std::shared_ptr<TGranuleMeta> GranuleMeta;
+    const bool HasDeletions;
     const NGranule::NPortionsIndex::TPortionsIndex::TPortionsSnapshot PortionsIndexSnapshot;
-    std::shared_ptr<NArrow::TColumnFilter> BuildPortionFilter(const std::optional<NKikimr::NOlap::TGranuleShardingInfo>& shardingActual,
-        const std::shared_ptr<NArrow::TGeneralContainer>& batch, const TPortionInfo& pInfo, const THashSet<ui64>& portionsInUsage,
-        const bool useDeletionFilter) const;
+    TConclusion<std::shared_ptr<NArrow::TColumnFilter>> BuildPortionFilter(
+        const std::optional<NKikimr::NOlap::TGranuleShardingInfo>& shardingActual, const std::shared_ptr<NArrow::TGeneralContainer>& batch,
+        const TPortionInfo& pInfo, const THashSet<ui64>& portionsInUsage, const bool useDeletionFilter) const;
 
 public:
-    ISubsetToMerge(
-        const std::shared_ptr<TGranuleMeta>& granule, const NGranule::NPortionsIndex::TPortionsIndex::TPortionsSnapshot& portionsIndexSnapshot)
+    ISubsetToMerge(const std::shared_ptr<TGranuleMeta>& granule, const bool hasDeletions,
+        const NGranule::NPortionsIndex::TPortionsIndex::TPortionsSnapshot& portionsIndexSnapshot)
         : GranuleMeta(granule)
+        , HasDeletions(hasDeletions)
         , PortionsIndexSnapshot(portionsIndexSnapshot)
     {
-        AFL_VERIFY(GranuleMeta);
-        AFL_VERIFY(PortionsIndexSnapshot);
+        YDB_LOG_VERIFY(GranuleMeta);
+        YDB_LOG_VERIFY(!HasDeletions || PortionsIndexSnapshot);
     }
 
     virtual ~ISubsetToMerge() = default;
 
-    std::vector<TPortionToMerge> BuildPortionsToMerge(const TConstructionContext& context, const std::set<ui32>& seqDataColumnIds,
+    TConclusion<std::vector<TPortionToMerge>> BuildPortionsToMerge(const TConstructionContext& context, const std::set<ui32>& seqDataColumnIds,
         const std::shared_ptr<TFilteredSnapshotSchema>& resultFiltered, const THashSet<ui64>& usedPortionIds,
         const bool useDeletionFilter) const {
         return DoBuildPortionsToMerge(context, seqDataColumnIds, resultFiltered, usedPortionIds, useDeletionFilter);
@@ -62,14 +67,14 @@ private:
     using TBase = ISubsetToMerge;
     TReadPortionInfoWithBlobs ReadPortion;
 
-    virtual std::vector<TPortionToMerge> DoBuildPortionsToMerge(const TConstructionContext& context, const std::set<ui32>& seqDataColumnIds,
-        const std::shared_ptr<TFilteredSnapshotSchema>& resultFiltered, const THashSet<ui64>& usedPortionIds,
-        const bool useDeletionFilter) const override;
+    virtual TConclusion<std::vector<TPortionToMerge>> DoBuildPortionsToMerge(const TConstructionContext& context,
+        const std::set<ui32>& seqDataColumnIds, const std::shared_ptr<TFilteredSnapshotSchema>& resultFiltered,
+        const THashSet<ui64>& usedPortionIds, const bool useDeletionFilter) const override;
 
 public:
-    TReadPortionToMerge(TReadPortionInfoWithBlobs&& rPortion, const std::shared_ptr<TGranuleMeta>& granuleMeta,
+    TReadPortionToMerge(TReadPortionInfoWithBlobs&& rPortion, const std::shared_ptr<TGranuleMeta>& granuleMeta, const bool hasDeletions,
         const NGranule::NPortionsIndex::TPortionsIndex::TPortionsSnapshot& portionsIndexSnapshot)
-        : TBase(granuleMeta, portionsIndexSnapshot)
+        : TBase(granuleMeta, hasDeletions, portionsIndexSnapshot)
         , ReadPortion(std::move(rPortion))
     {
     }
@@ -88,15 +93,15 @@ private:
     using TBase = ISubsetToMerge;
     std::vector<TWritePortionInfoWithBlobsResult> WritePortions;
 
-    virtual std::vector<TPortionToMerge> DoBuildPortionsToMerge(const TConstructionContext& context, const std::set<ui32>& seqDataColumnIds,
-        const std::shared_ptr<TFilteredSnapshotSchema>& resultFiltered, const THashSet<ui64>& usedPortionIds,
-        const bool useDeletionFilter) const override;
+    virtual TConclusion<std::vector<TPortionToMerge>> DoBuildPortionsToMerge(const TConstructionContext& context,
+        const std::set<ui32>& seqDataColumnIds, const std::shared_ptr<TFilteredSnapshotSchema>& resultFiltered,
+        const THashSet<ui64>& usedPortionIds, const bool useDeletionFilter) const override;
 
     virtual ui64 GetColumnMaxChunkMemory() const override;
 
 public:
     TWritePortionsToMerge(std::vector<TWritePortionInfoWithBlobsResult>&& portions, const std::shared_ptr<TGranuleMeta>& granuleMeta,
-        const NGranule::NPortionsIndex::TPortionsIndex::TPortionsSnapshot& portionsIndexSnapshot);
+        const bool hasDeletions, const NGranule::NPortionsIndex::TPortionsIndex::TPortionsSnapshot& portionsIndexSnapshot);
 };
 
 }   // namespace NKikimr::NOlap::NCompaction

@@ -84,7 +84,7 @@ public:
     {}
 
     void Bootstrap(const TActorContext& ctx) {
-        ctx.Send(KeeperId, new TEvIncrHugeInit(VDiskId, Owner, 0));
+        ctx.Send(KeeperId, NActors::NewEvent<TEvIncrHugeInit>(VDiskId, Owner, 0));
 
         Become(&TTestActorConcurrent::StateFunc);
     }
@@ -292,7 +292,7 @@ public:
         memcpy(meta.RawU64, logoBlobId.GetRaw(), 3 * sizeof(ui64));
 
         // send request
-        ctx.Send(KeeperId, new TEvIncrHugeWrite(Owner, lsn, meta, TString(data), std::make_unique<TPayload>(lsn, logoBlobId)));
+        ctx.Send(KeeperId, NActors::NewEvent<TEvIncrHugeWrite>(Owner, lsn, meta, TString(data), std::make_unique<TPayload>(lsn, logoBlobId)));
 
         YDB_LOG_DEBUG_CTX_COMP(ctx, NActorsServices::TEST, "Sent Write",
             {"logoBlobId", logoBlobId},
@@ -348,7 +348,7 @@ public:
         std::advance(it, Rng() % State.ConfirmedState.size());
 
         // send request
-        ctx.Send(KeeperId, new TEvIncrHugeRead(Owner, it->first, 0, 0), 0, State.Lsn);
+        ctx.Send(KeeperId, NActors::NewEvent<TEvIncrHugeRead>(Owner, it->first, 0, 0), 0, State.Lsn);
 
         // store request info
         State.InFlightReads.emplace(State.Lsn, it->second);
@@ -388,7 +388,7 @@ public:
         std::advance(it, Rng() % State.ConfirmedState.size());
 
         // send request to keeper
-        ctx.Send(KeeperId, new TEvIncrHugeDelete(Owner, State.Lsn++, {it->first}), 0, it->first);
+        ctx.Send(KeeperId, NActors::NewEvent<TEvIncrHugeDelete>(Owner, State.Lsn++, TVector<TIncrHugeBlobId>{it->first}), 0, it->first);
         YDB_LOG_DEBUG_CTX_COMP(ctx, NActorsServices::TEST, "Sent Delete",
             {"id", it->first},
             {"numReq", GetNumRequestsInFlight()});

@@ -1,6 +1,7 @@
 #include "hive_impl.h"
 
 #include <library/cpp/json/json_value.h>
+#include <library/cpp/html/pcdata/pcdata.h>
 #include <google/protobuf/text_format.h>
 #include <util/string/strip.h>
 
@@ -190,6 +191,9 @@ TString GetResourceValuesText(const TTabletInfo& tablet) {
                    GetBytesPerSecond(values.Network),
                    Find(allowedMetricIds, NKikimrTabletBase::TMetrics::kNetworkFieldNumber) == allowedMetricIds.end()),
                resource == NMetrics::EResource::Network);
+    if (!values.NamedResources.Empty()) {
+        str << ",&nbsp;" << EncodeHtmlPcdata(values.NamedResources.ToString());
+    }
     str << ')';
     return str.Str();
 }
@@ -489,12 +493,12 @@ TString GetTypesHtml(const std::set<TTabletTypes::EType>& typesToShow, const std
         auto shortTypeName = GetTabletTypeShortName(type);
         auto longTypeName = TTabletTypes::TypeToStr(type);
         if (it == tabletLimits.end() || it->second.GetMaxCount() > 0) {
-            str << "<span class='box' title='" << longTypeName
-                << "' onclick='changeDefaultTabletLimit(this, \"" << shortTypeName
+            str << "<span data-tablet-type='" << static_cast<ui32>(type) << "' class='box' title='" << longTypeName
+                << "' onclick='changeDefaultTabletLimit(this, \"" << static_cast<ui32>(type)
                 << ":0\", \"" << longTypeName << "\")'>";
         } else {
-            str << "<span class='box box-disabled' title='" << longTypeName
-                << "' onclick='changeDefaultTabletLimit(this, \"" << shortTypeName
+            str << "<span data-tablet-type='" << static_cast<ui32>(type) << "' class='box box-disabled' title='" << longTypeName
+                << "' onclick='changeDefaultTabletLimit(this, \"" << static_cast<ui32>(type)
                 << ":" << TNodeInfo::MAX_TABLET_COUNT_DEFAULT_VALUE << "\", \"" << longTypeName << "\")'>";
         }
         str << shortTypeName;

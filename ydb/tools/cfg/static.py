@@ -950,6 +950,9 @@ class StaticConfigGenerator(object):
         if self.__cluster_details.s3_proxy_resolver_config is not None:
             normalized_config["s3_proxy_resolver_config"] = self.__cluster_details.s3_proxy_resolver_config
 
+        if self.__cluster_details.resource_path_prefix_mapping is not None:
+            normalized_config["resource_path_prefix_mapping"] = self.__cluster_details.resource_path_prefix_mapping
+
         if not utils.need_generate_bs_config(self.__cluster_details.blob_storage_config):
             normalized_config["blob_storage_config"] = self.__cluster_details.blob_storage_config
         else:
@@ -1779,6 +1782,11 @@ class StaticConfigGenerator(object):
         ss_cfg = domains_cfg.StateStorage.add(SSId=ssid)
         n_to_select = ss.get("n_to_select", self.__n_to_select)
         ss_cfg.Ring.NToSelect = n_to_select
+        if ss.get("use_ring_index_for_node_selection", False):
+            raise RuntimeError(
+                "Changing replica selection in state_storages requires a staged ring group migration. "
+                "Use StateStorage SelfHeal or configure a new write-only ring group."
+            )
         if n_to_select % 2 != 1:
             raise RuntimeError("Invalid n to select %d, should be odd!" % n_to_select)
         return ss_cfg
@@ -1791,6 +1799,8 @@ class StaticConfigGenerator(object):
         by_node_id_index = {node.node_id: node for node in self.__cluster_details.hosts}
         already_appear = set()
         for ring in ss.get("rings", []):
+            if "use_ring_index_for_node_selection" in ring:
+                raise RuntimeError("use_ring_index_for_node_selection must be set on the ring group")
             ring_cfg = ss_cfg.Ring.Ring.add()
             this_ring_racks = set()
             node_ids = ring.get("node_ids", [])

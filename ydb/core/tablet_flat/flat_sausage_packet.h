@@ -5,8 +5,6 @@
 #include "flat_sausage_gut.h"
 #include "util_fmt_abort.h"
 
-#include <atomic>
-
 namespace NKikimr {
 namespace NPageCollection {
 
@@ -14,14 +12,23 @@ namespace NPageCollection {
     public:
         TPageCollection() = delete;
 
-        TPageCollection(TLargeGlobId largeGlobId, TSharedData raw)
-            : LargeGlobId(largeGlobId)
-            , Meta(std::move(raw), LargeGlobId.Group)
+        TPageCollection(const TPageCollectionId& id, TSharedData raw)
+            : LargeGlobId(id.LargeGlobId)
+            , Meta(std::move(raw), id.DataGroup)
             , SkippedInMeta(Meta.SkippedPages())
         {
-            if (!Meta.Raw || LargeGlobId.Bytes != Meta.Raw.size() || LargeGlobId.Group == TLargeGlobId::InvalidGroup) {
-                Y_TABLET_ERROR("Invalid TLargeGlobId of page collection meta blob");
+            if (!Meta.Raw
+                || LargeGlobId.Bytes != Meta.Raw.size()
+                || LargeGlobId.Group == TLargeGlobId::InvalidGroup
+                || id.DataGroup == TLargeGlobId::InvalidGroup)
+            {
+                Y_TABLET_ERROR("Invalid page collection id");
             }
+        }
+
+        TPageCollectionId GetId() const noexcept
+        {
+            return {LargeGlobId, Meta.Group};
         }
 
         const TLogoBlobID& Label() const noexcept override
@@ -79,19 +86,31 @@ namespace NPageCollection {
             return Meta.GetLocation(pageId);
         }
 
+        std::pair<NTable::NPage::TPageOffset, NTable::NPage::EPage> GetPageOffsetAndType(
+            ui32 pageId) const override
+        {
+            return Meta.GetPageOffsetAndType(pageId);
+        }
+
+        TPageLocation CompleteLocation(
+            ui32 pageId,
+            NTable::NPage::TPageOffset offset,
+            NTable::NPage::EPage type) const override
+        {
+            return Meta.CompleteLocation(pageId, offset, type);
+        }
+
         size_t BackingSize() const noexcept override
         {
             return Meta.BackingSize();
         }
 
-        bool SkipBTreeIndexV1Shadow() const noexcept override
-        {
-            return SkipBTreeIndexV1Shadow_.load(std::memory_order_relaxed);
+        ui64 GetMetadataMemoryUsage() const noexcept override {
+            return sizeof(TPageCollection) - sizeof(TMeta) + Meta.GetMemoryUsage();
         }
 
-        void SetSkipBTreeIndexV1Shadow(bool v) const noexcept override
-        {
-            SkipBTreeIndexV1Shadow_.store(v, std::memory_order_relaxed);
+        const TSharedData& GetMetadataBuffer() const noexcept override {
+            return Meta.Raw;
         }
 
         template<typename TContainer>
@@ -108,16 +127,12 @@ namespace NPageCollection {
         const TLargeGlobId LargeGlobId;
         const TMeta Meta;
         const ui32 SkippedInMeta;
-        // Set before the collection is handed to the shared cache; read afterwards by cache actors
-        mutable std::atomic<bool> SkipBTreeIndexV1Shadow_ = false;
     };
 
     /// Page-index TPageOffset to satisfy forward cache
     class TOuterPageCollection : public TPageCollection {
     public:
-        TOuterPageCollection(TLargeGlobId largeGlobId, TSharedData raw)
-            : TPageCollection(std::move(largeGlobId), std::move(raw))
-        {}
+        using TPageCollection::TPageCollection;
 
         NTable::NPage::TPageLocation GetLocation(ui32 pageId) const override
         {
@@ -126,6 +141,18 @@ namespace NPageCollection {
                 pageId, info.Size,
                 static_cast<NTable::NPage::EPage>(info.Type),
                 Meta.GetPageChecksum(pageId));
+        }
+
+        std::pair<NTable::NPage::TPageOffset, NTable::NPage::EPage> GetPageOffsetAndType(
+            ui32 pageId) const override
+        {
+            Y_ENSURE(
+                pageId < Meta.TotalPages(),
+                "Requested page " << pageId << " out of " << Meta.TotalPages() << " total pages");
+            return {
+                NTable::NPage::TPageOffset::FromPageIndex(pageId),
+                static_cast<NTable::NPage::EPage>(Meta.GetPageType(pageId)),
+            };
         }
     };
 }

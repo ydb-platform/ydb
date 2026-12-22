@@ -57,7 +57,7 @@ namespace NKikimr {
                 {"shredGeneration", ShredGeneration},
                 {"lsn", ShredCtx->Lsn});
             if (!ChunksToShred.empty()) {
-                Send(ShredCtx->HugeKeeperId, new TEvHugeShredNotify({ChunksToShred.begin(), ChunksToShred.end()}));
+                Send(ShredCtx->HugeKeeperId, NActors::NewEvent<TEvHugeShredNotify>(std::vector<TChunkIdx>{ChunksToShred.begin(), ChunksToShred.end()}));
             }
             CheckIfDone();
         }
@@ -75,10 +75,10 @@ namespace NKikimr {
                 {"marker", "BSSV06"},
                 {"VDiskLogPrefix", ShredCtx->VCtx->VDiskLogPrefix},
                 {"actorId", SelfId()});
-            Send(ShredCtx->DefragId, new TEvHullShredDefrag(ChunksToShred));
-            Send(ShredCtx->HugeKeeperId, new TEvListChunks(ChunksToShred));
-            Send(ShredCtx->SyncLogId, new TEvListChunks(ChunksToShred));
-            Send(ShredCtx->ChunkKeeperId, new TEvListChunks(ChunksToShred));
+            Send(ShredCtx->DefragId, NActors::NewEvent<TEvHullShredDefrag>(ChunksToShred));
+            Send(ShredCtx->HugeKeeperId, NActors::NewEvent<TEvListChunks>(ChunksToShred));
+            Send(ShredCtx->SyncLogId, NActors::NewEvent<TEvListChunks>(ChunksToShred));
+            Send(ShredCtx->ChunkKeeperId, NActors::NewEvent<TEvListChunks>(ChunksToShred));
             RepliesPending = 3;
             SnapshotProcessed = false;
             DefragCompleted = false;
@@ -109,7 +109,7 @@ namespace NKikimr {
             update(msg->ChunksChunkKeeper, EChunkType::CHUNK_KEEPER);
 
             if (!--RepliesPending) {
-                Send(ShredCtx->SkeletonId, new TEvTakeHullSnapshot(true));
+                Send(ShredCtx->SkeletonId, NActors::NewEvent<TEvTakeHullSnapshot>(true));
             }
         }
 
@@ -240,7 +240,7 @@ namespace NKikimr {
                 Send(ShredCtx->SkeletonId, TEvCompactVDisk::Create(EHullDbType::Barriers,
                     std::exchange(TablesToCompactBarriers, {})));
             } else {
-                TActivationContext::Schedule(TDuration::Minutes(1), new IEventHandle(TEvents::TSystem::Wakeup, 0,
+                TActivationContext::Schedule(TDuration::Minutes(1), IEventHandle::Create(TEvents::TSystem::Wakeup, 0,
                     SelfId(), TActorId(), nullptr, 0));
             }
         }
@@ -326,7 +326,7 @@ namespace NKikimr {
                     }
                 }
             }
-            Send(ev->Sender, new NMon::TEvHttpInfoRes(s.Str(), ev->Get()->SubRequestId));
+            Send(ev->Sender, NActors::NewEvent<NMon::TEvHttpInfoRes>(s.Str(), ev->Get()->SubRequestId));
         }
 
         void PassAway() override {
@@ -337,9 +337,9 @@ namespace NKikimr {
                 {"status", Status},
                 {"errorReason", ErrorReason},
                 {"chunksShredded", ChunksShredded});
-            Send(Sender, new NPDisk::TEvShredVDiskResult(ShredCtx->PDiskCtx->Dsk->Owner,
+            Send(Sender, NActors::NewEvent<NPDisk::TEvShredVDiskResult>(ShredCtx->PDiskCtx->Dsk->Owner,
                 ShredCtx->PDiskCtx->Dsk->OwnerRound, ShredGeneration, Status, std::move(ErrorReason)), 0, Cookie);
-            Send(ShredCtx->SkeletonId, new TEvents::TEvGone);
+            Send(ShredCtx->SkeletonId, NActors::NewEvent<TEvents::TEvGone>());
             TActorBootstrapped::PassAway();
         }
 

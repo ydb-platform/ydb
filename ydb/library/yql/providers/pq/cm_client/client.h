@@ -361,6 +361,7 @@ struct TCreateReadRuleOptions {
 
     // Read all data in this cluster or use 'all original' read rule type.
     FLUENT_SETTING(TString, MirrorToCluster);
+    FLUENT_SETTING_OPTIONAL(ui64, ReadFromTimestampSec);
 };
 
 struct TGrantPermissionsOptions {

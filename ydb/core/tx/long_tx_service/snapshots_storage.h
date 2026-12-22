@@ -12,10 +12,15 @@ class IImmutableSnapshotRegistry;
 
 namespace NLongTxService {
 
+// Shared age boundary for snapshot promotion and new explicit registrations.
+ui64 PromotionCutoffStep(TInstant now, TDuration promotionTime);
+
 struct TLocalSnapshotInfo {
     TRowVersion Snapshot;
     NActors::TActorId SessionActorId;
     TVector<NKikimr::TTableId> TableIds;
+    // For local monitoring only. Snapshot exchange uses TRemoteSnapshotInfo.
+    TString SessionId;
     std::shared_ptr<std::atomic<bool>> AliveFlag = nullptr;
 
     TLocalSnapshotInfo() = delete;
@@ -23,10 +28,12 @@ struct TLocalSnapshotInfo {
     TLocalSnapshotInfo(
         const TRowVersion& snapshot,
         const NActors::TActorId& sessionActorId,
-        TVector<NKikimr::TTableId> tableIds)
+        TVector<NKikimr::TTableId> tableIds,
+        TString sessionId = {})
         : Snapshot(snapshot)
         , SessionActorId(sessionActorId)
         , TableIds(std::move(tableIds))
+        , SessionId(std::move(sessionId))
         , AliveFlag(std::make_shared<std::atomic<bool>>(true))
     {}
 
@@ -60,7 +67,7 @@ struct TRemoteSnapshotInfo {
 
 class TLocalSnapshotsStorage : public TThrRefBase {
 public:
-    void Insert(TLocalSnapshotInfo snapshot);
+    bool Insert(TLocalSnapshotInfo snapshot);
     void CleanExpired();
     void Clear();
 

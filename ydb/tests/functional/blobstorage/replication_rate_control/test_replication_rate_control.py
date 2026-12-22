@@ -180,8 +180,14 @@ def set_replication_rate(client, config, value):
 
 
 def read_counter(node, sensor_name):
-    url = "http://{}:{}/counters/json".format(node.host, node.mon_port)
+    url = "http://{}:{}/counters/counters=vdisks_extended/json".format(node.host, node.mon_port)
     with urlopen(url, timeout=30) as response:
+        if response.status == 204:
+            logger.warning(
+                "no sensors on the vdisks_extended service of %s; "
+                "is ExtendedVDiskCounters enabled and the node restarted since?",
+                node.host)
+            return 0
         counters = json.load(response)
     return sum(
         sensor.get("value", 0)
@@ -215,11 +221,13 @@ def wait_for_counter_increase(node, sensor_name, initial_value, timeout=30):
 
 
 def measure_rate(node, sensor_name, duration):
-    started_at = time.monotonic()
     initial_value = read_counter(node, sensor_name)
+    started_at = time.monotonic()
     time.sleep(duration)
     final_value = read_counter(node, sensor_name)
     elapsed = time.monotonic() - started_at
+    logger.info("%s increased from %d to %d bytes over %.2f seconds",
+                sensor_name, initial_value, final_value, elapsed)
     assert final_value > initial_value, "%s did not increase during measurement" % sensor_name
     return (final_value - initial_value) / elapsed
 
@@ -278,7 +286,10 @@ def write_test_data(cluster, table_path):
             table_path,
             partition_id=0,
             kv_pairs=[(key, value) for key in keys[offset:offset + VALUES_PER_REQUEST]],
-            channel=1,
+            # Public channel 2 is MAIN: keep the values as separate blobs.
+            # Channel 1 is INLINE, whose tablet data can be compacted and
+            # collected, leaving too little replication work for both samples.
+            channel=2,
         )
         assert response.operation.status == StatusIds.SUCCESS, response
     return value, keys

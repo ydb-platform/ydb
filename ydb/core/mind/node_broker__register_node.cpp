@@ -19,7 +19,7 @@ public:
         , ScopeId(resolvedEv->Get()->ScopeId)
         , ServicedSubDomain(resolvedEv->Get()->ServicedSubDomain)
         , ResolveError(std::move(resolvedEv->Get()->Error))
-        , ImplicitPileName(std::move(resolvedEv->Get()->ImplicitPileName))
+        , BridgeInfo(std::move(resolvedEv->Get()->BridgeInfo))
         , NodeId(0)
         , ExtendLease(false)
         , FixNodeId(false)
@@ -57,8 +57,16 @@ public:
 
     void Reply(const TActorContext &ctx) const
     {
-        if (Response->Record.GetStatus().GetCode() == TStatus::OK)
-            Self->FillNodeInfo(Self->Committed.Nodes.at(NodeId), *Response->Record.MutableNode());
+        if (Response->Record.GetStatus().GetCode() == TStatus::OK) {
+            auto *node = Response->Record.MutableNode();
+            Self->FillNodeInfo(Self->Committed.Nodes.at(NodeId), *node);
+            // The node starts interconnect before receiving the pile registry. While preparing or rolling back
+            // bridge mode, an unnamed node may still start without BridgeConfig.
+            if (BridgeInfo && !BridgeInfo->IsImplicit && BridgeInfo->ImplicitPile &&
+                    !node->GetLocation().HasBridgePileName()) {
+                node->MutableLocation()->SetBridgePileName(BridgeInfo->ImplicitPile->Name);
+            }
+        }
 
         YDB_LOG_INFO_CTX(ctx, "TTxRegisterNode: reply",
             {"response", Response->Record.ShortDebugString()});
@@ -140,11 +148,12 @@ public:
             // without bridge mode, the node loses the pile it had while the cluster was prepared for bridge mode; node
             // of the implicit pile may get the name of its pile, or lose it, the pile of the node stays the same then
             TNodeLocation expected = node.Location;
+            const auto *implicitPile = BridgeInfo ? BridgeInfo->ImplicitPile : nullptr;
             if (!bridgeMode) {
                 expected = WithBridgePileName(expected, std::nullopt);
-            } else if (ImplicitPileName && !expected.GetBridgePileName() && loc.GetBridgePileName() == ImplicitPileName) {
-                expected = WithBridgePileName(expected, ImplicitPileName);
-            } else if (ImplicitPileName && expected.GetBridgePileName() == ImplicitPileName && !loc.GetBridgePileName()) {
+            } else if (implicitPile && !expected.GetBridgePileName() && loc.GetBridgePileName() == implicitPile->Name) {
+                expected = WithBridgePileName(expected, implicitPile->Name);
+            } else if (implicitPile && expected.GetBridgePileName() == implicitPile->Name && !loc.GetBridgePileName()) {
                 expected = WithBridgePileName(expected, std::nullopt);
             }
 
@@ -291,7 +300,7 @@ private:
     const NActors::TScopeId ScopeId;
     const TSubDomainKey ServicedSubDomain;
     TString ResolveError;
-    std::optional<TString> ImplicitPileName;
+    TBridgeInfo::TPtr BridgeInfo;
     // the location stored when it changes; it may differ from the requested one in pile name
     std::optional<TNodeLocation> NewLocation;
     TAutoPtr<TEvNodeBroker::TEvRegistrationResponse> Response;

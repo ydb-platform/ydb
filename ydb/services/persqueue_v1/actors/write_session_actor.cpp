@@ -11,16 +11,19 @@
 #include <ydb/library/wilson_ids/wilson.h>
 #include <ydb/core/base/wilson_tracing_control.h>
 #include <ydb/core/persqueue/public/constants.h>
+#include <ydb/core/persqueue/public/utils.h>
 #include <ydb/core/persqueue/public/dataplane/dataplane.h>
 #include <ydb/core/persqueue/public/codecs/pqv1.h>
 #include <ydb/core/persqueue/public/pq_database.h>
 #include <ydb/core/persqueue/public/write_meta/write_meta.h>
+#include <ydb/core/persqueue/public/write_sessions_quoter/quoter.h>
 #include <ydb/core/base/feature_flags.h>
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/persqueue/deferred_publish/constants.h>
 #include <ydb/library/services/services.pb.h>
 #include <ydb/public/lib/deprecated/kicli/kicli.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/proto/accessor.h>
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/codecs.h>
 #include <ydb/core/persqueue/public/config.h>
 #include <ydb/library/persqueue/topic_parser/topic_parser.h>
 #include <google/protobuf/util/time_util.h>
@@ -139,27 +142,6 @@ static const TDuration SOURCEID_UPDATE_PERIOD = TDuration::Hours(1);
 // metering
 static const ui64 WRITE_BLOCK_SIZE = 4_KB;
 
-void FillBatchFieldsFromTopicWriteMessage(
-        const Ydb::Topic::StreamWriteMessage::WriteRequest& writeRequest,
-        const Ydb::Topic::StreamWriteMessage::WriteRequest::MessageData& msg,
-        NKikimrClient::TPersQueuePartitionRequest::TCmdWrite& cmdWrite)
-{
-    if (writeRequest.codec() != static_cast<i32>(Ydb::Topic::CODEC_KAFKA_BATCH)) {
-        return;
-    }
-
-    const auto header = NKafka::ReadKafkaBatchHeader(msg.data());
-    if (!header || header->RecordsCount == 0) {
-        return;
-    }
-
-    const i64 maxSeqNo = msg.seq_no();
-    cmdWrite.SetSeqNo(header->BaseSequence);
-    cmdWrite.SetLogicalMessageCount(static_cast<size_t>(header->RecordsCount));
-    cmdWrite.SetIsBatch(true);
-    cmdWrite.SetMaxSeqNo(maxSeqNo);
-}
-
 //TODO: add here tracking of bytes in/out
 
 
@@ -199,6 +181,8 @@ TWriteSessionActor<Protocol>::TWriteSessionActor(
 {
     Y_ASSERT(Request);
 
+    Authority = Request->GetAuthority();
+
     if (auto value = Request->GetPeerMetaValues(NYdb::YDB_APPLICATION_NAME)) {
         UserAgent = *value;
     }
@@ -209,7 +193,7 @@ TWriteSessionActor<Protocol>::TWriteSessionActor(
 
 template <EProtocol Protocol>
 void TWriteSessionActor<Protocol>::Bootstrap(const TActorContext& ctx) {
-    AFL_ENSURE(Request);
+    YDB_LOG_ENSURE(Request);
 
     Span = NWilson::TSpan(TWilsonTopic::TopicTopLevel, Request->GetWilsonTraceId(), Protocol == EProtocol::PQv1 ? "Topic.WriteSession[migration]" : "Topic.WriteSession");
 
@@ -304,6 +288,10 @@ void TWriteSessionActor<Protocol>::Die(const TActorContext& ctx) {
 
     ctx.Send(GetPQWriteServiceActorID(), new TEvPQProxy::TEvSessionDead(Cookie));
 
+    if (State == ES_WAIT_WRITE_SESSION_QUOTA) {
+        ctx.Send(NPQ::MakeWriteSessionsQuoterId(), new TEvWriteSessionsQuoter::TEvCancel());
+    }
+
     DestroyPartitionWriterCache(ctx);
     if (PartitionChooser) {
         ctx.Send(PartitionChooser,  new TEvents::TEvPoison());
@@ -364,12 +352,12 @@ void TWriteSessionActor<Protocol>::CheckACL(const TActorContext& ctx) {
 
     NACLib::EAccessRights rights = NACLib::EAccessRights::UpdateRow;
 
-    AFL_ENSURE(ACL);
+    YDB_LOG_ENSURE(ACL);
     if (ACL->CheckAccess(rights, *Token)) {
         ACLCheckInProgress = false;
         if (FirstACLCheck) {
             FirstACLCheck = false;
-            DiscoverPartition(ctx);
+            CheckAccountWriteAccess(ctx);
         }
         if (UpdateTokenInProgress && UpdateTokenAuthenticated) {
             UpdateTokenInProgress = false;
@@ -451,7 +439,8 @@ void TWriteSessionActor<Protocol>::Handle(typename TEvWriteInit::TPtr& ev, const
         }
     }
 
-    DiscoveryConverter = TopicsController.GetWriteTopicConverter(topic_path, Request->GetDatabaseName().GetOrElse("/Root"));
+    DiscoveryConverter = TopicsController.GetWriteTopicConverter(topic_path, Request->GetDatabaseName().GetOrElse("/Root"),
+        Protocol == EProtocol::Topic && AppData(ctx)->FeatureFlags.GetEnableRelativePaths());
     if (!DiscoveryConverter->IsValid()) {
         CloseSession(
                 TStringBuilder() << "topic " << topic_path << " could not be recognized: " << DiscoveryConverter->GetReason(),
@@ -478,8 +467,6 @@ void TWriteSessionActor<Protocol>::Handle(typename TEvWriteInit::TPtr& ev, const
     if (!UseDeduplication) {
         LOG_D("Session request Disable deduplication for empty producer id");
     }
-    LogSession(ctx);
-
     if (Request->GetSerializedToken().empty()) { // session without auth
         if (AppData(ctx)->EnforceUserTokenRequirement || AppData(ctx)->PQConfig.GetRequireCredentialsInNewProtocol()) {
             Request->ReplyUnauthenticated("Unauthenticated access is forbidden, please provide credentials");
@@ -615,7 +602,7 @@ void TWriteSessionActor<Protocol>::InitCheckSchema(const TActorContext& ctx, boo
 template <EProtocol Protocol>
 void TWriteSessionActor<Protocol>::Handle(TEvDescribeTopicsResponse::TPtr& ev, const TActorContext& ctx) {
     auto& res = ev->Get()->Result;
-    AFL_ENSURE(res->ResultSet.size() == 1);
+    YDB_LOG_ENSURE(res->ResultSet.size() == 1);
 
     auto& entry = res->ResultSet[0];
     TString errorReason;
@@ -624,16 +611,16 @@ void TWriteSessionActor<Protocol>::Handle(TEvDescribeTopicsResponse::TPtr& ev, c
         CloseSession(processResult.Reason, processResult.ErrorCode, ctx);
         return;
     }
-    AFL_ENSURE(entry.PQGroupInfo); // checked at ProcessMetaCacheTopicResponse()
+    YDB_LOG_ENSURE(entry.PQGroupInfo); // checked at ProcessMetaCacheTopicResponse()
     PQGroupInfo = entry.PQGroupInfo;
     const auto& config = PQGroupInfo->Description;
     Chooser = PQGroupInfo->PartitionChooser;
-    AFL_ENSURE(Chooser);
+    YDB_LOG_ENSURE(Chooser);
     PartitionGraph = PQGroupInfo->PartitionGraph;
-    AFL_ENSURE(PartitionGraph);
+    YDB_LOG_ENSURE(PartitionGraph);
 
-    AFL_ENSURE(config.PartitionsSize() > 0);
-    AFL_ENSURE(config.HasPQTabletConfig());
+    YDB_LOG_ENSURE(config.PartitionsSize() > 0);
+    YDB_LOG_ENSURE(config.HasPQTabletConfig());
     InitialPQTabletConfig = config.GetPQTabletConfig();
     if (!DiscoveryConverter->IsValid()) {
         errorReason = Sprintf("Internal server error with topic '%s', Marker# PQ503", DiscoveryConverter->GetPrintableString().c_str());
@@ -661,7 +648,7 @@ void TWriteSessionActor<Protocol>::Handle(TEvDescribeTopicsResponse::TPtr& ev, c
         SetupCounters();
     }
 
-    AFL_ENSURE(entry.SecurityObject);
+    YDB_LOG_ENSURE(entry.SecurityObject);
     ACL.Reset(new TAclWrapper(entry.SecurityObject));
     LOG_I("Session v1 describe result for acl check");
 
@@ -678,16 +665,16 @@ void TWriteSessionActor<Protocol>::Handle(TEvDescribeTopicsResponse::TPtr& ev, c
             Die(ctx);
             return;
         }
-        AFL_ENSURE(FirstACLCheck);
+        YDB_LOG_ENSURE(FirstACLCheck);
         FirstACLCheck = false;
-        DiscoverPartition(ctx);
+        CheckAccountWriteAccess(ctx);
     } else {
-        AFL_ENSURE(Request->GetYdbToken());
+        YDB_LOG_ENSURE(Request->GetYdbToken());
         Auth = *Request->GetYdbToken();
         Token = new NACLib::TUserToken(Request->GetSerializedToken());
 
         if (FirstACLCheck && IsQuotaRequired()) {
-            AFL_ENSURE(MaybeRequestQuota(1, EWakeupTag::RlInit, ctx, InitSpan.GetTraceId()));
+            YDB_LOG_ENSURE(MaybeRequestQuota(1, EWakeupTag::RlInit, ctx, InitSpan.GetTraceId()));
         } else {
             CheckACL(ctx);
         }
@@ -695,15 +682,99 @@ void TWriteSessionActor<Protocol>::Handle(TEvDescribeTopicsResponse::TPtr& ev, c
 }
 
 template <EProtocol Protocol>
+void TWriteSessionActor<Protocol>::CheckAccountWriteAccess(const TActorContext& ctx) {
+    if (AppData(ctx)->PQConfig.GetTopicsAreFirstClassCitizen()
+            || !AppData(ctx)->FeatureFlags.GetEnablePQWriteSessionClusterTrackerCheck()) {
+        DiscoverPartition(ctx);
+        return;
+    }
+    ctx.Send(NPQ::NClusterTracker::MakeClusterTrackerID(),
+        new NPQ::NClusterTracker::TEvClusterTracker::TEvGetClustersList);
+}
+
+template <EProtocol Protocol>
+void TWriteSessionActor<Protocol>::Handle(
+        NPQ::NClusterTracker::TEvClusterTracker::TEvGetClustersListResponse::TPtr& ev, const TActorContext& ctx) {
+    const auto& list = ev->Get()->ClustersList;
+    if (!ev->Get()->Success || !list || !list->LocalCluster) {
+        CloseSession("cluster information unavailable", PersQueue::ErrorCode::INITIALIZING, ctx);
+        return;
+    }
+    TString account = FullConverter->GetAccount();
+    account.to_lower();
+    bool enabled = list->LocalCluster->IsEnabled;
+    const auto it = list->Accounts.find(account);
+    if (it != list->Accounts.end()) {
+        const auto writeOverride = it->second.ClusterClientWriteOverrides.find(list->LocalCluster->Name);
+        if (writeOverride != it->second.ClusterClientWriteOverrides.end()) {
+            enabled = writeOverride->second;
+        }
+    }
+    if (!enabled) {
+        CloseSession("account disabled", PersQueue::ErrorCode::CLUSTER_DISABLED, ctx);
+        return;
+    }
+    DiscoverPartition(ctx);
+}
+
+template <EProtocol Protocol>
 void TWriteSessionActor<Protocol>::DiscoverPartition(const NActors::TActorContext& ctx) {
+    if (const auto error = GetWriteModeError(InitialPQTabletConfig)) {
+        CloseSession(error->Reason, ConvertOldCode(error->Code), ctx);
+        return;
+    }
+
     State = ES_WAIT_PARTITION;
 
     if (PartitionChooser) {
         ctx.Send(PartitionChooser,  new TEvents::TEvPoison());
     }
 
+    if (ExpectedGeneration && AppData(ctx)->FeatureFlags.GetEnableTopicWriteSessionsInitQuoting()) {
+        State = ES_WAIT_WRITE_SESSION_QUOTA;
+        ctx.Send(
+            NPQ::MakeWriteSessionsQuoterId(),
+            new TEvWriteSessionsQuoter::TEvAcquireQuota(
+                InitialPQTabletConfig.GetYdbDatabasePath(),
+                FullConverter->GetClientsideName(),
+                PreferedPartition,
+                *ExpectedGeneration),
+            0,
+            0,
+            InitSpan.GetTraceId()
+        );
+        return;
+    }
+
+    CreatePartitionChooser(ctx);
+}
+
+template <EProtocol Protocol>
+void TWriteSessionActor<Protocol>::Handle(TEvWriteSessionsQuoter::TEvQuotaAcquired::TPtr& ev, const TActorContext& ctx) {
+    if (State != ES_WAIT_WRITE_SESSION_QUOTA) {
+        return;
+    }
+    WriteSessionQuotaWaitTime = ev->Get()->QuotaWaitTime;
+    CreatePartitionChooser(ctx);
+}
+
+template <EProtocol Protocol>
+void TWriteSessionActor<Protocol>::Handle(TEvWriteSessionsQuoter::TEvQuotaDeclined::TPtr&, const TActorContext& ctx) {
+    if (State != ES_WAIT_WRITE_SESSION_QUOTA) {
+        return;
+    }
+
+    LOG_E("Write session quota declined");
+
+    CloseSession("Write session quota declined: partition or generation is unavailable",
+                 PersQueue::ErrorCode::TABLET_PIPE_DISCONNECTED, ctx);
+}
+
+template <EProtocol Protocol>
+void TWriteSessionActor<Protocol>::CreatePartitionChooser(const TActorContext& ctx) {
+    State = ES_WAIT_PARTITION;
     std::optional<ui32> preferedPartition = PreferedPartition == Max<ui32>() ? std::nullopt : std::optional(PreferedPartition);
-    AFL_ENSURE(PQGroupInfo);
+    YDB_LOG_ENSURE(PQGroupInfo);
     const auto& config = PQGroupInfo->Description;
     PartitionChooser = ctx.RegisterWithSameMailbox(NPQ::CreatePartitionChooserActor(ctx.SelfID,
                                                                                     config,
@@ -775,6 +846,7 @@ bool TWriteSessionActor<Protocol>::CreatePartitionWriterCache(const TActorContex
     opts.WithSourceId(SourceId);
     opts.WithInitialSeqNo(InitialSeqNo);
     opts.WithExpectedGeneration(ExpectedGeneration);
+    opts.WithWriteSessionQuotaWaitTime(WriteSessionQuotaWaitTime);
 
     if constexpr (Protocol == EProtocol::Topic) {
         for (const auto& item : InitRequest.write_session_meta()) {
@@ -940,10 +1012,6 @@ void TWriteSessionActor<Protocol>::MakeAndSendInitResponse(
     InitSpan.End();
     InitSpan = {};
 
-    LOG_I("Session inited",
-        {"partition", Partition},
-        {"maxSeqNo", maxSeqNo});
-
     if (!Request->Write(std::move(response))) {
         LOG_I("Session v1 grpc write failed");
         Die(ctx);
@@ -961,6 +1029,8 @@ void TWriteSessionActor<Protocol>::MakeAndSendInitResponse(
         Die(ctx);
         return;
     }
+
+    LogSession(ctx);
 }
 
 template <EProtocol Protocol>
@@ -971,11 +1041,11 @@ void TWriteSessionActor<Protocol>::Handle(NPQ::TEvPartitionWriter::TEvInitResult
         return CloseSession("got init result but not wait for it", PersQueue::ErrorCode::ERROR, ctx);
     }
 
-    AFL_ENSURE(!result.SessionId && !result.TxId);
+    YDB_LOG_ENSURE(!result.SessionId && !result.TxId);
 
     if (!result.IsSuccess()) {
         const auto& error = result.GetError();
-        if (error.Response.HasErrorCode()) {
+        if (error.Response.HasErrorCode() && error.Response.GetErrorCode() != NPersQueue::NErrorCode::OK) {
             return CloseSession("status is not ok: " + error.Response.GetErrorReason(), ConvertOldCode(error.Response.GetErrorCode()), ctx);
         } else {
             return CloseSession("error at writer init: " + error.Reason, PersQueue::ErrorCode::ERROR, ctx);
@@ -1004,7 +1074,7 @@ void TWriteSessionActor<Protocol>::Handle(NPQ::TEvPartitionWriter::TEvWriteAccep
         return CloseSession("got write permission but not wait for it", PersQueue::ErrorCode::ERROR, ctx);
     }
 
-    AFL_ENSURE(!SentRequests.empty());
+    YDB_LOG_ENSURE(!SentRequests.empty());
     auto writeRequest = std::move(SentRequests.front());
 
     if (ev->Get()->Cookie != writeRequest->Cookie) {
@@ -1052,7 +1122,7 @@ void TWriteSessionActor<Protocol>::ProcessWriteResponse(
         batchWriteResponse->add_sequence_numbers(res.GetSeqNo());
         batchWriteResponse->add_offsets(res.GetOffset());
         if (!UseDeduplication) {
-            AFL_ENSURE(!res.GetAlreadyWritten());
+            YDB_LOG_ENSURE(!res.GetAlreadyWritten());
         }
         batchWriteResponse->add_already_written(res.GetAlreadyWritten());
         stat->set_queued_in_partition_duration_ms(
@@ -1071,7 +1141,7 @@ void TWriteSessionActor<Protocol>::ProcessWriteResponse(
         // TODO (ildar-khisam@): validate res before filling ack fields
         ack->set_seq_no(res.GetSeqNo());
         if (res.GetAlreadyWritten()) {
-            AFL_ENSURE(UseDeduplication);
+            YDB_LOG_ENSURE(UseDeduplication);
             ack->mutable_skipped()->set_reason(Topic::StreamWriteMessage::WriteResponse::WriteAck::Skipped::REASON_ALREADY_WRITTEN);
         } else if (res.HasWrittenInTx() && res.GetWrittenInTx()) {
             ack->mutable_written_in_tx();
@@ -1132,7 +1202,10 @@ void TWriteSessionActor<Protocol>::ProcessWriteResponse(
             auto batchWriteResponse = result.mutable_write_response();
             batchWriteResponse->set_partition_id(Partition);
 
-            for (size_t messageIndex = 0, endIndex = userWriteRequest->Request.write_request().messages_size();
+            const auto& topicWriteRequest = userWriteRequest->Request.write_request();
+            const bool encodedBatches = topicWriteRequest.encoded_batch_size() > 0;
+            const size_t messageCount = encodedBatches ? topicWriteRequest.encoded_batch_size() : topicWriteRequest.messages_size();
+            for (size_t messageIndex = 0, endIndex = messageCount;
                     messageIndex != endIndex; ++messageIndex) {
 
                 if (partitionCmdWriteResultIndex == response.CmdWriteResultSize()) {
@@ -1140,14 +1213,9 @@ void TWriteSessionActor<Protocol>::ProcessWriteResponse(
                     return;
                 }
                 const auto& partitionCmdWriteResult = response.GetCmdWriteResult(partitionCmdWriteResultIndex);
-                const auto& writeMessage = userWriteRequest->Request.write_request().messages(messageIndex);
-                const auto writtenSequenceNumber = writeMessage.seq_no();
-                auto expectedPartitionSequenceNumber = writtenSequenceNumber;
-                if (userWriteRequest->Request.write_request().codec() == static_cast<i32>(Ydb::Topic::CODEC_KAFKA_BATCH)) {
-                    if (const auto header = NKafka::ReadKafkaBatchHeader(writeMessage.data())) {
-                        expectedPartitionSequenceNumber = header->BaseSequence;
-                    }
-                }
+                const i64 expectedPartitionSequenceNumber = encodedBatches
+                    ? topicWriteRequest.encoded_batch(messageIndex).min_seq_no()
+                    : topicWriteRequest.messages(messageIndex).seq_no();
                 if (UseDeduplication && partitionCmdWriteResult.GetSeqNo() != expectedPartitionSequenceNumber) {
                     CloseSession(TStringBuilder() << "Expected partition " << Partition
                                                   << " write result for message with sequence number "
@@ -1239,7 +1307,7 @@ void TWriteSessionActor<Protocol>::PrepareRequest(THolder<TEvWrite>&& ev, const 
     if (PendingRequests.empty()) {
         PendingRequests.emplace_back(new TWriteRequestInfo(++NextRequestCookie, GenerateWriteSpan()));
     } else if constexpr (Protocol == EProtocol::Topic) {
-        AFL_ENSURE(!PendingRequests.back()->UserWriteRequests.empty());
+        YDB_LOG_ENSURE(!PendingRequests.back()->UserWriteRequests.empty());
 
         auto& last = PendingRequests.back()->UserWriteRequests.back().Write->Request.write_request();
 
@@ -1284,41 +1352,60 @@ void TWriteSessionActor<Protocol>::PrepareRequest(THolder<TEvWrite>&& ev, const 
     };
 
     ui64 maxMessageMetadataSize = 0;
-    TMaybe<TString> batchError;
-    auto addData = [&](const Topic::StreamWriteMessage::WriteRequest& writeRequest, const i32 messageIndex) {
-        const auto& msg = writeRequest.messages(messageIndex);
-
+    auto addTopicWrite = [&](i64 seqNo, i64 createTimeMs, i64 uncompressedSize) {
         auto w = request.MutablePartitionRequest()->AddCmdWrite();
-        w->SetData(GetSerializedData(InitMeta, writeRequest, messageIndex));
         if (UseDeduplication) {
             w->SetSourceId(NPQ::NSourceIdEncoding::EncodeSimple(SourceId));
         } else {
             w->SetDisableDeduplication(true);
         }
-        w->SetSeqNo(msg.seq_no());
-        w->SetCreateTimeMS(::google::protobuf::util::TimeUtil::TimestampToMilliseconds(msg.created_at()));
-        w->SetUncompressedSize(msg.uncompressed_size());
+        w->SetSeqNo(seqNo);
+        w->SetCreateTimeMS(createTimeMs);
+        w->SetUncompressedSize(uncompressedSize);
         w->SetClientDC(ClientDC);
         w->SetIgnoreQuotaDeadline(true);
+        return w;
+    };
 
-        FillBatchFieldsFromTopicWriteMessage(writeRequest, msg, *w);
+    auto addData = [&](const Topic::StreamWriteMessage::WriteRequest& writeRequest, const i32 messageIndex) {
+        const auto& msg = writeRequest.messages(messageIndex);
+        auto* w = addTopicWrite(msg.seq_no(),
+            ::google::protobuf::util::TimeUtil::TimestampToMilliseconds(msg.created_at()), msg.uncompressed_size());
+        w->SetData(GetSerializedData(InitMeta, writeRequest, messageIndex));
 
         payloadSize += w->GetData().size() + w->GetSourceId().size();
 
         ui64 currMetadataSize = 0;
-        const bool isBatch = w->HasLogicalMessageCount() && w->GetLogicalMessageCount() > 1;
         for (const auto& metaItem : msg.metadata_items()) {
             if (metaItem.key() == PARTITION_KEY_META_KEY) {
-                if (isBatch) {
-                    auto* partitionKey = w->AddPartitionKeys();
-                    partitionKey->SetKey(metaItem.value());
-                } else {
-                    w->SetChoosePartitionKey(metaItem.value());
-                }
+                w->SetChoosePartitionKey(metaItem.value());
             }
             currMetadataSize += metaItem.key().size() + metaItem.value().size();
         }
         maxMessageMetadataSize = std::max(maxMessageMetadataSize, currMetadataSize);
+    };
+
+    auto addEncodedBatch = [&](const Topic::StreamWriteMessage::WriteRequest& writeRequest,
+                               const Topic::StreamWriteMessage::WriteRequest::EncodedBatch& batch) {
+        const auto createTimeMs = ::google::protobuf::util::TimeUtil::TimestampToMilliseconds(batch.created_at());
+        auto* w = addTopicWrite(batch.min_seq_no(), createTimeMs, batch.uncompressed_size());
+        w->SetMaxSeqNo(batch.max_seq_no());
+        w->SetLogicalMessageCount(batch.messages_count());
+        w->SetIsBatch(true);
+        auto chunk = InitMeta;
+        chunk.SetSeqNo(batch.max_seq_no());
+        chunk.SetCreateTime(createTimeMs);
+        chunk.SetCodec(FromTopicCodec(static_cast<NYdb::NTopic::ECodec>(writeRequest.codec())));
+        chunk.SetData(batch.data());
+        w->SetData(chunk.SerializeAsString());
+        const ui32 keyCount = batch.partition_keys_sample_size();
+        const ui64 size = w->GetData().size();
+        for (ui32 i = 0; i < keyCount; ++i) {
+            auto* partitionKey = w->AddPartitionKeys();
+            partitionKey->SetKey(batch.partition_keys_sample(i));
+            partitionKey->SetSize(size / keyCount + (i < size % keyCount));
+        }
+        payloadSize += w->GetData().size() + w->GetSourceId().size();
     };
 
     if constexpr (Protocol == EProtocol::PQv1) {
@@ -1328,10 +1415,9 @@ void TWriteSessionActor<Protocol>::PrepareRequest(THolder<TEvWrite>&& ev, const 
     } else {
         for (i32 messageIndex = 0; messageIndex != writeRequest.messages_size(); ++messageIndex) {
             addData(writeRequest, messageIndex);
-            if (batchError) {
-                CloseSession(*batchError, PersQueue::ErrorCode::BAD_REQUEST, ctx);
-                return;
-            }
+        }
+        for (const auto& batch : writeRequest.encoded_batch()) {
+            addEncodedBatch(writeRequest, batch);
         }
     }
 
@@ -1362,14 +1448,14 @@ void TWriteSessionActor<Protocol>::PrepareRequest(THolder<TEvWrite>&& ev, const 
 template <EProtocol Protocol>
 void TWriteSessionActor<Protocol>::SendWriteRequest(typename TWriteRequestInfo::TPtr&& request, const TActorContext& ctx)
 {
-    AFL_ENSURE(request->PartitionWriteRequest);
+    YDB_LOG_ENSURE(request->PartitionWriteRequest);
 
     i64 diff = 0;
     for (const auto& [w] : request->UserWriteRequests) {
         diff -= w->Request.ByteSize();
     }
 
-    AFL_ENSURE(-diff <= (i64)BytesInflight_);
+    YDB_LOG_ENSURE(-diff <= (i64)BytesInflight_);
     const auto byteSize = request->PartitionWriteRequest->Record.ByteSize();
     diff += byteSize;
     request->Span.Attribute("bytes", byteSize);
@@ -1536,78 +1622,130 @@ void TWriteSessionActor<Protocol>::Handle(typename TEvWrite::TPtr& ev, const TAc
     }
 
     if constexpr (Protocol == EProtocol::PQv1) {
-    if (!AllEqual(writeRequest.sequence_numbers_size(), writeRequest.created_at_ms_size(), writeRequest.sent_at_ms_size(), writeRequest.message_sizes_size())) {
-        CloseSession(TStringBuilder() << "messages meta repeated fields do not have same size, 'sequence_numbers' size is " << writeRequest.sequence_numbers_size()
-            << ", 'message_sizes' size is " << writeRequest.message_sizes_size() << ", 'created_at_ms' size is " << writeRequest.created_at_ms_size()
-            << " and 'sent_at_ms' size is " << writeRequest.sent_at_ms_size(), PersQueue::ErrorCode::BAD_REQUEST, ctx);
-        return;
-    }
-    if (!AllEqual(writeRequest.blocks_offsets_size(), writeRequest.blocks_part_numbers_size(), writeRequest.blocks_message_counts_size(), writeRequest.blocks_uncompressed_sizes_size(), writeRequest.blocks_headers_size(), writeRequest.blocks_data_size())) {
-        CloseSession(TStringBuilder() << "blocks repeated fields do no have same size, 'blocks_offsets' size is " << writeRequest.blocks_offsets_size()
-            << ", 'blocks_part_numbers' size is " << writeRequest.blocks_part_numbers_size() << ", 'blocks_message_counts' size is " << writeRequest.blocks_message_counts_size()
-            << ", 'blocks_uncompressed_sizes' size is " << writeRequest.blocks_uncompressed_sizes_size() << ", 'blocks_headers' size is " << writeRequest.blocks_headers_size()
-            << " and 'blocks_data' size is " << writeRequest.blocks_data_size(), PersQueue::ErrorCode::BAD_REQUEST, ctx);
-        return;
-    }
-
-    const i32 messageCount = writeRequest.sequence_numbers_size();
-    const i32 blockCount = writeRequest.blocks_offsets_size();
-    if (messageCount == 0) {
-        CloseSession(TStringBuilder() << "messages meta repeated fields are empty, write request contains no messages", PersQueue::ErrorCode::BAD_REQUEST, ctx);
-        return;
-    }
-    if (messageCount != blockCount) {
-        CloseSession(TStringBuilder() << "messages meta repeated fields and blocks repeated fields do not have same size, messages meta fields size is " << messageCount
-            << " and blocks fields size is " << blockCount << ", only one message per block is supported in blocks format version 0", PersQueue::ErrorCode::BAD_REQUEST, ctx);
-        return;
-    }
-    auto dataCheck = [&](const StreamingWriteClientMessage::WriteRequest& data, const i32 messageIndex) -> bool {
-        if (data.sequence_numbers(messageIndex) <= 0) {
-            CloseSession(TStringBuilder() << "bad write request - 'sequence_numbers' items must be greater than 0. Value at position " << messageIndex << " is " << data.sequence_numbers(messageIndex), PersQueue::ErrorCode::BAD_REQUEST, ctx);
-            return false;
-        }
-
-        if (messageIndex > 0 && data.sequence_numbers(messageIndex) <= data.sequence_numbers(messageIndex - 1)) {
-            CloseSession(TStringBuilder() << "bad write request - 'sequence_numbers' are unsorted. Value " << data.sequence_numbers(messageIndex) << " at position " << messageIndex
-                << " is less than or equal to value " << data.sequence_numbers(messageIndex - 1) << " at position " << (messageIndex - 1), PersQueue::ErrorCode::BAD_REQUEST, ctx);
-            return false;
-        }
-
-        if (data.blocks_headers(messageIndex).size() != CODEC_ID_SIZE) {
-            CloseSession(TStringBuilder() << "bad write request - 'blocks_headers' at position " << messageIndex <<  " has incorrect size " << data.blocks_headers(messageIndex).size() << " [B]. Only headers of size " << CODEC_ID_SIZE << " [B] (with codec identifier) are supported in block format version 0", PersQueue::ErrorCode::BAD_REQUEST, ctx);
-            return false;
-        }
-
-        const char& codecID = data.blocks_headers(messageIndex).front();
-        TString error;
-        if (!ValidateWriteWithCodec(InitialPQTabletConfig, codecID, error)) {
-            CloseSession(TStringBuilder() << "bad write request - 'blocks_headers' at position " << messageIndex << " is invalid: " << error, PersQueue::ErrorCode::BAD_REQUEST, ctx);
-            return false;
-        }
-        ui32 intCodec = ((ui32)codecID + 1) < CodecCounters.size() ? ((ui32)codecID + 1) : 0;
-        if (CodecCounters.size() > intCodec) {
-            CodecCounters[intCodec].Inc();
-        }
-
-        if (data.blocks_message_counts(messageIndex) != 1) {
-            CloseSession(TStringBuilder() << "bad write request - 'blocks_message_counts' at position " << messageIndex << " is " << data.blocks_message_counts(messageIndex)
-                                          << ", only single message per block is supported by block format version 0", PersQueue::ErrorCode::BAD_REQUEST, ctx);
-            return false;
-        }
-        return true;
-    };
-    for (i32 messageIndex = 0; messageIndex != messageCount; ++messageIndex) {
-        if (!dataCheck(writeRequest, messageIndex)) {
+        if (!AllEqual(writeRequest.sequence_numbers_size(), writeRequest.created_at_ms_size(), writeRequest.sent_at_ms_size(), writeRequest.message_sizes_size())) {
+            CloseSession(TStringBuilder() << "messages meta repeated fields do not have same size, 'sequence_numbers' size is " << writeRequest.sequence_numbers_size()
+                << ", 'message_sizes' size is " << writeRequest.message_sizes_size() << ", 'created_at_ms' size is " << writeRequest.created_at_ms_size()
+                << " and 'sent_at_ms' size is " << writeRequest.sent_at_ms_size(), PersQueue::ErrorCode::BAD_REQUEST, ctx);
             return;
         }
-    }
+        if (!AllEqual(writeRequest.blocks_offsets_size(), writeRequest.blocks_part_numbers_size(), writeRequest.blocks_message_counts_size(), writeRequest.blocks_uncompressed_sizes_size(), writeRequest.blocks_headers_size(), writeRequest.blocks_data_size())) {
+            CloseSession(TStringBuilder() << "blocks repeated fields do no have same size, 'blocks_offsets' size is " << writeRequest.blocks_offsets_size()
+                << ", 'blocks_part_numbers' size is " << writeRequest.blocks_part_numbers_size() << ", 'blocks_message_counts' size is " << writeRequest.blocks_message_counts_size()
+                << ", 'blocks_uncompressed_sizes' size is " << writeRequest.blocks_uncompressed_sizes_size() << ", 'blocks_headers' size is " << writeRequest.blocks_headers_size()
+                << " and 'blocks_data' size is " << writeRequest.blocks_data_size(), PersQueue::ErrorCode::BAD_REQUEST, ctx);
+            return;
+        }
 
-    } else {
-        const i32 messageCount = writeRequest.messages_size();
+        const i32 messageCount = writeRequest.sequence_numbers_size();
+        const i32 blockCount = writeRequest.blocks_offsets_size();
         if (messageCount == 0) {
             CloseSession(TStringBuilder() << "messages meta repeated fields are empty, write request contains no messages", PersQueue::ErrorCode::BAD_REQUEST, ctx);
             return;
         }
+        if (messageCount != blockCount) {
+            CloseSession(TStringBuilder() << "messages meta repeated fields and blocks repeated fields do not have same size, messages meta fields size is " << messageCount
+                << " and blocks fields size is " << blockCount << ", only one message per block is supported in blocks format version 0", PersQueue::ErrorCode::BAD_REQUEST, ctx);
+            return;
+        }
+        auto dataCheck = [&](const StreamingWriteClientMessage::WriteRequest& data, const i32 messageIndex) -> bool {
+            if (data.sequence_numbers(messageIndex) <= 0) {
+                CloseSession(TStringBuilder() << "bad write request - 'sequence_numbers' items must be greater than 0. Value at position " << messageIndex << " is " << data.sequence_numbers(messageIndex), PersQueue::ErrorCode::BAD_REQUEST, ctx);
+                return false;
+            }
+
+            if (messageIndex > 0 && data.sequence_numbers(messageIndex) <= data.sequence_numbers(messageIndex - 1)) {
+                CloseSession(TStringBuilder() << "bad write request - 'sequence_numbers' are unsorted. Value " << data.sequence_numbers(messageIndex) << " at position " << messageIndex
+                    << " is less than or equal to value " << data.sequence_numbers(messageIndex - 1) << " at position " << (messageIndex - 1), PersQueue::ErrorCode::BAD_REQUEST, ctx);
+                return false;
+            }
+
+            if (data.blocks_headers(messageIndex).size() != CODEC_ID_SIZE) {
+                CloseSession(TStringBuilder() << "bad write request - 'blocks_headers' at position " << messageIndex <<  " has incorrect size " << data.blocks_headers(messageIndex).size() << " [B]. Only headers of size " << CODEC_ID_SIZE << " [B] (with codec identifier) are supported in block format version 0", PersQueue::ErrorCode::BAD_REQUEST, ctx);
+                return false;
+            }
+
+            const char& codecID = data.blocks_headers(messageIndex).front();
+            TString error;
+            if (!ValidateWriteWithCodec(InitialPQTabletConfig, codecID, error)) {
+                CloseSession(TStringBuilder() << "bad write request - 'blocks_headers' at position " << messageIndex << " is invalid: " << error, PersQueue::ErrorCode::BAD_REQUEST, ctx);
+                return false;
+            }
+            ui32 intCodec = ((ui32)codecID + 1) < CodecCounters.size() ? ((ui32)codecID + 1) : 0;
+            if (CodecCounters.size() > intCodec) {
+                CodecCounters[intCodec].Inc();
+            }
+
+            if (data.blocks_message_counts(messageIndex) != 1) {
+                CloseSession(TStringBuilder() << "bad write request - 'blocks_message_counts' at position " << messageIndex << " is " << data.blocks_message_counts(messageIndex)
+                                            << ", only single message per block is supported by block format version 0", PersQueue::ErrorCode::BAD_REQUEST, ctx);
+                return false;
+            }
+            return true;
+        };
+        for (i32 messageIndex = 0; messageIndex != messageCount; ++messageIndex) {
+            if (!dataCheck(writeRequest, messageIndex)) {
+                return;
+            }
+        }
+
+    } else {
+        const i32 messageCount = writeRequest.messages_size();
+        const i32 encodedBatchCount = writeRequest.encoded_batch_size();
+        if (messageCount == 0 && encodedBatchCount == 0) {
+            CloseSession(TStringBuilder() << "messages meta repeated fields are empty, write request contains no messages", PersQueue::ErrorCode::BAD_REQUEST, ctx);
+            return;
+        }
+        if (messageCount && encodedBatchCount) {
+            CloseSession("Write request contains both messages and encoded batches", PersQueue::ErrorCode::BAD_REQUEST, ctx);
+            return;
+        }
+
+        auto batchDataCheck = [&](const Topic::StreamWriteMessage::WriteRequest& data, const i32 batchIndex) -> bool {
+            const i32 codec = data.codec();
+            if (!NYdb::NTopic::IsBatchCodec(static_cast<NYdb::NTopic::ECodec>(codec))) {
+                CloseSession(TStringBuilder() << "Encoded batches require a codec in the range ["
+                             << NYdb::NTopic::MinBatchCodecId << ", " << NYdb::NTopic::MaxBatchCodecId << "], got " << codec,
+                             PersQueue::ErrorCode::BAD_REQUEST, ctx);
+                return false;
+            }
+
+            const auto& batch = data.encoded_batch(batchIndex);
+            TStringBuilder error;
+            if (batch.min_seq_no() <= 0) {
+                error << "min_seq_no must be greater than 0, got " << batch.min_seq_no();
+            } else if (batchIndex > 0 && batch.min_seq_no() <= data.encoded_batch(batchIndex - 1).max_seq_no()) {
+                error << "min_seq_no " << batch.min_seq_no()
+                      << " must be greater than the previous batch's max_seq_no " << data.encoded_batch(batchIndex - 1).max_seq_no();
+            } else if (batch.max_seq_no() < batch.min_seq_no()) {
+                error << "max_seq_no " << batch.max_seq_no()
+                      << " must be greater than or equal to min_seq_no " << batch.min_seq_no();
+            } else if (batch.messages_count() <= 0) {
+                error << "messages_count must be greater than 0, got " << batch.messages_count();
+            } else if (batch.uncompressed_size() < 0 || batch.uncompressed_size() > Max<i32>()) {
+                error << "uncompressed_size must be between 0 and " << Max<i32>()
+                      << ", got " << batch.uncompressed_size();
+            } else if (codec == Ydb::Topic::CODEC_BATCH_KAFKA) {
+                if (const auto header = NKafka::ReadKafkaBatchHeader(batch.data()); !header) {
+                    error << "failed to read the Kafka record batch header from " << batch.data().size() << " bytes";
+                } else if (header->RecordsCount != batch.messages_count()) {
+                    error << "messages_count " << batch.messages_count()
+                          << " does not match Kafka record batch records count " << header->RecordsCount;
+                }
+            }
+            if (!error.empty()) {
+                CloseSession(TStringBuilder() << "Invalid encoded batch at position " << batchIndex << ": " << error,
+                             PersQueue::ErrorCode::BAD_REQUEST, ctx);
+                return false;
+            }
+
+            const ui32 codecID = static_cast<ui32>(codec);
+            if (!CodecCounters.empty()) {
+                CodecCounters[codecID < CodecCounters.size() ? codecID : 0].Inc();
+            }
+
+            return true;
+        };
+
         auto dataCheck = [&](const Topic::StreamWriteMessage::WriteRequest& data, const i32 messageIndex) -> bool {
             if (data.messages(messageIndex).seq_no() <= 0) {
                 CloseSession(TStringBuilder() << "bad write request - sequence number must be greater than 0. Value at position " << messageIndex << " has seq_no " << data.messages(messageIndex).seq_no(), PersQueue::ErrorCode::BAD_REQUEST, ctx);
@@ -1621,9 +1759,13 @@ void TWriteSessionActor<Protocol>::Handle(typename TEvWrite::TPtr& ev, const TAc
             }
 
             const ui32 codecID = data.codec();
-            const bool isKafkaBatch = codecID == static_cast<ui32>(Ydb::Topic::CODEC_KAFKA_BATCH);
+            if (NYdb::NTopic::IsBatchCodec(static_cast<NYdb::NTopic::ECodec>(codecID))) {
+                CloseSession(TStringBuilder() << "Batch codec " << codecID << " requires encoded_batch instead of messages",
+                             PersQueue::ErrorCode::BAD_REQUEST, ctx);
+                return false;
+            }
             TString error = "unspecified (id 0)";
-            if (codecID == 0 || (!isKafkaBatch && !ValidateWriteWithCodec(InitialPQTabletConfig, FromTopicCodec(static_cast<NYdb::NTopic::ECodec>(codecID)), error))) {
+            if (codecID == 0 || !ValidateWriteWithCodec(InitialPQTabletConfig, FromTopicCodec(static_cast<NYdb::NTopic::ECodec>(codecID)), error)) {
                 CloseSession(TStringBuilder() << "bad write request - codec is invalid: " << error, PersQueue::ErrorCode::BAD_REQUEST, ctx);
                 return false;
             }
@@ -1634,6 +1776,12 @@ void TWriteSessionActor<Protocol>::Handle(typename TEvWrite::TPtr& ev, const TAc
 
             return true;
         };
+
+        for (i32 batchIndex = 0; batchIndex != encodedBatchCount; ++batchIndex) {
+            if (!batchDataCheck(writeRequest, batchIndex)) {
+                return;
+            }
+        }
         for (i32 messageIndex = 0; messageIndex != messageCount; ++messageIndex) {
             if (!dataCheck(writeRequest, messageIndex)) {
                 return;
@@ -1651,7 +1799,7 @@ void TWriteSessionActor<Protocol>::Handle(typename TEvWrite::TPtr& ev, const TAc
     }
 
     if (BytesInflight_ < AppData(ctx)->PQConfig.GetMaxWriteSessionBytesInflight()) { //allow only one big request to be readed but not sended
-        AFL_ENSURE(NextRequestInited);
+        YDB_LOG_ENSURE(NextRequestInited);
         if (!Request->Read()) {
             LOG_I("Session v1 grpc read failed");
             Die(ctx);
@@ -1667,7 +1815,59 @@ void TWriteSessionActor<Protocol>::Handle(typename TEvWrite::TPtr& ev, const TAc
 
 template <EProtocol Protocol>
 void TWriteSessionActor<Protocol>::HandlePoison(TEvPQProxy::TEvDieCommand::TPtr& ev, const TActorContext& ctx) {
+    if (ev->Get()->ErrorCode == PersQueue::ErrorCode::CLUSTER_DISABLED
+            && ev->Get()->ClustersList) {
+        // Check the account at init once the topic schema is resolved.
+        if (!FullConverter) {
+            return;
+        }
+        TString account = FullConverter->GetAccount();
+        account.to_lower();
+        const auto& accounts = ev->Get()->ClustersList->Accounts;
+        const auto it = accounts.find(account);
+        if (it != accounts.end()) {
+            const auto& overrides = it->second.ClusterClientWriteOverrides;
+            const auto writeOverride = overrides.find(TopicsController.GetLocalCluster());
+            if (writeOverride != overrides.end() && writeOverride->second) {
+                return;
+            }
+        }
+    }
+
+    if constexpr (Protocol == EProtocol::PQv1) {
+        if (ev->Get()->ErrorCode == PersQueue::ErrorCode::PREFERRED_CLUSTER_MISMATCHED) {
+            // Wait for the resolved account; the service retries rebalancing on the next poll.
+            if (!FullConverter) {
+                return;
+            }
+            TString account = FullConverter->GetAccount();
+            account.to_lower();
+            if (ev->Get()->ClustersList) {
+                const auto& accounts = ev->Get()->ClustersList->Accounts;
+                const auto it = accounts.find(account);
+                if (it != accounts.end()) {
+                    const auto& overrides = it->second.ClusterClientWriteOverrides;
+                    const auto writeOverride = overrides.find(InitRequest.preferred_cluster());
+                    if (writeOverride != overrides.end() && !writeOverride->second) {
+                        return;
+                    }
+                }
+            }
+        }
+    }
     CloseSession(ev->Get()->Reason, ev->Get()->ErrorCode, ctx);
+}
+
+template <EProtocol Protocol>
+void TWriteSessionActor<Protocol>::Handle(TEvPQProxy::TEvDieIfAccountDisabled::TPtr& ev, const TActorContext& ctx) {
+    if (!FullConverter) {
+        return;
+    }
+    TString account = FullConverter->GetAccount();
+    account.to_lower();
+    if (ev->Get()->Account == account) {
+        CloseSession(ev->Get()->Reason, ev->Get()->ErrorCode, ctx);
+    }
 }
 
 template <EProtocol Protocol>
@@ -1682,12 +1882,18 @@ void TWriteSessionActor<Protocol>::LogSession(const TActorContext& ctx) {
     if (DiscoveryConverter && DiscoveryConverter->IsValid()) {
         topic_path = DiscoveryConverter->GetPrintableString();
     }
-    LOG_I("Write session: userAgent=",
+    LOG_I("Write session",
         {"userAgent", UserAgent},
-        {"ip", PeerName},
+        {"ipaddress", PeerName},
         {"proto", ProtoName},
         {"user", (Token ? Token->GetUserSID() : "-")},
         {"topic", topic_path},
+        {"accountName", FullConverter->GetAccount()},
+        {"database", Request->GetDatabaseName().GetOrElse("/Root")},
+        {"topicPath", FullConverter->GetPrimaryPath()},
+        {"nodeId", ctx.SelfID.NodeId()},
+        {"authority", Authority},
+        {"partition", Partition},
         {"durationSec", (ctx.Now() - StartTime).Seconds()});
 
     LogSessionDeadline = ctx.Now() + TDuration::Hours(1) + TDuration::Seconds(rand() % 60);
@@ -1723,7 +1929,7 @@ void TWriteSessionActor<Protocol>::Handle(TEvents::TEvWakeup::TPtr& ev, const TA
                 PendingQuotaRequest->QuotaSpan.EndError("Timeout");
                 PendingQuotaRequest->StartQuotaSpan(); // Start new quota span for second request
                 PendingQuotaRequest->SetSpanParamRequestedQuota();
-                AFL_ENSURE(MaybeRequestQuota(PendingQuotaRequest->RequiredQuota, EWakeupTag::RlAllowed, ctx));
+                YDB_LOG_ENSURE(MaybeRequestQuota(PendingQuotaRequest->RequiredQuota, EWakeupTag::RlAllowed, ctx));
             } else {
                 return CloseSession("Throughput limit exceeded", PersQueue::ErrorCode::OVERLOAD, ctx);
             }

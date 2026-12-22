@@ -110,8 +110,8 @@ namespace NKikimr {
             }
             str << "\n";
 
-            ctx.Send(ReplyId, new NMon::TEvHttpInfoRes(str.Str(), TDbMon::SyncerInfoId));
-            ctx.Send(NotifyId, new TEvents::TEvGone());
+            ctx.Send(ReplyId, NActors::NewEvent<NMon::TEvHttpInfoRes>(str.Str(), TDbMon::SyncerInfoId));
+            ctx.Send(NotifyId, NActors::NewEvent<TEvents::TEvGone>());
             Die(ctx);
         }
 
@@ -180,6 +180,7 @@ namespace NKikimr {
         TActorId SchedulerId;
         TActorId GuidRecoveryId;
         TActorId RecoverLostDataId;
+        THashMap<ui32, TActorId> RecoveredPeers;
         TVector<TActorId> PropagatorIds;
         EStartupDataSyncTokenState StartupDataSyncTokenState = EStartupDataSyncTokenState::None;
         EPhase Phase = TPhaseVal::PhaseNone;
@@ -213,7 +214,7 @@ namespace NKikimr {
         void QueryStartupDataSyncToken(const TActorContext& ctx) {
             Y_ABORT_UNLESS(StartupDataSyncTokenState == EStartupDataSyncTokenState::None);
             ctx.Send(MakeBlobStorageStartupDataSyncBrokerID(),
-                new TEvAcquireVDiskOperationToken(GetVDiskServiceId(), SyncerCtx->Config->BaseInfo.PDiskId),
+                NActors::NewEvent<TEvAcquireVDiskOperationToken>(GetVDiskServiceId(), SyncerCtx->Config->BaseInfo.PDiskId),
                 IEventHandle::FlagTrackDelivery);
             StartupDataSyncTokenState = EStartupDataSyncTokenState::Requested;
         }
@@ -221,7 +222,7 @@ namespace NKikimr {
         void ReleaseStartupDataSyncToken(const TActorContext& ctx) {
             if (StartupDataSyncTokenState != EStartupDataSyncTokenState::None) {
                 ctx.Send(MakeBlobStorageStartupDataSyncBrokerID(),
-                    new TEvReleaseVDiskOperationToken(GetVDiskServiceId(), SyncerCtx->Config->BaseInfo.PDiskId));
+                    NActors::NewEvent<TEvReleaseVDiskOperationToken>(GetVDiskServiceId(), SyncerCtx->Config->BaseInfo.PDiskId));
                 StartupDataSyncTokenState = EStartupDataSyncTokenState::None;
             }
         }
@@ -229,7 +230,8 @@ namespace NKikimr {
         void StartScheduler(const TActorContext& ctx) {
             Y_ABORT_UNLESS(!SchedulerId);
             YDB_LOG_DEBUG_CTX_COMP(ctx, BS_SYNCER, VDISKP(SyncerCtx->VCtx->VDiskLogPrefix, "%s: Creating syncer scheduler on node %d", __PRETTY_FUNCTION__, SelfId().NodeId()));
-            SchedulerId = ctx.Register(CreateSyncerSchedulerActor(SyncerCtx, GInfo, SyncerData, CommitterId, SelfId()));
+            SchedulerId = ctx.Register(CreateSyncerSchedulerActor(SyncerCtx, GInfo, SyncerData, CommitterId, SelfId(),
+                    std::exchange(RecoveredPeers, {})));
             ActiveActors.Insert(SchedulerId, __FILE__, __LINE__, ctx, NKikimrServices::BLOBSTORAGE);
         }
 
@@ -242,7 +244,7 @@ namespace NKikimr {
                 return;
             }
 
-            ctx.Send(SyncerCtx->PDiskCtx->PDiskId, new NPDisk::TEvAskForCutLog(
+            ctx.Send(SyncerCtx->PDiskCtx->PDiskId, NActors::NewEvent<NPDisk::TEvAskForCutLog>(
                 SyncerCtx->PDiskCtx->Dsk->Owner,
                 SyncerCtx->PDiskCtx->Dsk->OwnerRound));
             StartupDataSyncCutRequested = true;
@@ -355,7 +357,7 @@ namespace NKikimr {
             Become(&TThis::InconsistentancyStateFunc);
             Phase = TPhaseVal::PhaseInconsistency;
             // notify Skeleton about SyncGuid recovery state
-            ctx.Send(SyncerData->NotifyId, new TEvSyncGuidRecoveryDone(NKikimrProto::ERROR, 0));
+            ctx.Send(SyncerData->NotifyId, NActors::NewEvent<TEvSyncGuidRecoveryDone>(NKikimrProto::ERROR, 0));
         }
 
         STRICT_STFUNC(InconsistentancyStateFunc,
@@ -390,7 +392,7 @@ namespace NKikimr {
             }
 
             if (SyncerCtx->Config->EnableVDiskCooldownTimeout) {
-                Schedule(SyncerCtx->Config->BaseInfo.YardInitDelay, new TEvents::TEvWakeup);
+                Schedule(SyncerCtx->Config->BaseInfo.YardInitDelay, NActors::NewEvent<TEvents::TEvWakeup>());
             } else {
                 TryStartRecoverLostData(ctx);
             }
@@ -414,7 +416,8 @@ namespace NKikimr {
         void StartRecoverLostDataActor(const TActorContext& ctx) {
             Y_ABORT_UNLESS(!RecoverLostDataId);
             const TVDiskEternalGuid guid = GuidRecovOutcome->Guid;
-            RecoverLostDataId = ctx.Register(CreateSyncerRecoverLostDataActor(SyncerCtx, GInfo, CommitterId, ctx.SelfID, guid));
+            RecoverLostDataId = ctx.Register(CreateSyncerRecoverLostDataActor(SyncerCtx, GInfo, CommitterId, ctx.SelfID,
+                    guid, *SyncerData->Neighbors));
             ActiveActors.Insert(RecoverLostDataId, __FILE__, __LINE__, ctx, NKikimrServices::BLOBSTORAGE);
         }
 
@@ -422,6 +425,18 @@ namespace NKikimr {
             ActiveActors.Erase(ev->Sender);
             RecoverLostDataId = TActorId();
             LocalSyncerState = ev->Get()->LocalSyncerState;
+            for (const auto& [disk, peer] : ev->Get()->Peers) {
+                if (peer.FullSyncGeneration) {
+                    SyncerData->Neighbors->ApplyChanges(GInfo->GetVDiskId(disk), peer.State,
+                        TAppData::TimeProvider->Now(), ctx.Monotonic(), TDuration::Zero());
+                    if (*peer.FullSyncGeneration == GInfo->GroupGeneration && !SyncerCtx->Config->BaseInfo.ReadOnly) {
+                        RecoveredPeers.emplace(GInfo->GetOrderNumber(disk), peer.Tail);
+                    } else if (peer.Tail) {
+                        ctx.Send(peer.Tail, new TEvents::TEvPoisonPill);
+                    }
+                }
+            }
+            ctx.Send(ev->Sender, NActors::NewEvent<TEvents::TEvCompleted>());
             StandardMode(ctx);
         }
 
@@ -445,13 +460,12 @@ namespace NKikimr {
         ////////////////////////////////////////////////////////////////////////
         void StandardMode(const TActorContext &ctx) {
             // notify synclog that it can start serving requests, tell him the DbBirthLsn
-            auto msg = std::make_unique<NSyncLog::TEvSyncLogDbBirthLsn>(LocalSyncerState.DbBirthLsn);
-            ctx.Send(SyncerCtx->SyncLogId, msg.release());
+            ctx.Send(SyncerCtx->SyncLogId, NActors::NewEvent<NSyncLog::TEvSyncLogDbBirthLsn>(LocalSyncerState.DbBirthLsn));
 
             RunPropagators(ctx);
             // notify Skeleton about SyncGuid recovery state
             ctx.Send(SyncerData->NotifyId,
-                     new TEvSyncGuidRecoveryDone(NKikimrProto::OK, LocalSyncerState.DbBirthLsn));
+                     NActors::NewEvent<TEvSyncGuidRecoveryDone>(NKikimrProto::OK, LocalSyncerState.DbBirthLsn));
             SyncerData->Neighbors->DbBirthLsn = LocalSyncerState.DbBirthLsn;
             Phase = TPhaseVal::PhaseStandardMode;
             if (!SyncerCtx->Config->BaseInfo.ReadOnly) {
@@ -575,17 +589,23 @@ namespace NKikimr {
                 auto &info = record.GetInfo();
                 auto state = info.GetState();
                 auto guid = info.GetGuid();
-                // update local
-                // FIXME: check that this CACHE works correctly. It can be a good
-                // idea to forward all this messages directly to Committer, because
-                // is knows exact values
-                const ui64 prevGuidInMemory = (*SyncerData->Neighbors)[vdisk].Get().PeerGuidInfo.Info.GetGuid();
                 auto &data = (*SyncerData->Neighbors)[vdisk].Get().PeerGuidInfo;
-                data.Info = info;
+                const ui64 prevGuidInMemory = data.Info.GetGuid();
+                const bool readOnly = SyncerCtx->Config->BaseInfo.ReadOnly;
                 // create reply
                 auto result = std::make_unique<TEvBlobStorage::TEvVSyncGuidResult>(NKikimrProto::OK, selfVDisk,
                     TAppData::TimeProvider->Now(), nullptr, nullptr, ev->GetChannel());
-                if (!SyncerCtx->Config->BaseInfo.ReadOnly) {
+                if (ev->Sender == GuidRecoveryId && data.Info.GetState() == NKikimrBlobStorage::TSyncGuidInfo::Final) {
+                    DelayedQueue.ReadRequest(ctx, ev->Sender, std::move(result));
+                    return;
+                }
+                data.Info = info;
+                if (!readOnly) {
+                    if (state == NKikimrBlobStorage::TSyncGuidInfo::Final) {
+                        data.FinalGuidForReply = guid;
+                    } else {
+                        data.FinalGuidForReply = 0;
+                    }
                     // put reply into the queue and wait until it would be committed
                     ui64 seqNum = DelayedQueue.WriteRequest(ev->Sender, std::move(result));
                     // commit
@@ -603,6 +623,11 @@ namespace NKikimr {
                 // create reply
                 auto result = std::make_unique<TEvBlobStorage::TEvVSyncGuidResult>(NKikimrProto::OK, selfVDisk,
                     TAppData::TimeProvider->Now(), guid, state, nullptr, nullptr, ev->GetChannel());
+                google::protobuf::RepeatedField<ui64>* guids = result->Record.MutableFinalGuids();
+                guids->Resize(GInfo->GetTotalVDisksNum(), 0);
+                for (const TSyncNeighbors::TValue& peer : *SyncerData->Neighbors) {
+                    guids->Set(peer.OrderNumber, peer.Get().PeerGuidInfo.FinalGuidForReply);
+                }
                 // put reply into the queue and wait until all required writes are committed
                 DelayedQueue.ReadRequest(ctx, ev->Sender, std::move(result));
             }
@@ -710,9 +735,19 @@ namespace NKikimr {
             }
         }
 
+        void DropRecoveredPeers(const TActorContext& ctx) {
+            for (const auto& [_, proxy] : RecoveredPeers) {
+                if (proxy) {
+                    ctx.Send(proxy, new TEvents::TEvPoisonPill);
+                }
+            }
+            RecoveredPeers.clear();
+        }
+
         void HandlePoison(TEvents::TEvPoisonPill::TPtr &ev, const TActorContext &ctx) {
             Y_UNUSED(ev);
             ActiveActors.KillAndClear(ctx);
+            DropRecoveredPeers(ctx);
             ReleaseStartupDataSyncToken(ctx);
             Die(ctx);
         }
@@ -728,6 +763,7 @@ namespace NKikimr {
                 SyncerCtx->VCtx->VDiskLogPrefix);
 
             GInfo = msg->NewInfo;
+            DropRecoveredPeers(ctx);
             // reconfigure scheduler
             if (SchedulerId) {
                 ctx.Send(SchedulerId, msg->Clone());

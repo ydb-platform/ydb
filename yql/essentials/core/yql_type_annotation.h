@@ -1,5 +1,7 @@
 #pragma once
 
+#include <yql/essentials/core/project_settings/yql_project_settings.h>
+
 #include "yql_data_provider.h"
 #include "yql_udf_index_package_set.h"
 #include "yql_udf_resolver.h"
@@ -33,6 +35,7 @@
 #include <util/generic/vector.h>
 #include <util/digest/city.h>
 
+#include <expected>
 #include <functional>
 #include <utility>
 #include <vector>
@@ -40,6 +43,9 @@
 namespace NYql {
 
 using TTypeAnnCallableFactory = std::function<TAutoPtr<IGraphTransformer>()>;
+using TLayersRegistryFactory = std::function<NLayers::ILayersRegistryPtr(
+    const THashMap<TString, NLayers::IRemoteLayerProviderPtr>&,
+    const THashMap<TString, NLayers::ILayersIntegrationPtr>&)>;
 
 class IUrlLoader: public TThrRefBase {
 public:
@@ -108,6 +114,8 @@ public:
         UserData_ = userData;
     }
 
+    void SetQueryLangVer(TLangVersion langVer);
+
     void SetUrlLoader(IUrlLoader::TPtr loader) {
         UrlLoader_ = loader;
     }
@@ -149,6 +157,7 @@ public:
     bool AddFromMemory(const std::string_view& file, const TString& body, TExprContext& ctx, ui16 syntaxVersion, ui32 packageVersion, TPosition pos) final;
     bool AddFromMemory(const std::string_view& file, const TString& body, TExprContext& ctx, ui16 syntaxVersion, ui32 packageVersion, TPosition pos, TString& moduleName, std::vector<TString>* exports = nullptr, std::vector<TString>* imports = nullptr) final;
     bool Link(TExprContext& ctx) override;
+    bool AddDynamicLibrary(TStringBuf name, const TString& body, TStringBuf syntax, TLangVersion langVer, TExprContext& ctx, TPosition pos) override;
     void UpdateNextUniqueId(TExprContext& ctx) const override;
     ui64 GetNextUniqueId() const override;
     IModuleResolver::TPtr CreateMutableChild() const override;
@@ -156,16 +165,18 @@ public:
     TString GetFileAliasPrefix() const override;
 
 private:
-    bool AddFromMemory(const TString& fullName, const TString& moduleName, bool sExpr, const TString& body, TExprContext& ctx, ui16 syntaxVersion, ui32 packageVersion, TPosition pos, std::vector<TString>* exports = nullptr, std::vector<TString>* imports = nullptr);
+    bool AddFromMemory(const TString& fullName, const TString& moduleName, bool sExpr, const TString& body, TExprContext& ctx, ui16 syntaxVersion, ui32 packageVersion, TPosition pos, TLangVersion langVer, std::vector<TString>* exports = nullptr, std::vector<TString>* imports = nullptr);
     THashMap<TString, TLibraryCohesion> FilterLibsByVersion() const;
     static TString ExtractPackageNameFromModule(TStringBuf moduleName);
     TString SubstParameters(const TString& str);
     bool IsSExpr(bool isYql, bool isYqls, const TString& body) const;
+    TLangVersion GetAttachedLibraryLangVer() const;
 
     const NSQLTranslation::TTranslators Translators_;
     THolder<TExprContext> OwnedCtx_;
     const TModulesTable* ParentModules_ = nullptr;
     TUserDataStorage::TPtr UserData_;
+    TLangVersion QueryLangVer_ = UnknownLangVersion;
     IUrlLoader::TPtr UrlLoader_;
     TMaybe<NYT::TNode> Parameters_;
     TCredentials::TPtr Credentials_;
@@ -205,6 +216,8 @@ struct TYqlOperationOptions {
     TMaybe<TString> AttrsYson;
     TMaybe<NYT::TNode> ParametersYson;
     TMaybe<TString> ProjectSlug;
+    bool IsAgent = false;
+    TMaybe<TString> AgentOwner;
 };
 
 class TColumnOrder {
@@ -362,6 +375,12 @@ enum class EBlockEngineMode {
     Force /* "force" */,
 };
 
+enum class EEmptyStructDistinctMode {
+    Legacy /* "legacy" */,
+    Fail /* "fail" */,
+    New /* "new" */,
+};
+
 enum class EDecimalConversionMode {
     WithoutCommonTypeFixup /* "without_common_type_fixup" */,
     WithCommonTypeFixup /* "with_common_type_fixup" */,
@@ -401,6 +420,15 @@ struct TEvaluationStats {
 };
 
 struct TLineageSettings {
+    bool DistinctReadSchemas() const {
+        return Flags.contains("distinctreadschemas");
+    }
+
+    bool FixFlattenColumns() const {
+        return Flags.contains("fixflattencolumns");
+    }
+
+    THashSet<TString> Flags;
     bool EnableLineage = false;
     bool EnableStandaloneLineage = false;
     ui64 LineageOutputLimit = 40 * 1024 * 1024;  // 40 mb limit for lineage representation
@@ -501,10 +529,14 @@ struct TTypeAnnotationContext: public TThrRefBase {
     bool DeprecatedSQL = false;
     THashMap<std::tuple<TString, TString, const TTypeAnnotationNode*>, TUdfCachedInfo> UdfTypeCache; // (name,typecfg,type)->info
     bool UseTableMetaFromGraph = false;
+    bool FixedPartitionsByKeysAndLMapBehavior = false;
+    bool FixedSwitchBehavior = false;
     bool DiscoveryMode = false;
     bool WindowNewPipeline = true;
     bool ForceDq = false;
     bool DqCaptured = false; // TODO: Add before/after recapture transformers
+    // The current run or the recorded capture encountered DQ fallback.
+    bool IsDqFallback = false;
     bool EnableEvaluateExprCache = false;
     EFallbackPolicy DqFallbackPolicy = EFallbackPolicy::Default;
     bool StrictTableProps = true;
@@ -513,9 +545,9 @@ struct TTypeAnnotationContext: public TThrRefBase {
     bool CaseInsensitiveNamedArgs = false;
     ui32 FolderSubDirsLimit = 1000;
     bool UseBlocks = false;
+    bool SimulateUseBlocks = false;
     EBlockEngineMode BlockEngineMode = EBlockEngineMode::Disable;
-    THashMap<TString, size_t> NoBlockRewriteCallableStats;
-    THashMap<TString, size_t> NoBlockRewriteTypeStats;
+    TMaybe<EEmptyStructDistinctMode> EmptyStructDistinctMode;
     TMaybe<bool> PgEmitAggApply;
     IArrowResolver::TPtr ArrowResolver;
     TFileStoragePtr FileStorage;
@@ -545,14 +577,20 @@ struct TTypeAnnotationContext: public TThrRefBase {
     bool EarlyExpandSeq = true;
     bool DirectRowDependsOn = true;
     TEvaluationStats EvaluationStats;
+    NYT::TNode FlexibleStats = NYT::TNode::CreateMap();
     TLineageStats LineageStats;
     TLineageSettings LineageSettings;
+    // Report comparison failures after stages that can trigger DQ fallback.
+    bool HasLineageReplayMismatch = false;
     bool FuzzUntypedLambda = false;
     bool FuzzUniversal = false;
     TRuntimeSettings::TConstPtr RuntimeSettings;
     bool StrictConfigValidation = false;
+    THashSet<TString> AcceptedSqlProjectSettings;
+    TProjectSettings ProjectSettings;
 
     THashMap<TString, NLayers::IRemoteLayerProviderPtr> RemoteLayerProviderByName;
+    TLayersRegistryFactory LayersRegistryFactory;
     NLayers::ILayersRegistryPtr LayersRegistry;
 
     TMaybe<TColumnOrder> LookupColumnOrder(const TExprNode& node) const;
@@ -642,8 +680,10 @@ struct TTypeAnnotationContext: public TThrRefBase {
 
     bool Initialize(TExprContext& ctx);
     bool DoInitialize(TExprContext& ctx);
+    bool ValidateProjectSettings(TExprContext& ctx) const;
 
     TString GetDefaultDataSource() const;
+    std::expected<TString, TIssue> ResolveToken(TStringBuf name, const TPosition& position = {}, bool validateOnly = false) const;
 
     TMaybe<ui32> TranslateOperationId(ui64 id) const {
         auto it = NodeToOperationId.find(id);
@@ -693,9 +733,6 @@ struct TTypeAnnotationContext: public TThrRefBase {
     void IncNoBlockType(const TTypeAnnotationNode& type);
     void IncNoBlockType(ETypeAnnotationKind kind);
     void IncNoBlockType(NUdf::EDataSlot slot);
-
-    TVector<TString> GetTopNoBlocksCallables(size_t maxCount) const;
-    TVector<TString> GetTopNoBlocksTypes(size_t maxCount) const;
 
 private:
     EDecimalConversionMode DecimalConversionMode_ = EDecimalConversionMode::WithCommonTypeFixup;

@@ -31,6 +31,9 @@ class TKqpPhyQuery;
 
 namespace NKikimr::NKqp {
 
+class IRBOPlanObserver;
+struct TNativeQuery;
+
 struct TKqlTransformContext : TThrRefBase {
     TKqlTransformContext(const TIntrusivePtr<NYql::TKikimrConfiguration>& config, TIntrusivePtr<NYql::TKikimrQueryContext> queryCtx,
         TIntrusivePtr<NYql::TKikimrTablesData> tables);
@@ -46,7 +49,15 @@ struct TKqlTransformContext : TThrRefBase {
     TIntrusivePtr<NYql::TExprNode> ExplainTransformerInput; // Explain transformer must work after other transformers, but use input before peephole
     std::optional<NJson::TJsonValue> PlanJson; // JSON plan for the new optimizer
     TOptimizerCacheOutput CacheOutput;
+    // Serialized NKikimrKqpRbo::TPreCboSnapshot captured by the new RBO, if the plan supports one.
+    std::optional<TString> PreCboSnapshot;
     TMaybe<NYql::NNodes::TKiDataQueryBlocks> DataQueryBlocks;
+    std::shared_ptr<IRBOPlanObserver> RBOPlanObserver;
+
+    // Frontend input survives runner output resets and owns its RBO roots.
+    std::shared_ptr<TNativeQuery> NativeQuery;
+    TMaybe<bool> FrontendKeepInCache;
+    TMaybe<TString> FrontendCommandTag;
 
     void Reset();
 };

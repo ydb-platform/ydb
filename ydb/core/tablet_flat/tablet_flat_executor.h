@@ -28,7 +28,7 @@ namespace NTabletFlatExecutor {
 
 class TTransactionContext;
 class TExecutor;
-struct TPageCollectionTxEnv;
+struct TTransactionEnv;
 struct TSeat;
 class TExecutorCounters;
 class TDirectPartWriter;
@@ -36,7 +36,7 @@ struct TDirectPartResult;
 
 class TTableSnapshotContext : public TThrRefBase, TNonCopyable {
     friend class TExecutor;
-    friend struct TPageCollectionTxEnv;
+    friend struct TTransactionEnv;
 
     class TImpl;
     THolder<TImpl> Impl;
@@ -313,6 +313,8 @@ public:
     }
     virtual void ReleaseTxData(TTxMemoryProvider &/*provider*/, const TActorContext &/*ctx*/) {}
     virtual TTxType GetTxType() const { return UnknownTxType; }
+    // Include unclassified transaction CPU in split-by-load decisions.
+    virtual bool IsKeyedOperation() const { return true; }
 
     virtual void Describe(IOutputStream &out) const
     {
@@ -686,7 +688,8 @@ namespace NFlatExecutorSetup {
         virtual void StartVacuum(TVacuumTag tag) = 0;
         virtual void VacuumComplete(TVacuumGeneration generation, const TActorContext& ctx) = 0;
         virtual void MoveData(TEvTablet::TEvMoveData::TPtr&) = 0; // TEvMoveData is handled by basic executor
-        virtual void StartMoveDataVacuumFromOwner() = 0; // TEvMoveData is handled by tablet
+        // TEvMoveData is handled by tablet, groups are expected to be already validated
+        virtual void StartMoveDataVacuumFromOwner(THashSet<ui32> groups) = 0;
 
         ui32 Generation() const { return Generation0; }
         ui32 Step() const { return Step0; }

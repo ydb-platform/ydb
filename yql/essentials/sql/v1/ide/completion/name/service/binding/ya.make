@@ -6,7 +6,7 @@ SRCS(
 
 PEERDIR(
     yql/essentials/sql/v1/ide/completion/name/service
-    yql/essentials/sql/v1/ide/completion/name/service/static
+    yql/essentials/sql/v1/ide/completion/name/service/static/common
 )
 
 END()

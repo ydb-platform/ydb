@@ -1,11 +1,12 @@
 #include "syncer.h"
 
 #include <ydb/core/blobstorage/base/blobstorage_events.h>
-#include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_mirror3dc_write_quorum.h>
+#include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_partlayout.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/hfunc.h>
 #include <ydb/library/actors/core/interconnect.h>
 
+#include <bit>
 #include <map>
 
 namespace NKikimr::NGroupSyncer {
@@ -30,7 +31,7 @@ class TMirror3dcRepairSyncer : public TActorBootstrapped<TMirror3dcRepairSyncer>
 
     void ClearRestoreTarget() {
         if (RestoreTarget && RestoreTarget->NodeId() != SelfId().NodeId()) {
-            Send(TActivationContext::InterconnectProxy(RestoreTarget->NodeId()), new TEvents::TEvUnsubscribe);
+            Send(TActivationContext::InterconnectProxy(RestoreTarget->NodeId()), NActors::NewEvent<TEvents::TEvUnsubscribe>());
         }
         RestoreTarget.reset();
     }
@@ -41,12 +42,12 @@ class TMirror3dcRepairSyncer : public TActorBootstrapped<TMirror3dcRepairSyncer>
     }
 
     void Finish(NKikimrProto::EReplyStatus status) {
-        Send(NotifyId, new TEvMirror3dcRepairScanResult(status));
+        Send(NotifyId, NActors::NewEvent<TEvMirror3dcRepairScanResult>(status));
         PassAway();
     }
 
     void ReadPage() {
-        std::unique_ptr<TEvBlobStorage::TEvAssimilate> request = std::make_unique<TEvBlobStorage::TEvAssimilate>(
+        std::unique_ptr<TEvBlobStorage::TEvAssimilate> request = NActors::MakeEventUnique<TEvBlobStorage::TEvAssimilate>(
             SkipBlocks, SkipBarriers, SkipBlobs, /*ignoreDecommitState=*/ true, /*reverse=*/ true);
         request->ExpectedGeneration = Info->GroupGeneration;
         request->IncludePartPlacement = true;
@@ -96,7 +97,7 @@ class TMirror3dcRepairSyncer : public TActorBootstrapped<TMirror3dcRepairSyncer>
                     continue;
                 }
             }
-            std::optional<TMirror3dcWriteQuorumChecker> checker = TMirror3dcWriteQuorumChecker::TryCreate(*Info, blob.Id.Hash());
+            const auto checker = Info->TryPrepareBlobQuorum(blob.Id.Hash());
             if (!checker) {
                 return Finish(NKikimrProto::ERROR);
             }
@@ -113,7 +114,7 @@ class TMirror3dcRepairSyncer : public TActorBootstrapped<TMirror3dcRepairSyncer>
                 if (parts) {
                     PendingDisk = disk;
                     PendingPart = std::countr_zero(parts);
-                    RestorePart(blob.Id);
+                    RestorePart(blob);
                     return;
                 }
             }
@@ -122,13 +123,15 @@ class TMirror3dcRepairSyncer : public TActorBootstrapped<TMirror3dcRepairSyncer>
         ReadPage();
     }
 
-    void RestorePart(const TLogoBlobID& blobId) {
+    void RestorePart(const TBlob& blob) {
+        const TLogoBlobID& blobId = blob.Id;
         TVDiskID diskId = Info->GetVDiskInSubgroup(PendingDisk, blobId.Hash());
         std::unique_ptr<TEvVRestorePart> request = std::make_unique<TEvVRestorePart>();
         VDiskIDFromVDiskID(diskId, request->Record.MutableVDiskID());
         LogoBlobIDFromLogoBlobID(TLogoBlobID(blobId, PendingPart + 1), request->Record.MutableBlobID());
         TInstant deadline = TActivationContext::Now() + RestorePartTimeout;
         request->Record.SetDeadline(deadline.GetValue());
+        request->Record.SetIssueKeepFlag(blob.Keep && !blob.DoNotKeep);
         RestoreTarget = Info->GetActorId(TVDiskIdShort(diskId));
         ui32 flags = IEventHandle::FlagTrackDelivery;
         if (RestoreTarget->NodeId() != SelfId().NodeId()) {
@@ -184,10 +187,6 @@ public:
         }
         const TMirror3dcGroupState& state = Info->GetMirror3dcState();
         if (!IsValidMirror3dcGroupConfiguration({state.State, state.FailRealmStates})) {
-            return Finish(NKikimrProto::ERROR);
-        }
-        std::optional<TMirror3dcGroupLayouts> layouts = GetMirror3dcGroupLayouts(state.State);
-        if (layouts->Durability == EMirror3dcLayout::LAYOUT_0) {
             return Finish(NKikimrProto::ERROR);
         }
         Become(&TThis::StateWork);

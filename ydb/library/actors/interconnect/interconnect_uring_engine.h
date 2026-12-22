@@ -11,6 +11,7 @@
 #include "events/events.h"
 #include "interconnect_stream.h"
 #include "types.h"
+#include "v2_compression.h"
 
 #include <memory>
 #include <vector>
@@ -48,10 +49,11 @@ namespace NActors {
 
         // Registers a connected socket, arms receiving, and returns an opaque non-zero handle (0 on
         // failure). The engine holds a reference to the socket until Unregister fully drains. Thread-safe.
+        // `compression` is the negotiated stream compression mode; compression.Xdc requires xdcSocket.
         virtual ui64 Register(TIntrusivePtr<NInterconnect::TStreamSocket> socket, const TActorId& sessionActorId,
             TScopeId peerScopeId, std::function<void(TDisconnectReason)> onDisconnectCallback,
             bool sendPings, std::shared_ptr<std::atomic<int64_t>> clockSkew, std::shared_ptr<std::atomic<uint64_t>> pingRTT,
-            TIntrusivePtr<NInterconnect::TStreamSocket> xdcSocket = {}) = 0;
+            TIntrusivePtr<NInterconnect::TStreamSocket> xdcSocket = {}, TV2CompressionMode compression = {}) = 0;
 
         // Put a message into outgoing queue. Thread-safe.
         virtual void Send(ui64 conn, std::unique_ptr<IEventHandle> ev, TIntrusivePtr<IReceiveCallback> callback = nullptr) = 0;

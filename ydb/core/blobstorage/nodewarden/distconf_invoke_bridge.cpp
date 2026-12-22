@@ -4,9 +4,224 @@
 
 #include <ydb/core/protos/bridge.pb.h>
 
+#define YDB_LOG_THIS_FILE_COMPONENT BS_NODE
+
 namespace NKikimr::NStorage {
 
     using TInvokeRequestHandlerActor = TDistributedConfigKeeper::TInvokeRequestHandlerActor;
+
+    namespace {
+
+        bool IsBridgeSwitchApplied(NKikimrBridge::TClusterState target, const NKikimrBridge::TClusterState& current) {
+            UpdateClusterStateGuid(&target);
+            return NBridge::IsSameClusterState(target, current);
+        }
+
+        class TStartupBridgeFailoverActor : public TActorBootstrapped<TStartupBridgeFailoverActor> {
+            const TBridgeFailoverOnStartup Options;
+            std::optional<NKikimrBlobStorage::TEvNodeConfigInvokeOnRoot> Request;
+            TActorId Keeper;
+            TStorageConfigPtr CommittedConfig;
+            std::optional<ui64> LocalGeneration;
+            TString LastError;
+            bool CheckingOutcome = false;
+
+            static constexpr ui64 TimeoutCookie = 1;
+
+        public:
+            explicit TStartupBridgeFailoverActor(TBridgeFailoverOnStartup options)
+                : Options(std::move(options))
+            {}
+
+            void Bootstrap(TActorId keeper) {
+                Keeper = keeper;
+                Become(&TThis::StateFunc);
+                YDB_LOG_NOTICE("Startup bridge failover requested",
+                    {"nodeId", SelfId().NodeId()},
+                    {"failedPile", Options.FailedPile},
+                    {"newPrimary", Options.NewPrimary},
+                    {"expectedGeneration", Options.ExpectedGeneration});
+                TActivationContext::Schedule(TDuration::Minutes(2),
+                    IEventHandle::Create(TEvents::TSystem::Wakeup, 0, SelfId(), {}, nullptr, TimeoutCookie));
+            }
+
+        private:
+            void Handle(TEvNodeWardenStorageConfig::TPtr& ev) {
+                const auto& msg = *ev->Get();
+                CommittedConfig = msg.CommittedConfig;
+                if (Request) {
+                    if (CheckingOutcome) {
+                        CheckOutcome();
+                    }
+                    return;
+                }
+
+                if (!msg.Config || !msg.Config->GetGeneration() || !msg.Config->HasClusterState() || !msg.BridgeInfo) {
+                    return;
+                }
+                const auto& current = msg.Config->GetClusterState();
+                LocalGeneration = current.GetGeneration();
+                if (*LocalGeneration < Options.ExpectedGeneration) {
+                    return;
+                }
+
+                const auto* primary = msg.BridgeInfo->PrimaryPile;
+                const auto* target = msg.BridgeInfo->GetPileForNode(SelfId().NodeId());
+                if (*LocalGeneration > Options.ExpectedGeneration) {
+                    const auto* failed = msg.BridgeInfo->ResolvePile(Options.FailedPile);
+                    if (*LocalGeneration == Options.ExpectedGeneration + 1 && target && target == primary &&
+                            target->Name == Options.NewPrimary && !msg.BridgeInfo->BeingPromotedPile && failed &&
+                            failed->State == NKikimrBridge::TClusterState::DISCONNECTED) {
+                        if (CommittedConfig && CommittedConfig->HasClusterState() &&
+                                NBridge::IsSameClusterState(current, CommittedConfig->GetClusterState())) {
+                            FinishSuccess("Startup bridge failover already applied");
+                        }
+                        return;
+                    }
+                    return Reject(TStringBuilder() << "Local bridge cluster state generation is " << *LocalGeneration);
+                }
+                if (primary->Name != Options.FailedPile) {
+                    return Reject("The failed pile must be the current primary");
+                } else if (!target || target == primary || target->Name != Options.NewPrimary ||
+                        target->State != NKikimrBridge::TClusterState::SYNCHRONIZED) {
+                    return Reject("The new primary must be the local synchronized pile");
+                }
+
+                auto* command = Request.emplace().MutableSwitchBridgeClusterState();
+                command->SetExpectedGeneration(Options.ExpectedGeneration);
+                auto* next = command->MutableNewClusterState();
+                next->CopyFrom(current);
+                next->SetGeneration(Options.ExpectedGeneration + 1);
+                next->SetPerPileState(primary->BridgePileId.GetPileIndex(), NKikimrBridge::TClusterState::DISCONNECTED);
+                target->BridgePileId.CopyToProto(next, &NKikimrBridge::TClusterState::SetPrimaryPile);
+                target->BridgePileId.CopyToProto(next, &NKikimrBridge::TClusterState::SetPromotedPile);
+                SendRequest();
+            }
+
+            void SendRequest() {
+                auto request = std::make_unique<TEvNodeConfigInvokeOnRoot>();
+                request->Record.CopyFrom(*Request);
+                Send(Keeper, request.release());
+            }
+
+            bool HasAppliedTarget() const {
+                return CommittedConfig && CommittedConfig->HasClusterState() &&
+                    IsBridgeSwitchApplied(Request->GetSwitchBridgeClusterState().GetNewClusterState(),
+                        CommittedConfig->GetClusterState());
+            }
+
+            bool CheckOutcome() {
+                if (!CommittedConfig || !CommittedConfig->HasClusterState() ||
+                        CommittedConfig->GetClusterState().GetGeneration() <= Options.ExpectedGeneration) {
+                    return false;
+                }
+                if (HasAppliedTarget()) {
+                    FinishSuccess("Startup bridge failover already applied");
+                } else {
+                    ReportUnknown(LastError);
+                }
+                return true;
+            }
+
+            void Handle(TEvNodeConfigInvokeOnRootResult::TPtr& ev) {
+                using TResult = NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult;
+                const auto& result = ev->Get()->Record;
+                switch (result.GetStatus()) {
+                    case TResult::OK:
+                        return FinishSuccess("Startup bridge failover succeeded");
+
+                    case TResult::GENERATION_MISMATCH:
+                        // The root may be behind the starting node. Retry the original request until a later commit is known.
+                        CheckingOutcome = true;
+                        [[fallthrough]];
+                    case TResult::NO_QUORUM:
+                    case TResult::RACE:
+                        LastError = result.GetErrorReason();
+                        if (!CheckingOutcome || !CheckOutcome()) {
+                            Schedule(TDuration::Seconds(1), NActors::NewEvent<TEvents::TEvWakeup>());
+                        }
+                        return;
+
+                    default:
+                        if (HasAppliedTarget()) {
+                            return FinishSuccess("Startup bridge failover already applied");
+                        }
+                        return ReportUnknown(result.GetErrorReason());
+                }
+            }
+
+            void HandleWakeup(STFUNC_SIG) {
+                if (ev->Cookie == TimeoutCookie) {
+                    if (!Request) {
+                        return Reject(TStringBuilder() << "Timed out waiting for the requested bridge cluster state. Local generation: "
+                            << LocalGeneration);
+                    }
+                    if (HasAppliedTarget()) {
+                        return FinishSuccess("Startup bridge failover already applied");
+                    }
+                    ReportUnknown(TStringBuilder() << "Timed out waiting for confirmation. A submitted request may still complete. "
+                        << LastError);
+                } else {
+                    SendRequest();
+                }
+            }
+
+            void FinishSuccess(TStringBuf message) {
+                YDB_LOG_NOTICE(message,
+                    {"nodeId", SelfId().NodeId()},
+                    {"failedPile", Options.FailedPile},
+                    {"newPrimary", Options.NewPrimary},
+                    {"generation", Options.ExpectedGeneration + 1});
+                PassAway();
+            }
+
+            void Reject(TStringBuf error) {
+                FinishWithError("Startup bridge failover rejected", error);
+            }
+
+            void ReportUnknown(TStringBuf error) {
+                FinishWithError("Startup bridge failover outcome unknown", error);
+            }
+
+            void FinishWithError(TStringBuf message, TStringBuf error) {
+                YDB_LOG_ERROR(TStringBuilder() << message << ". " << error,
+                    {"nodeId", SelfId().NodeId()},
+                    {"failedPile", Options.FailedPile},
+                    {"newPrimary", Options.NewPrimary},
+                    {"expectedGeneration", Options.ExpectedGeneration});
+                PassAway();
+            }
+
+            void PassAway() override {
+                Send(Keeper, NActors::NewEvent<TEvents::TEvGone>());
+                TActorBootstrapped::PassAway();
+            }
+
+            STRICT_STFUNC(StateFunc,
+                hFunc(TEvNodeWardenStorageConfig, Handle);
+                hFunc(TEvNodeConfigInvokeOnRootResult, Handle);
+                fFunc(TEvents::TSystem::Wakeup, HandleWakeup);
+                cFunc(TEvents::TSystem::Poison, PassAway);
+            )
+        };
+
+    } // anonymous namespace
+
+    void TDistributedConfigKeeper::StartBridgeFailoverOnStartup() {
+        const auto& options = *Cfg->BridgeFailoverOnStartup;
+        const auto reject = [&](TStringBuf error) {
+            YDB_LOG_ERROR("Startup bridge failover rejected",
+                {"nodeId", SelfId().NodeId()},
+                {"failedPile", options.FailedPile},
+                {"newPrimary", options.NewPrimary},
+                {"expectedGeneration", options.ExpectedGeneration},
+                {"error", error});
+        };
+        if (!IsSelfStatic) {
+            return reject("Startup failover requires an existing static node");
+        }
+        StartupBridgeFailoverActor = Register(new TStartupBridgeFailoverActor(options));
+    }
 
     void TInvokeRequestHandlerActor::NeedBridgeMode() {
         if (!Self->Cfg->BridgeConfig) {
@@ -25,10 +240,8 @@ namespace NKikimr::NStorage {
         }
     }
 
-    void TInvokeRequestHandlerActor::SwitchBridgeClusterState(const TQuery::TSwitchBridgeClusterState& cmd) {
+    bool TInvokeRequestHandlerActor::ValidateBridgeSwitch(const TQuery::TSwitchBridgeClusterState& cmd) {
         NeedBridgeMode();
-
-        RunCommonChecks(/*requireScepter=*/ false);
 
         // Compare-and-set. It goes before the checks of the new state: a command built from another generation
         // may fail them (for example, the pile count has changed), and it must still be reported as a mismatch.
@@ -94,7 +307,17 @@ namespace NKikimr::NStorage {
                             throw TExError() << "Can't switch to NOT_SYNCHRONIZED_2 directly";
 
                         case NKikimrBridge::TClusterState::SUSPENDED:
-                            // explicit SUSPENDED request is allowed
+                            if (currentState != NKikimrBridge::TClusterState::SYNCHRONIZED) {
+                                // the suspended pile takes part in configuration quorum and its state storage rings
+                                // count as synchronized ones, which only the pile in sync can have
+                                throw TExError() << "Pile '" << Self->BridgeInfo->Piles[i].Name << "' is "
+                                    << NKikimrBridge::TClusterState::EPileState_Name(currentState)
+                                    << ", only SYNCHRONIZED pile can be suspended; switch it to DISCONNECTED instead";
+                            }
+                            break;
+
+                        case NKikimrBridge::TClusterState::HOT_STANDBY:
+                            // explicit request is allowed for a non-primary pile
                             break;
 
                         case NKikimrBridge::TClusterState::INACTIVE:
@@ -114,8 +337,19 @@ namespace NKikimr::NStorage {
                 throw TExError() << "New cluster state generation# " << newClusterState.GetGeneration()
                     << " expected# " << current.GetGeneration() + 1;
             }
+            return numDifferent && onlyDisconnects;
         }
+        return false;
+    }
 
+    void TInvokeRequestHandlerActor::SwitchBridgeClusterState(const TQuery::TSwitchBridgeClusterState& cmd) {
+        RunCommonChecks(/*requireScepter=*/ false);
+        if (BridgeFailover && !cmd.HasExpectedGeneration() &&
+                IsBridgeSwitchApplied(cmd.GetNewClusterState(), Self->StorageConfig->GetClusterState())) {
+            return StartCommitConfirmation(Self->StorageConfig.get());
+        }
+        BridgeFailover = ValidateBridgeSwitch(cmd);
+        const auto& newClusterState = cmd.GetNewClusterState();
         NKikimrBlobStorage::TStorageConfig config = *Self->StorageConfig;
         auto *clusterState = config.MutableClusterState();
         auto *details = config.MutableClusterStateDetails();
@@ -127,7 +361,18 @@ namespace NKikimr::NStorage {
         }
         clusterState->CopyFrom(newClusterState);
 
-        auto markPileUnsynced = [&](size_t pileIndex) {
+        for (const auto& [changedPileIndex, prevState] : changedPiles) {
+            if (prevState == NKikimrBridge::TClusterState::HOT_STANDBY &&
+                    clusterState->GetPerPileState(changedPileIndex) == NKikimrBridge::TClusterState::NOT_SYNCHRONIZED_1 &&
+                    Self->HasConnectedNodeQuorum(*Self->StorageConfig, TBridgePileId::FromPileIndex(changedPileIndex))) {
+                // Rejoin of the standby that is connected: the pile takes part in data quorum at once, as it would when
+                // switching to NOT_SYNCHRONIZED_2 the next moment. Writers that don't know it yet send it their writes in
+                // background (instead of skipping it), so the parts reconciled while in standby can be taken for synced.
+                clusterState->SetPerPileState(changedPileIndex, NKikimrBridge::TClusterState::NOT_SYNCHRONIZED_2);
+            }
+        }
+
+        auto markPileUnsynced = [&](size_t pileIndex) -> NKikimrBridge::TClusterStateDetails::TPileSyncState& {
             for (size_t i = 0; i < details->PileSyncStateSize(); ++i) {
                 const auto& item = details->GetPileSyncState(i);
                 const auto bridgePileId = TBridgePileId::FromProto(&item, &std::decay_t<decltype(item)>::GetBridgePileId);
@@ -142,6 +387,7 @@ namespace NKikimr::NStorage {
                 &std::decay_t<decltype(*state)>::SetBridgePileId);
             state->SetBecameUnsyncedGeneration(clusterState->GetGeneration());
             state->SetUnsyncedBSC(true);
+            return *state;
         };
 
         std::vector<size_t> resetPileIndices;
@@ -150,7 +396,8 @@ namespace NKikimr::NStorage {
             switch (clusterState->GetPerPileState(changedPileIndex)) {
                 case NKikimrBridge::TClusterState::DISCONNECTED:
                 case NKikimrBridge::TClusterState::SUSPENDED:
-                    // This pile no longer participates in replication.
+                case NKikimrBridge::TClusterState::HOT_STANDBY:
+                    // Writes to this pile are no longer required to succeed.
                     markPileUnsynced(changedPileIndex);
                     resetPileIndices.push_back(changedPileIndex);
                     sourceLost |= prevState == NKikimrBridge::TClusterState::SYNCHRONIZED;
@@ -167,8 +414,13 @@ namespace NKikimr::NStorage {
                     }
                     break;
 
-                case NKikimrBridge::TClusterState::SYNCHRONIZED:
                 case NKikimrBridge::TClusterState::NOT_SYNCHRONIZED_2:
+                    Y_ABORT_UNLESS(prevState == NKikimrBridge::TClusterState::HOT_STANDBY);
+                    markPileUnsynced(changedPileIndex).SetFromHotStandby(true);
+                    resetPileIndices.push_back(changedPileIndex);
+                    break;
+
+                case NKikimrBridge::TClusterState::SYNCHRONIZED:
                 case NKikimrBridge::TClusterState::INACTIVE:
                     Y_ABORT("invalid transition");
 
@@ -199,7 +451,24 @@ namespace NKikimr::NStorage {
             ResetStaticGroupPileParts(&config, pileIds, clusterState->GetGeneration());
         }
 
-        StartProposition(&config, /*mindPrev=*/ false);
+        if (std::ranges::find(clusterState->GetPerPileState(), NKikimrBridge::TClusterState::HOT_STANDBY) !=
+                clusterState->GetPerPileState().end() &&
+                GetRequiredBridgeFeatureLevel(config) < BridgeFeatureLevelHotStandby) {
+            // Older nodes don't understand the new state. Check connected participants before enabling it, and retain
+            // the requirement afterwards so that nodes returning later can't serve this cluster with old semantics.
+            auto registry = Self->GetConfigPileRegistry(config);
+            Y_ABORT_UNLESS(registry);
+            *details->MutablePileRegistry() = std::move(*registry);
+            details->MutablePileRegistry()->SetRequiredFeatureLevel(BridgeFeatureLevelHotStandby);
+            // the nodes of the piles that can't connect now (like the DISCONNECTED one turning HOT_STANDBY) are fenced by
+            // the handshake when they come back, as the required level is persisted
+            RequireConnectedNodesCapability(BridgeFeatureLevelHotStandby, TBridgePileId(),
+                [this, config = std::move(config)]() mutable {
+                    StartProposition(&config, /*mindPrev=*/ false);
+                });
+        } else {
+            StartProposition(&config, /*mindPrev=*/ false);
+        }
     }
 
     void TInvokeRequestHandlerActor::NotifyBridgeSyncFinished(const TQuery::TNotifyBridgeSyncFinished& cmd) {
@@ -220,6 +489,9 @@ namespace NKikimr::NStorage {
                 if (cmd.HasBSC()) {
                     if (!cmd.GetBSC()) {
                         throw TExError() << "Incorrect request";
+                    }
+                    if (!state.GetUnsyncedBSC()) {
+                        return StartCommitConfirmation();
                     }
                     state.SetUnsyncedBSC(false);
                 }
@@ -330,14 +602,13 @@ namespace NKikimr::NStorage {
             throw TExError() << "Cluster is already bridged one";
         }
 
-        // nodes running without BridgeConfig won't be able to work in bridged cluster, as well as the ones of versions
-        // not supporting the features the converted cluster requires
-        THashSet<ui32> requiredNodeIds;
-        for (const auto& node : Self->StorageConfig->GetAllNodes()) {
-            requiredNodeIds.insert(node.GetNodeId());
-        }
+        // every connected node gets the converted config, so it must run with BridgeConfig and support the features
+        // the converted cluster requires; nodes being down or partitioned are not waited for: the ones returning with
+        // compatible settings catch up through the config exchange, while the connectivity checker refuses the ones
+        // running without BridgeConfig or of older versions until the admin restarts them properly
         const bool skipStoragePoolConversion = cmd.GetSkipStoragePoolConversion();
-        RequireBridgeCapability(BridgeFeatureLevel, std::move(requiredNodeIds), {}, [this, skipStoragePoolConversion] {
+        RequireBridgeCapability(GetConversionBridgeFeatureLevel(*Self->Cfg->BridgeConfig), {}, {},
+                [this, skipStoragePoolConversion] {
             NKikimrBlobStorage::TStorageConfig config = *Self->StorageConfig;
             if (auto error = ConvertStorageConfigToBridge(&config, *Self->Cfg->BridgeConfig,
                     skipStoragePoolConversion)) {
@@ -357,7 +628,7 @@ namespace NKikimr::NStorage {
         if (!Self->SelfManagementEnabled) {
             throw TExError() << "Self-management must be enabled to roll the bridged cluster back";
         } else if (NBridge::IsRollbackPending(details)) {
-            return Finish(TResult::OK, std::nullopt); // being rolled back already, see the rollback status
+            return StartCommitConfirmation();
         } else if (details.HasPendingPileOperation()) {
             throw TExError() << "Operation on pile is in progress";
         } else if (details.PileSyncStateSize()) {
@@ -502,17 +773,23 @@ namespace NKikimr::NStorage {
     void TInvokeRequestHandlerActor::NotifyBscConversionFinished(const TQuery::TNotifyBscConversionFinished& cmd) {
         RunCommonChecks();
 
-        const auto& details = Self->StorageConfig->GetClusterStateDetails();
+        const auto& current = *Self->StorageConfig;
+        const auto& details = current.GetClusterStateDetails();
         if (!details.GetBscConversionPending()) {
+            const auto& previous = current.GetPrevConfig().GetClusterStateDetails();
+            if (current.GetGeneration() && current.HasClusterState() && !NBridge::IsRollbackPending(details)
+                    && (!previous.GetBscConversionPending() || previous.GetBscConversionId() == cmd.GetBscConversionId())) {
+                return StartCommitConfirmation();
+            }
             return Finish(TResult::OK, std::nullopt); // already cleared
         } else if (cmd.GetBscConversionId() != details.GetBscConversionId()) {
             // late notification of the conversion the cluster has been rolled back from, BSC performs the current one
             // afterwards; BSC of older version reports no identity, but it can't take part in the conversion started by
-            // this version (which requires every node to support it), as it has 0 then
+            // this version (which requires every connected node to support it, and fences the others), as it has 0 then
             return Finish(TResult::OK, std::nullopt);
         }
 
-        NKikimrBlobStorage::TStorageConfig config = *Self->StorageConfig;
+        NKikimrBlobStorage::TStorageConfig config = current;
         config.MutableClusterStateDetails()->ClearBscConversionPending();
         config.MutableClusterStateDetails()->ClearBscConversionId();
         StartProposition(&config);
@@ -551,9 +828,9 @@ namespace NKikimr::NStorage {
         return pileId;
     }
 
-    void TInvokeRequestHandlerActor::RequirePileOperationCapability(TBridgePileId leavingPileId,
+    void TInvokeRequestHandlerActor::RequireConnectedNodesCapability(ui32 featureLevel, TBridgePileId leavingPileId,
             std::function<void()> callback) {
-        // every node connected to the cluster has to support pile operations; nodes of INACTIVE piles (including the one
+        // every node connected to the cluster has to support the feature; nodes of INACTIVE piles (including the one
         // being added), of DISCONNECTED ones (including the one being removed) can't connect, and the ones of lower
         // feature level are refused when their pile is back (connections are checked against the required level)
         const auto& config = *Self->StorageConfig;
@@ -566,16 +843,15 @@ namespace NKikimr::NStorage {
                 NBridge::GetPileState(config.GetClusterState(), *bridgePileId)).AllowsConnection;
             (outside ? ignoredNodeIds : requiredNodeIds).insert(node.GetNodeId());
         }
-        RequireBridgeCapability(BridgeFeatureLevelPileOps, std::move(requiredNodeIds), std::move(ignoredNodeIds),
-            std::move(callback));
+        RequireBridgeCapability(featureLevel, std::move(requiredNodeIds), std::move(ignoredNodeIds), std::move(callback));
     }
 
     void TInvokeRequestHandlerActor::AddBridgePile(const TQuery::TAddBridgePile& cmd) {
         const TBridgePileId pileId = CheckPileOperation(cmd.GetPileName(), NKikimrBridge::TClusterState::INACTIVE, true);
-        RequirePileOperationCapability(TBridgePileId(), [this, pileId] {
+        RequireConnectedNodesCapability(BridgeFeatureLevelPileOps, TBridgePileId(), [this, pileId] {
             // PDisks of the new pile are already known to BSC, static groups have to be allocated on the same ones
             BridgePileOpPileId = pileId;
-            Send(MakeBlobStorageNodeWardenID(SelfId().NodeId()), new TEvNodeWardenQueryBaseConfig);
+            Send(MakeBlobStorageNodeWardenID(SelfId().NodeId()), NActors::NewEvent<TEvNodeWardenQueryBaseConfig>());
         });
     }
 
@@ -605,7 +881,7 @@ namespace NKikimr::NStorage {
             // the notification may come late, when the operation it refers to has already been finished
             throw TExError() << "Pending pile operation is another one";
         } else if (cmd.HasErrorReason() && op.HasErrorReason() && op.GetErrorReason() == cmd.GetErrorReason()) {
-            return Finish(TResult::OK, std::nullopt); // nothing changes
+            return StartCommitConfirmation();
         }
 
         NKikimrBlobStorage::TStorageConfig config = *Self->StorageConfig;
@@ -662,7 +938,7 @@ namespace NKikimr::NStorage {
             }
         }
 
-        RequirePileOperationCapability(pileId, [this, pileId] {
+        RequireConnectedNodesCapability(BridgeFeatureLevelPileOps, pileId, [this, pileId] {
             NKikimrBlobStorage::TStorageConfig config = *Self->StorageConfig;
             auto *details = config.MutableClusterStateDetails();
             auto *op = details->MutablePendingPileOperation();

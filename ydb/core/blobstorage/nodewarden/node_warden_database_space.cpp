@@ -11,7 +11,7 @@ namespace {
             const NKikimrBlobStorage::TEvControllerDatabaseSpaceState& state) {
         auto ev = std::make_unique<TEvBlobStorage::TEvControllerDatabaseSpaceState>();
         ev->Record.CopyFrom(state);
-        TActivationContext::Send(new IEventHandle(subscriber, sender, ev.release(), IEventHandle::FlagTrackDelivery));
+        TActivationContext::Send(IEventHandle::Create(subscriber, sender, ev.release(), IEventHandle::FlagTrackDelivery));
     }
 
 } // anonymous
@@ -82,7 +82,9 @@ void TNodeWarden::Handle(TEvents::TEvUndelivered::TPtr ev) {
         return;
     }
 
-    if (ev->Get()->SourceType != TEvBlobStorage::EvControllerDatabaseSpaceState) {
+    if (ev->Get()->SourceType == TEvBlobStorage::EvNodeWardenStandbySeal) {
+        return OnStandbySealResolved(ev->Cookie, ev->Sender); // the proxy has gone, and it has reported what it had lost
+    } else if (ev->Get()->SourceType != TEvBlobStorage::EvControllerDatabaseSpaceState) {
         return;
     }
 

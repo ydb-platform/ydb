@@ -1,0 +1,3 @@
+RECURSE(
+    build_profiles
+)

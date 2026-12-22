@@ -26,6 +26,10 @@ struct TLeaderTabletInfo : TTabletInfo {
 public:
     static TString DEFAULT_STORAGE_POOL_NAME;
 
+    static TString NormalizeStoragePoolName(const TString& storagePool) {
+        return storagePool.empty() ? DEFAULT_STORAGE_POOL_NAME : storagePool;
+    }
+
     struct TChannel {
         TTabletId TabletId;
         ui32 ChannelId;
@@ -340,6 +344,7 @@ public:
     TString GetChannelStoragePoolName(const TChannelProfiles::TProfile::TChannel& channel) const;
     TString GetChannelStoragePoolName(ui32 channelId) const;
     TStoragePoolInfo& GetStoragePool(ui32 channelId) const;
+    void NotifyTabletCreated(TTransactionContext& txc, TSideEffects& sideEffects);
     void RestoreDeletedHistory(TTransactionContext& txc);
 
     void SetType(TTabletTypes::EType type);

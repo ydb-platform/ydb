@@ -10,6 +10,7 @@ PEERDIR(
     yql/essentials/public/fastcheck/abi
     yql/essentials/public/fastcheck/abi/interface
     yql/essentials/public/fastcheck/abi/serialization
+    yql/essentials/public/sql_meta
     yql/essentials/public/udf_meta/interface
 )
 
@@ -19,6 +20,7 @@ END()
 
 RECURSE(
     abi
+    metadata
 )
 
 RECURSE_FOR_TESTS(

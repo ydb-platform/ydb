@@ -12,8 +12,10 @@
 #include <ydb/core/tx/schemeshard/schemeshard.h>
 #include <ydb/core/util/proto_duration.h>
 #include <ydb/core/cms/console/console.h>
+#include <ydb/core/cms/console/configs_dispatcher.h>
 #include <ydb/public/api/protos/ydb_cms.pb.h>
 #include "health_check.h"
+#include <ydb/library/testlib/helpers.h>
 
 #include <util/stream/null.h>
 
@@ -61,6 +63,118 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
         BasicTest(new NHealthCheck::TEvSelfCheckRequest());
     }
 
+    Y_UNIT_TEST(BootstrapTabletReachability) {
+        TPortManager ports;
+        auto settings = TServerSettings(ports.GetPort()).SetNodeCount(4).SetUseRealThreads(false).SetDomainName("Root");
+        TServer server(settings);
+        auto& runtime = *server.GetRuntime();
+        const auto first = runtime.GetNodeId(0);
+        const auto second = runtime.GetNodeId(1);
+        const auto offline = runtime.GetNodeId(2);
+        const auto third = runtime.GetNodeId(3);
+        const auto absent = offline + 100;
+
+        auto config = std::make_shared<NKikimrConfig::TAppConfig>();
+        auto addTablet = [&](ui64 id, std::initializer_list<ui32> nodes) {
+            auto* tablet = config->MutableBootstrapConfig()->AddTablet();
+            tablet->SetType(NKikimrConfig::TBootstrap::NODE_BROKER);
+            tablet->MutableInfo()->SetTabletID(id);
+            for (ui32 node : nodes) {
+                tablet->AddNode(node);
+            }
+        };
+        addTablet(100, {first, second});
+        addTablet(101, {first});
+        addTablet(102, {second, first, offline, first});
+        addTablet(103, {second, offline});
+        addTablet(104, {absent, offline});
+        addTablet(105, {first, second, offline, absent});
+        addTablet(106, {first, second, third, offline, absent, absent + 1});
+
+        TActorId selfCheck;
+        auto configObserver = runtime.AddObserver<NConsole::TEvConfigsDispatcher::TEvGetConfigRequest>([&](auto&& ev) {
+            if (ev->Get()->ConfigItemKinds == TVector<ui32>{NKikimrConsole::TConfigItem::BootstrapConfigItem}) {
+                auto* response = new NConsole::TEvConfigsDispatcher::TEvGetConfigResponse();
+                response->Config = config;
+                selfCheck = ev->Sender;
+                runtime.Send(new IEventHandle(selfCheck, ev->Recipient, response), selfCheck.NodeId() - first);
+                ev.Reset();
+            }
+        });
+        auto nodeObserver = runtime.AddObserver<TEvWhiteboard::TEvSystemStateResponse>([&](auto&& ev) {
+            if (ev->Recipient == selfCheck && ev->Sender.NodeId() == offline) {
+                const auto actor = ev->Recipient;
+                runtime.Send(new IEventHandle(actor, actor, new TEvInterconnect::TEvNodeDisconnected(offline)));
+                ev.Reset();
+            }
+        });
+
+        const auto sender = runtime.AllocateEdgeActor();
+        runtime.Send(new IEventHandle(NHealthCheck::MakeHealthCheckID(), sender, new NHealthCheck::TEvSelfCheckRequest()));
+        TAutoPtr<IEventHandle> handle;
+        const auto result = runtime.GrabEdgeEvent<NHealthCheck::TEvSelfCheckResult>(handle)->Result;
+        using TFlag = Ydb::Monitoring::StatusFlag;
+        THashMap<TString, TFlag::Status> expected{
+            {"102", TFlag::BLUE}, {"103", TFlag::ORANGE}, {"104", TFlag::RED},
+            {"105", TFlag::YELLOW}, {"106", TFlag::BLUE}};
+        TString redTabletIssueId;
+        for (const auto& issue : result.issue_log()) {
+            const auto& location = issue.location().compute().tablet();
+            if (issue.type() != "TABLET" || location.type() != "NodeBroker") {
+                continue;
+            }
+            UNIT_ASSERT_VALUES_EQUAL(location.id_size(), 1);
+            const auto it = expected.find(location.id(0));
+            UNIT_ASSERT(it != expected.end());
+            UNIT_ASSERT_VALUES_EQUAL(issue.status(), it->second);
+            if (issue.status() == TFlag::RED) {
+                redTabletIssueId = issue.id();
+            }
+            expected.erase(it);
+        }
+        UNIT_ASSERT_C(expected.empty(), result.ShortDebugString());
+        UNIT_ASSERT(AnyOf(result.issue_log(), [&](const auto& issue) {
+            return issue.type() == "COMPUTE" && issue.status() == TFlag::RED && IsIn(issue.reason(), redTabletIssueId);
+        }));
+
+        nodeObserver.Remove();
+        config->MutableBootstrapConfig()->ClearTablet();
+        addTablet(105, {first, second, absent, absent + 1});
+        runtime.Send(new IEventHandle(NHealthCheck::MakeHealthCheckID(), sender, new NHealthCheck::TEvSelfCheckRequest()));
+        const auto quorumLoss = runtime.GrabEdgeEvent<NHealthCheck::TEvSelfCheckResult>(handle)->Result;
+        UNIT_ASSERT_VALUES_EQUAL_C(quorumLoss.self_check_result(), Ydb::Monitoring::SelfCheck::DEGRADED, quorumLoss.ShortDebugString());
+
+        auto bridge = std::make_shared<TBridgeInfo>();
+        bridge->Piles.push_back({.BridgePileId = TBridgePileId::FromPileIndex(0), .Name = "secondary", .State = NKikimrBridge::TClusterState::SYNCHRONIZED});
+        bridge->Piles.push_back({.BridgePileId = TBridgePileId::FromPileIndex(1), .Name = "primary", .State = NKikimrBridge::TClusterState::SYNCHRONIZED, .IsPrimary = true});
+        bridge->SelfNodePile = &bridge->Piles[0];
+        bridge->PrimaryPile = &bridge->Piles[1];
+        bridge->StaticNodeIdToPile[first] = bridge->SelfNodePile;
+        bridge->StaticNodeIdToPile[second] = bridge->SelfNodePile;
+        bridge->StaticNodeIdToPile[third] = bridge->PrimaryPile;
+        bridge->StaticNodeIdToPile[absent] = bridge->PrimaryPile;
+        auto bridgeObserver = runtime.AddObserver<TEvNodeWardenStorageConfig>([&](auto&& ev) {
+            ev->Get()->BridgeInfo = bridge;
+        });
+        config->MutableBootstrapConfig()->ClearTablet();
+        addTablet(107, {first, second});
+        addTablet(108, {first, second, absent});
+        addTablet(109, {first, second, third});
+        runtime.Send(new IEventHandle(NHealthCheck::MakeHealthCheckID(), sender, new NHealthCheck::TEvSelfCheckRequest()));
+        const auto bridgeResult = runtime.GrabEdgeEvent<NHealthCheck::TEvSelfCheckResult>(handle)->Result;
+        THashSet<TString> missingPrimary{"107", "108"};
+        for (const auto& issue : bridgeResult.issue_log()) {
+            const auto& compute = issue.location().compute();
+            if (issue.type() == "TABLET" && compute.tablet().type() == "NodeBroker") {
+                UNIT_ASSERT_VALUES_EQUAL(issue.status(), TFlag::RED);
+                UNIT_ASSERT_VALUES_EQUAL(compute.pile().name(), "primary");
+                UNIT_ASSERT_VALUES_EQUAL(compute.tablet().id_size(), 1);
+                UNIT_ASSERT(missingPrimary.erase(compute.tablet().id(0)));
+            }
+        }
+        UNIT_ASSERT_C(missingPrimary.empty(), bridgeResult.ShortDebugString());
+    }
+
     Y_UNIT_TEST(BasicNodeCheckRequest) {
         BasicTest(new NHealthCheck::TEvNodeCheckRequest());
     }
@@ -70,7 +184,66 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
         ev->Database = "/Root/this/db/does/not/exist";
         auto result = BasicTest(ev.release());
         Cerr << result.ShortDebugString() << Endl;
-        UNIT_ASSERT_VALUES_EQUAL(result.issue_log().size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(result.issue_log_size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(result.self_check_result(), Ydb::Monitoring::SelfCheck_Result::SelfCheck_Result_UNSPECIFIED);
+        UNIT_ASSERT_VALUES_EQUAL(result.issue_log(0).status(), Ydb::Monitoring::StatusFlag::GREY);
+        UNIT_ASSERT_VALUES_EQUAL(result.issue_log(0).message(), "Database does not exist");
+    }
+
+    void CheckHcResultHasIssueWithMessage(const Ydb::Monitoring::SelfCheckResult& result, const TString& type,
+        Ydb::Monitoring::StatusFlag::Status status, const TString& message);
+
+    void CheckDatabaseSchemeCacheNavigateFailure(bool timeout) {
+        const TString database = "/Root/this/db/does/not/exist";
+        TPortManager portManager;
+        const auto settings = TServerSettings(portManager.GetPort(2134))
+            .SetDomainName("Root")
+            .SetUseRealThreads(false);
+        TServer server(settings);
+        auto& runtime = *server.GetRuntime();
+        const auto sender = runtime.AllocateEdgeActor();
+        bool intercepted = false;
+        auto observer = runtime.AddObserver<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(
+            [&](auto&& response) {
+                for (auto& entry : response->Get()->Request->ResultSet) {
+                    if (CanonizePath(entry.Path) == database) {
+                        intercepted = true;
+                        if (timeout) {
+                            response.Reset();
+                            return;
+                        }
+                        entry.Status = TSchemeCacheNavigate::EStatus::LookupError;
+                    }
+                }
+            });
+
+        auto ev = std::make_unique<NHealthCheck::TEvSelfCheckRequest>();
+        ev->Database = database;
+        ev->Request.set_return_verbose_status(true);
+        if (timeout) {
+            ev->Request.mutable_operation_params()->mutable_operation_timeout()->set_seconds(5);
+        }
+        runtime.Send(new IEventHandle(NHealthCheck::MakeHealthCheckID(), sender, ev.release(), 0));
+
+        TAutoPtr<IEventHandle> handle;
+        const auto* response = runtime.GrabEdgeEvent<NHealthCheck::TEvSelfCheckResult>(handle, TDuration::Minutes(2));
+        UNIT_ASSERT(response);
+        const auto& result = response->Result;
+        UNIT_ASSERT_VALUES_EQUAL(result.self_check_result(), Ydb::Monitoring::SelfCheck::EMERGENCY);
+        UNIT_ASSERT_VALUES_EQUAL(result.database_status_size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(result.database_status(0).overall(), Ydb::Monitoring::StatusFlag::RED);
+        UNIT_ASSERT(intercepted);
+        CheckHcResultHasIssueWithMessage(result, "DATABASE", Ydb::Monitoring::StatusFlag::RED, timeout
+            ? "SchemeCache could not navigate the requested database: Timeout"
+            : "SchemeCache could not navigate the requested database: LookupError");
+    }
+
+    Y_UNIT_TEST(DatabaseSchemeCacheNavigateFails) {
+        CheckDatabaseSchemeCacheNavigateFailure(false);
+    }
+
+    Y_UNIT_TEST(DatabaseSchemeCacheNavigateTimeout) {
+        CheckDatabaseSchemeCacheNavigateFailure(true);
     }
 
     const int GROUP_START_ID = 0x80000000;
@@ -200,7 +373,8 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
         }
     };
 
-    void AddGroupsToSysViewResponse(NSysView::TEvSysView::TEvGetGroupsResponse::TPtr* ev, size_t groupCount = 1, bool addStatic = true) {
+    void AddGroupsToSysViewResponse(NSysView::TEvSysView::TEvGetGroupsResponse::TPtr* ev, size_t groupCount = 1, bool addStatic = true,
+            const TString& erasure = NHealthCheck::BLOCK_4_2) {
         auto& record = (*ev)->Get()->Record;
         auto entrySample = record.entries(0);
         record.clear_entries();
@@ -209,7 +383,7 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
             auto* entry = record.add_entries();
             entry->CopyFrom(entrySample);
             entry->mutable_key()->set_groupid(groupId);
-            entry->mutable_info()->set_erasurespeciesv2(NHealthCheck::BLOCK_4_2);
+            entry->mutable_info()->set_erasurespeciesv2(erasure);
             entry->mutable_info()->set_storagepoolid(poolId);
             entry->mutable_info()->set_generation(DEFAULT_GROUP_GENERATION);
         };
@@ -348,7 +522,8 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
     }
 
     void AddGroupVSlotInControllerConfigResponseWithStaticGroup(TEvBlobStorage::TEvControllerConfigResponse::TPtr* ev,
-        const NKikimrBlobStorage::TGroupStatus::E groupStatus, const TVDisks& vslots)
+        const NKikimrBlobStorage::TGroupStatus::E groupStatus, const TVDisks& vslots,
+        const TString& erasure = NHealthCheck::BLOCK_4_2)
     {
         auto& pbRecord = (*ev)->Get()->Record;
         auto pbConfig = pbRecord.mutable_response()->mutable_status(0)->mutable_baseconfig();
@@ -368,7 +543,7 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
         staticGroup->set_groupid(0);
         staticGroup->set_storagepoolid(0);
         staticGroup->set_operatingstatus(groupStatus);
-        staticGroup->set_erasurespecies(NHealthCheck::BLOCK_4_2);
+        staticGroup->set_erasurespecies(erasure);
         staticGroup->set_groupgeneration(DEFAULT_GROUP_GENERATION);
 
         auto group = pbConfig->add_group();
@@ -376,7 +551,7 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
         group->set_groupid(GROUP_START_ID);
         group->set_storagepoolid(1);
         group->set_operatingstatus(groupStatus);
-        group->set_erasurespecies(NHealthCheck::BLOCK_4_2);
+        group->set_erasurespecies(erasure);
         group->set_groupgeneration(DEFAULT_GROUP_GENERATION);
 
         group->clear_vslotid();
@@ -571,7 +746,7 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
 
     Ydb::Monitoring::SelfCheckResult RequestHcWithVdisks(const NKikimrBlobStorage::TGroupStatus::E groupStatus, const TVDisks& vdisks,
                                                          bool forStaticGroup = false, double occupancy = 0, bool withPhantomOnly = true,
-                                                         bool returnHints = false) {
+                                                         bool returnHints = false, const TString& erasure = NHealthCheck::BLOCK_4_2) {
         TPortManager tp;
         ui16 port = tp.GetPort(2134);
         ui16 grpcPort = tp.GetPort(2135);
@@ -601,7 +776,7 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
                 }
                 case TEvBlobStorage::EvControllerConfigResponse: {
                     auto *x = reinterpret_cast<TEvBlobStorage::TEvControllerConfigResponse::TPtr*>(&ev);
-                    AddGroupVSlotInControllerConfigResponseWithStaticGroup(x, groupStatus, vdisks);
+                    AddGroupVSlotInControllerConfigResponseWithStaticGroup(x, groupStatus, vdisks, erasure);
                     break;
                 }
                 case NSysView::TEvSysView::EvGetVSlotsResponse: {
@@ -620,7 +795,7 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
                 }
                 case NSysView::TEvSysView::EvGetGroupsResponse: {
                     auto* x = reinterpret_cast<NSysView::TEvSysView::TEvGetGroupsResponse::TPtr*>(&ev);
-                    AddGroupsToSysViewResponse(x);
+                    AddGroupsToSysViewResponse(x, 1, true, erasure);
                     break;
                 }
                 case NSysView::TEvSysView::EvGetStoragePoolsResponse: {
@@ -655,10 +830,19 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
         return runtime.GrabEdgeEvent<NHealthCheck::TEvSelfCheckResult>(handle)->Result;
     }
 
+    enum class EBridgePileRegistry {
+        Current,
+        MissingSecondPile,
+        FreeSecondPile,
+        MissingConfigReply,
+    };
+
     Ydb::Monitoring::SelfCheckResult RequestHcWithBridgeVdisks(const TVector<TVDisks>& groupVdisks,
             size_t bridgeGroupCount = 1, bool ordinary = false,
             std::array<NKikimrBridge::TClusterState::EPileState, 2> pileStates = {NKikimrBridge::TClusterState::SYNCHRONIZED, NKikimrBridge::TClusterState::SYNCHRONIZED},
-            bool inlinePile = false, bool bridgeModeEnabled = false)
+            bool inlinePile = false, bool bridgeModeEnabled = false, EBridgePileRegistry registry = EBridgePileRegistry::Current,
+            std::optional<NKikimrBlobStorage::EVDiskStatus> ordinaryGroupStatus = {}, bool separateOrdinaryPool = false,
+            std::optional<size_t> incorrectLayoutPile = {})
     {
         TPortManager tp;
         ui16 port = tp.GetPort(2134);
@@ -681,9 +865,21 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
         auto bridgeInfo = std::make_shared<TBridgeInfo>();
         bridgeInfo->Piles.push_back(TBridgeInfo::TPile{.BridgePileId = TBridgePileId::FromPileIndex(0), .Name = "pile0", .State = pileStates[0]});
         bridgeInfo->Piles.push_back(TBridgeInfo::TPile{.BridgePileId = TBridgePileId::FromPileIndex(1), .Name = "pile1", .State = pileStates[1]});
+        // pileStates[1] is unused when the second pile is removed or its slot is free.
+        if (registry == EBridgePileRegistry::MissingSecondPile) {
+            bridgeInfo->Piles.pop_back();
+        } else if (registry == EBridgePileRegistry::FreeSecondPile) {
+            bridgeInfo->Piles[1].Name.clear();
+            bridgeInfo->Piles[1].State = NKikimrBridge::TClusterState::INACTIVE;
+            bridgeInfo->Piles[1].IsFreeSlot = true;
+            bridgeInfo->Piles.push_back(TBridgeInfo::TPile{.BridgePileId = TBridgePileId::FromPileIndex(2),
+                .Name = "pile2", .State = NKikimrBridge::TClusterState::SYNCHRONIZED});
+        }
         bridgeInfo->SelfNodePile = bridgeInfo->Piles.data();
         bridgeInfo->StaticNodeIdToPile[runtime.GetNodeId(0)] = &bridgeInfo->Piles[0];
-        bridgeInfo->StaticNodeIdToPile[runtime.GetNodeId(1)] = &bridgeInfo->Piles[1];
+        if (registry != EBridgePileRegistry::MissingSecondPile) {
+            bridgeInfo->StaticNodeIdToPile[runtime.GetNodeId(1)] = &bridgeInfo->Piles.back();
+        }
 
         auto* nodeWardenStorageConfig = new TEvNodeWardenStorageConfig(std::make_shared<NKikimrBlobStorage::TStorageConfig>(), false, nullptr);
         nodeWardenStorageConfig->BridgeInfo = bridgeInfo;
@@ -695,11 +891,17 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
                 new TEvNodeWardenStorageConfig(std::make_shared<NKikimrBlobStorage::TStorageConfig>(), false, bridgeInfo)));
         }
 
+        const ui32 ordinaryGroupId = GROUP_START_ID + 1000;
         auto observerFunc = [&](TAutoPtr<IEventHandle>& ev) {
             switch (ev->GetTypeRewrite()) {
                 case TEvSchemeShard::EvDescribeSchemeResult: {
                     auto *x = reinterpret_cast<NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResult::TPtr*>(&ev);
                     ChangeDescribeSchemeResult(x);
+                    if (ordinaryGroupStatus && separateOrdinaryPool) {
+                        auto* pool = (*x)->Get()->MutableRecord()->mutable_pathdescription()->mutable_domaindescription()->add_storagepools();
+                        pool->set_name("/Root:ordinary");
+                        pool->set_kind("kind");
+                    }
                     break;
                 }
                 case NSysView::TEvSysView::EvGetVSlotsResponse: {
@@ -710,6 +912,9 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
                     for (const auto& vdisks : groupVdisks) {
                         AddVSlotsToSysViewResponse(x, 1, vdisks, ++groupId, std::exchange(first, false));
                     }
+                    if (ordinaryGroupStatus) {
+                        AddVSlotsToSysViewResponse(x, 1, TVDisks{8, *ordinaryGroupStatus}, ordinaryGroupId, false);
+                    }
                     break;
                 }
                 case NSysView::TEvSysView::EvGetGroupsResponse: {
@@ -719,11 +924,34 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
                     } else {
                         AddBridgeGroupsToSysViewResponse(x, bridgeGroupCount, 2, inlinePile);
                     }
+                    if (incorrectLayoutPile) {
+                        for (auto& entry : *(*x)->Get()->Record.mutable_entries()) {
+                            if (entry.info().bridgepileid() == *incorrectLayoutPile + 1) {
+                                entry.mutable_info()->set_layoutcorrect(false);
+                            }
+                        }
+                    }
+                    if (ordinaryGroupStatus) {
+                        auto sample = (*x)->Get()->Record.entries(0);
+                        auto* group = (*x)->Get()->Record.add_entries();
+                        group->CopyFrom(sample);
+                        group->mutable_key()->set_groupid(ordinaryGroupId);
+                        auto* info = group->mutable_info();
+                        info->clear_proxygroupid();
+                        info->clear_bridgepileid();
+                        info->set_erasurespeciesv2(NHealthCheck::BLOCK_4_2);
+                        info->set_storagepoolid(separateOrdinaryPool ? 2 : 1);
+                    }
                     break;
                 }
                 case NSysView::TEvSysView::EvGetStoragePoolsResponse: {
                     auto* x = reinterpret_cast<NSysView::TEvSysView::TEvGetStoragePoolsResponse::TPtr*>(&ev);
                     AddStoragePoolsToSysViewResponse(x);
+                    if (ordinaryGroupStatus && separateOrdinaryPool) {
+                        auto* pool = (*x)->Get()->Record.add_entries();
+                        pool->mutable_key()->set_storagepoolid(2);
+                        pool->mutable_info()->set_name("/Root:ordinary");
+                    }
                     break;
                 }
                 case NNodeWhiteboard::TEvWhiteboard::EvBSGroupStateResponse: {
@@ -732,6 +960,12 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
                     break;
                 }
                 case TEvBlobStorage::EvNodeWardenStorageConfig: {
+                    if (registry == EBridgePileRegistry::MissingConfigReply
+                        && ev->Recipient != GetNameserviceActorId()
+                        && ev->Recipient != MakeBlobStorageNodeWardenID(runtime.GetNodeId(0)))
+                    {
+                        return TTestActorRuntime::EEventAction::DROP;
+                    }
                     auto* x = reinterpret_cast<TEvNodeWardenStorageConfig::TPtr*>(&ev);
                     (*x)->Get()->BridgeInfo = bridgeInfo;
                     break;
@@ -744,15 +978,20 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
 
         auto *request = new NHealthCheck::TEvSelfCheckRequest;
         request->Request.set_merge_records(true);
+        if (registry == EBridgePileRegistry::MissingConfigReply) {
+            request->Request.set_return_verbose_status(true);
+        }
 
         runtime.Send(new IEventHandle(NHealthCheck::MakeHealthCheckID(), sender, request, 0));
         return runtime.GrabEdgeEvent<NHealthCheck::TEvSelfCheckResult>(handle)->Result;
     }
 
     Ydb::Monitoring::SelfCheckResult RequestHcInBridgeMode(const TVector<TVDisks>& groupVdisks,
-            std::array<NKikimrBridge::TClusterState::EPileState, 2> pileStates, bool inlinePile = false)
+            std::array<NKikimrBridge::TClusterState::EPileState, 2> pileStates, bool inlinePile = false,
+            std::optional<size_t> incorrectLayoutPile = {})
     {
-        return RequestHcWithBridgeVdisks(groupVdisks, 1, false, pileStates, inlinePile, true);
+        return RequestHcWithBridgeVdisks(groupVdisks, 1, false, pileStates, inlinePile, true,
+            EBridgePileRegistry::Current, {}, false, incorrectLayoutPile);
     }
 
     struct TLocationFilter {
@@ -975,6 +1214,24 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
         return nullptr;
     }
 
+    Y_UNIT_TEST_TWIN(BlockParityFailureCounts, block82) {
+        const TGroupLayout layout = block82 ? TGroupLayout{NHealthCheck::BLOCK_8_2, 1, 12} : Block42Layout();
+        const Ydb::Monitoring::StatusFlag::Status expected[] = {
+            Ydb::Monitoring::StatusFlag::GREEN, Ydb::Monitoring::StatusFlag::YELLOW,
+            Ydb::Monitoring::StatusFlag::ORANGE, Ydb::Monitoring::StatusFlag::RED};
+        THashSet<ui32> failed;
+        for (ui32 count = 0; count <= 3; ++count) {
+            const auto result = RequestHcWithGroups(layout, {failed});
+            if (count) {
+                CheckHcResultHasIssuesWithStatus(result, "STORAGE_GROUP", expected[count], 1,
+                    TLocationFilter().Pool(STORAGE_POOL_NAME));
+            } else {
+                UNIT_ASSERT(!FindIssue(result, "STORAGE_GROUP", TLocationFilter().Pool(STORAGE_POOL_NAME)));
+            }
+            failed.insert(layout.VDisks() - 1 - count);
+        }
+    }
+
     Y_UNIT_TEST(Mirror3DcDataCenterOutageMergesVDisksOfAllGroups) {
         // the whole first data center is down, so every group is missing all the disks of its first fail realm
         TVector<THashSet<ui32>> failedVDisksPerGroup(3, THashSet<ui32>{0, 1, 2});
@@ -1014,10 +1271,10 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
         UNIT_ASSERT(vDiskIssue->location().storage().node().id() != 0);
     }
 
-    Y_UNIT_TEST(Block42DisksOfSameDataCenterAreMergedByNode) {
+    Y_UNIT_TEST_TWIN(Block42DisksOfSameDataCenterAreMergedByNode, block82) {
         // every group is missing two disks of its only fail realm, and both are on the nodes of the same data center
         TVector<THashSet<ui32>> failedVDisksPerGroup(3, THashSet<ui32>{0, 1});
-        auto result = RequestHcWithGroups(Block42Layout(), failedVDisksPerGroup);
+        auto result = RequestHcWithGroups(block82 ? TGroupLayout{NHealthCheck::BLOCK_8_2, 1, 12} : Block42Layout(), failedVDisksPerGroup);
         Ctest << result.ShortDebugString() << Endl;
 
         auto poolFilter = TLocationFilter().Pool(STORAGE_POOL_NAME);
@@ -1173,14 +1430,14 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
         ListingTest(100, 100, true);
     }
 
-    Y_UNIT_TEST(YellowGroupIssueWhenPartialGroupStatus) {
-        auto result = RequestHcWithVdisks(NKikimrBlobStorage::TGroupStatus::PARTIAL, TVDisks{NKikimrBlobStorage::ERROR});
+    Y_UNIT_TEST_TWIN(YellowGroupIssueWhenPartialGroupStatus, block82) {
+        auto result = RequestHcWithVdisks(NKikimrBlobStorage::TGroupStatus::PARTIAL, TVDisks{NKikimrBlobStorage::ERROR}, false, 0, true, false, block82 ? NHealthCheck::BLOCK_8_2 : NHealthCheck::BLOCK_4_2);
         CheckHcResultHasIssuesWithStatus(result, "STORAGE_GROUP", Ydb::Monitoring::StatusFlag::YELLOW, 1, TLocationFilter().Pool("/Root:test"));
         CheckHcResultHasReasonChain(result, {"STORAGE_POOL", "STORAGE_GROUP", "VDISK"});
     }
 
-    Y_UNIT_TEST(BlueGroupIssueWhenPartialGroupStatusAndReplicationDisks) {
-        auto result = RequestHcWithVdisks(NKikimrBlobStorage::TGroupStatus::PARTIAL, TVDisks{NKikimrBlobStorage::REPLICATING});
+    Y_UNIT_TEST_TWIN(BlueGroupIssueWhenPartialGroupStatusAndReplicationDisks, block82) {
+        auto result = RequestHcWithVdisks(NKikimrBlobStorage::TGroupStatus::PARTIAL, TVDisks{NKikimrBlobStorage::REPLICATING}, false, 0, true, false, block82 ? NHealthCheck::BLOCK_8_2 : NHealthCheck::BLOCK_4_2);
         CheckHcResultHasIssuesWithStatus(result, "STORAGE_GROUP", Ydb::Monitoring::StatusFlag::BLUE, 1, TLocationFilter().Pool("/Root:test"));
         CheckHcResultHasReasonChain(result, {"STORAGE_POOL", "STORAGE_GROUP", "VDISK"});
     }
@@ -1224,20 +1481,20 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
         CheckHcResultHasIssuesWithStatus(result, "HINT-PHANTOM-ONLY-VDISK", Ydb::Monitoring::StatusFlag::UNSPECIFIED, 0, TLocationFilter().Pool("/Root:test"));
     }
 
-    Y_UNIT_TEST(OrangeGroupIssueWhenDegradedGroupStatus) {
-        auto result = RequestHcWithVdisks(NKikimrBlobStorage::TGroupStatus::DEGRADED, TVDisks{2, NKikimrBlobStorage::ERROR});
+    Y_UNIT_TEST_TWIN(OrangeGroupIssueWhenDegradedGroupStatus, block82) {
+        auto result = RequestHcWithVdisks(NKikimrBlobStorage::TGroupStatus::DEGRADED, TVDisks{2, NKikimrBlobStorage::ERROR}, false, 0, true, false, block82 ? NHealthCheck::BLOCK_8_2 : NHealthCheck::BLOCK_4_2);
         CheckHcResultHasIssuesWithStatus(result, "STORAGE_GROUP", Ydb::Monitoring::StatusFlag::ORANGE, 1, TLocationFilter().Pool("/Root:test"));
         CheckHcResultHasReasonChain(result, {"STORAGE_POOL", "STORAGE_GROUP", "VDISK"});
     }
 
-    Y_UNIT_TEST(RedGroupIssueWhenDisintegratedGroupStatus) {
-        auto result = RequestHcWithVdisks(NKikimrBlobStorage::TGroupStatus::DISINTEGRATED, TVDisks{3, NKikimrBlobStorage::ERROR});
+    Y_UNIT_TEST_TWIN(RedGroupIssueWhenDisintegratedGroupStatus, block82) {
+        auto result = RequestHcWithVdisks(NKikimrBlobStorage::TGroupStatus::DISINTEGRATED, TVDisks{3, NKikimrBlobStorage::ERROR}, false, 0, true, false, block82 ? NHealthCheck::BLOCK_8_2 : NHealthCheck::BLOCK_4_2);
         CheckHcResultHasIssuesWithStatus(result, "STORAGE_GROUP", Ydb::Monitoring::StatusFlag::RED, 1, TLocationFilter().Pool("/Root:test"));
         CheckHcResultHasReasonChain(result, {"STORAGE_POOL", "STORAGE_GROUP", "VDISK"});
     }
 
-    Y_UNIT_TEST(StaticGroupIssue) {
-        auto result = RequestHcWithVdisks(NKikimrBlobStorage::TGroupStatus::PARTIAL, TVDisks{NKikimrBlobStorage::ERROR}, /*forStatic*/ true);
+    Y_UNIT_TEST_TWIN(StaticGroupIssue, block82) {
+        auto result = RequestHcWithVdisks(NKikimrBlobStorage::TGroupStatus::PARTIAL, TVDisks{NKikimrBlobStorage::ERROR}, true, 0, true, false, block82 ? NHealthCheck::BLOCK_8_2 : NHealthCheck::BLOCK_4_2);
         Cerr << result.ShortDebugString() << Endl;
         CheckHcResultHasIssuesWithStatus(result, "STORAGE_GROUP", Ydb::Monitoring::StatusFlag::YELLOW, 1, TLocationFilter().Pool("static"));
         CheckHcResultHasReasonChain(result, {"STORAGE_POOL", "STORAGE_GROUP", "VDISK"});
@@ -1266,8 +1523,8 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
         UNIT_ASSERT_VALUES_EQUAL(result.self_check_result(), Ydb::Monitoring::SelfCheck::GOOD);
     }
 
-    Y_UNIT_TEST(OnlyDiskIssueOnSpaceIssues) {
-        auto result = RequestHcWithVdisks(NKikimrBlobStorage::TGroupStatus::PARTIAL, TVDisks{3, NKikimrBlobStorage::READY}, false, 0.9);
+    Y_UNIT_TEST_TWIN(OnlyDiskIssueOnSpaceIssues, block82) {
+        auto result = RequestHcWithVdisks(NKikimrBlobStorage::TGroupStatus::PARTIAL, TVDisks{3, NKikimrBlobStorage::READY}, false, 0.9, true, false, block82 ? NHealthCheck::BLOCK_8_2 : NHealthCheck::BLOCK_4_2);
         Cerr << result.ShortDebugString() << Endl;
         CheckHcResultHasIssuesWithStatus(result, "STORAGE_GROUP", Ydb::Monitoring::StatusFlag::YELLOW, 0, TLocationFilter().Pool("/Root:test"));
         CheckHcResultHasIssuesWithStatus(result, "STORAGE_GROUP", Ydb::Monitoring::StatusFlag::RED, 0, TLocationFilter().Pool("/Root:test"));
@@ -1290,6 +1547,96 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
         CheckHcResultHasIssuesWithStatus(result, "STORAGE_GROUP", Ydb::Monitoring::StatusFlag::ORANGE, 0, TLocationFilter().Pool("/Root:test"));
         CheckHcResultHasIssuesWithStatus(result, "STORAGE_GROUP", Ydb::Monitoring::StatusFlag::RED, 0, TLocationFilter().Pool("/Root:test"));
         CheckHcResultHasIssuesWithStatus(result, "PDISK", Ydb::Monitoring::StatusFlag::RED, 3);
+    }
+
+    Y_UNIT_TEST(BridgeGroupIgnoresRemovedPileInLaggingBscStatistics) {
+        // BSC sysview still includes pile1 after the current registry dropped it.
+        for (auto registry : {EBridgePileRegistry::MissingSecondPile, EBridgePileRegistry::FreeSecondPile}) {
+            for (bool inlinePile : {false, true}) {
+                for (bool liveCopyFailed : {false, true}) {
+                    const auto result = RequestHcWithBridgeVdisks(
+                        {TVDisks{8, liveCopyFailed ? NKikimrBlobStorage::ERROR : NKikimrBlobStorage::READY},
+                         TVDisks{8, liveCopyFailed ? NKikimrBlobStorage::READY : NKikimrBlobStorage::ERROR}},
+                        1, false,
+                        {NKikimrBridge::TClusterState::SYNCHRONIZED, NKikimrBridge::TClusterState::SYNCHRONIZED},
+                        inlinePile, true, registry);
+                    CheckHcResultHasIssuesWithStatus(result, "STORAGE_GROUP", Ydb::Monitoring::StatusFlag::RED,
+                        liveCopyFailed ? 1 : 0, TLocationFilter().Pool("/Root:test"));
+                    for (const auto& issue : result.issue_log()) {
+                        UNIT_ASSERT_UNEQUAL(issue.location().storage().pool().group().pile().name(), "pile1");
+                        if (issue.location().storage().pool().group().has_pile()) {
+                            UNIT_ASSERT_VALUES_EQUAL(issue.location().storage().pool().group().pile().name(), "pile0");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Y_UNIT_TEST(BridgeGroupMissingConfigRemainsUnknown) {
+        for (bool inlinePile : {false, true}) {
+            // A healthy ordinary group must not turn an unknown bridge group or its pool green.
+            for (bool addOrdinaryGroup : {false, true}) {
+                for (bool separateOrdinaryPool : {false, true}) {
+                    if (!addOrdinaryGroup && separateOrdinaryPool) {
+                        continue;
+                    }
+                    const auto result = RequestHcWithBridgeVdisks(
+                        {TVDisks{8, NKikimrBlobStorage::READY}, TVDisks{8, NKikimrBlobStorage::READY}},
+                        1, false,
+                        {NKikimrBridge::TClusterState::SYNCHRONIZED, NKikimrBridge::TClusterState::SYNCHRONIZED},
+                        inlinePile, true, EBridgePileRegistry::MissingConfigReply,
+                        addOrdinaryGroup ? std::make_optional(NKikimrBlobStorage::READY) : std::nullopt,
+                        separateOrdinaryPool);
+                    CheckHcResultHasIssuesWithStatus(result, "STORAGE_GROUP", Ydb::Monitoring::StatusFlag::GREY, 1,
+                        TLocationFilter().Pool("/Root:test"));
+                    CheckHcResultHasIssuesWithStatus(result, "STORAGE_GROUP", Ydb::Monitoring::StatusFlag::RED, 0);
+                    bool foundStorage = false;
+                    for (const auto& db : result.database_status()) {
+                        for (const auto& pool : db.storage().pools()) {
+                            if (pool.id() == "/Root:test") {
+                                foundStorage = true;
+                                UNIT_ASSERT_VALUES_EQUAL(pool.overall(), Ydb::Monitoring::StatusFlag::GREY);
+                                UNIT_ASSERT_VALUES_EQUAL(db.storage().overall(), Ydb::Monitoring::StatusFlag::GREY);
+                                for (const auto& group : pool.groups()) {
+                                    UNIT_ASSERT_VALUES_EQUAL(group.overall(), group.id() == ToString(static_cast<ui32>(GROUP_START_ID))
+                                        ? Ydb::Monitoring::StatusFlag::GREY : Ydb::Monitoring::StatusFlag::GREEN);
+                                }
+                            } else if (pool.id() == "/Root:ordinary") {
+                                UNIT_ASSERT_VALUES_EQUAL(pool.overall(), Ydb::Monitoring::StatusFlag::GREEN);
+                            }
+                        }
+                    }
+                    UNIT_ASSERT(foundStorage);
+                    for (const auto& issue : result.issue_log()) {
+                        UNIT_ASSERT_UNEQUAL(issue.message(), "Group has no parts in synchronized piles");
+                    }
+                }
+            }
+        }
+    }
+
+    Y_UNIT_TEST(BridgeGroupMissingConfigPreservesKnownFailure) {
+        for (bool separateOrdinaryPool : {false, true}) {
+            const auto result = RequestHcWithBridgeVdisks(
+                {TVDisks{8, NKikimrBlobStorage::READY}, TVDisks{8, NKikimrBlobStorage::READY}},
+                1, false,
+                {NKikimrBridge::TClusterState::SYNCHRONIZED, NKikimrBridge::TClusterState::SYNCHRONIZED},
+                false, true, EBridgePileRegistry::MissingConfigReply, NKikimrBlobStorage::ERROR, separateOrdinaryPool);
+            CheckHcResultHasIssuesWithStatus(result, "STORAGE_GROUP", Ydb::Monitoring::StatusFlag::GREY, 1,
+                TLocationFilter().Pool("/Root:test"));
+            CheckHcResultHasIssuesWithStatus(result, "STORAGE_GROUP", Ydb::Monitoring::StatusFlag::RED, 1,
+                TLocationFilter().Pool(separateOrdinaryPool ? "/Root:ordinary" : "/Root:test"));
+            for (const auto& db : result.database_status()) {
+                for (const auto& pool : db.storage().pools()) {
+                    if (pool.id() == "/Root:test" || pool.id() == "/Root:ordinary") {
+                        UNIT_ASSERT_VALUES_EQUAL(pool.overall(), separateOrdinaryPool && pool.id() == "/Root:test"
+                            ? Ydb::Monitoring::StatusFlag::GREY : Ydb::Monitoring::StatusFlag::RED);
+                        UNIT_ASSERT_VALUES_EQUAL(db.storage().overall(), Ydb::Monitoring::StatusFlag::RED);
+                    }
+                }
+            }
+        }
     }
 
     Y_UNIT_TEST(BridgeGroupNoIssues) {
@@ -1328,10 +1675,34 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
         CheckHcResultHasReasonChain(result, {"STORAGE_POOL", "STORAGE_GROUP", "BRIDGE_GROUP", "VDISK"});
     }
 
+    Y_UNIT_TEST(BridgeGroupIncorrectLayoutInOnePile) {
+        const auto result = RequestHcInBridgeMode({2, TVDisks{8, NKikimrBlobStorage::READY}},
+            {NKikimrBridge::TClusterState::SYNCHRONIZED, NKikimrBridge::TClusterState::SYNCHRONIZED}, false, 0);
+        CheckHcResultHasIssuesWithStatus(result, "STORAGE_GROUP", Ydb::Monitoring::StatusFlag::ORANGE, 1,
+            TLocationFilter().Pool("/Root:test").Pile("pile0"));
+        CheckHcResultHasIssueWithMessage(result, "STORAGE_GROUP", Ydb::Monitoring::StatusFlag::ORANGE,
+            "Group layout is incorrect in some piles (affected pile: pile0)");
+        CheckHcResultHasIssuesWithStatus(result, "BRIDGE_GROUP", Ydb::Monitoring::StatusFlag::ORANGE, 1,
+            TLocationFilter().Pool("/Root:test").Pile("pile0"));
+        CheckHcResultHasIssuesWithStatus(result, "BRIDGE_GROUP", Ydb::Monitoring::StatusFlag::ORANGE, 0,
+            TLocationFilter().Pool("/Root:test").Pile("pile1"));
+        CheckHcResultHasReasonChain(result, {"STORAGE_POOL", "STORAGE_GROUP", "BRIDGE_GROUP"});
+    }
+
+    Y_UNIT_TEST(BridgeGroupIncorrectLayoutAndLostRedundancy) {
+        const auto result = RequestHcInBridgeMode({TVDisks{8, NKikimrBlobStorage::READY}, TVDisks{2, NKikimrBlobStorage::ERROR}},
+            {NKikimrBridge::TClusterState::SYNCHRONIZED, NKikimrBridge::TClusterState::SYNCHRONIZED}, false, 0);
+        CheckHcResultHasIssueWithMessage(result, "STORAGE_GROUP", Ydb::Monitoring::StatusFlag::ORANGE,
+            "Group has no redundancy in some piles");
+    }
+
     Y_UNIT_TEST(BridgeGroupDeadInOnePile) {
-        auto result = RequestHcWithBridgeVdisks({TVDisks{3, NKikimrBlobStorage::ERROR}, TVDisks{8, NKikimrBlobStorage::READY}});
+        const auto result = RequestHcInBridgeMode({TVDisks{3, NKikimrBlobStorage::ERROR}, TVDisks{8, NKikimrBlobStorage::READY}},
+            {NKikimrBridge::TClusterState::SYNCHRONIZED, NKikimrBridge::TClusterState::SYNCHRONIZED});
         Cerr << result.ShortDebugString() << Endl;
-        CheckHcResultHasIssuesWithStatus(result, "STORAGE_GROUP", Ydb::Monitoring::StatusFlag::ORANGE, 1);
+        CheckHcResultHasIssuesWithStatus(result, "STORAGE_GROUP", Ydb::Monitoring::StatusFlag::ORANGE, 1,
+            TLocationFilter().Pool("/Root:test").Pile("pile0"));
+        CheckHcResultHasIssueWithMessage(result, "STORAGE_GROUP", Ydb::Monitoring::StatusFlag::ORANGE, "Group dead in some piles (affected pile: pile0)");
         CheckHcResultHasIssuesWithStatus(result, "BRIDGE_GROUP", Ydb::Monitoring::StatusFlag::RED, 1, TLocationFilter().Pool("/Root:test").Pile("pile0"));
         CheckHcResultHasIssuesWithStatus(result, "BRIDGE_GROUP", Ydb::Monitoring::StatusFlag::RED, 0, TLocationFilter().Pool("/Root:test").Pile("pile1"));
         CheckHcResultHasReasonChain(result, {"STORAGE_POOL", "STORAGE_GROUP", "BRIDGE_GROUP", "VDISK"});
@@ -1385,7 +1756,7 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
         CheckHcResultHasIssuesWithStatus(result, "BRIDGE_GROUP", Ydb::Monitoring::StatusFlag::RED, 0, TLocationFilter().Pool("/Root:test").Pile("pile0"));
         CheckHcResultHasIssuesWithStatus(result, "STORAGE_GROUP", Ydb::Monitoring::StatusFlag::ORANGE, 1, TLocationFilter().Pool("/Root:test").Pile("pile1"));
         CheckHcResultHasIssuesWithStatus(result, "STORAGE_GROUP", Ydb::Monitoring::StatusFlag::RED, 0, TLocationFilter().Pool("/Root:test"));
-        CheckHcResultHasIssueWithMessage(result, "STORAGE_GROUP", Ydb::Monitoring::StatusFlag::ORANGE, "Group failed in pile pile1");
+        CheckHcResultHasIssueWithMessage(result, "STORAGE_GROUP", Ydb::Monitoring::StatusFlag::ORANGE, "Group dead in some piles (affected pile: pile1)");
         CheckHcResultHasReasonChain(result, {"STORAGE_POOL", "STORAGE_GROUP", "BRIDGE_GROUP", "VDISK"});
     };
 
@@ -1417,7 +1788,10 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
         CheckHcResultHasIssuesWithStatus(result, "STORAGE_GROUP", Ydb::Monitoring::StatusFlag::ORANGE, 0, TLocationFilter().Pool("/Root:test"));
         CheckHcResultHasIssuesWithStatus(result, "BRIDGE_GROUP", Ydb::Monitoring::StatusFlag::RED, 1, TLocationFilter().Pool("/Root:test").Pile("pile0"));
         CheckHcResultHasIssuesWithStatus(result, "BRIDGE_GROUP", Ydb::Monitoring::StatusFlag::RED, 0, TLocationFilter().Pool("/Root:test").Pile("pile1"));
-        CheckHcResultHasIssueWithMessage(result, "STORAGE_GROUP", Ydb::Monitoring::StatusFlag::RED, "Group failed in pile pile0");
+        const char* groupMessage = otherState == NKikimrBridge::TClusterState::SUSPENDED
+            ? "Group dead in all participating piles (affected pile: pile0)"
+            : "Group dead in some piles (affected pile: pile0)";
+        CheckHcResultHasIssueWithMessage(result, "STORAGE_GROUP", Ydb::Monitoring::StatusFlag::RED, groupMessage);
         CheckHcResultHasReasonChain(result, {"STORAGE_POOL", "STORAGE_GROUP", "BRIDGE_GROUP", "VDISK"});
     };
 
@@ -1561,6 +1935,60 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
             ui64 hiveId = domains->GetHive();
             entry.DomainInfo->Params.SetHive(hiveId);
         }
+    }
+
+    void CheckSpecificServerlessSharedDatabaseNavigateFailure(bool timeout) {
+        bool intercepted = false;
+        TPortManager portManager;
+        const auto settings = TServerSettings(portManager.GetPort(2134))
+            .SetDomainName("Root")
+            .SetUseRealThreads(false);
+        TServer server(settings);
+        auto& runtime = *server.GetRuntime();
+        const auto sender = runtime.AllocateEdgeActor();
+
+        auto observer = runtime.AddObserver<TEvTxProxySchemeCache::TEvNavigateKeySetResult>([&](auto& response) {
+            auto& entry = response->Get()->Request->ResultSet.front();
+            if (entry.TableId.PathId == SHARED_DOMAIN_KEY) {
+                intercepted = true;
+                if (timeout) {
+                    response.Reset();
+                    return;
+                }
+                entry.Status = TSchemeCacheNavigate::EStatus::PathErrorUnknown;
+            } else {
+                ChangeNavigateKeyResultServerless(&response, NKikimrSubDomains::EServerlessComputeResourcesModeShared, runtime);
+            }
+        });
+
+        auto request = std::make_unique<NHealthCheck::TEvSelfCheckRequest>();
+        request->Database = "/Root/serverless";
+        request->Request.set_return_verbose_status(true);
+        if (timeout) {
+            request->Request.mutable_operation_params()->mutable_operation_timeout()->set_seconds(5);
+        }
+        runtime.Send(new IEventHandle(NHealthCheck::MakeHealthCheckID(), sender, request.release(), 0));
+
+        TAutoPtr<IEventHandle> handle;
+        const auto* response = runtime.GrabEdgeEvent<NHealthCheck::TEvSelfCheckResult>(handle, TDuration::Minutes(2));
+        UNIT_ASSERT(response);
+        UNIT_ASSERT(intercepted);
+        const auto& result = response->Result;
+        UNIT_ASSERT_VALUES_EQUAL(result.self_check_result(), Ydb::Monitoring::SelfCheck::EMERGENCY);
+        UNIT_ASSERT_VALUES_EQUAL(result.database_status_size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(result.database_status(0).name(), "/Root/serverless");
+        UNIT_ASSERT_VALUES_EQUAL(result.database_status(0).overall(), Ydb::Monitoring::StatusFlag::RED);
+        CheckHcResultHasIssueWithMessage(result, "DATABASE", Ydb::Monitoring::StatusFlag::RED, timeout
+            ? "SchemeCache could not navigate the shared database: Timeout"
+            : "SchemeCache could not navigate the shared database: PathErrorUnknown");
+    }
+
+    Y_UNIT_TEST(SpecificServerlessSharedDatabaseNavigateFails) {
+        CheckSpecificServerlessSharedDatabaseNavigateFailure(false);
+    }
+
+    Y_UNIT_TEST(SpecificServerlessSharedDatabaseNavigateTimeout) {
+        CheckSpecificServerlessSharedDatabaseNavigateFailure(true);
     }
 
     void ChangeDescribeSchemeResultServerless(NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResult::TPtr* ev) {
@@ -2901,13 +3329,15 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
         std::vector<EWhiteboardReply> VDiskReplies; // per static node
         std::vector<EWhiteboardReply> PDiskReplies; // per static node
         bool Bridge = false;
+        ui32 GroupBridgePileId = 1; // proto ID; normally the fixture registry contains only pile0 (ID 1)
+        bool FreeGroupPile = false;
         bool MergeRecords = false;
         TDuration OperationTimeout; // zero means the server default, 20 s
     };
 
-    std::vector<TStaticWhiteboardDisk> Block42Disks(ui32 node = 0) {
+    std::vector<TStaticWhiteboardDisk> BlockDisks(ui32 node = 0, ui32 domains = 8) {
         std::vector<TStaticWhiteboardDisk> disks;
-        for (ui32 domain = 0; domain < 8; ++domain) {
+        for (ui32 domain = 0; domain < domains; ++domain) {
             disks.push_back({.Node = node, .Realm = 0, .Domain = domain});
         }
         return disks;
@@ -2957,6 +3387,12 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
         auto bridgeInfo = std::make_shared<TBridgeInfo>();
         if (scenario.Bridge) {
             bridgeInfo->Piles.push_back(TBridgeInfo::TPile{.BridgePileId = TBridgePileId::FromPileIndex(0), .Name = "pile0", .State = NKikimrBridge::TClusterState::SYNCHRONIZED});
+            if (scenario.FreeGroupPile) {
+                bridgeInfo->Piles.push_back(TBridgeInfo::TPile{.BridgePileId = TBridgePileId::FromPileIndex(1),
+                    .IsFreeSlot = true, .State = NKikimrBridge::TClusterState::INACTIVE});
+                bridgeInfo->Piles.push_back(TBridgeInfo::TPile{.BridgePileId = TBridgePileId::FromPileIndex(2),
+                    .Name = "pile2", .State = NKikimrBridge::TClusterState::SYNCHRONIZED});
+            }
             bridgeInfo->SelfNodePile = bridgeInfo->Piles.data();
             for (ui32 node = 0; node < scenario.StaticNodes; ++node) {
                 bridgeInfo->StaticNodeIdToPile[runtime.GetNodeId(node)] = &bridgeInfo->Piles[0];
@@ -3040,7 +3476,7 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
                         id->set_vdisk(0);
                     }
                     if (scenario.Bridge) {
-                        group.set_bridgepileid(1);
+                        group.set_bridgepileid(scenario.GroupBridgePileId);
                     }
                 }
             }
@@ -3261,7 +3697,7 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
     // the single static node never answers
     TStaticWhiteboardScenario AllMissingScenario() {
         TStaticWhiteboardScenario scenario;
-        scenario.Disks = Block42Disks();
+        scenario.Disks = BlockDisks();
         scenario.VDiskReplies = {EWhiteboardReply::Missing};
         scenario.PDiskReplies = {EWhiteboardReply::Missing};
         return scenario;
@@ -3335,11 +3771,12 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
         CheckStaticPool(result, Ydb::Monitoring::StatusFlag::GREEN);
     }
 
-    Y_UNIT_TEST(WhiteboardTwoFailedAndOneUnknownDisk) {
-        auto scenario = TwoNodeScenario(NHealthCheck::BLOCK_4_2, Block42Disks());
+    Y_UNIT_TEST_TWIN(WhiteboardTwoFailedAndOneUnknownDisk, block82) {
+        auto scenario = TwoNodeScenario(block82 ? NHealthCheck::BLOCK_8_2 : NHealthCheck::BLOCK_4_2,
+            BlockDisks(0, block82 ? 12 : 8));
         MakeFailed(scenario.Disks[0]);
         MakeFailed(scenario.Disks[1]);
-        MakeUnknown(scenario.Disks[7]);
+        MakeUnknown(scenario.Disks.back());
         const auto result = RequestHcWithStaticWhiteboard(scenario);
         const auto pool = TLocationFilter().Pool("static");
         CheckHcResultHasIssuesWithStatus(result, "STORAGE_GROUP", Ydb::Monitoring::StatusFlag::RED, 0, pool);
@@ -3361,12 +3798,13 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
         CheckStaticPool(result, Ydb::Monitoring::StatusFlag::RED, "Pool failed");
     }
 
-    Y_UNIT_TEST(WhiteboardThreeFailedAndOneUnknownDiskStaysRed) {
-        auto scenario = TwoNodeScenario(NHealthCheck::BLOCK_4_2, Block42Disks());
+    Y_UNIT_TEST_TWIN(WhiteboardThreeFailedAndOneUnknownDiskStaysRed, block82) {
+        auto scenario = TwoNodeScenario(block82 ? NHealthCheck::BLOCK_8_2 : NHealthCheck::BLOCK_4_2,
+            BlockDisks(0, block82 ? 12 : 8));
         MakeFailed(scenario.Disks[0]);
         MakeFailed(scenario.Disks[1]);
         MakeFailed(scenario.Disks[2]);
-        MakeUnknown(scenario.Disks[7]);
+        MakeUnknown(scenario.Disks.back());
         const auto result = RequestHcWithStaticWhiteboard(scenario);
         const auto pool = TLocationFilter().Pool("static");
         CheckHcResultHasIssuesWithStatus(result, "VDISK", Ydb::Monitoring::StatusFlag::GREY, 1, pool);
@@ -3377,7 +3815,7 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
     }
 
     Y_UNIT_TEST(WhiteboardMissingVDiskReplyWithFailedPDisk) {
-        auto scenario = TwoNodeScenario(NHealthCheck::BLOCK_4_2, Block42Disks());
+        auto scenario = TwoNodeScenario(NHealthCheck::BLOCK_4_2, BlockDisks());
         scenario.PDiskReplies = {EWhiteboardReply::Received, EWhiteboardReply::Received};
         for (ui32 i = 5; i < 8; ++i) {
             MakeUnknown(scenario.Disks[i]);
@@ -3408,7 +3846,7 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
     }
 
     Y_UNIT_TEST(WhiteboardMixedRepliesMergedRecords) {
-        auto scenario = TwoNodeScenario(NHealthCheck::BLOCK_4_2, Block42Disks());
+        auto scenario = TwoNodeScenario(NHealthCheck::BLOCK_4_2, BlockDisks());
         scenario.MergeRecords = true;
         MakeFailed(scenario.Disks[0]);
         MakeFailed(scenario.Disks[1]);
@@ -3525,6 +3963,29 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
         CheckHcResultHasIssuesWithStatus(result, "STORAGE_GROUP", Ydb::Monitoring::StatusFlag::GREY, 0, pool);
     }
 
+    Y_UNIT_TEST(BridgeWhiteboardRemovedPileDoesNotCrashOrBlameCurrentPile) {
+        for (bool freeGroupPile : {false, true}) {
+            TStaticWhiteboardScenario scenario;
+            scenario.Bridge = true;
+            scenario.GroupBridgePileId = 2;
+            scenario.FreeGroupPile = freeGroupPile;
+            scenario.Disks = BlockDisks();
+            for (auto& disk : scenario.Disks) {
+                MakeFailed(disk);
+            }
+            scenario.VDiskReplies = {EWhiteboardReply::Received};
+            scenario.PDiskReplies = {EWhiteboardReply::Received};
+            const auto result = RequestHcWithStaticWhiteboard(scenario);
+            CheckHcResultHasIssuesWithStatus(result, "STORAGE_GROUP", Ydb::Monitoring::StatusFlag::RED, 1,
+                TLocationFilter().Pool("static"));
+            CheckStaticPool(result, Ydb::Monitoring::StatusFlag::RED, "Pool failed");
+            for (const auto& issue : result.issue_log()) {
+                UNIT_ASSERT(!issue.location().storage().pool().group().has_pile());
+                UNIT_ASSERT_UNEQUAL(issue.location().storage().pool().group().pile().name(), "pile0");
+            }
+        }
+    }
+
     Y_UNIT_TEST(BridgeWhiteboardMissingRepliesDoNotBlamePile) {
         auto scenario = AllMissingScenario();
         scenario.Bridge = true;
@@ -3541,7 +4002,7 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
     // guard: a node that answered and does not report the disk is evidence of failure
     Y_UNIT_TEST(WhiteboardDiskAbsentFromReplyIsGroupFailure) {
         TStaticWhiteboardScenario scenario;
-        scenario.Disks = Block42Disks();
+        scenario.Disks = BlockDisks();
         scenario.VDiskReplies = {EWhiteboardReply::Received};
         scenario.PDiskReplies = {EWhiteboardReply::Received};
         for (ui32 i = 5; i < 8; ++i) {
@@ -3559,7 +4020,7 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
     // guard: an unreachable node is a dead-node signal and stays RED
     Y_UNIT_TEST(WhiteboardUnreachableNodeIsGroupFailure) {
         TStaticWhiteboardScenario scenario;
-        scenario.Disks = Block42Disks();
+        scenario.Disks = BlockDisks();
         scenario.VDiskReplies = {EWhiteboardReply::Unreachable};
         scenario.PDiskReplies = {EWhiteboardReply::Unreachable};
         const auto result = RequestHcWithStaticWhiteboard(scenario);
@@ -3576,7 +4037,7 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
     // an undelivered request is a dead-node signal at once, even when its retries are not over at the deadline
     Y_UNIT_TEST(WhiteboardUndeliveredNodeIsGroupFailureBeforeRetriesEnd) {
         TStaticWhiteboardScenario scenario;
-        scenario.Disks = Block42Disks();
+        scenario.Disks = BlockDisks();
         scenario.VDiskReplies = {EWhiteboardReply::Unreachable};
         scenario.PDiskReplies = {EWhiteboardReply::Unreachable};
         // The request covers the whole domain, so the static config is requested at start and the whiteboard
@@ -3601,7 +4062,7 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
     // guard: a retry that gets the reply wins over the undelivered request before it
     Y_UNIT_TEST(WhiteboardRetryAfterUndeliveredIsReceived) {
         TStaticWhiteboardScenario scenario;
-        scenario.Disks = Block42Disks();
+        scenario.Disks = BlockDisks();
         scenario.VDiskReplies = {EWhiteboardReply::UndeliveredOnce};
         scenario.PDiskReplies = {EWhiteboardReply::UndeliveredOnce};
         const auto result = RequestHcWithStaticWhiteboard(scenario);
@@ -4328,7 +4789,8 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
         UNIT_ASSERT_VALUES_EQUAL(result.self_check_result(), Ydb::Monitoring::SelfCheck::GOOD);
     }
 
-    void TestStateStorage(ui32 deadNodes, std::optional<Ydb::Monitoring::StatusFlag::Status> expectedStatus) {
+    void TestStateStorage(ui32 deadNodes, std::optional<Ydb::Monitoring::StatusFlag::Status> expectedStatus,
+            EBridgePileRegistry registry = EBridgePileRegistry::Current, ui64 configGeneration = 0, ui64 stateStorageGeneration = 0) {
         TPortManager tp;
         ui16 port = tp.GetPort(2134);
         ui16 grpcPort = tp.GetPort(2135);
@@ -4345,11 +4807,43 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
         TAutoPtr<IEventHandle> handle;
 
         TIntrusivePtr<TStateStorageInfo> info = new TStateStorageInfo();
+        info->ClusterStateGeneration = stateStorageGeneration;
         info->RingGroups.push_back({ERingGroupState::PRIMARY, false, 9, {}, {}});
         info->RingGroups.back().Rings.resize(9);
         info->RingGroups.back().NToSelect = 9;
         for (ui32 i = 0; i < 9; ++i) {
             info->RingGroups.back().Rings[i].Replicas.emplace_back(runtime.GetNodeId(i), "FAKE");
+        }
+
+        auto bridgeInfo = std::make_shared<TBridgeInfo>();
+        bridgeInfo->Piles.push_back(TBridgeInfo::TPile{.BridgePileId = TBridgePileId::FromPileIndex(0),
+            .Name = "pile0", .State = NKikimrBridge::TClusterState::SYNCHRONIZED});
+        if (registry == EBridgePileRegistry::FreeSecondPile) {
+            bridgeInfo->Piles.push_back(TBridgeInfo::TPile{.BridgePileId = TBridgePileId::FromPileIndex(1),
+                .IsFreeSlot = true, .State = NKikimrBridge::TClusterState::INACTIVE});
+            bridgeInfo->Piles.push_back(TBridgeInfo::TPile{.BridgePileId = TBridgePileId::FromPileIndex(2),
+                .Name = "pile2", .State = NKikimrBridge::TClusterState::SYNCHRONIZED});
+        }
+        bridgeInfo->SelfNodePile = bridgeInfo->Piles.data();
+        for (ui32 node = 0; node < 9; ++node) {
+            bridgeInfo->StaticNodeIdToPile[runtime.GetNodeId(node)] = &bridgeInfo->Piles[0];
+        }
+        const bool unresolvedPile = registry != EBridgePileRegistry::Current;
+        auto configObserver = runtime.AddObserver<TEvNodeWardenStorageConfig>([&](auto&& ev) {
+            if (unresolvedPile) {
+                ev->Get()->BridgeInfo = bridgeInfo;
+                auto config = std::make_shared<NKikimrBlobStorage::TStorageConfig>(*ev->Get()->Config);
+                config->MutableClusterState()->SetGeneration(configGeneration);
+                ev->Get()->Config = std::move(config);
+            }
+        });
+        if (unresolvedPile) {
+            // Ring data can outlive its registry entry or arrive before the registry update.
+            info->RingGroups.back().BridgePileId = TBridgePileId::FromPileIndex(1);
+            // Unavailable pile nodes have no whiteboard replies; current pile nodes remain available.
+            for (ui32 i = 0; i < 9; ++i) {
+                info->RingGroups.back().Rings[i].Replicas.front() = TActorId(runtime.GetNodeId(0) + 9 + i, "FAKE");
+            }
         }
 
         auto ssObserver = runtime.AddObserver<TEvStateStorage::TEvListStateStorageResult>([&](auto&& ev) { ev->Get()->Info = info; });
@@ -4398,7 +4892,29 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
             }
         };
 
+        if (unresolvedPile) {
+            for (const auto& issue : result.issue_log()) {
+                for (const TString& type : {"STATE_STORAGE", "SCHEME_BOARD", "BOARD"}) {
+                    if (issue.type().Contains(type)) {
+                        UNIT_ASSERT_C(expectedStatus, issue.ShortDebugString());
+                        UNIT_ASSERT(!issue.location().compute().state_storage().has_pile());
+                    }
+                }
+            }
+        }
         UNIT_ASSERT_VALUES_EQUAL(result.self_check_result(), statusToResult(expectedStatus));
+    }
+
+    Y_UNIT_TEST(TestStateStorageRemovedPile) {
+        for (auto registry : {EBridgePileRegistry::MissingSecondPile, EBridgePileRegistry::FreeSecondPile}) {
+            TestStateStorage(0, {}, registry, 11, 10);
+        }
+    }
+
+    Y_UNIT_TEST(TestStateStorageNewerPileIsCheckedWithoutAttribution) {
+        for (auto registry : {EBridgePileRegistry::MissingSecondPile, EBridgePileRegistry::FreeSecondPile}) {
+            TestStateStorage(0, Ydb::Monitoring::StatusFlag::RED, registry, 10, 11);
+        }
     }
 
     Y_UNIT_TEST(TestStateStorageOk) {

@@ -830,8 +830,9 @@ void ProtobufToUnversionedValueImpl(
     ArrayInputStream inputStream(wireBuffer, byteSize);
     std::string ysonBytes;
     TStdStringOutput outputStream(ysonBytes);
-    TYsonWriter ysonWriter(&outputStream);
+    TBufferedYsonWriter ysonWriter(&outputStream);
     ParseProtobuf(&ysonWriter, &inputStream, type);
+    ysonWriter.Flush();
     *unversionedValue = rowBuffer->CaptureValue(MakeUnversionedAnyValue(ysonBytes, id, flags));
 }
 
@@ -877,7 +878,7 @@ void ListToUnversionedValueImpl(
 {
     std::string ysonBytes;
     TStdStringOutput outputStream(ysonBytes);
-    NYT::NYson::TYsonWriter writer(&outputStream);
+    NYT::NYson::TBufferedYsonWriter writer(&outputStream);
     writer.OnBeginList();
 
     TUnversionedValue itemValue;
@@ -889,6 +890,7 @@ void ListToUnversionedValueImpl(
         UnversionedValueToYson(itemValue, &writer);
     }
     writer.OnEndList();
+    writer.Flush();
 
     *unversionedValue = rowBuffer->CaptureValue(MakeUnversionedAnyValue(ysonBytes, id, flags));
 }
@@ -1189,7 +1191,7 @@ void MapToUnversionedValueImpl(
 {
     std::string ysonBytes;
     TStdStringOutput outputStream(ysonBytes);
-    NYT::NYson::TYsonWriter writer(&outputStream);
+    NYT::NYson::TBufferedYsonWriter writer(&outputStream);
     writer.OnBeginMap();
 
     std::string itemKey;
@@ -1202,6 +1204,7 @@ void MapToUnversionedValueImpl(
         UnversionedValueToYson(itemValue, &writer);
     }
     writer.OnEndMap();
+    writer.Flush();
 
     *unversionedValue = rowBuffer->CaptureValue(MakeUnversionedAnyValue(ysonBytes, id, flags));
 }
@@ -1581,8 +1584,9 @@ TYsonString UnversionedValueToYson(TUnversionedValue unversionedValue, bool enab
     std::string data;
     data.reserve(GetYsonSize(unversionedValue));
     TStdStringOutput output(data);
-    TYsonWriter writer(&output, EYsonFormat::Binary, EYsonType::Node, /* enableRaw */ enableRaw);
+    TBufferedYsonWriter writer(&output, EYsonFormat::Binary, EYsonType::Node, /* enableRaw */ enableRaw);
     UnversionedValueToYson(unversionedValue, &writer);
+    writer.Flush();
     return TYsonString(std::move(data));
 }
 
@@ -1763,10 +1767,31 @@ REGISTER_INTERMEDIATE_PROTO_INTEROP_BYTES_FIELD_REPRESENTATION(
     /*entries*/ 1,
     TUnversionedOwningRow);
 
+namespace {
+
+using NYTree::Serialize;
+
+////////////////////////////////////////////////////////////////////////////////
+
+void FromBytes(std::vector<ui8>* weights, TStringBuf bytes)
+{
+    weights->assign(bytes.begin(), bytes.end());
+}
+
+void ToBytes(TString* bytes, const std::vector<ui8>& weights)
+{
+    bytes->resize(weights.size());
+    std::copy(weights.begin(), weights.end(), bytes->begin());
+}
+
 REGISTER_INTERMEDIATE_PROTO_INTEROP_BYTES_FIELD_REPRESENTATION(
     NProto::THeavyColumnStatisticsExt,
     /*column_data_weights*/ 5,
-    TUnversionedOwningRow);
+    std::vector<ui8>);
+
+////////////////////////////////////////////////////////////////////////////////
+
+} // namespace
 
 ////////////////////////////////////////////////////////////////////////////////
 

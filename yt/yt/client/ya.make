@@ -168,6 +168,7 @@ SRCS(
     table_client/versioned_io_options.cpp
     table_client/composite_compare.cpp
     table_client/columnar.cpp
+    table_client/columnar_data_weight.cpp
     table_client/record_codegen_cpp.cpp
     table_client/record_helpers.cpp
 
@@ -185,6 +186,7 @@ SRCS(
     queue_client/helpers.cpp
     queue_client/partition_reader.cpp
     queue_client/producer_client.cpp
+    queue_client/queue_export.cpp
     queue_client/queue_rowset.cpp
 
     ypath/rich_constrained.cpp

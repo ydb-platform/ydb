@@ -105,6 +105,73 @@ void AssignMaterializedLookupJoin(TOpJoin& join, TRBOContext& ctx, TPlanProps& p
     props.BindStageInput(join, 0, ConnectMaterializedRows(props, *port.GetInput(), props.GetStage(join)));
 }
 
+bool IsSingleKeyRange(const TOpRead::TRangeInfo& range) {
+    // A full point prefix can also describe an IN list. Require a single literal or parameterized range.
+    if (!range.LiteralRange || range.KeyColumns.empty()) {
+        return false;
+    }
+    if (range.PointPrefixLen == range.KeyColumns.size()) {
+        return true;
+    }
+
+    // BETWEEN and paired inequalities can have identical bounds without a point prefix.
+    // The extractor can build separate nodes for the same key value.
+    const NYql::NNodes::TKqlKeyRange bounds(range.LiteralRange);
+    const auto from = bounds.From();
+    const auto to = bounds.To();
+    return from.Maybe<NYql::NNodes::TKqlKeyInc>() && to.Maybe<NYql::NNodes::TKqlKeyInc>() &&
+        from.ArgCount() == range.KeyColumns.size() && to.ArgCount() == range.KeyColumns.size() &&
+        NYql::CompareExprTreeParts(from.Ref(), to.Ref(), {});
+}
+
+bool IsSingleKeyRead(const TOpRead& read, const TRBOContext& ctx) {
+    if (read.GetTableStorageType() != NYql::EStorageType::RowStorage || !read.RangeInfo || !IsSingleKeyRange(*read.RangeInfo)) {
+        return false;
+    }
+    const auto& kqpCtx = ctx.KqpCtx;
+    const auto& table = kqpCtx.Tables->ExistingTable(kqpCtx.Cluster, NYql::NNodes::TKqpTable(read.GetTable()).Path().Value());
+    return table.Metadata && table.Metadata->Kind != NYql::EKikimrTableKind::SysView;
+}
+
+bool IsScalarAggregateOverLimitedRowRead(const TOpAggregate& aggregate, const TPlanProps& props) {
+    if (!aggregate.GetKeyColumns().Items().empty() || aggregate.IsDistinctAll()) {
+        return false;
+    }
+
+    // COUNT(*) can project a constant between the subquery limit and the aggregate.
+    auto input = aggregate.GetInput();
+    while (input->Kind == EOperator::Map) {
+        input = input->GetChild(0);
+    }
+    return input->Kind == EOperator::Limit && props.GetStage(*input->GetChild(0)).StorageType() == NYql::EStorageType::RowStorage;
+}
+
+bool CanReuseStageForLimit(const IOperator& input, const TPlanProps& props, const TRBOContext& ctx) {
+    if (input.Kind == EOperator::Replicate) {
+        return false;
+    }
+    if (input.Kind == EOperator::Sort || props.GetStage(input).IsSingleKeyRead()) {
+        return true;
+    }
+
+    // A LIMIT or a scalar aggregate already gathers the row read into a single task.
+    // Keep the Data Query result cap there. A grouped aggregate can have many tasks.
+    if (!ctx.KqpCtx.IsDataQuery() || (input.Kind != EOperator::Limit && input.Kind != EOperator::Aggregate)) {
+        return false;
+    }
+    const auto& edges = props.StageGraph.IncomingEdges(props.GetStage(input));
+    if (edges.size() != 1 || !IsConnection<TUnionAllConnection>(edges.front()->Connection())) {
+        return false;
+    }
+    if (edges.front()->Producer().StorageType() == NYql::EStorageType::RowStorage) {
+        return true;
+    }
+
+    // The subquery limit has its own stage. The final scalar aggregate still gathers
+    // its output into one task, so the result cap can stay above the aggregate there.
+    return input.Kind == EOperator::Aggregate && IsScalarAggregateOverLimitedRowRead(CastOperator<TOpAggregate>(input), props);
+}
+
 void AssignStage(IOperator* input, TRBOContext& ctx, TPlanProps& props) {
     YQL_CLOG(TRACE, CoreDq) << "Assign stages: " << input->ToString(ctx.ExprCtx, props.InfoUnitRegistry);
 
@@ -121,7 +188,7 @@ void AssignStage(IOperator* input, TRBOContext& ctx, TPlanProps& props) {
         TString readName;
         if (input->Kind == EOperator::Source) {
             const auto opRead = CastOperator<TOpRead>(input);
-            const auto& newStage = props.StageGraph.AddSourceStage(opRead->StorageType);
+            const auto& newStage = props.StageGraph.AddSourceStage(opRead->StorageType, IsSingleKeyRead(*opRead, ctx));
             input->Props.StageId = newStage.Id();
             readName = opRead->Alias;
         } else {
@@ -251,8 +318,7 @@ void AssignStage(IOperator* input, TRBOContext& ctx, TPlanProps& props) {
         const auto limit = CastOperator<TOpLimit>(input);
         const auto limitInput = limit->GetInput().Get();
         const auto prevStageId = *limitInput->Props.StageId;
-        if (limitInput->GetKind() == EOperator::Sort) {
-            // Put limit to sort stage.
+        if (CanReuseStageForLimit(*limitInput, props, ctx)) {
             limit->Props.StageId = prevStageId;
         } else {
             const auto& newStage = props.StageGraph.AddStage();

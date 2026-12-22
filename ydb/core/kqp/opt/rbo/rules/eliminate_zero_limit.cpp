@@ -3,6 +3,8 @@
 #include <yql/essentials/core/yql_expr_optimize.h>
 #include <yql/essentials/core/yql_expr_type_annotation.h>
 
+#include <limits>
+
 namespace NKikimr::NKqp {
 namespace {
 
@@ -32,7 +34,15 @@ bool CanDropInput(TOpLimit& limit, TPlanProps& props) {
 } // namespace
 
 bool TEliminateZeroLimitRule::QuickMatch(const TIntrusivePtr<IOperator>& input) const {
-    return input->Kind == EOperator::Limit && CastOperator<TOpLimit>(*input).LimitCond.GetUnsignedLiteral() == 0;
+    if (input->Kind != EOperator::Limit) {
+        return false;
+    }
+
+    // The physical peephole folds Skip(UINT64_MAX) to EmptyIterator, which cannot supply a wide flow.
+    const auto& limit = CastOperator<TOpLimit>(*input);
+    const auto offset = limit.GetOffsetCond();
+    return limit.LimitCond.GetUnsignedLiteral() == 0 ||
+        (offset && offset->GetUnsignedLiteral() == std::numeric_limits<ui64>::max());
 }
 
 bool TEliminateZeroLimitRule::MatchAndApply(TIntrusivePtr<IOperator>& input, TRBOContext& rboCtx, TPlanProps& props) {

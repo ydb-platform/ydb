@@ -47,7 +47,7 @@ private:
     NYql::TExprNode::TPtr TypeAnnotateProgram(NYql::TExprNode::TPtr input, const TVector<const NYql::TTypeAnnotationNode*>& argsType);
     void TypeAnnotate(NYql::TExprNode::TPtr& input);
     NYql::TKqpPhyQuerySettings GetPhysicalQuerySettings() const;
-    NYql::TKqpPhyTxSettings GetPhysicalTxSettings(size_t rootIdx) const;
+    NYql::TKqpPhyTxSettings GetPhysicalTxSettings(bool withEffects, const TVector<NYql::TExprNode::TPtr>& stages) const;
     NYql::TExprNode::TPtr GetFinalStage(const NYql::TExprNode::TPtr& stage) const;
     NYql::TExprNode::TPtr GatherStage(const NYql::TExprNode::TPtr& stage, ui32 outputIndex, const TString& guid = {}) const;
     bool NeedFinalNarrowing(int rootIdx);

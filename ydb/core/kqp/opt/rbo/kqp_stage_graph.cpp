@@ -132,10 +132,11 @@ TStage& TStageGraph::AddStage() {
     return result;
 }
 
-TStage& TStageGraph::AddSourceStage(NYql::EStorageType storage) {
+TStage& TStageGraph::AddSourceStage(NYql::EStorageType storage, bool singleKeyRead) {
     Y_ENSURE(storage != NYql::EStorageType::NA, "Source storage must be specified");
     auto& stage = AddStage();
     stage.StorageType_ = storage;
+    stage.SingleKeyRead_ = singleKeyRead;
     return stage;
 }
 

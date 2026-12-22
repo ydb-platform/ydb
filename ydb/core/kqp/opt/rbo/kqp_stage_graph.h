@@ -241,6 +241,9 @@ public:
     // Source storage kind, or NA for a stage without source metadata.
     NYql::EStorageType StorageType() const { return StorageType_; }
 
+    // A read of one complete row key needs only one task, even with a filter or a limit.
+    bool IsSingleKeyRead() const { return SingleKeyRead_; }
+
     // Return the shared settings expression. Requires IsSink(); otherwise throws.
     NYql::TExprNode::TPtr SinkSettings() const {
         Y_ENSURE(IsSink(), "Stage has no sink settings");
@@ -252,6 +255,7 @@ private:
     TStageId Id_ = 0;
     TString Guid_;
     NYql::EStorageType StorageType_ = NYql::EStorageType::NA;
+    bool SingleKeyRead_ = false;
     NYql::TExprNode::TPtr SinkSettings_;
     THashSet<ui32> Outputs_;
     ui32 NextOutput_ = 0;
@@ -330,7 +334,7 @@ public:
     TStage& AddStage();
 
     // Create an isolated source stage. Throws if storage is NA.
-    TStage& AddSourceStage(NYql::EStorageType storage);
+    TStage& AddSourceStage(NYql::EStorageType storage, bool singleKeyRead = false);
 
     // Create an isolated sink stage retaining the supplied settings expression.
     // Throws for null settings.

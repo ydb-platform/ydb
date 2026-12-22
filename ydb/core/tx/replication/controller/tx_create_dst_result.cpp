@@ -1,4 +1,7 @@
 #include "controller_impl.h"
+#include "target_cdc.h"
+
+#include <ydb/core/tx/replication/controller/protos/cdc_target.pb.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::REPLICATION_CONTROLLER
 
@@ -63,7 +66,26 @@ public:
             return true;
         }
 
-        if (Ev->Get()->IsSuccess()) {
+        NIceDb::TNiceDb db(txc.DB);
+        auto* cdc = TTargetCdcTopic::Cast(target);
+        if (Ev->Get()->IsSuccess() && cdc) {
+            if (dstState != TReplication::EDstState::Creating) {
+                Replication.Reset();
+                return true;
+            }
+
+            const auto& result = *Ev->Get();
+            if (result.CdcPrepared) {
+                cdc->SaveCreateIntent(*result.CdcPrepared);
+            } else {
+                Y_ABORT_UNLESS(result.DstPathId && result.CdcStreamPathId);
+                cdc->CompleteCreate(result.DstPathId, result.CdcStreamPathId);
+            }
+
+            cdc->Shutdown(ctx);
+            db.Table<Schema::Targets>().Key(rid, tid).Update(
+                NIceDb::TUpdate<Schema::Targets::CdcState>(cdc->GetCdc().SerializeAsString()));
+        } else if (Ev->Get()->IsSuccess()) {
             const bool wasAltering = dstState == TReplication::EDstState::Alter;
             target->SetDstPathId(Ev->Get()->DstPathId);
             if (target->GetKind() == TReplication::ETargetKind::Topic) {
@@ -71,6 +93,8 @@ public:
                 target->SetDstState(TReplication::EDstState::Alter);
             } else if (Replication->GetDesiredState() == TReplication::EState::Done) {
                 target->SetDstState(TReplication::EDstState::Alter);
+            } else if (Ev->Get()->PreparingCdc) {
+                target->SetDstState(TReplication::EDstState::PreparingCdc);
             } else if (Ev->Get()->WaitingImport) {
                 if (Replication->GetDesiredState() == TReplication::EState::Paused) {
                     target->SetDstState(TReplication::EDstState::WaitingImport);
@@ -109,7 +133,14 @@ public:
                 {"error", Ev->Get()->Error});
         }
 
-        NIceDb::TNiceDb db(txc.DB);
+        // A reserved CDC CREATE is still pending. A source failure has its own live issue.
+        if (target->GetDstState() != TReplication::EDstState::Creating
+            && target->GetDstState() != TReplication::EDstState::Error
+            && target->GetStreamState() != TReplication::EStreamState::Error)
+        {
+            target->SetIssue({});
+        }
+
         db.Table<Schema::Replications>().Key(rid).Update(
             NIceDb::TUpdate<Schema::Replications::State>(Replication->GetState()),
             NIceDb::TUpdate<Schema::Replications::Issue>(Replication->GetIssue())

@@ -1389,12 +1389,6 @@ Y_UNIT_TEST_SUITE(TStateStorageFollowerGuardian) {
             tabletId, 1, follower, followerTablet, false, 0, 0)));
         runtime.GrabEdgeEvent<TEvTablet::TEvPing>(guardian);
 
-        ui32 acknowledgements = 0;
-        auto pings = runtime.AddObserver<TEvTablet::TEvPing>([&](auto& ev) {
-            if (ev->Sender == replica && ev->Recipient == guardian) {
-                ++acknowledgements;
-            }
-        });
         runtime.SendAsync(new IEventHandle(replica, guardian, new TEvStateStorage::TEvReplicaRegFollower(
             tabletId, 2, runtime.AllocateEdgeActor(), TActorId(), true, 0, 0)));
 
@@ -1413,12 +1407,15 @@ Y_UNIT_TEST_SUITE(TStateStorageFollowerGuardian) {
         UNIT_ASSERT_VALUES_EQUAL(ActorIdFromProto(stored.GetFollowerTablet()), followerTablet);
         UNIT_ASSERT_VALUES_EQUAL(stored.GetFollowerId(), 1);
         UNIT_ASSERT(!stored.GetIsCandidate());
-        UNIT_ASSERT_VALUES_EQUAL(acknowledgements, 0);
+        // The replica has processed the conflict before answering the lookup.
+        // Inspect the mailbox directly: observers may see a queued ping more than once.
+        UNIT_ASSERT(!runtime.GrabEdgeEvent<TEvTablet::TEvPing>(guardian, TDuration::Zero()));
 
         runtime.SendAsync(new IEventHandle(replica, guardian, new TEvStateStorage::TEvReplicaRegFollower(
             tabletId, 1, follower, followerTablet, false, 0, 0)));
-        runtime.GrabEdgeEvent<TEvTablet::TEvPing>(guardian);
-        UNIT_ASSERT_VALUES_EQUAL(acknowledgements, 1);
+        auto retry = runtime.GrabEdgeEvent<TEvTablet::TEvPing>(guardian);
+        UNIT_ASSERT_VALUES_EQUAL(retry->Sender, replica);
+        UNIT_ASSERT(!runtime.GrabEdgeEvent<TEvTablet::TEvPing>(guardian, TDuration::Zero()));
     }
 
     Y_UNIT_TEST(FollowerRecoveryClearsMissingReplica) {

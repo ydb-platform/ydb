@@ -1660,6 +1660,24 @@ ui64 AsyncSplitTable(
     return AsyncSplitTable(server, sender, path, sourceTablet, std::move(protoKey));
 }
 
+ui64 AsyncSplitTableAtKeys(
+        Tests::TServer::TPtr server,
+        TActorId sender,
+        const TString& path,
+        ui64 sourceTablet,
+        const TVector<ui32>& splitKeys)
+{
+    auto request = SchemeTxTemplate(NKikimrSchemeOp::ESchemeOpSplitMergeTablePartitions);
+    auto& desc = *request->Record.MutableTransaction()->MutableModifyScheme()->MutableSplitMergeTablePartitions();
+    desc.SetTablePath(path);
+    desc.AddSourceTabletId(sourceTablet);
+    for (ui32 splitKey : splitKeys) {
+        desc.AddSplitBoundary()->MutableKeyPrefix()->AddTuple()->MutableOptional()->SetUint32(splitKey);
+    }
+
+    return RunSchemeTx(*server->GetRuntime(), std::move(request), sender, true);
+}
+
 ui64 AsyncMergeTable(
         Tests::TServer::TPtr server,
         TActorId sender,

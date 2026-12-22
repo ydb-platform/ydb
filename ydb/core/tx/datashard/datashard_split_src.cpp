@@ -486,6 +486,9 @@ public:
                 if (sourceOffsetsBytes > 0) {
                     snapshot->SetReplicationSourceOffsetsBytes(sourceOffsetsBytes);
                 }
+                if (tableInfo.IsReplicated() && !Self->LockChangeRecords.empty()) {
+                    snapshot->SetTransferLockChangeRecords(true);
+                }
 
                 // Attach qualifying persistent write-only locks as ancestor locks for dst
                 for (const auto& ancestorLock : Self->SrcLocksToTransfer) {
@@ -579,6 +582,7 @@ public:
             AllDstAcksReceived = true;
             Self->State = TShardState::SplitSrcWaitForPartitioningChanged;
             Self->PersistSys(db, Schema::Sys_State, Self->State);
+            Self->SrcSplitDstTabletIdByLockChangeRecord.clear();
         }
 
         // Remove the row for acked snapshot

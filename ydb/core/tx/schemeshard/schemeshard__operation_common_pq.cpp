@@ -174,14 +174,14 @@ void AppendPQTabletConfigDelta(
     }
 }
 
-bool IsKeyRangeHeartbeatsStream(const TPathId& streamPathId, const TOperationContext& context) {
+bool IsKeyRangePartitioningStream(const TPathId& streamPathId, const TOperationContext& context) {
     const auto it = context.SS->CdcStreams.find(streamPathId);
     if (it == context.SS->CdcStreams.end()) {
         return false;
     }
 
     const auto& stream = it->second->AlterData ? it->second->AlterData : it->second;
-    return stream->HeartbeatMode == NKikimrSchemeOp::ECdcStreamHeartbeatModeKeyRange;
+    return stream->PartitioningMode == NKikimrSchemeOp::ECdcStreamPartitioningModeKeyRange;
 }
 
 TSerializedCellVec MakeFullKeyBound(const TString& bound, size_t keySize) {
@@ -503,7 +503,7 @@ bool TConfigureParts::ProgressState(TOperationContext& context) {
     const auto& keyTypes = (pqGroup->AlterData ? pqGroup->AlterData : pqGroup)->KeySchema;
     NKikimrPQ::TBootstrapConfig bootstrapConfig;
     TVector<TSerializedCellVec> sourceBounds;
-    bool keyRangeHeartbeats = false;
+    bool keyRangePartitioning = false;
     if (txState->TxType == TTxState::TxCreatePQGroup && topicPath.Parent().IsCdcStream()) {
         auto tablePath = topicPath.Parent().Parent(); // table/cdc_stream/topic
         Y_ABORT_UNLESS(tablePath.IsResolved());
@@ -511,7 +511,7 @@ bool TConfigureParts::ProgressState(TOperationContext& context) {
         Y_ABORT_UNLESS(context.SS->Tables.contains(tablePath.Base()->PathId));
         auto table = context.SS->Tables.at(tablePath.Base()->PathId);
 
-        keyRangeHeartbeats = IsKeyRangeHeartbeatsStream(topicPath.Parent().Base()->PathId, context);
+        keyRangePartitioning = IsKeyRangePartitioningStream(topicPath.Parent().Base()->PathId, context);
         const auto& partitions = table->GetPartitions();
         for (size_t i = 0; i < partitions.size(); ++i) {
             const auto* shardInfo = context.SS->ShardInfos.FindPtr(partitions[i]->ShardIdx);
@@ -521,7 +521,7 @@ bool TConfigureParts::ProgressState(TOperationContext& context) {
             mg.SetId(NPQ::NSourceIdEncoding::EncodeSimple(ToString(shardInfo->TabletID)));
 
             // Pass the DataShard key range to a key range CDC topic: PQ registers the source only in its partitions
-            if (keyRangeHeartbeats) {
+            if (keyRangePartitioning) {
                 if (i > 0) {
                     mg.MutableKeyRange()->SetFromBound(sourceBounds.back().GetBuffer());
                 }
@@ -558,7 +558,7 @@ bool TConfigureParts::ProgressState(TOperationContext& context) {
     );
 
     TRcBuf bootstrapPart;
-    if (!keyRangeHeartbeats && bootstrapConfig.ByteSizeLong() > 0) {
+    if (!keyRangePartitioning && bootstrapConfig.ByteSizeLong() > 0) {
         bootstrapPart = MakePipeMessageFragment(BuildPQBootstrapPart(bootstrapConfig));
     }
 
@@ -575,7 +575,7 @@ bool TConfigureParts::ProgressState(TOperationContext& context) {
                 {"partitionsCount", pqShard->Partitions.size()},
             );
 
-            const TRcBuf tabletBootstrapPart = keyRangeHeartbeats
+            const TRcBuf tabletBootstrapPart = keyRangePartitioning
                 ? MakePipeMessageFragment(BuildPQBootstrapPart(SelectTabletSources(bootstrapConfig, sourceBounds, *pqShard, keyTypes)))
                 : bootstrapPart;
 

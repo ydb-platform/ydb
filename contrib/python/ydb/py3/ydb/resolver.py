@@ -7,7 +7,7 @@ import threading
 import random
 import itertools
 import typing
-from typing import Any, ContextManager, Dict, List, Optional, Iterator
+from typing import Callable, Any, ContextManager, Dict, List, Optional, Iterator
 from . import connection as conn_impl, driver, issues, settings as settings_impl, _apis
 
 try:
@@ -82,18 +82,20 @@ class EndpointInfo(object):
         return self.__str__()
 
     def __hash__(self):
-        return hash(self.endpoint)
+        return hash((self.endpoint, self.node_id))
 
     def __eq__(self, other):
-        if not hasattr(other, "endpoint"):
-            return False
+        if not isinstance(other, EndpointInfo):
+            return NotImplemented
+        return (self.endpoint, self.node_id) == (other.endpoint, other.node_id)
 
-        return self.endpoint == other.endpoint
 
-
-def _list_endpoints_request_factory(connection_params: driver.DriverConfig) -> _apis.ydb_discovery.ListEndpointsRequest:
+def _list_endpoints_request_factory(
+    connection_params: driver.DriverConfig, snapshot_hash: bytes = b""
+) -> _apis.ydb_discovery.ListEndpointsRequest:
     request = _apis.ydb_discovery.ListEndpointsRequest()
     request.database = connection_params.database or ""
+    request.snapshot_hash = snapshot_hash
     return request
 
 
@@ -102,6 +104,7 @@ class DiscoveryResult(object):
         self, self_location: str, endpoints: "list[EndpointInfo]", pile_states: Optional[Dict[str, int]] = None
     ):
         self.self_location = self_location
+        self.snapshot_hash = b""
         self.endpoints = endpoints
         self.pile_states = pile_states or {}
 
@@ -153,6 +156,7 @@ class DiscoveryResult(object):
 
         endpoints = list(unique_local_set) + list(unique_different_set)
         result = cls(message.self_location, endpoints, {pile.pile_name: pile.state for pile in message.pile_states})
+        result.snapshot_hash = message.snapshot_hash
         random.shuffle(endpoints)
         if prefer_primary_pile and result.pile_states:
             endpoints.sort(key=result._pile_priority)
@@ -161,12 +165,20 @@ class DiscoveryResult(object):
         return result
 
 
+class DiscoveryUnchanged(Exception):
+    """The conditional discovery request reached its deadline."""
+
+
 class DiscoveryEndpointsResolver(object):
     _lock: ContextManager[Any]  # Can be threading.Lock or _FakeLock in async subclass
 
     def __init__(self, driver_config: driver.DriverConfig):
         self.logger = logger.getChild(self.__class__.__name__)
         self._driver_config = driver_config
+        self.snapshot_hash = b""
+        self._base_discovery_interval = 60
+        self._generation = 0
+        self._cancel_poll: Optional[Callable[[], Any]] = None
         self._ready_timeout = getattr(self._driver_config, "discovery_request_timeout", 10)
         self._lock = threading.Lock()
         self._debug_details_history_size = 20
@@ -176,6 +188,33 @@ class DiscoveryEndpointsResolver(object):
         self._endpoints.extend(driver_config.endpoints)
         random.shuffle(self._endpoints)
         self._endpoints_iter = itertools.cycle(self._endpoints)
+
+    def discovery_interval(self) -> float:
+        return (1 + random.random()) * self._base_discovery_interval
+
+    def _request_settings(self, snapshot_hash: bytes) -> settings_impl.BaseRequestSettings:
+        timeout = self.discovery_interval() if snapshot_hash else self._ready_timeout
+        return settings_impl.BaseRequestSettings().with_timeout(timeout)
+
+    def interrupt(self) -> None:
+        with self._lock:
+            self._generation += 1
+            self.snapshot_hash = b""
+            cancel = self._cancel_poll
+            self._cancel_poll = None
+        if cancel is not None:
+            cancel()
+
+    def _begin_request(self, cancel: Callable[[], Any]) -> tuple[int, bytes]:
+        with self._lock:
+            if self.snapshot_hash:
+                self._cancel_poll = cancel
+            return self._generation, self.snapshot_hash
+
+    def _accept_snapshot(self, generation: int, sent: bytes, received: bytes) -> None:
+        with self._lock:
+            if generation == self._generation:
+                self.snapshot_hash = received if received != sent else b""
 
     def _add_debug_details(self, message: str, *args):
         self.logger.debug(message, *args)
@@ -209,33 +248,31 @@ class DiscoveryEndpointsResolver(object):
             return
 
         self.logger.debug("Resolving endpoints for database %s", self._driver_config.database)
+        generation, sent = self._begin_request(initial.destroy)
         try:
             resolved = initial(
-                _list_endpoints_request_factory(self._driver_config),
+                _list_endpoints_request_factory(self._driver_config, sent),
                 _apis.DiscoveryService.Stub,
                 _apis.DiscoveryService.ListEndpoints,
                 DiscoveryResult.from_response,
-                settings=settings_impl.BaseRequestSettings().with_timeout(self._ready_timeout),
+                settings=self._request_settings(sent),
                 wrap_args=(self._driver_config.use_all_nodes, self._driver_config.prefer_primary_pile),
             )
 
-            self._add_debug_details(
-                "Resolved endpoints for database %s: %s",
-                self._driver_config.database,
-                resolved,
-            )
+        except Exception as error:
+            if sent and isinstance(error, issues.DeadlineExceed):
+                initial.close()
+                raise DiscoveryUnchanged from error
+            self._add_debug_details("Discovery failed for %s at %s: %s", self._driver_config.database, endpoint, error)
+            resolved = None
+        finally:
+            with self._lock:
+                self._cancel_poll = None
 
+        try:
+            if resolved is not None:
+                self._accept_snapshot(generation, sent, resolved.snapshot_hash)
+                self._add_debug_details("Resolved endpoints for %s: %s", self._driver_config.database, resolved)
             yield resolved
-        except Exception as e:
-
-            self._add_debug_details(
-                'Failed to resolve endpoints for database %s. Endpoint: "%s". Error details:\n %s',
-                self._driver_config.database,
-                endpoint,
-                e,
-            )
-
-            yield None
-
         finally:
             initial.close()

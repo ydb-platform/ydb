@@ -566,33 +566,23 @@ Y_UNIT_TEST_SUITE(SelfHeal) {
 
     void ReportVDiskStates(TEnvironmentSetup& env, const NKikimrBlobStorage::TBaseConfig& base,
             const TVDiskStates& states) {
-        std::map<std::pair<ui32, ui32>, ui64> pdiskGuids;
-        for (const auto& pdisk : base.GetPDisk()) {
-            pdiskGuids.emplace(std::make_pair(pdisk.GetNodeId(), pdisk.GetPDiskId()), pdisk.GetGuid());
-        }
-
-        const TActorId sender = env.Runtime->AllocateEdgeActor(env.Settings.ControllerNodeId, __FILE__, __LINE__);
-        auto ev = std::make_unique<TEvBlobStorage::TEvControllerRegisterNode>();
-        ev->Record.SetNodeID(env.Settings.ControllerNodeId);
         for (const auto& slot : base.GetVSlot()) {
             const TVDiskState& state = states.at(MakeVDiskKey(slot));
             const auto& vslotId = slot.GetVSlotId();
-            auto *item = ev->Record.AddVDiskStatus();
-            item->SetNodeId(vslotId.GetNodeId());
-            item->SetPDiskId(vslotId.GetPDiskId());
-            item->SetVSlotId(vslotId.GetVSlotId());
-            item->SetPDiskGuid(pdiskGuids.at(std::make_pair(vslotId.GetNodeId(), vslotId.GetPDiskId())));
-            item->SetStatus(state.Status);
-            item->SetOnlyPhantomsRemain(state.OnlyPhantomsRemain);
-            auto *vdiskId = item->MutableVDiskId();
-            vdiskId->SetGroupID(slot.GetGroupId());
-            vdiskId->SetGroupGeneration(slot.GetGroupGeneration());
-            vdiskId->SetRing(slot.GetFailRealmIdx());
-            vdiskId->SetDomain(slot.GetFailDomainIdx());
-            vdiskId->SetVDisk(slot.GetVDiskIdx());
+            const ui32 nodeId = vslotId.GetNodeId();
+            env.Runtime->Send(new IEventHandle(MakeBlobStorageNodeWardenID(nodeId), TActorId(),
+                new TEvStatusUpdate(nodeId, vslotId.GetPDiskId(), vslotId.GetVSlotId(), state.Status,
+                    state.OnlyPhantomsRemain)), nodeId);
         }
-        env.Runtime->SendToPipe(env.TabletId, sender, ev.release(), 0, TTestActorSystem::GetPipeConfigWithRetries());
-        env.WaitForEdgeActorEvent<TEvBlobStorage::TEvControllerNodeServiceSetUpdate>(sender);
+        env.Sim();
+
+        const auto reported = env.FetchBaseConfig();
+        UNIT_ASSERT_VALUES_EQUAL(reported.VSlotSize(), base.VSlotSize());
+        for (const auto& slot : reported.GetVSlot()) {
+            const TVDiskState& state = states.at(MakeVDiskKey(slot));
+            UNIT_ASSERT_VALUES_EQUAL_C(slot.GetStatus(), NKikimrBlobStorage::EVDiskStatus_Name(state.Status),
+                slot.GetVSlotId().ShortDebugString());
+        }
     }
 
     // report given states to BS_CONTROLLER and keep them overridden in further reports from the nodes
@@ -627,16 +617,15 @@ Y_UNIT_TEST_SUITE(SelfHeal) {
     EExpectedResult EvaluateReassign(const TBlobStorageGroupInfo::TTopology& topology,
             const TVector<TVDiskState>& states, ui32 targetOrderNumber, bool selfHeal,
             bool treatPhantomsOnlyAsWorking = false) {
-        const TBlobStorageGroupInfo::IQuorumChecker& checker = topology.GetQuorumChecker();
         TBlobStorageGroupInfo::TGroupVDisks nonOperational(&topology);
         for (ui32 orderNumber = 0; orderNumber < states.size(); ++orderNumber) {
             if (!states[orderNumber].IsOperational()) {
                 nonOperational |= {&topology, topology.GetVDiskId(orderNumber)};
             }
         }
-        if (!checker.CheckFailModelForGroup(nonOperational)) {
+        if (!TBlobStorageGroupInfo::CheckGeometryFailModelForGroup(nonOperational)) {
             return EExpectedResult::FitDisintegrated;
-        } else if (checker.IsDegraded(nonOperational)) {
+        } else if (TBlobStorageGroupInfo::IsDegraded(nonOperational)) {
             return EExpectedResult::FitDegraded;
         }
 
@@ -649,7 +638,7 @@ Y_UNIT_TEST_SUITE(SelfHeal) {
         }
         failed |= {&topology, topology.GetVDiskId(targetOrderNumber)}; // new VDisk is not ready yet
 
-        if (!checker.CheckFailModelForGroup(failed)) {
+        if (!TBlobStorageGroupInfo::CheckGeometryFailModelForGroup(failed)) {
             return EExpectedResult::Disintegrated;
         }
 
@@ -661,7 +650,7 @@ Y_UNIT_TEST_SUITE(SelfHeal) {
                 }
             }
         }
-        return checker.IsDegraded(failed) ? EExpectedResult::Degraded : EExpectedResult::Success;
+        return TBlobStorageGroupInfo::IsDegraded(failed) ? EExpectedResult::Degraded : EExpectedResult::Success;
     }
 
     void AssertReassignResult(const NKikimrBlobStorage::TConfigResponse& response, EExpectedResult expected,

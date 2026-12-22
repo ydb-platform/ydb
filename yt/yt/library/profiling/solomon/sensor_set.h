@@ -225,6 +225,8 @@ public:
 
     void DumpCube(NProto::TCube* cube, const std::vector<TTagIdList>& extraProjections) const;
 
+    void ReconfigureWindowSize(int newWindowSize);
+
     int GetGridFactor() const;
     int GetObjectCount() const;
     int GetCubeSize() const;

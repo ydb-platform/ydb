@@ -37,7 +37,7 @@ struct TIntermediate {
         TVector<TReadItem> ReadItems;
         TString Key;
         TFragmentedBuffer Value;
-        ui32 Offset;
+        ui64 Offset;
         ui32 Size;
         ui32 ValueSize;
         ui32 RequestedSize = 0;

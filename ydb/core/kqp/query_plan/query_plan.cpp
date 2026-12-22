@@ -1316,7 +1316,7 @@ TString AddExecStatsToTxPlan(const TString& txPlanJson, const NYql::NDqProto::TD
     }
 }
 
-TString SerializeAnalyzePlan(const NKqpProto::TKqpStatsQuery& queryStats, const TString& poolId) {
+TString SerializeAnalyzePlan(const NKqpProto::TKqpStatsQuery& queryStats, const TString& poolId, bool enableCompilerOptimizations) {
     TVector<const TString> txPlans;
     for (const auto& execStats: queryStats.GetExecutions()) {
         for (const auto& txPlan: execStats.GetTxPlansWithStats()) {
@@ -1338,33 +1338,31 @@ TString SerializeAnalyzePlan(const NKqpProto::TKqpStatsQuery& queryStats, const 
         // RBO transaction plans carry SimplifiedPlan; legacy plans acquire
         // it when the transaction plans are assembled into a query plan.
         if (plan.Has("SimplifiedPlan")) {
-            return SerializeRBOAnalyzePlan(txPlans, queryStats, poolId);
+            return SerializeRBOAnalyzePlan(txPlans, queryStats, poolId, enableCompilerOptimizations);
         }
     }
 
+    const auto stats = BuildQueryStats(queryStats, poolId);
     NJsonWriter::TBuf writer;
-    writer.BeginObject();
+    writer.WriteJsonValue(&stats, false, PREC_NDIGITS, 17);
+    return SerializeTxPlans(txPlans, "", writer.Str());
+}
 
+NJson::TJsonValue BuildQueryStats(const NKqpProto::TKqpStatsQuery& queryStats, const TString& poolId) {
+    NJson::TJsonValue stats(NJson::JSON_MAP);
     if (queryStats.HasCompilation()) {
         const auto& compilation = queryStats.GetCompilation();
-
-        writer.WriteKey("Compilation");
-        writer.BeginObject();
-        writer.WriteKey("FromCache").WriteBool(compilation.GetFromCache());
-        writer.WriteKey("DurationUs").WriteLongLong(compilation.GetDurationUs());
-        writer.WriteKey("CpuTimeUs").WriteLongLong(compilation.GetCpuTimeUs());
-        writer.EndObject();
+        stats["Compilation"]["FromCache"] = compilation.GetFromCache();
+        stats["Compilation"]["DurationUs"] = i64(compilation.GetDurationUs());
+        stats["Compilation"]["CpuTimeUs"] = i64(compilation.GetCpuTimeUs());
     }
-
-    writer.WriteKey("ProcessCpuTimeUs").WriteLongLong(queryStats.GetWorkerCpuTimeUs());
-    writer.WriteKey("TotalDurationUs").WriteLongLong(queryStats.GetDurationUs());
+    stats["ProcessCpuTimeUs"] = i64(queryStats.GetWorkerCpuTimeUs());
+    stats["TotalDurationUs"] = i64(queryStats.GetDurationUs());
     if (poolId) {
-        writer.WriteKey("QueuedTimeUs").WriteLongLong(queryStats.GetQueuedTimeUs());
-        writer.WriteKey("ResourcePoolId").WriteString(poolId);
+        stats["QueuedTimeUs"] = i64(queryStats.GetQueuedTimeUs());
+        stats["ResourcePoolId"] = poolId;
     }
-    writer.EndObject();
-
-    return SerializeTxPlans(txPlans, "", writer.Str());
+    return stats;
 }
 
 TString SerializeScriptPlan(const TVector<const TString>& queryPlans) {

@@ -75,6 +75,24 @@ namespace NKikimr::NDDisk {
             SendReply(*ev, std::move(result));
             return;
         }
+        if constexpr (requires { record.GetInstruction(); }) {
+            // The fan-out actor reads the payload before forwarding; reject a PayloadId that does not
+            // refer to an attached payload instead of throwing from TEventPB::GetPayload().
+            const TWriteInstruction instr(record.GetInstruction());
+            if (instr.PayloadId && *instr.PayloadId >= ev->Get()->GetPayloadCount()) {
+                const TString errorReason = TStringBuilder() << "payload id is out of range: PayloadId="
+                    << *instr.PayloadId << ", payloadCount=" << ev->Get()->GetPayloadCount();
+                YDB_LOG_DEBUG("TDDiskActor::HandlePersistentBufferWriteRequest validation failed",
+                    {"reason", errorReason},
+                    {"DDiskId", DDiskId},
+                    {"evType", ev->GetTypeRewrite()},
+                    {"sender", ev->Sender},
+                    {"cookie", ev->Cookie},
+                    {"ICSession", ev->InterconnectSession});
+                RejectQuery(*ev, NKikimrBlobStorage::NDDisk::TReplyStatus::INCORRECT_REQUEST, errorReason);
+                return;
+            }
+        }
         if constexpr (requires { record.ChecksumsSize(); record.GetSelector(); }) {
             if (!Config.EnableChecksums) {
                 // Do not forward sender-supplied checksums into the checksum-less PB v0 format.
@@ -152,7 +170,7 @@ namespace {
 #endif
         InitPersistentBuffer();
         for (auto idx : initPersistentBufferChunks) {
-            auto [it, inserted] = PersistentBufferDataSectorsInfo.insert({idx, {}});
+            auto [it, inserted] = PersistentBufferDataSectorChecksums.insert({idx, {}});
             it->second.resize(SectorInChunk);
             if (!inserted) {
                 YDB_LOG_ERROR("TDDiskActor::TDDiskActor persistent buffer has duplicated chunk index in log",
@@ -373,10 +391,10 @@ namespace {
         using TStatus = NKikimrWhiteboard::TDDiskStateInfo;
         auto status = TStatus::Initializing;
         TString reason;
-        // Preserve the failure reason while a broken actor drains during shutdown.
-        if (Broken) {
+        // Keep the owner rejection reason if another failure occurs while draining.
+        if (Broken || PDiskOwnerLost) {
             status = TStatus::Broken;
-            reason = BrokenReason;
+            reason = PDiskOwnerLost ? HealthStoppingReason : BrokenReason;
         } else if (Stopping) {
             status = TStatus::Stopping;
             reason = HealthStoppingReason;
@@ -508,6 +526,11 @@ namespace {
             HandleSyncSourceUndelivered(ev->Cookie, sourceType == TEv::EvReadPersistentBuffer);
             return;
         }
+        if (sourceType == TEvents::TSystem::Subscribe && SubscribedInterconnectSessions.contains(ev->Sender)) {
+            // the client's interconnect session is already gone
+            HandleInterconnectSessionLost(ev->Sender);
+            return;
+        }
     }
 
     STFUNC(TDDiskActor::StateFuncDDisk) {
@@ -529,6 +552,8 @@ namespace {
 
             hFunc(TEvents::TEvUndelivered, Handle)
             hFunc(TEvents::TEvGone, HandleGone)
+            hFunc(TEvInterconnect::TEvNodeDisconnected, Handle)
+            IgnoreFunc(TEvInterconnect::TEvNodeConnected)
 
             hFunc(TEvReadResult, Handle)
 
@@ -598,6 +623,8 @@ namespace {
             hFunc(TEvPrivate::TEvWritePersistentBufferPart, Handle)
 
             hFunc(TEvents::TEvUndelivered, Handle)
+            hFunc(TEvInterconnect::TEvNodeDisconnected, Handle)
+            IgnoreFunc(TEvInterconnect::TEvNodeConnected)
 
             hFunc(TEvPrivate::TEvHandlePersistentBufferEventForChunk, Handle)
             hFunc(TEvPrivate::TEvDeallocatePersistentBufferChunkResult, Handle)
@@ -639,7 +666,7 @@ namespace {
                 {"source", source},
                 {"status", NKikimrProto::EReplyStatus_Name(status)},
                 {"errorReason", errorReason});
-            BeginStopping(errorReason);
+            BeginStopping(errorReason, IsPDiskOwnerError(status));
             return false;
         default:
             Y_ABORT("Unexpected PDisk status %s in %.*s: %s",
@@ -821,17 +848,23 @@ namespace {
         BeginStopping("io_uring router rejected submission");
     }
 
-    void TDDiskActor::BeginStopping(TString reason) {
+    void TDDiskActor::BeginStopping(TString reason, bool pdiskOwnerLost) {
         if (Stopping) {
             return;
         }
         Stopping = true;
+        PDiskOwnerLost = pdiskOwnerLost;
         HealthStoppingReason = reason;
         PublishHealth();
         MemoryMetric.Close();
         SpaceMetric.Close();
         OperationMetric.Close();
         PersistentBufferRegistrationTokens.clear();
+        // Do not leave subscriber entries behind in the clients' interconnect sessions.
+        for (const TActorId& sessionId : SubscribedInterconnectSessions) {
+            Send(sessionId, new TEvents::TEvUnsubscribe);
+        }
+        SubscribedInterconnectSessions.clear();
         Become(&TThis::StateFuncStopping);
         YDB_LOG_NOTICE("DDisk stopping", {"DDiskId", DDiskId}, {"reason", reason});
         if (IsPersistentBufferActor) {

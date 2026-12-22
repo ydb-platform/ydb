@@ -678,6 +678,40 @@ void PrintConnectionParams(const NReplication::TConnectionParams& connParams, IO
     }
 }
 
+TStringBuf FormatChecksumResult(const NReplication::TChecksumStatus::TResult& result) {
+    return result.Matches ? "MATCH" : "MISMATCH";
+}
+
+void PrintReplicationChecksum(ui64 itemId, TStringBuf dstPath, const NReplication::TChecksumStatus& status, IOutputStream& out) {
+    out << Endl << "Checksum status for item #" << itemId << " (" << dstPath << "):" << Endl;
+    out << "  Latest attempt: " << (status.Status == EStatus::STATUS_UNDEFINED ? "Pending" : ToString(status.Status)) << Endl;
+    if (status.FinishedAt) {
+        out << "  Finished at: " << status.FinishedAt.ToStringUpToSeconds() << Endl;
+    }
+    if (!status.Issues.Empty()) {
+        out << "  Issues: " << status.Issues.ToOneLineString() << Endl;
+    }
+
+    if (status.LastResults.empty()) {
+        return;
+    }
+
+    TPrettyTable comparisons({
+        "Finished at", "Result", "Source snapshot", "Source rows", "Destination rows", "Source hash", "Destination hash"
+    });
+    for (const auto& comparison : status.LastResults) {
+        comparisons.AddRow()
+            .Column(0, comparison.FinishedAt ? comparison.FinishedAt.ToStringUpToSeconds() : "n/a")
+            .Column(1, FormatChecksumResult(comparison))
+            .Column(2, comparison.SourceSnapshot ? comparison.SourceSnapshot->ToString() : "n/a")
+            .Column(3, comparison.Source.RowCount)
+            .Column(4, comparison.Destination.RowCount)
+            .Column(5, comparison.Source.Hash)
+            .Column(6, comparison.Destination.Hash);
+    }
+    out << "  Comparisons:" << Endl << comparisons;
+}
+
 void PrintViewQuery(const std::string& query, IOutputStream& out) {
     out << "\nQuery text:\n" << query << Endl;
 }
@@ -1021,6 +1055,9 @@ int TDescribeLogic::PrintReplicationResponsePretty(const NYdb::NReplication::TDe
         } else {
             Out << desc.GetState();
         }
+        if (const auto& issues = desc.GetRunningState().GetIssues(); !issues.Empty()) {
+            Out << Endl << "Warnings: " << issues.ToOneLineString();
+        }
         break;
     case NReplication::TReplicationDescription::EState::Error:
         Out << "Error: " << desc.GetErrorState().GetIssues().ToOneLineString();
@@ -1066,6 +1103,12 @@ int TDescribeLogic::PrintReplicationResponsePretty(const NYdb::NReplication::TDe
             columnNames.push_back("Lag");
             columnNames.push_back("Progress");
         }
+        const bool anyChecksumStatus = std::any_of(items.begin(), items.end(), [](const auto& item) {
+            return item.ChecksumStatus.has_value();
+        });
+        if (anyChecksumStatus) {
+            columnNames.push_back("Latest checksum result");
+        }
         // An item can be broken while the replication itself reports running, so the column is
         // shown whenever any item has something to say.
         const bool anyIssues = std::any_of(items.begin(), items.end(), [](const auto& item) {
@@ -1088,11 +1131,73 @@ int TDescribeLogic::PrintReplicationResponsePretty(const NYdb::NReplication::TDe
                     .Column(column++, ValueOr(item.Stats.GetLag(), "n/a"))
                     .Column(column++, ProgressOr(item.Stats.GetInitialScanProgress(), "n/a"));
             }
+            if (anyChecksumStatus) {
+                const auto& status = item.ChecksumStatus;
+                row.Column(column++, status && !status->LastResults.empty()
+                    ? FormatChecksumResult(status->LastResults.front()) : "n/a");
+            }
             if (anyIssues) {
                 row.Column(column, TString(item.Issues.ToOneLineString()));
             }
         }
         Out << Endl << "Items:" << Endl << table;
+
+        for (const auto& item : items) {
+            if (item.ChecksumStatus) {
+                const auto dstPath = SkipDatabasePrefix(TStringBuf(item.DstPath), TStringBuf(dstDatabase));
+                PrintReplicationChecksum(item.Id, dstPath, *item.ChecksumStatus, Out);
+            }
+        }
+    }
+
+    if (const auto& schemaSync = desc.GetSchemaSync()) {
+        const auto timeOr = [](const std::optional<TInstant>& value) {
+            return value ? value->ToStringUpToSeconds() : TString("never");
+        };
+        Out << Endl << "Schema sync:"
+            << Endl << "  Initial round: " << (schemaSync->InitialRoundDone ? "done" : "pending")
+            << Endl << "  Last round: " << timeOr(schemaSync->LastRoundTime)
+            << Endl << "  Last walk: " << timeOr(schemaSync->LastWalkTime)
+            << Endl << "  Objects: " << schemaSync->ObjectCount;
+        if (!schemaSync->RoundIssues.Empty()) {
+            Out << Endl << "  Round issues: " << schemaSync->RoundIssues.ToOneLineString();
+        }
+
+        if (!schemaSync->Objects.empty()) {
+            using EObjectState = NReplication::TReplicationDescription::TSchemaSyncObject::EState;
+            using EObjectKind = NReplication::TReplicationDescription::TSchemaSyncObject::EKind;
+            TPrettyTable table({ "Source", "Destination", "Kind", "State", "Issues" }, TPrettyTableConfig().WithoutRowDelimiters());
+            for (const auto& object : schemaSync->Objects) {
+                TStringBuf kind = "Unspecified";
+                switch (object.Kind) {
+                case EObjectKind::Unspecified: break;
+                case EObjectKind::Table: kind = "Table"; break;
+                case EObjectKind::Topic: kind = "Topic"; break;
+                }
+                TStringBuf state = "Unspecified";
+                switch (object.State) {
+                case EObjectState::Unspecified: break;
+                case EObjectState::Pending: state = "Pending"; break;
+                case EObjectState::Active: state = "Active"; break;
+                case EObjectState::Blocked: state = "Blocked"; break;
+                case EObjectState::Dropping: state = "Dropping"; break;
+                }
+                table.AddRow()
+                    .Column(0, SkipDatabasePrefix(TStringBuf(object.SrcPath), TStringBuf(srcDatabase)))
+                    .Column(1, SkipDatabasePrefix(TStringBuf(object.DstPath), TStringBuf(dstDatabase)))
+                    .Column(2, kind)
+                    .Column(3, state)
+                    .Column(4, TString(object.Issues.ToOneLineString()));
+            }
+            Out << Endl << "Objects not active:" << Endl << table;
+        }
+
+        if (!schemaSync->NotReplicated.empty()) {
+            Out << Endl << "Not replicated:";
+            for (const auto& path : schemaSync->NotReplicated) {
+                Out << Endl << "  " << SkipDatabasePrefix(TStringBuf(path), TStringBuf(srcDatabase));
+            }
+        }
     }
 
     Out << Endl;

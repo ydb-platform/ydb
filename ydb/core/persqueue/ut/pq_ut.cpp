@@ -1,9 +1,11 @@
 #include <ydb/core/tx/schemeshard/schemeshard.h>
 #include <ydb/core/keyvalue/keyvalue_events.h>
 #include <ydb/core/persqueue/events/global.h>
+#include <ydb/core/persqueue/events/internal.h>
 #include <ydb/core/persqueue/pqtablet/blob/blob.h>
 #include <ydb/core/persqueue/pqtablet/blob/header.h>
 #include <ydb/core/persqueue/pqtablet/partition/partition.h>
+#include <ydb/core/persqueue/public/constants.h>
 #include <ydb/core/persqueue/public/write_id.h>
 #include <ydb/core/persqueue/ut/common/pq_ut_common.h>
 #include <ydb/core/quoter/public/quoter.h>
@@ -11,9 +13,11 @@
 #include <ydb/core/tx/tx_processing.h>
 
 #include <ydb/core/protos/grpc_pq_old.pb.h>
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/codecs.h>
 #include <ydb/public/sdk/cpp/src/library/kafka/kafka_messages_int.h>
 #include <ydb/public/sdk/cpp/src/library/kafka/kafka_records.h>
 
+#include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/testlib/fake_scheme_shard.h>
 #include <ydb/core/testlib/tablet_helpers.h>
 #include <ydb/library/testlib/helpers.h>
@@ -127,7 +131,8 @@ void CmdWriteKafkaBatch(
     TTestContext& tc,
     i64 offset = -1,
     NKafka::ECompressionType batchCompression = NKafka::ECompressionType::NONE,
-    const TVector<TString>& keys = {})
+    const TVector<TString>& keys = {},
+    NPersQueue::NErrorCode::EErrorCode expectedError = NPersQueue::NErrorCode::OK)
 {
     TAutoPtr<IEventHandle> handle;
     TEvPersQueue::TEvResponse* result = nullptr;
@@ -152,7 +157,7 @@ void CmdWriteKafkaBatch(
             const TString kafkaBatchPayload = MakeKafkaBatchPayload(values, seqNo, batchCompression, keys);
             NKikimrPQClient::TDataChunk dataChunk;
             dataChunk.SetChunkType(NKikimrPQClient::TDataChunk::REGULAR);
-            dataChunk.SetCodec(static_cast<NPersQueueCommon::ECodec>(static_cast<int>(Ydb::Topic::CODEC_KAFKA_BATCH) - 1));
+            dataChunk.SetCodec(static_cast<NPersQueueCommon::ECodec>(static_cast<int>(Ydb::Topic::CODEC_BATCH_KAFKA) - 1));
             dataChunk.SetData(kafkaBatchPayload);
             TString serializedDataChunk;
             Y_ENSURE(dataChunk.SerializeToString(&serializedDataChunk));
@@ -184,9 +189,11 @@ void CmdWriteKafkaBatch(
 
             UNIT_ASSERT_VALUES_EQUAL_C(
                 static_cast<ui32>(result->Record.GetErrorCode()),
-                static_cast<ui32>(NPersQueue::NErrorCode::OK),
+                static_cast<ui32>(expectedError),
                 result->Record.DebugString());
-            UNIT_ASSERT_VALUES_EQUAL(result->Record.GetPartitionResponse().CmdWriteResultSize(), 1u);
+            if (expectedError == NPersQueue::NErrorCode::OK) {
+                UNIT_ASSERT_VALUES_EQUAL(result->Record.GetPartitionResponse().CmdWriteResultSize(), 1u);
+            }
             retriesLeft = 0;
         } catch (NActors::TSchedulingLimitReachedException) {
             UNIT_ASSERT_VALUES_EQUAL(retriesLeft, 2);
@@ -670,7 +677,9 @@ Y_UNIT_TEST(BatchedMessagesWriteWithoutFeatureFlagFails) {
 
     PQTabletPrepare({.partitions = 1, .writeSpeed = 50_MB}, {{"user1", true}}, tc);
 
-    CmdWriteBatched(0, "sourceid_batch_disabled", 1, TString(16, 'a'), 5, tc, -1, false, std::nullopt, NPersQueue::NErrorCode::BAD_REQUEST);
+    CmdWriteBatched(0, "sourceid_batch_disabled", 1, TString(16, 'a'), 5, tc, -1, false, 5, NPersQueue::NErrorCode::BAD_REQUEST);
+    CmdWriteKafkaBatch(0, "sourceid_single_batch_disabled", 1, {"value"}, tc, -1,
+        NKafka::ECompressionType::NONE, {}, NPersQueue::NErrorCode::BAD_REQUEST);
     PQGetPartInfo(0, 0, tc);
 }
 
@@ -740,7 +749,7 @@ Y_UNIT_TEST(BatchedMessagesWriteWithSparseSeqNoSucceeds) {
     PQGetPartInfo(0, 10, tc);
 }
 
-Y_UNIT_TEST(BatchedMessagesWriteWithPartialSeqNoOverlapFails) {
+Y_UNIT_TEST_TWIN(BatchedMessagesWriteWithPartialSeqNoOverlapFails, startsAtLastSeqNo) {
     TTestContext tc;
     tc.EnableDetailedPQLog = true;
     tc.Prepare();
@@ -753,10 +762,14 @@ Y_UNIT_TEST(BatchedMessagesWriteWithPartialSeqNoOverlapFails) {
     CmdWriteBatched(0, sourceId, 1, TString(16, 'a'), 5, tc);
     PQGetPartInfo(0, 5, tc);
 
-    CmdWriteBatched(0, sourceId, 5, TString(16, 'b'), 5, tc,
-        -1, false, std::nullopt, NPersQueue::NErrorCode::BAD_REQUEST);
+    const ui64 firstSeqNo = startsAtLastSeqNo ? 5 : 4;
+    CmdWriteBatched(0, sourceId, firstSeqNo, TString(16, 'b'), 5, tc,
+        -1, false, firstSeqNo + 4, NPersQueue::NErrorCode::BAD_REQUEST);
 
     PQGetPartInfo(0, 5, tc);
+
+    CmdWriteBatched(0, sourceId, 6, TString(16, 'c'), 2, tc);
+    PQGetPartInfo(0, 7, tc);
 }
 
 Y_UNIT_TEST(BatchedMessagesWriteWithInvalidBatchFieldsFails) {
@@ -792,21 +805,29 @@ Y_UNIT_TEST(KafkaBatchReadWithoutBatchSupportIsCut) {
     PQGetPartInfo(0, values.size(), tc);
 
     TPQCmdReadSettings readSettings{"", 0, 0, static_cast<ui32>(values.size()), 16_MB, static_cast<ui32>(values.size()), false, {0, 1, 2}, 0, 0, "user1"};
-    readSettings.CanReadBatches = false;
 
-    const auto readResult = CmdReadAndGetResult(readSettings, tc);
-    UNIT_ASSERT_VALUES_EQUAL(readResult.ResultSize(), values.size());
-    for (ui32 i = 0; i < values.size(); ++i) {
-        const auto& msg = readResult.GetResult(i);
-        UNIT_ASSERT_VALUES_EQUAL(msg.GetOffset(), i);
-        UNIT_ASSERT_VALUES_EQUAL(msg.GetSeqNo(), 1u + i);
-        UNIT_ASSERT_VALUES_EQUAL(msg.GetLogicalMessageCount(), 1u);
-        NKikimrPQClient::TDataChunk dataChunk;
-        Y_ENSURE(dataChunk.ParseFromString(msg.GetData()));
-        UNIT_ASSERT_VALUES_EQUAL(static_cast<ui32>(dataChunk.GetChunkType()), static_cast<ui32>(NKikimrPQClient::TDataChunk::REGULAR));
-        UNIT_ASSERT_VALUES_EQUAL(static_cast<ui32>(dataChunk.GetCodec()), static_cast<ui32>(NPersQueueCommon::RAW));
-        UNIT_ASSERT_VALUES_EQUAL(dataChunk.GetData(), values[i]);
+    for (const THashSet<i32>& supportedCodecs : {THashSet<i32>{}, THashSet<i32>{NYdb::NTopic::MinBatchCodecId + 1}}) {
+        readSettings.SupportedBatchCodecs = supportedCodecs;
+        const auto readResult = CmdReadAndGetResult(readSettings, tc);
+        UNIT_ASSERT_VALUES_EQUAL(readResult.ResultSize(), values.size());
+        for (ui32 i = 0; i < values.size(); ++i) {
+            const auto& msg = readResult.GetResult(i);
+            UNIT_ASSERT_VALUES_EQUAL(msg.GetOffset(), i);
+            UNIT_ASSERT_VALUES_EQUAL(msg.GetSeqNo(), 1u + i);
+            UNIT_ASSERT_VALUES_EQUAL(msg.GetLogicalMessageCount(), 1u);
+            NKikimrPQClient::TDataChunk dataChunk;
+            Y_ENSURE(dataChunk.ParseFromString(msg.GetData()));
+            UNIT_ASSERT_VALUES_EQUAL(static_cast<ui32>(dataChunk.GetChunkType()), static_cast<ui32>(NKikimrPQClient::TDataChunk::REGULAR));
+            UNIT_ASSERT_VALUES_EQUAL(static_cast<ui32>(dataChunk.GetCodec()), static_cast<ui32>(NPersQueueCommon::RAW));
+            UNIT_ASSERT_VALUES_EQUAL(dataChunk.GetData(), values[i]);
+        }
     }
+
+    readSettings.SupportedBatchCodecs.insert(Ydb::Topic::CODEC_BATCH_KAFKA);
+    const auto readResult = CmdReadAndGetResult(readSettings, tc);
+    UNIT_ASSERT_VALUES_EQUAL(readResult.ResultSize(), 1u);
+    UNIT_ASSERT(readResult.GetResult(0).GetIsBatch());
+    UNIT_ASSERT_VALUES_EQUAL(readResult.GetResult(0).GetLogicalMessageCount(), values.size());
 }
 
 void AssertKafkaBatchCutMessage(
@@ -855,7 +876,6 @@ Y_UNIT_TEST(KafkaBatchReadFromMiddleOfBatchIsCut) {
     PQGetPartInfo(0, values.size(), tc);
 
     TPQCmdReadSettings readSettings{"", 0, 1, 2, 16_MB, 2, false, {1, 2}, 0, 0, "user1"};
-    readSettings.CanReadBatches = false;
 
     const auto readResult = CmdReadAndGetResult(readSettings, tc);
     UNIT_ASSERT_VALUES_EQUAL(readResult.ResultSize(), 2u);
@@ -879,7 +899,6 @@ Y_UNIT_TEST(KafkaBatchReadCountLimitAfterCutIsApplied) {
     PQGetPartInfo(0, values.size(), tc);
 
     TPQCmdReadSettings readSettings{"", 0, 1, 1, 16_MB, 1, false, {1}, 0, 0, "user1"};
-    readSettings.CanReadBatches = false;
 
     const auto readResult = CmdReadAndGetResult(readSettings, tc);
     UNIT_ASSERT_VALUES_EQUAL(readResult.ResultSize(), 1u);
@@ -902,7 +921,6 @@ Y_UNIT_TEST(KafkaBatchReadLastOffsetAfterCutIsApplied) {
     PQGetPartInfo(0, values.size(), tc);
 
     TPQCmdReadSettings readSettings{"", 0, 0, 10, 16_MB, 2, false, {0, 1}, 0, 0, "user1", 2};
-    readSettings.CanReadBatches = false;
 
     const auto readResult = CmdReadAndGetResult(readSettings, tc);
     UNIT_ASSERT_VALUES_EQUAL(readResult.ResultSize(), 2u);
@@ -926,7 +944,6 @@ Y_UNIT_TEST(KafkaBatchReadGzipCompressedBatchIsCut) {
     PQGetPartInfo(0, values.size(), tc);
 
     TPQCmdReadSettings readSettings{"", 0, 0, static_cast<ui32>(values.size()), 16_MB, static_cast<ui32>(values.size()), false, {0, 1, 2}, 0, 0, "user1"};
-    readSettings.CanReadBatches = false;
 
     const auto readResult = CmdReadAndGetResult(readSettings, tc);
     UNIT_ASSERT_VALUES_EQUAL(readResult.ResultSize(), values.size());
@@ -1207,7 +1224,7 @@ TPQCmdReadSettings MakeBatchAwareReadSettings(
     const TString& user = "user1")
 {
     TPQCmdReadSettings settings{"", 0, static_cast<i64>(offset), count, size, 0, false, {}, 0, 0, user};
-    settings.CanReadBatches = true;
+    settings.SupportedBatchCodecs = {Ydb::Topic::CODEC_BATCH_KAFKA};
     return settings;
 }
 
@@ -1219,6 +1236,63 @@ void AssertReadMessage(
     UNIT_ASSERT_VALUES_EQUAL(actual.GetSeqNo(), static_cast<i64>(expected.SeqNo));
     UNIT_ASSERT_VALUES_EQUAL(actual.GetLogicalMessageCount(), expected.LogicalMessageCount);
     UNIT_ASSERT_VALUES_EQUAL(actual.GetData(), expected.Data);
+}
+
+Y_UNIT_TEST(RejectForwardedWriteFromStoppedMirrorer) {
+    TTestContext tc;
+    TFinalizer finalizer(tc);
+    tc.Prepare();
+    TActorId tablet;
+    auto init = tc.Runtime->AddObserver<TEvPQ::TEvInitComplete>([&](auto& ev) {
+        tablet = ev->Recipient;
+    });
+    TActorId mirrorer;
+    auto credentials = tc.Runtime->AddObserver<TEvPQ::TEvInitCredentials>([&](auto& ev) {
+        mirrorer = ev->Sender;
+        ev.Reset();
+    });
+
+    auto config = MakePQTabletConfig({.partitions = 1, .writeSpeed = 50_MB}, {}, *tc.Runtime, 1);
+    auto applyConfig = [&] {
+        SendPQTabletConfig(*tc.Runtime, tc.TabletId, tc.Edge, config, tc.NextPqConfigTxId++, tc.NextPqConfigPlanStep++);
+        tc.Runtime->SimulateSleep(TDuration::MilliSeconds(100));
+    };
+    config.MutablePartitionConfig()->MutableMirrorFrom()->SetMirrorConsumerOffsets(true);
+    applyConfig();
+    UNIT_ASSERT(tablet && mirrorer);
+    const auto oldMirrorer = mirrorer;
+
+    auto request = MakeHolder<TEvPersQueue::TEvRequest>();
+    request->FromMirrorer = true;
+    auto* partition = request->Record.MutablePartitionRequest();
+    partition->SetPartition(0);
+    partition->SetMessageNo(0);
+    partition->SetCmdWriteOffset(0);
+    auto* message = partition->AddCmdWrite();
+    message->SetSeqNo(1);
+    message->SetDisableDeduplication(true);
+    message->SetLogicalMessageCount(1);
+    message->SetData("payload");
+    TBlockEvents<TEvPQ::TEvWrite> writes(*tc.Runtime);
+    tc.Runtime->Send(tablet, oldMirrorer, request.Release());
+    tc.Runtime->SimulateSleep(TDuration::MilliSeconds(100));
+    UNIT_ASSERT_VALUES_EQUAL(writes.size(), 1);
+
+    config.SetVersion(2);
+    config.MutablePartitionConfig()->ClearMirrorFrom();
+    applyConfig();
+    config.SetVersion(3);
+    config.MutablePartitionConfig()->MutableMirrorFrom()->SetMirrorConsumerOffsets(true);
+    applyConfig();
+    UNIT_ASSERT_UNEQUAL(mirrorer, oldMirrorer);
+
+    TBlockEvents<TEvPQ::TEvError> errors(*tc.Runtime);
+    writes.Stop().Unblock();
+    tc.Runtime->SimulateSleep(TDuration::MilliSeconds(100));
+    UNIT_ASSERT_VALUES_EQUAL(errors.size(), 1);
+    UNIT_ASSERT_VALUES_EQUAL(errors.front()->Get()->Error, "Mirroring has stopped");
+    errors.Stop().Unblock();
+    PQGetPartInfo(0, 0, tc);
 }
 
 void TestMirroredOffsetSurvivesRestart(bool kafkaBatch) {
@@ -1238,8 +1312,7 @@ void TestMirroredOffsetSurvivesRestart(bool kafkaBatch) {
             }
             return TTestActorRuntimeBase::EEventAction::PROCESS;
         });
-        // No mirror rule: only KV can restore MirroredOffset after the restart.
-        PQTabletPrepare({.partitions = 1, .writeSpeed = 50_MB}, {{"user1", true}}, tc);
+        PQTabletPrepare({.partitions = 1, .specVersion = 1, .writeSpeed = 50_MB}, {{"user1", true}}, tc);
         PQGetPartInfo(0, 0, tc);
         UNIT_ASSERT(partitionActor);
         tc.Runtime->SetObserverFunc(TTestActorRuntimeBase::DefaultObserverFunc);
@@ -1249,16 +1322,30 @@ void TestMirroredOffsetSurvivesRestart(bool kafkaBatch) {
             CmdWrite(0, "sourceid_before_gap", {{1, "before-gap"}}, tc);
             expected.push_back({.SeqNo = 1, .Offset = 0, .Data = "before-gap"});
         }
+        TActorId mirrorer;
+        auto observeMirrorer = tc.Runtime->AddObserver<TEvPQ::TEvInitCredentials>([&](auto& ev) {
+            mirrorer = ev->Sender;
+            ev.Reset();
+        });
+        auto config = MakePQTabletConfig({.partitions = 1, .writeSpeed = 50_MB},
+            {{.Name = "user1", .Important = true}}, *tc.Runtime, 2);
+        config.MutablePartitionConfig()->MutableMirrorFrom()->SetMirrorConsumerOffsets(true);
+        SendPQTabletConfig(*tc.Runtime, tc.TabletId, tc.Edge, config, tc.NextPqConfigTxId++, tc.NextPqConfigPlanStep++);
+        tc.Runtime->SimulateSleep(TDuration::MilliSeconds(100));
+        UNIT_ASSERT(mirrorer);
         constexpr ui64 mirroredOffset = 1000;
         // Only an empty partition advances its boundaries to the replicated position.
         const ui64 expectedStartOffset = prefill ? 0 : mirroredOffset;
         const ui64 expectedEndOffset = prefill ? 1 : mirroredOffset;
         auto replicationData = MakeHolder<TEvPQ::TEvReplicationData>();
         replicationData->MirroredOffset = mirroredOffset;
-        tc.Runtime->Send(new IEventHandle(partitionActor, tc.Edge, replicationData.Release(), 0, 17));
+        tc.Runtime->Send(new IEventHandle(partitionActor, mirrorer, replicationData.Release(), 0, 17));
         tc.Runtime->SimulateSleep(TDuration::Seconds(1));
         PQGetPartInfo(expectedStartOffset, expectedEndOffset, tc);
 
+        config.SetVersion(3);
+        config.MutablePartitionConfig()->ClearMirrorFrom();
+        SendPQTabletConfig(*tc.Runtime, tc.TabletId, tc.Edge, config, tc.NextPqConfigTxId++, tc.NextPqConfigPlanStep++);
         PQTabletRestart(tc);
         PQGetPartInfo(expectedStartOffset, expectedEndOffset, tc);
 
@@ -1268,7 +1355,7 @@ void TestMirroredOffsetSurvivesRestart(bool kafkaBatch) {
             CmdWriteKafkaBatch(0, "sourceid_after_gap", 1, values, tc);
             NKikimrPQClient::TDataChunk chunk;
             chunk.SetChunkType(NKikimrPQClient::TDataChunk::REGULAR);
-            chunk.SetCodec(static_cast<NPersQueueCommon::ECodec>(static_cast<int>(Ydb::Topic::CODEC_KAFKA_BATCH) - 1));
+            chunk.SetCodec(static_cast<NPersQueueCommon::ECodec>(static_cast<int>(Ydb::Topic::CODEC_BATCH_KAFKA) - 1));
             chunk.SetData(MakeKafkaBatchPayload(values));
             expected.push_back({.SeqNo = 1, .LogicalMessageCount = 2,
                 .Offset = mirroredOffset, .Data = chunk.SerializeAsString()});
@@ -1737,7 +1824,6 @@ void ReadAndAssertKafkaBatchCutRecords(
             0,
             0,
             "user1"};
-        readSettings.CanReadBatches = false;
 
         const auto readResult = CmdReadAndGetResult(readSettings, tc);
         UNIT_ASSERT_C(readResult.ResultSize() > 0,
@@ -1943,7 +2029,6 @@ void WaitCompactionConsumerOffset(TTestContext& tc, ui64 expectedOffset) {
 
 TVector<ui64> ReadKafkaBatchOffsets(TTestContext& tc, ui64 offset, ui32 count) {
     TPQCmdReadSettings readSettings{"", 0, static_cast<i64>(offset), count, 16_MB, count, false, {}, 0, 0, "user1"};
-    readSettings.CanReadBatches = false;
 
     const auto readResult = CmdReadAndGetResult(readSettings, tc);
     TVector<ui64> offsets;
@@ -2033,7 +2118,7 @@ void AssertOrdinaryMessage(TTestContext& tc, ui64 readOffset, ui64 expectedOffse
     TPQCmdReadSettings settings{"", 0, static_cast<i64>(readOffset), 1, 64_MB, 1, false, {}, 0, 0, "user1"};
     settings.ReadToBlobEnd = false;
     // Do not let the reader hide accidentally stored client batches by cutting them.
-    settings.CanReadBatches = true;
+    settings.SupportedBatchCodecs = {Ydb::Topic::CODEC_BATCH_KAFKA};
     const auto result = CmdReadAndGetResult(settings, tc);
     UNIT_ASSERT_VALUES_EQUAL_C(result.ResultSize(), 1u, "readOffset=" << readOffset);
     const auto& message = result.GetResult(0);

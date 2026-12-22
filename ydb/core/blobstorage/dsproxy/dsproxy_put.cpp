@@ -504,6 +504,7 @@ class TBlobStorageGroupPutRequest : public TBlobStorageGroupRequestActor {
             Done = true;
             return true;
         }
+        SendLatencyReport();
         return false;
     }
 
@@ -593,6 +594,7 @@ class TBlobStorageGroupPutRequest : public TBlobStorageGroupRequestActor {
                     .AlreadyEncrypted = item.AlreadyEncrypted,
                     .ReduceInterpileTraffic = false /* this could not reach proxy */,
                     .IsZeroEntry = item.IsZeroEntry,
+                    .ExternalRelevanceWatcher = std::move(item.ExternalRelevanceWatcher),
                 }),
                 0 /*flags*/,
                 item.Cookie,
@@ -618,7 +620,7 @@ public:
     TBlobStorageGroupPutRequest(TBlobStorageGroupPutParameters& params)
         : TBlobStorageGroupRequestActor(params)
         , PutImpl(Info, GroupQueues, params.Common.Event, Mon,
-                params.EnableRequestMod3x3ForMinLatency, params.Common.Source,
+                params.Mirror3dcPutOptions, params.Common.Source,
                 params.Common.Cookie, Span.GetTraceId(), params.AccelerationParams,
                 params.Common.EnableChecksumCalcAndValidationOnDsProxy)
         , WaitingVDiskResponseCount(Info->GetTotalVDisksNum())
@@ -651,7 +653,7 @@ public:
     TBlobStorageGroupPutRequest(TBlobStorageGroupMultiPutParameters& params)
         : TBlobStorageGroupRequestActor(params)
         , PutImpl(Info, GroupQueues, params.Events, Mon, params.HandleClass, params.Tactic,
-                params.EnableRequestMod3x3ForMinLatency, params.AccelerationParams,
+                params.Mirror3dcPutOptions, params.AccelerationParams,
                 params.Common.EnableChecksumCalcAndValidationOnDsProxy)
         , WaitingVDiskResponseCount(Info->GetTotalVDisksNum())
         , IsManyPuts(true)

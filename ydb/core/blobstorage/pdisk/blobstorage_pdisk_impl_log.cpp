@@ -810,6 +810,7 @@ void TPDisk::WriteSysLogRestorePoint(TCompletionAction *action, TReqId reqId, NW
         if (chunkStateSize > i
                 && (ChunkState[i].CommitState == TChunkState::DATA_COMMITTED
                     || ChunkState[i].CommitState == TChunkState::DATA_COMMITTED_DELETE_IN_PROGRESS
+                    || ChunkState[i].CommitState == TChunkState::DATA_COMMITTED_DECOMMIT_IN_PROGRESS
                     || ChunkState[i].CommitState == TChunkState::DATA_COMMITTED_DELETE_ON_QUARANTINE)
                 && IsOwnerUser(ChunkState[i].OwnerId)) {
             info.OwnerId = ChunkState[i].OwnerId;
@@ -930,9 +931,11 @@ void TPDisk::ProcessLogWriteBatch(TVector<TLogWrite*> logWrites, TVector<TLogWri
 
     for (TLogWrite *logCommit : commits) {
         TStringStream errorReason;
-        NKikimrProto::EReplyStatus status = ValidateRequest(logCommit, errorReason);
+        NKikimrProto::EReplyStatus status = ValidateRequest(logCommit);
         if (status == NKikimrProto::OK) {
             status = BeforeLoggingCommitRecord(*logCommit, errorReason);
+        } else {
+            PrintValidationError(logCommit, errorReason);
         }
         if (status != NKikimrProto::OK) {
             PrepareLogError(logCommit, errorReason, status);
@@ -946,8 +949,7 @@ void TPDisk::ProcessLogWriteBatch(TVector<TLogWrite*> logWrites, TVector<TLogWri
         Y_VERIFY_DEBUG_S(logWrite, PCtx->PDiskLogPrefix);
         Mon.LogQueueTime.Increment(logWrite->LifeDurationMs(now));
         logOperationSizeBytes += logWrite->Data.size();
-        TStringStream errorReason;
-        NKikimrProto::EReplyStatus status = ValidateRequest(logWrite, errorReason);
+        NKikimrProto::EReplyStatus status = ValidateRequest(logWrite);
         if (status == NKikimrProto::OK) {
             logWrite->Span.Event("PDisk.BeforeBlockDevice");
             LogWrite(*logWrite, logChunksToCommit);
@@ -956,6 +958,8 @@ void TPDisk::ProcessLogWriteBatch(TVector<TLogWrite*> logWrites, TVector<TLogWri
                 traceId = std::move(logWriteTraceId);
             }
         } else {
+            TStringStream errorReason;
+            PrintValidationError(logWrite, errorReason);
             PrepareLogError(logWrite, errorReason, status);
         }
     }

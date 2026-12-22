@@ -1466,6 +1466,12 @@ TExprBase KqpPushOlapFilter(TExprBase node, TExprContext& ctx, const TKqpOptimiz
 
             YQL_ENSURE(predicateTree.IsValid(), "Collected OLAP predicates are invalid");
             auto [pushable, remaining] = SplitForPartialPushdown(predicateTree, true);
+            if (!remaining.empty()) {
+                // Peephole can split one predicate into several conjuncts. Keep the original predicate
+                // unless the whole rewritten expression can be pushed, without appending its fragments.
+                remainingAfterApply.push_back(predicateExprHolder);
+                continue;
+            }
             for (const auto &p : pushable) {
                 if (p.CanBePushed) {
                     auto pred = PredicatePushdown(TExprBase(p.ExprNode), lArg, ctx, node.Pos(), applyPushdownOptions);
@@ -1475,11 +1481,6 @@ TExprBase KqpPushOlapFilter(TExprBase node, TExprContext& ctx, const TKqpOptimiz
                     TFilterOpsLevels pred(expr);
                     pushedPredicates.emplace_back(pred);
                 }
-            }
-            if (remaining.size()) {
-                Y_ENSURE(remaining.size() == 1);
-                // Use an original expr node if we cannot push to cs.
-                remainingAfterApply.push_back(predicateExprHolder);
             }
         }
         remaining = std::move(remainingAfterApply);

@@ -2,6 +2,7 @@
 #include <ydb/core/tx/schemeshard/index/build_index_helpers.h>
 #include <ydb/core/tx/schemeshard/index/build_index_tx_base.h>
 #include <ydb/core/tx/schemeshard/index/index_utils.h>
+#include <ydb/core/tx/schemeshard/schemeshard_cdc_stream_common.h>
 #include <ydb/core/tx/schemeshard/schemeshard_impl.h>
 #include <ydb/core/tx/schemeshard/schemeshard_xxport__helpers.h>
 
@@ -142,6 +143,9 @@ public:
                 buildInfo->RebuildIndexName = TStringBuilder() << "__ydb_rebuild_" << ui64(BuildId);
                 if (Self->Indexes.at(indexPath.Base()->PathId)->State != NKikimrSchemeOp::EIndexStateReady) {
                     return Reply(Ydb::StatusIds::PRECONDITION_FAILED, "REBUILD INDEX requires a Ready index");
+                }
+                if (NCdcStreamAtTable::HasCdcStreamOnImplTables(indexPath)) {
+                    return Reply(Ydb::StatusIds::PRECONDITION_FAILED, "Cannot rebuild index with cdc streams");
                 }
             } else {
                 const auto checks = indexPath.Check();

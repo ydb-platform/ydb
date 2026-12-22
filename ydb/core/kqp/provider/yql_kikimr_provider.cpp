@@ -19,6 +19,7 @@
 #include <yql/essentials/providers/common/schema/expr/yql_expr_schema.h>
 #include <yql/essentials/providers/common/transform/yql_visit.h>
 #include <yql/essentials/providers/result/provider/yql_result_provider.h>
+#include <yql/essentials/utils/parse_double.h>
 
 namespace NYql {
 
@@ -201,28 +202,44 @@ void TKikimrQueryContext::Reset() {
     CompileTrace.Reset();
 }
 
-const TKikimrTableDescription* TKikimrTablesData::EnsureTableExists(const TString& cluster,
-    const TString& table, TPositionHandle pos, TExprContext& ctx) const
+namespace {
+
+template <typename TTables>
+auto FindExistingTable(TTables& tables, const NKikimr::NKqp::TKqpTempTablesState::TConstPtr& tempTablesState,
+    const TString& cluster, const TString& table, TPositionHandle pos, TExprContext& ctx)
 {
     auto tablePath = table;
-    if (TempTablesState) {
-        auto tempTableInfoIt = TempTablesState->FindInfo(table, true);
+    if (tempTablesState) {
+        auto tempTableInfoIt = tempTablesState->FindInfo(table, true);
 
-        if (tempTableInfoIt != TempTablesState->TempTables.end()) {
+        if (tempTableInfoIt != tempTablesState->TempTables.end()) {
             tablePath = tempTableInfoIt->first;
         }
     }
 
-    auto desc = Tables.FindPtr(std::make_pair(cluster, tablePath));
-    if (desc && (desc->GetTableType() != ETableType::Table || desc->DoesExist())) {
-        return desc;
+    auto* desc = tables.FindPtr(std::make_pair(cluster, tablePath));
+    if (!desc || (desc->GetTableType() == ETableType::Table && !desc->DoesExist())) {
+        ctx.AddError(YqlIssue(ctx.GetPosition(pos), TIssuesIds::KIKIMR_SCHEME_ERROR, TStringBuilder()
+            << "Cannot find table '" << NCommon::FullTableName(cluster, tablePath)
+            << "' because it does not exist or you do not have access permissions."
+            << " Please check correctness of table path and user permissions."));
+        desc = nullptr;
     }
+    return desc;
+}
 
-    ctx.AddError(YqlIssue(ctx.GetPosition(pos), TIssuesIds::KIKIMR_SCHEME_ERROR, TStringBuilder()
-        << "Cannot find table '" << NCommon::FullTableName(cluster, tablePath)
-        << "' because it does not exist or you do not have access permissions."
-        << " Please check correctness of table path and user permissions."));
-    return nullptr;
+} // namespace
+
+TKikimrTableDescription* TKikimrTablesData::EnsureTableExists(const TString& cluster, const TString& table,
+    TPositionHandle pos, TExprContext& ctx)
+{
+    return FindExistingTable(Tables, TempTablesState, cluster, table, pos, ctx);
+}
+
+const TKikimrTableDescription* TKikimrTablesData::EnsureTableExists(const TString& cluster, const TString& table,
+    TPositionHandle pos, TExprContext& ctx) const
+{
+    return FindExistingTable(Tables, TempTablesState, cluster, table, pos, ctx);
 }
 
 TKikimrTableDescription& TKikimrTablesData::GetOrAddTable(const TString& cluster, const TString& database,
@@ -333,33 +350,36 @@ std::optional<TString> TKikimrTablesData::GetTempTablePath(const TStringBuf& tab
     return std::nullopt;
 }
 
+const TTypeAnnotationNode* MakeKikimrColumnType(const NKikimr::NScheme::TTypeInfo& typeInfo,
+    bool notNull, TExprContext& ctx, std::optional<TStringBuf> ordinaryTypeName)
+{
+    const TTypeAnnotationNode* type;
+    switch (typeInfo.GetTypeId()) {
+        case NKikimr::NScheme::NTypeIds::Pg:
+            return ctx.MakeType<TPgExprType>(NKikimr::NPg::PgTypeIdFromTypeDesc(typeInfo.GetPgTypeDesc()));
+        case NKikimr::NScheme::NTypeIds::Decimal: {
+            const auto& decimal = typeInfo.GetDecimalType();
+            type = ctx.MakeType<TDataExprParamsType>(EDataSlot::Decimal,
+                ToString(decimal.GetPrecision()), ToString(decimal.GetScale()));
+            break;
+        }
+        default:
+            type = ctx.MakeType<TDataExprType>(ordinaryTypeName
+                ? NKikimr::NUdf::GetDataSlot(*ordinaryTypeName)
+                : NKikimr::NUdf::GetDataSlot(typeInfo.GetTypeId()));
+            break;
+    }
+    return notNull ? type : ctx.MakeType<TOptionalExprType>(type);
+}
+
 bool TKikimrTableDescription::Load(TExprContext& ctx, bool withSystemColumns) {
     ColumnTypes.clear();
+    DefaultExpressionLambdas.clear();
 
     TVector<const TItemExprType*> items;
     for (auto pair : Metadata->Columns) {
         auto& column = pair.second;
-        const TTypeAnnotationNode *type;
-        switch (column.TypeInfo.GetTypeId()) {
-        case NKikimr::NScheme::NTypeIds::Pg: {
-            type = ctx.MakeType<TPgExprType>(NKikimr::NPg::PgTypeIdFromTypeDesc(column.TypeInfo.GetPgTypeDesc()));
-            break;
-        }
-        case NKikimr::NScheme::NTypeIds::Decimal: {
-            const NKikimr::NScheme::TDecimalType& decimal = column.TypeInfo.GetDecimalType();
-            type = ctx.MakeType<TDataExprParamsType>(EDataSlot::Decimal, ToString(decimal.GetPrecision()), ToString(decimal.GetScale()));
-            if (!column.NotNull)
-                type = ctx.MakeType<TOptionalExprType>(type);
-            break;
-        }
-        default: {
-            type = ctx.MakeType<TDataExprType>(NKikimr::NUdf::GetDataSlot(column.Type));
-            if (!column.NotNull)
-                type = ctx.MakeType<TOptionalExprType>(type);
-            break;
-        }
-        }
-
+        const auto* type = MakeKikimrColumnType(column.TypeInfo, column.NotNull, ctx, column.Type);
 
         items.push_back(ctx.MakeType<TItemExprType>(column.Name, type));
 
@@ -722,6 +742,15 @@ bool IsYqlNullExprNode(const NNodes::TExprBase& literal) {
     return literal.Maybe<TCoNull>().IsValid() || literal.Maybe<TCoNothing>().IsValid();
 }
 
+bool IsLiteralDefaultValue(NNodes::TExprBase maybeLiteral) {
+    while (auto maybeJust = maybeLiteral.Maybe<TCoJust>()) {
+        maybeLiteral = maybeJust.Cast().Input();
+    }
+    return maybeLiteral.Maybe<TCoDataCtor>().IsValid()
+        || maybeLiteral.Maybe<TCoPgConst>().IsValid()
+        || IsPgNullExprNode(maybeLiteral);
+}
+
 std::optional<TString> FillLiteralProto(NNodes::TExprBase maybeLiteral, const TTypeAnnotationNode* valueType, Ydb::TypedValue& proto)
 {
     if (auto maybeJust = maybeLiteral.Maybe<TCoJust>()) {
@@ -836,10 +865,10 @@ void FillLiteralProto(const NNodes::TCoDataCtor& literal, Ydb::TypedValue& proto
             protoValue.set_text_value(ToString(value));
             break;
         case EDataSlot::Double:
-            protoValue.set_double_value(FromString<double>(value));
+            protoValue.set_double_value(DoubleFromString(value));
             break;
         case EDataSlot::Float:
-            protoValue.set_float_value(FromString<float>(value));
+            protoValue.set_float_value(FloatFromString(value));
             break;
         case EDataSlot::Yson:
             protoValue.set_bytes_value(ToString(value));

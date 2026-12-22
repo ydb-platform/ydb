@@ -155,6 +155,20 @@ protected:
     TMatchRecognizeBuilderPtr MatchRecognizeBuilder_;
 };
 
+// Binds the DEFAULT lambda's row parameter without exposing table columns during DDL.
+class TDefaultExpressionSource final: public ISource {
+public:
+    explicit TDefaultExpressionSource(TNodePtr expr);
+
+    bool AddAggregation(TContext& ctx, TAggregationPtr aggr) override;
+    TNodePtr Build(TContext& ctx) override;
+
+private:
+    TNodePtr DoClone() const override;
+
+    TNodePtr Expr_;
+};
+
 using TSourceResult = TSQLResult<TNonNull<TSourcePtr>>;
 
 TSourceResult Wrap(TSourcePtr source);

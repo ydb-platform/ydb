@@ -1,0 +1,1 @@
+SELECT [1, 2][0u] AS v, CAST(3 AS Int64) + 2 AS n LIMIT 1;

@@ -542,7 +542,9 @@ void TMessageBusServer::OnMessage(TBusMessageContext &msg) {
     case MTYPE_CLIENT_PERSQUEUE:
         return ClientProxyRequest<TEvBusProxy::TEvPersQueue>(msg);
     case MTYPE_CLIENT_CHOOSE_PROXY:
-        return ClientActorRequest(CreateMessageBusChooseProxy, msg);
+        return ClientActorRequest([](TBusMessageContext& request) {
+            return CreateMessageBusChooseProxy(request);
+        }, msg);
     case MTYPE_CLIENT_TABLET_STATE_REQUEST:
         return ClientActorRequest(CreateMessageBusTabletStateRequest, msg);
     case MTYPE_CLIENT_TABLET_COUNTERS_REQUEST:

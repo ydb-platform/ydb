@@ -21,7 +21,7 @@ void TPutImpl::RunStrategies(TLogContext &logCtx, TPutResultVec &outPutResults,
 
     switch (Info->Type.GetErasure()) {
         case TBlobStorageGroupType::ErasureMirror3dc:
-            return RunStrategy(logCtx, TMirror3dcPutStrategy(Tactic, EnableRequestMod3x3ForMinLatecy, accelerate),
+            return RunStrategy(logCtx, TMirror3dcPutStrategy(Tactic, Mirror3dcPutOptions, accelerate),
                 outPutResults, expired);
         case TBlobStorageGroupType::ErasureMirror3of4:
             return accelerate

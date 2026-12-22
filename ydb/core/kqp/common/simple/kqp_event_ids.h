@@ -59,6 +59,8 @@ struct TKqpEvents {
         EvKillSessionResponse,
         EvGetVectorIndexLevelsCacheRequest,
         EvGetVectorIndexLevelsCacheResponse,
+        EvValidateColumnExpressionsRequest,
+        EvValidateColumnExpressionsResponse,
     };
 
     static_assert (EvCompileInvalidateRequest + 1 == EvAbortExecution);
@@ -189,6 +191,7 @@ struct TKqpScriptExecutionEvents {
         EvGetScriptExecutionPhysicalGraph,
         EvDescribeResourceIdResponse,
         EvFetchScriptResultsRequest,
+        EvEnsureScriptExecutionTables,
     };
 };
 

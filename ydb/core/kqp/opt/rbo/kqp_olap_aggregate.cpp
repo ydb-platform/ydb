@@ -32,6 +32,10 @@ bool IsOlapAggregateType(const TString& aggFunction, const TTypeAnnotationNode* 
         return false;
     }
     const auto slot = dataType->GetSlot();
+    // Uuid is stored as FixedSizeBinary, for which column shards only support COUNT.
+    if (slot == EDataSlot::Uuid && aggFunction != "count") {
+        return false;
+    }
     // With keys, column shards return the sum of a Float column as Double, which compute reads as Float. AVG sums the
     // column too, unless the read program casts it to Double. The old optimizer pushes both and returns wrong values
     // or fails, so keep them in compute.
@@ -207,9 +211,10 @@ std::optional<TOlapDistinct> MatchOlapDistinct(const TOpAggregate& aggregate, co
     Y_ENSURE(keyName == forcedKey,
              "OptForceOlapPushdownDistinct = '" << forcedKey << "' does not match DISTINCT key column '" << keyName << "'");
     // Column shards mark a stored or projected column, not a key computed in compute.
+    // A column the program computes has a field of its own, which the key does not name.
     const auto column = ResolveReadColumn(key, *read, map);
-    if (!column || read->Limit || read->SortDir != ESortDir::None || read->Parents.size() != 1
-        || (map && map->Parents.size() != 1)) {
+    if (!column || read->GetComputedColumns().Contains(*column) || read->Limit || read->SortDir != ESortDir::None ||
+        read->Parents.size() != 1 || (map && map->Parents.size() != 1)) {
         return std::nullopt;
     }
     // The program outputs only the key column, so the consumer may use nothing else.
@@ -240,9 +245,11 @@ std::optional<TOlapComputeSharding> MatchOlapComputeSharding(const TOpAggregate&
         return std::nullopt;
     }
 
+    // Column shards shard by stored columns, not by those the program computes.
+    const auto computedColumns = read->GetComputedColumns();
     TOlapComputeSharding result{read, {}};
     for (const auto key : keys) {
-        if (!read->GetColumns().Contains(key)) {
+        if (!read->GetColumns().Contains(key) || computedColumns.Contains(key)) {
             return std::nullopt;
         }
         const auto& column = registry.Get(key).GetColumnName();

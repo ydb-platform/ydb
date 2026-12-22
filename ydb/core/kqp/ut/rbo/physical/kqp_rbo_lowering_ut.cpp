@@ -18,6 +18,53 @@ namespace NKikimr::NKqp {
 
 Y_UNIT_TEST_SUITE(KqpRboIdLowering) {
 
+    Y_UNIT_TEST(PushFilterUnderMapRewritesOnlyNullableConjuncts) {
+        for (const TString callable : {"Abs", "RandomNumber", "Unwrap"}) {
+            NTests::TIdTestContext f;
+            const auto source = f.Id(), wrapped = f.Id(), computed = f.Id();
+            auto read = f.Read({source});
+            const auto nullable = MakeUnaryCallable("Just", f.Column(source));
+            TMapIUs definitions;
+            definitions.Add(wrapped, nullable);
+            definitions.Add(computed, MakeUnaryCallable(callable, f.Column(source)));
+            auto map = MakeIntrusive<TOpMap>(read, f.Pos, std::move(definitions));
+            auto filter = MakeIntrusive<TOpFilter>(map, f.Pos, MakeConjunction({
+                MakeBinaryPredicate("==", f.Column(wrapped), f.Constant()),
+                MakeBinaryPredicate("==", f.Column(computed), f.Constant())}));
+
+            auto result = TPushFilterUnderMapRule().SimpleMatchAndApply(filter, f.RboCtx, f.Props);
+            UNIT_ASSERT(result->Kind == EOperator::Filter);
+            auto& remaining = CastOperator<TOpFilter>(*result);
+            UNIT_ASSERT(remaining.GetFilterExpression().GetRawInputIUs() == TUnorderedIUs{computed});
+            UNIT_ASSERT(remaining.GetInput() == map);
+            UNIT_ASSERT(map->GetInput()->Kind == EOperator::Filter);
+            auto& pushed = CastOperator<TOpFilter>(*map->GetInput());
+            UNIT_ASSERT(pushed.GetInput() == read);
+            UNIT_ASSERT(pushed.GetFilterExpression().GetRawInputIUs() == TUnorderedIUs{source});
+            UNIT_ASSERT(pushed.GetFilterExpression().GetExpressionBody()->Head().IsCallable("Just"));
+            UNIT_ASSERT(map->GetMapElements().Find(wrapped)->GetExpression().Node == nullable.Node);
+            auto root = f.Root(result, {{wrapped, "nullable"}, {computed, "computed"}});
+            NTests::AssertIdInvariants(*root, root->PlanProps);
+        }
+    }
+
+    Y_UNIT_TEST(PushFilterUnderMapKeepsSubplanPredicates) {
+        NTests::TIdTestContext f;
+        const auto source = f.Id(), wrapped = f.Id(), call = f.Id(), subplanValue = f.Id();
+        f.Props.Subplans.Add(call, f.Read({subplanValue}), ESubplanType::EXPR, {}, subplanValue);
+        TMapIUs definitions;
+        definitions.Add(wrapped, MakeUnaryCallable("Just", f.Column(source)));
+        auto map = MakeIntrusive<TOpMap>(f.Read({source}), f.Pos, std::move(definitions));
+        auto filter = MakeIntrusive<TOpFilter>(map, f.Pos,
+            MakeBinaryPredicate("==", f.Column(wrapped), f.Column(call)));
+
+        auto result = TPushFilterUnderMapRule().SimpleMatchAndApply(filter, f.RboCtx, f.Props);
+        UNIT_ASSERT(result == filter);
+        UNIT_ASSERT(filter->GetInput() == map);
+        UNIT_ASSERT(map->GetInput()->Kind == EOperator::Source);
+        UNIT_ASSERT(filter->GetFilterExpression().GetRawInputIUs() == (TUnorderedIUs{wrapped, call}));
+    }
+
     Y_UNIT_TEST(TypeAnnotationAllowsSharingOnlyThroughDistinctReplicatePorts) {
         // Extra local references are harmless. Reusing an ordinary subtree or
         // one output port in two plan slots violates the binding invariant.
@@ -877,6 +924,23 @@ Y_UNIT_TEST_SUITE(KqpRboIdLowering) {
         }
     }
 
+    Y_UNIT_TEST(StageAssignmentRejectsUncastShuffleKeys) {
+        NTests::TIdTestContext f;
+        const auto a = f.Id("a"), b = f.Id("b");
+        auto left = f.Read({a}), right = f.Read({b});
+        auto join = MakeIntrusive<TOpJoin>(left, right, f.Pos, "Inner", TJoinIUs{{a, b}});
+        auto root = f.Root(join, {});
+        join->Props.JoinAlgo = EJoinAlgoType::GraceJoin;
+        f.SetType(*left);
+        auto& ctx = f.ExprCtx;
+        const auto* field = ctx.MakeType<TItemExprType>(ctx.GetIndexAsString(b), ctx.MakeType<TDataExprType>(EDataSlot::Int64));
+        right->Type = ctx.MakeType<TListExprType>(ctx.MakeType<TStructExprType>(TVector<const TItemExprType*>{field}));
+        join->ComputeMetadata(f.RboCtx, root->PlanProps);
+
+        UNIT_ASSERT_EXCEPTION_CONTAINS(TAssignStagesStage().RunStage(*root, f.RboCtx),
+            yexception, "Shuffle join keys must have the same value type");
+    }
+
     Y_UNIT_TEST(StageAssignmentAndLivenessDistinguishReplicateEdgesToOneJoin) {
         NTests::TIdTestContext f;
         f.Config->SetEnableQueryServiceSpilling(true);
@@ -893,6 +957,8 @@ Y_UNIT_TEST_SUITE(KqpRboIdLowering) {
         const auto rightKey = *right->GetRebindings().Find(b);
         auto root = f.Root(MakeIntrusive<TOpJoin>(std::move(left), std::move(right), f.Pos, "Inner",
             TPairedIUs{{leftKey, rightKey}}), {});
+        f.SetType(*leftPort, {leftKey});
+        f.SetType(*rightPort);
         root->GetInput()->Props.JoinAlgo = EJoinAlgoType::GraceJoin;
         root->GetInput()->Props.UseBlockHashJoin = false;
         TAssignStagesStage().RunStage(*root, f.RboCtx);

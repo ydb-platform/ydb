@@ -6,7 +6,7 @@
 #include <ydb/core/blobstorage/vdisk/hulldb/base/hullbase_barrier.h>
 #include <ydb/core/blobstorage/vdisk/hulldb/base/hullbase_block.h>
 #include <ydb/core/blobstorage/vdisk/hulldb/base/hullbase_rec.h>
-#include <ydb/core/blobstorage/vdisk/hulldb/base/hullds_generic_it.h>
+#include <ydb/core/blobstorage/vdisk/hulldb/base/hullds_heap_it.h>
 // FIXME
 #include <ydb/core/blobstorage/vdisk/hulldb/generic/blobstorage_hullrecmerger.h>
 
@@ -146,16 +146,15 @@ namespace NKikimr {
             It = std::lower_bound(Apndx->SortedRecs.begin(), Apndx->SortedRecs.end(), key);
         }
 
-        template <class TRecordMerger>
-        void PutToMerger(TRecordMerger *merger) {
-            // because fresh appendix doesn't have data we don't care about exact circaLsn value
-            const ui64 circaLsn = 0;
-            merger->AddFromFresh(It->GetMemRec(), nullptr, It->GetKey(), circaLsn);
+        template <bool Forward = true, class TRecordMerger>
+        void PutToMergerAndAdvance(TRecordMerger* merger) {
+            // Appendices contain metadata only and carry no per-record LSN.
+            merger->AddFromFresh(It->GetMemRec(), nullptr, It->GetKey(), 0);
+            AdvanceHullIterator<Forward>(*this);
         }
 
-        template <class THeap>
-        void PutToHeap(THeap& heap) {
-            heap.Add(this);
+        void DumpAll(IOutputStream& str) const {
+            str << "=== Fresh appendix (" << Apndx->GetSize() << " records) ===\n";
         }
 
     private:
@@ -173,31 +172,22 @@ namespace NKikimr {
     {
         using TFreshAppendix = ::NKikimr::TFreshAppendix<TKey, TMemRec>;
         using TAppendixIterator = typename TFreshAppendix::TIterator;
-        using TNWayIterator = TGenericNWayForwardIterator<TKey, TAppendixIterator>;
-
-        TVector<TFreshAppendix*> input;
-        input.reserve(v.size());
+        THeapIterator<TKey, true, TAppendixIterator> it;
         size_t reserve = 0;
-        for (auto &x : v) {
-            input.push_back(x.get());
-            reserve += x->GetSize();
+        for (const auto& appendix : v) {
+            reserve += appendix->GetSize();
+            it.Add(TAppendixIterator(hullCtx, appendix.get()));
         }
         typename TFreshAppendix::TVec vec;
         vec.reserve(reserve);
         TIndexRecordMerger<TKey, TMemRec> merger(hullCtx->VCtx->Top->GType);
-        TNWayIterator it(hullCtx, input);
         it.SeekToFirst();
-        while (it.Valid()) {
-            it.PutToMerger(&merger);
-            merger.Finish();
+        it.Walk(std::nullopt, &merger, [&](const TKey& key, const auto* result) {
+            vec.emplace_back(key, result->GetMemRec());
+            return true;
+        });
 
-            vec.emplace_back(it.GetCurKey(), merger.GetMemRec());
-
-            it.Next();
-            merger.Clear();
-        }
-
-        return std::make_shared<TFreshAppendix>(std::move(vec), TMemoryConsumer(input[0]->GetCounter()), true);
+        return std::make_shared<TFreshAppendix>(std::move(vec), TMemoryConsumer(v.front()->GetCounter()), true);
     }
 
 
@@ -222,7 +212,6 @@ namespace NKikimr {
             : Snap(snap)
         {}
 
-        class TPrivateIteratorBase;
 
     public:
         TFreshAppendixTreeSnap() = default;
@@ -235,8 +224,19 @@ namespace NKikimr {
             Snap.Destroy();
         }
 
-        class TForwardIterator;
-        class TBackwardIterator;
+        using TForwardIterator = THeapIterator<TKey, true, typename TAppendix::TIterator>;
+        using TBackwardIterator = THeapIterator<TKey, false, typename TAppendix::TIterator>;
+
+        template <class THeap>
+        void AddToHeap(const THullCtxPtr& hullCtx, THeap& heap) const {
+            typename TTreeSnap::TIterator it(&Snap);
+            for (it.SeekToFirst(); it.Valid(); it.Next()) {
+                auto* appendix = it.Get().get();
+                if (!appendix->Empty()) {
+                    heap.Add(typename TAppendix::TIterator(hullCtx, appendix));
+                }
+            }
+        }
         // iterates via TAppendixPtr instead of <TKey, TMemRec>
         class TAppendixIterator : public TTreeSnap::TIterator {
         public:
@@ -348,106 +348,5 @@ namespace NKikimr {
     extern template class TFreshAppendixTree<TKeyLogoBlob, TMemRecLogoBlob>;
     extern template class TFreshAppendixTree<TKeyBarrier, TMemRecBarrier>;
     extern template class TFreshAppendixTree<TKeyBlock, TMemRecBlock>;
-
-    /////////////////////////////////////////////////////////////////////////////////////////
-    // TFreshAppendixTreeSnap::TPrivateIteratorBase
-    // Base class for TFreshAppendixTreeSnap iterators
-    /////////////////////////////////////////////////////////////////////////////////////////
-    template <class TKey, class TMemRec>
-    class TFreshAppendixTreeSnap<TKey, TMemRec>::TPrivateIteratorBase {
-    protected:
-        using TSnap = ::NKikimr::TFreshAppendixTreeSnap<TKey, TMemRec>;
-        using TFreshAppendix = ::NKikimr::TFreshAppendix<TKey, TMemRec>;
-        using TAppendixIterator = typename TFreshAppendix::TIterator;
-
-        const TSnap *Snap;
-
-        TPrivateIteratorBase(const TSnap *snap)
-            : Snap(snap)
-        {}
-        TPrivateIteratorBase(const TPrivateIteratorBase &) = default;
-        TPrivateIteratorBase &operator=(const TPrivateIteratorBase &) = default;
-
-        static TVector<TFreshAppendix*> Convert(const TSnap *snap) {
-            if (!snap)
-                return {};
-
-            TVector<TFreshAppendix*> result;
-            typename TSnap::TTreeSnap::TIterator it(&snap->Snap);
-            it.SeekToFirst();
-            while (it.Valid()) {
-                result.push_back(it.Get().get());
-                it.Next();
-            }
-            return result;
-        }
-
-    public:
-        void DumpAll(IOutputStream &str) const {
-            str << "TFreshAppendixTreeSnap";
-        }
-    };
-
-    /////////////////////////////////////////////////////////////////////////////////////////
-    // TFreshAppendixTreeSnap::TForwardIterator
-    /////////////////////////////////////////////////////////////////////////////////////////
-    template <class TKey, class TMemRec>
-    class TFreshAppendixTreeSnap<TKey, TMemRec>::TForwardIterator :
-        public TPrivateIteratorBase,
-        public TGenericNWayForwardIterator<TKey, typename ::NKikimr::TFreshAppendix<TKey, TMemRec>::TIterator> {
-    public:
-        using TSnap = ::NKikimr::TFreshAppendixTreeSnap<TKey, TMemRec>;
-        using TBase = TGenericNWayForwardIterator<TKey, typename TPrivateIteratorBase::TAppendixIterator>;
-        using TContType = TSnap;
-
-        TForwardIterator(const THullCtxPtr &hullCtx, const TSnap *snap)
-            : TPrivateIteratorBase(snap)
-            , TBase(hullCtx, this->Convert(TPrivateIteratorBase::Snap))
-        {}
-
-        TForwardIterator(TForwardIterator &&) = default;
-        TForwardIterator& operator=(TForwardIterator &&) = default;
-        TForwardIterator(const TForwardIterator &) = default;
-        TForwardIterator &operator=(const TForwardIterator &) = default;
-
-        using TBase::Valid;
-        using TBase::Next;
-        using TBase::GetCurKey;
-        using TBase::Seek;
-        using TBase::SeekToFirst;
-        using TBase::PutToMerger;
-        using TBase::PutToHeap;
-    };
-
-    /////////////////////////////////////////////////////////////////////////////////////////
-    // TFreshAppendixTreeSnap::TBackwardIterator
-    /////////////////////////////////////////////////////////////////////////////////////////
-    template <class TKey, class TMemRec>
-    class TFreshAppendixTreeSnap<TKey, TMemRec>::TBackwardIterator :
-        public TPrivateIteratorBase,
-        public TGenericNWayBackwardIterator<TKey, typename ::NKikimr::TFreshAppendix<TKey, TMemRec>::TIterator> {
-    public:
-        using TSnap = ::NKikimr::TFreshAppendixTreeSnap<TKey, TMemRec>;
-        using TBase = TGenericNWayBackwardIterator<TKey, typename TPrivateIteratorBase::TAppendixIterator>;
-        using TContType = TSnap;
-
-        TBackwardIterator(const THullCtxPtr &hullCtx, const TSnap *snap)
-            : TPrivateIteratorBase(snap)
-            , TBase(hullCtx, this->Convert(TPrivateIteratorBase::Snap))
-        {}
-
-        TBackwardIterator(TBackwardIterator &&) = default;
-        TBackwardIterator& operator=(TBackwardIterator &&) = default;
-        TBackwardIterator(const TBackwardIterator &) = default;
-        TBackwardIterator &operator=(const TBackwardIterator &) = default;
-
-        using TBase::Valid;
-        using TBase::Prev;
-        using TBase::GetCurKey;
-        using TBase::Seek;
-        using TBase::ToString;
-        using TBase::PutToMerger;
-        using TBase::PutToHeap;
-    };
 
 } // NKikimr

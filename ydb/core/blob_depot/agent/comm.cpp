@@ -57,7 +57,8 @@ namespace NKikimr::NBlobDepot {
         YDB_LOG_DEBUG("TEvRegisterAgentResult",
             {"marker", "BDA06"},
             {"agentId", LogId},
-            {"msg", msg});
+            {"generation", msg.GetGeneration()},
+            {"hasS3Backend", msg.HasS3BackendSettings()});
         if (!msg.HasS3BackendSettings()) {
             ReleaseS3Wrapper();
         }
@@ -66,8 +67,15 @@ namespace NKikimr::NBlobDepot {
             // Expiry watermarks belong to one generation; the new tablet starts allocating from step 1 again.
             ExpiredSteps.clear();
         }
+        if (generationChanged || (!Recommissioning && msg.GetRecommissioning())) {
+            BlocksManager.RevokeLeases();
+        }
+        ManagedBridgeChild = msg.HasBridgeGroupGeneration();
+        Recommissioning = msg.GetRecommissioning();
+        RecommissionAdmission = msg.GetRecommissionAdmission();
         BlobDepotGeneration = msg.GetGeneration();
         HotWriteCreditEpoch = msg.GetHotWriteCreditEpoch();
+        SupportsHotWriteCreditRefill = msg.GetSupportsHotWriteCreditRefill();
         DecommitGroupId = msg.HasDecommitGroupId() ? std::make_optional(msg.GetDecommitGroupId()) : std::nullopt;
 
         THashSet<NKikimrBlobDepot::TChannelKind::E> vanishedKinds;
@@ -240,9 +248,10 @@ namespace NKikimr::NBlobDepot {
         HandlePendingEvent();
     }
 
-    bool TBlobDepotAgent::EnsureHotWriteCredit(TQuery *query, ui64 bytes, bool failOnSlowDown) {
-        if (!HotWriteCreditEpoch || bytes <= HotWriteCreditAvailable) {
+    bool TBlobDepotAgent::ReserveHotWriteCredit(TQuery *query, ui64 bytes, bool failOnSlowDown) {
+        if (bytes <= HotWriteCreditAvailable) {
             RemoveHotWriteCreditWaiter(query);
+            HotWriteCreditAvailable -= bytes;
             return true;
         }
         if (failOnSlowDown && (HotWriteCreditInFlight || !QueriesWaitingForHotWriteCredit.Empty())) {
@@ -250,14 +259,9 @@ namespace NKikimr::NBlobDepot {
             return false;
         }
         if (!query->HotWriteCreditNeeded) {
-            const ui64 waiterBytes = bytes + HotWriteCreditWaiterOverhead;
-            if (waiterBytes > MaxPendingEventBytes - HotWriteCreditQueueBytes) {
-                query->EndWithError(NKikimrProto::TRYLATER_SIZE, "hot write credit queue size limit exceeded");
-                return false;
-            }
+            query->LimitHotWriteCreditWait();
             query->HotWriteCreditNeeded = bytes;
             query->HotWriteCreditFailOnSlowDown = failOnSlowDown;
-            HotWriteCreditQueueBytes += waiterBytes;
             QueriesWaitingForHotWriteCredit.PushBack(query);
         }
         ProcessHotWriteCreditQueue();
@@ -265,13 +269,9 @@ namespace NKikimr::NBlobDepot {
     }
 
     bool TBlobDepotAgent::RemoveHotWriteCreditWaiter(TQuery *query) {
-        const ui64 bytes = std::exchange(query->HotWriteCreditNeeded, 0);
-        if (!bytes) {
+        if (!std::exchange(query->HotWriteCreditNeeded, 0)) {
             return false;
         }
-        const ui64 waiterBytes = bytes + HotWriteCreditWaiterOverhead;
-        Y_DEBUG_ABORT_UNLESS(waiterBytes <= HotWriteCreditQueueBytes);
-        HotWriteCreditQueueBytes -= waiterBytes;
         static_cast<TIntrusiveListItem<TQuery, TPendingHotWriteCredit>&>(*query).Unlink();
         return true;
     }
@@ -291,9 +291,7 @@ namespace NKikimr::NBlobDepot {
                     ev->Record.SetEpoch(HotWriteCreditEpoch);
                     ev->Record.SetReturnBytes(std::exchange(HotWriteCreditAvailable, 0));
                     ev->Record.SetMinBytes(query->HotWriteCreditNeeded);
-                    if (const TInstant deadline = query->GetDeadline(); deadline != TInstant::Max()) {
-                        ev->Record.SetDeadlineUs(deadline.MicroSeconds());
-                    }
+                    ev->Record.SetDeadlineUs(query->GetDeadline().MicroSeconds());
                     ev->Record.SetFailOnSlowDown(query->HotWriteCreditFailOnSlowDown);
                     HotWriteCreditInFlight = true;
                     Issue(std::move(ev), this, std::make_shared<THotWriteCreditContext>(query->GetQueryNumber()));
@@ -322,7 +320,8 @@ namespace NKikimr::NBlobDepot {
     }
 
     void TBlobDepotAgent::ScheduleReturnIdleHotWriteCredits() {
-        if (HotWriteCreditAvailable && !std::exchange(HotWriteCreditReturnScheduled, true)) {
+        // Older tablets rate-limit recalls and rely on the agent returning idle credit.
+        if (!SupportsHotWriteCreditRefill && HotWriteCreditAvailable && !std::exchange(HotWriteCreditReturnScheduled, true)) {
             TActivationContext::Schedule(TDuration::Seconds(1),
                 new IEventHandle(TEvPrivate::EvReturnIdleHotWriteCredits, 0, SelfId(), {}, nullptr, 0));
         }
@@ -330,7 +329,9 @@ namespace NKikimr::NBlobDepot {
 
     void TBlobDepotAgent::ReturnIdleHotWriteCredits() {
         HotWriteCreditReturnScheduled = false;
-        ReturnHotWriteCredits();
+        if (!SupportsHotWriteCreditRefill) {
+            ReturnHotWriteCredits();
+        }
     }
 
     void TBlobDepotAgent::ReturnHotWriteCredits() {
@@ -345,6 +346,7 @@ namespace NKikimr::NBlobDepot {
     void TBlobDepotAgent::OnDisconnect() {
         ++ConnectionInstance;
         IsConnected = false;
+        PendingRecommissionAck.reset();
         HotWriteCreditEpoch = 0;
         HotWriteCreditAvailable = 0;
         HotWriteCreditInFlight = false;
@@ -365,7 +367,9 @@ namespace NKikimr::NBlobDepot {
             kind.ProcessQueriesWaitingForId(false, "BlobDepot tablet disconnected while allocating BlobSeqId");
         }
 
-        ClearPendingEventQueue("BlobDepot tablet disconnected");
+        if (!IsRecommissioning()) {
+            ClearPendingEventQueue("BlobDepot tablet disconnected");
+        }
 
         SwitchMode(EMode::None);
     }
@@ -404,12 +408,20 @@ namespace NKikimr::NBlobDepot {
     template<typename T, typename TEvent>
     ui64 TBlobDepotAgent::Issue(T msg, TRequestSender *sender, TRequestContext::TPtr context, NWilson::TTraceId traceId) {
         auto ev = std::make_unique<TEvent>();
+        if constexpr (requires { msg.SetBridgeGroupGeneration(0); }) {
+            if (auto *query = dynamic_cast<TQuery*>(sender)) {
+                if (const auto generation = query->GetBridgeGroupGeneration()) {
+                    msg.SetBridgeGroupGeneration(*generation);
+                }
+            }
+        }
         msg.Swap(&ev->Record);
         return Issue(std::move(ev), sender, std::move(context), std::move(traceId));
     }
 
     template ui64 TBlobDepotAgent::Issue(NKikimrBlobDepot::TEvCollectGarbage msg, TRequestSender *sender, TRequestContext::TPtr context, NWilson::TTraceId traceId);
     template ui64 TBlobDepotAgent::Issue(NKikimrBlobDepot::TEvQueryBlocks msg, TRequestSender *sender, TRequestContext::TPtr context, NWilson::TTraceId traceId);
+    template ui64 TBlobDepotAgent::Issue(NKikimrBlobDepot::TEvBridgeScan msg, TRequestSender *sender, TRequestContext::TPtr context, NWilson::TTraceId traceId);
     template ui64 TBlobDepotAgent::Issue(NKikimrBlobDepot::TEvBlock msg, TRequestSender *sender, TRequestContext::TPtr context, NWilson::TTraceId traceId);
     template ui64 TBlobDepotAgent::Issue(NKikimrBlobDepot::TEvResolve msg, TRequestSender *sender, TRequestContext::TPtr context, NWilson::TTraceId traceId);
     template ui64 TBlobDepotAgent::Issue(NKikimrBlobDepot::TEvCommitBlobSeq msg, TRequestSender *sender, TRequestContext::TPtr context, NWilson::TTraceId traceId);
@@ -448,6 +460,11 @@ namespace NKikimr::NBlobDepot {
         auto response = std::make_unique<TEvBlobDepot::TEvPushNotifyResult>();
         response->Record.SetId(ev->Cookie);
 
+        if (msg.GetRevokeBlockLeases() && IsConnected) {
+            Recommissioning = true;
+            BlocksManager.RevokeLeases();
+            response->Record.SetBlockLeasesRevoked(true);
+        }
         BlocksManager.OnBlockedTablets(msg.GetBlockedTablets());
 
         for (const auto& item : msg.GetInvalidatedSteps()) {
@@ -487,8 +504,21 @@ namespace NKikimr::NBlobDepot {
             {"marker", "BDA33"},
             {"agentId", LogId},
             {"requestId", NextTabletRequestId});
+        if (msg.HasRecommissionAdmission()) {
+            RecommissionAdmission = msg.GetRecommissionAdmission();
+            if (PendingRecommissionAck) {
+                NTabletPipe::SendData(SelfId(), PipeId, PendingRecommissionAck.release(), NextTabletRequestId++);
+            }
+            if (RecommissionAdmission != NKikimrBlobDepot::RECOMMISSION_OPEN && !ExecutingQueries.Empty()) {
+                PendingRecommissionAck = std::move(response);
+                return;
+            }
+        }
         NTabletPipe::SendData(SelfId(), PipeId, response.release(), NextTabletRequestId++);
-
+        if (msg.HasRecommissionAdmission() && RecommissionAdmission == NKikimrBlobDepot::RECOMMISSION_OPEN &&
+                Mode == EMode::Connected) {
+            HandlePendingEvent();
+        }
         if (msg.GetRecallHotWriteCredits()) {
             ReturnHotWriteCredits();
         }

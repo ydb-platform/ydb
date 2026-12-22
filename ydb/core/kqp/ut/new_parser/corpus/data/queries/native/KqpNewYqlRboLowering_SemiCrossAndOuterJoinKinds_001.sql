@@ -1,0 +1,1 @@
+SELECT l.id FROM t AS l CROSS JOIN t AS r;

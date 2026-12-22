@@ -21,7 +21,7 @@ void ProduceOutput(
     const std::function<void(IYsonConsumer*)>& producer)
 {
     TStringStream stream;
-    TYsonWriter writer(&stream, EYsonFormat::Binary);
+    TBufferedYsonWriter writer(&stream, EYsonFormat::Binary);
     producer(&writer);
     writer.Flush();
     context->ProduceOutputValue(TYsonString(stream.Str()));

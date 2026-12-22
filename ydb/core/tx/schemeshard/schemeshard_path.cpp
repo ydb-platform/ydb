@@ -1946,9 +1946,11 @@ bool TPath::IsSupportedInExports() const {
         case NKikimrSchemeOp::EPathTypeExternalTable:
             return SS->BackupSettings.S3Settings.EnableExternalTableExport;
         case NKikimrSchemeOp::EPathTypeSysView:
-            return AppData()->FeatureFlags.GetEnableSysViewPermissionsExport();
+            return SS->BackupSettings.S3Settings.EnableSysViewPermissionsExport;
         case NKikimrSchemeOp::EPathTypeKesus:
             return SS->BackupSettings.S3Settings.EnableKesusExport;
+        case NKikimrSchemeOp::EPathTypeSecret:
+            return SS->BackupSettings.S3Settings.EnableSecretsExport;
         case NKikimrSchemeOp::EPathTypePersQueueGroup:
         case NKikimrSchemeOp::EPathTypeTable:
             return true;

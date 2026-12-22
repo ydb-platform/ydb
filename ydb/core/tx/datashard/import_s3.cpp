@@ -7,6 +7,7 @@
 #include "import_common.h"
 #include "import_s3.h"
 #include "import_s3_engine.h"
+#include "backup_table_digest.h"
 
 #include <ydb/core/tablet_flat/flat_direct_part_writer.h>
 
@@ -555,13 +556,19 @@ class TS3Downloader: public TActorBootstrapped<TS3Downloader<TSettings>> {
             {"logPrefix", LogPrefix()},
             {"ev", ev->Get()->ToString()});
         if (!info.DataETag) {
-            this->Send(DataShard, new TEvDataShard::TEvStoreS3DownloadInfo(TxId, {
-                ETag, ProcessedBytes, WrittenBytes, WrittenRows, ProcessedChecksumState, DownloadState
-            }));
-            return;
+            return StoreDownloadInfo();
         }
 
         ProcessDownloadInfo(info, TStringBuf("DownloadInfo"), true);
+    }
+
+    void StoreDownloadInfo() {
+        if (DataDigest) {
+            DownloadState.SetDataDigest(DataDigest->GetState().Serialize());
+        }
+        this->Send(DataShard, new TEvDataShard::TEvStoreS3DownloadInfo(TxId, {
+            ETag, ProcessedBytes, WrittenBytes, WrittenRows, ProcessedChecksumState, DownloadState
+        }));
     }
 
     void ProcessDownloadInfo(const TS3Download& info, const TStringBuf marker, bool loadState = false) {
@@ -586,6 +593,23 @@ class TS3Downloader: public TActorBootstrapped<TS3Downloader<TSettings>> {
             if (Checksum && !preserveLiveEngineState) {
                 Checksum->SetState(info.ProcessedChecksumState);
             }
+            if (DataDigest && !preserveLiveEngineState) {
+                DataDigest->Reset();
+                const auto& saved = DownloadState.GetDataDigest();
+                try {
+                    if (!saved.empty()) {
+                        const auto state = NYql::NDigest::TState::Deserialize(saved);
+                        Y_ENSURE(
+                            state.GetCount() == info.WrittenRows,
+                            "Table digest does not match restore progress");
+                        DataDigest->Merge(state);
+                    } else {
+                        Y_ENSURE(!info.WrittenRows, "Committed restore rows have no table digest");
+                    }
+                } catch (const std::exception& e) {
+                    return Finish(false, e.what());
+                }
+            }
             if (auto result = Engine->RestoreFromState(info.ProcessedBytes, DownloadState); !result) {
                 const TString error = TStringBuilder() << Settings.GetDataKey(DataFormat, CompressionCodec)
                     << ": failed to restore import engine state: " << result.error();
@@ -605,6 +629,10 @@ class TS3Downloader: public TActorBootstrapped<TS3Downloader<TSettings>> {
         }
 
         if (!ContentLength || ProcessedBytes >= ContentLength) {
+            if (DataDigest && !WrittenRows && DownloadState.GetDataDigest().empty()) {
+                // A legacy checkpoint for an empty shard has no digest
+                return StoreDownloadInfo();
+            }
             if (!CheckChecksum()) {
                 return;
             }
@@ -763,6 +791,16 @@ class TS3Downloader: public TActorBootstrapped<TS3Downloader<TSettings>> {
                 RequestBuilder.AddRow(keys, values);
             }
 
+            if (DataDigest) {
+                DigestCells.assign(keys.begin(), keys.end());
+                DigestCells.insert(DigestCells.end(), values.begin(), values.end());
+                try {
+                    DataDigest->AddRow(DigestCells);
+                } catch (const std::exception& e) {
+                    return std::unexpected(TString(e.what()));
+                }
+            }
+
             return {};
         };
 
@@ -786,7 +824,16 @@ class TS3Downloader: public TActorBootstrapped<TS3Downloader<TSettings>> {
         case IImportS3Engine::EDataStatus::Ready: {
             Y_ENSURE(!PendingBatchId, "new import batch while another batch is in flight");
             ProcessedBytes = result->Batch.ProcessedBytesAfter;
-            DownloadState = std::move(result->Batch.DownloadStateAfter);
+            auto& checkpoint = result->Batch.DownloadStateAfter;
+            if (DataDigest) {
+                if (result->Batch.Checkpoint) {
+                    checkpoint.SetDataDigest(DataDigest->GetState().Serialize());
+                } else if (DownloadState.HasDataDigest()) {
+                    // A partial batch is replayed after restart with the previous checkpoint
+                    checkpoint.SetDataDigest(std::move(*DownloadState.MutableDataDigest()));
+                }
+            }
+            DownloadState = std::move(checkpoint);
             WrittenBytes += result->Batch.DataBytes;
             WrittenRows += result->Batch.Rows;
             PendingBatchId = result->Batch.Id;
@@ -922,6 +969,9 @@ class TS3Downloader: public TActorBootstrapped<TS3Downloader<TSettings>> {
         info.WrittenRows = WrittenRows;
         info.ProcessedChecksumState = ProcessedChecksumState;
         info.DownloadState = DownloadState;
+        if (DataDigest) {
+            info.DownloadState.SetDataDigest(DataDigest->GetState().Serialize());
+        }
 
         YDB_LOG_INFO("[Import] Direct import completed",
             {"logPrefix", LogPrefix()},
@@ -1265,6 +1315,7 @@ public:
         , CompressionCodec(NBackupRestoreTraits::ECompressionCodec::None)
         , TableInfo(tableInfo)
         , Scheme(task.GetTableDescription())
+        , TableChecksumAlgorithm(task.GetTableChecksumAlgorithm())
         , Retries(task.GetNumberOfRetries())
         , ReadBatchSize(GetReadBatchSize(task))
         , ReadBufferSizeLimit(AppData()->DataShardConfig.GetRestoreReadBufferSizeLimit())
@@ -1282,6 +1333,31 @@ public:
 
         if (!CheckScheme()) {
             return;
+        }
+
+        if (TableChecksumAlgorithm) {
+            try {
+                TVector<TString> names;
+                for (const auto& column : Scheme.GetColumns()) {
+                    names.push_back(column.GetName());
+                }
+                auto columnIds = TableInfo.GetKeyColumnIds();
+                const auto valueColumnIds = TableInfo.GetValueColumnIds(names);
+                columnIds.insert(columnIds.end(), valueColumnIds.begin(), valueColumnIds.end());
+                DataDigest = MakeBackupDataDigest(
+                    columnIds,
+                    [this](ui32 id) -> const auto& {
+                        return TableInfo.GetColumn(id);
+                    },
+                    NYql::NDigest::ParseAlgorithm(TableChecksumAlgorithm));
+            } catch (const std::exception& e) {
+                this->Send(
+                    DataShard,
+                    new TEvDataShard::TEvAsyncJobComplete(
+                        TAutoPtr<IDestructable>(new TImportJobProduct(false, e.what(), 0, 0))),
+                    0, TxId);
+                return PassAway();
+            }
         }
 
         AllocateResource();
@@ -1380,6 +1456,9 @@ private:
     bool DataFormatSelected = false;
     const TTableInfo TableInfo;
     const NKikimrSchemeOp::TTableDescription Scheme;
+    const TString TableChecksumAlgorithm;
+    std::unique_ptr<NTableDigest::TAccumulator> DataDigest;
+    TVector<TCell> DigestCells;
     TMaybe<TNotNullColumns> NotNullColumns; // set by the first row: the scheme is checked by then
 
     const ui32 Retries;

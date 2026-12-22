@@ -24,7 +24,7 @@ TDuration TConnectionPool::TPooledConnection::GetIdleTime() const
 
 bool TConnectionPool::TPooledConnection::IsValid() const
 {
-    return Connection->IsIdle();
+    return Connection->IsReusable();
 }
 
 ////////////////////////////////////////////////////////////////////////////////

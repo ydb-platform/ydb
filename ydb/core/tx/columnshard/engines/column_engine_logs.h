@@ -55,6 +55,7 @@ class TColumnEngineForLogs: public IColumnEngine {
 
 private:
     bool ActualizationStarted = false;
+    bool AllPortionsLoaded = true;
     const NColumnShard::TEngineLogsCounters SignalCounters;
     std::shared_ptr<TGranulesStorage> GranulesStorage;
     std::shared_ptr<NDataAccessorControl::IDataAccessorsManager> DataAccessorsManager;
@@ -94,6 +95,11 @@ public:
 
     ui64* GetLastPortionPointer() {
         return &LastPortion;
+    }
+
+    ui64 BuildNextPortionId(IDbWrapper& db) {
+        db.WriteCounter(LAST_PORTION, ++LastPortion);
+        return LastPortion;
     }
 
     TInsertWriteId BuildNextInsertWriteId(IDbWrapper& db) {
@@ -144,7 +150,6 @@ public:
         GranulesStorage->FetchDataAccessors(request);
     }
 
-    bool TestingLoadColumns(IDbWrapper& db);
     bool LoadCounters(IDbWrapper& db);
 
 public:
@@ -152,6 +157,11 @@ public:
     virtual std::shared_ptr<ITxReader> BuildLoader(const std::shared_ptr<IBlobGroupSelector>& dsGroupSelector,
         std::vector<TPortionAddress>&& uncommittedPortions, const bool loadPortions) override;
     bool FinishLoading(const bool portionsLoaded = true);
+
+    void OnAllPortionsLoaded() {
+        AllPortionsLoaded = true;
+    }
+
     void AddPortionLoadedOnStart(TGranuleMeta& granule, const TPortionInfo::TPtr& portion);
     // a batch of TDeferredPortionLoader: skips the portions already in memory
     void AddPortionsLoadedInBatch(
@@ -188,9 +198,8 @@ public:
         return GranulesStorage->ReturnToIndexes(portions);
     }
 
-    virtual bool ApplyChangesOnTxCreate(std::shared_ptr<TColumnEngineChanges> indexChanges, const TSnapshot& snapshot) noexcept override;
-    virtual bool ApplyChangesOnExecute(
-        IDbWrapper& db, std::shared_ptr<TColumnEngineChanges> indexChanges, const TSnapshot& snapshot) noexcept override;
+    virtual bool ApplyChangesOnExecute(IDbWrapper& db, std::shared_ptr<TColumnEngineChanges> indexChanges, const TSnapshot& commitSnapshot,
+        const TSnapshot& lastPlannedSnapshot) noexcept override;
 
     void RegisterSchemaVersion(const TSnapshot& snapshot, const ui64 presetId, const TSchemaVersionView& schema) override;
     void RegisterOldSchemaVersion(const TSnapshot& snapshot, const ui64 presetId, const TSchemaVersionView& schema) override;
@@ -233,6 +242,10 @@ public:
         return DataStats->HasSchemaVersion(fromVersion, version);
     }
 
+    const std::shared_ptr<NColumnShard::TShardDataStats>& GetDataStats() const {
+        return DataStats;
+    }
+
     std::shared_ptr<TGranuleMeta> GetGranulePtrVerified(const TInternalPathId pathId) const {
         auto result = GetGranuleOptional(pathId);
         YDB_LOG_VERIFY(result,
@@ -264,8 +277,6 @@ public:
     void AddShardingInfo(const TGranuleShardingInfo& shardingInfo) {
         VersionedSchemas.MutableDefaultVersionedIndex().AddShardingInfo(shardingInfo);
     }
-
-    bool TestingLoad(IDbWrapper& db);
 
     template <class TModifier>
     void ModifyPortionOnComplete(const TPortionInfo::TConstPtr& portion, const TModifier& modifier) {

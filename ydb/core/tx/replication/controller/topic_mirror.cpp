@@ -33,7 +33,7 @@ TString ParseEndpoint(TStringBuf endpoint, TStringBuf& host, ui16& port) {
 }
 
 TString PatchMirrorConfig(NKikimrPQ::TMirrorPartitionConfig& config,
-        const NKikimrReplication::TConnectionParams& params, const TString& srcPath, const TString& consumer)
+        const NKikimrReplication::TConnectionParams& params, const TString& srcPath)
 {
     if (params.HasCaCert()) {
         return "Custom source CA certificates are not supported by Topic mirroring";
@@ -49,7 +49,6 @@ TString PatchMirrorConfig(NKikimrPQ::TMirrorPartitionConfig& config,
     config.SetEndpointPort(parsedPort);
     config.SetTopic(srcPath);
     config.SetDatabase(params.GetDatabase());
-    config.SetConsumer(consumer);
     config.SetUseSecureConnection(params.GetEnableSsl());
     config.SetMirrorConsumerOffsets(true);
 
@@ -91,8 +90,12 @@ Ydb::Topic::CreateTopicRequest BuildTopicMirrorRequest(const NYdb::NTopic::TTopi
     request.mutable_attributes()->erase("_ydb_replication_consumer");
     // Source write restrictions must not block writes by the destination mirrorer.
     request.mutable_attributes()->erase("_write_mode");
+    // Federated DescribeTopic returns the public name (e.g. shared/<uuid>),
+    // while the controller stores the consumer name without that prefix.
+    const auto replicationConsumer = source.attributes().find("_ydb_replication_consumer");
     EraseIf(*request.mutable_consumers(), [&](const auto& item) {
-        return item.name() == consumer;
+        return item.name() == consumer
+            || (replicationConsumer != source.attributes().end() && item.name() == replicationConsumer->second);
     });
 
     return request;
@@ -107,7 +110,8 @@ TTopicMirrorSettings::TTopicMirrorSettings(const NKikimrReplication::TConnection
         const TString& srcPath, const TString& consumer)
     : TTopicMirrorSettings()
 {
-    Error = PatchMirrorConfig(*Config, params, srcPath, consumer);
+    Config->SetConsumer(consumer);
+    Error = PatchMirrorConfig(*Config, params, srcPath);
 }
 
 TTopicMirrorSettings::TTopicMirrorSettings(TTopicMirrorSettings&&) noexcept = default;

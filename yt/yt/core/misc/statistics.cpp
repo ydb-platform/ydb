@@ -245,7 +245,7 @@ TYsonString SerializeCompactStatistics(const TStatistics& statistics)
 {
     std::string data;
     TStdStringOutput output(data);
-    TYsonWriter writer(&output);
+    TBufferedYsonWriter writer(&output);
     if (auto timestamp = statistics.GetTimestamp()) {
         writer.OnBeginAttributes();
         writer.OnKeyedItem("timestamp");

@@ -377,8 +377,8 @@ protected:
         TTableAliasMap* tableAliases = stats? stats->TableAliases.Get(): nullptr;
         auto opt = std::unique_ptr<IOptimizerNew>(MakeNativeOptimizerNew(providerCtx, settings, ctx, enableShuffleElimination, KqpCtx.KqpStats.ShufflingsFSM, tableAliases));
         TExprBase output = KqpOptimizeEquiJoinWithCosts(node, ctx, TypesCtx, KqpCtx.KqpStats, optLevel,
-            *opt, [](auto& rels, auto label, auto node, auto stat) {
-                rels.emplace_back(std::make_shared<TKqpRelOptimizerNode>(TString(label), *stat, node));
+            *opt, [](TStringBuf label, const auto& input, const auto& inputStats) {
+                return std::make_shared<TKqpRelOptimizerNode>(TString(label), inputStats, input);
             },
             KqpCtx.EquiJoinsCount,
             KqpCtx.GetOptimizerHints(),
@@ -397,7 +397,9 @@ protected:
 
     TMaybeNode<TExprBase> RewriteEquiJoin(TExprBase node, TExprContext& ctx) {
         bool useCBO = Config->CostBasedOptimizationLevel.Get().GetOrElse(Config->GetDefaultCostBasedOptimizationLevel()) >= 2;
-        TMaybeNode<TExprBase> output = NKikimr::NKqp::KqpRewriteEquiJoin(node, KqpCtx.Config->GetHashJoinMode(), useCBO, ctx, TypesCtx, KqpCtx.KqpStats, KqpCtx.JoinsCount, KqpCtx.GetOptimizerHints());
+        TMaybeNode<TExprBase> output = NKikimr::NKqp::KqpRewriteEquiJoin(node, KqpCtx.Config->GetHashJoinMode(),
+            useCBO, ctx, TypesCtx, KqpCtx.KqpStats, KqpCtx.JoinsCount, KqpCtx.GetOptimizerHints(),
+            KqpCtx.Config->GetEnableHashJoinAny() && KqpCtx.Config->GetUseScalarHashJoinForMap());
         if (output) {
             DumpAppliedRule("RewriteEquiJoin", node.Ptr(), output.Cast().Ptr(), ctx);
         }
@@ -424,7 +426,7 @@ protected:
     }
 
     TMaybeNode<TExprBase> PushLimitOverFullText(TExprBase node, TExprContext& ctx) {
-        auto output = KqpPushLimitOverFullText(node, ctx);
+        auto output = KqpPushLimitOverFullText(node, ctx, KqpCtx);
         if (!output.IsValid()) {
             return {};
         }

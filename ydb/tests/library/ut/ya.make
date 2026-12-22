@@ -11,6 +11,8 @@ PEERDIR(
 )
 
 TEST_SRCS(
+    test_delayed.py
+    test_issues.py
     kikimr_config.py
     test_all_tablets_alive_liveness_warden.py
     test_bs_config_invoke.py

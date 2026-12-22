@@ -741,6 +741,20 @@
             "uri": "https://{canondata_backend}/1781765/9444ef104df1b6ee2520183ac39c358f27a08663/resource.tar.gz#test.test_expr-convert_to_lambda_optional_args-default.txt-Results_/results.txt"
         }
     ],
+    "test.test[expr-core_func_test_bit-pragma_new_2026_03-Debug]": [
+        {
+            "checksum": "16bb21f5621d690a0f3e0bc0a8824fd7",
+            "size": 1667,
+            "uri": "https://{canondata_backend}/1900335/db8d40b290daf30bbff52e8f82cadfd24139159a/resource.tar.gz#test.test_expr-core_func_test_bit-pragma_new_2026_03-Debug_/opt.yql"
+        }
+    ],
+    "test.test[expr-core_func_test_bit-pragma_new_2026_03-Results]": [
+        {
+            "checksum": "4b39c7622ecb396ddf6f8b3bda9a21cb",
+            "size": 4096,
+            "uri": "https://{canondata_backend}/1900335/db8d40b290daf30bbff52e8f82cadfd24139159a/resource.tar.gz#test.test_expr-core_func_test_bit-pragma_new_2026_03-Results_/results.txt"
+        }
+    ],
     "test.test[expr-distinct_from-default.txt-Debug]": [
         {
             "checksum": "90f5a4382f31458137ad010fd9ab2833",
@@ -1372,6 +1386,20 @@
             "checksum": "82f52fa6174a26a9554420d08152f095",
             "size": 5950,
             "uri": "https://{canondata_backend}/1923547/18f5dcedab85a07e77103b39b7af15845ae795f0/resource.tar.gz#test.test_select_yql-flatten_by_ordered_columns-default.txt-Results_/results.txt"
+        }
+    ],
+    "test.test[select_yql-from_values_limit_skip_take-default.txt-Debug]": [
+        {
+            "checksum": "cd308c457ce1f93ea643719e1a8643dc",
+            "size": 582,
+            "uri": "https://{canondata_backend}/1925842/3c92315b12da01fd01acc90b42c29f97fa0464ed/resource.tar.gz#test.test_select_yql-from_values_limit_skip_take-default.txt-Debug_/opt.yql"
+        }
+    ],
+    "test.test[select_yql-from_values_limit_skip_take-default.txt-Results]": [
+        {
+            "checksum": "7c5ef6cd437bd6075805efa3a9ed9c10",
+            "size": 659,
+            "uri": "https://{canondata_backend}/1925842/3c92315b12da01fd01acc90b42c29f97fa0464ed/resource.tar.gz#test.test_select_yql-from_values_limit_skip_take-default.txt-Results_/results.txt"
         }
     ],
     "test.test[select_yql-group_by_having_b-default.txt-Debug]": [

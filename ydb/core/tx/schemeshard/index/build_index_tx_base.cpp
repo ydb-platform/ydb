@@ -33,6 +33,9 @@ void TSchemeShard::TIndexBuilder::TTxBase::ApplyState(NTabletFlatExecutor::TTran
             state == TIndexBuildInfo::EState::Done) {
             buildInfo.EndTime = TAppData::TimeProvider->Now();
         }
+        if (buildInfo.State == TIndexBuildInfo::EState::Applying && state != buildInfo.State) {
+            Self->ClearHnswProbeAlias(buildInfo);
+        }
         buildInfo.State = state;
 
         NIceDb::TNiceDb db(txc.DB);
@@ -213,6 +216,17 @@ void TSchemeShard::TIndexBuilder::TTxBase::Send(TActorId dst, THolder<IEventBase
 }
 
 void TSchemeShard::TIndexBuilder::TTxBase::AllocateTxId(TIndexBuildId buildId) {
+    if (const auto* buildInfoPtr = Self->IndexBuilds.FindPtr(buildId)) {
+        auto& buildInfo = *buildInfoPtr->get();
+        if (buildInfo.TxIdAllocationRequested) {
+            YDB_LOG_DEBUG(LogPrefix << "AllocateTxId already in flight",
+                {"buildId", buildId},
+            );
+            return;
+        }
+        buildInfo.TxIdAllocationRequested = true;
+    }
+
     YDB_LOG_DEBUG(LogPrefix << "AllocateTxId",
         {"buildId", buildId},
     );

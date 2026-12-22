@@ -46,10 +46,12 @@ Y_UNIT_TEST_SUITE(YdbProxy) {
         });
         runtime.Send(new IEventHandle(env.GetYdbProxy(), env.GetSender(), request, 0, 0x1234));
         TAutoPtr<IEventHandle> response;
+        // The SDK completes on real gRPC threads, independently of simulated time.
+        // Let the test runner's wall-clock timeout bound both RPC-backed waits.
         runtime.WaitForEdgeEvents([&](TTestActorRuntimeBase&, TAutoPtr<IEventHandle>& ev) {
             response = ev;
             return true;
-        }, {env.GetSender()}, TDuration::Seconds(30));
+        }, {env.GetSender()});
         UNIT_ASSERT_C(response, "No response to failed GetSession");
         UNIT_ASSERT_VALUES_EQUAL(fault.SessionRequests, 1);
         UNIT_ASSERT_VALUES_EQUAL(fault.TableRequests, 0);
@@ -66,7 +68,7 @@ Y_UNIT_TEST_SUITE(YdbProxy) {
         // Dispatch another proxy request before checking for extra replies.
         env.SendAsync(env.GetYdbProxy(), new TEvYdbProxy::TEvDescribePathRequest("/Root", {}));
         const auto barrier = runtime.GrabEdgeEvent<TEvYdbProxy::TEvDescribePathResponse>(
-            env.GetSender(), TDuration::Seconds(30));
+            env.GetSender());
         UNIT_ASSERT(barrier);
         UNIT_ASSERT(barrier->Get()->Result.IsSuccess());
         UNIT_ASSERT_VALUES_EQUAL(replies.size(), 1);
@@ -94,6 +96,7 @@ Y_UNIT_TEST_SUITE(YdbProxy) {
 
     Y_UNIT_TEST(ShutdownRepliesToPendingDeleteSession) {
         bool replied = false;
+        bool paced = false;
         {
             TEnv<> env(true, NTestHelpers::ERuntimeMode::Simulated);
             auto& runtime = env.GetRuntime();
@@ -120,13 +123,19 @@ Y_UNIT_TEST_SUITE(YdbProxy) {
 
             auto* request = dynamic_cast<NGRpcService::IRequestProxyCtx*>(pending->GetBase());
             UNIT_ASSERT(request);
-            request->SetRespHook([&replied](NGRpcService::TRespHookCtx::TPtr ctx) {
+            request->SetRespHook([&](NGRpcService::TRespHookCtx::TPtr ctx) {
+                // Shutdown waits for real gRPC threads. Its actor dispatch must
+                // pace timers rather than racing through the simulated budget.
+                const bool fastSimulatedTime = runtime.SetFastSimulatedTime(false);
+                paced = !fastSimulatedTime;
+                runtime.SetFastSimulatedTime(fastSimulatedTime);
                 replied = true;
                 ctx->Pass();
             });
             runtime.Send(pending.Release());
         }
         UNIT_ASSERT_C(replied, "Shutdown did not reply to the accepted DeleteSession request");
+        UNIT_ASSERT_C(paced, "Shutdown advanced simulated timers without pacing external work");
     }
 
     Y_UNIT_TEST(MakeDirectory) {
@@ -735,6 +744,55 @@ Y_UNIT_TEST_SUITE(YdbProxy) {
             UNIT_ASSERT(ev);
             UNIT_ASSERT(!ev->Get()->Result.IsSuccess());
             UNIT_ASSERT_VALUES_EQUAL(ev->Get()->Result.GetStatus(), NYdb::EStatus::SCHEME_ERROR);
+        }
+    }
+
+    Y_UNIT_TEST(ExportAndOperations) {
+        TEnv env;
+        {
+            NYdb::NExport::TExportToS3Settings settings;
+            settings.Endpoint("localhost:1").Bucket("bucket").AccessKey("key").SecretKey("secret")
+                .AppendItem({.Src = "/Root/missing", .Dst = "prefix"});
+            auto ev = env.Send<TEvYdbProxy::TEvExportToS3Response>(
+                new TEvYdbProxy::TEvExportToS3Request(std::move(settings)));
+            UNIT_ASSERT(ev);
+            UNIT_ASSERT_VALUES_EQUAL_C(ev->Get()->Result.Status().GetStatus(), NYdb::EStatus::SCHEME_ERROR,
+                ev->Get()->Result.Status().GetIssues().ToOneLineString());
+        }
+
+        {
+            NYdb::NExport::TExportToS3Settings settings;
+            settings.Endpoint("localhost:1").Bucket("bucket").AccessKey("key").SecretKey("secret")
+                .AppendItem({.Src = "/Root/missing", .Dst = "prefix"})
+                .SymmetricEncryption(NYdb::NExport::TEncryptionAlgorithm::AES_128_GCM, "");
+            auto ev = env.Send<TEvYdbProxy::TEvExportToS3Response>(
+                new TEvYdbProxy::TEvExportToS3Request(std::move(settings)));
+            UNIT_ASSERT(ev);
+            UNIT_ASSERT_VALUES_EQUAL_C(ev->Get()->Result.Status().GetStatus(), NYdb::EStatus::BAD_REQUEST,
+                ev->Get()->Result.Status().GetIssues().ToOneLineString());
+        }
+
+        const NYdb::TOperation::TOperationId missing("ydb://export/6?id=281474976715999&kind=s3");
+        {
+            auto ev = env.Send<TEvYdbProxy::TEvGetExportToS3OperationResponse>(
+                new TEvYdbProxy::TEvGetExportToS3OperationRequest(missing));
+            UNIT_ASSERT(ev);
+            UNIT_ASSERT_VALUES_EQUAL_C(ev->Get()->Result.Status().GetStatus(), NYdb::EStatus::NOT_FOUND,
+                ev->Get()->Result.Status().GetIssues().ToOneLineString());
+        }
+        {
+            auto ev = env.Send<TEvYdbProxy::TEvCancelOperationResponse>(
+                new TEvYdbProxy::TEvCancelOperationRequest(missing));
+            UNIT_ASSERT(ev);
+            UNIT_ASSERT_VALUES_EQUAL_C(ev->Get()->Result.GetStatus(), NYdb::EStatus::NOT_FOUND,
+                ev->Get()->Result.GetIssues().ToOneLineString());
+        }
+        {
+            auto ev = env.Send<TEvYdbProxy::TEvForgetOperationResponse>(
+                new TEvYdbProxy::TEvForgetOperationRequest(missing));
+            UNIT_ASSERT(ev);
+            UNIT_ASSERT_VALUES_EQUAL_C(ev->Get()->Result.GetStatus(), NYdb::EStatus::NOT_FOUND,
+                ev->Get()->Result.GetIssues().ToOneLineString());
         }
     }
 

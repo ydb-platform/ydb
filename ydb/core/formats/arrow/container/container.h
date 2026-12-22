@@ -11,6 +11,7 @@
 #include <contrib/libs/apache/arrow/cpp/src/arrow/type.h>
 #include <util/string/builder.h>
 #include <util/system/types.h>
+#include <ydb/library/conclusion/verify/verify.h>
 
 namespace NKikimr::NArrow {
 
@@ -49,7 +50,7 @@ public:
     }
 
     ui32 GetRecordsCount() const {
-        YDB_LOG_VERIFY(RecordsCount);
+        YDB_LOG_VERIFY_OR_THROW(RecordsCount);
         return *RecordsCount;
     }
 
@@ -71,7 +72,7 @@ public:
     }
 
     ui64 num_rows() const {
-        YDB_LOG_VERIFY(RecordsCount);
+        YDB_LOG_VERIFY_OR_THROW(RecordsCount);
         return *RecordsCount;
     }
 
@@ -80,7 +81,7 @@ public:
     }
 
     const std::shared_ptr<NAccessor::IChunkedArray>& GetColumnVerified(const ui32 idx) const {
-        YDB_LOG_VERIFY(idx < Columns.size());
+        YDB_LOG_VERIFY_OR_THROW(idx < Columns.size());
         return Columns[idx];
     }
 

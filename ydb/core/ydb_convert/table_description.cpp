@@ -1,4 +1,5 @@
 #include "column_families.h"
+#include "tiers.h"
 #include "table_description.h"
 #include "table_settings.h"
 #include "ydb_convert.h"
@@ -13,9 +14,11 @@
 #include <ydb/core/local_indexes/bloom/const.h>
 #include <ydb/core/engine/mkql_proto.h>
 #include <ydb/core/formats/arrow/accessor/common/const.h>
+#include <ydb/core/formats/arrow/arrow_helpers.h>
 #include <ydb/core/formats/arrow/switch/switch_type.h>
 #include <ydb/core/protos/flat_scheme_op.pb.h>
 #include <ydb/core/protos/follower_group.pb.h>
+#include <ydb/core/protos/generated_column.pb.h>
 #include <ydb/core/protos/kqp_physical.pb.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/protos/sys_view_types.pb.h>
@@ -24,6 +27,7 @@
 #include <ydb/core/scheme/protos/type_info.pb.h>
 #include <ydb/core/scheme/scheme_pathid.h>
 #include <ydb/core/scheme/scheme_types_proto.h>
+#include <ydb/core/tx/columnshard/engines/scheme/defaults/common/scalar.h>
 #include <ydb/core/tx/columnshard/engines/storage/indexes/helper/index_defaults.h>
 #include <ydb/core/tx/columnshard/engines/storage/indexes/min_max/misc/misc.h>
 #include <ydb/library/formats/arrow/protos/accessor.pb.h>
@@ -33,12 +37,21 @@
 
 #include <library/cpp/protobuf/json/util.h>
 
+#include <contrib/libs/zstd/include/zstd.h>
+
 #include <util/generic/hash_set.h>
 #include <util/generic/hash.h>
+#include <util/string/cast.h>
 
 #include <optional>
 
 namespace NKikimr {
+
+namespace {
+
+constexpr i32 MinZstdCompressionLevel = 1;
+
+} // anonymous namespace
 
 static NProtoBuf::Timestamp MillisecToProtoTimeStamp(ui64 ms) {
     NProtoBuf::Timestamp timestamp;
@@ -71,7 +84,8 @@ static THashSet<EAlterOperationKind> GetAlterOperationKindsImpl(const TRequest* 
         req->ttl_action_case() !=
             TRequest::TTL_ACTION_NOT_SET ||
         req->has_alter_storage_settings() || req->add_column_families_size() ||
-        req->alter_column_families_size() || req->set_compaction_policy() ||
+        req->alter_column_families_size() || req->add_tiers_size() || req->alter_tiers_size() ||
+        req->set_compaction_policy() ||
         req->has_alter_partitioning_settings() ||
         req->set_key_bloom_filter() != Ydb::FeatureFlag::STATUS_UNSPECIFIED ||
         req->has_set_read_replicas_settings() ||
@@ -657,7 +671,9 @@ static void FillColumnDefault(const NKikimrKqp::TKqpColumnMetadataProto& in,
             const auto& expression = in.GetDefaultFromExpression();
             auto& generated = *out.MutableDefaultFromExpression();
             generated.SetExprText(expression.GetExprText());
+            generated.SetExprTextVersion(expression.GetExprTextVersion());
             generated.SetStored(expression.GetStored());
+            generated.SetWritable(expression.GetWritable());
             generated.MutableDependencyColumnNames()->CopyFrom(expression.GetDependencies());
             break;
         }
@@ -676,10 +692,24 @@ static void FillColumnDefaultLiteral(const Ydb::TypedValue& literal,
     }
 }
 
+static bool CheckColumnExpressionSupport(const Ydb::Table::ColumnMeta& column,
+    Ydb::StatusIds::StatusCode& status, TString& error)
+{
+    if (column.has_default_from_expression() || column.has_generated_from_expression()) {
+        status = Ydb::StatusIds::UNSUPPORTED;
+        error = "Column expressions are not supported for column: " + column.name();
+        return false;
+    }
+    return true;
+}
+
 static bool FillAlterColumnDescription(const Ydb::Table::ColumnMeta& alter,
     NKikimrSchemeOp::TColumnDescription* column, const TString& workingDir,
     Ydb::StatusIds::StatusCode& code, TString& error)
 {
+    if (!CheckColumnExpressionSupport(alter, code, error)) {
+        return false;
+    }
     column->SetName(alter.name());
 
     if (alter.Hasnot_null()) {
@@ -920,6 +950,7 @@ static bool BuildAlterTableModifySchemeImpl(const TString& path, const TRequest*
 
         bool hadPartitionConfig = desc->HasPartitionConfig();
         TColumnFamilyManager families(desc->MutablePartitionConfig());
+        TTierManager tiers(desc->MutablePartitionConfig());
 
         // Apply storage settings to the default column family
         if (req->has_alter_storage_settings()) {
@@ -941,8 +972,23 @@ static bool BuildAlterTableModifySchemeImpl(const TString& path, const TRequest*
             }
         }
 
+        for (const auto& tierSettings : req->add_tiers()) {
+            if (!tiers.ApplyTierSettings(tierSettings, &code, &error)) {
+                return false;
+            }
+        }
+
+        for (const auto& tierSettings : req->alter_tiers()) {
+            if (!tiers.ApplyTierSettings(tierSettings, &code, &error)) {
+                return false;
+            }
+        }
+        if (!tiers.FinalizeCompressionLevels(&code, &error)) {
+            return false;
+        }
+
         // Avoid altering partition config unless we changed something
-        if (!families.Modified && !hadPartitionConfig) {
+        if (!families.Modified && !tiers.Modified && !hadPartitionConfig) {
             desc->ClearPartitionConfig();
         }
 
@@ -1146,6 +1192,17 @@ void FillColumnDescription(Ydb::Table::ColumnMeta& out, const NKikimrSchemeOp::T
     AddColumn(&out, in);
 }
 
+bool HasDataTieringSettings(const NKikimrSchemeOp::TPartitionConfig& config,
+        const NKikimrSchemeOp::TTTLSettings& ttl) 
+{
+    return config.TiersSize() || config.HasTieringPolicy()
+        || AnyOf(ttl.GetEnabled().GetTiers(), [](const auto& tier) { return tier.HasMoveToTier(); });
+}
+
+bool HasDataTieringSettings(const NKikimrSchemeOp::TTableDescription& table) {
+    return HasDataTieringSettings(table.GetPartitionConfig(), table.GetTTLSettings());
+}
+
 template <typename TYdbProto>
 void FillColumnDescriptionImpl(TYdbProto& out,
         NKikimrMiniKQL::TType& splitKeyType, const NKikimrSchemeOp::TTableDescription& in) {
@@ -1185,9 +1242,28 @@ void FillColumnDescriptionImpl(TYdbProto& out,
     if constexpr (!std::is_same_v<TYdbProto, Ydb::Table::DescribeSystemViewResult>) {
         if (in.HasTTLSettings()) {
             if (in.GetTTLSettings().HasEnabled()) {
+                const auto* ttl = &in.GetTTLSettings().GetEnabled();
+                NKikimrSchemeOp::TTTLSettings::TEnabled publicTtl;
+                if constexpr (std::is_same_v<TYdbProto, Ydb::Table::DescribeTableResult>) {
+                    if (AnyOf(ttl->GetTiers(), [](const auto& tier) { return tier.HasMoveToTier(); })) {
+                        // Describe the supported TTL settings until the public API exposes tiers.
+                        // Schema export must continue using the strict conversion below.
+                        publicTtl.CopyFrom(*ttl);
+                        publicTtl.ClearTiers();
+                        for (const auto& tier : ttl->GetTiers()) {
+                            if (!tier.HasMoveToTier()) {
+                                publicTtl.AddTiers()->CopyFrom(tier);
+                            }
+                        }
+                        if (!publicTtl.TiersSize()) {
+                            return;
+                        }
+                        ttl = &publicTtl;
+                    }
+                }
                 Ydb::StatusIds::StatusCode code;
                 TString error;
-                if (!FillTtlSettings(*out.mutable_ttl_settings(), in.GetTTLSettings().GetEnabled(), code, error)) {
+                if (!FillTtlSettings(*out.mutable_ttl_settings(), *ttl, code, error)) {
                     ythrow yexception() << "invalid TTL settings: " << error;
                 }
             }
@@ -1244,6 +1320,30 @@ void FillColumnDescriptionImpl(TYdbProto& out, const NKikimrSchemeOp::TColumnTab
             }
             if (compression.HasLevel()) {
                 newCompression->set_compression_level(compression.GetLevel());
+            }
+        }
+
+        if (column.HasDefaultValue() && column.GetDefaultValue().HasScalar()) {
+            NOlap::TColumnDefaultScalarValue scalar;
+            if (scalar.DeserializeFromProto(column.GetDefaultValue()).IsSuccess()) {
+                NScheme::TTypeInfo typeInfo;
+                if (column.GetTypeId()) {
+                    typeInfo = NScheme::TypeInfoModFromProtoColumnType(column.GetTypeId(),
+                        column.HasTypeInfo() ? &column.GetTypeInfo() : nullptr).TypeInfo;
+                } else {
+                    NYql::NProto::TypeIds protoType;
+                    if (NYql::NProto::TypeIds_Parse(column.GetType(), &protoType)) {
+                        typeInfo = NScheme::TTypeInfo(static_cast<NScheme::TTypeId>(protoType));
+                    }
+                }
+                const auto arrowType = NArrow::GetArrowType(typeInfo);
+                if (arrowType.ok()) {
+                    scalar.AlignToColumnType(*arrowType);
+                }
+                auto typed = scalar.SerializeToTypedValue(typeInfo);
+                if (typed.IsSuccess()) {
+                    *newColumn->mutable_from_literal() = typed.DetachResult();
+                }
             }
         }
 
@@ -1525,6 +1625,9 @@ bool FillColumnDescription(NKikimrSchemeOp::TTableDescription& out,
     const google::protobuf::RepeatedPtrField<Ydb::Table::ColumnMeta>& in, Ydb::StatusIds::StatusCode& status, TString& error) {
 
     for (const auto& column : in) {
+        if (!CheckColumnExpressionSupport(column, status, error)) {
+            return false;
+        }
         NKikimrSchemeOp::TColumnDescription* cd = out.AddColumns();
         cd->SetName(column.name());
         bool notOptional = !column.type().has_optional_type();
@@ -1673,6 +1776,9 @@ template <typename TColumnTable>
 bool FillColumnDescriptionImpl(TColumnTable& out, const google::protobuf::RepeatedPtrField<Ydb::Table::ColumnMeta>& in,
     Ydb::StatusIds::StatusCode& status, TString& error) {
     for (const auto& column : in) {
+        if (!CheckColumnExpressionSupport(column, status, error)) {
+            return false;
+        }
         if (column.type().has_pg_type()) {
             status = Ydb::StatusIds::BAD_REQUEST;
             error = "Unsupported column type for column: " + column.name();
@@ -1717,9 +1823,19 @@ bool FillColumnDescriptionImpl(TColumnTable& out, const google::protobuf::Repeat
         }
 
         if (column.has_from_literal() && !column.from_literal().value().has_null_flag_value()) {
-            status = Ydb::StatusIds::BAD_REQUEST;
-            error = TStringBuilder() << "Default values are not supported in column tables";
-            return false;
+            if (!AppData()->FeatureFlags.GetEnableCsDefaultValues()) {
+                status = Ydb::StatusIds::BAD_REQUEST;
+                error = TStringBuilder() << "Default values for column tables are disabled";
+                return false;
+            }
+            NOlap::TColumnDefaultScalarValue scalar;
+            auto conclusion = scalar.ParseFromTypedValue(column.from_literal(), typeInfo);
+            if (conclusion.IsFail()) {
+                status = Ydb::StatusIds::BAD_REQUEST;
+                error = conclusion.GetErrorMessage();
+                return false;
+            }
+            *columnDesc->MutableDefaultValue() = scalar.SerializeToProto();
         }
 
         if (column.has_from_sequence()) {
@@ -1815,6 +1931,9 @@ template <typename TColumnDesc>
 static bool FillAlterColumnDescription(const Ydb::Table::ColumnMeta& alter,
     TColumnDesc* alterColumn, Ydb::StatusIds::StatusCode& status, TString& error)
 {
+    if (!CheckColumnExpressionSupport(alter, status, error)) {
+        return false;
+    }
     if (alter.default_value_case() != Ydb::Table::ColumnMeta::DEFAULT_VALUE_NOT_SET) {
         status = Ydb::StatusIds::BAD_REQUEST;
         error = "Default values are not supported in column tables";
@@ -1896,11 +2015,39 @@ static bool FillAlterColumnDescription(const NKikimrKqp::TKqpColumnMetadataProto
         }
     }
     using TColumn = NKikimrKqp::TKqpColumnMetadataProto;
+    const auto typeInfo = NScheme::TypeInfoModFromProtoColumnType(
+        column.GetTypeId(), column.HasTypeInfo() ? &column.GetTypeInfo() : nullptr).TypeInfo;
     switch (column.GetDefaultKind()) {
-        case TColumn::DEFAULT_KIND_LITERAL:
-            status = Ydb::StatusIds::BAD_REQUEST;
-            error = "Default values are not supported in column tables";
-            return false;
+        case TColumn::DEFAULT_KIND_LITERAL: {
+            if (!AppData()->FeatureFlags.GetEnableCsDefaultValues()) {
+                status = Ydb::StatusIds::BAD_REQUEST;
+                error = "Default values for column tables are disabled";
+                return false;
+            }
+            NOlap::TColumnDefaultScalarValue scalar;
+            auto conclusion = scalar.ParseFromTypedValue(column.GetDefaultFromLiteral(), typeInfo);
+            if (conclusion.IsFail()) {
+                status = Ydb::StatusIds::BAD_REQUEST;
+                error = conclusion.GetErrorMessage();
+                return false;
+            }
+            if constexpr (std::is_same_v<TColumnDesc, NKikimrSchemeOp::TOlapColumnDiff>) {
+                *description->MutableDefaultScalar() = scalar.SerializeToProto();
+            } else {
+                *description->MutableDefaultValue() = scalar.SerializeToProto();
+            }
+            break;
+        }
+        case TColumn::DEFAULT_KIND_NULL:
+            if constexpr (std::is_same_v<TColumnDesc, NKikimrSchemeOp::TOlapColumnDiff>) {
+                if (!AppData()->FeatureFlags.GetEnableCsDefaultValues()) {
+                    status = Ydb::StatusIds::BAD_REQUEST;
+                    error = "Default values for column tables are disabled";
+                    return false;
+                }
+                description->SetDropDefault(true);
+            }
+            break;
         case TColumn::DEFAULT_KIND_SEQUENCE:
             status = Ydb::StatusIds::BAD_REQUEST;
             error = "Default sequences are not supported in column tables";
@@ -1910,7 +2057,6 @@ static bool FillAlterColumnDescription(const NKikimrKqp::TKqpColumnMetadataProto
             error = "Generated columns are not supported in column tables";
             return false;
         case TColumn::DEFAULT_KIND_UNSPECIFIED:
-        case TColumn::DEFAULT_KIND_NULL:
             break;
     }
     if (column.EncodingSize()) {
@@ -1969,6 +2115,12 @@ template <typename TRequest>
 static bool BuildAlterColumnTableModifySchemeImpl(const TString& path, const TRequest* req,
     NKikimrSchemeOp::TModifyScheme* modifyScheme, const NYql::TKikimrTableMetadataPtr& alteredTable, Ydb::StatusIds::StatusCode& status, TString& error)
 {
+    if (req->add_tiers_size() || req->alter_tiers_size()) {
+        status = Ydb::StatusIds::BAD_REQUEST;
+        error = "TIER is not supported for column tables";
+        return false;
+    }
+
     if (req->metrics_settings_action_case() != TRequest::METRICS_SETTINGS_ACTION_NOT_SET) {
         status = Ydb::StatusIds::BAD_REQUEST;
         error = "Metrics settings are not supported for column tables";
@@ -2405,17 +2557,12 @@ void FillGlobalIndexSettings(Ydb::Table::GlobalIndexSettings& settings,
 }
 
 void FillLocalBloomFilterIndexSettings(Ydb::Table::LocalBloomFilterIndex& settings,
-    const NKikimrSchemeOp::TIndexDescription& tableIndex
+    const auto& description, bool physicalBloomOnly
 ) {
-    if (tableIndex.HasBloomFilterDescription()) {
-        const auto& desc = tableIndex.GetBloomFilterDescription();
-        // The scheme object always stores a resolved FPP, but a default value is an implementation
-        // detail: suppress it so DescribeTable / SHOW CREATE only surface an explicitly chosen FPP
-        // (matching the synthesized "idx_bloom_<N>" path below).
-        if (desc.HasFalsePositiveProbability()
-            && desc.GetFalsePositiveProbability() != NTable::DefaultBloomFilterFpp) {
-            settings.set_false_positive_probability(desc.GetFalsePositiveProbability());
-        }
+    // Persist the effective FPP in snapshots even if the destination has a different default.
+    const double fpp = NTable::GetBloomFilterFpp(description);
+    if (fpp != NTable::DefaultBloomFilterFpp || physicalBloomOnly) {
+        settings.set_false_positive_probability(fpp);
     }
 }
 
@@ -2436,10 +2583,54 @@ void FillLocalBloomNgramFilterIndexSettings(Ydb::Table::LocalBloomNgramFilterInd
     }
 }
 
-template <typename TYdbProto>
-void FillIndexDescriptionImpl(TYdbProto& out, const NKikimrSchemeOp::TTableDescription& in) {
+bool HasCompleteIndexImplTableDescriptions(const NKikimrSchemeOp::TIndexDescription& index, TString* error) {
+    switch (index.GetType()) {
+    case NKikimrSchemeOp::EIndexTypeLocalBloomFilter:
+    case NKikimrSchemeOp::EIndexTypeLocalBloomNgramFilter:
+    case NKikimrSchemeOp::EIndexTypeLocalMinMax:
+    case NKikimrSchemeOp::EIndexTypeLocalCountMinSketch:
+    case NKikimrSchemeOp::EIndexTypeInvalid:
+        return true;
+    default:
+        break;
+    }
 
+    const TVector<TString> keys(index.GetKeyColumnNames().begin(), index.GetKeyColumnNames().end());
+    const auto expected = NTableIndex::GetImplTables(index.GetType(), keys).size();
+    if (static_cast<size_t>(index.IndexImplTableDescriptionsSize()) >= expected) {
+        return true;
+    }
+    if (error) {
+        *error = TStringBuilder() << "Incomplete description of index '" << index.GetName()
+            << "': expected at least " << expected << " implementation table descriptions, got "
+            << index.IndexImplTableDescriptionsSize();
+    }
+    return false;
+}
+
+static TString BloomIndexName(ui32 prefixLength) {
+    return TStringBuilder() << "idx_bloom_" << prefixLength;
+}
+
+// Old snapshots mix named objects with physical filters. Recognize only the names
+// generated for this prefix, optionally followed by a positive collision counter.
+static bool IsGeneratedBloomIndexName(TStringBuf name, ui32 prefixLength) {
+    if (!name.SkipPrefix(BloomIndexName(prefixLength))) {
+        return false;
+    }
+    if (name.empty()) {
+        return true;
+    }
+    ui32 suffix;
+    return name.SkipPrefix("_") && TryFromString(name, suffix) && suffix > 0 && name == ToString(suffix);
+}
+
+template <typename TYdbProto>
+void FillIndexDescriptionImpl(TYdbProto& out, const NKikimrSchemeOp::TTableDescription& in, bool physicalBloomOnly) {
     for (const auto& tableIndex : in.GetTableIndexes()) {
+        if (physicalBloomOnly && tableIndex.GetType() == NKikimrSchemeOp::EIndexTypeLocalBloomFilter) {
+            continue;
+        }
         auto index = out.add_indexes();
 
         index->set_name(tableIndex.GetName());
@@ -2454,30 +2645,34 @@ void FillIndexDescriptionImpl(TYdbProto& out, const NKikimrSchemeOp::TTableDescr
             tableIndex.GetDataColumnNames().end()
         };
 
+        const auto fillSingleTableSettings = [&](auto* indexType) {
+            if (tableIndex.IndexImplTableDescriptionsSize() > 0) {
+                FillGlobalIndexSettings(*indexType->mutable_settings(), tableIndex.GetIndexImplTableDescriptions(0));
+            }
+        };
         switch (tableIndex.GetType()) {
-        case NKikimrSchemeOp::EIndexType::EIndexTypeGlobal:
-            FillGlobalIndexSettings(
-                *index->mutable_global_index()->mutable_settings(),
-                tableIndex.GetIndexImplTableDescriptions(0)
-            );
+        case NKikimrSchemeOp::EIndexTypeGlobal:
+            fillSingleTableSettings(index->mutable_global_index());
             break;
-        case NKikimrSchemeOp::EIndexType::EIndexTypeGlobalAsync:
-            FillGlobalIndexSettings(
-                *index->mutable_global_async_index()->mutable_settings(),
-                tableIndex.GetIndexImplTableDescriptions(0)
-            );
+        case NKikimrSchemeOp::EIndexTypeGlobalAsync:
+            fillSingleTableSettings(index->mutable_global_async_index());
             break;
-        case NKikimrSchemeOp::EIndexType::EIndexTypeGlobalUnique:
-            FillGlobalIndexSettings(
-                *index->mutable_global_unique_index()->mutable_settings(),
-                tableIndex.GetIndexImplTableDescriptions(0)
-            );
+        case NKikimrSchemeOp::EIndexTypeGlobalUnique:
+            fillSingleTableSettings(index->mutable_global_unique_index());
             break;
-        case NKikimrSchemeOp::EIndexType::EIndexTypeGlobalVectorKmeansTree:
-        case NKikimrSchemeOp::EIndexType::EIndexTypeGlobalHnsw: {
+        case NKikimrSchemeOp::EIndexTypeGlobalVectorKmeansTree:
+        case NKikimrSchemeOp::EIndexTypeGlobalHnsw: {
             auto* vectorIndex = tableIndex.GetType() == NKikimrSchemeOp::EIndexTypeGlobalHnsw
                 ? index->mutable_global_hnsw_index()
                 : index->mutable_global_vector_kmeans_tree_index();
+            *vectorIndex->mutable_vector_settings() = tableIndex.GetType() == NKikimrSchemeOp::EIndexTypeGlobalHnsw
+                ? tableIndex.GetHnswIndexDescription().GetSettings()
+                : tableIndex.GetVectorIndexKmeansTreeDescription().GetSettings();
+
+            // The entries are positional. A missing table can shift every following entry.
+            if (!HasCompleteIndexImplTableDescriptions(tableIndex)) {
+                break;
+            }
             FillGlobalIndexSettings(
                 *vectorIndex->mutable_level_table_settings(),
                 tableIndex.GetIndexImplTableDescriptions(NTableIndex::NKMeans::LevelTablePosition)
@@ -2486,77 +2681,58 @@ void FillIndexDescriptionImpl(TYdbProto& out, const NKikimrSchemeOp::TTableDescr
                 *vectorIndex->mutable_posting_table_settings(),
                 tableIndex.GetIndexImplTableDescriptions(NTableIndex::NKMeans::PostingTablePosition)
             );
-            const bool prefixVectorIndex = tableIndex.GetKeyColumnNames().size() > 1;
-            if (prefixVectorIndex) {
+            if (tableIndex.KeyColumnNamesSize() > 1) {
                 FillGlobalIndexSettings(
                     *vectorIndex->mutable_prefix_table_settings(),
                     tableIndex.GetIndexImplTableDescriptions(NTableIndex::NKMeans::PrefixTablePosition)
                 );
             }
-
-            *vectorIndex->mutable_vector_settings() = tableIndex.GetType() == NKikimrSchemeOp::EIndexTypeGlobalHnsw
-                ? tableIndex.GetHnswIndexDescription().GetSettings()
-                : tableIndex.GetVectorIndexKmeansTreeDescription().GetSettings();
-
             break;
         }
         case NKikimrSchemeOp::EIndexTypeGlobalFulltextPlain:
-        case NKikimrSchemeOp::EIndexTypeGlobalFulltextCompact:
-            FillGlobalIndexSettings(
-                *index->mutable_global_fulltext_plain_index()->mutable_settings(),
-                tableIndex.GetIndexImplTableDescriptions(0)
-            );
-
-            *index->mutable_global_fulltext_plain_index()->mutable_fulltext_settings() = tableIndex.GetFulltextIndexDescription().GetSettings();
-
+        case NKikimrSchemeOp::EIndexTypeGlobalFulltextCompact: {
+            auto* fulltext = index->mutable_global_fulltext_plain_index();
+            *fulltext->mutable_fulltext_settings() = tableIndex.GetFulltextIndexDescription().GetSettings();
+            fillSingleTableSettings(fulltext);
             break;
+        }
         case NKikimrSchemeOp::EIndexTypeGlobalFulltextRelevance:
-            FillGlobalIndexSettings(
-                *index->mutable_global_fulltext_relevance_index()->mutable_dict_table_settings(),
-                tableIndex.GetIndexImplTableDescriptions(NTableIndex::NFulltext::DictTablePosition)
-            );
-            FillGlobalIndexSettings(
-                *index->mutable_global_fulltext_relevance_index()->mutable_docs_table_settings(),
-                tableIndex.GetIndexImplTableDescriptions(NTableIndex::NFulltext::DocsTablePosition)
-            );
-            FillGlobalIndexSettings(
-                *index->mutable_global_fulltext_relevance_index()->mutable_stats_table_settings(),
-                tableIndex.GetIndexImplTableDescriptions(NTableIndex::NFulltext::StatsTablePosition)
-            );
-            FillGlobalIndexSettings(
-                *index->mutable_global_fulltext_relevance_index()->mutable_posting_table_settings(),
-                tableIndex.GetIndexImplTableDescriptions(NTableIndex::NFulltext::PostingTablePosition)
-            );
+        case NKikimrSchemeOp::EIndexTypeGlobalFulltextCompactRelevance: {
+            auto* fulltext = index->mutable_global_fulltext_relevance_index();
+            *fulltext->mutable_fulltext_settings() = tableIndex.GetFulltextIndexDescription().GetSettings();
+            if (!HasCompleteIndexImplTableDescriptions(tableIndex)) {
+                break;
+            }
 
-            *index->mutable_global_fulltext_relevance_index()->mutable_fulltext_settings() = tableIndex.GetFulltextIndexDescription().GetSettings();
-
+            const bool compact = tableIndex.GetType() == NKikimrSchemeOp::EIndexTypeGlobalFulltextCompactRelevance;
+            if (!compact) {
+                FillGlobalIndexSettings(
+                    *fulltext->mutable_dict_table_settings(),
+                    tableIndex.GetIndexImplTableDescriptions(NTableIndex::NFulltext::DictTablePosition)
+                );
+            }
+            // Compact relevance has no dictionary, so the remaining tables start one slot earlier.
+            const int offset = compact ? 1 : 0;
+            FillGlobalIndexSettings(
+                *fulltext->mutable_docs_table_settings(),
+                tableIndex.GetIndexImplTableDescriptions(NTableIndex::NFulltext::DocsTablePosition - offset)
+            );
+            FillGlobalIndexSettings(
+                *fulltext->mutable_stats_table_settings(),
+                tableIndex.GetIndexImplTableDescriptions(NTableIndex::NFulltext::StatsTablePosition - offset)
+            );
+            FillGlobalIndexSettings(
+                *fulltext->mutable_posting_table_settings(),
+                tableIndex.GetIndexImplTableDescriptions(NTableIndex::NFulltext::PostingTablePosition - offset)
+            );
             break;
-        case NKikimrSchemeOp::EIndexTypeGlobalFulltextCompactRelevance:
-            FillGlobalIndexSettings(
-                *index->mutable_global_fulltext_relevance_index()->mutable_docs_table_settings(),
-                tableIndex.GetIndexImplTableDescriptions(NTableIndex::NFulltext::DocsTablePosition - 1)
-            );
-            FillGlobalIndexSettings(
-                *index->mutable_global_fulltext_relevance_index()->mutable_stats_table_settings(),
-                tableIndex.GetIndexImplTableDescriptions(NTableIndex::NFulltext::StatsTablePosition - 1)
-            );
-            FillGlobalIndexSettings(
-                *index->mutable_global_fulltext_relevance_index()->mutable_posting_table_settings(),
-                tableIndex.GetIndexImplTableDescriptions(NTableIndex::NFulltext::PostingTablePosition - 1)
-            );
-
-            *index->mutable_global_fulltext_relevance_index()->mutable_fulltext_settings() = tableIndex.GetFulltextIndexDescription().GetSettings();
-
-            break;
-        case NKikimrSchemeOp::EIndexType::EIndexTypeGlobalJson:
-        case NKikimrSchemeOp::EIndexType::EIndexTypeGlobalJsonCompact:
-            FillGlobalIndexSettings(
-                *index->mutable_global_json_index()->mutable_settings(),
-                tableIndex.GetIndexImplTableDescriptions(0)
-            );
+        }
+        case NKikimrSchemeOp::EIndexTypeGlobalJson:
+        case NKikimrSchemeOp::EIndexTypeGlobalJsonCompact:
+            fillSingleTableSettings(index->mutable_global_json_index());
             break;
         case NKikimrSchemeOp::EIndexTypeLocalBloomFilter:
-            FillLocalBloomFilterIndexSettings(*index->mutable_local_bloom_filter_index(), tableIndex);
+            FillLocalBloomFilterIndexSettings(*index->mutable_local_bloom_filter_index(), tableIndex.GetBloomFilterDescription(), physicalBloomOnly);
             break;
         case NKikimrSchemeOp::EIndexTypeLocalBloomNgramFilter:
             FillLocalBloomNgramFilterIndexSettings(*index->mutable_local_bloom_ngram_filter_index(), tableIndex);
@@ -2583,43 +2759,42 @@ void FillIndexDescriptionImpl(TYdbProto& out, const NKikimrSchemeOp::TTableDescr
         }
     }
 
-    // Synthesize LocalBloomFilter index entries for DataShard tables.
-    // ByKeyFilterPrefixes stores prefix lengths (not index names), so names are generated
-    // as "idx_bloom_<prefixLen>". When the bloom filter is already registered as a named
-    // TTableIndex scheme object (EnableLocalIndexAsSchemeObject), it was rendered above from
-    // GetTableIndexes(); skip those prefix lengths here to avoid double-listing.
-    if (in.HasPartitionConfig() && in.GetPartitionConfig().ByKeyFilterPrefixesSize() > 0) {
+    // Reserve real index and sequence names before naming the physical filters.
+    if (in.GetPartitionConfig().ByKeyFilterPrefixesSize()) {
         const auto& pkCols = in.GetKeyColumnNames();
-        // Dedup by prefix length (column count), not column identity. This is exact only because a
-        // bloom filter's columns must be a left prefix of the PK, so a given length maps to exactly
-        // one valid column set. If that invariant is ever relaxed (arbitrary column subsets), this
-        // would need to key on the column set itself.
-        THashSet<ui32> prefixesWithSchemeObject;
-        for (const auto& tableIndex : in.GetTableIndexes()) {
-            if (tableIndex.GetType() == NKikimrSchemeOp::EIndexTypeLocalBloomFilter) {
-                prefixesWithSchemeObject.insert(tableIndex.GetKeyColumnNames().size());
+        THashSet<ui32> listedPrefixes;
+        THashSet<TString> usedNames;
+        for (const auto& index : out.indexes()) {
+            usedNames.insert(index.name());
+            if (index.has_local_bloom_filter_index()) {
+                listedPrefixes.insert(index.index_columns_size());
             }
         }
+        for (const auto& sequence : in.GetSequences()) {
+            usedNames.insert(sequence.GetName());
+        }
+
         for (auto&& filterPrefix : in.GetPartitionConfig().GetByKeyFilterPrefixes()) {
             const ui32 prefixLen = filterPrefix.GetPrefixLength();
-            if (prefixLen == 0 || static_cast<int>(prefixLen) > pkCols.size()) {
+            if (prefixLen == 0 || prefixLen > static_cast<ui32>(pkCols.size())) {
                 continue;
             }
-            if (prefixesWithSchemeObject.contains(prefixLen)) {
+            if (!listedPrefixes.insert(prefixLen).second) {
                 continue;
             }
 
+            const TString baseName = BloomIndexName(prefixLen);
+            TString name = baseName;
+            for (ui32 suffix = 1; !usedNames.insert(name).second; ++suffix) {
+                name = TStringBuilder() << baseName << '_' << suffix;
+            }
             auto index = out.add_indexes();
-            index->set_name(TStringBuilder() << "idx_bloom_" << prefixLen);
+            index->set_name(name);
             for (ui32 i = 0; i < prefixLen; ++i) {
                 index->add_index_columns(pkCols[i]);
             }
 
-            auto* bloom = index->mutable_local_bloom_filter_index();
-            if (filterPrefix.HasFalsePositiveProbability() &&
-                filterPrefix.GetFalsePositiveProbability() != NTable::DefaultBloomFilterFpp) {
-                bloom->set_false_positive_probability(filterPrefix.GetFalsePositiveProbability());
-            }
+            FillLocalBloomFilterIndexSettings(*index->mutable_local_bloom_filter_index(), filterPrefix, physicalBloomOnly);
 
             if constexpr (std::is_same<TYdbProto, Ydb::Table::DescribeTableResult>::value) {
                 index->set_status(Ydb::Table::TableIndexDescription::STATUS_READY);
@@ -2629,13 +2804,13 @@ void FillIndexDescriptionImpl(TYdbProto& out, const NKikimrSchemeOp::TTableDescr
 }
 
 void FillIndexDescription(Ydb::Table::DescribeTableResult& out,
-        const NKikimrSchemeOp::TTableDescription& in) {
-    FillIndexDescriptionImpl(out, in);
+        const NKikimrSchemeOp::TTableDescription& in, bool physicalBloomOnly) {
+    FillIndexDescriptionImpl(out, in, physicalBloomOnly);
 }
 
 void FillIndexDescription(Ydb::Table::CreateTableRequest& out,
-        const NKikimrSchemeOp::TTableDescription& in) {
-    FillIndexDescriptionImpl(out, in);
+        const NKikimrSchemeOp::TTableDescription& in, bool physicalBloomOnly) {
+    FillIndexDescriptionImpl(out, in, physicalBloomOnly);
 }
 
 template <typename TYdbProto>
@@ -2730,7 +2905,8 @@ bool IsSingleIntegerPrimaryKey(const Ydb::Table::CreateTableRequest& in) {
 } // anonymous
 
 bool FillIndexDescription(NKikimrSchemeOp::TIndexedTableCreationConfig& out,
-    const Ydb::Table::CreateTableRequest& in, bool enableCompactFulltext, Ydb::StatusIds::StatusCode& status, TString& error) {
+    const Ydb::Table::CreateTableRequest& in, bool enableCompactFulltext, Ydb::StatusIds::StatusCode& status, TString& error,
+    bool physicalBloomOnly) {
 
     auto returnError = [&status, &error](Ydb::StatusIds::StatusCode code, const TString& msg) -> bool {
         status = code;
@@ -2745,6 +2921,9 @@ bool FillIndexDescription(NKikimrSchemeOp::TIndexedTableCreationConfig& out,
     const bool rowIdMode = !IsSingleIntegerPrimaryKey(in);
 
     for (const auto& index : in.indexes()) {
+        if (physicalBloomOnly && index.has_local_bloom_filter_index()) {
+            continue;
+        }
         auto indexDesc = out.MutableIndexDescription()->Add();
 
         if (index.name().empty()) {
@@ -2867,6 +3046,20 @@ void FillChangefeedDescription(Ydb::Table::ChangefeedDescription& out,
     out.set_trace_ids(in.GetTraceIds());
     out.set_aws_region(in.GetAwsRegion());
 
+    switch (in.GetCompression()) {
+    case NKikimrSchemeOp::ECdcStreamCompressionZstd: {
+        auto& zstd = *out.mutable_compression()->mutable_zstd();
+        if (in.HasCompressionLevel()) {
+            zstd.set_level(in.GetCompressionLevel());
+        }
+        break;
+    }
+    case NKikimrSchemeOp::ECdcStreamCompressionNone:
+        break;
+    default:
+        break;
+    }
+
     if (const auto value = in.GetResolvedTimestampsIntervalMs()) {
         out.mutable_resolved_timestamps_interval()->set_seconds(TDuration::MilliSeconds(value).Seconds());
     }
@@ -2934,6 +3127,34 @@ bool FillChangefeedDescriptionCommon(NKikimrSchemeOp::TCdcStreamDescription& out
     out.SetAwsRegion(in.aws_region());
     out.SetUserSIDs(in.user_sids());
     out.SetTraceIds(in.trace_ids());
+
+    if (in.has_compression()) {
+        const auto& compression = in.compression();
+        switch (compression.codec_case()) {
+        case Ydb::Table::ChangefeedCompression::kNone:
+            out.SetCompression(NKikimrSchemeOp::ECdcStreamCompressionNone);
+            break;
+        case Ydb::Table::ChangefeedCompression::kZstd: {
+            out.SetCompression(NKikimrSchemeOp::ECdcStreamCompressionZstd);
+            const auto& zstd = compression.zstd();
+            if (zstd.has_level()) {
+                if (zstd.level() < MinZstdCompressionLevel || zstd.level() > ZSTD_maxCLevel()) {
+                    status = Ydb::StatusIds::BAD_REQUEST;
+                    error = TStringBuilder()
+                        << "Changefeed ZSTD compression level must be in range ["
+                        << MinZstdCompressionLevel << ", " << ZSTD_maxCLevel() << "]";
+                    return false;
+                }
+                out.SetCompressionLevel(zstd.level());
+            }
+            break;
+        }
+        case Ydb::Table::ChangefeedCompression::CODEC_NOT_SET:
+            status = Ydb::StatusIds::BAD_REQUEST;
+            error = "Invalid changefeed compression codec";
+            return false;
+        }
+    }
 
     if (in.has_resolved_timestamps_interval()) {
         if (in.resolved_timestamps_interval().seconds() < 1) {
@@ -3480,6 +3701,10 @@ bool FillTableDescription(NKikimrSchemeOp::TModifyScheme& out,
         return false;
     }
 
+    if (!ApplyCreateTableTierSettings(in, tableDesc->MutablePartitionConfig(), &status, &error)) {
+        return false;
+    }
+
     TColumnFamilyManager families(tableDesc->MutablePartitionConfig());
     if (in.has_storage_settings() && !families.ApplyStorageSettings(in.storage_settings(), &status, &error)) {
         return false;
@@ -3508,10 +3733,57 @@ bool FillTableDescription(NKikimrSchemeOp::TModifyScheme& out,
     return true;
 }
 
+void RestoreRowTableBloomFilterSettings(NKikimrSchemeOp::TTableDescription& out,
+        const Ydb::Table::CreateTableRequest& in)
+{
+    TMap<ui32, std::optional<double>> prefixes;
+    for (const auto& index : in.indexes()) {
+        if (!index.has_local_bloom_filter_index()) {
+            continue;
+        }
+        // Old Describe hid a physical prefix whenever a named Bloom index had the same
+        // column count. Multiple entries of one length must therefore be named objects.
+        const ui32 prefixLength = index.index_columns_size();
+        const auto [it, inserted] = prefixes.try_emplace(prefixLength);
+        if (!inserted) {
+            it->second.reset();
+            continue;
+        }
+        if (!index.data_columns().empty() || !NTable::IsBloomFilterKeyPrefix(index.index_columns(), in.primary_key())
+                || !IsGeneratedBloomIndexName(index.name(), prefixLength)) {
+            continue;
+        }
+        const auto& bloom = index.local_bloom_filter_index();
+        const double fpp = bloom.has_false_positive_probability() ? bloom.false_positive_probability() : NTable::DefaultBloomFilterFpp;
+        if (NTable::IsValidBloomFilterFpp(fpp)) {
+            it->second = fpp;
+        }
+    }
+    std::erase_if(prefixes, [](const auto& item) { return !item.second; });
+
+    if (prefixes.empty()) {
+        return;
+    }
+
+    auto& config = *out.MutablePartitionConfig();
+    config.ClearByKeyFilterPrefixes();
+    for (const auto& [length, fpp] : prefixes) {
+        auto* prefix = config.AddByKeyFilterPrefixes();
+        prefix->SetPrefixLength(length);
+        prefix->SetFalsePositiveProbability(*fpp);
+    }
+}
+
 bool FillColumnTableDescription(NKikimrSchemeOp::TModifyScheme& out,
         const Ydb::Table::CreateTableRequest& in, Ydb::StatusIds::StatusCode& status, TString& error,
         const TString& sourceDatabase, const TString& targetDatabase)
 {
+    if (in.tiers_size()) {
+        status = Ydb::StatusIds::BAD_REQUEST;
+        error = "TIER is not supported for column tables";
+        return false;
+    }
+
     NKikimrSchemeOp::TColumnTableDescription& tableDesc = *out.MutableCreateColumnTable();
 
     if (!FillColumnDescription(tableDesc, in.columns(), status, error)) {

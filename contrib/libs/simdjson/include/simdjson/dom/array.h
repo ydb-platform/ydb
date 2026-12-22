@@ -54,7 +54,7 @@ public:
     inline bool operator>=(const iterator& other) const noexcept;
     inline bool operator>(const iterator& other) const noexcept;
 
-    iterator() noexcept = default;
+    simdjson_inline iterator() noexcept {}
     iterator(const iterator&) noexcept = default;
     iterator& operator=(const iterator&) noexcept = default;
   private:
@@ -62,6 +62,48 @@ public:
     internal::tape_ref tape{};
     friend class array;
   };
+
+  /**
+   * A forward iterator that visits the array's elements in reverse order.
+   * Like iterator, it returns element handles by value and does not own the
+   * document. No allocation or modification of the document is performed.
+   */
+  class reverse_iterator {
+  public:
+    using value_type = element;
+    using difference_type = std::ptrdiff_t;
+    using pointer = void;
+    using reference = value_type;
+    using iterator_category = std::forward_iterator_tag;
+
+    inline reference operator*() const noexcept;
+    inline reverse_iterator& operator++() noexcept;
+    inline reverse_iterator operator++(int) noexcept;
+    inline bool operator==(const reverse_iterator& other) const noexcept;
+    inline bool operator!=(const reverse_iterator& other) const noexcept;
+
+    simdjson_inline reverse_iterator() noexcept {}
+    reverse_iterator(const reverse_iterator&) noexcept = default;
+    reverse_iterator& operator=(const reverse_iterator&) noexcept = default;
+  private:
+    simdjson_inline reverse_iterator(const internal::tape_ref &tape, size_t array_start) noexcept;
+    internal::tape_ref tape{};
+    size_t array_start{};
+    friend class array;
+  };
+
+  /**
+   * Return the last array element, or rend() for an empty array.
+   * Incrementing the returned iterator moves toward the first element.
+   * A complete traversal takes O(n) time and O(1) additional space, where n
+   * is the number of immediate elements in the array.
+   * Finding the last or previous element can take O(n) time in the worst case when
+   * numeric payloads equal numeric type markers. Increments are amortized O(1)
+   * over a complete traversal; nested values do not increase this bound.
+   */
+  inline reverse_iterator rbegin() const noexcept;
+  /** Return the reverse traversal sentinel, before the first element. */
+  inline reverse_iterator rend() const noexcept;
 
   /**
    * Return the first array element.
@@ -189,7 +231,6 @@ public:
   simdjson_inline simdjson_result(error_code error) noexcept; ///< @private
 
   inline simdjson_result<dom::element> at_pointer(std::string_view json_pointer) const noexcept;
-  inline void process_json_path_of_child_elements(std::vector<dom::element>::iterator& current, std::vector<dom::element>::iterator& end, const std::string_view& path_suffix, std::vector<dom::element>& accumulator) const noexcept;
   inline simdjson_result<std::vector<dom::element>> at_path_with_wildcard(std::string_view json_path) const noexcept;
   inline simdjson_result<dom::element> at_path(std::string_view json_path) const noexcept;
   inline simdjson_result<dom::element> at(size_t index) const noexcept;
@@ -198,6 +239,8 @@ public:
 #if SIMDJSON_EXCEPTIONS
   inline dom::array::iterator begin() const noexcept(false);
   inline dom::array::iterator end() const noexcept(false);
+  inline dom::array::reverse_iterator rbegin() const noexcept(false);
+  inline dom::array::reverse_iterator rend() const noexcept(false);
   inline size_t size() const noexcept(false);
 #endif // SIMDJSON_EXCEPTIONS
 };

@@ -795,7 +795,7 @@ TEST_P(TFairShareHierarchicalSlotQueueStressTest, StressTest)
                                 .With("Sensors", *sensors);
                         }
                         TStringStream output;
-                        NYson::TYsonWriter writer(&output, NYson::EYsonFormat::Pretty, NYson::EYsonType::MapFragment);
+                        NYson::TBufferedYsonWriter writer(&output, NYson::EYsonFormat::Pretty, NYson::EYsonType::MapFragment);
                         hierarchicalScheduler->BuildOrchid(&writer);
                         writer.Flush();
                         YT_TLOG_DEBUG("Built orchid")

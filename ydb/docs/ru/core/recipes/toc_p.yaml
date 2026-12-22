@@ -1,4 +1,8 @@
 items:
+- name: Миграция между кластерами
+  include:
+    mode: link
+    path: async-replication/toc_p.yaml
 - name: Рецепты резервного копирования
   href: backup/index.md
   include:

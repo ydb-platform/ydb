@@ -36,14 +36,14 @@ bool IsSuitableToExtractExpr(const TExprNode::TPtr &input) {
 /**
     * Traverse a lambda and extract a list of constant expressions
     */
-void ExtractConstantExprs(const TExprNode::TPtr& input, TVector<std::pair<TExprNode::TPtr, TExprNode::TPtr>>& exprs, TExprContext& ctx, bool foldUdfs = true) {
+void ExtractConstantExprs(const TExprNode::TPtr& input, TVector<std::pair<TExprNode::TPtr, TExprNode::TPtr>>& exprs, TExprContext& ctx, bool foldUdfs) {
     if (!IsSuitableToExtractExpr(input)) {
         return;
     }
 
     if (TCoLambda::Match(input.Get())) {
         auto lambda = TExprBase(input).Cast<TCoLambda>();
-        return ExtractConstantExprs(lambda.Body().Ptr(), exprs, ctx);
+        return ExtractConstantExprs(lambda.Body().Ptr(), exprs, ctx, foldUdfs);
     }
 
     if (IsDataOrOptionalOfData(input->GetTypeAnn()) && !NKikimr::NKqp::NeedCalc(TExprBase(input))) {
@@ -61,7 +61,7 @@ void ExtractConstantExprs(const TExprNode::TPtr& input, TVector<std::pair<TExprN
 
     if (TCoAsStruct::Match(input.Get())) {
         for (auto child : TExprBase(input).Cast<TCoAsStruct>()) {
-            ExtractConstantExprs(child.Item(1).Ptr(), exprs, ctx);
+            ExtractConstantExprs(child.Item(1).Ptr(), exprs, ctx, foldUdfs);
         }
         return;
     }
@@ -69,7 +69,7 @@ void ExtractConstantExprs(const TExprNode::TPtr& input, TVector<std::pair<TExprN
     if (input->IsCallable() && input->Content() != "EvaluateExpr") {
         if (input->ChildrenSize() >= 1) {
             for (size_t i = 0; i < input->ChildrenSize(); i++) {
-                ExtractConstantExprs(input->Child(i), exprs, ctx);
+                ExtractConstantExprs(input->Child(i), exprs, ctx, foldUdfs);
             }
         }
     }

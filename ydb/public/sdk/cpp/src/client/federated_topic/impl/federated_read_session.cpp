@@ -8,7 +8,7 @@
 #include <ydb/public/sdk/cpp/src/client/impl/internal/logger/log.h>
 #undef INCLUDE_YDB_INTERNAL_H
 
-#include <library/cpp/threading/future/future.h>
+#include <library/cpp/threading/future/subscription/wait_any.h>
 #include <util/generic/guid.h>
 
 #include <algorithm>
@@ -442,12 +442,15 @@ NThreading::TFuture<void> TFederatedReadSessionImpl::WaitEvent() {
                 return self->BlockedWait;
             }
             std::vector<NThreading::TFuture<void>> waiters;
-            self->Wakeup = NThreading::NewPromise<void>();
+            if (!self->Wakeup.Initialized()) {
+                self->Wakeup = NThreading::NewPromise<void>();
+            }
             waiters.push_back(self->Wakeup.GetFuture());
             for (const auto& sub : self->SubSessions) {
                 waiters.emplace_back(sub.Session->WaitEvent());
             }
-            self->BlockedWait = NThreading::WaitAny(std::move(waiters));
+            self->BlockedWait = NThreading::NWait::WaitAny(
+                waiters, NThreading::TSubscriptionManager::Default(), TReadSessionWaitExecutor{});
             return self->BlockedWait;
         }
         return NThreading::MakeFuture();

@@ -1,0 +1,57 @@
+--- contrib/python/types-protobuf/google-stubs/protobuf/internal/well_known_types.pyi
++++ contrib/python/types-protobuf/google-stubs/protobuf/internal/well_known_types.pyi
+@@ -87,7 +87,7 @@
+     def items(self) -> list[tuple[str, _StructValue]]: ...
+     def get_or_create_list(self, key: str) -> struct_pb2.ListValue: ...
+     def get_or_create_struct(self, key: str) -> struct_pb2.Struct: ...
+-    def update(self, dictionary: SupportsItems[str, _StructValueArg]) -> None: ...
++    def update(self, dictionary: SupportsItems[str, _StructValueArg] | Struct) -> None: ...
+ 
+ class ListValue:
+     __slots__: tuple[str, ...] = ()
+--- contrib/python/types-protobuf/google-stubs/_upb/_message.pyi
++++ contrib/python/types-protobuf/google-stubs/_upb/_message.pyi
+@@ -165,6 +165,7 @@
+     is_packed: bool
+     is_repeated: bool
+     is_required: bool
++    label: int
+     json_name: str
+     message_type: Descriptor | None
+     name: str
+--- contrib/python/types-protobuf/google-stubs/protobuf/json_format.pyi
++++ contrib/python/types-protobuf/google-stubs/protobuf/json_format.pyi
+@@ -1,5 +1,6 @@
+-from typing import Any, TypeVar
++from typing import Any, TypeVar, overload
+ 
++from google.protobuf import struct_pb2
+ from google.protobuf.descriptor_pool import DescriptorPool
+ from google.protobuf.message import Message
+ 
+@@ -21,6 +22,16 @@
+     float_precision: int | None = None,
+     ensure_ascii: bool = True,
+ ) -> str: ...
++@overload
++def MessageToDict(
++    message: struct_pb2.Value,
++    including_default_value_fields: bool = False,
++    preserving_proto_field_name: bool = False,
++    use_integers_for_enums: bool = False,
++    descriptor_pool: DescriptorPool | None = None,
++    float_precision: int | None = None,
++) -> Any: ...
++@overload
+ def MessageToDict(
+     message: Message,
+     including_default_value_fields: bool = False,
+@@ -37,7 +48,7 @@
+     max_recursion_depth: int = 100,
+ ) -> _MessageT: ...
+ def ParseDict(
+-    js_dict: dict[str, Any],
++    js_dict: Any,
+     message: _MessageT,
+     ignore_unknown_fields: bool = False,
+     descriptor_pool: DescriptorPool | None = None,

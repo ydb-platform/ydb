@@ -112,14 +112,14 @@ private:
     }
 
     void Finish(const TActorContext& ctx, bool success, TString error) {
-        auto result = THolder<TEvQpCacheTestResult>(NActors::NewEvent<TEvQpCacheTestResult>());
+        auto result = NActors::MakeEventUnique<TEvQpCacheTestResult>();
         result->Success = success;
         result->ProbeFoundEmptyCache = ProbeFoundEmptyCache;
         result->EmptyResults = EmptyResults;
         result->ReadyNotifications = ReadyNotifications;
         result->Error = std::move(error);
         result->Qps = std::move(Qps);
-        Send(Edge, result.Release());
+        Send(Edge, result.release());
         Die(ctx);
     }
 

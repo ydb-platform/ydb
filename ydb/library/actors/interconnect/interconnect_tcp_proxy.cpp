@@ -1402,10 +1402,10 @@ namespace NActors {
             }
         }
 
-        auto response = THolder<TEvStats>(NActors::NewEvent<TEvStats>());
+        auto response = NActors::MakeEventUnique<TEvStats>();
         response->PeerNodeId = PeerNodeId;
         response->ProxyStats = std::move(stats);
-        Send(ev->Sender, response.Release());
+        Send(ev->Sender, response.release());
     }
 
     void TInterconnectProxyTCP::HandleTerminate() {

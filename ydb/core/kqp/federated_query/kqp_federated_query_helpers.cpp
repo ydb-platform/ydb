@@ -479,7 +479,7 @@ NThreading::TFuture<NFq::TExternalObjectKindResult> GetExternalObjectKind(
             federatedQuerySetup ? federatedQuerySetup->CredentialsFactory : nullptr,
             source.GetLocation(), databaseName, source.IsTlsEnabled(),
             source.ComposeStructuredTokenJson(), CanonizePath(databaseName + "/" + *externalPath),
-            routing == EYdbDataSourceRouting::Ydb,
+            /* requireMessageStream */ routing == EYdbDataSourceRouting::Ydb,
             [actorSystem = NActors::TActivationContext::ActorSystem()](const TString& message, const TString& issues) {
                 YDB_LOG_WARN_CTX(*actorSystem, message, {"issues", issues});
             });

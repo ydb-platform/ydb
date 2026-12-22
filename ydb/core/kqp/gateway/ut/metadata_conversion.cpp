@@ -155,6 +155,29 @@ TEST(MetadataConversion, ExternalTableEnrichmentIsOneWay) {
     EXPECT_EQ(table.GetDataSourcePath(), "updated-source");
 }
 
+TEST(MetadataConversion, ConnectorDatabaseSkipsObjectKindLookup) {
+    NKikimrSchemeOp::TExternalDataSourceDescription description;
+    description.SetSourceType("Ydb");
+    description.MutableAuth()->MutableNone();
+    (*description.MutableProperties()->mutable_properties())["database_name"] = "test_db";
+    const auto source = NYql::TExternalDataSource::CreateFromDescription(description, "source-path");
+    std::optional<NKqp::TKqpFederatedQuerySetup> setup(std::in_place);
+    const TMaybe<TString> path = TString("table");
+
+    EXPECT_FALSE(NKqp::RequiresExternalObjectKindContext(setup, source, Nothing(), true));
+    EXPECT_TRUE(NKqp::RequiresExternalObjectKindContext(setup, source, path, true));
+    auto* connector = setup->GenericGatewayConfig.AddConnectors();
+    connector->AddDatabaseNames("other_db");
+    EXPECT_TRUE(NKqp::RequiresExternalObjectKindContext(setup, source, path, true));
+    connector->AddDatabaseNames("test_db");
+    EXPECT_FALSE(NKqp::RequiresExternalObjectKindContext(setup, source, path, true));
+    EXPECT_TRUE(NKqp::RequiresExternalObjectKindContext(setup, source, path, false));
+
+    const auto result = NKqp::GetExternalObjectKind(setup, source, path, true, nullptr, {}).GetValueSync();
+    EXPECT_FALSE(result.Kind);
+    EXPECT_TRUE(result.Issues.Empty());
+}
+
 TEST(MetadataConversion, ObjectKindCanOnlyBeInitializedOnceForYdbSource) {
     NKikimrSchemeOp::TAuth auth;
     auth.MutableNone();

@@ -19,6 +19,7 @@
 #include <ydb/library/wilson_ids/wilson.h>
 #include <yql/essentials/utils/signals/utils.h>
 
+#include <exception>
 #include <memory>
 #include <type_traits>
 
@@ -1095,6 +1096,7 @@ NThreading::TFuture<TTableMetadataResult> TKqpTableMetadataLoader::LoadTableMeta
                                 externalDataSourceMetadata.SetStatus(NYql::YqlStatusFromYdbStatus(objectDescription.Status));
                             } else {
                                 try {
+                                    YQL_ENSURE(externalDataSourceMetadata.Metadata);
                                     externalDataSourceMetadata.Metadata->ExternalDataSource()
                                         .InitSecretValues(objectDescription.SecretValues);
                                 } catch (const std::exception& exception) {
@@ -1182,26 +1184,40 @@ NThreading::TFuture<TTableMetadataResult> TKqpTableMetadataLoader::LoadTableMeta
                                 return;
                             }
 
-                            GetExternalObjectKind(locked->FederatedQuerySetup,
-                                externalDataSourceMetadata.Metadata->ExternalDataSource(), externalPath,
-                                resolveEntityInsideDataSource,
-                                locked->Config.Get(),
-                                settings.ExternalSourceFactory)
-                                .Subscribe([externalDataSourceMetadata, f = loadDynamicMetadata, promise] (const NThreading::TFuture<NFq::TExternalObjectKindResult>& future) mutable {
-                                    const auto value = future.GetValue();
+                            const auto& source = externalDataSourceMetadata.Metadata->ExternalDataSource();
+                            TFuture<NFq::TExternalObjectKindResult> objectKind;
+                            try {
+                                objectKind = GetExternalObjectKind(locked->FederatedQuerySetup, source, externalPath,
+                                    resolveEntityInsideDataSource, locked->Config.Get(), settings.ExternalSourceFactory);
+                            } catch (...) {
+                                objectKind = NThreading::MakeErrorFuture<NFq::TExternalObjectKindResult>(std::current_exception());
+                            }
+
+                            objectKind.Subscribe([externalDataSourceMetadata, loadDynamicMetadata, promise, isYdb = source.IsYdb()]
+                                (const TFuture<NFq::TExternalObjectKindResult>& future) mutable {
+                                try {
+                                    const auto& value = future.GetValue();
                                     if (!value.Issues.Empty()) {
                                         TTableMetadataResult result;
-                                        result.SetStatus(NYql::TIssuesIds::KIKIMR_BAD_REQUEST);
+                                        result.SetStatus(TIssuesIds::KIKIMR_BAD_REQUEST);
                                         result.AddIssues(value.Issues);
-                                        promise.SetValue(result);
+                                        promise.SetValue(std::move(result));
                                         return;
                                     }
-
                                     if (value.Kind) {
                                         externalDataSourceMetadata.Metadata->ExternalDataSource().InitObjectKind(*value.Kind);
                                     }
-                                    f(externalDataSourceMetadata);
-                                });
+                                } catch (const std::exception& error) {
+                                    NYql::TIssue issue(isYdb ? "Couldn't determine external YDB entity type" : "Could not determine YT object type");
+                                    issue.AddSubIssue(MakeIntrusive<NYql::TIssue>(error.what()));
+                                    TTableMetadataResult result;
+                                    result.SetStatus(TIssuesIds::KIKIMR_BAD_REQUEST);
+                                    result.AddIssue(issue);
+                                    promise.SetValue(std::move(result));
+                                    return;
+                                }
+                                loadDynamicMetadata(externalDataSourceMetadata);
+                            });
                         });
                         break;
                     }

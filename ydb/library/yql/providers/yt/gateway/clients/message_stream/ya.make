@@ -1,5 +1,9 @@
 LIBRARY()
-SRCS(yql_qyt_read_session.cpp yql_qyt_message_stream_client.cpp yql_yt_client.cpp)
+SRCS(
+    yql_qyt_message_stream_client.cpp
+    yql_qyt_read_session.cpp
+    yql_yt_client.cpp
+)
 PEERDIR(
     library/cpp/json
     ydb/library/yql/providers/abstract

@@ -198,8 +198,10 @@ namespace NInterconnect::NRdma {
             void Release() noexcept {
                 //TODO: remove this verify it is a bit expensive
                 Y_ABORT_UNLESS(static_cast<i64>(Lock.load() & UseCountMask) > 0);
-                //Just decrease use count, no need to be synchronized with other threads
-                Lock.fetch_sub(1, std::memory_order_relaxed);
+                // Order prior slot accesses before the chunk is reused. The next generation's
+                // TryAcquire() synchronizes with this release through the release sequence on Lock,
+                // which includes the reclaim CAS.
+                Lock.fetch_sub(1, std::memory_order_release);
             }
 
             //Return 0 in case of failure or last UseCount
@@ -491,11 +493,13 @@ namespace NInterconnect::NRdma {
     }
 
     std::optional<TRcBuf> IMemPool::AllocRcBuf(int size, ui32 flags) noexcept {
-        TIntrusivePtr<TMemRegion>  region = AllocImpl(size, flags);
+        IContiguousChunk::TPtr region = AllocImpl(size, flags);
         if (!region) {
             return {};
         }
-        return TRcBuf(region);
+        // The one-argument TRcBuf constructor copies the intrusive pointer when delegating.
+        const auto data = region->GetData();
+        return TRcBuf(std::move(region), data);
     }
 
     static NMonitoring::TDynamicCounterPtr MakeCounters(TDynamicCounters* counters) {
@@ -717,37 +721,36 @@ namespace NInterconnect::NRdma {
             TMemRegionPtr TryGetSlot() noexcept {
                 while (!Slots.empty()) {
                     auto it = Slots.begin();
-                    TIntrusivePtr<TMemRegion> slot = *it;
+                    const auto& slot = *it;
                     const TChunk* const curChunkPtr = slot->Chunk.Get();
                     const ui64 curGeneration = slot->Generation;
                     if (Y_LIKELY(slot->Chunk->TryAcquire(curGeneration))) {
-                        Slots.erase(it);
-                        return slot;
+                        auto node = Slots.extract(it);
+                        return std::move(node.value());
                     } else {
                         // Search for slots with same chunk and same (important!) generation to remove it from local cache
                         // The generation check is mandatory here because the cache can contain slots with same parent chunk but with different generation
                         // we need to delete only slots with generation we check in TryAcquire
                         while ((it != Slots.end()) && ((*it)->Chunk.Get() == curChunkPtr) && ((*it)->Generation == curGeneration)) {
-                            TIntrusivePtr<TMemRegion> stale = *it;
-                            it = Slots.erase(it);
-                            stale->Chunk.Reset();
+                            auto stale = Slots.extract(it++);
+                            stale.value()->Chunk.Reset();
                         }
                     }
                 }
                 return nullptr;
             }
             void PutSlot(TIntrusivePtr<TMemRegion> slot) noexcept {
-                Slots.insert(slot);
+                Slots.insert(std::move(slot));
             }
             TMemRegcontainer::iterator PutSlot(TIntrusivePtr<TMemRegion> slot, TMemRegcontainer::iterator hint) noexcept {
-                return Slots.insert(hint, slot);
+                return Slots.insert(hint, std::move(slot));
             }
             TMemRegcontainer::iterator FindHint(const TChunkPtr& p) noexcept {
                 return Slots.find(p);
             }
             void PutSlotsBatch(std::list<TIntrusivePtr<TMemRegion>>&& slots) noexcept {
                 for (auto& x : slots) {
-                    PutSlot(x);
+                    PutSlot(std::move(x));
                 }
             }
             std::list<TIntrusivePtr<TMemRegion>> GetSlotsBatch(ui32 batchSize) {
@@ -755,8 +758,9 @@ namespace NInterconnect::NRdma {
                 std::list<TIntrusivePtr<TMemRegion>> res;
                 auto it = Slots.begin();
                 for (size_t i = 0; i < batchSize; i++) {
-                    res.insert(res.end(), *it);
-                    it = Slots.erase(it);
+                    res.emplace_back();
+                    auto node = Slots.extract(it++);
+                    res.back() = std::move(node.value());
                 }
                 return res;
             }
@@ -866,7 +870,7 @@ namespace NInterconnect::NRdma {
                     //TODO: Use Y_DEBUG_ABORT_UNLESS instead
                     Y_ABORT_UNLESS(generation == chunk->GetGeneration());
                     x->Generation = generation;
-                    it = chain.PutSlot(x, it);
+                    it = chain.PutSlot(std::move(x), it);
                 }
                 return true;
             }

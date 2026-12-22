@@ -313,9 +313,9 @@ class TRowDispatcher: public TActorBootstrapped<TRowDispatcher> {
             if (state.Connected) {
                 return;
             }
-            auto connectEvent = THolder<NActors::TEvInterconnect::TEvConnectNode>(NActors::NewEvent<NActors::TEvInterconnect::TEvConnectNode>());
+            auto connectEvent = NActors::MakeEventUnique<NActors::TEvInterconnect::TEvConnectNode>();
             auto proxyId = NActors::TActivationContext::InterconnectProxy(nodeId);
-            NActors::TActivationContext::Send(NActors::IEventHandle::Create(proxyId, SelfId, connectEvent.Release(), 0, 0));
+            NActors::TActivationContext::Send(NActors::IEventHandle::Create(proxyId, SelfId, connectEvent.release(), 0, 0));
         }
 
         bool GetNodeConnected(ui32 nodeId) {
@@ -344,9 +344,9 @@ class TRowDispatcher: public TActorBootstrapped<TRowDispatcher> {
                 return true;
             }
             state.RetryScheduled = true;
-            auto ev = THolder<TEvPrivate::TEvTryConnect>(NActors::NewEvent<TEvPrivate::TEvTryConnect>(nodeId));
+            auto ev = NActors::MakeEventUnique<TEvPrivate::TEvTryConnect>(nodeId);
             auto delay = state.RetryState->GetNextDelay();
-            NActors::TActivationContext::Schedule(delay, NActors::IEventHandle::Create(SelfId, SelfId, ev.Release()));
+            NActors::TActivationContext::Schedule(delay, NActors::IEventHandle::Create(SelfId, SelfId, ev.release()));
             return false;
         }
 

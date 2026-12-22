@@ -43,7 +43,7 @@ using NMetadata::NProvider::TEvTrackOperationCompletion;
 using NMetadata::NProvider::TEvTrackOperationFinished;
 
 THolder<TEvTrackOperationCompletion> CopyTracking(const TEvTrackOperationCompletion& request) {
-    auto result = THolder<TEvTrackOperationCompletion>(NActors::NewEvent<TEvTrackOperationCompletion>());
+    auto result = THolder(NActors::NewEvent<TEvTrackOperationCompletion>());
     result->SetDatabase(request.GetDatabase());
     result->SetDatabaseId(request.GetDatabaseId());
     result->SetTypeId(request.GetTypeId());
@@ -162,7 +162,7 @@ struct TContinuationTest {
 
     TActorId StartOnNode(const TString& query, ui32 node) {
         const auto edge = Runtime.AllocateEdgeActor(node);
-        auto request = THolder<TEvKqp::TEvQueryRequest>(NActors::NewEvent<TEvKqp::TEvQueryRequest>());
+        auto request = NActors::MakeEventUnique<TEvKqp::TEvQueryRequest>();
         ActorIdToProto(edge, request->Record.MutableRequestActorId());
         request->Record.MutableRequest()->SetAction(NKikimrKqp::QUERY_ACTION_EXECUTE);
         request->Record.MutableRequest()->SetType(NKikimrKqp::QUERY_TYPE_SQL_GENERIC_QUERY);
@@ -171,7 +171,7 @@ struct TContinuationTest {
         NACLib::TUserToken token(BUILTIN_ACL_ROOT, TVector<NACLib::TSID>{});
         token.SaveSerializationInfo();
         request->Record.SetUserToken(token.GetSerializedToken());
-        Runtime.Send(IEventHandle::Create(MakeKqpProxyID(Runtime.GetNodeId(node)), edge, request.Release()), node);
+        Runtime.Send(IEventHandle::Create(MakeKqpProxyID(Runtime.GetNodeId(node)), edge, request.release()), node);
         return edge;
     }
 
@@ -270,7 +270,7 @@ struct TContinuationTest {
         // Simulate owner loss without running operation cleanup or acknowledging the client.
         UNIT_ASSERT(Runtime.FindActor(owner));
         const auto node = owner.NodeId() - Runtime.GetFirstNodeId();
-        Runtime.Send(IEventHandle::Create(owner, Runtime.AllocateEdgeActor(node), NActors::NewEvent<TEvents::TEvResumeRunnable>(new TOwnerCrash()),
+        Runtime.Send(new IEventHandle(owner, Runtime.AllocateEdgeActor(node), new TEvents::TEvResumeRunnable(new TOwnerCrash()),
                          TEvents::TEvResumeRunnable::EventFlags), node);
         WaitFor("operation owner unregistered", [&] {
             return !Runtime.FindActor(owner);
@@ -2136,7 +2136,7 @@ Y_UNIT_TEST_SUITE(KqpStreamingOperationContinuation) {
         f.Runtime.SetFastSimulatedTime(false);
         const auto setSecure = [&](bool secure) {
             f.Runtime.GetAppData().FeatureFlags.SetEnableSecureScriptExecutions(secure);
-            f.Runtime.Send(MakeKqpProxyID(f.Runtime.GetNodeId()), f.Runtime.AllocateEdgeActor(), NActors::NewEvent<TEvFeatureFlags::TEvChanged>());
+            f.Runtime.Send(MakeKqpProxyID(f.Runtime.GetNodeId()), f.Runtime.AllocateEdgeActor(), new TEvFeatureFlags::TEvChanged());
         };
         setSecure(false);
         f.Exec(f.CreateQuery());

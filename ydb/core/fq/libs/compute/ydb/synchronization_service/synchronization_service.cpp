@@ -536,9 +536,8 @@ private:
         for (const auto& connection : Connections) {
             FederatedQuery::CreateConnectionRequest proto;
             *proto.mutable_content() = connection.second.content();
-            TEvControlPlaneProxy::TEvCreateConnectionRequest::TPtr request =
-                (NActors::TEventHandle<TEvControlPlaneProxy::TEvCreateConnectionRequest>*)IEventHandle::Create(
-                    SelfId(), SelfId(), NActors::NewEvent<TEvControlPlaneProxy::TEvCreateConnectionRequest>(TString{}, proto, TString{}, TString{}, TVector<TString>{}));
+            auto request = IEventHandle::Downcast<TEvControlPlaneProxy::TEvCreateConnectionRequest>(IEventHandle::Create(
+                    SelfId(), SelfId(), NActors::NewEvent<TEvControlPlaneProxy::TEvCreateConnectionRequest>(TString{}, proto, TString{}, TString{}, TVector<TString>{})));
 
             request.Get()->Get()->YDBClient = Client;
             request.Get()->Get()->ComputeDatabase = ComputeDatabase;
@@ -556,9 +555,8 @@ private:
         for (const auto& binding : Bindings) {
             FederatedQuery::CreateBindingRequest proto;
             *proto.mutable_content() = binding.second.content();
-            TEvControlPlaneProxy::TEvCreateBindingRequest::TPtr request =
-                (NActors::TEventHandle<TEvControlPlaneProxy::TEvCreateBindingRequest>*)IEventHandle::Create(
-                    SelfId(), SelfId(), NActors::NewEvent<TEvControlPlaneProxy::TEvCreateBindingRequest>(TString{}, proto, TString{}, TString{}, TVector<TString>{}));
+            auto request = IEventHandle::Downcast<TEvControlPlaneProxy::TEvCreateBindingRequest>(IEventHandle::Create(
+                    SelfId(), SelfId(), NActors::NewEvent<TEvControlPlaneProxy::TEvCreateBindingRequest>(TString{}, proto, TString{}, TString{}, TVector<TString>{})));
 
             request.Get()->Get()->YDBClient = Client;
             request.Get()->Get()->ComputeDatabase = ComputeDatabase;
@@ -602,9 +600,9 @@ private:
             {"pageToken", PageToken});
         auto request = CreateListRequest<FederatedQuery::ListConnectionsRequest>(PageToken);
         TPermissions permissions = CreateSuperUserPermissions();
-        std::unique_ptr<TEvControlPlaneStorage::TEvListConnectionsRequest> event{ NActors::NewEvent<TEvControlPlaneStorage::TEvListConnectionsRequest>(
+        auto event = NActors::MakeEventUnique<TEvControlPlaneStorage::TEvListConnectionsRequest>(
             Scope, request, "internal@user", "internal@token", TString{}, permissions, Nothing(), nullptr,
-            FederatedQuery::Internal::ComputeDatabaseInternal{}) };
+            FederatedQuery::Internal::ComputeDatabaseInternal{});
         event->ExtractSensitiveFields = true;
         Send(ControlPlaneStorageServiceActorId(), event.release());
     }
@@ -615,9 +613,9 @@ private:
             {"pageToken", PageToken});
         auto request = CreateListRequest<FederatedQuery::ListBindingsRequest>(PageToken);
         TPermissions permissions = CreateSuperUserPermissions();
-        std::unique_ptr<TEvControlPlaneStorage::TEvListBindingsRequest> event{ NActors::NewEvent<TEvControlPlaneStorage::TEvListBindingsRequest>(
+        auto event = NActors::MakeEventUnique<TEvControlPlaneStorage::TEvListBindingsRequest>(
             Scope, request, "internal@user", "internal@token", TString{}, permissions, Nothing(), nullptr,
-            FederatedQuery::Internal::ComputeDatabaseInternal{}) };
+            FederatedQuery::Internal::ComputeDatabaseInternal{});
         event->ExtractSensitiveFields = true;
         Send(ControlPlaneStorageServiceActorId(), event.release());
     }
@@ -642,9 +640,9 @@ private:
         FederatedQuery::DescribeBindingRequest request;
         request.set_binding_id(bindingId);
         TPermissions permissions = CreateSuperUserPermissions();
-        std::unique_ptr<TEvControlPlaneStorage::TEvDescribeBindingRequest> event{ NActors::NewEvent<TEvControlPlaneStorage::TEvDescribeBindingRequest>(
+        auto event = NActors::MakeEventUnique<TEvControlPlaneStorage::TEvDescribeBindingRequest>(
             Scope, request, "internal@user", "internal@token", TString{}, permissions, Nothing(), nullptr,
-            FederatedQuery::Internal::ComputeDatabaseInternal{}) };
+            FederatedQuery::Internal::ComputeDatabaseInternal{});
         event->ExtractSensitiveFields = true;
         Send(ControlPlaneStorageServiceActorId(), event.release());
     }
@@ -684,8 +682,8 @@ private:
                 break;
             case NConfig::TYdbComputeControlPlane::kCms:
             case NConfig::TYdbComputeControlPlane::kYdbcp:
-                std::unique_ptr<TEvControlPlaneStorage::TEvModifyDatabaseRequest> event{ NActors::NewEvent<TEvControlPlaneStorage::TEvModifyDatabaseRequest>(
-                    CloudId, Scope ) };
+                auto event = NActors::MakeEventUnique<TEvControlPlaneStorage::TEvModifyDatabaseRequest>(
+                    CloudId, Scope );
                 event->Synchronized = true;
                 if (WorkloadManagerConfig.GetEnable()) {
                     event->WorkloadManagerSynchronized = true;

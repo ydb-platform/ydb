@@ -252,7 +252,7 @@ private:
     }
 
     void StartScriptQuery() {
-        auto event = THolder<NKikimr::NKqp::TEvKqp::TEvScriptRequest>(NActors::NewEvent<NKikimr::NKqp::TEvKqp::TEvScriptRequest>());
+        auto event = NActors::MakeEventUnique<NKikimr::NKqp::TEvKqp::TEvScriptRequest>();
         event->Record.SetUserToken(NACLib::TUserToken("", BUILTIN_ACL_ROOT, {}).SerializeAsString());
 
         auto request = event->Record.MutableRequest();
@@ -261,7 +261,7 @@ private:
         request->SetAction(NKikimrKqp::EQueryAction::QUERY_ACTION_EXECUTE);
         request->SetDatabase(Settings_.Database);
 
-        Send(NKikimr::NKqp::MakeKqpProxyID(SelfId().NodeId()), event.Release());
+        Send(NKikimr::NKqp::MakeKqpProxyID(SelfId().NodeId()), event.release());
     }
 
     void Retry(const TString& message, bool shortRetry) {

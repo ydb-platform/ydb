@@ -67,8 +67,7 @@ public:
         auto forwardRequest = NActors::MakeEventUnique<TEvPrivate::TEvSelfCheckRequest>();
         forwardRequest->Request.set_return_verbose_status(true);
         SetYdbRequestToken(*forwardRequest, CredentialsProvider->GetAuthInfo());
-        TEvPrivate::TEvSelfCheckRequest::TPtr forwardEvent =
-            (NActors::TEventHandle<TEvPrivate::TEvSelfCheckRequest>*)IEventHandle::Create(SelfId(), SelfId(), forwardRequest.release(), 0, Cookie);
+        auto forwardEvent = IEventHandle::Downcast<TEvPrivate::TEvSelfCheckRequest>(IEventHandle::Create(SelfId(), SelfId(), forwardRequest.release(), 0, Cookie));
         MakeCall<TSelfCheckGrpcRequest>(std::move(forwardEvent));
         Requests[Cookie++] = ev;
     }

@@ -568,7 +568,7 @@ Y_UNIT_TEST_SUITE(KqpWorkloadServiceQuerySessions) {
         auto secondSession = client.CreateSession().GetValueSync().GetSession();
 
         auto sendQuery = [&](const TString& sessionId, const TString& query, TActorId actor, ui64 cookie, bool report = true) {
-            auto event = THolder<NKqp::TEvKqp::TEvQueryRequest>(NActors::NewEvent<NKqp::TEvKqp::TEvQueryRequest>());
+            auto event = NActors::MakeEventUnique<NKqp::TEvKqp::TEvQueryRequest>();
             event->Record.SetUserToken(NACLib::TUserToken("", "user@" BUILTIN_SYSTEM_DOMAIN, {}).SerializeAsString());
             auto* request = event->Record.MutableRequest();
             request->SetSessionId(sessionId);
@@ -581,7 +581,7 @@ Y_UNIT_TEST_SUITE(KqpWorkloadServiceQuerySessions) {
             request->SetReportWmStateChanges(report);
             request->MutableTxControl()->mutable_begin_tx()->mutable_serializable_read_write();
             request->MutableTxControl()->set_commit_tx(true);
-            runtime.Send(IEventHandle::Create(proxy, actor, event.Release(), 0, cookie));
+            runtime.Send(IEventHandle::Create(proxy, actor, event.release(), 0, cookie));
         };
         auto checkState = [&](ISessionUpdater::EState state, ui64 cookie) {
             auto event = runtime.GrabEdgeEvent<TEvWmStateChanged>(sender, FUTURE_WAIT_TIMEOUT);

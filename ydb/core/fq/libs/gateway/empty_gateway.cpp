@@ -60,7 +60,7 @@ public:
         params.SetSession(sessionId);
 
         auto result = NThreading::NewPromise<NYql::IDqGateway::TResult>();
-        auto event = THolder<TEvents::TEvGraphParams>(NActors::NewEvent<TEvents::TEvGraphParams>(params));
+        auto event = THolder(NActors::NewEvent<TEvents::TEvGraphParams>(params));
         event->IsEvaluation =
             FromString<bool>(queryParams.Value("Evaluation", "false")) || FromString<bool>(queryParams.Value("Precompute", "false"));
 

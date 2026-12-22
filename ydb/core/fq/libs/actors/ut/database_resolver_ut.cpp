@@ -141,7 +141,7 @@ Y_UNIT_TEST_SUITE(TDatabaseResolverTests) {
         }
 
         bootstrap.Send(IEventHandle::Create(processorActorId, bootstrap.HttpProxy,
-            NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingResponse>(httpOutgoingRequest->Request, httpIncomingResponse.release(), error)));
+            NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingResponse>(httpOutgoingRequest->Request, NHttp::THttpIncomingResponsePtr(httpIncomingResponse.release()), error)));
 
         NYql::TDatabaseResolverResponse::TDatabaseDescriptionMap result;
         if (status == "200") {
@@ -484,7 +484,7 @@ Y_UNIT_TEST_SUITE(TDatabaseResolverTests) {
         response1->Body = R"({"message":"Database not found"})";
 
         bootstrap.Send(IEventHandle::Create(processorActorId, bootstrap.HttpProxy,
-            NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingResponse>(httpOutgoingRequest1->Request, response1.release(), "")));
+            NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingResponse>(httpOutgoingRequest1->Request, NHttp::THttpIncomingResponsePtr(response1.release()), "")));
 
         auto response2 = std::make_unique<NHttp::THttpIncomingResponse>(nullptr);
         response2->Status = "200";
@@ -492,7 +492,7 @@ Y_UNIT_TEST_SUITE(TDatabaseResolverTests) {
             R"({"endpoint":"grpcs://ydb.serverless.yandexcloud.net:2135/?database=/ru-central1/b1g7jdjqd07qg43c4fmp/etn021us5r9rhld1vgbh"})";
 
         bootstrap.Send(IEventHandle::Create(processorActorId, bootstrap.HttpProxy,
-            NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingResponse>(httpOutgoingRequest2->Request, response2.release(), "")));
+            NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingResponse>(httpOutgoingRequest2->Request, NHttp::THttpIncomingResponsePtr(response2.release()), "")));
 
         NYql::TDatabaseResolverResponse::TDatabaseDescriptionMap result;
         result[requestIdAndDatabaseType2] =

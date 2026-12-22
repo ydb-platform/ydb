@@ -112,9 +112,9 @@ bool TRetryEventsQueue::Heartbeat() {
 }
 
 void TRetryEventsQueue::Connect() {
-    auto connectEvent = THolder<TEvInterconnect::TEvConnectNode>(NActors::NewEvent<TEvInterconnect::TEvConnectNode>());
+    auto connectEvent = NActors::MakeEventUnique<TEvInterconnect::TEvConnectNode>();
     auto proxyId = TActivationContext::InterconnectProxy(RecipientId.NodeId());
-    TActivationContext::Send(IEventHandle::Create(proxyId, SenderId, connectEvent.Release(), 0, 0));
+    TActivationContext::Send(IEventHandle::Create(proxyId, SenderId, connectEvent.release(), 0, 0));
 }
 
 void TRetryEventsQueue::Unsubscribe() {

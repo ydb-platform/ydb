@@ -136,7 +136,7 @@ struct TFixture {
     }
 
     void ReplyNavigation(TEvTxProxySchemeCache::TEvNavigateKeySet::TPtr ev) {
-        Runtime.Send(IEventHandle::Create(Actor, Cache, NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(ev->Get()->Request.Release())));
+        Runtime.Send(IEventHandle::Create(Actor, Cache, NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(TAutoPtr(ev->Get()->Request.Release()))));
     }
 
     static void Allow(TNavigate::TEntry& entry, ui32 access = NACLib::CreateTable | NACLib::AlterSchema) {
@@ -255,8 +255,8 @@ Y_UNIT_TEST_SUITE(StreamingQuerySchemeTransaction) {
             f.Allocate();
             f.Proposal();
         }
-        f.Runtime.Send(IEventHandle::Create(
-            f.Actor, f.Client, NActors::NewEvent<TEvents::TEvResumeRunnable>(new TInvokeExceptionHandler()), TEvents::TEvResumeRunnable::EventFlags));
+        f.Runtime.Send(new IEventHandle(
+            f.Actor, f.Client, new TEvents::TEvResumeRunnable(new TInvokeExceptionHandler()), TEvents::TEvResumeRunnable::EventFlags));
         const auto response = f.Response(TStatus::ExecError, NKikimrScheme::StatusSchemeError);
         UNIT_ASSERT_STRING_CONTAINS(response->Get()->Record.GetSchemeShardReason(), "Unhandled exception: injected failure");
         UNIT_ASSERT_VALUES_EQUAL(f.Trackers, 0);

@@ -329,7 +329,7 @@ public:
                 {"serviceAccountId", ServiceAccountId},
                 {"permission", Permission});
 
-        auto request = THolder<NCloud::TEvAccessService::TEvAuthorizeRequest>(NActors::NewEvent<NCloud::TEvAccessService::TEvAuthorizeRequest>());
+        auto request = THolder(NActors::NewEvent<NCloud::TEvAccessService::TEvAuthorizeRequest>());
         request->Request.set_permission(Permission);
         auto& resourcePath = *request->Request.add_resource_path();
         resourcePath.set_type("iam.serviceAccount");

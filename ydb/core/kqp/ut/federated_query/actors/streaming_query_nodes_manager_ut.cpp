@@ -28,7 +28,7 @@ void InjectLookupFailure(TTestActorRuntime& runtime, TActorId target) {
 }
 
 void InjectReadyState(TTestActorRuntime& runtime, TActorId target, const TVector<ui32>& nodeIds) {
-    auto event = THolder<NFq::TEvCheckpointCoordinator::TEvReadyState>(NActors::NewEvent<NFq::TEvCheckpointCoordinator::TEvReadyState>());
+    auto event = THolder(NActors::NewEvent<NFq::TEvCheckpointCoordinator::TEvReadyState>());
     for (ui64 taskId = 0; taskId < nodeIds.size(); ++taskId) {
         event->Tasks.push_back({
             .Id = taskId,

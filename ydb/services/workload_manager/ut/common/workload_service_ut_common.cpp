@@ -540,7 +540,7 @@ public:
 
     void ContinueQueryExecution(const TQueryRunnerResultAsync& query) const override {
         auto promise = NewPromise();
-        GetRuntime()->Send(query.QueryRunnerActor, query.EdgeActor, NActors::NewEvent<TEvQueryRunner::TEvContinueExecution>(promise));
+        GetRuntime()->Send(query.QueryRunnerActor, query.EdgeActor, new TEvQueryRunner::TEvContinueExecution(promise));
         promise.GetFuture().GetValue(FUTURE_WAIT_TIMEOUT);
     }
 
@@ -877,7 +877,7 @@ void WaitForClassifierPropagation(TTestActorRuntime& runtime, ui32 nodeIndex, co
     const TActorId edgeActor = runtime.AllocateEdgeActor(nodeIndex);
 
     runtime.Send(NMetadata::NProvider::MakeServiceId(nodeId), edgeActor,
-        NActors::NewEvent<NMetadata::NProvider::TEvAskSnapshot>(std::make_shared<TResourcePoolClassifierSnapshotsFetcher>()), nodeIndex);
+        new NMetadata::NProvider::TEvAskSnapshot(std::make_shared<TResourcePoolClassifierSnapshotsFetcher>()), nodeIndex);
 
     const auto response = runtime.GrabEdgeEvent<NMetadata::NProvider::TEvRefreshSubscriberData>(edgeActor, FUTURE_WAIT_TIMEOUT);
     UNIT_ASSERT_C(response, "Timed out waiting for resource pool classifier snapshot refresh");
@@ -894,11 +894,11 @@ void WaitForClassifierPropagation(TTestActorRuntime& runtime, ui32 nodeIndex, co
                     continue;
                 }
                 found = true;
-                runtime.Send(MakeServiceId(nodeId), edgeActor, NActors::NewEvent<TEvSubscribeOnPoolChanges>(databaseId, poolId), nodeIndex);
+                runtime.Send(MakeServiceId(nodeId), edgeActor, new TEvSubscribeOnPoolChanges(databaseId, poolId), nodeIndex);
                 const auto pool = runtime.GrabEdgeEvent<TEvUpdatePoolInfo>(edgeActor, FUTURE_WAIT_TIMEOUT);
                 UNIT_ASSERT_C(pool && pool->Get()->Config, "Failed to load resource pool " << poolId);
                 runtime.Send(MakeWorkloadManagerStateActorId(nodeId), edgeActor,
-                    NActors::NewEvent<TEvUpdatePoolInfo>(databaseId, poolId, pool->Get()->Config, pool->Get()->SecurityObject), nodeIndex);
+                    new TEvUpdatePoolInfo(databaseId, poolId, pool->Get()->Config, pool->Get()->SecurityObject), nodeIndex);
                 break;
             }
         }
@@ -906,7 +906,7 @@ void WaitForClassifierPropagation(TTestActorRuntime& runtime, ui32 nodeIndex, co
     }
 
     runtime.Send(MakeWorkloadManagerStateActorId(nodeId), edgeActor,
-        NActors::NewEvent<NMetadata::NProvider::TEvRefreshSubscriberData>(response->Get()->GetSnapshot()), nodeIndex);
+        new NMetadata::NProvider::TEvRefreshSubscriberData(response->Get()->GetSnapshot()), nodeIndex);
 }
 
 }   // namespace NKikimr::NWorkloadManager

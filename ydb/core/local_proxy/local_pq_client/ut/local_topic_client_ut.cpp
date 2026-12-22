@@ -24,7 +24,7 @@ public:
         const auto sender = runtime.AllocateEdgeActor();
         const auto dispatcher = NConsole::MakeConfigsDispatcherID(runtime.GetNodeId());
         constexpr auto kind = NKikimrConsole::TConfigItem::ResourcePathPrefixMappingItem;
-        runtime.Send(dispatcher, sender, NActors::NewEvent<NConsole::TEvConfigsDispatcher::TEvSetConfigSubscriptionRequest>(kind));
+        runtime.Send(dispatcher, sender, new NConsole::TEvConfigsDispatcher::TEvSetConfigSubscriptionRequest(kind));
 
         auto configure = MakeHolder<NConsole::TEvConsole::TEvConfigureRequest>();
         auto* item = configure->Record.AddActions()->MutableAddConfigItem()->MutableConfigItem();
@@ -47,7 +47,7 @@ public:
         runtime.Send(new IEventHandle(
             notification->Sender, sender, new NConsole::TEvConsole::TEvConfigNotificationResponse(update->Record), 0, notification->Cookie));
         // The dispatcher must enqueue the update to every proxy before the SDK request.
-        runtime.Send(dispatcher, sender, NActors::NewEvent<NConsole::TEvConfigsDispatcher::TEvGetConfigRequest>(kind));
+        runtime.Send(dispatcher, sender, new NConsole::TEvConfigsDispatcher::TEvGetConfigRequest(kind));
         runtime.GrabEdgeEventRethrow<NConsole::TEvConfigsDispatcher::TEvGetConfigResponse>(sender, TEST_TIMEOUT);
         UNIT_ASSERT_VALUES_EQUAL(TopicClient->DescribeTopic(TOPIC_PATH).GetValue(TEST_TIMEOUT).GetStatus(), EStatus::SCHEME_ERROR);
     }

@@ -131,17 +131,15 @@ struct TInputRepeatability {
 // Summarize the original expression DAG, caching each node's subtree properties.
 // Keep scalar nondeterminism separate from row production: a shared RandomNumber
 // node alone does not imply that two statements share the same input rows.
-TInputRepeatability AnalyzeInputRepeatability(const TExprNode* node, THashMap<const TExprNode*, TInputRepeatability>& memo) {
+TInputRepeatability AnalyzeInputRepeatability(const TExprNode* node, THashMap<const TExprNode*, TInputRepeatability>& memo,
+    TUdfDeterminism& udfs) {
     if (const auto it = memo.find(node); it != memo.end()) {
         return it->second;
     }
-    // Match the conservative treatment of opaque functions used by logical
-    // subtree copying. Sequencers also must not be evaluated independently.
     TInputRepeatability result;
-    result.HasNonRepeatableExpression = TCoNonDeterministicBase::Match(node) || TKqlSequencer::Match(node)
-        || node->IsCallable({"Udf", "ScriptUdf", "SqlCall"});
+    result.HasNonRepeatableExpression = !IsRepeatableNode(*node, udfs);
     for (const auto& child : node->Children()) {
-        const auto childInfo = AnalyzeInputRepeatability(child.Get(), memo);
+        const auto childInfo = AnalyzeInputRepeatability(child.Get(), memo, udfs);
         result.HasNonRepeatableExpression |= childInfo.HasNonRepeatableExpression;
         result.HasNonRepeatableProducer |= childInfo.HasNonRepeatableProducer;
     }
@@ -160,7 +158,7 @@ TInputRepeatability AnalyzeInputRepeatability(const TExprNode* node, THashMap<co
 // same random row producer, they can consequently store different generated keys.
 // Reject shared non-repeatable inputs involving an effect while compiling, so
 // fallback can retry the whole query with the legacy optimizer before execution.
-void CheckSharedNonRepeatableInputs(const TExprNode::TPtr& input) {
+void CheckSharedNonRepeatableInputs(const TExprNode::TPtr& input, TUdfDeterminism& udfs) {
     TVector<std::pair<const TExprNode*, bool>> roots;
     bool hasEffects = false;
     for (const auto query : TKqlQueryList(input)) {
@@ -196,7 +194,7 @@ void CheckSharedNonRepeatableInputs(const TExprNode::TPtr& input) {
             const auto [it, inserted] = owners.emplace(node, rootIndex);
             if (!inserted) {
                 if (it->second != rootIndex && (roots[it->second].second || roots[rootIndex].second)) {
-                    Y_ENSURE(!AnalyzeInputRepeatability(node, nonRepeatable).HasNonRepeatableProducer,
+                    Y_ENSURE(!AnalyzeInputRepeatability(node, nonRepeatable, udfs).HasNonRepeatableProducer,
                         "New RBO cannot independently evaluate shared non-repeatable input across query roots with effects");
                 }
                 // Descendants already belong to the first root. Checking the
@@ -242,7 +240,8 @@ IGraphTransformer::TStatus TKqpRewriteSelectTransformer::DoTransform(TExprNode::
 
     // RewriteSelect clones lambdas, and each root is later imported by a fresh
     // PlanConverter. Check sharing while original expression identity survives.
-    CheckSharedNonRepeatableInputs(input);
+    TUdfDeterminism udfs(&TypeCtx, &RboTransformer.FuncRegistry);
+    CheckSharedNonRepeatableInputs(input, udfs);
 
     TOptimizeExprSettings settings(&TypeCtx);
     const bool needTraceAst = IsRboTraceLogEnabled();

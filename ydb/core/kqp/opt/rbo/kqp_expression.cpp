@@ -300,13 +300,54 @@ bool TExpression::MaybeEquiJoinConditionInternal(bool includeExpressions) const 
         && !TExpression(right, Ctx, PlanProps).GetInputIUs(true, false).Empty();
 }
 
-bool TExpression::MaybeConstantCondition() const {
+bool IsRepeatableNode(const TExprNode& node, TUdfDeterminism& udfs) {
+    if (node.IsCallable({"Udf", "SqlCall"})) {
+        return udfs.Classify(node) == ERowUdfDeterminism::Deterministic;
+    }
+    return !TCoNonDeterministicBase::Match(&node) && !node.IsCallable({"ScriptUdf", "KqlSequencer"});
+}
+
+bool IsRepeatable(const TExprNode::TPtr& expression, TUdfDeterminism& udfs) {
+    return !expression || !FindNode(expression, [&udfs](const TExprNode::TPtr& node) {
+        return !IsRepeatableNode(*node, udfs);
+    });
+}
+
+namespace {
+
+bool CanFoldUdfs(const TExprNode& node, TUdfDeterminism& udfs, TNodeSet& visited) {
+    if (!visited.insert(&node).second) {
+        return true;
+    }
+    const auto checkChild = [&](const TExprNode::TPtr& child) { return CanFoldUdfs(*child, udfs, visited); };
+    if (node.IsCallable("Apply") && node.ChildrenSize() && node.Head().IsCallable("Udf")) {
+        // The application supplies the arguments for conditional contracts such as DateTime2.Parse.
+        // Check the callee's configuration too, without treating the callee as a bare UDF.
+        return udfs.Classify(node) == ERowUdfDeterminism::Deterministic
+            && AllOf(node.Head().Children(), checkChild) && AllOf(node.Children().Slice(1), checkChild);
+    }
+    return IsRepeatableNode(node, udfs) && AllOf(node.Children(), checkChild);
+}
+
+} // namespace
+
+bool IsRboConstantExpr(const TExprNode::TPtr& expression, bool foldUdfs, TUdfDeterminism& udfs) {
+    return IsConstantExpr(expression, foldUdfs, [&udfs](const TExprNode::TPtr& body) {
+        TNodeSet visited;
+        return CanFoldUdfs(*body, udfs, visited);
+    });
+}
+
+bool TExpression::MaybeConstantCondition(TUdfDeterminism& udfs) const {
     auto body = Node->ChildPtr(1);
     if (TCoCompare::Match(body.Get())) {
         auto left = body->Child(0);
         auto right = body->Child(1);
 
-        if (!IsConstantExpr(left) && !IsConstantExpr(right)) {
+        if (!IsRepeatable(body, udfs)) {
+            return false;
+        }
+        if (!IsRboConstantExpr(left, true, udfs) && !IsRboConstantExpr(right, true, udfs)) {
             return false;
         }
 

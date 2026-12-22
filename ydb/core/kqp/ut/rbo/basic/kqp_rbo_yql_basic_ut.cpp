@@ -1109,6 +1109,14 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         UNIT_ASSERT_VALUES_EQUAL_C(CountNumberOfCallables(ast, "Udf"), 0, ast);
     }
 
+    Y_UNIT_TEST_TWIN(UdfConstantFoldDateTimeWithZoneOffset, ColumnStore) {
+        const auto ast = TestUdfConstantFolding(ColumnStore, R"(
+            SELECT * FROM `/Root/R` AS R
+            WHERE R.ts = DateTime::MakeDate(DateTime::Parse('%Y-%m-%d %z')("2023-10-20 +0000"));
+        )");
+        UNIT_ASSERT_STRING_CONTAINS(ast, "DateTime2.Parse");
+    }
+
     Y_UNIT_TEST_TWIN(UdfConstantFoldDateTimeFromColumn, ColumnStore) {
         const auto ast = TestUdfConstantFolding(ColumnStore, R"(
             SELECT * FROM `/Root/R` AS R

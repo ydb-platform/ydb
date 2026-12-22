@@ -1,20 +1,6 @@
 #include "copy_logical_subtree.h"
 
-#include <ydb/core/kqp/provider/generated_columns/row_expression_udf_determinism.h>
-
-#include <yql/essentials/core/expr_nodes/yql_expr_nodes.h>
-#include <yql/essentials/core/yql_expr_optimize.h>
-
 namespace NKikimr::NKqp {
-
-bool IsRepeatable(const TExprNode::TPtr& expression, NYql::TRowUdfChecks* udfs) {
-    return !expression || !FindNode(expression, [udfs](const TExprNode::TPtr& node) {
-        if (node->IsCallable({"Udf", "SqlCall"})) {
-            return !udfs || udfs->Classify(*node) != NYql::ERowUdfDeterminism::Deterministic;
-        }
-        return NYql::NNodes::TCoNonDeterministicBase::Match(node.Get()) || node->IsCallable("ScriptUdf");
-    });
-}
 
 namespace {
 
@@ -34,7 +20,7 @@ bool CanDuplicateAggregation(const TOpAggregate& aggregate) {
     return true;
 }
 
-bool IsRepeatable(const IOperator& op, NYql::TRowUdfChecks* udfs) {
+bool IsRepeatable(const IOperator& op, NYql::TUdfDeterminism& udfs) {
     for (const auto& expression : op.GetExpressions()) {
         if (!IsRepeatable(expression.get().Node, udfs)) {
             return false;
@@ -53,7 +39,7 @@ bool IsRepeatable(const IOperator& op, NYql::TRowUdfChecks* udfs) {
             return !read.Limit && (!read.RangeInfo ||
                 (IsRepeatable(read.RangeInfo->ComputeNode, udfs) &&
                  std::all_of(read.RangeInfo->PointPrefixes.begin(), read.RangeInfo->PointPrefixes.end(),
-                             [udfs](const TOpRead::TPointPrefix& prefix) {
+                             [&udfs](const TOpRead::TPointPrefix& prefix) {
                                  return IsRepeatable(prefix.Points, udfs) && IsRepeatable(prefix.Predicate, udfs);
                              })));
         }
@@ -113,12 +99,12 @@ T CopyDefinitions(const T& definitions, TInfoUnitRegistry& registry, TSubstituti
 
 } // namespace
 
-bool CanDuplicateOperator(const IOperator& op, NYql::TRowUdfChecks* udfs) {
+bool CanDuplicateOperator(const IOperator& op, NYql::TUdfDeterminism& udfs) {
     return (op.Kind != EOperator::Source || CanCopyRead(CastOperator<TOpRead>(op)))
         && IsRepeatable(op, udfs);
 }
 
-bool CanDuplicateSubtree(const IOperator& root, const TSubplans& subplans, NYql::TRowUdfChecks* udfs,
+bool CanDuplicateSubtree(const IOperator& root, const TSubplans& subplans, NYql::TUdfDeterminism& udfs,
     size_t maxOperators) {
     THashSet<const IOperator*> visited;
     TVector<const IOperator*> pending{&root};

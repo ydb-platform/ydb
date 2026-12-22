@@ -14,6 +14,10 @@ namespace NKqp {
 
 using namespace NYql;
 
+bool IsRboConstantExpr(const TExprNode::TPtr& expression, bool foldUdfs, TUdfDeterminism& udfs);
+bool IsRepeatableNode(const TExprNode& node, TUdfDeterminism& udfs);
+bool IsRepeatable(const TExprNode::TPtr& expression, TUdfDeterminism& udfs);
+
 /**
  * This is a wrapper class with convenient methods to work with expressions in YQL
  * Ideally it should be the single point of entry for all operations with expressions
@@ -62,7 +66,7 @@ class TExpression {
     bool MaybeExprEquiJoinCondition() const;
 
     // Check if this is a potential comparison of a column with a constant
-    bool MaybeConstantCondition() const;
+    bool MaybeConstantCondition(TUdfDeterminism& udfs) const;
 
     // Check if the expression is a literal of one
     bool IsLiteralOne() const;

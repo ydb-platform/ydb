@@ -2,6 +2,7 @@
 
 #include "traces/kqp_rbo_trace_log.h"
 
+#include <ydb/core/kqp/common/udf_determinism/udf_determinism.h>
 #include <ydb/core/kqp/opt/kqp_opt.h>
 #include <ydb/core/kqp/opt/logical/kqp_opt_cbo.h>
 
@@ -61,6 +62,7 @@ public:
     NYql::TTypeAnnotationContext& TypeCtx;
     NYql::IGraphTransformer& TypeAnnTransformer;
     const NMiniKQL::IFunctionRegistry& FuncRegistry;
+    NYql::TUdfDeterminism UdfDeterminism;
     NOpt::TKqpProviderContext CBOCtx;
     std::optional<NJson::TJsonValue> ExecutionJson;
     std::optional<NJson::TJsonValue> ExplainJson;

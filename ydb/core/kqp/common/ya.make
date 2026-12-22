@@ -74,6 +74,7 @@ RECURSE(
     result_set_format
     simple
     stats
+    udf_determinism
     ut
     warmup
 )

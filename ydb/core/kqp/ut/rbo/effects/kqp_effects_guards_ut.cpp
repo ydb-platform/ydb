@@ -30,7 +30,8 @@ Y_UNIT_TEST_SUITE(KqpRboEffectsGuards) {
         TKikimrRunner kikimr(TKikimrSettings(GuardConfig()).SetWithSampleTables(false));
         CreateTables(kikimr);
         ExecuteNatively(kikimr, R"(
-            $rows = SELECT 1ul AS k, 42ul AS v;
+            $rows = SELECT k, CAST(Math::Round(CAST(k AS Double) + 40.75, 0) AS Uint64) AS v
+                    FROM AS_TABLE([<|k: 1ul|>]);
             UPSERT INTO A SELECT k, v FROM $rows;
             UPSERT INTO B SELECT k, v FROM $rows;
         )");

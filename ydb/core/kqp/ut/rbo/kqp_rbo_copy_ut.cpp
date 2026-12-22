@@ -31,10 +31,27 @@ Y_UNIT_TEST_SUITE(KqpRboCopy) {
             TMapIUs definitions;
             definitions.Add(result, MakeUnaryCallable(callable, f.Column(source)));
             auto map = MakeIntrusive<TOpMap>(f.Read({source}), f.Pos, std::move(definitions));
-            UNIT_ASSERT_C(!CanDuplicateOperator(*map), callable);
+            UNIT_ASSERT_C(!CanDuplicateOperator(*map, f.RboCtx.UdfDeterminism), callable);
             auto empty = MakeIntrusive<TOpEmptySource>(f.Pos, map->GetMapElements().At(result).GetExpression().Node);
-            UNIT_ASSERT_C(!CanDuplicateOperator(*empty), callable);
+            UNIT_ASSERT_C(!CanDuplicateOperator(*empty, f.RboCtx.UdfDeterminism), callable);
         }
+    }
+
+    Y_UNIT_TEST(ConstantFoldingRequiresReviewedUdfsEvenWithLiteralArguments) {
+        TIdTestContext f;
+        auto& ctx = f.ExprCtx;
+        const auto* type = ctx.MakeType<TDataExprType>(EDataSlot::Double);
+        auto literal = ctx.NewCallable(f.Pos, "Double", {ctx.NewAtom(f.Pos, "1.5")});
+        literal->SetTypeAnn(type);
+        auto udf = ctx.NewCallable(f.Pos, "Udf", {ctx.NewAtom(f.Pos, "Math.Rint")});
+        auto call = ctx.NewCallable(f.Pos, "Apply", {udf, literal});
+        call->SetTypeAnn(type);
+        auto sum = ctx.NewCallable(f.Pos, "+", {literal, call});
+        sum->SetTypeAnn(type);
+
+        UNIT_ASSERT(IsRboConstantExpr(literal, true, f.RboCtx.UdfDeterminism));
+        UNIT_ASSERT(!IsRboConstantExpr(call, true, f.RboCtx.UdfDeterminism));
+        UNIT_ASSERT(!IsRboConstantExpr(sum, true, f.RboCtx.UdfDeterminism));
     }
 
     Y_UNIT_TEST(DuplicationChecksAggregateNamesWithoutTypes) {
@@ -49,8 +66,8 @@ Y_UNIT_TEST_SUITE(KqpRboCopy) {
             functions.Add(result, TOpAggregationTraits{source, function});
             auto aggregate = MakeIntrusive<TOpAggregate>(input, std::move(functions), TOrderedIUs<>{},
                 EOpPhase::Undefined, false, f.Pos);
-            UNIT_ASSERT_VALUES_EQUAL_C(CanDuplicateOperator(*aggregate), allowed, function);
-            UNIT_ASSERT_VALUES_EQUAL_C(CanDuplicateSubtree(*aggregate, f.Props.Subplans), allowed, function);
+            UNIT_ASSERT_VALUES_EQUAL_C(CanDuplicateOperator(*aggregate, f.RboCtx.UdfDeterminism), allowed, function);
+            UNIT_ASSERT_VALUES_EQUAL_C(CanDuplicateSubtree(*aggregate, f.Props.Subplans, f.RboCtx.UdfDeterminism), allowed, function);
         }
     }
 
@@ -61,12 +78,12 @@ Y_UNIT_TEST_SUITE(KqpRboCopy) {
         definitions.Add(random, MakeUnaryCallable("RandomNumber", f.Column(source)));
         auto map = MakeIntrusive<TOpMap>(f.Read({source}), f.Pos, std::move(definitions));
         auto filter = MakeIntrusive<TOpFilter>(map, f.Pos, MakeBinaryPredicate("==", f.Column(source), f.Constant()));
-        UNIT_ASSERT(CanDuplicateOperator(*filter));
-        UNIT_ASSERT(!CanDuplicateSubtree(*filter, f.Props.Subplans));
+        UNIT_ASSERT(CanDuplicateOperator(*filter, f.RboCtx.UdfDeterminism));
+        UNIT_ASSERT(!CanDuplicateSubtree(*filter, f.Props.Subplans, f.RboCtx.UdfDeterminism));
         auto read = f.Read({source});
-        UNIT_ASSERT(CanDuplicateOperator(*read));
+        UNIT_ASSERT(CanDuplicateOperator(*read, f.RboCtx.UdfDeterminism));
         read->Limit = f.Constant().Node;
-        UNIT_ASSERT(!CanDuplicateOperator(*read));
+        UNIT_ASSERT(!CanDuplicateOperator(*read, f.RboCtx.UdfDeterminism));
     }
 
     Y_UNIT_TEST(PushedReadProgramsCannotBeCopied) {
@@ -83,7 +100,7 @@ Y_UNIT_TEST_SUITE(KqpRboCopy) {
                     f.ExprCtx.NewArguments(f.Pos, {row}), TExprNode::TPtr(row));
             }
 
-            UNIT_ASSERT(!CanDuplicateOperator(*read));
+            UNIT_ASSERT(!CanDuplicateOperator(*read, f.RboCtx.UdfDeterminism));
             const auto size = f.Props.InfoUnitRegistry.Size();
             TSubstitutions renames;
             UNIT_ASSERT(!read->Copy(f.Props, renames));
@@ -99,9 +116,9 @@ Y_UNIT_TEST_SUITE(KqpRboCopy) {
             read->RangeInfo.emplace();
             auto& expression = points ? read->RangeInfo->PointPrefixes.emplace_back().Points : read->RangeInfo->ComputeNode;
             expression = f.Constant().Node;
-            UNIT_ASSERT(CanDuplicateOperator(*read));
+            UNIT_ASSERT(CanDuplicateOperator(*read, f.RboCtx.UdfDeterminism));
             expression = f.ExprCtx.NewCallable(f.Pos, "RandomNumber", {});
-            UNIT_ASSERT(!CanDuplicateOperator(*read));
+            UNIT_ASSERT(!CanDuplicateOperator(*read, f.RboCtx.UdfDeterminism));
         }
     }
 
@@ -117,8 +134,8 @@ Y_UNIT_TEST_SUITE(KqpRboCopy) {
             f.Props.Subplans.Add(outerCall, outer, ESubplanType::EXPR, {}, nested);
             auto producer = f.Copies(MakeIntrusive<TOpEmptySource>(f.Pos), {{result, outerCall}});
 
-            UNIT_ASSERT_VALUES_EQUAL(CanDuplicateSubtree(*producer, f.Props.Subplans, nullptr, 6), !random);
-            UNIT_ASSERT(!CanDuplicateSubtree(*producer, f.Props.Subplans, nullptr, 5));
+            UNIT_ASSERT_VALUES_EQUAL(CanDuplicateSubtree(*producer, f.Props.Subplans, f.RboCtx.UdfDeterminism, 6), !random);
+            UNIT_ASSERT(!CanDuplicateSubtree(*producer, f.Props.Subplans, f.RboCtx.UdfDeterminism, 5));
         }
     }
 

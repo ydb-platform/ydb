@@ -43,6 +43,7 @@ PEERDIR(
     library/cpp/containers/absl
     library/cpp/containers/stack_vector
     ydb/core/kqp/common
+    ydb/core/kqp/common/udf_determinism
     ydb/core/kqp/opt/cbo
     ydb/core/kqp/opt/cbo/solver
     ydb/core/kqp/opt/logical
@@ -54,7 +55,6 @@ PEERDIR(
     ydb/core/kqp/opt/rbo/protos
     ydb/core/kqp/opt/rbo/rules
     ydb/core/kqp/provider
-    ydb/core/kqp/provider/generated_columns
     ydb/core/kqp/query_plan
     ydb/core/kqp/tracing
     ydb/library/formats/arrow/protos

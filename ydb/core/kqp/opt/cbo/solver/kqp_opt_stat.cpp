@@ -87,9 +87,9 @@ namespace {
         "CurrentUtcTimestamp"
     };
 
-    bool IsConstantUdf(const TExprNode::TPtr& input, bool withParams = false);
+    bool IsConstantUdf(const TExprNode::TPtr& input, const TUdfFoldingCheck& canFoldUdfs);
     bool IsConstantExprPg(const TExprNode::TPtr& input);
-    bool IsSuitableToFoldFlatMap(const TExprNode::TPtr& input);
+    bool IsSuitableToFoldFlatMap(const TExprNode::TPtr& input, const TUdfFoldingCheck& canFoldUdfs);
 
     bool IsBlockedUdf(const TExprNode& udf) {
         const auto name = udf.Head().Content();
@@ -98,24 +98,22 @@ namespace {
         });
     }
 
-    bool IsConstantUdf(const TExprNode::TPtr& input, bool withParams) {
-        Y_UNUSED(withParams);
-
+    bool IsConstantUdf(const TExprNode::TPtr& input, const TUdfFoldingCheck& canFoldUdfs) {
         if (!TCoApply::Match(input.Get())) {
             return false;
         }
 
         if (input->Child(0)->IsCallable("Udf")) {
-            if (IsBlockedUdf(input->Head())) {
+            if (canFoldUdfs ? !canFoldUdfs(input) : IsBlockedUdf(input->Head())) {
                 return false;
             }
 
             for (size_t i=1; i<input->ChildrenSize(); i++) {
                 auto callableInput = input->Child(i);
-                if (TCoApply::Match(callableInput) && !IsConstantUdf(callableInput)) {
+                if (TCoApply::Match(callableInput) && !IsConstantUdf(callableInput, canFoldUdfs)) {
                     return false;
                 }
-                else if (callableInput->GetTypeAnn()->GetKind() != NYql::ETypeAnnotationKind::Type && !IsConstantExpr(callableInput)) {
+                else if (callableInput->GetTypeAnn()->GetKind() != NYql::ETypeAnnotationKind::Type && !IsConstantExpr(callableInput, true, canFoldUdfs)) {
                     return false;
                 }
             }
@@ -148,24 +146,25 @@ namespace {
         return false;
     }
 
-    bool IsConstantMapInput(const TExprNode::TPtr& source) {
-        if (IsConstantExpr(source)) {
+    bool IsConstantMapInput(const TExprNode::TPtr& source, const TUdfFoldingCheck& canFoldUdfs) {
+        if (IsConstantExpr(source, true, canFoldUdfs)) {
             return true;
         }
 
         // DateTime::Parse(format)(text) produces a resource. Evaluate the
         // nested application only as part of the enclosing Map or FlatMap.
         return source->IsCallable("Apply") && source->ChildrenSize() == 2 &&
-            IsConstantUdf(source->HeadPtr()) && IsConstantExpr(source->TailPtr());
+            IsConstantUdf(source->HeadPtr(), canFoldUdfs) && IsConstantExpr(source->TailPtr(), true, canFoldUdfs);
     }
 
-    bool IsSuitableToFoldFlatMap(const TExprNode::TPtr& input) {
+    bool IsSuitableToFoldFlatMap(const TExprNode::TPtr& input, const TUdfFoldingCheck& canFoldUdfs) {
         if (!TCoFlatMap::Match(input.Get()) && !TCoMap::Match(input.Get())) {
             return false;
         }
 
         const auto lambda = input->ChildPtr(1);
-        if (!IsConstantMapInput(input->HeadPtr()) || !IsPureIsolatedLambda(*lambda)) {
+        if (!IsConstantMapInput(input->HeadPtr(), canFoldUdfs) || !IsPureIsolatedLambda(*lambda)
+            || (canFoldUdfs && !canFoldUdfs(lambda))) {
             return false;
         }
 
@@ -181,10 +180,10 @@ namespace {
             if (node->IsArgument()) {
                 return !boundArgs.contains(node.Get());
             }
-            if (node->IsCallable("Udf")) {
+            if (!canFoldUdfs && node->IsCallable("Udf")) {
                 return IsBlockedUdf(*node);
             }
-            return node->IsCallable("Parameter") || node->IsCallable(UdfBlackList);
+            return node->IsCallable("Parameter") || (!canFoldUdfs && node->IsCallable(UdfBlackList));
         });
     }
 
@@ -1398,6 +1397,10 @@ bool IsLiteralDataExpr(TExprBase node) {
  *   - If one of the child is a type expression, it also passes the check
  */
 bool IsConstantExpr(const TExprNode::TPtr& input, bool foldUdfs) {
+    return IsConstantExpr(input, foldUdfs, {});
+}
+
+bool IsConstantExpr(const TExprNode::TPtr& input, bool foldUdfs, const TUdfFoldingCheck& canFoldUdfs) {
     if (!input->GetTypeAnn()) {
         return false;
     }
@@ -1405,10 +1408,10 @@ bool IsConstantExpr(const TExprNode::TPtr& input, bool foldUdfs) {
         return IsConstantExprPg(input);
     }
     if (foldUdfs && (input->IsCallable("Map") || input->IsCallable("FlatMap"))) {
-        return IsSuitableToFoldFlatMap(input);
+        return IsSuitableToFoldFlatMap(input, canFoldUdfs);
     }
     if (foldUdfs && (input->IsCallable("Apply"))) {
-        return IsConstantUdf(input);
+        return IsConstantUdf(input, canFoldUdfs);
     }
     if (!NYql::IsDataOrOptionalOfData(input->GetTypeAnn())) {
         return false;
@@ -1418,7 +1421,7 @@ bool IsConstantExpr(const TExprNode::TPtr& input, bool foldUdfs) {
     } else if (input->IsCallable(ConstantFoldingWhiteList)) {
         for (size_t i = 0; i < input->ChildrenSize(); i++) {
             auto callableInput = input->Child(i);
-            if (callableInput->GetTypeAnn()->GetKind() != NYql::ETypeAnnotationKind::Type && !IsConstantExpr(callableInput, foldUdfs)) {
+            if (callableInput->GetTypeAnn()->GetKind() != NYql::ETypeAnnotationKind::Type && !IsConstantExpr(callableInput, foldUdfs, canFoldUdfs)) {
                 return false;
             }
         }
@@ -1450,7 +1453,7 @@ bool IsConstantExprWithParams(const TExprNode::TPtr& input) {
             }
         }
         return true;
-    } else if (TCoApply::Match(input.Get()) && IsConstantUdf(input, true)) {
+    } else if (TCoApply::Match(input.Get()) && IsConstantUdf(input, {})) {
         return true;
     }
     return false;

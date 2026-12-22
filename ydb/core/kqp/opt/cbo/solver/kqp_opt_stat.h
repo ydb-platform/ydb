@@ -7,6 +7,8 @@
 #include <ydb/core/kqp/opt/cbo/cbo_optimizer_new.h>
 #include <ydb/core/kqp/opt/cbo/kqp_statistics.h>
 
+#include <functional>
+
 namespace NKikimr::NKqp {
 
 using namespace NYql::NNodes;
@@ -65,7 +67,9 @@ bool NeedCalc(TExprBase node);
 // (TCoDataCtor, TCoNothing, or TCoJust wrapping a literal) and
 // does not need further evaluation via EvaluateExpr.
 bool IsLiteralDataExpr(TExprBase node);
+using TUdfFoldingCheck = std::function<bool(const TExprNode::TPtr&)>;
 bool IsConstantExpr(const TExprNode::TPtr& input, bool foldUdfs = true);
+bool IsConstantExpr(const TExprNode::TPtr& input, bool foldUdfs, const TUdfFoldingCheck& canFoldUdfs);
 bool IsConstantExprWithParams(const TExprNode::TPtr& input);
 
 } // namespace NKikimr::NKqp

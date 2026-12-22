@@ -674,7 +674,7 @@ TIntrusivePtr<IOperator> TPushDependentJoinThroughReplicateRule::SimpleMatchAndA
     const auto& producer = *replicateOutput->GetReplicate().GetInput();
     // CopyWithInputs does not clone subplan call bindings and their captures.
     // Full subtree copying can handle them; this shallow-copy path cannot.
-    if (!producer.GetSubplanIUs(props.Subplans).Empty() || !CanDuplicateOperator(producer)) {
+    if (!producer.GetSubplanIUs(props.Subplans).Empty() || !CanDuplicateOperator(producer, ctx.UdfDeterminism)) {
         return input;
     }
 

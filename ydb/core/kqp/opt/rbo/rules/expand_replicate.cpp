@@ -1,7 +1,6 @@
 #include "kqp_rules_include.h"
 
 #include <ydb/core/kqp/opt/rbo/copy_logical_subtree.h>
-#include <ydb/core/kqp/provider/generated_columns/row_expression_udf_determinism.h>
 
 namespace NKikimr::NKqp {
 
@@ -49,8 +48,7 @@ bool TExpandReplicateRule::MatchAndApply(TIntrusivePtr<IOperator>& input, TRBOCo
     }
     // The primary output keeps the producer until the others have their copies.
     auto& replicateOutput = CastOperator<TOpReplicate>(*input);
-    NYql::TRowUdfChecks udfs(&ctx.TypeCtx, &ctx.FuncRegistry);
-    if (replicateOutput.IsPrimary() || !CanDuplicateSubtree(*replicateOutput.GetInput(), props.Subplans, &udfs)) {
+    if (replicateOutput.IsPrimary() || !CanDuplicateSubtree(*replicateOutput.GetInput(), props.Subplans, ctx.UdfDeterminism)) {
         return false;
     }
     auto copy = CopyProducer(replicateOutput, ctx.ExprCtx, props);

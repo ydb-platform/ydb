@@ -92,13 +92,13 @@ bool CanPullUpThrough(const IOperator& op) {
 
 // The subplan must be a chain of filters, maps and captures over an uncorrelated input: correlation
 // anywhere else needs a dependent join. Original operators stay unchanged, so that path can still use them.
-std::optional<TPulledUpSubplan> TryPullUpSubplan(const TSubplanEntry& entry, const TUnorderedIUs& outerIUs, TPlanProps& props) {
+std::optional<TPulledUpSubplan> TryPullUpSubplan(const TSubplanEntry& entry, const TUnorderedIUs& outerIUs, TPlanProps& props, TUdfDeterminism& udfs) {
     TVector<IOperator*> chain;
     TSubstitutions captures;
     auto input = entry.Plan;
     for (; CanPullUpThrough(*input); input = input->GetChild(0)) {
         // Pull-up changes how often these expressions run, so volatile ones stay on the dependent join path.
-        if (!CanDuplicateOperator(*input) || !input->GetSubplanIUs(props.Subplans).Empty()) {
+        if (!CanDuplicateOperator(*input, udfs) || !input->GetSubplanIUs(props.Subplans).Empty()) {
             return std::nullopt;
         }
         if (input->Kind != EOperator::AddDependencies) {
@@ -158,7 +158,7 @@ TIntrusivePtr<IOperator> TryBuildPulledUpJoin(const TIntrusivePtr<IOperator>& le
         return nullptr;
     }
 
-    auto subplan = TryPullUpSubplan(entry, left->GetOutputIUs(), props);
+    auto subplan = TryPullUpSubplan(entry, left->GetOutputIUs(), props, ctx.UdfDeterminism);
     if (!subplan) {
         return nullptr;
     }

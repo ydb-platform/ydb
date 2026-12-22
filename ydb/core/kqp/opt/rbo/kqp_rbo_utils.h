@@ -55,7 +55,7 @@ TJoinKeyTypes GetJoinKeyTypes(const TOpJoin& join, const TJoinKey& key, TExprCon
 
 const TIndexDescription* FindIndexByImplTable(const TKikimrTableMetadata& mainMeta, const TString& indexTable);
 bool IsVectorSearchMetric(const TExprNode::TPtr& node);
-bool CanEvaluateRowReadLimit(const TExpression& limit);
+bool CanEvaluateRowReadLimit(const TExpression& limit, TUdfDeterminism& udfs);
 // Number of consecutive keys needed after the fixed prefix. Zero means all rows tie, nullopt means the order does not match.
 std::optional<size_t> MatchSortToKey(const TVector<TString>& sortColumns, const TVector<TString>& keyColumns, size_t pointPrefixLen);
 bool SortMatchesKeyOrder(const TVector<TString>& sortColumns, const TVector<TString>& keyColumns, size_t pointPrefixLen);

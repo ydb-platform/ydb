@@ -1549,7 +1549,8 @@ TRestoreResult TRestoreClient::CheckSecretsAndRewriteTheirPathsIfNeeded(TString&
     const TFsPath& fsPath, const TLog* log, NQuery::TQueryClient& queryClient)
 {
     auto secretSettings = GetSecretSettings(query);
-    RewriteSecretSettings(secretSettings, GetDatabase(query), dbRestoreRoot);
+    RewriteSecretSettings(secretSettings, GetDatabase(query), dbRestoreRoot,
+        NormalizePath(TString(DriverConfig.GetDatabase())));
     for (const auto& secretSetting : secretSettings) {
         // Restoring an IAM source only requires access to the initial token.
         // Probing its existence with GRANT would require additional privileges.

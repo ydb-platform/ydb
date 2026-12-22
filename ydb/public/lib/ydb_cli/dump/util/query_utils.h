@@ -41,7 +41,8 @@ bool IsSchemaSecret(TStringBuf secretName);
 void RewriteSecretSettings(
     TVector<TSecretSetting>& secretSettings,
     const TString& database,
-    const TString& dbRestoreRoot);
+    const TString& dbRestoreRoot,
+    const TString& restoreDatabase = {});
 
 bool RewriteQuerySecrets(
     TString& query,

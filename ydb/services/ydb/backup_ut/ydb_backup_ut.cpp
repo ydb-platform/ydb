@@ -3594,7 +3594,7 @@ Y_UNIT_TEST_SUITE(BackupRestore) {
         );
     }
 
-    Y_UNIT_TEST_TWIN(RestoreInitialTokenWithImplicitDumpDatabase, VirtualRoot) {
+    Y_UNIT_TEST_TWIN(DumpExternalDataSourceWithImplicitDatabase, VirtualRoot) {
         NKikimrConfig::TAppConfig config;
         config.MutableQueryServiceConfig()->AddAvailableExternalDataSources("Ydb");
         TKikimrWithGrpcAndRootSchema server(config);
@@ -3609,10 +3609,8 @@ Y_UNIT_TEST_SUITE(BackupRestore) {
                 SOURCE_TYPE = 'Ydb',
                 LOCATION = 'localhost:2135',
                 DATABASE_NAME = '/Remote',
-                AUTH_METHOD = 'IAM',
-                SERVICE_ACCOUNT_ID = 'service-account',
-                RESOURCE_ID = 'resource',
-                INITIAL_TOKEN_SECRET_PATH = '/Root/token'
+                AUTH_METHOD = 'TOKEN',
+                TOKEN_SECRET_PATH = '/Root/token'
             );
         )", true);
 
@@ -3625,16 +3623,10 @@ Y_UNIT_TEST_SUITE(BackupRestore) {
         const auto saved = client.Dump("/Root", dump.Path(), settings.SchemaOnly(true));
         UNIT_ASSERT_C(saved.IsSuccess(), saved.GetIssues().ToString());
 
-        TSchemeClient scheme(driver);
-        const auto directory = scheme.MakeDirectory("/Root/New").ExtractValueSync();
-        UNIT_ASSERT_C(directory.IsSuccess(), directory.GetIssues().ToString());
-        ExecuteQuery(session, "CREATE SECRET `/Root/New/token` WITH (value = 'new');", true);
-        const auto restored = client.Restore(dump.Path(), "/Root/New", NDump::TRestoreSettings().RestoreACL(false));
-        UNIT_ASSERT_C(restored.IsSuccess(), restored.GetIssues().ToString());
-        TTableClient tableClient(driver);
-        auto tableSession = tableClient.CreateSession().ExtractValueSync().GetSession();
-        const auto description = DescribeExternalDataSource(tableSession, "/Root/New/source");
-        UNIT_ASSERT_VALUES_EQUAL(description.properties().at("INITIAL_TOKEN_SECRET_PATH"), "/Root/New/token");
+        const auto sql = TFileInput(dump.Path().Child("source").Child(
+            NDump::NFiles::CreateExternalDataSource().FileName)).ReadAll();
+        UNIT_ASSERT_STRING_CONTAINS(sql, R"(-- database: "/Root")");
+        UNIT_ASSERT_STRING_CONTAINS(sql, "TOKEN_SECRET_PATH = '/Root/token'");
     }
 
     Y_UNIT_TEST_TWIN(RestoreExternalDataSourceWithoutSecret, UseSchemeSecret) {

@@ -396,15 +396,24 @@ bool IsSchemaSecret(TStringBuf secretName) {
 void RewriteSecretSettings(
     TVector<TSecretSetting>& secretSettings,
     const TString& database,
-    const TString& dbRestoreRoot)
+    const TString& dbRestoreRoot,
+    const TString& restoreDatabase)
 {
     for (auto& secretSetting : secretSettings) {
-        // Old dumps without a source database cannot be rebased reliably.
-        // Keep the initial token path as it appeared in those dumps.
-        if ((database.empty() || database == "/") && secretSetting.Name == "INITIAL_TOKEN_SECRET_PATH") {
+        if (!IsSchemaSecret(secretSetting.Value)) {
             continue;
         }
-        if (IsSchemaSecret(secretSetting.Value)) {
+        if (secretSetting.Name == "INITIAL_TOKEN_SECRET_PATH") {
+            // Secrets are not part of the dump. Keep the database-relative path
+            // even when a subdirectory is restored under a different name.
+            if (database.empty() || database == "/" || !secretSetting.Value.StartsWith(database + "/")) {
+                continue;
+            }
+            const bool insideDatabase = restoreDatabase.StartsWith('/') && restoreDatabase != "/"
+                && (dbRestoreRoot == restoreDatabase || dbRestoreRoot.StartsWith(restoreDatabase + "/"));
+            secretSetting.Value = RewriteAbsolutePath(secretSetting.Value, database,
+                insideDatabase ? restoreDatabase : dbRestoreRoot);
+        } else {
             secretSetting.Value = RewriteAbsolutePath(secretSetting.Value, database, dbRestoreRoot);
         }
     }

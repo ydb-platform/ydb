@@ -54,14 +54,14 @@ public:
 };
 
 void CheckRestore(const TString& root, bool schemaSecret, Ydb::StatusIds::StatusCode createStatus, bool malformedQuery = false,
-    const TString& database = "/Old")
+    const TString& database = "/Old", const TString& folder = "")
 {
     NTesting::InitPortManagerFromEnv();
     const auto port = NTesting::GetFreePort();
     const TString endpoint = TStringBuilder() << "127.0.0.1:" << port;
     TRestoreSchemeService scheme;
     TRestoreQueryService query;
-    query.ExpectedPath = root + "/source";
+    query.ExpectedPath = root + folder + "/source";
     query.ExpectedSecret = schemaSecret ? root + "/secrets/token" : "token";
     query.ExpectedSetting = schemaSecret ? "INITIAL_TOKEN_SECRET_PATH" : "INITIAL_TOKEN_SECRET_NAME";
     query.CreateStatus = createStatus;
@@ -86,7 +86,7 @@ void CheckRestore(const TString& root, bool schemaSecret, Ydb::StatusIds::Status
     TDriver driver(TDriverConfig().SetEndpoint(endpoint).SetDatabase(root)
         .SetDiscoveryMode(EDiscoveryMode::Off).SetAuthToken("restore-user@builtin"));
     TClient client(driver);
-    const auto result = client.Restore(path.GetPath(), root,
+    const auto result = client.Restore(path.GetPath(), root + folder,
         TRestoreSettings().RestoreACL(false).SavePartialResult(true));
     UNIT_ASSERT_VALUES_EQUAL_C(query.ForbiddenRequests.load(), 0, result.GetIssues().ToString());
     UNIT_ASSERT_VALUES_EQUAL_C(query.CreateRequests.load(), malformedQuery ? 0 : 1, result.GetIssues().ToString());
@@ -117,6 +117,11 @@ Y_UNIT_TEST_SUITE(RestoreExternalDataSource) {
     Y_UNIT_TEST(LegacyDumpWithoutDatabaseKeepsInitialTokenPath) {
         CheckRestore("/Old", true, Ydb::StatusIds::SUCCESS, false, "");
         CheckRestore("/Old", true, Ydb::StatusIds::SUCCESS, false, "/");
+    }
+
+    Y_UNIT_TEST(PartialRestoreKeepsDatabaseRelativeTokenPath) {
+        CheckRestore("/Old", true, Ydb::StatusIds::SUCCESS, false, "/Old", "/secrets");
+        CheckRestore("/New", true, Ydb::StatusIds::SUCCESS, false, "/Old", "/secrets");
     }
 
     Y_UNIT_TEST(SecretValidationErrorsArePropagated) {

@@ -356,7 +356,7 @@ runs:
             ;;
           release-asan)
             params+=(
-              --build "release" --sanitize="address"
+              --build "release" --sanitize="address" -DPIE=yes
             )
             DASHBOARD_SANITIZER="address"
             ;;

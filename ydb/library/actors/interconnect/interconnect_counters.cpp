@@ -37,8 +37,8 @@ namespace {
             if (!TlsActivationContext || !common->MetricsAggregatorId) {
                 return;
             }
-            TActivationContext::Send(IEventHandle::Create(common->MetricsAggregatorId, TActorId(),
-                NActors::NewEvent<TEvent>(std::forward<TArgs>(args)...)));
+            TActivationContext::Send(new IEventHandle(common->MetricsAggregatorId, TActorId(),
+                new TEvent(std::forward<TArgs>(args)...)));
         }
 
         TStringBuf FormatSubscriberActivityName(ui32 activityIndex) {

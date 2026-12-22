@@ -17,7 +17,7 @@ namespace NActors::NInterconnect {
         ~TSubscriptionManager() {
             for (const auto& [nodeId, actorId] : Nodes) {
                 Y_ABORT_UNLESS(SelfId);
-                TActivationContext::Send(IEventHandle::Create(TEvents::TSystem::Unsubscribe, 0, actorId, SelfId, nullptr, 0));
+                TActivationContext::Send(new IEventHandle(TEvents::TSystem::Unsubscribe, 0, actorId, SelfId, nullptr, 0));
             }
         }
 
@@ -38,7 +38,7 @@ namespace NActors::NInterconnect {
             const auto it = Nodes.find(nodeId);
             Y_ABORT_UNLESS(it != Nodes.end());
             Y_ABORT_UNLESS(SelfId);
-            TActivationContext::Send(IEventHandle::Create(TEvents::TSystem::Unsubscribe, 0, it->second, SelfId, nullptr, 0));
+            TActivationContext::Send(new IEventHandle(TEvents::TSystem::Unsubscribe, 0, it->second, SelfId, nullptr, 0));
             Nodes.erase(it);
         }
 

@@ -159,7 +159,7 @@ namespace {
         }
 
         void FlushLogBuffer() {
-            Runtime.Send(IEventHandle::Create(LoggerActor, {}, new TFlushLogBuffer()));
+            Runtime.Send(new IEventHandle{LoggerActor, {}, new TFlushLogBuffer()});
         }
 
         void Wakeup() {
@@ -1024,7 +1024,7 @@ Y_UNIT_TEST_SUITE(TLoggingRuntimeSettingsTest) {
         env.StartAccumulateMessages(TSettings::PLAIN_SHORT_FORMAT);
         const auto edge = env.Runtime.AllocateEdgeActor();
         auto change = [&](EPriority priority, EComponent component, int code, const TString& explanation) {
-            env.Runtime.Send(IEventHandle::Create(env.LoggerActor, edge,
+            env.Runtime.Send(new IEventHandle(env.LoggerActor, edge,
                 new TLogComponentLevelRequest(priority, component)));
             auto response = env.Runtime.GrabEdgeEvent<TLogComponentLevelResponse>(edge, TDuration::Seconds(5));
             UNIT_ASSERT(response);

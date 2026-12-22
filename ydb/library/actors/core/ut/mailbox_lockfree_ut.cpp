@@ -20,7 +20,7 @@ Y_UNIT_TEST_SUITE(LockFreeMailbox) {
         UNIT_ASSERT(m.IsEmpty());
 
         // Check that we cannot push events to free mailboxes
-        std::unique_ptr<IEventHandle> ev1 = IEventHandle::CreateUnique(TActorId(), TActorId(), new TEvents::TEvPing);
+        std::unique_ptr<IEventHandle> ev1 = std::make_unique<IEventHandle>(TActorId(), TActorId(), new TEvents::TEvPing);
         IEventHandle* ev1raw = ev1.get();
         UNIT_ASSERT(m.Push(ev1) == EMailboxPush::Free);
         UNIT_ASSERT(ev1);
@@ -42,9 +42,9 @@ Y_UNIT_TEST_SUITE(LockFreeMailbox) {
 
         // Push m
         ev1 = std::move(ev2);
-        ev2 =  IEventHandle::CreateUnique(TActorId(), TActorId(), new TEvents::TEvPing);
+        ev2 =  std::make_unique<IEventHandle>(TActorId(), TActorId(), new TEvents::TEvPing);
         IEventHandle* ev2raw = ev2.get();
-        std::unique_ptr<IEventHandle> ev3 = IEventHandle::CreateUnique(TActorId(), TActorId(), new TEvents::TEvPing);
+        std::unique_ptr<IEventHandle> ev3 = std::make_unique<IEventHandle>(TActorId(), TActorId(), new TEvents::TEvPing);
         IEventHandle* ev3raw = ev3.get();
         UNIT_ASSERT(m.Push(ev1) == EMailboxPush::Locked);
         UNIT_ASSERT(!ev1);
@@ -56,7 +56,7 @@ Y_UNIT_TEST_SUITE(LockFreeMailbox) {
         // Switch back to free
         m.LockToFree();
 
-        std::unique_ptr<IEventHandle> ev4 = IEventHandle::CreateUnique(TActorId(), TActorId(), new TEvents::TEvPing);
+        std::unique_ptr<IEventHandle> ev4 = std::make_unique<IEventHandle>(TActorId(), TActorId(), new TEvents::TEvPing);
         UNIT_ASSERT(m.Push(ev4) == EMailboxPush::Free);
 
         UNIT_ASSERT(m.Pop().get() == ev1raw);
@@ -212,7 +212,7 @@ Y_UNIT_TEST_SUITE(LockFreeMailbox) {
                             // All events have been produced
                             break;
                         }
-                        std::unique_ptr<IEventHandle> ev = IEventHandle::CreateUnique(TActorId(), TActorId(), new TEvents::TEvPing, 0, index);
+                        std::unique_ptr<IEventHandle> ev = std::make_unique<IEventHandle>(TActorId(), TActorId(), new TEvents::TEvPing, 0, index);
                         switch (mailbox.Push(ev)) {
                             case EMailboxPush::Locked:
                                 // This thread is now a consumer

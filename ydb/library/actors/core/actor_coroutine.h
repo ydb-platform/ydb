@@ -235,7 +235,7 @@ namespace NActors {
         ~TActorCoro();
 
         TAutoPtr<IEventHandle> AfterRegister(const TActorId& self, const TActorId& parent) override {
-            return IEventHandle::Create(TEvents::TSystem::Bootstrap, 0, self, parent, {}, 0);
+            return new IEventHandle(TEvents::TSystem::Bootstrap, 0, self, parent, {}, 0);
         }
 
     private:

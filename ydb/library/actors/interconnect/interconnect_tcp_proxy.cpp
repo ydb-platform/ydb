@@ -79,7 +79,7 @@ namespace NActors {
     void TInterconnectProxyTCP::Registered(TActorSystem* sys, const TActorId& owner) {
         if (!DynamicPtr) {
             // perform usual bootstrap for static nodes
-            sys->Send(IEventHandle::Create(TEvents::TSystem::Bootstrap, 0, SelfId(), owner, nullptr, 0));
+            sys->Send(new IEventHandle(TEvents::TSystem::Bootstrap, 0, SelfId(), owner, nullptr, 0));
         }
         if (const auto& mon = Common->RegisterMonPage) {
             TString path = Sprintf("peer%04" PRIu32, PeerNodeId);
@@ -880,7 +880,7 @@ namespace NActors {
             {"session", SessionID},
             {"failures", ConsecutiveRdmaFailures},
             {"timeout", DelayedRdmaHandshakeTimeout});
-        TActivationContext::Schedule(DelayedRdmaHandshakeTimeout, IEventHandle::Create(EvRdmaPendingHandshake, 0, SelfId(),
+        TActivationContext::Schedule(DelayedRdmaHandshakeTimeout, new IEventHandle(EvRdmaPendingHandshake, 0, SelfId(),
             {}, nullptr, RdmaRetryWatchdogCookie));
     }
 
@@ -919,7 +919,7 @@ namespace NActors {
                 {"session", SessionID});
             DelayedRdmaHandshakeTimeout = RdmaRetryStateCheckDelay;
             SetRdmaRetryWatchdogPending(true);
-            TActivationContext::Schedule(DelayedRdmaHandshakeTimeout, IEventHandle::Create(EvRdmaPendingHandshake, 0, SelfId(),
+            TActivationContext::Schedule(DelayedRdmaHandshakeTimeout, new IEventHandle(EvRdmaPendingHandshake, 0, SelfId(),
                 {}, nullptr, RdmaRetryWatchdogCookie));
         }
     }

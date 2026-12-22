@@ -161,7 +161,7 @@ namespace {
                 auto ev = std::make_unique<TEvTest>();
                 ev->Record.SetMeta(ToString(cookie));
                 ev->AddPayload(TRope(payload));
-                peers[i].Engine->Send(connections[i], IEventHandle::CreateUnique(
+                peers[i].Engine->Send(connections[i], std::make_unique<IEventHandle>(
                     actors[1 - i], actors[i], ev.release(), IEventHandle::MakeFlags(3, 0), cookie));
             }
         }
@@ -231,7 +231,7 @@ Y_UNIT_TEST_SUITE(InterconnectUringEngine) {
             xdc[0], {.Main = true});
         UNIT_ASSERT(conn);
         auto send = [&](std::unique_ptr<TEvTest> ev) {
-            engine.Engine->Send(conn, IEventHandle::CreateUnique(actor, actor, ev.release()));
+            engine.Engine->Send(conn, std::make_unique<IEventHandle>(actor, actor, ev.release()));
         };
         auto first = std::make_unique<TEvTest>();
         first->AddPayload(TRope(TString(4096, 'x')));

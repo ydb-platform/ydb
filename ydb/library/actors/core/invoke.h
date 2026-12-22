@@ -131,7 +131,7 @@ namespace NActors {
     template<class TInvokeExecutor>
     void ScheduleInvokeActivity(TInvokeExecutor&& executor, const TMonotonic timestamp) {
         auto actorId = TActivationContext::Register(new TScheduledInvokeActivity<TInvokeExecutor>(std::move(executor)));
-        TActivationContext::Schedule(timestamp, IEventHandle::Create(TEvents::TSystem::Wakeup, 0, actorId, actorId, nullptr, 0));
+        TActivationContext::Schedule(timestamp, new IEventHandle(TEvents::TSystem::Wakeup, 0, actorId, actorId, nullptr, 0));
     }
 
     template<class TInvokeExecutor>

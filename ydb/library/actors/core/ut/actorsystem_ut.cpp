@@ -171,14 +171,14 @@ Y_UNIT_TEST_SUITE(TActorSystemTest) {
         const TActorId recipient(destinationNode, 0, 12345, 0);
         const TActorId sender = actorSystem.Register(new TTestActor);
         constexpr ui64 cookie = 123;
-        const bool firstAccepted = actorSystem.Send(IEventHandle::Create(
+        const bool firstAccepted = actorSystem.Send(new IEventHandle(
             recipient, sender, new TEvents::TEvPing, IEventHandle::FlagTrackDelivery, cookie));
-        const bool secondAccepted = actorSystem.Send(IEventHandle::Create(
+        const bool secondAccepted = actorSystem.Send(new IEventHandle(
             recipient, sender, new TEvents::TEvPing, IEventHandle::FlagTrackDelivery, cookie + 1));
 
         const auto dynamicProxy = actorSystem.LookupLocalService(MakeInterconnectProxyId(destinationNode));
         // Drain the receiving proxy's mailbox before inspecting the forwarded events.
-        actorSystem.Send(IEventHandle::Create(dynamicProxy ? dynamicProxy : staticProxy, {}, new TEvents::TEvPing));
+        actorSystem.Send(new IEventHandle(dynamicProxy ? dynamicProxy : staticProxy, {}, new TEvents::TEvPing));
         const bool completed = done.WaitT(TDuration::Seconds(30));
         actorSystem.Stop();
 
@@ -234,19 +234,19 @@ Y_UNIT_TEST_SUITE(TActorSystemTest) {
         auto traceId = NWilson::TTraceId::NewTraceId(10, 4095);
         const TString trace = traceId.GetHexFullTraceId();
         auto payload = new TEvents::TEvUndelivered(123, TEvents::TEvUndelivered::Disconnected);
-        auto request = IEventHandle::CreateUnique(missing, observer, payload,
+        auto request = std::make_unique<IEventHandle>(missing, observer, payload,
             flags, cookie, &fallback, std::move(traceId));
         TIntrusivePtr<TEventSerializedData> buffer;
         if (serialized) {
             buffer = request->GetChainBuffer();
-            request = IEventHandle::CreateUnique(TEvents::TEvUndelivered::EventType,
+            request = std::make_unique<IEventHandle>(TEvents::TEvUndelivered::EventType,
                 flags, missing, observer, buffer, cookie, &fallback, std::move(request->TraceId));
             UNIT_ASSERT(!request->HasEvent());
             UNIT_ASSERT(request->HasBuffer());
         }
 
         const bool accepted = actorSystem.Send(std::move(request));
-        actorSystem.Send(IEventHandle::Create(observer, {}, new TEvents::TEvPing));
+        actorSystem.Send(new IEventHandle(observer, {}, new TEvents::TEvPing));
         const bool completed = done.WaitT(TDuration::Seconds(30));
         actorSystem.Stop();
         UNIT_ASSERT(!accepted);

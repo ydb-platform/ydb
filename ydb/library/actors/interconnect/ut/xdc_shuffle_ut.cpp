@@ -85,7 +85,7 @@ Y_UNIT_TEST_SUITE(InterconnectXdcShuffle) {
         UNIT_ASSERT(info.Sections[2].IsInline);
         UNIT_ASSERT_VALUES_EQUAL(info.Sections[2].Size, 0u);
 
-        auto handle = THolder<IEventHandle>(IEventHandle::Create(TActorId(), TActorId(), event));
+        auto handle = MakeHolder<IEventHandle>(TActorId(), TActorId(), event);
         channel.Push(*handle, pool, TInstant::Zero());
 
         NInterconnect::TOutgoingStream main;
@@ -120,8 +120,8 @@ Y_UNIT_TEST_SUITE(InterconnectXdcShuffle) {
         second->Record.SetBlobID(42);
         UNIT_ASSERT_VALUES_UNEQUAL(second->Record.ByteSize(), 0);
 
-        auto firstHandle = THolder<IEventHandle>(IEventHandle::Create(TActorId(), TActorId(), first));
-        auto secondHandle = THolder<IEventHandle>(IEventHandle::Create(TActorId(), TActorId(), second));
+        auto firstHandle = MakeHolder<IEventHandle>(TActorId(), TActorId(), first);
+        auto secondHandle = MakeHolder<IEventHandle>(TActorId(), TActorId(), second);
         channel.Push(*firstHandle, pool, TInstant::Zero());
         channel.Push(*secondHandle, pool, TInstant::Zero());
 

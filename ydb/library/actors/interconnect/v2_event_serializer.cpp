@@ -850,7 +850,7 @@ namespace NActors {
             }
 
             ev.EvSerInfo.IsExtendedFormat = ev.EventHeader.Flags & IEventHandle::FlagExtendedFormat;
-            eventProcessor->PushEvent(IEventHandle::CreateUnique(
+            eventProcessor->PushEvent(std::make_unique<IEventHandle>(
                 sessionId,
                 ev.EventHeader.Type,
                 ev.EventHeader.Flags & ~IEventHandle::FlagExtendedFormat,

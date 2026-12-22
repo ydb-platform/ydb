@@ -24,7 +24,7 @@ namespace {
     }
 
     std::unique_ptr<IEventHandle> MakeHandle(const TIntrusivePtr<TEventSerializedData>& body) {
-        return IEventHandle::CreateUnique(/*type=*/1, /*flags=*/0, Recipient, Sender, body, /*cookie=*/0);
+        return std::make_unique<IEventHandle>(/*type=*/1, /*flags=*/0, Recipient, Sender, body, /*cookie=*/0);
     }
 
     TIncomingEventQueue::TRecord MakeRecord(std::unique_ptr<IEventHandle> ev, ui64 seqNo) {

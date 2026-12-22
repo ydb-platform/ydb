@@ -79,7 +79,7 @@ namespace NActors {
                 TPeerInfo *peer = GetPeer(peerNodeId);
                 auto guard = TReadGuard(peer->Mutex);
                 if (peer->ActorSystem) {
-                    peer->ActorSystem->Send(IEventHandle::Create(EvCheckSession, 0, peer->ProxyId, {}, nullptr, 0));
+                    peer->ActorSystem->Send(new IEventHandle(EvCheckSession, 0, peer->ProxyId, {}, nullptr, 0));
                 }
             }
 
@@ -145,7 +145,7 @@ namespace NActors {
 
                 void EnqueueForward(TAutoPtr<IEventHandle> ev) {
                     if (Queue.empty()) {
-                        TActivationContext::Send(IEventHandle::Create(EvRam, 0, SelfId(), {}, {}, 0));
+                        TActivationContext::Send(new IEventHandle(EvRam, 0, SelfId(), {}, {}, 0));
                     }
                     Queue.emplace_back(ev.Release());
                 }
@@ -313,7 +313,7 @@ namespace NActors {
                 }
                 if (auto *session = GetSession()) {
                     for (auto&& ev : ev->Get()->Messages) {
-                        auto fw = IEventHandle::CreateUnique(
+                        auto fw = std::make_unique<IEventHandle>(
                             session->SelfId(),
                             ev->Type,
                             ev->Flags & ~(IEventHandle::FlagForwardOnNondelivery | IEventHandle::FlagSubscribeOnSession),

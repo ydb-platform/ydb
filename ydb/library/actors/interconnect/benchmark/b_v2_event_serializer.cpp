@@ -36,7 +36,7 @@ namespace {
         } else {
             ev->Record.AddSomeData(TString(payloadSize, 'x'));
         }
-        return IEventHandle::CreateUnique(Recipient, Sender, ev.release(),
+        return std::make_unique<IEventHandle>(Recipient, Sender, ev.release(),
             IEventHandle::MakeFlags(channel, 0), cookie);
     }
 
@@ -50,7 +50,7 @@ namespace {
 
     std::unique_ptr<IEventHandle> WrapSerializedData(const TIntrusivePtr<TEventSerializedData>& data,
             ui16 channel, ui64 cookie) {
-        return IEventHandle::CreateUnique(TEvBench::EventType, IEventHandle::MakeFlags(channel, 0),
+        return std::make_unique<IEventHandle>(TEvBench::EventType, IEventHandle::MakeFlags(channel, 0),
             Recipient, Sender, data, cookie);
     }
 

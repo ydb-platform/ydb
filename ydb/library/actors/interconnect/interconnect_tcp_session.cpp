@@ -749,11 +749,11 @@ namespace NActors {
         if (!RamInQueue || (!batching && RamInQueue->Batching && batchPeriod != TDuration())) {
             auto ev = NActors::MakeEventUnique<TEvRam>(batching);
             RamInQueue = ev.get();
-            TAutoPtr<IEventHandle> handle = IEventHandle::Create(SelfId(), SelfId(), ev.release());
+            auto handle = IEventHandle::CreateUnique(SelfId(), SelfId(), ev.release());
             if (batching && batchPeriod != TDuration()) {
-                TActivationContext::Schedule(batchPeriod, handle);
+                TActivationContext::Schedule(batchPeriod, handle.release());
             } else {
-                TActivationContext::Send(handle);
+                TActivationContext::Send(handle.release());
             }
             LWPROBE(StartRam, Proxy->PeerNodeId);
             RamStartedCycles = GetCycleCountFast();
@@ -2042,11 +2042,11 @@ namespace NActors {
             renderSubscriberGroups("Subscription history", SubscriberHistory, SubscriberHistoryOverflow);
         }
 
-        TAutoPtr<IEventHandle> h = IEventHandle::Create(ev->Recipient, ev->Sender, NActors::NewEvent<NMon::TEvHttpInfoRes>(str.Str()));
+        auto h = IEventHandle::CreateUnique(ev->Recipient, ev->Sender, NActors::NewEvent<NMon::TEvHttpInfoRes>(str.Str()));
         if (ReceiverId) {
             h->Rewrite(h->Type, ReceiverId);
         }
-        TActivationContext::Send(h);
+        TActivationContext::Send(h.release());
     }
 
     void TInterconnectSessionKiller::Bootstrap() {

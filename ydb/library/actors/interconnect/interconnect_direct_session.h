@@ -152,7 +152,7 @@ namespace NActors {
         void EnqueueCommand(const TActorId& actorId, TIntrusivePtr<IReceiveCallback> callback) {
             if (CommandQueue.Push(TCommand{actorId, std::move(callback)})) {
                 // queue went empty -> non-empty: wake the stable session actor to drain the queue
-                ActorSystem->Send(IEventHandle::Create(static_cast<ui32>(ENetwork::EvProcessDirectSessionQueue),
+                ActorSystem->Send(new IEventHandle(static_cast<ui32>(ENetwork::EvProcessDirectSessionQueue),
                     0, SessionId, TActorId(), nullptr, 0));
             }
         }

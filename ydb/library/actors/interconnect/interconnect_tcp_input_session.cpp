@@ -302,7 +302,7 @@ namespace NActors {
         }
         LastReceiveTimestamp = TActivationContext::Monotonic();
         OnStartRecieveReady();
-        TActivationContext::Send(IEventHandle::Create(EvResumeReceiveData, 0, SelfId(), {}, nullptr, 0));
+        TActivationContext::Send(new IEventHandle(EvResumeReceiveData, 0, SelfId(), {}, nullptr, 0));
     }
 
     void TInputSessionTCP::OnStartRecieveReady() {
@@ -353,7 +353,7 @@ namespace NActors {
 
     void TInterconnectSessionRdma::OnStartRecieveReady() {
         Become(&TInterconnectSessionRdma::TransitionStateFunc);
-        TActivationContext::Send(IEventHandle::Create(EvProcessEarlyRdmaRecvs, 0, SelfId(), {}, nullptr, 0));
+        TActivationContext::Send(new IEventHandle(EvProcessEarlyRdmaRecvs, 0, SelfId(), {}, nullptr, 0));
     }
 
     void TInterconnectSessionRdma::ProcessEarlyRdmaRecvs() {
@@ -510,7 +510,7 @@ namespace NActors {
         for (;;) {
             if (progress && limit.CheckExceeded()) {
                 // we have hit processing time limit for this message, send notification to resume processing a bit later
-                TActivationContext::Send(IEventHandle::Create(EvResumeReceiveData, 0, SelfId(), {}, nullptr, 0));
+                TActivationContext::Send(new IEventHandle(EvResumeReceiveData, 0, SelfId(), {}, nullptr, 0));
                 enoughCpu = false;
                 ++CpuStarvationEvents;
                 break;
@@ -1232,7 +1232,7 @@ namespace NActors {
 
             ReallocPayload(payload, Common->Settings.RdmaPayloadCopySizeThreshold);
 
-            auto ev = IEventHandle::CreateUnique(SessionId,
+            auto ev = std::make_unique<IEventHandle>(SessionId,
                 descr.Type,
                 descr.Flags & ~IEventHandle::FlagExtendedFormat,
                 descr.Recipient,

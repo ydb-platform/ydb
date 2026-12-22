@@ -163,7 +163,7 @@ TEST_P(RdmaSendReceiveTestCqMode, MainChannelPreSerializedBuffer) {
         UNIT_ASSERT(NInterconnect::NRdma::TryExtractFromRcBuf(iter.GetChunk()).Empty());
     }
 
-    UNIT_ASSERT(cluster.GetNode(2)->GetActorSystem()->Send(IEventHandle::Create(
+    UNIT_ASSERT(cluster.GetNode(2)->GetActorSystem()->Send(new IEventHandle(
         TEvTestSerialization::EventType,
         0,
         receiver,
@@ -217,7 +217,7 @@ TEST_P(RdmaSendReceiveTestCqMode, MainChannelRdmaPreSerializedBuffer) {
     iter += iter.ContiguousSize();
     UNIT_ASSERT(!iter.Valid());
 
-    UNIT_ASSERT(cluster.GetNode(2)->GetActorSystem()->Send(IEventHandle::Create(
+    UNIT_ASSERT(cluster.GetNode(2)->GetActorSystem()->Send(new IEventHandle(
         TEvTestSerialization::EventType,
         0,
         receiver,

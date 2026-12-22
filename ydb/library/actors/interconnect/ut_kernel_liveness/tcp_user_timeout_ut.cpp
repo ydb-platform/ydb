@@ -69,7 +69,7 @@ public:
 private:
     void HandlePing(TAutoPtr<IEventHandle>& ev) {
         Received.fetch_add(1, std::memory_order_relaxed);
-        TActivationContext::Send(IEventHandle::Create(TEvents::THelloWorld::Pong, 0, ev->Sender, SelfId(), nullptr, ev->Cookie));
+        TActivationContext::Send(new IEventHandle(TEvents::THelloWorld::Pong, 0, ev->Sender, SelfId(), nullptr, ev->Cookie));
     }
 
     STRICT_STFUNC(StateFunc,
@@ -191,7 +191,7 @@ private:
         FloodStartedAtUs.store(TInstant::Now().MicroSeconds(), std::memory_order_relaxed);
         const ui32 flags = IEventHandle::FlagTrackDelivery | IEventHandle::FlagGenerateUnsureUndelivered;
         for (size_t i = 0; i < Messages; ++i) {
-            TActivationContext::Send(IEventHandle::Create(TEvents::THelloWorld::Ping, flags, Recipient,
+            TActivationContext::Send(new IEventHandle(TEvents::THelloWorld::Ping, flags, Recipient,
                 SelfId(), MakeIntrusive<TEventSerializedData>(TString(Payload), TEventSerializationInfo{}), i + 1));
             Sent.fetch_add(1, std::memory_order_relaxed);
         }

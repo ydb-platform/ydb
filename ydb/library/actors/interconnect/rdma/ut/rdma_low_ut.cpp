@@ -686,7 +686,7 @@ TEST_P(TCqMode, DeregisteredQpDoesNotGetTerminalReceiveError) {
     ASSERT_TRUE(ev);
     EXPECT_TRUE(ev->Get()->IsCqError());
 
-    rdma.ActorSystem->Send(IEventHandle::Create(deregisteredActor, edge, new TEvents::TEvPing()), 0);
+    rdma.ActorSystem->Send(new IEventHandle(deregisteredActor, edge, new TEvents::TEvPing()), 0);
     auto pong = rdma.ActorSystem->GrabEdgeEvent<TEvents::TEvPong>(edge, TDuration::Seconds(5));
     ASSERT_TRUE(pong);
     EXPECT_EQ(receiveCounter->load(std::memory_order_relaxed), 0);

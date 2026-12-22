@@ -131,8 +131,8 @@ struct TEventHolder : TNonCopyable {
             retroSpan->EndError();
         }
         auto ev = Event
-            ? IEventHandle::CreateUnique(r, s, Event.Release(), d.Flags, d.Cookie, f, Span.GetTraceId())
-            : IEventHandle::CreateUnique(d.Type, d.Flags, r, s, std::move(Buffer), d.Cookie, f, Span.GetTraceId());
+            ? std::make_unique<IEventHandle>(r, s, Event.Release(), d.Flags, d.Cookie, f, Span.GetTraceId())
+            : std::make_unique<IEventHandle>(d.Type, d.Flags, r, s, std::move(Buffer), d.Cookie, f, Span.GetTraceId());
         NActors::TActivationContext::Send(IEventHandle::ForwardOnNondelivery(std::move(ev), NActors::TEvents::TEvUndelivered::Disconnected, unsure));
     }
 

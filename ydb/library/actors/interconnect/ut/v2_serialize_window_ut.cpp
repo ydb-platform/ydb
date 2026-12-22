@@ -44,7 +44,7 @@ Y_UNIT_TEST_SUITE(InterconnectV2SerializeWindow) {
                 TEventSerializer serializer(false, xdc);
                 auto ev = std::make_unique<TEvPayload>();
                 ev->Record.SetMeta(TString(MinWindow, 'x'));
-                serializer.Push(IEventHandle::CreateUnique(TActorId(2, 0, 1, 0), TActorId(1, 0, 1, 0), ev.release()));
+                serializer.Push(std::make_unique<IEventHandle>(TActorId(2, 0, 1, 0), TActorId(1, 0, 1, 0), ev.release()));
                 serializer.Push(ping);
                 serializer.Push(ping);
 
@@ -152,7 +152,7 @@ Y_UNIT_TEST_SUITE(InterconnectV2SerializeWindow) {
                 auto ev = std::make_unique<TEvPayload>();
                 ev->Record.SetMeta("window");
                 ev->AddPayload(TRope(TString(4096, 'x')));
-                auto handle = IEventHandle::CreateUnique(TActorId(2, 0, 1, 0), TActorId(1, 0, 1, 0),
+                auto handle = std::make_unique<IEventHandle>(TActorId(2, 0, 1, 0), TActorId(1, 0, 1, 0),
                     ev.release(), 0, i);
                 if (preserialize) {
                     handle->Preserialize(true);
@@ -213,7 +213,7 @@ Y_UNIT_TEST_SUITE(InterconnectV2SerializeWindow) {
         auto ev = std::make_unique<TEvPayload>();
         ev->Record.SetMeta("short");
         ev->AddPayload(TRope(TString(32 * 1024, 'y')));
-        auto handle = IEventHandle::CreateUnique(TActorId(2, 0, 1, 0), TActorId(1, 0, 1, 0),
+        auto handle = std::make_unique<IEventHandle>(TActorId(2, 0, 1, 0), TActorId(1, 0, 1, 0),
             ev.release(), 0, 1);
         serializer.Push(std::move(handle));
 

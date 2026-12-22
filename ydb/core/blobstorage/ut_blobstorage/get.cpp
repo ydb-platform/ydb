@@ -153,7 +153,7 @@ Y_UNIT_TEST_SUITE(Get) {
         for (ui32 i = 0; i < queryCount; ++i) {
             queries[i].Set(i % 2 ? secondBlobId : originalBlobId);
         }
-        auto get = std::make_unique<TEvBlobStorage::TEvGet>(queries, queryCount, TInstant::Max(), NKikimrBlobStorage::AsyncRead);
+        auto get = NActors::MakeEventUnique<TEvBlobStorage::TEvGet>(queries, queryCount, TInstant::Max(), NKikimrBlobStorage::AsyncRead);
         get->ReaderTabletData = {tabletId, tabletGeneration};
         test.Runtime->WrapInActorContext(test.Edge, [&] {
             SendToBSProxy(test.Edge, test.Info->GroupID, get.release());

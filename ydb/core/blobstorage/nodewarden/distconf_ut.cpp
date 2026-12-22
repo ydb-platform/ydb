@@ -7877,7 +7877,7 @@ selector_config: []
         const auto replace = [&](ui64 version, const auto& target, bool automaticSchemeBoard) {
             auto request = fixture.MakeReplaceRequest(target, version, "mirror-3-dc", automaticSchemeBoard);
             response.reset();
-            runtime.Send(new IEventHandle(root, edge, request.release()), 1);
+            runtime.Send(IEventHandle::Create(root, edge, request.release()), 1);
             UNIT_ASSERT(SimUntil(runtime, [&] { return response.has_value(); }));
             UNIT_ASSERT_C(response->GetStatus() == TResult::OK, response->ShortDebugString());
             const auto published = QueryKeeper(runtime, root).GetQueryConfig().GetConfig();
@@ -7972,7 +7972,7 @@ selector_config: []
         const auto replace = [&](ui64 version, const auto& target) {
             auto request = fixture.MakeReplaceRequest(target, version, "mirror-3-dc");
             response.reset();
-            runtime.Send(new IEventHandle(root, edge, request.release()), 1);
+            runtime.Send(IEventHandle::Create(root, edge, request.release()), 1);
             UNIT_ASSERT(SimUntil(runtime, [&] { return response.has_value(); }));
             UNIT_ASSERT_C(response->GetStatus() == TResult::OK, response->ShortDebugString());
             return QueryKeeper(runtime, root).GetQueryConfig().GetConfig();
@@ -8036,7 +8036,7 @@ selector_config: []
         const auto replace = [&](ui64 version, TResult::EStatus expected) {
             auto request = fixture.MakeReplaceRequest(target, version, "mirror-3-dc");
             response.reset();
-            runtime.Send(new IEventHandle(root, edge, request.release()), 1);
+            runtime.Send(IEventHandle::Create(root, edge, request.release()), 1);
             UNIT_ASSERT(SimUntil(runtime, [&] { return response.has_value(); }));
             UNIT_ASSERT_C(response->GetStatus() == expected, response->ShortDebugString());
         };
@@ -8089,7 +8089,7 @@ selector_config: []
             target.MutableSelfManagementConfig()->ClearEnableDistconfCommitBarrier();
             auto request = fixture.MakeReplaceRequest(target, 0, "mirror-3-dc");
             response.reset();
-            runtime.Send(new IEventHandle(fixture.Root(), edge, request.release()), 1);
+            runtime.Send(IEventHandle::Create(fixture.Root(), edge, request.release()), 1);
             UNIT_ASSERT(SimUntil(runtime, [&] { return response.has_value(); }, TDuration::Seconds(60)));
         };
         disable();
@@ -8144,15 +8144,16 @@ selector_config: []
         runtime.FilterFunction = [&](ui32 node, std::unique_ptr<IEventHandle>& ev) {
             if (ev->GetTypeRewrite() == TRead::EventType
                     && (failFirstRead.erase(ev->Get<TRead>()->Path) || offline(ev->Get<TRead>()->Path))) {
-                runtime.Send(new IEventHandle(ev->Sender, ev->Recipient,
-                    new TReadResult(std::nullopt, NPDisk::EPDiskMetadataOutcome::ERROR, {}), 0, ev->Cookie), node);
+                runtime.Send(IEventHandle::Create(ev->Sender, ev->Recipient,
+                    NActors::NewEvent<TReadResult>(std::nullopt, NPDisk::EPDiskMetadataOutcome::ERROR,
+                        NKikimrBlobStorage::TPDiskMetadataRecord{}), 0, ev->Cookie), node);
                 return false;
             }
             if (ev->GetTypeRewrite() == TWrite::EventType) {
                 const auto& write = *ev->Get<TWrite>();
                 if (offline(write.Path)) {
-                    runtime.Send(new IEventHandle(ev->Sender, ev->Recipient,
-                        new TWriteResult(write, std::nullopt, NPDisk::EPDiskMetadataOutcome::ERROR), 0, ev->Cookie), node);
+                    runtime.Send(IEventHandle::Create(ev->Sender, ev->Recipient,
+                        NActors::NewEvent<TWriteResult>(write, std::nullopt, NPDisk::EPDiskMetadataOutcome::ERROR), 0, ev->Cookie), node);
                     return false;
                 }
                 if (!write.IsCheckpoint && write.Record.GetProposedStorageConfig().GetFingerprint() == expected.GetFingerprint()) {

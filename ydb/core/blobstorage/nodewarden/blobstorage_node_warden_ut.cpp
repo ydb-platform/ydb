@@ -2092,7 +2092,7 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
             if (request->Vote) {
                 request->Vote->VotingCluster.emplace("assembly");
             }
-            runtime.Send(new IEventHandle(warden, client, request));
+            runtime.Send(IEventHandle::Create(warden, client, request));
             const auto result = runtime.GrabEdgeEventRethrow<TResult>(client);
             UNIT_ASSERT(result && result->Get()->Outcome == (rejected ? EOutcome::ERROR : EOutcome::OK));
             UNIT_ASSERT_VALUES_EQUAL(result->Get()->Rejected, rejected);
@@ -2113,30 +2113,30 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
         const auto initial = next({}, false);
         const auto active = next(initial, true);
         const auto disabled = next(active, false);
-        write(new TWrite(path, initial));
-        write(new TWrite(path, active, true));
+        write(NActors::NewEvent<TWrite>(path, initial));
+        write(NActors::NewEvent<TWrite>(path, active, true));
         TConfigBallot ballot;
         ballot.SetRound(8);
         ActorIdToProto(TActorId(1, 0, 256, 1), ballot.MutableRootId());
-        write(new TWrite(path, ballot, std::nullopt));
+        write(NActors::NewEvent<TWrite>(path, ballot, std::nullopt));
         const auto accepted = next(active, minority);
-        write(new TWrite(path, ballot, accepted.GetCommittedStorageConfig()));
+        write(NActors::NewEvent<TWrite>(path, ballot, accepted.GetCommittedStorageConfig()));
         if (minority) {
-            auto pending = write(new TWrite(path, ballot, std::nullopt));
+            auto pending = write(NActors::NewEvent<TWrite>(path, ballot, std::nullopt));
             pending->SetCommitPendingFingerprint(accepted.GetCommittedStorageConfig().GetFingerprint());
             UNIT_ASSERT(!NStorage::StageLegacyCheckpoint(*pending, disabled.GetCommittedStorageConfig()));
         }
         auto foreign = disabled;
         foreign.MutableCommittedStorageConfig()->SetClusterUUID("foreign");
         NStorage::TDistributedConfigKeeper::UpdateFingerprint(foreign.MutableCommittedStorageConfig());
-        write(new TWrite(path, foreign, true), true);
-        const auto clean = write(new TWrite(path, disabled, true));
+        write(NActors::NewEvent<TWrite>(path, foreign, true), true);
+        const auto clean = write(NActors::NewEvent<TWrite>(path, disabled, true));
         UNIT_ASSERT(clean && clean->SerializeAsString() == disabled.SerializeAsString());
-        write(new TWrite(path, ballot, std::nullopt), true);
+        write(NActors::NewEvent<TWrite>(path, ballot, std::nullopt), true);
         auto proposal = disabled;
         *proposal.MutableProposedStorageConfig() = next(disabled, false).GetCommittedStorageConfig();
-        write(new TWrite(path, proposal));
-        write(new TWrite(path, disabled, true), true);
+        write(NActors::NewEvent<TWrite>(path, proposal));
+        write(NActors::NewEvent<TWrite>(path, disabled, true), true);
     }
 
     Y_UNIT_TEST(OfflineMetadataReadRejectsUncertainRecord) {

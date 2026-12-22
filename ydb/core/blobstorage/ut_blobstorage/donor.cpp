@@ -539,7 +539,7 @@ Y_UNIT_TEST_SUITE(Donor) {
                     if (donorRequests == 1) {
                         auto reply = std::make_unique<TEvBlobStorage::TEvVGetResult>();
                         reply->MakeError(NKikimrProto::DEADLINE, "donor read timeout", msg->Record);
-                        runtime.Send(new IEventHandle(ev->Sender, ev->GetRecipientRewrite(), reply.release(), 0,
+                        runtime.Send(IEventHandle::Create(ev->Sender, ev->GetRecipientRewrite(), reply.release(), 0,
                             ev->Cookie), ev->Sender.NodeId());
                         return false;
                     }
@@ -556,7 +556,7 @@ Y_UNIT_TEST_SUITE(Donor) {
             UNIT_ASSERT_C(predicate(), phase);
         };
 
-        runtime.Send(new IEventHandle(TEvBlobStorage::EvCommenceRepl, 0, acceptorActor, {}, nullptr, 0),
+        runtime.Send(IEventHandle::Create(TEvBlobStorage::EvCommenceRepl, 0, acceptorActor, {}, nullptr, 0),
             acceptorActor.NodeId());
         waitUntil([&] { return peerRead != nullptr; }, "peer fallback was not requested");
         UNIT_ASSERT_VALUES_EQUAL(dropRequests, 0);
@@ -564,7 +564,7 @@ Y_UNIT_TEST_SUITE(Donor) {
 
         auto* get = peerRead->Get<TEvBlobStorage::TEvGet>();
         auto result = get->MakeErrorResponse(NKikimrProto::ERROR, "peer read failure", TGroupId::FromValue(groupId));
-        runtime.Send(new IEventHandle(peerRead->Sender, peerRead->GetRecipientRewrite(), result.release(), 0,
+        runtime.Send(IEventHandle::Create(peerRead->Sender, peerRead->GetRecipientRewrite(), result.release(), 0,
             peerRead->Cookie), peerRead->Sender.NodeId());
         peerRead.reset();
 

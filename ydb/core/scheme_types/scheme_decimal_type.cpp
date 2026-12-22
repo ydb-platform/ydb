@@ -12,6 +12,8 @@
 
 namespace NKikimr::NScheme {
 
+static constexpr char InvalidDecimal[] = "[invalid decimal]";
+
 TDecimalType::TDecimalType(ui32 precision, ui32 scale)
     : Precision(precision)
     , Scale(scale)
@@ -25,13 +27,15 @@ bool TDecimalType::operator==(const TDecimalType& other) const {
 } 
 
 TString TDecimalType::CellValueToString(const std::pair<ui64, i64>& cellValue) const {
-    return NYql::NDecimal::ToString(NYql::NDecimal::FromHalfs(cellValue.first, cellValue.second),
+    const auto value = NYql::NDecimal::ToString(NYql::NDecimal::FromHalfs(cellValue.first, cellValue.second),
         Precision, Scale);
+    return TString(value ? value : InvalidDecimal);
 }
 
 void TDecimalType::CellValueToStream(const std::pair<ui64, i64>& cellValue, IOutputStream& out) const {
-    out << NYql::NDecimal::ToString(NYql::NDecimal::FromHalfs(cellValue.first, cellValue.second),
+    const auto value = NYql::NDecimal::ToString(NYql::NDecimal::FromHalfs(cellValue.first, cellValue.second),
         Precision, Scale);
+    out << (value ? value : InvalidDecimal);
 }    
 
 const std::optional<TDecimalType> TDecimalType::ParseTypeName(const TStringBuf& typeName) {

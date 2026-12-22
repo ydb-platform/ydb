@@ -1102,9 +1102,134 @@ TExprBase BuildHnswSearchRead(const TKqlReadTableVectorIndex& search, const TInd
     return LookupMissingHnswColumns(search.Table(), main, search.Columns(), missing, postingSearch, ctx, pos);
 }
 
+constexpr TStringBuf HnswScoreColumnName = "__ydb_vector_score";
+
+bool CanReadHnswScores(const TKqlReadTableVectorIndex& search, const TKikimrTableMetadata& posting,
+    const TKqpOptimizeContext& kqpCtx)
+{
+    return !posting.Columns.contains(HnswScoreColumnName)
+        && AllOf(search.Columns(), [&](const auto& column) { return posting.Columns.contains(column.Value()); })
+        && !kqpCtx.Tables->ExistingTable(kqpCtx.Cluster, search.Table().Path()).Metadata->Columns.contains(HnswScoreColumnName);
+}
+
+TKqlReadTableVectorIndex BuildHnswSearchReadWithScores(
+    const TKqlReadTableVectorIndex& search, const TCoAtom& scoreColumn, TExprContext& ctx)
+{
+    auto columns = search.Columns().Ref().ChildrenList();
+    columns.push_back(scoreColumn.Ptr());
+    return Build<TKqlReadTableVectorIndex>(ctx, search.Pos())
+        .Table(search.Table()).Index(search.Index())
+        .Columns<TCoAtomList>().Add(columns).Build()
+        .TopK(search.TopK()).TargetVector(search.TargetVector())
+        .PrefixRows<TCoVoid>().Build().ScoreColumn(scoreColumn)
+        .Done();
+}
+
+TExprBase BuildHnswScoreSortKey(const TCoAtom& scoreColumn, const TExprBase& row,
+    const TCoTopBase& top, const Ydb::Table::VectorIndexSettings& settings, TExprContext& ctx)
+{
+    const auto pos = scoreColumn.Pos();
+    const auto score = Build<TCoMember>(ctx, pos).Struct(row).Name(scoreColumn).Done();
+    // Both cosine index types accept distance ASC and similarity DESC.
+    if (NKikimr::NKMeans::IsCosineMetric(settings) && top.SortDirections().Cast<TCoBool>().Literal().Value() == "true") {
+        return Build<TCoSub>(ctx, pos)
+            .Left<TCoFloat>().Literal().Build("1").Build()
+            .Right(score)
+            .Done();
+    }
+    return score;
+}
+
+struct THnswScoreProjection {
+    TCoLambda Lambda;
+    TCoAtomList Columns;
+};
+
+std::optional<THnswScoreProjection> TryExtendHnswScoreProjection(
+    const TCoLambda& lambda, const TCoJust& projectedRow, const TCoAtom& scoreColumn, TExprContext& ctx)
+{
+    const auto projection = projectedRow.Input().Maybe<TCoAsStruct>();
+    if (!projection) {
+        return std::nullopt;
+    }
+
+    TVector<TCoAtom> resultColumns;
+    for (const auto& field : projection.Cast().Args()) {
+        const auto name = TCoNameValueTuple{field}.Name();
+        if (name.Value() == scoreColumn.Value()) {
+            return std::nullopt;
+        }
+        resultColumns.push_back(name);
+    }
+
+    const auto pos = scoreColumn.Pos();
+    auto fields = projection.Cast().Ref().ChildrenList();
+    fields.push_back(Build<TCoNameValueTuple>(ctx, pos).Name(scoreColumn)
+        .Value<TCoMember>().Struct(lambda.Args().Arg(0)).Name(scoreColumn).Build()
+        .Done().Ptr());
+    const auto extended = ctx.ChangeChildren(projection.Cast().Ref(), std::move(fields));
+    return THnswScoreProjection{
+        TCoLambda{ctx.ReplaceNode(lambda.Ptr(), projection.Cast().Ref(), extended)},
+        Build<TCoAtomList>(ctx, pos).Add(resultColumns).Done(),
+    };
+}
+
+TMaybeNode<TExprBase> TryRewriteHnswTopSortWithScores(
+    const TKqlReadTableVectorIndex& search, const TMaybeNode<TCoFlatMap>& flatMap,
+    const TExprBase& lambdaArgs, const TExprBase& lambdaBody, const TCoTopBase& top,
+    const TIndexDescription& index, const TKikimrTableMetadata* postingTable,
+    const TKqpOptimizeContext& kqpCtx, TExprContext& ctx)
+{
+    if (!kqpCtx.Config->_KqpEnableHnswScoreTransport.Get().GetOrElse(false)
+            || index.Type != TIndexDescription::EType::GlobalSyncHnsw || !postingTable) {
+        return {};
+    }
+    // The caller already matched the query's metric and ordering to the index.
+    const auto& settings = std::get<NKikimrKqp::TVectorIndexKmeansTreeDescription>(index.SpecializedIndexDescription).settings().settings();
+    if (settings.vector_type() != Ydb::Table::VectorIndexSettings::VECTOR_TYPE_FLOAT
+            || !CanReadHnswScores(search, *postingTable, kqpCtx)) {
+        return {};
+    }
+
+    const auto projectedRow = flatMap.Lambda().Body().Maybe<TCoJust>();
+    if (flatMap && !projectedRow) {
+        return {};
+    }
+    const auto pos = search.Pos();
+    const auto scoreColumn = Build<TCoAtom>(ctx, pos).Value(HnswScoreColumnName).Done();
+    const bool distanceInProjection = flatMap && lambdaArgs.Raw() == flatMap.Cast().Lambda().Args().Raw();
+    std::optional<THnswScoreProjection> projection;
+    if (flatMap && !distanceInProjection) {
+        // The caller has verified that the embedding used by the outer sort passes through.
+        projection = TryExtendHnswScoreProjection(flatMap.Cast().Lambda(), projectedRow.Cast(), scoreColumn, ctx);
+        if (!projection) {
+            return {};
+        }
+    }
+
+    auto read = BuildHnswSearchReadWithScores(search, scoreColumn, ctx).Ptr();
+    const auto score = BuildHnswScoreSortKey(scoreColumn, TExprBase{lambdaArgs.Ref().ChildPtr(0)}, top, settings, ctx);
+    if (distanceInProjection) {
+        read = ctx.NewCallable(flatMap.Cast().Pos(), "FlatMap", {
+            read, ctx.ReplaceNode(flatMap.Cast().Lambda().Ptr(), lambdaBody.Ref(), score.Ptr())});
+        VectorTopMain(ctx, top, read);
+        return TExprBase{read};
+    }
+
+    if (projection) {
+        read = ctx.NewCallable(flatMap.Cast().Pos(), "FlatMap", {read, projection->Lambda.Ptr()});
+    }
+
+    const auto topWithScore = TCoTopBase{ctx.ReplaceNode(top.Ptr(), lambdaBody.Ref(), score.Ptr())};
+    VectorTopMain(ctx, topWithScore, read);
+    return Build<TCoExtractMembers>(ctx, pos)
+        .Input(read).Members(projection ? projection->Columns : search.Columns()).Done();
+}
+
 TExprBase DoRewriteTopSortOverKMeansTreeToVectorSearch(
     const TReadMatch& match, const TMaybeNode<TCoFlatMap>& flatMap, const TExprBase& lambdaArgs, const TExprBase& lambdaBody, const TCoTopBase& top,
-    TExprContext& ctx, const TKqpOptimizeContext& kqpCtx, const TIndexDescription& indexDesc)
+    TExprContext& ctx, const TKqpOptimizeContext& kqpCtx, const TIndexDescription& indexDesc,
+    const TKikimrTableMetadata* postingTable)
 {
     YQL_ENSURE(TIndexDescription::IsVectorIndex(indexDesc.Type), "expected a distributed vector index");
 
@@ -1138,8 +1263,12 @@ TExprBase DoRewriteTopSortOverKMeansTreeToVectorSearch(
         .TopK(top.Count())
         .TargetVector(TExprBase{targetVector})
         .Done();
-    auto read = BuildHnswSearchRead(search, indexDesc, kqpCtx, ctx).Ptr();
+    if (const auto ranked = TryRewriteHnswTopSortWithScores(search, flatMap,
+            lambdaArgs, lambdaBody, top, indexDesc, postingTable, kqpCtx, ctx)) {
+        return ranked.Cast();
+    }
 
+    auto read = BuildHnswSearchRead(search, indexDesc, kqpCtx, ctx).Ptr();
     if (flatMap) {
         read = Build<TCoFlatMap>(ctx, flatMap.Cast().Pos())
             .Input(read)
@@ -1148,7 +1277,6 @@ TExprBase DoRewriteTopSortOverKMeansTreeToVectorSearch(
     }
 
     VectorTopMain(ctx, top, read);
-
     return TExprBase{read};
 }
 
@@ -3922,7 +4050,7 @@ TMaybeNode<TExprBase> KqpRewriteTopSortOverIndexRead(const TExprBase& node, TExp
         if (kqpCtx.Config->GetEnableVectorSearchActor()
                 || indexDesc->Type == TIndexDescription::EType::GlobalSyncHnsw) {
             return DoRewriteTopSortOverKMeansTreeToVectorSearch(readTableIndex, maybeFlatMap, lambdaArgs, lambdaBody, topBase,
-                                                                ctx, kqpCtx, *indexDesc);
+                                                                ctx, kqpCtx, *indexDesc, posting ? posting->Metadata.Get() : nullptr);
         }
         return DoRewriteTopSortOverKMeansTree(readTableIndex, maybeFlatMap, lambdaArgs, lambdaBody, topBase,
                                               ctx, kqpCtx, tableDesc, *indexDesc, *implTable);

@@ -43,8 +43,7 @@ Y_UNIT_TEST_SUITE(TPersistentBufferBarriersManagerTest) {
         const ui64 oldLsns[] = {1, 2};
         memcpy(oldHeader.CompactLsns, oldLsns, sizeof(oldLsns));
         UNIT_ASSERT(mgr.AddErase(&oldHeader.Header, 0, 10));
-        std::map<TPersistentBufferId, TPersistentBuffer> buffers;
-        mgr.RestoreErases(buffers, alloc);
+        mgr.RestoreErases(alloc);
         UNIT_ASSERT_VALUES_EQUAL(alloc.GetFreeSpace(), 1023);
 
         std::vector<ui64> newLsns = {564, 565};
@@ -60,10 +59,9 @@ Y_UNIT_TEST_SUITE(TPersistentBufferBarriersManagerTest) {
         auto recoveredAlloc = MakeAllocator();
         UNIT_ASSERT(recovered.AddErase(&update->Header.Header, update->ChunkIdx, update->SectorIdx));
         UNIT_ASSERT(!recovered.AddErase(&oldHeader.Header, 0, 10));
-        buffers[{100, 1}].Records[564] = {};
-        buffers[{100, 1}].Records[565] = {};
-        recovered.RestoreErases(buffers, recoveredAlloc);
-        UNIT_ASSERT(buffers.empty());
+        recovered.RestoreErases(recoveredAlloc);
+        UNIT_ASSERT(recovered.IsErased({100, 1, 564}));
+        UNIT_ASSERT(recovered.IsErased({100, 1, 565}));
     }
 
     Y_UNIT_TEST(RestoreKeepsBarriersWithoutRecords) {
@@ -76,8 +74,7 @@ Y_UNIT_TEST_SUITE(TPersistentBufferBarriersManagerTest) {
         header.Barriers[1] = {100, 3, 42, 2};
         header.Barriers[2] = {100, Max<ui32>(), Max<ui64>(), 3};
         UNIT_ASSERT(mgr.AddBarrier(&header.Header, 0, 1));
-        std::map<TPersistentBufferId, TPersistentBuffer> buffers;
-        mgr.RestoreBarriers(buffers, alloc);
+        mgr.RestoreBarriers(alloc);
 
         UNIT_ASSERT_VALUES_EQUAL(mgr.PersistentBufferBarriersLocation.size(), 3);
         UNIT_ASSERT(mgr.PersistentBufferBarriersLocation.contains({100, 1}));
@@ -99,19 +96,30 @@ Y_UNIT_TEST_SUITE(TPersistentBufferBarriersManagerTest) {
         header.Header.Flags = TPersistentBufferHeader::IS_BARRIER;
         header.Header.RecordLsn = 1;
         header.Barriers[0] = {100, 2, 10, 0};
-        std::map<TPersistentBufferId, TPersistentBuffer> buffers;
-        buffers[{100, 2}].Records[5] = {};
 
-        for (ui32 restart = 0; restart != 2; ++restart) {
-            auto mgr = MakeManager();
-            auto alloc = MakeAllocator();
-            UNIT_ASSERT(mgr.AddBarrier(&header.Header, 0, 1));
-            mgr.RestoreBarriers(buffers, alloc);
-            UNIT_ASSERT(buffers.empty());
-            UNIT_ASSERT_VALUES_EQUAL(mgr.GetBarrier(100).Generation, 2);
-            UNIT_ASSERT_VALUES_EQUAL(mgr.GetBarrier(100).Lsn, 10);
-            UNIT_ASSERT(mgr.PersistentBufferBarrierHoles.empty());
-        }
+        auto mgr = MakeManager();
+        auto alloc = MakeAllocator();
+        UNIT_ASSERT(mgr.AddBarrier(&header.Header, 0, 1));
+        mgr.RestoreBarriers(alloc);
+        UNIT_ASSERT(mgr.IsErased({100, 2, 5}));
+        UNIT_ASSERT_VALUES_EQUAL(mgr.GetBarrier(100).Generation, 2);
+        UNIT_ASSERT_VALUES_EQUAL(mgr.GetBarrier(100).Lsn, 10);
+        UNIT_ASSERT(mgr.PersistentBufferBarrierHoles.empty());
+
+        // The header that replaces the restored one keeps the barrier too. Restart with both on disk.
+        const auto [oldChunk, oldSector, replacement] = mgr.MoveBarrier(200, 1, 1, MakeSector(0, 2));
+        UNIT_ASSERT_VALUES_EQUAL(oldChunk, 0);
+        UNIT_ASSERT_VALUES_EQUAL(oldSector, 1);
+        auto restarted = MakeManager();
+        auto restartedAlloc = MakeAllocator();
+        UNIT_ASSERT(restarted.AddBarrier(&replacement.Header.Header, 0, 2));
+        UNIT_ASSERT(restarted.AddBarrier(&header.Header, 0, 1));
+        restarted.RestoreBarriers(restartedAlloc);
+        UNIT_ASSERT(restarted.IsErased({100, 2, 5}));
+        UNIT_ASSERT_VALUES_EQUAL(restarted.GetBarrier(100).Generation, 2);
+        UNIT_ASSERT_VALUES_EQUAL(restarted.GetBarrier(100).Lsn, 10);
+        UNIT_ASSERT_VALUES_EQUAL(restarted.GetBarrier(200).Lsn, 1);
+        UNIT_ASSERT(restarted.PersistentBufferBarrierHoles.empty());
     }
 
     Y_UNIT_TEST(RestoreKeepsOwnershipMarkersWithoutRecords) {
@@ -124,8 +132,7 @@ Y_UNIT_TEST_SUITE(TPersistentBufferBarriersManagerTest) {
         // A deleted slot must not hide subsequent ownership markers.
         header.Barriers[2] = {100, Max<ui32>(), Max<ui64>(), 2};
         UNIT_ASSERT(mgr.AddBarrier(&header.Header, 0, 1));
-        std::map<TPersistentBufferId, TPersistentBuffer> buffers;
-        mgr.RestoreBarriers(buffers, alloc);
+        mgr.RestoreBarriers(alloc);
         UNIT_ASSERT(mgr.PersistentBufferBarriersLocation.contains({100, 1}));
         UNIT_ASSERT(mgr.PersistentBufferBarriersLocation.contains({100, 2}));
         UNIT_ASSERT_VALUES_EQUAL(mgr.GetBarrier(100, 2).Generation, Max<ui32>());
@@ -143,11 +150,11 @@ Y_UNIT_TEST_SUITE(TPersistentBufferBarriersManagerTest) {
         header.Header.RecordLsn = 1;
         header.Barriers[0] = {100, 1, 100, 0};
         UNIT_ASSERT(mgr.AddBarrier(&header.Header, 0, 1));
-        std::map<TPersistentBufferId, TPersistentBuffer> buffers;
-        buffers[{100, 2}].Records[1] = {};
-        mgr.RestoreBarriers(buffers, alloc);
-        UNIT_ASSERT(buffers.contains({100, 2}));
-        UNIT_ASSERT(buffers.at({100, 2}).Records.contains(1));
+        mgr.RestoreBarriers(alloc);
+        UNIT_ASSERT(mgr.IsErased({100, 1, 1}));
+        UNIT_ASSERT(!mgr.IsErased({100, 2, 1}));
+        // Another direct block group of the same tablet has its own barrier.
+        UNIT_ASSERT(!mgr.IsErased({100, 1, 1, 7}));
     }
 
     Y_UNIT_TEST(RemovedBarrierDoesNotReappearAndKeepsFollowingEntries) {
@@ -172,8 +179,7 @@ Y_UNIT_TEST_SUITE(TPersistentBufferBarriersManagerTest) {
                 restored.AddBarrier(&oldHeader.Header, 0, 2);
                 restored.AddBarrier(&after.Header.Header, 0, 3);
             }
-            std::map<TPersistentBufferId, TPersistentBuffer> buffers;
-            restored.RestoreBarriers(buffers, alloc);
+            restored.RestoreBarriers(alloc);
             UNIT_ASSERT(!restored.HasBarrier(100, 1));
             UNIT_ASSERT(restored.HasBarrier(100, 2));
         }
@@ -199,8 +205,7 @@ Y_UNIT_TEST_SUITE(TPersistentBufferBarriersManagerTest) {
         UNIT_ASSERT(mgr.AddBarrier(&first.Header, 0, 1));
         UNIT_ASSERT(mgr.AddBarrier(&last.Header, 0, 2));
 
-        std::map<TPersistentBufferId, TPersistentBuffer> buffers;
-        mgr.RestoreBarriers(buffers, alloc);
+        mgr.RestoreBarriers(alloc);
 
         UNIT_ASSERT(mgr.CanMoveBarrier(newTabletId, headerLimit));
         const auto [oldChunk, oldSector, updated] = mgr.MoveBarrier(newTabletId, 0, 0, MakeSector(0, 3));
@@ -570,14 +575,7 @@ Y_UNIT_TEST_SUITE(TPersistentBufferBarriersManagerTest) {
             bh.Header.RecordIdx = 0;
             bh.Barriers[0] = {tabletId, generation, /*Lsn=*/30};
             mgr.AddBarrier((TPersistentBufferHeader*)&bh, /*chunkIdx=*/0, /*sectorIdx=*/1);
-
-            // RestoreBarriers needs records > barrier to keep the tablet alive.
-            std::map<TPersistentBufferId, TPersistentBuffer> pbsForBarrier;
-            TPersistentBuffer buf;
-            buf.Records[40] = {};
-            buf.Records[50] = {};
-            pbsForBarrier[{tabletId, generation}] = std::move(buf);
-            mgr.RestoreBarriers(pbsForBarrier, alloc);
+            mgr.RestoreBarriers(alloc);
         }
         UNIT_ASSERT_VALUES_EQUAL(mgr.GetBarrier(tabletId).Lsn, 30u);
 
@@ -599,25 +597,15 @@ Y_UNIT_TEST_SUITE(TPersistentBufferBarriersManagerTest) {
         }
         UNIT_ASSERT_VALUES_EQUAL(mgr.GetErasesCount(tabletId), 5u);
 
-        // persistentBuffers only has records > barrier (records <= 30 already
-        // removed by RestoreBarriers in real usage).
-        std::map<TPersistentBufferId, TPersistentBuffer> pbs;
-        {
-            TPersistentBuffer buf;
-            buf.Records[40] = {};
-            buf.Records[50] = {};
-            pbs[{tabletId, generation}] = std::move(buf);
-        }
+        mgr.RestoreErases(alloc);
 
-        mgr.RestoreErases(pbs, alloc);
+        // LSNs 10, 20, 30 were filtered out (≤ barrier=30) from erase.Lsns: the barrier covers them.
         const std::vector<ui64> expectedLsns = {40, 50};
         UNIT_ASSERT_VALUES_EQUAL(mgr.Erases.at({tabletId, 0}).Lsns, expectedLsns);
-
-        // LSNs 10, 20, 30 were filtered out (≤ barrier=30) from erase.Lsns,
-        // so they are NOT applied. LSNs 40 and 50 were applied as erases.
-        // After erasing 40 and 50, the buffer is empty → tablet removed.
-        UNIT_ASSERT_C(pbs.find({tabletId, generation}) == pbs.end(),
-            "Tablet must be removed: records 40 and 50 were erased by RestoreErases");
+        for (ui64 lsn : {10, 20, 30, 40, 50}) {
+            UNIT_ASSERT_C(mgr.IsErased({tabletId, generation, lsn}), "LSN " << lsn << " must be erased");
+        }
+        UNIT_ASSERT(!mgr.IsErased({tabletId, generation, 45}));
     }
 
     Y_UNIT_TEST(RestoreErasesBarrierCoversAllEraseLsns) {
@@ -639,12 +627,7 @@ Y_UNIT_TEST_SUITE(TPersistentBufferBarriersManagerTest) {
             bh.Header.RecordIdx = 0;
             bh.Barriers[0] = {tabletId, generation, /*Lsn=*/100};
             mgr.AddBarrier((TPersistentBufferHeader*)&bh, /*chunkIdx=*/0, /*sectorIdx=*/1);
-
-            std::map<TPersistentBufferId, TPersistentBuffer> pbsForBarrier;
-            TPersistentBuffer buf;
-            buf.Records[200] = {};
-            pbsForBarrier[{tabletId, generation}] = std::move(buf);
-            mgr.RestoreBarriers(pbsForBarrier, alloc);
+            mgr.RestoreBarriers(alloc);
         }
         UNIT_ASSERT_VALUES_EQUAL(mgr.GetBarrier(tabletId).Lsn, 100u);
 
@@ -665,21 +648,11 @@ Y_UNIT_TEST_SUITE(TPersistentBufferBarriersManagerTest) {
             UNIT_ASSERT(mgr.AddErase(&eh.Header, /*chunkIdx=*/0, /*sectorIdx=*/2));
         }
 
-        // persistentBuffers has only record at LSN=200 (above barrier).
-        std::map<TPersistentBufferId, TPersistentBuffer> pbs;
-        {
-            TPersistentBuffer buf;
-            buf.Records[200] = {};
-            pbs[{tabletId, generation}] = std::move(buf);
-        }
-
-        mgr.RestoreErases(pbs, alloc);
-        UNIT_ASSERT(mgr.Erases.at({tabletId, 0}).Lsns.empty());
+        mgr.RestoreErases(alloc);
 
         // All erase LSNs were filtered (≤ barrier=100), so record 200 is untouched.
-        auto pbIt = pbs.find({tabletId, generation});
-        UNIT_ASSERT_C(pbIt != pbs.end(), "Tablet must still exist");
-        UNIT_ASSERT_C(pbIt->second.Records.count(200), "Record 200 must remain untouched");
+        UNIT_ASSERT(mgr.Erases.at({tabletId, 0}).Lsns.empty());
+        UNIT_ASSERT(!mgr.IsErased({tabletId, generation, 200}));
     }
 
     Y_UNIT_TEST(RestoreErasesNoBarrierAppliesAllLsns) {
@@ -704,26 +677,14 @@ Y_UNIT_TEST_SUITE(TPersistentBufferBarriersManagerTest) {
             mgr.AddErase((TPersistentBufferHeader*)&eh, /*chunkIdx=*/0, /*sectorIdx=*/3);
         }
 
-        std::map<TPersistentBufferId, TPersistentBuffer> pbs;
-        {
-            TPersistentBuffer buf;
-            for (ui64 lsn : {5ULL, 15ULL, 25ULL, 35ULL}) {
-                buf.Records[lsn] = {};
-            }
-            pbs[{tabletId, 0}] = std::move(buf);
-        }
-
         auto alloc = MakeAllocator(1024, 0);
-        mgr.RestoreErases(pbs, alloc);
+        mgr.RestoreErases(alloc);
 
         // LSNs 5, 15, 25 must be erased; LSN 35 must remain.
-        auto pbIt = pbs.find({tabletId, 0});
-        UNIT_ASSERT_C(pbIt != pbs.end(), "Tablet must still exist (LSN 35 remains)");
-        auto& records = pbIt->second.Records;
-        UNIT_ASSERT_C(!records.count(5),  "LSN 5 must be erased");
-        UNIT_ASSERT_C(!records.count(15), "LSN 15 must be erased");
-        UNIT_ASSERT_C(!records.count(25), "LSN 25 must be erased");
-        UNIT_ASSERT_C(records.count(35),  "LSN 35 must remain");
+        for (ui64 lsn : {5, 15, 25}) {
+            UNIT_ASSERT_C(mgr.IsErased({tabletId, 0, lsn}), "LSN " << lsn << " must be erased");
+        }
+        UNIT_ASSERT(!mgr.IsErased({tabletId, 0, 35}));
     }
 
     Y_UNIT_TEST(CompactRawPathSkipsDuplicates) {
@@ -926,29 +887,19 @@ Y_UNIT_TEST_SUITE(TPersistentBufferBarriersManagerTest) {
         }
         UNIT_ASSERT_VALUES_EQUAL(mgr.GetErasesCount(tabletId), 3u);
 
-        // persistentBuffers only has generation 2 records (generation 1 was already
-        // cleaned up by RestoreBarriers or never written).
-        std::map<TPersistentBufferId, TPersistentBuffer> pbs;
-        {
-            TPersistentBuffer buf;
-            buf.Records[5] = {};
-            pbs[{tabletId, 2}] = std::move(buf);
-        }
-
-        mgr.RestoreErases(pbs, alloc);
+        mgr.RestoreErases(alloc);
 
         // Keep the generation-1 erase metadata even without live records.
         // Its version must survive until a replacement is persisted.
-        // The generation-2 record must remain untouched.
+        // A generation-2 record with the same LSN must remain untouched.
         UNIT_ASSERT_VALUES_EQUAL(mgr.GetErasesCount(tabletId), 3u);
-        auto pbIt = pbs.find({tabletId, 2});
-        UNIT_ASSERT_C(pbIt != pbs.end(), "Generation-2 record must survive");
-        UNIT_ASSERT_C(pbIt->second.Records.count(5), "LSN 5 in generation 2 must not be erased");
+        UNIT_ASSERT(mgr.IsErased({tabletId, 1, 5}));
+        UNIT_ASSERT_C(!mgr.IsErased({tabletId, 2, 5}), "LSN 5 in generation 2 must not be erased");
     }
 
-    // RestoreBarriers must remove all records from older generations when the
+    // A restored barrier must cover all records from older generations when the
     // barrier is on a newer generation.
-    Y_UNIT_TEST(RestoreBarriersRemovesOldGenerationRecords) {
+    Y_UNIT_TEST(RestoredBarrierCoversOldGenerationRecords) {
         auto mgr = MakeManager();
         auto alloc = MakeAllocator(1024, 0);
 
@@ -968,33 +919,14 @@ Y_UNIT_TEST_SUITE(TPersistentBufferBarriersManagerTest) {
             mgr.AddBarrier((TPersistentBufferHeader*)&bh, /*chunkIdx=*/0, /*sectorIdx=*/1);
         }
 
-        // persistentBuffers has records from generation 1 (old) and generation 2 (current).
-        std::map<TPersistentBufferId, TPersistentBuffer> pbs;
-        {
-            // Generation 1 records — all must be removed.
-            TPersistentBuffer buf1;
-            buf1.Records[1] = {};
-            buf1.Records[100] = {};
-            pbs[{tabletId, 1}] = std::move(buf1);
+        mgr.RestoreBarriers(alloc);
 
-            // Generation 2 records — LSN ≤ 5 removed, LSN > 5 kept.
-            TPersistentBuffer buf2;
-            buf2.Records[3] = {};   // ≤ barrier LSN 5 → removed
-            buf2.Records[10] = {};  // > barrier LSN 5 → kept
-            pbs[{tabletId, 2}] = std::move(buf2);
-        }
-
-        mgr.RestoreBarriers(pbs, alloc);
-
-        // Generation 1 must be completely gone.
-        UNIT_ASSERT_C(pbs.find({tabletId, 1}) == pbs.end(),
-            "All generation-1 records must be removed when barrier is at generation 2");
-
-        // Generation 2: only LSN > 5 must survive.
-        auto it2 = pbs.find({tabletId, 2});
-        UNIT_ASSERT_C(it2 != pbs.end(), "Generation-2 entry must still exist");
-        UNIT_ASSERT_C(!it2->second.Records.count(3), "LSN 3 (≤ barrier) must be removed");
-        UNIT_ASSERT_C(it2->second.Records.count(10), "LSN 10 (> barrier) must remain");
+        UNIT_ASSERT(mgr.IsErased({tabletId, 1, 1}));
+        UNIT_ASSERT_C(mgr.IsErased({tabletId, 1, 100}),
+            "All generation-1 records must be covered when the barrier is at generation 2");
+        UNIT_ASSERT(mgr.IsErased({tabletId, 2, 3}));
+        UNIT_ASSERT_C(mgr.IsErased({tabletId, 2, 5}), "The barrier LSN itself is covered");
+        UNIT_ASSERT(!mgr.IsErased({tabletId, 2, 10}));
     }
 
     // LSN 1 in generation 2 must be independent from LSN 1 in generation 1.
@@ -1026,21 +958,14 @@ Y_UNIT_TEST_SUITE(TPersistentBufferBarriersManagerTest) {
         UNIT_ASSERT(recovered.AddErase(&r2->Header.Header, r2->ChunkIdx, r2->SectorIdx));
         UNIT_ASSERT(!recovered.AddErase(&r1->Header.Header, r1->ChunkIdx, r1->SectorIdx));
 
-        std::map<TPersistentBufferId, TPersistentBuffer> buffers;
-        auto& oldRecords = buffers[{tabletId, 1}].Records;
-        oldRecords[1] = {};
-        oldRecords[2] = {};
-        auto& currentRecords = buffers[{tabletId, 2}].Records;
-        currentRecords[1] = {};
-        currentRecords[2] = {};
-        currentRecords[3] = {};
+        recovered.RestoreErases(recoveredAlloc);
 
-        recovered.RestoreErases(buffers, recoveredAlloc);
-
-        UNIT_ASSERT_VALUES_EQUAL(buffers.at({tabletId, 1}).Records.size(), 2u);
-        const auto& survivingRecords = buffers.at({tabletId, 2}).Records;
-        UNIT_ASSERT_VALUES_EQUAL(survivingRecords.size(), 1u);
-        UNIT_ASSERT(survivingRecords.contains(3));
+        // The erase of generation 2 does not cover the same LSNs of generation 1.
+        UNIT_ASSERT(!recovered.IsErased({tabletId, 1, 1}));
+        UNIT_ASSERT(!recovered.IsErased({tabletId, 1, 2}));
+        UNIT_ASSERT(recovered.IsErased({tabletId, 2, 1}));
+        UNIT_ASSERT(recovered.IsErased({tabletId, 2, 2}));
+        UNIT_ASSERT(!recovered.IsErased({tabletId, 2, 3}));
     }
 
     // MoveBarrier to a new generation must update the stored barrier generation.
@@ -1099,15 +1024,7 @@ Y_UNIT_TEST_SUITE(TPersistentBufferBarriersManagerTest) {
             mgr.AddBarrier((TPersistentBufferHeader*)&bh, /*chunkIdx=*/0, /*sectorIdx=*/2);
         }
 
-        // persistentBuffers: only generation-2 records survive (gen-1 was cleaned up).
-        std::map<TPersistentBufferId, TPersistentBuffer> pbs;
-        {
-            TPersistentBuffer buf;
-            buf.Records[10] = {};
-            pbs[{tabletId, 2}] = std::move(buf);
-        }
-
-        mgr.RestoreBarriers(pbs, alloc);
+        mgr.RestoreBarriers(alloc);
 
         // The generation-2 barrier (LSN=5) must be active.
         UNIT_ASSERT_VALUES_EQUAL_C(mgr.GetBarrier(tabletId).Generation, 2u,

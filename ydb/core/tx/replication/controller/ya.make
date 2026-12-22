@@ -39,6 +39,8 @@ SRCS(
     controller.cpp
     dst_alterer.cpp
     dst_creator.cpp
+    dst_cdc_creation.cpp
+    dst_cdc_creator.cpp
     dst_remover.cpp
     event_util.cpp
     global_write_txs.cpp
@@ -62,6 +64,7 @@ SRCS(
     stream_remover.cpp
     schema_poller.cpp
     sys_params.cpp
+    target_cdc.cpp
     target_base.cpp
     target_discoverer.cpp
     target_table.cpp

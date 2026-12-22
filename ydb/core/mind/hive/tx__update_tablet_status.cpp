@@ -95,7 +95,10 @@ public:
                     Self->UpdateCounterTabletsStarting(-1);
                     tablet->BootTime = {};
                 }
-                tablet->NotifyOnRestart("OK", SideEffects);
+                // Preserve the restart status even when a deleting or locked tablet must stop,
+                // but only confirm placement when Hive accepts it as running.
+                const bool acceptsPlacement = !tablet->GetLeader().IsDeleting() && !tablet->GetLeader().IsLockedToActor();
+                tablet->NotifyOnRestart("OK", SideEffects, acceptsPlacement ? Local.NodeId() : 0);
                 for (const TActorId& actor : Self->ActorsWaitingToMoveTablets) {
                     SideEffects.Send(actor, new TEvPrivate::TEvCanMoveTablets());
                 }

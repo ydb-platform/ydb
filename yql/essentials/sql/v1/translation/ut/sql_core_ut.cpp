@@ -556,7 +556,7 @@ Y_UNIT_TEST_SUITE(ProjectParameters) {
 void CheckDeclaration(const TString& query, const TString& expectedWarning = {}, NSQLTranslation::ESqlMode mode = NSQLTranslation::ESqlMode::QUERY) {
     NSQLTranslation::TTranslationSettings settings;
     settings.ProjectSettings.Parameters["$foo"] = NYT::TNode()("Type", NYT::TNode::CreateList().Add("DataType").Add("String"))("Data", "value");
-    auto res = SqlToYqlWithMode(query, mode, 10, {}, EDebugOutput::None, false, settings);
+    auto res = SqlToYqlWithMode(query, mode, 10, {}, EDebugOutput::None, /*ansiLexer=*/false, settings);
     UNIT_ASSERT_C(res.IsOk(), Err2Str(res));
     if (expectedWarning.empty()) {
         UNIT_ASSERT_C(res.Issues.Empty(), Err2Str(res));

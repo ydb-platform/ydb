@@ -354,7 +354,19 @@ namespace NKikimr::NBlobDepot {
         }
 #undef FORWARD_STORAGE_PROXY
 
+        bool IsRecommissioning() const {
+            return Recommissioning || (GroupInfo &&
+                GroupInfo->DecommitStatus == NKikimrBlobStorage::TGroupDecommitStatus::RECOMMISSIONING);
+        }
+
         void PassAway() override {
+            if (IsRecommissioning()) {
+                // NodeWarden installs the replacement service before retiring this agent.
+                const auto proxy = TActivationContext::ActorSystem()->LookupLocalService(MakeBlobStorageProxyID(VirtualGroupId));
+                if (proxy && proxy != SelfId()) {
+                    ForwardPendingEvents();
+                }
+            }
             ClearPendingEventQueue("BlobDepot agent destroyed");
             // Destruction releases outstanding subrequests. Normal PUT error cleanup can also issue
             // new tablet requests, so shutdown only needs to send each client's terminal reply.
@@ -383,6 +395,10 @@ namespace NKikimr::NBlobDepot {
 
         void Handle(TEvBlobStorage::TEvConfigureProxy::TPtr ev) {
             bool done = false;
+            if (const auto& id = ev->Get()->PhysicalProxyId) {
+                Y_ABORT_UNLESS(!ProxyId);
+                ProxyId = id;
+            }
             GroupInfo = ev->Get()->Info;
             if (const auto& info = GroupInfo) {
                 Y_ABORT_UNLESS(info->BlobDepotId);
@@ -455,6 +471,9 @@ namespace NKikimr::NBlobDepot {
 
         TIntrusivePtr<TBlobStorageGroupInfo> GroupInfo;
         bool ManagedBridgeChild = false;
+        bool Recommissioning = false;
+        std::unique_ptr<TEvBlobDepot::TEvPushNotifyResult> PendingRecommissionAck;
+        NKikimrBlobDepot::ERecommissionAdmission RecommissionAdmission = NKikimrBlobDepot::RECOMMISSION_OPEN;
         ui32 BlobDepotGeneration = 0;
         std::optional<ui32> DecommitGroupId;
         NKikimrBlobStorage::TPDiskSpaceColor::E SpaceColor = {};
@@ -576,17 +595,20 @@ namespace NKikimr::NBlobDepot {
             virtual void Initiate() = 0;
 
             virtual void OnUpdateBlock() {}
+            virtual void OnBlockConfirmed(ui32 /*blockedGeneration*/) { Y_ABORT(); }
             virtual void OnRead(ui64 /*tag*/, TReadOutcome&& /*outcome*/) {}
             virtual void OnIdAllocated(bool /*success*/, const TString& /*errorReason*/) {}
             virtual void OnDestroy(bool /*success*/) {}
             virtual void OnCheckIntegrity(TCheckOutcome&& /*outcome*/) {}
 
-            NKikimrProto::EReplyStatus CheckBlockForTablet(ui64 tabletId, std::optional<ui32> generation,
-                ui32 *blockedGeneration = nullptr);
+            NKikimrProto::EReplyStatus CheckBlockForTablet(ui64 tabletId, ui32 generation);
+            void ConfirmBlock(ui64 tabletId);
+            ui32 GetKnownBlock(ui64 tabletId) const;
 
             using TFinishCallback = std::function<void(NKikimrProto::EReplyStatus, TString, const char*)>;
             void IssueReadS3(const TString& key, ui32 offset, ui32 len, TFinishCallback finish, ui64 readId);
 
+            void LimitDeadline(TMonotonic deadline);
             void LimitS3Deadline(TInstant callerDeadline);
             void IssueWriteS3(TString&& key, TRope&& buffer, TLogoBlobID id, TS3Locator locator);
 
@@ -692,7 +714,9 @@ namespace NKikimr::NBlobDepot {
         template<ui32 EventType> TQuery *CreateQuery(std::unique_ptr<IEventHandle> ev, TMonotonic received);
         void HandleStorageProxy(TAutoPtr<IEventHandle> ev);
 
+        bool CanReadWhileDraining(IEventHandle& ev) const;
         void HandlePendingEvent();
+        void ForwardPendingEvents();
         void HandleProcessPendingEvent();
         TPendingEvent ExtractPendingEvent(TPendingEventQueue::iterator it);
         void ExpirePendingEvent(TPendingEventQueue::iterator it);

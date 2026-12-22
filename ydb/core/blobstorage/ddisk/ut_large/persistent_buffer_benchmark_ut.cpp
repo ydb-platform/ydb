@@ -101,7 +101,7 @@ namespace NKikimr {
             Cerr << "PB filled: bytes=" << bytes << " records=" << records << " write=" << writeTime << Endl;
             auto verifyInfo = [&] {
                 auto info = ctx.SendAndGrab<NDDisk::TEvPersistentBufferInfo>(
-                    new NDDisk::TEvGetPersistentBufferInfo(/*describeFreeSpace=*/false, /*describeTablets=*/true));
+                    NActors::NewEvent<NDDisk::TEvGetPersistentBufferInfo>(/*describeFreeSpace=*/false, /*describeTablets=*/true));
                 UNIT_ASSERT_VALUES_EQUAL(info->Get()->AllocatedChunks, format.MaxChunks);
                 UNIT_ASSERT_C(info->Get()->FreeSectors < format.MinFreeSectorsReserve,
                     "PersistentBuffer still has " << info->Get()->FreeSectors

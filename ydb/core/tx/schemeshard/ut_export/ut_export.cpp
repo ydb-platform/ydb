@@ -2211,6 +2211,9 @@ namespace {
             UNIT_ASSERT_VALUES_EQUAL(checksum.Hash, HexEncode(expected.GetHashBytes()));
         }
 
+        void AsyncReplicationFeedsRecordedInMetadata(bool tableChecksum);
+        void EncryptedExport(bool tableChecksum);
+
     protected:
         TS3Mock::TSettings& S3Settings() {
             if (!S3ServerSettings) {
@@ -2550,6 +2553,138 @@ namespace {
         TMaybe<TTestEnvOptions> TestEnvOptions;
         TMaybe<TTestEnv> TestEnv;
     };
+
+    void TExportFixture::AsyncReplicationFeedsRecordedInMetadata(bool tableChecksum) {
+        auto request = Sprintf(R"(
+            ExportToS3Settings {
+              endpoint: "localhost:%d"
+              scheme: HTTP
+              items {
+                source_path: "/MyRoot/Table"
+                destination_prefix: ""
+              }
+            }
+        )", S3Port());
+
+        Env();
+        Runtime().GetAppData().FeatureFlags.SetEnableChangefeedsExport(true);
+        Runtime().GetAppData().FeatureFlags.SetEnableBackupTableChecksum(tableChecksum);
+
+        const TVector<TString> changefeeds = {
+            R"(
+                TableName: "Table"
+                StreamDescription {
+                    Name: "repl_feed"
+                    Mode: ECdcStreamModeUpdate
+                    Format: ECdcStreamFormatJson
+                    State: ECdcStreamStateReady
+                    UserAttributes { Key: "__async_replication" Value: "true" }
+                }
+            )",
+            R"(
+                TableName: "Table"
+                StreamDescription {
+                    Name: "user_feed"
+                    Mode: ECdcStreamModeUpdate
+                    Format: ECdcStreamFormatJson
+                    State: ECdcStreamStateReady
+                }
+            )",
+        };
+
+        Run(Runtime(), Env(), TVector<TString>{
+            R"(
+                Name: "Table"
+                Columns { Name: "key" Type: "Utf8" }
+                Columns { Name: "value" Type: "Utf8" }
+                KeyColumnNames: ["key"]
+            )",
+        }, request, Ydb::StatusIds::SUCCESS, "/MyRoot", false, "", "", changefeeds);
+
+        const auto metadata = NBackup::TMetadata::Deserialize(GetS3FileContent("/metadata.json"));
+        const auto& feeds = metadata.GetAsyncReplicationFeeds();
+        UNIT_ASSERT_C(feeds, "enumerated, so present: absent would disable the check");
+        UNIT_ASSERT_VALUES_EQUAL(feeds->size(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL((*feeds)[0].Name, "repl_feed");
+        UNIT_ASSERT((*feeds)[0].CreateStep);
+
+        UNIT_ASSERT(!HasS3File("/repl_feed/changefeed_description.pb"));
+        UNIT_ASSERT(HasS3File("/user_feed/changefeed_description.pb"));
+    }
+
+    void TExportFixture::EncryptedExport(bool tableChecksum) {
+        Env();
+        Runtime().GetAppData().FeatureFlags.SetEnableBackupTableChecksum(tableChecksum);
+        RunS3({
+            R"(
+                Name: "Table1"
+                Columns { Name: "key" Type: "Uint32" }
+                Columns { Name: "value" Type: "Utf8" }
+                KeyColumnNames: ["key"]
+                UniformPartitionsCount: 2
+            )",
+            R"(
+                Name: "Table2"
+                Columns { Name: "key" Type: "Uint32" }
+                Columns { Name: "value" Type: "Utf8" }
+                KeyColumnNames: ["key"]
+                UniformPartitionsCount: 2
+            )",
+        }, R"(
+            ExportToS3Settings {
+              endpoint: "localhost:%d"
+              scheme: HTTP
+              destination_prefix: "my_export"
+              items {
+                source_path: "/MyRoot/Table1"
+              }
+              items {
+                source_path: "/MyRoot/Table2"
+              }
+              encryption_settings {
+                encryption_algorithm: "AES-128-GCM"
+                symmetric_key {
+                    key: "0123456789012345"
+                }
+              }
+            }
+        )");
+
+        CheckHasAllS3Files({
+            "/my_export/metadata.json",
+            "/my_export/SchemaMapping/metadata.json.enc",
+            "/my_export/SchemaMapping/mapping.json.enc",
+            "/my_export/001/scheme.pb.enc",
+            "/my_export/001/data_00.csv.enc",
+            "/my_export/001/data_01.csv.enc",
+            "/my_export/002/scheme.pb.enc",
+            "/my_export/002/data_00.csv.enc",
+            "/my_export/002/data_01.csv.enc",
+        });
+
+        THashSet<TString> ivs;
+        for (auto [key, content] : S3Mock().GetData()) {
+            const bool completionMarker = key.EndsWith("/data_complete.json") || key.EndsWith("/export_complete.json");
+            const bool readableMetadata = key == "/my_export/metadata.json" || key.EndsWith(".sha256");
+            if (readableMetadata || completionMarker) {
+                continue;
+            }
+
+            // Backup metadata, checksums, and completion markers are readable without a key.
+            UNIT_ASSERT_C(key.EndsWith(".enc"), key);
+
+            // Check that we can decrypt content with our key (== it is really encrypted with our key)
+            TBuffer decryptedData;
+            NBackup::TEncryptionIV iv;
+            UNIT_ASSERT_NO_EXCEPTION_C(std::tie(decryptedData, iv) = NBackup::TEncryptedFileDeserializer::DecryptFullFile(
+                NBackup::TEncryptionKey("0123456789012345"),
+                TBuffer(content.data(), content.size())
+            ), key);
+
+            // All ivs are unique
+            UNIT_ASSERT_C(ivs.insert(iv.GetBinaryString()).second, key);
+        }
+    }
 
 } // anonymous
 
@@ -6336,62 +6471,13 @@ state: STATE_ENABLED
         UNIT_ASSERT_VALUES_EQUAL(feeds->at(0).Name, "index_feed");
     }
 
-    Y_UNIT_TEST_TWIN(AsyncReplicationFeedsRecordedInMetadata, TableChecksum) {
-        auto request = Sprintf(R"(
-            ExportToS3Settings {
-              endpoint: "localhost:%d"
-              scheme: HTTP
-              items {
-                source_path: "/MyRoot/Table"
-                destination_prefix: ""
-              }
-            }
-        )", S3Port());
-
-        Env();
-        Runtime().GetAppData().FeatureFlags.SetEnableChangefeedsExport(true);
-        Runtime().GetAppData().FeatureFlags.SetEnableBackupTableChecksum(TableChecksum);
-
-        const TVector<TString> changefeeds = {
-            R"(
-                TableName: "Table"
-                StreamDescription {
-                    Name: "repl_feed"
-                    Mode: ECdcStreamModeUpdate
-                    Format: ECdcStreamFormatJson
-                    State: ECdcStreamStateReady
-                    UserAttributes { Key: "__async_replication" Value: "true" }
-                }
-            )",
-            R"(
-                TableName: "Table"
-                StreamDescription {
-                    Name: "user_feed"
-                    Mode: ECdcStreamModeUpdate
-                    Format: ECdcStreamFormatJson
-                    State: ECdcStreamStateReady
-                }
-            )",
+    Y_UNIT_TEST_FLAG(AsyncReplicationFeedsRecordedInMetadata, TableChecksum) {
+        TExportFixture fixture;
+        NUnitTest::TTestContext context;
+        Y_DEFER {
+            fixture.TearDown(context);
         };
-
-        Run(Runtime(), Env(), TVector<TString>{
-            R"(
-                Name: "Table"
-                Columns { Name: "key" Type: "Utf8" }
-                Columns { Name: "value" Type: "Utf8" }
-                KeyColumnNames: ["key"]
-            )",
-        }, request, Ydb::StatusIds::SUCCESS, "/MyRoot", false, "", "", changefeeds);
-
-        const auto metadata = NBackup::TMetadata::Deserialize(GetS3FileContent("/metadata.json"));
-        const auto& feeds = metadata.GetAsyncReplicationFeeds();
-        UNIT_ASSERT_C(feeds, "enumerated, so present: absent would disable the check");
-        UNIT_ASSERT_VALUES_EQUAL(feeds->size(), 1u);
-        UNIT_ASSERT_VALUES_EQUAL((*feeds)[0].Name, "repl_feed");
-        UNIT_ASSERT((*feeds)[0].CreateStep);
-
-        UNIT_ASSERT(!HasS3File("/repl_feed/changefeed_description.pb"));
-        UNIT_ASSERT(HasS3File("/user_feed/changefeed_description.pb"));
+        fixture.AsyncReplicationFeedsRecordedInMetadata(TableChecksum);
     }
 
     Y_UNIT_TEST(NoAsyncReplicationFeedsIsRecordedAsKnownEmpty) {
@@ -6657,78 +6743,13 @@ state: STATE_ENABLED
         )", Ydb::StatusIds::CANCELLED);
     }
 
-    Y_UNIT_TEST_TWIN(EncryptedExport, TableChecksum) {
-        Env();
-        Runtime().GetAppData().FeatureFlags.SetEnableBackupTableChecksum(TableChecksum);
-        RunS3({
-            R"(
-                Name: "Table1"
-                Columns { Name: "key" Type: "Uint32" }
-                Columns { Name: "value" Type: "Utf8" }
-                KeyColumnNames: ["key"]
-                UniformPartitionsCount: 2
-            )",
-            R"(
-                Name: "Table2"
-                Columns { Name: "key" Type: "Uint32" }
-                Columns { Name: "value" Type: "Utf8" }
-                KeyColumnNames: ["key"]
-                UniformPartitionsCount: 2
-            )",
-        }, R"(
-            ExportToS3Settings {
-              endpoint: "localhost:%d"
-              scheme: HTTP
-              destination_prefix: "my_export"
-              items {
-                source_path: "/MyRoot/Table1"
-              }
-              items {
-                source_path: "/MyRoot/Table2"
-              }
-              encryption_settings {
-                encryption_algorithm: "AES-128-GCM"
-                symmetric_key {
-                    key: "0123456789012345"
-                }
-              }
-            }
-        )");
-
-        CheckHasAllS3Files({
-            "/my_export/metadata.json",
-            "/my_export/SchemaMapping/metadata.json.enc",
-            "/my_export/SchemaMapping/mapping.json.enc",
-            "/my_export/001/scheme.pb.enc",
-            "/my_export/001/data_00.csv.enc",
-            "/my_export/001/data_01.csv.enc",
-            "/my_export/002/scheme.pb.enc",
-            "/my_export/002/data_00.csv.enc",
-            "/my_export/002/data_01.csv.enc",
-        });
-
-        THashSet<TString> ivs;
-        for (auto [key, content] : S3Mock().GetData()) {
-            const bool completionMarker = key.EndsWith("/data_complete.json") || key.EndsWith("/export_complete.json");
-            const bool readableMetadata = key == "/my_export/metadata.json" || key.EndsWith(".sha256");
-            if (readableMetadata || completionMarker) {
-                continue;
-            }
-
-            // Backup metadata, checksums, and completion markers are readable without a key.
-            UNIT_ASSERT_C(key.EndsWith(".enc"), key);
-
-            // Check that we can decrypt content with our key (== it is really encrypted with our key)
-            TBuffer decryptedData;
-            NBackup::TEncryptionIV iv;
-            UNIT_ASSERT_NO_EXCEPTION_C(std::tie(decryptedData, iv) = NBackup::TEncryptedFileDeserializer::DecryptFullFile(
-                NBackup::TEncryptionKey("0123456789012345"),
-                TBuffer(content.data(), content.size())
-            ), key);
-
-            // All ivs are unique
-            UNIT_ASSERT_C(ivs.insert(iv.GetBinaryString()).second, key);
-        }
+    Y_UNIT_TEST_FLAG(EncryptedExport, TableChecksum) {
+        TExportFixture fixture;
+        NUnitTest::TTestContext context;
+        Y_DEFER {
+            fixture.TearDown(context);
+        };
+        fixture.EncryptedExport(TableChecksum);
     }
 
     Y_UNIT_TEST(AutoDropping) {

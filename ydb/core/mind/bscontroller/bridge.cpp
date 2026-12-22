@@ -1353,8 +1353,8 @@ std::optional<TBlobStorageController::TBridgeSyncRemaining> TBlobStorageControll
             base = syncerState.KnownRemaining;
         }
     }
-    if (progress && (progress->ScanFinished || progress->BlobsTotal)) {
-        return TBridgeSyncRemaining{.Bytes = left(progress->BytesToCopy, progress->BytesCopied), .Complete = progress->ScanFinished};
+    if (progress && progress->ScanFinished) {
+        return TBridgeSyncRemaining{.Bytes = left(progress->BytesToCopy, progress->BytesCopied), .Complete = true};
     }
     if (!base) { // no scan of this stage has finished yet, the one of the previous stage is the best guess
         if (const auto it = BridgeSyncState.find(targetGroupId);
@@ -1366,6 +1366,15 @@ std::optional<TBlobStorageController::TBridgeSyncRemaining> TBlobStorageControll
     // the scan of the current syncer is under way: what it has found so far is a lower bound
     const ui64 copied = progress ? progress->BytesCopied : 0;
     const ui64 partial = progress ? left(progress->BytesToCopy, copied) : 0;
+    if (progress && progress->BlobsTotal) {
+        // DATA has started. Keep reporting only what this scan has found so far, even
+        // when an earlier scan of this round gives a better estimate for the duration.
+        return TBridgeSyncRemaining{
+            .Bytes = partial,
+            .Complete = false,
+            .EstimatedBytes = Max(left(base.value_or(0), copied), partial),
+        };
+    }
     if (base) {
         return TBridgeSyncRemaining{.Bytes = Max(left(*base, copied), partial), .Complete = true};
     } else if (progress) {
@@ -1685,6 +1694,9 @@ void TBlobStorageController::ApplySyncerState(TNodeId nodeId, const NKikimrBlobS
             observe(syncer.HasBlobsDone(), 2, baseline.BlobsDone, progress.BlobsDone);
             observe(syncer.HasBytesCopied(), 4, baseline.BytesCopied, progress.BytesCopied);
             observe(syncer.HasScannedItems(), 8, baseline.ScannedItems, progress.ScannedItems);
+            if (baseline.BytesCopied > previousBytesCopied) {
+                baseline.CopyRate.RecordProgress(TActivationContext::Monotonic(), baseline.BytesCopied);
+            }
             // First reports establish baselines, and replays preserve high-water marks.
             perNodeInfo.ProgressBaselineFields |= reportedFields;
             if (advanced && !reset && targetPile) {

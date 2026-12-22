@@ -39,6 +39,26 @@ namespace NKikimr::NBsController::NBridgeStorage {
         return result;
     }
 
+    void TCopyRateEstimate::RecordProgress(TMonotonic now, ui64 copied) {
+        if (!FirstBytes) {
+            First = now;
+            FirstBytes = copied;
+        }
+        Last = now;
+    }
+
+    ui64 TCopyRateEstimate::GetRate(TMonotonic now, ui64 copied, ui64 windowRate, TDuration window) const {
+        if (!FirstBytes || !windowRate || copied <= FirstBytes) {
+            return 0; // need two distinct progress reports for a node estimate
+        }
+        if (now >= First + window) {
+            return windowRate;
+        }
+        // Use the time between reports so polling between two updates doesn't change the rate.
+        const auto elapsed = Last - First;
+        return elapsed >= TDuration::Seconds(1) ? static_cast<ui64>((copied - FirstBytes) / elapsed.SecondsFloat()) : 0;
+    }
+
     void TCounts::Count(ECopyState state) {
         if (state == NKikimrBridge::NOT_REQUIRED) {
             return;
@@ -184,11 +204,18 @@ namespace NKikimr::NBsController {
         }
 
         struct TCopySummary {
+            struct TNodeEstimate {
+                ui64 Bytes = 0;
+                ui64 Rate = 0;
+            };
+
             NBridgeStorage::TCounts Counts;
             NBridgeStorage::TCopyObservation LastError;
             std::optional<ui64> RemainingBytes;
             bool RemainingBytesComplete = true;
             ui64 CopyBytesPerSecond = 0;
+            std::optional<ui64> EstimatedBytes = 0;
+            std::map<TNodeId, TNodeEstimate> NodeEstimates;
 
             void Add(const NBridgeStorage::TCopyObservation& copy) {
                 Counts.Count(copy.State);
@@ -452,12 +479,14 @@ namespace NKikimr::NBsController {
         }
         std::map<TBridgePileId, NBridgeStorage::TCounts> databaseCounts;
         std::map<std::pair<TPathId, TBoxStoragePoolId>, TOwnerSummary> owners;
+        const auto now = TActivationContext::Monotonic();
         auto addSyncMetrics = [&](TCopySummary& summary, const NBridgeStorage::TCopyObservation& copy) {
             if (copy.State == NKikimrBridge::NOT_REQUIRED || copy.State == NKikimrBridge::SYNCED) {
                 return;
             }
             if (copy.State == NKikimrBridge::UNKNOWN || !copy.Part || !copy.CurrentGeneration) {
                 summary.RemainingBytesComplete = false;
+                summary.EstimatedBytes.reset();
                 return;
             }
             const auto id = TGroupId::FromProto(copy.Part, &NKikimrBridge::TGroupState::TPile::GetGroupId);
@@ -466,8 +495,29 @@ namespace NKikimr::NBsController {
                 summary.RemainingBytes = summary.RemainingBytes.value_or(0) + remaining->Bytes;
             }
             summary.RemainingBytesComplete &= remaining && remaining->Complete;
-            if (const auto it = TargetGroupToSyncerState.find(id); it != TargetGroupToSyncerState.end()) {
+            const auto it = TargetGroupToSyncerState.find(id);
+            if (it != TargetGroupToSyncerState.end()) {
                 summary.CopyBytesPerSecond += it->second.CopyRate;
+            }
+            if (!summary.EstimatedBytes || !remaining || (!remaining->Complete && !remaining->EstimatedBytes)) {
+                summary.EstimatedBytes.reset();
+                return;
+            }
+            const ui64 bytes = remaining->EstimatedBytes.value_or(remaining->Bytes);
+            *summary.EstimatedBytes += bytes;
+            if (it == TargetGroupToSyncerState.end() || it->second.NodeIds.size() != 1) {
+                return; // queued copies contribute to total work only
+            }
+            const auto& [nodeId, worker] = *it->second.NodeIds.begin();
+            if (worker.ProgressStage != copy.Part->GetStage() || worker.ProgressRound != copy.Part->GetBecameUnsyncedGeneration()) {
+                return;
+            }
+            const auto& baseline = worker.ProgressBaseline;
+            const ui64 rate = baseline.CopyRate.GetRate(now, baseline.BytesCopied, it->second.CopyRate, BridgeSyncRateWindow);
+            if (rate) {
+                auto& [nodeBytes, nodeRate] = summary.NodeEstimates[nodeId];
+                nodeBytes += bytes;
+                nodeRate += rate;
             }
         };
         auto resolveOrdinaryPlacement = [&](const TGroupInfo& group, const NBridgeStorage::TGroupContext& context,
@@ -768,7 +818,7 @@ namespace NKikimr::NBsController {
                 report.MutablePiles()->add_piles()->Swap(&row); // no pile name for unresolved placement
             }
         } else if (query.GetView() == TQuery::DATABASES) {
-            const bool syncersReported = TActivationContext::Monotonic() >= LoadedAt + SyncerReportingTime;
+            const bool syncersReported = now >= LoadedAt + SyncerReportingTime;
             for (auto& [key, owner] : owners) {
                 if (query.HasStorageMode() && query.GetStorageMode() != owner.Mode) {
                     continue; // match the selected owner or per-pool summary mode
@@ -809,6 +859,15 @@ namespace NKikimr::NBsController {
                         row.set_remaining_bytes_complete(copy.RemainingBytesComplete);
                         if (!copy.Counts.Unknown && (copy.Counts.Total == copy.Counts.Synced || syncersReported)) {
                             row.set_copy_bytes_per_second(copy.CopyBytesPerSecond);
+                            if (copy.Counts.Total != copy.Counts.Synced && copy.EstimatedBytes) {
+                                auto* estimate = row.mutable_copy_estimate();
+                                estimate->set_remaining_bytes(*copy.EstimatedBytes);
+                                for (const auto& [nodeId, values] : copy.NodeEstimates) {
+                                    auto& node = (*estimate->mutable_nodes())[nodeId];
+                                    node.set_remaining_bytes(values.Bytes);
+                                    node.set_bytes_per_second(values.Rate);
+                                }
+                            }
                         }
                     }
                     if (copy.LastError.LastError && (!copy.LastError.LastError->empty() || copy.LastError.LastErrorTimestamp)) {

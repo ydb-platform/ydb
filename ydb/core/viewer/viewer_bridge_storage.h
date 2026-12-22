@@ -22,6 +22,18 @@ struct TBridgeGroupSyncStats {
     std::optional<ui64> BytesRemaining;
     bool BytesRemainingComplete = true;
     std::optional<ui64> BytesPerSecond = 0;
+    std::optional<ui64> EstimatedBytes = 0;
+
+    struct TNodeEstimate {
+        ui64 Bytes = 0;
+        ui64 Rate = 0;
+
+        void Add(const TNodeEstimate& other) {
+            Bytes += other.Bytes;
+            Rate += other.Rate;
+        }
+    };
+    THashMap<ui32, TNodeEstimate> NodeEstimates;
 
     TBridgeGroupSyncStats() = default;
 
@@ -36,6 +48,18 @@ struct TBridgeGroupSyncStats {
         // A completed pile contributes no estimate for copies still awaiting their first scan in another pile.
         if (Required != Synced && row.has_remaining_bytes()) {
             BytesRemaining = row.remaining_bytes();
+        }
+        if (Required != Synced) {
+            if (row.has_copy_estimate()) {
+                EstimatedBytes = row.copy_estimate().remaining_bytes();
+                for (const auto& [id, node] : row.copy_estimate().nodes()) {
+                    NodeEstimates.emplace(id, TNodeEstimate{node.remaining_bytes(), node.bytes_per_second()});
+                }
+            } else if (BytesRemainingComplete) {
+                EstimatedBytes = BytesRemaining; // older controller
+            } else {
+                EstimatedBytes.reset();
+            }
         }
         if (row.has_copy_bytes_per_second()) {
             BytesPerSecond = row.copy_bytes_per_second();
@@ -57,11 +81,37 @@ struct TBridgeGroupSyncStats {
             BytesRemaining = BytesRemaining.value_or(0) + *stats.BytesRemaining;
         }
         BytesRemainingComplete &= stats.BytesRemainingComplete;
+        if (EstimatedBytes && stats.EstimatedBytes) {
+            *EstimatedBytes += *stats.EstimatedBytes;
+            for (const auto& [id, node] : stats.NodeEstimates) {
+                NodeEstimates[id].Add(node);
+            }
+        } else {
+            EstimatedBytes.reset();
+        }
         if (BytesPerSecond && stats.BytesPerSecond) {
             *BytesPerSecond += *stats.BytesPerSecond;
         } else {
             BytesPerSecond.reset();
         }
+    }
+
+    std::optional<ui64> GetSecondsLeft() const {
+        if (!Syncing || Unknown || !EstimatedBytes || !BytesPerSecond || !*BytesPerSecond ||
+                (!*EstimatedBytes && !BytesRemainingComplete)) {
+            return std::nullopt;
+        }
+        // Copies on one node share its quota, even across pools. Different nodes work in parallel.
+        ui64 longest = 0;
+        ui64 activeRate = 0;
+        for (const auto& [_, node] : NodeEstimates) {
+            if (node.Rate) {
+                longest = Max(longest, node.Bytes / node.Rate);
+                activeRate += node.Rate;
+            }
+        }
+        // The total also includes queued and newly started copies with no individual rate yet.
+        return Max(longest, *EstimatedBytes / Max(activeRate, *BytesPerSecond));
     }
 
     NKikimrBridge::ESynchronizationStatus GetStatus() const {

@@ -2504,6 +2504,7 @@ private:
                 ui64 BlobsDone = 0;
                 ui64 BytesCopied = 0;
                 ui64 ScannedItems = 0;
+                NBridgeStorage::TCopyRateEstimate CopyRate;
             };
             TGroupId SourceGroupId;
             TSyncerProgress Progress;
@@ -2774,6 +2775,8 @@ private:
     struct TBridgeSyncRemaining {
         ui64 Bytes = 0;
         bool Complete = false;
+        // A previous full scan can still inform ETA while target reads may discover more work.
+        std::optional<ui64> EstimatedBytes = std::nullopt;
     };
     std::optional<TBridgeSyncRemaining> GetBridgeSyncRemaining(const NKikimrBridge::TGroupState::TPile& pile) const;
     const NKikimrBridge::TGroupState::TPile* FindBridgeSyncPile(TGroupId targetGroupId, ui64* currentRound = nullptr);

@@ -827,9 +827,9 @@ public:
         }
         if (groups.Required && groups.BytesPerSecond) {
             sync.SetBytesPerSecond(*groups.BytesPerSecond);
-            if (groups.BytesRemainingComplete && groups.BytesRemaining && *groups.BytesPerSecond) {
-                sync.SetSecondsLeft(*groups.BytesRemaining / *groups.BytesPerSecond);
-            }
+        }
+        if (const auto seconds = groups.GetSecondsLeft()) {
+            sync.SetSecondsLeft(*seconds);
         }
     }
 

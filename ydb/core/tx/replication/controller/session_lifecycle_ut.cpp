@@ -48,14 +48,14 @@ Y_UNIT_TEST_SUITE(SessionLifecycle) {
                     auto request = ev->Get<TEvTxProxySchemeCache::TEvNavigateKeySet>()->Request;
                     request->ResultSet.front().Status = NSchemeCache::TSchemeCacheNavigate::EStatus::Ok;
                     request->ResultSet.front().SecurityObject = nullptr;
-                    Runtime.Send(new IEventHandle(ev->Sender, ev->GetRecipientRewrite(),
-                        new TEvTxProxySchemeCache::TEvNavigateKeySetResult(request)));
+                    Runtime.Send(IEventHandle::Create(ev->Sender, ev->GetRecipientRewrite(),
+                        NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(request)));
                     ev.Reset();
                 } else if (const auto* original = dynamic_cast<TEvPrivate::TEvResolveSecretResult*>(ev->GetBase())) {
                     // Private event IDs are shared with unrelated actors, including Hive.
-                    auto result = MakeHolder<TEvPrivate::TEvResolveSecretResult>(
-                        original->ReplicationId, "root@builtin");
-                    ev.Reset(new IEventHandle(ev->GetRecipientRewrite(), ev->Sender,
+                    auto result = THolder<TEvPrivate::TEvResolveSecretResult>(NActors::NewEvent<TEvPrivate::TEvResolveSecretResult>(
+                        original->ReplicationId, "root@builtin"));
+                    ev.Reset(IEventHandle::Create(ev->GetRecipientRewrite(), ev->Sender,
                         result.Release(), 0, ev->Cookie));
                     if (Hold) {
                         UNIT_ASSERT(!Pending);
@@ -206,7 +206,7 @@ Y_UNIT_TEST_SUITE(SessionLifecycle) {
         }
 
         void ReportLag(ui32 node, TDuration lag) {
-            Env.GetRuntime().Send(new IEventHandle(Controller, Edges[node],
+            Env.GetRuntime().Send(IEventHandle::Create(Controller, Edges[node],
                 new TEvService::TEvWorkerStatus(Worker, lag)));
             Sync();
         }
@@ -245,23 +245,23 @@ Y_UNIT_TEST_SUITE(SessionLifecycle) {
                 Worker.Serialize(*status->Record.AddWorkers());
             }
 
-            Env.GetRuntime().Send(new IEventHandle(Controller, Edges[node], status.Release()));
+            Env.GetRuntime().Send(IEventHandle::Create(Controller, Edges[node], status.Release()));
             Sync();
         }
 
         void ProcessQueues(bool syncService = false) {
-            Env.SendAsync(Controller, new TEvPrivate::TEvProcessQueues());
+            Env.SendAsync(Controller, NActors::NewEvent<TEvPrivate::TEvProcessQueues>());
             Sync();
             if (syncService) {
                 // Drain the service mailbox before asserting that no run was sent.
-                Env.GetRuntime().Send(new IEventHandle(MakeReplicationServiceId(Edges[0].NodeId()),
+                Env.GetRuntime().Send(IEventHandle::Create(MakeReplicationServiceId(Edges[0].NodeId()),
                     Env.GetSender(), new TEvService::TEvHandshake(0, 0)), 0, true);
                 UNIT_ASSERT(Env.GetRuntime().GrabEdgeEvent<TEvService::TEvHandshake>(Edges[0]));
             }
         }
 
         void Disconnect(ui32 node) {
-            Env.SendAsync(Controller, new TEvInterconnect::TEvNodeDisconnected(Edges[node].NodeId()));
+            Env.SendAsync(Controller, NActors::NewEvent<TEvInterconnect::TEvNodeDisconnected>(Edges[node].NodeId()));
             Sync();
         }
 
@@ -317,7 +317,7 @@ Y_UNIT_TEST_SUITE(SessionLifecycle) {
         s.ExpectLag(std::nullopt);
         s.ReportLag(0, TDuration::Seconds(5));
         s.ExpectLag(TDuration::Seconds(5));
-        runtime.Send(new IEventHandle(s.Controller, s.Edges[0],
+        runtime.Send(IEventHandle::Create(s.Controller, s.Edges[0],
             new TEvService::TEvWorkerStatus(s.Worker, NKikimrReplication::TEvWorkerStatus::STATUS_STOPPED)));
         s.Sync();
         s.ExpectLag(std::nullopt);
@@ -357,7 +357,7 @@ Y_UNIT_TEST_SUITE(SessionLifecycle) {
         const auto otherWorker = TWorkerId::Parse(run->Get()->Record.GetWorker());
         UNIT_ASSERT(otherWorker.ReplicationId() != s.Worker.ReplicationId());
         const auto report = [&](TDuration lag) {
-            runtime.Send(new IEventHandle(s.Controller, s.Edges[0],
+            runtime.Send(IEventHandle::Create(s.Controller, s.Edges[0],
                 new TEvService::TEvWorkerStatus(otherWorker, lag)));
             s.Sync();
         };
@@ -369,7 +369,7 @@ Y_UNIT_TEST_SUITE(SessionLifecycle) {
         report(TDuration::Seconds(1)); // Equal lag values still represent two replications.
         s.ExpectLagCounters(TDuration::Seconds(1), 0);
 
-        runtime.Send(new IEventHandle(s.Controller, s.Edges[0],
+        runtime.Send(IEventHandle::Create(s.Controller, s.Edges[0],
             new TEvService::TEvWorkerStatus(otherWorker, NKikimrReplication::TEvWorkerStatus::STATUS_STOPPED)));
         s.Sync();
         s.ExpectLagCounters(TDuration::Seconds(1), 1);
@@ -387,7 +387,7 @@ Y_UNIT_TEST_SUITE(SessionLifecycle) {
         const auto stop = runtime.GrabEdgeEvent<TEvService::TEvStopWorker>(s.Edges[0]);
         UNIT_ASSERT_VALUES_EQUAL(TWorkerId::Parse(stop->Get()->Record.GetWorker()), otherWorker);
         s.ExpectLagCounters(TDuration::Seconds(1), 1);
-        runtime.Send(new IEventHandle(s.Controller, s.Edges[0],
+        runtime.Send(IEventHandle::Create(s.Controller, s.Edges[0],
             new TEvService::TEvWorkerStatus(otherWorker, NKikimrReplication::TEvWorkerStatus::STATUS_STOPPED)));
         const auto dropped = runtime.GrabEdgeEvent<TEvController::TEvDropReplicationResult>(s.Env.GetSender());
         UNIT_ASSERT_C(dropped->Get()->Record.GetStatus() == NKikimrReplication::TEvDropReplicationResult::SUCCESS,
@@ -400,7 +400,7 @@ Y_UNIT_TEST_SUITE(SessionLifecycle) {
         s.ProcessQueues();
         s.ExpectStop(0);
         s.ExpectLagCounters(TDuration::Zero(), 1);
-        runtime.Send(new IEventHandle(s.Controller, s.Edges[0],
+        runtime.Send(IEventHandle::Create(s.Controller, s.Edges[0],
             new TEvService::TEvWorkerStatus(s.Worker, NKikimrReplication::TEvWorkerStatus::STATUS_STOPPED)));
         const auto lastDropped = runtime.GrabEdgeEvent<TEvController::TEvDropReplicationResult>(s.Env.GetSender());
         UNIT_ASSERT_C(lastDropped->Get()->Record.GetStatus() == NKikimrReplication::TEvDropReplicationResult::SUCCESS,
@@ -424,7 +424,7 @@ Y_UNIT_TEST_SUITE(SessionLifecycle) {
         TSetup s(1);
         auto& runtime = s.Env.GetRuntime();
         s.ReportLag(0, TDuration::Seconds(5));
-        runtime.Send(new IEventHandle(s.Controller, s.Edges[0],
+        runtime.Send(IEventHandle::Create(s.Controller, s.Edges[0],
             new TEvService::TEvWorkerStatus(s.Worker, NKikimrReplication::TEvWorkerStatus::STATUS_STOPPED,
                 NKikimrReplication::TEvWorkerStatus::REASON_ERROR, "reader failed")));
         s.Sync();
@@ -457,7 +457,7 @@ Y_UNIT_TEST_SUITE(SessionLifecycle) {
     Y_UNIT_TEST(LagCannotBeRestoredByReportWhileStopping) {
         TSetup s(1);
         s.ReportLag(0, TDuration::Seconds(5));
-        s.Env.SendAsync(s.Controller, new TEvPrivate::TEvRemoveWorker(
+        s.Env.SendAsync(s.Controller, NActors::NewEvent<TEvPrivate::TEvRemoveWorker>(
             s.Worker.ReplicationId(), s.Worker.TargetId(), s.Worker.WorkerId()));
         s.Sync();
         s.ProcessQueues();
@@ -497,7 +497,7 @@ Y_UNIT_TEST_SUITE(SessionLifecycle) {
         s.ProcessQueues();
         s.ExpectStop(0); // Stopping the former copy cannot invalidate the current owner.
         s.ExpectLag(TDuration::Seconds(2));
-        runtime.Send(new IEventHandle(s.Controller, s.Edges[0],
+        runtime.Send(IEventHandle::Create(s.Controller, s.Edges[0],
             new TEvService::TEvWorkerStatus(s.Worker, NKikimrReplication::TEvWorkerStatus::STATUS_STOPPED)));
         s.Sync();
         s.ExpectLag(TDuration::Seconds(2));
@@ -544,12 +544,12 @@ Y_UNIT_TEST_SUITE(SessionLifecycle) {
         runtime.SimulateSleep(TDuration::Seconds(50));
         auto info = MakeHolder<TEvService::TEvWorkerStatus>(s.Worker, TDuration::Zero());
         info->Record.ClearLagMilliSeconds();
-        runtime.Send(new IEventHandle(s.Controller, s.Edges[0], info.Release()));
-        runtime.Send(new IEventHandle(s.Controller, s.Edges[0],
+        runtime.Send(IEventHandle::Create(s.Controller, s.Edges[0], info.Release()));
+        runtime.Send(IEventHandle::Create(s.Controller, s.Edges[0],
             new TEvService::TEvWorkerStatus(s.Worker, NKikimrReplication::TEvWorkerStatus::STATUS_RUNNING)));
         auto stats = MakeHolder<TEvService::TEvWorkerStatus>(s.Worker, TDuration::Zero());
         stats->Record.SetReason(NKikimrReplication::TEvWorkerStatus::REASON_STATS);
-        runtime.Send(new IEventHandle(s.Controller, s.Edges[0], stats.Release()));
+        runtime.Send(IEventHandle::Create(s.Controller, s.Edges[0], stats.Release()));
         s.Sync();
         s.ExpectLag(TDuration::Seconds(5));
         runtime.SimulateSleep(TDuration::Seconds(11));
@@ -615,12 +615,12 @@ Y_UNIT_TEST_SUITE(SessionLifecycle) {
         TLagExpiryProbe probe(runtime);
         s.ReportLag(0, TDuration::Seconds(5));
         runtime.SimulateSleep(TDuration::Seconds(20));
-        s.Env.SendAsync(s.Controller, new TEvPrivate::TEvRemoveWorker(
+        s.Env.SendAsync(s.Controller, NActors::NewEvent<TEvPrivate::TEvRemoveWorker>(
             s.Worker.ReplicationId(), s.Worker.TargetId(), s.Worker.WorkerId()));
         s.Sync();
         s.ProcessQueues();
         s.ExpectStop(0);
-        runtime.Send(new IEventHandle(s.Controller, s.Edges[0],
+        runtime.Send(IEventHandle::Create(s.Controller, s.Edges[0],
             new TEvService::TEvWorkerStatus(s.Worker, NKikimrReplication::TEvWorkerStatus::STATUS_STOPPED)));
         s.Sync();
         UNIT_ASSERT(!s.HasWorkerRow());
@@ -650,11 +650,11 @@ Y_UNIT_TEST_SUITE(SessionLifecycle) {
             workers.emplace_back(s.Worker.ReplicationId(), s.Worker.TargetId(), s.Worker.WorkerId() + i);
             workers.back().Serialize(*status->Record.AddWorkers());
         }
-        runtime.Send(new IEventHandle(s.Controller, s.Edges[0], status.Release()));
+        runtime.Send(IEventHandle::Create(s.Controller, s.Edges[0], status.Release()));
         s.Sync();
         const auto reportedAt = runtime.GetCurrentMonotonicTime();
         for (const auto& worker : workers) {
-            runtime.Send(new IEventHandle(s.Controller, s.Edges[0],
+            runtime.Send(IEventHandle::Create(s.Controller, s.Edges[0],
                 new TEvService::TEvWorkerStatus(worker, TDuration::Zero())));
         }
         s.Sync();
@@ -670,7 +670,7 @@ Y_UNIT_TEST_SUITE(SessionLifecycle) {
                 if (++batches == 1) {
                     auto request = MakeHolder<TEvController::TEvDescribeReplication>();
                     s.PathId.ToProto(request->Record.MutablePathId());
-                    runtime.Send(new IEventHandle(s.Controller, edge, request.Release()), 0, true);
+                    runtime.Send(IEventHandle::Create(s.Controller, edge, request.Release()), 0, true);
                 }
             } else if (ev->GetTypeRewrite() == TEvController::EvDescribeReplication && ev->Sender == edge) {
                 describeBetweenBatches = batches == 1;
@@ -730,7 +730,7 @@ Y_UNIT_TEST_SUITE(SessionLifecycle) {
 
         // Explicitly expire the startup grace period. Existing workers remain
         // adopted, while missing persisted workers become eligible for boot.
-        s.Env.SendAsync(s.Controller, new TEvPrivate::TEvBootPersistedWorkers());
+        s.Env.SendAsync(s.Controller, NActors::NewEvent<TEvPrivate::TEvBootPersistedWorkers>());
         s.Sync();
         s.ProcessQueues(true);
         UNIT_ASSERT_VALUES_EQUAL(runs, !adopt && secretFirst ? 1 : 0);
@@ -748,12 +748,12 @@ Y_UNIT_TEST_SUITE(SessionLifecycle) {
         if (adopt) {
             if (disconnect) {
                 s.Disconnect(0);
-                s.Env.SendAsync(s.Controller, new TEvPrivate::TEvRestoreSession(s.Edges[0].NodeId()));
+                s.Env.SendAsync(s.Controller, NActors::NewEvent<TEvPrivate::TEvRestoreSession>(s.Edges[0].NodeId()));
                 s.Sync();
                 UNIT_ASSERT(runtime.GrabEdgeEvent<TEvService::TEvHandshake>(s.Edges[0]));
                 s.Status(0, false);
             } else {
-                runtime.Send(new IEventHandle(s.Controller, s.Edges[0],
+                runtime.Send(IEventHandle::Create(s.Controller, s.Edges[0],
                     new TEvService::TEvWorkerStatus(s.Worker, NKikimrReplication::TEvWorkerStatus::STATUS_STOPPED)));
                 s.Sync();
             }
@@ -786,7 +786,7 @@ Y_UNIT_TEST_SUITE(SessionLifecycle) {
                 });
             const auto controller = run->Get()->Record.GetController();
             const auto service = runtime.Register(CreateReplicationService());
-            runtime.Send(new IEventHandle(service, s.Controller, new TEvService::TEvHandshake(
+            runtime.Send(IEventHandle::Create(service, s.Controller, new TEvService::TEvHandshake(
                 s.ControllerId, controller.GetGeneration())), 0, true);
             runtime.Send(run->Forward(service), 0, true);
 
@@ -814,9 +814,9 @@ Y_UNIT_TEST_SUITE(SessionLifecycle) {
             auto stop = MakeHolder<TEvService::TEvStopWorker>();
             stop->Record.MutableController()->CopyFrom(controller);
             s.Worker.Serialize(*stop->Record.MutableWorker());
-            runtime.Send(new IEventHandle(service, s.Controller, stop.Release()), 0, true);
+            runtime.Send(IEventHandle::Create(service, s.Controller, stop.Release()), 0, true);
             runtime.WaitFor("source read stream closed", [&] { return finishedReads > 0; }, TDuration::Seconds(30));
-            runtime.Send(new IEventHandle(service, s.Controller, new TEvents::TEvPoison()), 0, true);
+            runtime.Send(IEventHandle::Create(service, s.Controller, new TEvents::TEvPoison()), 0, true);
             runtime.WaitFor("replication service stopped", [&] { return !runtime.FindActor(service); }, TDuration::Seconds(30));
         }
     }
@@ -851,7 +851,7 @@ Y_UNIT_TEST_SUITE(SessionLifecycle) {
         auto dataEnd = MakeHolder<TEvService::TEvWorkerDataEnd>();
         s.Worker.Serialize(*dataEnd->Record.MutableWorker());
         dataEnd->Record.AddChildPartitionsIds(child.WorkerId());
-        runtime.Send(new IEventHandle(s.Controller, s.Edges[0], dataEnd.Release()));
+        runtime.Send(IEventHandle::Create(s.Controller, s.Edges[0], dataEnd.Release()));
         s.Sync();
         s.ProcessQueues(true);
         UNIT_ASSERT_VALUES_EQUAL_C(runs, 0, "child worker booted before the secret resolved");
@@ -873,7 +873,7 @@ Y_UNIT_TEST_SUITE(SessionLifecycle) {
         auto dataEnd = MakeHolder<TEvService::TEvWorkerDataEnd>();
         s.Worker.Serialize(*dataEnd->Record.MutableWorker());
         dataEnd->Record.AddChildPartitionsIds(child.WorkerId());
-        runtime.Send(new IEventHandle(s.Controller, s.Edges[0], dataEnd.Release()));
+        runtime.Send(IEventHandle::Create(s.Controller, s.Edges[0], dataEnd.Release()));
         s.Sync();
         s.ProcessQueues();
 
@@ -886,7 +886,7 @@ Y_UNIT_TEST_SUITE(SessionLifecycle) {
         auto heartbeat = MakeHolder<TEvService::TEvHeartbeat>();
         worker.Serialize(*heartbeat->Record.MutableWorker());
         version.ToProto(heartbeat->Record.MutableVersion());
-        s.Env.GetRuntime().Send(new IEventHandle(s.Controller, s.Edges[0], heartbeat.Release()));
+        s.Env.GetRuntime().Send(IEventHandle::Create(s.Controller, s.Edges[0], heartbeat.Release()));
         s.Sync();
     }
 
@@ -901,7 +901,7 @@ Y_UNIT_TEST_SUITE(SessionLifecycle) {
         // then
         s.ProcessQueues();
         s.ExpectStop(0);
-        s.Env.GetRuntime().Send(new IEventHandle(s.Controller, s.Edges[0],
+        s.Env.GetRuntime().Send(IEventHandle::Create(s.Controller, s.Edges[0],
             new TEvService::TEvWorkerStatus(s.Worker, NKikimrReplication::TEvWorkerStatus::STATUS_STOPPED)));
         s.Sync();
         UNIT_ASSERT(!s.HasWorkerRow());
@@ -938,7 +938,7 @@ Y_UNIT_TEST_SUITE(SessionLifecycle) {
         auto& runtime = s.Env.GetRuntime();
         const auto stop = runtime.GrabEdgeEvent<TEvService::TEvStopWorker>(s.Edges[0]);
         UNIT_ASSERT_VALUES_EQUAL(TWorkerId::Parse(stop->Get()->Record.GetWorker()), worker);
-        runtime.Send(new IEventHandle(s.Controller, s.Edges[0],
+        runtime.Send(IEventHandle::Create(s.Controller, s.Edges[0],
             new TEvService::TEvWorkerStatus(worker, NKikimrReplication::TEvWorkerStatus::STATUS_STOPPED)));
         s.Sync();
     }
@@ -1058,7 +1058,7 @@ Y_UNIT_TEST_SUITE(SessionLifecycle) {
         for (const auto& parent : adjacent) {
             dataEnd->Record.AddAdjacentPartitionsIds(parent.WorkerId());
         }
-        s.Env.GetRuntime().Send(new IEventHandle(s.Controller, s.Edges[0], dataEnd.Release()));
+        s.Env.GetRuntime().Send(IEventHandle::Create(s.Controller, s.Edges[0], dataEnd.Release()));
         s.Sync();
         s.ProcessQueues();
     }
@@ -1090,7 +1090,7 @@ Y_UNIT_TEST_SUITE(SessionLifecycle) {
 
         auto run = MakeHolder<TEvService::TEvRunWorker>();
         secondParent.Serialize(*run->Record.MutableWorker());
-        runtime.Send(new IEventHandle(s.Controller, s.Edges[0], run.Release()));
+        runtime.Send(IEventHandle::Create(s.Controller, s.Edges[0], run.Release()));
         s.Sync();
         s.ProcessQueues();
         UNIT_ASSERT(GrabRuns(s, 1).contains(secondParent));
@@ -1152,7 +1152,7 @@ Y_UNIT_TEST_SUITE(SessionLifecycle) {
         UNIT_ASSERT(HasCompletedSplitMergeWorkerRow(s, s.Worker));
 
         // when
-        s.Env.SendAsync(s.Controller, new TEvPrivate::TEvRestoreSession(s.Edges[0].NodeId()));
+        s.Env.SendAsync(s.Controller, NActors::NewEvent<TEvPrivate::TEvRestoreSession>(s.Edges[0].NodeId()));
         s.Sync();
         UNIT_ASSERT(runtime.GrabEdgeEvent<TEvService::TEvHandshake>(s.Edges[0]));
         s.Status(0);
@@ -1183,7 +1183,7 @@ Y_UNIT_TEST_SUITE(SessionLifecycle) {
 
     void AssignWriteTx(TSetup& s, const TRowVersion& version) {
         auto& runtime = s.Env.GetRuntime();
-        runtime.Send(new IEventHandle(s.Controller, s.Edges[0], new TEvService::TEvGetTxId(TVector<TRowVersion>{version})));
+        runtime.Send(IEventHandle::Create(s.Controller, s.Edges[0], new TEvService::TEvGetTxId(TVector<TRowVersion>{version})));
         UNIT_ASSERT(runtime.GrabEdgeEvent<TEvService::TEvTxIdResult>(s.Edges[0]));
     }
 
@@ -1227,13 +1227,13 @@ Y_UNIT_TEST_SUITE(SessionLifecycle) {
         });
 
         // when
-        runtime.Send(new IEventHandle(s.Controller, s.Edges[0],
+        runtime.Send(IEventHandle::Create(s.Controller, s.Edges[0],
             new TEvService::TEvWorkerStatus(s.Worker, NKikimrReplication::TEvWorkerStatus::STATUS_STOPPED)));
         runtime.WaitFor("parent removal commit", [&] { return heldCommitSteps.size() >= 1; }, TDuration::Seconds(30));
         auto heartbeat = MakeHolder<TEvService::TEvHeartbeat>();
         child.Serialize(*heartbeat->Record.MutableWorker());
         TRowVersion(20000, 0).ToProto(heartbeat->Record.MutableVersion());
-        runtime.Send(new IEventHandle(s.Controller, s.Edges[0], heartbeat.Release()));
+        runtime.Send(IEventHandle::Create(s.Controller, s.Edges[0], heartbeat.Release()));
         runtime.WaitFor("heartbeat commit", [&] { return heldCommitSteps.size() >= 2; }, TDuration::Seconds(30));
         holdPuts = false;
         for (auto& put : puts) {
@@ -1272,7 +1272,7 @@ Y_UNIT_TEST_SUITE(SessionLifecycle) {
         const auto lagging = PartitionWorker(s, 1);
         auto run = MakeHolder<TEvService::TEvRunWorker>();
         lagging.Serialize(*run->Record.MutableWorker());
-        runtime.Send(new IEventHandle(s.Controller, s.Edges[0], run.Release()));
+        runtime.Send(IEventHandle::Create(s.Controller, s.Edges[0], run.Release()));
         s.Sync();
         s.ProcessQueues();
         UNIT_ASSERT(GrabRuns(s, 1).contains(lagging));
@@ -1282,7 +1282,7 @@ Y_UNIT_TEST_SUITE(SessionLifecycle) {
         s.AlterState("Paused");
         s.ProcessQueues();
         UNIT_ASSERT(GrabStops(s, 2).contains(lagging));
-        runtime.Send(new IEventHandle(s.Controller, s.Edges[0],
+        runtime.Send(IEventHandle::Create(s.Controller, s.Edges[0],
             new TEvService::TEvWorkerStatus(lagging, NKikimrReplication::TEvWorkerStatus::STATUS_STOPPED)));
         s.Sync();
         UNIT_ASSERT_VALUES_EQUAL(commits, 0);
@@ -1308,7 +1308,7 @@ Y_UNIT_TEST_SUITE(SessionLifecycle) {
         s.AlterState("Paused");
         s.ProcessQueues();
         UNIT_ASSERT(GrabStops(s, 2).contains(lagging));
-        runtime.Send(new IEventHandle(s.Controller, s.Edges[0],
+        runtime.Send(IEventHandle::Create(s.Controller, s.Edges[0],
             new TEvService::TEvWorkerStatus(lagging, NKikimrReplication::TEvWorkerStatus::STATUS_STOPPED)));
         s.Sync();
         UNIT_ASSERT_VALUES_EQUAL(commits, 0);
@@ -1343,7 +1343,7 @@ Y_UNIT_TEST_SUITE(SessionLifecycle) {
 
         s.Disconnect(1);
 
-        s.Env.SendAsync(s.Controller, new TEvPrivate::TEvRestoreSession(s.Edges[0].NodeId()));
+        s.Env.SendAsync(s.Controller, NActors::NewEvent<TEvPrivate::TEvRestoreSession>(s.Edges[0].NodeId()));
         s.Sync();
         UNIT_ASSERT(s.Env.GetRuntime().GrabEdgeEvent<TEvService::TEvHandshake>(s.Edges[0]));
 
@@ -1364,7 +1364,7 @@ Y_UNIT_TEST_SUITE(SessionLifecycle) {
         auto observer = s.Env.GetRuntime().AddObserver<TEvService::TEvRunWorker>(
             [&](TEvService::TEvRunWorker::TPtr&) { ++duplicateRuns; });
 
-        s.Env.GetRuntime().Send(new IEventHandle(s.Controller, s.Edges[0],
+        s.Env.GetRuntime().Send(IEventHandle::Create(s.Controller, s.Edges[0],
             new TEvService::TEvWorkerStatus(s.Worker, NKikimrReplication::TEvWorkerStatus::STATUS_STOPPED)));
         s.Sync();
         s.ProcessQueues();
@@ -1376,7 +1376,7 @@ Y_UNIT_TEST_SUITE(SessionLifecycle) {
 
         s.Disconnect(1);
 
-        s.Env.SendAsync(s.Controller, new TEvPrivate::TEvRestoreSession(s.Edges[0].NodeId()));
+        s.Env.SendAsync(s.Controller, NActors::NewEvent<TEvPrivate::TEvRestoreSession>(s.Edges[0].NodeId()));
         s.Sync();
         UNIT_ASSERT(s.Env.GetRuntime().GrabEdgeEvent<TEvService::TEvHandshake>(s.Edges[0]));
 
@@ -1388,13 +1388,13 @@ Y_UNIT_TEST_SUITE(SessionLifecycle) {
     Y_UNIT_TEST(RemovalDetachesWorkerFromSession) {
         TSetup s;
 
-        s.Env.SendAsync(s.Controller, new TEvPrivate::TEvRemoveWorker(
+        s.Env.SendAsync(s.Controller, NActors::NewEvent<TEvPrivate::TEvRemoveWorker>(
             s.Worker.ReplicationId(), s.Worker.TargetId(), s.Worker.WorkerId()));
         s.Sync();
         s.ProcessQueues();
         s.ExpectStop(0);
 
-        s.Env.GetRuntime().Send(new IEventHandle(s.Controller, s.Edges[0],
+        s.Env.GetRuntime().Send(IEventHandle::Create(s.Controller, s.Edges[0],
             new TEvService::TEvWorkerStatus(s.Worker, NKikimrReplication::TEvWorkerStatus::STATUS_STOPPED)));
         s.Sync();
 
@@ -1436,7 +1436,7 @@ Y_UNIT_TEST_SUITE(SessionLifecycle) {
                 return;
             }
             ++dropped;
-            runtime.Send(new IEventHandle(ev->Sender, ev->Sender, new TEvInterconnect::TEvNodeDisconnected(nodeId)));
+            runtime.Send(IEventHandle::Create(ev->Sender, ev->Sender, NActors::NewEvent<TEvInterconnect::TEvNodeDisconnected>(nodeId)));
             ev.Reset();
         });
 
@@ -1461,7 +1461,7 @@ Y_UNIT_TEST_SUITE(SessionLifecycle) {
         TSetup s(2, true);
         auto& runtime = s.Env.GetRuntime();
 
-        s.Env.SendAsync(s.Controller, new TEvPrivate::TEvRemoveWorker(
+        s.Env.SendAsync(s.Controller, NActors::NewEvent<TEvPrivate::TEvRemoveWorker>(
             s.Worker.ReplicationId(), s.Worker.TargetId(), s.Worker.WorkerId()));
         s.Sync();
         s.ProcessQueues();
@@ -1499,7 +1499,7 @@ Y_UNIT_TEST_SUITE(SessionLifecycle) {
 
         // The node restarts: the acknowledgement is lost, the new process has no workers.
         s.Disconnect(0);
-        s.Env.SendAsync(s.Controller, new TEvPrivate::TEvRestoreSession(nodeId));
+        s.Env.SendAsync(s.Controller, NActors::NewEvent<TEvPrivate::TEvRestoreSession>(nodeId));
         s.Sync();
         UNIT_ASSERT(runtime.GrabEdgeEvent<TEvService::TEvHandshake>(s.Edges[0]));
         s.Status(0, false);
@@ -1535,7 +1535,7 @@ Y_UNIT_TEST_SUITE(SessionLifecycle) {
         s.AlterState("Paused");
         s.ProcessQueues();
         s.ExpectStop(0);
-        runtime.Send(new IEventHandle(s.Controller, s.Edges[0],
+        runtime.Send(IEventHandle::Create(s.Controller, s.Edges[0],
             new TEvService::TEvWorkerStatus(s.Worker, NKikimrReplication::TEvWorkerStatus::STATUS_STOPPED)));
         s.Sync();
 
@@ -1578,7 +1578,7 @@ Y_UNIT_TEST_SUITE(SessionLifecycle) {
     Y_UNIT_TEST(MonitoringEscapesErrorsAndRejectsInvalidParameters) {
         TSetup s;
         const TString error = "source <script>alert('error')</script> & destination";
-        s.Env.GetRuntime().Send(new IEventHandle(s.Controller, s.Edges[0], new TEvService::TEvWorkerStatus(
+        s.Env.GetRuntime().Send(IEventHandle::Create(s.Controller, s.Edges[0], new TEvService::TEvWorkerStatus(
             s.Worker, NKikimrReplication::TEvWorkerStatus::STATUS_STOPPED,
             NKikimrReplication::TEvWorkerStatus::REASON_ERROR, error)));
         s.Sync();

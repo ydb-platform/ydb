@@ -132,7 +132,7 @@ void TCms::OnActivateExecutor(const TActorContext &ctx)
     State->CmsTabletId = TabletID();
     State->CmsActorId = SelfId();
 
-    ctx.Send(MakeBlobStorageNodeWardenID(ctx.SelfID.NodeId()), new TEvNodeWardenQueryStorageConfig(true));
+    ctx.Send(MakeBlobStorageNodeWardenID(ctx.SelfID.NodeId()), NActors::NewEvent<TEvNodeWardenQueryStorageConfig>(true));
 
     SubscribeForConfig(ctx);
 
@@ -1345,7 +1345,7 @@ void TCms::AcceptPermissions(TPermissionResponse &resp, const TString &requestId
 void TCms::ScheduleUpdateClusterInfo(const TActorContext &ctx, bool now)
 {
     ctx.Schedule(now ? TDuration::Zero() : TDuration::Minutes(1),
-                 new TEvPrivate::TEvUpdateClusterInfo());
+                 NActors::NewEvent<TEvPrivate::TEvUpdateClusterInfo>());
 }
 
 void TCms::ScheduleCleanup(TInstant time, const TActorContext &ctx)
@@ -1362,7 +1362,7 @@ void TCms::ScheduleCleanup(TInstant time, const TActorContext &ctx)
         {"time", time});
 
     ScheduledCleanups.push(time);
-    ctx.Schedule(time - now, new TEvPrivate::TEvCleanupExpired);
+    ctx.Schedule(time - now, NActors::NewEvent<TEvPrivate::TEvCleanupExpired>());
 
 }
 
@@ -1409,7 +1409,7 @@ void TCms::ScheduleLogCleanup(const TActorContext &ctx)
 {
     LogCleanupTimerCookieHolder.Reset(ISchedulerCookie::Make2Way());
     CreateLongTimer(ctx, TDuration::Minutes(10),
-                    new IEventHandle(ctx.SelfID, ctx.SelfID, new TEvPrivate::TEvCleanupLog),
+                    IEventHandle::Create(ctx.SelfID, ctx.SelfID, NActors::NewEvent<TEvPrivate::TEvCleanupLog>()),
                     AppData(ctx)->SystemPoolId,
                     LogCleanupTimerCookieHolder.Get());
 }
@@ -1489,7 +1489,7 @@ void TCms::CleanupWalleTasks(const TActorContext &ctx)
 
     WalleCleanupTimerCookieHolder.Reset(ISchedulerCookie::Make2Way());
     CreateLongTimer(ctx, State->Config.DefaultWalleCleanupPeriod,
-                    new IEventHandle(ctx.SelfID, ctx.SelfID, new TEvPrivate::TEvCleanupWalle),
+                    IEventHandle::Create(ctx.SelfID, ctx.SelfID, NActors::NewEvent<TEvPrivate::TEvCleanupWalle>()),
                     AppData(ctx)->SystemPoolId,
                     WalleCleanupTimerCookieHolder.Get());
 }
@@ -1672,7 +1672,7 @@ void TCms::RemovePermission(TEvCms::TEvManagePermissionRequest::TPtr &ev, bool d
         {"reason", resp->Record.GetStatus().GetReason()});
 
     if (!rec.GetDryRun() && resp->Record.GetStatus().GetCode() == TStatus::OK) {
-        auto handle = new IEventHandle(ev->Sender, SelfId(), resp.Release(), 0, ev->Cookie);
+        auto handle = IEventHandle::Create(ev->Sender, SelfId(), resp.Release(), 0, ev->Cookie);
         Execute(CreateTxRemovePermissions(std::move(ids), std::move(ev->Release()), handle), ctx);
     } else {
         Reply(ev, std::move(resp), ctx);
@@ -1754,7 +1754,7 @@ void TCms::RemoveRequest(TEvCms::TEvManageRequestRequest::TPtr &ev, const TActor
         {"reason", resp->Record.GetStatus().GetReason()});
 
     if (!rec.GetDryRun() && resp->Record.GetStatus().GetCode() == TStatus::OK) {
-        auto handle = new IEventHandle(ev->Sender, SelfId(), resp.Release(), 0, ev->Cookie);
+        auto handle = IEventHandle::Create(ev->Sender, SelfId(), resp.Release(), 0, ev->Cookie);
         Execute(CreateTxRemoveRequest(id, std::move(ev->Release()), handle), ctx);
     } else {
         Reply(ev, std::move(resp), ctx);
@@ -1861,7 +1861,7 @@ void TCms::ManuallyApproveRequest(TEvCms::TEvManageRequestRequest::TPtr &ev, con
     auto actor = new TRequestApproveActor(requestId, State, ev->Sender);
     TActorId approveActorId = ctx.RegisterWithSameMailbox(actor);
 
-    auto handle = new IEventHandle(approveActorId, SelfId(), resp.Release(), 0, ev->Cookie);
+    auto handle = IEventHandle::Create(approveActorId, SelfId(), resp.Release(), 0, ev->Cookie);
     Execute(CreateTxStorePermissions(std::move(ev->Release()), handle, rec.GetUser(), rec.GetRequestId(), Min<i32>(), std::move(copy)), ctx);
 }
 
@@ -1931,7 +1931,7 @@ bool TCms::RemoveNotification(const TString &id, const TString &user, bool remov
 void TCms::EnqueueRequest(TAutoPtr<IEventHandle> ev, const TActorContext &ctx)
 {
     if (Queue.empty() && NextQueue.empty()) {
-        ctx.Schedule(TDuration::MilliSeconds(100), new TEvPrivate::TEvStartCollecting);
+        ctx.Schedule(TDuration::MilliSeconds(100), NActors::NewEvent<TEvPrivate::TEvStartCollecting>());
     }
 
     NextQueue.emplace(ev, ctx.Now());
@@ -2104,7 +2104,7 @@ TVector<TCms::THostMarkers> TCms::ResetHostMarkers(const TString &host, TTransac
 
 void TCms::SentinelUpdateHostMarkers(TVector<TCms::THostMarkers> &&updateMarkers, const TActorContext &ctx) {
     if (updateMarkers) {
-        ctx.Send(State->Sentinel, new TEvSentinel::TEvUpdateHostMarkers(std::move(updateMarkers)));
+        ctx.Send(State->Sentinel, NActors::NewEvent<TEvSentinel::TEvUpdateHostMarkers>(std::move(updateMarkers)));
     }
 }
 
@@ -2121,7 +2121,7 @@ void TCms::ProcessQueue()
     }
 
     if (!Queue.empty()) {
-        Send(SelfId(), new TEvPrivate::TEvProcessQueue);
+        Send(SelfId(), NActors::NewEvent<TEvPrivate::TEvProcessQueue>());
     } else if (!NextQueue.empty()) {
         // Process events received while collecting and processing queue
         StartCollecting();
@@ -2162,7 +2162,7 @@ void TCms::OnBSCPipeDestroyed(const TActorContext &ctx)
     }
 
     if (State->Sentinel)
-        ctx.Send(State->Sentinel, new TEvSentinel::TEvBSCPipeDisconnected);
+        ctx.Send(State->Sentinel, NActors::NewEvent<TEvSentinel::TEvBSCPipeDisconnected>());
 
     // Recreate the pipe here as well as on CMS activation. Otherwise a transient
     // BSC restart leaves DDisk synchronization without a pipe forever. The
@@ -2855,7 +2855,7 @@ void TCms::Handle(TEvBlobStorage::TEvControllerDDiskInfoGetTabletResult::TPtr& e
     SendQueuedDDiskInfoRequests(ctx);
 
     if (ev->Get()->Record.GetStatus() == NKikimrProto::OK) {
-        auto persist = MakeHolder<TEvPrivate::TEvPersistDDiskInfo>();
+        auto persist = THolder<TEvPrivate::TEvPersistDDiskInfo>(NActors::NewEvent<TEvPrivate::TEvPersistDDiskInfo>());
         persist->Record.CopyFrom(ev->Get()->Record);
         ctx.Send(SelfId(), persist.Release());
     }
@@ -2874,7 +2874,7 @@ void TCms::Handle(TEvBlobStorage::TEvControllerDDiskInfoTabletRevisionChanged::T
 }
 
 void TCms::Handle(TEvCms::TEvGetClusterInfoRequest::TPtr &ev, const TActorContext &ctx) {
-    TAutoPtr<TEvCms::TEvGetClusterInfoResponse> resp = new TEvCms::TEvGetClusterInfoResponse;
+    TAutoPtr<TEvCms::TEvGetClusterInfoResponse> resp = NActors::NewEvent<TEvCms::TEvGetClusterInfoResponse>();
     resp->Info = ClusterInfo;
 
     ctx.Send(ev->Sender, resp.Release());
@@ -3156,7 +3156,7 @@ void TCms::Handle(TEvCms::TEvPermissionRequest::TPtr &ev,
             maintenanceTaskId.ConstructInPlace(rec.GetMaintenanceTaskId());
         }
 
-        auto handle = new IEventHandle(ev->Sender, SelfId(), resp.Release(), 0, ev->Cookie);
+        auto handle = IEventHandle::Create(ev->Sender, SelfId(), resp.Release(), 0, ev->Cookie);
         Execute(CreateTxStorePermissions(std::move(ev->Release()), handle, user, reqId, priority, std::move(copy), maintenanceTaskId), ctx);
     }
 
@@ -3252,7 +3252,7 @@ void TCms::Handle(TEvCms::TEvCheckRequest::TPtr &ev, const TActorContext &ctx)
         if (ok)
             AcceptPermissions(resp->Record, rec.GetRequestId(), user, priority, ctx, true);
 
-        auto handle = new IEventHandle(ev->Sender, SelfId(), resp.Release(), 0, ev->Cookie);
+        auto handle = IEventHandle::Create(ev->Sender, SelfId(), resp.Release(), 0, ev->Cookie);
         Execute(CreateTxStorePermissions(std::move(ev->Release()), handle, user, rec.GetRequestId(), priority, std::move(copy)), ctx);
     }
 
@@ -3454,18 +3454,18 @@ void TCms::Handle(TEvCms::TEvStoreWalleTask::TPtr &ev, const TActorContext &ctx)
 {
     auto event = ev->Get();
 
-    auto handle = new IEventHandle(ev->Sender, SelfId(), new TEvCms::TEvWalleTaskStored(event->Task.TaskId), 0, ev->Cookie);
+    auto handle = IEventHandle::Create(ev->Sender, SelfId(), NActors::NewEvent<TEvCms::TEvWalleTaskStored>(event->Task.TaskId), 0, ev->Cookie);
     Execute(CreateTxStoreWalleTask(event->Task, std::move(ev->Release()), handle), ctx);
 }
 
 void TCms::Handle(TEvCms::TEvRemoveWalleTask::TPtr &ev, const TActorContext &ctx)
 {
     TString id = ev->Get()->TaskId;
-    TAutoPtr<TEvCms::TEvWalleTaskRemoved> resp = new TEvCms::TEvWalleTaskRemoved(id);
+    TAutoPtr<TEvCms::TEvWalleTaskRemoved> resp = NActors::NewEvent<TEvCms::TEvWalleTaskRemoved>(id);
 
     if (State->WalleTasks.contains(id)) {
         auto &task = State->WalleTasks.find(id)->second;
-        auto handle = new IEventHandle(ev->Sender, SelfId(), resp.Release(), 0, ev->Cookie);
+        auto handle = IEventHandle::Create(ev->Sender, SelfId(), resp.Release(), 0, ev->Cookie);
         auto request = State->ScheduledRequests.find(task.RequestId);
         if (request != State->ScheduledRequests.end() && request->second.Request.ActionsSize()) {
             Execute(CreateTxRemoveRequest(task.RequestId, std::move(ev->Release()), handle), ctx);
@@ -3481,7 +3481,7 @@ void TCms::Handle(TEvCms::TEvRemoveWalleTask::TPtr &ev, const TActorContext &ctx
 void TCms::Handle(TEvCms::TEvGetConfigRequest::TPtr &ev, const TActorContext &ctx)
 {
     TAutoPtr<TEvCms::TEvGetConfigResponse> response
-        = new TEvCms::TEvGetConfigResponse;
+        = new TEvCms::TEvGetConfigResponse();
     State->Config.Serialize(*response->Record.MutableConfig());
     response->Record.MutableStatus()->SetCode(TStatus::OK);
 

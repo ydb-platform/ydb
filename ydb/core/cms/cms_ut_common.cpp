@@ -58,7 +58,7 @@ void TFakeNodeWhiteboardService::Handle(TEvConfigsDispatcher::TEvGetConfigReques
     Y_UNUSED(ev);
     NKikimrConfig::TAppConfig appConfig;
     appConfig.MutableBootstrapConfig()->CopyFrom(BootstrapConfig);
-    auto resp = MakeHolder<TEvConfigsDispatcher::TEvGetConfigResponse>();
+    auto resp = THolder<TEvConfigsDispatcher::TEvGetConfigResponse>(NActors::NewEvent<TEvConfigsDispatcher::TEvGetConfigResponse>());
     resp->Config = std::make_shared<NKikimrConfig::TAppConfig>(appConfig);
     {
         auto unguard = Unguard(guard);
@@ -89,7 +89,7 @@ void TFakeNodeWhiteboardService::Handle(TEvBlobStorage::TEvControllerConfigReque
         if (NoisyBSCPipe && ++NoisyBSCPipeCounter % 3) {
             {
                 auto unguard = Unguard(guard);
-                ctx.Send(ev->Sender, new TEvSentinel::TEvBSCPipeDisconnected, 0);
+                ctx.Send(ev->Sender, NActors::NewEvent<TEvSentinel::TEvBSCPipeDisconnected>(), 0);
             }
             return;
         }
@@ -782,7 +782,7 @@ TCmsTestEnv::TCmsTestEnv(ui32 nodeCount,
 
 TIntrusiveConstPtr<NKikimr::TStateStorageInfo> TCmsTestEnv::GetStateStorageInfo() {
     const TActorId proxy = MakeStateStorageProxyID();
-    Send(new IEventHandle(proxy, Sender, new TEvStateStorage::TEvListStateStorage()));
+    Send(IEventHandle::Create(proxy, Sender, NActors::NewEvent<TEvStateStorage::TEvListStateStorage>()));
 
     auto reply = GrabEdgeEventRethrow<TEvStateStorage::TEvListStateStorageResult>(Sender);
     const auto &rec = reply->Get()->Info;
@@ -853,7 +853,7 @@ void TCmsTestEnv::DestroyDefaultCmsPipe()
 
 NKikimrCms::TCmsConfig TCmsTestEnv::GetCmsConfig()
 {
-    auto *request = new TEvCms::TEvGetConfigRequest;
+    auto *request = new TEvCms::TEvGetConfigRequest();
     SendToPipe(CmsId, Sender, request, 0, GetPipeConfigWithRetries());
 
     TAutoPtr<IEventHandle> handle;
@@ -940,7 +940,7 @@ NKikimrCms::TClusterState
 TCmsTestEnv::RequestState(const NKikimrCms::TClusterStateRequest &request,
                           NKikimrCms::TStatus::ECode code)
 {
-    TAutoPtr<TEvCms::TEvClusterStateRequest> event = new TEvCms::TEvClusterStateRequest;
+    TAutoPtr<TEvCms::TEvClusterStateRequest> event = new TEvCms::TEvClusterStateRequest();
     event->Record.CopyFrom(request);
     SendToPipe(CmsId, Sender, event.Release(), 0, GetPipeConfigWithRetries());
 

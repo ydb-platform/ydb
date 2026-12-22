@@ -78,7 +78,7 @@ class TTestEnv: public TCmsTestEnv {
 
 public:
     void RestartSentinel() {
-        Send(new IEventHandle(Sentinel, TActorId(), new TEvents::TEvPoisonPill));
+        Send(IEventHandle::Create(Sentinel, TActorId(), new TEvents::TEvPoisonPill));
         WaitFor("Sentinel termination", [this] { return !FindActor(Sentinel); }, TDuration::Seconds(1));
         EnableScheduleForActor(Sentinel, false);
 
@@ -124,7 +124,7 @@ public:
     }
 
     void UpdateConfig() {
-        Send(new IEventHandle(Sentinel, TActorId(), new TEvSentinel::TEvUpdateConfig));
+        Send(IEventHandle::Create(Sentinel, TActorId(), NActors::NewEvent<TEvSentinel::TEvUpdateConfig>()));
         TDispatchOptions options;
         options.FinalEvents.emplace_back(TEvSentinel::TEvConfigUpdated::EventType);
         UNIT_ASSERT(DispatchEvents(options));
@@ -136,7 +136,7 @@ public:
         auto* range = request->Record.AddRanges();
         range->SetBegin(0);
         range->SetEnd(Max<ui32>());
-        Send(new IEventHandle(Sentinel, GetSender(), request.Release()));
+        Send(IEventHandle::Create(Sentinel, GetSender(), request.Release()));
 
         TAutoPtr<IEventHandle> handle;
         auto* response = GrabEdgeEventRethrow<TEvCms::TEvGetSentinelStateResponse>(handle);
@@ -163,7 +163,7 @@ public:
             pdisk.SetState(state);
         }
 
-        Send(new IEventHandle(Sentinel, TActorId(), new TEvSentinel::TEvUpdateState));
+        Send(IEventHandle::Create(Sentinel, TActorId(), NActors::NewEvent<TEvSentinel::TEvUpdateState>()));
     }
 
     explicit TTestEnv(ui32 nodeCount, ui32 pdisks, NKikimrCms::TCmsConfig config = {})
@@ -304,7 +304,7 @@ public:
                 .Markers = {NKikimrCms::EMarker::MARKER_DISK_FAULTY},
             });
 
-            Send(new IEventHandle(Sentinel, TActorId(), new TEvSentinel::TEvUpdateHostMarkers(std::move(v))));
+            Send(IEventHandle::Create(Sentinel, TActorId(), NActors::NewEvent<TEvSentinel::TEvUpdateHostMarkers>(std::move(v))));
         } else {
             auto v = TVector<NCms::TEvSentinel::TEvUpdateHostMarkers::THostMarkers>();
             v.push_back({
@@ -312,7 +312,7 @@ public:
                 .Markers = {},
             });
 
-            Send(new IEventHandle(Sentinel, TActorId(), new TEvSentinel::TEvUpdateHostMarkers(std::move(v))));
+            Send(IEventHandle::Create(Sentinel, TActorId(), NActors::NewEvent<TEvSentinel::TEvUpdateHostMarkers>(std::move(v))));
         }
     }
 

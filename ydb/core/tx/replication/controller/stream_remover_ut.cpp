@@ -35,13 +35,13 @@ Y_UNIT_TEST_SUITE(StreamRemover) {
 
         void Allow() {
             UNIT_ASSERT(Runtime.GrabEdgeEvent<TEvPrivate::TEvRequestDropStream>(Parent));
-            Runtime.Send(Remover, Parent, new TEvPrivate::TEvAllowDropStream());
+            Runtime.Send(Remover, Parent, NActors::NewEvent<TEvPrivate::TEvAllowDropStream>());
         }
 
         void Reply(const TActorId& proxy, NYdb::EStatus status) {
             const auto request = Runtime.GrabEdgeEvent<TEvYdbProxy::TEvAlterTableRequest>(proxy);
-            Runtime.Send(new IEventHandle(Remover, proxy,
-                new TEvYdbProxy::TEvAlterTableResponse(NYdb::TStatus(status, {})), 0, request->Cookie));
+            Runtime.Send(IEventHandle::Create(Remover, proxy,
+                NActors::NewEvent<TEvYdbProxy::TEvAlterTableResponse>(NYdb::TStatus(status, {})), 0, request->Cookie));
         }
 
         void FailRetryably() {
@@ -77,7 +77,7 @@ Y_UNIT_TEST_SUITE(StreamRemover) {
         TRemoverSetup setup;
         setup.FailRetryably();
         const auto proxy = setup.Runtime.AllocateEdgeActor();
-        setup.Runtime.Send(setup.Remover, setup.Parent, new TEvPrivate::TEvUpdateYdbProxy(proxy));
+        setup.Runtime.Send(setup.Remover, setup.Parent, NActors::NewEvent<TEvPrivate::TEvUpdateYdbProxy>(proxy));
         setup.Allow();
         setup.Reply(proxy, NYdb::EStatus::SUCCESS);
         setup.Finish();

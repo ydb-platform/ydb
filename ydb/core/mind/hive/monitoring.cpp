@@ -5232,7 +5232,7 @@ public:
         if (Error) {
             ctx.Send(Source, MakeRawHttpEvent(THttpStatus::BAD_REQUEST, TStringBuilder() << "{\"error\":\"" << Error << "\"}"));
         } else {
-            ctx.Send(new IEventHandle(Self->SelfId(), WaitActorId, Request.release()));
+            ctx.Send(IEventHandle::Create(Self->SelfId(), WaitActorId, Request.release()));
             if (!Wait) {
                 ctx.Send(Source, new NMon::TEvRemoteJsonInfoRes("{}"));
             }
@@ -5306,7 +5306,7 @@ public:
         waitActor = new TQueryMigrationWaitActor(Source, Self);
         waitActorId = ctx.RegisterWithSameMailbox(waitActor);
         Self->SubActors.emplace_back(waitActor);
-        ctx.Send(new IEventHandle(Self->SelfId(), waitActorId, new TEvHive::TEvQueryMigration()));
+        ctx.Send(IEventHandle::Create(Self->SelfId(), waitActorId, new TEvHive::TEvQueryMigration()));
         return true;
     }
 
@@ -6393,7 +6393,7 @@ public:
         auto& metrics = *record.AddTabletMetrics();
         metrics = Metrics;
         ctx.Send(Hive, event.Release());
-        Become(&TUpdateResourcesActor::StateWork, ctx, TDuration::MilliSeconds(30), new TEvents::TEvWakeup());
+        Become(&TUpdateResourcesActor::StateWork, ctx, TDuration::MilliSeconds(30), NActors::NewEvent<TEvents::TEvWakeup>());
     }
 };
 
@@ -6464,7 +6464,7 @@ private:
 public:
     void Bootstrap(const TActorContext& ctx) {
         ctx.Send(Hive->SelfId(), Event.Release());
-        Become(&TThis::StateWork, ctx, TDuration::Seconds(30), new TEvents::TEvWakeup());
+        Become(&TThis::StateWork, ctx, TDuration::Seconds(30), NActors::NewEvent<TEvents::TEvWakeup>());
     }
 };
 

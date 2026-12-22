@@ -88,7 +88,7 @@ private:
         }
         Reported = true;
 
-        auto result = MakeHolder<TEvResult>();
+        auto result = THolder<TEvResult>(NActors::NewEvent<TEvResult>());
         result->Status = status;
         result->Issues = std::move(issues);
         if (status == Ydb::StatusIds::SUCCESS) {
@@ -142,7 +142,7 @@ class TVerifiedChecksum: public TActorBootstrapped<TVerifiedChecksum> {
         entry.SyncVersion = true;
         entry.ShowPrivatePath = Settings.ShowPrivatePath;
 
-        Send(MakeSchemeCacheID(), new TEvTxProxySchemeCache::TEvNavigateKeySet(request.Release()));
+        Send(MakeSchemeCacheID(), NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySet>(request.Release()));
     }
 
     void Fail(Ydb::StatusIds::StatusCode status, const TString& error) {
@@ -150,7 +150,7 @@ class TVerifiedChecksum: public TActorBootstrapped<TVerifiedChecksum> {
             return; // Already stopping the scan.
         }
         if (!Result) {
-            Result = MakeHolder<TEvResult>();
+            Result = THolder<TEvResult>(NActors::NewEvent<TEvResult>());
         }
         Result->Status = status;
         Result->Issues.AddIssue(error);
@@ -235,7 +235,7 @@ public:
             return Fail(Ydb::StatusIds::TIMEOUT, "Checksum deadline expired");
         }
 
-        Schedule(Settings.Deadline - now, new TEvents::TEvWakeup());
+        Schedule(Settings.Deadline - now, NActors::NewEvent<TEvents::TEvWakeup>());
         Navigate();
     }
 
@@ -267,7 +267,7 @@ class TProposalActor: public TActorBootstrapped<TProposalActor> {
         const auto status = static_cast<EStatus>(record.GetStatus());
 
         if (status == EStatus::ExecComplete) {
-            auto result = MakeHolder<TEvSnapshot>();
+            auto result = THolder<TEvSnapshot>(NActors::NewEvent<TEvSnapshot>());
             result->Status = record.GetStatusCode() == NKikimrIssues::TStatusIds::SUCCESS
                 ? Ydb::StatusIds::SUCCESS
                 : Ydb::StatusIds::PRECONDITION_FAILED;
@@ -278,7 +278,7 @@ class TProposalActor: public TActorBootstrapped<TProposalActor> {
         } else if (status != EStatus::ExecInProgress && status != EStatus::ProxyAccepted &&
                    status != EStatus::ProxyResolved && status != EStatus::ProxyPrepared &&
                    status != EStatus::CoordinatorPlanned) {
-            auto result = MakeHolder<TEvSnapshot>();
+            auto result = THolder<TEvSnapshot>(NActors::NewEvent<TEvSnapshot>());
             if (record.GetStatusCode() == NKikimrIssues::TStatusIds::TIMEOUT) {
                 result->Status = Ydb::StatusIds::TIMEOUT;
             } else {
@@ -318,7 +318,7 @@ class TProposalActor: public TActorBootstrapped<TProposalActor> {
     }
 
     void Timeout() {
-        auto result = MakeHolder<TEvSnapshot>();
+        auto result = THolder<TEvSnapshot>(NActors::NewEvent<TEvSnapshot>());
         result->Status = Ydb::StatusIds::TIMEOUT;
         Send(Parent, result.Release());
         PassAway();
@@ -361,7 +361,7 @@ public:
         }
 
         Send(MakeTxProxyID(), request.Release());
-        Schedule(timeout, new TEvents::TEvWakeup());
+        Schedule(timeout, NActors::NewEvent<TEvents::TEvWakeup>());
         Become(&TThis::StateWork);
     }
 
@@ -411,7 +411,7 @@ void DiscardSnapshot(const TActorContext& ctx, const TString& database, const TS
     snapshot->SetSnapshotTxId(version.TxId);
 
     // Acknowledgment is unnecessary: the snapshot also has a bounded lifetime.
-    ctx.Send(new IEventHandle(MakeTxProxyID(), TActorId(), request.Release()));
+    ctx.Send(IEventHandle::Create(MakeTxProxyID(), TActorId(), request.Release()));
 }
 
 } // namespace NKikimr::NReplication::NChecksum

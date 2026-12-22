@@ -111,7 +111,7 @@ struct TProxyState {
 class TMockProxy: public TActor<TMockProxy> {
     template <typename TResponse, typename TRequestPtr, typename... TArgs>
     void Reply(const TRequestPtr& ev, TArgs&&... args) {
-        auto reply = std::make_unique<IEventHandle>(ev->Sender, SelfId(), new TResponse(std::forward<TArgs>(args)...),
+        auto reply = IEventHandle::CreateUnique(ev->Sender, SelfId(), new TResponse(std::forward<TArgs>(args)...),
             0, ev->Cookie);
         if (!State->ReplyDelay) {
             TActivationContext::Send(std::move(reply));
@@ -119,7 +119,7 @@ class TMockProxy: public TActor<TMockProxy> {
         }
         State->MaxHeld = Max(State->MaxHeld, ++State->Held);
         HeldReplies.push_back(std::move(reply));
-        Schedule(*State->ReplyDelay, new TEvents::TEvWakeup());
+        Schedule(*State->ReplyDelay, NActors::NewEvent<TEvents::TEvWakeup>());
     }
 
     void ReleaseOne() {
@@ -1598,7 +1598,7 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
 
         const auto poller = f.Start(f.Request());
         f.Runtime.SimulateSleep(TDuration::Seconds(1));
-        f.Runtime.Send(new IEventHandle(poller, f.Parent, new TEvents::TEvPoison()));
+        f.Runtime.Send(IEventHandle::Create(poller, f.Parent, new TEvents::TEvPoison()));
         f.Runtime.SimulateSleep(TDuration::Seconds(30));
         UNIT_ASSERT_VALUES_EQUAL(replies, 0);
     }

@@ -435,14 +435,14 @@ Y_UNIT_TEST_SUITE(TMaintenanceApiTest) {
         ui64 requestDrainCount = 0;
         auto observer = env.AddObserver([&](auto&& ev) {
             if (ev->Type == TEvHive::EvDrainNode) {
-                env.Send(new IEventHandle(ev->Sender, env.GetSender(), new TEvHive::TEvDrainNodeAck(), 0, ev->Cookie), 0);
+                env.Send(IEventHandle::Create(ev->Sender, env.GetSender(), new TEvHive::TEvDrainNodeAck(), 0, ev->Cookie), 0);
             }
             if (ev->Type == TEvHive::EvRequestDrainInfo) {
                 auto response = std::make_unique<TEvHive::TEvResponseDrainInfo>();
                 response->Record.SetNodeId(env.GetNodeId(1));
                 response->Record.SetDrainSeqNo(requestDrainCount++);
                 response->Record.MutableDrainInProgress();
-                env.Send(new IEventHandle(ev->Sender, env.GetSender(), response.release(), 0, ev->Cookie), 0);
+                env.Send(IEventHandle::Create(ev->Sender, env.GetSender(), response.release(), 0, ev->Cookie), 0);
             }
         });
 
@@ -472,9 +472,9 @@ Y_UNIT_TEST_SUITE(TMaintenanceApiTest) {
             void Observe(IEventHandle::TPtr& ev) {
                 if (ev->Type == TEvHive::EvSetDown) {
                     if (Alive) {
-                        Runtime.Send(new IEventHandle(ev->Sender, Runtime.GetSender(), new TEvHive::TEvSetDownReply(), 0, ev->Cookie), 0);
+                        Runtime.Send(IEventHandle::Create(ev->Sender, Runtime.GetSender(), new TEvHive::TEvSetDownReply(), 0, ev->Cookie), 0);
                     } else {
-                        Runtime.Send(new IEventHandle(ev->Sender, Runtime.GetSender(), new TEvTabletPipe::TEvClientDestroyed(0, {}, {}), 0, ev->Cookie), 0);
+                        Runtime.Send(IEventHandle::Create(ev->Sender, Runtime.GetSender(), NActors::NewEvent<TEvTabletPipe::TEvClientDestroyed>(0, NActors::TActorId{}, NActors::TActorId{}), 0, ev->Cookie), 0);
                     }
                 }
             }
@@ -507,7 +507,7 @@ Y_UNIT_TEST_SUITE(TMaintenanceApiTest) {
             if (ev->Type == TEvHive::EvSetDown) {
                 auto reply = std::make_unique<TEvHive::TEvSetDownReply>();
                 reply->Record.SetStatus(NKikimrProto::ERROR);
-                env.Send(new IEventHandle(ev->Sender, env.GetSender(), reply.release(), 0, ev->Cookie), 0);
+                env.Send(IEventHandle::Create(ev->Sender, env.GetSender(), reply.release(), 0, ev->Cookie), 0);
             }
         });
 
@@ -530,13 +530,13 @@ Y_UNIT_TEST_SUITE(TMaintenanceApiTest) {
         auto observer = env.AddObserver([&](auto&& ev) {
             if (ev->Type == TEvHive::EvDrainNode) {
                 drainedNodes.insert(ev->template Get<TEvHive::TEvDrainNode>()->Record.GetNodeID());
-                env.Send(new IEventHandle(ev->Sender, env.GetSender(), new TEvHive::TEvDrainNodeAck(), 0, ev->Cookie), 0);
+                env.Send(IEventHandle::Create(ev->Sender, env.GetSender(), new TEvHive::TEvDrainNodeAck(), 0, ev->Cookie), 0);
             }
             if (ev->Type == TEvHive::EvSetDown) {
                 const auto& record = ev->template Get<TEvHive::TEvSetDown>()->Record;
                 UNIT_ASSERT(!record.GetDown());
                 upNodes.insert(record.GetNodeId());
-                env.Send(new IEventHandle(ev->Sender, env.GetSender(), new TEvHive::TEvSetDownReply(), 0, ev->Cookie), 0);
+                env.Send(IEventHandle::Create(ev->Sender, env.GetSender(), new TEvHive::TEvSetDownReply(), 0, ev->Cookie), 0);
             }
         });
 

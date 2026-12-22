@@ -495,7 +495,8 @@ template <TSpillerSettings Settings> class TAnyRows {
     void FilterProbePage(TPackResult& page, TProbeSpiller<Settings>* spiller = nullptr) {
         if (spiller && TlsAllocState->IsMemoryYellowZoneEnabled()) {
             auto largest = std::ranges::max_element(Filters_, {}, &TFilter::ProbeBytes);
-            if (largest->ProbeKeys) {
+            // Evicting a tiny filter can make us buffer a whole page of wide duplicates.
+            if (largest->ProbeBytes() >= Settings.BucketSizeBytes) {
                 DeferProbe(*spiller, static_cast<int>(largest - Filters_.begin()));
             }
         }

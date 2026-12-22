@@ -3659,6 +3659,46 @@ Y_UNIT_TEST_SUITE(TDqHashJoinBasicTest) {
         CheckAnyJoinKeys(false, CanSpill);
     }
 
+    Y_UNIT_TEST(TestAnyProbeKeepsSmallFilterForWideDuplicates) {
+        TDqSetup<false, true> setup;
+        setup.Alloc.Ref().ForcefullySetMemoryYellowZone(true);
+        constexpr ui32 payloadSize = 4_KB;
+        auto layout = NPackedTuple::TTupleLayout::Create({
+            {.Role = NPackedTuple::EColumnRole::Key, .DataSize = sizeof(ui64)},
+            {.Role = NPackedTuple::EColumnRole::Payload,
+             .SizeType = NPackedTuple::EColumnSizeType::Variable,
+             .DataSize = 16}});
+        TSides<TAnyJoinTestSource> sources{{layout.Get()}, {layout.Get()}};
+        for (ui32 count : {1u, 1024u}) {
+            const TVector<ui64> keys(count, 7);
+            TVector<ui32> offsets(count + 1);
+            for (ui32 i = 0; i <= count; ++i) {
+                offsets[i] = i * payloadSize;
+            }
+            const TVector<ui8> payload(offsets.back(), static_cast<ui8>(sources.Probe.Pages.size()));
+            const ui8* columns[] = {
+                reinterpret_cast<const ui8*>(keys.data()), reinterpret_cast<const ui8*>(offsets.data()), payload.data()};
+            const ui8* valid[] = {nullptr, nullptr, nullptr};
+            auto& page = sources.Probe.Pages.emplace_back();
+            page.NTuples = count;
+            page.PackedTuples.resize(count * layout->TotalRowSize);
+            layout->Pack(columns, valid, page.PackedTuples.data(), page.Overflow, 0, count);
+        }
+
+        // The input is already allocated. There is no room for a second copy of the 4 MiB duplicate page.
+        setup.Alloc.SetLimit(setup.Alloc.GetAllocated() + 3_MB);
+        constexpr TPhysicalJoin join{.Kind = EJoinKind::LeftOnly, .Preserved = ESide::Probe, .IsGrid = false};
+        ui32 rows = 0;
+        const auto writes = RunAnyJoin<TestStorageSettings, join>(
+            setup, std::move(sources), {.Build = false, .Probe = true}, [&](TSingleTuple row, ESide) {
+                UNIT_ASSERT_VALUES_EQUAL(ReadUnaligned<ui64>(row.PackedData + layout->KeyColumnsOffset), 7u);
+                UNIT_ASSERT_VALUES_EQUAL(row.OverflowBegin[0], 0u);
+                ++rows;
+            });
+        UNIT_ASSERT_VALUES_EQUAL(rows, 1u);
+        UNIT_ASSERT_VALUES_EQUAL(writes, 0u);
+    }
+
     Y_UNIT_TEST(TestAnyProbeSpillsKeysBeforeDeferredRows) {
         TDqSetup<false, true> setup;
         setup.Alloc.Ref().ForcefullySetMemoryYellowZone(true);

@@ -489,6 +489,12 @@ public:
     // references and of producer replacements during the ensuing rewrite.
     const TVector<TOpReplicate*>& GetOutputs() const { return Outputs_; }
 
+    enum class EMode {
+        Channels,         // Send each Switch output to its consumer.
+        MaterializeInput, // Each port iterates over the same transaction result.
+        CollectOutputs,   // Collect each Switch output separately in one transaction.
+    };
+    EMode Mode = EMode::Channels;
     const TPositionHandle Pos;
 
 private:
@@ -565,6 +571,11 @@ private:
 
 // A separate consumer stage gathers a replicated read through UnionAll.
 bool IsReplicatedRead(const IOperator& op);
+
+inline bool IsMaterializedPort(const IOperator& op) {
+    return op.Kind == EOperator::Replicate
+        && CastOperator<TOpReplicate>(op).GetReplicate().Mode == TReplicate::EMode::MaterializeInput;
+}
 
 // Follow same-stage unary inputs to a Replicate port, or return nullopt.
 // Its physical index is its rank among the hub's reachable logical port ordinals.

@@ -54,6 +54,19 @@ TCoAtomList BuildAtomList(TStringBuf value, TPositionHandle pos, TExprContext& c
     // clang-format on
 }
 
+TExprNode::TPtr BuildReplicateOutput(TExprNode::TPtr stream, TOpReplicate& port, const TPhysicalNames& names, TExprContext& ctx) {
+    TVector<std::pair<TString, TString>> columns;
+    const auto& live = GetLiveOut(&port);
+    const auto& rebindings = port.GetRebindings();
+    for (const auto source : port.GetInput()->GetOutputIUs()) {
+        const auto output = port.IsPrimary() ? source : *rebindings.Find(source);
+        if (live.Contains(output)) {
+            columns.emplace_back(names.Get(source), names.Get(output));
+        }
+    }
+    return BuildRenameMap(stream, columns, ctx, /*ordered=*/true);
+}
+
 TExprNode::TPtr BuildSwitch(TExprNode::TPtr input, TReplicate& hub, const TPhysicalNames& names, TExprContext& ctx) {
     const auto pos = hub.Pos;
     const auto& outputs = hub.GetOutputs();
@@ -62,27 +75,15 @@ TExprNode::TPtr BuildSwitch(TExprNode::TPtr input, TReplicate& hub, const TPhysi
         ports.at(*GetReplicateOutputIndex(*port)) = port;
     }
     Y_ENSURE(!ports.empty());
-    auto buildBranch = [&](TExprNode::TPtr stream, TOpReplicate& port) {
-        TVector<std::pair<TString, TString>> columns;
-        const auto& live = GetLiveOut(&port);
-        const auto& rebindings = port.GetRebindings();
-        for (const auto source : hub.GetInput()->GetOutputIUs()) {
-            const auto output = port.IsPrimary() ? source : *rebindings.Find(source);
-            if (live.Contains(output)) {
-                columns.emplace_back(names.Get(source), names.Get(output));
-            }
-        }
-        return BuildRenameMap(stream, columns, ctx, /*ordered=*/true);
-    };
     if (ports.size() == 1) {
-        return buildBranch(input, *ports.front());
+        return BuildReplicateOutput(input, *ports.front(), names, ctx);
     }
     TVector<TExprBase> branches;
     auto inputIndex = BuildAtomList("0", pos, ctx);
     for (auto* port : ports) {
         branches.emplace_back(inputIndex);
         auto arg = ctx.NewArgument(pos, "branch");
-        branches.emplace_back(ctx.NewLambda(pos, ctx.NewArguments(pos, {arg}), buildBranch(arg, *port)));
+        branches.emplace_back(ctx.NewLambda(pos, ctx.NewArguments(pos, {arg}), BuildReplicateOutput(arg, *port, names, ctx)));
     }
 
     // clang-format off

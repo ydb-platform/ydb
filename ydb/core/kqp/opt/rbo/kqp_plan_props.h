@@ -202,6 +202,12 @@ struct TPlanProps {
 
     TInfoUnitRegistry InfoUnitRegistry;
     TStageGraph StageGraph;
+    struct TMaterializedCte {
+        TString PlanName;
+        TString BindingName;
+        TString GatherStageGuid;
+    };
+    THashMap<TStageOutput, TMaterializedCte> MaterializedCtes;
     TSubplans Subplans;
     TColumnLineage ColumnLineage;
     bool PgSyntax = false;

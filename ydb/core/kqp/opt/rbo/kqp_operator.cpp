@@ -125,6 +125,9 @@ std::optional<ui32> GetReplicateOutputIndex(const IOperator& op) {
     }
 
     const auto& port = CastOperator<TOpReplicate>(*input);
+    if (IsMaterializedPort(port)) {
+        return std::nullopt;
+    }
     const auto& outputs = port.GetReplicate().GetOutputs();
     Y_ENSURE(std::find(outputs.begin(), outputs.end(), &port) != outputs.end(), "Expected a reachable Replicate port");
     return std::count_if(outputs.begin(), outputs.end(), [&](const auto* output) {

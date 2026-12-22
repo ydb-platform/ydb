@@ -428,7 +428,7 @@ def render_testlist_html(rows, fn, build_preset, branch, pr_number=None, workflo
 
     build_preset_params = '--build unknown_build_type'
     if build_preset == 'release-asan' :
-        build_preset_params = '--build "release" --sanitize="address" -DPIE=yes -DDEBUGINFO_LINES_ONLY'
+        build_preset_params = '--build "release" --sanitize="address" -DDEBUGINFO_LINES_ONLY'
     elif build_preset == 'release-msan':
         build_preset_params = '--build "release" --sanitize="memory" -DDEBUGINFO_LINES_ONLY'
     elif build_preset == 'release-tsan':   

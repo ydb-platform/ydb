@@ -42,7 +42,6 @@ _PROFILES: dict[str, BuildProfile] = {
         "args": (
             '--build=release',
             '--sanitize=address',
-            '-DPIE=yes',
             '-DDEBUGINFO_LINES_ONLY',
         ),
     },

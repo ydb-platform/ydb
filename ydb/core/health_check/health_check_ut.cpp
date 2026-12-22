@@ -3486,7 +3486,7 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
                     const auto reply = type == TEvWhiteboard::EvVDiskStateRequest ? scenario.VDiskReplies[*node] : scenario.PDiskReplies[*node];
                     const bool first = requestCounts[{*node, type}]++ == 0;
                     if (reply == EWhiteboardReply::Unreachable || (reply == EWhiteboardReply::UndeliveredOnce && first)) {
-                        runtime.Send(IEventHandle::Create(ev->Sender, ev->Recipient,
+                        runtime.Send(new IEventHandle(ev->Sender, ev->Recipient,
                             new TEvents::TEvUndelivered(type, TEvents::TEvUndelivered::ReasonActorUnknown), 0, ev->Cookie));
                         return TTestActorRuntime::EEventAction::DROP;
                     }
@@ -4158,8 +4158,8 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
         TActorId sender = runtime->AllocateEdgeActor();
 
         // only have local on dynamic nodes
-        runtime->Send(IEventHandle::Create(MakeLocalID(runtime->GetNodeId(0)), sender, new TEvents::TEvPoisonPill()));
-        runtime->Send(IEventHandle::Create(MakeLocalID(runtime->GetNodeId(1)), sender, new TEvents::TEvPoisonPill()));
+        runtime->Send(new IEventHandle(MakeLocalID(runtime->GetNodeId(0)), sender, new TEvents::TEvPoisonPill()));
+        runtime->Send(new IEventHandle(MakeLocalID(runtime->GetNodeId(1)), sender, new TEvents::TEvPoisonPill()));
 
         server.SetupDynamicLocalService(2, "Root");
         server.StartPQTablets(1);
@@ -4224,8 +4224,8 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
         TActorId sender = runtime->AllocateEdgeActor();
 
         // only have local on dynamic nodes
-        runtime->Send(IEventHandle::Create(MakeLocalID(runtime->GetNodeId(0)), sender, new TEvents::TEvPoisonPill()));
-        runtime->Send(IEventHandle::Create(MakeLocalID(runtime->GetNodeId(1)), sender, new TEvents::TEvPoisonPill()));
+        runtime->Send(new IEventHandle(MakeLocalID(runtime->GetNodeId(0)), sender, new TEvents::TEvPoisonPill()));
+        runtime->Send(new IEventHandle(MakeLocalID(runtime->GetNodeId(1)), sender, new TEvents::TEvPoisonPill()));
 
 
         server.SetupDynamicLocalService(2, "Root");
@@ -4261,7 +4261,7 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
         runtime->SetLogPriority(NKikimrServices::HIVE, NActors::NLog::PRI_TRACE);
 
         // kill local so that tablet cannot start
-        runtime->Send(IEventHandle::Create(MakeLocalID(runtime->GetNodeId(0)), sender, new TEvents::TEvPoisonPill()));
+        runtime->Send(new IEventHandle(MakeLocalID(runtime->GetNodeId(0)), sender, new TEvents::TEvPoisonPill()));
 
         ui64 tabletId = server.StartPQTablets(1, false).front();
         runtime->DispatchEvents({}, TDuration::MilliSeconds(50));
@@ -4308,8 +4308,8 @@ Y_UNIT_TEST_SUITE(THealthCheckTest) {
         TActorId sender = runtime->AllocateEdgeActor();
 
         // only have local on dynamic nodes
-        runtime->Send(IEventHandle::Create(MakeLocalID(runtime->GetNodeId(0)), sender, new TEvents::TEvPoisonPill()));
-        runtime->Send(IEventHandle::Create(MakeLocalID(runtime->GetNodeId(1)), sender, new TEvents::TEvPoisonPill()));
+        runtime->Send(new IEventHandle(MakeLocalID(runtime->GetNodeId(0)), sender, new TEvents::TEvPoisonPill()));
+        runtime->Send(new IEventHandle(MakeLocalID(runtime->GetNodeId(1)), sender, new TEvents::TEvPoisonPill()));
 
         server.SetupDynamicLocalService(2, "Root");
         server.StartPQTablets(1);

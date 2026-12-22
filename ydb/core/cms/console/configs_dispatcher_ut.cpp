@@ -1773,7 +1773,7 @@ Y_UNIT_TEST_SUITE(TConfigsDispatcherObservabilityTests) {
         if (databaseYaml) {
             notification->Record.SetDatabaseYamlConfig(*databaseYaml);
         }
-        runtime.Send(IEventHandle::Create(dispatcherId, runtime.Sender, notification.Release()));
+        runtime.Send(new IEventHandle(dispatcherId, runtime.Sender, notification.Release()));
         QueryState(runtime, dispatcherId);
 
         // Read existing counters so the check cannot create a missing metric.
@@ -1944,7 +1944,7 @@ selector_config: []
 
         for (ui32 i = 0; i < 10; ++i) {
             // Even an unchanged notification replays the startup configuration.
-            runtime.Send(IEventHandle::Create(dispatcherId, runtime.Sender,
+            runtime.Send(new IEventHandle(dispatcherId, runtime.Sender,
                 new TEvConsole::TEvConfigSubscriptionNotification()));
             QueryState(runtime, dispatcherId);
 
@@ -2941,8 +2941,8 @@ selector_config:
         // Ensure incoming config is the same as before restart (with selectors):
         //  - re-create subscribers so they re-subscribe to the ConfigsDispatcher
         //    and receive unchanged config
-        runtime.Send(IEventHandle::Create(flagsSubscriberId, TActorId(), new TEvents::TEvPoisonPill));
-        runtime.Send(IEventHandle::Create(opaqueSubscriberId, TActorId(), new TEvents::TEvPoisonPill));
+        runtime.Send(new IEventHandle(flagsSubscriberId, TActorId(), new TEvents::TEvPoisonPill));
+        runtime.Send(new IEventHandle(opaqueSubscriberId, TActorId(), new TEvents::TEvPoisonPill));
         runtime.DispatchEvents(TDispatchOptions(), TDuration::MilliSeconds(100));
 
         flagsSubscriber = new TTestSubscriber(runtime.Sender, {(ui32)NKikimrConsole::TConfigItem::FeatureFlagsItem}, false);

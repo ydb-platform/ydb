@@ -573,9 +573,9 @@ TActorId InstallActorGate(TTestEnv& env, const TActorId& controller, TMakeGate m
     // on the controller's mailbox. Runtime observers cannot intercept its
     // self-sent events when the test uses real actor threads.
     using TInstallEvent = TEvents::TEvResumeRunnable;
-    THolder<TInstallEvent> request = THolder<TInstallEvent>(NActors::NewEvent<TInstallEvent>(nullptr));
+    THolder<TInstallEvent> request = MakeHolder<TInstallEvent>(nullptr);
     request->Item = new TRegisterGateInstaller(std::move(installer));
-    runtime.Send(IEventHandle::Create(controller, installed, request.Release(), TInstallEvent::EventFlags));
+    runtime.Send(new IEventHandle(controller, installed, request.Release(), TInstallEvent::EventFlags));
     UNIT_ASSERT_C(runtime.GrabEdgeEvent<TEvents::TEvWakeup>(installed, TDuration::Seconds(30)),
         "Timed out installing the gate on actor " << controller);
     return controller;
@@ -2245,7 +2245,7 @@ Y_UNIT_TEST_SUITE(StatsDescription) {
         const auto queued = runtime.AllocateEdgeActor();
         const auto fresh = runtime.AllocateEdgeActor();
         const auto start = TInstant::Now();
-        runtime.Send(IEventHandle::Create(controller, queued, MakeStatsRequest(env.Info).Release()));
+        runtime.Send(new IEventHandle(controller, queued, MakeStatsRequest(env.Info).Release()));
         Sleep(TDuration::MilliSeconds(2500));
         if (FreshCallerFirst) {
             // A fresh caller starts the next round, with a later deadline, before the queued caller is replayed.
@@ -2254,7 +2254,7 @@ Y_UNIT_TEST_SUITE(StatsDescription) {
             env.Base.Serialize(*heartbeat->Record.MutableWorker());
             TRowVersion(1, 0).ToProto(heartbeat->Record.MutableVersion());
             env.SendAsync(controller, heartbeat.Release());
-            runtime.Send(IEventHandle::Create(controller, fresh, MakeStatsRequest(env.Info).Release()));
+            runtime.Send(new IEventHandle(controller, fresh, MakeStatsRequest(env.Info).Release()));
             expect(TQueuedStatsGate::Held);
         }
         env.SendAsync(controller, NActors::NewEvent<TEvents::TEvWakeup>(TQueuedStatsGate::Release));
@@ -2335,12 +2335,12 @@ Y_UNIT_TEST_SUITE(StatsDescription) {
 
         // Queued behind the first round, which does not cover the index target.
         const auto queued = runtime.AllocateEdgeActor();
-        runtime.Send(IEventHandle::Create(controller, queued, MakeStatsRequest(env.Info).Release()));
+        runtime.Send(new IEventHandle(controller, queued, MakeStatsRequest(env.Info).Release()));
         // A fresh caller completes with the first round's result and starts the next round first.
         env.SendAsync(controller, NActors::NewEvent<TEvents::TEvWakeup>(TQueuedStatsGate::Hold));
         heartbeat(1);
         const auto fresh = runtime.AllocateEdgeActor();
-        runtime.Send(IEventHandle::Create(controller, fresh, MakeStatsRequest(env.Info).Release()));
+        runtime.Send(new IEventHandle(controller, fresh, MakeStatsRequest(env.Info).Release()));
         expect(TQueuedStatsGate::Held);
         env.SendAsync(controller, NActors::NewEvent<TEvents::TEvWakeup>(TQueuedStatsGate::HoldResult));
         env.SendAsync(executor, NActors::NewEvent<TEvents::TEvWakeup>(TCommitGate::Hold));
@@ -3261,7 +3261,7 @@ Y_UNIT_TEST_SUITE(CredentialResolution) {
                     auto legacy = MakeHolder<TEvController::TEvDropReplication>();
                     legacy->Record.CopyFrom(original);
                     legacy->Record.ClearSourceCleanup();
-                    runtime.Send(IEventHandle::Create(schemaRequest->GetRecipientRewrite(), oldSender, legacy.Release()));
+                    runtime.Send(new IEventHandle(schemaRequest->GetRecipientRewrite(), oldSender, legacy.Release()));
                     runtime.WaitFor("legacy source removal pending", [&] { return bool(streamRemover); }, TDuration::Seconds(30));
                     UNIT_ASSERT_VALUES_EQUAL(ReadPersistedStreamState(runtime, info.ControllerId, worker),
                         ui32(TReplication::EStreamState::Removing));
@@ -3960,7 +3960,7 @@ Y_UNIT_TEST_SUITE(AttachmentLifecycle) {
                         ev->Get()->Record.GetTxId(),
                         destination.OwnerId,
                         "injected in-flight operation limit");
-                    runtime.Send(IEventHandle::Create(ev->Sender, ev->Recipient, response));
+                    runtime.Send(new IEventHandle(ev->Sender, ev->Recipient, response));
                     ++rejected;
                     ev.Reset();
                     return;
@@ -4581,7 +4581,7 @@ Y_UNIT_TEST_SUITE(AttachmentLifecycle) {
         UNIT_ASSERT_VALUES_EQUAL(firstCommit->Get()->Record.GetTransaction().GetCommitWrites().GetWriteTxId(), firstTxId);
         auto success = MakeHolder<TEvTxUserProxy::TEvProposeTransactionStatus>();
         success->Record.SetStatus(TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecComplete);
-        runtime.Send(IEventHandle::Create(firstCommit->Sender, env.GetSender(), success.Release(), 0, firstTxId));
+        runtime.Send(new IEventHandle(firstCommit->Sender, env.GetSender(), success.Release(), 0, firstTxId));
         UNIT_ASSERT(WaitFor([&] {
             return DescribeReplication(env, info)->Get()->Record.GetTransactions().assigned_size() == 0;
         }));
@@ -6856,7 +6856,7 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         auto failure = MakeHolder<TEvTxUserProxy::TEvProposeTransactionStatus>();
         failure->Record.SetStatus(TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecError);
 
-        runtime.Send(IEventHandle::Create(commit->Sender, env.GetSender(), failure.Release(), 0, writeTxId));
+        runtime.Send(new IEventHandle(commit->Sender, env.GetSender(), failure.Release(), 0, writeTxId));
         const auto retry = runtime.GrabEdgeEvent<TEvTxUserProxy::TEvProposeTransaction>(env.GetSender());
         const auto& retried = retry->Get()->Record.GetTransaction().GetCommitWrites();
         UNIT_ASSERT_VALUES_EQUAL(retried.GetWriteTxId(), writeTxId);
@@ -6866,7 +6866,7 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         auto success = MakeHolder<TEvTxUserProxy::TEvProposeTransactionStatus>();
         success->Record.SetStatus(TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecComplete);
 
-        runtime.Send(IEventHandle::Create(retry->Sender, env.GetSender(), success.Release(), 0, writeTxId));
+        runtime.Send(new IEventHandle(retry->Sender, env.GetSender(), success.Release(), 0, writeTxId));
         CompleteSchemaChange(env, info.ControllerId, base, schema);
         SendHeartbeat(env, info.ControllerId, base, TRowVersion(20000, 0));
         // A late heartbeat from the stopped index must not rejoin the quorum.
@@ -7252,7 +7252,7 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         auto success = MakeHolder<TEvTxUserProxy::TEvProposeTransactionStatus>();
         success->Record.SetStatus(TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecComplete);
 
-        runtime.Send(IEventHandle::Create(commit->Sender, env.GetSender(), success.Release(), 0, writeTxId));
+        runtime.Send(new IEventHandle(commit->Sender, env.GetSender(), success.Release(), 0, writeTxId));
         DescribeReplication(env, info);
         env.SendAsync(gate, NActors::NewEvent<TEvents::TEvWakeup>(TSchemaDescribeGate::Release));
         // The preflight stopped before the table change, but the last assignment is gone.
@@ -7434,7 +7434,7 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         const auto firstCommit = runtime.GrabEdgeEvent<TEvTxUserProxy::TEvProposeTransaction>(env.GetSender());
         auto firstSuccess = MakeHolder<TEvTxUserProxy::TEvProposeTransactionStatus>();
         firstSuccess->Record.SetStatus(TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecComplete);
-        runtime.Send(IEventHandle::Create(firstCommit->Sender, env.GetSender(), firstSuccess.Release(), 0, firstTxId));
+        runtime.Send(new IEventHandle(firstCommit->Sender, env.GetSender(), firstSuccess.Release(), 0, firstTxId));
         UNIT_ASSERT(WaitFor([&] {
             return DescribeReplication(env, info)->Get()->Record.GetTransactions().assigned_size() == 0;
         }));
@@ -7491,7 +7491,7 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
 
             auto success = MakeHolder<TEvTxUserProxy::TEvProposeTransactionStatus>();
             success->Record.SetStatus(TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecComplete);
-            runtime.Send(IEventHandle::Create(commit->Sender, env.GetSender(), success.Release(), 0, writeTxId));
+            runtime.Send(new IEventHandle(commit->Sender, env.GetSender(), success.Release(), 0, writeTxId));
         }
 
         for (ui32 i = 0; i < 2; ++i) {
@@ -9723,7 +9723,7 @@ Y_UNIT_TEST_SUITE(IndexBuild) {
             TDuration::Seconds(30));
         UNIT_ASSERT_C(dropped, "DROP did not remove the replication");
         UNIT_ASSERT(dropped->Get()->Record.GetStatus() == NKikimrReplication::TEvDropReplicationResult::SUCCESS);
-        runtime.Send(IEventHandle::Create(env.Cancel->Sender, env.GetSender(), new TEvents::TEvPoison(),
+        runtime.Send(new IEventHandle(env.Cancel->Sender, env.GetSender(), new TEvents::TEvPoison(),
             IEventHandle::FlagTrackDelivery));
         UNIT_ASSERT_C(runtime.GrabEdgeEvent<TEvents::TEvUndelivered>(env.GetSender(), TDuration::Seconds(30)),
             "Index build cancellation outlived its removed target");

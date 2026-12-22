@@ -423,7 +423,7 @@ public:
         controller.SetTabletId(ControllerId);
         controller.SetGeneration(Generation(ControllerId));
         id.Serialize(*ev->Record.MutableWorker());
-        Destination.GetRuntime().Send(IEventHandle::Create(ServiceGate, Destination.GetSender(), ev.Release()));
+        Destination.GetRuntime().Send(new IEventHandle(ServiceGate, Destination.GetSender(), ev.Release()));
     }
 
     void HoldStopWorker(bool hold) {

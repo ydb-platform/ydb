@@ -48,7 +48,7 @@ IActor* CreateClient(const TActorId& owner, ui64 tabletId, const TClientConfig&)
 }
 
 void SendData(const TActorContext& ctx, const TActorId& pipe, IEventBase* event, ui64 cookie) {
-    ctx.Send(IEventHandle::Create(pipe, ctx.SelfID, event, 0, cookie));
+    ctx.Send(new IEventHandle(pipe, ctx.SelfID, event, 0, cookie));
 }
 
 void CloseClient(const TActorContext& ctx, const TActorId& pipe) {
@@ -179,7 +179,7 @@ public:
             for (ui32 i = 0; i < RequestCount; ++i) {
                 auto request = MakeHolder<TEvConsole::TEvGetNodeConfigRequest>();
                 request->Record.MutableNode()->SetNodeId(10000 + i);
-                ctx.Send(IEventHandle::Create(NQueueTestPipe::ServiceId(SelfId().NodeId()), Recipients,
+                ctx.Send(new IEventHandle(NQueueTestPipe::ServiceId(SelfId().NodeId()), Recipients,
                     request.Release(), 0, QueryCookie | i));
             }
         }

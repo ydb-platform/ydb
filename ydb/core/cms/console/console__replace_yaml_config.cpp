@@ -65,7 +65,7 @@ public:
             issue->set_message(TStringBuilder{} << "Deprecated key# " << info.first << " in proto# " << info.second << " found in path# " << path);
         }
 
-        return THolder<NActors::IEventHandle>(NActors::IEventHandle::Create(Sender, ctx.SelfID, ev.Release()));
+        return MakeHolder<NActors::IEventHandle>(Sender, ctx.SelfID, ev.Release());
     }
 
     void HandleError(const TString& error, const TActorContext& ctx,
@@ -77,7 +77,7 @@ public:
         issue->set_severity(NYql::TSeverityIds::S_ERROR);
         issue->set_message(error);
         ErrorReason = error;
-        Response = THolder<NActors::IEventHandle>(NActors::IEventHandle::Create(Sender, ctx.SelfID, ev.Release()));
+        Response = MakeHolder<NActors::IEventHandle>(Sender, ctx.SelfID, ev.Release());
     }
 
 protected:
@@ -325,7 +325,7 @@ public:
                 issue->set_severity(NYql::TSeverityIds::S_ERROR);
                 issue->set_message(ErrorReason);
                 ev->Record.SetYdbStatus(Ydb::StatusIds::BAD_REQUEST);
-                Response = THolder<NActors::IEventHandle>(NActors::IEventHandle::Create(Sender, ctx.SelfID, ev.Release()));
+                Response = MakeHolder<NActors::IEventHandle>(Sender, ctx.SelfID, ev.Release());
                 return true;
             }
 

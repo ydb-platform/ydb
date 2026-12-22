@@ -1182,7 +1182,7 @@ void TConfigsProvider::Handle(TEvConsole::TEvGetNodeConfigRequest::TPtr &ev, con
     if (auto it = NodeConfigCache.Find(key); it != NodeConfigCache.End()) {
         ++*Counters.NodeConfigCacheHits;
         YDB_LOG_TRACE_CTX(ctx, "Send cached node config");
-        ctx.Send(IEventHandle::Create(TEvConsole::EvGetNodeConfigResponse, 0,
+        ctx.Send(new IEventHandle(TEvConsole::EvGetNodeConfigResponse, 0,
             ev->Sender, ctx.SelfID, it->Data, ev->Cookie));
         return;
     }
@@ -1240,7 +1240,7 @@ void TConfigsProvider::Handle(TEvConsole::TEvGetNodeConfigRequest::TPtr &ev, con
         NodeConfigCache.Insert(std::move(key), TCachedNodeConfig{data, entrySize});
         *Counters.NodeConfigCacheBytes = NodeConfigCache.TotalSize();
         *Counters.NodeConfigCacheEntries = NodeConfigCache.Size();
-        ctx.Send(IEventHandle::Create(TEvConsole::EvGetNodeConfigResponse, 0,
+        ctx.Send(new IEventHandle(TEvConsole::EvGetNodeConfigResponse, 0,
             ev->Sender, ctx.SelfID, std::move(data), ev->Cookie));
     } else {
         ctx.Send(ev->Sender, response.Release(), 0, ev->Cookie);

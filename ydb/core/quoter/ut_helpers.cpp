@@ -351,7 +351,7 @@ void TKesusProxyTestSetup::SendResourcesAllocated(TTestTabletPipeFactory::TTestT
     resInfo->SetAmount(amount);
     resInfo->MutableStateNotification()->SetStatus(status);
 
-    Runtime->Send(IEventHandle::Create(KesusProxyId, pipe->GetSelfID(), ev.release(), 0, true));
+    Runtime->Send(new IEventHandle(KesusProxyId, pipe->GetSelfID(), ev.release(), 0, true));
 }
 
 bool TKesusProxyTestSetup::ConsumeResource(ui64 resId, double amount, TDuration tickSize, std::function<void()> afterStat, const size_t maxUpdates) {

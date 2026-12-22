@@ -2469,7 +2469,7 @@ Y_UNIT_TEST_SUITE(TKesusTest) {
         WaitAllocation(edgeAndSession2.first, 5);
 
         // Kill pipe and then session must be deactivated on kesus.
-        ctx.Runtime->Send(IEventHandle::Create(edgeAndSession2.second, edgeAndSession2.first, new TEvents::TEvPoisonPill()));
+        ctx.Runtime->Send(new IEventHandle(edgeAndSession2.second, edgeAndSession2.first, new TEvents::TEvPoisonPill()));
         WaitAllocation(edgeAndSession1.first, 10); // Now first session is the only active session and it receives all resource.
     }
 
@@ -2523,7 +2523,7 @@ Y_UNIT_TEST_SUITE(TKesusTest) {
 
         // Killing the pipe after the session was closed must not crash the tablet:
         // the session must have been removed from the PipeServerIdToSession index.
-        ctx.Runtime->Send(IEventHandle::Create(sessionPipe, edge, new TEvents::TEvPoisonPill()));
+        ctx.Runtime->Send(new IEventHandle(sessionPipe, edge, new TEvents::TEvPoisonPill()));
 
         // A fresh subscribe on a new pipe re-establishes the session without errors.
         sessionPipe = ctx.Runtime->ConnectToPipe(ctx.TabletId, edge, 0, GetPipeConfigWithRetries());

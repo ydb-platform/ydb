@@ -954,7 +954,7 @@ Y_UNIT_TEST_SUITE(StreamCreator) {
 
         template <typename TResponse>
         void Reply(ui64 cookie, NYdb::EStatus status = NYdb::EStatus::SUCCESS) {
-            Runtime.Send(IEventHandle::Create(Creator, Proxy,
+            Runtime.Send(new IEventHandle(Creator, Proxy,
                 new TResponse(NYdb::TStatus(status, {})), 0, cookie));
         }
 

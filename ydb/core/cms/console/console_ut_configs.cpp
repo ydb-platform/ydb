@@ -518,7 +518,7 @@ void CheckGetConfigSubscription(TTenantTestRuntime &runtime, Ydb::StatusIds::Sta
 
 void CheckRemoveConfigSubscription(TTenantTestRuntime &runtime, Ydb::StatusIds::StatusCode code, ui64 id)
 {
-    auto *event = NActors::NewEvent<TEvConsole::TEvRemoveConfigSubscriptionRequest>();
+    auto *event = new TEvConsole::TEvRemoveConfigSubscriptionRequest;
     event->Record.SetSubscriptionId(id);
 
     TAutoPtr<IEventHandle> handle;
@@ -573,12 +573,12 @@ void AcceptConfig(TTenantTestRuntime &runtime, TAutoPtr<IEventHandle>& handle)
     auto *response = new TEvConsole::TEvConfigNotificationResponse;
     response->Record.SetSubscriptionId(rec.GetSubscriptionId());
     response->Record.MutableConfigId()->CopyFrom(rec.GetConfigId());
-    runtime.Send(IEventHandle::Create(handle->Sender, runtime.Sender, response, 0, handle->Cookie));
+    runtime.Send(new IEventHandle(handle->Sender, runtime.Sender, response, 0, handle->Cookie));
 }
 
 NKikimrConsole::TConfig GetCurrentConfig(TTenantTestRuntime &runtime)
 {
-    runtime.SendToConsole(NActors::NewEvent<TEvConsole::TEvGetConfigRequest>());
+    runtime.SendToConsole(new TEvConsole::TEvGetConfigRequest);
     TAutoPtr<IEventHandle> handle;
     auto reply = runtime.GrabEdgeEventRethrow<TEvConsole::TEvGetConfigResponse>(handle);
     return reply->Record.GetConfig();
@@ -4123,7 +4123,7 @@ Y_UNIT_TEST_SUITE(TConsoleInMemoryConfigSubscriptionTests) {
             [&](const auto& ev) { return ev->GetRecipientRewrite() == provider; });
 
         auto send = [&](TActorId sender, IEventBase* event) {
-            runtime.Send(IEventHandle::Create(provider, sender, event), 0, true);
+            runtime.Send(new IEventHandle(provider, sender, event), 0, true);
         };
         auto subscribe = [&](TActorId subscriber, ui64 generation) {
             auto request = MakeHolder<TEvConsole::TEvConfigSubscriptionRequest>();
@@ -4377,7 +4377,7 @@ Y_UNIT_TEST_SUITE(TConsoleInMemoryConfigSubscriptionTests) {
 
         runtime.GrabEdgeEventRethrow<TEvConsole::TEvConfigSubscriptionNotification>(edgeId); // initial update
 
-        runtime.Send(IEventHandle::Create(clientId, edgeId, new TEvents::TEvPoisonPill()), 0, true);
+        runtime.Send(new IEventHandle(clientId, edgeId, new TEvents::TEvPoisonPill()), 0, true);
 
         TDispatchOptions options2;
         options2.FinalEvents.emplace_back(TEvConsole::EvConfigSubscriptionCanceled, 3);

@@ -52,7 +52,7 @@ public:
             auto *issue = ev->Record.AddIssues();
             issue->set_severity(NYql::TSeverityIds::S_ERROR);
             issue->set_message(ex.what());
-            Response = THolder<NActors::IEventHandle>(NActors::IEventHandle::Create(Request->Sender, ctx.SelfID, ev.Release()));
+            Response = MakeHolder<NActors::IEventHandle>(Request->Sender, ctx.SelfID, ev.Release());
             return true;
         }
 
@@ -62,7 +62,7 @@ public:
             db.Table<Schema::YamlConfig>().Key(Version).Delete();
         }
 
-        Response = THolder<NActors::IEventHandle>(NActors::IEventHandle::Create(Request->Sender, ctx.SelfID, new TEvConsole::TEvDropConfigResponse()));
+        Response = MakeHolder<NActors::IEventHandle>(Request->Sender, ctx.SelfID, new TEvConsole::TEvDropConfigResponse());
 
         return true;
     }

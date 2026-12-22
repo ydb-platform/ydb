@@ -119,7 +119,7 @@ Y_UNIT_TEST_SUITE(TQuoterServiceTest) {
     // Use SimulateSleep after calling this to give schemeshard time to complete.
     void SendSchemeOpAndWaitAccepted(TTestActorRuntime* runtime, THolder<TEvTxUserProxy::TEvProposeTransaction> propose, const TString& opName) {
         TActorId sender = runtime->AllocateEdgeActor();
-        runtime->Send(IEventHandle::Create(MakeTxProxyID(), sender, propose.Release()));
+        runtime->Send(new IEventHandle(MakeTxProxyID(), sender, propose.Release()));
 
         TAutoPtr<IEventHandle> handle;
         auto event = runtime->GrabEdgeEventRethrow<TEvTxUserProxy::TEvProposeTransactionStatus>(handle);

@@ -115,7 +115,7 @@ public:
     }
 
     void Send(IEventBase* event) {
-        Runtime.Send(IEventHandle::Create(Provider, Sender, event), 0, true);
+        Runtime.Send(new IEventHandle(Provider, Sender, event), 0, true);
     }
 
     void Sync() {
@@ -156,7 +156,7 @@ public:
         if (apiVersion) {
             event->Record.SetYamlApiVersion(*apiVersion);
         }
-        Runtime.Send(IEventHandle::Create(Provider, Sender, event.Release(), 0, cookie), 0, true);
+        Runtime.Send(new IEventHandle(Provider, Sender, event.Release(), 0, cookie), 0, true);
         auto response = Runtime.GrabEdgeEventRethrow<TEvConsole::TEvGetNodeConfigResponse>(Sender);
         UNIT_ASSERT_VALUES_EQUAL(response->Sender, Provider);
         UNIT_ASSERT_VALUES_EQUAL(response->Cookie, cookie);

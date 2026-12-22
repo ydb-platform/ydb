@@ -376,7 +376,7 @@ TRateAccounting::TRateAccounting(NActors::TActorId kesus, const IBillSink::TPtr&
 }
 
 void TRateAccounting::Stop() {
-    TActivationContext::Send(IEventHandle::Create(AccountingActor, Kesus,
+    TActivationContext::Send(new IEventHandle(AccountingActor, Kesus,
         new TEvents::TEvPoisonPill()));
 }
 

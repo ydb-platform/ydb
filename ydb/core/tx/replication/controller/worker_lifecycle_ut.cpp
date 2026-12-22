@@ -340,7 +340,7 @@ Y_UNIT_TEST_SUITE(WorkerLifecycle) {
             UNIT_ASSERT_GT(generation, 0);
 
             const auto edge = runtime.AllocateEdgeActor();
-            runtime.Send(IEventHandle::Create(MakeReplicationServiceId(runtime.GetNodeId(0)), edge,
+            runtime.Send(new IEventHandle(MakeReplicationServiceId(runtime.GetNodeId(0)), edge,
                 new TEvService::TEvHandshake(ControllerId, generation)));
             UNIT_ASSERT(runtime.GrabEdgeEvent<TEvService::TEvStatus>(edge));
             return edge;

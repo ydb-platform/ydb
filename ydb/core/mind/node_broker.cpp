@@ -775,11 +775,11 @@ void TNodeBroker::SendToSubscriber(const TSubscriberInfo &subscriber, IEventBase
 
 void TNodeBroker::SendToSubscriber(const TSubscriberInfo &subscriber, IEventBase* event, ui64 cookie, const TActorContext &ctx) const
 {
-    TAutoPtr<IEventHandle> ev = IEventHandle::Create(subscriber.Id, ctx.SelfID, event, 0, cookie);
+    THolder<IEventHandle> ev = MakeHolder<IEventHandle>(subscriber.Id, ctx.SelfID, event, 0, cookie);
     if (subscriber.PipeServerInfo->IcSession) {
         ev->Rewrite(TEvInterconnect::EvForward, subscriber.PipeServerInfo->IcSession);
     }
-    ctx.Send(ev);
+    ctx.Send(ev.Release());
 }
 
 

@@ -74,11 +74,11 @@ private:
     ui64 Cookie;
 
     void SendInReply(std::unique_ptr<IEventBase> ev) {
-        TAutoPtr<IEventHandle> h = IEventHandle::Create(SenderId, SelfId(), ev.release(), 0, Cookie);
+        auto h = std::make_unique<IEventHandle>(SenderId, SelfId(), ev.release(), 0, Cookie);
         if (InterconnectSession) {
             h->Rewrite(TEvInterconnect::EvForward, InterconnectSession);
         }
-        TActivationContext::Send(h);
+        TActivationContext::Send(h.release());
     }
 };
 

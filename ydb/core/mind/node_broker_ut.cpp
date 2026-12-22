@@ -312,7 +312,7 @@ void SetNameserverLongLease(TTestActorRuntime& runtime,
     featureFlags.SetEnableNodeBrokerDeltaProtocol(
         runtime.GetAppData().FeatureFlags.GetEnableNodeBrokerDeltaProtocol());
     featureFlags.SetEnableNodeBrokerLongLease(enable);
-    runtime.Send(IEventHandle::Create(GetNameserviceActorId(), sender, event.Release()));
+    runtime.Send(new IEventHandle(GetNameserviceActorId(), sender, event.Release()));
 
     TAutoPtr<IEventHandle> handle;
     runtime.GrabEdgeEventRethrow<NConsole::TEvConsole::TEvConfigNotificationResponse>(handle);
@@ -577,7 +577,7 @@ void CheckGracefulShutdown(TTestActorRuntime &runtime,
 NKikimrNodeBroker::TEpoch GetEpoch(TTestActorRuntime &runtime,
                                    TActorId sender)
 {
-    TAutoPtr<TEvNodeBroker::TEvListNodes> event = new TEvNodeBroker::TEvListNodes();
+    TAutoPtr<TEvNodeBroker::TEvListNodes> event = new TEvNodeBroker::TEvListNodes;
     runtime.SendToPipe(MakeNodeBrokerID(), sender, event.Release(), 0, GetPipeConfigWithRetries());
 
     TAutoPtr<IEventHandle> handle;
@@ -666,7 +666,7 @@ NKikimrNodeBroker::TEpoch CheckFilteredNodesList(TTestActorRuntime &runtime,
     auto epoch = GetEpoch(runtime, sender);
 
     TAutoPtr<IEventHandle> handle;
-    TAutoPtr<TEvNodeBroker::TEvListNodes> event = new TEvNodeBroker::TEvListNodes();
+    TAutoPtr<TEvNodeBroker::TEvListNodes> event = new TEvNodeBroker::TEvListNodes;
     if (minEpoch)
         event->Record.SetMinEpoch(minEpoch);
     if (cachedVersion)
@@ -698,7 +698,7 @@ NKikimrNodeBroker::TEpoch CheckFilteredNodesList(TTestActorRuntime &runtime,
 
 NKikimrNodeBroker::TNodesInfo ListNodes(TTestActorRuntime &runtime, TActorId sender)
 {
-    TAutoPtr<TEvNodeBroker::TEvListNodes> event = new TEvNodeBroker::TEvListNodes();
+    TAutoPtr<TEvNodeBroker::TEvListNodes> event = new TEvNodeBroker::TEvListNodes;
     runtime.SendToPipe(MakeNodeBrokerID(), sender, event.Release(), 0, GetPipeConfigWithRetries());
 
     TAutoPtr<IEventHandle> handle;
@@ -755,7 +755,7 @@ void CheckNodeInfo(TTestActorRuntime &runtime,
                    ui32 nodeId,
                    TStatus::ECode code)
 {
-    TAutoPtr<TEvNodeBroker::TEvResolveNode> event = new TEvNodeBroker::TEvResolveNode();
+    TAutoPtr<TEvNodeBroker::TEvResolveNode> event = new TEvNodeBroker::TEvResolveNode;
     event->Record.SetNodeId(nodeId);
     runtime.SendToPipe(MakeNodeBrokerID(), sender, event.Release(), 0, GetPipeConfigWithRetries());
 
@@ -780,7 +780,7 @@ void CheckNodeInfo(TTestActorRuntime &runtime,
                    ui64 body = 0,
                    ui64 expire = 0)
 {
-    TAutoPtr<TEvNodeBroker::TEvResolveNode> event = new TEvNodeBroker::TEvResolveNode();
+    TAutoPtr<TEvNodeBroker::TEvResolveNode> event = new TEvNodeBroker::TEvResolveNode;
     event->Record.SetNodeId(nodeId);
     runtime.SendToPipe(MakeNodeBrokerID(), sender, event.Release(), 0, GetPipeConfigWithRetries());
 

@@ -703,7 +703,7 @@ Y_UNIT_TEST_SUITE(KesusProxyTest) {
             resInfo->SetAmount(0);
             resInfo->MutableStateNotification()->SetStatus(Ydb::StatusIds::SUCCESS);
             FillProps(resInfo->MutableEffectiveProps(), 42, 200.0);
-            setup.GetRuntime().Send(IEventHandle::Create(setup.GetKesusProxyId(), pipe->GetSelfID(), ev.release(), 0, true));
+            setup.GetRuntime().Send(new IEventHandle(setup.GetKesusProxyId(), pipe->GetSelfID(), ev.release(), 0, true));
         }
 
         // Get update after props change — should have positive rate or zero-rate channel (not channel erasure)
@@ -759,7 +759,7 @@ Y_UNIT_TEST_SUITE(KesusProxyTest) {
             resInfo->SetAmount(0);
             resInfo->MutableStateNotification()->SetStatus(Ydb::StatusIds::SUCCESS);
             FillProps(resInfo->MutableEffectiveProps(), 42, 200.0);
-            setup.GetRuntime().Send(IEventHandle::Create(setup.GetKesusProxyId(), pipe->GetSelfID(), ev.release(), 0, true));
+            setup.GetRuntime().Send(new IEventHandle(setup.GetKesusProxyId(), pipe->GetSelfID(), ev.release(), 0, true));
         }
 
         // Get update after props change

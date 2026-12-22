@@ -990,7 +990,8 @@ void TConfigsManager::FailReplaceConfig(TActorId Sender, const TString& error, c
     auto *issue = resp->Record.AddIssues();
     issue->set_severity(NYql::TSeverityIds::S_ERROR);
     issue->set_message(error);
-    ctx.Send(NActors::IEventHandle::Create(Sender, ctx.SelfID, resp.Release()));
+    auto response = MakeHolder<NActors::IEventHandle>(Sender, ctx.SelfID, resp.Release());
+    ctx.Send(response.Release());
 }
 
 void TConfigsManager::Handle(TEvConsole::TEvDropConfigRequest::TPtr &ev, const TActorContext &ctx)
@@ -1371,11 +1372,11 @@ void TConfigsManager::HandleUnauthorized(TEvConsole::TEvSetYamlConfigRequest::TP
 }
 
 void TConfigsManager::SendInReply(const TActorId& sender, const TActorId& icSession, std::unique_ptr<IEventBase> ev, ui64 cookie) {
-    TAutoPtr<IEventHandle> h = IEventHandle::Create(sender, SelfId(), ev.release(), 0, cookie);
+    auto h = std::make_unique<IEventHandle>(sender, SelfId(), ev.release(), 0, cookie);
     if (icSession) {
         h->Rewrite(TEvInterconnect::EvForward, icSession);
     }
-    TActivationContext::Send(h);
+    TActivationContext::Send(h.release());
 }
 
 } // namespace NKikimr::NConsole

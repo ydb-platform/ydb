@@ -78,7 +78,7 @@ class TTestEnv: public TCmsTestEnv {
 
 public:
     void RestartSentinel() {
-        Send(IEventHandle::Create(Sentinel, TActorId(), new TEvents::TEvPoisonPill));
+        Send(new IEventHandle(Sentinel, TActorId(), new TEvents::TEvPoisonPill));
         WaitFor("Sentinel termination", [this] { return !FindActor(Sentinel); }, TDuration::Seconds(1));
         EnableScheduleForActor(Sentinel, false);
 
@@ -136,7 +136,7 @@ public:
         auto* range = request->Record.AddRanges();
         range->SetBegin(0);
         range->SetEnd(Max<ui32>());
-        Send(IEventHandle::Create(Sentinel, GetSender(), request.Release()));
+        Send(new IEventHandle(Sentinel, GetSender(), request.Release()));
 
         TAutoPtr<IEventHandle> handle;
         auto* response = GrabEdgeEventRethrow<TEvCms::TEvGetSentinelStateResponse>(handle);

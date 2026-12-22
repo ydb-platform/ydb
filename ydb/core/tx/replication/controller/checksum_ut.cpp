@@ -305,7 +305,7 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
                     runtime.EnableScheduleForActor(ev->Sender);
                     auto reply = MakeHolder<TEvDataShard::TEvPublishChecksumResultResponse>();
                     reply->Record.SetStatus(Ydb::StatusIds::OVERLOADED);
-                    runtime.Send(IEventHandle::Create(ev->Sender, ev->Recipient, reply.Release(), 0, ev->Cookie));
+                    runtime.Send(new IEventHandle(ev->Sender, ev->Recipient, reply.Release(), 0, ev->Cookie));
                     ev.Reset();
                 }
             }
@@ -491,7 +491,7 @@ Y_UNIT_TEST_SUITE(ChecksumBarrier) {
             if (++attempts <= 2) {
                 auto reply = MakeHolder<TEvDataShard::TEvPublishChecksumResultResponse>();
                 reply->Record.SetStatus(attempts == 1 ? Ydb::StatusIds::OVERLOADED : Ydb::StatusIds::UNAVAILABLE);
-                runtime.Send(IEventHandle::Create(proxy, ev->Recipient, reply.Release(), 0, ev->Cookie));
+                runtime.Send(new IEventHandle(proxy, ev->Recipient, reply.Release(), 0, ev->Cookie));
                 ev.Reset();
             }
         });

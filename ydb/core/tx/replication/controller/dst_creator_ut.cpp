@@ -194,7 +194,7 @@ Y_UNIT_TEST_SUITE(DstCreator) {
                 return;
             }
             if (++claims == 1) {
-                runtime.Send(IEventHandle::Create(ev->Sender, ev->Recipient, new TEvModifySchemeTransactionResult(
+                runtime.Send(new IEventHandle(ev->Sender, ev->Recipient, new TEvModifySchemeTransactionResult(
                     NKikimrScheme::StatusResourceExhausted, record.GetTxId(), originalPath.OwnerId, "in-flight limit")));
                 ev.Reset();
             }
@@ -676,7 +676,7 @@ Y_UNIT_TEST_SUITE(DstCreator) {
                     return;
                 }
                 // Answer as SchemeShard does for a table it will not alter at all.
-                runtime.Send(IEventHandle::Create(ev->Sender, ev->Recipient,
+                runtime.Send(new IEventHandle(ev->Sender, ev->Recipient,
                     new NSchemeShard::TEvSchemeShard::TEvModifySchemeTransactionResult(
                         NKikimrScheme::StatusPreconditionFailed, record.GetTxId(), 0,
                         "Alter schema forbidden: table is part of a backup collection"),

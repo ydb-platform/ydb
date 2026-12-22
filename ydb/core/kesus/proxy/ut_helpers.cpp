@@ -71,7 +71,7 @@ TActorId TTestContext::GetProxy(ui64 proxyId, ui32 nodeIndex) {
 void TTestContext::SendFromEdge(ui64 proxyId, const TActorId& edge, IEventBase* payload, ui64 cookie) {
     ui32 nodeIndex = edge.NodeId() - Runtime->GetNodeId(0);
     Runtime->Send(
-        IEventHandle::Create(GetProxy(proxyId), edge, payload, 0, cookie),
+        new IEventHandle(GetProxy(proxyId), edge, payload, 0, cookie),
         nodeIndex,
         true);
 }

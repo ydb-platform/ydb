@@ -28,7 +28,7 @@ namespace NKikimr::NCms {
             auto query = [&](bool include) {
                 auto* request = new TEvWhiteboard::TEvPDiskStateRequest;
                 request->Record.SetIncludeDDiskState(include);
-                runtime.Send(IEventHandle::Create(board, client, request));
+                runtime.Send(new IEventHandle(board, client, request));
                 return runtime.GrabEdgeEventRethrow<TEvWhiteboard::TEvPDiskStateResponse>(client)->Get()->Record;
             };
             publish(1, oldPublisher, 0.1);
@@ -103,7 +103,7 @@ namespace NKikimr::NCms {
             auto query = [&] {
                 auto* request = new TEvWhiteboard::TEvPDiskStateRequest;
                 request->Record.SetIncludeDDiskState(true);
-                runtime.Send(IEventHandle::Create(board, client, request));
+                runtime.Send(new IEventHandle(board, client, request));
                 auto result = runtime.GrabEdgeEventRethrow<TEvWhiteboard::TEvPDiskStateResponse>(client);
                 UNIT_ASSERT_VALUES_EQUAL(result->Get()->Record.DDiskStateInfoSize(), 1);
                 return result->Get()->Record.GetDDiskStateInfo(0);

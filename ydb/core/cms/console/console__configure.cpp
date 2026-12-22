@@ -598,7 +598,7 @@ public:
         Y_ABORT_UNLESS(Response);
 
         if (!Self->PendingConfigModifications.IsEmpty()) {
-            TAutoPtr<IEventHandle> ev = IEventHandle::Create(Request->Sender,
+            TAutoPtr<IEventHandle> ev = new IEventHandle(Request->Sender,
                                                          Self->SelfId(),
                                                          Response.Release(), 0,
                                                          Request->Cookie);

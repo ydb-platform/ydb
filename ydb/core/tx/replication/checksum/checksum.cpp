@@ -88,7 +88,7 @@ private:
         }
         Reported = true;
 
-        auto result = THolder<TEvResult>(NActors::NewEvent<TEvResult>());
+        auto result = MakeHolder<TEvResult>();
         result->Status = status;
         result->Issues = std::move(issues);
         if (status == Ydb::StatusIds::SUCCESS) {
@@ -150,7 +150,7 @@ class TVerifiedChecksum: public TActorBootstrapped<TVerifiedChecksum> {
             return; // Already stopping the scan.
         }
         if (!Result) {
-            Result = THolder<TEvResult>(NActors::NewEvent<TEvResult>());
+            Result = MakeHolder<TEvResult>();
         }
         Result->Status = status;
         Result->Issues.AddIssue(error);
@@ -411,7 +411,7 @@ void DiscardSnapshot(const TActorContext& ctx, const TString& database, const TS
     snapshot->SetSnapshotTxId(version.TxId);
 
     // Acknowledgment is unnecessary: the snapshot also has a bounded lifetime.
-    ctx.Send(IEventHandle::Create(MakeTxProxyID(), TActorId(), request.Release()));
+    ctx.Send(new IEventHandle(MakeTxProxyID(), TActorId(), request.Release()));
 }
 
 } // namespace NKikimr::NReplication::NChecksum

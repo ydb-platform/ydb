@@ -38,7 +38,7 @@ public:
 
         Y_ABORT_UNLESS(Self->PendingSubscriptionModifications.IsEmpty());
 
-        Response = NActors::NewEvent<TEvConsole::TEvRemoveConfigSubscriptionResponse>();
+        Response = new TEvConsole::TEvRemoveConfigSubscriptionResponse;
 
         ui64 id = rec.GetSubscriptionId();
         if (!Self->SubscriptionIndex.GetSubscription(id))
@@ -62,7 +62,7 @@ public:
 
         Y_ABORT_UNLESS(Response);
         if (!Self->PendingSubscriptionModifications.IsEmpty()) {
-            TAutoPtr<IEventHandle> ev = IEventHandle::Create(Request->Sender,
+            TAutoPtr<IEventHandle> ev = new IEventHandle(Request->Sender,
                                                          Self->SelfId(),
                                                          Response.Release(), 0,
                                                          Request->Cookie);

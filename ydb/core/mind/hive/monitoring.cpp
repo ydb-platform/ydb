@@ -5232,7 +5232,7 @@ public:
         if (Error) {
             ctx.Send(Source, MakeRawHttpEvent(THttpStatus::BAD_REQUEST, TStringBuilder() << "{\"error\":\"" << Error << "\"}"));
         } else {
-            ctx.Send(IEventHandle::Create(Self->SelfId(), WaitActorId, Request.release()));
+            ctx.Send(new IEventHandle(Self->SelfId(), WaitActorId, Request.release()));
             if (!Wait) {
                 ctx.Send(Source, new NMon::TEvRemoteJsonInfoRes("{}"));
             }
@@ -5306,7 +5306,7 @@ public:
         waitActor = new TQueryMigrationWaitActor(Source, Self);
         waitActorId = ctx.RegisterWithSameMailbox(waitActor);
         Self->SubActors.emplace_back(waitActor);
-        ctx.Send(IEventHandle::Create(Self->SelfId(), waitActorId, new TEvHive::TEvQueryMigration()));
+        ctx.Send(new IEventHandle(Self->SelfId(), waitActorId, new TEvHive::TEvQueryMigration()));
         return true;
     }
 

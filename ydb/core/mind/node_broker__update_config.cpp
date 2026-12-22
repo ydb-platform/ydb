@@ -41,7 +41,7 @@ public:
             Modify = true;
 
         auto resp = MakeHolder<TEvConsole::TEvConfigNotificationResponse>(rec);
-        Response = IEventHandle::Create(Notification->Sender, Self->SelfId(), resp.Release(),
+        Response = new IEventHandle(Notification->Sender, Self->SelfId(), resp.Release(),
                                     0, Notification->Cookie);
 
         return true;
@@ -59,7 +59,7 @@ public:
 
         auto resp = MakeHolder<TEvNodeBroker::TEvSetConfigResponse>();
         resp->Record.MutableStatus()->SetCode(NKikimrNodeBroker::TStatus::OK);
-        Response = IEventHandle::Create(Request->Sender, Self->SelfId(), resp.Release(),
+        Response = new IEventHandle(Request->Sender, Self->SelfId(), resp.Release(),
                                     0, Request->Cookie);
 
         return true;

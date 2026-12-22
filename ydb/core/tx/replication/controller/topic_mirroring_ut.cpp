@@ -123,7 +123,7 @@ public:
                     auto response = MakeHolder<TEvClusterTracker::TEvGetClustersListResponse>();
                     response->Success = true;
                     response->ClustersList = std::move(clusters);
-                    actorSystem->Send(IEventHandle::Create(ev->Sender, ev->Recipient, response.Release(), 0, ev->Cookie));
+                    actorSystem->Send(new IEventHandle(ev->Sender, ev->Recipient, response.Release(), 0, ev->Cookie));
                     ev.Reset();
                 });
         }
@@ -1355,7 +1355,7 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
             strategy->SetMinPartitionCount(1);
             strategy->SetMaxPartitionCount(1);
         }
-        runtime.Send(IEventHandle::Create(alterer, pipeCache, response.Release(), 0, describe->Cookie));
+        runtime.Send(new IEventHandle(alterer, pipeCache, response.Release(), 0, describe->Cookie));
 
         const auto next = runtime.GrabEdgeEvent<TEvPipeCache::TEvForward>(pipeCache);
         UNIT_ASSERT_VALUES_EQUAL(next->Get()->Ev->Type(), NSchemeShard::TEvSchemeShard::TEvModifySchemeTransaction::EventType);
@@ -1408,12 +1408,12 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
             topic->SetTotalGroupCount(1);
             topic->AddPartitions()->SetPartitionId(0);
             topic->MutablePQTabletConfig()->SetReplicationSourceConsumer("mirror");
-            runtime.Send(IEventHandle::Create(alterer, pipeCache, response.Release(), 0, describe->Cookie));
+            runtime.Send(new IEventHandle(alterer, pipeCache, response.Release(), 0, describe->Cookie));
 
             const auto next = runtime.GrabEdgeEvent<TEvPipeCache::TEvForward>(pipeCache);
             const auto& proposal = static_cast<NSchemeShard::TEvSchemeShard::TEvModifySchemeTransaction&>(*next->Get()->Ev);
             UNIT_ASSERT_VALUES_EQUAL(proposal.Record.GetTransaction(0).GetAlterPersQueueGroup().GetTotalGroupCount(), 4);
-            runtime.Send(IEventHandle::Create(alterer, pipeCache, new NSchemeShard::TEvSchemeShard::TEvModifySchemeTransactionResult(
+            runtime.Send(new IEventHandle(alterer, pipeCache, new NSchemeShard::TEvSchemeShard::TEvModifySchemeTransactionResult(
                 NKikimrScheme::StatusResourceExhausted, txId, destination.OwnerId, reason)));
         };
 

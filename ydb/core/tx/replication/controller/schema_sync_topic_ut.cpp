@@ -70,7 +70,7 @@ void InstallUndescribedTopicGate(TSchemaSyncEnv& env) {
     }, installed));
     auto request = MakeHolder<TEvents::TEvResumeRunnable>(nullptr);
     request->Item = new TGateInstaller(std::move(installer));
-    runtime.Send(IEventHandle::Create(controller, installed, request.Release(), TEvents::TEvResumeRunnable::EventFlags));
+    runtime.Send(new IEventHandle(controller, installed, request.Release(), TEvents::TEvResumeRunnable::EventFlags));
     UNIT_ASSERT_C(runtime.GrabEdgeEvent<TEvents::TEvWakeup>(installed, TDuration::Seconds(30)), "gate not installed");
 }
 

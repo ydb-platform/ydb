@@ -853,7 +853,7 @@ void TCmsTestEnv::DestroyDefaultCmsPipe()
 
 NKikimrCms::TCmsConfig TCmsTestEnv::GetCmsConfig()
 {
-    auto *request = new TEvCms::TEvGetConfigRequest();
+    auto *request = new TEvCms::TEvGetConfigRequest;
     SendToPipe(CmsId, Sender, request, 0, GetPipeConfigWithRetries());
 
     TAutoPtr<IEventHandle> handle;
@@ -940,7 +940,7 @@ NKikimrCms::TClusterState
 TCmsTestEnv::RequestState(const NKikimrCms::TClusterStateRequest &request,
                           NKikimrCms::TStatus::ECode code)
 {
-    TAutoPtr<TEvCms::TEvClusterStateRequest> event = new TEvCms::TEvClusterStateRequest();
+    TAutoPtr<TEvCms::TEvClusterStateRequest> event = new TEvCms::TEvClusterStateRequest;
     event->Record.CopyFrom(request);
     SendToPipe(CmsId, Sender, event.Release(), 0, GetPipeConfigWithRetries());
 

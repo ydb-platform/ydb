@@ -765,7 +765,7 @@ void THive::Handle(TEvPrivate::TEvBootTablets::TPtr&) {
                 {"tenantPathId", Info()->TenantPathId});
 
             auto msg = MakeHolder<TEvHive::TEvConfigureHive>(TSubDomainKey(Info()->TenantPathId.OwnerId, Info()->TenantPathId.LocalPathId));
-            TEvHive::TEvConfigureHive::TPtr event((TEventHandle<TEvHive::TEvConfigureHive>*) IEventHandle::Create(
+            TEvHive::TEvConfigureHive::TPtr event((TEventHandle<TEvHive::TEvConfigureHive>*) new IEventHandle(
                 TActorId(), TActorId(), msg.Release()
             ));
             Execute(CreateConfigureSubdomain(event));
@@ -4316,11 +4316,11 @@ void THive::Handle(TEvHive::TEvInvalidateStoragePools::TPtr& ev) {
         }
     }
 
-    TAutoPtr<IEventHandle> reply = IEventHandle::Create(TEvHive::EvInvalidateStoragePoolsReply, 0, ev->Sender, SelfId(), nullptr, ev->Cookie);
+    auto reply = std::make_unique<IEventHandle>(TEvHive::EvInvalidateStoragePoolsReply, 0, ev->Sender, SelfId(), nullptr, ev->Cookie);
     if (ev->InterconnectSession) {
         reply->Rewrite(TEvInterconnect::EvForward, ev->InterconnectSession);
     }
-    TActivationContext::Send(reply);
+    TActivationContext::Send(reply.release());
 }
 
 void THive::Handle(TEvHive::TEvReassignOnDecommitGroup::TPtr& ev) {
@@ -4328,7 +4328,7 @@ void THive::Handle(TEvHive::TEvReassignOnDecommitGroup::TPtr& ev) {
     YDB_LOG_DEBUG("THive::Handle TEvHive::TEvReassignOnDecommitGroup:",
         {"logPrefix", GetLogPrefix()},
         {"groupId", groupId});
-    auto reply = IEventHandle::CreateUnique(TEvHive::EvReassignOnDecommitGroupReply, 0, ev->Sender, SelfId(), nullptr, ev->Cookie);
+    auto reply = std::make_unique<IEventHandle>(TEvHive::EvReassignOnDecommitGroupReply, 0, ev->Sender, SelfId(), nullptr, ev->Cookie);
     if (ev->InterconnectSession) {
         reply->Rewrite(TEvInterconnect::EvForward, ev->InterconnectSession);
     }

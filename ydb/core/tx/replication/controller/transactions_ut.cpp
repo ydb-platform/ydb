@@ -155,7 +155,7 @@ struct TTransactionsEnv: TEnv<> {
     void CommitStatus(ui64 txId, TEvTxUserProxy::TEvProposeTransactionStatus::EStatus status) {
         auto* event = new TEvTxUserProxy::TEvProposeTransactionStatus();
         event->Record.SetStatus(status);
-        GetRuntime().Send(IEventHandle::Create(Controller, GetSender(), event, 0, txId));
+        GetRuntime().Send(new IEventHandle(Controller, GetSender(), event, 0, txId));
     }
 
     void HoldCommits() {
@@ -551,7 +551,7 @@ Y_UNIT_TEST_SUITE(ReplicationTransactions) {
         runtime.GrabEdgeEvent<TEvents::TEvWakeup>(env.GetSender());
         auto promise = NThreading::NewPromise<NKikimrReplication::TEvDescribeReplicationResult>();
         auto future = promise.GetFuture();
-        runtime.Send(IEventHandle::Create(env.Controller, runtime.Register(new TDescribeReplyCatcher(promise)), env.Request()));
+        runtime.Send(new IEventHandle(env.Controller, runtime.Register(new TDescribeReplyCatcher(promise)), env.Request()));
         UNIT_ASSERT_C(!future.Wait(TDuration::MilliSeconds(100)), "Describe returned zero before TxIds deletion was durable");
         runtime.RegisterService(service, original);
         if (restart) {

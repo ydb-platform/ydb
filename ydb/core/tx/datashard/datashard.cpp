@@ -4982,7 +4982,7 @@ public:
         auto it = pathId ? Self->GetUserTables().find(pathId.LocalPathId) : Self->GetUserTables().begin();
         Y_ENSURE(it != Self->GetUserTables().end());
 
-        Reply = THolder<TEvDataShard::TEvGetRemovedRowVersionsResult>(NActors::NewEvent<TEvDataShard::TEvGetRemovedRowVersionsResult>(txc.DB.GetRemovedRowVersions(it->second->LocalTid)));
+        Reply = THolder(NActors::NewEvent<TEvDataShard::TEvGetRemovedRowVersionsResult>(txc.DB.GetRemovedRowVersions(it->second->LocalTid)));
         return true;
     }
 
@@ -5136,7 +5136,7 @@ public:
 
         auto openTxs = txc.DB.GetOpenTxs(it->second->LocalTid);
 
-        Reply = THolder<TEvDataShard::TEvGetOpenTxsResult>(NActors::NewEvent<TEvDataShard::TEvGetOpenTxsResult>(pathId, std::move(openTxs)));
+        Reply = THolder(NActors::NewEvent<TEvDataShard::TEvGetOpenTxsResult>(pathId, std::move(openTxs)));
         return true;
     }
 

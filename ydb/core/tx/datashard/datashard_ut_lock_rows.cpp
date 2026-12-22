@@ -114,7 +114,7 @@ Y_UNIT_TEST_SUITE(DataShardLockRows) {
 
         auto GetOpenTxs(const TTableId& tableId) {
             TActorId sender = Runtime.AllocateEdgeActor(GetNodeIndex());
-            Runtime.SendToPipe(PipeActor, sender, NActors::NewEvent<TEvDataShard::TEvGetOpenTxs>(tableId.PathId));
+            Runtime.SendToPipe(PipeActor, sender, new TEvDataShard::TEvGetOpenTxs(tableId.PathId));
             auto ev = Runtime.GrabEdgeEventRethrow<TEvDataShard::TEvGetOpenTxsResult>(sender);
             return std::move(ev->Get()->OpenTxs);
         }
@@ -280,7 +280,7 @@ Y_UNIT_TEST_SUITE(DataShardLockRows) {
         auto sender = runtime.AllocateEdgeActor(nodeIdx);
         runtime.Send(
             MakeLongTxServiceID(nodeId), sender,
-            NActors::NewEvent<TEvLongTxService::TEvGetLockWaitGraph>(), nodeIdx, true);
+            new TEvLongTxService::TEvGetLockWaitGraph, nodeIdx, true);
         auto result = runtime.GrabEdgeEventRethrow<TEvLongTxService::TEvGetLockWaitGraphResult>(sender);
 
         TVector<std::pair<ui64, ui64>> edges;
@@ -2206,7 +2206,7 @@ Y_UNIT_TEST_SUITE(DataShardLockRows) {
                 runtime.Send(
                     MakePipePerNodeCacheID(EPipePerNodeCache::Leader),
                     tx.EdgeActor,
-                    NActors::NewEvent<TEvPipeCache::TEvForward>(req.release(), shardId, true),
+                    new TEvPipeCache::TEvForward(req.release(), shardId, true),
                     tx.NodeIdx);
                 tx.ReqIdToShardId[requestId] = shardId;
             };
@@ -2295,7 +2295,7 @@ Y_UNIT_TEST_SUITE(DataShardLockRows) {
                         runtime.Send(
                             MakePipePerNodeCacheID(EPipePerNodeCache::Leader),
                             tx.EdgeActor,
-                            NActors::NewEvent<TEvPipeCache::TEvForward>(cancelEv.release(), shardId, true),
+                            new TEvPipeCache::TEvForward(cancelEv.release(), shardId, true),
                             tx.NodeIdx);
                     }
                     actorToTxState.erase(txIt);

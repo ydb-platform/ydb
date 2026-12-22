@@ -4338,7 +4338,7 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorPageFaults) {
         auto& runtime = *server->GetRuntime();
         auto sender = runtime.AllocateEdgeActor();
         const auto schedulerId = NKqp::MakeKqpSchedulerServiceId(runtime.GetFirstNodeId());
-        runtime.Send(schedulerId, sender, NActors::NewEvent<TEvAddDatabase>("/Root"));
+        runtime.Send(schedulerId, sender, new TEvAddDatabase("/Root"));
         InitRoot(server, sender);
 
         // Create the pool before registering it so the workload manager can resolve the subscription.
@@ -4348,7 +4348,7 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorPageFaults) {
         const auto createPoolResult = runtime.GrabEdgeEventRethrow<NKqp::TEvKqp::TEvQueryResponse>(sender);
         const auto& createPoolRecord = createPoolResult->Get()->Record;
         UNIT_ASSERT_VALUES_EQUAL_C(createPoolRecord.GetYdbStatus(), Ydb::StatusIds::SUCCESS, createPoolRecord.DebugString());
-        runtime.Send(schedulerId, sender, NActors::NewEvent<TEvAddPool>("/Root", "read_pool"));
+        runtime.Send(schedulerId, sender, new TEvAddPool("/Root", "read_pool"));
 
         TDisableDataShardLogBatching disableDataShardLogBatching;
         auto [shards, tableId] = CreateShardedTable(server, sender, "/Root", "table-1",
@@ -8932,15 +8932,15 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorVectorTopK) {
         }
 
         void Publish(TString key, std::shared_ptr<THnswIndex> graph) {
-            auto event = THolder<TEvHnswCache::TEvPublish>(NActors::NewEvent<TEvHnswCache::TEvPublish>());
+            auto event = NActors::MakeEventUnique<TEvHnswCache::TEvPublish>();
             event->Key = std::move(key);
             event->Graph = std::move(graph);
             event->Settings = Settings();
-            Helper.Server->GetRuntime()->Send(IEventHandle::Create(Cache, Client, event.Release()));
+            Helper.Server->GetRuntime()->Send(IEventHandle::Create(Cache, Client, event.release()));
         }
 
         auto Acquire(TString key, TActorId client, bool journal = false, bool incompatible = false) {
-            auto request = THolder<TEvHnswCache::TEvAcquire>(NActors::NewEvent<TEvHnswCache::TEvAcquire>());
+            auto request = THolder(NActors::NewEvent<TEvHnswCache::TEvAcquire>());
             request->Key = std::move(key);
             request->RequestId = 123;
             request->Journal = journal;
@@ -9062,10 +9062,10 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorVectorTopK) {
         auto journal = std::make_shared<THnswJournalSnapshot>();
         journal->Changes.push_back({"key", {10, 1}, std::nullopt});
         journal->Reservation = TryReserveHnswMemory(fixture.Tracker, 4096);
-        auto event = THolder<TEvHnswCache::TEvPublish>(NActors::NewEvent<TEvHnswCache::TEvPublish>());
+        auto event = NActors::MakeEventUnique<TEvHnswCache::TEvPublish>();
         event->Key = "journal";
         event->Journal = journal;
-        runtime.Send(IEventHandle::Create(fixture.Cache, fixture.Client, event.Release()));
+        runtime.Send(IEventHandle::Create(fixture.Cache, fixture.Client, event.release()));
         auto result = fixture.Acquire("journal", fixture.Client, true);
         UNIT_ASSERT_C(result->Get()->Error.empty(), result->Get()->Error);
         UNIT_ASSERT(result->Get()->Journal == journal);

@@ -649,12 +649,12 @@ Y_UNIT_TEST_SUITE(TSharedCacheMetadataMemory) {
         const auto firstReader = sharedCache.Runtime.AllocateEdgeActor();
         const auto secondReader = sharedCache.Runtime.AllocateEdgeActor();
         const auto location = first->GetLocation(0);
-        auto saved = THolder<TEvSaveCompactedPages>(NActors::NewEvent<TEvSaveCompactedPages>(first));
+        auto saved = NActors::MakeEventUnique<TEvSaveCompactedPages>(first);
         auto page = MakeIntrusive<TPage>(
             location.Offset, location.Size, location.Type, location.Crc32, nullptr);
         page->ProvideBody(TSharedData::Copy(body.data(), body.size()));
         saved->Pages.push_back(std::move(page));
-        sharedCache.Send(firstReader, saved.Release());
+        sharedCache.Send(firstReader, saved.release());
         TWaitForFirstEvent<TEvSaveCompactedPages> staged(sharedCache.Runtime);
         staged.Wait();
 
@@ -1704,9 +1704,9 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
         sharedCache.CheckFetches({ TFetch{ bodyBytes, source, { location } } });
         const auto fetchActors = sharedCache.TakeFetchActors(source, { location });
         UNIT_ASSERT_VALUES_EQUAL(fetchActors.size(), 1);
-        auto result = THolder<NBlockIO::TEvData>(NActors::NewEvent<NBlockIO::TEvData>(NKikimrProto::OK, source, bodyBytes));
+        auto result = NActors::MakeEventUnique<NBlockIO::TEvData>(NKikimrProto::OK, source, bodyBytes);
         result->Pages.emplace_back(location.Offset, std::move(raw));
-        sharedCache.Send(fetchActors.begin()->first, result.Release(), NO_QUEUE_COOKIE);
+        sharedCache.Send(fetchActors.begin()->first, result.release(), NO_QUEUE_COOKIE);
         const auto first = sharedCache.Runtime.GrabEdgeEvent<TEvResult>(firstReader);
         UNIT_ASSERT_VALUES_EQUAL(first->Get()->Status, NKikimrProto::OK);
         UNIT_ASSERT_VALUES_EQUAL(first->Get()->Pages.size(), 1);
@@ -1810,9 +1810,9 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
             return fetchActors.begin()->first;
         };
         const auto failGlobs = [&](const TActorId& fetchActor) {
-            auto failed = THolder<NBlockIO::TEvData>(NActors::NewEvent<NBlockIO::TEvData>(NKikimrProto::ERROR, source, bodyBytes));
+            auto failed = NActors::MakeEventUnique<NBlockIO::TEvData>(NKikimrProto::ERROR, source, bodyBytes);
             failed->Pages.emplace_back(location.Offset, TSharedData{});
-            sharedCache.Send(fetchActor, failed.Release(), NO_QUEUE_COOKIE);
+            sharedCache.Send(fetchActor, failed.release(), NO_QUEUE_COOKIE);
             sharedCache.CheckFetches({});
         };
 
@@ -1826,9 +1826,9 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
             // A foreground request sends a second fetch for the in-flight async page
             requestGlobs();
             const auto duplicateFetchActor = takeFetchActor(NO_QUEUE_COOKIE);
-            auto result = THolder<NBlockIO::TEvData>(NActors::NewEvent<NBlockIO::TEvData>(NKikimrProto::OK, source, bodyBytes));
+            auto result = NActors::MakeEventUnique<NBlockIO::TEvData>(NKikimrProto::OK, source, bodyBytes);
             result->Pages.emplace_back(location.Offset, TSharedData::Copy(raw.data(), raw.size()));
-            sharedCache.Send(fetchActor, result.Release(), ASYNC_QUEUE_COOKIE);
+            sharedCache.Send(fetchActor, result.release(), ASYNC_QUEUE_COOKIE);
             const auto body = receiveGlobs();
             UNIT_ASSERT(body.data() != bufferAddress);
             UNIT_ASSERT(receiveGlobs().data() == body.data());
@@ -1925,9 +1925,9 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
         sharedCache.CheckFetches({ TFetch{ bodyBytes, source, { location } } });
         const auto fetchActors = sharedCache.TakeFetchActors(source, { location });
         UNIT_ASSERT_VALUES_EQUAL(fetchActors.size(), 1);
-        auto fetched = THolder<NBlockIO::TEvData>(NActors::NewEvent<NBlockIO::TEvData>(NKikimrProto::OK, source, bodyBytes));
+        auto fetched = NActors::MakeEventUnique<NBlockIO::TEvData>(NKikimrProto::OK, source, bodyBytes);
         fetched->Pages.emplace_back(location.Offset, TSharedData::Copy(raw.data(), raw.size()));
-        sharedCache.Send(fetchActors.begin()->first, fetched.Release(), NO_QUEUE_COOKIE);
+        sharedCache.Send(fetchActors.begin()->first, fetched.release(), NO_QUEUE_COOKIE);
 
         {
             const auto first = sharedCache.Runtime.GrabEdgeEvent<TEvResult>(reader);
@@ -2046,10 +2046,10 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
                 TPinnedPageRef(otherReply->Get()->Pages.front().Page).GetData().data()
                 == bufferAddress);
 
-            auto result = THolder<NBlockIO::TEvData>(NActors::NewEvent<NBlockIO::TEvData>(NKikimrProto::OK, source, data.Size));
+            auto result = NActors::MakeEventUnique<NBlockIO::TEvData>(NKikimrProto::OK, source, data.Size);
             result->Pages.emplace_back(
                 data.Offset, TSharedData::Copy(dataBody.data(), dataBody.size()));
-            sharedCache.Send(fetchActors.begin()->first, result.Release(), NO_QUEUE_COOKIE);
+            sharedCache.Send(fetchActors.begin()->first, result.release(), NO_QUEUE_COOKIE);
             const auto reply = sharedCache.Runtime.GrabEdgeEvent<TEvResult>(reader);
             UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Status, NKikimrProto::OK);
             UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Pages.size(), 2);
@@ -2110,10 +2110,10 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
         UNIT_ASSERT_VALUES_EQUAL(counters.LoadInFlyPages->Val(), 2);
         UNIT_ASSERT_VALUES_EQUAL(counters.SucceedRequests->Val(), 0);
 
-        auto failed = THolder<NBlockIO::TEvData>(NActors::NewEvent<NBlockIO::TEvData>(NKikimrProto::ERROR, source, totalBytes));
+        auto failed = NActors::MakeEventUnique<NBlockIO::TEvData>(NKikimrProto::ERROR, source, totalBytes);
         failed->Pages.emplace_back(globsLocation.Offset, TSharedData{});
         failed->Pages.emplace_back(dataLocation.Offset, TSharedData{});
-        sharedCache.Send(fetchActors.begin()->first, failed.Release(), NO_QUEUE_COOKIE);
+        sharedCache.Send(fetchActors.begin()->first, failed.release(), NO_QUEUE_COOKIE);
         auto reply = sharedCache.Runtime.GrabEdgeEvent<TEvResult>(reader);
         UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Status, NKikimrProto::ERROR);
         UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Cookie, requestCookie);
@@ -2173,9 +2173,9 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
         sharedCache.CheckFetches({ TFetch{ 10, pseudo, { location } } });
         const auto fetchActors = sharedCache.TakeFetchActors(pseudo, { location });
         UNIT_ASSERT_VALUES_EQUAL(fetchActors.size(), 1);
-        auto data = THolder<NBlockIO::TEvData>(NActors::NewEvent<NBlockIO::TEvData>(NKikimrProto::OK, pseudo, location.Size));
+        auto data = NActors::MakeEventUnique<NBlockIO::TEvData>(NKikimrProto::OK, pseudo, location.Size);
         data->Pages.emplace_back(location.Offset, TSharedData::Copy("0123456789", 10));
-        sharedCache.Send(fetchActors.begin()->first, data.Release(), NO_QUEUE_COOKIE);
+        sharedCache.Send(fetchActors.begin()->first, data.release(), NO_QUEUE_COOKIE);
         auto pages = sharedCache.CheckResults({ TFetch{ 1, pseudo, { location } } });
         TPinnedPageRef pinned(pages.at(0));
         detach(sharedCache.Sender1, source->Label());
@@ -2370,11 +2370,11 @@ Y_UNIT_TEST_SUITE(TSharedPageCache_Actor) {
         UNIT_ASSERT_VALUES_EQUAL(counters.PageCollections->Val(), 0);
         UNIT_ASSERT_VALUES_EQUAL(counters.MetadataBytes->Val(), 0);
 
-        auto saved = THolder<TEvSaveCompactedPages>(NActors::NewEvent<TEvSaveCompactedPages>(sharedCache.Collection1));
+        auto saved = NActors::MakeEventUnique<TEvSaveCompactedPages>(sharedCache.Collection1);
         auto page = MakeIntrusive<TPage>(_P(1).Offset, size_t{ 10 }, EPage::Undef, ui32{ 2 }, nullptr);
         page->ProvideBody(TSharedData::Copy("0123456789", 10));
         saved->Pages.push_back(std::move(page));
-        sharedCache.Send(sharedCache.Sender1, saved.Release());
+        sharedCache.Send(sharedCache.Sender1, saved.release());
         TWaitForFirstEvent<TEvSaveCompactedPages> waiter(sharedCache.Runtime);
         waiter.Wait();
         UNIT_ASSERT_VALUES_EQUAL(counters.PageCollections->Val(), 1);

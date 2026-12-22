@@ -394,7 +394,7 @@ void TExecutor::SendReassignYellowChannels(const TVector<ui32> &yellowChannels) 
                     << " tablet# " << info->TabletID << " hive# " << info->HiveId;
             }
             Send(MakePipePerNodeCacheID(false),
-                NActors::NewEvent<TEvPipeCache::TEvForward>(
+                new TEvPipeCache::TEvForward(
                     new TEvHive::TEvReassignTabletSpace(info->TabletID, yellowChannels),
                     info->HiveId,
                     /* subscribe */ false));

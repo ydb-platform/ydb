@@ -223,13 +223,13 @@ namespace NKikimr::NDataShard {
             const auto& entry = *cached;
             finish = [replyTo = SelfId(), localTid, indexId, token,
                       memoryOwner = entry.MemoryOwner](THnswSnapshotScanResult&& result) {
-                auto event = THolder<TEvPrivate::TEvHnswSnapshotFinished>(NActors::NewEvent<TEvPrivate::TEvHnswSnapshotFinished>());
+                auto event = NActors::MakeEventUnique<TEvPrivate::TEvHnswSnapshotFinished>();
                 event->LocalTid = localTid;
                 event->IndexId = indexId;
                 event->BuildToken = token;
                 event->MemoryOwner = memoryOwner;
                 event->Result = std::move(result);
-                TActivationContext::Send(IEventHandle::Create(replyTo, TActorId(), event.Release()));
+                TActivationContext::Send(IEventHandle::Create(replyTo, TActorId(), event.release()));
             };
         }
         PromoteImmediatePostExecuteEdges(base, EPromotePostExecuteEdges::RepeatableRead, txc);
@@ -246,7 +246,7 @@ namespace NKikimr::NDataShard {
                          completion, control = std::move(control)]() mutable {
             // QueueScan may flush memtables and emit redo. Starting it inside
             // DB.Commit would nest those records in the unfinished transaction.
-            auto event = THolder<TEvPrivate::TEvStartHnswSnapshotScan>(NActors::NewEvent<TEvPrivate::TEvStartHnswSnapshotScan>());
+            auto event = NActors::MakeEventUnique<TEvPrivate::TEvStartHnswSnapshotScan>();
             event->LocalTid = localTid;
             event->IndexId = indexId;
             event->Table = std::move(table);
@@ -254,7 +254,7 @@ namespace NKikimr::NDataShard {
             event->BuildToken = token;
             event->Finish = std::move(*completion);
             event->Control = std::move(control);
-            Send(SelfId(), event.Release());
+            Send(SelfId(), event.release());
         });
     }
 
@@ -711,7 +711,7 @@ namespace NKikimr::NDataShard {
 
     void TDataShard::Handle(TEvHnswCache::TEvCheckReclaimable::TPtr& ev, const TActorContext&) {
         auto& request = *ev->Get();
-        auto response = THolder<TEvHnswCache::TEvReclaimableChecked>(NActors::NewEvent<TEvHnswCache::TEvReclaimableChecked>());
+        auto response = THolder(NActors::NewEvent<TEvHnswCache::TEvReclaimableChecked>());
         response->Sample = request.Sample;
         response->Graphs.reserve(request.Graphs.size());
         for (auto& graph : request.Graphs) {
@@ -800,7 +800,7 @@ namespace NKikimr::NDataShard {
             Send(MakeHnswCacheId(), NActors::NewEvent<TEvHnswCache::TEvForget>(std::move(entry.GraphKey)));
         }
         entry.GraphKey = TStringBuilder() << SelfId() << ':' << localTid << ':' << ++NextHnswGraphId;
-        auto event = THolder<TEvHnswCache::TEvPublish>(NActors::NewEvent<TEvHnswCache::TEvPublish>());
+        auto event = NActors::MakeEventUnique<TEvHnswCache::TEvPublish>();
         event->Key = entry.GraphKey;
         const auto base = entry.Index->GetBaseVersion();
         event->Graph = entry.Index->CreateView(base, std::make_shared<THnswIndexChanges>(), base);
@@ -808,7 +808,7 @@ namespace NKikimr::NDataShard {
         event->MemoryOwner = entry.MemoryOwner;
         event->LocalTid = localTid;
         event->IndexId = indexId;
-        Send(MakeHnswCacheId(), event.Release());
+        Send(MakeHnswCacheId(), event.release());
     }
 
     void TDataShard::RefreshHnswSnapshotPins(THnswIndexCacheEntry& entry) {
@@ -1141,7 +1141,7 @@ namespace NKikimr::NDataShard {
             if (table->HnswInitialBuildId && ctx.Now() < table->HnswInitialBuildDeadline) {
                 auto request = MakeHolder<NSchemeShard::TEvIndexBuilder::TEvCheckHnswBuildGate>(
                     table->HnswInitialBuildId, tableId);
-                ctx.Send(PersistentPipeCache, NActors::NewEvent<TEvPipeCache::TEvForward>(request.Release(), PathOwnerId, false));
+                ctx.Send(PersistentPipeCache, new TEvPipeCache::TEvForward(request.Release(), PathOwnerId, false));
             }
         }
     }

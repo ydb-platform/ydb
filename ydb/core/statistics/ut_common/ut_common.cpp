@@ -227,7 +227,7 @@ void WaitForPath(TTestEnv& env, const TString& path, NSchemeCache::TSchemeCacheN
         entry.RequestType = TNavigate::TEntry::ERequestType::ByPath;
         entry.Operation = operation;
         entry.ShowPrivatePath = true;
-        runtime.Send(MakeSchemeCacheID(), sender, NActors::NewEvent<TEvRequest>(request.release()));
+        runtime.Send(MakeSchemeCacheID(), sender, new TEvRequest(request.release()));
 
         auto ev = runtime.GrabEdgeEventRethrow<TEvResponse>(sender);
         UNIT_ASSERT(ev);
@@ -264,7 +264,7 @@ TPathId ResolvePathId(TTestActorRuntime& runtime, const TString& path, TPathId* 
     entry.RequestType = TNavigate::TEntry::ERequestType::ByPath;
     entry.Operation = NSchemeCache::TSchemeCacheNavigate::EOp::OpPath;
     entry.ShowPrivatePath = true;
-    runtime.Send(MakeSchemeCacheID(), sender, NActors::NewEvent<TEvRequest>(request.release()));
+    runtime.Send(MakeSchemeCacheID(), sender, new TEvRequest(request.release()));
 
     auto ev = runtime.GrabEdgeEventRethrow<TEvResponse>(sender);
     UNIT_ASSERT(ev);
@@ -288,7 +288,7 @@ TPathId ResolvePathId(TTestActorRuntime& runtime, const TString& path, TPathId* 
             entry.RequestType = TNavigate::TEntry::ERequestType::ByTableId;
             entry.Operation = TNavigate::EOp::OpPath;
             entry.RedirectRequired = false;
-            runtime.Send(MakeSchemeCacheID(), sender, NActors::NewEvent<TEvRequest>(request.release()));
+            runtime.Send(MakeSchemeCacheID(), sender, new TEvRequest(request.release()));
 
             auto ev = runtime.GrabEdgeEventRethrow<TEvResponse>(sender);
             UNIT_ASSERT(ev);

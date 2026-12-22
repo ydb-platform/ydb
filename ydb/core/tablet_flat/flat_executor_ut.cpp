@@ -84,7 +84,7 @@ namespace NTabletFlatExecutor {
                 if (Rows > 0) {
                     auto *next = new TTxAddRows(Key, Rows, Pack, Bytes, WriteVersion);
 
-                    ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvExecute>(next));
+                    ctx.Send(ctx.SelfID, new NFake::TEvExecute{ next });
                 } else {
                     ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
                 }
@@ -119,7 +119,7 @@ namespace NTabletFlatExecutor {
                 if (Rows > 0) {
                     auto *next = new TTxEraseRows(Key, Rows, Pack, WriteVersion);
 
-                    ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvExecute>(next));
+                    ctx.Send(ctx.SelfID, new NFake::TEvExecute{ next });
                 } else {
                     ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
                 }
@@ -134,7 +134,7 @@ namespace NTabletFlatExecutor {
 
         NFake::TEvExecute* MakeScheme(TIntrusiveConstPtr<TCompactionPolicy> policy, bool groups = false)
         {
-            return NActors::NewEvent<NFake::TEvExecute>(new TTxSchema(std::move(policy), groups));
+            return new NFake::TEvExecute{ new TTxSchema(std::move(policy), groups) };
         }
 
         NFake::TEvExecute* MakeRows(ui32 rows, ui32 bytes = 0, ui32 pack = 1)
@@ -142,7 +142,7 @@ namespace NTabletFlatExecutor {
             auto key = std::exchange(Key, Key + rows);
 
             return
-                NActors::NewEvent<NFake::TEvExecute>(new TTxAddRows(key, rows, pack, bytes, WriteVersion));
+                new NFake::TEvExecute{ new TTxAddRows(key, rows, pack, bytes, WriteVersion) };
         }
 
         NFake::TEvExecute* MakeErase(ui32 rows, ui32 pack = 1)
@@ -150,7 +150,7 @@ namespace NTabletFlatExecutor {
             auto key = std::exchange(Key, Key + rows);
 
             return
-                NActors::NewEvent<NFake::TEvExecute>(new TTxEraseRows(key, rows, pack, WriteVersion));
+                new NFake::TEvExecute{ new TTxEraseRows(key, rows, pack, WriteVersion) };
         }
 
         TRowsModel& RowTo(ui64 key) noexcept
@@ -177,7 +177,7 @@ namespace NTabletFlatExecutor {
         }
 
         NFake::TEvExecute* Start() {
-            return NActors::NewEvent<NFake::TEvExecute>(new TTxPrepare(this));
+            return new NFake::TEvExecute{ new TTxPrepare(this) };
         }
 
         const NTable::TSubset& Result() const {
@@ -195,7 +195,7 @@ namespace NTabletFlatExecutor {
         }
 
         NFake::TEvExecute* OnFinished() override {
-            return NActors::NewEvent<NFake::TEvExecute>(new TTxFinished(this));
+            return new NFake::TEvExecute{ new TTxFinished(this) };
         }
 
         struct TTxPrepare : public ITransaction {
@@ -606,18 +606,18 @@ THolder<TSharedPageCacheCounters> GetSharedPageCounters(TMyEnvBase& env) {
 };
 
 void ZeroSharedCache(TMyEnvBase &env) {
-    env->Send(MakeSharedPageCacheId(), TActorId{}, NActors::NewEvent<NMemory::TEvConsumerLimit>(0));
+    env->Send(MakeSharedPageCacheId(), TActorId{}, new NMemory::TEvConsumerLimit(0));
 }
 
 void SetSharedCacheSize(TMyEnvBase &env, ui64 memoryLimit) {
     TWaitForFirstEvent<NMemory::TEvConsumerLimit> wait(*env);
-    env->Send(MakeSharedPageCacheId(), TActorId{}, NActors::NewEvent<NMemory::TEvConsumerLimit>(memoryLimit));
+    env->Send(MakeSharedPageCacheId(), TActorId{}, new NMemory::TEvConsumerLimit(memoryLimit));
     wait.Wait();
 }
 
 // simulates other tablet shared cache usage
 void WakeupSharedCache(TMyEnvBase& env) {
-    env->Send(MakeSharedPageCacheId(), TActorId{}, NActors::NewEvent<TKikimrEvents::TEvWakeup>(static_cast<ui64>(EWakeupTag::DoGCManual)));
+    env->Send(MakeSharedPageCacheId(), TActorId{}, new TKikimrEvents::TEvWakeup(static_cast<ui64>(EWakeupTag::DoGCManual)));
     TWaitForFirstEvent<TKikimrEvents::TEvWakeup>(*env, [&](const auto& ev) {
         return ev->Get()->Tag == static_cast<ui64>(EWakeupTag::DoGCManual)
             && env->FindActorName(ev->GetRecipientRewrite()) == "SAUSAGE_CACHE";
@@ -672,7 +672,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_CompactionScan) {
         env.WaitFor<NFake::TEvCompacted>(28);
         env.WaitForWakeUp();
 
-        auto queueScan = NActors::NewEvent<TEvTestFlatTablet::TEvQueueScan>(data.Rows(), true);
+        auto queueScan = new TEvTestFlatTablet::TEvQueueScan(data.Rows(), true);
         queueScan->ExpectedPageFaults = 8;
         env.SendSync(std::move(queueScan));
         env.SendAsync(data.MakeRows(1));
@@ -681,7 +681,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_CompactionScan) {
 
         auto cacheHitsBefore = counters->CacheHitPages->Val();
         auto cacheMissBefore = counters->CacheMissPages->Val();
-        env.SendAsync(NActors::NewEvent<TEvTestFlatTablet::TEvStartQueuedScan>());
+        env.SendAsync(new TEvTestFlatTablet::TEvStartQueuedScan());
         TAutoPtr<IEventHandle> handle;
         env->GrabEdgeEventRethrow<TEvTestFlatTablet::TEvScanFinished>(handle);
         UNIT_ASSERT_VALUES_EQUAL(cacheHitsBefore + 8, counters->CacheHitPages->Val());
@@ -715,7 +715,7 @@ public:
     }
 
     void HandlePoison(TEvents::TEvPoison::TPtr &ev) {
-        Send(ev->Sender, NActors::NewEvent<TEvents::TEvGone>());
+        Send(ev->Sender, new TEvents::TEvGone);
         PassAway();
     }
 
@@ -804,11 +804,11 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_ExecutorTxLimit) {
         TMyEnvBase env;
 
         env.FireDummyTablet();
-        env.SendAsync(NActors::NewEvent<NFake::TEvExecute>(new TTxSchema(env.Edge)));
+        env.SendAsync(new NFake::TEvExecute{ new TTxSchema(env.Edge) });
         env.WaitFor<NFake::TEvResult>();
 
         for (size_t seq = 0; seq++ < 5;)
-           env.SendAsync(NActors::NewEvent<NFake::TEvExecute>(new TTxNoop(env.Edge)));
+           env.SendAsync(new NFake::TEvExecute{ new TTxNoop(env.Edge) });
 
         env.WaitFor<NFake::TEvResult>(5);
         env.SendSync(new TEvents::TEvPoison, false, true);
@@ -870,7 +870,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Reschedule) {
 
         env.FireDummyTablet();
         env.SendSync(rows.MakeScheme(new TCompactionPolicy()));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxRollbackOnReschedule));
+        env.SendSync(new NFake::TEvExecute{ new TTxRollbackOnReschedule });
     }
 
 } // namespace Y_UNIT_TEST_SUITE(TFlatTableExecuteReschedule)
@@ -951,9 +951,9 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_BackgroundCompactions) {
         {
             ui64 id = 987987987987 + block;
             TAutoPtr<TEvResourceBroker::TEvSubmitTask> event
-                = NActors::NewEvent<TEvResourceBroker::TEvSubmitTask>(id,
+                = new TEvResourceBroker::TEvSubmitTask(id,
                                                        "bckg-block",
-                                                       NKikimr::NResourceBroker::TResourceValues{{1, 0}},
+                                                       {{1, 0}},
                                                        "background_compaction",
                                                        level,
                                                        nullptr);
@@ -970,7 +970,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_BackgroundCompactions) {
         {
             ui64 id = 987987987987 + block;
             TAutoPtr<TEvResourceBroker::TEvFinishTask> event
-                = NActors::NewEvent<TEvResourceBroker::TEvFinishTask>(id);
+                = new TEvResourceBroker::TEvFinishTask(id);
             SendEv(MakeResourceBrokerID(), event.Release());
         }
 
@@ -1164,9 +1164,9 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_PostponedScan) {
         TAutoPtr<IEventHandle> handle;
 
         env.SendSync(env.Rows.MakeRows(111));
-        env.SendSync(NActors::NewEvent<TEvTestFlatTablet::TEvMakeScanSnapshot>());
+        env.SendSync(new TEvTestFlatTablet::TEvMakeScanSnapshot);
         env.SendSync(env.Rows.MakeRows(111));
-        env.SendAsync(NActors::NewEvent<TEvTestFlatTablet::TEvQueueScan>(111, false, true));
+        env.SendAsync(new TEvTestFlatTablet::TEvQueueScan(111, false, true));
         env->GrabEdgeEventRethrow<TEvTestFlatTablet::TEvScanFinished>(handle);
     }
 
@@ -1175,11 +1175,11 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_PostponedScan) {
         TAutoPtr<IEventHandle> handle;
 
         env.SendSync(env.Rows.MakeRows(111));
-        env.SendSync(NActors::NewEvent<TEvTestFlatTablet::TEvMakeScanSnapshot>());
-        env.SendAsync(NActors::NewEvent<TEvTestFlatTablet::TEvQueueScan>(111, false, true));
+        env.SendSync(new TEvTestFlatTablet::TEvMakeScanSnapshot);
+        env.SendAsync(new TEvTestFlatTablet::TEvQueueScan(111, false, true));
         env->GrabEdgeEventRethrow<TEvTestFlatTablet::TEvScanFinished>(handle);
 
-        env.SendSync(NActors::NewEvent<TEvTestFlatTablet::TEvCancelScan>());
+        env.SendSync(new TEvTestFlatTablet::TEvCancelScan);
     }
 
     Y_UNIT_TEST(TestCancelRunningPostponedScan) {
@@ -1187,9 +1187,9 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_PostponedScan) {
         TAutoPtr<IEventHandle> handle;
 
         env.SendSync(env.Rows.MakeRows(111));
-        env.SendSync(NActors::NewEvent<TEvTestFlatTablet::TEvMakeScanSnapshot>());
-        env.SendSync(NActors::NewEvent<TEvTestFlatTablet::TEvQueueScan>(111, true, true, NTable::EStatus::Term));
-        env.SendSync(NActors::NewEvent<TEvTestFlatTablet::TEvCancelScan>());
+        env.SendSync(new TEvTestFlatTablet::TEvMakeScanSnapshot);
+        env.SendSync(new TEvTestFlatTablet::TEvQueueScan(111, true, true, NTable::EStatus::Term));
+        env.SendSync(new TEvTestFlatTablet::TEvCancelScan);
 //        env->GrabEdgeEventRethrow<TEvTestFlatTablet::TEvScanFinished>(handle);
     }
 
@@ -1197,9 +1197,9 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_PostponedScan) {
         TMyEnvScans env;
 
         env.SendSync(env.Rows.VersionTo(TRowVersion(1, 10)).MakeRows(111));
-        env.SendSync(NActors::NewEvent<TEvTestFlatTablet::TEvQueueScan>(111, TRowVersion(1, 15), true));
+        env.SendSync(new TEvTestFlatTablet::TEvQueueScan(111, TRowVersion(1, 15), true));
         env.SendSync(env.Rows.VersionTo(TRowVersion(2, 20)).MakeRows(111));
-        env.SendAsync(NActors::NewEvent<TEvTestFlatTablet::TEvStartQueuedScan>());
+        env.SendAsync(new TEvTestFlatTablet::TEvStartQueuedScan());
         env.GrabEdgeEvent<TEvTestFlatTablet::TEvScanFinished>();
     }
 
@@ -1498,7 +1498,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_ResourceProfile) {
             if (ReqNo == Requests.size())
                 ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
             else
-                ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvExecute>(new TTxRequestMemory(Requests, ReqNo, std::move(Token), Cfg)));
+                ctx.Send(ctx.SelfID, new NFake::TEvExecute{ new TTxRequestMemory(Requests, ReqNo, std::move(Token), Cfg) });
         }
 
         void Terminate(ETerminationReason reason, const TActorContext &ctx) override {
@@ -1525,7 +1525,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_ResourceProfile) {
             SetupProfile("profile1");
             FireDummyTablet();
             SendSync(Rows.MakeScheme(MakeCompactionPolicy()));
-            SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxSetResourceProfile("profile1")));
+            SendSync(new NFake::TEvExecute(new TTxSetResourceProfile("profile1")));
 
             Profile = Env.GetAppData().ResourceProfiles->GetProfile(NKikimrTabletBase::TTabletTypes::Unknown, "profile1");
         }
@@ -1598,9 +1598,9 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_ResourceProfile) {
             }
 
             if (follower) {
-                SendFollowerAsync(NActors::NewEvent<NFake::TEvExecute>(event.Release()));
+                SendFollowerAsync(new NFake::TEvExecute{ event.Release() });
             } else {
-                SendAsync(NActors::NewEvent<NFake::TEvExecute>(event.Release()));
+                SendAsync(new NFake::TEvExecute{ event.Release() });
             }
 
             if (!sequence.Events.empty()) {
@@ -1626,10 +1626,10 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_ResourceProfile) {
     Y_UNIT_TEST(TestExecutorSetResourceProfile) {
         TMyEnvProfiles env;
 
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCheckResourceProfile("profile1")));
+        env.SendSync(new NFake::TEvExecute{ new TTxCheckResourceProfile("profile1") });
         env.SendSync(new TEvents::TEvPoison(), false, true);
         env.FireDummyTablet();
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCheckResourceProfile("profile1")), true);
+        env.SendSync(new NFake::TEvExecute{ new TTxCheckResourceProfile("profile1") }, true);
     }
 
     Y_UNIT_TEST(TestExecutorRequestTxData) {
@@ -1928,10 +1928,10 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_ResourceProfile) {
         // Gen new profile with no required profile. EvUpdateConfig should cause
         // default profile to be chosen then.
         env.SetupProfile("profile2");
-        env.SendAsync(NActors::NewEvent<TEvTablet::TEvUpdateConfig>(env->GetAppData().ResourceProfiles));
+        env.SendAsync(new TEvTablet::TEvUpdateConfig(env->GetAppData().ResourceProfiles));
 
         // Profile name in schema is unmodified.
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCheckResourceProfile("profile1")));
+        env.SendSync(new NFake::TEvExecute{ new TTxCheckResourceProfile("profile1") });
 
         // But default profile is actually used now.
         env.CheckMemoryRequest({{200 << 20, {}, true}});
@@ -2072,7 +2072,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_ColumnGroups) {
         env.WaitFor<NFake::TEvCompacted>(4);
 
         // Query some range and test for correctness
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxSelectRows(1000015, 1001015)));
+        env.SendSync(new NFake::TEvExecute{ new TTxSelectRows(1000015, 1001015) });
 
         // If we didn't crash, then the test succeeded
         env.SendSync(new TEvents::TEvPoison, false, true);
@@ -2138,7 +2138,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_CachePressure) {
         policy->InMemForceSizeToSnapshot = 256 * 1024;
 
         env.SendSync(rows.MakeScheme(std::move(policy)));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxSmallCacheSize));
+        env.SendSync(new NFake::TEvExecute{ new TTxSmallCacheSize });
 
         // Insert ~512KB of data, this will be compacted and added to local
         // cache, however there would not be enough room and it would spill
@@ -2148,7 +2148,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_CachePressure) {
 
         // Try a read transaction, it must complete without page faults
         int attempts = 0;
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxFullScan(attempts)));
+        env.SendSync(new NFake::TEvExecute{ new TTxFullScan(attempts) });
         UNIT_ASSERT_VALUES_EQUAL(attempts, 1);
 
         // If we didn't crash, then assume the test succeeded
@@ -2218,14 +2218,14 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_CompressedSelectRows) {
         policy->InMemForceSizeToSnapshot = 256 * 1024;
 
         env.SendSync(rows.MakeScheme(std::move(policy)));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxUpdateSchema));
+        env.SendSync(new NFake::TEvExecute{ new TTxUpdateSchema });
 
         // Insert ~512KB of data, which will be immediately compacted
         env.SendSync(rows.RowTo(1000000).MakeRows(512, 1024, 512));
         env.WaitFor<NFake::TEvCompacted>();
 
         // Select all added rows one-by-one
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxSelectRows));
+        env.SendSync(new NFake::TEvExecute{ new TTxSelectRows });
 
         // If we didn't crash, the the test succeeded
         env.SendSync(new TEvents::TEvPoison, false, true);
@@ -2526,85 +2526,85 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_VersionedRows) {
         policy->InMemForceSizeToSnapshot = 256 * 1024;
 
         env.SendSync(rows.MakeScheme(std::move(policy)));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxUpdateSchema(variant)));
+        env.SendSync(new NFake::TEvExecute{ new TTxUpdateSchema(variant) });
 
         // Insert some rows, which will be immediately compacted
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxGenerateRows));
+        env.SendSync(new NFake::TEvExecute{ new TTxGenerateRows });
         env.WaitFor<NFake::TEvCompacted>();
 
         // Verify max versions first
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>( new TTxVerifyRows(
-            TRowVersion::Max(), { { 1000000, 1000512 }, { 2000000, 2000512 } }) ));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>( new TTxVerifyRows(
-            TRowVersion(4, 40), { { 1000000, 1000512 }, { 2000000, 2000512 } }) ));
+        env.SendSync(new NFake::TEvExecute{ new TTxVerifyRows(
+            TRowVersion::Max(), { { 1000000, 1000512 }, { 2000000, 2000512 } }) });
+        env.SendSync(new NFake::TEvExecute{ new TTxVerifyRows(
+            TRowVersion(4, 40), { { 1000000, 1000512 }, { 2000000, 2000512 } }) });
 
         // Verify versions where second batch of rows is inserted
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>( new TTxVerifyRows(
-            TRowVersion(4, 39), { { 2000000, 2000512 } }) ));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>( new TTxVerifyRows(
-            TRowVersion(3, 30), { { 2000000, 2000512 } }) ));
+        env.SendSync(new NFake::TEvExecute{ new TTxVerifyRows(
+            TRowVersion(4, 39), { { 2000000, 2000512 } }) });
+        env.SendSync(new NFake::TEvExecute{ new TTxVerifyRows(
+            TRowVersion(3, 30), { { 2000000, 2000512 } }) });
 
         // Verify versions where everything is erased
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>( new TTxVerifyRows(
-            TRowVersion(3, 29), { }) ));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>( new TTxVerifyRows(
-            TRowVersion(2, 20), { }) ));
+        env.SendSync(new NFake::TEvExecute{ new TTxVerifyRows(
+            TRowVersion(3, 29), { }) });
+        env.SendSync(new NFake::TEvExecute{ new TTxVerifyRows(
+            TRowVersion(2, 20), { }) });
 
         // Verify versions where first batch of rows is inserted
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>( new TTxVerifyRows(
-            TRowVersion(2, 19), { { 1000000, 1000512 } }) ));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>( new TTxVerifyRows(
-            TRowVersion(1, 10), { { 1000000, 1000512 } }) ));
+        env.SendSync(new NFake::TEvExecute{ new TTxVerifyRows(
+            TRowVersion(2, 19), { { 1000000, 1000512 } }) });
+        env.SendSync(new NFake::TEvExecute{ new TTxVerifyRows(
+            TRowVersion(1, 10), { { 1000000, 1000512 } }) });
 
         // Verify versions where nothing existed yet
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>( new TTxVerifyRows(
-            TRowVersion(1, 9), { }) ));
+        env.SendSync(new NFake::TEvExecute{ new TTxVerifyRows(
+            TRowVersion(1, 9), { }) });
 
         // Insert some more rows, which will be immediately compacted
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxGenerateMoreRows));
+        env.SendSync(new NFake::TEvExecute{ new TTxGenerateMoreRows });
         env.WaitFor<NFake::TEvCompacted>();
 
         // Force a full compaction of a table
-        env.SendSync(NActors::NewEvent<NFake::TEvCompact>(TRowsModel::TableId));
+        env.SendSync(new NFake::TEvCompact(TRowsModel::TableId));
         env.WaitFor<NFake::TEvCompacted>();
 
         // Verify max versions first
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>( new TTxVerifyRows(
-            TRowVersion::Max(), { { 3000000, 3000512 } }) ));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>( new TTxVerifyRows(
-            TRowVersion(6, 60), { { 3000000, 3000512 } }) ));
+        env.SendSync(new NFake::TEvExecute{ new TTxVerifyRows(
+            TRowVersion::Max(), { { 3000000, 3000512 } }) });
+        env.SendSync(new NFake::TEvExecute{ new TTxVerifyRows(
+            TRowVersion(6, 60), { { 3000000, 3000512 } }) });
 
         // Verify point where all rows exist
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>( new TTxVerifyRows(
-            TRowVersion(6, 59), { { 1000000, 1000512 }, { 2000000, 2000512 }, { 3000000, 3000512 } }) ));
+        env.SendSync(new NFake::TEvExecute{ new TTxVerifyRows(
+            TRowVersion(6, 59), { { 1000000, 1000512 }, { 2000000, 2000512 }, { 3000000, 3000512 } }) });
 
         // Verify an older point again (recompacted)
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>( new TTxVerifyRows(
-            TRowVersion(2, 19), { { 1000000, 1000512 } }) ));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>( new TTxVerifyRows(
-            TRowVersion(1, 10), { { 1000000, 1000512 } }) ));
+        env.SendSync(new NFake::TEvExecute{ new TTxVerifyRows(
+            TRowVersion(2, 19), { { 1000000, 1000512 } }) });
+        env.SendSync(new NFake::TEvExecute{ new TTxVerifyRows(
+            TRowVersion(1, 10), { { 1000000, 1000512 } }) });
 
         // Remove all row versions except the most recent one
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>( new TTxRemoveRowVersions(
-            TRowVersion(0, 50), TRowVersion(6, 60)) ));
+        env.SendSync(new NFake::TEvExecute{ new TTxRemoveRowVersions(
+            TRowVersion(0, 50), TRowVersion(6, 60)) });
 
         // Force a full compaction so old versions are actually deleted
-        env.SendSync(NActors::NewEvent<NFake::TEvCompact>(TRowsModel::TableId));
+        env.SendSync(new NFake::TEvCompact(TRowsModel::TableId));
         env.WaitFor<NFake::TEvCompacted>();
 
         // Verify max versions first
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>( new TTxVerifyRows(
-            TRowVersion::Max(), { { 3000000, 3000512 } }) ));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>( new TTxVerifyRows(
-            TRowVersion(6, 60), { { 3000000, 3000512 } }) ));
+        env.SendSync(new NFake::TEvExecute{ new TTxVerifyRows(
+            TRowVersion::Max(), { { 3000000, 3000512 } }) });
+        env.SendSync(new NFake::TEvExecute{ new TTxVerifyRows(
+            TRowVersion(6, 60), { { 3000000, 3000512 } }) });
 
         // Verify the lowest point in our deleted range
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>( new TTxVerifyRows(
-            TRowVersion(0, 50), { { 3000000, 3000512 } }) ));
+        env.SendSync(new NFake::TEvExecute{ new TTxVerifyRows(
+            TRowVersion(0, 50), { { 3000000, 3000512 } }) });
 
         // Verify that below that we don't have any data
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>( new TTxVerifyRows(
-            TRowVersion(0, 49), { }) ));
+        env.SendSync(new NFake::TEvExecute{ new TTxVerifyRows(
+            TRowVersion(0, 49), { }) });
 
         // If we didn't crash, the the test succeeded
         env.SendSync(new TEvents::TEvPoison, false, true);
@@ -2633,8 +2633,8 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_VersionedRows) {
 
         // Each range has the maximum protobuf wire size, making the combined
         // payload larger than the 8 MiB single-blob limit.
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxRemoveManyRowVersions(RangeCount)));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxVerifyRemovedRowVersions(RangeCount)));
+        env.SendSync(new NFake::TEvExecute{ new TTxRemoveManyRowVersions(RangeCount) });
+        env.SendSync(new NFake::TEvExecute{ new TTxVerifyRemovedRowVersions(RangeCount) });
 
         env.SendSync(new TEvents::TEvPoison, false, true);
     }
@@ -2759,9 +2759,9 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_VersionedLargeBlobs) {
             return new TTestFlatTablet(env.Edge, tablet, info);
         });
         env.WaitForWakeUp();
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxInitSchema));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(std::move(writeRows)));
-        env.SendSync(NActors::NewEvent<NFake::TEvCompact>(TableId));
+        env.SendSync(new NFake::TEvExecute{new TTxInitSchema});
+        env.SendSync(new NFake::TEvExecute{std::move(writeRows)});
+        env.SendSync(new NFake::TEvCompact(TableId));
         env.WaitFor<NFake::TEvCompacted>();
     }
 
@@ -2809,7 +2809,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_VersionedLargeBlobs) {
         PrepareSharedBlobVersions(env, 2, BlobSize);
 
         auto scanAt = [&](ui32 step) {
-            auto* scan = NActors::NewEvent<TEvTestFlatTablet::TEvQueueScan>(1, TRowVersion(step, 1));
+            auto* scan = new TEvTestFlatTablet::TEvQueueScan(1, TRowVersion(step, 1));
             scan->CheckRow = [step](const NTable::TRowScheme& scheme, const NTable::TRowState& row) {
                 UNIT_ASSERT_VALUES_EQUAL(row.Get(scheme.ColInfo(ValueColumnId)->Pos).AsBuf(), TString(BlobSize, char(step)));
                 UNIT_ASSERT_VALUES_EQUAL(row.Get(scheme.ColInfo(SharedBlobColumnId)->Pos).AsBuf(), TString(BlobSize, 's'));
@@ -2841,7 +2841,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_VersionedLargeBlobs) {
             }
         });
 
-        auto* scan = NActors::NewEvent<TEvTestFlatTablet::TEvQueueScan>(2, TRowVersion(1, 1));
+        auto* scan = new TEvTestFlatTablet::TEvQueueScan(2, TRowVersion(1, 1));
         scan->ReadAhead = std::pair<ui64, ui64>{512 * 1024, 1024 * 1024};
         scan->CheckRow = [&](const NTable::TRowScheme& scheme, const NTable::TRowState& row) {
             ++rows;
@@ -2914,7 +2914,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_VersionedLargeBlobs) {
                 }
             });
 
-            auto* scan = NActors::NewEvent<TEvTestFlatTablet::TEvQueueScan>(2, TRowVersion(1, 1));
+            auto* scan = new TEvTestFlatTablet::TEvQueueScan(2, TRowVersion(1, 1));
             scan->ReadAhead = std::pair<ui64, ui64>{4 * 1024, 8 * 1024};
             scan->CheckRow = [&](const NTable::TRowScheme& scheme, const NTable::TRowState& row) {
                 auto cell = [&](ui32 tag) { return row.Get(scheme.ColInfo(tag)->Pos); };
@@ -3010,11 +3010,11 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_VersionedLargeBlobs) {
                 }
             }
         });
-        env.SendAsync(NActors::NewEvent<NFake::TEvExecute>([&result](auto* executor, const auto&) {
+        env.SendAsync(new NFake::TEvExecute{[&result](auto* executor, const auto&) {
             TScanOptions options;
             options.SetReadAhead(512 * 1024, 1024 * 1024);
             executor->QueueScan(TableId, new TBlobVersionScan(result), TTestFlatTablet::ScanCookie, options);
-        }));
+        }});
         env.WaitFor<TEvTestFlatTablet::TEvScanFinished>();
 
         UNIT_ASSERT_C(result.Status == NTable::EStatus::Done, "Scan stopped after " << result.Rows.size() << " committed versions");
@@ -3040,28 +3040,28 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_VersionedLargeBlobs) {
 
         env.FireDummyTablet(ui32(NFake::TDummy::EFlg::Comp));
 
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxInitSchema()));
+        env.SendSync(new NFake::TEvExecute{ new TTxInitSchema() });
 
         // Add some initial rows
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxAddRows(1, 0, 5, 256, TRowVersion(1, 1))));
+        env.SendSync(new NFake::TEvExecute{ new TTxAddRows(1, 0, 5, 256, TRowVersion(1, 1)) });
 
         // Force a full compaction of a table
-        env.SendSync(NActors::NewEvent<NFake::TEvCompact>(TRowsModel::TableId));
+        env.SendSync(new NFake::TEvCompact(TRowsModel::TableId));
         env.WaitFor<NFake::TEvCompacted>();
 
         // Update a counter for some rows
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxUpdateCounter(2, 1, 1, TRowVersion(2, 1))));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxUpdateCounter(4, 1, 1, TRowVersion(3, 1))));
+        env.SendSync(new NFake::TEvExecute{ new TTxUpdateCounter(2, 1, 1, TRowVersion(2, 1)) });
+        env.SendSync(new NFake::TEvExecute{ new TTxUpdateCounter(4, 1, 1, TRowVersion(3, 1)) });
 
         // Force a full compaction of a table
-        env.SendSync(NActors::NewEvent<NFake::TEvCompact>(TRowsModel::TableId));
+        env.SendSync(new NFake::TEvCompact(TRowsModel::TableId));
         env.WaitFor<NFake::TEvCompacted>();
 
         // Rewrite some initial rows
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxAddRows(2, 2, 3, 256, TRowVersion(4, 1))));
+        env.SendSync(new NFake::TEvExecute{ new TTxAddRows(2, 2, 3, 256, TRowVersion(4, 1)) });
 
         // Force a full compaction of a table
-        env.SendSync(NActors::NewEvent<NFake::TEvCompact>(TRowsModel::TableId));
+        env.SendSync(new NFake::TEvCompact(TRowsModel::TableId));
         env.WaitFor<NFake::TEvCompacted>();
 
         // The bug is fixed if we didn't crash
@@ -3218,15 +3218,15 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_KeepEraseMarkers) {
         TIntrusivePtr<TCompactionPolicy> policy = new TCompactionPolicy;
 
         env.SendSync(rows.MakeScheme(std::move(policy)));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxUpdateSchema(ESchemaVariant::KeepEraseMarkers)));
+        env.SendSync(new NFake::TEvExecute{ new TTxUpdateSchema(ESchemaVariant::KeepEraseMarkers) });
 
         // Insert some test rows
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxGenerateRows));
+        env.SendSync(new NFake::TEvExecute{ new TTxGenerateRows });
 
         // Test initially data is as expected
         {
             TString data;
-            env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCheckRows(data)));
+            env.SendSync(new NFake::TEvExecute{ new TTxCheckRows(data) });
             UNIT_ASSERT_VALUES_EQUAL(data,
                 "Key 100 = Upsert value = Set key100value\n"
                 "Key 200 = Reset value = Set key200value\n"
@@ -3235,13 +3235,13 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_KeepEraseMarkers) {
         }
 
         // Force a full compaction of a table
-        env.SendSync(NActors::NewEvent<NFake::TEvCompact>(TRowsModel::TableId));
+        env.SendSync(new NFake::TEvCompact(TRowsModel::TableId));
         env.WaitFor<NFake::TEvCompacted>();
 
         // Test data is as expected after compaction
         {
             TString data;
-            env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCheckRows(data)));
+            env.SendSync(new NFake::TEvExecute{ new TTxCheckRows(data) });
             UNIT_ASSERT_VALUES_EQUAL(data,
                 "Key 100 = Upsert value = Set key100value\n"
                 "Key 200 = Reset value = Set key200value\n"
@@ -3250,14 +3250,14 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_KeepEraseMarkers) {
         }
 
         // Update schema and recompact
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxUpdateSchema(ESchemaVariant::DoNotKeepEraseMarkers)));
-        env.SendSync(NActors::NewEvent<NFake::TEvCompact>(TRowsModel::TableId));
+        env.SendSync(new NFake::TEvExecute{ new TTxUpdateSchema(ESchemaVariant::DoNotKeepEraseMarkers) });
+        env.SendSync(new NFake::TEvCompact(TRowsModel::TableId));
         env.WaitFor<NFake::TEvCompacted>();
 
         // Test data is as expected after compaction
         {
             TString data;
-            env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCheckRows(data)));
+            env.SendSync(new NFake::TEvExecute{ new TTxCheckRows(data) });
             UNIT_ASSERT_VALUES_EQUAL(data,
                 "Key 100 = Upsert value = Set key100value\n"
                 "Key 200 = Reset value = Set key200value\n"
@@ -3346,7 +3346,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_MoveTableData) {
         }
 
         NFake::TEvExecute* Start() {
-            return NActors::NewEvent<NFake::TEvExecute>(new TTxPrepare(this));
+            return new NFake::TEvExecute{ new TTxPrepare(this) };
         }
 
     private:
@@ -3360,7 +3360,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_MoveTableData) {
         }
 
         NFake::TEvExecute* OnFinished() override {
-            return NActors::NewEvent<NFake::TEvExecute>(new TTxFinished(this));
+            return new NFake::TEvExecute{ new TTxFinished(this) };
         }
 
     private:
@@ -3477,16 +3477,16 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_MoveTableData) {
 
         TIntrusivePtr<TCompactionPolicy> policy = new TCompactionPolicy;
 
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxInitSchema));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxGenerateRows));
+        env.SendSync(new NFake::TEvExecute{ new TTxInitSchema });
+        env.SendSync(new NFake::TEvExecute{ new TTxGenerateRows });
 
         if (false) {
             // Force full compaction of the main table
-            env.SendSync(NActors::NewEvent<NFake::TEvCompact>(TRowsModel::TableId + 0));
+            env.SendSync(new NFake::TEvCompact(TRowsModel::TableId + 0));
             env.WaitFor<NFake::TEvCompacted>();
 
             // Force full compaction of the shadow table
-            env.SendSync(NActors::NewEvent<NFake::TEvCompact>(TRowsModel::TableId + 1));
+            env.SendSync(new NFake::TEvCompact(TRowsModel::TableId + 1));
             env.WaitFor<NFake::TEvCompacted>();
         }
 
@@ -3497,7 +3497,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_MoveTableData) {
         // Check resulting data
         {
             TString data;
-            env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCheckRows(data)));
+            env.SendSync(new NFake::TEvExecute{ new TTxCheckRows(data) });
             UNIT_ASSERT_VALUES_EQUAL(data,
                 "Key 1 = Upsert value = Set key1update\n"
                 "Key 2 = Upsert value = Set key2base\n"
@@ -3518,7 +3518,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_MoveTableData) {
         // Check data after restart
         {
             TString data;
-            env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCheckRows(data)), /* retry = */ true);
+            env.SendSync(new NFake::TEvExecute{ new TTxCheckRows(data) }, /* retry = */ true);
             UNIT_ASSERT_VALUES_EQUAL(data,
                 "Key 1 = Upsert value = Set key1update\n"
                 "Key 2 = Upsert value = Set key2base\n"
@@ -3533,13 +3533,13 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_MoveTableData) {
         }
 
         // Force full compaction of the main table
-        env.SendSync(NActors::NewEvent<NFake::TEvCompact>(TRowsModel::TableId));
+        env.SendSync(new NFake::TEvCompact(TRowsModel::TableId));
         env.WaitFor<NFake::TEvCompacted>();
 
         // Check resulting data
         {
             TString data;
-            env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCheckRows(data)));
+            env.SendSync(new NFake::TEvExecute{ new TTxCheckRows(data) });
             UNIT_ASSERT_VALUES_EQUAL(data,
                 "Key 1 = Upsert value = Set key1update\n"
                 "Key 2 = Upsert value = Set key2base\n"
@@ -3558,7 +3558,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_MoveTableData) {
         // Check resulting data after restart
         {
             TString data;
-            env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCheckRows(data)), /* retry = */ true);
+            env.SendSync(new NFake::TEvExecute{ new TTxCheckRows(data) }, /* retry = */ true);
             UNIT_ASSERT_VALUES_EQUAL(data,
                 "Key 1 = Upsert value = Set key1update\n"
                 "Key 2 = Upsert value = Set key2base\n"
@@ -3615,23 +3615,23 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_MoveTableData) {
         env.FireDummyTablet(ui32(NFake::TDummy::EFlg::Comp));
         env.FireDummyFollower(1);
 
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxInitSchema));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxGenerateRows));
+        env.SendSync(new NFake::TEvExecute{ new TTxInitSchema });
+        env.SendSync(new NFake::TEvExecute{ new TTxGenerateRows });
 
         // Move data from shadow to main table and drop shadow table
         auto move = TSnapshotMoveContext::Create(TRowsModel::TableId + 1, TRowsModel::TableId + 0);
         env.SendSync(move->Start());
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxDropTable(TRowsModel::TableId + 1)));
+        env.SendSync(new NFake::TEvExecute{ new TTxDropTable(TRowsModel::TableId + 1) });
 
         // Find the last completed leader step
         ui32 leaderStep;
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCheckStep(leaderStep)));
+        env.SendSync(new NFake::TEvExecute{ new TTxCheckStep(leaderStep) });
         --leaderStep;
 
         // Wait for that step to be synced to follower
         while (true) {
             ui32 followerStep;
-            env.SendFollowerSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCheckStep(followerStep)));
+            env.SendFollowerSync(new NFake::TEvExecute{ new TTxCheckStep(followerStep) });
             if (followerStep >= leaderStep) {
                 break;
             }
@@ -3640,7 +3640,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_MoveTableData) {
         // Check resulting data on a follower
         {
             TString data;
-            env.SendFollowerSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCheckRows(data)));
+            env.SendFollowerSync(new NFake::TEvExecute{ new TTxCheckRows(data) });
             UNIT_ASSERT_VALUES_EQUAL(data,
                 "Key 1 = Upsert value = Set key1update\n"
                 "Key 2 = Upsert value = Set key2base\n"
@@ -3655,17 +3655,17 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_MoveTableData) {
         }
 
         // Force full compaction of the main table
-        env.SendSync(NActors::NewEvent<NFake::TEvCompact>(TRowsModel::TableId));
+        env.SendSync(new NFake::TEvCompact(TRowsModel::TableId));
         env.WaitFor<NFake::TEvCompacted>();
 
         // Find the last completed leader step
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCheckStep(leaderStep)));
+        env.SendSync(new NFake::TEvExecute{ new TTxCheckStep(leaderStep) });
         --leaderStep;
 
         // Wait for that step to be synced to follower
         while (true) {
             ui32 followerStep;
-            env.SendFollowerSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCheckStep(followerStep)));
+            env.SendFollowerSync(new NFake::TEvExecute{ new TTxCheckStep(followerStep) });
             if (followerStep >= leaderStep) {
                 break;
             }
@@ -3674,7 +3674,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_MoveTableData) {
         // Check resulting data on a follower
         {
             TString data;
-            env.SendFollowerSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCheckRows(data)));
+            env.SendFollowerSync(new NFake::TEvExecute{ new TTxCheckRows(data) });
             UNIT_ASSERT_VALUES_EQUAL(data,
                 "Key 1 = Upsert value = Set key1update\n"
                 "Key 2 = Upsert value = Set key2base\n"
@@ -3796,19 +3796,19 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Follower) {
         TRowsModel rows;
         env.FireDummyTablet();
         env.SendSync(rows.MakeScheme(new TCompactionPolicy()));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxEnableBatching()));
+        env.SendSync(new NFake::TEvExecute{new TTxEnableBatching()});
         ui32 step = 0, checkpoint = 0, nextCheckpoint = 0;
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxWriteRow(1, step)));
-        env.SendSync(NActors::NewEvent<NFake::TEvCall>([&](auto* executor, const auto& ctx) {
+        env.SendSync(new NFake::TEvExecute{new TTxWriteRow(1, step)});
+        env.SendSync(new NFake::TEvCall{[&](auto* executor, const auto& ctx) {
             checkpoint = executor->CreateFollowerSnapshotCheckpoint();
             ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
-        }));
+        }});
         UNIT_ASSERT_GE(checkpoint, step);
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxWriteRow(2, step)));
-        env.SendSync(NActors::NewEvent<NFake::TEvCall>([&](auto* executor, const auto& ctx) {
+        env.SendSync(new NFake::TEvExecute{new TTxWriteRow(2, step)});
+        env.SendSync(new NFake::TEvCall{[&](auto* executor, const auto& ctx) {
             nextCheckpoint = executor->CreateFollowerSnapshotCheckpoint();
             ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
-        }));
+        }});
         UNIT_ASSERT_GT(nextCheckpoint, checkpoint);
     }
 
@@ -3829,13 +3829,13 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Follower) {
         // Insert some test rows (without waiting for completion)
         ui32 lastLeaderStep = 0;
         for (i64 key = 1; key <= 5; ++key) {
-            env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxWriteRow(key, lastLeaderStep)));
+            env.SendSync(new NFake::TEvExecute{ new TTxWriteRow(key, lastLeaderStep) });
         }
 
         // Wait for follower to sync with the last leader step
         while (true) {
             ui32 followerStep = 0;
-            env.SendFollowerSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCheckStep(followerStep)));
+            env.SendFollowerSync(new NFake::TEvExecute{ new TTxCheckStep(followerStep) });
             if (followerStep >= lastLeaderStep) {
                 break;
             }
@@ -3844,7 +3844,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Follower) {
         // Test read from follower
         {
             TString data;
-            env.SendFollowerSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCheckRows(data)));
+            env.SendFollowerSync(new NFake::TEvExecute{ new TTxCheckRows(data) });
             UNIT_ASSERT_VALUES_EQUAL(data,
                 "Key 1 = Upsert value = Set key1value\n"
                 "Key 2 = Upsert value = Set key2value\n"
@@ -3897,7 +3897,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Follower) {
         });
 
         ui32 step = 0;
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxWriteRow(1, step)));
+        env.SendSync(new NFake::TEvExecute{ new TTxWriteRow(1, step) });
         TDispatchOptions options;
         options.CustomFinalCondition = [&] { return updateCookie.has_value(); };
         env->DispatchEvents(options, TDuration::Seconds(10));
@@ -3919,16 +3919,16 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Follower) {
         env.SendSync(rows.MakeScheme(new TCompactionPolicy()));
 
         ui32 leaderStep = 0;
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxWriteRow(1, leaderStep)));
-        env.SendSync(NActors::NewEvent<NFake::TEvCompact>(TRowsModel::TableId));
+        env.SendSync(new NFake::TEvExecute{new TTxWriteRow(1, leaderStep)});
+        env.SendSync(new NFake::TEvCompact(TRowsModel::TableId));
         env.WaitFor<NFake::TEvCompacted>();
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxWriteRow(2, leaderStep)));
+        env.SendSync(new NFake::TEvExecute{new TTxWriteRow(2, leaderStep)});
 
         TActorId leaderActor;
-        env.SendSync(NActors::NewEvent<NFake::TEvCall>([&](auto*, const auto& ctx) {
+        env.SendSync(new NFake::TEvCall{[&](auto*, const auto& ctx) {
             leaderActor = ctx.SelfID;
             ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
-        }));
+        }});
         ui32 appliedOnLeader = 0;
         auto applied = env->AddObserver<TEvTablet::TEvFollowerGcApplied>([&](auto& ev) {
             // This notification releases the leader's barrier, not a follower's.
@@ -3936,10 +3936,10 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Follower) {
             ++appliedOnLeader;
         });
         TBlockEvents<TEvTablet::TEvFGcAck> delayedFollowerGc(env.Env);
-        env.SendSync(NActors::NewEvent<NFake::TEvCall>([](auto* executor, const auto& ctx) {
+        env.SendSync(new NFake::TEvCall{[](auto* executor, const auto& ctx) {
             executor->StartVacuum(234ull);
             ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
-        }));
+        }});
         env->WaitFor("follower GC acknowledgement", [&] { return !delayedFollowerGc.empty(); });
         UNIT_ASSERT_C(!env.GrabEdgeEvent<NFake::TEvDataCleaned>(TDuration::Seconds(1)),
             "Vacuum must wait for the follower to release its old parts");
@@ -3951,7 +3951,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Follower) {
         UNIT_ASSERT(appliedOnLeader > 0);
 
         TString data;
-        env.SendFollowerSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCheckRows(data)));
+        env.SendFollowerSync(new NFake::TEvExecute{new TTxCheckRows(data)});
         UNIT_ASSERT_VALUES_EQUAL(data,
             "Key 1 = Upsert value = Set key1value\n"
             "Key 2 = Upsert value = Set key2value\n");
@@ -4112,7 +4112,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Follower) {
         // Insert some test rows (without waiting for completion)
         ui32 lastLeaderStep = 0;
         for (i64 key = 1; key <= 5; ++key) {
-            env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxWriteRow(key, lastLeaderStep)));
+            env.SendSync(new NFake::TEvExecute{ new TTxWriteRow(key, lastLeaderStep) });
         }
 
         // Start another follower
@@ -4120,12 +4120,12 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Follower) {
         env.FireDummyFollower(1);
 
         // Add one more commit (follower step is only updated on rollup)
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxWriteRow(6, lastLeaderStep)));
+        env.SendSync(new NFake::TEvExecute{ new TTxWriteRow(6, lastLeaderStep) });
 
         // Wait for follower to sync with the last leader step
         while (true) {
             ui32 followerStep = 0;
-            env.SendFollowerSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCheckStep(followerStep)));
+            env.SendFollowerSync(new NFake::TEvExecute{ new TTxCheckStep(followerStep) });
             if (followerStep >= lastLeaderStep) {
                 break;
             }
@@ -4134,7 +4134,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Follower) {
         // Test read from follower
         {
             TString data;
-            env.SendFollowerSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCheckRows(data)));
+            env.SendFollowerSync(new NFake::TEvExecute{ new TTxCheckRows(data) });
             UNIT_ASSERT_VALUES_EQUAL(data,
                 "Key 1 = Upsert value = Set key1value\n"
                 "Key 2 = Upsert value = Set key2value\n"
@@ -4279,7 +4279,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Follower) {
 
         Cerr << "... spamming QueueScan transactions" << Endl;
         for (ui32 i = 0; i < 400; ++i) {
-            env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxQueueScan));
+            env.SendSync(new NFake::TEvExecute{ new TTxQueueScan });
             if (!blockedSnapshot.empty()) {
                 break;
             }
@@ -4323,12 +4323,12 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Follower) {
         Cerr << "... inserting rows" << Endl;
         env.SendSync(rows.MakeRows(10, 0, 10));
         Cerr << "... making snapshot" << Endl;
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxMakeSnapshot));
+        env.SendSync(new NFake::TEvExecute{ new TTxMakeSnapshot });
         Cerr << "... waiting for snapshot to complete" << Endl;
         auto evSnapshot = env.GrabEdgeEvent<TEvTestFlatTablet::TEvSnapshotComplete>();
         Cerr << "...borrowing snapshot" << Endl;
         TString snapBody;
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxBorrowSnapshot(snapBody, evSnapshot->Get()->SnapContext, env.Tablet + 1)));
+        env.SendSync(new NFake::TEvExecute{ new TTxBorrowSnapshot(snapBody, evSnapshot->Get()->SnapContext, env.Tablet + 1) });
 
         // Stop the source tablet
         Cerr << "... stopping the source tablet" << Endl;
@@ -4360,7 +4360,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Follower) {
                 }
                 return false;
             });
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxLoanSnapshot(snapBody)));
+        env.SendSync(new NFake::TEvExecute{ new TTxLoanSnapshot(snapBody) });
         env->WaitFor("blocked metadata", [&]{ return blockedMetadata.size() >= 1; });
 
         Cerr << "... starting follower" << Endl;
@@ -4407,7 +4407,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Follower) {
         env.SendSync(rows.MakeRows(10, 0, 10));
 
         Cerr << "...compacting table" << Endl;
-        env.SendSync(NActors::NewEvent<NFake::TEvCompact>(TRowsModel::TableId));
+        env.SendSync(new NFake::TEvCompact(TRowsModel::TableId));
         env.WaitFor<NFake::TEvCompacted>();
 
         Cerr << "... starting follower" << Endl;
@@ -4473,7 +4473,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Follower) {
         Cerr << "... unblocking promoted requests" << Endl;
         blockedLeaderRequests.Stop().Unblock();
         env.WaitForWakeUp();
-        env.SendAsync(NActors::NewEvent<TEvTestFlatTablet::TEvQueueScan>(rows.Rows()));
+        env.SendAsync(new TEvTestFlatTablet::TEvQueueScan(rows.Rows()));
         env.WaitFor<TEvTestFlatTablet::TEvScanFinished>();
     }
 
@@ -4552,14 +4552,14 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_RejectProbability) {
         env.SendSync(rows.MakeScheme(std::move(policy)));
 
         float rejectProbability;
-        env.SendSync(NActors::NewEvent<NFake::TEvCall>( [&](auto* executor, const auto& ctx) {
+        env.SendSync(new NFake::TEvCall{ [&](auto* executor, const auto& ctx) {
             // Write 64MB
             for (i64 key = 1; key <= 8; ++key) {
                 executor->Execute(new TTxWrite8MB(key), ctx);
             }
             rejectProbability = executor->GetRejectProbability();
             ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
-        } ));
+        } });
 
         UNIT_ASSERT_C(rejectProbability >= 1.0f, "unexpected reject probability: " << rejectProbability);
     }
@@ -4581,7 +4581,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_RejectProbability) {
 
         ui64 allocatedSize = 0;
         float rejectProbability;
-        env.SendSync(NActors::NewEvent<NFake::TEvCall>( [&](auto* executor, const auto& ctx) {
+        env.SendSync(new NFake::TEvCall{ [&](auto* executor, const auto& ctx) {
             for (i64 key = 1; allocatedSize <= lowWatermark; ++key) {
                 UNIT_ASSERT_C(ui64(key) <= lowWatermark / TTxWrite8MB::PayloadSize + 1,
                     "Allocated size did not reach the low watermark: " << allocatedSize);
@@ -4589,7 +4589,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_RejectProbability) {
             }
             rejectProbability = executor->GetRejectProbability();
             ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
-        } ));
+        } });
 
         UNIT_ASSERT_C(allocatedSize > lowWatermark && allocatedSize < highWatermark,
             "Allocated size " << allocatedSize << " must be between " << lowWatermark << " and " << highWatermark);
@@ -4614,7 +4614,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_RejectProbability) {
 
         ui64 allocatedSize = 0;
         float rejectProbability;
-        env.SendSync(NActors::NewEvent<NFake::TEvCall>( [&](auto* executor, const auto& ctx) {
+        env.SendSync(new NFake::TEvCall{ [&](auto* executor, const auto& ctx) {
             for (i64 key = 1; allocatedSize < targetSize; ++key) {
                 UNIT_ASSERT_C(ui64(key) <= targetSize / TTxWrite8MB::PayloadSize + 1,
                     "Allocated size did not reach the target: " << allocatedSize);
@@ -4622,7 +4622,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_RejectProbability) {
             }
             rejectProbability = executor->GetRejectProbability();
             ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
-        } ));
+        } });
 
         UNIT_ASSERT_C(allocatedSize >= targetSize && allocatedSize < lowWatermark,
             "Allocated size " << allocatedSize << " must remain below the low watermark " << lowWatermark);
@@ -4640,17 +4640,17 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_RejectProbability) {
 
         TIntrusivePtr<TCompactionPolicy> policy = new TCompactionPolicy;
 
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxMultiSchema(policy)));
+        env.SendSync(new NFake::TEvExecute{ new TTxMultiSchema(policy) });
 
         float rejectProbability;
-        env.SendSync(NActors::NewEvent<NFake::TEvCall>( [&](auto* executor, const auto& ctx) {
+        env.SendSync(new NFake::TEvCall{ [&](auto* executor, const auto& ctx) {
             // Write 64MB, but to multiple tables
             for (i64 key = 1; key <= 8; ++key) {
                 executor->Execute(new TTxWrite8MB(key, ui32(200 + key)), ctx);
             }
             rejectProbability = executor->GetRejectProbability();
             ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
-        } ));
+        } });
 
         UNIT_ASSERT_C(rejectProbability <= 0.0f,
                 "unexpected reject probability: " << rejectProbability);
@@ -4931,17 +4931,17 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Cold) {
 
         // Force a full compaction of a table
         Cerr << "...compacting" << Endl;
-        env.SendSync(NActors::NewEvent<NFake::TEvCompact>(TRowsModel::TableId));
+        env.SendSync(new NFake::TEvCompact(TRowsModel::TableId));
         Cerr << "...waiting until compacted" << Endl;
         env.WaitFor<NFake::TEvCompacted>();
 
         Cerr << "...making snapshot" << Endl;
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxMakeSnapshot));
+        env.SendSync(new NFake::TEvExecute{ new TTxMakeSnapshot });
         Cerr << "...waiting for snapshot to complete" << Endl;
         auto evSnapshot = env.GrabEdgeEvent<TEvTestFlatTablet::TEvSnapshotComplete>();
         Cerr << "...borrowing snapshot" << Endl;
         TString snapBody;
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxBorrowSnapshot(snapBody, evSnapshot->Get()->SnapContext, env.Tablet + 1)));
+        env.SendSync(new NFake::TEvExecute{ new TTxBorrowSnapshot(snapBody, evSnapshot->Get()->SnapContext, env.Tablet + 1) });
 
         // Stop the source tablet
         Cerr << "...stopping the source tablet" << Endl;
@@ -4959,15 +4959,15 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Cold) {
         // Init destination schema with a cold table flag enabled
         {
             TIntrusivePtr<TCompactionPolicy> policy = new TCompactionPolicy();
-            env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxInitColdSchema(std::move(policy))));
+            env.SendSync(new NFake::TEvExecute{ new TTxInitColdSchema(std::move(policy)) });
         }
 
         // Loan the source table
         Cerr << "...loaning snapshot" << Endl;
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxLoanSnapshot(snapBody)));
+        env.SendSync(new NFake::TEvExecute{ new TTxLoanSnapshot(snapBody) });
 
         Cerr << "...checking table only has cold parts" << Endl;
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCheckOnlyColdParts));
+        env.SendSync(new NFake::TEvExecute{ new TTxCheckOnlyColdParts });
 
         // We must see all 100 rows
         Cerr << "...starting scan" << Endl;
@@ -5013,12 +5013,12 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Cold) {
                 TWaitForFirstEvent<NSharedCache::TEvUpdated> updated(*env, [&](const auto& event) {
                     return event->GetRecipientRewrite() == loader;
                 });
-                env->Send(loader, env.Edge, NActors::NewEvent<NSharedCache::TEvUpdated>(), 0, true);
+                env->Send(loader, env.Edge, new NSharedCache::TEvUpdated(), 0, true);
                 updated.Wait(TDuration::Seconds(5));
             };
 
             const auto expectedStatus = cancel ? NTable::EStatus::Term : NTable::EStatus::Done;
-            env.SendAsync(NActors::NewEvent<TEvTestFlatTablet::TEvQueueScan>(rows.Rows(), false, false, expectedStatus));
+            env.SendAsync(new TEvTestFlatTablet::TEvQueueScan(rows.Rows(), false, false, expectedStatus));
             env->WaitFor("cold loader awaiting a metadata reply", [&] {
                 return !metadataReplies.empty();
             }, TDuration::Seconds(5));
@@ -5036,7 +5036,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Cold) {
             sendCacheUpdate(loader);
 
             if (cancel) {
-                env.SendSync(NActors::NewEvent<TEvTestFlatTablet::TEvCancelScan>());
+                env.SendSync(new TEvTestFlatTablet::TEvCancelScan());
             } else {
                 completions.Stop().Unblock();
                 env.WaitFor<TEvTestFlatTablet::TEvScanFinished>();
@@ -5076,11 +5076,11 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Cold) {
             env.WaitForWakeUp();
 
             Cerr << "...checking table only has cold parts" << Endl;
-            env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCheckOnlyColdParts), /* retry */ true);
+            env.SendSync(new NFake::TEvExecute{ new TTxCheckOnlyColdParts }, /* retry */ true);
 
             // We must see all 100 rows
             Cerr << "...starting scan" << Endl;
-            env.SendAsync(NActors::NewEvent<TEvTestFlatTablet::TEvQueueScan>(rows.Rows()));
+            env.SendAsync(new TEvTestFlatTablet::TEvQueueScan(rows.Rows()));
             env.WaitFor<TEvTestFlatTablet::TEvScanFinished>();
         }
 
@@ -5090,21 +5090,21 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Cold) {
 
         // We must see 50 rows
         Cerr << "...starting scan" << Endl;
-        env.SendAsync(NActors::NewEvent<TEvTestFlatTablet::TEvQueueScan>(50));
+        env.SendAsync(new TEvTestFlatTablet::TEvQueueScan(50));
         env.WaitFor<TEvTestFlatTablet::TEvScanFinished>();
 
         // Force a full compaction of a table
         Cerr << "...compacting" << Endl;
-        env.SendSync(NActors::NewEvent<NFake::TEvCompact>(TRowsModel::TableId));
+        env.SendSync(new NFake::TEvCompact(TRowsModel::TableId));
         Cerr << "...waiting until compacted" << Endl;
         env.WaitFor<NFake::TEvCompacted>();
 
         Cerr << "...checking table has no cold parts" << Endl;
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCheckNoColdParts));
+        env.SendSync(new NFake::TEvExecute{ new TTxCheckNoColdParts });
 
         // We must still see 50 rows
         Cerr << "...starting scan" << Endl;
-        env.SendAsync(NActors::NewEvent<TEvTestFlatTablet::TEvQueueScan>(50));
+        env.SendAsync(new TEvTestFlatTablet::TEvQueueScan(50));
         env.WaitFor<TEvTestFlatTablet::TEvScanFinished>();
 
         Cerr << "...restarting tablet after compaction" << Endl;
@@ -5116,11 +5116,11 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Cold) {
         env.WaitForWakeUp();
 
         Cerr << "...checking table has no cold parts" << Endl;
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCheckNoColdParts), /* retry */ true);
+        env.SendSync(new NFake::TEvExecute{ new TTxCheckNoColdParts }, /* retry */ true);
 
         // We must still see 50 rows
         Cerr << "...starting scan" << Endl;
-        env.SendAsync(NActors::NewEvent<TEvTestFlatTablet::TEvQueueScan>(50));
+        env.SendAsync(new TEvTestFlatTablet::TEvQueueScan(50));
         env.WaitFor<TEvTestFlatTablet::TEvScanFinished>();
     }
 }
@@ -5481,26 +5481,26 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_LongTx) {
 
         env.FireDummyTablet(ui32(NFake::TDummy::EFlg::Comp));
 
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxInitSchema));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxWriteRow<ValueColumnId>(1, "foo")));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxWriteRow<Value2ColumnId>(2, "bar")));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxWriteRow<ValueColumnId>(3, "abc", 123)));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxWriteRow<Value2ColumnId>(1, "def", 123)));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxWriteRow<Value2ColumnId>(2, "ghi", 123)));
+        env.SendSync(new NFake::TEvExecute{ new TTxInitSchema });
+        env.SendSync(new NFake::TEvExecute{ new TTxWriteRow<ValueColumnId>(1, "foo") });
+        env.SendSync(new NFake::TEvExecute{ new TTxWriteRow<Value2ColumnId>(2, "bar") });
+        env.SendSync(new NFake::TEvExecute{ new TTxWriteRow<ValueColumnId>(3, "abc", 123) });
+        env.SendSync(new NFake::TEvExecute{ new TTxWriteRow<Value2ColumnId>(1, "def", 123) });
+        env.SendSync(new NFake::TEvExecute{ new TTxWriteRow<Value2ColumnId>(2, "ghi", 123) });
 
         {
             TString data;
-            env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCheckRows(data)));
+            env.SendSync(new NFake::TEvExecute{ new TTxCheckRows(data) });
             UNIT_ASSERT_VALUES_EQUAL(data,
                 "Key 1 = Upsert value = Set foo value2 = Empty NULL\n"
                 "Key 2 = Upsert value = Empty NULL value2 = Set bar\n");
         }
 
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCommitLongTx(123)));
+        env.SendSync(new NFake::TEvExecute{ new TTxCommitLongTx(123) });
 
         {
             TString data;
-            env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCheckRows(data)));
+            env.SendSync(new NFake::TEvExecute{ new TTxCheckRows(data) });
             UNIT_ASSERT_VALUES_EQUAL(data,
                 "Key 1 = Upsert value = Set foo value2 = Set def\n"
                 "Key 2 = Upsert value = Empty NULL value2 = Set ghi\n"
@@ -5517,32 +5517,32 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_LongTx) {
 
         env.FireDummyTablet(ui32(NFake::TDummy::EFlg::Comp));
 
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxInitSchema));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxWriteRow<ValueColumnId>(1, "foo")));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxWriteRow<Value2ColumnId>(2, "bar")));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxWriteRow<ValueColumnId>(3, "abc", 123)));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxWriteRow<Value2ColumnId>(1, "def", 123)));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxWriteRow<Value2ColumnId>(2, "ghi", 123)));
+        env.SendSync(new NFake::TEvExecute{ new TTxInitSchema });
+        env.SendSync(new NFake::TEvExecute{ new TTxWriteRow<ValueColumnId>(1, "foo") });
+        env.SendSync(new NFake::TEvExecute{ new TTxWriteRow<Value2ColumnId>(2, "bar") });
+        env.SendSync(new NFake::TEvExecute{ new TTxWriteRow<ValueColumnId>(3, "abc", 123) });
+        env.SendSync(new NFake::TEvExecute{ new TTxWriteRow<Value2ColumnId>(1, "def", 123) });
+        env.SendSync(new NFake::TEvExecute{ new TTxWriteRow<Value2ColumnId>(2, "ghi", 123) });
 
         // Force a full compaction of a table
         Cerr << "...compacting" << Endl;
-        env.SendSync(NActors::NewEvent<NFake::TEvCompact>(TableId));
+        env.SendSync(new NFake::TEvCompact(TableId));
         Cerr << "...waiting until compacted" << Endl;
         env.WaitFor<NFake::TEvCompacted>();
 
         {
             TString data;
-            env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCheckRows(data)));
+            env.SendSync(new NFake::TEvExecute{ new TTxCheckRows(data) });
             UNIT_ASSERT_VALUES_EQUAL(data,
                 "Key 1 = Upsert value = Set foo value2 = Empty NULL\n"
                 "Key 2 = Upsert value = Empty NULL value2 = Set bar\n");
         }
 
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCommitLongTx(123)));
+        env.SendSync(new NFake::TEvExecute{ new TTxCommitLongTx(123) });
 
         {
             TString data;
-            env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCheckRows(data)));
+            env.SendSync(new NFake::TEvExecute{ new TTxCheckRows(data) });
             UNIT_ASSERT_VALUES_EQUAL(data,
                 "Key 1 = Upsert value = Set foo value2 = Set def\n"
                 "Key 2 = Upsert value = Empty NULL value2 = Set ghi\n"
@@ -5551,13 +5551,13 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_LongTx) {
 
         // Force a full compaction of a table
         Cerr << "...compacting" << Endl;
-        env.SendSync(NActors::NewEvent<NFake::TEvCompact>(TableId));
+        env.SendSync(new NFake::TEvCompact(TableId));
         Cerr << "...waiting until compacted" << Endl;
         env.WaitFor<NFake::TEvCompacted>();
 
         {
             TString data;
-            env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCheckRows(data)));
+            env.SendSync(new NFake::TEvExecute{ new TTxCheckRows(data) });
             UNIT_ASSERT_VALUES_EQUAL(data,
                 "Key 1 = Upsert value = Set foo value2 = Set def\n"
                 "Key 2 = Upsert value = Empty NULL value2 = Set ghi\n"
@@ -5574,17 +5574,17 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_LongTx) {
 
         env.FireDummyTablet(ui32(NFake::TDummy::EFlg::Comp));
 
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxInitSchema));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxWriteRow<ValueColumnId>(1, "foo")));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxWriteRow<Value2ColumnId>(2, "bar")));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxWriteRow<ValueColumnId>(3, "abc", 123)));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxWriteRow<Value2ColumnId>(1, "def", 123)));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxWriteRow<Value2ColumnId>(2, "ghi", 123)));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCommitLongTx(123)));
+        env.SendSync(new NFake::TEvExecute{ new TTxInitSchema });
+        env.SendSync(new NFake::TEvExecute{ new TTxWriteRow<ValueColumnId>(1, "foo") });
+        env.SendSync(new NFake::TEvExecute{ new TTxWriteRow<Value2ColumnId>(2, "bar") });
+        env.SendSync(new NFake::TEvExecute{ new TTxWriteRow<ValueColumnId>(3, "abc", 123) });
+        env.SendSync(new NFake::TEvExecute{ new TTxWriteRow<Value2ColumnId>(1, "def", 123) });
+        env.SendSync(new NFake::TEvExecute{ new TTxWriteRow<Value2ColumnId>(2, "ghi", 123) });
+        env.SendSync(new NFake::TEvExecute{ new TTxCommitLongTx(123) });
 
         {
             TString data;
-            env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCheckRows(data)));
+            env.SendSync(new NFake::TEvExecute{ new TTxCheckRows(data) });
             UNIT_ASSERT_VALUES_EQUAL(data,
                 "Key 1 = Upsert value = Set foo value2 = Set def\n"
                 "Key 2 = Upsert value = Empty NULL value2 = Set ghi\n"
@@ -5593,13 +5593,13 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_LongTx) {
 
         // Force a full compaction of a table
         Cerr << "...compacting" << Endl;
-        env.SendSync(NActors::NewEvent<NFake::TEvCompact>(TableId));
+        env.SendSync(new NFake::TEvCompact(TableId));
         Cerr << "...waiting until compacted" << Endl;
         env.WaitFor<NFake::TEvCompacted>();
 
         {
             TString data;
-            env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCheckRows(data)));
+            env.SendSync(new NFake::TEvExecute{ new TTxCheckRows(data) });
             UNIT_ASSERT_VALUES_EQUAL(data,
                 "Key 1 = Upsert value = Set foo value2 = Set def\n"
                 "Key 2 = Upsert value = Empty NULL value2 = Set ghi\n"
@@ -5619,32 +5619,32 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_LongTx) {
         });
         env.WaitForWakeUp();
 
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxInitSchema));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxWriteRow<ValueColumnId>(1, "foo")));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxWriteRow<Value2ColumnId>(2, "bar")));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxWriteRow<ValueColumnId>(3, "abc", 123)));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxWriteRow<Value2ColumnId>(1, "def", 123)));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxWriteRow<Value2ColumnId>(2, "ghi", 123)));
+        env.SendSync(new NFake::TEvExecute{ new TTxInitSchema });
+        env.SendSync(new NFake::TEvExecute{ new TTxWriteRow<ValueColumnId>(1, "foo") });
+        env.SendSync(new NFake::TEvExecute{ new TTxWriteRow<Value2ColumnId>(2, "bar") });
+        env.SendSync(new NFake::TEvExecute{ new TTxWriteRow<ValueColumnId>(3, "abc", 123) });
+        env.SendSync(new NFake::TEvExecute{ new TTxWriteRow<Value2ColumnId>(1, "def", 123) });
+        env.SendSync(new NFake::TEvExecute{ new TTxWriteRow<Value2ColumnId>(2, "ghi", 123) });
 
         // Force a mem table compaction
         Cerr << "...compacting" << Endl;
-        env.SendSync(NActors::NewEvent<NFake::TEvCompact>(TableId, true));
+        env.SendSync(new NFake::TEvCompact(TableId, true));
         Cerr << "...waiting until compacted" << Endl;
         env.WaitFor<NFake::TEvCompacted>();
 
         {
             TString data;
-            env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCheckRows(data)));
+            env.SendSync(new NFake::TEvExecute{ new TTxCheckRows(data) });
             UNIT_ASSERT_VALUES_EQUAL(data,
                 "Key 1 = Upsert value = Set foo value2 = Empty NULL\n"
                 "Key 2 = Upsert value = Empty NULL value2 = Set bar\n");
         }
 
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCommitLongTx(123)));
+        env.SendSync(new NFake::TEvExecute{ new TTxCommitLongTx(123) });
 
         {
             TString data;
-            env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCheckRows(data)));
+            env.SendSync(new NFake::TEvExecute{ new TTxCheckRows(data) });
             UNIT_ASSERT_VALUES_EQUAL(data,
                 "Key 1 = Upsert value = Set foo value2 = Set def\n"
                 "Key 2 = Upsert value = Empty NULL value2 = Set ghi\n"
@@ -5653,13 +5653,13 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_LongTx) {
 
         // Force a mem table compaction
         Cerr << "...compacting" << Endl;
-        env.SendSync(NActors::NewEvent<NFake::TEvCompact>(TableId, true));
+        env.SendSync(new NFake::TEvCompact(TableId, true));
         Cerr << "...waiting until compacted" << Endl;
         env.WaitFor<NFake::TEvCompacted>();
 
         {
             TString data;
-            env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCheckRows(data)));
+            env.SendSync(new NFake::TEvExecute{ new TTxCheckRows(data) });
             UNIT_ASSERT_VALUES_EQUAL(data,
                 "Key 1 = Upsert value = Set foo value2 = Set def\n"
                 "Key 2 = Upsert value = Empty NULL value2 = Set ghi\n"
@@ -5676,7 +5676,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_LongTx) {
 
         {
             TString data;
-            env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCheckRows(data)), /* retry */ true);
+            env.SendSync(new NFake::TEvExecute{ new TTxCheckRows(data) }, /* retry */ true);
             UNIT_ASSERT_VALUES_EQUAL(data,
                 "Key 1 = Upsert value = Set foo value2 = Set def\n"
                 "Key 2 = Upsert value = Empty NULL value2 = Set ghi\n"
@@ -5696,19 +5696,19 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_LongTx) {
         });
         env.WaitForWakeUp();
 
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxInitSchema));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxWriteRow<ValueColumnId>(1, "foo")));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxWriteRow<Value2ColumnId>(2, "bar")));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxWriteRow<ValueColumnId>(3, "abc", 123)));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxWriteRow<Value2ColumnId>(1, "def", 123)));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxWriteRow<ValueColumnId>(2, "ghi", 123)));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxWriteRow<ValueColumnId>(1, "xyz", 234)));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxWriteRow<ValueColumnId>(1, "jkl", 123)));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxWriteRow<Value2ColumnId>(2, "mno", 123)));
+        env.SendSync(new NFake::TEvExecute{ new TTxInitSchema });
+        env.SendSync(new NFake::TEvExecute{ new TTxWriteRow<ValueColumnId>(1, "foo") });
+        env.SendSync(new NFake::TEvExecute{ new TTxWriteRow<Value2ColumnId>(2, "bar") });
+        env.SendSync(new NFake::TEvExecute{ new TTxWriteRow<ValueColumnId>(3, "abc", 123) });
+        env.SendSync(new NFake::TEvExecute{ new TTxWriteRow<Value2ColumnId>(1, "def", 123) });
+        env.SendSync(new NFake::TEvExecute{ new TTxWriteRow<ValueColumnId>(2, "ghi", 123) });
+        env.SendSync(new NFake::TEvExecute{ new TTxWriteRow<ValueColumnId>(1, "xyz", 234) });
+        env.SendSync(new NFake::TEvExecute{ new TTxWriteRow<ValueColumnId>(1, "jkl", 123) });
+        env.SendSync(new NFake::TEvExecute{ new TTxWriteRow<Value2ColumnId>(2, "mno", 123) });
 
         {
             TString data;
-            env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCheckRowsUncommitted(data)));
+            env.SendSync(new NFake::TEvExecute{ new TTxCheckRowsUncommitted(data) });
             UNIT_ASSERT_VALUES_EQUAL(data,
                 "Key 1 = Upsert value = Set jkl value2 = Empty NULL txId 123\n"
                 "Key 1 = Upsert value = Set xyz value2 = Empty NULL txId 234\n"
@@ -5722,13 +5722,13 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_LongTx) {
 
         // Force a mem table compaction
         Cerr << "...compacting" << Endl;
-        env.SendSync(NActors::NewEvent<NFake::TEvCompact>(TableId, true));
+        env.SendSync(new NFake::TEvCompact(TableId, true));
         Cerr << "...waiting until compacted" << Endl;
         env.WaitFor<NFake::TEvCompacted>();
 
         {
             TString data;
-            env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCheckRowsUncommitted(data)));
+            env.SendSync(new NFake::TEvExecute{ new TTxCheckRowsUncommitted(data) });
             UNIT_ASSERT_VALUES_EQUAL(data,
                 "Key 1 = Upsert value = Set jkl value2 = Set def txId 123\n"
                 "Key 1 = Upsert value = Set xyz value2 = Empty NULL txId 234\n"
@@ -5750,20 +5750,20 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_LongTx) {
         });
         env.WaitForWakeUp();
 
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxInitSchema));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxWriteRow<ValueColumnId>(1, "foo")));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxWriteRow<ValueColumnId>(1, "aaa", 123)));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxWriteRow<Value2ColumnId>(1, "bbb", 123, 5)));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxWriteRow<ValueColumnId>(1, "ccc", 123, 5)));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxWriteRow<Value2ColumnId>(1, "ddd", 123, 7)));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxWriteRow<ValueColumnId>(2, "eee", 123, 7)));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxWriteRow<ValueColumnId>(2, "fff", 234, 3)));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxWriteRow<ValueColumnId>(3, "qqq", 123, 11)));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxWriteRow<ValueColumnId>(3, "www", 123, 11)));
+        env.SendSync(new NFake::TEvExecute{ new TTxInitSchema });
+        env.SendSync(new NFake::TEvExecute{ new TTxWriteRow<ValueColumnId>(1, "foo") });
+        env.SendSync(new NFake::TEvExecute{ new TTxWriteRow<ValueColumnId>(1, "aaa", 123) });
+        env.SendSync(new NFake::TEvExecute{ new TTxWriteRow<Value2ColumnId>(1, "bbb", 123, 5) });
+        env.SendSync(new NFake::TEvExecute{ new TTxWriteRow<ValueColumnId>(1, "ccc", 123, 5) });
+        env.SendSync(new NFake::TEvExecute{ new TTxWriteRow<Value2ColumnId>(1, "ddd", 123, 7) });
+        env.SendSync(new NFake::TEvExecute{ new TTxWriteRow<ValueColumnId>(2, "eee", 123, 7) });
+        env.SendSync(new NFake::TEvExecute{ new TTxWriteRow<ValueColumnId>(2, "fff", 234, 3) });
+        env.SendSync(new NFake::TEvExecute{ new TTxWriteRow<ValueColumnId>(3, "qqq", 123, 11) });
+        env.SendSync(new NFake::TEvExecute{ new TTxWriteRow<ValueColumnId>(3, "www", 123, 11) });
 
         {
             TString data;
-            env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCheckRowsUncommitted(data)));
+            env.SendSync(new NFake::TEvExecute{ new TTxCheckRowsUncommitted(data) });
             UNIT_ASSERT_VALUES_EQUAL(data,
                 "Key 1 = Upsert value = Empty NULL value2 = Set ddd txId 123 savepointSeqNum 7\n"
                 "Key 1 = Upsert value = Set ccc value2 = Empty NULL txId 123 savepointSeqNum 5\n"
@@ -5788,22 +5788,22 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_LongTx) {
             "Key 3 = Upsert value = Set www value2 = Empty NULL txId 123 savepointSeqNum 11\n";
 
         Cerr << "...compacting mem table" << Endl;
-        env.SendSync(NActors::NewEvent<NFake::TEvCompact>(TableId, true));
+        env.SendSync(new NFake::TEvCompact(TableId, true));
         env.WaitFor<NFake::TEvCompacted>();
 
         {
             TString data;
-            env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCheckRowsUncommitted(data)));
+            env.SendSync(new NFake::TEvExecute{ new TTxCheckRowsUncommitted(data) });
             UNIT_ASSERT_VALUES_EQUAL(data, compacted);
         }
 
         Cerr << "...compacting parts" << Endl;
-        env.SendSync(NActors::NewEvent<NFake::TEvCompact>(TableId));
+        env.SendSync(new NFake::TEvCompact(TableId));
         env.WaitFor<NFake::TEvCompacted>();
 
         {
             TString data;
-            env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCheckRowsUncommitted(data)));
+            env.SendSync(new NFake::TEvExecute{ new TTxCheckRowsUncommitted(data) });
             UNIT_ASSERT_VALUES_EQUAL(data, compacted);
         }
 
@@ -5817,16 +5817,16 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_LongTx) {
 
         {
             TString data;
-            env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCheckRowsUncommitted(data)), /* retry */ true);
+            env.SendSync(new NFake::TEvExecute{ new TTxCheckRowsUncommitted(data) }, /* retry */ true);
             UNIT_ASSERT_VALUES_EQUAL(data, compacted);
         }
 
         // Savepoint seq nums don't affect how deltas are committed
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCommitLongTx(123)));
+        env.SendSync(new NFake::TEvExecute{ new TTxCommitLongTx(123) });
 
         {
             TString data;
-            env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCheckRows(data)));
+            env.SendSync(new NFake::TEvExecute{ new TTxCheckRows(data) });
             UNIT_ASSERT_VALUES_EQUAL(data,
                 "Key 1 = Upsert value = Set ccc value2 = Set ddd\n"
                 "Key 2 = Upsert value = Set eee value2 = Empty NULL\n"
@@ -5840,24 +5840,24 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_LongTx) {
             return new TTestFlatTablet(env.Edge, tablet, info);
         });
         env.WaitForWakeUp();
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxInitSchema));
+        env.SendSync(new NFake::TEvExecute{ new TTxInitSchema });
 
         constexpr ui64 txA = 123;
         constexpr ui64 txB = 234;
         // Newest first, the first compaction sees A2, B1, A1 for key 1
         // and B2, A1, B1 for key 2.
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxWriteRow<ValueColumnId>(1, "a1", txA, 1)));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxWriteRow<ValueColumnId>(2, "b1", txB, 1)));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxWriteRow<Value2ColumnId>(1, "b1", txB, 1)));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxWriteRow<Value2ColumnId>(2, "a1", txA, 1)));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxWriteRow<Value2ColumnId>(1, "a2", txA, 2)));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxWriteRow<Value2ColumnId>(2, "b2", txB, 2)));
+        env.SendSync(new NFake::TEvExecute{ new TTxWriteRow<ValueColumnId>(1, "a1", txA, 1) });
+        env.SendSync(new NFake::TEvExecute{ new TTxWriteRow<ValueColumnId>(2, "b1", txB, 1) });
+        env.SendSync(new NFake::TEvExecute{ new TTxWriteRow<Value2ColumnId>(1, "b1", txB, 1) });
+        env.SendSync(new NFake::TEvExecute{ new TTxWriteRow<Value2ColumnId>(2, "a1", txA, 1) });
+        env.SendSync(new NFake::TEvExecute{ new TTxWriteRow<Value2ColumnId>(1, "a2", txA, 2) });
+        env.SendSync(new NFake::TEvExecute{ new TTxWriteRow<Value2ColumnId>(2, "b2", txB, 2) });
 
-        env.SendSync(NActors::NewEvent<NFake::TEvCompact>(TableId));
+        env.SendSync(new NFake::TEvCompact(TableId));
         env.WaitFor<NFake::TEvCompacted>();
 
         TString data;
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCheckRowsUncommitted(data)));
+        env.SendSync(new NFake::TEvExecute{ new TTxCheckRowsUncommitted(data) });
         UNIT_ASSERT_VALUES_EQUAL(data,
             "Key 1 = Upsert value = Empty NULL value2 = Set a2 txId 123 savepointSeqNum 2\n"
             "Key 1 = Upsert value = Empty NULL value2 = Set b1 txId 234 savepointSeqNum 1\n"
@@ -5867,10 +5867,10 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_LongTx) {
             "Key 2 = Upsert value = Set b1 value2 = Empty NULL txId 234 savepointSeqNum 1\n");
 
         // A conflicts with B. Once B commits, only B's writes are visible.
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCommitLongTx(txB, {1, 10})));
-        env.SendSync(NActors::NewEvent<NFake::TEvCompact>(TableId));
+        env.SendSync(new NFake::TEvExecute{ new TTxCommitLongTx(txB, {1, 10}) });
+        env.SendSync(new NFake::TEvCompact(TableId));
         env.WaitFor<NFake::TEvCompacted>();
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCheckRows(data)));
+        env.SendSync(new NFake::TEvExecute{ new TTxCheckRows(data) });
         UNIT_ASSERT_VALUES_EQUAL(data,
             "Key 1 = Upsert value = Empty NULL value2 = Set b1\n"
             "Key 2 = Upsert value = Set b1 value2 = Set b2\n");
@@ -5887,33 +5887,33 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_LongTx) {
         });
         env.WaitForWakeUp();
 
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxInitSchema));
+        env.SendSync(new NFake::TEvExecute{ new TTxInitSchema });
 
         // The first part
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxWriteRow<Value2ColumnId>(1, "ppp", 123, 5)));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxWriteRow<ValueColumnId>(1, "qqq", 123, 11)));
+        env.SendSync(new NFake::TEvExecute{ new TTxWriteRow<Value2ColumnId>(1, "ppp", 123, 5) });
+        env.SendSync(new NFake::TEvExecute{ new TTxWriteRow<ValueColumnId>(1, "qqq", 123, 11) });
 
         Cerr << "...compacting mem table into the first part" << Endl;
-        env.SendSync(NActors::NewEvent<NFake::TEvCompact>(TableId, true));
+        env.SendSync(new NFake::TEvCompact(TableId, true));
         env.WaitFor<NFake::TEvCompacted>();
 
         {
             TString data;
-            env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCheckRowsUncommitted(data)));
+            env.SendSync(new NFake::TEvExecute{ new TTxCheckRowsUncommitted(data) });
             UNIT_ASSERT_VALUES_EQUAL(data,
                 "Key 1 = Upsert value = Set qqq value2 = Empty NULL txId 123 savepointSeqNum 11\n"
                 "Key 1 = Upsert value = Empty NULL value2 = Set ppp txId 123 savepointSeqNum 5\n");
         }
 
         // The mem table
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxWriteRow<ValueColumnId>(1, "www", 123, 11)));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxWriteRow<Value2ColumnId>(1, "xxx", 123, 11)));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxWriteRow<ValueColumnId>(1, "zzz", 123, 12)));
+        env.SendSync(new NFake::TEvExecute{ new TTxWriteRow<ValueColumnId>(1, "www", 123, 11) });
+        env.SendSync(new NFake::TEvExecute{ new TTxWriteRow<Value2ColumnId>(1, "xxx", 123, 11) });
+        env.SendSync(new NFake::TEvExecute{ new TTxWriteRow<ValueColumnId>(1, "zzz", 123, 12) });
 
         {
             // Mem table deltas first, then deltas of the first part
             TString data;
-            env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCheckRowsUncommitted(data)));
+            env.SendSync(new NFake::TEvExecute{ new TTxCheckRowsUncommitted(data) });
             UNIT_ASSERT_VALUES_EQUAL(data,
                 "Key 1 = Upsert value = Set zzz value2 = Empty NULL txId 123 savepointSeqNum 12\n"
                 "Key 1 = Upsert value = Empty NULL value2 = Set xxx txId 123 savepointSeqNum 11\n"
@@ -5932,22 +5932,22 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_LongTx) {
             "Key 1 = Upsert value = Empty NULL value2 = Set ppp txId 123 savepointSeqNum 5\n";
 
         Cerr << "...compacting mem table together with the first part" << Endl;
-        env.SendSync(NActors::NewEvent<NFake::TEvCompact>(TableId, true));
+        env.SendSync(new NFake::TEvCompact(TableId, true));
         env.WaitFor<NFake::TEvCompacted>();
 
         {
             TString data;
-            env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCheckRowsUncommitted(data)));
+            env.SendSync(new NFake::TEvExecute{ new TTxCheckRowsUncommitted(data) });
             UNIT_ASSERT_VALUES_EQUAL(data, compacted);
         }
 
         Cerr << "...compacting parts" << Endl;
-        env.SendSync(NActors::NewEvent<NFake::TEvCompact>(TableId));
+        env.SendSync(new NFake::TEvCompact(TableId));
         env.WaitFor<NFake::TEvCompacted>();
 
         {
             TString data;
-            env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCheckRowsUncommitted(data)));
+            env.SendSync(new NFake::TEvExecute{ new TTxCheckRowsUncommitted(data) });
             UNIT_ASSERT_VALUES_EQUAL(data, compacted);
         }
 
@@ -5961,15 +5961,15 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_LongTx) {
 
         {
             TString data;
-            env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCheckRowsUncommitted(data)), /* retry */ true);
+            env.SendSync(new NFake::TEvExecute{ new TTxCheckRowsUncommitted(data) }, /* retry */ true);
             UNIT_ASSERT_VALUES_EQUAL(data, compacted);
         }
 
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCommitLongTx(123)));
+        env.SendSync(new NFake::TEvExecute{ new TTxCommitLongTx(123) });
 
         {
             TString data;
-            env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCheckRows(data)));
+            env.SendSync(new NFake::TEvExecute{ new TTxCheckRows(data) });
             UNIT_ASSERT_VALUES_EQUAL(data,
                 "Key 1 = Upsert value = Set zzz value2 = Set xxx\n");
         }
@@ -5987,32 +5987,32 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_LongTx) {
         });
         env.WaitForWakeUp();
 
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxInitSchema));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxWriteRow<ValueColumnId>(1, "foo")));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxWriteRow<Value2ColumnId>(2, "bar")));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxWriteRow<ValueColumnId>(3, "abc", 123)));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxWriteRow<Value2ColumnId>(1, "def", 123)));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxWriteRow<Value2ColumnId>(2, "ghi", 234)));
+        env.SendSync(new NFake::TEvExecute{ new TTxInitSchema });
+        env.SendSync(new NFake::TEvExecute{ new TTxWriteRow<ValueColumnId>(1, "foo") });
+        env.SendSync(new NFake::TEvExecute{ new TTxWriteRow<Value2ColumnId>(2, "bar") });
+        env.SendSync(new NFake::TEvExecute{ new TTxWriteRow<ValueColumnId>(3, "abc", 123) });
+        env.SendSync(new NFake::TEvExecute{ new TTxWriteRow<Value2ColumnId>(1, "def", 123) });
+        env.SendSync(new NFake::TEvExecute{ new TTxWriteRow<Value2ColumnId>(2, "ghi", 234) });
 
         // Force a mem table compaction
         Cerr << "...compacting" << Endl;
-        env.SendSync(NActors::NewEvent<NFake::TEvCompact>(TableId, true));
+        env.SendSync(new NFake::TEvCompact(TableId, true));
         Cerr << "...waiting until compacted" << Endl;
         env.WaitFor<NFake::TEvCompacted>();
 
         {
             TString data;
-            env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCheckRows(data)));
+            env.SendSync(new NFake::TEvExecute{ new TTxCheckRows(data) });
             UNIT_ASSERT_VALUES_EQUAL(data,
                 "Key 1 = Upsert value = Set foo value2 = Empty NULL\n"
                 "Key 2 = Upsert value = Empty NULL value2 = Set bar\n");
         }
 
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCommitLongTx(123)));
+        env.SendSync(new NFake::TEvExecute{ new TTxCommitLongTx(123) });
 
         {
             TString data;
-            env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCheckRows(data)));
+            env.SendSync(new NFake::TEvExecute{ new TTxCheckRows(data) });
             UNIT_ASSERT_VALUES_EQUAL(data,
                 "Key 1 = Upsert value = Set foo value2 = Set def\n"
                 "Key 2 = Upsert value = Empty NULL value2 = Set bar\n"
@@ -6024,18 +6024,18 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_LongTx) {
             TVector<THolder<NTabletFlatExecutor::ITransaction>> txs;
             txs.emplace_back(new TTxMakeSnapshot);
             txs.emplace_back(new TTxCommitLongTx(234));
-            env.SendAsync(NActors::NewEvent<NFake::TEvExecute>(std::move(txs)));
+            env.SendAsync(new NFake::TEvExecute{ std::move(txs) });
         }
         env.WaitForWakeUp(2);
         Cerr << "...waiting for snapshot to complete" << Endl;
         auto evSnapshot = env.GrabEdgeEvent<TEvTestFlatTablet::TEvSnapshotComplete>();
         Cerr << "...borrowing snapshot" << Endl;
         TString snapBody;
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxBorrowSnapshot(snapBody, evSnapshot->Get()->SnapContext, env.Tablet + 1)));
+        env.SendSync(new NFake::TEvExecute{ new TTxBorrowSnapshot(snapBody, evSnapshot->Get()->SnapContext, env.Tablet + 1) });
 
         {
             TString data;
-            env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCheckRows(data)));
+            env.SendSync(new NFake::TEvExecute{ new TTxCheckRows(data) });
             UNIT_ASSERT_VALUES_EQUAL(data,
                 "Key 1 = Upsert value = Set foo value2 = Set def\n"
                 "Key 2 = Upsert value = Empty NULL value2 = Set ghi\n"
@@ -6056,26 +6056,26 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_LongTx) {
         env.WaitForWakeUp();
 
         Cerr << "...initializing destination schema" << Endl;
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxInitSchema));
+        env.SendSync(new NFake::TEvExecute{ new TTxInitSchema });
 
         // Loan the source table
         Cerr << "...loaning snapshot" << Endl;
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxLoanSnapshot(snapBody)));
+        env.SendSync(new NFake::TEvExecute{ new TTxLoanSnapshot(snapBody) });
 
         {
             TString data;
-            env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCheckRows(data)));
+            env.SendSync(new NFake::TEvExecute{ new TTxCheckRows(data) });
             UNIT_ASSERT_VALUES_EQUAL(data,
                 "Key 1 = Upsert value = Set foo value2 = Set def\n"
                 "Key 2 = Upsert value = Empty NULL value2 = Set bar\n"
                 "Key 3 = Upsert value = Set abc value2 = Empty NULL\n");
         }
 
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCommitLongTx(234)));
+        env.SendSync(new NFake::TEvExecute{ new TTxCommitLongTx(234) });
 
         {
             TString data;
-            env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCheckRows(data)));
+            env.SendSync(new NFake::TEvExecute{ new TTxCheckRows(data) });
             UNIT_ASSERT_VALUES_EQUAL(data,
                 "Key 1 = Upsert value = Set foo value2 = Set def\n"
                 "Key 2 = Upsert value = Empty NULL value2 = Set ghi\n"
@@ -6092,7 +6092,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_LongTx) {
 
         {
             TString data;
-            env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCheckRows(data)), /* retry */ true);
+            env.SendSync(new NFake::TEvExecute{ new TTxCheckRows(data) }, /* retry */ true);
             UNIT_ASSERT_VALUES_EQUAL(data,
                 "Key 1 = Upsert value = Set foo value2 = Set def\n"
                 "Key 2 = Upsert value = Empty NULL value2 = Set ghi\n"
@@ -6110,7 +6110,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_LongTx) {
 
         {
             TString data;
-            env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCheckRows(data)), /* retry */ true);
+            env.SendSync(new NFake::TEvExecute{ new TTxCheckRows(data) }, /* retry */ true);
             UNIT_ASSERT_VALUES_EQUAL(data,
                 "Key 1 = Upsert value = Set foo value2 = Set def\n"
                 "Key 2 = Upsert value = Empty NULL value2 = Set ghi\n"
@@ -6126,17 +6126,17 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_LongTx) {
 
         env.FireDummyTablet(ui32(NFake::TDummy::EFlg::Comp));
 
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxInitSchema));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxWriteRow<ValueColumnId>(1, "foo")));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxWriteRow<Value2ColumnId>(2, "bar")));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxWriteRow<ValueColumnId>(3, "abc", 123)));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxWriteRow<Value2ColumnId>(1, "def", 123)));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxWriteRow<Value2ColumnId>(2, "ghi", 123)));
+        env.SendSync(new NFake::TEvExecute{ new TTxInitSchema });
+        env.SendSync(new NFake::TEvExecute{ new TTxWriteRow<ValueColumnId>(1, "foo") });
+        env.SendSync(new NFake::TEvExecute{ new TTxWriteRow<Value2ColumnId>(2, "bar") });
+        env.SendSync(new NFake::TEvExecute{ new TTxWriteRow<ValueColumnId>(3, "abc", 123) });
+        env.SendSync(new NFake::TEvExecute{ new TTxWriteRow<Value2ColumnId>(1, "def", 123) });
+        env.SendSync(new NFake::TEvExecute{ new TTxWriteRow<Value2ColumnId>(2, "ghi", 123) });
 
         // We should see our own uncommitted changes
         {
             TString data;
-            env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCheckRowsReadTx(data, 123)));
+            env.SendSync(new NFake::TEvExecute{ new TTxCheckRowsReadTx(data, 123) });
             UNIT_ASSERT_VALUES_EQUAL(data,
                 "Key 1 = Upsert value = Set foo value2 = Set def\n"
                 "Key 2 = Upsert value = Empty NULL value2 = Set ghi\n"
@@ -6146,18 +6146,18 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_LongTx) {
         // Others shouldn't see these changes yet
         {
             TString data;
-            env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCheckRows(data)));
+            env.SendSync(new NFake::TEvExecute{ new TTxCheckRows(data) });
             UNIT_ASSERT_VALUES_EQUAL(data,
                 "Key 1 = Upsert value = Set foo value2 = Empty NULL\n"
                 "Key 2 = Upsert value = Empty NULL value2 = Set bar\n");
         }
 
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCommitLongTx(123)));
+        env.SendSync(new NFake::TEvExecute{ new TTxCommitLongTx(123) });
 
         // Once committed everyone will see these changes
         {
             TString data;
-            env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCheckRows(data)));
+            env.SendSync(new NFake::TEvExecute{ new TTxCheckRows(data) });
             UNIT_ASSERT_VALUES_EQUAL(data,
                 "Key 1 = Upsert value = Set foo value2 = Set def\n"
                 "Key 2 = Upsert value = Empty NULL value2 = Set ghi\n"
@@ -6176,35 +6176,35 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_LongTx) {
         });
         env.WaitForWakeUp();
 
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxInitSchema));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxWriteRow<ValueColumnId>(1, "foo", 123)));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCommitLongTx(123)));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxWaitCompleted()));
+        env.SendSync(new NFake::TEvExecute{ new TTxInitSchema });
+        env.SendSync(new NFake::TEvExecute{ new TTxWriteRow<ValueColumnId>(1, "foo", 123) });
+        env.SendSync(new NFake::TEvExecute{ new TTxCommitLongTx(123) });
+        env.SendSync(new NFake::TEvExecute{ new TTxWaitCompleted() });
 
         bool hasTxData = false;
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxHasTxData(123, hasTxData)));
+        env.SendSync(new NFake::TEvExecute{ new TTxHasTxData(123, hasTxData) });
         UNIT_ASSERT_C(hasTxData, "Expected HasTxData = true before compaction");
 
         // Compact until executor tells us txId no longer has any data
         for (int i = 0; i < 2 && hasTxData; ++i) {
             // Force a mem table compaction
             Cerr << "...compacting" << Endl;
-            env.SendSync(NActors::NewEvent<NFake::TEvCompact>(TableId, true));
+            env.SendSync(new NFake::TEvCompact(TableId, true));
             Cerr << "...waiting until compacted" << Endl;
             env.WaitFor<NFake::TEvCompacted>();
-            env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxHasTxData(123, hasTxData)));
+            env.SendSync(new NFake::TEvExecute{ new TTxHasTxData(123, hasTxData) });
             Cerr << "...hasTxData = " << hasTxData << Endl;
         }
         UNIT_ASSERT_C(!hasTxData, "Expected HasTxData = false after multiple compactions");
 
         // Add an additional row
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxWriteRow<ValueColumnId>(2, "bar", 123)));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxWaitCompleted()));
+        env.SendSync(new NFake::TEvExecute{ new TTxWriteRow<ValueColumnId>(2, "bar", 123) });
+        env.SendSync(new NFake::TEvExecute{ new TTxWaitCompleted() });
 
         // We must not see the uncommitted row
         {
             TString data;
-            env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCheckRows(data)));
+            env.SendSync(new NFake::TEvExecute{ new TTxCheckRows(data) });
             UNIT_ASSERT_VALUES_EQUAL(data,
                 "Key 1 = Upsert value = Set foo value2 = Empty NULL\n");
         }
@@ -6221,7 +6221,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_LongTx) {
         {
             Cerr << "... checking rows" << Endl;
             TString data;
-            env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCheckRows(data)), /* retry */ true);
+            env.SendSync(new NFake::TEvExecute{ new TTxCheckRows(data) }, /* retry */ true);
             UNIT_ASSERT_VALUES_EQUAL(data,
                 "Key 1 = Upsert value = Set foo value2 = Empty NULL\n");
         }
@@ -6240,25 +6240,25 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_LongTx) {
         });
         env.WaitForWakeUp();
 
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxInitSchema));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxWriteRow<ValueColumnId>(1, "abc", 123)));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxWriteRow<Value2ColumnId>(1, "def", 123)));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCommitLongTx(123)));
+        env.SendSync(new NFake::TEvExecute{ new TTxInitSchema });
+        env.SendSync(new NFake::TEvExecute{ new TTxWriteRow<ValueColumnId>(1, "abc", 123) });
+        env.SendSync(new NFake::TEvExecute{ new TTxWriteRow<Value2ColumnId>(1, "def", 123) });
+        env.SendSync(new NFake::TEvExecute{ new TTxCommitLongTx(123) });
 
         {
             TString data;
-            env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCheckRows(data)));
+            env.SendSync(new NFake::TEvExecute{ new TTxCheckRows(data) });
             UNIT_ASSERT_VALUES_EQUAL(data,
                 "Key 1 = Upsert value = Set abc value2 = Set def\n");
         }
 
         Cerr << "... making a snapshot" << Endl;
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxMakeSnapshot));
+        env.SendSync(new NFake::TEvExecute{ new TTxMakeSnapshot });
         Cerr << "... waiting for snapshot to complete" << Endl;
         auto evSnapshot1 = env.GrabEdgeEvent<TEvTestFlatTablet::TEvSnapshotComplete>();
         Cerr << "... borrowing snapshot" << Endl;
         TString snapBody1;
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxBorrowSnapshot(snapBody1, evSnapshot1->Get()->SnapContext, env.Tablet + 2)));
+        env.SendSync(new NFake::TEvExecute{ new TTxBorrowSnapshot(snapBody1, evSnapshot1->Get()->SnapContext, env.Tablet + 2) });
 
         // Stop the first tablet
         Cerr << "... stopping the first tablet" << Endl;
@@ -6273,32 +6273,32 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_LongTx) {
         });
         env.WaitForWakeUp();
 
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxInitSchema));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxWriteRow<ValueColumnId>(11, "ghi", 123)));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxWriteRow<Value2ColumnId>(11, "jkl", 123)));
+        env.SendSync(new NFake::TEvExecute{ new TTxInitSchema });
+        env.SendSync(new NFake::TEvExecute{ new TTxWriteRow<ValueColumnId>(11, "ghi", 123) });
+        env.SendSync(new NFake::TEvExecute{ new TTxWriteRow<Value2ColumnId>(11, "jkl", 123) });
 
         // Force a mem table compaction
         Cerr << "... compacting" << Endl;
-        env.SendSync(NActors::NewEvent<NFake::TEvCompact>(TableId, true));
+        env.SendSync(new NFake::TEvCompact(TableId, true));
         Cerr << "... waiting until compacted" << Endl;
         env.WaitFor<NFake::TEvCompacted>();
 
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCommitLongTx(123)));
+        env.SendSync(new NFake::TEvExecute{ new TTxCommitLongTx(123) });
 
         {
             TString data;
-            env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCheckRows(data)));
+            env.SendSync(new NFake::TEvExecute{ new TTxCheckRows(data) });
             UNIT_ASSERT_VALUES_EQUAL(data,
                 "Key 11 = Upsert value = Set ghi value2 = Set jkl\n");
         }
 
         Cerr << "... making a snapshot" << Endl;
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxMakeSnapshot));
+        env.SendSync(new NFake::TEvExecute{ new TTxMakeSnapshot });
         Cerr << "... waiting for snapshot to complete" << Endl;
         auto evSnapshot2 = env.GrabEdgeEvent<TEvTestFlatTablet::TEvSnapshotComplete>();
         Cerr << "... borrowing snapshot" << Endl;
         TString snapBody2;
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxBorrowSnapshot(snapBody2, evSnapshot2->Get()->SnapContext, env.Tablet + 1)));
+        env.SendSync(new NFake::TEvExecute{ new TTxBorrowSnapshot(snapBody2, evSnapshot2->Get()->SnapContext, env.Tablet + 1) });
 
         // Stop the second tablet
         Cerr << "... stopping the second tablet" << Endl;
@@ -6314,29 +6314,29 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_LongTx) {
         env.WaitForWakeUp();
 
         Cerr << "... initializing destination schema" << Endl;
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxInitSchema));
+        env.SendSync(new NFake::TEvExecute{ new TTxInitSchema });
 
         // Loan source tables
         Cerr << "... loaning snapshot 1" << Endl;
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxLoanSnapshot(snapBody1)));
+        env.SendSync(new NFake::TEvExecute{ new TTxLoanSnapshot(snapBody1) });
         Cerr << "... loaning snapshot 2" << Endl;
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxLoanSnapshot(snapBody2)));
+        env.SendSync(new NFake::TEvExecute{ new TTxLoanSnapshot(snapBody2) });
 
         {
             TString data;
-            env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCheckRows(data)));
+            env.SendSync(new NFake::TEvExecute{ new TTxCheckRows(data) });
             UNIT_ASSERT_VALUES_EQUAL(data,
                 "Key 1 = Upsert value = Set abc value2 = Set def\n"
                 "Key 11 = Upsert value = Set ghi value2 = Set jkl\n");
         }
 
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxWriteRow<ValueColumnId>(21, "uvw", 234)));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxWriteRow<Value2ColumnId>(21, "xyz", 234)));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCommitLongTx(234)));
+        env.SendSync(new NFake::TEvExecute{ new TTxWriteRow<ValueColumnId>(21, "uvw", 234) });
+        env.SendSync(new NFake::TEvExecute{ new TTxWriteRow<Value2ColumnId>(21, "xyz", 234) });
+        env.SendSync(new NFake::TEvExecute{ new TTxCommitLongTx(234) });
 
         {
             TString data;
-            env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCheckRows(data)));
+            env.SendSync(new NFake::TEvExecute{ new TTxCheckRows(data) });
             UNIT_ASSERT_VALUES_EQUAL(data,
                 "Key 1 = Upsert value = Set abc value2 = Set def\n"
                 "Key 11 = Upsert value = Set ghi value2 = Set jkl\n"
@@ -6345,13 +6345,13 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_LongTx) {
 
         // Force a mem table compaction
         Cerr << "... compacting" << Endl;
-        env.SendSync(NActors::NewEvent<NFake::TEvCompact>(TableId, true));
+        env.SendSync(new NFake::TEvCompact(TableId, true));
         Cerr << "... waiting until compacted" << Endl;
         env.WaitFor<NFake::TEvCompacted>();
 
         {
             TString data;
-            env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCheckRows(data)));
+            env.SendSync(new NFake::TEvExecute{ new TTxCheckRows(data) });
             UNIT_ASSERT_VALUES_EQUAL(data,
                 "Key 1 = Upsert value = Set abc value2 = Set def\n"
                 "Key 11 = Upsert value = Set ghi value2 = Set jkl\n"
@@ -6368,7 +6368,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_LongTx) {
 
         {
             TString data;
-            env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCheckRows(data)), /* retry */ true);
+            env.SendSync(new NFake::TEvExecute{ new TTxCheckRows(data) }, /* retry */ true);
             UNIT_ASSERT_VALUES_EQUAL(data,
                 "Key 1 = Upsert value = Set abc value2 = Set def\n"
                 "Key 11 = Upsert value = Set ghi value2 = Set jkl\n"
@@ -6514,21 +6514,21 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_LongTxAndBlobs) {
         policy->MinDataPageSize = 1024;
         policy->MinBTreeIndexNodeSize = 128;
 
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxInitSchema(policy)));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxWriteManyDeltas(1000, valueSize)));
+        env.SendSync(new NFake::TEvExecute{ new TTxInitSchema(policy) });
+        env.SendSync(new NFake::TEvExecute{ new TTxWriteManyDeltas(1000, valueSize) });
 
         // Force a full compaction of a table
         Cerr << "...compacting" << Endl;
-        env.SendSync(NActors::NewEvent<NFake::TEvCompact>(TableId));
+        env.SendSync(new NFake::TEvCompact(TableId));
         Cerr << "...waiting until compacted" << Endl;
         env.WaitFor<NFake::TEvCompacted>();
 
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxDisableBlobs));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCommitManyDeltas(1000)));
+        env.SendSync(new NFake::TEvExecute{ new TTxDisableBlobs });
+        env.SendSync(new NFake::TEvExecute{ new TTxCommitManyDeltas(1000) });
 
         // Force a full compaction of a table
         Cerr << "...compacting" << Endl;
-        env.SendSync(NActors::NewEvent<NFake::TEvCompact>(TableId));
+        env.SendSync(new NFake::TEvCompact(TableId));
         Cerr << "...waiting until compacted" << Endl;
         env.WaitFor<NFake::TEvCompacted>();
 
@@ -6652,16 +6652,16 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_SnapshotWithCommits) {
         env.SendSync(rows.MakeRows(100, 0, 100));
 
         Cerr << "...making snapshot and writing to table" << Endl;
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxMakeSnapshotAndWrite));
+        env.SendSync(new NFake::TEvExecute{ new TTxMakeSnapshotAndWrite });
         Cerr << "...waiting for snapshot to complete" << Endl;
         auto evSnapshot = env.GrabEdgeEvent<TEvTestFlatTablet::TEvSnapshotComplete>();
         Cerr << "...borrowing snapshot" << Endl;
         TString snapBody;
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxBorrowSnapshot(snapBody, evSnapshot->Get()->SnapContext, env.Tablet + 1)));
+        env.SendSync(new NFake::TEvExecute{ new TTxBorrowSnapshot(snapBody, evSnapshot->Get()->SnapContext, env.Tablet + 1) });
 
         // Check all added rows one-by-one
         Cerr << "...checking rows" << Endl;
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCheckRows));
+        env.SendSync(new NFake::TEvExecute{ new TTxCheckRows });
 
         for (int i = 0; i < 2; ++i) {
             Cerr << "...restarting tablet" << Endl;
@@ -6674,7 +6674,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_SnapshotWithCommits) {
 
             // Check all added rows one-by-one
             Cerr << "...checking rows" << Endl;
-            env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCheckRows), /* retry */ true);
+            env.SendSync(new NFake::TEvExecute{ new TTxCheckRows }, /* retry */ true);
         }
     }
 
@@ -6777,20 +6777,20 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_IndexLoading) {
 
         env.SendSync(rows.MakeRows(rowsCount, 10*1024));
 
-        env.SendSync(NActors::NewEvent<NFake::TEvCompact>(TRowsModel::TableId));
+        env.SendSync(new NFake::TEvCompact(TRowsModel::TableId));
         env.WaitFor<NFake::TEvCompacted>();
 
         TVector<ui64> sizes;
 
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCalculateReadSize(sizes, 0, 1)));
+        env.SendSync(new NFake::TEvExecute{ new TTxCalculateReadSize(sizes, 0, 1) });
         UNIT_ASSERT_VALUES_EQUAL(sizes, (TVector<ui64>{20566, 20566}));
         WakeupSharedCache(env);
 
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCalculateReadSize(sizes, 100, 200)));
+        env.SendSync(new NFake::TEvExecute{ new TTxCalculateReadSize(sizes, 100, 200) });
         UNIT_ASSERT_VALUES_EQUAL(sizes, (TVector<ui64>{1048866, 1048866}));
         WakeupSharedCache(env);
 
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCalculateReadSize(sizes, 300, 700)));
+        env.SendSync(new NFake::TEvExecute{ new TTxCalculateReadSize(sizes, 300, 700) });
         UNIT_ASSERT_VALUES_EQUAL(sizes, (TVector<ui64>{4133766, 4133766}));
         WakeupSharedCache(env);
     }
@@ -6816,20 +6816,20 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_IndexLoading) {
 
         env.SendSync(rows.MakeRows(rowsCount, 10*1024));
 
-        env.SendSync(NActors::NewEvent<NFake::TEvCompact>(TRowsModel::TableId));
+        env.SendSync(new NFake::TEvCompact(TRowsModel::TableId));
         env.WaitFor<NFake::TEvCompacted>();
 
         TVector<ui64> sizes;
 
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCalculateReadSize(sizes, 0, 1)));
+        env.SendSync(new NFake::TEvExecute{ new TTxCalculateReadSize(sizes, 0, 1) });
         UNIT_ASSERT_VALUES_EQUAL(sizes, (TVector<ui64>{0, 0, 0, 0, 20566, 20566}));
         WakeupSharedCache(env);
 
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCalculateReadSize(sizes, 100, 200)));
+        env.SendSync(new NFake::TEvExecute{ new TTxCalculateReadSize(sizes, 100, 200) });
         UNIT_ASSERT_VALUES_EQUAL(sizes, (TVector<ui64>{0, 0, 0, 0, 1048866, 1048866}));
         WakeupSharedCache(env);
 
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCalculateReadSize(sizes, 300, 700)));
+        env.SendSync(new NFake::TEvExecute{ new TTxCalculateReadSize(sizes, 300, 700) });
         UNIT_ASSERT_VALUES_EQUAL(sizes, (TVector<ui64>{0, 0, 0, 0, 4133766, 4133766}));
         WakeupSharedCache(env);
     }
@@ -6862,18 +6862,18 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_IndexLoading) {
 
         env.SendSync(rows.MakeRows(10*1024, 10*1024));
 
-        env.SendSync(NActors::NewEvent<NFake::TEvCompact>(TRowsModel::TableId));
+        env.SendSync(new NFake::TEvCompact(TRowsModel::TableId));
         env.WaitFor<NFake::TEvCompacted>();
 
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new NTestSuiteTFlatTableExecutor_ResourceProfile::TTxSetResourceProfile("zero")));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxPrechargeAndSeek()));
+        env.SendSync(new NFake::TEvExecute(new NTestSuiteTFlatTableExecutor_ResourceProfile::TTxSetResourceProfile("zero")));
+        env.SendSync(new NFake::TEvExecute{ new TTxPrechargeAndSeek() });
 
         // restart tablet
         env.SendSync(new TEvents::TEvPoison, false, true);
         env.FireDummyTablet(ui32(NFake::TDummy::EFlg::Comp));
 
         // should have the same behaviour
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxPrechargeAndSeek()), true);
+        env.SendSync(new NFake::TEvExecute{ new TTxPrechargeAndSeek() }, true);
 
         // If we didn't crash, then assume the test succeeded
         env.SendSync(new TEvents::TEvPoison, false, true);
@@ -6909,18 +6909,18 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_IndexLoading) {
 
         env.SendSync(rows.MakeRows(10*1024, 10*1024));
 
-        env.SendSync(NActors::NewEvent<NFake::TEvCompact>(TRowsModel::TableId));
+        env.SendSync(new NFake::TEvCompact(TRowsModel::TableId));
         env.WaitFor<NFake::TEvCompacted>();
 
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new NTestSuiteTFlatTableExecutor_ResourceProfile::TTxSetResourceProfile("zero")));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxPrechargeAndSeek()));
+        env.SendSync(new NFake::TEvExecute(new NTestSuiteTFlatTableExecutor_ResourceProfile::TTxSetResourceProfile("zero")));
+        env.SendSync(new NFake::TEvExecute{ new TTxPrechargeAndSeek() });
 
         // restart tablet
         env.SendSync(new TEvents::TEvPoison, false, true);
         env.FireDummyTablet(ui32(NFake::TDummy::EFlg::Comp));
 
         // should have the same behaviour
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxPrechargeAndSeek()), true);
+        env.SendSync(new NFake::TEvExecute{ new TTxPrechargeAndSeek() }, true);
 
         // If we didn't crash, then assume the test succeeded
         env.SendSync(new TEvents::TEvPoison, false, true);
@@ -6947,11 +6947,11 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_IndexLoading) {
 
         env.SendSync(rows.MakeRows(rowsCount, 10*1024));
 
-        env.SendSync(NActors::NewEvent<NFake::TEvCompact>(TRowsModel::TableId));
+        env.SendSync(new NFake::TEvCompact(TRowsModel::TableId));
         env.WaitFor<NFake::TEvCompacted>();
 
         { // no read ahead
-            auto queueScan = NActors::NewEvent<TEvTestFlatTablet::TEvQueueScan>(rowsCount);
+            auto queueScan = new TEvTestFlatTablet::TEvQueueScan(rowsCount);
             queueScan->ReadAhead = {1, 1};
             queueScan->ExpectedPageFaults = 1025;
             env.SendAsync(std::move(queueScan));
@@ -6960,7 +6960,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_IndexLoading) {
         }
 
         { // small read ahead
-            auto queueScan = NActors::NewEvent<TEvTestFlatTablet::TEvQueueScan>(rowsCount);
+            auto queueScan = new TEvTestFlatTablet::TEvQueueScan(rowsCount);
             queueScan->ReadAhead = {5*10*1024, 10*10*1024};
             queueScan->ExpectedPageFaults = 171;
             env.SendAsync(std::move(queueScan));
@@ -6969,7 +6969,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_IndexLoading) {
         }
 
         { // infinite read ahead
-            auto queueScan = NActors::NewEvent<TEvTestFlatTablet::TEvQueueScan>(rowsCount);
+            auto queueScan = new TEvTestFlatTablet::TEvQueueScan(rowsCount);
             queueScan->ReadAhead = {Max<ui64>(), Max<ui64>()};
             env.SendAsync(std::move(queueScan));
             queueScan->ExpectedPageFaults = 2;
@@ -6979,7 +6979,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_IndexLoading) {
 
         for (ui64 leadKey = 1; ; leadKey += rowsCount / 10) {
             ui64 expectedRowsCount = rowsCount >= leadKey ? rowsCount - leadKey + 1 : 0;
-            auto queueScan = NActors::NewEvent<TEvTestFlatTablet::TEvQueueScan>(expectedRowsCount);
+            auto queueScan = new TEvTestFlatTablet::TEvQueueScan(expectedRowsCount);
             queueScan->ReadAhead = {5*10*1024, 10*10*1024};
             TVector<TCell> leadKey_ = {TCell::Make(leadKey)};
             queueScan->LeadKey = leadKey_;
@@ -7018,11 +7018,11 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_IndexLoading) {
 
         env.SendSync(rows.MakeRows(rowsCount, 10*1024));
 
-        env.SendSync(NActors::NewEvent<NFake::TEvCompact>(TRowsModel::TableId));
+        env.SendSync(new NFake::TEvCompact(TRowsModel::TableId));
         env.WaitFor<NFake::TEvCompacted>();
 
         { // no read ahead
-            auto queueScan = NActors::NewEvent<TEvTestFlatTablet::TEvQueueScan>(rowsCount);
+            auto queueScan = new TEvTestFlatTablet::TEvQueueScan(rowsCount);
             queueScan->ReadAhead = {1, 1};
             queueScan->ExpectedPageFaults = 1028;
             env.SendAsync(std::move(queueScan));
@@ -7031,7 +7031,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_IndexLoading) {
         }
 
         { // small read ahead
-            auto queueScan = NActors::NewEvent<TEvTestFlatTablet::TEvQueueScan>(rowsCount);
+            auto queueScan = new TEvTestFlatTablet::TEvQueueScan(rowsCount);
             queueScan->ReadAhead = {5*10*1024, 10*10*1024};
             queueScan->ExpectedPageFaults = 189;
             env.SendAsync(std::move(queueScan));
@@ -7040,7 +7040,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_IndexLoading) {
         }
 
         { // infinite read ahead
-            auto queueScan = NActors::NewEvent<TEvTestFlatTablet::TEvQueueScan>(rowsCount);
+            auto queueScan = new TEvTestFlatTablet::TEvQueueScan(rowsCount);
             queueScan->ReadAhead = {Max<ui64>(), Max<ui64>()};
             queueScan->ExpectedPageFaults = 5;
             env.SendAsync(std::move(queueScan));
@@ -7050,7 +7050,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_IndexLoading) {
 
         for (ui64 leadKey = 1; ; leadKey += rowsCount / 10) {
             ui64 expectedRowsCount = rowsCount >= leadKey ? rowsCount - leadKey + 1 : 0;
-            auto queueScan = NActors::NewEvent<TEvTestFlatTablet::TEvQueueScan>(expectedRowsCount);
+            auto queueScan = new TEvTestFlatTablet::TEvQueueScan(expectedRowsCount);
             queueScan->ReadAhead = {5*10*1024, 10*10*1024};
             TVector<TCell> leadKey_ = {TCell::Make(leadKey)};
             queueScan->LeadKey = leadKey_;
@@ -7088,11 +7088,11 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_IndexLoading) {
         env.SendSync(rows.RowTo(1).VersionTo(TRowVersion(1, 10)).MakeRows(rowsCount, 10*1024));
         env.SendSync(rows.RowTo(1).VersionTo(TRowVersion(2, 20)).MakeRows(rowsCount, 10*1024));
 
-        env.SendSync(NActors::NewEvent<NFake::TEvCompact>(TRowsModel::TableId));
+        env.SendSync(new NFake::TEvCompact(TRowsModel::TableId));
         env.WaitFor<NFake::TEvCompacted>();
 
         { // no read ahead
-            auto queueScan = NActors::NewEvent<TEvTestFlatTablet::TEvQueueScan>(rowsCount, TRowVersion(2, 0));
+            auto queueScan = new TEvTestFlatTablet::TEvQueueScan(rowsCount, TRowVersion(2, 0));
             queueScan->ReadAhead = {1, 1};
             env.SendAsync(std::move(queueScan));
             queueScan->ExpectedPageFaults = 2050;
@@ -7101,7 +7101,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_IndexLoading) {
         }
 
         { // small read ahead
-            auto queueScan = NActors::NewEvent<TEvTestFlatTablet::TEvQueueScan>(rowsCount, TRowVersion(2, 0));
+            auto queueScan = new TEvTestFlatTablet::TEvQueueScan(rowsCount, TRowVersion(2, 0));
             queueScan->ReadAhead = {5*10*1024, 10*10*1024};
             queueScan->ExpectedPageFaults = 173;
             env.SendAsync(std::move(queueScan));
@@ -7110,7 +7110,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_IndexLoading) {
         }
 
         { // infinite read ahead
-            auto queueScan = NActors::NewEvent<TEvTestFlatTablet::TEvQueueScan>(rowsCount, TRowVersion(2, 0));
+            auto queueScan = new TEvTestFlatTablet::TEvQueueScan(rowsCount, TRowVersion(2, 0));
             queueScan->ReadAhead = {Max<ui64>(), Max<ui64>()};
             queueScan->ExpectedPageFaults = 4;
             env.SendAsync(std::move(queueScan));
@@ -7120,7 +7120,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_IndexLoading) {
 
         for (ui64 leadKey = 1; ; leadKey += rowsCount / 10) {
             ui64 expectedRowsCount = rowsCount >= leadKey ? rowsCount - leadKey + 1 : 0;
-            auto queueScan = NActors::NewEvent<TEvTestFlatTablet::TEvQueueScan>(expectedRowsCount, TRowVersion(2, 0));
+            auto queueScan = new TEvTestFlatTablet::TEvQueueScan(expectedRowsCount, TRowVersion(2, 0));
             queueScan->ReadAhead = {5*10*1024, 10*10*1024};
             TVector<TCell> leadKey_ = {TCell::Make(leadKey)};
             queueScan->LeadKey = leadKey_;
@@ -7160,11 +7160,11 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_IndexLoading) {
         env.SendSync(rows.RowTo(1).VersionTo(TRowVersion(1, 10)).MakeRows(rowsCount, 10*1024));
         env.SendSync(rows.RowTo(1).VersionTo(TRowVersion(2, 20)).MakeRows(rowsCount, 10*1024));
 
-        env.SendSync(NActors::NewEvent<NFake::TEvCompact>(TRowsModel::TableId));
+        env.SendSync(new NFake::TEvCompact(TRowsModel::TableId));
         env.WaitFor<NFake::TEvCompacted>();
 
         { // no read ahead
-            auto queueScan = NActors::NewEvent<TEvTestFlatTablet::TEvQueueScan>(rowsCount, TRowVersion(2, 0));
+            auto queueScan = new TEvTestFlatTablet::TEvQueueScan(rowsCount, TRowVersion(2, 0));
             queueScan->ReadAhead = {1, 1};
             queueScan->ExpectedPageFaults = 2056;
             env.SendAsync(std::move(queueScan));
@@ -7173,7 +7173,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_IndexLoading) {
         }
 
         { // small read ahead
-            auto queueScan = NActors::NewEvent<TEvTestFlatTablet::TEvQueueScan>(rowsCount, TRowVersion(2, 0));
+            auto queueScan = new TEvTestFlatTablet::TEvQueueScan(rowsCount, TRowVersion(2, 0));
             queueScan->ReadAhead = {5*10*1024, 10*10*1024};
             queueScan->ExpectedPageFaults = 194;
             env.SendAsync(std::move(queueScan));
@@ -7182,7 +7182,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_IndexLoading) {
         }
 
         { // infinite read ahead
-            auto queueScan = NActors::NewEvent<TEvTestFlatTablet::TEvQueueScan>(rowsCount, TRowVersion(2, 0));
+            auto queueScan = new TEvTestFlatTablet::TEvQueueScan(rowsCount, TRowVersion(2, 0));
             queueScan->ReadAhead = {Max<ui64>(), Max<ui64>()};
             queueScan->ExpectedPageFaults = 10;
             env.SendAsync(std::move(queueScan));
@@ -7192,7 +7192,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_IndexLoading) {
 
         for (ui64 leadKey = 1; ; leadKey += rowsCount / 10) {
             ui64 expectedRowsCount = rowsCount >= leadKey ? rowsCount - leadKey + 1 : 0;
-            auto queueScan = NActors::NewEvent<TEvTestFlatTablet::TEvQueueScan>(expectedRowsCount, TRowVersion(2, 0));
+            auto queueScan = new TEvTestFlatTablet::TEvQueueScan(expectedRowsCount, TRowVersion(2, 0));
             queueScan->ReadAhead = {5*10*1024, 10*10*1024};
             TVector<TCell> leadKey_ = {TCell::Make(leadKey)};
             queueScan->LeadKey = leadKey_;
@@ -7229,11 +7229,11 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_IndexLoading) {
 
         env.SendSync(rows.MakeRows(rowsCount, 10*1024));
 
-        env.SendSync(NActors::NewEvent<NFake::TEvCompact>(TRowsModel::TableId));
+        env.SendSync(new NFake::TEvCompact(TRowsModel::TableId));
         env.WaitFor<NFake::TEvCompacted>();
 
         { // no read ahead
-            auto queueScan = NActors::NewEvent<TEvTestFlatTablet::TEvQueueScan>(rowsCount);
+            auto queueScan = new TEvTestFlatTablet::TEvQueueScan(rowsCount);
             queueScan->ReadAhead = {1, 1};
             queueScan->ExpectedPageFaults = 1029;
             env.SendAsync(std::move(queueScan));
@@ -7242,7 +7242,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_IndexLoading) {
         }
 
         { // small read ahead
-            auto queueScan = NActors::NewEvent<TEvTestFlatTablet::TEvQueueScan>(rowsCount);
+            auto queueScan = new TEvTestFlatTablet::TEvQueueScan(rowsCount);
             queueScan->ReadAhead = {5*10*1024, 10*10*1024};
             queueScan->ExpectedPageFaults = 173;
             env.SendAsync(std::move(queueScan));
@@ -7251,7 +7251,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_IndexLoading) {
         }
 
         { // infinite read ahead
-            auto queueScan = NActors::NewEvent<TEvTestFlatTablet::TEvQueueScan>(rowsCount);
+            auto queueScan = new TEvTestFlatTablet::TEvQueueScan(rowsCount);
             queueScan->ReadAhead = {Max<ui64>(), Max<ui64>()};
             queueScan->ExpectedPageFaults = 4;
             env.SendAsync(std::move(queueScan));
@@ -7261,7 +7261,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_IndexLoading) {
 
         for (ui64 leadKey = 1; ; leadKey += rowsCount / 10) {
             ui64 expectedRowsCount = rowsCount >= leadKey ? rowsCount - leadKey + 1 : 0;
-            auto queueScan = NActors::NewEvent<TEvTestFlatTablet::TEvQueueScan>(expectedRowsCount);
+            auto queueScan = new TEvTestFlatTablet::TEvQueueScan(expectedRowsCount);
             queueScan->ReadAhead = {5*10*1024, 10*10*1024};
             TVector<TCell> leadKey_ = {TCell::Make(leadKey)};
             queueScan->LeadKey = leadKey_;
@@ -7300,11 +7300,11 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_IndexLoading) {
 
         env.SendSync(rows.MakeRows(rowsCount, 10*1024));
 
-        env.SendSync(NActors::NewEvent<NFake::TEvCompact>(TRowsModel::TableId));
+        env.SendSync(new NFake::TEvCompact(TRowsModel::TableId));
         env.WaitFor<NFake::TEvCompacted>();
 
         { // no read ahead
-            auto queueScan = NActors::NewEvent<TEvTestFlatTablet::TEvQueueScan>(rowsCount);
+            auto queueScan = new TEvTestFlatTablet::TEvQueueScan(rowsCount);
             queueScan->ReadAhead = {1, 1};
             queueScan->ExpectedPageFaults = 1032;
             env.SendAsync(std::move(queueScan));
@@ -7313,7 +7313,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_IndexLoading) {
         }
 
         { // small read ahead
-            auto queueScan = NActors::NewEvent<TEvTestFlatTablet::TEvQueueScan>(rowsCount);
+            auto queueScan = new TEvTestFlatTablet::TEvQueueScan(rowsCount);
             queueScan->ReadAhead = {5*10*1024, 10*10*1024};
             queueScan->ExpectedPageFaults = 191;
             env.SendAsync(std::move(queueScan));
@@ -7322,7 +7322,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_IndexLoading) {
         }
 
         { // infinite read ahead
-            auto queueScan = NActors::NewEvent<TEvTestFlatTablet::TEvQueueScan>(rowsCount);
+            auto queueScan = new TEvTestFlatTablet::TEvQueueScan(rowsCount);
             queueScan->ReadAhead = {Max<ui64>(), Max<ui64>()};
             queueScan->ExpectedPageFaults = 7;
             env.SendAsync(std::move(queueScan));
@@ -7332,7 +7332,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_IndexLoading) {
 
         for (ui64 leadKey = 1; ; leadKey += rowsCount / 10) {
             ui64 expectedRowsCount = rowsCount >= leadKey ? rowsCount - leadKey + 1 : 0;
-            auto queueScan = NActors::NewEvent<TEvTestFlatTablet::TEvQueueScan>(expectedRowsCount);
+            auto queueScan = new TEvTestFlatTablet::TEvQueueScan(expectedRowsCount);
             queueScan->ReadAhead = {5*10*1024, 10*10*1024};
             TVector<TCell> leadKey_ = {TCell::Make(leadKey)};
             queueScan->LeadKey = leadKey_;
@@ -7369,11 +7369,11 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_IndexLoading) {
 
         env.SendSync(rows.MakeRows(rowsCount, 10));
 
-        env.SendSync(NActors::NewEvent<NFake::TEvCompact>(TRowsModel::TableId));
+        env.SendSync(new NFake::TEvCompact(TRowsModel::TableId));
         env.WaitFor<NFake::TEvCompacted>();
 
         { // no read ahead
-            auto queueScan = NActors::NewEvent<TEvTestFlatTablet::TEvQueueScan>(rowsCount);
+            auto queueScan = new TEvTestFlatTablet::TEvQueueScan(rowsCount);
             queueScan->ReadAhead = {1, 1};
             queueScan->ExpectedPageFaults = 2;
             env.SendAsync(std::move(queueScan));
@@ -7382,7 +7382,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_IndexLoading) {
         }
 
         { // read ahead
-            auto queueScan = NActors::NewEvent<TEvTestFlatTablet::TEvQueueScan>(rowsCount);
+            auto queueScan = new TEvTestFlatTablet::TEvQueueScan(rowsCount);
             queueScan->ReadAhead = {5*10*1024, 10*10*1024};
             queueScan->ExpectedPageFaults = 2;
             env.SendAsync(std::move(queueScan));
@@ -7392,7 +7392,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_IndexLoading) {
 
         for (ui64 leadKey = 1; ; leadKey++) {
             ui64 expectedRowsCount = rowsCount >= leadKey ? rowsCount - leadKey + 1 : 0;
-            auto queueScan = NActors::NewEvent<TEvTestFlatTablet::TEvQueueScan>(expectedRowsCount);
+            auto queueScan = new TEvTestFlatTablet::TEvQueueScan(expectedRowsCount);
             queueScan->ReadAhead = {5*10*1024, 10*10*1024};
             TVector<TCell> leadKey_ = {TCell::Make(leadKey)};
             queueScan->LeadKey = leadKey_;
@@ -7487,7 +7487,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_StickyPages) {
     };
 
     void DoFullScan(TMyEnvBase& env, int& failedAttempts, bool retry = false) {
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxFullScan(failedAttempts)), retry);
+        env.SendSync(new NFake::TEvExecute{ new TTxFullScan(failedAttempts) }, retry);
 
         WakeupSharedCache(env);
     }
@@ -7547,7 +7547,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_StickyPages) {
         // 10 data pages
         env.SendSync(rows.VersionTo(TRowVersion(2, 20)).RowTo(0).MakeRows(70, 950));
 
-        env.SendSync(NActors::NewEvent<NFake::TEvCompact>(TRowsModel::TableId));
+        env.SendSync(new NFake::TEvCompact(TRowsModel::TableId));
         env.WaitFor<NFake::TEvCompacted>();
 
         int failedAttempts = 0;
@@ -7582,7 +7582,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_StickyPages) {
         // 10 data pages
         env.SendSync(rows.VersionTo(TRowVersion(2, 20)).RowTo(0).MakeRows(70, 950));
 
-        env.SendSync(NActors::NewEvent<NFake::TEvCompact>(TRowsModel::TableId));
+        env.SendSync(new NFake::TEvCompact(TRowsModel::TableId));
         env.WaitFor<NFake::TEvCompacted>();
 
         int failedAttempts = 0;
@@ -7610,7 +7610,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_StickyPages) {
         ZeroSharedCache(env);
 
         env.SendSync(rows.MakeScheme(new TCompactionPolicy()));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxKeepFamilyInMemory(0)));
+        env.SendSync(new NFake::TEvExecute{ new TTxKeepFamilyInMemory(0) });
 
         // 10 history pages
         env.SendSync(rows.VersionTo(TRowVersion(1, 10)).RowTo(0).MakeRows(70, 950));
@@ -7618,7 +7618,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_StickyPages) {
         // 10 data pages
         env.SendSync(rows.VersionTo(TRowVersion(2, 20)).RowTo(0).MakeRows(70, 950));
 
-        env.SendSync(NActors::NewEvent<NFake::TEvCompact>(TRowsModel::TableId));
+        env.SendSync(new NFake::TEvCompact(TRowsModel::TableId));
         env.WaitFor<NFake::TEvCompacted>();
 
         int failedAttempts = 0;
@@ -7655,13 +7655,13 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_StickyPages) {
         ZeroSharedCache(env);
 
         env.SendSync(rows.MakeScheme(new TCompactionPolicy()));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxKeepFamilyInMemory(0)));
+        env.SendSync(new NFake::TEvExecute{ new TTxKeepFamilyInMemory(0) });
 
         // 10 historic pages followed by 10 current pages.
         env.SendSync(rows.VersionTo(TRowVersion(1, 10)).RowTo(0).MakeRows(70, 950));
         env.SendSync(rows.VersionTo(TRowVersion(2, 20)).RowTo(0).MakeRows(70, 950));
 
-       env.SendSync(NActors::NewEvent<NFake::TEvCompact>(TRowsModel::TableId));
+       env.SendSync(new NFake::TEvCompact(TRowsModel::TableId));
        env.WaitFor<NFake::TEvCompacted>();
 
         UNIT_ASSERT(stickyDataPageRequested);
@@ -7703,11 +7703,11 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_StickyPages) {
         env.SendSync(rows.VersionTo(TRowVersion(1, 10)).RowTo(0).MakeRows(70, 950));
         env.SendSync(rows.VersionTo(TRowVersion(2, 20)).RowTo(0).MakeRows(70, 950));
 
-        env.SendSync(NActors::NewEvent<NFake::TEvCompact>(TRowsModel::TableId));
+        env.SendSync(new NFake::TEvCompact(TRowsModel::TableId));
         env.WaitFor<NFake::TEvCompacted>();
 
         // Keep the family in memory only now, when the part already exists
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxKeepFamilyInMemory(0)));
+        env.SendSync(new NFake::TEvExecute{ new TTxKeepFamilyInMemory(0) });
 
         UNIT_ASSERT(stickyDataPageRequested);
 
@@ -7729,7 +7729,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_StickyPages) {
         policy->MinBTreeIndexNodeKeys = 2;
         env.SendSync(rows.MakeScheme(std::move(policy)));
         env.SendSync(rows.MakeRows(200, 950, 200));
-        env.SendSync(NActors::NewEvent<NFake::TEvCompact>(TRowsModel::TableId));
+        env.SendSync(new NFake::TEvCompact(TRowsModel::TableId));
         env.WaitFor<NFake::TEvCompacted>();
         WakeupSharedCache(env);
 
@@ -7764,7 +7764,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_StickyPages) {
             return indexPages.size() > 1 && hasDataPage;
         });
 
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxMakeFamilyStickyInMemory(0)));
+        env.SendSync(new NFake::TEvExecute{ new TTxMakeFamilyStickyInMemory(0) });
         firstHandoff.Wait(TDuration::Seconds(5));
         stickyPages.Wait(TDuration::Seconds(5));
         UNIT_ASSERT_VALUES_EQUAL(GetSharedPageCounters(env)->ActiveInMemoryBytes->Val(), 0);
@@ -7799,11 +7799,11 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_StickyPages) {
         env.SendSync(rows.VersionTo(TRowVersion(1, 10)).RowTo(0).MakeRows(70, 950));
         env.SendSync(rows.VersionTo(TRowVersion(2, 20)).RowTo(0).MakeRows(70, 950));
 
-        env.SendSync(NActors::NewEvent<NFake::TEvCompact>(TRowsModel::TableId));
+        env.SendSync(new NFake::TEvCompact(TRowsModel::TableId));
         env.WaitFor<NFake::TEvCompacted>();
 
         // Keep the family in memory only now, when the part is already resident
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxKeepFamilyInMemory(0)));
+        env.SendSync(new NFake::TEvExecute{ new TTxKeepFamilyInMemory(0) });
 
         UNIT_ASSERT(stickyIndexPageRequested);
         UNIT_ASSERT(stickyDataPageRequested);
@@ -7830,7 +7830,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_StickyPages) {
         // 1 groups[0] + 10 groups[1] pages
         env.SendSync(rows.VersionTo(TRowVersion(2, 20)).RowTo(0).MakeRows(70, 950));
 
-        env.SendSync(NActors::NewEvent<NFake::TEvCompact>(TRowsModel::TableId));
+        env.SendSync(new NFake::TEvCompact(TRowsModel::TableId));
         env.WaitFor<NFake::TEvCompacted>();
 
         int failedAttempts = 0;
@@ -7865,7 +7865,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_StickyPages) {
         // 1 groups[0] + 10 groups[1] pages
         env.SendSync(rows.VersionTo(TRowVersion(2, 20)).RowTo(0).MakeRows(70, 950));
 
-        env.SendSync(NActors::NewEvent<NFake::TEvCompact>(TRowsModel::TableId));
+        env.SendSync(new NFake::TEvCompact(TRowsModel::TableId));
         env.WaitFor<NFake::TEvCompacted>();
 
         int failedAttempts = 0;
@@ -7893,7 +7893,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_StickyPages) {
         ZeroSharedCache(env);
 
         env.SendSync(rows.MakeScheme(new TCompactionPolicy(), true));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxKeepFamilyInMemory(0)));
+        env.SendSync(new NFake::TEvExecute{ new TTxKeepFamilyInMemory(0) });
 
         // 1 historic[0] + 10 historic[1] pages
         env.SendSync(rows.VersionTo(TRowVersion(1, 10)).RowTo(0).MakeRows(70, 950));
@@ -7901,7 +7901,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_StickyPages) {
         // 1 groups[0] + 10 groups[1] pages
         env.SendSync(rows.VersionTo(TRowVersion(2, 20)).RowTo(0).MakeRows(70, 950));
 
-        env.SendSync(NActors::NewEvent<NFake::TEvCompact>(TRowsModel::TableId));
+        env.SendSync(new NFake::TEvCompact(TRowsModel::TableId));
         env.WaitFor<NFake::TEvCompacted>();
 
         int failedAttempts = 0;
@@ -7927,12 +7927,12 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_StickyPages) {
         ZeroSharedCache(env);
 
         env.SendSync(rows.MakeScheme(new TCompactionPolicy(), true));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxKeepFamilyInMemory(0)));
+        env.SendSync(new NFake::TEvExecute{ new TTxKeepFamilyInMemory(0) });
 
         env.SendSync(rows.VersionTo(TRowVersion(1, 10)).RowTo(0).MakeRows(70, 950));
         env.SendSync(rows.VersionTo(TRowVersion(2, 20)).RowTo(0).MakeRows(70, 950));
 
-        env.SendSync(NActors::NewEvent<NFake::TEvCompact>(TRowsModel::TableId));
+        env.SendSync(new NFake::TEvCompact(TRowsModel::TableId));
         env.WaitFor<NFake::TEvCompacted>();
 
         int failedAttempts = 0;
@@ -7957,7 +7957,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_StickyPages) {
 
         env.SendSync(rows.MakeScheme(new TCompactionPolicy(), true));
 
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxKeepFamilyInMemory(TRowsModel::AltFamilyId)));
+        env.SendSync(new NFake::TEvExecute{ new TTxKeepFamilyInMemory(TRowsModel::AltFamilyId) });
 
         // 1 historic[0] + 10 historic[1] pages
         env.SendSync(rows.VersionTo(TRowVersion(1, 10)).RowTo(0).MakeRows(70, 950));
@@ -7965,7 +7965,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_StickyPages) {
         // 1 groups[0] + 10 groups[1] pages
         env.SendSync(rows.VersionTo(TRowVersion(2, 20)).RowTo(0).MakeRows(70, 950));
 
-        env.SendSync(NActors::NewEvent<NFake::TEvCompact>(TRowsModel::TableId));
+        env.SendSync(new NFake::TEvCompact(TRowsModel::TableId));
         env.WaitFor<NFake::TEvCompacted>();
 
         int failedAttempts = 0;
@@ -7994,7 +7994,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_StickyPages) {
 
         env.SendSync(rows.MakeScheme(new TCompactionPolicy(), true));
 
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxKeepFamilyInMemory(TRowsModel::AltFamilyId)));
+        env.SendSync(new NFake::TEvExecute{ new TTxKeepFamilyInMemory(TRowsModel::AltFamilyId) });
 
         // 1 historic[0] + 10 historic[1] pages
         env.SendSync(rows.VersionTo(TRowVersion(1, 10)).RowTo(0).MakeRows(70, 950));
@@ -8002,7 +8002,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_StickyPages) {
         // 1 groups[0] + 10 groups[1] pages
         env.SendSync(rows.VersionTo(TRowVersion(2, 20)).RowTo(0).MakeRows(70, 950));
 
-        env.SendSync(NActors::NewEvent<NFake::TEvCompact>(TRowsModel::TableId));
+        env.SendSync(new NFake::TEvCompact(TRowsModel::TableId));
         env.WaitFor<NFake::TEvCompacted>();
 
         int failedAttempts = 0;
@@ -8045,7 +8045,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_StickyPages) {
 
         env.SendSync(rows.MakeScheme(new TCompactionPolicy(), true));
 
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxKeepFamilyInMemory(TRowsModel::AltFamilyId)));
+        env.SendSync(new NFake::TEvExecute{ new TTxKeepFamilyInMemory(TRowsModel::AltFamilyId) });
 
         // 1 historic[0] + 10 historic[1] pages
         env.SendSync(rows.VersionTo(TRowVersion(1, 10)).RowTo(0).MakeRows(70, 950));
@@ -8053,7 +8053,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_StickyPages) {
         // 1 groups[0] + 10 groups[1] pages
         env.SendSync(rows.VersionTo(TRowVersion(2, 20)).RowTo(0).MakeRows(70, 950));
 
-        env.SendSync(NActors::NewEvent<NFake::TEvCompact>(TRowsModel::TableId));
+        env.SendSync(new NFake::TEvCompact(TRowsModel::TableId));
         env.WaitFor<NFake::TEvCompacted>();
 
         UNIT_ASSERT(stickyIndexPageRequested);
@@ -8098,7 +8098,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_StickyPages) {
 
         env.SendSync(rows.MakeScheme(new TCompactionPolicy(), true));
 
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxKeepFamilyInMemory(TRowsModel::AltFamilyId)));
+        env.SendSync(new NFake::TEvExecute{ new TTxKeepFamilyInMemory(TRowsModel::AltFamilyId) });
 
         // 1 historic[0] + 10 historic[1] pages
         env.SendSync(rows.VersionTo(TRowVersion(1, 10)).RowTo(0).MakeRows(70, 950));
@@ -8106,7 +8106,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_StickyPages) {
         // 1 groups[0] + 10 groups[1] pages
         env.SendSync(rows.VersionTo(TRowVersion(2, 20)).RowTo(0).MakeRows(70, 950));
 
-        env.SendSync(NActors::NewEvent<NFake::TEvCompact>(TRowsModel::TableId));
+        env.SendSync(new NFake::TEvCompact(TRowsModel::TableId));
         env.WaitFor<NFake::TEvCompacted>();
 
         UNIT_ASSERT(stickyIndexPageRequested);
@@ -8151,10 +8151,10 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_StickyPages) {
         // 1 groups[0] + 10 groups[1] pages
         env.SendSync(rows.VersionTo(TRowVersion(2, 20)).RowTo(0).MakeRows(70, 950));
 
-        env.SendSync(NActors::NewEvent<NFake::TEvCompact>(TRowsModel::TableId));
+        env.SendSync(new NFake::TEvCompact(TRowsModel::TableId));
         env.WaitFor<NFake::TEvCompacted>();
 
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxMakeFamilyStickyInMemory(TRowsModel::AltFamilyId)));
+        env.SendSync(new NFake::TEvExecute{ new TTxMakeFamilyStickyInMemory(TRowsModel::AltFamilyId) });
 
         int failedAttempts = 0;
         DoFullScan(env, failedAttempts, true);
@@ -8177,10 +8177,10 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_StickyPages) {
         });
         env.WaitForWakeUp();
         env.SendSync(rows.MakeScheme(new TCompactionPolicy(), true));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxKeepFamilyInMemory(TRowsModel::AltFamilyId)));
+        env.SendSync(new NFake::TEvExecute{ new TTxKeepFamilyInMemory(TRowsModel::AltFamilyId) });
         env.SendSync(rows.VersionTo(TRowVersion(1, 10)).RowTo(0).MakeRows(70, 950));
         env.SendSync(rows.VersionTo(TRowVersion(2, 20)).RowTo(0).MakeRows(70, 950));
-        env.SendSync(NActors::NewEvent<NFake::TEvCompact>(TRowsModel::TableId));
+        env.SendSync(new NFake::TEvCompact(TRowsModel::TableId));
         env.WaitFor<NFake::TEvCompacted>();
         UNIT_ASSERT(leaderExecutor);
         leaderAttach.Remove();
@@ -8311,10 +8311,10 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_StickyPages) {
         // and the walk has to hand over that data page.
         env.SendSync(rows.VersionTo(TRowVersion(1, 1)).RowTo(0).MakeRows(1, 950));
 
-        env.SendSync(NActors::NewEvent<NFake::TEvCompact>(TRowsModel::TableId));
+        env.SendSync(new NFake::TEvCompact(TRowsModel::TableId));
         env.WaitFor<NFake::TEvCompacted>();
 
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxKeepFamilyInMemory(0)));
+        env.SendSync(new NFake::TEvExecute{ new TTxKeepFamilyInMemory(0) });
 
         int failedAttempts = 0;
         DoFullScan(env, failedAttempts);
@@ -8338,8 +8338,8 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_StickyPages) {
         ZeroSharedCache(env);
 
         env.SendSync(rows.MakeScheme(new TCompactionPolicy(), true));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxKeepFamilyInMemory(0)));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxKeepFamilyInMemory(TRowsModel::AltFamilyId)));
+        env.SendSync(new NFake::TEvExecute{ new TTxKeepFamilyInMemory(0) });
+        env.SendSync(new NFake::TEvExecute{ new TTxKeepFamilyInMemory(TRowsModel::AltFamilyId) });
 
         // 1 historic[0] + 10 historic[1] pages
         env.SendSync(rows.VersionTo(TRowVersion(1, 10)).RowTo(0).MakeRows(70, 950));
@@ -8347,7 +8347,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_StickyPages) {
         // 1 groups[0] + 10 groups[1] pages
         env.SendSync(rows.VersionTo(TRowVersion(2, 20)).RowTo(0).MakeRows(70, 950));
 
-        env.SendSync(NActors::NewEvent<NFake::TEvCompact>(TRowsModel::TableId));
+        env.SendSync(new NFake::TEvCompact(TRowsModel::TableId));
         env.WaitFor<NFake::TEvCompacted>();
 
         int failedAttempts = 0;
@@ -8380,13 +8380,13 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_StickyPages) {
         // 10 groups[0] pages
         env.SendSync(rows.VersionTo(TRowVersion(2, 20)).RowTo(0).MakeRows(70, 950));
 
-        env.SendSync(NActors::NewEvent<NFake::TEvCompact>(TRowsModel::TableId));
+        env.SendSync(new NFake::TEvCompact(TRowsModel::TableId));
         env.WaitFor<NFake::TEvCompacted>();
 
         // add family, old parts won't have it
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxAddFamily()));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxKeepFamilyInMemory(0)));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxKeepFamilyInMemory(TRowsModel::AltFamilyId)));
+        env.SendSync(new NFake::TEvExecute{ new TTxAddFamily() });
+        env.SendSync(new NFake::TEvExecute{ new TTxKeepFamilyInMemory(0) });
+        env.SendSync(new NFake::TEvExecute{ new TTxKeepFamilyInMemory(TRowsModel::AltFamilyId) });
 
         int failedAttempts = 0;
         DoFullScan(env, failedAttempts);
@@ -8417,12 +8417,12 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_StickyPages) {
         // 10 groups[0] pages
         env.SendSync(rows.VersionTo(TRowVersion(2, 20)).RowTo(0).MakeRows(70, 950));
 
-        env.SendSync(NActors::NewEvent<NFake::TEvCompact>(TRowsModel::TableId));
+        env.SendSync(new NFake::TEvCompact(TRowsModel::TableId));
         env.WaitFor<NFake::TEvCompacted>();
 
         // add family, old parts won't have it
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxAddFamily()));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxKeepFamilyInMemory(0)));
+        env.SendSync(new NFake::TEvExecute{ new TTxAddFamily() });
+        env.SendSync(new NFake::TEvExecute{ new TTxKeepFamilyInMemory(0) });
 
         int failedAttempts = 0;
         DoFullScan(env, failedAttempts);
@@ -8515,16 +8515,16 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_StickyPages) {
         env.SendSync(rows.VersionTo(TRowVersion(1, 10)).RowTo(0).MakeRows(70, 950));
         env.SendSync(rows.VersionTo(TRowVersion(2, 20)).RowTo(0).MakeRows(70, 950));
 
-        env.SendSync(NActors::NewEvent<NFake::TEvCompact>(TRowsModel::TableId));
+        env.SendSync(new NFake::TEvCompact(TRowsModel::TableId));
         env.WaitFor<NFake::TEvCompacted>();
 
         // Sticky and in memory at once: the walk pins the tree and preloads the pages it walks.
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxKeepFamilyInMemory(0)));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCachingFamily(0, ECacheMode::TryKeepInMemory)));
+        env.SendSync(new NFake::TEvExecute{ new TTxKeepFamilyInMemory(0) });
+        env.SendSync(new NFake::TEvExecute{ new TTxCachingFamily(0, ECacheMode::TryKeepInMemory) });
         UNIT_ASSERT(stickyIndexPageRequested);
 
         // The family stops being sticky, the in-memory mode stays, so the next attach re-seeds the walk.
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxKeepFamilyOnDisk(0)));
+        env.SendSync(new NFake::TEvExecute{ new TTxKeepFamilyOnDisk(0) });
         stickyIndexPageRequested = false;
         unstickySeeds = false;
 
@@ -8623,7 +8623,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_TryKeepInMemory) {
     }
 
     void DoFullScan(TMyEnvBase& env, int& failedAttempts, bool retry = false) {
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxFullScan(failedAttempts)), retry);
+        env.SendSync(new NFake::TEvExecute{ new TTxFullScan(failedAttempts) }, retry);
 
         WakeupSharedCache(env);
     }
@@ -8650,7 +8650,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_TryKeepInMemory) {
         auto cacheCounters = GetSharedPageCounters(env);
 
         env.SendSync(rows.MakeScheme(new TCompactionPolicy()));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCachingFamily(0, ECacheMode::Regular)));
+        env.SendSync(new NFake::TEvExecute{ new TTxCachingFamily(0, ECacheMode::Regular) });
 
         // 10 history pages
         env.SendSync(rows.VersionTo(TRowVersion(1, 10)).RowTo(0).MakeRows(70, 950));
@@ -8658,7 +8658,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_TryKeepInMemory) {
         // 10 data pages
         env.SendSync(rows.VersionTo(TRowVersion(2, 20)).RowTo(0).MakeRows(70, 950));
 
-        env.SendSync(NActors::NewEvent<NFake::TEvCompact>(TRowsModel::TableId));
+        env.SendSync(new NFake::TEvCompact(TRowsModel::TableId));
         env.WaitFor<NFake::TEvCompacted>();
 
         int failedAttempts = 0;
@@ -8688,7 +8688,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_TryKeepInMemory) {
         auto cacheCounters = GetSharedPageCounters(env);
 
         env.SendSync(rows.MakeScheme(new TCompactionPolicy()));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCachingFamily(0, ECacheMode::TryKeepInMemory)));
+        env.SendSync(new NFake::TEvExecute{ new TTxCachingFamily(0, ECacheMode::TryKeepInMemory) });
 
         // 10 history pages
         env.SendSync(rows.VersionTo(TRowVersion(1, 10)).RowTo(0).MakeRows(70, 950));
@@ -8696,7 +8696,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_TryKeepInMemory) {
         // 10 data pages
         env.SendSync(rows.VersionTo(TRowVersion(2, 20)).RowTo(0).MakeRows(70, 950));
 
-        env.SendSync(NActors::NewEvent<NFake::TEvCompact>(TRowsModel::TableId));
+        env.SendSync(new NFake::TEvCompact(TRowsModel::TableId));
         env.WaitFor<NFake::TEvCompacted>();
 
         int failedAttempts = 0;
@@ -8728,13 +8728,13 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_TryKeepInMemory) {
         auto cacheCounters = GetSharedPageCounters(env);
 
         env.SendSync(rows.MakeScheme(new TCompactionPolicy()));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCachingFamily(0, ECacheMode::TryKeepInMemory)));
+        env.SendSync(new NFake::TEvExecute{ new TTxCachingFamily(0, ECacheMode::TryKeepInMemory) });
 
         // 10 historic pages followed by 10 current pages.
         env.SendSync(rows.VersionTo(TRowVersion(1, 10)).RowTo(0).MakeRows(70, 950));
         env.SendSync(rows.VersionTo(TRowVersion(2, 20)).RowTo(0).MakeRows(70, 950));
 
-        env.SendSync(NActors::NewEvent<NFake::TEvCompact>(TRowsModel::TableId));
+        env.SendSync(new NFake::TEvCompact(TRowsModel::TableId));
         env.WaitFor<NFake::TEvCompacted>();
 
         int failedAttempts = 0;
@@ -8766,7 +8766,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_TryKeepInMemory) {
         auto cacheCounters = GetSharedPageCounters(env);
 
         env.SendSync(rows.MakeScheme(new TCompactionPolicy(), true));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCachingFamily(0, ECacheMode::TryKeepInMemory)));
+        env.SendSync(new NFake::TEvExecute{ new TTxCachingFamily(0, ECacheMode::TryKeepInMemory) });
 
         // 1 historic[0] + 10 historic[1] pages
         env.SendSync(rows.VersionTo(TRowVersion(1, 10)).RowTo(0).MakeRows(70, 950));
@@ -8774,7 +8774,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_TryKeepInMemory) {
         // 1 groups[0] + 10 groups[1] pages
         env.SendSync(rows.VersionTo(TRowVersion(2, 20)).RowTo(0).MakeRows(70, 950));
 
-        env.SendSync(NActors::NewEvent<NFake::TEvCompact>(TRowsModel::TableId));
+        env.SendSync(new NFake::TEvCompact(TRowsModel::TableId));
         env.WaitFor<NFake::TEvCompacted>();
 
         int failedAttempts = 0;
@@ -8804,7 +8804,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_TryKeepInMemory) {
 
         env.SendSync(rows.MakeScheme(new TCompactionPolicy(), true));
 
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCachingFamily(TRowsModel::AltFamilyId, ECacheMode::TryKeepInMemory)));
+        env.SendSync(new NFake::TEvExecute{ new TTxCachingFamily(TRowsModel::AltFamilyId, ECacheMode::TryKeepInMemory) });
 
         // 1 historic[0] + 10 historic[1] pages
         env.SendSync(rows.VersionTo(TRowVersion(1, 10)).RowTo(0).MakeRows(70, 950));
@@ -8812,7 +8812,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_TryKeepInMemory) {
         // 1 groups[0] + 10 groups[1] pages
         env.SendSync(rows.VersionTo(TRowVersion(2, 20)).RowTo(0).MakeRows(70, 950));
 
-        env.SendSync(NActors::NewEvent<NFake::TEvCompact>(TRowsModel::TableId));
+        env.SendSync(new NFake::TEvCompact(TRowsModel::TableId));
         env.WaitFor<NFake::TEvCompacted>();
 
         int failedAttempts = 0;
@@ -8842,7 +8842,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_TryKeepInMemory) {
 
         env.SendSync(rows.MakeScheme(new TCompactionPolicy(), true));
 
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCachingFamily(TRowsModel::AltFamilyId, ECacheMode::TryKeepInMemory)));
+        env.SendSync(new NFake::TEvExecute{ new TTxCachingFamily(TRowsModel::AltFamilyId, ECacheMode::TryKeepInMemory) });
 
         // 1 historic[0] + 10 historic[1] pages
         env.SendSync(rows.VersionTo(TRowVersion(1, 10)).RowTo(0).MakeRows(70, 950));
@@ -8850,7 +8850,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_TryKeepInMemory) {
         // 1 groups[0] + 10 groups[1] pages
         env.SendSync(rows.VersionTo(TRowVersion(2, 20)).RowTo(0).MakeRows(70, 950));
 
-        env.SendSync(NActors::NewEvent<NFake::TEvCompact>(TRowsModel::TableId));
+        env.SendSync(new NFake::TEvCompact(TRowsModel::TableId));
         env.WaitFor<NFake::TEvCompacted>();
 
         int failedAttempts = 0;
@@ -8879,8 +8879,8 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_TryKeepInMemory) {
         auto cacheCounters = GetSharedPageCounters(env);
 
         env.SendSync(rows.MakeScheme(new TCompactionPolicy(), true));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCachingFamily(0, ECacheMode::TryKeepInMemory)));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCachingFamily(TRowsModel::AltFamilyId, ECacheMode::TryKeepInMemory)));
+        env.SendSync(new NFake::TEvExecute{ new TTxCachingFamily(0, ECacheMode::TryKeepInMemory) });
+        env.SendSync(new NFake::TEvExecute{ new TTxCachingFamily(TRowsModel::AltFamilyId, ECacheMode::TryKeepInMemory) });
 
         // 1 historic[0] + 10 historic[1] pages
         env.SendSync(rows.VersionTo(TRowVersion(1, 10)).RowTo(0).MakeRows(70, 950));
@@ -8888,7 +8888,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_TryKeepInMemory) {
         // 1 groups[0] + 10 groups[1] pages
         env.SendSync(rows.VersionTo(TRowVersion(2, 20)).RowTo(0).MakeRows(70, 950));
 
-        env.SendSync(NActors::NewEvent<NFake::TEvCompact>(TRowsModel::TableId));
+        env.SendSync(new NFake::TEvCompact(TRowsModel::TableId));
         env.WaitFor<NFake::TEvCompacted>();
 
         int failedAttempts = 0;
@@ -8925,13 +8925,13 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_TryKeepInMemory) {
         // 10 groups[0] pages
         env.SendSync(rows.VersionTo(TRowVersion(2, 20)).RowTo(0).MakeRows(70, 950));
 
-        env.SendSync(NActors::NewEvent<NFake::TEvCompact>(TRowsModel::TableId));
+        env.SendSync(new NFake::TEvCompact(TRowsModel::TableId));
         env.WaitFor<NFake::TEvCompacted>();
 
         // add family, old parts won't have it
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxAddFamily()));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCachingFamily(0, ECacheMode::TryKeepInMemory)));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCachingFamily(TRowsModel::AltFamilyId, ECacheMode::TryKeepInMemory)));
+        env.SendSync(new NFake::TEvExecute{ new TTxAddFamily() });
+        env.SendSync(new NFake::TEvExecute{ new TTxCachingFamily(0, ECacheMode::TryKeepInMemory) });
+        env.SendSync(new NFake::TEvExecute{ new TTxCachingFamily(TRowsModel::AltFamilyId, ECacheMode::TryKeepInMemory) });
 
         int failedAttempts = 0;
         DoFullScan(env, failedAttempts);
@@ -8967,12 +8967,12 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_TryKeepInMemory) {
         // 10 groups[0] pages
         env.SendSync(rows.VersionTo(TRowVersion(2, 20)).RowTo(0).MakeRows(70, 950));
 
-        env.SendSync(NActors::NewEvent<NFake::TEvCompact>(TRowsModel::TableId));
+        env.SendSync(new NFake::TEvCompact(TRowsModel::TableId));
         env.WaitFor<NFake::TEvCompacted>();
 
         // add family, old parts won't have it
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxAddFamily()));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCachingFamily(0, ECacheMode::TryKeepInMemory)));
+        env.SendSync(new NFake::TEvExecute{ new TTxAddFamily() });
+        env.SendSync(new NFake::TEvExecute{ new TTxCachingFamily(0, ECacheMode::TryKeepInMemory) });
 
         int failedAttempts = 0;
         DoFullScan(env, failedAttempts);
@@ -9001,8 +9001,8 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_TryKeepInMemory) {
         auto cacheCounters = GetSharedPageCounters(env);
 
         env.SendSync(rows.MakeScheme(new TCompactionPolicy(), true));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCachingFamily(0, ECacheMode::TryKeepInMemory)));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCachingFamily(TRowsModel::AltFamilyId, ECacheMode::TryKeepInMemory)));
+        env.SendSync(new NFake::TEvExecute{ new TTxCachingFamily(0, ECacheMode::TryKeepInMemory) });
+        env.SendSync(new NFake::TEvExecute{ new TTxCachingFamily(TRowsModel::AltFamilyId, ECacheMode::TryKeepInMemory) });
 
         // 1 historic[0] + 10 historic[1] pages
         env.SendSync(rows.VersionTo(TRowVersion(1, 10)).RowTo(0).MakeRows(70, 950));
@@ -9010,12 +9010,12 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_TryKeepInMemory) {
         // 1 groups[0] + 10 groups[1] pages
         env.SendSync(rows.VersionTo(TRowVersion(2, 20)).RowTo(0).MakeRows(70, 950));
 
-        env.SendSync(NActors::NewEvent<NFake::TEvCompact>(TRowsModel::TableId));
+        env.SendSync(new NFake::TEvCompact(TRowsModel::TableId));
         env.WaitFor<NFake::TEvCompacted>();
 
         // Disable TryKeepInMemory mode
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCachingFamily(0, ECacheMode::Regular)));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCachingFamily(TRowsModel::AltFamilyId, ECacheMode::Regular)));
+        env.SendSync(new NFake::TEvExecute{ new TTxCachingFamily(0, ECacheMode::Regular) });
+        env.SendSync(new NFake::TEvExecute{ new TTxCachingFamily(TRowsModel::AltFamilyId, ECacheMode::Regular) });
 
         int failedAttempts = 0;
         DoFullScan(env, failedAttempts);
@@ -9044,8 +9044,8 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_TryKeepInMemory) {
         auto cacheCounters = GetSharedPageCounters(env);
 
         env.SendSync(rows.MakeScheme(new TCompactionPolicy(), true));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCachingFamily(0, ECacheMode::TryKeepInMemory)));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCachingFamily(TRowsModel::AltFamilyId, ECacheMode::TryKeepInMemory)));
+        env.SendSync(new NFake::TEvExecute{ new TTxCachingFamily(0, ECacheMode::TryKeepInMemory) });
+        env.SendSync(new NFake::TEvExecute{ new TTxCachingFamily(TRowsModel::AltFamilyId, ECacheMode::TryKeepInMemory) });
 
         // 1 historic[0] + 10 historic[1] pages
         env.SendSync(rows.VersionTo(TRowVersion(1, 10)).RowTo(0).MakeRows(70, 950));
@@ -9053,11 +9053,11 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_TryKeepInMemory) {
         // 1 groups[0] + 10 groups[1] pages
         env.SendSync(rows.VersionTo(TRowVersion(2, 20)).RowTo(0).MakeRows(70, 950));
 
-        env.SendSync(NActors::NewEvent<NFake::TEvCompact>(TRowsModel::TableId));
+        env.SendSync(new NFake::TEvCompact(TRowsModel::TableId));
         env.WaitFor<NFake::TEvCompacted>();
 
         // Disable TryKeepInMemory mode only in default family
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCachingFamily(0, ECacheMode::Regular)));
+        env.SendSync(new NFake::TEvExecute{ new TTxCachingFamily(0, ECacheMode::Regular) });
 
         int failedAttempts = 0;
         DoFullScan(env, failedAttempts);
@@ -9097,13 +9097,13 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_TryKeepInMemory) {
 
         Cerr << "... initializing schema" << Endl;
         env.SendSync(rows.MakeScheme(new TCompactionPolicy()));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCachingFamily(0, ECacheMode::TryKeepInMemory)));
+        env.SendSync(new NFake::TEvExecute{ new TTxCachingFamily(0, ECacheMode::TryKeepInMemory) });
 
         Cerr << "... inserting rows" << Endl;
         env.SendSync(rows.MakeRows(10, 0, 10));
 
         Cerr << "...compacting table" << Endl;
-        env.SendSync(NActors::NewEvent<NFake::TEvCompact>(TRowsModel::TableId));
+        env.SendSync(new NFake::TEvCompact(TRowsModel::TableId));
         env.WaitFor<NFake::TEvCompacted>();
         leaderAttach.Wait(TDuration::Seconds(5));
         leaderAttach.Stop();
@@ -9233,13 +9233,13 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_BTreeIndex) {
         env.SendSync(rows.VersionTo(TRowVersion(1, 10)).RowTo(0).MakeRows(1000, 950));
         env.SendSync(rows.VersionTo(TRowVersion(2, 20)).RowTo(0).MakeRows(1000, 950));
 
-        env.SendSync(NActors::NewEvent<NFake::TEvCompact>(TRowsModel::TableId));
+        env.SendSync(new NFake::TEvCompact(TRowsModel::TableId));
         env.WaitFor<NFake::TEvCompacted>();
 
         // all pages are always kept in shared cache (except flat index)
         UNIT_ASSERT_GE(counters->ActivePages->Val(), 334);
 
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxFullScan(readRows, failedAttempts)));
+        env.SendSync(new NFake::TEvExecute{ new TTxFullScan(readRows, failedAttempts) });
         UNIT_ASSERT_VALUES_EQUAL(readRows, 1000);
         UNIT_ASSERT_VALUES_EQUAL(failedAttempts, 0);
 
@@ -9248,7 +9248,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_BTreeIndex) {
         env.FireDummyTablet(ui32(NFake::TDummy::EFlg::Comp));
 
         // after restart we have no pages in private cache
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxFullScan(readRows, failedAttempts)), true);
+        env.SendSync(new NFake::TEvExecute{ new TTxFullScan(readRows, failedAttempts) }, true);
         UNIT_ASSERT_VALUES_EQUAL(readRows, 1000);
         UNIT_ASSERT_VALUES_EQUAL(failedAttempts, 330);
     }
@@ -9271,13 +9271,13 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_BTreeIndex) {
         env.SendSync(rows.VersionTo(TRowVersion(1, 10)).RowTo(0).MakeRows(1000, 950));
         env.SendSync(rows.VersionTo(TRowVersion(2, 20)).RowTo(0).MakeRows(1000, 950));
 
-        env.SendSync(NActors::NewEvent<NFake::TEvCompact>(TRowsModel::TableId));
+        env.SendSync(new NFake::TEvCompact(TRowsModel::TableId));
         env.WaitFor<NFake::TEvCompacted>();
 
         // all pages are always kept in shared cache (except flat index)
         UNIT_ASSERT_GE(counters->ActivePages->Val(), 334);
 
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxFullScan(readRows, failedAttempts)));
+        env.SendSync(new NFake::TEvExecute{ new TTxFullScan(readRows, failedAttempts) });
         UNIT_ASSERT_VALUES_EQUAL(readRows, 1000);
         UNIT_ASSERT_VALUES_EQUAL(failedAttempts, 0);
 
@@ -9286,7 +9286,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_BTreeIndex) {
         env.FireDummyTablet(ui32(NFake::TDummy::EFlg::Comp));
 
         // after restart we have no pages in private cache
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxFullScan(readRows, failedAttempts)), true);
+        env.SendSync(new NFake::TEvExecute{ new TTxFullScan(readRows, failedAttempts) }, true);
         UNIT_ASSERT_VALUES_EQUAL(readRows, 1000);
         UNIT_ASSERT_VALUES_EQUAL(failedAttempts, 330);
     }
@@ -9310,13 +9310,13 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_BTreeIndex) {
         env.SendSync(rows.VersionTo(TRowVersion(1, 10)).RowTo(0).MakeRows(1000, 950));
         env.SendSync(rows.VersionTo(TRowVersion(2, 20)).RowTo(0).MakeRows(1000, 950));
 
-        env.SendSync(NActors::NewEvent<NFake::TEvCompact>(TRowsModel::TableId));
+        env.SendSync(new NFake::TEvCompact(TRowsModel::TableId));
         env.WaitFor<NFake::TEvCompacted>();
 
         // all pages are always kept in shared cache
         UNIT_ASSERT_GE(counters->ActivePages->Val(), 290);
 
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxFullScan(readRows, failedAttempts)));
+        env.SendSync(new NFake::TEvExecute{ new TTxFullScan(readRows, failedAttempts) });
         UNIT_ASSERT_VALUES_EQUAL(readRows, 1000);
         UNIT_ASSERT_VALUES_EQUAL(failedAttempts, 0);
 
@@ -9325,7 +9325,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_BTreeIndex) {
         env.FireDummyTablet(ui32(NFake::TDummy::EFlg::Comp));
 
         // after restart we have no pages in private cache except flat index
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxFullScan(readRows, failedAttempts)), true);
+        env.SendSync(new NFake::TEvExecute{ new TTxFullScan(readRows, failedAttempts) }, true);
         UNIT_ASSERT_VALUES_EQUAL(readRows, 1000);
         UNIT_ASSERT_VALUES_EQUAL(failedAttempts, 286);
     }
@@ -9349,13 +9349,13 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_BTreeIndex) {
         env.SendSync(rows.VersionTo(TRowVersion(1, 10)).RowTo(0).MakeRows(1000, 950));
         env.SendSync(rows.VersionTo(TRowVersion(2, 20)).RowTo(0).MakeRows(1000, 950));
 
-        env.SendSync(NActors::NewEvent<NFake::TEvCompact>(TRowsModel::TableId));
+        env.SendSync(new NFake::TEvCompact(TRowsModel::TableId));
         env.WaitFor<NFake::TEvCompacted>();
 
         // all pages are always kept in shared cache
         UNIT_ASSERT_GE(counters->ActivePages->Val(), 334);
 
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxFullScan(readRows, failedAttempts)));
+        env.SendSync(new NFake::TEvExecute{ new TTxFullScan(readRows, failedAttempts) });
         UNIT_ASSERT_VALUES_EQUAL(readRows, 1000);
         UNIT_ASSERT_VALUES_EQUAL(failedAttempts, 0);
 
@@ -9364,7 +9364,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_BTreeIndex) {
         env.FireDummyTablet(ui32(NFake::TDummy::EFlg::Comp));
 
         // after restart we have no pages in private cache
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxFullScan(readRows, failedAttempts)), true);
+        env.SendSync(new NFake::TEvExecute{ new TTxFullScan(readRows, failedAttempts) }, true);
         UNIT_ASSERT_VALUES_EQUAL(readRows, 1000);
         UNIT_ASSERT_VALUES_EQUAL(failedAttempts, 330);
     }
@@ -9388,13 +9388,13 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_BTreeIndex) {
         env.SendSync(rows.VersionTo(TRowVersion(1, 10)).RowTo(0).MakeRows(1000, 950));
         env.SendSync(rows.VersionTo(TRowVersion(2, 20)).RowTo(0).MakeRows(1000, 950));
 
-        env.SendSync(NActors::NewEvent<NFake::TEvCompact>(TRowsModel::TableId));
+        env.SendSync(new NFake::TEvCompact(TRowsModel::TableId));
         env.WaitFor<NFake::TEvCompacted>();
 
         // all pages are always kept in shared cache
         UNIT_ASSERT_GE(counters->ActivePages->Val(), 290);
 
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxFullScan(readRows, failedAttempts)));
+        env.SendSync(new NFake::TEvExecute{ new TTxFullScan(readRows, failedAttempts) });
         UNIT_ASSERT_VALUES_EQUAL(readRows, 1000);
         UNIT_ASSERT_VALUES_EQUAL(failedAttempts, 0);
 
@@ -9403,7 +9403,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_BTreeIndex) {
         env.FireDummyTablet(ui32(NFake::TDummy::EFlg::Comp));
 
         // after restart we have no pages in private cache except flat index
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxFullScan(readRows, failedAttempts)), true);
+        env.SendSync(new NFake::TEvExecute{ new TTxFullScan(readRows, failedAttempts) }, true);
         UNIT_ASSERT_VALUES_EQUAL(readRows, 1000);
         UNIT_ASSERT_VALUES_EQUAL(failedAttempts, 286);
     }
@@ -9427,13 +9427,13 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_BTreeIndex) {
         env.SendSync(rows.VersionTo(TRowVersion(1, 10)).RowTo(0).MakeRows(1000, 950));
         env.SendSync(rows.VersionTo(TRowVersion(2, 20)).RowTo(0).MakeRows(1000, 950));
 
-        env.SendSync(NActors::NewEvent<NFake::TEvCompact>(TRowsModel::TableId));
+        env.SendSync(new NFake::TEvCompact(TRowsModel::TableId));
         env.WaitFor<NFake::TEvCompacted>();
 
         // all pages are always kept in shared cache (except flat index)
         UNIT_ASSERT_GE(counters->ActivePages->Val(), 334);
 
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxFullScan(readRows, failedAttempts)));
+        env.SendSync(new NFake::TEvExecute{ new TTxFullScan(readRows, failedAttempts) });
         UNIT_ASSERT_VALUES_EQUAL(readRows, 1000);
         UNIT_ASSERT_VALUES_EQUAL(failedAttempts, 0);
 
@@ -9444,7 +9444,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_BTreeIndex) {
 
         // after restart we have no pages in private cache except flat index
         // but use only flat index
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxFullScan(readRows, failedAttempts)), true);
+        env.SendSync(new NFake::TEvExecute{ new TTxFullScan(readRows, failedAttempts) }, true);
         UNIT_ASSERT_VALUES_EQUAL(readRows, 1000);
         UNIT_ASSERT_VALUES_EQUAL(failedAttempts, 286);
     }
@@ -9479,12 +9479,12 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_BTreeIndex) {
         auto policy = MakeIntrusive<TCompactionPolicy>();
         policy->MinBTreeIndexNodeSize = 128;
         env.SendSync(rows.MakeScheme(std::move(policy)));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxSetCacheMode(NSharedCache::ECacheMode::TryKeepInMemory)));
+        env.SendSync(new NFake::TEvExecute{ new TTxSetCacheMode(NSharedCache::ECacheMode::TryKeepInMemory) });
 
         env.SendSync(rows.VersionTo(TRowVersion(1, 10)).RowTo(0).MakeRows(1000, 950));
         env.SendSync(rows.VersionTo(TRowVersion(2, 20)).RowTo(0).MakeRows(1000, 950));
 
-        env.SendSync(NActors::NewEvent<NFake::TEvCompact>(TRowsModel::TableId));
+        env.SendSync(new NFake::TEvCompact(TRowsModel::TableId));
         env.WaitFor<NFake::TEvCompacted>();
 
         env.SendSync(new TEvents::TEvPoison, false, true);
@@ -9499,7 +9499,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_BTreeIndex) {
         }
 
         const ui64 missesBeforeRead = counters->CacheMissInMemoryPages->Val();
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxFullScan(readRows, failedAttempts)), true);
+        env.SendSync(new NFake::TEvExecute{ new TTxFullScan(readRows, failedAttempts) }, true);
         UNIT_ASSERT_VALUES_EQUAL(readRows, 1000);
         UNIT_ASSERT(v1IndexRequested);
         UNIT_ASSERT(!v2IndexRequested);
@@ -9532,14 +9532,14 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_BTreeIndex) {
         env.SendSync(rows.VersionTo(TRowVersion(1, 10)).RowTo(0).MakeRows(1000, 950));
         env.SendSync(rows.VersionTo(TRowVersion(2, 20)).RowTo(0).MakeRows(1000, 950));
 
-        env.SendSync(NActors::NewEvent<NFake::TEvCompact>(TRowsModel::TableId));
+        env.SendSync(new NFake::TEvCompact(TRowsModel::TableId));
         env.WaitFor<NFake::TEvCompacted>();
 
         // gen 0 data pages are always kept in shared cache
         // b-tree index pages are always kept in shared cache
         UNIT_ASSERT_GE(counters->ActivePages->Val(), 48);
 
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxFullScan(readRows, failedAttempts)));
+        env.SendSync(new NFake::TEvExecute{ new TTxFullScan(readRows, failedAttempts) });
         UNIT_ASSERT_VALUES_EQUAL(readRows, 1000);
         UNIT_ASSERT_VALUES_EQUAL(failedAttempts, 286);
 
@@ -9548,7 +9548,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_BTreeIndex) {
         env.FireDummyTablet(ui32(NFake::TDummy::EFlg::Comp));
 
         // after restart we have no pages in private cache
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxFullScan(readRows, failedAttempts)), true);
+        env.SendSync(new NFake::TEvExecute{ new TTxFullScan(readRows, failedAttempts) }, true);
         UNIT_ASSERT_VALUES_EQUAL(readRows, 1000);
         UNIT_ASSERT_VALUES_EQUAL(failedAttempts, 330);
     }
@@ -9601,9 +9601,9 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Reboot) {
                 return tabletActor = new TTestFlatTablet(env.Edge, tablet, info);
             }, 0, &starter);
             env.WaitForWakeUp();
-            env.SendEv(tabletActor->SelfId(), NActors::NewEvent<TEvTestFlatTablet::TEvQueueScan>(data.Rows(), true));
+            env.SendEv(tabletActor->SelfId(), new TEvTestFlatTablet::TEvQueueScan(data.Rows(), true));
             env.WaitForWakeUp();
-            env.SendEv(tabletActor->SelfId(), NActors::NewEvent<TEvTestFlatTablet::TEvStartQueuedScan>());
+            env.SendEv(tabletActor->SelfId(), new TEvTestFlatTablet::TEvStartQueuedScan());
             TAutoPtr<IEventHandle> handle;
             env->GrabEdgeEventRethrow<TEvTestFlatTablet::TEvScanFinished>(handle);
             env.SendEv(tabletActor->SelfId(), new TEvents::TEvPoison);
@@ -9848,7 +9848,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_CutTabletHistory) {
         TIntrusivePtr<TCompactionPolicy> policy = new TCompactionPolicy();
 
         env.SendSync(data.MakeScheme(std::move(policy)));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxChangeRoom()));
+        env.SendSync(new NFake::TEvExecute{ new TTxChangeRoom() });
         env.SendSync(data.MakeRows(1000));
 
         env.SendSync(new TEvents::TEvPoison, false, true);
@@ -9900,7 +9900,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_CutTabletHistory) {
         TIntrusivePtr<TCompactionPolicy> policy = new TCompactionPolicy();
 
         env.SendSync(data.MakeScheme(std::move(policy)));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxChangeRoom()));
+        env.SendSync(new NFake::TEvExecute{ new TTxChangeRoom() });
         env.SendSync(data.MakeRows(1000, 255));
         env.SendSync(data.MakeRows(255));
 
@@ -9960,7 +9960,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_CutTabletHistory) {
         TIntrusivePtr<TCompactionPolicy> policy = new TCompactionPolicy();
 
         env.SendSync(data.MakeScheme(std::move(policy)));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxChangeRoom()));
+        env.SendSync(new NFake::TEvExecute{ new TTxChangeRoom() });
         env.SendSync(data.MakeRows(1000, 255));
         env.SendSync(data.MakeRows(255));
 
@@ -10063,9 +10063,9 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_CutTabletHistory) {
         fire(nullptr);
         env.SendSync(data.MakeScheme(new TCompactionPolicy()));
         // Keep schema on channel 1 and reassign only the data family on channel 2.
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxChangeRoom()));
+        env.SendSync(new NFake::TEvExecute{new TTxChangeRoom()});
         env.SendSync(data.MakeRows(1000));
-        env.SendSync(NActors::NewEvent<NFake::TEvCompact>(TRowsModel::TableId));
+        env.SendSync(new NFake::TEvCompact(TRowsModel::TableId));
         env.WaitFor<NFake::TEvCompacted>();
         env.SendSync(new TEvents::TEvPoison, false, true);
         // The tablet and its NFake::TOwner each acknowledge shutdown.
@@ -10129,14 +10129,14 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_CutTabletHistory) {
             cut << channel << " ";
         }
         UNIT_ASSERT_C(cutChannels == (std::set<ui32>{2}), "channels cut: " << cut);
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCheckPreservedRows(1000)));
+        env.SendSync(new NFake::TEvExecute{new TTxCheckPreservedRows(1000)});
         env.SendSync(new TEvents::TEvPoison, false, true);
         env.WaitForGone();
 
         // Apply the requested removal in the next tablet boot's storage info.
         starter.RemoveOldHistory = true;
         fire(&starter);
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCheckPreservedRows(1000)));
+        env.SendSync(new NFake::TEvExecute{new TTxCheckPreservedRows(1000)});
         env.SendSync(new TEvents::TEvPoison, false, true);
         // The tablet and its NFake::TOwner each acknowledge shutdown.
         env.WaitForGone();
@@ -10295,7 +10295,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_LowPriorityTxs) {
         env.FireDummyTablet();
 
         TTxState first, second, third;
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>([&](auto* x, const auto& ctx) {
+        env.SendSync(new NFake::TEvExecute{[&](auto* x, const auto& ctx) {
             x->Enqueue(new TCallbackTx(first, [&](auto&, const auto&) {
                 UNIT_ASSERT(!x->TryExecuteReadyTransaction()); // No nested execution.
                 return true;
@@ -10311,12 +10311,12 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_LowPriorityTxs) {
             // Both posted activations remain; one can serve a new transaction
             // and the other must safely handle an empty queue.
             x->Enqueue(new TSimpleTx(third));
-            ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvExecute>([&](auto* x, const auto& ctx) {
+            ctx.Send(ctx.SelfID, new NFake::TEvExecute{[&](auto* x, const auto& ctx) {
                 UNIT_ASSERT_VALUES_EQUAL(third.Executed, 1);
                 UNIT_ASSERT(!x->TryExecuteReadyTransaction());
                 ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
-            }));
-        }));
+            }});
+        }});
     }
 
     Y_UNIT_TEST(TestHelpLowPriorityQueue) {
@@ -10324,7 +10324,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_LowPriorityTxs) {
         env.FireDummyTablet();
 
         TTxState normal, first, second, third, fourth;
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>([&](auto* x, const auto& ctx) {
+        env.SendSync(new NFake::TEvExecute{[&](auto* x, const auto& ctx) {
             x->EnqueueLowPriority(new TSimpleTx(first));
             x->EnqueueLowPriority(new TSimpleTx(second));
             x->Enqueue(new TSimpleTx(normal));
@@ -10340,22 +10340,22 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_LowPriorityTxs) {
 
             // The posted normal and low-priority activations must safely
             // consume an empty queue without executing any transaction twice.
-            ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvExecute>([&](auto* x, const auto& ctx) {
+            ctx.Send(ctx.SelfID, new NFake::TEvExecute{[&](auto* x, const auto& ctx) {
                 UNIT_ASSERT(!x->TryExecuteReadyTransaction());
                 // After the stale events have been consumed, new low-priority
                 // work must still activate, one transaction per mailbox turn.
                 x->EnqueueLowPriority(new TSimpleTx(third));
                 x->EnqueueLowPriority(new TSimpleTx(fourth));
-                ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvExecute>([&](auto*, const auto& ctx) {
+                ctx.Send(ctx.SelfID, new NFake::TEvExecute{[&](auto*, const auto& ctx) {
                     UNIT_ASSERT_VALUES_EQUAL(third.Executed, 1);
                     UNIT_ASSERT_VALUES_EQUAL(fourth.Executed, 0);
-                    ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvExecute>([&](auto*, const auto& ctx) {
+                    ctx.Send(ctx.SelfID, new NFake::TEvExecute{[&](auto*, const auto& ctx) {
                         UNIT_ASSERT_VALUES_EQUAL(fourth.Executed, 1);
                         ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
-                    }));
-                }));
-            }));
-        }));
+                    }});
+                }});
+            }});
+        }});
         for (const auto* state : {&normal, &first, &second, &third, &fourth}) {
             UNIT_ASSERT_VALUES_EQUAL(state->Executed, 1);
             UNIT_ASSERT_VALUES_EQUAL(state->Completed, 1);
@@ -10372,8 +10372,8 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_LowPriorityTxs) {
         ui64 id1 = 0;
         ui64 id2 = 0;
         ui64 id3 = 0;
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>([&](auto*, const auto& ctx) {
-            ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvExecute>([&](auto* x, const auto& ctx) {
+        env.SendSync(new NFake::TEvExecute{[&](auto*, const auto& ctx) {
+            ctx.Send(ctx.SelfID, new NFake::TEvExecute{[&](auto* x, const auto& ctx) {
                 id1 = x->EnqueueLowPriority(new TSimpleTx(tx1));
                 Y_ENSURE(tx1.Executed == 0);
                 id2 = x->Enqueue(new TSimpleTx(tx2));
@@ -10381,33 +10381,33 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_LowPriorityTxs) {
                 id3 = x->Enqueue(new TSimpleTx(tx3));
                 Y_ENSURE(tx3.Executed == 0);
                 // Validate this new mailbox event is handled after tx3 is executed and destroyed, i.e. it's high priority
-                ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvExecute>([&](auto*, const auto&) {
+                ctx.Send(ctx.SelfID, new NFake::TEvExecute{[&](auto*, const auto&) {
                     Y_ENSURE(tx3.Executed == 1);
                     Y_ENSURE(tx3.Destroyed == 1);
-                }));
-            }));
-            ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvExecute>([&](auto* x, const auto&) {
+                }});
+            }});
+            ctx.Send(ctx.SelfID, new NFake::TEvExecute{[&](auto* x, const auto&) {
                 Y_ENSURE(id1 != 0);
                 Y_ENSURE(tx1.Executed == 0);
                 Y_ENSURE(tx1.Destroyed == 0);
                 bool ok = x->CancelTransaction(id1);
                 Y_ENSURE(ok);
                 Y_ENSURE(tx1.Destroyed == 1);
-            }));
-            ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvExecute>([&](auto* x, const auto&) {
+            }});
+            ctx.Send(ctx.SelfID, new NFake::TEvExecute{[&](auto* x, const auto&) {
                 Y_ENSURE(id2 != 0);
                 Y_ENSURE(tx2.Executed == 0);
                 Y_ENSURE(tx2.Destroyed == 0);
                 bool ok = x->CancelTransaction(id2);
                 Y_ENSURE(ok);
                 Y_ENSURE(tx2.Destroyed == 1);
-            }));
-            ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvExecute>([&](auto*, const auto& ctx) {
-                ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvExecute>([&](auto*, const auto& ctx) {
+            }});
+            ctx.Send(ctx.SelfID, new NFake::TEvExecute{[&](auto*, const auto& ctx) {
+                ctx.Send(ctx.SelfID, new NFake::TEvExecute{[&](auto*, const auto& ctx) {
                     ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
-                }));
-            }));
-        }));
+                }});
+            }});
+        }});
     }
 
     Y_UNIT_TEST(TestLowPriority) {
@@ -10418,27 +10418,27 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_LowPriorityTxs) {
         TTxState tx1, tx2;
         ui64 id1 = 0;
         ui64 id2 = 0;
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>([&](auto*, const auto& ctx) {
-            ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvExecute>([&](auto* x, const auto& ctx) {
+        env.SendSync(new NFake::TEvExecute{[&](auto*, const auto& ctx) {
+            ctx.Send(ctx.SelfID, new NFake::TEvExecute{[&](auto* x, const auto& ctx) {
                 id1 = x->EnqueueLowPriority(new TSimpleTx(tx1));
                 Y_ENSURE(tx1.Executed == 0);
                 id2 = x->EnqueueLowPriority(new TSimpleTx(tx2));
                 Y_ENSURE(tx2.Executed == 0);
-                ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvExecute>([&](auto*, const auto& ctx) {
+                ctx.Send(ctx.SelfID, new NFake::TEvExecute{[&](auto*, const auto& ctx) {
                     Y_ENSURE(tx1.Executed == 1);
                     Y_ENSURE(tx1.Completed == 1);
                     Y_ENSURE(tx1.Destroyed == 1);
                     Y_ENSURE(tx2.Executed == 0);
                     Y_ENSURE(tx2.Destroyed == 0);
-                    ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvExecute>([&](auto*, const auto& ctx) {
+                    ctx.Send(ctx.SelfID, new NFake::TEvExecute{[&](auto*, const auto& ctx) {
                         Y_ENSURE(tx2.Executed == 1);
                         Y_ENSURE(tx2.Completed == 1);
                         Y_ENSURE(tx2.Destroyed == 1);
                         ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
-                    }));
-                }));
-            }));
-        }));
+                    }});
+                }});
+            }});
+        }});
     }
 
     Y_UNIT_TEST(TestLowPriorityCancel) {
@@ -10449,14 +10449,14 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_LowPriorityTxs) {
         TTxState tx1, tx2;
         ui64 id1 = 0;
         ui64 id2 = 0;
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>([&](auto*, const auto& ctx) {
-            ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvExecute>([&](auto* x, const auto& ctx) {
+        env.SendSync(new NFake::TEvExecute{[&](auto*, const auto& ctx) {
+            ctx.Send(ctx.SelfID, new NFake::TEvExecute{[&](auto* x, const auto& ctx) {
                 id1 = x->EnqueueLowPriority(new TSimpleTx(tx1));
                 Y_ENSURE(tx1.Executed == 0);
                 id2 = x->EnqueueLowPriority(new TSimpleTx(tx2));
                 Y_ENSURE(tx2.Executed == 0);
                 // The next new mailbox event is supposed to execute after tx1 is executed, but before tx2
-                ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvExecute>([&](auto* x, const auto& ctx) {
+                ctx.Send(ctx.SelfID, new NFake::TEvExecute{[&](auto* x, const auto& ctx) {
                     Y_ENSURE(tx1.Executed == 1);
                     Y_ENSURE(tx1.Destroyed == 1);
                     bool ok1 = x->CancelTransaction(id1);
@@ -10467,22 +10467,22 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_LowPriorityTxs) {
                     Y_ENSURE(ok2);
                     Y_ENSURE(tx2.Executed == 0);
                     Y_ENSURE(tx2.Destroyed == 1);
-                    ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvExecute>([&](auto*, const auto& ctx) {
+                    ctx.Send(ctx.SelfID, new NFake::TEvExecute{[&](auto*, const auto& ctx) {
                         ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
-                    }));
-                }));
-            }));
-            ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvExecute>([&](auto*, const auto&) {
+                    }});
+                }});
+            }});
+            ctx.Send(ctx.SelfID, new NFake::TEvExecute{[&](auto*, const auto&) {
                 Y_ENSURE(id1 != 0);
                 Y_ENSURE(tx1.Executed == 0);
                 Y_ENSURE(tx1.Destroyed == 0);
-            }));
-            ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvExecute>([&](auto*, const auto&) {
+            }});
+            ctx.Send(ctx.SelfID, new NFake::TEvExecute{[&](auto*, const auto&) {
                 Y_ENSURE(id2 != 0);
                 Y_ENSURE(tx2.Executed == 0);
                 Y_ENSURE(tx2.Destroyed == 0);
-            }));
-        }));
+            }});
+        }});
     }
 
     Y_UNIT_TEST(TestLowPriorityAllocatingCancel) {
@@ -10493,32 +10493,32 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_LowPriorityTxs) {
         TTxState tx1, tx2;
         ui64 id1 = 0;
         ui64 id2 = 0;
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>([&](auto*, const auto& ctx) {
-            ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvExecute>([&](auto* x, const auto& ctx) {
+        env.SendSync(new NFake::TEvExecute{[&](auto*, const auto& ctx) {
+            ctx.Send(ctx.SelfID, new NFake::TEvExecute{[&](auto* x, const auto& ctx) {
                 id1 = x->EnqueueLowPriority(new TAllocatingTx(tx1));
                 id2 = x->EnqueueLowPriority(new TSimpleTx(tx2));
-                ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvExecute>([&](auto* x, const auto& ctx) {
+                ctx.Send(ctx.SelfID, new NFake::TEvExecute{[&](auto* x, const auto& ctx) {
                     Y_ENSURE(tx1.Executed == 1);
                     Y_ENSURE(tx1.Destroyed == 0);
                     bool ok = x->CancelTransaction(id1);
                     Y_ENSURE(ok);
                     // Transaction is requesting more memory and cannot be destroyed
                     Y_ENSURE(tx1.Destroyed == 0);
-                    ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvExecute>([&](auto*, const auto&) {
+                    ctx.Send(ctx.SelfID, new NFake::TEvExecute{[&](auto*, const auto&) {
                         Y_ENSURE(tx2.Executed == 1);
                         Y_ENSURE(tx2.Completed == 1);
                         Y_ENSURE(tx2.Destroyed == 1);
-                    }));
-                    ctx.Schedule(TDuration::MilliSeconds(1), NActors::NewEvent<NFake::TEvExecute>([&](auto*, const auto& ctx) {
+                    }});
+                    ctx.Schedule(TDuration::MilliSeconds(1), new NFake::TEvExecute{[&](auto*, const auto& ctx) {
                         // We should observe tx1 destroyed eventually, not executing again
                         Y_ENSURE(tx1.Executed == 1);
                         Y_ENSURE(tx1.Completed == 0);
                         Y_ENSURE(tx1.Destroyed == 1);
                         ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
-                    }));
-                }));
-            }));
-        }));
+                    }});
+                }});
+            }});
+        }});
     }
 }
 
@@ -10539,7 +10539,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Exceptions) {
 
         env.FireDummyTablet();
 
-        env.SendAsync(NActors::NewEvent<NFake::TEvExecute>([&](auto* x, const auto& ctx) {
+        env.SendAsync(new NFake::TEvExecute([&](auto* x, const auto& ctx) {
             x->Execute(new TTxExecuteThrowException, ctx);
         }));
         env.WaitForGone();
@@ -10551,7 +10551,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Exceptions) {
 
         env.FireDummyTablet();
 
-        env.SendAsync(NActors::NewEvent<NFake::TEvExecute>([&](auto* x, const auto&) {
+        env.SendAsync(new NFake::TEvExecute([&](auto* x, const auto&) {
             x->Enqueue(new TTxExecuteThrowException);
         }));
         env.WaitForGone();
@@ -10673,13 +10673,13 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Truncate) {
         env.SendSync(rows.MakeRows(100, 0, 100));
 
         Cerr << "...checking rows (expecting old)" << Endl;
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCheckRows(true, 0)));
+        env.SendSync(new NFake::TEvExecute{ new TTxCheckRows(true, 0) });
 
         Cerr << "...truncating table" << Endl;
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxTruncateAndWrite(0)));
+        env.SendSync(new NFake::TEvExecute{ new TTxTruncateAndWrite(0) });
 
         Cerr << "...checking rows (expecting nothing)" << Endl;
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCheckRows(false, 0)));
+        env.SendSync(new NFake::TEvExecute{ new TTxCheckRows(false, 0) });
 
         for (int i = 0; i < 2; ++i) {
             Cerr << "...restarting tablet" << Endl;
@@ -10691,7 +10691,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Truncate) {
             env.WaitForWakeUp();
 
             Cerr << "...checking rows (expecting nothing)" << Endl;
-            env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCheckRows(false, 0)), /* retry */ true);
+            env.SendSync(new NFake::TEvExecute{ new TTxCheckRows(false, 0) }, /* retry */ true);
         }
     }
 
@@ -10718,14 +10718,14 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Truncate) {
         env.SendSync(rows.MakeRows(100, 0, 100));
 
         Cerr << "...checking rows (expecting old)" << Endl;
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCheckRows(true, 0)));
+        env.SendSync(new NFake::TEvExecute{ new TTxCheckRows(true, 0) });
 
         Cerr << "...truncating and writing to table" << Endl;
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxTruncateAndWrite(4)));
+        env.SendSync(new NFake::TEvExecute{ new TTxTruncateAndWrite(4) });
 
         // Check all added rows one-by-one
         Cerr << "...checking rows (expecting new)" << Endl;
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCheckRows(false, 4)));
+        env.SendSync(new NFake::TEvExecute{ new TTxCheckRows(false, 4) });
 
         for (int i = 0; i < 2; ++i) {
             Cerr << "...restarting tablet" << Endl;
@@ -10737,7 +10737,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Truncate) {
             env.WaitForWakeUp();
 
             Cerr << "...checking rows (expecting new)" << Endl;
-            env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCheckRows(false, 4)), /* retry */ true);
+            env.SendSync(new NFake::TEvExecute{ new TTxCheckRows(false, 4) }, /* retry */ true);
         }
     }
 
@@ -10766,15 +10766,15 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Truncate) {
         TBlockEvents<NOps::TEvResult> blockedCompaction(env.Env);
 
         // Force a full compaction for a table
-        env.SendSync(NActors::NewEvent<NFake::TEvCompact>(TRowsModel::TableId));
+        env.SendSync(new NFake::TEvCompact(TRowsModel::TableId));
 
         env->WaitFor("blocked compaction", [&]{ return blockedCompaction.size() > 0; });
 
         Cerr << "...checking rows (expecting old)" << Endl;
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCheckRows(true, 0)));
+        env.SendSync(new NFake::TEvExecute{ new TTxCheckRows(true, 0) });
 
         Cerr << "...truncating table" << Endl;
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxTruncateAndWrite(0)));
+        env.SendSync(new NFake::TEvExecute{ new TTxTruncateAndWrite(0) });
 
         blockedCompaction.Stop().Unblock();
 
@@ -10782,7 +10782,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Truncate) {
         env.WaitFor<NFake::TEvCompacted>();
 
         Cerr << "...checking rows (expecting nothing)" << Endl;
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCheckRows(false, 0)));
+        env.SendSync(new NFake::TEvExecute{ new TTxCheckRows(false, 0) });
 
         for (int i = 0; i < 2; ++i) {
             Cerr << "...restarting tablet" << Endl;
@@ -10794,7 +10794,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Truncate) {
             env.WaitForWakeUp();
 
             Cerr << "...checking rows (expecting nothing)" << Endl;
-            env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCheckRows(false, 0)), /* retry */ true);
+            env.SendSync(new NFake::TEvExecute{ new TTxCheckRows(false, 0) }, /* retry */ true);
         }
     }
 
@@ -10823,15 +10823,15 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Truncate) {
         TBlockEvents<NOps::TEvResult> blockedCompaction(env.Env);
 
         // Force a full compaction for a table
-        env.SendSync(NActors::NewEvent<NFake::TEvCompact>(TRowsModel::TableId));
+        env.SendSync(new NFake::TEvCompact(TRowsModel::TableId));
 
         env->WaitFor("blocked compaction", [&]{ return blockedCompaction.size() > 0; });
 
         Cerr << "...checking rows (expecting old)" << Endl;
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCheckRows(true, 0)));
+        env.SendSync(new NFake::TEvExecute{ new TTxCheckRows(true, 0) });
 
         Cerr << "...truncating and writing to table" << Endl;
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxTruncateAndWrite(4)));
+        env.SendSync(new NFake::TEvExecute{ new TTxTruncateAndWrite(4) });
 
         blockedCompaction.Stop().Unblock();
 
@@ -10839,7 +10839,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Truncate) {
         env.WaitFor<NFake::TEvCompacted>();
 
         Cerr << "...checking rows (expecting new)" << Endl;
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCheckRows(false, 4)));
+        env.SendSync(new NFake::TEvExecute{ new TTxCheckRows(false, 4) });
 
         for (int i = 0; i < 2; ++i) {
             Cerr << "...restarting tablet" << Endl;
@@ -10851,7 +10851,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Truncate) {
             env.WaitForWakeUp();
 
             Cerr << "...checking rows (expecting new)" << Endl;
-            env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCheckRows(false, 4)), /* retry */ true);
+            env.SendSync(new NFake::TEvExecute{ new TTxCheckRows(false, 4) }, /* retry */ true);
         }
     }
 
@@ -10879,17 +10879,17 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Truncate) {
 
         // Force a full compaction for a table
         Cerr << "...compacting table" << Endl;
-        env.SendSync(NActors::NewEvent<NFake::TEvCompact>(TRowsModel::TableId));
+        env.SendSync(new NFake::TEvCompact(TRowsModel::TableId));
         env.WaitFor<NFake::TEvCompacted>();
 
         Cerr << "...checking rows (expecting old)" << Endl;
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCheckRows(true, 0)));
+        env.SendSync(new NFake::TEvExecute{ new TTxCheckRows(true, 0) });
 
         Cerr << "...truncating table" << Endl;
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxTruncateAndWrite(0)));
+        env.SendSync(new NFake::TEvExecute{ new TTxTruncateAndWrite(0) });
 
         Cerr << "...checking rows (expecting nothing)" << Endl;
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCheckRows(false, 0)));
+        env.SendSync(new NFake::TEvExecute{ new TTxCheckRows(false, 0) });
 
         for (int i = 0; i < 2; ++i) {
             Cerr << "...restarting tablet" << Endl;
@@ -10901,7 +10901,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Truncate) {
             env.WaitForWakeUp();
 
             Cerr << "...checking rows (expecting nothing)" << Endl;
-            env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCheckRows(false, 0)), /* retry */ true);
+            env.SendSync(new NFake::TEvExecute{ new TTxCheckRows(false, 0) }, /* retry */ true);
         }
     }
 
@@ -10929,17 +10929,17 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Truncate) {
 
         // Force a full compaction for a table
         Cerr << "...compacting table" << Endl;
-        env.SendSync(NActors::NewEvent<NFake::TEvCompact>(TRowsModel::TableId));
+        env.SendSync(new NFake::TEvCompact(TRowsModel::TableId));
         env.WaitFor<NFake::TEvCompacted>();
 
         Cerr << "...checking rows (expecting old)" << Endl;
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCheckRows(true, 0)));
+        env.SendSync(new NFake::TEvExecute{ new TTxCheckRows(true, 0) });
 
         Cerr << "...truncating and writing to table" << Endl;
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxTruncateAndWrite(4)));
+        env.SendSync(new NFake::TEvExecute{ new TTxTruncateAndWrite(4) });
 
         Cerr << "...checking rows (expecting new)" << Endl;
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCheckRows(false, 4)));
+        env.SendSync(new NFake::TEvExecute{ new TTxCheckRows(false, 4) });
 
         for (int i = 0; i < 2; ++i) {
             Cerr << "...restarting tablet" << Endl;
@@ -10951,7 +10951,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Truncate) {
             env.WaitForWakeUp();
 
             Cerr << "...checking rows (expecting new)" << Endl;
-            env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCheckRows(false, 4)), /* retry */ true);
+            env.SendSync(new NFake::TEvExecute{ new TTxCheckRows(false, 4) }, /* retry */ true);
         }
     }
 
@@ -11020,21 +11020,21 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Truncate) {
         env.SendSync(rows.MakeScheme(new TCompactionPolicy()));
         env.SendSync(rows.MakeRows(100, 0, 100));
         env->SimulateSleep(TDuration::MilliSeconds(1));
-        env.SendFollowerSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCheckRows(true, 0)));
+        env.SendFollowerSync(new NFake::TEvExecute{ new TTxCheckRows(true, 0) });
         UNIT_ASSERT_VALUES_EQUAL(observer.Keys.size(), 100);
 
         if (compact) {
-            env.SendSync(NActors::NewEvent<NFake::TEvCompact>(TRowsModel::TableId));
+            env.SendSync(new NFake::TEvCompact(TRowsModel::TableId));
             env.WaitFor<NFake::TEvCompacted>();
             env->SimulateSleep(TDuration::MilliSeconds(1));
-            env.SendFollowerSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCheckRows(true, 0)));
+            env.SendFollowerSync(new NFake::TEvExecute{ new TTxCheckRows(true, 0) });
         }
         UNIT_ASSERT_VALUES_EQUAL(observer.Truncates, 0);
 
         observer.Events.clear();
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxTruncateAndWrite(newRows)));
+        env.SendSync(new NFake::TEvExecute{ new TTxTruncateAndWrite(newRows) });
         env->SimulateSleep(TDuration::MilliSeconds(1));
-        env.SendFollowerSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCheckRows(false, newRows)));
+        env.SendFollowerSync(new NFake::TEvExecute{ new TTxCheckRows(false, newRows) });
 
         UNIT_ASSERT_VALUES_EQUAL(observer.Truncates, 1);
         UNIT_ASSERT_VALUES_EQUAL(observer.Events.size(), 1 + newRows);
@@ -11048,16 +11048,16 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Truncate) {
         // Ordinary writes must not clear the observer again.
         env.SendSync(rows.RowTo(101 + newRows).MakeRows(1));
         env->SimulateSleep(TDuration::MilliSeconds(1));
-        env.SendFollowerSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCheckRows(false, newRows + 1)));
+        env.SendFollowerSync(new NFake::TEvExecute{ new TTxCheckRows(false, newRows + 1) });
         UNIT_ASSERT_VALUES_EQUAL(observer.Truncates, 1);
         UNIT_ASSERT_VALUES_EQUAL(observer.Keys.size(), newRows + 1);
 
         // Repeated truncates must be reported, including an already empty table.
         for (ui32 expected = 2; expected <= 3; ++expected) {
             observer.Events.clear();
-            env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxTruncateAndWrite(0)));
+            env.SendSync(new NFake::TEvExecute{ new TTxTruncateAndWrite(0) });
             env->SimulateSleep(TDuration::MilliSeconds(1));
-            env.SendFollowerSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCheckRows(false, 0)));
+            env.SendFollowerSync(new NFake::TEvExecute{ new TTxCheckRows(false, 0) });
             UNIT_ASSERT_VALUES_EQUAL(observer.Truncates, expected);
             UNIT_ASSERT_VALUES_EQUAL(observer.Events.size(), 1);
             UNIT_ASSERT_VALUES_EQUAL(observer.Events[0], -1);
@@ -11111,14 +11111,14 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Truncate) {
         env->SimulateSleep(TDuration::MilliSeconds(1));
 
         Cerr << "...checking rows (expecting old)" << Endl;
-        env.SendFollowerSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCheckRows(true, 0)));
+        env.SendFollowerSync(new NFake::TEvExecute{ new TTxCheckRows(true, 0) });
 
         Cerr << "...truncating table" << Endl;
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxTruncateAndWrite(0)));
+        env.SendSync(new NFake::TEvExecute{ new TTxTruncateAndWrite(0) });
         env->SimulateSleep(TDuration::MilliSeconds(1));
 
         Cerr << "...checking rows (expecting nothing)" << Endl;
-        env.SendFollowerSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCheckRows(false, 0)));
+        env.SendFollowerSync(new NFake::TEvExecute{ new TTxCheckRows(false, 0) });
     }
 
     Y_UNIT_TEST(TruncateAndWriteAtFollower) {
@@ -11151,14 +11151,14 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Truncate) {
         env->SimulateSleep(TDuration::MilliSeconds(1));
 
         Cerr << "...checking rows (expecting old)" << Endl;
-        env.SendFollowerSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCheckRows(true, 0)));
+        env.SendFollowerSync(new NFake::TEvExecute{ new TTxCheckRows(true, 0) });
 
         Cerr << "...truncating and writing to table" << Endl;
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxTruncateAndWrite(4)));
+        env.SendSync(new NFake::TEvExecute{ new TTxTruncateAndWrite(4) });
         env->SimulateSleep(TDuration::MilliSeconds(1));
 
         Cerr << "...checking rows (expecting new)" << Endl;
-        env.SendFollowerSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCheckRows(false, 4)));
+        env.SendFollowerSync(new NFake::TEvExecute{ new TTxCheckRows(false, 4) });
     }
 
     Y_UNIT_TEST(TruncateAndWriteThenAttachFollower) {
@@ -11184,7 +11184,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Truncate) {
         env.SendSync(rows.MakeRows(100, 0, 100));
 
         Cerr << "...truncating and writing to table" << Endl;
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxTruncateAndWrite(4)));
+        env.SendSync(new NFake::TEvExecute{ new TTxTruncateAndWrite(4) });
 
         // Start the follower
         env.FireFollower(env.Edge, env.Tablet, [&env](const TActorId &tablet, TTabletStorageInfo *info) {
@@ -11195,7 +11195,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Truncate) {
         env->SimulateSleep(TDuration::MilliSeconds(1));
 
         Cerr << "...checking rows (expecting new)" << Endl;
-        env.SendFollowerSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCheckRows(false, 4)));
+        env.SendFollowerSync(new NFake::TEvExecute{ new TTxCheckRows(false, 4) });
     }
 
     template<bool WaitForCommit = false>
@@ -11314,16 +11314,16 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Truncate) {
         }
 
         Cerr << "...inserting initial rows" << Endl;
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>( new TTxLambda(
+        env.SendSync(new NFake::TEvExecute{ new TTxLambda(
             OpWrite(1, "value1", 101),
             OpWrite(2, "value2", 102),
             OpCommitTx(101))
-        ));
+        });
 
         Cerr << "...checking rows before compaction" << Endl;
         {
             TString data1, data2, data3;
-            env.SendSync(NActors::NewEvent<NFake::TEvExecute>( new TTxLambda(
+            env.SendSync(new NFake::TEvExecute{ new TTxLambda(
                 OpReadRows(data1),
                 OpReadRows(data2, 102),
                 [&](TTransactionContext& txc) {
@@ -11335,7 +11335,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Truncate) {
                         << "RemovedTxCount: " << txc.DB.GetRemovedTxCount(TRowsModel::TableId) << "\n";
                     return true;
                 })
-            ));
+            });
             UNIT_ASSERT_VALUES_EQUAL(data1,
                 "Key 1 = Upsert value = Set value1\n");
             UNIT_ASSERT_VALUES_EQUAL(data2,
@@ -11350,13 +11350,13 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Truncate) {
         }
 
         Cerr << "...compacting table" << Endl;
-        env.SendSync(NActors::NewEvent<NFake::TEvCompact>(TRowsModel::TableId));
+        env.SendSync(new NFake::TEvCompact(TRowsModel::TableId));
         env.WaitFor<NFake::TEvCompacted>();
 
         Cerr << "...checking rows before truncate" << Endl;
         {
             TString data1, data2, data3;
-            env.SendSync(NActors::NewEvent<NFake::TEvExecute>( new TTxLambda(
+            env.SendSync(new NFake::TEvExecute{ new TTxLambda(
                 OpReadRows(data1),
                 OpReadRows(data2, 102),
                 [&](TTransactionContext& txc) {
@@ -11368,7 +11368,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Truncate) {
                         << "RemovedTxCount: " << txc.DB.GetRemovedTxCount(TRowsModel::TableId) << "\n";
                     return true;
                 })
-            ));
+            });
             UNIT_ASSERT_VALUES_EQUAL(data1,
                 "Key 1 = Upsert value = Set value1\n");
             UNIT_ASSERT_VALUES_EQUAL(data2,
@@ -11386,14 +11386,14 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Truncate) {
         Cerr << "...truncating and writing to table" << Endl;
         {
             TString data1, data2;
-            env.SendSync(NActors::NewEvent<NFake::TEvExecute>( new TTxLambda(
+            env.SendSync(new NFake::TEvExecute{ new TTxLambda(
                 OpTruncate(),
                 OpWrite(11, "value11", 111),
                 OpWrite(22, "value22", 122),
                 OpCommitTx(111),
                 OpReadRows(data1),
                 OpReadRows(data2, 122))
-            ));
+            });
             UNIT_ASSERT_VALUES_EQUAL(data1,
                 "Key 11 = Upsert value = Set value11\n");
             UNIT_ASSERT_VALUES_EQUAL(data2,
@@ -11404,7 +11404,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Truncate) {
         Cerr << "...checking rows (expecting new data and no metadata for old transactions)" << Endl;
         {
             TString data1, data2, data3;
-            env.SendSync(NActors::NewEvent<NFake::TEvExecute>( new TTxLambda(
+            env.SendSync(new NFake::TEvExecute{ new TTxLambda(
                 OpReadRows(data1),
                 OpReadRows(data2, 122),
                 [&](TTransactionContext& txc) {
@@ -11424,7 +11424,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Truncate) {
                         << "Tx 122 " << (txc.DB.HasTxData(TRowsModel::TableId, 122) ? "has data" : "has no data") << "\n";
                     return true;
                 })
-            ));
+            });
             UNIT_ASSERT_VALUES_EQUAL(data1,
                 "Key 11 = Upsert value = Set value11\n");
             UNIT_ASSERT_VALUES_EQUAL(data2,
@@ -11458,10 +11458,10 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Truncate) {
             Cerr << "...checking rows (expecting new)" << Endl;
             {
                 TString data1, data2;
-                env.SendSync(NActors::NewEvent<NFake::TEvExecute>( new TTxLambda(
+                env.SendSync(new NFake::TEvExecute{ new TTxLambda(
                     OpReadRows(data1),
                     OpReadRows(data2, 122))
-                ), /* retry */ true);
+                }, /* retry */ true);
                 UNIT_ASSERT_VALUES_EQUAL(data1,
                     "Key 11 = Upsert value = Set value11\n");
                 UNIT_ASSERT_VALUES_EQUAL(data2,
@@ -11490,13 +11490,13 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Truncate) {
         }
 
         Cerr << "...inserting initial rows" << Endl;
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>( new TTxLambda(
+        env.SendSync(new NFake::TEvExecute{ new TTxLambda(
             OpWrite(1, "value1"),
             OpWrite(2, "value2"))
-        ));
+        });
 
         Cerr << "...compacting table" << Endl;
-        env.SendSync(NActors::NewEvent<NFake::TEvCompact>(TRowsModel::TableId));
+        env.SendSync(new NFake::TEvCompact(TRowsModel::TableId));
         env.WaitFor<NFake::TEvCompacted>();
 
         Cerr << "...restarting tablet" << Endl;
@@ -11524,9 +11524,9 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Truncate) {
         });
 
         Cerr << "!!! truncate begin !!!" << Endl;
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>( new TTxLambda(
+        env.SendSync(new NFake::TEvExecute{ new TTxLambda(
             OpTruncate())
-        ));
+        });
         Cerr << "!!! truncate end !!!" << Endl;
 
         // Sleep a little, tablet is expected to collect truncated garbage
@@ -11636,13 +11636,13 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_SensitiveColumns) {
         env.WaitForWakeUp();
 
         // Create schema with sensitive column
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxSchema));
+        env.SendSync(new NFake::TEvExecute{ new TTxSchema });
 
         // Add data
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxAddData));
+        env.SendSync(new NFake::TEvExecute{ new TTxAddData });
 
         // Check that sensitive column is properly marked in schema
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCheckSensitive));
+        env.SendSync(new NFake::TEvExecute{ new TTxCheckSensitive });
 
         env.SendSync(new TEvents::TEvPoison, false, true);
     }
@@ -11701,7 +11701,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_CorruptedBlobs) {
         env.WaitForWakeUp();
 
         // Initialize table schema
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxSchema));
+        env.SendSync(new NFake::TEvExecute{ new TTxSchema });
 
         THashSet<TLogoBlobID> corruptedBlobs;
         auto getResultObserver = env->AddObserver<TEvBlobStorage::TEvGetResult>([&](auto& ev) {
@@ -11749,10 +11749,10 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_CorruptedBlobs) {
         env.WaitForWakeUp();
 
         // Initialize table schema
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxSchema));
+        env.SendSync(new NFake::TEvExecute{ new TTxSchema });
 
         // Write a large string value, which will become a large redo commit
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxWriteRow(1, TString(size_t(65536), 'x'))));
+        env.SendSync(new NFake::TEvExecute{ new TTxWriteRow(1, TString(size_t(65536), 'x')) });
 
         THashSet<TLogoBlobID> corruptedBlobs;
         auto getResultObserver = env->AddObserver<TEvBlobStorage::TEvGetResult>([&](auto& ev) {
@@ -11905,12 +11905,12 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Tiering) {
         };
 
         boot();
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxInitTieredSchema));
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCheckTieredSchema));
+        env.SendSync(new NFake::TEvExecute{ new TTxInitTieredSchema });
+        env.SendSync(new NFake::TEvExecute{ new TTxCheckTieredSchema });
 
         env.SendSync(new TEvents::TEvPoison, false, true);
         boot();
-        env.SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxCheckTieredSchema));
+        env.SendSync(new NFake::TEvExecute{ new TTxCheckTieredSchema });
 
         env.SendSync(new TEvents::TEvPoison, false, true);
     }

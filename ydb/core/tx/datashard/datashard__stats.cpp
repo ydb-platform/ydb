@@ -168,7 +168,7 @@ private:
     void RunImpl() {
         ObtainResources();
 
-        auto ev = THolder<TDataShard::TEvPrivate::TEvBuildTableStatsResult>(NActors::NewEvent<TDataShard::TEvPrivate::TEvBuildTableStatsResult>());
+        auto ev = THolder(NActors::NewEvent<TDataShard::TEvPrivate::TEvBuildTableStatsResult>());
         ev->TableId = TableId;
         ev->StatsUpdateTime = StatsUpdateTime;
         ev->PartCount = Subset->Flatten.size() + Subset->ColdParts.size();
@@ -242,15 +242,15 @@ private:
     }
 
     void ObtainResources() {
-        auto submit = THolder<TEvResourceBroker::TEvSubmitTask>(NActors::NewEvent<TEvResourceBroker::TEvSubmitTask>(
+        auto submit = NActors::MakeEventUnique<TEvResourceBroker::TEvSubmitTask>(
             /* task id */ 1,
             /* task name */ TStringBuilder() << "build-stats-table-" << TableId << "-tablet-" << TabletId,
             /* cpu & memory */ TResourceValues{{ 1, 0 }},
             /* task type */ "datashard_build_stats",
             /* priority */ 5,
-            /* cookie */ nullptr));
+            /* cookie */ nullptr);
         submit->SetOwner(TabletId);
-        Send(MakeResourceBrokerID(), submit.Release());
+        Send(MakeResourceBrokerID(), submit.release());
 
         auto ev = WaitForSpecificEvent<TEvResourceBroker::TEvResourceAllocated>(&TTableStatsCoroBuilder::ProcessUnexpectedEvent);
         auto msg = ev->Get();

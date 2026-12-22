@@ -100,12 +100,12 @@ struct TDbMonRowsModel {
 
     static NFake::TEvExecute* MakeScheme(bool separate)
     {
-        return NActors::NewEvent<NFake::TEvExecute>(new TTxSchema(separate));
+        return new NFake::TEvExecute{ new TTxSchema(separate) };
     }
 
     static NFake::TEvExecute* MakeRows(ui32 rows, ui32 bytes = 512, ui32 erase = 0)
     {
-        return NActors::NewEvent<NFake::TEvExecute>(new TTxAddRows(rows, bytes, erase));
+        return new NFake::TEvExecute{ new TTxAddRows(rows, bytes, erase) };
     }
 };
 
@@ -234,7 +234,7 @@ public:
     void AddRowsAndCompact(ui32 rows, ui32 bytes = 512)
     {
         SendSync(TDbMonRowsModel::MakeRows(rows, bytes));
-        SendSync(NActors::NewEvent<NFake::TEvCompact>(TDbMonRowsModel::TableId));
+        SendSync(new NFake::TEvCompact(TDbMonRowsModel::TableId));
         WaitFor<NFake::TEvCompacted>();
     }
 
@@ -252,7 +252,7 @@ public:
         auto profile = profiles->GetProfile(NKikimrTabletBase::TTabletTypes::Unknown, "default");
         profile->SetInitialTxMemory(0);
         profile->SetTxMemoryLimit(bytes);
-        SendAsync(NActors::NewEvent<TEvTablet::TEvUpdateConfig>(profiles));
+        SendAsync(new TEvTablet::TEvUpdateConfig(profiles));
     }
 
     TActorId StartProxy()
@@ -289,7 +289,7 @@ public:
     void SetSharedCacheLimit(ui64 memoryLimit)
     {
         TWaitForFirstEvent<NMemory::TEvConsumerLimit> wait(Env);
-        Env.Send(NSharedCache::MakeSharedPageCacheId(), TActorId{}, NActors::NewEvent<NMemory::TEvConsumerLimit>(memoryLimit));
+        Env.Send(NSharedCache::MakeSharedPageCacheId(), TActorId{}, new NMemory::TEvConsumerLimit(memoryLimit));
         wait.Wait();
     }
 
@@ -529,10 +529,11 @@ Y_UNIT_TEST_SUITE(TabletMon) {
         auto request = [&](const TString& raw, Ydb::StatusIds::StatusCode status = Ydb::StatusIds::SUCCESS) {
             NHttp::THttpIncomingRequestPtr req = new NHttp::THttpIncomingRequest(
                 raw, std::make_shared<NHttp::THttpEndpointInfo>(), std::make_shared<TSockAddrInet>("127.0.0.1", 12345));
-            env.Env.Send(registration->Get()->Handler, env.Edge, NActors::NewEvent<THttp::TEvHttpIncomingRequest>(req));
+            env.Env.Send(registration->Get()->Handler, env.Edge, new THttp::TEvHttpIncomingRequest(req));
             auto auth = env.GrabEdgeEvent<NGRpcService::TEvHttpRequestAuthAndCheck>();
             UNIT_ASSERT_VALUES_EQUAL(auth->Get()->GetYdbToken().GetRef(), "Login session");
-            env.Env.Send(auth->Sender, env.Edge, NActors::NewEvent<NGRpcService::TEvRequestAuthAndCheckResult>(status, NYql::TIssues{}, NGRpcService::TAuditLogParts{}, NGRpcService::EHttpDatabaseAccessVerdict::Ok));
+            env.Env.Send(auth->Sender, env.Edge, new NGRpcService::TEvRequestAuthAndCheckResult(
+                status, {}, {}, NGRpcService::EHttpDatabaseAccessVerdict::Ok));
             auto response = env.GrabEdgeEvent<THttp::TEvHttpOutgoingResponse>()->Get()->Response;
             UNIT_ASSERT_VALUES_EQUAL(response->Status, status == Ydb::StatusIds::SUCCESS ? "200" : "403");
             return response;

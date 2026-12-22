@@ -569,7 +569,7 @@ Y_UNIT_TEST_SUITE(TLegacyPageReadEnv) {
                 ++slot;
             }
             UNIT_ASSERT(slot < part->GetPageCollectionCount());
-            auto reply = THolder<NSharedCache::TEvResult>(NActors::NewEvent<NSharedCache::TEvResult>(request.PageCollection, NKikimrProto::OK, request.Cookie));
+            auto reply = THolder(NActors::NewEvent<NSharedCache::TEvResult>(request.PageCollection, NKikimrProto::OK, request.Cookie));
             for (const auto& location : request.Pages) {
                 auto page = TSharedPageRef::MakePrivate(*f.Source->Store->GetPage(slot, location.Offset));
                 auto type = location.Type;
@@ -659,7 +659,7 @@ Y_UNIT_TEST_SUITE(TLegacyPageReadEnv) {
         const auto& descriptor = f.Part->GetPageCollectionRef(slot);
         constexpr ui64 cookie = 135;
         for (auto status : { NKikimrProto::OK, NKikimrProto::NODATA, NKikimrProto::RACE }) {
-            auto result = THolder<NSharedCache::TEvResult>(NActors::NewEvent<NSharedCache::TEvResult>(descriptor, status, cookie));
+            auto result = THolder(NActors::NewEvent<NSharedCache::TEvResult>(descriptor, status, cookie));
             result->WaitPad = MakeIntrusive<NPageCollection::TPagesWaitPad>();
             const auto* waitPad = result->WaitPad.Get();
             const auto& location = f.Locations.front();

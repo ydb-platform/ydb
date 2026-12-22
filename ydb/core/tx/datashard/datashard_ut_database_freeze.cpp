@@ -884,8 +884,8 @@ Y_UNIT_TEST_SUITE(DataShardDatabaseFreeze) {
         TS3Download info;
         info.DataETag = "etag";
         auto rows = std::make_shared<NKikimrTxDataShard::TEvUploadRowsRequest>(env.UploadRequest(1, 10));
-        env.Runtime.SendToPipe(env.Shards.at(0), env.Sender,
-            NActors::NewEvent<TEvDataShard::TEvS3UploadRowsRequest>(100, rows, info), 0, GetPipeConfigWithRetries());
+        auto request = MakeHolder<TEvDataShard::TEvS3UploadRowsRequest>(100, rows, info);
+        env.Runtime.SendToPipe(env.Shards.at(0), env.Sender, request.Release(), 0, GetPipeConfigWithRetries());
         auto response = env.Runtime.GrabEdgeEventRethrow<TEvDataShard::TEvS3UploadRowsResponse>(env.Sender);
         UNIT_ASSERT_VALUES_EQUAL(response->Get()->Record.GetStatus(), ui32(NKikimrTxDataShard::TError::WRONG_SHARD_STATE));
         UNIT_ASSERT_VALUES_EQUAL(ReadTable(env.Server, env.Shards, env.TableId), "");

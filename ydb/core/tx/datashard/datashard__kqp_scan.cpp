@@ -387,7 +387,7 @@ private:
                 // TODO:
                 // Result->CpuTime = CpuTime;
             } else {
-                Result = THolder<TEvKqpCompute::TEvScanData>(NActors::NewEvent<TEvKqpCompute::TEvScanData>(ScanId, Generation));
+                Result = THolder(NActors::NewEvent<TEvKqpCompute::TEvScanData>(ScanId, Generation));
             }
             auto send = SendResult(Result->PageFault, true);
             Y_DEBUG_ABORT_UNLESS(send);
@@ -416,7 +416,7 @@ private:
 
     void MakeResult() {
         if (!Result) {
-            Result = THolder<TEvKqpCompute::TEvScanData>(NActors::NewEvent<TEvKqpCompute::TEvScanData>(ScanId, Generation));
+            Result = THolder(NActors::NewEvent<TEvKqpCompute::TEvScanData>(ScanId, Generation));
             switch (DataFormat) {
                 case NKikimrDataEvents::FORMAT_UNSPECIFIED:
                 case NKikimrDataEvents::FORMAT_CELLVEC: {

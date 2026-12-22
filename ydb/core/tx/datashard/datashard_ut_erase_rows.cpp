@@ -1087,7 +1087,7 @@ Y_UNIT_TEST_SUITE(DistributedEraseTests) {
         FillPath(entry, path);
         entry.Operation = op;
         entry.ShowPrivatePath = true;
-        runtime.Send(MakeSchemeCacheID(), sender, NActors::NewEvent<TEvRequest>(request.Release()));
+        runtime.Send(MakeSchemeCacheID(), sender, new TEvRequest(request.Release()));
 
         auto ev = runtime.GrabEdgeEventRethrow<TEvResponse>(sender);
         UNIT_ASSERT(ev);
@@ -2129,7 +2129,7 @@ tkey = 100, key = 4
         for (const auto& event : enqueued) {
             const auto& records = event->Get()->Records;
             UNIT_ASSERT_VALUES_EQUAL(records.size(), 1);
-            runtime.Send(event->Sender, sender, NActors::NewEvent<TEvChangeExchange::TEvRequestRecords>(TVector<TEvChangeExchange::TEvRequestRecords::TRecordInfo>{{records.front().Order}}));
+            runtime.Send(event->Sender, sender, new TEvChangeExchange::TEvRequestRecords({{records.front().Order}}));
             const auto reply = runtime.GrabEdgeEventRethrow<TEvChangeExchange::TEvRecords>(sender);
             UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Records.size(), 1);
             const auto& record = static_cast<const NDataShard::TChangeRecord&>(*reply->Get()->Records.front());
@@ -2210,7 +2210,7 @@ tkey = 100, key = 4
         size_t writeChanges = 0;
         for (const auto& event : enqueued) {
             for (const auto& info : event->Get()->Records) {
-                runtime.Send(event->Sender, sender, NActors::NewEvent<TEvChangeExchange::TEvRequestRecords>(TVector<TEvChangeExchange::TEvRequestRecords::TRecordInfo>{{info.Order}}));
+                runtime.Send(event->Sender, sender, new TEvChangeExchange::TEvRequestRecords({{info.Order}}));
                 const auto reply = runtime.GrabEdgeEventRethrow<TEvChangeExchange::TEvRecords>(sender);
                 UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Records.size(), 1);
                 const auto& record = static_cast<const NDataShard::TChangeRecord&>(*reply->Get()->Records.front());
@@ -2451,7 +2451,7 @@ tkey = 100, key = 4
         size_t writeChanges = 0;
         for (const auto& event : enqueued) {
             for (const auto& info : event->Get()->Records) {
-                runtime.Send(event->Sender, sender, NActors::NewEvent<TEvChangeExchange::TEvRequestRecords>(TVector<TEvChangeExchange::TEvRequestRecords::TRecordInfo>{{info.Order}}));
+                runtime.Send(event->Sender, sender, new TEvChangeExchange::TEvRequestRecords({{info.Order}}));
                 const auto reply = runtime.GrabEdgeEventRethrow<TEvChangeExchange::TEvRecords>(sender);
                 UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Records.size(), 1);
                 const auto& record = static_cast<const NDataShard::TChangeRecord&>(*reply->Get()->Records.front());

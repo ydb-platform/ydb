@@ -397,7 +397,7 @@ public:
             KeyedOperation = true;
         }
 
-        Response = THolder<TDataShard::TEvPrivate::TEvCdcStreamScanContinue>(NActors::NewEvent<TDataShard::TEvPrivate::TEvCdcStreamScanContinue>());
+        Response = THolder(NActors::NewEvent<TDataShard::TEvPrivate::TEvCdcStreamScanContinue>());
         return true;
     }
 

@@ -1262,7 +1262,7 @@ Y_UNIT_TEST(YellowStopFromUnrelatedCommitAbortsDirectImport) {
     info.DataETag = "unrelated";
     const auto sender = env.Runtime.AllocateEdgeActor();
     env.Runtime.SendToPipe(shards[0], sender,
-        NActors::NewEvent<TEvDataShard::TEvStoreS3DownloadInfo>(env.AllocateTxId(), info), 0, GetPipeConfigWithRetries());
+        new TEvDataShard::TEvStoreS3DownloadInfo(env.AllocateTxId(), info), 0, GetPipeConfigWithRetries());
     env.Runtime.GrabEdgeEventRethrow<TEvDataShard::TEvS3DownloadInfo>(sender);
     UNIT_ASSERT(injected);
     yellow.Remove();

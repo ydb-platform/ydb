@@ -4975,7 +4975,7 @@ Y_UNIT_TEST_SUITE(Cdc) {
         }
 
         TQuery PrepareQuery(const TString& sql) {
-            auto request = THolder<NKqp::TEvKqp::TEvQueryRequest>(NActors::NewEvent<NKqp::TEvKqp::TEvQueryRequest>());
+            auto request = THolder(NActors::NewEvent<NKqp::TEvKqp::TEvQueryRequest>());
             auto& query = *request->Record.MutableRequest();
             query.SetSessionId(Session);
             query.SetDatabase("/Root");

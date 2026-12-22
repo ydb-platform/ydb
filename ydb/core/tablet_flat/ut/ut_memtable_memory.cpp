@@ -170,7 +170,7 @@ namespace {
         {
             RunOn(2, NMemory::MakeMemoryControllerId(), new TMemoryController(Consumer), NFake::EMail::Simple);
             FireDummyTablet(ui32(NFake::TDummy::EFlg::Comp));
-            SendSync(NActors::NewEvent<NFake::TEvExecute>(new TTxSchema(threshold)));
+            SendSync(new NFake::TEvExecute{ new TTxSchema(threshold) });
             Env.WaitFor("memtable consumer registration", [&] {
                 return Consumer->Consumption.load() > 0;
             });
@@ -194,14 +194,14 @@ namespace {
         ui64 consumption = 0;
         ui32 reports = 0;
         float rejection = 0;
-        env.SendSync(NActors::NewEvent<NFake::TEvCall>( [&](auto* executor, const auto& ctx) {
+        env.SendSync(new NFake::TEvCall{ [&](auto* executor, const auto& ctx) {
             const ui32 before = env.Consumer->Reports;
             executor->Execute(new TTxWrite(stats, 1, result), ctx);
             reports = env.Consumer->Reports - before;
             consumption = env.Consumer->Consumption;
             rejection = executor->GetRejectProbability();
-            ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
-        } ));
+            ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+        } });
 
         UNIT_ASSERT_C(consumption >= 8 * MiB, consumption);
         UNIT_ASSERT_VALUES_EQUAL(reports, 1);
@@ -220,10 +220,10 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_MemTableMemory) {
     Y_UNIT_TEST(CompactionUsesAllocatedCapacity) {
         TMemoryEnv env(9 * MiB);
         TMemoryStats stats;
-        env.SendSync(NActors::NewEvent<NFake::TEvCall>( [&](auto* executor, const auto& ctx) {
+        env.SendSync(new NFake::TEvCall{ [&](auto* executor, const auto& ctx) {
             executor->Execute(new TTxWrite(stats, 1, EWriteResult::Commit), ctx);
-            ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
-        } ));
+            ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+        } });
         UNIT_ASSERT_C(stats.Used < 9 * MiB, stats.Used);
         UNIT_ASSERT_C(stats.Allocated > 9 * MiB, stats.Allocated);
         UNIT_ASSERT_VALUES_EQUAL(env.Consumer->Peak.load(), stats.Allocated);
@@ -237,11 +237,11 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_MemTableMemory) {
         TMemoryEnv env(8 * MiB);
         TMemoryStats stats;
         float rejection = 0;
-        env.SendSync(NActors::NewEvent<NFake::TEvCall>( [&](auto* executor, const auto& ctx) {
+        env.SendSync(new NFake::TEvCall{ [&](auto* executor, const auto& ctx) {
             executor->Execute(new TTxWrite(stats, 2, EWriteResult::Commit), ctx);
             rejection = executor->GetRejectProbability();
-            ctx.Send(ctx.SelfID, NActors::NewEvent<NFake::TEvReturn>());
-        } ));
+            ctx.Send(ctx.SelfID, new NFake::TEvReturn);
+        } });
         UNIT_ASSERT_C(stats.Used < 20 * MiB, stats.Used);
         UNIT_ASSERT_C(stats.Allocated > 20 * MiB, stats.Allocated);
         UNIT_ASSERT_C(rejection > 0, rejection);

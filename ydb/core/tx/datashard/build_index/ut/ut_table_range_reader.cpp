@@ -41,7 +41,7 @@ void InitReaderTable(Tests::TServer::TPtr server, TActorId sender) {
 }
 
 THolder<TEvReadTableRangeRequest> MakeReadRequest(ui64 requestId, TMaybe<ui32> from, TMaybe<ui32> to) {
-    auto request = THolder<TEvReadTableRangeRequest>(NActors::NewEvent<TEvReadTableRangeRequest>());
+    auto request = THolder(NActors::NewEvent<TEvReadTableRangeRequest>());
     request->RequestId = requestId;
     request->DatabaseName = "/Root";
     request->TablePath = kReaderTable;

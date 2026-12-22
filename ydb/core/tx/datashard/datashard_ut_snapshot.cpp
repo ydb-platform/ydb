@@ -2918,7 +2918,7 @@ Y_UNIT_TEST_SUITE(DataShardSnapshots) {
         // Check shard has some open transactions
         {
             auto checkSender = runtime.AllocateEdgeActor();
-            runtime.SendToPipe(shards.at(0), checkSender, NActors::NewEvent<TEvDataShard::TEvGetOpenTxs>(tableId.PathId));
+            runtime.SendToPipe(shards.at(0), checkSender, new TEvDataShard::TEvGetOpenTxs(tableId.PathId));
             auto ev = runtime.GrabEdgeEventRethrow<TEvDataShard::TEvGetOpenTxsResult>(checkSender);
             UNIT_ASSERT_C(!ev->Get()->OpenTxs.empty(), "at shard " << shards.at(0));
         }
@@ -2942,7 +2942,7 @@ Y_UNIT_TEST_SUITE(DataShardSnapshots) {
         {
             auto checkSender = runtime.AllocateEdgeActor();
             for (auto shardId : shards) {
-                runtime.SendToPipe(shardId, checkSender, NActors::NewEvent<TEvDataShard::TEvGetOpenTxs>(tableId.PathId));
+                runtime.SendToPipe(shardId, checkSender, new TEvDataShard::TEvGetOpenTxs(tableId.PathId));
                 auto ev = runtime.GrabEdgeEventRethrow<TEvDataShard::TEvGetOpenTxsResult>(checkSender);
                 UNIT_ASSERT_C(ev->Get()->OpenTxs.empty(), "at shard " << shardId);
             }
@@ -3013,7 +3013,7 @@ Y_UNIT_TEST_SUITE(DataShardSnapshots) {
         // Check shard has some open transactions
         {
             auto checkSender = runtime.AllocateEdgeActor();
-            runtime.SendToPipe(shards.at(0), checkSender, NActors::NewEvent<TEvDataShard::TEvGetOpenTxs>(tableId.PathId));
+            runtime.SendToPipe(shards.at(0), checkSender, new TEvDataShard::TEvGetOpenTxs(tableId.PathId));
             auto ev = runtime.GrabEdgeEventRethrow<TEvDataShard::TEvGetOpenTxsResult>(checkSender);
             UNIT_ASSERT_C(!ev->Get()->OpenTxs.empty(), "at shard " << shards.at(0));
         }
@@ -3032,7 +3032,7 @@ Y_UNIT_TEST_SUITE(DataShardSnapshots) {
         {
             auto checkSender = runtime.AllocateEdgeActor();
             for (auto shardId : shards2) {
-                runtime.SendToPipe(shardId, checkSender, NActors::NewEvent<TEvDataShard::TEvGetOpenTxs>(tableId2.PathId));
+                runtime.SendToPipe(shardId, checkSender, new TEvDataShard::TEvGetOpenTxs(tableId2.PathId));
                 auto ev = runtime.GrabEdgeEventRethrow<TEvDataShard::TEvGetOpenTxsResult>(checkSender);
                 UNIT_ASSERT_C(ev->Get()->OpenTxs.empty(), "at shard " << shardId);
             }
@@ -5168,7 +5168,7 @@ Y_UNIT_TEST_SUITE(DataShardSnapshots) {
 
         // Check shard has open transactions
         {
-            runtime.SendToPipe(shards.at(0), sender, NActors::NewEvent<TEvDataShard::TEvGetOpenTxs>(tableId1.PathId));
+            runtime.SendToPipe(shards.at(0), sender, new TEvDataShard::TEvGetOpenTxs(tableId1.PathId));
             auto ev = runtime.GrabEdgeEventRethrow<TEvDataShard::TEvGetOpenTxsResult>(sender);
             UNIT_ASSERT_C(!ev->Get()->OpenTxs.empty(), "at shard " << shards.at(0));
         }
@@ -5180,7 +5180,7 @@ Y_UNIT_TEST_SUITE(DataShardSnapshots) {
 
         // Check shard doesn't have open transactions
         {
-            runtime.SendToPipe(shards.at(0), sender, NActors::NewEvent<TEvDataShard::TEvGetOpenTxs>(tableId2.PathId));
+            runtime.SendToPipe(shards.at(0), sender, new TEvDataShard::TEvGetOpenTxs(tableId2.PathId));
             auto ev = runtime.GrabEdgeEventRethrow<TEvDataShard::TEvGetOpenTxsResult>(sender);
             UNIT_ASSERT_C(ev->Get()->OpenTxs.empty(), "at shard " << shards.at(0));
         }
@@ -5197,7 +5197,7 @@ Y_UNIT_TEST_SUITE(DataShardSnapshots) {
 
         // Check shard doesn't have open transactions
         {
-            runtime.SendToPipe(shards.at(0), sender, NActors::NewEvent<TEvDataShard::TEvGetOpenTxs>(tableId2.PathId));
+            runtime.SendToPipe(shards.at(0), sender, new TEvDataShard::TEvGetOpenTxs(tableId2.PathId));
             auto ev = runtime.GrabEdgeEventRethrow<TEvDataShard::TEvGetOpenTxsResult>(sender);
             UNIT_ASSERT_C(ev->Get()->OpenTxs.empty(), "at shard " << shards.at(0));
         }
@@ -6077,7 +6077,7 @@ Y_UNIT_TEST_SUITE(DataShardSnapshots) {
 
         // Check shard doesn't have open transactions
         {
-            runtime.SendToPipe(shards.at(0), sender, NActors::NewEvent<TEvDataShard::TEvGetOpenTxs>(tableId.PathId));
+            runtime.SendToPipe(shards.at(0), sender, new TEvDataShard::TEvGetOpenTxs(tableId.PathId));
             auto ev = runtime.GrabEdgeEventRethrow<TEvDataShard::TEvGetOpenTxsResult>(sender);
             UNIT_ASSERT_C(ev->Get()->OpenTxs.empty(), "at shard " << shards.at(0));
         }

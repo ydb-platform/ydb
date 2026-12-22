@@ -4777,7 +4777,7 @@ Y_UNIT_TEST_SUITE(DataShardWrite) {
             UNIT_ASSERT_VALUES_EQUAL_C(lock.GetHasWrites(), WithWriteSeqNum, lock.DebugString());
             UNIT_ASSERT_LT(lock.GetCounter(), 1000000u);
             UNIT_ASSERT_VALUES_EQUAL(lock.WriteSeqNumsSize(), WithWriteSeqNum ? 1 : 0);
-            runtime.SendToPipe(lock.GetDataShard(), sender, NActors::NewEvent<TEvDataShard::TEvGetOpenTxs>(tableId.PathId));
+            runtime.SendToPipe(lock.GetDataShard(), sender, new TEvDataShard::TEvGetOpenTxs(tableId.PathId));
             auto open = runtime.GrabEdgeEventRethrow<TEvDataShard::TEvGetOpenTxsResult>(sender);
             UNIT_ASSERT(!open->Get()->OpenTxs.contains(lock.GetLockId()));
         }
@@ -5123,7 +5123,7 @@ Y_UNIT_TEST_SUITE(DataShardWrite) {
             UNIT_ASSERT_VALUES_EQUAL_C(lock.GetHasWrites(), WithWriteSeqNum, lock.DebugString());
             UNIT_ASSERT_LT(lock.GetCounter(), 1000000u);
             UNIT_ASSERT_VALUES_EQUAL(lock.WriteSeqNumsSize(), WithWriteSeqNum ? 1 : 0);
-            runtime.SendToPipe(lock.GetDataShard(), sender, NActors::NewEvent<TEvDataShard::TEvGetOpenTxs>(tableId.PathId));
+            runtime.SendToPipe(lock.GetDataShard(), sender, new TEvDataShard::TEvGetOpenTxs(tableId.PathId));
             auto open = runtime.GrabEdgeEventRethrow<TEvDataShard::TEvGetOpenTxsResult>(sender);
             UNIT_ASSERT(!open->Get()->OpenTxs.contains(lock.GetLockId()));
         }
@@ -5427,7 +5427,7 @@ Y_UNIT_TEST_SUITE(DataShardWrite) {
 
         // Check shard open transactions
         {
-            runtime.SendToPipe(shards.at(0), sender, NActors::NewEvent<TEvDataShard::TEvGetOpenTxs>(tableId.PathId));
+            runtime.SendToPipe(shards.at(0), sender, new TEvDataShard::TEvGetOpenTxs(tableId.PathId));
             auto ev = runtime.GrabEdgeEventRethrow<TEvDataShard::TEvGetOpenTxsResult>(sender);
             for (ui64 txId : ev->Get()->OpenTxs) {
                 UNIT_ASSERT_C(txId > 1000000, "unexpected open tx " << txId << " at shard " << shards.at(0));

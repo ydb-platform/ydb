@@ -1906,7 +1906,7 @@ Y_UNIT_TEST_SUITE(DataShardVolatile) {
                 NKikimrTx::TReadSetData data;
                 data.SetDecision(NKikimrTx::TReadSetData::DECISION_COMMIT);
                 rs.Record.SetReadSet(data.SerializeAsString());
-                auto ack = THolder<IEventHandle>(IEventHandle::Create(sender, shard->SelfId(), NActors::NewEvent<TEvents::TEvWakeup>()));
+                auto ack = THolder(IEventHandle::Create(sender, shard->SelfId(), NActors::NewEvent<TEvents::TEvWakeup>()));
                 manager.ProcessReadSet(rs, std::move(ack), txc);
             });
         };
@@ -2086,7 +2086,7 @@ Y_UNIT_TEST_SUITE(DataShardVolatile) {
             NKikimrTx::TReadSetData data;
             data.SetDecision(NKikimrTx::TReadSetData::DECISION_COMMIT);
             rs.Record.SetReadSet(data.SerializeAsString());
-            auto ack = THolder<IEventHandle>(IEventHandle::Create(sender, shard->SelfId(), NActors::NewEvent<TEvents::TEvWakeup>()));
+            auto ack = THolder(IEventHandle::Create(sender, shard->SelfId(), NActors::NewEvent<TEvents::TEvWakeup>()));
             manager.ProcessReadSet(rs, std::move(ack), txc);
         });
         runtime.WaitFor("direct write physical commit", [&] {
@@ -4498,7 +4498,7 @@ Y_UNIT_TEST_SUITE(DataShardVolatile) {
         // actor builds the prepare request, making the datashard create a volatile tx
         // with the topic tablet as a participant.
         {
-            auto ev = THolder<NKqp::TEvKqp::TEvQueryRequest>(NActors::NewEvent<NKqp::TEvKqp::TEvQueryRequest>());
+            auto ev = THolder(NActors::NewEvent<NKqp::TEvKqp::TEvQueryRequest>());
             ev->Record.MutableRequest()->SetSessionId(sessionId);
             ev->Record.MutableRequest()->SetType(NKikimrKqp::QUERY_TYPE_UNDEFINED);
             ev->Record.MutableRequest()->SetAction(NKikimrKqp::QUERY_ACTION_TOPIC);

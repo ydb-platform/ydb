@@ -1113,7 +1113,7 @@ THolder<NKqp::TEvKqp::TEvQueryRequest> MakeSQLRequest(const TString &sql,
                                                       bool dml,
                                                       TIntrusivePtr<NACLib::TUserContext> userCtx /*= nullptr*/)
 {
-    auto request = THolder<NKqp::TEvKqp::TEvQueryRequest>(NActors::NewEvent<NKqp::TEvKqp::TEvQueryRequest>(userCtx));
+    auto request = THolder(NActors::NewEvent<NKqp::TEvKqp::TEvQueryRequest>(userCtx));
     if (dml) {
         request->Record.MutableRequest()->MutableTxControl()->mutable_begin_tx()->mutable_serializable_read_write();
         request->Record.MutableRequest()->MutableTxControl()->set_commit_tx(true);
@@ -2185,7 +2185,7 @@ THolder<NSchemeCache::TSchemeCacheNavigate> Navigate(TTestActorRuntime& runtime,
     entry.RequestType = TNavigate::TEntry::ERequestType::ByPath;
     entry.Operation = op;
     entry.ShowPrivatePath = true;
-    runtime.Send(MakeSchemeCacheID(), sender, NActors::NewEvent<TEvRequest>(request.Release()));
+    runtime.Send(MakeSchemeCacheID(), sender, new TEvRequest(request.Release()));
 
     auto ev = runtime.GrabEdgeEventRethrow<TEvResponse>(sender);
     UNIT_ASSERT(ev);
@@ -2256,7 +2256,7 @@ TRowVersion AcquireReadSnapshot(TTestActorRuntime& runtime, const TString& datab
     runtime.Send(
         NLongTxService::MakeLongTxServiceID(sender.NodeId()),
         sender,
-        NActors::NewEvent<NLongTxService::TEvLongTxService::TEvAcquireReadSnapshot>(databaseName),
+        new NLongTxService::TEvLongTxService::TEvAcquireReadSnapshot(databaseName),
         nodeIndex,
         true);
     auto ev = runtime.GrabEdgeEventRethrow<NLongTxService::TEvLongTxService::TEvAcquireReadSnapshotResult>(sender);
@@ -2864,10 +2864,10 @@ void SendViaPipeCache(
 {
     ui32 nodeIndex = sender.NodeId() - runtime.GetNodeId(0);
     runtime.Send(
-        IEventHandle::Create(
+        new IEventHandle(
             MakePipePerNodeCacheID(options.Follower),
             sender,
-            NActors::NewEvent<TEvPipeCache::TEvForward>(msg.release(), tabletId, options.Subscribe),
+            new TEvPipeCache::TEvForward(msg.release(), tabletId, options.Subscribe),
             options.Flags,
             options.Cookie),
         nodeIndex,

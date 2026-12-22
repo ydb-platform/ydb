@@ -1968,9 +1968,6 @@ message TEvBuildIndexProgressResponse {
 
     optional uint64 RequestSeqNoGeneration = 12;
     optional uint64 RequestSeqNoRound = 13;
-
-    // Generated-column acknowledged totals for this request generation/round, including terminal checkpoints.
-    // Absence retains the legacy RowsDelta/BytesDelta estimate; an explicit zero snapshot is meaningful.
     optional NKikimrIndexBuilder.TMeteringStats MeteringStats = 14;
 }
 

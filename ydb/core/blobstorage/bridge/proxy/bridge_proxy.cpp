@@ -1298,6 +1298,12 @@ namespace NKikimr {
         TPendingQueue PendingForNextGeneration;
         // requests waiting for the cluster state not older than the one the group state was made for
         TPendingQueue PendingForClusterState;
+        // requests this proxy restarts itself after a backoff, by the time to route them at
+        struct TDelayedRestart {
+            std::unique_ptr<IEventHandle> Event;
+            std::optional<TDuration> RoutingBudget;
+        };
+        std::multimap<TMonotonic, TDelayedRestart> DelayedRestarts;
         TMonotonic PendingCheckAt = TMonotonic::Max();
 
         struct TEvCheckPendingRequests : TEventLocal<TEvCheckPendingRequests, EventSpaceBegin(TEvents::ES_PRIVATE)> {
@@ -1361,6 +1367,9 @@ namespace NKikimr {
                     deadline = Min(deadline, queue->begin()->first);
                 }
             }
+            if (!DelayedRestarts.empty()) {
+                deadline = Min(deadline, DelayedRestarts.begin()->first);
+            }
             if (deadline < PendingCheckAt) {
                 PendingCheckAt = deadline;
                 Schedule(deadline - TActivationContext::Monotonic(), NActors::NewEvent<TEvCheckPendingRequests>(deadline));
@@ -1382,6 +1391,10 @@ namespace NKikimr {
                         break;
                     }
                 }
+            }
+            while (!DelayedRestarts.empty() && DelayedRestarts.begin()->first <= now) {
+                auto restart = std::move(DelayedRestarts.extract(DelayedRestarts.begin()).mapped());
+                Redispatch(std::move(restart.Event), restart.RoutingBudget);
             }
             SchedulePendingCheck();
         }
@@ -1627,6 +1640,9 @@ namespace NKikimr {
                 for (auto& [deadline, ev] : std::exchange(*queue, {})) {
                     ReplyWithError(*ev, errorReason);
                 }
+            }
+            for (auto& [at, restart] : std::exchange(DelayedRestarts, {})) {
+                ReplyWithError(*restart.Event, errorReason);
             }
             for (auto& ev : std::exchange(PendingQ, {})) {
                 ReplyWithError(*ev, errorReason);
@@ -2366,8 +2382,8 @@ namespace NKikimr {
             return res;
         }
 
-        // The next attempt is either sent to the current group service, queued for configuration, or returned
-        // for immediate dispatch after the caller finishes processing this result.
+        // The next attempt is either sent to the current group service, queued for configuration or until its backoff
+        // expires, or returned for immediate dispatch after the caller finishes processing this result.
         std::unique_ptr<IEventHandle> RestartAfterGroupRace(TRequest& request, const TRequestInFlight& item,
                 ui32 racingGeneration) {
             auto [handle, common] = TryMakeRestartHandle(request,
@@ -2387,21 +2403,32 @@ namespace NKikimr {
             } else if (myGeneration < racingGeneration) {
                 QueuePending(PendingForNextGeneration, std::move(handle), request.RoutingBudget);
             } else if (racingGeneration < myGeneration) {
-                // when the group is decommitted, its service id points to the BlobDepot agent, which would take
-                // restarted request for its client's one; restart it right here then
-                if (!IsBehindAgent()) {
-                    // The service can change to a BlobDepot agent or an ejected proxy before this retry arrives.
-                    const auto observer = ObserveForwardedReply(*handle, *common, /*trackDelivery=*/ true);
-                    handle.reset(CreateEventForBSProxy(observer.value_or(handle->Sender), GroupId, handle->ReleaseBase().Release(),
-                        handle->Cookie, std::move(handle->TraceId)));
-                }
+                TDuration backoff;
                 const auto type = TGroupID(item.GroupId).ConfigurationType();
                 if (type == EGroupConfigurationType::Static || type == EGroupConfigurationType::Virtual) {
                     // Static groups wait for distributed configuration and virtual children wait for their tablet's fence.
                     constexpr ui32 maxCounter = 20;
                     constexpr double maxFactor = 6.0 / maxCounter;
-                    auto timeout = TDuration::MicroSeconds(pow(10, Min(common->RestartCounter - 1, maxCounter) * maxFactor));
-                    TActivationContext::Schedule(timeout, handle.release());
+                    backoff = TDuration::MicroSeconds(pow(10, Min(common->RestartCounter - 1, maxCounter) * maxFactor));
+                }
+                if (IsBehindAgent()) {
+                    // when the group is decommitted, its service id points to the BlobDepot agent, which would take
+                    // restarted request for its client's one; restart it right here then, never sending it to self, so
+                    // that it is answered when the agent stops this proxy
+                    if (!backoff) {
+                        return std::move(handle);
+                    }
+                    DelayedRestarts.emplace(TActivationContext::Monotonic() + backoff,
+                        TDelayedRestart{std::move(handle), request.RoutingBudget});
+                    SchedulePendingCheck();
+                    return {};
+                }
+                // The service can change to a BlobDepot agent or an ejected proxy before this retry arrives.
+                const auto observer = ObserveForwardedReply(*handle, *common, /*trackDelivery=*/ true);
+                handle.reset(CreateEventForBSProxy(observer.value_or(handle->Sender), GroupId, handle->ReleaseBase().Release(),
+                    handle->Cookie, std::move(handle->TraceId)));
+                if (backoff) {
+                    TActivationContext::Schedule(backoff, handle.release());
                 } else {
                     // our generation is higher than the recipient's; we have to route this message through node warden
                     // to ensure proxy's configuration gets in place
@@ -2681,8 +2708,10 @@ namespace NKikimr {
             if (ev->GetTypeRewrite() == TEvNodeWardenStorageConfig::EventType) {
                 StateFunc(ev);
                 Become(&TThis::StateFunc);
+                // handled right here rather than sent to self, so that the requests are answered when the proxy stops
                 for (auto& ev : std::exchange(PendingQ, {})) {
-                    TActivationContext::Send(ev.release());
+                    TAutoPtr<IEventHandle> handle(ev.release());
+                    StateFunc(handle);
                 }
             } else if (ev->GetTypeRewrite() == TEvBridgeProxyReadLayouts::EventType ||
                     ev->GetTypeRewrite() == TEvents::TSystem::Poison) {

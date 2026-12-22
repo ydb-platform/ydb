@@ -448,7 +448,10 @@ namespace NKikimr::NStorage {
         // make it proposed one
         ProposedStorageConfig = std::move(config);
 
-        if (request.GetForce() && MatchesVotingBase(request) && IsVotingConfig(ProposedStorageConfig)) {
+        if (request.GetForce() && MatchesVotingBase(request)) {
+            if (!IsVotingConfig(ProposedStorageConfig)) {
+                throw TExError() << "Disable configuration voting with a regular Replace";
+            }
             return ReplaceStorageConfigResume(NextMainYamlVersion(), /*enablingDistconf=*/false, /*force=*/true);
         }
 

@@ -1285,7 +1285,7 @@ void TNodeWarden::SendVDiskReport(TVSlotId vslotId, const TVDiskID &vDiskId,
 
 void TNodeWarden::SendStartupConfigReplacement(TDuration delay) {
     auto ev = std::make_unique<TEvNodeConfigInvokeOnRoot>();
-    ev->Record.MutableReplaceStorageConfig()->CopyFrom(*Cfg->ReplaceConfigOnStartup);
+    ev->Record.MutableStartupReplace()->CopyFrom(*Cfg->ReplaceConfigOnStartup);
     const ui64 cookie = NextInvokeCookie++;
     InvokeCallbacks.emplace(cookie, [this](TEvNodeConfigInvokeOnRootResult& msg) {
         using TResult = NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult;
@@ -1296,7 +1296,7 @@ void TNodeWarden::SendStartupConfigReplacement(TDuration delay) {
         } else if (status == TResult::OK) {
             YDB_LOG_NOTICE("Startup config replacement succeeded", {"expectedGeneration", generation});
         } else {
-            YDB_LOG_ERROR("Startup config replacement failed", {"expectedGeneration", generation},
+            YDB_LOG_ERROR("Startup config replacement unconfirmed, check the committed configuration", {"expectedGeneration", generation},
                 {"status", TResult::EStatus_Name(status)});
         }
     });

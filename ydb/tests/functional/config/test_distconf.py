@@ -743,13 +743,19 @@ class TestKiKiMRDistConfBasic(DistConfKiKiMRTest):
         current["config"]["self_management_config"]["automatic_state_storage_management"] = False
         bump_config_version(current)
         config.write_text(yaml.safe_dump(current))
-        cli = [os.environ["YDB_CLI_BINARY"], "-e", f"grpc://localhost:{node.port}", "-y",
+        cli = [self.configurator.get_ydb_cli_path(), "-e", f"grpc://localhost:{node.port}", "-y",
                "admin", "cluster", "config", "replace", "--force", "-f", str(config)]
         yatest.common.execute(cli + ["--dry-run"])
         assert self._distconf_state(node)["configs"]["local_committed"] == updated
         yatest.common.execute(cli)
         latest = self._wait_for_voting_config(current, nodes)
         assert latest["generation"] == updated["generation"] + 1
+        del current["config"]["self_management_config"]["enable_distconf_commit_barrier"]
+        bump_config_version(current)
+        config.write_text(yaml.safe_dump(current))
+        denied = yatest.common.execute(cli, check_exit_code=False)
+        assert denied.exit_code != 0 and b"regular Replace" in denied.std_err, denied.std_err
+        assert self._distconf_state(node)["configs"]["local_committed"] == latest
 
     def test_voting_rollback_with_offline_node(self):
         nodes = list(self.cluster.nodes.values())

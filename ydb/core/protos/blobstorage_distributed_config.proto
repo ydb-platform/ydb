@@ -503,6 +503,8 @@ message TEvNodeConfigInvokeOnRoot {
         TQueryBridgeRollbackStatus QueryBridgeRollbackStatus = 32;
         TRollbackBridge RollbackBridge = 33;
         TChangeDataCenterState ChangeDataCenterState = 34;
+        // Older roots must reject requests that require ExpectedBase.
+        TReplaceStorageConfig StartupReplace = 35;
     }
 }
 

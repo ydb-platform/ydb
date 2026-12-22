@@ -1,0 +1,1 @@
+With Distconf voting enabled, `ydb admin cluster config replace --force` takes priority over queued changes and skips BSC and Console validation. The replacement still requires a matching cluster, the next YAML version and a quorum.

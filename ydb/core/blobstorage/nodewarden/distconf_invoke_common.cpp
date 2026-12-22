@@ -468,6 +468,7 @@ namespace NKikimr::NStorage {
                     case TQuery::kRollbackBridge:
                         return RollbackBridge(op.Command.GetRollbackBridge());
 
+                    case TQuery::kStartupReplace:
                     case TQuery::REQUEST_NOT_SET:
                         throw TExError() << "Request field not set";
 
@@ -1303,16 +1304,21 @@ namespace NKikimr::NStorage {
             return;
         }
         if (const auto& record = ev->Get()->Record; !IsSelfStatic && (record.HasQueryBridgeRollbackStatus() ||
-                record.HasRollbackBridge() || record.HasChangeDataCenterState())) {
+                record.HasRollbackBridge() || record.HasChangeDataCenterState() || (record.GetReplaceStorageConfig().GetForce()
+                && StorageConfig && UsesConfigBallot(*StorageConfig)))) {
             if (ConnectedToStaticNode && StaticNodeSessionId) {
                 // dynamic nodes have no binding of their own, the static node they are subscribed to forwards it
                 ForwardInvokeOnRoot(std::move(ev), ConnectedToStaticNode);
             } else {
                 auto response = std::make_unique<TEvNodeConfigInvokeOnRootResult>();
                 response->Record.SetStatus(NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult::NO_QUORUM);
-                response->Record.SetErrorReason(record.HasChangeDataCenterState()
-                    ? "No static node connection for the data center operation"
-                    : "No static node connection for the rollback of the bridged cluster");
+                if (record.HasReplaceStorageConfig()) {
+                    response->Record.SetErrorReason("No static node connection for forced Replace");
+                } else {
+                    response->Record.SetErrorReason(record.HasChangeDataCenterState()
+                        ? "No static node connection for the data center operation"
+                        : "No static node connection for the rollback of the bridged cluster");
+                }
                 SendInvokeResult(ev->Sender, SelfId(), ev->Cookie, ev->InterconnectSession, std::move(response));
             }
             return;
@@ -1361,8 +1367,13 @@ namespace NKikimr::NStorage {
             // we have binding, so we have to forward this message to 'hop' node and return answer
             ForwardInvokeOnRoot(std::move(ev), Binding->NodeId);
         } else {
+            auto& record = ev->Get()->Record;
+            if (record.HasStartupReplace() && record.GetStartupReplace().HasExpectedBase()) {
+                auto request = std::move(*record.MutableStartupReplace());
+                *record.MutableReplaceStorageConfig() = std::move(request);
+            }
             Invoke(TInvokeExternalOperation{
-                .Command = std::move(ev->Get()->Record),
+                .Command = std::move(record),
                 .Sender = ev->Sender,
                 .SessionId = ev->InterconnectSession,
                 .Cookie = ev->Cookie,

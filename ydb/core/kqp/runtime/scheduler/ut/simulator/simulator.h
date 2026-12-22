@@ -234,6 +234,9 @@ public:
             if (ok) {
                 entry.Usage += bytes;
             }
+            if (!optional) {
+                entry.InitialMemory.reset();
+            }
             reply << (ok ? "ok" : "no");
         } else if (cmd == "force_mem") {
             const auto qid = num(1);
@@ -241,17 +244,18 @@ public:
             auto& entry = GetMemoryEntry(qid);
             entry.Memory->IncreaseUsage(bytes);
             entry.Usage += bytes;
+            entry.InitialMemory.reset();
             reply << "ok";
         } else if (cmd == "demand") {
             const auto qid = num(1);
             const auto bytes = nonNegative(2, "Demand");
             auto& entry = GetMemoryEntry(qid);
+            entry.InitialMemory.reset();
             if (bytes >= entry.Demand) {
                 entry.Memory->IncreaseDemand(bytes - entry.Demand);
             } else {
                 entry.Memory->DecreaseDemand(entry.Demand - bytes);
             }
-            entry.InitialMemory.reset();
             entry.Demand = bytes;
             reply << "ok";
         } else if (cmd == "free") {

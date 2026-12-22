@@ -613,8 +613,7 @@ class BaseQueryAgent:
         pool: str,
         op_class: str,
         *,
-        elastic_pct: float = 80.0,
-        extended_pct: Optional[float] = None,
+        elastic_pct: Optional[float] = None,
         min_mem: int = 8 * MiB,
         initial_demand: int = 0,
         declared_demand: Optional[int] = None,
@@ -628,7 +627,9 @@ class BaseQueryAgent:
         self.qid = qid
         self.pool = pool
         self.op_class = op_class
-        self.elastic_pct = extended_pct if extended_pct is not None else elastic_pct
+        self.elastic_pct = (
+            100.0 - sim.mandatory_reserve_pct if elastic_pct is None else elastic_pct
+        )
         self.min_mem = min_mem
         self.initial_demand = initial_demand
         self.declared_demand = declared_demand if declared_demand is not None else initial_demand
@@ -664,19 +665,21 @@ class BaseQueryAgent:
         self.sim.outcomes[self.qid] = self.outcome
         self.sim.active_agents[self.qid] = self
         self.sim.client.query(self.qid, self.pool, self.initial_demand)
-        if self.declared_demand > 0:
-            self.sim.client.demand(self.qid, self.declared_demand)
         if self.use_cpu_task:
             self.sim.client.task(self.tid, self.qid)
             self.sim.register_task_wake(self.tid, self._on_cpu_woken)
 
-        # Initial minimal mandatory allocation (ExternalMemory / M).
+        # Initial minimal mandatory allocation + demand handoff (modeling QueryQuotaManager::AllocateTasks).
         if self.min_mem > 0:
             if not self.sim.client.mem(self.qid, self.min_mem, optional=False):
                 self._fail_oom()
                 return
             self.usage += self.min_mem
             self.outcome.peak_usage = max(self.outcome.peak_usage, self.usage)
+        if self.declared_demand > 0:
+            self.sim.client.demand(self.qid, self.declared_demand)
+        elif self.min_mem == 0 and self.initial_demand > 0:
+            self.sim.client.demand(self.qid, 0)
 
         self._schedule_next_work(self.step_period_us)
 
@@ -961,13 +964,12 @@ class TransportQuery(BaseQueryAgent):
         while available_quota > threshold and self.usage - self.step_bytes >= self.min_mem:
             self.sim.client.free(self.qid, self.step_bytes)
             self.usage -= self.step_bytes
-            self.sim.client.demand(self.qid, max(self.declared_demand, self.usage))
             available_quota -= self.step_bytes
 
     def on_step(self) -> bool:
         available_quota = max(0, self.usage - self.inflight)
         sched_avail = self.sim.client.avail(self.qid)
-        combined_avail = available_quota + sched_avail if sched_avail < 0 else max(available_quota, sched_avail)
+        combined_avail = sched_avail if sched_avail < 0 else available_quota + sched_avail
         if combined_avail < 0:
             self.backpressured_steps += 1
             if self.inflight > self.cold_inflight:
@@ -980,13 +982,11 @@ class TransportQuery(BaseQueryAgent):
             if self.inflight + grow > self.usage:
                 deficit = self.inflight + grow - self.usage
                 alloc = ((deficit + self.step_bytes - 1) // self.step_bytes) * self.step_bytes
-                self.sim.client.demand(self.qid, max(self.declared_demand, self.usage + alloc))
                 if self.sim.client.mem(self.qid, alloc, optional=False):
                     self.usage += alloc
                     self.inflight += grow
                 else:
                     self.backpressured_steps += 1
-                    self.sim.client.demand(self.qid, max(self.declared_demand, self.usage))
                     return False
             else:
                 self.inflight += grow
@@ -1095,15 +1095,16 @@ class DefaultPoolBurst:
         *,
         burst_bytes: int = 300 * MiB,
         hold_us: int = 500 * MS,
-        elastic_pct: float = 80.0,
-        extended_pct: Optional[float] = None,
+        elastic_pct: Optional[float] = None,
         use_query_node: bool = False,
     ):
         self.sim = sim
         self.qid = qid
         self.burst_bytes = burst_bytes
         self.hold_us = hold_us
-        self.elastic_pct = extended_pct if extended_pct is not None else elastic_pct
+        self.elastic_pct = (
+            100.0 - sim.mandatory_reserve_pct if elastic_pct is None else elastic_pct
+        )
         self.use_query_node = use_query_node
 
     def start(self) -> None:

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Stage 1 baseline scenarios (S1-S9) for the YDB KQP Compute Scheduler memory model.
+"""Simulation scenarios (S1-S16) for the YDB KQP Compute Scheduler memory model.
 
 Usage:
-    python3 scenarios.py [--lib PATH] [--update-ms 100] [--json out.json] [S1 S5 ...]
+    python3 scenarios.py [--lib PATH] [--update-ms 100] [--reserve-pct 20] [--json out.json] [S1 S5 ...]
 """
 
 from __future__ import annotations
@@ -796,8 +796,8 @@ def to_json_dict(results: list[ScenarioMetrics]) -> list[dict[str, object]]:
 
 
 def main(argv: list[str]) -> int:
-    parser = argparse.ArgumentParser(description="Run KQP memory scheduler simulation scenarios (S1-S9).")
-    parser.add_argument("scenarios", nargs="*", help="Scenario keys (e.g. S1 S5 S6). Defaults to all S1-S9.")
+    parser = argparse.ArgumentParser(description="Run KQP memory scheduler simulation scenarios (S1-S16).")
+    parser.add_argument("scenarios", nargs="*", help="Scenario keys (e.g. S1 S5 S6). Defaults to all S1-S16.")
     parser.add_argument("--lib", type=Path, default=None, help="Path to libsimulator_api.so")
     parser.add_argument("--update-ms", type=int, default=100, help="UpdateFairShare period in ms (default: 100)")
     parser.add_argument("--reserve-pct", type=float, default=20.0, help="MandatoryMemoryReservePercent (default: 20)")
@@ -815,7 +815,10 @@ def main(argv: list[str]) -> int:
 
     update_us = args.update_ms * MS
     results = [SCENARIOS[k](lib_path, update_us) for k in keys]
-    print(f"Library: {lib_path} | UpdateFairShare period: {args.update_ms} ms\n")
+    print(
+        f"Library: {lib_path} | UpdateFairShare period: {args.update_ms} ms | "
+        f"MandatoryReserve: {args.reserve_pct:g}%\n"
+    )
     print_table(results)
 
     if args.json:

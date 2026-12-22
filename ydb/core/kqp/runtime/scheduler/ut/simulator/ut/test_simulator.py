@@ -260,15 +260,46 @@ class TestSimulator(unittest.TestCase):
             ("limits 4 1000 20", "ok"),
             ("query 2 missing", "error .*Pool not configured.*"),
             ("query 1 default 300", "ok"),
+            ("qstate", r"ok 1:default:-1:-1:0:300:800"),
             ("avail 1", "800"),
             ("mem 1 200 0", "ok"),
             ("task 10 1", "ok"),
             ("update", "ok"),
             ("start 10", "ok"),
-            ("state_full", r"ok root:1000:200:300:200 default:1:1000:1000:-1:200:300"),
-            ("qstate", r"ok 1:default:-1:-1:200:300:600"),
+            ("state_full", r"ok root:1000:200:200:200 default:1:1000:1000:-1:200:200"),
+            ("qstate", r"ok 1:default:-1:-1:200:0:600"),
             ("stop 10", "ok"),
             ("query_end 1", "ok"),
+        ])
+
+    def test_initial_demand_handoff_without_doubling_or_leak(self):
+        self.check_transcript([
+            ("limits 4 1000 20", "ok"),
+            ("pool p1 500", "ok"),
+            # 1. Explicit demand replaces InitialMemory cleanly (including demand=0).
+            ("query 1 p1 400", "ok"),
+            ("qstate", "ok 1:p1:500:500:0:400:400"),
+            ("demand 1 250", "ok"),
+            ("qstate", "ok 1:p1:500:500:0:250:400"),
+            ("demand 1 0", "ok"),
+            ("update", "ok"),
+            ("state_full", r"ok root:1000:0:0:0 p1:4:500:500:500:0:0"),
+            ("query_end 1", "ok"),
+            # 2. First mandatory startup allocation releases InitialMemory automatically so declared_demand=0 does not leak.
+            ("query 2 p1 400", "ok"),
+            ("update", "ok"),
+            ("state_full", r"ok root:1000:0:400:0 p1:4:500:500:500:0:400"),
+            ("mem 2 50 0", "ok"),
+            ("qstate", "ok 2:p1:500:500:50:0:350"),
+            ("free 2 50", "ok"),
+            ("update", "ok"),
+            ("state_full", r"ok root:1000:0:0:0 p1:4:500:500:500:0:0"),
+            ("query_end 2", "ok"),
+            # 3. Failed mandatory startup allocation also drops InitialMemory.
+            ("query 3 p1 400", "ok"),
+            ("mem 3 600 0", "no"),
+            ("qstate", "ok 3:p1:500:500:0:0:400"),
+            ("query_end 3", "ok"),
         ])
 
     def test_query_end_releases_memory(self):

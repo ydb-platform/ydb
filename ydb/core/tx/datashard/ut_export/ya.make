@@ -12,11 +12,7 @@ YQL_LAST_ABI_VERSION()
 SRCS(
     backup_restore_traits_ut.cpp
     export_parquet_ut.cpp
-<<<<<<< HEAD
-=======
-    export_common_ut.cpp
     export_scan_ut.cpp
->>>>>>> 5f2d3a16dac (Backup hang fix (#64204))
     export_s3_buffer_ut.cpp
 )
 

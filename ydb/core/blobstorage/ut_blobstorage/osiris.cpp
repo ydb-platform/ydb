@@ -1232,7 +1232,7 @@ Y_UNIT_TEST_SUITE(Osiris) {
         env.Runtime->FilterFunction = {};
     }
 
-    Y_UNIT_TEST(Mirror3dcRetriesOsirisAfterPeerRed) {
+    void CheckMirror3dcRetriesOsirisAfterPeerRed(bool wipe) {
         TEnvironmentSetup env({.NodeCount = 9, .Erasure = TBlobStorageGroupType::ErasureMirror3dc});
         env.CreateBoxAndPool(1, 1);
         env.Sim(TDuration::Seconds(30));
@@ -1241,14 +1241,13 @@ Y_UNIT_TEST_SUITE(Osiris) {
         TLogoBlobID blobId(1, 1, 1, 0, data.size(), 0);
         TBlobStorageGroupInfo::TOrderNums subgroup;
         info->GetTopology().PickSubgroup(blobId.Hash(), subgroup);
-        // The write quorum is 2+2. The third realm's primary needs an Osiris write on restart.
+        // The write quorum is 2+2. The third realm's primary needs an Osiris write during recovery.
         for (ui32 disk : {0u, 3u, 1u, 4u}) {
             env.PutBlob(info->GetVDiskId(subgroup[disk]), TLogoBlobID(blobId, disk % 3 + 1), data);
         }
         env.Sim(TDuration::Seconds(30));
         TActorId service = info->GetActorId(subgroup[2]);
-        ui32 node = service.NodeId();
-        env.StopNode(node);
+        const auto [node, pdisk, slot] = DecomposeVDiskServiceId(service);
         ui32 redPeer = 0;
         bool red = true;
         ui32 refused = 0;
@@ -1259,12 +1258,21 @@ Y_UNIT_TEST_SUITE(Osiris) {
             if (dst != node) {
                 return true;
             }
-            if (event->GetTypeRewrite() == TEvBlobStorage::EvVSyncResult && red) {
-                NKikimrBlobStorage::TEvVSyncResult& reply = event->Get<TEvBlobStorage::TEvVSyncResult>()->Record;
-                if (!redPeer && (reply.GetStatus() == NKikimrProto::OK || reply.GetStatus() == NKikimrProto::ALREADY)) {
+            if (wipe && red && event->GetTypeRewrite() == TEvBlobStorage::EvVSyncFullResult) {
+                // During lost-data recovery the last FullSync page can be the last space report before Osiris.
+                auto& reply = event->Get<TEvBlobStorage::TEvVSyncFullResult>()->Record;
+                if (!redPeer && reply.GetStatus() == NKikimrProto::OK && reply.GetFinished()) {
                     redPeer = event->Sender.NodeId();
                 }
-                if (event->Sender.NodeId() == redPeer) {
+                if (redPeer && event->Sender.NodeId() == redPeer) {
+                    reply.SetStatusFlags(NKikimrBlobStorage::StatusIsValid | NKikimrBlobStorage::StatusDiskSpaceRed);
+                }
+            } else if (event->GetTypeRewrite() == TEvBlobStorage::EvVSyncResult && red) {
+                NKikimrBlobStorage::TEvVSyncResult& reply = event->Get<TEvBlobStorage::TEvVSyncResult>()->Record;
+                if (!wipe && !redPeer && (reply.GetStatus() == NKikimrProto::OK || reply.GetStatus() == NKikimrProto::ALREADY)) {
+                    redPeer = event->Sender.NodeId();
+                }
+                if (redPeer && event->Sender.NodeId() == redPeer) {
                     reply.SetStatusFlags(NKikimrBlobStorage::StatusIsValid | NKikimrBlobStorage::StatusDiskSpaceRed);
                 }
             } else if (event->GetTypeRewrite() == TEvBlobStorage::EvAnubisOsirisPutResult) {
@@ -1276,7 +1284,12 @@ Y_UNIT_TEST_SUITE(Osiris) {
             }
             return true;
         };
-        env.StartNode(node);
+        if (wipe) {
+            env.Wipe(node, pdisk, slot, info->GetVDiskId(subgroup[2]));
+        } else {
+            env.StopNode(node);
+            env.StartNode(node);
+        }
         std::function<bool()> replicated = [&] {
             TActorId edge = env.Runtime->AllocateEdgeActor(node);
             env.Runtime->Send(new IEventHandle(service, edge,
@@ -1286,15 +1299,26 @@ Y_UNIT_TEST_SUITE(Osiris) {
             return reply->Get()->Record.GetDurabilityReplicated();
         };
         env.Sim(TDuration::Seconds(30));
+        UNIT_ASSERT(redPeer);
         UNIT_ASSERT_VALUES_EQUAL(refused, 1);
         UNIT_ASSERT_VALUES_EQUAL(accepted, 0);
         UNIT_ASSERT_VALUES_EQUAL(done, 0);
-        UNIT_ASSERT(!replicated());
+        if (!wipe) {
+            UNIT_ASSERT(!replicated());
+        }
         red = false;
         env.Sim(TDuration::Minutes(1));
+        UNIT_ASSERT_VALUES_EQUAL_C(done, 1, "Osiris did not resume after the peer recovered");
         UNIT_ASSERT_VALUES_EQUAL(accepted, 1);
-        UNIT_ASSERT_VALUES_EQUAL(done, 1);
         UNIT_ASSERT(replicated());
+    }
+
+    Y_UNIT_TEST(Mirror3dcRetriesOsirisAfterPeerRed) {
+        CheckMirror3dcRetriesOsirisAfterPeerRed(false);
+    }
+
+    Y_UNIT_TEST(Mirror3dcRetriesOsirisAfterPeerRedDuringLostDataRecovery) {
+        CheckMirror3dcRetriesOsirisAfterPeerRed(true);
     }
 
     Y_UNIT_TEST(Mirror3dcRestoresDurabilityBeyondWriteQuorum) {

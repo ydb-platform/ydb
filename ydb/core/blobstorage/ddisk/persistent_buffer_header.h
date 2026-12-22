@@ -50,6 +50,10 @@ namespace NKikimr::NDDisk {
         // never pass a direct block group) keep using persistent buffer namespace 0, matching the
         // pre-existing "one namespace per tablet" behavior.
         ui8 DirectBlockGroupIndex = 0;
+
+        bool Covers(ui32 generation, ui64 lsn) const {
+            return generation < Generation || (generation == Generation && lsn <= Lsn);
+        }
     };
 
     struct TPersistentBufferBarriers {

@@ -348,7 +348,8 @@ public:
         std::unique_ptr<TEventHandle<NPDisk::TEvChunkReserve>> Reserve;
     };
 
-    void DrainReadyIntegrityTraffic(const TDiskHandle& disk) {
+    template<typename THandler>
+    void DrainReadyPDiskTraffic(const TDiskHandle& disk, THandler&& handle) {
         const auto sentinel = Runtime.AllocateEdgeActor(NodeId, __FILE__, __LINE__);
         Runtime.Send(IEventHandle::Create(sentinel, Edge, NActors::NewEvent<TEvents::TEvWakeup>()), NodeId);
         for (;;) {
@@ -356,7 +357,7 @@ public:
             if (raw->Recipient == sentinel) {
                 break;
             }
-            UNIT_ASSERT(TryAutoServeIntegrityTraffic<TEvents::TEvWakeup>(*raw));
+            UNIT_ASSERT(handle(raw));
         }
     }
 
@@ -422,7 +423,9 @@ public:
         }
         // Readiness advances allocation and pair-flush records independently. Consume
         // metadata submitted after the increment before callers stop capturing PDisk events.
-        DrainReadyIntegrityTraffic(disk);
+        DrainReadyPDiskTraffic(disk, [this](auto& ev) {
+            return TryAutoServeIntegrityTraffic<TEvents::TEvWakeup>(*ev);
+        });
         return traffic;
     }
 
@@ -13076,15 +13079,9 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
 
         // Serves the requests that PDisk has already received.
         void Drain() {
-            const TActorId sentinel = Ctx.Runtime.AllocateEdgeActor(NodeId, __FILE__, __LINE__);
-            Ctx.Runtime.Send(new IEventHandle(sentinel, Ctx.Edge, new TEvents::TEvWakeup()), NodeId);
-            for (;;) {
-                auto ev = Ctx.Runtime.WaitForEdgeActorEvent({Disk.PDiskEdge, sentinel});
-                if (ev->Recipient == sentinel) {
-                    return;
-                }
-                UNIT_ASSERT(Serve(ev));
-            }
+            Ctx.DrainReadyPDiskTraffic(Disk, [this](auto& ev) {
+                return Serve(ev);
+            });
         }
 
         template<typename TResult>
@@ -13558,7 +13555,9 @@ Y_UNIT_TEST_SUITE(TDDiskActorTest) {
         memset(pb.Chunk(chunkIdx).Detach() + dataOffset, 0, BlockSize);
         pb.Restart();
         const TString fresh = MakeData('E', BlockSize);
-        UNIT_ASSERT_VALUES_EQUAL(pb.Write(7, fresh)->Get()->ChunkIdx, chunkIdx);
+        const auto freshWrite = pb.Write(7, fresh);
+        UNIT_ASSERT_VALUES_EQUAL(freshWrite->Get()->ChunkIdx, chunkIdx);
+        UNIT_ASSERT(pb.OwnsChunk(chunkIdx));
         UNIT_ASSERT(pb.Chunk(chunkIdx).substr(headerOffset, BlockSize) == header);
         UNIT_ASSERT(pb.Chunk(chunkIdx).substr(dataOffset, BlockSize) == zeros);
 

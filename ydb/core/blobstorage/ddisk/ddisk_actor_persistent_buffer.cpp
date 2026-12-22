@@ -477,8 +477,7 @@ namespace NKikimr::NDDisk {
         }
 
         auto barrierRecord = PersistentBufferBarriersManager.GetBarrier(creds.TabletId, static_cast<ui8>(creds.DirectBlockGroupIndex));
-        if (barrierRecord.Generation > creds.Generation
-            || (barrierRecord.Generation == creds.Generation && lsn <= barrierRecord.Lsn)) {
+        if (barrierRecord.Covers(creds.Generation, lsn)) {
             YDB_LOG_DEBUG_COMP(BS_DDISK, "TDDiskActor::PreprocessPersistentBufferWrite write before barrier",
                 {"marker", "BSDD15"},
                 {"tabletId", creds.TabletId},

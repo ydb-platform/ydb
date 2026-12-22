@@ -431,7 +431,7 @@ namespace NKikimr::NDDisk {
 
     bool TPersistentBufferBarriersManager::IsErased(const TPersistentBufferRecordId& id) const {
         const auto barrier = GetBarrier(id.TabletId, id.DirectBlockGroupIndex);
-        if (id.Generation < barrier.Generation || (id.Generation == barrier.Generation && id.Lsn <= barrier.Lsn)) {
+        if (barrier.Covers(id.Generation, id.Lsn)) {
             return true;
         }
         const auto it = Erases.find({id.TabletId, id.DirectBlockGroupIndex});

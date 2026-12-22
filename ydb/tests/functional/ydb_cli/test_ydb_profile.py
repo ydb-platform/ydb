@@ -2274,7 +2274,7 @@ class TestProfileStdinInputAdditional(ProfileTestBase):
             stdin=stdin_data
         )
         assert result.returncode != 0
-        assert "too many" in result.stderr.lower()
+        assert 'too many "endpoint" options' in result.stderr
 
     def test_stdin_duplicate_database_fails(self):
         """Test that duplicate database in stdin fails"""

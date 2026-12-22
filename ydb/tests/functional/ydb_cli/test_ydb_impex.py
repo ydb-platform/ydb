@@ -671,12 +671,12 @@ class TestCsvImport(BaseImportTest):
     def test_headerless_inventory_feed(self, tmp_path):
         table = f"{self.root_dir}/{tmp_path.name}"
         self.driver.table_client.session().create().execute_scheme(
-            f"CREATE TABLE `{table}` (id Uint64 NOT NULL, quantity Int32, sku Utf8, PRIMARY KEY (id))"
+            f"CREATE TABLE `{table}` (id Uint64 NOT NULL, sku Utf8, quantity Int32, PRIMARY KEY (id))"
         )
         args = ["import", "file", "csv", "-p", table, "--delimiter", "|", "--null-value", "N/A"]
-        # The first delivery has a service record instead of column names. Use the table's column order.
+        # Skip the service record and use the declared column order, which differs from alphabetical order.
         delivery = tmp_path / "inventory.csv"
-        delivery.write_text("Warehouse 17\n1|0|ABC\n2|N/A|DEF\n")
+        delivery.write_text("Warehouse 17\n1|ABC|0\n2|DEF|N/A\n")
         self.execute_ydb_cli_command([*args, "--skip-rows", "1", "--newline-delimited", str(delivery)])
 
         # A truncated correction in the supplier's alternate layout must not overwrite stock.

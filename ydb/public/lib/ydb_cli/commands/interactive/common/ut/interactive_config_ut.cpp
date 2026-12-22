@@ -43,9 +43,13 @@ tool_auto_action: 1
         }
         UNIT_ASSERT_VALUES_EQUAL(TFileInput(path).ReadAll(), truncated);
 
-        TConfig config(path, false);
-        UNIT_ASSERT(config.GetInteractiveMode() == TConfig::EMode::YQL);
+        {
+            TConfig config(path, false);
+            UNIT_ASSERT(config.GetInteractiveMode() == TConfig::EMode::YQL);
+        }
         UNIT_ASSERT_VALUES_EQUAL(TFileInput(path).ReadAll(), truncated);
+
+        TConfig config(path, false);
         config.SetInteractiveMode(TConfig::EMode::AI);
         UNIT_ASSERT(TConfig(path, true).GetInteractiveMode() == TConfig::EMode::AI);
     }

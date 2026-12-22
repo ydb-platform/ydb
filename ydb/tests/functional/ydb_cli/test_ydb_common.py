@@ -59,6 +59,14 @@ def test_version_checks_can_be_suspended_and_forced(tmp_path):
     assert b"Current version is up to date" in version("--check").std_err
     assert lookups.read_text().splitlines() == ["check", "check"]
 
+    # Once the cached check expires, an ordinary invocation must refresh it.
+    settings = json.loads(config.read_text())
+    settings["last_check"] = 0
+    config.write_text(json.dumps(settings))
+    assert version("--semantic").std_out.strip() == installed
+    assert lookups.read_text().splitlines() == ["check", "check", "check"]
+    assert json.loads(config.read_text())["last_check"] > 0
+
 
 def test_shell_completion_for_cli_commands(tmp_path):
     command = [ydb_bin(), "config", "completion"]

@@ -281,30 +281,6 @@ TFulltextRowIdClassification ClassifyFulltextRowIdForCreate(
     TString& error);
 
 template <typename TTableDesc>
-bool ValidateVirtualGeneratedIndexColumns(const TTableDesc& tableDesc,
-        const NProtoBuf::RepeatedPtrField<TString>& keyColumns,
-        const NProtoBuf::RepeatedPtrField<TString>& dataColumns, TString& error)
-{
-    for (const auto& columnName : keyColumns) {
-        if (IsVirtualGeneratedIndexColumn(tableDesc, columnName)) {
-            error = TStringBuilder() << "VIRTUAL generated column '" << columnName
-                                     << "' cannot be used as an index key";
-            return false;
-        }
-    }
-
-    for (const auto& columnName : dataColumns) {
-        if (IsVirtualGeneratedIndexColumn(tableDesc, columnName)) {
-            error = TStringBuilder() << "VIRTUAL generated column '" << columnName
-                                     << "' cannot be used as an index data column";
-            return false;
-        }
-    }
-
-    return true;
-}
-
-template <typename TTableDesc>
 bool CommonCheck(const TTableDesc& tableDesc, const NKikimrSchemeOp::TIndexCreationConfig& indexDesc,
         const NSchemeShard::TSchemeLimits& schemeLimits, bool uniformTable,
         TTableColumns& implTableColumns, NKikimrScheme::EStatus& status, TString& error)
@@ -324,9 +300,22 @@ bool CommonCheck(const TTableDesc& tableDesc, const NKikimrSchemeOp::TIndexCreat
         return false;
     }
 
-    if (!ValidateVirtualGeneratedIndexColumns(tableDesc, indexDesc.GetKeyColumnNames(), indexDesc.GetDataColumnNames(), error)) {
-        status = NKikimrScheme::EStatus::StatusInvalidParameter;
-        return false;
+    for (const auto& columnName : indexKeys.KeyColumns) {
+        if (IsVirtualGeneratedIndexColumn(tableDesc, columnName)) {
+            status = NKikimrScheme::EStatus::StatusInvalidParameter;
+            error = TStringBuilder() << "VIRTUAL generated column '" << columnName
+                                     << "' cannot be used as an index key";
+            return false;
+        }
+    }
+
+    for (const auto& columnName : indexKeys.DataColumns) {
+        if (IsVirtualGeneratedIndexColumn(tableDesc, columnName)) {
+            status = NKikimrScheme::EStatus::StatusInvalidParameter;
+            error = TStringBuilder() << "VIRTUAL generated column '" << columnName
+                                     << "' cannot be used as an index data column";
+            return false;
+        }
     }
 
     if (!IsCompatibleIndex(GetIndexType(indexDesc), baseTableColumns, indexKeys, error)) {

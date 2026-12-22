@@ -2,7 +2,6 @@
 #include "schemeshard_import_helpers.h"
 
 #include "index/index_utils.h"
-#include "schemeshard_generated_column_utils.h"
 #include "schemeshard_path_describer.h"
 #include "schemeshard_xxport__helpers.h"
 
@@ -14,6 +13,7 @@
 #include <ydb/core/persqueue/public/schema/schema_propose.h>
 #include <ydb/core/protos/s3_settings.pb.h>
 #include <ydb/core/protos/fs_settings.pb.h>
+#include <ydb/core/protos/generated_column.pb.h>
 #include <ydb/core/ydb_convert/kesus_description.h>
 #include <ydb/core/ydb_convert/table_description.h>
 #include <ydb/core/ydb_convert/topic_description.h>
@@ -22,6 +22,7 @@
 #include <google/protobuf/util/time_util.h>
 
 #include <util/generic/algorithm.h>
+#include <util/generic/is_in.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::IMPORT
 
@@ -120,6 +121,74 @@ static bool FillDefaultValues(
 }
 
 namespace {
+
+TString CheckReplicaImportColumnExpressions(const NKikimrSchemeOp::TTableDescription& table,
+    const Ydb::Table::CreateTableRequest& backup)
+{
+    const auto& flags = AppData()->FeatureFlags;
+    const auto sequenceColumns = GetSequenceBackedColumns(table);
+    const auto& ttl = table.GetTTLSettings();
+    for (const auto& column : table.GetColumns()) {
+        if (!column.HasDefaultFromExpression()) {
+            continue;
+        }
+        if (auto error = CheckStoredGeneratedSequenceDependency(column, sequenceColumns); error) {
+            return error;
+        }
+
+        const auto& name = column.GetName();
+        const auto& expression = column.GetDefaultFromExpression();
+        const bool stored = expression.GetStored();
+        const bool generated = !expression.GetWritable();
+        if (!generated && !flags.GetEnableDefaultFromExpression()) {
+            return TStringBuilder() << "DEFAULT expressions are disabled. Column: " << name;
+        }
+        if (generated && stored && !flags.GetEnableGeneratedStored()) {
+            return TStringBuilder() << "STORED GENERATED columns are disabled. Column: " << name;
+        }
+        if (generated && !stored && !flags.GetEnableGeneratedVirtual()) {
+            return TStringBuilder() << "VIRTUAL GENERATED columns are disabled. Column: " << name;
+        }
+        if (!stored) {
+            const auto& familyName = column.GetFamilyName();
+            const bool defaultFamily = !familyName || familyName == "default"
+                || AnyOf(table.GetPartitionConfig().GetColumnFamilies(), [&](const auto& family) {
+                    return family.HasId() && family.GetId() == 0 && family.GetName() == familyName;
+                });
+            if (!defaultFamily) {
+                return TStringBuilder() << "Cannot set column family for virtual generated column '" << name << "'";
+            }
+        }
+        if (column.GetTypeInfo().HasPgTypeId()) {
+            return TStringBuilder() << "PostgreSQL types are not supported for columns with DEFAULT or GENERATED expressions: " << name;
+        }
+        if (generated && IsIn(table.GetKeyColumnNames(), name)) {
+            return TStringBuilder() << "Generated column '" << name << "' cannot be part of the primary key";
+        }
+        if (!stored && ttl.HasEnabled() && ttl.GetEnabled().GetColumnName() == name) {
+            return TStringBuilder() << "Cannot enable TTL on virtual generated column: '" << name << "'";
+        }
+    }
+
+    // Indexes rebuilt from the data may be absent from the creation proposal.
+    const auto isVirtual = [&](const TString& name) {
+        return NTableIndex::IsVirtualGeneratedIndexColumn(table, name);
+    };
+    for (const auto& index : backup.indexes()) {
+        if (NTableIndex::IsLocalTableIndex(index.type_case())) {
+            continue;
+        }
+        const auto& keys = index.index_columns();
+        if (const auto key = FindIf(keys, isVirtual); key != keys.end()) {
+            return TStringBuilder() << "VIRTUAL generated column '" << *key << "' cannot be used as an index key";
+        }
+        const auto& data = index.data_columns();
+        if (const auto column = FindIf(data, isVirtual); column != data.end()) {
+            return TStringBuilder() << "VIRTUAL generated column '" << *column << "' cannot be used as an index data column";
+        }
+    }
+    return {};
+}
 
 // Returns true if the materialized impl tables of `indexDesc` from the backup can be restored into
 // the index as it would be created in this database. Returns false (and fills `error`) when they
@@ -290,19 +359,11 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateTablePropose(
         if (!FillTableDescription(modifyScheme, *item.Table, ss->TableProfiles, status, error, true, item.ValidatedTableColumns.Get())) {
             return nullptr;
         }
-        // Check the assembled schema and indexes that may be built after restoring the data
-        // while the replica placeholder still exists.
+        // Check the DDL restrictions outside KQP's expression input before dropping a replica placeholder.
         if (item.ReplicationConfig && item.ValidatedTableColumns) {
-            if (!CheckReplicaImportColumnExpressions(tableDesc, error)) {
+            if (auto issue = CheckReplicaImportColumnExpressions(tableDesc, *item.Table); issue) {
+                error = std::move(issue);
                 return nullptr;
-            }
-            for (const auto& index : item.Table->indexes()) {
-                if (!NTableIndex::IsLocalTableIndex(index.type_case())
-                    && !NTableIndex::ValidateVirtualGeneratedIndexColumns(
-                        tableDesc, index.index_columns(), index.data_columns(), error))
-                {
-                    return nullptr;
-                }
             }
         }
 

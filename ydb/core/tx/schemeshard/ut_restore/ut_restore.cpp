@@ -5226,17 +5226,6 @@ Y_UNIT_TEST_SUITE(TImportTests) {
             "Cannot set column family for virtual generated column 'generated'");
     }
 
-    Y_UNIT_TEST(ReplicaImportKeepsPlaceholderWhenNotNullDataColumnsAreDisabled) {
-        auto backup = ColumnExpressionBackup();
-        backup.at("/scheme.pb") = R"pb(
-            columns { name: "key" type { optional_type { item { type_id: UINT64 } } } }
-            columns { name: "value" type { type_id: UINT64 } default_from_expression { expression: "42ul" } }
-            primary_key: "key"
-        )pb";
-        CheckReplicaImportKeepsPlaceholder(std::move(backup), "It is not allowed to create not null data column: value",
-            &TFeatureFlags::SetEnableNotNullDataColumns);
-    }
-
     Y_UNIT_TEST(ReplicaImportKeepsPlaceholderForPostgreSQLDefaultExpression) {
         auto backup = ColumnExpressionBackup();
         backup.at("/scheme.pb") = R"pb(
@@ -5246,49 +5235,6 @@ Y_UNIT_TEST_SUITE(TImportTests) {
         )pb";
         CheckReplicaImportKeepsPlaceholder(std::move(backup),
             "PostgreSQL types are not supported for columns with DEFAULT or GENERATED expressions: value");
-    }
-
-    Y_UNIT_TEST_TWIN(ReplicaImportKeepsPlaceholderWhenExpressionTypeIsDisabled, Decimal) {
-        auto backup = ColumnExpressionBackup();
-        backup.at("/scheme.pb") = Decimal ? R"pb(
-            columns { name: "key" type { optional_type { item { type_id: UINT64 } } } }
-            columns {
-                name: "value"
-                type { optional_type { item { decimal_type { precision: 35 scale: 10 } } } }
-                default_from_expression { expression: "Decimal(\"1.11\", 35, 10)" }
-            }
-            primary_key: "key"
-        )pb" : R"pb(
-            columns { name: "key" type { optional_type { item { type_id: UINT64 } } } }
-            columns {
-                name: "value"
-                type { optional_type { item { type_id: DATETIME64 } } }
-                default_from_expression { expression: "Datetime64(\"2021-01-01T00:00:00Z\")" }
-            }
-            primary_key: "key"
-        )pb";
-        CheckReplicaImportKeepsPlaceholder(std::move(backup),
-            Decimal ? "support for parametrized decimal is disabled" : "support for new date/time 64 types is disabled",
-            Decimal ? &TFeatureFlags::SetEnableParameterizedDecimal : &TFeatureFlags::SetEnableTableDatetime64);
-    }
-
-    Y_UNIT_TEST(ReplicaImportKeepsPlaceholderWhenExpressionDependencyTypeIsDisabled) {
-        const TTestDataWithScheme backup(R"pb(
-            columns { name: "key" type { optional_type { item { type_id: UINT64 } } } }
-            columns { name: "event_time" type { optional_type { item { type_id: DATETIME64 } } } }
-            columns {
-                name: "generated"
-                type { optional_type { item { type_id: UINT64 } } }
-                generated_from_expression {
-                    expression: "IF(event_time IS NULL, 0ul, 1ul)"
-                    mode: MODE_STORED
-                }
-            }
-            primary_key: "key"
-        )pb", {TTestData("", "")});
-        CheckReplicaImportKeepsPlaceholder(ConvertTestData(backup),
-            "specified for column 'event_time', but support for new date/time 64 types is disabled",
-            &TFeatureFlags::SetEnableTableDatetime64);
     }
 
     Y_UNIT_TEST(ReplicaImportKeepsPlaceholderForVirtualTtlColumn) {

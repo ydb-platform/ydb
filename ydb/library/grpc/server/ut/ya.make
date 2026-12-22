@@ -3,6 +3,7 @@ UNITTEST_FOR(ydb/library/grpc/server)
 SIZE(MEDIUM)
 
 PEERDIR(
+    contrib/libs/googleapis-common-protos
     ydb/library/grpc/server
     ydb/public/api/grpc
 )

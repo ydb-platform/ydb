@@ -2,7 +2,11 @@
 #include "kqp_script_executions_impl.h"
 
 #include <ydb/core/base/backtrace.h>
+#include <ydb/core/base/feature_flags_service.h>
+#include <ydb/core/base/tabletid.h>
 #include <ydb/core/cms/console/events/console.h>
+#include <ydb/core/fq/libs/checkpoint_storage/events/events.h>
+#include <ydb/core/kqp/script_executions/common/kqp_script_execution_compression.h>
 #include <ydb/core/kqp/script_executions/common/kqp_script_execution_retries.h>
 #include <ydb/core/kqp/script_executions/common/kqp_script_executions.h>
 #include <ydb/core/kqp/script_executions/finalization/kqp_finalize_script_service.h>
@@ -11,13 +15,18 @@
 #include <ydb/core/util/proto_duration.h>
 
 #include <ydb/library/table_creator/table_creator.h>
+#include <ydb/library/testlib/common/test_utils.h>
+#include <ydb/library/yql/dq/actors/compute/dq_checkpoints.h>
 #include <ydb/library/yql/providers/common/http_gateway/ut_helpers/http_gateway_holder.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/driver/driver.h>
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/operation/operation.h>
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/query/client.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/table/table.h>
 #include <ydb/services/ydb/ydb_common_ut.h>
 
 #include <fmt/format.h>
 #include <library/cpp/protobuf/interop/cast.h>
+#include <library/cpp/protobuf/json/proto2json.h>
 
 namespace NKikimr::NKqp {
 
@@ -67,8 +76,9 @@ const TVector<TString> TEST_TABLE_PATH = { "test", "test_table" };
 const TVector<TString> TEST_KEY_COLUMNS = { "col1" };
 
 struct TScriptExecutionsYdbSetup {
-    explicit TScriptExecutionsYdbSetup(bool enableScriptExecutionBackgroundChecks = false, bool secureScriptExecutions = false) {
-        Init(enableScriptExecutionBackgroundChecks, secureScriptExecutions);
+    explicit TScriptExecutionsYdbSetup(
+        bool enableScriptExecutionBackgroundChecks = false, bool secureScriptExecutions = false, bool enableFeatureFlagsConfigurator = false) {
+        Init(enableScriptExecutionBackgroundChecks, secureScriptExecutions, enableFeatureFlagsConfigurator);
     }
 
     static void BackTraceSignalHandler(int signal) {
@@ -81,7 +91,7 @@ struct TScriptExecutionsYdbSetup {
         abort();
     }
 
-    void Init(bool enableScriptExecutionBackgroundChecks, bool secureScriptExecutions) {
+    void Init(bool enableScriptExecutionBackgroundChecks, bool secureScriptExecutions, bool enableFeatureFlagsConfigurator) {
         EnableYDBBacktraceFormat();
         for (auto sig : { SIGILL, SIGSEGV }) {
             signal(sig, &TScriptExecutionsYdbSetup::BackTraceSignalHandler);
@@ -98,6 +108,7 @@ struct TScriptExecutionsYdbSetup {
         ServerSettings->SetEnableScriptExecutionOperations(true);
         ServerSettings->SetEnableScriptExecutionBackgroundChecks(enableScriptExecutionBackgroundChecks);
         ServerSettings->SetEnableSecureScriptExecutions(secureScriptExecutions);
+        ServerSettings->SetEnableFeatureFlagsConfigurator(enableFeatureFlagsConfigurator);
         ServerSettings->SetGrpcPort(GrpcPort);
         ServerSettings->SetAppConfig(appConfig);
         ServerSettings->SetInitializeFederatedQuerySetupFactory(true);
@@ -652,6 +663,104 @@ Y_UNIT_TEST_SUITE(ScriptExecutionsTest) {
         ydb.CheckLeaseExistence(executionId, false, Ydb::StatusIds::UNAVAILABLE);
     }
 
+    Y_UNIT_TEST(RecoverZeroCheckpointAfterRunnerLoss) {
+        using TStorage = NFq::TEvCheckpointStorage;
+        TScriptExecutionsYdbSetup ydb;
+        auto& runtime = *ydb.GetRuntime();
+        const auto storage = runtime.AllocateEdgeActor();
+        runtime.RegisterService(NYql::NDq::MakeCheckpointStorageID(), storage);
+
+        constexpr ui64 leaseGeneration = 2;
+        const TString graphId = CreateGuidAsString();
+        NKikimrKqp::TScriptExecutionOperationMeta meta;
+        meta.SetCheckpointId(graphId);
+        meta.SetStreamingQueryPath("/query");
+        meta.SetSaveQueryPhysicalGraph(true);
+        SetDuration(TestLeaseDuration, *meta.MutableLeaseDuration());
+
+        NKikimrKqp::TScriptExecutionRetryState retries;
+        auto* mapping = retries.AddRetryPolicyMapping();
+        mapping->AddStatusCode(Ydb::StatusIds::UNAVAILABLE);
+        mapping->MutableBackoffPolicy()->SetRetryRateLimit(5);
+        mapping->MutableBackoffPolicy()->SetRetryPeriodMs(1000);
+        mapping->MutableBackoffPolicy()->SetBackoffPeriodMs(60000);
+
+        NKikimrKqp::TQueryPhysicalGraph originalGraph;
+        originalGraph.AddTasks()->SetTxId(17);
+        const TCompressor compressor("zstd_6");
+        const auto [method, graphBytes] = compressor.Compress(originalGraph.SerializeAsString());
+        const auto check = [&](NFq::TCheckpoints checkpoints, bool expectRetry) {
+            const TString executionId = ydb.CreateQueryInDb();
+            NYdb::TParamsBuilder params;
+            params.AddParam("$database").Utf8(TestDatabase).Build();
+            params.AddParam("$execution").Utf8(executionId).Build();
+            params.AddParam("$generation").Int64(leaseGeneration).Build();
+            params.AddParam("$meta").JsonDocument(SerializeBinaryProto(meta)).Build();
+            params.AddParam("$retries").JsonDocument(NProtobufJson::Proto2Json(retries)).Build();
+            params.AddParam("$graph").String(graphBytes).Build();
+            params.AddParam("$method").Utf8(method).Build();
+            const auto update = ydb.TableClientSession->ExecuteDataQuery(R"(
+                DECLARE $database AS Text;
+                DECLARE $execution AS Text;
+                DECLARE $generation AS Int64;
+                DECLARE $meta AS JsonDocument;
+                DECLARE $retries AS JsonDocument;
+                DECLARE $graph AS String;
+                DECLARE $method AS Text;
+                UPDATE `.metadata/script_executions`
+                SET meta = $meta, retry_state = $retries, lease_generation = $generation, graph_compressed = $graph,
+                    graph_compression_method = $method, streaming_disposition = Json('{}')
+                WHERE database = $database AND execution_id = $execution;
+                UPDATE `.metadata/script_execution_leases`
+                SET lease_generation = $generation, lease_deadline = CurrentUtcTimestamp()
+                WHERE database = $database AND execution_id = $execution;
+            )", NYdb::NTable::TTxControl::BeginTx().CommitTx(),
+                params.Build()).ExtractValueSync();
+            UNIT_ASSERT_C(update.IsSuccess(), update.GetIssues());
+
+            const auto owner = runtime.AllocateEdgeActor();
+            runtime.Register(NPrivate::CreateFinalizeScriptLeaseActor(owner, TestDatabase, executionId));
+            const auto lookup = runtime.GrabEdgeEvent<TStorage::TEvGetCheckpointsMetadataRequest>(storage, TestTimeout);
+            UNIT_ASSERT(lookup);
+            UNIT_ASSERT_VALUES_EQUAL(lookup->Get()->GraphId, graphId);
+            UNIT_ASSERT(lookup->Get()->Statuses ==
+                        TVector<NFq::ECheckpointStatus>({ NFq::ECheckpointStatus::PendingCommit, NFq::ECheckpointStatus::Completed }));
+            runtime.Send(lookup->Sender, storage, new TStorage::TEvGetCheckpointsMetadataResponse(std::move(checkpoints), {}));
+
+            const auto finalized = runtime.GrabEdgeEvent<NPrivate::TEvPrivate::TEvFinalizeScriptLeaseResult>(owner, TestTimeout);
+            UNIT_ASSERT(finalized);
+            UNIT_ASSERT_VALUES_EQUAL_C(finalized->Get()->Status, Ydb::StatusIds::SUCCESS, finalized->Get()->Issues);
+            ydb.CheckLeaseExistence(executionId, expectRetry, Ydb::StatusIds::UNAVAILABLE, leaseGeneration, NPrivate::ELeaseState::WaitRetry);
+
+            NYdb::TParamsBuilder key;
+            key.AddParam("$database").Utf8(TestDatabase).Build();
+            key.AddParam("$execution").Utf8(executionId).Build();
+            const auto saved = ydb.TableClientSession->ExecuteDataQuery(R"(
+                DECLARE $database AS Text;
+                DECLARE $execution AS Text;
+                SELECT graph_compressed, graph_compression_method, streaming_disposition FROM `.metadata/script_executions`
+                WHERE database = $database AND execution_id = $execution;
+            )", NYdb::NTable::TTxControl::BeginTx().CommitTx(),
+                key.Build()).ExtractValueSync();
+            UNIT_ASSERT_C(saved.IsSuccess(), saved.GetIssues());
+            auto row = saved.GetResultSetParser(0);
+            UNIT_ASSERT(row.TryNextRow());
+            UNIT_ASSERT_VALUES_EQUAL(row.ColumnParser("graph_compression_method").GetOptionalUtf8().value(), method);
+            NKikimrKqp::TQueryPhysicalGraph savedGraph;
+            UNIT_ASSERT(savedGraph.ParseFromString(compressor.Decompress(row.ColumnParser("graph_compressed").GetOptionalString().value())));
+            UNIT_ASSERT_VALUES_EQUAL(savedGraph.GetZeroCheckpointSaved(), expectRetry);
+            UNIT_ASSERT_VALUES_EQUAL(savedGraph.GetTasks(0).GetTxId(), originalGraph.GetTasks(0).GetTxId());
+            UNIT_ASSERT_VALUES_EQUAL(!row.ColumnParser("streaming_disposition").GetOptionalJson(), expectRetry);
+        };
+
+        for (auto status : { NFq::ECheckpointStatus::PendingCommit, NFq::ECheckpointStatus::Completed }) {
+            check({ { graphId, { leaseGeneration, /* seqNo */ 1 }, status, {}, {} } }, /* expectRetry */ true);
+        }
+
+        check({ { graphId, { leaseGeneration - 1, /* seqNo */ 1 }, NFq::ECheckpointStatus::Completed, {}, {} } }, /* expectRetry */ false);
+        check({}, /* expectRetry */ false);
+    }
+
     Y_UNIT_TEST(UpdatesLeaseAfterExpiring) {
         TScriptExecutionsYdbSetup ydb;
 
@@ -862,67 +971,143 @@ Y_UNIT_TEST_SUITE(ScriptExecutionsTest) {
         ydb.CheckLeaseExistence(executionId, false, Ydb::StatusIds::UNAVAILABLE);
     }
 
+    Y_UNIT_TEST(UpdatesExistingTablePermissionsOnConsoleFeatureFlagChange) {
+        TScriptExecutionsYdbSetup ydb(
+            /* enableScriptExecutionBackgroundChecks */ false, /* secureScriptExecutions */ false, /* enableFeatureFlagsConfigurator */ true);
+        const auto interruptsInheritance = [&](const TString& path) {
+            const auto result = ydb.TableClientSession->DescribeTable(path).ExtractValueSync();
+            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), NYdb::EStatus::SUCCESS, result.GetIssues().ToString());
+            return result.GetTableDescription().GetInterruptInheritance();
+        };
+        const TVector<TString> paths = { TestDatabase + "/.metadata/script_executions", TestDatabase + "/.metadata/script_execution_leases",
+            TestDatabase + "/.metadata/result_sets" };
+        for (const auto& path : paths) {
+            UNIT_ASSERT_C(!interruptsInheritance(path), path);
+        }
+
+        auto& runtime = *ydb.GetRuntime();
+        const auto sender = runtime.AllocateEdgeActor();
+        auto configure = MakeHolder<NConsole::TEvConsole::TEvConfigureRequest>();
+        auto* item = configure->Record.AddActions()->MutableAddConfigItem()->MutableConfigItem();
+        item->SetKind(NKikimrConsole::TConfigItem::FeatureFlagsItem);
+        item->MutableUsageScope()->MutableTenantAndNodeTypeFilter()->SetTenant(TestDatabase);
+        item->MutableConfig()->MutableFeatureFlags()->SetEnableSecureScriptExecutions(true);
+        runtime.SendToPipe(MakeConsoleID(), sender, configure.Release());
+        const auto response = runtime.GrabEdgeEventRethrow<NConsole::TEvConsole::TEvConfigureResponse>(sender, TestTimeout);
+        UNIT_ASSERT(response);
+        UNIT_ASSERT_VALUES_EQUAL_C(
+            response->Get()->Record.GetStatus().GetCode(), Ydb::StatusIds::SUCCESS, response->Get()->Record.DebugString());
+
+        for (const auto& path : paths) {
+            NTestUtils::WaitFor(TestTimeout, "ACL inheritance to be interrupted on " + path, [&] {
+                return interruptsInheritance(path);
+            });
+        }
+    }
+
     Y_UNIT_TEST(TestSecureScriptExecutions) {
-        TScriptExecutionsYdbSetup ydb(false, /* secureScriptExecutions */ true);
-        ydb.CreateQueryInDb();
+        TScriptExecutionsYdbSetup ydb;
+        auto& runtime = *ydb.GetRuntime();
+        const TVector<TString> admins = { "operations@" BUILTIN_ACL_DOMAIN, "maintenance@" BUILTIN_ACL_DOMAIN };
+        runtime.GetAppData().AdministrationAllowedSIDs = admins;
+        const auto executeScript = [&]() {
+            NYdb::NQuery::TQueryClient client(*ydb.YdbDriver);
+            const auto operation = client.ExecuteScript("SELECT 42").ExtractValueSync();
+            UNIT_ASSERT_VALUES_EQUAL_C(operation.Status().GetStatus(), NYdb::EStatus::SUCCESS, operation.Status().GetIssues().ToString());
+            return TString(operation.Metadata().ExecutionId);
+        };
+        const auto executionId = executeScript();
+        ydb.WaitQueryFinish(executionId);
 
-        const auto result = ydb.TableClientSession
-                                ->ExecuteSchemeQuery(fmt::format(R"(
-                GRANT ALL ON `/dc-1/.metadata` TO `{user}`;
-            )", "user"_a = BUILTIN_ACL_ROOT))
-                                .ExtractValueSync();
-        UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), NYdb::EStatus::SUCCESS, result.GetIssues().ToOneLineString());
+        constexpr char reader[] = "reader@" BUILTIN_ACL_DOMAIN;
+        for (const auto* path : { "/dc-1", "/dc-1/.metadata" }) {
+            const auto result =
+                ydb.TableClientSession->ExecuteSchemeQuery(fmt::format("GRANT ALL ON `{path}` TO `{sid}`", "path"_a = path, "sid"_a = reader))
+                    .ExtractValueSync();
+            UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), NYdb::EStatus::SUCCESS, result.GetIssues().ToString());
+        }
 
+        NYdb::NQuery::TQueryClient readerClient(*ydb.YdbDriver, NYdb::NQuery::TClientSettings().AuthToken(reader));
+        NYdb::NOperation::TOperationClient readerOperations(*ydb.YdbDriver, NYdb::TCommonClientSettings().AuthToken(reader));
         const std::vector<TString> tables = { "script_executions", "script_execution_leases", "result_sets" };
-        const auto testNoAccess = [&]() {
+        const auto checkInheritedAccess = [&](bool allowed) {
             for (const auto& table : tables) {
-                const TString sql = fmt::format(R"(
-                    SELECT
-                        COUNT(*)
-                    FROM `.metadata/{table}`
-                )", "table"_a = table);
+                const auto sql = fmt::format("SELECT COUNT(*) FROM `.metadata/{table}`", "table"_a = table);
+                const auto result = readerClient.ExecuteQuery(sql, NYdb::NQuery::TTxControl::NoTx()).ExtractValueSync();
+                UNIT_ASSERT_VALUES_EQUAL_C(
+                    result.GetStatus(), allowed ? NYdb::EStatus::SUCCESS : NYdb::EStatus::SCHEME_ERROR, result.GetIssues().ToString());
 
-                const auto result =
-                    ydb.TableClientSession->ExecuteDataQuery(sql, NYdb::NTable::TTxControl::BeginTx().CommitTx()).ExtractValueSync();
-                const auto& issues = result.GetIssues().ToString();
-                UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), NYdb::EStatus::SCHEME_ERROR, issues);
-                UNIT_ASSERT_STRING_CONTAINS(issues, "Cannot find table");
+                if (!allowed) {
+                    UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "Cannot find table");
+                }
             }
         };
-        const auto testAccessAllowed = [&]() {
+        const auto checkTableSecurity = [&](bool secure, bool expectAdminGrants) {
+            TVector<TVector<TString>> paths;
+            paths.reserve(tables.size());
             for (const auto& table : tables) {
-                const TString sql = fmt::format(R"(
-                    SELECT
-                        COUNT(*)
-                    FROM `.metadata/{table}`
-                )", "table"_a = table);
+                paths.push_back({ ".metadata", table });
+            }
 
-                const auto result =
-                    ydb.TableClientSession->ExecuteDataQuery(sql, NYdb::NTable::TTxControl::BeginTx().CommitTx()).ExtractValueSync();
-                UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), NYdb::EStatus::SUCCESS, result.GetIssues().ToOneLineString());
+            auto request = NTableCreator::BuildSchemeCacheNavigateRequest(paths, TestDatabase);
+            for (auto& entry : request->ResultSet) {
+                entry.SyncVersion = true;
+            }
+
+            const auto edge = runtime.AllocateEdgeActor();
+            runtime.Send(MakeSchemeCacheID(), edge, new TEvTxProxySchemeCache::TEvNavigateKeySet(request.Release()));
+            const auto response = runtime.GrabEdgeEvent<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(edge, TestTimeout);
+            UNIT_ASSERT(response);
+
+            for (const auto& entry : response->Get()->Request->ResultSet) {
+                UNIT_ASSERT_VALUES_EQUAL(entry.Status, NSchemeCache::TSchemeCacheNavigate::EStatus::Ok);
+                UNIT_ASSERT_VALUES_EQUAL(entry.Self->Info.GetOwner(), BUILTIN_ACL_ROOT);
+                const NACLib::TACL acl(entry.Self->Info.GetACL());
+                UNIT_ASSERT_VALUES_EQUAL(acl.GetInterruptInheritance(), secure);
+                UNIT_ASSERT_VALUES_EQUAL(acl.ACESize(), expectAdminGrants ? admins.size() : 0);
+
+                if (expectAdminGrants) {
+                    for (const auto& sid : admins) {
+                        const NACLib::TUserToken token(sid, {});
+                        UNIT_ASSERT(entry.SecurityObject->CheckAccess(NACLib::GenericUse, token));
+                    }
+                }
             }
         };
         const auto switchAccess = [&](bool allowed) {
-            auto ev = std::make_unique<NConsole::TEvConsole::TEvConfigNotificationRequest>();
-            ev->Record.MutableConfig()->MutableFeatureFlags()->SetEnableSecureScriptExecutions(!allowed);
-
-            auto& runtime = *ydb.GetRuntime();
+            runtime.GetAppData().FeatureFlags.SetEnableSecureScriptExecutions(!allowed);
+            const auto proxy = MakeKqpProxyID(runtime.GetNodeId());
             const auto edgeActor = runtime.AllocateEdgeActor();
-            runtime.Send(MakeKqpProxyID(runtime.GetNodeId()), edgeActor, ev.release());
-            const auto response = runtime.GrabEdgeEvent<NConsole::TEvConsole::TEvConfigNotificationResponse>(edgeActor, TDuration::Seconds(10));
+            runtime.Send(proxy, edgeActor, new TEvFeatureFlags::TEvChanged());
+            runtime.Send(proxy, edgeActor, new TEvEnsureScriptExecutionTables());
+            const auto response = runtime.GrabEdgeEvent<TEvScriptExecutionsTablesCreationFinished>(edgeActor, TestTimeout);
             UNIT_ASSERT(response);
+            UNIT_ASSERT_C(response->Get()->Success, response->Get()->Issues.ToOneLineString());
+            ydb.WaitQueryFinish(executeScript());
+            checkTableSecurity(!allowed, /* expectAdminGrants */ true);
+            checkInheritedAccess(allowed);
 
-            ydb.RunSelect42Script();
-            Sleep(TDuration::Seconds(1));
+            const auto owner = ydb.GetScriptExecutionOperation(executionId);
+            UNIT_ASSERT_VALUES_EQUAL(owner->Get()->Status, Ydb::StatusIds::SUCCESS);
+            const auto results = ydb.FetchScriptResults(executionId, /* resultSetId */ 0);
+            UNIT_ASSERT_VALUES_EQUAL(results->Get()->Status, Ydb::StatusIds::SUCCESS);
+            UNIT_ASSERT(results->Get()->ResultSet);
+            UNIT_ASSERT_VALUES_EQUAL(results->Get()->ResultSet->rows_size(), 1);
+            const auto operationId = NOperationId::TOperationId(ScriptExecutionOperationFromExecutionId(executionId));
+            const auto other = readerOperations.Get<NYdb::NQuery::TScriptExecutionOperation>(operationId).ExtractValueSync();
+            UNIT_ASSERT_VALUES_EQUAL(other.Status().GetStatus(), allowed ? NYdb::EStatus::SUCCESS : NYdb::EStatus::UNAUTHORIZED);
         };
 
-        testNoAccess();
-
-        switchAccess(/* allowed */ true);
-        testAccessAllowed();
-
+        checkTableSecurity(/* secure */ false, /* expectAdminGrants */ false);
+        checkInheritedAccess(/* allowed */ true);
         switchAccess(/* allowed */ false);
-        testNoAccess();
+        NYdb::NQuery::TQueryClient adminClient(*ydb.YdbDriver, NYdb::NQuery::TClientSettings().AuthToken(admins.front()));
+        const auto altered =
+            adminClient.ExecuteQuery("ALTER TABLE `.metadata/result_sets` ADD COLUMN acl_probe Utf8", NYdb::NQuery::TTxControl::NoTx())
+                .ExtractValueSync();
+        UNIT_ASSERT_C(altered.IsSuccess(), altered.GetIssues().ToString());
+        switchAccess(/* allowed */ true);
+        switchAccess(/* allowed */ false);
     }
 }
 
@@ -1158,7 +1343,7 @@ Y_UNIT_TEST_SUITE(TableCreation) {
         acl.SetInterruptInheritance(true);
 
         ydb.CreateTableInDbSync(EXTENDED_COLUMNS, 1, TEST_TABLE_PATH, TEST_KEY_COLUMNS, {}, true, acl);
-        ydb.VerifyColumnsList(TEST_TABLE_PATH, EXTENDED_COLUMNS, true, std::vector<NYdb::NScheme::TPermissions>());
+        ydb.VerifyColumnsList(TEST_TABLE_PATH, EXTENDED_COLUMNS, /* isSystemUser */ false, std::vector<NYdb::NScheme::TPermissions>());
     }
 
     Y_UNIT_TEST(UpdateTableWithAclRollback) {
@@ -1192,7 +1377,7 @@ Y_UNIT_TEST_SUITE(TableCreation) {
         acl.SetInterruptInheritance(true);
 
         ydb.CreateTableInDbSync(DEFAULT_COLUMNS, 1, TEST_TABLE_PATH, TEST_KEY_COLUMNS, {}, true, acl);
-        ydb.VerifyColumnsList(TEST_TABLE_PATH, DEFAULT_COLUMNS, true, std::vector<NYdb::NScheme::TPermissions>());
+        ydb.VerifyColumnsList(TEST_TABLE_PATH, DEFAULT_COLUMNS, /* isSystemUser */ false, std::vector<NYdb::NScheme::TPermissions>());
     }
 
     Y_UNIT_TEST(RollbackTableAcl) {

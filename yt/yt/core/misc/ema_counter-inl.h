@@ -1,10 +1,18 @@
 #ifndef EMA_COUNTER_INL_H_
-#error "Direct inclusion of this file is not allowed, include transaction.h"
+#error "Direct inclusion of this file is not allowed, include ema_counter.h"
 // For the sake of sane code completion.
 #include "ema_counter.h"
 #endif
 
 namespace NYT {
+
+////////////////////////////////////////////////////////////////////////////////
+
+namespace NDetail {
+
+double CalculateEmaDecayFactor(double timeDelta, TDuration windowDuration);
+
+} // namespace NDetail
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -49,26 +57,31 @@ void TEmaCounter<T, WindowCount>::Update(T newCount, TInstant newTimestamp)
     auto newRate = countDelta / timeDelta;
     ImmediateRate += newRate;
 
+    // EMA update over a new observation interval Δt, with window duration W:
+    //   λ = exp(−2 * Δt / W)
+    //   EMA(t) = λ * EMA(t − Δt) + (1 − λ) · newRate
     for (int windowIndex = 0; windowIndex < std::ssize(WindowDurations); ++windowIndex) {
-        auto exp = std::exp(-timeDelta / (WindowDurations[windowIndex].SecondsFloat() / 2.0));
+        auto decayFactor = NDetail::CalculateEmaDecayFactor(timeDelta, WindowDurations[windowIndex]);
         auto& rate = WindowRates[windowIndex];
         if (newInterval) {
-            rate *= exp;
+            rate *= decayFactor;
         }
-        rate += newRate * (1 - exp);
+        rate += newRate * (1 - decayFactor);
     }
 }
-
 
 template <typename T, int WindowCount>
     requires std::is_arithmetic_v<T>
 void TEmaCounter<T, WindowCount>::Scale(double scaleFactor)
 {
-    if (!LastTimestamp) {
+    YT_VERIFY(std::isfinite(scaleFactor) && scaleFactor >= 0);
+
+    if (!LastTimestamp || scaleFactor == 1.0) {
         return;
     }
 
     Count *= scaleFactor;
+    ImmediateRate *= scaleFactor;
 
     for (auto& windowRate : WindowRates) {
         windowRate *= scaleFactor;
@@ -79,90 +92,65 @@ template <typename T, int WindowCount>
     requires std::is_arithmetic_v<T>
 void TEmaCounter<T, WindowCount>::Merge(const TEmaCounter<T, WindowCount>& other, TInstant currentTimestamp)
 {
-    if (!other.LastTimestamp) {
+    YT_VERIFY(WindowDurations == other.WindowDurations);
+
+    if (!LastTimestamp && !other.LastTimestamp) {
         return;
     }
 
-    if (!LastTimestamp) {
-        StartTimestamp = currentTimestamp;
-        LastTimestamp = currentTimestamp;
-    } else if (other.LastTimestamp >= LastTimestamp) {
-        return;
+    currentTimestamp = std::max({
+        currentTimestamp,
+        LastTimestamp.value_or(currentTimestamp),
+        other.LastTimestamp.value_or(currentTimestamp),
+    });
+
+    auto timeDelta = (currentTimestamp - LastTimestamp.value_or(currentTimestamp)).SecondsFloat();
+    auto otherTimeDelta = (currentTimestamp - other.LastTimestamp.value_or(currentTimestamp)).SecondsFloat();
+
+    // EMA(t) = EMA1 * exp(−2 * (T − t1) / W) + EMA2 * exp(−2 * (T − t2) / W)
+    for (int index = 0; index < std::ssize(WindowDurations); ++index) {
+        WindowRates[index] =
+            WindowRates[index] * NDetail::CalculateEmaDecayFactor(timeDelta, WindowDurations[index]) +
+            other.WindowRates[index] * NDetail::CalculateEmaDecayFactor(otherTimeDelta, WindowDurations[index]);
     }
 
-    LastUpdateInterval = TDuration::Zero();
     Count += other.Count;
-    auto timeDelta = (*LastTimestamp - *other.LastTimestamp).SecondsFloat();
+    StartTimestamp = std::max(StartTimestamp, other.StartTimestamp);
 
-    for (int windowIndex = 0; windowIndex < std::ssize(WindowDurations); ++windowIndex) {
-        auto exp = std::exp(-timeDelta / (WindowDurations[windowIndex].SecondsFloat() / 2.0));
-        auto& currentRate = WindowRates[windowIndex];
-        currentRate = currentRate * (1 - exp) + other.WindowRates[windowIndex] * exp;
-    }
+    LastTimestamp = currentTimestamp;
+    LastUpdateInterval = TDuration::Zero();
+    ImmediateRate = 0.0;
 }
 
 template <typename T, int WindowCount>
     requires std::is_arithmetic_v<T>
-std::optional<double> TEmaCounter<T, WindowCount>::GetRate(int windowIndex, TInstant currentTimestamp) const
+std::optional<double> TEmaCounter<T, WindowCount>::GetLastRate(int windowIndex) const
 {
+    if (!LastTimestamp) {
+        return {};
+    }
+
+    return GetDecayedRate(windowIndex, *LastTimestamp);
+}
+
+template <typename T, int WindowCount>
+    requires std::is_arithmetic_v<T>
+std::optional<double> TEmaCounter<T, WindowCount>::GetDecayedRate(int windowIndex, TInstant currentTimestamp) const
+{
+    YT_VERIFY(0 <= windowIndex && windowIndex < std::ssize(WindowDurations));
+
     if (!StartTimestamp) {
         return {};
     }
+
+    currentTimestamp = std::max(currentTimestamp, *LastTimestamp);
 
     if (*StartTimestamp + WindowDurations[windowIndex] > currentTimestamp) {
         return {};
     }
 
-    YT_ASSERT(LastTimestamp.has_value());
     auto timeDelta = (currentTimestamp - *LastTimestamp).SecondsFloat();
-    auto exp = std::exp(-timeDelta / (WindowDurations[windowIndex].SecondsFloat() / 2.0));
-    return WindowRates[windowIndex] * exp;
-}
-
-template <typename T, int WindowCount>
-    requires std::is_arithmetic_v<T>
-TEmaCounter<T, WindowCount> operator+(const TEmaCounter<T, WindowCount>& lhs, const TEmaCounter<T, WindowCount>& rhs)
-{
-    auto result = lhs;
-    result += rhs;
-    return result;
-}
-
-template <typename T, int WindowCount>
-    requires std::is_arithmetic_v<T>
-TEmaCounter<T, WindowCount>& operator+=(TEmaCounter<T, WindowCount>& lhs, const TEmaCounter<T, WindowCount>& rhs)
-{
-    YT_VERIFY(lhs.WindowDurations == rhs.WindowDurations);
-    lhs.LastTimestamp = std::max(lhs.LastTimestamp, rhs.LastTimestamp);
-    lhs.StartTimestamp = std::max(lhs.StartTimestamp, rhs.StartTimestamp);
-    lhs.LastUpdateInterval = TDuration::Zero();
-    lhs.Count += rhs.Count;
-    lhs.ImmediateRate += rhs.ImmediateRate;
-    for (int windowIndex = 0; windowIndex < std::ssize(lhs.WindowDurations); ++windowIndex) {
-        lhs.WindowRates[windowIndex] += rhs.WindowRates[windowIndex];
-    }
-    return lhs;
-}
-
-template <typename T, int WindowCount>
-    requires std::is_arithmetic_v<T>
-TEmaCounter<T, WindowCount>& operator*=(TEmaCounter<T, WindowCount>& lhs, double coefficient)
-{
-    lhs.Count *= coefficient;
-    lhs.ImmediateRate *= coefficient;
-    for (auto& rate : lhs.WindowRates) {
-        rate *= coefficient;
-    }
-    return lhs;
-}
-
-template <typename T, int WindowCount>
-    requires std::is_arithmetic_v<T>
-TEmaCounter<T, WindowCount> operator*(const TEmaCounter<T, WindowCount>& lhs, double coefficient)
-{
-    auto result = lhs;
-    result *= coefficient;
-    return result;
+    return WindowRates[windowIndex] * NDetail::CalculateEmaDecayFactor(timeDelta, WindowDurations[windowIndex]);
 }
 
 ////////////////////////////////////////////////////////////////////////////////

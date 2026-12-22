@@ -46,18 +46,17 @@ class TBlobStorageGroupIndexRestoreGetRequest : public TBlobStorageGroupRequestA
         }
 
         void Finish(TEvBlobStorage::TEvGetResult::TResponse& r, const TBlobStorageGroupInfo& info) const {
-            const auto mirror = TMirror3dcWriteQuorumChecker::TryCreate(info, r.Id.Hash());
+            const auto& topology = info.GetTopology();
             using TDisks = TBlobStorageGroupInfo::TSubgroupVDisks;
             const auto canCompleteGCWithout = [&](const TDisks& missing) {
-                return mirror ? mirror->CheckFailModelForSubgroup(missing)
-                    : info.GetQuorumChecker().CheckFailModelForSubgroup(missing);
+                return info.CheckFailureModelForSubgroup(r.Id.Hash(), missing);
             };
-            if (canCompleteGCWithout(~TDisks::CreateFromMask(&info.GetTopology(), DoNotKeep))) {
+            if (canCompleteGCWithout(~TDisks::CreateFromMask(&topology, DoNotKeep))) {
                 r.Status = NKikimrProto::OK;
                 r.DoNotKeep = true;
             } else if (Expected && ReleasedOrEmpty == Expected) {
                 r.Status = NKikimrProto::NODATA;
-            } else if (Keep && !canCompleteGCWithout(TDisks::CreateFromMask(&info.GetTopology(), Keep))) {
+            } else if (Keep && !canCompleteGCWithout(TDisks::CreateFromMask(&topology, Keep))) {
                 // Every GC quorum intersects these Keep replies.
                 r.Status = NKikimrProto::OK;
                 r.Keep = true;
@@ -85,7 +84,7 @@ class TBlobStorageGroupIndexRestoreGetRequest : public TBlobStorageGroupRequestA
             << " Reply with status# " << NKikimrProto::EReplyStatus_Name(status)
             << " PendingResult# " << (PendingResult ? PendingResult->ToString().data() : "nullptr"));
         if (status != NKikimrProto::OK) {
-            PendingResult.reset(new TEvBlobStorage::TEvGetResult(status, QuerySize, Info->GroupID));
+            PendingResult.reset(NActors::NewEvent<TEvBlobStorage::TEvGetResult>(status, QuerySize, Info->GroupID));
             for (ui32 i = 0; i < QuerySize; ++i) {
                 auto& item = PendingResult->Responses[i];
                 item.Status = status;
@@ -176,7 +175,7 @@ class TBlobStorageGroupIndexRestoreGetRequest : public TBlobStorageGroupRequestA
     }
 
     void OnEnoughVGetResults() {
-        PendingResult.reset(new TEvBlobStorage::TEvGetResult(NKikimrProto::OK, QuerySize, Info->GroupID));
+        PendingResult.reset(NActors::NewEvent<TEvBlobStorage::TEvGetResult>(NKikimrProto::OK, QuerySize, Info->GroupID));
         for (ui32 idx = 0; idx < QuerySize; ++idx) {
             if (!FlagVotes.empty()) {
                 auto& response = PendingResult->Responses[idx];
@@ -218,9 +217,9 @@ class TBlobStorageGroupIndexRestoreGetRequest : public TBlobStorageGroupRequestA
                     blobState == TBlobStorageGroupInfo::EBS_RECOVERABLE_FRAGMENTARY) {
                 // Blob is not full, send EvGet to recover it
                 a.Status = NKikimrProto::OK;
-                std::unique_ptr<TEvBlobStorage::TEvGet> get(new TEvBlobStorage::TEvGet(
+                auto get = NActors::MakeEventUnique<TEvBlobStorage::TEvGet>(
                     Queries[idx].Id, 0, 0, Deadline,
-                    GetHandleClass, true));
+                    GetHandleClass, true);
                 get->Decommission = Decommission;
                 DSP_LOG_DEBUG_S("DSPI12", "OnEnoughVGetResults"
                         << " recoverable blob, id# " << Queries[idx].Id.ToString()
@@ -297,7 +296,7 @@ class TBlobStorageGroupIndexRestoreGetRequest : public TBlobStorageGroupRequestA
 
     std::unique_ptr<IEventBase> RestartQuery(ui32 counter) override {
         ++*Mon->NodeMon->RestartIndexRestoreGet;
-        auto ev = std::make_unique<TEvBlobStorage::TEvGet>(Queries, QuerySize, Deadline, GetHandleClass,
+        auto ev = NActors::MakeEventUnique<TEvBlobStorage::TEvGet>(Queries, QuerySize, Deadline, GetHandleClass,
             true /*mustRestoreFirst*/, true /*isIndexOnly*/, ForceBlockTabletData, IsInternal);
         ev->VerifyKeepFlags = !FlagVotes.empty();
         ev->RestartCounter = counter;
@@ -369,9 +368,9 @@ public:
             << " ForceBlockTabletId# " << (ForceBlockTabletData ? ToString(ForceBlockTabletData->Id) : "")
             << " ForceBlockTabletGeneration# " << (ForceBlockTabletData ? ToString(ForceBlockTabletData->Generation) : ""));
 
-        using EQuorum = TGroupQuorumTracker::EQuorum;
+        using EQuorum = TBlobStorageGroupInfo::EQuorum;
         const EQuorum quorum = ForceBlockTabletData && ForceBlockTabletData->Generation
-            ? EQuorum::Startup : EQuorum::Read;
+            ? EQuorum::ReadWrite : EQuorum::Read;
         for (const auto& vdisk : Info->GetVDisks()) {
             auto vd = Info->GetVDiskId(vdisk.OrderNumber);
             if (!Info->IsFailRealmReadable(vd.FailRealm) && (FlagVotes.empty() || !Info->IsWriteTargetRealm(vd.FailRealm))) {

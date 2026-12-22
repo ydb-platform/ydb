@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 import grpc
 import logging
+import threading
 import os
 from typing import Any, List, Optional, Tuple, Type, TYPE_CHECKING
 
@@ -15,6 +16,11 @@ if TYPE_CHECKING:
 
 
 logger = logging.getLogger(__name__)
+
+
+def _validate_grpc_channel_shutdown_timeout(timeout: float) -> None:
+    if not 0 <= timeout <= threading.TIMEOUT_MAX:
+        raise ValueError(f"grpc_channel_shutdown_timeout must be between 0 and {threading.TIMEOUT_MAX} seconds")
 
 
 class RPCCompression:
@@ -110,6 +116,7 @@ class DriverConfig(object):
         "tracer",
         "grpc_lb_policy_name",
         "discovery_request_timeout",
+        "grpc_channel_shutdown_timeout",
         "compression",
         "disable_discovery",
         "detect_local_dc",
@@ -143,6 +150,7 @@ class DriverConfig(object):
         detect_local_dc: bool = False,
         *,
         prefer_primary_pile: bool = False,
+        grpc_channel_shutdown_timeout: float = 60,
         _additional_sdk_headers: Tuple[str, ...] = (),
     ) -> None:
         """
@@ -164,6 +172,8 @@ class DriverConfig(object):
         If tracing aio ScopeManager must be ContextVarsScopeManager
         :param grpc_lb_policy_name: A load balancing policy to be used for discovery channel construction. Default value is `round_robin`
         :param discovery_request_timeout: A default timeout to complete the discovery. The default value is 10 seconds.
+        :param grpc_channel_shutdown_timeout: Seconds to let active RPCs finish after discovery removes
+            their endpoint. Defaults to 60. Set to 0 to close removed channels immediately.
         :param disable_discovery: If True, endpoint discovery is disabled and only the start endpoint is used for all requests.
         :param detect_local_dc: If True, detect nearest datacenter using TCP latency measurement instead of using\
         server-provided self_location. **Note**: This option only affects endpoint selection when use_all_nodes=False.\
@@ -198,6 +208,8 @@ class DriverConfig(object):
         self.tracer = tracer if tracer is not None else tracing.Tracer(None)
         self.grpc_lb_policy_name = grpc_lb_policy_name
         self.discovery_request_timeout = discovery_request_timeout
+        _validate_grpc_channel_shutdown_timeout(grpc_channel_shutdown_timeout)
+        self.grpc_channel_shutdown_timeout = grpc_channel_shutdown_timeout
         self.compression = compression
         self.disable_discovery = disable_discovery
         self.detect_local_dc = detect_local_dc
@@ -249,6 +261,8 @@ class DriverConfig(object):
     def _update_attrs_by_kwargs(self, **kwargs: Any) -> None:
         for key, value in kwargs.items():
             if value is not None:
+                if key == "grpc_channel_shutdown_timeout":
+                    _validate_grpc_channel_shutdown_timeout(value)
                 if getattr(self, key) is not None:
                     logger.warning(
                         f"Arg {key} was used in both DriverConfig and Driver. Value from Driver will be used."
@@ -267,8 +281,13 @@ def get_config(
     root_certificates: Optional[bytes] = None,
     credentials: Optional["Credentials"] = None,
     config_class: Type[DriverConfig] = DriverConfig,
+    *,
+    grpc_channel_shutdown_timeout: Optional[float] = None,
     **kwargs: Any,
 ) -> DriverConfig:
+    if grpc_channel_shutdown_timeout is not None:
+        kwargs["grpc_channel_shutdown_timeout"] = grpc_channel_shutdown_timeout
+
     if driver_config is None:
         if connection_string is not None:
             driver_config = config_class.default_from_connection_string(
@@ -307,6 +326,8 @@ class Driver(pool.ConnectionPool):
         database: Optional[str] = None,
         root_certificates: Optional[bytes] = None,
         credentials: Optional["Credentials"] = None,
+        *,
+        grpc_channel_shutdown_timeout: Optional[float] = None,
         **kwargs: Any,
     ) -> None:
         """
@@ -319,6 +340,7 @@ class Driver(pool.ConnectionPool):
         :param endpoint: An endpoint specified in the following format: <protocol>://<hostame>:<port>
         :param database: A database path
         :param credentials: A credentials. If not specified credentials constructed by default.
+        :param grpc_channel_shutdown_timeout: Maximum time in seconds to drain channels removed by discovery.
         """
         from . import topic  # local import for prevent cycle import error
         from . import coordination  # local import for prevent cycle import error
@@ -330,6 +352,7 @@ class Driver(pool.ConnectionPool):
             database,
             root_certificates,
             credentials,
+            grpc_channel_shutdown_timeout=grpc_channel_shutdown_timeout,
         )
 
         super(Driver, self).__init__(driver_config)

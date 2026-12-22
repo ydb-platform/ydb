@@ -109,6 +109,18 @@ namespace NKikimr {
             {}
         };
 
+        struct TEvSyncLogWatch : TEventLocal<TEvSyncLogWatch, TEvBlobStorage::EvSyncLogWatch> {
+            const ui64 AfterLsn;
+            const bool Subscribe;
+
+            TEvSyncLogWatch(ui64 afterLsn, bool subscribe)
+                : AfterLsn(afterLsn)
+                , Subscribe(subscribe)
+            {}
+        };
+
+        struct TEvSyncLogChanged : TEventLocal<TEvSyncLogChanged, TEvBlobStorage::EvSyncLogChanged> {};
+
         ////////////////////////////////////////////////////////////////////////////
         // TEvSyncLogRead -- read from synclog (sync)
         ////////////////////////////////////////////////////////////////////////////

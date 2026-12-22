@@ -103,6 +103,10 @@ namespace NKikimr {
     XX(BridgeProxyRestorePut, 1035) \
     /* VDisk Skeleton VMovedPatch fallback writes fully patched blobs through regular Put. */ \
     XX(SkeletonVMovedPatch, 1036) \
+    /* VDisk syncer stages uncommitted incremental fragments during full recovery. */ \
+    XX(SyncerTailSpill, 1037) \
+    /* Retirement of local lease confirmations in bridged storage. */ \
+    XX(BridgeLocalLeaseFence, 1038) \
     \
     /* PDisk: */ \
     \
@@ -124,6 +128,8 @@ namespace NKikimr {
     XX(BlobDepotPut, 4003) \
     /* KeyValue component moves data to latest group in channel. */ \
     XX(BlobDepotMoveData, 4004) \
+    /* BlobDepot replays blobs, blocks and garbage collection on a recommissioning group. */ \
+    XX(BlobDepotRestore, 4005) \
     \
     /* KV: */ \
     \

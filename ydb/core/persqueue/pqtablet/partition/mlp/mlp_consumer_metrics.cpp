@@ -25,6 +25,7 @@ void TConsumerActor::UpdateMetrics() {
     values->Set(EMLPConsumerLabeledCounters::METRIC_INFLIGHT_SCHEDULED_TO_DLQ_COUNT, metrics.DLQMessageCount);
     values->Set(EMLPConsumerLabeledCounters::METRIC_COMMITTED_COUNT, metrics.TotalCommittedMessageCount);
     values->Set(EMLPConsumerLabeledCounters::METRIC_PURGED_COUNT, metrics.TotalPurgedMessageCount);
+    values->Set(EMLPConsumerLabeledCounters::METRIC_MESSAGE_COUNT, GetMessageCountInQueue(*Storage, PartitionEndOffset));
 
     for (size_t i = 0; i < metrics.MessageLocks.GetRangeCount(); ++i) {
         counters.AddMessageLocksValues(metrics.MessageLocks.GetRangeValue(i));

@@ -11,6 +11,7 @@ TEST_SRCS(
     conftest.py
     test_describe_secret.py
     test_old_secrets_usage.py
+    test_read_secret.py
     test_secrets.py
     test_secrets_usage.py
     test_secrets_monitoring.py

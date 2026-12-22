@@ -492,6 +492,7 @@ namespace NKikimr {
         UNIT_ASSERT(!State->ReserveFullSync(1, 9));
         UNIT_ASSERT(State->ReserveFullSync(1, 20));
         UNIT_ASSERT(State->ReserveFullSync(1, 25));
+        State->NotePeerReadSnapshot(1, 28, /*speculative=*/true);
         State->NotePeerReadSnapshot(2, 30);
         UNIT_ASSERT(CutLog(31));
         const auto data = State->PrepareCommitData(30);
@@ -641,6 +642,21 @@ namespace NKikimr {
             UNIT_ASSERT_C(outcome.WhatsNext == EWnMemRead,
                 "unexpected outcome# " << Name2Str(outcome.WhatsNext)
                 << " explanation# " << outcome.Explanation);
+        }
+
+        Y_UNIT_TEST(WhatsNextAcceptsConfirmedReadAfterGap) {
+            const TLogEssence e(11, true, false, 0, 0, 11, 20);
+            const ui64 dbBirthLsn = 8;
+            const ui64 confirmedLsn = 25;
+            auto outcome = [&](ui64 cursor, ui64 birthLsn, std::optional<ui64> confirmed = std::nullopt) {
+                return WhatsNext("", cursor, birthLsn, &e, [] { return TString(); }, confirmed).WhatsNext;
+            };
+
+            UNIT_ASSERT(outcome(confirmedLsn, dbBirthLsn, confirmedLsn) == EWnDiskSynced);
+            UNIT_ASSERT(outcome(confirmedLsn + 1, dbBirthLsn, confirmedLsn) == EWnError);
+            UNIT_ASSERT(outcome(confirmedLsn, dbBirthLsn) == EWnError);
+            UNIT_ASSERT(outcome(9, dbBirthLsn, confirmedLsn) == EWnFullSync);
+            UNIT_ASSERT(outcome(22, 23, confirmedLsn) == EWnFullSync);
         }
 
     }

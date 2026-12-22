@@ -837,17 +837,17 @@ TEST(TTableSchemaTest, ValidateTableSchemaNestedColumns)
 
 TEST(TTableSchemaTest, WithSystemColumns)
 {
-    const auto schema1 = TTableSchema({
-        TColumnSchema("foo", Int64()),
-    });
+    const TColumnSchema keyColumn("foo", Int64(), ESortOrder::Ascending);
+    const TColumnSchema tableIndexColumn(TableIndexColumnName, Optional(Int64()));
+    const TColumnSchema rowIndexColumn(RowIndexColumnName, Optional(Int64()));
+    const TColumnSchema rangeIndexColumn(RangeIndexColumnName, Optional(Int64()));
+    const auto schema1 = TTableSchema({keyColumn});
 
     const auto schema2Ptr = schema1.WithSystemColumns({
         .EnableRangeIndex = true,
     });
 
-    EXPECT_EQ(schema2Ptr->Columns().size(), 2u);
-    EXPECT_TRUE(schema2Ptr->FindColumn("foo"));
-    EXPECT_TRUE(schema2Ptr->FindColumn(RangeIndexColumnName));
+    EXPECT_EQ(*schema2Ptr, TTableSchema({keyColumn, rangeIndexColumn}));
 
     const auto schema3Ptr = schema1.WithSystemColumns({
         .EnableTableIndex = true,
@@ -855,17 +855,15 @@ TEST(TTableSchemaTest, WithSystemColumns)
         .EnableRangeIndex = true,
     });
 
-    EXPECT_EQ(schema3Ptr->Columns().size(), 4u);
-    EXPECT_TRUE(schema3Ptr->FindColumn("foo"));
-    EXPECT_TRUE(schema3Ptr->FindColumn(TableIndexColumnName));
-    EXPECT_TRUE(schema3Ptr->FindColumn(RowIndexColumnName));
-    EXPECT_TRUE(schema3Ptr->FindColumn(RangeIndexColumnName));
+    EXPECT_EQ(*schema3Ptr, TTableSchema({keyColumn, tableIndexColumn, rowIndexColumn, rangeIndexColumn}));
 
-    EXPECT_EQ(*schema3Ptr, *schema2Ptr->WithSystemColumns({
+    const auto schema4Ptr = schema2Ptr->WithSystemColumns({
         .EnableTableIndex = true,
         .EnableRowIndex = true,
         .EnableRangeIndex = true,
-    }));
+    });
+
+    EXPECT_EQ(*schema4Ptr, TTableSchema({keyColumn, rangeIndexColumn, tableIndexColumn, rowIndexColumn}));
 
     EXPECT_THROW_WITH_SUBSTRING(
         TTableSchema({

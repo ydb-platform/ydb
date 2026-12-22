@@ -133,24 +133,24 @@
                                   ]
                               },
                               {
-                                "op_name":"TableFullScan",
-                                "table":"customer_address"
+                                "op_name":"LeftSemiJoin (BlockHash)",
+                                "args":
+                                  [
+                                    {
+                                      "op_name":"TableFullScan",
+                                      "table":"item"
+                                    },
+                                    {
+                                      "op_name":"TableFullScan",
+                                      "table":"item"
+                                    }
+                                  ]
                               }
                             ]
                         },
                         {
-                          "op_name":"LeftSemiJoin (BlockHash)",
-                          "args":
-                            [
-                              {
-                                "op_name":"TableFullScan",
-                                "table":"item"
-                              },
-                              {
-                                "op_name":"TableFullScan",
-                                "table":"item"
-                              }
-                            ]
+                          "op_name":"TableFullScan",
+                          "table":"customer_address"
                         }
                       ]
                   }

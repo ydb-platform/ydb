@@ -95,7 +95,7 @@ struct TPendingPartSwitch {
     struct TLoaderStage {
         NTable::TLoader Loader;
         TLargeGlobLoaders Loaders;
-        const NPageCollection::IPageCollection* Fetching = nullptr;
+        ui64 FetchCookie = 0;
 
         TLoaderStage(THolder<NTable::IPartLoaderEnv> environment, NTable::TPartComponents&& pc)
             : Loader(std::move(environment), std::move(pc))
@@ -113,8 +113,11 @@ struct TPendingPartSwitch {
     };
 
     struct TNewBundle {
-        TNewBundle(THolder<NTable::IPartLoaderEnv> environment, NTable::TPartComponents pc)
-            : Load(std::move(environment), std::move(pc))
+        ui32 TierId;
+
+        TNewBundle(THolder<NTable::IPartLoaderEnv> environment, NTable::TPartComponents pc, ui32 tierId)
+            : TierId(tierId)
+            , Load(std::move(environment), std::move(pc))
         {}
 
         TNewBundle(const TNewBundle&) = delete;
@@ -309,9 +312,8 @@ struct TTransactionWaitPad : public NPageCollection::TPagesWaitPad {
 struct TCompactionChangesCtx;
 
 class TExecutor
-    : public TActor<TExecutor>
+    : public NActors::TActorWithExceptionHandler<TActor<TExecutor>>
     , public NFlatExecutorSetup::IExecutor
-    , public IActorExceptionHandler
     , private NTable::ICompactionBackend
     , private ILoadBlob
 {
@@ -458,10 +460,14 @@ class TExecutor
     TWaitingSnaps WaitingSnapshots;
 
     ui64 BootAttempt = 0;
+    // Part loads can overlap across boot attempts and share a page collection
+    ui64 LastPartLoadCookie = 0;
     THolder<TPrivatePageCache> PrivatePageCache;
     TPrivatePageCacheBackend PageCache{ PrivatePageCache };
     // Boot steps borrow PageCache and may run while boot logic is destroyed
     THolder<TExecutorBootLogic> BootLogic;
+    // Registered parts in non-default tiers, keyed by part label.
+    THashMap<TLogoBlobID, ui32> PartTiers;
 
     THolder<TExecutorCounters> Counters;
     THolder<TTabletCountersBase> AppCounters;
@@ -562,7 +568,7 @@ class TExecutor
     void StartPendingMetadata();
     void CancelPendingMetadata() noexcept;
     void HandlePartMetadata(const TPageCacheMetadataResult& metadata, NActors::IEventHandle& ev);
-    bool PrepareExternalPart(TPendingPartSwitch &partSwitch, NTable::TPartComponents &&pc);
+    bool PrepareExternalPart(TPendingPartSwitch &partSwitch, NTable::TPartComponents &&pc, ui32 level);
     bool PrepareExternalPart(TPendingPartSwitch &partSwitch, TPendingPartSwitch::TNewBundle &bundle);
     bool PrepareExternalTxStatus(TPendingPartSwitch &partSwitch, const NPageCollection::TLargeGlobId &dataId, NTable::TEpoch epoch, const TString &data);
     bool PrepareExternalTxStatus(TPendingPartSwitch &partSwitch, TPendingPartSwitch::TNewTxStatus &txStatus);
@@ -593,7 +599,7 @@ class TExecutor
         TIntrusivePtr<NPageCollection::TPagesWaitPad>&& waitPad, NActors::IEventBase* result);
     void ActivateWaitingTransaction(TTransactionWaitPad& transaction);
     void LogWaitingTransaction(const TTransactionWaitPad& transaction);
-    void AddPartStorePageCollections(const NTable::TPartView& partView,
+    void AddPartStorePageCollections(ui32 tableId, const NTable::TPartView& partView,
         const THashMap<NTable::TTag, ECacheMode>& cacheModes, const THashSet<NTable::TTag>& stickyColumns,
         bool replayStickyWalks = false);
     void DropPartStorePageCollections(const NTable::TPart &part);
@@ -605,17 +611,20 @@ class TExecutor
 
     NActors::NStructuredLog::TStructuredMessage GetLogPrefix() const;
 
-    void UpdateCacheModesForPartStore(NTable::TPartView& partView, const THashMap<NTable::TTag, ECacheMode>& cacheModes,
+    void UpdateCacheModesForPartStore(ui32 tableId, const NTable::TPartView& partView, const THashMap<NTable::TTag, ECacheMode>& cacheModes,
         const THashSet<NTable::TTag>& stickyColumns);
+    void ResetMovedPartCacheModes(ui32 destinationTable, const TVector<NTable::TPartView>& parts);
     void UpdateCachePagesForDatabase(bool pendingOnly = false);
-    void RequestStickyPagesForPartStore(NTable::TPartView& partView,
+    void RequestStickyPagesForPartStore(ui32 tableId, NTable::TPartView& partView,
         const THashMap<NTable::TTag, ECacheMode>& cacheModes, const THashSet<NTable::TTag>& stickyColumns);
     TVector<ECacheMode> GetPartStoreCacheModes(
-        const NTable::TPartView& partView, const THashMap<NTable::TTag, ECacheMode>& cacheModes);
+        ui32 tableId, const NTable::TPartView& partView, const THashMap<NTable::TTag, ECacheMode>& cacheModes);
 
     THashSet<NTable::TTag> GetStickyColumns(ui32 tableId);
     THashMap<NTable::TTag, ECacheMode> GetCacheModes(ui32 tableId);
-    ECacheMode GetCacheMode(const TVector<NTable::TPartScheme::TColumn>& columns, const THashMap<NTable::TTag, ECacheMode>& cacheModes);
+    std::optional<ECacheMode> GetTierCacheMode(ui32 tableId, const TLogoBlobID& label) const;
+    static ECacheMode GetCacheMode(std::optional<ECacheMode> tierMode, const TVector<NTable::TPartScheme::TColumn>& columns,
+        const THashMap<NTable::TTag, ECacheMode>& cacheModes);
     THolder<TScanSnapshot> PrepareScanSnapshot(ui32 table,
         const NTable::TCompactionParams* params, TRowVersion snapshot = TRowVersion::Max());
     void ReleaseScanLocks(TIntrusivePtr<TBarrier>, const NTable::TSubset&);
@@ -630,6 +639,8 @@ class TExecutor
     void AddFollowerPartSwitch(const NKikimrExecutorFlat::TTablePartSwitch &switchProto,
         const NKikimrExecutorFlat::TFollowerPartSwitchAux::TBySwitch *aux, ui32 updateStep, ui32 step);
     void ApplyExternalPartSwitch(TPendingPartSwitch &partSwitch);
+    void FinishPartMerge(ui32 tableId);
+    void PrepareVacuumCompaction();
 
     void Wakeup(TEvents::TEvWakeup::TPtr &ev, const TActorContext &ctx);
     void Handle(TEvTablet::TEvDropLease::TPtr &ev, const TActorContext &ctx);
@@ -691,6 +702,8 @@ class TExecutor
     TVector<NTable::TPartView> TableParts(ui32 table) override;
     TVector<TIntrusiveConstPtr<NTable::TColdPart>> TableColdParts(ui32 table) override;
     const NTable::TRowVersionRanges& TableRemovedRowVersions(ui32 table) override;
+    bool IsDataTieringEnabled() const override;
+    void RequestMemCompactionRetry(ui32 table) override;
     ui64 BeginCompaction(THolder<NTable::TCompactionParams> params) override;
     bool CancelCompaction(ui64 compactionId) override;
     void RequestChanges(ui32 table) override;
@@ -759,7 +772,7 @@ public:
     void StartVacuum(TVacuumTag tag) override;
     void VacuumComplete(TVacuumGeneration generation, const TActorContext& ctx) override;
     void MoveData(TEvTablet::TEvMoveData::TPtr &ev) override;
-    void StartMoveDataVacuumFromOwner() override;
+    void StartMoveDataVacuumFromOwner(THashSet<ui32> groups) override;
 
     void Handle(NMemory::TEvMemTableRegistered::TPtr &ev);
     void Handle(NMemory::TEvMemTableCompact::TPtr &ev);

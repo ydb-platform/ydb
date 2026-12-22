@@ -13,9 +13,9 @@ using namespace NYdb;
 namespace {
 
 TString GetPostPoolId(const IQueryClassifier::TPostCompileClassifyResult& result) {
-    UNIT_ASSERT_C(std::holds_alternative<IQueryClassifier::TResolvedPoolId>(result),
-        TStringBuilder() << "Expected TResolvedPoolId, got variant index " << result.index());
-    return std::get<IQueryClassifier::TResolvedPoolId>(result).PoolId;
+    UNIT_ASSERT_C(
+        std::holds_alternative<TResolvedPoolId>(result), TStringBuilder() << "Expected TResolvedPoolId, got variant index " << result.index());
+    return std::get<TResolvedPoolId>(result).PoolId;
 }
 
 }   // anonymous namespace

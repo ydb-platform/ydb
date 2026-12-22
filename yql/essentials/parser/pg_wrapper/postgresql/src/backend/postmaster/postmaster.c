@@ -653,7 +653,7 @@ PostmasterMain(int argc, char *argv[])
 #endif
 
 	/* This may configure SIGURG, depending on platform. */
-	InitializeLatchSupport();
+	InitializeLatchSupport(true);
 	InitProcessLocalLatch();
 
 	/*

@@ -1,8 +1,12 @@
 #include <ydb/library/grpc/server/grpc_request.h>
 #include <ydb/public/api/grpc/ydb_discovery_v1.grpc.pb.h>
+#include <ydb/public/api/protos/ydb_issue_message.pb.h>
 
 #include <library/cpp/testing/unittest/registar.h>
 #include <library/cpp/testing/common/network.h>
+
+#include <google/rpc/error_details.pb.h>
+#include <google/rpc/status.pb.h>
 
 #include <util/system/event.h>
 
@@ -77,6 +81,13 @@ public:
     void Reply() {
         Request->Reply(&ServerResponse, 0);
         Replied = true;
+    }
+
+    const grpc::Status& ReplyWithRpcError(grpc::StatusCode code, const TString& message, const TGrpcErrorDetails& details) {
+        Request->ReplyWithRpcError(code, message, details);
+        Replied = true;
+        Finish();
+        return ClientStatus;
     }
 
     void Finish() {
@@ -157,6 +168,70 @@ struct TFinishObserver {
 } // namespace
 
 Y_UNIT_TEST_SUITE(GrpcRequestFinish) {
+    Y_UNIT_TEST(RequestLimitReturnsRetryInfo) {
+        struct TOverloadedService : TDiscoveryService {
+            bool IncRequest() override {
+                return false;
+            }
+        };
+
+        auto port = NTesting::GetFreePort();
+        TGRpcServer server(TServerOptions().SetHost("127.0.0.1").SetPort(port));
+        server.AddService(MakeIntrusive<TOverloadedService>());
+        server.Start();
+        auto channel = grpc::CreateChannel(TStringBuilder() << "127.0.0.1:" << server.GetPort(), grpc::InsecureChannelCredentials());
+        auto stub = Ydb::Discovery::V1::DiscoveryService::NewStub(channel);
+        grpc::ClientContext context;
+        context.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(10));
+        Ydb::Discovery::ListEndpointsResponse response;
+        auto status = stub->ListEndpoints(&context, {}, &response);
+        server.Stop();
+
+        UNIT_ASSERT(status.error_code() == grpc::StatusCode::RESOURCE_EXHAUSTED);
+        UNIT_ASSERT_VALUES_EQUAL(status.error_message(), "no resource");
+        google::rpc::Status details;
+        UNIT_ASSERT(details.ParseFromString(status.error_details()));
+        UNIT_ASSERT(details.code() == status.error_code());
+        UNIT_ASSERT_VALUES_EQUAL(details.message(), status.error_message());
+        UNIT_ASSERT_VALUES_EQUAL(details.details_size(), 2);
+        google::rpc::RetryInfo retryInfo;
+        UNIT_ASSERT(details.details(0).UnpackTo(&retryInfo));
+        UNIT_ASSERT_VALUES_EQUAL(retryInfo.retry_delay().seconds(), 1);
+        Ydb::Issue::IssueMessage issue;
+        UNIT_ASSERT(details.details(1).UnpackTo(&issue));
+        UNIT_ASSERT(issue.issue_code() == 2006);
+        UNIT_ASSERT(issue.severity() == 1);
+        UNIT_ASSERT_VALUES_EQUAL(issue.message(), status.error_message());
+    }
+
+    Y_UNIT_TEST(OptionalRpcDetails) {
+        TRequestFixture fixture;
+        const auto& unavailable = fixture.ReplyWithRpcError(grpc::StatusCode::UNAVAILABLE, "try later", {
+            .MinimalRetryDelay = TDuration::MilliSeconds(1250),
+        });
+        google::rpc::Status details;
+        UNIT_ASSERT(details.ParseFromString(unavailable.error_details()));
+        UNIT_ASSERT(details.code() == grpc::StatusCode::UNAVAILABLE);
+        UNIT_ASSERT_VALUES_EQUAL(details.details_size(), 1);
+        google::rpc::RetryInfo retryInfo;
+        UNIT_ASSERT(details.details(0).UnpackTo(&retryInfo));
+        UNIT_ASSERT_VALUES_EQUAL(retryInfo.retry_delay().seconds(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(retryInfo.retry_delay().nanos(), 250000000);
+
+        constexpr ui32 testIssueCode = 42;
+        const auto invalid = MakeGrpcStatus(grpc::StatusCode::INVALID_ARGUMENT, "invalid", {
+            .IssueCode = testIssueCode,
+        });
+        UNIT_ASSERT(details.ParseFromString(invalid.error_details()));
+        UNIT_ASSERT(details.code() == grpc::StatusCode::INVALID_ARGUMENT);
+        UNIT_ASSERT_VALUES_EQUAL(details.details_size(), 1);
+        Ydb::Issue::IssueMessage issue;
+        UNIT_ASSERT(details.details(0).UnpackTo(&issue));
+        UNIT_ASSERT(issue.issue_code() == testIssueCode);
+
+        UNIT_ASSERT(MakeGrpcStatus(grpc::StatusCode::INTERNAL, "error", {}).error_details().empty());
+    }
+
     Y_UNIT_TEST(NormalListEndpoints) {
         TRequestFixture fixture;
         TFinishObserver observer(*fixture.Request);

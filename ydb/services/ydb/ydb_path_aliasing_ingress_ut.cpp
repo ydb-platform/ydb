@@ -1,4 +1,5 @@
 #include "ydb_common_ut.h"
+#include "ydb_discovery_ut.h"
 #include <ydb/library/testlib/helpers.h>
 
 #include <ydb/services/keyvalue/grpc_service_v1.h>
@@ -252,8 +253,8 @@ namespace NKikimr::NGRpcService {
                     Call(*stub, &TDiscovery::ListEndpoints, request, header));
             };
 
-            const auto expected = EndpointIdentities(list("/alias", "/discovery-alias"));
-            UNIT_ASSERT(!expected.empty());
+            const auto expected = EndpointIdentities(NYdb::WaitForTenantDiscovery(*stub, "/Root/kfront"));
+            UNIT_ASSERT(EndpointIdentities(list("/alias", "/discovery-alias")) == expected);
             UNIT_ASSERT(EndpointIdentities(list("/virtual/kfront", "/virtual/kfront")) == expected);
             UNIT_ASSERT(EndpointIdentities(list("/alias", "/alias")) == expected);
             UNIT_ASSERT(EndpointIdentities(list("/alias/", "/discovery-alias/")) == expected);

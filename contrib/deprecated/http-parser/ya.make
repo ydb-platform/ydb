@@ -27,4 +27,14 @@ SRCS(
     http_parser.c
 )
 
+# http-parser was explicitly deprecated: https://github.com/nodejs/http-parser
+# Use contrib/restricted/llhttp instead.
+PEERDIR_FROM_POLICY(
+    ALLOW
+    mds/
+    taxi/
+    yt/
+    yweb/robot/fetcher/
+)
+
 END()

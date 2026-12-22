@@ -183,6 +183,11 @@ message TResponseHeader
 
     optional int32 codec = 6; // ECodec
 
+    // Microseconds from setting start_time before client request serialization
+    // to the start of RPC service processing on the server.
+    // NB: May be inaccurate if client and server clocks are not synchronized.
+    optional int64 server_remote_wait_time = 9;
+
     reserved 5;
     extensions 100 to max;
 }

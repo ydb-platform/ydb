@@ -39,6 +39,7 @@ namespace NKikimr {
             struct TPeerRead {
                 ui32 OrderNumber;
                 ui64 SyncedLsn;
+                bool Speculative;
             };
 
             const std::optional<TPeerRead> PeerRead;
@@ -48,8 +49,8 @@ namespace NKikimr {
                 : IntrospectionInfo(introspectionInfo)
             {}
 
-            TEvSyncLogSnapshot(ui32 orderNumber, ui64 syncedLsn)
-                : PeerRead(TPeerRead{orderNumber, syncedLsn})
+            TEvSyncLogSnapshot(ui32 orderNumber, ui64 syncedLsn, bool speculative = false)
+                : PeerRead(TPeerRead{orderNumber, syncedLsn, speculative})
             {}
         };
 

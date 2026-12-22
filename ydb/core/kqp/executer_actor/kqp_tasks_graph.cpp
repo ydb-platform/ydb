@@ -40,6 +40,10 @@ using namespace NYql::NNodes;
 
 namespace {
 
+bool UsesTableWriteBuffer(const NKikimrKqp::TKqpTableSinkSettings& settings) {
+    return !settings.GetInconsistentTx() && !settings.GetIsOlap();
+}
+
 struct TStageScheduleInfo {
     double StageCost = 0.0;
     ui32 TaskCount = 0;
@@ -1220,7 +1224,8 @@ void TKqpTasksGraph::BuildVectorSearchChannels(const TStageInfo& stageInfo, ui32
     }
     settings->SetVectorColumnIndex(vectorSearch.GetVectorColumnIndex());
     settings->SetHasPrefix(vectorSearch.GetHasPrefix());
-    settings->SetFullRangeHnsw(vectorSearch.GetFullRangeHnsw());
+    settings->SetHnswAdaptiveProbeRatio(vectorSearch.GetHnswAdaptiveProbeRatio());
+    settings->SetHnswAdaptiveOneProbeEfSearch(vectorSearch.GetHnswAdaptiveOneProbeEfSearch());
 
     YQL_ENSURE(stageInfo.Meta.IndexMetas.size() == 2);
     const auto& levelTableInfo = stageInfo.Meta.IndexMetas[0].TableConstInfo;
@@ -1272,14 +1277,28 @@ void TKqpTasksGraph::BuildVectorSearchChannels(const TStageInfo& stageInfo, ui32
         fillColumnMeta(settings->AddMainTableKeyColumns(), keyColumn, mainTableInfo->Columns.at(keyColumn));
     }
     for (const auto& column : vectorSearch.GetColumns()) {
-        fillColumnMeta(settings->AddOutputColumns(), column, mainTableInfo->Columns.at(column));
+        if (vectorSearch.HasScoreColumnName() && column == vectorSearch.GetScoreColumnName()) {
+            settings->SetScoreColumnIndex(settings->OutputColumnsSize());
+            auto* meta = settings->AddOutputColumns();
+            meta->SetName(column);
+            meta->SetType(NScheme::NTypeIds::Float);
+        } else {
+            fillColumnMeta(settings->AddOutputColumns(), column, mainTableInfo->Columns.at(column));
+        }
+    }
+
+    if (vectorSearch.HasScoreColumnName()) {
+        fillColumnMeta(settings->MutableEmbeddingColumn(), vectorSearch.GetEmbeddingColumnName(),
+            mainTableInfo->Columns.at(vectorSearch.GetEmbeddingColumnName()));
+        settings->SetPostingEmbeddingColumnId(postingTableInfo->Columns.at(vectorSearch.GetEmbeddingColumnName()).Id);
     }
 
     // Covered index: if the posting table holds every output column, the actor
     // can build results straight from the posting scan and skip the main read.
     bool postingCovers = true;
     for (const auto& column : vectorSearch.GetColumns()) {
-        if (!postingTableInfo->Columns.contains(column)) {
+        if ((!vectorSearch.HasScoreColumnName() || column != vectorSearch.GetScoreColumnName())
+                && !postingTableInfo->Columns.contains(column)) {
             postingCovers = false;
             break;
         }
@@ -1287,7 +1306,8 @@ void TKqpTasksGraph::BuildVectorSearchChannels(const TStageInfo& stageInfo, ui32
     if (postingCovers) {
         settings->SetPostingCovers(true);
         for (const auto& column : vectorSearch.GetColumns()) {
-            settings->AddPostingOutputColumnIds(postingTableInfo->Columns.at(column).Id);
+            settings->AddPostingOutputColumnIds(vectorSearch.HasScoreColumnName() && column == vectorSearch.GetScoreColumnName()
+                ? 0 : postingTableInfo->Columns.at(column).Id);
         }
     } else {
         // Partially-covered index: the output is not fully in the posting table
@@ -1593,6 +1613,12 @@ void TKqpTasksGraph::BuildKqpStageChannels(TStageInfo& stageInfo, ui64 txId, boo
             }
 
             case NKqpProto::TKqpPhyConnection::kStreamLookup: {
+                // Stream lookup pairs tasks by index. Its table metadata belongs to the
+                // lookup table, but the shard mapping comes from the input.
+                if (enableShuffleElimination && stage.GetIsShuffleEliminated()) {
+                    const auto& inputMeta = inputStageInfo.Meta;
+                    columnShardHashV1Params = inputMeta.GetColumnShardHashV1Params(outputIdx);
+                }
                 BuildStreamLookupChannels(stageInfo, inputIdx, inputStageInfo, outputIdx,
                     input.GetStreamLookup(), enableSpilling, log);
                 break;
@@ -2947,6 +2973,8 @@ void TKqpTasksGraph::BuildFullTextScanTasksFromSource(TStageInfo& stageInfo, TQu
         }
     }
 
+    settings->SetSorted(fullTextSource.GetSorted());
+
     if (fullTextSource.HasBFactor()) {
         if (const auto value = extractFloatingPointSetting(fullTextSource.GetBFactor())) {
             settings->SetBFactor(*value);
@@ -3502,9 +3530,7 @@ bool TKqpTasksGraph::StageNeedsLocalPlacement(const NKqpProto::TKqpPhyStage& sta
 
         const auto& settings = GetEffectiveTableSinkSettings(intSink, stageInfo);
 
-        // Mirrors FillKqpTableSinkSettings: the buffer actor is attached (and thus the local-node requirement) exactly
-        // for consistent-tx, non-OLAP writes.
-        if (!settings.GetInconsistentTx() && !settings.GetIsOlap()) {
+        if (UsesTableWriteBuffer(settings)) {
             return true;
         }
     }
@@ -3536,8 +3562,19 @@ void TKqpTasksGraph::FillKqpTableSinkSettings(NKikimrKqp::TKqpTableSinkSettings&
         settings.SetLockTxId(*lockTxId);
         settings.SetLockNodeId(GetMeta().ExecuterId.NodeId());
     }
-    if (!settings.GetInconsistentTx() && !settings.GetIsOlap()) {
+    if (UsesTableWriteBuffer(settings)) {
         ActorIdToProto(BufferActorId, settings.MutableBufferActorId());
+
+        const auto sinkPosition = std::lower_bound(
+            internalSinksOrder.begin(),
+            internalSinksOrder.end(),
+            std::make_pair(task.StageId.TxId, settings.GetPriority()));
+        YDB_LOG_ENSURE(sinkPosition != internalSinksOrder.end()
+                && sinkPosition->first == task.StageId.TxId
+                && sinkPosition->second == settings.GetPriority());
+        settings.SetPriority(std::distance(internalSinksOrder.begin(), sinkPosition));
+    } else {
+        settings.SetPriority(0);
     }
     if (!settings.GetInconsistentTx() && GetMeta().Snapshot.IsValid()) {
         settings.MutableMvccSnapshot()->SetStep(GetMeta().Snapshot.Step);
@@ -3560,16 +3597,6 @@ void TKqpTasksGraph::FillKqpTableSinkSettings(NKikimrKqp::TKqpTableSinkSettings&
                 settings.SetQuerySpanId(effectiveSpanId);
             }
         }
-
-    const auto *sinkPosition = std::lower_bound(
-        internalSinksOrder.begin(),
-        internalSinksOrder.end(),
-        std::make_pair(task.StageId.TxId, settings.GetPriority()));
-    YDB_LOG_ENSURE(sinkPosition != internalSinksOrder.end()
-            && sinkPosition->first == task.StageId.TxId
-            && sinkPosition->second == settings.GetPriority());
-
-    settings.SetPriority(std::distance(internalSinksOrder.begin(), sinkPosition));
 }
 
 void TKqpTasksGraph::BuildInternalSinks(const NKqpProto::TKqpSink& sink, const TStageInfo& stageInfo, const std::vector<std::pair<ui64, i64>>& internalSinksOrder, TKqpTasksGraph::TTaskType& task) const {
@@ -3973,7 +4000,11 @@ std::vector<std::pair<ui64, i64>> TKqpTasksGraph::BuildInternalSinksPriorityOrde
             const auto& stageInfo = GetStageInfo(MakeStageId(txIdx, stageIdx));
 
             auto addSink = [&stageInfo, &order, txIdx](const NKqpProto::TKqpInternalSink& intSink) {
-                order.emplace_back(txIdx, GetEffectiveTableSinkSettings(intSink, stageInfo).GetPriority());
+                const auto& settings = GetEffectiveTableSinkSettings(intSink, stageInfo);
+                // The buffer starts tasks only once their priorities form a contiguous sequence from zero.
+                if (UsesTableWriteBuffer(settings)) {
+                    order.emplace_back(txIdx, settings.GetPriority());
+                }
             };
 
             if (stage.SinksSize() > 0) {

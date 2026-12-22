@@ -24,8 +24,13 @@ namespace NYT::NYTree {
 ////////////////////////////////////////////////////////////////////////////////
 
 template <class T>
-struct TAssociativeContainerKeyHelper
+struct TDefaultAssociativeContainerKeyTraits
 {
+    static bool Compare(const T& lhs, const T& rhs)
+    {
+        return lhs < rhs;
+    }
+
     static std::string Serialize(const T& value)
     {
         return ToString(value);
@@ -38,8 +43,14 @@ struct TAssociativeContainerKeyHelper
 };
 
 template <class T>
+struct TAssociativeContainerKeyTraits
+    : public TDefaultAssociativeContainerKeyTraits<T>
+{ };
+
+template <class T>
     requires(TEnumTraits<T>::IsEnum)
-struct TAssociativeContainerKeyHelper<T>
+struct TAssociativeContainerKeyTraits<T>
+    : public TDefaultAssociativeContainerKeyTraits<T>
 {
     static std::string Serialize(const T& value)
     {
@@ -53,7 +64,8 @@ struct TAssociativeContainerKeyHelper<T>
 };
 
 template <>
-struct TAssociativeContainerKeyHelper<TGuid>
+struct TAssociativeContainerKeyTraits<TGuid>
+    : public TDefaultAssociativeContainerKeyTraits<TGuid>
 {
     static std::string Serialize(TGuid value)
     {
@@ -67,18 +79,19 @@ struct TAssociativeContainerKeyHelper<TGuid>
 };
 
 template <class T, class TTag, TStrongTypedefOptions Options>
-struct TAssociativeContainerKeyHelper<TStrongTypedef<T, TTag, Options>>
+struct TAssociativeContainerKeyTraits<TStrongTypedef<T, TTag, Options>>
+    : public TDefaultAssociativeContainerKeyTraits<TStrongTypedef<T, TTag, Options>>
 {
     using TValue = TStrongTypedef<T, TTag, Options>;
 
     static std::string Serialize(const TValue& value)
     {
-        return TAssociativeContainerKeyHelper<T>::Serialize(value.Underlying());
+        return TAssociativeContainerKeyTraits<T>::Serialize(value.Underlying());
     }
 
     static TValue Deserialize(TStringBuf key)
     {
-        return TValue(TAssociativeContainerKeyHelper<T>::Deserialize(key));
+        return TValue(TAssociativeContainerKeyTraits<T>::Deserialize(key));
     }
 };
 
@@ -157,9 +170,14 @@ void SerializeSet(const T& items, NYson::IYsonConsumer* consumer)
 template <class T>
 void SerializeMap(const T& items, NYson::IYsonConsumer* consumer)
 {
+    using TKeyTraits = TAssociativeContainerKeyTraits<typename T::key_type>;
+
+    auto sortedIts = GetSortedIterators(items, [] (const auto& lhs, const auto& rhs) {
+        return TKeyTraits::Compare(lhs.first, rhs.first);
+    });
     consumer->OnBeginMap();
-    for (auto it : GetSortedIterators(items)) {
-        consumer->OnKeyedItem(TAssociativeContainerKeyHelper<typename T::key_type>::Serialize(it->first));
+    for (auto it : sortedIts) {
+        consumer->OnKeyedItem(TKeyTraits::Serialize(it->first));
         Serialize(it->second, consumer);
     }
     consumer->OnEndMap();
@@ -213,7 +231,7 @@ void DeserializeMap(T& value, INodePtr node)
         value.reserve(mapNode->GetChildCount());
     }
     for (const auto& [serializedKey, serializedItem] : mapNode->GetChildren()) {
-        auto key = TAssociativeContainerKeyHelper<typename T::key_type>::Deserialize(serializedKey);
+        auto key = TAssociativeContainerKeyTraits<typename T::key_type>::Deserialize(serializedKey);
         typename T::mapped_type item;
         Deserialize(item, serializedItem);
         value.emplace(std::move(key), std::move(item));
@@ -365,6 +383,51 @@ void Serialize(const TIntrusivePtr<T>& value, NYson::IYsonConsumer* consumer)
     Serialize(value.Get(), consumer);
 }
 
+template <class T, class D>
+    requires (!std::is_array_v<T>)
+void Serialize(const std::unique_ptr<T, D>& value, NYson::IYsonConsumer* consumer)
+{
+    Serialize(value.get(), consumer);
+}
+
+template <class T>
+    requires (!std::is_array_v<T>)
+void Serialize(const std::shared_ptr<T>& value, NYson::IYsonConsumer* consumer)
+{
+    Serialize(value.get(), consumer);
+}
+
+template <class... Ts>
+void Serialize(const std::variant<Ts...>& value, NYson::IYsonConsumer* consumer)
+{
+    std::visit([&] (const auto& item) {
+        Serialize(item, consumer);
+    }, value);
+}
+
+template <class T>
+void Serialize(const TIndexedVector<T>& value, NYson::IYsonConsumer* consumer)
+{
+    NDetail::SerializeVector(value, consumer);
+}
+
+template <class TItem>
+void Serialize(const TFenwickTree<TItem>& tree, NYson::IYsonConsumer* consumer)
+{
+    consumer->OnBeginList();
+    for (int index = 0; index < tree.Size(); ++index) {
+        consumer->OnListItem();
+        Serialize(tree.GetCumulativeSum(index + 1), consumer);
+    }
+    consumer->OnEndList();
+}
+
+template <std::unsigned_integral T>
+void Serialize(TMaybeInf<T> value, NYson::IYsonConsumer* consumer)
+{
+    consumer->OnStringScalar(ToString(value));
+}
+
 // Enums
 template <class T>
     requires TEnumTraits<T>::IsEnum
@@ -411,6 +474,12 @@ void Serialize(const std::optional<T>& value, NYson::IYsonConsumer* consumer)
 // std::vector
 template <class T, class A>
 void Serialize(const std::vector<T, A>& items, NYson::IYsonConsumer* consumer)
+{
+    NDetail::SerializeVector(items, consumer);
+}
+
+template <class T, class A>
+void Serialize(const std::list<T, A>& items, NYson::IYsonConsumer* consumer)
 {
     NDetail::SerializeVector(items, consumer);
 }

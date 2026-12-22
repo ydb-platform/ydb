@@ -55,6 +55,12 @@ public:
             return EExecutionStatus::Continue;
         }
 
+        if (DataShard.HasLockChangeRecords(writeTxId)) {
+            NIceDb::TNiceDb db(txc.DB);
+            const ui64 group = op->IsImmediate() ? DataShard.AllocateChangeRecordGroup(db) : 0;
+            DataShard.CommitLockChangeRecords(db, writeTxId, group, mvccVersion, op->ChangeRecords());
+        }
+
         BuildResult(op, NKikimrTxDataShard::TEvProposeTransactionResult::COMPLETE);
         DataShard.SysLocksTable().ApplyLocks();
         DataShard.SubscribeNewLocks(ctx);

@@ -150,7 +150,10 @@ namespace NKikimr {
         }
 
         using TBase::GetMemRec;
-        using TBase::HaveToMergeData;
+
+        bool HaveToMergeData() const {
+            return !ExternalDataStage;
+        }
 
         void AddFromSegment(const TMemRec &memRec, const TDiskPart *outbound, const TKey &key, ui64 circaLsn,
                 const void* /*sst*/) {

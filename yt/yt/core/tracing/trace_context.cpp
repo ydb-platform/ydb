@@ -35,12 +35,6 @@
 
 ////////////////////////////////////////////////////////////////////////////////
 
-namespace NYT::NConcurrency::NDetail {
-
-YT_DECLARE_THREAD_LOCAL(TFls*, PerThreadFls);
-
-} // namespace NYT::NConcurrency::NDetail
-
 namespace NYT::NTracing {
 
 using namespace NConcurrency;

@@ -58,8 +58,6 @@ inline bool IsRetryableGrpcError(const NYdbGrpc::TGrpcStatus& status) {
 template <typename TDerived>
 class TTicketParserImpl : public TActorBootstrapped<TDerived> {
 private:
-    friend class TTicketParserAuthenticationOnly; // ticket_parser_ut.cpp
-
     using TThis = TTicketParserImpl;
     using TBase = TActorBootstrapped<TDerived>;
 

@@ -792,6 +792,16 @@ public:
 
         const auto& scans = Self->BuildIndexScanManager.GetScans();
         if (const auto* old = scans.FindPtr(buildId)) {
+            if (old->SeqNoGeneration == seqNoGeneration && old->SeqNoRound == seqNoRound
+                && old->ResponseType == static_cast<ui32>(EBuildIndexEventType::SecondaryIndexResponseFinal))
+            {
+                // PersistAdd would clear this retained result. Keep a snapshot and reply from
+                // Complete(), after preceding writes have committed.
+                ReplayedFinalResponse = MakeHolder<TEvDataShard::TEvBuildIndexProgressResponse>();
+                ReplayedFinalResponse->Record.ParseFromStringOrThrow(old->FinalProgressRecordSerialized);
+                return true;
+            }
+
             if (old->SeqNoGeneration != seqNoGeneration || old->SeqNoRound != seqNoRound) {
                 Self->BuildIndexScanManager.PersistRemove(db, buildId, old->SeqNoGeneration, old->SeqNoRound);
                 Self->PendingBuildIndexFinalResponses.erase(buildId);
@@ -810,12 +820,15 @@ public:
         return true;
     }
 
-    void Complete(const TActorContext&) override {
-        // nothing
+    void Complete(const TActorContext& ctx) override {
+        if (ReplayedFinalResponse) {
+            ctx.Send(Ev->Sender, ReplayedFinalResponse.Release());
+        }
     }
 
 private:
     TEvDataShard::TEvBuildIndexCreateRequest::TPtr Ev;
+    THolder<TEvDataShard::TEvBuildIndexProgressResponse> ReplayedFinalResponse;
 };
 
 class TDataShard::TTxHandleBuildIndexScanProgress: public NTabletFlatExecutor::TTransactionBase<TDataShard> {

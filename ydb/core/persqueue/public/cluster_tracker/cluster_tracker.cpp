@@ -419,6 +419,10 @@ private:
             if (parser.ColumnIndex("fnx") >= 0) {
                 cluster.IsFnx = parser.ColumnParser("fnx").GetOptionalBool().value_or(false);
             }
+            // Absent on not-yet-migrated schema; NULL -> available (LOGBROKER-10701)
+            if (parser.ColumnIndex("available") >= 0) {
+                cluster.IsAvailable = parser.ColumnParser("available").GetOptionalBool().value_or(true);
+            }
 
             ++i;
         } while (parser.TryNextRow());

@@ -247,6 +247,9 @@ class TReplicaGuardian : public TBaseGuardian<TReplicaGuardian> {
 
         CheckConfigVersion(SelfId(), ev->Sender, ev->Get());
 
+        if (!ClusterStateGeneration && !record.GetClusterStateGeneration() && ClusterStateGuid != record.GetClusterStateGuid()) {
+            return SomeSleep();
+        }
         const auto status = record.GetStatus();
         const bool registrationConfirmed = RegistrationCookie && record.GetCookie() == RegistrationCookie
             && record.GetSignature() == Signature && record.GetCurrentStep() == ProposedStep;

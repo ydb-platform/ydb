@@ -3,6 +3,7 @@
 
 #include <ydb/services/scheme_secret/ut/common/helpers.h>
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
+#include <ydb/core/testlib/actors/block_events.h>
 
 #include <library/cpp/testing/unittest/registar.h>
 
@@ -318,6 +319,80 @@ Y_UNIT_TEST_SUITE(DescribeSchemaSecretsService) {
         { // all from cache
             auto promise = ResolveSecrets({secretName1, secretName2, secretName3}, kikimr);
             AssertSecretValues({secretValue1, secretValue2, secretValue3}, promise);
+        }
+    }
+
+    Y_UNIT_TEST_TWIN(WeakDeleteDuringBatch, WithRetries) {
+        TKikimrSettings settings;
+        settings.SetUseRealThreads(false).SetWithSampleTables(false);
+        settings.FeatureFlags.SetEnableSchemaSecrets(true);
+        TKikimrRunner kikimr(settings);
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        TActorId service = runtime.GetLocalServiceId(MakeDescribeSchemaSecretServiceId(runtime.GetNodeId(0)));
+        runtime.EnableScheduleForActor(service);
+
+        TString first = "/Root/secret-a";
+        TString second = "/Root/secret-b";
+        auto session = kikimr.RunCall([&] {
+            auto dbSession = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
+            CreateSchemaSecret(first, "old", dbSession);
+            CreateSchemaSecret(second, "other", dbSession);
+            return dbSession;
+        });
+
+        TActorId subscriber;
+        auto updates = runtime.AddObserver<TSchemeBoardEvents::TEvNotifyUpdate>([&](auto& ev) {
+            if (ev->GetRecipientRewrite() == service && ev->Get()->Path == first) {
+                subscriber = ev->Sender;
+            }
+        });
+        auto initial = runtime.WaitFuture(ResolveSecret(first, kikimr).GetFuture());
+        UNIT_ASSERT_VALUES_EQUAL(initial.Status, Ydb::StatusIds::SUCCESS);
+        runtime.WaitFor("first secret subscription", [&] { return bool(subscriber); }, TDuration::Seconds(10));
+        updates.Remove();
+
+        using TDescribeResult = NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResult;
+        NActors::TBlockEvents<TDescribeResult> blocked(runtime, [&](const auto& ev) {
+            return ev->GetRecipientRewrite() == service && ev->Get()->GetRecord().GetPath() == second;
+        });
+        TDescribeSecretSettings request;
+        request.RetryPolicy = WithRetries ? ERetryPolicy::ShortRetries : ERetryPolicy::NoRetries;
+        auto batch = ResolveSecrets({first, second, first}, kikimr, nullptr, request);
+        runtime.WaitFor("second secret response", [&] { return !blocked.empty(); }, TDuration::Seconds(10));
+
+        runtime.Send(new IEventHandle(service, subscriber, new TSchemeBoardEvents::TEvNotifyDelete(first, false)));
+        if (WithRetries) {
+            kikimr.RunCall([&] { AlterSchemaSecret(first, "new", session); });
+            UNIT_ASSERT(runtime.FindActor(subscriber));
+        } else {
+            NActors::TBlockEvents<TDescribeResult> oldValue(runtime, [&](const auto& ev) {
+                return ev->GetRecipientRewrite() == service && ev->Get()->GetRecord().GetPath() == first;
+            });
+            auto pending = ResolveSecret(first, kikimr, nullptr, request);
+            runtime.WaitFor("old secret response", [&] { return !oldValue.empty(); }, TDuration::Seconds(10));
+            oldValue.Stop();
+            kikimr.RunCall([&] { DropSchemaSecret(first, session); });
+            runtime.WaitFor("confirmed deletion", [&] { return !runtime.FindActor(subscriber); }, TDuration::Seconds(10));
+            kikimr.RunCall([&] { CreateSchemaSecret(first, "new", session); });
+            auto reloaded = runtime.WaitFuture(ResolveSecret(first, kikimr).GetFuture());
+            UNIT_ASSERT_VALUES_EQUAL(reloaded.Status, Ydb::StatusIds::SUCCESS);
+            UNIT_ASSERT_VALUES_EQUAL(reloaded.SecretValues.at(0), "new");
+            oldValue.Unblock();
+            auto stale = runtime.WaitFuture(pending.GetFuture(), TDuration::Seconds(10));
+            UNIT_ASSERT_VALUES_EQUAL(stale.Status, Ydb::StatusIds::UNAVAILABLE);
+            UNIT_ASSERT(stale.SecretValues.empty());
+        }
+        blocked.Stop().Unblock();
+
+        auto result = runtime.WaitFuture(batch.GetFuture(), TDuration::Seconds(15));
+        if (WithRetries) {
+            UNIT_ASSERT_VALUES_EQUAL(result.Status, Ydb::StatusIds::SUCCESS);
+            UNIT_ASSERT_VALUES_EQUAL(result.SecretValues.at(0), "new");
+            UNIT_ASSERT_VALUES_EQUAL(result.SecretValues.at(1), "other");
+            UNIT_ASSERT_VALUES_EQUAL(result.SecretValues.at(2), "new");
+        } else {
+            UNIT_ASSERT_VALUES_EQUAL(result.Status, Ydb::StatusIds::UNAVAILABLE);
+            UNIT_ASSERT(result.SecretValues.empty());
         }
     }
 

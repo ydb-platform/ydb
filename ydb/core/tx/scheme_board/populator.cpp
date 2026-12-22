@@ -18,6 +18,7 @@
 #include <ydb/library/actors/core/log.h>
 
 #include <array>
+#include <utility>
 
 #include <util/generic/hash.h>
 #include <util/generic/map.h>
@@ -65,16 +66,6 @@ namespace {
         };
     };
 
-    using TDelayedUpdates = TVector<THolder<IEventHandle>>;
-
-    void ReplayUpdates(TDelayedUpdates& updates) {
-        for (auto& update : updates) {
-            TlsActivationContext->Send(update.Release());
-        }
-
-        TDelayedUpdates().swap(updates);
-    }
-
 } // anonymous
 
 bool ShouldIgnore(const TStateStorageInfo::TRingGroup& ringGroup) {
@@ -86,7 +77,7 @@ bool ShouldIgnoreInQuorum(const TStateStorageInfo::TRingGroup& ringGroup) {
 }
 
 bool IsMajorityReached(const TStateStorageInfo::TRingGroup& ringGroup, ui32 ringGroupAcks) {
-    return ringGroupAcks > ringGroup.NToSelect / 2;
+    return ringGroupAcks >= ringGroup.Quorum();
 }
 
 class TReplicaPopulator: public TMonitorableActor<TReplicaPopulator> {
@@ -156,8 +147,10 @@ class TReplicaPopulator: public TMonitorableActor<TReplicaPopulator> {
     }
 
     void EnqueueUpdate(THolder<NInternalEvents::TEvUpdateBuilder> update, TMaybe<ui64> publicationCookie, bool canSend) {
-        const TPathId pathId = update->GetPathId();
         const auto& record = update->Record;
+        const TPathId pathId = record.HasMigratedLocalPathIds()
+            ? TPathId(Owner, record.GetMigratedLocalPathIds().GetEnd())
+            : update->GetPathId();
         const ui64 version = record.GetIsDeletion() ? Max<ui64>() : NSchemeBoard::GetPathVersion(record);
 
         if (canSend && UpdatesInFlight.size() < BatchSizeLimit) {
@@ -638,6 +631,26 @@ class TPopulator: public TMonitorableActor<TPopulator> {
         }
     }
 
+    THolder<NInternalEvents::TEvUpdateBuilder> MakeUpdate(TPathId pathId, const TOpaquePathDescription* desc, bool isDeletion) {
+        THolder<NInternalEvents::TEvUpdateBuilder> update;
+        if (!desc) {
+            update = MakeHolder<NInternalEvents::TEvUpdateBuilder>(Owner, Generation, pathId);
+        } else if (!isDeletion && desc->Status == NKikimrScheme::StatusRedirectDomain) {
+            update = MakeHolder<NInternalEvents::TEvUpdateBuilder>(Owner, Generation);
+            update->Record.SetPathDirEntryPathVersion(desc->PathVersion);
+            auto* migrated = update->Record.MutableMigratedLocalPathIds();
+            migrated->SetBegin(pathId.LocalPathId);
+            migrated->SetEnd(pathId.LocalPathId);
+        } else {
+            update = MakeHolder<NInternalEvents::TEvUpdateBuilder>(Owner, Generation, *desc, isDeletion);
+            if (!isDeletion) {
+                update->SetDescribeSchemeResultSerialized(desc->DescribeSchemeResultSerialized);
+            }
+        }
+        update->Record.SetNeedAck(true);
+        return update;
+    }
+
     void Update(const TPathId pathId, const bool isDeletion, const ui64 cookie, TStringBuf path) {
         const auto* desc = Descriptions.FindPtr(pathId);
         Y_ABORT_UNLESS(desc || isDeletion);
@@ -663,18 +676,10 @@ class TPopulator: public TMonitorableActor<TPopulator> {
             const TActorId* replicaPopulator = ReplicaToReplicaPopulator.FindPtr(replica);
             Y_ABORT_UNLESS(replicaPopulator != nullptr);
 
-            auto update = desc
-                ? MakeHolder<NInternalEvents::TEvUpdateBuilder>(Owner, Generation, *desc, isDeletion)
-                : MakeHolder<NInternalEvents::TEvUpdateBuilder>(Owner, Generation, pathId);
-            if (!isDeletion) {
-                update->SetDescribeSchemeResultSerialized(desc->DescribeSchemeResultSerialized);
-            }
-            update->Record.SetNeedAck(true);
-
             if (Find(route.ReplicaPopulators, *replicaPopulator) == route.ReplicaPopulators.end()) {
                 route.ReplicaPopulators.push_back(*replicaPopulator);
             }
-            Send(*replicaPopulator, std::move(update), 0, cookie);
+            Send(*replicaPopulator, MakeUpdate(pathId, desc, isDeletion), 0, cookie);
         }
     }
 
@@ -687,7 +692,8 @@ class TPopulator: public TMonitorableActor<TPopulator> {
         const TActorId replicaPopulator = ev->Sender;
         const TActorId replica = ev->Get()->Replica;
 
-        if (ReplicaToReplicaPopulator[replica] != replicaPopulator) {
+        const auto* child = ReplicaToReplicaPopulator.FindPtr(replica);
+        if (!child || *child != replicaPopulator) {
             YDB_LOG_CRIT("Inconsistent replica populator",
                 {"selfId", SelfId()},
                 {"replica", replica},
@@ -784,22 +790,12 @@ class TPopulator: public TMonitorableActor<TPopulator> {
             {"sender", ev->Sender});
 
         const TPathId pathId = ev->Get()->PathId;
-        THolder<NInternalEvents::TEvUpdateBuilder> update;
-
-        auto it = Descriptions.find(pathId);
-        if (it == Descriptions.end()) {
-            update = MakeHolder<NInternalEvents::TEvUpdateBuilder>(Owner, Generation, pathId);
-        } else {
-            const auto& desc = it->second;
-            update = MakeHolder<NInternalEvents::TEvUpdateBuilder>(Owner, Generation, desc);
-            update->SetDescribeSchemeResultSerialized(desc.DescribeSchemeResultSerialized);
-        }
-        update->Record.SetNeedAck(true);
-
-        Send(ev->Sender, new TEvPrivate::TEvRefreshUpdate(std::move(update)));
+        const auto* desc = Descriptions.FindPtr(pathId);
+        Send(ev->Sender, new TEvPrivate::TEvRefreshUpdate(MakeUpdate(pathId, desc, !desc)));
     }
 
-    void DelayUpdate(NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResult::TPtr& ev) {
+    template <typename TEvent>
+    void DelayUpdate(TEvent& ev) {
         YDB_LOG_DEBUG("DelayUpdate",
             {"selfId", SelfId()},
             {"ev", ev->Get()->ToString()},
@@ -807,6 +803,15 @@ class TPopulator: public TMonitorableActor<TPopulator> {
             {"cookie", ev->Cookie});
 
         DelayedUpdates.emplace_back(ev.Release());
+    }
+
+    void Handle(NSchemeshardEvents::TEvPathsMigrated::TPtr& ev) {
+        for (TPathId pathId : ev->Get()->Paths) {
+            if (auto* desc = Descriptions.FindPtr(pathId)) {
+                desc->Status = NKikimrScheme::StatusRedirectDomain;
+                desc->DescribeSchemeResultSerialized.clear();
+            }
+        }
     }
 
     void Handle(NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResult::TPtr& ev) {
@@ -1039,7 +1044,9 @@ class TPopulator: public TMonitorableActor<TPopulator> {
                 }
             }
         }
-        ReplayUpdates(DelayedUpdates);
+        for (auto& update : std::exchange(DelayedUpdates, {})) {
+            StateWork(update);
+        }
     }
 
     void Handle(TSchemeBoardMonEvents::TEvInfoRequest::TPtr& ev) {
@@ -1097,7 +1104,7 @@ class TPopulator: public TMonitorableActor<TPopulator> {
         }
 
         TString json;
-        if (desc) {
+        if (desc && !desc->IsEmpty()) {
             json = JsonFromDescribeSchemeResult(desc->DescribeSchemeResultSerialized);
         } else {
             json = "{}";
@@ -1162,6 +1169,7 @@ public:
             hFunc(TEvStateStorage::TEvListSchemeBoardResult, Handle);
 
             hFunc(NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResult, DelayUpdate);
+            hFunc(NSchemeshardEvents::TEvPathsMigrated, DelayUpdate);
 
             hFunc(TSchemeBoardMonEvents::TEvInfoRequest, Handle);
             hFunc(TSchemeBoardMonEvents::TEvDescribeRequest, Handle);
@@ -1179,6 +1187,7 @@ public:
             hFunc(NInternalEvents::TEvRequestUpdate, Handle);
 
             hFunc(NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResult, Handle);
+            hFunc(NSchemeshardEvents::TEvPathsMigrated, Handle);
             hFunc(NSchemeshardEvents::TEvUpdateAck, Handle);
 
             hFunc(TSchemeBoardMonEvents::TEvInfoRequest, Handle);
@@ -1205,7 +1214,7 @@ private:
     TPathId MaxPathId;
     TPathId MaxRequestedPathId;
 
-    TDelayedUpdates DelayedUpdates;
+    TVector<TAutoPtr<IEventHandle>> DelayedUpdates;
 
     TIntrusiveConstPtr<TStateStorageInfo> GroupInfo;
     THashMap<TActorId, TActorId> ReplicaToReplicaPopulator;

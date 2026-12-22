@@ -23,6 +23,7 @@
 #include <ydb/core/tx/locks/sys_tables.h>
 #include <ydb/core/formats/arrow/arrow_helpers.h>
 #include <ydb/core/tx/columnshard/engines/scheme/defaults/common/scalar.h>
+#include <ydb/core/tx/schemeshard/schemeshard.h>
 #include <ydb/core/tx/schemeshard/schemeshard_types.h>
 #include <ydb/core/tx/sharding/sharding.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
@@ -44,6 +45,8 @@
 #include <util/string/builder.h>
 
 #include <google/protobuf/util/json_util.h>
+
+#include <type_traits>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::TX_PROXY_SCHEME_CACHE
 
@@ -734,7 +737,7 @@ class TSchemeCache: public TMonitorableActor<TSchemeCache> {
             bool IsSync;
         };
 
-        void Clear() {
+        void Clear(bool keepDomainInfo = false) {
             Status.Clear();
             Kind = TNavigate::KindUnknown;
             TableKind = NSchemeCache::ETableKind::KindUnknown;
@@ -745,7 +748,9 @@ class TSchemeCache: public TMonitorableActor<TSchemeCache> {
             AbandonedSchemeShardsIds.clear();
 
             SecurityObject.Drop();
-            DomainInfo.Drop();
+            if (!keepDomainInfo) {
+                DomainInfo.Drop();
+            }
             Attributes.clear();
 
             ListNodeEntry.Drop();
@@ -1849,7 +1854,7 @@ class TSchemeCache: public TMonitorableActor<TSchemeCache> {
         }
 
         void Fill(TSchemeBoardEvents::TEvNotifyDelete& notify) {
-            Clear();
+            Clear(!notify.Strong && !notify.PathId && PathId.LocalPathId == NSchemeShard::RootPathId);
             Filled = true;
 
             if (notify.PathId) {
@@ -1882,7 +1887,7 @@ class TSchemeCache: public TMonitorableActor<TSchemeCache> {
         }
 
         auto GetDomainInfo() const {
-            return DomainInfo;
+            return Status ? DomainInfo : NSchemeCache::TDomainInfo::TPtr{};
         }
 
         const TSet<ui64>& GetAbandonedSchemeShardIds() const {
@@ -2612,7 +2617,7 @@ class TSchemeCache: public TMonitorableActor<TSchemeCache> {
         Y_ABORT_UNLESS(byPath);
         Y_ABORT_UNLESS(byPathId != byPath);
 
-        if (!byPath->GetDomainId() && notifyDomainId) {
+        if (notifyDomainId && (!byPath->GetStatus() || !byPath->GetDomainId())) {
             return SwapSubscriberAndUpsert(byPath, notify.PathId, notify.Path);
         }
 
@@ -2656,6 +2661,13 @@ class TSchemeCache: public TMonitorableActor<TSchemeCache> {
                 {"path", notify.Path},
                 {"pathId", notify.PathId});
             return SwapSubscriberAndUpsert(byPath, notify.PathId, notify.Path);
+        }
+
+        if constexpr (std::is_same_v<TProtoNotify, TSchemeBoardEvents::TEvNotifyDelete>) {
+            if (notify.Strong && byPath->GetPathId().LocalPathId == NSchemeShard::RootPathId &&
+                    byPath->GetDomainId().OwnerId == notify.PathId.OwnerId && byPath->GetDomainId() < notify.PathId) {
+                return SwapSubscriberAndUpsert(byPath, notify.PathId, notify.Path);
+            }
         }
 
         if (byPath->GetDomainId() == notify.PathId) { //Update from GSS, TSS->GSS

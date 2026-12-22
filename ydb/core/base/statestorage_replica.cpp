@@ -228,9 +228,10 @@ class TStateStorageReplica : public TActorBootstrapped<TStateStorageReplica> {
         YDB_LOG_DEBUG("Replica::Handle",
             {"ev", msg->ToString()});
 
-        CheckConfigVersion(ev->Sender, msg);
-
         const ui64 tabletId = msg->Record.GetTabletID();
+        if (!CheckConfigVersion(ev->Sender, msg)) {
+            return ReplyWithStatus(ev->Sender, tabletId, msg->Record.GetCookie(), NKikimrProto::ERROR);
+        }
         TTablets::const_iterator it = Tablets.find(msg->Record.GetTabletID());
         if (it != Tablets.end())
             NotifyWithTabletInfo(ev->Sender, it->first, msg->Record.GetCookie(), &it->second);
@@ -259,9 +260,10 @@ class TStateStorageReplica : public TActorBootstrapped<TStateStorageReplica> {
         YDB_LOG_DEBUG("Replica::Handle",
             {"ev", msg->ToString()});
 
-        CheckConfigVersion(ev->Sender, msg);
-
         const ui64 tabletId = msg->Record.GetTabletID();
+        if (!CheckConfigVersion(ev->Sender, msg)) {
+            return ReplyWithStatus(ev->Sender, tabletId, msg->Record.GetCookie(), NKikimrProto::ERROR);
+        }
         TEntry *x = nullptr;
         auto tabletIt = Tablets.find(tabletId);
         if (tabletIt != Tablets.end())
@@ -309,7 +311,9 @@ class TStateStorageReplica : public TActorBootstrapped<TStateStorageReplica> {
         const ui64 tabletId = record.GetTabletID();
         const TActorId proposedLeader = ActorIdFromProto(record.GetProposedLeader());
 
-        CheckConfigVersion(ev->Sender, ev->Get());
+        if (!CheckConfigVersion(ev->Sender, ev->Get())) {
+            return;
+        }
 
         auto tabletIt = Tablets.find(tabletId);
         if (tabletIt == Tablets.end() || tabletIt->second.CurrentLeader != proposedLeader)
@@ -331,7 +335,9 @@ class TStateStorageReplica : public TActorBootstrapped<TStateStorageReplica> {
             {"ev", msg->ToString()});
         const ui64 tabletId = msg->Record.GetTabletID();
 
-        CheckConfigVersion(ev->Sender, msg);
+        if (!CheckConfigVersion(ev->Sender, msg)) {
+            return ReplyWithStatus(ev->Sender, tabletId, 0, NKikimrProto::ERROR);
+        }
 
         auto tabletIt = Tablets.find(tabletId);
         if (tabletIt == Tablets.end()) {
@@ -349,7 +355,7 @@ class TStateStorageReplica : public TActorBootstrapped<TStateStorageReplica> {
         ReplyWithStatus(ev->Sender, tabletId, 0/*msg->Record.GetCookie()*/, NKikimrProto::OK);
     }
 
-    void CheckConfigVersion(const TActorId &sender, const auto *msg) {
+    bool CheckConfigVersion(const TActorId &sender, const auto *msg) {
         ui64 msgGeneration = msg->Record.GetClusterStateGeneration();
         ui64 msgGuid = msg->Record.GetClusterStateGuid();
         Y_ABORT_UNLESS(Info);
@@ -362,6 +368,7 @@ class TStateStorageReplica : public TActorBootstrapped<TStateStorageReplica> {
             Send(MakeBlobStorageNodeWardenID(SelfId().NodeId()),
                 new NStorage::TEvNodeWardenNotifyConfigMismatch(sender.NodeId(), msgGeneration, msgGuid));
         }
+        return Info->ClusterStateGeneration || msgGeneration || Info->ClusterStateGuid == msgGuid;
     }
 
     void Handle(TEvStateStorage::TEvReplicaLock::TPtr &ev) {
@@ -371,7 +378,9 @@ class TStateStorageReplica : public TActorBootstrapped<TStateStorageReplica> {
         const ui64 tabletId = msg->Record.GetTabletID();
         const TActorId &sender = ev->Sender;
 
-        CheckConfigVersion(sender, msg);
+        if (!CheckConfigVersion(sender, msg)) {
+            return ReplyWithStatus(sender, tabletId, msg->Record.GetCookie(), NKikimrProto::ERROR);
+        }
 
         if (CheckSignature(msg)) {
             TEntry &x = Tablets[tabletId];

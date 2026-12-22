@@ -7,9 +7,11 @@ PEERDIR(
     ydb/core/persqueue/public/partition_key_range
     ydb/core/protos
     ydb/core/sys_view/common
+    ydb/core/tablet
     ydb/core/formats/arrow
     ydb/core/tx/columnshard/engines/scheme/defaults/common
     ydb/core/tx/scheme_cache
+    ydb/core/tx/schemeshard/describe_result
     ydb/core/util
     ydb/library/aclib
 )

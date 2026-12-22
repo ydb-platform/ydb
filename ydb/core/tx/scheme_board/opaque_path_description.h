@@ -17,6 +17,7 @@ struct TOpaquePathDescription {
 
     //  TEvDescribeSchemeResult.Status, invalid status value by default
     NKikimrScheme::EStatus Status = NKikimrScheme::EStatus_MAX;
+    bool IsAllocatedTenantStub = false;
 
     //  TEvDescribeSchemeResult.(PathOwnerId,PathId) or TEvDescribeSchemeResult.PathDescription.Self.(SchemeshardId,PathId) in order of presence
     TPathId PathId;
@@ -32,6 +33,9 @@ struct TOpaquePathDescription {
 
     //  TEvDescribeSchemeResult.PathDescription.AbandonedTenantsSchemeShards
     TSet<ui64> PathAbandonedTenantsSchemeShards;
+
+    // A migrated path can retain a different SchemeShard's PathId.
+    ui64 Publisher = 0;
 
     bool IsEmpty() const;
 

@@ -1,8 +1,10 @@
+#include "events_schemeshard.h"
 #include "helpers.h"
 #include "ut_helpers.h"
 
 #include <ydb/core/scheme/scheme_pathid.h>
 #include <ydb/core/base/statestorage_impl.h>
+#include <ydb/core/base/tablet_pipecache.h>
 #include <ydb/library/services/services.pb.h>
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/testlib/basics/appdata.h>
@@ -713,6 +715,398 @@ Y_UNIT_TEST_SUITE(TSubscriberSinglePathUpdateTest) {
 }
 
 Y_UNIT_TEST_SUITE(TSubscriberSyncQuorumTest) {
+
+    auto SetupRotatedGroup(TTestBasicRuntime& runtime, const TActorId& edge, size_t replicaCount = 3) {
+        auto info = MakeIntrusive<TStateStorageInfo>(*GetStateStorageInfo(runtime));
+        info->SchemeBoardReplicaGroup = 2;
+        const auto allReplicas = info->SelectAllReplicas();
+        TVector<TActorId> replicas(allReplicas.begin(), allReplicas.end());
+        UNIT_ASSERT_VALUES_EQUAL(replicas.size(), replicaCount);
+        for (const auto& replica : replicas) {
+            runtime.Send(replica, edge, new TEvStateStorage::TEvUpdateGroupConfig(nullptr, nullptr, info));
+        }
+        runtime.Send(MakeStateStorageProxyID(), edge, new TEvStateStorage::TEvUpdateGroupConfig(nullptr, nullptr, info));
+        return std::pair{std::move(info), std::move(replicas)};
+    }
+
+    void ExpectSync(TTestBasicRuntime& runtime, const TActorId& subscriber, const TActorId& edge, ui64 cookie, bool partial) {
+        runtime.Send(new IEventHandle(subscriber, edge, new NInternalEvents::TEvSyncRequest(), 0, cookie));
+        const auto synced = runtime.GrabEdgeEvent<NInternalEvents::TEvSyncResponse>(edge, TDuration::Seconds(10));
+        UNIT_ASSERT(synced && synced->Cookie == cookie);
+        UNIT_ASSERT_VALUES_EQUAL(synced->Get()->Partial, partial);
+    }
+
+    Y_UNIT_TEST(RotatedGroupWaitsForAuthoritativeNotificationQuorum) {
+        for (const bool exists : {false, true}) {
+            TTestBasicRuntime runtime;
+            SetupMinimalRuntime(runtime);
+            const auto edge = runtime.AllocateEdgeActor();
+            const auto timeout = TDuration::Seconds(10);
+            const TPathId pathId(1, 100);
+            const auto [info, replicas] = SetupRotatedGroup(runtime, edge);
+
+            auto populate = [&](size_t index, ui64 version, bool deleted = false) {
+                HandshakeReplica(runtime, replicas[index], edge);
+                runtime.Send(replicas[index], edge, GenerateUpdate(GenerateDescribe("/Root/table", pathId, version), 1, 1, deleted));
+                runtime.Send(replicas[index], edge, new NInternalEvents::TEvCommitRequest(1, 1));
+                UNIT_ASSERT(runtime.GrabEdgeEvent<NInternalEvents::TEvCommitResponse>(edge, timeout));
+            };
+            populate(0, 3, !exists);
+            const auto subscriber = runtime.Register(CreateSchemeBoardSubscriber(edge, pathId, 1));
+            runtime.EnableScheduleForActor(subscriber, true);
+            TBlockEvents<NInternalEvents::TEvNotify> notifications(runtime, [&](const auto& ev) {
+                return exists && ev->Recipient == subscriber;
+            });
+            runtime.Send(new IEventHandle(subscriber, edge, new NInternalEvents::TEvSyncRequest(), 0, 1), 0, /*viaActorSystem=*/true);
+
+            const auto weak = runtime.GrabEdgeEvent<TEvNotifyDelete>(edge, timeout);
+            UNIT_ASSERT(weak && !weak->Get()->Strong);
+            const auto partial = runtime.GrabEdgeEvent<NInternalEvents::TEvSyncResponse>(edge, timeout);
+            UNIT_ASSERT(partial && partial->Get()->Partial);
+            UNIT_ASSERT_VALUES_EQUAL(partial->Cookie, 1);
+            notifications.Stop().Unblock();
+            UNIT_ASSERT_VALUES_EQUAL(CountEvents<TEvNotifyUpdate>(runtime, false, edge), 0);
+
+            populate(1, 2);
+            auto expectLatest = [&] {
+                if (exists) {
+                    const auto update = runtime.GrabEdgeEvent<TEvNotifyUpdate>(edge, timeout);
+                    UNIT_ASSERT(update && update->Sender == subscriber);
+                    UNIT_ASSERT_VALUES_EQUAL(update->Get()->DescribeSchemeResult.GetPathDescription().GetSelf().GetPathVersion(), 3);
+                } else {
+                    const auto deleted = runtime.GrabEdgeEvent<TEvNotifyDelete>(edge, timeout);
+                    UNIT_ASSERT(deleted && deleted->Sender == subscriber && deleted->Get()->Strong);
+                }
+            };
+            expectLatest();
+            ExpectSync(runtime, subscriber, edge, 2, false);
+
+            auto joinStaleReplicas = [&](bool resolveAgain) {
+                TBlockEvents<NInternalEvents::TEvNotify> stale(runtime, [&](const auto& ev) {
+                    return ev->Recipient == subscriber && ev->Get()->GetRecord().GetStrong() && ev->Get()->GetRecord().GetVersion() == 2;
+                });
+                if (resolveAgain) {
+                    runtime.Send(MakeStateStorageProxyID(), edge, new TEvStateStorage::TEvUpdateGroupConfig(nullptr, nullptr, info));
+                }
+                populate(2, 2);
+                runtime.WaitFor("stale replicas to rejoin", [&] { return stale.size() >= (resolveAgain ? 2u : 1u); }, timeout);
+                stale.Stop().Unblock();
+                UNIT_ASSERT_VALUES_EQUAL(CountEvents<TEvNotifyUpdate>(runtime, false, edge), 0);
+            };
+            if (exists) {
+                joinStaleReplicas(false);
+            }
+            runtime.Send(replicas[0], edge, new TEvents::TEvPoisonPill());
+            const auto lost = runtime.GrabEdgeEvent<TEvNotifyDelete>(edge, timeout);
+            UNIT_ASSERT(lost && !lost->Get()->Strong);
+
+            if (!exists) {
+                joinStaleReplicas(true);
+            }
+            ExpectSync(runtime, subscriber, edge, 3, true);
+
+            runtime.Send(replicas[1], edge, GenerateUpdate(GenerateDescribe("/Root/table", pathId, 3), 1, 1, !exists));
+            expectLatest();
+            ExpectSync(runtime, subscriber, edge, 4, false);
+        }
+    }
+
+    Y_UNIT_TEST(RotatedGroupHonorsGlobalDeletionOfTenantRoot) {
+        for (const bool subscribeBeforeDelete : {false, true}) {
+            TTestBasicRuntime runtime;
+            SetupMinimalRuntime(runtime);
+            const auto edge = runtime.AllocateEdgeActor();
+            const auto timeout = TDuration::Seconds(10);
+            const auto [info, replicas] = SetupRotatedGroup(runtime, edge);
+            const TString path = "/Root/Tenant";
+            const TPathId domainId(1, 2);
+            const TPathId tenantId(42, 1);
+            const auto global = GenerateDescribe(path, domainId, 1, domainId);
+            const auto tenant = GenerateDescribe(path, tenantId, 17, domainId);
+            for (const auto& replica : replicas) {
+                auto publish = [&](ui64 owner, const auto& description) {
+                    HandshakeReplica(runtime, replica, edge, owner);
+                    runtime.Send(replica, edge, GenerateUpdate(description, owner, 1));
+                    runtime.Send(replica, edge, new NInternalEvents::TEvCommitRequest(owner, 1));
+                    UNIT_ASSERT(runtime.GrabEdgeEvent<NInternalEvents::TEvCommitResponse>(edge, timeout));
+                };
+                publish(domainId.OwnerId, global);
+                publish(tenantId.OwnerId, tenant);
+            }
+
+            auto subscribe = [&] { return runtime.Register(CreateSchemeBoardSubscriber(edge, path, domainId.OwnerId)); };
+            TActorId subscriber;
+            if (subscribeBeforeDelete) {
+                subscriber = subscribe();
+                const auto update = runtime.GrabEdgeEvent<TEvNotifyUpdate>(edge, timeout);
+                UNIT_ASSERT(update && update->Get()->PathId == tenantId);
+            }
+            // One replica still serves the tenant's old root after the global deletion reached quorum.
+            for (size_t i : {1u, 2u}) {
+                runtime.Send(replicas[i], edge, GenerateUpdate(global, domainId.OwnerId, 1, true));
+            }
+            if (!subscribeBeforeDelete) {
+                subscriber = subscribe();
+            }
+            const auto deletion = runtime.GrabEdgeEvent<TEvNotifyDelete>(edge, timeout);
+            UNIT_ASSERT(deletion && deletion->Get()->Strong && deletion->Get()->PathId == domainId);
+            ExpectSync(runtime, subscriber, edge, 1, false);
+            UNIT_ASSERT_VALUES_EQUAL(CountEvents<TEvNotifyUpdate>(runtime, false, edge), 0);
+
+            const TPathId nextDomain(1, 3);
+            const TPathId nextTenant(43, 1);
+            for (size_t i : {0u, 1u}) {
+                HandshakeReplica(runtime, replicas[i], edge, nextTenant.OwnerId);
+                runtime.Send(replicas[i], edge, new NInternalEvents::TEvCommitRequest(nextTenant.OwnerId, 1));
+                UNIT_ASSERT(runtime.GrabEdgeEvent<NInternalEvents::TEvCommitResponse>(edge, timeout));
+                runtime.Send(replicas[i], edge, GenerateUpdate(GenerateDescribe(path, nextTenant, 1, nextDomain), nextTenant.OwnerId, 1));
+            }
+            const auto update = runtime.GrabEdgeEvent<TEvNotifyUpdate>(edge, timeout);
+            UNIT_ASSERT(update && update->Get()->PathId == nextTenant);
+            ExpectSync(runtime, subscriber, edge, 2, false);
+            UNIT_ASSERT_VALUES_EQUAL(CountEvents<TEvNotifyDelete>(runtime, false, edge), 0);
+        }
+    }
+
+    void ConfirmAbsence(TTestBasicRuntime& runtime, const TActorId& pipe, const TString& path, ui64 owner) {
+        const auto request = runtime.GrabEdgeEvent<TEvPipeCache::TEvForward>(pipe, TDuration::Seconds(10));
+        UNIT_ASSERT(request);
+        UNIT_ASSERT_VALUES_EQUAL(request->Get()->TabletId, owner);
+        auto result = MakeHolder<NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResultBuilder>();
+        result->Record.SetPath(path);
+        result->Record.SetStatus(NKikimrScheme::StatusPathDoesNotExist);
+        runtime.Send(new IEventHandle(request->Sender, pipe, result.Release(), 0, request->Cookie));
+    }
+
+    Y_UNIT_TEST(RotatedGroupSyncWaitsForRecreatedPathQuorum) {
+        auto check = [](int replicaCount, bool waitForTimeout) {
+            TTestBasicRuntime runtime;
+            SetupMinimalRuntime(runtime, CreateCustomStateStorageSetupper({{}}, replicaCount));
+            const auto edge = runtime.AllocateEdgeActor();
+            const auto pipe = runtime.AllocateEdgeActor();
+            runtime.RegisterService(MakePipePerNodeCacheID(false), pipe);
+            const auto timeout = TDuration::Seconds(10);
+            const TString path = "/Root/table";
+            const TPathId first(1, 100), recreated(1, 101);
+            const auto [info, replicas] = SetupRotatedGroup(runtime, edge, replicaCount);
+            size_t quorum = info->RingGroups.front().Quorum();
+            size_t delayedIndex = quorum - 1;
+            for (size_t i = 0; i < replicas.size(); ++i) {
+                HandshakeReplica(runtime, replicas[i], edge);
+                if (i != delayedIndex) {
+                    runtime.Send(replicas[i], edge, GenerateUpdate(GenerateDescribe(path, first, 3)));
+                    runtime.Send(replicas[i], edge, GenerateUpdate(GenerateDescribe(path, first, 3), 1, 1, true));
+                }
+                runtime.Send(replicas[i], edge, new NInternalEvents::TEvCommitRequest(1, 1));
+                UNIT_ASSERT(runtime.GrabEdgeEvent<NInternalEvents::TEvCommitResponse>(edge, timeout));
+            }
+
+            const auto subscriber = runtime.Register(CreateSchemeBoardSubscriber(edge, path, 1));
+            runtime.EnableScheduleForActor(subscriber, true);
+            const auto deletion = runtime.GrabEdgeEvent<TEvNotifyDelete>(edge, timeout);
+            UNIT_ASSERT(deletion && deletion->Get()->Strong && deletion->Get()->PathId == first);
+            bool confirmed = false;
+            size_t recreatedSeen = 0;
+            auto observer = runtime.AddObserver<NInternalEvents::TEvNotify>([&](auto& ev) {
+                if (ev->Recipient == subscriber) {
+                    const auto& record = ev->Get()->GetRecord();
+                    confirmed |= record.GetStrong() && record.GetIsDeletion() && !record.GetVersion();
+                    if (!record.GetIsDeletion() && record.GetLocalPathId() == recreated.LocalPathId) {
+                        ++recreatedSeen;
+                    }
+                }
+            });
+            ConfirmAbsence(runtime, pipe, path, first.OwnerId);
+            runtime.WaitFor("absence confirmed by name", [&] { return confirmed; }, timeout);
+
+            const auto delayedReplica = runtime.GetLocalServiceId(replicas[delayedIndex]);
+            TBlockEvents<NInternalEvents::TEvNotify> delayed(runtime, [&](const auto& ev) {
+                return ev->Sender == delayedReplica && ev->Get()->GetRecord().GetLocalPathId() == recreated.LocalPathId;
+            });
+            for (size_t i = 0; i < quorum; ++i) {
+                auto* update = GenerateUpdate(GenerateDescribe(path, recreated, 1));
+                update->MutableRecord()->SetNeedAck(true);
+                runtime.Send(replicas[i], edge, update);
+                const auto ack = runtime.GrabEdgeEvent<NSchemeshardEvents::TEvUpdateAck>(edge, timeout);
+                UNIT_ASSERT(ack && ack->Get()->GetPathId() == recreated);
+            }
+            runtime.WaitFor("one delayed recreation notification", [&] { return recreatedSeen == quorum - 1 && delayed.size() == 1; }, timeout);
+            observer.Remove();
+
+            TBlockEvents<NInternalEvents::TEvSyncVersionResponse> replies(runtime, [&](const auto& ev) {
+                return ev->Recipient == subscriber && ev->Cookie == 1;
+            });
+            runtime.Send(new IEventHandle(subscriber, edge, new NInternalEvents::TEvSyncRequest(), 0, 1));
+            runtime.WaitFor("all but one sync reply", [&] { return replies.size() == replicas.size() - 1; }, timeout);
+            for (auto& reply : replies) {
+                UNIT_ASSERT(!reply->Get()->Record.GetPartial());
+            }
+            replies.Unblock();
+            if (waitForTimeout) {
+                const auto partial = runtime.GrabEdgeEvent<NInternalEvents::TEvSyncResponse>(edge, timeout);
+                UNIT_ASSERT(partial && partial->Cookie == 1 && partial->Get()->Partial);
+            } else {
+                UNIT_ASSERT_VALUES_EQUAL(CountEvents<NInternalEvents::TEvSyncResponse>(runtime, false, edge), 0);
+            }
+
+            delayed.Stop().Unblock();
+            const auto update = runtime.GrabEdgeEvent<TEvNotifyUpdate>(edge, timeout);
+            UNIT_ASSERT(update && update->Get()->PathId == recreated);
+            runtime.WaitFor("sync reply for recreated path", [&] { return replies.size() == 1; }, timeout);
+            UNIT_ASSERT_VALUES_EQUAL(CountEvents<NInternalEvents::TEvSyncResponse>(runtime, false, edge), 0);
+            replies.Stop().Unblock();
+            if (!waitForTimeout) {
+                const auto synced = runtime.GrabEdgeEvent<NInternalEvents::TEvSyncResponse>(edge, timeout);
+                UNIT_ASSERT(synced && synced->Cookie == 1 && !synced->Get()->Partial);
+            }
+            ExpectSync(runtime, subscriber, edge, 2, false);
+        };
+        for (int replicaCount : {3, 9}) {
+            check(replicaCount, false);
+            check(replicaCount, true);
+        }
+    }
+
+    enum class EFirstRead { Existing, ExistingWithStaleReplica, PositiveFirst, AbsenceFirst };
+
+    void CheckRotatedGroupPathRecreation(EFirstRead order, bool byPathId = false) {
+        TTestBasicRuntime runtime;
+        SetupMinimalRuntime(runtime);
+        const auto edge = runtime.AllocateEdgeActor();
+        const auto pipe = runtime.AllocateEdgeActor();
+        runtime.RegisterService(MakePipePerNodeCacheID(false), pipe);
+        const auto timeout = TDuration::Seconds(10);
+        const TString path = "/Root/table";
+        const TPathId first(1, 100), recreated(1, 101);
+        const auto [info, replicas] = SetupRotatedGroup(runtime, edge);
+        for (const auto& replica : replicas) {
+            HandshakeReplica(runtime, replica, edge);
+            runtime.Send(replica, edge, new NInternalEvents::TEvCommitRequest(1, 1));
+            UNIT_ASSERT(runtime.GrabEdgeEvent<NInternalEvents::TEvCommitResponse>(edge, timeout));
+        }
+        runtime.Send(replicas[0], edge, GenerateUpdate(GenerateDescribe(path, first, 3)));
+        const bool keepStaleReplica = order == EFirstRead::ExistingWithStaleReplica;
+        const bool existing = order == EFirstRead::Existing || keepStaleReplica;
+        if (existing) {
+            runtime.Send(replicas[1], edge, GenerateUpdate(GenerateDescribe(path, first, 3)));
+        }
+        const auto subscriber = runtime.Register(byPathId
+                                                 ? CreateSchemeBoardSubscriber(edge, first, 1)
+                                                 : CreateSchemeBoardSubscriber(edge, path, 1));
+        runtime.EnableScheduleForActor(subscriber, true);
+        TBlockEvents<NInternalEvents::TEvNotify> delayed(runtime, [&](const auto& ev) {
+            return ev->Recipient == subscriber && !ev->Get()->GetRecord().GetIsDeletion();
+        });
+
+        auto confirmAbsence = [&](size_t count) {
+            for (size_t i = 0; i < count; ++i) {
+                ConfirmAbsence(runtime, pipe, path, first.OwnerId);
+            }
+        };
+        auto expectDeletion = [&](bool strong) {
+            const auto deletion = runtime.GrabEdgeEvent<TEvNotifyDelete>(edge, timeout);
+            UNIT_ASSERT(deletion);
+            UNIT_ASSERT_VALUES_EQUAL(deletion->Get()->Strong, strong);
+        };
+        auto expectUpdate = [&](TPathId id, ui64 version) {
+            const auto update = runtime.GrabEdgeEvent<TEvNotifyUpdate>(edge, timeout);
+            UNIT_ASSERT(update);
+            UNIT_ASSERT_VALUES_EQUAL(update->Get()->PathId, id);
+            UNIT_ASSERT_VALUES_EQUAL(update->Get()->DescribeSchemeResult.GetPathDescription().GetSelf().GetPathVersion(), version);
+        };
+        runtime.WaitFor("replica with the old incarnation", [&] { return !delayed.empty(); }, timeout);
+        if (!existing) {
+            if (order == EFirstRead::AbsenceFirst) {
+                confirmAbsence(2);
+                expectDeletion(true);
+                delayed.Stop().Unblock();
+                expectDeletion(false);
+                confirmAbsence(2);
+            } else {
+                delayed.Stop().Unblock();
+                runtime.SimulateSleep(TDuration::MilliSeconds(1));
+                confirmAbsence(2);
+                expectDeletion(false);
+            }
+            expectDeletion(true);
+            UNIT_ASSERT_VALUES_EQUAL(CountEvents<TEvNotifyUpdate>(runtime, false, edge), 0);
+            if (byPathId) {
+                return;
+            }
+            runtime.Send(replicas[1], edge, GenerateUpdate(GenerateDescribe(path, recreated, 1)));
+            if (order == EFirstRead::PositiveFirst) {
+                confirmAbsence(1);
+            }
+            UNIT_ASSERT_VALUES_EQUAL(CountEvents<TEvNotifyUpdate>(runtime, false, edge), 0);
+            runtime.Send(replicas[2], edge, GenerateUpdate(GenerateDescribe(path, recreated, 1)));
+            expectUpdate(recreated, 1);
+            return;
+        }
+        delayed.Stop().Unblock();
+        expectUpdate(first, 3);
+        confirmAbsence(1);
+        UNIT_ASSERT_VALUES_EQUAL(CountEvents<TEvNotifyDelete>(runtime, false, edge), 0);
+        ExpectSync(runtime, subscriber, edge, 1, false);
+
+        runtime.Send(replicas[keepStaleReplica ? 2 : 0], edge, new TEvents::TEvPoisonPill());
+        runtime.Send(replicas[1], edge, new TEvents::TEvPoisonPill());
+        expectDeletion(false);
+        const size_t replacements = keepStaleReplica ? 2 : 1;
+        for (size_t i = 1; i <= replacements; ++i) {
+            const auto replacement = runtime.Register(CreateSchemeBoardReplica(info, 0));
+            runtime.RegisterService(replicas[i], replacement);
+            runtime.Send(replicas[i], edge, new NInternalEvents::TEvHandshakeRequest(1, 1), 0, /*viaActorSystem=*/true);
+            UNIT_ASSERT(runtime.GrabEdgeEvent<NInternalEvents::TEvHandshakeResponse>(edge, timeout));
+            runtime.Send(replicas[i], edge, new NInternalEvents::TEvCommitRequest(1, 1));
+            UNIT_ASSERT(runtime.GrabEdgeEvent<NInternalEvents::TEvCommitResponse>(edge, timeout));
+        }
+        confirmAbsence(replacements);
+        runtime.SimulateSleep(TDuration::MilliSeconds(1));
+        ExpectSync(runtime, subscriber, edge, 2, true);
+        confirmAbsence(2);
+        expectDeletion(true);
+        ExpectSync(runtime, subscriber, edge, 3, false);
+        runtime.Send(replicas[1], edge, GenerateUpdate(GenerateDescribe(path, first, 2)));
+        UNIT_ASSERT_VALUES_EQUAL(CountEvents<TEvNotifyUpdate>(runtime, false, edge), 0);
+        runtime.Send(replicas[2], edge, GenerateUpdate(GenerateDescribe(path, recreated, 1)));
+        expectUpdate(recreated, 1);
+    }
+
+    Y_UNIT_TEST(RotatedGroupRetainsPathIdAfterConfirmedAbsence) {
+        CheckRotatedGroupPathRecreation(EFirstRead::Existing);
+    }
+
+    Y_UNIT_TEST(RotatedGroupRejectsStaleReplicaAfterQuorumRestart) {
+        CheckRotatedGroupPathRecreation(EFirstRead::ExistingWithStaleReplica);
+    }
+
+    Y_UNIT_TEST(RotatedGroupRejectsDelayedIncarnationAfterInitialAbsence) {
+        for (const bool byPathId : {false, true}) {
+            CheckRotatedGroupPathRecreation(EFirstRead::AbsenceFirst, byPathId);
+            CheckRotatedGroupPathRecreation(EFirstRead::PositiveFirst, byPathId);
+        }
+    }
+
+    Y_UNIT_TEST(TwoFailuresPreventFiveOfSixQuorum) {
+        TTestBasicRuntime runtime;
+        SetupMinimalRuntime(runtime, CreateCustomStateStorageSetupper({{.MinQuorum = 5}}, 6));
+        const auto edge = runtime.AllocateEdgeActor();
+        const auto subscriber = runtime.Register(CreateSchemeBoardSubscriber(edge, "TestPath", 1));
+        runtime.GrabEdgeEvent<TSchemeBoardEvents::TEvNotifyDelete>(edge);
+
+        constexpr ui64 cookie = 12345;
+        TBlockEvents<NInternalEvents::TEvSyncVersionResponse> replies(runtime, [&](const auto& ev) {
+            return ev->Recipient == subscriber && ev->Cookie == cookie;
+        });
+        runtime.Send(new IEventHandle(subscriber, edge, new NInternalEvents::TEvSyncRequest(), 0, cookie));
+        runtime.WaitFor("six sync responses", [&] { return replies.size() == 6; }, TDuration::Seconds(10));
+        replies[0]->Get()->Record.SetPartial(true);
+        replies[1]->Get()->Record.SetPartial(true);
+        replies.Unblock(2);
+        const auto partial = runtime.GrabEdgeEvent<NInternalEvents::TEvSyncResponse>(edge, TDuration::Seconds(10));
+        UNIT_ASSERT_VALUES_EQUAL(partial->Cookie, cookie);
+        UNIT_ASSERT(partial->Get()->Partial);
+    }
 
     void TestSyncQuorum(TVector<TStateStorageInfo::TRingGroup>&& ringGroupsConfiguration) {
         TTestBasicRuntime runtime;

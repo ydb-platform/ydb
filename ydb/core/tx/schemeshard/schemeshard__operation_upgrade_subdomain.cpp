@@ -6,6 +6,7 @@
 #include <ydb/core/base/subdomain.h>
 #include <ydb/core/mind/hive/hive.h>
 #include <ydb/core/scheme/scheme_types_proto.h>
+#include <ydb/core/tx/scheme_board/events_schemeshard.h>
 
 #include <ydb/library/actors/core/log.h>
 
@@ -533,6 +534,8 @@ public:
             context.SS->MarkAsMigrated(item, context.Ctx);
             context.SS->ClearDescribePathCaches(item); //something has changed let's show it
         }
+        context.OnComplete.Send(context.SS->SchemeBoardPopulator,
+                                new NSchemeBoard::NSchemeshardEvents::TEvPathsMigrated(std::move(pathsInside)));
 
         NIceDb::TNiceDb db(context.GetDB());
 

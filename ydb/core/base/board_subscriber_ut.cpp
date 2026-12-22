@@ -830,6 +830,28 @@ void TBoardSubscriberTestBase::LookupWithoutQuorum() {
     CheckLookupWithMissingReplica(false, false);
 }
 
+Y_UNIT_TEST_SUITE(TBoardDataCenterQuorum) {
+    Y_UNIT_TEST(SubscriptionWaitsForFiveOfSixReplies) {
+        TTestBasicRuntime runtime(1);
+        auto setup = CreateCustomStateStorageSetupper({{.MinQuorum = 5}}, 6);
+        setup(runtime, 0);
+        runtime.Initialize(TAppPrepare().Unwrap());
+        TActorId edge = runtime.AllocateEdgeActor();
+        NActors::TBlockEvents<TEvStateStorage::TEvReplicaBoardInfo> pending(runtime);
+        size_t replies = 0;
+        auto observer = runtime.AddObserver<TEvStateStorage::TEvBoardInfo>([&](auto&) { ++replies; });
+        runtime.Register(CreateBoardLookupActor("path", edge, EBoardLookupMode::Subscription));
+        runtime.WaitFor("six board replies", [&] { return pending.size() == 6; }, TDuration::Seconds(10));
+        pending.Unblock(4);
+        runtime.SimulateSleep(TDuration::MilliSeconds(10));
+        UNIT_ASSERT_VALUES_EQUAL(replies, 0);
+        pending.Unblock(1);
+        auto result = runtime.GrabEdgeEvent<TEvStateStorage::TEvBoardInfo>(edge, TDuration::Seconds(10));
+        UNIT_ASSERT(result);
+        UNIT_ASSERT_EQUAL(result->Get()->Status, TEvStateStorage::TEvBoardInfo::EStatus::Ok);
+    }
+}
+
 void TBoardSubscriberTestBase::LookupWaitsForLateQuorum() {
     const auto edge = Context->AllocateEdgeActor();
     size_t publishAcks = 0;

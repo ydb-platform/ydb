@@ -195,6 +195,14 @@ namespace NKikimr::NStorage {
         return {};
     }
 
+    static ui64 ExpectedSchemeBoardReplicaGroup(ui32 current, EDataCenterTransition transition) {
+        return transition == EDataCenterTransition::Unchanged ? current : Max<ui64>(1, current) + 1;
+    }
+
+    ui64 ExpectedSchemeBoardReplicaGroup(const NKikimrBlobStorage::TStorageConfig& current, const NKikimrBlobStorage::TStorageConfig& proposed) {
+        return ExpectedSchemeBoardReplicaGroup(current.GetSchemeBoardReplicaGroup(), ClassifyDataCenterTransition(current, proposed));
+    }
+
     std::optional<TString> ValidateConfigUpdate(const NKikimrBlobStorage::TStorageConfig& current,
             const NKikimrBlobStorage::TStorageConfig& proposed) {
         if (proposed.GetGeneration() <= current.GetGeneration()) {
@@ -226,10 +234,25 @@ namespace NKikimr::NStorage {
         if (current.HasDataCenterStates() && !proposed.HasDataCenterStates()) {
             return "DC state snapshot cannot be removed";
         }
+        const auto transition = ClassifyDataCenterTransition(current, proposed);
         bool dcFailover = HasExcludedDataCenters(current) || HasExcludedDataCenters(proposed);
         if (dcFailover) {
-            if (ClassifyDataCenterTransition(current, proposed) == EDataCenterTransition::Invalid) {
+            if (transition == EDataCenterTransition::Invalid) {
                 return "Only one data center may change availability at a time";
+            }
+            if (transition == EDataCenterTransition::Exclude || transition == EDataCenterTransition::ToSingle) {
+                // A Bridge rollback can leave its version in State Storage after ClusterState has been removed.
+                const auto& ss = current.GetStateStorageConfig();
+                if (ss.GetClusterStateGeneration() || ss.GetClusterStateGuid()) {
+                    return "Cannot exclude a data center while State Storage still has a Bridge version";
+                }
+                if (transition == EDataCenterTransition::ToSingle && !current.GetSchemeBoardReplicaGroup()) {
+                    return "Restore all data centers before starting failover with SchemeBoard replica groups";
+                }
+                const ui32 returns = transition == EDataCenterTransition::ToSingle ? 2 : 1;
+                if (proposed.GetSchemeBoardReplicaGroup() > Max<ui32>() - returns) {
+                    return "Not enough SchemeBoard replica group numbers to restore all data centers";
+                }
             }
             using google::protobuf::util::MessageDifferencer;
             if (!MessageDifferencer::Equals(current.GetStateStorageConfig(), proposed.GetStateStorageConfig())
@@ -237,6 +260,9 @@ namespace NKikimr::NStorage {
                     || !MessageDifferencer::Equals(current.GetSchemeBoardConfig(), proposed.GetSchemeBoardConfig())) {
                 return "Cannot replace State Storage rings during data center failover";
             }
+        }
+        if (proposed.GetSchemeBoardReplicaGroup() != ExpectedSchemeBoardReplicaGroup(current.GetSchemeBoardReplicaGroup(), transition)) {
+            return "Incorrect SchemeBoard replica group for the data center quorum transition";
         }
         if (auto error = ValidateConfig(proposed)) {
             return TStringBuilder() << "proposed config validation failed: " << *error;
@@ -584,6 +610,9 @@ namespace NKikimr::NStorage {
     std::optional<TString> ValidateConfig(const NKikimrBlobStorage::TStorageConfig& config) {
         if (config.HasCompressedStorageYaml()) {
             return UnsupportedStorageYaml;
+        }
+        if (config.GetSchemeBoardReplicaGroup() == 1) {
+            return "The original SchemeBoard replica group must use the default identifier";
         }
         if (config.HasDataCenterStates()) {
             std::expected<TDataCenterStates, TString> states = ParseDataCenterStates(config.GetDataCenterStates());

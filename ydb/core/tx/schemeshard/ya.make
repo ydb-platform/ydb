@@ -1,4 +1,5 @@
 RECURSE_FOR_TESTS(
+    common/ut
     ut_auditsettings
     ut_topic_cloud_events
     ut_background_cleaning

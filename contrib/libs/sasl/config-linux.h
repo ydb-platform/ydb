@@ -728,7 +728,7 @@ struct sockaddr_storage {
 #define NI_NUMERICSERV  8
 #endif
 
-#ifndef HAVE_SYSEXITS_H
+#if !defined(HAVE_SYSEXITS_H) || defined(WIN32)
 #include "exits.h"
 #else
 #include "sysexits.h"
@@ -739,7 +739,7 @@ struct sockaddr_storage {
 # include <sys/time.h>
 # include <time.h>
 #else
-# if HAVE_SYS_TIME_H
+# if HAVE_SYS_TIME_H && !defined(WIN32)
 #  include <sys/time.h>
 # else
 #  include <time.h>

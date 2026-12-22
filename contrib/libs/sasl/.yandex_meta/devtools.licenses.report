@@ -135,7 +135,6 @@ BELONGS ya.make
     Files with this license:
         COPYING [9:43]
         config-linux.h [9:43]
-        config-win.h [7:41]
 
 KEEP     IBM-pibs             761fa317372a2ed6fdb6b26a3d8023a9
 BELONGS ya.make

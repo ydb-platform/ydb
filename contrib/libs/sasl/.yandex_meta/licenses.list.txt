@@ -42,10 +42,6 @@
 
 
 ====================COPYRIGHT====================
- * Copyright (c) 1998-2004 Carnegie Mellon University.  All rights reserved.
-
-
-====================COPYRIGHT====================
  * Copyright (c) 1998-2016 Carnegie Mellon University.  All rights reserved.
 
 

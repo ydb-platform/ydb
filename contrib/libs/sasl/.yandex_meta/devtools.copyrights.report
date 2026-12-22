@@ -136,14 +136,3 @@ BELONGS ya.make
         plugins/sasldb.c [6:6]
         sasldb/allockey.c [6:6]
         sasldb/sasldb.h [6:6]
-
-KEEP     COPYRIGHT_SERVICE_LABEL cc6d4f50a75c7857e89fa85aafd00b4d
-BELONGS ya.make
-    License text:
-         * Copyright (c) 1998-2004 Carnegie Mellon University.  All rights reserved.
-    Scancode info:
-        Original SPDX id: COPYRIGHT_SERVICE_LABEL
-        Score           : 100.00
-        Match type      : COPYRIGHT
-    Files with this license:
-        config-win.h [5:5]

@@ -19683,20 +19683,26 @@ Y_UNIT_TEST_SUITE(THiveTest) {
             }
         });
 
+        auto getTabletStorageInfo = [&](ui64 tabletId) {
+            const auto sender = runtime.AllocateEdgeActor();
+            runtime.SendToPipe(hiveTablet, sender, new TEvHive::TEvGetTabletStorageInfo(tabletId), 0, GetPipeConfigWithRetries());
+            auto reply = runtime.GrabEdgeEventRethrow<TEvHive::TEvGetTabletStorageInfoResult>(sender, TDuration::Seconds(30));
+            UNIT_ASSERT_C(reply, "No storage info for tablet " << tabletId);
+            const auto& record = reply->Get()->Record;
+            UNIT_ASSERT_VALUES_EQUAL(record.GetStatus(), NKikimrProto::OK);
+            UNIT_ASSERT_VALUES_EQUAL(record.GetTabletID(), tabletId);
+            UNIT_ASSERT_VALUES_EQUAL(record.GetInfo().ChannelsSize(), 3);
+            return record.GetInfo();
+        };
+
         using TTabletChannel = std::pair<ui64, ui32>;
         THashMap<ui32, TSet<TTabletChannel>> channelsByGroup;
         for (ui64 ownerIdx : {100500, 100501}) {
             auto create = MakeHolder<TEvHive::TEvCreateTablet>(testerTablet, ownerIdx, TTabletTypes::Dummy,
                 TChannelsBindings(3, GetChannelBind("def1")));
             const ui64 tabletId = SendCreateTestTablet(runtime, hiveTablet, testerTablet, std::move(create), 0, true);
-            SendGetTabletStorageInfo(runtime, hiveTablet, tabletId, 0);
-            TAutoPtr<IEventHandle> handle;
-            const auto* reply = runtime.GrabEdgeEventRethrow<TEvHive::TEvGetTabletStorageInfoResult>(handle);
-            UNIT_ASSERT_VALUES_EQUAL(reply->Record.GetStatus(), NKikimrProto::OK);
-            UNIT_ASSERT_VALUES_EQUAL(reply->Record.GetTabletID(), tabletId);
-            const auto& channels = reply->Record.GetInfo().GetChannels();
-            UNIT_ASSERT_VALUES_EQUAL(channels.size(), 3);
-            for (const auto& channel : channels) {
+            const auto info = getTabletStorageInfo(tabletId);
+            for (const auto& channel : info.GetChannels()) {
                 UNIT_ASSERT_VALUES_EQUAL(channel.HistorySize(), 1);
                 const auto& entry = channel.GetHistory(0);
                 UNIT_ASSERT_VALUES_EQUAL(entry.GetFromGeneration(), 0);
@@ -19721,13 +19727,13 @@ Y_UNIT_TEST_SUITE(THiveTest) {
             pending.erase(channel);
         });
 
-        bool done = false;
+        TSet<ui32> doneGroups;
         auto doneObserver = runtime.AddObserver<TEvHive::TEvShrinkStoragePoolDone>([&](auto&& ev) {
             const auto& record = ev->Get()->Record;
             UNIT_ASSERT_VALUES_EQUAL(record.GroupsToRemoveSize(), 1);
             const auto& pending = pendingCuts[record.GetGroupsToRemove(0)];
             UNIT_ASSERT_C(pending.empty(), "ShrinkStoragePoolDone with " << pending.size() << " history cuts still pending for group " << record.GetGroupsToRemove(0));
-            done = true;
+            doneGroups.insert(record.GetGroupsToRemove(0));
         });
         activeZone = true;
         ui32 group;
@@ -19749,22 +19755,24 @@ Y_UNIT_TEST_SUITE(THiveTest) {
                 break;
             }
         }
+        ui64 newTabletId;
         {
             // test concurrently creating tablet
             TBlockEvents<TEvBlobStorage::TEvControllerSelectGroupsResult> block(runtime);
             activeZone = false;
             THolder<TEvHive::TEvCreateTablet> ev(new TEvHive::TEvCreateTablet(testerTablet, 100502, TTabletTypes::Dummy, {3, GetChannelBind("def1")}));
-            SendCreateTestTablet(runtime, hiveTablet, testerTablet, std::move(ev), 0, false);
+            newTabletId = SendCreateTestTablet(runtime, hiveTablet, testerTablet, std::move(ev), 0, false);
             activeZone = true;
             block.Stop().Unblock();
         }
+
         const auto& affectedChannels = channelsByGroup[group];
         TSet<TTabletGroup> expectedMoves;
         for (const auto& [tabletId, _] : affectedChannels) {
             expectedMoves.emplace(tabletId, group);
         }
         runtime.WaitFor("MoveData for affected tablets or ShrinkStoragePoolDone", [&] {
-            return done || (!expectedMoves.empty() && receivedMoves == expectedMoves);
+            return !doneGroups.empty() || (!expectedMoves.empty() && receivedMoves == expectedMoves);
         }, TDuration::Seconds(30));
         UNIT_ASSERT_VALUES_EQUAL(receivedMoves, expectedMoves);
 
@@ -19779,45 +19787,62 @@ Y_UNIT_TEST_SUITE(THiveTest) {
             }
             runtime.DispatchEvents({}, TDuration::MilliSeconds(100));
         };
-        if (!affectedChannels.empty()) {
+        auto channelsReferencingGroup = [&] {
             for (int attempt = 0;; ++attempt) {
-                UNIT_ASSERT_C(attempt < 10, "Hive did not reach the last outstanding history cut");
-                sendCuts();
-                const auto& pending = pendingCuts[group];
-                if (pending.size() != 1) {
-                    continue;
-                }
+                UNIT_ASSERT_C(attempt < 10, "No channel history response from Hive");
+                const auto sender = runtime.AllocateEdgeActor();
                 auto request = std::make_unique<TEvHive::TEvRequestHiveInfo>();
                 request->Record.SetReturnChannelHistory(true);
-                runtime.SendToPipe(hiveTablet, senderA, request.release(), 0, GetPipeConfigWithRetries());
-                TAutoPtr<IEventHandle> handle;
-                auto* reply = runtime.GrabEdgeEventRethrow<TEvHive::TEvResponseHiveInfo>(handle, TDuration::MilliSeconds(100));
+                runtime.SendToPipe(hiveTablet, sender, request.release(), 0, GetPipeConfigWithRetries());
+                auto reply = runtime.GrabEdgeEventRethrow<TEvHive::TEvResponseHiveInfo>(sender, TDuration::MilliSeconds(100));
                 if (!reply) {
                     continue;
                 }
+                UNIT_ASSERT_GT(reply->Get()->Record.TabletsSize(), 0);
                 TSet<TTabletChannel> remaining;
-                for (const auto& tablet : reply->Record.GetTablets()) {
+                for (const auto& tablet : reply->Get()->Record.GetTablets()) {
                     for (ui32 channel = 0; channel < tablet.TabletChannelsSize(); ++channel) {
                         for (const auto& entry : tablet.GetTabletChannels(channel).GetHistory()) {
-                            if (entry.GetGroup() == group && entry.GetGeneration() == 0) {
+                            if (entry.GetGroup() == group) {
                                 remaining.emplace(tablet.GetTabletID(), channel);
                             }
                         }
                     }
                 }
-                if (remaining == pending) {
+                return remaining;
+            }
+        };
+        if (!affectedChannels.empty()) {
+            for (int attempt = 0;; ++attempt) {
+                UNIT_ASSERT_C(attempt < 10, "Hive did not reach the last outstanding history cut");
+                sendCuts();
+                const auto& pending = pendingCuts[group];
+                if (pending.size() == 1 && channelsReferencingGroup() == pending) {
                     break;
                 }
             }
-            UNIT_ASSERT(!done);
+            UNIT_ASSERT(doneGroups.empty());
             allowLastCut = true;
         }
-        for (int attempt = 0; attempt < 10 && !done; ++attempt) {
+        for (int attempt = 0; attempt < 10 && doneGroups.empty(); ++attempt) {
             sendCuts();
         }
-        runtime.WaitFor("ShrinkStoragePoolDone after all history cuts", [&] { return done; }, TDuration::Minutes(2));
+        runtime.WaitFor("ShrinkStoragePoolDone after all history cuts", [&] { return !doneGroups.empty(); }, TDuration::Minutes(2));
         UNIT_ASSERT_VALUES_EQUAL(receivedMoves, expectedMoves);
         activeZone = false;
+        UNIT_ASSERT_VALUES_EQUAL_C(channelsReferencingGroup(), TSet<TTabletChannel>{},
+            "Channel history still references removed group " << group);
+        UNIT_ASSERT_VALUES_EQUAL(doneGroups, TSet<ui32>{group});
+
+        WaitForTabletIsUp(runtime, newTabletId, 0);
+        const auto newTabletInfo = getTabletStorageInfo(newTabletId);
+        for (const auto& channel : newTabletInfo.GetChannels()) {
+            UNIT_ASSERT_GT(channel.HistorySize(), 0);
+            for (const auto& entry : channel.GetHistory()) {
+                UNIT_ASSERT_VALUES_UNEQUAL_C(entry.GetGroupID(), group,
+                    "New tablet " << newTabletId << " channel " << channel.GetChannel() << " used the removed group");
+            }
+        }
     }
 
     // A stalled shrink has to be diagnosable: the sensors must name how much is left and the page must name who holds it.

@@ -3,7 +3,7 @@
 """
 Integration tests for Parquet min/max predicate pushdown in S3 Federated Query.
 
-Tests cover UUID equality, a missing UUID value, and BETWEEN predicates.
+Tests cover timestamp and UUID predicates.
 """
 
 import json

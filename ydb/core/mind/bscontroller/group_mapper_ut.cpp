@@ -571,6 +571,21 @@ public:
 
 Y_UNIT_TEST_SUITE(TGroupMapperTest) {
 
+    Y_UNIT_TEST(ReassignMissingSourcePDisk) {
+        TTestContext context(1, 1, 1, 1, 1);
+        TGroupMapper mapper(TTestContext::CreateGroupGeometry(TBlobStorageGroupType::ErasureNone, 1, 1, 1));
+        context.PopulateGroupMapper(mapper, 1);
+
+        TGroupMapper::TGroupDefinition group;
+        const THashMap<TVDiskIdShort, TPDiskId> replaced{{TVDiskIdShort(0, 0, 0), TPDiskId(1, 2)}};
+        TGroupMapperError error;
+        UNIT_ASSERT(!mapper.AllocateGroup(1, group, replaced, {}, 0, false, error));
+        UNIT_ASSERT_STRING_CONTAINS(error.ErrorMessage, "missing replaced PDiskId#");
+        // The failed reassignment must leave the only destination slot free.
+        group.clear();
+        UNIT_ASSERT(mapper.AllocateGroup(2, group, {}, {}, 0, false, error));
+    }
+
     Y_UNIT_TEST(SlotSizeInBytesLimitsRequiredSpace) {
         NActorsInterconnect::TNodeLocation locationProto;
         locationProto.SetDataCenter("1");

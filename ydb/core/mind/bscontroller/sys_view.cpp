@@ -472,7 +472,7 @@ void CopyInfo(NKikimrSysView::TStoragePoolInfo* info, const TBlobStorageControll
     info->SetPDiskFilter(TBlobStorageController::TStoragePoolInfo::TPDiskFilter::ToString(poolInfo.PDiskFilters));
 
     TStringStream pdiskFilterData;
-    Save(&pdiskFilterData, poolInfo.PDiskFilters);
+    Save(&pdiskFilterData, poolInfo.GetMatchingFilters());
     info->SetPDiskFilterData(pdiskFilterData.Str());
 }
 

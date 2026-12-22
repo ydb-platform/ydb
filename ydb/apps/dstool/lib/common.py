@@ -737,11 +737,33 @@ def deserialize_fail_domain(s):
     return res
 
 
+PDISK_FILTER_PROPERTIES = ('Type', 'SharedWithOs', 'ReadCentric', 'Kind')
+
+
+def pdisk_filter_is_supported(pdisk_filter):
+    seen = set()
+    for prop in pdisk_filter.Property:
+        known = type(prop)()
+        known.CopyFrom(prop)
+        known.DiscardUnknownFields()
+        if known != prop:
+            return False
+        name = prop.WhichOneof('Property')
+        if name not in PDISK_FILTER_PROPERTIES or name in seen:
+            return False
+        seen.add(name)
+        if name == 'Type' and prop.Type not in EPDiskType.values():
+            return False
+    return 'Type' in seen
+
+
 def pdisk_matches_storage_pool(pdisk, sp):
     if pdisk.BoxId != sp.BoxId:
         return False
 
     for pdisk_filter in sp.PDiskFilter:
+        if not pdisk_filter_is_supported(pdisk_filter):
+            continue
         for prop in pdisk_filter.Property:
             if prop.HasField('Type'):
                 if prop.Type != pdisk.Type:
@@ -755,9 +777,6 @@ def pdisk_matches_storage_pool(pdisk, sp):
             elif prop.HasField('Kind'):
                 if prop.Kind != pdisk.Kind:
                     break
-            else:
-                print('ERROR: unknown property in StoragePool filter', file=sys.stderr)
-                sys.exit(1)
         else:
             return True
 

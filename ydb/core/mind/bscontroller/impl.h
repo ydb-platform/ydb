@@ -1134,6 +1134,12 @@ public:
             TMaybe<Schema::BoxStoragePoolPDiskFilter::SharedWithOs::Type> SharedWithOs;
             TMaybe<Schema::BoxStoragePoolPDiskFilter::ReadCentric::Type> ReadCentric;
             TMaybe<Schema::BoxStoragePoolPDiskFilter::Kind::Type> Kind;
+            // For V2 rows this is the exact stored key. The fields above are the matching cache.
+            TMaybe<TString> SerializedFilter;
+            bool IsUnsupported = false;
+
+            static TPDiskFilter Parse(ui64 boxId, ui64 storagePoolId, const NKikimrBlobStorage::TPDiskFilter& proto,
+                const TString* serialized = nullptr);
 
             template<typename TRowset>
             static TPDiskFilter CreateFromRowset(const TRowset &rowset) {
@@ -1143,6 +1149,7 @@ public:
                 result.StoragePoolId = rowset.template GetValue<T::StoragePoolId>();
                 if (rowset.template HaveValue<T::TypeCol>()) {
                     result.Type = rowset.template GetValue<T::TypeCol>();
+                    result.IsUnsupported = !NKikimrBlobStorage::EPDiskType_IsValid(*result.Type);
                 }
                 if (rowset.template HaveValue<T::SharedWithOs>()) {
                     result.SharedWithOs = rowset.template GetValue<T::SharedWithOs>();
@@ -1157,15 +1164,13 @@ public:
             }
 
             bool MatchPDisk(ui64 category, TMaybe<bool> sharedWithOs, TMaybe<bool> readCentric) const {
-                TPDiskCategory c(category);
+                const TPDiskCategory c(category);
+                return MatchPDisk(PDiskTypeToPDiskType(c.Type()), c.Kind(), sharedWithOs, readCentric);
+            }
 
-                // determine disk type in terms of configuration
-                Schema::BoxStoragePoolPDiskFilter::TypeCol::Type type = PDiskTypeToPDiskType(c.Type());
-
-                // obtain disk kind
-                Schema::BoxStoragePoolPDiskFilter::Kind::Type kind = c.Kind();
-
-                return (!Type || *Type == type)
+            bool MatchPDisk(NKikimrBlobStorage::EPDiskType type, ui64 kind, TMaybe<bool> sharedWithOs, TMaybe<bool> readCentric) const {
+                return !IsUnsupported
+                    && (!Type || *Type == type)
                     && (!SharedWithOs || *SharedWithOs == sharedWithOs)
                     && (!ReadCentric || *ReadCentric == readCentric)
                     && (!Kind || *Kind == kind);
@@ -1190,6 +1195,9 @@ public:
                 if (const auto& x = Kind) {
                     s << comma() << "Kind:" << *x;
                 }
+                if (IsUnsupported) {
+                    s << comma() << "UnsupportedFilter";
+                }
             }
 
             static TString ToString(const TSet<TPDiskFilter>& filters) {
@@ -1203,14 +1211,19 @@ public:
                 return s.Str();
             }
 
-            auto GetKey() const {
+            auto GetLegacyKey() const {
                 return std::tie(BoxId, StoragePoolId, Type, SharedWithOs, ReadCentric, Kind);
+            }
+
+            auto GetKey() const {
+                return std::tuple_cat(GetLegacyKey(), std::tie(SerializedFilter));
             }
 
             friend bool operator <(const TPDiskFilter &x, const TPDiskFilter &y) {
                 return x.GetKey() < y.GetKey();
             }
 
+            // Only matching predicates are serialized for the system view.
             Y_SAVELOAD_DEFINE(Type, SharedWithOs, ReadCentric, Kind);
         };
 
@@ -1313,6 +1326,15 @@ public:
         TUserIds UserIds;
         TPDiskFilters PDiskFilters;
 
+        // Exclude unsupported alternatives and collapse equivalent encodings for capacity and reserve calculations.
+        TPDiskFilters GetMatchingFilters() const;
+        static TPDiskFilters ParsePDiskFilters(ui64 boxId, ui64 storagePoolId,
+            const google::protobuf::RepeatedPtrField<NKikimrBlobStorage::TPDiskFilter>& filters,
+            const TPDiskFilters* previous);
+        bool LoadPDiskFilters(NIceDb::TNiceDb& db, const TBoxStoragePoolId& id);
+        static void UpdatePDiskFilters(NTable::TDatabase& db, const TPDiskFilters* previous,
+            const TPDiskFilters* current);
+
         template<typename T>
         static void Apply(TBlobStorageController* /*controller*/, T&& callback) {
             static TTableAdapter<Table, TStoragePoolInfo,
@@ -1339,8 +1361,7 @@ public:
                     Table::SchemeshardId,
                     Table::PathItemId,
                     Table::RandomizeGroupMapping,
-                    TInlineTable<TUserIds, Schema::BoxStoragePoolUser>,
-                    TInlineTable<TPDiskFilters, Schema::BoxStoragePoolPDiskFilter>
+                    TInlineTable<TUserIds, Schema::BoxStoragePoolUser>
                 > adapter(
                     &TStoragePoolInfo::Name,
                     &TStoragePoolInfo::ErasureSpecies,
@@ -1365,8 +1386,7 @@ public:
                     &TStoragePoolInfo::SchemeshardId,
                     &TStoragePoolInfo::PathItemId,
                     &TStoragePoolInfo::RandomizeGroupMapping,
-                    &TStoragePoolInfo::UserIds,
-                    &TStoragePoolInfo::PDiskFilters
+                    &TStoragePoolInfo::UserIds
                 );
             callback(&adapter);
         }

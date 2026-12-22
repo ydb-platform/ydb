@@ -54,6 +54,8 @@ struct TGroupDiskInfo {
     ui64 ExpectedSlotSize;
 };
 
+void CopyInfo(NKikimrSysView::TStoragePoolInfo* info, const TBlobStorageController::TStoragePoolInfo& poolInfo);
+
 void CalculateGroupUsageStats(NKikimrSysView::TGroupInfo *info, const std::vector<TGroupDiskInfo>& disks, TBlobStorageGroupType type);
 
 IActor* CreateSystemViewsCollector(::NMonitoring::TDynamicCounterPtr counters);

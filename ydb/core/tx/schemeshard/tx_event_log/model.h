@@ -30,12 +30,14 @@ public:
         NKikimrScheme::TTxEvent event,
         const TTxEventLogSettings& settings);
     void ConfirmSentUpTo(ui64 seqNo, const TTxEventLogSettings& settings);
+    void RequireResync();
     void CompleteResync();
 
     ui64 GetStartSeqNo() const;
     ui64 GetEndSeqNo() const;
     bool IsOverflowed() const;
     bool IsResyncRequired() const;
+    bool IsEmptySinceCreation() const;
 
 private:
     friend class TTxEventLogRepository;

@@ -120,14 +120,13 @@ struct TTxEventLogService::TTxReadEventBatch : public NTabletFlatExecutor::TTran
 
     bool Execute(NTabletFlatExecutor::TTransactionContext& txc, const TActorContext&) override {
         const auto& request = Event->Get()->Record;
-        const bool fromFirstUnconfirmed = request.GetFromSeqNo() == 0;
-        const ui64 fromSeqNo = fromFirstUnconfirmed
-            ? Service.Log.GetStartSeqNo()
-            : request.GetFromSeqNo();
         const ui64 confirmedSeqNo = request.GetConfirmedSeqNo();
+        const ui64 fromSeqNo = request.GetFromSeqNo() > 0
+            ? request.GetFromSeqNo()
+            : std::max(Service.Log.GetStartSeqNo(), confirmedSeqNo + 1);
 
         NeedsResync = Service.Log.IsOverflowed()
-            || (fromFirstUnconfirmed && Service.Log.IsResyncRequired())
+            || (Service.Log.IsResyncRequired() && !request.GetResyncCompleted())
             || fromSeqNo < Service.Log.GetStartSeqNo()
             || fromSeqNo > Service.Log.GetEndSeqNo()
             || fromSeqNo <= confirmedSeqNo;
@@ -148,8 +147,10 @@ struct TTxEventLogService::TTxReadEventBatch : public NTabletFlatExecutor::TTran
             Service.Log = TTxEventLog::OpenFromSeqNo(Service.Log.GetEndSeqNo());
             Service.Repository.SaveLogChanges(db, Service.Log);
         } else {
-            if (!NeedsResync && !fromFirstUnconfirmed) {
+            if (!NeedsResync) {
                 Service.Log.CompleteResync();
+            } else if (fromSeqNo > Service.Log.GetEndSeqNo()) {
+                Service.Log.RequireResync();
             }
             const ui64 prevStart = Service.Log.GetStartSeqNo();
             Service.Log.ConfirmSentUpTo(confirmedSeqNo, settings);
@@ -264,6 +265,14 @@ std::optional<NKikimrScheme::TTxEvent> TTxEventLogService::RegisterTxEvent(
         CleanupPending = true;
     }
     return event;
+}
+
+void TTxEventLogService::SkipTxEvent(NIceDb::TNiceDb& db) {
+    if (Log.IsEmptySinceCreation()) {
+        return;
+    }
+    Log.RequireResync();
+    Repository.SaveLogChanges(db, Log);
 }
 
 void TTxEventLogService::PublishTxEvents(

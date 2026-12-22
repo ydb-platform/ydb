@@ -49,6 +49,8 @@ public:
         const TTxState& txState,
         TInstant now);
 
+    void SkipTxEvent(NIceDb::TNiceDb& db);
+
     void PublishTxEvents(
         const TVector<NKikimrScheme::TTxEvent>& events,
         const NActors::TActorContext& ctx);

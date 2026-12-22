@@ -72,6 +72,14 @@ void TTxEventLog::ConfirmSentUpTo(ui64 seqNo, const TTxEventLogSettings& setting
     PendingChanges.HeaderDirty = true;
 }
 
+void TTxEventLog::RequireResync() {
+    if (ResyncRequired) {
+        return;
+    }
+    ResyncRequired = true;
+    PendingChanges.HeaderDirty = true;
+}
+
 void TTxEventLog::CompleteResync() {
     if (Overflowed || !ResyncRequired) {
         return;
@@ -94,6 +102,10 @@ bool TTxEventLog::IsOverflowed() const {
 
 bool TTxEventLog::IsResyncRequired() const {
     return ResyncRequired;
+}
+
+bool TTxEventLog::IsEmptySinceCreation() const {
+    return EndSeqNo == 1;
 }
 
 }

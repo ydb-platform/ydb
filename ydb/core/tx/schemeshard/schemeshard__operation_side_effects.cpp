@@ -1158,11 +1158,11 @@ void TSideEffects::DoDoneTransactions(TSchemeShard *ss, NTabletFlatExecutor::TTr
                 {"operationId", TOperationId(txId, partId)},
             );
             const TOperationId operationId(txId, partId);
-            if (AppData(ctx)->FeatureFlags.GetEnableSchemeShardTxEventLog() && ss->TxEventLogService) {
-                if (const auto* txState = ss->FindTx(operationId); txState && !txState->Cancel) {
-                    if (auto event = ss->TxEventLogService->RegisterTxEvent(db, txId, *txState, ctx.Now())) {
-                        PendingTxEvents.push_back(std::move(*event));
-                    }
+            if (const auto* txState = ss->FindTx(operationId); ss->TxEventLogService && txState && !txState->Cancel) {
+                if (!AppData(ctx)->FeatureFlags.GetEnableSchemeShardTxEventLog()) {
+                    ss->TxEventLogService->SkipTxEvent(db);
+                } else if (auto event = ss->TxEventLogService->RegisterTxEvent(db, txId, *txState, ctx.Now())) {
+                    PendingTxEvents.push_back(std::move(*event));
                 }
             }
             ss->RemoveTx(ctx, db, operationId, nullptr);

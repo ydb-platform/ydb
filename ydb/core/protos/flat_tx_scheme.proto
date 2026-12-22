@@ -520,6 +520,7 @@ message TEvReadTxEvents {
     optional uint64 FromSeqNo = 1;
     optional uint64 ConfirmedSeqNo = 2;
     optional uint64 MaxBatchSize = 3;
+    optional bool ResyncCompleted = 4;
 }
 
 message TEvTxEventsBatch {

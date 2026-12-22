@@ -248,7 +248,7 @@ class TVDiskLeaderElectionParticipant : public TActorBootstrapped<TVDiskLeaderEl
         const TDuration spread = Settings.ElectionTimeoutMax - Settings.ElectionTimeoutMin;
         const TDuration timeout = Settings.ElectionTimeoutMin
             + TDuration::FromValue(RandomNumber<ui64>(spread.GetValue() + 1));
-        ctx.Schedule(timeout, new TEvVDiskLeaderElectionTimeout(TimeoutEpoch));
+        ctx.Schedule(timeout, NActors::NewEvent<TEvVDiskLeaderElectionTimeout>(TimeoutEpoch));
     }
 
     void InvalidateCampaign() {
@@ -282,7 +282,7 @@ class TVDiskLeaderElectionParticipant : public TActorBootstrapped<TVDiskLeaderEl
             CreatePeers(ctx);
         } else {
             for (const auto& peer : Peers) {
-                ctx.Send(peer.ActorId, new TEvVGenerationChange(SelfVDiskId, Info));
+                ctx.Send(peer.ActorId, NActors::NewEvent<TEvVGenerationChange>(SelfVDiskId, Info));
             }
         }
         ResetElectionTimeout(ctx);
@@ -290,10 +290,10 @@ class TVDiskLeaderElectionParticipant : public TActorBootstrapped<TVDiskLeaderEl
 
     void StartMetadata(TPendingMetadata pending, const TActorContext& ctx) {
         Y_ABORT_UNLESS(!PendingMetadata);
-        auto event = std::make_unique<TEvCommitVDiskMetadata>(MakeElectionState(pending.Term, pending.Vote));
+        auto event = NActors::MakeEventUnique<TEvCommitVDiskMetadata>(MakeElectionState(pending.Term, pending.Vote));
         const ui64 cookie = pending.Cookie;
         PendingMetadata = std::move(pending);
-        ctx.Send(new IEventHandle(MetadataActor, SelfId(), event.release(), 0, cookie));
+        ctx.Send(IEventHandle::Create(MetadataActor, SelfId(), event.release(), 0, cookie));
     }
 
     void StartGenerationReset(const TActorContext& ctx) {
@@ -366,7 +366,7 @@ class TVDiskLeaderElectionParticipant : public TActorBootstrapped<TVDiskLeaderEl
         auto& record = event->Record;
         FillVDiskLeaderElectionHeader(record, SelfVDiskId, peer.VDiskId, RunGuid, cookie);
         record.SetTerm(CurrentTerm);
-        ctx.Send(peer.ActorId, new TEvVDiskLeaderPeerSend(std::move(event)));
+        ctx.Send(peer.ActorId, NActors::NewEvent<TEvVDiskLeaderPeerSend>(std::move(event)));
     }
 
     std::vector<TVDiskID> CollectLeaderConnectedVDisks() const {
@@ -398,7 +398,7 @@ class TVDiskLeaderElectionParticipant : public TActorBootstrapped<TVDiskLeaderEl
     }
 
     void SendLeaderQuorumChanged(const TActorContext& ctx) {
-        ctx.Send(Skeleton, new TEvVDiskLeaderQuorumChanged({SelfVDiskId, CurrentTerm, RunGuid},
+        ctx.Send(Skeleton, NActors::NewEvent<TEvVDiskLeaderQuorumChanged>(TVDiskLeaderToken{SelfVDiskId, CurrentTerm, RunGuid},
             LeaderQuorumEpoch, LeaderConnectedVDisks, LeaderHasQuorum));
     }
 
@@ -428,7 +428,7 @@ class TVDiskLeaderElectionParticipant : public TActorBootstrapped<TVDiskLeaderEl
             record.SetTerm(CurrentTerm);
             record.SetHeartbeatSeq(HeartbeatSeq);
             record.MutableQuorumSnapshot()->CopyFrom(snapshot);
-            ctx.Send(peer.ActorId, new TEvVDiskLeaderPeerSend(std::move(event)));
+            ctx.Send(peer.ActorId, NActors::NewEvent<TEvVDiskLeaderPeerSend>(std::move(event)));
         }
     }
 
@@ -442,7 +442,7 @@ class TVDiskLeaderElectionParticipant : public TActorBootstrapped<TVDiskLeaderEl
             FillVDiskLeaderElectionHeader(record, SelfVDiskId, peer.VDiskId, RunGuid, peer.ConnectionCookie);
             record.SetTerm(CurrentTerm);
             record.SetReason(reason);
-            ctx.Send(peer.ActorId, new TEvVDiskLeaderPeerSend(std::move(event)));
+            ctx.Send(peer.ActorId, NActors::NewEvent<TEvVDiskLeaderPeerSend>(std::move(event)));
         }
     }
 
@@ -462,7 +462,7 @@ class TVDiskLeaderElectionParticipant : public TActorBootstrapped<TVDiskLeaderEl
             peer.LeaseDeadline = {};
             peer.OutstandingHeartbeats.clear();
         }
-        ctx.Send(Skeleton, new TEvVDiskLeaderRemoved({SelfVDiskId, CurrentTerm, RunGuid}, reason));
+        ctx.Send(Skeleton, NActors::NewEvent<TEvVDiskLeaderRemoved>(TVDiskLeaderToken{SelfVDiskId, CurrentTerm, RunGuid}, reason));
     }
 
     void ClearRemoteLeader(TRemovalReason reason, const TActorContext& ctx) {
@@ -470,7 +470,7 @@ class TVDiskLeaderElectionParticipant : public TActorBootstrapped<TVDiskLeaderEl
             return;
         }
         RemovedRemoteLeader = RemoteLeader;
-        ctx.Send(Skeleton, new TEvVDiskLeaderRemoved(RemoteLeader->Token, reason));
+        ctx.Send(Skeleton, NActors::NewEvent<TEvVDiskLeaderRemoved>(RemoteLeader->Token, reason));
         RemoteLeader.reset();
         ++TimeoutEpoch;
     }
@@ -497,12 +497,12 @@ class TVDiskLeaderElectionParticipant : public TActorBootstrapped<TVDiskLeaderEl
             peer.LeaderConnected = peer.Connected && peer.VoteGranted;
             peer.LeaseDeadline = peer.LeaderConnected ? ctx.Monotonic() + Settings.PeerLeaseTimeout : TMonotonic();
         }
-        ctx.Send(Skeleton, new TEvVDiskLeaderElected({SelfVDiskId, CurrentTerm, RunGuid}));
-        ctx.Send(Skeleton, new TEvVDiskLeaderVDiskConnected(SelfVDiskId, RunGuid, LeaderEpoch,
+        ctx.Send(Skeleton, NActors::NewEvent<TEvVDiskLeaderElected>(TVDiskLeaderToken{SelfVDiskId, CurrentTerm, RunGuid}));
+        ctx.Send(Skeleton, NActors::NewEvent<TEvVDiskLeaderVDiskConnected>(SelfVDiskId, RunGuid, LeaderEpoch,
             StateSeq, State, 0));
         for (const auto& peer : Peers) {
             if (peer.LeaderConnected) {
-                ctx.Send(Skeleton, new TEvVDiskLeaderVDiskConnected(peer.VDiskId, peer.RemoteRunGuid,
+                ctx.Send(Skeleton, NActors::NewEvent<TEvVDiskLeaderVDiskConnected>(peer.VDiskId, peer.RemoteRunGuid,
                     peer.ConnectionEpoch, peer.StateSeq, peer.State, peer.ConnectionCookie));
             }
         }
@@ -512,7 +512,7 @@ class TVDiskLeaderElectionParticipant : public TActorBootstrapped<TVDiskLeaderEl
         Y_ABORT_UNLESS(LeaderHasQuorum);
         SendLeaderQuorumChanged(ctx);
         BroadcastHeartbeat(ctx);
-        ctx.Schedule(Settings.HeartbeatInterval, new TEvVDiskLeaderHeartbeat(LeaderEpoch));
+        ctx.Schedule(Settings.HeartbeatInterval, NActors::NewEvent<TEvVDiskLeaderHeartbeat>(LeaderEpoch));
     }
 
     void UpdateLeaderQuorum(const TActorContext& ctx) {
@@ -538,7 +538,7 @@ class TVDiskLeaderElectionParticipant : public TActorBootstrapped<TVDiskLeaderEl
         peer.LeaderConnected = false;
         peer.LeaseDeadline = {};
         peer.OutstandingHeartbeats.clear();
-        ctx.Send(Skeleton, new TEvVDiskLeaderVDiskDisconnected(peer.VDiskId, peer.RemoteRunGuid,
+        ctx.Send(Skeleton, NActors::NewEvent<TEvVDiskLeaderVDiskDisconnected>(peer.VDiskId, peer.RemoteRunGuid,
             peer.ConnectionEpoch));
         UpdateLeaderQuorum(ctx);
     }
@@ -606,7 +606,7 @@ class TVDiskLeaderElectionParticipant : public TActorBootstrapped<TVDiskLeaderEl
         record.SetLeaderRunGuid(token.LeaderRunGuid);
         record.MutableState()->CopyFrom(State);
         record.SetStateSeq(StateSeq);
-        ctx.Send(peer->ActorId, new TEvVDiskLeaderPeerSend(std::move(event)));
+        ctx.Send(peer->ActorId, NActors::NewEvent<TEvVDiskLeaderPeerSend>(std::move(event)));
     }
 
     bool AcceptRemoteHeartbeat(const NKikimrBlobStorage::TEvVDiskLeaderElectionHeartbeat& record,
@@ -630,7 +630,7 @@ class TVDiskLeaderElectionParticipant : public TActorBootstrapped<TVDiskLeaderEl
             if (RemovedRemoteLeader && RemovedRemoteLeader->Token == token) {
                 RemovedRemoteLeader.reset();
             }
-            ctx.Send(Skeleton, new TEvVDiskLeaderElected(token));
+            ctx.Send(Skeleton, NActors::NewEvent<TEvVDiskLeaderElected>(token));
         } else {
             RemoteLeader->PeerActorId = peerActorId;
             RemoteLeader->ConnectionEpoch = connectionEpoch;
@@ -648,7 +648,7 @@ class TVDiskLeaderElectionParticipant : public TActorBootstrapped<TVDiskLeaderEl
                 connected.push_back(VDiskIDFromVDiskID(id));
             }
             RemoteLeader->QuorumEpoch = snapshot.GetQuorumEpoch();
-            ctx.Send(Skeleton, new TEvVDiskLeaderQuorumChanged(token, snapshot.GetQuorumEpoch(),
+            ctx.Send(Skeleton, NActors::NewEvent<TEvVDiskLeaderQuorumChanged>(token, snapshot.GetQuorumEpoch(),
                 std::move(connected), snapshot.GetHasQuorum()));
         }
         if (!same) {
@@ -669,7 +669,7 @@ class TVDiskLeaderElectionParticipant : public TActorBootstrapped<TVDiskLeaderEl
         if (auto* peer = FindPeer(source)) {
             if (peer->Connected && peer->RemoteRunGuid != record.GetRunGuid()) {
                 peer->RunGuidProbeAfterEpoch = peer->ConnectionEpoch;
-                ctx.Send(peer->ActorId, new TEvVDiskLeaderPeerReset(peer->ConnectionEpoch));
+                ctx.Send(peer->ActorId, NActors::NewEvent<TEvVDiskLeaderPeerReset>(peer->ConnectionEpoch));
             }
             peer->IncomingActorId = ev->Sender;
             peer->IncomingRunGuid = record.GetRunGuid();
@@ -817,7 +817,7 @@ class TVDiskLeaderElectionParticipant : public TActorBootstrapped<TVDiskLeaderEl
         }
         if (peer->RunGuidProbeAfterEpoch) {
             if (ev->Get()->ConnectionEpoch <= *peer->RunGuidProbeAfterEpoch) {
-                ctx.Send(peer->ActorId, new TEvVDiskLeaderPeerReset(ev->Get()->ConnectionEpoch));
+                ctx.Send(peer->ActorId, NActors::NewEvent<TEvVDiskLeaderPeerReset>(ev->Get()->ConnectionEpoch));
                 return;
             }
             if (peer->IncomingRunGuid != ev->Get()->RunGuid) {
@@ -829,7 +829,7 @@ class TVDiskLeaderElectionParticipant : public TActorBootstrapped<TVDiskLeaderEl
             peer->RunGuidProbeAfterEpoch = std::nullopt;
         } else if (peer->IncomingRunGuid && peer->IncomingRunGuid != ev->Get()->RunGuid) {
             peer->RunGuidProbeAfterEpoch = ev->Get()->ConnectionEpoch;
-            ctx.Send(peer->ActorId, new TEvVDiskLeaderPeerReset(ev->Get()->ConnectionEpoch));
+            ctx.Send(peer->ActorId, NActors::NewEvent<TEvVDiskLeaderPeerReset>(ev->Get()->ConnectionEpoch));
             return;
         }
         peer->Connected = true;
@@ -919,11 +919,11 @@ class TVDiskLeaderElectionParticipant : public TActorBootstrapped<TVDiskLeaderEl
         peer.State = record.GetState();
         if (added) {
             peer.LeaderConnected = true;
-            ctx.Send(Skeleton, new TEvVDiskLeaderVDiskConnected(peer.VDiskId, peer.RemoteRunGuid,
+            ctx.Send(Skeleton, NActors::NewEvent<TEvVDiskLeaderVDiskConnected>(peer.VDiskId, peer.RemoteRunGuid,
                 peer.ConnectionEpoch, peer.StateSeq, peer.State, peer.ConnectionCookie));
             UpdateLeaderQuorum(ctx);
         } else if (changed) {
-            ctx.Send(Skeleton, new TEvVDiskLeaderVDiskStateChanged(peer.VDiskId, peer.RemoteRunGuid,
+            ctx.Send(Skeleton, NActors::NewEvent<TEvVDiskLeaderVDiskStateChanged>(peer.VDiskId, peer.RemoteRunGuid,
                 peer.ConnectionEpoch, peer.StateSeq, peer.State));
         }
     }
@@ -961,7 +961,7 @@ class TVDiskLeaderElectionParticipant : public TActorBootstrapped<TVDiskLeaderEl
         }
         peer->StateSeq = record.GetStateSeq();
         peer->State = record.GetState();
-        ctx.Send(Skeleton, new TEvVDiskLeaderVDiskStateChanged(peer->VDiskId, peer->RemoteRunGuid,
+        ctx.Send(Skeleton, NActors::NewEvent<TEvVDiskLeaderVDiskStateChanged>(peer->VDiskId, peer->RemoteRunGuid,
             peer->ConnectionEpoch, peer->StateSeq, peer->State));
     }
 
@@ -1037,7 +1037,7 @@ class TVDiskLeaderElectionParticipant : public TActorBootstrapped<TVDiskLeaderEl
             if (!peer.Connected || !peer.LeaderConnected || now < peer.LeaseDeadline) {
                 continue;
             }
-            ctx.Send(peer.ActorId, new TEvVDiskLeaderPeerReset(peer.ConnectionEpoch));
+            ctx.Send(peer.ActorId, NActors::NewEvent<TEvVDiskLeaderPeerReset>(peer.ConnectionEpoch));
             DisconnectPeer(peer, ctx);
             if (!Leader) {
                 break;
@@ -1045,7 +1045,7 @@ class TVDiskLeaderElectionParticipant : public TActorBootstrapped<TVDiskLeaderEl
         }
         if (Leader) {
             BroadcastHeartbeat(ctx);
-            ctx.Schedule(Settings.HeartbeatInterval, new TEvVDiskLeaderHeartbeat(LeaderEpoch));
+            ctx.Schedule(Settings.HeartbeatInterval, NActors::NewEvent<TEvVDiskLeaderHeartbeat>(LeaderEpoch));
         }
     }
 
@@ -1081,7 +1081,7 @@ class TVDiskLeaderElectionParticipant : public TActorBootstrapped<TVDiskLeaderEl
         StateSeq = ev->Get()->StateSeq;
         State = std::move(ev->Get()->State);
         for (const auto& peer : Peers) {
-            ctx.Send(peer.ActorId, new TEvVDiskLeaderUpdateState(StateSeq, State));
+            ctx.Send(peer.ActorId, NActors::NewEvent<TEvVDiskLeaderUpdateState>(StateSeq, State));
         }
         if (!IsEligible()) {
             StepDown(NKikimrBlobStorage::TEvVDiskLeaderElectionLeaderRemoved::STEP_DOWN,
@@ -1090,7 +1090,7 @@ class TVDiskLeaderElectionParticipant : public TActorBootstrapped<TVDiskLeaderEl
             return;
         }
         if (Leader) {
-            ctx.Send(Skeleton, new TEvVDiskLeaderVDiskStateChanged(SelfVDiskId, RunGuid, LeaderEpoch,
+            ctx.Send(Skeleton, NActors::NewEvent<TEvVDiskLeaderVDiskStateChanged>(SelfVDiskId, RunGuid, LeaderEpoch,
                 StateSeq, State));
         } else {
             SendStateReport(ctx);

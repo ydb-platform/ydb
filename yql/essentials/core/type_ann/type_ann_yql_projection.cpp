@@ -1,5 +1,6 @@
 #include "type_ann_yql_projection.h"
 #include "type_ann_sql.h"
+#include "type_ann_yql_group_by.h"
 #include "type_ann_yql_without.h"
 
 #include <yql/essentials/core/yql_opt_utils.h>
@@ -10,6 +11,15 @@
 namespace NYql::NTypeAnnImpl {
 
 namespace {
+
+bool CheckYqlQualifiedStar(const TExprNode& star, THashSet<TStringBuf>& seen, TExprContext& ctx) {
+    if (!seen.insert(star.Head().Content()).second) {
+        ctx.AddError(TIssue(ctx.GetPosition(star.Pos()),
+            TStringBuilder() << "Unable to use twice same qualified asterisk. Invalid source: " << star.Head().Content()));
+        return false;
+    }
+    return true;
+}
 
 TMaybe<TString> BoundStarAlias(const TExprNode& item, bool explicitMetadata) {
     if (explicitMetadata && item.ChildrenSize() == 4) {
@@ -34,7 +44,7 @@ void AddInputColumns(const TInput& input, const TUsingColumns& keys, TProjection
     const auto add = [&](TStringBuf name, TStringBuf physicalName) {
         TString member = MakeAliasedColumn(input.Alias, physicalName);
         const auto* key = input.Priority == TInput::Current && !keys.empty() ? FindUsingColumn(keys, name, input.Alias, physicalName) : nullptr;
-        const auto [it, inserted] = scope.Columns.try_emplace(member, TInputColumn{.Source = &input, .LogicalName = TString(name), .Type = input.Type->FindItemType(physicalName), .UsingGroup = key});
+        const auto [it, inserted] = scope.Columns.try_emplace(member, TInputColumn{.SourceAlias = input.Alias, .Priority = input.Priority, .LogicalName = TString(name), .Type = input.Type->FindItemType(physicalName), .UsingGroup = key});
         if (inserted && key) {
             scope.KeyMembers[key].push_back(std::move(member));
         }
@@ -113,6 +123,95 @@ TStarProjection CollectStarProjection(const TExprNode& item, const TProjectionIn
     return star;
 }
 
+bool CollectGroupedStarColumns(const TExprNode& groups, const TExprNode& result, const TInputs& inputs,
+                               const TUsingColumns& usingColumns, TProjectionInputs& projectionInputs,
+                               TVector<TStarProjection>& stars, TExprContext& ctx) {
+    const TStringBuf singleSource = inputs.size() == 1 ? TStringBuf(inputs.front().Alias) : TStringBuf{};
+    const auto grouped = CollectYqlGroupedColumns(groups, inputs, ctx);
+    if (!grouped) {
+        return false;
+    }
+    projectionInputs.IsJoin = inputs.size() > 1;
+    for (const auto& input : inputs) {
+        projectionInputs.CurrentAliases.insert(input.Alias);
+    }
+    for (const auto& [key, expr] : grouped->Columns) {
+        const auto& [name, source] = key;
+        const auto* usingColumn = source ? FindUsingColumn(usingColumns, name, source, name) : nullptr;
+        projectionInputs.Columns.emplace(MakeAliasedColumn(source, name),
+                                         TInputColumn{.SourceAlias = source, .Priority = TInput::Current, .LogicalName = name, .Type = nullptr, .UsingGroup = usingColumn, .GroupExpression = expr});
+    }
+    // Only grouped members may supply a shared key, in FROM order.
+    for (const auto& input : inputs) {
+        for (const auto& [key, expr] : grouped->Columns) {
+            const auto& [name, source] = key;
+            if (source != input.Alias) {
+                continue;
+            }
+            const auto member = MakeAliasedColumn(source, name);
+            if (const auto* usingColumn = projectionInputs.Columns.at(member).UsingGroup) {
+                projectionInputs.KeyMembers[usingColumn].push_back(member);
+            }
+        }
+    }
+    for (const auto& item : result.Children()) {
+        const auto& body = item->Tail().Tail();
+        if (!body.IsCallable({"YqlStar", "YqlQualifiedStar"})) {
+            continue;
+        }
+        auto& star = stars.emplace_back();
+        if (body.IsCallable("YqlQualifiedStar")) {
+            star.SourceAlias = TString(body.Head().Content());
+            if (!projectionInputs.CurrentAliases.contains(*star.SourceAlias)) {
+                ctx.AddError(TIssue(ctx.GetPosition(body.Pos()), TStringBuilder() << "Unknown correlation name: " << *star.SourceAlias));
+                return false;
+            }
+            if (!grouped->HasGroupingSets) {
+                ctx.AddError(TIssue(ctx.GetPosition(body.Pos()), TStringBuilder() << "Column " << *star.SourceAlias
+                    << ".* must either be a key column in GROUP BY or it should be used in aggregation function"));
+                return false;
+            }
+        }
+        for (const auto& [key, expr] : grouped->Columns) {
+            const auto& [name, source] = key;
+            if (!star.SourceAlias || *star.SourceAlias == singleSource || *star.SourceAlias == source) {
+                const auto member = MakeAliasedColumn(source, name);
+                star.Expansion.push_back({name, {member}, star.SourceAlias ? projectionInputs.Columns.at(member).UsingGroup : nullptr});
+            }
+        }
+    }
+    return true;
+}
+
+void CoalesceGroupedStarKeys(TVector<TStarProjection>& stars, const TProjectionInputs& scope, const TExcludedMembers& excluded) {
+    for (auto& star : stars) {
+        if (star.SourceAlias) {
+            continue;
+        }
+
+        THashSet<const TUsingColumn*> emitted;
+        for (auto& column : star.Expansion) {
+            if (column.Coalesce.empty()) {
+                continue;
+            }
+
+            const auto* key = scope.Columns.at(column.Coalesce.front()).UsingGroup;
+            if (!key) {
+                continue;
+            }
+
+            column.Coalesce.clear();
+            if (emitted.insert(key).second) {
+                for (const auto& member : scope.KeyMembers.at(key)) {
+                    if (!excluded.contains(member)) {
+                        column.Coalesce.push_back(member);
+                    }
+                }
+            }
+        }
+    }
+}
+
 // If a later source supplies an excluded name, keep that name in its first slot.
 void RestoreBareStarOrder(TStarProjection& star) {
     THashMap<TStringBuf, size_t> removedPositions;
@@ -153,7 +252,7 @@ TQualifiedKeys CollectQualifiedKeys(const TVector<TStarProjection>& stars, const
 
     for (auto& [key, reads] : keys) {
         std::ranges::stable_partition(reads, [&](const TString& member) {
-            return selected.contains(scope.Columns.at(member).Source->Alias);
+            return selected.contains(scope.Columns.at(member).SourceAlias);
         });
     }
 
@@ -239,8 +338,35 @@ void BuildStarValue(TExprNodeBuilder& lambda, const TVector<TString>& members) {
     coalesce.Seal();
 }
 
-TExprNode::TPtr MakeStarResultItem(const TStarProjectionColumn& column, const TStructExprType& rowType,
-                                   const TProjectionInputs& scope, TPositionHandle pos, TExprContext& ctx) {
+TExprNode::TPtr MakeStarResultItem(const TStarProjectionColumn& column, const TExprNode& itemNode,
+                                   const TProjectionInputs& scope, TExprContext& ctx) {
+    const auto pos = itemNode.Pos();
+    const auto* input = scope.Columns.FindPtr(column.Coalesce.front());
+    if (input && input->GroupExpression) {
+        auto value = input->GroupExpression;
+
+        if (column.Coalesce.size() > 1) {
+            TExprNode::TListType values;
+            for (const auto& member : column.Coalesce) {
+                values.push_back(scope.Columns.at(member).GroupExpression);
+            }
+
+            value = ctx.NewCallable(pos, "Coalesce", std::move(values));
+        }
+
+        // clang-format off
+        return ctx.Builder(pos)
+            .Callable("YqlResultItem")
+                .Atom(0, column.LogicalName)
+                .Add(1, itemNode.ChildPtr(1))
+                .Lambda(2)
+                    .Set(std::move(value))
+                .Seal()
+            .Seal()
+            .Build();
+        // clang-format on
+    }
+    const auto& rowType = *itemNode.Tail().Head().Head().GetTypeAnn()->Cast<TStructExprType>();
     TVector<const TItemExprType*> types;
     for (const auto& member : column.Coalesce) {
         // Fallback fields can belong to another star.
@@ -267,15 +393,14 @@ TExprNode::TListType ExpandStarItems(const TExprNode& result, const TVector<TSta
     TExprNode::TListType items;
     auto star = stars.begin();
     for (const auto& item : result.Children()) {
-        if (item->Head().IsAtom()) {
+        if (item->Head().IsAtom() && !item->Tail().Tail().IsCallable({"YqlStar", "YqlQualifiedStar"})) {
             items.push_back(item);
             continue;
         }
 
-        const auto* rowType = item->Tail().Head().Head().GetTypeAnn()->Cast<TStructExprType>();
         for (const auto& column : (star++)->Expansion) {
             if (!column.Coalesce.empty()) {
-                items.push_back(MakeStarResultItem(column, *rowType, scope, item->Pos(), ctx));
+                items.push_back(MakeStarResultItem(column, *item, scope, ctx));
             }
         }
     }
@@ -284,8 +409,14 @@ TExprNode::TListType ExpandStarItems(const TExprNode& result, const TVector<TSta
 }
 
 TExprNode::TPtr BuildProjectionSettings(const TExprNode& settings, const TExprNode& result, const TVector<TStarProjection>& stars,
-                                        const TProjectionInputs& scope, TExprContext& ctx) {
+                                        const TProjectionInputs& scope, bool grouped, TExprContext& ctx) {
     auto items = ExpandStarItems(result, stars, scope, ctx);
+    if (grouped) {
+        // Unbound items acquire projection order after their group references are resolved.
+        auto options = ReplaceSetting(settings, result.Pos(), "result", ctx.NewList(result.Pos(), std::move(items)), ctx);
+        options = RemoveSetting(*options, "projection_order", ctx);
+        return RemoveSetting(*options, "without", ctx);
+    }
     TExprNode::TListType names;
     for (const auto& item : items) {
         names.push_back(item->HeadPtr());
@@ -324,7 +455,7 @@ struct TStarInfo {
 };
 
 // Read aliases before binding, when even an empty qualified star still carries its source name.
-TMaybe<TStarInfo> InspectStarItems(const TExprNode& result, bool allowDuplicates, bool explicitMetadata, TExprContext& ctx) {
+TMaybe<TStarInfo> InspectStarItems(const TExprNode& result, bool allowDuplicates, bool grouped, bool explicitMetadata, TExprContext& ctx) {
     THashSet<TStringBuf> aliases;
     bool unbound = false;
     TStarInfo info;
@@ -332,14 +463,13 @@ TMaybe<TStarInfo> InspectStarItems(const TExprNode& result, bool allowDuplicates
         info.HasSynthetic |= IsYqlSyntheticResultItem(*item);
         const auto& lambda = item->Tail();
         if (item->Child(1)->IsCallable("Void")) {
-            unbound = true;
+            unbound = !grouped;
             const auto& body = lambda.Tail();
-            if (body.IsCallable("YqlQualifiedStar") && !allowDuplicates && !aliases.insert(body.Head().Content()).second) {
-                ctx.AddError(TIssue(ctx.GetPosition(body.Pos()),
-                                    TStringBuilder() << "Unable to use twice same qualified asterisk. Invalid source: " << body.Head().Content()));
+            info.Count += body.IsCallable({"YqlStar", "YqlQualifiedStar"});
+            if (body.IsCallable("YqlQualifiedStar") && !allowDuplicates && !CheckYqlQualifiedStar(body, aliases, ctx)) {
                 return Nothing();
             }
-        } else if (item->Head().IsList()) {
+        } else if (!grouped && item->Head().IsList()) {
             ++info.Count;
             info.HasBareStar |= !BoundStarAlias(*item, explicitMetadata);
         }
@@ -384,10 +514,11 @@ TMaybe<TExprNode::TPtr> RewriteYqlProjection(
     const TExprNode& result,
     const TInputs& inputs,
     const TUsingColumns& usingColumns,
-    TExprContext& ctx)
+    TExprContext& ctx,
+    const TExprNode* groups)
 {
     const bool explicitMetadata = HasSetting(settings, "explicit_star_metadata");
-    const auto info = InspectStarItems(result, HasSetting(settings, "allow_duplicate_columns"), explicitMetadata, ctx);
+    const auto info = InspectStarItems(result, HasSetting(settings, "allow_duplicate_columns"), groups != nullptr, explicitMetadata, ctx);
     if (!info) {
         return Nothing();
     }
@@ -402,15 +533,22 @@ TMaybe<TExprNode::TPtr> RewriteYqlProjection(
 
     // ANSI JOIN keeps the source-specific keys of qualified stars.
     const bool canCoalesceQualifiedStars = info->Count > 1 && !usingColumns.empty() && !ansiJoins;
-    if (!info->HasSynthetic && !without && !canCoalesceQualifiedStars && !hasExternalInput && !(info->HasBareStar && !usingColumns.empty())) {
+    if (!groups && !info->HasSynthetic && !without && !canCoalesceQualifiedStars && !hasExternalInput && !(info->HasBareStar && !usingColumns.empty())) {
         return TExprNode::TPtr{};
     }
 
-    const auto projectionInputs = CollectProjectionInputs(inputs, usingColumns);
+    TProjectionInputs projectionInputs;
     TVector<TStarProjection> stars(Reserve(info->Count));
-    for (const auto& item : result.Children()) {
-        if (item->Head().IsList()) {
-            stars.push_back(CollectStarProjection(*item, projectionInputs, explicitMetadata));
+    if (groups) {
+        if (!CollectGroupedStarColumns(*groups, result, inputs, usingColumns, projectionInputs, stars, ctx)) {
+            return Nothing();
+        }
+    } else {
+        projectionInputs = CollectProjectionInputs(inputs, usingColumns);
+        for (const auto& item : result.Children()) {
+            if (item->Head().IsList()) {
+                stars.push_back(CollectStarProjection(*item, projectionInputs, explicitMetadata));
+            }
         }
     }
 
@@ -420,6 +558,10 @@ TMaybe<TExprNode::TPtr> RewriteYqlProjection(
     }
 
     const bool changed = RewriteStarColumns(stars, projectionInputs, *excluded, canCoalesceQualifiedStars);
+
+    if (groups) {
+        CoalesceGroupedStarKeys(stars, projectionInputs, *excluded);
+    }
 
     // WITHOUT and USING can change the names reserved during the initial projection scan.
     if (info->HasSynthetic) {
@@ -432,12 +574,12 @@ TMaybe<TExprNode::TPtr> RewriteYqlProjection(
             }
         }
         if (auto renamed = AssignYqlSyntheticNames(result, std::move(starNames), ctx)) {
-            return BuildProjectionSettings(settings, *renamed, stars, projectionInputs, ctx);
+            return BuildProjectionSettings(settings, *renamed, stars, projectionInputs, groups != nullptr, ctx);
         }
     }
 
-    if (changed || hasExternalInput) {
-        return BuildProjectionSettings(settings, result, stars, projectionInputs, ctx);
+    if (groups || changed || hasExternalInput) {
+        return BuildProjectionSettings(settings, result, stars, projectionInputs, groups != nullptr, ctx);
     }
 
     return TExprNode::TPtr{};

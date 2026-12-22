@@ -47,36 +47,13 @@ TIntrusivePtr<IOperator> TInlineJoinFiltersRule::SimpleMatchAndApply(const TIntr
         return input;
     }
 
-    // Inner with empty keys - cross.
-    const bool isRealCrossJoin = join->JoinKind == "Cross" || (join->JoinKind == "Inner" && join->JoinKeys.Items().empty());
-    const bool usingBlockJoin = ctx.KqpCtx.Config->GetUseBlockHashJoin();
-    const bool usingBlockCrossJoin = usingBlockJoin && ctx.KqpCtx.Config->GetUseBlockHashJoinForCross();
-    const bool forceInlining = ctx.KqpCtx.Config->GetEnableInlineJoinFiltersAfterCBO();
-
-    // Do not inline filters for cross join, unless we force the inlining with a flag
-    if (isRealCrossJoin && usingBlockCrossJoin && !forceInlining) {
-        join->JoinKind = "Cross";
-        return join;
-    }
-
-    // We inline join filters in the following cases:
-    // - There implementation is a lookup join or reverse lookup join
-    // - There are no equi-join conditions in the join
-    // - We're not using BlockJoin, which supports join filters
-
-    // Lookup join is not supported for join filters.
-    const bool isLookupJoin = join->Props.JoinAlgo == EJoinAlgoType::LookupJoin || join->Props.JoinAlgo == EJoinAlgoType::LookupJoinReverse;
-    bool containsEquiJoinConditions = !join->JoinKeys.Items().empty();
-    for (const auto& f : join->JoinFilters) {
-        if (f.MaybeEquiJoinCondition()) {
-            containsEquiJoinConditions = true;
+    const bool supportsNativeFilters = CanUseBlockHashJoin(*join, ctx);
+    if (supportsNativeFilters && !ctx.KqpCtx.Config->GetEnableInlineJoinFiltersAfterCBO()) {
+        if (join->JoinKind == "Inner" && join->JoinKeys.Items().empty()) {
+            auto cross = MakeIntrusive<TOpJoin>(join->GetLeftInput(), join->GetRightInput(), join->Pos, "Cross", join->JoinKeys, join->JoinFilters);
+            cross->Props = join->Props;
+            return cross;
         }
-    }
-
-    const bool isFullJoin = join->JoinKind == "Full";
-    const bool supportsNativeFilters =
-        !isRealCrossJoin && !isFullJoin && usingBlockJoin && !isLookupJoin && containsEquiJoinConditions;
-    if (supportsNativeFilters && !forceInlining) {
         return input;
     }
 
@@ -95,6 +72,7 @@ TIntrusivePtr<IOperator> TInlineJoinFiltersRule::SimpleMatchAndApply(const TIntr
         return newFilter;
     }
 
+    const bool isFullJoin = join->JoinKind == "Full";
     if (join->JoinKind != "Left" && join->JoinKind != "LeftSemi" && join->JoinKind != "LeftOnly" && !isFullJoin) {
         Y_ENSURE(false, TStringBuilder() << "Join filter in unsupported join type: " << join->JoinKind);
         return input;
@@ -111,6 +89,9 @@ TIntrusivePtr<IOperator> TInlineJoinFiltersRule::SimpleMatchAndApply(const TIntr
     TOrderedIUs<> rightKeyColumns;
     if (isFullJoin) {
         rightKeyColumns = join->GetRightInput()->Props.Metadata->KeyColumns;
+        if (supportsNativeFilters && rightKeyColumns.Items().empty()) {
+            return input;
+        }
         Y_ENSURE(!rightKeyColumns.Items().empty(), "No right key columns when inlining full join filter");
     }
 

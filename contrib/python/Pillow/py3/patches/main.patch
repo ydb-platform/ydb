@@ -1,11 +1,14 @@
 --- a/PIL/__main__.py
 +++ b/PIL/__main__.py
-@@ -3 +3,7 @@ from .features import pilinfo
--pilinfo()
+@@ -4,4 +4,10 @@
+ 
+ from .features import pilinfo
+ 
+-pilinfo(supported_formats="--report" not in sys.argv)
 +
-+def main():
-+    pilinfo()
++def main() -> None:
++    pilinfo(supported_formats="--report" not in sys.argv)
 +
 +
-+if __name__ == '__main__':
++if __name__ == "__main__":
 +    main()

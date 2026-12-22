@@ -46,11 +46,11 @@ void TNodeWarden::Handle(NMon::TEvHttpInfo::TPtr &ev) {
             }
             RenderJsonGroupInfo(out, groupsIds);
         }
-        result = std::make_unique<NMon::TEvHttpInfoRes>(NMonitoring::HTTPOKJSON + out.Str(), 0,
+        result = NActors::MakeEventUnique<NMon::TEvHttpInfoRes>(NMonitoring::HTTPOKJSON + out.Str(), 0,
                 NMon::IEvHttpInfoRes::EContentType::Custom);
     } else {
         RenderWholePage(out);
-        result = std::make_unique<NMon::TEvHttpInfoRes>(out.Str());
+        result = NActors::MakeEventUnique<NMon::TEvHttpInfoRes>(out.Str());
     }
     Send(ev->Sender, result.release());
 }

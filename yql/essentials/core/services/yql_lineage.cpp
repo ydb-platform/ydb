@@ -983,6 +983,9 @@ private:
         if (auto itFlatten = flattenColumns.find(&node); itFlatten != flattenColumns.end()) {
             return it->second = itFlatten->second;
         }
+        // Discarding these bindings loses the source of nested member and computed expressions.
+        const TFieldsLineageMap emptyFlattenColumns(Allocator_.get());
+        const auto& nestedFlattenColumns = Ctx_.LineageSettings.FixFlattenColumns() ? flattenColumns : emptyFlattenColumns;
 
         if (node.IsCallable("Member")) {
             if (&node.Head() == arg && src && src->IsColumnBased()) {
@@ -1004,7 +1007,7 @@ private:
                 }
             }
 
-            auto inner = ScanExprLineage(node.Head(), arg, src, visited, TFieldsLineageMap(Allocator_.get()));
+            auto inner = ScanExprLineage(node.Head(), arg, src, visited, nestedFlattenColumns);
             if (!inner) {
                 return Nothing();
             }
@@ -1048,7 +1051,7 @@ private:
                 continue;
             }
 
-            auto inner = ScanExprLineage(*child, arg, src, visited, TFieldsLineageMap(Allocator_.get()));
+            auto inner = ScanExprLineage(*child, arg, src, visited, nestedFlattenColumns);
             if (!inner) {
                 return Nothing();
             }
@@ -1217,9 +1220,12 @@ private:
     const TExprNode* CollectFlattenChain(const TExprNode& body, const TExprNode& arg, const TLineage& innerLineage,
                                          TFieldsLineageMap& flattenColumns) {
         const TExprNode* value = &body;
+        // Later flatten inputs may refer to arguments bound by earlier stages.
+        const TFieldsLineageMap emptyFlattenColumns(Allocator_.get());
+        const auto& chainColumns = Ctx_.LineageSettings.FixFlattenColumns() ? flattenColumns : emptyFlattenColumns;
         while (value->IsCallable({"FlatMap", "OrderedFlatMap"})) {
             TNodeMap<TMaybe<TFieldsLineage>> visited;
-            auto res = ScanExprLineage(value->Head(), &arg, &innerLineage, visited, TFieldsLineageMap(Allocator_.get()));
+            auto res = ScanExprLineage(value->Head(), &arg, &innerLineage, visited, chainColumns);
             if (!res) {
                 TFieldsLineage all(Allocator_.get());
                 CollectAllItems(innerLineage, all.Items);

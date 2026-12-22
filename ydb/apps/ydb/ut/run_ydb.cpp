@@ -52,6 +52,8 @@ public:
             "YDB_CLIENT_CERT_KEY_FILE",
             "YDB_CLIENT_CERT_KEY_PASSWORD",
             "YDB_CLIENT_CERT_KEY_PASSWORD_FILE",
+            "YDB_ENCRYPTION_KEY",
+            "YDB_ENCRYPTION_KEY_FILE",
         };
         for (const TStringBuf var : varsToUnset) {
             if (!env.contains(TString{var})) {

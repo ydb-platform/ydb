@@ -99,9 +99,9 @@ void TSrcIdMetaInitializer::DoPrepare(NInitializer::IInitializerInput::TPtr cont
 
 namespace NKikimr::NPQ {
 
-void SetLocalSourceIdMetaPermissions(const TString& database, const NActors::TActorContext& ctx) {
+void SetLocalPartitionMappingTablePermissions(const TString& database, const NActors::TActorContext& ctx) {
     Ydb::Scheme::ModifyPermissionsRequest request;
-    request.set_path(database + "/" + LocalSourceIdMetaTablePath);
+    request.set_path(database + "/" + LocalPartitionMappingTablePath);
     request.set_clear_permissions(true);
     request.set_interrupt_inheritance(true);
     request.add_actions()->set_change_owner(NACLib::TSystemUsers::Metadata().GetUserSID());
@@ -129,20 +129,21 @@ void SetLocalSourceIdMetaPermissions(const TString& database, const NActors::TAc
     });
 }
 
-TString GetCreateLocalSourceIdMetaQuery() {
-    return TStringBuilder() << "--!syntax_v1\nCREATE TABLE IF NOT EXISTS `" << LocalSourceIdMetaTablePath << R"(` (
-        Hash Uint32,
+TString GetCreateLocalPartitionMappingTableQuery() {
+    return TStringBuilder() << "--!syntax_v1\nCREATE TABLE IF NOT EXISTS `" << LocalPartitionMappingTablePath << R"(` (
+        Hash Uint64,
         Topic Utf8,
-        SourceId Utf8,
+        ProducerId Utf8,
         Partition Uint32,
         CreateTime Uint64,
         AccessTime Uint64,
         SeqNo Uint64,
-        PRIMARY KEY (Hash, SourceId, Topic)
+        PRIMARY KEY (Hash, Topic, ProducerId)
     ) WITH (
         TTL = Interval("P16D") ON AccessTime AS MILLISECONDS,
         AUTO_PARTITIONING_BY_SIZE = ENABLED,
         AUTO_PARTITIONING_BY_LOAD = ENABLED,
+        AUTO_PARTITIONING_MIN_PARTITIONS_COUNT = 50,
         AUTO_PARTITIONING_MAX_PARTITIONS_COUNT = 1000
     );)";
 }

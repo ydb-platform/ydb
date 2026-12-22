@@ -1,0 +1,5 @@
+SELECT
+    ListHead(ListFromRange(first, after_last)) AS value
+FROM
+    Input
+;

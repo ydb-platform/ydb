@@ -1369,6 +1369,7 @@ public:
         auto snapMgrActorId = RegisterWithSameMailbox(snapMgr);
 
         auto ev = std::make_unique<TEvKqpSnapshot::TEvCreateSnapshotRequest>(QueryState->GetTableIdsForSnapshot(), QueryId, std::move(QueryState->Orbit));
+        ev->SessionId = SessionId;
         Send(snapMgrActorId, ev.release(), 0, 0, QueryState->AcquireSnapshotSpan.GetTraceId());
     }
 
@@ -2772,6 +2773,7 @@ public:
         if (QueryState->CompileResult) {
             auto invalidateEv = MakeHolder<TEvKqp::TEvCompileInvalidateRequest>(
                 QueryState->CompileResult->Uid, QueryState->PublishedEntry, Settings.DbCounters);
+            invalidateEv->GenericPlan = QueryState->CompileResult->GenericPlan;
 
             Send(MakeKqpCompileServiceID(SelfId().NodeId()), invalidateEv.Release());
         }
@@ -3149,6 +3151,7 @@ public:
             if (subquery->HasCompilation()) {
                 const auto& compilation = subquery->GetCompilation();
                 QueryState->CompileStats.FromCache &= compilation.GetFromCache();
+                QueryState->CompileStats.GenericPlanHit &= compilation.GetFromCache();
                 QueryState->CompileStats.DurationUs += compilation.GetDurationUs();
                 QueryState->CompileStats.CpuTimeUs += compilation.GetCpuTimeUs();
             }
@@ -3418,7 +3421,7 @@ public:
         }
         if (QueryState->CompileResult) {
             stats->Compilation.emplace();
-            stats->Compilation->FromCache = (QueryState->CompileStats.FromCache);
+            stats->Compilation->FromCache = QueryState->CompileStats.IsCacheHit();
             stats->Compilation->DurationUs = (QueryState->CompileStats.DurationUs);
             stats->Compilation->CpuTimeUs = (QueryState->CompileStats.CpuTimeUs);
             stats->Compilation->UsedNewRbo = QueryState->CompileResult->UsedNewRbo;

@@ -23,6 +23,7 @@ private:
     void PrintResponse(NDiscovery::TListEndpointsResult& result);
 
     bool OutputPilesInfo = false;
+    bool ShowDiscoveryLocation = false;
 };
 
 class TCommandWhoAmI : public TYdbSimpleCommand {

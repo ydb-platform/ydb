@@ -1,0 +1,6 @@
+SELECT
+    AsDict(AsTuple(0L, EvaluateExpr(Unwrap(ListConcat(ListReplicate('abcdefghijklmno', 8u))) || 'abcdefgh'))) AS dictionary,
+    0L AS key
+FROM
+    Input
+;

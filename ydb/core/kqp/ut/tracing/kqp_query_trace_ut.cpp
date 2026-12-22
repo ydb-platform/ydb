@@ -1,3 +1,5 @@
+#include <ydb/core/kqp/common/compilation/events.h>
+#include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
 #include <ydb/core/kqp/tracing/test_util/kqp_trace_test_helpers.h>
 #include <ydb/core/kqp/tracing/kqp_query_rendering.h>
@@ -920,6 +922,107 @@ Y_UNIT_TEST_SUITE(TKqpQueryTrace) {
             UNIT_ASSERT_VALUES_EQUAL(it->parent_span_id(), wait->parent_span_id());
             UNIT_ASSERT_VALUES_EQUAL(FindAttribute(*it, NKqp::ParentRelationAttribute)->value().string_value(), NKqp::SpawnRelation);
         }
+    }
+
+    Y_UNIT_TEST_QUAD(GenericPlanHitSkipsStageProgramBuild, NewRbo, CompileCacheV2) {
+        auto settings = ExternalTracingSettings();
+        settings.SetUseRealThreads(false);
+        auto* config = settings.AppConfig.MutableTableServiceConfig();
+        config->SetEnableNewRBO(true);
+        config->SetEnableFallbackToYqlOptimizer(true);
+        config->SetEnableFallbackOnRowTables(!NewRbo);
+        config->SetCompileMaxActiveRequests(2);
+        settings.FeatureFlags.SetEnableCompileCacheV2(CompileCacheV2);
+        settings.FeatureFlags.SetEnableFdwTempTableCache(true);
+        NKqp::TKikimrRunner kikimr(settings);
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        RegisterUploader(runtime);
+        auto client = kikimr.GetQueryClient();
+        const auto dir = runtime.WaitFuture(kikimr.GetSchemeClient().MakeDirectory("/Root/_temp"));
+        UNIT_ASSERT_C(dir.IsSuccess(), dir.GetIssues().ToString());
+        const auto tx = NYdb::NQuery::TTxControl::BeginTx().CommitTx();
+        auto path = [](ui32 table) -> TString { return TStringBuilder() << "`/Root/_temp/tmp_" << table << "`"; };
+        for (ui32 table : {17, 93, 42}) {
+            const auto create = runtime.WaitFuture(client.ExecuteQuery("CREATE TABLE " + path(table) + " (id Uint32 NOT NULL, PRIMARY KEY (id))",
+                NYdb::NQuery::TTxControl::NoTx()));
+            UNIT_ASSERT_C(create.IsSuccess(), create.GetIssues().ToString());
+            const auto write = runtime.WaitFuture(client.ExecuteQuery(TStringBuilder() << "UPSERT INTO " << path(table) << " (id) VALUES (" << table << "u)", tx));
+            UNIT_ASSERT_C(write.IsSuccess(), write.GetIssues().ToString());
+        }
+        const TString firstTrace = "00-17171717171717171717171717171717-1717171717171717-01";
+        const TString secondTrace = "00-93939393939393939393939393939393-9393939393939393-01";
+        auto read = [&](ui32 table, const TString& traceparent) {
+            // Both requests bind `__ydb_bind/0` to their own table and share the text after the pragma.
+            const TString sql = TStringBuilder() << NKqp::BindTables({TStringBuilder() << "/Root/_temp/tmp_" << table})
+                << "SELECT id FROM " << NKqp::BoundTable(0);
+            return client.ExecuteQuery(sql, tx, NYdb::NQuery::TExecuteQuerySettings()
+                .TraceParent(traceparent).StatsMode(NYdb::NQuery::EStatsMode::Basic));
+        };
+
+        // Hold the first plan before publication until the second request has looked it up.
+        NActors::TBlockEvents<NKqp::TEvKqp::TEvCompileResponse> blocked(runtime, [](const auto& ev) {
+            return bool(ev->Get()->CapturedGenericPlan);
+        });
+        auto first = read(17, firstTrace);
+        runtime.WaitFor("captured generic plan", [&] { return !blocked.empty(); }, TDuration::Seconds(30));
+        const auto secondParent = NWilson::TTraceId::FromTraceparentHeader(secondTrace);
+        const TString secondId(static_cast<const char*>(secondParent.GetTraceIdPtr()), secondParent.GetTraceIdSize());
+        bool lookedUp = false;
+        const auto observer = runtime.AddObserver<NWilson::TEvWilson>([&](auto& ev) {
+            const auto& span = ev->Get()->Span;
+            lookedUp |= span.trace_id() == secondId && span.name() == "Lookup generic plan";
+        });
+        THashSet<TActorId> cacheRecipients;
+        const auto responses = runtime.AddObserver<NKqp::TEvKqp::TEvCompileResponse>([&](auto& ev) {
+            if (ev->Get()->Stats.GenericPlanHit) {
+                UNIT_ASSERT(!ev->Get()->Stats.FromCache);
+                UNIT_ASSERT(!ev->Get()->CheckTableVersions);
+                cacheRecipients.insert(ev->Recipient);
+            }
+        });
+        const auto navigates = runtime.AddObserver<TEvTxProxySchemeCache::TEvNavigateKeySet>([&](auto& ev) {
+            UNIT_ASSERT_C(!cacheRecipients.contains(ev->Sender), "Generic plan hit rechecked freshly loaded metadata");
+        });
+        auto second = read(93, secondTrace);
+        runtime.WaitFor("concurrent generic plan lookup", [&] { return lookedUp; }, TDuration::Seconds(30));
+        blocked.Stop().Unblock();
+
+        auto check = [&](auto future, ui32 table, const TString& traceparent, bool reuse) {
+            const auto result = runtime.WaitFuture(future);
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            UNIT_ASSERT(result.GetStats());
+            const auto compilation = result.GetStats()->GetCompilation();
+            UNIT_ASSERT(compilation);
+            UNIT_ASSERT_VALUES_EQUAL(compilation->IsFromCache(), reuse);
+            auto rows = result.GetResultSetParser(0);
+            UNIT_ASSERT(rows.TryNextRow());
+            UNIT_ASSERT_VALUES_EQUAL(rows.ColumnParser(0).GetUint32(), table);
+            // A reused plan is bound without the optimizer and the explain builder.
+            const auto trace = kikimr.RunCall([&] {
+                return reuse ? WaitForExternalTrace(runtime, traceparent, {"Compile query"})
+                             : WaitForExternalTrace(runtime, traceparent, {"Compile query", "Compile physical query", "Build explain plan"});
+            });
+            const auto* hit = FindAttribute(*FindSpan(trace, "Compile query"), "ydb.compile.generic_plan_hit");
+            UNIT_ASSERT_VALUES_EQUAL_C(hit && hit->value().bool_value(), reuse, trace.PrintTraces());
+            UNIT_ASSERT_VALUES_EQUAL_C(FindSpan(trace, "Compile physical query") != nullptr, !reuse, trace.PrintTraces());
+            // Optimizer fallback must keep the original reservation for the waiting compiler.
+            UNIT_ASSERT_VALUES_EQUAL_C(std::ranges::count_if(trace.Spans, [](const auto& span) {
+                return span.name() == "Lookup generic plan";
+            }), 1, trace.PrintTraces());
+            if (!reuse) {
+                UNIT_ASSERT_VALUES_EQUAL_C(std::ranges::count_if(trace.Spans, [](const auto& span) {
+                    return span.name() == "Set up compilation";
+                }), NewRbo ? 1 : 2, trace.PrintTraces());
+            }
+        };
+        // The second request found the plan under construction and waited for it inside the compiler.
+        check(first, 17, firstTrace, false);
+        check(second, 93, secondTrace, true);
+        UNIT_ASSERT(!cacheRecipients.empty());
+
+        // A published plan is reused for the third table without the optimizer.
+        const TString thirdTrace = "00-42424242424242424242424242424242-4242424242424242-01";
+        check(read(42, thirdTrace), 42, thirdTrace, true);
     }
 
     Y_UNIT_TEST_TWIN(CompilerPhasesAtProductionLevel, NewRbo) {
@@ -2184,6 +2287,7 @@ Y_UNIT_TEST_SUITE(TKqpQueryTrace) {
                 if (ev->GetTypeRewrite() == NLongTxService::TEvLongTxService::TEvAcquireReadSnapshot::EventType
                         && ev->Sender == snapshotManager) {
                     UNIT_ASSERT(ev->TraceId == snapshotParent);
+                    UNIT_ASSERT_VALUES_EQUAL(ev->Get<NLongTxService::TEvLongTxService::TEvAcquireReadSnapshot>()->SessionId, sessionId);
                     snapshotForwarded = true;
                 }
                 if (!blockedSnapshot && ev->GetTypeRewrite() == NKqp::TEvKqpSnapshot::TEvCreateSnapshotResponse::EventType) {

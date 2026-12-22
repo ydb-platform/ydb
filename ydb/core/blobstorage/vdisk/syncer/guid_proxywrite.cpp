@@ -27,7 +27,7 @@ namespace NKikimr {
                                  const NKikimrBlobStorage::TEvVSyncGuidResult &record) override {
             // all checks are passed
             Y_VERIFY_S(record.GetStatus() == NKikimrProto::OK, VCtx->VDiskLogPrefix);
-            ctx.Send(NotifyId, new TEvVDiskGuidWritten(TargetVDiskId, Guid, State));
+            ctx.Send(NotifyId, NActors::NewEvent<TEvVDiskGuidWritten>(TargetVDiskId, Guid, State));
         }
 
     public:

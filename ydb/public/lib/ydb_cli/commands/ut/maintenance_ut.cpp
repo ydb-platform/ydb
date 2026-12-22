@@ -59,6 +59,7 @@ public:
     std::atomic<int> ListCalls = 0;
     bool Pending = false;
     bool SecondPending = false;
+    bool OmitFirstDryRunGroup = false;
     bool MultipleNodes = false;
     bool FailCompletion = false;
     bool EmptyUid = false;
@@ -108,6 +109,10 @@ public:
         std::lock_guard lock(Mutex);
         CreatedTaskRequest = *request;
         auto result = TaskState(Pending);
+        // CMS may return only the permissions it would grant, omitting pending groups.
+        if (OmitFirstDryRunGroup && request->task_options().dry_run() && result.action_group_states_size()) {
+            result.mutable_action_group_states()->DeleteSubrange(0, 1);
+        }
         if (EmptyUid) {
             result.clear_task_uid();
         } else if (ReturnedTaskId) {
@@ -220,6 +225,8 @@ private:
                     state->set_details("Too many unavailable nodes");
                 } else {
                     state->set_status(ActionState::ACTION_STATUS_PERFORMED);
+                    state->mutable_deadline()->set_seconds(4102444800LL);
+                    state->mutable_deadline()->set_nanos(123000000);
                     auto* uid = state->mutable_action_uid();
                     uid->set_task_uid(result.task_uid());
                     uid->set_group_id(TStringBuilder() << "group-" << groupIdx);
@@ -259,7 +266,7 @@ private:
     CompleteActionRequest Completed;
 };
 
-int RunCommand(TVector<TString> args, int port = 0) {
+int RunCommand(TVector<TString> args, int port = 0, bool assumeYes = true) {
     args.insert(args.begin(), "ydb");
     TVector<char*> argv;
     for (auto& arg : args) {
@@ -270,8 +277,11 @@ int RunCommand(TVector<TString> args, int port = 0) {
     config.Address = TStringBuilder() << "127.0.0.1:" << port;
     config.EnableSsl = false;
     config.SkipDiscovery = true;
+    config.AssumeYes = assumeYes;
     TClientCommandTree root("ydb");
-    root.AddCommand(NMaintenance::MakeMaintenanceCommand());
+    auto maintenance = NMaintenance::MakeMaintenanceCommand();
+    maintenance->PropagateFlags({.Dangerous = true});
+    root.AddCommand(std::move(maintenance));
     auto node = std::make_unique<TClientCommandTree>("node");
     NMaintenance::AddNodeCommands(*node);
     root.AddCommand(std::move(node));
@@ -279,23 +289,52 @@ int RunCommand(TVector<TString> args, int port = 0) {
     return root.ValidateAndRun(config);
 }
 
-TString CommandOutput(TVector<TString> args, int port) {
-    auto redirect = [](const TFile& file) {
+struct TCapturedOutput {
+    TString Output;
+    TString Hints;
+};
+
+template <typename TRun>
+TCapturedOutput CaptureCommand(TRun run) {
+    auto redirect = [](const TFile& file, int fd) {
         TFileHandle handle(file.GetHandle());
         Y_DEFER { handle.Release(); };
-        UNIT_ASSERT(handle.Duplicate2Posix(1) != -1);
+        UNIT_ASSERT(handle.Duplicate2Posix(fd) != -1);
     };
     Cout.Flush();
-    TFile saved = Duplicate(stdout);
-    TTempFileHandle captured;
+    Cerr.Flush();
+    TFile savedOut = Duplicate(stdout);
+    TFile savedErr = Duplicate(stderr);
+    TTempFileHandle out;
+    TTempFileHandle err;
     Y_DEFER {
         Cout.Flush();
-        redirect(saved);
+        Cerr.Flush();
+        redirect(savedOut, 1);
+        redirect(savedErr, 2);
     };
-    redirect(captured);
-    UNIT_ASSERT_VALUES_EQUAL(RunCommand(std::move(args), port), EXIT_SUCCESS);
+    redirect(out, 1);
+    redirect(err, 2);
+    const int result = run();
     Cout.Flush();
-    return TFileInput(captured.Name()).ReadAll();
+    Cerr.Flush();
+    auto hints = TFileInput(err.Name()).ReadAll();
+    UNIT_ASSERT_VALUES_EQUAL_C(result, EXIT_SUCCESS, hints);
+    return {TFileInput(out.Name()).ReadAll(), std::move(hints)};
+}
+
+TCapturedOutput RunAndCapture(TVector<TString> args, int port, bool assumeYes = true) {
+    return CaptureCommand([&] { return RunCommand(std::move(args), port, assumeYes); });
+}
+
+TString CommandOutput(TVector<TString> args, int port) {
+    return RunAndCapture(std::move(args), port).Output;
+}
+
+void AssertDryRunRow(TStringBuf output, TStringBuf target, TStringBuf expected) {
+    const auto pos = output.find(target);
+    UNIT_ASSERT_C(pos != TStringBuf::npos, output);
+    UNIT_ASSERT_C(output.SubStr(pos).Before('\n').Contains(expected), output);
 }
 
 class TMockServer {
@@ -346,20 +385,7 @@ Y_UNIT_TEST_SUITE(MaintenanceCli) {
         TClientCommand::TConfig config(args.size(), argv.data());
         TClientCommandTree root("custom-server");
         root.AddCommand(std::make_unique<TEmbeddedYdbClientCommand>());
-        auto redirect = [](const TFile& file) {
-            TFileHandle handle(file.GetHandle());
-            Y_DEFER { handle.Release(); };
-            UNIT_ASSERT(handle.Duplicate2Posix(2) != -1);
-        };
-        Cerr.Flush();
-        TFile saved = Duplicate(stderr);
-        TTempFileHandle captured;
-        Y_DEFER { redirect(saved); };
-        redirect(captured);
-        const int result = root.Process(config);
-        Cerr.Flush();
-        const auto hint = TFileInput(captured.Name()).ReadAll();
-        UNIT_ASSERT_VALUES_EQUAL_C(result, EXIT_SUCCESS, hint);
+        const auto hint = CaptureCommand([&] { return root.Process(config); }).Hints;
         UNIT_ASSERT_STRING_CONTAINS(hint, "./custom-server client -e " + endpoint);
         UNIT_ASSERT_STRING_CONTAINS(hint, "--token-file " + TString(tokenFile.Name()));
         UNIT_ASSERT(!hint.Contains("mock-token"));
@@ -482,10 +508,13 @@ Y_UNIT_TEST_SUITE(MaintenanceCli) {
     Y_UNIT_TEST(DisksGetOneGroupPerPathByDefault) {
         TMockServer server;
         server.Start();
-        UNIT_ASSERT_VALUES_EQUAL(RunCommand(
+        const auto result = RunAndCapture(
             {"maintenance", "lock", "pdisk", "--host", "host-01", "--duration", "1h", "/dev/disk/a", "/dev/disk/b"},
-            server.Port), EXIT_SUCCESS);
+            server.Port);
         const auto request = server.Service.CreatedTask();
+        const TString id(request.task_options().task_uid());
+        UNIT_ASSERT_STRING_CONTAINS(result.Hints, "complete " + id + " --action-id action-0-0");
+        UNIT_ASSERT(!result.Hints.Contains("--host"));
         UNIT_ASSERT(!request.task_options().task_uid().empty());
         UNIT_ASSERT_VALUES_EQUAL(request.action_groups_size(), 2);
         for (const auto& group : request.action_groups()) {
@@ -516,14 +545,42 @@ Y_UNIT_TEST_SUITE(MaintenanceCli) {
     Y_UNIT_TEST(DryRunDoesNotAdvertiseARealPermission) {
         TMockServer server;
         server.Start();
-        const auto output = CommandOutput(
-            {"maintenance", "lock", "host", "host-01", "--duration", "30m", "--dry-run"}, server.Port);
+        const auto [output, hints] = RunAndCapture(
+            {"maintenance", "lock", "host", "host-01", "--duration", "30m", "--dry-run"}, server.Port, /* assumeYes */ false);
         const auto request = server.Service.CreatedTask();
         UNIT_ASSERT(request.task_options().dry_run());
         UNIT_ASSERT_STRING_CONTAINS(output, "Dry run");
+        AssertDryRunRow(output, "host host-01", "WOULD BE GRANTED");
+        UNIT_ASSERT(!output.Contains("PERFORMED"));
+        UNIT_ASSERT(!output.Contains("ACTION ID"));
+        UNIT_ASSERT(!hints.Contains("admin cluster maintenance"));
         UNIT_ASSERT(!output.Contains(request.task_options().task_uid()));
         UNIT_ASSERT(!output.Contains("action-0-0"));
         UNIT_ASSERT_VALUES_EQUAL(server.Service.RefreshCalls.load(), 0);
+    }
+
+    Y_UNIT_TEST(DryRunMatchesPartialResponseByTargetNotPosition) {
+        TMockServer server;
+        server.Service.OmitFirstDryRunGroup = true;
+        server.Service.MultipleNodes = true;
+        server.Start();
+        const auto output = RunAndCapture({"maintenance", "lock", "host", "test-host", "second-host",
+            "--node-type", "dynamic", "--duration", "1h", "--dry-run"}, server.Port, /* assumeYes */ false).Output;
+        AssertDryRunRow(output, "node 42", "NOT GRANTED");
+        AssertDryRunRow(output, "node 43", "WOULD BE GRANTED");
+        UNIT_ASSERT_VALUES_EQUAL(server.Service.CreateCalls.load(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(server.Service.GetCalls.load(), 0);
+    }
+
+    Y_UNIT_TEST(DryRunDoesNotLoseTargetsWhenNoPermissionIsReturned) {
+        TMockServer server;
+        server.Service.Invalid = EInvalidResponse::NoActions;
+        server.Start();
+        const auto [output, hints] = RunAndCapture({"maintenance", "lock", "pdisk", "--host", "host-01",
+            "/dev/disk/a", "/dev/disk/b", "--require-all", "--duration", "1h", "--dry-run"}, server.Port, /* assumeYes */ false);
+        AssertDryRunRow(output, "host-01:/dev/disk/a", "NOT GRANTED");
+        AssertDryRunRow(output, "host-01:/dev/disk/b", "NOT GRANTED");
+        UNIT_ASSERT(!hints.Contains("admin cluster maintenance"));
     }
 
     Y_UNIT_TEST(HostLockResolvesOnlyMatchingNodes) {
@@ -644,12 +701,16 @@ Y_UNIT_TEST_SUITE(MaintenanceCli) {
         TMockServer server;
         server.Service.SecondPending = true;
         server.Start();
-        const auto output = CommandOutput(
+        const auto [output, hints] = RunAndCapture(
             {"maintenance", "lock", "host", "host-01", "host-02", "host-03", "--duration", "1h"}, server.Port);
         UNIT_ASSERT_STRING_CONTAINS(output, "PERFORMED");
         UNIT_ASSERT_STRING_CONTAINS(output, "PENDING");
         const auto task = server.Service.CreatedTask();
         const TString id(task.task_options().task_uid());
+        UNIT_ASSERT_STRING_CONTAINS(hints, "ydb admin cluster maintenance complete " + id + " --host host-01");
+        UNIT_ASSERT_STRING_CONTAINS(hints, "ydb admin cluster maintenance refresh " + id);
+        UNIT_ASSERT_STRING_CONTAINS(hints, "ydb admin cluster maintenance drop " + id);
+        UNIT_ASSERT(!hints.Contains("--host host-02"));
         UNIT_ASSERT_VALUES_EQUAL(task.action_groups_size(), 3);
         UNIT_ASSERT_EXCEPTION_CONTAINS(RunCommand(
             {"maintenance", "complete", id, "--host", "host-01", "--host", "host-02"}, server.Port),
@@ -693,7 +754,7 @@ Y_UNIT_TEST_SUITE(MaintenanceCli) {
         UNIT_ASSERT_VALUES_EQUAL(server.Discovery.Calls.load(), 1);
         UNIT_ASSERT_VALUES_EQUAL(server.Service.ListedUser(), "me@builtin");
         UNIT_ASSERT_VALUES_EQUAL(server.Service.GetCalls.load(), 2);
-        for (const auto* value : {"task-a", "host host-01", "PERFORMED", "2100-01-01", "task-b", "node 42", "PENDING"}) {
+        for (const auto* value : {"task-a", "host host-01", "PERFORMED", "2100-01-01 00:00:00", "task-b", "node 42", "PENDING"}) {
             UNIT_ASSERT_STRING_CONTAINS(output, value);
         }
         UNIT_ASSERT_VALUES_EQUAL(RunCommand({"maintenance", "list", "--user", "ops"}, server.Port), EXIT_SUCCESS);
@@ -718,12 +779,22 @@ Y_UNIT_TEST_SUITE(MaintenanceCli) {
         UNIT_ASSERT_STRING_CONTAINS(output, "PENDING");
         const TString id(server.Service.CreatedTask().task_options().task_uid());
         UNIT_ASSERT_VALUES_EQUAL(server.Service.GetCalls.load(), 0);
-        const auto details = CommandOutput({"maintenance", "get", id}, server.Port);
-        UNIT_ASSERT_STRING_CONTAINS(details, "PENDING");
-        UNIT_ASSERT_STRING_CONTAINS(details, "Too many unavailable nodes");
+        const auto details = RunAndCapture({"maintenance", "get", id}, server.Port);
+        UNIT_ASSERT_STRING_CONTAINS(details.Output, "PENDING");
+        UNIT_ASSERT_STRING_CONTAINS(details.Output, "Details:");
+        UNIT_ASSERT_STRING_CONTAINS(details.Output, "node 17 [DISABLED_NODES_LIMIT_REACHED]: Too many unavailable nodes");
+        UNIT_ASSERT_STRING_CONTAINS(details.Hints, "maintenance refresh " + id);
+        UNIT_ASSERT_STRING_CONTAINS(details.Hints, "maintenance drop " + id);
+        UNIT_ASSERT(!details.Hints.Contains("maintenance complete"));
         UNIT_ASSERT_VALUES_EQUAL(server.Service.RefreshCalls.load(), 0);
-        const auto refreshed = CommandOutput({"maintenance", "refresh", id}, server.Port);
-        UNIT_ASSERT_STRING_CONTAINS(refreshed, "PERFORMED");
+        const auto refreshed = RunAndCapture({"maintenance", "refresh", id}, server.Port);
+        UNIT_ASSERT_STRING_CONTAINS(refreshed.Output, "PERFORMED");
+        UNIT_ASSERT_STRING_CONTAINS(refreshed.Output, "DEADLINE (UTC)");
+        UNIT_ASSERT_STRING_CONTAINS(refreshed.Output, "2100-01-01 00:00:00");
+        UNIT_ASSERT(!refreshed.Output.Contains(".123"));
+        UNIT_ASSERT_STRING_CONTAINS(refreshed.Hints, "maintenance complete " + id + " --node 17");
+        UNIT_ASSERT_STRING_CONTAINS(refreshed.Hints, "maintenance drop " + id);
+        UNIT_ASSERT(!refreshed.Hints.Contains("maintenance refresh"));
         UNIT_ASSERT_VALUES_EQUAL(server.Service.RefreshCalls.load(), 1);
         UNIT_ASSERT_VALUES_EQUAL(server.Service.GetCalls.load(), 1);
     }

@@ -89,7 +89,7 @@ TString ShellQuoteCommandArgument(TStringBuf argument) {
 #endif
 }
 
-TString TaskCommand(const TClientCommand::TConfig& config, TStringBuf command, TStringBuf taskId) {
+TString TaskCommand(const TClientCommand::TConfig& config, TStringBuf command, TStringBuf taskId, TStringBuf selector = {}) {
     TStringBuilder hint;
     hint << ShellQuoteCommandArgument(config.InitialArgV[0]);
     if (config.IsEmbeddedClient) {
@@ -100,9 +100,17 @@ TString TaskCommand(const TClientCommand::TConfig& config, TStringBuf command, T
     }
     hint << " admin cluster maintenance " << command;
     if (taskId.StartsWith('-')) {
-        hint << " --";
+        // After "--" even the selector would be parsed as a positional argument.
+        if (selector) {
+            hint << ' ' << selector;
+        }
+        hint << " -- " << ShellQuoteCommandArgument(taskId);
+    } else {
+        hint << ' ' << ShellQuoteCommandArgument(taskId);
+        if (selector) {
+            hint << ' ' << selector;
+        }
     }
-    hint << ' ' << ShellQuoteCommandArgument(taskId);
     return hint;
 }
 
@@ -160,30 +168,121 @@ TStringBuf ActionName(EActionType type) {
     Y_UNREACHABLE();
 }
 
-void PrintTask(TStringBuf taskId, const TGroups& groups, bool dryRun = false) {
-    TPrettyTable table({"ACTION ID", "ACTION", "TARGET", "STATE", "DEADLINE", "REASON", "DETAILS"},
-        TPrettyTableConfig().WithoutRowDelimiters());
+TString DeadlineUtc(const TActionState& state) {
+    return state.Deadline ? state.Deadline->FormatGmTime("%Y-%m-%d %H:%M:%S") : "-";
+}
+
+void PrintDetails(const TGroups& groups) {
+    bool first = true;
     for (const auto& group : groups) {
         for (const auto& state : group) {
-            auto& row = table.AddRow();
-            row.Column(0, dryRun || state.ActionUid.ActionId.empty() ? "-" : state.ActionUid.ActionId);
-            row.Column(1, ActionName(state.Action.Type)).Column(2, ScopeLabel(state.Action.Scope));
-            row.Column(3, ToString(state.Status));
-            if (!dryRun && state.Deadline) {
-                row.Column(4, ToString(*state.Deadline));
+            const bool hasReason = state.Reason != EActionReason::UNSPECIFIED && state.Reason != EActionReason::OK;
+            if (!hasReason && state.Details.empty()) {
+                continue;
             }
-            if (state.Reason != EActionReason::UNSPECIFIED && state.Reason != EActionReason::OK) {
-                row.Column(5, ToString(state.Reason));
+            if (first) {
+                Cout << Endl << "Details:" << Endl;
+                first = false;
             }
-            row.Column(6, state.Details);
+            Cout << "  " << ScopeLabel(state.Action.Scope);
+            if (hasReason) {
+                Cout << " [" << ToString(state.Reason) << "]";
+            }
+            if (!state.Details.empty()) {
+                Cout << ": " << state.Details;
+            }
+            Cout << Endl;
         }
     }
-    if (dryRun) {
-        Cout << "Dry run: no task was created and no permissions were granted." << Endl;
-    } else {
-        Cout << "Task: " << taskId << Endl;
+}
+
+void PrintDryRun(const TVector<TActionScope>& targets, const TGroups& groups) {
+    // CMS can reorder actions and omit denied ones in a dry run. Keep the
+    // requested order and only report grants explicitly returned by CMS.
+    THashSet<TString> granted;
+    for (const auto& group : groups) {
+        for (const auto& state : group) {
+            if (state.Status == EActionStatus::PERFORMED) {
+                granted.insert(ScopeLabel(state.Action.Scope));
+            }
+        }
     }
-    Cout << table;
+    TPrettyTable table({"TARGET", "RESULT"}, TPrettyTableConfig().WithoutRowDelimiters());
+    for (const auto& target : targets) {
+        const auto label = ScopeLabel(target);
+        table.AddRow().Column(0, label).Column(1, granted.contains(label) ? "WOULD BE GRANTED" : "NOT GRANTED");
+    }
+    Cout << "Dry run: no task was created and no permissions were granted." << Endl << table;
+    PrintDetails(groups);
+}
+
+TString CompleteSelector(const TActionState& state, bool ambiguous) {
+    if (!ambiguous) {
+        if (const auto* node = std::get_if<ui32>(&state.Action.Scope)) {
+            return TStringBuilder() << "--node " << *node;
+        }
+        if (const auto* host = std::get_if<std::string>(&state.Action.Scope)) {
+            return TStringBuilder() << "--host " << ShellQuoteCommandArgument(*host);
+        }
+    }
+    return TStringBuilder() << "--action-id " << ShellQuoteCommandArgument(state.ActionUid.ActionId);
+}
+
+void PrintTask(const TClientCommand::TConfig& config, TStringBuf taskId, const TGroups& groups) {
+    TPrettyTable table({"ACTION ID", "ACTION", "TARGET", "STATE", "DEADLINE (UTC)"},
+        TPrettyTableConfig().WithoutRowDelimiters());
+    const TActionState* example = nullptr;
+    size_t granted = 0;
+    bool ambiguous = false;
+    bool pending = false;
+    for (const auto& group : groups) {
+        for (const auto& state : group) {
+            const auto& uid = state.ActionUid;
+            const auto label = ScopeLabel(state.Action.Scope);
+            table.AddRow().Column(0, uid.ActionId.empty() ? "-" : uid.ActionId)
+                .Column(1, ActionName(state.Action.Type)).Column(2, label)
+                .Column(3, ToString(state.Status)).Column(4, DeadlineUtc(state));
+            if (state.Action.Type != EActionType::Lock) {
+                continue;
+            }
+            if (state.Status == EActionStatus::PENDING) {
+                pending = true;
+            } else if (state.Status == EActionStatus::PERFORMED && !uid.ActionId.empty() && taskId == uid.TaskUid) {
+                ++granted;
+                if (!example) {
+                    example = &state;
+                } else if (ScopeLabel(example->Action.Scope) == label) {
+                    ambiguous = true;
+                }
+            }
+        }
+    }
+    Cout << "Task: " << taskId << Endl << table;
+    PrintDetails(groups);
+    Cout.Flush();
+
+    if (pending) {
+        Cerr << "To retry pending requests, run:" << Endl
+             << "  " << TaskCommand(config, "refresh", taskId) << Endl;
+    }
+    if (example) {
+        if (granted == 1) {
+            Cerr << "To release the granted permission, run:" << Endl;
+        } else {
+            Cerr << "To release one permission, for example for " << ScopeLabel(example->Action.Scope) << ", run:" << Endl;
+        }
+        Cerr << "  " << TaskCommand(config, "complete", taskId, CompleteSelector(*example, ambiguous)) << Endl;
+    }
+    if (pending || granted) {
+        Cerr << "To close the entire task";
+        if (granted) {
+            Cerr << (pending ? ", release all permissions" : " and release all permissions");
+        }
+        if (pending) {
+            Cerr << (granted ? " and cancel pending requests" : " and cancel all pending requests");
+        }
+        Cerr << ", run:" << Endl << "  " << TaskCommand(config, "drop", taskId) << Endl;
+    }
 }
 
 TDuration RetryDelay(const TMaintenanceTaskResult& result) {
@@ -347,6 +446,10 @@ public:
         }
     }
 
+    bool Prompt(TConfig& config) override {
+        return Options.DryRun || TMaintenanceCommand::Prompt(config);
+    }
+
     int Run(TConfig& config) override {
         const TDuration timeout = RequestTimeout();
         auto driver = CreateDriver(config);
@@ -359,7 +462,11 @@ public:
             groups[RequireAll ? 0 : i].push_back({EActionType::Lock, Targets[i], Duration});
         }
         const auto result = CreateTask(client, Options, groups, timeout, config);
-        PrintTask(result.GetTaskUid(), result.GetActionGroupStates(), Options.DryRun);
+        if (Options.DryRun) {
+            PrintDryRun(Targets, result.GetActionGroupStates());
+        } else {
+            PrintTask(config, result.GetTaskUid(), result.GetActionGroupStates());
+        }
         return EXIT_SUCCESS;
     }
 
@@ -451,7 +558,7 @@ public:
             for (const auto& group : task.GetActionGroupStates()) {
                 for (const auto& state : group) {
                     table.AddRow().Column(0, id).Column(1, ScopeLabel(state.Action.Scope))
-                        .Column(2, ToString(state.Status)).Column(3, state.Deadline ? ToString(*state.Deadline) : "-");
+                        .Column(2, ToString(state.Status)).Column(3, DeadlineUtc(state));
                 }
             }
         }
@@ -474,6 +581,9 @@ public:
 
     void Config(TConfig& config) override {
         TMaintenanceCommand::Config(config);
+        if (Command == ETaskCommand::Get || Command == ETaskCommand::Refresh) {
+            config.ConnectionHintArgs.emplace();
+        }
         config.SetFreeArgsNum(1);
         SetFreeArgTitle(0, "TASK", "Maintenance task ID");
         if (Command == ETaskCommand::Complete) {
@@ -524,7 +634,7 @@ public:
         TMaintenanceClient client(driver);
         switch (Command) {
             case ETaskCommand::Get:
-                PrintTask(TaskId, GetTask(client, TaskId, timeout).GetActionGroupStates());
+                PrintTask(config, TaskId, GetTask(client, TaskId, timeout).GetActionGroupStates());
                 return EXIT_SUCCESS;
             case ETaskCommand::Refresh: {
                 auto result = RefreshTask(client, TaskId, timeout);
@@ -536,7 +646,7 @@ public:
                     })) {
                     result = GetTask(client, TaskId, timeout);
                 }
-                PrintTask(TaskId, result.GetActionGroupStates());
+                PrintTask(config, TaskId, result.GetActionGroupStates());
                 return EXIT_SUCCESS;
             }
             case ETaskCommand::Complete:

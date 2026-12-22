@@ -366,7 +366,8 @@ namespace NActors {
                     ? ExtractCurrentStackTrace()
                     : TString();
                 auto wrapped = IEventHandle::CreateUnique(originalRecipient, sender,
-                    NActors::NewEvent<TEvForwardSubscribeSession>(ev.release(), activityIndex, eventTypeName, stackTrace),
+                    NActors::NewEvent<TEvForwardSubscribeSession>(
+                        TAutoPtr<IEventHandle>(ev.release()), activityIndex, eventTypeName, stackTrace),
                     flags, cookie, forwardOnNondelivery, std::move(traceId));
                 wrapped->Rewrite(TEvForwardSubscribeSession::EventType, recipient);
                 ev = std::move(wrapped);

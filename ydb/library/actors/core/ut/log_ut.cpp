@@ -138,24 +138,24 @@ namespace {
             if (logEvent->StructuredMessage.Defined()) {
                 structuredMessage = logEvent->StructuredMessage.GetRef();
             }
-            Runtime.Send(IEventHandle::Create(LoggerActor, {},
-                NActors::NewEvent<TEvLog>(
+            Runtime.Send(new IEventHandle{LoggerActor, {},
+                new TEvLog(
                     static_cast<EPriority>(logEvent->Level.ToPrio()),
                     logEvent->Component,
                     logEvent->FileName,
                     logEvent->LineNumber,
                     logEvent->Line,
                     std::move(structuredMessage),
-                    ts)),
+                    ts)},
                 senderNodeIndex, viaActorSystem);
         }
 
         void WriteLog() {
-            Runtime.Send(IEventHandle::Create(LoggerActor, {}, NActors::NewEvent<TEvLog>(TInstant::Zero(), TLevel{EPrio::Emerg}, 0, "foo")));
+            Runtime.Send(new IEventHandle{LoggerActor, {}, new TEvLog(TInstant::Zero(), TLevel{EPrio::Emerg}, 0, "foo")});
         }
 
         void WriteLog(TInstant ts, EPrio prio = EPrio::Emerg, TString msg = "foo") {
-            Runtime.Send(IEventHandle::Create(LoggerActor, {}, NActors::NewEvent<TEvLog>(ts, TLevel{prio}, 0, msg)));
+            Runtime.Send(new IEventHandle{LoggerActor, {}, new TEvLog(ts, TLevel{prio}, 0, msg)});
         }
 
         void FlushLogBuffer() {

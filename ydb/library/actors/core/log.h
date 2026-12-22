@@ -342,10 +342,10 @@ namespace NActors {
     {
         const NLog::TSettings *mSettings = ctx.LoggerSettings();
         TLoggerActor::Throttle(*mSettings);
-        ctx.Send(IEventHandle::Create(
+        ctx.Send(new IEventHandle(
             mSettings->LoggerActorId,
             TActorId(),
-            NActors::NewEvent<NLog::TEvLog>(
+            new NLog::TEvLog(
                 mPriority,
                 mComponent,
                 fileName,
@@ -366,10 +366,10 @@ namespace NActors {
     {
         const NLog::TSettings *mSettings = ctx.LoggerSettings();
         TLoggerActor::Throttle(*mSettings);
-        ctx.Send(IEventHandle::Create(
+        ctx.Send(new IEventHandle(
             mSettings->LoggerActorId,
             TActorId(),
-            NActors::NewEvent<NLog::TEvLog>(
+            new NLog::TEvLog(
                 mPriority,
                 mComponent,
                 fileName,

@@ -901,12 +901,12 @@ Y_UNIT_TEST_SUITE(TSchemeShardSplitBySizeTest) {
         TestDescribeResult(DescribePath(runtime, "/MyRoot/Table", true),
                            {NLs::PartitionKeys({"A", ""})});
 
-        // Clear the override (no field in the POST = inherit the node value);
-        // the next stats wave must merge both shards into one.
+        // Clear the override (an empty value = inherit the node value); the
+        // next stats wave must merge both shards into one.
         const auto clear = SendSchemeShardMonRequest(
             runtime, TTestTxConfig::SchemeShard,
             "/app?TabletID=" + ToString(TTestTxConfig::SchemeShard)
-                + "&Page=DatabaseSettings&Action=ChangeDatabaseSettings",
+                + "&Page=DatabaseSettings&Action=ChangeDatabaseSettings&MergeBySizeEnabled=",
             HTTP_METHOD_POST).Body;
         UNIT_ASSERT_C(clear.Contains("DatabaseSettings"), "expected redirect");
 
@@ -2495,9 +2495,9 @@ Y_UNIT_TEST_SUITE(TSchemeShardSplitByLoad) {
         TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/Table", true, true),
                            {NLs::PartitionCount(1)});
 
-        // Clear the override; the same load must now split the table up to
-        // MaxPartitionsCount.
-        UNIT_ASSERT_C(postSettings(TString()).Contains("DatabaseSettings"), "expected redirect");
+        // Clear the override (an empty value = inherit); the same load must
+        // now split the table up to MaxPartitionsCount.
+        UNIT_ASSERT_C(postSettings("SplitByLoadEnabled=").Contains("DatabaseSettings"), "expected redirect");
 
         SplitByLoad(
             runtime,

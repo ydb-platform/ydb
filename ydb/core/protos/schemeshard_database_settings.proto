@@ -9,6 +9,8 @@ message TSplitMergeSettings {
     optional bool MergeBySizeEnabled = 2;
     optional int64 MergeByLoadMinUptimeSec = 3;
     optional int64 MergeByLoadMinLowLoadDurationSec = 4;
+    // The bound on how many shards a single merge action may combine.
+    optional int64 MaxShardsToMerge = 5;
 }
 
 // Per-database settings. Two instances exist: the stored one persisted in

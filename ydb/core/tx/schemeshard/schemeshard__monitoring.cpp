@@ -20,6 +20,7 @@
 
 #include <algorithm>
 #include <util/string/cast.h>
+#include <util/string/strip.h>
 
 #include <format>
 
@@ -1361,6 +1362,40 @@ private:
         }
     }
 
+    // Feature flags as seen by this schemeshard, rendered from the shared
+    // registry: the config field name, the member value and the discipline.
+    void OutputFeatureFlagsSection(TStringStream& str) const {
+        HTML(str) {
+            TAG(TH3) { str << "Feature flags:"; }
+            str << "<p>As seen by this schemeshard. Live flags are refreshed on every "
+                   "config delivery (a reload suffices); boot-only flags are baked at "
+                   "tablet start and marked restart required.</p>";
+            TABLE_SORTABLE_CLASS("table") {
+                TABLEHEAD() {
+                    TABLER() {
+                        TABLEH() { str << "Flag"; }
+                        TABLEH() { str << "Value"; }
+                        TABLEH() { str << "Discipline"; }
+                    }
+                    str << "\n";
+                }
+                for (const auto& desc : FeatureFlagRegistry) {
+                    TABLER() {
+                        TABLED() { str << desc.ConfigName; }
+                        TABLED() { str << (Self->*desc.Member ? 1 : 0); }
+                        TABLED() {
+                            if (desc.BootOnly) {
+                                str << "Boot-only (restart required)";
+                            } else {
+                                str << "Live (config reload)";
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // BaseSettings tab: base values before any database-level overrides —
     // node-level ICB controls, config values and feature flags.
     void OutputBaseSettingsPage(TStringStream& str) const {
@@ -1395,6 +1430,8 @@ private:
                 {"DisableForceShardSplit", &Self->SplitSettingsICBControls.DisableForceShardSplit},
                 {"EnableSplitMergeFairScheduling", &Self->SplitSettingsICBControls.EnableSplitMergeFairScheduling},
                 {"MergeBySizeEnabled", &Self->SplitSettingsICBControls.MergeBySizeEnabled},
+                {"MaxShardsToMerge", &Self->SplitSettingsICBControls.MaxShardsToMerge},
+                {"SplitMergeInFlightLimit", &Self->SplitSettingsICBControls.SplitMergeInFlightLimit},
             }, &Self->LastConfigView.GetSchemeShardControls());
 
             OutputControlSection(str, "ICB controls: Backup/S3", {
@@ -1416,6 +1453,8 @@ private:
                 {"MaxIncrementalRestoreStageDurationSeconds", &Self->IncrementalRestoreSettings.MaxIncrementalRestoreStageDurationSeconds},
             }, &Self->LastConfigView.GetSchemeShardControls());
 
+            OutputFeatureFlagsSection(str);
+
             TAG(TH3) { str << "Config-derived values:"; }
             str << "<p>Console config (SchemeShardConfig section) as last delivered to this "
                    "node. Set values are config-sourced: CONFIG_DATABASE for a dedicated "
@@ -1436,6 +1475,11 @@ private:
                 const auto& schemeShardConfig = Self->LastConfigView.GetSchemeShardConfig();
                 const auto* configDescriptor = schemeShardConfig.GetDescriptor();
                 const auto* configReflection = schemeShardConfig.GetReflection();
+                // the main database of the root schemeshard is never
+                // serverless; on a tenant schemeshard the only subdomain is
+                // serverless iff its resources come from a foreign domain
+                const auto mainSubDomain = Self->SubDomains.FindPtr(Self->RootPathId());
+                const bool serverless = mainSubDomain && Self->IsServerlessDomain(*mainSubDomain);
                 for (int i = 0; i < configDescriptor->field_count(); ++i) {
                     const auto* field = configDescriptor->field(i);
                     if (field->is_repeated()
@@ -1446,24 +1490,37 @@ private:
                         continue; // unset: compiled-in default in force
                     }
                     TString value;
-                    if (field->cpp_type() == google::protobuf::FieldDescriptor::CPPTYPE_BOOL) {
-                        value = ToString(configReflection->GetBool(schemeShardConfig, field) ? 1 : 0);
-                    } else if (field->cpp_type() == google::protobuf::FieldDescriptor::CPPTYPE_STRING) {
-                        // never render raw strings into HTML
-                        value = EncodeHtmlPcdata(configReflection->GetString(schemeShardConfig, field));
-                    } else if (field->type() == google::protobuf::FieldDescriptor::TYPE_UINT64) {
-                        value = ToString(configReflection->GetUInt64(schemeShardConfig, field));
-                    } else {
-                        value = ToString(configReflection->GetInt64(schemeShardConfig, field));
+                    switch (field->cpp_type()) {
+                        case google::protobuf::FieldDescriptor::CPPTYPE_BOOL:
+                            value = ToString(configReflection->GetBool(schemeShardConfig, field) ? 1 : 0);
+                            break;
+                        case google::protobuf::FieldDescriptor::CPPTYPE_STRING:
+                            // never render raw strings into HTML
+                            value = EncodeHtmlPcdata(configReflection->GetString(schemeShardConfig, field));
+                            break;
+                        case google::protobuf::FieldDescriptor::CPPTYPE_UINT64:
+                            value = ToString(configReflection->GetUInt64(schemeShardConfig, field));
+                            break;
+                        case google::protobuf::FieldDescriptor::CPPTYPE_INT64:
+                            value = ToString(configReflection->GetInt64(schemeShardConfig, field));
+                            break;
+                        case google::protobuf::FieldDescriptor::CPPTYPE_UINT32:
+                            value = ToString(configReflection->GetUInt32(schemeShardConfig, field));
+                            break;
+                        case google::protobuf::FieldDescriptor::CPPTYPE_INT32:
+                            value = ToString(configReflection->GetInt32(schemeShardConfig, field));
+                            break;
+                        default:
+                            continue; // not a rendered scalar kind
                     }
                     TABLER() {
                         TABLED() { str << field->name(); }
                         TABLED() { str << value; }
                         TABLED() {
-                            if (Self->IsDomainSchemeShard) {
-                                // Serverless: the config belongs to the shared
-                                // database's nodes; a database-scoped
-                                // redefinition is not applicable.
+                            if (serverless) {
+                                // The config belongs to the shared database's
+                                // nodes; a database-scoped redefinition is not
+                                // applicable.
                                 str << ToString(ESplitMergeSettingSource::CONFIG) << " ("
                                     << ToString(ESplitMergeSettingSource::CONFIG_DATABASE) << ": n/a)";
                             } else {
@@ -1547,13 +1604,21 @@ private:
                     return ToString(effective.MergeByLoadMinUptimeSec);
                 case ESplitMergeSetting::MergeByLoadMinLowLoadDurationSec:
                     return ToString(effective.MergeByLoadMinLowLoadDurationSec);
+                case ESplitMergeSetting::MaxShardsToMerge:
+                    return ToString(effective.MaxShardsToMerge);
             }
             return TString();
         };
 
         HTML(str) {
             TAG(TH4) { str << "Split/merge settings:"; }
-            if (Self->IsDomainSchemeShard) {
+            if (!AppData()->FeatureFlags.GetEnableDatabaseLevelSettings()
+                && subDomainInfo->GetDatabaseSettings().HasSplitMergeSettings()) {
+                str << "<p class='text-warning'>The EnableDatabaseLevelSettings feature flag is off:"
+                       " stored overrides are kept but not applied — effective values come from"
+                       " the node-level settings.</p>";
+            }
+            if (Self->IsServerlessDomain(subDomainInfo)) {
                 str << "<p class='text-muted'>This is a serverless database: it is served by the "
                        "shared database's nodes, so a config redefinition is not applicable "
                        "here (CONFIG_DATABASE: n/a).</p>";
@@ -2710,15 +2775,27 @@ private:
                 {"MergeBySizeEnabled", {0, 1}},
                 {"MergeByLoadMinUptimeSec", {0, 4ll * 1000 * 1000 * 1000}},
                 {"MergeByLoadMinLowLoadDurationSec", {0, 4ll * 1000 * 1000 * 1000}},
+                {"MaxShardsToMerge", {2, 100000}},
             };
-            // Tri-state parse of each field: empty = inherit, unparsable/
-            // negative/out-of-range = error, else = override. Only bool and
-            // int64 are admissible: a future uint/enum/string member must be
-            // decided here, not coerced through SetInt64.
+            // Tri-state parse of each field: absent = keep the stored value,
+            // empty = inherit (clear the override), unparsable/negative/
+            // out-of-range = error, else = override. Only bool and int64 are
+            // admissible: a future uint/enum/string member must be decided
+            // here, not coerced through SetInt64.
+            for (int i = 0; i < descriptor->field_count(); ++i) {
+                if (params.NumOfValues(descriptor->field(i)->name()) > 1) {
+                    SendBadRequest(TStringBuilder() << "Duplicate field: " << descriptor->field(i)->name(), ctx);
+                    return;
+                }
+            }
             for (int i = 0; i < descriptor->field_count(); ++i) {
                 const auto* field = descriptor->field(i);
-                const auto& raw = params.Get(field->name());
+                if (params.NumOfValues(field->name()) == 0) {
+                    continue; // absent from the request: unchanged
+                }
+                const TString raw = StripString(params.Get(field->name()));
                 if (raw.empty()) {
+                    reflection->ClearField(&splitMerge, field);
                     continue;
                 }
                 i64 value = 0;
@@ -2752,7 +2829,6 @@ private:
                 reflection->SetInt64(&splitMerge, field, value);
             }
 
-            const auto& oldSettings = (*subDomainInfo)->GetDatabaseSettings();
             YDB_LOG_NOTICE_CTX(ctx, "ChangeDatabaseSettings",
                 {"pathId", pathId},
                 {"oldValue", oldSettings.ShortUtf8DebugString()},

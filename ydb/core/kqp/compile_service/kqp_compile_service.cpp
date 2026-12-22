@@ -14,6 +14,7 @@
 #include <ydb/library/wilson_ids/wilson.h>
 #include <ydb/core/cms/console/events/console.h>
 #include <ydb/core/cms/console/events/configs_dispatcher.h>
+#include <ydb/core/kqp/common/warmup/warmup.h>
 #include <ydb/core/kqp/counters/kqp_counters.h>
 #include <ydb/core/kqp/common/kqp_lwtrace_probes.h>
 #include <ydb/core/mind/tenant_pool.h>
@@ -259,13 +260,7 @@ public:
                 continue;
             }
 
-            auto queryIt = QueryIndex.find(it->Query);
-            Y_ENSURE(queryIt != QueryIndex.end());
-            queryIt->second.erase(it);
-            if (queryIt->second.empty()) {
-                QueryIndex.erase(queryIt);
-            }
-
+            RemoveFromIndex(it);
             auto request = std::move(*it);
             it = queue.Waiting.erase(it);
             if (cancelled) {
@@ -315,6 +310,22 @@ public:
         return result;
     }
 
+    TRequestsList FinishWarmup(bool isolateContexts, const TActorContext& ctx) {
+        for (auto it = Warmup.Waiting.begin(); it != Warmup.Waiting.end(); ++it) {
+            RemoveFromIndex(it);
+        }
+
+        // Only clients remain in the index. Keep a shared compilation running for them.
+        // An aborted worker still occupies its slot until its terminal response arrives.
+        for (const auto& [_, active] : ActiveRequests) {
+            if (active.CompileSettings.IsWarmupCompilation && GetJoinable(active, isolateContexts).empty()) {
+                ctx.Send(active.CompileActor, new TEvKqp::TEvAbortExecution(
+                    NYql::NDqProto::StatusIds::CANCELLED, "Compile cache warmup finished"));
+            }
+        }
+        return std::move(Warmup.Waiting);
+    }
+
     size_t Size() const {
         return Clients.Waiting.size() + Warmup.Waiting.size();
     }
@@ -342,6 +353,15 @@ public:
     }
 
 private:
+    void RemoveFromIndex(TRequestsIterator it) {
+        auto queryIt = QueryIndex.find(it->Query);
+        Y_ENSURE(queryIt != QueryIndex.end());
+        queryIt->second.erase(it);
+        if (queryIt->second.empty()) {
+            QueryIndex.erase(queryIt);
+        }
+    }
+
     TClassQueue& QueueFor(const TKqpCompileRequest& request) {
         return request.CompileSettings.IsWarmupCompilation ? Warmup : Clients;
     }
@@ -663,6 +683,7 @@ public:
 private:
     STFUNC(MainState) {
         switch (ev->GetTypeRewrite()) {
+            HFunc(TEvKqpWarmupComplete, Handle);
             HFunc(TEvKqp::TEvCompileRequest, Handle);
             HFunc(TEvKqp::TEvCompileResponse, Handle);
             HFunc(TEvKqp::TEvCompileInvalidateRequest, Handle);
@@ -1542,9 +1563,31 @@ private:
         return published.Record;
     }
 
+    void CancelQueuedWarmup(TKqpCompileRequest& request, const TActorContext& ctx) {
+        EndQueryTraceSpan(request.WaitSpan, Ydb::StatusIds::CANCELLED);
+        ReplyError(request.Sender, request.Uid, Ydb::StatusIds::CANCELLED,
+            {NYql::TIssue("Compile cache warmup finished")}, ctx, request.Cookie,
+            std::move(request.Orbit), std::move(request.CompileServiceSpan));
+    }
+
+    void Handle(TEvKqpWarmupComplete::TPtr&, const TActorContext& ctx) {
+        if (WarmupFinished) {
+            return;
+        }
+        WarmupFinished = true;
+        for (auto& request : Scheduler.Queries.FinishWarmup(CompileCacheV2, ctx)) {
+            CancelQueuedWarmup(request, ctx);
+        }
+        ProcessQueue(ctx);
+    }
+
     void EnqueueCompileRequest(TKqpCompileRequest&& compileRequest, const TActorContext& ctx) {
         compileRequest.WaitSpan = compileRequest.CompileServiceSpan.CreateChild(
             TComponentTracingLevels::TQueryProcessor::Detailed, "Wait for compiler", NWilson::EFlags::AUTO_END);
+        // PREPARE travels through a session and may arrive after the proxy opened the gate.
+        if (compileRequest.CompileSettings.IsWarmupCompilation && WarmupFinished) {
+            return CancelQueuedWarmup(compileRequest, ctx);
+        }
         auto overflow = Scheduler.Queries.Enqueue(std::move(compileRequest));
         if (overflow) {
             EndQueryTraceSpan(overflow->WaitSpan, Ydb::StatusIds::OVERLOADED);
@@ -1808,6 +1851,7 @@ private:
     THolder<IQueryReplayBackend> QueryReplayBackend;
 
     TCompileScheduler Scheduler;
+    bool WarmupFinished = false;
     TInstant ScheduledValidationDeadline = TInstant::Max();
     TSchedulerCookieHolder ValidationDeadlineCookie;
     std::shared_ptr<IQueryReplayBackendFactory> QueryReplayFactory;

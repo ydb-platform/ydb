@@ -1,14 +1,16 @@
 #include "columnshard_impl.h"
 
+#include <ydb/core/base/subdomain.h>
+
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::TX_COLUMNSHARD
 
 namespace NKikimr::NColumnShard {
 
 class TTxPersistSubDomainOutOfSpace: public NTabletFlatExecutor::TTransactionBase<TColumnShard> {
 public:
-    TTxPersistSubDomainOutOfSpace(TColumnShard* self, bool outOfSpace, bool smallBlobsQuotaExceeded)
+    TTxPersistSubDomainOutOfSpace(TColumnShard* self, ui64 spaceStatus, bool smallBlobsQuotaExceeded)
         : TTransactionBase(self)
-        , OutOfSpace(outOfSpace)
+        , SpaceStatus(spaceStatus)
         , SmallBlobsQuotaExceeded(smallBlobsQuotaExceeded)
     {
     }
@@ -20,9 +22,9 @@ public:
     bool Execute(TTransactionContext& txc, const TActorContext&) override {
         NIceDb::TNiceDb db(txc.DB);
 
-        if (Self->SpaceWatcher->SubDomainOutOfSpace != OutOfSpace) {
-            Schema::SaveSpecialValue(db, Schema::EValueIds::SubDomainOutOfSpace, ui64(OutOfSpace ? 1 : 0));
-            Self->SpaceWatcher->SubDomainOutOfSpace = OutOfSpace;
+        if (Self->SpaceWatcher->SubDomainSpaceStatus != SpaceStatus) {
+            Schema::SaveSpecialValue(db, Schema::EValueIds::SubDomainOutOfSpace, SpaceStatus);
+            Self->SpaceWatcher->SubDomainSpaceStatus = SpaceStatus;
         }
         if (Self->SpaceWatcher->SubDomainSmallBlobsQuotaExceeded != SmallBlobsQuotaExceeded) {
             Schema::SaveSpecialValue(db, Schema::EValueIds::SubDomainSmallBlobsQuotaExceeded, ui64(SmallBlobsQuotaExceeded ? 1 : 0));
@@ -37,7 +39,7 @@ public:
     }
 
 private:
-    const bool OutOfSpace;
+    const ui64 SpaceStatus;
     const bool SmallBlobsQuotaExceeded;
 };
 
@@ -104,10 +106,11 @@ void TColumnShard::Handle(TEvTxProxySchemeCache::TEvWatchNotifyUpdated::TPtr& ev
     YDB_LOG_DEBUG("",
         {"notifySubdomain", msg->PathId});
     const auto& domainState = msg->Result->GetPathDescription().GetDomainDescription().GetDomainState();
-    const bool outOfSpace = domainState.GetDiskQuotaExceeded();
-    const bool smallBlobsQuotaExceeded = domainState.GetSmallBlobsQuotaExceeded();
-
-    Execute(new TTxPersistSubDomainOutOfSpace(this, outOfSpace, smallBlobsQuotaExceeded), ctx);
+    const auto [quota, storage] = GetDatabaseSpaceErrors(domainState);
+    const ui64 spaceStatus = domainState.GetStorageSpaceExhausted() && !storage
+        ? TSpaceWatcher::LegacyOutOfSpace
+        : (quota ? TSpaceWatcher::DiskQuotaExceeded : 0) | (storage ? TSpaceWatcher::StorageSpaceExhausted : 0);
+    Execute(new TTxPersistSubDomainOutOfSpace(this, spaceStatus, domainState.GetSmallBlobsQuotaExceeded()), ctx);
 }
 
 void TColumnShard::Handle(TEvTxProxySchemeCache::TEvWatchNotifyUnavailable::TPtr& ev, const TActorContext& ctx) {

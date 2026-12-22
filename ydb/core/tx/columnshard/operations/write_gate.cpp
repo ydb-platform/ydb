@@ -7,6 +7,7 @@
 #include <ydb/core/tx/columnshard/engines/column_engine_logs.h>
 #include <ydb/core/tx/columnshard/operations/manager.h>
 #include <ydb/core/tx/columnshard/tables_manager.h>
+#include <ydb/core/tx/data_events/common/error_codes.h>
 
 #include <ydb/library/actors/core/actor.h>
 #include <ydb/library/formats/arrow/size_calcer.h>
@@ -73,15 +74,24 @@ TOverloadStatus TWriteGate::CheckExecutorOverload() const {
 
 std::optional<TWriteGate::TRejection> TWriteGate::TryStartWrite(const bool isDelete, const ui64 dataSize) {
     if (SpaceWatcher.IsSubDomainOutOfSpace() && !isDelete) {
+        namespace NError = NEvWrite::NErrorCodes;
+        const bool quota = SpaceWatcher.IsSubDomainDiskQuotaExceeded();
+        const bool storage = SpaceWatcher.IsSubDomainStorageSpaceExhausted();
         YDB_LOG_WARN_COMP(NKikimrServices::TX_COLUMNSHARD, "",
             {"event", "skip_writing"},
-            {"reason", "quota_exceeded"},
+            {"reason", "database_out_of_space"},
+            {"diskQuotaExceeded", quota},
+            {"storageSpaceExhausted", storage},
             {"source", "dataevent"});
-        return TRejection{
-            { EOverloadStatus::Disk,
-                "The disk quota has been exhausted. Please increase the available database disk resources or delete unused data." },
-            NKikimrDataEvents::TEvWriteResult::STATUS_DATABASE_DISK_SPACE_QUOTA_EXCEEDED
+        TRejection rejection{
+            { EOverloadStatus::Disk, quota || storage ? NError::DatabaseSpaceErrorMessage(quota, storage) : "Database is out of disk space" },
+            storage && !quota ? NKikimrDataEvents::TEvWriteResult::STATUS_DATABASE_STORAGE_SPACE_EXHAUSTED
+                              : NKikimrDataEvents::TEvWriteResult::STATUS_DATABASE_DISK_SPACE_QUOTA_EXCEEDED
         };
+        if (quota && storage) {
+            rejection.Issues = NError::DatabaseSpaceIssues(quota, storage);
+        }
+        return rejection;
     }
     if (TOverloadStatus overload = CheckExecutorOverload(); overload.Status != EOverloadStatus::None) {
         return TRejection{ std::move(overload), NKikimrDataEvents::TEvWriteResult::STATUS_OVERLOADED };

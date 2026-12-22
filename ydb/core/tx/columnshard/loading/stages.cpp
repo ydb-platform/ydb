@@ -137,11 +137,9 @@ bool TSpecialValuesInitializer::DoExecute(NTabletFlatExecutor::TTransactionConte
         return false;
     }
 
-    ui64 outOfSpace = 0;
-    if (!Schema::GetSpecialValueOpt(db, Schema::EValueIds::SubDomainOutOfSpace, outOfSpace)) {
+    if (!Schema::GetSpecialValueOpt(db, Schema::EValueIds::SubDomainOutOfSpace, Self->SpaceWatcher->SubDomainSpaceStatus)) {
         return false;
     }
-    Self->SpaceWatcher->SubDomainOutOfSpace = outOfSpace;
 
     ui64 smallBlobsQuotaExceeded = 0;
     if (!Schema::GetSpecialValueOpt(db, Schema::EValueIds::SubDomainSmallBlobsQuotaExceeded, smallBlobsQuotaExceeded)) {

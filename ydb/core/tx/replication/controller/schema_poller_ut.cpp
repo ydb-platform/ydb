@@ -2346,6 +2346,7 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
         request.KnownVersion = 42;
         request.WalkDue = false;
         request.MaxInflight = 2;
+        request.SourceDatabaseIdentity = "1:1"; // stored: the unchanged version skips the walk
         for (ui32 i : {1, 2}) {
             const TString path = TStringBuilder() << "/Root/app/t" << i;
             f.State->Silent.insert("table:" + path);

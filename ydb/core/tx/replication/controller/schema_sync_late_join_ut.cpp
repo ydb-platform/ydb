@@ -726,7 +726,7 @@ Y_UNIT_TEST_SUITE(SchemaSyncLateJoin) {
             return desc.GetState().HasDone();
         }, "done");
         UNIT_ASSERT_VALUES_EQUAL_C(desc.TargetsSize(), 0, desc.ShortDebugString());
-        UNIT_ASSERT_VALUES_EQUAL(desc.GetSchemaSync().GetObjectCount(), 0);
+        CheckBlockedListedAtDone(desc);
         // The cleanup never reached the database that failed the check.
         UNIT_ASSERT_VALUES_EQUAL(foreignStreams(), 1);
         UNIT_ASSERT_VALUES_EQUAL(SrcStreams(env, "/Root/src/late/by_value/indexImplTable"), 0);

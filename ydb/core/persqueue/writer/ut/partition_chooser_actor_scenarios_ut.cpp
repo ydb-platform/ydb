@@ -303,7 +303,8 @@ private:
             query.Topic = it->second.value().text_value();
         }
         if (auto it = request.GetYdbParameters().find("$Hash"); it != request.GetYdbParameters().end()) {
-            query.Hash = Settings.Migration ? it->second.value().uint32_value() : it->second.value().uint64_value();
+            query.Hash = it->second.value().has_uint32_value()
+                ? it->second.value().uint32_value() : it->second.value().uint64_value();
         }
         if (auto it = request.GetYdbParameters().find("$Partition"); it != request.GetYdbParameters().end()) {
             query.Partition = it->second.value().uint32_value();
@@ -600,7 +601,7 @@ Y_UNIT_TEST(MigrationPhase2_LocalHitUpdatesAndRefreshesOnlyLocalRow) {
     UNIT_ASSERT(queries[2].Tx.empty());
     for (const auto& query : queries) {
         UNIT_ASSERT_VALUES_EQUAL(query.Database, "/Root/local");
-        UNIT_ASSERT(query.Query.Contains("`.metadata/SourceIdMeta2`"));
+        UNIT_ASSERT(query.Query.Contains("`.metadata/TopicPartitionsMapping`"));
     }
     for (size_t i : {1u, 2u}) {
         UNIT_ASSERT(queries[i].Query.Contains("SET AccessTime = $AccessTime"));
@@ -623,7 +624,7 @@ Y_UNIT_TEST(MigrationPhase2_LocalMissCreatesOnlyLocalRow) {
     UNIT_ASSERT_VALUES_EQUAL(queries.size(), 2);
     for (const auto& query : queries) {
         UNIT_ASSERT_VALUES_EQUAL(query.Database, "/Root/local");
-        UNIT_ASSERT(query.Query.Contains("`.metadata/SourceIdMeta2`"));
+        UNIT_ASSERT(query.Query.Contains("`.metadata/TopicPartitionsMapping`"));
         UNIT_ASSERT_VALUES_EQUAL(query.Topic, "0+42");
     }
     UNIT_ASSERT(queries[0].Query.Contains("SELECT"));
@@ -647,8 +648,8 @@ Y_UNIT_TEST(MigrationPhase1_LocalHitUpdatesAccessTimeAndRefreshesBoth) {
     UNIT_ASSERT_VALUES_EQUAL(*result->SeqNo, 17);
     const auto& queries = env.Kqp->Queries;
     UNIT_ASSERT_VALUES_EQUAL(queries.size(), 3);
-    UNIT_ASSERT(queries[0].Query.Contains("`.metadata/SourceIdMeta2`"));
-    UNIT_ASSERT(queries[0].Query.Contains("DECLARE $Hash AS Uint32"));
+    UNIT_ASSERT(queries[0].Query.Contains("`.metadata/TopicPartitionsMapping`"));
+    UNIT_ASSERT(queries[0].Query.Contains("DECLARE $Hash AS Uint64"));
     UNIT_ASSERT_VALUES_EQUAL(env.Acl->Requests.size(), 1);
     UNIT_ASSERT(queries[1].Query.Contains("AND Partition = $Partition RETURNING Partition;"));
     UNIT_ASSERT(!queries[2].Query.Contains("RETURNING"));
@@ -662,8 +663,13 @@ Y_UNIT_TEST(MigrationPhase1_LocalHitUpdatesAccessTimeAndRefreshesBoth) {
         UNIT_ASSERT(queries[i].Query.Contains("AND Partition = $Partition"));
         UNIT_ASSERT_VALUES_EQUAL(queries[i].Partition, 1);
         UNIT_ASSERT_VALUES_EQUAL(queries[i].Topic, queries[0].Topic);
-        UNIT_ASSERT_VALUES_EQUAL(queries[i].Hash, queries[0].Hash);
+        const bool shared = i == 1;
+        const auto key = NSourceIdEncoding::EncodeSrcId(queries[i].Topic, "source",
+            shared ? ESourceIdTableGeneration::SrcIdMeta2 : ESourceIdTableGeneration::PartitionMapping);
+        UNIT_ASSERT_VALUES_EQUAL(queries[i].Hash, shared ? key.Hash : key.KeysHash);
+        UNIT_ASSERT(queries[i].Query.Contains(shared ? "SourceId = $SourceId" : "ProducerId = $SourceId"));
     }
+    UNIT_ASSERT_VALUES_EQUAL(queries[0].Hash, queries[2].Hash);
     UNIT_ASSERT_VALUES_EQUAL(queries[1].AccessTime, queries[2].AccessTime);
     ui32 refreshResponses = 0;
     auto previousObserver = env.Runtime.SetObserverFunc([&](TAutoPtr<IEventHandle>& ev) {
@@ -844,14 +850,14 @@ Y_UNIT_TEST(MigrationPhase1_MissingLocalTableWaitsForAclAndRetries) {
     UNIT_ASSERT_VALUES_EQUAL(env.Kqp->Queries.size(), 1); // CREATE, no SELECT before ACL.
     UNIT_ASSERT_VALUES_EQUAL(env.Kqp->CreateSessionRequests, 0);
     UNIT_ASSERT(env.Kqp->Queries[0].Query.Contains("CREATE TABLE IF NOT EXISTS"));
-    UNIT_ASSERT(env.Kqp->Queries[0].Query.Contains("Hash Uint32"));
-    UNIT_ASSERT(env.Kqp->Queries[0].Query.Contains("PRIMARY KEY (Hash, SourceId, Topic)"));
+    UNIT_ASSERT(env.Kqp->Queries[0].Query.Contains("Hash Uint64"));
+    UNIT_ASSERT(env.Kqp->Queries[0].Query.Contains("PRIMARY KEY (Hash, Topic, ProducerId)"));
     const auto& request = env.Acl->Requests.front();
     UNIT_ASSERT_VALUES_EQUAL(request.GetDatabaseName(), "/Root/local");
     UNIT_ASSERT_VALUES_EQUAL(request.GetUserToken(), NACLib::TSystemUsers::Metadata().SerializeAsString());
     const auto& modify = request.GetTransaction().GetModifyScheme();
     UNIT_ASSERT_VALUES_EQUAL(modify.GetWorkingDir(), "/Root/local/.metadata");
-    UNIT_ASSERT_VALUES_EQUAL(modify.GetModifyACL().GetName(), "SourceIdMeta2");
+    UNIT_ASSERT_VALUES_EQUAL(modify.GetModifyACL().GetName(), "TopicPartitionsMapping");
     UNIT_ASSERT_VALUES_EQUAL(modify.GetModifyACL().GetNewOwner(), NACLib::TSystemUsers::Metadata().GetUserSID());
     const NACLib::TDiffACL diff(modify.GetModifyACL().GetDiffACL());
     UNIT_ASSERT(diff.GetInterruptInheritance());
@@ -906,7 +912,7 @@ Y_UNIT_TEST(MigrationPhase1_LocalDatabaseWithBacktickUsesRelativeSqlPaths) {
     for (const auto& query : env.Kqp->Queries) {
         if (query.Database == database) {
             ++localQueries;
-            UNIT_ASSERT(query.Query.Contains("`.metadata/SourceIdMeta2`"));
+            UNIT_ASSERT(query.Query.Contains("`.metadata/TopicPartitionsMapping`"));
             UNIT_ASSERT(!query.Query.Contains(database));
         }
     }
@@ -960,10 +966,11 @@ Y_UNIT_TEST(MigrationPhase1_CreatesBothRowsWithSameTimestamps) {
     UNIT_ASSERT(queries[2].Query.Contains("UPSERT"));
     UNIT_ASSERT_VALUES_EQUAL(queries[2].Database, "/Root/shared");
     UNIT_ASSERT_VALUES_EQUAL(queries[3].Database, "/Root/local");
-    UNIT_ASSERT_VALUES_EQUAL(queries[2].Hash, queries[3].Hash);
+    UNIT_ASSERT_VALUES_EQUAL(queries[2].Hash, queries[1].Hash);
+    UNIT_ASSERT_VALUES_EQUAL(queries[3].Hash, queries[0].Hash);
     UNIT_ASSERT_VALUES_EQUAL(queries[2].Topic, queries[3].Topic);
-    UNIT_ASSERT(queries[3].Query.Contains("`.metadata/SourceIdMeta2`"));
-    UNIT_ASSERT(!queries[3].Query.Contains("ProducerId"));
+    UNIT_ASSERT(queries[3].Query.Contains("`.metadata/TopicPartitionsMapping`"));
+    UNIT_ASSERT(queries[3].Query.Contains("ProducerId"));
     UNIT_ASSERT_VALUES_EQUAL(queries[2].AccessTime, queries[3].AccessTime);
     UNIT_ASSERT_VALUES_EQUAL(queries[2].CreateTime, queries[3].CreateTime);
     UNIT_ASSERT_VALUES_EQUAL(queries[2].Tx, "/Root/shared-tx");
@@ -1242,8 +1249,11 @@ Y_UNIT_TEST(MigrationPhase1_WithoutTopicId) {
     UNIT_ASSERT_VALUES_EQUAL(queries[1].Topic, queries[0].Topic);
     const auto key = NSourceIdEncoding::EncodeSrcId(env.Converter->GetTopicForSrcIdHash(),
         "source", ESourceIdTableGeneration::SrcIdMeta2);
-    UNIT_ASSERT_VALUES_EQUAL(queries[0].Hash, key.Hash);
-    UNIT_ASSERT_VALUES_EQUAL(queries.back().Hash, key.Hash);
+    const auto localKey = NSourceIdEncoding::EncodeSrcId(env.Converter->GetTopicForSrcIdHash(),
+        "source", ESourceIdTableGeneration::PartitionMapping);
+    UNIT_ASSERT_VALUES_EQUAL(queries[1].Hash, key.Hash);
+    UNIT_ASSERT_VALUES_EQUAL(queries[0].Hash, localKey.KeysHash);
+    UNIT_ASSERT_VALUES_EQUAL(queries.back().Hash, localKey.KeysHash);
 }
 
 Y_UNIT_TEST(MigrationPhase1_TopicIdFlagDisabled) {
@@ -1318,7 +1328,8 @@ Y_UNIT_TEST(MigrationPhase1_SharedNameFallbackDuringTopicIdMigration) {
     UNIT_ASSERT_VALUES_EQUAL(queries[3].CreateTime, 1);
     UNIT_ASSERT_VALUES_EQUAL(queries[3].CreateTime, queries[4].CreateTime);
     UNIT_ASSERT_VALUES_EQUAL(queries[3].AccessTime, queries[4].AccessTime);
-    UNIT_ASSERT_VALUES_EQUAL(queries[3].Hash, queries[4].Hash);
+    UNIT_ASSERT_VALUES_EQUAL(queries[3].Hash, queries[1].Hash);
+    UNIT_ASSERT_VALUES_EQUAL(queries[4].Hash, queries[0].Hash);
     UNIT_ASSERT_VALUES_EQUAL(queries[4].Topic, "0+42");
     UNIT_ASSERT_VALUES_EQUAL(queries[4].Tx, "/Root/local-tx");
 }

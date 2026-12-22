@@ -33,7 +33,7 @@ public:
         NKikimrSchemeOp::TTableDescription schema;
         active.GetSchema(schema);
         auto ready = MakeIntrusive<NDataShard::TUserTable>(active, schema);
-        UNIT_ASSERT(ready->FinishColumnBuilding());
+        UNIT_ASSERT(ready->FinishOwnedColumnBuilding(ValueColumn, BuildId, TUserTable::EColumnBuildOutcome::Apply));
         UNIT_ASSERT(!ready->Columns.at(ValueColumn).IsBuildInProgress);
         UNIT_ASSERT_VALUES_EQUAL(ready->Columns.at(ValueColumn).BuildIndexId, 0u);
 

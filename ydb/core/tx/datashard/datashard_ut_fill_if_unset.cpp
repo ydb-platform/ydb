@@ -1072,6 +1072,64 @@ Y_UNIT_TEST_SUITE(DataShardFillIfUnset) {
         test.ExpectRows({{100, 93}});
     }
 
+    Y_UNIT_TEST(GeneratedStorageAbortPersistsAcknowledgedProgress) {
+        TGeneratedColumnScanTest test;
+        test.InsertKeys({101, 102, 103});
+
+        auto& runtime = test.Runtime;
+        const auto client = runtime.AllocateEdgeActor();
+        const auto schemeShard = ResolveTablet(runtime, test.GetTableId().PathId.OwnerId);
+        TActorId scanDriver;
+        auto scanStarts = runtime.AddObserver<TEvents::TEvBootstrap>([&](const auto& event) {
+            if (runtime.FindActorName(event->GetRecipientRewrite()) == "TABLET_OPS_HOST_A") {
+                scanDriver = event->GetRecipientRewrite();
+            }
+        });
+        TBlockEvents<TUpload> uploads(runtime, [](const auto& event) {
+            return event->Get()->Record.HasFillIfUnset();
+        });
+        TBlockEvents<TEvDataShard::TEvBuildIndexProgressResponse> progress(runtime, [](const auto& event) {
+            const auto& record = event->Get()->Record;
+            return record.GetId() == TGeneratedColumnScanTest::BuildId && record.GetStatus() == NKikimrIndexBuilder::IN_PROGRESS;
+        });
+        bool abortCommitted = false;
+        auto forwardedAbort = runtime.AddObserver<TEvDataShard::TEvBuildIndexProgressResponse>([&](const auto& event) {
+            const auto& record = event->Get()->Record;
+            if (event->GetRecipientRewrite() == schemeShard && record.GetId() == TGeneratedColumnScanTest::BuildId
+                && record.GetStatus() == NKikimrIndexBuilder::ABORTED)
+            {
+                abortCommitted = true;
+            }
+        });
+
+        auto request = test.MakeScan();
+        request->Record.MutableScanSettings()->SetMaxBatchRows(1);
+        runtime.SendToPipe(test.GetShardId(), client, request.Release(), 0, GetPipeConfigWithRetries());
+        runtime.WaitFor("first upload", [&] { return !uploads.empty(); }, TDuration::Seconds(10));
+        UNIT_ASSERT(scanDriver);
+        scanStarts.Remove();
+        uploads.Unblock(1);
+        runtime.WaitFor("acknowledged first batch", [&] { return !progress.empty(); }, TDuration::Seconds(10));
+
+        const auto acknowledged = progress.front()->Get()->Record;
+        UNIT_ASSERT(acknowledged.HasLastKeyAck());
+        UNIT_ASSERT(acknowledged.HasMeteringStats());
+        UNIT_ASSERT_VALUES_EQUAL(acknowledged.GetMeteringStats().GetUploadRows(), 2u);
+        UNIT_ASSERT_VALUES_EQUAL(acknowledged.GetMeteringStats().GetReadRows(), 2u);
+
+        // Keep the remaining upload blocked so the scan is live when storage fails.
+        runtime.Send(new IEventHandle(scanDriver, client, new TEvBlobStorage::TEvGetResult(NKikimrProto::ERROR, 0, 0)), 0, true);
+        runtime.WaitFor("committed abort forwarded to SchemeShard", [&] { return abortCommitted; }, TDuration::Seconds(10));
+        const auto aborted = test.WaitTerminalResponse();
+        UNIT_ASSERT_VALUES_EQUAL_C(aborted.GetStatus(), NKikimrIndexBuilder::ABORTED, aborted.DebugString());
+        UNIT_ASSERT_VALUES_EQUAL(aborted.GetLastKeyAck(), acknowledged.GetLastKeyAck());
+        UNIT_ASSERT(aborted.HasMeteringStats());
+        UNIT_ASSERT_VALUES_EQUAL(aborted.GetMeteringStats().SerializeAsString(), acknowledged.GetMeteringStats().SerializeAsString());
+
+        test.RestartShard();
+        UNIT_ASSERT_VALUES_EQUAL(test.WaitTerminalResponse().SerializeAsString(), aborted.SerializeAsString());
+    }
+
     Y_UNIT_TEST_TWIN(RawStoredValuesSurviveGeneratedBackfill, BeforeAcknowledgement) {
         TGeneratedColumnScanTest test;
         auto& runtime = test.Runtime;

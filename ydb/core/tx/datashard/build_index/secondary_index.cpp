@@ -288,7 +288,7 @@ public:
 
         UploadStatusToMessage(progress->Record);
 
-        if (ColumnBuild && progress->Record.GetStatus() != NKikimrIndexBuilder::ABORTED) {
+        if (ColumnBuild) {
             // Durable terminal replies repair missing or reordered transient progress.
             progress->Record.MutableMeteringStats()->CopyFrom(AcknowledgedMetering);
             if (!LastUploadedKey.GetBuffer().empty()) {

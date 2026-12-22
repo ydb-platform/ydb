@@ -13,6 +13,7 @@
 
 namespace NKikimr {
 
+// TEMP: PR-check fanout probe, do not merge.
 // With the scope validation of interconnect, a Board subscription gets its updates from a system replica, and the
 // tenant subscriber unsubscribes from it; the replica going down tells its subscribers so
 Y_UNIT_TEST_SUITE(TStateStorageEventScopes) {

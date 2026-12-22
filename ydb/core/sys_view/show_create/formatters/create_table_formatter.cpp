@@ -489,7 +489,8 @@ TFormatResult TCreateTableFormatter::Format(const TString& tablePath, const TStr
                 // Row-table local indexes represented as named scheme objects (e.g. prefix bloom
                 // filter) have no impl table. (Column-table/OLAP local indexes use a separate path.)
                 if (indexDesc.GetType() != NKikimrSchemeOp::EIndexType::EIndexTypeGlobalVectorKmeansTree
-                    && indexDesc.IndexImplTableDescriptionsSize() > 0) {
+                    && indexDesc.IndexImplTableDescriptionsSize() > 0
+                    && HasCompleteIndexImplTableDescriptions(indexDesc)) {
                     FormatIndexImplTable(tablePath, indexDesc.GetName(), indexDesc.GetIndexImplTableDescriptions(0));
                 }
             }

@@ -105,6 +105,10 @@ public:
         return partition.BlobEncoder;
     }
 
+    static void SetMirrorConsumerOffsets(TPartition& partition, bool enabled) {
+        partition.Config.MutablePartitionConfig()->MutableMirrorFrom()->SetMirrorConsumerOffsets(enabled);
+    }
+
     static void FinalizeEmptyBlobEncoder(TPartition& partition,
                                          TPartitionBlobEncoder& encoder,
                                          ui64 startOffset,
@@ -3567,6 +3571,37 @@ TActorId TPartitionFixture::StartMirrorer(bool mirrorConsumerOffsets) {
     WaitPartitionConfigChanged();
     UNIT_ASSERT(mirrorer);
     return mirrorer;
+}
+
+Y_UNIT_TEST_F(DisabledReplicationRejectsMirrorerButAllowsClientWrites, TPartitionFixture)
+{
+    auto* partition = CreatePartition({.Partition=TPartitionId{0}, .Begin=0, .End=10});
+    const auto mirrorer = StartMirrorer();
+    Ctx->Runtime->GetAppData(0).FeatureFlags.SetEnableDstTopicReplicationDisabled(true);
+
+    SendWrite(101, 0, "", 10, "mirrored", false, 1, false, mirrorer);
+    WaitErrorResponse({.Cookie=101, .ErrorCode=NPersQueue::NErrorCode::ERROR,
+                       .Error="Topic replication is temporarily disabled"});
+    UNIT_ASSERT_VALUES_EQUAL(TPartitionTestWrapper::GetEndOffset(*partition), 10);
+
+    SendWrite(102, 0, "", Nothing(), "local", false, 2, true);
+    WaitCmdWrite();
+    SendCmdWriteResponse(NMsgBusProxy::MSTATUS_OK);
+    WaitProxyResponse({.Cookie=102, .Status=NMsgBusProxy::MSTATUS_OK, .SeqNo=2});
+    UNIT_ASSERT_VALUES_EQUAL(TPartitionTestWrapper::GetEndOffset(*partition), 11);
+}
+
+Y_UNIT_TEST_F(DisabledReplicationAllowsMirroringWithoutConsumerOffsets, TPartitionFixture)
+{
+    auto* partition = CreatePartition({.Partition=TPartitionId{0}, .Begin=0, .End=10});
+    const auto mirrorer = StartMirrorer(false);
+    Ctx->Runtime->GetAppData(0).FeatureFlags.SetEnableDstTopicReplicationDisabled(true);
+
+    SendWrite(101, 0, "", 10, "mirrored", false, 1, false, mirrorer);
+    WaitCmdWrite();
+    SendCmdWriteResponse(NMsgBusProxy::MSTATUS_OK);
+    WaitProxyResponse({.Cookie=101, .Status=NMsgBusProxy::MSTATUS_OK, .SeqNo=1});
+    UNIT_ASSERT_VALUES_EQUAL(TPartitionTestWrapper::GetEndOffset(*partition), 11);
 }
 
 Y_UNIT_TEST_F(MirrorFromTogglesLocalAutopartitioning, TPartitionFixture)

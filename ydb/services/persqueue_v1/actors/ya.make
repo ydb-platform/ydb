@@ -4,6 +4,10 @@ PEERDIR(
     ydb/library/actors/core
     ydb/library/wilson_ids
     library/cpp/containers/disjoint_interval_tree
+    library/cpp/json
+    library/cpp/json/writer
+    library/cpp/protobuf/util
+    library/cpp/random_provider
     library/cpp/string_utils/base64
     ydb/core/util
     ydb/core/base
@@ -13,6 +17,7 @@ PEERDIR(
     ydb/core/persqueue/events
     ydb/core/persqueue/public
     ydb/core/persqueue/public/counters
+    ydb/core/persqueue/public/metrics
     ydb/core/persqueue/public/cluster_tracker
     ydb/core/persqueue/public/dataplane
     ydb/core/persqueue/public/reset_offset

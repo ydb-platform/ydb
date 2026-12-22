@@ -4,6 +4,7 @@
 #include "read_init_auth_actor.h"
 
 #include <ydb/core/persqueue/public/constants.h>
+#include <ydb/core/persqueue/public/metrics/metrics.h>
 #include <ydb/library/persqueue/topic_parser/counters.h>
 
 #include <library/cpp/protobuf/util/repeated_field_utils.h>
@@ -12,6 +13,8 @@
 #include <util/string/join.h>
 #include <util/string/strip.h>
 
+#include <cstdlib>
+#include <optional>
 #include <utility>
 
 namespace NKikimr::NGRpcProxy::V1 {
@@ -59,6 +62,8 @@ TReadSessionActor<Protocol>::TReadSessionActor(
     , AutoPartitioningSupport(false)
 {
     Y_ASSERT(Request);
+
+    Authority = Request->GetAuthority();
 
     if (auto value = Request->GetPeerMetaValues(NYdb::YDB_APPLICATION_NAME)) {
         UserAgent = *value;
@@ -982,7 +987,7 @@ void TReadSessionActor<Protocol>::SetupBytesReadByUserAgentCounter() {
     BytesReadByUserAgent = GetServiceCounters(Counters, "pqproxy|userAgents", false)
         ->GetSubgroup("host", "")
         ->GetSubgroup("protocol", protocol)
-        ->GetSubgroup("consumer", ClientPath)
+        ->GetSubgroup("consumer", ReadWithoutConsumer ? ClientPath : NPQ::MetricsConsumerName(ClientId))
         ->GetSubgroup("sdk_build_info", CleanupCounterValueString(SdkBuildInfo))
         ->GetSubgroup("user_agent", DropUserAgentSuffix(CleanupCounterValueString(UserAgent)))
         ->GetExpiringNamedCounter("sensor", "BytesReadByUserAgent", true);
@@ -996,7 +1001,7 @@ void TReadSessionActor<Protocol>::SetupCounters() {
 
     auto subGroup = GetServiceCounters(Counters, "pqproxy|readSession");
     if (!ReadWithoutConsumer) {
-        subGroup = subGroup->GetSubgroup("Client", ClientId)->GetSubgroup("ConsumerPath", ClientPath);
+        subGroup = subGroup->GetSubgroup("Client", ClientId)->GetSubgroup("ConsumerPath", NPQ::MetricsConsumerName(ClientId));
     }
     const TString name = "sensor";
 
@@ -1028,7 +1033,7 @@ void TReadSessionActor<Protocol>::SetupTopicCounters(const NPersQueue::TTopicCon
     auto aggr = NPersQueue::GetLabels(topic);
     TVector<std::pair<TString, TString>> cons;
     if (!ReadWithoutConsumer) {
-        cons = {{"Client", ClientId}, {"ConsumerPath", ClientPath}};
+        cons = {{"Client", ClientId}, {"ConsumerPath", NPQ::MetricsConsumerName(ClientId)}};
     }
 
     topicCounters.PartitionsLocked       = NPQ::TMultiCounter(subGroup, aggr, cons, {"PartitionsLocked"}, true);
@@ -1055,7 +1060,7 @@ void TReadSessionActor<Protocol>::SetupTopicCounters(const NPersQueue::TTopicCon
     auto subGroup = NPersQueue::GetCountersForTopic(Counters, isServerless);
     auto subgroups = NPersQueue::GetSubgroupsForTopic(topic, cloudId, dbId, dbPath, folderId);
     if (!ReadWithoutConsumer)
-        subgroups.push_back({"consumer", ClientPath});
+        subgroups.push_back({"consumer", NPQ::MetricsConsumerName(ClientId)});
 
     topicCounters.PartitionsLocked       = NPQ::TMultiCounter(subGroup, {}, subgroups, {"api.grpc.topic.stream_read.partition_session.started"}, true, "name");
     topicCounters.PartitionsReleased     = NPQ::TMultiCounter(subGroup, {}, subgroups, {"api.grpc.topic.stream_read.partition_session.stopped"}, true, "name");
@@ -1107,7 +1112,24 @@ void TReadSessionActor<Protocol>::Handle(TEvPQProxy::TEvAuthResultOk::TPtr& ev, 
                 SLIBigLatency.Inc();
             }
         }
+        const bool skipRestrictedTopics = AppData(ctx)->FeatureFlags.GetEnableSkipReadTopicsWithRestrictedWriteMode();
+        std::optional<NPQ::TWriteModeError> firstWriteModeError;
         for (const auto& [name, t] : ev->Get()->TopicAndTablets) { // TODO: return something from Init and Auth Actor (Full Path - ?)
+            if (auto error = NPQ::GetWriteModeError(t.WriteMode)) {
+                if (!skipRestrictedTopics) {
+                    return CloseSession(ConvertOldCode(error->Code), error->Reason, ctx);
+                }
+                LOG_I("Skipping topic with restricted write mode",
+                    {"topic", t.TopicNameConverter->GetPrimaryPath()},
+                    {"reason", error->Reason});
+                if (!firstWriteModeError) {
+                    firstWriteModeError = std::move(error);
+                }
+                // Future ACL checks describe only topics admitted to this session.
+                TopicsList.Topics.erase(name);
+                continue;
+            }
+
             auto internalName = t.TopicNameConverter->GetInternalName();
             if constexpr (Protocol != EProtocol::PQv1) {
                 auto it = AliasedTopicPaths.find(name);
@@ -1157,6 +1179,10 @@ void TReadSessionActor<Protocol>::Handle(TEvPQProxy::TEvAuthResultOk::TPtr& ev, 
                 return CloseSession(PersQueue::ErrorCode::BAD_REQUEST,
                     "cannot read from topics with different metering modes", ctx);
             }
+        }
+
+        if (Topics.empty() && firstWriteModeError) {
+            return CloseSession(ConvertOldCode(firstWriteModeError->Code), firstWriteModeError->Reason, ctx);
         }
 
         if (IsQuotaRequired()) {
@@ -1238,6 +1264,8 @@ bool TReadSessionActor<Protocol>::InitSession(const TActorContext& ctx) {
 
         NumPartitionsFromTopic[topic->FullConverter->GetInternalName()] = 0;
     }
+
+    LogSession(ctx);
 
     ctx.Schedule(TDuration::Seconds(AppData(ctx)->PQConfig.GetACLRetryTimeoutSec()), new TEvents::TEvWakeup(EWakeupTag::RecheckAcl));
 
@@ -2486,10 +2514,31 @@ void TReadSessionActor<Protocol>::Handle(TEvents::TEvWakeup::TPtr& ev, const TAc
 }
 
 template <EProtocol Protocol>
+void TReadSessionActor<Protocol>::LogSession(const TActorContext& ctx) {
+    LOG_I("Read session",
+        {"userAgent", UserAgent},
+        {"proto", Protocol == EProtocol::PQv1 ? "v1" : "topic"},
+        {"user", Token ? Token->GetUserSID() : "-"},
+        {"database", Request->GetDatabaseName().GetOrElse(TString())},
+        {"consumerName", ReadWithoutConsumer ? "-" : NPQ::MetricsConsumerName(ClientId)},
+        {"ipaddress", PeerName},
+        {"nodeId", ctx.SelfID.NodeId()},
+        {"authority", Authority},
+        {"topics", FormatReadSessionTopics(Topics)},
+        {"durationSec", (ctx.Now() - StartTime).Seconds()});
+
+    LogSessionDeadline = ctx.Now() + TDuration::Hours(1) + TDuration::Seconds(rand() % 60);
+}
+
+template <EProtocol Protocol>
 void TReadSessionActor<Protocol>::RecheckACL(const TActorContext& ctx) {
     const auto timeout = TDuration::Seconds(AppData(ctx)->PQConfig.GetACLRetryTimeoutSec());
 
     ctx.Schedule(timeout, new TEvents::TEvWakeup(EWakeupTag::RecheckAcl));
+
+    if (ctx.Now() >= LogSessionDeadline) {
+        LogSession(ctx);
+    }
 
     const bool authTimedOut = (ctx.Now() - LastACLCheckTimestamp) > timeout;
 

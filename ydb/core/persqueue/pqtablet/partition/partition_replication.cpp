@@ -15,6 +15,14 @@ void TPartition::Handle(TEvPQ::TEvReplicationData::TPtr& ev, const TActorContext
         return;
     }
 
+    if (AppData(ctx)->FeatureFlags.GetEnableDstTopicReplicationDisabled()) {
+        LOG_W("Replication is disabled for topic");
+
+        DestroyMirrorer();
+
+        return;
+    }
+
     if (const auto& tabletConfig = ev->Get()->TabletConfig; tabletConfig.Defined()) {
         auto request = MakeHolder<TEvPQ::TEvApplyReplicationConfig>();
         *request->Record.MutableTabletConfig() = *tabletConfig;

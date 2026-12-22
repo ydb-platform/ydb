@@ -1156,9 +1156,6 @@ public:
 
     bool IsMarkJoin() const { return MarkOutput.has_value(); }
 
-    // Required partition keys at the join, regardless of how the inputs get there.
-    std::pair<TOrderedIUs<>, TOrderedIUs<>> GetInputPartitioning(bool allowReuse) const;
-
     // The join keys, then the mark keys: the key order of the physical join.
     TJoinIUs::TPairs GetAllKeys() const;
 

@@ -115,7 +115,7 @@ void AssignStage(IOperator* input, TRBOContext& ctx, TPlanProps& props) {
         else {
             const auto& config = *ctx.KqpCtx.Config;
             const bool allowReuse = config.GetEnableShuffleElimination();
-            auto [leftKeys, rightKeys] = join->GetInputPartitioning(allowReuse);
+            auto [leftKeys, rightKeys] = GetInputPartitioning(*join, allowReuse);
             Y_ENSURE(!leftKeys.Items().empty() && !rightKeys.Items().empty(), "Join partitioning must be resolved");
 
             const auto canReuse = [&](const IOperator& child, const TOrderedIUs<>& keys) {

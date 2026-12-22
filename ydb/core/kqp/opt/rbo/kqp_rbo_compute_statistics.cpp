@@ -972,7 +972,7 @@ void TOpJoin::ComputeMetadata(TRBOContext& ctx, TPlanProps& planProps) {
 
     // Use keys from a side whose rows are never NULL-padded.
     // TODO: Store an ordering ID to retain equivalent keys after a projection.
-    auto [left, right] = GetInputPartitioning(ctx.KqpCtx.Config->GetEnableShuffleElimination());
+    auto [left, right] = GetInputPartitioning(*this, ctx.KqpCtx.Config->GetEnableShuffleElimination());
     Props.Metadata->ShuffledByColumns = std::move(rightSided ? right : left);
 }
 

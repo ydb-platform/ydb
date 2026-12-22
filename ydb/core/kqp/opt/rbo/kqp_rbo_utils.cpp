@@ -127,6 +127,67 @@ bool CanUseBlockHashJoin(const TOpJoin& join, const TRBOContext& ctx) {
     return true;
 }
 
+std::pair<TOrderedIUs<>, TOrderedIUs<>> GetInputPartitioning(const TOpJoin& join, bool allowReuse) {
+    const bool requestLeft = join.Props.LeftShuffleBy && !join.Props.LeftShuffleBy->Items().empty();
+    const bool requestRight = join.Props.RightShuffleBy && !join.Props.RightShuffleBy->Items().empty();
+    const TOrderedIUs<> empty;
+    const auto& leftInput = allowReuse ? join.GetLeftInput()->Props.Metadata->ShuffledByColumns : empty;
+    const auto& rightInput = allowReuse ? join.GetRightInput()->Props.Metadata->ShuffledByColumns : empty;
+    const auto& left = requestLeft ? *join.Props.LeftShuffleBy : leftInput;
+    const auto& right = requestRight ? *join.Props.RightShuffleBy : rightInput;
+
+    // CBO can match an equivalent column through an alias. With no requested
+    // order on either side, derive the pair from the current join keys below.
+    if (join.Props.LeftShuffleBy && join.Props.RightShuffleBy && (requestLeft || requestRight) && left.Items().size() == right.Items().size()) {
+        return {left, right};
+    }
+
+    // Translate all partition columns in order. With multiple equalities for
+    // one column, prefer the existing key on the other side, then the first match.
+    const auto translate = [&](const TOrderedIUs<>& from, const TOrderedIUs<>& to, bool fromLeft) {
+        TOrderedIUs<> result;
+        for (size_t i = 0; i < from.Items().size(); ++i) {
+            const auto id = from.Items()[i];
+            std::optional<TInfoUnitId> other;
+            for (const auto& key : join.JoinKeys.Items()) {
+                if ((fromLeft ? key.first : key.second) != id) {
+                    continue;
+                }
+                const auto match = fromLeft ? key.second : key.first;
+                if (i < to.Items().size() && to.Items()[i] == match) {
+                    other = match;
+                    break;
+                }
+                if (!other) {
+                    other = match;
+                }
+            }
+            if (!other) {
+                return TOrderedIUs<>{};
+            }
+            result.Append(*other);
+        }
+        return result;
+    };
+
+    // Prefer a requested order, then an existing left or right partitioning.
+    if (!requestRight) {
+        if (auto rhs = translate(left, right, true); !rhs.Items().empty()) {
+            return {left, std::move(rhs)};
+        }
+    }
+    if (auto lhs = translate(right, left, false); !lhs.Items().empty()) {
+        return {std::move(lhs), right};
+    }
+
+    TOrderedIUs<> lhs, rhs;
+    for (const auto& key : join.JoinKeys.Items()) {
+        lhs.Append(key.first);
+        rhs.Append(key.second);
+    }
+    return {std::move(lhs), std::move(rhs)};
+}
+
 TJoinKeyTypes GetJoinKeyTypes(const TOpJoin& join, const TJoinKey& key, TExprContext& ctx, const TTypeAnnotationContext& typesCtx) {
     const auto* left = join.GetLeftInput()->GetIUType(key.first, ctx);
     const auto* right = join.GetRightInput()->GetIUType(key.second, ctx);

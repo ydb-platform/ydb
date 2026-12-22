@@ -1,5 +1,4 @@
 #include "kqp_rules_include.h"
-#include <ydb/core/kqp/provider/yql_kikimr_settings.h>
 
 namespace NKikimr::NKqp {
 

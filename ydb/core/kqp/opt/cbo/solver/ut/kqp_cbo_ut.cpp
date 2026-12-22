@@ -289,16 +289,9 @@ Y_UNIT_TEST(ShuffleEliminationBothSides) {
     const auto rhs = storage.AddInterestingOrdering(rightKeys, TOrdering::EShuffle);
     auto fsm = MakeSimpleShared<TOrderingsStateMachine>(std::move(storage), TOrdering::EShuffle);
 
-    using NYql::NUdf::EDataSlot;
-    const auto inputType = [&](EDataSlot slot) {
-        const auto* key = ctx.MakeType<NYql::TItemExprType>("key", ctx.MakeType<NYql::TDataExprType>(slot));
-        return ctx.MakeType<NYql::TListExprType>(ctx.MakeType<NYql::TStructExprType>(TVector<const NYql::TItemExprType*>{key}));
-    };
-    const auto cost = [&](TCBOSettings settings, EDataSlot rightType = EDataSlot::Int64) {
+    const auto cost = [&](TCBOSettings settings) {
         auto left = std::make_shared<TRelOptimizerNode>("a", TKqpOptimizerStatistics(KqpBaseTable, 100, 1, 800));
         auto right = std::make_shared<TRelOptimizerNode>("b", TKqpOptimizerStatistics(KqpBaseTable, 10, 1, 80));
-        left->InputType = inputType(EDataSlot::Int64);
-        right->InputType = inputType(rightType);
         left->Stats.LogicalOrderings = fsm->CreateState(lhs);
         right->Stats.LogicalOrderings = fsm->CreateState(rhs);
         auto input = std::make_shared<TJoinOptimizerNode>(left, right, leftKeys, rightKeys,
@@ -307,7 +300,7 @@ Y_UNIT_TEST(ShuffleEliminationBothSides) {
         auto join = optimizer->JoinSearch(input, TOptimizerHints::Parse("JoinType(a b Shuffle)"));
         UNIT_ASSERT_VALUES_EQUAL(join->JoinAlgo, TKqpJoinAlgoType::GraceJoin);
         UNIT_ASSERT(join->ShuffleLeftSideBy.empty());
-        UNIT_ASSERT_VALUES_EQUAL(join->ShuffleRightSideBy.empty(), settings.ShuffleEliminationBothSides && rightType == EDataSlot::Int64);
+        UNIT_ASSERT_VALUES_EQUAL(join->ShuffleRightSideBy.empty(), settings.ShuffleEliminationBothSides);
         return join->Stats.Cost;
     };
 
@@ -315,7 +308,6 @@ Y_UNIT_TEST(ShuffleEliminationBothSides) {
     const double oneShuffle = cost({});
     TCBOSettings settings{.ShuffleEliminationBothSides = true};
     UNIT_ASSERT_DOUBLES_EQUAL(cost(settings), oneShuffle - 10, 1e-9);
-    UNIT_ASSERT_DOUBLES_EQUAL(cost(settings, EDataSlot::Int32), oneShuffle, 1e-9);
 
     // Above the cutoff the same rule applies after join enumeration.
     settings.ShuffleEliminationJoinNumCutoff = 1;

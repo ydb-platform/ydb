@@ -598,7 +598,7 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         auto root = f.Root(join, {});
         const auto check = [&](TOrderedIUs<> lhs, TOrderedIUs<> rhs) {
             root->ComputePlanMetadata(f.RboCtx);
-            const auto [left, right] = join->GetInputPartitioning(f.Config->GetEnableShuffleElimination());
+            const auto [left, right] = GetInputPartitioning(*join, f.Config->GetEnableShuffleElimination());
             UNIT_ASSERT(left == lhs && right == rhs);
             UNIT_ASSERT(join->Props.Metadata->ShuffledByColumns == lhs);
         };

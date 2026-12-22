@@ -145,10 +145,12 @@ public:
         TJoinHypergraph<TNodeSet>& graph,
         IProviderContext& ctx,
         TOrderingsStateMachine& orderingFSM,
+        bool allowBothSides,
         std::chrono::milliseconds hardTimeout = std::chrono::milliseconds(UINT32_MAX)
     )
         : TDPHypSolverBase<TNodeSet, TDPHypSolverShuffleElimination<TNodeSet>>(graph, ctx, *this, hardTimeout)
         , OrderingsFSM(orderingFSM)
+        , AllowBothSides_(allowBothSides)
     {}
 
     std::string Type() const {
@@ -245,6 +247,7 @@ public:
 
     THashMap<TNodeSet, std::vector<std::shared_ptr<IBaseOptimizerNode>>, std::hash<TNodeSet>> DpTable_;
     TOrderingsStateMachine& OrderingsFSM;
+    const bool AllowBothSides_;
 };
 
 template <typename TNodeSet>
@@ -1120,7 +1123,7 @@ template<typename TNodeSet> void TDPHypSolverShuffleElimination<TNodeSet>::EmitC
                 continue;
             }
 
-            const auto [lhsShuffled, rhsShuffled] = csgCmpEdge->GetShuffleReuse(leftNode->Stats, rightNode->Stats);
+            const auto [lhsShuffled, rhsShuffled] = csgCmpEdge->GetShuffleReuse(leftNode->Stats, rightNode->Stats, AllowBothSides_);
             if (lhsShuffled && rhsShuffled) {
                 auto tree = PickBestJoinBothSidesShuffled(leftNode, rightNode, *csgCmpEdge, maybeCardHint, maybeJoinAlgoHint, maybeBytesHint);
                 AddNodeToDpTableEntries(std::move(tree), this->DpTable_[joined]);

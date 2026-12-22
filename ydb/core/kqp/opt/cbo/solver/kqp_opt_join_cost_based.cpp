@@ -413,14 +413,15 @@ private:
     auto GetDPHypImpl(TJoinHypergraph<TNodeSet>& hypergraph) {
         if (EnableShuffleElimination) {
             TOrderingStatesAssigner<TNodeSet> assigner(hypergraph, TableAliases);
-            assigner.Assign(*OrderingsFSM, OptimizerSettings_.ShuffleEliminationBothSides);
+            assigner.Assign(*OrderingsFSM);
         }
 
         auto hardTimeout = std::chrono::milliseconds(OptimizerSettings_.CBOHardTimeout);
         if constexpr (std::is_same_v<TDpHypImpl, TDPHypSolverClassic<TNodeSet>>) {
             return TDPHypSolverClassic<TNodeSet>(hypergraph, this->Pctx, hardTimeout);
         } else if constexpr (std::is_same_v<TDpHypImpl, TDPHypSolverShuffleElimination<TNodeSet>>) {
-            return TDPHypSolverShuffleElimination<TNodeSet>(hypergraph, this->Pctx, *OrderingsFSM, hardTimeout);
+            return TDPHypSolverShuffleElimination<TNodeSet>(
+                hypergraph, this->Pctx, *OrderingsFSM, OptimizerSettings_.ShuffleEliminationBothSides, hardTimeout);
         } else {
             static_assert(false, "No such DPHyp implementation");
         }
@@ -531,7 +532,7 @@ private:
             case EJoinAlgoType::GraceJoin:
             case EJoinAlgoType::ReverseBlockJoin:
             {
-                const auto [lhsShuffled, rhsShuffled] = edge->GetShuffleReuse(left->Stats, right->Stats);
+                const auto [lhsShuffled, rhsShuffled] = edge->GetShuffleReuse(left->Stats, right->Stats, OptimizerSettings_.ShuffleEliminationBothSides);
                 joinNode->ShuffleLeftSideByOrderingIdx = lhsShuffled
                     ? TJoinOptimizerNodeInternal::DontShuffle : leftJoinKeysOrderingIdx;
                 joinNode->ShuffleRightSideByOrderingIdx = rhsShuffled

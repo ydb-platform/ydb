@@ -1,6 +1,8 @@
 PROGRAM(ydbd)
 
 IF (OS_LINUX AND SANITIZER_TYPE == "address")
+    # A large fixed-address ydbd can overlap ASan shadow memory and abort before main().
+    # PIE lets the loader place the executable outside that range.
     SET(PIE yes)
 ENDIF()
 

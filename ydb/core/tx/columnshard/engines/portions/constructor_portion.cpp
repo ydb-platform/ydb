@@ -57,8 +57,8 @@ ISnapshotSchema::TPtr TPortionInfoConstructor::GetSchema(const TVersionedIndex& 
 
 std::shared_ptr<TPortionInfo> TWrittenPortionInfoConstructor::BuildPortionImpl(TPortionMeta&& meta) {
     auto result = std::make_shared<TWrittenPortionInfo>(std::move(meta), GetInsertWriteIdVerified());
-    if (Aborted) {
-        YDB_LOG_ENSURE(CommitSnapshot && CommitSnapshot == RemoveSnapshot, {"portionId", GetPortionIdVerified()});
+    // Equal commit and removal snapshots encode an aborted write in LocalDB.
+    if (CommitSnapshot && CommitSnapshot == RemoveSnapshot) {
         result->Abort(*CommitSnapshot);
         return result;
     }

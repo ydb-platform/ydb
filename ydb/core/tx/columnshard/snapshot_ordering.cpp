@@ -43,9 +43,7 @@ ui64 TSnapshotOrdering::GetMinStepForTxProposal() const {
 NOlap::TSnapshot TSnapshotOrdering::GetMaxAllowedScanSnapshot(const IPlannedTxs& plannedTxs) const {
     auto limit = NOlap::TSnapshot::MaxForPlanStep(GetMaxObservedStep());
     if (const auto plan = plannedTxs.GetFirstPlannedSnapshot()) {
-        // A resumed scan must see the same portions even if compaction runs before the plan.
-        const auto reservedForCompaction = PreviousValidSnapshot(*plan);
-        limit = std::min(limit, PreviousValidSnapshot(reservedForCompaction));
+        limit = std::min(limit, PreviousValidSnapshot(*plan));
     }
     if (const auto noTx = plannedTxs.GetFirstPendingNoTxSnapshot()) {
         limit = std::min(limit, PreviousValidSnapshot(*noTx));
@@ -130,15 +128,15 @@ bool TSnapshotOrdering::AdvanceNoTxCommitSnapshot(const NOlap::TSnapshot& snapsh
 NOlap::TSnapshot TSnapshotOrdering::GetSnapshotForInternalModification(const IPlannedTxs& plannedTxs) const {
     YDB_LOG_VERIFY(MediatorTime.Ready());
     if (const auto next = plannedTxs.GetNextTxToExecute()) {
-        // A plan may change the schema. A queued NoTx write can share its snapshot with compaction.
-        const auto candidate = next->Kind == IPlannedTxs::EQueueEntryKind::PlannedTx ? PreviousValidSnapshot(next->Snapshot) : next->Snapshot;
-        // A NoTx write can commit ahead of a regular plan, but never ahead of a pending schema change.
-        return std::max(candidate, MaxCommittedNoTxSnapshot);
+        // Scans cannot see the next transaction yet. Compaction can share its snapshot, but must follow every written input.
+        return std::max(next->Snapshot, NextValidSnapshot(MaxCommittedNoTxSnapshot));
     }
 
-    const auto afterPlansAndScans = NextValidSnapshot(std::max(MaxPlannedSnapshot, MaxAdmittedScanSnapshot));
-    const NOlap::TSnapshot startOfObservedStep(GetMaxObservedStep(), 1);
-    return std::max({ afterPlansAndScans, startOfObservedStep, MaxCommittedNoTxSnapshot, MaxInternalCommitSnapshot });
+    // Internal commits may share a snapshot, but removing a written portion at its commit snapshot makes it look aborted.
+    const auto lowerBound = std::max({ MaxPlannedSnapshot, MaxAdmittedScanSnapshot, MaxCommittedNoTxSnapshot });
+    const ui64 mediatorStep = MediatorTime.GetStepVerified();
+    const auto candidate = mediatorStep > lowerBound.GetPlanStep() ? NOlap::TSnapshot(mediatorStep, 1) : NextValidSnapshot(lowerBound);
+    return std::max(candidate, MaxInternalCommitSnapshot);
 }
 
 bool TSnapshotOrdering::AdvanceInternalCommitSnapshot(const NOlap::TSnapshot& snapshot) {
@@ -159,11 +157,9 @@ NOlap::TSnapshot TSnapshotOrdering::GetSnapshotForWriteAbort(const IPlannedTxs& 
 
 NOlap::TSnapshot TSnapshotOrdering::GetReadSnapshotForSnapshotlessWrite(
     const NOlap::ISnapshotSchema& schema, const NOlap::TVersionedIndex& versionedIndex, const IPlannedTxs& plannedTxs) const {
-    const auto readSnapshot = std::max({ GetMaxAllowedScanSnapshot(plannedTxs), LastCompletedTx,
-        // Queued NoTx writes reply only after commit, so they do not raise the read snapshot while pending.
-        MaxCommittedNoTxSnapshot,   // SchemeShard publishes the new schema as soon as it receives the schema transaction's plan step.
-        // KQP can use it for a write before ColumnShard even executes the transaction. Its snapshot becomes readable after Complete().
-        schema.GetSnapshot() });
+    // Pending NoTx writes have not replied yet. Only committed writes need to be visible to this read.
+    // SchemeShard can publish the requested schema before the shard finishes applying it.
+    const auto readSnapshot = std::max({ GetMaxAllowedScanSnapshot(plannedTxs), MaxCommittedNoTxSnapshot, schema.GetSnapshot() });
     const auto nextSchema = versionedIndex.GetNextSchemaSnapshot(schema.GetVersion());
     return nextSchema ? std::min(readSnapshot, PreviousValidSnapshot(*nextSchema)) : readSnapshot;
 }

@@ -82,7 +82,7 @@ inline std::shared_ptr<TPortionInfo> MakeTestWrittenPortion(
     TWrittenPortionInfoConstructor constructor(pathId, portionId);
     constructor.SetSchemaVersion(1);
     constructor.SetInsertWriteId(TInsertWriteId(portionId));
-    constructor.SetWriteResult(commitSnapshot, /*aborted=*/false);
+    constructor.SetCommitSnapshot(commitSnapshot);
     constructor.MutableMeta() = MakeTestPortionMeta(1, 2, recordsCount, commitSnapshot, tierName);
     return constructor.Build();
 }

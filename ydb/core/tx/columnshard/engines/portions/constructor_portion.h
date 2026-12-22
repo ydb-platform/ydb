@@ -178,7 +178,6 @@ class TWrittenPortionInfoConstructor: public TPortionInfoConstructor {
 private:
     using TBase = TPortionInfoConstructor;
     std::optional<TSnapshot> CommitSnapshot;
-    bool Aborted = false;
     std::optional<TInsertWriteId> InsertWriteId;
 
     virtual std::shared_ptr<TPortionInfo> BuildPortionImpl(TPortionMeta&& meta) override;
@@ -202,13 +201,9 @@ public:
                 CommitSnapshot = portion.CommitSnapshot;
                 break;
             case EState::Removed:
-                CommitSnapshot = portion.CommitSnapshot;
-                RemoveSnapshot = portion.RemoveSnapshot;
-                break;
             case EState::Aborted:
                 CommitSnapshot = portion.CommitSnapshot;
                 RemoveSnapshot = portion.RemoveSnapshot;
-                Aborted = true;
                 break;
         }
     }
@@ -222,10 +217,9 @@ public:
         return CommitSnapshot.has_value();
     }
 
-    void SetWriteResult(const TSnapshot& snapshot, bool aborted) {
+    void SetCommitSnapshot(const TSnapshot& snapshot) {
         YDB_LOG_ENSURE(InsertWriteId && !CommitSnapshot && snapshot.Valid(), {"snapshot", snapshot});
         CommitSnapshot = snapshot;
-        Aborted = aborted;
     }
 
     void SetInsertWriteId(const TInsertWriteId value) {

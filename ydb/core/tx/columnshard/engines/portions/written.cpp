@@ -13,12 +13,6 @@ void TWrittenPortionInfo::DoSaveMetaToDatabase(const std::vector<TUnifiedBlobId>
     const auto state = GetState();
     const auto commit = state == EState::Uncommitted ? TSnapshot::Zero() : CommitSnapshot;
     const auto removed = HasRemoval(state) ? RemoveSnapshot : TSnapshot::Zero();
-    // An older binary can still abort a pending write without updating the flag.
-    const bool aborted = state == EState::Aborted;
-    NIceDb::TUpdateOp abortFlag = NIceDb::TNull<IndexPortions::Aborted>();
-    if (HasRemoval(state)) {
-        abortFlag = NIceDb::TUpdate<IndexPortions::Aborted>(aborted);
-    }
     db.Table<IndexPortions>()
         .Key(GetPathId().GetRawValue(), GetPortionId())
         .Update(NIceDb::TUpdate<IndexPortions::SchemaVersion>(GetSchemaVersionVerified()),
@@ -26,8 +20,7 @@ void TWrittenPortionInfo::DoSaveMetaToDatabase(const std::vector<TUnifiedBlobId>
             NIceDb::TUpdate<IndexPortions::CommitPlanStep>(commit.GetPlanStep()), NIceDb::TUpdate<IndexPortions::CommitTxId>(commit.GetTxId()),
             NIceDb::TUpdate<IndexPortions::InsertWriteId>((ui64)InsertWriteId), NIceDb::TUpdate<IndexPortions::XPlanStep>(removed.GetPlanStep()),
             NIceDb::TUpdate<IndexPortions::XTxId>(removed.GetTxId()), NIceDb::TUpdate<IndexPortions::MinSnapshotPlanStep>(1),
-            NIceDb::TUpdate<IndexPortions::MinSnapshotTxId>(1), NIceDb::TUpdate<IndexPortions::Metadata>(metaProto.SerializeAsString()),
-            abortFlag);
+            NIceDb::TUpdate<IndexPortions::MinSnapshotTxId>(1), NIceDb::TUpdate<IndexPortions::Metadata>(metaProto.SerializeAsString()));
 }
 
 std::unique_ptr<TPortionInfoConstructor> TWrittenPortionInfo::BuildConstructor(const bool withMetadata) const {

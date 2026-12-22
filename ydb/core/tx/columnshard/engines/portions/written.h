@@ -156,7 +156,8 @@ public:
     }
 
     void SetRemoveSnapshot(const TSnapshot& snapshot) override {
-        YDB_LOG_ENSURE(GetState() == EState::Committed && snapshot.Valid(), {"snapshot", snapshot});
+        YDB_LOG_ENSURE(GetState() == EState::Committed && snapshot.Valid() && snapshot != CommitSnapshot,
+            {"snapshot", snapshot}, {"commit", CommitSnapshot});
         RemoveSnapshot = snapshot;
         State.store(EState::Removed, std::memory_order_release);
     }

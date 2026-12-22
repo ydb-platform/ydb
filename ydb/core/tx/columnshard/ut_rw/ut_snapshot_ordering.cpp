@@ -87,7 +87,7 @@ public:
         return ProposeSchemaTx(Runtime, Sender, tx.SerializeAsString(), TxId);
     }
 
-    TPlanStep PrepareTwoWrites(ui64 firstTxId = TxId) {
+    TPlanStep PrepareTwoWrites() {
         const auto& schema = Table.Schema;
         UNIT_ASSERT(WriteData(Runtime, Sender, SecondTxId, TableId, MakeTestBlob({ 1, 2 }, schema), schema, false, nullptr,
             NEvWrite::EModificationType::Replace, SecondTxId));
@@ -98,8 +98,8 @@ public:
             writer.StartCommitWithLock(SecondTxId, write->Get()->Record.GetTxLocks(0)), NKikimrDataEvents::TEvWriteResult::STATUS_PREPARED);
 
         std::vector<ui64> writeIds;
-        UNIT_ASSERT(WriteData(Runtime, Sender, firstTxId, TableId, MakeTestBlob({ 0, 1 }, schema), schema, true, &writeIds));
-        return ProposeCommit(Runtime, Sender, firstTxId, writeIds);
+        UNIT_ASSERT(WriteData(Runtime, Sender, TxId, TableId, MakeTestBlob({ 0, 1 }, schema), schema, true, &writeIds));
+        return ProposeCommit(Runtime, Sender, TxId, writeIds);
     }
 
     void Plan(TPlanStep step, std::initializer_list<ui64> txIds) {
@@ -525,10 +525,10 @@ Y_UNIT_TEST_SUITE(TSnapshotOrdering) {
 
         const auto& tablet = shard.Tablet();
         UNIT_ASSERT_VALUES_EQUAL(
-            tablet.GetSnapshotOrdering().GetSnapshotForInternalModification(tablet.GetProgressTxController()), NOlap::TSnapshot(step, TxId - 1));
+            tablet.GetSnapshotOrdering().GetSnapshotForInternalModification(tablet.GetProgressTxController()), NOlap::TSnapshot(step, TxId));
     }
 
-    Y_UNIT_TEST(CompactionAfterRestartFitsBetweenNoTxWriteAndSchemaChange) {
+    Y_UNIT_TEST(CompactionSharesPendingSchemaSnapshotAfterRestart) {
         TTestShard shard;
         using EBackground = NYDBTest::ICSController::EBackground;
         shard.Controller->DisableBackground(EBackground::Compaction);
@@ -538,6 +538,7 @@ Y_UNIT_TEST_SUITE(TSnapshotOrdering) {
 
         const auto step = shard.StartDistributedCommitWithSchemaChange(0, SecondTxId);
         const NOlap::TSnapshot writeSnapshot(step, TxId + 1);
+        const NOlap::TSnapshot schemaSnapshot(step, SecondTxId);
         shard.SubmitNoTxWrite(1, NEvWrite::EModificationType::Upsert);
         shard.ExpectNoTxReply(shard.Sender);
         shard.RestartAndWaitForMediator();
@@ -553,10 +554,10 @@ Y_UNIT_TEST_SUITE(TSnapshotOrdering) {
 
         for (const auto& [_, portion] : portions) {
             if (const auto* compacted = dynamic_cast<const NOlap::TCompactedPortionInfo*>(portion.get())) {
-                UNIT_ASSERT_VALUES_EQUAL(compacted->GetAppeared(), writeSnapshot);
+                UNIT_ASSERT_VALUES_EQUAL(compacted->GetAppeared(), schemaSnapshot);
                 UNIT_ASSERT_VALUES_EQUAL(portion->RecordSnapshotMax(), writeSnapshot);
             } else {
-                UNIT_ASSERT_VALUES_EQUAL(portion->GetRemoveSnapshotVerified(), writeSnapshot);
+                UNIT_ASSERT_VALUES_EQUAL(portion->GetRemoveSnapshotVerified(), schemaSnapshot);
                 UNIT_ASSERT(!portion->IsAborted());
             }
         }
@@ -1132,7 +1133,7 @@ Y_UNIT_TEST_SUITE(TSnapshotOrdering) {
         shard.WaitForBlockedCommit(commits);
 
         constexpr ui64 lockId = SecondTxId + 1;
-        TShardReader reader(shard.Runtime, shard.Tablet().TabletID(), TableId, { step.Val(), TxId - 2 });
+        TShardReader reader(shard.Runtime, shard.Tablet().TabletID(), TableId, { step.Val(), TxId - 1 });
         reader.AddRange(MakeTestRange({ 1, 2 }, true, true, shard.Table.Pk));
         shard.StartLockingScan(reader, lockId);
         const auto pathId = *shard.Tablet().GetTablesManager().ResolveInternalPathId(TSchemeShardLocalPathId::FromRawValue(TableId), false);
@@ -1218,7 +1219,7 @@ Y_UNIT_TEST_SUITE(TSnapshotOrdering) {
                 const auto next = controller.GetNextTxToExecute();
                 return next && next->Snapshot.GetTxId() == txId;
             }, Timeout);
-            UNIT_ASSERT_VALUES_EQUAL(ordering.GetSnapshotForInternalModification(controller), NOlap::TSnapshot(step, txId - 1));
+            UNIT_ASSERT_VALUES_EQUAL(ordering.GetSnapshotForInternalModification(controller), NOlap::TSnapshot(step, txId));
         }
         shard.Runtime.WaitFor("last plan executed, completion blocked", [&] {
             return !commits.empty();
@@ -1229,11 +1230,11 @@ Y_UNIT_TEST_SUITE(TSnapshotOrdering) {
         commits.Stop().Unblock();
     }
 
-    Y_UNIT_TEST_DUO(ScanBeforeRunningTxReadsEarlierCommit, AtReservedSnapshot) {
+    Y_UNIT_TEST(ScanBeforeRunningTxReadsEarlierCommit) {
         TTestShard shard;
         SetFakeMediatorAutoAdvance(shard.Runtime, false);
         const auto step = shard.PrepareTwoWrites();
-        const NOlap::TSnapshot readSnapshot(step.Val(), AtReservedSnapshot ? SecondTxId - 1 : TxId);
+        const NOlap::TSnapshot readSnapshot(step.Val(), SecondTxId - 1);
         TShardReader reader(shard.Runtime, TTestTxConfig::TxTablet0, TableId, readSnapshot);
         reader.SetReplyColumnIds(shard.Table.GetColumnIds({ "timestamp" }));
         reader.StartScanner();
@@ -1243,13 +1244,9 @@ Y_UNIT_TEST_SUITE(TSnapshotOrdering) {
         shard.Plan(step, { TxId, SecondTxId });
         shard.WaitForBlockedCommit(commits);
         UNIT_ASSERT_VALUES_EQUAL(shard.Tablet().GetSnapshotOrdering().GetLastCompletedTx(), NOlap::TSnapshot(step, TxId));
-        if (AtReservedSnapshot) {
-            UNIT_ASSERT_VALUES_EQUAL(shard.Tablet().GetTabletCounters().GetValue(COUNTER_SCANS_WAITING_SNAPSHOT), 1);
-        } else {
-            shard.Runtime.WaitFor("scan released from the snapshot queue before the second commit completes", [&] {
-                return shard.Tablet().GetTabletCounters().GetValue(COUNTER_SCANS_WAITING_SNAPSHOT) == 0;
-            }, Timeout);
-        }
+        shard.Runtime.WaitFor("scan released from the snapshot queue before the second commit completes", [&] {
+            return shard.Tablet().GetTabletCounters().GetValue(COUNTER_SCANS_WAITING_SNAPSHOT) == 0;
+        }, Timeout);
 
         commits.Stop().Unblock();
         UNIT_ASSERT(reader.WaitScannerAnswer(Timeout));
@@ -1298,25 +1295,17 @@ Y_UNIT_TEST_SUITE(TSnapshotOrdering) {
         UNIT_ASSERT(reader.IsError());
     }
 
-    Y_UNIT_TEST(SnapshotlessInsertSeesWriteInReservedSlot) {
+    Y_UNIT_TEST(WriteReadUsesSnapshotJustBeforeRunningTx) {
         TTestShard shard;
-        constexpr ui64 firstTxId = SecondTxId - 1;
-        const auto step = shard.PrepareTwoWrites(firstTxId);
+        const auto& tablet = shard.Tablet();
+        const auto step = shard.PrepareTwoWrites();
         auto commits = shard.BlockCommitCompletion();
-        shard.Plan(step, { firstTxId, SecondTxId });
+        shard.Plan(step, { TxId, SecondTxId });
         shard.WaitForBlockedCommit(commits);
-        UNIT_ASSERT_VALUES_EQUAL(shard.Tablet().GetSnapshotOrdering().GetLastCompletedTx(), NOlap::TSnapshot(step, firstTxId));
-
-        auto sender = shard.Runtime.AllocateEdgeActor();
-        const auto& schema = shard.Table.Schema;
-        UNIT_ASSERT(WriteData(shard.Runtime, sender, TxId, TableId, MakeTestBlob({ 0, 1 }, schema), schema, false, nullptr,
-            NEvWrite::EModificationType::Insert, /*lockId=*/0));
-        shard.WaitForScanQueuedBySnapshot();
+        const auto& versions = tablet.GetIndexVerified().GetVersionedIndex();
+        UNIT_ASSERT_VALUES_EQUAL(tablet.GetSnapshotOrdering().GetReadSnapshotForSnapshotlessWrite(*versions.GetLastSchema(), versions,
+                                     tablet.GetProgressTxController()), NOlap::TSnapshot(step, SecondTxId - 1));
         commits.Stop().Unblock();
-
-        const auto reply = shard.Runtime.GrabEdgeEvent<NEvents::TDataEvents::TEvWriteResult>(sender, Timeout);
-        UNIT_ASSERT(reply);
-        UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Record.GetStatus(), NKikimrDataEvents::TEvWriteResult::STATUS_CONSTRAINT_VIOLATION);
     }
 
     Y_UNIT_TEST(SchemaMismatchDoesNotReserveWriteCapacity) {

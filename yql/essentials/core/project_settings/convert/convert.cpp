@@ -3,7 +3,6 @@
 #include <yql/essentials/core/project_settings/proto/project_settings.pb.h>
 #include <yql/essentials/utils/yql_panic.h>
 
-#include <library/cpp/json/yson/json2yson.h>
 #include <library/cpp/yson/node/node_io.h>
 
 #include <util/generic/yexception.h>
@@ -11,53 +10,32 @@
 #include <utility>
 
 namespace NYql {
-namespace {
-
-TLangVersion ParseProjectLangVersion(TStringBuf value) {
-    TLangVersion version;
-    YQL_ENSURE(ParseLangVersion(value, version), "Invalid project LangVer");
-    return version;
-}
-
-TString FormatProjectLangVersion(TLangVersion version) {
-    const auto result = FormatLangVersion(version);
-    YQL_ENSURE(result, "Invalid project LangVer");
-    return *result;
-}
-
-} // namespace
-
-TProjectSettings ProjectSettingsFromJson(TStringBuf json) {
-    NYT::TNode node;
-    try {
-        node = NYT::NodeFromJsonString(json);
-    } catch (const std::exception& error) {
-        ythrow yexception() << "Failed to parse project settings JSON: " << error.what();
-    }
-    return ProjectSettingsFromYson(node);
-}
 
 TProjectSettings ProjectSettingsFromProto(const NProto::TProjectSettings& proto) {
     auto node = NYT::TNode()("DefaultCluster", proto.GetDefaultCluster());
-    if (proto.HasLangVer()) {
-        node["LangVer"] = proto.GetLangVer();
-    }
-    if (proto.HasAttributes()) {
+    const auto readMap = [&](const TString& field, const TString& value) {
         try {
-            node["Attributes"] = NYT::NodeFromYsonString(proto.GetAttributes());
+            node[field] = NYT::NodeFromYsonString(value);
         } catch (const std::exception& error) {
-            ythrow yexception() << "Failed to parse project settings protobuf Attributes: " << error.what();
+            ythrow yexception() << "Failed to parse project settings protobuf " << field << ": " << error.what();
         }
+    };
+    if (proto.HasAttributes()) {
+        readMap("Attributes", proto.GetAttributes());
+    }
+    if (proto.HasParameters()) {
+        readMap("Parameters", proto.GetParameters());
     }
     auto settings = ProjectSettingsFromYson(node);
+    for (const auto& file : proto.GetFiles()) {
+        YQL_ENSURE(file.HasContent(), "Missing project file Content: " << file.GetName());
+        settings.Files.push_back({.Name = file.GetName(), .Content = file.GetContent()});
+    }
+    settings.ValidateFiles();
     for (const auto& pragma : proto.GetPragmas()) {
         settings.AddPragma(pragma.GetName(), TVector<TString>(pragma.GetValue().begin(), pragma.GetValue().end()));
     }
     return settings;
-}
-
-TString ProjectSettingsToJson(const TProjectSettings& settings) {
-    return NJson2Yson::ConvertYson2Json(NYT::NodeToYsonString(ProjectSettingsToYson(settings)));
 }
 
 TProjectSettings ProjectSettingsFromYson(const NYT::TNode& settings) {
@@ -69,14 +47,15 @@ TProjectSettings ProjectSettingsFromYson(const NYT::TNode& settings) {
         if (settings.HasKey("DefaultCluster")) {
             projectSettings.DefaultCluster = settings["DefaultCluster"].AsString();
         }
-        field = "LangVer";
-        if (settings.HasKey("LangVer")) {
-            projectSettings.LangVer = ParseProjectLangVersion(settings["LangVer"].AsString());
-        }
         field = "Attributes";
         if (settings.HasKey("Attributes")) {
             YQL_ENSURE(settings["Attributes"].IsMap(), "Project attributes must be a map");
             projectSettings.Attributes = settings["Attributes"];
+        }
+        field = "Parameters";
+        if (settings.HasKey("Parameters")) {
+            projectSettings.Parameters = settings["Parameters"];
+            projectSettings.ValidateParameters();
         }
         field = "Pragmas";
         if (settings.HasKey("Pragmas")) {
@@ -89,6 +68,17 @@ TProjectSettings ProjectSettingsFromYson(const NYT::TNode& settings) {
                 field = "Pragmas.Name";
                 projectSettings.AddPragma(pragma["Name"].AsString(), std::move(values));
             }
+        }
+        field = "Files";
+        if (settings.HasKey("Files")) {
+            for (const auto& entry : settings["Files"].AsList()) {
+                field = "Files.Name";
+                const auto& name = entry["Name"].AsString();
+                field = "Files.Content";
+                projectSettings.Files.push_back({.Name = name, .Content = entry["Content"].AsString()});
+            }
+            field = "Files";
+            projectSettings.ValidateFiles();
         }
         return projectSettings;
     } catch (const std::exception& error) {
@@ -106,8 +96,15 @@ NYT::TNode ProjectSettingsToYson(const TProjectSettings& settings) {
         pragmas.Add(NYT::TNode()("Name", pragma.Name)("Value", values));
     }
     auto node = NYT::TNode()("Pragmas", pragmas)("DefaultCluster", settings.DefaultCluster)("Attributes", settings.Attributes);
-    if (settings.LangVer) {
-        node["LangVer"] = FormatProjectLangVersion(*settings.LangVer);
+    if (!settings.Parameters.AsMap().empty()) {
+        node["Parameters"] = settings.Parameters;
+    }
+    if (!settings.Files.empty()) {
+        auto files = NYT::TNode::CreateList();
+        for (const auto& file : settings.Files) {
+            files.Add(NYT::TNode()("Name", file.Name)("Content", file.Content));
+        }
+        node["Files"] = std::move(files);
     }
     return node;
 }

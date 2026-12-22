@@ -863,7 +863,9 @@ private:
         if (IsExecuteAction(QueryState->RequestEv->GetAction())) {
             auto ru = CalcRequestUnit(stats);
             record.SetConsumedRu(ru);
-            CollectSystemViewQueryStats(ctx, &stats, queryDuration, QueryState->RequestEv->GetDatabase(), ru);
+            if (!QueryState->RequestEv->ParentReportsSysViewStats) {
+                CollectSystemViewQueryStats(ctx, &stats, queryDuration, QueryState->RequestEv->GetDatabase(), ru);
+            }
             auto requestInfo = TKqpRequestInfo(QueryState->RequestEv->GetTraceId(), SessionId);
             SlowLogQuery(ctx, Config.Get(), requestInfo, queryDuration, record.GetYdbStatus(), QueryState->RequestEv->GetUserToken(),
                 QueryState->RequestEv->GetParametersSize(), &record, [this] () { return this->ExtractQueryText(); });

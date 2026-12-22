@@ -1,12 +1,17 @@
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
 
+#include <ydb/core/base/tablet_pipecache.h>
 #include <ydb/core/client/minikql_compile/mkql_compile_service.h>
 #include <ydb/core/kqp/common/kqp_yql.h>
 #include <ydb/core/kqp/common/kqp.h>
+#include <ydb/core/kqp/common/events/events.h>
+#include <ydb/core/kqp/common/simple/services.h>
 #include <ydb/core/kqp/gateway/kqp_metadata_loader.h>
 #include <ydb/core/kqp/host/kqp_host_impl.h>
 #include <ydb/core/tx/datashard/datashard.h>
+#include <ydb/core/tx/datashard/datashard_impl.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
+#include <ydb/core/tx/long_tx_service/public/events.h>
 #include <ydb/core/tx/schemeshard/index/build_index.h>
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/tx/schemeshard/schemeshard_impl.h>
@@ -49,6 +54,20 @@ Y_UNIT_TEST_SUITE(KqpVectorIndexes) {
         const auto txSettings = TTxControl::BeginTx(TTxSettings::SerializableRW()).CommitTx();
         return session.ExecuteDataQuery(query, txSettings,
             TExecDataQuerySettings().KeepInQueryCache(true).CollectQueryStats(ECollectQueryStatsMode::Basic)).ExtractValueSync();
+    }
+
+    TEvKqp::IVectorIndexLevelsCachePtr GetVectorIndexLevelsCache(TTestActorRuntime& runtime) {
+        auto edge = runtime.AllocateEdgeActor();
+        runtime.Send(new IEventHandle(MakeKqpProxyID(runtime.GetNodeId(0)), edge,
+            new TEvKqp::TEvGetVectorIndexLevelsCacheRequest()));
+        auto response = runtime.GrabEdgeEventRethrow<TEvKqp::TEvGetVectorIndexLevelsCacheResponse>(edge);
+        return response->Get()->CachePtr;
+    }
+
+    void WaitForLevelCacheGrowth(TTestActorRuntime& runtime) {
+        auto cache = GetVectorIndexLevelsCache(runtime);
+        UNIT_ASSERT(cache);
+        runtime.WaitFor("level cache growth", [cache] { return cache->MaxBytes() > 0; });
     }
 
     std::vector<i64> DoPositiveQueryVectorIndex(TSession& session, TTxSettings txSettings, const TString& query, int flags = 0) {
@@ -299,6 +318,76 @@ Y_UNIT_TEST_SUITE(KqpVectorIndexes) {
         auto session = DoCreateTableForVectorIndex(db, flags);
         DoCreateVectorIndex(session, flags);
         return session;
+    }
+
+    Y_UNIT_TEST_TWIN(ScanQueryRetainsVectorIndexSnapshot, Hnsw) {
+        auto settings = TKikimrSettings().SetUseRealThreads(false).SetEnableHnswIndex(Hnsw);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableVectorSearchActor(true);
+        TKikimrRunner kikimr(settings);
+        auto& server = kikimr.GetTestServer();
+        auto& runtime = *server.GetRuntime();
+        auto& config = runtime.GetAppData(0).DataShardConfig;
+        config.SetKeepSnapshotTimeout(1000);
+        config.SetCleanupSnapshotPeriod(100);
+
+        auto db = kikimr.GetTableClient();
+        auto session = kikimr.RunCall([&] { return DoOnlyCreateTableForVectorIndex(db, F_NON_PARTITIONED); });
+        const auto execute = [&](const TString& query) {
+            auto result = runtime.WaitFuture(session.ExecuteDataQuery(query, TTxControl::BeginTx().CommitTx()));
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            return result;
+        };
+        execute(R"(
+            UPSERT INTO `/Root/TestTable` (pk, emb, data) VALUES
+                (1, Untag(Knn::ToBinaryStringFloat([1.0f, 0.0f]), "FloatVector"), "first"),
+                (2, Untag(Knn::ToBinaryStringFloat([0.0f, 1.0f]), "FloatVector"), "second");
+        )");
+        const auto index = runtime.WaitFuture(session.ExecuteSchemeQuery(TStringBuilder()
+            << "ALTER TABLE `/Root/TestTable` ADD INDEX index1 GLOBAL USING "
+            << (Hnsw ? "hnsw" : "vector_kmeans_tree") << " ON (emb) WITH ("
+            << "similarity=cosine, vector_type=\"float\", vector_dimension=2, levels=1, clusters=2"
+            << (Hnsw ? ", min_rows=1" : "") << ");"));
+        UNIT_ASSERT_C(index.IsSuccess(), index.GetIssues().ToString());
+        const TString query = R"(
+            SELECT pk FROM `/Root/TestTable` VIEW index1
+            ORDER BY Knn::CosineDistance(emb, Knn::ToBinaryStringFloat([1.0f, 0.0f])) LIMIT 1;
+        )";
+        CompareYson("[[1]]", FormatResultSetYson(execute(query).GetResultSet(0)));
+
+        const auto sender = runtime.AllocateEdgeActor();
+        const auto postingShards = GetTableShards(&server, sender, "/Root/TestTable/index1/indexImplPostingTable");
+        const auto mainShards = GetTableShards(&server, sender, "/Root/TestTable");
+        UNIT_ASSERT_VALUES_EQUAL(mainShards.size(), 1u);
+        TBlockEvents<TEvPipeCache::TEvForward> blocked(runtime, [&](const auto& ev) {
+            const auto* forward = ev->Get();
+            return IsIn(postingShards, forward->TabletId) && forward->Ev->Type() == TEvDataShard::TEvRead::EventType;
+        });
+        auto scan = db.StreamExecuteScanQuery(query);
+        runtime.WaitFor("vector posting read", [&] { return !blocked.empty(); }, TDuration::Seconds(30));
+        blocked.Stop();
+        const auto* forward = blocked.front()->Get();
+        const auto* read = static_cast<const TEvDataShard::TEvRead*>(forward->Ev.Get());
+        const auto& snapshot = read->Record.GetSnapshot();
+        const TRowVersion version(snapshot.GetStep(), snapshot.GetTxId());
+        UNIT_ASSERT(version);
+        const auto shardFor = [&](ui64 id) {
+            auto* shard = dynamic_cast<NDataShard::TDataShard*>(runtime.FindActor(ResolveTablet(runtime, id)));
+            UNIT_ASSERT(shard);
+            return shard;
+        };
+        const auto* posting = shardFor(forward->TabletId);
+        const auto* main = shardFor(mainShards.front());
+        execute("DELETE FROM `/Root/TestTable`;");
+        CompareYson("[]", FormatResultSetYson(execute(query).GetResultSet(0)));
+        // A non-covering KMeans search also needs its original snapshot for the main-table lookup.
+        runtime.WaitFor("posting and main shard MVCC cleanup", [&] {
+            return posting->GetSnapshotManager().GetLowWatermark() > version &&
+                   main->GetSnapshotManager().GetLowWatermark() > version;
+        }, TDuration::Seconds(30));
+        blocked.Unblock();
+
+        auto it = runtime.WaitFuture(scan);
+        CompareYson("[[1]]", kikimr.RunCall([&] { return StreamResultToYson(it); }));
     }
 
     Y_UNIT_TEST_QUAD(VectorIndexAutoupdate, Prefixed, EnableIndexStreamWrite) {
@@ -1045,6 +1134,61 @@ Y_UNIT_TEST_SUITE(KqpVectorIndexes) {
                     << "enableVectorSearchActor=" << enableVectorSearchActor << " topK=" << topK;
                 UNIT_ASSERT_C(result.IsSuccess(), ctx << ": " << result.GetIssues().ToString());
                 UNIT_ASSERT_VALUES_EQUAL_C(result.GetResultSet(0).RowsCount(), topK + 1, ctx);
+            }
+        }
+    }
+
+    Y_UNIT_TEST(CachedVectorSearchSnapshotIncludesIndexTables) {
+        auto settings = TKikimrSettings().SetUseRealThreads(false).SetWithSampleTables(false);
+        settings.FeatureFlags.SetEnableSnapshotsLocking(true);
+        settings.FeatureFlags.SetEnableDataShardSnapshotLocking(true);
+        auto* config = settings.AppConfig.MutableTableServiceConfig();
+        config->SetEnableVectorSearchActor(true);
+        config->SetEnableReadCommittedIsolation(true);
+        TKikimrRunner kikimr(settings);
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        auto db = kikimr.GetTableClient();
+        kikimr.RunCall([&] { DoCreateTableAndVectorIndex(db); });
+
+        const auto sender = runtime.AllocateEdgeActor();
+        THashMap<TPathId, TString> expectedTables;
+        for (const char* path : {"/Root/TestTable", "/Root/TestTable/index1/indexImplLevelTable",
+                "/Root/TestTable/index1/indexImplPostingTable"}) {
+            const auto info = Navigate(runtime, sender, path, NSchemeCache::TSchemeCacheNavigate::EOp::OpTable);
+            const auto& id = info->ResultSet.at(0).TableId.PathId;
+            UNIT_ASSERT_C(id, path);
+            expectedTables.emplace(id, path);
+        }
+        UNIT_ASSERT_VALUES_EQUAL(expectedTables.size(), 3);
+
+        auto queryClient = kikimr.GetQueryClient();
+        auto session = runtime.WaitFuture(queryClient.GetSession()).GetSession();
+        const auto search = [&] {
+            return runtime.WaitFuture(session.ExecuteQuery(R"(
+                SELECT pk FROM `/Root/TestTable` VIEW index1
+                ORDER BY Knn::CosineDistance(emb, "\x75\x76\x02") LIMIT 1;
+            )", NQuery::TTxControl::BeginTx(NQuery::TTxSettings::ReadCommittedRW()).CommitTx(),
+                NQuery::TExecuteQuerySettings().StatsMode(NQuery::EStatsMode::Basic)));
+        };
+        auto warm = search();
+        UNIT_ASSERT_C(warm.IsSuccess(), warm.GetIssues().ToString());
+
+        TVector<TVector<TTableId>> scopes;
+        auto observer = runtime.AddObserver<NLongTxService::TEvLongTxService::TEvAcquireReadSnapshot>(
+            [&](const auto& ev) { scopes.push_back(ev->Get()->TableIds); });
+        auto result = search();
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        CompareYson("[[8]]", FormatResultSetYson(result.GetResultSet(0)));
+        UNIT_ASSERT(result.GetStats());
+        UNIT_ASSERT(TProtoAccessor::GetProto(*result.GetStats()).compilation().from_cache());
+        UNIT_ASSERT_C(!scopes.empty(), "Cached vector search did not acquire a snapshot");
+        for (const auto& ids : scopes) {
+            // An empty scope retains this snapshot for every table.
+            if (!ids.empty()) {
+                for (const auto& [id, path] : expectedTables) {
+                    UNIT_ASSERT_C(AnyOf(ids, [&](const TTableId& table) { return table.PathId == id; }),
+                        "Snapshot does not retain " << path);
+                }
             }
         }
     }
@@ -2323,6 +2467,22 @@ Y_UNIT_TEST_SUITE(KqpVectorIndexes) {
 
         int firstLevelReads = levelTableReadCount.load();
 
+        // The first put only requested cache capacity; wait for the first batch to be allocated,
+        // then run one more query to actually populate the cache.
+        WaitForLevelCacheGrowth(*runtime);
+        {
+            levelTableReadCount = 0;
+            postingTableReadCount = 0;
+
+            auto result = kikimr.RunCall([&] {
+                return session.ExecuteDataQuery(query1, TTxControl::BeginTx(TTxSettings::SerializableRW()).CommitTx())
+                    .ExtractValueSync();
+            });
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            UNIT_ASSERT_C(levelTableReadCount.load() > 0,
+                "Query after cache growth should read from level table and populate the cache");
+        }
+
         // Second query with the same target - should NOT read from level table (cached)
         {
             levelTableReadCount = 0;
@@ -2397,6 +2557,8 @@ Y_UNIT_TEST_SUITE(KqpVectorIndexes) {
 
         int levelTableReadCount = 0;
         int levelTablePartialResults = 0;
+        std::optional<TPathId> levelPathId;
+        std::unordered_set<TString> cachedKeys;
         // Read ids are only unique per lookup actor, so they are keyed by the shard actor.
         THashMap<TActorId, std::unordered_set<ui64>> levelReadIds;
 
@@ -2407,6 +2569,16 @@ Y_UNIT_TEST_SUITE(KqpVectorIndexes) {
                 }
                 levelTableReadCount++;
                 levelReadIds[ev->GetRecipientRewrite()].insert(ev->Get()->Record.GetReadId());
+                const auto& record = ev->Get()->Record;
+                if (!levelPathId) {
+                    levelPathId.emplace(record.GetTableId().GetOwnerId(), record.GetTableId().GetTableId());
+                }
+                for (const auto& tableRange : ev->Get()->Ranges) {
+                    const auto cells = tableRange.From.GetCells();
+                    if (!cells.empty()) {
+                        cachedKeys.insert(TSerializedCellVec::Serialize({cells[0]}));
+                    }
+                }
                 // Force the data shard to send level table rows page by page
                 ev->Get()->Record.SetMaxRowsInResult(1);
             });
@@ -2432,6 +2604,10 @@ Y_UNIT_TEST_SUITE(KqpVectorIndexes) {
             VIEW index1 ORDER BY Knn::CosineDistance(emb, $TargetEmbedding)
             LIMIT 10
         )"));
+
+        auto getLevelsCache = [&]() {
+            return GetVectorIndexLevelsCache(*runtime);
+        };
 
         auto runQuery = [&]() {
             levelTableReadCount = 0;
@@ -2463,6 +2639,39 @@ Y_UNIT_TEST_SUITE(KqpVectorIndexes) {
                 "The test did not manage to split level table reads into several pages");
             UNIT_ASSERT_VALUES_EQUAL_C(firstPks.size(), 10u,
                 "First query should return all rows of the table");
+
+            UNIT_ASSERT(levelPathId.has_value());
+            UNIT_ASSERT(!cachedKeys.empty());
+
+            // The first query's put only requested cache capacity. Wait for the first batch,
+            // then run one more query to populate the cache.
+            WaitForLevelCacheGrowth(*runtime);
+            auto filledPks = runQuery();
+            UNIT_ASSERT_C(levelTableReadCount > 0,
+                "Query after cache growth should read from level table and populate the cache");
+            UNIT_ASSERT(filledPks == firstPks);
+
+            auto cache = getLevelsCache();
+            UNIT_ASSERT(cache);
+            UNIT_ASSERT_C(cache->Size() > 0, "Level cache should contain entries after the cache is populated");
+            for (const TString& key : cachedKeys) {
+                auto data = cache->Get(*levelPathId, key);
+                UNIT_ASSERT_C(data, "Expected level table parent to be cached");
+                UNIT_ASSERT(!data->BatchRows.empty());
+                bool first = true;
+                ui64 prevId = 0;
+                for (const auto& row : data->BatchRows) {
+                    UNIT_ASSERT_VALUES_EQUAL(row.size(), 2u);
+                    ui64 id = row[0].AsValue<ui64>();
+                    if (!first) {
+                        UNIT_ASSERT_C(id >= prevId,
+                            "Cached level table rows must be sorted by cluster id: "
+                            << prevId << " > " << id);
+                    }
+                    prevId = id;
+                    first = false;
+                }
+            }
         }
 
         {
@@ -2535,6 +2744,19 @@ Y_UNIT_TEST_SUITE(KqpVectorIndexes) {
             UNIT_ASSERT_C(levelTableReadCount.load() > 0,
                 "First query should read from level table, got " << levelTableReadCount.load());
             Cerr << "Query 1 (first session tx): level reads = " << levelTableReadCount.load() << Endl;
+        }
+
+        // The first put only requested cache capacity; wait for allocation and populate the cache.
+        WaitForLevelCacheGrowth(*runtime);
+        {
+            levelTableReadCount = 0;
+            auto result = kikimr.RunCall([&] {
+                return session.ExecuteDataQuery(query, TTxControl::BeginTx(TTxSettings::SerializableRW()).CommitTx())
+                    .ExtractValueSync();
+            });
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            UNIT_ASSERT_C(levelTableReadCount.load() > 0,
+                "Query after cache growth should read from level table and populate the cache");
         }
 
         // Second query in NEW TRANSACTION (different snapshot!) - should still hit cache

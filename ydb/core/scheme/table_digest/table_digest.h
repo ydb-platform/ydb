@@ -18,6 +18,7 @@ struct TColumn {
   TString Name;
   NScheme::TTypeInfo Type;
   bool Nullable = true;
+  bool Excluded = false;
 };
 
 // A reusable adapter for a shard scan or another native TCell consumer.
@@ -32,6 +33,7 @@ public:
 
   void AddRow(TConstArrayRef<TCell> cells);
   void Merge(const NYql::NDigest::TState &other);
+  void Reset();
 
   const NYql::NDigest::TState &GetState() const { return State_; }
 

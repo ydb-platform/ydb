@@ -169,7 +169,7 @@ class TTxAllocatorState: public TTimeAndRandomProvider {
 public:
     std::shared_ptr<NKikimr::NMiniKQL::TScopedAlloc> Alloc;
     NKikimr::NMiniKQL::TTypeEnvironment TypeEnv;
-    NKikimr::NMiniKQL::TMemoryUsageInfo MemInfo;
+    NKikimr::NMiniKQL::TMemoryUsageHolder MemInfo;
     NKikimr::NMiniKQL::THolderFactory HolderFactory;
 
     using TPtr = std::shared_ptr<TTxAllocatorState>;

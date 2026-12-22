@@ -75,31 +75,41 @@ public:
 
     TWriteTxAssignment AssignTableWriteTxs(
         const TPendingWriteVersions& pendingVersions,
-        const TIndexBuilds& indexBuilds);
+        const TIndexBuilds& indexBuilds,
+        ui64 committingWriteTxId,
+        const TRowVersion& alreadyCommittedVersion);
+    TWriteTxAssignment AssignSharedWriteTx(const TPendingWriteVersions& pendingVersions);
+    void JoinEarliestWriteTx(const TPendingWriteVersions& pendingVersions);
     std::optional<TAssignedWriteTx> AssignIndexWriteTx(
         const TRowVersion& version,
         const TRowVersion& joinVersion,
         ui64 committingWriteTxId);
     bool StartIndexJoin(const TRowVersion& joinVersion);
+    // Drops the join write tx and the ones opened after it for an abandoned index join.
+    void DropIndexJoin(const TRowVersion& joinVersion, ui64 committingWriteTxId);
 
     std::optional<TAssignedWriteTx> GetWriteTxToCommit() const;
+    std::optional<TAssignedWriteTx> FindWriteTx(ui64 writeTxId) const;
     void ConfirmWriteTxCommit(ui64 writeTxId);
 
     const TAssignedTxIds& GetAssignedTxIds() const;
     TGlobalWriteTxsDiff ExtractChanges();
 
 private:
+    std::optional<TAssignedWriteTx> FindWriteTxToReuse(ui64 committingWriteTxId) const;
     std::optional<TAssignedWriteTx> FindOrOpenTableWriteTx(
         const TRowVersion& version,
         bool matchLaterWriteTx);
+    std::optional<TAssignedWriteTx> FindOrExtendSharedWriteTx(const TRowVersion& version);
     bool CoverOverflowVersions(
         const TRowVersion& lastOverflowVersion,
-        const TIndexBuilds& indexBuilds);
+        const TIndexBuilds& indexBuilds,
+        ui64 committingWriteTxId);
     std::optional<TAssignedWriteTx> OpenWriteTx(const TRowVersion& version);
     TAssignedWriteTx ExtendWriteTx(const TRowVersion& to, const TRowVersion& version);
     TAssignedWriteTx ExtendLastWriteTx(const TRowVersion& version);
     void InsertWriteTx(const TWriteTxRange& range, ui64 writeTxId);
-    void EraseWriteTx(TAssignedTxIds::iterator it);
+    void EraseWriteTx(TAssignedTxIds::const_iterator it);
 
     TGlobalWriteTxsConfig Config;
     TAllocatedTxIds::TPtr AllocatedTxIds;

@@ -79,6 +79,23 @@ def test_pdisk_type_selection(strategy, pdisk_type, expected_groups, expected_hi
     assert by_group_ids.list_candidate_vslots()[0] == candidates
 
 
+@pytest.mark.parametrize('pdisk_type, limit, expect_wait', [
+    (None, 2, True),
+    ('NVME', 2, False),
+    ('NVME', 1, True),
+])
+def test_replication_limit_respects_pdisk_type(strategy, pdisk_type, limit, expect_wait):
+    info = strategy.cluster_info
+    for pdisk, vslot, media_type in zip(info.base_config.PDisk, info.base_config.VSlot, ('NVME', 'NVME', 'SSD')):
+        pdisk.Type = balance.common.EPDiskType.Value(media_type)
+        vslot.Status = 'REPLICATING'
+
+    strategy.args.pdisk_type = pdisk_type
+    strategy.args.max_replicating_pdisks = limit
+    by_type = balance.VSlotBalancingStrategy(strategy.args, info, strategy.groups_info)
+    assert bool(by_type.check_waiting_conditions()) == expect_wait
+
+
 @pytest.fixture
 def inferred_settings_strategy(strategy, monkeypatch):
     base_config = balance.common.kikimr_bsconfig.TBaseConfig()
@@ -153,6 +170,25 @@ def test_destination_capacity(strategy, monkeypatch, expected_slot_count, donors
     monkeypatch.setattr(balance.common, 'invoke_bsc_request', invoke)
     assert strategy.reassign_vslot(info.base_config.VSlot[0], False) == accepted
     assert requests == ([True, False] if accepted else [True])
+
+
+def test_space_ratio_accounts_for_donor_allocated_size(strategy):
+    info = strategy.cluster_info
+    source, other, _ = info.base_config.PDisk
+    source.PDiskMetrics.TotalSize = 100
+    source.PDiskMetrics.AvailableSize = 10
+    other.PDiskMetrics.TotalSize = 200
+    other.PDiskMetrics.AvailableSize = 70
+
+    source_vslot, other_vslot, acceptor = info.base_config.VSlot
+    for slot_id, allocated_size in ((2, 10), (3, 20)):
+        donor = acceptor.Donors.add()
+        donor.VSlotId.CopyFrom(source_vslot.VSlotId)
+        donor.VSlotId.VSlotId = slot_id
+        donor.VDiskMetrics.AllocatedSize = allocated_size
+
+    by_space = balance.SpaceRatioBalancingStrategy(strategy.args, info, strategy.groups_info)
+    assert by_space.order_candidate_vslots([source_vslot, other_vslot]) == [[other_vslot], [source_vslot]]
 
 
 @pytest.mark.parametrize('strategy_type', [balance.VSlotBalancingStrategy, balance.SpaceRatioBalancingStrategy])

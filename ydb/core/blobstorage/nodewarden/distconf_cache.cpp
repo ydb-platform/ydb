@@ -18,7 +18,7 @@ namespace NKikimr::NStorage {
                 for (auto pos = CacheSubscriptions.lower_bound(std::make_tuple(it->first, TActorId()));
                         pos != CacheSubscriptions.end() && std::get<0>(*pos) == it->first; ++pos) {
                     const auto& [key, actorId] = *pos;
-                    Send(actorId, new TEvNodeWardenQueryCacheResult(item.GetKey(), item.HasValue()
+                    Send(actorId, NActors::NewEvent<TEvNodeWardenQueryCacheResult>(item.GetKey(), item.HasValue()
                         ? std::make_optional(std::make_tuple(item.GetGeneration(), item.GetValue()))
                         : std::nullopt));
                 }
@@ -57,9 +57,9 @@ namespace NKikimr::NStorage {
         for (const auto& [sessionId, actorId] : DynamicConfigSubscribers) {
             auto ev = std::make_unique<TEvNodeWardenDynamicConfigPush>();
             ev->Record.MutableCacheUpdate()->CopyFrom(updates);
-            auto handle = std::make_unique<IEventHandle>(actorId, SelfId(), ev.release());
+            auto handle = IEventHandle::CreateUnique(actorId, SelfId(), ev.release());
             handle->Rewrite(TEvInterconnect::EvForward, sessionId);
-            TActivationContext::Send(handle.release());
+            TActivationContext::Send(std::move(handle));
         }
     }
 
@@ -83,7 +83,7 @@ namespace NKikimr::NStorage {
             CacheSubscriptions.emplace(msg.Key, ev->Sender);
         }
         const auto it = Cache.find(msg.Key);
-        Send(ev->Sender, new TEvNodeWardenQueryCacheResult(msg.Key, it != Cache.end() && it->second.Value
+        Send(ev->Sender, NActors::NewEvent<TEvNodeWardenQueryCacheResult>(msg.Key, it != Cache.end() && it->second.Value
             ? std::make_optional(std::make_tuple(it->second.Generation, *it->second.Value))
             : std::nullopt));
     }

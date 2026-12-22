@@ -1,6 +1,7 @@
 #include "codec.h"
 
 #include "codec_detail.h"
+#include "xor_codec.h"
 
 #include <library/cpp/erasure/lrc_isa.h>
 #include <library/cpp/erasure/reed_solomon_isa.h>
@@ -15,6 +16,10 @@ ICodec* FindCodec(ECodec codecId)
 {
     // NB: Changing the set of supported codecs or their properties requires master reign promotion.
     switch (codecId) {
+        case ECodec::Xor_2_1:
+        case ECodec::EvenOdd_4_2:
+            return NDetail::FindXorCodec(codecId);
+
         // These codecs use ISA-l as a backend.
         case ECodec::IsaReedSolomon_3_3: {
             static NDetail::TCodec<

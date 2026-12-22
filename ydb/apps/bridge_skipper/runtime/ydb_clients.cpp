@@ -56,6 +56,11 @@ void Fail(TInventoryResult& result, TStringBuf status) {
     result.Error = status;
 }
 
+void Fail(TDatabaseResult& result, TStringBuf status) {
+    result.Rpc.Success = false;
+    result.Rpc.Status = status;
+}
+
 struct TTokenFactory final : NYdb::ICredentialsProviderFactory {
     std::shared_ptr<TTokenSource> Source;
 
@@ -177,6 +182,47 @@ public:
         Clients.erase(endpoint);
     }
 
+    void ReadDatabases(TRpcRequest request, EYdbMethod method, TString database,
+        std::function<void(TDatabaseResult)> completed) override
+    {
+        TDatabaseResult base;
+        base.Rpc.Request = std::move(request);
+        base.Rpc.Method = method;
+        base.Database = database;
+        auto* client = Find(base.Rpc.Request);
+        if (!client) {
+            CompleteInvalid(std::move(base), std::move(completed));
+            return;
+        }
+        const auto timeout = Timing.ReadTimeout;
+        if (WireMethod(method) == EYdbMethod::DatabaseStorage) {
+            Launch(std::move(base), std::move(completed), [client, timeout] {
+                return client->Bridge.ListDatabaseSynchronization(NYdb::NBridge::TListDatabaseSynchronizationSettings()
+                    .OperationTimeout(timeout).ClientTimeout(timeout + DatabaseRpcDeadlineSlack));
+            }, DecodeDatabaseStorage);
+        } else if (WireMethod(method) == EYdbMethod::DatabaseList) {
+            Launch(std::move(base), std::move(completed), [client, timeout] {
+                return client->Cms.ListDatabases(NYdb::NCms::TListDatabasesSettings()
+                    .OperationTimeout(timeout).ClientTimeout(timeout + DatabaseRpcDeadlineSlack));
+            }, [](const auto& reply, TRpcResult rpc, const TRedactor& redactor) {
+                TDatabaseResult result;
+                result.Rpc = std::move(rpc);
+                FillStatus(result.Rpc, reply, redactor);
+                if (result.Rpc.Success) {
+                    result.Paths = reply.GetPaths();
+                }
+                return result;
+            });
+        } else {
+            Launch(std::move(base), std::move(completed), [client, timeout, database] {
+                return client->Cms.GetDatabaseStatus(Std(database), NYdb::NCms::TGetDatabaseStatusSettings()
+                    .OperationTimeout(timeout).ClientTimeout(timeout + DatabaseRpcDeadlineSlack));
+            }, [database](const auto& reply, TRpcResult rpc, const TRedactor& redactor) {
+                return DecodeDatabaseOwner(reply, std::move(rpc), redactor, database);
+            });
+        }
+    }
+
     void Discover(TRpcRequest request, std::function<void(TInventoryResult)> completed) override {
         TInventoryResult base;
         base.Rpc.Request = std::move(request);
@@ -212,15 +258,11 @@ public:
                         return;
                     }
                     TString mainYaml;
-                    TString storageYaml;
                     if (!config.Transient()) {
                         for (const auto& entry : config.GetConfigs()) {
                             if (std::holds_alternative<NYdb::NConfig::TMainConfigIdentity>(entry.Identity)) {
                                 Y_ENSURE(mainYaml.empty(), "ambiguous main config");
                                 mainYaml = entry.Config;
-                            } else if (std::holds_alternative<NYdb::NConfig::TStorageConfigIdentity>(entry.Identity)) {
-                                Y_ENSURE(storageYaml.empty(), "ambiguous storage config");
-                                storageYaml = entry.Config;
                             }
                         }
                     }
@@ -229,7 +271,7 @@ public:
                         finish(std::move(base));
                         return;
                     }
-                    const auto database = DiscoveryDatabase(mainYaml, storageYaml);
+                    const auto database = DiscoveryDatabase(mainYaml);
                     const auto endpoint = ParseEndpoint(base.Rpc.Request.Endpoint);
                     auto discovery = std::make_shared<NYdb::NDiscovery::TDiscoveryClient>(*driver,
                         MakePinnedClientSettings(endpoint).Database(Std(database)));
@@ -263,12 +305,14 @@ private:
         TString Pile;
         NYdb::NBridge::TBridgeClient Bridge;
         NYdb::NMonitoring::TMonitoringClient Monitoring;
+        NYdb::NCms::TCmsClient Cms;
         NYdb::NConfig::TConfigClient Config;
 
         TClients(const NYdb::TDriver& driver, const TEndpoint& endpoint, const TString& pile)
             : Pile(pile)
             , Bridge(driver, MakePinnedClientSettings(endpoint))
             , Monitoring(driver, MakePinnedClientSettings(endpoint))
+            , Cms(driver, MakePinnedClientSettings(endpoint))
             , Config(driver, MakePinnedClientSettings(endpoint)) {
         }
     };
@@ -355,24 +399,44 @@ void TTokenSource::Reload() {
     if (!File) {
         return;
     }
-    TMaybe<TString> token;
-    try {
-        token = Loader(File);
-    } catch (const yexception&) {
-        return;
-    }
-    {
-        std::lock_guard lock(Mutex);
-        if (Current->Value == *token) {
+
+    // Allow a fresh open while another reader is stuck on a replaced file.
+    // If a concurrent refresh wins, re-read once before replacing its token.
+    for (unsigned attempt = 0; attempt < 2; ++attempt) {
+        ui64 generation;
+        {
+            std::lock_guard lock(Mutex);
+            generation = ReloadGeneration;
+        }
+
+        TMaybe<TString> token;
+        try {
+            token = Loader(File);
+        } catch (const yexception&) {
             return;
         }
-        // A request retains its first version, including versions installed
-        // before the SDK actually asks for its credential. With no such owner,
-        // the previous version is destroyed instead of becoming global history.
-        Current->Next = std::make_shared<TTokenVersion>(*token);
-        Current = Current->Next;
+        if (!token) {
+            return;
+        }
+
+        {
+            std::lock_guard lock(Mutex);
+            if (generation != ReloadGeneration) {
+                continue;
+            }
+            // A successful read of the unchanged token also supersedes
+            // overlapping snapshots, including after rotation back to it.
+            ++ReloadGeneration;
+            if (Current->Value == *token) {
+                return;
+            }
+            // In-flight requests retain the versions the SDK might have read.
+            Current->Next = std::make_shared<TTokenVersion>(*token);
+            Current = Current->Next;
+        }
+        Cerr << "{\"event\":\"token_reloaded\",\"level\":\"info\",\"category\":\"credentials\"}\n";
+        return;
     }
-    Cerr << "{\"event\":\"token_reloaded\",\"level\":\"info\",\"category\":\"credentials\"}\n";
 }
 
 std::string TTokenSource::GetAuthInfo() const {
@@ -469,39 +533,26 @@ NYdb::TCommonClientSettings MakePinnedClientSettings(const TEndpoint& endpoint) 
         .DiscoveryMode(NYdb::EDiscoveryMode::Off);
 }
 
-TString DiscoveryDatabase(TStringBuf yaml, TStringBuf storageYaml) {
+TString DiscoveryDatabase(TStringBuf yaml) {
     try {
-        const auto parse = [](TStringBuf text) {
-            Y_ENSURE(text.size() <= 4 * 1024 * 1024);
-            const auto docs = YAML::LoadAll(std::string(text.data(), text.size()));
-            Y_ENSURE(docs.size() == 1);
-            const auto config = docs.front()["config"];
-            Y_ENSURE(config.IsMap());
-            return config;
-        };
-        const auto main = parse(yaml);
-        const auto storage = storageYaml.empty() ? YAML::Node(YAML::NodeType::Map) : parse(storageYaml);
-        // Node startup fills missing top-level keys from StorageConfig into
-        // MainConfig. Existing maps are kept whole, without recursive merging.
-        const auto field = [&](const char* key) {
-            const auto value = main[key];
-            return value.IsDefined() ? value : storage[key];
-        };
-        // Match YDB's raw YAML domain-name precedence. The v1 downgrade
-        // transform rejects dedicated storage and independently configured boards.
+        Y_ENSURE(yaml.size() <= 4 * 1024 * 1024);
+        const auto docs = YAML::LoadAll(std::string(yaml.data(), yaml.size()));
+        Y_ENSURE(docs.size() == 1);
+        const auto config = docs.front()["config"];
+        Y_ENSURE(config.IsMap());
         // TEphemeralInputFields.DomainName defaults to Root on the server.
         TString value = "Root";
-        const auto modernName = field("domain_name");
+        const auto modernName = config["domain_name"];
         if (modernName.IsDefined()) {
             Y_ENSURE(modernName.IsScalar());
             value = modernName.Scalar();
         }
-        const auto pools = field("storage_pool_types");
+        const auto pools = config["storage_pool_types"];
         Y_ENSURE(!pools.IsDefined() || pools.IsSequence());
         // MoveFields rebuilds the domain only for a nonempty top-level pool
         // list. Otherwise PrepareDomainsConfig keeps an existing domain name.
         if (!modernName.IsDefined() || !pools.IsDefined() || pools.size() == 0) {
-            const auto domainsConfig = field("domains_config");
+            const auto domainsConfig = config["domains_config"];
             if (domainsConfig.IsDefined()) {
                 Y_ENSURE(domainsConfig.IsMap());
                 const auto domains = domainsConfig["domain"];
@@ -600,20 +651,36 @@ TInventoryResult DecodeInventoryResult(const NYdb::NDiscovery::TListEndpointsRes
     return decoded;
 }
 
-TString ToString(EYdbMethod method) {
+EYdbMethod WireMethod(EYdbMethod method) {
     switch (method) {
+        case EYdbMethod::DatabaseRecheck: return EYdbMethod::DatabaseStorage;
+        case EYdbMethod::DatabaseListRecheck: return EYdbMethod::DatabaseList;
+        case EYdbMethod::DatabaseOwnerRecheck: return EYdbMethod::DatabaseOwner;
+        default: return method;
+    }
+}
+
+TString ToString(EYdbMethod method) {
+    switch (WireMethod(method)) {
         case EYdbMethod::PlainState:
             return "get_cluster_state";
         case EYdbMethod::ConnectivityState:
             return "get_cluster_state_connectivity";
         case EYdbMethod::SelfCheck:
             return "self_check";
+        case EYdbMethod::DatabaseStorage:
+            return "list_database_synchronization";
+        case EYdbMethod::DatabaseList:
+            return "list_databases";
+        case EYdbMethod::DatabaseOwner:
+            return "get_database_status";
         case EYdbMethod::Inventory:
             return "endpoint_inventory";
         case EYdbMethod::Update:
             return "update_cluster_state";
+        default:
+            return "OTHER";
     }
-    return "OTHER";
 }
 
 TString SdkStatusName(NYdb::EStatus status) {
@@ -642,6 +709,66 @@ EMutationOutcome ClassifyUpdateOutcome(NYdb::EStatus status) {
         default:
             return EMutationOutcome::Ambiguous;
     }
+}
+
+TDatabaseResult DecodeDatabaseStorage(const NYdb::NBridge::TListDatabaseSynchronizationResult& result,
+    TRpcResult rpc, const TRedactor& redactor)
+{
+    TDatabaseResult decoded;
+    decoded.Rpc = std::move(rpc);
+    FillStatus(decoded.Rpc, result, redactor);
+    if (!decoded.Rpc.Success) {
+        return decoded;
+    }
+    auto storage = std::make_shared<TDatabaseStorage>();
+    storage->Generation = result.GetClusterStateGeneration();
+    storage->ObservedAt = result.GetObservedAt();
+    storage->SentAt = decoded.Rpc.SentAt;
+    for (const auto& row : result.GetDatabases()) {
+        if (!row.DatabasePath || row.DatabasePath->empty()) {
+            storage->Unattributed = true;
+            continue;
+        }
+        TDatabaseCopy copy;
+        switch (row.StorageMode) {
+            case NYdb::NBridge::EStorageMode::Ordinary: copy.Mode = EStorageMode::Ordinary; break;
+            case NYdb::NBridge::EStorageMode::Bridged: copy.Mode = EStorageMode::Bridged; break;
+            case NYdb::NBridge::EStorageMode::Mixed: copy.Mode = EStorageMode::Mixed; break;
+            default: break; // Preserve unknown storage modes as unspecified.
+        }
+        const auto& counts = row.Groups;
+        // Match the storage controller and Viewer aggregate precedence.
+        if (!counts.Required) {
+            copy.Sync = ESynchronizationStatus::NotRequired;
+        } else if (counts.Synced == counts.Required) {
+            copy.Sync = ESynchronizationStatus::Synced;
+        } else if (counts.Syncing) {
+            copy.Sync = ESynchronizationStatus::Syncing;
+        } else {
+            copy.Sync = counts.Unknown ? ESynchronizationStatus::Unknown : ESynchronizationStatus::Pending;
+        }
+        auto& copies = storage->Owners[TString(*row.DatabasePath)];
+        if (!copies.emplace(row.PileName, std::move(copy)).second) {
+            Fail(decoded, "AMBIGUOUS_DATABASE_STORAGE");
+            return decoded;
+        }
+    }
+    decoded.Storage = std::move(storage);
+    return decoded;
+}
+
+TDatabaseResult DecodeDatabaseOwner(const NYdb::NCms::TGetDatabaseStatusResult& result,
+    TRpcResult rpc, const TRedactor& redactor, const TString& database)
+{
+    TDatabaseResult decoded;
+    decoded.Rpc = std::move(rpc);
+    decoded.Database = database;
+    FillStatus(decoded.Rpc, result, redactor);
+    if (decoded.Rpc.Success && result.GetPath() == Std(database)) {
+        const auto* shared = std::get_if<NYdb::NCms::TServerlessResources>(&result.GetResourcesKind());
+        decoded.Owner = shared ? TString(shared->SharedDatabasePath) : database;
+    }
+    return decoded;
 }
 
 TStateResult DecodeStateResult(
@@ -677,8 +804,21 @@ TStateResult DecodeStateResult(
         view.Piles.emplace(TString(pile.PileName), static_cast<EPileState>(pile.State));
     }
     if (const auto& pending = result.GetPendingPileOperation()) {
-        const auto kind = pending->Kind == NYdb::NBridge::TPendingPileOperation::EKind::ADD ? "ADD"
-            : pending->Kind == NYdb::NBridge::TPendingPileOperation::EKind::REMOVE ? "REMOVE" : "UNKNOWN";
+        using EKind = NYdb::NBridge::TPendingPileOperation::EKind;
+        const char* kind = "UNKNOWN";
+        switch (pending->Kind) {
+            case EKind::ADD:
+                kind = "ADD";
+                break;
+            case EKind::REMOVE:
+                kind = "REMOVE";
+                break;
+            case EKind::ROLLBACK:
+                kind = "ROLLBACK";
+                break;
+            default:
+                break;
+        }
         view.Pending = TPendingOperation{kind, TString(pending->PileName), redactor.Redact(pending->ErrorReason)};
     }
     decoded.Error = ValidateClusterView(view);

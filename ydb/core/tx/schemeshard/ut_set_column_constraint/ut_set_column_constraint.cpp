@@ -1135,11 +1135,10 @@ Y_UNIT_TEST_SUITE(SetNotNullTest) {
             {{NKikimrScheme::StatusInvalidParameter, "Cannot alter serial column 'key'"}});
     }
 
-    NKikimrSetColumnConstraint::TSetColumnConstraint DoGetRequest(
+    NKikimrSetColumnConstraint::TEvGetResponse DoGetResponse(
         ui64 setConstraintTxId,
         TTestActorRuntime& runtime,
-        const TString& root,
-        Ydb::StatusIds::StatusCode status = Ydb::StatusIds::SUCCESS)
+        const TString& root)
     {
         auto sender = runtime.AllocateEdgeActor();
         ForwardToTablet(runtime, TTestTxConfig::SchemeShard, sender,
@@ -1148,12 +1147,23 @@ Y_UNIT_TEST_SUITE(SetNotNullTest) {
         TAutoPtr<IEventHandle> handle;
         auto* event = runtime.GrabEdgeEvent<TEvSetColumnConstraint::TEvGetResponse>(handle);
         UNIT_ASSERT(event);
-        UNIT_ASSERT_VALUES_EQUAL_C(
-            event->Record.GetStatus(),
-            status,
-            event->Record.ShortDebugString());
 
-        return event->Record.GetSetColumnConstraint();
+        return event->Record;
+    }
+
+    NKikimrSetColumnConstraint::TSetColumnConstraint DoGetRequest(
+        ui64 setConstraintTxId,
+        TTestActorRuntime& runtime,
+        const TString& root,
+        Ydb::StatusIds::StatusCode status = Ydb::StatusIds::SUCCESS)
+    {
+        const auto response = DoGetResponse(setConstraintTxId, runtime, root);
+        UNIT_ASSERT_VALUES_EQUAL_C(
+            response.GetStatus(),
+            status,
+            response.ShortDebugString());
+
+        return response.GetSetColumnConstraint();
     }
 
     Y_UNIT_TEST_TWIN(GetRequestSimple, isShouldBeFailed) {
@@ -1967,6 +1977,32 @@ Y_UNIT_TEST_SUITE(SetNotNullTest) {
         {
             auto listResponse = TestListSetColumnConstraint(runtime, TTestTxConfig::SchemeShard, hiddenIn);
             UNIT_ASSERT_VALUES_EQUAL(listResponse.EntriesSize(), 0);
+        }
+
+        if (notFinished) {
+            const auto subscriber = runtime.AllocateEdgeActor();
+            ForwardToTablet(runtime, TTestTxConfig::SchemeShard, subscriber,
+                new TEvSchemeShard::TEvNotifyTxCompletion(setConstraintTxId));
+            UNIT_ASSERT(runtime.GrabEdgeEvent<TEvSchemeShard::TEvNotifyTxCompletionRegistered>(subscriber));
+
+            const auto cancelResponse = TestCancelSetColumnConstraint(runtime, TTestTxConfig::SchemeShard, 0, visibleIn, setConstraintTxId);
+            UNIT_ASSERT_VALUES_EQUAL_C(cancelResponse.GetStatus(), Ydb::StatusIds::SUCCESS, cancelResponse.ShortDebugString());
+            UNIT_ASSERT(runtime.GrabEdgeEvent<TEvSchemeShard::TEvNotifyTxCompletionResult>(subscriber, TDuration::Seconds(10)));
+            const auto operation = DoGetRequest(setConstraintTxId, runtime, visibleIn);
+            UNIT_ASSERT_VALUES_EQUAL_C(static_cast<int>(operation.GetState()),
+                static_cast<int>(Ydb::Table::SetNotNullState::STATE_CANCELLED), operation.ShortDebugString());
+            UNIT_ASSERT_VALUES_EQUAL_C(operation.IssuesSize(), 2, operation.ShortDebugString());
+            UNIT_ASSERT_VALUES_EQUAL(operation.GetIssues(0).message(), "Cancelled by user request");
+            UNIT_ASSERT_STRING_CONTAINS(operation.GetIssues(1).message(), "Table path id not found");
+
+            const auto listResponse = TestListSetColumnConstraint(runtime, TTestTxConfig::SchemeShard, visibleIn);
+            UNIT_ASSERT_VALUES_EQUAL(listResponse.EntriesSize(), 1);
+            const auto& entry = listResponse.GetEntries(0);
+            UNIT_ASSERT_VALUES_EQUAL_C(static_cast<int>(entry.GetState()),
+                static_cast<int>(Ydb::Table::SetNotNullState::STATE_CANCELLED), entry.ShortDebugString());
+            UNIT_ASSERT_VALUES_EQUAL_C(entry.IssuesSize(), 2, entry.ShortDebugString());
+            UNIT_ASSERT_VALUES_EQUAL(entry.GetIssues(0).message(), "Cancelled by user request");
+            UNIT_ASSERT_STRING_CONTAINS(entry.GetIssues(1).message(), "Table path id not found");
         }
 
         TestForgetSetColumnConstraint(runtime, ++txId, visibleIn, setConstraintTxId, Ydb::StatusIds::SUCCESS);
@@ -3021,6 +3057,209 @@ Y_UNIT_TEST_SUITE(SetNotNullTest) {
         TestCheckColumnsNotNull(runtime, tablePath, {{"value", true}});
     }
 
+    Y_UNIT_TEST_TWIN(ShouldRetryStepWhenBackupCopyEndsBeforeRefusalIsHandled, Unlocking) {
+        // given
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        ui64 txId = 100;
+
+        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
+              Name: "Table"
+              Columns { Name: "key"   Type: "Uint32" }
+              Columns { Name: "value" Type: "Utf8"   }
+              KeyColumnNames: ["key"]
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> step(runtime, [](const auto& ev) {
+            const auto& record = ev->Get()->Record;
+            if (record.TransactionSize() == 0) {
+                return false;
+            }
+            const auto& transaction = record.GetTransaction(0);
+            if (Unlocking) {
+                return transaction.GetOperationType() == NKikimrSchemeOp::ESchemeOpDropLock;
+            }
+            const auto& columns = transaction.GetAlterTable().GetColumns();
+            return transaction.GetOperationType() == NKikimrSchemeOp::ESchemeOpAlterTable && !columns.empty()
+                && columns[0].HasSetNotNullInProgress() && !columns[0].GetSetNotNullInProgress();
+        });
+        const ui64 setConstraintTxId = ++txId;
+        AsyncSetColumnConstraint(runtime, setConstraintTxId, TTestTxConfig::SchemeShard,
+            "/MyRoot", "/MyRoot/Table", {"value"});
+        runtime.WaitFor("step proposed", [&] { return !step.empty(); });
+        const ui64 stepTxId = step[0]->Get()->Record.GetTxId();
+
+        TBlockEvents<TEvDataShard::TEvProposeTransaction> copyPropose(runtime);
+        const ui64 copyTxId = ++txId;
+        AsyncConsistentCopyTables(runtime, copyTxId, "/MyRoot", R"(
+            CopyTableDescriptions {
+                SrcPath: "/MyRoot/Table"
+                DstPath: "/MyRoot/TableBackup"
+                IsBackup: true
+            }
+        )");
+        runtime.WaitFor("block copy propose to datashards", [&] { return !copyPropose.empty(); });
+
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransactionResult> stepResult(runtime, [&](const auto& ev) {
+            return ev->Get()->Record.GetTxId() == stepTxId;
+        });
+        step.Stop().Unblock();
+        runtime.WaitFor("step refused", [&] { return !stepResult.empty(); });
+        UNIT_ASSERT_VALUES_EQUAL(static_cast<int>(stepResult[0]->Get()->Record.GetStatus()),
+            static_cast<int>(NKikimrScheme::StatusMultipleModifications));
+
+        copyPropose.Stop().Unblock();
+        env.TestWaitNotification(runtime, copyTxId);
+
+        // when
+        stepResult.Stop().Unblock();
+        env.TestWaitNotification(runtime, setConstraintTxId, TTestTxConfig::SchemeShard);
+
+        // then
+        TestCheckColumnsNotNull(runtime, "/MyRoot/Table", {{"value", true}});
+        const auto describeResult = DescribePath(runtime, "/MyRoot/Table");
+        for (const auto& column : describeResult.GetPathDescription().GetTable().GetColumns()) {
+            UNIT_ASSERT_C(!column.GetSetNotNullInProgress(), column.ShortDebugString());
+        }
+        TestAlterTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            Columns { Name: "extra" Type: "Uint64" }
+        )");
+        env.TestWaitNotification(runtime, txId);
+    }
+
+    void RefuseProposal(
+        TTestActorRuntime& runtime,
+        const TEvSchemeShard::TEvModifySchemeTransaction::TPtr& proposal,
+        NKikimrScheme::EStatus status)
+    {
+        runtime.Send(new IEventHandle(proposal->Recipient, proposal->Sender,
+            new TEvSchemeShard::TEvModifySchemeTransactionResult(status,
+                proposal->Get()->Record.GetTxId(), TTestTxConfig::SchemeShard)), 0, true);
+    }
+
+    enum class ERefusedStep {
+        LockingNullWrites,
+        Finishing,
+        Unlocking,
+    };
+
+    void CheckStepRetriedAfterInFlightLimit(ERefusedStep refusedStep) {
+        // given
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        ui64 txId = 100;
+
+        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
+              Name: "Table"
+              Columns { Name: "key"   Type: "Uint32" }
+              Columns { Name: "value" Type: "Utf8"   }
+              KeyColumnNames: ["key"]
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> step(runtime, [&](const auto& ev) {
+            const auto& record = ev->Get()->Record;
+            if (record.TransactionSize() == 0) {
+                return false;
+            }
+            const auto& transaction = record.GetTransaction(0);
+            if (refusedStep == ERefusedStep::Unlocking) {
+                return transaction.GetOperationType() == NKikimrSchemeOp::ESchemeOpDropLock;
+            }
+            const auto& columns = transaction.GetAlterTable().GetColumns();
+            return transaction.GetOperationType() == NKikimrSchemeOp::ESchemeOpAlterTable && !columns.empty()
+                && columns[0].HasSetNotNullInProgress()
+                && columns[0].GetSetNotNullInProgress() == (refusedStep == ERefusedStep::LockingNullWrites);
+        });
+        const ui64 setConstraintTxId = ++txId;
+        AsyncSetColumnConstraint(runtime, setConstraintTxId, TTestTxConfig::SchemeShard,
+            "/MyRoot", "/MyRoot/Table", {"value"});
+        runtime.WaitFor("step proposed", [&] { return !step.empty(); });
+        step.Stop();
+
+        // when
+        RefuseProposal(runtime, step.front(), NKikimrScheme::StatusResourceExhausted);
+        step.clear();
+        env.TestWaitNotification(runtime, setConstraintTxId, TTestTxConfig::SchemeShard);
+
+        // then
+        TestCheckColumnsNotNull(runtime, "/MyRoot/Table", {{"value", true}});
+        const auto describeResult = DescribePath(runtime, "/MyRoot/Table");
+        for (const auto& column : describeResult.GetPathDescription().GetTable().GetColumns()) {
+            UNIT_ASSERT_C(!column.GetSetNotNullInProgress(), column.ShortDebugString());
+        }
+        TestAlterTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            Columns { Name: "extra" Type: "Uint64" }
+        )");
+        env.TestWaitNotification(runtime, txId);
+    }
+
+    Y_UNIT_TEST(ShouldRetryLockingNullWritesAfterInFlightLimit) {
+        CheckStepRetriedAfterInFlightLimit(ERefusedStep::LockingNullWrites);
+    }
+
+    Y_UNIT_TEST(ShouldRetryFinishingAfterInFlightLimit) {
+        CheckStepRetriedAfterInFlightLimit(ERefusedStep::Finishing);
+    }
+
+    Y_UNIT_TEST(ShouldRetryUnlockingAfterInFlightLimit) {
+        CheckStepRetriedAfterInFlightLimit(ERefusedStep::Unlocking);
+    }
+
+    Y_UNIT_TEST(ShouldPauseRetryWhenLastOperationOnTableIsFinished) {
+        // given
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        ui64 txId = 100;
+
+        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
+              Name: "Table"
+              Columns { Name: "key"   Type: "Uint32" }
+              Columns { Name: "value" Type: "Utf8"   }
+              KeyColumnNames: ["key"]
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> finishing(runtime, [](const auto& ev) {
+            const auto& record = ev->Get()->Record;
+            if (record.TransactionSize() == 0) {
+                return false;
+            }
+            const auto& transaction = record.GetTransaction(0);
+            const auto& columns = transaction.GetAlterTable().GetColumns();
+            return transaction.GetOperationType() == NKikimrSchemeOp::ESchemeOpAlterTable && !columns.empty()
+                && columns[0].HasSetNotNullInProgress() && !columns[0].GetSetNotNullInProgress();
+        });
+        const ui64 setConstraintTxId = ++txId;
+        AsyncSetColumnConstraint(runtime, setConstraintTxId, TTestTxConfig::SchemeShard,
+            "/MyRoot", "/MyRoot/Table", {"value"});
+        runtime.WaitFor("finishing proposed", [&] { return !finishing.empty(); });
+
+        TestConsistentCopyTables(runtime, ++txId, "/MyRoot", R"(
+            CopyTableDescriptions {
+                SrcPath: "/MyRoot/Table"
+                DstPath: "/MyRoot/TableBackup"
+                IsBackup: true
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        // when
+        const auto refusedAt = runtime.GetCurrentTime();
+        RefuseProposal(runtime, finishing.front(), NKikimrScheme::StatusMultipleModifications);
+        finishing.clear();
+        runtime.WaitFor("finishing proposed again", [&] { return !finishing.empty(); });
+
+        // then
+        UNIT_ASSERT_GE(runtime.GetCurrentTime() - refusedAt, TDuration::Seconds(5));
+        finishing.Stop().Unblock();
+        env.TestWaitNotification(runtime, setConstraintTxId, TTestTxConfig::SchemeShard);
+        TestCheckColumnsNotNull(runtime, "/MyRoot/Table", {{"value", true}});
+    }
+
     Y_UNIT_TEST(SetNotNullWithUsualSchemeOperation) {
         // As an example of a 'usual' scheme operation, this test uses TRUNCATE TABLE.
 
@@ -3067,6 +3306,135 @@ Y_UNIT_TEST_SUITE(SetNotNullTest) {
         truncateTableBlocker.Stop();
         truncateTableBlocker.Unblock();
         env.TestWaitNotification(runtime, truncateTxId);
+    }
+
+    Y_UNIT_TEST(ShouldCancelSetNotNullWhenTableHasSchemaReplicationStream) {
+        // given
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        ui64 txId = 100;
+
+        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
+              Name: "Table"
+              Columns { Name: "key"   Type: "Uint32" }
+              Columns { Name: "value" Type: "Utf8"   }
+              KeyColumnNames: ["key"]
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        TestCreateCdcStream(runtime, ++txId, "/MyRoot", R"(
+            TableName: "Table"
+            StreamDescription {
+              Name: "Stream"
+              Mode: ECdcStreamModeUpdate
+              Format: ECdcStreamFormatJson
+              SchemaChanges: true
+              UserAttributes { Key: "__async_replication" Value: "{}" }
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+        const auto schemaVersion = DescribePath(runtime, "/MyRoot/Table")
+            .GetPathDescription().GetTable().GetTableSchemaVersion();
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> unlock(runtime, [](const auto& ev) {
+            const auto& record = ev->Get()->Record;
+            return record.TransactionSize() && record.GetTransaction(0).GetOperationType() == NKikimrSchemeOp::ESchemeOpDropLock;
+        });
+
+        // when
+        const ui64 setConstraintTxId = ++txId;
+        const auto createResponse = TestSetColumnConstraint(runtime, setConstraintTxId, TTestTxConfig::SchemeShard,
+            "/MyRoot", "/MyRoot/Table", {"value"});
+        runtime.WaitFor("release table lock proposed", [&] { return !unlock.empty(); });
+
+        // then
+        UNIT_ASSERT_VALUES_EQUAL_C(createResponse.GetStatus(), Ydb::StatusIds::SUCCESS, createResponse.ShortDebugString());
+        const auto whileUnlocking = DoGetResponse(setConstraintTxId, runtime, "/MyRoot");
+        UNIT_ASSERT_VALUES_EQUAL(static_cast<int>(whileUnlocking.GetSetColumnConstraint().GetState()),
+            static_cast<int>(Ydb::Table::SetNotNullState::STATE_APPLYING));
+        unlock.Stop().Unblock();
+        env.TestWaitNotification(runtime, setConstraintTxId, TTestTxConfig::SchemeShard);
+        const auto response = DoGetResponse(setConstraintTxId, runtime, "/MyRoot");
+        UNIT_ASSERT_VALUES_EQUAL_C(
+            static_cast<int>(response.GetSetColumnConstraint().GetState()),
+            static_cast<int>(Ydb::Table::SetNotNullState::STATE_CANCELLED),
+            response.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL_C(response.IssuesSize(), 1, response.ShortDebugString());
+        UNIT_ASSERT_STRING_CONTAINS(response.GetIssues(0).message(),
+            "Cannot alter column defaults or NOT NULL on replicated table");
+        UNIT_ASSERT_VALUES_EQUAL(response.GetSetColumnConstraint().IssuesSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(response.GetSetColumnConstraint().GetIssues(0).message(), response.GetIssues(0).message());
+        TestCheckColumnsNotNull(runtime, "/MyRoot/Table", {{"value", false}});
+
+        {
+            const auto describeResult = DescribePath(runtime, "/MyRoot/Table");
+            const auto& table = describeResult.GetPathDescription().GetTable();
+            UNIT_ASSERT_VALUES_EQUAL(table.GetTableSchemaVersion(), schemaVersion);
+            const auto& columns = table.GetColumns();
+            for (const auto& column : columns) {
+                if (column.GetName() == "value") {
+                    UNIT_ASSERT_VALUES_EQUAL(column.GetSetNotNullInProgress(), false);
+                }
+            }
+        }
+
+        TestAlterTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            Columns { Name: "extra" Type: "Uint64" }
+        )");
+        env.TestWaitNotification(runtime, txId);
+    }
+
+    Y_UNIT_TEST(ShouldCancelSetNotNullWhenColumnIsSerial) {
+        // given
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        ui64 txId = 100;
+
+        TestCreateIndexedTable(runtime, ++txId, "/MyRoot", R"(
+              TableDescription {
+                  Name: "Table"
+                  Columns { Name: "key"   Type: "Uint64" DefaultFromSequence: "myseq" }
+                  Columns { Name: "value" Type: "Utf8" }
+                  KeyColumnNames: ["key"]
+              }
+              SequenceDescription {
+                  Name: "myseq"
+              }
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        // when
+        const ui64 setConstraintTxId = ++txId;
+        const auto createResponse = TestSetColumnConstraint(runtime, setConstraintTxId, TTestTxConfig::SchemeShard,
+            "/MyRoot", "/MyRoot/Table", {"key"});
+        env.TestWaitNotification(runtime, setConstraintTxId, TTestTxConfig::SchemeShard);
+
+        // then
+        UNIT_ASSERT_VALUES_EQUAL_C(createResponse.GetStatus(), Ydb::StatusIds::SUCCESS, createResponse.ShortDebugString());
+        const auto response = DoGetResponse(setConstraintTxId, runtime, "/MyRoot");
+        UNIT_ASSERT_VALUES_EQUAL_C(
+            static_cast<int>(response.GetSetColumnConstraint().GetState()),
+            static_cast<int>(Ydb::Table::SetNotNullState::STATE_CANCELLED),
+            response.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL_C(response.IssuesSize(), 1, response.ShortDebugString());
+        UNIT_ASSERT_STRING_CONTAINS(response.GetIssues(0).message(), "Cannot alter serial column 'key'");
+        TestCheckColumnsNotNull(runtime, "/MyRoot/Table", {{"key", false}});
+
+        {
+            const auto describeResult = DescribePath(runtime, "/MyRoot/Table");
+            const auto& columns = describeResult.GetPathDescription().GetTable().GetColumns();
+            for (const auto& column : columns) {
+                if (column.GetName() == "key") {
+                    UNIT_ASSERT_VALUES_EQUAL(column.GetSetNotNullInProgress(), false);
+                }
+            }
+        }
+
+        TestAlterTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            Columns { Name: "extra" Type: "Uint64" }
+        )");
+        env.TestWaitNotification(runtime, txId);
     }
 } // Y_UNIT_TEST_SUITE(SetNotNullTest)
 

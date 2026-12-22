@@ -48,6 +48,8 @@ TPipeline::~TPipeline()
 
 void TPipeline::Reset() {
     ImmediateOps.clear();
+    Self->SetCounter(COUNTER_IMMEDIATE_TX_IN_FLY, 0);
+    Self->SetCounter(COUNTER_IMMEDIATE_WRITE_TX_IN_FLY, 0);
     ActiveOps.clear();
     ActivePlannedOps.clear();
     DataTxCache.clear();
@@ -113,13 +115,18 @@ void TPipeline::UpdateConfig(NIceDb::TNiceDb& db, const NKikimrSchemeOp::TPipeli
 bool TPipeline::AddImmediateOp(TOperation::TPtr op)
 {
     auto p = ImmediateOps.emplace(op->GetTxId(), op);
+    if (p.second && !op->IsReadOnly()) {
+        Self->IncCounter(COUNTER_IMMEDIATE_WRITE_TX_IN_FLY);
+    }
     Self->SetCounter(COUNTER_IMMEDIATE_TX_IN_FLY, ImmediateOps.size());
     return p.second;
 }
 
 void TPipeline::RemoveImmediateOp(TOperation::TPtr op)
 {
-    ImmediateOps.erase(op->GetTxId());
+    if (ImmediateOps.erase(op->GetTxId()) && !op->IsReadOnly()) {
+        Self->DecCounter(COUNTER_IMMEDIATE_WRITE_TX_IN_FLY);
+    }
     Self->SetCounter(COUNTER_IMMEDIATE_TX_IN_FLY, ImmediateOps.size());
 }
 
@@ -1608,7 +1615,11 @@ TOperation::TPtr TPipeline::BuildOperation(TEvDataShard::TEvProposeTransaction::
             return tx;
         }
 
-        if (tx->GetSnapshotTx().HasCreateVolatileSnapshot()) {
+        if (tx->GetSnapshotTx().HasChecksumCheckpoint()) {
+            tx->SetProposeBlockerFlag();
+            tx->SetGlobalReaderFlag();
+            tx->SetGlobalWriterFlag();
+        } else if (tx->GetSnapshotTx().HasCreateVolatileSnapshot()) {
             tx->SetReadOnlyFlag();
             tx->SetGlobalReaderFlag();
         } else if (tx->GetSnapshotTx().HasDropVolatileSnapshot()) {

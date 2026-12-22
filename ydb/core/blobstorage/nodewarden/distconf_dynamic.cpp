@@ -22,11 +22,11 @@ namespace NKikimr::NStorage {
             ev->Record.SetBridgeCapable(static_cast<bool>(Cfg->BridgeConfig));
             ev->Record.SetPileListChangeCapable(true);
             ev->Record.SetBridgeFeatureLevel(BridgeFeatureLevel);
-            TActivationContext::Send(new IEventHandle(MakeBlobStorageNodeWardenID(ConnectedToStaticNode), SelfId(),
+            TActivationContext::Send(IEventHandle::Create(MakeBlobStorageNodeWardenID(ConnectedToStaticNode), SelfId(),
                 ev.release(), IEventHandle::FlagSubscribeOnSession, ++StaticNodeSubscriptionCookie));
         } else if (timestamp != TMonotonic::Max()) {
             if (!ReconnectScheduled) {
-                TActivationContext::Schedule(timestamp, new IEventHandle(TEvPrivate::EvReconnect, 0, SelfId(), {}, nullptr, 0));
+                TActivationContext::Schedule(timestamp, IEventHandle::Create(TEvPrivate::EvReconnect, 0, SelfId(), {}, nullptr, 0));
                 ReconnectScheduled = true;
             }
         }
@@ -64,7 +64,7 @@ namespace NKikimr::NStorage {
             ApplyStorageConfig(record.GetConfig());
         }
         if (record.GetNoQuorum()) {
-            TActivationContext::Send(new IEventHandle(TEvents::TSystem::Unsubscribe, 0, StaticNodeSessionId, SelfId(),
+            TActivationContext::Send(IEventHandle::Create(TEvents::TSystem::Unsubscribe, 0, StaticNodeSessionId, SelfId(),
                 nullptr, 0));
             ConnectedToStaticNode = 0;
             StaticNodeSessionId = {};
@@ -83,6 +83,7 @@ namespace NKikimr::NStorage {
         if (drop) {
             Y_ABORT_UNLESS(!PartOfNodeQuorum());
             DynamicConfigSubscribers.clear();
+            DynamicBeatAcks.clear();
             UnsubscribeQueue.insert(ConnectedDynamicNodes.begin(), ConnectedDynamicNodes.end());
             ConnectedDynamicNodes.clear();
             BridgeCapableDynamicNodes.clear();
@@ -95,6 +96,7 @@ namespace NKikimr::NStorage {
         BridgeCapableDynamicNodes.erase(nodeId);
         DynamicNodeFeatureLevels.erase(nodeId);
         DynamicConfigSubscribers.erase(sessionId);
+        DynamicBeatAcks.erase(sessionId);
         UnsubscribeQueue.insert(nodeId);
     }
 
@@ -155,9 +157,9 @@ namespace NKikimr::NStorage {
                 AddCacheUpdate(record.MutableCacheUpdate(), it, true);
             }
         }
-        auto handle = std::make_unique<IEventHandle>(actorId, SelfId(), ev.release());
+        auto handle = IEventHandle::CreateUnique(actorId, SelfId(), ev.release());
         handle->Rewrite(TEvInterconnect::EvForward, sessionId);
-        TActivationContext::Send(handle.release());
+        TActivationContext::Send(std::move(handle));
     }
 
 } // NKikimr::NStorage

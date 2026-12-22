@@ -11,6 +11,8 @@
 
 #include <yt/yt/core/misc/protobuf_helpers.h>
 
+#include <yt/yt/core/yson/public.h>
+
 namespace NYT::NChunkClient {
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -52,7 +54,7 @@ private:
      *  Bits:
      *   0-23: node id (24 bits)
      *  24-28: replica index (5 bits)
-     *  29-37: medium index (7 bits)
+     *  29-44: medium index (16 bits)
      */
     ui64 Value_;
 
@@ -160,6 +162,10 @@ struct TChunkIdWithIndex
     void Save(TStreamSaveContext& context) const;
     void Load(TStreamLoadContext& context);
 };
+
+void Serialize(
+    const TChunkIdWithIndex& chunk,
+    NYson::IYsonConsumer* consumer);
 
 ////////////////////////////////////////////////////////////////////////////////
 

@@ -1,5 +1,7 @@
 #include "datashard_user_table.h"
 
+#include <ydb/core/protos/generated_column.pb.h>
+
 #include <ydb/core/base/path.h>
 
 #include <util/generic/algorithm.h>
@@ -55,14 +57,19 @@ void ParseLocalHnswSettings(TUserTable& table, const NKikimrSchemeOp::TTableDesc
 
 } // namespace
 
-TUserTable::TUserTable(ui32 localTid, const NKikimrSchemeOp::TTableDescription& descr, ui32 shadowTid)
+TUserTable::TUserTable(ui32 localTid, NKikimrSchemeOp::TTableDescription descr, ui32 shadowTid)
     : LocalTid(localTid)
     , ShadowTid(shadowTid)
 {
-    SetSchema(descr);
     Name = ExtractBase(descr.GetPath());
     Path = descr.GetPath();
     ParseProto(descr);
+    if (descr.GetPartitionConfig().ColumnFamiliesSize()) {
+        for (auto& family : *descr.MutablePartitionConfig()->MutableColumnFamilies()) {
+            Families.at(family.GetId()).SerializeIndexPlacement(family);
+        }
+    }
+    SetSchema(descr);
 }
 
 TUserTable::TUserTable(const TUserTable& table, const NKikimrSchemeOp::TTableDescription& descr)
@@ -70,7 +77,7 @@ TUserTable::TUserTable(const TUserTable& table, const NKikimrSchemeOp::TTableDes
 {
     Y_ENSURE(Name == descr.GetName(), "Name: " << Name << " descr.Name: " << descr.GetName());
     ParseProto(descr);
-    AlterSchema();
+    AlterSchema(&descr);
 }
 
 void TUserTable::SetPath(const TString &path)
@@ -113,8 +120,11 @@ bool TUserTable::FinishColumnBuilding() {
     bool changed = false;
     for (auto& column : *schema.MutableColumns()) {
         if (column.GetIsBuildInProgress()) {
-            Columns.at(column.GetId()).IsBuildInProgress = false;
+            auto& userColumn = Columns.at(column.GetId());
+            userColumn.IsBuildInProgress = false;
+            userColumn.BuildIndexId = 0;
             column.SetIsBuildInProgress(false);
+            column.ClearBuildIndexId();
             changed = true;
         }
     }
@@ -327,10 +337,8 @@ void TUserTable::ParseProto(const NKikimrSchemeOp::TTableDescription& descr)
     }
 
     for (const auto& family : config.GetColumnFamilies()) {
-        auto it = Families.find(family.GetId());
-        if (it == Families.end()) {
-            it = Families.emplace(std::make_pair(family.GetId(), TUserFamily(family))).first;
-        } else {
+        auto [it, inserted] = Families.try_emplace(family.GetId(), family);
+        if (!inserted) {
             it->second.Update(family, hasFullRoomMap);
         }
     }
@@ -355,11 +363,22 @@ void TUserTable::ParseProto(const NKikimrSchemeOp::TTableDescription& descr)
         if (col.HasIsBuildInProgress()) {
             column.IsBuildInProgress = col.GetIsBuildInProgress();
         }
+        if (!column.IsBuildInProgress) {
+            column.BuildIndexId = 0;
+        } else if (col.HasBuildIndexId()) {
+            column.BuildIndexId = col.GetBuildIndexId();
+        }
         switch (col.GetDefaultValueCase()) {
+            case NKikimrSchemeOp::TColumnDescription::kDefaultFromExpression:
+                column.IsStoredGenerated = col.GetDefaultFromExpression().GetStored()
+                    && !col.GetDefaultFromExpression().GetWritable();
+                break;
             case NKikimrSchemeOp::TColumnDescription::kDefaultFromSequence:
+                column.IsStoredGenerated = false;
                 column.DefaultFromSequence = col.GetDefaultFromSequence();
                 break;
             case NKikimrSchemeOp::TColumnDescription::kEmptyDefault:
+                column.IsStoredGenerated = false;
                 column.DefaultFromSequence.clear();
                 break;
             default:
@@ -464,7 +483,7 @@ void TUserTable::CheckSpecialColumns() {
     }
 }
 
-void TUserTable::AlterSchema() {
+void TUserTable::AlterSchema(const NKikimrSchemeOp::TTableDescription* delta) {
     NKikimrSchemeOp::TTableDescription schema;
     GetSchema(schema);
 
@@ -497,13 +516,28 @@ void TUserTable::AlterSchema() {
         }
         columnFamily->SetColumnCache(family.ColumnCache);
         columnFamily->SetColumnCacheMode(family.ColumnCacheMode);
-        columnFamily->SetKeyIndexInDescriptor(family.KeyIndexInDescriptor);
-        columnFamily->SetGroupIndexesInDescriptor(family.GroupIndexesInDescriptor);
+        family.SerializeIndexPlacement(*columnFamily);
         columnFamily->MutableStorageConfig()->CopyFrom(family.StorageConfig);
         columnFamily->SetRoom(family.GetRoomId());
     }
 
-    schema.ClearColumns();
+    // Keep stored generated metadata for the upload fence across alters,
+    // tablet restarts and partition movement.
+    google::protobuf::RepeatedPtrField<NKikimrSchemeOp::TColumnDescription> oldColumns;
+    oldColumns.Swap(schema.MutableColumns());
+    THashMap<ui32, const NKikimrSchemeOp::TDefaultExpressionColumnDescription*> expressions;
+    for (const auto& column : oldColumns) {
+        if (column.HasDefaultFromExpression()) {
+            expressions.emplace(column.GetId(), &column.GetDefaultFromExpression());
+        }
+    }
+    if (delta) {
+        for (const auto& column : delta->GetColumns()) {
+            if (column.HasDefaultFromExpression()) {
+                expressions[column.GetId()] = &column.GetDefaultFromExpression();
+            }
+        }
+    }
     for (const auto& col : Columns) {
         const TUserColumn& column = col.second;
 
@@ -518,7 +552,12 @@ void TUserTable::AlterSchema() {
         descr->SetFamily(column.Family);
         descr->SetNotNull(column.NotNull);
         descr->SetIsBuildInProgress(column.IsBuildInProgress);
-        if (column.DefaultFromSequence) {
+        if (column.BuildIndexId) {
+            descr->SetBuildIndexId(column.BuildIndexId);
+        }
+        if (column.IsStoredGenerated) {
+            *descr->MutableDefaultFromExpression() = *expressions.at(col.first);
+        } else if (column.DefaultFromSequence) {
             descr->SetDefaultFromSequence(column.DefaultFromSequence);
         }
     }
@@ -582,7 +621,7 @@ void TUserTable::DoApplyCreate(
         ui32 familyId = fam.first;
         const TUserFamily& family = fam.second;
 
-        alter.AddFamily(tid, familyId, family.GetRoomId());
+        alter.AddFamily(tid, familyId, family.GetRoomId(), family.IsNamedTier);
         alter.SetFamilyCompression(tid, familyId, family.Codec, family.GetCodecLevel());
         alter.SetFamilyCacheMode(tid, familyId, family.CacheMode);
         alter.SetFamilyCache(tid, familyId, family.Cache);
@@ -708,7 +747,7 @@ void TUserTable::ApplyAlter(
         const TUserFamily& family = f.second;
 
         for (ui32 tid : tids) {
-            alter.AddFamily(tid, familyId, family.GetRoomId());
+            alter.AddFamily(tid, familyId, family.GetRoomId(), family.IsNamedTier);
             alter.SetFamilyCompression(tid, familyId, family.Codec, family.GetCodecLevel());
             alter.SetFamilyCacheMode(tid, familyId, family.CacheMode);
             alter.SetFamilyCache(tid, familyId, family.Cache);
@@ -914,7 +953,7 @@ void TUserTable::Fix_KIKIMR_17222(NTable::TDatabase& db, ui32 tid) const
 
         const TUserFamily& family = fam.second;
 
-        db.Alter().AddFamily(tid, familyId, family.GetRoomId());
+        db.Alter().AddFamily(tid, familyId, family.GetRoomId(), family.IsNamedTier);
         db.Alter().SetFamilyCompression(tid, familyId, family.Codec, family.GetCodecLevel());
         db.Alter().SetFamilyCacheMode(tid, familyId, family.CacheMode);
         db.Alter().SetFamilyCache(tid, familyId, family.Cache);

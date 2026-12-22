@@ -65,7 +65,7 @@ namespace NKikimr {
                 ownerSeqNo = inFlightSeqNo;
             }
             if (msg->SeqNo <= ownerSeqNo) {
-                ctx.Send(ev->Sender, new TEvIncrHugeDeleteResult(NKikimrProto::ALREADY), 0, ev->Cookie);
+                ctx.Send(ev->Sender, NActors::NewEvent<TEvIncrHugeDeleteResult>(NKikimrProto::ALREADY), 0, ev->Cookie);
                 return;
             }
 
@@ -229,7 +229,7 @@ namespace NKikimr {
                 }
 
                 // send reply to sender
-                ctx.Send(item.Sender, new TEvIncrHugeDeleteResult(status), 0, item.Cookie);
+                ctx.Send(item.Sender, NActors::NewEvent<TEvIncrHugeDeleteResult>(status), 0, item.Cookie);
 
                 // delete queue item
                 DeleteQueue.erase(it);

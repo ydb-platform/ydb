@@ -348,12 +348,12 @@ Y_UNIT_TEST_SUITE(BridgePiles) {
 
         const TActorId edge = env.Runtime->AllocateEdgeActor(nodeId, __FILE__, __LINE__);
         const TString data = "put of the bunch";
-        auto bunch = std::make_unique<TEvBlobStorage::TEvBunchOfEvents>();
+        auto bunch = NActors::MakeEventUnique<TEvBlobStorage::TEvBunchOfEvents>();
         std::vector<TLogoBlobID> ids;
         for (ui32 step = 1; step <= 2; ++step) {
             const TLogoBlobID id(100700, 1, step, 0, data.size(), 0);
             ids.push_back(id);
-            bunch->Bunch.emplace_back(new IEventHandle(forwarderId, edge, new TEvBlobStorage::TEvPut(id, data,
+            bunch->Bunch.emplace_back(IEventHandle::Create(forwarderId, edge, NActors::NewEvent<TEvBlobStorage::TEvPut>(id, data,
                 TInstant::Max()), 0, step));
         }
         std::vector<NKikimrProto::EReplyStatus> statuses;
@@ -364,7 +364,7 @@ Y_UNIT_TEST_SUITE(BridgePiles) {
             }
             return true;
         };
-        env.Runtime->Send(new IEventHandle(forwarderId, edge, bunch.release()), nodeId);
+        env.Runtime->Send(IEventHandle::Create(forwarderId, edge, bunch.release()), nodeId);
         WaitUntil(env, [&] { return statuses.size() == ids.size(); }, "results of puts of the bunch",
             TDuration::Seconds(1), 60);
         env.Runtime->FilterFunction = {};
@@ -373,7 +373,7 @@ Y_UNIT_TEST_SUITE(BridgePiles) {
         }
         for (const auto& id : ids) {
             env.Runtime->WrapInActorContext(edge, [&] {
-                SendToBSProxy(edge, groupId, new TEvBlobStorage::TEvGet(id, 0, 0, TInstant::Max(),
+                SendToBSProxy(edge, groupId, NActors::NewEvent<TEvBlobStorage::TEvGet>(id, 0, 0, TInstant::Max(),
                     NKikimrBlobStorage::FastRead));
             });
             auto res = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvGetResult>(edge, false);

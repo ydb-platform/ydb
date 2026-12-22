@@ -32,7 +32,7 @@ namespace NKikimr {
     }
 
     void TBlobStorageGroupProxy::ScheduleUpdateResponsiveness() {
-        Schedule(UpdateResponsivenessTimeout, new TEvUpdateResponsiveness);
+        Schedule(UpdateResponsivenessTimeout, NActors::NewEvent<TEvUpdateResponsiveness>());
     }
 
     void TBlobStorageGroupProxy::HandleUpdateGroupStat() {
@@ -58,13 +58,12 @@ namespace NKikimr {
             return;
         }
         if (!std::exchange(GroupStatUpdateScheduled, true)) {
-            Schedule(GroupStatUpdateInterval, new TEvUpdateGroupStat);
+            Schedule(GroupStatUpdateInterval, NActors::NewEvent<TEvUpdateGroupStat>());
         }
     }
 
     void TBlobStorageGroupProxy::Handle(TEvLatencyReport::TPtr& ev) {
-        TEvLatencyReport *msg = ev->Get();
-        Stat.Update(msg->Kind, msg->Sample, TActivationContext::Now());
+        ev->Get()->Latency.ApplyTo(Stat, TActivationContext::Now());
     }
 
     void TBlobStorageGroupProxy::Handle(TEvTimeStats::TPtr& ev) {

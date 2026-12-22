@@ -1,6 +1,7 @@
 UNITTEST()
 
-REQUIREMENTS(cpu:4)
+REQUIREMENTS(cpu:6)
+
 IF (SANITIZER_TYPE)
     SIZE(LARGE)
     INCLUDE(${ARCADIA_ROOT}/ydb/tests/large.inc)

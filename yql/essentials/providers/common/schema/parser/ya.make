@@ -5,9 +5,12 @@ SRCS(
 )
 
 PEERDIR(
-    yql/essentials/parser/pg_catalog
     library/cpp/yson/node
     library/cpp/yson
 )
 
 END()
+
+RECURSE_FOR_TESTS(
+    ut
+)

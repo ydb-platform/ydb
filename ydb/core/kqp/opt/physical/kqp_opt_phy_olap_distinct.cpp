@@ -526,14 +526,7 @@ TExprBase KqpPushOlapDistinct(TExprBase node, TExprContext& ctx, const TKqpOptim
         if (const auto newInput = TryReplaceBlockOlapReadInputWithDistinct(
                 combine.Input(), ctx, node.Pos(), kqpCtx, node))
         {
-            return Build<TDqPhyHashCombine>(ctx, node.Pos())
-                .Input(*newInput)
-                .MemLimit(combine.MemLimit())
-                .KeyExtractor(combine.KeyExtractor())
-                .InitHandler(combine.InitHandler())
-                .UpdateHandler(combine.UpdateHandler())
-                .FinishHandler(combine.FinishHandler())
-                .Done();
+            return TExprBase(ctx.ChangeChild(node.Ref(), TDqPhyHashCombine::idx_Input, newInput->Ptr()));
         }
         return node;
     }

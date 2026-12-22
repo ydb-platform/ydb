@@ -12,7 +12,7 @@ namespace NKikimr::NUdfStore {
 
 // Actor that sequentially initializes UDF store infrastructure:
 //   1. Creates modules + module_chunks tables.
-//   2. Creates the KV volume for native UDF binaries.
+//   2. Creates the KV volume for native UDF binaries only if native UDFs are enabled.
 // Artifact tables are created lazily per CPU spec by TUdfStoreService.
 class TUdfStoreInitializer: public NActors::TActorBootstrapped<TUdfStoreInitializer> {
 private:
@@ -26,6 +26,7 @@ private:
     };
 
     NActors::TActorId ParentId;
+    const bool EnableUnsafeNativeUdf;
     TString KvStorageMedia;
     TString KvVolumePath;
     EInitStep InitStep_ = EInitStep::Modules;
@@ -37,8 +38,9 @@ private:
     void HandleRequestFailed(NMetadata::NRequest::TEvRequestFailed::TPtr& ev);
 
 public:
-    explicit TUdfStoreInitializer(const NActors::TActorId& parentId, const TString& kvStorageMedia = "ssd")
+    TUdfStoreInitializer(const NActors::TActorId& parentId, bool enableUnsafeNativeUdf, const TString& kvStorageMedia)
         : ParentId(parentId)
+        , EnableUnsafeNativeUdf(enableUnsafeNativeUdf)
         , KvStorageMedia(kvStorageMedia)
     {
     }

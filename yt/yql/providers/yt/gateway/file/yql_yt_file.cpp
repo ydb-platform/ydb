@@ -750,12 +750,12 @@ public:
 
             auto content = Services_->GetTableContent(tableInfo.Name);
             TScopedAlloc alloc(__LOCATION__);
-            TMemoryUsageInfo memInfo("Stat");
+            TMemoryUsageHolder memInfo("Stat");
             TTypeEnvironment env(alloc);
             NKikimr::NMiniKQL::TTypeBuilder typeBuilder(env);
             THolderFactory holderFactory(alloc.Ref(), memInfo, Services_->GetFunctionRegistry());
 
-            NCommon::TCodecContext codecCtx(env, *Services_->GetFunctionRegistry(), &holderFactory);
+            NCommon::TCodecContext codecCtx(env, &holderFactory);
             TMkqlIOSpecs spec;
             spec.Init(codecCtx, outSpec);
 
@@ -904,7 +904,6 @@ public:
 
             TVector<TString> outTableContent = GetFileWriteResult(
                 builder.GetTypeEnvironment(),
-                builder.GetFunctionRegistry(),
                 compGraph->GetContext(),
                 compGraph->GetValue(),
                 outSpec);
@@ -1625,7 +1624,6 @@ private:
 
         TVector<TString> outTableContent = GetFileWriteResult(
             builder.GetTypeEnvironment(),
-            builder.GetFunctionRegistry(),
             compGraph->GetContext(),
             compGraph->GetValue(),
             outSpec);

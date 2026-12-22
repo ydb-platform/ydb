@@ -8,9 +8,6 @@ namespace NProto {
 class TProjectSettings;
 } // namespace NProto
 
-TProjectSettings ProjectSettingsFromJson(TStringBuf json);
-TString ProjectSettingsToJson(const TProjectSettings& settings);
-
 TProjectSettings ProjectSettingsFromYson(const NYT::TNode& settings);
 NYT::TNode ProjectSettingsToYson(const TProjectSettings& settings);
 

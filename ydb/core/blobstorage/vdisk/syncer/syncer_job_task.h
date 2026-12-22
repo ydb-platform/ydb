@@ -153,8 +153,27 @@ namespace NKikimr {
             TSjOutcome Handle(TEvFullSyncFinished::TPtr &ev);
             TSjOutcome Terminate(ESyncStatus status);
 
+            TSjOutcome WriteLocalData(const TVDiskID& vdisk, TString data, const TSyncState& previous,
+                    const TSyncState& next, const TActorId& parentId, ui32 maxChunksInFlight);
+            bool CheckFragmentFormat(const TString& data);
+            const TSyncState& GetCheckpoint() const { return TailCheckpoint ? *TailCheckpoint : OldSyncState; }
+            bool HasCommittedBaseline() const { return TailCheckpoint.Defined(); }
+            bool MarkGenerationSynced(const NKikimrBlobStorage::TEvVSyncResult& reply, const TSyncState& applied);
+            template <typename TRecord>
+            void HandleStatusFlags(const TRecord& record) {
+                Y_DEBUG_ABORT_UNLESS(record.GetStatus() == NKikimrProto::OK ||
+                    record.GetStatus() == NKikimrProto::ALREADY ||
+                    record.GetStatus() == NKikimrProto::NODATA ||
+                    record.GetStatus() == NKikimrProto::RESTART);
+                if (record.HasStatusFlags()) {
+                    UpdatePeerStatusFlags(VDiskIDFromVDiskID(record.GetVDiskID()), record.GetStatusFlags());
+                }
+            }
+            void ConfirmTailCheckpoint(const TSyncState& checkpoint);
+            TSjOutcome FinishTail(ESyncStatus status, const TSyncState& completed);
+
             bool NeedCommit() const {
-                bool need = OldSyncState != GetCurrent().SyncState;
+                bool need = GetCheckpoint() != GetCurrent().SyncState;
                 return need;
             }
 
@@ -170,9 +189,7 @@ namespace NKikimr {
             ////////////////////////////////////////////////////////////////////////
             // Private functions
             ////////////////////////////////////////////////////////////////////////
-            template <typename TRecord>
-            void HandleStatusFlags(const TRecord &record);
-            bool CheckFragmentFormat(const TString &data);
+            void UpdatePeerStatusFlags(const TVDiskID& peer, ui32 flags);
             void PrepareToFullRecovery(const TSyncState &syncState);
             TSjOutcome ContinueInFullRecoveryMode();
             TSjOutcome ReplyAndDie(ESyncStatus status);
@@ -202,6 +219,7 @@ namespace NKikimr {
             EPhase Phase = EStart;
             // previous sync state
             const TSyncState OldSyncState;
+            TMaybe<TSyncState> TailCheckpoint;
             NSyncer::TPeerSyncState Current;
             // Checkpoint of an incremental batch awaiting TEvLocalSyncDataResult.
             TMaybe<TSyncState> PendingSyncState;

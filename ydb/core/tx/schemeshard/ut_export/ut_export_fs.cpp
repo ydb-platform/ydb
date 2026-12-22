@@ -1,18 +1,24 @@
 #include <ydb/public/api/protos/ydb_export.pb.h>
 
 #include <ydb/core/tx/schemeshard/ut_helpers/helpers.h>
+#include <ydb/core/backup/common/checksum.h>
 #include <ydb/core/backup/common/encryption.h>
+#include <ydb/core/backup/common/metadata.h>
 #include <ydb/core/protos/fs_settings.pb.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/testlib/actors/block_events.h>
+#include <ydb/core/testlib/tablet_helpers/runtime.h>
 #include <ydb/core/tx/datashard/datashard.h>
 #include <ydb/core/wrappers/s3_wrapper.h>
+#include <ydb/library/table_digest/aggregate.h>
 #include <ydb/library/testlib/helpers.h>
 
 #include <google/protobuf/text_format.h>
 #include <util/folder/path.h>
 #include <util/folder/tempdir.h>
+#include <util/generic/hash_set.h>
 #include <util/stream/file.h>
+#include <util/string/hex.h>
 #include <util/system/fs.h>
 
 using namespace NSchemeShardUT_Private;
@@ -274,6 +280,96 @@ Y_UNIT_TEST_SUITE(TSchemeShardExportToFsTests) {
         UNIT_ASSERT_C(!dataContent.empty(), "Data file is empty");
         UNIT_ASSERT_C(dataContent.Contains("row1") || dataContent.Contains("row2") || dataContent.Contains("row3"),
                      "Data file doesn't contain expected rows");
+    }
+
+    Y_UNIT_TEST(ShouldReplayTableChecksumPublicationAfterReboot) {
+        using NKikimr::NWrappers::NExternalStorage::TEvPutObjectRequest;
+
+        TTempDir tempDir;
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableChecksumsExport(true));
+        ui64 txId = 100;
+        runtime.GetAppData().FeatureFlags.SetEnableFsBackups(true);
+        runtime.GetAppData().FeatureFlags.SetEnableBackupTableChecksum(true);
+
+        TestCreateTable(runtime, ++txId, "/MyRoot", R"(
+            Name: "Table"
+            Columns { Name: "key" Type: "Uint32" }
+            Columns { Name: "value" Type: "Utf8" }
+            KeyColumnNames: ["key"]
+            SplitBoundary { KeyPrefix { Tuple { Optional { Uint32: 10 } }}}
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        WriteRow(runtime, ++txId, "/MyRoot/Table", 0, 1, "v1");
+        env.TestWaitNotification(runtime, txId);
+        WriteRow(runtime, ++txId, "/MyRoot/Table", 1, 100, "v100");
+        env.TestWaitNotification(runtime, txId);
+
+        THashSet<ui64> reported;
+        NYql::NDigest::TState expected(NYql::NDigest::EAlgorithm::CityHash64);
+        auto observer = runtime.AddObserver<TEvDataShard::TEvSchemaChanged>([&](auto& ev) {
+            const auto& record = ev->Get()->Record;
+            const auto& digest = record.GetOpResult().GetDataDigest();
+            if (digest.empty()) {
+                return;
+            }
+            UNIT_ASSERT(record.GetOpResult().GetSuccess());
+            if (reported.insert(record.GetOrigin()).second) {
+                expected.Merge(NYql::NDigest::TState::Deserialize(digest));
+            }
+        });
+
+        NActors::TBlockEvents<TEvPutObjectRequest> blockedChecksum(runtime, [](const auto& ev) {
+            return TString(ev->Get()->Request.GetKey()).EndsWith(NBackup::TableChecksumFileName);
+        });
+        const TString checksumPath =
+            MakeExportPath(tempDir.Path(), "backup/Table", NBackup::TableChecksumFileName);
+        const TString request = Sprintf(
+            R"(
+            ExportToFsSettings {
+              base_path: "%s"
+              items {
+                source_path: "/MyRoot/Table"
+                destination_path: "backup/Table"
+              }
+            }
+        )",
+            tempDir.Path().c_str());
+        TestExport(runtime, ++txId, "/MyRoot", request);
+
+        runtime.WaitFor("table checksum publication", [&] {
+            return !blockedChecksum.empty();
+        });
+        UNIT_ASSERT_VALUES_EQUAL(reported.size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(expected.GetCount(), 2);
+        UNIT_ASSERT(!FileExists(checksumPath));
+
+        const auto firstUploader = blockedChecksum.front()->Sender;
+        blockedChecksum.clear();
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+        runtime.WaitFor("table checksum publication replay", [&] {
+            return !blockedChecksum.empty();
+        });
+        UNIT_ASSERT_VALUES_UNEQUAL(blockedChecksum.front()->Sender, firstUploader);
+        blockedChecksum.Stop().Unblock();
+
+        env.TestWaitNotification(runtime, txId);
+        const auto response = TestGetExport(runtime, txId, "/MyRoot");
+        const auto& entry = response.GetResponse().GetEntry();
+        UNIT_ASSERT_VALUES_EQUAL(entry.GetStatus(), Ydb::StatusIds::SUCCESS);
+        UNIT_ASSERT_VALUES_EQUAL(entry.GetProgress(), Ydb::Export::ExportProgress::PROGRESS_DONE);
+
+        const auto checksumJson = ReadFileContent(checksumPath);
+        UNIT_ASSERT(!checksumJson.empty());
+        const auto checksum = NBackup::ParseTableChecksumFile(checksumJson);
+        UNIT_ASSERT_VALUES_EQUAL(checksum.Count, expected.GetCount());
+        UNIT_ASSERT_VALUES_EQUAL(checksum.Hash, HexEncode(expected.GetHashBytes()));
+        UNIT_ASSERT_VALUES_EQUAL(
+            checksum.Algorithm, NYql::NDigest::GetAlgorithmName(expected.GetAlgorithm()));
+        UNIT_ASSERT_VALUES_EQUAL(
+            ReadFileContent(checksumPath + ".sha256"),
+            NBackup::ComputeChecksum(checksumJson) + " " + NBackup::TableChecksumFileName);
     }
 
     Y_UNIT_TEST(ShouldRestartMultipartUploadAfterCompletionFailure) {
@@ -924,6 +1020,63 @@ Y_UNIT_TEST_SUITE(TSchemeShardExportToFsTests) {
         env.TestWaitNotification(runtime, 102);
         TestGetExport(runtime, 102, "/MyRoot", Ydb::StatusIds::NOT_FOUND);
         TestDescribeResult(DescribePath(runtime, "/MyRoot/export-102"), {NLs::PathExist, NLs::PathIdEqual(dirId)});
+    }
+
+    Y_UNIT_TEST_TWIN(ExportCleanupPreservesReplacementDirectory, ReplaceTable) {
+        TTempDir tempDir;
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        runtime.GetAppData().FeatureFlags.SetEnableFsBackups(true);
+        runtime.GetAppData().FeatureFlags.SetEnableExportAutoDropping(true);
+        const TString table = R"(
+            Name: "Table"
+            Columns { Name: "key" Type: "Uint32" }
+            KeyColumnNames: ["key"]
+        )";
+        TestCreateTable(runtime, 100, "/MyRoot", table);
+        env.TestWaitNotification(runtime, 100);
+
+        NActors::TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> drops(runtime, [&](const auto& ev) {
+            const auto operation = ev->Get()->Record.GetTransaction(0).GetOperationType();
+            return operation == (ReplaceTable ? NKikimrSchemeOp::ESchemeOpDropTable : NKikimrSchemeOp::ESchemeOpRmDir);
+        });
+        TestExport(runtime, 101, "/MyRoot", Sprintf(R"(
+            ExportToFsSettings {
+                base_path: "%s"
+                items { source_path: "/MyRoot/Table" destination_path: "backup/Table" }
+            }
+        )", tempDir.Path().c_str()));
+        runtime.WaitFor("automatic cleanup proposal", [&] { return !drops.empty(); });
+        drops.Stop();
+
+        if (ReplaceTable) {
+            TestDropTable(runtime, 102, "/MyRoot/export-101", "0");
+            env.TestWaitNotification(runtime, 102);
+        }
+        TestRmDir(runtime, 103, "/MyRoot", "export-101");
+        env.TestWaitNotification(runtime, 103);
+        TestMkDir(runtime, 104, "/MyRoot", "export-101");
+        env.TestWaitNotification(runtime, 104);
+        if (ReplaceTable) {
+            TestCreateTable(runtime, 105, "/MyRoot/export-101", R"(
+                Name: "0"
+                Columns { Name: "key" Type: "Uint32" }
+                KeyColumnNames: ["key"]
+            )");
+            env.TestWaitNotification(runtime, 105);
+        }
+        const TString path = ReplaceTable ? "/MyRoot/export-101/0" : "/MyRoot/export-101";
+        const auto replacement = DescribePath(runtime, path);
+        TestDescribeResult(replacement, {NLs::PathExist});
+        const auto pathId = replacement.GetPathDescription().GetSelf().GetPathId();
+
+        drops.Unblock();
+        env.TestWaitNotification(runtime, 101);
+        TestGetExport(runtime, 101, "/MyRoot", Ydb::StatusIds::SUCCESS);
+        TestForgetExport(runtime, 106, "/MyRoot", 101);
+        env.TestWaitNotification(runtime, 101);
+        TestGetExport(runtime, 101, "/MyRoot", Ydb::StatusIds::NOT_FOUND);
+        TestDescribeResult(DescribePath(runtime, path), {NLs::PathExist, NLs::PathIdEqual(pathId)});
     }
 
     Y_UNIT_TEST_TWIN(ExportDirectoryOwnershipSurvivesLostMkDirReply, MkDirInFlight) {

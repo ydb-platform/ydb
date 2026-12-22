@@ -57,6 +57,14 @@ void TWorkerInfo::SetDataEnded(bool value) {
     DataEnded = value;
 }
 
+const TVector<TWorkerId>& TWorkerInfo::GetChildren() const {
+    return Children;
+}
+
+void TWorkerInfo::SetChildren(const TVector<TWorkerId>& children) {
+    Children = children;
+}
+
 void TWorkerInfo::SetHeartbeat(const TRowVersion& value) {
     Heartbeat = value;
 }

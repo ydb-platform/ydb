@@ -76,6 +76,7 @@ PEERDIR(
     ydb/public/lib/json_value
     ydb/public/sdk/cpp/src/library/operation_id
     ydb/public/lib/yson_value
+    ydb/public/sdk/cpp/src/client/cms
     ydb/public/sdk/cpp/src/client/coordination
     ydb/public/sdk/cpp/src/client/draft
     ydb/public/sdk/cpp/src/client/query
@@ -92,6 +93,7 @@ PEERDIR(
     ydb/library/arrow_parquet
     ydb/library/naming_conventions
     ydb/library/plan2svg
+    ydb/library/sql_identifier
     ydb/library/yverify_stream
     ydb/public/lib/ydb_cli/common/ini_config
 )

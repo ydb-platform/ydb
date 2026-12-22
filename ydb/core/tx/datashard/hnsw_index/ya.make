@@ -14,6 +14,7 @@ SRCS(
 
 PEERDIR(
     ydb/core/base
+    ydb/core/tx/datashard/hnsw
     ydb/library/nmslib
     ydb/public/api/protos
 )

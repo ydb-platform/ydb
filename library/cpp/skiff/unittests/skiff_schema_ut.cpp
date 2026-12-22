@@ -174,6 +174,26 @@ Y_UNIT_TEST_SUITE(TSkiffSchemaTestSuite) {
             }
         }
     }
+
+    Y_UNIT_TEST(Clone)
+    {
+        TSkiffSchemaList schemas;
+        schemas.push_back(CreateSimpleTypeSchema(EWireType::Uint64)->SetName("schema"));
+        UNIT_ASSERT(std::dynamic_pointer_cast<TSimpleTypeSchema>(schemas.back()->Clone()));
+        schemas.push_back(CreateTupleSchema({
+            CreateSimpleTypeSchema(EWireType::Int64),
+            CreateSimpleTypeSchema(EWireType::String32),
+        })->SetName("schema"));
+        schemas.push_back(CreateStringFixedSchema(8)->SetName("schema"));
+
+        for (const auto& schema : schemas) {
+            auto clonedSchema = schema->Clone();
+            UNIT_ASSERT_VALUES_EQUAL(*schema, *clonedSchema);
+
+            clonedSchema->SetName("cloned_schema");
+            UNIT_ASSERT_VALUES_EQUAL(schema->GetName(), "schema");
+        }
+    }
 }
 
 ////////////////////////////////////////////////////////////////////////////////

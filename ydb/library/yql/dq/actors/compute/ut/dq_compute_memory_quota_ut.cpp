@@ -28,6 +28,12 @@ struct TStubQuotaManager : public IMemoryQuotaManager {
         bool Optional;
     };
 
+    struct TMemInfo {
+        void* Operator;
+        ui64 ExtraMemory;
+        ui32 Efficiency;
+    };
+
     bool AllocateQuota(ui64 memorySize, bool isOptional) override {
         Requests.push_back({memorySize, isOptional});
         if (RefuseNext > 0) {
@@ -44,6 +50,10 @@ struct TStubQuotaManager : public IMemoryQuotaManager {
     void FreeQuota(ui64 memorySize) override {
         Freed += memorySize;
         Quota -= memorySize;
+    }
+
+    void UpdateMemInfo(void* op, ui64 extraMemory, ui32 efficiency) override {
+        MemInfoUpdates.push_back({op, extraMemory, efficiency});
     }
 
     ui64 GetCurrentQuota() const override {
@@ -70,6 +80,7 @@ struct TStubQuotaManager : public IMemoryQuotaManager {
     ui64 MaxMemorySize = 1_GB;
     i64 Availability = 1_GB;
     std::vector<TRequest> Requests;
+    std::vector<TMemInfo> MemInfoUpdates;
 };
 
 TComputeMemoryLimits MakeLimits(IMemoryQuotaManager::TPtr manager, ui64 hardLimit = 0, bool enableOperatorQuota = true) {
@@ -263,6 +274,29 @@ Y_UNIT_TEST_SUITE(TDqMemoryQuotaTest) {
             operatorQuota->TryShrinkMemory();
             UNIT_ASSERT_VALUES_EQUAL(env.Quota.GetMkqlMemoryLimit(), 50_MB);
         }
+    }
+
+    Y_UNIT_TEST(OperatorMemoryReporting) {
+        TQuotaEnv env;
+        env.Bind();
+        auto* quota = env.Quota.GetOperatorQuota();
+        int op = 0;
+
+        quota->UpdateMemInfo(&op, 2_MB, 75);
+        {
+            TScopedAlloc other(__LOCATION__);
+            quota->UpdateMemInfo(&op, 1_MB, 50);
+        }
+        quota->UpdateMemInfo(&op, 0, 0);
+
+        const auto& updates = env.Manager->MemInfoUpdates;
+        UNIT_ASSERT_VALUES_EQUAL(updates.size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(updates[0].Operator, &op);
+        UNIT_ASSERT_VALUES_EQUAL(updates[0].ExtraMemory, 2_MB);
+        UNIT_ASSERT_VALUES_EQUAL(updates[0].Efficiency, 75);
+        UNIT_ASSERT_VALUES_EQUAL(updates[1].Operator, &op);
+        UNIT_ASSERT_VALUES_EQUAL(updates[1].ExtraMemory, 0);
+        UNIT_ASSERT_VALUES_EQUAL(updates[1].Efficiency, 0);
     }
 
     Y_UNIT_TEST(OperatorQuotaDisabled) {

@@ -20,7 +20,7 @@ const TCodecParams& TCodec<TUnderlying, Id, Bytewise>::GetParams() const
 }
 
 template <class TUnderlying, ECodec Id, bool Bytewise>
-std::vector<TSharedRef> TCodec<TUnderlying, Id, Bytewise>::Encode(const std::vector<TSharedRef>& blocks) const
+std::vector<TSharedRef> TCodec<TUnderlying, Id, Bytewise>::Encode(TRange<TSharedRef> blocks) const
 {
     return Underlying_.Encode(blocks);
 }

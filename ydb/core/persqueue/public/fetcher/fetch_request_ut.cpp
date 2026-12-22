@@ -458,7 +458,7 @@ Y_UNIT_TEST_SUITE(TFetchRequestTests) {
         auto response = MakeHolder<TEvPersQueue::TEvHasDataInfoResponse>();
         response->Record.SetCookie(0);
         response->Record.SetSessionInvalidated(true);
-        runtime.Send(IEventHandle::Create(fetchId, fetchId, response.Release()), 0, true);
+        runtime.Send(new IEventHandle(fetchId, fetchId, response.Release()), 0, true);
 
         auto ev = runtime.GrabEdgeEvent<TEvPQ::TEvFetchResponse>(TDuration::Seconds(30));
         UNIT_ASSERT(ev);
@@ -718,7 +718,7 @@ Y_UNIT_TEST_SUITE(TFetchRequestTests) {
             stale->Record.SetStatus(NMsgBusProxy::MSTATUS_OK);
             auto* part = stale->Record.MutablePartitionResponse();
             part->SetCookie(999);
-            runtime.Send(IEventHandle::Create(fetchId, fetchId, stale.Release()), 0, true);
+            runtime.Send(new IEventHandle(fetchId, fetchId, stale.Release()), 0, true);
         }
 
         auto ev = runtime.GrabEdgeEvent<TEvPQ::TEvFetchResponse>(TDuration::Seconds(30));

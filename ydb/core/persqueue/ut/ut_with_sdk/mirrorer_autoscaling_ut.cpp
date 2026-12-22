@@ -124,11 +124,13 @@ namespace NKikimr::NPersQueueTests {
                                 sender,
                                 NActors::NewEvent<TEvTabletResolver::TEvForward>(
                                     SS,
-                                    IEventHandle::Create(TActorId(), sender, request))),
+                                    new IEventHandle(TActorId(), sender, request),
+                                    {},
+                                    TEvTabletResolver::TEvForward::EActor::Tablet)),
                             0);
 
                 auto subscriber = NSchemeShardUT_Private::CreateNotificationSubscriber(runtime, SS);
-                runtime.Send(IEventHandle::Create(subscriber, sender, new NSchemeShard::TEvSchemeShard::TEvNotifyTxCompletion(txId)));
+                runtime.Send(new IEventHandle(subscriber, sender, new NSchemeShard::TEvSchemeShard::TEvNotifyTxCompletion(txId)));
                 TAutoPtr<IEventHandle> handle;
                 auto event = runtime.GrabEdgeEvent<NSchemeShard::TEvSchemeShard::TEvNotifyTxCompletionResult>(handle);
                 UNIT_ASSERT(event);

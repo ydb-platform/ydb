@@ -315,7 +315,7 @@ private:
         }
         const bool nameKey = Settings.Migration && query.Topic != "0+42";
         Queries.push_back(std::move(query));
-        auto response = THolder<NKqp::TEvKqp::TEvQueryResponse>(NActors::NewEvent<NKqp::TEvKqp::TEvQueryResponse>());
+        auto response = MakeHolder<NKqp::TEvKqp::TEvQueryResponse>();
 
         if (request.GetType() == NKikimrKqp::QUERY_TYPE_SQL_DDL) {
             UNIT_ASSERT_VALUES_EQUAL(ev->Get()->Record.GetUserToken(), NACLib::TSystemUsers::Metadata().SerializeAsString());
@@ -1398,7 +1398,7 @@ Y_UNIT_TEST(MigrationPhase1_ExistingLocalTableWaitsForAclBeforeSelect) {
 
     auto response = MakeHolder<TEvTxUserProxy::TEvProposeTransactionStatus>(TEvTxUserProxy::TResultStatus::ExecComplete);
     response->Record.SetSchemeShardStatus(NKikimrScheme::StatusSuccess);
-    env.Runtime.Send(IEventHandle::Create(env.Acl->PendingSender, env.Edge, response.Release()));
+    env.Runtime.Send(new IEventHandle(env.Acl->PendingSender, env.Edge, response.Release()));
     UNIT_ASSERT(env.WaitResult());
     UNIT_ASSERT(!env.Kqp->Queries.empty());
     UNIT_ASSERT_VALUES_EQUAL(env.Acl->Requests.size(), 1);
@@ -1469,7 +1469,7 @@ Y_UNIT_TEST(MigrationPhase1_MissingLocalTableWaitsForAclAndRetries) {
 
     auto response = MakeHolder<TEvTxUserProxy::TEvProposeTransactionStatus>(TEvTxUserProxy::TResultStatus::ExecComplete);
     response->Record.SetSchemeShardStatus(NKikimrScheme::StatusSuccess);
-    env.Runtime.Send(IEventHandle::Create(env.Acl->PendingSender, env.Edge, response.Release()));
+    env.Runtime.Send(new IEventHandle(env.Acl->PendingSender, env.Edge, response.Release()));
     auto result = env.WaitResult();
     UNIT_ASSERT(result);
     UNIT_ASSERT_VALUES_EQUAL(result->PartitionId, 1);

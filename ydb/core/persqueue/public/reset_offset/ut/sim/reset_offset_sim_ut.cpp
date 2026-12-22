@@ -237,7 +237,7 @@ Y_UNIT_TEST(StaleSuccessAcceptedRegardlessOfCookie) {
     runtime.DispatchEvents(opts, TDuration::Seconds(10));
     UNIT_ASSERT(requested);
 
-    runtime.Send(IEventHandle::Create(actor.Actor, TActorId(),
+    runtime.Send(new IEventHandle(actor.Actor, TActorId(),
         new TEvPQ::TEvResetOffsetResponse(0, Ydb::StatusIds::SUCCESS, {}, 999)));
     AssertAllPartitionsSuccess(WaitResult(runtime, actor));
 }
@@ -266,7 +266,7 @@ Y_UNIT_TEST(SuccessAfterPipeBreakAccepted) {
     // without advancing the retry wakeup.
     runtime.DispatchEvents(NActors::TDispatchOptions(), TDuration::Zero());
 
-    runtime.Send(IEventHandle::Create(actor.Actor, TActorId(),
+    runtime.Send(new IEventHandle(actor.Actor, TActorId(),
         new TEvPQ::TEvResetOffsetResponse(0, Ydb::StatusIds::SUCCESS, {}, 999)));
     AssertAllPartitionsSuccess(WaitResult(runtime, actor));
 }
@@ -308,7 +308,7 @@ Y_UNIT_TEST(LateSuccessDuringWaitRetry) {
             ev.Reset();
         }
     });
-    runtime.Send(IEventHandle::Create(actor.Actor, TActorId(),
+    runtime.Send(new IEventHandle(actor.Actor, TActorId(),
         new TEvPQ::TEvResetOffsetResponse(0, Ydb::StatusIds::SUCCESS, {}, requestCookie)));
     AssertAllPartitionsSuccess(WaitResult(runtime, actor, TDuration::Seconds(5)));
 }
@@ -326,7 +326,7 @@ Y_UNIT_TEST(PoisonDuringDescribe) {
         .Consumer = "consumer",
         .Position = NKikimrPQ::TEvResetOffsetRequest::kEarliest,
     });
-    runtime.Send(IEventHandle::Create(actor.Actor, TActorId(), new NActors::TEvents::TEvPoison()));
+    runtime.Send(new IEventHandle(actor.Actor, TActorId(), new NActors::TEvents::TEvPoison()));
     ExpectNoResetResult(runtime, actor.Edge);
 }
 
@@ -354,7 +354,7 @@ Y_UNIT_TEST(PoisonDuringReset) {
     runtime.DispatchEvents(opts, TDuration::Seconds(10));
     UNIT_ASSERT(requested);
 
-    runtime.Send(IEventHandle::Create(actor.Actor, TActorId(), new NActors::TEvents::TEvPoison()));
+    runtime.Send(new IEventHandle(actor.Actor, TActorId(), new NActors::TEvents::TEvPoison()));
     ExpectNoResetResult(runtime, actor.Edge);
 }
 
@@ -442,7 +442,7 @@ Y_UNIT_TEST(SchemeErrorFailsWholeRequest) {
     });
     UNIT_ASSERT(DispatchUntil(runtime, [&] { return requestCookie != 0; }));
 
-    runtime.Send(IEventHandle::Create(actor.Actor, TActorId(),
+    runtime.Send(new IEventHandle(actor.Actor, TActorId(),
         new TEvPQ::TEvResetOffsetResponse(0, Ydb::StatusIds::SCHEME_ERROR, "Partition 0 not found", requestCookie)));
     auto result = WaitResult(runtime, actor);
     UNIT_ASSERT_VALUES_EQUAL(result->Status, Ydb::StatusIds::SCHEME_ERROR);
@@ -472,11 +472,11 @@ Y_UNIT_TEST(UnknownPartitionResponseIgnored) {
     });
     UNIT_ASSERT(DispatchUntil(runtime, [&] { return requested; }));
 
-    runtime.Send(IEventHandle::Create(actor.Actor, TActorId(),
+    runtime.Send(new IEventHandle(actor.Actor, TActorId(),
         new TEvPQ::TEvResetOffsetResponse(99, Ydb::StatusIds::SUCCESS, {}, 999)));
     ExpectNoResetResult(runtime, actor.Edge);
 
-    runtime.Send(IEventHandle::Create(actor.Actor, TActorId(),
+    runtime.Send(new IEventHandle(actor.Actor, TActorId(),
         new TEvPQ::TEvResetOffsetResponse(0, Ydb::StatusIds::SUCCESS, {}, 999)));
     AssertAllPartitionsSuccess(WaitResult(runtime, actor));
 }

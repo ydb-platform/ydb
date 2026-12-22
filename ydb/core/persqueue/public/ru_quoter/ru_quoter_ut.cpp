@@ -446,7 +446,7 @@ Y_UNIT_TEST_SUITE(TRuQuoterTests) {
             replied = true;
         });
         auto id = env.Start(MakeSettings(2));
-        env.Runtime.Send(IEventHandle::Create(id, env.EdgeId, new TEvents::TEvPoison), 0, true);
+        env.Runtime.Send(new IEventHandle(id, env.EdgeId, new TEvents::TEvPoison), 0, true);
         TDispatchOptions options;
         options.CustomFinalCondition = [&] {
             return env.Cache->RequestCount > 0;

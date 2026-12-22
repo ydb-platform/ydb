@@ -576,7 +576,7 @@ struct TMirrorerEnv {
     }
 
     void Stop() {
-        Runtime.Send(IEventHandle::Create(Mirrorer, Partition, new TEvents::TEvPoisonPill()), 0, true);
+        Runtime.Send(new IEventHandle(Mirrorer, Partition, new TEvents::TEvPoisonPill()), 0, true);
         Dispatch();
     }
 
@@ -624,7 +624,7 @@ struct TMirrorerEnv {
         auto* req = FindRequest(1);
         UNIT_ASSERT(req);
         const ui64 cookie = req->Record.GetPartitionRequest().GetCookie();
-        Runtime.Send(IEventHandle::Create(
+        Runtime.Send(new IEventHandle(
             Mirrorer,
             Tablet,
             MakeWriteResponse(offset, cookie, alreadyWritten).Release()
@@ -814,7 +814,7 @@ Y_UNIT_TEST(RetriesFailedWriteAndUnexpectedResponses) {
     env.Dispatch();
     UNIT_ASSERT_VALUES_EQUAL(env.CountRequests(1), 1u);
 
-    env.Runtime.Send(IEventHandle::Create(
+    env.Runtime.Send(new IEventHandle(
         env.Mirrorer, env.Tablet,
         MakeWriteResponse(0, 1, false, NMsgBusProxy::MSTATUS_ERROR).Release()
     ), 0, true);
@@ -830,20 +830,20 @@ Y_UNIT_TEST(RetriesFailedWriteAndUnexpectedResponses) {
     unexpected->Record.SetStatus(NMsgBusProxy::MSTATUS_OK);
     unexpected->Record.SetErrorCode(NPersQueue::NErrorCode::OK);
     unexpected->Record.MutablePartitionResponse()->SetCookie(99);
-    env.Runtime.Send(IEventHandle::Create(env.Mirrorer, env.Tablet, unexpected.Release()), 0, true);
+    env.Runtime.Send(new IEventHandle(env.Mirrorer, env.Tablet, unexpected.Release()), 0, true);
     env.Dispatch();
 
     auto noPart = MakeHolder<TEvPersQueue::TEvResponse>();
     noPart->Record.SetStatus(NMsgBusProxy::MSTATUS_OK);
     noPart->Record.SetErrorCode(NPersQueue::NErrorCode::OK);
-    env.Runtime.Send(IEventHandle::Create(env.Mirrorer, env.Tablet, noPart.Release()), 0, true);
+    env.Runtime.Send(new IEventHandle(env.Mirrorer, env.Tablet, noPart.Release()), 0, true);
     env.Dispatch();
 
     auto pqError = MakeHolder<TEvPersQueue::TEvResponse>();
     pqError->Record.SetStatus(NMsgBusProxy::MSTATUS_OK);
     pqError->Record.SetErrorCode(NPersQueue::NErrorCode::BAD_REQUEST);
     pqError->Record.SetErrorReason("bad");
-    env.Runtime.Send(IEventHandle::Create(env.Mirrorer, env.Tablet, pqError.Release()), 0, true);
+    env.Runtime.Send(new IEventHandle(env.Mirrorer, env.Tablet, pqError.Release()), 0, true);
     env.Dispatch();
     UNIT_ASSERT(env.ErrorCount > 0);
 
@@ -851,7 +851,7 @@ Y_UNIT_TEST(RetriesFailedWriteAndUnexpectedResponses) {
     ts->Record.SetStatus(NMsgBusProxy::MSTATUS_OK);
     ts->Record.SetErrorCode(NPersQueue::NErrorCode::OK);
     ts->Record.MutablePartitionResponse()->SetCookie(2);
-    env.Runtime.Send(IEventHandle::Create(env.Mirrorer, env.Tablet, ts.Release()), 0, true);
+    env.Runtime.Send(new IEventHandle(env.Mirrorer, env.Tablet, ts.Release()), 0, true);
     env.Dispatch();
 }
 
@@ -883,7 +883,7 @@ Y_UNIT_TEST(SessionEventsAndConfigChange) {
     other.SetEndpoint("other-host");
     env.SendChangeConfig(other);
 
-    env.Runtime.Send(IEventHandle::Create(env.Mirrorer, env.Partition, new TEvents::TEvPoisonPill()), 0, true);
+    env.Runtime.Send(new IEventHandle(env.Mirrorer, env.Partition, new TEvents::TEvPoisonPill()), 0, true);
     env.Dispatch();
 }
 

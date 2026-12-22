@@ -351,7 +351,7 @@ namespace {
                     writeRequestsCounter++;
                 } else if (auto* event = input->CastAsLocal<TEvPersQueue::TEvRequest>()) {
                     if (event->Record.GetPartitionRequest().HasCmdReserveBytes()) {
-                        Ctx->Runtime->Send(IEventHandle::Create(firstWriteRequestReceiver, input->Sender, CreateMissingSupPartitionErrorResponse(event->Record.GetPartitionRequest().GetCookie()).Release()));
+                        Ctx->Runtime->Send(new IEventHandle(firstWriteRequestReceiver, input->Sender, CreateMissingSupPartitionErrorResponse(event->Record.GetPartitionRequest().GetCookie()).Release()));
                         return TTestActorRuntimeBase::EEventAction::DROP;
                     }
                 } else if (input->CastAsLocal<TEvents::TEvPoison>()) {
@@ -433,7 +433,7 @@ namespace {
             record.SetErrorCode(::NPersQueue::NErrorCode::EErrorCode::KAFKA_TRANSACTION_MISSING_SUPPORTIVE_PARTITION);
             record.MutablePartitionResponse()->SetCookie(writes[0].Cookie);
             auto ev = MakeHolder<TEvPartitionWriter::TEvWriteResponse>("", "", std::move(record));
-            Ctx->Runtime->Send(IEventHandle::Create(writes[0].ProduceActor, Ctx->Edge, ev.Release()));
+            Ctx->Runtime->Send(new IEventHandle(writes[0].ProduceActor, Ctx->Edge, ev.Release()));
 
             auto response = GrabProduceResponse();
             UNIT_ASSERT_VALUES_EQUAL(response->ErrorCode, NKafka::EKafkaErrors::UNKNOWN_TOPIC_OR_PARTITION);
@@ -671,7 +671,7 @@ namespace {
                 TEvPartitionWriter::TEvWriteResponse::EErrorCode::InternalError,
                 "test write error",
                 std::move(record));
-            Ctx->Runtime->Send(IEventHandle::Create(writes[0].ProduceActor, Ctx->Edge, ev.Release()));
+            Ctx->Runtime->Send(new IEventHandle(writes[0].ProduceActor, Ctx->Edge, ev.Release()));
 
             auto response = GrabProduceResponse();
             UNIT_ASSERT_VALUES_EQUAL(response->ErrorCode, NKafka::EKafkaErrors::UNKNOWN_SERVER_ERROR);

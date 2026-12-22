@@ -444,7 +444,7 @@ Y_UNIT_TEST(MockCompilationServiceStopsOnPoison) {
     const auto service = runtime.Register(factory->CreateCompilationService());
     UNIT_ASSERT(runtime.FindActor(service));
 
-    runtime.Send(IEventHandle::Create(service, edge, new TEvents::TEvPoison()), 0, true);
+    runtime.Send(new IEventHandle(service, edge, new TEvents::TEvPoison()), 0, true);
     TDispatchOptions options;
     options.CustomFinalCondition = [&] { return !runtime.FindActor(service); };
     runtime.DispatchEvents(options, TDuration::Seconds(5));
@@ -475,7 +475,7 @@ Y_UNIT_TEST(CompilationServiceCompilesProgram) {
     UNIT_ASSERT(response->Get()->ProgramHolder.Get() == holder.Get());
     UNIT_ASSERT(holder->GetProgram());
 
-    runtime.Send(IEventHandle::Create(service, edge, new TEvents::TEvPoison()));
+    runtime.Send(new IEventHandle(service, edge, new TEvents::TEvPoison()));
     UNIT_ASSERT(!runtime.FindActor(service));
 }
 
@@ -719,7 +719,7 @@ Y_UNIT_TEST(FlushTimeoutSchedulesWrite) {
 Y_UNIT_TEST(PoisonDuringSchemeLookup) {
     TWriterEnv env({}, ECompileMode::Succeed, /*delayScheme=*/true);
     auto writer = env.StartWriter();
-    env.Runtime.Send(IEventHandle::Create(writer, env.Edge, new TEvents::TEvPoison()));
+    env.Runtime.Send(new IEventHandle(writer, env.Edge, new TEvents::TEvPoison()));
     env.Pump();
 }
 
@@ -855,7 +855,7 @@ Y_UNIT_TEST(PoisonDuringCompile) {
     UNIT_ASSERT(env.HeldCompile->Pending);
     UNIT_ASSERT(!env.HeldCompile->Aborted);
 
-    env.Runtime.Send(IEventHandle::Create(writer, env.Edge, new TEvents::TEvPoison()));
+    env.Runtime.Send(new IEventHandle(writer, env.Edge, new TEvents::TEvPoison()));
     env.Pump();
 
     UNIT_ASSERT(env.HeldCompile->Aborted);
@@ -869,7 +869,7 @@ Y_UNIT_TEST(PoisonAfterCompileDoesNotAbort) {
     env.ReplyHeldCompile(true);
     env.Handshake(writer);
 
-    env.Runtime.Send(IEventHandle::Create(writer, env.Edge, new TEvents::TEvPoison()));
+    env.Runtime.Send(new IEventHandle(writer, env.Edge, new TEvents::TEvPoison()));
     env.Pump();
 
     UNIT_ASSERT(!env.HeldCompile->Aborted);

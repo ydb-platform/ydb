@@ -4646,7 +4646,7 @@ Y_UNIT_TEST_SUITE(TPersQueueTest) {
         const auto timeout = TDuration::Seconds(10);
         auto destroyed = NewPromise<ui32>();
 
-        runtime->Send(IEventHandle::Create(NGRpcProxy::V1::GetPQReadServiceActorID(), edge,
+        runtime->Send(new IEventHandle(NGRpcProxy::V1::GetPQReadServiceActorID(), edge,
             new NGRpcService::TEvStreamTopicReadRequest(
                 MakeIntrusive<TFailReleaseStreamContext>(runtime->GetActorSystem(0), edge, destroyed))));
 
@@ -4655,11 +4655,11 @@ Y_UNIT_TEST_SUITE(TPersQueueTest) {
         const auto session = attached->Get()->RpcActor;
         UNIT_ASSERT(runtime->GrabEdgeEvent<TStreamContext::TRpcEvents::TEvReadRequest>(edge, timeout));
 
-        auto init = THolder<TStreamContext::TEvReadFinished>(NActors::NewEvent<TStreamContext::TEvReadFinished>());
+        auto init = MakeHolder<TStreamContext::TEvReadFinished>();
         init->Success = true;
         init->Record.mutable_init_request()->set_consumer("shared/user");
         init->Record.mutable_init_request()->add_topics_read_settings()->set_path(TString(SHORT_TOPIC_NAME));
-        runtime->Send(IEventHandle::Create(session, edge, init.Release()));
+        runtime->Send(new IEventHandle(session, edge, init.Release()));
 
         auto acknowledgeWrite = [&] {
             auto result = THolder<TStreamContext::TEvWriteFinished>(NActors::NewEvent<TStreamContext::TEvWriteFinished>());

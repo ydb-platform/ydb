@@ -58,8 +58,8 @@ void TWriteSessionsQuoterTest::SetUp(NUnitTest::TTestContext&) {
 
 void TWriteSessionsQuoterTest::Notify(const TBucketKey& key) {
     const auto edge = Runtime.AllocateEdgeActor();
-    Runtime.Send(IEventHandle::Create(MakeWriteSessionsQuoterId(), edge,
-        NActors::NewEvent<TEvQuoter::TEvNotify>(key.Database, key.Topic, key.Partition, key.Generation)));
+    Runtime.Send(new IEventHandle(MakeWriteSessionsQuoterId(), edge,
+        new TEvQuoter::TEvNotify(key.Database, key.Topic, key.Partition, key.Generation)));
     TDispatchOptions options;
     options.FinalEvents.emplace_back([edge](IEventHandle& event) {
         return event.Sender == edge && event.GetTypeRewrite() == TEvQuoter::TEvNotify::EventType;
@@ -86,7 +86,7 @@ void TWriteSessionsQuoterTest::AcquireFrom(const TActorId& actor, const TBucketK
 }
 
 void TWriteSessionsQuoterTest::Cancel(const TActorId& actor) {
-    Runtime.Send(IEventHandle::Create(Quoter, actor, NActors::NewEvent<TEvQuoter::TEvCancel>()));
+    Runtime.Send(new IEventHandle(Quoter, actor, new TEvQuoter::TEvCancel()));
 }
 
 void TWriteSessionsQuoterTest::ExpectReplies(const TActorId& actor, size_t count, ui32 eventType) {
@@ -490,7 +490,7 @@ Y_UNIT_TEST_F(ShutdownDeclinesAllPendingRequests, TWriteSessionsQuoterTest) {
     const auto second = Acquire();
     const auto third = Acquire(other);
 
-    Runtime.Send(IEventHandle::Create(Quoter, Runtime.AllocateEdgeActor(), new TEvents::TEvPoison()));
+    Runtime.Send(new IEventHandle(Quoter, Runtime.AllocateEdgeActor(), new TEvents::TEvPoison()));
     ExpectDeclined(first);
     ExpectDeclined(second);
     ExpectDeclined(third);

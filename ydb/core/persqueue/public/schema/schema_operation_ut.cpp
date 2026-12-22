@@ -130,7 +130,7 @@ struct TSchemaOpEnv {
         ev->Record.SetSchemeShardTabletId(SCHEME_SHARD_TABLET);
         ev->Record.SetTxId(TX_ID);
         ev->Record.SetSchemeShardStatus(ssStatus);
-        Runtime.Send(IEventHandle::Create(ActorId, Edge, ev.Release()));
+        Runtime.Send(new IEventHandle(ActorId, Edge, ev.Release()));
     }
 
     THolder<TEvSchemaOperationResponse> GrabResponse(TDuration timeout = TDuration::Seconds(5)) {

@@ -852,7 +852,7 @@ void TPartitionFixture::SendCmdWriteResponse(NMsgBusProxy::EResponseStatus statu
     auto event = MakeHolder<TEvKeyValue::TEvResponse>();
     event->Record.SetStatus(status);
 
-    Ctx->Runtime->SingleSys()->Send(IEventHandle::Create(ActorId, Ctx->Edge, event.Release()));
+    Ctx->Runtime->SingleSys()->Send(new IEventHandle(ActorId, Ctx->Edge, event.Release()));
 }
 
 void TPartitionFixture::WaitForReplicationDataPersisted(const TPartition& partition)
@@ -875,7 +875,7 @@ void TPartitionFixture::SendSubDomainStatus(bool subDomainOutOfSpace)
     auto event = MakeHolder<TEvPQ::TEvSubDomainStatus>();
     event->Record.SetSubDomainOutOfSpace(subDomainOutOfSpace);
 
-    Ctx->Runtime->SingleSys()->Send(IEventHandle::Create(ActorId, Ctx->Edge, event.Release()));
+    Ctx->Runtime->SingleSys()->Send(new IEventHandle(ActorId, Ctx->Edge, event.Release()));
 }
 
 void TPartitionFixture::SendReserveBytes(const ui64 cookie, const ui32 size, const TString& ownerCookie, const ui64 messageNo, bool lastRequest)
@@ -1011,7 +1011,7 @@ void TPartitionFixture::SendConfigResponse(const TConfigParams& config)
         read->SetValue(out);
     }
 
-    Ctx->Runtime->SingleSys()->Send(IEventHandle::Create(ActorId, Ctx->Edge, event.Release()));
+    Ctx->Runtime->SingleSys()->Send(new IEventHandle(ActorId, Ctx->Edge, event.Release()));
 }
 
 void TPartitionFixture::WaitDiskStatusRequest()
@@ -1034,7 +1034,7 @@ void TPartitionFixture::SendDiskStatusResponse(TMaybe<ui64>* cookie)
     result->SetStatus(NKikimrProto::OK);
     result->SetStatusFlags(NKikimrBlobStorage::StatusIsValid);
 
-    Ctx->Runtime->SingleSys()->Send(IEventHandle::Create(ActorId, Ctx->Edge, event.Release()));
+    Ctx->Runtime->SingleSys()->Send(new IEventHandle(ActorId, Ctx->Edge, event.Release()));
 }
 
 void TPartitionFixture::WaitMetaReadRequest()
@@ -1096,7 +1096,7 @@ void TPartitionFixture::SendMetaReadResponse(ui64 begin, ui64 end, TMaybe<ui64> 
         read->SetStatus(NKikimrProto::NODATA);
     }
 
-    Ctx->Runtime->SingleSys()->Send(IEventHandle::Create(ActorId, Ctx->Edge, event.Release()));
+    Ctx->Runtime->SingleSys()->Send(new IEventHandle(ActorId, Ctx->Edge, event.Release()));
 }
 
 void TPartitionFixture::WaitBlobReadRequest()
@@ -1135,7 +1135,7 @@ void TPartitionFixture::SendBlobReadResponse()
     read->SetStatus(NKikimrProto::OK);
     read->SetValue(HeadBlobData);
 
-    Ctx->Runtime->SingleSys()->Send(IEventHandle::Create(ActorId, Ctx->Edge, event.Release()));
+    Ctx->Runtime->SingleSys()->Send(new IEventHandle(ActorId, Ctx->Edge, event.Release()));
 }
 
 void TPartitionFixture::WaitInfoRangeRequest()
@@ -1191,7 +1191,7 @@ void TPartitionFixture::SendInfoRangeResponse(ui32 partition,
         }
     }
 
-    Ctx->Runtime->SingleSys()->Send(IEventHandle::Create(ActorId, Ctx->Edge, event.Release()));
+    Ctx->Runtime->SingleSys()->Send(new IEventHandle(ActorId, Ctx->Edge, event.Release()));
 }
 
 void TPartitionFixture::WaitDataRangeRequest()
@@ -1230,7 +1230,7 @@ void TPartitionFixture::SendDataRangeResponse(const TKey& key, ui32 valueSize)
     pair->SetValueSize(valueSize);
     pair->SetCreationUnixTime(TInstant::Now().Seconds());
 
-    Ctx->Runtime->SingleSys()->Send(IEventHandle::Create(ActorId, Ctx->Edge, event.Release()));
+    Ctx->Runtime->SingleSys()->Send(new IEventHandle(ActorId, Ctx->Edge, event.Release()));
 }
 
 void TPartitionFixture::SendDataRangeNodataResponse()
@@ -1241,7 +1241,7 @@ void TPartitionFixture::SendDataRangeNodataResponse()
     auto read = event->Record.AddReadRangeResult();
     read->SetStatus(NKikimrProto::NODATA);
 
-    Ctx->Runtime->SingleSys()->Send(IEventHandle::Create(ActorId, Ctx->Edge, event.Release()));
+    Ctx->Runtime->SingleSys()->Send(new IEventHandle(ActorId, Ctx->Edge, event.Release()));
 }
 
 void TPartitionFixture::SendDataRangeEmptyOkResponse()
@@ -1253,7 +1253,7 @@ void TPartitionFixture::SendDataRangeEmptyOkResponse()
     read->SetStatus(NKikimrProto::OK);
     // No pairs — FillBlobsMetaData leaves meta offsets, FormHeadAndProceed sees empty keys.
 
-    Ctx->Runtime->SingleSys()->Send(IEventHandle::Create(ActorId, Ctx->Edge, event.Release()));
+    Ctx->Runtime->SingleSys()->Send(new IEventHandle(ActorId, Ctx->Edge, event.Release()));
 }
 
 void TPartitionFixture::WaitDeduplicatorRangeRequest()
@@ -1274,7 +1274,7 @@ void TPartitionFixture::SendDeduplicatorRangeResponse(ui32 partitionId)
     auto read = event->Record.AddReadRangeResult();
     read->SetStatus(NKikimrProto::OK);
 
-    Ctx->Runtime->SingleSys()->Send(IEventHandle::Create(ActorId, Ctx->Edge, event.Release()));
+    Ctx->Runtime->SingleSys()->Send(new IEventHandle(ActorId, Ctx->Edge, event.Release()));
 }
 
 void TPartitionFixture::SendProposeTransactionRequest(ui32 partition,
@@ -1297,7 +1297,7 @@ void TPartitionFixture::SendProposeTransactionRequest(ui32 partition,
     body->SetImmediate(immediate);
     event->Record.SetTxId(txId);
 
-    Ctx->Runtime->SingleSys()->Send(IEventHandle::Create(ActorId, Ctx->Edge, event.Release()));
+    Ctx->Runtime->SingleSys()->Send(new IEventHandle(ActorId, Ctx->Edge, event.Release()));
 }
 
 void TPartitionFixture::WaitProposeTransactionResponse(const TProposeTransactionResponseMatcher& matcher)
@@ -1839,7 +1839,7 @@ void TPartitionFixture::WaitForDeletePartitionDoneTimeout()
 
 void TPartitionFixture::SendApproveWriteQuota(THolder<TEvPQ::TEvApproveWriteQuota>&& event)
 {
-    Ctx->Runtime->SingleSys()->Send(IEventHandle::Create(ActorId, Ctx->Edge, event.Release()));
+    Ctx->Runtime->SingleSys()->Send(new IEventHandle(ActorId, Ctx->Edge, event.Release()));
     event = nullptr;
 }
 
@@ -5153,7 +5153,7 @@ Y_UNIT_TEST_F(KillReadSessionFailsPendingHasData, TPartitionFixture)
         event->Record.SetClientId(client);
         event->Record.SetSessionId(session);
         ActorIdToProto(Ctx->Edge, event->Record.MutableSender());
-        Ctx->Runtime->SingleSys()->Send(IEventHandle::Create(ActorId, Ctx->Edge, event.Release()));
+        Ctx->Runtime->SingleSys()->Send(new IEventHandle(ActorId, Ctx->Edge, event.Release()));
     }
 
     UNIT_ASSERT_C(
@@ -5202,7 +5202,7 @@ Y_UNIT_TEST_F(ExpiredHasDataDeadlineIsAnsweredImmediately, TPartitionFixture)
     event->Record.SetDeadline(0);
     event->Record.SetCookie(hasDataCookie);
     ActorIdToProto(Ctx->Edge, event->Record.MutableSender());
-    Ctx->Runtime->SingleSys()->Send(IEventHandle::Create(ActorId, Ctx->Edge, event.Release()));
+    Ctx->Runtime->SingleSys()->Send(new IEventHandle(ActorId, Ctx->Edge, event.Release()));
 
     auto response = Ctx->Runtime->GrabEdgeEvent<TEvPersQueue::TEvHasDataInfoResponse>(TDuration::Seconds(2));
     UNIT_ASSERT_C(response, "Expired HasData deadline must not wait for the periodic partition wakeup");
@@ -5248,7 +5248,7 @@ Y_UNIT_TEST_F(HasDataRejectedByPendingSessionAfterCommitWithoutSession, TPartiti
         event->Record.SetClientId(client);
         event->Record.SetSessionId(session);
         ActorIdToProto(Ctx->Edge, event->Record.MutableSender());
-        Ctx->Runtime->SingleSys()->Send(IEventHandle::Create(ActorId, Ctx->Edge, event.Release()));
+        Ctx->Runtime->SingleSys()->Send(new IEventHandle(ActorId, Ctx->Edge, event.Release()));
     }
 
     {
@@ -7482,7 +7482,7 @@ Y_UNIT_TEST_F(AddBlobsFromBodyUsesKeyOfCurrentBlob, TPartitionFixture) {
         info.Blobs = blobs;
         info.CompactedBlobsCount = 2;
 
-        auto answer = THolder<TEvPQ::TEvProxyResponse>(NActors::NewEvent<TEvPQ::TEvProxyResponse>(0, false));
+        auto answer = MakeHolder<TEvPQ::TEvProxyResponse>(0, false);
         NKikimrClient::TResponse& res = *answer->Response;
         auto* readResult = res.MutablePartitionResponse()->MutableCmdReadResult();
 
@@ -7566,7 +7566,7 @@ Y_UNIT_TEST_F(AddBlobsFromBodyKeepsKeySpaceOffsetAfterTxKeyRename, TPartitionFix
         info.Blobs = blobs;
         info.CompactedBlobsCount = 1;
 
-        auto answer = THolder<TEvPQ::TEvProxyResponse>(NActors::NewEvent<TEvPQ::TEvProxyResponse>(0, false));
+        auto answer = MakeHolder<TEvPQ::TEvProxyResponse>(0, false);
         NKikimrClient::TResponse& res = *answer->Response;
         auto* readResult = res.MutablePartitionResponse()->MutableCmdReadResult();
 
@@ -7656,7 +7656,7 @@ Y_UNIT_TEST_F(AddBlobsFromBodyKeepsKeySpaceOffsetAfterTxKeyRenameWithOffsetDelta
         info.Blobs = blobs;
         info.CompactedBlobsCount = 1;
 
-        auto answer = THolder<TEvPQ::TEvProxyResponse>(NActors::NewEvent<TEvPQ::TEvProxyResponse>(0, false));
+        auto answer = MakeHolder<TEvPQ::TEvProxyResponse>(0, false);
         NKikimrClient::TResponse& res = *answer->Response;
         auto* readResult = res.MutablePartitionResponse()->MutableCmdReadResult();
 
@@ -7743,7 +7743,7 @@ Y_UNIT_TEST_F(AddBlobsFromBodyKeepsKeySpaceOffsetAfterTxKeyRenameMultiBatch, TPa
         info.Blobs = blobs;
         info.CompactedBlobsCount = 1;
 
-        auto answer = THolder<TEvPQ::TEvProxyResponse>(NActors::NewEvent<TEvPQ::TEvProxyResponse>(0, false));
+        auto answer = MakeHolder<TEvPQ::TEvProxyResponse>(0, false);
         auto* readResult = answer->Response->MutablePartitionResponse()->MutableCmdReadResult();
 
         bool needStop = false;
@@ -7819,7 +7819,7 @@ Y_UNIT_TEST_F(AddBlobsFromBodyKeepsKeySpaceOffsetAfterTxKeyRenameMultipart, TPar
         info.Blobs = blobs;
         info.CompactedBlobsCount = 1;
 
-        auto answer = THolder<TEvPQ::TEvProxyResponse>(NActors::NewEvent<TEvPQ::TEvProxyResponse>(0, false));
+        auto answer = MakeHolder<TEvPQ::TEvProxyResponse>(0, false);
         auto* readResult = answer->Response->MutablePartitionResponse()->MutableCmdReadResult();
 
         bool needStop = false;
@@ -7906,7 +7906,7 @@ Y_UNIT_TEST_F(AddBlobsFromBodyKeepsKeySpaceOffsetAfterTxKeyRenameMultipartAcross
         info.Blobs = blobs;
         info.CompactedBlobsCount = 2;
 
-        auto answer = THolder<TEvPQ::TEvProxyResponse>(NActors::NewEvent<TEvPQ::TEvProxyResponse>(0, false));
+        auto answer = MakeHolder<TEvPQ::TEvProxyResponse>(0, false);
         auto* readResult = answer->Response->MutablePartitionResponse()->MutableCmdReadResult();
 
         bool needStop = false;
@@ -7970,7 +7970,7 @@ Y_UNIT_TEST_F(AddBlobsFromBodyKeepsKeySpaceOffsetAfterTxKeyRenameFromBlobStart, 
         info.Blobs = blobs;
         info.CompactedBlobsCount = 1;
 
-        auto answer = THolder<TEvPQ::TEvProxyResponse>(NActors::NewEvent<TEvPQ::TEvProxyResponse>(0, false));
+        auto answer = MakeHolder<TEvPQ::TEvProxyResponse>(0, false);
         auto* readResult = answer->Response->MutablePartitionResponse()->MutableCmdReadResult();
 
         bool needStop = false;
@@ -8054,7 +8054,7 @@ Y_UNIT_TEST_F(AddBlobsFromBodyKeepsKeySpaceOffsetAfterTxKeyRenameBodyKeysChain, 
         info.Blobs = blobs;
         info.CompactedBlobsCount = 2;
 
-        auto answer = THolder<TEvPQ::TEvProxyResponse>(NActors::NewEvent<TEvPQ::TEvProxyResponse>(0, false));
+        auto answer = MakeHolder<TEvPQ::TEvProxyResponse>(0, false);
         auto* readResult = answer->Response->MutablePartitionResponse()->MutableCmdReadResult();
 
         bool needStop = false;
@@ -8129,7 +8129,7 @@ Y_UNIT_TEST_F(AddBlobsFromBodyKeepsKeySpaceOffsetAfterTxKeyRenameNonZeroHeaderBa
         info.Blobs = blobs;
         info.CompactedBlobsCount = 1;
 
-        auto answer = THolder<TEvPQ::TEvProxyResponse>(NActors::NewEvent<TEvPQ::TEvProxyResponse>(0, false));
+        auto answer = MakeHolder<TEvPQ::TEvProxyResponse>(0, false);
         auto* readResult = answer->Response->MutablePartitionResponse()->MutableCmdReadResult();
 
         bool needStop = false;
@@ -8213,7 +8213,7 @@ Y_UNIT_TEST_F(AddBlobsFromBodyUpdateUsageLimitSplitMidBatchAfterTxKeyRename, TPa
             info.Blobs = blobs;
             info.CompactedBlobsCount = 1;
 
-            auto answer = THolder<TEvPQ::TEvProxyResponse>(NActors::NewEvent<TEvPQ::TEvProxyResponse>(0, false));
+            auto answer = MakeHolder<TEvPQ::TEvProxyResponse>(0, false);
             auto* readResult = answer->Response->MutablePartitionResponse()->MutableCmdReadResult();
             bool needStop = false;
             ui32 cnt = 0;
@@ -8245,7 +8245,7 @@ Y_UNIT_TEST_F(AddBlobsFromBodyUpdateUsageLimitSplitMidBatchAfterTxKeyRename, TPa
             info.Blobs = blobs;
             info.CompactedBlobsCount = 1;
 
-            auto answer = THolder<TEvPQ::TEvProxyResponse>(NActors::NewEvent<TEvPQ::TEvProxyResponse>(0, false));
+            auto answer = MakeHolder<TEvPQ::TEvProxyResponse>(0, false);
             auto* readResult = answer->Response->MutablePartitionResponse()->MutableCmdReadResult();
             bool needStop = false;
             ui32 cnt = 0;
@@ -8625,7 +8625,7 @@ Y_UNIT_TEST_F(PartitionedBlobRenameThenAddBlobsFromBodyMidRead, TPartitionFixtur
         info.Blobs = blobs;
         info.CompactedBlobsCount = 1;
 
-        auto answer = THolder<TEvPQ::TEvProxyResponse>(NActors::NewEvent<TEvPQ::TEvProxyResponse>(0, false));
+        auto answer = MakeHolder<TEvPQ::TEvProxyResponse>(0, false);
         auto* readResult = answer->Response->MutablePartitionResponse()->MutableCmdReadResult();
 
         bool needStop = false;
@@ -9092,7 +9092,7 @@ Y_UNIT_TEST_F(CompactionRewriteAlignsHeaderWithKeyThenMidRead, TPartitionFixture
         info.Blobs = blobs;
         info.CompactedBlobsCount = 1;
 
-        auto answer = THolder<TEvPQ::TEvProxyResponse>(NActors::NewEvent<TEvPQ::TEvProxyResponse>(0, false));
+        auto answer = MakeHolder<TEvPQ::TEvProxyResponse>(0, false);
         auto* readResult = answer->Response->MutablePartitionResponse()->MutableCmdReadResult();
 
         bool needStop = false;
@@ -9228,7 +9228,7 @@ Y_UNIT_TEST_F(CommitWriteOperationsRenamesBodyKeysThenMidRead, TPartitionTxTestH
         info.Blobs = blobs;
         info.CompactedBlobsCount = 1;
 
-        auto answer = THolder<TEvPQ::TEvProxyResponse>(NActors::NewEvent<TEvPQ::TEvProxyResponse>(0, false));
+        auto answer = MakeHolder<TEvPQ::TEvProxyResponse>(0, false);
         auto* readResult = answer->Response->MutablePartitionResponse()->MutableCmdReadResult();
         bool needStop = false;
         ui32 cnt = 0;
@@ -9313,7 +9313,7 @@ Y_UNIT_TEST_F(CommitWriteOperationsRenamesBodyKeysThenMidReadNonZeroParent, TPar
         info.Blobs = blobs;
         info.CompactedBlobsCount = 1;
 
-        auto answer = THolder<TEvPQ::TEvProxyResponse>(NActors::NewEvent<TEvPQ::TEvProxyResponse>(0, false));
+        auto answer = MakeHolder<TEvPQ::TEvProxyResponse>(0, false);
         auto* readResult = answer->Response->MutablePartitionResponse()->MutableCmdReadResult();
         bool needStop = false;
         ui32 cnt = 0;
@@ -9395,7 +9395,7 @@ Y_UNIT_TEST_F(CommitWriteOperationsRenamesBodyKeysThenMidReadWithLmc, TPartition
         info.Blobs = blobs;
         info.CompactedBlobsCount = 1;
 
-        auto answer = THolder<TEvPQ::TEvProxyResponse>(NActors::NewEvent<TEvPQ::TEvProxyResponse>(0, false));
+        auto answer = MakeHolder<TEvPQ::TEvProxyResponse>(0, false);
         auto* readResult = answer->Response->MutablePartitionResponse()->MutableCmdReadResult();
         bool needStop = false;
         ui32 cnt = 0;
@@ -9468,7 +9468,7 @@ Y_UNIT_TEST_F(RenameCompactedBlobPathKeepsKeySpaceOffsetMidRead, TPartitionFixtu
         info.Blobs = blobs;
         info.CompactedBlobsCount = 1;
 
-        auto answer = THolder<TEvPQ::TEvProxyResponse>(NActors::NewEvent<TEvPQ::TEvProxyResponse>(0, false));
+        auto answer = MakeHolder<TEvPQ::TEvProxyResponse>(0, false);
         auto* readResult = answer->Response->MutablePartitionResponse()->MutableCmdReadResult();
         bool needStop = false;
         ui32 cnt = 0;
@@ -9623,7 +9623,7 @@ Y_UNIT_TEST_F(AddBlobsFromBodyStopsOnEmptyBlob, TPartitionFixture) {
         info.Blobs = blobs;
         info.CompactedBlobsCount = 2;
 
-        auto answer = THolder<TEvPQ::TEvProxyResponse>(NActors::NewEvent<TEvPQ::TEvProxyResponse>(0, false));
+        auto answer = MakeHolder<TEvPQ::TEvProxyResponse>(0, false);
         NKikimrClient::TResponse& res = *answer->Response;
         auto* readResult = res.MutablePartitionResponse()->MutableCmdReadResult();
 
@@ -9694,7 +9694,7 @@ Y_UNIT_TEST_F(AddBlobsFromBodyGotGap, TPartitionFixture) {
             info.Blobs = blobs;
             info.CompactedBlobsCount = 1;
 
-            auto answer = THolder<TEvPQ::TEvProxyResponse>(NActors::NewEvent<TEvPQ::TEvProxyResponse>(0, false));
+            auto answer = MakeHolder<TEvPQ::TEvProxyResponse>(0, false);
             NKikimrClient::TResponse& res = *answer->Response;
             auto* readResult = res.MutablePartitionResponse()->MutableCmdReadResult();
 
@@ -9743,7 +9743,7 @@ Y_UNIT_TEST_F(AddBlobsFromBodyGotGap, TPartitionFixture) {
             info.Blobs = blobs;
             info.CompactedBlobsCount = 1;
 
-            auto answer = THolder<TEvPQ::TEvProxyResponse>(NActors::NewEvent<TEvPQ::TEvProxyResponse>(0, false));
+            auto answer = MakeHolder<TEvPQ::TEvProxyResponse>(0, false);
             NKikimrClient::TResponse& res = *answer->Response;
             auto* readResult = res.MutablePartitionResponse()->MutableCmdReadResult();
 
@@ -9809,7 +9809,7 @@ Y_UNIT_TEST_F(AddBlobsFromBodySkipsBatchWhenReaderAhead, TPartitionFixture) {
         info.Blobs = blobs;
         info.CompactedBlobsCount = 1;
 
-        auto answer = THolder<TEvPQ::TEvProxyResponse>(NActors::NewEvent<TEvPQ::TEvProxyResponse>(0, false));
+        auto answer = MakeHolder<TEvPQ::TEvProxyResponse>(0, false);
         NKikimrClient::TResponse& res = *answer->Response;
         auto* readResult = res.MutablePartitionResponse()->MutableCmdReadResult();
 
@@ -9877,7 +9877,7 @@ Y_UNIT_TEST_F(AddBlobsFromBodyLastOffsetAndUpdateUsageSkips, TPartitionFixture) 
             info.Blobs = blobs;
             info.CompactedBlobsCount = 1;
 
-            auto answer = THolder<TEvPQ::TEvProxyResponse>(NActors::NewEvent<TEvPQ::TEvProxyResponse>(0, false));
+            auto answer = MakeHolder<TEvPQ::TEvProxyResponse>(0, false);
             auto* readResult = answer->Response->MutablePartitionResponse()->MutableCmdReadResult();
             bool needStop = false;
             ui32 cnt = 0;
@@ -9924,7 +9924,7 @@ Y_UNIT_TEST_F(AddBlobsFromBodyLastOffsetAndUpdateUsageSkips, TPartitionFixture) 
             info.Blobs = blobs;
             info.CompactedBlobsCount = 1;
 
-            auto answer = THolder<TEvPQ::TEvProxyResponse>(NActors::NewEvent<TEvPQ::TEvProxyResponse>(0, false));
+            auto answer = MakeHolder<TEvPQ::TEvProxyResponse>(0, false);
             auto* readResult = answer->Response->MutablePartitionResponse()->MutableCmdReadResult();
             bool needStop = false;
             ui32 cnt = 0;
@@ -9964,7 +9964,7 @@ Y_UNIT_TEST_F(AddBlobsFromBodyLastOffsetAndUpdateUsageSkips, TPartitionFixture) 
             info.Blobs = blobs;
             info.CompactedBlobsCount = 1;
 
-            auto answer = THolder<TEvPQ::TEvProxyResponse>(NActors::NewEvent<TEvPQ::TEvProxyResponse>(0, false));
+            auto answer = MakeHolder<TEvPQ::TEvProxyResponse>(0, false);
             auto* readResult = answer->Response->MutablePartitionResponse()->MutableCmdReadResult();
             bool needStop = false;
             ui32 cnt = 0;

@@ -1000,7 +1000,7 @@ Y_UNIT_TEST(PoisonPillStopsActorWithoutDone) {
     tc.Runtime->EnableScheduleForActor(actorId);
     DispatchFor(tc);
 
-    tc.Runtime->Send(IEventHandle::Create(actorId, tc.Edge, new TEvents::TEvPoisonPill()));
+    tc.Runtime->Send(new IEventHandle(actorId, tc.Edge, new TEvents::TEvPoisonPill()));
     DispatchFor(tc);
 
     tc.Runtime->Send(IEventHandle::Create(
@@ -1050,7 +1050,7 @@ Y_UNIT_TEST(ForeignPipeDestroyedIsIgnored) {
     auto status = MakeHolder<TEvTxUserProxy::TEvProposeTransactionStatus>(
         TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecError
     );
-    tc.Runtime->Send(IEventHandle::Create(actorId, tc.Edge, status.Release()));
+    tc.Runtime->Send(new IEventHandle(actorId, tc.Edge, status.Release()));
 
     auto done = tc.Runtime->GrabEdgeEvent<TPartitionScaleRequest::TEvPartitionScaleRequestDone>(
         TDuration::Seconds(10)
@@ -1083,7 +1083,7 @@ Y_UNIT_TEST(ProposeStatusSendsDoneOnlyOnce) {
         auto status = MakeHolder<TEvTxUserProxy::TEvProposeTransactionStatus>(
             TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecError
         );
-        tc.Runtime->Send(IEventHandle::Create(actorId, tc.Edge, status.Release()));
+        tc.Runtime->Send(new IEventHandle(actorId, tc.Edge, status.Release()));
     }
 
     auto done = tc.Runtime->GrabEdgeEvent<TPartitionScaleRequest::TEvPartitionScaleRequestDone>(
@@ -1249,7 +1249,7 @@ Y_UNIT_TEST(DirectExecCompleteFromTxProxySendsDone) {
     auto status = MakeHolder<TEvTxUserProxy::TEvProposeTransactionStatus>(
         TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecComplete
     );
-    tc.Runtime->Send(IEventHandle::Create(actorId, tc.Edge, status.Release()));
+    tc.Runtime->Send(new IEventHandle(actorId, tc.Edge, status.Release()));
 
     auto done = tc.Runtime->GrabEdgeEvent<TPartitionScaleRequest::TEvPartitionScaleRequestDone>(TDuration::Seconds(10));
     UNIT_ASSERT(done);
@@ -1289,7 +1289,7 @@ Y_UNIT_TEST(ExecInProgressPipeConnectErrorRepliesUnavailable) {
     );
     status->Record.SetSchemeShardTabletId(999);
     status->Record.SetTxId(42);
-    tc.Runtime->Send(IEventHandle::Create(actorId, tc.Edge, status.Release()));
+    tc.Runtime->Send(new IEventHandle(actorId, tc.Edge, status.Release()));
     DispatchFor(tc);
     UNIT_ASSERT(pipeActor);
 
@@ -1337,7 +1337,7 @@ Y_UNIT_TEST(ExecInProgressNotifyCompletionSendsExecComplete) {
     );
     status->Record.SetSchemeShardTabletId(999);
     status->Record.SetTxId(42);
-    tc.Runtime->Send(IEventHandle::Create(actorId, tc.Edge, status.Release()));
+    tc.Runtime->Send(new IEventHandle(actorId, tc.Edge, status.Release()));
     DispatchFor(tc);
     UNIT_ASSERT(pipeActor);
 
@@ -1355,7 +1355,7 @@ Y_UNIT_TEST(ExecInProgressNotifyCompletionSendsExecComplete) {
     );
     UNIT_ASSERT_C(!early, "Successful pipe connect must wait for tx completion");
 
-    tc.Runtime->Send(IEventHandle::Create(
+    tc.Runtime->Send(new IEventHandle(
         actorId,
         tc.Edge,
         new NSchemeShard::TEvSchemeShard::TEvNotifyTxCompletionResult(42)
@@ -1397,7 +1397,7 @@ Y_UNIT_TEST(OurPipeDestroyedRepliesUnavailable) {
     );
     status->Record.SetSchemeShardTabletId(999);
     status->Record.SetTxId(42);
-    tc.Runtime->Send(IEventHandle::Create(actorId, tc.Edge, status.Release()));
+    tc.Runtime->Send(new IEventHandle(actorId, tc.Edge, status.Release()));
     DispatchFor(tc);
     UNIT_ASSERT(pipeActor);
 
@@ -1445,7 +1445,7 @@ Y_UNIT_TEST(ForeignPipeConnectedIsIgnored) {
         TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecError
     );
     err->Record.AddIssues()->set_message("denied");
-    tc.Runtime->Send(IEventHandle::Create(actorId, tc.Edge, err.Release()));
+    tc.Runtime->Send(new IEventHandle(actorId, tc.Edge, err.Release()));
 
     auto done = tc.Runtime->GrabEdgeEvent<TPartitionScaleRequest::TEvPartitionScaleRequestDone>(TDuration::Seconds(10));
     UNIT_ASSERT(done);
@@ -1887,7 +1887,7 @@ Y_UNIT_TEST(UnknownEventsAndPoisonPill) {
     tc.Runtime->Send(IEventHandle::Create(describer, tc.Edge, NActors::NewEvent<TEvents::TEvWakeup>()));
     DispatchFor(tc);
 
-    tc.Runtime->Send(IEventHandle::Create(describer, tc.Edge, new TEvents::TEvPoisonPill()));
+    tc.Runtime->Send(new IEventHandle(describer, tc.Edge, new TEvents::TEvPoisonPill()));
     DispatchFor(tc);
 
     factory.CredPromises[0].SetValue(NYdb::CreateInsecureCredentialsProviderFactory());

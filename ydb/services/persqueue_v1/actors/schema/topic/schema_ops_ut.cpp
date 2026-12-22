@@ -290,7 +290,7 @@ auto InjectFalseLocationStatusOnce(NActors::TTestActorRuntime& runtime, size_t& 
             ++injected;
             auto* response = new TEvPersQueue::TEvGetPartitionsLocationResponse();
             response->Record.SetStatus(false);
-            rt->Send(IEventHandle::Create(ev->Sender, ev->Recipient, response));
+            rt->Send(new IEventHandle(ev->Sender, ev->Recipient, response));
             ev.Reset();
         });
 }

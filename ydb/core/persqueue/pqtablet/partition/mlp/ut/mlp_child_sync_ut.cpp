@@ -159,7 +159,7 @@ struct TConsumerEnv {
 
         auto kvReq = Runtime.GrabEdgeEvent<TEvKeyValue::TEvRequest>(TDuration::Seconds(5));
         UNIT_ASSERT(kvReq);
-        Runtime.Send(IEventHandle::Create(Consumer, Tablet, MakeEmptySnapshotResponse(kvReq->Record.GetCookie()).Release()));
+        Runtime.Send(new IEventHandle(Consumer, Tablet, MakeEmptySnapshotResponse(kvReq->Record.GetCookie()).Release()));
         Runtime.DispatchEvents();
         UNIT_ASSERT_VALUES_EQUAL(Forwards.size(), 2u);
     }
@@ -191,7 +191,7 @@ Y_UNIT_TEST(ErrorResponseRetriesBlacklistByPartitionId) {
     TConsumerEnv env;
     const size_t before = env.Forwards.size();
 
-    env.Runtime.Send(IEventHandle::Create(
+    env.Runtime.Send(new IEventHandle(
         env.Consumer,
         TActorId(),
         new TEvPQ::TEvMLPErrorResponse(1, Ydb::StatusIds::SCHEME_ERROR, "Partition 1 not found")));
@@ -208,7 +208,7 @@ Y_UNIT_TEST(UnknownPartitionErrorDoesNotVerify) {
     TConsumerEnv env;
     const size_t before = env.Forwards.size();
 
-    env.Runtime.Send(IEventHandle::Create(
+    env.Runtime.Send(new IEventHandle(
         env.Consumer,
         TActorId(),
         new TEvPQ::TEvMLPErrorResponse(99, Ydb::StatusIds::SCHEME_ERROR, "Consumer 'mlp-consumer' does not exist")));

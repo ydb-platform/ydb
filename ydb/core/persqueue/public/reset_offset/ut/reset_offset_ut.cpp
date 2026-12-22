@@ -346,7 +346,7 @@ Y_UNIT_TEST(StaleCookieIgnored) {
         .Consumer = "consumer",
         .Position = NKikimrPQ::TEvResetOffsetRequest::kEarliest,
     });
-    runtime.Send(IEventHandle::Create(actor.Actor, TActorId(), new TEvPQ::TEvResetOffsetResponse(0, Ydb::StatusIds::GENERIC_ERROR, "stale", 999)));
+    runtime.Send(new IEventHandle(actor.Actor, TActorId(), new TEvPQ::TEvResetOffsetResponse(0, Ydb::StatusIds::GENERIC_ERROR, "stale", 999)));
     AssertAllPartitionsSuccess(WaitResult(runtime, actor));
 }
 

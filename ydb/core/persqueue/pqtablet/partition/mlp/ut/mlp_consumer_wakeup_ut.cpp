@@ -163,7 +163,7 @@ struct TConsumerEnv {
 
         auto kvReq = Runtime.GrabEdgeEvent<TEvKeyValue::TEvRequest>(TDuration::Seconds(5));
         UNIT_ASSERT(kvReq);
-        Runtime.Send(IEventHandle::Create(Consumer, Tablet, MakeEmptySnapshotResponse(kvReq->Record.GetCookie()).Release()));
+        Runtime.Send(new IEventHandle(Consumer, Tablet, MakeEmptySnapshotResponse(kvReq->Record.GetCookie()).Release()));
     }
 
     TInstant Now() {
@@ -184,7 +184,7 @@ struct TConsumerEnv {
     }
 
     void ReplyKv(const TEvKeyValue::TEvRequest& kvReq, bool pump = true) {
-        Runtime.Send(IEventHandle::Create(Consumer, Tablet, MakeKvWriteOk(kvReq.Record.GetCookie()).Release()));
+        Runtime.Send(new IEventHandle(Consumer, Tablet, MakeKvWriteOk(kvReq.Record.GetCookie()).Release()));
         if (pump) {
             Pump();
         }
@@ -198,7 +198,7 @@ struct TConsumerEnv {
         Runtime.Send(IEventHandle::Create(Consumer, Tablet, NActors::NewEvent<TEvPQ::TEvEndOffsetChanged>(firstOffset + count)));
         auto fetch = Runtime.GrabEdgeEvent<TEvPersQueue::TEvRequest>(TDuration::Seconds(5));
         UNIT_ASSERT(fetch);
-        Runtime.Send(IEventHandle::Create(Consumer, Tablet, MakeFetchResponse(firstOffset, count, Now()).Release()));
+        Runtime.Send(new IEventHandle(Consumer, Tablet, MakeFetchResponse(firstOffset, count, Now()).Release()));
         ReplyKvWrite();
     }
 
@@ -207,7 +207,7 @@ struct TConsumerEnv {
     }
 
     void SendRead(TDuration wait, TDuration processingTimeout) {
-        Runtime.Send(IEventHandle::Create(
+        Runtime.Send(new IEventHandle(
             Consumer,
             Reader,
             new TEvPQ::TEvMLPReadRequest(
@@ -221,14 +221,14 @@ struct TConsumerEnv {
     }
 
     void SendCommit(ui64 offset) {
-        Runtime.Send(IEventHandle::Create(
+        Runtime.Send(new IEventHandle(
             Consumer,
             Reader,
             new TEvPQ::TEvMLPCommitRequest(kTopic, kConsumer, 0, {offset})));
     }
 
     void SendUnlock(ui64 offset) {
-        Runtime.Send(IEventHandle::Create(
+        Runtime.Send(new IEventHandle(
             Consumer,
             Reader,
             new TEvPQ::TEvMLPUnlockRequest(kTopic, kConsumer, 0, {offset})));
@@ -335,7 +335,7 @@ Y_UNIT_TEST(ReplicatedPurgePreservesStateForStaleAndRepeatedOffsets) {
     auto sendPurge = [&](ui64 offset) {
         auto request = MakeHolder<TEvPQ::TEvMLPPurgeRequest>(kTopic, kConsumer, 0);
         request->Record.SetToOffset(offset);
-        env.Runtime.Send(IEventHandle::Create(env.Consumer, env.Reader, request.Release()));
+        env.Runtime.Send(new IEventHandle(env.Consumer, env.Reader, request.Release()));
     };
     for (ui64 offset : {0, 1, 0, 1}) {
         sendPurge(offset);
@@ -399,7 +399,7 @@ Y_UNIT_TEST(RegularPersistDoesNotStickProcessingScheduled) {
     env.Runtime.Send(IEventHandle::Create(env.Consumer, env.Tablet, NActors::NewEvent<TEvPQ::TEvEndOffsetChanged>(2)));
     auto fetch = env.Runtime.GrabEdgeEvent<TEvPersQueue::TEvRequest>(TDuration::Seconds(5));
     UNIT_ASSERT(fetch);
-    env.Runtime.Send(IEventHandle::Create(
+    env.Runtime.Send(new IEventHandle(
         env.Consumer,
         env.Tablet,
         MakeFetchResponse(1, 1, env.Now()).Release()));

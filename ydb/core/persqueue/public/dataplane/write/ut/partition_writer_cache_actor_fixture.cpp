@@ -123,7 +123,7 @@ void TPartitionWriterCacheActorFixture::SetupEventObserver()
                 // If a request comes from TPartitionWriter, then we emulate the response from KQP.
                 // TPartitionWriter only needs a couple of fields
                 //
-                auto response = NActors::MakeEventUnique<NKqp::TEvKqp::TEvQueryResponse>();
+                auto response = std::make_unique<NKqp::TEvKqp::TEvQueryResponse>();
                 response->Record.SetYdbStatus(Ydb::StatusIds::SUCCESS);
                 NPQ::SetWriteId(*response->Record.MutableResponse()->MutableTopicOperations(),
                                 NPQ::TWriteId(0, NextWriteId++));

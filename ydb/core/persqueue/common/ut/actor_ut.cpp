@@ -271,7 +271,7 @@ Y_UNIT_TEST(LogPrefixEventStrAndMacros) {
     UNIT_ASSERT(eventStr->Get()->Value.Contains("Sender"));
     UNIT_ASSERT(eventStr->Get()->Value.Contains("Cookie"));
 
-    runtime.Send(IEventHandle::Create(actorId, edge, new TEvents::TEvPoison()), 0, true);
+    runtime.Send(new IEventHandle(actorId, edge, new TEvents::TEvPoison()), 0, true);
 }
 
 Y_UNIT_TEST(RebuildLogPrefix) {

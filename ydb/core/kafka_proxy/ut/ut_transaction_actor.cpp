@@ -47,7 +47,7 @@ namespace {
             void ReleaseHeldCommit(TTestActorRuntime& runtime) {
                 Y_ABORT_UNLESS(HeldCommitSender.Defined());
                 auto response = MakeStatusResponse(CommitStatus);
-                runtime.Send(IEventHandle::Create(
+                runtime.Send(new IEventHandle(
                     *HeldCommitSender,
                     SelfId(),
                     response.Release(),
@@ -72,7 +72,7 @@ namespace {
                 if (ReturnSuccessOnCreateSession) {
                     response->Record.MutableResponse()->SetSessionId("123");
                 }
-                Send(IEventHandle::Create(ev->Sender, ctx.SelfID, response.Release(), 0, ev->Cookie));
+                Send(new IEventHandle(ev->Sender, ctx.SelfID, response.Release(), 0, ev->Cookie));
             }
 
             void Handle(NKqp::TEvKqp::TEvQueryRequest::TPtr& ev, const TActorContext& ctx) {
@@ -94,7 +94,7 @@ namespace {
                     Cout << "Sending response on select from dummy kqp" << Endl;
                     response = MakeResponseOnSelectFromKqp();
                 }
-                Send(IEventHandle::Create(
+                Send(new IEventHandle(
                     ev->Sender,
                     ctx.SelfID,
                     response.Release(),
@@ -104,13 +104,13 @@ namespace {
             }
 
             THolder<NKqp::TEvKqp::TEvQueryResponse> MakeStatusResponse(Ydb::StatusIds::StatusCode status) {
-                auto response = THolder<NKqp::TEvKqp::TEvQueryResponse>(NActors::NewEvent<NKqp::TEvKqp::TEvQueryResponse>());
+                auto response = MakeHolder<NKqp::TEvKqp::TEvQueryResponse>();
                 response->Record.SetYdbStatus(status);
                 return response;
             }
 
             THolder<NKqp::TEvKqp::TEvQueryResponse> MakeResponseOnSelectFromKqp() {
-                auto response = THolder<NKqp::TEvKqp::TEvQueryResponse>(NActors::NewEvent<NKqp::TEvKqp::TEvQueryResponse>());
+                auto response = MakeHolder<NKqp::TEvKqp::TEvQueryResponse>();
                 NKikimrKqp::TEvQueryResponse record;
 
                 record.SetYdbStatus(Ydb::StatusIds::SUCCESS);
@@ -355,7 +355,7 @@ namespace {
             }
 
             void SendPoisonPill() {
-                Ctx->Runtime->SingleSys()->Send(IEventHandle::Create(ActorId, Ctx->Edge, new NActors::TEvents::TEvPoison()));
+                Ctx->Runtime->SingleSys()->Send(new IEventHandle(ActorId, Ctx->Edge, new NActors::TEvents::TEvPoison()));
             }
 
             void PrepareHeldCommit(ui32& endTxnSeen) {

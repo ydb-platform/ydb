@@ -85,7 +85,7 @@ private:
 private:
     template<class TEvent>
     void ScheduleWithIncreasingTimeout(const TActorId& recipient, TDuration& timeout, const TDuration& maxTimeout, const TActorContext &ctx, ui64 cookie = 0) {
-        ctx.Schedule(timeout, IEventHandle::CreateUnique(recipient, SelfId(), NActors::NewEvent<TEvent>(), 0, cookie));
+        ctx.Schedule(timeout, std::make_unique<IEventHandle>(recipient, SelfId(), new TEvent(), 0, cookie));
         timeout = Min(timeout * 2, maxTimeout);
     }
 

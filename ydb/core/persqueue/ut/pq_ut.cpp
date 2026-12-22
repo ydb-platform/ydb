@@ -3109,7 +3109,7 @@ Y_UNIT_TEST(TestWaitInOwners) {
 
         Y_ABORT_UNLESS(!result); //no answer yet, waiting of dying of old ownership session
 
-        tc.Runtime->Send(IEventHandle::Create(newPipe, tc.Edge, new TEvents::TEvPoisonPill()), 0, true); //will cause dying of pipe and old session
+        tc.Runtime->Send(new IEventHandle(newPipe, tc.Edge, new TEvents::TEvPoisonPill()), 0, true); //will cause dying of pipe and old session
 
         TDispatchOptions options;
         options.FinalEvents.push_back(TDispatchOptions::TFinalEventCondition(TEvTabletPipe::EvServerDisconnected));

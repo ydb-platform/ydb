@@ -93,7 +93,7 @@ struct TUploaderEnv {
 
     void DropChildren() {
         for (const auto& child : Children) {
-            Runtime.Send(IEventHandle::Create(child, Edge, new TEvents::TEvPoison()));
+            Runtime.Send(new IEventHandle(child, Edge, new TEvents::TEvPoison()));
         }
         Children.clear();
         Pump();
@@ -213,7 +213,7 @@ Y_UNIT_TEST(UnexpectedRetryFails) {
 Y_UNIT_TEST(PoisonCancelsInFlightUploads) {
     TUploaderEnv env;
     env.Start({{"/Root/Table", MakeRows()}});
-    env.Runtime.Send(IEventHandle::Create(env.Uploader, env.Edge, new TEvents::TEvPoison()));
+    env.Runtime.Send(new IEventHandle(env.Uploader, env.Edge, new TEvents::TEvPoison()));
     env.Pump();
 }
 

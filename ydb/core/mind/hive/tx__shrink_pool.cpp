@@ -8,6 +8,7 @@
 namespace NKikimr::NHive {
 
 class TTxShrinkPool : public TTransactionBase<THive> {
+    TEvHive::TEvShrinkStoragePool::TPtr ForwardRequest;
     const TActorId Source;
     const TString StoragePool;
     const ui64 NewSize;
@@ -18,7 +19,7 @@ class TTxShrinkPool : public TTransactionBase<THive> {
     ui64 ShrinkRevision = 0;
 
 public:
-    TTxShrinkPool(TEvHive::TEvShrinkStoragePool::TPtr ev, THive* hive)
+    TTxShrinkPool(TEvHive::TEvShrinkStoragePool::TPtr ev, THive* hive, bool forward)
         : TBase(hive)
         , Source(ev->Sender)
         , StoragePool(ev->Get()->Record.GetStoragePool())
@@ -27,6 +28,9 @@ public:
         , Version(ev->Get()->Record.GetVersion())
         , SubDomain(ev->Get()->Record.GetSubDomain())
     {
+        if (forward) {
+            ForwardRequest = ev;
+        }
     }
 
     TTxType GetTxType() const override { return NHive::TXTYPE_SHRINK_POOL; }
@@ -58,6 +62,13 @@ public:
         NIceDb::TNiceDb db(txc.DB);
         auto* storagePool = Self->FindStoragePool(StoragePool);
         auto* domainInfo = Self->FindDomain(SubDomain);
+        if (storagePool && storagePool->ConsoleVersion != Version) {
+            return true;
+        }
+        if (ForwardRequest) {
+            db.Table<Schema::ShrinkPoolVersion>().Key(StoragePool).Update<Schema::ShrinkPoolVersion::Requested>(Version);
+            return true;
+        }
         if (storagePool == nullptr) {
             ReplyWithError("unknown storage pool");
             return true;
@@ -126,11 +137,26 @@ public:
         reply->Record.SetVersion(Version);
         reply->Record.MutableSubDomain()->CopyFrom(SubDomain);
         SideEffects.Send(Source, reply.release(), 0, Cookie);
+        storagePool->AppliedShrinkVersion = Version;
+        db.Table<Schema::ShrinkPoolVersion>().Key(StoragePool).Update(
+            NIceDb::TUpdate<Schema::ShrinkPoolVersion::Requested>(Version),
+            NIceDb::TUpdate<Schema::ShrinkPoolVersion::Applied>(Version));
         ShrinkRevision = storagePool->BeginShrink();
         return true;
     }
 
     void Complete(const TActorContext& ctx) override {
+        if (ForwardRequest) {
+            if (Self->GetStoragePool(StoragePool).ConsoleVersion == Version) {
+                if (auto pipe = Self->GetPipeToTenantHive(Self->FindDomain(SubDomain))) {
+                    const ui32 cookie = Self->Requests.AddRequest(ForwardRequest->Get(), *pipe);
+                    NTabletPipe::SendData(Self->SelfId(), *pipe, ForwardRequest->Release().Release(), cookie);
+                } else {
+                    Self->Handle(ForwardRequest);
+                }
+            }
+            return;
+        }
         SideEffects.Complete(ctx, Self->Requests);
         if (ShrinkRevision) {
             Self->StartShrinkPool(StoragePool, ShrinkRevision);
@@ -138,8 +164,8 @@ public:
     }
 };
 
-ITransaction* THive::CreateShrinkPool(TEvHive::TEvShrinkStoragePool::TPtr ev) {
-    return new TTxShrinkPool(std::move(ev), this);
+ITransaction* THive::CreateShrinkPool(TEvHive::TEvShrinkStoragePool::TPtr ev, bool forward) {
+    return new TTxShrinkPool(std::move(ev), this, forward);
 }
 
 class TTxShrinkPoolReply : public TTransactionBase<THive> {
@@ -162,7 +188,7 @@ public:
         NIceDb::TNiceDb db(txc.DB);
         const auto& poolName = Event->Get()->Record.GetStoragePool();
         auto& storagePool = Self->GetStoragePool(poolName);
-        if (storagePool.ConsoleVersion > Event->Get()->Record.GetVersion()) {
+        if (storagePool.ConsoleVersion != Event->Get()->Record.GetVersion()) {
             return true;
         }
         const auto& groupsToRemove = Event->Get()->Record.GetGroupsToRemove();
@@ -186,11 +212,19 @@ public:
         if (domainInfo->AddShrinkingPool(poolName)) {
             db.Table<Schema::SubDomain>().Key(domainKey).Update<Schema::SubDomain::ShrinkingStoragePools>(domainInfo->ShrinkingPoolsString());
         }
+        storagePool.AppliedShrinkVersion = storagePool.ConsoleVersion;
+        db.Table<Schema::ShrinkPoolVersion>().Key(poolName).Update(
+            NIceDb::TUpdate<Schema::ShrinkPoolVersion::Requested>(storagePool.ConsoleVersion),
+            NIceDb::TUpdate<Schema::ShrinkPoolVersion::Applied>(storagePool.AppliedShrinkVersion));
         ShrinkRevision = storagePool.BeginShrink();
         return true;
     }
 
     void Complete(const TActorContext& ctx) override {
+        const auto& record = Event->Get()->Record;
+        if (record.HasVersion() && Self->GetStoragePool(record.GetStoragePool()).ConsoleVersion != record.GetVersion()) {
+            return;
+        }
         if (ShrinkRevision) {
             Self->StartShrinkPool(Event->Get()->Record.GetStoragePool(), ShrinkRevision);
         }

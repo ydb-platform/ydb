@@ -415,9 +415,15 @@ void TLeaderTabletInfo::RestoreDeletedHistory(TTransactionContext& txc) {
     while (!DeletedHistory.empty()) {
         const auto& entry = DeletedHistory.front();
         if (entry.Channel >= TabletStorageInfo->Channels.size()) {
+            DeletedHistory.pop();
             continue;
         }
-        TabletStorageInfo->Channels[entry.Channel].History.push_back(entry.Entry);
+        auto& channel = TabletStorageInfo->Channels[entry.Channel];
+        channel.History.push_back(entry.Entry);
+        auto& pool = Hive.GetStoragePool(GetChannelStoragePoolName(channel));
+        if (pool.ShrinkHistoryInitialized && pool.InactiveGroups.contains(entry.Entry.GroupID)) {
+            pool.RemainingHistory.emplace(Id, entry.Channel, entry.Entry.FromGeneration);
+        }
         db.Table<Schema::TabletChannelGen>().Key(Id, entry.Channel, entry.Entry.FromGeneration).Update<Schema::TabletChannelGen::DeletedAtGeneration>(0);
         DeletedHistory.pop();
     }

@@ -94,7 +94,8 @@ public:
             auto operationsRowset = db.Table<Schema::OperationsLog>().Select();
             auto bridgePileRowset = db.Table<Schema::BridgePile>().Select();
             auto groupRowset = db.Table<Schema::Group>().Select();
-            if (!tabletRowset.IsReady()
+            auto shrinkVersions = db.Table<Schema::ShrinkPoolVersion>().Select();
+            if (!shrinkVersions.IsReady() || !tabletRowset.IsReady()
                     || !tabletChannelRowset.IsReady()
                     || !tabletChannelGenRowset.IsReady()
                     || !metrics.IsReady()
@@ -906,6 +907,21 @@ public:
                 {"logPrefix", GetLogPrefix()},
                 {"numRestrictions", numRestrictions},
                 {"numMissingNodes", numMissingNodes});
+        }
+
+        {
+            auto versions = db.Table<Schema::ShrinkPoolVersion>().Select();
+            if (!versions.IsReady()) {
+                return false;
+            }
+            while (!versions.EndOfSet()) {
+                auto& pool = Self->GetStoragePool(versions.GetValue<Schema::ShrinkPoolVersion::Pool>());
+                pool.ConsoleVersion = versions.GetValueOrDefault<Schema::ShrinkPoolVersion::Requested>();
+                pool.AppliedShrinkVersion = versions.GetValueOrDefault<Schema::ShrinkPoolVersion::Applied>();
+                if (!versions.Next()) {
+                    return false;
+                }
+            }
         }
 
         {

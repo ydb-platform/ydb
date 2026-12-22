@@ -168,15 +168,17 @@ struct TEvPrivate {
 
     struct TEvReassignInactiveGroupsComplete : TEventLocal<TEvReassignInactiveGroupsComplete, EvReassignInactiveGroupsComplete> {
         TString PoolName;
+        ui64 Revision;
 
-        TEvReassignInactiveGroupsComplete(const TString& poolName) : PoolName(poolName) {};
+        TEvReassignInactiveGroupsComplete(const TString& poolName, ui64 revision) : PoolName(poolName), Revision(revision) {}
     };
 
     struct TEvMoveDataComplete : TEventLocal<TEvMoveDataComplete, EvMoveDataComplete> {
         TString PoolName;
+        ui64 Revision;
         bool Success;
 
-        TEvMoveDataComplete(const TString& poolName, bool success) : PoolName(poolName), Success(success) {}
+        TEvMoveDataComplete(const TString& poolName, ui64 revision, bool success) : PoolName(poolName), Revision(revision), Success(success) {}
     };
 
     struct TEvLogHangingRequests : TEventLocal<TEvLogHangingRequests, EvLogHangingRequests> {};

@@ -10,7 +10,7 @@ class TTxDeleteTabletResult : public TTransactionBase<THive> {
     TEvTabletBase::TEvDeleteTabletResult::TPtr Result;
     TTabletId TabletId;
     TSideEffects SideEffects;
-    THashMap<TString, TVector<TStoragePoolInfo::THistoryEntry>> CutsByPool;
+    THashMap<TString, THashSet<TStorageGroupId>> DeletedGroupsByPool;
     bool Success;
 
 public:
@@ -36,11 +36,12 @@ public:
                 NIceDb::TNiceDb db(txc.DB);
                 db.Table<Schema::Metrics>().Key(tablet->Id, 0).Delete();
                 for (const TTabletChannelInfo& channelInfo : tablet->TabletStorageInfo->Channels) {
-                    auto& pool = Self->GetStoragePool(channelInfo.StoragePool);
+                    auto& pool = Self->GetStoragePool(tablet->GetChannelStoragePoolName(channelInfo));
                     for (const TTabletChannelInfo::THistoryEntry& historyInfo : channelInfo.History) {
                         const TStoragePoolInfo::THistoryEntry entry{TabletId, channelInfo.Channel, historyInfo.FromGeneration};
-                        if (pool.RemainingHistory.contains(entry)) {
-                            CutsByPool[pool.Name].push_back(entry);
+                        pool.RemainingHistory.erase(entry);
+                        if (DeletedGroupsByPool[pool.Name].insert(historyInfo.GroupID).second) {
+                            ++pool.PendingHistoryRemovals[historyInfo.GroupID];
                         }
                         db.Table<Schema::TabletChannelGen>().Key(tablet->Id, channelInfo.Channel, historyInfo.FromGeneration).Delete();
                     }
@@ -100,12 +101,14 @@ public:
             Self->UpdateCounterDeleteTabletQueueSize();
             Self->UpdateCounterTabletsDeleting();
         }
-        for (const auto& [name, cuts] : CutsByPool) {
-            if (auto* pool = Self->FindStoragePool(name)) {
-                for (const auto& cut : cuts) {
-                    pool->RemainingHistory.erase(cut);
-                }
-                Self->CheckRemainingHistory(*pool, SideEffects);
+        for (const auto& [name, groups] : DeletedGroupsByPool) {
+            auto& pool = Self->GetStoragePool(name);
+            bool checkHistory = false;
+            for (auto group : groups) {
+                checkHistory |= pool.FinishHistoryRemoval(group);
+            }
+            if (checkHistory) {
+                Self->CheckRemainingHistory(pool, SideEffects);
             }
         }
         SideEffects.Complete(ctx, Self->Requests);

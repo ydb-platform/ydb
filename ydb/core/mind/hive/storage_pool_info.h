@@ -77,6 +77,20 @@ struct TStoragePoolInfo {
     TVector<TStorageGroupId> GroupsToRemove; // inactive groups confirmed in this pool
     bool ResumeShrinkOnRefresh = false;
     ui64 ConsoleVersion = 0;
+    ui64 AppliedShrinkVersion = 0;
+    // Execute removes history from the live tablet. Keep Done behind its commit,
+    // including when a new shrink starts between Execute and Complete.
+    THashMap<TStorageGroupId, size_t> PendingHistoryRemovals;
+
+    bool FinishHistoryRemoval(TStorageGroupId group) {
+        auto it = PendingHistoryRemovals.find(group);
+        Y_ABORT_UNLESS(it != PendingHistoryRemovals.end());
+        if (--it->second) {
+            return false;
+        }
+        PendingHistoryRemovals.erase(it);
+        return InactiveGroups.contains(group);
+    }
     THashSet<THistoryEntry, THistoryHash> RemainingHistory;
     bool NeedShrinkFromTenant = false;
     std::optional<std::unordered_set<TStorageGroupId>> TenantGroupsToRemove;
@@ -84,6 +98,7 @@ struct TStoragePoolInfo {
     bool ShrinkHistoryInitialized = false;
 
     ui64 BeginShrink() {
+        RemainingHistory.clear();
         ShrinkHistoryInitialized = false;
         return ++ShrinkRevision;
     }

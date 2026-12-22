@@ -382,6 +382,7 @@ struct TComputeMemoryLimits {
     // Bind the compute actor memory quota to the memory hungry operators (DqHashCombine, DqHashAggregate,
     // DqBlockHashJoin), see IDqOperatorMemoryQuota. Off: operators use the allocator heuristics only.
     bool EnableOperatorMemoryQuota = false;
+    bool EnableArrowQuotedAllocator = false;
 };
 
 using TTaskRunnerFactory = std::function<

@@ -7,6 +7,7 @@
 #include <util/generic/size_literals.h>
 #include <util/stream/buffer.h>
 
+#include <yql/essentials/core/sql_types/block.h>
 #include <yql/essentials/minikql/computation/mkql_computation_node_pack.h>
 #include <yql/essentials/utils/yql_panic.h>
 
@@ -45,12 +46,16 @@ public:
         , ArrayBufferMinFillPercentage(settings.ArrayBufferMinFillPercentage)
         , LogFunc(logFunc)
         , QuotaManager(settings.ChannelQuotaManager)
+        , QuoteBlockMetadata(settings.EnableArrowQuotedAllocator && Packer.IsBlock())
     {
         PopStats.Level = settings.Level;
         PushStats.Level = settings.Level;
         PopStats.ChannelId = settings.ChannelId;
         PopStats.DstStageId = settings.DstStageId;
 
+        if (Packer.IsBlock() && OutputType->IsStruct()) {
+            LegacyBlockLengthIndex = static_cast<const NMiniKQL::TStructType*>(OutputType)->FindMemberIndex(BlockLengthColumnName);
+        }
         if (Packer.IsBlock() && ArrayBufferMinFillPercentage && *ArrayBufferMinFillPercentage > 0) {
             BlockSplitter = NArrow::CreateBlockSplitter(OutputType, (ChunkSizeLimit - MaxChunkBytes) * *ArrayBufferMinFillPercentage / 100);
         }
@@ -103,7 +108,9 @@ public:
 
     void UpdateQuota() {
         if (QuotaManager) {
-            size_t storedSize = PackedDataSize + Packer.PackedSizeEstimate();
+            const size_t storedSize = QuoteBlockMetadata
+                ? (PackedChunkCount + PackerCurrentChunkCount) * BlockMetadataSize
+                : PackedDataSize + Packer.PackedSizeEstimate();
             if (QuotedSize < storedSize) {
                 if (!QuotaManager->AllocateQuota(storedSize - QuotedSize, /* isOptional = */ false)) {
                     throw NKikimr::TMemoryLimitExceededException();
@@ -139,9 +146,11 @@ public:
             return;
         }
 
-        ui32 rows = Packer.IsBlock() ?
-            NKikimr::NMiniKQL::TArrowBlock::From(values[width - 1]).GetDatum().scalar_as<arrow::UInt64Scalar>().value
-            : 1;
+        ui64 rows = 1;
+        if (Packer.IsBlock()) {
+            const auto& length = LegacyBlockLengthIndex ? values[0].GetElements()[*LegacyBlockLengthIndex] : values[width - 1];
+            rows = NMiniKQL::TArrowBlock::From(length).GetDatum().scalar_as<arrow::UInt64Scalar>().value;
+        }
 
         if (PushStats.CollectBasic()) {
             PushStats.Rows += rows;
@@ -484,6 +493,7 @@ private:
     NKikimr::NMiniKQL::TType* OutputType;
     NKikimr::NMiniKQL::TValuePackerTransport<FastPack> Packer;
     const ui32 Width;
+    TMaybe<ui32> LegacyBlockLengthIndex;
     const IDqChannelStorage::TPtr Storage;
     const NMiniKQL::THolderFactory* HolderFactory;
     const NDqProto::EDataTransportVersion TransportVersion;
@@ -520,6 +530,7 @@ private:
     std::shared_ptr<TDqFillAggregator> Aggregator;
     EDqFillLevel FillLevel = NoLimit;
     IMemoryQuotaManager::TPtr QuotaManager;
+    const bool QuoteBlockMetadata;
     size_t QuotedSize = 0;
 };
 

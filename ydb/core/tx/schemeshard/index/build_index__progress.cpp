@@ -381,7 +381,11 @@ std::shared_ptr<TIndexBuildInfo> CreateRowIdProvisioningChild(
     child->Id = childId;
     child->DomainPathId = parent.DomainPathId;
     child->TablePathId = parent.TablePathId;
-    child->ScanSettings = parent.ScanSettings;
+    child->ScanSettings = ss->ResolveIndexBuildScanSettings(parent.ScanSettings, buildColumn);
+    if (buildColumn) {
+        child->ScanSettings.SetMaxBatchRows(Min(child->ScanSettings.GetMaxBatchRows(), ss->BuildColumnsMaxBatchRows));
+        child->ScanSettings.SetMaxBatchBytes(Min(child->ScanSettings.GetMaxBatchBytes(), ss->BuildColumnsMaxBatchBytes));
+    }
     child->MaxInProgressShards = parent.MaxInProgressShards;
     child->StartTime = TAppData::TimeProvider->Now();
     child->ParentBuildId = parent.Id;

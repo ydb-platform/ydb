@@ -132,6 +132,8 @@ namespace NKikimr::NStorage {
                 }
 
                 CommitRequestInFlight = true;
+                ConsoleNeedsAnotherCommit = StorageConfig && UsesConfigBallot(*StorageConfig)
+                    && record.HasConsoleConfigVersion() && record.GetConsoleConfigVersion() < std::get<1>(*ProposedConfigHashVersion);
                 NTabletPipe::SendData(SelfId(), ConsolePipeId, new TEvBlobStorage::TEvControllerConsoleCommitRequest(
                     ProposedConfigYaml), // FIXME: probably should propagate force here
                         ++CommitRequestCookie);
@@ -185,6 +187,9 @@ namespace NKikimr::NStorage {
                 break;
 
             case NKikimrBlobStorage::TEvControllerConsoleCommitResponse::Committed:
+                if (ConsoleNeedsAnotherCommit) {
+                    return SendConfigProposeRequest();
+                }
                 break;
         }
 

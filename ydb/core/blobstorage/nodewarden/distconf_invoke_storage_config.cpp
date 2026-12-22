@@ -415,6 +415,9 @@ namespace NKikimr::NStorage {
             state = "parsing final config";
             NKikimrConfig::TAppConfig appConfig;
             NYaml::Parse(main, NYaml::GetJsonToProtoConfig(request.GetAllowUnknownFields()), appConfig, true);
+            if (request.GetForce() && MatchesVotingBase(request) && appConfig.GetFeatureFlags().GetForceDistconfDisable()) {
+                throw TExError() << "Cannot disable distconf during a forced voting replacement";
+            }
             const auto& domains = appConfig.GetDomainsConfig();
             const bool compareDeclaredLayouts = Self->SelfManagementEnabled && (domains.StateStorageSize() ||
                 domains.HasExplicitStateStorageConfig() || domains.HasExplicitStateStorageBoardConfig() ||

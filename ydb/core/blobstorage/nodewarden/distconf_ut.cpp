@@ -14002,7 +14002,7 @@ selector_config: []
         CheckDurableConfigConverges(fixture, fixture.Config);
     }
 
-    void CheckConsolePublishesLatestConfig(bool delayPropose, bool voting) {
+    void CheckConsolePublishesLatestConfig(bool delayPropose, bool voting, bool behind = false) {
         TCommitConfirmationFixture fixture(true);
         fixture.UseMirror3dcGroup(3, voting);
         fixture.State.RequiredRootNodeId = 1;
@@ -14072,9 +14072,16 @@ selector_config: []
                         return false;
                     }
                     if (proposes == 2) {
+                        if (behind) {
+                            result->Record.SetConsoleConfigVersion(0);
+                        }
                         secondProposeResponse = IEventHandle::CreateUnique(ev->Sender, tabletServer,
                             result.release(), 0, ev->Cookie);
                         return false;
+                    }
+                    if (proposes > 2) {
+                        UNIT_ASSERT(behind && proposes == 3);
+                        result->Record.SetConsoleConfigVersion(1);
                     }
                 } else {
                     result->Record.SetStatus(NKikimrBlobStorage::TEvControllerProposeConfigResponse::ReverseCommit);
@@ -14123,14 +14130,19 @@ selector_config: []
         runtime.Send(duplicateCommitResponse.release(), 1);
         SimUntil(runtime, [] { return false; }, TDuration::MilliSeconds(1));
         runtime.Send(secondProposeResponse.release(), 1);
-        UNIT_ASSERT(SimUntil(runtime, [&] { return commits == 2; }));
+        const ui32 expected = behind ? 3 : 2;
+        UNIT_ASSERT(SimUntil(runtime, [&] { return commits == expected; }));
         UNIT_ASSERT_VALUES_EQUAL(publishedYaml, fixture.MakeReplacementYaml(1, "mirror-3-dc"));
         const auto winner = QueryKeeper(runtime, fixture.Keepers.front()).GetQueryConfig().GetConfig();
         UNIT_ASSERT_VALUES_EQUAL(winner.GetGeneration(), 3);
         CheckDurableConfigConverges(fixture, winner);
         SimUntil(runtime, [] { return false; }, TDuration::Seconds(1));
-        UNIT_ASSERT_VALUES_EQUAL(proposes, 2);
-        UNIT_ASSERT_VALUES_EQUAL(commits, 2);
+        UNIT_ASSERT_VALUES_EQUAL(proposes, expected);
+        UNIT_ASSERT_VALUES_EQUAL(commits, expected);
+    }
+
+    Y_UNIT_TEST(VotingConsoleCatchesUpAfterMissedVersion) {
+        CheckConsolePublishesLatestConfig(false, true, true);
     }
 
     Y_UNIT_TEST_TWIN(ConsolePublishesLatestConfigAfterDelayedCommit, voting) {

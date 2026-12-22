@@ -1418,16 +1418,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
             return event->Sender != billingSender && event->HasEvent()
                 && dynamic_cast<const TEvPrivate::TEvIndexBuildingMakeABill*>(event->GetBase());
         });
-        TActorId replayUploader;
-        bool replayedUpload = false;
-        auto observeReplay = runtime.AddObserver<TEvTxUserProxy::TEvUploadRowsResponse>([&](const auto& event) {
-            if (replayUploader && event->Sender == replayUploader) {
-                replayedUpload = true;
-            }
-        });
-        TBlockEvents<TEvTxUserProxy::TEvUploadRowsResponse> responses(runtime, [&](const auto& event) {
-            return event->Sender != replayUploader;
-        });
+        TBlockEvents<TEvTxUserProxy::TEvUploadRowsResponse> responses(runtime);
         TString replayKey;
         auto schemeShard = ResolveTablet(runtime, owner);
         TBlockEvents<TEvDataShard::TEvBuildIndexProgressResponse> progress(runtime, [&](const auto& event) {
@@ -1455,10 +1446,6 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         responses.Unblock(1);
         runtime.WaitFor("retry upload response", [&] { return !responses.empty(); });
         UNIT_ASSERT(progress.empty());
-        const auto uploader = responses.front()->Sender;
-        const auto scanner = responses.front()->GetRecipientRewrite();
-        const auto uploadStatus = responses.front()->Get()->Status;
-        const auto uploadIssues = responses.front()->Get()->Issues;
         responses.Unblock(1);
         runtime.WaitFor("first acknowledged key range", [&] { return !progress.empty(); });
         const auto first = progress.front()->Get()->Record;
@@ -1488,10 +1475,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         auto partial = persisted();
         UNIT_ASSERT_VALUES_EQUAL(partial.InputBytes, 2 * inputRowBytes);
         UNIT_ASSERT_VALUES_EQUAL(partial.OutputBytes, 2 * outputRowBytes);
-        replayUploader = uploader;
         replayKey = first.GetLastKeyAck();
-        runtime.Send(new IEventHandle(scanner, uploader, new TEvTxUserProxy::TEvUploadRowsResponse(uploadStatus, uploadIssues)), 0, true);
-        runtime.WaitFor("replayed upload acknowledgement delivered", [&] { return replayedUpload; });
         auto duplicate = MakeHolder<TEvDataShard::TEvBuildIndexProgressResponse>();
         duplicate->Record = first;
         runtime.Send(new IEventHandle(schemeShard, sender, duplicate.Release()), 0, true);

@@ -127,6 +127,42 @@ TKikimrConfiguration::TKikimrConfiguration() {
     REGISTER_SETTING(*this, EnableLookupJoinPointPrefixes);
     REGISTER_SETTING(*this, EnableOrderPreservingLookupJoin);
     REGISTER_SETTING(*this, OptEnableParallelUnionAllConnectionsForExtend);
+    REGISTER_SETTING(*this, EnablePartialQueryExecution)
+        .Parser([](const TString& value) {
+            using TExecution = NKqpProto::TPartialQueryExecution;
+            // Preserve boolean and bare pragmas from the original setting.
+            bool enabled = true;
+            if (value.empty() || TryFromString<bool>(value, enabled)) {
+                return enabled ? TExecution::PIPELINED : TExecution::DEFAULT;
+            }
+            TExecution::EMode mode;
+            if (!TExecution::EMode_Parse(to_upper(value), &mode)) {
+                throw yexception() << "Expected default, pipelined or lookahead for EnablePartialQueryExecution";
+            }
+            return mode;
+        })
+        .Serializer([](NKqpProto::TPartialQueryExecution::EMode mode) {
+            return TString(NKqpProto::TPartialQueryExecution::EMode_Name(mode));
+        });
+    REGISTER_SETTING(*this, StageParallelism)
+        .Parser([](const TString& value) {
+            using TParallelism = NKqpProto::TStageParallelism;
+            const auto name = to_upper(value);
+            if (name == "MAXED-1") {
+                return TParallelism::MAXED_MINUS_ONE;
+            }
+            if (name == "MAXED-2") {
+                return TParallelism::MAXED_MINUS_TWO;
+            }
+            TParallelism::EMode mode;
+            if (!TParallelism::EMode_Parse(name, &mode)) {
+                throw yexception() << "Expected default, maxed, maxed-1 or maxed-2 for StageParallelism";
+            }
+            return mode;
+        })
+        .Serializer([](NKqpProto::TStageParallelism::EMode mode) {
+            return TString(NKqpProto::TStageParallelism::EMode_Name(mode));
+        });
     REGISTER_SETTING(*this, DqChannelVersion);
 
     REGISTER_SETTING(*this, DisableBlockExecution);

@@ -369,6 +369,7 @@ struct TTaskMeta {
 
     TActorId ResultChannelActorId;
     bool Completed = false;
+    bool CreateSuspended = false;
     THashMap<TString, TString> TaskParams; // Params for sources/sinks
     TVector<TString> ReadRanges;           // Partitioning for sources
     THashMap<TString, TString> SecureParams;
@@ -475,13 +476,15 @@ private:
     // that fill tasks per node. Every task must already have ExpectedNodeId set (done by the placement pipeline).
     THashMap<ui64, TVector<ui64>> GroupStageTasksByNode(const TStageInfo& stageInfo) const;
 
-    void CountScanTasksFromSource(TStageInfo& stageInfo, bool limitTasksPerNode);
+    struct TStageTaskLimits;
+    void AddParallelTasks(TStageInfo& stageInfo, const TStageTaskLimits& limits, TTaskType::ECreateReason reason, ui64 partitions);
+    void CountScanTasksFromSource(TStageInfo& stageInfo, bool limitTasksPerNode, const TStageTaskLimits& limits);
     void CountFullTextScanTasksFromSource(TStageInfo& stageInfo);
     void CountSysViewTasksFromSource(TStageInfo& stageInfo);
-    void CountReadTasksFromSource(TStageInfo& stageInfo, size_t resourceSnapshotSize, ui32 scheduledTaskCount);
+    void CountReadTasksFromSource(TStageInfo& stageInfo, size_t resourceSnapshotSize, ui32 scheduledTaskCount, const TStageTaskLimits& limits);
     void CountSysViewScanTasks(TStageInfo& stageInfo);
-    void CountComputeTasks(TStageInfo& stageInfo, ui32 nodesCount);
-    void CountScanTasksFromShards(TStageInfo& stageInfo, bool enableShuffleElimination);
+    void CountComputeTasks(TStageInfo& stageInfo, ui32 nodesCount, const TStageTaskLimits& limits);
+    void CountScanTasksFromShards(TStageInfo& stageInfo, bool enableShuffleElimination, const TStageTaskLimits& limits);
 
     TMaybe<size_t> BuildScanTasksFromSource(TStageInfo& stageInfo, TQueryExecutionStats* stats);
     void BuildFullTextScanTasksFromSource(TStageInfo& stageInfo, TQueryExecutionStats* stats);

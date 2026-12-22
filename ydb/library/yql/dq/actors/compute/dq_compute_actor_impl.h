@@ -400,6 +400,11 @@ protected:
 
     void DoExecute() {
         Y_ASSERT(!Terminated);
+        // Scan callbacks and early channel termination can bypass ContinueExecute.
+        // Checkpoint-controlled actors have their own stopped-state processing.
+        if (!Running && !Checkpoints) {
+            return;
+        }
 
         auto guard = BindAllocator();
         // memory hungry operators reach the task memory quota through this thread-local binding
@@ -2888,8 +2893,14 @@ public:
 
 protected:
     void ReportStats() {
+        // Execution can finish and release the quota manager before returning here.
+        // CreateSuspended also applies to ordinary tasks resumed by the executer.
+        if (Terminated) {
+            return;
+        }
+
         const auto now = NActors::TActivationContext::Monotonic();
-        if ((State != NDqProto::COMPUTE_STATE_EXECUTING && !Task.GetCreateSuspended())      // non streaming queries
+        if ((State != NDqProto::COMPUTE_STATE_EXECUTING && !Task.GetCreateSuspended())
             || !RuntimeSettings.ReportStatsSettings
             || (LastSendStatsTime && now - *LastSendStatsTime < RuntimeSettings.ReportStatsSettings->MinInterval)) {
             return;

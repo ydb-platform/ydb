@@ -672,6 +672,16 @@ message TKqpPhyStage {
     map<string, TKqpControlPlaneSettings> StageControlPlaneActors = 18;
     // Per-stage WASM UDF module names (from TCoUdf)
     repeated string WasmUdfModules = 20;
+
+    enum EPipelineBreaker {
+        NONE = 0;
+        FINAL_AGGREGATION = 1;
+        JOIN_BUILD = 2;
+        UNSUPPORTED = 3;
+    }
+    EPipelineBreaker PipelineBreaker = 21;
+    // Independent build arguments, matching TKqpPhyConnection.InputIndex.
+    repeated uint32 BuildInputIndices = 22;
 }
 
 message TKqpPhyResult {
@@ -817,6 +827,8 @@ message TKqpPhyTx {
     bool EnableShuffleElimination = 10;
     uint32 DqChannelVersion = 11;
     bool HasPqSources = 12; // at least one stage has an external source of type "PqSource"
+    TPartialQueryExecution.EMode EnablePartialQueryExecution = 13;
+    TStageParallelism.EMode StageParallelism = 14;
 }
 
 message TKqpTableInfo {

@@ -1,5 +1,6 @@
 
 import "ydb/core/protos/kqp_compile_settings.proto";
+import "ydb/core/protos/kqp_physical_types.proto";
 
 package NKikimrConfig;
 option java_package = "ru.yandex.kikimr.proto";
@@ -691,4 +692,8 @@ message TTableServiceConfig {
 
     // Let the legacy optimizer execute ANY inside block and scalar hash joins.
     optional bool EnableHashJoinAny = 165 [default = false, (InvalidateCompileCache) = true];
+
+    optional NKqpProto.TPartialQueryExecution.EMode EnablePartialQueryExecution = 166 [default = DEFAULT, (InvalidateCompileCache) = true];
+
+    optional NKqpProto.TStageParallelism.EMode StageParallelism = 167 [default = DEFAULT, (InvalidateCompileCache) = true];
 };

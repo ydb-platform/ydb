@@ -223,12 +223,13 @@ void PrepareScanMetaForUsage(TTaskMeta& meta, const TVector<NScheme::TTypeInfo>&
         });
 }
 
-void FillReadTaskFromSource(TTask& task, const TString& sourceName, const TString& structuredToken, const TVector<NKikimrKqp::TKqpNodeResources>& resourceSnapshot, ui64 nodeOffset) {
+void FillReadTaskFromSource(TTask& task, const TString& sourceName, const TString& structuredToken,
+    const TVector<NKikimrKqp::TKqpNodeResources>& resourceSnapshot, ui64 nodeOffset, bool keepPlacement = false) {
     if (structuredToken) {
         task.Meta.SecureParams.emplace(sourceName, structuredToken);
     }
 
-    if (!resourceSnapshot.empty()) {
+    if (!keepPlacement && !resourceSnapshot.empty()) {
         task.Meta.ExpectedNodeId = resourceSnapshot[nodeOffset % resourceSnapshot.size()].GetNodeId();
     }
 }
@@ -2083,7 +2084,7 @@ void TKqpTasksGraph::SerializeTaskToProto(const TTask& task, NYql::NDqProto::TDq
     SerializeCtxToMap(*GetMeta().UserRequestContext, *result->MutableRequestContext());
 
     result->SetDisableMetering(!enableMetering);
-    result->SetCreateSuspended(GetMeta().CreateSuspended);
+    result->SetCreateSuspended(GetMeta().CreateSuspended || task.Meta.CreateSuspended);
     FillTaskMeta(stageInfo, task, *result);
 }
 
@@ -2764,6 +2765,10 @@ void TKqpTasksGraph::BuildReadTasksFromSource(TStageInfo& stageInfo, const TVect
         structuredToken = ReplaceStructuredTokenReferences(externalSource.GetAuthInfo());
     }
 
+    // A thread-based layout already accounts for differences between the nodes' pool sizes.
+    const bool keepPlacement = !stage.GetTaskCount() &&
+        stageInfo.Meta.Tx.Body->GetStageParallelism() != NKqpProto::TStageParallelism::DEFAULT;
+
     // Find offset so that the first task lands on the executer node.
     ui64 nodeOffset = 0;
     for (size_t i = 0; i < resourceSnapshot.size(); ++i) {
@@ -2796,7 +2801,7 @@ void TKqpTasksGraph::BuildReadTasksFromSource(TStageInfo& stageInfo, const TVect
             }
         }
 
-        FillReadTaskFromSource(task, sourceName, structuredToken, resourceSnapshot, nodeOffset++);
+        FillReadTaskFromSource(task, sourceName, structuredToken, resourceSnapshot, nodeOffset++, keepPlacement);
 
         if (externalSource.GetType() == NYql::PqSource && i == 0) {   // Only first task will check partition count.
             task.Meta.TaskParams.emplace("partition_count_check_enabled", "true");
@@ -3676,6 +3681,88 @@ void TKqpTasksGraph::AllocateSamplingShardBudget() {
     }
 }
 
+// The pool size belongs to a node, while the policy belongs to a physical transaction.
+// The default policy leaves the predictor and the existing placement heuristics in charge.
+struct TKqpTasksGraph::TStageTaskLimits {
+    using TCounts = THashMap<ui64 /* node */, ui64 /* tasks */>;
+
+    TStageTaskLimits(NKqpProto::TStageParallelism::EMode mode, const TGraphMeta& meta,
+        const TVector<NKikimrKqp::TKqpNodeResources>& snapshot)
+    {
+        using TMode = NKqpProto::TStageParallelism;
+        ui32 reserve;
+        switch (mode) {
+            case TMode::MAXED: reserve = 0; break;
+            case TMode::MAXED_MINUS_ONE: reserve = 1; break;
+            case TMode::MAXED_MINUS_TWO: reserve = 2; break;
+            default: return;
+        }
+        const auto width = [reserve](ui32 threads) -> ui32 {
+            return threads > reserve ? threads - reserve : 1;
+        };
+        Local = width(TStagePredictor::GetUsableThreads());
+        const bool useShards = !meta.ShardsOnNode.empty() && (meta.IsScan || snapshot.empty());
+        for (const auto& node : snapshot) {
+            if (useShards && !meta.ShardsOnNode.contains(node.GetNodeId())) {
+                continue;
+            }
+            const auto threads = node.GetKqpProxyNodeResources().GetThreads();
+            Nodes.emplace(node.GetNodeId(), threads ? width(threads) : Local);
+            // During warmup a node can advertise a pool size but no compute capacity.
+            // Keep its width for shard-local scans only.
+            const bool unavailable = node.HasExecutionUnits() ? !node.GetExecutionUnits()
+                : node.HasAvailableComputeActors() && !node.GetAvailableComputeActors();
+            if (unavailable) {
+                UnavailableNodes.push_back(node.GetNodeId());
+            }
+        }
+        if (useShards) {
+            for (const auto& [node, _] : meta.ShardsOnNode) {
+                Nodes.try_emplace(node, Local);
+            }
+        }
+    }
+
+    bool Enabled() const {
+        return Local != 0;
+    }
+
+    ui64 OnNode(ui64 node) const {
+        const auto it = Nodes.find(node);
+        return it == Nodes.end() ? Local : it->second;
+    }
+
+    // Share an overall task budget, giving nodes with fewer shards or threads their share first.
+    static void Limit(TCounts& counts, ui64 budget) {
+        TVector<std::pair<ui64, ui64>> nodes;
+        nodes.reserve(counts.size());
+        for (const auto& [node, capacity] : counts) {
+            nodes.emplace_back(capacity, node);
+        }
+        std::sort(nodes.begin(), nodes.end());
+        size_t remaining = nodes.size();
+        for (const auto& [capacity, node] : nodes) {
+            const auto count = std::min(capacity, budget / remaining--);
+            counts.at(node) = count;
+            budget -= count;
+        }
+    }
+
+    // Scans need at least one task on every node owning a pruned shard.
+    static void LimitScan(TCounts& counts, ui64 requested, ui64 cap) {
+        if (requested) {
+            cap = cap ? std::min(requested, cap) : requested;
+        }
+        if (cap) {
+            Limit(counts, std::max<ui64>(counts.size(), cap));
+        }
+    }
+
+    ui32 Local = 0;
+    TCounts Nodes;
+    TVector<ui64> UnavailableNodes;
+};
+
 size_t TKqpTasksGraph::BuildAllTasks(std::optional<TLlvmSettings> llvmSettings,
     const TVector<NKikimrKqp::TKqpNodeResources>& resourcesSnapshot, TQueryExecutionStats* stats,
     const TPlacementParams& placementParams)
@@ -3697,7 +3784,11 @@ size_t TKqpTasksGraph::BuildAllTasks(std::optional<TLlvmSettings> llvmSettings,
 
     for (ui32 txIdx = 0; txIdx < Transactions.size(); ++txIdx) {
         const auto& tx = Transactions.at(txIdx);
-        auto scheduledTaskCount = ScheduleByCost(tx, resourcesSnapshot); // TODO: move inside ReadFromSource()
+        const TStageTaskLimits limits(tx.Body->GetStageParallelism(), GetMeta(), resourcesSnapshot);
+        std::map<ui32, TStageScheduleInfo> scheduledTaskCount;
+        if (!limits.Enabled()) {
+            scheduledTaskCount = ScheduleByCost(tx, resourcesSnapshot);
+        }
         for (ui32 stageIdx = 0; stageIdx < tx.Body->StagesSize(); ++stageIdx) {
             const auto& stage = tx.Body->GetStages(stageIdx);
             auto& stageInfo = GetStageInfo(MakeStageId(txIdx, stageIdx));
@@ -3733,7 +3824,7 @@ size_t TKqpTasksGraph::BuildAllTasks(std::optional<TLlvmSettings> llvmSettings,
                             if (!GetMeta().IsScan) {
                                 limitTasksPerNode |= GetMeta().StreamResult;
                             }
-                            CountScanTasksFromSource(stageInfo, limitTasksPerNode);
+                            CountScanTasksFromSource(stageInfo, limitTasksPerNode, limits);
                         } break;
                         case NKqpProto::TKqpSource::kFullTextSource: {
                             CountFullTextScanTasksFromSource(stageInfo);
@@ -3744,7 +3835,8 @@ size_t TKqpTasksGraph::BuildAllTasks(std::optional<TLlvmSettings> llvmSettings,
                         case NKqpProto::TKqpSource::kExternalSource: {
                             YQL_ENSURE(!GetMeta().IsScan);
                             auto it = scheduledTaskCount.find(stageIdx);
-                            CountReadTasksFromSource(stageInfo, resourcesSnapshot.size(), it != scheduledTaskCount.end() ? it->second.TaskCount : 0);
+                            CountReadTasksFromSource(stageInfo, resourcesSnapshot.size(),
+                                it != scheduledTaskCount.end() ? it->second.TaskCount : 0, limits);
                         } break;
                         default:
                             YQL_ENSURE(false, "unknown source type");
@@ -3759,10 +3851,10 @@ size_t TKqpTasksGraph::BuildAllTasks(std::optional<TLlvmSettings> llvmSettings,
                     if (!GetMeta().IsScan) {
                         nodesCount = std::max<ui32>(resourcesSnapshot.size(), nodesCount);
                     }
-                    CountComputeTasks(stageInfo, nodesCount);
+                    CountComputeTasks(stageInfo, nodesCount, limits);
                 } break;
                 case TStageInfoMeta::SCAN_TASKS: {
-                    CountScanTasksFromShards(stageInfo, tx.Body->EnableShuffleElimination());
+                    CountScanTasksFromShards(stageInfo, tx.Body->EnableShuffleElimination(), limits);
                 } break;
                 case TStageInfoMeta::UNKNOWN_TASKS: {
                     YDB_LOG_ENSURE(false);
@@ -4134,7 +4226,7 @@ TString TKqpTasksGraph::DumpToString() const {
     return dump.Str();
 }
 
-void TKqpTasksGraph::CountScanTasksFromSource(TStageInfo& stageInfo, bool limitTasksPerNode) {
+void TKqpTasksGraph::CountScanTasksFromSource(TStageInfo& stageInfo, bool limitTasksPerNode, const TStageTaskLimits& limits) {
     const auto& stageId = stageInfo.Id;
     const auto& stage = stageInfo.Meta.GetStage(stageId);
 
@@ -4143,7 +4235,8 @@ void TKqpTasksGraph::CountScanTasksFromSource(TStageInfo& stageInfo, bool limitT
         inputs.push_back(MakeStageId(stageId.TxId, input.GetStageIndex()));
     }
 
-    const auto stageType = stage.GetTaskCount() ? TMaxTasksGraph::FIXED : TMaxTasksGraph::ANY;
+    const auto stageType = stage.GetTaskCount() ? TMaxTasksGraph::FIXED :
+        limits.Enabled() ? TMaxTasksGraph::SHARDED : TMaxTasksGraph::ANY;
     MaxTasksGraph->AddStage(stageInfo, stageType, inputs);
 
     if (stageInfo.Meta.PrunedPartitions.empty() || stageInfo.Meta.PrunedPartitions.at(0).empty()) {
@@ -4171,44 +4264,21 @@ void TKqpTasksGraph::CountScanTasksFromSource(TStageInfo& stageInfo, bool limitT
         return;
     }
 
-    THashMap<ui64, ui64> tasksPerNode;
-    THashMap<ui64, std::pair<ui64, TTask::ECreateReason>> maxTasksPerNode;
-
-    for (const auto& [shardId, shardInfo] : partitions) {
-        ui64 nodeId = GetMeta().ShardIdToNodeId.at(shardId);
-        auto& nodeTasks = tasksPerNode[nodeId];
-
-        if (limitTasksPerNode && !stage.GetTaskCount()) {
-            auto maxTasks = maxTasksPerNode.find(nodeId);
-            if (maxTasks == maxTasksPerNode.end()) {
-                maxTasks = maxTasksPerNode.emplace(nodeId, GetScanTasksPerNode(stageInfo, /* isOlapScan */ false, nodeId)).first;
-            }
-
-            if (nodeTasks < maxTasks->second.first) {
-                ++nodeTasks;
-            }
-        } else {
-            // TODO: put the reason for task creation here.
-            ++nodeTasks;
-        }
+    TStageTaskLimits::TCounts tasksPerNode;
+    for (const auto& [shardId, _] : partitions) {
+        ++tasksPerNode[GetMeta().ShardIdToNodeId.at(shardId)];
     }
 
-    if (const auto requested = stage.GetTaskCount()) {
-        const ui64 limit = stageInfo.Meta.Tx.Body->GetMaxTasksPerStage();
-        ui64 budget = std::max<ui64>(tasksPerNode.size(), limit ? std::min<ui64>(requested, limit) : requested);
-        TVector<std::pair<ui64, ui64>> nodes;
-        nodes.reserve(tasksPerNode.size());
-        for (const auto& [node, capacity] : tasksPerNode) {
-            nodes.emplace_back(capacity, node);
+    const auto requested = stage.GetTaskCount();
+    if (!requested && (limits.Enabled() || limitTasksPerNode)) {
+        for (auto& [node, count] : tasksPerNode) {
+            const ui64 width = limits.Enabled() ? limits.OnNode(node)
+                : GetScanTasksPerNode(stageInfo, /* isOlapScan */ false, node).first;
+            count = std::min(count, width);
         }
-        // Give nodes with few shards their share first; leave the unused slots for the rest.
-        std::sort(nodes.begin(), nodes.end());
-        size_t remaining = nodes.size();
-        for (const auto& [capacity, node] : nodes) {
-            const auto count = std::min(capacity, budget / remaining--);
-            tasksPerNode.at(node) = count;
-            budget -= count;
-        }
+    }
+    if (requested || limits.Enabled()) {
+        TStageTaskLimits::LimitScan(tasksPerNode, requested, stageInfo.Meta.Tx.Body->GetMaxTasksPerStage());
     }
 
     if (source.HasSampling()) {
@@ -4271,7 +4341,40 @@ void TKqpTasksGraph::CountSysViewTasksFromSource(TStageInfo& stageInfo) {
     MaxTasksGraph->AddTask(AddTask(stageInfo, TTask::SYSVIEW_COMPUTE), GetMeta().ExecuterId.NodeId());
 }
 
-void TKqpTasksGraph::CountReadTasksFromSource(TStageInfo& stageInfo, size_t resourceSnapshotSize, ui32 scheduledTaskCount) {
+void TKqpTasksGraph::AddParallelTasks(TStageInfo& stageInfo, const TStageTaskLimits& limits,
+    TTask::ECreateReason reason, ui64 partitions)
+{
+    const auto& stage = stageInfo.Meta.GetStage(stageInfo.Id);
+    auto counts = limits.Nodes;
+    for (ui64 node : limits.UnavailableNodes) {
+        counts.erase(node);
+    }
+    const bool local = StageNeedsLocalPlacement(stage, stageInfo);
+    if (local || counts.empty()) {
+        counts = {{GetMeta().ExecuterId.NodeId(), limits.Local}};
+    }
+    if (const auto cap = stageInfo.Meta.Tx.Body->GetMaxTasksPerStage()) {
+        partitions = std::min(partitions, cap);
+    }
+    if (stage.GetIsSinglePartition()) {
+        partitions = std::min<ui64>(partitions, 1);
+    }
+    if (partitions != Max<ui64>()) {
+        TStageTaskLimits::Limit(counts, partitions);
+    }
+    // Pin the stage's own share on each node. A later COPY stage of a write transaction
+    // can require local placement of the entire group, so leave those columns movable.
+    const bool pin = local || !stageInfo.Meta.Tx.Body->GetHasEffects();
+    for (const auto& [node, count] : counts) {
+        for (ui64 i = 0; i < count; ++i) {
+            MaxTasksGraph->AddTask(AddTask(stageInfo, reason), pin ? std::optional{node} : std::nullopt);
+        }
+    }
+}
+
+void TKqpTasksGraph::CountReadTasksFromSource(TStageInfo& stageInfo, size_t resourceSnapshotSize,
+    ui32 scheduledTaskCount, const TStageTaskLimits& limits)
+{
     const auto& stageId = stageInfo.Id;
     const auto& stage = stageInfo.Meta.GetStage(stageId);
     const auto& externalSource = stage.GetSources(0).GetExternalSource();
@@ -4289,6 +4392,10 @@ void TKqpTasksGraph::CountReadTasksFromSource(TStageInfo& stageInfo, size_t reso
     }
 
     ui32 taskCount = externalSource.GetPartitionedTaskParams().size();
+    if (limits.Enabled() && !stage.GetTaskCount()) {
+        AddParallelTasks(stageInfo, limits, TTask::DEFAULT_SOURCE_READ, taskCount);
+        return;
+    }
     if (taskCountHint) {
         taskCount = std::min<ui32>(taskCount, taskCountHint);
     } else if (resourceSnapshotSize) {
@@ -4321,7 +4428,7 @@ void TKqpTasksGraph::CountSysViewScanTasks(TStageInfo& stageInfo) {
     }
 }
 
-void TKqpTasksGraph::CountComputeTasks(TStageInfo& stageInfo, const ui32 nodesCount) {
+void TKqpTasksGraph::CountComputeTasks(TStageInfo& stageInfo, const ui32 nodesCount, const TStageTaskLimits& limits) {
     const auto& stageId = stageInfo.Id;
     const auto& stage = stageInfo.Meta.GetStage(stageId);
 
@@ -4365,6 +4472,7 @@ void TKqpTasksGraph::CountComputeTasks(TStageInfo& stageInfo, const ui32 nodesCo
     ui32 partitionsCount = 1;
     ui32 inputTasks = 0;
     bool isShuffle = false;
+    bool parallelUnion = false;
     bool forceMapTasks = false;
     ui32 mapConnectionCount = 0;
 
@@ -4439,6 +4547,7 @@ void TKqpTasksGraph::CountComputeTasks(TStageInfo& stageInfo, const ui32 nodesCo
                 break;
             }
             case NKqpProto::TKqpPhyConnection::kParallelUnionAll: {
+                parallelUnion = true;
                 partitionsCount = std::max<ui64>(partitionsCount, MaxTasksGraph->GetStageTasksCount(inputStageId));
                 break;
             }
@@ -4456,7 +4565,15 @@ void TKqpTasksGraph::CountComputeTasks(TStageInfo& stageInfo, const ui32 nodesCo
 
     Y_ENSURE(mapConnectionCount <= 1, "Only a single map connection is allowed");
 
-    if (isShuffle && !forceMapTasks) {
+    // A parallel union can distribute existing streams but cannot split one.
+    // Map and lookup stages inherit their input's layout.
+    if (limits.Enabled() && !copyInput && !stage.GetTaskCount() && (isShuffle || parallelUnion)) {
+        MaxTasksGraph->AddStage(stageInfo, stageType, inputs);
+        AddParallelTasks(stageInfo, limits, TTask::UNKNOWN, isShuffle ? Max<ui64>() : partitionsCount);
+        return;
+    }
+
+    if (isShuffle && !forceMapTasks && !(limits.Enabled() && copyInput)) {
         if (stage.GetTaskCount()) {
             stageType = TMaxTasksGraph::FIXED;
             partitionsCount = stage.GetTaskCount(); // TODO: is it allowed to have zero forced tasks?
@@ -4489,7 +4606,7 @@ void TKqpTasksGraph::CountComputeTasks(TStageInfo& stageInfo, const ui32 nodesCo
     }
 }
 
-void TKqpTasksGraph::CountScanTasksFromShards(TStageInfo& stageInfo, bool enableShuffleElimination) {
+void TKqpTasksGraph::CountScanTasksFromShards(TStageInfo& stageInfo, bool enableShuffleElimination, const TStageTaskLimits& limits) {
     const auto& stageId = stageInfo.Id;
     const auto& stage = stageInfo.Meta.GetStage(stageId);
     bool shuffleEliminated = enableShuffleElimination && stage.GetIsShuffleEliminated();
@@ -4517,68 +4634,32 @@ void TKqpTasksGraph::CountScanTasksFromShards(TStageInfo& stageInfo, bool enable
 
     const bool mergeShards = readSettings.RequireSortedRead ||
         (!AppData()->FeatureFlags.GetEnableSeparationComputeActorsFromRead() && !shuffleEliminated) || (!isOlapScan && isSorted);
-    if (const auto requested = stage.GetTaskCount(); requested && !(mergeShards && stageInfo.Meta.IsOlap() && isSorted)) {
-        // The separated scan can split work further than one task per shard;
-        // merged and shuffle-eliminated scans cannot. Sorted OLAP scans below
-        // require exactly one task per shard regardless of the override.
-        const ui64 limit = stageInfo.Meta.Tx.Body->GetMaxTasksPerStage();
-        ui64 budget = std::max<ui64>(nodeShards.size(), limit ? std::min<ui64>(requested, limit) : requested);
-        TVector<std::pair<ui64, ui64>> nodes;
-        nodes.reserve(nodeShards.size());
-        for (const auto& [nodeId, shards] : nodeShards) {
-            nodes.emplace_back(mergeShards || shuffleEliminated ? shards : requested, nodeId);
-        }
-        std::sort(nodes.begin(), nodes.end());
-        size_t remaining = nodes.size();
-        for (const auto& [capacity, nodeId] : nodes) {
-            const auto count = std::min(capacity, budget / remaining--);
-            nodeShards.at(nodeId) = count;
-            budget -= count;
-        }
-        MaxTasksGraph->AddStage(stageInfo, TMaxTasksGraph::FIXED, inputs);
-        for (const auto& [nodeId, tasks] : nodeShards) {
-            for (ui64 i = 0; i < tasks; ++i) {
-                MaxTasksGraph->AddTask(AddTask(stageInfo, TTask::UNKNOWN), nodeId);
+    const bool sortedOlap = mergeShards && stageInfo.Meta.IsOlap() && isSorted;
+    const auto requested = stage.GetTaskCount();
+    const bool fixed = sortedOlap || requested || (!mergeShards && shuffleEliminated);
+    const auto type = fixed ? TMaxTasksGraph::FIXED :
+        limits.Enabled() ? TMaxTasksGraph::SHARDED : TMaxTasksGraph::ANY;
+    MaxTasksGraph->AddStage(stageInfo, type, inputs);
+
+    // Sorted OLAP scans require exactly one task per shard. Only separated reads
+    // can split a shard across multiple tasks. Map connections keep whole shards.
+    if (!sortedOlap) {
+        for (auto& [node, count] : nodeShards) {
+            ui64 width = requested;
+            if (!width) {
+                width = limits.Enabled() ? limits.OnNode(node)
+                    : GetScanTasksPerNode(stageInfo, isOlapScan, node, !mergeShards && shuffleEliminated).first;
             }
+            count = mergeShards || shuffleEliminated ? std::min(count, width) : width;
         }
-        return;
+        if (requested || limits.Enabled()) {
+            TStageTaskLimits::LimitScan(nodeShards, requested, stageInfo.Meta.Tx.Body->GetMaxTasksPerStage());
+        }
     }
 
-    if (mergeShards) {
-        if (stageInfo.Meta.IsOlap() && isSorted) {
-            MaxTasksGraph->AddStage(stageInfo, TMaxTasksGraph::FIXED, inputs);
-            for (const auto& [nodeId, shards] : nodeShards) {
-                for (ui64 i = 0; i < shards; ++i) {
-                    MaxTasksGraph->AddTask(AddTask(stageInfo, TTask::UNKNOWN), nodeId);
-                }
-            }
-        } else {
-            MaxTasksGraph->AddStage(stageInfo, TMaxTasksGraph::ANY, inputs);
-            for (const auto& [nodeId, shards] : nodeShards) {
-                const auto maxTasksPerNode = GetScanTasksPerNode(stageInfo, isOlapScan, nodeId).first;
-                for (ui32 i = 0, count = std::min<ui32>(shards, maxTasksPerNode); i < count; ++i) {
-                    MaxTasksGraph->AddTask(AddTask(stageInfo, TTask::UNKNOWN), nodeId);
-                }
-            }
-        }
-    } else if (shuffleEliminated) {
-        MaxTasksGraph->AddStage(stageInfo, TMaxTasksGraph::FIXED, inputs);
-
-        for (const auto& [nodeId, shards] : nodeShards) {
-            const auto maxTasksPerNode = GetScanTasksPerNode(stageInfo, isOlapScan, nodeId, true).first;
-            for (ui32 i = 0, count = std::min<ui32>(shards, maxTasksPerNode); i < count; ++i) {
-                MaxTasksGraph->AddTask(AddTask(stageInfo, TTask::UNKNOWN), nodeId);
-            }
-        }
-    } else {
-        MaxTasksGraph->AddStage(stageInfo, TMaxTasksGraph::ANY, inputs);
-
-        // It's ok to create tasks only on nodes with shards - to prevent cross-network traffic.
-        for (const auto& [nodeId, _] : nodeShards) {
-            const auto maxTasksPerNode = GetScanTasksPerNode(stageInfo, isOlapScan, nodeId).first;
-            for (ui32 i = 0; i < maxTasksPerNode; ++i) {
-                MaxTasksGraph->AddTask(AddTask(stageInfo, TTask::UNKNOWN), nodeId);
-            }
+    for (const auto& [node, count] : nodeShards) {
+        for (ui64 i = 0; i < count; ++i) {
+            MaxTasksGraph->AddTask(AddTask(stageInfo, TTask::UNKNOWN), node);
         }
     }
 }

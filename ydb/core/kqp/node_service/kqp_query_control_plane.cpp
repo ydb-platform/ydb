@@ -1065,7 +1065,7 @@ public:
                 Register(CreateKqpScanFetcher(msg.GetSnapshot(), std::move(m.MutableActorIds()),
                     m.GetMeta(), NYql::NDq::TComputeRuntimeSettings(), msg.GetDatabase(), schedulerPool, txId, lockTxId, lockNodeId, lockMode,
                     CaFactory_->GetShardsScanningPolicy(), Counters_, NWilson::TTraceId(m.TraceId), cpuLimits,
-                    msg.GetUseBatchPool()));
+                    msg.GetUseBatchPool(), m.CreateSuspended));
             }
         }
 

@@ -633,6 +633,15 @@ std::vector<TMaxTasksGraph::TColumnsPerNode> TMaxTasksGraph::ComputeScaledColumn
     std::vector<TColumnsPerNode> result(Groups.size());
     for (TGroupIdx g = 0; g < Groups.size(); ++g) {
         result[g] = Groups[g].Fixed ? base[g] : ScaleColumns(base[g], alpha);
+        if (Stages[Groups[g].Root].Type == SHARDED) {
+            // Scan ranges are assigned locally after shrinking. Dropping a node would
+            // leave its shards without a reader, even if other nodes still have tasks.
+            for (TNodeIdx n = 0; n < NodesCount(); ++n) {
+                if (base[g][n] && !result[g][n]) {
+                    result[g][n] = 1;
+                }
+            }
+        }
     }
     return result;
 }
@@ -734,7 +743,8 @@ TString TMaxTasksGraph::DumpToString() const {
     out << "--- Stages (" << Stages.size() << ") ---" << Endl;
     for (TStageIdx s = 0; s < Stages.size(); ++s) {
         const auto& stage = Stages[s];
-        const char* typeName = stage.Type == FIXED ? "FIXED" : (stage.Type == COPY ? "COPY" : "ANY");
+        const char* typeName = stage.Type == FIXED ? "FIXED" : stage.Type == COPY ? "COPY" :
+            stage.Type == SHARDED ? "SHARDED" : "ANY";
 
         out << "  Stage[" << s << "] (" << stage.Info->Id << ")"
             << " Type=" << typeName

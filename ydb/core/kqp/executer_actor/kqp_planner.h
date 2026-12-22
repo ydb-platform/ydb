@@ -1,5 +1,7 @@
 #pragma once
 
+#include "kqp_pipeline_scheduler.h"
+
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/kqp/common/kqp.h>
 #include <ydb/core/kqp/common/kqp_streaming_query_controller.h>
@@ -93,7 +95,7 @@ public:
     std::unique_ptr<IEventHandle> PlanExecution();
     std::unique_ptr<IEventHandle> AssignTasksToNodes();
     bool AcknowledgeCA(ui64 taskId, TActorId computeActor, const NYql::NDqProto::TEvComputeActorState* state);
-    bool CompletedCA(ui64 taskId, TActorId computeActor);
+    bool CompletedCA(ui64 taskId, TActorId computeActor, bool success = false);
     void TaskNotStarted(ui64 taskId);
     void RequestNotStarted(ui64 requestId);
     TProgressStat::TEntry CalculateConsumptionUpdate();
@@ -129,6 +131,7 @@ private:
     ui32 CalcSendMessageFlagsForNode(ui32 nodeId);
 
     void LogMemoryStatistics(const TLogFunc& logFunc);
+    void RunSuspendedTask(const TTask& task);
     void PrepareCheckpoints();
     void SendReadyState();
 
@@ -177,6 +180,7 @@ private:
     IKqpStreamingQueryController* const StreamingQuery;
     bool ReadyStateSent = false;
     bool ShuttingDown = false;
+    std::optional<TKqpPipelineScheduler> PipelineScheduler;
 public:
     static bool UseMockEmptyPlanner;  // for tests: if true then use TKqpMockEmptyPlanner that leads to the error
     THashMap<ui32, TActorId> ResultChannels;

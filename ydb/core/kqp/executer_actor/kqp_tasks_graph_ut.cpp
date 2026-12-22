@@ -182,9 +182,12 @@ struct TBuildConfig {
 
     // Activates ScanExecuter mode (IsScan=true in graph meta).
     bool IsScan = false;
+    bool UseKqpTasksGraphV2 = true;
 
     ui64 NodeTotalMemoryBytes = 0;
     ui32 NodeComputeActors = 0;
+    THashMap<ui64, ui32> NodeThreads;
+    THashSet<ui64> UnavailableNodes;
 
     // Nodes in the resource snapshot that own no shards, like the compute-only nodes of a database. Get IDs right
     // after the shard-owning ones.
@@ -299,7 +302,7 @@ public:
             NKikimrConfig::TTableServiceConfig::TResourceManager{},
             NKikimrConfig::TTableServiceConfig::TAggregationConfig{},
             MakeIntrusive<TKqpRequestCounters>(),
-            NActors::TActorId{}, nullptr, true);
+            NActors::TActorId{}, nullptr, Config.UseKqpTasksGraphV2);
 
         Graph->GetMeta().IsScan             = Config.IsScan;
         Graph->GetMeta().AllowOlapDataQuery = true;
@@ -365,8 +368,7 @@ public:
 
         Graph->ResolveShards(TGraphMeta::TShardToNodeMap{shardToNode});
 
-        // One snapshot entry per distinct node.  Memory is for TKqpPlanner;
-        // GetUsableThreads() reads the actor-system pool, not the snapshot.
+        // One snapshot entry per distinct node. Omitted thread counts exercise the local pool fallback.
         TVector<NKikimrKqp::TKqpNodeResources> snapshot;
         {
             TVector<ui64> nodeIds;
@@ -391,8 +393,14 @@ public:
                 if (Config.NodeTotalMemoryBytes > 0) {
                     res.SetTotalMemory(Config.NodeTotalMemoryBytes);
                 }
-                if (Config.NodeComputeActors > 0) {
+                if (Config.UnavailableNodes.contains(nodeId)) {
+                    res.SetExecutionUnits(0);
+                    res.SetAvailableComputeActors(0);
+                } else if (Config.NodeComputeActors > 0) {
                     res.SetAvailableComputeActors(Config.NodeComputeActors);
+                }
+                if (auto it = Config.NodeThreads.find(nodeId); it != Config.NodeThreads.end()) {
+                    res.MutableKqpProxyNodeResources()->SetThreads(it->second);
                 }
             }
         }
@@ -832,7 +840,11 @@ public:
         cfg.NodeTotalMemoryBytes = 256ULL << 30;
         cfg.ReverseSnapshotNodeOrder = reverseSnapshotNodeOrder;
 
-        return TKqpTasksGraphBuildFixture::BuildTasks(OptimizerHints + query, cfg);
+        return BuildTasks(query, std::move(cfg));
+    }
+
+    TTaskDistribution BuildTasks(const TString& query, TBuildConfig cfg) {
+        return TKqpTasksGraphBuildFixture::BuildTasks(OptimizerHints + query, std::move(cfg));
     }
 
     static constexpr ui32 NODE_COUNT = 120;
@@ -1132,6 +1144,77 @@ Y_UNIT_TEST_SUITE(TKqpTasksGraphBuild) {
         UNIT_ASSERT_VALUES_EQUAL(slots, 12);
     }
 
+    Y_UNIT_TEST_F(StageParallelismPerNode, TKqpTasksGraphBuildFixture<4>) {
+        Execute(R"(
+            CREATE TABLE `/Root/Shuffled` (Key Uint64 NOT NULL, Value Uint64, PRIMARY KEY (Key))
+            PARTITION BY HASH (Key) WITH (STORE = COLUMN, AUTO_PARTITIONING_MIN_PARTITIONS_COUNT = 16);
+        )");
+        TBuildConfig config;
+        config.NodeCount = 2;
+        config.Placement.ExecuterNodeId = 1;
+        // Grouping on a non-sharding key forces a hash shuffle after the scan.
+        const auto build = [&](TStringBuf settings) {
+            const auto dist = BuildTasks(TStringBuilder() << settings << R"(
+                SELECT Value, COUNT(*) FROM `/Root/Shuffled` GROUP BY Value;
+            )", config);
+            UNIT_ASSERT_VALUES_EQUAL_C(dist.UnplacedTasks, 0, settings);
+            UNIT_ASSERT_VALUES_EQUAL_C(dist.HashShuffleInputTasks.size(), 1, settings);
+            UNIT_ASSERT_C(dist.HashShuffleInputTasks.contains(dist.Key(0, 1)), settings);
+            return dist;
+        };
+        const auto check = [&](TStringBuf settings, ui32 scan, ui32 shuffle) {
+            const auto dist = build(settings);
+            for (ui32 node = 1; node <= config.NodeCount; ++node) {
+                UNIT_ASSERT_VALUES_EQUAL_C(dist.OnNode(node, 0, 0), scan, settings);
+                UNIT_ASSERT_VALUES_EQUAL_C(dist.OnNode(node, 0, 1), shuffle, settings);
+            }
+        };
+
+        // The default predictor discounts four upstream tasks by 25% for the shuffle.
+        check("", 4, 3);
+        check("PRAGMA ydb.StageParallelism = 'default'; PRAGMA ydb.EnablePartialQueryExecution = 'pipelined';", 4, 3);
+        check("PRAGMA ydb.StageParallelism = 'maxed';", 4, 4);
+        check("PRAGMA ydb.StageParallelism = 'maxed-1'; PRAGMA ydb.EnablePartialQueryExecution = 'lookahead';", 3, 3);
+        check("PRAGMA ydb.StageParallelism = 'maxed-2'; PRAGMA ydb.EnablePartialQueryExecution = 'pipelined';", 2, 2);
+
+        check(R"(
+            PRAGMA ydb.StageParallelism = 'maxed';
+            PRAGMA ydb.OverridePlanner = @@[{"tx":0,"stage":0,"tasks":6},{"tx":0,"stage":1,"tasks":4}]@@;
+        )", 3, 2);
+        const auto limited = build("PRAGMA ydb.StageParallelism = 'maxed'; PRAGMA ydb.MaxTasksPerStage = '3';");
+        UNIT_ASSERT_VALUES_EQUAL(limited.Count(0, 0), 3);
+        UNIT_ASSERT_VALUES_EQUAL(limited.Count(0, 1), 3);
+        UNIT_ASSERT_VALUES_EQUAL(limited.NodesUsed(0, 0), 2);
+
+        // Clamp the smallest pool at one. Zero and absent thread counts use the four-thread local pool.
+        config.NodeCount = 4;
+        config.NodeThreads = {{1, 1}, {2, 5}, {3, 0}};
+        config.ReverseSnapshotNodeOrder = true;
+        const auto mixed = build("PRAGMA ydb.StageParallelism = 'maxed-2';");
+        for (ui32 stage : {0u, 1u}) {
+            UNIT_ASSERT_VALUES_EQUAL(mixed.OnNode(1, 0, stage), 1);
+            UNIT_ASSERT_VALUES_EQUAL(mixed.OnNode(2, 0, stage), 3);
+            UNIT_ASSERT_VALUES_EQUAL(mixed.OnNode(3, 0, stage), 2);
+            UNIT_ASSERT_VALUES_EQUAL(mixed.OnNode(4, 0, stage), 2);
+        }
+        config.UseKqpTasksGraphV2 = false;
+        config.NodeComputeActors = 1000;
+        config.NodeTotalMemoryBytes = 8ULL << 30;
+        const auto legacy = build("PRAGMA ydb.StageParallelism = 'maxed-2';");
+        for (ui32 stage : {0u, 1u}) {
+            for (ui32 node = 1; node <= config.NodeCount; ++node) {
+                UNIT_ASSERT_VALUES_EQUAL(legacy.OnNode(node, 0, stage), mixed.OnNode(node, 0, stage));
+            }
+        }
+
+        config.UseKqpTasksGraphV2 = true;
+        config.UnavailableNodes = {2};
+        const auto warming = build("PRAGMA ydb.StageParallelism = 'maxed-2';");
+        UNIT_ASSERT_VALUES_EQUAL(warming.OnNode(2, 0, 0), 3);
+        UNIT_ASSERT_VALUES_EQUAL(warming.OnNode(2, 0, 1), 0);
+        UNIT_ASSERT_VALUES_EQUAL(warming.Count(0, 1), 5);
+    }
+
     Y_UNIT_TEST_F(MaxTasksPerStageLimitsHashShuffle, TKqpTasksGraphBuildFixture<4>) {
         Execute(R"(
             CREATE TABLE `/Root/Shuffled` (Key Uint64 NOT NULL, Value Uint64, PRIMARY KEY (Key))
@@ -1179,6 +1262,16 @@ Y_UNIT_TEST_SUITE(TKqpTasksGraphBuild) {
         UNIT_ASSERT_C(inputTasks > 0 && inputTasks < config.NodeCount + config.ExtraNodeCount,
             "input tasks " << inputTasks << " must be fewer than nodes, otherwise the case is not checked");
         UNIT_ASSERT_VALUES_EQUAL(dist.TasksPerStage.at(stageId), inputTasks);
+
+        const auto maxed = BuildTasks(R"(
+            PRAGMA ydb.StageParallelism = 'maxed-1';
+            SELECT Value, COUNT(*) FROM `/Root/Shuffled` GROUP BY Value;
+        )", config);
+        // The row scan still owns just four shards. The shuffle can also use compute-only nodes.
+        UNIT_ASSERT_VALUES_EQUAL(maxed.Count(0, 0), 4);
+        for (ui32 node = 1; node <= config.NodeCount + config.ExtraNodeCount; ++node) {
+            UNIT_ASSERT_VALUES_EQUAL(maxed.OnNode(node, 0, 1), 3);
+        }
     }
 
     Y_UNIT_TEST_F(TpchQuery01, TKqpTasksGraphTpchFixture) {
@@ -3348,6 +3441,47 @@ Y_UNIT_TEST_SUITE(TKqpTasksGraphBuild) {
         AssertShuffleEliminationHashMapping(dist);
 
         UNIT_ASSERT_VALUES_EQUAL(dist.UnplacedTasks, 0);
+
+        // A shuffle-eliminated scan normally doubles the predicted width. The explicit
+        // pool-based targets must stay unchanged, including on the joined map stage.
+        TBuildConfig config;
+        config.NodeCount = 8;
+        config.ReverseSnapshotNodeOrder = true;
+        for (ui32 node = 1; node <= config.NodeCount; ++node) {
+            config.NodeThreads[node] = 6;
+        }
+        const auto check = [&](TStringBuf policy, ui32 width) {
+            THashMap<TStageId, ui32> baseline;
+            for (const auto* scheduling : {"default", "pipelined", "lookahead"}) {
+                const TString sql = TStringBuilder()
+                    << "PRAGMA ydb.EnablePartialQueryExecution = '" << scheduling << "';"
+                    << "PRAGMA ydb.StageParallelism = '" << policy << "';" << queryText;
+                const auto plan = BuildTasks(sql, config);
+                AssertNoCrossNodeCopyChannels(plan);
+                AssertShuffleEliminationHashMapping(plan);
+                if (baseline.empty()) {
+                    baseline = plan.TasksPerStage;
+                }
+                UNIT_ASSERT_C(plan.TasksPerStage == baseline, sql);
+                if (width) {
+                    ui32 parallelStages = 0;
+                    for (const auto& [stage, count] : plan.TasksPerStage) {
+                        if (count > 1) {
+                            ++parallelStages;
+                            UNIT_ASSERT_VALUES_EQUAL_C(count, width * config.NodeCount, sql);
+                            for (const auto& [node, tasks] : plan.TasksPerStageNode.at(stage)) {
+                                UNIT_ASSERT_VALUES_EQUAL_C(tasks, width, sql << " node " << node);
+                            }
+                        }
+                    }
+                    UNIT_ASSERT_GE(parallelStages, 2);
+                }
+            }
+        };
+        check("default", 0);
+        check("maxed", 6);
+        check("maxed-1", 5);
+        check("maxed-2", 4);
     }
 
 } // Y_UNIT_TEST_SUITE(TKqpTasksGraphBuild)

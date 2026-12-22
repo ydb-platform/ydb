@@ -1095,6 +1095,41 @@ Y_UNIT_TEST_SUITE(BlobDepotAgentDisconnect) {
         CheckGetCompletesAfterDisconnect(true);
     }
 
+    Y_UNIT_TEST(DiscoverReturnsNodataWhenLastCandidateDisappears) {
+        TTestEnv env(TLocalMode{});
+        const auto agentId = env.StartAgent();
+        const auto edge = env.Runtime.AllocateEdgeActor();
+        const TString data = "test-data";
+        const TLogoBlobID id(12345, 1, 1, 0, data.size(), 0);
+        env.Runtime.SendAsync(new IEventHandle(agentId, edge, new TEvBlobStorage::TEvPut(id, data, TInstant::Max())));
+        const auto putResult = env.Runtime.GrabEdgeEventRethrow<TEvBlobStorage::TEvPutResult>(edge, TDuration::Seconds(1));
+        UNIT_ASSERT(putResult);
+        UNIT_ASSERT_VALUES_EQUAL_C(putResult->Get()->Status, NKikimrProto::OK, putResult->Get()->ErrorReason);
+
+        TBlockEvents<TEvBlobStorage::TEvGetResult> reads(env.Runtime, [&](const auto& ev) {
+            return ev->Recipient == agentId;
+        });
+        env.Runtime.SendAsync(new IEventHandle(agentId, edge,
+            new TEvBlobStorage::TEvDiscover(id.TabletID(), 1, true, true, TInstant::Max(), 0, false)));
+        env.Runtime.WaitFor("Discover physical read", [&] { return !reads.empty(); }, TDuration::Seconds(1));
+
+        const auto otherAgent = env.Connect(1);
+        env.CollectGarbage(otherAgent, id.Step(), true);
+        for (auto& ev : reads) {
+            auto& msg = *ev->Get();
+            for (ui32 i = 0; i < msg.ResponseSz; ++i) {
+                msg.Responses[i].Status = NKikimrProto::NODATA;
+                msg.Responses[i].Buffer = {};
+            }
+        }
+        reads.Stop().Unblock();
+
+        const auto result = env.Runtime.GrabEdgeEventRethrow<TEvBlobStorage::TEvDiscoverResult>(edge,
+            TDuration::Seconds(1));
+        UNIT_ASSERT_C(result, "Discover did not finish after its last candidate disappeared");
+        UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->Status, NKikimrProto::NODATA, result->Get()->ErrorReason);
+    }
+
     Y_UNIT_TEST(ExpiredCommitBeforeGarbageCollection) {
         CheckExpiredCommit(true);
     }

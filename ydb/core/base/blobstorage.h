@@ -865,6 +865,7 @@ struct TEvBlobStorage {
         const bool IsZeroEntry = false;
         const bool FailOnSlowDown = false; // when set, fail the request with ERROR/"SlowDown" instead of retrying
         mutable NLWTrace::TOrbit Orbit;
+        bool WrittenBeyondBarrier = false; // preserve a warning from an earlier attempt when restarting
         std::vector<std::pair<ui64, ui32>> ExtraBlockChecks; // (TabletId, Generation) pairs
         std::optional<TMessageRelevanceWatcher> ExternalRelevanceWatcher;
 
@@ -902,6 +903,7 @@ struct TEvBlobStorage {
             , ReduceInterpileTraffic(reduceInterpileTraffic.value_or(origin.ReduceInterpileTraffic))
             , IsZeroEntry(origin.IsZeroEntry)
             , FailOnSlowDown(origin.FailOnSlowDown)
+            , WrittenBeyondBarrier(origin.WrittenBeyondBarrier)
             , ExtraBlockChecks(origin.ExtraBlockChecks)
             , ExternalRelevanceWatcher(origin.ExternalRelevanceWatcher)
         {}

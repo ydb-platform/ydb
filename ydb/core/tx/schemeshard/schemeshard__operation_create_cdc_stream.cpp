@@ -716,6 +716,10 @@ std::pair<std::optional<NKikimrSchemeOp::ECdcStreamPartitioningMode>, TString> C
     return {NKikimrSchemeOp::ECdcStreamPartitioningModeKeyRange, TString()};
 }
 
+ui64 TCdcPqPartParams::ShardsToCreate() const {
+    return TTopicInfo::ExpectedShardCount(TotalGroupCount, PartitionPerTablet) + 1;
+}
+
 TCdcPqPartParams MakeCdcPqPartParams(const NKikimrSchemeOp::TCreateCdcStream& op, ui64 tablePartitionCount,
         ui64 maxShardsInPath, const TFeatureFlags& featureFlags) {
     // Autopartitioned replication topics are hash-partitioned. Cap that split

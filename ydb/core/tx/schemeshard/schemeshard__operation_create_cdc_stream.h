@@ -55,6 +55,9 @@ struct TCdcPqPartParams {
     bool KeyRangeAutoPartitioning = false;
     ui32 MinPartitionCount = 0;
     ui32 MaxPartitionCount = 0;
+
+    // PQ tablets and the PQ balancer
+    ui64 ShardsToCreate() const;
 };
 
 // Decides the changefeed topic shape from the source table size.

@@ -136,7 +136,7 @@ struct TFixture {
     }
 
     void ReplyNavigation(TEvTxProxySchemeCache::TEvNavigateKeySet::TPtr ev) {
-        Runtime.Send(IEventHandle::Create(Actor, Cache, NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(TAutoPtr(ev->Get()->Request.Release()))));
+        Runtime.Send(IEventHandle::Create(Actor, Cache, NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(std::move(ev->Get()->Request))));
     }
 
     static void Allow(TNavigate::TEntry& entry, ui32 access = NACLib::CreateTable | NACLib::AlterSchema) {

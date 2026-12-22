@@ -3,6 +3,7 @@
 #include "syncer.h"
 
 #include <ydb/core/blobstorage/base/blobstorage_events.h>
+#include <ydb/core/blobstorage/base/blobstorage_space_color.h>
 #include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo_sets.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/hfunc.h>
@@ -48,6 +49,7 @@ class TGroupStateActor : public TActorBootstrapped<TGroupStateActor> {
         TMirror3dcGroupConfiguration Next;
         TVector<bool> ConfirmedDisks;
         ui32 Pending = 0;
+        ui32 PendingSpaceChecks = 0;
         ui64 ProposalCookie = 0;
         ui64 RepairCookie = 0;
         ui32 RepairNode = 0;
@@ -239,7 +241,9 @@ class TGroupStateActor : public TActorBootstrapped<TGroupStateActor> {
     }
 
     void FinishStatusRound(ui32 groupId, TGroup* group) {
-        if (!HasStatusQuorum(groupId, *group)) {
+        // A metadata quorum can miss a full disk. Before adding a realm to W or making
+        // it Included, require a fresh space report from every returning VDisk.
+        if (group->PendingSpaceChecks || !HasStatusQuorum(groupId, *group)) {
             return;
         }
         EraseQueries(groupId);
@@ -303,6 +307,7 @@ class TGroupStateActor : public TActorBootstrapped<TGroupStateActor> {
                     // These transitions require a fresh set of replies, including on proposal retries.
                     group.ConfirmedDisks.assign(group.Info.VDisks.size(), false);
                 }
+                group.PendingSpaceChecks = 0;
                 ActiveGroups.push_back(groupId);
                 for (ui32 disk = 0; disk < group.Info.VDisks.size(); ++disk) {
                     const TGroupReplicationInfo::TVDisk& vdisk = group.Info.VDisks[disk];
@@ -313,6 +318,9 @@ class TGroupStateActor : public TActorBootstrapped<TGroupStateActor> {
                         Queries.emplace(cookie, TQuery{groupId, disk});
                         QueryCookiesByGroup[groupId].push_back(cookie);
                         ++group.Pending;
+                        if (group.CanProposeAfterStatusRound() && IsRecovering(group.Info.States[realm])) {
+                            ++group.PendingSpaceChecks;
+                        }
                         Send(vdisk.ActorId, new TEvBlobStorage::TEvVStatus(vdisk.Id), 0, cookie);
                     }
                 }
@@ -347,10 +355,18 @@ class TGroupStateActor : public TActorBootstrapped<TGroupStateActor> {
         TVDiskID reported = record.HasVDiskID() ? VDiskIDFromVDiskID(record.GetVDiskID()) : TVDiskID();
         const TVDiskID& expected = group.Info.VDisks[query.Disk].Id;
         EMirror3dcFailRealmState role = group.Info.States[expected.FailRealm];
-        bool allowReadOnly = group.Stage == EStage::CheckPromotion || IsLeaving(role);
-        group.ConfirmedDisks[query.Disk] = record.HasVDiskID() && reported == expected
-            && record.GetStatus() == NKikimrProto::OK && record.GetJoinedGroup() && record.GetReplicated()
-            && (!group.CanProposeAfterStatusRound() || record.GetDurabilityReplicated())
+        // Read-only VDisks can report both replication flags without syncing this generation.
+        const bool canPropose = group.CanProposeAfterStatusRound();
+        const bool allowReadOnly = IsLeaving(role) && !canPropose;
+        const bool valid = record.HasVDiskID() && reported == expected && record.GetStatus() == NKikimrProto::OK;
+        if (canPropose && IsRecovering(role) && valid) {
+            const auto color = StatusFlagToValidSpaceColor(record.GetStatusFlags());
+            if (color && *color < NKikimrBlobStorage::TPDiskSpaceColor::RED) {
+                --group.PendingSpaceChecks;
+            }
+        }
+        group.ConfirmedDisks[query.Disk] = valid && record.GetJoinedGroup() && record.GetReplicated()
+            && (!canPropose || record.GetDurabilityReplicated())
             && (!record.GetIsReadOnly() || allowReadOnly);
         if (!--group.Pending) {
             FinishStatusRound(query.GroupId, &group);

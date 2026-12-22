@@ -1390,6 +1390,43 @@ Y_UNIT_TEST_SUITE(PhantomBlobs) {
         t.CheckReleased(page->Sender, ERequesterStop::JobStopped);
     }
 
+    Y_UNIT_TEST(FullSyncTailRefreshesPeerSpaceWhileSnapshotIsHeld) {
+        TFullSyncSnapshotTest t;
+        auto page = t.DataPage(NKikimrBlobStorage::UnorderedData);
+        const auto provider = VDiskIDFromVDiskID(t.OpeningRequest.GetTargetVDiskID());
+        const auto requester = VDiskIDFromVDiskID(t.OpeningRequest.GetSourceVDiskID());
+        const auto service = t.Env.GetGroupInfo(requester.GroupID.GetRawId())->GetActorId(requester);
+        auto checkSpace = [&](ui64 tablet, bool red) {
+            bool received = false;
+            t.Env.Runtime->FilterFunction = [&](ui32 node, std::unique_ptr<IEventHandle>& ev) {
+                if (node == t.Job.NodeId() && ev->GetRecipientRewrite() == t.Job &&
+                        ev->GetTypeRewrite() == TEvBlobStorage::EvVSyncResult) {
+                    auto& record = ev->Get<TEvBlobStorage::TEvVSyncResult>()->Record;
+                    UNIT_ASSERT(record.HasReadAfter());
+                    record.SetStatusFlags(NKikimrBlobStorage::StatusIsValid |
+                        (red ? NKikimrBlobStorage::StatusDiskSpaceRed : 0));
+                    received = true;
+                }
+                return true;
+            };
+            t.Env.WithQueueId(provider, NKikimrBlobStorage::PutTabletLog, [&](const TActorId& queue) {
+                const auto block = t.Env.SyncQuery<TEvBlobStorage::TEvVBlockResult, TEvBlobStorage::TEvVBlock>(
+                    queue, tablet, 1, provider, TInstant::Max());
+                UNIT_ASSERT_VALUES_EQUAL(block->Record.GetStatus(), NKikimrProto::OK);
+            });
+            t.Env.Sim(TDuration::Seconds(1));
+            t.Env.Runtime->FilterFunction = {};
+            UNIT_ASSERT(received);
+            const auto status = t.Env.SyncQuery<TEvBlobStorage::TEvVStatusResult, TEvBlobStorage::TEvVStatus>(
+                service, requester);
+            UNIT_ASSERT_VALUES_EQUAL(status->Record.GetStatus(), NKikimrProto::OK);
+            UNIT_ASSERT_VALUES_EQUAL(bool(status->Record.GetStatusFlags() & NKikimrBlobStorage::StatusDiskSpaceRed), red);
+        };
+        checkSpace(10001, true);
+        checkSpace(10002, false);
+        t.FinishFullSync(std::move(page));
+    }
+
     Y_UNIT_TEST(FullSyncSurvivesTrimmingDuringCopyAndReplay) {
         TFullSyncSnapshotTest t(EFullSyncMode::TinySyncLog);
         auto firstPage = t.DataPage(NKikimrBlobStorage::UnorderedData);

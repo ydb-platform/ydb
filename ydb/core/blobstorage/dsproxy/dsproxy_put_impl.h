@@ -317,16 +317,18 @@ public:
 
     void ProcessResponse(TEvBlobStorage::TEvVPutResult& msg) {
         ++VPutResponses;
-        ProcessResponseCommonPart(msg.Record);
-        ui32 orderNumber = GetOrderNumber(VDiskIDFromVDiskID(msg.Record.GetVDiskID()));
+        const TVDiskID disk = VDiskIDFromVDiskID(msg.Record.GetVDiskID());
+        ui32 orderNumber = GetOrderNumber(disk);
+        ProcessResponseCommonPart(msg.Record, disk);
         ProcessResponseBlob(orderNumber, msg.Record);
         History.AddVPutResult(orderNumber, msg.Record.GetStatus(), msg.Record.GetErrorReason());
     }
 
     void ProcessResponse(TEvBlobStorage::TEvVMultiPutResult& msg) {
         ++VMultiPutResponses;
-        ProcessResponseCommonPart(msg.Record);
-        ui32 orderNumber = GetOrderNumber(VDiskIDFromVDiskID(msg.Record.GetVDiskID()));
+        const TVDiskID disk = VDiskIDFromVDiskID(msg.Record.GetVDiskID());
+        ui32 orderNumber = GetOrderNumber(disk);
+        ProcessResponseCommonPart(msg.Record, disk);
         auto vputResult = History.CreateVPutResult(orderNumber, msg.Record.GetStatus(), msg.Record.GetErrorReason());
         for (const auto& item : msg.Record.GetItems()) {
             ProcessResponseBlob(orderNumber, item);
@@ -394,10 +396,13 @@ protected:
     }
 
     template<typename TProtobuf>
-    void ProcessResponseCommonPart(TProtobuf& record) {
+    void ProcessResponseCommonPart(const TProtobuf& record, const TVDiskID& disk) {
         Y_ABORT_UNLESS(record.HasStatus());
         const NKikimrProto::EReplyStatus status = record.GetStatus();
         Y_ABORT_UNLESS(status != NKikimrProto::RACE);
+        if (!Info->IsInNormalState() && !Info->IsFailRealmIncluded(disk.FailRealm)) {
+            return;
+        }
         if (record.HasStatusFlags()) {
             StatusFlags.Merge(record.GetStatusFlags());
         }

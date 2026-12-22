@@ -3296,6 +3296,7 @@ namespace NKikimr {
 
             // Save locally
             GInfo = msg->NewInfo;
+            VCtx->GetOutOfSpaceState().UpdateGroup(*GInfo);
             if (Hull) {
                 ApplyHugeBlobSize(ctx);
             }
@@ -3398,6 +3399,7 @@ namespace NKikimr {
         friend class TActorBootstrapped<TSkeleton>;
 
         void Bootstrap(const TActorContext &ctx) {
+            VCtx->GetOutOfSpaceState().UpdateGroup(*GInfo);
             ctx.Mailbox.EnableStats();
             if (AppData(ctx)->FeatureFlags.GetEnableVDiskLeaderElection() && !Config->BaseInfo.DonorMode) {
                 LeaderElectionEnabled = !Config->BaseInfo.ReadOnly;

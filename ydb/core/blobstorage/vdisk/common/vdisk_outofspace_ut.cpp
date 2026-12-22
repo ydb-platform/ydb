@@ -31,13 +31,50 @@ namespace NKikimr {
 
             NPDisk::TStatusFlags flags = NKikimrBlobStorage::StatusIsValid;
             for (int i = 0; i < 8; ++i) {
-                state.Update(0, flags);
+                state.UpdatePeer(0, 0, flags);
             }
-            state.Update(5, flags | NKikimrBlobStorage::StatusDiskSpaceRed);
+            state.UpdatePeer(5, 0, flags | NKikimrBlobStorage::StatusDiskSpaceRed);
             UNIT_ASSERT_EQUAL(state.GetGlobalColor(), TSpaceColor::RED);
-            state.Update(4, flags | NKikimrBlobStorage::StatusDiskSpaceOrange);
-            state.Update(5, flags | NKikimrBlobStorage::StatusDiskSpaceLightYellowMove);
+            state.UpdatePeer(4, 0, flags | NKikimrBlobStorage::StatusDiskSpaceOrange);
+            state.UpdatePeer(5, 0, flags | NKikimrBlobStorage::StatusDiskSpaceLightYellowMove);
             UNIT_ASSERT_EQUAL(state.GetGlobalColor(), TSpaceColor::ORANGE);
+        }
+
+        Y_UNIT_TEST(OnlyIncludedPeersAffectSpaceAcrossGenerations) {
+            using S = NKikimrBlobStorage::TGroupState;
+            auto top = std::make_shared<TBlobStorageGroupInfo::TTopology>(
+                TBlobStorageGroupType(TBlobStorageGroupType::ErasureMirror3dc), 3, 3, 1, true);
+            TOutOfSpaceState state(9, 0), returning(9, 6);
+            auto configure = [&](ui32 generation, EMirror3dcGroupState groupState) {
+                TBlobStorageGroupInfo::TDynamicInfo dynamic(TGroupId::FromValue(42), generation);
+                dynamic.Mirror3dcState = {groupState, *GetMirror3dcRealmStates(groupState)};
+                dynamic.ServiceIdForOrderNumber.resize(9);
+                TBlobStorageGroupInfo info(top, std::move(dynamic), TString(), {}, NPDisk::DEVICE_TYPE_UNKNOWN);
+                state.UpdateGroup(info);
+                returning.UpdateGroup(info);
+            };
+            const auto valid = NKikimrBlobStorage::StatusIsValid;
+            const auto red = valid | NKikimrBlobStorage::StatusDiskSpaceRed;
+            configure(1, S::NORMAL);
+            state.UpdatePeer(3, 1, valid | NKikimrBlobStorage::StatusDiskSpaceOrange);
+            state.UpdatePeer(6, 1, red);
+            UNIT_ASSERT_EQUAL(state.GetGlobalColor(), TSpaceColor::RED);
+            configure(2, S::DC_FAILURE);
+            UNIT_ASSERT_EQUAL(state.GetGlobalColor(), TSpaceColor::ORANGE);
+            configure(3, S::DC_FAILURE_INV1);
+            state.UpdatePeer(6, 3, red);
+            UNIT_ASSERT_EQUAL(state.GetGlobalColor(), TSpaceColor::ORANGE);
+            configure(4, S::DC_RECOVERY_INV1);
+            state.UpdatePeer(3, 4, valid);
+            state.UpdatePeer(6, 4, red);
+            returning.UpdateLocalChunk(red);
+            UNIT_ASSERT_EQUAL(returning.GetGlobalColor(), TSpaceColor::RED);
+            UNIT_ASSERT_EQUAL(state.GetGlobalColor(), TSpaceColor::GREEN);
+            configure(5, S::NORMAL);
+            state.UpdatePeer(6, 4, red);
+            UNIT_ASSERT_EQUAL(state.GetGlobalColor(), TSpaceColor::GREEN);
+            state.UpdatePeer(6, 5, red);
+            UNIT_ASSERT_EQUAL(state.GetGlobalColor(), TSpaceColor::RED);
         }
 
         Y_UNIT_TEST(AsynchronousObservationsOnlyWorsenColor) {

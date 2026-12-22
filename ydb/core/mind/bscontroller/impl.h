@@ -987,10 +987,14 @@ public:
             }
         }
 
+        bool CountsTowardsGroupSpace(const TVSlotInfo& slot) const {
+            return !FailRealmStates || IsIncluded(FailRealmStates->at(slot.RingIdx));
+        }
+
         TStorageStatusFlags GetStorageStatusFlags() const {
             TStorageStatusFlags res;
             for (const TVSlotInfo *slot : VDisksInGroup) {
-                if (const auto& m = slot->Metrics; m.HasStatusFlags()) {
+                if (const auto& m = slot->Metrics; CountsTowardsGroupSpace(*slot) && m.HasStatusFlags()) {
                     res.Merge(m.GetStatusFlags());
                 }
             }

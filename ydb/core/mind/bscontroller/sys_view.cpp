@@ -738,7 +738,8 @@ void TBlobStorageController::UpdateSystemViews() {
                     TGroupDiskInfo disk{nullptr, nullptr, 0, 0};
                     if (const auto it = StaticVSlots.find(vslotId); it != StaticVSlots.end()) {
                         disk.VDiskMetrics = it->second.VDiskMetrics ? &*it->second.VDiskMetrics : &zero;
-                        if (disk.VDiskMetrics->HasStatusFlags()) {
+                        if (disk.VDiskMetrics->HasStatusFlags() &&
+                                (info->IsInNormalState() || info->IsFailRealmIncluded(it->second.VDiskId.FailRealm))) {
                             statusFlags.Merge(disk.VDiskMetrics->GetStatusFlags());
                         }
                     }

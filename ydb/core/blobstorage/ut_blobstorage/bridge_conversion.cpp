@@ -1474,6 +1474,7 @@ Y_UNIT_TEST_SUITE(BridgeConversion) {
                 location.SetUnit(TStringBuilder() << "unit_" << nodeId);
                 return TNodeLocation(location);
             },
+            .TrackSharedQuotaInPDiskMock = true, // returning VDisks must report valid space before promotion
             .SelfManagementConfig = true,
             .AutomaticBootstrap = true,
         });

@@ -356,25 +356,26 @@ namespace NKikimr {
                 return Stop(TSyncStatusVal::Error, ctx);
             }
             const auto end = SyncStateFromSyncState(record.GetNewSyncState());
+            const bool atEnd = record.GetFinished() || record.GetStatus() == NKikimrProto::ALREADY;
             const bool validData = record.GetData().empty() ||
                     (end != Tail->Staged && Task->CheckFragmentFormat(record.GetData()));
             if (Tail->Reader != ETailReader::Reading || !record.HasReadAfter() ||
                     VDiskIDFromVDiskID(record.GetVDiskID()) != Task->VDiskId ||
                     SyncStateFromSyncState(record.GetReadAfter()) != Tail->Staged ||
-                    end.Guid != Tail->Baseline.Guid || end.SyncedLsn < Tail->Staged.SyncedLsn || !validData) {
+                    end.Guid != Tail->Baseline.Guid || end.SyncedLsn < Tail->Staged.SyncedLsn || !validData ||
+                    (end == Tail->Staged && !atEnd)) {
                 return Stop(TSyncStatusVal::ProtocolError, ctx);
             }
+            Task->HandleStatusFlags(record);
             if (Task->HasCommittedBaseline()) {
                 ReportGenerationSync(record, Task->GetCheckpoint(), ctx);
             }
-            Tail->AtEnd = record.GetFinished() || record.GetStatus() == NKikimrProto::ALREADY;
+            Tail->AtEnd = atEnd;
             if (end != Tail->Staged) {
                 Tail->Reader = ETailReader::Appending;
                 Send(Tail->Spool, new TEvTailAppend(end, std::move(*record.MutableData())));
-            } else if (Tail->AtEnd) {
-                ContinueTailRead(ctx);
             } else {
-                Stop(TSyncStatusVal::ProtocolError, ctx);
+                ContinueTailRead(ctx);
             }
         }
 

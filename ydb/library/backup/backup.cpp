@@ -1125,6 +1125,8 @@ void CanonizeForBackup(Ydb::Table::DescribeExternalDataSourceResult& desc) {
 
 }
 
+TString FindClusterRootPath(TDriver driver);
+
 void BackupExternalDataSource(TDriver driver, const TString& db, const TString& dbPath, const TFsPath& fsBackupFolder) {
     Y_ENSURE(!dbPath.empty());
     LOG_I("Backup external data source " << dbPath.Quote() << " to " << fsBackupFolder.GetPath().Quote());
@@ -1137,7 +1139,12 @@ void BackupExternalDataSource(TDriver driver, const TString& db, const TString& 
     // the source database in SQL without changing traversal or exclusions.
     TString database = db;
     if (database.empty() || database == "/") {
-        const auto driverDatabase = NConsoleClient::NormalizePath(TString(driver.GetConfig().GetDatabase()));
+        auto driverDatabase = NConsoleClient::NormalizePath(TString(driver.GetConfig().GetDatabase()));
+        if (!driverDatabase.empty() && !driverDatabase.StartsWith('/')
+            && description.properties().contains("INITIAL_TOKEN_SECRET_PATH"))
+        {
+            driverDatabase = JoinDatabasePath(FindClusterRootPath(driver), driverDatabase);
+        }
         if (driverDatabase.StartsWith('/') && (!dbPath.StartsWith('/') || dbPath.StartsWith(driverDatabase + "/"))) {
             database = driverDatabase;
         }

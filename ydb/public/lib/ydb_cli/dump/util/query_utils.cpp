@@ -406,12 +406,13 @@ void RewriteSecretSettings(
         if (secretSetting.Name == "INITIAL_TOKEN_SECRET_PATH") {
             // Secrets are not part of the dump. Keep the database-relative path
             // even when a subdirectory is restored under a different name.
-            if (database.empty() || database == "/" || !secretSetting.Value.StartsWith(database + "/")) {
+            const auto source = TPathSplitUnix(database).Reconstruct();
+            if (!source.StartsWith('/') || source == "/" || !secretSetting.Value.StartsWith(source + "/")) {
                 continue;
             }
             const bool insideDatabase = restoreDatabase.StartsWith('/') && restoreDatabase != "/"
                 && (dbRestoreRoot == restoreDatabase || dbRestoreRoot.StartsWith(restoreDatabase + "/"));
-            secretSetting.Value = RewriteAbsolutePath(secretSetting.Value, database,
+            secretSetting.Value = RewriteAbsolutePath(secretSetting.Value, source,
                 insideDatabase ? restoreDatabase : dbRestoreRoot);
         } else {
             secretSetting.Value = RewriteAbsolutePath(secretSetting.Value, database, dbRestoreRoot);

@@ -29,6 +29,7 @@
 #include <library/cpp/threading/future/core/future.h>
 
 #include <util/folder/iterator.h>
+#include <util/generic/algorithm.h>
 #include <util/generic/deque.h>
 #include <util/generic/guid.h>
 #include <util/generic/hash.h>
@@ -1549,8 +1550,16 @@ TRestoreResult TRestoreClient::CheckSecretsAndRewriteTheirPathsIfNeeded(TString&
     const TFsPath& fsPath, const TLog* log, NQuery::TQueryClient& queryClient)
 {
     auto secretSettings = GetSecretSettings(query);
-    RewriteSecretSettings(secretSettings, GetDatabase(query), dbRestoreRoot,
-        NormalizePath(TString(DriverConfig.GetDatabase())));
+    TString restoreDatabase(DriverConfig.GetDatabase());
+    if (!restoreDatabase.empty() && !restoreDatabase.StartsWith('/')
+        && AnyOf(secretSettings, [](const auto& setting) { return setting.Name == "INITIAL_TOKEN_SECRET_PATH"; }))
+    {
+        if (auto result = FindClusterRootPath(); !result.IsSuccess()) {
+            return result;
+        }
+        restoreDatabase = Join('/', ClusterRootPath, restoreDatabase);
+    }
+    RewriteSecretSettings(secretSettings, GetDatabase(query), dbRestoreRoot, NormalizePath(restoreDatabase));
     for (const auto& secretSetting : secretSettings) {
         // Restoring an IAM source only requires access to the initial token.
         // Probing its existence with GRANT would require additional privileges.

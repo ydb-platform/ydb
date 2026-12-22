@@ -17,6 +17,26 @@
 namespace NYdb::NDump {
 namespace {
 
+class TRestoreTenantSchemeService : public TRestoreSchemeService {
+public:
+    grpc::Status ListDirectory(grpc::ServerContext* context, const Ydb::Scheme::ListDirectoryRequest* request,
+        Ydb::Scheme::ListDirectoryResponse* response) override
+    {
+        if (request->path() != "/") {
+            return TRestoreSchemeService::ListDirectory(context, request, response);
+        }
+        Ydb::Scheme::ListDirectoryResult result;
+        auto* root = result.add_children();
+        root->set_name("Root");
+        root->set_type(Ydb::Scheme::Entry::DATABASE);
+        auto& operation = *response->mutable_operation();
+        operation.set_ready(true);
+        operation.set_status(Ydb::StatusIds::SUCCESS);
+        operation.mutable_result()->PackFrom(result);
+        return grpc::Status::OK;
+    }
+};
+
 class TRestoreQueryService : public NTests::TMockQueryService {
 public:
     TString ExpectedPath;
@@ -54,12 +74,12 @@ public:
 };
 
 void CheckRestore(const TString& root, bool schemaSecret, Ydb::StatusIds::StatusCode createStatus, bool malformedQuery = false,
-    const TString& database = "/Old", const TString& folder = "")
+    const TString& database = "/Old", const TString& folder = "", const TString& driverDatabase = "")
 {
     NTesting::InitPortManagerFromEnv();
     const auto port = NTesting::GetFreePort();
     const TString endpoint = TStringBuilder() << "127.0.0.1:" << port;
-    TRestoreSchemeService scheme;
+    TRestoreTenantSchemeService scheme;
     TRestoreQueryService query;
     query.ExpectedPath = root + folder + "/source";
     query.ExpectedSecret = schemaSecret ? root + "/secrets/token" : "token";
@@ -83,7 +103,7 @@ void CheckRestore(const TString& root, bool schemaSecret, Ydb::StatusIds::Status
         << "  AUTH_METHOD = 'IAM',\n  SERVICE_ACCOUNT_ID = 'service-account',\n"
         << "  RESOURCE_ID = 'resource',\n  " << query.ExpectedSetting << " = '"
         << (schemaSecret ? "/Old/secrets/token" : "token") << "'\n);\n");
-    TDriver driver(TDriverConfig().SetEndpoint(endpoint).SetDatabase(root)
+    TDriver driver(TDriverConfig().SetEndpoint(endpoint).SetDatabase(driverDatabase.empty() ? root : driverDatabase)
         .SetDiscoveryMode(EDiscoveryMode::Off).SetAuthToken("restore-user@builtin"));
     TClient client(driver);
     const auto result = client.Restore(path.GetPath(), root + folder,
@@ -122,6 +142,8 @@ Y_UNIT_TEST_SUITE(RestoreExternalDataSource) {
     Y_UNIT_TEST(PartialRestoreKeepsDatabaseRelativeTokenPath) {
         CheckRestore("/Old", true, Ydb::StatusIds::SUCCESS, false, "/Old", "/secrets");
         CheckRestore("/New", true, Ydb::StatusIds::SUCCESS, false, "/Old", "/secrets");
+        CheckRestore("/New", true, Ydb::StatusIds::SUCCESS, false, "/Old/", "/secrets");
+        CheckRestore("/Root/tenant", true, Ydb::StatusIds::SUCCESS, false, "/Old", "/secrets", "tenant");
     }
 
     Y_UNIT_TEST(SecretValidationErrorsArePropagated) {

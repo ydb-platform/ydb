@@ -59,7 +59,7 @@ public:
         ui32 senderNodeIndex = 0,
         bool viaActorSystem = false
     ) {
-        TTestBasicRuntime::Send(new IEventHandle(recipient, sender, ev, flags, cookie), senderNodeIndex, viaActorSystem);
+        TTestBasicRuntime::Send(IEventHandle::Create(recipient, sender, ev, flags, cookie), senderNodeIndex, viaActorSystem);
     }
 
     void WaitForEvent(ui32 eventType) {
@@ -71,14 +71,14 @@ public:
     void Connect(ui32 nodeIndexFrom, ui32 nodeIndexTo) {
         const TActorId proxy = GetInterconnectProxy(nodeIndexFrom, nodeIndexTo);
 
-        Send(proxy, TActorId(), new TEvInterconnect::TEvConnectNode(), 0, 0, nodeIndexFrom, true);
+        Send(proxy, TActorId(), NActors::NewEvent<TEvInterconnect::TEvConnectNode>(), 0, 0, nodeIndexFrom, true);
         WaitForEvent(TEvInterconnect::EvNodeConnected);
     }
 
     void Disconnect(ui32 nodeIndexFrom, ui32 nodeIndexTo) {
         const TActorId proxy = GetInterconnectProxy(nodeIndexFrom, nodeIndexTo);
 
-        Send(proxy, TActorId(), new TEvInterconnect::TEvDisconnect(), 0, 0, nodeIndexFrom, true);
+        Send(proxy, TActorId(), NActors::NewEvent<TEvInterconnect::TEvDisconnect>(), 0, 0, nodeIndexFrom, true);
         WaitForEvent(TEvInterconnect::EvNodeDisconnected);
     }
 

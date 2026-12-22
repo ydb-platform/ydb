@@ -643,8 +643,8 @@ Y_UNIT_TEST_SUITE_F(TSchemaSecretsExportAudit, TSecretExportFixture) {
             Aws::Client::AWSError<Aws::S3::S3Errors> error(
                 Aws::S3::S3Errors::ACCESS_DENIED, "AccessDenied", "Injected permissions upload failure", false);
             error.SetResponseCode(Aws::Http::HttpResponseCode::FORBIDDEN);
-            Backup->Runtime.Send(new IEventHandle(ev->Sender, ev->Recipient,
-                new TEvPutObjectResponse(key, TEvPutObjectResponse::TOutcome(std::move(error)))), 0, true);
+            Backup->Runtime.Send(IEventHandle::Create(ev->Sender, ev->Recipient,
+                NActors::NewEvent<TEvPutObjectResponse>(key, TEvPutObjectResponse::TOutcome(std::move(error)))), 0, true);
             ev.Reset();
         });
         auto exportRequest = Backup->BuildExportRequest<false>(/* excludeSecrets */ false, /* encrypted */ false, "/MyRoot/secret");

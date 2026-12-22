@@ -116,7 +116,7 @@ public:
                     || !state.PendingTables.empty()
                     || !state.PendingItems.empty()) {
                 Self->Schedule(TDuration::Seconds(1),
-                    new TEvPrivate::TEvProgressIncrementalRestore(OperationId));
+                    NActors::NewEvent<TEvPrivate::TEvProgressIncrementalRestore>(OperationId));
             } else if (state.AllIncrementsProcessed()) {
                 YDB_LOG_WARN_CTX(ctx, "All increments processed but state is still Running, triggering finalization"
                 );
@@ -230,7 +230,7 @@ private:
                 // a reboot; the retry path re-checks the backoff window on entry.
                 const TDuration remaining = state.NextRetryAttemptAt - ctx.Now();
                 Self->Schedule(remaining,
-                    new TEvPrivate::TEvProgressIncrementalRestore(OperationId));
+                    NActors::NewEvent<TEvPrivate::TEvProgressIncrementalRestore>(OperationId));
                 YDB_LOG_INFO_CTX(ctx, "Backoff window in flight for incremental, re-armed wakeup",
                     {"currentIncrementalIdx", state.CurrentIncrementalIdx},
                     {"nextRetryAttemptAt", state.NextRetryAttemptAt},
@@ -274,7 +274,7 @@ private:
                 );
 
                 Self->Schedule(TDuration::Zero(),
-                    new TEvPrivate::TEvProgressIncrementalRestore(OperationId));
+                    NActors::NewEvent<TEvPrivate::TEvProgressIncrementalRestore>(OperationId));
                 return true;
             }
 
@@ -326,7 +326,7 @@ private:
             {"stageDeadline", (stage == -1 ? TString("unlimited") : ToString(stage) + "s")},
         );
         Self->Schedule(delay,
-            new TEvPrivate::TEvProgressIncrementalRestore(OperationId));
+            NActors::NewEvent<TEvPrivate::TEvProgressIncrementalRestore>(OperationId));
         return true;
     }
 
@@ -527,8 +527,7 @@ private:
 
         Self->DispatchPendingIncrementalRestoreTables(state, OperationId, db, ctx);
 
-        auto progressEvent = MakeHolder<TEvPrivate::TEvProgressIncrementalRestore>(OperationId);
-        Self->Schedule(TDuration::Seconds(1), progressEvent.Release());
+        Self->Schedule(TDuration::Seconds(1), NActors::NewEvent<TEvPrivate::TEvProgressIncrementalRestore>(OperationId));
     }
 
     void FinalizeIncrementalRestoreOperation(NTabletFlatExecutor::TTransactionContext& txc, const TActorContext& ctx, TIncrementalRestoreState& state) {
@@ -1422,8 +1421,7 @@ void TSchemeShard::NotifyIncrementalRestoreOperationCompleted(const TOperationId
             {"incrementalRestoreId", incrementalRestoreId},
         );
 
-        auto progressEvent = MakeHolder<TEvPrivate::TEvProgressIncrementalRestore>(incrementalRestoreId);
-        ctx.Send(ctx.SelfID, progressEvent.Release());
+        ctx.Send(ctx.SelfID, NActors::NewEvent<TEvPrivate::TEvProgressIncrementalRestore>(incrementalRestoreId));
     }
 }
 
@@ -1456,7 +1454,7 @@ void TSchemeShard::EnqueueIncrementalRestoreItem(
         {"tablePathId", tablePathId},
     );
     ctx.Send(TxAllocatorClient,
-        new TEvTxAllocatorClient::TEvAllocate(),
+        NActors::NewEvent<TEvTxAllocatorClient::TEvAllocate>(),
         /*flags=*/0,
         originalOpId);
 }
@@ -1648,10 +1646,10 @@ private:
     void ScheduleAllocatorRetry(ui64 originalOpId, ui32 itemSeq, const TActorContext& ctx) {
         Y_UNUSED(itemSeq);
         const TActorId txAllocator = Self->TxAllocatorClient;
-        std::unique_ptr<IEventHandle> ev(new IEventHandle(
+        auto ev = IEventHandle::CreateUnique(
             txAllocator, Self->SelfId(),
-            new TEvTxAllocatorClient::TEvAllocate(),
-            /*flags=*/0, originalOpId));
+            NActors::NewEvent<TEvTxAllocatorClient::TEvAllocate>(),
+            /*flags=*/0, originalOpId);
         ctx.Schedule(TDuration::MilliSeconds(500), std::move(ev));
     }
 };
@@ -1786,7 +1784,7 @@ public:
         }
 
         Self->Schedule(TDuration::Zero(),
-            new TEvPrivate::TEvProgressIncrementalRestore(originalOpId));
+            NActors::NewEvent<TEvPrivate::TEvProgressIncrementalRestore>(originalOpId));
         return true;
     }
 

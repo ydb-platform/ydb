@@ -129,8 +129,8 @@ struct TSchemeShard::TTxAckPublishToSchemeBoard: public TTransactionBase<TScheme
                     {"txId", txId},
                 );
 
-                THolder<TEvPrivate::TEvCompletePublication> msg = MakeHolder<TEvPrivate::TEvCompletePublication>(opId, pathId, version);
-                TEvPrivate::TEvCompletePublication::TPtr personalEv = (TEventHandle<TEvPrivate::TEvCompletePublication>*) new IEventHandle(
+                THolder<TEvPrivate::TEvCompletePublication> msg = THolder<TEvPrivate::TEvCompletePublication>(NActors::NewEvent<TEvPrivate::TEvCompletePublication>(opId, pathId, version));
+                TEvPrivate::TEvCompletePublication::TPtr personalEv = (TEventHandle<TEvPrivate::TEvCompletePublication>*) IEventHandle::Create(
                     Self->SelfId(), Self->SelfId(), msg.Release());
 
                 TStorageChanges dbChanges;

@@ -242,7 +242,7 @@ struct TPartitioningFreezeEnv : TFreezeEnv {
         record.MutableTableStats()->SetDataSize(dataSize);
         record.MutableTableStats()->SetRowCount(round);
         record.MutableTabletMetrics()->SetCPU(cpu);
-        Runtime.Send(new IEventHandle(SchemeShardActor, StatsSender, report.Release()));
+        Runtime.Send(IEventHandle::Create(SchemeShardActor, StatsSender, report.Release()));
         Runtime.WaitFor("controlled periodic statistics committed and forwarded", [&] {
             return processed;
         });
@@ -1150,7 +1150,7 @@ Y_UNIT_TEST_SUITE(SchemeShardDatabaseFreeze) {
             stats.SetDataSize(2048);
             stats.SetSplitProtocolVersion(2);
             stats.SetSplitBySizeSuggestedKey(TSerializedCellVec::Serialize({TCell::Make(ui32(100))}));
-            env.Runtime.Send(new IEventHandle(env.SchemeShardActor, env.StatsSender, result.Release()));
+            env.Runtime.Send(IEventHandle::Create(env.SchemeShardActor, env.StatsSender, result.Release()));
         };
 
         env.Wait(1, true);
@@ -1433,15 +1433,15 @@ Y_UNIT_TEST_SUITE(SchemeShardDatabaseFreeze) {
         UNIT_ASSERT_STRING_CONTAINS(pending.GetIssue(), ToString(shard));
 
         const auto pipe = connections.at(worker).at(shard);
-        env.Runtime.Send(new IEventHandle(worker, env.Runtime.AllocateEdgeActor(),
-            new TEvTabletPipe::TEvClientDestroyed(shard, pipe, TActorId())));
+        env.Runtime.Send(IEventHandle::Create(worker, env.Runtime.AllocateEdgeActor(),
+            NActors::NewEvent<TEvTabletPipe::TEvClientDestroyed>(shard, pipe, TActorId())));
         env.Runtime.SimulateSleep(TDuration::Seconds(2));
         pending = env.Request(1, true);
         UNIT_ASSERT(!pending.GetReady());
         UNIT_ASSERT_STRING_CONTAINS(pending.GetIssue(), "tablet pipe disconnected");
         const auto reconnectedPipe = connections.at(worker).at(shard);
-        env.Runtime.Send(new IEventHandle(worker, env.Runtime.AllocateEdgeActor(),
-            new TEvTabletPipe::TEvClientConnected(shard, NKikimrProto::ERROR, reconnectedPipe,
+        env.Runtime.Send(IEventHandle::Create(worker, env.Runtime.AllocateEdgeActor(),
+            NActors::NewEvent<TEvTabletPipe::TEvClientConnected>(shard, NKikimrProto::ERROR, reconnectedPipe,
                 TActorId(), false, false, 0)));
         env.Runtime.SimulateSleep(TDuration::Seconds(2));
         pending = env.Request(1, true);
@@ -1539,7 +1539,7 @@ Y_UNIT_TEST_SUITE(SchemeShardDatabaseFreeze) {
         stale->Record.CopyFrom(progress.front()->Get()->Record);
         stale->Record.SetEpoch(2);
         stale->Record.SetIssue("Obsolete worker progress");
-        env.Runtime.Send(new IEventHandle(progress.front()->GetRecipientRewrite(), oldWorker, stale.Release()));
+        env.Runtime.Send(IEventHandle::Create(progress.front()->GetRecipientRewrite(), oldWorker, stale.Release()));
         progress.Stop().Unblock();
         env.Runtime.SimulateSleep(TDuration::Seconds(1));
         const auto pending = env.Request(2, false);

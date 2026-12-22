@@ -496,7 +496,8 @@ Y_UNIT_TEST_SUITE(BridgeAddPile) {
         for (ui32 nodeId = regularNode; nodeId < backupNode; ++nodeId) {
             env.StartNode(nodeId);
         }
-        SwitchBridgePileState(env, 1, NKikimrBridge::TClusterState::NOT_SYNCHRONIZED_1, backupNode);
+        // The regular pile may have already rejoined by the first query after startup.
+        SwitchBridgePileState(env, 1, NKikimrBridge::TClusterState::NOT_SYNCHRONIZED_1, backupNode, &isolated);
         WaitUntil(env, [&] {
             return QueryStorageConfig(env, backupNode).GetClusterState().GetPerPileState(1)
                 == NKikimrBridge::TClusterState::SYNCHRONIZED;

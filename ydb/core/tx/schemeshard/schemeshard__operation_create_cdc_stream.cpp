@@ -19,6 +19,17 @@ namespace NCdc {
 
 namespace {
 
+TCdcStreamAccess GetStreamAccess(const TTxTransaction& tx) {
+    const auto& stream = tx.GetCreateCdcStream().GetStreamDescription();
+    TCdcStreamAccess access;
+    access.Internal = tx.GetInternal();
+    access.Disabled = stream.GetState() == NKikimrSchemeOp::ECdcStreamStateDisabled;
+    if (tx.HasExpectedReplicationOwnerPathId()) {
+        access.ExpectedOwner = TPathId::FromProto(tx.GetExpectedReplicationOwnerPathId());
+    }
+    return access;
+}
+
 bool IsReplicationSupport(const NKikimrSchemeOp::TCdcStreamDescription& streamDesc, const TString& capability) {
     for (auto& attribute : streamDesc.GetUserAttributes()) {
         if (attribute.GetKey() == ATTR_ASYNC_REPLICATION) {
@@ -159,11 +170,8 @@ public:
                 .NotDeleted()
                 .IsTable()
                 .NotBackupTable()
-                .NotUnderDeleting();
-
-            if (checks && (!Transaction.GetInternal() || !tablePath.IsImportingReplica())) {
-                checks.NotAsyncReplicaTable();
-            }
+                .NotUnderDeleting()
+                .CanCreateCdcStream(GetStreamAccess(Transaction));
 
             if (checks && !tablePath.IsInsideTableIndexPath()) {
                 checks.IsCommonSensePath();
@@ -599,7 +607,7 @@ public:
                 checks,
                 tablePath,
                 InitialScan ? OperationId.GetTxId() : InvalidTxId,
-                Transaction.GetInternal());
+                GetStreamAccess(Transaction));
 
             if (!checks) {
                 result->SetError(checks.GetStatus(), checks.GetError());
@@ -865,8 +873,13 @@ static void FillModifySchemaForCdc(
         const NKikimrSchemeOp::TCreateCdcStream& op,
         const TOperationId& opId,
         bool acceptExisted,
-        bool initialScan)
+        bool initialScan,
+        const TCdcStreamAccess& access)
 {
+    outTx.SetInternal(access.Internal);
+    if (access.ExpectedOwner) {
+        access.ExpectedOwner->ToProto(outTx.MutableExpectedReplicationOwnerPathId());
+    }
     outTx.SetFailOnExist(!acceptExisted);
     outTx.MutableCreateCdcStream()->CopyFrom(op);
     if (initialScan) {
@@ -881,11 +894,10 @@ void DoCreateStreamImpl(
         const TPath& tablePath,
         const bool acceptExisted,
         const bool initialScan,
-        const bool internal)
+        const TCdcStreamAccess& access)
 {
     auto outTx = TransactionTemplate(tablePath.PathString(), NKikimrSchemeOp::EOperationType::ESchemeOpCreateCdcStreamImpl);
-    FillModifySchemaForCdc(outTx, op, opId, acceptExisted, initialScan);
-    outTx.SetInternal(internal);
+    FillModifySchemaForCdc(outTx, op, opId, acceptExisted, initialScan, access);
     result.push_back(CreateNewCdcStreamImpl(NextPartId(opId, result), outTx));
 }
 
@@ -897,14 +909,13 @@ void DoCreateStream(
         const TPath& tablePath,
         const bool acceptExisted,
         const bool initialScan,
-        const bool internal)
+        const TCdcStreamAccess& access)
 {
-    DoCreateStreamImpl(result, op, opId, tablePath, acceptExisted, initialScan, internal);
+    DoCreateStreamImpl(result, op, opId, tablePath, acceptExisted, initialScan, access);
 
     {
         auto outTx = TransactionTemplate(workingDirPath.PathString(), NKikimrSchemeOp::EOperationType::ESchemeOpCreateCdcStreamAtTable);
-        FillModifySchemaForCdc(outTx, op, opId, acceptExisted, initialScan);
-        outTx.SetInternal(internal);
+        FillModifySchemaForCdc(outTx, op, opId, acceptExisted, initialScan, access);
         result.push_back(CreateNewCdcStreamAtTable(NextPartId(opId, result), outTx, initialScan));
     }
 }
@@ -941,7 +952,7 @@ ISubOperation::TPtr RejectOnCdcChecks(const TOperationContext& context, const TO
     return nullptr;
 }
 
-ISubOperation::TPtr RejectOnTablePathChecks(const TOperationContext& context, const TOperationId& opId, const TPath& tablePath, bool internal) {
+ISubOperation::TPtr RejectOnTablePathChecks(const TOperationContext& context, const TOperationId& opId, const TPath& tablePath, const TCdcStreamAccess& access) {
     const auto checks = tablePath.Check();
     checks
         .NotEmpty()
@@ -951,11 +962,8 @@ ISubOperation::TPtr RejectOnTablePathChecks(const TOperationContext& context, co
         .NotDeleted()
         .IsTable()
         .NotUnderDeleting()
-        .NotUnderOperation();
-
-    if (checks && (!internal || !tablePath.IsImportingReplica())) {
-        checks.NotAsyncReplicaTable();
-    }
+        .NotUnderOperation()
+        .CanCreateCdcStream(access);
 
     if (checks) {
         if (!tablePath.IsInsideTableIndexPath()) {
@@ -1059,10 +1067,10 @@ std::variant<TStreamPaths, ISubOperation::TPtr> DoNewStreamPathChecks(
     const TString& tableName,
     const TString& streamName,
     bool acceptExisted,
-    bool internal)
+    const TCdcStreamAccess& access)
 {
     const auto tablePath = workingDirPath.Child(tableName, TPath::TSplitChildTag{});
-    if (auto reject = RejectOnTablePathChecks(context, opId, tablePath, internal)) {
+    if (auto reject = RejectOnTablePathChecks(context, opId, tablePath, access)) {
         return reject;
     }
 
@@ -1115,7 +1123,9 @@ TVector<ISubOperation::TPtr> CreateNewCdcStream(TOperationId opId, const TTxTran
     const auto& streamName = streamDesc.GetName();
     const auto workingDirPath = TPath::Resolve(tx.GetWorkingDir(), context.SS);
 
-    const auto checksResult = DoNewStreamPathChecks(context, opId, workingDirPath, tableName, streamName, acceptExisted, tx.GetInternal());
+    const auto access = GetStreamAccess(tx);
+    const auto checksResult = DoNewStreamPathChecks(
+        context, opId, workingDirPath, tableName, streamName, acceptExisted, access);
     if (std::holds_alternative<ISubOperation::TPtr>(checksResult)) {
         return {std::get<ISubOperation::TPtr>(checksResult)};
     }
@@ -1225,7 +1235,7 @@ TVector<ISubOperation::TPtr> CreateNewCdcStream(TOperationId opId, const TTxTran
         return {CreateReject(opId, NKikimrScheme::StatusInvalidParameter, errStr)};
     }
 
-    DoCreateStream(result, op, opId, workingDirPath, tablePath, acceptExisted, initialScan, tx.GetInternal());
+    DoCreateStream(result, op, opId, workingDirPath, tablePath, acceptExisted, initialScan, access);
     DoCreatePqPart(result, op, opId, streamPath, streamName, table, boundaries, acceptExisted);
 
     return result;

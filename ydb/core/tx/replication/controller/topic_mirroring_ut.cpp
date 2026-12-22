@@ -1319,15 +1319,22 @@ Y_UNIT_TEST_SUITE(TopicMirroring) {
         test.Wait([&] { return DescribeTopicLag(env, "/Root/replication", "/Root/topic").has_value(); },
             "first consumer lag measurement");
         const auto controller = env.GetDescription("/Root/replication").GetPathDescription().GetReplicationDescription().GetControllerId();
-        auto request = MakeHolder<TEvController::TEvDescribeReplication>();
-        env.GetPathId("/Root/replication").ToProto(request->Record.MutablePathId());
-        request->Record.SetIncludeStats(true);
-
         NActors::TBlockEvents<TEvPrivate::TEvDescribeTargetsResult> pending(runtime, [](const auto& ev) {
             return ev->HasEvent() && dynamic_cast<TEvPrivate::TEvDescribeTargetsResult*>(ev->GetBase());
         });
-        env.SendAsync(controller, std::move(request));
-        runtime.WaitFor("consumer lag result", [&] { return !pending.empty(); });
+        for (ui32 attempt = 0;; ++attempt) {
+            auto request = MakeHolder<TEvController::TEvDescribeReplication>();
+            env.GetPathId("/Root/replication").ToProto(request->Record.MutablePathId());
+            request->Record.SetIncludeStats(true);
+            env.SendAsync(controller, std::move(request));
+            runtime.WaitFor("consumer lag result", [&] { return !pending.empty(); });
+            if (!pending.front()->Get()->Result->empty() || attempt == 10) {
+                break;
+            }
+            // Simulated time can reach the describer deadline before the wall-time gRPC describe returns.
+            pending.Unblock();
+            runtime.GrabEdgeEvent<TEvController::TEvDescribeReplicationResult>(env.GetSender());
+        }
         const auto& stats = *pending.front()->Get()->Result;
         UNIT_ASSERT_VALUES_EQUAL(stats.size(), 1);
         UNIT_ASSERT(std::get<TEvPrivate::TEvDescribeTargetsResult::TTopicLagMs>(stats.begin()->second).has_value());

@@ -1127,8 +1127,9 @@ message TEvGetLockChangeRecords {
 
 message TEvLockChangeRecords {
     enum EStatus {
-        OK = 0;
-        WRONG_SHARD_STATE = 1;
+        UNKNOWN = 0;
+        OK = 1;
+        WRONG_SHARD_STATE = 2;
     }
 
     optional EStatus Status = 1;

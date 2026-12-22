@@ -1955,7 +1955,7 @@ Y_UNIT_TEST_SUITE(DataShardReplication) {
         UNIT_ASSERT_VALUES_EQUAL(JoinSeq(",", transferredKeys), "5");
     }
 
-    Y_UNIT_TEST(ShouldRetryLockChangeRecordsRequestWhenSourceIsNotReady) {
+    Y_UNIT_TEST_TWIN(ShouldRetryLockChangeRecordsRequestWhenSourceIsNotReady, UnknownStatus) {
         // given
         TAsyncIndexReplicaEnv env;
         ApplyChanges(env.Server, env.Shard, env.TableId, "source", {
@@ -1968,7 +1968,11 @@ Y_UNIT_TEST_SUITE(DataShardReplication) {
             auto& reply = ev->Get()->Record;
             if (!rejected) {
                 rejected = true;
-                reply.SetStatus(NKikimrTxDataShard::TEvLockChangeRecords::WRONG_SHARD_STATE);
+                if (UnknownStatus) {
+                    reply.ClearStatus();
+                } else {
+                    reply.SetStatus(NKikimrTxDataShard::TEvLockChangeRecords::WRONG_SHARD_STATE);
+                }
                 reply.ClearPage();
             }
             for (const auto& record : reply.GetPage().GetRecords()) {

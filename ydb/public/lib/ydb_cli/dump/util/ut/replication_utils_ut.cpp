@@ -98,6 +98,30 @@ $mapper = ($msg) -> {
         UNIT_ASSERT_STRING_CONTAINS(issues.ToString(), "Expected a CREATE statement");
         UNIT_ASSERT_VALUES_EQUAL(query, original);
     }
+
+    Y_UNIT_TEST(DatabaseRestoreRelocatesReplicationAndTransferSecrets) {
+        const TString headers = "-- database: \"/old\"\n-- backup root: \"/old/archive\"\n";
+        const TString options = " WITH (\n  TOKEN_SECRET_PATH = '/old/credential'\n);";
+        TString replication = headers + "CREATE ASYNC REPLICATION copy FOR `/old/archive/src` AS `/old/archive/dst`" + options;
+        NYql::TIssues issues;
+        UNIT_ASSERT_C(RewriteCreateAsyncReplicationQuery(replication, "/new", "/new/replica", issues), issues.ToString());
+        UNIT_ASSERT_STRING_CONTAINS(replication, "CREATE ASYNC REPLICATION `/new/replica` FOR `/new/src` AS `/new/dst`");
+        UNIT_ASSERT_STRING_CONTAINS(replication, "TOKEN_SECRET_PATH = '/new/credential'");
+
+        TString transfer = headers + "CREATE TRANSFER copy FROM `/old/archive/input` TO `/old/archive/out` USING $map" + options;
+        UNIT_ASSERT_C(RewriteCreateTransferQuery(transfer, "/new", "/new/transfer", issues), issues.ToString());
+        UNIT_ASSERT_STRING_CONTAINS(transfer, "CREATE TRANSFER `/new/transfer` FROM `/new/input` TO `/new/out` USING $map");
+        UNIT_ASSERT_STRING_CONTAINS(transfer, "TOKEN_SECRET_PATH = '/new/credential'");
+    }
+
+    Y_UNIT_TEST(InvalidReplicationSourcePreservesOriginalDdl) {
+        const TString original = R"(CREATE ASYNC REPLICATION copy FOR `src/\xzz` AS dst WITH (CONSISTENCY_LEVEL = 'row');)";
+        auto sql = original;
+        NYql::TIssues issues;
+        UNIT_ASSERT(!RewriteCreateAsyncReplicationQueryNoSecrets(sql, "/db", "/db/dst", "/db/dst/copy", issues));
+        UNIT_ASSERT_STRING_CONTAINS(issues.ToString(), "Invalid quoted identifier");
+        UNIT_ASSERT_VALUES_EQUAL(sql, original);
+    }
 }
 
 }

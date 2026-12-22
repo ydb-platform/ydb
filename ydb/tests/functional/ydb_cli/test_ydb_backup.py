@@ -2513,6 +2513,8 @@ class TestStreamingQueryPathRestore(BaseCliTestWithDatabase):
     @classmethod
     def get_cluster_configurator(cls):
         return KikimrConfigGenerator(
+            extra_grpc_services=["replication"],
+            table_service_config={"bindings_mode": "BM_DROP"},
             extra_feature_flags=[
                 "enable_external_data_sources",
                 "enable_streaming_queries",
@@ -2548,6 +2550,69 @@ class TestStreamingQueryPathRestore(BaseCliTestWithDatabase):
         assert separator and body.endswith("\nEND DO;\n"), sql
         assert "RUN" not in header
         return body.removesuffix("\nEND DO;\n")
+
+    def test_replace_preserves_query_when_replication_depends_on_table(self, tmp_path):
+        source = "/Root/replace_guard"
+        self.driver.scheme_client.make_directory(source)
+        for topic in ("input", "output"):
+            self.driver.topic_client.create_topic(path=f"{source}/{topic}")
+
+        with ydb.QuerySessionPool(self.driver, size=1) as pool:
+            pool.execute_with_retries(f"CREATE TABLE `{source}/t` (k Uint64, PRIMARY KEY (k));")
+            self.create_query(
+                pool, path=f"{source}/q", body=f"INSERT INTO `{source}/output` SELECT * FROM `{source}/input`;"
+            )
+            archive = tmp_path / "archive"
+            self.dump(source, archive)
+            assert (archive / "q" / "create_streaming_query.sql").is_file()
+            pool.execute_with_retries(f"""
+                CREATE ASYNC REPLICATION `{source}/replication`
+                FOR `{source}/t` AS `/Root/replica`
+                WITH (CONNECTION_STRING = '{self.grpc_endpoint()}/?database=/Root');
+            """)
+
+            rejected = self.restore(archive, source, options=("--replace",), check_exit_code=False)
+            assert rejected.exit_code != 0
+            expected = f"Cannot replace the table: {source}/t, because the replication: {source}/replication depends on it."
+            assert expected in rejected.stderr, rejected.stderr
+            assert {entry.name for entry in self.driver.scheme_client.list_directory(source).children} == {
+                "input", "output", "q", "replication", "t",
+            }
+
+    def test_relocated_view_preserves_implicit_table_alias(self, tmp_path):
+        destination = "/Root/alias_dst"
+        self.driver.scheme_client.make_directory(destination)
+        with ydb.QuerySessionPool(self.driver, size=1) as pool:
+            for directory, key in (("/Root", 1), (destination, 2)):
+                pool.execute_with_retries(f"CREATE TABLE `{directory}/t` (k Uint32, PRIMARY KEY (k));")
+                pool.execute_with_retries(f"UPSERT INTO `{directory}/t` (k) VALUES ({key}u);")
+            pool.execute_with_retries("CREATE VIEW v_alias WITH security_invoker = TRUE AS SELECT t.k FROM t;")
+
+            archive = tmp_path / "view"
+            self.dump("/Root/v_alias", archive)
+            self.restore(archive, destination)
+            rows = pool.execute_with_retries(f"SELECT k FROM `{destination}/v_alias`;")[0].rows
+            assert [row.k for row in rows] == [2]
+
+    def test_relocated_bindings_read_destination_topic(self, tmp_path):
+        source = "/Root/bindings_source"
+        destination = "/Root/bindings_destination"
+        self.driver.scheme_client.make_directory(source)
+        self.driver.topic_client.create_topic(path=f"{source}/input")
+        self.driver.topic_client.create_topic(path=f"{source}/output", consumers=["verify"])
+        with ydb.QuerySessionPool(self.driver, size=1) as pool:
+            self.create_query(
+                pool, path=f"{source}/q", body=f"INSERT INTO `{source}/output` SELECT * FROM bindings.`{source}/input`;"
+            )
+            archive = tmp_path / "topics"
+            self.dump(source, archive)
+            self.restore(archive, destination)
+            for directory, message in ((source, "source"), (destination, "destination")):
+                with self.driver.topic_client.writer(topic=f"{directory}/input") as writer:
+                    writer.write_with_ack(messages=message, timeout=30)
+            pool.execute_with_retries(f"ALTER STREAMING QUERY `{destination}/q` SET (RUN = TRUE, READ_FROM = EARLIEST);")
+            with self.driver.topic_client.reader(topic=f"{destination}/output", consumer="verify") as reader:
+                assert reader.receive_message(timeout=60).data == b"destination"
 
     def test_nested_directories(self, tmp_path):
         src = "/Root/source/nested"
@@ -2931,6 +2996,38 @@ class TestStreamingQueryPathRestore(BaseCliTestWithDatabase):
             "INSERT INTO `output` SELECT * FROM `input`;\nEND DEFINE;\nDO $copy();\nEND DO;",
             error="not allowed to be used in actions or subqueries",
         )
+
+    def test_view_retry_precedes_streaming_query_creation(self, tmp_path):
+        source = "/Root/archive_order"
+        target = "/Root/restored_order"
+        self.driver.scheme_client.make_directory(path=source)
+        self.driver.scheme_client.make_directory(path=target)
+        for topic in ("input", "output"):
+            self.driver.topic_client.create_topic(path=f"{source}/{topic}")
+
+        with ydb.QuerySessionPool(self.driver, size=1) as pool:
+            pool.execute_with_retries(query=f"CREATE TABLE `{source}/data` (k Uint64, PRIMARY KEY (k));")
+            pool.execute_with_retries(query=f"""
+                CREATE VIEW `{source}/v` WITH security_invoker = TRUE AS SELECT k FROM `{source}/data`;
+            """)
+            self.create_query(
+                pool, path=f"{source}/q", body=f"INSERT INTO `{source}/output` SELECT * FROM `{source}/input`;"
+            )
+            archive = tmp_path / "archive"
+            self.execute_ydb_cli_command(
+                args=["tools", "dump", "--scheme-only", "--exclude", f"{source}/data$", "-p", source, "-o", str(archive)]
+            )
+            rejected = self.restore(archive, target, options=("--save-partial-result",), check_exit_code=False)
+            assert rejected.exit_code != 0
+            assert f"{target}/data" in rejected.stderr, rejected.stderr
+            assert {entry.name for entry in self.driver.scheme_client.list_directory(path=target).children} == {
+                "input", "output",
+            }
+
+            pool.execute_with_retries(query=f"CREATE TABLE `{target}/data` (k Uint64, PRIMARY KEY (k));")
+            self.restore(archive, target, options=("--replace",))
+            names = {entry.name for entry in self.driver.scheme_client.list_directory(path=target).children}
+            assert {"v", "q"} <= names
 
 
 class TestRestoreExternalDataSource(BaseTestBackupInFiles):

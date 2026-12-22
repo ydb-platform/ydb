@@ -1,5 +1,6 @@
 #include "schemeshard_path.h"
 
+#include "schemeshard_cdc_stream_common.h"
 #include "schemeshard_system_names.h"
 #include "schemeshard_impl.h"
 
@@ -10,6 +11,7 @@
 #include <ydb/library/actors/core/log.h>
 #include <ydb/library/naming_conventions/scheme_object_names.h>
 
+#include <util/generic/algorithm.h>
 #include <util/string/join.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::FLAT_TX_SCHEMESHARD
@@ -422,6 +424,53 @@ const TPath::TChecker& TPath::TChecker::NotReadOnlyColumnTable(EStatus status) c
 
     return Fail(status, TStringBuilder() << "path is a read-only copy column table; only Copy and Drop are allowed"
         << " (" << BasicPathInfo(Path.Base()) << ")");
+}
+
+const TPath::TChecker& TPath::TChecker::CanCreateCdcStream(const TCdcStreamAccess& access) const {
+    if (Failed) {
+        return *this;
+    }
+
+    if (!access.ExpectedOwner) {
+        if (access.Internal && Path.IsImportingReplica()) {
+            return *this;
+        }
+        return NotAsyncReplicaTable();
+    }
+
+    if (!access.Internal || !access.Disabled) {
+        return Fail(EStatus::StatusPreconditionFailed, "Replication requires an internal disabled changefeed");
+    }
+
+    if (!Path.IsCommonSensePath()) {
+        return Fail(EStatus::StatusPreconditionFailed, "Replication requires a standalone table");
+    }
+
+    const auto table = Path.SS->Tables.find(Path.Base()->PathId);
+    if (table == Path.SS->Tables.end()) {
+        return Fail(EStatus::StatusPreconditionFailed, "Replica table metadata is missing");
+    }
+
+    const auto& expected = *access.ExpectedOwner;
+    const auto& config = table->second->ReplicationConfig();
+    const bool owned = config.HasOwnerPathId() && TPathId::FromProto(config.GetOwnerPathId()) == expected;
+    const bool validOwner = expected && expected.OwnerId && expected.LocalPathId;
+    if (!validOwner || !owned) {
+        return Fail(EStatus::StatusPreconditionFailed, "Changefeed replication owner mismatch");
+    }
+
+    using TConfig = NKikimrSchemeOp::TTableReplicationConfig;
+    const bool importing = EqualToOneOf(config.GetImportState(), TConfig::WAITING_IMPORT, TConfig::IMPORTING);
+    if (config.GetMode() != TConfig::REPLICATION_MODE_READ_ONLY || importing) {
+        return Fail(EStatus::StatusPreconditionFailed, "Changefeed requires a read-only replica outside import");
+    }
+
+    const auto level = config.GetConsistencyLevel();
+    if (!EqualToOneOf(level, TConfig::CONSISTENCY_LEVEL_ROW, TConfig::CONSISTENCY_LEVEL_GLOBAL)) {
+        return Fail(EStatus::StatusPreconditionFailed, "Unknown replica consistency level");
+    }
+
+    return *this;
 }
 
 const TPath::TChecker& TPath::TChecker::NotAsyncReplicaTable(EStatus status) const {
@@ -1930,13 +1979,24 @@ bool TPath::IsTestShardSet() const {
     return Base()->IsTestShardSet();
 }
 
+bool TPath::IsUserDirectory() const {
+    if (!IsResolved() || !Base()->IsDirectory() || Base()->IsDomainRoot() || !IsCommonSensePath()) {
+        return false;
+    }
+    for (auto it = Elements.rbegin(); it != Elements.rend() && !(*it)->IsDomainRoot(); ++it) {
+        if (NNaming::IsInternalName((*it)->Name)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool TPath::IsSupportedInExports(bool allowDirectories) const {
     Y_ABORT_UNLESS(IsResolved());
 
     switch (Base()->PathType) {
         case NKikimrSchemeOp::EPathTypeDir:
-            return allowDirectories && !Base()->IsRoot()
-                && IsCommonSensePath() && !NNaming::IsInternalName(Base()->Name);
+            return allowDirectories && IsUserDirectory();
         case NKikimrSchemeOp::EPathTypeView:
             return AppData()->FeatureFlags.GetEnableViewExport();
         case NKikimrSchemeOp::EPathTypeColumnTable:

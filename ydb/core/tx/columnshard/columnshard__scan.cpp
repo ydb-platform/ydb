@@ -6,7 +6,6 @@
 #include "engines/reader/transaction/tx_internal_scan.h"
 #include "engines/reader/transaction/tx_scan.h"
 
-#include <ydb/core/base/appdata_fwd.h>
 #include <ydb/core/kqp/common/events/scan.h>
 #include <ydb/core/protos/kqp.pb.h>
 
@@ -39,6 +38,11 @@ void TColumnShard::Handle(TEvDataShard::TEvKqpScan::TPtr& ev, const TActorContex
             TabletID(), ev->Sender, record.GetGeneration(), record.GetTablePath(), "invalid scan snapshot", readVersion.DebugString(), ctx);
         return;
     }
+    if (record.HasLockTxId() && record.RangesSize() == 0) {
+        NOlap::NReader::SendScanError(TabletID(), ev->Sender, record.GetGeneration(), record.GetTablePath(), "missing key range",
+            "a locking scan requires at least one key range", ctx);
+        return;
+    }
 
     YDB_LOG_DEBUG("EvScan at tablet",
         {"txId", txId},
@@ -51,7 +55,7 @@ void TColumnShard::Handle(TEvDataShard::TEvKqpScan::TPtr& ev, const TActorContex
     // A copy has frozen data, but its path may be dropped by the requested snapshot.
     const auto& requiredSnapshot = std::max(requestedSnapshot, readVersion);
     if (!ScanGate.PassReadableSnapshot(ev, requiredSnapshot, maxReadVersion)) {
-        WaitPlanStep(requiredSnapshot.GetPlanStep());
+        WaitForScanPlanStep(requiredSnapshot.GetPlanStep());
         return;
     }
 
@@ -67,8 +71,6 @@ void TColumnShard::Handle(TEvDataShard::TEvKqpScan::TPtr& ev, const TActorContex
     }
 
     SnapshotOrdering.OnScanAdmitted(readVersion);
-    ScanTxInFlight.insert({ txId, TAppData::TimeProvider->Now() });
-    Counters.GetTabletCounters()->SetCounter(COUNTER_SCAN_IN_FLY, ScanTxInFlight.size());
     Execute(new NOlap::NReader::TTxScan(this, ev, std::move(target)), ctx);
 }
 
@@ -76,7 +78,7 @@ void TColumnShard::Handle(TEvColumnShard::TEvInternalScan::TPtr& ev, const TActo
     const auto& request = *ev->Get();
     const auto& readSnapshot = request.GetSnapshot();
     if (!ScanGate.PassReadableSnapshot(ev, readSnapshot, SnapshotOrdering.GetMaxAllowedScanSnapshot(*ProgressTxController))) {
-        WaitPlanStep(readSnapshot.GetPlanStep());
+        WaitForScanPlanStep(readSnapshot.GetPlanStep());
         return;
     }
     NOlap::NReader::TScanTarget target{ readSnapshot,

@@ -222,7 +222,6 @@ public:
 
     TIssues Issues() const;
     TIssues CompletedIssues() const;
-    void FinalizeIssues();
 
     void Print(IOutputStream* exprOut, IOutputStream* planOut, bool cleanPlan = false);
 
@@ -314,6 +313,16 @@ public:
     void SetAuthenticatedUser(const TString& user) {
         Y_ENSURE(!TypeCtx_, "TypeCtx_ already created");
         OperationOptions_.AuthenticatedUser = user;
+    }
+
+    void SetIsAgent(bool isAgent) {
+        Y_ENSURE(!TypeCtx_, "TypeCtx_ already created");
+        OperationOptions_.IsAgent = isAgent;
+    }
+
+    void SetAgentOwner(const TString& owner) {
+        Y_ENSURE(!TypeCtx_, "TypeCtx_ already created");
+        OperationOptions_.AgentOwner = owner;
     }
 
     void SetOperationId(const TString& id) {
@@ -424,6 +433,7 @@ private:
     TTypeAnnotationContextPtr GetAnnotationContext() const;
     TTypeAnnotationContextPtr ProvideAnnotationContext(const TString& username);
     bool CollectUsedClusters();
+    void ApplyParameters(const NYT::TNode& node);
     bool CheckParameters();
     bool ValidateLangVersion();
 
@@ -525,7 +535,6 @@ private:
     TMaybe<TString> LineageStr_;
 
     TQContext QContext_;
-    TIssues FinalIssues_;
     TMaybe<TIssue> ParametersIssue_;
     bool EnableLineage_ = false;
     bool FuzzUntypedLambda_ = false;

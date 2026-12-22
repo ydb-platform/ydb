@@ -161,7 +161,6 @@ class TExportRPC: public TRpcOperationRequestActor<TDerived, TEvRequest, true>, 
     struct TExportItemInfo {
         TString Destination;
         bool Resolved = false;
-        bool DestinationInherited = false;
         Ydb::Scheme::Entry::Type ExpectedType = Ydb::Scheme::Entry::TYPE_UNSPECIFIED;
     };
 
@@ -252,6 +251,7 @@ class TExportRPC: public TRpcOperationRequestActor<TDerived, TEvRequest, true>, 
 
         if constexpr (TTraits::HasSourcePath) {
             TTraits::SetSourcePath(exportSettings, CommonSourcePath);
+            exportSettings->set_explicit_items(ExplicitItems);
         }
 
         if constexpr (IsFsExport) {
@@ -264,7 +264,6 @@ class TExportRPC: public TRpcOperationRequestActor<TDerived, TEvRequest, true>, 
             item->set_source_path(sourcePath);
             TTraits::SetDestination(item, info.Destination);
             if constexpr (IsS3Export || IsFsExport) {
-                item->set_destination_inherited(info.DestinationInherited);
                 item->set_expected_type(info.ExpectedType);
             }
         }
@@ -294,18 +293,15 @@ class TExportRPC: public TRpcOperationRequestActor<TDerived, TEvRequest, true>, 
             TExportItemInfo info{.Destination = TTraits::GetDestination(item)};
             if constexpr (IsS3Export || IsFsExport) {
                 if (ExplicitItems) {
-                    info.DestinationInherited = item.destination_inherited();
                     info.ExpectedType = item.expected_type();
                 }
             }
             auto [it, inserted] = ExportItems.try_emplace(fullPath, info);
             if (!inserted) {
                 if constexpr (IsS3Export || IsFsExport) {
-                    auto& existing = it->second;
+                    const auto& existing = it->second;
                     if ((ExplicitItems || AppData()->FeatureFlags.GetEnableRelativePaths())
                         && existing.Destination == info.Destination && existing.ExpectedType == info.ExpectedType) {
-                        // An explicit binding wins even if a parent was listed first.
-                        existing.DestinationInherited &= info.DestinationInherited;
                         continue;
                     }
                 }
@@ -528,7 +524,7 @@ class TExportRPC: public TRpcOperationRequestActor<TDerived, TEvRequest, true>, 
                     continue;
                 }
                 if constexpr (DoesExportTypeSupportSecrets()) {
-                    if (kind == NSchemeCache::TSchemeCacheNavigate::KindSecret && this->GetProtoRequest()->settings().no_secrets()) {
+                    if (kind == NSchemeCache::TSchemeCacheNavigate::KindSecret && this->GetProtoRequest()->settings().exclude_secrets()) {
                         ExportItems.erase(it);
                         continue;
                     }
@@ -571,7 +567,7 @@ class TExportRPC: public TRpcOperationRequestActor<TDerived, TEvRequest, true>, 
                 }
                 for (const NSchemeCache::TSchemeCacheNavigate::TListNodeEntry::TChild& child : entry.ListNodeEntry->Children) {
                     const NSchemeCache::TSchemeCacheNavigate::EKind kind = child.Kind;
-                    if (isRoot && kind == NSchemeCache::TSchemeCacheNavigate::KindPath) {
+                    if ((isRoot || DirectoryExportEnabled) && kind == NSchemeCache::TSchemeCacheNavigate::KindPath) {
                         // Skip children that we don't want to export
                         if (NNaming::IsInternalName(child.Name)) {
                             continue;
@@ -582,7 +578,7 @@ class TExportRPC: public TRpcOperationRequestActor<TDerived, TEvRequest, true>, 
                     if (directory.Destination) {
                         destination = TStringBuilder() << directory.Destination << "/" << child.Name;
                     }
-                    TExportItemInfo childInfo{.Destination = destination, .DestinationInherited = !destination.empty()};
+                    TExportItemInfo childInfo{.Destination = std::move(destination)};
                     if (IsLikeDirectory(kind)) {
                         DirectoryItems.try_emplace(childPath, std::move(childInfo));
                     } else if (!IsExcludedFromExport(childPath)) {

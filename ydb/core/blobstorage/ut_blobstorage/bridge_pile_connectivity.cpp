@@ -103,8 +103,8 @@ Y_UNIT_TEST_SUITE(BridgePileConnectivity) {
         CheckPile(report, 0, 0, false, true, true);
         CheckPile(report, 1, 8, true, true, true);
         const auto edge = env.Runtime->AllocateEdgeActor(9, __FILE__, __LINE__);
-        env.Runtime->Send(new IEventHandle(MakeBlobStorageNodeWardenID(9), edge,
-            new TEvNodeWardenQueryStorageConfig(false)), 9);
+        env.Runtime->Send(IEventHandle::Create(MakeBlobStorageNodeWardenID(9), edge,
+            NActors::NewEvent<TEvNodeWardenQueryStorageConfig>(false)), 9);
         const auto local = env.WaitForEdgeActorEvent<TEvNodeWardenStorageConfig>(edge, false,
             env.Runtime->GetClock() + TDuration::Seconds(5));
         UNIT_ASSERT(local && local->Get()->Config);
@@ -146,8 +146,8 @@ Y_UNIT_TEST_SUITE(BridgePileConnectivity) {
         for (ui32 id = 1; id <= 8; ++id) {
             WaitUntil(env, [&] {
                 const auto edge = env.Runtime->AllocateEdgeActor(id, __FILE__, __LINE__);
-                env.Runtime->Send(new IEventHandle(MakeBlobStorageNodeWardenID(id), edge,
-                    new TEvNodeWardenQueryStorageConfig(false)), id);
+                env.Runtime->Send(IEventHandle::Create(MakeBlobStorageNodeWardenID(id), edge,
+                    NActors::NewEvent<TEvNodeWardenQueryStorageConfig>(false)), id);
                 const auto local = env.WaitForEdgeActorEvent<TEvNodeWardenStorageConfig>(edge, true,
                     env.Runtime->GetClock() + TDuration::Seconds(5));
                 UNIT_ASSERT(local && local->Get()->Config);
@@ -212,7 +212,7 @@ Y_UNIT_TEST_SUITE(BridgePileConnectivity) {
         next->CopyFrom(config.GetClusterState());
         next->SetGeneration(next->GetGeneration() + 1);
         next->SetPerPileState(1, TState::DISCONNECTED);
-        env.Runtime->Send(new IEventHandle(MakeBlobStorageNodeWardenID(root), edge, request.release()), root);
+        env.Runtime->Send(IEventHandle::Create(MakeBlobStorageNodeWardenID(root), edge, request.release()), root);
         WaitUntil(env, [&] { return propositionHeld; }, "configuration proposition held", TDuration::MilliSeconds(1), 30000);
         const auto response = InvokeDistconf(env, [](auto& query) {
             query.MutableQueryPileConnectivity();

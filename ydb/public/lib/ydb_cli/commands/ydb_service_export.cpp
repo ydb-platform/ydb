@@ -34,15 +34,13 @@ namespace {
         return entry.Type == NScheme::ESchemeEntryType::Table;
     }
 
-    bool FilterAllSupportedSchemeObjects(const NScheme::TSchemeEntry& entry) {
-        if (entry.Type == NScheme::ESchemeEntryType::Directory) {
-            return !IsInternalDir(entry);
-        }
+    bool FilterLegacyExportItems(const NScheme::TSchemeEntry& entry) {
         return IsIn({
             NScheme::ESchemeEntryType::Table,
             NScheme::ESchemeEntryType::ColumnTable,
             NScheme::ESchemeEntryType::View,
             NScheme::ESchemeEntryType::Topic,
+            NScheme::ESchemeEntryType::CoordinationNode,
             NScheme::ESchemeEntryType::ExternalDataSource,
         }, entry.Type);
     }
@@ -100,7 +98,12 @@ namespace {
         if constexpr (isYt) {
             listSettings.Filter(FilterTables);
         } else {
-            listSettings.Filter(FilterAllSupportedSchemeObjects);
+            listSettings.Filter([](const NScheme::TSchemeEntry& entry) {
+                using EType = NScheme::ESchemeEntryType;
+                return FilterLegacyExportItems(entry)
+                    || (entry.Type == EType::Directory && !IsInternalDir(entry))
+                    || IsIn({EType::Replication, EType::Transfer, EType::ExternalTable, EType::Secret}, entry.Type);
+            });
             listSettings.ListDirectorySettings_.Header({{YDB_CLIENT_CAPABILITIES, YDB_CLIENT_CAPABILITY_EXPLICIT_EXPORT_ITEMS}});
         }
 
@@ -126,6 +129,9 @@ namespace {
             // The explicit RPC checks attributes while resolving the selected
             // entries. Legacy exports still require client-side table filtering.
             if (!explicitItems.value_or(false)) {
+                if constexpr (!isYt) {
+                    std::erase_if(listing.Entries, [](const auto& entry) { return !FilterLegacyExportItems(entry); });
+                }
                 const auto status = tableClient.RetryOperationSync([&listing](NTable::TSession session) {
                     return FilterNotExportableTables(session, listing.Entries);
                 });
@@ -134,7 +140,7 @@ namespace {
 
             for (const auto& entry : listing.Entries) {
                 if (entry.Type == NScheme::ESchemeEntryType::Directory
-                    && (!explicitItems.value_or(false) || entry.Name == database || entry.Name == ".")) {
+                    && (entry.Name == database || entry.Name == ".")) {
                     continue;
                 }
                 typename TSettings::TItem expanded{.Src = entry.Name, .Dst = {}};
@@ -146,7 +152,6 @@ namespace {
                 if constexpr (!isYt) {
                     if (*explicitItems) {
                         expanded.ExpectedType = entry.Type;
-                        expanded.DestinationInherited = !expanded.Dst.empty() && TStringBuf(entry.Name) != src;
                     }
                 }
                 settings.AppendItem(std::move(expanded));

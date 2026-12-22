@@ -194,6 +194,10 @@ bool IsSupportedObject(TStringBuf fileName) {
     return fileName == NDump::NFiles::TableScheme().FileName
         || fileName == NDump::NFiles::CreateView().FileName
         || fileName == NDump::NFiles::CreateTopic().FileName
+        || fileName == NDump::NFiles::CreateCoordinationNode().FileName
+        || fileName == NDump::NFiles::CreateAsyncReplication().FileName
+        || fileName == NDump::NFiles::CreateTransfer().FileName
+        || fileName == NDump::NFiles::CreateExternalTable().FileName
         || fileName == NDump::NFiles::CreateExternalDataSource().FileName;
 }
 
@@ -250,10 +254,16 @@ void TCommandImportBase::FillItemsFromItemParam(NImport::TImportFromS3Settings& 
             // prefixes so a later scheme.pb never yields a duplicate object.
             enum class EMarker { Metadata, Scheme };
             TMap<TString, EMarker> objects;
+            const TString mappingKey = item.Source + "SchemaMapping/mapping.json";
+            bool hasMapping = false;
             do {
                 auto listResult = s3Client->ListObjectKeys(item.Source, token);
                 token = listResult.NextToken;
                 for (TStringBuf key : listResult.Keys) {
+                    if (key == mappingKey) {
+                        hasMapping = true;
+                        continue;
+                    }
                     const TStringBuf fileName = key.RNextTok('/');
                     if (IsSupportedObject(fileName)) {
                         objects[TString(key)] = EMarker::Scheme;
@@ -284,7 +294,10 @@ void TCommandImportBase::FillItemsFromItemParam(NImport::TImportFromS3Settings& 
                 } else if (!s3Client->IsDirectoryBackup(key + "/metadata.json")) {
                     continue;
                 }
-                const TString destination = key.size() < item.Source.size()
+                // The backup metadata occupies metadata.json at the root.
+                // Its selected directory is stored alongside the schema mapping.
+                const bool root = hasMapping && marker == EMarker::Metadata && key == item.Source + "SchemaMapping/root";
+                const TString destination = root || key.size() < item.Source.size()
                     ? NormalizePath(item.Destination)
                     : item.Destination + key.substr(item.Source.size());
                 settings.AppendItem({key, destination});

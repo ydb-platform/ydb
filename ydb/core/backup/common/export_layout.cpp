@@ -3,9 +3,7 @@
 #include "checksum.h"
 #include "metadata.h"
 
-#include <util/generic/algorithm.h>
 #include <util/generic/map.h>
-#include <util/generic/set.h>
 #include <util/string/builder.h>
 
 namespace NKikimr::NBackup {
@@ -23,16 +21,7 @@ TString ExportFileName(const TString& name, bool encrypted) {
     return encrypted ? name + ".enc" : name;
 }
 
-bool ResolveExportPrefixes(TVector<TExportObjectPrefix>& items, const TExportLayout& layout, TString& error) {
-    TSet<TString> topLevelNames;
-    for (const auto& item : items) {
-        topLevelNames.emplace(TStringBuf(item.Prefix).Before('/'));
-    }
-    TString fallback = ".ydb-objects";
-    while (topLevelNames.contains(fallback)) {
-        fallback += '_';
-    }
-
+bool ValidateExportPrefixes(const TVector<TExportObjectPrefix>& items, const TExportLayout& layout, TString& error) {
     TMap<TString, TString> occupied;
     if (layout.WriteSchemaMapping) {
         occupied.emplace("SchemaMapping", "export metadata");
@@ -55,62 +44,31 @@ bool ResolveExportPrefixes(TVector<TExportObjectPrefix>& items, const TExportLay
         const auto it = occupied.lower_bound(childPrefix);
         return it != occupied.end() && it->first.StartsWith(childPrefix) ? &it->second : nullptr;
     };
-    const auto metadataFiles = GetExportMetadataFiles(layout.Permissions);
-    const auto objectPaths = [&](const TExportObjectPrefix& item) {
-        TVector<TString> paths;
+    for (const auto& item : items) {
         // The S3 client drops empty URI segments when serializing the object key.
         const TString prefix = layout.IsS3 ? NormalizeItemPath(item.Prefix) : item.Prefix;
-        if (item.Directory) {
-            for (const auto& file : metadataFiles) {
-                const TString path = TStringBuilder() << prefix << '/' << file.Name;
-                paths.push_back(ExportFileName(path, layout.Encrypted));
-                if (layout.Checksums) {
-                    paths.push_back(ChecksumKey(path));
-                }
-            }
-        } else {
-            paths.push_back(prefix);
+        if (prefix.empty()) {
+            error = TStringBuilder() << "Destination for " << item.SourcePath << " resolves to the backup root";
+            return false;
         }
-        return paths;
-    };
-
-    // Reserve user-supplied destinations first. Resolve ties by source path,
-    // independently of the order in which the scheme cache returned children.
-    TVector<TExportObjectPrefix*> order;
-    order.reserve(items.size());
-    for (auto& item : items) {
-        order.push_back(&item);
-    }
-    Sort(order, [](const auto* lhs, const auto* rhs) {
-        return lhs->Explicit != rhs->Explicit ? lhs->Explicit : lhs->SourcePath < rhs->SourcePath;
-    });
-
-    size_t fallbackId = 0;
-    for (auto* object : order) {
-        auto& item = *object;
-        auto paths = objectPaths(item);
-        const TString* owner = nullptr;
-        const TString* conflictingPath = nullptr;
-        for (const auto& path : paths) {
-            if ((owner = conflict(path))) {
-                conflictingPath = &path;
-                break;
-            }
-        }
-        if (owner || item.Prefix.empty()) {
-            if (item.Explicit || !layout.WriteSchemaMapping) {
+        const auto reserve = [&](const TString& path) {
+            if (const auto* owner = conflict(path)) {
                 error = TStringBuilder() << "Export destination for " << item.SourcePath
-                    << " conflicts with " << (owner ? *owner : TString("the backup root"));
-                if (conflictingPath) {
-                    error += TStringBuilder() << " at " << *conflictingPath;
-                }
+                    << " conflicts with " << *owner << " at " << path;
                 return false;
             }
-            item.Prefix = TStringBuilder() << fallback << '/' << ++fallbackId;
-            paths = objectPaths(item);
-        }
-        for (auto& path : paths) {
-            occupied.emplace(std::move(path), item.SourcePath);
+            occupied.emplace(path, item.SourcePath);
+            return true;
+        };
+        if (item.Directory) {
+            for (const auto& file : GetExportMetadataFiles(layout.Permissions)) {
+                const TString path = TStringBuilder() << prefix << '/' << file.Name;
+                if (!reserve(ExportFileName(path, layout.Encrypted)) || (layout.Checksums && !reserve(ChecksumKey(path)))) {
+                    return false;
+                }
+            }
+        } else if (!reserve(prefix)) {
+            return false;
         }
     }
     return true;

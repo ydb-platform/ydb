@@ -496,8 +496,13 @@ Y_UNIT_TEST_SUITE(KqpSort) {
         }
     }
 
-    Y_UNIT_TEST(TopSortExprPk) {
-        TKikimrRunner kikimr;
+    Y_UNIT_TEST_TWIN(TopSortExprPk, NewRbo) {
+        NKikimrConfig::TAppConfig app;
+        auto* config = app.MutableTableServiceConfig();
+        config->SetEnableNewRBO(NewRbo);
+        config->SetEnableFallbackOnRowTables(false);
+        config->SetEnableFallbackToYqlOptimizer(false);
+        auto kikimr = DefaultKikimrRunner({}, app);
         auto db = kikimr.GetTableClient();
         auto session = db.CreateSession().GetValueSync().GetSession();
 
@@ -533,8 +538,10 @@ Y_UNIT_TEST_SUITE(KqpSort) {
                     .Build()
                 .Build();
 
-            auto result = session.ExecuteDataQuery(query, TTxControl::BeginTx().CommitTx(), params).ExtractValueSync();
-            UNIT_ASSERT(result.IsSuccess());
+            auto result = session.ExecuteDataQuery(query, TTxControl::BeginTx().CommitTx(), params,
+                TExecDataQuerySettings().CollectQueryStats(ECollectQueryStatsMode::Basic)).ExtractValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            AssertTableReads(result, "/Root/EightShard", 8);
 
             CompareYson(R"([
                 [[1];[401u];["Value1"]];

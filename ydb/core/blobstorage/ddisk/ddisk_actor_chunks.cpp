@@ -107,15 +107,16 @@ namespace NKikimr::NDDisk {
 
     void TDDiskActor::Handle(TEvPrivate::TEvDeallocatePersistentBufferChunk::TPtr ev) {
         auto chunkIdx = ev->Get()->ChunkIdx;
-        auto it = std::find(PersistentBufferChunks.begin(), PersistentBufferChunks.end(), chunkIdx);
+        auto it = std::ranges::find(PersistentBufferChunks, chunkIdx, &TPersistentBufferChunk::ChunkIdx);
         Y_DEBUG_ABORT_UNLESS(it != PersistentBufferChunks.end());
         PersistentBufferChunks.erase(it);
+        PersistentBufferWriteSequence = Max(PersistentBufferWriteSequence, ev->Get()->WriteSequence);
         auto ticket = std::make_shared<TLogTicket>();
         IssuePDiskLogRecord(TLogSignature::SignaturePersistentBufferChunkMap, 0,
             CreatePersistentBufferChunkMapSnapshot(), &PersistentBufferChunkMapSnapshotLsn,
             {chunkIdx}, ticket);
         if (co_await WaitForLog(ticket)) {
-            Send(PersistentBufferActorId, new TEvPrivate::TEvDeallocatePersistentBufferChunkResult(chunkIdx));
+            Send(PersistentBufferActorId, NActors::NewEvent<TEvPrivate::TEvDeallocatePersistentBufferChunkResult>(chunkIdx));
             --*Counters.Chunks.ChunksOwned;
         }
     }
@@ -132,7 +133,7 @@ namespace NKikimr::NDDisk {
         const ui64 cookie = NActors::AllocateWaitCookie();
         Y_ABORT_UNLESS(!ReservationCookie);
         ReservationCookie = cookie;
-        auto request = std::make_unique<NPDisk::TEvChunkReserve>(PDiskParams->Owner,
+        auto request = NActors::MakeEventUnique<NPDisk::TEvChunkReserve>(PDiskParams->Owner,
             PDiskParams->OwnerRound, count);
         request->IsDDisk = true;
         Send(BaseInfo.PDiskActorID, request.release(), IEventHandle::FlagTrackDelivery, cookie);
@@ -210,7 +211,7 @@ namespace NKikimr::NDDisk {
         });
         if (!chunks.empty()) {
             YDB_LOG_NOTICE("DDisk releasing uncommitted reservations", {"DDiskId", DDiskId}, {"chunks", chunks});
-            auto request = std::make_unique<NPDisk::TEvChunkForget>(
+            auto request = NActors::MakeEventUnique<NPDisk::TEvChunkForget>(
                 PDiskParams->Owner, PDiskParams->OwnerRound, std::move(chunks));
             request->IsDDisk = true;
             Send(BaseInfo.PDiskActorID, request.release());
@@ -303,16 +304,21 @@ namespace NKikimr::NDDisk {
     }
 
     void TDDiskActor::AllocatePersistentBufferChunk(TChunkIdx chunkIdx) {
-        Y_DEBUG_ABORT_UNLESS(std::find(PersistentBufferChunks.begin(),
-            PersistentBufferChunks.end(), chunkIdx) == PersistentBufferChunks.end());
-        PersistentBufferChunks.emplace_back(chunkIdx);
+        Y_DEBUG_ABORT_UNLESS(std::ranges::find(PersistentBufferChunks, chunkIdx,
+            &TPersistentBufferChunk::ChunkIdx) == PersistentBufferChunks.end());
+        // Every data header that an earlier use left in the chunk precedes the last chunk release, and
+        // every new one gets a greater sequence.
+        PersistentBufferChunks.push_back({
+            .ChunkIdx = chunkIdx,
+            .IgnoreHeadersThroughSequence = PersistentBufferWriteSequence,
+        });
         auto ticket = std::make_shared<TLogTicket>();
         IssuePDiskLogRecord(TLogSignature::SignaturePersistentBufferChunkMap,
             chunkIdx, CreatePersistentBufferChunkMapSnapshot(), &PersistentBufferChunkMapSnapshotLsn,
             {}, ticket);
         if (co_await WaitForLog(ticket)) {
             IssuePersistentBufferChunkAllocationInflight = false;
-            Send(PersistentBufferActorId, new TEvPrivate::TEvHandlePersistentBufferEventForChunk(chunkIdx));
+            Send(PersistentBufferActorId, NActors::NewEvent<TEvPrivate::TEvHandlePersistentBufferEventForChunk>(chunkIdx));
             ++*Counters.Chunks.ChunksOwned;
         }
     }
@@ -524,10 +530,14 @@ namespace NKikimr::NDDisk {
 
     NKikimrBlobStorage::NDDisk::NInternal::TPersistentBufferChunkMapLogRecord TDDiskActor::CreatePersistentBufferChunkMapSnapshot() {
         NKikimrBlobStorage::NDDisk::NInternal::TPersistentBufferChunkMapLogRecord record;
-        for (const ui32 chunkIdx : PersistentBufferChunks) {
-            record.AddChunkIdxs(chunkIdx);
+        for (const auto& chunk : PersistentBufferChunks) {
+            record.AddChunkIdxs(chunk.ChunkIdx);
+            if (chunk.IgnoreHeadersThroughSequence) {
+                (*record.MutableIgnoreHeadersThroughSequence())[chunk.ChunkIdx] = chunk.IgnoreHeadersThroughSequence;
+            }
         }
         record.SetUniqueId(PersistentBufferUniqueId);
+        record.SetWriteSequenceAtLastChunkRelease(PersistentBufferWriteSequence);
         Y_ABORT_UNLESS(PersistentBufferUniqueId != 0);
         return record;
     }
@@ -668,11 +678,17 @@ namespace NKikimr::NDDisk {
             co_return;
         }
 
+        // A successful deletion also drops the tablet's connections, except those of a newer generation.
+        const auto replyDeleted = [&] {
+            DropTabletConnections(tabletId, creds.Generation, EConnectionTokenInvalidationReason::TabletChunksDeleted);
+            SendReply(*ev, std::make_unique<TEvDeleteTabletChunksResult>(NKikimrBlobStorage::NDDisk::TReplyStatus::OK));
+        };
+
         const auto tabletIt = Tablets.find(tabletId);
 
         if (tabletIt == Tablets.end()) {
             // tablet has no chunks
-            SendReply(*ev, std::make_unique<TEvDeleteTabletChunksResult>(NKikimrBlobStorage::NDDisk::TReplyStatus::OK));
+            replyDeleted();
             co_return;
         }
 
@@ -698,7 +714,7 @@ namespace NKikimr::NDDisk {
         if (chunksToDelete.empty()) {
             tabletIt->second.ChunkRefs.clear();
             CountTabletChunks(tabletId, 0);
-            SendReply(*ev, std::make_unique<TEvDeleteTabletChunksResult>(NKikimrBlobStorage::NDDisk::TReplyStatus::OK));
+            replyDeleted();
             co_return;
         }
 
@@ -749,8 +765,7 @@ namespace NKikimr::NDDisk {
         // Broken/Stopping consumes the registry and sends the terminal reply.
         if (TabletChunkDeletionReplies.erase(tabletId)) {
             // Session replacement cannot undo this already durable deletion.
-            SendReply(*ev, std::make_unique<TEvDeleteTabletChunksResult>(
-                NKikimrBlobStorage::NDDisk::TReplyStatus::OK));
+            replyDeleted();
         }
     }
 

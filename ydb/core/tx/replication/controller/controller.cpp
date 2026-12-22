@@ -121,6 +121,7 @@ STFUNC(TController::StateWork) {
 void TController::Cleanup(const TActorContext& ctx) {
     for (auto& [_, replication] : Replications) {
         replication->SetLagChangedCallback({});
+        replication->SetProgressCallback({});
         replication->Shutdown(ctx);
     }
 
@@ -202,17 +203,23 @@ void TController::Reset() {
     ReplicationsWithSourceOffsetMismatch.clear();
     for (auto& [_, replication] : Replications) {
         replication->SetLagChangedCallback({});
+        replication->SetProgressCallback({});
     }
     Replications.clear();
     ReplicationsByPathId.clear();
     UpdateLagCounters();
+    SchemaSyncCounts.clear();
+    UpdateSchemaSyncCounters();
     GlobalWriteTxs = TGlobalWriteTxs(GlobalWriteTxsConfig, AllocatedTxIds);
     CommittedVersions.clear();
+    ReplicationsWithProposedFirstCommit.clear();
     Workers.clear();
     SplitMergeTransitions.Clear();
     LagExpiryQueue.Clear();
     LagExpiryScheduled = false;
     StoppingWorkers.clear();
+    TargetsWithStoppedIndexedTable.clear();
+    TargetsWithDeferredSchemaReport.clear();
     WorkersWithHeartbeat.clear();
     WorkersByHeartbeat.clear();
     CompleteWorkerSets.clear();
@@ -239,6 +246,13 @@ bool TController::HasActiveSchemaBarrier(ui64 replicationId) const {
 bool TController::HasPendingAlter(ui64 replicationId) const {
     if (HasActiveSchemaBarrier(replicationId) || AnyOf(ChecksumStates, [this, replicationId](const auto& item) {
         return item.first.first == replicationId && HasChecksumReads(item.first);
+    }) || AnyOf(TargetsWithDeferredSchemaReport, [this, replicationId](const auto& key) {
+        if (key.first != replicationId) {
+            return false;
+        }
+        const auto replication = Find(replicationId);
+        const auto* target = replication ? replication->FindTarget(key.second) : nullptr;
+        return target && target->GetDstState() != TReplication::EDstState::Error;
     })) {
         return true;
     }
@@ -543,12 +557,14 @@ void TController::Handle(TEvService::TEvStatus::TPtr& ev, const TActorContext& c
     auto& session = Sessions[nodeId];
     session.SetReady();
     session.SupportsSourceOffsets = ev->Get()->Record.GetSupportsSourceOffsets();
+    session.SupportsRowIndexHeartbeats = ev->Get()->Record.GetSupportsRowIndexHeartbeats();
 
     for (const auto& protoId : ev->Get()->Record.GetWorkers()) {
         const auto id = TWorkerId::Parse(protoId);
         // Storage rollback requires restarting destination processes.
         if (!IsValidWorker(id)
-            || (ProcessedSourceOffsets.contains(id) && !session.SupportsSourceOffsets))
+            || (ProcessedSourceOffsets.contains(id) && !session.SupportsSourceOffsets)
+            || (NeedsRowIndexHeartbeats(id) && !session.SupportsRowIndexHeartbeats))
         {
             StopQueue.emplace(id, nodeId);
             continue;
@@ -824,20 +840,20 @@ void TController::RemoveParentsWithReadyChildren(const TActorContext& ctx) {
     }
 }
 
-bool TController::IsValidWorker(const TWorkerId& id) const {
-    auto replication = Find(id.ReplicationId());
+bool TController::CanRunTargetWorkers(ui64 replicationId, ui64 targetId) const {
+    auto replication = Find(replicationId);
     if (!replication) {
         return false;
     }
 
-    if (ReplicationsWithSourceOffsetMismatch.contains(id.ReplicationId())
+    if (ReplicationsWithSourceOffsetMismatch.contains(replicationId)
         || replication->GetState() != TReplication::EState::Ready)
     {
         return false;
     }
 
-    auto* target = replication->FindTarget(id.TargetId());
-    if (!target || replication->IsTargetHeld(id.TargetId())) {
+    auto* target = replication->FindTarget(targetId);
+    if (!target || replication->IsTargetHeld(targetId)) {
         return false;
     }
 
@@ -846,6 +862,14 @@ bool TController::IsValidWorker(const TWorkerId& id) const {
     }
 
     if (target->GetStreamState() != TReplication::EStreamState::Ready) {
+        return false;
+    }
+
+    return true;
+}
+
+bool TController::IsValidWorker(const TWorkerId& id) const {
+    if (!CanRunTargetWorkers(id.ReplicationId(), id.TargetId())) {
         return false;
     }
 
@@ -908,22 +932,26 @@ void TController::Handle(TEvPrivate::TEvProcessQueues::TPtr&, const TActorContex
 }
 
 void TController::ProcessBootQueue(const TActorContext&) {
+    EraseNodesIf(BootSkipReasons, [&](const auto& item) { return !BootQueue.contains(item.first); });
     ui32 i = 0;
     for (auto iter = BootQueue.begin(); iter != BootQueue.end() && i < ProcessBatchLimit;) {
         const auto id = *iter;
         if (!IsValidWorker(id)) {
+            BootSkipReasons.erase(id);
             BootQueue.erase(iter++);
             continue;
         }
 
         auto it = Workers.find(id);
         if (it == Workers.end()) {
+            BootSkipReasons.erase(id);
             BootQueue.erase(iter++);
             continue;
         }
 
         auto& worker = it->second;
         if (worker.HasSession()) {
+            BootSkipReasons.erase(id);
             BootQueue.erase(iter++);
             continue;
         }
@@ -932,6 +960,7 @@ void TController::ProcessBootQueue(const TActorContext&) {
         Y_ABORT_UNLESS(replication);
 
         if (!replication->IsCredentialsReady()) {
+            BootSkipReasons[id] = "skipped: waiting for credentials";
             ++iter;
             continue;
         }
@@ -943,23 +972,32 @@ void TController::ProcessBootQueue(const TActorContext&) {
         if (awaitingBaseStream || awaitingBaseCapabilities) {
             // Wait for the persisted base-stream capability before starting
             // an index reader, which may encounter a concurrent source DROP.
+            BootSkipReasons[id] = "skipped: waiting for base stream";
             ++iter;
             continue;
         }
 
         const auto& tenant = replication->GetDatabase();
         if (!tenant || !NodesManager.HasTenant(tenant) || !NodesManager.HasNodes(tenant)) {
+            BootSkipReasons[id] = "skipped: waiting for tenant nodes";
             ++iter;
             continue;
         }
 
         const auto nodeId = NodesManager.GetRandomNode(tenant);
         if (!Sessions.contains(nodeId) || !Sessions[nodeId].IsReady()) {
+            BootSkipReasons[id] = "skipped: waiting for ready session";
             ++iter;
             continue;
         }
 
         if (TracksSourceOffsets(id) && ProcessedSourceOffsets.contains(id) && !Sessions[nodeId].SupportsSourceOffsets) {
+            BootSkipReasons[id] = "skipped: waiting for source-offset support";
+            ++iter;
+            continue;
+        }
+        if (NeedsRowIndexHeartbeats(id) && !Sessions[nodeId].SupportsRowIndexHeartbeats) {
+            BootSkipReasons[id] = "skipped: waiting for ROW index heartbeat support";
             ++iter;
             continue;
         }
@@ -971,6 +1009,7 @@ void TController::ProcessBootQueue(const TActorContext&) {
         StoppingWorkers.erase(id);
         worker.AttachSession(nodeId);
 
+        BootSkipReasons.erase(id);
         BootQueue.erase(iter++);
         ++i;
     }
@@ -1307,10 +1346,14 @@ void TController::Remove(ui64 id) {
     }
 
     ReplicationsWithSourceOffsetMismatch.erase(id);
+    ReplicationsWithProposedFirstCommit.erase(id);
     it->second->SetLagChangedCallback({});
+    it->second->SetProgressCallback({});
     ReplicationsByPathId.erase(it->second->GetPathId());
     Replications.erase(it);
     UpdateLagCounters();
+    SchemaSyncCounts.erase(id);
+    UpdateSchemaSyncCounters();
 }
 
 } // NController

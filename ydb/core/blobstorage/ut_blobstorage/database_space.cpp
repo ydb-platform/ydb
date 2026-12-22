@@ -62,13 +62,13 @@ Y_UNIT_TEST_SUITE(DatabaseSpace) {
             : TTestContext(MakeSettings(nodeCount))
         {}
 
-        explicit TTestContext(TEnvironmentSetup::TSettings settings)
+        explicit TTestContext(TEnvironmentSetup::TSettings settings, ui32 groupCount = 2)
             : Env(std::move(settings))
         {
             if (Env.Settings.NumPiles) {
                 Env.CreatePool(1);
             } else {
-                Env.CreateBoxAndPool(1, 2);
+                Env.CreateBoxAndPool(1, groupCount);
             }
             Env.Sim(TDuration::Seconds(30));
             BindPoolToDatabase();
@@ -151,7 +151,7 @@ Y_UNIT_TEST_SUITE(DatabaseSpace) {
         }
 
         void SendToNodeWarden(std::unique_ptr<TEvBlobStorage::TEvControllerUpdateDiskStatus> ev, ui32 nodeId) {
-            Env.Runtime->Send(new IEventHandle(MakeBlobStorageNodeWardenID(nodeId), TActorId(), ev.release()), nodeId);
+            Env.Runtime->Send(IEventHandle::Create(MakeBlobStorageNodeWardenID(nodeId), TActorId(), ev.release()), nodeId);
         }
 
         // report VDisk's space color through its NodeWarden the way VDisk does
@@ -217,6 +217,87 @@ Y_UNIT_TEST_SUITE(DatabaseSpace) {
         ctx.SetThresholds(TColor::GREEN, TColor::GREEN);
         for (const auto& subscriber : subscribers) {
             ctx.WaitState(subscriber, false, TDuration::Seconds(10));
+        }
+    }
+
+    Y_UNIT_TEST(Mirror3dcRecoveringRedDoesNotBlockWritesOrAllowPromotion) {
+        using R = NKikimrBlobStorage::TDataCenterState;
+        using S = NKikimrBlobStorage::TGroupState;
+        TTestContext ctx(TEnvironmentSetup::TSettings{
+            .NodeCount = 9,
+            .Erasure = TBlobStorageGroupType::ErasureMirror3dc,
+        }, /*groupCount=*/1);
+        auto& env = ctx.Env;
+        ctx.SetThresholds(TColor::RED, TColor::RED);
+        const auto subscriber = ctx.Subscribe(1);
+        ctx.WaitState(subscriber, false, TDuration::Seconds(10));
+        const ui32 groupId = env.GetGroups().front();
+        const auto info = env.GetGroupInfo(groupId);
+        // A mock without quota tracking starts with unknown space on every disk.
+        for (ui32 i = 0; i < info->GetTotalVDisksNum(); ++i) {
+            const auto [node, pdisk, slot] = DecomposeVDiskServiceId(info->GetActorId(i));
+            env.SetPDiskStatusFlags(node, pdisk, i == 6 ? TColor::RED : TColor::GREEN);
+        }
+        ctx.WaitState(subscriber, true, TDuration::Seconds(10));
+        auto groupRed = [&] {
+            const TActorId edge = env.Runtime->AllocateEdgeActor(1);
+            env.Runtime->WrapInActorContext(edge, [&] {
+                SendToBSProxy(edge, groupId, new TEvBlobStorage::TEvStatus(TInstant::Max()));
+            });
+            auto res = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvStatusResult>(edge);
+            UNIT_ASSERT_VALUES_EQUAL(res->Get()->Status, NKikimrProto::OK);
+            return bool(res->Get()->StatusFlags.Raw & NKikimrBlobStorage::StatusDiskSpaceRed);
+        };
+        env.Sim(TDuration::Seconds(15));
+        UNIT_ASSERT(groupRed());
+        const auto included = env.SyncQuery<TEvBlobStorage::TEvVStatusResult, TEvBlobStorage::TEvVStatus>(
+            info->GetActorId(0), info->GetVDiskId(0));
+        UNIT_ASSERT(included->Record.GetStatusFlags() & NKikimrBlobStorage::StatusDiskSpaceRed);
+
+        NKikimrBlobStorage::TConfigRequest request;
+        request.SetIgnoreGroupFailModelChecks(true);
+        auto* definition = request.AddCommand()->MutableDefineGroupState()->AddGroups();
+        definition->SetGroupId(groupId);
+        definition->SetGroupState(S::DC_FAILURE_INV1);
+        for (auto role : {R::INCLUDED, R::INCLUDED, R::EXCLUDED}) {
+            definition->AddFailRealmStates(role);
+        }
+        UNIT_ASSERT(env.Invoke(request).GetSuccess());
+        // The excluded disk cannot send an improved report. Recompute on the role change itself.
+        ctx.WaitState(subscriber, false, TDuration::Seconds(10));
+        const size_t unblocked = subscriber.States->size();
+        env.Sim(TDuration::Seconds(15));
+        UNIT_ASSERT(!groupRed());
+
+        definition->SetGroupState(S::DC_RECOVERY_INV1);
+        definition->MutableFailRealmStates()->Set(2, R::RECOVERING);
+        UNIT_ASSERT(env.Invoke(request).GetSuccess());
+        const auto recovering = env.GetGroupInfo(groupId);
+        const ui32 recoveringGeneration = recovering->GroupGeneration;
+        env.Sim(TDuration::Seconds(60));
+        const auto returning = env.SyncQuery<TEvBlobStorage::TEvVStatusResult, TEvBlobStorage::TEvVStatus>(
+            recovering->GetActorId(6), recovering->GetVDiskId(6));
+        UNIT_ASSERT(returning->Record.GetStatusFlags() & NKikimrBlobStorage::StatusDiskSpaceRed);
+        UNIT_ASSERT_VALUES_EQUAL(env.GetGroupInfo(groupId)->GroupGeneration, recoveringGeneration);
+        UNIT_ASSERT(!groupRed());
+        const TActorId edge = env.Runtime->AllocateEdgeActor(1);
+        env.Runtime->WrapInActorContext(edge, [&] {
+            SendToBSProxy(edge, groupId, new TEvBlobStorage::TEvPut(
+                TLogoBlobID(1, 1, 1, 0, 16, 0), TString(16, 'S'), TInstant::Max()));
+        });
+        auto put = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvPutResult>(edge);
+        UNIT_ASSERT_VALUES_EQUAL(put->Get()->Status, NKikimrProto::OK);
+        UNIT_ASSERT(!(put->Get()->StatusFlags.Raw & NKikimrBlobStorage::StatusDiskSpaceRed));
+        UNIT_ASSERT(!subscriber.States->back().GetExhausted());
+
+        const auto [node, pdisk, slot] = DecomposeVDiskServiceId(info->GetActorId(6));
+        env.SetPDiskStatusFlags(node, pdisk, TColor::GREEN);
+        env.Sim(TDuration::Seconds(60));
+        UNIT_ASSERT_VALUES_EQUAL(env.GetGroupInfo(groupId)->GroupGeneration, recoveringGeneration + 1);
+        UNIT_ASSERT(!groupRed());
+        // A stale metric must not transiently block the database when the realm rejoins.
+        for (size_t i = unblocked; i < subscriber.States->size(); ++i) {
+            UNIT_ASSERT(!subscriber.States->at(i).GetExhausted());
         }
     }
 
@@ -406,6 +487,73 @@ Y_UNIT_TEST_SUITE(DatabaseSpace) {
         // and the restored subscription gets notified about changes
         ctx.SetThresholds(TColor::GREEN, TColor::GREEN);
         ctx.WaitState(subscriber, false, TDuration::Seconds(10));
+    }
+
+    Y_UNIT_TEST(DelayedRegistrationReplyAfterReconnect) {
+        TTestContext ctx;
+        auto& env = ctx.Env;
+        const ui32 controller = env.Settings.ControllerNodeId;
+        const ui32 node = controller + 1;
+        const auto subscriber = ctx.Subscribe(node);
+        ctx.WaitState(subscriber, false, TDuration::Seconds(10));
+        const size_t numStates = subscriber.States->size();
+
+        TActorId pipe;
+        std::unique_ptr<IEventHandle> reply;
+        bool holdReply = true;
+        ui32 subscriptions = 0;
+        ui32 reports = 0;
+        Y_DEFER { env.Runtime->FilterFunction = {}; };
+        env.Runtime->FilterFunction = [&](ui32 nodeId, std::unique_ptr<IEventHandle>& ev) {
+            if (nodeId != node) {
+                return true;
+            }
+            if (ev->GetTypeRewrite() == TEvTabletPipe::EvSend) {
+                if (ev->Type == TEvBlobStorage::EvControllerRegisterNode) {
+                    pipe = ev->Recipient;
+                }
+                subscriptions += ev->Type == TEvBlobStorage::EvControllerSubscribeDatabaseSpace;
+                reports += ev->Type == TEvBlobStorage::EvControllerUpdateGroupStat;
+            } else if (holdReply && ev->GetTypeRewrite() == TEvBlobStorage::EvControllerNodeServiceSetUpdate &&
+                    ev->Get<TEvBlobStorage::TEvControllerNodeServiceSetUpdate>()->Record.GetComprehensive()) {
+                UNIT_ASSERT(!reply);
+                reply = std::move(ev);
+                return false;
+            }
+            return true;
+        };
+
+        // Keep the registration reply in flight until the pipe that requested it is gone.
+        env.RestartNode(controller);
+        env.Sim(TDuration::Seconds(20));
+        UNIT_ASSERT(pipe && reply);
+        const auto oldPipe = pipe;
+        env.StopNode(controller);
+        env.Sim(TDuration::Seconds(5));
+        UNIT_ASSERT(pipe != oldPipe);
+        UNIT_ASSERT_VALUES_EQUAL(subscriptions, 0);
+
+        reports = 0;
+        holdReply = false;
+        env.Runtime->Send(reply.release(), node);
+        env.Sim(TDuration::Seconds(15));
+        UNIT_ASSERT_VALUES_EQUAL(subscriptions, 0);
+        UNIT_ASSERT_VALUES_EQUAL(reports, 0);
+
+        // Even a connected pipe must wait for its own registration reply.
+        holdReply = true;
+        env.StartNode(controller);
+        env.Sim(TDuration::Seconds(20));
+        UNIT_ASSERT(reply);
+        UNIT_ASSERT_VALUES_EQUAL(subscriptions, 0);
+        UNIT_ASSERT_VALUES_EQUAL(reports, 0);
+
+        holdReply = false;
+        env.Runtime->Send(reply.release(), node);
+        ctx.WaitState(subscriber, false, TDuration::Seconds(10), numStates);
+        env.Sim(TDuration::Seconds(11));
+        UNIT_ASSERT_VALUES_EQUAL(subscriptions, 1);
+        UNIT_ASSERT(reports > 0);
     }
 
     Y_UNIT_TEST(BridgedGroupUsesDataQuorumParts) {

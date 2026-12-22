@@ -6,6 +6,7 @@ SRCS(
     export_layout.cpp
     feature_flags.cpp
     fields_wrappers.cpp
+    index_metadata.cpp
     metadata.cpp
     omit_backup.cpp
     secrets.cpp

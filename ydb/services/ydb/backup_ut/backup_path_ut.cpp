@@ -306,7 +306,6 @@ void ExportKesusImpl(TBackupTestFixture& f, bool throughDirectory) {
     TBackupTraits<TExportSettings> traits;
     auto& runtime = *f.Server().GetRuntime();
     runtime.GetAppData().FeatureFlags.SetEnableFsBackups(true);
-    NKikimr::TControlBoard::SetValue(1, runtime.GetAppData().Icb->BackupControls.S3Controls.EnableKesusExport);
 
     auto status = f.YdbSchemeClient().MakeDirectory("/Root/KesusExport").GetValueSync();
     UNIT_ASSERT_C(status.IsSuccess(), status.GetIssues().ToString());
@@ -435,7 +434,8 @@ void ExportKesusIcbImpl(TBackupTestFixture& f, bool throughDirectory) {
         ? "Coordination/create_coordination_node.pb" : "create_coordination_node.pb";
 
     auto& control = runtime.GetAppData().Icb->BackupControls.S3Controls.EnableKesusExport;
-    UNIT_ASSERT_VALUES_EQUAL(control.AtomicLoad()->Get(), 0);
+    UNIT_ASSERT_VALUES_EQUAL(control.AtomicLoad()->Get(), 1);
+    NKikimr::TControlBoard::SetValue(0, control);
     const auto disabled = traits.Export(f, settings);
     if (throughDirectory) {
         // RPC must exclude Kesus before sending the expanded item list to SchemeShard.
@@ -621,7 +621,7 @@ void ExportEmptyDirectoriesImpl(TBackupTestFixture& f) {
     const TString parent = "/Root/RecursiveFolderProcessing/dir1/dir2";
     Tests::TClient client(*f.Server().ServerSettings);
     UNIT_ASSERT_VALUES_EQUAL(client.AlterUserAttributes(parent, "dir3", {{"team", "billing"}}), NMsgBusProxy::MSTATUS_OK);
-    auto status = f.YdbSchemeClient().MakeDirectory(parent + "/dir3/metadata.json").GetValueSync();
+    auto status = f.YdbSchemeClient().MakeDirectory(parent + "/dir3/archive").GetValueSync();
     UNIT_ASSERT_C(status.IsSuccess(), status.GetIssues().ToString());
 
     auto settings = traits.MakeExportSettings(f, parent + "/dir3");
@@ -647,6 +647,7 @@ void ExportEmptyDirectoriesImpl(TBackupTestFixture& f) {
         const auto metadata = NKikimr::NBackup::TMetadata::Deserialize(read(prefix + "metadata.json"));
         UNIT_ASSERT(metadata.IsDirectory());
         if (entry.ObjectPath.empty()) {
+            UNIT_ASSERT_VALUES_EQUAL(prefix, "SchemaMapping/root/");
             UNIT_ASSERT_VALUES_EQUAL(metadata.GetDirectory().UserAttributes.at("team"), "billing");
         } else {
             UNIT_ASSERT(metadata.GetDirectory().UserAttributes.empty());
@@ -655,24 +656,24 @@ void ExportEmptyDirectoriesImpl(TBackupTestFixture& f) {
         read(prefix + "metadata.json.sha256");
     }
     UNIT_ASSERT(names.contains(""));
-    UNIT_ASSERT(names.contains("metadata.json"));
+    UNIT_ASSERT(names.contains("archive"));
 
-    // The child's destination is derived from its parent's explicit prefix.
-    // It may move in the mapping, while two explicit destinations must fail.
+    status = f.YdbSchemeClient().MakeDirectory(parent + "/dir3/metadata.json").GetValueSync();
+    UNIT_ASSERT_C(status.IsSuccess(), status.GetIssues().ToString());
     auto inherited = traits.MakeExportSettingsCustomDest(f, parent, "inherited");
     inherited.AppendItem(typename TExportSettings::TItem{.Src = "dir3", .Dst = "archive"});
-    f.WaitOpSuccess(traits.Export(f, inherited));
+    f.WaitOpStatus(traits.Export(f, inherited), EStatus::BAD_REQUEST);
     auto expanded = traits.MakeExportSettingsCustomDest(f, parent, "expanded");
     expanded.ExplicitItems(true);
     expanded.AppendItem(typename TExportSettings::TItem{.Src = "dir3", .Dst = "archive"});
-    expanded.AppendItem(typename TExportSettings::TItem{.Src = "dir3/metadata.json", .Dst = "archive/metadata.json",
-        .DestinationInherited = true});
-    f.WaitOpSuccess(traits.Export(f, expanded));
+    expanded.AppendItem(typename TExportSettings::TItem{.Src = "dir3/metadata.json", .Dst = "archive/metadata.json"});
+    f.WaitOpStatus(traits.Export(f, expanded), EStatus::BAD_REQUEST);
     auto explicitCollision = traits.MakeExportSettingsCustomDest(f, parent, "conflict");
     explicitCollision.AppendItem(typename TExportSettings::TItem{.Src = "dir3", .Dst = "archive"});
     explicitCollision.AppendItem(typename TExportSettings::TItem{.Src = "dir3/metadata.json", .Dst = "archive/metadata.json"});
     f.WaitOpStatus(traits.Export(f, explicitCollision), EStatus::BAD_REQUEST);
     auto available = traits.MakeExportSettingsCustomDest(f, parent, "available");
+    available.ExplicitItems(true);
     available.AppendItem(typename TExportSettings::TItem{.Src = "dir3", .Dst = "archive"});
     available.AppendItem(typename TExportSettings::TItem{.Src = "dir3/metadata.json", .Dst = "archive/permissions.pb.enc"});
     f.WaitOpSuccess(traits.Export(f, available));
@@ -703,7 +704,9 @@ void ExportEmptyDirectoriesWithCliFiltersImpl(TBackupTestFixture& f, bool filter
         settings.AppendExcludeRegexp(R"(^(?<pair>ab)\1$)");
     }
     // Without filters only the root is selected. Table2 must never be added.
-    f.WaitOpSuccess(traits.Export(f, settings));
+    const auto response = traits.Export(f, settings);
+    f.WaitOpSuccess(response);
+    UNIT_ASSERT(response.Metadata().Settings.ExplicitItems_);
     const auto name = traits.FilePrefix() + "SchemaMapping/mapping.json";
     TString json;
     if constexpr (std::is_same_v<TExportSettings, NExport::TExportToS3Settings>) {
@@ -1600,6 +1603,12 @@ void ImportEmptyDirectoriesImpl(TBackupTestFixture& f) {
         }
         return settings;
     };
+    auto disabled = importSettings();
+    disabled.AppendItem(traits.MakeImportItem("/Root/import-disabled", "dir2/dir3"));
+    f.WaitOpStatus(traits.Import(f, disabled), EStatus::CANCELLED);
+    UNIT_ASSERT(!scheme.DescribePath("/Root/import-disabled").GetValueSync().IsSuccess());
+
+    flags.SetEnableDirectoryImport(true);
     const auto restore = [&](const TString& target) {
         auto settings = importSettings();
         settings.AppendItem(traits.MakeImportItem(target, "dir2"));
@@ -2749,7 +2758,6 @@ Y_UNIT_TEST_SUITE_F(BackupPathTestFs, TBackupPathTestFixtureFs) {
         settings.AppendItem({root, "archive"});
         WaitOpStatus(YdbExportClient().ExportToFs(settings).GetValueSync(), EStatus::BAD_REQUEST);
         UNIT_ASSERT(!(TFsPath(GetTempDir().Path()) / "archive").Exists());
-        UNIT_ASSERT(!(TFsPath(GetTempDir().Path()) / ".ydb-objects").Exists());
     }
 
     Y_UNIT_TEST(ImportFilterByYdbObjectPath) {

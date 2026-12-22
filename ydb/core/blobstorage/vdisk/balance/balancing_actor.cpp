@@ -143,6 +143,8 @@ namespace NBalancing {
                 return;
             }
 
+            // Restricted mirror-3-dc layouts can require a second copy in the same realm as the main replica.
+            const bool enableDelete = Ctx->Cfg.EnableDelete && GInfo->IsInNormalState();
             const auto& top = GInfo->GetTopology();
             TPartsCollectorMerger merger(top.GType);
             THPTimer timer;
@@ -154,7 +156,7 @@ namespace NBalancing {
                         {"marker", "BSVB04"},
                         {"collected", cnt},
                         {"passed", timer.Passed()});
-                    Send(SelfId(), new NActors::TEvents::TEvWakeup());
+                    Send(SelfId(), NActors::NewEvent<NActors::TEvents::TEvWakeup>());
                     return;
                 }
 
@@ -186,9 +188,8 @@ namespace NBalancing {
                     }
                 }
 
-                // TODO(kruall): Preserve canonical copies required by mirror-3-dc realm states when balancing.
                 // collect parts to delete
-                if (Ctx->Cfg.EnableDelete && TryDeleteParts.Size() < Ctx->Cfg.MaxToDeletePerEpoch) {
+                if (enableDelete && TryDeleteParts.Size() < Ctx->Cfg.MaxToDeletePerEpoch) {
                     if (auto partsToDelete = merger.Ingress.LocalParts(top.GType) & delMask; !partsToDelete.Empty()) {
                         for (ui8 partIdx = partsToDelete.FirstPosition(); partIdx < partsToDelete.GetSize(); partIdx = partsToDelete.NextPosition(partIdx)) {
                             TryDeleteParts.Data.emplace_back(TLogoBlobID(key, partIdx + 1));
@@ -247,7 +248,7 @@ namespace NBalancing {
                 {"marker", "BSVB01"},
                 {"selfId", SelfId()},
                 {"PDiskId", Ctx->VDiskCfg->BaseInfo.PDiskId});
-            Send(MakeBlobStorageReplBrokerID(), new TEvQueryReplToken(Ctx->VDiskCfg->BaseInfo.PDiskId), NActors::IEventHandle::FlagTrackDelivery);
+            Send(MakeBlobStorageReplBrokerID(), NActors::NewEvent<TEvQueryReplToken>(Ctx->VDiskCfg->BaseInfo.PDiskId), NActors::IEventHandle::FlagTrackDelivery);
             RequestedReplToken = true;
         }
 
@@ -292,7 +293,7 @@ namespace NBalancing {
             if (BatchManager.IsBatchCompleted()) {
                 Y_VERIFY_DEBUG_S(AquiredReplToken, Ctx->VCtx->VDiskLogPrefix);
                 AquiredReplToken = false;
-                Send(MakeBlobStorageReplBrokerID(), new TEvReleaseReplToken);
+                Send(MakeBlobStorageReplBrokerID(), NActors::NewEvent<TEvReleaseReplToken>());
 
                 ContinueBalancing();
             }
@@ -366,6 +367,7 @@ namespace NBalancing {
                 Send(kv.second, msg->Clone());
             }
             GInfo = msg->NewInfo;
+            Ctx->GInfo = GInfo; // Batches started after this event take their group info from the context.
 
             Send(BatchManager.SenderId, msg->Clone());
             Send(BatchManager.DeleterId, msg->Clone());
@@ -378,7 +380,7 @@ namespace NBalancing {
                 {"tryDeleteParts", TryDeleteParts.Data.size()},
                 {"secondsBeforeNextLaunch", timeoutBeforeNextLaunch.Seconds()});
 
-            TlsActivationContext->Schedule(timeoutBeforeNextLaunch, new IEventHandle(Ctx->SkeletonId, SelfId(), new TEvStartBalancing()));
+            TlsActivationContext->Schedule(timeoutBeforeNextLaunch, IEventHandle::Create(Ctx->SkeletonId, SelfId(), NActors::NewEvent<TEvStartBalancing>()));
             PassAway();
         }
 
@@ -386,7 +388,7 @@ namespace NBalancing {
             // the broker does not track dead actors: a token granted or requested here and not released blocks
             // replication and balancing of every VDisk on this PDisk
             if (RequestedReplToken || AquiredReplToken) {
-                Send(MakeBlobStorageReplBrokerID(), new TEvReleaseReplToken);
+                Send(MakeBlobStorageReplBrokerID(), NActors::NewEvent<TEvReleaseReplToken>());
                 RequestedReplToken = false;
                 AquiredReplToken = false;
             }
@@ -436,7 +438,7 @@ namespace NBalancing {
             It.SeekToFirst();
             ++Ctx->MonGroup.BalancingIterations();
             SendCheckVDisksStatusRequests();
-            Schedule(TDuration::Seconds(10), new NActors::TEvents::TEvWakeup());
+            Schedule(TDuration::Seconds(10), NActors::NewEvent<NActors::TEvents::TEvWakeup>());
         }
     };
 

@@ -9,78 +9,49 @@ namespace NKikimr::NBackup {
 Y_UNIT_TEST_SUITE(ExportLayoutTest) {
     Y_UNIT_TEST(DirectorySharesPrefixWithItsChildren) {
         TVector<TExportObjectPrefix> objects{
-            {"/app", "shop", true, true},
+            {"/app", "shop", true},
             {"/app/archive", "shop/archive", true},
             {"/app/orders", "shop/orders"},
         };
         TString error;
-        UNIT_ASSERT_C(ResolveExportPrefixes(objects, {}, error), error);
+        UNIT_ASSERT_C(ValidateExportPrefixes(objects, {}, error), error);
         UNIT_ASSERT_VALUES_EQUAL(objects[0].Prefix, "shop");
         UNIT_ASSERT_VALUES_EQUAL(objects[1].Prefix, "shop/archive");
         UNIT_ASSERT_VALUES_EQUAL(objects[2].Prefix, "shop/orders");
     }
 
-    Y_UNIT_TEST(ExplicitDestinationsWinRegardlessOfInputOrder) {
+    Y_UNIT_TEST(RejectConflictsRegardlessOfOrder) {
         for (const bool reverse : {false, true}) {
             TVector<TExportObjectPrefix> objects{
                 {"/app", "archive", true},
-                {"/orders", "archive/metadata.json", false, true},
+                {"/app/metadata.json", "archive/metadata.json", true},
             };
             if (reverse) {
                 Reverse(objects.begin(), objects.end());
             }
             TString error;
-            UNIT_ASSERT_C(ResolveExportPrefixes(objects, {.WriteSchemaMapping = true}, error), error);
-            UNIT_ASSERT_VALUES_EQUAL(objects[reverse ? 0 : 1].Prefix, "archive/metadata.json");
-            UNIT_ASSERT_VALUES_EQUAL(objects[reverse ? 1 : 0].Prefix, ".ydb-objects/1");
+            UNIT_ASSERT(!ValidateExportPrefixes(objects, {.WriteSchemaMapping = true}, error));
+            UNIT_ASSERT_STRING_CONTAINS(error, "/app/metadata.json");
+            UNIT_ASSERT_STRING_CONTAINS(error, "archive/metadata.json");
         }
     }
 
-    Y_UNIT_TEST(AutomaticPathsAreStableAndAvoidExistingPrefixes) {
-        for (const bool reverse : {false, true}) {
-            TVector<TExportObjectPrefix> objects{
-                {"/a", "metadata.json", true},
-                {"/b", "SchemaMapping"},
-                {"/c", ".ydb-objects/1"},
-            };
-            if (reverse) {
-                Reverse(objects.begin(), objects.end());
-            }
+    Y_UNIT_TEST(RejectBackupMetadataCollisions) {
+        for (const auto* prefix : {"metadata.json", "SchemaMapping", "SchemaMapping/root", ""}) {
             TString error;
-            UNIT_ASSERT_C(ResolveExportPrefixes(objects, {.WriteSchemaMapping = true}, error), error);
-            UNIT_ASSERT_VALUES_EQUAL(objects[reverse ? 2 : 0].Prefix, ".ydb-objects_/1");
-            UNIT_ASSERT_VALUES_EQUAL(objects[1].Prefix, ".ydb-objects_/2");
-            UNIT_ASSERT_VALUES_EQUAL(objects[reverse ? 0 : 2].Prefix, ".ydb-objects/1");
-        }
-    }
-
-    Y_UNIT_TEST(InheritedPathCanMoveOnlyWithMapping) {
-        for (const bool mapping : {false, true}) {
-            for (const bool explicitChild : {false, true}) {
-                TVector<TExportObjectPrefix> objects{
-                    {"/app", "archive", true, true},
-                    {"/app/metadata.json", "archive/metadata.json", true, explicitChild},
-                };
-                TString error;
-                const bool ok = ResolveExportPrefixes(objects, {.WriteSchemaMapping = mapping}, error);
-                UNIT_ASSERT_VALUES_EQUAL(ok, mapping && !explicitChild);
-                if (ok) {
-                    UNIT_ASSERT_VALUES_EQUAL(objects[1].Prefix, ".ydb-objects/1");
-                } else {
-                    UNIT_ASSERT_STRING_CONTAINS(error, "archive/metadata.json");
-                }
-            }
+            UNIT_ASSERT(!ValidateExportPrefixes({{"/app", prefix, true}}, {.WriteSchemaMapping = true}, error));
+            UNIT_ASSERT_STRING_CONTAINS(error, "/app");
         }
     }
 
     Y_UNIT_TEST(ReserveOnlyFilesWrittenByUploader) {
         const auto available = [](const TString& prefix, const TExportLayout& layout) {
             TVector<TExportObjectPrefix> objects{
-                {"/app", "archive", true, true},
-                {"/other", prefix, false, true},
+                {"/app", "archive", true},
+                {"/other", prefix, false},
             };
             TString error;
-            return ResolveExportPrefixes(objects, layout, error);
+            return ValidateExportPrefixes(objects, layout, error);
         };
         UNIT_ASSERT(available("archive/permissions.pb", {}));
         UNIT_ASSERT(!available("archive/permissions.pb", {.Permissions = true}));
@@ -95,30 +66,22 @@ Y_UNIT_TEST_SUITE(ExportLayoutTest) {
 
     Y_UNIT_TEST(TablesOwnTheirSubtrees) {
         TVector<TExportObjectPrefix> objects{
-            {"/sales", "archive/orders", false, true},
-            {"/invoices", "archive/orders/index", false, true},
+            {"/sales", "archive/orders", false},
+            {"/invoices", "archive/orders/index", false},
         };
         TString error;
-        UNIT_ASSERT(!ResolveExportPrefixes(objects, {.WriteSchemaMapping = true}, error));
+        UNIT_ASSERT(!ValidateExportPrefixes(objects, {.WriteSchemaMapping = true}, error));
         UNIT_ASSERT_STRING_CONTAINS(error, "/sales");
         UNIT_ASSERT_STRING_CONTAINS(error, "/invoices");
     }
 
     Y_UNIT_TEST(S3CollapsesEmptyKeySegments) {
         TVector<TExportObjectPrefix> objects{
-            {"/a", "data/items", false, true},
-            {"/b", "data//items", false, true},
+            {"/a", "data/items", false},
+            {"/b", "data//items", false},
         };
         TString error;
-        UNIT_ASSERT(!ResolveExportPrefixes(objects, {.IsS3 = true}, error));
-    }
-
-    Y_UNIT_TEST(SourceRootGetsItsOwnPrefix) {
-        TVector<TExportObjectPrefix> objects{{"/app", "", true}};
-        TString error;
-        UNIT_ASSERT(!ResolveExportPrefixes(objects, {}, error));
-        UNIT_ASSERT_C(ResolveExportPrefixes(objects, {.WriteSchemaMapping = true}, error), error);
-        UNIT_ASSERT_VALUES_EQUAL(objects[0].Prefix, ".ydb-objects/1");
+        UNIT_ASSERT(!ValidateExportPrefixes(objects, {.IsS3 = true}, error));
     }
 }
 

@@ -1,0 +1,6 @@
+SELECT
+    index AS left_value,
+    index + 1L AS right_value
+FROM
+    Input
+;

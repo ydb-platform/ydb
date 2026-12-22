@@ -118,9 +118,8 @@ message ExportToS3Settings {
         */
         string destination_prefix = 2;
 
-        // ExportItemsToS3 only. A derived destination may move in the schema
-        // mapping if occupied. A nonzero type must match the resolved entry.
-        bool destination_inherited = 3;
+        // ExportItemsToS3 only. A nonzero type must match the resolved entry.
+        reserved 3;
         Ydb.Scheme.Entry.Type expected_type = 4;
     }
 
@@ -179,7 +178,10 @@ message ExportToS3Settings {
     }
 
     // Exclude schema secrets from the backup and skip their export checks.
-    bool no_secrets = 20;
+    bool exclude_secrets = 20;
+
+    // Output only. True when the non-recursive ExportItems RPC created the operation.
+    bool explicit_items = 21;
 }
 
 message ExportToS3Result {
@@ -237,9 +239,8 @@ message ExportToFsSettings {
         */
         string destination_path = 2;
 
-        // ExportItemsToFs only. A derived destination may move in the schema
-        // mapping if occupied. A nonzero type must match the resolved entry.
-        bool destination_inherited = 3;
+        // ExportItemsToFs only. A nonzero type must match the resolved entry.
+        reserved 3;
         Ydb.Scheme.Entry.Type expected_type = 4;
     }
 
@@ -285,7 +286,10 @@ message ExportToFsSettings {
     bool include_index_data = 9;
 
     // Exclude secrets from export operation and skip their export checks.
-    bool no_secrets = 10;
+    bool exclude_secrets = 10;
+
+    // Output only. True when the non-recursive ExportItems RPC created the operation.
+    bool explicit_items = 11;
 }
 
 message ExportToFsResult {

@@ -19,6 +19,7 @@
 #include <ydb/library/actors/core/monotonic_provider.h>
 #include <yql/essentials/public/issue/protos/issue_id.pb.h>
 
+#include <util/generic/is_in.h>
 #include <util/system/hp_timer.h>
 #include <util/generic/scope.h>
 
@@ -60,11 +61,13 @@ bool CanUseHnsw(const TDataShard& shard, const TReadIteratorState& state, TPathI
 struct TReadIteratorVectorTopItem {
     TOwnedCellVec Row;
     double Distance = 0;
+    float CosineSimilarity = 0;
     TString UniqueKey;
 
-    TReadIteratorVectorTopItem(TArrayRef<const TCell> cells, double distance, TString&& uniqueKey):
+    TReadIteratorVectorTopItem(TArrayRef<const TCell> cells, double distance, float cosineSimilarity, TString&& uniqueKey):
         Row(TOwnedCellVec(cells)),
         Distance(distance),
+        CosineSimilarity(cosineSimilarity),
         UniqueKey(std::move(uniqueKey)) {
     }
 
@@ -74,23 +77,33 @@ struct TReadIteratorVectorTopItem {
 };
 
 struct TReadIteratorVectorTop {
+    struct THnswCandidates {
+        TRowVersion Version;
+        ui64 QueryIndex;
+        TVector<TSerializedCellVec> Keys;
+        bool FilteredByRange = false;
+    };
+
     ui32 Column = 0;
     ui32 Limit = 0;
     TString Target;
     std::unique_ptr<NKMeans::IClusters> KMeans;
     std::vector<ui32> DistinctColumns;
     ui32 HnswEfSearch = NKMeans::DefaultHnswEfSearch;
+    bool ReturnScores = false;
+    bool ReturnCosineSimilarity = false;
+    bool OmitVectorPayload = false;
 
     // Set when a ready in-memory HNSW index is available for this table/column;
     // if set, TReader::IterateRange uses it instead of the brute-force scan below.
     std::shared_ptr<NDataShard::THnswIndex> HnswIndex;
     TPathId HnswIndexId;
     std::shared_ptr<void> HnswReadPin;
-    std::optional<THnswSearchResult> HnswCandidates;
-    TRowVersion HnswCandidatesVersion = TRowVersion::Max();
+    std::optional<THnswCandidates> HnswCandidates;
 
     std::unordered_set<TString> UniqueKeys;
     std::vector<TReadIteratorVectorTopItem> Rows;
+    TVector<TCell> CompactRowScratch;
     ui64 TotalReadRows = 0;
     ui64 TotalReadBytes = 0;
 
@@ -112,21 +125,26 @@ struct TReadIteratorVectorTop {
         if (!KMeans->IsExpectedFormat(embedding)) {
             return;
         }
-        double distance = KMeans->CalcDistance(embedding, Target);
-        if (Rows.size() < Limit) {
-            if (DistinctColumns.size()) {
-                UniqueKeys.insert(serializedKey);
-            }
-            Rows.emplace_back(cells, distance, std::move(serializedKey));
-            std::push_heap(Rows.begin(), Rows.end());
-        } else if (distance < Rows.front().Distance) {
-            if (DistinctColumns.size()) {
-                UniqueKeys.insert(serializedKey);
-            }
-            Rows.emplace_back(cells, distance, std::move(serializedKey));
-            std::push_heap(Rows.begin(), Rows.end());
+        const double distance = KMeans->CalcDistance(embedding, Target);
+        if (std::isnan(distance) || (Rows.size() == Limit && !(distance < Rows.front().Distance))) {
+            return;
+        }
+        const float cosineSimilarity = ReturnCosineSimilarity ? NKMeans::CalcCosineSimilarity(embedding, Target) : 0;
+        if (OmitVectorPayload) {
+            // Keep the ranking score and keys, without retaining another copy
+            // of each embedding. Logical read-byte accounting above is unchanged.
+            CompactRowScratch.assign(cells.begin(), cells.end());
+            CompactRowScratch[Column] = TCell();
+            cells = TConstArrayRef<TCell>(CompactRowScratch);
+        }
+        if (!DistinctColumns.empty()) {
+            UniqueKeys.insert(serializedKey);
+        }
+        Rows.emplace_back(cells, distance, cosineSimilarity, std::move(serializedKey));
+        std::push_heap(Rows.begin(), Rows.end());
+        if (Rows.size() > Limit) {
             std::pop_heap(Rows.begin(), Rows.end());
-            if (DistinctColumns.size()) {
+            if (!DistinctColumns.empty()) {
                 UniqueKeys.erase(Rows.back().UniqueKey);
             }
             Rows.pop_back();
@@ -134,12 +152,19 @@ struct TReadIteratorVectorTop {
     }
 
     // Move all rows to BlockBuilder in sorted order
-    size_t ToBlockBuilder(IBlockBuilder& blockBuilder, const NScheme::TTypeInfo* columnTypes) {
+    size_t ToBlockBuilder(IBlockBuilder& blockBuilder, const NScheme::TTypeInfo* columnTypes,
+            NKikimrTxDataShard::TEvReadResult& record) {
         size_t n = Rows.size();
         for (auto it = Rows.end(); it != Rows.begin(); it--) {
             std::pop_heap(Rows.begin(), it);
         }
         for (auto& item: Rows) {
+            if (ReturnScores) {
+                record.AddVectorScores(item.Distance);
+            }
+            if (ReturnCosineSimilarity) {
+                record.AddVectorCosineSimilarities(item.CosineSimilarity);
+            }
             blockBuilder.AddRow(TDbTupleRef(), TDbTupleRef(columnTypes, item.Row.data(), item.Row.size()));
         }
         Rows.clear();
@@ -350,23 +375,6 @@ struct TShortTableInfo {
             result.emplace_back(it->second.Name, it->second.Type);
         }
         return result;
-    }
-
-    bool CoversFullShard(const TTableRange& range) const {
-        if (range.Point) {
-            return false;
-        }
-        if (range.IsFullRange(KeyColumnCount)) {
-            return true;
-        }
-        if (!HnswTable) {
-            return false;
-        }
-        const auto shardRange = HnswTable->Range.ToTableRange();
-        return CompareBorders<false, false>(range.From, shardRange.From,
-                   range.InclusiveFrom, shardRange.InclusiveFrom, KeyColumnTypes) <= 0
-            && CompareBorders<true, true>(range.To, shardRange.To,
-                   range.InclusiveTo, shardRange.InclusiveTo, KeyColumnTypes) >= 0;
     }
 
     ui32 LocalTid = 0;
@@ -1019,7 +1027,7 @@ public:
             if (State.VectorTopK) {
                 record.MutableStats()->SetRows(State.VectorTopK->TotalReadRows);
                 record.MutableStats()->SetBytes(State.VectorTopK->TotalReadBytes);
-                RowsRead += State.VectorTopK->ToBlockBuilder(BlockBuilder, ColumnTypes.data());
+                RowsRead += State.VectorTopK->ToBlockBuilder(BlockBuilder, ColumnTypes.data(), record);
             }
         }
 
@@ -1386,20 +1394,18 @@ private:
                             State.ReadVersion);
     }
 
-    // Distinct posting-table keys may refer to the same base row. Allow one
-    // candidate expansion, then fall back to the exact scan. Each Search scans
-    // the change journal, so low-cardinality distinct keys must not cause an
-    // unbounded number of graph searches and journal distance calculations.
-    // Non-key distinct values require the exact table path.
-    THnswSearchResult SearchHnswDistinct() const {
+    TReadIteratorVectorTop::THnswCandidates SearchHnswRange(const TTableRange& range) const {
         const auto& topK = *State.VectorTopK;
+        TReadIteratorVectorTop::THnswCandidates result{.Version = State.ReadVersion, .QueryIndex = FirstUnprocessedQuery};
         const auto& keyColumnIds = TableInfo.HnswTable->KeyColumnIds;
+        const auto& keyTypes = TableInfo.KeyColumnTypes;
         TVector<size_t> positions;
         for (ui32 columnIndex : topK.DistinctColumns) {
             const auto tag = State.Columns[columnIndex];
             const auto it = Find(keyColumnIds.begin(), keyColumnIds.end(), tag);
             if (it == keyColumnIds.end()) {
-                return THnswSearchResult{.Covered = false};
+                // Non-key distinct values require the exact scan.
+                return result;
             }
             positions.push_back(it - keyColumnIds.begin());
         }
@@ -1408,43 +1414,54 @@ private:
         constexpr size_t MaxSearchAttempts = 2;
         for (size_t attempt = 0; attempt < MaxSearchAttempts; ++attempt) {
             auto candidates = topK.HnswIndex->Search(topK.Target, requested, State.ReadVersion, topK.HnswEfSearch);
-            if (!candidates.Covered || positions.empty()) {
-                return candidates;
+            if (!candidates.Covered) {
+                break;
             }
-            THnswSearchResult unique;
+            result.Keys.clear();
             THashSet<TString> seen;
             for (auto& candidate : candidates.Results) {
-                const TSerializedCellVec key(candidate.first);
-                TVector<TCell> cells;
-                for (size_t position : positions) {
-                    cells.push_back(key.GetCells().at(position));
+                TSerializedCellVec key(std::move(candidate.first));
+                const auto cells = key.GetCells();
+                // Use the range iterator's border semantics: a missing lower
+                // bound is unbounded, and a short exclusive lower key skips
+                // its entire prefix, as in the posting range (parent-1, parent].
+                if ((!range.From.empty() && CompareBorders<true, false>(cells, range.From, true, range.InclusiveFrom, keyTypes) < 0)
+                        || (!range.To.empty() && CompareBorders<false, true>(cells, range.To, true, range.InclusiveTo, keyTypes) > 0)) {
+                    result.FilteredByRange = true;
+                    continue;
                 }
-                if (seen.insert(TSerializedCellVec::Serialize(cells)).second) {
-                    unique.Results.push_back(std::move(candidate));
-                    if (unique.Results.size() == topK.Limit) {
-                        return unique;
+                if (!positions.empty()) {
+                    TVector<TCell> distinctKey;
+                    for (size_t position : positions) {
+                        distinctKey.push_back(cells.at(position));
                     }
+                    if (!seen.insert(TSerializedCellVec::Serialize(distinctKey)).second) {
+                        continue;
+                    }
+                }
+                result.Keys.push_back(std::move(key));
+                if (result.Keys.size() == topK.Limit) {
+                    return result;
                 }
             }
             if (requested == available) {
-                return unique;
+                break;
             }
+            // Each search scans the change journal. Expand once, using the
+            // configured traversal width as a candidate budget for range filtering.
             requested += Min(requested, available - requested);
+            if (result.FilteredByRange) {
+                requested = Min(available, Max<size_t>(requested, topK.HnswEfSearch));
+            }
         }
-        return THnswSearchResult{.Covered = false};
+        return result;
     }
 
     std::optional<EReadStatus> MaterializeHnswResults(
-        const THnswSearchResult& results,
+        const TVector<TSerializedCellVec>& keys,
         TTransactionContext& txc)
     {
         auto& topK = *State.VectorTopK;
-
-        TVector<TSerializedCellVec> keys;
-        keys.reserve(results.Results.size());
-        for (const auto& [serializedKey, _] : results.Results) {
-            keys.emplace_back(serializedKey);
-        }
 
         bool ready = true;
         for (const auto& keyCells : keys) {
@@ -1506,29 +1523,29 @@ private:
         const TTableRange& tableRange,
         TTransactionContext& txc)
     {
-        // ANN replaces only reads covering the complete local partition.
-        // Restricted ranges retain their exact table-scan semantics.
-        if (State.VectorTopK && State.VectorTopK->HnswIndex
+        // A range that has already started an exact scan continues from its cursor.
+        if (!LastProcessedKey && State.VectorTopK && State.VectorTopK->HnswIndex
                 && CanUseHnsw(*Self, State, State.VectorTopK->HnswIndexId)
                 && State.VectorTopK->HnswIndex->CanRead(State.ReadVersion)) {
-            if (TableInfo.CoversFullShard(tableRange)) {
-                auto& topK = *State.VectorTopK;
-                if (!topK.HnswCandidates || topK.HnswCandidatesVersion != State.ReadVersion) {
-                    topK.HnswReadPin = topK.HnswIndex->PinReadVersion(State.ReadVersion);
-                    topK.HnswCandidates = SearchHnswDistinct();
-                    topK.HnswCandidatesVersion = State.ReadVersion;
-                }
-                const auto& results = *topK.HnswCandidates;
-                // Filtering may exhaust NMSLIB's bounded candidate set. Preserve
-                // the exact path when it cannot supply enough visible neighbors.
-                if (results.Covered && results.Results.size() >= State.VectorTopK->Limit) {
-                    if (const auto status = MaterializeHnswResults(results, txc)) {
-                        return *status;
+            auto& topK = *State.VectorTopK;
+            if (!topK.HnswCandidates || topK.HnswCandidates->Version != State.ReadVersion
+                    || topK.HnswCandidates->QueryIndex != FirstUnprocessedQuery) {
+                topK.HnswReadPin = topK.HnswIndex->PinReadVersion(State.ReadVersion);
+                topK.HnswCandidates = SearchHnswRange(tableRange);
+            }
+            const auto& candidates = *topK.HnswCandidates;
+            const bool enoughCandidates = candidates.Keys.size() == topK.Limit;
+            if (enoughCandidates) {
+                if (const auto status = MaterializeHnswResults(candidates.Keys, txc)) {
+                    if (*status == EReadStatus::NeedData && FirstUnprocessedQuery != State.FirstUnprocessedQuery) {
+                        // Commit the progress from preceding ranges before retrying this one.
+                        return EReadStatus::NeedContinue;
                     }
+                    return *status;
                 }
             }
-            Self->RegisterHnswFallback(TableInfo.LocalTid, TableInfo.CoversFullShard(tableRange)
-                ? TDataShard::EHnswFallback::Candidates : TDataShard::EHnswFallback::PartialRange, State.VectorTopK->HnswIndexId);
+            Self->RegisterHnswFallback(TableInfo.LocalTid, !enoughCandidates && candidates.FilteredByRange
+                ? TDataShard::EHnswFallback::PartialRange : TDataShard::EHnswFallback::Candidates, topK.HnswIndexId);
         }
 
         auto keyAccessSampler = Self->GetKeyAccessSampler();
@@ -2034,7 +2051,7 @@ private:
         if (last && VectorTopK) {
             record.MutableStats()->SetRows(VectorTopK->TotalReadRows);
             record.MutableStats()->SetBytes(VectorTopK->TotalReadBytes);
-            auto topRows = VectorTopK->ToBlockBuilder(*BlockBuilder, ColumnTypes.data());
+            auto topRows = VectorTopK->ToBlockBuilder(*BlockBuilder, ColumnTypes.data(), record);
             BlockRows += topRows;
             TotalRows += topRows;
         }
@@ -2968,6 +2985,12 @@ public:
             topState->Column = topK.GetColumn();
             topState->Limit = topK.GetLimit();
             topState->Target = topK.GetTargetVector();
+            const bool cellVec = record.GetResultFormat() == NKikimrDataEvents::FORMAT_CELLVEC;
+            topState->ReturnCosineSimilarity = cellVec && topK.GetReturnCosineSimilarity()
+                && NKMeans::IsCosineMetric(topK.GetSettings());
+            topState->ReturnScores = cellVec && (topK.GetReturnScores() || topState->ReturnCosineSimilarity);
+            topState->OmitVectorPayload = topState->ReturnScores && topK.GetOmitVectorPayload()
+                && !IsIn(topState->DistinctColumns, topState->Column);
 
             if (AppData()->FeatureFlags.GetEnableHnswIndex() && TableInfo.HnswTable) {
                 const ui32 localTid = TableInfo.LocalTid;

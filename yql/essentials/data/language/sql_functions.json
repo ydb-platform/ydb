@@ -1588,6 +1588,30 @@
     "kind": "Agg"
   },
   {
+    "name": "Spark::array_exists",
+    "kind": "Normal"
+  },
+  {
+    "name": "Spark::array_filter",
+    "kind": "Normal"
+  },
+  {
+    "name": "Spark::array_filter_indexed",
+    "kind": "Normal"
+  },
+  {
+    "name": "Spark::array_forall",
+    "kind": "Normal"
+  },
+  {
+    "name": "Spark::array_transform",
+    "kind": "Normal"
+  },
+  {
+    "name": "Spark::array_transform_indexed",
+    "kind": "Normal"
+  },
+  {
     "name": "Spark::asin",
     "kind": "Normal"
   },
@@ -1760,6 +1784,10 @@
     "kind": "Normal"
   },
   {
+    "name": "Spark::element_at",
+    "kind": "Normal"
+  },
+  {
     "name": "Spark::endswith",
     "kind": "Normal"
   },
@@ -1770,6 +1798,10 @@
   {
     "name": "Spark::every",
     "kind": "Agg"
+  },
+  {
+    "name": "Spark::exists",
+    "kind": "Normal"
   },
   {
     "name": "Spark::exp",
@@ -1784,6 +1816,10 @@
     "kind": "Normal"
   },
   {
+    "name": "Spark::filter",
+    "kind": "Normal"
+  },
+  {
     "name": "Spark::find_in_set",
     "kind": "Normal"
   },
@@ -1793,6 +1829,14 @@
   },
   {
     "name": "Spark::floor",
+    "kind": "Normal"
+  },
+  {
+    "name": "Spark::forall",
+    "kind": "Normal"
+  },
+  {
+    "name": "Spark::get",
     "kind": "Normal"
   },
   {
@@ -2120,6 +2164,10 @@
     "kind": "Normal"
   },
   {
+    "name": "Spark::transform",
+    "kind": "Normal"
+  },
+  {
     "name": "Spark::translate",
     "kind": "Normal"
   },
@@ -2133,6 +2181,10 @@
   },
   {
     "name": "Spark::try_divide",
+    "kind": "Normal"
+  },
+  {
+    "name": "Spark::try_element_at",
     "kind": "Normal"
   },
   {

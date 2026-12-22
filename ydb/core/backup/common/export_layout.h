@@ -8,9 +8,6 @@
 
 namespace NKikimr::NBackup {
 
-inline constexpr TStringBuf ExportDataCompleteFileName = "data_complete.json";
-inline constexpr TStringBuf ExportCompleteFileName = "export_complete.json";
-
 struct TExportMetadataFile {
     const char* Name;
     EBackupFileType Type;
@@ -23,7 +20,6 @@ struct TExportObjectPrefix {
     TString SourcePath;
     TString Prefix;
     bool Directory = false;
-    bool Explicit = false;
 };
 
 struct TExportLayout {
@@ -36,6 +32,6 @@ struct TExportLayout {
 
 // Directories may share a prefix with their children, but their own files must
 // never occupy another object's prefix (particularly on a filesystem).
-bool ResolveExportPrefixes(TVector<TExportObjectPrefix>& items, const TExportLayout& layout, TString& error);
+bool ValidateExportPrefixes(const TVector<TExportObjectPrefix>& items, const TExportLayout& layout, TString& error);
 
 } // namespace NKikimr::NBackup

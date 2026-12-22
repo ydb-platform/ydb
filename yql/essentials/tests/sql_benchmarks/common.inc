@@ -1,10 +1,15 @@
-IF (SANITIZER_TYPE)
-    SIZE(LARGE)
-    TIMEOUT(3000)
-    TAG(ya:fat)
-ELSE()
-    SIZE(MEDIUM)
-    TIMEOUT(600)
-ENDIF()
+SRCS(
+    yql/essentials/tests/sql_benchmarks/launcher.cpp
+)
 
-INCLUDE(${ARCADIA_ROOT}/yql/essentials/benchmark_common.inc)
+CFLAGS(-DYQL_SQL_BENCHMARK_SUITE=${REALPRJNAME})
+
+PEERDIR(
+    library/cpp/testing/common
+)
+
+DEPENDS(
+    yql/essentials/tests/sql_benchmarks/runner
+)
+
+INCLUDE(${ARCADIA_ROOT}/yql/essentials/tests/sql_benchmarks/settings.inc)

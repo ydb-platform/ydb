@@ -15,24 +15,24 @@ namespace NTable {
 class TColdPartStore : public TColdPart {
 public:
     TColdPartStore(
-            TVector<NPageCollection::TLargeGlobId> largeGlobIds,
+            TVector<NPageCollection::TPageCollectionId> pageCollections,
             TString legacy,
             TString opaque,
             TEpoch epoch)
-        : TColdPart(ExtractLabel(largeGlobIds), epoch)
-        , LargeGlobIds(std::move(largeGlobIds))
+        : TColdPart(ExtractLabel(pageCollections), epoch)
+        , PageCollections(std::move(pageCollections))
         , Legacy(std::move(legacy))
         , Opaque(std::move(opaque))
     { }
 
 private:
-    static TLogoBlobID ExtractLabel(const TVector<NPageCollection::TLargeGlobId>& largeGlobIds) {
-        Y_ENSURE(!largeGlobIds.empty());
-        return largeGlobIds[0].Lead;
+    static TLogoBlobID ExtractLabel(const TVector<NPageCollection::TPageCollectionId>& pageCollections) {
+        Y_ENSURE(!pageCollections.empty());
+        return pageCollections[0].Label();
     }
 
 public:
-    TVector<NPageCollection::TLargeGlobId> LargeGlobIds;
+    TVector<NPageCollection::TPageCollectionId> PageCollections;
     TString Legacy;
     TString Opaque;
 };
@@ -119,9 +119,13 @@ public:
         TVector<TPageLocation> pages(Reserve(supersededByV2Tree ? 8 : total));
         for (ui32 i = 0; i < total; ++i) {
             auto type = pageCollection.Page(i).Type;
-            if (type == ui32(EPage::Skip) ||
-                (supersededByV2Tree && (type == ui32(EPage::BTreeIndex) || type == ui32(EPage::BTreeIndexV2) ||
-                               type == ui32(EPage::DataPage)))) {
+            if (type == ui32(EPage::Skip)
+                || type == ui32(EPage::Globs)
+                || (supersededByV2Tree
+                    && (type == ui32(EPage::BTreeIndex)
+                        || type == ui32(EPage::BTreeIndexV2)
+                        || type == ui32(EPage::DataPage))))
+            {
                 continue;
             }
             pages.push_back(pageCollection.GetLocation(i));
@@ -193,8 +197,9 @@ public:
 
     ui8 GetSlotChannel(ui32 slot) const override
     {
-        Y_ENSURE(slot < PageCollections.size());
-        return PageCollections[slot]->Id.Channel();
+        const auto& collection = *GetPageCollection(slot);
+        // All payload blobs in a slot share a channel. Its page table may live on a different one.
+        return collection.BackingSize() ? collection.Glob(0).Logo.Channel() : collection.Label().Channel();
     }
 
     ui8 GetPageChannel(ELargeObj lob, ui64 ref) const override
@@ -202,7 +207,7 @@ public:
         if (IsExternalPageRef(lob, ref)) {
             return GetExternalPageChannel(*Pseudo->PageCollection, ref);
         } else {
-            return PageCollections.at(OuterSlot()).Get()->Id.Channel();
+            return GetSlotChannel(OuterSlot());
         }
     }
 

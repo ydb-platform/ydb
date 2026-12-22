@@ -3,6 +3,7 @@
 #include "row_expression_dependencies.h"
 #include "column_expression_impl.h"
 
+#include <ydb/core/kqp/common/pg_policy/pg_policy.h>
 #include <ydb/core/kqp/sql/translator.h>
 
 #include <yql/essentials/core/expr_nodes/yql_expr_nodes.h>
@@ -81,7 +82,7 @@ TString AssembleBatchQuery(TConstArrayRef<TString> exprBodies, TStringBuf source
 }   // namespace
 
 TString AssembleDefaultQuery(const TString& exprBody) {
-    return TStringBuilder() << "SELECT " << exprBody << ";";
+    return TStringBuilder() << "SELECT " << exprBody << NColumnExpression::DefaultSourceClause << ";";
 }
 
 TString AssembleDefaultQuery(TConstArrayRef<TString> exprBodies) {
@@ -90,7 +91,7 @@ TString AssembleDefaultQuery(TConstArrayRef<TString> exprBodies) {
         return AssembleDefaultQuery(exprBodies.front());
     }
 
-    return AssembleBatchQuery(exprBodies, {});
+    return AssembleBatchQuery(exprBodies, NColumnExpression::DefaultSourceClause);
 }
 
 bool CanEvaluateDefaultAtCompileTime(const TExprNode& expression) {
@@ -367,11 +368,11 @@ bool CheckTypeAnnotationEffects(const TExprNode::TPtr& body, TExprContext& ctx) 
 }
 
 TExprNode::TPtr CompileVersionedSql(const TString& sqlText, ui32 exprTextVersion, const TDiagnostics& diagnostics,
-    TExprContext& ctx, const TColumnExpressionSql& sql, const TString* generatedBody)
+    TExprContext& ctx, const TColumnExpressionSql& sql, const NColumnExpression::TExpressionCompileMode& mode)
 {
     switch (exprTextVersion) {
         case 1:
-            return NColumnExpression::CompileSqlV1(sqlText, ctx, sql, generatedBody);
+            return NColumnExpression::CompileSqlV1(sqlText, ctx, sql, mode);
         default:
             ctx.AddError(TIssue(TStringBuilder() << diagnostics.Subject
                 << " has unsupported expression text version " << exprTextVersion));
@@ -381,11 +382,11 @@ TExprNode::TPtr CompileVersionedSql(const TString& sqlText, ui32 exprTextVersion
 
 // Compiles `SELECT <expr> [FROM <source>];` down to the projection lambda and rejects
 // everything that is not a scalar expression over the row
-TExprNode::TPtr CompileScalarExpr(const TString& sqlText, ui32 exprTextVersion, const TDiagnostics& diagnostics, const TString* generatedBody,
-    TExprContext& ctx, const TColumnExpressionSql& sql)
+TExprNode::TPtr CompileScalarExpr(const TString& sqlText, ui32 exprTextVersion, const TDiagnostics& diagnostics,
+    TExprContext& ctx, const TColumnExpressionSql& sql, const NColumnExpression::TExpressionCompileMode& mode)
 {
-    const bool generated = generatedBody != nullptr;
-    auto queryGraph = CompileVersionedSql(sqlText, exprTextVersion, diagnostics, ctx, sql, generatedBody);
+    const bool generated = std::holds_alternative<NColumnExpression::TGeneratedExpression>(mode);
+    auto queryGraph = CompileVersionedSql(sqlText, exprTextVersion, diagnostics, ctx, sql, mode);
     if (!queryGraph) {
         ctx.AddError(TIssue(diagnostics.CompileFailure));
         return nullptr;
@@ -422,7 +423,7 @@ TExprNode::TPtr CompileScalarExpr(const TString& sqlText, ui32 exprTextVersion, 
 
     TNodeSet visited;
     // TypeOf still needs named column dependencies to recompile after schema changes.
-    if (lambda->Head().ChildrenSize() != 1 || UsesWholeRow(lambda->Tail(), &lambda->Head().Head(), visited)) {
+    if (lambda->Head().ChildrenSize() != 1 || (generated && UsesWholeRow(lambda->Tail(), &lambda->Head().Head(), visited))) {
         ctx.AddError(TIssue(ctx.GetPosition(lambda->Pos()), TStringBuilder()
             << diagnostics.Subject << " must reference columns by name,"
             << " but it uses the whole row (for example TableRow() or JoinTableRow())"));
@@ -453,7 +454,7 @@ TMaybe<TVector<TExprNode::TPtr>> SplitBatchProjection(const TExprNode::TPtr& bat
 TExprNode::TPtr CompileStoredProjection(const TString& sqlText, ui32 exprTextVersion, const TDiagnostics& diagnostics,
     TExprContext& ctx, const TColumnExpressionSql& sql)
 {
-    auto graph = CompileVersionedSql(sqlText, exprTextVersion, diagnostics, ctx, sql, nullptr);
+    auto graph = CompileVersionedSql(sqlText, exprTextVersion, diagnostics, ctx, sql, NColumnExpression::TStoredExpression{});
     if (!graph) {
         ctx.AddError(TIssue(diagnostics.CompileFailure));
         return nullptr;
@@ -494,16 +495,79 @@ TMaybe<TVector<TExprNode::TPtr>> CompileStoredProjectionBatch(const TString& sql
 
 namespace {
 
-bool ValidateDefaultColumnReferences(const TExprNode& lambda, const TString& columnName, TExprContext& ctx) {
-    THashSet<TString> refs;
-    CollectColumnRefs(lambda.Tail(), &lambda.Head().Head(), refs);
-    if (refs.empty()) {
+// Match the spelling emitted by TTableRow and RemoveSystemColumns before type annotation.
+bool IsDirectDefaultRow(const TExprNode& arg, const TExprNode* row, TConstArrayRef<TString> prefixes) {
+    if (&arg == row) {
         return true;
     }
 
-    ctx.AddError(TIssue(ctx.GetPosition(lambda.Pos()), TStringBuilder()
-        << DefaultDiagnostics(columnName).Subject << " cannot reference table columns: " << *refs.begin()));
+    const auto* input = &arg;
+    if (!prefixes.empty()) {
+        if (!arg.IsCallable("RemovePrefixMembers") || arg.ChildrenSize() != 2
+            || !arg.Tail().IsList() || arg.Tail().ChildrenSize() != prefixes.size()) {
+            return false;
+        }
+        for (ui32 i = 0; i < prefixes.size(); ++i) {
+            if (!arg.Tail().Child(i)->IsAtom(prefixes[i])) {
+                return false;
+            }
+        }
+        input = arg.Child(0);
+    }
+    return input->IsCallable("RemoveSystemMembers") && input->ChildrenSize() == 1 && input->Child(0) == row;
+}
+
+bool UsesDefaultRowAsValue(const TExprNode& node, const TExprNode* row, TConstArrayRef<TString> prefixes, TNodeSet& visited) {
+    if (&node == row) {
+        return true;
+    }
+    if (!visited.insert(&node).second) {
+        return false;
+    }
+
+    const bool nonDeterministic = TCoNonDeterministicBase::Match(&node);
+    const ui32 dependencyStart = TCoTzTimeBase::Match(&node) ? 1 : 0;
+
+    for (ui32 i = 0; i < node.ChildrenSize(); ++i) {
+        const auto& child = *node.Child(i);
+        if (nonDeterministic && i >= dependencyStart && child.IsCallable("DependsOn") && child.ChildrenSize() == 1) {
+            if (!IsDirectDefaultRow(child.Head(), row, prefixes) && FindNode(child.HeadPtr(), [row](const TExprNode::TPtr& n) { return n.Get() == row; })) {
+                return true;
+            }
+            continue;
+        }
+
+        if (UsesDefaultRowAsValue(child, row, prefixes, visited)) {
+            return true;
+        }
+    }
+
     return false;
+}
+
+bool ValidateDefaultColumnReferences(const TExprNode& lambda, const TString& columnName,
+    TConstArrayRef<TString> prefixes, TExprContext& ctx)
+{
+    const auto* row = &lambda.Head().Head();
+
+    THashSet<TString> refs;
+    CollectColumnRefs(lambda.Tail(), row, refs);
+
+    if (!refs.empty()) {
+        ctx.AddError(TIssue(ctx.GetPosition(lambda.Pos()), TStringBuilder()
+            << DefaultDiagnostics(columnName).Subject << " cannot reference table columns: " << *refs.begin()));
+        return false;
+    }
+
+    TNodeSet visited;
+    if (UsesDefaultRowAsValue(lambda.Tail(), row, prefixes, visited)) {
+        ctx.AddError(TIssue(ctx.GetPosition(lambda.Pos()), TStringBuilder()
+            << DefaultDiagnostics(columnName).Subject
+            << " may use TableRow() or JoinTableRow() only as a dependency argument on its own, without field access or other expressions"));
+        return false;
+    }
+
+    return true;
 }
 
 }   // namespace
@@ -514,7 +578,7 @@ TExprNode::TPtr CompileGeneratedProjection(const TGeneratedColumnDefinition& col
     const TColumnExpressionSql& sql, TExprContext& ctx)
 {
     const TString query = AssembleGeneratedQuery(column.Expression);
-    return CompileScalarExpr(query, column.ExprTextVersion, GeneratedDiagnostics(column.Name), &column.Expression, ctx, sql);
+    return CompileScalarExpr(query, column.ExprTextVersion, GeneratedDiagnostics(column.Name), ctx, sql, TGeneratedExpression{column.Expression});
 }
 
 TMaybe<TVector<TExprNode::TPtr>> CompileStoredProjections(TConstArrayRef<TGeneratedColumnDefinition> columns,
@@ -609,23 +673,139 @@ bool CheckDefaultExpressionPragmas(const TStringBuf prefix, const NSQLTranslatio
     return false;
 }
 
-TExprNode::TPtr CompileDefaultExpr(const TString& sqlText, ui32 exprTextVersion, const TString& columnName, TExprContext& ctx,
+TExprNode::TPtr CompileDefaultExpr(const TString& expression, ui32 exprTextVersion, const TString& columnName, TExprContext& ctx,
     const TColumnExpressionSql& sql)
 {
     const TDiagnostics diagnostics = DefaultDiagnostics(columnName);
 
-    // The DEFAULT envelope has no FROM, so any read at all is a subquery
-    auto lambda = CompileScalarExpr(sqlText, exprTextVersion, diagnostics, nullptr, ctx, sql);
+    const TString query = TStringBuilder() << "SELECT " << expression;
+    auto lambda = CompileScalarExpr(query, exprTextVersion, diagnostics, ctx, sql, NColumnExpression::TDefaultExpression{diagnostics.Subject});
     if (!lambda) {
         return nullptr;
     }
 
-    // A FROM-less SELECT already rejects column references while parsing; this is the backstop
-    if (!ValidateDefaultColumnReferences(*lambda, columnName, ctx)) {
+    // DEFAULT may use its row as a dependency, but cannot read table columns
+    if (!ValidateDefaultColumnReferences(*lambda, columnName, sql.Settings.ExtraSystemColumnPrefixes, ctx)) {
         return nullptr;
     }
 
     return lambda;
+}
+
+namespace NColumnExpression {
+
+bool CheckColumnExpressionMemoryBudget(const TExprNode& root, TExprContext& ctx, const TColumnExpressionSql& sql) {
+    if (!sql.EnforceMemoryBudget) {
+        return true;
+    }
+
+    if (ctx.ExprNodes.size() > ctx.NodesAllocationLimit) {
+        const auto liveNodes = static_cast<ui64>(std::count_if(ctx.ExprNodes.begin(), ctx.ExprNodes.end(), [](const auto& node) {
+            return !node->Dead();
+        }));
+        if (liveNodes > ctx.NodesAllocationLimit) {
+            ctx.AddError(YqlIssue(ctx.GetPosition(root.Pos()), TIssuesIds::CORE_GC_NODES_LIMIT_EXCEEDED,
+                TStringBuilder() << "Too many allocated nodes, allowed: " << ctx.NodesAllocationLimit << ", current: " << liveNodes));
+            return false;
+        }
+    }
+
+    const auto poolSize = ctx.StringPool.MemoryAllocated() + ctx.StringPool.MemoryWaste();
+    if (poolSize > ctx.StringsAllocationLimit) {
+        ctx.AddError(YqlIssue(ctx.GetPosition(root.Pos()), TIssuesIds::CORE_GC_STRINGS_LIMIT_EXCEEDED,
+            TStringBuilder() << "Too large string pool, allowed: " << ctx.StringsAllocationLimit << ", current: " << poolSize));
+        return false;
+    }
+
+    return true;
+}
+
+bool ExpandColumnLambdas(TExprNode::TPtr& lambda, TExprContext& ctx, TTypeAnnotationContext& types) {
+    auto expand = CreateFunctorTransformer([&types](const TExprNode::TPtr& input, TExprNode::TPtr& output, TExprContext& ctx) {
+        return ExpandApply(input, output, ctx, types);
+    });
+    return InstantTransform(*expand, lambda, ctx) == IGraphTransformer::TStatus::Ok;
+}
+
+} // namespace NColumnExpression
+
+namespace {
+
+bool AnnotateDefaultColumnLambda(TExprNode::TPtr& lambda, const TStructExprType* rowType,
+    TExprContext& ctx, TTypeAnnotationContext& types, bool disablePgCompatibility, const TColumnExpressionSql& sql)
+{
+    const auto transform = NColumnExpression::StartColumnExpressionTransform(ctx, types);
+    // Expanding a nested lambda can replace the outer row argument.
+    return !sql.IsDeadlineExpired()
+        && NColumnExpression::ExpandColumnLambdas(lambda, ctx, types)
+        && NColumnExpression::CheckColumnExpressionMemoryBudget(*lambda, ctx, sql)
+        && UpdateLambdaAllArgumentsTypes(lambda, {rowType}, ctx)
+        && !sql.IsDeadlineExpired()
+        && NKikimr::NKqp::InstantAnnotateKqpTypes(lambda, ctx, types, disablePgCompatibility)
+        && !sql.IsDeadlineExpired()
+        && NColumnExpression::CheckColumnExpressionMemoryBudget(*lambda, ctx, sql);
+}
+
+} // namespace
+
+bool ValidateDefaultColumnDefinition(const TString& expression, ui32 exprTextVersion, const TString& columnName,
+    const TTypeAnnotationNode& columnType, TExprContext& ctx, const TColumnExpressionSql& sql,
+    TTypeAnnotationContext& types, bool disablePgCompatibility)
+{
+    auto lambda = CompileDefaultExpr(expression, exprTextVersion, columnName, ctx, sql);
+    const auto* emptyRowType = ctx.MakeType<TStructExprType>(TVector<const TItemExprType*>{});
+    if (!lambda || !CheckTypeAnnotationEffects(lambda->TailPtr(), ctx)
+        || !AnnotateDefaultColumnLambda(lambda, emptyRowType, ctx, types, disablePgCompatibility, sql))
+    {
+        return false;
+    }
+
+    const auto* expressionType = lambda->GetTypeAnn().Get();
+    const auto diagnostics = DefaultDiagnostics(columnName);
+    if (!expressionType) {
+        ctx.AddError(TIssue(ctx.GetPosition(lambda->Pos()), TStringBuilder() << diagnostics.Subject << " has no inferred type"));
+        return false;
+    }
+
+    const auto& columnUnwrapped = RemoveOptionality(columnType);
+    const auto& expressionUnwrapped = RemoveOptionality(*expressionType);
+    const bool requiresNonNull = columnType.GetKind() != ETypeAnnotationKind::Pg && !columnType.IsOptionalOrNull();
+    const bool nullableMismatch = requiresNonNull && expressionType->IsOptionalOrNull();
+
+    auto body = lambda->TailPtr();
+    // Report a nullability mismatch directly if the underlying types already match.
+    const bool needsConversion = !IsSameAnnotation(columnType, *expressionType)
+        && !(nullableMismatch && IsSameAnnotation(columnUnwrapped, expressionUnwrapped));
+    if (columnUnwrapped.GetKind() != expressionUnwrapped.GetKind()
+        || (needsConversion && TryConvertTo(body, columnType, ctx, types) == IGraphTransformer::TStatus::Error))
+    {
+        ctx.AddError(TIssue(ctx.GetPosition(lambda->Pos()), TStringBuilder()
+            << diagnostics.Subject << " type mismatch, expected: " << columnUnwrapped << ", actual: " << expressionUnwrapped));
+        return false;
+    }
+
+    if (needsConversion) {
+        auto probe = ctx.DeepCopyLambda(*lambda, std::move(body));
+        if (!AnnotateDefaultColumnLambda(probe, emptyRowType, ctx, types, disablePgCompatibility, sql)) {
+            return false;
+        }
+
+        expressionType = probe->GetTypeAnn().Get();
+        if (!expressionType || !IsSameAnnotation(RemoveOptionality(*expressionType), columnUnwrapped)) {
+            ctx.AddError(TIssue(ctx.GetPosition(lambda->Pos()), TStringBuilder()
+                << diagnostics.Subject << " cannot be implicitly converted to " << columnType));
+            return false;
+        }
+    }
+
+    if (nullableMismatch || (requiresNonNull && expressionType->IsOptionalOrNull())) {
+        ctx.AddError(TIssue(ctx.GetPosition(lambda->Pos()), TStringBuilder()
+            << "Column " << columnName << " is declared NOT NULL, but its DEFAULT expression can evaluate to NULL (type "
+            << *expressionType << "). Make the expression non-nullable, for example with COALESCE, or declare the column nullable"));
+        return false;
+    }
+
+    return true;
 }
 
 TMaybe<TVector<TExprNode::TPtr>> CompileStoredDefaultExprs(TConstArrayRef<TString> expressions, ui32 exprTextVersion, TConstArrayRef<TString> columnNames,
@@ -641,7 +821,18 @@ TMaybe<TVector<TExprNode::TPtr>> CompileStoredDefaultExprs(TConstArrayRef<TStrin
         return Nothing();
     }
     const auto diagnostics = columnNames.size() == 1 ? DefaultDiagnostics(columnNames.front()) : BatchDiagnostics(/*generated=*/false);
-    return CompileStoredProjectionBatch(AssembleDefaultQuery(expressions), exprTextVersion, columnNames.size(), diagnostics, ctx, sql);
+    auto lambdas = CompileStoredProjectionBatch(AssembleDefaultQuery(expressions), exprTextVersion, columnNames.size(), diagnostics, ctx, sql);
+    if (!lambdas) {
+        return Nothing();
+    }
+
+    for (size_t i = 0; i < lambdas->size(); ++i) {
+        if (!ValidateDefaultColumnReferences(*(*lambdas)[i], columnNames[i], sql.Settings.ExtraSystemColumnPrefixes, ctx)) {
+            return Nothing();
+        }
+    }
+
+    return lambdas;
 }
 
 }   // namespace NYql

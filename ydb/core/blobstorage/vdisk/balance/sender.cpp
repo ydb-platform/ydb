@@ -54,7 +54,7 @@ namespace {
                         ++Responses;
                     },
                     [&](TDiskPart&& diskPart) {
-                        auto ev = std::make_unique<NPDisk::TEvChunkRead>(
+                        auto ev = NActors::MakeEventUnique<NPDisk::TEvChunkRead>(
                             PDiskCtx->Dsk->Owner,
                             PDiskCtx->Dsk->OwnerRound,
                             diskPart.ChunkIdx,
@@ -71,7 +71,7 @@ namespace {
 
                         TReplQuoter::QuoteMessage(
                             Quoter,
-                            std::make_unique<IEventHandle>(PDiskCtx->PDiskId, selfId, ev.release()),
+                            IEventHandle::CreateUnique(PDiskCtx->PDiskId, selfId, ev.release()),
                             diskPart.Size,
                             0,
                             QuoterThrottledCounter
@@ -153,7 +153,7 @@ namespace {
             auto& queue = (*QueueActorMapPtr)[vDiskId];
             TReplQuoter::QuoteMessage(
                 Ctx->VCtx->ReplNodeRequestQuoter,
-                std::make_unique<IEventHandle>(queue, selfId, ev),
+                IEventHandle::CreateUnique(queue, selfId, ev),
                 dataSize,
                 0,
                 ReplMonGroup.ReplNodeRequestThrottledMicrosecondsPtr()
@@ -298,7 +298,7 @@ namespace {
                 return;
             }
 
-            Schedule(Ctx->Cfg.ReadBatchTimeout, new NActors::TEvents::TEvWakeup(READ_TIMEOUT_TAG)); // read timeout
+            Schedule(Ctx->Cfg.ReadBatchTimeout, NActors::NewEvent<NActors::TEvents::TEvWakeup>(READ_TIMEOUT_TAG)); // read timeout
         }
 
         void Handle(NPDisk::TEvChunkReadResult::TPtr ev) {
@@ -348,7 +348,7 @@ namespace {
 
             Sender.SendPartsOnMain(SelfId(), Reader.GetResult());
 
-            Schedule(Ctx->Cfg.SendBatchTimeout, new NActors::TEvents::TEvWakeup(SEND_TIMEOUT_TAG)); // send timeout
+            Schedule(Ctx->Cfg.SendBatchTimeout, NActors::NewEvent<NActors::TEvents::TEvWakeup>(SEND_TIMEOUT_TAG)); // send timeout
         }
 
         template<class TEvPutResult>
@@ -370,7 +370,7 @@ namespace {
         }
 
         void PassAway() override {
-            Send(NotifyId, new NActors::TEvents::TEvCompleted());
+            Send(NotifyId, NActors::NewEvent<NActors::TEvents::TEvCompleted>());
             YDB_LOG_INFO(VDISKP(Ctx->VCtx, "TSender::PassAway"),
                 {"marker", "BSVB28"});
             TActorBootstrapped::PassAway();

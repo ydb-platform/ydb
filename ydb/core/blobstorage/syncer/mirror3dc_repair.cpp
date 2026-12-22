@@ -31,7 +31,7 @@ class TMirror3dcRepairSyncer : public TActorBootstrapped<TMirror3dcRepairSyncer>
 
     void ClearRestoreTarget() {
         if (RestoreTarget && RestoreTarget->NodeId() != SelfId().NodeId()) {
-            Send(TActivationContext::InterconnectProxy(RestoreTarget->NodeId()), new TEvents::TEvUnsubscribe);
+            Send(TActivationContext::InterconnectProxy(RestoreTarget->NodeId()), NActors::NewEvent<TEvents::TEvUnsubscribe>());
         }
         RestoreTarget.reset();
     }
@@ -42,12 +42,12 @@ class TMirror3dcRepairSyncer : public TActorBootstrapped<TMirror3dcRepairSyncer>
     }
 
     void Finish(NKikimrProto::EReplyStatus status) {
-        Send(NotifyId, new TEvMirror3dcRepairScanResult(status));
+        Send(NotifyId, NActors::NewEvent<TEvMirror3dcRepairScanResult>(status));
         PassAway();
     }
 
     void ReadPage() {
-        std::unique_ptr<TEvBlobStorage::TEvAssimilate> request = std::make_unique<TEvBlobStorage::TEvAssimilate>(
+        std::unique_ptr<TEvBlobStorage::TEvAssimilate> request = NActors::MakeEventUnique<TEvBlobStorage::TEvAssimilate>(
             SkipBlocks, SkipBarriers, SkipBlobs, /*ignoreDecommitState=*/ true, /*reverse=*/ true);
         request->ExpectedGeneration = Info->GroupGeneration;
         request->IncludePartPlacement = true;

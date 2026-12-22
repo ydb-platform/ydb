@@ -707,6 +707,7 @@ void CheckGeneratedKeyBackfill(const TString& keyType, const TVector<TString>& k
     column->SetGeneratedProgram(MakeIncrementProgram(test.Runtime));
     const auto response = test.SendAndWait(std::move(request));
     UNIT_ASSERT_VALUES_EQUAL_C(response.GetStatus(), NKikimrIndexBuilder::DONE, response.DebugString());
+    UNIT_ASSERT_VALUES_EQUAL(response.GetMeteringStats().GetUploadRows(), keys.size());
 
     test.PublishColumnForReads();
     TVector<ui32> readColumns = {1, 2, 3};
@@ -962,6 +963,8 @@ Y_UNIT_TEST_SUITE(DataShardFillIfUnset) {
 
         UNIT_ASSERT_VALUES_EQUAL(replay.GetStatus(), NKikimrIndexBuilder::DONE);
         UNIT_ASSERT_VALUES_EQUAL(replay.GetRequestSeqNoRound(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(replay.GetLastKeyAck(), TSerializedCellVec::Serialize({TCell::Make<ui32>(100)}));
+        UNIT_ASSERT_VALUES_EQUAL(replay.GetMeteringStats().GetUploadRows(), 1u);
         UNIT_ASSERT_VALUES_EQUAL(replay.SerializeAsString(), terminal);
 
         // Rejection must also preserve an already retained terminal response.

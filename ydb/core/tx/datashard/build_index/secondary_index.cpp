@@ -151,6 +151,7 @@ protected:
     TBufferData ReadBuf;
     TBufferData WriteBuf;
     TSerializedCellVec LastUploadedKey;
+    NKikimrIndexBuilder::TMeteringStats AcknowledgedMetering;
 
     TActorId Uploader;
     ui32 RetryCount = 0;
@@ -287,6 +288,14 @@ public:
 
         UploadStatusToMessage(progress->Record);
 
+        if (ColumnBuild && progress->Record.GetStatus() != NKikimrIndexBuilder::ABORTED) {
+            // Durable terminal replies repair missing or reordered transient progress.
+            progress->Record.MutableMeteringStats()->CopyFrom(AcknowledgedMetering);
+            if (!LastUploadedKey.GetBuffer().empty()) {
+                progress->Record.SetLastKeyAck(LastUploadedKey.GetBuffer());
+            }
+        }
+
         if (progress->Record.GetStatus() == NKikimrIndexBuilder::DONE) {
             YDB_LOG_NOTICE("Scan completed successfully",
                 {"debug", Debug()},
@@ -386,40 +395,14 @@ protected:
         UploadStatus.Issues.AddIssues(ev->Get()->Issues);
 
         if (UploadStatus.IsSuccess()) {
-            Stats.Aggr(WriteBuf.GetRows(), WriteBuf.GetRowCellBytes());
-            LastUploadedKey = WriteBuf.ExtractLastKey();
-
-            //send progress
-            TAutoPtr<TEvDataShard::TEvBuildIndexProgressResponse> progress = new TEvDataShard::TEvBuildIndexProgressResponse;
-            FillScanResponseCommonFields(*progress, BuildIndexId, DataShardId, SeqNo);
-
-            // TODO(mbkkt) ReleaseBuffer isn't possible, we use LastUploadedKey for logging
-            progress->Record.SetLastKeyAck(LastUploadedKey.GetBuffer());
-            progress->Record.SetRowsDelta(WriteBuf.GetRows());
-            // TODO: use GetRowCellBytes method?
-            progress->Record.SetBytesDelta(WriteBuf.GetBufferBytes());
-
-            WriteBuf.Clear();
-
-            progress->Record.SetStatus(NKikimrIndexBuilder::EBuildStatus::IN_PROGRESS);
-            UploadStatusToMessage(progress->Record);
-
-            this->Send(ProgressActorId, progress.Release());
-
-            if (ReadBuf.HasReachedLimits(ScanSettings)) {
-                ReadBuf.FlushTo(WriteBuf);
-                Upload();
-            }
-
-            Driver->Touch(EScan::Feed);
+            HandleSuccessfulUpload();
             return;
         }
 
-        if (RetryCount < ScanSettings.GetMaxBatchRetries() && UploadStatus.IsRetriable()) {
+        if (UploadStatus.IsRetriable() && ScheduleRetry(ctx)) {
             YDB_LOG_NOTICE("Row upload failed with retriable error",
                 {"debug", Debug()});
 
-            ctx.Schedule(GetRetryWakeupTimeoutBackoff(RetryCount), new TEvents::TEvWakeup());
             return;
         }
 
@@ -427,6 +410,51 @@ protected:
             {"debug", Debug()});
 
         Driver->Touch(EScan::Final);
+    }
+
+    void HandleSuccessfulUpload() {
+        Stats.Aggr(WriteBuf.GetRows(), WriteBuf.GetRowCellBytes());
+        LastUploadedKey = WriteBuf.ExtractLastKey();
+
+        //send progress
+        TAutoPtr<TEvDataShard::TEvBuildIndexProgressResponse> progress = new TEvDataShard::TEvBuildIndexProgressResponse;
+        FillScanResponseCommonFields(*progress, BuildIndexId, DataShardId, SeqNo);
+
+        // TODO(mbkkt) ReleaseBuffer isn't possible, we use LastUploadedKey for logging
+        progress->Record.SetLastKeyAck(LastUploadedKey.GetBuffer());
+        progress->Record.SetRowsDelta(WriteBuf.GetRows());
+        // TODO: use GetRowCellBytes method?
+        progress->Record.SetBytesDelta(WriteBuf.GetBufferBytes());
+        if (const auto& readBytes = WriteBuf.GetReadBytes()) {
+            AcknowledgedMetering.SetUploadRows(AcknowledgedMetering.GetUploadRows() + WriteBuf.GetRows());
+            AcknowledgedMetering.SetUploadBytes(AcknowledgedMetering.GetUploadBytes() + WriteBuf.GetBufferBytes());
+            AcknowledgedMetering.SetReadRows(AcknowledgedMetering.GetReadRows() + WriteBuf.GetRows());
+            AcknowledgedMetering.SetReadBytes(AcknowledgedMetering.GetReadBytes() + *readBytes);
+            progress->Record.MutableMeteringStats()->CopyFrom(AcknowledgedMetering);
+        }
+
+        WriteBuf.Clear();
+
+        progress->Record.SetStatus(NKikimrIndexBuilder::EBuildStatus::IN_PROGRESS);
+        UploadStatusToMessage(progress->Record);
+
+        this->Send(ProgressActorId, progress.Release());
+
+        if (ReadBuf.HasReachedLimits(ScanSettings)) {
+            ReadBuf.FlushTo(WriteBuf);
+            Upload();
+        }
+
+        Driver->Touch(EScan::Feed);
+    }
+
+    bool ScheduleRetry(const TActorContext& ctx) {
+        if (RetryCount >= ScanSettings.GetMaxBatchRetries()) {
+            return false;
+        }
+
+        ctx.Schedule(GetRetryWakeupTimeoutBackoff(RetryCount), new TEvents::TEvWakeup());
+        return true;
     }
 
     void RetryUpload() {
@@ -618,6 +646,10 @@ private:
         Program = std::move(result.Program);
         InputCells.reserve(InputColumns.size());
 
+        const auto countersGroup = GetServiceCounters(AppData()->Counters, "tablets")->GetSubgroup("subsystem", "generated_column_backfill");
+        const auto bufferBytes = countersGroup->GetCounter("UploadBufferBytes");
+        ReadBuf.TrackBufferBytes(bufferBytes);
+        WriteBuf.TrackBufferBytes(bufferBytes);
         return true;
     }
 
@@ -639,7 +671,7 @@ private:
 
         try {
             auto result = Evaluate(key, cells, keyBytes);
-            ReadBuf.AddRow(TSerializedCellVec(key), std::move(result.Serialized), CountRowCellBytes(key, {}) + result.CellBytes);
+            ReadBuf.AddRow(TSerializedCellVec(key), std::move(result.Serialized), CountRowCellBytes(key, {}) + result.CellBytes, inputBytes);
         } catch (const TMemoryLimitExceededException&) {
             SetBuildError("Generated column evaluation exceeded its memory limit");
             return EScan::Final;
@@ -753,7 +785,7 @@ public:
         }
 
         // Switch to a StateWork that also handles TEvNextValResult.
-        this->Become(&TBuildColumnsScan::SequenceStateFunc);
+        this->Become(&TBuildColumnsScan::StateBuildColumns);
         ScanWaitingForSequences = true;
         TopUpSequenceRequests();
         return {EScan::Sleep, {}};
@@ -802,7 +834,7 @@ public:
     }
 
 private:
-    STFUNC(SequenceStateFunc) {
+    STFUNC(StateBuildColumns) {
         switch (ev->GetTypeRewrite()) {
             HFunc(NSequenceProxy::TEvSequenceProxy::TEvNextValResult, HandleNextVal);
             CFunc(TEvents::TSystem::Wakeup, HandleWakeup);

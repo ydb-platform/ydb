@@ -577,4 +577,7 @@ message TFeatureFlags {
     optional bool EnablePQClusterDiscoveryLocalOnly = 441 [default = false];
     // Enable periodic storage usage reports from KeyValue tablets to SchemeShard for disk quota accounting.
     optional bool EnablePeriodicKeyValueStats = 442 [default = false];
+    // Enable only after all KQP nodes understand TEvStartKqpTasksRequest.StagePrograms.
+    // TODO(KIKIMR-27292): Once rollback to older readers is ruled out, remove the flag and reserve 443.
+    optional bool EnableKqpStageProgramSharing = 443 [default = false];
 }

@@ -874,6 +874,8 @@ public:
 
         auto lightLimit = CaFactory_->MkqlLightProgramMemoryLimit.load();
         auto heavyLimit = CaFactory_->MkqlHeavyProgramMemoryLimit.load();
+        // Memory estimation and actor creation both require complete programs.
+        ev->Get()->RestoreStagePrograms();
         const ui32 tasksCount = msg.GetTasks().size();
 
         // The initial memory (M) of a task is the limit it's started with, the elastic one (E) - what it's expected to grow by

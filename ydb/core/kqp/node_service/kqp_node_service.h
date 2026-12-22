@@ -44,6 +44,20 @@ struct TEvKqpNode {
         explicit TEvStartKqpTasksRequest(TIntrusivePtr<NActors::TProtoArenaHolder> arena)
             : TEventPBBase(std::move(arena))
         {}
+
+        void RestoreStagePrograms() {
+            const auto& programs = Record.GetStagePrograms();
+            if (programs.empty()) {
+                return;
+            }
+            for (auto& task : *Record.MutableTasks()) {
+                if (auto it = programs.find(task.GetStageId()); it != programs.end()) {
+                    task.MergeFrom(it->second);
+                }
+            }
+            Record.MutableStagePrograms()->clear();
+            InvalidateCachedByteSize();
+        }
     };
 
     struct TEvStartKqpTasksResponse : public TEventPB<TEvStartKqpTasksResponse,

@@ -1,12 +1,16 @@
 import os
+import re
+import socket
 import subprocess
 
+import pytest
 import yatest.common
 
 
-def _run(*args, **env):
+def _run(*args, binary=None, cwd=None, **env):
     return subprocess.run(
-        [yatest.common.binary_path("ydb/apps/ydbd/ydbd"), *args],
+        [binary or yatest.common.binary_path("ydb/apps/ydbd/ydbd"), *args],
+        cwd=cwd,
         env=dict(os.environ, NO_COLOR="1", YDB_TEST_DISABLE_MLOCK="1", **env),
         text=True,
         capture_output=True,
@@ -14,27 +18,150 @@ def _run(*args, **env):
     )
 
 
-def test_root_help_preserves_legacy_commands_and_lists_client():
-    result = _run("-hh")
+def _help(*args):
+    result = _run(*args)
     assert result.returncode == 0, result.stderr
-    help_text = result.stdout + result.stderr
-    for name in ("server", "client", "db", "cms"):
-        assert f"─ {name} " in help_text
+    return result.stdout + result.stderr
+
+
+def _commands(text):
+    return re.findall(r"^[├└]─ (\S+)", text, re.MULTILINE)
+
+
+@pytest.mark.parametrize("mode", ["-h", "--help", "-hh"])
+def test_root_help_only_lists_public_commands(mode):
+    assert _commands(_help(mode)) == ["server", "client", "tools"]
+
+
+def test_legacy_root_options_only_in_detailed_help():
+    short_help = _help("-h")
+    detailed_help = _help("-hh")
+    for option in (
+        "server", "token", "token-file", "profile", "ca-file", "client-cert-file",
+        "client-cert-key-file", "client-cert-key-password-file", "user", "password-file", "no-password",
+        "allocator-info", "compatibility-info", "time", "progress",
+    ):
+        pattern = rf"--{option}(?![\w-])"
+        assert not re.search(pattern, short_help), option
+        assert re.search(pattern, detailed_help), option
+
+
+@pytest.mark.parametrize(
+    "path, commands",
+    [
+        ((), {"disk", "config", "scheme", "admin"}),
+        (("disk",), {"info", "format", "obliterate"}),
+        (("config",), {"validate"}),
+        (("scheme",), {"execute"}),
+        (("admin",), {"bs", "console"}),
+    ],
+)
+def test_tools_help(path, commands):
+    assert set(_commands(_help("tools", *path, "--help"))) == commands
+
+
+def test_scheme_execute_connection_options_on_leaf(tmp_path):
+    command = ("tools", "scheme", "execute")
+    help_text = _help(*command, "--help")
+    for option in ("--server", "--token-file", "--ca-file", "--txid"):
+        assert option in help_text
+    assert "Global options:" not in _help(*command, "-hh")
+
+    # An empty TModifyScript exercises parsing without issuing any RPCs.
+    script = tmp_path / "empty.textproto"
+    script.write_text("# No operations.\n")
+    endpoint = "grpc://127.0.0.1:1"
+    missing_ca = str(tmp_path / "missing-ca.pem")
+    current = _run(
+        *command, "--server", endpoint, "-k", "test-token", "--txid", str(script),
+        YDB_SERVER="grpcs://127.0.0.1:1", YDB_CA_FILE=missing_ca,
+    )
+    assert current.returncode == 0, current.stderr
+    assert not current.stdout
+    assert not current.stderr
+
+    tls = _run(*command, str(script), YDB_SERVER="grpcs://127.0.0.1:1", YDB_CA_FILE=missing_ca)
+    assert tls.returncode != 0
+    assert "missing-ca.pem" in tls.stderr
+
+    legacy = _run("-s", endpoint, "-k", "test-token", "db", "schema", "execute", "--txid", str(script))
+    assert legacy.returncode == 0, legacy.stderr
+    assert legacy.stdout == current.stdout
+    assert " tools scheme execute instead." in legacy.stderr
+    assert "test-token" not in legacy.stderr
+
+    misplaced = _run("-s", endpoint, *command, str(script))
+    assert misplaced.returncode != 0
+    assert "after 'tools scheme execute'" in misplaced.stderr
+
+    missing_token = str(tmp_path / "missing-token")
+    invalid = _run(*command, "--token-file", missing_token, str(script))
+    assert invalid.returncode != 0
+    assert "missing-token" in invalid.stderr
+
+
+def test_temporary_admin_tools_keep_root_connection_options():
+    help_text = _help("-s", "grpc://127.0.0.1:1", "tools", "admin", "bs", "config", "--help")
+    assert set(_commands(help_text)) == {"init", "invoke"}
+    assert "Deprecated" not in help_text
+
+
+@pytest.fixture
+def run_alias(tmp_path):
+    (tmp_path / "custom-ydb").symlink_to(yatest.common.binary_path("ydb/apps/ydbd/ydbd"))
+
+    def run(*args):
+        return _run(*args, binary="./custom-ydb", cwd=tmp_path)
+
+    return run
+
+
+def test_hidden_local_command_preserves_behavior_and_uses_actual_invocation(run_alias):
+    args = ("config", "validate", "--current", "missing-current.yaml", "--candidate", "missing-candidate.yaml")
+    current = run_alias("tools", *args)
+    legacy = run_alias(*args)
+    assert current.returncode != 0
+    assert "missing-current.yaml" in current.stderr
+    assert legacy.returncode == current.returncode
+    assert legacy.stdout == current.stdout
+    assert legacy.stderr == (
+        "Warning: Deprecated; will be removed. Use ./custom-ydb tools config validate instead.\n" + current.stderr
+    )
+
+
+@pytest.mark.parametrize("sources, replacement", [
+    (["--src", "/Root/one"], "scheme cp"),
+    (["--src", "/Root/one", "--source", "/Root/two"], "tools copy"),
+])
+def test_legacy_copy_hint_uses_parsed_sources(run_alias, sources, replacement):
+    # Missing destinations cause a local error before the RPC.
+    result = run_alias("-s", "grpc://127.0.0.1:1", "db", "schema", "table", "copy", "--db", "/Root", *sources)
+    assert result.returncode != 0
+    assert f"Use ./custom-ydb client {replacement} instead" in result.stderr
+
+
+def test_legacy_command_suggests_client_connection_help(run_alias):
+    # Reserve the port without listening so no request can reach a database.
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        endpoint = f"grpc://127.0.0.1:{sock.getsockname()[1]}"
+        result = run_alias("-s", endpoint, "db", "schema", "ls", "/Root")
+    assert result.returncode != 0
+    assert result.stderr.startswith(
+        "Warning: Deprecated; will be removed. Use ./custom-ydb client scheme ls instead. "
+        "Connection options: ./custom-ydb client --help\n"
+    )
 
 
 def test_client_help_uses_invoked_binary():
-    result = _run("client", "--help")
-    assert result.returncode == 0, result.stderr
-    help_text = result.stdout + result.stderr
+    help_text = _help("client", "--help")
     assert "ydbd client [options...]" in help_text
     assert "--endpoint" in help_text
     assert "─ scheme " in help_text
 
 
 def test_client_uses_default_topic_codecs():
-    result = _run("client", "topic", "write", "--help")
-    assert result.returncode == 0, result.stderr
-    help_text = result.stdout + result.stderr
+    help_text = _help("client", "topic", "write", "--help")
     for codec in ("RAW", "ZSTD", "GZIP"):
         assert codec in help_text
     assert "LZOP" not in help_text

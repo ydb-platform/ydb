@@ -8,6 +8,8 @@
 #include <library/cpp/malloc/api/malloc.h>
 #include <util/folder/path.h>
 #include <util/folder/dirut.h>
+#include <util/generic/algorithm.h>
+#include <util/string/join.h>
 #include <util/string/strip.h>
 #include <util/system/env.h>
 
@@ -38,6 +40,142 @@ using namespace NYdb::NConsoleClient;
 
 extern void AddClientCommandServer(TClientCommandTree& parent, std::shared_ptr<TModuleFactories> factories);
 
+namespace {
+
+std::unique_ptr<TClientCommand> CreateToolsCommand(TClientCommandRootKikimrBase& root) {
+    auto tools = std::make_unique<TClientCommandTree>(
+        "tools", std::initializer_list<TString>{}, "Tools for local resources and internal server APIs");
+
+    tools->AddCommand(CreateClientCommandDisk());
+    tools->AddCommand(std::make_unique<TClientCommandConfig>());
+
+    auto scheme = std::make_unique<TClientCommandTree>(
+        "scheme", std::initializer_list<TString>{}, "Internal scheme operations");
+    scheme->AddCommand(CreateToolsSchemeExecute(root));
+    tools->AddCommand(std::move(scheme));
+
+    auto admin = std::make_unique<TClientCommandTree>("admin", std::initializer_list<TString>{}, "Legacy server administration");
+    auto bs = std::make_unique<TClientCommandTree>("bs", std::initializer_list<TString>{"blobstorage"}, "Blob Storage management");
+    bs->AddCommand(CreateClientCommandBsConfig(false));
+    bs->AddCommand(CreateClientCommandGenConfig());
+    admin->AddCommand(std::move(bs));
+    admin->AddCommand(std::make_unique<TClientCommandConsole>());
+    tools->AddCommand(std::move(admin));
+    return tools;
+}
+
+struct TLegacyReplacement {
+    TString Path;
+    TString Scope;
+};
+
+TLegacyReplacement FindLegacyReplacement(const TString& path, const TClientCommand::TConfig& config) {
+    const auto& options = *config.ParseResult;
+    static const THashMap<TStringBuf, TStringBuf> replacements{
+        {"config validate", "tools config validate"},
+        {"whoami", "client discovery whoami"},
+        {"discovery list", "client discovery list"},
+        {"db schema ls", "client scheme ls"},
+        {"db schema mkdir", "client scheme mkdir"},
+        {"db schema chown", "client scheme permissions chown"},
+        {"db schema access add", "client scheme permissions grant"},
+        {"db schema access remove", "client scheme permissions revoke"},
+        {"db schema access set-inheritance", "client scheme permissions set-inheritance"},
+        {"db schema access clear-inheritance", "client scheme permissions clear-inheritance"},
+        {"db schema execute", "tools scheme execute"},
+        {"admin database list", "client admin database list"},
+        {"admin database options", "client admin database options"},
+        {"admin database * status", "client admin database status"},
+        {"admin database * remove", "client admin database remove"},
+        {"admin database * pools add", "client admin database storage-units add"},
+        {"admin database * quotas change", "client admin database quotas set"},
+        {"admin tablet # execute", "client admin tablet execute"},
+        {"admin tablet # kill", "client admin tablet restart"},
+        {"admin tablet drain", "client admin node drain"},
+    };
+
+    if (path == "db schema describe") {
+        const auto args = options.GetFreeArgs();
+        if (args.empty() || !args.front().StartsWith('/') || options.Has("tree") || options.Has("protobuf") ||
+            options.Has("backup") || options.Has("stats") || options.Has("boundaries"))
+        {
+            return {};
+        }
+        return {"client scheme describe", " for the public description by path"};
+    }
+    if (path == "db schema drop") {
+        return {"client scheme rm", " for supported object types"};
+    }
+    if (path == "db schema table copy") {
+        if (const auto* sources = options.FindResult("source"); sources && sources->Count() > 1) {
+            return {"client tools copy", " to copy a set of tables atomically"};
+        }
+        return {"client scheme cp", " to copy one table"};
+    }
+    if (path == "admin database * create") {
+        if (options.Has("serverless")) {
+            return {"client admin database create serverless", {}};
+        }
+        if (options.Has("shared")) {
+            return {"client admin database create shared", {}};
+        }
+        return {"client admin database create dedicated", {}};
+    }
+    if (path == "admin node *" || path == "admin node * drain") {
+        const TString& target = config.Tokens.at(2);
+        if (target == "." || (path == "admin node *" && options.GetFreeArgCount() != 0)) {
+            return {};
+        }
+        if (path.EndsWith(" drain")) {
+            return {"client admin node drain", {}};
+        }
+        return {IsNumber(target) ? "client admin node get" : "client admin node list", {}};
+    }
+    constexpr TStringBuf bsPrefix = "admin blobstorage ";
+    if (path.StartsWith(bsPrefix)) {
+        const TStringBuf suffix = TStringBuf(path).substr(bsPrefix.size());
+        if (suffix == "disk info" || suffix == "disk format" || suffix == "disk obliterate") {
+            return {TStringBuilder() << "tools " << suffix, {}};
+        }
+        if (suffix == "config init" || suffix == "config invoke" || suffix == "genconfig static") {
+            return {TStringBuilder() << "tools admin bs " << suffix, {}};
+        }
+    }
+    if (path.StartsWith("admin console ")) {
+        return {TStringBuilder() << "tools " << path, {}};
+    }
+    // Old CMS request and permission identifiers are not MaintenanceService identifiers.
+    if (path == "cms request restart host" && !options.Has("evict-vdisks") && !options.Has("tenant-policy")) {
+        const auto targets = options.GetFreeArgs();
+        const auto numeric = CountIf(targets, [](const TString& value) { return IsNumber(value); });
+        if (numeric == 0) {
+            return {"client admin cluster maintenance lock host", " for new host maintenance tasks"};
+        }
+        if (static_cast<size_t>(numeric) == targets.size()) {
+            return {"client admin cluster maintenance lock node", " for new node maintenance tasks"};
+        }
+    }
+    if (path == "cms request replace device") {
+        const auto devices = options.GetFreeArgs();
+        if (AllOf(devices, [](const TString& value) { return value.StartsWith('/'); })) {
+            return {"client admin cluster maintenance lock pdisk", " for new physical disk maintenance tasks"};
+        }
+    }
+    if (path == "cms request list" || path == "cms permission list") {
+        return {"client admin cluster maintenance list", " for new maintenance tasks"};
+    }
+    if (path == "cms state") {
+        return {"client admin node list", " to list nodes"};
+    }
+
+    if (const auto it = replacements.find(path); it != replacements.end()) {
+        return {TString(it->second), {}};
+    }
+    return {};
+}
+
+} // namespace
+
 class TClientCommandRoot : public TClientCommandRootKikimrBase {
     // Dummy storage for hidden global opts consumed by "run" command.
     // The actual values are re-parsed from InitialArgV inside TCommandRun::Run().
@@ -56,12 +194,15 @@ public:
         // Visible commands
         AddClientCommandServer(*this, factories);
         AddCommand(std::make_unique<TEmbeddedYdbClientCommand>());
-        AddCommand(std::make_unique<TClientCommandAdmin>());
-        AddCommand(std::make_unique<TClientCommandDb>());
-        AddCommand(std::make_unique<TClientCommandCms>());
-        AddCommand(std::make_unique<TCommandWhoAmI>());
-        AddCommand(std::make_unique<TClientCommandDiscovery>());
-        AddCommand(std::make_unique<TClientCommandConfig>());
+        AddCommand(CreateToolsCommand(*this));
+
+        // Keep existing scripts working during the transition.
+        AddHiddenCommand(std::make_unique<TClientCommandAdmin>());
+        AddHiddenCommand(std::make_unique<TClientCommandDb>());
+        AddHiddenCommand(std::make_unique<TClientCommandCms>());
+        AddHiddenCommand(std::make_unique<TCommandWhoAmI>());
+        AddHiddenCommand(std::make_unique<TClientCommandDiscovery>());
+        AddHiddenCommand(std::make_unique<TClientCommandConfig>());
 
         // Hidden commands
         AddHiddenCommand(NewCommandRun(std::move(factories)));
@@ -75,18 +216,27 @@ public:
         AddHiddenCommand(NewCommandActorsysPerfTest());
     }
 
-    void Config(TConfig& config) override {
+    void SetServerAddress(const TString& address) {
+        Address = address.empty() ? GetEnv("YDB_SERVER", GetEnv("KIKIMR_SERVER")) : address;
+        // The leaf parser loads TLS files from the environment before ParseAddress runs.
+        EnableSsl = Address.StartsWith("grpcs://");
+    }
+
+    void AddConnectionOptions(TConfig& config) override {
+        SetServerAddress({});
         TClientCommandOptions& opts = *config.Opts;
-        HideOptions(config.Opts->GetOpts());
-        // Restore --help visibility after HideOptions hid everything
-        if (auto* helpOpt = config.Opts->GetOpts().FindLongOption("help")) {
-            helpOpt->Hidden_ = false;
-        }
         opts.AddLongOption('k', "token", "Security token").RequiredArgument("TOKEN").StoreResult(&Token);
         opts.AddLongOption('s', "server", "Server address to connect")
-            .RequiredArgument("HOST[:PORT]").StoreResult(&Address);
+            .RequiredArgument("HOST[:PORT]").Handler([this](const TString& value) { SetServerAddress(value); });
+        TClientCommandRootKikimrBase::AddConnectionOptions(config);
+    }
 
+    void Config(TConfig& config) override {
         NLastGetopt::TOpts& nOpts = config.Opts->GetOpts();
+        HideOptions(nOpts);
+        if (auto* helpOpt = nOpts.FindLongOption("help")) {
+            helpOpt->Hidden_ = false;
+        }
         nOpts.AddLongOption(0, "allocator-info", "Print the name of allocator linked to the binary and exit")
             .NoArgument().Handler(&PrintAllocatorInfoAndExit);
         nOpts.AddLongOption(0, "compatibility-info", "Print compatibility info of this binary and exit")
@@ -122,7 +272,9 @@ public:
         TClientCommandRootKikimrBase::Config(config);
 
         if (config.HelpCommandVerbosityLevel <= 1) {
-            for (const auto& name : {"allocator-info", "compatibility-info", "time", "progress"}) {
+            for (const auto& name : {"allocator-info", "compatibility-info", "time", "progress",
+                     "token", "server", "ca-file", "client-cert-file", "client-cert-key-file",
+                     "client-cert-key-password-file", "token-file", "profile", "user", "password-file", "no-password"}) {
                 if (auto* opt = nOpts.FindLongOption(name)) {
                     opt->Hidden_ = true;
                 }
@@ -136,6 +288,7 @@ public:
             << colors.BoldColor() << "Quick start" << colors.OldColor() << ":" << Endl
             << "  Start server:  " << programName << " server [server options...]" << Endl
             << "  Manage YDB:    " << programName << " client [options...] <subcommand>" << Endl
+            << "  Server tools:  " << programName << " tools <subcommand>" << Endl
             << Endl
             << colors.BoldColor() << "Subcommands" << colors.OldColor() << ":" << Endl;
         RenderCommandDescription(stream, config.HelpCommandVerbosityLevel > 1, colors, BEGIN, "", true);
@@ -191,19 +344,54 @@ public:
             TClientCommandRootBase::Parse(config);
             return;
         }
+        if (!args.empty() && args.front() == "tools") {
+            TClientCommandRootBase::Parse(config);
+            // Only temporary admin tools use the legacy global connection options.
+            if (config.ArgC > 1 && TStringBuf(config.ArgV[1]) == "admin") {
+                ParseConnection(config);
+                return;
+            }
+            if (config.ParseResult->GetFreeArgsPos() != 1) {
+                if (config.ArgC > 1 && TStringBuf(config.ArgV[1]) == "scheme") {
+                    throw TMisuseException() << "Specify connection options after 'tools scheme execute'.";
+                }
+                throw TMisuseException() << "Local tools do not accept global connection options.";
+            }
+            HideOptions(Opts.GetOpts());
+            return;
+        }
         TClientCommandRootKikimrBase::Parse(config);
     }
 
-    void ParseAddress(TConfig& config) override {
-        if (Address.empty()) {
-            TString ydbServer = GetEnv("YDB_SERVER");
-            if (ydbServer == nullptr) {
-                ydbServer = GetEnv("KIKIMR_SERVER");
+    void Prepare(TConfig& config) override {
+        TClientCommandRootKikimrBase::Prepare(config);
+        // The leaf's parsed options are available here, before ValidateAndRun restores the root's.
+        if (SelectedCommand && SelectedCommand->Hidden &&
+            (SelectedCommand->Name == "admin" || SelectedCommand->Name == "db" ||
+             SelectedCommand->Name == "cms" || SelectedCommand->Name == "discovery" ||
+             SelectedCommand->Name == "whoami" || SelectedCommand->Name == "config"))
+        {
+            // Canonical names fold aliases and replace IDs and paths with placeholders.
+            TVector<TString> path;
+            const TClientCommand* command = this;
+            for (const auto& token : config.Tokens) {
+                command = command->FindNextCommand(token);
+                path.push_back(command->Name);
             }
-            if (ydbServer != nullptr) {
-                Address = ydbServer;
+            const auto replacement = FindLegacyReplacement(JoinSeq(" ", path), config);
+            if (replacement.Path) {
+                const auto* invocation = config.InitialArgV[0];
+                Cerr << "Warning: Deprecated; will be removed. Use " << invocation << " " << replacement.Path
+                     << " instead" << replacement.Scope << ".";
+                if (replacement.Path.StartsWith("client ")) {
+                    Cerr << " Connection options: " << invocation << " client --help";
+                }
+                Cerr << Endl;
             }
         }
+    }
+
+    void ParseAddress(TConfig& config) override {
         config.Address = Address;
 
         TCommandConfig::TServerEndpoint endpoint = TCommandConfig::ParseServerAddress(Address);

@@ -196,14 +196,6 @@ namespace NLongTxService {
                 Orbit = std::move(orbit);
             }
 
-<<<<<<< HEAD
-            TString DatabaseName;
-            TVector<NKikimr::TTableId> TableIds;
-=======
-            void SetOptionalArg(const TRowVersion& snapshot) {
-                Snapshot = snapshot;
-            }
-
             void SetOptionalArg(TString sessionId) {
                 SessionId = std::move(sessionId);
             }
@@ -211,10 +203,6 @@ namespace NLongTxService {
             TString DatabaseName;
             TVector<NKikimr::TTableId> TableIds;
             TString SessionId;
-            // Register this exact version within the local promotion window; locking must be enabled.
-            // Readers must still check that its history exists.
-            TMaybe<TRowVersion> Snapshot;
->>>>>>> 90558b0618a (Show SessionId in Locked Snapshots UI (#64134))
             NLWTrace::TOrbit Orbit;
         };
 

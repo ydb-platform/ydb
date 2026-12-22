@@ -104,6 +104,8 @@ private:
 struct TOptimizerStatistics {
     struct TKeyColumns : public TSimpleRefCount<TKeyColumns> {
         TVector<TString> Data;
+        // The label of the relation the key belongs to, set by the join search; empty when unknown
+        TString Relation;
         explicit TKeyColumns(TVector<TString> data) : Data(std::move(data)) {}
 
         TVector<TJoinColumn> ToJoinColumns(const TString& alias) {

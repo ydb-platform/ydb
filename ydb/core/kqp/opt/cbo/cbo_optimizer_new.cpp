@@ -145,9 +145,12 @@ bool IsPKJoin(const TOptimizerStatistics& stats, const TVector<TJoinColumn>& joi
         return false;
     }
 
+    // Keys name bare columns: a key bound to its relation needs the columns of that relation, not a namesake
+    const auto& relation = stats.KeyColumns->Relation;
     for (const auto& name : stats.KeyColumns->Data) {
-        if (std::find_if(joinKeys.begin(), joinKeys.end(),
-                         [&](const TJoinColumn& c) { return c.AttributeName == name; }) == joinKeys.end()) {
+        if (std::find_if(joinKeys.begin(), joinKeys.end(), [&](const TJoinColumn& c) {
+                return c.AttributeName == name && (relation.empty() || c.RelName == relation);
+            }) == joinKeys.end()) {
             return false;
         }
     }

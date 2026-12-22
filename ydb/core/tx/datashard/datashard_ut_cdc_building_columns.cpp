@@ -4,6 +4,7 @@
 
 #include <ydb/core/tx/datashard/ut_common/datashard_ut_common.h>
 
+#include <ydb/core/protos/generated_column.pb.h>
 #include <ydb/core/protos/grpc_pq_old.pb.h>
 #include <ydb/core/protos/msgbus_pq.pb.h>
 #include <ydb/core/protos/pqconfig.pb.h>
@@ -245,7 +246,7 @@ Y_UNIT_TEST_SUITE(CdcBuildingColumns) {
 
     Y_UNIT_TEST(SchemaChangeAfterBuildCompletion) {
         const auto schema = MakeIntrusive<TUserTable>(1u, BuildingColumnsSchema(), 0u);
-        UNIT_ASSERT(schema->FinishColumnBuilding());
+        UNIT_ASSERT(schema->FinishUnownedColumnBuilding());
         schema->SetTableSchemaVersion(18);
 
         auto expected = ExpectedSchemaChange();
@@ -256,6 +257,76 @@ Y_UNIT_TEST_SUITE(CdcBuildingColumns) {
         AssertJsonEqual(SerializeSchemaChange(schema), expected);
     }
 
+    Y_UNIT_TEST_TWIN(ColumnBuildOwnershipSelection, Cancel) {
+        auto description = BuildingColumnsSchema();
+        for (auto& column : *description.MutableColumns()) {
+            if (column.GetId() == 10) {
+                column.SetBuildIndexId(100);
+            }
+        }
+        auto* unrelated = description.AddColumns();
+        unrelated->SetId(14);
+        unrelated->SetName("other_build");
+        unrelated->SetTypeId(NScheme::NTypeIds::Uint32);
+        unrelated->SetIsBuildInProgress(true);
+        unrelated->SetBuildIndexId(200);
+        auto* generated = description.AddColumns();
+        generated->SetId(16);
+        generated->SetName("unowned_generated");
+        generated->SetTypeId(NScheme::NTypeIds::Uint32);
+        generated->SetIsBuildInProgress(true);
+        generated->MutableDefaultFromExpression()->SetStored(true);
+        generated->MutableDefaultFromExpression()->SetExprText("42u");
+        const auto table = MakeIntrusive<TUserTable>(1u, description, 0u);
+        table->GetSchema(description); // Construction normalizes partition configuration defaults.
+        const auto outcome = Cancel ? TUserTable::EColumnBuildOutcome::Cancel : TUserTable::EColumnBuildOutcome::Apply;
+        UNIT_ASSERT(!table->FinishOwnedColumnBuilding(10, 101, outcome));
+        NKikimrSchemeOp::TTableDescription unchanged;
+        table->GetSchema(unchanged);
+        UNIT_ASSERT_VALUES_EQUAL(unchanged.SerializeAsString(), description.SerializeAsString());
+
+        // Legacy completion publishes only the unowned column, leaving the owned column hidden.
+        UNIT_ASSERT(table->FinishUnownedColumnBuilding());
+        UNIT_ASSERT(!table->FinishUnownedColumnBuilding());
+        UNIT_ASSERT(!table->Columns.at(6).IsBuildInProgress);
+        UNIT_ASSERT(table->Columns.at(10).IsBuildInProgress);
+        UNIT_ASSERT_VALUES_EQUAL(table->Columns.at(10).BuildIndexId, 100u);
+        UNIT_ASSERT_VALUES_EQUAL(table->FinishOwnedColumnBuilding(10, 100, outcome), !Cancel);
+        UNIT_ASSERT(!table->FinishOwnedColumnBuilding(10, 100, outcome));
+
+        NKikimrSchemeOp::TTableDescription persisted;
+        table->GetSchema(persisted);
+        const auto restored = MakeIntrusive<TUserTable>(1u, persisted, 0u);
+        for (const auto& current : {table, restored}) {
+            UNIT_ASSERT_VALUES_EQUAL(current->GetTableSchemaVersion(), 17u);
+            UNIT_ASSERT(!current->Columns.at(6).IsBuildInProgress);
+            UNIT_ASSERT_VALUES_EQUAL(current->Columns.at(10).IsBuildInProgress, Cancel);
+            UNIT_ASSERT_VALUES_EQUAL(current->Columns.at(10).BuildIndexId, 0u);
+            UNIT_ASSERT(current->Columns.at(14).IsBuildInProgress);
+            UNIT_ASSERT_VALUES_EQUAL(current->Columns.at(14).BuildIndexId, 200u);
+            UNIT_ASSERT(!current->FinishOwnedColumnBuilding(16, 0, TUserTable::EColumnBuildOutcome::Apply));
+            UNIT_ASSERT(current->Columns.at(16).IsStoredGenerated);
+            UNIT_ASSERT(current->Columns.at(16).IsBuildInProgress);
+            UNIT_ASSERT_VALUES_EQUAL(current->Columns.at(16).BuildIndexId, 0u);
+            UNIT_ASSERT(!current->FinishOwnedColumnBuilding(10, 100, outcome));
+            auto expected = ExpectedSchemaChange();
+            auto& columns = expected["tableChanges"][0]["table"]["columns"];
+            columns["pending_flag"] = ParseJson(R"({"type":"Bool","family":"archive"})");
+            if (!Cancel) {
+                columns["pending_score"] = ParseJson(R"({"type":"Double","family":"default"})");
+            }
+            AssertJsonEqual(SerializeSchemaChange(current), expected);
+        }
+        for (const auto& column : persisted.GetColumns()) {
+            if (column.GetId() == 6 || column.GetId() == 10) {
+                continue;
+            }
+            const auto original = FindIf(description.GetColumns(), [&](const auto& item) { return item.GetId() == column.GetId(); });
+            UNIT_ASSERT(original != description.GetColumns().end());
+            UNIT_ASSERT_VALUES_EQUAL(column.SerializeAsString(), original->SerializeAsString());
+        }
+    }
+
     Y_UNIT_TEST(SchemaChangeAfterBuildCancellation) {
         const auto schema = MakeIntrusive<TUserTable>(1u, BuildingColumnsSchema(), 0u);
         NKikimrSchemeOp::TTableDescription alter;
@@ -264,7 +335,7 @@ Y_UNIT_TEST_SUITE(CdcBuildingColumns) {
         alter.AddDropColumns()->SetId(6);
         alter.AddDropColumns()->SetId(10);
         const auto cancelled = MakeIntrusive<TUserTable>(*schema, alter);
-        UNIT_ASSERT(!cancelled->FinishColumnBuilding());
+        UNIT_ASSERT(!cancelled->FinishUnownedColumnBuilding());
 
         auto expected = ExpectedSchemaChange();
         expected["tableChanges"][0]["table"]["schemaVersion"] = 18;

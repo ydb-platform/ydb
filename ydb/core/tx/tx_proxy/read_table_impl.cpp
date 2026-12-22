@@ -483,7 +483,7 @@ private:
         YDB_LOG_DEBUG("Sending TEvNagivateKeySet",
             {"logPrefix", LogPrefix},
             {"tablePath", Settings.TablePath});
-        ctx.Send(Services.SchemeCache, NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySet>(TAutoPtr(request.Release())));
+        ctx.Send(Services.SchemeCache, NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySet>(std::move(request)));
 
         Become(&TThis::StateWaitNavigate);
     }

@@ -339,7 +339,7 @@ struct TSetup : public NUnitTest::TBaseFixture {
 
     void TearDown(NUnitTest::TTestContext& /* ctx */) override {
         for (const TActorId& actorId : RegisteredActors) {
-            Rt->Send(IEventHandle::Create(actorId, Edge, new TEvents::TEvPoisonPill()), Node);
+            Rt->Send(new IEventHandle(actorId, Edge, new TEvents::TEvPoisonPill()), Node);
         }
     }
 

@@ -2,7 +2,7 @@
 
 #include <cstring>
 #include <ydb/core/base/blobstorage.h>
-#include <ydb/core/blobstorage/pdisk/blobstorage_pdisk_util_space_color.h>
+#include <ydb/core/blobstorage/base/blobstorage_space_color.h>
 
 namespace NKikimr {
 namespace NFake {
@@ -72,12 +72,19 @@ namespace NFake {
 
             // validate put against set blocks
             if (!msg->IgnoreBlock && IsBlocked(id.TabletID(), id.Generation())) {
-                return new TEvBlobStorage::TEvPutResult(NKikimrProto::BLOCKED, id, GetStorageStatusFlags(), GroupId, 0.f);
+                return NActors::NewEvent<TEvBlobStorage::TEvPutResult>(NKikimrProto::BLOCKED, id, GetStorageStatusFlags(), GroupId, 0.f);
             }
             for (const auto& [tabletId, generation] : msg->ExtraBlockChecks) {
                 if (IsBlocked(tabletId, generation)) {
-                    return new TEvBlobStorage::TEvPutResult(NKikimrProto::BLOCKED, id, GetStorageStatusFlags(), GroupId, 0.f);
+                    return NActors::NewEvent<TEvBlobStorage::TEvPutResult>(NKikimrProto::BLOCKED, id, GetStorageStatusFlags(), GroupId, 0.f);
                 }
+            }
+
+            // the tablet has been deleted for good, so this blob is not needed by anyone; a regular put
+            // is already BLOCKED above, an IgnoreBlock one is accepted and dropped right away, which is
+            // what the real group does at its next compaction
+            if (IsTabletDeleted(id.TabletID())) {
+                return NActors::NewEvent<TEvBlobStorage::TEvPutResult>(NKikimrProto::OK, id, GetStorageStatusFlags(), GroupId, 0.f);
             }
 
             // check if this blob is not being collected -- writing such blob is a violation of BS contract
@@ -106,7 +113,7 @@ namespace NFake {
             if (msg->IssueKeepFlag) {
                 it->second.Keep = true;
             }
-            return new TEvBlobStorage::TEvPutResult(NKikimrProto::OK, id, GetStorageStatusFlags(), GroupId, 0.f);
+            return NActors::NewEvent<TEvBlobStorage::TEvPutResult>(NKikimrProto::OK, id, GetStorageStatusFlags(), GroupId, 0.f);
         }
 
         TEvBlobStorage::TEvGetResult* Handle(TEvBlobStorage::TEvGet *msg) {
@@ -124,7 +131,7 @@ namespace NFake {
             }
 
             // prepare result structure holding the returned data
-            auto result = std::make_unique<TEvBlobStorage::TEvGetResult>(NKikimrProto::OK, msg->QuerySize, GroupId);
+            auto result = NActors::MakeEventUnique<TEvBlobStorage::TEvGetResult>(NKikimrProto::OK, msg->QuerySize, GroupId);
 
             // traverse against requested blobs and process them
             for (ui32 i = 0; i < msg->QuerySize; ++i) {
@@ -171,7 +178,7 @@ namespace NFake {
 
             // validate put against set blocks
             if (IsBlocked(id.TabletID(), id.Generation())) {
-                return new TEvBlobStorage::TEvPatchResult(NKikimrProto::BLOCKED, id, GetStorageStatusFlags(), GroupId, 0.f);
+                return NActors::NewEvent<TEvBlobStorage::TEvPatchResult>(NKikimrProto::BLOCKED, id, GetStorageStatusFlags(), GroupId, 0.f);
             }
 
             // check if this blob is not being collected -- writing such blob is a violation of BS contract
@@ -183,7 +190,7 @@ namespace NFake {
             if (it == Blobs.end()) {
                 // ensure this blob is not under GC
                 Y_ABORT_UNLESS(!IsCollectedByBarrier(id), "Id# %s", id.ToString().data());
-                return new TEvBlobStorage::TEvPatchResult(NKikimrProto::ERROR, id, GetStorageStatusFlags(), GroupId, 0.f);
+                return NActors::NewEvent<TEvBlobStorage::TEvPatchResult>(NKikimrProto::ERROR, id, GetStorageStatusFlags(), GroupId, 0.f);
             }
 
             auto& data = it->second;
@@ -219,7 +226,7 @@ namespace NFake {
             // put an entry into logo blobs database and reply with success
             Blobs.emplace(id, TRope(buffer));
 
-            return new TEvBlobStorage::TEvPatchResult(NKikimrProto::OK, id, GetStorageStatusFlags(), GroupId, 0.f);
+            return NActors::NewEvent<TEvBlobStorage::TEvPatchResult>(NKikimrProto::OK, id, GetStorageStatusFlags(), GroupId, 0.f);
         }
 
         TEvBlobStorage::TEvBlockResult* Handle(TEvBlobStorage::TEvBlock *msg) {
@@ -232,28 +239,30 @@ namespace NFake {
                 } else {
                     version = msg->Generation;
                 }
-                return new TEvBlobStorage::TEvBlockResult(status);
+                return NActors::NewEvent<TEvBlobStorage::TEvBlockResult>(status);
             }
 
-            auto result = std::make_unique<TEvBlobStorage::TEvBlockResult>(status);
+            auto result = NActors::MakeEventUnique<TEvBlobStorage::TEvBlockResult>(status);
             if (msg->WriteSource != TWriteSource::SyncerMergeBlock) {
                 if (!msg->TabletId || msg->TabletId >> 63) {
                     result->Status = NKikimrProto::ERROR;
                     return result.release();
                 }
                 ui32& version = BlockVersions[msg->TabletId];
-                if (msg->Version < version) {
-                    result->Status = NKikimrProto::ERROR;
-                    result->IsTabletStorageInfoVersionObsolete = true;
-                    return result.release();
-                }
-                if (msg->Version > version) {
-                    if (const auto it = Blocks.find(msg->TabletId);
-                            it != Blocks.end() && msg->Generation <= it->second) {
+                if (msg->Version) {
+                    if (*msg->Version < version) {
                         result->Status = NKikimrProto::ERROR;
+                        result->IsTabletStorageInfoVersionObsolete = true;
                         return result.release();
                     }
-                    version = msg->Version;
+                    if (*msg->Version > version) {
+                        if (const auto it = Blocks.find(msg->TabletId);
+                                it != Blocks.end() && msg->Generation <= it->second) {
+                            result->Status = NKikimrProto::ERROR;
+                            return result.release();
+                        }
+                        version = *msg->Version;
+                    }
                 }
             }
 
@@ -264,6 +273,12 @@ namespace NFake {
                 status = NKikimrProto::ALREADY;
             } else {
                 it->second = msg->Generation;
+            }
+
+            if (status != NKikimrProto::ALREADY && IsCompleteTabletDeletionBlock(msg->Generation)) {
+                // this block is the tombstone of a complete tablet deletion: none of the tablet's data
+                // is needed any more and the hard barrier Hive sends next may never be observed
+                DoCompleteDeletion(msg->TabletId);
             }
 
             result->Status = status;
@@ -281,7 +296,7 @@ namespace NFake {
                 status = NKikimrProto::NODATA;
             }
 
-            return new TEvBlobStorage::TEvGetBlockResult(status, msg->TabletId, generation);
+            return NActors::NewEvent<TEvBlobStorage::TEvGetBlockResult>(status, msg->TabletId, generation);
         }
 
         TEvBlobStorage::TEvDiscoverResult* Handle(TEvBlobStorage::TEvDiscover *msg) {
@@ -307,13 +322,13 @@ namespace NFake {
                         buffer = it->second.Buffer.ConvertToString();
                     }
 
-                    result = std::make_unique<TEvBlobStorage::TEvDiscoverResult>(lastBlobId, msg->MinGeneration, buffer,
+                    result = NActors::MakeEventUnique<TEvBlobStorage::TEvDiscoverResult>(lastBlobId, msg->MinGeneration, buffer,
                             blockedGeneration);
                 }
             }
 
             if (!result) {
-                result = std::make_unique<TEvBlobStorage::TEvDiscoverResult>(NKikimrProto::NODATA, msg->MinGeneration,
+                result = NActors::MakeEventUnique<TEvBlobStorage::TEvDiscoverResult>(NKikimrProto::NODATA, msg->MinGeneration,
                         blockedGeneration);
             }
 
@@ -327,7 +342,7 @@ namespace NFake {
             Y_ABORT_UNLESS(from.TabletID() == to.TabletID());
             Y_ABORT_UNLESS(from.Channel() == to.Channel());
             Y_ABORT_UNLESS(from.TabletID() == msg->TabletId);
-            auto result = std::make_unique<TEvBlobStorage::TEvRangeResult>(NKikimrProto::OK, from, to, GroupId);
+            auto result = NActors::MakeEventUnique<TEvBlobStorage::TEvRangeResult>(NKikimrProto::OK, from, to, GroupId);
 
             auto process = [&](const TLogoBlobID& id, const TString& buffer) {
                 result->Responses.emplace_back(id, buffer);
@@ -356,7 +371,7 @@ namespace NFake {
         TEvBlobStorage::TEvCollectGarbageResult* Handle(TEvBlobStorage::TEvCollectGarbage *msg) {
             if (!msg->IgnoreBlock && IsBlocked(msg->TabletId, msg->RecordGeneration) && (msg->CollectGeneration != Max<ui32>() ||
                     msg->CollectStep != Max<ui32>() || Blocks.at(msg->TabletId) != Max<ui32>())) {
-                return new TEvBlobStorage::TEvCollectGarbageResult(NKikimrProto::BLOCKED,
+                return NActors::NewEvent<TEvBlobStorage::TEvCollectGarbageResult>(NKikimrProto::BLOCKED,
                         msg->TabletId, msg->RecordGeneration, msg->PerGenerationCounter, msg->Channel);
             }
 
@@ -446,12 +461,12 @@ namespace NFake {
                 }
             }
 
-            return new TEvBlobStorage::TEvCollectGarbageResult(NKikimrProto::OK, msg->TabletId,
+            return NActors::NewEvent<TEvBlobStorage::TEvCollectGarbageResult>(NKikimrProto::OK, msg->TabletId,
                     msg->RecordGeneration, msg->PerGenerationCounter, msg->Channel);
         }
 
         TEvBlobStorage::TEvCheckIntegrityResult* Handle(TEvBlobStorage::TEvCheckIntegrity *msg) {
-            auto* result = new TEvBlobStorage::TEvCheckIntegrityResult(NKikimrProto::OK);
+            auto* result = NActors::NewEvent<TEvBlobStorage::TEvCheckIntegrityResult>(NKikimrProto::OK);
             result->Id = msg->Id;
             result->PlacementStatus = TEvBlobStorage::TEvCheckIntegrityResult::PS_UNKNOWN;
             result->DataStatus = TEvBlobStorage::TEvCheckIntegrityResult::DS_UNKNOWN;
@@ -496,8 +511,28 @@ namespace NFake {
             return it != Blocks.end() && generation <= it->second;
         }
 
+        // a block with generation Max<ui32>() is the tombstone Hive writes when it deletes a tablet for
+        // good; afterwards nothing can ever be written for this tablet again and none of its data is
+        // needed, so it is collected without waiting for any barrier
+        bool IsTabletDeleted(TTabletId tabletId) const noexcept {
+            auto it = Blocks.find(tabletId);
+            return it != Blocks.end() && IsCompleteTabletDeletionBlock(it->second);
+        }
+
+        // drop every blob of a completely deleted tablet, on all of its channels at once
+        void DoCompleteDeletion(TTabletId tabletId) {
+            auto it = Blobs.lower_bound(TLogoBlobID(tabletId, 0, 0, 0, 0, 0));
+            while (it != Blobs.end() && it->first.TabletID() == tabletId) {
+                it = Blobs.erase(it);
+            }
+        }
+
         // check if provided blob is under garbage collection by barriers
         bool IsCollectedByBarrier(const TLogoBlobID& id, bool issueKeepFlag = false) const noexcept {
+            if (IsTabletDeleted(id.TabletID())) {
+                return true;
+            }
+
             auto hardIt = HardBarriers.find(std::make_pair(id.TabletID(), id.Channel()));
             if (hardIt != HardBarriers.end() &&
                     std::make_pair(id.Generation(), id.Step()) <= hardIt->second.MakeCollectPair()) {

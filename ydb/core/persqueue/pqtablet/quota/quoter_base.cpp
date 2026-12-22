@@ -118,7 +118,7 @@ void TPartitionQuoterBase::CheckTotalPartitionQuota(TRequestContext&& context) {
 
 void TPartitionQuoterBase::HandleAccountQuotaApproved(NAccountQuoterEvents::TEvResponse::TPtr& ev, const TActorContext& ctx) {
     auto pendingIter = PendingAccountQuotaRequests.find(ev->Get()->Request->Cookie);
-    AFL_ENSURE(!pendingIter.IsEnd());
+    YDB_LOG_ENSURE(!pendingIter.IsEnd());
 
     TRequestContext context{std::move(pendingIter->second.Request), pendingIter->second.PartitionActor, ev->Get()->WaitTime, ctx.Now()};
     context.Request->Request = std::move(ev->Get()->Request->Request);
@@ -161,11 +161,14 @@ void TPartitionQuoterBase::HandleConsumed(TEvPQ::TEvConsumed::TPtr& ev, const TA
         RequestsInflight--;
         ProcessInflightQueue();
     } else {
-        YDB_LOG_ERROR("Attempt to make the inflight counter below zero. Topic partition readCookie",
-            {"logPrefix", NPQ_LOG_PREFIX},
+        LOG_E(
+            "Attempt to make the inflight counter below zero. Topic partition readCookie",
             {"clientSideName", TopicConverter->GetClientsideName()},
-            {"partition", Partition},
-            {"requestCookie", ev->Get()->RequestCookie});
+                    {"partition",
+            Partition},
+                    {"requestCookie",
+            ev->Get()->RequestCookie}
+        );
     }
 
     if (!RequestsInflight && (ExclusiveLockState == EExclusiveLockState::EAcquiring)) {
@@ -217,7 +220,7 @@ void TPartitionQuoterBase::ScheduleWakeUp(const TActorContext& ctx) {
 }
 
 void TPartitionQuoterBase::HandleAcquireExclusiveLock(TEvPQ::TEvAcquireExclusiveLock::TPtr& ev, const TActorContext& ctx) {
-    AFL_ENSURE(ExclusiveLockState != EExclusiveLockState::EAcquired);
+    YDB_LOG_ENSURE(ExclusiveLockState != EExclusiveLockState::EAcquired);
     switch (ExclusiveLockState) {
     case EExclusiveLockState::EReleased:
         ExclusiveLockState = EExclusiveLockState::EAcquiring;

@@ -11,6 +11,8 @@ message TReplyStatus {
         OK = 1;
 
         // Generic unrecoverable I/O error (e.g. EIO on a write, or an unexpected io_uring failure).
+        // A WritePersistentBuffers destination also gets it when its write wasn't delivered, or when
+        // the Interconnect session with its node ended and the outcome is unknown.
         ERROR = 2;
 
         // The connecting tablet's generation is lower than the maximum generation DDisk has seen for
@@ -24,6 +26,7 @@ message TReplyStatus {
         // The request cannot be served because the session context is no longer valid. Causes:
         // - tablet restarted (generation changed)
         // - DDisk or persistent buffer actor restarted
+        // - DDisk or persistent buffer actor is stopping and cannot finish the request
         // - interconnect session was re-established
         // - DDiskInstanceGuid mismatch (DDisk lost its data and was re-initialized)
         SESSION_MISMATCH = 5;
@@ -84,12 +87,15 @@ message TDDiskId {
 
 // Opaque connection handle issued by DDisk:
 // - Low[0..31]   — connection-vector index
-// - Low[32..63]  — low 32 bits of TabletId
+// - Low[32..63]  — random, high 32 of the 40 random bits
 // - High[0..7]   — sequence number of this vector slot
-// - High[8..15]  — random restart sanity check
+// - High[8..15]  — random, low 8 of the 40 random bits
 // - High[16..31] — low 16 bits of NodeId
 // - High[32..47] — low 16 bits of PDiskId
 // - High[48..63] — low 16 bits of VSlotId
+// The random bits are drawn anew for every issued token, so a token of a previous DDisk (or PersistentBuffer)
+// actor instance, or one issued before the sequence number wrapped, matches a current token of the same slot
+// with a probability of 2^-40.
 // Callers must return both parts unchanged.
 message TConnectionToken {
     fixed64 Low = 1;
@@ -242,6 +248,43 @@ message TEvWritePersistentBuffer {
     // transport-level checksum, distinct from the on-disk integrity checksums DDisk itself computes
     // and stores). Mandatory: writes without exactly one checksum per aligned block are rejected.
     repeated fixed64 Checksums = 5;
+}
+
+// Issues an ephemeral, single-use token bound to the tablet, generation and DBG.
+// Its lifetime is measured only by the persistent buffer's local monotonic clock.
+message TEvGetPersistentBufferRegistrationToken {
+    TRequestCredentials Credentials = 1;
+}
+
+message TEvGetPersistentBufferRegistrationTokenResult {
+    TReplyStatus.E Status = 1;
+    optional string ErrorReason = 2;
+    uint64 Token = 3;
+}
+
+// A durable registration of (TabletId, DirectBlockGroupIndex), independent of connections.
+// Token is consumed when the ready buffer processes the registration. Queue overload
+// does not consume it; retries must reuse the token without extending its lifetime.
+message TEvRegisterPersistentBuffer {
+    TRequestCredentials Credentials = 1;
+    reserved 2; // former TimestampMicroseconds
+    reserved "TimestampMicroseconds";
+    uint64 Token = 3;
+}
+
+message TEvRegisterPersistentBufferResult {
+    TReplyStatus.E Status = 1;
+    optional string ErrorReason = 2;
+}
+
+// Permanently retire a registration. OK follows durable removal of its closed barrier.
+message TEvUnregisterPersistentBuffer {
+    TRequestCredentials Credentials = 1;
+}
+
+message TEvUnregisterPersistentBufferResult {
+    TReplyStatus.E Status = 1;
+    optional string ErrorReason = 2;
 }
 
 message TEvWritePersistentBufferResult {

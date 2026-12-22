@@ -1,7 +1,7 @@
 #pragma once
 
 #include <ydb/core/nbs/cloud/blockstore/libs/storage/partition_direct/model/host.h>
-#include <ydb/core/nbs/cloud/blockstore/libs/storage/storage_transport/ddisk_helpers.h>
+#include <ydb/core/nbs/cloud/blockstore/libs/storage/partition_direct/model/host_mask.h>
 #include <ydb/core/nbs/cloud/blockstore/libs/storage/storage_transport/storage_transport.h>
 
 #include <ydb/core/nbs/cloud/storage/core/libs/common/error_utils.h>
@@ -43,7 +43,20 @@ struct TDDiskConnection
 
     ui64 ConfirmedSessionSeqNo = 0;
 
+    // The connect attempt whose disconnect notification is current, 0 if
+    // none. The transport also reports a disconnect for an attempt that
+    // failed or was still pending at the disconnect, so a notification from
+    // an earlier attempt must not trigger another reconnect.
+    ui64 ConnectAttempt = 0;
+
     void ResetSession();
+
+    // Releases the waiters of a pending connect with the error and makes its
+    // result ignored. Nothing is done when the connect has completed.
+    void AbandonPendingConnect(const NProto::TError& error);
+
+    // The last connect succeeded and the connection has not been reset since.
+    [[nodiscard]] bool IsConnected() const;
     [[nodiscard]] const TFuture& GetFuture() const;
     [[nodiscard]] TString DebugPrint() const;
 };
@@ -67,8 +80,15 @@ public:
         const NKikimr::NBsController::TDDiskId& pbufferId,
         ui32 dbgConnectionsConfigGeneration);
 
+    void MarkSlotDead(THostIndex host, ui32 dbgConnectionsConfigGeneration);
+
+    // Abandons the pending connects of all slots.
+    void AbandonPendingConnects(const NProto::TError& error);
+
     [[nodiscard]] ui32 GetGeneration() const;
     [[nodiscard]] size_t GetSlotCount() const;
+    [[nodiscard]] size_t GetLiveSlotCount() const;
+    [[nodiscard]] bool IsSlotDead(THostIndex host) const;
 
     [[nodiscard]] const TVector<TDDiskConnection>& GetDDisks() const;
     [[nodiscard]] const TVector<TDDiskConnection>& GetPBuffers() const;
@@ -91,7 +111,7 @@ public:
 
 private:
     using TDDiskIdToHostIndex =
-        TMap<NKikimrBlobStorage::NDDisk::TDDiskId, THostIndex, TDDiskIdLess>;
+        TMap<NKikimr::NBsController::TDDiskId, THostIndex>;
 
     const ui64 TabletId;
     const ui32 TabletGeneration;
@@ -102,6 +122,8 @@ private:
     TVector<TDDiskConnection> DDisks;
     TVector<TDDiskConnection> PBuffers;
     TDDiskIdToHostIndex PBufferIdToHostIndex;
+
+    THostMask DeadSlots;
 };
 
 }   // namespace NYdb::NBS::NBlockStore::NStorage::NPartitionDirect

@@ -6,6 +6,7 @@
 #include <ydb/core/base/tablet_pipe.h>
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/engine/minikql/flat_local_tx_factory.h>
+#include <ydb/core/persqueue/common/logging.h>
 #include <ydb/core/persqueue/events/global.h>
 #include <ydb/core/persqueue/events/internal.h>
 #include <ydb/core/persqueue/public/utils.h>
@@ -96,8 +97,9 @@ private:
 };
 
 
-class TPersQueueReadBalancer : public TActor<TPersQueueReadBalancer>,
-                               public TTabletExecutedFlat {
+class TPersQueueReadBalancer : public NKikimr::NTabletFlatExecutor::TTabletActor<TActor<TPersQueueReadBalancer>>,
+                               public TTabletExecutedFlat,
+                               public TLogPrefix {
     struct TTxPreInit;
     struct TTxInit;
     struct TTxWrite;
@@ -162,7 +164,7 @@ class TPersQueueReadBalancer : public TActor<TPersQueueReadBalancer>,
     void Handle(TEvPersQueue::TEvBalancingUnsubscribe::TPtr &ev, const TActorContext& ctx);
     // End kafka integration
 
-    TStringBuilder LogPrefix() const;
+    TStructuredMessage LogPrefix() const override;
 
     TActorId GetPipeClient(const ui64 tabletId, const TActorContext&);
     void RequestTabletIfNeeded(const ui64 tabletId, const TActorContext&, bool pipeReconnected = false);
@@ -183,6 +185,13 @@ class TPersQueueReadBalancer : public TActor<TPersQueueReadBalancer>,
     void Handle(TEvPersQueue::TEvStatus::TPtr& ev, const TActorContext& ctx);
 
     void Handle(TEvPQ::TEvPartitionScaleStatusChanged::TPtr& ev, const TActorContext& ctx);
+    void Handle(TEvPQ::TEvApplyReplicationConfig::TPtr& ev, const TActorContext& ctx);
+    TMaybe<ui32> GetReplicationTotalGroupCount(const NKikimrPQ::TPQTabletConfig& config) const;
+    bool IsReplicationConfigReady(const NKikimrPQ::TPQTabletConfig& config) const;
+    void TryApplyReplicationConfig(const TActorContext& ctx);
+    NKikimrPQ::TPQTabletConfig PrepareReplicationConfig(const NKikimrPQ::TPQTabletConfig& sourceConfig) const;
+    void ApplyReplicationConfig(NKikimrPQ::TPQTabletConfig config, const TActorContext& ctx,
+                                TMaybe<ui32> totalGroupCount = Nothing());
     void Handle(TPartitionScaleRequest::TEvPartitionScaleRequestDone::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvPQ::TEvMirrorTopicDescription::TPtr& ev, const TActorContext& ctx);
 
@@ -322,6 +331,8 @@ private:
 
     TPartitionGraph PartitionGraph;
     std::vector<ui32> ActivePartitions;
+
+    TMap<ui64, NKikimrPQ::TPQTabletConfig> ReplicationSchemaChangedQueue;
 
 public:
     static constexpr NKikimrServices::TActivity::EType ActorActivityType() {

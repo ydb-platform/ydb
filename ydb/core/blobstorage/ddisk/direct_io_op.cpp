@@ -5,13 +5,13 @@
 #include <ydb/core/blobstorage/pdisk/blobstorage_pdisk_data.h>
 
 #include <ydb/core/util/hp_timer_helpers.h>
-#include <ydb/core/util/stlog.h>
 #include <ydb/library/actors/core/log.h>
 #include <ydb/library/services/services.pb.h>
 
 #include <util/generic/overloaded.h>
 #include <util/stream/format.h>
 
+#include <algorithm>
 #include <cerrno>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::BS_DDISK
@@ -26,8 +26,8 @@ using TReplyStatus = NKikimrBlobStorage::NDDisk::TReplyStatus;
 namespace {
 
 // a poor error mapping (we can't map io_uring errors 1:1 to our errors)
-TReplyStatus::E UringErrorToStatus(i32 result, NPDisk::TUringOperationBase::EOperationType opType) {
-    const int err = -result;
+TReplyStatus::E UringErrorToStatus(i64 result, NPDisk::TUringOperationBase::EOperationType opType) {
+    const int err = static_cast<int>(-result);
     switch (err) {
         case EAGAIN:
 #if EAGAIN != EWOULDBLOCK
@@ -49,6 +49,35 @@ TReplyStatus::E UringErrorToStatus(i32 result, NPDisk::TUringOperationBase::EOpe
 
 } // anonymous
 
+// Keep the actor reference independently of the operation: recycling or publishing
+// a retry can immediately transfer the operation to another thread.
+class TDDiskActor::TDirectIoOpBase::TCompletionGuard {
+    TDDiskActor& Actor;
+    NActors::TActorSystem* const ActorSystem;
+    TDirectIoOpBase* Op;
+
+public:
+    TCompletionGuard(TDirectIoOpBase* op, NActors::TActorSystem* actorSystem)
+        : Actor(op->Actor)
+        , ActorSystem(actorSystem)
+        , Op(op)
+    {}
+
+    ~TCompletionGuard() {
+        if (Op) {
+            Op->SelfRecycle();
+        }
+        Actor.OnDirectIODone(ActorSystem);
+    }
+
+    std::unique_ptr<TDirectIoOpBase> Release() {
+        return std::unique_ptr<TDirectIoOpBase>(std::exchange(Op, nullptr));
+    }
+
+    TCompletionGuard(const TCompletionGuard&) = delete;
+    TCompletionGuard& operator=(const TCompletionGuard&) = delete;
+};
+
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 // TDDiskActor::TDirectIoOpBase
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -61,51 +90,35 @@ TDDiskActor::TDirectIoOpBase::TDirectIoOpBase(TDDiskActor& actor)
 
 TDDiskActor::TDirectIoOpBase::~TDirectIoOpBase() = default;
 
-void TDDiskActor::TDirectIoOpBase::OnComplete(NActors::TActorSystem* actorSystem) noexcept
-{
-    std::unique_ptr<TDirectIoOpBase> guard(this);
+TDDiskActor::TOpCountersBase& TDDiskActor::TDirectIoOpBase::GetCounters() const {
+    switch (GetOperationType()) {
+    case TUringOperationBase::EREAD:
+        return Actor.Counters.DirectIO.Read;
+    case TUringOperationBase::EWRITE:
+        return Actor.Counters.DirectIO.Write;
+    default:
+        Y_ABORT("Unknown OperationType");
+    }
+}
 
-    Actor.Counters.DirectIO.RunningCount->Dec();
+void TDDiskActor::TDirectIoOpBase::OnComplete(NActors::TActorSystem* actorSystem) noexcept {
+    TCompletionGuard guard(this, actorSystem);
 
-    const size_t operationBytes = GetOperationBytes();
     const auto opType = GetOperationType();
-    i32 result = GetResult();
+    const i64 result = GetResult();
     const double requestTimeMs = TimePassed();
+    AccountShortIo();
 
-    // note, we assume there is no short read/write with zero bytes,
-    // otherwise we might loop forever on the short path
-    if (Y_UNLIKELY(result == 0 && operationBytes > 0)) {
-        result = -EIO;
-        SetResult(result);
-    }
-
-    size_t bytesProcessed = 0;
-    if (result >= 0) {
-        bytesProcessed = static_cast<ui32>(result);
-    }
-
-    // EAGAIN/ENOMEM/ENOSPC on integrity/formatting I/O must not brick the DDisk: retry the same op
-    // (buffers still owned here) through the short-I/O path. Defer Done() until the retry
-    // completes or a hard error is reported.
-    if (Y_UNLIKELY(result < 0 && IsCriticalDDiskIo()
-            && UringErrorToStatus(result, opType) == TReplyStatus::OVERLOADED)) {
-        auto ev = std::make_unique<TDDiskActor::TEvPrivate::TEvShortIO>(std::move(guard));
-        actorSystem->Send(new IEventHandle(DDiskId, {}, ev.release()));
+    // Critical I/O overload retries retain the operation and all its buffers.
+    // Defer logical Done() until retries finish or fail terminally.
+    if (Y_UNLIKELY(PrepareRetry())) {
+        ++RetryCount;
+        actorSystem->Send(IEventHandle::Create(DDiskId, {},
+            NActors::NewEvent<TDDiskActor::TEvPrivate::TEvRetryIO>(guard.Release())));
         return;
     }
 
-    if (result < 0 || bytesProcessed == operationBytes) {
-        switch (opType) {
-        case TUringOperationBase::EREAD:
-            Actor.Counters.DirectIO.Read.Done(GetTotalSize(), requestTimeMs);
-            break;
-        case TUringOperationBase::EWRITE:
-            Actor.Counters.DirectIO.Write.Done(GetTotalSize(), requestTimeMs);
-            break;
-        default:
-            Y_ABORT("Unknown OperationType");
-        }
-    }
+    GetCounters().Done(GetTotalSize(), requestTimeMs);
 
     if (Y_UNLIKELY(result < 0)) {
         const char* opName = opType == TUringOperationBase::EREAD ? "read" : "write";
@@ -124,60 +137,50 @@ void TDDiskActor::TDirectIoOpBase::OnComplete(NActors::TActorSystem* actorSystem
             << " chunkOffset=" << ChunkOffsetInBytes
             << " DDiskId=" << DDiskId;
         YDB_LOG_ERROR_CTX(*actorSystem, reason);
-        Reply(actorSystem, UringErrorToStatus(result, opType), std::move(reason));
-        Y_UNUSED(guard.release());
-        SelfRecycle();
+        const bool exhausted = IsCriticalDDiskIo()
+            && UringErrorToStatus(result, opType) == TReplyStatus::OVERLOADED;
+        if (exhausted) {
+            reason += TStringBuilder() << " retry exhausted: attempts=" << (RetryCount + 1);
+        }
+        Reply(actorSystem, exhausted ? TReplyStatus::ERROR : UringErrorToStatus(result, opType), std::move(reason));
         return;
     }
 
-    if (bytesProcessed == operationBytes) {
-        Reply(actorSystem, TReplyStatus::OK);
-        Y_UNUSED(guard.release());
-        SelfRecycle();
-        return;
-    }
-
-    // Below is an unlikely scenario: either short operation because of interrupt (or other reason),
-    // or we have requested more bytes than i32 cqe->res (here it is Result) can report.
-
-    this->AdvanceIov(bytesProcessed);
-
-    switch (opType) {
-    case TUringOperationBase::EREAD:
-        Actor.Counters.DirectIO.ShortReads->Inc();
-        break;
-    case TUringOperationBase::EWRITE:
-        Actor.Counters.DirectIO.ShortWrites->Inc();
-        break;
-    default:
-        Y_ABORT("Unknown OperationType");
-    }
-
-    // We can't initiate operation here, because ring is 1-to-1 between DDisk actor and the kernel,
-    // while this is executed by the completion thread.
-    auto ddiskId = DDiskId;
-    auto ev = std::make_unique<TDDiskActor::TEvPrivate::TEvShortIO>(std::move(guard));
-    actorSystem->Send(new IEventHandle(ddiskId, {}, ev.release()));
+    // Both the router and the PDisk fallback complete the whole logical request.
+    Y_ABORT_UNLESS(static_cast<ui64>(result) == GetTotalSize());
+    Reply(actorSystem, TReplyStatus::OK);
 }
 
-void TDDiskActor::TDirectIoOpBase::OnDrop() noexcept {
-    std::unique_ptr<TDirectIoOpBase> guard(this);
+bool TDDiskActor::TDirectIoOpBase::PrepareRetry() noexcept {
+    return GetResult() < 0 && IsCriticalDDiskIo()
+        && UringErrorToStatus(GetResult(), GetOperationType()) == TReplyStatus::OVERLOADED
+        && RetryCount < MaxResubmissions;
+}
 
-    Actor.Counters.DirectIO.RunningCount->Dec();
+void TDDiskActor::TDirectIoOpBase::OnDrop(NActors::TActorSystem* actorSystem) noexcept {
+    TCompletionGuard guard(this, actorSystem);
+    AccountShortIo();
 
+    GetCounters().Done(GetTotalSize());
+
+    Reply(actorSystem, TReplyStatus::SESSION_MISMATCH, "io_uring request dropped");
+}
+
+void TDDiskActor::TDirectIoOpBase::AccountShortIo() noexcept {
+    const ui64 count = TakeShortIoCount();
+    if (!count) {
+        return;
+    }
     switch (GetOperationType()) {
     case TUringOperationBase::EREAD:
-        Actor.Counters.DirectIO.Read.Done(GetTotalSize());
+        *Actor.Counters.DirectIO.ShortReads += count;
         break;
     case TUringOperationBase::EWRITE:
-        Actor.Counters.DirectIO.Write.Done(GetTotalSize());
+        *Actor.Counters.DirectIO.ShortWrites += count;
         break;
     default:
         Y_ABORT("Unknown OperationType");
     }
-
-    Y_UNUSED(guard.release());
-    SelfRecycle();
 }
 
 void TDDiskActor::TDirectIoOpBase::PrepareWrite(TRope&& data, ui64 offset, TChunkIdx chunkIdx, ui32 chunkOffset) {
@@ -249,6 +252,13 @@ void TDDiskActor::TDirectIoOpBase::PrepareRead(size_t size, ui64 offset, TChunkI
     ChunkOffsetInBytes = chunkOffset;
 }
 
+TReadPayload TDDiskActor::TDirectIoOpBase::ExtractReadPayload() {
+    if (Data) {
+        return TReadPayload(std::move(*Data));
+    }
+    return TReadPayload(std::move(AlignedDataHolder));
+}
+
 TRope TDDiskActor::TDirectIoOpBase::ExtractData() {
     if (Data) {
         return std::move(*Data);
@@ -257,28 +267,13 @@ TRope TDDiskActor::TDirectIoOpBase::ExtractData() {
     return TRope(std::move(AlignedDataHolder));
 }
 
-void TDDiskActor::TDirectIoOpBase::ApplyReadUsedBlocksMask(TRope& data) noexcept {
-    if (!ReadUsedBlocksMask) {
-        return;
-    }
 
-    // The buffer was just read from disk and is exclusively ours, so mutating without COW is safe.
-    // On the uring path it is a single contiguous TRcBuf (AlignedDataHolder); on the PDisk fallback
-    // path a non-contiguous rope would be compacted here (rare and small).
-    auto span = data.UnsafeGetContiguousSpanMut();
-    const size_t numBlocks = span.size() / IntegrityUnitSize;
-    for (size_t i = 0; i < numBlocks; ++i) {
-        if (!ReadUsedBlocksMask->Get(i)) {
-            memset(span.data() + i * IntegrityUnitSize, 0, IntegrityUnitSize);
-        }
-    }
-}
 
 double TDDiskActor::TDirectIoOpBase::TimePassed() const {
     return HPMilliSecondsFloat(HPNow() - StartTs);
 }
 
-void TDDiskActor::TDirectIoOpBase::SetResult(i32 result, TRope&& data) {
+void TDDiskActor::TDirectIoOpBase::SetResult(i64 result, TRope&& data) {
     SetResult(result);
     Data = std::move(data);
 }
@@ -288,29 +283,28 @@ void TDDiskActor::TDirectIoOpBase::SetResult(i32 result, TRope&& data) {
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
 void TDDiskActor::TDDiskIoOp::Reply(NActors::TActorSystem* actorSystem, TReplyStatus::E status,
-        TString reason) noexcept {
-    const double requestTimeMs = TimePassed();
-    TRope data;
+        TString reason) noexcept
+{
+    TIoCompletion completion;
+    completion.Status = status;
+    completion.ErrorMessage = std::move(reason);
 
     switch (GetOperationType()) {
-    case TUringOperationBase::EREAD: {
+    case TUringOperationBase::EREAD:
         if (status == TReplyStatus::OK) {
-            data = ExtractData();
-            ApplyReadUsedBlocksMask(data);
+            completion.Data = ExtractReadPayload();
         }
         break;
-    }
     case TUringOperationBase::EWRITE:
         break;
     default:
         Y_ABORT("Unknown OperationType");
     }
 
-    actorSystem->Send(DDiskId, new TEvPrivate::TEvDDiskIoResult(
-        GetOperationType(), status, std::move(reason), std::move(data),
-        GetOriginalRequester(), GetInterconnectSession(), GetCookie(), ExtractSpan(),
-        GetTotalSize(), requestTimeMs, TabletId, VChunkIndex, HasChunkKey,
-        IntegrityOperationId, std::move(Checksums)));
+    // This operation owns the callback until recycling, independently of the frame.
+    Y_UNUSED(actorSystem);
+    Y_ABORT_UNLESS(Callback);
+    Callback->OnComplete(std::move(completion), MetadataIndex);
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -321,10 +315,10 @@ void TDDiskActor::TPersistentBufferPartIoOp::Reply(NActors::TActorSystem* actorS
         TString reason) noexcept {
     std::unique_ptr<IEventBase> reply;
     const auto opType = GetOperationType();
-    const i32 result = GetResult();
+    const i64 result = GetResult();
     if (status == TReplyStatus::OVERLOADED) {
         if (!reason) {
-            reason = "io_uring SQ ring full (short I/O retry)";
+            reason = "io_uring request temporarily overloaded (I/O error retry)";
         }
     } else if (status != TReplyStatus::OK) {
         if (!reason) {
@@ -344,13 +338,13 @@ void TDDiskActor::TPersistentBufferPartIoOp::Reply(NActors::TActorSystem* actorS
 
     switch (opType) {
         case TUringOperationBase::EREAD: {
-            TRope data = ExtractData();
-            reply = std::make_unique<TEvPrivate::TEvReadPersistentBufferPart>(
+            TRope data = status == TReplyStatus::OK ? ExtractData() : TRope();
+            reply = NActors::MakeEventUnique<TEvPrivate::TEvReadPersistentBufferPart>(
                 GetCookie(), PartCookie, status, std::move(reason), std::move(data), IsRestore);
             break;
         }
         case TUringOperationBase::EWRITE:
-            reply = std::make_unique<TEvPrivate::TEvWritePersistentBufferPart>(
+            reply = NActors::MakeEventUnique<TEvPrivate::TEvWritePersistentBufferPart>(
                 GetCookie(), PartCookie, status, reason, IsErase);
             break;
         default:
@@ -364,28 +358,19 @@ void TDDiskActor::TPersistentBufferPartIoOp::Reply(NActors::TActorSystem* actorS
 // TDDiskActor::TDirectIoOpBase — pool support
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
-void TDDiskActor::TDirectIoOpBase::Reinit(const IEventHandle* ev) {
+void TDDiskActor::TDirectIoOpBase::Reinit() {
     ResetSubmissionState();
     StartTs = HPNow();
-    if (ev) {
-        OriginalRequester = ev->Sender;
-        InterconnectSession = ev->InterconnectSession;
-        Cookie = ev->Cookie;
-    } else {
-        OriginalRequester = {};
-        InterconnectSession = {};
-        Cookie = 0;
-    }
+    Cookie = 0;
     ChunkIdx = 0;
     ChunkOffsetInBytes = 0;
-    ReadUsedBlocksMask.reset();
+    RetryCount = 0;
 }
 
 void TDDiskActor::TDirectIoOpBase::ClearForRecycle() noexcept {
     AlignedDataHolder = {};
     Data.reset();
-    Span = {};
-    ReadUsedBlocksMask.reset();
+    RetryCount = 0;
 }
 
 void TDDiskActor::TDDiskIoOp::SelfRecycle() noexcept {
@@ -393,11 +378,9 @@ void TDDiskActor::TDDiskIoOp::SelfRecycle() noexcept {
 }
 
 void TDDiskActor::TDDiskIoOp::ClearForRecycle() noexcept {
-    TabletId = 0;
-    VChunkIndex = 0;
-    HasChunkKey = false;
-    IntegrityOperationId = 0;
-    Checksums.clear();
+    Callback.reset();
+    MetadataIndex.reset();
+    Critical = false;
     TDirectIoOpBase::ClearForRecycle();
 }
 
@@ -412,125 +395,18 @@ void TDDiskActor::TPersistentBufferPartIoOp::SelfRecycle() noexcept {
     Actor.ReturnOp(this);
 }
 
-void TDDiskActor::TInternalSyncWriteOp::ClearForRecycle() noexcept {
-    SyncId = 0;
-    RequestId = 0;
-    SegmentBegin = 0;
-    SegmentEnd = 0;
-    IntegrityOperationId = 0;
-    TDirectIoOpBase::ClearForRecycle();
-}
-
-void TDDiskActor::TInternalSyncWriteOp::SelfRecycle() noexcept {
-    Actor.ReturnOp(this);
-}
-
-void TDDiskActor::TIntegrityIoOp::ClearForRecycle() noexcept {
-    IoId = 0;
-    TDirectIoOpBase::ClearForRecycle();
-}
-
-void TDDiskActor::TIntegrityIoOp::SelfRecycle() noexcept {
-    Actor.ReturnOp(this);
-}
-
-////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
-// TDDiskActor::TInternalSyncWriteOp
-////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
-
-void TDDiskActor::TInternalSyncWriteOp::Reply(NActors::TActorSystem* actorSystem, TReplyStatus::E status,
-        TString reason) noexcept {
-    const i32 result = GetResult();
-
-    if (status == TReplyStatus::OVERLOADED) {
-        if (!reason) {
-            reason = "io_uring SQ ring full (short I/O retry)";
-        }
-    } else if (status != TReplyStatus::OK) {
-        if (!reason) {
-            if (result < 0) {
-                reason = TStringBuilder()
-                    << "write failed: " << strerror(-result)
-                    << " (errno " << (-result) << ")";
-            } else {
-                reason = "write failed";
-            }
-        }
-    }
-
-    actorSystem->Send(
-        DDiskId,
-        new TEvPrivate::TEvInternalSyncWriteResult(
-            SyncId,
-            RequestId,
-            SegmentBegin,
-            SegmentEnd,
-            IntegrityOperationId,
-            status,
-            std::move(reason)));
-}
-
-////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
-// TDDiskActor::TIntegrityIoOp
-////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
-
-void TDDiskActor::TIntegrityIoOp::Reply(NActors::TActorSystem* actorSystem, TReplyStatus::E status,
-        TString reason) noexcept {
-    const i32 result = GetResult();
-    TRope data;
-
-    if (status != TReplyStatus::OK && !reason) {
-        if (result < 0) {
-            reason = TStringBuilder()
-                << "integrity I/O failed: " << strerror(-result)
-                << " (errno " << (-result) << ")";
-        } else {
-            reason = "integrity I/O failed";
-        }
-    } else if (status == TReplyStatus::OK && GetOperationType() == TUringOperationBase::EREAD) {
-        data = ExtractData();
-    }
-
-    actorSystem->Send(DDiskId, new TEvPrivate::TEvIntegrityIoResult(
-        IoId, status, std::move(reason), std::move(data),
-        GetOperationType() == TUringOperationBase::EREAD));
-}
-
-////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
-// TDDiskActor::TChunkFormatIoOp
-////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
-
-void TDDiskActor::TChunkFormatIoOp::Reply(NActors::TActorSystem* actorSystem, TReplyStatus::E status,
-        TString reason) noexcept {
-    if (status != TReplyStatus::OK && !reason) {
-        const i32 result = GetResult();
-        if (result < 0) {
-            reason = TStringBuilder() << "chunk zero-format write failed: " << strerror(-result)
-                << " (errno " << (-result) << ")";
-        } else {
-            reason = "chunk zero-format write failed";
-        }
-    }
-    actorSystem->Send(DDiskId, new TEvPrivate::TEvChunkFormatIoResult(
-        ChunkIdx, OffsetInBytes, Size, status, std::move(reason)));
-}
-
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 // TDDiskActor — pool AllocateOp / ReturnOp
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
 template <typename T>
-std::unique_ptr<T> TDDiskActor::AllocateOp(const IEventHandle* ev) {
+std::unique_ptr<T> TDDiskActor::AllocateOp() {
     auto& pool = [] (TDDiskActor& self) -> TSpscCircularQueue<std::unique_ptr<T>>& {
         if constexpr (std::is_same_v<T, TDDiskIoOp>) {
             return self.DdiskIoOpPool;
-        } else if constexpr (std::is_same_v<T, TPersistentBufferPartIoOp>) {
-            return self.PersistentBufferPartIoOpPool;
-        } else if constexpr (std::is_same_v<T, TIntegrityIoOp>) {
-            return self.IntegrityIoOpPool;
         } else {
-            static_assert(std::is_same_v<T, TInternalSyncWriteOp>);
-            return self.InternalSyncWriteOpPool;
+            static_assert(std::is_same_v<T, TPersistentBufferPartIoOp>);
+            return self.PersistentBufferPartIoOpPool;
         }
     }(*this);
 
@@ -538,21 +414,16 @@ std::unique_ptr<T> TDDiskActor::AllocateOp(const IEventHandle* ev) {
     if (!pool.TryPop(op)) {
         op = std::make_unique<T>(*this);
     }
-    op->Reinit(ev);
+    op->Reinit();
     return op;
 }
 
 template std::unique_ptr<TDDiskActor::TDDiskIoOp>
-TDDiskActor::AllocateOp<TDDiskActor::TDDiskIoOp>(const IEventHandle*);
+TDDiskActor::AllocateOp<TDDiskActor::TDDiskIoOp>();
 
 template std::unique_ptr<TDDiskActor::TPersistentBufferPartIoOp>
-TDDiskActor::AllocateOp<TDDiskActor::TPersistentBufferPartIoOp>(const IEventHandle*);
+TDDiskActor::AllocateOp<TDDiskActor::TPersistentBufferPartIoOp>();
 
-template std::unique_ptr<TDDiskActor::TInternalSyncWriteOp>
-TDDiskActor::AllocateOp<TDDiskActor::TInternalSyncWriteOp>(const IEventHandle*);
-
-template std::unique_ptr<TDDiskActor::TIntegrityIoOp>
-TDDiskActor::AllocateOp<TDDiskActor::TIntegrityIoOp>(const IEventHandle*);
 
 void TDDiskActor::ReturnOp(TDDiskIoOp* op) {
     op->ClearForRecycle();
@@ -568,19 +439,6 @@ void TDDiskActor::ReturnOp(TPersistentBufferPartIoOp* op) {
     }
 }
 
-void TDDiskActor::ReturnOp(TInternalSyncWriteOp* op) {
-    op->ClearForRecycle();
-    if (!InternalSyncWriteOpPool.TryPush(std::unique_ptr<TInternalSyncWriteOp>(op))) {
-        // unique_ptr destructor deletes anyway
-    }
-}
-
-void TDDiskActor::ReturnOp(TIntegrityIoOp* op) {
-    op->ClearForRecycle();
-    if (!IntegrityIoOpPool.TryPush(std::unique_ptr<TIntegrityIoOp>(op))) {
-        // unique_ptr destructor deletes anyway
-    }
-}
 
 template <typename T>
 void TDDiskActor::FillPool(TSpscCircularQueue<std::unique_ptr<T>>& pool) {
@@ -591,7 +449,5 @@ void TDDiskActor::FillPool(TSpscCircularQueue<std::unique_ptr<T>>& pool) {
 
 template void TDDiskActor::FillPool<TDDiskActor::TDDiskIoOp>(TSpscCircularQueue<std::unique_ptr<TDDiskActor::TDDiskIoOp>>&);
 template void TDDiskActor::FillPool<TDDiskActor::TPersistentBufferPartIoOp>(TSpscCircularQueue<std::unique_ptr<TDDiskActor::TPersistentBufferPartIoOp>>&);
-template void TDDiskActor::FillPool<TDDiskActor::TInternalSyncWriteOp>(TSpscCircularQueue<std::unique_ptr<TDDiskActor::TInternalSyncWriteOp>>&);
-template void TDDiskActor::FillPool<TDDiskActor::TIntegrityIoOp>(TSpscCircularQueue<std::unique_ptr<TDDiskActor::TIntegrityIoOp>>&);
 
 } // NKikimr::NDDisk

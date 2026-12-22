@@ -18,6 +18,9 @@
 #include <util/generic/vector.h>
 #include <util/string/builder.h>
 
+#include <memory>
+#include <optional>
+
 class ITimeProvider;
 class IRandomProvider;
 
@@ -35,6 +38,10 @@ class TKqpTableInfo;
 
 namespace NKikimr {
 
+namespace NScheme {
+class TTypeInfo;
+}
+
 namespace NGRpcService {
 
 class IRequestCtxMtSafe;
@@ -45,6 +52,7 @@ namespace NKqp {
 
 struct TUserRequestContext;
 class TQueryData;
+class TCompileTrace;
 
 } // namespace NKqp
 
@@ -72,12 +80,18 @@ class TTypeAnnotationNode;
 class IDataProvider;
 struct TTypeAnnotationContext;
 class TExprNode;
+class IModuleResolver;
+struct TColumnExpressionSql;
 
 namespace NProto {
 
 class TTranslationSettings;
 
 } // namespace NProto
+
+// Ordinary types use the supplied metadata name (including an empty name) or resolve by type ID when the name is omitted.
+const TTypeAnnotationNode* MakeKikimrColumnType(const NKikimr::NScheme::TTypeInfo& typeInfo,
+    bool notNull, TExprContext& ctx, std::optional<TStringBuf> ordinaryTypeName = std::nullopt);
 
 const TStringBuf KikimrMkqlProtoFormat = "mkql_proto";
 
@@ -133,6 +147,9 @@ enum class EKikimrQueryType {
     Script, // ExecuteScript
 };
 
+TColumnExpressionSql MakeColumnExpressionSql(EKikimrQueryType queryType, const TString& cluster,
+    const TKikimrConfiguration& config, TExprContext& ctx, const std::shared_ptr<IModuleResolver>& modules);
+
 struct TKikimrQueryContext : TThrRefBase {
     TKikimrQueryContext(const NKikimr::NMiniKQL::IFunctionRegistry* functionRegistry,
         TIntrusivePtr<ITimeProvider> timeProvider, TIntrusivePtr<IRandomProvider> randomProvider);
@@ -177,6 +194,11 @@ struct TKikimrQueryContext : TThrRefBase {
 
     NSQLTranslation::TTranslationSettings TranslationSettings;
 
+    // Spans of the query compilation, if it is traced.
+    TIntrusivePtr<NKikimr::NKqp::TCompileTrace> CompileTrace;
+
+    ~TKikimrQueryContext();
+
     void Reset();
 };
 
@@ -190,6 +212,9 @@ public:
     TKikimrTableMetadataPtr Metadata = nullptr;
     const TStructExprType* SchemeNode = nullptr;
     TMaybe<TString> RelativePath;
+
+    // These lambdas belong to the current query's expression context.
+    THashMap<TString, TExprNode::TPtr> DefaultExpressionLambdas;
 
     bool Load(TExprContext& ctx, bool withVirtualColumns = false);
     void ToYson(NYson::TYsonWriter& writer) const;
@@ -229,6 +254,7 @@ public:
         ETableType tableType = ETableType::Table, bool sysViewRewritten = false);
     TKikimrTableDescription& GetTable(const TString& cluster, const TString& table);
 
+    TKikimrTableDescription* EnsureTableExists(const TString& cluster, const TString& table, TPositionHandle pos, TExprContext& ctx);
     const TKikimrTableDescription* EnsureTableExists(const TString& cluster, const TString& table,
         TPositionHandle pos, TExprContext& ctx) const;
 
@@ -342,7 +368,7 @@ public:
         Closed = true;
     }
 
-    void Invalidate() {
+    virtual void Invalidate() {
         if (HasStarted()) {
             Invalidated = true;
         }
@@ -596,6 +622,11 @@ private:
     TIntrusivePtr<NKikimr::NKqp::TUserRequestContext> UserRequestContext;
     THolder<TVisitorTransformerBase> InternalTypeAnnTransformer;
 };
+
+// Compile generated expressions in the current query context before native
+// lowering, using the same validation and coercions as provider annotation.
+IGraphTransformer::TStatus CompileTableGeneratedColumnExpressions(TKikimrTableDescription& table,
+    const TString& cluster, TKikimrSessionContext& sessionCtx, TTypeAnnotationContext& typeCtx, TExprContext& ctx);
 
 TIntrusivePtr<IDataProvider> CreateKikimrDataSource(
     const NKikimr::NMiniKQL::IFunctionRegistry& functionRegistry,

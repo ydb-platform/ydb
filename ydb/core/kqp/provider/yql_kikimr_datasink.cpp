@@ -8,6 +8,7 @@
 #include <yql/essentials/core/yql_expr_optimize.h>
 #include <yql/essentials/core/issue/yql_issue.h>
 #include <yql/essentials/providers/common/provider/yql_data_provider_impl.h>
+#include <yql/essentials/providers/common/transform/yql_lazy_init.h>
 #include <yql/essentials/providers/common/provider/yql_provider.h>
 #include <yql/essentials/providers/common/proto/gateways_config.pb.h>
 #include <yql/essentials/providers/common/transform/yql_visit.h>
@@ -199,7 +200,9 @@ private:
         return TStatus::Ok;
     }
 
-    TStatus HandleTruncateTable(NNodes::TKiTruncateTable, TExprContext&) override {
+    TStatus HandleTruncateTable(NNodes::TKiTruncateTable node, TExprContext&) override {
+        SessionCtx->Tables().GetOrAddTable(TString(node.DataSink().Cluster()), SessionCtx->GetDatabase(),
+            TString(node.TablePath().Value()));
         return TStatus::Ok;
     }
 
@@ -279,6 +282,11 @@ private:
     TStatus HandleDropObject(TKiDropObject node, TExprContext& ctx) override {
         Y_UNUSED(node);
         Y_UNUSED(ctx);
+        return TStatus::Ok;
+    }
+
+    TStatus HandleKillSession(TKiKillSession node, TExprContext& ctx) override {
+        Y_UNUSED(node, ctx);
         return TStatus::Ok;
     }
 
@@ -556,14 +564,37 @@ public:
         , Gateway(gateway)
         , SessionCtx(sessionCtx)
         , ExternalSourceFactory(externalSourceFactory)
-        , IntentDeterminationTransformer(CreateKiSinkIntentDeterminationTransformer(sessionCtx))
-        , TypeAnnotationTransformer(CreateKiSinkTypeAnnotationTransformer(gateway, sessionCtx, types))
-        , LogicalOptProposalTransformer(CreateKiLogicalOptProposalTransformer(sessionCtx, types))
-        , PhysicalOptProposalTransformer(CreateKiPhysicalOptProposalTransformer(sessionCtx))
-        , CallableExecutionTransformer(CreateKiSinkCallableExecutionTransformer(gateway, sessionCtx, queryExecutor))
-        , DqTypeAnnTransformer(NDq::CreateDqTypeAnnotationTransformer())
-        , ConstraintsTransformer(CreateKiSinkConstraintsTransformer(sessionCtx))
+        , IntentDeterminationTransformer([sessionCtx] {
+            return THolder<IGraphTransformer>(CreateKiSinkIntentDeterminationTransformer(sessionCtx).Release());
+        })
+        , TypeAnnotationTransformer([gateway, sessionCtx, &types] {
+            return THolder<IGraphTransformer>(CreateKiSinkTypeAnnotationTransformer(gateway, sessionCtx, types).Release());
+        })
+        , LogicalOptProposalTransformer([sessionCtx, &types] {
+            return THolder<IGraphTransformer>(CreateKiLogicalOptProposalTransformer(sessionCtx, types).Release());
+        })
+        , PhysicalOptProposalTransformer([sessionCtx] {
+            return THolder<IGraphTransformer>(CreateKiPhysicalOptProposalTransformer(sessionCtx).Release());
+        })
+        , CallableExecutionTransformer([gateway, sessionCtx, queryExecutor] {
+            return THolder<IGraphTransformer>(CreateKiSinkCallableExecutionTransformer(gateway, sessionCtx, queryExecutor).Release());
+        })
+        , DqTypeAnnTransformer([] {
+            return NDq::CreateDqTypeAnnotationTransformer();
+        })
+        , ConstraintsTransformer([sessionCtx] {
+            return THolder<IGraphTransformer>(CreateKiSinkConstraintsTransformer(sessionCtx).Release());
+        })
     {
+        if (!sessionCtx->Config().GetEnableCompilerOptimizations()) {
+            IntentDeterminationTransformer.Get();
+            TypeAnnotationTransformer.Get();
+            LogicalOptProposalTransformer.Get();
+            PhysicalOptProposalTransformer.Get();
+            CallableExecutionTransformer.Get();
+            DqTypeAnnTransformer.Get();
+            ConstraintsTransformer.Get();
+        }
         Y_UNUSED(FunctionRegistry);
         Y_UNUSED(Types);
 
@@ -705,7 +736,8 @@ public:
             || node.IsCallable(TKiUpsertObject::CallableName())
             || node.IsCallable(TKiCreateObject::CallableName())
             || node.IsCallable(TKiAlterObject::CallableName())
-            || node.IsCallable(TKiDropObject::CallableName()))
+            || node.IsCallable(TKiDropObject::CallableName())
+            || node.IsCallable(TKiKillSession::CallableName()))
         {
             return true;
         }
@@ -829,36 +861,36 @@ public:
         return false;
     }
 
-    bool ShouldEvaluateDefaultValue(TExprNode::TPtr input) {
-        if (IsEvaluatedDefaultNode(input)) {
-            return false;
-        }
-
-        return CanEvaluateDefaultValue(input);
-    }
-
-    bool EvaluateDefaultValuesIfNeeded(TExprContext& ctx, TExprList columns) {
+    bool EvaluateDefaultValuesIfNeeded(TExprContext& ctx, TExprList columns, bool createTable = false) {
         bool exprEvalNeeded = false;
-        for(auto item: columns) {
-            auto columnTuple = item.Cast<TExprList>();
-            if (columnTuple.Size() > 2) {
-                const auto& columnConstraints = columnTuple.Item(2).Cast<TCoNameValueTuple>();
-                for(const auto& constraint: columnConstraints.Value().Cast<TCoNameValueTupleList>()) {
-                if (constraint.Name().Value() != "default")
+        for (auto item : columns) {
+            auto column = item.Cast<TExprList>();
+            if (column.Size() <= 2) {
+                continue;
+            }
+            auto constraints = column.Item(2).Cast<TCoNameValueTuple>().Value().Cast<TCoNameValueTupleList>();
+            for (const auto& constraint : constraints) {
+                if (constraint.Name().Value() != "default") {
                     continue;
+                }
 
-                YQL_ENSURE(constraint.Value().IsValid());
-
-                if (ShouldEvaluateDefaultValue(constraint.Value().Cast().Ptr())) {
-                    auto evaluatedExpr = ctx.Builder(constraint.Value().Cast().Ptr()->Pos())
-                        .Callable("EvaluateExpr")
-                        .Add(0, constraint.Value().Cast().Ptr())
-                        .Seal()
-                        .Build();
-
-                        constraint.Ptr()->ChildRef(TCoNameValueTuple::idx_Value) = evaluatedExpr;
-                        exprEvalNeeded = true;
-                    }
+                auto& value = constraint.Ptr()->ChildRef(TCoNameValueTuple::idx_Value);
+                if (IsEvaluatedDefaultNode(value)) {
+                    continue;
+                }
+                const bool evaluate = CanEvaluateDefaultValue(value);
+                if (createTable) {
+                    // The initial DDL type annotation can fail before the per-column compiler runs.
+                    // WithIssue adds context to that diagnostic and disappears during type annotation.
+                    const auto pos = value->Pos();
+                    const auto& location = ctx.GetPosition(pos);
+                    value = ctx.NewCallable(pos, "WithIssue", {value, ctx.NewAtom(pos, location.File),
+                        ctx.NewAtom(pos, ToString(location.Row)), ctx.NewAtom(pos, ToString(location.Column)),
+                        ctx.NewAtom(pos, TStringBuilder() << "DEFAULT expression of column " << column.Item(0).Ref().Content())});
+                }
+                if (evaluate) {
+                    value = ctx.NewCallable(value->Pos(), "EvaluateExpr", {value});
+                    exprEvalNeeded = true;
                 }
             }
         }
@@ -1007,9 +1039,9 @@ public:
             return true;
         }
 
-        auto& externalSource = tableDesc.Metadata->ExternalSource;
-        if (externalSource.SourceType != ESourceType::ExternalDataSource && externalSource.SourceType != ESourceType::ExternalTable) {
-            YQL_CVLOG(NLog::ELevel::ERROR, NLog::EComponent::ProviderKikimr) << "Skip RewriteIO for external entity: unknown entity type: " << externalSource.SourceType;
+        auto& metadata = *tableDesc.Metadata;
+        if (!metadata.IsExternalDataSource() && !metadata.IsExternalTable()) {
+            YQL_CVLOG(NLog::ELevel::ERROR, NLog::EComponent::ProviderKikimr) << "Skip RewriteIO for external entity: unknown entity type";
             return true;
         }
 
@@ -1023,9 +1055,9 @@ public:
         if (mode != "insert_abort") {
             if (mode == "drop" || mode == "drop_if_exists") {
                 TString dropHint;
-                if (externalSource.SourceType == ESourceType::ExternalDataSource) {
+                if (metadata.IsExternalDataSource()) {
                     dropHint = "DROP EXTERNAL DATA SOURCE";
-                } else if (externalSource.SourceType == ESourceType::ExternalTable) {
+                } else if (metadata.IsExternalTable()) {
                     dropHint = "DROP EXTERNAL TABLE";
                 }
                 ctx.AddError(TIssue(ctx.GetPosition(node->Pos()), TStringBuilder() << "Cannot drop external entity by using DROP TABLE" << (dropHint ?  ". Please use " : "") << dropHint));
@@ -1035,15 +1067,20 @@ public:
             return false;
         }
 
-        if (externalSource.SourceType == ESourceType::ExternalDataSource && tableDesc.Metadata->TableType == NYql::ETableType::Unknown) {
+        if (metadata.IsExternalDataSource() && tableDesc.Metadata->TableType == NYql::ETableType::Unknown) {
             ctx.AddError(TIssue(ctx.GetPosition(node->Pos()), TStringBuilder() << "Attempt to write to external data source \"" << key.GetTablePath() << "\" without table. Please specify table to write to"));
             return false;
         }
 
-        if (++externalSource.WriteOperations > 1) {
+        const bool isExternalTable = metadata.IsExternalTable();
+        if (isExternalTable && !ValidateExternalTablePgCompatibility(metadata,
+                SessionCtx->Config().FeatureFlags.GetDisablePgCompatibility(), ctx, node->Child(2)->Pos())) {
+            return false;
+        }
+        if (!ExternalWritePaths.insert(NCommon::FullTableName(dataSink.Cluster(), key.GetTablePath())).second) {
             ctx.AddError(TIssue(ctx.GetPosition(node->Pos()), TStringBuilder()
                 << "Multiple writes into same topic or external object is not supported. "
-                << "Found multiple write operations for " << (externalSource.UnderlyingExternalSourceMetadata ? "external table" : "object") << ": " << NCommon::FullTableName(dataSink.Cluster(), key.GetTablePath())));
+                << "Found multiple write operations for " << (isExternalTable ? "external table" : "object") << ": " << NCommon::FullTableName(dataSink.Cluster(), key.GetTablePath())));
             return false;
         }
 
@@ -1054,11 +1091,12 @@ public:
                 .Repeat(TExprStep::RewriteIO);
 
         YQL_ENSURE(ExternalSourceFactory);
-        const auto& externalSourceInfo = ExternalSourceFactory->GetOrCreate(externalSource.Type);
-        if (externalSource.SourceType == ESourceType::ExternalDataSource) {
+        if (metadata.IsExternalDataSource()) {
+            const auto& dataSource = metadata.ExternalDataSource();
+            const TString providerName = dataSource.GetProviderName(ExternalSourceFactory);
             auto writeArgs = node->ChildrenList();
             writeArgs[1] = Build<TCoDataSink>(ctx, node->Pos())
-                            .Category(ctx.NewAtom(node->Pos(), externalSourceInfo->GetName()))
+                            .Category(ctx.NewAtom(node->Pos(), providerName))
                             .FreeArgs()
                                 .Add(writeArgs[1]->ChildrenList()[1])
                             .Build()
@@ -1067,8 +1105,15 @@ public:
             return true;
         }
 
-        // tableDesc.Metadata->ExternalSource.SourceType == ESourceType::ExternalTable
-        TExprNode::TPtr path = ctx.NewCallable(node->Pos(), "String", { ctx.NewAtom(node->Pos(), externalSource.TableLocation) });
+        const auto& externalTable = metadata.ExternalTable();
+        const auto& databaseType = metadata.GetExternalSourceDatabaseType();
+        if (!databaseType) {
+            ctx.AddError(TIssue(ctx.GetPosition(node->Pos()), TStringBuilder()
+                << "Unknown source type for external table \"" << key.GetTablePath() << "\""));
+            return false;
+        }
+        const auto& externalSourceInfo = ExternalSourceFactory->GetOrCreate(*databaseType);
+        TExprNode::TPtr path = ctx.NewCallable(node->Pos(), "String", { ctx.NewAtom(node->Pos(), externalTable.GetLocation()) });
         auto table = ctx.NewList(node->Pos(), {ctx.NewAtom(node->Pos(), "table"), path});
         auto keyNode = ctx.NewCallable(node->Pos(), "Key", {table});
         resultNode = Build<TCoWrite>(ctx, node->Pos())
@@ -1076,13 +1121,13 @@ public:
             .DataSink()
                 .Category(ctx.NewAtom(node->Pos(), externalSourceInfo->GetName()))
                 .FreeArgs()
-                    .Add(ctx.NewAtom(node->Pos(), externalSource.DataSourcePath))
+                    .Add(ctx.NewAtom(node->Pos(), externalTable.GetDataSourcePath()))
                     .Build()
                 .Build()
             .FreeArgs()
                 .Add(keyNode)
                 .Add(node->Child(3))
-                .Add(BuildExternalTableSettings(node->Pos(), ctx, tableDesc.Metadata->Columns, externalSourceInfo, externalSource.TableContent))
+                .Add(BuildExternalTableSettings(node->Pos(), ctx, tableDesc.Metadata->Columns, externalSourceInfo, externalTable.GetContent()))
             .Build()
             .Done().Ptr();
         return true;
@@ -1277,6 +1322,12 @@ public:
                     }
                 } else if (mode == "analyze") {
                     auto columns = Build<TCoAtomList>(ctx, node->Pos());
+                    TMaybeNode<TExprBase> sampleRate;
+                    for (const auto& setting : settings.Other) {
+                        if (setting.Name().Value() == "sampleRate") {
+                            sampleRate = setting.Value();
+                        }
+                    }
 
                     for (const auto& column: settings.Columns.Cast().Ptr()->Children()) {
                         columns.Add(column);
@@ -1287,6 +1338,7 @@ public:
                         .DataSink(node->Child(1))
                         .Table().Build(key.GetTablePath())
                         .Columns(columns.Done())
+                        .SampleRate(sampleRate)
                         .Done()
                         .Ptr();
                 } else {
@@ -1389,7 +1441,7 @@ public:
                             .Build()
                         .Done();
 
-                    bool exprEvalNeeded = EvaluateDefaultValuesIfNeeded(ctx, createTable.Cast<TKiCreateTable>().Columns());
+                    bool exprEvalNeeded = EvaluateDefaultValuesIfNeeded(ctx, createTable.Cast<TKiCreateTable>().Columns(), /*createTable=*/true);
                     if (exprEvalNeeded) {
                         ctx.Step.Repeat(TExprStep::ExprEval);
                     }
@@ -1435,6 +1487,7 @@ public:
                         .World(node->Child(0))
                         .DataSink(node->Child(1))
                         .TablePath().Build(key.GetTablePath())
+                        .Settings(settings.Other)
                         .Done();
 
                     return truncateTable.Ptr();
@@ -1729,13 +1782,16 @@ public:
                         .Settings(settings.Other)
                         .Done()
                         .Ptr();
-                } else if (mode == "drop" || mode == "dropCascade") {
+                } else if (mode == "drop" || mode == "dropCascade" || mode == "dropForce" || mode == "dropCascadeForce") {
                     return Build<TKiDropReplication>(ctx, node->Pos())
                         .World(node->Child(0))
                         .DataSink(node->Child(1))
                         .Replication().Build(key.GetReplicationPath())
                         .Cascade<TCoAtom>()
-                            .Value(mode == "dropCascade")
+                            .Value(mode == "dropCascade" || mode == "dropCascadeForce")
+                            .Build()
+                        .SourceCleanup<TCoAtom>()
+                            .Value(mode == "dropForce" || mode == "dropCascadeForce" ? "abandon" : "drop")
                             .Build()
                         .Done()
                         .Ptr();
@@ -1934,13 +1990,18 @@ private:
     TIntrusivePtr<TKikimrSessionContext> SessionCtx;
     NExternalSource::IExternalSourceFactory::TPtr ExternalSourceFactory;
 
-    TAutoPtr<IGraphTransformer> IntentDeterminationTransformer;
-    TAutoPtr<IGraphTransformer> TypeAnnotationTransformer;
-    TAutoPtr<IGraphTransformer> LogicalOptProposalTransformer;
-    TAutoPtr<IGraphTransformer> PhysicalOptProposalTransformer;
-    TAutoPtr<IGraphTransformer> CallableExecutionTransformer;
-    const THolder<TVisitorTransformerBase> DqTypeAnnTransformer;
-    const TAutoPtr<IGraphTransformer> ConstraintsTransformer;
+    // Query-planning state: counts write operations per external entity path
+    // within a single query compilation (multiple writes into the same
+    // external object are not supported).
+    THashSet<TString> ExternalWritePaths;
+
+    TLazyInitHolder<IGraphTransformer> IntentDeterminationTransformer;
+    TLazyInitHolder<IGraphTransformer> TypeAnnotationTransformer;
+    TLazyInitHolder<IGraphTransformer> LogicalOptProposalTransformer;
+    TLazyInitHolder<IGraphTransformer> PhysicalOptProposalTransformer;
+    TLazyInitHolder<IGraphTransformer> CallableExecutionTransformer;
+    const TLazyInitHolder<TVisitorTransformerBase> DqTypeAnnTransformer;
+    const TLazyInitHolder<IGraphTransformer> ConstraintsTransformer;
 };
 
 } // anonymous namespace
@@ -2154,6 +2215,10 @@ IGraphTransformer::TStatus TKiSinkVisitorTransformer::DoTransform(TExprNode::TPt
         return HandleDropObject(node.Cast(), ctx);
     }
 
+    if (auto node = TMaybeNode<TKiKillSession>(input)) {
+        return HandleKillSession(node.Cast(), ctx);
+    }
+
     if (auto node = TMaybeNode<TKiModifyPermissions>(input)) {
         return HandleModifyPermissions(node.Cast(), ctx);
     }
@@ -2293,7 +2358,7 @@ TIntrusivePtr<IDataProvider> CreateKikimrDataSink(
 TAutoPtr<IGraphTransformer> CreateKiSinkIntentDeterminationTransformer(
     TIntrusivePtr<TKikimrSessionContext> sessionCtx)
 {
-    return new TKiSinkIntentDeterminationTransformer(sessionCtx);
+    return CreateSqlPathAliasesTransformer(sessionCtx, new TKiSinkIntentDeterminationTransformer(sessionCtx));
 }
 
 } // namespace NYql

@@ -2,6 +2,8 @@
 
 #include <yt/yt/library/erasure/impl/codec.h>
 
+#include <library/cpp/yt/compact_containers/compact_vector.h>
+
 #include <util/random/random.h>
 
 namespace NYT::NErasure {
@@ -36,9 +38,10 @@ TEST_P(TErasureStabilityTest, TErasureStabilityTest)
         return;
     }
 
-    std::vector<TSharedRef> dataParts;
-    for (int i = 0; i < codec->GetDataPartCount(); ++i) {
-        dataParts.push_back(TSharedRef::FromBlob(GenerateDataBuffer(codec->GetWordSize())));
+    const auto& codecParams = codec->GetParams();
+    TCompactVector<TSharedRef, 3> dataParts;
+    for (int i = 0; i < codecParams.DataPartCount; ++i) {
+        dataParts.push_back(TSharedRef::FromBlob(GenerateDataBuffer(codecParams.WordSize)));
     }
 
     auto parities = codec->Encode(dataParts);

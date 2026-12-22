@@ -3,11 +3,13 @@
 #include <library/cpp/streams/zstd/zstd.h>
 
 #include <array>
+#include <bit>
 #include <limits>
 
 #include <util/stream/mem.h>
 #include <util/stream/str.h>
 #include <util/stream/zlib.h>
+#include <util/string/cast.h>
 
 namespace NKafka {
 
@@ -734,6 +736,12 @@ i32 TKafkaRecordBatch::Size(TKafkaVersion _version) const {
     return _collector.Size;
 }
 
+i64 GetRecordTimestamp(i64 baseTimestamp, i64 timestampDelta) {
+    // Kafka uses Java long addition, which wraps modulo 2^64. Add unsigned
+    // values to avoid C++ signed overflow, then interpret the resulting bits.
+    return std::bit_cast<i64>(static_cast<ui64>(baseTimestamp) + static_cast<ui64>(timestampDelta));
+}
+
 
 //
 // TKafkaBatchHeader
@@ -1087,6 +1095,24 @@ ui64 GetRecordSeqNo(const TKafkaRecordBatch& batch, size_t recordIndex, const TK
             % (static_cast<ui64>(std::numeric_limits<i32>::max()) + 1);
     }
     return static_cast<ui64>(batch.BaseOffset) + record.OffsetDelta;
+}
+
+bool IsYdbSeqNoHeader(const TKafkaHeader& header) {
+    return header.Key && std::string_view(header.Key->data(), header.Key->size()) == YDB_SEQ_NO_HEADER;
+}
+
+std::optional<ui64> GetYdbRecordSeqNo(const TKafkaRecord& record) {
+    for (const auto& header : record.Headers) {
+        if (!IsYdbSeqNoHeader(header) || !header.Value) {
+            continue;
+        }
+        ui64 seqNo;
+        if (TryFromString(TStringBuf(header.Value->data(), header.Value->size()), seqNo)
+            && seqNo > 0 && seqNo <= static_cast<ui64>(std::numeric_limits<i64>::max())) {
+            return seqNo;
+        }
+    }
+    return std::nullopt;
 }
 
 } // namespace NKafka

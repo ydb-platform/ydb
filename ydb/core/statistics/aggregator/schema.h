@@ -81,6 +81,7 @@ struct TAggregatorSchema : NIceDb::Schema {
         struct ColumnTags     : Column<4, NScheme::NTypeIds::String> {};
         struct Status         : Column<5, NScheme::NTypeIds::Uint64> {};
         struct Path           : Column<6, NScheme::NTypeIds::String> {};
+        struct SampleRate     : Column<7, NScheme::NTypeIds::Double> {};
 
         using TKey = TableKey<OperationId, OwnerId, LocalPathId>;
         using TColumns = TableColumns<
@@ -89,8 +90,20 @@ struct TAggregatorSchema : NIceDb::Schema {
             LocalPathId,
             ColumnTags,
             Status,
-            Path
+            Path,
+            SampleRate
         >;
+    };
+
+    struct ActiveTraversals : Table<8> {
+        struct OwnerId     : Column<1, NScheme::NTypeIds::Uint64> {};
+        struct LocalPathId : Column<2, NScheme::NTypeIds::Uint64> {};
+        struct OperationId : Column<3, NScheme::NTypeIds::String> {};
+        struct DatabaseName : Column<4, NScheme::NTypeIds::String> {};
+        struct StartTime   : Column<5, NScheme::NTypeIds::Timestamp> {};
+
+        using TKey = TableKey<OwnerId, LocalPathId>;
+        using TColumns = TableColumns<OwnerId, LocalPathId, OperationId, DatabaseName, StartTime>;
     };
 
     using TTables = SchemaTables<
@@ -100,7 +113,8 @@ struct TAggregatorSchema : NIceDb::Schema {
         ScheduleTraversals,
 //      ForceTraversals,
         ForceTraversalOperations,
-        ForceTraversalTables
+        ForceTraversalTables,
+        ActiveTraversals
     >;
 
     using TSettings = SchemaSettings<

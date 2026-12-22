@@ -42,7 +42,7 @@ const NYson::ETokenType RangeSeparatorToken = NYson::ETokenType::Comma;
 
 namespace {
 
-TStringBuf ParseAttributes(TStringBuf str, const IAttributeDictionaryPtr& attributes)
+std::pair<TStringBuf, IAttributeDictionaryPtr> ParseAttributes(TStringBuf str)
 {
     {
         size_t index = 0;
@@ -50,7 +50,7 @@ TStringBuf ParseAttributes(TStringBuf str, const IAttributeDictionaryPtr& attrib
             ++index;
         }
         if (index == str.size() || str[index] != TokenTypeToChar(NYson::ETokenType::LeftAngle)) {
-            return str;
+            return {str, CreateEphemeralAttributes()};
         }
     }
 
@@ -86,12 +86,10 @@ TStringBuf ParseAttributes(TStringBuf str, const IAttributeDictionaryPtr& attrib
     YT_ASSERT(attrEndPosition >= attrStartPosition);
     int pathStartPosition = attrEndPosition + 1;
 
-    TYsonString attrYson(
+    TYsonStringBuf attrYson(
         str.substr(attrStartPosition, attrEndPosition - attrStartPosition),
         NYson::EYsonType::MapFragment);
-    attributes->MergeFrom(*ConvertToAttributes(attrYson));
-
-    return TrimLeadingWhitespaces(str.substr(pathStartPosition));
+    return {TrimLeadingWhitespaces(str.substr(pathStartPosition)), ConvertToAttributes(attrYson)};
 }
 
 bool IsValidClusterSymbol(char c)
@@ -106,12 +104,14 @@ bool IsRootDesignator(char c)
 
 bool StartsWithRootDesignator(TStringBuf str)
 {
-    size_t nonSpaceIndex = str.find_first_not_of(' ');
-    if (nonSpaceIndex != TStringBuf::npos && !IsRootDesignator(str[nonSpaceIndex])) {
-        return false;
+    size_t index = str.find_first_not_of(' ');
+    if (index == TStringBuf::npos) {
+        return true;
     }
 
-    return true;
+    auto stripped = str.substr(index);
+    // "&#<id>" suppresses redirection to the object's native cell.
+    return stripped.starts_with("&#") || IsRootDesignator(stripped[0]);
 }
 
 TStringBuf ParseCluster(TStringBuf str, const IAttributeDictionaryPtr& attributes)
@@ -394,7 +394,7 @@ void AppendAttributes(TStringBuilderBase* builder, const IAttributeDictionary& a
 {
     std::string attrString;
     TStdStringOutput output(attrString);
-    TYsonWriter writer(&output, ysonFormat, EYsonType::MapFragment);
+    TBufferedYsonWriter writer(&output, ysonFormat, EYsonType::MapFragment);
 
     if (sortAttributes) {
         auto attributePairs = attributes.ListPairs();
@@ -409,6 +409,7 @@ void AppendAttributes(TStringBuilderBase* builder, const IAttributeDictionary& a
         BuildYsonAttributesFluently(&writer)
             .Items(attributes);
     }
+    writer.Flush();
 
     if (!attrString.empty()) {
         builder->AppendChar(TokenTypeToChar(NYson::ETokenType::LeftAngle));
@@ -464,9 +465,7 @@ TUnversionedValue TryConvertValue(const TUnversionedValue& from, EValueType dstT
 
 std::pair<TYPath, IAttributeDictionaryPtr> ParseRichYPathImpl(TStringBuf str)
 {
-    auto attributes = CreateEphemeralAttributes();
-
-    auto strWithoutAttributes = ParseAttributes(str, attributes);
+    auto [strWithoutAttributes, attributes] = ParseAttributes(str);
     strWithoutAttributes = ParseCluster(strWithoutAttributes, attributes);
     TTokenizer ypathTokenizer(strWithoutAttributes);
 
@@ -483,7 +482,7 @@ std::pair<TYPath, IAttributeDictionaryPtr> ParseRichYPathImpl(TStringBuf str)
         ParseRowRanges(ysonTokenizer, attributes.Get());
         ysonTokenizer.CurrentToken().ExpectType(NYson::ETokenType::EndOfStream);
     }
-    return {std::move(path), attributes};
+    return {std::move(path), std::move(attributes)};
 }
 
 std::string ConvertToString(const TYPath& path, const IAttributeDictionary& attributes, EYsonFormat ysonFormat, bool sortAttributes)

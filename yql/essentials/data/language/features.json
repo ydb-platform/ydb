@@ -1,8 +1,55 @@
 {
+    "DynamicLibrary": {
+        "description": "PRAGMA DynamicLibrary and DynamicImport",
+        "min_langver": "max"
+    },
     "Experiments": {
         "min_langver": "max",
         "is_backport_allowed": true
     },
+    "SparkTranslator": {
+        "min_langver": "max"
+    },
+    "SparkMathFuncs": {
+        "min_langver": "2026.03",
+        "is_backport_allowed": true
+    },
+    "SparkDigestFuncs": {
+        "min_langver": "2026.03",
+        "is_backport_allowed": true
+    },
+    "SparkStringFuncs": {
+        "min_langver": "2026.03",
+        "is_backport_allowed": true
+    },
+    "DisableDqForRobotsByDefault": {
+        "description": "Disable DQ by default for robots",
+        "min_langver": "2026.03"
+    },
+    "YtSymlinks": {
+        "description": "CREATE/DROP SYMLINK",
+        "min_langver": "2026.03"
+    },
+    "YtAlterTable": {
+        "description": "ALTER TABLE",
+        "min_langver": "2026.03"
+    },
+    "StrictSqlPragmaArgsValidation": {
+        "description": "Validate SQL pragma argument counts against the declared bounds",
+        "min_langver": "2026.03"
+    },
+    "TestBit": {
+        "description": "Correct TestBit result types and NULL handling for strings",
+        "min_langver": "2026.03"
+    },
+    "FixSqlAggregateAllEmptyStruct": {
+        "description": "Preserve empty input when deduplicating rows without columns",
+        "min_langver": "2026.03"
+    },
+    "FixLibraryTranslationLangver": {
+        "description": "Use the query language version when translating attached SQL libraries",
+        "min_langver": "2026.03"
+    },    
     "IfWithoutEvaluate": {
         "description": "IF without EVALUATE",
         "min_langver": "max",
@@ -52,6 +99,10 @@
         "description": "Arithmetic operations on Decimal values with different types",
         "min_langver": "2026.02",
         "is_backport_allowed": true
+    },
+    "DecimalIntegralArithmetic": {
+        "description": "Addition and subtraction between Decimal and integral values",
+        "min_langver": "2026.02"
     },
     "TypeErasure": {
         "min_langver": "2026.02"
@@ -107,6 +158,11 @@
     },
     "WriteOffsetWithColon": {
         "min_langver": "2025.05",
+        "is_backport_allowed": true
+    },
+    "DateTimeInit": {
+        "description": "DateTime::Init",
+        "min_langver": "2026.03",
         "is_backport_allowed": true
     },
     "DateTimeFormatZ": {

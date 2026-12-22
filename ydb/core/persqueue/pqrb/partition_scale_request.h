@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ydb/core/base/tablet_pipe.h"
+#include <ydb/core/persqueue/common/logging.h>
 #include "ydb/core/persqueue/events/internal.h"
 #include <ydb/core/tx/schemeshard/schemeshard.h>
 #include <ydb/core/tx/tx_proxy/proxy.h>
@@ -8,11 +9,12 @@
 #include <ydb/library/actors/core/events.h>
 
 #include <util/generic/string.h>
+#include <util/generic/maybe.h>
 
 namespace NKikimr {
 namespace NPQ {
 
-class TPartitionScaleRequest: public NActors::TActorBootstrapped<TPartitionScaleRequest> {
+class TPartitionScaleRequest: public NActors::TActorBootstrapped<TPartitionScaleRequest>, public TLogPrefix {
     using TBase = NActors::TActorBootstrapped<TPartitionScaleRequest>;
 
 public:
@@ -29,7 +31,9 @@ public:
         std::vector<NKikimrSchemeOp::TPersQueueGroupDescription_TPartitionSplit> splits,
         std::vector<NKikimrSchemeOp::TPersQueueGroupDescription_TPartitionMerge> merges,
         std::vector<NKikimrSchemeOp::TPersQueueGroupDescription_TPartitionBoundary> setBoundaries,
-        const NActors::TActorId& parentActorId);
+        const NActors::TActorId& parentActorId,
+        TMaybe<NKikimrPQ::TPQTabletConfig> tabletConfig = Nothing(),
+        TMaybe<ui32> totalGroupCount = Nothing());
 
 public:
     void Bootstrap(const NActors::TActorContext &ctx);
@@ -53,6 +57,7 @@ private:
     }
     void SendProposeRequest(const NActors::TActorContext &ctx);
     void FillProposeRequest(TEvTxUserProxy::TEvProposeTransaction& proposal, const NActors::TActorContext &ctx);
+    TStructuredMessage LogPrefix() const override;
     bool IsOurPipe(const TActorId& clientId) const;
     void ReplyAndDie(TEvTxUserProxy::TEvProposeTransactionStatus::EStatus status, const TActorContext& ctx);
 
@@ -65,6 +70,8 @@ private:
     const std::vector<NKikimrSchemeOp::TPersQueueGroupDescription_TPartitionSplit> Splits;
     const std::vector<NKikimrSchemeOp::TPersQueueGroupDescription_TPartitionMerge> Merges;
     const std::vector<NKikimrSchemeOp::TPersQueueGroupDescription_TPartitionBoundary> SetBoundaries;
+    TMaybe<NKikimrPQ::TPQTabletConfig> TabletConfig;
+    const TMaybe<ui32> TotalGroupCount;
     NActors::TActorId ParentActorId;
     NActors::TActorId SchemePipeActorId;
     bool ReplySent = false;

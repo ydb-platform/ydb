@@ -150,7 +150,9 @@ class TStateStorageMonitoringActor : public TActorBootstrapped<TStateStorageMoni
     void Handle(TEvStateStorage::TEvReplicaInfo::TPtr &ev, const TActorContext &ctx) {
         const NKikimrStateStorage::TEvInfo &record = ev->Get()->Record;
         const ui64 cookie = record.GetCookie();
-        Y_ABORT_UNLESS(cookie < ReplicasInfo.size());
+        if (!record.HasCookie() || cookie >= ReplicasInfo.size()) {
+            return;
+        }
 
         auto &xinfo = ReplicasInfo[cookie];
 

@@ -10,7 +10,10 @@
 
 #include <util/folder/path.h>
 #include <util/string/hex.h>
+
 #include <algorithm>
+#include <optional>
+#include <variant>
 
 using namespace NKikimr;
 
@@ -194,7 +197,7 @@ void TCommandConfigToggle::Config(TConfig& config) {
 void TCommandConfigToggle::Parse(TConfig& config) {
     TClientCommand::Parse(config);
     if (!Enable && !Disable) {
-        ythrow yexception() << "Exactly one of --enable or --disable must be specified";
+        throw TMisuseException() << "Exactly one of --enable or --disable must be specified";
     }
 }
 
@@ -218,12 +221,96 @@ int TCommandConfigToggleV2FeatureFlag::Run(TConfig&) {
 TCommandConfigToggleSelfManagement::TCommandConfigToggleSelfManagement()
     : TCommandConfigToggle(
         "toggle-self-management",
-        "Enable or disable self_management_config.enabled")
+        "Enable or disable self_management_config.enabled, validating static groups when enabling")
 {
 }
 
+void TCommandConfigToggleSelfManagement::Config(TConfig& config) {
+    TCommandConfigToggle::Config(config);
+    config.Opts->AddLongOption(
+        "mirror-3-dc-3-nodes",
+        "Generate self-management config for mirror-3-dc (3 nodes)")
+        .StoreTrue(&UseMirror3dc3NodesLayout);
+    config.Opts->AddLongOption("force", "Proceed only after manually verifying the resulting static-group layout")
+        .StoreTrue(&Force);
+    config.Opts->MutuallyExclusive("mirror-3-dc-3-nodes", "force");
+}
+
+void TCommandConfigToggleSelfManagement::Parse(TConfig& config) {
+    TCommandConfigToggle::Parse(config);
+    if (!Enabled() && (UseMirror3dc3NodesLayout || Force)) {
+        throw TMisuseException() << "Static-group migration options can only be used with --enable";
+    }
+}
+
 int TCommandConfigToggleSelfManagement::Run(TConfig&) {
-    auto result = NYamlConfig::SetSelfManagement(ReadMigrationConfig(InputPath), Enabled());
+    struct TLayoutIssue {
+        TStringBuf Error;
+        TStringBuf Warning;
+    };
+
+    const auto input = ReadMigrationConfig(InputPath);
+    const bool enableRequested = Enabled();
+    const bool transitioningToEnabled = enableRequested && !NYamlConfig::IsSelfManagementEnabled(input);
+    auto result = NYamlConfig::SetSelfManagement(input, enableRequested);
+    if (enableRequested && UseMirror3dc3NodesLayout) {
+        NYamlConfig::SetDiskFailDomainType(result);
+    }
+    const auto layout = enableRequested
+                        ? NYamlConfig::CheckStaticGroupLayout(result)
+                        : NYamlConfig::EStaticGroupLayoutCheckResult::NotApplicable;
+    const bool hasDiskFailDomainType = enableRequested && NYamlConfig::HasDiskFailDomainType(result);
+    std::optional<TLayoutIssue> layoutIssue;
+
+    if (enableRequested && UseMirror3dc3NodesLayout) {
+        if (layout != NYamlConfig::EStaticGroupLayoutCheckResult::Mirror3dc3Nodes) {
+            Cerr << "--mirror-3-dc-3-nodes requires a consistent mirror-3-dc (3 nodes) layout in "
+                 << "storage-pool geometry and blob_storage_config; fix the configuration"
+                 << Endl;
+            return EXIT_FAILURE;
+        }
+    } else if (transitioningToEnabled && layout == NYamlConfig::EStaticGroupLayoutCheckResult::Mirror3dc
+               && hasDiskFailDomainType) {
+        layoutIssue = TLayoutIssue{
+            .Error = "Configuration uses mirror-3-dc (9 nodes), but fail_domain_type: disk would make "
+                     "self-management generate mirror-3-dc (3 nodes). Remove fail_domain_type: disk or fix the "
+                     "configured static-group layout before continuing",
+            .Warning = "enabling self-management with fail_domain_type: disk although the configuration "
+                       "uses mirror-3-dc (9 nodes)",
+        };
+    } else if (transitioningToEnabled && layout == NYamlConfig::EStaticGroupLayoutCheckResult::Block42
+               && hasDiskFailDomainType) {
+        layoutIssue = TLayoutIssue{
+            .Error = "Configuration uses block-4-2, but fail_domain_type: disk would make self-management "
+                     "generate a different layout. Make fail_domain_type consistent with the configured static "
+                     "group before continuing",
+            .Warning = "enabling self-management with fail_domain_type: disk although the configuration "
+                       "uses block-4-2",
+        };
+    } else if (transitioningToEnabled && layout == NYamlConfig::EStaticGroupLayoutCheckResult::Mirror3dc3Nodes
+               && !hasDiskFailDomainType) {
+        layoutIssue = TLayoutIssue{
+            .Error = "Configuration uses mirror-3-dc (3 nodes). Rerun with --mirror-3-dc-3-nodes to preserve this "
+                     "layout in the generated config",
+            .Warning = "enabling self-management without preserving the configured mirror-3-dc (3 nodes) layout",
+        };
+    } else if (transitioningToEnabled && layout == NYamlConfig::EStaticGroupLayoutCheckResult::Incorrect) {
+        layoutIssue = TLayoutIssue{
+            .Error = "The static-group layout cannot be migrated automatically. Review and fix storage-pool "
+                     "geometry and static-group placement before enabling self-management",
+            .Warning = "enabling self-management although the static-group layout cannot be migrated "
+                       "automatically",
+        };
+    }
+
+    if (layoutIssue) {
+        if (!Force) {
+            Cerr << layoutIssue->Error << Endl;
+            return EXIT_FAILURE;
+        }
+        Cerr << "WARNING: " << layoutIssue->Warning << Endl;
+    }
+
     WriteMigrationConfig(result, OutputPath);
     return EXIT_SUCCESS;
 }
@@ -256,10 +343,6 @@ void TCommandConfigFetch::Config(TConfig& config) {
         .RequiredArgument("[directory]").StoreResult(&OutDir);
     config.Opts->AddLongOption("strip-metadata", "Strip metadata from config")
         .StoreTrue(&StripMetadata);
-    config.Opts->AddLongOption("dedicated-storage-section", "Fetch dedicated storage section")
-        .StoreTrue(&DedicatedStorageSection);
-    config.Opts->AddLongOption("dedicated-cluster-section", "Fetch dedicated cluster section")
-        .StoreTrue(&DedicatedClusterSection);
     config.Opts->AddLongOption("v2-internal-state", "Fetch all managed internal sections in v1 format (in order to downgrade)")
         .StoreTrue(&FetchInternalState);
     config.Opts->AddLongOption("v2-explicit-sections", "Add explicit sections to control managed entities manually")
@@ -343,26 +426,15 @@ int TCommandConfigFetch::Run(TConfig& config) {
     // if the new Config API is supported, continue with the new API
     NStatusHelpers::ThrowOnErrorOrPrintIssues(result);
     TString clusterConfig;
-    TString storageConfig;
     TString databaseConfig;
 
     for (const auto& entry : result.GetConfigs()) {
-        std::visit([&](auto&& arg) {
-            using T = std::decay_t<decltype(arg)>;
-            if constexpr (std::is_same_v<T, NYdb::NConfig::TMainConfigIdentity>) {
-                if (DedicatedClusterSection || !DedicatedStorageSection) {
-                    clusterConfig = entry.Config;
-                }
-            } else if constexpr (std::is_same_v<T, NYdb::NConfig::TStorageConfigIdentity>) {
-                if (DedicatedStorageSection || !DedicatedClusterSection) {
-                    storageConfig = entry.Config;
-                }
-            } else if constexpr (std::is_same_v<T, NYdb::NConfig::TDatabaseConfigIdentity>) {
-                databaseConfig = entry.Config;
-            }
-        }, entry.Identity);
+        if (std::holds_alternative<NYdb::NConfig::TMainConfigIdentity>(entry.Identity)) {
+            clusterConfig = entry.Config;
+        } else if (std::holds_alternative<NYdb::NConfig::TDatabaseConfigIdentity>(entry.Identity)) {
+            databaseConfig = entry.Config;
+        }
     }
-
 
     // TODO: rewrite it in proper way, without stdout and stderr confusion
     if (!clusterConfig.empty()) {
@@ -375,30 +447,10 @@ int TCommandConfigFetch::Run(TConfig& config) {
             // and will get attention that something went horribly wrong
             Cerr << "Unable to bump main config version, returning as-is" << Endl;
         }
-        if (!storageConfig.empty() || !databaseConfig.empty() ||
-            DedicatedStorageSection)
-        {
+        if (!databaseConfig.empty()) {
             Cerr << "cluster config: " << Endl;
         }
         Cout << clusterConfig << Endl;
-    }
-
-    if (!storageConfig.empty()) {
-        try {
-            storageConfig = NYamlConfig::UpgradeStorageConfigVersion(storageConfig);
-        } catch(...) {
-            // it is better to return at least something
-            // because for user it is the only way to get config
-            // user will be unable to reupload this config without manual interaction
-            // and will get attention that something went horribly wrong
-            Cerr << "Unable to bump storage config version, returning as-is" << Endl;
-        }
-        if (!clusterConfig.empty() || !databaseConfig.empty() ||
-            DedicatedClusterSection)
-        {
-            Cerr << "storage config:" << Endl;
-        }
-        Cout << storageConfig << Endl;
     }
 
     if (!databaseConfig.empty()) {
@@ -410,19 +462,16 @@ int TCommandConfigFetch::Run(TConfig& config) {
         // body as-is. Bumping metadata.version here would break the next
         // fetch | edit | replace round-trip — the user would have to manually fix
         // the version before re-submitting. Once a native new-API path lands,
-        // this branch can mirror the cluster/storage branches and call
+        // this branch can mirror the cluster branch and call
         // UpgradeDatabaseConfigVersion.
 
-        if (!clusterConfig.empty() || !storageConfig.empty() ||
-            DedicatedStorageSection || DedicatedClusterSection)
-        {
+        if (!clusterConfig.empty()) {
             Cerr << "database config:" << Endl;
         }
         Cout << databaseConfig << Endl;
     }
 
-    if (clusterConfig.empty() && storageConfig.empty() && databaseConfig.empty())
-    {
+    if (clusterConfig.empty() && databaseConfig.empty()) {
         Cerr << "No config returned." << Endl;
         return EXIT_FAILURE;
     }
@@ -471,8 +520,15 @@ void TCommandConfigReplace::Parse(TConfig& config) {
         NYamlConfig::GetMainMetadata(configStr);
         auto tree = NFyaml::TDocument::Parse(configStr);
 
-        NYamlConfig::ResolveUniqueDocs(tree, [](NYamlConfig::TDocumentConfig&&) {});
+        NYamlConfig::ValidateResolve(tree);
     }
+}
+
+bool TCommandConfigReplace::Prompt(TConfig& config) {
+    if (DryRun && std::holds_alternative<NYamlConfig::TMainMetadata>(NYamlConfig::GetGenericMetadata(DynamicConfig))) {
+        return true;
+    }
+    return TYdbCommand::Prompt(config);
 }
 
 int TCommandConfigReplace::Run(TConfig& config) {
@@ -850,9 +906,7 @@ int TCommandConfigVolatileAdd::Run(TConfig& config) {
         auto selectors = volatileCfg.Root().Map().at("selector_config");
         NYamlConfig::AppendVolatileConfigs(tree, selectors);
 
-        auto resolved = NYamlConfig::ResolveAll(tree);
-
-        Y_UNUSED(resolved); // we can't check it better without ydbd
+        NYamlConfig::ValidateResolve(tree);
     }
 
     auto status = client.AddVolatileConfig(configStr).GetValueSync();

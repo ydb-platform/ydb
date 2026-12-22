@@ -37,6 +37,7 @@ YT_DEFINE_ERROR_ENUM(
     ((InvalidObjectType)                         (1006))
     ((RequestInvolvesSequoia)                    (1007))
     ((RequestInvolvesCypress)                    (1008))
+    // COMPAT(h0pless): Keep the error code for older clients.
     ((BeginCopyDeprecated)                       (1009))
     ((PrerequisitePathDifferFromExecutionPaths)  (1010))
 );
@@ -288,6 +289,8 @@ DEFINE_ENUM(EObjectType,
     ((Master)                                       (600))
     ((MasterCell)                                   (601))
     ((SysNode)                                      (602))
+    ((MasterCellGroup)                              (603))
+    ((MasterCellGroupMap)                           (604))
     // Next two types would end with 'a' and 'b' in hex.
     ((AliceAvenueEndpoint)                          (618))
     ((BobAvenueEndpoint)                            (619))

@@ -8,6 +8,7 @@
 
 #include <yt/yt/client/misc/workload.h>
 
+#include <yt/yt/client/table_client/schema.h>
 #include <yt/yt/client/table_client/versioned_io_options.h>
 
 #include <yt/yt/client/tablet_client/public.h>
@@ -15,6 +16,8 @@
 #include <yt/yt/client/query_client/public.h>
 
 #include <yt/yt/core/rpc/public.h>
+
+#include <yt/yt/core/ytree/yson_struct.h>
 
 namespace NYT::NApi {
 
@@ -175,6 +178,8 @@ struct TSelectRowsOptionsBase
     std::optional<int> HyperLogLogPrecision;
     //! Perform the final aggregation on proxy in parallel.
     std::optional<bool> EnableParallelizeUnorderedGroupBy;
+    //! Merge versioned rows from different stores when reading.
+    bool MergeVersionedRows = true;
 };
 
 struct TSelectRowsOptions
@@ -220,12 +225,32 @@ struct TSelectRowsOptions
     bool EnableCodeCache = true;
     //! Enables canonical SQL behaviour for relational operators, i.e. null </=/> value -> null.
     bool UseCanonicalNullRelations = false;
-    //! Merge versioned rows from different stores when reading.
-    bool MergeVersionedRows = true;
     //! For internal use only.
     //! Use original table schema in result rowset.
     bool UseOriginalTableSchema = false;
 };
+
+class TSelectRowsOptionsSerializer
+    : public NYTree::TExternalizedYsonStruct
+{
+    REGISTER_EXTERNALIZED_YSON_STRUCT(TSelectRowsOptions, TSelectRowsOptionsSerializer);
+
+    static void Register(TRegistrar registrar);
+};
+
+ASSIGN_EXTERNAL_YSON_SERIALIZER(TSelectRowsOptions, TSelectRowsOptionsSerializer);
+
+namespace NDetail {
+
+template <class TRegisterParameter>
+void RegisterSelectRowsOptionsBase(TRegisterParameter registerParameter);
+
+template <class TRegisterParameter>
+void RegisterSelectRowsOptions(TRegisterParameter registerParameter);
+
+} // namespace NDetail
+
+////////////////////////////////////////////////////////////////////////////////
 
 struct TFallbackReplicaOptions
 {
@@ -246,3 +271,7 @@ struct TCreateObjectOptions
 ////////////////////////////////////////////////////////////////////////////////
 
 } // namespace NYT::NApi
+
+#define CLIENT_COMMON_INL_H_
+#include "client_common-inl.h"
+#undef CLIENT_COMMON_INL_H_

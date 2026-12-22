@@ -9,6 +9,7 @@
 #include <ydb/core/testlib/tablet_helpers.h>
 #include <ydb/core/protos/msgbus_kv.pb.h>
 
+#include <util/generic/hash_set.h>
 
 const bool ENABLE_DETAILED_PQ_LOG = false;
 const bool ENABLE_DETAILED_KV_LOG = false;
@@ -299,14 +300,17 @@ void SendPQTabletConfig(
     ui64 txId,
     ui64 planStep);
 
+// txId и planStep по умолчанию берутся из возрастающего счётчика: каждый вызов - отдельная
+// транзакция. Явные значения нужны только там, где тест проверяет конкретную пару.
+// Отправленный шаг не ниже MinStep из PREPARED, даже если счётчик меньше.
 void PQTabletPrepare(
     const TTabletPreparationParameters& parameters,
     const TConstArrayRef<TConsumerPreparationParameters> users,
     TTestActorRuntime& runtime,
     ui64 tabletId,
     TActorId edge,
-    ui64 txId = 12345,
-    ui64 planStep = 1);
+    ui64 txId = 0,
+    ui64 planStep = 0);
 
 
 struct TBalancerParams {
@@ -529,7 +533,7 @@ struct TPQCmdReadSettings : public TPQCmdSettingsBase {
     ui64 DirectReadId = 0;
     i64 LastOffset = 0;
     TActorId Pipe;
-    bool CanReadBatches = false;
+    THashSet<i32> SupportedBatchCodecs;
 
     ui64* SizeLag = nullptr;
 

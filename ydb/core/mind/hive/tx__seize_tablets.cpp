@@ -31,6 +31,7 @@ public:
 
         return tablet.IsReadyToWork()
                 && tablet.ChannelProfileNewGroup.none()
+                && !tablet.NodeFilter.BackupPileId
                 && tablet.Type != TTabletTypes::Hive // because we leave hive(s) in root hive
                 && tablet.Type != TTabletTypes::BlockStoreVolume // because we don't have support for NBS yet
                 && tablet.Type != TTabletTypes::BlockStorePartition // because we don't have support for NBS yet
@@ -89,6 +90,7 @@ public:
                 ActorIdToProto(tablet.LockedToActor, tabletInfo.MutableLockedToActor());
                 tabletInfo.SetLockedReconnectTimeout(tablet.LockedReconnectTimeout.MilliSeconds());
                 tabletInfo.SetTabletStorageVersion(tablet.TabletStorageInfo->Version);
+                tabletInfo.SetConfirmedStorageVersion(tablet.ConfirmedStorageVersion);
                 tabletInfo.SetTabletBootMode(tablet.BootMode);
                 tablet.GetResourceValues().ToProto(tabletInfo.MutableResourceUsage());
                 if (tablet.IsBackup) {

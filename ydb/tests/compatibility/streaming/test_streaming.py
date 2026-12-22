@@ -1,32 +1,38 @@
 # -*- coding: utf-8 -*-
+import json
 import logging
 import os
 import pytest
 import time
 
-from ydb.tests.fq.streaming_common.common import wait_completed_checkpoints
-from ydb.tests.library.common.helpers import plain_or_under_sanitizer
-from ydb.tests.library.compatibility.fixtures import MixedClusterFixture, RestartToAnotherVersionFixture, RollingUpgradeAndDowngradeFixture
+from ydb.tests.fq.streaming_common.common import (
+    MessageAcceptor,
+    read_and_check_data,
+    wait_completed_checkpoints,
+    wait_zero_checkpoint,
+)
+from ydb.tests.library.compatibility.fixtures import (
+    MixedClusterFixture,
+    RestartToAnotherVersionFixture,
+    RollingUpgradeAndDowngradeFixture,
+)
 from ydb.tests.library.harness.util import LogLevels
 from ydb.tests.library.test_meta import link_test_case
 from ydb.tests.oss.ydb_sdk_import import ydb
-from ydb.tests.tools.datastreams_helpers.data_plane import write_stream, read_stream
+from ydb.tests.tools.datastreams_helpers.data_plane import write_stream
 
 logger = logging.getLogger(__name__)
 
 
 class StreamingTestBase:
-    def setup_cluster(self):
+    def setup_cluster(self, extra_feature_flags=()):
         logger.debug(f"setup_cluster, versions {self.versions}")
-
-        if min(self.versions) < (25, 4):
-            logger.debug("skip test, only available since 25-4")
-            pytest.skip("Only available since 25-4")
 
         extra_feature_flags = [
             "enable_external_data_sources",
             "enable_streaming_queries",
-            "enable_streaming_queries_counters"
+            "enable_streaming_queries_counters",
+            *extra_feature_flags,
         ]
 
         if min(self.versions) >= (26, 1) and min(self.versions) < (26, 2):
@@ -36,7 +42,11 @@ class StreamingTestBase:
         os.environ["YDB_TEST_DEFAULT_CHECKPOINTING_PERIOD_MS"] = "200"
         os.environ["YDB_TEST_LEASE_DURATION_SEC"] = "15"
         yield from super().setup_cluster(
-            disabled_feature_flags=["enable_drain_on_shutdown"],
+            # 26.4 DataShards omit CreatedOn, which 27.1 KQP requires with WriteSeqNums.
+            # Keep this protocol disabled while checking streaming compatibility.
+            disabled_feature_flags=[
+                "enable_drain_on_shutdown",
+            ],
             extra_feature_flags=extra_feature_flags,
             additional_log_configs={
                 'KQP_COMPUTE': LogLevels.TRACE,
@@ -44,7 +54,8 @@ class StreamingTestBase:
                 'STREAMS_STORAGE_SERVICE': LogLevels.TRACE,
                 'FQ_ROW_DISPATCHER': LogLevels.TRACE,
                 'KQP_PROXY': LogLevels.DEBUG,
-                'KQP_EXECUTER': LogLevels.DEBUG},
+                'KQP_EXECUTER': LogLevels.DEBUG,
+            },
         )
 
     def create_objects(self, external: bool, with_precompute: bool = True):
@@ -105,7 +116,7 @@ class StreamingTestBase:
         self.query_name = "my_queries/query_name"
         with ydb.QuerySessionPool(self.driver) as session_pool:
             query = f"""
-                CREATE STREAMING QUERY `{self.query_name}` AS DO BEGIN
+                CREATE STREAMING QUERY IF NOT EXISTS `{self.query_name}` AS DO BEGIN
                 {'$precompute_data = SELECT value FROM table_name LIMIT 1;' if self.test_precompute_queries else ''}
 
                 $input = (
@@ -135,13 +146,14 @@ class StreamingTestBase:
 
             """
             session_pool.execute_with_retries(query)
+        wait_zero_checkpoint(self.cluster, f"{self.database_path}/{self.query_name}")
 
     def create_simple_streaming_query(self):
         logger.debug("create_simple_streaming_query")
         self.query_name = "my_queries/query_name"
         with ydb.QuerySessionPool(self.driver) as session_pool:
             query = f"""
-                CREATE STREAMING QUERY `{self.query_name}` AS DO BEGIN
+                CREATE STREAMING QUERY IF NOT EXISTS `{self.query_name}` AS DO BEGIN
                 {'$precompute_data = SELECT value FROM table_name LIMIT 1;' if self.test_precompute_queries else ''}
 
                 $input = (
@@ -164,6 +176,7 @@ class StreamingTestBase:
 
             """
             session_pool.execute_with_retries(query)
+        wait_zero_checkpoint(self.cluster, f"{self.database_path}/{self.query_name}")
 
     def create_join_objects(self):
         if min(self.versions) < (26, 1):
@@ -200,7 +213,7 @@ class StreamingTestBase:
         self.query_name = "my_queries/query_name"
         with ydb.QuerySessionPool(self.driver) as session_pool:
             query = f"""
-                CREATE STREAMING QUERY `{self.query_name}` AS DO BEGIN
+                CREATE STREAMING QUERY IF NOT EXISTS `{self.query_name}` AS DO BEGIN
 
                 $input = (
                     SELECT * FROM
@@ -236,13 +249,14 @@ class StreamingTestBase:
 
             """
             session_pool.execute_with_retries(query)
+        wait_zero_checkpoint(self.cluster, f"{self.database_path}/{self.query_name}")
 
     def create_simple_streaming_query_with_join(self):
         logger.debug("create_simple_streaming_query_with_join")
         self.query_name = "my_queries/query_name"
         with ydb.QuerySessionPool(self.driver) as session_pool:
             query = f"""
-                CREATE STREAMING QUERY `{self.query_name}` AS DO BEGIN
+                CREATE STREAMING QUERY IF NOT EXISTS `{self.query_name}` AS DO BEGIN
 
                 $input = (
                     SELECT
@@ -272,6 +286,7 @@ class StreamingTestBase:
 
             """
             session_pool.execute_with_retries(query)
+        wait_zero_checkpoint(self.cluster, f"{self.database_path}/{self.query_name}")
 
     def create_multi_output_objects(self, external):
         if min(self.versions) < (26, 1):
@@ -293,7 +308,7 @@ class StreamingTestBase:
         self.query_name = "my_queries/query_name"
         with ydb.QuerySessionPool(self.driver) as session_pool:
             query = f"""
-                CREATE STREAMING QUERY `{self.query_name}` AS DO BEGIN
+                CREATE STREAMING QUERY IF NOT EXISTS `{self.query_name}` AS DO BEGIN
                 $input = (
                     SELECT * FROM
                         {self.input_object} WITH (
@@ -324,13 +339,14 @@ class StreamingTestBase:
 
             """
             session_pool.execute_with_retries(query)
+        wait_zero_checkpoint(self.cluster, f"{self.database_path}/{self.query_name}")
 
     def create_simple_streaming_query_with_multi_output(self):
         logger.debug("create_simple_streaming_query_with_multi_output")
         self.query_name = "my_queries/query_name"
         with ydb.QuerySessionPool(self.driver) as session_pool:
             query = f"""
-                CREATE STREAMING QUERY `{self.query_name}` AS DO BEGIN
+                CREATE STREAMING QUERY IF NOT EXISTS `{self.query_name}` AS DO BEGIN
                 $input = (
                     SELECT
                         *
@@ -354,6 +370,7 @@ class StreamingTestBase:
 
             """
             session_pool.execute_with_retries(query)
+        wait_zero_checkpoint(self.cluster, f"{self.database_path}/{self.query_name}")
 
     def check_multi_output_table(self, expected_count):
         logger.debug("check_multi_output_table")
@@ -369,47 +386,47 @@ class StreamingTestBase:
             assert time.time() < deadline, f"multi_output_table expected {expected_count} rows, got {count}"
             time.sleep(1)
 
-    def do_write_read(self, input, expected_output):
+    def do_write_read(self, input, acceptor: MessageAcceptor):
         logger.debug("do_write_read")
         endpoint = f"localhost:{self.cluster.nodes[1].port}"
         time.sleep(2)
         logger.debug("write data to stream")
         write_stream(path=self.input_topic, data=input, database=self.database_path, endpoint=endpoint)
-        logger.debug("read data from stream")
-        read_data = read_stream(
-            path=self.output_topic,
-            messages_count=len(expected_output),
-            consumer_name=self.consumer_name,
-            database=self.database_path,
-            endpoint=endpoint,
-            timeout=plain_or_under_sanitizer(60, 300))
-        if (len(read_data) != len(expected_output)):
-            read_data = read_data[-len(expected_output):]        # deduplication disabled
-        assert sorted(read_data) == sorted(expected_output)
+        read_and_check_data(
+            self,
+            f"/Root/{self.query_name}",
+            acceptor,
+            endpoint,
+            self.database_path,
+            self.consumer_name,
+            self.output_topic,
+        )
 
-    def do_test_part1(self, extra_suffix=''):
+    def do_test_part1(self, extra_suffix='') -> MessageAcceptor:
         suffix = ('value1' if self.test_precompute_queries else '') + extra_suffix
         input = [
             '{"time": "2025-01-01T00:00:00.000000Z", "level": "error", "host": "host-1"}',
             '{"time": "2025-01-01T00:04:00.000000Z", "level": "error", "host": "host-2"}',
             '{"time": "2025-01-01T00:08:00.000000Z", "level": "error", "host": "host-1"}',
             '{"time": "2025-01-01T00:12:00.000000Z", "level": "error", "host": "host-2"}',
-            '{"time": "2025-01-01T00:12:00.000000Z", "level": "error", "host": "host-1"}']
-        expected_data = sorted([
-            '{"error_count":1,"host":"host-2","ts":"2025-01-01T00:00:00Z"}' + suffix,
-            '{"error_count":2,"host":"host-1","ts":"2025-01-01T00:00:00Z"}' + suffix])
-        self.do_write_read(input, expected_data)
+            '{"time": "2025-01-01T00:12:00.000000Z", "level": "error", "host": "host-1"}',
+        ]
+        acceptor = MessageAcceptor()
+        acceptor.accept(['{"error_count":1,"host":"host-2","ts":"2025-01-01T00:00:00Z"}' + suffix], ordered_group=2)
+        acceptor.accept(['{"error_count":2,"host":"host-1","ts":"2025-01-01T00:00:00Z"}' + suffix], ordered_group=1)
+        self.do_write_read(input, acceptor)
+        return acceptor
 
-    def do_test_part2(self, extra_suffix=''):
+    def do_test_part2(self, acceptor: MessageAcceptor, extra_suffix=''):
         suffix = ('value1' if self.test_precompute_queries else '') + extra_suffix
         input = [
             '{"time": "2025-01-01T00:15:00.000000Z", "level": "error", "host": "host-2"}',
             '{"time": "2025-01-01T00:22:00.000000Z", "level": "error", "host": "host-1"}',
-            '{"time": "2025-01-01T00:22:00.000000Z", "level": "error", "host": "host-2"}']
-        expected_data = sorted([
-            '{"error_count":2,"host":"host-2","ts":"2025-01-01T00:10:00Z"}' + suffix,
-            '{"error_count":1,"host":"host-1","ts":"2025-01-01T00:10:00Z"}' + suffix])
-        self.do_write_read(input, expected_data)
+            '{"time": "2025-01-01T00:22:00.000000Z", "level": "error", "host": "host-2"}',
+        ]
+        acceptor.accept(['{"error_count":2,"host":"host-2","ts":"2025-01-01T00:10:00Z"}' + suffix], ordered_group=2)
+        acceptor.accept(['{"error_count":1,"host":"host-1","ts":"2025-01-01T00:10:00Z"}' + suffix], ordered_group=1)
+        self.do_write_read(input, acceptor)
 
 
 class TestStreamingMixedCluster(StreamingTestBase, MixedClusterFixture):
@@ -422,8 +439,8 @@ class TestStreamingMixedCluster(StreamingTestBase, MixedClusterFixture):
     def test_mixed_cluster(self, external):
         self.create_objects(external)
         self.create_streaming_query()
-        self.do_test_part1()
-        self.do_test_part2()
+        acceptor = self.do_test_part1()
+        self.do_test_part2(acceptor)
 
     @link_test_case("#46772")
     @pytest.mark.parametrize("external", [True, False])
@@ -431,17 +448,17 @@ class TestStreamingMixedCluster(StreamingTestBase, MixedClusterFixture):
         self.create_objects(external, with_precompute=False)
         self.create_join_objects()
         self.create_streaming_query_with_join()
-        self.do_test_part1(extra_suffix='-row-col')
-        self.do_test_part2(extra_suffix='-row-col')
+        acceptor = self.do_test_part1(extra_suffix='-row-col')
+        self.do_test_part2(acceptor, extra_suffix='-row-col')
 
     @link_test_case("#48465")
     @pytest.mark.parametrize("external", [True, False])
     def test_mixed_cluster_multi_output(self, external):
         self.create_multi_output_objects(external)
         self.create_streaming_query_with_multi_output()
-        self.do_test_part1()
+        acceptor = self.do_test_part1()
         self.check_multi_output_table(2)
-        self.do_test_part2()
+        self.do_test_part2(acceptor)
         self.check_multi_output_table(4)
 
 
@@ -455,10 +472,10 @@ class TestStreamingRestartToAnotherVersion(StreamingTestBase, RestartToAnotherVe
     def test_restart_to_another_version(self, external):
         self.create_objects(external)
         self.create_streaming_query()
-        self.do_test_part1()
-        wait_completed_checkpoints(self.cluster, f"/Root/{self.query_name}", checkpoints_count=1, wait_delta=False)
+        acceptor = self.do_test_part1()
         self.change_cluster_version()
-        self.do_test_part2()
+        acceptor.reset()
+        self.do_test_part2(acceptor)
 
     @link_test_case("#46772")
     @pytest.mark.parametrize("external", [True, False])
@@ -466,21 +483,21 @@ class TestStreamingRestartToAnotherVersion(StreamingTestBase, RestartToAnotherVe
         self.create_objects(external, with_precompute=False)
         self.create_join_objects()
         self.create_streaming_query_with_join()
-        self.do_test_part1(extra_suffix='-row-col')
-        wait_completed_checkpoints(self.cluster, f"/Root/{self.query_name}", checkpoints_count=1, wait_delta=False)
+        acceptor = self.do_test_part1(extra_suffix='-row-col')
         self.change_cluster_version()
-        self.do_test_part2(extra_suffix='-row-col')
+        acceptor.reset()
+        self.do_test_part2(acceptor, extra_suffix='-row-col')
 
     @link_test_case("#48465")
     @pytest.mark.parametrize("external", [True, False])
     def test_restart_to_another_version_multi_output(self, external):
         self.create_multi_output_objects(external)
         self.create_streaming_query_with_multi_output()
-        self.do_test_part1()
+        acceptor = self.do_test_part1()
         self.check_multi_output_table(2)
-        wait_completed_checkpoints(self.cluster, f"/Root/{self.query_name}", checkpoints_count=1, wait_delta=False)
         self.change_cluster_version()
-        self.do_test_part2()
+        acceptor.reset()
+        self.do_test_part2(acceptor)
         self.check_multi_output_table(4)
 
 
@@ -495,14 +512,16 @@ class TestStreamingRollingUpgradeAndDowngrade(StreamingTestBase, RollingUpgradeA
         self.create_objects(external)
         self.create_simple_streaming_query()
         suffix = 'value1' if self.test_precompute_queries else ''
+        acceptor = MessageAcceptor()
 
         for i, _ in enumerate(self.roll()):  # every iteration is a step in rolling upgrade process
             #
             # 2. check written data is correct during rolling upgrade
             #
             input = [f'{{"time": "2025-01-01T00:15:00.000000Z", "level": "error", "host": "host-{i}"}}']
-            expected_data = [f'{{"host":"host-{i}","level":"error","time":"2025-01-01T00:15:00.000000Z"}}{suffix}']
-            self.do_write_read(input, expected_data)
+            acceptor.reset()
+            acceptor.accept([f'{{"host":"host-{i}","level":"error","time":"2025-01-01T00:15:00.000000Z"}}{suffix}'])
+            self.do_write_read(input, acceptor)
             time.sleep(0.5)
 
     @link_test_case("#46772")
@@ -512,14 +531,16 @@ class TestStreamingRollingUpgradeAndDowngrade(StreamingTestBase, RollingUpgradeA
         self.create_join_objects()
         self.create_simple_streaming_query_with_join()
         suffix = '-row-col'
+        acceptor = MessageAcceptor()
 
         for i, _ in enumerate(self.roll()):  # every iteration is a step in rolling upgrade process
             #
             # 2. check written data is correct during rolling upgrade
             #
             input = [f'{{"time": "2025-01-01T00:15:00.000000Z", "level": "error", "host": "host-{i}"}}']
-            expected_data = [f'{{"host":"host-{i}","level":"error","time":"2025-01-01T00:15:00.000000Z"}}{suffix}']
-            self.do_write_read(input, expected_data)
+            acceptor.reset()
+            acceptor.accept([f'{{"host":"host-{i}","level":"error","time":"2025-01-01T00:15:00.000000Z"}}{suffix}'])
+            self.do_write_read(input, acceptor)
             time.sleep(0.5)
 
     @link_test_case("#48465")
@@ -527,13 +548,74 @@ class TestStreamingRollingUpgradeAndDowngrade(StreamingTestBase, RollingUpgradeA
     def test_rolling_upgrade_multi_output(self, external):
         self.create_multi_output_objects(external)
         self.create_simple_streaming_query_with_multi_output()
+        acceptor = MessageAcceptor()
 
         for i, _ in enumerate(self.roll()):  # every iteration is a step in rolling upgrade process
             #
             # 2. check written data is correct in both outputs during rolling upgrade
             #
             input = [f'{{"time": "2025-01-01T00:15:00.000000Z", "level": "error", "host": "host-{i}"}}']
-            expected_data = [f'{{"host":"host-{i}","level":"error","time":"2025-01-01T00:15:00.000000Z"}}']
-            self.do_write_read(input, expected_data)
+            acceptor.reset()
+            acceptor.accept([f'{{"host":"host-{i}","level":"error","time":"2025-01-01T00:15:00.000000Z"}}'])
+            self.do_write_read(input, acceptor)
             self.check_multi_output_table(i + 1)
             time.sleep(0.5)
+
+
+class TestStreamingPartitionGrowthCompatibility(StreamingTestBase, RollingUpgradeAndDowngradeFixture):
+    @pytest.fixture(autouse=True, scope="function")
+    def setup(self):
+        if min(self.versions) < (26, 4):
+            pytest.skip("Refreshing partitions in a saved streaming graph is available since 26.4")
+        yield from self.setup_cluster(extra_feature_flags=["enable_updating_partitions_on_streaming_query_restart"])
+
+    @pytest.mark.parametrize("external", [True, False])
+    def test_partition_growth_during_rolling_upgrade_and_downgrade(self, external):
+        self.create_objects(external, with_precompute=False)
+        self.create_simple_streaming_query()
+        wait_completed_checkpoints(
+            self.cluster, f"{self.database_path}/{self.query_name}", checkpoints_count=1, wait_delta=False
+        )
+        try:
+            for step, _ in enumerate(self.roll()):
+                # Each step changes the topic while the saved query keeps running.
+                count = len(self.driver.topic_client.describe_topic(self.input_topic).partitions) + 1
+                self.driver.topic_client.alter_topic(self.input_topic, set_min_active_partitions=count)
+                expected = {f"step-{step}-partition-{partition}" for partition in range(count)}
+                for partition in range(count):
+                    message = json.dumps(
+                        {
+                            "time": "2026-01-01T00:00:00.000000Z",
+                            "level": "error",
+                            "host": f"step-{step}-partition-{partition}",
+                        }
+                    )
+                    writer = self.driver.topic_client.writer(self.input_topic, partition_id=partition)
+                    try:
+                        writer.write_with_ack(message, timeout=60)
+                    finally:
+                        writer.close(flush=False, timeout=30)
+
+                received = set()
+                deadline = time.monotonic() + 120
+                reader = self.driver.topic_client.reader(self.output_topic, consumer=self.consumer_name)
+                try:
+                    while not expected.issubset(received):
+                        assert (
+                            time.monotonic() < deadline
+                        ), f"Missing messages after rolling step {step}: {expected - received}"
+                        try:
+                            batch = reader.receive_batch(timeout=min(1, max(0.01, deadline - time.monotonic())))
+                        except TimeoutError:
+                            continue
+                        if batch is None:
+                            continue
+                        received.update(json.loads(message.data)["host"] for message in batch.messages)
+                        reader.commit(batch)
+                finally:
+                    reader.close(timeout=30)
+                # New partitions must be included in the restored checkpoint graph as well.
+                wait_completed_checkpoints(self.cluster, f"{self.database_path}/{self.query_name}")
+        finally:
+            with ydb.QuerySessionPool(self.driver) as session_pool:
+                session_pool.execute_with_retries(f"DROP STREAMING QUERY `{self.query_name}`;")

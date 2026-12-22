@@ -75,6 +75,7 @@ struct TDqSettings {
         static constexpr ui64 EnableSpillingNodes = 0;
         static constexpr bool EnableSpillingInChannels = false;
         static constexpr EValuePackerVersion ValuePackerVersion = EValuePackerVersion::V0;
+        static constexpr bool EnableSortConstraintProcessing = false;
     };
 
     using TPtr = std::shared_ptr<TDqSettings>;
@@ -112,6 +113,9 @@ private:
 public:
     NCommon::TConfSetting<ui64, Static> _LongWorkersAllocationWarnTimeout;
     NCommon::TConfSetting<ui64, Static> _LongWorkersAllocationFailTimeout;
+    // Time waiting for insufficient usable slots; requires a confirmed fallback path.
+    // Zero or a value not below _LongWorkersAllocationFailTimeout disables it.
+    NCommon::TConfSetting<ui64, Static> WorkersAllocationTimeout;
     NCommon::TConfSetting<bool, Static> EnableInsert;
     NCommon::TConfSetting<ui64, Static> _AllResultsBytesLimit;
     NCommon::TConfSetting<ui64, Static> _RowsLimitPerWrite;
@@ -165,6 +169,7 @@ public:
     NCommon::TConfSetting<TString, Static> Scheduler;
     // Target DQ clique for remote graph execution (pragma dq.Clique).
     NCommon::TConfSetting<TString, Static> Clique;
+    NCommon::TConfSetting<bool, Static> _EnableSortConstraintProcessing;
 
     // This options will be passed to executor_actor and worker_actor
     template <typename TProtoConfig>
@@ -196,6 +201,7 @@ public:
         SAVE_SETTING(QueryTimeout);
         SAVE_SETTING(_LongWorkersAllocationWarnTimeout);
         SAVE_SETTING(_LongWorkersAllocationFailTimeout);
+        SAVE_SETTING(WorkersAllocationTimeout);
         SAVE_SETTING(_AllResultsBytesLimit);
         SAVE_SETTING(_RowsLimitPerWrite);
         SAVE_SETTING(EnableComputeActor);
@@ -236,6 +242,10 @@ public:
 
         return copy;
     }
+
+    static TDqSettings::TPtr WithEffectiveWorkersAllocationTimeout(
+        const TDqSettings::TPtr& settings,
+        bool canFallback);
 
     NDqProto::EDataTransportVersion GetDataTransportVersion() const {
         const bool fastPickle = UseFastPickleTransport.Get().GetOrElse(TDqSettings::TDefault::UseFastPickleTransport);
@@ -287,19 +297,19 @@ public:
 
 using TDqCliqueValidator = std::function<void(const TString& cliqueValue)>;
 
-struct TDqConfiguration: public TDqSettings, public NCommon::TSettingDispatcher {
+struct TDqConfiguration: public NCommon::TDispatcherAndSettings<TDqSettings> {
     using TPtr = TIntrusivePtr<TDqConfiguration>;
 
-    TDqConfiguration();
+    explicit TDqConfiguration(bool strictConfigValidation = false);
     TDqConfiguration(const TDqConfiguration&) = delete;
 
     TDqCliqueValidator CliqueValidator;
 
     template <class TProtoConfig, typename TFilter>
-    void Init(const TProtoConfig& config, const TFilter& filter) {
+    void Init(const TProtoConfig& config, const TFilter& filter, const TProjectSettings& projectSettings = {}) {
         // Init settings from config
         this->Dispatch(config.GetDefaultSettings(), filter);
-
+        this->ApplyProjectSettings(projectSettings);
         this->FreezeDefaults();
     }
 };

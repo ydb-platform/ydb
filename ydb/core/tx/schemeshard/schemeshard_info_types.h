@@ -11,6 +11,7 @@
 
 #include <util/generic/yexception.h>
 #include <ydb/core/protos/flat_scheme_op.pb.h>
+#include <ydb/core/protos/generated_column.pb.h>
 #include <ydb/core/protos/table_metrics_settings.pb.h>
 #include <ydb/public/api/protos/ydb_cms.pb.h>
 #include <ydb/public/api/protos/ydb_coordination.pb.h>
@@ -49,6 +50,7 @@
 #include <ydb/core/util/counted_leaky_bucket.h>
 #include <ydb/core/util/pb.h>
 
+#include <ydb/library/actors/core/log.h>
 #include <ydb/library/login/protos/login.pb.h>
 
 #include <ydb/services/lib/sharding/sharding.h>
@@ -57,21 +59,30 @@
 
 #include <google/protobuf/util/message_differencer.h>
 
+#include <util/generic/algorithm.h>
 #include <util/generic/guid.h>
 #include <util/generic/ptr.h>
 #include <util/generic/queue.h>
 #include <util/generic/set.h>
 #include <util/generic/vector.h>
 
+#include <array>
+
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::FLAT_TX_SCHEMESHARD
+
 namespace NKikimr {
 namespace NSchemeShard {
 using namespace NTableIndex;
+
+// DELETE schedules conditional erases; MOVE-only settings are handled by compaction.
+bool IsDeleteTtlEnabled(const NKikimrSchemeOp::TTTLSettings& ttl);
 
 class TSchemeShard;
 
 struct TForceShardSplitSettings {
     ui64 ForceShardSplitDataSize;
     bool DisableForceShardSplit;
+    bool MergeBySizeEnabled;
 };
 
 struct TSplitSettings {
@@ -85,6 +96,10 @@ struct TSplitSettings {
     TControlWrapper MergeByLoadMinLowLoadDurationSec;
     TControlWrapper ForceShardSplitDataSize;
     TControlWrapper DisableForceShardSplit;
+    TControlWrapper EnableSplitMergeFairScheduling;
+    TControlWrapper MergeBySizeEnabled;
+    TControlWrapper MaxShardsToMerge;
+    TControlWrapper SplitMergeInFlightLimit;
 
     TSplitSettings()
         : SplitMergePartCountLimit(2000, -1, 1000000)
@@ -97,6 +112,10 @@ struct TSplitSettings {
         , MergeByLoadMinLowLoadDurationSec(1*60*60, 0, 4ll*1000*1000*1000)
         , ForceShardSplitDataSize(2ULL * 1024 * 1024 * 1024, 10 * 1024 * 1024, 16ULL * 1024 * 1024 * 1024)
         , DisableForceShardSplit(0, 0, 1)
+        , EnableSplitMergeFairScheduling(0, 0, 1)
+        , MergeBySizeEnabled(1, 0, 1)
+        , MaxShardsToMerge(64, 2, 100000)
+        , SplitMergeInFlightLimit(500, 1, 100000)
     {}
 
     void Register(TIntrusivePtr<NKikimr::TControlBoard>& icb) {
@@ -112,12 +131,18 @@ struct TSplitSettings {
 
         TControlBoard::RegisterSharedControl(ForceShardSplitDataSize,          icb->SchemeShardControls.ForceShardSplitDataSize);
         TControlBoard::RegisterSharedControl(DisableForceShardSplit,           icb->SchemeShardControls.DisableForceShardSplit);
+
+        TControlBoard::RegisterSharedControl(EnableSplitMergeFairScheduling,   icb->SchemeShardControls.EnableSplitMergeFairScheduling);
+        TControlBoard::RegisterSharedControl(MergeBySizeEnabled,               icb->SchemeShardControls.MergeBySizeEnabled);
+        TControlBoard::RegisterSharedControl(MaxShardsToMerge,                 icb->SchemeShardControls.MaxShardsToMerge);
+        TControlBoard::RegisterSharedControl(SplitMergeInFlightLimit,          icb->SchemeShardControls.SplitMergeInFlightLimit);
     }
 
     TForceShardSplitSettings GetForceShardSplitSettings() const {
         return TForceShardSplitSettings{
             .ForceShardSplitDataSize = ui64(ForceShardSplitDataSize),
             .DisableForceShardSplit = ui64(DisableForceShardSplit) != 0,
+            .MergeBySizeEnabled = ui64(MergeBySizeEnabled) != 0,
         };
     }
 };
@@ -138,6 +163,10 @@ struct TBackupToS3Settings {
     // System Views
     TControlWrapper EnableSysViewPermissionsExport;
     TControlWrapper EnableSysViewPermissionsImport;
+    // Coordination Nodes
+    TControlWrapper EnableKesusExport;
+    // Secrets
+    TControlWrapper EnableSecretsExport;
 
     TBackupToS3Settings()
         : EnableAsyncReplicationExport(1, 0, 1)
@@ -150,6 +179,8 @@ struct TBackupToS3Settings {
         , EnableExternalTableImport(1, 0, 1)
         , EnableSysViewPermissionsExport(1, 0, 1)
         , EnableSysViewPermissionsImport(1, 0, 1)
+        , EnableKesusExport(1, 0, 1)
+        , EnableSecretsExport(0, 0, 1)
     {}
 
     void Register(TIntrusivePtr<NKikimr::TControlBoard>& icb) {
@@ -167,6 +198,9 @@ struct TBackupToS3Settings {
 
         TControlBoard::RegisterSharedControl(EnableSysViewPermissionsExport, icb->BackupControls.S3Controls.EnableSysViewPermissionsExport);
         TControlBoard::RegisterSharedControl(EnableSysViewPermissionsImport, icb->BackupControls.S3Controls.EnableSysViewPermissionsImport);
+
+        TControlBoard::RegisterSharedControl(EnableKesusExport, icb->BackupControls.S3Controls.EnableKesusExport);
+        TControlBoard::RegisterSharedControl(EnableSecretsExport, icb->BackupControls.S3Controls.EnableSecretsExport);
     }
 };
 
@@ -239,7 +273,7 @@ struct TTableShardInfo {
 };
 
 struct TColumnFamiliesMerger {
-    TColumnFamiliesMerger(NKikimrSchemeOp::TPartitionConfig &container);
+    TColumnFamiliesMerger(NKikimrSchemeOp::TPartitionConfig &container, ui32 lastReservedId = 0);
 
     bool Has(ui32 familyId) const;
     NKikimrSchemeOp::TFamilyDescription* Get(ui32 familyId, TString &errDescr);
@@ -261,6 +295,18 @@ private:
     ui32 NextAutogenId = 0;
 };
 
+bool ValidateColumnCodecLevel(NKikimrSchemeOp::EColumnCodec codec, i32 level, TString& errDescr);
+
+template <typename TSettings>
+bool ValidateDefaultTierIndexPlacement(const TSettings& settings, TString& errDescr) {
+    if ((settings.HasKeyIndexInDescriptor() && settings.GetKeyIndexInDescriptor())
+        || (settings.HasGroupIndexesInDescriptor() && settings.GetGroupIndexesInDescriptor())) {
+        errDescr = "KeyIndexInDescriptor and GroupIndexesInDescriptor must be false for the default tier";
+        return false;
+    }
+    return true;
+}
+
 struct TPartitionConfigMerger {
     static constexpr ui32 MaxFollowersCount = 3;
 
@@ -269,13 +315,16 @@ struct TPartitionConfigMerger {
         NKikimrSchemeOp::TPartitionConfig& result,
         const NKikimrSchemeOp::TPartitionConfig& src, const NKikimrSchemeOp::TPartitionConfig& changes,
         const ::google::protobuf::RepeatedPtrField<NKikimrSchemeOp::TColumnDescription>& columns,
-        const TAppData* appData, const bool isServerlessDomain, TString& errDescr);
+        const TAppData* appData, const bool isServerlessDomain, TString& errDescr, bool allowDisabledKeyWithPrefixes = false);
 
     static bool ApplyChangesInColumnFamilies(
         NKikimrSchemeOp::TPartitionConfig& result,
         const NKikimrSchemeOp::TPartitionConfig& src, const NKikimrSchemeOp::TPartitionConfig& changes,
         const ::google::protobuf::RepeatedPtrField<NKikimrSchemeOp::TColumnDescription>& columns,
         const bool isServerlessDomain, TString& errDescr);
+    static bool ApplyChangesInTiers(
+        NKikimrSchemeOp::TPartitionConfig& result, const NKikimrSchemeOp::TPartitionConfig& changes,
+        const TAppData* appData, bool isServerlessDomain, TString& errDescr);
 
     static THashMap<ui32, size_t> DeduplicateColumnFamiliesById(NKikimrSchemeOp::TPartitionConfig& config);
     static THashMap<ui32, size_t> DeduplicateStorageRoomsById(NKikimrSchemeOp::TPartitionConfig& config);
@@ -515,6 +564,11 @@ struct TPartitionStats {
      *       for all followers and the leader for the given partition.
      *       Keeping the maximum CPU usage percentage across all followers
      *       and the leader is sufficient to verify this requirement.
+     *
+     *       Unlike split-by-load (see GetSplitCpuUsage()), merge-by-load uses
+     *       the total CPU usage, including operations without keys (e.g. scans).
+     *       Such load adds up in the merged partition, and since it doesn't
+     *       trigger split-by-load, an overloaded merged partition would stay so.
      */
     TTopCpuUsage TopCpuUsage;
 
@@ -527,11 +581,29 @@ struct TPartitionStats {
         return CPU;
     }
 
+    void SetSplitCpuUsage(std::optional<ui64> cpuWithKeys) {
+        CPUWithKeys = cpuWithKeys;
+    }
+
+    /**
+     * DataShard includes keyed and unclassified operations in the CPU usage
+     * for split-by-load. Older DataShards report only total CPU usage.
+     */
+    ui64 GetSplitCpuUsage() const {
+        return CPUWithKeys.value_or(CPU);
+    }
+
     ui32 GetLatestMaxCpuUsagePercent(TInstant since) const {
         return TopCpuUsage.GetLatestMaxCpuUsagePercent(since);
     }
 
 private:
+    /**
+     * The last observed CPU usage of operations with keys for the given partition.
+     * Updated the same way as the CPU field below.
+     */
+    std::optional<ui64> CPUWithKeys;
+
     /**
      * The last observed CPU usage for the given partition.
      *
@@ -539,6 +611,171 @@ private:
      *          Unlike the TopCpuUsage field, it does not include any followers.
      */
     ui64 CPU = 0;
+};
+
+// Fill the protobuf stats / metrics of a single shard from TPartitionStats.
+void FillTableStats(NKikimrTableStats::TTableStats* stats, const TPartitionStats& tableStats);
+void FillTableMetrics(NKikimrTabletBase::TMetrics* metrics, const TPartitionStats& tableStats);
+
+// A run of concatenated ready wire entries [tag + len + payload] of one
+// repeated-field section (see the PreserializedTable*Chunks members). The
+// chunk covers `Count` consecutive partition positions; a chunk's position is
+// the prefix sum of the Counts before it. Empty Bytes = dirty: the chunk
+// re-serializes all its entries from the current state on the next describe.
+struct TDescribeChunk {
+    TString Bytes;
+    ui32 Count = 0;
+};
+
+// Splice the chunk vector together with a partitioning mutation: chunks
+// overlapping the removed window [splitFirstIdx, splitFirstIdx + kRemoved)
+// are marked dirty (Bytes cleared) and their Counts absorb the
+// kAdded - kRemoved delta (distributed back-to-front, clamped at 0); a stale
+// tiling (Counts do not sum to sectionEntryCount) drops the whole vector.
+// Bytes content is irrelevant to this function - only emptiness matters.
+void SpliceChunks(
+    TVector<TDescribeChunk>& chunks,
+    ui64 sectionEntryCount,
+    ui64 splitFirstIdx,
+    ui64 kRemoved,
+    ui64 kAdded
+);
+
+// Per-shard ready wire entries of TablePartitionStats/TablePartitionMetrics
+// (see BuildTableDescribe); element-wise so a stats report renews one shard.
+struct TShardStatsElems {
+    TString Stats;
+    TString Metrics;
+};
+
+// History of a partition (key range). Keyed in the map by the shard that currently backs it;
+// subdivided/merged along the partition lineage in ApplySplitMerge (children inherit the parent).
+// In-memory only; recorded only when EnableSplitMergeDemandTracking is on.
+struct TPartitionSplitMergeState {
+    // raw threshold crossings by direction: SplitSide = split-side, MergeSide = merge-side
+    struct TThresholdCrossTimes {
+        TInstant SplitSide;
+        TInstant MergeSide;
+    };
+
+    // candidacy counters (reset-on-fire)
+    ui32 SplitCandidateCount = 0;
+    ui32 MergeCandidateCount = 0;
+    ui32 SplitDeferredCount = 0;
+    ui32 MergeDeferredCount = 0;
+
+    // last-candidate / last-action timestamps (also seed PR2 anti-oscillation)
+    TInstant LastSplitCandidate;
+    TInstant LastMergeCandidate;
+    TInstant LastSplitTime;
+    TInstant LastMergeTime;
+
+    TThresholdCrossTimes SizeThresholdCross;   // size > splitThreshold / size < mergeThreshold
+    TThresholdCrossTimes LoadThresholdCross;   // cpu  > splitThreshold / cpu  < mergeThreshold
+
+    // partition-lineage signal: consecutive by-load splits whose children stayed small.
+    // Survives the shard identity change (seeded in ApplySplitMerge); resets on grow/merge.
+    // Whether a split deepens the lineage is carried by the op itself
+    // (TTxState::LoadSplitLineage), not by a fire-time flag here.
+    ui32 LoadSplitLineageDepth = 0;
+
+    // per-reason deferral frequency (NOT just last event); reset-on-fire
+    enum class EDeferralReason : ui8 {
+        InFlightLimit = 0,
+        Borrowed = 1,
+        PathLocked = 2,
+        ShardLimitPath = 3,
+        ShardLimitSubdomain = 4,
+        NoCachedTxId = 5,
+        COUNT = 6,
+    };
+    std::array<ui16, static_cast<size_t>(EDeferralReason::COUNT)> DeferralReasonCounts = {};
+
+    void RecordDeferral(EDeferralReason r) {
+        const size_t idx = static_cast<size_t>(r);
+        if (idx >= DeferralReasonCounts.size()) {
+            return;  // guard against a garbage/uninitialized reason value (OOB write)
+        }
+        auto& c = DeferralReasonCounts[idx];
+        if (c != Max<ui16>()) {
+            ++c;
+        }
+    }
+
+    // Direction-indexed accessors: internal use only (the Record* family and its impl).
+    // A wrong `wantsSplit` silently corrupts the opposite counter, so these must not
+    // leak beyond that code; the public API names the direction in the method instead.
+    ui32& DeferredCount(bool wantsSplit) {
+        return wantsSplit ? SplitDeferredCount : MergeDeferredCount;
+    }
+    const TInstant& LastCandidate(bool wantsSplit) const {
+        return wantsSplit ? LastSplitCandidate : LastMergeCandidate;
+    }
+
+    // How stuck this partition is: the fair scheduler's inner-pick weight.
+    ui32 DeferredWeight() const {
+        return Max(SplitDeferredCount, MergeDeferredCount);
+    }
+
+    // Oldest of the last split/merge candidate timestamps; TInstant::Max when never a candidate.
+    TInstant OldestCandidate() const {
+        return Min(
+            LastSplitCandidate ? LastSplitCandidate : TInstant::Max(),
+            LastMergeCandidate ? LastMergeCandidate : TInstant::Max());
+    }
+
+    // on this partition's split/merge firing: clear "stuck" counters (pressure-since-last-op).
+    // Does NOT touch LoadSplitLineageDepth -- surviving the fire is the point of the lineage signal.
+    void ResetOnSplitMerge() {
+        SplitCandidateCount = MergeCandidateCount = 0;
+        SplitDeferredCount = MergeDeferredCount = 0;
+        DeferralReasonCounts = {};
+    }
+};
+
+// Per-table aggregate of TPartitionSplitMergeState; the cross-table fairness key. Maintained
+// incrementally (never recomputed on the hot path). In-memory only.
+struct TTableSplitMergeState {
+    TInstant LastSplitMergeTime;        // when this table last got a slot
+    // Timestamp of the oldest candidate among *currently* deferred shards; reset when the
+    // deferred set drains, so it never reflects candidates that are no longer waiting.
+    TInstant OldestPendingCandidateAt;
+    ui32 SplitDemandCount = 0;
+    ui32 MergeDemandCount = 0;
+    // Currently-stuck partitions only -> inner weighted pick is O(stuck-in-table), not O(all).
+    // Value = direction (true = split, false = merge) of the deferral that inserted the shard;
+    // removal paths decrement exactly the count that was incremented on insert.
+    THashMap<TShardIdx, bool> DeferredShards;
+    bool QueuedForRevisit = false;         // membership guard: table appears once in the RR queue
+
+    // Re-deferral with a changed direction: move the aggregate count from the opposite
+    // direction to `wantsSplit`, so the aggregate always mirrors the latest deferral
+    // direction. The guard protects against underflow on inconsistent state.
+    void MoveDemandCount(bool wantsSplit) {
+        ui32& opposite = wantsSplit ? MergeDemandCount : SplitDemandCount;
+        ui32& target = wantsSplit ? SplitDemandCount : MergeDemandCount;
+        if (opposite) {
+            --opposite;
+        }
+        ++target;
+    }
+
+    // Direction-indexed accessor: internal use only (the Record* family and its impl).
+    // A wrong `wantsSplit` silently corrupts the opposite counter, so it must not leak
+    // beyond that code; the public API names the direction in the method instead.
+    ui32& DemandCount(bool wantsSplit) {
+        return wantsSplit ? SplitDemandCount : MergeDemandCount;
+    }
+
+    // Incrementally maintained cache of PickMostDeferredPartition's result. While a shard
+    // stays deferred its weight only grows (counter resets are paired with removal from
+    // DeferredShards) and candidate timestamps only move forward, so the winner changes only
+    // via RecordSplitDeferral/RecordMergeDeferral (UpdateSplitMergePickCache) or removal
+    // (InvalidateSplitMergePickCache). Gives the revisit turn an O(1) fast path; a failed
+    // validation falls back to the O(deferred-in-table) rescan.
+    TShardIdx CachedPickShardIdx = InvalidShardIdx;
+    ui32 CachedPickWeight = 0;
+    TInstant CachedPickCandidate;
 };
 
 struct TStoragePoolStatsDelta {
@@ -558,7 +795,9 @@ struct TTableAggregatedStats {
         return Aggregated.PartCount && UpdatedStats.size() == Aggregated.PartCount;
     }
 
-    void UpdateShardStats(TDiskSpaceUsageDelta* diskSpaceUsageDelta, TShardIdx datashardIdx, const TPartitionStats& newStats, TInstant now);
+    // Returns whether the shard's stored stats were changed by the update
+    // (reports with stale SeqNo are ignored).
+    bool UpdateShardStats(TDiskSpaceUsageDelta* diskSpaceUsageDelta, TShardIdx datashardIdx, const TPartitionStats& newStats, TInstant now);
 
     /**
      * Update the statistics data for the given shard and the given follower
@@ -751,6 +990,26 @@ struct TTableInfo : public TSimpleRefCount<TTableInfo> {
 
         bool IsKey() const { return KeyOrder != Max<ui32>(); }
         bool IsDropped() const { return DeleteVersion != Max<ui64>(); }
+
+        void SetDefaultExpression(const NKikimrSchemeOp::TDefaultExpressionColumnDescription& desc) {
+            DefaultKind = ETableColumnDefaultKind::FromExpression;
+            if (desc.HasExprTextVersion()) {
+                DefaultValue = desc.SerializeAsString();
+            } else {
+                auto versioned = desc;
+                versioned.SetExprTextVersion(desc.GetExprTextVersion());
+                DefaultValue = versioned.SerializeAsString();
+            }
+        }
+
+        bool TryGetDefaultExpression(NKikimrSchemeOp::TDefaultExpressionColumnDescription& desc) const {
+            return DefaultKind == ETableColumnDefaultKind::FromExpression && desc.ParseFromString(DefaultValue);
+        }
+
+        bool IsGenerated() const {
+            NKikimrSchemeOp::TDefaultExpressionColumnDescription desc;
+            return TryGetDefaultExpression(desc) && !desc.GetWritable();
+        }
     };
 
     struct TBackupRestoreResult {
@@ -765,6 +1024,11 @@ struct TTableInfo : public TSimpleRefCount<TTableInfo> {
         ui32 SuccessShardCount;
         THashMap<TShardIdx, TTxState::TShardStatus> ShardStatuses;
         ui64 DataTotalSize;
+        TString TableDigest;
+
+        NYql::NDigest::TState GetMergedTableDigest(
+            TStringBuf algorithm,
+            bool validateRowCount) const;
     };
 
     struct TAlterTableInfo : TSimpleRefCount<TAlterTableInfo> {
@@ -845,11 +1109,21 @@ struct TTableInfo : public TSimpleRefCount<TTableInfo> {
     TMap<TTxId, TBackupRestoreResult> BackupHistory;
     TMap<TTxId, TBackupRestoreResult> RestoreHistory;
 
-    // Preserialized TDescribeSchemeResult with PathDescription.TablePartitions field filled
-    TString PreserializedTablePartitions;
-    TString PreserializedTablePartitionsNoKeys;
-    // Preserialized TDescribeSchemeResult with PathDescription.Table.SplitBoundary field filled
-    TString PreserializedTableSplitBoundaries;
+    // Per-partition ready wire entries, grouped into chunks of ~1000
+    // concatenated entries (TDescribeChunk). Empty chunk bytes = dirty chunk:
+    // it rebuilds lazily from the current partitioning. Split/merge marks the
+    // chunks overlapping the mutation window dirty; survivor bytes are
+    // immutable wire entries and stay valid as their positional range drifts
+    // (chunk positioning is the prefix sum of Counts).
+    TVector<TDescribeChunk> PreserializedTablePartitionsChunks;
+    TVector<TDescribeChunk> PreserializedTablePartitionsNoKeysChunks;
+    TVector<TDescribeChunk> PreserializedTableSplitBoundariesChunks;
+    // Positional twin of the chunk caches above, for
+    // TablePartitionStats/Metrics, kept per-element (not chunked): stats
+    // reports renew one shard eagerly (~2 us) via RenewShardStatsElems;
+    // follower reports do not renew (TopCpuUsage is not serialized).
+    TVector<TShardStatsElems> PreserializedTablePartitionStatsElems;
+
 
     THashMap<TShardIdx, NKikimrSchemeOp::TPartitionConfig> PerShardPartitionConfig;
 
@@ -873,6 +1147,14 @@ struct TTableInfo : public TSimpleRefCount<TTableInfo> {
         }
     }
 
+    bool IsWaitingImportReplica() const {
+        return ReplicationConfig().GetImportState() == NKikimrSchemeOp::TTableReplicationConfig::WAITING_IMPORT;
+    }
+
+    bool IsImportingReplica() const {
+        return ReplicationConfig().GetImportState() == NKikimrSchemeOp::TTableReplicationConfig::IMPORTING;
+    }
+
     bool HasIncrementalBackupConfig() const { return TableDescription.HasIncrementalBackupConfig(); }
     const NKikimrSchemeOp::TTableIncrementalBackupConfig& IncrementalBackupConfig() const { return TableDescription.GetIncrementalBackupConfig(); }
     NKikimrSchemeOp::TTableIncrementalBackupConfig& MutableIncrementalBackupConfig() { return *TableDescription.MutableIncrementalBackupConfig(); }
@@ -888,7 +1170,9 @@ struct TTableInfo : public TSimpleRefCount<TTableInfo> {
 
     bool HasTTLSettings() const { return TableDescription.HasTTLSettings(); }
     const NKikimrSchemeOp::TTTLSettings& TTLSettings() const { return TableDescription.GetTTLSettings(); }
-    bool IsTTLEnabled() const { return HasTTLSettings() && TTLSettings().HasEnabled(); }
+    bool IsTTLEnabled() const {
+        return IsDeleteTtlEnabled(TTLSettings());
+    }
 
     NKikimrSchemeOp::TTTLSettings& MutableTTLSettings() {
         TTLColumnId.Clear();
@@ -978,12 +1262,30 @@ private:
     TAggregatedStats Stats;
     bool ShardsStatsDetached = false;
 
+    // Split/merge candidacy memory. Keyed by the shard that currently backs each partition;
+    // a separate map (NOT folded into TPartitionStats) precisely so the partition lineage
+    // survives ApplySplitMerge -- where Stats.PartitionStats is zeroed -- which would otherwise
+    // wipe the history we need for lineage, hysteresis, and fairness.
+    // Invariant: PartitionSplitMergeStates keys subset of Stats.PartitionStats keys. In-memory only.
+    THashMap<TShardIdx, TPartitionSplitMergeState> PartitionSplitMergeStates;
+    TTableSplitMergeState TableSplitMergeState;
+
     TTableShardInfo* FindPartition(const TShardIdx& shardIdx) {
         return PartitionStore.FindPtr(shardIdx);
     }
 
 public:
     TTableInfo() = default;
+
+    // Remove a shard from the per-table split/merge aggregate (deferred set + demand counts),
+    // keeping the cached counts consistent. No-op when the shard is not currently deferred.
+    // Public: unit tests exercise the stored-direction decrement directly.
+    void DropFromSplitMergeState(const TShardIdx& shardIdx);
+
+    // Recompute OldestPendingCandidateAt as the min over the remaining deferred shards.
+    // Call after a removal from DeferredShards so the timestamp never reflects a shard
+    // that is no longer waiting (O(deferred), removal paths only -- not the hot path).
+    void RecomputeOldestPendingCandidateAt();
 
     explicit TTableInfo(TAlterTableInfo&& alterData)
         : NextColumnId(alterData.NextColumnId)
@@ -1014,12 +1316,16 @@ public:
 
     struct TCreateAlterDataFeatureFlags {
         bool EnableTablePgTypes;
+        bool DisablePgCompatibility;
         bool EnableTableDatetime64;
         bool EnableParameterizedDecimal;
         bool EnableDetailedMetrics;
         bool EnableColumnStatistics = false;
         bool EnableGeneratedStored = false;
         bool EnableGeneratedVirtual = false;
+        bool EnableDataTiering = false;
+        bool EnableDefaultFromExpression = false;
+        bool EnableAddColumnGeneratedVirtual = false;
     };
 
     static TAlterDataPtr CreateAlterData(
@@ -1028,7 +1334,8 @@ public:
         const NScheme::TTypeRegistry& typeRegistry,
         const TSchemeLimits& limits, const TSubDomainInfo& subDomain,
         const TCreateAlterDataFeatureFlags& featureFlags,
-        TString& errStr, const THashSet<TString>& localSequences = {});
+        TString& errStr, const THashSet<TString>& localSequences = {},
+        bool allowReplicationMode = false, bool tieringPolicySpecified = false);
 
     static ui32 ShardsToCreate(const NKikimrSchemeOp::TTableDescription& descr) {
         if (descr.HasUniformPartitionsCount()) {
@@ -1040,6 +1347,8 @@ public:
 
     void ResetDescriptionCache();
     TVector<ui32> FillDescriptionCache(TPathElement::TPtr pathInfo);
+    // Tablet-free overload for the CopyTable proposal builders and the benchmark.
+    TVector<ui32> FillDescriptionCache(const TString& name, TPathId pathId);
 
     void SetRoom(const TStorageRoom& room) {
         // WARNING: this is legacy support code
@@ -1128,7 +1437,14 @@ public:
     void VerifyConsistency() const;
 
     // In-place split/merge: replaces the contiguous src shard range with dst shards.
-    void ApplySplitMerge(TVector<TTableShardInfo>&& dstPartitions, const TVector<TShardIdx>& removedShards, ui64 splitFirstIdx, TInstant now);
+    // trackSplitMergeDemand gates the lineage/demand-state propagation (the caller passes the
+    // EnableSplitMergeDemandTracking flag); cleanup of removed shards' entries always runs
+    // (guarded by map emptiness) so the keys-subset-of-PartitionStats invariant holds even
+    // after a flag toggle-off left the map populated.
+    // loadSplitLineage: whether this op deepens the by-load split lineage (carried by the
+    // op's tx state; see TTxState::LoadSplitLineage).
+    void ApplySplitMerge(TVector<TTableShardInfo>&& dstPartitions, const TVector<TShardIdx>& removedShards,
+        ui64 splitFirstIdx, TInstant now, bool trackSplitMergeDemand, bool loadSplitLineage);
 
     const TVector<TTableShardInfo*>& GetPartitions() const {
         return Partitions;
@@ -1137,6 +1453,36 @@ public:
     const TAggregatedStats& GetStats() const {
         return Stats;
     }
+
+    // Split/merge state accessors. MutablePartitionSplitMergeState find-or-inserts (node alloc only on
+    // a partition's first candidacy); GetPartitionSplitMergeState returns nullptr when none recorded yet.
+    TPartitionSplitMergeState& MutablePartitionSplitMergeState(const TShardIdx& shardIdx) {
+        return PartitionSplitMergeStates[shardIdx];
+    }
+    const TPartitionSplitMergeState* GetPartitionSplitMergeState(const TShardIdx& shardIdx) const {
+        return PartitionSplitMergeStates.FindPtr(shardIdx);
+    }
+    const THashMap<TShardIdx, TPartitionSplitMergeState>& GetPartitionSplitMergeStates() const {
+        return PartitionSplitMergeStates;
+    }
+    TTableSplitMergeState& MutableTableSplitMergeState() {
+        return TableSplitMergeState;
+    }
+    const TTableSplitMergeState& GetTableSplitMergeState() const {
+        return TableSplitMergeState;
+    }
+
+    // Pick the most-stuck deferred partition (max deferral count, oldest candidate breaks ties).
+    // Returns InvalidShardIdx when no partition is currently deferred. O(1) via the cached
+    // pick when the cache validates; otherwise O(deferred-in-table) rescan that refreshes it.
+    // Non-const: prunes stale entries (deferred shard without per-shard state) while picking.
+    TShardIdx PickMostDeferredPartition();
+
+    // Fast-path cache maintenance for PickMostDeferredPartition: call after a deferral was
+    // recorded for shardIdx (weight only grows while deferred, so the cache stays exact).
+    void UpdateSplitMergePickCache(const TShardIdx& shardIdx);
+    // Call when shardIdx leaves DeferredShards; clears the cache if it pointed at it.
+    void InvalidateSplitMergePickCache(const TShardIdx& shardIdx);
 
     bool IsShardsStatsDetached() const {
         return ShardsStatsDetached;
@@ -1161,6 +1507,10 @@ public:
         const TPartitionStats& newStats
     );
 
+    // Rebuild the shard's cached wire entries from its stored stats; called
+    // where a leader report changed the stats.
+    void RenewShardStatsElems(const TShardIdx& shardIdx);
+
     void RegisterSplitMergeOp(TOperationId txId, const TTxState& txState);
 
     bool IsShardInSplitMergeOp(TShardIdx idx) const;
@@ -1183,12 +1533,14 @@ public:
                             const TForceShardSplitSettings& forceShardSplitSettings,
                             TShardIdx shardIdx, TVector<TShardIdx>& shardsToMerge,
                             THashSet<TTabletId>& partOwners, ui64& totalSize, float& totalLoad,
-                            float cpuUsageThreshold, const TTableInfo* mainTableForIndex, TInstant now, TString& reason) const;
+                            float cpuUsageThreshold, const TTableInfo* mainTableForIndex, TInstant now,
+                            TString& reason, bool& mergeByLoad) const;
 
     bool CheckCanMergePartitions(const TSplitSettings& splitSettings,
                                  const TForceShardSplitSettings& forceShardSplitSettings,
                                  TShardIdx shardIdx, const TTabletId& tabletId, TVector<TShardIdx>& shardsToMerge,
-                                 const TTableInfo* mainTableForIndex, TInstant now, TString& reason) const;
+                                 const TTableInfo* mainTableForIndex, TInstant now,
+                                 TString& reason, bool& mergeByLoad) const;
 
     /**
      * Check if the given partition should be split by load.
@@ -1219,6 +1571,10 @@ public:
     }
 
     bool IsMergeBySizeEnabled(const TForceShardSplitSettings& params) const {
+        // Global switch: merge by size can be disabled cluster-wide via ICB
+        if (!params.MergeBySizeEnabled) {
+            return false;
+        }
         // Auto merge is only enabled when auto split is also enabled
         if (!IsSplitBySizeEnabled(params)) {
             return false;
@@ -1463,7 +1819,8 @@ public:
     bool IsUsingSequence(const TString& name) {
         for (const auto& pr : Columns) {
             if (pr.second.DefaultKind == ETableColumnDefaultKind::FromSequence &&
-                pr.second.DefaultValue == name)
+                pr.second.DefaultValue == name &&
+                !pr.second.IsDropped())
             {
                 // A column scheduled to be dropped by the pending alter no longer keeps the
                 // sequence alive. This lets a single ALTER drop a serial column and cascade
@@ -1538,8 +1895,9 @@ struct TTopicTabletInfo : TSimpleRefCount<TTopicTabletInfo> {
                 value <= NKikimrPQ::ETopicPartitionStatus::Deleted) {
                 Status = static_cast<NKikimrPQ::ETopicPartitionStatus>(value);
             } else {
-                LOG_ERROR_S(ctx, NKikimrServices::FLAT_TX_SCHEMESHARD,
-                            "Read unknown topic partition status value " << value);
+                YDB_LOG_ERROR_CTX(ctx, "Read unknown topic partition status value",
+                    {"topicPartitionStatus", value},
+                );
                 Status = NKikimrPQ::ETopicPartitionStatus::Active;
             }
         }
@@ -1717,7 +2075,6 @@ struct TTopicInfo : TSimpleRefCount<TTopicInfo> {
     ui32 MaxPartsPerTablet = 0;
     ui64 AlterVersion = 0;
     TString TabletConfig;
-    TString BootstrapConfig;
     THashMap<TShardIdx, TTopicTabletInfo::TPtr> Shards; // key - shardIdx
     TKeySchema KeySchema;
     TTopicInfo::TPtr AlterData; // changes to be applied
@@ -2000,6 +2357,30 @@ struct TSubDomainInfo: TSimpleRefCount<TSubDomainInfo> {
         }
     };
 
+    // The effective disk space quotas together with the usage they are compared against.
+    // The single source of data for both enforcing the quotas and describing them to clients.
+    struct TDiskSpaceQuotaView {
+        enum class EMode {
+            // the overall quota is checked against the total usage, the storage pool kind quotas are ignored
+            Overall,
+            // each storage pool kind quota is checked against the usage of that pool kind, the overall quota is ignored
+            StoragePoolKinds,
+        };
+
+        EMode Mode = EMode::Overall;
+        TDiskSpaceQuotas::TQuotasPair OverallQuotas{.HardQuota = 0, .SoftQuota = 0};
+        ui64 OverallUsage = 0;
+        THashMap<TString, TDiskSpaceQuotas::TQuotasPair> StoragePoolsQuotas; // by pool kind
+        THashMap<TString, ui64> StoragePoolsUsage; // by pool kind, only in the StoragePoolKinds mode
+
+        explicit operator bool() const {
+            return OverallQuotas.HardQuota || OverallQuotas.SoftQuota || AnyOf(StoragePoolsQuotas, [](const auto& storagePoolQuota) {
+                    return storagePoolQuota.second.HardQuota || storagePoolQuota.second.SoftQuota;
+                }
+            );
+        }
+    };
+
     struct TSmallBlobsQuotas {
         ui64 VolumeHardQuota = 0;
         ui64 VolumeSoftQuota = 0;
@@ -2173,6 +2554,13 @@ struct TSubDomainInfo: TSimpleRefCount<TSubDomainInfo> {
         return TTabletId(ProcessingParams.GetGraphShard());
     }
 
+    TTabletId GetTenantWasmCompileControllerID() const {
+        if (!ProcessingParams.HasWasmCompileController()) {
+            return InvalidTabletId;
+        }
+        return TTabletId(ProcessingParams.GetWasmCompileController());
+    }
+
     ui64 GetPathsInside() const {
         return PathsInsideCount;
     }
@@ -2334,6 +2722,7 @@ struct TSubDomainInfo: TSimpleRefCount<TSubDomainInfo> {
         AlterData->DomainStateVersion = DomainStateVersion;
         AlterData->DiskQuotaExceeded = DiskQuotaExceeded;
         AlterData->SmallBlobsQuotaExceeded = SmallBlobsQuotaExceeded;
+        AlterData->StorageSpaceExhausted = StorageSpaceExhausted;
 
         // Update usage and recheck quotas (which may have changed by an alter)
         AlterData->DiskSpaceUsage = DiskSpaceUsage;
@@ -2391,6 +2780,7 @@ struct TSubDomainInfo: TSimpleRefCount<TSubDomainInfo> {
     }
 
     TDiskSpaceQuotas GetDiskSpaceQuotas() const;
+    TDiskSpaceQuotaView GetDiskSpaceQuotaView() const;
 
     TSmallBlobsQuotas GetSmallBlobsQuotas() const;
 
@@ -2399,6 +2789,11 @@ struct TSubDomainInfo: TSimpleRefCount<TSubDomainInfo> {
     Returns true when DiskQuotaExceeded value has changed and needs to be persisted and pushed to scheme board.
     */
     bool CheckDiskSpaceQuotas(IQuotaCounters* counters);
+
+    /*
+    Describes the disk space quotas and usage that CheckDiskSpaceQuotas() compares: both use GetDiskSpaceQuotaView().
+    */
+    void FillDiskSpaceQuotaUsage(NKikimrSubDomains::TDiskSpaceQuotaUsage& out) const;
 
     /*
     Checks current small-blobs usage against small-blobs quotas.
@@ -2412,7 +2807,7 @@ struct TSubDomainInfo: TSimpleRefCount<TSubDomainInfo> {
     */
     bool CheckQuotas(IQuotaCounters* counters);
 
-    ui64 TotalDiskSpaceUsage() {
+    ui64 TotalDiskSpaceUsage() const {
         return DiskSpaceUsage.Tables.TotalSize + (AppData()->FeatureFlags.GetEnableTopicDiskSubDomainQuota() ? GetPQAccountStorage() : 0);
     }
 
@@ -2566,6 +2961,13 @@ struct TSubDomainInfo: TSimpleRefCount<TSubDomainInfo> {
         if (graphs.size()) {
             ProcessingParams.SetGraphShard(ui64(graphs.front()));
         }
+
+        ProcessingParams.ClearWasmCompileController();
+        TVector<TTabletId> wasmCompileControllers = FilterPrivateTablets(ETabletType::WasmCompileController, allShards);
+        Y_ENSURE(wasmCompileControllers.size() <= 1, "size was: " << wasmCompileControllers.size());
+        if (wasmCompileControllers.size()) {
+            ProcessingParams.SetWasmCompileController(ui64(wasmCompileControllers.front()));
+        }
     }
 
     void InitializeAsGlobal(NKikimrSubDomains::TProcessingParams&& processingParams) {
@@ -2714,6 +3116,18 @@ struct TSubDomainInfo: TSimpleRefCount<TSubDomainInfo> {
         SmallBlobsQuotaExceeded = value;
     }
 
+    // storage pools of the database are running out of space, as reported by BS_CONTROLLER
+    bool GetStorageSpaceExhausted() const {
+        return StorageSpaceExhausted;
+    }
+
+    void SetStorageSpaceExhausted(bool value) {
+        StorageSpaceExhausted = value;
+    }
+
+    // Returns true when the value has changed and needs to be persisted and pushed to scheme board.
+    bool ApplyStorageSpaceExhausted(bool value, IQuotaCounters* counters);
+
     const NLoginProto::TSecurityState& GetSecurityState() const {
         return SecurityState;
     }
@@ -2772,6 +3186,7 @@ private:
     ui64 DomainStateVersion = 0;
     bool DiskQuotaExceeded = false;
     bool SmallBlobsQuotaExceeded = false;
+    bool StorageSpaceExhausted = false;
     // Cached (data_size_hard_quota / 10 TiB) factor used to derive the small-blobs quotas
     double SmallBlobsStorageUnits = 0;
 
@@ -3138,6 +3553,13 @@ struct TTableIndexInfo : public TSimpleRefCount<TTableIndexInfo> {
                 Y_ENSURE(success, description);
                 break;
             }
+            case NKikimrSchemeOp::EIndexTypeGlobalHnsw: {
+                auto success = SpecializedIndexDescription
+                    .emplace<NKikimrSchemeOp::THnswIndexDescription>()
+                    .ParseFromString(description);
+                Y_ENSURE(success, description);
+                break;
+            }
             case NKikimrSchemeOp::EIndexTypeGlobalFulltextPlain:
             case NKikimrSchemeOp::EIndexTypeGlobalFulltextRelevance:
             case NKikimrSchemeOp::EIndexTypeGlobalFulltextCompact:
@@ -3244,6 +3666,9 @@ struct TTableIndexInfo : public TSimpleRefCount<TTableIndexInfo> {
             case NKikimrSchemeOp::EIndexTypeGlobalVectorKmeansTree:
                 alterData->SpecializedIndexDescription = config.GetVectorIndexKmeansTreeDescription();
                 break;
+            case NKikimrSchemeOp::EIndexTypeGlobalHnsw:
+                alterData->SpecializedIndexDescription = config.GetHnswIndexDescription();
+                break;
             case NKikimrSchemeOp::EIndexTypeGlobalFulltextPlain:
             case NKikimrSchemeOp::EIndexTypeGlobalFulltextRelevance:
             case NKikimrSchemeOp::EIndexTypeGlobalFulltextCompact:
@@ -3315,6 +3740,7 @@ struct TTableIndexInfo : public TSimpleRefCount<TTableIndexInfo> {
 
     std::variant<std::monostate,
         NKikimrSchemeOp::TVectorIndexKmeansTreeDescription,
+        NKikimrSchemeOp::THnswIndexDescription,
         NKikimrSchemeOp::TFulltextIndexDescription,
         NKikimrSchemeOp::TBloomFilter,
         NKikimrSchemeOp::TBloomNGrammFilter> SpecializedIndexDescription;
@@ -3325,6 +3751,8 @@ struct TCdcStreamSettings {
     using EMode = NKikimrSchemeOp::ECdcStreamMode;
     using EFormat = NKikimrSchemeOp::ECdcStreamFormat;
     using EState = NKikimrSchemeOp::ECdcStreamState;
+    using ECompression = NKikimrSchemeOp::ECdcStreamCompression;
+    using EPartitioningMode = NKikimrSchemeOp::ECdcStreamPartitioningMode;
 
     #define OPTION(type, name) \
         TSelf&& With##name(type value) && { \
@@ -3342,6 +3770,9 @@ struct TCdcStreamSettings {
     OPTION(EState, State);
     OPTION(bool, UserSIDs);
     OPTION(bool, TraceIds);
+    OPTION(ECompression, Compression);
+    OPTION(i32, CompressionLevel);
+    OPTION(EPartitioningMode, PartitioningMode);
 
     #undef OPTION
 };
@@ -3391,6 +3822,11 @@ struct TCdcStreamInfo
             .WithAwsRegion(desc.GetAwsRegion())
             .WithUserSIDs(desc.GetUserSIDs())
             .WithTraceIds(desc.GetTraceIds())
+            .WithCompression(desc.GetCompression())
+            .WithCompressionLevel(desc.HasCompressionLevel()
+                ? desc.GetCompressionLevel()
+                : (desc.GetCompression() == NKikimrSchemeOp::ECdcStreamCompressionZstd ? 3 : 0))
+            .WithPartitioningMode(NKikimrSchemeOp::ECdcStreamPartitioningModeDirect)
         );
         TPtr alterData = result->CreateNextVersion();
         alterData->State = EState::ECdcStreamStateReady;
@@ -3417,6 +3853,11 @@ struct TCdcStreamInfo
         }
         desc.SetUserSIDs(UserSIDs);
         desc.SetTraceIds(TraceIds);
+        desc.SetCompression(Compression);
+        if (CompressionLevel) {
+            desc.SetCompressionLevel(CompressionLevel);
+        }
+        desc.SetPartitioningMode(PartitioningMode);
     }
 
     void FinishAlter() {
@@ -3537,7 +3978,7 @@ struct TBlobDepotInfo : TSimpleRefCount<TBlobDepotInfo> {
 };
 
 struct TPublicationInfo {
-    TSet<std::pair<TPathId, ui64>> Paths;
+    TMap<std::pair<TPathId, ui64>, TPathDbRef> Paths;
     THashSet<TActorId> Subscribers;
 };
 
@@ -3632,6 +4073,9 @@ struct TExportInfo: public TSimpleRefCount<TExportInfo> {
     TInstant StartTime = TInstant::Zero();
     TInstant EndTime = TInstant::Zero();
 
+    TMaybe<TString> CancelRequestedBy;
+
+    bool EnableBackupTableChecksum = false;
     bool EnableChecksums = false;
     bool EnablePermissions = false;
     bool IncludeIndexData = false;
@@ -3677,6 +4121,12 @@ struct TExportInfo: public TSimpleRefCount<TExportInfo> {
 
     bool IsWorking() const {
         return State == EState::Transferring;
+    }
+
+    bool ShouldComputeTableChecksum(ui32 itemIdx) const {
+        return EnableBackupTableChecksum && Kind != EKind::YT && itemIdx < Items.size()
+            && Items[itemIdx].SourcePathType == NKikimrSchemeOp::EPathTypeTable
+            && Items[itemIdx].ParentIdx == Max<ui32>();
     }
 
     bool IsDropping() const {
@@ -3727,6 +4177,8 @@ struct TImportInfo: public TSimpleRefCount<TImportInfo> {
         BuildIndexes = 5,
         CreateChangefeed = 6,
         DownloadExportMetadata = 7,
+        DropPlaceholder = 8,
+        FinalizeImport = 9,
         Done = 240,
         Cancellation = 250,
         Cancelled = 251,
@@ -3756,12 +4208,14 @@ struct TImportInfo: public TSimpleRefCount<TImportInfo> {
         TMaybe<Ydb::Table::CreateTableRequest> Table;
         TMaybe<Ydb::Topic::CreateTopicRequest> Topic;
         TMaybe<Ydb::Table::DescribeSystemViewResult> SysView;
+        TMaybe<NKikimrSchemeOp::TImportKesus> Kesus;
         TString CreationQuery;
         TMaybe<NKikimrSchemeOp::TModifyScheme> PreparedCreationQuery;
         TMaybeFail<Ydb::Scheme::ModifyPermissionsRequest> Permissions;
         NBackup::TMetadata Metadata;
         TVector<std::pair<NBackup::TIndexMetadata, Ydb::Table::CreateTableRequest>> MaterializedIndexes;
         NKikimrSchemeOp::TImportTableChangefeeds Changefeeds;
+        TMaybe<NKikimrSchemeOp::TTableReplicationConfig> ReplicationConfig;
 
         EState State = EState::GetScheme;
         ESubState SubState = ESubState::AllocateTxId;
@@ -3769,11 +4223,17 @@ struct TImportInfo: public TSimpleRefCount<TImportInfo> {
         TTxId WaitTxId = InvalidTxId;
         TActorId SchemeGetter;
         TActorId SchemeQueryExecutor;
+        TActorId KesusRestorer;
         int NextIndexIdx = 0;
         int NextChangefeedIdx = 0;
         TString Issue;
         TPathId StreamImplPathId;
         TMaybe<NBackup::TEncryptionIV> ExportItemIV;
+        NKikimrSchemeOp::TExportIndexIVs ExportIndexIVs;
+
+        bool HasIndexMapping() const {
+            return ExportIndexIVs.IVsSize() || ExportIndexIVs.ExportPrefixesSize();
+        }
 
         ui32 ParentIdx = Max<ui32>();
         TVector<ui32> ChildItems;
@@ -3809,7 +4269,9 @@ struct TImportInfo: public TSimpleRefCount<TImportInfo> {
     TMaybe<NBackup::TEncryptionIV> ExportIV;
     TMaybe<NBackup::TSchemaMapping> SchemaMapping;
     TActorId SchemaMappingGetter;
+    bool CanRestoreRateLimiterMetering = false;
 
+    bool EnableBackupTableChecksum = false;
     EState State = EState::Invalid;
     TString Issue;
     TVector<TItem> Items;
@@ -3894,6 +4356,10 @@ public:
         });
     }
 
+    bool ShouldValidateTableChecksum() const {
+        return EnableBackupTableChecksum && !GetSkipChecksumValidation();
+    }
+
     Ydb::Import::ImportFromS3Settings::IndexPopulationMode GetIndexPopulationMode() const {
         return Visit([](const auto& settings) {
             return settings.index_population_mode();
@@ -3958,7 +4424,8 @@ public:
 
     void AddNotifySubscriber(const TActorId& actorId);
 
-    struct TFillItemsFromSchemaMappingResult {
+    struct TResolveItemsFromSchemaMappingResult {
+        TVector<TItem> Items;
         bool Success = true;
         TString ErrorMessage;
         size_t ErrorsCount = 0;
@@ -3983,9 +4450,8 @@ public:
     // - if user specified no items, fills all from schema mapping;
     // - if user specified explicit filtering, takes from schema mapping only those allowed by filter.
     //
-    // Replaces current items list with a new list of items.
     // Generates an error if there are no item explicitly specified by filter.
-    TFillItemsFromSchemaMappingResult FillItemsFromSchemaMapping(TSchemeShard* ss);
+    TResolveItemsFromSchemaMappingResult ResolveItemsFromSchemaMapping(TSchemeShard* ss);
 }; // TImportInfo
 // } // NImport
 
@@ -4104,8 +4570,16 @@ struct TIncrementalRestoreState {
         explicit TTableOperationState(const TOperationId& opId) : OperationId(opId) {}
 
         bool AllShardsComplete() const {
-            return CompletedShards.size() + FailedShards.size() == ExpectedShards.size() &&
-                    !ExpectedShards.empty();
+            if (ExpectedShards.empty()) {
+                return false;
+            }
+            // Unexpected or overlapping replies cannot replace a missing expected shard.
+            for (const auto& shard : ExpectedShards) {
+                if (!CompletedShards.contains(shard) && !FailedShards.contains(shard)) {
+                    return false;
+                }
+            }
+            return true;
         }
 
         bool HasFailures() const {
@@ -4517,6 +4991,7 @@ struct TStreamingQueryInfo : TSimpleRefCount<TStreamingQueryInfo> {
 
     ui64 AlterVersion = 0;
     NKikimrSchemeOp::TStreamingQueryProperties Properties;
+    TActorId OperationOwnerActorId;
 };
 
 struct TTestShardSetInfo : public TSimpleRefCount<TTestShardSetInfo> {
@@ -4531,11 +5006,22 @@ struct TTestShardSetInfo : public TSimpleRefCount<TTestShardSetInfo> {
     {}
 };
 
+// Resolve request names and validate the policy against the final table schema.
+// tieringPolicySpecified distinguishes an explicit replacement from inheritance.
+bool PrepareTieringPolicy(NKikimrSchemeOp::TPartitionConfig& config,
+    const NKikimrSchemeOp::TTTLSettings* ttl,
+    bool tieringPolicySpecified,
+    const TSchemeLimits& limits,
+    const TMap<ui32, TTableInfo::TColumn>& sourceColumns,
+    const TMap<ui32, TTableInfo::TColumn>& alterColumns,
+    const THashMap<TString, ui32>& colName2Id,
+    TString& errStr);
+
 bool ValidateTtlSettings(const NKikimrSchemeOp::TTTLSettings& ttl,
     const TMap<ui32, TTableInfo::TColumn>& sourceColumns,
     const TMap<ui32, TTableInfo::TColumn>& alterColumns,
     const THashMap<TString, ui32>& colName2Id,
-    const TSubDomainInfo& subDomain, TString& errStr);
+    const TSubDomainInfo& subDomain, bool disablePgCompatibility, bool enableDataTiering, TString& errStr);
 
 /**
  * Check if the given detailed metrics settings (for a table) are valid.
@@ -4626,3 +5112,5 @@ bool IsPathTypeTable(const NKikimr::NSchemeShard::TExportInfo::TItem& item);
 Y_DECLARE_OUT_SPEC(inline, NKikimrIndexBuilder::TMeteringStats, stream, value) {
     stream << value.ShortDebugString();
 }
+
+#undef YDB_LOG_THIS_FILE_COMPONENT

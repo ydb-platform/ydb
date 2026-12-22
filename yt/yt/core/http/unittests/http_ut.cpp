@@ -1,5 +1,14 @@
-#include <yt/yt/core/test_framework/framework.h>
-#include <yt/yt/core/test_framework/test_key.h>
+#include <yt/yt/core/actions/invoker_util.h>
+
+#include <yt/yt/core/concurrency/async_stream.h>
+#include <yt/yt/core/concurrency/async_stream_helpers.h>
+#include <yt/yt/core/concurrency/poller.h>
+#include <yt/yt/core/concurrency/scheduler.h>
+#include <yt/yt/core/concurrency/thread_pool_poller.h>
+
+#include <yt/yt/core/crypto/tls.h>
+
+#include <yt/yt/core/dns/dns_resolver.h>
 
 #include <yt/yt/core/http/client.h>
 #include <yt/yt/core/http/compression.h>
@@ -16,7 +25,8 @@
 #include <yt/yt/core/https/config.h>
 #include <yt/yt/core/https/server.h>
 
-#include <yt/yt/core/dns/dns_resolver.h>
+#include <yt/yt/core/misc/error.h>
+#include <yt/yt/core/misc/finally.h>
 
 #include <yt/yt/core/net/config.h>
 #include <yt/yt/core/net/connection.h>
@@ -26,22 +36,14 @@
 
 #include <yt/yt/core/rpc/public.h>
 
-#include <yt/yt/core/concurrency/async_stream.h>
-#include <yt/yt/core/concurrency/async_stream_helpers.h>
-#include <yt/yt/core/concurrency/poller.h>
-#include <yt/yt/core/concurrency/scheduler.h>
-#include <yt/yt/core/concurrency/thread_pool_poller.h>
-
-#include <yt/yt/core/crypto/tls.h>
-
-#include <yt/yt/core/misc/error.h>
-#include <yt/yt/core/misc/finally.h>
+#include <yt/yt/core/test_framework/framework.h>
+#include <yt/yt/core/test_framework/test_key.h>
 
 #include <library/cpp/testing/common/network.h>
 
 #include <library/cpp/yt/string/stream.h>
 
-#include <library/cpp/yt/threading/atomic_object.h>
+#include <library/cpp/yt/system/atomic_object.h>
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -166,6 +168,8 @@ struct TFakeConnection
 {
     std::string Input;
     std::string Output;
+    TNetworkAddress RemoteAddress;
+    bool Reusable = true;
 
     TConnectionId GetId() const override
     {
@@ -216,7 +220,7 @@ struct TFakeConnection
 
     bool IsReusable() const override
     {
-        return true;
+        return Reusable;
     }
 
     TFuture<void> Abort() override
@@ -241,7 +245,7 @@ struct TFakeConnection
 
     const TNetworkAddress& GetRemoteAddress() const override
     {
-        THROW_ERROR_EXCEPTION("Not implemented");
+        return RemoteAddress;
     }
 
     int GetHandle() const override
@@ -657,6 +661,27 @@ TEST(THttpInputTest, Simple)
 
 ////////////////////////////////////////////////////////////////////////////////
 
+TEST(TConnectionPoolTest, IdleConnectionBecomesUnusable)
+{
+    auto dialer = New<TDialerMock>(/*underlying*/ nullptr);
+    auto config = New<TClientConfig>();
+    config->MaxIdleConnections = 1;
+    auto pool = New<TConnectionPool>(dialer, config, GetNullInvoker());
+
+    auto connection = New<TFakeConnection>();
+    pool->Release(connection);
+    // TLS can remain idle after TCP reports a peer disconnect.
+    connection->Reusable = false;
+
+    auto fresh = New<TFakeConnection>();
+    EXPECT_CALL(*dialer, Dial).WillOnce(testing::Return(MakeFuture<IConnectionPtr>(fresh)));
+    auto result = WaitFor(pool->Connect(connection->GetRemoteAddress()))
+        .ValueOrThrow();
+    EXPECT_EQ(fresh, result);
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
 class THttpServerTest
     : public ::testing::TestWithParam<bool>
 {
@@ -781,7 +806,7 @@ class TRecordingDnsResolver
     : public NDns::IDnsResolver
 {
 public:
-    NThreading::TAtomicObject<NDns::TDnsResolveOptions> LastOptions;
+    TAtomicObject<NDns::TDnsResolveOptions> LastOptions;
 
     TFuture<TNetworkAddress> Resolve(
         const std::string& /*hostName*/,
@@ -1477,7 +1502,7 @@ INSTANTIATE_TEST_SUITE_P(WithTls, THttpServerTest, ::testing::Values(true));
 
 ////////////////////////////////////////////////////////////////////////////////
 
-TEST(THttpServerTest, TestOwnPoller)
+TEST(THttpServerTest, OwnPoller)
 {
     auto port = NTesting::GetFreePort();
     auto url = Format("http://localhost:%v", port);
@@ -1547,7 +1572,7 @@ TEST(THttpHandlerMatchingTest, Simple)
 
 ////////////////////////////////////////////////////////////////////////////////
 
-TEST(TRangeHeadersTest, Test)
+TEST(TRangeHeadersTest, ParseBytesRange)
 {
     auto headers = New<THeaders>();
     EXPECT_EQ(FindBytesRange(headers), std::nullopt);
@@ -1658,6 +1683,215 @@ TEST_W(TCompressionTest, Roundtrip)
 
         EXPECT_EQ(payload, decompressedPayload);
     }
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
+TEST(TAcceptEncodingTest, FirstSupportedEncodingWins)
+{
+    EXPECT_EQ("gzip", GetBestAcceptedContentEncoding("gzip, deflate, br").ValueOrThrow());
+    EXPECT_EQ("br", GetBestAcceptedContentEncoding("unknown, br;q=0.8, gzip").ValueOrThrow());
+    EXPECT_EQ("z-brotli_10", GetBestAcceptedContentEncoding("z-brotli_10").ValueOrThrow());
+    EXPECT_EQ("identity", GetBestAcceptedContentEncoding(" identity ").ValueOrThrow());
+    EXPECT_FALSE(GetBestAcceptedContentEncoding("unknown, x-gzip").IsOK());
+    EXPECT_FALSE(GetBestAcceptedContentEncoding("x-lzop").IsOK());
+}
+
+class TContentEncodingServerTest
+    : public ::testing::Test
+{
+protected:
+    IPollerPtr Poller;
+    IServerPtr Server;
+    IClientPtr Client;
+
+    NTesting::TPortHolder TestPort;
+    std::string TestUrl;
+
+    void SetUp() override
+    {
+        TestPort = NTesting::GetFreePort();
+        TestUrl = Format("http://localhost:%v", TestPort);
+        Poller = CreateThreadPoolPoller(4, "HttpTest");
+
+        auto serverConfig = New<TServerConfig>();
+        serverConfig->Port = TestPort;
+        serverConfig->EnableContentEncoding = true;
+        Server = CreateServer(serverConfig, Poller);
+
+        Client = CreateClient(New<TClientConfig>(), Poller);
+    }
+
+    void TearDown() override
+    {
+        Server->Stop();
+        Server.Reset();
+        Poller->Shutdown();
+        Poller.Reset();
+        TestPort.Reset();
+    }
+};
+
+std::string ReadDecoded(const IResponsePtr& rsp, const TContentEncoding& encoding)
+{
+    auto decompressingStream = CreateDecompressingAdapter(rsp, encoding, GetCurrentInvoker());
+    return ReadAll(CreateZeroCopyAdapter(decompressingStream));
+}
+
+TEST_W(TContentEncodingServerTest, ResponseIsEncodedPerAcceptEncoding)
+{
+    Server->AddHandler("/echo", New<TEchoHttpHandler>());
+    Server->Start();
+
+    auto headers = New<THeaders>();
+    headers->Set("Accept-Encoding", "gzip");
+    auto body = TSharedRef::FromString(std::string(10'000, 'a'));
+    auto rsp = WaitFor(Client->Post(TestUrl + "/echo", body, headers)).ValueOrThrow();
+
+    ASSERT_EQ(EStatusCode::OK, rsp->GetStatusCode());
+    EXPECT_EQ("gzip", rsp->GetHeaders()->GetOrThrow("Content-Encoding"));
+    EXPECT_EQ("Accept-Encoding", rsp->GetHeaders()->GetOrThrow("Vary"));
+    EXPECT_EQ(ToString(body), ReadDecoded(rsp, "gzip"));
+}
+
+TSharedRef Encode(const TSharedRef& payload, const TContentEncoding& encoding)
+{
+    auto output = New<TSharedRefOutputStream>();
+    auto encoder = CreateCompressingAdapter(output, encoding, GetCurrentInvoker());
+    WaitFor(encoder->Write(payload))
+        .ThrowOnError();
+    WaitFor(encoder->Close())
+        .ThrowOnError();
+    return MergeRefsToRef<TDefaultSharedBlobTag>(output->Finish());
+}
+
+TEST_W(TContentEncodingServerTest, WriteBodyIsEncoded)
+{
+    auto body = TSharedRef::FromString(std::string(10'000, 'b'));
+    Server->AddHandler("/body", BIND([body] (const IRequestPtr& /*req*/, const IResponseWriterPtr& rsp) {
+        rsp->SetStatus(EStatusCode::OK);
+        WaitFor(rsp->WriteBody(body))
+            .ThrowOnError();
+    }));
+    Server->Start();
+
+    auto headers = New<THeaders>();
+    headers->Set("Accept-Encoding", "br");
+    auto rsp = WaitFor(Client->Get(TestUrl + "/body", headers)).ValueOrThrow();
+
+    ASSERT_EQ(EStatusCode::OK, rsp->GetStatusCode());
+    EXPECT_EQ("br", rsp->GetHeaders()->GetOrThrow("Content-Encoding"));
+    EXPECT_EQ(ToString(body), ReadDecoded(rsp, "br"));
+}
+
+TEST_W(TContentEncodingServerTest, UnsupportedAcceptEncodingFallsBackToIdentity)
+{
+    Server->AddHandler("/echo", New<TEchoHttpHandler>());
+    Server->Start();
+
+    auto headers = New<THeaders>();
+    headers->Set("Accept-Encoding", "unknown-codec");
+    auto body = TSharedRef::FromString(std::string("plain"));
+    auto rsp = WaitFor(Client->Post(TestUrl + "/echo", body, headers)).ValueOrThrow();
+
+    ASSERT_EQ(EStatusCode::OK, rsp->GetStatusCode());
+    EXPECT_FALSE(rsp->GetHeaders()->Find("Content-Encoding"));
+    EXPECT_EQ("plain", ReadAll(rsp));
+}
+
+TEST_W(TContentEncodingServerTest, MissingAcceptEncodingKeepsIdentity)
+{
+    Server->AddHandler("/echo", New<TEchoHttpHandler>());
+    Server->Start();
+
+    auto body = TSharedRef::FromString(std::string("plain"));
+    auto rsp = WaitFor(Client->Post(TestUrl + "/echo", body)).ValueOrThrow();
+
+    ASSERT_EQ(EStatusCode::OK, rsp->GetStatusCode());
+    EXPECT_FALSE(rsp->GetHeaders()->Find("Content-Encoding"));
+    EXPECT_EQ("plain", ReadAll(rsp));
+}
+
+TEST_W(TContentEncodingServerTest, EmptyResponseIsNotEncoded)
+{
+    Server->AddHandler("/ok", New<TOKHttpHandler>());
+    Server->Start();
+
+    auto headers = New<THeaders>();
+    headers->Set("Accept-Encoding", "gzip");
+    auto rsp = WaitFor(Client->Get(TestUrl + "/ok", headers)).ValueOrThrow();
+
+    ASSERT_EQ(EStatusCode::OK, rsp->GetStatusCode());
+    EXPECT_FALSE(rsp->GetHeaders()->Find("Content-Encoding"));
+    EXPECT_EQ("", ReadAll(rsp));
+}
+
+TEST_W(TContentEncodingServerTest, HandlerSetContentEncodingIsRespected)
+{
+    Server->AddHandler("/self", BIND([] (const IRequestPtr& /*req*/, const IResponseWriterPtr& rsp) {
+        rsp->SetStatus(EStatusCode::OK);
+        rsp->GetHeaders()->Set("Content-Encoding", "identity");
+        WaitFor(rsp->WriteBody(TSharedRef::FromString(std::string("raw"))))
+            .ThrowOnError();
+    }));
+    Server->Start();
+
+    auto headers = New<THeaders>();
+    headers->Set("Accept-Encoding", "gzip");
+    auto rsp = WaitFor(Client->Get(TestUrl + "/self", headers)).ValueOrThrow();
+
+    ASSERT_EQ(EStatusCode::OK, rsp->GetStatusCode());
+    EXPECT_EQ("identity", rsp->GetHeaders()->GetOrThrow("Content-Encoding"));
+    EXPECT_EQ("raw", ReadAll(rsp));
+}
+
+TEST_W(TContentEncodingServerTest, RequestIsDecodedPerContentEncoding)
+{
+    Server->AddHandler("/echo", New<TEchoHttpHandler>());
+    Server->Start();
+
+    auto body = TSharedRef::FromString(std::string(10'000, 'd'));
+    auto headers = New<THeaders>();
+    headers->Set("Content-Encoding", "gzip");
+    auto rsp = WaitFor(Client->Post(TestUrl + "/echo", Encode(body, "gzip"), headers)).ValueOrThrow();
+
+    ASSERT_EQ(EStatusCode::OK, rsp->GetStatusCode());
+    EXPECT_EQ(ToString(body), ReadAll(rsp));
+}
+
+TEST_W(TContentEncodingServerTest, DecodedRequestHeadersDescribeDecodedBody)
+{
+    Server->AddHandler("/echo", BIND([] (const IRequestPtr& req, const IResponseWriterPtr& rsp) {
+        EXPECT_FALSE(req->GetHeaders()->Find("Content-Encoding"));
+        EXPECT_FALSE(req->GetHeaders()->Find("Content-Length"));
+        EXPECT_EQ("preserved", req->GetHeaders()->GetOrThrow("X-Test"));
+        New<TEchoHttpHandler>()->HandleRequest(req, rsp);
+    }));
+    Server->Start();
+
+    auto body = TSharedRef::FromString(std::string(10'000, 'd'));
+    auto encodedBody = Encode(body, "gzip");
+    auto headers = New<THeaders>();
+    headers->Set("Content-Encoding", "gzip");
+    headers->Set("Content-Length", ToString(encodedBody.Size()));
+    headers->Set("X-Test", "preserved");
+    auto rsp = WaitFor(Client->Post(TestUrl + "/echo", encodedBody, headers))
+        .ValueOrThrow();
+
+    ASSERT_EQ(EStatusCode::OK, rsp->GetStatusCode());
+    EXPECT_EQ(ToString(body), ReadAll(rsp));
+}
+
+TEST_W(TContentEncodingServerTest, UnsupportedRequestContentEncodingIsRejected)
+{
+    Server->AddHandler("/echo", New<TEchoHttpHandler>());
+    Server->Start();
+
+    auto headers = New<THeaders>();
+    headers->Set("Content-Encoding", "unknown-codec");
+    auto rsp = WaitFor(Client->Post(TestUrl + "/echo", TSharedRef::FromString(std::string("x")), headers)).ValueOrThrow();
+
+    EXPECT_EQ(EStatusCode::UnsupportedMediaType, rsp->GetStatusCode());
 }
 
 ////////////////////////////////////////////////////////////////////////////////

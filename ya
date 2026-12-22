@@ -46,33 +46,33 @@ REGISTRY_ENDPOINT = os.environ.get("YA_REGISTRY_ENDPOINT", "https://devtools-reg
 PLATFORM_MAP = {
     "data": {
         "win32": {
-            "md5": "91727463da4ed95a991a94d18fa30a3b",
+            "md5": "bc91ac553effb9f63792145ab30684c4",
             "urls": [
-                f"{REGISTRY_ENDPOINT}/13455166656"
+                f"{REGISTRY_ENDPOINT}/14584100173"
             ]
         },
         "darwin": {
-            "md5": "624edc87a7e64ae17bdcbaa0fcf61bf6",
+            "md5": "4f5e8fde3ebffa759419fc3faffddf44",
             "urls": [
-                f"{REGISTRY_ENDPOINT}/13455161466"
+                f"{REGISTRY_ENDPOINT}/14584098798"
             ]
         },
         "darwin-arm64": {
-            "md5": "8d8286bce8711d66d58b6fad0473ea25",
+            "md5": "7d1a106319c199df1b2f0b028429b675",
             "urls": [
-                f"{REGISTRY_ENDPOINT}/13455155614"
+                f"{REGISTRY_ENDPOINT}/14584097104"
             ]
         },
         "linux-aarch64": {
-            "md5": "21d66449d7d17e38cc6914f18d186597",
+            "md5": "30483daed80a3118a6c6f9a4a9235396",
             "urls": [
-                f"{REGISTRY_ENDPOINT}/13455150586"
+                f"{REGISTRY_ENDPOINT}/14584095213"
             ]
         },
         "linux": {
-            "md5": "af72abcd837ae9aff2730da743022375",
+            "md5": "abd275e19cd7538cf2931e72a2b1f1ab",
             "urls": [
-                f"{REGISTRY_ENDPOINT}/13455172193"
+                f"{REGISTRY_ENDPOINT}/14584101484"
             ]
         }
     }
@@ -221,7 +221,15 @@ def _atomic_fetch(url, into, md5):
         if real_md5 != md5:
             # Treat checksum mismatch as a network problem: it means the transfer was corrupted or truncated
             raise YaBinDownloadError('MD5 mismatched: %s differs from %s' % (real_md5, md5))
-        os.rename(tmp_dest, into)
+        try:
+            os.rename(tmp_dest, into)
+        except OSError as e:
+            import errno
+            # EEXIST - windows: a concurrent ya has already fetched the same file.
+            # The name is the md5 of the content, so the existing file is identical - keep it.
+            # On POSIX rename() replaces the target silently and never gets here.
+            if e.errno != errno.EEXIST:
+                raise
         sys.stderr.write('OK\n')
     except Exception as e:
         sys.stderr.write('ERROR: ' + str(e) + '\n')
@@ -341,7 +349,12 @@ def main():
         """match by max prefix length, prefer shortest"""
 
         def _key_for_platform(platform):
-            return len(os.path.commonprefix([target_platform, platform])), -len(platform)
+            prefix_length = 0
+            for target_char, platform_char in zip(target_platform, platform):
+                if target_char != platform_char:
+                    break
+                prefix_length += 1
+            return prefix_length, -len(platform)
 
         return _key_for_platform
 

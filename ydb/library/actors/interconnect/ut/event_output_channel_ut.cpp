@@ -16,6 +16,20 @@ namespace {
 
 struct TEvTestSerialization : public TEventPB<TEvTestSerialization, NInterconnectTest::TEvTestSerialization, 123> {};
 
+struct TEvLyingXdcSection
+    : TEventPB<TEvLyingXdcSection, NInterconnectTest::TEvTestSerialization, 124>
+{
+    TEventSerializationInfo CreateSerializationInfo(bool allowExternalDataChannel) const override {
+        if (!allowExternalDataChannel) {
+            return {};
+        }
+        TEventSerializationInfo info;
+        info.IsExtendedFormat = true;
+        info.Sections.push_back(TEventSectionInfo{0, EventMaxByteSize + 1, 0, 0, false, false});
+        return info;
+    }
+};
+
 struct TXdcPushData {
     EXdcCommand Command = EXdcCommand::PUSH_DATA;
     ui16 Size = 0;
@@ -330,9 +344,71 @@ private:
     const bool CompleteSerializer;
 };
 
+void AssertXdcDeclareNotSerialized(IEventBase* ev, ui32 maxSerializedEventSize) {
+    auto common = MakeIntrusive<TInterconnectProxyCommon>();
+    common->MonCounters = MakeIntrusive<NMonitoring::TDynamicCounters>();
+
+    std::shared_ptr<IInterconnectMetrics> metrics = CreateInterconnectCounters(common);
+    metrics->SetPeerInfo("peer", "1", "peer");
+
+    auto releaseCallback = [](THolder<IEventBase>) {};
+    TEventHolderPool pool(common, releaseCallback);
+
+    TSessionParams params;
+    params.UseExternalDataChannel = true;
+
+    TEventOutputChannel channel(1, 1, maxSerializedEventSize, metrics, params, nullptr);
+    auto evHandle = MakeHolder<IEventHandle>(TActorId(), TActorId(), ev);
+    channel.Push(*evHandle, pool, TInstant::Zero());
+
+    NInterconnect::TOutgoingStream mainStream;
+    NInterconnect::TOutgoingStream xdcStream;
+    TTcpPacketOutTask task(params, mainStream, xdcStream);
+
+    UNIT_ASSERT_EXCEPTION(channel.FeedBuf(task, 1), TExSerializedEventTooLarge);
+    UNIT_ASSERT(channel.State == TEventOutputChannel::EState::BODY);
+    UNIT_ASSERT(ProduceString(xdcStream).empty());
+}
+
 } // namespace
 
 Y_UNIT_TEST_SUITE(EventOutputChannel) {
+    Y_UNIT_TEST(GluesSmallMainChannelProtobufEventsIntoSingleSpan) {
+        auto common = MakeIntrusive<TInterconnectProxyCommon>();
+        common->MonCounters = MakeIntrusive<NMonitoring::TDynamicCounters>();
+
+        std::shared_ptr<IInterconnectMetrics> metrics = CreateInterconnectCounters(common);
+        metrics->SetPeerInfo("peer", "1", "peer");
+
+        auto releaseCallback = [](THolder<IEventBase>) {};
+        TEventHolderPool pool(common, releaseCallback);
+
+        TSessionParams params;
+        TEventOutputChannel channel(1, 1, 64 << 20, metrics, params, nullptr);
+
+        for (ui64 blobId : {1, 2}) {
+            auto* ev = new TEvTestSerialization;
+            ev->Record.SetBlobID(blobId);
+            auto evHandle = MakeHolder<IEventHandle>(TActorId(), TActorId(), ev);
+            channel.Push(*evHandle, pool, TInstant::Zero());
+        }
+
+        NInterconnect::TOutgoingStream mainStream;
+        NInterconnect::TOutgoingStream xdcStream;
+        TTcpPacketOutTask task(params, mainStream, xdcStream);
+
+        UNIT_ASSERT(channel.FeedBuf(task, 1));
+        UNIT_ASSERT(channel.FeedBuf(task, 1));
+        task.Finish(1, 0);
+
+        UNIT_ASSERT_VALUES_EQUAL(mainStream.GetSendQueueSize(), 1u);
+
+        TVector<TConstIoVec> data;
+        mainStream.ProduceIoVec(data, 1024, Max<size_t>());
+        UNIT_ASSERT_VALUES_EQUAL(data.size(), 1u);
+        UNIT_ASSERT_VALUES_EQUAL(data.front().Size, task.GetPacketSize());
+    }
+
     Y_UNIT_TEST(PropagatesSerializedEventTooLargeFromCoroutineSerializer) {
         auto common = MakeIntrusive<TInterconnectProxyCommon>();
         common->MonCounters = MakeIntrusive<NMonitoring::TDynamicCounters>();
@@ -397,5 +473,20 @@ Y_UNIT_TEST_SUITE(EventOutputChannel) {
     Y_UNIT_TEST(DisablingChecksumsNotNegotiated) {
         AssertChecksumsWhenDisablingIsNotNegotiated(false);
         AssertChecksumsWhenDisablingIsNotNegotiated(true);
+    }
+
+    Y_UNIT_TEST(RejectsOversizedXdcDeclare) {
+        auto* ev = new TEvTestSerialization;
+        ev->AddPayload(TRope(TString(8192, 'x')));
+        UNIT_ASSERT(ev->AllowExternalDataChannel());
+        UNIT_ASSERT_GT(ev->CalculateSerializedSize(), 1024u);
+        AssertXdcDeclareNotSerialized(ev, 1024);
+    }
+
+    Y_UNIT_TEST(RejectsXdcDeclareWhenSectionExceedsEventMaxByteSize) {
+        auto* ev = new TEvLyingXdcSection;
+        ev->Record.SetBlobID(1);
+        UNIT_ASSERT_GT(ev->CalculateSerializedSize(), 0u);
+        AssertXdcDeclareNotSerialized(ev, EventMaxByteSize);
     }
 }

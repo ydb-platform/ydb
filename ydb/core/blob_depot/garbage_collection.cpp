@@ -14,6 +14,7 @@ namespace NKikimr::NBlobDepot {
 
         ui32 MaxItems = 10'000;
 
+        bool Admitted = false;
         bool Finished = false;
         bool MoreData = false;
 
@@ -30,6 +31,7 @@ namespace NKikimr::NBlobDepot {
             , Request(std::move(predecessor.Request))
             , KeepIndex(predecessor.KeepIndex)
             , DoNotKeepIndex(predecessor.DoNotKeepIndex)
+            , Admitted(predecessor.Admitted)
         {}
 
         bool Execute(TTransactionContext& txc, const TActorContext&) override {
@@ -41,6 +43,19 @@ namespace NKikimr::NBlobDepot {
 
             Y_ABORT_UNLESS(Self->Data->IsLoaded());
 
+            if (!Admitted && Self->Config.HasRecommissionGeneration()) {
+                if (Self->RecommissionClosing) {
+                    Finish("group is switching to physical service");
+                    return true;
+                }
+                // A barrier may need several transactions to delete the covered keys.
+                Admitted = true;
+                ++Self->RecommissionGcInFlight;
+            }
+            if (!Self->CheckBridgeGeneration(Request->Get()->Record.GetBridgeGroupGeneration())) {
+                Finish("bridge group generation changed", NKikimrProto::RACE);
+                return true;
+            }
             if (!ValidateRequest()) {
                 return true;
             }
@@ -71,6 +86,9 @@ namespace NKikimr::NBlobDepot {
             } else {
                 Finish(std::nullopt);
             }
+            if (Admitted && !MoreData && !--Self->RecommissionGcInFlight) {
+                Self->OnRecommissionGcDrained();
+            }
         }
 
         bool ProcessFlags(TTransactionContext& txc, int& index,
@@ -95,6 +113,11 @@ namespace NKikimr::NBlobDepot {
             const TGenStep genCtr(record.GetGeneration(), record.GetPerGenerationCounter());
             const TGenStep collectGenStep(record.GetCollectGeneration(), record.GetCollectStep());
 
+            if (Self->DropBarriersOnTabletDeletion && Self->BlocksManager->IsTabletDeleted(tabletId)) {
+                // A retry from Hive must not recreate a purged barrier.
+                return true;
+            }
+
             const auto key = std::make_tuple(tabletId, channel);
             TBarrier& barrier = Self->BarrierServer->Barriers[key];
             TGenStep& barrierGenCtr = hard ? barrier.HardGenCtr : barrier.SoftGenCtr;
@@ -113,6 +136,7 @@ namespace NKikimr::NBlobDepot {
 
             barrierGenCtr = genCtr;
             barrierGenStep = collectGenStep;
+            Self->TrackRecommissionBarrier(tabletId, channel);
 
             Self->BarrierServer->ValidateBlobInvariant(tabletId, channel);
 
@@ -187,8 +211,11 @@ namespace NKikimr::NBlobDepot {
 
         void Finish(std::optional<TString> error, std::optional<NKikimrProto::EReplyStatus> status = {}) {
             Y_ABORT_UNLESS(!Finished);
-            auto [response, _] = TEvBlobDepot::MakeResponseFor(*Request, status.value_or(error ? NKikimrProto::ERROR :
+            auto [response, result] = TEvBlobDepot::MakeResponseFor(*Request, status.value_or(error ? NKikimrProto::ERROR :
                 NKikimrProto::OK), std::move(error));
+            if (status == NKikimrProto::RACE) {
+                result->SetBridgeGroupGeneration(Self->Config.GetBridgeGroupGeneration());
+            }
             YDB_LOG_DEBUG("TTxCollectGarbage::Finish",
                 {"marker", "BDT82"},
                 {"id", Self->GetLogId()},
@@ -212,6 +239,12 @@ namespace NKikimr::NBlobDepot {
 
     bool TBlobDepot::TBarrierServer::AddBarrierOnDecommit(const TEvBlobStorage::TEvAssimilateResult::TBarrier& barrier,
             ui32& maxItems, NTabletFlatExecutor::TTransactionContext& txc, void *cookie) {
+        if (Self->DropBarriersOnTabletDeletion && Self->BlocksManager->IsTabletDeleted(barrier.TabletId)) {
+            // blocks are assimilated before any barrier, so we already know this tablet is gone and
+            // none of its blobs will be taken in -- there is nothing for this barrier to guard
+            return true;
+        }
+
         NIceDb::TNiceDb db(txc.DB);
 
         const auto key = std::make_tuple(barrier.TabletId, barrier.Channel);
@@ -279,12 +312,17 @@ namespace NKikimr::NBlobDepot {
             Self->Execute(std::make_unique<TTxCollectGarbage>(Self,
                 std::unique_ptr<TEvBlobDepot::TEvCollectGarbage::THandle>(ev.Release())));
         } else {
-            const auto key = std::make_tuple(record.GetTabletId(), record.GetChannel());
-            Barriers[key].ProcessingQ.emplace_back(ev.Release());
+            PendingRequests.emplace_back(ev.Release());
         }
     }
 
     void TBlobDepot::TBarrierServer::GetBlobBarrierRelation(TLogoBlobID id, bool *underSoft, bool *underHard) const {
+        if (Self->BlocksManager->IsTabletDeleted(id.TabletID())) {
+            // the tablet has been deleted for good, so every channel of it counts as fully collected
+            // even though we may never see the matching hard barrier
+            *underSoft = *underHard = true;
+            return;
+        }
         const auto it = Barriers.find(std::make_tuple(id.TabletID(), id.Channel()));
         const TGenStep genStep(id);
         *underSoft = it == Barriers.end() ? false : genStep <= it->second.Soft;
@@ -292,9 +330,17 @@ namespace NKikimr::NBlobDepot {
     }
 
     void TBlobDepot::TBarrierServer::OnDataLoaded() {
-        for (auto& [key, barrier] : Barriers) {
-            for (auto& ev : std::exchange(barrier.ProcessingQ, {})) {
-                Self->Execute(std::make_unique<TTxCollectGarbage>(Self, std::move(ev)));
+        for (auto& ev : std::exchange(PendingRequests, {})) {
+            Self->Execute(std::make_unique<TTxCollectGarbage>(Self, std::move(ev)));
+        }
+    }
+
+    void TBlobDepot::TBarrierServer::OnTabletDeleted(ui64 tabletId, NTabletFlatExecutor::TTransactionContext& txc) {
+        NIceDb::TNiceDb db(txc.DB);
+        for (ui32 index = 0; index <= Max<ui8>(); ++index) {
+            const ui8 channel = index;
+            if (Barriers.erase(std::make_tuple(tabletId, channel))) {
+                db.Table<Schema::Barriers>().Key(tabletId, channel).Delete();
             }
         }
     }

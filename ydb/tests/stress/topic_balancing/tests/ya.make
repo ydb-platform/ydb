@@ -9,8 +9,7 @@ TEST_SRCS(
 
 REQUIREMENTS(ram:32 cpu:8)
 SIZE(LARGE)
-TAG(ya:fat)
-TIMEOUT(1200)
+TIMEOUT(2400)
 
 DEPENDS(
     ydb/tests/stress/topic_balancing
@@ -20,5 +19,7 @@ PEERDIR(
     ydb/tests/library
     ydb/tests/library/stress
 )
+
+INCLUDE(${ARCADIA_ROOT}/ydb/tests/large.inc)
 
 END()

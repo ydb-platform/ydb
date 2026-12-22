@@ -7,6 +7,12 @@
 namespace NKikimr {
 
     class TTestEnv : TNonCopyable {
+        static TFeatureFlags MakeFeatureFlags(bool enableHeapAllocator) {
+            TFeatureFlags flags;
+            flags.SetEnableVDiskHeapAllocator(enableHeapAllocator);
+            return flags;
+        }
+
         std::unique_ptr<TTestActorSystem> Runtime;
         ::NMonitoring::TDynamicCounterPtr Counters;
         TIntrusivePtr<TVDiskConfig> VDiskConfig;
@@ -19,6 +25,8 @@ namespace NKikimr {
         const TActorId PDiskServiceId = MakeBlobStoragePDiskID(NodeId, PDiskId);
         const TVDiskID VDiskId{GroupId, 1, 0, 0, 0};
         const TActorId VDiskServiceId = MakeBlobStorageVDiskID(NodeId, PDiskId, VSlotId);
+        const ui32 MaxResponseSize;
+        const bool EnableHeapAllocator;
         TIntrusivePtr<TAllVDiskKinds> AllVDiskKinds;
         TIntrusivePtr<TPDiskMockState> PDiskMockState;
         std::unordered_map<NKikimrBlobStorage::EVDiskQueueId, TActorId> QueueIds;
@@ -52,9 +60,9 @@ namespace NKikimr {
             void Handle(NConsole::TEvConsole::TEvConfigNotificationRequest::TPtr& ev) {
                 EdgeId = ev->Sender;
                 for (auto& id : Subscribers) {
-                    auto update = MakeHolder<NConsole::TEvConsole::TEvConfigNotificationRequest>();
+                    auto update = std::make_unique<NConsole::TEvConsole::TEvConfigNotificationRequest>();
                     update->Record.CopyFrom(ev->Get()->Record);
-                    Send(id, update.Release());
+                    Send(id, std::move(update));
                 }
             }
 
@@ -63,14 +71,18 @@ namespace NKikimr {
             }
 
             void Handle(NConsole::TEvConfigsDispatcher::TEvRemoveConfigSubscriptionRequest::TPtr& ev) {
-                Send(ev->Sender, MakeHolder<NConsole::TEvConsole::TEvRemoveConfigSubscriptionResponse>().Release());
+                Send(ev->Sender, NActors::NewEvent<NConsole::TEvConsole::TEvRemoveConfigSubscriptionResponse>());
             }
         };
 
     public:
-        TTestEnv(TIntrusivePtr<TPDiskMockState> state = nullptr)
-            : Runtime(std::make_unique<TTestActorSystem>(1))
+        TTestEnv(TIntrusivePtr<TPDiskMockState> state = nullptr, bool enableHeapAllocator = false,
+                ui32 maxResponseSize = 0)
+            : Runtime(std::make_unique<TTestActorSystem>(
+                1, NLog::PRI_ERROR, nullptr, MakeFeatureFlags(enableHeapAllocator)))
             , Counters(new ::NMonitoring::TDynamicCounters)
+            , MaxResponseSize(maxResponseSize)
+            , EnableHeapAllocator(enableHeapAllocator)
             , AllVDiskKinds(new TAllVDiskKinds)
             , PDiskMockState(state ? state : new TPDiskMockState(NodeId, PDiskId, PDiskGuid, (ui64)10 << 40))
         {
@@ -90,6 +102,10 @@ namespace NKikimr {
             return Runtime.get();
         }
 
+        const TActorId& GetVDiskServiceId() const {
+            return VDiskServiceId;
+        }
+
         TIntrusivePtr<TPDiskMockState> GetPDiskMockState() {
             return PDiskMockState;
         }
@@ -98,13 +114,34 @@ namespace NKikimr {
             return Counters;
         }
 
+        void SetSpaceReportPeriodSeconds(ui64 seconds) {
+            VDiskConfig->SpaceReportPeriodSeconds = seconds;
+        }
+
         void Compact(bool freshOnly = false) {
+            Compact(EHullDbType::LogoBlobs, freshOnly);
+        }
+
+        void Compact(EHullDbType db, bool freshOnly = false) {
             const TActorId& edge = Runtime->AllocateEdgeActor(NodeId);
-            TEvCompactVDisk* ev = TEvCompactVDisk::Create(EHullDbType::LogoBlobs, freshOnly ? TEvCompactVDisk::EMode::FRESH_ONLY : TEvCompactVDisk::EMode::FULL, true);
-            Runtime->Send(new IEventHandle(VDiskServiceId, edge, ev), NodeId);
+            TEvCompactVDisk* ev = TEvCompactVDisk::Create(
+                db,
+                freshOnly ? TEvCompactVDisk::EMode::FRESH_ONLY : TEvCompactVDisk::EMode::FULL,
+                true);
+            Runtime->Send(IEventHandle::Create(VDiskServiceId, edge, ev), NodeId);
             auto res = Runtime->WaitForEdgeActorEvent({edge});
             Runtime->DestroyActor(edge);
             Y_VERIFY(res->GetTypeRewrite() == TEvBlobStorage::EvCompactVDiskResult);
+        }
+
+        NKikimrBlobStorage::TEvVBlockResult Block(ui64 tabletId, ui32 generation) {
+            return ExecuteQuery<TEvBlobStorage::TEvVBlockResult>(
+                std::make_unique<TEvBlobStorage::TEvVBlock>(
+                    tabletId,
+                    generation,
+                    VDiskId,
+                    TInstant::Max()),
+                NKikimrBlobStorage::EVDiskQueueId::PutTabletLog);
         }
 
         NKikimrBlobStorage::TEvVPutResult Put(const TLogoBlobID& id, TString buffer,
@@ -131,7 +168,7 @@ namespace NKikimr {
         NKikimrBlobStorage::TEvVGetResult GetIndex(const TLogoBlobID& id,
                 NKikimrBlobStorage::EGetHandleClass prio = NKikimrBlobStorage::EGetHandleClass::FastRead) {
             auto query = TEvBlobStorage::TEvVGet::CreateExtremeIndexQuery(VDiskId, TInstant::Max(), prio,
-                TEvBlobStorage::TEvVGet::EFlags::None, Nothing(), {id.FullID()});
+                TEvBlobStorage::TEvVGet::EFlags::ShowInternals, Nothing(), {id.FullID()});
             return ExecuteQuery<TEvBlobStorage::TEvVGetResult>(std::unique_ptr<IEventBase>(query.release()),
                 GetQueueId(prio));
         }
@@ -148,7 +185,7 @@ namespace NKikimr {
 
         void ChangeMinHugeBlobSize(ui32 minHugeBlobSize) {
             const TActorId& edge = Runtime->AllocateEdgeActor(NodeId);
-            auto request = MakeHolder<NConsole::TEvConsole::TEvConfigNotificationRequest>();
+            auto request = std::make_unique<NConsole::TEvConsole::TEvConfigNotificationRequest>();
             auto perfConfig = NKikimrConfig::TBlobStorageConfig_TVDiskPerformanceConfig();
             perfConfig.SetPDiskType(PDiskTypeToPDiskType(VDiskConfig->BaseInfo.DeviceType));
             perfConfig.SetMinHugeBlobSizeInBytes(minHugeBlobSize);
@@ -156,7 +193,7 @@ namespace NKikimr {
             auto* vdiskTypes = request->Record.MutableConfig()->MutableBlobStorageConfig()->MutableVDiskPerformanceSettings()->MutableVDiskTypes();
             vdiskTypes->Add(std::move(perfConfig));
 
-            Runtime->Send(new IEventHandle(NConsole::MakeConfigsDispatcherID(NodeId), edge, request.Release()), NodeId);
+            Runtime->Send(IEventHandle::Create(NConsole::MakeConfigsDispatcherID(NodeId), edge, request.release()), NodeId);
             auto ev = Runtime->WaitForEdgeActorEvent({edge});
             Runtime->DestroyActor(edge);
             auto *msg = ev->CastAsLocal<NConsole::TEvConsole::TEvConfigNotificationResponse>();
@@ -168,7 +205,7 @@ namespace NKikimr {
         decltype(std::declval<TEvVResult>().Record) ExecuteQuery(std::unique_ptr<IEventBase> query,
                 NKikimrBlobStorage::EVDiskQueueId queueId, std::unique_ptr<TEvVResult> *rp = nullptr) {
             const TActorId& edge = Runtime->AllocateEdgeActor(NodeId);
-            Runtime->Send(new IEventHandle(QueueIds.at(queueId), edge, query.release()), NodeId);
+            Runtime->Send(IEventHandle::Create(QueueIds.at(queueId), edge, query.release()), NodeId);
             auto ev = Runtime->WaitForEdgeActorEvent({edge});
             Runtime->DestroyActor(edge);
             auto *msg = ev->CastAsLocal<TEvVResult>();
@@ -197,7 +234,16 @@ namespace NKikimr {
                 NPDisk::DEVICE_TYPE_SSD, VSlotId, NKikimrBlobStorage::TVDiskKind::Default, 1,
                 "static");
             VDiskConfig = AllVDiskKinds->MakeVDiskConfig(baseInfo);
+            // This env starts the VDisk directly, bypassing NodeWarden. enableHeapAllocator is the
+            // latched result for this one-disk group (flag set and order 0 < N).
+            VDiskConfig->UseHeapAllocator = EnableHeapAllocator;
             VDiskConfig->UseCostTracker = false;
+            if (MaxResponseSize) {
+                VDiskConfig->MaxResponseSize = MaxResponseSize;
+            }
+            // Periodic background scans make otherwise unrelated VDisk tests
+            // time-dependent. SpaceReport tests trigger a cold refresh explicitly.
+            VDiskConfig->SpaceReportPeriodSeconds = 0;
 
             // create and register actor
             std::unique_ptr<IActor> vdisk(NKikimr::CreateVDisk(VDiskConfig, Info, Counters->GetSubgroup("subsystem", "vdisk")));

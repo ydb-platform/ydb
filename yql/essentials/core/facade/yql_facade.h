@@ -1,5 +1,7 @@
 #pragma once
 
+#include <yql/essentials/core/project_settings/yql_project_settings.h>
+
 #include <yql/essentials/core/credentials/yql_credentials.h>
 #include <yql/essentials/core/file_storage/file_storage.h>
 #include <yql/essentials/core/services/yql_plan.h>
@@ -51,6 +53,7 @@ public:
         TString runner);
 
     void SetIssueReportTarget(const TString& reportTarget);
+    void SetProjectSettings(TProjectSettings settings);
     void SetLanguageVersion(TLangVersion version);
     void SetMaxLanguageVersion(TLangVersion version);
     void SetVolatileResults();
@@ -69,6 +72,7 @@ public:
     void SetUdfResolverLogfile(const TString& path);
     void SetUdfBridgeBinaryPath(const TString& path);
     void AddRemoteLayersProvider(const TString& alias, NLayers::IRemoteLayerProviderPtr provider);
+    void SetTranslatorsRegistry(NSQLTranslation::TTranslatorsRegistry translatorsRegistry);
 
     TProgramPtr Create(
         const TFile& file,
@@ -86,6 +90,7 @@ public:
 
 private:
     TString IssueReportTarget_;
+    TProjectSettings ProjectSettings_;
     const bool UseRepeatableRandomAndTimeProviders_;
     bool UseUnrepeatableRandom_ = false;
     const NKikimr::NMiniKQL::IFunctionRegistry* FunctionRegistry_;
@@ -111,6 +116,7 @@ private:
     TMaybe<TString> UdfResolverLogfile_;
     TString BridgeBinaryPath_;
     THashMap<TString, NLayers::IRemoteLayerProviderPtr> RemoteLayersProviders_;
+    NSQLTranslation::TTranslatorsRegistry TranslatorsRegistry_;
 };
 
 ///////////////////////////////////////////////////////////////////////////////
@@ -129,6 +135,7 @@ public:
     void SetVolatileResults();
 
     void AddCredentials(const TVector<std::pair<TString, TCredential>>& credentials);
+    void SetUserCredentials(const TUserCredentials& userCredentials);
     void ClearCredentials();
 
     void AddUserDataTable(const TUserDataTable& userDataTable);
@@ -215,7 +222,6 @@ public:
 
     TIssues Issues() const;
     TIssues CompletedIssues() const;
-    void FinalizeIssues();
 
     void Print(IOutputStream* exprOut, IOutputStream* planOut, bool cleanPlan = false);
 
@@ -266,6 +272,13 @@ public:
 
     TMaybe<TString> GetStatistics(bool totalOnly = false, THashMap<TString, TStringBuf> extraYsons = {});
 
+    void SetFlexibleStatsOutput(IOutputStream* output, NYson::EYsonFormat format = NYson::EYsonFormat::Binary) {
+        FlexibleStatsOutput_ = output;
+        FlexibleStatsOutputFormat_ = format;
+    }
+
+    void SaveFlexibleStats() const;
+
     TMaybe<TString> GetDiscoveredData();
 
     TMaybe<TString> GetLineage();
@@ -290,6 +303,7 @@ public:
     void SetValidateOptions(NUdf::EValidateMode validateMode);
     void SetDisableNativeUdfSupport(bool disable);
     void SetUseTableMetaFromGraph(bool use);
+    void SetStrictConfigValidation(bool strict);
 
     void SetProgressWriter(TOperationProgressWriter writer) {
         Y_ENSURE(!TypeCtx_, "TypeCtx_ already created");
@@ -299,6 +313,16 @@ public:
     void SetAuthenticatedUser(const TString& user) {
         Y_ENSURE(!TypeCtx_, "TypeCtx_ already created");
         OperationOptions_.AuthenticatedUser = user;
+    }
+
+    void SetIsAgent(bool isAgent) {
+        Y_ENSURE(!TypeCtx_, "TypeCtx_ already created");
+        OperationOptions_.IsAgent = isAgent;
+    }
+
+    void SetAgentOwner(const TString& owner) {
+        Y_ENSURE(!TypeCtx_, "TypeCtx_ already created");
+        OperationOptions_.AgentOwner = owner;
     }
 
     void SetOperationId(const TString& id) {
@@ -323,10 +347,7 @@ public:
         OperationOptions_.QueryName = name;
     }
 
-    void SetOperationAttrsYson(const TString& attrs) {
-        Y_ENSURE(!TypeCtx_, "TypeCtx_ already created");
-        OperationOptions_.AttrsYson = attrs;
-    }
+    void SetOperationAttrsYson(const TString& attrs);
 
     void SetParametersYson(const TString& parameters);
 
@@ -404,12 +425,15 @@ private:
         EHiddenMode hiddenMode,
         const TQContext& qContext,
         THashMap<TString, NLayers::IRemoteLayerProviderPtr> remoteLayersProviders,
-        TString bridgeBinaryPath);
+        TString bridgeBinaryPath,
+        NSQLTranslation::TTranslatorsRegistry translatorsRegistry,
+        TProjectSettings projectSettings);
 
     TTypeAnnotationContextPtr BuildTypeAnnotationContext(const TString& username);
     TTypeAnnotationContextPtr GetAnnotationContext() const;
     TTypeAnnotationContextPtr ProvideAnnotationContext(const TString& username);
     bool CollectUsedClusters();
+    void ApplyParameters(const NYT::TNode& node);
     bool CheckParameters();
     bool ValidateLangVersion();
 
@@ -487,7 +511,10 @@ private:
     NUdf::EValidateMode ValidateMode_ = NUdf::EValidateMode::None;
     bool DisableNativeUdfSupport_ = false;
     bool UseTableMetaFromGraph_ = false;
+    bool StrictConfigValidation_ = false;
+    TProjectSettings ProjectSettings_;
     TString BridgeBinaryPath_;
+    THashSet<TString> AcceptedSqlProjectSettings_;
     TMaybe<TSet<TString>> UsedClusters_;
     TMaybe<TSet<TString>> UsedProviders_;
     TMaybe<TString> ExternalQueryAst_;
@@ -496,6 +523,8 @@ private:
 
     IOutputStream* ExprStream_ = nullptr;
     IOutputStream* PlanStream_ = nullptr;
+    IOutputStream* FlexibleStatsOutput_ = nullptr;
+    NYson::EYsonFormat FlexibleStatsOutputFormat_ = NYson::EYsonFormat::Binary;
     TOperationProgressWriter ProgressWriter_ = [](const TOperationProgress&) {};
     TString ExtractedQueryParametersMetadataYson_;
     const bool EnableRangeComputeFor_;
@@ -506,15 +535,16 @@ private:
     TMaybe<TString> LineageStr_;
 
     TQContext QContext_;
-    TIssues FinalIssues_;
     TMaybe<TIssue> ParametersIssue_;
     bool EnableLineage_ = false;
     bool FuzzUntypedLambda_ = false;
     bool FuzzUniversal_ = false;
     THashMap<TString, NLayers::IRemoteLayerProviderPtr> RemoteLayersProviders_;
+    const NSQLTranslation::TTranslatorsRegistry TranslatorsRegistry_;
 };
 
 TGatewaySQLFlags SQLFlagsFromQContext(const TQContext& context);
+TProjectSettings ProjectSettingsFromQContext(const TQContext& context);
 THolder<TGatewaysConfig> GatewaysConfigFromQContext(const TQContext& context);
 
 bool HasFullCapture(const IQReaderPtr& reader);

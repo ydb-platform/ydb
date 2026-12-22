@@ -1,4 +1,6 @@
+#include "move_replace_path_types.h"
 #include <ydb/core/base/table_index.h>
+#include <ydb/core/tx/schemeshard/ut_move/move_replace_path_types.h_serialized.h>
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/tx/datashard/change_exchange.h>
@@ -381,9 +383,78 @@ Y_UNIT_TEST_SUITE(TSchemeShardMoveTest) {
         ui32 ShardCount = 1;
         // Some identity check for the created object (to verify result path after replacement)
         IdentityChecksMethod CreateIdentityChecks;
+        // Suffix appended to the created object path to get the actual path subject to move.
+        // Used for objects nested inside the created one (e.g. an index impl table).
+        TString PathSuffix;
     };
 
-    TCreatePathOp CreateOpRowTableWithIndexes() {
+    TCreatePathOp CreateOpRowTable() {
+        return {
+            .CreateRequest = [](const TString& workingDir, const TString& name) {
+                const TString modifyScheme = Sprintf(
+                    R"(
+                        Name: "%s"
+                        Columns { Name: "key"   Type: "Uint64" }
+                        Columns { Name: "value0" Type: "Utf8" }
+                        Columns { Name: "value1" Type: "Utf8" }
+                        KeyColumnNames: ["key"]
+                    )",
+                    name.c_str()
+                );
+                return CreateTableRequest(0 /* txId */, workingDir, modifyScheme);
+            },
+            .PathCount = 1,
+            .ShardCount = 1,
+            .CreateIdentityChecks = [](const TString& name) -> TVector<NLs::TCheckFunc> {
+                return {
+                    NLs::IsTable,
+                    NLs::CheckColumns(name, {"key", "value0", "value1"}, {}, {"key"}, /*strictCount*/ true),
+                    NLs::IndexesCount(0),
+                };
+            }
+        };
+    }
+
+    TCreatePathOp CreateOpRowTableWithLocalIndex() {
+        return {
+            .CreateRequest = [](const TString& workingDir, const TString& name) {
+                const TString modifyScheme = Sprintf(
+                    R"(
+                        TableDescription {
+                            Name: "%s"
+                            Columns { Name: "key"   Type: "Uint64" }
+                            Columns { Name: "value0" Type: "Utf8" }
+                            Columns { Name: "value1" Type: "Utf8" }
+                            KeyColumnNames: ["key"]
+                            PartitionConfig {
+                                ByKeyFilterPrefixes { PrefixLength: 1 FalsePositiveProbability: 0.01 }
+                            }
+                        }
+                        IndexDescription {
+                            Name: "LocalBloom"
+                            Type: EIndexTypeLocalBloomFilter
+                            State: EIndexStateReady
+                            KeyColumnNames: ["key"]
+                            BloomFilterDescription { FalsePositiveProbability: 0.01 }
+                        }
+                    )",
+                    name.c_str()
+                );
+                return CreateIndexedTableRequest(0 /* txId */, workingDir, modifyScheme);
+            },
+            .PathCount = 2,
+            .ShardCount = 1,
+            .CreateIdentityChecks = [](const TString& name) -> TVector<NLs::TCheckFunc> {
+                return {
+                    NLs::IsTable,
+                    NLs::CheckColumns(name, {"key", "value0", "value1"}, {}, {"key"}, /*strictCount*/ true),
+                    NLs::IndexesCount(1),
+                };
+            }
+        };
+    }
+
+    TCreatePathOp CreateOpRowTableWithGlobalIndexes() {
         return {
             .CreateRequest = [](const TString& workingDir, const TString& name) {
                 const TString modifyScheme = Sprintf(
@@ -417,6 +488,70 @@ Y_UNIT_TEST_SUITE(TSchemeShardMoveTest) {
                     NLs::CheckColumns(name, {"key", "value0", "value1"}, {}, {"key"}, /*strictCount*/ true),
                     NLs::IndexesCount(2),
                     // NLs::ChildrenCount(2),
+                };
+            }
+        };
+    }
+
+    TCreatePathOp CreateOpRowTableWithLocalAndGlobalIndexes() {
+        return {
+            .CreateRequest = [](const TString& workingDir, const TString& name) {
+                const TString modifyScheme = Sprintf(
+                    R"(
+                        TableDescription {
+                            Name: "%s"
+                            Columns { Name: "key"   Type: "Uint64" }
+                            Columns { Name: "value0" Type: "Utf8" }
+                            Columns { Name: "value1" Type: "Utf8" }
+                            KeyColumnNames: ["key"]
+                            PartitionConfig {
+                                ByKeyFilterPrefixes { PrefixLength: 1 FalsePositiveProbability: 0.01 }
+                            }
+                        }
+                        IndexDescription {
+                            Name: "LocalBloom"
+                            Type: EIndexTypeLocalBloomFilter
+                            State: EIndexStateReady
+                            KeyColumnNames: ["key"]
+                            BloomFilterDescription { FalsePositiveProbability: 0.01 }
+                        }
+                        IndexDescription {
+                            Name: "Sync"
+                            KeyColumnNames: ["value0"]
+                        }
+                        IndexDescription {
+                            Name: "Async"
+                            KeyColumnNames: ["value1"]
+                            Type: EIndexTypeGlobalAsync
+                        }
+                    )",
+                    name.c_str()
+                );
+                return CreateIndexedTableRequest(0 /* txId */, workingDir, modifyScheme);
+            },
+            .PathCount = 6,
+            .ShardCount = 3,
+            .CreateIdentityChecks = [](const TString& name) -> TVector<NLs::TCheckFunc> {
+                return {
+                    NLs::IsTable,
+                    NLs::CheckColumns(name, {"key", "value0", "value1"}, {}, {"key"}, /*strictCount*/ true),
+                    NLs::IndexesCount(3),
+                };
+            }
+        };
+    }
+
+    TCreatePathOp CreateOpDirectory() {
+        return {
+            .CreateRequest = [](const TString& workingDir, const TString& name) {
+                return MkDirRequest(0 /* txId */, workingDir, name);
+            },
+            .PathCount = 1,
+            .ShardCount = 0,
+            .CreateIdentityChecks = [](const TString& /*name*/) -> TVector<NLs::TCheckFunc> {
+                return {
+                    NLs::IsDirectory,
+                    NLs::ChildrenCount(0),
                 };
             }
         };
@@ -472,18 +607,53 @@ Y_UNIT_TEST_SUITE(TSchemeShardMoveTest) {
         };
     }
 
-    enum EMoveReplaceTestPathType {
-        RowTable,
-        ColumnTable,
-        ColumnTableWithIndexes,
-        //TODO: extend to IndexImplTable and non-tables like Directory and Topic
-    };
+    TCreatePathOp CreateOpRowTableIndexImplTable() {
+        // A row table with a global async index; the actual path subject
+        // to move is the hidden index impl table of the async index.
+        return {
+            .CreateRequest = [](const TString& workingDir, const TString& name) {
+                const TString modifyScheme = Sprintf(
+                    R"(
+                        TableDescription {
+                            Name: "%s"
+                            Columns { Name: "key"   Type: "Uint64" }
+                            Columns { Name: "value0" Type: "Utf8" }
+                            Columns { Name: "value1" Type: "Utf8" }
+                            KeyColumnNames: ["key"]
+                        }
+                        IndexDescription {
+                            Name: "Async"
+                            KeyColumnNames: ["value1"]
+                            Type: EIndexTypeGlobalAsync
+                        }
+                    )",
+                    name.c_str()
+                );
+                return CreateIndexedTableRequest(0 /* txId */, workingDir, modifyScheme);
+            },
+            .PathCount = 3, // table + index dir + index impl table
+            .ShardCount = 2, // main table shard + index impl table shard
+            .CreateIdentityChecks = [](const TString& name) -> TVector<NLs::TCheckFunc> {
+                return {
+                    NLs::IsTable,
+                    NLs::CheckColumns(name, {"key", "value0", "value1"}, {}, {"key"}, /*strictCount*/ true),
+                    NLs::IndexesCount(1),
+                };
+            },
+            .PathSuffix = "/Async/indexImplTable",
+        };
+    }
 
     TCreatePathOp PathCreateOp(EMoveReplaceTestPathType pathType) {
         switch (pathType) {
-            case EMoveReplaceTestPathType::RowTable: return CreateOpRowTableWithIndexes();
+            case EMoveReplaceTestPathType::RowTable: return CreateOpRowTable();
+            case EMoveReplaceTestPathType::RowTableWithLocalIndex: return CreateOpRowTableWithLocalIndex();
+            case EMoveReplaceTestPathType::RowTableWithGlobalIndexes: return CreateOpRowTableWithGlobalIndexes();
+            case EMoveReplaceTestPathType::RowTableWithLocalAndGlobalIndexes: return CreateOpRowTableWithLocalAndGlobalIndexes();
             case EMoveReplaceTestPathType::ColumnTable: return CreateOpColumnTable();
             case EMoveReplaceTestPathType::ColumnTableWithIndexes: return CreateOpColumnTableWithIndexes();
+            case EMoveReplaceTestPathType::Directory: return CreateOpDirectory();
+            case EMoveReplaceTestPathType::RowTableIndexImplTable: return CreateOpRowTableIndexImplTable();
         }
     }
 
@@ -498,14 +668,15 @@ Y_UNIT_TEST_SUITE(TSchemeShardMoveTest) {
         TestModificationResults(runtime, txId, {{NKikimrScheme::StatusAccepted}});
     }
 
-    void TestMoveReplace(TTestActorRuntime& runtime, ui64 txId, const TString& srcPath, const TString& dstPath) {
+    void TestMoveReplace(TTestActorRuntime& runtime, ui64 txId, const TString& srcPath, const TString& dstPath,
+            const TVector<TExpectedResult>& expectedResults = {{NKikimrScheme::StatusAccepted}}) {
         //NOTE: DropTableRequest generates ESchemeOpDropTable operation, which is row table specific
         // but will work here in general way for any table type due to hackish/magical way
         // drop-table is implemented (see CreateDropIndexedTable for details)
         auto* dstDrop = DropTableRequest(txId, TString(ExtractParent(dstPath)), TString(ExtractBase(dstPath)));
         auto* srcMove = MoveTableRequest(txId, srcPath, dstPath);
         AsyncSend(runtime, TTestTxConfig::SchemeShard, CombineSchemeTransactions({dstDrop, srcMove}));
-        TestModificationResults(runtime, txId, {{NKikimrScheme::StatusAccepted}});
+        TestModificationResults(runtime, txId, expectedResults);
     }
 
     // Replace test. Parametrized test body
@@ -514,6 +685,10 @@ Y_UNIT_TEST_SUITE(TSchemeShardMoveTest) {
         TString Tag;
         EMoveReplaceTestPathType SrcType;
         EMoveReplaceTestPathType DstType;
+        // Whether the move-with-replace is expected to succeed.
+        // When false, the combined transaction is expected to be rejected
+        // and both Src and Dst paths should remain unchanged.
+        bool ExpectSuccess = true;
     };
 
     void MoveReplaceTest(const TMoveReplaceTestCase& params) {
@@ -543,84 +718,116 @@ Y_UNIT_TEST_SUITE(TSchemeShardMoveTest) {
             NLs::ShardsInsideDomain(dstCreateOp.ShardCount + srcCreateOp.ShardCount),
         });
 
-        // Test body.
         TLocalPathId movedTablePathId = GetNextLocalPathId(runtime, txId);
-        TestMoveReplace(runtime, ++txId, "/MyRoot/Src", "/MyRoot/Dst");
+
+        TVector<TExpectedResult> expectedResults;
+        if (params.ExpectSuccess) {
+            expectedResults = {{NKikimrScheme::StatusAccepted}};
+        } else {
+            expectedResults = {{NKikimrScheme::StatusPreconditionFailed, NKikimrScheme::StatusNameConflict}};
+        }
+
+        // Test body.
+        const TString srcPath = "/MyRoot/Src" + srcCreateOp.PathSuffix;
+        const TString dstPath = "/MyRoot/Dst" + dstCreateOp.PathSuffix;
+        TestMoveReplace(runtime, ++txId, srcPath, dstPath, expectedResults);
         env.TestWaitNotification(runtime, txId);
 
         // Result check phase.
-        // dst shards should be removed
-        env.TestWaitTabletDeletion(runtime, xrange(TTestTxConfig::FakeHiveTablets, TTestTxConfig::FakeHiveTablets + dstCreateOp.ShardCount));
+        if (params.ExpectSuccess) {
+            // dst shards should be removed
+            env.TestWaitTabletDeletion(runtime, xrange(TTestTxConfig::FakeHiveTablets, TTestTxConfig::FakeHiveTablets + dstCreateOp.ShardCount));
 
-        // src path should be removed
-        TestDescribeResult(DescribePath(runtime, "/MyRoot/Src"), {NLs::PathNotExist});
+            // src path should be removed
+            TestDescribeResult(DescribePath(runtime, "/MyRoot/Src"), {NLs::PathNotExist});
 
-        // dst should exist and be the Src
-        {
-            const auto& dst = DescribePath(runtime, "/MyRoot/Dst");
-            TestDescribeResult(dst, {
-                NLs::PathExist,
-                NLs::PathIdEqual(movedTablePathId),
-                //FIXME: NLs::PathVersionEqual(5),
+            // dst should exist and be the Src
+            {
+                const auto& dst = DescribePath(runtime, "/MyRoot/Dst");
+                TestDescribeResult(dst, {
+                    NLs::PathExist,
+                    NLs::PathIdEqual(movedTablePathId),
+                    //FIXME: NLs::PathVersionEqual(5),
+                });
+                TestDescribeResult(dst, srcCreateOp.CreateIdentityChecks("Dst"));
+            }
+
+            // database should contain only new dst, no traces of src
+            TestDescribeResult(DescribePath(runtime, "/MyRoot"), {
+                NLs::ChildrenCount(2),  // .sys + Dst
+                NLs::PathsInsideDomain(initialPathCount + srcCreateOp.PathCount),
+                NLs::ShardsInsideDomain(srcCreateOp.ShardCount)
             });
-            TestDescribeResult(dst, srcCreateOp.CreateIdentityChecks("Dst"));
-        }
 
-        // database should contain only new dst, no traces of src
-        TestDescribeResult(DescribePath(runtime, "/MyRoot"), {
-            NLs::ChildrenCount(2),  // .sys + Dst
-            NLs::PathsInsideDomain(initialPathCount + srcCreateOp.PathCount),
-            NLs::ShardsInsideDomain(srcCreateOp.ShardCount)
-        });
+        } else {
+            // The combined transaction should be rejected atomically,
+            // leaving both Src and Dst paths (and their shards) unchanged.
+
+            // both src and dst paths should remain unchanged
+            TestDescribeResult(DescribePath(runtime, "/MyRoot/Src"), srcCreateOp.CreateIdentityChecks("Src"));
+            TestDescribeResult(DescribePath(runtime, "/MyRoot/Dst"), dstCreateOp.CreateIdentityChecks("Dst"));
+
+            // database should still contain both src and dst paths and shards
+            TestDescribeResult(DescribePath(runtime, "/MyRoot"), {
+                NLs::ChildrenCount(3),
+                NLs::PathsInsideDomain(initialPathCount + dstCreateOp.PathCount + srcCreateOp.PathCount),
+                NLs::ShardsInsideDomain(dstCreateOp.ShardCount + srcCreateOp.ShardCount),
+            });
+        }
     }
 
     // MoveReplace test. Parametrized test
 
-    //TODO: switch to iteration through all possible pairs when all variants will work
-    static const std::vector<TMoveReplaceTestCase> MoveReplaceTests = {
-        { .Tag = "RowTable-over-RowTable", .SrcType = RowTable, .DstType = RowTable },
-        { .Tag = "ColumnTable-over-ColumnTable", .SrcType = ColumnTable, .DstType = ColumnTable },
-        // { .Tag = "ColumnTableWithIndexes-over-ColumnTableWithIndexes", .SrcType = ColumnTableWithIndexes, .DstType = ColumnTableWithIndexes },
-        { .Tag = "RowTable-over-ColumnTable", .SrcType = RowTable, .DstType = ColumnTable },
-        { .Tag = "ColumnTable-over-RowTable", .SrcType = ColumnTable, .DstType = RowTable },
-    };
+    // Whether a move-with-replace of Src over Dst is expected to succeed.
+    //
+    // All table-like objects can be moved over each other (successful replace).
+    //
+    // Directory is not a table: it cannot be moved, and a table cannot be moved
+    // over it, so every combination involving a directory is expected to fail.
+    bool ExpectMoveReplaceSuccess(EMoveReplaceTestPathType srcType, EMoveReplaceTestPathType dstType) {
+        if (srcType == EMoveReplaceTestPathType::Directory || dstType == EMoveReplaceTestPathType::Directory) {
+            return false;
+        }
+        // An index impl table is an internal object of another table's index:
+        // it cannot be moved, and a table cannot be moved over it.
+        if (srcType == EMoveReplaceTestPathType::RowTableIndexImplTable ||
+                dstType == EMoveReplaceTestPathType::RowTableIndexImplTable) {
+            return false;
+        }
+        return true;
+    }
+
     struct TTestRegistration_MoveReplace {
         TTestRegistration_MoveReplace() {
             static std::vector<TString> TestNames;
-            TestNames.reserve(MoveReplaceTests.size());
-            for (const auto& param : MoveReplaceTests) {
+
+            const auto allTypes = GetEnumAllValues<EMoveReplaceTestPathType>();
+
+            auto addTest = [&](const TMoveReplaceTestCase& param) {
                 TestNames.emplace_back(TStringBuilder() << "Move-" << param.Tag);
                 TCurrentTest::AddTest(
                     TestNames.back().c_str(),
                     std::bind(std::bind(MoveReplaceTest, param), std::placeholders::_1),
                     /*forceFork*/ false
                 );
+            };
+
+            // Iterate over all src/dst combinations, expecting success or failure
+            // according to the actual product behavior.
+            for (const auto srcType : allTypes) {
+                for (const auto dstType : allTypes) {
+                    addTest({
+                        .Tag = TStringBuilder() << srcType << "-over-" << dstType,
+                        .SrcType = srcType,
+                        .DstType = dstType,
+                        .ExpectSuccess = ExpectMoveReplaceSuccess(srcType, dstType),
+                    });
+                }
             }
         }
     };
     static TTestRegistration_MoveReplace testRegistration_MoveReplace;
 
-    Y_UNIT_TEST(MoveReplaceOverColumnTableDisabledByDefault) {
-        TTestBasicRuntime runtime;
-        TTestEnv env(runtime);
-        runtime.GetAppData().FeatureFlags.SetEnableMoveColumnTable(true);
-        ui64 txId = 100;
-
-        TestCreateObject(CreateOpColumnTable(), runtime, ++txId, "/MyRoot", "Dst");
-        TestCreateObject(CreateOpRowTableWithIndexes(), runtime, ++txId, "/MyRoot", "Src");
-        env.TestWaitNotification(runtime, {txId - 1, txId});
-
-        auto* dstDrop = DropTableRequest(txId + 1, "/MyRoot", "Dst");
-        auto* srcMove = MoveTableRequest(txId + 1, "/MyRoot/Src", "/MyRoot/Dst");
-        AsyncSend(runtime, TTestTxConfig::SchemeShard, CombineSchemeTransactions({dstDrop, srcMove}));
-        TestModificationResults(runtime, ++txId, {{
-            NKikimrScheme::StatusPreconditionFailed,
-            "Unsupported: feature flag EnableMoveWithColumnTableReplace is off"
-        }});
-
-        TestDescribeResult(DescribePath(runtime, "/MyRoot/Src"), {NLs::PathExist});
-        TestDescribeResult(DescribePath(runtime, "/MyRoot/Dst"), {NLs::PathExist, NLs::IsColumnTable});
-    }
 
     Y_UNIT_TEST(Replace2) {
         TTestBasicRuntime runtime;
@@ -1509,7 +1716,9 @@ Y_UNIT_TEST_SUITE(TSchemeShardMoveTest) {
         TestBuildVectorIndex(runtime, ++txId, TTestTxConfig::SchemeShard, "/MyRoot", "/MyRoot/Table", "index2", {"prefix", "embedding"});
         env.TestWaitNotification(runtime, txId);
 
-        TestDescribeResult(DescribePath(runtime, "/MyRoot/Table"), {NLs::PathExist, NLs::PathVersionEqual(9), NLs::IndexesCount(2)});
+        // Each consistent vector build bumps the path version once more in
+        // PrepareVectorIndex: 3 (create) + 2 * 4 (two builds) = 11.
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/Table"), {NLs::PathExist, NLs::PathVersionEqual(11), NLs::IndexesCount(2)});
 
         TestMoveIndex(runtime, ++txId, "/MyRoot/Table", "index2", "index1", true);
         env.TestWaitNotification(runtime, txId);
@@ -1782,8 +1991,10 @@ Y_UNIT_TEST_SUITE(TSchemeShardMoveTest) {
                            {NLs::IsTable, NLs::IndexesCount(2)});
 
         auto preMoveDomainDesc = DescribePath(runtime, "/MyRoot");
-        // Wait until temporary index build tablets are actually deleted
-        const ui64 expectedDomainShards = 4;
+        // Wait until temporary index build tablets are actually deleted.
+        // 5 shards: main table + JSON index impl + 2 uniform shards of the auto-provisioned
+        // unique index over __ydb_row_id + root.
+        const ui64 expectedDomainShards = 5;
         for (int i = 0; i < 5; i++) {
             if (preMoveDomainDesc.GetPathDescription().GetDomainDescription().GetShardsInside() != expectedDomainShards) {
                 runtime.SimulateSleep(TDuration::Seconds(1));
@@ -2366,6 +2577,109 @@ Y_UNIT_TEST_SUITE(TSchemeShardMoveTest) {
                             NLs::IndexState(NKikimrSchemeOp::EIndexState::EIndexStateReady)});
      }
 
+    Y_UNIT_TEST(MoveIndexWithStreamOnImplTable) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableMoveIndex(true).EnableChangefeedsOnIndexTables(true));
+        ui64 txId = 100;
+
+        TestCreateIndexedTable(runtime, ++txId, "/MyRoot", R"(
+            TableDescription {
+              Name: "Table"
+              Columns { Name: "key"   Type: "Uint64" }
+              Columns { Name: "value0" Type: "Utf8" }
+              Columns { Name: "value1" Type: "Utf8" }
+              KeyColumnNames: ["key"]
+            }
+            IndexDescription {
+              Name: "Index1"
+              KeyColumnNames: ["value0"]
+            }
+            IndexDescription {
+              Name: "Index2"
+              KeyColumnNames: ["value1"]
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        TestCreateCdcStream(runtime, ++txId, "/MyRoot/Table/Index1", R"(
+            TableName: "indexImplTable"
+            StreamDescription {
+              Name: "Stream"
+              Mode: ECdcStreamModeKeysOnly
+              Format: ECdcStreamFormatProto
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        TestMoveIndex(runtime, ++txId, "/MyRoot/Table", "Index1", "Moved1", false, {{NKikimrScheme::StatusPreconditionFailed, "Cannot move index with cdc streams"}});
+        env.TestWaitNotification(runtime, txId);
+
+        TestMoveIndex(runtime, ++txId, "/MyRoot/Table", "Index2", "Index1", true, {{NKikimrScheme::StatusPreconditionFailed, "Cannot replace index with cdc streams"}});
+        env.TestWaitNotification(runtime, txId);
+
+        TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/Table/Index1/indexImplTable/Stream"), {NLs::PathExist});
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/Table/Index2"), {NLs::PathExist});
+
+        TestMoveIndex(runtime, ++txId, "/MyRoot/Table", "Index2", "Moved2", false);
+        env.TestWaitNotification(runtime, txId);
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/Table/Moved2"), {NLs::PathExist});
+
+        TestDropCdcStream(runtime, ++txId, "/MyRoot/Table/Index1", R"(
+            TableName: "indexImplTable"
+            StreamName: "Stream"
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        TestMoveIndex(runtime, ++txId, "/MyRoot/Table", "Index1", "Moved1", false);
+        env.TestWaitNotification(runtime, txId);
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/Table/Moved1"), {NLs::PathExist});
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/Table/Index1"), {NLs::PathNotExist});
+    }
+
+    Y_UNIT_TEST(MoveTableWithStreamOnIndexImplTable) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().EnableChangefeedsOnIndexTables(true));
+        ui64 txId = 100;
+
+        TestCreateIndexedTable(runtime, ++txId, "/MyRoot", R"(
+            TableDescription {
+              Name: "Table"
+              Columns { Name: "key"   Type: "Uint64" }
+              Columns { Name: "value" Type: "Utf8" }
+              KeyColumnNames: ["key"]
+            }
+            IndexDescription {
+              Name: "Index"
+              KeyColumnNames: ["value"]
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        TestCreateCdcStream(runtime, ++txId, "/MyRoot/Table/Index", R"(
+            TableName: "indexImplTable"
+            StreamDescription {
+              Name: "Stream"
+              Mode: ECdcStreamModeKeysOnly
+              Format: ECdcStreamFormatProto
+            }
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        TestMoveTable(runtime, ++txId, "/MyRoot/Table", "/MyRoot/Moved", {{NKikimrScheme::StatusPreconditionFailed, "Cannot move table with cdc streams"}});
+        env.TestWaitNotification(runtime, txId);
+        TestDescribeResult(DescribePrivatePath(runtime, "/MyRoot/Table/Index/indexImplTable/Stream"), {NLs::PathExist});
+
+        TestDropCdcStream(runtime, ++txId, "/MyRoot/Table/Index", R"(
+            TableName: "indexImplTable"
+            StreamName: "Stream"
+        )");
+        env.TestWaitNotification(runtime, txId);
+
+        TestMoveTable(runtime, ++txId, "/MyRoot/Table", "/MyRoot/Moved");
+        env.TestWaitNotification(runtime, txId);
+        TestDescribeResult(DescribePath(runtime, "/MyRoot/Moved/Index"), {NLs::PathExist});
+    }
+
     Y_UNIT_TEST(LocalIndexConflictDropAndMoveSameIndex) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);
@@ -2563,7 +2877,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardMoveTest) {
             NLs::CheckColumnTableMultiColumnStatistics("s1", {"data"}, {NKikimrSchemeOp::EMultiColumnStatisticsType::COUNT_MIN_SKETCH}),
         });
     }
-   
+
     Y_UNIT_TEST(MoveColumnTableWithTieringWhileDropInProgress) {
        TTestBasicRuntime runtime;
        TTestEnvOptions options;
@@ -2644,4 +2958,3 @@ Y_UNIT_TEST_SUITE(TSchemeShardMoveTest) {
    }
 
 }
-

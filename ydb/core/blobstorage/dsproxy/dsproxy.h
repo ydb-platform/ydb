@@ -12,6 +12,7 @@
 #include <ydb/core/blobstorage/vdisk/ingress/blobstorage_ingress.h>
 #include <ydb/core/blobstorage/base/batched_vec.h>
 #include <ydb/core/blobstorage/base/blobstorage_events.h>
+#include <ydb/core/blobstorage/base/dsproxy_events.h>
 #include <ydb/core/blobstorage/base/transparent.h>
 #include <ydb/core/blobstorage/backpressure/queue_backpressure_client.h>
 #include <ydb/core/blobstorage/common/immediate_control_defaults.h>
@@ -70,11 +71,31 @@ struct TDiskDelayPrediction {
 
 using TDiskDelayPredictions = TStackVec<TDiskDelayPrediction, TypicalDisksInSubring>;
 
+struct TGroupLatencyReport {
+    TMaybe<TGroupStat::EKind> Kind;
+    std::array<ui8, MaxBatchedPutRequests> Buckets{};
+    ui8 Count = 0;
+
+    void Add(TDuration sample) {
+        static_assert(NumGroupStatBuckets - 1 <= Max<ui8>());
+        static_assert(MaxBatchedPutRequests <= Max<ui8>());
+        Y_ABORT_UNLESS(Count < Buckets.size());
+        Buckets[Count++] = TLatencyHistogram::GetBucket(sample);
+    }
+
+    void ApplyTo(TGroupStat& stat, TInstant now) const {
+        stat.UpdateBuckets(*Kind, {Buckets.data(), Count}, now);
+    }
+};
+
 struct TEvDeathNote : public TEventLocal<TEvDeathNote, TEvBlobStorage::EvDeathNote> {
     TStackVec<std::pair<TDiskResponsivenessTracker::TDiskId, TDuration>, 16> Responsiveness;
+    TGroupLatencyReport Latency;
 
-    TEvDeathNote(const TStackVec<std::pair<TDiskResponsivenessTracker::TDiskId, TDuration>, 16> &responsiveness)
+    TEvDeathNote(const TStackVec<std::pair<TDiskResponsivenessTracker::TDiskId, TDuration>, 16> &responsiveness,
+            const TGroupLatencyReport& latency)
         : Responsiveness(responsiveness)
+        , Latency(latency)
     {}
 };
 
@@ -82,12 +103,10 @@ struct TEvAbortOperation : public TEventLocal<TEvAbortOperation, TEvBlobStorage:
 {};
 
 struct TEvLatencyReport : public TEventLocal<TEvLatencyReport, TEvBlobStorage::EvLatencyReport> {
-    TGroupStat::EKind Kind;
-    TDuration Sample;
+    TGroupLatencyReport Latency;
 
-    TEvLatencyReport(TGroupStat::EKind kind, TDuration sample)
-        : Kind(kind)
-        , Sample(sample)
+    explicit TEvLatencyReport(const TGroupLatencyReport& latency)
+        : Latency(latency)
     {}
 };
 
@@ -120,20 +139,6 @@ inline TStoragePoolCounters::EHandleClass HandleClassToHandleClass(NKikimrBlobSt
 NActors::NLog::EPriority PriorityForStatusOutbound(NKikimrProto::EReplyStatus status);
 NActors::NLog::EPriority PriorityForStatusResult(NKikimrProto::EReplyStatus status);
 NActors::NLog::EPriority PriorityForStatusInbound(NKikimrProto::EReplyStatus status);
-
-#define DSPROXY_ENUM_EVENTS(XX) \
-    XX(TEvBlobStorage::TEvPut) \
-    XX(TEvBlobStorage::TEvGet) \
-    XX(TEvBlobStorage::TEvBlock) \
-    XX(TEvBlobStorage::TEvGetBlock) \
-    XX(TEvBlobStorage::TEvDiscover) \
-    XX(TEvBlobStorage::TEvRange) \
-    XX(TEvBlobStorage::TEvCollectGarbage) \
-    XX(TEvBlobStorage::TEvStatus) \
-    XX(TEvBlobStorage::TEvPatch) \
-    XX(TEvBlobStorage::TEvAssimilate) \
-    XX(TEvBlobStorage::TEvCheckIntegrity) \
-//
 
 #define DSPROXY_ENUM_DISK_EVENTS(XX) \
     XX(TEvBlobStorage::TEvVMovedPatch) \
@@ -231,13 +236,14 @@ public:
         , ParentSpan(TWilson::BlobStorage, std::move(params.Common.TraceId), params.TypeSpecific.Name)
         , RestartCounter(params.Common.RestartCounter)
         , DataKind(DataKindOf(params.Common.Event))
+        , IsProxySubrequest(params.Common.Event && params.Common.Event->IsProxySubrequest)
         , CostModel(GroupQueues->CostModel)
         , RequestStartTime(params.Common.Now)
         , Source(params.Common.Source)
         , Cookie(params.Common.Cookie)
         , RelevanceOwner(std::make_shared<TMessageRelevanceTracker>())
         , ExternalRelevanceWatcher(std::move(params.Common.ExternalRelevanceWatcher))
-        , LatencyQueueKind(params.Common.LatencyQueueKind)
+        , Latency{params.Common.LatencyQueueKind}
         , RacingDomains(&Info->GetTopology())
         , ExecutionRelay(std::move(params.Common.ExecutionRelay))
         , ForceGroupGeneration(params.Common.ForceGroupGeneration)
@@ -297,7 +303,8 @@ public:
         bool& setErrorAndPostpone, bool& setRaceToError);
     bool ProcessEvent(TAutoPtr<IEventHandle>& ev, bool suppressCommonErrors = false);
 
-    void SendToQueue(std::unique_ptr<IEventBase> event, ui64 cookie, bool timeStatsEnabled = false);
+    void SendToQueue(std::unique_ptr<IEventBase> event, ui64 cookie, bool timeStatsEnabled = false,
+        const TReplicationQueues* replicationQueues = nullptr);
 
     void ProcessReplyFromQueue(IEventBase *ev);
 
@@ -307,10 +314,20 @@ public:
     static TLogoBlobID GetBlobId(TEvBlobStorage::TEvVPatchStart& ev);
     static TLogoBlobID GetBlobId(TEvBlobStorage::TEvVPatchDiff& ev);
 
-    void SendToProxy(std::unique_ptr<IEventBase> event, ui64 cookie = 0, NWilson::TTraceId traceId = {});
+    template<typename TEvent>
+    void SendToProxy(std::unique_ptr<TEvent> event, ui64 cookie = 0, NWilson::TTraceId traceId = {}) {
+        if constexpr (std::is_base_of_v<TEvBlobStorage::TEvRequestCommon, TEvent>) {
+            event->IsProxySubrequest = true;
+            event->ForceGroupGeneration = ForceGroupGeneration;
+            event->DataKind = DataKind;
+        }
+        Send(ProxyActorId, event.release(), 0, cookie, std::move(traceId));
+    }
+
     void SendResponseAndDie(std::unique_ptr<IEventBase>&& ev, TBlobStorageGroupProxyTimeStats *timeStats, TActorId source, ui64 cookie);
     void SendResponseAndDie(std::unique_ptr<IEventBase>&& ev, TBlobStorageGroupProxyTimeStats *timeStats = nullptr);
 
+    void SendLatencyReport();
     void PassAway() override;
 
     void SendResponse(std::unique_ptr<IEventBase>&& ev, TBlobStorageGroupProxyTimeStats *timeStats, TActorId source,
@@ -347,6 +364,7 @@ protected:
     // its own -- notably the parts a MustRestoreFirst read rewrites -- and every internal request it
     // spawns on the way there.
     const NKikimrBlobStorage::TDataKind::E DataKind = NKikimrBlobStorage::TDataKind::USER;
+    const bool IsProxySubrequest;
     std::shared_ptr<const TCostModel> CostModel;
     const TMonotonic RequestStartTime;
     THashMap<ui32, TActorId> NodeSubscriptions;
@@ -358,7 +376,7 @@ private:
     std::optional<TMessageRelevanceWatcher> ExternalRelevanceWatcher;
     ui32 RequestsInFlight = 0;
     std::unique_ptr<IEventBase> Response;
-    const TMaybe<TGroupStat::EKind> LatencyQueueKind;
+    TGroupLatencyReport Latency;
     THPTimer Timer;
     std::deque<std::unique_ptr<IEventHandle>> PostponedQ;
     TBlobStorageGroupInfo::TGroupFailDomains RacingDomains; // a set of domains we've received RACE from
@@ -372,6 +390,11 @@ private:
 
 protected:
     const bool EnableStorageRetroTraceCollectionSlowRequests = false;
+
+    // the request has raced with the group of this generation somewhere else (e.g. in the remote pile it was sent to)
+    void AccountRacingGeneration(ui32 generation) {
+        RacingGeneration = Max(RacingGeneration, generation);
+    }
 };
 
 void Encrypt(char *destination, const char *source, size_t shift, size_t sizeBytes, const TLogoBlobID &id,
@@ -393,6 +416,11 @@ struct TBlobStorageGroupRangeParameters {
 };
 IActor* CreateBlobStorageGroupRangeRequest(TBlobStorageGroupRangeParameters params);
 
+struct TMirror3dcPutOptions {
+    bool EnableRequestMod3x3ForMinLatency = false;
+    bool Enable3Plus3ForMinLatency = false;
+};
+
 struct TBlobStorageGroupPutParameters {
     TBlobStorageGroupRequestActor::TCommonParameters<TEvBlobStorage::TEvPut> Common;
     TBlobStorageGroupRequestActor::TTypeSpecificParameters TypeSpecific = {
@@ -402,7 +430,7 @@ struct TBlobStorageGroupPutParameters {
     };
     bool TimeStatsEnabled;
     TDiskResponsivenessTracker::TPerDiskStatsPtr Stats;
-    bool EnableRequestMod3x3ForMinLatency;
+    TMirror3dcPutOptions Mirror3dcPutOptions;
     TAccelerationParams AccelerationParams;
     TDuration LongRequestThreshold;
     TDuration MaxTimeout = TDuration::Seconds(60);
@@ -422,7 +450,7 @@ struct TBlobStorageGroupMultiPutParameters {
     TDiskResponsivenessTracker::TPerDiskStatsPtr Stats;
     NKikimrBlobStorage::EPutHandleClass HandleClass;
     TEvBlobStorage::TEvPut::ETactic Tactic;
-    bool EnableRequestMod3x3ForMinLatency;
+    TMirror3dcPutOptions Mirror3dcPutOptions;
     TAccelerationParams AccelerationParams;
     TDuration LongRequestThreshold;
     TDuration MaxTimeout = TDuration::Seconds(60);
@@ -567,7 +595,8 @@ struct TBlobStorageGroupAssimilateParameters {
 };
 IActor* CreateBlobStorageGroupAssimilateRequest(TBlobStorageGroupAssimilateParameters params);
 
-IActor* CreateBlobStorageGroupEjectedProxy(ui32 groupId, TIntrusivePtr<TDsProxyNodeMon> &nodeMon);
+IActor* CreateBlobStorageGroupEjectedProxy(ui32 groupId, TIntrusivePtr<TDsProxyNodeMon> &nodeMon,
+    const TControlWrapper& dormantTimeoutMinutes = DormantTimeoutDefaultControl);
 
 struct TBlobStorageProxyControlWrappers {
     TMemorizableControlWrapper EnablePutBatching;
@@ -575,6 +604,7 @@ struct TBlobStorageProxyControlWrappers {
 
     TMemorizableControlWrapper LongRequestThresholdMs = LongRequestThresholdDefaultControl;
     TMemorizableControlWrapper MaxPutTimeoutSeconds = MaxPutTimeoutDefaultControl;
+    TMemorizableControlWrapper DormantTimeoutMinutes = DormantTimeoutDefaultControl;
 
     TMemorizableControlWrapper EnableStorageRetroTraceGeneration = EnableStorageRetroTraceGenerationDefaultControl;
     TMemorizableControlWrapper EnableStorageRetroTraceCollectionSlowRequests =

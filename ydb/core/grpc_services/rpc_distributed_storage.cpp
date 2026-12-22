@@ -5,6 +5,7 @@
 #include <ydb/core/base/blobstorage_tablet_types.h>
 #include <ydb/core/base/tabletid.h>
 #include <ydb/core/blobstorage/base/blobstorage_events.h>
+#include <ydb/core/blobstorage/base/pdisk_filter.h>
 #include <ydb/core/blobstorage/nodewarden/node_warden_events.h>
 #include <ydb/core/protos/blobstorage_config.pb.h>
 #include <ydb/core/protos/blobstorage_disk_color.pb.h>
@@ -14,6 +15,7 @@
 #include <util/string/builder.h>
 
 #include <optional>
+#include <set>
 
 namespace NKikimr::NGRpcService {
 
@@ -336,10 +338,14 @@ void ConvertPDisk(const NKikimrBlobStorage::TBaseConfig::TPDisk& from, Ydb::Dist
     to.set_is_static(from.GetBoxId() == 0);
 
     const auto& metrics = from.GetPDiskMetrics();
-    to.set_expected_slot_count(metrics.HasSlotCount() ? metrics.GetSlotCount() : from.GetExpectedSlotCount());
+    to.set_expected_slot_count(metrics.HasExpectedSlotCount() ? metrics.GetExpectedSlotCount() : from.GetExpectedSlotCount());
     to.set_slot_size_in_units(metrics.HasSlotSizeInUnits() ? metrics.GetSlotSizeInUnits() : from.GetPDiskConfig().GetSlotSizeInUnits());
     to.set_num_static_slots(from.GetNumStaticSlots());
     to.set_enforced_dynamic_slot_size(metrics.GetEnforcedDynamicSlotSize());
+    to.set_expected_slot_size(from.GetExpectedSlotSize());
+    if (metrics.HasUserChunkPoolSize()) {
+        to.set_user_chunk_pool_size(metrics.GetUserChunkPoolSize());
+    }
 
     to.set_total_size(metrics.GetTotalSize());
     to.set_available_size(metrics.GetAvailableSize());
@@ -413,6 +419,43 @@ void ConvertGroup(const NKikimrBlobStorage::TBaseConfig::TGroup& from, Ydb::Dist
     }
 }
 
+// Returns false for a branch the public API cannot show faithfully: a condition this binary does not know, or one
+// the controller keeps inactive anyway (duplicate properties, legacy numeric Location fields). The switch has
+// no default on purpose: a new internal condition must be given a representation here or be marked unsupported.
+bool ConvertPDiskFilter(const NKikimrBlobStorage::TPDiskFilter& from, Ydb::DistributedStorage::PDiskFilter& to,
+        bool requireType) {
+    using TProperty = NKikimrBlobStorage::TPDiskFilter::TRequiredProperty;
+    std::set<TProperty::PropertyCase> properties;
+    for (const auto& property : from.GetProperty()) {
+        if (HasUnknownPDiskFilterFields(property) || !properties.insert(property.GetPropertyCase()).second) {
+            return false;
+        }
+        switch (property.GetPropertyCase()) {
+            case TProperty::kType:
+                to.set_device_type(ConvertDeviceType(property.GetType()));
+                break;
+            case TProperty::kSharedWithOs:
+                to.set_shared_with_os(property.GetSharedWithOs());
+                break;
+            case TProperty::kReadCentric:
+                to.set_read_centric(property.GetReadCentric());
+                break;
+            case TProperty::kKind:
+                to.set_kind(property.GetKind());
+                break;
+            case TProperty::kLocation:
+                if (!IsValidPDiskFilterLocation(property.GetLocation())) {
+                    return false;
+                }
+                CopyNodeLocation(to.mutable_location(), property.GetLocation());
+                break;
+            case TProperty::PROPERTY_NOT_SET:
+                return false;
+        }
+    }
+    return !requireType || properties.contains(TProperty::kType);
+}
+
 void ConvertStoragePool(const NKikimrBlobStorage::TDefineStoragePool& from, Ydb::DistributedStorage::StoragePool& to) {
     to.set_box_id(from.GetBoxId());
     to.set_storage_pool_id(from.GetStoragePoolId());
@@ -436,26 +479,21 @@ void ConvertStoragePool(const NKikimrBlobStorage::TDefineStoragePool& from, Ydb:
         geometry->set_num_vdisks_per_fail_domain(g.GetNumVDisksPerFailDomain());
     }
 
-    for (const auto& filter : from.GetPDiskFilter()) {
-        auto* f = to.add_pdisk_filters();
-        for (const auto& property : filter.GetProperty()) {
-            switch (property.GetPropertyCase()) {
-                case NKikimrBlobStorage::TPDiskFilter::TRequiredProperty::kType:
-                    f->set_device_type(ConvertDeviceType(property.GetType()));
-                    break;
-                case NKikimrBlobStorage::TPDiskFilter::TRequiredProperty::kSharedWithOs:
-                    f->set_shared_with_os(property.GetSharedWithOs());
-                    break;
-                case NKikimrBlobStorage::TPDiskFilter::TRequiredProperty::kReadCentric:
-                    f->set_read_centric(property.GetReadCentric());
-                    break;
-                case NKikimrBlobStorage::TPDiskFilter::TRequiredProperty::kKind:
-                    f->set_kind(property.GetKind());
-                    break;
-                default:
-                    break;
+    const auto convertFilters = [&](const auto& filters, auto* output, bool requireType) {
+        for (const auto& filter : filters) {
+            Ydb::DistributedStorage::PDiskFilter converted;
+            if (ConvertPDiskFilter(filter, converted, requireType)) {
+                *output->Add() = std::move(converted);
+            } else {
+                to.set_has_unsupported_pdisk_filters(true);
             }
         }
+    };
+    convertFilters(from.GetPDiskFilter(), to.mutable_pdisk_filters(), /*requireType=*/true);
+    for (const auto& list : from.GetAdditionalPDiskFilters()) {
+        auto* output = to.add_additional_pdisk_filters();
+        output->set_purpose(static_cast<Ydb::DistributedStorage::PDiskFilterList::Purpose>(list.GetPurpose()));
+        convertFilters(list.GetFilters(), output->mutable_filters(), /*requireType=*/false);
     }
 
     to.set_encryption_mode(ConvertEncryptionMode(from.GetEncryptionMode()));
@@ -504,6 +542,7 @@ void ConvertClusterSettings(const NKikimrBlobStorage::TUpdateSettings& from, Ydb
 void ApplySafetyOptions(const Ydb::DistributedStorage::SafetyOptions& options, NKikimrBlobStorage::TConfigRequest& request) {
     request.SetIgnoreDegradedGroupsChecks(options.ignore_degraded_groups());
     request.SetIgnoreGroupFailModelChecks(options.ignore_group_failure_model());
+    request.SetIgnoreGroupLayoutChecks(options.ignore_group_layout_checks());
 }
 
 void SetUserSid(const NACLib::TUserToken* token, NKikimrBlobStorage::TConfigRequest& request) {
@@ -536,6 +575,7 @@ Ydb::StatusIds::StatusCode MapBscMutationError(NKikimrBlobStorage::TConfigRespon
         case TStatus::kMayGetDegraded:
         case TStatus::kReassignNotViable:
         case TStatus::kGroupGenerationMismatch:
+        case TStatus::kGroupLayoutIncorrect:
         case TStatus::kGeneric:
         default:
             return Ydb::StatusIds::PRECONDITION_FAILED;
@@ -1123,6 +1163,7 @@ private:
         }
         command->SetConvertToDonor(!options.suppress_donor_mode());
         command->SetIgnoreGroupFailModelChecks(options.safety().ignore_group_failure_model());
+        command->SetIgnoreGroupLayoutChecks(options.safety().ignore_group_layout_checks());
         command->SetIgnoreDegradedGroupsChecks(options.safety().ignore_degraded_groups());
         command->SetIgnoreVSlotQuotaCheck(options.ignore_target_space_check());
         command->SetAllowUnusableDisks(options.allow_existing_ineligible_pdisks());

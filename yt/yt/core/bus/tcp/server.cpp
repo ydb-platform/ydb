@@ -23,7 +23,7 @@
 #include <yt/yt/core/concurrency/periodic_executor.h>
 #include <yt/yt/core/concurrency/pollable_detail.h>
 
-#include <library/cpp/yt/threading/spin_lock.h>
+#include <library/cpp/yt/system/spin_lock.h>
 
 #include <library/cpp/yt/memory/atomic_intrusive_ptr.h>
 
@@ -211,10 +211,10 @@ protected:
 
     const NLogging::TLogger Logger;
 
-    YT_DECLARE_SPIN_LOCK(NThreading::TSpinLock, ControlSpinLock_);
+    YT_DECLARE_SPIN_LOCK(TSpinLock, ControlSpinLock_);
     SOCKET ServerSocket_ = INVALID_SOCKET;
 
-    YT_DECLARE_SPIN_LOCK(NThreading::TSpinLock, ConnectionsSpinLock_);
+    YT_DECLARE_SPIN_LOCK(TSpinLock, ConnectionsSpinLock_);
     THashSet<TConnectionPtr> Connections_;
     TPromise<void> AllConnectionsTerminatedPromise_;
 
@@ -743,7 +743,7 @@ IBusServerPtr CreateLocalBusServer(
     IMemoryUsageTrackerPtr memoryUsageTracker,
     std::optional<TCertProfiler> certProfiler)
 {
-#ifdef _linux_
+#if defined(_linux_) || defined(_darwin_)
     return New<TBusServerProxy<TLocalBusServer>>(
         config,
         packetTranscoderFactory,
@@ -774,20 +774,27 @@ IBusServerPtr CreateBusServer(
 
 #ifdef _linux_
     // Abstract unix sockets are supported only on Linux.
-    if (servers.empty()) {
-        // Pass cert profiler only to the first server.
-        servers.push_back(CreateLocalBusServer(
-            config,
-            packetTranscoderFactory,
-            memoryUsageTracker,
-            std::move(certProfiler)));
-    } else {
-        servers.push_back(CreateLocalBusServer(
-            config,
-            packetTranscoderFactory,
-            memoryUsageTracker));
-    }
+    auto enableLocalServer = true;
+#elif defined(_darwin_)
+    auto enableLocalServer = config->UnixDomainSocketPath.has_value();
+#else
+    auto enableLocalServer = false;
 #endif
+    if (enableLocalServer) {
+        if (servers.empty()) {
+            // Pass cert profiler only to the first server.
+            servers.push_back(CreateLocalBusServer(
+                config,
+                packetTranscoderFactory,
+                memoryUsageTracker,
+                std::move(certProfiler)));
+        } else {
+            servers.push_back(CreateLocalBusServer(
+                config,
+                packetTranscoderFactory,
+                memoryUsageTracker));
+        }
+    }
 
     return New<TCompositeBusServer>(
         config,

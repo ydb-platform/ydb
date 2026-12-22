@@ -54,8 +54,10 @@ namespace NKikimr {
             NKikimrBlobStorage::TEvControllerValidateConfigRequest, EvControllerValidateConfigRequest> {
         TEvControllerValidateConfigRequest() = default;
 
-        TEvControllerValidateConfigRequest(const TString& yamlConfig) {
+        TEvControllerValidateConfigRequest(const TString& yamlConfig, bool allowUnknownFields, bool bypassMetadataChecks = false) {
             Record.SetYAML(yamlConfig);
+            Record.SetAllowUnknownFields(allowUnknownFields);
+            Record.SetBypassMetadataChecks(bypassMetadataChecks);
         }
 
         TString ToString() const override {
@@ -78,10 +80,7 @@ namespace NKikimr {
         TEvControllerReplaceConfigRequest() = default;
 
         struct TArgs {
-            std::optional<TString> ClusterYaml;
-            std::optional<TString> StorageYaml;
-            std::optional<bool> SwitchDedicatedStorageSection;
-            bool DedicatedConfigMode;
+            TString ClusterYaml;
             bool AllowUnknownFields;
             bool BypassMetadataChecks;
             bool DryRun;
@@ -92,16 +91,7 @@ namespace NKikimr {
         };
 
         TEvControllerReplaceConfigRequest(const TArgs& args) {
-            if (args.ClusterYaml) {
-                Record.SetClusterYaml(*args.ClusterYaml);
-            }
-            if (args.StorageYaml) {
-                Record.SetStorageYaml(*args.StorageYaml);
-            }
-            if (args.SwitchDedicatedStorageSection) {
-                Record.SetSwitchDedicatedStorageSection(*args.SwitchDedicatedStorageSection);
-            }
-            Record.SetDedicatedConfigMode(args.DedicatedConfigMode);
+            Record.SetClusterYaml(args.ClusterYaml);
             Record.SetAllowUnknownFields(args.AllowUnknownFields);
             Record.SetBypassMetadataChecks(args.BypassMetadataChecks);
             if (args.EnableConfigV2) {

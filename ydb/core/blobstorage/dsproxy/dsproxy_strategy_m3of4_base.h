@@ -45,7 +45,7 @@ namespace NKikimr {
                     }
                 }
             }
-            return info.GetQuorumChecker().CheckFailModelForSubgroup(error);
+            return info.CheckFailureModelForSubgroup(state.Id.Hash(), error);
         }
     };
 

@@ -1,4 +1,4 @@
-LIBRARY()
+YQL_LIBRARY()
 
 PEERDIR(
     library/cpp/deprecated/split
@@ -15,6 +15,12 @@ SRCS(
     sql.cpp
 )
 
+PEERDIR_FROM_POLICY(
+    ALLOW
+    logos/projects/ads/mldwh/querygen
+    toloka/analytics/programs/yql_parser
+)
+
 END()
 
 RECURSE(
@@ -22,4 +28,7 @@ RECURSE(
     pg_dummy
     settings
     v1
+)
+RECURSE_FOR_TESTS(
+    ut
 )

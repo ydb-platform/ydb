@@ -1,10 +1,11 @@
-LIBRARY()
+YQL_LIBRARY()
 
 SRCS(
     yql_facade.cpp
 )
 
 PEERDIR(
+    yql/essentials/core/project_settings/convert
     library/cpp/deprecated/split
     library/cpp/random_provider
     library/cpp/string_utils/base64
@@ -14,6 +15,7 @@ PEERDIR(
     library/cpp/yson/node
     yql/essentials/core/extract_predicate
     yql/essentials/core/file_storage
+    yql/essentials/core/layers/impl
     yql/essentials/core/services
     yql/essentials/core/url_lister/interface
     yql/essentials/core/url_preprocessing/interface
@@ -42,7 +44,5 @@ PEERDIR(
     yql/essentials/providers/config
     yql/essentials/providers/result/provider
 )
-
-YQL_LAST_ABI_VERSION()
 
 END()

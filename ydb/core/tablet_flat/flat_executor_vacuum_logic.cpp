@@ -1,5 +1,7 @@
 #include "flat_executor_vacuum_logic.h"
 
+#include <ydb/core/base/tablet_move_data.h>
+
 Y_DECLARE_OUT_SPEC(, NKikimr::NTabletFlatExecutor::TVacuumTag, stream, value) {
     if (auto* generation = std::get_if<NKikimr::NTabletFlatExecutor::TVacuumGeneration>(&value)) {
         stream << *generation;
@@ -21,7 +23,8 @@ TVacuumLogic::TVacuumLogic(IOps* ops, IExecutor* executor, ITablet* owner, NUtil
 bool TVacuumLogic::TryStartVacuum(TVacuumTag tag, const TActorContext& ctx) {
     switch (State) {
         case EVacuumState::Idle: {
-            if (!UpdateMaxGeneration(tag)) {
+            // A queued request has already advanced MaxVacuumGeneration.
+            if (!NextVacuumTag && !UpdateMaxGeneration(tag)) {
                 if (auto logl = Logger->Log(ELnLev::Info)) {
                     logl << "TVacuumLogic: Vacuum for tablet with id " << Owner->TabletID()
                         << " had already completed for tag " << tag
@@ -31,7 +34,9 @@ bool TVacuumLogic::TryStartVacuum(TVacuumTag tag, const TActorContext& ctx) {
                 CompleteVacuum(ctx);
                 return false;
             } else {
+                NextVacuumTag.reset();
                 CurrentVacuumTag = tag;
+                ActiveGroups.swap(PendingGroups);
                 if (auto logl = Logger->Log(ELnLev::Info)) {
                     logl << "TVacuumLogic: Starting Vacuum for tablet with id " << Owner->TabletID()
                         << ", current Vacuum tag: " << CurrentVacuumTag;
@@ -58,6 +63,61 @@ bool TVacuumLogic::TryStartVacuum(TVacuumTag tag, const TActorContext& ctx) {
     }
 }
 
+std::optional<TString> TVacuumLogic::ValidateMoveDataGroups(const THashSet<ui32>& groups) const {
+    return NKikimr::ValidateMoveDataGroups(*Owner->Info(), groups);
+}
+
+void TVacuumLogic::StartMoveDataVacuum(THashSet<ui32> groups, bool hasPendingPartSwitches) {
+    if (State == EVacuumState::Idle) {
+        PendingGroups = std::move(groups);
+    } else if (!groups.empty()) {
+        // A committed loan may still be loading when the request arrives.
+        // Only a run that has yet to prepare compaction is guaranteed to see it.
+        const bool mayHaveMissedParts = PartsAttachedAfterScan || (hasPendingPartSwitches && !NeedCompaction());
+        for (ui32 group : groups) {
+            if (mayHaveMissedParts || !ActiveGroups.contains(group)) {
+                PendingGroups.insert(group);
+            }
+        }
+        // The active run covers the request, or a follow-up run is already scheduled.
+        if (PendingGroups.empty() || NextVacuumTag) {
+            return;
+        }
+    }
+    // An empty MoveData request still asks for an ordinary vacuum.
+    Executor->StartVacuum(TNoTag());
+}
+
+THashSet<ui32> TVacuumLogic::OnBeginCompaction(ui32 tableId) {
+    if (!ActiveGroups.empty()) {
+        if (auto* table = CompactingTables.FindPtr(tableId)) {
+            table->ScanStarted = true;
+            return ActiveGroups;
+        }
+    }
+    return {};
+}
+
+void TVacuumLogic::OnPartsAttached(ui32 tableId) {
+    if (!ActiveGroups.empty() && !NeedCompaction()) {
+        const auto* table = CompactingTables.FindPtr(tableId);
+        if (!table || table->ScanStarted) {
+            // A later request must also cover parts that the current run may have missed.
+            PartsAttachedAfterScan = true;
+        }
+    }
+}
+
+bool TVacuumLogic::NeedsCompactionAfterMove(ui32 src, ui32 dst) const {
+    // The part left the source before its forced pass finished. If the
+    // destination already took its snapshot, neither pass may see the part.
+    if (ActiveGroups.empty() || !CompactingTables.contains(src)) {
+        return false;
+    }
+    const auto* table = CompactingTables.FindPtr(dst);
+    return !table || table->ScanStarted;
+}
+
 void TVacuumLogic::OnCompactionPrepared(ui32 tableId, ui64 compactionId) {
     if (auto logl = Logger->Log(ELnLev::Dbg03)) {
         logl << "TVacuumLogic: OnCompactionPrepared"
@@ -65,7 +125,7 @@ void TVacuumLogic::OnCompactionPrepared(ui32 tableId, ui64 compactionId) {
             << ", state: " << State
             << ", current Vacuum tag: " << CurrentVacuumTag;
     }
-    Y_ENSURE(State == EVacuumState::PendingCompaction);
+    Y_ENSURE(State == EVacuumState::PendingCompaction || State == EVacuumState::WaitCompaction);
     CompactingTables[tableId] = {tableId, compactionId};
 }
 
@@ -92,11 +152,21 @@ void TVacuumLogic::OnCompleteCompaction(
         return;
     }
 
-    if (auto it = CompactingTables.find(tableId); it != CompactingTables.end()) {
-        if (finishedCompactionInfo.Edge >= it->second.CompactionId) {
-            CompactingTables.erase(it);
-        }
+    const auto* table = CompactingTables.FindPtr(tableId);
+    if (table && finishedCompactionInfo.Edge >= table->CompactionId) {
+        RemoveCompactingTable(tableId);
     }
+}
+
+void TVacuumLogic::OnTableDropped(ui32 tableId) {
+    // Dropping a table cancels its forced task without a completion callback.
+    if (State == EVacuumState::WaitCompaction) {
+        RemoveCompactingTable(tableId);
+    }
+}
+
+void TVacuumLogic::RemoveCompactingTable(ui32 tableId) {
+    CompactingTables.erase(tableId);
     if (CompactingTables.empty()) {
         ChangeState(EVacuumState::PendingFirstSnapshot);
     }
@@ -106,6 +176,7 @@ bool TVacuumLogic::NeedLogSnaphot() {
     switch (State) {
         case EVacuumState::PendingFirstSnapshot:
         case EVacuumState::PendingSecondSnapshot:
+        case EVacuumState::PendingFinalSnapshot:
             return true;
         default:
             return false;
@@ -130,13 +201,18 @@ void TVacuumLogic::OnMakeLogSnapshot(ui32 generation, ui32 step) {
             ChangeState(EVacuumState::WaitSecondSnapshot);
             break;
         }
+        case EVacuumState::PendingFinalSnapshot: {
+            FinalLogSnaphotStep = TGCTime(generation, step);
+            ChangeState(EVacuumState::WaitFinalSnapshot);
+            break;
+        }
         default: {
             break;
         }
     }
 }
 
-void TVacuumLogic::OnSnapshotCommited(ui32 generation, ui32 step) {
+void TVacuumLogic::OnSnapshotCommited(ui32 generation, ui32 step, const TActorContext& ctx) {
     if (auto logl = Logger->Log(ELnLev::Dbg03)) {
         logl << "TVacuumLogic: OnSnapshotCommited"
             << " in tablet with id " << Owner->TabletID()
@@ -153,7 +229,7 @@ void TVacuumLogic::OnSnapshotCommited(ui32 generation, ui32 step) {
         case EVacuumState::WaitSecondSnapshot: {
             if (SecondLogSnaphotStep <= TGCTime(generation, step)) {
                 Ops->Send(Owner->Tablet(), new TEvTablet::TEvGcForStepAckRequest(FirstLogSnaphotStep.Generation, FirstLogSnaphotStep.Step));
-                if (GcLogic->HasGarbageBefore(FirstLogSnaphotStep)) {
+                if (GcLogic->HasGarbageBefore(SecondLogSnaphotStep)) {
                     ChangeState(EVacuumState::WaitAllGCs);
                 } else {
                     ChangeState(EVacuumState::WaitLogGC);
@@ -161,28 +237,8 @@ void TVacuumLogic::OnSnapshotCommited(ui32 generation, ui32 step) {
             }
             break;
         }
-        default: {
-            break;
-        }
-    }
-}
-
-void TVacuumLogic::OnCollectedGarbage(const TActorContext& ctx) {
-    if (auto logl = Logger->Log(ELnLev::Dbg03)) {
-        logl << "TVacuumLogic: OnCollectedGarbage"
-            << " in tablet with id " << Owner->TabletID()
-            << ", state: " << State
-            << ", current Vacuum tag: " << CurrentVacuumTag;
-    }
-    switch (State) {
-        case EVacuumState::WaitAllGCs: {
-            if (!GcLogic->HasGarbageBefore(FirstLogSnaphotStep)) {
-                ChangeState(EVacuumState::WaitLogGC);
-            }
-            break;
-        }
-        case EVacuumState::WaitTabletGC: {
-            if (!GcLogic->HasGarbageBefore(FirstLogSnaphotStep)) {
+        case EVacuumState::WaitFinalSnapshot: {
+            if (FinalLogSnaphotStep <= TGCTime(generation, step)) {
                 CompleteVacuum(ctx);
             }
             break;
@@ -193,7 +249,34 @@ void TVacuumLogic::OnCollectedGarbage(const TActorContext& ctx) {
     }
 }
 
+void TVacuumLogic::CheckGcProgress() {
+    if (auto logl = Logger->Log(ELnLev::Dbg03)) {
+        logl << "TVacuumLogic: CheckGcProgress"
+            << " in tablet with id " << Owner->TabletID()
+            << ", state: " << State
+            << ", current Vacuum tag: " << CurrentVacuumTag;
+    }
+    switch (State) {
+        case EVacuumState::WaitAllGCs: {
+            if (!GcLogic->HasGarbageBefore(SecondLogSnaphotStep)) {
+                ChangeState(EVacuumState::WaitLogGC);
+            }
+            break;
+        }
+        case EVacuumState::WaitTabletGC: {
+            if (!GcLogic->HasGarbageBefore(SecondLogSnaphotStep)) {
+                StartFinalSnapshot();
+            }
+            break;
+        }
+        default: {
+            break;
+        }
+    }
+}
+
 void TVacuumLogic::OnGcForStepAckResponse(ui32 generation, ui32 step, const TActorContext& ctx) {
+    Y_UNUSED(ctx);
     if (auto logl = Logger->Log(ELnLev::Dbg03)) {
         logl << "TVacuumLogic: OnGcForStepAckResponse"
             << " in tablet with id " << Owner->TabletID()
@@ -209,7 +292,7 @@ void TVacuumLogic::OnGcForStepAckResponse(ui32 generation, ui32 step, const TAct
         }
         case EVacuumState::WaitLogGC: {
             if (FirstLogSnaphotStep <= TGCTime(generation, step)) {
-                CompleteVacuum(ctx);
+                StartFinalSnapshot();
             }
             break;
         }
@@ -219,13 +302,13 @@ void TVacuumLogic::OnGcForStepAckResponse(ui32 generation, ui32 step, const TAct
     }
 }
 
-bool TVacuumLogic::NeedGC() {
+bool TVacuumLogic::NeedGC() const {
     switch (State) {
         case EVacuumState::PendingSecondSnapshot:
         case EVacuumState::WaitSecondSnapshot:
         case EVacuumState::WaitAllGCs:
         case EVacuumState::WaitTabletGC: {
-            return GcLogic->HasGarbageBefore(FirstLogSnaphotStep);
+            return true;
         }
         default: {
             return false;
@@ -234,19 +317,25 @@ bool TVacuumLogic::NeedGC() {
 }
 
 void TVacuumLogic::CompleteVacuum(const TActorContext& ctx) {
+    ActiveGroups.clear();
+    PartsAttachedAfterScan = false;
     ChangeState(EVacuumState::Idle);
     if (NextVacuumTag) {
-        Executor->StartVacuum(*std::exchange(NextVacuumTag, std::nullopt));
+        Executor->StartVacuum(*NextVacuumTag);
     } else {
-        // report complete only if all planned cleanups completed
-        Executor->VacuumComplete(MaxVacuumGeneration, ctx);
         if (auto logl = Logger->Log(ELnLev::Info)) {
             logl << "TVacuumLogic: Vacuum finished for tablet with id " << Owner->TabletID()
                 << ", current Vacuum tag: " << CurrentVacuumTag;
         }
+        // Report completion only after all queued runs have finished.
+        Executor->VacuumComplete(MaxVacuumGeneration, ctx);
     }
 }
 
+
+void TVacuumLogic::StartFinalSnapshot() {
+    ChangeState(EVacuumState::PendingFinalSnapshot);
+}
 
 void TVacuumLogic::ChangeState(EVacuumState to) {
     if (auto logl = Logger->Log(ELnLev::Debug)) {

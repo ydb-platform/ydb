@@ -5,6 +5,7 @@
 #include "top.h"
 #include <ydb/core/blobstorage/base/vdisk_priorities.h>
 #include <ydb/core/blobstorage/base/utility.h>
+#include <ydb/core/blobstorage/vdisk/common/vdisk_sector_sealing.h>
 #include <ydb/core/blobstorage/lwtrace_probes/blobstorage_probes.h>
 #include <ydb/core/blobstorage/vdisk/common/align.h>
 #include <ydb/core/blobstorage/vdisk/common/vdisk_response.h>
@@ -19,6 +20,9 @@
 #include <ydb/library/wilson_ids/wilson.h>
 #include <util/generic/hash_set.h>
 #include <library/cpp/monlib/service/pages/templates.h>
+#include <unordered_map>
+#include <algorithm>
+#include <utility>
 
 #define YDB_LOG_THIS_FILE_COMPONENT BS_HULLHUGE
 
@@ -218,12 +222,14 @@ LWTRACE_USING(BLOBSTORAGE_PROVIDER);
             if (NWilson::TSpan* wilsonSpan = Span.GetWilsonSpanPtr()) {
                 wilsonSpan->Event("Send_TEvChunkWrite", {{"ChunkId", chunkId}, {"Offset", offset}, {"WrittenSize", writtenSize}});
             }
-            auto ev = std::make_unique<NPDisk::TEvChunkWrite>(HugeKeeperCtx->PDiskCtx->Dsk->Owner,
+            auto ev = NActors::MakeEventUnique<NPDisk::TEvChunkWrite>(HugeKeeperCtx->PDiskCtx->Dsk->Owner,
                         HugeKeeperCtx->PDiskCtx->Dsk->OwnerRound, chunkId, offset,
                         partsPtr, Cookie, true, GetWritePriority(), Item->WriteSource, false);
             if (AppData()->FeatureFlags.GetEnableBlobIdInSectorChecksum()) {
                 ev->BlobId = Item->LogoBlobId;
             }
+            // This writer is an actor of its own, so sealing here keeps the work off both PDisk and the keeper.
+            PrepareChunkWriteSectors(*ev, *HugeKeeperCtx->PDiskCtx);
             ev->Orbit = std::move(Item->Orbit);
             ctx.Send(HugeKeeperCtx->PDiskCtx->PDiskId, ev.release(), 0, 0, Span.GetTraceId());
             DiskAddr = TDiskPart(chunkId, offset, storedBlobSize);
@@ -244,11 +250,14 @@ LWTRACE_USING(BLOBSTORAGE_PROVIDER);
                 }
             }
             CHECK_PDISK_RESPONSE(HugeKeeperCtx->VCtx, ev, ctx);
-            ctx.Send(NotifyID, new TEvHullHugeWritten(HugeSlot));
-            ctx.Send(HugeKeeperCtx->SkeletonId, new TEvHullLogHugeBlob(WriteId, Item->LogoBlobId, Item->Ingress,
+            ctx.Send(NotifyID, NActors::NewEvent<TEvHullHugeWritten>(HugeSlot));
+            auto logHuge = NActors::MakeEventUnique<TEvHullLogHugeBlob>(WriteId, Item->LogoBlobId, Item->Ingress,
                 DiskAddr, Item->IgnoreBlock, Item->IssueKeepFlag, Item->SenderId, Item->Cookie, Item->HandleClass,
-                std::move(Item->Result), &Item->ExtraBlockChecks, Item->WriteSource, Item->RewriteBlob, IsStripe), 0, 0,
-                Span.GetTraceId());
+                std::move(Item->Result), &Item->ExtraBlockChecks, Item->WriteSource, Item->RewriteBlob, IsStripe,
+                Item->FreshRefuseAtColor);
+            logHuge->FreshAdmission = std::exchange(Item->FreshAdmission, {});
+            logHuge->AdmittedGroupGeneration = Item->AdmittedGroupGeneration;
+            ctx.Send(HugeKeeperCtx->SkeletonId, logHuge.release(), 0, 0, Span.GetTraceId());
             YDB_LOG_DEBUG_CTX(ctx, VDISKP(HugeKeeperCtx->VCtx->VDiskLogPrefix,
                             "Writer: finish: id# %s diskAddr# %s",
                             HugeSlot.ToString().data(), DiskAddr.ToString().data()));
@@ -308,6 +317,8 @@ LWTRACE_USING(BLOBSTORAGE_PROVIDER);
         ui32 ChunkId = 0;
         TLazyRetroSpan Span;
         ui32 SlotSize;
+        const NKikimrBlobStorage::TPDiskSpaceColor::E RefuseAtColor;
+        const NPDisk::EAllocationPurpose Purpose;
 
         friend class TActorBootstrapped<THullHugeBlobChunkAllocator>;
 
@@ -316,14 +327,18 @@ LWTRACE_USING(BLOBSTORAGE_PROVIDER);
             // reserve chunk
             YDB_LOG_DEBUG_CTX_COMP(ctx, BS_HULLHUGE, VDISKP(HugeKeeperCtx->VCtx->VDiskLogPrefix, "ChunkAllocator: bootstrap"));
             ctx.Send(HugeKeeperCtx->PDiskCtx->PDiskId,
-                    new NPDisk::TEvChunkReserve(HugeKeeperCtx->PDiskCtx->Dsk->Owner,
-                        HugeKeeperCtx->PDiskCtx->Dsk->OwnerRound, 1));
+                    NActors::NewEvent<NPDisk::TEvChunkReserve>(HugeKeeperCtx->PDiskCtx->Dsk->Owner,
+                        HugeKeeperCtx->PDiskCtx->Dsk->OwnerRound, 1,
+                        Purpose == NPDisk::EAllocationPurpose::Maintenance, RefuseAtColor, Purpose));
             TThis::Become(&TThis::StateFunc);
         }
 
         void Handle(NPDisk::TEvChunkReserveResult::TPtr &ev, const TActorContext &ctx) {
             if (ev->Get()->Status == NKikimrProto::OUT_OF_SPACE) {
-                ctx.Send(ParentId, new TEvHullHugeChunkAllocated(SlotSize, false));
+                auto& oos = HugeKeeperCtx->VCtx->GetOutOfSpaceState();
+                oos.ObserveLocalChunk(ev->Get()->StatusFlags);
+                oos.ObserveSpaceHeadroom(ev->Get()->Headroom);
+                ctx.Send(ParentId, NActors::NewEvent<TEvHullHugeChunkAllocated>(SlotSize, false));
                 Die(ctx);
                 Span.EndOk();
                 return;
@@ -333,7 +348,7 @@ LWTRACE_USING(BLOBSTORAGE_PROVIDER);
             Y_VERIFY_S(ev->Get()->ChunkIds.size() == 1, HugeKeeperCtx->VCtx->VDiskLogPrefix);
             ChunkId = ev->Get()->ChunkIds.front();
             Lsn = HugeKeeperCtx->LsnMngr->AllocLsnForLocalUse().Point();
-            ctx.Send(HugeKeeperCtx->SkeletonId, new TEvNotifyChunksDeleted(Lsn, ev->Get()->ChunkIds));
+            ctx.Send(HugeKeeperCtx->SkeletonId, NActors::NewEvent<TEvNotifyChunksDeleted>(Lsn, ev->Get()->ChunkIds));
 
             YDB_LOG_DEBUG_CTX_COMP(ctx, BS_HULLHUGE, VDISKP(HugeKeeperCtx->VCtx->VDiskLogPrefix, "ChunkAllocator: reserved:" " chunkId# %" PRIu32 " Lsn# %" PRIu64, ChunkId, Lsn));
 
@@ -350,7 +365,7 @@ LWTRACE_USING(BLOBSTORAGE_PROVIDER);
             YDB_LOG_INFO_CTX_COMP(ctx, NKikimrServices::BS_SKELETON, VDISKP(HugeKeeperCtx->VCtx->VDiskLogPrefix, "huge reserve/commit ChunkIds# %s", FormatList(ev->Get()->ChunkIds).data()));
             YDB_LOG_DEBUG_CTX_COMP(ctx, NKikimrServices::BS_VDISK_CHUNKS, VDISKP(HugeKeeperCtx->VCtx->VDiskLogPrefix, "COMMIT: PDiskId# %s Lsn# %" PRIu64 " type# HugeChunkAllocator msg# %s", HugeKeeperCtx->PDiskCtx->PDiskIdString.data(), Lsn, commitRecord.ToString().data()));
 
-            ctx.Send(HugeKeeperCtx->LoggerId, new NPDisk::TEvLog(HugeKeeperCtx->PDiskCtx->Dsk->Owner,
+            ctx.Send(HugeKeeperCtx->LoggerId, NActors::NewEvent<NPDisk::TEvLog>(HugeKeeperCtx->PDiskCtx->Dsk->Owner,
                 HugeKeeperCtx->PDiskCtx->Dsk->OwnerRound, TLogSignature::SignatureHugeBlobAllocChunk,
                 commitRecord, data, TLsnSeg(Lsn, Lsn), nullptr, TWriteSource::HugeKeeperAllocChunk, NPDisk::TEvLog::TCallback()));
 
@@ -367,7 +382,7 @@ LWTRACE_USING(BLOBSTORAGE_PROVIDER);
 
             YDB_LOG_DEBUG_CTX_COMP(ctx, BS_HULLHUGE, VDISKP(HugeKeeperCtx->VCtx->VDiskLogPrefix, "ChunkAllocator: committed:" " chunkId# %" PRIu32 " LsnSeg# %" PRIu64, ChunkId, Lsn));
 
-            ctx.Send(ParentId, new TEvHullHugeChunkAllocated(SlotSize, true));
+            ctx.Send(ParentId, NActors::NewEvent<TEvHullHugeChunkAllocated>(SlotSize, true));
             Die(ctx);
             Span.EndOk();
         }
@@ -391,11 +406,14 @@ LWTRACE_USING(BLOBSTORAGE_PROVIDER);
         }
 
         THullHugeBlobChunkAllocator(std::shared_ptr<THugeKeeperCtx> hugeKeeperCtx,
-                std::shared_ptr<THullHugeKeeperPersState> pers, NWilson::TTraceId traceId, ui32 slotSize)
+                std::shared_ptr<THullHugeKeeperPersState> pers, NWilson::TTraceId traceId, ui32 slotSize,
+                NKikimrBlobStorage::TPDiskSpaceColor::E refuseAtColor, NPDisk::EAllocationPurpose purpose)
             : HugeKeeperCtx(std::move(hugeKeeperCtx))
             , Pers(std::move(pers))
             , Span(TWilson::VDiskTopLevel, std::move(traceId), "VDisk.HullHugeBlobChunkAllocator")
             , SlotSize(slotSize)
+            , RefuseAtColor(refuseAtColor)
+            , Purpose(purpose)
         {}
     };
 
@@ -429,7 +447,7 @@ LWTRACE_USING(BLOBSTORAGE_PROVIDER);
             YDB_LOG_DEBUG_CTX_COMP(ctx, NKikimrServices::BS_VDISK_CHUNKS, VDISKP(HugeKeeperCtx->VCtx->VDiskLogPrefix, "COMMIT: PDiskId# %s Lsn# %" PRIu64 " type# HugeChunkDestroyer msg# %s", HugeKeeperCtx->PDiskCtx->PDiskIdString.data(), Lsn, commitRecord.ToString().data()));
 
             // send log message
-            ctx.Send(HugeKeeperCtx->LoggerId, new NPDisk::TEvLog(HugeKeeperCtx->PDiskCtx->Dsk->Owner,
+            ctx.Send(HugeKeeperCtx->LoggerId, NActors::NewEvent<NPDisk::TEvLog>(HugeKeeperCtx->PDiskCtx->Dsk->Owner,
                 HugeKeeperCtx->PDiskCtx->Dsk->OwnerRound, TLogSignature::SignatureHugeBlobFreeChunk,
                 commitRecord, data, TLsnSeg(Lsn, Lsn), nullptr, TWriteSource::HugeKeeperFreeChunk, NPDisk::TEvLog::TCallback()));
             TThis::Become(&TThis::StateFunc);
@@ -442,8 +460,8 @@ LWTRACE_USING(BLOBSTORAGE_PROVIDER);
 
             YDB_LOG_INFO_CTX_COMP(ctx, BS_HULLHUGE, VDISKP(HugeKeeperCtx->VCtx->VDiskLogPrefix, "ChunkDestroyer: committed:" " chunks# %s Lsn# %" PRIu64, FormatList(ChunksToFree).data(), Lsn));
 
-            ctx.Send(HugeKeeperCtx->SkeletonId, new TEvNotifyChunksDeleted(Lsn, ChunksToFree));
-            ctx.Send(NotifyID, new TEvHullHugeChunkFreed);
+            ctx.Send(HugeKeeperCtx->SkeletonId, NActors::NewEvent<TEvNotifyChunksDeleted>(Lsn, ChunksToFree));
+            ctx.Send(NotifyID, NActors::NewEvent<TEvHullHugeChunkFreed>());
             Die(ctx);
         }
 
@@ -491,7 +509,7 @@ LWTRACE_USING(BLOBSTORAGE_PROVIDER);
             // send log message
             TLsnSeg seg(EntryPointLsn, EntryPointLsn);
             ctx.Send(HugeKeeperCtx->LoggerId,
-                    new NPDisk::TEvLog(HugeKeeperCtx->PDiskCtx->Dsk->Owner, HugeKeeperCtx->PDiskCtx->Dsk->OwnerRound,
+                    NActors::NewEvent<NPDisk::TEvLog>(HugeKeeperCtx->PDiskCtx->Dsk->Owner, HugeKeeperCtx->PDiskCtx->Dsk->OwnerRound,
                         TLogSignature::SignatureHugeBlobEntryPoint, commitRecord, TRcBuf(Serialized), seg, nullptr,
                         TWriteSource::HugeKeeperEntryPoint,
                         NPDisk::TEvLog::TCallback())); //FIXME(innokentii): wrapping
@@ -505,7 +523,7 @@ LWTRACE_USING(BLOBSTORAGE_PROVIDER);
 
             YDB_LOG_DEBUG_CTX_COMP(ctx, BS_HULLHUGE, VDISKP(HugeKeeperCtx->VCtx->VDiskLogPrefix, "EntryPointSaver: committed: lsn# %" PRIu64, EntryPointLsn));
 
-            ctx.Send(NotifyID, new TEvHullHugeCommitted(EntryPointLsn));
+            ctx.Send(NotifyID, NActors::NewEvent<TEvHullHugeCommitted>(EntryPointLsn));
             Die(ctx);
         }
 
@@ -543,7 +561,7 @@ LWTRACE_USING(BLOBSTORAGE_PROVIDER);
         friend class TActorBootstrapped<THullHugeStatGather>;
 
         void Bootstrap(const TActorContext &ctx) {
-            ctx.Schedule(TDuration::Seconds(15), new TEvents::TEvWakeup());
+            ctx.Schedule(TDuration::Seconds(15), NActors::NewEvent<TEvents::TEvWakeup>());
             TThis::Become(&TThis::StateWaitTimeout);
         }
 
@@ -553,7 +571,7 @@ LWTRACE_USING(BLOBSTORAGE_PROVIDER);
         }
 
         void HandleWakeup(const TActorContext &ctx) {
-            ctx.Send(ParentId, new TEvHugeStat());
+            ctx.Send(ParentId, NActors::NewEvent<TEvHugeStat>());
             TThis::Become(&TThis::StateWaitStat);
         }
 
@@ -561,7 +579,7 @@ LWTRACE_USING(BLOBSTORAGE_PROVIDER);
             // We don't need result, we trigger huge stat calculation, the keeper
             // updates global state in VCtx
             Y_UNUSED(ev);
-            ctx.Schedule(TDuration::Seconds(15), new TEvents::TEvWakeup());
+            ctx.Schedule(TDuration::Seconds(15), NActors::NewEvent<TEvents::TEvWakeup>());
             TThis::Become(&TThis::StateWaitTimeout);
         }
 
@@ -669,7 +687,7 @@ LWTRACE_USING(BLOBSTORAGE_PROVIDER);
         , LoggerId(loggerId)
         , LogCutterId(logCutterId)
         , LocalRecoveryInfoDbg(localRecoveryInfoDbg)
-        , LsmHullGroup(VCtx->VDiskCounters, "subsystem", "lsmhull")
+        , LsmHullGroup(VCtx->VDiskCounters.Regular, "subsystem", "lsmhull")
         , DskOutOfSpaceGroup(VCtx->VDiskCounters, "subsystem", "outofspace")
         , IsReadOnlyVDisk(isReadOnlyVDisk)
     {}
@@ -684,7 +702,24 @@ LWTRACE_USING(BLOBSTORAGE_PROVIDER);
         std::shared_ptr<THugeKeeperCtx> HugeKeeperCtx;
         THullHugeKeeperState State;
         TActiveActors ActiveActors;
-        std::unordered_set<ui32> AllocatingChunkPerSlotSize;
+        using TColor = NKikimrBlobStorage::TPDiskSpaceColor;
+        // Keep the bound of each outstanding allocator. Refusal at a USER bound
+        // must not reject SYSTEM, recovery or compaction requests queued for the
+        // same size. A chunk that is granted serves every waiter of its slot size,
+        // whatever class asked for it, so a bound holds per chunk rather than per
+        // blob: a class can get past its bound by the rest of one chunk.
+        using TPurpose = NPDisk::EAllocationPurpose;
+        struct TAllocation {
+            TColor::E Bound;
+            TPurpose Purpose;
+        };
+        std::unordered_map<ui32, TAllocation> AllocatingChunkPerSlotSize;
+
+        // Whether PDisk refusing `refused` means it would refuse a request of this bound and purpose as well.
+        static bool Covers(const TAllocation& refused, TColor::E bound, TPurpose purpose) {
+            return bound <= refused.Bound && purpose == refused.Purpose;
+        }
+
         std::multimap<ui64, std::unique_ptr<IEventHandle>> PendingLockResponses;
         std::set<ui64> WritesInFlight;
 
@@ -709,8 +744,10 @@ LWTRACE_USING(BLOBSTORAGE_PROVIDER);
         };
 
         bool ProcessWrite(std::unique_ptr<TEvHullWriteHugeBlob::THandle>& ev, const TActorContext& ctx,
-                NWilson::TTraceId traceId, EProcessWriteReason reason) {
+                NWilson::TTraceId traceId, EProcessWriteReason reason,
+                TAllocation refused = {TColor::BLACK, TPurpose::Recovery}) {
             auto& msg = *ev->Get();
+            const TColor::E bound = msg.FreshRefuseAtColor.value_or(TColor::BLACK);
             NHuge::THugeSlot hugeSlot;
             ui32 slotSize = 0;
             if (State.Pers->AllocateBlob(msg.Data.GetSize(), &hugeSlot, &slotSize)) {
@@ -725,15 +762,22 @@ LWTRACE_USING(BLOBSTORAGE_PROVIDER);
                     std::unique_ptr<TEvHullWriteHugeBlob>(ev->Release().Release()), wId, std::move(traceId), isStripe));
                 ActiveActors.Insert(aid, __FILE__, __LINE__, ctx, NKikimrServices::BLOBSTORAGE);
                 return true;
-            } else if (reason == EProcessWriteReason::OUT_OF_SPACE) {
-                // cancel this item because we have no space left to allocate a chunk
-                msg.Result->UpdateStatus(NKikimrProto::ERROR, "out of space");
-                SendVDiskResponse(ctx, msg.SenderId, msg.Result.release(), msg.Cookie, HugeKeeperCtx->VCtx, msg.HandleClass);
+            } else if (reason == EProcessWriteReason::OUT_OF_SPACE && Covers(refused, bound, msg.AllocationPurpose)) {
+                msg.Result->UpdateStatus(NKikimrProto::OUT_OF_SPACE, "huge chunk reservation refused");
+                // Skeleton owns the Fresh accounting, including the index charge
+                // of a put whose data allocation has failed.
+                auto logHuge = NActors::MakeEventUnique<TEvHullLogHugeBlob>(0, msg.LogoBlobId, msg.Ingress, TDiskPart(),
+                    msg.IgnoreBlock, msg.IssueKeepFlag, msg.SenderId, msg.Cookie, msg.HandleClass,
+                    std::move(msg.Result), &msg.ExtraBlockChecks, msg.WriteSource, msg.RewriteBlob, false,
+                    msg.FreshRefuseAtColor);
+                logHuge->FreshAdmission = std::exchange(msg.FreshAdmission, {});
+                logHuge->AdmittedGroupGeneration = msg.AdmittedGroupGeneration;
+                ctx.Send(HugeKeeperCtx->SkeletonId, logHuge.release(), 0, 0, std::move(traceId));
                 return true;
-            } else if (AllocatingChunkPerSlotSize.insert(slotSize).second) {
+            } else if (AllocatingChunkPerSlotSize.emplace(slotSize, TAllocation{bound, msg.AllocationPurpose}).second) {
                 LWTRACK(HugeBlobChunkAllocatorStart, ev->Get()->Orbit);
                 auto aid = ctx.RegisterWithSameMailbox(new THullHugeBlobChunkAllocator(HugeKeeperCtx, State.Pers,
-                    std::move(traceId), slotSize));
+                    std::move(traceId), slotSize, bound, msg.AllocationPurpose));
                 ActiveActors.Insert(aid, __FILE__, __LINE__, ctx, NKikimrServices::BLOBSTORAGE);
             }
             if (reason == EProcessWriteReason::INITIAL_PUT) {
@@ -742,17 +786,35 @@ LWTRACE_USING(BLOBSTORAGE_PROVIDER);
             return false;
         }
 
-        void ProcessQueue(ui32 slotSize, bool success, const TActorContext &ctx) {
+        void ProcessQueue(ui32 slotSize, bool success, const TActorContext &ctx,
+                TAllocation refused = {TColor::BLACK, TPurpose::Recovery}) {
             auto& queue = State.WaitQueue[slotSize];
-            auto it = queue.begin();
             const auto reason = success
                 ? EProcessWriteReason::RECHECK
                 : EProcessWriteReason::OUT_OF_SPACE;
-            while (it != queue.end() && ProcessWrite(it->Item, ctx, it->Span.GetTraceId(), reason)) {
-                it->Span.EndOk();
-                ++it;
+            if (success) {
+                auto it = queue.begin();
+                while (it != queue.end() && ProcessWrite(it->Item, ctx, it->Span.GetTraceId(), reason, refused)) {
+                    it->Span.EndOk();
+                    ++it;
+                }
+                queue.erase(queue.begin(), it);
+                return;
             }
-            queue.erase(queue.begin(), it);
+
+            // A failed reservation belongs to one purpose/bound. Reject only
+            // requests covered by it. A request with another class starts a new
+            // allocator for the same slot size and remains queued.
+            while (!queue.empty()) {
+                auto& current = queue.front();
+                if (!ProcessWrite(current.Item, ctx, current.Span.GetTraceId(), reason, refused)) {
+                    // The first request of another class starts a new allocator;
+                    // leave it and the following requests queued behind it.
+                    break;
+                }
+                current.Span.EndOk();
+                queue.pop_front();
+            }
         }
 
         void FreeChunks(const TActorContext &ctx) {
@@ -784,7 +846,7 @@ LWTRACE_USING(BLOBSTORAGE_PROVIDER);
                         HugeKeeperCtx->VCtx->VDiskLogPrefix << "huge keeper log rollback"
                         << " firstLsnToKeep#" << firstLsnToKeep
                         << " State.LastReportedFirstLsnToKeep# " << State.LastReportedFirstLsnToKeep);
-                ctx.Send(HugeKeeperCtx->LogCutterId, new TEvVDiskCutLog(TEvVDiskCutLog::HugeKeeper, firstLsnToKeep));
+                ctx.Send(HugeKeeperCtx->LogCutterId, NActors::NewEvent<TEvVDiskCutLog>(TEvVDiskCutLog::HugeKeeper, firstLsnToKeep));
                 State.LastReportedFirstLsnToKeep = firstLsnToKeep;
 
                 YDB_LOG_DEBUG_CTX_COMP(ctx, BS_LOGCUTTER, VDISKP(HugeKeeperCtx->VCtx->VDiskLogPrefix, "THullHugeKeeper: TryToCutLog: send TEvVDiskCutLog; firstLsnToKeep# %" PRIu64, firstLsnToKeep));
@@ -883,11 +945,13 @@ LWTRACE_USING(BLOBSTORAGE_PROVIDER);
         void Handle(TEvHullHugeChunkAllocated::TPtr &ev, const TActorContext &ctx) {
             auto *msg = ev->Get();
             YDB_LOG_DEBUG_CTX_COMP(ctx, BS_HULLHUGE, VDISKP(HugeKeeperCtx->VCtx->VDiskLogPrefix, "THullHugeKeeper:" " TEvHullHugeChunkAllocated: %s", msg->ToString().data()));
-            const size_t numErased = AllocatingChunkPerSlotSize.erase(msg->SlotSize);
-            Y_VERIFY_S(numErased == 1, HugeKeeperCtx->VCtx->VDiskLogPrefix);
+            const auto it = AllocatingChunkPerSlotSize.find(msg->SlotSize);
+            Y_VERIFY_S(it != AllocatingChunkPerSlotSize.end(), HugeKeeperCtx->VCtx->VDiskLogPrefix);
+            const TAllocation allocation = it->second;
+            AllocatingChunkPerSlotSize.erase(it);
             ActiveActors.Erase(ev->Sender);
-            ProcessAllocateSlotTasks(msg->SlotSize, ctx);
-            ProcessQueue(msg->SlotSize, msg->Success, ctx);
+            ProcessAllocateSlotTasks(msg->SlotSize, ctx, msg->Success, allocation);
+            ProcessQueue(msg->SlotSize, msg->Success, ctx, allocation);
         }
 
         void Handle(TEvHullFreeHugeSlots::TPtr &ev, const TActorContext &ctx) {
@@ -1011,7 +1075,7 @@ LWTRACE_USING(BLOBSTORAGE_PROVIDER);
                 {"VDiskLogPrefix", HugeKeeperCtx->VCtx->VDiskLogPrefix},
                 {"WId", wId},
                 {"lsnInfimum", lsnInfimum});
-            ctx.Send(ev->Sender, new TEvHugePreCompactResult(wId), 0, ev->Cookie);
+            ctx.Send(ev->Sender, NActors::NewEvent<TEvHugePreCompactResult>(wId), 0, ev->Cookie);
         }
 
         void Handle(TEvHugeLockChunks::TPtr &ev, const TActorContext &ctx) {
@@ -1027,8 +1091,8 @@ LWTRACE_USING(BLOBSTORAGE_PROVIDER);
                 }
             }
 
-            auto response = std::make_unique<TEvHugeLockChunksResult>(std::move(lockedChunks));
-            auto handle = std::make_unique<IEventHandle>(ev->Sender, SelfId(), response.release());
+            auto handle = IEventHandle::CreateUnique(ev->Sender, SelfId(),
+                NActors::NewEvent<TEvHugeLockChunksResult>(std::move(lockedChunks)));
             if (WritesInFlight.empty()) {
                 TActivationContext::Send(handle.release());
             } else {
@@ -1039,10 +1103,19 @@ LWTRACE_USING(BLOBSTORAGE_PROVIDER);
         void Handle(TEvHugeStat::TPtr &ev, const TActorContext &ctx) {
             YDB_LOG_DEBUG_CTX_COMP(ctx, BS_HULLHUGE, VDISKP(HugeKeeperCtx->VCtx->VDiskLogPrefix, "THullHugeKeeper: TEvHugeStat"));
 
-            auto res = std::make_unique<TEvHugeStatResult>();
+            auto res = NActors::MakeEventUnique<TEvHugeStatResult>();
             res->Stat = State.Pers->GetHeapStat();
             UpdateGlobalFragmentationStat(res->Stat);
             ctx.Send(ev->Sender, res.release());
+        }
+
+        void Handle(TEvHugeSpaceStat::TPtr &ev, const TActorContext &ctx) {
+            auto res = NActors::MakeEventUnique<TEvHugeSpaceStatResult>();
+            res->Stat = State.Pers->Heap->GetSpaceStat();
+            if (State.Pers->StripeHeap) {
+                res->Stat.StripeHeap = State.Pers->StripeHeap->GetSpaceStat();
+            }
+            ctx.Send(ev->Sender, res.release(), 0, ev->Cookie);
         }
 
         void Handle(TEvHugeShredNotify::TPtr &ev, const TActorContext &ctx) {
@@ -1051,7 +1124,7 @@ LWTRACE_USING(BLOBSTORAGE_PROVIDER);
             State.Pers->ShredNotify(msg->ChunksToShred);
             FreeChunks(ctx);
 
-            auto handle = std::make_unique<IEventHandle>(TEvBlobStorage::EvHugeShredNotifyResult, 0, ev->Sender, SelfId(),
+            auto handle = IEventHandle::CreateUnique(TEvBlobStorage::EvHugeShredNotifyResult, 0, ev->Sender, SelfId(),
                 nullptr, 0);
             if (WritesInFlight.empty()) {
                 TActivationContext::Send(handle.release());
@@ -1061,13 +1134,13 @@ LWTRACE_USING(BLOBSTORAGE_PROVIDER);
         }
 
         void Handle(TEvListChunks::TPtr ev, const TActorContext& ctx) {
-            auto response = std::make_unique<TEvListChunksResult>();
+            auto response = NActors::MakeEventUnique<TEvListChunksResult>();
             State.Pers->ListChunks(ev->Get()->ChunksOfInterest, response->ChunksHuge);
             ctx.Send(ev->Sender, response.release(), 0, ev->Cookie);
         }
 
         void HandleQueryForbiddenChunks(TAutoPtr<IEventHandle> ev, const TActorContext& ctx) {
-            ctx.Send(ev->Sender, new TEvHugeForbiddenChunks(State.Pers->GetForbiddenChunks()), 0, ev->Cookie);
+            ctx.Send(ev->Sender, NActors::NewEvent<TEvHugeForbiddenChunks>(State.Pers->GetForbiddenChunks()), 0, ev->Cookie);
         }
 
         void HandleQueryStripeChunks(TAutoPtr<IEventHandle> ev, const TActorContext& ctx) {
@@ -1075,7 +1148,7 @@ LWTRACE_USING(BLOBSTORAGE_PROVIDER);
             if (State.Pers->StripeHeap) {
                 State.Pers->StripeHeap->CollectChunkIds(chunks);
             }
-            ctx.Send(ev->Sender, new TEvHugeStripeChunks(std::move(chunks)), 0, ev->Cookie);
+            ctx.Send(ev->Sender, NActors::NewEvent<TEvHugeStripeChunks>(std::move(chunks)), 0, ev->Cookie);
         }
 
         void Handle(NPDisk::TEvCutLog::TPtr &ev, const TActorContext &ctx) {
@@ -1092,7 +1165,7 @@ LWTRACE_USING(BLOBSTORAGE_PROVIDER);
                     DIV_CLASS("panel-body") {State.RenderHtml(str);}
                 }
             }
-            ctx.Send(ev->Sender, new NMon::TEvHttpInfoRes(str.Str(), TDbMon::HugeKeeperId));
+            ctx.Send(ev->Sender, NActors::NewEvent<NMon::TEvHttpInfoRes>(str.Str(), TDbMon::HugeKeeperId));
         }
 
         void Handle(TEvents::TEvPoisonPill::TPtr &ev, const TActorContext &ctx) {
@@ -1156,9 +1229,9 @@ LWTRACE_USING(BLOBSTORAGE_PROVIDER);
                         pending->Reset(index);
                     }
                 } else {
-                    if (AllocatingChunkPerSlotSize.insert(slotSize).second) {
+                    if (AllocatingChunkPerSlotSize.emplace(slotSize, TAllocation{TColor::BLACK, TPurpose::Maintenance}).second) {
                         auto aid = ctx.RegisterWithSameMailbox(new THullHugeBlobChunkAllocator(HugeKeeperCtx,
-                            State.Pers, {}, slotSize));
+                            State.Pers, {}, slotSize, TColor::BLACK, TPurpose::Maintenance));
                         ActiveActors.Insert(aid, __FILE__, __LINE__, ctx, NKikimrServices::BLOBSTORAGE);
                     }
                     done = false;
@@ -1187,7 +1260,7 @@ LWTRACE_USING(BLOBSTORAGE_PROVIDER);
                 }
             }
 
-            if (done) {
+            if (done && std::all_of(task->Result.begin(), task->Result.end(), [](const TDiskPart& p) { return !p.Empty(); })) {
                 std::vector<bool> isStripe;
                 isStripe.reserve(task->Result.size());
                 for (const TDiskPart& p : task->Result) {
@@ -1196,16 +1269,46 @@ LWTRACE_USING(BLOBSTORAGE_PROVIDER);
                 YDB_LOG_DEBUG_CTX_COMP(ctx, NKikimrServices::BS_HULLHUGE, "THullHugeKeeper TryToFulfillTask",
                     {"VDiskLogPrefix", HugeKeeperCtx->VCtx->VDiskLogPrefix},
                     {"TEvHugeAllocateSlotsResult", FormatList(task->Result)});
-                Send(task->Sender, new TEvHugeAllocateSlotsResult(std::move(task->Result), std::move(isStripe)), 0,
+                Send(task->Sender, NActors::NewEvent<TEvHugeAllocateSlotsResult>(std::move(task->Result), std::move(isStripe)), 0,
                     task->Cookie);
             }
         }
 
-        void ProcessAllocateSlotTasks(ui32 slotSize, const TActorContext& ctx) {
+        void ProcessAllocateSlotTasks(ui32 slotSize, const TActorContext& ctx, bool success, const TAllocation& allocation) {
+            // Compaction asks for its slots as maintenance at BLACK. A refusal of anything stricter -- a USER put that
+            // started the allocator these tasks queued behind -- says nothing about them: they try again, which starts
+            // an allocator of their own.
+            const bool refused = !success && Covers(allocation, TColor::BLACK, TPurpose::Maintenance);
             auto it = SlotSizeToTask.lower_bound(std::make_tuple(slotSize, nullptr));
             while (it != SlotSizeToTask.end() && std::get<0>(*it) == slotSize) {
                 auto node = SlotSizeToTask.extract(it++);
-                TryToFulfillTask(std::get<1>(node.value()), slotSize, ctx);
+                const auto task = std::get<1>(node.value());
+                if (!refused) {
+                    // A task that has to wait again goes back under this slot size, ahead of `it`.
+                    TryToFulfillTask(task, slotSize, ctx);
+                } else {
+                    // A task may hold slots of several sizes. Remove every
+                    // pending entry before releasing any of its partial result.
+                    for (const auto& [size, pending] : task->Pending) {
+                        Y_UNUSED(pending);
+                        SlotSizeToTask.erase(std::make_tuple(size, task));
+                    }
+                    for (const auto& p : task->Result) {
+                        if (!p.Empty()) {
+                            const auto slot = State.Pers->ResolveSlotInFlight(p);
+                            const bool isStripe = State.Pers->IsStripeAddr(p);
+                            State.Pers->FreeBlob(slot.GetDiskPart());
+                            if (!isStripe) {
+                                State.Pers->DeleteChunkSize(slot);
+                            }
+                            Y_VERIFY_S(State.Pers->DeleteSlotInFlight(slot), HugeKeeperCtx->VCtx->VDiskLogPrefix);
+                        }
+                    }
+                    Send(task->Sender, NActors::NewEvent<TEvHugeAllocateSlotsResult>(NKikimrProto::OUT_OF_SPACE), 0, task->Cookie);
+                    // Removing the task's other sizes may have invalidated it.
+                    it = SlotSizeToTask.lower_bound(std::make_tuple(slotSize, nullptr));
+                    FreeChunks(ctx);
+                }
             }
         }
 
@@ -1216,15 +1319,20 @@ LWTRACE_USING(BLOBSTORAGE_PROVIDER);
             TryToFulfillTask(std::make_shared<TAllocateSlotsTask>(ev), 0, ctx);
         }
 
-        void Handle(TEvHugeDropAllocatedSlots::TPtr ev, const TActorContext& /*ctx*/) {
+        void Handle(TEvHugeDropAllocatedSlots::TPtr ev, const TActorContext& ctx) {
             for (const auto& p : ev->Get()->Locations) {
                 // the caller reports what it meant to use, which for an abandoned SST stripe can be less than what was
                 // reserved; the whole reservation has to be released here
                 const NHuge::THugeSlot hugeSlot = State.Pers->ResolveSlotInFlight(p);
+                const bool isStripe = State.Pers->IsStripeAddr(p);
                 State.Pers->FreeBlob(hugeSlot.GetDiskPart());
+                if (!isStripe) {
+                    State.Pers->DeleteChunkSize(hugeSlot);
+                }
                 const bool deleted = State.Pers->DeleteSlotInFlight(hugeSlot);
                 Y_VERIFY_S(deleted, HugeKeeperCtx->VCtx->VDiskLogPrefix);
             }
+            FreeChunks(ctx);
         }
 
         //////////// Event Handlers ////////////////////////////////////
@@ -1244,6 +1352,7 @@ LWTRACE_USING(BLOBSTORAGE_PROVIDER);
                 HFunc(TEvHugePreCompact, Handle)
                 HFunc(TEvHugeLockChunks, Handle)
                 HFunc(TEvHugeStat, Handle)
+                HFunc(TEvHugeSpaceStat, Handle)
                 HFunc(TEvHugeShredNotify, Handle)
                 HFunc(TEvListChunks, Handle)
                 FFunc(TEvBlobStorage::EvHugeQueryForbiddenChunks, HandleQueryForbiddenChunks)

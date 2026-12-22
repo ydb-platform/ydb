@@ -35,7 +35,7 @@ public:
     void PassAway() override;
 
 protected:
-    TString BuildLogPrefix() const override;
+    TStructuredMessage BuildLogPrefix() const override;
 
 private:
     void Queue(TEvPQ::TEvMLPReadRequest::TPtr&);
@@ -95,6 +95,7 @@ private:
     void InitializeDetailedMetrics();
 
     size_t RequiredToFetchMessageCount() const;
+    size_t FifoUnlockedGroupDeficit() const;
     void SendToPQTablet(std::unique_ptr<IEventBase> ev);
 
     void UpdateMetrics();
@@ -126,7 +127,12 @@ private:
 
     std::unique_ptr<TStorage> Storage;
 
-    std::deque<TEvPQ::TEvMLPReadRequest::TPtr> ReadRequestsQueue;
+    struct TReadRequest {
+        TEvPQ::TEvMLPReadRequest::TPtr Ev;
+        TInstant WaitForMessagesStartedAt = TInstant::Max(); // Time of the first empty Storage->Read for this request
+    };
+
+    std::deque<TReadRequest> ReadRequestsQueue;
     std::deque<TEvPQ::TEvMLPCommitRequest::TPtr> CommitRequestsQueue;
     std::deque<TEvPQ::TEvMLPUnlockRequest::TPtr> UnlockRequestsQueue;
     std::deque<TEvPQ::TEvMLPChangeMessageDeadlineRequest::TPtr> ChangeMessageDeadlineRequestsQueue;

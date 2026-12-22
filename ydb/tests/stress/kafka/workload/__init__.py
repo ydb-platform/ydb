@@ -8,6 +8,7 @@ import os
 import textwrap
 import time
 import unittest
+import uuid
 import urllib.request
 import tarfile
 from library.python import resource
@@ -157,6 +158,7 @@ class Workload(unittest.TestCase):
         self.num_workers = num_workers
         self.duration = duration
         self.source_writer = source_writer
+        self.topic_names = []
         self.tmp_dirs = []
         self.archive_path = "https://storage.yandexcloud.net/ydb-ci/kafka/jdk-linux-x86_64.yandex.tgz"
         self.jar_path = "https://storage.yandexcloud.net/ydb-ci/kafka/e2e-kafka-api-tests-1.0-with-parameter-choice.jar"
@@ -216,7 +218,9 @@ class Workload(unittest.TestCase):
                 ("0", "0", False),
             ]
         checkerConsumer = "targetCheckerConsumer"
-        stream_consumers = [f"workload-consumer-{i}" for i in range(len(testOptions))]
+        # Each Kafka Streams application owns offsets and an internal changelog in the database.
+        attempt_id = uuid.uuid4().hex
+        stream_consumers = [f"streams-{attempt_id}-{i}" for i in range(len(testOptions))]
         self.create_topic(
             self.test_topic_path,
             list(dict.fromkeys(
@@ -243,6 +247,7 @@ class Workload(unittest.TestCase):
             for i, parameters in enumerate(testOptions):
                 use_transactions, use_idempotence, _ = parameters
                 targetTopicName = target_topic_names[i]
+                self.topic_names.append(f"{stream_consumers[i]}-state-store-changelog")
                 for j in range(self.num_workers):
                     label = (
                         f"target={targetTopicName}, worker={j}, "
@@ -256,7 +261,7 @@ class Workload(unittest.TestCase):
                         f"streams-store-{i * self.num_workers + j}",
                         self.test_topic_path,
                         targetTopicName,
-                        f"workload-consumer-{i}",
+                        stream_consumers[i],
                         use_transactions,
                         use_idempotence,
                     ], start_new_session=True)))
@@ -281,15 +286,20 @@ class Workload(unittest.TestCase):
             source_count = self.count_messages(messages_info_test)
             print(f"Source topic has {source_count} readable messages")
             print(f"Waiting up to {self.duration} sec for readable target topic messages")
-            messages_info_targets = self.read_messages_from_topics(
-                [
-                    (f"{self.target_topic_path}-{i}", f"{checkerConsumer}-{i}")
-                    for i in range(len(testOptions))
-                ],
-                expected_count=source_count,
-                timeout=self.duration,
-                processes=processes,
-            )
+            try:
+                messages_info_targets = self.read_messages_from_topics(
+                    [
+                        (f"{self.target_topic_path}-{i}", f"{checkerConsumer}-{i}")
+                        for i in range(len(testOptions))
+                    ],
+                    expected_count=source_count,
+                    timeout=self.duration,
+                    processes=processes,
+                )
+            except AssertionError:
+                self.dump_topic_end_offsets(self.test_topic_path)
+                self.dump_consumer_offsets(self.test_topic_path, workloadConsumerName)
+                raise
         finally:
             print("Killing processes")
             if source_process is not None:
@@ -707,6 +717,10 @@ class Workload(unittest.TestCase):
             if total_counts[i] < expected_count
         ]
         if missing:
+            for i, (topic, _) in enumerate(topics):
+                per_partition = {pid: len(msgs) for pid, msgs in messages_info[i].items()}
+                print(f"Read from {topic}: count={total_counts[i]} per_partition={per_partition}")
+                self.dump_topic_end_offsets(topic)
             raise AssertionError(
                 f"Target topics did not expose {expected_count} readable messages each: "
                 + "; ".join(missing)
@@ -752,6 +766,35 @@ class Workload(unittest.TestCase):
             raise AssertionError(f"Cannot parse payload index: {payload[:64]!r}")
         return int(payload[len(marker):end])
 
+    def dump_topic_end_offsets(self, topic):
+        try:
+            description = self.driver.topic_client.describe_topic(topic, include_stats=True)
+            parts = []
+            total = 0
+            for partition in description.partitions:
+                end = partition.partition_stats.partition_end if partition.partition_stats else None
+                parts.append(f"{partition.partition_id}:{end}")
+                if end is not None:
+                    total += end
+            print(f"Topic {topic} end offsets total={total} partitions=[{', '.join(parts)}]")
+        except Exception as error:
+            print(f"Failed to describe {topic}: {error}")
+
+    def dump_consumer_offsets(self, topic, consumer):
+        try:
+            description = self.driver.topic_client.describe_consumer(topic, consumer, include_stats=True)
+            parts = []
+            total = 0
+            for partition in description.partitions:
+                stats = partition.partition_consumer_stats
+                offset = stats.committed_offset if stats else None
+                parts.append(f"{partition.partition_id}:{offset}")
+                if offset is not None:
+                    total += offset
+            print(f"Consumer {consumer} offsets for {topic} total={total} partitions=[{', '.join(parts)}]")
+        except Exception as error:
+            print(f"Failed to describe consumer {consumer} for {topic}: {error}")
+
     def count_messages(self, messages_info):
         return sum(len(messages) for messages in messages_info.values())
 
@@ -766,7 +809,18 @@ class Workload(unittest.TestCase):
             consumers=consumers,
             min_active_partitions=SOURCE_TOPIC_PARTITIONS,
         )
+        self.topic_names.append(topic)
         self.wait_topic_ready(topic, SOURCE_TOPIC_PARTITIONS)
+
+    def drop_topics(self):
+        errors = []
+        for topic in self.topic_names:
+            try:
+                self.driver.topic_client.drop_topic(topic)
+            except ydb.Error as error:
+                errors.append(f"{topic}: {error}")
+        if errors:
+            raise RuntimeError("Failed to drop Kafka topics: " + "; ".join(errors))
 
     def wait_topic_ready(self, topic: str, min_partitions: int, timeout=30):
         deadline = time.time() + timeout

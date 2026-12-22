@@ -12,6 +12,7 @@ TTxSetDown::TTxSetDown(TNodeId nodeId, bool down, TSelf* hive, TActorId source, 
     , Forward(forward)
     , Source(source)
     , Cookie(cookie)
+    , ReasonDetails(TStringBuilder() << "from=" << source)
 {}
 
 TTxType TTxSetDown::GetTxType() const { return NHive::TXTYPE_MON_SET_DOWN; }
@@ -19,13 +20,13 @@ TTxType TTxSetDown::GetTxType() const { return NHive::TXTYPE_MON_SET_DOWN; }
 bool TTxSetDown::SetDown(NIceDb::TNiceDb& db) {
     TNodeInfo* node = Self->FindNode(NodeId);
     if (node != nullptr) {
-        node->SetDown(Down);
+        node->SetDown(Down, Reason, ReasonDetails);
         db.Table<Schema::Node>().Key(NodeId).Update<Schema::Node::Down, Schema::Node::BecomeUpOnRestart>(Down, false);
         if (Forward) {
             auto tenantHive = Self->GetPipeToTenantHive(node);
             if (tenantHive) {
-                SideEffects.Callback([source = Source, tablet = *tenantHive, node = NodeId, down = Down] {
-                    NTabletPipe::SendData(source, tablet, new TEvHive::TEvSetDown(node, down));
+                SideEffects.Callback([source = Source, tablet = *tenantHive, node = NodeId, down = Down, cookie = Cookie] {
+                    NTabletPipe::SendData(source, tablet, new TEvHive::TEvSetDown(node, down), cookie);
                 });
             } else {
                 SideEffects.Send(Source, new TEvHive::TEvSetDownReply(), 0, Cookie);
@@ -50,7 +51,7 @@ bool TTxSetDown::Execute(TTransactionContext& txc, const TActorContext&) {
     if (!SetDown(db)) {
         auto reply = std::make_unique<TEvHive::TEvSetDownReply>();
         reply->Record.SetStatus(NKikimrProto::ERROR);
-        SideEffects.Send(Source, reply.release());
+        SideEffects.Send(Source, reply.release(), 0, Cookie);
     }
     return true;
 }

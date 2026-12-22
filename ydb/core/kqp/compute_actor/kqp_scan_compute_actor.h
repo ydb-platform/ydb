@@ -2,9 +2,9 @@
 
 #include "kqp_scan_common.h"
 #include "kqp_scan_events.h"
+#include "kqp_schedulable_compute_actor.h"
 
 #include <ydb/core/kqp/runtime/kqp_scan_data.h>
-#include <ydb/core/kqp/runtime/scheduler/kqp_compute_actor.h>
 #include <ydb/library/yql/dq/actors/compute/dq_compute_actor_async_io.h>
 #include <ydb/library/yql/dq/actors/compute/dq_compute_actor.h>
 #include <ydb/services/udf_store/wasm/query_compartment_scope.h>
@@ -39,6 +39,7 @@ private:
             return MultiHash(
                 lock.GetLockId(),
                 lock.GetDataShard(),
+                lock.GetCreatedOn(),
                 lock.GetSchemeShard(),
                 lock.GetPathId(),
                 lock.GetGeneration(),
@@ -51,6 +52,7 @@ private:
         bool operator()(const NKikimrDataEvents::TLock& lhs, const NKikimrDataEvents::TLock& rhs) {
             return lhs.GetLockId() == rhs.GetLockId()
                 && lhs.GetDataShard() == rhs.GetDataShard()
+                && lhs.GetCreatedOn() == rhs.GetCreatedOn()
                 && lhs.GetSchemeShard() == rhs.GetSchemeShard()
                 && lhs.GetPathId() == rhs.GetPathId()
                 && lhs.GetGeneration() == rhs.GetGeneration()
@@ -80,7 +82,8 @@ public:
     TKqpScanComputeActor(NScheduler::TSchedulableOptions schedulableOptions, const TActorId& executerId, ui64 txId,
         NYql::NDqProto::TDqTask* task, NYql::NDq::IDqAsyncIoFactory::TPtr asyncIoFactory,
         const NYql::NDq::TComputeRuntimeSettings& settings, const NYql::NDq::TComputeMemoryLimits& memoryLimits, NWilson::TTraceId traceId,
-        TIntrusivePtr<NActors::TProtoArenaHolder> arena, EBlockTrackingMode mode);
+        TIntrusivePtr<NActors::TProtoArenaHolder> arena, EBlockTrackingMode mode,
+        TIntrusiveConstPtr<NACLib::TUserToken> userToken, const TString& database);
 
     ~TKqpScanComputeActor();
 

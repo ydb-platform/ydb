@@ -66,6 +66,17 @@ void FillSetColumnConstraint(
     TSchemeShard* self)
 {
     proto.SetId(ui64(operationInfo.Id));
+    if (operationInfo.IsCancelled) {
+        auto* issue = proto.AddIssues();
+        issue->set_message(operationInfo.CancellationReason);
+        issue->set_issue_code(0);
+        issue->set_severity(NYql::TSeverityIds::S_ERROR);
+    }
+    if (operationInfo.GetIssue()) {
+        auto* issue = proto.AddIssues();
+        issue->set_message(operationInfo.GetIssue());
+        issue->set_severity(NYql::TSeverityIds::S_ERROR);
+    }
 
     if (operationInfo.UserSID) {
         proto.SetUserSID(*operationInfo.UserSID);
@@ -84,7 +95,7 @@ void FillSetColumnConstraint(
         // Validation found NULL values (or hit an internal error) in the column(s)
         // being altered. This is distinct from an explicit user cancellation.
         proto.SetState(ProtoState::STATE_REJECTED);
-    } else if (operationInfo.IsCancelled) {
+    } else if (operationInfo.IsCancelled && operationInfo.IsFinished()) {
         // Operation was cancelled by an explicit user request.
         proto.SetState(ProtoState::STATE_CANCELLED);
     } else {
@@ -125,7 +136,9 @@ void TSchemeShard::PersistCreateSetColumnConstraint(NIceDb::TNiceDb& db, const T
         NIceDb::TUpdate<Schema::SetColumnConstraint::SerializedColumnNames>(serializedColumnNames),
         NIceDb::TUpdate<Schema::SetColumnConstraint::ValidationFailed>(operationInfo.ValidationFailed),
         NIceDb::TUpdate<Schema::SetColumnConstraint::OperationState>(ui32(operationInfo.OperationState)),
-        NIceDb::TUpdate<Schema::SetColumnConstraint::StartTime>(operationInfo.StartTime.Seconds())
+        NIceDb::TUpdate<Schema::SetColumnConstraint::StartTime>(operationInfo.StartTime.Seconds()),
+        NIceDb::TUpdate<Schema::SetColumnConstraint::DomainOwnerId>(operationInfo.DomainPathId.OwnerId),
+        NIceDb::TUpdate<Schema::SetColumnConstraint::DomainLocalId>(operationInfo.DomainPathId.LocalPathId)
     );
     if (operationInfo.UserSID) {
         db.Table<Schema::SetColumnConstraint>().Key(ui64(operationInfo.Id)).Update(

@@ -16,6 +16,7 @@
 #include <ydb/core/ydb_convert/column_families.h>
 #include <ydb/core/ydb_convert/table_description.h>
 #include <ydb/core/ydb_convert/table_profiles.h>
+#include <ydb/core/ydb_convert/tiers.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::GRPC_PROXY
 
@@ -109,6 +110,12 @@ private:
     bool MakeCreateColumnTable(const Ydb::Table::CreateTableRequest& req, const TString& tableName,
                             NKikimrSchemeOp::TModifyScheme& schemaProto,
                             StatusIds::StatusCode& code, NYql::TIssues& issues) {
+        if (req.tiers_size()) {
+            code = StatusIds::BAD_REQUEST;
+            issues.AddIssue(NYql::TIssue("TIER is not supported for column tables"));
+            return false;
+        }
+
         schemaProto.SetOperationType(NKikimrSchemeOp::EOperationType::ESchemeOpCreateColumnTable);
         auto tableDesc = schemaProto.MutableCreateColumnTable();
         tableDesc->SetName(tableName);
@@ -330,6 +337,7 @@ private:
                 case Ydb::Table::TableIndex::kGlobalAsyncIndex:
                 case Ydb::Table::TableIndex::kGlobalUniqueIndex:
                 case Ydb::Table::TableIndex::kGlobalVectorKmeansTreeIndex:
+                case Ydb::Table::TableIndex::kGlobalHnswIndex:
                 case Ydb::Table::TableIndex::kGlobalFulltextPlainIndex:
                 case Ydb::Table::TableIndex::kGlobalFulltextRelevanceIndex:
                 case Ydb::Table::TableIndex::kGlobalJsonIndex:
@@ -347,10 +355,17 @@ private:
     }
 
     void SendProposeRequest(const TActorContext &ctx) {
-        const auto req = GetProtoRequest();
+        const auto* req = GetProtoRequest();
+        Ydb::Table::CreateTableRequest requestWithNormalizedPaths;
+        if (req->has_ttl_settings() && req->ttl_settings().has_tiered_ttl()) {
+            requestWithNormalizedPaths.CopyFrom(*req);
+            NormalizeTtlStoragePaths(*requestWithNormalizedPaths.mutable_ttl_settings(), *Request_);
+            req = &requestWithNormalizedPaths;
+        }
+
         std::pair<TString, TString> pathPair;
         try {
-            pathPair = SplitPath(Request_->GetDatabaseName(), req->path());
+            pathPair = SplitPath(Request_->GetDatabaseName(), Request_->NormalizePath(req->path()));
         } catch (const std::exception& ex) {
             Request_->RaiseIssue(NYql::ExceptionToIssue(ex));
             return Reply(StatusIds::BAD_REQUEST, ctx);
@@ -449,6 +464,12 @@ private:
             return Reply(code, issues, ctx);
         }
 
+        if (!ApplyCreateTableTierSettings(*req, tableDesc->MutablePartitionConfig(), &code, &error)) {
+            NYql::TIssues issues;
+            issues.AddIssue(NYql::TIssue(error));
+            return Reply(code, issues, ctx);
+        }
+
         TColumnFamilyManager families(tableDesc->MutablePartitionConfig());
 
         // Apply storage settings to the default column family
@@ -472,12 +493,6 @@ private:
                 issues.AddIssue(NYql::TIssue(error));
                 return Reply(code, issues, ctx);
             }
-        }
-
-        if (families.Modified && !families.ValidateColumnFamilies(&code, &error)) {
-            NYql::TIssues issues;
-            issues.AddIssue(NYql::TIssue(error));
-            return Reply(code, issues, ctx);
         }
 
         // Attributes

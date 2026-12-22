@@ -10,6 +10,7 @@
 #include <ydb/core/util/wilson.h>
 
 #include <ydb/library/wilson_ids/wilson.h>
+#include <yql/essentials/public/issue/protos/issue_id.pb.h>
 #include <yql/essentials/public/issue/yql_issue_message.h>
 #include <yql/essentials/public/issue/yql_issue.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/resources/ydb_resources.h>
@@ -31,8 +32,11 @@ using TEvCreateSessionTableRequest = TGrpcRequestOperationCall<Ydb::Table::Creat
 using TEvDeleteSessionTableRequest = TGrpcRequestOperationCall<Ydb::Table::DeleteSessionRequest,
     Ydb::Table::DeleteSessionResponse>;
 
-using TEvDeleteSessionQueryRequest = TGrpcRequestOperationCall<Ydb::Query::DeleteSessionRequest,
+using TEvDeleteSessionQueryRequest = TGrpcRequestNoOperationCall<Ydb::Query::DeleteSessionRequest,
     Ydb::Query::DeleteSessionResponse>;
+
+using TEvCreateSessionQueryRequest = TGrpcRequestNoOperationCall<Ydb::Query::CreateSessionRequest,
+    Ydb::Query::CreateSessionResponse>;
 
 class TCreateSessionRPC : public TActorBootstrapped<TCreateSessionRPC> {
 public:
@@ -123,8 +127,10 @@ private:
     void Handle(NKqp::TEvKqp::TEvCreateSessionResponse::TPtr& ev, const TActorContext& ctx) {
         const auto& record = ev->Get()->Record;
         if (record.GetResourceExhausted()) {
-            auto responseCode = grpc::StatusCode::RESOURCE_EXHAUSTED;
-            Request->ReplyWithRpcStatus(responseCode, record.GetError());
+            Request->ReplyWithRpcError(grpc::StatusCode::RESOURCE_EXHAUSTED, record.GetError(), {
+                .IssueCode = NYql::TIssuesIds::KIKIMR_TEMPORARILY_UNAVAILABLE,
+                .MinimalRetryDelay = TDuration::Seconds(1),
+            });
             Span.EndError("Resource exhausted");
             Die(ctx);
             return;
@@ -293,6 +299,11 @@ IActor* TEvCreateSessionTableRequest::CreateRpcActor(NKikimr::NGRpcService::IReq
     return TCreateSessionTableService::New(msg);
 }
 
+template<>
+IActor* TEvCreateSessionQueryRequest::CreateRpcActor(NKikimr::NGRpcService::IRequestNoOpCtx* msg) {
+    return TCreateSessionQueryService::New(msg);
+}
+
 void DoDeleteSessionRequest(std::unique_ptr<IRequestOpCtx> p, const IFacilityProvider& provider) {
     provider.RegisterActor(TDeleteSessionTableService::New(p.release()));
 }
@@ -300,6 +311,11 @@ void DoDeleteSessionRequest(std::unique_ptr<IRequestOpCtx> p, const IFacilityPro
 template<>
 IActor* TEvDeleteSessionTableRequest::CreateRpcActor(NKikimr::NGRpcService::IRequestOpCtx* msg) {
     return TDeleteSessionTableService::New(msg);
+}
+
+template<>
+IActor* TEvDeleteSessionQueryRequest::CreateRpcActor(NKikimr::NGRpcService::IRequestNoOpCtx* msg) {
+    return TDeleteSessionQueryService::New(msg);
 }
 
 namespace NQuery {

@@ -5,6 +5,7 @@
 #include "simdjson/arm64/base.h"
 #include "simdjson/arm64/bitmanipulation.h"
 #include "simdjson/internal/simdprune_tables.h"
+#include "simdjson/internal/partial_load.h"
 #endif // SIMDJSON_CONDITIONAL_INCLUDE
 
 namespace simdjson {
@@ -117,6 +118,9 @@ namespace {
     simdjson_inline simd8() : simd8(vdupq_n_u8(0)) {}
     // Splat constructor
     simdjson_inline simd8(bool _value) : simd8(splat(_value)) {}
+    // base_u8's operator~ xors with 0xFFu, which simd8<bool> only accepts by
+    // narrowing it to bool (MSVC C4305). Every other kernel overrides it too.
+    simdjson_inline simd8<bool> operator~() const { return *this ^ true; }
 
     // We return uint32_t instead of uint16_t because that seems to be more efficient for most
     // purposes (cutting it down to uint16_t costs performance in some compilers).
@@ -140,6 +144,7 @@ namespace {
       return vget_lane_u64(
           vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(*this), 4)), 0);
     }
+    // Integer umaxv, not a float compare: flush-to-zero would treat a denormal as zero.
     simdjson_inline bool any() const { return vmaxvq_u32(vreinterpretq_u32_u8(*this)) != 0; }
   };
 
@@ -149,6 +154,26 @@ namespace {
     static simdjson_inline uint8x16_t splat(uint8_t _value) { return vmovq_n_u8(_value); }
     static simdjson_inline uint8x16_t zero() { return vdupq_n_u8(0); }
     static simdjson_inline uint8x16_t load(const uint8_t* values) { return vld1q_u8(values); }
+    // The n < 16 bytes at ptr followed by fill bytes. Reads no byte outside [begin, ptr + n).
+    static simdjson_inline uint8x16_t load_partial(const uint8_t *ptr, size_t n, const uint8_t *begin, uint8_t fill) {
+      if (size_t(ptr - begin) + n >= 16) {
+        const uint8x16_t window = vld1q_u8(ptr + n - 16);
+        const uint8x16_t shuffle = vld1q_u8(internal::shift_tail_mask + 16 - n);
+        // vqtbl1q_u8 zeroes the bytes whose index is out of range.
+        const uint8x16_t filler = vandq_u8(vcgeq_u8(shuffle, vdupq_n_u8(16)), vdupq_n_u8(fill));
+        return vorrq_u8(vqtbl1q_u8(window, shuffle), filler);
+      }
+#if SIMDJSON_IS_BIG_ENDIAN
+      uint8_t block[16];
+      std::memset(block, fill, 16);
+      std::memcpy(block, ptr, n);
+      return vld1q_u8(block);
+#else
+      uint64_t lo, hi;
+      internal::load_small_words(ptr, n, fill, lo, hi);
+      return vcombine_u8(vcreate_u8(lo), vcreate_u8(hi));
+#endif
+    }
 
     simdjson_inline simd8(const uint8x16_t _value) : base_u8<uint8_t>(_value) {}
     // Zero constructor
@@ -215,9 +240,15 @@ namespace {
     simdjson_inline simd8<uint8_t> lt_bits(const simd8<uint8_t> other) const { return simd8<uint8_t>(*this < other); }
 
     // Bit-specific operations
+    simdjson_inline simd8<bool> bits_not_set() const { return *this == uint8_t(0); }
+    simdjson_inline simd8<bool> bits_not_set(simd8<uint8_t> bits) const { return ~any_bits_set(bits); }
+    simdjson_inline simd8<bool> any_bits_set() const { return ~this->bits_not_set(); }
     simdjson_inline simd8<bool> any_bits_set(simd8<uint8_t> bits) const { return vtstq_u8(*this, bits); }
+    simdjson_inline bool bits_not_set_anywhere() const { return !any_bits_set_anywhere(); }
     simdjson_inline bool any_bits_set_anywhere() const { return vmaxvq_u32(vreinterpretq_u32_u8(*this)) != 0; }
+    simdjson_inline bool bits_not_set_anywhere(simd8<uint8_t> bits) const { return !any_bits_set_anywhere(bits); }
     simdjson_inline bool any_bits_set_anywhere(simd8<uint8_t> bits) const { return (*this & bits).any_bits_set_anywhere(); }
+    simdjson_inline bool is_ascii() const { return bits_not_set_anywhere(uint8_t(0x80)); }
     template<int N>
     simdjson_inline simd8<uint8_t> shr() const { return vshrq_n_u8(*this, N); }
     template<int N>

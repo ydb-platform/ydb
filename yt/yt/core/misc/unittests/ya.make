@@ -13,6 +13,7 @@ SRCS(
     async_slru_cache_ut.cpp
     atomic_ptr_ut.cpp
     backoff_strategy_ut.cpp
+    backtrace_ut.cpp
     bit_packed_integer_vector_ut.cpp
     bitmap_ut.cpp
     boolean_formula_ut.cpp
@@ -47,12 +48,14 @@ SRCS(
     lock_free_hash_table_ut.cpp
     lru_cache_ut.cpp
     maybe_inf_ut.cpp
+    mex_set_ut.cpp
     moving_average_ut.cpp
     mpsc_fair_share_queue_ut.cpp
     mpsc_queue_ut.cpp
     mpsc_stack_ut.cpp
     pattern_formatter_ut.cpp
     persistent_queue_ut.cpp
+    object_pool_ut.cpp
     pool_allocator_ut.cpp
     proc_ut.cpp
     random_ut.cpp

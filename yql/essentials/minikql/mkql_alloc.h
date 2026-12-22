@@ -4,23 +4,57 @@
 #include "mkql_mem_info.h"
 
 #include <yql/essentials/core/pg_settings/guc_settings.h>
-#include <yql/essentials/public/udf/sanitizer_utils.h>
+#include <yql/essentials/public/mkql_alloc/allocator_api.h>
+#include <yql/essentials/public/udf/sanitizer_utils/sanitizer_utils.h>
 #include <yql/essentials/parser/pg_wrapper/interface/context.h>
 #include <yql/essentials/public/udf/udf_allocator.h>
 #include <yql/essentials/public/udf/udf_value.h>
+#ifndef MKQL_DISABLE_UDF_SERVICE_DISPATCH
+    #include <yql/essentials/public/udf/service/dispatch/udf_service_dispatch.h>
+#endif
+
+#include <contrib/libs/apache/arrow/cpp/src/arrow/memory_pool.h>
 
 #include <util/string/builder.h>
 #include <util/system/align.h>
 #include <util/system/defaults.h>
 #include <util/system/tls.h>
+#include <util/system/unaligned_mem.h>
 #include <util/generic/scope.h>
 
 #include <unordered_map>
 #include <atomic>
 #include <memory>
+#include <cstddef>
 #include <source_location>
+#include <type_traits>
+
+namespace NKikimr {
+
+void SetArrowAllocator(arrow::MemoryPool* allocator);
+arrow::MemoryPool* GetArrowAllocator();
+
+} // namespace NKikimr
 
 namespace NKikimr::NMiniKQL {
+
+#define MKQL_ALLOCATOR_MODE_RUNTIME 0
+#define MKQL_ALLOCATOR_MODE_NATIVE_ONLY 1
+#define MKQL_ALLOCATOR_MODE_API_ONLY 2
+
+// Must agree across the runtime and its consumers.
+#ifndef MKQL_ALLOCATOR_MODE
+    #ifdef MKQL_DISABLE_UDF_SERVICE_DISPATCH
+        #define MKQL_ALLOCATOR_MODE MKQL_ALLOCATOR_MODE_NATIVE_ONLY
+    #else
+        #define MKQL_ALLOCATOR_MODE MKQL_ALLOCATOR_MODE_RUNTIME
+    #endif
+#endif
+// NOLINTBEGIN(misc-redundant-expression): the configured macro must match one of the supported modes.
+static_assert(MKQL_ALLOCATOR_MODE == MKQL_ALLOCATOR_MODE_RUNTIME ||
+              MKQL_ALLOCATOR_MODE == MKQL_ALLOCATOR_MODE_NATIVE_ONLY ||
+              MKQL_ALLOCATOR_MODE == MKQL_ALLOCATOR_MODE_API_ONLY);
+// NOLINTEND(misc-redundant-expression)
 
 const ui64 MKQL_ALIGNMENT = 16;
 
@@ -41,6 +75,10 @@ enum class EMemorySubPool: TMemorySubPoolIdx {
     Count
 };
 
+static_assert(static_cast<ui32>(EMemorySubPool::Default) == static_cast<ui32>(EAllocatorPoolV1::Default));
+static_assert(static_cast<ui32>(EMemorySubPool::Temporary) == static_cast<ui32>(EAllocatorPoolV1::Temporary));
+static_assert(static_cast<ui32>(EMemorySubPool::Count) == 2);
+
 constexpr ui32 MaxPageUserData = TAlignedPagePool::POOL_PAGE_SIZE - sizeof(TAllocPageHeader);
 
 static_assert(sizeof(TAllocPageHeader) % MKQL_ALIGNMENT == 0, "Incorrect size of header");
@@ -59,6 +97,7 @@ struct TAllocLocation {
         return 0;
     }
 
+    // NOLINTNEXTLINE(readability-identifier-naming): std::source_location compatibility.
     static TAllocLocation current() {
         return {};
     }
@@ -66,28 +105,73 @@ struct TAllocLocation {
 #endif
 
 struct TAllocState: public TAlignedPagePool {
-    struct TListEntry {
-        TListEntry* Left = nullptr;
-        TListEntry* Right = nullptr;
+    const TAllocatorApiV1 AllocatorApi;
 
-        void Link(TListEntry* root) noexcept;
+    bool UsesAllocatorApi() const noexcept {
+#if MKQL_ALLOCATOR_MODE == MKQL_ALLOCATOR_MODE_NATIVE_ONLY
+        return false;
+#elif MKQL_ALLOCATOR_MODE == MKQL_ALLOCATOR_MODE_API_ONLY
+        return true;
+#else
+        return AllocatorApi.Allocate != nullptr;
+#endif
+    }
+    template <bool TagLeft>
+    class TListEntryImpl {
+    public:
+        // PG headers share the left-link word with a pointer-aligned boxed vptr.
+        static constexpr uintptr_t PointerTag = 1;
+
+        static bool IsTagged(const void* memory) noexcept
+            requires(TagLeft)
+        {
+            static_assert(offsetof(TListEntryImpl, Left_) == 0);
+            return ReadUnaligned<uintptr_t>(memory) & PointerTag;
+        }
+        TListEntryImpl* GetLeft() const noexcept {
+            if constexpr (TagLeft) {
+                return reinterpret_cast<TListEntryImpl*>(Left_ & ~PointerTag);
+            } else {
+                return Left_;
+            }
+        }
+        TListEntryImpl* GetRight() const noexcept {
+            return Right_;
+        }
+        void Link(TListEntryImpl* root) noexcept;
         void Unlink() noexcept;
         void InitLinks() noexcept {
-            Left = Right = this;
+            SetLeft(this);
+            Right_ = this;
         }
         void Clear() noexcept {
-            Left = Right = nullptr;
+            SetLeft(nullptr);
+            Right_ = nullptr;
         }
         bool IsUnlinked() const noexcept {
-            return !Left && !Right;
+            return !GetLeft() && !Right_;
         }
+
+    private:
+        void SetLeft(TListEntryImpl* entry) noexcept {
+            if constexpr (TagLeft) {
+                Left_ = reinterpret_cast<uintptr_t>(entry) | PointerTag;
+            } else {
+                Left_ = entry;
+            }
+        }
+
+        std::conditional_t<TagLeft, uintptr_t, TListEntryImpl*> Left_ = {};
+        TListEntryImpl* Right_ = nullptr;
     };
 
+    using TListEntry = TListEntryImpl<false>;
+    using TPAllocListEntry = TListEntryImpl<true>;
+
 #ifndef NDEBUG
-    TIntrusivePtr<TMemoryUsageInfo> DefaultMemInfo;
-    std::unordered_map<TMemoryUsageInfo*, TIntrusivePtr<TMemoryUsageInfo>> ActiveMemInfo;
+    TIntrusivePtr<TMemoryUsageHolder> DefaultMemInfo;
+    std::unordered_map<TMemoryUsageHolder*, TIntrusivePtr<TMemoryUsageHolder>> ActiveMemInfo;
 #endif
-    bool SupportsSizedAllocators = false;
 
     using TCurrentPages = std::array<TAllocPageHeader*, (TMemorySubPoolIdx)EMemorySubPool::Count>;
 
@@ -96,12 +180,13 @@ struct TAllocState: public TAlignedPagePool {
 
     std::array<TAllocPageHeader*, (TMemorySubPoolIdx)EMemorySubPool::Count> CurrentPages = EmptyCurrentPages;
     TListEntry OffloadedBlocksRoot;
-    TListEntry GlobalPAllocList;
-    TListEntry* CurrentPAllocList;
+    TPAllocListEntry GlobalPAllocList;
+    TPAllocListEntry* CurrentPAllocList;
     TListEntry ArrowBlocksRoot;
     TMkqlArrowHeader* CurrentArrowPages = nullptr; // page arena for small arrow allocations
     std::unordered_set<const void*> ArrowBuffers;
     bool EnableArrowTracking = true;
+    bool EnablePgExtensions = true;
 
     void* MainContext = nullptr;
     void* CurrentContext = nullptr;
@@ -120,11 +205,12 @@ struct TAllocState: public TAlignedPagePool {
         return &Root;
     }
 
-    explicit TAllocState(const TSourceLocation& location, const TAlignedPagePoolCounters& counters, bool supportsSizedAllocators);
+    explicit TAllocState(const TSourceLocation& location, const TAlignedPagePoolCounters& counters,
+                         const TAllocatorApiV1* allocatorApi = nullptr);
     void KillAllBoxed();
     void InvalidateMemInfo();
     Y_NO_SANITIZE("address") Y_NO_SANITIZE("memory") size_t GetDeallocatedInPages() const;
-    static void CleanupPAllocList(TListEntry* root);
+    static void CleanupPAllocList(TPAllocListEntry* root);
     static void CleanupArrowList(TListEntry* root);
 
     void LockObject(::NKikimr::NUdf::TUnboxedValuePod value);
@@ -132,6 +218,20 @@ struct TAllocState: public TAlignedPagePool {
 };
 
 extern Y_POD_THREAD(TAllocState*) TlsAllocState;
+
+class TScopedAlloc;
+
+struct TAllocatorFunctions {
+    decltype(TAllocatorApiV1::Allocate) Allocate;
+    decltype(TAllocatorApiV1::Free) Free;
+};
+
+extern TAllocatorFunctions ExternalAllocatorFunctions;
+void InitializeAllocatorApi(const TAllocatorApiV1& allocatorApi);
+void ValidateAllocatorService(const TAllocatorApiV1& allocatorApi);
+TScopedAlloc* GetNativeAllocator(const TAllocatorApiV1& allocatorApi) noexcept;
+TAllocatorApiV1 MakeAllocatorApi();
+TAllocatorApiV1 MakeAllocatorApi(TScopedAlloc& allocator);
 
 class TPAllocScope {
 public:
@@ -165,12 +265,19 @@ public:
     }
 
 private:
-    TAllocState::TListEntry PAllocList_;
-    TAllocState::TListEntry* Prev_ = nullptr;
+    TAllocState::TPAllocListEntry PAllocList_;
+    TAllocState::TPAllocListEntry* Prev_ = nullptr;
 };
 
-// TListEntry and IBoxedValue use the same place
-static_assert(sizeof(NUdf::IBoxedValue) == sizeof(TAllocState::TListEntry));
+static_assert(sizeof(TAllocState::TListEntry) == 2 * sizeof(void*));
+static_assert(alignof(TAllocState::TListEntry) == alignof(void*));
+static_assert(std::is_standard_layout_v<TAllocState::TListEntry>);
+static_assert(sizeof(TAllocState::TPAllocListEntry) == sizeof(TAllocState::TListEntry));
+static_assert(alignof(TAllocState::TPAllocListEntry) == alignof(TAllocState::TListEntry));
+static_assert(std::is_standard_layout_v<TAllocState::TPAllocListEntry>);
+static_assert(alignof(TAllocState::TPAllocListEntry) > TAllocState::TPAllocListEntry::PointerTag);
+// TPAllocListEntry and IBoxedValue use the same place.
+static_assert(sizeof(NUdf::IBoxedValue) == sizeof(TAllocState::TPAllocListEntry));
 
 class TBoxedValueWithFree: public NUdf::TBoxedValueBase {
 public:
@@ -179,32 +286,47 @@ public:
 
 struct TMkqlPAllocHeader {
     union {
-        TAllocState::TListEntry Entry;
+        TAllocState::TPAllocListEntry Entry;
         TBoxedValueWithFree Boxed;
     } U;
 
     size_t Size;
     ui64 Self; // should be placed right before pointer to allocated area, see GetMemoryChunkContext
+
+    bool IsBoxed() const noexcept {
+        return !decltype(U.Entry)::IsTagged(&U);
+    }
 };
 
 static_assert(sizeof(TMkqlPAllocHeader) ==
                   sizeof(size_t) +
-                      sizeof(TAllocState::TListEntry) +
+                      sizeof(TAllocState::TPAllocListEntry) +
                       sizeof(void*), "Padding is not allowed");
+static_assert(offsetof(TMkqlPAllocHeader, Size) == sizeof(TAllocState::TPAllocListEntry));
+static_assert(offsetof(TMkqlPAllocHeader, Self) == sizeof(TMkqlPAllocHeader) - sizeof(ui64));
 
 constexpr size_t ArrowAlignment = 64;
+
+enum class EMkqlArrowPageKind: ui8 {
+    ArenaPage = 0xA1,
+    MkqlPoolBlock = 0xB2,
+    DefaultPoolBlock = 0xC3,
+};
+
 struct TMkqlArrowHeader {
     TAllocState::TListEntry Entry;
     ui64 Size;
     ui64 Offset;
     std::atomic<ui64> UseCount;
+    EMkqlArrowPageKind Kind;
     std::array<
         char,
         ArrowAlignment -
             sizeof(TAllocState::TListEntry) -
             sizeof(ui64) -
             sizeof(ui64) -
-            sizeof(std::atomic<ui64>)>
+            sizeof(std::atomic<ui64>) -
+            sizeof(EMkqlArrowPageKind)>
         Padding;
 };
 
@@ -213,19 +335,22 @@ static_assert(sizeof(TMkqlArrowHeader) == ArrowAlignment);
 class TScopedAlloc {
 public:
     explicit TScopedAlloc(const TSourceLocation& location,
-                          const TAlignedPagePoolCounters& counters = TAlignedPagePoolCounters(), bool supportsSizedAllocators = false, bool initiallyAcquired = true)
-        : InitiallyAcquired_(initiallyAcquired)
-        , MyState_(location, counters, supportsSizedAllocators)
+                          const TAlignedPagePoolCounters& counters = TAlignedPagePoolCounters(), bool initiallyAcquired = true)
+        : TScopedAlloc(location, counters, initiallyAcquired, /*allocatorApi=*/nullptr)
     {
-        MyState_.MainContext = PgInitializeMainContext();
-        if (InitiallyAcquired_) {
-            Acquire();
-        }
+    }
+
+    // The table is copied. Context must outlive this scope; allocation callbacks
+    // must outlive its values and use the provider's currently attached allocator.
+    TScopedAlloc(const TSourceLocation& location, const TAllocatorApiV1& allocatorApi,
+                 const TAlignedPagePoolCounters& counters = TAlignedPagePoolCounters(), bool initiallyAcquired = true)
+        : TScopedAlloc(location, counters, initiallyAcquired, &allocatorApi)
+    {
     }
 
     ~TScopedAlloc()
     {
-        if (!InitiallyAcquired_) {
+        if (!IsAttached()) {
             Acquire();
         }
         MyState_.KillAllBoxed();
@@ -239,6 +364,10 @@ public:
 
     void Acquire();
     void Release();
+
+    void SetPgExtensionsEnabled(bool enabled) {
+        MyState_.EnablePgExtensions = enabled;
+    }
 
     size_t GetUsed() const {
         return MyState_.GetUsed();
@@ -274,6 +403,10 @@ public:
         return AttachedCount_ > 0;
     }
 
+    bool UsesNativeParent() const {
+        return UsesNativeParent_;
+    }
+
     void SetGUCSettings(const TGUCSettings::TPtr& GUCSettings) {
         Acquire();
         PgSetGUCSettings(MyState_.MainContext, GUCSettings);
@@ -285,10 +418,33 @@ public:
     }
 
 private:
+    TScopedAlloc(const TSourceLocation& location, const TAlignedPagePoolCounters& counters,
+                 bool initiallyAcquired, const TAllocatorApiV1* allocatorApi)
+        : InitiallyAcquired_(initiallyAcquired)
+        , MyState_(location, counters, allocatorApi)
+        , UsesNativeParent_(GetNativeAllocator(MyState_.AllocatorApi) != nullptr)
+    {
+        MyState_.MainContext = PgInitializeMainContext();
+        if (InitiallyAcquired_) {
+            try {
+                Acquire();
+            } catch (...) {
+                PgDestroyMainContext(MyState_.MainContext);
+                throw;
+            }
+        }
+    }
+
     const bool InitiallyAcquired_;
     TAllocState MyState_;
+    const bool UsesNativeParent_;
     size_t AttachedCount_ = 0;
     TAllocState* PrevState_ = nullptr;
+#ifndef MKQL_DISABLE_UDF_SERVICE_DISPATCH
+    // This define must agree across MiniKQL and all TScopedAlloc consumers.
+    NYql::NUdf::TUdfSymbolsExchange UdfSymbolsExchange_ = nullptr;
+    const NYql::NUdf::TStaticSymbols* PreviousUdfSymbols_ = nullptr;
+#endif
 };
 
 class TPagedArena {
@@ -347,51 +503,13 @@ private:
 
 void* MKQLAllocSlow(size_t sz, TAllocState* state, EMemorySubPool mPool);
 
-inline void* MKQLAllocFastDeprecated(size_t sz, TAllocState* state, const EMemorySubPool mPool, const TAllocLocation& location = TAllocLocation::current()) {
-#ifdef NDEBUG
-    Y_UNUSED(location);
-#endif
-    Y_DEBUG_ABORT_UNLESS(state);
-
-    if (Y_UNLIKELY(TAllocState::IsDefaultAllocatorUsed())) {
-        auto ret = (TAllocState::TListEntry*)malloc(sizeof(TAllocState::TListEntry) + sz);
-        if (!ret) {
-            // NOLINTNEXTLINE(hicpp-exception-baseclass)
-            throw TMemoryLimitExceededException();
-        }
-
-        ret->Link(&state->OffloadedBlocksRoot);
-#ifndef NDEBUG
-        state->DefaultMemInfo->Take(ret + 1, sz, {location.file_name(), (int)location.line()});
-#endif
-        return ret + 1;
-    }
-
-    auto currPage = state->CurrentPages[(TMemorySubPoolIdx)mPool];
-    if (Y_LIKELY(currPage->Offset + sz <= currPage->Capacity)) {
-        void* ret = (char*)currPage + currPage->Offset;
-        currPage->Offset = AlignUp(currPage->Offset + sz, MKQL_ALIGNMENT);
-        ++currPage->UseCount;
-#ifndef NDEBUG
-        state->DefaultMemInfo->Take(ret, sz, {location.file_name(), (int)location.line()});
-#endif
-        return ret;
-    }
-
-    auto ret = MKQLAllocSlow(sz, state, mPool);
-#ifndef NDEBUG
-    state->DefaultMemInfo->Take(ret, sz, {location.file_name(), (int)location.line()});
-#endif
-    return ret;
-}
-
 inline void* MKQLAllocFastWithSizeImpl(size_t sz, TAllocState* state, const EMemorySubPool mPool, const TAllocLocation& location) {
 #ifdef NDEBUG
     Y_UNUSED(location);
 #endif
     Y_DEBUG_ABORT_UNLESS(state);
 
-    bool useMalloc = (state->SupportsSizedAllocators && sz > MaxPageUserData) || TAllocState::IsDefaultAllocatorUsed();
+    bool useMalloc = sz > MaxPageUserData || IsDefaultAllocatorUsed();
 
     if (Y_UNLIKELY(useMalloc)) {
         state->OffloadAlloc(sizeof(TAllocState::TListEntry) + sz);
@@ -409,7 +527,7 @@ inline void* MKQLAllocFastWithSizeImpl(size_t sz, TAllocState* state, const EMem
     }
 
     auto currPage = state->CurrentPages[(TMemorySubPoolIdx)mPool];
-    if (Y_LIKELY(currPage->Offset + sz <= currPage->Capacity)) {
+    if (Y_LIKELY(currPage->Offset + sz < currPage->Capacity)) {
         void* ret = (char*)currPage + currPage->Offset;
         currPage->Offset = AlignUp(currPage->Offset + sz, MKQL_ALIGNMENT);
         ++currPage->UseCount;
@@ -427,43 +545,20 @@ inline void* MKQLAllocFastWithSizeImpl(size_t sz, TAllocState* state, const EMem
 }
 
 inline void* MKQLAllocFastWithSize(size_t sz, TAllocState* state, const EMemorySubPool mPool, const TAllocLocation& location = TAllocLocation::current()) {
+    if (state->UsesAllocatorApi()) {
+        auto* memory = state->AllocatorApi.Allocate(sz, static_cast<EAllocatorPoolV1>(mPool));
+        if (!memory) {
+            // NOLINTNEXTLINE(hicpp-exception-baseclass): must bypass std::exception handlers in UDFs.
+            throw TMemoryLimitExceededException();
+        }
+        return memory;
+    }
     sz = NYql::NUdf::GetSizeToAlloc(sz);
     void* mem = MKQLAllocFastWithSizeImpl(sz, state, mPool, location);
     return NYql::NUdf::WrapPointerWithRedZones(mem, sz);
 }
 
 void MKQLFreeSlow(TAllocPageHeader* header, TAllocState* state, EMemorySubPool mPool) noexcept;
-
-inline void MKQLFreeDeprecated(const void* mem, const EMemorySubPool mPool) noexcept {
-    if (!mem) {
-        return;
-    }
-
-#ifndef NDEBUG
-    TlsAllocState->DefaultMemInfo->Return(mem);
-#endif
-
-    if (Y_UNLIKELY(TAllocState::IsDefaultAllocatorUsed())) {
-        TAllocState* state = TlsAllocState;
-        Y_DEBUG_ABORT_UNLESS(state);
-
-        auto entry = (TAllocState::TListEntry*)(mem)-1;
-        entry->Unlink();
-        free(entry);
-        return;
-    }
-
-    TAllocPageHeader* header = (TAllocPageHeader*)TAllocState::GetPageStart(mem);
-    Y_DEBUG_ABORT_UNLESS(header->MyAlloc == TlsAllocState, "%s", (TStringBuilder() << "wrong allocator was used; "
-                                                                                      "allocated with: "
-                                                                                   << header->MyAlloc->GetDebugInfo() << " freed with: " << TlsAllocState->GetDebugInfo())
-                                                                     .data());
-    if (Y_LIKELY(--header->UseCount != 0)) {
-        return;
-    }
-
-    MKQLFreeSlow(header, TlsAllocState, mPool);
-}
 
 inline void MKQLFreeFastWithSizeImpl(const void* mem, size_t sz, TAllocState* state, const EMemorySubPool mPool) noexcept {
     if (!mem) {
@@ -475,7 +570,7 @@ inline void MKQLFreeFastWithSizeImpl(const void* mem, size_t sz, TAllocState* st
     state->DefaultMemInfo->Return(mem, sz);
 #endif
 
-    bool useFree = (state->SupportsSizedAllocators && sz > MaxPageUserData) || TAllocState::IsDefaultAllocatorUsed();
+    bool useFree = sz > MaxPageUserData || IsDefaultAllocatorUsed();
 
     if (Y_UNLIKELY(useFree)) {
         auto entry = (TAllocState::TListEntry*)(mem)-1;
@@ -499,20 +594,46 @@ inline void MKQLFreeFastWithSizeImpl(const void* mem, size_t sz, TAllocState* st
 }
 
 inline void MKQLFreeFastWithSize(const void* mem, size_t sz, TAllocState* state, const EMemorySubPool mPool) noexcept {
+    if (!mem) {
+        return;
+    }
+    if (state->UsesAllocatorApi()) {
+        state->AllocatorApi.Free(mem, sz, static_cast<EAllocatorPoolV1>(mPool));
+        return;
+    }
     mem = NYql::NUdf::UnwrapPointerWithRedZones(mem, sz);
     sz = NYql::NUdf::GetSizeToAlloc(sz);
     MKQLFreeFastWithSizeImpl(mem, sz, state, mPool);
 }
 
-inline void* MKQLAllocDeprecated(size_t sz, const EMemorySubPool mPool) {
-    return MKQLAllocFastDeprecated(sz, TlsAllocState, mPool);
-}
-
 inline void* MKQLAllocWithSize(size_t sz, const EMemorySubPool mPool, const TAllocLocation& location = TAllocLocation::current()) {
+#if MKQL_ALLOCATOR_MODE != MKQL_ALLOCATOR_MODE_NATIVE_ONLY
+    if (MKQL_ALLOCATOR_MODE == MKQL_ALLOCATOR_MODE_API_ONLY || !TlsAllocState) {
+        const auto& api = ExternalAllocatorFunctions;
+        Y_ABORT_UNLESS(api.Allocate, "No allocator attached or allocator service installed");
+        auto* memory = api.Allocate(sz, static_cast<EAllocatorPoolV1>(mPool));
+        if (!memory) {
+            // NOLINTNEXTLINE(hicpp-exception-baseclass): must bypass std::exception handlers in UDFs.
+            throw TMemoryLimitExceededException();
+        }
+        return memory;
+    }
+#endif
     return MKQLAllocFastWithSize(sz, TlsAllocState, mPool, location);
 }
 
 inline void MKQLFreeWithSize(const void* mem, size_t sz, const EMemorySubPool mPool) noexcept {
+#if MKQL_ALLOCATOR_MODE != MKQL_ALLOCATOR_MODE_NATIVE_ONLY
+    if (!mem) {
+        return;
+    }
+    if (MKQL_ALLOCATOR_MODE == MKQL_ALLOCATOR_MODE_API_ONLY || !TlsAllocState) {
+        const auto& api = ExternalAllocatorFunctions;
+        Y_ABORT_UNLESS(api.Free, "No allocator attached or allocator service installed");
+        api.Free(mem, sz, static_cast<EAllocatorPoolV1>(mPool));
+        return;
+    }
+#endif
     MKQLFreeFastWithSize(mem, sz, TlsAllocState, mPool);
 }
 

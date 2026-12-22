@@ -23,6 +23,29 @@ namespace NNative {
 
 namespace {
 
+TStaticFileWithMd5 ResolveMrJobBinary(const TYtStaticGatewayConfig& config, const TString& label) {
+    if (label.empty()) {
+        TStaticFileWithMd5 binary;
+        binary.SetFile(config.GetMrJobBin());
+        if (config.HasMrJobBinMd5()) {
+            binary.SetMd5(config.GetMrJobBinMd5());
+        }
+        return binary;
+    }
+
+    const TStaticFileWithMd5* selectedBinary = nullptr;
+    for (const auto& entry : config.GetMrJobBinaries()) {
+        const auto& binaryLabel = entry.GetLabel();
+        YQL_ENSURE(!binaryLabel.empty(), "MrJob binary label must not be empty");
+        YQL_ENSURE(!entry.GetBinary().GetFile().empty(), "MrJob binary path is empty for label '" << binaryLabel << "'");
+        if (binaryLabel == label) {
+            selectedBinary = &entry.GetBinary();
+        }
+    }
+    YQL_ENSURE(selectedBinary, "Unknown MrJob label '" << label << "'");
+    return *selectedBinary;
+}
+
 ui64 GetCombiningDataSizePerJob(ui64 dataSizePerJob, TMaybe<ui64> minChunkSize) {
     static const ui64 DefaultCombineChunkSize = 1_GB;
     ui64 result = dataSizePerJob;
@@ -359,7 +382,7 @@ void FillSpec(NYT::TNode& spec,
         if (auto val = settings->IntermediateAccount.Get(cluster)) {
             spec["intermediate_data_account"] = *val;
         }
-        else if (auto tmpFolder = GetTablesTmpFolder(*settings, cluster, execCtx.Session_->UseSecureTmp_, execCtx.Session_->OperationOptions_)) {
+        else if (auto tmpFolder = GetUserTablesTmpFolder(*settings, cluster)) {
             auto attrs = entry->Tx->Get(tmpFolder + "/@", NYT::TGetOptions().AttributeFilter(NYT::TAttributeFilter().AddAttribute(TString("account"))));
             if (attrs.HasKey("account")) {
                 spec["intermediate_data_account"] = attrs["account"];
@@ -371,10 +394,21 @@ void FillSpec(NYT::TNode& spec,
         // (note: missing "intermediate_data_acl" actually implies "everyone=read")
         spec["intermediate_data_acl"] = NYT::TNode::CreateList();
 
-        if (auto val = settings->IntermediateReplicationFactor.Get(cluster)) {
-            spec["intermediate_data_replication_factor"] = static_cast<i64>(*val);
+        const auto replicationFactor = settings->IntermediateReplicationFactor.Get(cluster);
+        if (replicationFactor) {
+            spec["intermediate_data_replication_factor"] = static_cast<i64>(*replicationFactor);
         }
 
+        if (auto recalculate = settings->_IntermediateOutputRecalculation.Get(cluster)) {
+            spec["enable_intermediate_output_recalculation"] = *recalculate;
+            if (!*recalculate && replicationFactor) {
+                const auto factor = static_cast<i64>(*replicationFactor);
+                const auto partitionJobIO = opProps.HasFlags(EYtOpProp::WithUserJobs) ? "map_job_io" : "partition_job_io";
+                spec[partitionJobIO]["table_writer"]["min_upload_replication_factor"] = factor;
+                spec["sort_job_io"]["table_writer"]["min_upload_replication_factor"] = factor;
+                spec["fast_intermediate_medium_table_writer_config"]["min_upload_replication_factor"] = factor;
+            }
+        }
     }
 
     if (opProps.HasFlags(EYtOpProp::TemporaryAutoMerge)) {
@@ -644,11 +678,12 @@ void FillUserJobSpecImpl(NYT::TUserJobSpec& spec,
     const TString& bridgeBinaryPath)
 {
     auto cluster = execCtx.Cluster_;
-    auto mrJobBin = execCtx.StaticConfig_->GetMrJobBin();
+    const auto mrJobBinary = ResolveMrJobBinary(*execCtx.StaticConfig_, execCtx.Session_->MrJobLabel_);
+    auto mrJobBin = mrJobBinary.GetFile();
     TMaybe<TString> mrJobBinMd5;
     if (!mrJobBin.empty()) {
-        if (execCtx.StaticConfig_->HasMrJobBinMd5()) {
-            mrJobBinMd5 = execCtx.StaticConfig_->GetMrJobBinMd5();
+        if (mrJobBinary.HasMd5()) {
+            mrJobBinMd5 = mrJobBinary.GetMd5();
         } else {
             YQL_CLOG(WARN, ProviderYt) << "MrJobBin without MD5";
         }
@@ -815,7 +850,9 @@ void FillOperationOptionsImpl(NYT::TOperationOptions& opOpts,
             opOpts.FileCacheMode(NYT::TOperationOptions::EFileCacheMode::CachelessRandomPathUpload);
         }
     }
-    if (auto ttl = settings->FileCacheTtl.Get().GetOrElse(TDuration::Days(7))) {
+    const auto& config = *NYT::TConfig::Get();
+    const auto& fileStorage = opOpts.FileStorage_.GetOrElse(config.RemoteTempFilesDirectory);
+    if (auto ttl = GetFileCacheTtl(*settings, NYT::AddPathPrefix(fileStorage, config.Prefix))) {
         opOpts.FileExpirationTimeout(ttl);
     }
 }

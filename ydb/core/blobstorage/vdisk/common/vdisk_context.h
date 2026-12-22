@@ -4,6 +4,7 @@
 #include "memusage.h"
 #include "vdisk_config.h"
 #include "vdisk_costmodel.h"
+#include "vdisk_counter_groups.h"
 #include "vdisk_log.h"
 #include "vdisk_pdisk_error.h"
 #include "vdisk_outofspace.h"
@@ -40,7 +41,8 @@ namespace NKikimr {
         // ActorId of the main VDisk actor (currently ActorId of SkeletonFront)
         const TActorId VDiskActorId;
         const std::shared_ptr<TBlobStorageGroupInfo::TTopology> Top;
-        const TIntrusivePtr<::NMonitoring::TDynamicCounters> VDiskCounters;
+        const NMonGroup::TCounterGroups VDiskCounters;
+        const TIntrusivePtr<::NMonitoring::TDynamicCounters> VDiskSpaceReportCounters;
         const TIntrusivePtr<::NMonitoring::TDynamicCounters> VDiskMemCounters;
         // latency histograms
         NVDiskMon::THistograms Histograms;
@@ -58,7 +60,6 @@ namespace NKikimr {
         TMemoryConsumer CompIndexFresh;
         TMemoryConsumer CompData;
         TMemoryConsumer CompIndex;
-        TMemoryConsumer IteratorsCache;
         TMemoryConsumer Replication;
         TMemoryConsumer SyncLogCache;
         TActorSystem *ActorSystem;
@@ -87,8 +88,6 @@ namespace NKikimr {
         THugeHeapFragmentation HugeHeapFragmentation;
         friend class TDskSpaceTrackerActor;
 
-        NMonGroup::TCostGroup CostMonGroup;
-
     public:
         TLogger Logger;
 
@@ -105,7 +104,9 @@ namespace NKikimr {
                 TReplQuoter::TPtr replPDiskReadQuoter = nullptr,
                 TReplQuoter::TPtr replPDiskWriteQuoter = nullptr,
                 TReplQuoter::TPtr replNodeRequestQuoter = nullptr,
-                TReplQuoter::TPtr replNodeResponseQuoter = nullptr);
+                TReplQuoter::TPtr replNodeResponseQuoter = nullptr,
+                TIntrusivePtr<::NMonitoring::TDynamicCounters> vdiskSpaceReportCounters = nullptr,
+                TIntrusivePtr<::NMonitoring::TDynamicCounters> vdiskExtendedCounters = MakeIntrusive<NMonitoring::TDynamicCounters>());
 
         // The function checks response from PDisk. Normally, it's OK.
         // Other alternatives are: 1) shutdown; 2) FAIL
@@ -116,12 +117,18 @@ namespace NKikimr {
             // check status
             switch (ev.Status) {
                 case NKikimrProto::OK:
-                    if constexpr (T::EventType != TEvBlobStorage::EvLogResult) {
-                        // we have different semantics for TEvLogResult StatusFlags
-                        OutOfSpaceState.UpdateLocalChunk(ev.StatusFlags);
-                    } else {
-                        // update log space flags
-                        OutOfSpaceState.UpdateLocalLog(ev.StatusFlags);
+                    if constexpr (T::EventType == TEvBlobStorage::EvLogResult) {
+                        // We have different semantics for TEvLogResult StatusFlags.
+                        OutOfSpaceState.ObserveLocalLog(ev.StatusFlags);
+                    } else if constexpr (T::EventType != TEvBlobStorage::EvCheckSpaceResult) {
+                        // TEvCheckSpaceResult carries both chunk and log flags and
+                        // is applied authoritatively by the polling actor.
+                        OutOfSpaceState.ObserveLocalChunk(ev.StatusFlags);
+                    }
+                    if constexpr (T::EventType != TEvBlobStorage::EvCheckSpaceResult) {
+                        if constexpr (requires { ev.Headroom; }) {
+                            OutOfSpaceState.ObserveSpaceHeadroom(ev.Headroom);
+                        }
                     }
                     return true;
                 case NKikimrProto::INVALID_OWNER:
@@ -135,7 +142,7 @@ namespace NKikimr {
                 case NKikimrProto::OUT_OF_SPACE: {
                     // Device is out of order
                     YDB_LOG_ERROR_CTX_COMP(actorSystemOrCtx, NKikimrServices::BS_VDISK_OTHER, VDISKP(VDiskLogPrefix, "CheckPDiskResponse: Recoverable error from PDisk: %s", FormatMessage(ev.Status, ev.ErrorReason, ev.StatusFlags, message).data()));
-                    actorSystemOrCtx.Send(VDiskActorId, new TEvPDiskErrorStateChange(ev.Status, ev.StatusFlags, ev.ErrorReason));
+                    actorSystemOrCtx.Send(VDiskActorId, NActors::NewEvent<TEvPDiskErrorStateChange>(ev.Status, ev.StatusFlags, ev.ErrorReason));
                     return false;
                 }
                 default:
@@ -158,9 +165,6 @@ namespace NKikimr {
 
         template<class TEvent>
         void CountDefragCost(const TEvent& ev) {
-            if (CostModel) {
-                CostMonGroup.DefragCostNs() += CostModel->GetCost(ev);
-            }
             if (CostTracker) {
                 CostTracker->CountDefragRequest(ev);
             }
@@ -168,9 +172,6 @@ namespace NKikimr {
 
         template<class TEvent>
         void CountScrubCost(const TEvent& ev) {
-            if (CostModel) {
-                CostMonGroup.ScrubCostNs() += CostModel->GetCost(ev);
-            }
             if (CostTracker) {
                 CostTracker->CountScrubRequest(ev);
             }
@@ -178,9 +179,6 @@ namespace NKikimr {
 
         template<class TEvent>
         void CountCompactionCost(const TEvent& ev) {
-            if (CostModel) {
-                CostMonGroup.CompactionCostNs() += CostModel->GetCost(ev);
-            }
             if (CostTracker) {
                 CostTracker->CountCompactionRequest(ev);
             }

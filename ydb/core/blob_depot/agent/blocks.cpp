@@ -4,25 +4,64 @@
 
 namespace NKikimr::NBlobDepot {
 
-    NKikimrProto::EReplyStatus TBlobDepotAgent::TBlocksManager::CheckBlockForTablet(ui64 tabletId, std::optional<ui32> generation,
-            TQuery *query, ui32 *blockedGeneration) {
+    void TBlobDepotAgent::TBlocksManager::RefreshBlock(ui64 tabletId, TBlock& block) {
+        NKikimrBlobDepot::TEvQueryBlocks queryBlocks;
+        queryBlocks.AddTabletIds(tabletId);
+        Y_DEBUG_ABORT_UNLESS(!block.RefreshId && block.ConfirmationsInFlight.Empty());
+        block.ConfirmationsInFlight.Append(block.PendingConfirmations);
+        block.RefreshId = Agent.Issue(std::move(queryBlocks), this, std::make_shared<TQueryBlockContext>(
+            TActivationContext::Monotonic(), tabletId));
+    }
+
+    void TBlobDepotAgent::TBlocksManager::DropRefresh(TBlock& block) {
+        Agent.DropTabletRequest(std::exchange(block.RefreshId, 0));
+        block.PendingConfirmations.Append(block.ConfirmationsInFlight);
+    }
+
+    void TBlobDepotAgent::TBlocksManager::IssuePendingConfirmations(ui64 tabletId, TBlock& block) {
+        if (!block.RefreshId && !block.PendingConfirmations.Empty()) {
+            RefreshBlock(tabletId, block);
+        }
+    }
+
+    void TBlobDepotAgent::TBlocksManager::ConfirmBlock(ui64 tabletId, TQuery *query) {
+        auto& block = Blocks[tabletId];
+        block.PendingConfirmations.PushBack(query);
+        IssuePendingConfirmations(tabletId, block);
+    }
+
+    void TBlobDepotAgent::TBlocksManager::OnConnect() {
+        for (auto& [tabletId, block] : Blocks) {
+            IssuePendingConfirmations(tabletId, block);
+        }
+    }
+
+    void TBlobDepotAgent::TBlocksManager::RevokeLeases() {
+        for (auto& [tabletId, block] : Blocks) {
+            block.ExpirationTimestamp = TMonotonic::Zero();
+            if (block.RefreshId) {
+                // A late reply must not renew a revoked lease. Keep waiters on the replacement query.
+                DropRefresh(block);
+                if (!block.PendingBlockChecks.Empty() || !block.PendingConfirmations.Empty()) {
+                    RefreshBlock(tabletId, block);
+                }
+            }
+        }
+    }
+
+    NKikimrProto::EReplyStatus TBlobDepotAgent::TBlocksManager::CheckBlockForTablet(ui64 tabletId, ui32 generation,
+            TQuery *query) {
         NKikimrProto::EReplyStatus status = NKikimrProto::UNKNOWN;
         auto& block = Blocks[tabletId];
         const TMonotonic now = TActivationContext::Monotonic();
-        if (generation && generation <= block.BlockedGeneration) {
+        if (generation <= block.BlockedGeneration) {
             status = NKikimrProto::BLOCKED;
         } else if (now < block.ExpirationTimestamp) {
-            if (blockedGeneration) {
-                *blockedGeneration = block.BlockedGeneration;
-            }
             status = NKikimrProto::OK;
         }
         bool refreshQueried = false;
         if (status != NKikimrProto::BLOCKED && now + block.TimeToLive / 2 >= block.ExpirationTimestamp && !block.RefreshId) {
-            NKikimrBlobDepot::TEvQueryBlocks queryBlocks;
-            queryBlocks.AddTabletIds(tabletId);
-            block.RefreshId = Agent.Issue(std::move(queryBlocks), this, std::make_shared<TQueryBlockContext>(
-                TActivationContext::Monotonic(), tabletId));
+            RefreshBlock(tabletId, block);
             refreshQueried = true;
         }
         if (status == NKikimrProto::UNKNOWN) {
@@ -54,6 +93,11 @@ namespace NKikimr::NBlobDepot {
                 {"tabletId", queryBlockContext.TabletId},
                 {"refreshId", block.RefreshId});
             block.RefreshId = 0;
+            block.PendingConfirmations.Append(block.ConfirmationsInFlight);
+            // Failing a leadership confirmation here would restart the user tablet along with BlobDepot. Wait for the
+            // reconnect as long as the requests that arrive while BlobDepot is unavailable.
+            const TMonotonic deadline = TActivationContext::Monotonic() + EventExpirationTime;
+            block.PendingConfirmations.ForEach([&](TQuery *query) { query->LimitDeadline(deadline); });
             IssueOnUpdateBlock(block);
         } else {
             Y_ABORT("unexpected response type");
@@ -76,7 +120,14 @@ namespace NKikimr::NBlobDepot {
         block.TimeToLive = TDuration::MilliSeconds(msg.GetTimeToLiveMs());
         block.ExpirationTimestamp = queryBlockContext.Timestamp + block.TimeToLive;
         block.RefreshId = 0;
+
+        TIntrusiveList<TQuery, TPendingBlockChecks> confirmed;
+        confirmed.Append(block.ConfirmationsInFlight);
+        IssuePendingConfirmations(queryBlockContext.TabletId, block);
         IssueOnUpdateBlock(block);
+        while (!confirmed.Empty()) {
+            confirmed.PopFront()->OnBlockConfirmed(newBlockedGeneration);
+        }
     }
 
     void TBlobDepotAgent::TBlocksManager::IssueOnUpdateBlock(TBlock& block) {
@@ -96,14 +147,17 @@ namespace NKikimr::NBlobDepot {
 
     void TBlobDepotAgent::TBlocksManager::SetBlockForTablet(ui64 tabletId, ui32 blockedGeneration, TMonotonic timestamp, TDuration timeToLive) {
         auto& block = Blocks[tabletId];
-        Y_ABORT_UNLESS(block.BlockedGeneration <= blockedGeneration);
+        if (blockedGeneration < block.BlockedGeneration) {
+            return; // a newer block notification overtook this response
+        }
         block.BlockedGeneration = blockedGeneration;
         block.TimeToLive = timeToLive;
         block.ExpirationTimestamp = timestamp + timeToLive;
         if (block.RefreshId) {
-            Agent.DropTabletRequest(block.RefreshId);
-            block.RefreshId = 0;
+            DropRefresh(block);
+            IssuePendingConfirmations(tabletId, block);
         }
+        IssueOnUpdateBlock(block);
     }
 
     void TBlobDepotAgent::TBlocksManager::OnBlockedTablets(const NProtoBuf::RepeatedPtrField<NKikimrBlobDepot::TEvPushNotify::TBlockedTablet>& tablets) {
@@ -121,8 +175,8 @@ namespace NKikimr::NBlobDepot {
                 block.IssuerGuid = tablet.GetIssuerGuid();
                 block.ExpirationTimestamp = TMonotonic::Zero();
                 if (block.RefreshId) {
-                    Agent.DropTabletRequest(block.RefreshId);
-                    block.RefreshId = 0;
+                    DropRefresh(block);
+                    IssuePendingConfirmations(it->first, block);
                 }
                 IssueOnUpdateBlock(block);
             }

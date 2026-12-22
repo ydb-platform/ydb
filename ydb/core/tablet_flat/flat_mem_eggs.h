@@ -1,6 +1,6 @@
 #pragma once
 
-#include "flat_row_eggs.h"
+#include <ydb/core/tablet_flat/base/flat_row_eggs.h>
 #include <ydb/core/scheme/scheme_tablecell.h>
 #include <ydb/core/scheme/scheme_type_id.h>
 
@@ -47,6 +47,9 @@ namespace NMem {
         ui16 Items;
         ERowOp Rop : 4;
         ELockMode Lock : 4;
+        // Savepoint seq num of the operation that wrote this delta, 0 when absent.
+        // Only meaningful for uncommitted deltas, fits into the struct padding.
+        ui32 SavepointSeqNum;
     };
 
     struct TTreeKey {

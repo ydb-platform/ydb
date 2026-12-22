@@ -134,6 +134,10 @@ struct TAlterTableOptions
     std::optional<NTableClient::ETableSchemaModification> SchemaModification;
     std::optional<NChaosClient::TReplicationProgress> ReplicationProgress;
     std::optional<NTransactionClient::TTimestamp> ClipTimestamp;
+
+    //! Validates that no options unsupported by two-phase alter are present.
+    //! Keep this method in sync when adding new options above.
+    void ValidateForTwoPhaseAlter() const;
 };
 
 struct TTrimTableOptions
@@ -192,6 +196,11 @@ struct TTabletInfo
     //! Only makes sense for ordered tablet.
     //! Contains the number of front rows that are trimmed and are not guaranteed to be accessible.
     i64 TrimmedRowCount = 0;
+
+    //! Only provided for ordered tablets.
+    //! Contains the number of front rows (including trimmed ones) that are flushed to chunks.
+    //! Never exceeds @flushed_row_count of the tablet at master.
+    std::optional<i64> FlushedRowCount;
 
     //! Only makes sense for replicated tablets.
     //! Contains the number of rows that are yet to be committed.
@@ -367,6 +376,10 @@ struct TPartitionTablesOptions
     bool EnableKeyGuarantee = false;
 
     //! Whether to return cookies that can be fed to CreateTablePartitionReader.
+    //! If #EnableCookies is true and both #DataWeightPerPartition and #CompressedDataSizePerPartition are std::nullopt,
+    //! return one cookie per static table row range in input path and range order.
+    //! An omitted range list selects the whole table.
+    //! Nonempty ranges for each input path must together form a contiguous interval.
     bool EnableCookies = false;
     //! Whether to include node descriptors in the cookie (effective only when EnableCookies is true).
     //! Increases cookie size but likely reduces read latency with ReadTablePartition.

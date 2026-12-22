@@ -35,7 +35,7 @@ class TBlobStorageGroupStatusRequest : public TBlobStorageGroupRequestActor {
         if (record.HasStatusFlags()) {
             StatusFlags.Merge(record.GetStatusFlags());
         }
-        if (record.HasApproximateFreeSpaceShare()) {
+        if (Info->IsWriteTargetRealm(vdisk.FailRealm) && record.HasApproximateFreeSpaceShare()) {
             const float value = record.GetApproximateFreeSpaceShare();
             ApproximateFreeSpaceShare = Min(ApproximateFreeSpaceShare.value_or(value), value);
         }
@@ -58,7 +58,7 @@ class TBlobStorageGroupStatusRequest : public TBlobStorageGroupRequestActor {
     }
 
     void ReplyAndDie(NKikimrProto::EReplyStatus status) override {
-        auto result = std::make_unique<TEvBlobStorage::TEvStatusResult>(status, StatusFlags.Raw);
+        auto result = NActors::MakeEventUnique<TEvBlobStorage::TEvStatusResult>(status, StatusFlags.Raw);
         if (ApproximateFreeSpaceShare) {
             result->ApproximateFreeSpaceShare = *ApproximateFreeSpaceShare;
         }
@@ -69,7 +69,7 @@ class TBlobStorageGroupStatusRequest : public TBlobStorageGroupRequestActor {
 
     std::unique_ptr<IEventBase> RestartQuery(ui32 counter) override {
         ++*Mon->NodeMon->RestartStatus;
-        auto ev = std::make_unique<TEvBlobStorage::TEvStatus>(Deadline);
+        auto ev = NActors::MakeEventUnique<TEvBlobStorage::TEvStatus>(Deadline);
         ev->RestartCounter = counter;
         return ev;
     }
@@ -102,6 +102,9 @@ public:
             const ui64 cookie = TVDiskIdShort(Info->GetVDiskId(vdisk.OrderNumber)).GetRaw();
 
             auto vd = Info->GetVDiskId(vdisk.OrderNumber);
+            if (Info->IsFailRealmExcluded(vd.FailRealm)) {
+                continue;
+            }
             DSP_LOG_DEBUG_S("DSPS04", "Sending TEvVStatus"
                 << " vDiskId# " << vd
                 << " node# " << Info->GetActorId(vd).NodeId());

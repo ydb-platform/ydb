@@ -100,7 +100,7 @@ TPDiskMon::TPDiskMon(const TIntrusivePtr<::NMonitoring::TDynamicCounters>& count
     COUNTER_INIT_IF_EXTENDED(StateGroup, LastOwnerId, false);
     COUNTER_INIT_IF_EXTENDED(StateGroup, PendingYardInits, false);
 
-    SeqnoL6 = 0;
+    SeqnoL6 = 1;
     LastDoneOperationTimestamp = 0;
 
     // device subgroup
@@ -138,6 +138,12 @@ TPDiskMon::TPDiskMon(const TIntrusivePtr<::NMonitoring::TDynamicCounters>& count
     COUNTER_INIT_IF_EXTENDED(DeviceGroup, DeviceCompletionThreadBusyTimeNs, true);
     COUNTER_INIT(DeviceGroup, DeviceIoErrors, true);
     COUNTER_INIT_IF_EXTENDED(DeviceGroup, DeviceWaitTimeMs, true);
+
+    COUNTER_INIT(DeviceGroup, RegularUringCount, false);
+    COUNTER_INIT(DeviceGroup, FallbackUringCount, false);
+    COUNTER_INIT(DeviceGroup, FallbackPDiskCount, false);
+    COUNTER_INIT(DeviceGroup, UringCompletionThreadCPU, true);
+    COUNTER_INIT(DeviceGroup, UringCompletionThreadBusyTimeNs, true);
 
     UpdateDurationTracker.SetPDiskId(PDiskId);
     UpdateDurationTracker.SetCounter(DeviceGroup->GetCounter("PDiskThreadBusyTimeNs", true));

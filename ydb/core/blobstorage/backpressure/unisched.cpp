@@ -52,10 +52,10 @@ namespace NKikimr {
             void HandleWakeup(const TActorContext& ctx) {
                 for (const auto& [key, value] : Subscribers) {
                     if (value->GetPredictedDelayNs()) {
-                        ctx.Send(key, new TEvents::TEvWakeup);
+                        ctx.Send(key, NActors::NewEvent<TEvents::TEvWakeup>());
                     }
                 }
-                ctx.Schedule(GenerateIntervalWithJitter(), new TEvents::TEvWakeup);
+                ctx.Schedule(GenerateIntervalWithJitter(), NActors::NewEvent<TEvents::TEvWakeup>());
             }
 
             STRICT_STFUNC(StateFunc,
@@ -193,7 +193,7 @@ namespace NKikimr {
 
     bool RegisterActorInUniversalScheduler(const TActorId& actorId, TIntrusivePtr<NBackpressure::TFlowRecord> flowRecord,
             TActorSystem *actorSystem) {
-        return actorSystem->Send(MakeUniversalSchedulerActorId(), new TUniversalSchedulerActor::TEvRegister(actorId,
+        return actorSystem->Send(MakeUniversalSchedulerActorId(), NActors::NewEvent<TUniversalSchedulerActor::TEvRegister>(actorId,
             std::move(flowRecord)));
     }
 

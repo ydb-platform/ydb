@@ -38,22 +38,22 @@ struct TFixture
     TDDiskDataCopierPtr Copier;
     TVector<ui64> CopyProgressNotifications;
 
-    std::optional<TBlockRange64> GetFreshRange(THostIndex host) const override
+    std::optional<TBlockRange16> GetFreshRange(THostIndex host) const override
     {
         return DirtyMap->GetFreshRange(host);
     }
 
-    TReadHint MakeReadHint(TBlockRange64 range) override
+    TReadHint MakeReadHint(TBlockRange16 range) override
     {
         return DirtyMap->MakeReadHint(range);
     }
 
-    TRangeLock MakeDDiskRangeLock(TBlockRange64 range, THostMask mask) override
+    TRangeLock MakeDDiskRangeLock(TBlockRange16 range, THostMask mask) override
     {
         return TRangeLockAccess::Make(DirtyMap, range, mask);
     }
 
-    TSyncHint BeginRangeSync(THostIndex host, TBlockRange64 range) override
+    TSyncHint BeginRangeSync(THostIndex host, TBlockRange16 range) override
     {
         return DirtyMap->BeginRangeSync(host, range);
     }
@@ -72,9 +72,18 @@ struct TFixture
     {
         TBaseFixture::Init();
 
+        // Copier tests exercise range synchronization after the VChunk has
+        // already started writing to DDisks.
+        DirtyMap = std::make_shared<TBlocksDirtyMap>(
+            CreateArenaAllocatorPool(),
+            VChunkConfig,
+            true,
+            TDirtyMapStateProto{},
+            BlockSize,
+            VChunkBlockCount);
+
         VChunkConfig.PromoteHost(3);
-        VChunkConfig.SetWatermark(3, BlockSize * VChunkBlockCount);
-        DirtyMap->UpdateConfig(VChunkConfig);
+        DirtyMap->UpdateConfig(VChunkConfig, false);
 
         Copier = std::make_shared<TDDiskDataCopier>(
             Runtime->GetActorSystem(0),
@@ -105,10 +114,10 @@ Y_UNIT_TEST_SUITE(TDDiskDataCopierTest)
             DirtyMap->DebugPrintDDiskState());
 
         // Mark DDisk#1 completely fresh.
-        DirtyMap->UpdateWatermarkDebugOnly(FreshDDisk, 0);
+        DirtyMap->SetReadablePrefixDebugOnly(FreshDDisk, 0);
         UNIT_ASSERT_VALUES_EQUAL(
             "H0*{Operational,32768};"
-            "H1*{Fresh+,0};"   // Watermarks
+            "H1*{Fresh+,0};"   // Readable prefix
             "H2*{Operational,32768};"
             "H3*{Operational,32768};"
             "H4+{Disabled,0};",
@@ -118,7 +127,7 @@ Y_UNIT_TEST_SUITE(TDDiskDataCopierTest)
         UNIT_ASSERT_VALUES_EQUAL("", DirtyMap->DebugPrintLockedDDiskRanges());
 
         // Start data copy
-        ExpectedRange = TBlockRange64::WithLength(0, BlocksPerCopy);
+        ExpectedRange = TBlockRange16::WithLength(0, BlocksPerCopy);
         UNIT_ASSERT_VALUES_EQUAL(0, Copier->GetBytesCopied());
         auto complete = Copier->Start();
 
@@ -141,7 +150,7 @@ Y_UNIT_TEST_SUITE(TDDiskDataCopierTest)
                 DirtyMap->DebugPrintLockedDDiskRanges());
 
             // Set next expected range right before completing write.
-            auto nextExpectedRange = TBlockRange64::WithLength(
+            auto nextExpectedRange = TBlockRange16::WithLength(
                 (i + 1) * BlocksPerCopy,
                 BlocksPerCopy);
             ExpectedRange = nextExpectedRange;
@@ -166,7 +175,7 @@ Y_UNIT_TEST_SUITE(TDDiskDataCopierTest)
                 // Check state on 5th iteration
                 UNIT_ASSERT_VALUES_EQUAL(
                     "H0*{Operational,32768};"
-                    "H1*{Fresh+,1536};"   // Watermarks for reading
+                    "H1*{Fresh+,1536};"   // Readable prefix
                                           // and writing raised
                     "H2*{Operational,32768};"
                     "H3*{Operational,32768};"
@@ -200,9 +209,11 @@ Y_UNIT_TEST_SUITE(TDDiskDataCopierTest)
         const ui64 firstCopyBlocks = firstCopyBytes / BlockSize;
         ui64 rangeStart = VChunkBlockCount - firstCopyBlocks;
 
-        DirtyMap->UpdateWatermarkDebugOnly(FreshDDisk, rangeStart * BlockSize);
+        DirtyMap->SetReadablePrefixDebugOnly(
+            FreshDDisk,
+            rangeStart * BlockSize);
 
-        ExpectedRange = TBlockRange64::WithLength(
+        ExpectedRange = TBlockRange16::WithLength(
             rangeStart,
             Min<ui64>(BlocksPerCopy, VChunkBlockCount - rangeStart));
         auto complete = Copier->Start();
@@ -213,7 +224,7 @@ Y_UNIT_TEST_SUITE(TDDiskDataCopierTest)
 
             rangeStart += rangeSize;
             if (rangeStart < VChunkBlockCount) {
-                ExpectedRange = TBlockRange64::WithLength(
+                ExpectedRange = TBlockRange16::WithLength(
                     rangeStart,
                     Min<ui64>(BlocksPerCopy, VChunkBlockCount - rangeStart));
             }
@@ -225,10 +236,10 @@ Y_UNIT_TEST_SUITE(TDDiskDataCopierTest)
         UNIT_ASSERT_VALUES_EQUAL(firstCopyBytes, Copier->GetBytesCopied());
         UNIT_ASSERT_VALUES_EQUAL(0, CopyProgressNotifications.size());
 
-        DirtyMap->UpdateWatermarkDebugOnly(
+        DirtyMap->SetReadablePrefixDebugOnly(
             FreshDDisk,
             (VChunkBlockCount - 1) * BlockSize);
-        ExpectedRange = TBlockRange64::WithLength(VChunkBlockCount - 1, 1);
+        ExpectedRange = TBlockRange16::WithLength(VChunkBlockCount - 1, 1);
         complete = Copier->Start();
 
         SetReadResult({.Error = MakeError(S_OK)}, false);
@@ -254,7 +265,7 @@ Y_UNIT_TEST_SUITE(TDDiskDataCopierTest)
         DirectBlockGroup->ReadBlocksFromDDiskHandler = [&]   //
             (ui32 vChunkIndex,
              THostIndex hostIndex,
-             TBlockRange64 range,
+             TBlockRange16 range,
              const TGuardedSgList& guardedSglist,
              const NWilson::TTraceId& traceId)
         {
@@ -273,10 +284,10 @@ Y_UNIT_TEST_SUITE(TDDiskDataCopierTest)
         };
 
         // Mark DDisk#1 completely fresh.
-        DirtyMap->UpdateWatermarkDebugOnly(FreshDDisk, 0);
+        DirtyMap->SetReadablePrefixDebugOnly(FreshDDisk, 0);
 
         // Start data copy
-        ExpectedRange = TBlockRange64::WithLength(0, BlocksPerCopy);
+        ExpectedRange = TBlockRange16::WithLength(0, BlocksPerCopy);
         auto complete = Copier->Start();
 
         // Wait for read retry scheduled.
@@ -286,12 +297,12 @@ Y_UNIT_TEST_SUITE(TDDiskDataCopierTest)
         // Data copying should not be advanced.
         UNIT_ASSERT_VALUES_EQUAL(false, complete.IsReady());
         UNIT_ASSERT_VALUES_EQUAL(
-            TBlockRange64::WithLength(0, 32768),
+            TBlockRange16::WithLength(0, 32768),
             *DirtyMap->GetFreshRange(FreshDDisk));
 
         UNIT_ASSERT_VALUES_EQUAL(
             "H0*{Operational,32768};"
-            "H1*{Fresh+,0};"   // Watermarks
+            "H1*{Fresh+,0};"   // Readable prefix
             "H2*{Operational,32768};"
             "H3*{Operational,32768};"
             "H4+{Disabled,0};",
@@ -306,14 +317,16 @@ Y_UNIT_TEST_SUITE(TDDiskDataCopierTest)
         DirectBlockGroup->WriteBlocksToDDiskHandler = [&]   //
             (ui32 vChunkIndex,
              THostIndex hostIndex,
-             TBlockRange64 range,
+             TBlockRange16 range,
              const TGuardedSgList& guardedSglist,
+             const TBlockChecksums& checksums,
              const NWilson::TTraceId& traceId)
         {
             Y_UNUSED(vChunkIndex);
             Y_UNUSED(hostIndex);
             Y_UNUSED(range);
             Y_UNUSED(guardedSglist);
+            Y_UNUSED(checksums);
             Y_UNUSED(traceId);
 
             return MakeFuture<TDBGWriteBlocksResponse>(
@@ -321,10 +334,10 @@ Y_UNIT_TEST_SUITE(TDDiskDataCopierTest)
         };
 
         // Mark DDisk#1 completely fresh.
-        DirtyMap->UpdateWatermarkDebugOnly(FreshDDisk, 0);
+        DirtyMap->SetReadablePrefixDebugOnly(FreshDDisk, 0);
 
         // Start data copy
-        ExpectedRange = TBlockRange64::WithLength(0, BlocksPerCopy);
+        ExpectedRange = TBlockRange16::WithLength(0, BlocksPerCopy);
         auto complete = Copier->Start();
 
         // Read range - OK.
@@ -339,16 +352,157 @@ Y_UNIT_TEST_SUITE(TDDiskDataCopierTest)
         UNIT_ASSERT_VALUES_EQUAL(0, CopyProgressNotifications.size());
 
         UNIT_ASSERT_VALUES_EQUAL(
-            TBlockRange64::WithLength(0, 32768),
+            TBlockRange16::WithLength(0, 32768),
             *DirtyMap->GetFreshRange(FreshDDisk));
 
         UNIT_ASSERT_VALUES_EQUAL(
             "H0*{Operational,32768};"
-            "H1*{Fresh+,0};"   // Watermarks
+            "H1*{Fresh+,0};"   // Readable prefix
             "H2*{Operational,32768};"
             "H3*{Operational,32768};"
             "H4+{Disabled,0};",
             DirtyMap->DebugPrintDDiskState());
+    }
+
+    Y_UNIT_TEST_F(
+        ShouldBeStoppedAndRestartableAfterNonRetriableWriteError,
+        TFixture)
+    {
+        Init();
+
+        bool failWrites = true;
+        DirectBlockGroup->WriteBlocksToDDiskHandler = [&]   //
+            (ui32 vChunkIndex,
+             THostIndex hostIndex,
+             TBlockRange16 range,
+             const TGuardedSgList& guardedSglist,
+             const TBlockChecksums& checksums,
+             const NWilson::TTraceId& traceId)
+        {
+            Y_UNUSED(vChunkIndex);
+            Y_UNUSED(hostIndex);
+            Y_UNUSED(range);
+            Y_UNUSED(guardedSglist);
+            Y_UNUSED(checksums);
+            Y_UNUSED(traceId);
+
+            return MakeFuture<TDBGWriteBlocksResponse>(
+                {.Error = MakeError(failWrites ? E_IO_SILENT : S_OK)});
+        };
+
+        // Mark DDisk#1 completely fresh.
+        DirtyMap->SetReadablePrefixDebugOnly(FreshDDisk, 0);
+
+        // Start data copy and fail it with a non-retriable write error.
+        ExpectedRange = TBlockRange16::WithLength(0, BlocksPerCopy);
+        auto complete = Copier->Start();
+        SetReadResult({.Error = MakeError(S_OK)}, false);
+        UNIT_ASSERT_VALUES_EQUAL(true, complete.IsReady());
+        UNIT_ASSERT_VALUES_EQUAL(
+            TDDiskDataCopier::EResult::Error,
+            complete.GetValue());
+
+        // The copier is not running anymore, so Stop() must complete
+        // immediately instead of waiting for an operation that never comes.
+        auto stopped = Copier->Stop();
+        UNIT_ASSERT_VALUES_EQUAL(true, stopped.IsReady());
+        UNIT_ASSERT_VALUES_EQUAL(
+            TDDiskDataCopier::EResult::Ok,
+            stopped.GetValue());
+
+        // Start() must begin a new copy run and not return the old completed
+        // future.
+        failWrites = false;
+        complete = Copier->Start();
+        UNIT_ASSERT_VALUES_EQUAL(false, complete.IsReady());
+
+        // The new run must be a working one: it can be stopped normally.
+        stopped = Copier->Stop();
+        UNIT_ASSERT_VALUES_EQUAL(false, stopped.IsReady());
+
+        // Read and write range #0 - OK.
+        SetReadResult({.Error = MakeError(S_OK)}, false);
+
+        UNIT_ASSERT_VALUES_EQUAL(true, stopped.IsReady());
+        UNIT_ASSERT_VALUES_EQUAL(
+            TDDiskDataCopier::EResult::Interrupted,
+            stopped.GetValue());
+        UNIT_ASSERT_VALUES_EQUAL(true, complete.IsReady());
+        UNIT_ASSERT_VALUES_EQUAL(
+            TDDiskDataCopier::EResult::Interrupted,
+            complete.GetValue());
+        UNIT_ASSERT_VALUES_EQUAL(
+            BlockSize * BlocksPerCopy,
+            Copier->GetBytesCopied());
+    }
+
+    Y_UNIT_TEST_F(
+        ShouldBeRestartableFromCompletionCallbackOnNonRetriableWriteError,
+        TFixture)
+    {
+        Init();
+
+        DirectBlockGroup->WriteBlocksToDDiskHandler = [&]   //
+            (ui32 vChunkIndex,
+             THostIndex hostIndex,
+             TBlockRange16 range,
+             const TGuardedSgList& guardedSglist,
+             const TBlockChecksums& checksums,
+             const NWilson::TTraceId& traceId)
+        {
+            Y_UNUSED(vChunkIndex);
+            Y_UNUSED(hostIndex);
+            Y_UNUSED(range);
+            Y_UNUSED(guardedSglist);
+            Y_UNUSED(checksums);
+            Y_UNUSED(traceId);
+
+            return MakeFuture<TDBGWriteBlocksResponse>(
+                {.Error = MakeError(E_IO_SILENT)});
+        };
+
+        // Mark DDisk#1 completely fresh.
+        DirtyMap->SetReadablePrefixDebugOnly(FreshDDisk, 0);
+
+        ExpectedRange = TBlockRange16::WithLength(0, BlocksPerCopy);
+        auto complete = Copier->Start();
+
+        // Promise subscribers run inline, so the copier must already be
+        // stopped when they observe the failed run.
+        std::optional<TFuture<TDDiskDataCopier::EResult>> stoppedInCallback;
+        std::optional<TFuture<TDDiskDataCopier::EResult>> restartedInCallback;
+        complete.Subscribe(
+            [&](const TFuture<TDDiskDataCopier::EResult>&)
+            {
+                stoppedInCallback = Copier->Stop();
+                restartedInCallback = Copier->Start();
+            });
+
+        // Read range - OK. The following write fails with a non-retriable
+        // error and completes the run.
+        SetReadResult({.Error = MakeError(S_OK)}, false);
+
+        UNIT_ASSERT_VALUES_EQUAL(true, complete.IsReady());
+        UNIT_ASSERT_VALUES_EQUAL(
+            TDDiskDataCopier::EResult::Error,
+            complete.GetValue());
+
+        UNIT_ASSERT(stoppedInCallback.has_value());
+        UNIT_ASSERT_VALUES_EQUAL(true, stoppedInCallback->IsReady());
+        UNIT_ASSERT_VALUES_EQUAL(
+            TDDiskDataCopier::EResult::Ok,
+            stoppedInCallback->GetValue());
+
+        // Start() from the callback must have begun a new run.
+        UNIT_ASSERT(restartedInCallback.has_value());
+        UNIT_ASSERT_VALUES_EQUAL(false, restartedInCallback->IsReady());
+
+        // Finish the new run: it reads range #0 and fails to write it again.
+        SetReadResult({.Error = MakeError(S_OK)}, false);
+        UNIT_ASSERT_VALUES_EQUAL(true, restartedInCallback->IsReady());
+        UNIT_ASSERT_VALUES_EQUAL(
+            TDDiskDataCopier::EResult::Error,
+            restartedInCallback->GetValue());
     }
 
     Y_UNIT_TEST_F(ShouldClearInflightSyncOnNonRetriableWriteError, TFixture)
@@ -359,14 +513,16 @@ Y_UNIT_TEST_SUITE(TDDiskDataCopierTest)
         DirectBlockGroup->WriteBlocksToDDiskHandler = [&]   //
             (ui32 vChunkIndex,
              THostIndex hostIndex,
-             TBlockRange64 range,
+             TBlockRange16 range,
              const TGuardedSgList& guardedSglist,
+             const TBlockChecksums& checksums,
              const NWilson::TTraceId& traceId)
         {
             Y_UNUSED(vChunkIndex);
             Y_UNUSED(hostIndex);
             Y_UNUSED(range);
             Y_UNUSED(guardedSglist);
+            Y_UNUSED(checksums);
             Y_UNUSED(traceId);
 
             return MakeFuture<TDBGWriteBlocksResponse>(
@@ -374,10 +530,10 @@ Y_UNIT_TEST_SUITE(TDDiskDataCopierTest)
         };
 
         // Mark DDisk#1 completely fresh.
-        DirtyMap->UpdateWatermarkDebugOnly(FreshDDisk, 0);
+        DirtyMap->SetReadablePrefixDebugOnly(FreshDDisk, 0);
 
         // Start data copy
-        ExpectedRange = TBlockRange64::WithLength(0, BlocksPerCopy);
+        ExpectedRange = TBlockRange16::WithLength(0, BlocksPerCopy);
         auto complete = Copier->Start();
 
         // The range sync is registered as in-flight while the copy is running.
@@ -400,12 +556,12 @@ Y_UNIT_TEST_SUITE(TDDiskDataCopierTest)
 
         // The fresh range must NOT advance after a failed sync.
         UNIT_ASSERT_VALUES_EQUAL(
-            TBlockRange64::WithLength(0, 32768),
+            TBlockRange16::WithLength(0, 32768),
             *DirtyMap->GetFreshRange(FreshDDisk));
 
         UNIT_ASSERT_VALUES_EQUAL(
             "H0*{Operational,32768};"
-            "H1*{Fresh+,0};"   // Watermarks unchanged
+            "H1*{Fresh+,0};"   // Readable prefix unchanged
             "H2*{Operational,32768};"
             "H3*{Operational,32768};"
             "H4+{Disabled,0};",
@@ -420,7 +576,7 @@ Y_UNIT_TEST_SUITE(TDDiskDataCopierTest)
         DirectBlockGroup->ReadBlocksFromDDiskHandler = [&]   //
             (ui32 vChunkIndex,
              THostIndex hostIndex,
-             TBlockRange64 range,
+             TBlockRange16 range,
              const TGuardedSgList& guardedSglist,
              const NWilson::TTraceId& traceId)
         {
@@ -439,10 +595,10 @@ Y_UNIT_TEST_SUITE(TDDiskDataCopierTest)
         };
 
         // Mark DDisk#1 completely fresh.
-        DirtyMap->UpdateWatermarkDebugOnly(FreshDDisk, 0);
+        DirtyMap->SetReadablePrefixDebugOnly(FreshDDisk, 0);
 
         // Start data copy
-        ExpectedRange = TBlockRange64::WithLength(0, BlocksPerCopy);
+        ExpectedRange = TBlockRange16::WithLength(0, BlocksPerCopy);
         auto complete = Copier->Start();
 
         // Wait for read retry scheduled.
@@ -459,12 +615,12 @@ Y_UNIT_TEST_SUITE(TDDiskDataCopierTest)
 
         // The fresh range must NOT advance after a failed sync.
         UNIT_ASSERT_VALUES_EQUAL(
-            TBlockRange64::WithLength(0, 32768),
+            TBlockRange16::WithLength(0, 32768),
             *DirtyMap->GetFreshRange(FreshDDisk));
 
         UNIT_ASSERT_VALUES_EQUAL(
             "H0*{Operational,32768};"
-            "H1*{Fresh+,0};"   // Watermarks unchanged
+            "H1*{Fresh+,0};"   // Readable prefix unchanged
             "H2*{Operational,32768};"
             "H3*{Operational,32768};"
             "H4+{Disabled,0};",
@@ -479,14 +635,16 @@ Y_UNIT_TEST_SUITE(TDDiskDataCopierTest)
         DirectBlockGroup->WriteBlocksToDDiskHandler = [&]   //
             (ui32 vChunkIndex,
              THostIndex hostIndex,
-             TBlockRange64 range,
+             TBlockRange16 range,
              const TGuardedSgList& guardedSglist,
+             const TBlockChecksums& checksums,
              const NWilson::TTraceId& traceId)
         {
             Y_UNUSED(vChunkIndex);
             Y_UNUSED(hostIndex);
             Y_UNUSED(range);
             Y_UNUSED(guardedSglist);
+            Y_UNUSED(checksums);
             Y_UNUSED(traceId);
 
             return MakeFuture<TDBGWriteBlocksResponse>(
@@ -494,10 +652,10 @@ Y_UNIT_TEST_SUITE(TDDiskDataCopierTest)
         };
 
         // Mark DDisk#1 completely fresh.
-        DirtyMap->UpdateWatermarkDebugOnly(FreshDDisk, 0);
+        DirtyMap->SetReadablePrefixDebugOnly(FreshDDisk, 0);
 
         // Start data copy
-        ExpectedRange = TBlockRange64::WithLength(0, BlocksPerCopy);
+        ExpectedRange = TBlockRange16::WithLength(0, BlocksPerCopy);
         auto complete = Copier->Start();
 
         // The range sync is registered as in-flight while the copy is running.
@@ -518,12 +676,12 @@ Y_UNIT_TEST_SUITE(TDDiskDataCopierTest)
 
         // The fresh range must NOT advance after a failed sync.
         UNIT_ASSERT_VALUES_EQUAL(
-            TBlockRange64::WithLength(0, 32768),
+            TBlockRange16::WithLength(0, 32768),
             *DirtyMap->GetFreshRange(FreshDDisk));
 
         UNIT_ASSERT_VALUES_EQUAL(
             "H0*{Operational,32768};"
-            "H1*{Fresh+,0};"   // Watermarks unchanged
+            "H1*{Fresh+,0};"   // Readable prefix unchanged
             "H2*{Operational,32768};"
             "H3*{Operational,32768};"
             "H4+{Disabled,0};",
@@ -535,10 +693,10 @@ Y_UNIT_TEST_SUITE(TDDiskDataCopierTest)
         Init();
 
         // Mark DDisk#1 completely fresh.
-        DirtyMap->UpdateWatermarkDebugOnly(FreshDDisk, 0);
+        DirtyMap->SetReadablePrefixDebugOnly(FreshDDisk, 0);
 
         // Start data copy
-        ExpectedRange = TBlockRange64::WithLength(0, BlocksPerCopy);
+        ExpectedRange = TBlockRange16::WithLength(0, BlocksPerCopy);
         auto complete = Copier->Start();
 
         // The first range sync is registered as in-flight.
@@ -550,7 +708,7 @@ Y_UNIT_TEST_SUITE(TDDiskDataCopierTest)
         SetReadResult({.Error = MakeError(S_OK)}, false);
 
         // The next range starts right after writing range #0.
-        ExpectedRange = TBlockRange64::WithLength(BlocksPerCopy, BlocksPerCopy);
+        ExpectedRange = TBlockRange16::WithLength(BlocksPerCopy, BlocksPerCopy);
 
         // Stop the copier so it finishes after the current range's write.
         Copier->Stop();
@@ -574,11 +732,11 @@ Y_UNIT_TEST_SUITE(TDDiskDataCopierTest)
 
         // The fresh range advanced by exactly one copy range.
         UNIT_ASSERT_VALUES_EQUAL(
-            TBlockRange64::MakeClosedInterval(256, 32767),
+            TBlockRange16::MakeClosedInterval(256, 32767),
             *DirtyMap->GetFreshRange(FreshDDisk));
         UNIT_ASSERT_VALUES_EQUAL(
             "H0*{Operational,32768};"
-            "H1*{Fresh+,256};"   // Watermark advanced by one copy range
+            "H1*{Fresh+,256};"   // Readable prefix advanced by one copy range
             "H2*{Operational,32768};"
             "H3*{Operational,32768};"
             "H4+{Disabled,0};",
@@ -593,7 +751,7 @@ Y_UNIT_TEST_SUITE(TDDiskDataCopierTest)
         DirectBlockGroup->ReadBlocksFromDDiskHandler = [&]   //
             (ui32 vChunkIndex,
              THostIndex hostIndex,
-             TBlockRange64 range,
+             TBlockRange16 range,
              const TGuardedSgList& guardedSglist,
              const NWilson::TTraceId& traceId)
         {
@@ -614,14 +772,16 @@ Y_UNIT_TEST_SUITE(TDDiskDataCopierTest)
         DirectBlockGroup->WriteBlocksToDDiskHandler = [&]   //
             (ui32 vChunkIndex,
              THostIndex hostIndex,
-             TBlockRange64 range,
+             TBlockRange16 range,
              const TGuardedSgList& guardedSglist,
+             const TBlockChecksums& checksums,
              const NWilson::TTraceId& traceId)
         {
             Y_UNUSED(vChunkIndex);
             Y_UNUSED(hostIndex);
             Y_UNUSED(range);
             Y_UNUSED(guardedSglist);
+            Y_UNUSED(checksums);
             Y_UNUSED(traceId);
 
             ++writesCount;
@@ -631,10 +791,10 @@ Y_UNIT_TEST_SUITE(TDDiskDataCopierTest)
         };
 
         // Mark DDisk#1 completely fresh.
-        DirtyMap->UpdateWatermarkDebugOnly(FreshDDisk, 0);
+        DirtyMap->SetReadablePrefixDebugOnly(FreshDDisk, 0);
 
         // Start data copy
-        ExpectedRange = TBlockRange64::WithLength(0, BlocksPerCopy);
+        ExpectedRange = TBlockRange16::WithLength(0, BlocksPerCopy);
         auto complete = Copier->Start();
 
         // Wait for copy range retry scheduled.
@@ -645,11 +805,11 @@ Y_UNIT_TEST_SUITE(TDDiskDataCopierTest)
         // Data copying should not be advanced.
         UNIT_ASSERT_VALUES_EQUAL(false, complete.IsReady());
         UNIT_ASSERT_VALUES_EQUAL(
-            TBlockRange64::WithLength(0, 32768),
+            TBlockRange16::WithLength(0, 32768),
             *DirtyMap->GetFreshRange(FreshDDisk));
         UNIT_ASSERT_VALUES_EQUAL(
             "H0*{Operational,32768};"
-            "H1*{Fresh+,0};"   // Watermarks
+            "H1*{Fresh+,0};"   // Readable prefix
             "H2*{Operational,32768};"
             "H3*{Operational,32768};"
             "H4+{Disabled,0};",
@@ -661,10 +821,10 @@ Y_UNIT_TEST_SUITE(TDDiskDataCopierTest)
         Init();
 
         // Mark DDisk#1 completely fresh.
-        DirtyMap->UpdateWatermarkDebugOnly(FreshDDisk, 0);
+        DirtyMap->SetReadablePrefixDebugOnly(FreshDDisk, 0);
 
         // Start data copying
-        ExpectedRange = TBlockRange64::WithLength(0, BlocksPerCopy);
+        ExpectedRange = TBlockRange16::WithLength(0, BlocksPerCopy);
         auto complete = Copier->Start();
         UNIT_ASSERT_VALUES_EQUAL(false, complete.IsReady());
 
@@ -692,14 +852,14 @@ Y_UNIT_TEST_SUITE(TDDiskDataCopierTest)
 
         UNIT_ASSERT_VALUES_EQUAL(
             "H0*{Operational,32768};"
-            "H1*{Fresh+,256};"   // Watermarks
+            "H1*{Fresh+,256};"   // Readable prefix
             "H2*{Operational,32768};"
             "H3*{Operational,32768};"
             "H4+{Disabled,0};",
             DirtyMap->DebugPrintDDiskState());
 
         // Start data copying again
-        ExpectedRange = TBlockRange64::WithLength(256, BlocksPerCopy);
+        ExpectedRange = TBlockRange16::WithLength(256, BlocksPerCopy);
         complete = Copier->Start();
         UNIT_ASSERT_VALUES_EQUAL(false, complete.IsReady());
 
@@ -727,7 +887,7 @@ Y_UNIT_TEST_SUITE(TDDiskDataCopierTest)
 
         UNIT_ASSERT_VALUES_EQUAL(
             "H0*{Operational,32768};"
-            "H1*{Fresh+,512};"   // Watermarks
+            "H1*{Fresh+,512};"   // Readable prefix
             "H2*{Operational,32768};"
             "H3*{Operational,32768};"
             "H4+{Disabled,0};",
@@ -739,10 +899,10 @@ Y_UNIT_TEST_SUITE(TDDiskDataCopierTest)
         Init();
 
         // Mark DDisk#1 partially fresh.
-        DirtyMap->UpdateWatermarkDebugOnly(FreshDDisk, CopyRangeSize);
+        DirtyMap->SetReadablePrefixDebugOnly(FreshDDisk, CopyRangeSize);
 
         // Start data copy
-        ExpectedRange = TBlockRange64::WithLength(256, BlocksPerCopy);
+        ExpectedRange = TBlockRange16::WithLength(256, BlocksPerCopy);
         auto complete = Copier->Start();
 
         // Read range - OK.
@@ -762,12 +922,12 @@ Y_UNIT_TEST_SUITE(TDDiskDataCopierTest)
             complete.GetValue());
 
         UNIT_ASSERT_VALUES_EQUAL(
-            TBlockRange64::MakeClosedInterval(512, 32767),
+            TBlockRange16::MakeClosedInterval(512, 32767),
             *DirtyMap->GetFreshRange(FreshDDisk));
 
         UNIT_ASSERT_VALUES_EQUAL(
             "H0*{Operational,32768};"
-            "H1*{Fresh+,512};"   // Watermarks
+            "H1*{Fresh+,512};"   // Readable prefix
             "H2*{Operational,32768};"
             "H3*{Operational,32768};"
             "H4+{Disabled,0};",
@@ -776,13 +936,13 @@ Y_UNIT_TEST_SUITE(TDDiskDataCopierTest)
 
     Y_UNIT_TEST_F(ShouldCopyWithWrites, TFixture)
     {
-        const auto overlapped_0 = TBlockRange64::WithLength(
+        const auto overlapped_0 = TBlockRange16::WithLength(
             10,
             10);   // overlapped with #0 sync range
-        const auto overlapped_1 = TBlockRange64::WithLength(
+        const auto overlapped_1 = TBlockRange16::WithLength(
             260,
             10);   // overlapped with #1 sync range
-        const auto overlapped_01 = TBlockRange64::WithLength(
+        const auto overlapped_01 = TBlockRange16::WithLength(
             250,
             10);   // overlapped with #0 + #1 sync range
 
@@ -790,35 +950,32 @@ Y_UNIT_TEST_SUITE(TDDiskDataCopierTest)
         RangeData = GenerateRandomString(CopyRangeSize * 3);
 
         // Mark DDisk#1 completely fresh.
-        DirtyMap->UpdateWatermarkDebugOnly(FreshDDisk, 0);
+        DirtyMap->SetReadablePrefixDebugOnly(FreshDDisk, 0);
 
         DirtyMap->RegisterInflightWrite(
             MakeKey(123),
-            TBlockRange64::WithLength(10, 10));
+            TBlockRange16::WithLength(10, 10));
         DirtyMap->WriteFinished(
             MakeKey(123),
             overlapped_0,
-            MakePrimariesMask(),
-            MakePrimariesMask());
+            MakeAnsweredHosts(MakePrimariesMask(), MakePrimariesMask()));
         DirtyMap->RegisterInflightWrite(
             MakeKey(124),
-            TBlockRange64::WithLength(250, 10));
+            TBlockRange16::WithLength(250, 10));
         DirtyMap->WriteFinished(
             MakeKey(124),
             overlapped_01,
-            MakePrimariesMask(),
-            MakePrimariesMask());
+            MakeAnsweredHosts(MakePrimariesMask(), MakePrimariesMask()));
         DirtyMap->RegisterInflightWrite(
             MakeKey(125),
-            TBlockRange64::WithLength(260, 10));
+            TBlockRange16::WithLength(260, 10));
         DirtyMap->WriteFinished(
             MakeKey(125),
             overlapped_1,
-            MakePrimariesMask(),
-            MakePrimariesMask());
+            MakeAnsweredHosts(MakePrimariesMask(), MakePrimariesMask()));
 
         // Start data copy
-        ExpectedRange = TBlockRange64::WithLength(0, BlocksPerCopy);
+        ExpectedRange = TBlockRange16::WithLength(0, BlocksPerCopy);
         auto complete = Copier->Start();
 
         // Coping range #0 in progress.
@@ -841,7 +998,7 @@ Y_UNIT_TEST_SUITE(TDDiskDataCopierTest)
 
         // The reading of range #1 will begin immediately after writing to range
         // #0.
-        ExpectedRange = TBlockRange64::WithLength(256, BlocksPerCopy);
+        ExpectedRange = TBlockRange16::WithLength(256, BlocksPerCopy);
 
         // Write range #0 - OK.
         SetWriteResult(
@@ -876,7 +1033,7 @@ Y_UNIT_TEST_SUITE(TDDiskDataCopierTest)
 
         // The reading of range #2 will begin immediately after writing to range
         // #1.
-        ExpectedRange = TBlockRange64::WithLength(512, BlocksPerCopy);
+        ExpectedRange = TBlockRange16::WithLength(512, BlocksPerCopy);
 
         // Write range #1 - OK.
         SetWriteResult(
@@ -914,7 +1071,7 @@ Y_UNIT_TEST_SUITE(TDDiskDataCopierTest)
             complete.GetValue());
 
         UNIT_ASSERT_VALUES_EQUAL(
-            TBlockRange64::MakeClosedInterval(768, 32767),
+            TBlockRange16::MakeClosedInterval(768, 32767),
             *DirtyMap->GetFreshRange(FreshDDisk));
     }
 }

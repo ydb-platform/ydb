@@ -8,14 +8,7 @@ namespace NYT::NErasure {
 
 ////////////////////////////////////////////////////////////////////////////////
 
-int ICodec::GetTotalPartCount() const
-{
-    return GetDataPartCount() + GetParityPartCount();
-}
-
-////////////////////////////////////////////////////////////////////////////////
-
-ICodec* GetCodec(ECodec id)
+ICodec* GetCodecOrThrow(ECodec id)
 {
     if (auto* codec = FindCodec(id)) {
         return codec;
@@ -34,7 +27,11 @@ ECodec GetEffectiveCodecId(ECodec id)
             break;
 
         case ECodec::IsaReedSolomon_3_3:
-            effectiveCodecId = ECodec::IsaReedSolomon_3_3;
+        case ECodec::IsaReedSolomon_4_6:
+        case ECodec::IsaReedSolomon_5_5:
+        case ECodec::Xor_2_1:
+        case ECodec::EvenOdd_4_2:
+            effectiveCodecId = id;
             break;
 
         case ECodec::JerasureLrc_12_2_2:

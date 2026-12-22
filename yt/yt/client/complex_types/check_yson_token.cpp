@@ -17,6 +17,16 @@ void ThrowUnexpectedYsonTokenException(
     ThrowUnexpectedYsonTokenException(descriptor.GetDescription(), cursor, expected);
 }
 
+void EnsureVariantValuePresent(
+    const TComplexTypeFieldDescriptor& descriptor,
+    const TYsonPullParserCursor& cursor)
+{
+    if (cursor->GetType() == EYsonItemType::EndList) {
+        THROW_ERROR_EXCEPTION("Missing variant value while parsing %Qv",
+            descriptor.GetDescription());
+    }
+}
+
 ////////////////////////////////////////////////////////////////////////////////
 
 } // namespace NYT::NComplexTypes

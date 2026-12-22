@@ -1,7 +1,12 @@
 #include "kqp_read_actor.h"
+#include "kqp_lock_logging.h"
 
+#include <ydb/core/kqp/tracing/kqp_query_rendering.h>
+#include <ydb/core/kqp/tracing/kqp_shard_rendering.h>
+#include <ydb/core/kqp/tracing/kqp_task_rendering.h>
 #include <ydb/core/kqp/runtime/kqp_read_iterator_common.h>
 #include <ydb/core/kqp/runtime/kqp_scan_data.h>
+#include <ydb/core/base/kmeans_clusters.h>
 #include <ydb/core/base/tablet_pipecache.h>
 #include <ydb/core/engine/minikql/minikql_engine_host.h>
 
@@ -22,7 +27,10 @@
 #include <ydb/library/wilson_ids/wilson.h>
 
 #include <util/generic/intrlist.h>
+#include <util/generic/scope.h>
 #include <util/string/vector.h>
+
+#include <limits>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::KQP_COMPUTE
 
@@ -71,6 +79,7 @@ public:
     struct TShardState : public TIntrusiveListItem<TShardState> {
 
         TOwnedCellVec LastKey;
+        TMaybe<NKikimrTxDataShard::TReadSamplingContinuation> SamplingContinuation;
         TMaybe<ui32> FirstUnprocessedRequest;
         TMaybe<ui32> ReadId;
         ui64 TabletId;
@@ -89,6 +98,10 @@ public:
         TShardState(ui64 tabletId)
             : TabletId(tabletId)
         {
+        }
+
+        bool ResumeInclusive() const {
+            return SamplingContinuation && SamplingContinuation->GetLastProcessedKeyInclusive();
         }
 
         TTableRange GetBounds(bool reverse) {
@@ -123,7 +136,7 @@ public:
                             Ranges.back().To.GetCells(), Ranges.back().ToInclusive);
                     } else {
                         return TTableRange(
-                            LastKey, false,
+                            LastKey, ResumeInclusive(),
                             Ranges.back().To.GetCells(), Ranges.back().ToInclusive);
                     }
                 }
@@ -213,7 +226,7 @@ public:
                 if (!lastKeyEmpty) {
                     // It is range, where read was interrupted. Restart operation from last read key.
                     result.emplace_back(std::move(TSerializedTableRange(
-                        TSerializedCellVec::Serialize(LastKey), rangeIt->To.GetBuffer(), false, rangeIt->ToInclusive
+                        TSerializedCellVec::Serialize(LastKey), rangeIt->To.GetBuffer(), ResumeInclusive(), rangeIt->ToInclusive
                         )));
                     ++rangeIt;
                 }
@@ -238,6 +251,16 @@ public:
                 FillUnprocessedPoints(ev.Keys, reversed);
             } else {
                 FillUnprocessedRanges(ev.Ranges, keyTypes, reversed);
+                if (ev.Record.HasSampling()) {
+                    // Subsequent tokens index the ranges of this request, not
+                    // the original request before any checkpoint handovers.
+                    Ranges = ev.Ranges;
+                    LastKey = {};
+                    FirstUnprocessedRequest.Clear();
+                    if (SamplingContinuation) {
+                        *ev.Record.MutableSampling()->MutableContinuation() = *SamplingContinuation;
+                    }
+                }
                 for (auto& range : ev.Ranges) {
                     MakePrefixRange(range, keyTypes.size());
                 }
@@ -300,6 +323,7 @@ public:
         TShardState* Shard = nullptr;
         bool Finished = false;
         ui64 LastSeqNo;
+        bool SamplingCheckpoint = false;
         TMaybe<TString> SerializedContinuationToken;
 
         void RegisterMessage(const TEvDataShard::TEvReadResult& result) {
@@ -351,10 +375,11 @@ public:
         std::shared_ptr<NKikimr::NMiniKQL::TScopedAlloc> alloc,
         const NWilson::TTraceId& traceId,
         TIntrusivePtr<TKqpCounters> counters,
-        TVector<TSerializedCellVec> keyPoints)
+        TVector<TSerializedCellVec> keyPoints, bool expandToFullShards)
         : Settings(settings)
         , Arena(arena)
         , DirectKeyPoints(std::move(keyPoints))
+        , ExpandToFullShards(expandToFullShards)
         , LogPrefix(TStringBuilder() << "TxId: " << txId << ", task: " << taskId << ", CA Id " << computeActorId << ". ")
         , ComputeActorId(computeActorId)
         , InputIndex(inputIndex)
@@ -364,7 +389,7 @@ public:
         , Counters(counters)
         , UseFollowers(false)
         , PipeCacheId(MainPipeCacheId)
-        , ReadActorSpan(TWilsonKqp::ReadActor, NWilson::TTraceId(traceId), "ReadActor")
+        , ReadActorSpan(TWilsonKqp::ReadActor, NWilson::TTraceId(traceId), "Read table")
     {
         Y_ABORT_UNLESS(Arena);
         Y_ABORT_UNLESS(settings->GetArena() == Arena->Get());
@@ -439,7 +464,19 @@ public:
         PendingShards.PushBack(stateHolder.Get());
         auto& state = *stateHolder.Release();
 
-        if (!DirectKeyPoints.empty()) {
+        if (ExpandToFullShards) {
+            YQL_ENSURE(Settings->HasVectorTopK() && Settings->HasRanges() && !Settings->HasFullRange()
+                && Settings->GetRanges().KeyRangesSize() > 0
+                && Settings->GetRanges().KeyPointsSize() == 0
+                && DirectKeyPoints.empty() && !Settings->HasShardIdHint()
+                && !Settings->HasSampling());
+            // Resolve the complete layout to obtain both borders of every
+            // selected shard. Keep the original cluster ranges for selection;
+            // retries retain the selected shard's complete range and use the
+            // ordinary split/re-resolution path below.
+            const TVector<TCell> from(KeyColumnTypes.size());
+            state.AddRange(TSerializedTableRange(from, true, {}, false));
+        } else if (!DirectKeyPoints.empty()) {
             // Points handed over pre-parsed by an in-process parent actor; consume
             // them as-is instead of copying and re-parsing the settings' KeyPoints.
             YQL_ENSURE(!Settings->HasFullRange() && !Settings->HasRanges());
@@ -561,9 +598,9 @@ public:
         ResolveShardId += 1;
 
         ReadActorStateSpan = NWilson::TSpan(TWilsonKqp::ReadActorShardsResolve, ReadActorSpan.GetTraceId(),
-            "WaitForShardsResolve", NWilson::EFlags::AUTO_END);
+            "Locate shards", NWilson::EFlags::AUTO_END);
 
-        Send(MakeSchemeCacheID(), new TEvTxProxySchemeCache::TEvResolveKeySet(request));
+        Send(MakeSchemeCacheID(), new TEvTxProxySchemeCache::TEvResolveKeySet(request), 0, 0, ReadActorStateSpan.GetTraceId());
     }
 
     void HandleResolve(TEvTxProxySchemeCache::TEvResolveKeySetResult::TPtr& ev) {
@@ -669,6 +706,26 @@ public:
             state->FillUnprocessedPoints(points, Settings->GetReverse());
         }
 
+        const bool routeHnswShards = state->IsFake && ExpandToFullShards;
+        TVector<TSerializedTableRange> hnswRoutingRanges;
+        if (routeHnswShards) {
+            for (const auto& range : Settings->GetRanges().GetKeyRanges()) {
+                const TSerializedTableRange clusterRange(range);
+                const auto parent = clusterRange.To.GetCells();
+                YQL_ENSURE(parent.size() == 1 && !parent.front().IsNull()
+                    && clusterRange.ToInclusive && KeyColumnTypes.size() > 1);
+                // The scan's (parent-1, parent] prefix range is correct for
+                // rows, but its empty gap before (parent, NULL, ...) also
+                // intersects the preceding partition's conservative bounds.
+                // Start at the selected parent's actual minimum key when
+                // choosing complete graphs. NULL is the minimum of every
+                // suffix key type, including nullable and composite keys.
+                TVector<TCell> from(KeyColumnTypes.size());
+                from.front() = parent.front();
+                hnswRoutingRanges.emplace_back(from, true, parent, true);
+            }
+        }
+
         for (ui64 idx = 0; idx < keyDesc->GetPartitions().size(); ++idx) {
             const auto& partition = keyDesc->GetPartitions()[idx];
 
@@ -688,6 +745,29 @@ public:
                 {"pointsCount", points.size()});
 
             auto newShard = MakeHolder<TShardState>(partition.ShardId);
+
+            if (routeHnswShards) {
+                // Both partitions and centroid ranges are sorted by key.
+                for (; rangeIndex < hnswRoutingRanges.size(); ++rangeIndex) {
+                    const auto& clusterRange = hnswRoutingRanges[rangeIndex];
+                    if (partitionRange.From.size() == 1
+                            && CompareTypedCells(partitionRange.From.front(), clusterRange.To.GetCells().front(),
+                                KeyColumnTypes.front()) == 0) {
+                        // This short lower bound is after the entire parent subtree.
+                        continue;
+                    }
+                    const int comparison = CompareRanges(partitionRange, clusterRange.ToTableRange(), KeyColumnTypes);
+                    if (comparison > 0) {
+                        continue;
+                    }
+                    if (comparison == 0) {
+                        newShard->AddRange(TSerializedTableRange(partitionRange));
+                        newShards.push_back(std::move(newShard));
+                    }
+                    break;
+                }
+                continue;
+            }
 
             if (state->HasRanges()) {
                 for (ui64 j = rangeIndex; j < ranges.size(); ++j) {
@@ -709,6 +789,12 @@ public:
                             {"range", DebugPrintRange(KeyColumnTypes, intersection, tr)});
 
                         newShard->AddRange(TSerializedTableRange(intersection));
+                        if (j == 0 && state->SamplingContinuation) {
+                            // Only the first remaining range inherits the pending
+                            // selection. DataShard clips it to the child's range.
+                            newShard->SamplingContinuation = state->SamplingContinuation;
+                            newShard->SamplingContinuation->SetLastProcessedKeyInclusive(intersection.InclusiveFrom);
+                        }
                     } else {
                         break;
                     }
@@ -812,6 +898,9 @@ public:
         if (!Reads[id] || Reads[id].Finished) {
             return;
         }
+        if (Settings->HasSampling() && !Reads[id].SamplingCheckpoint) {
+            return RuntimeError("Sampled reader lost without a sampling checkpoint", NDqProto::StatusIds::ABORTED);
+        }
 
         auto* state = Reads[id].Shard;
 
@@ -824,6 +913,7 @@ public:
             ++TotalRetries;
 
             if (CheckShardRetriesExceeded(id)) {
+                ShardReadTrace.Retry(ReadActorSpan, state->TabletId, id);
                 ResetRead(id);
                 return ResolveShard(state);
             }
@@ -848,12 +938,16 @@ public:
         if (!Reads[id] || Reads[id].Finished) {
             return;
         }
+        if (Settings->HasSampling() && !Reads[id].SamplingCheckpoint) {
+            return RuntimeError("Sampled reader lost without a sampling checkpoint", NDqProto::StatusIds::ABORTED);
+        }
 
         auto state = Reads[id].Shard;
         YDB_LOG_DEBUG("Retrying read",
             {"logPrefix", this->LogPrefix},
             {"readId", id});
 
+        ShardReadTrace.Retry(ReadActorSpan, state->TabletId, id);
         ResetRead(id);
 
         if (Reads[id].SerializedContinuationToken) {
@@ -883,6 +977,13 @@ public:
 
         auto ev = GetDefaultReadSettings();
         auto& record = ev->Record;
+
+        if (Settings->HasSampling()) {
+            *record.MutableSampling() = Settings->GetSampling();
+            if (!state->HasRanges()) {
+                return RuntimeError("Sampling does not support key lookups", NDqProto::StatusIds::BAD_REQUEST);
+            }
+        }
 
         state->FillEvRead(*ev, KeyColumnTypes, Settings->GetReverse());
 
@@ -938,8 +1039,11 @@ public:
         record.SetMaxBytes(Min<ui64>(record.GetMaxBytes(), BufSize));
 
         record.SetResultFormat(Settings->GetDataFormat());
+        if (Settings->GetReadHints()) {
+            record.SetHints(Settings->GetReadHints());
+        }
 
-        if (Settings->HasLockTxId() && BrokenLocks.empty()) {
+        if (Settings->HasLockTxId() && LockInfo.BrokenLocks.empty()) {
             record.SetLockTxId(Settings->GetLockTxId());
             if (Settings->HasLockMode()) {
                 ev->Record.SetLockMode(Settings->GetLockMode());
@@ -985,7 +1089,7 @@ public:
             ev.Release(), state->TabletId, TEvPipeCache::TEvForwardOptions{
                 .AutoConnect = newPipe,
                 .Subscribe = newPipe}),
-            IEventHandle::FlagTrackDelivery, 0, ReadActorSpan.GetTraceId());
+            IEventHandle::FlagTrackDelivery, 0, ShardReadTrace.Start(ReadActorSpan, state->TabletId, id));
 
         if (!FirstShardStarted) {
             state->IsFirst = true;
@@ -1037,14 +1141,8 @@ public:
             return;
         }
 
-        TStringBuilder txLocks;
-        for (const auto& lock : record.GetTxLocks()) {
-            txLocks << lock.ShortDebugString();
-        }
-        TStringBuilder brokenTxlocks;
-        for (const auto& lock : record.GetBrokenTxLocks()) {
-            brokenTxlocks << lock.ShortDebugString();
-        }
+        ShardReadTrace.ReadResult(ReadActorSpan, Reads[id].Shard->TabletId,
+            ev->Sender.NodeId(), id, msg.GetRowsCount(), record.GetStatus().GetCode(), record.GetFinished());
 
         YDB_LOG_DEBUG("Received TEvReadResult from data shard",
             {"logPrefix", this->LogPrefix},
@@ -1053,8 +1151,8 @@ public:
             {"status", Ydb::StatusIds::StatusCode_Name(record.GetStatus().GetCode())},
             {"finished", record.GetFinished()},
             {"rowCount", record.GetRowCount()},
-            {"txLocks", txLocks},
-            {"brokenTxLocks", brokenTxlocks});
+            {"txLocks", FormatLocksForLog(record.GetTxLocks())},
+            {"brokenTxLocks", FormatLocksForLog(record.GetBrokenTxLocks())});
 
         if (!record.HasNodeId()) {
             Counters->ReadActorAbsentNodeId->Inc();
@@ -1094,8 +1192,45 @@ public:
         auto replyError = [&](auto message, auto status) {
             NYql::TIssues issues;
             NYql::IssuesFromMessage(record.GetStatus().GetIssues(), issues);
-            return RuntimeError(message, status, issues);
+            // Preserve the reason so explicit-snapshot queries can fail without retrying the same lost snapshot.
+            const auto issueCode = record.GetStatus().GetCode() == Ydb::StatusIds::PRECONDITION_FAILED
+                ? NYql::TIssuesIds::KIKIMR_PRECONDITION_FAILED : 0;
+            return RuntimeError(message, status, issues, issueCode);
         };
+
+        // Preserve schema errors so the session can invalidate a stale query plan.
+        if (Settings->HasSampling() && record.GetStatus().GetCode() != Ydb::StatusIds::SCHEME_ERROR) {
+            const auto status = record.GetStatus().GetCode();
+            NKikimrTxDataShard::TReadContinuationToken token;
+            const bool hasSamplingState = record.HasContinuationToken()
+                && token.ParseFromString(record.GetContinuationToken()) && token.HasSampling();
+            if (record.GetSeqNo() != Reads[id].LastSeqNo + 1) {
+                return replyError("Sampled reader lost a result before its sampling checkpoint", NDqProto::StatusIds::ABORTED);
+            }
+            if (status == Ydb::StatusIds::SUCCESS) {
+                // Older shards may ignore Sampling and finish a full read in
+                // one response, without ever returning a continuation token.
+                if (!record.HasSamplingStats()) {
+                    return replyError("DataShard did not confirm sampling support", NDqProto::StatusIds::ABORTED);
+                }
+                if (!record.GetFinished() && !hasSamplingState) {
+                    return replyError("Sampled read returned no sampling continuation", NDqProto::StatusIds::ABORTED);
+                }
+            } else {
+                // Only a terminal checkpoint from the reader proves that no
+                // unpublished decision remains. An earlier successful result
+                // is not sufficient to restart a lost reader.
+                if (!hasSamplingState || (status != Ydb::StatusIds::OVERLOADED && status != Ydb::StatusIds::NOT_FOUND)) {
+                    return replyError("Sampled reader lost without a sampling checkpoint", NDqProto::StatusIds::ABORTED);
+                }
+                Reads[id].SamplingCheckpoint = true;
+                Reads[id].SerializedContinuationToken = record.GetContinuationToken();
+                auto* shard = Reads[id].Shard;
+                shard->FirstUnprocessedRequest = token.GetFirstUnprocessedQuery();
+                shard->LastKey = TOwnedCellVec(TSerializedCellVec(token.GetLastProcessedKey()).GetCells());
+                shard->SamplingContinuation = token.GetSampling();
+            }
+        }
 
         if (UseFollowers && record.GetStatus().GetCode() != Ydb::StatusIds::SUCCESS && Reads[id].Shard->SuccessBatches > 0) {
             // read from follower is interrupted with error after several successful responses.
@@ -1134,46 +1269,37 @@ public:
                         NYql::NDqProto::StatusIds::UNAVAILABLE);
                 }
                 auto shard = Reads[id].Shard;
+                ShardReadTrace.Retry(ReadActorSpan, shard->TabletId, id);
                 ResetRead(id);
                 return ResolveShard(shard);
             }
+            case Ydb::StatusIds::SCHEME_ERROR: {
+                // Let the session invalidate cached query plans before retrying a schema change.
+                return replyError("Read schema error", NYql::NDqProto::StatusIds::SCHEME_ERROR);
+            }
+            case Ydb::StatusIds::PRECONDITION_FAILED:
+                if (Settings->GetReadHints() & NKikimrTxDataShard::TEvRead::HINT_READ_BACKUP_COPY) {
+                    return replyError("Backup table read failed", NYql::NDqProto::StatusIds::PRECONDITION_FAILED);
+                }
+                [[fallthrough]];
             default: {
                 return replyError("Read request aborted", NYql::NDqProto::StatusIds::ABORTED);
             }
-        }
-
-        for (auto& lock : record.GetTxLocks()) {
-            Locks.push_back(lock);
         }
 
         if (!Snapshot.IsValid()) {
             Snapshot = IKqpGateway::TKqpSnapshot(record.GetSnapshot().GetStep(), record.GetSnapshot().GetTxId());
         }
 
-        for (auto& lock : record.GetBrokenTxLocks()) {
-            BrokenLocks.push_back(lock);
-        }
-
-        // Collect deferred breaker info for TLI logging
-        {
-            const auto& traceIds = record.GetDeferredBreakerQuerySpanIds();
-            const auto& nodeIds = record.GetDeferredBreakerNodeIds();
-            for (int i = 0; i < traceIds.size(); ++i) {
-                DeferredBreakers.push_back({traceIds[i], i < nodeIds.size() ? nodeIds[i] : 0u});
-            }
-        }
-
-        if (record.HasDeferredVictimQuerySpanId() && DeferredVictimQuerySpanId == 0) {
-            DeferredVictimQuerySpanId = record.GetDeferredVictimQuerySpanId();
-        }
+        LockInfo.Add(record);
 
         if (UseFollowers) {
-            YQL_ENSURE(Locks.empty());
+            YQL_ENSURE(LockInfo.Locks.empty());
         }
 
         YDB_LOG_DEBUG("Collected transaction locks from read result",
             {"logPrefix", this->LogPrefix},
-            {"locksCount", Locks.size()});
+            {"locksCount", LockInfo.Locks.size()});
         Reads[id].SerializedContinuationToken = record.GetContinuationToken();
 
         ui64 seqNo = record.GetSeqNo();
@@ -1224,6 +1350,7 @@ public:
     }
 
     void ResetRead(size_t id) {
+        ShardReadTrace.Stop(id);
         if (Reads[id]) {
             Counters->SentIteratorCancels->Inc();
             auto* state = Reads[id].Shard;
@@ -1257,6 +1384,13 @@ public:
         }
         if (ResultColumns.empty()) {
             rowStats.AddStatistics({sizeof(ui64), sizeof(ui64)});
+        }
+        const auto& top = Settings->GetVectorTopK();
+        if (top.GetReturnScores() || top.GetReturnCosineSimilarity()) {
+            rowStats.AddStatistics({sizeof(NUdf::TUnboxedValue), sizeof(float)});
+        }
+        if (top.GetReturnCosineSimilarity()) {
+            rowStats.AddStatistics({sizeof(NUdf::TUnboxedValue), sizeof(double)});
         }
         return rowStats;
     }
@@ -1336,7 +1470,7 @@ public:
         TVector<NScheme::TTypeInfo> types;
         for (auto& column : Settings->GetColumns()) {
             if (!IsSystemColumn(column.GetId())) {
-                types.push_back(NScheme::TTypeInfo((NScheme::TTypeId)column.GetType()));
+                types.push_back(MakeTypeInfo(column));
             }
         }
 
@@ -1350,6 +1484,28 @@ public:
     NMiniKQL::TBytesStatistics PackCells(TResult& handle, i64& freeSpace) {
         auto& [shardId, result, batch, processedRows, packed, readId, seqNo] = handle;
         NMiniKQL::TBytesStatistics stats;
+        const auto& top = Settings->GetVectorTopK();
+        const auto& record = result->Get()->Record;
+        const bool returnCosineSimilarity = top.GetReturnCosineSimilarity();
+        const bool returnScores = top.GetReturnScores() || returnCosineSimilarity;
+        const bool hasScores = returnScores && record.VectorScoresSize() != 0;
+        const size_t scorePosition = Settings->ColumnsSize();
+        const size_t rowColumns = scorePosition + returnScores + returnCosineSimilarity;
+        if (hasScores) {
+            YQL_ENSURE(record.VectorScoresSize() == result->Get()->GetRowsCount(), "Invalid vector score count");
+            YQL_ENSURE(!returnCosineSimilarity || record.VectorCosineSimilaritiesSize() == record.VectorScoresSize(),
+                "Invalid cosine similarity count");
+        }
+        ui64 scoreRows = 0;
+        ui64 scoreVectorBytes = 0;
+        ui64 omittedScoreRows = 0;
+        Y_DEFER {
+            if (scoreRows) {
+                Counters->VectorScoreRows->Add(scoreRows);
+                Counters->VectorScoreEmbeddingPayloadBytes->Add(scoreVectorBytes);
+                Counters->VectorScoreOmittedRows->Add(omittedScoreRows);
+            }
+        };
         batch->reserve(batch->size());
         YDB_LOG_DEBUG("Entering PackCells for read result",
             {"logPrefix", this->LogPrefix},
@@ -1361,7 +1517,7 @@ public:
         for (size_t rowIndex = packed; rowIndex < result->Get()->GetRowsCount(); ++rowIndex) {
             const auto& row = result->Get()->GetCells(rowIndex);
             NUdf::TUnboxedValue* rowItems = nullptr;
-            batch->emplace_back(HolderFactory.CreateDirectArrayHolder(Settings->ColumnsSize(), rowItems));
+            batch->emplace_back(HolderFactory.CreateDirectArrayHolder(rowColumns, rowItems));
 
             i64 rowSize = 0;
             size_t columnIndex = 0;
@@ -1380,7 +1536,13 @@ public:
                 if (column.IsSystem) {
                     NMiniKQL::FillSystemColumn(rowItems[resultColumnIndex], shardId, column.Tag, column.TypeInfo);
                 } else {
-                    if (column.NotNull && row[columnIndex].IsNull()) {
+                    const bool scoreVector = returnScores && resultColumnIndex == top.GetColumn();
+                    const bool omittedVector = scoreVector && top.GetOmitVectorPayload() && hasScores;
+                    if (scoreVector) {
+                        scoreVectorBytes += row[columnIndex].Size();
+                        omittedScoreRows += omittedVector && row[columnIndex].IsNull();
+                    }
+                    if (column.NotNull && row[columnIndex].IsNull() && !omittedVector) {
                         ReportNullValue(result, columnIndex);
                         return stats;
                     }
@@ -1389,12 +1551,51 @@ public:
                 }
             }
 
+            if (returnScores) {
+                ++scoreRows;
+                const auto& embedding = rowItems[top.GetColumn()];
+                double distance;
+                if (hasScores) {
+                    distance = record.GetVectorScores(rowIndex);
+                } else {
+                    if (!VectorScoreClusters) {
+                        TString error;
+                        auto distanceSettings = NKMeans::MakeDistanceSettings(top.GetSettings());
+                        VectorScoreClusters = distanceSettings.vector_dimension()
+                            ? NKMeans::CreateClusters(distanceSettings, 0, error)
+                            : NKMeans::CreateClustersAutoDetect(std::move(distanceSettings), top.GetTargetVector(), 0, error);
+                        YQL_ENSURE(VectorScoreClusters, "Invalid vector score settings: " << error);
+                    }
+                    distance = embedding
+                        ? VectorScoreClusters->CalcDistance(embedding.AsStringRef(), top.GetTargetVector())
+                        : std::numeric_limits<double>::infinity();
+                }
+                rowSize += sizeof(double);
+                if (returnCosineSimilarity) {
+                    float similarity = -std::numeric_limits<float>::infinity();
+                    if (hasScores) {
+                        similarity = record.GetVectorCosineSimilarities(rowIndex);
+                    } else if (embedding) {
+                        similarity = NKMeans::CalcCosineSimilarity(embedding.AsStringRef(), top.GetTargetVector());
+                    }
+                    rowItems[scorePosition] = NUdf::TUnboxedValuePod(similarity);
+                    rowItems[scorePosition + 1] = NUdf::TUnboxedValuePod(distance);
+                    rowSize += sizeof(float);
+                } else {
+                    const bool innerProduct = top.GetSettings().metric() == Ydb::Table::VectorIndexSettings::SIMILARITY_INNER_PRODUCT;
+                    rowItems[scorePosition] = NUdf::TUnboxedValuePod(static_cast<float>(innerProduct ? -distance : distance));
+                }
+            }
             stats.DataBytes += rowSize;
             stats.AllocatedBytes += GetRowSize(rowItems).AllocatedBytes;
             freeSpace -= rowSize;
             packed = rowIndex + 1;
 
             if (freeSpace <= 0) {
+                if (packed < result->Get()->GetRowsCount()) {
+                    // The buffered rows need another poll even if the shard has finished.
+                    NotifyCA();
+                }
                 break;
             }
         }
@@ -1477,7 +1678,7 @@ public:
             size_t rowCount = result.ReadResult.Get()->Get()->GetRowsCount();
             if (rowCount == result.ProcessedRows) {
                 auto& record = msg.Record;
-                if (!Reads[id].Finished) {
+                if (!Reads[id].Finished && (!Settings->HasSampling() || !Reads[id].SamplingCheckpoint)) {
                     TMaybe<ui64> limit;
                     if (Settings->GetItemsLimit()) {
                         limit = Settings->GetItemsLimit() - Min(Settings->GetItemsLimit(), ReceivedRowCount);
@@ -1550,6 +1751,7 @@ public:
     }
 
     void FillExtraStats(NDqProto::TDqTaskStats* stats, bool last, const NYql::NDq::TDqMeteringStats* mstats) override {
+        AddReadTraceStats(ReadActorSpan, *stats, TotalRetries);
         if (last) {
             NDqProto::TDqTableStats* tableStats = nullptr;
             for (size_t i = 0; i < stats->TablesSize(); ++i) {
@@ -1583,16 +1785,7 @@ public:
             //tableStats->SetReadBytes(tableStats->GetReadBytes() + BytesStats.DataBytes);
             //tableStats->SetAffectedPartitions(tableStats->GetAffectedPartitions() + InFlightShards.Size());
 
-            // Add lock stats for broken locks from read operations
-            if (!BrokenLocks.empty()) {
-                NKqpProto::TKqpTaskExtraStats extraStats;
-                if (stats->HasExtra()) {
-                    stats->GetExtra().UnpackTo(&extraStats);
-                }
-                extraStats.MutableLockStats()->SetBrokenAsVictim(
-                    extraStats.GetLockStats().GetBrokenAsVictim() + BrokenLocks.size());
-                stats->MutableExtra()->PackFrom(extraStats);
-            }
+            LockInfo.FillExtraStats(stats);
         }
     }
 
@@ -1602,6 +1795,7 @@ public:
     void LoadState(const NYql::NDq::TSourceState&) override {}
 
     void PassAway() override {
+        ShardReadTrace.Finish(ReadActorSpan);
         Counters->ReadActorsCount->Dec();
         {
             auto guard = BindAllocator();
@@ -1614,13 +1808,18 @@ public:
                 Send(::FollowersPipeCacheId, new TEvPipeCache::TEvUnlink(0));
             }
         }
+        if (ReadActorSpan) {
+            AddReadTraceAttributes(ReadActorSpan, Settings->GetTable().GetTablePath(), ReceivedRowCount, TotalRetries);
+            ReadActorSpan.End();
+        }
         TBase::PassAway();
-
-        ReadActorSpan.End();
     }
 
-    void RuntimeError(const TString& message, NYql::NDqProto::StatusIds::StatusCode statusCode, const NYql::TIssues& subIssues = {}) {
+    void RuntimeError(const TString& message, NYql::NDqProto::StatusIds::StatusCode statusCode, const NYql::TIssues& subIssues = {},
+        NYql::TIssueCode issueCode = 0)
+    {
         NYql::TIssue issue(message);
+        issue.SetCode(issueCode, NYql::TSeverityIds::S_ERROR);
         for (const auto& i : subIssues) {
             issue.AddSubIssue(MakeIntrusive<NYql::TIssue>(i));
         }
@@ -1628,7 +1827,9 @@ public:
         NYql::TIssues issues;
         issues.AddIssue(std::move(issue));
 
+        ShardReadTrace.Finish(ReadActorSpan);
         if (ReadActorSpan) {
+            AddReadTraceAttributes(ReadActorSpan, Settings->GetTable().GetTablePath(), ReceivedRowCount, TotalRetries);
             ReadActorSpan.EndError(issues.ToOneLineString());
         }
 
@@ -1637,21 +1838,7 @@ public:
 
     TMaybe<google::protobuf::Any> ExtraData() override {
         google::protobuf::Any result;
-        NKikimrTxDataShard::TEvKqpInputActorResultInfo resultInfo;
-        for (auto& lock : Locks) {
-            resultInfo.AddLocks()->CopyFrom(lock);
-        }
-        for (auto& lock : BrokenLocks) {
-            resultInfo.AddLocks()->CopyFrom(lock);
-        }
-        // Add deferred breaker info for TLI logging
-        for (const auto& breaker : DeferredBreakers) {
-            resultInfo.AddDeferredBreakerQuerySpanIds(breaker.QuerySpanId);
-            resultInfo.AddDeferredBreakerNodeIds(breaker.NodeId);
-        }
-        if (DeferredVictimQuerySpanId) {
-            resultInfo.SetDeferredVictimQuerySpanId(DeferredVictimQuerySpanId);
-        }
+        auto resultInfo = LockInfo.GetExtraData();
         if (Settings->GetIsBatch() && !BatchOperationMaxRow.GetCells().empty()) {
             std::vector<TCell> keyRow;
             auto cells = BatchOperationMaxRow.GetCells();
@@ -1703,12 +1890,14 @@ private:
     // Pre-parsed point lookups passed in-process (see CreateKqpReadActor); moved
     // into the initial shard state by StartTableScan, empty afterwards.
     TVector<TSerializedCellVec> DirectKeyPoints;
+    const bool ExpandToFullShards;
 
     TVector<TResultColumn> ResultColumns;
     TVector<NScheme::TTypeInfo> KeyColumnTypes;
 
     NMiniKQL::TBytesStatistics BytesStats;
     ui64 ReceivedRowCount = 0;
+    std::unique_ptr<NKMeans::IClusters> VectorScoreClusters;
     ui64 ScannedRowCount = 0;  // Actual rows scanned (for VectorTopK, may differ from ReceivedRowCount)
     ui64 ScannedBytesCount = 0;
     ui64 ProcessedRowCount = 0;
@@ -1725,14 +1914,7 @@ private:
 
     TQueue<TResult> Results;
 
-    TVector<NKikimrDataEvents::TLock> Locks;
-    TVector<NKikimrDataEvents::TLock> BrokenLocks;
-    struct TDeferredBreakerInfo {
-        ui64 QuerySpanId = 0;
-        ui32 NodeId = 0;
-    };
-    TVector<TDeferredBreakerInfo> DeferredBreakers;
-    ui64 DeferredVictimQuerySpanId = 0;
+    TReadLockInfo LockInfo;
 
     IKqpGateway::TKqpSnapshot Snapshot;
 
@@ -1758,6 +1940,7 @@ private:
 
     bool FirstShardStarted = false;
 
+    TShardReadTrace ShardReadTrace;
     NWilson::TSpan ReadActorSpan;
     NWilson::TSpan ReadActorStateSpan;
 
@@ -1785,8 +1968,8 @@ std::pair<NYql::NDq::IDqComputeActorAsyncInput*, IActor*> CreateKqpReadActor(con
     std::shared_ptr<NKikimr::NMiniKQL::TScopedAlloc> alloc,
     const NWilson::TTraceId& traceId,
     TIntrusivePtr<TKqpCounters> counters,
-    TVector<TSerializedCellVec> keyPoints) {
-    auto* actor = new TKqpReadActor(settings, arena, computeActorId, inputIndex, statsLevel, txId, taskId, typeEnv, holderFactory, alloc, traceId, counters, std::move(keyPoints));
+    TVector<TSerializedCellVec> keyPoints, bool expandToFullShards) {
+    auto* actor = new TKqpReadActor(settings, arena, computeActorId, inputIndex, statsLevel, txId, taskId, typeEnv, holderFactory, alloc, traceId, counters, std::move(keyPoints), expandToFullShards);
     return std::make_pair<NYql::NDq::IDqComputeActorAsyncInput*, IActor*>(actor, actor);
 }
 

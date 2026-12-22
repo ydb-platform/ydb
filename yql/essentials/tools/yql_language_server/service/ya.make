@@ -2,12 +2,13 @@ LIBRARY()
 
 PEERDIR(
     yql/essentials/tools/yql_language_server/lsp/support
-    yql/essentials/public/fastcheck
+    yql/essentials/public/fastcheck/impl
     yql/essentials/public/sql_format
     yql/essentials/core/issue
     yql/essentials/sql/v1/ide/completion
-    yql/essentials/sql/v1/ide/completion/name/service/static
+    yql/essentials/sql/v1/ide/completion/name/service/static/impl
     yql/essentials/sql/v1/ide/completion/name/service/union
+    yql/essentials/sql/v1/ide/pure_ast
     yql/essentials/sql/v1/lexer/antlr4_pure
     yql/essentials/sql/v1/lexer/antlr4_pure_ansi
 )
@@ -18,6 +19,7 @@ SRCS(
     formatting.cpp
     layer.cpp
     radix.cpp
+    text_document.cpp
 )
 
 END()

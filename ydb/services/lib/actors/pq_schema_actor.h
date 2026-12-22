@@ -1,6 +1,6 @@
 #pragma once
 
-#include "consumers_advanced_monitoring_settings.h"
+#include <ydb/core/persqueue/public/schema/consumers_advanced_monitoring_settings.h>
 
 #include <ydb/core/grpc_services/rpc_scheme_base.h>
 #include <ydb/core/persqueue/public/schema/common.h>
@@ -235,7 +235,9 @@ namespace NKikimr::NGRpcProxy::V1 {
                 YDB_LOG_WARN_COMP(NKikimrServices::PERSQUEUE, "Unhandled",
                     {"eventType", ev->GetTypeRewrite()},
                     {"event", ev->GetTypeName()});
-                AFL_VERIFY_DEBUG(false)("eventType", ev->GetTypeRewrite())("event", ev->GetTypeName());
+                YDB_LOG_VERIFY_DEBUG(false,
+                    {"eventType", ev->GetTypeRewrite()},
+                    {"event", ev->GetTypeName()});
             }
         }
 
@@ -248,11 +250,11 @@ namespace NKikimr::NGRpcProxy::V1 {
 
 
     template<class TDerived, class TRequest>
-    class TPQGrpcSchemaBase : public NKikimr::NGRpcService::TRpcSchemeRequestActor<TDerived, TRequest>
+    class TPQGrpcSchemaBase : public NActors::TActorWithExceptionHandler<NKikimr::NGRpcService::TRpcSchemeRequestActor<TDerived, TRequest>>
                             , public TPQSchemaBase<TPQGrpcSchemaBase<TDerived, TRequest>>
-                            , public NActors::IActorExceptionHandler {
+    {
     protected:
-        using TBase = NKikimr::NGRpcService::TRpcSchemeRequestActor<TDerived, TRequest>;
+        using TBase = NActors::TActorWithExceptionHandler<NKikimr::NGRpcService::TRpcSchemeRequestActor<TDerived, TRequest>>;
         using TActorBase = TPQSchemaBase<TPQGrpcSchemaBase<TDerived, TRequest>>;
 
         using TProtoRequest = typename TRequest::TRequest;
@@ -353,11 +355,13 @@ namespace NKikimr::NGRpcProxy::V1 {
         bool ProcessCdc(const NSchemeCache::TSchemeCacheNavigate::TEntry& response) override {
             if constexpr (THasCdcStreamCompatibility<TDerived>::Value) {
                 if (static_cast<TDerived*>(this)->IsCdcStreamCompatible()) {
-                    AFL_ENSURE(response.ListNodeEntry)
-                        ("path", GetTopicPath())("database", TActorBase::Database);
-                    AFL_ENSURE(response.ListNodeEntry->Children.size() == 1)
-                        ("path", GetTopicPath())("database", TActorBase::Database)
-                        ("children", response.ListNodeEntry->Children.size());
+                    YDB_LOG_ENSURE(response.ListNodeEntry,
+                        {"path", GetTopicPath()},
+                        {"database", TActorBase::Database});
+                    YDB_LOG_ENSURE(response.ListNodeEntry->Children.size() == 1,
+                        {"path", GetTopicPath()},
+                        {"database", TActorBase::Database},
+                        {"children", response.ListNodeEntry->Children.size()});
                     PrivateTopicName = response.ListNodeEntry->Children.at(0).Name;
 
                     if (response.Self) {

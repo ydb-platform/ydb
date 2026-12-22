@@ -338,7 +338,7 @@ size_t WriteYson(char* buffer, const TUnversionedValue& unversionedValue)
 {
     // TODO(psushin): get rid of output stream.
     TMemoryOutput output(buffer, GetYsonSize(unversionedValue));
-    TYsonWriter writer(&output, EYsonFormat::Binary);
+    TBufferedYsonWriter writer(&output, EYsonFormat::Binary);
     switch (unversionedValue.Type) {
         case EValueType::Int64:
             writer.OnInt64Scalar(unversionedValue.Data.Int64);
@@ -366,6 +366,7 @@ size_t WriteYson(char* buffer, const TUnversionedValue& unversionedValue)
         default:
             YT_ABORT();
     }
+    writer.Flush();
     return output.Buf() - buffer;
 }
 
@@ -714,12 +715,6 @@ private:
     bool AttributesFound_ = false;
 };
 
-void ValidateAnyValue(TStringBuf yson)
-{
-    TYsonAnyValidator validator;
-    ParseYsonStringBuffer(yson, EYsonType::Node, &validator);
-}
-
 bool CheckSortedAnyValue(TStringBuf yson)
 {
     TYsonAnyValidator validator;
@@ -855,6 +850,14 @@ void ValidateClientRow(
 }
 
 } // namespace
+
+////////////////////////////////////////////////////////////////////////////////
+
+void ValidateAnyValue(TStringBuf yson)
+{
+    TYsonAnyValidator validator;
+    ParseYsonStringBuffer(yson, EYsonType::Node, &validator);
+}
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -1311,12 +1314,16 @@ bool ValidateNonKeyColumnsAgainstLock(
         if (mappedId < 0 || mappedId >= std::ssize(schema.Columns())) {
             int size = nameTable->GetSize();
             if (value.Id >= size) {
-                THROW_ERROR_EXCEPTION("Expected value id in range [0:%v] but got %v",
+                THROW_ERROR_EXCEPTION(
+                    NTableClient::EErrorCode::SchemaViolation,
+                    "Expected value id in range [0:%v] but got %v",
                     size - 1,
                     value.Id);
             }
 
-            THROW_ERROR_EXCEPTION("Unexpected column %Qv",
+            THROW_ERROR_EXCEPTION(
+                NTableClient::EErrorCode::SchemaViolation,
+                "Unexpected column %Qv",
                 nameTable->GetName(value.Id));
         }
 
@@ -1331,7 +1338,9 @@ bool ValidateNonKeyColumnsAgainstLock(
             hasNonKeyColumns = true;
 
             if (lockType != ELockType::Exclusive && lockType != ELockType::SharedWrite) {
-                THROW_ERROR_EXCEPTION("No write lock taken for column %Qv",
+                THROW_ERROR_EXCEPTION(
+                    NTableClient::EErrorCode::RequiredWriteLockMissing,
+                    "No write lock taken for column %Qv",
                     nameTable->GetName(value.Id));
             }
         }
@@ -1498,16 +1507,15 @@ static TLegacyOwningKey MakeSentinelKey(EValueType type)
     return builder.FinishRow();
 }
 
-static const TLegacyOwningKey CachedMinKey = MakeSentinelKey(EValueType::Min);
-static const TLegacyOwningKey CachedMaxKey = MakeSentinelKey(EValueType::Max);
-
 const TLegacyOwningKey MinKey()
 {
+    static const TLegacyOwningKey CachedMinKey = MakeSentinelKey(EValueType::Min);
     return CachedMinKey;
 }
 
 const TLegacyOwningKey MaxKey()
 {
+    static const TLegacyOwningKey CachedMaxKey = MakeSentinelKey(EValueType::Max);
     return CachedMaxKey;
 }
 
@@ -1517,10 +1525,9 @@ static TLegacyOwningKey MakeEmptyKey()
     return builder.FinishRow();
 }
 
-static const TLegacyOwningKey CachedEmptyKey = MakeEmptyKey();
-
 const TLegacyOwningKey EmptyKey()
 {
+    static const TLegacyOwningKey CachedEmptyKey = MakeEmptyKey();
     return CachedEmptyKey;
 }
 

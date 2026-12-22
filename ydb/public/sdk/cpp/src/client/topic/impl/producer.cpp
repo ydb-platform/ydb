@@ -551,12 +551,18 @@ void TProducer::TEventsWorker::HandleSessionClosedEvent(TSessionClosedEvent&& ev
         partitionIt->second.Locked_ = true;
     }
 
-    if (event.GetStatus() == EStatus::OVERLOADED) {
+    if (IsInactivePartitionError(event.GetStatus(), event.GetIssues())) {
+        if (Producer->WriterMetrics) {
+            Producer->WriterMetrics->RecordSessionError(ESessionErrorRetryDecision::Retry, event.GetStatus());
+        }
         Producer->HandleAutoPartitioning(partition);
         return;
     }
 
     if (!CloseEvent.has_value()) {
+        if (Producer->WriterMetrics) {
+            Producer->WriterMetrics->RecordSessionError(ESessionErrorRetryDecision::Stop, event.GetStatus());
+        }
         CloseEvent = std::move(event);
     }
     Producer->NonBlockingClose();
@@ -641,6 +647,9 @@ void TProducer::TEventsWorker::SubscribeToPartition(std::uint32_t partition) {
     }
 
     if (partitionIt->second.IsSplitted() || Producer->SplittedPartitionWorkers.contains(partition)) {
+        std::lock_guard lock(Lock);
+        SubscribedPartitions.erase(partition);
+        ReadyFutures.erase(partition);
         partitionIt->second.Future(NThreading::MakeFuture());
         return;
     }
@@ -649,6 +658,13 @@ void TProducer::TEventsWorker::SubscribeToPartition(std::uint32_t partition) {
     auto newFuture = wrappedSession->Session->WaitEvent();
     std::weak_ptr<TProducer> producer = Producer->shared_from_this();
     std::weak_ptr<TEventsWorker> self = shared_from_this();
+
+    {
+        // Arm the subscription before Subscribe(): WaitEvent() may run the callback
+        // synchronously, and that callback takes Lock itself.
+        std::lock_guard lock(Lock);
+        SubscribedPartitions.insert(partition);
+    }
 
     newFuture.Subscribe([self, producer, partition](const NThreading::TFuture<void>&) {
         auto producerPtr = producer.lock();
@@ -663,11 +679,25 @@ void TProducer::TEventsWorker::SubscribeToPartition(std::uint32_t partition) {
 
         {
             std::lock_guard lock(selfPtr->Lock);
+            if (!selfPtr->SubscribedPartitions.contains(partition)) {
+                return;
+            }
             selfPtr->ReadyFutures.insert(partition);
         }
         producerPtr->RunMainWorker(static_cast<std::int64_t>(partition));
     });
-    partitionIt->second.Future(newFuture);
+
+    {
+        std::lock_guard lock(Lock);
+        if (!SubscribedPartitions.contains(partition)) {
+            return;
+        }
+        // The callback above may have run synchronously and mutated Partitions.
+        auto subscribedPartition = Producer->Partitions.find(partition);
+        if (subscribedPartition != Producer->Partitions.end()) {
+            subscribedPartition->second.Future(newFuture);
+        }
+    }
 }
 
 std::optional<TSessionClosedEvent> TProducer::TEventsWorker::GetSessionClosedEvent() {
@@ -720,6 +750,9 @@ bool TProducer::TEventsWorker::TransferEventsToOutputQueue() {
             }
         }
         Producer->MessagesWritten++;
+        if (Producer->WriterMetrics) {
+            Producer->WriterMetrics->OnCompleted(messagesWorker->GetFrontInFlightMessage().FirstHandOffAt);
+        }
         messagesWorker->HandleAck();
     };
 
@@ -870,6 +903,11 @@ NThreading::TFuture<void> TProducer::TEventsWorker::WaitEvent() {
 }
 
 void TProducer::TEventsWorker::UnsubscribeFromPartition(std::uint32_t partition) {
+    // SubscribeToPartition's WaitEvent callback inserts into ReadyFutures on the gRPC
+    // thread. Clear the subscription under the same Lock so that insert cannot race
+    // with erase, and a callback that already lost the race does not resurrect the partition.
+    std::lock_guard lock(Lock);
+    SubscribedPartitions.erase(partition);
     ReadyFutures.erase(partition);
     auto partitionIt = Producer->Partitions.find(partition);
     if (partitionIt != Producer->Partitions.end()) {
@@ -929,10 +967,10 @@ TProducer::WrappedWriteSessionPtr TProducer::TSessionsWorker::CreateWriteSession
     TWriteSessionSettings alteredSettings = Producer->Settings;
 
     alteredSettings
+        .WriterName({})
         .ProducerId(producerId)
         .MessageGroupId(producerId)
         .MaxMemoryUsage(std::numeric_limits<std::uint64_t>::max())
-        .RetryPolicy(Producer->RetryPolicy)
         .EventHandlers(TWriteSessionSettings::TEventHandlers()
         .ReadyToAcceptHandler({})
         .AcksHandler({})
@@ -943,7 +981,7 @@ TProducer::WrappedWriteSessionPtr TProducer::TSessionsWorker::CreateWriteSession
         alteredSettings.PartitionId(partitionId);
     }
     auto writeSession = std::make_shared<TWriteSessionWrapper>(
-        Producer->Client->CreateWriteSession(alteredSettings),
+        Producer->Client->CreateWriteSession(alteredSettings, directToPartition),
         partition,
         directToPartition
     );
@@ -1231,6 +1269,9 @@ void TProducer::TMessagesWorker::DoWork() {
                 }
 
                 Producer->Metrics.AddWriteLag((TInstant::Now() - head->CreateTimestamp.value_or(TInstant::Now())).MilliSeconds());
+                if (Producer->WriterMetrics) {
+                    Producer->WriterMetrics->OnHandOff(head->FirstHandOffAt);
+                }
                 head->Sent = true;
                 messages.pop_front();
             }
@@ -1496,40 +1537,6 @@ void TProducer::TMessagesWorker::RebuildPendingMessagesIndex(std::uint32_t parti
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
-// TProducer::TProducerRetryPolicy
-
-TProducer::TProducerRetryPolicy::TProducerRetryPolicy(TProducer* producer)
-    : Producer(producer)
-{}
-
-typename TProducer::TProducerRetryPolicy::IRetryState::TPtr TProducer::TProducerRetryPolicy::CreateRetryState() const {
-    struct TRetryState : public IRetryState {
-        TRetryState(TProducer* producer)
-            : Producer(producer)
-        {}
-        ~TRetryState() = default;
-        TMaybe<TDuration> GetNextRetryDelay(EStatus status) override {
-            if (status == EStatus::OVERLOADED) {
-                return Nothing();
-            }
-
-            if (!UserRetryState) {
-                auto policy = Producer->Settings.RetryPolicy_ ? Producer->Settings.RetryPolicy_ : NYdb::NTopic::IRetryPolicy::GetDefaultPolicy();
-                UserRetryState = policy->CreateRetryState();
-            }
-
-            return UserRetryState->GetNextRetryDelay(status);
-        }
-
-    private:
-        TProducer* Producer;
-        IRetryState::TPtr UserRetryState;
-    };
-    
-    return std::make_unique<TRetryState>(Producer);
-}
-
-////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 // TProducer::Metrics
 
 void TProducer::TMetricGauge::Add(std::uint64_t value) {
@@ -1647,6 +1654,13 @@ TProducer::TProducer(
         ythrow TContractViolation("Producer is not supported for federation");
     }
 
+    if (auto registry = Connections->GetExternalMetricRegistry();
+        registry && !Settings.WriterName_.empty() && !WriterNameLease.TryAcquire(registry.get(), Settings.WriterName_))
+    {
+        ythrow TContractViolation("Writer name '" + Settings.WriterName_ + "' is already in use for this metric registry");
+    }
+    WriterMetrics = TWriterMetrics::Create(Connections, Settings, Settings.MaxMemoryUsage_ / 2);
+
     TDescribeTopicSettings describeTopicSettings;
     auto topicConfig = DescribeTopicWithRetries(client.get(), settings.Path_, describeTopicSettings, DbDriverState, LogPrefix());
     auto partitions = topicConfig.GetTopicDescription().GetPartitions();
@@ -1738,7 +1752,6 @@ TProducer::TProducer(
     SessionsWorker = std::make_shared<TSessionsWorker>(this);
     MessagesWorker = std::make_shared<TMessagesWorker>(this);
     EventsWorker = std::make_shared<TEventsWorker>(this);
-    RetryPolicy = std::make_shared<TProducerRetryPolicy>(this);
 
     if (Settings.AsyncExecutionMode_) {
         MainWorkerThread = SystemThreadFactory()->Run([this] {
@@ -1809,6 +1822,10 @@ TCloseResult TProducer::Close(TDuration closeTimeout) {
     ShutdownFuture.Wait(CloseDeadline);
     RunUserEventLoop();
     Done.store(true);
+    WriterNameLease.Release();
+    if (WriterMetrics) {
+        WriterMetrics->OnClosed();
+    }
     WakeMainWorkerThread();
 
     {
@@ -1832,6 +1849,10 @@ TCloseResult TProducer::Close(TDuration closeTimeout) {
 void TProducer::NonBlockingClose() {
     Closed.store(true);
     Done.store(true);
+    WriterNameLease.Release();
+    if (WriterMetrics) {
+        WriterMetrics->OnClosed();
+    }
     WakeMainWorkerThread();
 }
 
@@ -2001,7 +2022,9 @@ void TProducer::RunUserEventLoop() {
 
 bool TProducer::IsFederation(const std::string& endpoint) {
     std::string_view host = GetHost(endpoint);
-    return host == "logbroker.yandex.net" || host == "logbroker-prestable.yandex.net";
+    return host == "logbroker.yandex.net" ||
+           host == "logbroker-prestable.yandex.net" ||
+           host.ends_with(".lbk.logbroker.yandex.net");
 }
 
 void TProducer::GetSessionClosedEventAndDie(WrappedWriteSessionPtr wrappedSession, std::optional<TSessionClosedEvent> sessionClosedEvent) {
@@ -2018,7 +2041,9 @@ void TProducer::GetSessionClosedEventAndDie(WrappedWriteSessionPtr wrappedSessio
         }
     }
 
-    if (!receivedSessionClosedEvent || receivedSessionClosedEvent->GetStatus() == EStatus::SUCCESS || receivedSessionClosedEvent->GetStatus() == EStatus::OVERLOADED) {
+    if (!receivedSessionClosedEvent || receivedSessionClosedEvent->IsSuccess() ||
+        IsInactivePartitionError(receivedSessionClosedEvent->GetStatus(), receivedSessionClosedEvent->GetIssues()))
+    {
         LOG_LAZY(DbDriverState->Log, TLOG_ERR, LogPrefix() << "Failed to get session closed event");
         EventsWorker->HandleSessionClosedEvent(std::move(*sessionClosedEvent), wrappedSession->Partition);
     } else {
@@ -2070,6 +2095,9 @@ void TProducer::ReserveMemory(std::uint64_t size) {
 void TProducer::ReleaseReservedMemory(std::uint64_t size) {
     const auto previous = ReservedMemory.fetch_sub(size, std::memory_order_acq_rel);
     Y_ABORT_UNLESS(size <= previous, "ReservedMemory is less than the released message size");
+    if (WriterMetrics) {
+        WriterMetrics->AddBufferUsed(-static_cast<std::int64_t>(size));
+    }
 }
 
 std::optional<TWriteResult> TProducer::ReserveMemoryForWrite(std::uint64_t size, bool checkMemory) {
@@ -2081,6 +2109,9 @@ std::optional<TWriteResult> TProducer::ReserveMemoryForWrite(std::uint64_t size,
         }
     } else {
         ReserveMemory(size);
+    }
+    if (WriterMetrics) {
+        WriterMetrics->AddBufferUsed(static_cast<std::int64_t>(size));
     }
 
     return std::nullopt;
@@ -2136,6 +2167,9 @@ TWriteResult TProducer::WriteToExplicitPartition(
             return *error;
         }
 
+        if (WriterMetrics) {
+            WriterMetrics->OnAccepted(message);
+        }
         Metrics.IncIncomingMessages();
         MessagesWorker->AddMessage(std::string{}, std::string{}, std::move(message), partition);
         RunUserEventLoop();
@@ -2365,6 +2399,9 @@ TWriteResult TProducer::WriteInternal(TWriteMessage& message, bool checkMemory) 
             return *error;
         }
 
+        if (WriterMetrics) {
+            WriterMetrics->OnAccepted(message);
+        }
         try {
             ClientRequests.Enqueue(TClientRequest(TMessageInfo(std::move(message))));
         } catch (...) {
@@ -2388,6 +2425,9 @@ TWriteResult TProducer::Write(TWriteMessage&& message) {
     auto sleepTimeMs = DEFAULT_START_BLOCK_TIMEOUT;
     for (;;) {
         auto result = WriteInternal(message, true);
+        if (WriterMetrics) {
+            WriterMetrics->OnBufferWaited(result.IsQueued(), Settings.MaxBlockTimeout_ - remainingTimeout);
+        }
         if (!result.IsTimeout() || remainingTimeout == TDuration::Zero()) {
             return result;
         }
@@ -2478,8 +2518,10 @@ TProducer::THashPartitionChooser::THashPartitionChooser(std::vector<std::uint32_
 }
 
 std::pair<std::uint32_t, std::string> TProducer::THashPartitionChooser::ChoosePartition(const std::string_view key) {
+    constexpr auto mask = 0x7FFFFFFF;
+    constexpr auto seed = 0x9747b28c;
     // Partitions is guaranteed non-empty by the constructor invariant.
-    auto hash = MurmurHash<std::uint64_t>(key.data(), key.size());
+    auto hash = MurmurHash<std::uint32_t>(key.data(), key.size(), seed) & mask;
     return {Partitions[hash % Partitions.size()], ""};
 }
 

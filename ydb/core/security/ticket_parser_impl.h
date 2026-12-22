@@ -98,10 +98,7 @@ private:
     };
 
     using TEvAccessServiceAuthenticateRequest = TEvRequestWithKey<NCloud::TEvAccessService::TEvAuthenticateRequest>;
-    using TEvAccessServiceAuthorizeRequest = TEvRequestWithKey<NCloud::TEvAccessService::TEvAuthorizeRequest>;
-    using TEvAccessServiceAuthenticateRequestV2 = TEvRequestWithKey<NCloud::TEvAccessService::TEvAuthenticateRequestV2>;
-    using TEvAccessServiceAuthorizeRequestV2 = TEvRequestWithKey<NCloud::TEvAccessService::TEvAuthorizeRequestV2>;
-    using TEvAccessServiceBulkAuthorizeRequestV2 = TEvRequestWithKey<NCloud::TEvAccessService::TEvBulkAuthorizeRequestV2>;
+    using TEvAccessServiceBulkAuthorizeRequest = TEvRequestWithKey<NCloud::TEvAccessService::TEvBulkAuthorizeRequest>;
     using TEvAccessServiceGetUserAccountRequest = TEvRequestWithKey<NCloud::TEvUserAccountService::TEvGetUserAccountRequest>;
     using TEvAccessServiceGetServiceAccountRequest = TEvRequestWithKey<NCloud::TEvServiceAccountService::TEvGetServiceAccountRequest>;
     using TEvNebiusAccessServiceAuthorizeRequest = TEvRequestWithKey<NNebiusCloud::TEvAccessService::TEvAuthorizeRequest>;
@@ -148,15 +145,16 @@ protected:
         TInstant ExpireTime;
         TInstant AccessTime;
         TDuration CurrentDelay = TDuration::Seconds(1);
-        TString PeerName;
+        TEvTicketParser::TEvAuthorizeTicket::TTraceContext TraceContext;
         TString Database;
         TStackVec<TString> AdditionalSIDs;
         bool RefreshRetryableErrorImmediately = false;
         TExternalAuthInfo ExternalAuthInfo;
         bool IsLowRequestPriority = false;
 
-        TTokenRecordBase(const TStringBuf ticket)
+        TTokenRecordBase(const TStringBuf ticket, const TString& peerName, const TString& requestId)
             : Ticket(ticket)
+            , TraceContext(peerName, requestId)
         {}
 
         void SetToken(const TIntrusivePtr<NACLib::TUserToken>& token) {
@@ -317,7 +315,7 @@ protected:
     }
 
     bool AccessServiceEnabled() const {
-        return (AccessServiceValidatorV1 && AccessServiceValidatorV2) || NebiusAccessServiceValidator;
+        return AccessServiceValidator || NebiusAccessServiceValidator;
     }
 
     bool ExternalIdpEnabled() const {
@@ -325,11 +323,11 @@ protected:
     }
 
     bool ApiKeyEnabled() const {
-        return AccessServiceValidatorV1 && AccessServiceValidatorV2 && Config.GetUseAccessServiceApiKey();
+        return AccessServiceValidator && Config.GetUseAccessServiceApiKey();
     }
 
     bool IsAccessKeySignatureSupported() const {
-        return AccessServiceValidatorV1 && AccessServiceValidatorV2; // Signature is supported by Yandex AccessService and is not supported by Nebius AccessService
+        return static_cast<bool>(AccessServiceValidator); // Signature is supported by Yandex AccessService and is not supported by Nebius AccessService
     }
 
 private:
@@ -357,8 +355,7 @@ private:
     TDuration LifeTime = TDuration::Hours(1); // for how long ticket will remain in the cache after last access
     TDuration AsSignatureExpireTime = TDuration::Minutes(1);
 
-    TActorId AccessServiceValidatorV1;
-    TActorId AccessServiceValidatorV2;
+    TActorId AccessServiceValidator;
     TActorId UserAccountService;
     TActorId ServiceAccountService;
     TActorId NebiusAccessServiceValidator;
@@ -377,6 +374,7 @@ private:
         return static_cast<TDerived*>(this);
     }
 
+protected:
     static TString GetKey(TEvTicketParser::TEvAuthorizeTicket* request) {
         TStringStream key;
         if (request->Signature.AccessKeyId) {
@@ -409,6 +407,7 @@ private:
         return key.Str();
     }
 
+private:
     TInstant GetAsSignatureExpireTime(TInstant now) const {
         return now + AsSignatureExpireTime;
     }
@@ -447,12 +446,12 @@ private:
             }
         }
 
+        request->RequestId = record.TraceContext.RequestId;
+        request->PeerName = record.TraceContext.PeerName;
+
         auto& headers = request->Headers;
         if (record.IsLowRequestPriority) {
             headers["x-ya-priority"] = "low";
-        }
-        if (!record.PeerName.empty()) {
-            headers["x-user-ip"] = record.PeerName;
         }
 
         return request;
@@ -510,43 +509,16 @@ private:
     }
 
     template <typename TTokenRecord>
-    void AccessServiceAuthorize(const TString& key, TTokenRecord& record) const {
-        const bool useV2 = AppData()->FeatureFlags.GetEnableAccessServiceV2Interface();
-
-        const auto setupAccessServiceRequest = [&](auto& request, const TString& permissionName) {
-            request->Request.set_permission(permissionName);
-            AddResourcePaths(record, permissionName, &request->Request);
-        };
-
-        for (const auto& [permissionName, permissionRecord] : record.Permissions) {
-            YDB_LOG_TRACE_COMP(NKikimrServices::TICKET_PARSER, "Ticket asking for AccessServiceAuthorization" << (useV2 ? "V2" : "V1"),
-                {"ticket", record.GetMaskedTicket()},
-                {"permission", permissionName}
-            );
-
-            record.ResponsesLeft++;
-
-            if (useV2) {
-                auto request = CreateAccessServiceRequest<TEvAccessServiceAuthorizeRequestV2>(key, record);
-                setupAccessServiceRequest(request, permissionName);
-                Send(AccessServiceValidatorV2, request.Release());
-            } else {
-                auto request = CreateAccessServiceRequest<TEvAccessServiceAuthorizeRequest>(key, record);
-                setupAccessServiceRequest(request, permissionName);
-                Send(AccessServiceValidatorV1, request.Release());
-            }
-        }
-    }
-
-    template <typename TTokenRecord>
     void AccessServiceBulkAuthorize(const TString& key, TTokenRecord& record) const {
-        auto request = CreateAccessServiceRequest<TEvAccessServiceBulkAuthorizeRequestV2>(key, record);
+        auto request = CreateAccessServiceRequest<TEvAccessServiceBulkAuthorizeRequest>(key, record);
         if (Config.HasAccessServiceTokenName() && Config.GetTokenManager().GetEnable()) {
             auto it = ServiceTokens.find(Config.GetAccessServiceTokenName());
             if (it != ServiceTokens.end()) {
                 request->Token = it->second;
-                YDB_LOG_TRACE_COMP(NKikimrServices::TICKET_PARSER, "Create BulkAuthorizeV2 request",
-                    {"token", MaskTicket(request->Token)}
+                YDB_LOG_TRACE_COMP(NKikimrServices::TICKET_PARSER, "Create BulkAuthorize request",
+                    {"token", MaskTicket(request->Token)},
+                    {"peerName", record.TraceContext.PeerName},
+                    {"requestId", record.TraceContext.RequestId}
                 );
             }
         }
@@ -558,20 +530,21 @@ private:
             requestForPermissions << " " << permissionName;
         }
         request->Request.set_result_filter(yandex::cloud::priv::accessservice::v2::BulkAuthorizeRequest::ALL_FAILED);
-        YDB_LOG_TRACE_COMP(NKikimrServices::TICKET_PARSER, "Ticket asking for AccessServiceBulkAuthorizationV2",
+        YDB_LOG_TRACE_COMP(NKikimrServices::TICKET_PARSER, "Ticket asking for AccessServiceBulkAuthorization",
             {"ticket", record.GetMaskedTicket()},
-            {"requestForPermissions", requestForPermissions}
+            {"requestForPermissions", requestForPermissions},
+            {"peerName", record.TraceContext.PeerName},
+            {"requestId", record.TraceContext.RequestId}
         );
         record.ResponsesLeft++;
-        Send(AccessServiceValidatorV2, request.Release());
+        Send(AccessServiceValidator, request.Release());
     }
 
     template <typename TTokenRecord>
     void NebiusAccessServiceAuthorize(const TString& key, TTokenRecord& record) const {
         auto request = MakeHolder<TEvNebiusAccessServiceAuthorizeRequest>(key);
-        if (!record.PeerName.empty()) {
-            request->Headers["x-user-ip"] = record.PeerName;
-        }
+        request->RequestId = record.TraceContext.RequestId;
+        request->PeerName = record.TraceContext.PeerName;
         TStringBuilder requestForPermissions;
         i64 i = 0;
         for (const auto& [permissionName, permissionRecord] : record.Permissions) {
@@ -584,7 +557,9 @@ private:
         }
         YDB_LOG_TRACE_COMP(NKikimrServices::TICKET_PARSER, "Ticket asking for AccessServiceAuthorizationV1(",
             {"ticket", record.GetMaskedTicket()},
-            {"requestForPermissions", requestForPermissions}
+            {"requestForPermissions", requestForPermissions},
+            {"peerName", record.TraceContext.PeerName},
+            {"requestId", record.TraceContext.RequestId}
         );
         record.ResponsesLeft++;
         Send(NebiusAccessServiceValidator, request.Release());
@@ -594,47 +569,40 @@ private:
     void RequestAccessServiceAuthorization(const TString& key, TTokenRecord& record) const {
         if (NebiusAccessServiceValidator) {
             NebiusAccessServiceAuthorize(key, record);
-        } else if (AppData()->FeatureFlags.GetEnableAccessServiceBulkAuthorization()) {
-            AccessServiceBulkAuthorize(key, record);
         } else {
-            AccessServiceAuthorize(key, record);
+            AccessServiceBulkAuthorize(key, record);
         }
     }
 
     template <typename TTokenRecord>
     void AccessServiceAuthenticate(const TString& key, TTokenRecord& record) const {
-        const bool useV2 = AppData()->FeatureFlags.GetEnableAccessServiceV2Interface();
-
-        YDB_LOG_TRACE_COMP(NKikimrServices::TICKET_PARSER, "Ticket asking for AccessServiceAuthentication" << (useV2 ? "V2" : "V1"),
-            {"ticket", record.GetMaskedTicket()}
+        YDB_LOG_TRACE_COMP(NKikimrServices::TICKET_PARSER, "Ticket asking for AccessServiceAuthentication",
+            {"ticket", record.GetMaskedTicket()},
+            {"peerName", record.TraceContext.PeerName},
+            {"requestId", record.TraceContext.RequestId}
         );
 
-        if (useV2) {
-            auto request = CreateAccessServiceRequest<TEvAccessServiceAuthenticateRequestV2>(key, record);
-            Send(AccessServiceValidatorV2, request.Release());
-        } else {
-            auto request = CreateAccessServiceRequest<TEvAccessServiceAuthenticateRequest>(key, record);
-            Send(AccessServiceValidatorV1, request.Release());
-        }
+        auto request = CreateAccessServiceRequest<TEvAccessServiceAuthenticateRequest>(key, record);
+        Send(AccessServiceValidator, request.Release());
     }
 
     template <typename TTokenRecord>
     void NebiusAccessServiceAuthenticate(const TString& key, TTokenRecord& record) const {
         auto request = MakeHolder<TEvNebiusAccessServiceAuthenticateRequest>(key);
+        request->RequestId = record.TraceContext.RequestId;
+        request->PeerName = record.TraceContext.PeerName;
         request->Request.set_iam_token(record.Ticket);
-        if (!record.PeerName.empty()) {
-            request->Headers["x-user-ip"] = record.PeerName;
-        }
         Send(NebiusAccessServiceValidator, request.Release());
     }
 
     template <typename TTokenRecord>
     void RequestAccessServiceAuthentication(const TString& key, TTokenRecord& record) const {
         const bool useNebius = static_cast<bool>(NebiusAccessServiceValidator);
-        const bool useV2 = !useNebius && AppData()->FeatureFlags.GetEnableAccessServiceV2Interface();
 
-        YDB_LOG_TRACE_COMP(NKikimrServices::TICKET_PARSER, "Ticket asking for AccessServiceAuthentication" << (useNebius ? "V1(Nebius)" : (useV2 ? "V2" : "V1")),
-            {"ticket", record.GetMaskedTicket()}
+        YDB_LOG_TRACE_COMP(NKikimrServices::TICKET_PARSER, "Ticket asking for AccessServiceAuthentication" << (useNebius ? " (Nebius)" : ""),
+            {"ticket", record.GetMaskedTicket()},
+            {"peerName", record.TraceContext.PeerName},
+            {"requestId", record.TraceContext.RequestId}
         );
 
         record.ResponsesLeft++;
@@ -646,7 +614,7 @@ private:
         }
     }
 
-    template <typename TSubject> // Yandex IAM v1/v2
+    template <typename TSubject> // Yandex IAM
     bool GetSubjectId(const TSubject& subjectProto, TString& subjectId) {
         switch (subjectProto.type_case()) {
         case TSubject::TypeCase::kUserAccount:
@@ -695,10 +663,6 @@ private:
         return true;
     }
 
-    bool ApplySubjectName(const yandex::cloud::priv::servicecontrol::v1::AuthenticateResponse& response, TString& subject, TString& error) {
-        return ApplySubjectName(response.subject(), subject, error);
-    }
-
     bool ApplySubjectName(const yandex::cloud::priv::accessservice::v2::BulkAuthorizeResponse& response, TString& subject, TString& error) {
         return ApplySubjectName(response.subject(), subject, error);
     }
@@ -727,11 +691,6 @@ private:
         default:
             return TPermissionRecord::TTypeCase::TYPE_NOT_SET;
         }
-    }
-
-    template <>
-    typename TPermissionRecord::TTypeCase ConvertSubjectType<yandex::cloud::priv::servicecontrol::v1::AuthenticateResponse>(const yandex::cloud::priv::servicecontrol::v1::AuthenticateResponse& response) {
-        return ConvertSubjectType(response.subject().type_case());
     }
 
     template <>
@@ -863,7 +822,9 @@ private:
         CounterTicketsExternalIdp->Inc();
 
         YDB_LOG_TRACE_COMP(NKikimrServices::TICKET_PARSER, "CanInitTokenFromExternalIdp, ticket forwarded to ExternalIdpProvider",
-            {"maskedTicket", MaskTicket(record.Ticket)}
+            {"ticket", record.GetMaskedTicket()},
+            {"peerName", record.TraceContext.PeerName},
+            {"requestId", record.TraceContext.RequestId}
         );
         ++record.ResponsesLeft;
         Send(ExternalIdpProvider, new TEvExternalIdpProvider::TEvAuthenticateRequest(key, record.Ticket));
@@ -904,7 +865,9 @@ private:
                 {"rootDatabase", DomainName},
                 {"requestDatabase", record.Database},
                 {"tokenDatabase", database},
-                {"domainLoginOnly", Config.GetDomainLoginOnly()}
+                {"domainLoginOnly", Config.GetDomainLoginOnly()},
+                {"peerName", record.TraceContext.PeerName},
+                {"requestId", record.TraceContext.RequestId}
             );
             if (database.empty()) {
                 database = DomainName;
@@ -912,12 +875,17 @@ private:
             const auto& lookupDatabases = GetLookupDatabases(record);
             YDB_LOG_TRACE_COMP(NKikimrServices::TICKET_PARSER, "CanInitLoginToken, target database candidates",
                 {"lookupDatabasesCount", lookupDatabases.size()},
-                {"lookupDatabases", JoinSeq(", ", lookupDatabases)}
+                {"lookupDatabases", JoinSeq(", ", lookupDatabases)},
+                {"peerName", record.TraceContext.PeerName},
+                {"requestId", record.TraceContext.RequestId}
             );
             if (std::find(lookupDatabases.begin(), lookupDatabases.end(), database) == lookupDatabases.end()) {
                 SetError(key, record, {.Message = "Wrong audience"});
                 CounterTicketsLogin->Inc();
-                YDB_LOG_TRACE_COMP(NKikimrServices::TICKET_PARSER, "CanInitLoginToken, A1 error Wrong audience");
+                YDB_LOG_TRACE_COMP(NKikimrServices::TICKET_PARSER, "CanInitLoginToken, A1 error Wrong audience",
+                    {"peerName", record.TraceContext.PeerName},
+                    {"requestId", record.TraceContext.RequestId}
+                );
                 return true;
             }
             auto itLoginProvider = LoginProviders.find(database);
@@ -931,12 +899,16 @@ private:
                         CounterTicketsLogin->Inc();
                         YDB_LOG_TRACE_COMP(NKikimrServices::TICKET_PARSER, "CanInitLoginToken, A2 error",
                             {"database", database},
-                            {"error", response.Error}
+                            {"error", response.Error},
+                            {"peerName", record.TraceContext.PeerName},
+                            {"requestId", record.TraceContext.RequestId}
                         );
                         return true;
                     }
                     YDB_LOG_TRACE_COMP(NKikimrServices::TICKET_PARSER, "CanInitLoginToken, A3 error",
-                        {"database", database}
+                        {"database", database},
+                        {"peerName", record.TraceContext.PeerName},
+                        {"requestId", record.TraceContext.RequestId}
                     );
                 } else {
                     record.TokenType = TDerived::ETokenType::Login;
@@ -962,7 +934,9 @@ private:
                         .AuthType = record.GetAuthType()
                     }));
                     YDB_LOG_TRACE_COMP(NKikimrServices::TICKET_PARSER, "CanInitLoginToken, A4 success",
-                        {"database", database}
+                        {"database", database},
+                        {"peerName", record.TraceContext.PeerName},
+                        {"requestId", record.TraceContext.RequestId}
                     );
                     return true;
                 }
@@ -979,7 +953,9 @@ private:
                             CounterTicketsLogin->Inc();
                             YDB_LOG_TRACE_COMP(NKikimrServices::TICKET_PARSER, "CanInitLoginToken, login state is not available yet, cannot defer token",
                                 {"database", database},
-                                {"token", MaskTicket(record.Ticket)}
+                                {"token", record.GetMaskedTicket()},
+                                {"peerName", record.TraceContext.PeerName},
+                                {"requestId", record.TraceContext.RequestId}
                             );
                             return true;
                         }
@@ -989,12 +965,16 @@ private:
                     }
                     YDB_LOG_TRACE_COMP(NKikimrServices::TICKET_PARSER, "CanInitLoginToken, login state is not available yet, defer token",
                         {"database", database},
-                        {"token", MaskTicket(record.Ticket)}
+                        {"token", record.GetMaskedTicket()},
+                        {"peerName", record.TraceContext.PeerName},
+                        {"requestId", record.TraceContext.RequestId}
                     );
                     return true;
                 }
                 YDB_LOG_TRACE_COMP(NKikimrServices::TICKET_PARSER, "CanInitLoginToken, A6 error",
-                    {"database", database}
+                    {"database", database},
+                    {"peerName", record.TraceContext.PeerName},
+                    {"requestId", record.TraceContext.RequestId}
                 );
             }
         }
@@ -1080,12 +1060,13 @@ private:
     }
 
     void Handle(TEvTicketParser::TEvAuthorizeTicket::TPtr& ev) {
-        if (!NSecurity::IsGoodPeernameFormat(ev->Get()->PeerName)) {
+        if (!NSecurity::IsGoodPeernameFormat(ev->Get()->TraceContext.PeerName)) {
             CounterWrongPeernameFormat->Inc();
             YDB_LOG_WARN_COMP(NKikimrServices::TICKET_PARSER, "Ticket has invalid peer name format",
                 {"token", MaskTicket(ev->Get()->Ticket)},
-                {"peerName", ev->Get()->PeerName},
-                {"database", ev->Get()->Database}
+                {"database", ev->Get()->Database},
+                {"peerName", ev->Get()->TraceContext.PeerName},
+                {"requestId", ev->Get()->TraceContext.RequestId}
             );
 
             if (AppData()->FeatureFlags.GetEnableTicketParserErrorBasedOnPeernameFormat()) {
@@ -1095,6 +1076,13 @@ private:
                 Send(ev->Sender, new TEvTicketParser::TEvAuthorizeTicketResult(ev->Get()->Ticket, error), 0, ev->Cookie);
                 return;
             }
+        }
+
+        if (ev->Get()->TraceContext.RequestId.empty()) {
+            YDB_LOG_DEBUG_COMP(NKikimrServices::TICKET_PARSER, "TEvAuthorizeTicket has empty request id",
+                {"token", MaskTicket(ev->Get()->Ticket)},
+                {"peerName", ev->Get()->TraceContext.PeerName},
+                {"database", ev->Get()->Database});
         }
 
         TStringBuf ticket;
@@ -1119,7 +1107,9 @@ private:
             YDB_LOG_ERROR_COMP(NKikimrServices::TICKET_PARSER, error.Message,
                 {"accessKeyId", MaskTicket(signature.AccessKeyId)},
                 {"error", error.LogMessage},
-                {"retryable", error.Retryable}
+                {"retryable", error.Retryable},
+                {"peerName", ev->Get()->TraceContext.PeerName},
+                {"requestId", ev->Get()->TraceContext.RequestId}
             );
             Send(sender, new TEvTicketParser::TEvAuthorizeTicketResult(ev->Get()->Ticket, error), 0, cookie);
             return;
@@ -1131,7 +1121,9 @@ private:
             YDB_LOG_ERROR_COMP(NKikimrServices::TICKET_PARSER, error.Message,
                 {"token", MaskTicket(ticket)},
                 {"error", error.LogMessage},
-                {"retryable", error.Retryable}
+                {"retryable", error.Retryable},
+                {"peerName", ev->Get()->TraceContext.PeerName},
+                {"requestId", ev->Get()->TraceContext.RequestId}
             );
             Send(sender, new TEvTicketParser::TEvAuthorizeTicketResult(ev->Get()->Ticket, error), 0, cookie);
             return;
@@ -1140,6 +1132,7 @@ private:
         auto it = userTokens.find(key);
         if (it != userTokens.end()) {
             auto& record = it->second;
+            record.TraceContext = ev->Get()->TraceContext;
             TInstant now = TlsActivationContext->Now();
             // we know about token
             if (record.IsTokenReady()) {
@@ -1157,14 +1150,17 @@ private:
             CounterTicketsCacheHit->Inc();
             return;
         } else {
-            it = userTokens.emplace(key, ticket).first;
+            it = userTokens.try_emplace(
+                key,
+                ticket,
+                ev->Get()->TraceContext.PeerName,
+                ev->Get()->TraceContext.RequestId).first;
             CounterTicketsCacheMiss->Inc();
         }
 
         auto& record = it->second;
         record.CurrentDelay = MinErrorRefreshTime;
         record.RefreshRetryableErrorImmediately = true;
-        record.PeerName = std::move(ev->Get()->PeerName);
         record.Database = std::move(ev->Get()->Database);
         record.Signature = ev->Get()->Signature;
         for (const auto& entry: ev->Get()->Entries) {
@@ -1181,7 +1177,9 @@ private:
         if (record.Error) {
             YDB_LOG_ERROR_COMP(NKikimrServices::TICKET_PARSER, "Ticket error",
                 {"ticket", record.GetMaskedTicket()},
-                {"error", record.Error}
+                {"error", record.Error},
+                {"peerName", record.TraceContext.PeerName},
+                {"requestId", record.TraceContext.RequestId}
             );
             Send(sender, new TEvTicketParser::TEvAuthorizeTicketResult(ev->Get()->Ticket, record.Error), 0, cookie);
             return;
@@ -1195,18 +1193,6 @@ private:
     }
 
     static auto GetTokenType(TEvAccessServiceAuthenticateRequest* request) {
-        return request->Request.has_api_key() ? TDerived::ETokenType::ApiKey : TDerived::ETokenType::AccessService;
-    }
-
-    static auto GetTokenType(TEvAccessServiceAuthorizeRequest* request) {
-        return request->Request.has_api_key() ? TDerived::ETokenType::ApiKey : TDerived::ETokenType::AccessService;
-    }
-
-    static auto GetTokenType(TEvAccessServiceAuthenticateRequestV2* request) {
-        return request->Request.has_api_key() ? TDerived::ETokenType::ApiKey : TDerived::ETokenType::AccessService;
-    }
-
-    static auto GetTokenType(TEvAccessServiceAuthorizeRequestV2* request) {
         return request->Request.has_api_key() ? TDerived::ETokenType::ApiKey : TDerived::ETokenType::AccessService;
     }
 
@@ -1225,7 +1211,9 @@ private:
             if (UserAccountService) {
                 YDB_LOG_TRACE_COMP(NKikimrServices::TICKET_PARSER, "Ticket asking for UserAccount",
                     {"ticket", record.GetMaskedTicket()},
-                    {"subject", record.Subject}
+                    {"subject", record.Subject},
+                    {"peerName", record.TraceContext.PeerName},
+                    {"requestId", record.TraceContext.RequestId}
                 );
                 THolder<TEvAccessServiceGetUserAccountRequest> request = MakeHolder<TEvAccessServiceGetUserAccountRequest>(key);
                 request->Token = record.Ticket;
@@ -1239,7 +1227,9 @@ private:
             if (ServiceAccountService) {
                 YDB_LOG_TRACE_COMP(NKikimrServices::TICKET_PARSER, "Ticket asking for ServiceAccount",
                     {"ticket", record.GetMaskedTicket()},
-                    {"subject", record.Subject}
+                    {"subject", record.Subject},
+                    {"peerName", record.TraceContext.PeerName},
+                    {"requestId", record.TraceContext.RequestId}
                 );
                 THolder<TEvAccessServiceGetServiceAccountRequest> request = MakeHolder<TEvAccessServiceGetServiceAccountRequest>(key);
                 request->Token = record.Ticket;
@@ -1306,10 +1296,6 @@ private:
         HandleIamAuthenticateResponse<TEvAccessServiceAuthenticateRequest, NCloud::TEvAccessService::TEvAuthenticateResponse>(ev);
     }
 
-    void Handle(NCloud::TEvAccessService::TEvAuthenticateResponseV2::TPtr& ev) {
-        HandleIamAuthenticateResponse<TEvAccessServiceAuthenticateRequestV2, NCloud::TEvAccessService::TEvAuthenticateResponseV2>(ev);
-    }
-
     void Handle(TEvExternalIdpProvider::TEvAuthenticateResponse::TPtr& ev) {
         TEvExternalIdpProvider::TEvAuthenticateResponse* response = ev->Get();
         YDB_LOG_DEBUG_COMP(NKikimrServices::TICKET_PARSER, "Received TEvAuthenticateResponse from ExternalIdp",
@@ -1338,7 +1324,9 @@ private:
             YDB_LOG_DEBUG_COMP(NKikimrServices::TICKET_PARSER, "Ticket authenticated by ExternalIdp",
                 {"ticket", record.GetMaskedTicket()},
                 {"sid", response->User + domain},
-                {"groupCount", groups.size()}
+                {"groupCount", groups.size()},
+                {"peerName", record.TraceContext.PeerName},
+                {"requestId", record.TraceContext.RequestId}
             );
             SetToken(key, record, new NACLib::TUserToken({
                 .OriginalUserToken = record.Ticket,
@@ -1351,7 +1339,9 @@ private:
                 {"ticket", record.GetMaskedTicket()},
                 {"status", response->Status},
                 {"retryable", response->Error.Retryable},
-                {"error", response->Error.Message}
+                {"error", response->Error.Message},
+                {"peerName", record.TraceContext.PeerName},
+                {"requestId", record.TraceContext.RequestId}
             );
             SetError(key, record, response->Error);
         }
@@ -1427,7 +1417,9 @@ private:
                 {"ticket", record.GetMaskedTicket()},
                 {"permission", permissionName},
                 {"error", errorMessage},
-                {"retryable", isRetryableError}
+                {"retryable", isRetryableError},
+                {"peerName", record.TraceContext.PeerName},
+                {"requestId", record.TraceContext.RequestId}
             );
         }
         SetError(key, record, {.Message = errorMessage, .Retryable = isRetryableError});
@@ -1480,7 +1472,9 @@ private:
                             SetAccessServiceBulkAuthorizeError(key, record, TStringBuilder() << "Internal error: unknown result key: " << resultKey, false);
                             YDB_LOG_WARN_COMP(NKikimrServices::TICKET_PARSER, "Internal error: unknown result key for ticket",
                                 {"key", resultKey},
-                                {"ticket", record.GetMaskedTicket()}
+                                {"ticket", record.GetMaskedTicket()},
+                                {"peerName", record.TraceContext.PeerName},
+                                {"requestId", record.TraceContext.RequestId}
                             );
                             processingError = true;
                             break;
@@ -1516,7 +1510,9 @@ private:
                                 YDB_LOG_TRACE_COMP(NKikimrServices::TICKET_PARSER, "Ticket access denied for subject",
                                     {"ticket", record.GetMaskedTicket()},
                                     {"permissionName", permissionName},
-                                    {"subject", (record.Subject ? record.Subject : "<not resolved>")}
+                                    {"subject", (record.Subject ? record.Subject : "<not resolved>")},
+                                    {"peerName", record.TraceContext.PeerName},
+                                    {"requestId", record.TraceContext.RequestId}
                                 );
                                 TStringBuilder errorMessage;
                                 if (permissionRecord.IsRequired()) {
@@ -1537,7 +1533,9 @@ private:
                         } else {
                             YDB_LOG_WARN_COMP(NKikimrServices::TICKET_PARSER, "Received response for unknown permission for ticket",
                                 {"permissionName", permissionName},
-                                {"ticket", record.GetMaskedTicket()}
+                                {"ticket", record.GetMaskedTicket()},
+                                {"peerName", record.TraceContext.PeerName},
+                                {"requestId", record.TraceContext.RequestId}
                             );
                         }
                     }
@@ -1558,7 +1556,9 @@ private:
                                 return std::move(b);
                             };
                             YDB_LOG_WARN_COMP(NKikimrServices::TICKET_PARSER, "Received response with absent permissions",
-                                {"permissions", printAbsentPermissions()}
+                                {"permissions", printAbsentPermissions()},
+                                {"peerName", record.TraceContext.PeerName},
+                                {"requestId", record.TraceContext.RequestId}
                             );
                             SetAccessServiceBulkAuthorizeError(key, record, TStringBuilder() << "Internal error: not all permissions in authorize response", false);
                         } else if (permissionDeniedCount < examinedPermissions.size() && !hasRequiredPermissionFailed) {
@@ -1586,9 +1586,9 @@ private:
         }
     }
 
-    void Handle(NCloud::TEvAccessService::TEvBulkAuthorizeResponseV2::TPtr& ev) {
-        NCloud::TEvAccessService::TEvBulkAuthorizeResponseV2* response = ev->Get();
-        TEvAccessServiceBulkAuthorizeRequestV2* request = response->Request->Get<TEvAccessServiceBulkAuthorizeRequestV2>();
+    void Handle(NCloud::TEvAccessService::TEvBulkAuthorizeResponse::TPtr& ev) {
+        NCloud::TEvAccessService::TEvBulkAuthorizeResponse* response = ev->Get();
+        TEvAccessServiceBulkAuthorizeRequest* request = response->Request->Get<TEvAccessServiceBulkAuthorizeRequest>();
         const TString& key(request->Key);
         auto& userTokens = GetDerived()->GetUserTokens();
         auto itToken = userTokens.find(key);
@@ -1629,7 +1629,9 @@ private:
                             YDB_LOG_TRACE_COMP(NKikimrServices::TICKET_PARSER, "Ticket access denied for subject",
                                 {"ticket", record.GetMaskedTicket()},
                                 {"permission", result.permission()},
-                                {"subject", record.Subject}
+                                {"subject", record.Subject},
+                                {"peerName", record.TraceContext.PeerName},
+                                {"requestId", record.TraceContext.RequestId}
                             );
                             TStringBuilder errorMessage;
                             if (permissionDeniedRecord.IsRequired()) {
@@ -1647,7 +1649,9 @@ private:
                         } else {
                             YDB_LOG_WARN_COMP(NKikimrServices::TICKET_PARSER, "Received response for unknown permission for ticket",
                                 {"permission", result.permission()},
-                                {"ticket", record.GetMaskedTicket()}
+                                {"ticket", record.GetMaskedTicket()},
+                                {"peerName", record.TraceContext.PeerName},
+                                {"requestId", record.TraceContext.RequestId}
                             );
                         }
                     }
@@ -1670,117 +1674,6 @@ private:
             }
             Respond(record);
         }
-    }
-
-    template <typename TEvRequest, typename TEvResponse>
-    void HandleAuthorizeResponse(typename TEvResponse::TPtr& ev) {
-        TEvResponse* response = ev->Get();
-        TEvRequest* request = response->Request->template Get<TEvRequest>();
-        const TString& key(request->Key);
-        auto& userTokens = GetDerived()->GetUserTokens();
-        auto itToken = userTokens.find(key);
-        if (itToken == userTokens.end()) {
-            YDB_LOG_ERROR_COMP(NKikimrServices::TICKET_PARSER, "Ticket(key) has expired during permission check",
-                {"ticket", MaskTicket(key)}
-            );
-        } else {
-            auto& record = itToken->second;
-            TString permission = request->Request.permission();
-            auto itPermission = record.Permissions.find(permission);
-            if (itPermission != record.Permissions.end()) {
-                if (response->Status.Ok()) {
-                    TString errorMessage;
-                    if (ApplySubjectName(response->Response.subject(), itPermission->second.Subject, errorMessage)) {
-                        itPermission->second.SubjectType = ConvertSubjectType(response->Response.subject().type_case());
-                        itPermission->second.Error.clear();
-                        if (record.Subject.empty()) {
-                            record.Subject = itPermission->second.Subject;
-                            record.SubjectType = itPermission->second.SubjectType;
-                        }
-                        YDB_LOG_TRACE_COMP(NKikimrServices::TICKET_PARSER, "Ticket now has a valid subject",
-                            {"ticket", record.GetMaskedTicket()},
-                            {"permission", permission},
-                            {"subject", record.Subject}
-                        );
-                    }
-                } else {
-                    bool retryable = IsRetryableGrpcError(response->Status);
-                    itPermission->second.Error = {.Message = TString{response->Status.Msg}, .Retryable = retryable};
-                    if (itPermission->second.Subject.empty() || !retryable) {
-                        itPermission->second.Subject.clear();
-                        YDB_LOG_TRACE_COMP(NKikimrServices::TICKET_PARSER, "Ticket now has a permanent error",
-                            {"ticket", record.GetMaskedTicket()},
-                            {"permission", permission},
-                            {"permissionError", itPermission->second.Error},
-                            {"retryable", retryable}
-                        );
-                    } else if (retryable) {
-                        YDB_LOG_TRACE_COMP(NKikimrServices::TICKET_PARSER, "Ticket now has a retryable error",
-                            {"ticket", record.GetMaskedTicket()},
-                            {"permission", permission},
-                            {"statusMessage", response->Status.Msg}
-                        );
-                    }
-                }
-            } else {
-                YDB_LOG_WARN_COMP(NKikimrServices::TICKET_PARSER, "Received response for unknown permission for ticket",
-                    {"permission", permission},
-                    {"ticket", record.GetMaskedTicket()}
-                );
-            }
-            if (--record.ResponsesLeft == 0) {
-                ui32 permissionsOk = 0;
-                ui32 retryableErrors = 0;
-                bool requiredPermissionFailed = false;
-                TEvTicketParser::TError error;
-                for (const auto& [permission, rec] : record.Permissions) {
-                    if (rec.IsPermissionOk()) {
-                        ++permissionsOk;
-                    } else if (rec.IsRequired()) {
-                        TString id;
-                        if (TString folderId = record.GetAttributeValue(permission, "folder_id")) {
-                            id += "folder_id " + folderId;
-                        } else if (TString cloudId = record.GetAttributeValue(permission, "cloud_id")) {
-                            id += "cloud_id " + cloudId;
-                        } else if (TString serviceAccountId = record.GetAttributeValue(permission, "service_account_id")) {
-                            id += "service_account_id " + serviceAccountId;
-                        }
-                        error = rec.Error;
-                        error.Message = permission + " for " + id + " - " + error.Message;
-                        requiredPermissionFailed = true;
-                        break;
-                    } else {
-                        if (rec.Error.Retryable) {
-                            ++retryableErrors;
-                            error = rec.Error;
-                            break;
-                        } else if (!error) {
-                            error = rec.Error;
-                        }
-                    }
-                }
-                if (permissionsOk > 0 && retryableErrors == 0 && !requiredPermissionFailed) {
-                    record.TokenType = request->Request.has_api_key() ? TDerived::ETokenType::ApiKey : TDerived::ETokenType::AccessService;
-                    if (ResolveAccountName(record, key)) {
-                        return;
-                    }
-                    SetToken(request->Key, record, new NACLib::TUserToken(record.Ticket, record.Subject, {}));
-                } else if (record.ResponsesLeft == 0 && (record.TokenType == TDerived::ETokenType::Unknown || record.TokenType == TDerived::ETokenType::AccessService || record.TokenType == TDerived::ETokenType::ApiKey)) {
-                    SetError(request->Key, record, error);
-                }
-            }
-            if (record.ResponsesLeft == 0) {
-                Respond(record);
-            }
-        }
-    }
-
-    void Handle(NCloud::TEvAccessService::TEvAuthorizeResponse::TPtr& ev) {
-        HandleAuthorizeResponse<TEvAccessServiceAuthorizeRequest, NCloud::TEvAccessService::TEvAuthorizeResponse>(ev);
-    }
-
-    void Handle(NCloud::TEvAccessService::TEvAuthorizeResponseV2::TPtr& ev) {
-        HandleAuthorizeResponse<TEvAccessServiceAuthorizeRequestV2, NCloud::TEvAccessService::TEvAuthorizeResponseV2>(ev);
     }
 
     void Handle(TEvTicketParser::TEvRefreshTicket::TPtr& ev) {
@@ -1843,14 +1736,18 @@ private:
             auto& record = it->second;
             if ((record.ExpireTime > now) && (record.AccessTime + GetLifeTime() > now)) {
                 YDB_LOG_DEBUG_COMP(NKikimrServices::TICKET_PARSER, "Refreshing ticket",
-                    {"ticket", record.GetMaskedTicket()}
+                    {"ticket", record.GetMaskedTicket()},
+                    {"peerName", record.TraceContext.PeerName},
+                    {"requestId", record.TraceContext.RequestId}
                 );
                 if (!RefreshTicket(key, record)) {
                     RefreshQueue.push({key, record.RefreshTime});
                 }
             } else {
                 YDB_LOG_DEBUG_COMP(NKikimrServices::TICKET_PARSER, "Expired ticket",
-                    {"ticket", record.GetMaskedTicket()}
+                    {"ticket", record.GetMaskedTicket()},
+                    {"peerName", record.TraceContext.PeerName},
+                    {"requestId", record.TraceContext.RequestId}
                 );
                 if (!record.AuthorizeRequests.empty()) {
                     record.Error = {.Message = "Timed out", .Retryable = true};
@@ -1949,6 +1846,7 @@ private:
             html << "<th>Expire</th>";
             html << "<th>Access</th>";
             html << "<th>Peer</th>";
+            html << "<th>Request ID</th>";
             html << "</tr></thead><tbody>";
             for (const auto& [key, record] : GetDerived()->GetUserTokens()) {
                 WriteTokenRecordValues(html, key, record);
@@ -1981,6 +1879,12 @@ private:
     }
 
 protected:
+    // When true, Access Service is asked only to authenticate the token.
+    // Request permissions are stored on the record but are not authorized.
+    bool UseAccessServiceAuthenticationOnly() const {
+        return false;
+    }
+
     auto ParseTokenType(const TStringBuf tokenType) const {
         if (tokenType == "Login") {
             if (UseLoginProvider) {
@@ -2068,7 +1972,7 @@ protected:
     void InitTokenRecord(const TString& key, TTokenRecord& record, TInstant) {
         if (GetDerived()->CanInitAccessServiceToken(record)) {
             if (AccessServiceEnabled()) {
-                if (record.Permissions) {
+                if (record.Permissions && !GetDerived()->UseAccessServiceAuthenticationOnly()) {
                     RequestAccessServiceAuthorization(key, record);
                 } else {
                     RequestAccessServiceAuthentication(key, record);
@@ -2145,8 +2049,9 @@ protected:
         }
         YDB_LOG_DEBUG_COMP(NKikimrServices::TICKET_PARSER, "Ticket has now valid token for subject",
             {"ticket", record.GetMaskedTicket()},
-            {"peerName", record.PeerName},
-            {"subject", record.Subject}
+            {"subject", record.Subject},
+            {"peerName", record.TraceContext.PeerName},
+            {"requestId", record.TraceContext.RequestId}
         );
         record.IsLowRequestPriority = true;
         RefreshQueue.push({.Key = key, .RefreshTime = record.RefreshTime});
@@ -2166,9 +2071,10 @@ protected:
             CounterTicketsErrorsRetryable->Inc();
             YDB_LOG_WARN_COMP(NKikimrServices::TICKET_PARSER, "Failed to process ticket",
                 {"ticket", record.GetMaskedTicket()},
-                {"peerName", record.PeerName},
                 {"error", error.Message + errorLogMessage},
-                {"retryable", true}
+                {"retryable", true},
+                {"peerName", record.TraceContext.PeerName},
+                {"requestId", record.TraceContext.RequestId}
             );
             if (record.RefreshRetryableErrorImmediately) {
                 record.RefreshRetryableErrorImmediately = false;
@@ -2183,9 +2089,10 @@ protected:
             CounterTicketsErrorsPermanent->Inc();
             YDB_LOG_WARN_COMP(NKikimrServices::TICKET_PARSER, "Failed to process ticket",
                 {"ticket", record.GetMaskedTicket()},
-                {"peerName", record.PeerName},
                 {"error", error.Message + errorLogMessage},
-                {"retryable", false}
+                {"retryable", false},
+                {"peerName", record.TraceContext.PeerName},
+                {"requestId", record.TraceContext.RequestId}
             );
         }
         CounterTicketsErrors->Inc();
@@ -2257,7 +2164,7 @@ protected:
 
     template <typename TTokenRecord>
     bool CanRefreshAccessServiceTicket(const TTokenRecord& record) {
-        if (!AccessServiceValidatorV1 && AccessServiceValidatorV2) {
+        if (!AccessServiceEnabled()) {
             return false;
         }
         if (record.TokenType == TDerived::ETokenType::AccessService || record.TokenType == TDerived::ETokenType::NebiusAccessService || record.TokenType == TDerived::ETokenType::ApiKey) {
@@ -2289,6 +2196,7 @@ protected:
         const TExternalAuthInfo& externalAuthInfo = record.ExternalAuthInfo;
         if (externalAuthInfo.Type == Config.GetLdapAuthenticationDomain()) {
             if (Config.HasLdapAuthentication()) {
+                ++record.ResponsesLeft;
                 Send(MakeLdapAuthProviderID(), new TEvLdapAuthProvider::TEvEnrichGroupsRequest(key, externalAuthInfo.Login));
                 return true;
             }
@@ -2349,7 +2257,7 @@ protected:
         }
         if (CanRefreshAccessServiceTicket(record)) {
             GetDerived()->ResetTokenRecord(record);
-            if (record.Permissions) {
+            if (record.Permissions && !GetDerived()->UseAccessServiceAuthenticationOnly()) {
                 RequestAccessServiceAuthorization(key, record);
             } else {
                 RequestAccessServiceAuthentication(key, record);
@@ -2385,7 +2293,8 @@ protected:
         html << "<tr><td>Refresh Time</td><td>" << record.RefreshTime << "</td></tr>";
         html << "<tr><td>Expire Time</td><td>" << record.ExpireTime << "</td></tr>";
         html << "<tr><td>Access Time</td><td>" << record.AccessTime << "</td></tr>";
-        html << "<tr><td>Peer Name</td><td>" << record.PeerName << "</td></tr>";
+        html << "<tr><td>Peer Name</td><td>" << record.TraceContext.PeerName << "</td></tr>";
+        html << "<tr><td>Request ID</td><td>" << EncodeHtmlPcdata(record.TraceContext.RequestId) << "</td></tr>";
         if (record.IsTokenReady()) {
             html << "<tr><td>User SID</td><td>" << record.GetToken()->GetUserSID() << "</td></tr>";
             for (const TString& group : record.GetToken()->GetGroupSIDs()) {
@@ -2403,7 +2312,7 @@ protected:
 
     void WriteAuthorizeMethods(TStringBuilder& html) {
         html << "<tr><td>Login</td><td>" << HtmlBool(UseLoginProvider) << "</td></tr>";
-        html << "<tr><td>Access Service</td><td>" << HtmlBool((bool)AccessServiceValidatorV1 && (bool)AccessServiceValidatorV2) << "</td></tr>";
+        html << "<tr><td>Access Service</td><td>" << HtmlBool((bool)AccessServiceValidator) << "</td></tr>";
         html << "<tr><td>User Account Service</td><td>" << HtmlBool((bool)UserAccountService) << "</td></tr>";
         html << "<tr><td>Service Account Service</td><td>" << HtmlBool((bool)ServiceAccountService) << "</td></tr>";
         html << "<tr><td>Nebius Access Service</td><td>" << HtmlBool((bool)NebiusAccessServiceValidator) << "</td></tr>";
@@ -2427,7 +2336,8 @@ protected:
         html << "<td>" << record.RefreshTime << "</td>";
         html << "<td>" << record.ExpireTime << "</td>";
         html << "<td>" << record.AccessTime << "</td>";
-        html << "<td>" << record.PeerName << "</td>";
+        html << "<td>" << record.TraceContext.PeerName << "</td>";
+        html << "<td>" << EncodeHtmlPcdata(record.TraceContext.RequestId) << "</td>";
         html << "</tr>";
     }
 
@@ -2470,42 +2380,30 @@ protected:
                 NCloud::TAccessServiceSettings settings(Config.GetAccessServiceEndpoint(), "ydb-ticket_parser");
                 FillAccessServiceSettings(settings);
 
-                AccessServiceValidatorV1 = Register(NCloud::CreateAccessServiceV1(settings), TMailboxType::HTSwap, AppData()->UserPoolId);
+                AccessServiceValidator = Register(
+                    NCloud::CreateAccessService(settings),
+                    TMailboxType::HTSwap,
+                    AppData()->UserPoolId);
                 if (Config.GetCacheAccessServiceAuthentication()) {
-                    AccessServiceValidatorV1 = Register(NGrpcActorClient::CreateGrpcServiceCache<NCloud::TEvAccessService::TEvAuthenticateRequest, NCloud::TEvAccessService::TEvAuthenticateResponse>(
-                                                            AccessServiceValidatorV1,
-                                                            Config.GetGrpcCacheSize(),
-                                                            TDuration::MilliSeconds(Config.GetGrpcSuccessLifeTime()),
-                                                            TDuration::MilliSeconds(Config.GetGrpcErrorLifeTime())), TMailboxType::HTSwap, AppData()->UserPoolId);
-                }
-                if (Config.GetCacheAccessServiceAuthorization()) {
-                    AccessServiceValidatorV1 = Register(NGrpcActorClient::CreateGrpcServiceCache<NCloud::TEvAccessService::TEvAuthorizeRequest, NCloud::TEvAccessService::TEvAuthorizeResponse>(
-                                                            AccessServiceValidatorV1,
-                                                            Config.GetGrpcCacheSize(),
-                                                            TDuration::MilliSeconds(Config.GetGrpcSuccessLifeTime()),
-                                                            TDuration::MilliSeconds(Config.GetGrpcErrorLifeTime())), TMailboxType::HTSwap, AppData()->UserPoolId);
-                }
-
-                AccessServiceValidatorV2 = Register(NCloud::CreateAccessServiceV2(settings), TMailboxType::HTSwap, AppData()->UserPoolId);
-                if (Config.GetCacheAccessServiceAuthentication()) {
-                    AccessServiceValidatorV2 = Register(NGrpcActorClient::CreateGrpcServiceCache<NCloud::TEvAccessService::TEvAuthenticateRequestV2, NCloud::TEvAccessService::TEvAuthenticateResponseV2>(
-                                                            AccessServiceValidatorV2,
-                                                            Config.GetGrpcCacheSize(),
-                                                            TDuration::MilliSeconds(Config.GetGrpcSuccessLifeTime()),
-                                                            TDuration::MilliSeconds(Config.GetGrpcErrorLifeTime())), TMailboxType::HTSwap, AppData()->UserPoolId);
-                }
-                if (Config.GetCacheAccessServiceAuthorization()) {
-                    AccessServiceValidatorV2 = Register(NGrpcActorClient::CreateGrpcServiceCache<NCloud::TEvAccessService::TEvAuthorizeRequestV2, NCloud::TEvAccessService::TEvAuthorizeResponseV2>(
-                                                            AccessServiceValidatorV2,
-                                                            Config.GetGrpcCacheSize(),
-                                                            TDuration::MilliSeconds(Config.GetGrpcSuccessLifeTime()),
-                                                            TDuration::MilliSeconds(Config.GetGrpcErrorLifeTime())), TMailboxType::HTSwap, AppData()->UserPoolId);
+                    AccessServiceValidator = Register(
+                        NGrpcActorClient::CreateGrpcServiceCache<
+                            NCloud::TEvAccessService::TEvAuthenticateRequest,
+                            NCloud::TEvAccessService::TEvAuthenticateResponse>(
+                            AccessServiceValidator,
+                            Config.GetGrpcCacheSize(),
+                            TDuration::MilliSeconds(Config.GetGrpcSuccessLifeTime()),
+                            TDuration::MilliSeconds(Config.GetGrpcErrorLifeTime())),
+                        TMailboxType::HTSwap,
+                        AppData()->UserPoolId);
                 }
             } else if (Config.GetAccessServiceType() == "Nebius_v1") {
                 NNebiusCloud::TAccessServiceSettings settings;
                 settings.Endpoint = Config.GetAccessServiceEndpoint();
                 FillAccessServiceSettings(settings);
-                NebiusAccessServiceValidator = Register(NNebiusCloud::CreateAccessServiceV1(settings), TMailboxType::HTSwap, AppData()->UserPoolId);
+                NebiusAccessServiceValidator = Register(
+                    NNebiusCloud::CreateAccessServiceV1(settings),
+                    TMailboxType::HTSwap,
+                    AppData()->UserPoolId);
             } else {
                 Y_ABORT("Unknown AccessServiceType setting: \"%s\"", Config.GetAccessServiceType().c_str());
             }
@@ -2519,11 +2417,16 @@ protected:
             }
             UserAccountService = Register(CreateUserAccountService(settings), TMailboxType::HTSwap, AppData()->UserPoolId);
             if (Config.GetCacheUserAccountService()) {
-                UserAccountService = Register(NGrpcActorClient::CreateGrpcServiceCache<NCloud::TEvUserAccountService::TEvGetUserAccountRequest, NCloud::TEvUserAccountService::TEvGetUserAccountResponse>(
-                                                      UserAccountService,
-                                                      Config.GetGrpcCacheSize(),
-                                                      TDuration::MilliSeconds(Config.GetGrpcSuccessLifeTime()),
-                                                      TDuration::MilliSeconds(Config.GetGrpcErrorLifeTime())), TMailboxType::HTSwap, AppData()->UserPoolId);
+                UserAccountService = Register(
+                    NGrpcActorClient::CreateGrpcServiceCache<
+                        NCloud::TEvUserAccountService::TEvGetUserAccountRequest,
+                        NCloud::TEvUserAccountService::TEvGetUserAccountResponse>(
+                        UserAccountService,
+                        Config.GetGrpcCacheSize(),
+                        TDuration::MilliSeconds(Config.GetGrpcSuccessLifeTime()),
+                        TDuration::MilliSeconds(Config.GetGrpcErrorLifeTime())),
+                    TMailboxType::HTSwap,
+                    AppData()->UserPoolId);
             }
         }
 
@@ -2533,13 +2436,19 @@ protected:
                 settings.CertificateRootCA = TUnbufferedFileInput(Config.GetPathToRootCA()).ReadAll();
                 settings.SslTargetNameOverride = Config.GetServiceAccountServiceSslTargetNameOverride();
             }
-            ServiceAccountService = Register(NCloud::CreateServiceAccountService(settings), TMailboxType::HTSwap, AppData()->UserPoolId);
+            ServiceAccountService = Register(
+                NCloud::CreateServiceAccountService(settings), TMailboxType::HTSwap, AppData()->UserPoolId);
             if (Config.GetCacheServiceAccountService()) {
-                ServiceAccountService = Register(NGrpcActorClient::CreateGrpcServiceCache<NCloud::TEvServiceAccountService::TEvGetServiceAccountRequest, NCloud::TEvServiceAccountService::TEvGetServiceAccountResponse>(
-                                                         ServiceAccountService,
-                                                         Config.GetGrpcCacheSize(),
-                                                         TDuration::MilliSeconds(Config.GetGrpcSuccessLifeTime()),
-                                                         TDuration::MilliSeconds(Config.GetGrpcErrorLifeTime())), TMailboxType::HTSwap, AppData()->UserPoolId);
+                ServiceAccountService = Register(
+                    NGrpcActorClient::CreateGrpcServiceCache<
+                        NCloud::TEvServiceAccountService::TEvGetServiceAccountRequest,
+                        NCloud::TEvServiceAccountService::TEvGetServiceAccountResponse>(
+                        ServiceAccountService,
+                        Config.GetGrpcCacheSize(),
+                        TDuration::MilliSeconds(Config.GetGrpcSuccessLifeTime()),
+                        TDuration::MilliSeconds(Config.GetGrpcErrorLifeTime())),
+                    TMailboxType::HTSwap,
+                    AppData()->UserPoolId);
             }
         }
 
@@ -2566,11 +2475,8 @@ protected:
     }
 
     void PassAway() override {
-        if (AccessServiceValidatorV1) {
-            Send(AccessServiceValidatorV1, new TEvents::TEvPoisonPill);
-        }
-        if (AccessServiceValidatorV2) {
-            Send(AccessServiceValidatorV2, new TEvents::TEvPoisonPill);
+        if (AccessServiceValidator) {
+            Send(AccessServiceValidator, new TEvents::TEvPoisonPill);
         }
         if (UserAccountService) {
             Send(UserAccountService, new TEvents::TEvPoisonPill);
@@ -2625,10 +2531,7 @@ public:
             hFunc(TEvLdapAuthProvider::TEvEnrichGroupsResponse, Handle);
             hFunc(TEvExternalIdpProvider::TEvAuthenticateResponse, Handle);
             hFunc(NCloud::TEvAccessService::TEvAuthenticateResponse, Handle);
-            hFunc(NCloud::TEvAccessService::TEvAuthorizeResponse, Handle);
-            hFunc(NCloud::TEvAccessService::TEvAuthenticateResponseV2, Handle);
-            hFunc(NCloud::TEvAccessService::TEvAuthorizeResponseV2, Handle);
-            hFunc(NCloud::TEvAccessService::TEvBulkAuthorizeResponseV2, Handle);
+            hFunc(NCloud::TEvAccessService::TEvBulkAuthorizeResponse, Handle);
             hFunc(NCloud::TEvUserAccountService::TEvGetUserAccountResponse, Handle);
             hFunc(NCloud::TEvServiceAccountService::TEvGetServiceAccountResponse, Handle);
             hFunc(NNebiusCloud::TEvAccessService::TEvAuthenticateResponse, Handle);

@@ -153,6 +153,7 @@ public:
     TString Path;
     NSize::TSize DiskSize;
     NSize::TSize ChunkSize;
+    NSize::TSize PhysicalChunkSize;
     NSize::TSize SectorSize;
     ui64 Guid;
     TVector<NPDisk::TKey> MainKeyTmp;
@@ -164,6 +165,7 @@ public:
         MainKey = {};
         DiskSize = 0;
         ChunkSize = 128 << 20;
+        PhysicalChunkSize = 0;
         SectorSize = 4 << 10;
         Guid = 0;
         IsErasureEncode = false;
@@ -176,6 +178,11 @@ public:
             "kikimr needs chunks of at least 32 MiB, but was designed to work with 128 MiB chunks in mind.\n"
             "It is not recommended to format disks with more than 64000 chunks.")
             .OptionalArgument("BYTES").StoreResult(&ChunkSize);
+        config.Opts->AddLongOption("physical-chunk-size", "physical chunk size to set (supports K/M/G/T suffixes)\n"
+            "unlike --chunk-size, this is the space a chunk occupies on the device, including the per-sector\n"
+            "PDisk metadata; the user-accessible size is derived from it and is slightly smaller.\n"
+            "Mutually exclusive with --chunk-size, must be a multiple of 2 MiB and of the sector size.")
+            .OptionalArgument("BYTES").StoreResult(&PhysicalChunkSize);
         config.Opts->AddLongOption('s', "sector-size", "sector size to set (suppords K/M/G/T suffixes, default = 4k)\n"
             "you must specify here the actual sector size of the physical device!")
             .OptionalArgument("BYTES").StoreResult(&SectorSize);
@@ -214,6 +221,16 @@ public:
         if (!hasMainOption && !hasMasterOption && !hasKOption)
             ythrow yexception() << "missing main-key param";
 
+        if (config.ParseResult->Has("physical-chunk-size") &&
+                (config.ParseResult->Has("chunk-size") || config.ParseResult->Has('c'))) {
+            ythrow yexception() << "chunk-size and physical-chunk-size are mutually exclusive";
+        }
+        if (config.ParseResult->Has("physical-chunk-size") &&
+                (!PhysicalChunkSize || PhysicalChunkSize.GetValue() > Max<ui32>())) {
+            ythrow yexception() << "physical-chunk-size must be non-zero and fit in uint32, got "
+                << PhysicalChunkSize.GetValue();
+        }
+
         for (auto& key : MainKeyTmp) {
             MainKey.Keys.push_back(key);
         }
@@ -222,6 +239,9 @@ public:
     virtual int Run(TConfig&) override {
         TFormatOptions options;
         options.IsErasureEncodeUserLog = IsErasureEncode;
+        if (PhysicalChunkSize) {
+            options.PhysicalChunkSizeBytes = static_cast<ui32>(PhysicalChunkSize.GetValue());
+        }
         FormatPDisk(Path, DiskSize, SectorSize, ChunkSize, Guid, ChunkKey, LogKey, SysLogKey,
                 MainKey.Keys.back(), TextMessage, options);
         return 0;
@@ -304,7 +324,6 @@ public:
     NPDisk::TMainKey MainKey;
     TString CommittedYamlPath;
     TString ProposedYamlPath;
-    TString PrevYamlPath;
     bool JsonOut = false;
 
     void Config(TConfig& config) override {
@@ -317,8 +336,6 @@ public:
             .Optional().RequiredArgument("PATH").StoreResult(&CommittedYamlPath);
         config.Opts->AddLongOption("proposed-yaml", "Extract ProposedStorageConfig.ConfigComposite to file")
             .Optional().RequiredArgument("PATH").StoreResult(&ProposedYamlPath);
-        config.Opts->AddLongOption("prev-yaml", "Extract CommittedStorageConfig.PrevConfig.ConfigComposite to file")
-            .Optional().RequiredArgument("PATH").StoreResult(&PrevYamlPath);
         config.Opts->AddLongOption("json", "Print metadata as JSON to stdout")
             .Optional().StoreTrue(&JsonOut);
     }
@@ -330,7 +347,7 @@ public:
     }
 
     int Run(TConfig& /*config*/) override {
-        const bool requestedYaml = !CommittedYamlPath.empty() || !ProposedYamlPath.empty() || !PrevYamlPath.empty();
+        const bool requestedYaml = !CommittedYamlPath.empty() || !ProposedYamlPath.empty();
 
         std::optional<NKikimrBlobStorage::TPDiskMetadataRecord> metadata;
         try {
@@ -388,11 +405,6 @@ public:
                 rec.HasProposedStorageConfig() && rec.GetProposedStorageConfig().HasConfigComposite())) {
             return EXIT_FAILURE;
         }
-        if (!decomposeToFile(PrevYamlPath, "CommittedStorageConfig.PrevConfig.ConfigComposite",
-                [&]{ return rec.GetCommittedStorageConfig().GetPrevConfig().GetConfigComposite(); },
-                rec.HasCommittedStorageConfig() && rec.GetCommittedStorageConfig().HasPrevConfig() && rec.GetCommittedStorageConfig().GetPrevConfig().HasConfigComposite())) {
-            return EXIT_FAILURE;
-        }
 
         if (JsonOut) {
             using namespace google::protobuf::util;
@@ -432,7 +444,6 @@ public:
     TString JsonFile;
     TString CommittedYamlPath;
     TString ProposedYamlPath;
-    TString PrevYamlPath;
     TVector<NPDisk::TKey> MainKeyTmp;
     NPDisk::TMainKey MainKey;
     bool ClearProposed = false;
@@ -455,7 +466,7 @@ public:
             .Optional().StoreTrue(&ClearProposed);
         config.Opts->AddLongOption("validate-config", "Validate storage configs before writing")
             .Optional().StoreTrue(&ValidateCfg);
-        config.Opts->AddLongOption("auto-prev", "Automatically save current CommittedStorageConfig to PrevConfig when applying new committed-yaml")
+        config.Opts->AddLongOption("auto-prev", "Record the current committed configuration as the parent when applying new committed-yaml")
             .Optional().StoreTrue(&AutoPrev);
         config.Opts->AddLongOption('k', "main-key", "Encryption main-key to use for metadata operations").RequiredArgument("NUM")
             .Optional().AppendTo(&MainKeyTmp);
@@ -499,6 +510,15 @@ public:
             return EXIT_FAILURE;
         }
 
+        if (rec.HasAcceptedBallot() && (ClearProposed || !ProposedYamlPath.empty() || !CommittedYamlPath.empty())) {
+            Cerr << "Cannot use --clear-proposed, --proposed-yaml or --committed-yaml with an accepted ballot" << Endl;
+            return EXIT_FAILURE;
+        }
+        if (rec.HasPromisedBallot() && !ProposedYamlPath.empty()) {
+            Cerr << "Cannot use --proposed-yaml with a promised ballot" << Endl;
+            return EXIT_FAILURE;
+        }
+
         auto applyYaml = [&](const TString& path, const char* label, auto* cfg) -> bool {
             if (path.empty()) {
                 return true;
@@ -518,8 +538,8 @@ public:
         };
 
         if (AutoPrev && !CommittedYamlPath.empty() && rec.HasCommittedStorageConfig()) {
-            auto oldCommitted = rec.GetCommittedStorageConfig();
-            *rec.MutableCommittedStorageConfig()->MutablePrevConfig() = oldCommitted;
+            auto& committed = *rec.MutableCommittedStorageConfig();
+            NStorage::SetStorageConfigParent(committed, committed);
         }
 
         if (!CommittedYamlPath.empty()) {
@@ -531,10 +551,6 @@ public:
             if (!applyYaml(ProposedYamlPath, "proposed", rec.MutableProposedStorageConfig())) {
                 return EXIT_FAILURE;
             }
-        }
-
-        if (rec.HasCommittedStorageConfig() && rec.GetCommittedStorageConfig().HasPrevConfig()) {
-            rec.MutableCommittedStorageConfig()->MutablePrevConfig()->ClearPrevConfig();
         }
 
         if (ClearProposed) {
@@ -557,7 +573,7 @@ public:
         }
 
         try {
-            WritePDiskMetadata(Path, rec, MainKey);
+            WritePDiskMetadata(Path, rec, MainKey, !CommittedYamlPath.empty());
             Cout << "OK" << Endl;
             return EXIT_SUCCESS;
         } catch (const yexception& ex) {

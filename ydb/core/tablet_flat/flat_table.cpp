@@ -945,15 +945,19 @@ TPrechargeResult TTable::Precharge(TRawVals minKey_, TRawVals maxKey_, TTagsRef 
         const TCelled minKey(minKey_, *Scheme->Keys, false);
         const TCelled maxKey(maxKey_, *Scheme->Keys, false);
 
-        for (const auto& run : GetLevels()) {
+        const auto& levels = GetLevels();
+        if ((flg & EHint::FirstSliceOnly) && bytes && !levels.empty()) {
+            bytes = Max<ui64>(1, bytes / levels.size()); // Zero means unlimited.
+        }
+        for (const auto& run : levels) {
             TPrechargeResult chargeResult;
 
             switch (direction) {
                 case EDirection::Forward:
-                    chargeResult = ChargeRange(env, minKey, maxKey, run, *Scheme->Keys, tags, items, bytes, includeHistory);
+                    chargeResult = ChargeRange(env, minKey, maxKey, run, *Scheme->Keys, tags, items, bytes, includeHistory, flg);
                     break;
                 case EDirection::Reverse:
-                    chargeResult = ChargeRangeReverse(env, maxKey, minKey, run, *Scheme->Keys, tags, items, bytes, includeHistory);
+                    chargeResult = ChargeRangeReverse(env, maxKey, minKey, run, *Scheme->Keys, tags, items, bytes, includeHistory, flg);
                     break;
             }
 
@@ -1063,7 +1067,7 @@ void TTable::RemoveTxStatusRef(ui64 txId)
     }
 }
 
-void TTable::UpdateTx(ERowOp rop, TRawVals key, TOpsRef ops, TArrayRef<const TMemGlob> apart, ui64 txId)
+void TTable::UpdateTx(ERowOp rop, TRawVals key, TOpsRef ops, TArrayRef<const TMemGlob> apart, ui64 txId, ui32 savepointSeqNum)
 {
     auto& memTable = MemTable();
     bool hadTxDataRef = memTable.GetTxIdStats().contains(txId);
@@ -1078,7 +1082,7 @@ void TTable::UpdateTx(ERowOp rop, TRawVals key, TOpsRef ops, TArrayRef<const TMe
 
     // Use a special row version that marks this update as uncommitted
     TRowVersion rowVersion(Max<ui64>(), txId);
-    MemTable().Update(rop, key, ops, apart, rowVersion, CommittedTransactions);
+    MemTable().Update(rop, key, ops, apart, rowVersion, CommittedTransactions, savepointSeqNum);
 
     if (!hadTxDataRef) {
         Y_DEBUG_ABORT_UNLESS(memTable.GetTxIdStats().contains(txId));

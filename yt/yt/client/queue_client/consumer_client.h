@@ -1,7 +1,7 @@
 #pragma once
 
-#include "public.h"
 #include "common.h"
+#include "public.h"
 
 #include <yt/yt/client/api/public.h>
 
@@ -135,6 +135,8 @@ ISubConsumerClientPtr CreateSubConsumerClient(
     const NApi::IClientPtr& queueClusterClient,
     const NYPath::TRichYPath& consumerPath,
     const NYPath::TRichYPath& queuePath);
+
+void ValidateConsumerSchema(const NTableClient::TTableSchema& schema);
 
 const NTableClient::TTableSchemaPtr& GetConsumerSchema();
 const NTableClient::TTableSchemaPtr& GetMultiConsumerSchema();

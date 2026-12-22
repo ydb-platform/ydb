@@ -1,0 +1,5 @@
+SELECT
+    RandomUuid(index) AS value
+FROM
+    Input
+;

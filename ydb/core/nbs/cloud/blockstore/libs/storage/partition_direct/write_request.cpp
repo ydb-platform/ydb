@@ -126,6 +126,7 @@ void TWriteRequestExecutor::SendIndirectWriteRequest(THostMask hosts)
         Bundle->GetVChunkRange(),
         IndirectWriteReplyTimeout,
         Bundle->GetSgList(),
+        Bundle->GetChecksums(),
         Bundle->GetSpan().GetTraceId(),
         [self = shared_from_this()]   //
         (const TDBGWriteBlocksToManyPBuffersResponse& response)
@@ -137,9 +138,17 @@ void TWriteRequestExecutor::SendIndirectWriteRequest(THostMask hosts)
 void TWriteRequestExecutor::OnIndirectWriteResponse(
     const TDBGWriteBlocksToManyPBuffersResponse& response)
 {
-    THostMask completedWritesOfCurrentResponse;
+    THostMask answeredNow;
     for (const auto& pbufferResponse: response.Responses) {
         const auto host = pbufferResponse.HostIndex;
+        answeredNow.Set(host);
+        AnsweredIndirectWrites.Set(host);
+
+        // The disk did not fail itself, so a direct write may still land.
+        if (IsCoordinatorFailedError(pbufferResponse.Error)) {
+            UncertainWrites.Set(host);
+            continue;
+        }
 
         if (!HasError(pbufferResponse.Error)) {
             LOG_DEBUG(
@@ -149,7 +158,7 @@ void TWriteRequestExecutor::OnIndirectWriteResponse(
                 LogTitle.GetWithTime().c_str(),
                 PrintHostAndNode(host).c_str());
 
-            completedWritesOfCurrentResponse.Set(host);
+            CompletedWrites.Set(host);
         } else {
             LOG_WARN(
                 *ActorSystem,
@@ -160,21 +169,15 @@ void TWriteRequestExecutor::OnIndirectWriteResponse(
                 FormatError(pbufferResponse.Error).Quote().c_str());
 
             FailedWrites.Set(host);
-            // The error will be set and replied below.
+            UncertainWrites.Set(host);
         }
     }
 
-    CompletedWrites = CompletedWrites.Include(completedWritesOfCurrentResponse);
-
-    if (IsQuorumReached()) {
-        ReplyOrNotifyBelated(MakeError(S_OK), completedWritesOfCurrentResponse);
-        return;
-    }
-
-    SendAdditionalDirectWrites();
+    MaybeReplyOrNotifyBelated(answeredNow);
+    MaybeSendAdditionalDirectWrites();
 }
 
-void TWriteRequestExecutor::SendAdditionalDirectWrites()
+void TWriteRequestExecutor::MaybeSendAdditionalDirectWrites()
 {
     if (IsReplied) {
         return;
@@ -183,7 +186,7 @@ void TWriteRequestExecutor::SendAdditionalDirectWrites()
     LOG_TRACE(
         *ActorSystem,
         NKikimrServices::NBS_PARTITION,
-        "%s SendAdditionalDirectWrites %s",
+        "%s MaybeSendAdditionalDirectWrites %s",
         LogTitle.GetWithTime().c_str(),
         ExtendedDebugState().c_str());
 
@@ -219,7 +222,8 @@ void TWriteRequestExecutor::SendAdditionalDirectWrites()
 
 void TWriteRequestExecutor::SendDirectWriteRequestsToDesired(size_t count)
 {
-    if (IsReplied || !count) {
+    Y_DEBUG_ABORT_UNLESS(!IsReplied);
+    if (!count) {
         return;
     }
 
@@ -239,7 +243,8 @@ void TWriteRequestExecutor::SendDirectWriteRequestsToDesired(size_t count)
 
 void TWriteRequestExecutor::SendDirectWriteRequestsToHandoffs(size_t count)
 {
-    if (IsReplied || !count) {
+    Y_DEBUG_ABORT_UNLESS(!IsReplied);
+    if (!count) {
         return;
     }
 
@@ -253,7 +258,7 @@ void TWriteRequestExecutor::SendDirectWriteRequestsToHandoffs(size_t count)
         LOG_TRACE(
             *ActorSystem,
             NKikimrServices::NBS_PARTITION,
-            "%s SendAdditionalDirectWrites %s",
+            "%s SendDirectWriteRequestsToHandoffs %s",
             LogTitle.GetWithTime().c_str(),
             ExtendedDebugState().c_str());
 
@@ -266,9 +271,7 @@ void TWriteRequestExecutor::SendDirectWriteRequestsToHandoffs(size_t count)
 
 void TWriteRequestExecutor::SendDirectWriteRequest(THostIndex host)
 {
-    if (IsReplied) {
-        return;
-    }
+    Y_DEBUG_ABORT_UNLESS(!IsReplied);
 
     LOG_DEBUG(
         *ActorSystem,
@@ -293,6 +296,7 @@ void TWriteRequestExecutor::SendDirectWriteRequest(THostIndex host)
         Bundle->GetPBufferKey(),
         Bundle->GetVChunkRange(),
         Bundle->GetSgList(),
+        Bundle->GetChecksums(),
         span ? span->GetTraceId() : NWilson::TTraceId());
 
     future.Subscribe(
@@ -315,17 +319,24 @@ void TWriteRequestExecutor::OnDirectWriteResponse(
         PrintHostAndNode(host).c_str(),
         FormatError(response.Error).Quote().c_str());
 
+    AnsweredDirectWrites.Set(host);
+
     if (!HasError(response.Error)) {
         CompletedWrites.Set(host);
-        if (IsQuorumReached()) {
-            ReplyOrNotifyBelated(MakeError(S_OK), THostMask::MakeOne(host));
-        }
+        MaybeReplyOrNotifyBelated(THostMask::MakeOne(host));
         return;
     }
 
     FailedWrites.Set(host);
+    UncertainWrites.Set(host);
     auto ender = TEndSpanWithError(std::move(span), response.Error);
+    MaybeReplyOrNotifyBelated(THostMask::MakeOne(host));
+    MaybeSendReplacementDirectWrite(response.Error);
+}
 
+void TWriteRequestExecutor::MaybeSendReplacementDirectWrite(
+    const NProto::TError& error)
+{
     if (IsReplied) {
         return;
     }
@@ -337,13 +348,13 @@ void TWriteRequestExecutor::OnDirectWriteResponse(
             "%s It is impossible to reach a quorum. %s %s",
             LogTitle.GetWithTime().c_str(),
             ExtendedDebugState().c_str(),
-            FormatError(response.Error).Quote().c_str());
-        Reply(response.Error);
+            FormatError(error).Quote().c_str());
+        Reply(error);
         return;
     }
 
     const auto candidates = VChunkConfig.GetDesiredPBuffers()
-                                .Include(VChunkConfig.GetSecondaryPBuffers())
+                                .Union(VChunkConfig.GetSecondaryPBuffers())
                                 .Exclude(RequestedDirectWrites)
                                 .Exclude(FailedWrites)
                                 .Exclude(CompletedWrites)
@@ -356,22 +367,23 @@ void TWriteRequestExecutor::OnDirectWriteResponse(
             "%s All hand-offs attempts are over. %s %s",
             LogTitle.GetWithTime().c_str(),
             ExtendedDebugState().c_str(),
-            FormatError(response.Error).Quote().c_str());
+            FormatError(error).Quote().c_str());
         return;
     }
 
     SendDirectWriteRequest(*candidates.First());
 }
 
-void TWriteRequestExecutor::ReplyOrNotifyBelated(
-    NProto::TError error,
-    THostMask completedOnCurrentResponse)
+void TWriteRequestExecutor::MaybeReplyOrNotifyBelated(THostMask answeredNow)
 {
-    if (!IsReplied) {
-        Reply(std::move(error));
+    if (IsReplied) {
+        NotifyBelated(answeredNow);
         return;
     }
-    NotifyBelated(completedOnCurrentResponse);
+
+    if (IsQuorumReached()) {
+        Reply(MakeError(S_OK));
+    }
 }
 
 void TWriteRequestExecutor::Reply(NProto::TError error)
@@ -411,27 +423,29 @@ void TWriteRequestExecutor::Reply(NProto::TError error)
         Y_ABORT_UNLESS(IsQuorumReached());
     }
 
-    Bundle->Reply(
-        std::move(error),
-        RequestedDirectWrites.Include(RequestedIndirectWrites),
-        CompletedWrites);
+    Bundle->Reply(std::move(error), GetHostsState());
 }
 
-void TWriteRequestExecutor::NotifyBelated(THostMask completedOnCurrentResponse)
+void TWriteRequestExecutor::NotifyBelated(THostMask answeredNow)
 {
-    if (completedOnCurrentResponse.Empty()) {
+    const auto fullyAnsweredNow =
+        answeredNow.LogicalAnd(GetFullyAnsweredHosts());
+    if (fullyAnsweredNow.Empty()) {
         return;
     }
+
+    const auto hosts = GetHostsState().Filter(fullyAnsweredNow);
 
     LOG_DEBUG(
         *ActorSystem,
         NKikimrServices::NBS_PARTITION,
-        "%s NotifyBelated %s %s",
+        "%s NotifyBelated %s confirmed:%s uncertain:%s",
         LogTitle.GetWithTime().c_str(),
         ExtendedDebugState().c_str(),
-        completedOnCurrentResponse.Print().c_str());
+        hosts.Confirmed.Print().c_str(),
+        hosts.Uncertain.Print().c_str());
 
-    Bundle->NotifyBelated(completedOnCurrentResponse);
+    Bundle->NotifyBelated(hosts);
 }
 
 void TWriteRequestExecutor::ScheduleHedging(TDuration hedgingDelay)
@@ -490,9 +504,13 @@ void TWriteRequestExecutor::OnHedgingTimeout()
         LogTitle.GetWithTime().c_str(),
         ExtendedDebugState().c_str());
 
+    if (IsReplied) {
+        return;
+    }
+
     switch (WriteMode) {
         case EWriteMode::IndirectWrite: {
-            SendAdditionalDirectWrites();
+            MaybeSendAdditionalDirectWrites();
             break;
         }
         case EWriteMode::DirectWrite: {
@@ -511,7 +529,11 @@ void TWriteRequestExecutor::OnRequestTimeout()
         LogTitle.GetWithTime().c_str(),
         ExtendedDebugState().c_str());
 
-    ReplyOrNotifyBelated(MakeError(E_TIMEOUT, "Write request timeout"), {});
+    if (IsReplied) {
+        return;
+    }
+
+    Reply(MakeError(E_TIMEOUT, "Write request timeout"));
 }
 
 bool TWriteRequestExecutor::IsQuorumReached() const
@@ -522,7 +544,7 @@ bool TWriteRequestExecutor::IsQuorumReached() const
 bool TWriteRequestExecutor::IsQuorumReachable() const
 {
     auto maybeSuccess = VChunkConfig.GetDesiredPBuffers()
-                            .Include(VChunkConfig.GetSecondaryPBuffers())
+                            .Union(VChunkConfig.GetSecondaryPBuffers())
                             .Exclude(FailedWrites);
 
     return maybeSuccess.Count() >= QuorumDirectBlockGroupHostCount;
@@ -542,6 +564,29 @@ THostMask TWriteRequestExecutor::GetRunningDirectWrites() const
     return RequestedDirectWrites.Exclude(CompletedWrites).Exclude(FailedWrites);
 }
 
+THostMask TWriteRequestExecutor::GetFullyAnsweredHosts() const
+{
+    const auto unansweredDirect =
+        RequestedDirectWrites.Exclude(AnsweredDirectWrites);
+    const auto unansweredIndirect =
+        RequestedIndirectWrites.Exclude(AnsweredIndirectWrites);
+
+    return RequestedDirectWrites.Union(RequestedIndirectWrites)
+        .Exclude(unansweredDirect)
+        .Exclude(unansweredIndirect);
+}
+
+TWriteHostsState TWriteRequestExecutor::GetHostsState() const
+{
+    const auto fullyAnswered = GetFullyAnsweredHosts();
+
+    return {
+        .Requested = RequestedDirectWrites.Union(RequestedIndirectWrites),
+        .WithCopy = CompletedWrites,
+        .Confirmed = fullyAnswered.Exclude(UncertainWrites),
+        .Uncertain = fullyAnswered.LogicalAnd(UncertainWrites)};
+}
+
 TString TWriteRequestExecutor::ExtendedDebugState() const
 {
     TStringBuilder result;
@@ -550,6 +595,7 @@ TString TWriteRequestExecutor::ExtendedDebugState() const
            << RequestedIndirectWrites.Print();
     result << " c:" << CompletedWrites.Print();
     result << " f:" << FailedWrites.Print();
+    result << " u:" << UncertainWrites.Print();
     return result;
 }
 
@@ -572,7 +618,7 @@ TWriteRequestExecutorPtr CreateWriteRequestExecutor(
         logTitle,
         vChunkConfig,
         std::move(directBlockGroup),
-        bundle);
+        std::move(bundle));
 }
 
 }   // namespace NYdb::NBS::NBlockStore::NStorage::NPartitionDirect

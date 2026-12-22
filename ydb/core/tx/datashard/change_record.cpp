@@ -12,11 +12,20 @@ static void ParseBody(google::protobuf::Message& proto, const TString& body) {
     Y_ENSURE(proto.ParseFromArray(body.data(), body.size()));
 }
 
-template <typename T>
-static T ParseBody(const TString& body) {
-    T proto;
-    ParseBody(proto, body);
-    return proto;
+const NKikimrChangeExchange::TDataChange& TChangeRecord::GetDataChange() const {
+    Y_ENSURE(Kind == EKind::AsyncIndex
+        || Kind == EKind::IncrementalRestore
+        || Kind == EKind::CdcDataChange);
+
+    if (!ParsedBody) {
+        auto parsed = std::make_shared<NKikimrChangeExchange::TDataChange>();
+        ParseBody(*parsed, Body);
+        BodySize = Body.size();
+        ParsedBody = std::move(parsed);
+        TString().swap(Body);
+    }
+
+    return *ParsedBody;
 }
 
 void TChangeRecord::Serialize(NKikimrChangeExchange::TChangeRecord& record) const {
@@ -29,13 +38,20 @@ void TChangeRecord::Serialize(NKikimrChangeExchange::TChangeRecord& record) cons
 
     switch (Kind) {
         case EKind::AsyncIndex:
-            return ParseBody(*record.MutableAsyncIndex(), Body);
+            record.MutableAsyncIndex()->CopyFrom(GetDataChange());
+            return;
         case EKind::IncrementalRestore:
-            return ParseBody(*record.MutableIncrementalRestore(), Body);
+            record.MutableIncrementalRestore()->CopyFrom(GetDataChange());
+            return;
         case EKind::CdcDataChange:
-            return ParseBody(*record.MutableCdcDataChange(), Body);
+            record.MutableCdcDataChange()->CopyFrom(GetDataChange());
+            return;
         case EKind::CdcSchemaChange:
             return ParseBody(*record.MutableCdcSchemaChange(), Body);
+        case EKind::CdcChecksumCheckpoint:
+            return ParseBody(*record.MutableCdcChecksumCheckpoint(), Body);
+        case EKind::CdcChecksumResult:
+            return ParseBody(*record.MutableCdcChecksumResult(), Body);
         case EKind::CdcHeartbeat:
             return;
     }
@@ -50,7 +66,7 @@ TConstArrayRef<TCell> TChangeRecord::GetKey() const {
         case EKind::AsyncIndex:
         case EKind::IncrementalRestore:
         case EKind::CdcDataChange: {
-            const auto parsed = ParseBody<NKikimrChangeExchange::TDataChange>(Body);
+            const auto& parsed = GetDataChange();
 
             TSerializedCellVec key;
             Y_ENSURE(TSerializedCellVec::TryParse(parsed.GetKey().GetData(), key));
@@ -60,6 +76,8 @@ TConstArrayRef<TCell> TChangeRecord::GetKey() const {
         }
 
         case EKind::CdcSchemaChange:
+        case EKind::CdcChecksumCheckpoint:
+        case EKind::CdcChecksumResult:
         case EKind::CdcHeartbeat: {
             Y_ENSURE(false, "Not supported");
         }
@@ -83,6 +101,8 @@ TInstant TChangeRecord::GetApproximateCreationDateTime() const {
 bool TChangeRecord::IsBroadcast() const {
     switch (Kind) {
         case EKind::CdcSchemaChange:
+        case EKind::CdcChecksumCheckpoint:
+        case EKind::CdcChecksumResult:
         case EKind::CdcHeartbeat:
             return true;
         default:
@@ -103,7 +123,7 @@ void TChangeRecord::Out(IOutputStream& out) const {
         << " PathId: " << PathId
         << " Kind: " << Kind
         << " Source: " << Source
-        << " Body: " << Body.size() << "b"
+        << " Body: " << GetBodySize() << "b"
         << " TableId: " << TableId
         << " SchemaVersion: " << SchemaVersion
         << " LockId: " << LockId

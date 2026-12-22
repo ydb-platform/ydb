@@ -1,9 +1,40 @@
 #include "yql_dq_settings.h"
+
+#include <yql/essentials/providers/common/provider/yql_provider_names.h>
+#include <yql/essentials/utils/log/log.h>
+
 #include <util/string/split.h>
 
 namespace NYql {
 
-TDqConfiguration::TDqConfiguration() {
+TDqSettings::TPtr TDqSettings::WithEffectiveWorkersAllocationTimeout(
+    const TDqSettings::TPtr& settings,
+    bool canFallback)
+{
+    const auto allocationTimeout = settings->WorkersAllocationTimeout.Get().GetOrElse(0);
+    if (allocationTimeout == 0) {
+        return settings;
+    }
+    if (canFallback) {
+        const auto allocationFailTimeout = settings->_LongWorkersAllocationFailTimeout.Get().GetOrElse(
+            TDqSettings::TDefault::LongWorkersAllocationFailTimeout);
+        if (allocationTimeout < allocationFailTimeout) {
+            return settings;
+        }
+        YQL_CLOG(INFO, ProviderDq)
+            << "WorkersAllocationTimeout is disabled because it is not below "
+            << "_LongWorkersAllocationFailTimeout: allocation=" << allocationTimeout
+            << "ms, broad=" << allocationFailTimeout << "ms";
+    }
+
+    auto copy = std::make_shared<TDqSettings>(*settings);
+    copy->WorkersAllocationTimeout.Clear();
+    return copy;
+}
+
+TDqConfiguration::TDqConfiguration(bool strictConfigValidation)
+    : NCommon::TDispatcherAndSettings<TDqSettings>(DqProviderName, TQContext(), strictConfigValidation)
+{
     REGISTER_SETTING(*this, DataSizePerJob);
     REGISTER_SETTING(*this, MaxDataSizePerJob);
     REGISTER_SETTING(*this, MaxTasksPerStage);
@@ -35,6 +66,7 @@ TDqConfiguration::TDqConfiguration() {
 
     REGISTER_SETTING(*this, _LongWorkersAllocationWarnTimeout);
     REGISTER_SETTING(*this, _LongWorkersAllocationFailTimeout);
+    REGISTER_SETTING(*this, WorkersAllocationTimeout);
 
     REGISTER_SETTING(*this, _AllResultsBytesLimit);
     REGISTER_SETTING(*this, _RowsLimitPerWrite);
@@ -65,10 +97,10 @@ TDqConfiguration::TDqConfiguration() {
 
     REGISTER_SETTING(*this, UseWideChannels);
     REGISTER_SETTING(*this, UseWideBlockChannels)
-        .ValueSetter([this](const TString&, bool value) {
-            UseWideBlockChannels = value;
+        .ValueSetter([](TDqSettings& settings, const TString&, bool value) {
+            settings.UseWideBlockChannels = value;
             if (value) {
-                UseWideChannels = true;
+                settings.UseWideChannels = true;
             }
         });
     REGISTER_SETTING(*this, UseFastPickleTransport);
@@ -86,11 +118,11 @@ TDqConfiguration::TDqConfiguration() {
         });
 
     REGISTER_SETTING(*this, EnableSpillingInChannels)
-        .ValueSetter([this](const TString&, bool value) {
-            EnableSpillingInChannels = value;
+        .ValueSetter([](TDqSettings& settings, const TString&, bool value) {
+            settings.EnableSpillingInChannels = value;
             if (value) {
-                SplitStageOnDqReplicate = false;
-                EnableDqReplicate = true;
+                settings.SplitStageOnDqReplicate = false;
+                settings.EnableDqReplicate = true;
             }
         });
     REGISTER_SETTING(*this, ValuePackerVersion).Parser([](const TString& v) {
@@ -99,10 +131,10 @@ TDqConfiguration::TDqConfiguration() {
 
     REGISTER_SETTING(*this, DisableLLVMForBlockStages);
     REGISTER_SETTING(*this, SplitStageOnDqReplicate)
-        .ValueSetter([this](const TString&, bool value) {
-            SplitStageOnDqReplicate = value;
+        .ValueSetter([](TDqSettings& settings, const TString&, bool value) {
+            settings.SplitStageOnDqReplicate = value;
             if (!value) {
-                EnableDqReplicate = true;
+                settings.EnableDqReplicate = true;
             }
         });
 
@@ -125,11 +157,12 @@ TDqConfiguration::TDqConfiguration() {
     REGISTER_SETTING(*this, UseGraceJoinCoreForMap);
     REGISTER_SETTING(*this, Scheduler);
     REGISTER_SETTING(*this, Clique)
-        .Validator([this](const TString&, const TString& value) {
+        .Validator([this](const TDqSettings&, const TString&, const TString& value) {
             if (CliqueValidator) {
                 CliqueValidator(value);
             }
         });
+    REGISTER_SETTING(*this, _EnableSortConstraintProcessing);
 }
 
 } // namespace NYql

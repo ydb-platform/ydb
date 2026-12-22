@@ -26,6 +26,10 @@ struct TLeaderTabletInfo : TTabletInfo {
 public:
     static TString DEFAULT_STORAGE_POOL_NAME;
 
+    static TString NormalizeStoragePoolName(const TString& storagePool) {
+        return storagePool.empty() ? DEFAULT_STORAGE_POOL_NAME : storagePool;
+    }
+
     struct TChannel {
         TTabletId TabletId;
         ui32 ChannelId;
@@ -75,6 +79,7 @@ public:
     bool WasAliveSinceCutHistory = true;
     NKikimrHive::TEvReassignTablet::EHiveReassignReason ChannelProfileReassignReason;
     ui32 KnownGeneration;
+    ui32 ConfirmedStorageVersion;
     TTabletCategoryInfo* Category;
     TList<TFollowerGroup> FollowerGroups;
     TList<TFollowerTabletInfo> Followers;
@@ -98,6 +103,7 @@ public:
         , ObjectId(0, 0)
         , ChannelProfileReassignReason(NKikimrHive::TEvReassignTablet::HIVE_REASSIGN_REASON_NO)
         , KnownGeneration(0)
+        , ConfirmedStorageVersion(0)
         , Category(nullptr)
         , BootMode(NKikimrHive::TABLET_BOOT_MODE_DEFAULT)
         , PendingUnlockSeqNo(0)
@@ -108,11 +114,21 @@ public:
     }
 
     bool IsReadyToWork() const {
-        return !NeedToReleaseFromParent && State == ETabletState::ReadyToWork && !IsBootingSuppressed();
+        return !NeedToReleaseFromParent
+            && State == ETabletState::ReadyToWork
+            && !HasUnconfirmedStorage()
+            && !IsBootingSuppressed();
     }
 
     bool IsReadyToBlockStorage() const {
         return State == ETabletState::BlockStorage;
+    }
+
+    bool HasUnconfirmedStorage() const {
+        return State == ETabletState::BlockStorage
+            || (ConfirmedStorageVersion != Max<ui32>()
+                && TabletStorageInfo
+                && ConfirmedStorageVersion < TabletStorageInfo->Version);
     }
 
     bool IsDeleting() const {
@@ -211,6 +227,7 @@ public:
         TTabletInfo::SendStopTablet(sideEffects);
     }
 
+    ui32 GetBlockStorageGeneration() const;
     bool InitiateBlockStorage(TSideEffects& sideEffects);
     bool InitiateBlockStorage(TSideEffects& sideEffects, ui32 generation);
     bool InitiateDeleteStorage(TSideEffects& sideEffects);
@@ -251,7 +268,7 @@ public:
 
     TFollowerTabletInfo& SpawnFollower(TFollowerGroup& followerGroup) {
         TFollowerTabletInfo& follower = AddFollower(followerGroup);
-        follower.BecomeStopped();
+        follower.BecomeStopped(EHiveEventReason::InitialState);
         return follower;
     }
 
@@ -298,6 +315,8 @@ public:
         return SetLockedToActor(TActorId(), TDuration());
     }
 
+    void RestoreLockedTabletMetrics();
+
     void ActualizeTabletStatistics(TInstant now);
 
     void ResetTabletGroupsRequests() {
@@ -325,6 +344,7 @@ public:
     TString GetChannelStoragePoolName(const TChannelProfiles::TProfile::TChannel& channel) const;
     TString GetChannelStoragePoolName(ui32 channelId) const;
     TStoragePoolInfo& GetStoragePool(ui32 channelId) const;
+    void NotifyTabletCreated(TTransactionContext& txc, TSideEffects& sideEffects);
     void RestoreDeletedHistory(TTransactionContext& txc);
 
     void SetType(TTabletTypes::EType type);

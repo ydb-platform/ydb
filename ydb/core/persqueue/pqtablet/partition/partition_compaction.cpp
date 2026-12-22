@@ -1,12 +1,10 @@
 #include "partition.h"
 
 #include <ydb/core/base/appdata.h>
-#include <ydb/core/persqueue/pqtablet/common/logging.h>
+#include <ydb/core/persqueue/public/config.h>
 #include "partition_util.h"
 #include <util/string/escape.h>
 #include <ydb/library/actors/core/log.h>
-
-#define LOG_PREFIX_INT TStringBuilder() << "[" << TabletId << "]" << GetLogPrefix()
 
 namespace NKikimr::NPQ {
 
@@ -16,16 +14,16 @@ bool TPartition::ExecRequestForCompaction(TWriteMsg& p, TProcessParametersBase& 
     ui64& curOffset = parameters.CurOffset;
     ui64 poffset = p.Offset ? *p.Offset : curOffset;
 
-    YDB_LOG_TRACE_COMP(Service, "Topic partition process write",
-        {"logPrefix", NPQ_LOG_PREFIX},
+    LOG_T(
+        "Topic partition process write",
         {"topicName", TopicName()},
-        {"partition", Partition},
         {"sourceId", EscapeC(p.Msg.SourceId)},
         {"disableDeduplication", p.Msg.DisableDeduplication},
         {"seqNo", p.Msg.SeqNo},
-        {"initialSeqNo", p.InitialSeqNo});
+        {"initialSeqNo", p.InitialSeqNo}
+    );
 
-    AFL_ENSURE(poffset >= curOffset);
+    YDB_LOG_ENSURE(poffset >= curOffset);
 
     bool needCompactHead = poffset > curOffset;
     if (needCompactHead) { //got gap
@@ -56,21 +54,22 @@ bool TPartition::ExecRequestForCompaction(TWriteMsg& p, TProcessParametersBase& 
                                                  MaxBlobSize);
     }
 
-    YDB_LOG_DEBUG_COMP(Service, "Topic partition part blob processing sourceId seqNo partNo",
-        {"logPrefix", NPQ_LOG_PREFIX},
+    LOG_D(
+        "Topic partition part blob processing sourceId seqNo partNo",
         {"topicName", TopicName()},
-        {"partition", Partition},
         {"sourceId", EscapeC(p.Msg.SourceId)},
         {"seqNo", p.Msg.SeqNo},
-        {"partNo", p.Msg.PartNo});
+        {"partNo", p.Msg.PartNo}
+    );
 
     TString s;
     if (!CompactionBlobEncoder.PartitionedBlob.IsNextPart(p.Msg.SourceId, p.Msg.SeqNo, p.Msg.PartNo, &s)) {
         //this must not be happen - client sends gaps, fail this client till the end
         //now no changes will leak
-        YDB_LOG_DEBUG_COMP(Service, "Can't append message part",
-            {"logPrefix", NPQ_LOG_PREFIX},
-            {"s", s});
+        LOG_D(
+            "Can't append message part",
+            {"s", s}
+        );
         ctx.Send(TabletActorId, new TEvents::TEvPoison());
         return false;
     }
@@ -94,15 +93,16 @@ bool TPartition::ExecRequestForCompaction(TWriteMsg& p, TProcessParametersBase& 
     if (newWrite && !newWrite->Value.empty()) {
         AddCmdWrite(newWrite, request, blobCreationUnixTime, ctx, false);
 
-        YDB_LOG_DEBUG_COMP(Service, "Topic partition part blob sourceId seqNo partNo result is size",
-            {"logPrefix", NPQ_LOG_PREFIX},
+        LOG_D(
+            "Topic partition part blob sourceId seqNo partNo result is size",
             {"topicName", TopicName()},
-            {"partition", Partition},
             {"sourceId", EscapeC(p.Msg.SourceId)},
             {"seqNo", p.Msg.SeqNo},
             {"partNo", p.Msg.PartNo},
             {"key", newWrite->Key},
-            {"valueSize", newWrite->Value.size()});
+                    {"valueSize",
+            newWrite->Value.size()}
+        );
 
         parameters.HeadCleared = true;
     }
@@ -110,9 +110,9 @@ bool TPartition::ExecRequestForCompaction(TWriteMsg& p, TProcessParametersBase& 
     if (lastBlobPart) {
         FirstCompactionPart = std::make_pair(curOffset, p.Msg.PartNo);
 
-        AFL_ENSURE(CompactionBlobEncoder.PartitionedBlob.IsComplete());
+        YDB_LOG_ENSURE(CompactionBlobEncoder.PartitionedBlob.IsComplete());
         ui32 curWrites = RenameTmpCmdWrites(request);
-        AFL_ENSURE(curWrites <= CompactionBlobEncoder.PartitionedBlob.GetFormedBlobs().size());
+        YDB_LOG_ENSURE(curWrites <= CompactionBlobEncoder.PartitionedBlob.GetFormedBlobs().size());
         RenameFormedBlobs(CompactionBlobEncoder.PartitionedBlob.GetFormedBlobs(),
                           parameters,
                           curWrites,
@@ -131,7 +131,7 @@ bool TPartition::ExecRequestForCompaction(TWriteMsg& p, TProcessParametersBase& 
                 ++countOfLastParts;
             }
 
-            AFL_ENSURE(!CompactionBlobEncoder.NewHead.GetLastBatch().Packed);
+            YDB_LOG_ENSURE(!CompactionBlobEncoder.NewHead.GetLastBatch().Packed);
             CompactionBlobEncoder.NewHead.AddBlob(x);
             CompactionBlobEncoder.NewHead.PackedSize += x.GetSerializedSize();
             if (CompactionBlobEncoder.NewHead.GetLastBatch().GetUnpackedSize() >= BATCH_UNPACK_SIZE_BORDER) {
@@ -139,17 +139,17 @@ bool TPartition::ExecRequestForCompaction(TWriteMsg& p, TProcessParametersBase& 
             }
         }
 
-        AFL_ENSURE(countOfLastParts == 1);
+        YDB_LOG_ENSURE(countOfLastParts == 1);
 
-        YDB_LOG_DEBUG_COMP(Service, "Topic partition part blob complete sourceId seqNo partNo FormedBlobsCount",
-            {"logPrefix", NPQ_LOG_PREFIX},
+        LOG_D(
+            "Topic partition part blob complete sourceId seqNo partNo FormedBlobsCount",
             {"topicName", TopicName()},
-            {"partition", Partition},
             {"sourceId", EscapeC(p.Msg.SourceId)},
             {"seqNo", p.Msg.SeqNo},
             {"partNo", p.Msg.PartNo},
             {"compactionBlobEncoderPartitionedBlobFormedBlobsSize", CompactionBlobEncoder.PartitionedBlob.GetFormedBlobs().size()},
-            {"newHead", CompactionBlobEncoder.NewHead});
+            {"newHead", CompactionBlobEncoder.NewHead}
+        );
 
         curOffset += p.Msg.LogicalMessageCount;
         CompactionBlobEncoder.ClearPartitionedBlob(Partition, MaxBlobSize);
@@ -175,37 +175,31 @@ ui64 TPartition::GetCompactedBlobSizeLowerBound() const
 
 void TPartition::DumpKeysForBlobsCompaction() const
 {
-    YDB_LOG_DEBUG_COMP(Service, "==== keys for blobs compaction ====",
-        {"logPrefix", NPQ_LOG_PREFIX});
+    LOG_D("==== keys for blobs compaction ====");
     for (size_t i = 0; i < BlobEncoder.DataKeysBody.size(); ++i) {
         const auto& k = BlobEncoder.DataKeysBody[i];
         TStringBuilder str;
         str << ((k.Size >= GetCompactedBlobSizeLowerBound()) ? 'R' : '*') << " " << k.Key.ToString() << " " << k.Size;
 
-        YDB_LOG_DEBUG_COMP(Service, str,
-            {"logPrefix", NPQ_LOG_PREFIX});
+        LOG_D(str);
     }
-    YDB_LOG_DEBUG_COMP(Service, "===================================",
-        {"logPrefix", NPQ_LOG_PREFIX});
+    LOG_D("===================================");
 }
 
 void TPartition::TryRunCompaction(bool force)
 {
     if (StopCompaction) {
-        YDB_LOG_DEBUG_COMP(Service, "Blobs compaction is stopped",
-            {"logPrefix", NPQ_LOG_PREFIX});
+        LOG_D("Blobs compaction is stopped");
         return;
     }
 
     if (CompactionInProgress) {
-        YDB_LOG_DEBUG_COMP(Service, "Blobs compaction in progress",
-            {"logPrefix", NPQ_LOG_PREFIX});
+        LOG_D("Blobs compaction in progress");
         return;
     }
 
     if (BlobEncoder.DataKeysBody.empty()) {
-        YDB_LOG_DEBUG_COMP(Service, "No data for blobs compaction",
-            {"logPrefix", NPQ_LOG_PREFIX});
+        LOG_D("No data for blobs compaction");
         return;
     }
 
@@ -215,8 +209,7 @@ void TPartition::TryRunCompaction(bool force)
     const ui64 compactedBlobSizeLowerBound = GetCompactedBlobSizeLowerBound();
 
     if ((BlobEncoder.DataKeysBody.size() < blobsKeyCountLimit) && (BlobEncoder.GetSize() < GetCumulativeSizeLimit()) && !force) {
-        YDB_LOG_DEBUG_COMP(Service, "No data for blobs compaction",
-            {"logPrefix", NPQ_LOG_PREFIX});
+        LOG_D("No data for blobs compaction");
         return;
     }
 
@@ -231,21 +224,24 @@ void TPartition::TryRunCompaction(bool force)
                 blobsSize -= k.Size;
                 break;
             }
-            YDB_LOG_DEBUG_COMP(Service, "Blob key for append",
-                {"logPrefix", NPQ_LOG_PREFIX},
+            LOG_D(
+                "Blob key for append",
                 {"key", k.Key},
-                {"kSize", k.Size});
+                {"kSize", k.Size}
+            );
         } else {
-            YDB_LOG_DEBUG_COMP(Service, "Blob key for rename",
-                {"logPrefix", NPQ_LOG_PREFIX},
-                {"key", k.Key});
+            LOG_D(
+                "Blob key for rename",
+                {"key", k.Key}
+            );
         }
     }
 
-    YDB_LOG_DEBUG_COMP(Service, "Keys were taken away. Let's read bytes",
-        {"logPrefix", NPQ_LOG_PREFIX},
+    LOG_D(
+        "Keys were taken away. Let's read bytes",
         {"blobsCount", blobsCount},
-        {"blobsSize", blobsSize});
+        {"blobsSize", blobsSize}
+    );
 
     CompactionInProgress = true;
 
@@ -261,9 +257,10 @@ void TPartition::Handle(TEvPQ::TEvRunCompaction::TPtr& ev)
 {
     const ui64 blobsCount = ev->Get()->BlobsCount;
 
-    YDB_LOG_DEBUG_COMP(Service, "Begin compaction for blobs",
-        {"logPrefix", NPQ_LOG_PREFIX},
-        {"blobsCount", blobsCount});
+    LOG_D(
+        "Begin compaction for blobs",
+        {"blobsCount", blobsCount}
+    );
 
     TVector<TRequestedBlob> blobs;
     TBlobKeyTokens tokens;
@@ -276,9 +273,10 @@ void TPartition::Handle(TEvPQ::TEvRunCompaction::TPtr& ev)
             continue;
         }
 
-        YDB_LOG_DEBUG_COMP(Service, "Request blob key",
-            {"logPrefix", NPQ_LOG_PREFIX},
-            {"key", k.Key});
+        LOG_D(
+            "Request blob key",
+            {"key", k.Key}
+        );
 
         KeysForCompaction.emplace_back(k, blobs.size());
 
@@ -302,9 +300,10 @@ void TPartition::Handle(TEvPQ::TEvRunCompaction::TPtr& ev)
                                                      std::move(blobs));
     Send(BlobCache, request.Release());
 
-    YDB_LOG_DEBUG_COMP(Service, "Request blobs for compaction",
-        {"logPrefix", NPQ_LOG_PREFIX},
-        {"compactionBlobsCount", CompactionBlobsCount});
+    LOG_D(
+        "Request blobs for compaction",
+        {"compactionBlobsCount", CompactionBlobsCount}
+    );
 }
 
 bool TPartition::CompactRequestedBlob(const TRequestedBlob& requestedBlob,
@@ -315,22 +314,24 @@ bool TPartition::CompactRequestedBlob(const TRequestedBlob& requestedBlob,
                                       bool wasThePreviousBlobBig,
                                       bool& newHeadIsInitialized)
 {
-    YDB_LOG_DEBUG_COMP(Service, "Dump NPQLOGPREFIX, #_requestedBlob.Key, #_parameters.CurOffset",
-        {"logPrefix", NPQ_LOG_PREFIX},
+    LOG_D(
+        "Dump NPQLOGPREFIX, #_requestedBlob.Key, #_parameters.CurOffset",
         {"requestedBlobKey", requestedBlob.Key},
-        {"parametersCurOffset", parameters.CurOffset});
+        {"parametersCurOffset", parameters.CurOffset}
+    );
 
     ui64 offset = requestedBlob.Key.GetOffset();
 
     auto batches = requestedBlob.GetBatches();
-    AFL_ENSURE(batches != nullptr);
+    YDB_LOG_ENSURE(batches != nullptr);
     for (const auto& batch : *batches) {
         for (const auto& blob : batch.Blobs) {
-            YDB_LOG_DEBUG_COMP(Service, "Try append part ",
-                {"logPrefix", NPQ_LOG_PREFIX},
+            LOG_D(
+                "Try append part ",
                 {"offset", offset},
                 {"partNo", blob.GetPartNo()},
-                {"totalParts", blob.GetTotalParts()});
+                {"totalParts", blob.GetTotalParts()}
+            );
 
             ui16 partNo = blob.GetPartNo();
             const auto offsetPartNo = std::make_pair(offset, partNo);
@@ -339,12 +340,14 @@ bool TPartition::CompactRequestedBlob(const TRequestedBlob& requestedBlob,
             }
 
             if (FirstCompactionPart && (offsetPartNo <= *FirstCompactionPart)) {
-                YDB_LOG_DEBUG_COMP(Service, "Part skipped",
-                    {"logPrefix", NPQ_LOG_PREFIX},
+                LOG_D(
+                    "Part skipped",
                     {"offsetPartNoFirst", offsetPartNo.first},
                     {"offsetPartNoSecond", offsetPartNo.second},
                     {"firstCompactionPartFirst", FirstCompactionPart->first},
-                    {"firstCompactionPartSecond", FirstCompactionPart->second});
+                                    {"firstCompactionPartSecond",
+                    FirstCompactionPart->second}
+                );
                 continue;
             }
 
@@ -412,17 +415,19 @@ bool TPartition::CompactRequestedBlob(const TRequestedBlob& requestedBlob,
 
             blobCreationUnixTime = std::max(blobCreationUnixTime, blob.WriteTimestamp);
             if (!ExecRequestForCompaction(msg, parameters, compactionRequest, blobCreationUnixTime)) {
-                YDB_LOG_DEBUG_COMP(Service, "Part not appended",
-                    {"logPrefix", NPQ_LOG_PREFIX},
+                LOG_D(
+                    "Part not appended",
                     {"offsetPartNoFirst", offsetPartNo.first},
-                    {"offsetPartNoSecond", offsetPartNo.second});
+                    {"offsetPartNoSecond", offsetPartNo.second}
+                );
                 return false;
             }
 
-            YDB_LOG_DEBUG_COMP(Service, "Part appended",
-                {"logPrefix", NPQ_LOG_PREFIX},
+            LOG_D(
+                "Part appended",
                 {"offsetPartNoFirst", offsetPartNo.first},
-                {"offsetPartNoSecond", offsetPartNo.second});
+                {"offsetPartNoSecond", offsetPartNo.second}
+            );
         }
     }
 
@@ -499,18 +504,20 @@ bool TPartition::InitNewHeadForCompaction()
 void TPartition::AbortBlobsCompaction(const TString& reason, const TActorContext& ctx)
 {
     if (!CompactionInProgress) {
-        YDB_LOG_WARN_COMP(Service, "Ignore abort blobs compaction: compaction is not in progress",
-            {"logPrefix", NPQ_LOG_PREFIX},
-            {"reason", reason});
+        LOG_W(
+            "Ignore abort blobs compaction: compaction is not in progress",
+            {"reason", reason}
+        );
         return;
     }
 
-    YDB_LOG_WARN_COMP(Service, "Abort blobs compaction",
-        {"logPrefix", NPQ_LOG_PREFIX},
+    LOG_W(
+        "Abort blobs compaction",
         {"reason", reason},
         {"compactionInProgress", CompactionInProgress},
         {"keysForCompaction", KeysForCompaction.size()},
-        {"compactionBlobsCount", CompactionBlobsCount});
+        {"compactionBlobsCount", CompactionBlobsCount}
+    );
 
     CompactionInProgress = false;
     KeysForCompaction.clear();
@@ -530,13 +537,15 @@ void TPartition::BlobsForCompactionWereRead(const TVector<NPQ::TRequestedBlob>& 
 {
     const auto& ctx = ActorContext();
 
-    YDB_LOG_DEBUG_COMP(Service, "Continue blobs compaction",
-        {"logPrefix", NPQ_LOG_PREFIX});
-    YDB_LOG_INFO_COMP(NKikimrServices::PQ_KV_OPS, "Begin blobs compaction",
-        {"LOGPREFIXINT", LOG_PREFIX_INT});
+    LOG_D("Continue blobs compaction");
+    YDB_LOG_INFO_COMP(
+        NKikimrServices::PQ_KV_OPS,
+        "Begin blobs compaction",
+        NPQ_LOG_PREFIX
+    );
 
-    AFL_ENSURE(CompactionInProgress);
-    AFL_ENSURE(blobs.size() == CompactionBlobsCount);
+    YDB_LOG_ENSURE(CompactionInProgress);
+    YDB_LOG_ENSURE(blobs.size() == CompactionBlobsCount);
 
     CompactionBlobEncoder.ClearPartitionedBlob(Partition, MaxBlobSize);
 
@@ -557,31 +566,36 @@ void TPartition::BlobsForCompactionWereRead(const TVector<NPQ::TRequestedBlob>& 
     auto compactionRequest = MakeHolder<TEvKeyValue::TEvRequest>();
     compactionRequest->Record.SetCookie(ERequestCookie::WriteBlobsForCompaction);
 
-    AFL_ENSURE(CompactionBlobEncoder.NewHead.GetBatches().empty());
+    YDB_LOG_ENSURE(CompactionBlobEncoder.NewHead.GetBatches().empty());
 
     TInstant blobCreationUnixTime = TInstant::Zero();
     for (size_t i = 0; i < KeysForCompaction.size(); ++i) {
         auto& [k, pos] = KeysForCompaction[i];
         bool needToCompactHead = (parameters.CurOffset < k.Key.GetOffset());
 
-        YDB_LOG_DEBUG_COMP(Service, "Key[ ",
-            {"logPrefix", NPQ_LOG_PREFIX},
+        LOG_D(
+            "Key[ ",
             {"i", i},
             {"keysForCompactionSize", KeysForCompaction.size()},
-            {"key", k.Key});
+            {"key", k.Key}
+        );
 
         if (pos == Max<size_t>()) {
             // большой блоб надо переименовать
-            YDB_LOG_INFO_COMP(NKikimrServices::PQ_KV_OPS, "Rename key",
-                {"LOGPREFIXINT", LOG_PREFIX_INT},
-                {"key", k.Key});
+            YDB_LOG_INFO_COMP(
+                NKikimrServices::PQ_KV_OPS,
+                "Rename key",
+                NPQ_LOG_PREFIX,
+                {"key", k.Key}
+            );
 
             if (!WasTheLastBlobBig) {
                 needToCompactHead = true;
             }
-            YDB_LOG_DEBUG_COMP(Service, "Need to compact head",
-                {"logPrefix", NPQ_LOG_PREFIX},
-                {"needToCompactHead", needToCompactHead});
+            LOG_D(
+                "Need to compact head",
+                {"needToCompactHead", needToCompactHead}
+            );
 
             parameters.CurOffset = k.Key.GetOffset();
 
@@ -601,19 +615,27 @@ void TPartition::BlobsForCompactionWereRead(const TVector<NPQ::TRequestedBlob>& 
             FirstCompactionPart = Nothing();
         } else {
             // маленький блоб надо дописать
-            YDB_LOG_INFO_COMP(NKikimrServices::PQ_KV_OPS, "Append blob for key",
-                {"LOGPREFIXINT", LOG_PREFIX_INT},
-                {"key", k.Key});
-            YDB_LOG_DEBUG_COMP(Service, "Need to compact head",
-                {"logPrefix", NPQ_LOG_PREFIX},
-                {"needToCompactHead", needToCompactHead});
+            YDB_LOG_INFO_COMP(
+                NKikimrServices::PQ_KV_OPS,
+                "Append blob for key",
+                NPQ_LOG_PREFIX,
+                {"key", k.Key}
+            );
+            LOG_D(
+                "Need to compact head",
+                {"needToCompactHead", needToCompactHead}
+            );
 
             const TRequestedBlob& requestedBlob = blobs[pos];
             if (!CompactRequestedBlob(requestedBlob, parameters, needToCompactHead, compactionRequest.Get(), blobCreationUnixTime, WasTheLastBlobBig, newHeadIsInitialized)) {
-                YDB_LOG_DEBUG_COMP(Service, "Can't append blob for key",
-                    {"logPrefix", NPQ_LOG_PREFIX},
+                LOG_D(
+                    "Can't append blob for key",
+                    {"key", k.Key}
+                );
+                PQ_ENSURE(false,
+                    {"reason", "Something went wrong"},
+                    {"topic", TopicName()},
                     {"key", k.Key});
-                PQ_ENSURE(false)("reason", "Something went wrong")("topic", TopicName())("key", k.Key.ToString());
                 return;
             }
 
@@ -637,8 +659,11 @@ void TPartition::BlobsForCompactionWereRead(const TVector<NPQ::TRequestedBlob>& 
         FirstCompactionPart = Nothing();
     }
 
-    YDB_LOG_INFO_COMP(NKikimrServices::PQ_KV_OPS, "Send request to KV",
-        {"LOGPREFIXINT", LOG_PREFIX_INT});
+    YDB_LOG_INFO_COMP(
+        NKikimrServices::PQ_KV_OPS,
+        "Send request to KV",
+        NPQ_LOG_PREFIX
+    );
     // for debugging purposes
     //DumpKeyValueRequest(compactionRequest->Record);
 
@@ -649,11 +674,14 @@ void TPartition::BlobsForCompactionWereWrite()
 {
     const auto& ctx = ActorContext();
 
-    YDB_LOG_INFO_COMP(NKikimrServices::PQ_KV_OPS, "Blobs compaction is completed",
-        {"LOGPREFIXINT", LOG_PREFIX_INT});
+    YDB_LOG_INFO_COMP(
+        NKikimrServices::PQ_KV_OPS,
+        "Blobs compaction is completed",
+        NPQ_LOG_PREFIX
+    );
 
-    AFL_ENSURE(CompactionInProgress);
-    AFL_ENSURE(BlobEncoder.DataKeysBody.size() >= KeysForCompaction.size());
+    YDB_LOG_ENSURE(CompactionInProgress);
+    YDB_LOG_ENSURE(BlobEncoder.DataKeysBody.size() >= KeysForCompaction.size());
 
     for (size_t i = 0; i < KeysForCompaction.size(); ++i) {
         BlobEncoder.pop_front();
@@ -672,9 +700,9 @@ void TPartition::BlobsForCompactionWereWrite()
     CompactionBlobEncoder.SyncHeadKeys();
     CompactionBlobEncoder.SyncNewHeadKey();
 
-    AFL_ENSURE(CompactionBlobEncoder.EndOffset == CompactionBlobEncoder.Head.GetNextOffset())
-        ("EndOffset", CompactionBlobEncoder.EndOffset)
-        ("NextOffset", CompactionBlobEncoder.Head.GetNextOffset());
+    YDB_LOG_ENSURE(CompactionBlobEncoder.EndOffset == CompactionBlobEncoder.Head.GetNextOffset(),
+        {"endOffset", CompactionBlobEncoder.EndOffset},
+        {"nextOffset", CompactionBlobEncoder.Head.GetNextOffset()});
 
     if (!CompactionBlobEncoder.CompactedKeys.empty() || CompactionBlobEncoder.Head.PackedSize == 0) { //has compactedkeys or head is already empty
         CompactionBlobEncoder.SyncHeadFromNewHead();
@@ -710,11 +738,11 @@ void TPartition::TryProcessGetWriteInfoRequest(const TActorContext& ctx)
 void TPartition::EndProcessWritesForCompaction(TEvKeyValue::TEvRequest* request, const TInstant blobCreationUnixTime, const TActorContext& ctx)
 {
     if (CompactionBlobEncoder.HeadCleared) {
-        AFL_ENSURE(!CompactionBlobEncoder.CompactedKeys.empty() || CompactionBlobEncoder.Head.PackedSize == 0)
-            ("CompactedKeys.size", CompactionBlobEncoder.CompactedKeys.size())
-            ("Head.Offset", CompactionBlobEncoder.Head.Offset)
-            ("Head.PartNo", CompactionBlobEncoder.Head.PartNo)
-            ("Head.PackedSize", CompactionBlobEncoder.Head.PackedSize);
+        YDB_LOG_ENSURE(!CompactionBlobEncoder.CompactedKeys.empty() || CompactionBlobEncoder.Head.PackedSize == 0,
+            {"compactedKeysSize", CompactionBlobEncoder.CompactedKeys.size()},
+            {"headOffset", CompactionBlobEncoder.Head.Offset},
+            {"headPartNo", CompactionBlobEncoder.Head.PartNo},
+            {"headPackedSize", CompactionBlobEncoder.Head.PackedSize});
         for (ui32 i = 0; i < TotalLevels; ++i) {
             CompactionBlobEncoder.DataKeysHead[i].Clear();
         }
@@ -731,12 +759,11 @@ void TPartition::EndProcessWritesForCompaction(TEvKeyValue::TEvRequest* request,
     std::pair<TKey, ui32> res = GetNewCompactionWriteKey(CompactionBlobEncoder.HeadCleared);
     const auto& key = res.first;
 
-    AFL_ENSURE(!key.HasSuffix() || key.IsHead()); // body or head
+    YDB_LOG_ENSURE(!key.HasSuffix() || key.IsHead()); // body or head
 
-    YDB_LOG_DEBUG_COMP(Service, "Add new write blob: topic partition compactOffset HeadOffset endOffset curOffset size WTime",
-        {"logPrefix", NPQ_LOG_PREFIX},
+    LOG_D(
+        "Add new write blob: topic partition compactOffset HeadOffset endOffset curOffset size WTime",
         {"topicName", TopicName()},
-        {"partition", Partition},
         {"offset", key.GetOffset()},
         {"count", key.GetCount()},
         {"compactionBlobEncoderHeadOffset", CompactionBlobEncoder.Head.Offset},
@@ -744,7 +771,8 @@ void TPartition::EndProcessWritesForCompaction(TEvKeyValue::TEvRequest* request,
         {"compactionBlobEncoderNewHeadNextOffset", CompactionBlobEncoder.NewHead.GetNextOffset()},
         {"key", key},
         {"second", res.second},
-        {"ctxNowMilliSeconds", ctx.Now().MilliSeconds()});
+        {"ctxNowMilliSeconds", ctx.Now().MilliSeconds()}
+    );
     AddNewCompactionWriteBlob(res, request, blobCreationUnixTime, ctx);
 
     CompactionBlobEncoder.HaveData = true;
@@ -755,10 +783,10 @@ std::pair<TKey, ui32> TPartition::GetNewCompactionWriteKeyImpl(const bool headCl
     TKey key = CompactionBlobEncoder.KeyForWrite(TKeyPrefix::TypeData, Partition, needCompaction);
 
     if (CompactionBlobEncoder.NewHead.PackedSize > 0) {
-        AFL_ENSURE(CompactionBlobEncoder.DataKeysHead.size() == TotalLevels);
+        YDB_LOG_ENSURE(CompactionBlobEncoder.DataKeysHead.size() == TotalLevels);
         CompactionBlobEncoder.DataKeysHead[TotalLevels - 1].AddKey(key, CompactionBlobEncoder.NewHead.PackedSize);
     }
-    AFL_ENSURE(headSize + CompactionBlobEncoder.NewHead.PackedSize <= 3 * MaxSizeCheck);
+    YDB_LOG_ENSURE(headSize + CompactionBlobEncoder.NewHead.PackedSize <= 3 * MaxSizeCheck);
 
     std::pair<TKey, ui32> res;
 
@@ -773,14 +801,8 @@ std::pair<TKey, ui32> TPartition::GetNewCompactionWriteKeyImpl(const bool headCl
                                 CompactionBlobEncoder.Head.PartNo,
                                 CompactionBlobEncoder.NewHead.GetCount() + CompactionBlobEncoder.Head.GetCount(),
                                 CompactionBlobEncoder.Head.GetInternalPartsCount() +  CompactionBlobEncoder.NewHead.GetInternalPartsCount());
-            if (HasAppData() && AppData()->FeatureFlags.GetEnableTopicWriteOffsetDeltaInKeys()) {
-                ui64 offsetDelta = 0;
-                if (!CompactionBlobEncoder.Head.GetBatches().empty()) {
-                    offsetDelta += CompactionBlobEncoder.Head.GetOffsetDelta();
-                }
-                if (!CompactionBlobEncoder.NewHead.GetBatches().empty()) {
-                    offsetDelta += CompactionBlobEncoder.NewHead.GetOffsetDelta();
-                }
+            if (CanWriteOffsetDeltaInKeys()) {
+                ui64 offsetDelta = CompactionBlobEncoder.NewHead.Offset - CompactionBlobEncoder.Head.Offset + CompactionBlobEncoder.NewHead.GetOffsetDelta();
                 if (offsetDelta > 0) {
                     key.SetOffsetDelta(offsetDelta);
                 }
@@ -789,22 +811,22 @@ std::pair<TKey, ui32> TPartition::GetNewCompactionWriteKeyImpl(const bool headCl
         res = std::make_pair(key, headSize + CompactionBlobEncoder.NewHead.PackedSize);
     } else {
         res = CompactionBlobEncoder.Compact(key, headCleared);
-        AFL_ENSURE(res.first.IsHead()) //may compact some KV blobs from head, but new KV blob is from head too
-            ("res.first", res.first.ToString());
-        AFL_ENSURE(res.second >= CompactionBlobEncoder.NewHead.PackedSize) //at least new data must be writed
-            ("res.second", res.second)
-            ("NewHead.PackedSize", CompactionBlobEncoder.NewHead.PackedSize);
+        YDB_LOG_ENSURE(res.first.IsHead(), //may compact some KV blobs from head, but new KV blob is from head too
+            {"resFirst", res.first.ToString()});
+        YDB_LOG_ENSURE(res.second >= CompactionBlobEncoder.NewHead.PackedSize, //at least new data must be writed
+            {"resSecond", res.second},
+            {"newHeadPackedSize", CompactionBlobEncoder.NewHead.PackedSize});
     }
-    AFL_ENSURE(res.second <= MaxBlobSize)
-        ("headCleared", headCleared)
-        ("needCompaction", needCompaction)
-        ("headSize", headSize)
-        ("Head.PackedSize", CompactionBlobEncoder.Head.PackedSize)
-        ("NewHead.PackedSize", CompactionBlobEncoder.NewHead.PackedSize)
-        ("key", res.first.ToString())
-        ("size", res.second)
-        ("MaxBlobSize", MaxBlobSize)
-        ("MaxSizeCheck", MaxSizeCheck);
+    YDB_LOG_ENSURE(res.second <= MaxBlobSize,
+        {"headCleared", headCleared},
+        {"needCompaction", needCompaction},
+        {"headSize", headSize},
+        {"headPackedSize", CompactionBlobEncoder.Head.PackedSize},
+        {"newHeadPackedSize", CompactionBlobEncoder.NewHead.PackedSize},
+        {"key", res.first},
+        {"size", res.second},
+        {"maxBlobSize", MaxBlobSize},
+        {"maxSizeCheck", MaxSizeCheck});
 
     return res;
 }
@@ -822,7 +844,7 @@ std::pair<TKey, ui32> TPartition::GetNewCompactionWriteKey(const bool headCleare
         needCompaction = false;
     }
 
-    AFL_ENSURE(CompactionBlobEncoder.NewHead.PackedSize > 0 || needCompaction); //smthing must be here
+    YDB_LOG_ENSURE(CompactionBlobEncoder.NewHead.PackedSize > 0 || needCompaction); //smthing must be here
 
     return GetNewCompactionWriteKeyImpl(headCleared, needCompaction, headSize);
 }
@@ -851,10 +873,10 @@ void TPartition::AddNewCompactionWriteBlob(std::pair<TKey, ui32>& res, TEvKeyVal
 
     if (!key.IsHead()) {
         if (!CompactionBlobEncoder.DataKeysBody.empty() && CompactionBlobEncoder.CompactedKeys.empty()) {
-            AFL_ENSURE(CompactionBlobEncoder.DataKeysBody.back().Key.GetOffset() + CompactionBlobEncoder.DataKeysBody.back().Key.GetCount() <= key.GetOffset())
-                ("LAST KEY", CompactionBlobEncoder.DataKeysBody.back().Key.ToString())
-                ("HeadOffset", CompactionBlobEncoder.Head.Offset)
-                ("NEW KEY", key.ToString());
+            YDB_LOG_ENSURE(CompactionBlobEncoder.DataKeysBody.back().Key.GetOffset() + CompactionBlobEncoder.DataKeysBody.back().Key.GetCount() <= key.GetOffset(),
+                {"lastKey", CompactionBlobEncoder.DataKeysBody.back().Key},
+                {"headOffset", CompactionBlobEncoder.Head.Offset},
+                {"newKey", key});
         }
 
         CompactionBlobEncoder.CompactedKeys.push_back(res);
@@ -864,7 +886,7 @@ void TPartition::AddNewCompactionWriteBlob(std::pair<TKey, ui32>& res, TEvKeyVal
         CompactionBlobEncoder.NewHead.Offset = res.first.GetOffset() + res.first.GetCount();
         CompactionBlobEncoder.NewHead.PartNo = 0;
     } else {
-        AFL_ENSURE(CompactionBlobEncoder.NewHeadKey.Size == 0);
+        YDB_LOG_ENSURE(CompactionBlobEncoder.NewHeadKey.Size == 0);
         CompactionBlobEncoder.NewHeadKey = {key, res.second, compactionWriteTimestamp, 0, MakeBlobKeyToken(key.ToString())};
     }
 }
@@ -903,15 +925,15 @@ void TPartition::CheckTimestampsOrderInZones(TStringBuf validateReason) const {
         for (const TDataKey& k : seq) {
             const auto curr = k.Timestamp;
             const bool disorder = (curr < prev);
-            PQ_ENSURE(!disorder)
-                ("prev_tmestamp", prev.MicroSeconds())
-                ("curr_timestamp", curr.MicroSeconds())
-                ("zone", zoneName)
-                ("offset", k.Key.GetOffset())
-                ("part_no", k.Key.GetPartNo())
-                ("pos", pos)
-                ("in_zone_pos", in_zone_pos)
-                ("validate_reason", validateReason);
+            PQ_ENSURE(!disorder,
+                {"prevTmestamp", prev.MicroSeconds()},
+                {"currTimestamp", curr.MicroSeconds()},
+                {"zone", zoneName},
+                {"offset", k.Key.GetOffset()},
+                {"partNo", k.Key.GetPartNo()},
+                {"pos", pos},
+                {"inZonePos", in_zone_pos},
+                {"validateReason", validateReason});
            prev = curr;
             ++pos;
             ++in_zone_pos;
@@ -920,16 +942,6 @@ void TPartition::CheckTimestampsOrderInZones(TStringBuf validateReason) const {
     check(CompactionBlobEncoder.DataKeysBody, "compacted_body");
     check(CompactionBlobEncoder.HeadKeys, "compacted_head");
     check(BlobEncoder.DataKeysBody, "fastwrite_body");
-}
-
-void TPartition::InitFirstCompactionPart()
-{
-    if (CompactionBlobEncoder.HeadKeys.empty()) {
-        return;
-    }
-    TBatch batch = CompactionBlobEncoder.Head.GetLastBatch();
-    batch.Unpack();
-    FirstCompactionPart = std::make_pair(batch.GetOffset(), batch.Blobs.back().GetPartNo());
 }
 
 }

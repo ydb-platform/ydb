@@ -1,7 +1,6 @@
 #include "keyvalue_flat_impl.h"
 
 #include <ydb/library/actors/core/actor_bootstrapped.h>
-#include <ydb/core/util/stlog.h>
 
 namespace NKikimr {
 namespace NKeyValue {
@@ -12,6 +11,9 @@ class TKeyValueCopyBlobActor : public TActorBootstrapped<TKeyValueCopyBlobActor>
     TLogoBlobID BlobId;
     TLogoBlobID NewBlobId;
     ui64 RequestUid = 0;
+
+    TVector<ui32> YellowMoveChannels;
+    TVector<ui32> YellowStopChannels;
 
 public:
     static constexpr NKikimrServices::TActivity::EType ActorActivityType() {
@@ -136,6 +138,35 @@ public:
         Become(&TThis::StatePut);
     }
 
+    void CheckYellow(const TStorageStatusFlags &statusFlags, ui32 currentGroup) {
+        if (statusFlags.Check(NKikimrBlobStorage::StatusDiskSpaceLightYellowMove)) {
+            for (ui32 channel : xrange(TabletInfo->Channels.size())) {
+                const ui32 group = TabletInfo->ChannelInfo(channel)->LatestEntry()->GroupID;
+                if (currentGroup == group) {
+                    YellowMoveChannels.push_back(channel);
+                }
+            }
+            SortUnique(YellowMoveChannels);
+            YDB_LOG_NOTICE_COMP(NKikimrServices::KEYVALUE, "KeyValueCopyBlobActor: yellow move channels",
+                {"marker", "KVCB10"},
+                {"keyValue", TabletInfo->TabletID},
+                {"yellowMoveChannels", YellowMoveChannels});
+        }
+        if (statusFlags.Check(NKikimrBlobStorage::StatusDiskSpaceYellowStop)) {
+            for (ui32 channel : xrange(TabletInfo->Channels.size())) {
+                const ui32 group = TabletInfo->ChannelInfo(channel)->LatestEntry()->GroupID;
+                if (currentGroup == group) {
+                    YellowStopChannels.push_back(channel);
+                }
+            }
+            SortUnique(YellowStopChannels);
+            YDB_LOG_NOTICE_COMP(NKikimrServices::KEYVALUE, "KeyValueCopyBlobActor: yellow stop channels",
+                {"marker", "KVCB11"},
+                {"keyValue", TabletInfo->TabletID},
+                {"yellowStopChannels", YellowStopChannels});
+        }
+    }
+
     void Handle(TEvBlobStorage::TEvPutResult::TPtr& ev) {
         ui32 newGroupId = TabletInfo->GroupFor(NewBlobId.Channel(), NewBlobId.Generation());
 
@@ -163,20 +194,34 @@ public:
             return;
         }
 
-        // TODO: more error handing
+        CheckYellow(ev->Get()->StatusFlags, newGroupId);
+
+        if (!YellowStopChannels.empty()) {
+            ReplyYellowStop();
+            return;
+        }
 
         ReplySuccess();
     }
 
     void ReplySuccess() {
         Send(KeyValueActorId, new TEvKeyValue::TEvBlobCopied(
-            TEvKeyValue::TEvBlobCopied::EResult::OK, BlobId, NewBlobId, RequestUid));
+            TEvKeyValue::TEvBlobCopied::EResult::OK, BlobId, NewBlobId, RequestUid,
+            std::move(YellowMoveChannels), std::move(YellowStopChannels)));
         PassAway();
     }
 
     void ReplyNodata() {
         Send(KeyValueActorId, new TEvKeyValue::TEvBlobCopied(
-            TEvKeyValue::TEvBlobCopied::EResult::NODATA, BlobId, NewBlobId, RequestUid));
+            TEvKeyValue::TEvBlobCopied::EResult::NODATA, BlobId, NewBlobId, RequestUid,
+            std::move(YellowMoveChannels), std::move(YellowStopChannels)));
+        PassAway();
+    }
+
+    void ReplyYellowStop() {
+        Send(KeyValueActorId, new TEvKeyValue::TEvBlobCopied(
+            TEvKeyValue::TEvBlobCopied::EResult::YELLOW_STOP, BlobId, NewBlobId, RequestUid,
+            std::move(YellowMoveChannels), std::move(YellowStopChannels)));
         PassAway();
     }
 
@@ -193,6 +238,7 @@ public:
     STFUNC(StateGet) {
         switch (ev->GetTypeRewrite()) {
             hFunc(TEvBlobStorage::TEvGetResult, Handle);
+            cFunc(TEvents::TSystem::Poison, PassAway);
             default:
                 break;
         }
@@ -201,6 +247,7 @@ public:
     STFUNC(StatePut) {
         switch (ev->GetTypeRewrite()) {
             hFunc(TEvBlobStorage::TEvPutResult, Handle);
+            cFunc(TEvents::TSystem::Poison, PassAway);
             default:
                 break;
         }

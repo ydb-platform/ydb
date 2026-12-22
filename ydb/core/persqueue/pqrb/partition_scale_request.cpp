@@ -19,9 +19,12 @@ TPartitionScaleRequest::TPartitionScaleRequest(
     std::vector<NKikimrSchemeOp::TPersQueueGroupDescription_TPartitionSplit> splits,
     std::vector<NKikimrSchemeOp::TPersQueueGroupDescription_TPartitionMerge> merges,
     std::vector<NKikimrSchemeOp::TPersQueueGroupDescription_TPartitionBoundary> setBoundaries,
-    const NActors::TActorId& parentActorId
+    const NActors::TActorId& parentActorId,
+    TMaybe<NKikimrPQ::TPQTabletConfig> tabletConfig,
+    TMaybe<ui32> totalGroupCount
 )
-    : Topic(topicName)
+    : TLogPrefix(NKikimrServices::PERSQUEUE_READ_BALANCER)
+    , Topic(topicName)
     , TopicPath(topicPath)
     , DatabasePath(databasePath)
     , PathId(pathId)
@@ -29,9 +32,18 @@ TPartitionScaleRequest::TPartitionScaleRequest(
     , Splits(std::move(splits))
     , Merges(std::move(merges))
     , SetBoundaries(std::move(setBoundaries))
+    , TabletConfig(std::move(tabletConfig))
+    , TotalGroupCount(totalGroupCount)
     , ParentActorId(parentActorId) {
 
     }
+
+TStructuredMessage TPartitionScaleRequest::LogPrefix() const {
+    return YDB_LOG_CREATE_MESSAGE(
+        {"topic", Topic},
+        {"topicPath", TopicPath},
+        {"pathId", PathId});
+}
 
 void TPartitionScaleRequest::Bootstrap(const NActors::TActorContext &ctx) {
     SendProposeRequest(ctx);
@@ -60,8 +72,15 @@ void TPartitionScaleRequest::FillProposeRequest(TEvTxUserProxy::TEvProposeTransa
 
     NKikimrSchemeOp::TPersQueueGroupDescription groupDescription;
     groupDescription.SetName(Topic);
+    if (TotalGroupCount) {
+        groupDescription.SetTotalGroupCount(*TotalGroupCount);
+    }
     TStringBuilder logMessage;
-    logMessage << "TPartitionScaleRequest::FillProposeRequest trying to scale partitions of '" << workingDir << "/" << Topic << "'.";
+    logMessage << "TPartitionScaleRequest::FillProposeRequest trying to alter '" << workingDir << "/" << Topic << "'.";
+    if (TabletConfig) {
+        logMessage << " Replicated config version: " << TabletConfig->GetReplicatedConfigVersion() << ".";
+        groupDescription.MutablePQTabletConfig()->Swap(TabletConfig.Get());
+    }
     if (!Splits.empty()) {
         logMessage << " Spilts:";
         for(const auto& split: Splits) {
@@ -80,15 +99,14 @@ void TPartitionScaleRequest::FillProposeRequest(TEvTxUserProxy::TEvProposeTransa
         }
         logMessage << ".";
     }
-    YDB_LOG_DEBUG(logMessage,
-        {"logPrefix", LogPrefix()});
+    LOG_D(logMessage);
 
     for(const auto& merge: Merges) {
         auto* newMerge = groupDescription.AddMerge();
         *newMerge = merge;
     }
 
-    modifyScheme.MutableAlterPersQueueGroup()->CopyFrom(groupDescription);
+    modifyScheme.MutableAlterPersQueueGroup()->Swap(&groupDescription);
 }
 
 void TPartitionScaleRequest::PassAway() {
@@ -158,9 +176,7 @@ void TPartitionScaleRequest::Handle(TEvTxUserProxy::TEvProposeTransactionStatus:
         }
         case TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecComplete:
         case TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecAlready:
-            YDB_LOG_DEBUG("TPartitionScaleRequest completed",
-                {"logPrefix", LogPrefix()},
-                {"status", TEvTxUserProxy::TResultStatus::Str(status)});
+            LOG_D("TPartitionScaleRequest completed", {"status", TEvTxUserProxy::TResultStatus::Str(status)});
             ReplyAndDie(status, ctx);
             return;
         default: {
@@ -168,9 +184,7 @@ void TPartitionScaleRequest::Handle(TEvTxUserProxy::TEvProposeTransactionStatus:
             for (auto& issue : msg->Record.GetIssues()) {
                 issues << issue.ShortDebugString() + ", ";
             }
-            YDB_LOG_ERROR("TPartitionScaleRequest SchemaShard error when trying to execute a scale request",
-                {"logPrefix", LogPrefix()},
-                {"status", TEvTxUserProxy::TResultStatus::Str(status)},
+            LOG_E("TPartitionScaleRequest SchemaShard error when trying to execute a scale request", {"status", TEvTxUserProxy::TResultStatus::Str(status)},
                 {"request", issues});
             ReplyAndDie(status, ctx);
             return;

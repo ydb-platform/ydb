@@ -1,7 +1,15 @@
+#include "v2_session_test_helpers.h"
+
 #include <ydb/library/actors/interconnect/ut/lib/ic_test_cluster.h>
 #include <ydb/library/actors/interconnect/ut/lib/test_events.h>
 #include <ydb/library/actors/interconnect/interconnect_direct_session.h>
 #include <ydb/library/actors/interconnect/uring_context.h>
+#include <ydb/library/actors/interconnect/v2_probes.h>
+#include <library/cpp/testing/common/env.h>
+#include <library/cpp/testing/common/scope.h>
+#include <util/stream/file.h>
+#include <util/stream/str.h>
+#include <util/generic/map.h>
 
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/interconnect.h>
@@ -17,8 +25,11 @@
 #include <util/system/mutex.h>
 
 #include <atomic>
+#include <thread>
 
 using namespace NActors;
+using namespace NActors::NV2SessionTest;
+LWTRACE_USING(INTERCONNECT_V2_PROVIDER);
 
 namespace {
 
@@ -40,11 +51,12 @@ namespace {
         }
     };
 
-    // Collects TEvTestResponse delivered through the normal actor system.
+    // Collects replies and retries definitely undelivered requests with their original payload.
     class TResponseCollectorActor: public TActor<TResponseCollectorActor> {
     public:
-        TResponseCollectorActor()
+        explicit TResponseCollectorActor(const TString& retryPayload = {})
             : TActor(&TThis::StateFunc)
+            , RetryPayload(retryPayload)
         {}
 
         size_t GetCount() const {
@@ -59,7 +71,22 @@ namespace {
     private:
         STRICT_STFUNC(StateFunc,
             hFunc(TEvTestResponse, Handle)
+            hFunc(TEvents::TEvUndelivered, HandleUndelivered)
         )
+
+        void HandleUndelivered(const TEvents::TEvUndelivered::TPtr& ev) {
+            const auto* msg = ev->Get();
+            Y_ABORT_UNLESS(msg->SourceType == TEvTest::EventType);
+            Y_ABORT_UNLESS(msg->Reason == TEvents::TEvUndelivered::Disconnected && !msg->Unsure);
+            // Initial handshake failure is definite nondelivery. Back off while the proxy
+            // leaves its error state, then retry the same request through the actor system.
+            auto request = MakeHolder<TEvTest>(ev->Cookie);
+            if (!RetryPayload.empty()) {
+                request->Record.SetPayload(RetryPayload);
+            }
+            TActivationContext::Schedule(TDuration::MilliSeconds(100), new IEventHandle(
+                ev->Sender, SelfId(), request.Release(), IEventHandle::FlagTrackDelivery, ev->Cookie));
+        }
 
         void Handle(TEvTestResponse::TPtr& ev) {
             {
@@ -69,6 +96,7 @@ namespace {
             Count.fetch_add(1, std::memory_order_release);
         }
 
+        const TString RetryPayload;
         mutable TMutex Lock;
         TVector<ui64> Received;
         std::atomic<size_t> Count = 0;
@@ -149,6 +177,18 @@ namespace {
         std::atomic<size_t> Count = 0;
     };
 
+    class TLifetimeReceiveCallback final : public IReceiveCallback {
+    public:
+        explicit TLifetimeReceiveCallback(std::shared_ptr<int> token)
+            : Token(std::move(token))
+        {}
+
+        void Receive(TAutoPtr<IEventHandle>) override {}
+
+    private:
+        std::shared_ptr<int> Token;
+    };
+
     // Deterministic payload content derived from the sequence number so the receiver can validate
     // that the bytes survived the v2 wire format intact (unlike a fill of '*', which hides corruption
     // that preserves size).
@@ -201,6 +241,8 @@ namespace {
                     "inline payload mismatch seq# %" PRIu64, seq);
             }
 
+            LWPROBE(LoadEvent, "echo-received", ev->Sender.ToString(), seq, ev->Cookie);
+            LWPROBE(LoadEvent, "reply-send", ev->Sender.ToString(), seq, ev->Cookie);
             Send(ev->Sender, new TEvTestResponse(seq),
                 IEventHandle::MakeFlags(ev->GetChannel(), 0), ev->Cookie);
         }
@@ -225,12 +267,14 @@ namespace {
         void Bootstrap() {
             Become(&TThis::StateFunc);
             Generate();
+            LogProgress();
         }
 
     private:
         STRICT_STFUNC(StateFunc,
             hFunc(TEvTestResponse, Handle)
             hFunc(TEvents::TEvUndelivered, HandleUndelivered)
+            cFunc(TEvents::TEvWakeup::EventType, LogProgress)
         )
 
         void SendOne(ui64 seq) {
@@ -241,6 +285,8 @@ namespace {
             if (PayloadSize) {
                 ev->AddPayload(TRope(MakeLoadPayload(seq, PayloadSize)));
             }
+            ++Pending[seq];
+            LWPROBE(LoadEvent, "request-send", SelfId().ToString(), seq, seq);
             Send(Responder, ev.Release(), IEventHandle::MakeFlags(Channel, 0) | IEventHandle::FlagTrackDelivery, seq);
             ++InFly;
         }
@@ -249,6 +295,8 @@ namespace {
         // (re)established (e.g. handshake races at startup); just retry it -- this is how a real client uses
         // FlagTrackDelivery.
         void HandleUndelivered(TEvents::TEvUndelivered::TPtr& ev) {
+            LWPROBE(LoadUndelivered, SelfId().ToString(), ev->Cookie, ev->Get()->SourceType,
+                ui32(ev->Get()->Reason), ev->Get()->Unsure);
             --InFly;
             SendOne(ev->Cookie);
         }
@@ -264,6 +312,8 @@ namespace {
             // Get() parses the response -> detects receive-side corruption on the driver's connection.
             const ui64 seq = ev->Get()->Record.GetConfirmedSequenceNumber();
             Y_ABORT_UNLESS(seq < Total, "corrupted response: seq# %" PRIu64 " total# %" PRIu32, seq, Total);
+            LWPROBE(LoadEvent, "reply-received", SelfId().ToString(), seq, ev->Cookie);
+            Pending.erase(seq);
             --InFly;
             ++Received;
             if (Received >= Total) {
@@ -276,6 +326,16 @@ namespace {
             }
         }
 
+        void LogProgress() {
+            LWPROBE(LoadProgress, SelfId().ToString(), Sent, Received, InFly);
+            for (const auto& [seq, attempts] : Pending) {
+                LWPROBE(LoadPending, SelfId().ToString(), seq, attempts);
+            }
+            if (!Finished) {
+                Schedule(TDuration::Seconds(1), new TEvents::TEvWakeup);
+            }
+        }
+
         const TActorId Responder;
         const ui32 Total;
         const ui32 InFlyMax;
@@ -283,6 +343,7 @@ namespace {
         const ui16 Channel;
         const bool UseInlinePayload;
         NThreading::TPromise<ui32> Done;
+        TMap<ui64, ui32> Pending;
         ui32 Sent = 0;
         ui32 Received = 0;
         ui32 InFly = 0;
@@ -298,11 +359,18 @@ namespace {
 
         void Bootstrap() {
             Become(&TThis::StateFunc);
-            Send(TActivationContext::ActorSystem()->InterconnectProxy(PeerNodeId), new TEvInterconnect::TEvConnectNode);
+            Connect();
         }
 
     private:
+        void Connect() {
+            if (!Resolved) {
+                Send(TActivationContext::ActorSystem()->InterconnectProxy(PeerNodeId), new TEvInterconnect::TEvConnectNode);
+            }
+        }
+
         STRICT_STFUNC(StateFunc,
+            cFunc(TEvents::TEvWakeup::EventType, Connect)
             hFunc(TEvInterconnect::TEvNodeConnected, Handle)
             cFunc(TEvInterconnect::TEvNodeDisconnected::EventType, HandleDisconnected)
         )
@@ -314,66 +382,35 @@ namespace {
             }
         }
 
-        void HandleDisconnected() {}
+        void HandleDisconnected() {
+            if (!Resolved) {
+                // The failed handshake consumed our request; retry within the original deadline.
+                Schedule(TDuration::MilliSeconds(100), new TEvents::TEvWakeup);
+            }
+        }
 
         const ui32 PeerNodeId;
         NThreading::TPromise<std::shared_ptr<IDirectSession>> Promise;
         bool Resolved = false;
     };
 
-    // Subscribes to a peer's connection state and counts connect/disconnect notifications, re-subscribing
-    // after every disconnect so a whole connect/disconnect/reconnect churn is observable.
-    class TConnectionMonitorActor: public TActorBootstrapped<TConnectionMonitorActor> {
-    public:
-        explicit TConnectionMonitorActor(ui32 peerNodeId)
-            : PeerNodeId(peerNodeId)
-        {}
-
-        void Bootstrap() {
-            Become(&TThis::StateFunc);
-            Subscribe();
-        }
-
-        size_t Connects() const { return ConnectCount.load(std::memory_order_acquire); }
-        size_t Disconnects() const { return DisconnectCount.load(std::memory_order_acquire); }
-
-    private:
-        STRICT_STFUNC(StateFunc,
-            hFunc(TEvInterconnect::TEvNodeConnected, Handle)
-            cFunc(TEvInterconnect::TEvNodeDisconnected::EventType, HandleDisconnected)
-        )
-
-        void Subscribe() {
-            Send(TActivationContext::ActorSystem()->InterconnectProxy(PeerNodeId), new TEvInterconnect::TEvConnectNode);
-        }
-
-        void Handle(TEvInterconnect::TEvNodeConnected::TPtr&) {
-            ConnectCount.fetch_add(1, std::memory_order_release);
-        }
-
-        void HandleDisconnected() {
-            DisconnectCount.fetch_add(1, std::memory_order_release);
-            Subscribe(); // re-arm so the next connection is observed too
-        }
-
-        const ui32 PeerNodeId;
-        std::atomic<size_t> ConnectCount{0};
-        std::atomic<size_t> DisconnectCount{0};
-    };
-
     std::unique_ptr<TTestICCluster> MakeV2Cluster(ui32 tcpSocketBufferSize = 0,
             TTestICCluster::TTrafficInterrupterSettings *tiSettings = nullptr,
-            TDuration deadPeerTimeout = TDuration::Seconds(2)) {
+            TDuration deadPeerTimeout = TDuration::Seconds(2), bool useTls = false) {
         auto customizer = [tcpSocketBufferSize](ui32, TInterconnectSettings& settings) {
             settings.V2.Enable = true;
+            settings.V2.Threads = 4; // non-zero Threads is what starts the v2 engine
             settings.V2.ChecksumEvents = true;
             if (tcpSocketBufferSize) {
                 settings.TCPSocketBufferSize = tcpSocketBufferSize;
             }
         };
+        const auto flags = useTls
+            ? TTestICCluster::Flags(TTestICCluster::USE_TLS | TTestICCluster::DISABLE_RDMA)
+            : TTestICCluster::EMPTY;
         return std::make_unique<TTestICCluster>(
             /*numNodes=*/2, TChannelsConfig(), tiSettings, /*loggerSettings=*/nullptr,
-            TTestICCluster::EMPTY, /*checkerFactory=*/TTestICCluster::TCheckerFactory{},
+            flags, /*checkerFactory=*/TTestICCluster::TCheckerFactory{},
             deadPeerTimeout, /*inflight=*/TNode::DefaultInflight(), customizer);
     }
 
@@ -385,16 +422,21 @@ namespace {
         return future.GetValueSync();
     }
 
-    template <typename TCallback>
-    void WaitFor(TDuration timeout, TCallback&& cb, TStringBuf what) {
-        const TInstant deadline = TInstant::Now() + timeout;
-        while (TInstant::Now() < deadline) {
-            if (cb()) {
-                return;
+    // Both session flavours render a "Session" panel heading; only v2 qualifies it with "(v2)". Waits
+    // for a session to exist and to be of the expected flavour, so it can be used to observe a switch.
+    void AssertSessionVersion(TTestICCluster& cluster, ui32 me, ui32 peer, bool expectV2) {
+        WaitFor(TDuration::Seconds(20), [&] {
+            auto httpResp = cluster.GetSessionDbg(me, peer);
+            if (!httpResp.Wait(TDuration::Seconds(2))) {
+                return false;
             }
-            Sleep(TDuration::MilliSeconds(10));
-        }
-        UNIT_FAIL(TStringBuilder() << "condition not met: " << what);
+            const TString& page = httpResp.GetValueSync();
+            if (!page.Contains("panel-heading\">Session")) {
+                return false; // no session at all yet
+            }
+            return page.Contains("Session (v2)") == expectV2;
+        }, TStringBuilder() << "session " << me << " -> " << peer << " is "
+            << (expectV2 ? "v2" : "v1"));
     }
 
     void AssertV2InUse(TTestICCluster& cluster, ui32 me, ui32 peer) {
@@ -407,9 +449,219 @@ namespace {
         }, "v2 session is in use");
     }
 
+    ui64 SessionHtmlCounter(TTestICCluster& cluster, ui32 me, ui32 peer, TStringBuf name) {
+        const TString start = TStringBuilder() << "<tr><td>" << name << "</td><td>";
+        return FromString<ui64>(ExtractPattern(cluster, me, peer, TString(start), "<"));
+    }
+
+    void RunActorSystemRoundTrip(bool useTls, const TString& name) {
+        TLoadTrace trace;
+        auto cluster = MakeV2Cluster(0, nullptr, TDuration::Seconds(2), useTls);
+        TTraceOnFailure traceOnFailure(&trace, name);
+        const TActorId echoId = cluster->RegisterActor(new TEchoActor, 2);
+        auto* collector = new TResponseCollectorActor;
+        const TActorId collectorId = cluster->RegisterActor(collector, 1);
+
+        constexpr ui64 N = 32;
+        for (ui64 i = 0; i < N; ++i) {
+            cluster->GetNode(1)->GetActorSystem()->Send(new IEventHandle(
+                echoId, collectorId, new TEvTest(i), IEventHandle::FlagTrackDelivery, i));
+        }
+
+        WaitFor(TDuration::Seconds(20), [&] { return collector->GetCount() >= N; },
+            TStringBuilder() << "actor-system replies received for " << name);
+        auto received = collector->GetReceived();
+        Sort(received);
+        UNIT_ASSERT_VALUES_EQUAL(received.size(), N);
+        for (ui64 i = 0; i < N; ++i) {
+            UNIT_ASSERT_VALUES_EQUAL(received[i], i);
+        }
+        AssertV2InUse(*cluster, 1, 2);
+        AssertV2InUse(*cluster, 2, 1);
+
+        if (useTls) {
+            UNIT_ASSERT_VALUES_EQUAL(SessionHtmlCounter(*cluster, 1, 2, "Params.Encryption"), 1);
+            UNIT_ASSERT_VALUES_EQUAL(SessionHtmlCounter(*cluster, 2, 1, "Params.Encryption"), 1);
+
+            auto* payloadCollector = new TPayloadCollectorActor;
+            const TActorId payloadCollectorId = cluster->RegisterActor(payloadCollector, 2);
+            const TString payload = MakeLoadPayload(1, 200000);
+            cluster->GetNode(1)->GetActorSystem()->Send(new IEventHandle(
+                payloadCollectorId, collectorId, new TEvTest(1, payload)));
+            WaitFor(TDuration::Seconds(20), [&] { return payloadCollector->GetCount() == 1; },
+                "large inline payload received over encrypted v2");
+            UNIT_ASSERT_VALUES_EQUAL(payloadCollector->GetLastPayload(), payload);
+        }
+    }
+
+    void RunBackpressureRoundTrip(bool useTls, ui32 total, const TString& name) {
+        // One connection per node does not need extra SQPOLL threads competing for the test CPUs.
+        NTesting::TScopedEnvironment shards("YDB_IC_V2_SHARDS", "1");
+        TLoadTrace trace;
+        auto cluster = MakeV2Cluster(/*tcpSocketBufferSize=*/8192, nullptr,
+            useTls ? TDuration::Seconds(10) : TDuration::Seconds(2), useTls);
+        TTraceOnFailure traceOnFailure(&trace, name);
+        const TActorId responder = cluster->RegisterActor(new TLoadEchoActor, 2);
+
+        auto promise = NThreading::NewPromise<ui32>();
+        auto future = promise.GetFuture();
+        cluster->RegisterActor(new TLoadDriverActor(responder, total, /*inFlyMax=*/16, /*payloadSize=*/16384,
+            /*channel=*/1, promise), 1);
+
+        UNIT_ASSERT_C(future.Wait(TDuration::Seconds(60)), TStringBuilder() << name << " stalled under backpressure");
+        UNIT_ASSERT_VALUES_EQUAL(future.GetValueSync(), total);
+        if (useTls) {
+            AssertV2InUse(*cluster, 1, 2);
+        }
+    }
+
+    void RunXdcPayloadRoundTrip(bool useTls, const TString& name) {
+        TLoadTrace trace;
+        auto cluster = MakeV2Cluster(0, nullptr, TDuration::Seconds(2), useTls);
+        TTraceOnFailure traceOnFailure(&trace, name);
+        // Establish the session before sending untracked payload events.
+        UNIT_ASSERT(GrabDirectSession(*cluster, 1, 2));
+        auto* collector = new TPayloadCollectorActor;
+        const TActorId collectorId = cluster->RegisterActor(collector, 2);
+
+        constexpr ui64 total = 16;
+        const TActorId sender(1, 0, 0xBEEF, 0);
+        for (ui64 seq = 1; seq <= total; ++seq) {
+            const TString payload = MakeLoadPayload(seq, 200000);
+            auto ev = MakeHolder<TEvTest>(seq, payload);
+            ev->AddPayload(TRope(payload));
+            cluster->GetNode(1)->GetActorSystem()->Send(new IEventHandle(collectorId, sender, ev.Release()));
+
+            WaitFor(TDuration::Seconds(20), [&] { return collector->GetCount() >= seq; },
+                TStringBuilder() << "main/XDC payload event " << seq << " received for " << name);
+            UNIT_ASSERT_VALUES_EQUAL(collector->GetLastPayload(), payload);
+            UNIT_ASSERT_VALUES_EQUAL(collector->GetLastRopePayload(), payload);
+        }
+        WaitFor(TDuration::Seconds(10), [&] {
+            try {
+                return SessionHtmlCounter(*cluster, 1, 2, "BytesSentXdc") > 0
+                    && SessionHtmlCounter(*cluster, 2, 1, "BytesReceivedXdc") > 0;
+            } catch (const TPatternNotFound&) {
+                return false;
+            }
+        }, "XDC bytes observed on both sides");
+        UNIT_ASSERT_VALUES_EQUAL(SessionHtmlCounter(*cluster, 1, 2, "Params.UseExternalDataChannel"), 1);
+        // Sustained traffic must not make ordinary TLS record completion look like a short socket write.
+        UNIT_ASSERT_GT(SessionHtmlCounter(*cluster, 1, 2, "SerializeWindowSizeMain"), 20 * 1024);
+        UNIT_ASSERT_GT(SessionHtmlCounter(*cluster, 1, 2, "SerializeWindowSizeXdc"), 20 * 1024);
+        UNIT_ASSERT_VALUES_EQUAL(SessionHtmlCounter(*cluster, 1, 2, "Params.Encryption"), ui64(useTls));
+        UNIT_ASSERT_VALUES_EQUAL(SessionHtmlCounter(*cluster, 2, 1, "Params.Encryption"), ui64(useTls));
+    }
+
 } // namespace
 
 Y_UNIT_TEST_SUITE(InterconnectSessionV2) {
+    Y_UNIT_TEST(LoadTraceDump) {
+#ifndef LWTRACE_DISABLE
+        TLoadTrace trace;
+        LWPROBE(LoadEvent, "request-send", TString("test-driver"), 42, 42);
+        std::thread worker([] {
+            LWPROBE(IO, 7, "write-complete", false, 128, 0);
+        });
+        worker.join();
+        TStringStream output;
+        trace.Dump(&output);
+        UNIT_ASSERT_STRING_CONTAINS(output.Str(), "LoadEvent stage=request-send driver=test-driver seq=42 cookie=42");
+        UNIT_ASSERT_STRING_CONTAINS(output.Str(), "IO session=7 operation=write-complete");
+        LWPROBE(LoadEvent, "after-stop", TString("test-driver"), 43, 43);
+        TStringStream stopped;
+        trace.Dump(&stopped);
+        UNIT_ASSERT_STRING_CONTAINS(stopped.Str(), "seq=42");
+        UNIT_ASSERT(stopped.Str().find("after-stop") == TString::npos);
+#endif
+    }
+
+
+    Y_UNIT_TEST(TraceFailureGuard) {
+#ifndef LWTRACE_DISABLE
+        const auto path = GetOutputPath() / "InterconnectSessionV2.TraceFailureGuard.lwtrace.log";
+        path.DeleteIfExists();
+        {
+            TLoadTrace trace;
+            TTraceOnFailure guard(&trace, "TraceFailureGuard");
+            LWPROBE(LoadEvent, "successful", TString("driver"), 1, 1);
+        }
+        UNIT_ASSERT(!path.Exists());
+        try {
+            TLoadTrace trace;
+            Y_DEFER {
+                LWPROBE(LoadEvent, "teardown", TString("driver"), 3, 3);
+            };
+            TTraceOnFailure guard(&trace, "TraceFailureGuard");
+            LWPROBE(LoadEvent, "before-failure", TString("driver"), 2, 2);
+            ythrow yexception() << "synthetic failure";
+        } catch (const yexception&) {
+        }
+        UNIT_ASSERT(path.Exists());
+        TFileInput input(path.GetPath());
+        const TString dump = input.ReadAll();
+        UNIT_ASSERT_STRING_CONTAINS(dump, "stage=before-failure");
+        UNIT_ASSERT(!dump.Contains("stage=teardown"));
+        path.DeleteIfExists();
+#endif
+    }
+
+    Y_UNIT_TEST(EngineStartsAndStopsClientOnce) {
+        if (!TUringContext::IsAvailable()) {
+            Cerr << "io_uring not available; skipping" << Endl;
+            return;
+        }
+
+        class TClient final : public IUringEngineClient {
+            ui32& StopCalls;
+
+        public:
+            explicit TClient(ui32& stopCalls)
+                : StopCalls(stopCalls)
+            {}
+
+            void Start(const TUringEnginePtr& engine) override {
+                ++StartCalls;
+                StartedEngine = engine.Get();
+            }
+
+            void Stop() override {
+                ++StopCalls;
+            }
+
+            ui64 GetAndResetDestroyEventsCycles() override {
+                return 0;
+            }
+
+            void Send(std::unique_ptr<IEventHandle>) override {
+                UNIT_FAIL("an engine without sessions must not send events");
+            }
+
+            void DestroyEvent(std::unique_ptr<IEventBase>, TIntrusivePtr<TEventSerializedData>) override {
+                UNIT_FAIL("an engine without sessions must not release objects");
+            }
+
+            ui32 StartCalls = 0;
+            IUringEngine* StartedEngine = nullptr;
+        };
+
+        ui32 stopCalls = 0;
+        auto common = MakeIntrusive<TInterconnectProxyCommon>();
+        common->MonCounters = MakeIntrusive<NMonitoring::TDynamicCounters>();
+        common->Settings.V2.Threads = 1;
+        auto engine = CreateUringEngine(common);
+        UNIT_ASSERT(engine);
+        auto client = std::make_shared<TClient>(stopCalls);
+        engine->SetClient(client);
+        UNIT_ASSERT_VALUES_EQUAL(client->StartCalls, 1u);
+        UNIT_ASSERT_VALUES_EQUAL(client->StartedEngine, engine.Get());
+        UNIT_ASSERT_VALUES_EQUAL(stopCalls, 0u);
+        engine->Stop();
+        UNIT_ASSERT_VALUES_EQUAL(stopCalls, 1u);
+        engine->Stop();
+        engine.Reset();
+        UNIT_ASSERT_VALUES_EQUAL(stopCalls, 1u);
+    }
 
     // Normal actor-system traffic must round-trip over a v2 session.
     Y_UNIT_TEST(ActorSystemRoundTrip) {
@@ -417,29 +669,15 @@ Y_UNIT_TEST_SUITE(InterconnectSessionV2) {
             Cerr << "io_uring not available; skipping" << Endl;
             return;
         }
-        auto cluster = MakeV2Cluster();
-        const TActorId echoId = cluster->RegisterActor(new TEchoActor, 2);
+        RunActorSystemRoundTrip(false, "ActorSystemRoundTrip");
+    }
 
-        auto* collector = new TResponseCollectorActor;
-        const TActorId collectorId = cluster->RegisterActor(collector, 1);
-
-        constexpr ui64 N = 32;
-        for (ui64 i = 0; i < N; ++i) {
-            cluster->GetNode(1)->GetActorSystem()->Send(new IEventHandle(echoId, collectorId, new TEvTest(i)));
+    Y_UNIT_TEST(TlsActorSystemRoundTrip) {
+        if (!TUringContext::IsAvailable()) {
+            Cerr << "io_uring not available; skipping" << Endl;
+            return;
         }
-
-        WaitFor(TDuration::Seconds(20), [&] { return collector->GetCount() >= N; },
-            "all actor-system replies received over v2");
-
-        auto received = collector->GetReceived();
-        Sort(received);
-        UNIT_ASSERT_VALUES_EQUAL(received.size(), N);
-        for (ui64 i = 0; i < N; ++i) {
-            UNIT_ASSERT_VALUES_EQUAL(received[i], i);
-        }
-
-        AssertV2InUse(*cluster, 1, 2);
-        AssertV2InUse(*cluster, 2, 1);
+        RunActorSystemRoundTrip(true, "TlsActorSystemRoundTrip");
     }
 
     // IDirectSession Send + registered receive callback must round-trip over a v2 session.
@@ -448,7 +686,9 @@ Y_UNIT_TEST_SUITE(InterconnectSessionV2) {
             Cerr << "io_uring not available; skipping" << Endl;
             return;
         }
+        TLoadTrace trace;
         auto cluster = MakeV2Cluster();
+        TTraceOnFailure traceOnFailure(&trace, "DirectSessionRoundTrip");
         const TActorId echoId = cluster->RegisterActor(new TEchoActor, 2);
         auto directSession = GrabDirectSession(*cluster, 1, 2);
         UNIT_ASSERT_C(directSession, "v2 session did not provide a direct session handle");
@@ -473,13 +713,39 @@ Y_UNIT_TEST_SUITE(InterconnectSessionV2) {
         }
     }
 
+    Y_UNIT_TEST(TlsClusterShutdownReleasesReceiveCallbacks) {
+        if (!TUringContext::IsAvailable()) {
+            Cerr << "io_uring not available; skipping" << Endl;
+            return;
+        }
+        std::weak_ptr<int> token;
+        {
+            auto cluster = MakeV2Cluster(0, nullptr, TDuration::Seconds(2), true);
+            auto directSession = GrabDirectSession(*cluster, 1, 2);
+            auto strongToken = std::make_shared<int>();
+            token = strongToken;
+            auto callback = MakeIntrusive<TLifetimeReceiveCallback>(strongToken);
+            const TActorId localId(1, 0, 0xD1EC7A, 0);
+            directSession->RegisterReceiveCallback(localId, callback);
+            WaitFor(TDuration::Seconds(10), [&] {
+                return SessionHtmlCounter(*cluster, 1, 2, "ReceiveCallbacks size") == 1;
+            }, "direct receive callback registered");
+            callback.Reset();
+            strongToken.reset();
+            directSession.reset();
+        }
+        UNIT_ASSERT(token.expired());
+    }
+
     // A large payload must survive chunk splitting/reassembly across the v2 wire format.
     Y_UNIT_TEST(LargePayloadRoundTrip) {
         if (!TUringContext::IsAvailable()) {
             Cerr << "io_uring not available; skipping" << Endl;
             return;
         }
+        TLoadTrace trace;
         auto cluster = MakeV2Cluster();
+        TTraceOnFailure traceOnFailure(&trace, "LargePayloadRoundTrip");
         auto* collector = new TPayloadCollectorActor;
         const TActorId collectorId = cluster->RegisterActor(collector, 2);
 
@@ -489,8 +755,9 @@ Y_UNIT_TEST_SUITE(InterconnectSessionV2) {
             payload[i] = static_cast<char>('a' + (i % 26));
         }
 
-        const TActorId sender(1, 0, 0xBEEF, 0);
-        cluster->GetNode(1)->GetActorSystem()->Send(new IEventHandle(collectorId, sender, new TEvTest(1, payload)));
+        const TActorId sender = cluster->RegisterActor(new TResponseCollectorActor(payload), 1);
+        cluster->GetNode(1)->GetActorSystem()->Send(new IEventHandle(
+            collectorId, sender, new TEvTest(1, payload), IEventHandle::FlagTrackDelivery, 1));
 
         WaitFor(TDuration::Seconds(20), [&] { return collector->GetCount() >= 1; },
             "large payload event received over v2");
@@ -506,7 +773,9 @@ Y_UNIT_TEST_SUITE(InterconnectSessionV2) {
             Cerr << "io_uring not available; skipping" << Endl;
             return;
         }
+        TLoadTrace trace;
         auto cluster = MakeV2Cluster();
+        TTraceOnFailure traceOnFailure(&trace, "LoadLikeRoundTripWithPayload");
         const TActorId responder = cluster->RegisterActor(new TLoadEchoActor, 2);
 
         auto promise = NThreading::NewPromise<ui32>();
@@ -528,7 +797,9 @@ Y_UNIT_TEST_SUITE(InterconnectSessionV2) {
             Cerr << "io_uring not available; skipping" << Endl;
             return;
         }
+        TLoadTrace trace;
         auto cluster = MakeV2Cluster();
+        TTraceOnFailure traceOnFailure(&trace, "ValidatingLoadVariedPayloads");
         const TActorId responder = cluster->RegisterActor(new TLoadEchoActor, 2);
 
         constexpr ui32 kChannels = 6;
@@ -557,7 +828,9 @@ Y_UNIT_TEST_SUITE(InterconnectSessionV2) {
             Cerr << "io_uring not available; skipping" << Endl;
             return;
         }
+        TLoadTrace trace;
         auto cluster = MakeV2Cluster();
+        TTraceOnFailure traceOnFailure(&trace, "LoadLikeRoundTripMultiChannel");
         const TActorId responder = cluster->RegisterActor(new TLoadEchoActor, 2);
 
         constexpr ui32 kChannels = 6;
@@ -592,10 +865,13 @@ Y_UNIT_TEST_SUITE(InterconnectSessionV2) {
         constexpr ui32 kNodes = 5;
         auto customizer = [](ui32, TInterconnectSettings& settings) {
             settings.V2.Enable = true;
+            settings.V2.Threads = 4; // non-zero Threads is what starts the v2 engine
         };
+        TLoadTrace trace;
         auto cluster = std::make_unique<TTestICCluster>(
             kNodes, TChannelsConfig(), nullptr, nullptr, TTestICCluster::EMPTY,
             TTestICCluster::TCheckerFactory{}, TDuration::Seconds(2), TNode::DefaultInflight(), customizer);
+        TTraceOnFailure traceOnFailure(&trace, "LoadLikeRoundTripSharedShardManyPeers");
 
         // an echo responder on every node
         std::vector<TActorId> responders(kNodes + 1);
@@ -641,10 +917,13 @@ Y_UNIT_TEST_SUITE(InterconnectSessionV2) {
         constexpr ui32 kNodes = 5;
         auto customizer = [](ui32, TInterconnectSettings& settings) {
             settings.V2.Enable = true;
+            settings.V2.Threads = 4; // non-zero Threads is what starts the v2 engine
         };
+        TLoadTrace trace;
         auto cluster = std::make_unique<TTestICCluster>(
             kNodes, TChannelsConfig(), nullptr, nullptr, TTestICCluster::EMPTY,
             TTestICCluster::TCheckerFactory{}, TDuration::Seconds(2), TNode::DefaultInflight(), customizer);
+        TTraceOnFailure traceOnFailure(&trace, "LoadLikeRoundTripSharedShardFallbackManyPeers");
 
         std::vector<TActorId> responders(kNodes + 1);
         for (ui32 n = 1; n <= kNodes; ++n) {
@@ -682,7 +961,9 @@ Y_UNIT_TEST_SUITE(InterconnectSessionV2) {
         Y_DEFER {
             UnsetEnv("YDB_IC_V2_DISABLE_BUF_RING");
         };
+        TLoadTrace trace;
         auto cluster = MakeV2Cluster();
+        TTraceOnFailure traceOnFailure(&trace, "LoadLikeRoundTripFallback");
         const TActorId responder = cluster->RegisterActor(new TLoadEchoActor, 2);
 
         auto promise = NThreading::NewPromise<ui32>();
@@ -702,17 +983,15 @@ Y_UNIT_TEST_SUITE(InterconnectSessionV2) {
             Cerr << "io_uring not available; skipping" << Endl;
             return;
         }
-        auto cluster = MakeV2Cluster(/*tcpSocketBufferSize=*/8192);
-        const TActorId responder = cluster->RegisterActor(new TLoadEchoActor, 2);
+        RunBackpressureRoundTrip(false, 20000, "LoadLikeRoundTripWithBackpressure");
+    }
 
-        auto promise = NThreading::NewPromise<ui32>();
-        auto future = promise.GetFuture();
-        constexpr ui32 kTotal = 20000;
-        cluster->RegisterActor(new TLoadDriverActor(responder, kTotal, /*inFlyMax=*/16, /*payloadSize=*/16384,
-            /*channel=*/1, promise), 1);
-
-        UNIT_ASSERT_C(future.Wait(TDuration::Seconds(60)), "load-like round trip stalled under backpressure");
-        UNIT_ASSERT_VALUES_EQUAL(future.GetValueSync(), kTotal);
+    Y_UNIT_TEST(TlsBackpressure) {
+        if (!TUringContext::IsAvailable()) {
+            Cerr << "io_uring not available; skipping" << Endl;
+            return;
+        }
+        RunBackpressureRoundTrip(true, 2000, "TlsBackpressure");
     }
 
     // Force the ordinary-buffer fallback (kernels without the provided-buffer-ring API) and make sure
@@ -727,7 +1006,9 @@ Y_UNIT_TEST_SUITE(InterconnectSessionV2) {
             UnsetEnv("YDB_IC_V2_DISABLE_BUF_RING");
         };
 
+        TLoadTrace trace;
         auto cluster = MakeV2Cluster();
+        TTraceOnFailure traceOnFailure(&trace, "FallbackWithoutBufRing");
         const TActorId echoId = cluster->RegisterActor(new TEchoActor, 2);
 
         auto* collector = new TResponseCollectorActor;
@@ -735,7 +1016,8 @@ Y_UNIT_TEST_SUITE(InterconnectSessionV2) {
 
         constexpr ui64 N = 16;
         for (ui64 i = 0; i < N; ++i) {
-            cluster->GetNode(1)->GetActorSystem()->Send(new IEventHandle(echoId, collectorId, new TEvTest(i)));
+            cluster->GetNode(1)->GetActorSystem()->Send(new IEventHandle(
+                echoId, collectorId, new TEvTest(i), IEventHandle::FlagTrackDelivery, i));
         }
         WaitFor(TDuration::Seconds(20), [&] { return collector->GetCount() >= N; },
             "actor-system replies received over v2 fallback path");
@@ -781,17 +1063,19 @@ Y_UNIT_TEST_SUITE(InterconnectSessionV2) {
             Cerr << "io_uring not available; skipping" << Endl;
             return;
         }
+        TLoadTrace trace;
         auto cluster = MakeV2Cluster();
+        TTraceOnFailure traceOnFailure(&trace, "ActorSystemTeardownIdleSessions");
         const TActorId echo1 = cluster->RegisterActor(new TEchoActor, 1);
         const TActorId echo2 = cluster->RegisterActor(new TEchoActor, 2);
 
-        // establish a v2 session in each direction
+        // Retry definite nondelivery if an initial handshake fails.
         auto* c1 = new TResponseCollectorActor;
         auto* c2 = new TResponseCollectorActor;
         const TActorId c1Id = cluster->RegisterActor(c1, 1);
         const TActorId c2Id = cluster->RegisterActor(c2, 2);
-        cluster->GetNode(1)->GetActorSystem()->Send(new IEventHandle(echo2, c1Id, new TEvTest(0)));
-        cluster->GetNode(2)->GetActorSystem()->Send(new IEventHandle(echo1, c2Id, new TEvTest(0)));
+        cluster->GetNode(1)->GetActorSystem()->Send(new IEventHandle(echo2, c1Id, new TEvTest(0), IEventHandle::FlagTrackDelivery, 0));
+        cluster->GetNode(2)->GetActorSystem()->Send(new IEventHandle(echo1, c2Id, new TEvTest(0), IEventHandle::FlagTrackDelivery, 0));
         WaitFor(TDuration::Seconds(20), [&] { return c1->GetCount() >= 1 && c2->GetCount() >= 1; },
             "v2 sessions established both ways");
         AssertV2InUse(*cluster, 1, 2);
@@ -808,7 +1092,9 @@ Y_UNIT_TEST_SUITE(InterconnectSessionV2) {
             Cerr << "io_uring not available; skipping" << Endl;
             return;
         }
+        TLoadTrace trace;
         auto cluster = MakeV2Cluster();
+        TTraceOnFailure traceOnFailure(&trace, "ActorSystemTeardownUnderLoad");
         const TActorId responder = cluster->RegisterActor(new TLoadEchoActor, 2);
 
         // a large, essentially unbounded load so it is guaranteed still running at teardown
@@ -830,7 +1116,9 @@ Y_UNIT_TEST_SUITE(InterconnectSessionV2) {
             Cerr << "io_uring not available; skipping" << Endl;
             return;
         }
+        TLoadTrace trace;
         auto cluster = MakeV2Cluster();
+        TTraceOnFailure traceOnFailure(&trace, "PeerStopTriggersDisconnect");
         const TActorId echoId = cluster->RegisterActor(new TEchoActor, 2);
 
         auto* monitor = new TConnectionMonitorActor(2);
@@ -839,13 +1127,15 @@ Y_UNIT_TEST_SUITE(InterconnectSessionV2) {
         // trigger the connection and wait until it is up
         auto* collector = new TResponseCollectorActor;
         const TActorId collectorId = cluster->RegisterActor(collector, 1);
-        cluster->GetNode(1)->GetActorSystem()->Send(new IEventHandle(echoId, collectorId, new TEvTest(0)));
+        cluster->GetNode(1)->GetActorSystem()->Send(new IEventHandle(
+            echoId, collectorId, new TEvTest(0), IEventHandle::FlagTrackDelivery, 0));
         WaitFor(TDuration::Seconds(20), [&] { return collector->GetCount() >= 1 && monitor->Connects() >= 1; },
             "v2 session established and observed by monitor");
 
+        const size_t disconnectsBeforeStop = monitor->Disconnects();
         cluster->StopNode(2);
 
-        WaitFor(TDuration::Seconds(20), [&] { return monitor->Disconnects() >= 1; },
+        WaitFor(TDuration::Seconds(20), [&] { return monitor->Disconnects() > disconnectsBeforeStop; },
             "local side observes disconnect after peer stop");
     }
 
@@ -857,7 +1147,9 @@ Y_UNIT_TEST_SUITE(InterconnectSessionV2) {
             Cerr << "io_uring not available; skipping" << Endl;
             return;
         }
+        TLoadTrace trace;
         auto cluster = MakeV2Cluster();
+        TTraceOnFailure traceOnFailure(&trace, "ForcedSessionTeardownAndReconnect");
         const TActorId responder = cluster->RegisterActor(new TLoadEchoActor, 2);
 
         auto runLoad = [&](ui32 total, TStringBuf what) {
@@ -888,7 +1180,9 @@ Y_UNIT_TEST_SUITE(InterconnectSessionV2) {
             Cerr << "io_uring not available; skipping" << Endl;
             return;
         }
+        TLoadTrace trace;
         auto cluster = MakeV2Cluster();
+        TTraceOnFailure traceOnFailure(&trace, "ClosePeerSocketAndReconnect");
         const TActorId responder = cluster->RegisterActor(new TLoadEchoActor, 2);
 
         auto* monitor = new TConnectionMonitorActor(2);
@@ -906,8 +1200,10 @@ Y_UNIT_TEST_SUITE(InterconnectSessionV2) {
         runLoad(2000, "initial load stalled");
         WaitFor(TDuration::Seconds(20), [&] { return monitor->Connects() >= 1; }, "connection observed");
 
+        // Initial connection attempts may already have produced disconnect notifications.
+        const size_t disconnectsBeforeClose = monitor->Disconnects();
         cluster->GetNode(1)->Send(cluster->InterconnectProxy(2, 1), new TEvInterconnect::TEvClosePeerSocket);
-        WaitFor(TDuration::Seconds(20), [&] { return monitor->Disconnects() >= 1; },
+        WaitFor(TDuration::Seconds(20), [&] { return monitor->Disconnects() > disconnectsBeforeClose; },
             "disconnect observed after ClosePeerSocket");
 
         runLoad(2000, "load after ClosePeerSocket stalled -- reconnect broken");
@@ -921,7 +1217,9 @@ Y_UNIT_TEST_SUITE(InterconnectSessionV2) {
             Cerr << "io_uring not available; skipping" << Endl;
             return;
         }
+        TLoadTrace trace;
         auto cluster = MakeV2Cluster();
+        TTraceOnFailure traceOnFailure(&trace, "RepeatedDisconnectChurnUnderLoad");
         const TActorId echoId = cluster->RegisterActor(new TEchoActor, 2);
         auto* collector = new TResponseCollectorActor;
         const TActorId collectorId = cluster->RegisterActor(collector, 1);
@@ -963,7 +1261,9 @@ Y_UNIT_TEST_SUITE(InterconnectSessionV2) {
             .BandWidth = 0.0,
             .Disconnect = false,
         };
+        TLoadTrace trace;
         auto cluster = MakeV2Cluster(/*tcpSocketBufferSize=*/0, &tiSettings, deadPeerTimeout);
+        TTraceOnFailure traceOnFailure(&trace, "DeadPeerTimeout");
 
         const TActorId responder = cluster->RegisterActor(new TLoadEchoActor, 2);
         auto* monitor = new TConnectionMonitorActor(2);
@@ -1008,9 +1308,45 @@ Y_UNIT_TEST_SUITE(InterconnectSessionV2) {
         AssertV2InUse(*cluster, 1, 2);
     }
 
-    ui64 SessionHtmlCounter(TTestICCluster& cluster, ui32 me, ui32 peer, TStringBuf name) {
-        const TString start = TStringBuilder() << "<tr><td>" << name << "</td><td>";
-        return FromString<ui64>(ExtractPattern(cluster, me, peer, TString(start), "<"));
+    Y_UNIT_TEST(ReadBufferShrinksAfterBulkTraffic) {
+        if (!TUringContext::IsAvailable()) {
+            Cerr << "io_uring not available; skipping" << Endl;
+            return;
+        }
+        auto customizer = [](ui32, TInterconnectSettings& settings) {
+            settings.V2.Enable = true;
+            settings.V2.Threads = 4; // non-zero Threads is what starts the v2 engine
+            settings.V2.ChecksumEvents = true;
+            settings.EnableExternalDataChannel = false;
+            settings.V2.EnableProvidedBuffers = false;
+            settings.V2.MaxReadBufferSize = 64 * 1024;
+        };
+        TLoadTrace trace;
+        TTestICCluster cluster(2, TChannelsConfig(), nullptr, nullptr, TTestICCluster::EMPTY,
+            {}, TDuration::Seconds(10), TNode::DefaultInflight(), customizer);
+        TTraceOnFailure traceOnFailure(&trace, "ReadBufferShrinksAfterBulkTraffic");
+        UNIT_ASSERT(GrabDirectSession(cluster, 1, 2));
+        auto* collector = new TPayloadCollectorActor;
+        const TActorId recipient = cluster.RegisterActor(collector, 2);
+        const TActorId sender(1, 0, 0xBEEF, 0);
+        const TString payload = MakeLoadPayload(1, 1024 * 1024);
+        cluster.GetNode(1)->GetActorSystem()->Send(
+            new IEventHandle(recipient, sender, new TEvTest(0, payload)));
+        WaitFor(TDuration::Seconds(10), [&] { return collector->GetCount() == 1; }, "bulk event received");
+        UNIT_ASSERT_VALUES_EQUAL(collector->GetLastPayload(), payload);
+        UNIT_ASSERT_GT(SessionHtmlCounter(cluster, 2, 1, "ReadBufferSize"), 4096);
+
+        // Wait for each event to arrive before sending the next one so these are
+        // separate short reads, irrespective of TCP's packet coalescing.
+        for (size_t i = 1; i <= 32; ++i) {
+            cluster.GetNode(1)->GetActorSystem()->Send(
+                new IEventHandle(recipient, sender, new TEvTest(i, "small")));
+            WaitFor(TDuration::Seconds(10), [&] { return collector->GetCount() == i + 1; },
+                "small event received");
+        }
+        UNIT_ASSERT_VALUES_EQUAL(SessionHtmlCounter(cluster, 2, 1, "ReadBufferSize"), 4096);
+        UNIT_ASSERT_LE(SessionHtmlCounter(cluster, 2, 1, "ReadBuffer size"), 4096);
+        UNIT_ASSERT_VALUES_EQUAL(collector->GetLastPayload(), "small");
     }
 
     Y_UNIT_TEST(XdcPayloadRoundTrip) {
@@ -1018,30 +1354,15 @@ Y_UNIT_TEST_SUITE(InterconnectSessionV2) {
             Cerr << "io_uring not available; skipping" << Endl;
             return;
         }
-        auto cluster = MakeV2Cluster();
-        auto* collector = new TPayloadCollectorActor;
-        const TActorId collectorId = cluster->RegisterActor(collector, 2);
+        RunXdcPayloadRoundTrip(false, "XdcPayloadRoundTrip");
+    }
 
-        TString payload = MakeLoadPayload(1, 200000);
-        auto ev = MakeHolder<TEvTest>(1);
-        ev->AddPayload(TRope(payload));
-        const TActorId sender(1, 0, 0xBEEF, 0);
-        cluster->GetNode(1)->GetActorSystem()->Send(new IEventHandle(collectorId, sender, ev.Release()));
-
-        WaitFor(TDuration::Seconds(20), [&] { return collector->GetCount() >= 1; },
-            "XDC payload event received over v2");
-
-        UNIT_ASSERT_VALUES_EQUAL(collector->GetLastRopePayload(), payload);
-
-        WaitFor(TDuration::Seconds(10), [&] {
-            try {
-                return SessionHtmlCounter(*cluster, 1, 2, "BytesSentXdc") > 0
-                    && SessionHtmlCounter(*cluster, 2, 1, "BytesReceivedXdc") > 0;
-            } catch (const TPatternNotFound&) {
-                return false;
-            }
-        }, "XDC bytes observed on both sides");
-        UNIT_ASSERT_VALUES_EQUAL(SessionHtmlCounter(*cluster, 1, 2, "Params.UseExternalDataChannel"), 1);
+    Y_UNIT_TEST(TlsXdcPayloadRoundTrip) {
+        if (!TUringContext::IsAvailable()) {
+            Cerr << "io_uring not available; skipping" << Endl;
+            return;
+        }
+        RunXdcPayloadRoundTrip(true, "TlsXdcPayloadRoundTrip");
     }
 
     Y_UNIT_TEST(XdcDisabledStaysOnMain) {
@@ -1051,14 +1372,18 @@ Y_UNIT_TEST_SUITE(InterconnectSessionV2) {
         }
         auto customizer = [](ui32, TInterconnectSettings& settings) {
             settings.V2.Enable = true;
+            settings.V2.Threads = 4; // non-zero Threads is what starts the v2 engine
             settings.V2.ChecksumEvents = true;
             settings.EnableExternalDataChannel = false;
         };
+        TLoadTrace trace;
         auto cluster = std::make_unique<TTestICCluster>(
             /*numNodes=*/2, TChannelsConfig(), nullptr, /*loggerSettings=*/nullptr,
             TTestICCluster::EMPTY, /*checkerFactory=*/TTestICCluster::TCheckerFactory{},
             TDuration::Seconds(2), /*inflight=*/TNode::DefaultInflight(), customizer);
+        TTraceOnFailure traceOnFailure(&trace, "XdcDisabledStaysOnMain");
 
+        UNIT_ASSERT(GrabDirectSession(*cluster, 1, 2));
         auto* collector = new TPayloadCollectorActor;
         const TActorId collectorId = cluster->RegisterActor(collector, 2);
 
@@ -1082,5 +1407,96 @@ Y_UNIT_TEST_SUITE(InterconnectSessionV2) {
         UNIT_ASSERT_VALUES_EQUAL(SessionHtmlCounter(*cluster, 1, 2, "Params.UseExternalDataChannel"), 0);
         UNIT_ASSERT_VALUES_EQUAL(SessionHtmlCounter(*cluster, 1, 2, "BytesSentXdc"), 0);
         UNIT_ASSERT_VALUES_EQUAL(SessionHtmlCounter(*cluster, 2, 1, "BytesReceivedXdc"), 0);
+    }
+
+    Y_UNIT_TEST(TlsAuthOnlyUsesV1) {
+        if (!TUringContext::IsAvailable()) {
+            Cerr << "io_uring not available; skipping" << Endl;
+            return;
+        }
+        auto customizer = [](ui32, TInterconnectSettings& settings) {
+            settings.V2.Enable = true;
+            settings.V2.Threads = 4;
+            settings.TlsAuthOnly = true;
+        };
+        TLoadTrace trace;
+        TTestICCluster cluster(2, TChannelsConfig(), nullptr, nullptr,
+            TTestICCluster::Flags(TTestICCluster::USE_TLS | TTestICCluster::DISABLE_RDMA), {},
+            TDuration::Seconds(2), TNode::DefaultInflight(), customizer);
+        TTraceOnFailure traceOnFailure(&trace, "TlsAuthOnlyUsesV1");
+        const TActorId echoId = cluster.RegisterActor(new TEchoActor, 2);
+        auto* collector = new TResponseCollectorActor;
+        const TActorId collectorId = cluster.RegisterActor(collector, 1);
+        cluster.GetNode(1)->GetActorSystem()->Send(new IEventHandle(
+            echoId, collectorId, new TEvTest(1), IEventHandle::FlagTrackDelivery, 1));
+        WaitFor(TDuration::Seconds(20), [&] { return collector->GetCount() >= 1; },
+            "auth-only echo received over v1");
+        AssertSessionVersion(cluster, 1, 2, /*expectV2=*/false);
+        AssertSessionVersion(cluster, 2, 1, /*expectV2=*/false);
+    }
+
+    // Settings.V2.Enable is the one v2 setting applied online: a cluster config update flips it on the
+    // live TInterconnectProxyCommon (see TInterconnectConfigurator in ydb/core/cms/console). The engine
+    // is started from Settings.V2.Threads at node startup regardless of it, so toggling Enable must
+    // change what the next handshake negotiates -- in both directions -- and must leave the session that
+    // is already established alone.
+    Y_UNIT_TEST(EnableFlagAppliesToNewHandshakesOnly) {
+        if (!TUringContext::IsAvailable()) {
+            Cerr << "io_uring not available; skipping" << Endl;
+            return;
+        }
+
+        auto customizer = [](ui32, TInterconnectSettings& settings) {
+            settings.V2.Threads = 4;    // the engine runs from the start...
+            settings.V2.Enable = false; // ...but v2 is not negotiated yet
+        };
+        TTestICCluster cluster(/*numNodes=*/2, TChannelsConfig(), nullptr, /*loggerSettings=*/nullptr,
+            TTestICCluster::EMPTY, /*checkerFactory=*/TTestICCluster::TCheckerFactory{},
+            TDuration::Seconds(10), /*inflight=*/TNode::DefaultInflight(), customizer);
+
+        const TActorId echoId = cluster.RegisterActor(new TEchoActor, 2);
+
+        // Round-trips one event 1 -> 2 -> 1, which both establishes the session and proves it works.
+        auto roundTrip = [&](ui64 seqNo) {
+            auto* collector = new TResponseCollectorActor;
+            const TActorId collectorId = cluster.RegisterActor(collector, 1);
+            cluster.GetNode(1)->GetActorSystem()->Send(new IEventHandle(
+                echoId, collectorId, new TEvTest(seqNo), IEventHandle::FlagTrackDelivery, seqNo));
+            WaitFor(TDuration::Seconds(20), [&] { return collector->GetCount() >= 1; },
+                TStringBuilder() << "echo reply " << seqNo << " received");
+        };
+
+        // What TInterconnectConfigurator does when the cluster config changes.
+        auto setEnable = [&](bool enable) {
+            for (ui32 nodeId : {1, 2}) {
+                cluster.GetNode(nodeId)->MutableInterconnectSettings().V2.Enable = enable;
+            }
+        };
+
+        // Drop the session so the peers have to handshake again, then wait until traffic flows.
+        auto reconnect = [&](ui64 seqNo) {
+            cluster.GetNode(1)->Send(cluster.InterconnectProxy(2, 1), new TEvInterconnect::TEvPoisonSession);
+            roundTrip(seqNo);
+        };
+
+        roundTrip(0);
+        AssertSessionVersion(cluster, 1, 2, /*expectV2=*/false);
+
+        // Enabling v2 must not disturb the session that is already up.
+        setEnable(true);
+        roundTrip(1);
+        AssertSessionVersion(cluster, 1, 2, /*expectV2=*/false);
+        AssertSessionVersion(cluster, 2, 1, /*expectV2=*/false);
+
+        // ...but the next handshake must negotiate v2, on both sides.
+        reconnect(2);
+        AssertSessionVersion(cluster, 1, 2, /*expectV2=*/true);
+        AssertSessionVersion(cluster, 2, 1, /*expectV2=*/true);
+
+        // And turning it back off must put the next handshake back on v1.
+        setEnable(false);
+        reconnect(3);
+        AssertSessionVersion(cluster, 1, 2, /*expectV2=*/false);
+        AssertSessionVersion(cluster, 2, 1, /*expectV2=*/false);
     }
 }

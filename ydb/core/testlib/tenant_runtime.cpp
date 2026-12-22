@@ -15,6 +15,7 @@
 #include <ydb/core/protos/long_tx_service_config.pb.h>
 #include <ydb/core/statistics/aggregator/aggregator.h>
 #include <ydb/core/sys_view/processor/processor.h>
+#include <ydb/services/udf_store/compile_controller/compile_controller.h>
 #include <ydb/core/tablet/bootstrapper.h>
 #include <ydb/core/tablet/tablet_monitoring_proxy.h>
 #include <ydb/core/tablet_flat/tablet_flat_executed.h>
@@ -130,7 +131,7 @@ public:
     }
 };
 
-class TFakeSchemeShard : public TActor<TFakeSchemeShard>, public TTabletExecutedFlat {
+class TFakeSchemeShard : public NKikimr::NTabletFlatExecutor::TTabletActor<TActor<TFakeSchemeShard>>, public TTabletExecutedFlat {
     void Handle(TEvSchemeShard::TEvDescribeScheme::TPtr &ev, const TActorContext &ctx)
     {
         if (HoldResolve) {
@@ -207,7 +208,7 @@ public:
 
     TFakeSchemeShard(const TActorId &tablet, TTabletStorageInfo *info,
                      TActorId sender, const TVector<std::pair<TString, ui64>> &subDomains)
-        : TActor(&TThis::StateInit)
+        : TTabletActor(&TThis::StateInit)
         , TTabletExecutedFlat(info, tablet, nullptr)
         , Sender(sender)
         , HoldResolve(false)
@@ -240,7 +241,7 @@ public:
     bool HoldResolve;
 };
 
-class TFakeBSController : public TActor<TFakeBSController>, public TTabletExecutedFlat {
+class TFakeBSController : public NKikimr::NTabletFlatExecutor::TTabletActor<TActor<TFakeBSController>>, public TTabletExecutedFlat {
     void DefaultSignalTabletActive(const TActorContext &) override
     {
         // must be empty
@@ -264,7 +265,7 @@ class TFakeBSController : public TActor<TFakeBSController>, public TTabletExecut
 
 public:
     TFakeBSController(const TActorId &tablet, TTabletStorageInfo *info)
-        : TActor(&TThis::StateInit)
+        : TTabletActor(&TThis::StateInit)
         , TTabletExecutedFlat(info, tablet, nullptr)
     {
     }
@@ -280,7 +281,7 @@ public:
     }
 };
 
-class TFakeTenantSlotBroker : public TActor<TFakeTenantSlotBroker>, public TTabletExecutedFlat {
+class TFakeTenantSlotBroker : public NKikimr::NTabletFlatExecutor::TTabletActor<TActor<TFakeTenantSlotBroker>>, public TTabletExecutedFlat {
     void DefaultSignalTabletActive(const TActorContext &) override
     {
         // must be empty
@@ -324,7 +325,7 @@ class TFakeTenantSlotBroker : public TActor<TFakeTenantSlotBroker>, public TTabl
 
 public:
     TFakeTenantSlotBroker(const TActorId &tablet, TTabletStorageInfo *info)
-        : TActor(&TThis::StateInit)
+        : TTabletActor(&TThis::StateInit)
         , TTabletExecutedFlat(info, tablet, nullptr)
     {
     }
@@ -347,7 +348,7 @@ private:
     THashMap<TString, NKikimrTenantSlotBroker::TAlterTenant> State;
 };
 
-class TFakeHive : public TActor<TFakeHive>, public TTabletExecutedFlat {
+class TFakeHive : public NKikimr::NTabletFlatExecutor::TTabletActor<TActor<TFakeHive>>, public TTabletExecutedFlat {
     struct TClientInfo {
         TString Name;
         TSubDomainKey Key;
@@ -459,6 +460,8 @@ class TFakeHive : public TActor<TFakeHive>, public TTabletExecutedFlat {
                 bootstrapperActorId = Boot(ctx, type, &NKikimr::CreatePersQueue, DataGroupErasure);
             } else if (type == TTabletTypes::StatisticsAggregator) {
                 bootstrapperActorId = Boot(ctx, type, &NStat::CreateStatisticsAggregator, DataGroupErasure);
+            } else if (type == TTabletTypes::WasmCompileController) {
+                bootstrapperActorId = Boot(ctx, type, &NUdfStore::CreateWasmCompileController, DataGroupErasure);
             } else {
                 status = NKikimrProto::ERROR;
             }
@@ -670,7 +673,7 @@ public:
 
     TFakeHive(const TActorId &tablet, TTabletStorageInfo *info, TActorId sender,
               ui64 hiveId, const THashMap<TSubDomainKey, TString> &subDomainKeys)
-        : TActor(&TThis::StateInit)
+        : TTabletActor(&TThis::StateInit)
         , TTabletExecutedFlat(info, tablet, nullptr)
         , Sender(sender)
         , WaitForState(false)

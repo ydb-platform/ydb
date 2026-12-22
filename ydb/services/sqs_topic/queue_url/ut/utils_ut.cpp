@@ -20,6 +20,23 @@ Y_UNIT_TEST_SUITE(SqsTopicQueueUrl) {
         TString result = PackQueueUrlPath(qu);
         UNIT_ASSERT_VALUES_EQUAL(result, "/v1/5//Root/10/topic/path/16/ydb_sqs_consumer");
         UNIT_ASSERT(*ParseQueueUrlPath(result) == qu);
+        UNIT_ASSERT(*ParseQueueUrl(result) == qu);
+    }
+
+    Y_UNIT_TEST(ParsePackedRelativePath) {
+        TRichQueueUrl qu{
+            .Database = "/Root",
+            .TopicPath = "NotATopicQueue",
+            .Consumer = "consumer",
+            .Fifo = false,
+        };
+        const TString packed = PackQueueUrlPath(qu);
+        auto parsedPath = ParseQueueUrlPath(packed);
+        UNIT_ASSERT_C(parsedPath.has_value(), parsedPath.error());
+        UNIT_ASSERT(*parsedPath == qu);
+        auto parsed = ParseQueueUrl(packed);
+        UNIT_ASSERT_C(parsed.has_value(), parsed.error());
+        UNIT_ASSERT(*parsed == qu);
     }
 
     Y_UNIT_TEST(BasicPackFifo) {
@@ -32,6 +49,21 @@ Y_UNIT_TEST_SUITE(SqsTopicQueueUrl) {
         TString result = PackQueueUrlPath(qu);
         UNIT_ASSERT_VALUES_EQUAL(result, "/v1/5//Root/10/topic/path/16/ydb_sqs_consumer.fifo");
         UNIT_ASSERT(*ParseQueueUrlPath(result) == qu);
+    }
+
+    Y_UNIT_TEST(UndoJavaSdkDoubleSlashRestoresEveryEscape) {
+        TRichQueueUrl qu{
+            .Database = "/Root",
+            .TopicPath = "/Root/q",
+            .Consumer = "consumer",
+            .Fifo = false,
+        };
+        const TString packed = PackQueueUrlPath(qu);
+        UNIT_ASSERT_VALUES_EQUAL(packed, "/v1/5//Root/7//Root/q/8/consumer");
+        const TString wire = "/v1/5/%2FRoot/7/%2FRoot/q/8/consumer";
+        UNIT_ASSERT_VALUES_EQUAL(UndoJavaSdkDoubleSlash(wire), packed);
+        UNIT_ASSERT(*ParseQueueUrlPath(UndoJavaSdkDoubleSlash(wire)) == qu);
+        UNIT_ASSERT_VALUES_EQUAL(UndoJavaSdkDoubleSlash(packed), packed);
     }
 
     Y_UNIT_TEST(MakeQueueUrlPrefersRequestEndpoint) {

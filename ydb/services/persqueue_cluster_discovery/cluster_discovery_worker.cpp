@@ -1,5 +1,7 @@
 #include "cluster_discovery_worker.h"
 
+#include <ydb/core/base/appdata.h>
+#include <ydb/core/persqueue/public/cluster_tracker/cluster_select.h>
 #include <ydb/services/persqueue_cluster_discovery/cluster_ordering/weighed_ordering.h>
 
 #include <ydb/library/actors/core/actor_bootstrapped.h>
@@ -7,10 +9,12 @@
 
 #include <util/digest/numeric.h>
 #include <util/generic/hash.h>
+#include <util/generic/vector.h>
 #include <util/string/ascii.h>
 
 #include <algorithm>
 
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::PERSQUEUE_CLUSTER_TRACKER
 
 namespace NKikimr::NPQ::NClusterDiscovery::NWorker {
 
@@ -45,7 +49,7 @@ public:
     }
 
     template<typename TSelectClusterFunc>
-    bool MoveTheBestClusterToFront(std::vector<TClustersList::TCluster>& clusters, const TSelectClusterFunc selectClusterFunc) const {
+    bool MoveTheBestClusterToFront(TVector<TClustersList::TCluster>& clusters, const TSelectClusterFunc selectClusterFunc) const {
         auto it = std::find_if(begin(clusters), end(clusters), selectClusterFunc);
 
         if (it == clusters.end()) {
@@ -57,12 +61,10 @@ public:
         return true;
     }
 
-    bool FillWriteSessionClusters(const TClustersList& clustersList,
+    bool FillWriteSessionClusters(TVector<TClustersList::TCluster> clusters,
                                   const WriteSessionParams& sessionParams,
                                   WriteSessionClusters& sessionClusters) const
     {
-        auto clusters = clustersList.Clusters; // make a copy for reordering
-
         bool movedFirstPriorityCluster = false;
         WriteSessionClusters::SelectionReason primaryClusterSelectionReason = WriteSessionClusters::CONSISTENT_DISTRIBUTION;
 
@@ -114,31 +116,31 @@ public:
             auto& clusterInfo = *sessionClusters.add_clusters();
             clusterInfo.set_endpoint(cluster.Balancer);
             clusterInfo.set_name(cluster.Name);
-            clusterInfo.set_available(cluster.IsEnabled);
+            clusterInfo.set_available(cluster.IsEnabled && cluster.IsAvailable);
         }
 
         return true;
     }
 
-    bool FillReadSessionClusters(const TClustersList& clustersList,
+    bool FillReadSessionClusters(const TVector<TClustersList::TCluster>& clusters,
                                  const ReadSessionParams& sessionParams,
                                  ReadSessionClusters& sessionClusters) const
     {
         if (sessionParams.has_all_original()) {
-            for (const auto& cluster : clustersList.Clusters) {
+            for (const auto& cluster : clusters) {
                 auto& clusterInfo = *sessionClusters.add_clusters();
                 clusterInfo.set_endpoint(cluster.Balancer);
                 clusterInfo.set_name(cluster.Name);
                 clusterInfo.set_available(true); // at the moment we can't logically disable reading
             }
         } else {
-            auto it = std::find_if(begin(clustersList.Clusters), end(clustersList.Clusters),
+            auto it = std::find_if(begin(clusters), end(clusters),
                 [mirror_to_cluster = sessionParams.mirror_to_cluster()](const auto& cluster) {
                     return AsciiEqualsIgnoreCase(cluster.Name, mirror_to_cluster);
                 }
             );
 
-            if (it != end(clustersList.Clusters)) {
+            if (it != end(clusters)) {
                 auto& clusterInfo = *sessionClusters.add_clusters();
                 clusterInfo.set_endpoint(it->Balancer);
                 clusterInfo.set_name(it->Name);
@@ -159,10 +161,21 @@ public:
         return DatacenterClassifier->ClassifyAddress(address);
     }
 
+    static TVector<TClustersList::TCluster> LocalClusterOnly(const TClustersList& clustersList) {
+        TVector<TClustersList::TCluster> clusters;
+        if (clustersList.LocalCluster) {
+            clusters.push_back(*clustersList.LocalCluster);
+        }
+        return clusters;
+    }
+
     void Process() {
         auto* result = TEvDiscoverPQClustersRequest::AllocateResult<DiscoverClustersResult>(Request);
 
         auto statusCode = Ydb::StatusIds::INTERNAL_ERROR;
+        const TString authority = Request->GetAuthority();
+        YDB_LOG_DEBUG_CTX(Ctx(), "DiscoverClusters",
+            {"authority", authority});
 
         if (ClustersList) {
             const TString address = NAddressClassifier::ExtractAddress(Request->GetPeerName());
@@ -173,9 +186,21 @@ public:
                 IsInfracloudClient = true;
             }
 
-            statusCode = ProcessWriteSessions(*result);
-            if (statusCode == Ydb::StatusIds::SUCCESS) {
-                statusCode = ProcessReadSessions(*result);
+            if (AppData(Ctx())->FeatureFlags.GetEnablePQClusterDiscoveryLocalOnly()) {
+                const auto localClusters = LocalClusterOnly(*ClustersList);
+                statusCode = ProcessWriteSessions(localClusters, *result);
+                if (statusCode == Ydb::StatusIds::SUCCESS) {
+                    statusCode = ProcessReadSessions(localClusters, *result);
+                }
+            } else {
+                const auto& visibleClusters = ClustersList->GetClusters(authority);
+                const TString account = AccountNameFromDatabase(Request->GetDatabaseName().GetOrElse(TString()));
+                const auto& readClusters = ClustersList->GetReadClusters(account);
+
+                statusCode = ProcessWriteSessions(visibleClusters, *result);
+                if (statusCode == Ydb::StatusIds::SUCCESS) {
+                    statusCode = ProcessReadSessions(readClusters, *result);
+                }
             }
 
             result->set_version(ClustersList->Version);
@@ -188,10 +213,12 @@ public:
         return PassAway();
     }
 
-    Ydb::StatusIds::StatusCode ProcessWriteSessions(DiscoverClustersResult& result) const {
+    Ydb::StatusIds::StatusCode ProcessWriteSessions(
+        const TVector<TClustersList::TCluster>& clusters, DiscoverClustersResult& result) const
+    {
         const size_t sessionsCount = Request->GetProtoRequest()->write_sessions_size();
         for (size_t i = 0; i < sessionsCount; ++i) {
-            if (!FillWriteSessionClusters(*ClustersList,
+            if (!FillWriteSessionClusters(clusters,
                                           Request->GetProtoRequest()->write_sessions(i),
                                           *result.add_write_sessions_clusters()))
             {
@@ -202,10 +229,12 @@ public:
         return Ydb::StatusIds::SUCCESS;
     }
 
-    Ydb::StatusIds::StatusCode ProcessReadSessions(DiscoverClustersResult& result) const {
+    Ydb::StatusIds::StatusCode ProcessReadSessions(
+        const TVector<TClustersList::TCluster>& clusters, DiscoverClustersResult& result) const
+    {
         const size_t sessionsCount = Request->GetProtoRequest()->read_sessions_size();
         for (size_t i = 0; i < sessionsCount; ++i) {
-            if (!FillReadSessionClusters(*ClustersList,
+            if (!FillReadSessionClusters(clusters,
                                          Request->GetProtoRequest()->read_sessions(i),
                                          *result.add_read_sessions_clusters()))
             {

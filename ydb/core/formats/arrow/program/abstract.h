@@ -1,11 +1,15 @@
 #pragma once
 #include <ydb/core/formats/arrow/accessor/abstract/accessor.h>
+#include <ydb/core/formats/arrow/program/index_check/index_check.h>
 
 #include <ydb/library/accessor/accessor.h>
 #include <ydb/library/conclusion/result.h>
 #include <ydb/library/conclusion/status.h>
 
 #include <util/generic/string.h>
+
+#include <optional>
+#include <ydb/library/conclusion/verify/verify.h>
 
 namespace NKikimr::NArrow::NAccessor {
 class TAccessorsCollection;
@@ -57,49 +61,6 @@ public:
     }
 };
 
-class TIndexCheckOperation {
-public:
-    enum class EOperation: ui32 {
-        Equals,
-        StartsWith,
-        EndsWith,
-        Contains,
-        Less,
-        Greater,
-        LessOrEqual,
-        GreaterOrEqual,
-    };
-
-private:
-    const EOperation Operation;
-    YDB_READONLY(bool, CaseSensitive, true);
-
-public:
-    TString GetSignalId() const {
-        return TStringBuilder() << Operation << "::" << (CaseSensitive ? 1 : 0);
-    }
-
-    TString DebugString() const {
-        return TStringBuilder() << "{" << Operation << "," << CaseSensitive << "}";
-    }
-
-    EOperation GetOperation() const {
-        return Operation;
-    }
-
-    TIndexCheckOperation(const EOperation op, const bool caseSensitive)
-        : Operation(op)
-        , CaseSensitive(caseSensitive)
-    {
-    }
-
-    explicit operator size_t() const {
-        return (size_t)Operation;
-    }
-
-    bool operator==(const TIndexCheckOperation& op) const = default;
-};
-
 using IChunkedArray = NAccessor::IChunkedArray;
 using TAccessorsCollection = NAccessor::TAccessorsCollection;
 
@@ -145,36 +106,43 @@ public:
     virtual ~IColumnResolver() = default;
     virtual TString GetColumnName(ui32 id, bool required = true) const = 0;
     virtual std::optional<ui32> GetColumnIdOptional(const TString& name) const = 0;
+    virtual bool IsColumnNotNull(ui32 id) const = 0;
     bool HasColumn(const ui32 id) const {
         return !!GetColumnName(id, false);
     }
 
     ui32 GetColumnIdVerified(const char* name) const {
         auto result = GetColumnIdOptional(name);
-        AFL_VERIFY(!!result);
+        YDB_LOG_VERIFY_OR_THROW(!!result);
         return *result;
     }
 
     ui32 GetColumnIdVerified(const TString& name) const {
         auto result = GetColumnIdOptional(name);
-        AFL_VERIFY(!!result);
+        YDB_LOG_VERIFY_OR_THROW(!!result);
         return *result;
     }
 
     ui32 GetColumnIdVerified(const std::string& name) const {
         auto result = GetColumnIdOptional(TString(name.data(), name.size()));
-        AFL_VERIFY(!!result);
+        YDB_LOG_VERIFY_OR_THROW(!!result);
         return *result;
     }
 
     std::set<ui32> GetColumnIdsSetVerified(const std::set<TString>& columnNames) const {
         std::set<ui32> result;
         for (auto&& i : columnNames) {
-            AFL_VERIFY(result.emplace(GetColumnIdVerified(i)).second);
+            YDB_LOG_VERIFY_OR_THROW(result.emplace(GetColumnIdVerified(i)).second);
         }
         return result;
     }
     virtual TColumnInfo GetDefaultColumn() const = 0;
+
+    // Smallest bloom-ngram size on this column that accepts the case mode.
+    // Empty when no such index exists. A Contains shorter than this size is not a probe.
+    virtual std::optional<ui32> GetBloomNgramSize(const ui32 /*columnId*/, const bool /*caseSensitive*/) const {
+        return std::nullopt;
+    }
 };
 
 class TSchemaColumnResolver: public IColumnResolver {
@@ -183,12 +151,12 @@ private:
 
 public:
     virtual TString GetColumnName(ui32 id, bool required = true) const override {
-        AFL_VERIFY(id);
+        YDB_LOG_VERIFY_OR_THROW(id);
         if (id < (ui32)Schema->num_fields() + 1) {
             const std::string& name = Schema->field(id - 1)->name();
             return TString(name.data(), name.size());
         } else {
-            AFL_VERIFY(!required);
+            YDB_LOG_VERIFY_OR_THROW(!required);
             return "";
         }
     }
@@ -200,8 +168,11 @@ public:
             return index + 1;
         }
     }
+    bool IsColumnNotNull(ui32 id) const override {
+        return id && id <= (ui32)Schema->num_fields() && !Schema->field(id - 1)->nullable();
+    }
     virtual TColumnInfo GetDefaultColumn() const override {
-        AFL_VERIFY(false);
+        YDB_LOG_VERIFY_OR_THROW(false);
         return TColumnInfo::Generated(0, "");
     }
     TSchemaColumnResolver(const std::shared_ptr<arrow::Schema>& schema)
@@ -265,8 +236,8 @@ enum class EProcessorType {
     FetchOriginalData,
     AssembleOriginalData,
     CheckIndexData,
-    CheckHeaderData,
-    StreamLogic,
+    ShortCircuitLogic,
+    Deduplication,
     ReserveMemory
 };
 
@@ -324,24 +295,54 @@ public:
     TCompositeResourcesAggregator(const std::vector<std::shared_ptr<IResourcesAggregator>>& aggregators)
         : Aggregators(aggregators)
     {
-        AFL_VERIFY(Aggregators.size());
+        YDB_LOG_VERIFY_OR_THROW(Aggregators.size());
+    }
+};
+
+class IAsyncJob {
+public:
+    virtual ~IAsyncJob() = default;
+};
+
+class TExecutionResult {
+private:
+    std::shared_ptr<IAsyncJob> AsyncJob;
+
+    TExecutionResult() = default;
+
+public:
+    static TExecutionResult Done() {
+        return TExecutionResult();
+    }
+
+    static TExecutionResult Pending(std::shared_ptr<IAsyncJob>&& job) {
+        YDB_LOG_VERIFY_OR_THROW(job);
+        TExecutionResult result;
+        result.AsyncJob = std::move(job);
+        return result;
+    }
+
+    bool IsPending() const {
+        return !!AsyncJob;
+    }
+
+    std::shared_ptr<IAsyncJob> ExtractPendingJob() {
+        YDB_LOG_VERIFY_OR_THROW(AsyncJob);
+        return std::move(AsyncJob);
+    }
+
+    TString DebugString() const {
+        return AsyncJob ? "Pending" : "Done";
     }
 };
 
 class IResourceProcessor {
-public:
-    enum class EExecutionResult: ui8 {
-        Success,
-        Skipped,
-        InBackground
-    };
-
 private:
     YDB_READONLY_DEF(std::vector<TColumnChainInfo>, Input);
     YDB_READONLY_DEF(std::vector<TColumnChainInfo>, Output);
     YDB_READONLY(EProcessorType, ProcessorType, EProcessorType::Unknown);
 
-    virtual TConclusion<EExecutionResult> DoExecute(const TProcessorContext& context, const TExecutionNodeContext& nodeContext) const = 0;
+    virtual TConclusion<TExecutionResult> DoExecute(const TProcessorContext& context, const TExecutionNodeContext& nodeContext) const = 0;
 
     virtual NJson::TJsonValue DoDebugJson() const {
         return NJson::JSON_MAP;
@@ -379,26 +380,26 @@ public:
     void ExchangeInput(const ui32 resourceIdFrom, const ui32 resourceIdTo) {
         bool found = false;
         for (auto&& i : Input) {
-            AFL_VERIFY(i.GetColumnId() != resourceIdTo);
+            YDB_LOG_VERIFY_OR_THROW(i.GetColumnId() != resourceIdTo);
             if (i.GetColumnId() == resourceIdFrom) {
-                AFL_VERIFY(!found);
+                YDB_LOG_VERIFY_OR_THROW(!found);
                 found = true;
                 i = TColumnChainInfo(resourceIdTo);
             }
         }
-        AFL_VERIFY(found);
+        YDB_LOG_VERIFY_OR_THROW(found);
     }
 
     void AddInput(const ui32 resourceId) {
         for (auto&& i : Input) {
-            AFL_VERIFY(i.GetColumnId() != resourceId);
+            YDB_LOG_VERIFY_OR_THROW(i.GetColumnId() != resourceId);
         }
         Input.emplace_back(TColumnChainInfo(resourceId));
     }
 
     void AddOutput(const ui32 resourceId) {
         for (auto&& i : Output) {
-            AFL_VERIFY(i.GetColumnId() != resourceId);
+            YDB_LOG_VERIFY_OR_THROW(i.GetColumnId() != resourceId);
         }
         Output.emplace_back(TColumnChainInfo(resourceId));
     }
@@ -411,7 +412,7 @@ public:
                 return;
             }
         }
-        AFL_VERIFY(false);
+        YDB_LOG_VERIFY_OR_THROW(false);
     }
 
     bool HasInput(const ui32 resourceId) {
@@ -424,17 +425,20 @@ public:
     }
 
     void SetOutputResourceIdOnce(const ui32 resourceId) {
-        AFL_VERIFY(Output.size() == 1)("size", Output.size());
+        YDB_LOG_VERIFY_OR_THROW(Output.size() == 1,
+            {"size", Output.size()});
         Output.front() = TColumnChainInfo(resourceId);
     }
 
     ui32 GetOutputColumnIdOnce() const {
-        AFL_VERIFY(Output.size() == 1)("size", Output.size());
+        YDB_LOG_VERIFY_OR_THROW(Output.size() == 1,
+            {"size", Output.size()});
         return Output.front().GetColumnId();
     }
 
     ui32 GetInputColumnIdOnce() const {
-        AFL_VERIFY(Input.size() == 1)("size", Input.size());
+        YDB_LOG_VERIFY_OR_THROW(Input.size() == 1,
+            {"size", Input.size()});
         return Input.front().GetColumnId();
     }
 
@@ -445,7 +449,7 @@ public:
     {
     }
 
-    [[nodiscard]] TConclusion<EExecutionResult> Execute(const TProcessorContext& context, const TExecutionNodeContext& nodeContext) const;
+    [[nodiscard]] TConclusion<TExecutionResult> Execute(const TProcessorContext& context, const TExecutionNodeContext& nodeContext) const;
 };
 
 class TResourceProcessorStep {
@@ -476,7 +480,7 @@ public:
         , ColumnsToDrop(std::move(toDrop))
         , Processor(std::move(processor))
     {
-        AFL_VERIFY(Processor);
+        YDB_LOG_VERIFY_OR_THROW(Processor);
     }
 
     const IResourceProcessor* operator->() const {

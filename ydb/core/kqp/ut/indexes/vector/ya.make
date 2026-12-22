@@ -3,11 +3,17 @@ UNITTEST_FOR(ydb/core/kqp)
 FORK_SUBTESTS()
 SPLIT_FACTOR(50)
 
-REQUIREMENTS(cpu:2)
+REQUIREMENTS(cpu:1)
 SIZE(MEDIUM)
+
+# The debug sections of this test binary exceed the DWARF32 relocation limit.
+IF (OS_LINUX)
+    LDFLAGS(-Wl,--strip-debug)
+ENDIF()
 
 SRCS(
     kqp_indexes_vector_ut.cpp
+    kqp_indexes_hnsw_ut.cpp
 )
 
 PEERDIR(

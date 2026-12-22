@@ -1,4 +1,4 @@
-LIBRARY()
+YQL_LIBRARY()
 
 SRCS(
     yql_eval_expr.cpp
@@ -34,7 +34,10 @@ PEERDIR(
     yql/essentials/providers/result/expr_nodes
 )
 
-YQL_LAST_ABI_VERSION()
+PEERDIR_FROM_POLICY(
+    ALLOW
+    toloka/analytics/programs/yql_parser
+)
 
 END()
 

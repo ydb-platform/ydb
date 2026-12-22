@@ -12,6 +12,7 @@
 #include <ydb/core/base/path.h>
 #include <ydb/core/persqueue/pqtablet/common/event_helpers.h>
 #include <ydb/core/persqueue/public/pqdata_transaction_compat.h>
+#include <ydb/core/persqueue/public/write_sessions_quoter/quoter.h>
 #include <ydb/core/persqueue/pqtablet/common/logging.h>
 #include <ydb/core/persqueue/pqtablet/common/tracing_support.h>
 #include <ydb/core/persqueue/pqtablet/partition/autopartitioning_manager.h>
@@ -134,6 +135,7 @@ static const ui32 MAX_WRITE_CYCLE_SIZE = 16_MB;
 
 TEvPQ::TMessageGroupsPtr CreateExplicitMessageGroups(const NKikimrPQ::TBootstrapConfig& bootstrapCfg,
                                                      const NKikimrPQ::TPartitions& partitionsData,
+                                                     const NKikimrPQ::TPQTabletConfig& tabletConfig,
                                                      const TPartitionGraph& graph,
                                                      ui32 partitionId);
 
@@ -178,6 +180,18 @@ bool SeqnoViolation(TMaybe<i16> lastEpoch, ui64 lastSeqNo, TMaybe<i16> messageEp
     return messageSeqNo <= lastSeqNo;
 }
 
+TDuration TPartition::GetOffsetsSnapshotSendInterval(const TActorContext& ctx) const {
+    const auto& featureFlags = AppData(ctx)->FeatureFlags;
+    bool isTopicMutateDisabled = featureFlags.GetEnableSourceTopicMutateRestricted() ||
+        !featureFlags.GetEnableClientModifications() ||
+        Config.GetWriteMode() == NKikimrPQ::TPQTabletConfig::WRITE_PROHIBITED ||
+        Config.GetWriteMode() == NKikimrPQ::TPQTabletConfig::WRITE_UNAVAILABLE;
+
+    return isTopicMutateDisabled ?
+        TDuration::Seconds(1) :
+        TDuration::Seconds(30);
+}
+
 bool TPartition::LastOffsetHasBeenCommited(const TUserInfoBase& userInfo) const {
     return !IsActive() &&
         (static_cast<ui64>(std::max<i64>(userInfo.Offset, 0)) == GetEndOffset() ||
@@ -196,7 +210,7 @@ const TString& TPartition::TopicName() const {
     return TopicConverter->GetClientsideName();
 }
 
-TString TPartition::LogPrefix() const {
+TStructuredMessage TPartition::BuildLogPrefix() const {
     TString state;
     if (CurrentStateFunc() == &TThis::StateInit) {
         state = "StateInit";
@@ -205,11 +219,13 @@ TString TPartition::LogPrefix() const {
     } else {
         state = "Unknown";
     }
-    return TStringBuilder() << "[Partition][" << Partition << "][" << state << "] ";
+    return YDB_LOG_CREATE_MESSAGE(
+        {"partition", Partition.ToString()},
+        {"actorState", state});
 }
 
-const TString& TPartition::GetLogPrefix() const {
-    TMaybe<TString>* logPrefix = &UnknownLogPrefix;
+const TStructuredMessage& TPartition::GetLogPrefix() const {
+    TMaybe<TStructuredMessage>* logPrefix = &UnknownLogPrefix;
     if (CurrentStateFunc() == &TThis::StateInit) {
         logPrefix = &InitLogPrefix;
     } else if (CurrentStateFunc() == &TThis::StateIdle) {
@@ -217,7 +233,7 @@ const TString& TPartition::GetLogPrefix() const {
     }
 
     if (!logPrefix->Defined()) {
-        *logPrefix = LogPrefix();
+        *logPrefix = BuildLogPrefix();
     }
 
     return *(*logPrefix);
@@ -383,6 +399,8 @@ TPartition::TPartition(ui64 tabletId, const TPartitionId& partition, const TActo
     , NumChannels(numChannels)
     , WriteBufferIsFullCounter(nullptr)
     , WriteLagMs(TDuration::Minutes(1), 100)
+    , WriteInitThrottledMs(TDuration::Minutes(1), 100)
+    , WriteInitSessions(TDuration::Seconds(1), 1000)
     , LastEmittedHeartbeat(TRowVersion::Min())
     , LastEmittedSchemaChange(TRowVersion::Min())
     , SamplingControl(samplingControl)
@@ -583,7 +601,8 @@ bool TPartition::CleanUpBlobsInEncoder(TPartitionBlobEncoder& encoder, bool isCo
                 return false;
             }
         } else {
-            PQ_ENSURE(nextKey)("topic", TopicName());
+            PQ_ENSURE(nextKey,
+                {"topic", TopicName()});
             if (ImportantConsumersNeedToKeepCurrentKey(firstKey, *nextKey, now)) {
                 return false;
             }
@@ -729,7 +748,8 @@ void TPartition::HandleWakeup(const TActorContext& ctx) {
 
     AutopartitioningManager->CleanUp();
 
-    if (AppData()->FeatureFlags.GetEnableTopicRetentionDeleteLastBlob()) {
+    // HandlePendingRequests does not run retention while the database is out of space.
+    if (AppData()->FeatureFlags.GetEnableTopicRetentionDeleteLastBlob() || WaitingForSubDomainQuota()) {
         ProcessTxsAndUserActs(ctx);
     }
 }
@@ -742,6 +762,7 @@ void TPartition::AddMetaKey(TEvKeyValue::TEvRequest* request) {
     NKikimrPQ::TPartitionMeta meta;
     meta.SetStartOffset(GetStartOffset());
     meta.SetEndOffset(GetEndOffset());
+    meta.SetMirroredOffset(BlobEncoder.MirroredOffset);
     meta.SetSubDomainOutOfSpace(SubDomainOutOfSpace);
     meta.SetEndWriteTimestamp(PendingWriteTimestamp.MilliSeconds());
     meta.SetNextMessageIdDeduplicatorWAL(MessageIdDeduplicator.NextMessageIdDeduplicatorWAL);
@@ -773,9 +794,10 @@ bool TPartition::CleanUp(TEvKeyValue::TEvRequest* request, const TActorContext& 
 
     bool haveChanges = CleanUpBlobs(request, ctx);
 
-    YDB_LOG_TRACE_COMP(Service, "Have items to delete old stuff",
-        {"logPrefix", NPQ_LOG_PREFIX},
-        {"recordCmdDeleteRangeSize", request->Record.CmdDeleteRangeSize()});
+    LOG_T(
+        "Have items to delete old stuff",
+        {"recordCmdDeleteRangeSize", request->Record.CmdDeleteRangeSize()}
+    );
 
     haveChanges |= SourceIdStorage.DropOldSourceIds(request, ctx.Now(), GetStartOffset(), Partition,
                                                     Config.GetPartitionConfig());
@@ -783,10 +805,12 @@ bool TPartition::CleanUp(TEvKeyValue::TEvRequest* request, const TActorContext& 
         SourceIdStorage.MarkOwnersForDeletedSourceId(Owners);
     }
 
-    YDB_LOG_TRACE_COMP(Service, "Have items to delete all stuff. Delete command",
-        {"logPrefix", NPQ_LOG_PREFIX},
+    LOG_T(
+        "Have items to delete all stuff. Delete command",
         {"recordCmdDeleteRangeSize", request->Record.CmdDeleteRangeSize()},
-        {"toString", request->ToString()});
+            {"toString",
+        request->ToString()}
+    );
 
     return haveChanges;
 }
@@ -984,6 +1008,14 @@ void TPartition::DestroyActor(const TActorContext& ctx)
     Die(ctx);
 }
 
+void TPartition::PassAway() {
+    if (WriteSessionsQuoterNotified) {
+        Send(MakeWriteSessionsQuoterId(), new TEvWriteSessionsQuoter::TEvRemove(
+            Config.GetYdbDatabasePath(), TopicName(), Partition.OriginalPartitionId, TabletGeneration));
+    }
+    TBaseTabletActor<TPartition>::PassAway();
+}
+
 void TPartition::Handle(TEvents::TEvPoisonPill::TPtr&, const TActorContext& ctx)
 {
     DestroyActor(ctx);
@@ -994,6 +1026,13 @@ bool CheckDiskStatus(const TStorageStatusFlags status) {
 }
 
 void TPartition::InitComplete(const TActorContext& ctx) {
+    if (GetStartOffset() == GetEndOffset() && GetMirroredOffset() > GetEndOffset()
+        && BlobEncoder.IsEmpty() && CompactionBlobEncoder.IsEmpty()) {
+        // Restore the position of an empty mirror before starting consumers and the mirrorer.
+        BlobEncoder.StartOffset = BlobEncoder.EndOffset = BlobEncoder.MirroredOffset;
+        BlobEncoder.Head.Offset = BlobEncoder.NewHead.Offset = BlobEncoder.MirroredOffset;
+    }
+
     if (BlobEncoder.StartOffset == BlobEncoder.EndOffset && BlobEncoder.EndOffset == 0) {
         for (auto&& [user, info] : UsersInfoStorage->ViewAll()) {
             if (info.Offset > 0 && BlobEncoder.StartOffset < (ui64)info.Offset) {
@@ -1002,12 +1041,11 @@ void TPartition::InitComplete(const TActorContext& ctx) {
         }
     }
 
-    YDB_LOG_INFO_COMP(Service, "Init complete for topic partition generation",
-        {"logPrefix", NPQ_LOG_PREFIX},
+    LOG_I(
+        "Init complete for topic partition generation",
         {"topicName", TopicName()},
-        {"partition", Partition},
-        {"tabletGeneration", TabletGeneration},
-        {"selfId", ctx.SelfID});
+        {"tabletGeneration", TabletGeneration}
+    );
 
     TStringBuilder ss;
     ss << "SYNC INIT topic " << TopicName() << " partitition " << Partition
@@ -1027,9 +1065,10 @@ void TPartition::InitComplete(const TActorContext& ctx) {
     for (const auto& h : BlobEncoder.HeadKeys) {
         ss << "SYNC INIT HEAD KEY: " << h.Key.ToString() << " size " << h.Size << "\n";
     }
-    YDB_LOG_DEBUG_COMP(Service, "SYNC INIT",
-        {"logPrefix", NPQ_LOG_PREFIX},
-        {"ss", ss});
+    LOG_D(
+        "SYNC INIT",
+        {"ss", ss}
+    );
 
     CompactionBlobEncoder.CheckHeadConsistency(CompactLevelBorder, TotalLevels, TotalMaxCount);
 
@@ -1050,14 +1089,14 @@ void TPartition::InitComplete(const TActorContext& ctx) {
     ctx.Send(TabletActorId, new TEvPQ::TEvInitComplete(Partition));
 
     for (const auto& s : SourceIdStorage.GetInMemorySourceIds()) {
-        YDB_LOG_DEBUG_COMP(Service, "Init complete for topic",
-            {"logPrefix", NPQ_LOG_PREFIX},
+        LOG_D(
+            "Init complete for topic",
             {"topicName", TopicName()},
-            {"partition", Partition},
             {"sourceId", s.first},
             {"seqNo", s.second.SeqNo},
             {"offset", s.second.Offset},
-            {"maxOffset", GetEndOffset()});
+            {"maxOffset", GetEndOffset()}
+        );
     }
     ProcessHasDataRequests(ctx);
 
@@ -1095,6 +1134,7 @@ void TPartition::InitComplete(const TActorContext& ctx) {
     }
 
     ProcessMLPPendingEvents();
+    ProcessResetOffsetPendingEvents();
 
     ReportCounters(ctx, true);
 }
@@ -1159,19 +1199,34 @@ TConsumerSnapshot TPartition::CreateSnapshot(TUserInfo& userInfo) const {
     if (readOffset >= static_cast<i64>(GetEndOffset())) {
         result.LastReadMessage.CreateTimestamp = now;
         result.LastReadMessage.WriteTimestamp = now;
-    } else if (userInfo.ReadOffset == -1) {
-        result.LastReadMessage = result.LastCommittedMessage;
-    } else if (userInfo.ReadWriteTimestamp) {
-        result.LastReadMessage.CreateTimestamp = userInfo.ReadCreateTimestamp;
-        result.LastReadMessage.WriteTimestamp = userInfo.ReadWriteTimestamp;
-    } else {
-        auto timestamp = GetWriteTimeEstimate(readOffset);
+    } else if (userInfo.ReadOffset == -1 || !userInfo.ReadWriteTimestamp) {
+        // No read since restart, or no cached read timestamps: readOffset is
+        // the first UNREAD message, estimate by its own write time.
+        auto timestamp = GetWriteTimeEstimate(readOffset, /*firstUnreadMessage=*/true);
+        if (timestamp == TInstant::Zero()) {
+            // No record for this offset (keyless gap): fall back to the
+            // committed message estimate, as callers expect a real write time.
+            timestamp = result.LastCommittedMessage.WriteTimestamp;
+            if (timestamp == TInstant::Zero()) {
+                // The committed estimate is unknown too (e.g. emptied
+                // partition): report "now" so the unsigned ReadLag below
+                // does not wrap to an epoch-scale value.
+                timestamp = now;
+            }
+        }
         result.LastReadMessage.CreateTimestamp = timestamp;
         result.LastReadMessage.WriteTimestamp = timestamp;
+    } else {
+        result.LastReadMessage.CreateTimestamp = userInfo.ReadCreateTimestamp;
+        result.LastReadMessage.WriteTimestamp = userInfo.ReadWriteTimestamp;
     }
 
     if (readOffset < (i64)GetEndOffset()) {
-        result.ReadLag = result.LastReadTimestamp - result.LastReadMessage.WriteTimestamp;
+        // The first unread message may be written after the last read
+        // activity: clamp so the unsigned lag does not wrap around.
+        result.ReadLag = result.LastReadTimestamp > result.LastReadMessage.WriteTimestamp
+            ? result.LastReadTimestamp - result.LastReadMessage.WriteTimestamp
+            : TDuration::Zero();
     }
     result.CommitedLag = now - result.LastCommittedMessage.WriteTimestamp;
     result.TotalLag = TDuration::MilliSeconds(userInfo.GetWriteLagMs()) + result.ReadLag + (now - result.LastReadTimestamp);
@@ -1349,12 +1404,13 @@ void TPartition::Handle(TEvPQ::TEvPartitionStatus::TPtr& ev, const TActorContext
 
         *result.MutableErrors() = {Errors.begin(), Errors.end()};
 
-        YDB_LOG_DEBUG_COMP(Service, "Topic PartitionStatus PartitionConfig",
-            {"logPrefix", NPQ_LOG_PREFIX},
+        LOG_D(
+            "Topic PartitionStatus PartitionConfig",
             {"partitionSize", result.GetPartitionSize()},
             {"usedReserveSize", result.GetUsedReserveSize()},
             {"reserveSize", ReserveSize()},
-            {"configPartitionConfig", Config.GetPartitionConfig()});
+            {"configPartitionConfig", Config.GetPartitionConfig()}
+        );
     }
 
     UpdateCounters(ctx);
@@ -1414,23 +1470,28 @@ void TPartition::Handle(TEvPQ::TEvPartitionScaleStatusChanged::TPtr& ev, const T
     const NKikimrPQ::TEvPartitionScaleStatusChanged& record = ev->Get()->Record;
     if (mirroredPartition) {
         if (record.HasParticipatingPartitions()) [[likely]] {
-            YDB_LOG_INFO_COMP(Service, "Got split-merge event",
-                {"logPrefix", NPQ_LOG_PREFIX},
-                {"fromMirrorer", ev->ToString()});
+            LOG_I(
+                "Got split-merge event",
+                {"fromMirrorer", ev->ToString()}
+            );
 
             ScaleStatus = record.GetScaleStatus();
             PartitionScaleParticipants.ConstructInPlace();
             PartitionScaleParticipants->CopyFrom(record.GetParticipatingPartitions());
+            // Periodic status reports must carry the same boundary as the initial notification.
+            SplitBoundary = record.HasSplitBoundary() ? MakeMaybe(record.GetSplitBoundary()) : Nothing();
             ctx.Send(TabletActorId, ev->Release());
         } else {
-            YDB_LOG_WARN_COMP(Service, "Ignoring split-merge event from the mirrorer because it does not have participating partitions",
-                {"logPrefix", NPQ_LOG_PREFIX},
-                {"info", ev->ToString()});
+            LOG_W(
+                "Ignoring split-merge event from the mirrorer because it does not have participating partitions",
+                {"info", ev->ToString()}
+            );
         }
     } else {
-        YDB_LOG_WARN_COMP(Service, "Ignoring split-merge event because mirroring is",
-            {"logPrefix", NPQ_LOG_PREFIX},
-            {"disabled", ev->ToString()});
+        LOG_W(
+            "Ignoring split-merge event because mirroring is",
+            {"disabled", ev->ToString()}
+        );
     }
 }
 
@@ -1482,7 +1543,7 @@ void TPartition::LogAndCollectError(const NKikimrPQ::TStatusResponse::TErrorMess
         Errors.pop_front();
     }
     Errors.push_back(error);
-    YDB_LOG_ERROR_CTX_COMP(ctx, error.GetService(), error.GetMessage());
+    YDB_LOG_ERROR_CTX_COMP(ctx, error.GetService(), error.GetMessage(), NPQ_LOG_PREFIX);
 }
 
 void TPartition::LogAndCollectError(NKikimrServices::EServiceKikimr service, const TString& msg, const TActorContext& ctx) {
@@ -1499,14 +1560,19 @@ const TPartitionBlobEncoder& TPartition::GetBlobEncoder(ui64 offset) const
         offset = BlobEncoder.StartOffset;
     }
 
-    if (BlobEncoder.DataKeysBody.empty()) {
-        return CompactionBlobEncoder;
+    // Fast-write body may be empty after compaction while HeadKeys still hold data.
+    // Falling back to the compacted zone in that case picks an empty container and
+    // crashes GetWriteTimeEstimate (YDBBUGS-824).
+    std::tuple<ui64, ui16> fastWriteStart{Max<ui64>(), 0};
+    if (!BlobEncoder.DataKeysBody.empty()) {
+        const auto& key = BlobEncoder.DataKeysBody.front().Key;
+        fastWriteStart = {key.GetOffset(), key.GetPartNo()};
+    } else if (!BlobEncoder.HeadKeys.empty()) {
+        const auto& key = BlobEncoder.HeadKeys.front().Key;
+        fastWriteStart = {key.GetOffset(), key.GetPartNo()};
     }
 
-    const auto required = std::make_tuple(offset, 0);
-    const auto& key = BlobEncoder.DataKeysBody.front().Key;
-    const auto fastWriteStart = std::make_tuple(key.GetOffset(), key.GetPartNo());
-
+    const auto required = std::make_tuple(offset, ui16(0));
     if (required < fastWriteStart) {
         return CompactionBlobEncoder;
     }
@@ -1516,11 +1582,17 @@ const TPartitionBlobEncoder& TPartition::GetBlobEncoder(ui64 offset) const
 
 const std::deque<TDataKey>& GetContainer(const TPartitionBlobEncoder& zone, ui64 offset)
 {
-    return zone.PositionInBody(offset, 0) ? zone.DataKeysBody : zone.HeadKeys;
+    if (zone.PositionInBody(offset, 0) && !zone.DataKeysBody.empty()) {
+        return zone.DataKeysBody;
+    }
+    if (!zone.HeadKeys.empty()) {
+        return zone.HeadKeys;
+    }
+    return zone.DataKeysBody;
 }
 
 //zero means no such record
-TInstant TPartition::GetWriteTimeEstimate(ui64 offset) const {
+TInstant TPartition::GetWriteTimeEstimate(ui64 offset, bool firstUnreadMessage) const {
     if (offset < GetStartOffset()) {
         offset = GetStartOffset();
     }
@@ -1528,33 +1600,49 @@ TInstant TPartition::GetWriteTimeEstimate(ui64 offset) const {
         return TInstant::Zero();
     }
 
-    const TPartitionBlobEncoder& blobEncoder = GetBlobEncoder(offset);
-    offset = Max(offset, blobEncoder.StartOffset);
-    const std::deque<TDataKey>& container = GetContainer(blobEncoder, offset);
-    PQ_ENSURE(!container.empty())
-        ("offset", offset)
-        ("cz.StartOffset", CompactionBlobEncoder.StartOffset)("cz.EndOffset", CompactionBlobEncoder.EndOffset)
-        ("fwz.StartOffset", BlobEncoder.StartOffset)("fwz.EndOffset", BlobEncoder.EndOffset)
-        ;
+    const TPartitionBlobEncoder* blobEncoder = &GetBlobEncoder(offset);
+    if (blobEncoder->IsEmpty()) {
+        blobEncoder = (blobEncoder == &CompactionBlobEncoder) ? &BlobEncoder : &CompactionBlobEncoder;
+    }
+    offset = Max(offset, blobEncoder->StartOffset);
+    if (blobEncoder->IsEmpty()) {
+        return TInstant::Zero();
+    }
+
+    // Mirroring / retention can leave a hole before the first key while StartOffset
+    // still points at the beginning of the zone. Snap to the first actual blob so
+    // upper_bound has a key at or before the requested offset (YDBBUGS-824).
+    const ui64 firstKeyOffset = !blobEncoder->DataKeysBody.empty()
+        ? blobEncoder->DataKeysBody.front().Key.GetOffset()
+        : blobEncoder->HeadKeys.front().Key.GetOffset();
+    offset = Max(offset, firstKeyOffset);
+    if (offset >= GetEndOffset()) {
+        return TInstant::Zero();
+    }
+
+    const std::deque<TDataKey>& container = GetContainer(*blobEncoder, offset);
+    if (container.empty()) {
+        return TInstant::Zero();
+    }
 
     auto it = std::upper_bound(container.begin(), container.end(), offset,
                     [](const ui64 offset, const TDataKey& p) {
                         return offset < p.Key.GetOffset() ||
                                         offset == p.Key.GetOffset() && p.Key.GetPartNo() > 0;
                     });
-    // Always greater
-    PQ_ENSURE(it != container.begin())
-        ("StartOffset", blobEncoder.StartOffset)("HeadOffset", blobEncoder.Head.Offset)
-        ("offset", offset)
-        ("containter size", container.size())("first-elem", container.front().Key.ToString())
-        ("is-fast-write", blobEncoder.ForFastWrite);
+    if (it == container.begin()) {
+        return it->Timestamp;
+    }
     PQ_ENSURE(it == container.end() ||
                    offset < it->Key.GetOffset() ||
                    it->Key.GetOffset() == offset && it->Key.GetPartNo() > 0);
 
-    --it;
-    if (it != container.begin())
+    // Step back to the requested key: 2 steps for the next-to-commit offset
+    // (last committed message), 1 step for the first unread offset.
+    const ui64 stepsBack = firstUnreadMessage ? 1 : 2;
+    for (ui64 i = 0; i < stepsBack && it != container.begin(); ++i) {
         --it;
+    }
 
     return it->Timestamp;
 }
@@ -1623,10 +1711,11 @@ void TPartition::ProcessPendingEvent(std::unique_ptr<TEvPQ::TEvProposePartitionC
 
 void TPartition::Handle(TEvPQ::TEvProposePartitionConfig::TPtr& ev, const TActorContext& ctx)
 {
-    YDB_LOG_DEBUG_COMP(Service, "Handle TEvPQ::TEvProposePartitionConfig Step TxId",
-        {"logPrefix", NPQ_LOG_PREFIX},
+    LOG_D(
+        "Handle TEvPQ::TEvProposePartitionConfig Step TxId",
         {"step", ev->Get()->Step},
-        {"txId", ev->Get()->TxId});
+            {"txId", ev->Get()->TxId}
+    );
 
     ProcessPendingEvent(ev, ctx);
 }
@@ -1640,51 +1729,46 @@ void TPartition::AddPendingEvent(TAutoPtr<TEventHandle<T>>& ev)
 
 void TPartition::HandleOnInit(TEvPQ::TEvTxCalcPredicate::TPtr& ev, const TActorContext&)
 {
-    YDB_LOG_DEBUG_COMP(Service, "HandleOnInit TEvPQ::TEvTxCalcPredicate",
-        {"logPrefix", NPQ_LOG_PREFIX});
+    LOG_D("HandleOnInit TEvPQ::TEvTxCalcPredicate");
 
     AddPendingEvent(ev);
 }
 
 void TPartition::HandleOnInit(TEvPQ::TEvTxCommit::TPtr& ev, const TActorContext&)
 {
-    YDB_LOG_DEBUG_COMP(Service, "HandleOnInit TEvPQ::TEvTxCommit",
-        {"logPrefix", NPQ_LOG_PREFIX});
+    LOG_D("HandleOnInit TEvPQ::TEvTxCommit");
 
     AddPendingEvent(ev);
 }
 
 void TPartition::HandleOnInit(TEvPQ::TEvTxRollback::TPtr& ev, const TActorContext&)
 {
-    YDB_LOG_DEBUG_COMP(Service, "HandleOnInit TEvPQ::TEvTxRollback",
-        {"logPrefix", NPQ_LOG_PREFIX});
+    LOG_D("HandleOnInit TEvPQ::TEvTxRollback");
 
     AddPendingEvent(ev);
 }
 
 void TPartition::HandleOnInit(TEvPQ::TEvProposePartitionConfig::TPtr& ev, const TActorContext&)
 {
-    YDB_LOG_DEBUG_COMP(Service, "HandleOnInit TEvPQ::TEvProposePartitionConfig",
-        {"logPrefix", NPQ_LOG_PREFIX});
+    LOG_D("HandleOnInit TEvPQ::TEvProposePartitionConfig");
 
     AddPendingEvent(ev);
 }
 
 void TPartition::HandleOnInit(TEvPQ::TEvGetWriteInfoRequest::TPtr& ev, const TActorContext& /* ctx */)
 {
-    YDB_LOG_DEBUG_COMP(Service, "HandleOnInit TEvPQ::TEvGetWriteInfoRequest",
-        {"logPrefix", NPQ_LOG_PREFIX});
+    LOG_D("HandleOnInit TEvPQ::TEvGetWriteInfoRequest");
 
     PQ_ENSURE(IsSupportive());
 
+    StopCompaction = true;
     ev->Get()->OriginalPartition = ev->Sender;
     AddPendingEvent(ev);
 }
 
 void TPartition::HandleOnInit(TEvPQ::TEvGetWriteInfoResponse::TPtr& ev, const TActorContext& /* ctx */)
 {
-    YDB_LOG_DEBUG_COMP(Service, "HandleOnInit TEvPQ::TEvGetWriteInfoResponse",
-        {"logPrefix", NPQ_LOG_PREFIX});
+    LOG_D("HandleOnInit TEvPQ::TEvGetWriteInfoResponse");
 
     PQ_ENSURE(!IsSupportive());
 
@@ -1693,8 +1777,7 @@ void TPartition::HandleOnInit(TEvPQ::TEvGetWriteInfoResponse::TPtr& ev, const TA
 
 void TPartition::HandleOnInit(TEvPQ::TEvGetWriteInfoError::TPtr& ev, const TActorContext& /* ctx */)
 {
-    YDB_LOG_DEBUG_COMP(Service, "HandleOnInit TEvPQ::TEvGetWriteInfoError",
-        {"logPrefix", NPQ_LOG_PREFIX});
+    LOG_D("HandleOnInit TEvPQ::TEvGetWriteInfoError");
 
     PQ_ENSURE(!IsSupportive());
 
@@ -1723,10 +1806,11 @@ void TPartition::ProcessPendingEvent(std::unique_ptr<TEvPQ::TEvTxCalcPredicate> 
 
 void TPartition::Handle(TEvPQ::TEvTxCalcPredicate::TPtr& ev, const TActorContext& ctx)
 {
-    YDB_LOG_DEBUG_COMP(Service, "Handle TEvPQ::TEvTxCalcPredicate Step TxId",
-        {"logPrefix", NPQ_LOG_PREFIX},
+    LOG_D(
+        "Handle TEvPQ::TEvTxCalcPredicate Step TxId",
         {"step", ev->Get()->Step},
-        {"txId", ev->Get()->TxId});
+            {"txId", ev->Get()->TxId}
+    );
 
     ev->Get()->Span = NWilson::TSpan(TWilsonTopic::TopicTopLevel,
                                      std::move(ev->TraceId),
@@ -1744,19 +1828,25 @@ void TPartition::ProcessPendingEvent(std::unique_ptr<TEvPQ::TEvTxCommit> ev, con
 {
     if (PlanStep.Defined() && TxId.Defined()) {
         if (GetStepAndTxId(*ev) < GetStepAndTxId(*PlanStep, *TxId)) {
-            YDB_LOG_DEBUG_COMP(Service, "Stale TEvTxCommit: persist tx meta then TEvTxDone Step TxId",
-                {"logPrefix", NPQ_LOG_PREFIX},
+            LOG_D(
+                "Stale TEvTxCommit: persist tx meta then TEvTxDone Step TxId",
                 {"step", ev->Step},
-                {"txId", ev->TxId});
+                            {"txId",
+                ev->TxId}
+            );
             EnqueueStaleTxMetaPersist(std::move(ev), ctx);
             return;
         }
     }
 
-    PQ_ENSURE(!TransactionsInflight.empty())("Step", ev->Step)("TxId",  ev->TxId);
+    PQ_ENSURE(!TransactionsInflight.empty(),
+        {"step", ev->Step},
+        {"txId", ev->TxId});
 
     auto txIter = TransactionsInflight.find(ev->TxId);
-    PQ_ENSURE(!txIter.IsEnd())("Step", ev->Step)("TxId",  ev->TxId);
+    PQ_ENSURE(!txIter.IsEnd(),
+        {"step", ev->Step},
+        {"txId", ev->TxId});
     auto& tx = txIter->second;
 
     PQ_ENSURE(tx->State == ECommitState::Pending);
@@ -1777,10 +1867,11 @@ void TPartition::ProcessPendingEvent(std::unique_ptr<TEvPQ::TEvTxCommit> ev, con
 
 void TPartition::Handle(TEvPQ::TEvTxCommit::TPtr& ev, const TActorContext& ctx)
 {
-    YDB_LOG_DEBUG_COMP(Service, "Handle TEvPQ::TEvTxCommit Step TxId",
-        {"logPrefix", NPQ_LOG_PREFIX},
+    LOG_D(
+        "Handle TEvPQ::TEvTxCommit Step TxId",
         {"step", ev->Get()->Step},
-        {"txId", ev->Get()->TxId});
+            {"txId", ev->Get()->TxId}
+    );
 
     ev->Get()->Span = NWilson::TSpan(TWilsonTopic::TopicTopLevel,
                                      std::move(ev->TraceId),
@@ -1798,10 +1889,12 @@ void TPartition::ProcessPendingEvent(std::unique_ptr<TEvPQ::TEvTxRollback> ev, c
 {
     if (PlanStep.Defined() && TxId.Defined()) {
         if (GetStepAndTxId(*ev) < GetStepAndTxId(*PlanStep, *TxId)) {
-            YDB_LOG_DEBUG_COMP(Service, "Send TEvTxDone (rollback) Step TxId",
-                {"logPrefix", NPQ_LOG_PREFIX},
+            LOG_D(
+                "Send TEvTxDone (rollback) Step TxId",
                 {"step", ev->Step},
-                {"txId", ev->TxId});
+                            {"txId",
+                ev->TxId}
+            );
             ctx.Send(TabletActorId, MakeTxDone(ev->Step, ev->TxId).Release());
             return;
         }
@@ -1831,10 +1924,11 @@ void TPartition::ProcessPendingEvent(std::unique_ptr<TEvPQ::TEvTxRollback> ev, c
 
 void TPartition::Handle(TEvPQ::TEvTxRollback::TPtr& ev, const TActorContext& ctx)
 {
-    YDB_LOG_DEBUG_COMP(Service, "Handle TEvPQ::TEvTxRollback Step TxId",
-        {"logPrefix", NPQ_LOG_PREFIX},
+    LOG_D(
+        "Handle TEvPQ::TEvTxRollback Step TxId",
         {"step", ev->Get()->Step},
-        {"txId", ev->Get()->TxId});
+            {"txId", ev->Get()->TxId}
+    );
 
     ProcessPendingEvent(ev, ctx);
 }
@@ -1846,8 +1940,7 @@ void TPartition::ProcessPendingEvent(std::unique_ptr<TEvPQ::TEvGetWriteInfoReque
     PQ_ENSURE(originalPartition != TActorId());
 
     if (ClosedInternalPartition || WaitingForPreviousBlobQuota() || (CurrentStateFunc() != &TThis::StateIdle)) {
-        YDB_LOG_DEBUG_COMP(Service, "Send TEvPQ::TEvGetWriteInfoError",
-            {"logPrefix", NPQ_LOG_PREFIX});
+        LOG_D("Send TEvPQ::TEvGetWriteInfoError");
         auto* response = new TEvPQ::TEvGetWriteInfoError(Partition.InternalPartitionId,
                                                          "Write info requested while writes are not complete");
         ctx.Send(originalPartition, response);
@@ -1882,14 +1975,12 @@ void TPartition::ProcessPendingEvent(std::unique_ptr<TEvPQ::TEvGetWriteInfoReque
         .PartitioningKeysManagers = std::move(amSnapshot.KeysManagers),
     };
 
-    YDB_LOG_DEBUG_COMP(Service, "Send TEvPQ::TEvGetWriteInfoResponse",
-        {"logPrefix", NPQ_LOG_PREFIX});
+    LOG_D("Send TEvPQ::TEvGetWriteInfoResponse");
     ctx.Send(originalPartition, response);
 }
 
 void TPartition::Handle(TEvPQ::TEvGetWriteInfoRequest::TPtr& ev, const TActorContext& ctx) {
-    YDB_LOG_DEBUG_COMP(Service, "Handle TEvPQ::TEvGetWriteInfoRequest",
-        {"logPrefix", NPQ_LOG_PREFIX});
+    LOG_D("Handle TEvPQ::TEvGetWriteInfoRequest");
 
     ev->Get()->OriginalPartition = ev->Sender;
     ev->Get()->Span = NWilson::TSpan(TWilsonTopic::TopicTopLevel,
@@ -1899,8 +1990,7 @@ void TPartition::Handle(TEvPQ::TEvGetWriteInfoRequest::TPtr& ev, const TActorCon
 
     StopCompaction = true;
     if (CompactionInProgress) {
-        YDB_LOG_DEBUG_COMP(Service, "Event TEvPQ::TEvGetWriteInfoRequest will be processed later",
-            {"logPrefix", NPQ_LOG_PREFIX});
+        LOG_D("Event TEvPQ::TEvGetWriteInfoRequest will be processed later");
         PendingGetWriteInfoRequest.reset(ev->Release().Release());
         return;
     }
@@ -1918,9 +2008,12 @@ void TPartition::WriteInfoResponseHandler(
 
     auto& tx = (*txIter->second);
 
-    YDB_LOG_DEBUG_COMP(NKikimrServices::PQ_TX, "Received TEvGetWriteInfoResponse for TxId",
-        {"logPrefix", LogPrefix()},
-        {"txId", tx.GetTxId()});
+    YDB_LOG_DEBUG_COMP(
+        NKikimrServices::PQ_TX,
+        "Received TEvGetWriteInfoResponse for TxId",
+        NPQ_LOG_PREFIX,
+        {"txId", tx.GetTxId()}
+    );
 
     tx.GetWriteInfoSpan.End();
     tx.GetWriteInfoSpan = {};
@@ -1937,10 +2030,11 @@ void TPartition::WriteInfoResponseHandler(
         using TDeferredPublicationApi = NKikimrPQ::TPartitionOperation::TWriteOp::TDeferredPublicationApi;
         if (tx.DeferredFinalizeOp == TDeferredPublicationApi::Publish
             || tx.DeferredFinalizeOp == TDeferredPublicationApi::Cancel) {
-            YDB_LOG_WARN("Deferred publication finalize failed while getting write info for TxId",
-                {"logPrefix", LogPrefix()},
+            LOG_W(
+                "Deferred publication finalize failed while getting write info for TxId",
                 {"txId", tx.GetTxId()},
-                {"errorMessage", (*err)->Message});
+                {"errorMessage", (*err)->Message}
+            );
         }
         tx.Predicate = false;
         tx.WriteInfoApplied = true;
@@ -1977,43 +2071,53 @@ TPartition::EProcessResult TPartition::ApplyWriteInfoResponse(TTransaction& tx,
     TVector<TString> txSourceIds;
     for (const auto& s : srcIdInfo) {
         if (TxAffectedSourcesIds.contains(s.first)) {
-            YDB_LOG_DEBUG_COMP(NKikimrServices::PQ_TX, "TxAffectedSourcesIds contains SourceId TxId",
-                {"logPrefix", LogPrefix()},
+            YDB_LOG_DEBUG_COMP(
+                NKikimrServices::PQ_TX,
+                "TxAffectedSourcesIds contains SourceId TxId",
+                NPQ_LOG_PREFIX,
                 {"sFirst", s.first},
-                {"txId", tx.GetTxId()});
+                {"txId", tx.GetTxId()}
+            );
             ret = EProcessResult::Blocked;
             break;
         }
         if (isImmediate) {
             txSourceIds.push_back(s.first);
-            YDB_LOG_DEBUG_COMP(Service, "TxId affect SourceId",
-                {"logPrefix", NPQ_LOG_PREFIX},
+            LOG_D(
+                "TxId affect SourceId",
                 {"txId", tx.GetTxId()},
-                {"sFirst", s.first});
+                {"sFirst", s.first}
+            );
         } else {
             if (WriteAffectedSourcesIds.contains(s.first)) {
-                YDB_LOG_DEBUG_COMP(NKikimrServices::PQ_TX, "WriteAffectedSourcesIds contains SourceId TxId",
-                    {"logPrefix", LogPrefix()},
+                YDB_LOG_DEBUG_COMP(
+                    NKikimrServices::PQ_TX,
+                    "WriteAffectedSourcesIds contains SourceId TxId",
+                    NPQ_LOG_PREFIX,
                     {"sFirst", s.first},
-                    {"txId", tx.GetTxId()});
+                    {"txId", tx.GetTxId()}
+                );
                 ret = EProcessResult::Blocked;
                 break;
             }
             txSourceIds.push_back(s.first);
-            YDB_LOG_DEBUG_COMP(Service, "TxId affect SourceId",
-                {"logPrefix", NPQ_LOG_PREFIX},
+            LOG_D(
+                "TxId affect SourceId",
                 {"txId", tx.GetTxId()},
-                {"sFirst", s.first});
+                {"sFirst", s.first}
+            );
         }
 
         if (auto inFlightIter = TxInflightMaxSeqNoPerSourceId.find(s.first); !inFlightIter.IsEnd()) {
             if (SeqnoViolation(inFlightIter->second.KafkaProducerEpoch, inFlightIter->second.SeqNo, s.second.ProducerEpoch, s.second.MinSeqNo)) {
-                YDB_LOG_WARN_COMP(Service, "MinSeqNo violation failure",
-                    {"logPrefix", NPQ_LOG_PREFIX},
+                LOG_W(
+                    "MinSeqNo violation failure",
                     {"txId", tx.GetTxId()},
                     {"sourceId", s.first},
                     {"seqNo", inFlightIter->second.SeqNo},
-                    {"minSeqNo", s.second.MinSeqNo});
+                                    {"minSeqNo",
+                    s.second.MinSeqNo}
+                );
                 tx.Predicate = false;
                 tx.Message = (MakeTxWriteErrorMessage(tx.GetTxId(), TopicName(), Partition, s.first, inFlightIter->second.SeqNo) << "MinSeqNo violation failure. " <<
                               "SeqNo " << s.second.MinSeqNo);
@@ -2024,12 +2128,14 @@ TPartition::EProcessResult TPartition::ApplyWriteInfoResponse(TTransaction& tx,
 
         if (auto existing = knownSourceIds.find(s.first); !existing.IsEnd()) {
             if (SeqnoViolation(existing->second.ProducerEpoch, existing->second.SeqNo, s.second.ProducerEpoch, s.second.MinSeqNo)) {
-                YDB_LOG_WARN_COMP(Service, "MinSeqNo violation failure",
-                    {"logPrefix", NPQ_LOG_PREFIX},
+                LOG_W(
+                    "MinSeqNo violation failure",
                     {"txId", tx.GetTxId()},
                     {"sourceId", s.first},
                     {"seqNo", existing->second.SeqNo},
-                    {"minSeqNo", s.second.MinSeqNo});
+                                    {"minSeqNo",
+                    s.second.MinSeqNo}
+                );
                 tx.Predicate = false;
                 tx.Message = (MakeTxWriteErrorMessage(tx.GetTxId(), TopicName(), Partition, s.first, existing->second.SeqNo) << "MinSeqNo violation failure. " <<
                               "SeqNo " << s.second.MinSeqNo);
@@ -2042,9 +2148,10 @@ TPartition::EProcessResult TPartition::ApplyWriteInfoResponse(TTransaction& tx,
     if (ret == EProcessResult::Continue && tx.Predicate.GetOrElse(true)) {
         using TDeferredPublicationApi = NKikimrPQ::TPartitionOperation::TWriteOp::TDeferredPublicationApi;
         if (tx.DeferredFinalizeOp == TDeferredPublicationApi::Publish && tx.WriteInfo->BodyKeys.empty()) {
-            YDB_LOG_WARN("Deferred publication publish failed: staging is empty for TxId",
-                {"logPrefix", LogPrefix()},
-                {"txId", tx.GetTxId()});
+            LOG_W(
+                "Deferred publication publish failed: staging is empty for TxId",
+                {"txId", tx.GetTxId()}
+            );
             tx.Predicate = false;
             tx.Message = "deferred publication staging is empty";
             tx.WriteInfoApplied = true;
@@ -2072,8 +2179,7 @@ void TPartition::ProcessPendingEvent(std::unique_ptr<TEvPQ::TEvGetWriteInfoRespo
 }
 
 void TPartition::Handle(TEvPQ::TEvGetWriteInfoResponse::TPtr& ev, const TActorContext& ctx) {
-    YDB_LOG_DEBUG_COMP(Service, "Handle TEvPQ::TEvGetWriteInfoResponse",
-        {"logPrefix", NPQ_LOG_PREFIX});
+    LOG_D("Handle TEvPQ::TEvGetWriteInfoResponse");
 
     ev->Get()->SupportivePartition = ev->Sender;
 
@@ -2088,10 +2194,11 @@ void TPartition::ProcessPendingEvent(std::unique_ptr<TEvPQ::TEvGetWriteInfoError
 }
 
 void TPartition::Handle(TEvPQ::TEvGetWriteInfoError::TPtr& ev, const TActorContext& ctx) {
-    YDB_LOG_DEBUG_COMP(Service, "Handle TEvPQ::TEvGetWriteInfoError Cookie Message",
-        {"logPrefix", NPQ_LOG_PREFIX},
+    LOG_D(
+        "Handle TEvPQ::TEvGetWriteInfoError Cookie Message",
         {"cookie", ev->Get()->Cookie},
-        {"message", ev->Get()->Message});
+            {"message", ev->Get()->Message}
+    );
 
     ev->Get()->SupportivePartition = ev->Sender;
 
@@ -2110,14 +2217,20 @@ void TPartition::ReplyToProposeOrPredicate(TSimpleSharedPtr<TTransaction>& tx, b
         PQ_ENSURE(insRes.second);
 
         if ((Now() - tx->WriteInfoResponseTimestamp) >= TDuration::Seconds(1)) {
-            YDB_LOG_DEBUG_COMP(NKikimrServices::PQ_TX, "The long answer to TEvTxCalcPredicate",
-                {"logPrefix", LogPrefix()},
-                {"txId", tx->GetTxId()});
+            YDB_LOG_DEBUG_COMP(
+                NKikimrServices::PQ_TX,
+                "The long answer to TEvTxCalcPredicate",
+                NPQ_LOG_PREFIX,
+                {"txId", tx->GetTxId()}
+            );
         }
 
-        YDB_LOG_DEBUG_COMP(NKikimrServices::PQ_TX, "Send TEvTxCalcPredicateResult",
-            {"logPrefix", LogPrefix()},
-            {"txId", tx->GetTxId()});
+        YDB_LOG_DEBUG_COMP(
+            NKikimrServices::PQ_TX,
+            "Send TEvTxCalcPredicateResult",
+            NPQ_LOG_PREFIX,
+            {"txId", tx->GetTxId()}
+        );
 
         Send(TabletActorId,
              MakeHolder<TEvPQ::TEvTxCalcPredicateResult>(tx->Tx->Step,
@@ -2139,6 +2252,9 @@ void TPartition::ReplyToProposeOrPredicate(TSimpleSharedPtr<TTransaction>& tx, b
                 auto* m = result->Data.AddMessageGroup();
                 m->SetId(id);
                 m->SetSeqNo(v.SeqNo);
+                if (Config.GetSplitByPartitionKey() && v.KeyRange) {
+                    v.KeyRange->Serialize(*m->MutableKeyRange());
+                }
             }
         }
         Send(TabletActorId, result.Release());
@@ -2160,8 +2276,12 @@ void TPartition::Handle(TEvPQ::TEvGetMaxSeqNoRequest::TPtr& ev, const TActorCont
 
         auto info = SourceManager.Get(sourceId);
 
-        PQ_ENSURE(info.Offset <= (ui64)Max<i64>())("description", "Offset is too big")("offset", info.Offset);
-        PQ_ENSURE(info.SeqNo <= (ui64)Max<i64>())("description", "SeqNo is too big")("seqNo", info.SeqNo);
+        PQ_ENSURE(info.Offset <= (ui64)Max<i64>(),
+            {"description", "Offset is too big"},
+            {"offset", info.Offset});
+        PQ_ENSURE(info.SeqNo <= (ui64)Max<i64>(),
+            {"description", "SeqNo is too big"},
+            {"seqNo", info.SeqNo});
 
         protoInfo.SetSeqNo(info.SeqNo);
         protoInfo.SetOffset(info.Offset);
@@ -2230,6 +2350,10 @@ void TPartition::Handle(TEvPQ::TEvBlobResponse::TPtr& ev, const TActorContext& c
             }
         }
         BlobsForCompactionWereRead(response->GetBlobs());
+        return;
+    }
+    if (cookie == ERequestCookie::ReadBlobForResetOffset) {
+        HandleResetOffsetBlobResponse(ev);
         return;
     }
     auto it = ReadInfo.find(cookie);
@@ -2312,12 +2436,12 @@ void TPartition::Handle(TEvPQ::TEvError::TPtr& ev, const TActorContext& ctx) {
     PQ_ENSURE(userInfo->ReadScheduled);
     PQ_ENSURE(ReadingForUser != "");
 
-    YDB_LOG_ERROR_COMP(Service, "Topic partition user readTimeStamp",
-        {"logPrefix", NPQ_LOG_PREFIX},
+    LOG_E(
+        "Topic partition user readTimeStamp",
         {"topicName", TopicName()},
-        {"partition", Partition},
         {"readingForUser", ReadingForUser},
-        {"error", ev->Get()->Error});
+        {"error", ev->Get()->Error}
+    );
 
     UpdateUserInfoTimestamp.push_back(std::make_pair(ReadingForUser, ReadingForUserReadRuleGeneration));
 
@@ -2542,6 +2666,11 @@ bool TPartition::UpdateCounters(const TActorContext& ctx, bool force) {
 
     SET_METRIC(PartitionCountersLabeled, METRIC_WRITE_QUOTA_BYTES, TotalPartitionWriteSpeed);
     SET_METRIC(PartitionCountersLabeled, METRIC_WRITE_QUOTA_MESSAGES, TotalPartitionWriteSpeedInMessages);
+    const ui64 initThrottledMs = WriteInitThrottledMs.Update(now);
+    SET_METRIC(PartitionCountersLabeled, METRIC_WRITE_INIT_THROTTLED_MS, initThrottledMs);
+    const ui64 initSessions = WriteInitSessions.Update(now);
+    SET_METRIC(PartitionCountersLabeled, METRIC_WRITE_INIT_SESSIONS_USAGE, initSessions);
+    SET_METRIC(PartitionCountersLabeled, METRIC_WRITE_INIT_SESSIONS_LIMIT, AppData(ctx)->PQConfig.GetWriteSessionsInitRps());
 
     ui32 id = METRIC_TOTAL_WRITE_SPEED_1;
     for (ui32 i = 0; i < AvgWriteBytes.size(); ++i) {
@@ -2641,7 +2770,8 @@ bool TPartition::UpdateCounters(const TActorContext& ctx, bool force) {
     }
 
     if (PartitionKeyCompactionCounters) {
-        PQ_ENSURE(Compacter)("topic", TopicName());
+        PQ_ENSURE(Compacter,
+            {"topic", TopicName()});
         auto counters = Compacter->GetCounters();
         SET_METRIC(PartitionKeyCompactionCounters, METRIC_UNCOMPACTED_SIZE_MAX, counters.UncompactedSize);
         SET_METRIC(PartitionKeyCompactionCounters, METRIC_UNCOMPACTED_SIZE_SUM, counters.UncompactedSize);
@@ -2701,18 +2831,16 @@ void TPartition::Handle(NQuoterEvents::TEvQuotaUpdated::TPtr& ev, const TActorCo
 }
 
 void TPartition::Handle(TEvKeyValue::TEvResponse::TPtr& ev, const TActorContext& ctx) {
-    YDB_LOG_DEBUG_COMP(Service, "Received TEvKeyValue::TEvResponse",
-        {"logPrefix", NPQ_LOG_PREFIX});
+    LOG_D("Received TEvKeyValue::TEvResponse");
 
     auto& response = ev->Get()->Record;
 
     if (response.HasCookie() && (response.GetCookie() == static_cast<ui64>(ERequestCookie::CompactificationWrite))) {
         PQ_ENSURE(CompacterKvRequestInflight);
         CompacterKvRequestInflight = false;
-        YDB_LOG_DEBUG_COMP(Service, "Topic partition Got compacter KV response, release RW lock",
-            {"logPrefix", NPQ_LOG_PREFIX},
-            {"clientSideName", TopicConverter->GetClientsideName()},
-            {"partition", Partition});
+        LOG_D(
+            "Topic partition Got compacter KV response, release RW lock",
+            {"clientSideName", TopicConverter->GetClientsideName()});
         Send(ReadQuotaTrackerActor, new TEvPQ::TEvReleaseExclusiveLock());
         if (Compacter) {
             Compacter->ProcessResponse(ev);
@@ -2725,11 +2853,11 @@ void TPartition::Handle(TEvKeyValue::TEvResponse::TPtr& ev, const TActorContext&
 
     //check correctness of response
     if (response.GetStatus() != NMsgBusProxy::MSTATUS_OK) {
-        YDB_LOG_ERROR_COMP(Service, "OnWrite topic partition commands are not processed at all",
-            {"logPrefix", NPQ_LOG_PREFIX},
+        LOG_E(
+            "OnWrite topic partition commands are not processed at all",
             {"topicName", TopicName()},
-            {"partition", Partition},
-            {"reason", response.DebugString()});
+            {"reason", response.DebugString()}
+        );
         ctx.Send(TabletActorId, new TEvents::TEvPoisonPill());
         //TODO: if status is DISK IS FULL, is global status MSTATUS_OK? it will be good if it is true
         return;
@@ -2737,10 +2865,9 @@ void TPartition::Handle(TEvKeyValue::TEvResponse::TPtr& ev, const TActorContext&
     if (response.DeleteRangeResultSize()) {
         for (ui32 i = 0; i < response.DeleteRangeResultSize(); ++i) {
             if (response.GetDeleteRangeResult(i).GetStatus() != NKikimrProto::OK) {
-                YDB_LOG_ERROR_COMP(Service, "OnWrite topic partition delete range error",
-                    {"logPrefix", NPQ_LOG_PREFIX},
-                    {"topicName", TopicName()},
-                    {"partition", Partition});
+                LOG_E(
+                    "OnWrite topic partition delete range error",
+                    {"topicName", TopicName()});
                 //TODO: if disk is full, could this be ok? delete must be ok, of course
                 ctx.Send(TabletActorId, new TEvents::TEvPoisonPill());
                 return;
@@ -2752,10 +2879,9 @@ void TPartition::Handle(TEvKeyValue::TEvResponse::TPtr& ev, const TActorContext&
         bool diskIsOk = true;
         for (ui32 i = 0; i < response.WriteResultSize(); ++i) {
             if (response.GetWriteResult(i).GetStatus() != NKikimrProto::OK) {
-                YDB_LOG_ERROR_COMP(Service, "OnWrite topic partition write error",
-                    {"logPrefix", NPQ_LOG_PREFIX},
-                    {"topicName", TopicName()},
-                    {"partition", Partition});
+                LOG_E(
+                    "OnWrite topic partition write error",
+                    {"topicName", TopicName()});
                 ctx.Send(TabletActorId, new TEvents::TEvPoisonPill());
                 return;
             }
@@ -2767,11 +2893,11 @@ void TPartition::Handle(TEvKeyValue::TEvResponse::TPtr& ev, const TActorContext&
     for (ui32 i = 0; i < response.GetStatusResultSize(); ++i) {
         auto& res = response.GetGetStatusResult(i);
         if (res.GetStatus() != NKikimrProto::OK) {
-            YDB_LOG_ERROR_COMP(Service, "OnWrite topic partition are not processed at all, got KV error in CmdGetStatus",
-                {"logPrefix", NPQ_LOG_PREFIX},
+            LOG_E(
+                "OnWrite topic partition are not processed at all, got KV error in CmdGetStatus",
                 {"topicName", TopicName()},
-                {"partition", Partition},
-                {"status", res.GetStatus()});
+                {"status", res.GetStatus()}
+            );
             ctx.Send(TabletActorId, new TEvents::TEvPoisonPill());
             return;
         }
@@ -2808,9 +2934,12 @@ void TPartition::RequestWriteInfoIfRequired(bool skipSrcIdInfo)
     auto tx = std::get<1>(UserActionAndTransactionEvents.back().Event);
     auto supportId = tx->SupportivePartitionActor;
     if (supportId) {
-        YDB_LOG_DEBUG_COMP(NKikimrServices::PQ_TX, "Send TEvGetWriteInfoRequest for TxId",
-            {"logPrefix", LogPrefix()},
-            {"txTxId", tx->GetTxId()});
+        YDB_LOG_DEBUG_COMP(
+            NKikimrServices::PQ_TX,
+            "Send TEvGetWriteInfoRequest for TxId",
+            NPQ_LOG_PREFIX,
+            {"txTxId", tx->GetTxId()}
+        );
         auto* request = new TEvPQ::TEvGetWriteInfoRequest(skipSrcIdInfo);
         using TDeferredPublicationApi = NKikimrPQ::TPartitionOperation::TWriteOp::TDeferredPublicationApi;
         if (tx->DeferredFinalizeOp == TDeferredPublicationApi::Cancel) {
@@ -2877,8 +3006,7 @@ size_t TPartition::GetUserActCount(const TString& consumer) const
 void TPartition::ProcessTxsAndUserActs(const TActorContext&)
 {
     if (KVWriteInProgress) {
-        YDB_LOG_DEBUG_COMP(Service, "Writing. Can't process user action and tx events",
-            {"logPrefix", NPQ_LOG_PREFIX});
+        LOG_D("Writing. Can't process user action and tx events");
         return;
     }
 
@@ -2902,31 +3030,28 @@ void TPartition::ProcessTxsAndUserActs(const TActorContext&)
         return;
     }
 
-    YDB_LOG_DEBUG_COMP(Service, "Process user action and tx events",
-        {"logPrefix", NPQ_LOG_PREFIX});
+    LOG_D("Process user action and tx events");
     ProcessUserActionAndTxEvents();
     DumpTheSizeOfInternalQueues();
     if (!UserActionAndTxPendingWrite.empty()) {
-        YDB_LOG_DEBUG_COMP(Service, "Waiting for the batch to finish",
-            {"logPrefix", NPQ_LOG_PREFIX});
+        LOG_D("Waiting for the batch to finish");
         return;
     }
 
-    YDB_LOG_DEBUG_COMP(Service, "Process user action and tx pending commits",
-        {"logPrefix", NPQ_LOG_PREFIX});
+    LOG_D("Process user action and tx pending commits");
     ProcessUserActionAndTxPendingCommits();
     DumpTheSizeOfInternalQueues();
 
     if (CurrentBatchSize > 0) {
-        YDB_LOG_DEBUG_COMP(Service, "Batch completed",
-            {"logPrefix", NPQ_LOG_PREFIX},
-            {"currentBatchSize", CurrentBatchSize});
+        LOG_D(
+            "Batch completed",
+            {"currentBatchSize", CurrentBatchSize}
+        );
         Send(SelfId(), new TEvPQ::TEvTxBatchComplete(CurrentBatchSize));
     }
     CurrentBatchSize = 0;
 
-    YDB_LOG_DEBUG_COMP(Service, "Try persist",
-        {"logPrefix", NPQ_LOG_PREFIX});
+    LOG_D("Try persist");
     RunPersist();
 }
 
@@ -2965,11 +3090,12 @@ void TPartition::ProcessUserActionAndTxEvents()
 
 void TPartition::DumpTheSizeOfInternalQueues() const
 {
-    YDB_LOG_DEBUG_COMP(Service, "Dump events, pendingCommits, pendingWrites",
-        {"logPrefix", NPQ_LOG_PREFIX},
+    LOG_D(
+        "Dump events, pendingCommits, pendingWrites",
         {"events", UserActionAndTransactionEvents.size()},
         {"pendingCommits", UserActionAndTxPendingCommit.size()},
-        {"pendingWrites", UserActionAndTxPendingWrite.size()});
+        {"pendingWrites", UserActionAndTxPendingWrite.size()}
+    );
 }
 
 TString GetTransactionType(const TTransaction& tx)
@@ -2990,25 +3116,24 @@ TString GetTransactionType(const TTransaction& tx)
 auto TPartition::ProcessUserActionAndTxEvent(TSimpleSharedPtr<TEvPQ::TEvSetClientInfo>& event,
                                              TAffectedSourceIdsAndConsumers& affectedSourceIdsAndConsumers) -> EProcessResult
 {
-    YDB_LOG_DEBUG_COMP(Service, "TPartition::ProcessUserActionAndTxEvent(TEvPQ::TEvSetClientInfo)",
-        {"logPrefix", NPQ_LOG_PREFIX});
+    LOG_D("TPartition::ProcessUserActionAndTxEvent(TEvPQ::TEvSetClientInfo)");
     return PreProcessUserActionOrTransaction(event, affectedSourceIdsAndConsumers);
 }
 
 auto TPartition::ProcessUserActionAndTxEvent(TSimpleSharedPtr<TTransaction>& tx,
                                              TAffectedSourceIdsAndConsumers& affectedSourceIdsAndConsumers) -> EProcessResult
 {
-    YDB_LOG_DEBUG_COMP(Service, "TPartition::ProcessUserActionAndTxEvent",
-        {"logPrefix", NPQ_LOG_PREFIX},
-        {"transactionTypeTx", GetTransactionType(*tx)});
+    LOG_D(
+        "TPartition::ProcessUserActionAndTxEvent",
+        {"transactionTypeTx", GetTransactionType(*tx)}
+    );
     return PreProcessUserActionOrTransaction(tx, affectedSourceIdsAndConsumers);
 }
 
 auto TPartition::ProcessUserActionAndTxEvent(TMessage& msg,
                                              TAffectedSourceIdsAndConsumers& affectedSourceIdsAndConsumers) -> EProcessResult
 {
-    YDB_LOG_DEBUG_COMP(Service, "TPartition::ProcessUserActionAndTxEvent(TMessage)",
-        {"logPrefix", NPQ_LOG_PREFIX});
+    LOG_D("TPartition::ProcessUserActionAndTxEvent(TMessage)");
     return PreProcessUserActionOrTransaction(msg, affectedSourceIdsAndConsumers);
 }
 
@@ -3058,25 +3183,24 @@ void TPartition::ProcessUserActionAndTxPendingCommits() {
 void TPartition::ProcessUserActionAndTxPendingCommit(TSimpleSharedPtr<TEvPQ::TEvSetClientInfo>& event,
                                                      TEvKeyValue::TEvRequest* request)
 {
-    YDB_LOG_DEBUG_COMP(Service, "TPartition::ProcessUserActionAndTxPendingCommit(TEvPQ::TEvSetClientInfo)",
-        {"logPrefix", NPQ_LOG_PREFIX});
+    LOG_D("TPartition::ProcessUserActionAndTxPendingCommit(TEvPQ::TEvSetClientInfo)");
     ExecUserActionOrTransaction(event, request);
 }
 
 void TPartition::ProcessUserActionAndTxPendingCommit(TSimpleSharedPtr<TTransaction>& tx,
                                                      TEvKeyValue::TEvRequest* request)
 {
-    YDB_LOG_DEBUG_COMP(Service, "TPartition::ProcessUserActionAndTxPendingCommit(TTransaction[",
-        {"logPrefix", NPQ_LOG_PREFIX},
-        {"transactionTypeTx", GetTransactionType(*tx)});
+    LOG_D(
+        "TPartition::ProcessUserActionAndTxPendingCommit(TTransaction[",
+        {"transactionTypeTx", GetTransactionType(*tx)}
+    );
     ExecUserActionOrTransaction(tx, request);
 }
 
 void TPartition::ProcessUserActionAndTxPendingCommit(TMessage& msg,
                                                      TEvKeyValue::TEvRequest* request)
 {
-    YDB_LOG_DEBUG_COMP(Service, "TPartition::ProcessUserActionAndTxPendingCommit(TMessage)",
-        {"logPrefix", NPQ_LOG_PREFIX});
+    LOG_D("TPartition::ProcessUserActionAndTxPendingCommit(TMessage)");
     ExecUserActionOrTransaction(msg, request);
 }
 
@@ -3195,8 +3319,10 @@ void TPartition::RunPersist() {
         Compacter->TryCompactionIfPossible();
     }
 
+    UpdatePendingUsersFromReplicationData();
+
     haveChanges |= TryAddDeleteHeadKeysToPersistRequest();
-    haveChanges |= TxIdHasChanged || !AffectedUsers.empty() || ChangeConfig;
+    haveChanges |= TxIdHasChanged || !AffectedUsers.empty() || ChangeConfig || PendingReplicationData.has_value();
 
     if (haveChanges) {
         WriteCycleStartTime = now;
@@ -3216,6 +3342,23 @@ void TPartition::RunPersist() {
         && PersistRequest->Record.CmdRenameSize() == 0;
 
     if (haveChanges || !requestEmpty) {
+        // EndOffset still describes the previous KV state: accepted messages may
+        // already be buffered, including an incomplete multipart message at offset 0.
+        const auto hasNoBufferedMessages = [](const TPartitionBlobEncoder& encoder) {
+            return encoder.IsEmpty()
+                && encoder.Head.GetBatches().empty()
+                && encoder.NewHead.GetBatches().empty()
+                && !encoder.PartitionedBlob.IsInited();
+        };
+        if (GetStartOffset() == GetEndOffset() && GetMirroredOffset() > GetEndOffset()
+            && PendingRequests.empty() && QuotaWaitingRequests.empty()
+            && UserActionAndTransactionEvents.empty() && UserActionAndTxPendingWrite.empty()
+            && WriteInflightSize == 0 && WriteInfosApplied.empty()
+            && hasNoBufferedMessages(BlobEncoder) && hasNoBufferedMessages(CompactionBlobEncoder)) {
+            BlobEncoder.StartOffset = BlobEncoder.EndOffset = GetMirroredOffset();
+            BlobEncoder.Head.Offset = BlobEncoder.NewHead.Offset = GetMirroredOffset();
+        }
+
         AddMessageDeduplicatorKeys(PersistRequest.Get());
         AddMetaKey(PersistRequest.Get());
 
@@ -3329,16 +3472,18 @@ bool TPartition::TryAddDeleteHeadKeysToPersistRequest()
             auto& k = deletedKeys.front();
 
             if (auto lock = k.Lock.lock(); lock) {
-                YDB_LOG_DEBUG_COMP(Service, "Key locked",
-                    {"logPrefix", NPQ_LOG_PREFIX},
-                    {"locked", k.Key});
+                LOG_D(
+                    "Key locked",
+                    {"locked", k.Key}
+                );
                 // key is locked, wait for it to be unlocked
                 break;
             }
 
-            YDB_LOG_DEBUG_COMP(Service, "Key deleted",
-                {"logPrefix", NPQ_LOG_PREFIX},
-                {"deleted", k.Key});
+            LOG_D(
+                "Key deleted",
+                {"deleted", k.Key}
+            );
 
             haveChanges = true;
 
@@ -3426,17 +3571,23 @@ TPartition::EProcessResult TPartition::PreProcessUserActionOrTransaction(TSimple
 
     auto result = EProcessResult::Continue;
     if (t->SupportivePartitionActor && !t->WriteInfo && !t->WriteInfoApplied) { // Pending for write info
-        YDB_LOG_DEBUG_COMP(NKikimrServices::PQ_TX, "The TxId is waiting for TEvGetWriteInfoResponse",
-            {"logPrefix", LogPrefix()},
-            {"tTxId", t->GetTxId()});
+        YDB_LOG_DEBUG_COMP(
+            NKikimrServices::PQ_TX,
+            "The TxId is waiting for TEvGetWriteInfoResponse",
+            NPQ_LOG_PREFIX,
+            {"tTxId", t->GetTxId()}
+        );
         return EProcessResult::NotReady;
     }
     if (t->WriteInfo && !t->WriteInfoApplied) { //Received write info but not applied
         result = ApplyWriteInfoResponse(*t, affectedSourceIdsAndConsumers);
         if (!t->WriteInfoApplied) { // Tried to apply write info but couldn't - TX must be blocked.
-            YDB_LOG_DEBUG_COMP(NKikimrServices::PQ_TX, "The TxId must be blocked",
-                {"logPrefix", LogPrefix()},
-                {"tTxId", t->GetTxId()});
+            YDB_LOG_DEBUG_COMP(
+                NKikimrServices::PQ_TX,
+                "The TxId must be blocked",
+                NPQ_LOG_PREFIX,
+                {"tTxId", t->GetTxId()}
+            );
             PQ_ENSURE(result != EProcessResult::Continue);
             return result;
         }
@@ -3461,8 +3612,7 @@ TPartition::EProcessResult TPartition::PreProcessUserActionOrTransaction(TSimple
         return result;
     } else if (t->ProposeConfig) {
         if (HasPendingCommitsOrPendingWrites()) {
-            YDB_LOG_DEBUG_COMP(Service, "Wait until the operation with the config becomes the first in the queue",
-                {"logPrefix", NPQ_LOG_PREFIX});
+            LOG_D("Wait until the operation with the config becomes the first in the queue");
             return EProcessResult::Blocked;
         }
         t->Predicate = BeginTransactionConfig();
@@ -3476,8 +3626,7 @@ TPartition::EProcessResult TPartition::PreProcessUserActionOrTransaction(TSimple
 
         PQ_ENSURE(!ChangeConfig && !ChangingConfig);
         if (HasPendingCommitsOrPendingWrites()) {
-            YDB_LOG_DEBUG_COMP(Service, "Wait until the operation with the config becomes the first in the queue",
-                {"logPrefix", NPQ_LOG_PREFIX});
+            LOG_D("Wait until the operation with the config becomes the first in the queue");
             return EProcessResult::Blocked;
         }
         ChangingConfig = true;
@@ -3485,7 +3634,11 @@ TPartition::EProcessResult TPartition::PreProcessUserActionOrTransaction(TSimple
         t->State = ECommitState::Committed;
         return EProcessResult::Break;
     }
-    AFL_ENSURE(false)("reason", "unreachable transaction kind")("tablet_id", TabletId)("partition_id", Partition)("topic", TopicName());
+    YDB_LOG_ENSURE(false,
+        {"reason", "unreachable transaction kind"},
+        {"tabletId", TabletId},
+        {"partitionId", Partition},
+        {"topic", TopicName()});
     return result;
 }
 
@@ -3543,7 +3696,8 @@ void TPartition::TryAppendStaleTxMetaWrites()
         return;
     }
 
-    PQ_ENSURE(StaleTxMetaInFlight.empty())("StaleTxMetaInFlight", StaleTxMetaInFlight.size());
+    PQ_ENSURE(StaleTxMetaInFlight.empty(),
+        {"staleTxMetaInFlight", StaleTxMetaInFlight.size()});
 
     while (!StaleTxMetaPending.empty()) {
         auto it = StaleTxMetaPending.begin();
@@ -3601,7 +3755,7 @@ void TPartition::AddCmdWritePersistStaleTxMeta(const TStaleTxMetaEntry& entry)
 
     const auto graph = MakePartitionGraph(*entry.TabletConfig);
     for (const auto& partition : entry.TabletConfig->GetPartitions()) {
-        const auto explicitMessageGroups = CreateExplicitMessageGroups(*entry.BootstrapConfig, *entry.PartitionsData, graph, partition.GetPartitionId());
+        const auto explicitMessageGroups = CreateExplicitMessageGroups(*entry.BootstrapConfig, *entry.PartitionsData, *entry.TabletConfig, graph, partition.GetPartitionId());
 
         TSourceIdWriter sourceIdWriter(ESourceIdFormat::Proto);
         for (const auto& [id, mg] : *explicitMessageGroups) {
@@ -3670,35 +3824,41 @@ TPartition::EProcessResult TPartition::BeginTransactionData(TTransaction& t,
     for (const auto& operation : tx.Operations) {
         const TString& consumer = operation.GetConsumer();
         if (TxAffectedConsumers.contains(consumer)) {
-            YDB_LOG_DEBUG_COMP(NKikimrServices::PQ_TX, "TxAffectedConsumers contains consumer TxId",
-                {"logPrefix", LogPrefix()},
+            YDB_LOG_DEBUG_COMP(
+                NKikimrServices::PQ_TX,
+                "TxAffectedConsumers contains consumer TxId",
+                NPQ_LOG_PREFIX,
                 {"consumer", consumer},
-                {"txId", tx.TxId});
+                {"txId", tx.TxId}
+            );
             return EProcessResult::Blocked;
         }
         if (SetOffsetAffectedConsumers.contains(consumer)) {
-            YDB_LOG_DEBUG_COMP(NKikimrServices::PQ_TX, "SetOffsetAffectedConsumers contains consumer TxId",
-                {"logPrefix", LogPrefix()},
+            YDB_LOG_DEBUG_COMP(
+                NKikimrServices::PQ_TX,
+                "SetOffsetAffectedConsumers contains consumer TxId",
+                NPQ_LOG_PREFIX,
                 {"consumer", consumer},
-                {"txId", tx.TxId});
+                {"txId", tx.TxId}
+            );
             return EProcessResult::Blocked;
         }
 
         if (AffectedUsers.contains(consumer) && !GetPendingUserIfExists(consumer)) {
-            YDB_LOG_WARN_COMP(Service, "Partition Consumer has been removed",
-                {"logPrefix", NPQ_LOG_PREFIX},
-                {"partition", Partition},
-                {"consumer", consumer});
+            LOG_W(
+                "Partition Consumer has been removed",
+                {"consumer", consumer}
+            );
             issueMsg = (MakeTxReadErrorMessage(tx.TxId, TopicName(), Partition, consumer) << "Consumer has been removed");
             result = false;
             break;
         }
 
         if (!UsersInfoStorage->GetIfExists(consumer)) {
-            YDB_LOG_WARN_COMP(Service, "Partition Unknown consumer",
-                {"logPrefix", NPQ_LOG_PREFIX},
-                {"partition", Partition},
-                {"consumer", consumer});
+            LOG_W(
+                "Partition Unknown consumer",
+                {"consumer", consumer}
+            );
             issueMsg = (MakeTxReadErrorMessage(tx.TxId, TopicName(), Partition, consumer) << "Unknown consumer");
             result = false;
             break;
@@ -3713,12 +3873,12 @@ TPartition::EProcessResult TPartition::BeginTransactionData(TTransaction& t,
             }
         } else if (!operation.GetReadSessionId().empty() && operation.GetReadSessionId() != userInfo.Session) {
             if (IsActive() || operation.GetCommitOffsetsEnd() < GetEndOffset() || userInfo.Offset != i64(GetEndOffset())) {
-                YDB_LOG_WARN_COMP(Service, "Partition Consumer Bad request (session already dead) RequestSessionId CurrentSessionId",
-                    {"logPrefix", NPQ_LOG_PREFIX},
-                    {"partition", Partition},
+                LOG_W(
+                    "Partition Consumer Bad request (session already dead) RequestSessionId CurrentSessionId",
                     {"consumer", consumer},
                     {"operationReadSessionId", operation.GetReadSessionId()},
-                    {"userInfoSession", userInfo.Session});
+                    {"userInfoSession", userInfo.Session}
+                );
                 issueMsg = (MakeTxReadErrorMessage(tx.TxId, TopicName(), Partition, consumer) << "Session already dead. " <<
                             "Request session id '" << operation.GetReadSessionId() << "'" <<
                             ", current session id '" << userInfo.Session << "'");
@@ -3726,45 +3886,45 @@ TPartition::EProcessResult TPartition::BeginTransactionData(TTransaction& t,
             }
         } else {
             if (!operation.GetForceCommit() && operation.GetCommitOffsetsBegin() > operation.GetCommitOffsetsEnd()) {
-                YDB_LOG_WARN_COMP(Service, "Partition Consumer Bad request (invalid range) Begin End",
-                    {"logPrefix", NPQ_LOG_PREFIX},
-                    {"partition", Partition},
+                LOG_W(
+                    "Partition Consumer Bad request (invalid range) Begin End",
                     {"consumer", consumer},
                     {"operationCommitOffsetsBegin", operation.GetCommitOffsetsBegin()},
-                    {"operationCommitOffsetsEnd", operation.GetCommitOffsetsEnd()});
+                    {"operationCommitOffsetsEnd", operation.GetCommitOffsetsEnd()}
+                );
                 issueMsg = (MakeTxReadErrorMessage(tx.TxId, TopicName(), Partition, consumer) << "Invalid range. " <<
                             "Range begin " << operation.GetCommitOffsetsBegin() <<
                             ", range end " << operation.GetCommitOffsetsEnd());
                 result = false;
             } else if (!operation.GetForceCommit() && userInfo.Offset != (i64)operation.GetCommitOffsetsBegin()) {
-                YDB_LOG_WARN_COMP(Service, "Partition Consumer Bad request (gap) Offset Begin",
-                    {"logPrefix", NPQ_LOG_PREFIX},
-                    {"partition", Partition},
+                LOG_W(
+                    "Partition Consumer Bad request (gap) Offset Begin",
                     {"consumer", consumer},
                     {"userInfoOffset", userInfo.Offset},
-                    {"operationCommitOffsetsBegin", operation.GetCommitOffsetsBegin()});
+                    {"operationCommitOffsetsBegin", operation.GetCommitOffsetsBegin()}
+                );
                 issueMsg = (MakeTxReadErrorMessage(tx.TxId, TopicName(), Partition, consumer) << "Gap. " <<
                             "Offset " << userInfo.Offset <<
                             ", range begin " << operation.GetCommitOffsetsBegin());
                 result = false;
             } else if (!operation.GetForceCommit() && operation.GetCommitOffsetsEnd() > GetEndOffset()) {
-                YDB_LOG_WARN_COMP(Service, "Partition Consumer Bad request (behind the last offset) EndOffset End",
-                    {"logPrefix", NPQ_LOG_PREFIX},
-                    {"partition", Partition},
+                LOG_W(
+                    "Partition Consumer Bad request (behind the last offset) EndOffset End",
                     {"consumer", consumer},
                     {"endOffset", GetEndOffset()},
-                    {"operationCommitOffsetsEnd", operation.GetCommitOffsetsEnd()});
+                    {"operationCommitOffsetsEnd", operation.GetCommitOffsetsEnd()}
+                );
                 issueMsg = (MakeTxReadErrorMessage(tx.TxId, TopicName(), Partition, consumer) << "Behind the last offset. " <<
                             "Partition end offset " << GetEndOffset() <<
                             ", range end " << operation.GetCommitOffsetsBegin());
                 result = false;
             } else if (IsCommitOffsetForbiddenForMLPConsumer(consumer, false)) {
-                YDB_LOG_WARN_COMP(Service, "Partition Consumer Bad request (changing commit offset for MLP consumer) EndOffset End",
-                    {"logPrefix", NPQ_LOG_PREFIX},
-                    {"partition", Partition},
+                LOG_W(
+                    "Partition Consumer Bad request (changing commit offset for MLP consumer) EndOffset End",
                     {"consumer", consumer},
                     {"endOffset", GetEndOffset()},
-                    {"operationCommitOffsetsEnd", operation.GetCommitOffsetsEnd()});
+                    {"operationCommitOffsetsEnd", operation.GetCommitOffsetsEnd()}
+                );
                 issueMsg = (MakeTxReadErrorMessage(tx.TxId, TopicName(), Partition, consumer) << "Commit offset for MLP consumer.");
                 result = false;
             }
@@ -3776,10 +3936,13 @@ TPartition::EProcessResult TPartition::BeginTransactionData(TTransaction& t,
                 break;
             }
             consumers.push_back(consumer);
-            YDB_LOG_DEBUG_COMP(NKikimrServices::PQ_TX, "TxId affect consumer",
-                {"logPrefix", LogPrefix()},
+            YDB_LOG_DEBUG_COMP(
+                NKikimrServices::PQ_TX,
+                "TxId affect consumer",
+                NPQ_LOG_PREFIX,
                 {"txId", tx.TxId},
-                {"consumer", consumer});
+                {"consumer", consumer}
+            );
         }
     }
 
@@ -3798,9 +3961,10 @@ bool TPartition::BeginTransactionConfig()
 
 void TPartition::CommitWriteOperations(TTransaction& t)
 {
-    YDB_LOG_DEBUG_COMP(Service, "TPartition::CommitWriteOperations",
-        {"logPrefix", NPQ_LOG_PREFIX},
-        {"txId", t.GetTxId()});
+    LOG_D(
+        "TPartition::CommitWriteOperations",
+        {"txId", t.GetTxId()}
+    );
 
     PQ_ENSURE(PersistRequest);
     PQ_ENSURE(!BlobEncoder.PartitionedBlob.IsInited());
@@ -3836,19 +4000,20 @@ void TPartition::CommitWriteOperations(TTransaction& t)
             HaveWriteMsg = true;
         }
 
-        YDB_LOG_DEBUG_COMP(Service, "Dump Head, NewHead",
-            {"logPrefix", NPQ_LOG_PREFIX},
+        LOG_D(
+            "Dump Head, NewHead",
             {"head", BlobEncoder.Head},
-            {"newHead", BlobEncoder.NewHead});
+            {"newHead", BlobEncoder.NewHead}
+        );
 
-        auto oldHeadOffset = BlobEncoder.NewHead.Offset;
+        const auto oldHeadOffset = BlobEncoder.NewHead.Offset;
 
         if (!t.WriteInfo->BodyKeys.empty()) {
             bool needCompactHead =
                 (Parameters->FirstCommitWriteOperations ? BlobEncoder.Head : BlobEncoder.NewHead).PackedSize != 0;
 
             BlobEncoder.NewPartitionedBlob(Partition,
-                                           BlobEncoder.NewHead.Offset,
+                                    BlobEncoder.NewHead.Offset,
                                            "", // SourceId
                                            0,  // SeqNo
                                            0,  // TotalParts
@@ -3941,6 +4106,7 @@ void TPartition::CommitTransaction(TSimpleSharedPtr<TTransaction>& t)
                 userInfo.Generation = 0;
                 userInfo.Step = 0;
                 userInfo.PipeClient = {};
+                userInfo.ReadSessionActor = {};
                 FailStaleSessionReadRequests(operation.GetConsumer(), ActorContext());
             }
         }
@@ -4047,11 +4213,22 @@ void TPartition::OnProcessTxsAndUserActsWriteComplete(const TActorContext& ctx) 
         PendingExplicitMessageGroups.reset();
     }
 
+    bool replicationSessionEstablished = false;
+    TVector<const TUserInfo*> changedUsers;
     for (auto& user : AffectedUsers) {
         if (auto* actual = GetPendingUserIfExists(user)) {
             TUserInfo& userInfo = UsersInfoStorage->GetOrCreate(user, ctx);
-            bool offsetHasChanged = (userInfo.Offset != actual->Offset);
+            const auto previousOffset = userInfo.Offset;
+            if (userInfo.Type == NKikimrPQ::TPQTabletConfig::CONSUMER_TYPE_REPLICATION
+                && !actual->Session.empty() && actual->ReadSessionActor
+                && (userInfo.Session != actual->Session || userInfo.Generation != actual->Generation
+                    || userInfo.Step != actual->Step || userInfo.ReadSessionActor != actual->ReadSessionActor)) {
+                replicationSessionEstablished = true;
+            }
 
+            userInfo.PipeClient = actual->PipeClient;
+            userInfo.ReadSessionActor = actual->ReadSessionActor;
+            userInfo.PartitionSessionId = actual->PartitionSessionId;
             userInfo.Session = actual->Session;
             userInfo.Generation = actual->Generation;
             userInfo.Step = actual->Step;
@@ -4074,6 +4251,7 @@ void TPartition::OnProcessTxsAndUserActsWriteComplete(const TActorContext& ctx) 
                 userInfo.Offset = GetStartOffset();
             }
 
+            const bool offsetHasChanged = userInfo.Offset != previousOffset;
             if (offsetHasChanged && !userInfo.UpdateTimestampFromCache()) {
                 userInfo.ActualTimestamps = false;
                 ReadTimestampForOffset(user, userInfo, ctx);
@@ -4083,6 +4261,9 @@ void TPartition::OnProcessTxsAndUserActsWriteComplete(const TActorContext& ctx) 
 
             if (LastOffsetHasBeenCommited(userInfo)) {
                 SendReadingFinished(user);
+            }
+            if (offsetHasChanged) {
+                changedUsers.push_back(&userInfo);
             }
         } else if (user != CLIENTID_WITHOUT_CONSUMER) {
             // Consumer may already have been removed by an earlier write cycle
@@ -4114,6 +4295,13 @@ void TPartition::OnProcessTxsAndUserActsWriteComplete(const TActorContext& ctx) 
         }
     }
 
+    if (replicationSessionEstablished || ctx.Now() - LastOffsetsSnapshotSentTime > GetOffsetsSnapshotSendInterval(ctx)) {
+        SendDataToReplicationConsumers(ctx);
+        LastOffsetsSnapshotSentTime = ctx.Now();
+    } else if (!changedUsers.empty()) {
+        SendDataToReplicationConsumers(ctx, false, changedUsers);
+    }
+
     ChangeConfigActs.clear();
     AnswerCurrentReplies(ctx);
 
@@ -4134,11 +4322,29 @@ void TPartition::EndChangePartitionConfig(NKikimrPQ::TPQTabletConfig&& config,
                                           NPersQueue::TTopicConverterPtr topicConverter,
                                           const TActorContext& ctx)
 {
-    bool autopartitioningChanged = SplitMergeEnabled(Config) != SplitMergeEnabled(config);
+    const bool autopartitioningChanged = SplitMergeEnabled(Config) != SplitMergeEnabled(config)
+        || MirroringEnabled(Config) != MirroringEnabled(config)
+        || Config.GetSplitByPartitionKey() != config.GetSplitByPartitionKey();
+    const bool metricsWereDisabled = Config.HasMetricsLevel() && Config.GetMetricsLevel() == METRICS_LEVEL_DISABLED;
+    const bool metricsAreDisabled = config.HasMetricsLevel() && config.GetMetricsLevel() == METRICS_LEVEL_DISABLED;
 
     Config = std::move(config);
     PartitionConfig = GetPartitionConfig(Config);
     PartitionGraph = MakePartitionGraph(Config);
+
+    if (!IsActive()) {
+        for (const auto& w : PendingSchemaChangeResponses) {
+            ReplyError(ctx, w.GetCookie(), NPersQueue::NErrorCode::WRITE_ERROR_PARTITION_INACTIVE,
+                TStringBuilder() << "Write to inactive partition " << Partition.OriginalPartitionId);
+        }
+        PendingSchemaChangeResponses.clear();
+    }
+
+    for (const auto& consumer : Config.GetConsumers()) {
+        if (auto* userInfo = UsersInfoStorage->GetIfExists(consumer.GetName())) {
+            userInfo->Type = consumer.GetType();
+        }
+    }
 
     if (explicitMessageGroups) {
         for (const auto& [id, group] : *explicitMessageGroups) {
@@ -4150,6 +4356,15 @@ void TPartition::EndChangePartitionConfig(NKikimrPQ::TPQTabletConfig&& config,
 
     TopicConverter = topicConverter;
     NewPartition = false;
+
+    if (metricsWereDisabled != metricsAreDisabled && AppData(ctx)->Counters) {
+        if (AppData()->PQConfig.GetTopicsAreFirstClassCitizen()) {
+            SetupStreamCounters(ctx);
+        } else {
+            SetupTopicCounters(ctx);
+        }
+        UsersInfoStorage->SetupCounters(ctx);
+    }
 
     PQ_ENSURE(Config.GetPartitionConfig().GetTotalPartitions() > 0);
 
@@ -4165,25 +4380,22 @@ void TPartition::EndChangePartitionConfig(NKikimrPQ::TPQTabletConfig&& config,
     if (!IsSupportive()) {
         Send(WriteQuotaTrackerActor, new TEvPQ::TEvChangePartitionConfig(TopicConverter, Config));
     }
-    TotalPartitionWriteSpeed = config.GetPartitionConfig().GetWriteSpeedInBytesPerSecond();
-    TotalPartitionWriteSpeedInMessages = config.GetPartitionConfig().GetWriteSpeedInMessagesPerSecond();
+    TotalPartitionWriteSpeed = Config.GetPartitionConfig().GetWriteSpeedInBytesPerSecond();
+    TotalPartitionWriteSpeedInMessages = Config.GetPartitionConfig().GetWriteSpeedInMessagesPerSecond();
 
     CreateCompacter();
     InitializeMLPConsumers();
 
     if (MirroringEnabled(Config)) {
         if (Mirrorer) {
-            ctx.Send(Mirrorer->Actor, new TEvPQ::TEvChangePartitionConfig(TopicConverter,
-                                                                          Config));
+            auto event = MakeHolder<TEvPQ::TEvChangePartitionConfig>(TopicConverter, Config);
+            ctx.Send(Mirrorer->Actor, event.Release());
         } else {
             ScaleStatus = NKikimrPQ::EScaleStatus::NORMAL;
             CreateMirrorerActor();
         }
     } else {
-        if (Mirrorer) {
-            ctx.Send(Mirrorer->Actor, new TEvents::TEvPoisonPill());
-            Mirrorer.Reset();
-        }
+        DestroyMirrorer();
     }
 
     if (SendChangeConfigReply) {
@@ -4207,6 +4419,8 @@ void TPartition::EndChangePartitionConfig(NKikimrPQ::TPQTabletConfig&& config,
     MonitoringProjectId = Config.GetMonitoringProjectId();
     SetupDetailedMetrics();
     UsersInfoStorage->SetupDetailedMetrics(ActorContext());
+
+    SendDataToReplicationConsumers(ctx);
 }
 
 
@@ -4242,8 +4456,10 @@ TPartition::EProcessResult TPartition::PreProcessImmediateTx(TTransaction& t,
             continue; //Write operation - handled separately via WriteInfo
         }
 
-        PQ_ENSURE(GetReadCommitOffsetsBegin(operation) <= (ui64)Max<i64>())("Unexpected begin offset", GetReadCommitOffsetsBegin(operation));
-        PQ_ENSURE(GetReadCommitOffsetsEnd(operation) <= (ui64)Max<i64>())("Unexpected end offset", GetReadCommitOffsetsEnd(operation));
+        PQ_ENSURE(GetReadCommitOffsetsBegin(operation) <= (ui64)Max<i64>(),
+            {"unexpectedBeginOffset", GetReadCommitOffsetsBegin(operation)});
+        PQ_ENSURE(GetReadCommitOffsetsEnd(operation) <= (ui64)Max<i64>(),
+            {"unexpectedEndOffset", GetReadCommitOffsetsEnd(operation)});
 
         const TString& user = GetReadConsumer(operation);
         if (TxAffectedConsumers.contains(user)) {
@@ -4303,8 +4519,10 @@ void TPartition::ExecImmediateTx(TTransaction& t)
             continue; //Write operation - handled separately via WriteInfo
         }
 
-        PQ_ENSURE(GetReadCommitOffsetsBegin(operation) <= (ui64)Max<i64>())("Unexpected begin offset", GetReadCommitOffsetsBegin(operation));
-        PQ_ENSURE(GetReadCommitOffsetsEnd(operation) <= (ui64)Max<i64>())("Unexpected end offset", GetReadCommitOffsetsEnd(operation));
+        PQ_ENSURE(GetReadCommitOffsetsBegin(operation) <= (ui64)Max<i64>(),
+            {"unexpectedBeginOffset", GetReadCommitOffsetsBegin(operation)});
+        PQ_ENSURE(GetReadCommitOffsetsEnd(operation) <= (ui64)Max<i64>(),
+            {"unexpectedEndOffset", GetReadCommitOffsetsEnd(operation)});
 
         const TString& user = GetReadConsumer(operation);
         if (!PendingUsersInfo.contains(user) && AffectedUsers.contains(user)) {
@@ -4458,6 +4676,17 @@ TPartition::EProcessResult TPartition::PreProcessUserAct(TEvPQ::TEvSetClientInfo
     return EProcessResult::Continue;
 }
 
+ECumulativeCounters TPartition::UserActCounter(TEvPQ::TEvSetClientInfo::ESetClientInfoType type, bool ok) {
+    switch (type) {
+    case TEvPQ::TEvSetClientInfo::ESCI_CREATE_SESSION:
+        return ok ? COUNTER_PQ_CREATE_SESSION_OK : COUNTER_PQ_CREATE_SESSION_ERROR;
+    case TEvPQ::TEvSetClientInfo::ESCI_DROP_SESSION:
+        return ok ? COUNTER_PQ_DELETE_SESSION_OK : COUNTER_PQ_DELETE_SESSION_ERROR;
+    default:
+        return ok ? COUNTER_PQ_SET_CLIENT_OFFSET_OK : COUNTER_PQ_SET_CLIENT_OFFSET_ERROR;
+    }
+}
+
 void TPartition::CommitUserAct(TEvPQ::TEvSetClientInfo& act) {
     const bool strictCommitOffset = (act.Type == TEvPQ::TEvSetClientInfo::ESCI_OFFSET && act.Strict);
     const TString& user = act.ClientId;
@@ -4470,7 +4699,7 @@ void TPartition::CommitUserAct(TEvPQ::TEvSetClientInfo& act) {
         case TEvPQ::TEvSetClientInfo::ESCI_DROP_READ_RULE:
             return;
         default:
-            ScheduleReplyError(act.Cookie, act.IsInternal,
+            ScheduleReplyError(act,
                                NPersQueue::NErrorCode::WRONG_COOKIE,
                                "request to deleted read rule");
             return;
@@ -4479,11 +4708,11 @@ void TPartition::CommitUserAct(TEvPQ::TEvSetClientInfo& act) {
     auto& userInfo = GetOrCreatePendingUser(user);
 
     if (act.Type == TEvPQ::TEvSetClientInfo::ESCI_DROP_READ_RULE) {
-        YDB_LOG_DEBUG_COMP(Service, "Topic partition user drop request",
-            {"logPrefix", NPQ_LOG_PREFIX},
+        LOG_D(
+            "Topic partition user drop request",
             {"topicName", TopicName()},
-            {"partition", Partition},
-            {"user", user});
+            {"user", user}
+        );
 
         EmulatePostProcessUserAct(act, userInfo, ctx);
 
@@ -4500,6 +4729,8 @@ void TPartition::CommitUserAct(TEvPQ::TEvSetClientInfo& act) {
         auto ts = ui ? GetTime(*ui, userInfo.Offset) : std::make_pair<TInstant, TInstant>(TInstant::Zero(), TInstant::Zero());
 
         userInfo.PipeClient = act.PipeClient;
+        userInfo.ReadSessionActor = act.ReadSessionActor;
+        userInfo.PartitionSessionId = act.PartitionSessionId;
         ScheduleReplyGetClientOffsetOk(act.Cookie,
                                        userInfo.Offset,
                                        ts.first, ts.second, ui->AnyCommits);
@@ -4512,9 +4743,9 @@ void TPartition::CommitUserAct(TEvPQ::TEvSetClientInfo& act) {
             && (act.Type != TEvPQ::TEvSetClientInfo::ESCI_DROP_SESSION || !userInfo.Session.empty()) //but allow DropSession request when session is already dropped - for idempotence
             || (act.ClientId != CLIENTID_WITHOUT_CONSUMER && act.Type == TEvPQ::TEvSetClientInfo::ESCI_CREATE_SESSION && !userInfo.Session.empty()
                  && (act.Generation < userInfo.Generation || act.Generation == userInfo.Generation && act.Step <= userInfo.Step))) { //old generation request
-        TabletCounters.Cumulative()[COUNTER_PQ_SET_CLIENT_OFFSET_ERROR].Increment(1);
+        TabletCounters.Cumulative()[UserActCounter(act.Type, false)].Increment(1);
 
-        ScheduleReplyError(act.Cookie, act.IsInternal,
+        ScheduleReplyError(act,
                            NPersQueue::NErrorCode::WRONG_COOKIE,
                            TStringBuilder() << "set offset in already dead session " << act.SessionId << " actual is " << userInfo.Session);
 
@@ -4522,14 +4753,14 @@ void TPartition::CommitUserAct(TEvPQ::TEvSetClientInfo& act) {
     }
 
     if (act.Type == TEvPQ::TEvSetClientInfo::ESCI_OFFSET && IsCommitOffsetForbiddenForMLPConsumer(act.ClientId, act.MLPRequest)) {
-        ScheduleReplyError(act.Cookie, act.IsInternal,
+        ScheduleReplyError(act,
                            NPersQueue::NErrorCode::BAD_REQUEST,
                            TStringBuilder() << "set offset for consumer is forbidden");
         return;
     }
 
     if (!act.SessionId.empty() && act.Type == TEvPQ::TEvSetClientInfo::ESCI_OFFSET && (i64)act.Offset <= userInfo.Offset) { //this is stale request, answer ok for it
-        ScheduleReplyOk(act.Cookie, act.IsInternal);
+        ScheduleReplyOk(act);
         return;
     }
 
@@ -4545,33 +4776,35 @@ void TPartition::CommitUserAct(TEvPQ::TEvSetClientInfo& act) {
     if (act.Type == TEvPQ::TEvSetClientInfo::ESCI_INIT_READ_RULE) {
         readRuleGeneration = act.ReadRuleGeneration;
         offset = 0;
-        YDB_LOG_DEBUG_COMP(Service, "Topic partition user reinit request with generation",
-            {"logPrefix", NPQ_LOG_PREFIX},
+        LOG_D(
+            "Topic partition user reinit request with generation",
             {"topicName", TopicName()},
-            {"partition", Partition},
             {"actClientId", act.ClientId},
-            {"readRuleGeneration", readRuleGeneration});
+            {"readRuleGeneration", readRuleGeneration}
+        );
     }
 
-    PQ_ENSURE(offset <= (ui64)Max<i64>())("Offset is too big", offset);
+    PQ_ENSURE(offset <= (ui64)Max<i64>(),
+        {"tooBigOffset", offset});
 
-    if (offset > GetEndOffset()) {
+    const ui64 maxOffset = act.ResetOffsetReply ? GetAcceptedEndOffset() : GetEndOffset();
+    if (offset > maxOffset) {
         if (strictCommitOffset) {
             TabletCounters.Cumulative()[COUNTER_PQ_SET_CLIENT_OFFSET_ERROR].Increment(1);
-            ScheduleReplyError(act.Cookie, act.IsInternal,
+            ScheduleReplyError(act,
                             NPersQueue::NErrorCode::SET_OFFSET_ERROR_COMMIT_TO_FUTURE,
-                            TStringBuilder() << "strict commit can't set offset " <<  act.Offset << " to future, consumer " << act.ClientId << ", actual end offset is " << GetEndOffset());
+                            TStringBuilder() << "strict commit can't set offset " <<  act.Offset << " to future, consumer " << act.ClientId << ", actual end offset is " << maxOffset);
 
             return;
         }
-        YDB_LOG_WARN_COMP(Service, "Commit to future - topic partition client EndOffset offset",
-            {"logPrefix", NPQ_LOG_PREFIX},
+        LOG_W(
+            "Commit to future - topic partition client EndOffset offset",
             {"topicName", TopicName()},
-            {"partition", Partition},
             {"actClientId", act.ClientId},
-            {"endOffset", GetEndOffset()},
-            {"offset", offset});
-        act.Offset = GetEndOffset();
+            {"endOffset", maxOffset},
+            {"offset", offset}
+        );
+        act.Offset = maxOffset;
 /*
         TODO:
         TabletCounters.Cumulative()[COUNTER_PQ_SET_CLIENT_OFFSET_ERROR].Increment(1);
@@ -4582,9 +4815,9 @@ void TPartition::CommitUserAct(TEvPQ::TEvSetClientInfo& act) {
 */
     }
 
-    if (!IsActive() && act.Type == TEvPQ::TEvSetClientInfo::ESCI_OFFSET && static_cast<i64>(GetEndOffset()) == userInfo.Offset && offset < GetEndOffset()) {
+    if (!IsActive() && act.Type == TEvPQ::TEvSetClientInfo::ESCI_OFFSET && static_cast<i64>(GetEndOffset()) == userInfo.Offset && offset < GetEndOffset() && !act.AllowInactiveRewind) {
         TabletCounters.Cumulative()[COUNTER_PQ_SET_CLIENT_OFFSET_ERROR].Increment(1);
-        ScheduleReplyError(act.Cookie, act.IsInternal,
+        ScheduleReplyError(act,
                            NPersQueue::NErrorCode::SET_OFFSET_ERROR_COMMIT_TO_PAST,
                            TStringBuilder() << "set offset " <<  act.Offset << " to past for consumer " << act.ClientId << " for inactive partition");
 
@@ -4614,26 +4847,28 @@ void TPartition::EmulatePostProcessUserAct(const TEvPQ::TEvSetClientInfo& act,
     if (act.Type == TEvPQ::TEvSetClientInfo::ESCI_DROP_READ_RULE) {
         userInfo.ReadRuleGeneration = 0;
         userInfo.Session = "";
+        userInfo.ReadSessionActor = {};
         userInfo.Generation = userInfo.Step = 0;
         userInfo.Offset = 0;
         userInfo.AnyCommits = false;
 
-        YDB_LOG_DEBUG_COMP(Service, "Topic partition user drop done",
-            {"logPrefix", NPQ_LOG_PREFIX},
+        LOG_D(
+            "Topic partition user drop done",
             {"topicName", TopicName()},
-            {"partition", Partition},
-            {"user", user});
+            {"user", user}
+        );
         PendingUsersInfo.erase(user);
     } else if (act.Type == TEvPQ::TEvSetClientInfo::ESCI_INIT_READ_RULE) {
-        YDB_LOG_DEBUG_COMP(Service, "Topic partition user reinit with generation done",
-            {"logPrefix", NPQ_LOG_PREFIX},
+        LOG_D(
+            "Topic partition user reinit with generation done",
             {"topicName", TopicName()},
-            {"partition", Partition},
             {"user", user},
-            {"readRuleGeneration", readRuleGeneration});
+            {"readRuleGeneration", readRuleGeneration}
+        );
 
         userInfo.ReadRuleGeneration = readRuleGeneration;
         userInfo.Session = "";
+        userInfo.ReadSessionActor = {};
         userInfo.PartitionSessionId = 0;
         userInfo.Generation = userInfo.Step = 0;
         userInfo.Offset = 0;
@@ -4653,7 +4888,7 @@ void TPartition::EmulatePostProcessUserAct(const TEvPQ::TEvSetClientInfo& act,
                                            offset,
                                            ts.first, ts.second, ui ? ui->AnyCommits : false);
         } else {
-            ScheduleReplyOk(act.Cookie, act.IsInternal);
+            ScheduleReplyOk(act);
         }
 
         if (createSession) {
@@ -4661,6 +4896,7 @@ void TPartition::EmulatePostProcessUserAct(const TEvPQ::TEvSetClientInfo& act,
             userInfo.Generation = generation;
             userInfo.Step = step;
             userInfo.PipeClient = act.PipeClient;
+            userInfo.ReadSessionActor = act.ReadSessionActor;
             userInfo.PartitionSessionId = act.PartitionSessionId;
         } else if ((dropSession && act.PipeClient == userInfo.PipeClient) || commitNotFromReadSession) {
             userInfo.Session = "";
@@ -4668,19 +4904,21 @@ void TPartition::EmulatePostProcessUserAct(const TEvPQ::TEvSetClientInfo& act,
             userInfo.Generation = 0;
             userInfo.Step = 0;
             userInfo.PipeClient = {};
+            userInfo.ReadSessionActor = {};
             FailStaleSessionReadRequests(user, ctx);
         }
 
-        PQ_ENSURE(offset <= (ui64)Max<i64>())("Unexpected Offset", offset);
-        YDB_LOG_DEBUG_COMP(Service, "Topic partition user is set to (startOffset session",
-            {"logPrefix", NPQ_LOG_PREFIX},
+        PQ_ENSURE(offset <= (ui64)Max<i64>(),
+            {"unexpectedOffset", offset});
+        LOG_D(
+            "Topic partition user is set to (startOffset session",
             {"topicName", TopicName()},
-            {"partition", Partition},
             {"user", user},
             {"operationType", (createSession || dropSession ? " session" : " offset")},
             {"offset", offset},
             {"startOffset", GetStartOffset()},
-            {"session", session});
+            {"session", session}
+        );
         if (strictCommitOffset) {
             userInfo.Offset = std::max(offset, GetStartOffset());
         } else {
@@ -4694,8 +4932,7 @@ void TPartition::EmulatePostProcessUserAct(const TEvPQ::TEvSetClientInfo& act,
             SendReadingFinished(user);
         }
 
-        auto counter = createSession ? COUNTER_PQ_CREATE_SESSION_OK : (dropSession ? COUNTER_PQ_DELETE_SESSION_OK : COUNTER_PQ_SET_CLIENT_OFFSET_OK);
-        TabletCounters.Cumulative()[counter].Increment(1);
+        TabletCounters.Cumulative()[UserActCounter(act.Type, true)].Increment(1);
         auto *userInfoFull = UsersInfoStorage->GetIfExists(userInfo.User);
         if (act.Type == TEvPQ::TEvSetClientInfo::ESCI_OFFSET &&
                 userInfoFull && userInfo.Offset > userInfoFull->GetReadOffset() &&
@@ -4710,6 +4947,14 @@ void TPartition::ScheduleReplyOk(const ui64 dst, bool internal)
 {
     Replies.emplace_back(internal ? SelfId() : TabletActorId,
                          MakeReplyOk(dst, internal).Release());
+}
+
+void TPartition::ScheduleReplyOk(const TEvPQ::TEvSetClientInfo& act)
+{
+    if (TryScheduleResetOffsetReply(act, Ydb::StatusIds::SUCCESS, {})) {
+        return;
+    }
+    ScheduleReplyOk(act.Cookie, act.IsInternal);
 }
 
 void TPartition::ScheduleReplyGetClientOffsetOk(const ui64 dst,
@@ -4733,8 +4978,7 @@ void TPartition::ScheduleReplyError(const ui64 dst, bool internal,
                                     const TString& error)
 {
     auto logLevel = NPersQueue::NErrorCode::WRITE_ERROR_PARTITION_INACTIVE == errorCode ? NActors::NLog::PRI_INFO : NActors::NLog::PRI_ERROR;
-    YDB_LOG_COMP(logLevel, Service, "Got",
-        {"logPrefix", NPQ_LOG_PREFIX},
+    LOG(logLevel, "Got",
         {"error", error});
     Replies.emplace_back(internal ? SelfId() : TabletActorId,
                          MakeReplyError(dst,
@@ -4743,15 +4987,26 @@ void TPartition::ScheduleReplyError(const ui64 dst, bool internal,
                                         internal).Release());
 }
 
+void TPartition::ScheduleReplyError(const TEvPQ::TEvSetClientInfo& act,
+                                    NPersQueue::NErrorCode::EErrorCode errorCode,
+                                    const TString& error)
+{
+    if (TryScheduleResetOffsetReply(act, PqErrorToYdbStatus(errorCode), error)) {
+        return;
+    }
+    ScheduleReplyError(act.Cookie, act.IsInternal, errorCode, error);
+}
+
 void TPartition::ScheduleReplyPropose(const NKikimrPQ::TEvProposeTransaction& event,
                                       NKikimrPQ::TEvProposeTransactionResult::EStatus statusCode,
                                       NKikimrPQ::TError::EKind kind,
                                       const TString& reason)
 {
-    YDB_LOG_DEBUG_COMP(Service, "Schedule TEvPersQueue::TEvProposeTransactionResult(",
-        {"logPrefix", NPQ_LOG_PREFIX},
+    LOG_D(
+        "Schedule TEvPersQueue::TEvProposeTransactionResult(",
         {"status", NKikimrPQ::TEvProposeTransactionResult_EStatus_Name(statusCode)},
-        {"reason", reason});
+        {"reason", reason}
+    );
     Replies.emplace_back(ActorIdFromProto(event.GetSourceActor()),
                          MakeReplyPropose(event,
                                           statusCode,
@@ -4760,9 +5015,10 @@ void TPartition::ScheduleReplyPropose(const NKikimrPQ::TEvProposeTransaction& ev
 
 void TPartition::ScheduleReplyTxDone(ui64 step, ui64 txId, NWilson::TSpan&& commitSpan)
 {
-    YDB_LOG_DEBUG_COMP(Service, "Schedule reply tx done",
-        {"logPrefix", NPQ_LOG_PREFIX},
-        {"txId", txId});
+    LOG_D(
+        "Schedule reply tx done",
+        {"txId", txId}
+    );
 
     if (auto traceId = commitSpan.GetTraceId(); traceId) {
         TxForPersistTraceIds.push_back(traceId);
@@ -4931,6 +5187,7 @@ TUserInfoBase& TPartition::GetOrCreatePendingUser(const TString& user,
             newPendingUserIt->second.Session = userIt->Session;
             newPendingUserIt->second.PartitionSessionId = userIt->PartitionSessionId;
             newPendingUserIt->second.PipeClient = userIt->PipeClient;
+            newPendingUserIt->second.ReadSessionActor = userIt->ReadSessionActor;
 
             newPendingUserIt->second.Generation = userIt->Generation;
             newPendingUserIt->second.Step = userIt->Step;
@@ -4998,6 +5255,7 @@ THolder<TEvPQ::TEvProxyResponse> TPartition::MakeReplyGetClientOffsetOk(const ui
         user->SetCreateTimestampMS(createTimestamp.MilliSeconds());
     }
     user->SetEndOffset(GetEndOffset());
+    user->SetStartOffset(GetStartOffset());
     user->SetWriteTimestampEstimateMS(WriteTimestampEstimate.MilliSeconds());
     if (IsActive() || (offset > -1 && offset < (i64)GetEndOffset())) {
         user->SetSizeLag(GetSizeLag(offset));
@@ -5068,13 +5326,13 @@ ui32 TPartition::NextChannel(bool isHead, ui32 blobSize) {
 
 void TPartition::Handle(TEvPQ::TEvApproveWriteQuota::TPtr& ev, const TActorContext& ctx) {
     const ui64 cookie = ev->Get()->Cookie;
-    YDB_LOG_DEBUG_COMP(Service, "Got quota. Topic",
-        {"logPrefix", NPQ_LOG_PREFIX},
+    LOG_D(
+        "Got quota. Topic",
         {"topicName", TopicName()},
-        {"partition", Partition},
         {"cookie", cookie},
         {"accountWaitTime", ev->Get()->AccountQuotaWaitTime},
-        {"partitionWaitTime", ev->Get()->PartitionQuotaWaitTime});
+            {"partitionWaitTime", ev->Get()->PartitionQuotaWaitTime}
+    );
 
     // Search for proper request
     PQ_ENSURE(TopicQuotaRequestCookie == cookie);
@@ -5105,28 +5363,45 @@ void TPartition::Handle(TEvPQ::TEvApproveWriteQuota::TPtr& ev, const TActorConte
 
 void TPartition::Handle(NQuoterEvents::TEvQuotaCountersUpdated::TPtr& ev, const TActorContext&) {
     if (ev->Get()->ForWriteQuota) {
-        YDB_LOG_ALERT_COMP(Service, "Got TEvQuotaCountersUpdated for write counters, this is unexpected. Event ignored",
-            {"logPrefix", NPQ_LOG_PREFIX});
+        LOG_A("Got TEvQuotaCountersUpdated for write counters, this is unexpected. Event ignored");
         return;
     } else if (PartitionCountersLabeled) {
         PartitionCountersLabeled->GetCounters()[METRIC_READ_INFLIGHT_LIMIT_THROTTLED].Set(ev->Get()->AvgInflightLimitThrottledMicroseconds);
     }
 }
 
-size_t TPartition::GetQuotaRequestSize(const TEvKeyValue::TEvRequest& request) {
-    if (AppData()->PQConfig.GetQuotingConfig().GetTopicWriteQuotaEntityToLimit() ==
-        NKikimrPQ::TPQConfig::TQuotingConfig::USER_PAYLOAD_SIZE) {
-        return WriteNewSize;
-    } else {
-        return std::accumulate(request.Record.GetCmdWrite().begin(), request.Record.GetCmdWrite().end(), 0ul,
-                               [](size_t sum, const auto& el) { return sum + el.GetValue().size(); });
+TActorId TPartition::GetActiveMirrorer() const {
+    if (Mirrorer && (!ChangeConfig || MirroringEnabled(ChangeConfig->Config))) {
+        return Mirrorer->Actor;
     }
+    return {};
 }
 
 void TPartition::CreateMirrorerActor() {
     Mirrorer = MakeHolder<TMirrorerInfo>(
         RegisterWithSameMailbox(CreateMirrorer(TabletId, TabletActorId, SelfId(), TopicConverter, Partition.InternalPartitionId, IsLocalDC, GetEndOffset(), Config.GetPartitionConfig().GetMirrorFrom(), TabletCounters))
     );
+}
+
+void TPartition::DestroyMirrorer() {
+    if (Mirrorer) {
+        PendingReplicationData.reset();
+        ReplicationDataNeedsApply = false;
+        Send(Mirrorer->Actor, new TEvents::TEvPoisonPill());
+        Mirrorer.Reset();
+    }
+}
+
+void TPartition::NotifyMirrorerPersistDone() {
+    if (Mirrorer) {
+        Send(Mirrorer->Actor, new TEvPQ::TEvPersistDone(GetEndOffset()));
+    }
+}
+
+void TPartition::Handle(TEvPQ::TEvReadBalancerChanged::TPtr&, const TActorContext& ctx) {
+    if (Mirrorer) {
+        ctx.Send(Mirrorer->Actor, new TEvPQ::TEvReadBalancerChanged());
+    }
 }
 
 bool TPartition::IsQuotingEnabled() const
@@ -5143,11 +5418,11 @@ void TPartition::Handle(TEvPQ::TEvSubDomainStatus::TPtr& ev, const TActorContext
     SubDomainOutOfSpace = event.SubDomainOutOfSpace();
 
     if (statusChanged) {
-        YDB_LOG_INFO_COMP(Service, "SubDomainOutOfSpace was changed. Topic",
-            {"logPrefix", NPQ_LOG_PREFIX},
+        LOG_I(
+            "SubDomainOutOfSpace was changed. Topic",
             {"topicName", TopicName()},
-            {"partition", Partition},
-            {"subDomainOutOfSpace", SubDomainOutOfSpace});
+            {"subDomainOutOfSpace", SubDomainOutOfSpace}
+        );
 
         if (!SubDomainOutOfSpace) {
             ProcessTxsAndUserActs(ctx);
@@ -5160,11 +5435,11 @@ void TPartition::Handle(TEvPQ::TEvCheckPartitionStatusRequest::TPtr& ev, const T
     auto& record = ev->Get()->Record;
 
     if (Partition.InternalPartitionId != record.GetPartition()) {
-        YDB_LOG_INFO_COMP(Service, "TEvCheckPartitionStatusRequest for wrong partition Topic",
-            {"logPrefix", NPQ_LOG_PREFIX},
-            {"partition", record.GetPartition()},
+        LOG_I(
+            "TEvCheckPartitionStatusRequest for wrong partition Topic",
             {"topicName", TopicName()},
-            {"internalPartition", Partition});
+            {"internalPartition", Partition}
+        );
         return;
     }
 
@@ -5183,8 +5458,7 @@ void TPartition::Handle(TEvPQ::TEvCheckPartitionStatusRequest::TPtr& ev, const T
 
 void TPartition::HandleOnInit(TEvPQ::TEvDeletePartition::TPtr& ev, const TActorContext&)
 {
-    YDB_LOG_DEBUG_COMP(Service, "HandleOnInit TEvPQ::TEvDeletePartition",
-        {"logPrefix", NPQ_LOG_PREFIX});
+    LOG_D("HandleOnInit TEvPQ::TEvDeletePartition");
 
     PQ_ENSURE(IsSupportive());
 
@@ -5213,8 +5487,7 @@ void TPartition::ProcessPendingEvent(std::unique_ptr<TEvPQ::TEvDeletePartition> 
 
 void TPartition::Handle(TEvPQ::TEvDeletePartition::TPtr& ev, const TActorContext& ctx)
 {
-    YDB_LOG_DEBUG_COMP(Service, "Handle TEvPQ::TEvDeletePartition",
-        {"logPrefix", NPQ_LOG_PREFIX});
+    LOG_D("Handle TEvPQ::TEvDeletePartition");
 
     ProcessPendingEvent(ev, ctx);
 }
@@ -5257,17 +5530,23 @@ void TPartition::AddCmdDeleteRangeForAllKeys(TEvKeyValue::TEvRequest& request)
 
 void TPartition::ScheduleNegativeReply(const TEvPQ::TEvSetClientInfo&)
 {
-    PQ_ENSURE(false)("reason", "The supportive partition does not accept read operations")("topic", TopicName());
+    PQ_ENSURE(false,
+        {"reason", "The supportive partition does not accept read operations"},
+        {"topic", TopicName()});
 }
 
 void TPartition::ScheduleNegativeReply(const TEvPersQueue::TEvProposeTransaction&)
 {
-    PQ_ENSURE(false)("reason", "The supportive partition does not accept immediate transactions")("topic", TopicName());
+    PQ_ENSURE(false,
+        {"reason", "The supportive partition does not accept immediate transactions"},
+        {"topic", TopicName()});
 }
 
 void TPartition::ScheduleNegativeReply(const TTransaction&)
 {
-    PQ_ENSURE(false)("reason", "The supportive partition does not accept distribute transactions")("topic", TopicName());
+    PQ_ENSURE(false,
+        {"reason", "The supportive partition does not accept distribute transactions"},
+        {"topic", TopicName()});
 }
 
 void TPartition::ScheduleNegativeReply(const TMessage& msg)
@@ -5291,9 +5570,10 @@ void TPartition::ScheduleTransactionCompleted(const NKikimrPQ::TEvProposeTransac
 
 void TPartition::ProcessPendingEvents(const TActorContext& ctx)
 {
-    YDB_LOG_DEBUG_COMP(Service, "Process pending events. Count",
-        {"logPrefix", NPQ_LOG_PREFIX},
-        {"pendingEventsSize", PendingEvents.size()});
+    LOG_D(
+        "Process pending events. Count",
+        {"pendingEventsSize", PendingEvents.size()}
+    );
 
     while (!PendingEvents.empty()) {
         auto ev = std::move(PendingEvents.front());
@@ -5333,24 +5613,26 @@ void TPartition::AttachPersistRequestSpan(NWilson::TSpan& span)
 }
 
 void TPartition::SendCompacterWriteRequest(THolder<TEvKeyValue::TEvRequest>&& request) {
-    AFL_ENSURE(!CompacterKvRequestInflight)
-        ("tablet_id", TabletId)("partition_id", Partition)("topic", TopicName());
-    AFL_ENSURE(!CompacterKvRequest)
-        ("tablet_id", TabletId)("partition_id", Partition)("topic", TopicName());
-    YDB_LOG_DEBUG_COMP(Service, "Topic partition Acquire RW Lock",
-        {"logPrefix", NPQ_LOG_PREFIX},
-        {"clientSideName", TopicConverter->GetClientsideName()},
-        {"partition", Partition});
+    YDB_LOG_ENSURE(!CompacterKvRequestInflight,
+        {"tabletId", TabletId},
+        {"partitionId", Partition},
+        {"topic", TopicName()});
+    YDB_LOG_ENSURE(!CompacterKvRequest,
+        {"tabletId", TabletId},
+        {"partitionId", Partition},
+        {"topic", TopicName()});
+    LOG_D(
+        "Topic partition Acquire RW Lock",
+        {"clientSideName", TopicConverter->GetClientsideName()});
     Send(ReadQuotaTrackerActor, new TEvPQ::TEvAcquireExclusiveLock());
     CompacterKvRequestInflight = true;
     CompacterKvRequest = std::move(request);
 }
 
 void TPartition::Handle(TEvPQ::TEvExclusiveLockAcquired::TPtr&) {
-    YDB_LOG_DEBUG_COMP(Service, "Topic partition Acquired RW Lock, send compacter KV request",
-        {"logPrefix", NPQ_LOG_PREFIX},
-        {"clientSideName", TopicConverter->GetClientsideName()},
-        {"partition", Partition});
+    LOG_D(
+        "Topic partition Acquired RW Lock, send compacter KV request",
+        {"clientSideName", TopicConverter->GetClientsideName()});
     Send(BlobCache, CompacterKvRequest.Release(), 0, 0, PersistRequestSpan.GetTraceId());
 }
 
@@ -5451,18 +5733,16 @@ bool IsImportant(const NKikimrPQ::TPQTabletConfig::TConsumer& consumer) {
 void TPartition::Handle(NKikimr::TEvPersQueue::TEvCheckMessageDeduplicationRequest::TPtr& ev) {
     auto& record = ev->Get()->Record;
     const ui32 partitionId = record.GetPartitionId();
-    YDB_LOG_TRACE_COMP(Service, "TEvCheckMessageDeduplicationRequest for partition deduplication IDs Topic",
-        {"logPrefix", NPQ_LOG_PREFIX},
+    LOG_T(
+        "TEvCheckMessageDeduplicationRequest for partition deduplication IDs Topic",
         {"partitionId", partitionId},
         {"count", record.MessageDeduplicationIdSize()},
-        {"topicName", TopicName()},
-        {"partition", Partition});
+        {"topicName", TopicName()});
    if (Partition.InternalPartitionId != partitionId) {
-        YDB_LOG_WARN_COMP(Service, "TEvCheckMessageDeduplicationRequest for wrong partition Topic",
-            {"logPrefix", NPQ_LOG_PREFIX},
+        LOG_W(
+            "TEvCheckMessageDeduplicationRequest for wrong partition Topic",
             {"partitionId", partitionId},
-            {"topicName", TopicName()},
-            {"partition", Partition});
+            {"topicName", TopicName()});
         return;
     }
     auto response = MakeHolder<NKikimr::TEvPersQueue::TEvCheckMessageDeduplicationResponse>();

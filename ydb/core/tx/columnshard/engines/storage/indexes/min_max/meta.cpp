@@ -7,6 +7,8 @@
 #include <ydb/library/arrow_kernels/operations.h>
 #include <ydb/library/formats/arrow/scalar/serialization.h>
 
+#include <contrib/libs/apache/arrow/cpp/src/arrow/compute/exec.h>
+
 #include <cstring>
 
 namespace NKikimr::NOlap::NIndexes::NMinMax {
@@ -39,7 +41,8 @@ std::vector<std::shared_ptr<NChunks::TPortionIndexChunk>> TIndexMeta::DoBuildInd
     reader.Start();
     TChunkedColumnReader cReader = *reader.begin();
     auto thisChunkIndex = NArrow::NAccessor::TMinMax::MakeNull(cReader.GetCurrentChunk()->GetDataType());
-    AFL_VERIFY(reader.GetColumnsCount() == 1)("got_count", reader.GetColumnsCount());
+    YDB_LOG_VERIFY(reader.GetColumnsCount() == 1,
+        {"gotCount", reader.GetColumnsCount()});
     {
         for (; cReader.IsCorrect(); cReader.ReadNextChunk()) {
             NArrow::NAccessor::TMinMax currentScalar = cReader.GetCurrentChunk()->GetMinMaxScalars();
@@ -52,9 +55,13 @@ std::vector<std::shared_ptr<NChunks::TPortionIndexChunk>> TIndexMeta::DoBuildInd
         TChunkAddress(GetIndexId(), 0), recordsCount, serializedIndex.size(), serializedIndex) };
 }
 
+TString TIndexMeta::DoBuildAbsentColumnIndexData(const ui32 columnId, const TIndexInfo& indexInfo) const {
+    return NArrow::NAccessor::TMinMax::MakeNull(indexInfo.GetColumnFieldVerified(columnId)->type()).ToBinaryString();
+}
+
 bool TIndexMeta::DoDeserializeFromProto(const NKikimrSchemeOp::TOlapIndexDescription& proto) {
-    AFL_VERIFY(TBase::DoDeserializeFromProto(proto));
-    AFL_VERIFY(proto.HasMinMaxIndex());
+    YDB_LOG_VERIFY(TBase::DoDeserializeFromProto(proto));
+    YDB_LOG_VERIFY(proto.HasMinMaxIndex());
     auto& minMax = proto.GetMinMaxIndex();
     AddColumnId(minMax.GetColumnId());
     if (!MutableDataExtractor().DeserializeFromProto(minMax.GetDataExtractor())) {
@@ -65,7 +72,8 @@ bool TIndexMeta::DoDeserializeFromProto(const NKikimrSchemeOp::TOlapIndexDescrip
 
 bool TIndexMeta::DoCheckValue(const TString& data, const std::optional<ui64> cat, const std::shared_ptr<arrow::Scalar>& requestValue,
     const NArrow::NSSA::TIndexCheckOperation& op, const TIndexInfo& info) const {
-    AFL_VERIFY(!cat.has_value())("error", "category shouldn't be passed to min_max index");
+    YDB_LOG_VERIFY(!cat.has_value(),
+        {"error", "category shouldn't be passed to min_max index"});
     auto chunkValue = NArrow::NAccessor::TMinMax::FromBinaryString(data, info.GetColumnFeaturesVerified(GetColumnId()).GetArrowField()->type());
     if (chunkValue.ElementType()->Equals(arrow::timestamp(arrow::TimeUnit::MICRO))) {
         chunkValue.Min() = chunkValue.Min()->CastTo(arrow::uint64()).ValueOrDie();
@@ -82,22 +90,38 @@ bool TIndexMeta::Skip(
 
     if (!chunkValue.Min()->is_valid) {
         return true;
-    } else {
-        switch (op.GetOperation()) {
-            case NArrow::NSSA::TIndexCheckOperation::EOperation::Equals:
-                return NArrow::NAccessor::NArrowCompare::Less(requestValue, chunkValue.Min()) ||
-                       NArrow::NAccessor::NArrowCompare::Greater(requestValue, chunkValue.Max());
-            case NArrow::NSSA::TIndexCheckOperation::EOperation::Less:
-                return NArrow::NAccessor::NArrowCompare::LessOrEqual(requestValue, chunkValue.Min());
-            case NArrow::NSSA::TIndexCheckOperation::EOperation::Greater:
-                return NArrow::NAccessor::NArrowCompare::GreaterOrEqual(requestValue, chunkValue.Max());
-            case NArrow::NSSA::TIndexCheckOperation::EOperation::LessOrEqual:
-                return NArrow::NAccessor::NArrowCompare::Less(requestValue, chunkValue.Min());
-            case NArrow::NSSA::TIndexCheckOperation::EOperation::GreaterOrEqual:
-                return NArrow::NAccessor::NArrowCompare::Greater(requestValue, chunkValue.Max());
-            default:
-                Y_ABORT("unexpected operation for min_max index");
+    }
+
+    static const auto intervalType = arrow::duration(arrow::TimeUnit::MICRO);
+    auto value = requestValue;
+    if (requestValue->type->id() == arrow::Type::INT64 && chunkValue.Min()->type->Equals(intervalType)) {
+        // SSA represents Interval literals as signed integers in microseconds.
+        value = requestValue->CastTo(intervalType).ValueOr(nullptr);
+        if (!value) {
+            return false;
         }
+    }
+
+    using ECompare = NKernels::EOperation;
+    const auto compare = [&](ECompare operation, const std::shared_ptr<arrow::Scalar>& bound) {
+        const auto result = arrow::compute::CallFunction(NArrow::NSSA::TSimpleFunction::GetFunctionName(operation), { value, bound });
+        return result.ok() && result->scalar_as<arrow::BooleanScalar>().value;
+    };
+
+    using EIndexOp = NArrow::NSSA::TIndexCheckOperation::EOperation;
+    switch (op.GetOperation()) {
+        case EIndexOp::Equals:
+            return compare(ECompare::Less, chunkValue.Min()) || compare(ECompare::Greater, chunkValue.Max());
+        case EIndexOp::Less:
+            return compare(ECompare::LessEqual, chunkValue.Min());
+        case EIndexOp::Greater:
+            return compare(ECompare::GreaterEqual, chunkValue.Max());
+        case EIndexOp::LessOrEqual:
+            return compare(ECompare::Less, chunkValue.Min());
+        case EIndexOp::GreaterOrEqual:
+            return compare(ECompare::Greater, chunkValue.Max());
+        default:
+            Y_ABORT("unexpected operation for min_max index");
     }
 }
 

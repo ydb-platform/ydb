@@ -1,4 +1,5 @@
 #include "tablet_sys.h"
+#include "tablet_delivery.h"
 #include "tablet_tracing_signals.h"
 
 #include <ydb/core/base/appdata.h>
@@ -46,8 +47,12 @@ void TTablet::NextFollowerAttempt() {
 void TTablet::SendFollowerAttach(const TActorId& leader) {
     FollowerInfo.KnownLeaderID = leader;
     FollowerInfo.LastCookie = ++LastInterconnectSubscribeCookie;
+    auto attach = MakeHolder<TEvTablet::TEvFollowerAttach>(TabletID(), FollowerInfo.FollowerAttempt);
+    if (CanAcceptPipeConnections()) {
+        TEvTablet::SetReadyFollower(attach->Record.MutableReadyFollower(), FollowerId, UserTablet);
+    }
     Send(FollowerInfo.KnownLeaderID,
-        new TEvTablet::TEvFollowerAttach(TabletID(), FollowerInfo.FollowerAttempt),
+        attach.Release(),
         IEventHandle::FlagTrackDelivery | IEventHandle::FlagSubscribeOnSession,
         FollowerInfo.LastCookie);
 
@@ -56,12 +61,12 @@ void TTablet::SendFollowerAttach(const TActorId& leader) {
     }
 }
 
-void TTablet::ReportTabletStateChange(ETabletState state) {
+void TTablet::ReportTabletStateChange(ETabletState state, ui32 generation) {
     const TActorId tabletStateServiceId = NNodeWhiteboard::MakeNodeWhiteboardServiceId(SelfId().NodeId());
     if (state == TTabletStateInfo::Created || state == TTabletStateInfo::ResolveLeader) {
-        Send(tabletStateServiceId, new NNodeWhiteboard::TEvWhiteboard::TEvTabletStateUpdate(TabletID(), FollowerId, state, Info, StateStorageInfo.KnownGeneration, Leader));
+        Send(tabletStateServiceId, new NNodeWhiteboard::TEvWhiteboard::TEvTabletStateUpdate(TabletID(), FollowerId, state, Info, generation, Leader));
     } else {
-        Send(tabletStateServiceId, new NNodeWhiteboard::TEvWhiteboard::TEvTabletStateUpdate(TabletID(), FollowerId, state, StateStorageInfo.KnownGeneration));
+        Send(tabletStateServiceId, new NNodeWhiteboard::TEvWhiteboard::TEvTabletStateUpdate(TabletID(), FollowerId, state, generation));
     }
 }
 
@@ -87,7 +92,7 @@ void TTablet::PromoteToCandidate(ui32 gen) {
     Send(StateStorageInfo.ProxyID, new TEvStateStorage::TEvUpdate(TabletID(), 0, SelfId(), UserTablet, StateStorageInfo.KnownGeneration, 0, StateStorageInfo.Signature, TEvStateStorage::TProxyOptions::SigAsync));
 
     Become(&TThis::StateBecomeCandidate);
-    ReportTabletStateChange(TTabletStateInfo::Candidate);
+    ReportTabletStateChange(TTabletStateInfo::Candidate, StateStorageInfo.KnownGeneration);
 }
 
 void TTablet::TabletBlockBlobStorage() {
@@ -101,7 +106,7 @@ void TTablet::TabletBlockBlobStorage() {
     }
 
     Become(&TThis::StateBlockBlobStorage);
-    ReportTabletStateChange(TTabletStateInfo::BlockBlobStorage);
+    ReportTabletStateChange(TTabletStateInfo::BlockBlobStorage, StateStorageInfo.KnownGeneration);
 }
 
 void TTablet::TabletRebuildGraph() {
@@ -121,7 +126,7 @@ void TTablet::TabletRebuildGraph() {
     }
 
     Become(&TThis::StateRebuildGraph);
-    ReportTabletStateChange(TTabletStateInfo::RebuildGraph);
+    ReportTabletStateChange(TTabletStateInfo::RebuildGraph, StateStorageInfo.KnownGeneration);
 }
 
 void TTablet::WriteZeroEntry(TEvTablet::TDependencyGraph *graph) {
@@ -232,7 +237,7 @@ void TTablet::WriteZeroEntry(TEvTablet::TDependencyGraph *graph) {
         {"marker", "TSYS01"});
 
     Become(&TThis::StateWriteZeroEntry);
-    ReportTabletStateChange(TTabletStateInfo::WriteZeroEntry);
+    ReportTabletStateChange(TTabletStateInfo::WriteZeroEntry, StateStorageInfo.KnownGeneration);
 }
 
 void TTablet::StartActivePhase() {
@@ -243,7 +248,7 @@ void TTablet::StartActivePhase() {
     Send(UserTablet, new TEvTablet::TEvRestored(TabletID(), StateStorageInfo.KnownGeneration, UserTablet, false));
 
     Become(&TThis::StateActivePhase);
-    ReportTabletStateChange(TTabletStateInfo::Restored);
+    ReportTabletStateChange(TTabletStateInfo::Restored, StateStorageInfo.KnownGeneration);
 
     StateStorageGuardian = Register(CreateStateStorageTabletGuardian(TabletID(), SelfId(), UserTablet, StateStorageInfo.KnownGeneration));
 
@@ -321,6 +326,7 @@ void TTablet::HandleStateStorageLeaderResolve(TEvStateStorage::TEvInfo::TPtr &ev
     StateStorageInfo.KnownStep = msg->CurrentStep;
 
     if (msg->Status == NKikimrProto::OK && msg->CurrentLeader) {
+        ActualGeneration = msg->CurrentGeneration;
         SendFollowerAttach(msg->CurrentLeader);
 
         Become(&TThis::StateFollowerSubscribe);
@@ -595,6 +601,9 @@ void TTablet::HandleByFollower(TEvTablet::TEvPromoteToLeader::TPtr &ev) {
         RebuildGraphRequest = TActorId();
     }
 
+    // Whiteboard tracks the follower and leader under separate IDs.
+    ReportTabletStateChange(TTabletStateInfo::Dead, Max(ActualGeneration, StateStorageInfo.KnownGeneration));
+
     // setup start info
     SuggestedGeneration = msg->SuggestedGeneration;
     Leader = true;
@@ -630,6 +639,8 @@ TMap<TActorId, TTablet::TLeaderInfo>::iterator TTablet::HandleFollowerConnection
     followerInfo.InterconnectSession = {};
     followerInfo.LastCookie = -1;
     followerInfo.Unlink();
+    followerInfo.FollowerTablet = {};
+    followerInfo.TabletFollowerId = 0;
 
     auto moveToIgnore = [&]() {
         shouldEraseEntry = !followerInfo.PresentInList;
@@ -744,13 +755,7 @@ void TTablet::HandleByLeader(TEvents::TEvUndelivered::TPtr &ev) {
 
     auto followerIt = LeaderInfo.find(ev->Sender);
     if (followerIt != LeaderInfo.end() && followerIt->second.LastCookie == ev->Cookie) {
-        // When TEvUndelivered has ReasonActorUnknown and it's either a local
-        // follower or event was received via interconnect (otherwise it was a
-        // forward to a disconnected session) we know it's permanent and actor
-        // no longer exists.
-        bool permanent = (ev->Get()->Reason == TEvents::TEvUndelivered::ReasonActorUnknown &&
-            (ev->Sender.NodeId() == SelfId().NodeId() || ev->InterconnectSession));
-        HandleFollowerConnectionProblem(followerIt, permanent);
+        HandleFollowerConnectionProblem(followerIt, IsTabletActorGone(*ev, SelfId().NodeId()));
         return;
     }
 }
@@ -778,8 +783,11 @@ void TTablet::HandleByLeader(TEvTablet::TEvFollowerListRefresh::TPtr &ev) {
             }
         }
 
-        if (infoIt != LeaderInfo.end() && infoIt->first == *it)
+        // the follower is in the list, so it is done here; the loops after this one handle only the absent ones
+        if (infoIt != LeaderInfo.end() && infoIt->first == *it) {
             infoIt->second.PresentInList = true;
+            ++infoIt;
+        }
     }
 
     while (infoIt != LeaderInfo.end()) {
@@ -845,6 +853,8 @@ void TTablet::HandleByLeader(TEvTablet::TEvFollowerAttach::TPtr &ev) {
 
     followerInfo.InterconnectSession = ev->InterconnectSession;
     followerInfo.FollowerAttempt = record.GetFollowerAttempt();
+    followerInfo.FollowerTablet = {};
+    followerInfo.TabletFollowerId = 0;
     followerInfo.StreamCounter = 0;
     followerInfo.SyncAttempt = 0;
     followerInfo.SyncCookieHolder.Destroy();
@@ -857,6 +867,37 @@ void TTablet::HandleByLeader(TEvTablet::TEvFollowerAttach::TPtr &ev) {
 
     if (UserTablet)
         Send(UserTablet, new TEvTablet::TEvNewFollowerAttached(LeaderInfo.size()));
+
+    if (record.HasReadyFollower()) {
+        UpdateReadyFollower(followerInfo, record.GetReadyFollower());
+    }
+}
+
+void TTablet::HandleByLeader(TEvTablet::TEvFollowerReady::TPtr& ev) {
+    const auto& record = ev->Get()->Record;
+    auto* follower = LeaderInfo.FindPtr(ev->Sender);
+    if (record.GetTabletId() == TabletID() && follower && follower->FollowerAttempt == record.GetFollowerAttempt()) {
+        UpdateReadyFollower(*follower, record.GetReadyFollower());
+    }
+}
+
+void TTablet::UpdateReadyFollower(TLeaderInfo& follower, const NKikimrTabletBase::TReadyFollower& ready) {
+    const TActorId userActorId = ActorIdFromProto(ready.GetUserActorId());
+    const ui32 followerId = ready.GetFollowerId();
+    if (!userActorId || !followerId ||
+            (follower.SyncState != EFollowerSyncState::Pending && follower.SyncState != EFollowerSyncState::Active) ||
+            (follower.FollowerTablet == userActorId && follower.TabletFollowerId == followerId)) {
+        return;
+    }
+    follower.FollowerTablet = userActorId;
+    follower.TabletFollowerId = followerId;
+    if (CanAcceptPipeConnections()) {
+        for (const auto& [actorId, subscriber] : TabletStateSubscribers) {
+            if (subscriber.WatchFollowers) {
+                SendTabletStateUpdate(subscriber, NKikimrTabletBase::TEvTabletStateUpdate::StateActive, &follower);
+            }
+        }
+    }
 }
 
 void TTablet::HandleByLeader(TEvTablet::TEvFollowerGcAck::TPtr &ev) {
@@ -952,7 +993,7 @@ void TTablet::HandleStateStorageInfoLock(TEvStateStorage::TEvInfo::TPtr &ev) {
 
             Register(CreateTabletFindLastEntry(SelfId(), false, Info.Get(), 0, Leader));
             Become(&TThis::StateDiscover);
-            ReportTabletStateChange(TTabletStateInfo::Discover);
+            ReportTabletStateChange(TTabletStateInfo::Discover, StateStorageInfo.KnownGeneration);
         }
         return;
     case NKikimrProto::ERROR:
@@ -976,6 +1017,7 @@ void TTablet::HandleStateStorageInfoUpgrade(TEvStateStorage::TEvInfo::TPtr &ev) 
         { // ok, we marked ourselves as generation owner
             NeedCleanupOnLockedPath = false;
             StateStorageInfo.Update(msg);
+            ActualGeneration = StateStorageInfo.KnownGeneration;
             for (const auto& followerInfo : msg->Followers) {
                 if (followerInfo.Follower == SelfId())
                     continue;
@@ -1138,7 +1180,7 @@ void TTablet::Handle(TEvTablet::TEvPing::TPtr &ev) {
 void TTablet::HandleByLeader(TEvTablet::TEvTabletActive::TPtr &ev) {
     auto *msg = ev->Get();
     TabletVersionInfo = std::move(msg->VersionInfo);
-    ReportTabletStateChange(TTabletStateInfo::Active);
+    ReportTabletStateChange(TTabletStateInfo::Active, StateStorageInfo.KnownGeneration);
     Send(Launcher, new TEvTablet::TEvReady(TabletID(), StateStorageInfo.KnownGeneration, UserTablet));
     ActivateTime = AppData()->TimeProvider->Now();
     YDB_LOG_INFO("TTablet::Activate: tablet became active",
@@ -1162,7 +1204,11 @@ void TTablet::HandleByFollower(TEvTablet::TEvTabletActive::TPtr &ev) {
     PipeConnectAcceptor->Activate(SelfId(), UserTablet, false, StateStorageInfo.KnownGeneration, TabletVersionInfo);
 
     Send(FollowerStStGuardian, new TEvTablet::TEvFollowerUpdateState(false, SelfId(), UserTablet));
-    ReportTabletStateChange(TTabletStateInfo::Active);
+    if (FollowerInfo.KnownLeaderID) {
+        Send(FollowerInfo.KnownLeaderID,
+            new TEvTablet::TEvFollowerReady(TabletID(), FollowerInfo.FollowerAttempt, FollowerId, UserTablet));
+    }
+    ReportTabletStateChange(TTabletStateInfo::Active, StateStorageInfo.KnownGeneration);
     SendTabletStateUpdates(NKikimrTabletBase::TEvTabletStateUpdate::StateActive);
 }
 
@@ -1255,7 +1301,8 @@ void TTablet::Handle(TEvTablet::TEvConfirmLeader::TPtr &ev) {
     const auto *x = channelInfo->LatestEntry();
     Y_ABORT_UNLESS(x->FromGeneration <= StateStorageInfo.KnownGeneration);
 
-    SendToBSProxy(ActorContext(), x->GroupID, new TEvBlobStorage::TEvGetBlock(TabletID(), TInstant::Max()), reqId);
+    SendToBSProxy(ActorContext(), x->GroupID, new TEvBlobStorage::TEvGetBlock(TabletID(), TInstant::Max(),
+        msg->LeaseDuration), reqId);
 }
 
 void TTablet::Handle(TEvBlobStorage::TEvGetBlockResult::TPtr &ev) {
@@ -1566,41 +1613,27 @@ void TTablet::SendBarriersForCutHistory() {
     }
 
     constexpr ui32 channelId = 0;
-    const auto historyToCut = HistoryCutter.GetHistoryToCut(channelId);
-    if (historyToCut.empty()) {
-        return;
-    }
-
     const ui64 tabletId = TabletID();
     const ui32 gen = StateStorageInfo.KnownGeneration;
-    const auto& channelHistory = Info->Channels[channelId].History;
 
-    std::unordered_set<ui32> seenGroups;
-    auto allHistoryIt = channelHistory.begin();
-    bool sentHardGc = false;
-    for (const auto* historyEntry : historyToCut) {
-        while (allHistoryIt != channelHistory.end() && allHistoryIt->FromGeneration < historyEntry->FromGeneration) {
-            seenGroups.insert(allHistoryIt->GroupID);
-            ++allHistoryIt;
-        }
-        if (!seenGroups.contains(historyEntry->GroupID)) {
-            const auto nextFromGeneration = std::next(historyEntry)->FromGeneration;
-            ++GcInFly;
-            SendToBSProxy(SelfId(), historyEntry->GroupID,
-                new TEvBlobStorage::TEvCollectGarbage(
-                    tabletId, gen, ++GcCounter, channelId,
-                    true,
-                    nextFromGeneration - 1, Max<ui32>(),
-                    nullptr, nullptr, TInstant::Max(),
-                    false, TWriteSource::GcLogChannel, true
-                )
-            );
-            sentHardGc = true;
-        }
-        CutHistoryStatus = ECutHistoryStatus::SentBarrier;
-        ++allHistoryIt;
+    auto hardBarriers = HistoryCutter.GetHardBarriers(channelId);
+
+    for (const auto& [groupId, collectGeneration] : hardBarriers) {
+        ++GcInFly;
+        SendToBSProxy(SelfId(), groupId,
+            new TEvBlobStorage::TEvCollectGarbage(
+                tabletId, gen, ++GcCounter, channelId,
+                true,
+                collectGeneration, Max<ui32>(),
+                nullptr, nullptr, TInstant::Max(),
+                false, TWriteSource::GcLogChannel, true
+            )
+        );
     }
-    if (CutHistoryStatus == ECutHistoryStatus::SentBarrier && !sentHardGc) {
+
+    if (!hardBarriers.empty()) {
+        CutHistoryStatus = ECutHistoryStatus::SentBarrier;
+    } else {
         SendCutTabletHistory();
     }
 }
@@ -1890,6 +1923,10 @@ void TTablet::ProgressSendSyncCommit() {
     }
 }
 
+bool TTablet::CanAcceptPipeConnections() const {
+    return PipeConnectAcceptor->IsActive() && !PipeConnectAcceptor->IsStopped();
+}
+
 void TTablet::Handle(TEvTabletPipe::TEvConnect::TPtr& ev) {
     if (PipeConnectAcceptor->IsStopped()) {
         PipeConnectAcceptor->Reject(ev, SelfId(), NKikimrProto::TRYLATER, Leader);
@@ -1915,7 +1952,7 @@ void TTablet::HandleQueued(TEvTabletPipe::TEvConnect::TPtr& ev) {
 
 void TTablet::HandleByFollower(TEvTabletPipe::TEvConnect::TPtr &ev) {
     Y_DEBUG_ABORT_UNLESS(!Leader);
-    if (PipeConnectAcceptor->IsActive() && !PipeConnectAcceptor->IsStopped()) {
+    if (CanAcceptPipeConnections()) {
         PipeConnectAcceptor->Accept(ev, SelfId(), UserTablet, false, StateStorageInfo.KnownGeneration, TabletVersionInfo);
     } else {
         PipeConnectAcceptor->Reject(ev, SelfId(), NKikimrProto::TRYLATER, false);
@@ -2104,7 +2141,8 @@ bool TTablet::StopTablet(
                 FollowerStStGuardian = { };
             }
 
-            ReportTabletStateChange(TTabletStateInfo::Terminating);
+            const ui32 reportGeneration = ActualGeneration ? ActualGeneration : SuggestedGeneration;
+            ReportTabletStateChange(TTabletStateInfo::Terminating, reportGeneration);
             SendTabletStateUpdates(NKikimrTabletBase::TEvTabletStateUpdate::StateTerminating);
         }
 
@@ -2210,7 +2248,7 @@ void TTablet::CancelTablet(TEvTablet::TEvTabletDead::EReason reason, const TStri
     if (NeedCleanupOnLockedPath)
         Send(StateStorageInfo.ProxyID, new TEvStateStorage::TEvCleanup(TabletID(), SelfId()));
 
-    ReportTabletStateChange(TTabletStateInfo::Dead);
+    ReportTabletStateChange(TTabletStateInfo::Dead, reportedGeneration);
     SendTabletStateUpdates(NKikimrTabletBase::TEvTabletStateUpdate::StateDead);
     TabletStateSubscribers.clear();
 
@@ -2247,6 +2285,7 @@ void TTablet::Handle(TEvTablet::TEvTabletStateSubscribe::TPtr& ev) {
     }
     subscriber.Cookie = ev->Cookie;
     subscriber.SeqNo = msg->Record.GetSeqNo();
+    subscriber.WatchFollowers = msg->Record.GetWatchFollowers();
     subscriber.InterconnectSession = ev->InterconnectSession;
 
     if (subscriber.InterconnectSession) {
@@ -2275,8 +2314,26 @@ void TTablet::Handle(TEvTablet::TEvTabletStateUnsubscribe::TPtr& ev) {
     }
 }
 
-void TTablet::SendTabletStateUpdate(const TTabletStateSubscriber& subscriber, NKikimrTabletBase::TEvTabletStateUpdate::EState state) {
+void TTablet::SendTabletStateUpdate(const TTabletStateSubscriber& subscriber,
+        NKikimrTabletBase::TEvTabletStateUpdate::EState state, const TLeaderInfo* readyFollower) {
     auto replyMsg = MakeHolder<TEvTablet::TEvTabletStateUpdate>(TabletID(), subscriber.SeqNo, state, UserTablet);
+    replyMsg->Record.SetLeader(Leader);
+    if (state == NKikimrTabletBase::TEvTabletStateUpdate::StateActive && subscriber.WatchFollowers && Leader) {
+        auto addFollower = [&replyMsg](const TLeaderInfo& follower) {
+            if (follower.FollowerTablet) {
+                auto* ready = replyMsg->Record.AddReadyFollowers();
+                ActorIdToProto(follower.FollowerId, ready->MutableActorId());
+                TEvTablet::SetReadyFollower(ready, follower.TabletFollowerId, follower.FollowerTablet);
+            }
+        };
+        if (readyFollower) {
+            addFollower(*readyFollower);
+        } else {
+            for (const auto& [actorId, follower] : LeaderInfo) {
+                addFollower(follower);
+            }
+        }
+    }
 
     SendViaSession(
         subscriber.InterconnectSession,
@@ -2405,14 +2462,14 @@ void TTablet::LockedInitializationPath() {
 
     NeedCleanupOnLockedPath = true;
     Become(&TThis::StateLock);
-    ReportTabletStateChange(TTabletStateInfo::Lock);
+    ReportTabletStateChange(TTabletStateInfo::Lock, StateStorageInfo.KnownGeneration);
 }
 
 void TTablet::StartRecovery() {
     Become(&TThis::StateRecovery);
     PipeConnectAcceptor->Activate(SelfId(), UserTablet, true, StateStorageInfo.KnownGeneration, TabletVersionInfo);
 
-    ReportTabletStateChange(TTabletStateInfo::Active);
+    ReportTabletStateChange(TTabletStateInfo::Active, StateStorageInfo.KnownGeneration);
     SendTabletStateUpdates(NKikimrTabletBase::TEvTabletStateUpdate::StateActive);
 }
 
@@ -2435,7 +2492,7 @@ void TTablet::Handle(TEvTablet::TEvCompleteRecoveryBoot::TPtr& ev) {
         Register(CreateTabletReqWriteLog(SelfId(), logid, entry.Release(), refs, TEvBlobStorage::TEvPut::TacticMinLatency,
             Info.Get(), Relevance, /*isZeroEntry=*/ false));
 
-        ReportTabletStateChange(TTabletStateInfo::WriteZeroEntry);
+        ReportTabletStateChange(TTabletStateInfo::WriteZeroEntry, StateStorageInfo.KnownGeneration);
 
         // Boot tablet with empty graph
         auto graph = MakeIntrusive<TEvTablet::TDependencyGraph>(std::pair<ui32, ui32>(0, 0));
@@ -2504,6 +2561,7 @@ TTablet::TTablet(const TActorId &launcher, TTabletStorageInfo *info, TTabletSetu
     , Info(info)
     , SetupInfo(setupInfo)
     , SuggestedGeneration(suggestedGeneration)
+    , ActualGeneration(0)
     , NeedCleanupOnLockedPath(false)
     , GcCounter(0)
     , PipeConnectAcceptor(NTabletPipe::CreateConnectAcceptor(info->TabletID))
@@ -2537,7 +2595,7 @@ TAutoPtr<IEventHandle> TTablet::AfterRegister(const TActorId &self, const TActor
 
 void TTablet::RetryFollowerBootstrapOrWait() {
     if (FollowerInfo.RetryRound) {
-        ReportTabletStateChange(TTabletStateInfo::ResolveLeader);
+        ReportTabletStateChange(TTabletStateInfo::ResolveLeader, Max(SuggestedGeneration, StateStorageInfo.KnownGeneration));
 
         TActivationContext::Schedule(TDuration::MilliSeconds(2000), new IEventHandle(
             SelfId(), SelfId(),
@@ -2571,7 +2629,7 @@ void TTablet::BootstrapFollower() {
     }
 
     Become(&TThis::StateResolveLeader);
-    ReportTabletStateChange(TTabletStateInfo::ResolveLeader);
+    ReportTabletStateChange(TTabletStateInfo::ResolveLeader, Max(ActualGeneration, SuggestedGeneration));
 }
 
 void TTablet::Bootstrap() {
@@ -2582,9 +2640,11 @@ void TTablet::Bootstrap() {
     if (enInt) {
         IntrospectionTrace.Reset(NTracing::CreateTrace(NTracing::ITrace::TypeSysTabletBootstrap));
     }
-    ReportTabletStateChange(TTabletStateInfo::Created); // useless?
+    ReportTabletStateChange(TTabletStateInfo::Created, SuggestedGeneration); // useless?
     StateStorageInfo.ProxyID = MakeStateStorageProxyID();
-    Send(StateStorageInfo.ProxyID, new TEvStateStorage::TEvLookup(TabletID(), 0, TEvStateStorage::TProxyOptions(TEvStateStorage::TProxyOptions::SigAsync)));
+    TEvStateStorage::TProxyOptions lookupOptions(TEvStateStorage::TProxyOptions::SigAsync);
+    lookupOptions.WaitForAllRingGroups = true;
+    Send(StateStorageInfo.ProxyID, new TEvStateStorage::TEvLookup(TabletID(), 0, lookupOptions));
     if (IntrospectionTrace) {
         IntrospectionTrace->Attach(MakeHolder<NTracing::TOnTabletBootstrap>(SuggestedGeneration, true, StateStorageInfo.ProxyID));
     }
@@ -2592,7 +2652,7 @@ void TTablet::Bootstrap() {
     PipeConnectAcceptor->Detach(SelfId());
     SendTabletStateUpdates(NKikimrTabletBase::TEvTabletStateUpdate::StateBooting);
     Become(&TThis::StateResolveStateStorage);
-    ReportTabletStateChange(TTabletStateInfo::ResolveStateStorage);
+    ReportTabletStateChange(TTabletStateInfo::ResolveStateStorage, SuggestedGeneration);
 }
 
 void TTablet::ExternalWriteZeroEntry(TTabletStorageInfo *info, ui32 gen, TActorIdentity owner, TMessageRelevanceWatcher relevance) {

@@ -1,6 +1,7 @@
 #include "blobstorage_monactors.h"
 #include "blobstorage_db.h"
 #include "skeleton_mon_dbmainpage.h"
+#include "skeleton_mon_restore_part.h"
 #include "skeleton_mon_util.h"
 
 #include <ydb/core/blobstorage/base/blobstorage_events.h>
@@ -8,9 +9,14 @@
 #include <ydb/library/actors/core/hfunc.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/mon.h>
+#include <library/cpp/html/escape/escape.h>
 #include <library/cpp/monlib/service/pages/templates.h>
 
 #include <ydb/core/blobstorage/vdisk/hulldb/base/hullbase_barrier.h>
+
+#include <util/stream/format.h>
+
+#include <array>
 
 namespace NKikimr {
 
@@ -25,7 +31,7 @@ namespace NKikimr {
         friend class TActorBootstrapped<TMonErrorActor>;
 
         void Bootstrap(const TActorContext &ctx) {
-            ctx.Send(NotifyId, new TEvents::TEvGone);
+            ctx.Send(NotifyId, NActors::NewEvent<TEvents::TEvGone>());
             ctx.Send(Ev->Sender, NMonUtil::PrepareError(Explanation));
             Die(ctx);
         }
@@ -75,63 +81,63 @@ namespace NKikimr {
         void Bootstrap(const TActorContext &ctx) {
             // send requests to all actors
             if (bool(TActorId(Db->SkeletonID))) {
-                ctx.Send(Db->SkeletonID, new NMon::TEvHttpInfo(Ev->Get()->Request, TDbMon::SkeletonStateId));
+                ctx.Send(Db->SkeletonID, NActors::NewEvent<NMon::TEvHttpInfo>(Ev->Get()->Request, TDbMon::SkeletonStateId));
                 Counter++;
-                ctx.Send(Db->SkeletonID, new NMon::TEvHttpInfo(Ev->Get()->Request, TDbMon::HullInfoId));
+                ctx.Send(Db->SkeletonID, NActors::NewEvent<NMon::TEvHttpInfo>(Ev->Get()->Request, TDbMon::HullInfoId));
                 Counter++;
-                ctx.Send(Db->SkeletonID, new NMon::TEvHttpInfo(Ev->Get()->Request, TDbMon::DelayedCompactionDeleterId));
+                ctx.Send(Db->SkeletonID, NActors::NewEvent<NMon::TEvHttpInfo>(Ev->Get()->Request, TDbMon::DelayedCompactionDeleterId));
                 Counter++;
             }
 
             if (bool(TActorId(Db->SyncerID))) {
-                ctx.Send(Db->SyncerID, new NMon::TEvHttpInfo(Ev->Get()->Request, TDbMon::SyncerInfoId));
+                ctx.Send(Db->SyncerID, NActors::NewEvent<NMon::TEvHttpInfo>(Ev->Get()->Request, TDbMon::SyncerInfoId));
                 Counter++;
             }
 
             if (bool(TActorId(Db->SyncLogID))) {
-                ctx.Send(Db->SyncLogID, new NMon::TEvHttpInfo(Ev->Get()->Request, TDbMon::SyncLogId));
+                ctx.Send(Db->SyncLogID, NActors::NewEvent<NMon::TEvHttpInfo>(Ev->Get()->Request, TDbMon::SyncLogId));
                 Counter++;
             }
 
             if (bool(TActorId(Db->ReplID))) {
-                ctx.Send(Db->ReplID, new NMon::TEvHttpInfo(Ev->Get()->Request, TDbMon::ReplId));
+                ctx.Send(Db->ReplID, NActors::NewEvent<NMon::TEvHttpInfo>(Ev->Get()->Request, TDbMon::ReplId));
                 Counter++;
             }
 
             if (bool(TActorId(Db->LogCutterID))) {
-                ctx.Send(Db->LogCutterID, new NMon::TEvHttpInfo(Ev->Get()->Request, TDbMon::LogCutterId));
+                ctx.Send(Db->LogCutterID, NActors::NewEvent<NMon::TEvHttpInfo>(Ev->Get()->Request, TDbMon::LogCutterId));
                 Counter++;
             }
 
             if (bool(TActorId(Db->HugeKeeperID))) {
-                ctx.Send(Db->HugeKeeperID, new NMon::TEvHttpInfo(Ev->Get()->Request, TDbMon::HugeKeeperId));
+                ctx.Send(Db->HugeKeeperID, NActors::NewEvent<NMon::TEvHttpInfo>(Ev->Get()->Request, TDbMon::HugeKeeperId));
                 Counter++;
             }
 
             if (bool(TActorId(Db->DskSpaceTrackerID))) {
-                ctx.Send(Db->DskSpaceTrackerID, new NMon::TEvHttpInfo(Ev->Get()->Request, TDbMon::DskSpaceTrackerId));
+                ctx.Send(Db->DskSpaceTrackerID, NActors::NewEvent<NMon::TEvHttpInfo>(Ev->Get()->Request, TDbMon::DskSpaceTrackerId));
                 Counter++;
             }
 
             if (bool(LocalRecovActorID)) {
-                ctx.Send(LocalRecovActorID, new NMon::TEvHttpInfo(Ev->Get()->Request, TDbMon::LocalRecovInfoId));
+                ctx.Send(LocalRecovActorID, NActors::NewEvent<NMon::TEvHttpInfo>(Ev->Get()->Request, TDbMon::LocalRecovInfoId));
                 Counter++;
             }
 
             if (bool(TActorId(Db->AnubisRunnerID))) {
-                ctx.Send(Db->AnubisRunnerID, new NMon::TEvHttpInfo(Ev->Get()->Request, TDbMon::AnubisRunnerId));
+                ctx.Send(Db->AnubisRunnerID, NActors::NewEvent<NMon::TEvHttpInfo>(Ev->Get()->Request, TDbMon::AnubisRunnerId));
                 Counter++;
             }
 
-            ctx.Send(Db->SkeletonID, new NMon::TEvHttpInfo(Ev->Get()->Request, TDbMon::ScrubId));
+            ctx.Send(Db->SkeletonID, NActors::NewEvent<NMon::TEvHttpInfo>(Ev->Get()->Request, TDbMon::ScrubId));
             Counter++;
 
-            ctx.Send(Db->SkeletonID, new NMon::TEvHttpInfo(Ev->Get()->Request, TDbMon::Shred));
+            ctx.Send(Db->SkeletonID, NActors::NewEvent<NMon::TEvHttpInfo>(Ev->Get()->Request, TDbMon::Shred));
             Counter++;
 
             if (Counter) {
                 // set up timeout, after which we reply
-                ctx.Schedule(TDuration::Seconds(10), new TEvents::TEvWakeup());
+                ctx.Schedule(TDuration::Seconds(10), NActors::NewEvent<TEvents::TEvWakeup>());
 
                 // switch state
                 Become(&TThis::StateFunc);
@@ -164,7 +170,10 @@ namespace NKikimr {
                 DIV_CLASS("row") {
                     DIV_CLASS("col-md-6") {
                         OutputCollapsible(str, "vdisk-counters", "Show/Hide counters", [&] {
-                            Db->VCtx->VDiskCounters->OutputHtml(str);
+                            Db->VCtx->VDiskCounters.Regular->OutputHtml(str);
+                        });
+                        OutputCollapsible(str, "vdisk-extended-counters", "Show/Hide extended counters", [&] {
+                            Db->VCtx->VDiskCounters.Extended->OutputHtml(str);
                         });
                     }
                     DIV_CLASS("col-md-6") {
@@ -213,8 +222,8 @@ namespace NKikimr {
                 Output(HandoffInfo, str, "Handoff");
             }
 
-            ctx.Send(NotifyId, new TEvents::TEvGone);
-            ctx.Send(Ev->Sender, new NMon::TEvHttpInfoRes(str.Str()));
+            ctx.Send(NotifyId, NActors::NewEvent<TEvents::TEvGone>());
+            ctx.Send(Ev->Sender, NActors::NewEvent<NMon::TEvHttpInfoRes>(str.Str()));
             Die(ctx);
         }
 
@@ -447,7 +456,7 @@ namespace NKikimr {
 
         void OutputForm(const TActorContext &ctx, const TString &dbnameParam) {
             TString html = BuildForm(dbnameParam, "LogoBlob", "[tablet:gen:step:channel:cookie:blobsize:partid]", true);
-            Finish(ctx, new NMon::TEvHttpInfoRes(html));
+            Finish(ctx, NActors::NewEvent<NMon::TEvHttpInfoRes>(html));
         }
 
         void Bootstrap(const TActorContext &ctx) {
@@ -508,7 +517,7 @@ namespace NKikimr {
             }
 
             // set up timeout, after which we reply
-            ctx.Schedule(TDuration::Seconds(10), new TEvents::TEvWakeup());
+            ctx.Schedule(TDuration::Seconds(10), NActors::NewEvent<TEvents::TEvWakeup>());
 
             // switch state
             this->Become(&TSkeletonFrontMonLogoBlobsQueryActor::StateFunc);
@@ -575,7 +584,7 @@ namespace NKikimr {
                         }
                     }
                 }
-                Finish(ctx, new NMon::TEvHttpInfoRes(str.Str()));
+                Finish(ctx, NActors::NewEvent<NMon::TEvHttpInfoRes>(str.Str()));
             } else {
                 auto res = std::make_unique<TEvGetLogoBlobResponse>();
                 for (ui32 i = 0; i < size; i++) {
@@ -589,7 +598,7 @@ namespace NKikimr {
             if constexpr (IsHttpInfo) {
                 TStringStream str;
                 str << "<strong><strong>" << error << "</strong></strong>";
-                Finish(ctx, new NMon::TEvHttpInfoRes(str.Str()));
+                Finish(ctx, NActors::NewEvent<NMon::TEvHttpInfoRes>(str.Str()));
             } else {
                 auto res = std::make_unique<TEvGetLogoBlobResponse>();
                 res->Record.set_error_msg(error);
@@ -602,7 +611,7 @@ namespace NKikimr {
         }
 
         void Finish(const TActorContext &ctx, IEventBase *ev) {
-            ctx.Send(NotifyId, new TEvents::TEvGone);
+            ctx.Send(NotifyId, NActors::NewEvent<TEvents::TEvGone>());
             ctx.Send(Ev->Sender, ev);
             this->Die(ctx);
         }
@@ -664,7 +673,7 @@ namespace NKikimr {
 
         void OutputForm(const TActorContext &ctx, const TString &dbnameParam) {
             TString html = BuildForm(dbnameParam, "Barrier", "[tablet:channel:gen:gencounter]", false);
-            Finish(ctx, new NMon::TEvHttpInfoRes(html));
+            Finish(ctx, NActors::NewEvent<NMon::TEvHttpInfoRes>(html));
         }
 
         void Bootstrap(const TActorContext &ctx) {
@@ -729,7 +738,7 @@ namespace NKikimr {
             }
 
             // set up timeout, after which we reply
-            ctx.Schedule(TDuration::Seconds(10), new TEvents::TEvWakeup());
+            ctx.Schedule(TDuration::Seconds(10), NActors::NewEvent<TEvents::TEvWakeup>());
 
             // switch state
             Become(&TThis::StateFunc);
@@ -783,17 +792,17 @@ namespace NKikimr {
                 }
             }
 
-            Finish(ctx, new NMon::TEvHttpInfoRes(str.Str()));
+            Finish(ctx, NActors::NewEvent<NMon::TEvHttpInfoRes>(str.Str()));
         }
 
         void HandleWakeup(const TActorContext &ctx) {
             TStringStream str;
             str << "<strong><strong>Timeout</strong></strong>";
-            Finish(ctx, new NMon::TEvHttpInfoRes(str.Str()));
+            Finish(ctx, NActors::NewEvent<NMon::TEvHttpInfoRes>(str.Str()));
         }
 
         void Finish(const TActorContext &ctx, IEventBase *ev) {
-            ctx.Send(NotifyId, new TEvents::TEvGone);
+            ctx.Send(NotifyId, NActors::NewEvent<TEvents::TEvGone>());
             ctx.Send(Ev->Sender, ev);
             Die(ctx);
         }
@@ -981,7 +990,7 @@ namespace NKikimr {
                 // send TEvDbStat message
                 ctx.Send(SkeletonFrontID, msg.Msg.release());
                 // set up timeout, after which we reply
-                ctx.Schedule(TDuration::Seconds(10), new TEvents::TEvWakeup());
+                ctx.Schedule(TDuration::Seconds(10), NActors::NewEvent<TEvents::TEvWakeup>());
                 // switch state
                 Become(&TThis::StateFunc);
             }
@@ -989,17 +998,17 @@ namespace NKikimr {
 
         void Handle(TEvBlobStorage::TEvVDbStatResult::TPtr &ev, const TActorContext &ctx) {
             const NKikimrBlobStorage::TEvVDbStatResult &rec = ev->Get()->Record;
-            Finish(ctx, new NMon::TEvHttpInfoRes(rec.GetData()));
+            Finish(ctx, NActors::NewEvent<NMon::TEvHttpInfoRes>(rec.GetData()));
         }
 
         void HandleWakeup(const TActorContext &ctx) {
             TStringStream str;
             str << "<strong><strong>Timeout</strong></strong>";
-            Finish(ctx, new NMon::TEvHttpInfoRes(str.Str()));
+            Finish(ctx, NActors::NewEvent<NMon::TEvHttpInfoRes>(str.Str()));
         }
 
         void Finish(const TActorContext &ctx, IEventBase *ev) {
-            ctx.Send(NotifyId, new TEvents::TEvGone);
+            ctx.Send(NotifyId, NActors::NewEvent<TEvents::TEvGone>());
             ctx.Send(Ev->Sender, ev);
             Die(ctx);
         }
@@ -1038,6 +1047,417 @@ namespace NKikimr {
         {}
     };
 
+    ////////////////////////////////////////////////////////////////////////////
+    // TSkeletonFrontMonSpaceReportActor
+    ////////////////////////////////////////////////////////////////////////////
+    class TSkeletonFrontMonSpaceReportActor : public TActorBootstrapped<TSkeletonFrontMonSpaceReportActor> {
+    public:
+        enum class EOutputFormat {
+            RawProto,
+            Visualization,
+        };
+
+    private:
+        struct TBreakdownItem {
+            const char* Name;
+            const char* Group;
+            ui64 Bytes;
+            const char* ProgressBarClass;
+        };
+
+        static constexpr size_t BreakdownItemCount = 15;
+        using TBreakdownItems = std::array<TBreakdownItem, BreakdownItemCount>;
+
+        enum EWakeupTag : ui64 {
+            Retry = 1,
+            Timeout = 2,
+        };
+
+        const TActorId NotifyId;
+        const TActorId SkeletonFrontID;
+        NMon::TEvHttpInfo::TPtr Ev;
+        const EOutputFormat OutputFormat;
+        const bool ForceRecalculation;
+
+        friend class TActorBootstrapped<TSkeletonFrontMonSpaceReportActor>;
+
+        static TString FormatBytes(ui64 bytes) {
+            return TStringBuilder() << HumanReadableSize(bytes, SF_BYTES) << " (" << bytes << " bytes)";
+        }
+
+        static TString FormatBytes(i64 bytes) {
+            return TStringBuilder() << HumanReadableSize(bytes, SF_BYTES) << " (" << bytes << " bytes)";
+        }
+
+        static TString FormatTimestamp(ui64 unixMs) {
+            return unixMs ? TInstant::MilliSeconds(unixMs).ToString() : TString("Unknown");
+        }
+
+        static TString FormatAge(ui64 unixMs) {
+            const ui64 nowMs = TInstant::Now().MilliSeconds();
+            return unixMs && unixMs <= nowMs
+                ? TDuration::MilliSeconds(nowMs - unixMs).ToString()
+                : TString("Unknown");
+        }
+
+        static TBreakdownItems GetBreakdownItems(
+                const NKikimrVDisk::TVDiskSpaceBreakdown& breakdown)
+        {
+            return {{
+                {"Useful blob data", "Useful data", breakdown.GetUsefulBlobDataBytes(),
+                    "progress-bar progress-bar-success"},
+                {"Live metadata", "Metadata", breakdown.GetLiveMetadataBytes(),
+                    "progress-bar progress-bar-info"},
+                {"Live auxiliary data", "System data", breakdown.GetLiveAuxiliaryDataBytes(),
+                    "progress-bar"},
+                {"GC-dead blob data", "Garbage", breakdown.GetGcDeadBlobDataBytes(),
+                    "progress-bar progress-bar-danger"},
+                {"GC-dead metadata", "Garbage", breakdown.GetGcDeadMetadataBytes(),
+                    "progress-bar progress-bar-danger"},
+                {"Merge-redundant blob data", "Garbage", breakdown.GetMergeRedundantBlobDataBytes(),
+                    "progress-bar progress-bar-danger"},
+                {"Merge-redundant metadata", "Garbage", breakdown.GetMergeRedundantMetadataBytes(),
+                    "progress-bar progress-bar-danger"},
+                {"Write padding", "Fragmentation", breakdown.GetWritePaddingBytes(),
+                    "progress-bar progress-bar-warning"},
+                {"Slot internal fragmentation", "Fragmentation", breakdown.GetSlotInternalFragmentationBytes(),
+                    "progress-bar progress-bar-warning"},
+                {"Free slot space", "Fragmentation", breakdown.GetFreeSlotBytes(),
+                    "progress-bar progress-bar-warning"},
+                {"Free stripe space", "Fragmentation", breakdown.GetFreeStripeBytes(),
+                    "progress-bar progress-bar-warning"},
+                {"Chunk tail", "Other", breakdown.GetChunkTailBytes(),
+                    "progress-bar progress-bar-striped"},
+                {"Free chunk reserve", "Other", breakdown.GetFreeChunkReserveBytes(),
+                    "progress-bar progress-bar-striped"},
+                {"Locked or quarantined", "Other", breakdown.GetLockedOrQuarantinedBytes(),
+                    "progress-bar progress-bar-striped"},
+                {"Unclassified", "Other", breakdown.GetUnclassifiedBytes(),
+                    "progress-bar progress-bar-striped"},
+            }};
+        }
+
+        static ui64 GetAccountedBytes(const NKikimrVDisk::TVDiskSpaceBreakdown& breakdown) {
+            ui64 result = 0;
+            for (const TBreakdownItem& item : GetBreakdownItems(breakdown)) {
+                result += item.Bytes;
+            }
+            return result;
+        }
+
+        static double GetPercentage(ui64 bytes, ui64 totalBytes) {
+            return totalBytes ? 100.0 * static_cast<double>(bytes) / static_cast<double>(totalBytes) : 0.0;
+        }
+
+        static void RenderBreakdownMarker(IOutputStream& str, const TBreakdownItem& item) {
+            str << "<span class=\"progress\" aria-hidden=\"true\" "
+                << "style=\"display:inline-block;width:1em;height:1em;margin:0 0.25em 0 0;vertical-align:middle\">"
+                << "<span class=\"" << item.ProgressBarClass
+                << "\" style=\"width:100%;height:100%\"></span></span>";
+        }
+
+        static void RenderBreakdownBar(
+                IOutputStream& str,
+                const NKikimrVDisk::TVDiskSpaceBreakdown& breakdown,
+                ui64 totalBytes)
+        {
+            const auto items = GetBreakdownItems(breakdown);
+            totalBytes = Max(totalBytes, GetAccountedBytes(breakdown));
+            str << "<div class=\"progress\" style=\"margin-bottom:0\">";
+            for (const TBreakdownItem& item : items) {
+                if (!item.Bytes) {
+                    continue;
+                }
+                const double percentage = GetPercentage(item.Bytes, totalBytes);
+                str << "<div class=\"" << item.ProgressBarClass
+                    << "\" role=\"progressbar\" style=\"width:" << Sprintf("%.6f", percentage)
+                    << "%\" title=\"" << item.Name << ": " << FormatBytes(item.Bytes)
+                    << " (" << Sprintf("%.2f", percentage) << "%)\"></div>";
+            }
+            str << "</div>";
+        }
+
+        static void RenderSummaryRow(IOutputStream& str, const char* name, const TString& value) {
+            HTML(str) {
+                TABLER() {
+                    TABLED() { str << name; }
+                    TABLED() { str << value; }
+                }
+            }
+        }
+
+        static void RenderComponentRow(
+                IOutputStream& str,
+                const TString& name,
+                const NKikimrVDisk::TVDiskSpaceComponent& component)
+        {
+            const ui64 accountedBytes = GetAccountedBytes(component.GetBreakdown());
+            HTML(str) {
+                TABLER() {
+                    TABLED() { str << name; }
+                    TABLED_ATTRS({{"data-text", ToString(component.GetChunkCount())}}) {
+                        str << component.GetChunkCount();
+                    }
+                    TABLED_ATTRS({{"data-text", ToString(component.GetAllocatedBytes())}}) {
+                        str << FormatBytes(component.GetAllocatedBytes());
+                    }
+                    TABLED_ATTRS({{"data-text", ToString(component.GetStripedBytes())}}) {
+                        str << FormatBytes(component.GetStripedBytes());
+                    }
+                    TABLED_ATTRS({{"data-text", ToString(accountedBytes)}}) {
+                        str << FormatBytes(accountedBytes);
+                    }
+                    TABLED_ATTRS({{"data-text", ToString(accountedBytes)}}) {
+                        RenderBreakdownBar(str, component.GetBreakdown(), component.GetAllocatedBytes());
+                    }
+                }
+            }
+        }
+
+        static void RenderVisualization(const NKikimrVDisk::TGetVDiskSpaceReportResponse& response, IOutputStream& str) {
+            HTML(str) {
+                DIV_CLASS("panel panel-info") {
+                    DIV_CLASS("panel-heading") {
+                        str << "VDisk Space Report"
+                            << "<a class=\"btn btn-primary btn-xs navbar-right\""
+                            << " href=\"?type=spacereport\">Raw Proto</a>"
+                            << "<a class=\"btn btn-warning btn-xs navbar-right\" style=\"margin-right:5px\""
+                            << " href=\"?type=spacereportvisual&force=1\">Recalculate</a>";
+                    }
+                    DIV_CLASS("panel-body") {
+                        const bool ok = response.GetStatus() == NKikimrProto::EReplyStatus_Name(NKikimrProto::OK);
+                        DIV_CLASS(ok ? "alert alert-success" : "alert alert-warning") {
+                            STRONG() { str << "Status: "; }
+                            str << NHtml::EscapeText(response.GetStatus());
+                            if (response.GetErrorReason()) {
+                                str << "<br>" << NHtml::EscapeText(response.GetErrorReason());
+                            }
+                        }
+
+                        if (!response.HasReport()) {
+                            return;
+                        }
+
+                        const auto& report = response.GetReport();
+                        H4_CLASS("text-info") { str << "Summary"; }
+                        TABLE_CLASS("table table-condensed") {
+                            TABLEBODY() {
+                                RenderSummaryRow(str, "Chunk size", FormatBytes(report.GetChunkSizeBytes()));
+                                RenderSummaryRow(str, "PDisk allocated chunks", ToString(report.GetPDiskAllocatedChunks()));
+                                RenderSummaryRow(str, "PDisk allocated space", FormatBytes(report.GetPDiskAllocatedBytes()));
+                                RenderSummaryRow(str, "Accounted space", FormatBytes(report.GetAccountedBytes()));
+                                RenderSummaryRow(str, "Reconciliation delta", FormatBytes(report.GetReconciliationDeltaBytes()));
+                                RenderSummaryRow(str, "Collection started",
+                                    FormatTimestamp(report.GetCollectionStartedAtUnixMs()));
+                                RenderSummaryRow(str, "Collection completed",
+                                    FormatTimestamp(report.GetCollectionCompletedAtUnixMs()));
+                                if (report.GetCollectionStartedAtUnixMs()
+                                        && report.GetCollectionCompletedAtUnixMs() >= report.GetCollectionStartedAtUnixMs()) {
+                                    RenderSummaryRow(str, "Collection duration", TDuration::MilliSeconds(
+                                        report.GetCollectionCompletedAtUnixMs()
+                                            - report.GetCollectionStartedAtUnixMs()).ToString());
+                                }
+                                RenderSummaryRow(str, "Report age",
+                                    FormatAge(report.GetCollectionCompletedAtUnixMs()));
+                            }
+                        }
+                        DIV_CLASS("text-muted") {
+                            str << "This is the latest report cached by the VDisk. Values are sampled without a global "
+                                << "snapshot; reconciliation delta and unclassified space may be nonzero.";
+                        }
+
+                        H4_CLASS("text-info") { str << "Total breakdown"; }
+                        RenderBreakdownBar(str, report.GetTotal(), report.GetPDiskAllocatedBytes());
+                        TABLE_SORTABLE_CLASS("table table-condensed table-striped") {
+                            TABLEHEAD() {
+                                TABLER() {
+                                    TABLEH() { str << "Category"; }
+                                    TABLEH() { str << "Group"; }
+                                    TABLEH() { str << "Space"; }
+                                    TABLEH() { str << "% of PDisk allocation"; }
+                                }
+                            }
+                            TABLEBODY() {
+                                for (const TBreakdownItem& item : GetBreakdownItems(report.GetTotal())) {
+                                    TABLER() {
+                                        TABLED() {
+                                            RenderBreakdownMarker(str, item);
+                                            str << item.Name;
+                                        }
+                                        TABLED() { str << item.Group; }
+                                        TABLED_ATTRS({{"data-text", ToString(item.Bytes)}}) {
+                                            str << FormatBytes(item.Bytes);
+                                        }
+                                        const double percentage = GetPercentage(item.Bytes, report.GetPDiskAllocatedBytes());
+                                        TABLED_ATTRS({{"data-text", Sprintf("%.12f", percentage)}}) {
+                                            str << Sprintf("%.2f%%", percentage);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        H4_CLASS("text-info") { str << "Components"; }
+                        TABLE_SORTABLE_CLASS("table table-condensed table-striped") {
+                            TABLEHEAD() {
+                                TABLER() {
+                                    TABLEH() { str << "Component"; }
+                                    TABLEH() { str << "Chunks"; }
+                                    TABLEH() { str << "Allocated"; }
+                                    TABLEH() { str << "Striped"; }
+                                    TABLEH() { str << "Accounted"; }
+                                    TABLEH() { str << "Breakdown"; }
+                                }
+                            }
+                            TABLEBODY() {
+                                RenderComponentRow(str, "LogoBlobs / Inplace", report.GetLogoBlobs());
+                                RenderComponentRow(str, "LogoBlobs / Huge", report.GetHuge().GetTotal());
+                                RenderComponentRow(str, "Blocks", report.GetBlocks());
+                                RenderComponentRow(str, "Barriers", report.GetBarriers());
+                                RenderComponentRow(str, "SyncLog", report.GetSyncLog());
+                                for (const auto& chunkKeeper : report.GetChunkKeeper()) {
+                                    RenderComponentRow(str,
+                                        TStringBuilder() << "ChunkKeeper " << chunkKeeper.GetSubsystemId(),
+                                        chunkKeeper.GetTotal());
+                                }
+                                RenderComponentRow(str, "Unattributed", report.GetUnattributed());
+                            }
+                        }
+
+                        if (report.HasStripeHeap()) {
+                            const auto& stripeHeap = report.GetStripeHeap();
+                            H4_CLASS("text-info") { str << "Stripe heap"; }
+                            TABLE_CLASS("table table-condensed") {
+                                TABLEBODY() {
+                                    RenderSummaryRow(str, "Chunks", ToString(stripeHeap.GetChunkCount()));
+                                    RenderSummaryRow(str, "Allocated", FormatBytes(stripeHeap.GetAllocatedBytes()));
+                                    RenderSummaryRow(str, "Used", FormatBytes(stripeHeap.GetUsedBytes()));
+                                    RenderSummaryRow(str, "Free", FormatBytes(stripeHeap.GetFreeBytes()));
+                                    RenderSummaryRow(str, "Locked free", FormatBytes(stripeHeap.GetLockedFreeBytes()));
+                                }
+                            }
+                            DIV_CLASS("text-muted") {
+                                str << "Allocator summary only; these bytes are already attributed to components above.";
+                            }
+                        }
+
+                        if (report.GetHuge().SizeClassesSize()) {
+                            H4_CLASS("text-info") { str << "LogoBlobs / Huge size classes"; }
+                            TABLE_CLASS("table table-condensed table-striped") {
+                                TABLEHEAD() {
+                                    TABLER() {
+                                        TABLEH() { str << "Slot size"; }
+                                        TABLEH() { str << "Slots/chunk"; }
+                                        TABLEH() { str << "Chunks"; }
+                                        TABLEH() { str << "Live slots"; }
+                                        TABLEH() { str << "GC-dead slots"; }
+                                        TABLEH() { str << "Merge-redundant slots"; }
+                                        TABLEH() { str << "Unclassified slots"; }
+                                        TABLEH() { str << "Accounted"; }
+                                    }
+                                }
+                                TABLEBODY() {
+                                    for (const auto& sizeClass : report.GetHuge().GetSizeClasses()) {
+                                        TABLER() {
+                                            TABLED() { str << FormatBytes(sizeClass.GetSlotSizeBytes()); }
+                                            TABLED() { str << sizeClass.GetSlotsPerChunk(); }
+                                            TABLED() { str << sizeClass.GetChunkCount(); }
+                                            TABLED() { str << sizeClass.GetLiveSlotCount(); }
+                                            TABLED() { str << sizeClass.GetGcDeadSlotCount(); }
+                                            TABLED() { str << sizeClass.GetMergeRedundantSlotCount(); }
+                                            TABLED() { str << sizeClass.GetUnclassifiedSlotCount(); }
+                                            TABLED() { str << FormatBytes(GetAccountedBytes(sizeClass.GetBreakdown())); }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        void SendRequest(const TActorContext& ctx) {
+            auto request = std::make_unique<TEvGetVDiskSpaceReportRequest>();
+            request->Record.SetForceRecalculation(ForceRecalculation);
+            ctx.Send(SkeletonFrontID, request.release());
+        }
+
+        void Bootstrap(const TActorContext &ctx) {
+            SendRequest(ctx);
+            ctx.Schedule(TDuration::Minutes(1), NActors::NewEvent<TEvents::TEvWakeup>(Timeout));
+            Become(&TThis::StateFunc);
+        }
+
+        void Handle(TEvGetVDiskSpaceReportResponse::TPtr &ev, const TActorContext &ctx) {
+            const auto& response = ev->Get()->Record;
+            if (OutputFormat == EOutputFormat::RawProto) {
+                TStringStream str;
+                str << NMonitoring::HTTPOKTEXT << response.DebugString();
+                Finish(ctx, NActors::NewEvent<NMon::TEvHttpInfoRes>(
+                    str.Str(), Ev->Get()->SubRequestId, NMon::TEvHttpInfoRes::Custom));
+            } else if (ForceRecalculation
+                    && response.GetStatus() == NKikimrProto::EReplyStatus_Name(NKikimrProto::NOTREADY)
+                    && !response.HasReport()) {
+                ctx.Schedule(TDuration::Seconds(5), NActors::NewEvent<TEvents::TEvWakeup>(Retry));
+            } else {
+                TStringStream str;
+                RenderVisualization(response, str);
+                Finish(ctx, NActors::NewEvent<NMon::TEvHttpInfoRes>(str.Str(), Ev->Get()->SubRequestId));
+            }
+        }
+
+        void HandleWakeup(TEvents::TEvWakeup::TPtr &ev, const TActorContext &ctx) {
+            switch (ev->Get()->Tag) {
+                case Retry:
+                    SendRequest(ctx);
+                    break;
+                case Timeout:
+                    Finish(ctx, NActors::NewEvent<NMon::TEvHttpInfoRes>(
+                        "<strong>VDisk space report cache is not ready after one minute</strong>"));
+                    break;
+                default:
+                    Y_ABORT("Unexpected VDisk space report wakeup tag");
+            }
+        }
+
+        void Finish(const TActorContext &ctx, IEventBase *ev) {
+            ctx.Send(NotifyId, NActors::NewEvent<TEvents::TEvGone>());
+            ctx.Send(Ev->Sender, ev);
+            Die(ctx);
+        }
+
+        void HandlePoison(TEvents::TEvPoisonPill::TPtr &ev, const TActorContext &ctx) {
+            Y_UNUSED(ev);
+            Die(ctx);
+        }
+
+        STRICT_STFUNC(StateFunc,
+            HFunc(TEvGetVDiskSpaceReportResponse, Handle)
+            HFunc(TEvents::TEvWakeup, HandleWakeup)
+            HFunc(TEvents::TEvPoisonPill, HandlePoison)
+        )
+
+    public:
+        static constexpr NKikimrServices::TActivity::EType ActorActivityType() {
+            return NKikimrServices::TActivity::BS_MON_SF_LBSTAT;
+        }
+
+        TSkeletonFrontMonSpaceReportActor(
+                const TActorId &notifyId,
+                const TActorId &skeletonFrontID,
+                NMon::TEvHttpInfo::TPtr &ev,
+                EOutputFormat outputFormat,
+                bool forceRecalculation)
+            : TActorBootstrapped<TSkeletonFrontMonSpaceReportActor>()
+            , NotifyId(notifyId)
+            , SkeletonFrontID(skeletonFrontID)
+            , Ev(ev)
+            , OutputFormat(outputFormat)
+            , ForceRecalculation(forceRecalculation)
+        {}
+    };
+
     class TRestartVDiskActor : public TActorBootstrapped<TRestartVDiskActor> {
         const ui32 PDiskId;
         const TVDiskID VDiskId;
@@ -1048,9 +1468,9 @@ namespace NKikimr {
         friend class TActorBootstrapped<TRestartVDiskActor>;
 
         void Bootstrap(const TActorContext &ctx) {
-            ctx.Send(WardenId, new TEvBlobStorage::TEvAskRestartVDisk(PDiskId, VDiskId));
-            ctx.Send(NotifyId, new TEvents::TEvGone);
-            ctx.Send(Sender, new NMon::TEvHttpInfoRes(MakeReply()));
+            ctx.Send(WardenId, NActors::NewEvent<TEvBlobStorage::TEvAskRestartVDisk>(PDiskId, VDiskId));
+            ctx.Send(NotifyId, NActors::NewEvent<TEvents::TEvGone>());
+            ctx.Send(Sender, NActors::NewEvent<NMon::TEvHttpInfoRes>(MakeReply()));
             Die(ctx);
         }
 
@@ -1099,10 +1519,10 @@ namespace NKikimr {
                 SkeletonAnswer = "<strong><strong>Skeleton is not ready</strong></strong><br>";
                 Finish(ctx);
             } else {
-                ctx.Send(SkeletonID, new NMon::TEvHttpInfo(Ev->Get()->Request));
+                ctx.Send(SkeletonID, NActors::NewEvent<NMon::TEvHttpInfo>(Ev->Get()->Request));
 
                 // set up timeout, after which we reply
-                ctx.Schedule(TDuration::Seconds(15), new TEvents::TEvWakeup());
+                ctx.Schedule(TDuration::Seconds(15), NActors::NewEvent<TEvents::TEvWakeup>());
 
                 // switch state
                 Become(&TThis::StateFunc);
@@ -1123,8 +1543,8 @@ namespace NKikimr {
                 Output(SkeletonAnswer, str, "Skeleton");
             }
 
-            ctx.Send(NotifyId, new TEvents::TEvGone);
-            ctx.Send(Ev->Sender, new NMon::TEvHttpInfoRes(str.Str()));
+            ctx.Send(NotifyId, NActors::NewEvent<TEvents::TEvGone>());
+            ctx.Send(Ev->Sender, NActors::NewEvent<NMon::TEvHttpInfoRes>(str.Str()));
             Die(ctx);
         }
 
@@ -1182,6 +1602,7 @@ namespace NKikimr {
 
         const TString &type = cgi.Get("type");
         const TString &dbname = cgi.Get("dbname");
+        const bool forceSpaceReportRecalculation = cgi.Get("force") == "1";
         if (type == TString()) {
             return new TSkeletonFrontMonMainPageActor(notifyId, skeletonID, ev, frontHtml);
         } else if (type == "query") {
@@ -1193,6 +1614,8 @@ namespace NKikimr {
                 auto s = Sprintf("Unsupported value '%s' for CGI parameter 'dbname'", dbname.data());
                 return new TMonErrorActor(notifyId, ev, s);
             }
+        } else if (type == "restorepart") {
+            return CreateMonRestorePartRequestActor(selfVDiskId, notifyId, skeletonFrontID, ev);
         } else if (type == "stat") {
             return new TSkeletonFrontMonDbStatActor(selfVDiskId, notifyId, cfg, skeletonFrontID,
                     ev, NKikimrBlobStorage::StatDb, dbname);
@@ -1205,6 +1628,14 @@ namespace NKikimr {
         } else if (type == "hugestat") {
             return new TSkeletonFrontMonDbStatActor(selfVDiskId, notifyId, cfg, skeletonFrontID,
                     ev, NKikimrBlobStorage::StatHugeAction, dbname);
+        } else if (type == "spacereport") {
+            return new TSkeletonFrontMonSpaceReportActor(
+                notifyId, skeletonFrontID, ev, TSkeletonFrontMonSpaceReportActor::EOutputFormat::RawProto,
+                forceSpaceReportRecalculation);
+        } else if (type == "spacereportvisual") {
+            return new TSkeletonFrontMonSpaceReportActor(
+                notifyId, skeletonFrontID, ev, TSkeletonFrontMonSpaceReportActor::EOutputFormat::Visualization,
+                forceSpaceReportRecalculation);
         } else if (type == "dbmainpage") {
             return CreateMonDbMainPageActor(selfVDiskId, notifyId, skeletonFrontID, skeletonID, ev);
         } else if (type == "restart") {

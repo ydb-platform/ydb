@@ -18,7 +18,7 @@ Y_UNIT_TEST_SUITE(ExtraBlockChecks) {
 
         auto block = [&](ui32 generation, ui32 version) {
             runtime->WrapInActorContext(edge, [&] {
-                SendToBSProxy(edge, info->GroupID, new TEvBlobStorage::TEvBlock(tabletId, generation,
+                SendToBSProxy(edge, info->GroupID, NActors::NewEvent<TEvBlobStorage::TEvBlock>(tabletId, generation,
                     TInstant::Max(), issuerGuid, TWriteSource::Unknown, version));
             });
             return env.WaitForEdgeActorEvent<TEvBlobStorage::TEvBlockResult>(edge, false);
@@ -37,6 +37,7 @@ Y_UNIT_TEST_SUITE(ExtraBlockChecks) {
         result = block(10, 2);
         UNIT_ASSERT_VALUES_EQUAL(result->Get()->Status, NKikimrProto::ERROR);
         UNIT_ASSERT(!result->Get()->IsTabletStorageInfoVersionObsolete);
+        UNIT_ASSERT_VALUES_EQUAL(result->Get()->ActualGeneration, 11);
 
         // The rejected version bump must not mutate either record.
         result = block(12, 1);
@@ -50,13 +51,26 @@ Y_UNIT_TEST_SUITE(ExtraBlockChecks) {
         UNIT_ASSERT(result->Get()->IsTabletStorageInfoVersionObsolete);
 
         runtime->WrapInActorContext(edge, [&] {
-            SendToBSProxy(edge, info->GroupID, new TEvBlobStorage::TEvBlock(~tabletId, 4, TInstant::Max(),
+            SendToBSProxy(edge, info->GroupID, NActors::NewEvent<TEvBlobStorage::TEvBlock>(~tabletId, 4, TInstant::Max(),
                 TWriteSource::SyncerMergeBlock));
         });
         result = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvBlockResult>(edge, false);
         UNIT_ASSERT_VALUES_EQUAL(result->Get()->Status, NKikimrProto::OK);
 
         result = block(15, 3);
+        UNIT_ASSERT_VALUES_EQUAL(result->Get()->Status, NKikimrProto::ERROR);
+        UNIT_ASSERT(result->Get()->IsTabletStorageInfoVersionObsolete);
+
+        // A client that omits Version (an old binary) must still be able to raise the block,
+        // and must not clobber the stored version with 0.
+        runtime->WrapInActorContext(edge, [&] {
+            SendToBSProxy(edge, info->GroupID, NActors::NewEvent<TEvBlobStorage::TEvBlock>(tabletId, 16,
+                TInstant::Max(), issuerGuid));
+        });
+        result = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvBlockResult>(edge, false);
+        UNIT_ASSERT_VALUES_EQUAL(result->Get()->Status, NKikimrProto::OK);
+
+        result = block(17, 3);
         UNIT_ASSERT_VALUES_EQUAL(result->Get()->Status, NKikimrProto::ERROR);
         UNIT_ASSERT(result->Get()->IsTabletStorageInfoVersionObsolete);
     }
@@ -76,8 +90,8 @@ Y_UNIT_TEST_SUITE(ExtraBlockChecks) {
 
         const auto& edge = runtime->AllocateEdgeActor(1, __FILE__, __LINE__);
         runtime->WrapInActorContext(edge, [&] {
-            SendToBSProxy(edge, info->GroupID, new TEvBlobStorage::TEvBlock(1, 10, TInstant::Max()));
-            SendToBSProxy(edge, info->GroupID, new TEvBlobStorage::TEvBlock(2, 10, TInstant::Max()));
+            SendToBSProxy(edge, info->GroupID, NActors::NewEvent<TEvBlobStorage::TEvBlock>(1, 10, TInstant::Max()));
+            SendToBSProxy(edge, info->GroupID, NActors::NewEvent<TEvBlobStorage::TEvBlock>(2, 10, TInstant::Max()));
         });
         {
             auto res = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvBlockResult>(edge, false);
@@ -89,7 +103,7 @@ Y_UNIT_TEST_SUITE(ExtraBlockChecks) {
         const TString data = "data";
 
         runtime->WrapInActorContext(edge, [&] {
-            auto ev = std::make_unique<TEvBlobStorage::TEvPut>(TLogoBlobID(1, 11, 1, 0, data.size(), 1), data, TInstant::Max());
+            auto ev = NActors::MakeEventUnique<TEvBlobStorage::TEvPut>(TLogoBlobID(1, 11, 1, 0, data.size(), 1), data, TInstant::Max());
             ev->ExtraBlockChecks.emplace_back(2, 10);
             SendToBSProxy(edge, info->GroupID, ev.release());
         });
@@ -99,7 +113,7 @@ Y_UNIT_TEST_SUITE(ExtraBlockChecks) {
         }
 
         runtime->WrapInActorContext(edge, [&] {
-            SendToBSProxy(edge, info->GroupID, new TEvBlobStorage::TEvPut(TLogoBlobID(1, 11, 1, 0, data.size(), 2), data, TInstant::Max()));
+            SendToBSProxy(edge, info->GroupID, NActors::NewEvent<TEvBlobStorage::TEvPut>(TLogoBlobID(1, 11, 1, 0, data.size(), 2), data, TInstant::Max()));
         });
         {
             auto res = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvPutResult>(edge, false);
@@ -109,10 +123,10 @@ Y_UNIT_TEST_SUITE(ExtraBlockChecks) {
         const TLogoBlobID a(1, 11, 1, 0, data.size(), 3);
         const TLogoBlobID b(1, 11, 1, 0, data.size(), 4);
         runtime->WrapInActorContext(edge, [&] {
-            auto ev = std::make_unique<TEvBlobStorage::TEvPut>(a, data, TInstant::Max());
+            auto ev = NActors::MakeEventUnique<TEvBlobStorage::TEvPut>(a, data, TInstant::Max());
             ev->ExtraBlockChecks.emplace_back(2, 10);
             SendToBSProxy(edge, info->GroupID, ev.release());
-            SendToBSProxy(edge, info->GroupID, new TEvBlobStorage::TEvPut(b, data, TInstant::Max()));
+            SendToBSProxy(edge, info->GroupID, NActors::NewEvent<TEvBlobStorage::TEvPut>(b, data, TInstant::Max()));
         });
         {
             std::unordered_map<TLogoBlobID, NKikimrProto::EReplyStatus> map;

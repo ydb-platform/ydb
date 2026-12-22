@@ -4,17 +4,9 @@
 
 #include <ydb/core/persqueue/public/utils.h>
 
+#include <util/generic/algorithm.h>
+
 namespace NKikimr::NPQ::NPartitionChooser {
-
-#if defined(LOG_PREFIX)
-#error "Already defined LOG_PREFIX"
-#endif
-
-
-#define LOG_PREFIX TStringBuilder() << "TPartitionChooser " << SelfId()                         \
-                    << " (SourceId=" << TThis::SourceId                     \
-                    << ", PreferedPartition=" << TThis::PreferedPartition   \
-                    << ") "
 
 template<typename TPipeCreator>
 class TSMPartitionChooserActor: public TAbstractPartitionChooserActor<TSMPartitionChooserActor<TPipeCreator>, TPipeCreator> {
@@ -33,7 +25,10 @@ public:
                            NWilson::TTraceId traceId)
         : TAbstractPartitionChooserActor<TSMPartitionChooserActor<TPipeCreator>, TPipeCreator>(
                 parentId, chooser, fullConverter, sourceId, preferedPartition, std::move(traceId),
-                config.GetPQTabletConfig().HasId() ? &config.GetPQTabletConfig().GetId() : nullptr)
+                config.GetPQTabletConfig().HasReplicatedTopicId()
+                    ? &config.GetPQTabletConfig().GetReplicatedTopicId()
+                    : (config.GetPQTabletConfig().HasId() ? &config.GetPQTabletConfig().GetId() : nullptr),
+                config.GetPQTabletConfig().GetYdbDatabasePath())
         , Graph(graph) {
     }
 
@@ -43,7 +38,12 @@ public:
         }
         BoundaryPartition = ChoosePartitionSync();
 
-        if (TThis::SourceId) {
+        if (TThis::MigrationEnabled) {
+            if (!BoundaryPartition) {
+                return TThis::ReplyError(TThis::PreferedPartition ? ErrorCode::WRITE_ERROR_PARTITION_INACTIVE : ErrorCode::INITIALIZING, "A partition not choosed", ctx);
+            }
+            TThis::InitTable(ctx);
+        } else if (TThis::SourceId) {
             GetOwnershipFast(ctx);
         } else {
             TThis::Partition = BoundaryPartition;
@@ -53,6 +53,13 @@ public:
 
     TActorIdentity SelfId() const {
         return TActor<TSMPartitionChooserActor<TPipeCreator>>::SelfId();
+    }
+
+    bool IsDescendant(ui32 parentId, ui32 partitionId) const override {
+        const auto* parent = Graph->GetPartition(parentId);
+        return parent && AnyOf(parent->AllChildren, [partitionId](const auto* child) {
+            return child->Id == partitionId;
+        });
     }
 
     void OnSelected(const TActorContext &ctx) override {
@@ -112,10 +119,12 @@ private:
             return TThis::ReplyError(TThis::PreferedPartition ? ErrorCode::WRITE_ERROR_PARTITION_INACTIVE : ErrorCode::INITIALIZING, "A partition not choosed", ctx);
         }
 
-        YDB_LOG_DEBUG_COMP(NKikimrServices::PQ_PARTITION_CHOOSER, "GetOwnershipFast",
-            {"logPrefix", LOG_PREFIX},
+        LOG_D(
+            "GetOwnershipFast",
             {"partition", BoundaryPartition->PartitionId},
-            {"tabletId", BoundaryPartition->TabletId});
+                    {"tabletId",
+            BoundaryPartition->TabletId}
+        );
 
         TThis::PartitionHelper.Open(BoundaryPartition->TabletId, ctx);
         TThis::PartitionHelper.SendCheckPartitionStatusRequest(BoundaryPartition->PartitionId, TThis::SourceId, ctx);
@@ -150,8 +159,9 @@ private:
 
 private:
     void GetOldSeqNo(const TActorContext &ctx) {
-        YDB_LOG_DEBUG_COMP(NKikimrServices::PQ_PARTITION_CHOOSER, "GetOldSeqNo",
-            {"logPrefix", LOG_PREFIX});
+        LOG_D(
+            "GetOldSeqNo"
+        );
         TThis::Become(&TThis::StateGetMaxSeqNo);
 
         const auto* oldNode = Graph->GetPartition(TThis::TableHelper.PartitionId().value());
@@ -213,8 +223,9 @@ private:
 
 private:
     void OnPartitionChosen(const TActorContext& ctx) {
-        YDB_LOG_TRACE_COMP(NKikimrServices::PQ_PARTITION_CHOOSER, "OnPartitionChosen",
-            {"logPrefix", LOG_PREFIX});
+        LOG_T(
+            "OnPartitionChosen"
+        );
 
         if (!TThis::Partition && TThis::PreferedPartition) {
             return TThis::ReplyError(ErrorCode::BAD_REQUEST,
@@ -254,7 +265,5 @@ private:
     const TPartitionInfo* BoundaryPartition = nullptr;
     const std::shared_ptr<TPartitionGraph> Graph;
 };
-
-#undef LOG_PREFIX
 
 } // namespace NKikimr::NPQ::NPartitionChooser

@@ -9,17 +9,11 @@
 #include <ydb/core/persqueue/writer/metadata_initializers.h>
 #include <ydb/library/wilson_ids/wilson.h>
 
+#include <ydb/library/aclib/aclib.h>
+
+#include <memory>
+
 namespace NKikimr::NPQ::NPartitionChooser {
-
-#if defined(LOG_PREFIX)
-#error "Already defined LOG_PREFIX"
-#endif
-
-
-#define LOG_PREFIX TStringBuilder() << "TPartitionChooser " << SelfId()                  \
-                    << " (SourceId=" << SourceId                     \
-                    << ", PreferedPartition=" << PreferedPartition   \
-                    << ") "
 
 using TPartitionInfo = typename IPartitionChooser::TPartitionInfo;
 
@@ -42,7 +36,8 @@ public:
                                    const TString& sourceId,
                                    std::optional<ui32> preferedPartition,
                                    NWilson::TTraceId traceId,
-                                   const NKikimrPQ::TPQTabletConfig::TTopicId* topicId = nullptr)
+                                   const NKikimrPQ::TPQTabletConfig::TTopicId* topicId = nullptr,
+                                   const TString& database = {})
         : TBase(NKikimrServices::PQ_PARTITION_CHOOSER)
         , Parent(parentId)
         , SourceId(sourceId)
@@ -51,6 +46,7 @@ public:
         , Span(TWilsonTopic::TopicDetailed, std::move(traceId), "Topic.ChoosePartition")
         , TableHelper(fullConverter, topicId)
         , PartitionHelper(Span.GetTraceId())
+        , LocalDatabase(database)
     {
     }
 
@@ -58,9 +54,10 @@ public:
         return TActor<TDerived>::SelfId();
     }
 
-    TString BuildLogPrefix() const override {
-        return TStringBuilder() << " (SourceId=" << SourceId
-            << ", PreferedPartition=" << PreferedPartition << ") ";
+    TStructuredMessage BuildLogPrefix() const override {
+        return YDB_LOG_CREATE_MESSAGE(
+            {"sourceId", SourceId},
+            {"preferredPartition", PreferedPartition});
     }
 
     void OnException(const std::exception& exc) override {
@@ -71,6 +68,20 @@ public:
 
     [[nodiscard]] bool Initialize(const NActors::TActorContext& ctx) {
         if (TableHelper.Initialize(ctx, SourceId)) {
+            MigrationEnabled = SourceId && !AppData(ctx)->PQConfig.GetTopicsAreFirstClassCitizen()
+                && AppData(ctx)->FeatureFlags.GetEnableTopicSourceIdMappingById()
+                && AppData(ctx)->FeatureFlags.GetEnablePartitionMappingTableMigrationPhase1();
+            if (MigrationEnabled) {
+                if (LocalDatabase.empty()) {
+                    ReplyError(ErrorCode::INITIALIZING,
+                        "Partition mapping migration requires a topic database", ctx);
+                    return false;
+                }
+                if (!AppData(ctx)->FeatureFlags.GetEnablePartitionMappingTableMigrationPhase2()) {
+                    SharedTableHelper = std::make_unique<TTableHelper>(TableHelper);
+                }
+                TableHelper.UseLocalTable(LocalDatabase);
+            }
             return true;
         }
         StartIdle();
@@ -81,6 +92,9 @@ public:
     void PassAway() override {
         auto ctx = TActivationContext::ActorContextFor(SelfId());
         TableHelper.CloseKqpSession(ctx);
+        if (SharedTableHelper) {
+            SharedTableHelper->CloseKqpSession(ctx);
+        }
         PartitionHelper.Close(ctx);
         TBase::PassAway();
     }
@@ -94,12 +108,15 @@ protected:
     void InitTable(const NActors::TActorContext& ctx) {
         TThis::Become(&TThis::StateInitTable);
         const auto& pqConfig = AppData(ctx)->PQConfig;
-        YDB_LOG_TRACE_COMP(NKikimrServices::PQ_PARTITION_CHOOSER, "InitTable",
-            {"logPrefix", LOG_PREFIX},
+        LOG_T(
+            "InitTable",
             {"sourceId", SourceId},
             {"topicsAreFirstClassCitizen", pqConfig.GetTopicsAreFirstClassCitizen()},
-            {"useSrcIdMetaMappingInFirstClass", pqConfig.GetUseSrcIdMetaMappingInFirstClass()});
-        if (SourceId && pqConfig.GetTopicsAreFirstClassCitizen() && pqConfig.GetUseSrcIdMetaMappingInFirstClass()) {
+            {"useSrcIdMetaMappingInFirstClass", pqConfig.GetUseSrcIdMetaMappingInFirstClass()}
+        );
+        if (MigrationEnabled) {
+            SetLocalTablePermissions(ctx);
+        } else if (SourceId && pqConfig.GetTopicsAreFirstClassCitizen() && pqConfig.GetUseSrcIdMetaMappingInFirstClass()) {
             TableHelper.SendInitTableRequest(ctx);
         } else {
             StartKqpSession(ctx);
@@ -110,10 +127,58 @@ protected:
         StartKqpSession(ctx);
     }
 
+    void CreateLocalTable(const TActorContext& ctx) {
+        LocalTableCreationAttempted = true;
+        TableHelper.CloseKqpSession(ctx);
+        TThis::Become(&TThis::StateInitTable);
+        auto ev = MakeHolder<NKqp::TEvKqp::TEvQueryRequest>();
+        auto* request = ev->Record.MutableRequest();
+        request->SetIsInternalCall(true);
+        request->SetAction(NKikimrKqp::QUERY_ACTION_EXECUTE);
+        request->SetType(NKikimrKqp::QUERY_TYPE_SQL_DDL);
+        request->SetKeepSession(false);
+        request->SetDatabase(LocalDatabase);
+        ev->Record.SetUserToken(NACLib::TSystemUsers::Metadata().SerializeAsString());
+        request->SetQuery(GetCreateLocalPartitionMappingTableQuery());
+        ctx.Send(NKqp::MakeKqpProxyID(ctx.SelfID.NodeId()), ev.Release());
+    }
+
+    void HandleLocalTableCreated(NKqp::TEvKqp::TEvQueryResponse::TPtr& ev, const TActorContext& ctx) {
+        if (ev->Get()->Record.GetYdbStatus() != Ydb::StatusIds::SUCCESS) {
+            return ReplyError(ErrorCode::INITIALIZING,
+                TStringBuilder() << "Cannot initialize local TopicPartitionsMapping: " << ev->Get()->Record.DebugString(), ctx);
+        }
+        SetLocalTablePermissions(ctx);
+    }
+
+    void SetLocalTablePermissions(const TActorContext& ctx) {
+        TThis::Become(&TThis::StateSetLocalTablePermissions);
+        SetLocalPartitionMappingTablePermissions(LocalDatabase, ctx);
+    }
+
+    void HandleLocalTablePermissionsSet(TEvPartitionChooser::TEvLocalTablePermissionsSet::TPtr& ev, const TActorContext& ctx) {
+        if (!LocalTableCreationAttempted && ev->Get()->Status == Ydb::StatusIds::SCHEME_ERROR) {
+            return CreateLocalTable(ctx);
+        }
+        if (ev->Get()->Status != Ydb::StatusIds::SUCCESS) {
+            return ReplyError(ErrorCode::INITIALIZING,
+                TStringBuilder() << "Cannot set local TopicPartitionsMapping permissions: " << ev->Get()->Error, ctx);
+        }
+        StartKqpSession(ctx);
+    }
+
+    STATEFN(StateSetLocalTablePermissions) {
+        switch (ev->GetTypeRewrite()) {
+            HFunc(TEvPartitionChooser::TEvLocalTablePermissionsSet, HandleLocalTablePermissionsSet);
+            SFunc(TEvents::TEvPoison, TThis::Die);
+        }
+    }
+
     STATEFN(StateInitTable) {
         TRACE_EVENT(NKikimrServices::PQ_PARTITION_CHOOSER);
         switch (ev->GetTypeRewrite()) {
             HFunc(NMetadata::NProvider::TEvManagerPrepared, Handle);
+            HFunc(NKqp::TEvKqp::TEvQueryResponse, HandleLocalTableCreated);
             SFunc(TEvents::TEvPoison, TThis::Die);
         }
     }
@@ -121,8 +186,9 @@ protected:
 protected:
     void StartKqpSession(const NActors::TActorContext& ctx) {
         if (NeedTable(ctx)) {
-            YDB_LOG_DEBUG_COMP(NKikimrServices::PQ_PARTITION_CHOOSER, "StartKqpSession",
-                {"logPrefix", LOG_PREFIX});
+            LOG_D(
+                "StartKqpSession"
+            );
             TThis::Become(&TThis::StateCreateKqpSession);
             TableHelper.SendCreateSessionRequest(ctx);
         } else {
@@ -153,12 +219,21 @@ protected:
 protected:
     void SendSelectRequest(const NActors::TActorContext& ctx) {
         TThis::Become(&TThis::StateSelect);
-        YDB_LOG_DEBUG_COMP(NKikimrServices::PQ_PARTITION_CHOOSER, "Select from the table",
-            {"logPrefix", LOG_PREFIX});
+        LOG_D(
+            "Select from the table"
+        );
         TableHelper.SendSelectRequest(ctx);
     }
 
     void HandleSelect(NKqp::TEvKqp::TEvQueryResponse::TPtr& ev, const TActorContext& ctx) {
+        if (MigrationEnabled && !LocalTableCreationAttempted
+                && ev->Get()->Record.GetYdbStatus() == Ydb::StatusIds::SCHEME_ERROR) {
+            CreateLocalTable(ctx);
+            return;
+        }
+        if (MigrationEnabled && ev->Get()->Record.GetYdbStatus() == Ydb::StatusIds::ABORTED) {
+            return RestartSelection(ctx);
+        }
         if (!TableHelper.HandleSelect(ev, ctx)) {
             return ReplyError(ErrorCode::INITIALIZING, TStringBuilder() << "kqp error Marker# PQ50 : " <<  ev->Get()->Record.DebugString(), ctx);
         }
@@ -166,22 +241,173 @@ protected:
         if (TableHelper.NeedLegacyKeySelect()) {
             // No row for the id key: within the transition window look up the legacy
             // name-based key, continuing the same transaction. Stay in StateSelect.
-            YDB_LOG_DEBUG_COMP(NKikimrServices::PQ_PARTITION_CHOOSER, "Select from the table by legacy topic name",
-                {"logPrefix", LOG_PREFIX});
+            LOG_D(
+                "Select from the table by legacy topic name"
+            );
             TableHelper.SendLegacyKeySelectRequest(ctx);
             return;
         }
 
-        YDB_LOG_TRACE_COMP(NKikimrServices::PQ_PARTITION_CHOOSER, "Selected from table",
-            {"logPrefix", LOG_PREFIX},
+        OnTableSelected(ctx);
+    }
+
+    void OnTableSelected(const TActorContext& ctx, bool sharedTableAlreadyRead = false) {
+        LOG_T(
+            "Selected from table",
             {"partitionId", TableHelper.PartitionId()},
-            {"seqNo", TableHelper.SeqNo()});
+            {"seqNo", TableHelper.SeqNo()}
+        );
         if (TableHelper.PartitionId()) {
             Partition = Chooser->GetPartition(TableHelper.PartitionId().value());
+        }
+        // A missing or inactive local binding may already have an active successor in T0.
+        if (SharedTableHelper && !AppData(ctx)->FeatureFlags.GetEnablePartitionMappingTableMigrationPhase2()
+                && !sharedTableAlreadyRead && !Partition) {
+            return StartSharedSelect(ctx);
         }
         SeqNo = TableHelper.SeqNo();
 
         OnSelected(ctx);
+    }
+
+    void RestartSelection(const TActorContext& ctx) {
+        TableHelper.CloseKqpSession(ctx);
+        if (SharedTableHelper) {
+            SharedTableHelper->CloseKqpSession(ctx);
+        }
+        Partition = nullptr;
+        SeqNo.reset();
+        MigrationAccessTime.reset();
+        StartKqpSession(ctx);
+    }
+
+    void StartSharedSelect(const TActorContext& ctx) {
+        TThis::Become(&TThis::StateSharedCreateSession);
+        SharedTableHelper->SendCreateSessionRequest(ctx);
+    }
+
+    void HandleSharedSession(NKqp::TEvKqp::TEvCreateSessionResponse::TPtr& ev, const TActorContext& ctx) {
+        if (!SharedTableHelper->Handle(ev, ctx)) {
+            return ReplyError(ErrorCode::INITIALIZING, "Cannot create shared partition mapping session", ctx);
+        }
+        TThis::Become(&TThis::StateSharedSelect);
+        SharedTableHelper->SendSelectRequest(ctx);
+    }
+
+    void HandleSharedSelect(NKqp::TEvKqp::TEvQueryResponse::TPtr& ev, const TActorContext& ctx) {
+        if (ev->Get()->Record.GetYdbStatus() == Ydb::StatusIds::ABORTED) {
+            return RestartSelection(ctx);
+        }
+        if (!SharedTableHelper->HandleSelect(ev, ctx)) {
+            return ReplyError(ErrorCode::INITIALIZING,
+                TStringBuilder() << "Cannot read shared partition mapping: " << ev->Get()->Record.DebugString(), ctx);
+        }
+        if (SharedTableHelper->NeedLegacyKeySelect()) { // we check if PathId is filled inside of ->NeedLegacyKeySelect()
+            SharedTableHelper->SendLegacyKeySelectRequest(ctx);
+            return;
+        }
+        const auto localId = TableHelper.PartitionId();
+        const auto sharedId = SharedTableHelper->PartitionId();
+        if (localId && sharedId && *localId != *sharedId && !IsDescendant(*localId, *sharedId)) {
+            return ReplyError(ErrorCode::INITIALIZING,
+                TStringBuilder() << "Shared partition " << *sharedId
+                    << " is not a descendant of local partition " << *localId, ctx);
+        }
+        if (localId && (!sharedId || (Partition && localId == sharedId))) {
+            // Restore an expired T0 row from T1. If the same active binding
+            // reappeared during fallback, keep the local SeqNo and CreateTime.
+            SharedTableHelper->ImportRow(TableHelper);
+        } else {
+            TableHelper.ImportRow(*SharedTableHelper);
+        }
+        OnTableSelected(ctx, /*sharedTableAlreadyRead=*/true);
+    }
+
+    bool CheckSharedCommit(NKqp::TEvKqp::TEvQueryResponse::TPtr& ev, const TActorContext& ctx) {
+        const auto status = ev->Get()->Record.GetYdbStatus();
+        if (PartitionPersisted && status != Ydb::StatusIds::SUCCESS) {
+            SharedTableHelper->CloseKqpSession(ctx);
+            MigrationAccessTime.reset();
+            StartIdle();
+            return false;
+        }
+        if (status == Ydb::StatusIds::ABORTED) {
+            RestartSelection(ctx);
+            return false;
+        }
+        if (status != Ydb::StatusIds::SUCCESS) {
+            ReplyError(ErrorCode::INITIALIZING,
+                TStringBuilder() << "Cannot commit shared partition mapping: " << ev->Get()->Record.DebugString(), ctx);
+            return false;
+        }
+        SharedTableHelper->CloseKqpSession(ctx);
+        return true;
+    }
+
+    void HandleConditionalSharedUpdate(NKqp::TEvKqp::TEvQueryResponse::TPtr& ev, const TActorContext& ctx) {
+        if (!CheckSharedCommit(ev, ctx)) {
+            return;
+        }
+        const auto& response = ev->Get()->Record.GetResponse();
+        if (response.YdbResultsSize() != 1 || response.GetYdbResults(0).rows_size() == 0) {
+            // T0 expired or moved. Keep Tr1 open and read T0 in a new transaction
+            // before restoring the row or following a split.
+            return StartSharedSelect(ctx);
+        }
+        SendLocalUpdateRequest(ctx);
+    }
+
+    void HandleSharedUpdate(NKqp::TEvKqp::TEvQueryResponse::TPtr& ev, const TActorContext& ctx) {
+        if (CheckSharedCommit(ev, ctx)) {
+            SendLocalUpdateRequest(ctx);
+        }
+    }
+
+    void HandleSharedDestroy(NKqp::TEvKqp::TEvCreateSessionResponse::TPtr& ev, const TActorContext& ctx) {
+        SharedTableHelper->Handle(ev, ctx);
+        TThis::Die(ctx);
+    }
+
+    void ScheduleSharedStop() {
+        TThis::Become(&TThis::StateSharedDestroying);
+    }
+
+    STATEFN(StateSharedCreateSession) {
+        switch (ev->GetTypeRewrite()) {
+            HFunc(NKqp::TEvKqp::TEvCreateSessionResponse, HandleSharedSession);
+            sFunc(TEvents::TEvPoison, ScheduleSharedStop);
+        }
+    }
+
+    STATEFN(StateSharedDestroying) {
+        switch (ev->GetTypeRewrite()) {
+            HFunc(NKqp::TEvKqp::TEvCreateSessionResponse, HandleSharedDestroy);
+        }
+    }
+
+    STATEFN(StateSharedSelect) {
+        switch (ev->GetTypeRewrite()) {
+            HFunc(NKqp::TEvKqp::TEvQueryResponse, HandleSharedSelect);
+            SFunc(TEvents::TEvPoison, TThis::Die);
+        }
+    }
+
+    STATEFN(StateConditionalSharedUpdate) {
+        switch (ev->GetTypeRewrite()) {
+            HFunc(NKqp::TEvKqp::TEvQueryResponse, HandleConditionalSharedUpdate);
+            SFunc(TEvents::TEvPoison, TThis::Die);
+        }
+    }
+
+    STATEFN(StateSharedUpdate) {
+        switch (ev->GetTypeRewrite()) {
+            HFunc(NKqp::TEvKqp::TEvQueryResponse, HandleSharedUpdate);
+            SFunc(TEvents::TEvPoison, TThis::Die);
+        }
+    }
+
+    virtual bool IsDescendant(ui32, ui32) const {
+        return false;
     }
 
     virtual void OnSelected(const NActors::TActorContext& ctx) =  0;
@@ -198,25 +424,59 @@ protected:
     void SendUpdateRequests(const TActorContext& ctx) {
         if (NeedTable(ctx)) {
             TThis::Become(&TThis::StateUpdate);
-            YDB_LOG_DEBUG_COMP(NKikimrServices::PQ_PARTITION_CHOOSER, "Update the table",
-                {"logPrefix", LOG_PREFIX});
-            TableHelper.SendUpdateRequest(Partition->PartitionId, SeqNo, ctx);
+            LOG_D(
+                "Update the table"
+            );
+            // check EnablePartitionMappingTableMigrationPhase2 flag as well because its value could check after init
+            if (SharedTableHelper && !AppData(ctx)->FeatureFlags.GetEnablePartitionMappingTableMigrationPhase2()) {
+                MigrationAccessTime = TAppData::TimeProvider->Now().MilliSeconds();
+                TTableHelper::EUpdateMode mode;
+                if (!PartitionPersisted && !SharedTableHelper->HasOpenTransaction()) {
+                    // Active T1 hit. Check that the matching T0 row still exists.
+                    mode = TTableHelper::EUpdateMode::AccessTimeReturning;
+                    TThis::Become(&TThis::StateConditionalSharedUpdate);
+                } else {
+                    mode = PartitionPersisted || SharedTableHelper->CanUpdateAccessTimeOnly(Partition->PartitionId)
+                        ? TTableHelper::EUpdateMode::AccessTimeOnly : TTableHelper::EUpdateMode::Upsert;
+                    TThis::Become(&TThis::StateSharedUpdate);
+                }
+                auto ev = SharedTableHelper->MakeUpdateQueryRequest(Partition->PartitionId, SeqNo, ctx, MigrationAccessTime, mode);
+                ctx.Send(NKqp::MakeKqpProxyID(ctx.SelfID.NodeId()), ev.Release());
+            } else {
+                SendLocalUpdateRequest(ctx);
+            }
         } else {
             ReplyResult(ctx);
         }
     }
 
+    void SendLocalUpdateRequest(const TActorContext& ctx) {
+        TThis::Become(&TThis::StateUpdate);
+        const auto mode = MigrationEnabled && TableHelper.CanUpdateAccessTimeOnly(Partition->PartitionId)
+            ? TTableHelper::EUpdateMode::AccessTimeOnly : TTableHelper::EUpdateMode::Auto;
+        auto ev = TableHelper.MakeUpdateQueryRequest(Partition->PartitionId, SeqNo, ctx, MigrationAccessTime, mode);
+        ctx.Send(NKqp::MakeKqpProxyID(ctx.SelfID.NodeId()), ev.Release());
+    }
+
     void HandleUpdate(NKqp::TEvKqp::TEvQueryResponse::TPtr& ev, const TActorContext& ctx) {
         auto& record = ev->Get()->Record;
-        YDB_LOG_DEBUG_COMP(NKikimrServices::PQ_PARTITION_CHOOSER, "HandleUpdate",
-            {"logPrefix", LOG_PREFIX},
+        LOG_D(
+            "HandleUpdate",
             {"partitionPersisted", PartitionPersisted},
-            {"status", record.GetYdbStatus()});
+            {"status", record.GetYdbStatus()}
+        );
 
         if (record.GetYdbStatus() == Ydb::StatusIds::ABORTED) {
             if (!PartitionPersisted) {
-                TableHelper.CloseKqpSession(ctx);
-                StartKqpSession(ctx);
+                if (MigrationEnabled) {
+                    RestartSelection(ctx);
+                } else {
+                    TableHelper.CloseKqpSession(ctx);
+                    StartKqpSession(ctx);
+                }
+            } else if (MigrationEnabled) {
+                MigrationAccessTime.reset();
+                StartIdle();
             }
             return;
         }
@@ -224,6 +484,9 @@ protected:
         if (record.GetYdbStatus() != Ydb::StatusIds::SUCCESS) {
             if (!PartitionPersisted) {
                 ReplyError(ErrorCode::INITIALIZING, TStringBuilder() << "kqp error Marker# PQ51 : " <<  record, ctx);
+            } else if (MigrationEnabled) {
+                MigrationAccessTime.reset();
+                StartIdle();
             }
             return;
         }
@@ -232,10 +495,10 @@ protected:
             PartitionPersisted = true;
             // Use tx only for query after select. Updating AccessTime without transaction.
             TableHelper.CloseKqpSession(ctx);
-
             ReplyResult(ctx);
         }
 
+        MigrationAccessTime.reset();
         StartIdle();
     }
 
@@ -296,8 +559,9 @@ protected:
 protected:
     void StartIdle() {
         TThis::Become(&TThis::StateIdle);
-        YDB_LOG_DEBUG_COMP(NKikimrServices::PQ_PARTITION_CHOOSER, "Start idle",
-            {"logPrefix", LOG_PREFIX});
+        LOG_D(
+            "Start idle"
+        );
     }
 
     void HandleIdle(TEvPartitionChooser::TEvRefreshRequest::TPtr&, const TActorContext& ctx) {
@@ -334,19 +598,22 @@ protected:
             return;
         }
         ResultWasSent = true;
-        YDB_LOG_DEBUG_COMP(NKikimrServices::PQ_PARTITION_CHOOSER, "ReplyResult",
-            {"logPrefix", LOG_PREFIX},
+        LOG_D(
+            "ReplyResult",
             {"partition", Partition->PartitionId},
-            {"seqNo", SeqNo});
+                    {"seqNo",
+            SeqNo}
+        );
         Span.EndOk();
         Span = {};
         ctx.Send(Parent, new TEvPartitionChooser::TEvChooseResult(Partition->PartitionId, Partition->TabletId, SeqNo));
     }
 
     void ReplyError(ErrorCode code, TString&& errorMessage, const NActors::TActorContext& ctx, bool die = true) {
-        YDB_LOG_INFO_COMP(NKikimrServices::PQ_PARTITION_CHOOSER, "Reply error",
-            {"logPrefix", LOG_PREFIX},
-            {"replyError", errorMessage});
+        LOG_I(
+            "Reply error",
+            {"replyError", errorMessage}
+        );
         Span.EndError(errorMessage);
         ctx.Send(Parent, new TEvPartitionChooser::TEvChooseError(code, std::move(errorMessage)));
 
@@ -368,12 +635,16 @@ protected:
     TTableHelper TableHelper;
     TPartitionHelper<TPipeCreator> PartitionHelper;
 
+    const TString LocalDatabase;
+    bool MigrationEnabled = false;
+    bool LocalTableCreationAttempted = false;
+    std::unique_ptr<TTableHelper> SharedTableHelper;
+    std::optional<ui64> MigrationAccessTime;
+
     bool PartitionPersisted = false;
     bool ResultWasSent = false;
 
     std::optional<ui64> SeqNo = 0;
 };
-
-#undef LOG_PREFIX
 
 } // namespace NKikimr::NPQ::NPartitionChooser

@@ -15,6 +15,8 @@
 
 #include <library/cpp/yt/system/handle_eintr.h>
 
+#include <util/generic/size_literals.h>
+
 #include <util/stream/file.h>
 
 #include <util/string/split.h>
@@ -30,10 +32,17 @@
 #include <util/folder/iterator.h>
 #include <util/folder/filelist.h>
 
+#include <algorithm>
+#include <charconv>
+#include <cstddef>
+#include <cstring>
+#include <limits>
+
 #ifdef _unix_
     #include <stdio.h>
     #include <dirent.h>
     #include <errno.h>
+    #include <grp.h>
     #include <pwd.h>
     #include <sys/ioctl.h>
     #include <sys/types.h>
@@ -47,7 +56,6 @@
     #include <fcntl.h>
     #include <pty.h>
     #include <pwd.h>
-    #include <grp.h>
     #include <utmp.h>
     #include <sys/prctl.h>
     #include <sys/sysmacros.h>
@@ -57,6 +65,9 @@
 #ifdef _darwin_
     #include <util.h>
     #include <pthread.h>
+#endif
+#ifdef _win_
+    #include <util/system/winint.h>
 #endif
 
 #ifdef _linux_
@@ -352,7 +363,7 @@ std::vector<size_t> GetCurrentProcessThreadIds()
 
 bool IsUserspaceThread(size_t tid)
 {
-#if defined(__linux__)
+#if defined(_linux_)
     TFileInput file(Format("/proc/%v/stat", tid));
     auto line = file.ReadLine();
     // The format of /proc/PID/stat is: "pid (comm) state ...".
@@ -380,7 +391,7 @@ bool IsUserspaceThread(size_t tid)
 
 std::string GetCurrentProcessName()
 {
-#if defined(__linux__)
+#if defined(_linux_)
     return std::string(Trim(TUnbufferedFileInput("/proc/self/comm").ReadAll(), "\n"));
 #elif defined(_win_)
     char path[MAX_PATH];
@@ -398,7 +409,7 @@ std::string GetCurrentProcessName()
 
 std::string GetCurrentProcessCommandLine()
 {
-#if defined(__linux__)
+#if defined(_linux_)
     auto cmdline = TUnbufferedFileInput("/proc/self/cmdline").ReadAll();
     auto delimiterPos = cmdline.find('\0');
     return delimiterPos == std::string::npos ? cmdline : cmdline.substr(0, delimiterPos);
@@ -845,6 +856,11 @@ void SetUid(int uid)
             .With(TError::FromSystem());
     }
 
+    if (setgroups(0, nullptr) != 0) {
+        THROW_ERROR_EXCEPTION("Unable to clear supplementary groups")
+            .With(TError::FromSystem());
+    }
+
     errno = 0;
 #ifdef _linux_
     const auto* passwd = getpwuid(uid);
@@ -1136,11 +1152,6 @@ TError StatusToError(int /*status*/)
     YT_UNIMPLEMENTED();
 }
 
-void CloseAllDescriptors()
-{
-    YT_UNIMPLEMENTED();
-}
-
 void SafePipe(TFileDescriptor /*fd*/ [2])
 {
     YT_UNIMPLEMENTED();
@@ -1187,36 +1198,62 @@ std::string SafeGetUsernameByUid(int /*uid*/)
 }
 #endif
 
-std::vector<int> CloseAllDescriptors(const std::vector<int>& exceptFor)
+bool TryCloseDescriptors(TFunctionRef<bool(int) noexcept> fdFilter) noexcept
 {
 #ifdef _linux_
-    std::vector<int> fds;
-    for (const auto& entry : TDirIterator("/proc/self/fd", TDirIterator::TOptions().SetMaxLevel(1))) {
-        if (entry.fts_type != FTS_SL) {
-            continue;
+    bool success = true;
+    auto closeIfSelected = [&] (int descriptor) noexcept {
+        if (fdFilter(descriptor)) {
+            success &= TryClose(descriptor, /*ignoreBadFD*/ true);
         }
-        const char* begin = entry.fts_name;
-        char* end = nullptr;
-        int fd = static_cast<int>(strtol(begin, &end, 10));
-        if (begin == end ||
-            (std::find(exceptFor.begin(), exceptFor.end(), fd) != exceptFor.end()))
-        {
-            continue;
+    };
+
+#ifdef SYS_getdents64
+    const int directory = ::open("/proc/self/fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (directory >= 0) {
+        // A lowered descriptor limit can exclude sockets that are still open.
+        char buffer[4_KB];
+        ssize_t size;
+        while ((size = HandleEintr(::syscall, SYS_getdents64, directory, buffer, sizeof(buffer))) > 0) {
+            for (const char* entry = buffer; entry < buffer + size;) {
+                decltype(dirent64::d_reclen) recordSize;
+                std::memcpy(&recordSize, entry + offsetof(dirent64, d_reclen), sizeof(recordSize));
+
+                int descriptor;
+                if (std::from_chars(entry + offsetof(dirent64, d_name), entry + recordSize, descriptor).ec == std::errc{} &&
+                    descriptor != directory)
+                {
+                    closeIfSelected(descriptor);
+                }
+                entry += recordSize;
+            }
         }
-        // We can add descriptor from TDirIterator here but it will be ignored with ignoreBadFD flag.
-        fds.push_back(fd);
+        ::close(directory);
+        if (size == 0) {
+            return success;
+        }
     }
-
-    bool ignoreBadFD = true;
-    for (int fd : fds) {
-        YT_VERIFY(TryClose(fd, ignoreBadFD));
-    }
-
-    return fds;
-#else
-    Y_UNUSED(exceptFor);
-    return {};
 #endif
+
+    rlimit limit;
+    const int descriptorLimit = ::getrlimit(RLIMIT_NOFILE, &limit) == 0 && limit.rlim_max != RLIM_INFINITY
+        ? static_cast<int>(std::min<rlim_t>(limit.rlim_max, std::numeric_limits<int>::max()))
+        : NSystemInfo::MaxOpenFiles();
+    for (int descriptor = 0; descriptor < descriptorLimit; ++descriptor) {
+        if (::fcntl(descriptor, F_GETFD) >= 0 || errno != EBADF) {
+            closeIfSelected(descriptor);
+        }
+    }
+    return success;
+#else
+    Y_UNUSED(fdFilter);
+    return true;
+#endif
+}
+
+void CloseDescriptors(TFunctionRef<bool(int) noexcept> fdFilter) noexcept
+{
+    YT_VERIFY(TryCloseDescriptors(fdFilter));
 }
 
 int GetFileDescriptorCount()
@@ -1237,6 +1274,26 @@ int GetFileDescriptorCount()
     }
 #endif
     return descriptorCount;
+}
+
+std::optional<i64> GetFileDescriptorLimit()
+{
+#ifdef _unix_
+    struct rlimit limit;
+    if (getrlimit(RLIMIT_NOFILE, &limit) != 0) {
+        YT_TLOG_ERROR("Error getting RLIMIT_NOFILE")
+            .With(TError::FromSystem());
+        return std::nullopt;
+    }
+
+    if (limit.rlim_cur == RLIM_INFINITY) {
+        return std::nullopt;
+    }
+
+    return static_cast<i64>(limit.rlim_cur);
+#else
+    return std::nullopt;
+#endif
 }
 
 void SafeCreateStderrFile(std::string fileName)
@@ -1609,7 +1666,7 @@ static bool TryParseField(const std::vector<TStringBuf>& fields, int index, TDur
 
 TBlockDeviceStat ParseBlockDeviceStat(const std::string& statLine)
 {
-    std::vector<TStringBuf> buffer = StringSplitter(statLine).Split(' ');
+    std::vector<TStringBuf> buffer = StringSplitter(statLine).Split(' ').SkipEmpty();
     TBlockDeviceStat result;
     TryParseField(buffer, 0, result.ReadsCompleted);
     TryParseField(buffer, 1, result.ReadsMerged);

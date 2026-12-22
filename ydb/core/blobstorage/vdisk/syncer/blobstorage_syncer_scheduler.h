@@ -23,6 +23,7 @@ namespace NKikimr {
                                        const TIntrusivePtr<TBlobStorageGroupInfo> &info,
                                        const TIntrusivePtr<TSyncerData> &syncerData,
                                        const TActorId &committerId,
-                                       const TActorId &notifyId);
+                                       const TActorId &notifyId,
+                                       THashMap<ui32, TActorId> recoveredPeers);
 
 } // NKikimr

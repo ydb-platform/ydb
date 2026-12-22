@@ -7,8 +7,31 @@
 #include <ydb/core/protos/forced_compaction.pb.h>
 #include <ydb/core/protos/set_column_constraint.pb.h>
 #include <ydb/core/protos/index_builder.pb.h>
+#include <ydb/core/protos/kqp_tablemetadata.pb.h>
 #include <ydb/core/scheme/scheme_type_info.h>
 #include <ydb/public/api/protos/ydb_table.pb.h>
+
+#include <util/generic/hash_set.h>
+
+namespace NKikimrKqp {
+    class TKqpAlterTableRequest;
+}
+
+namespace NKikimrSchemeOp {
+    class TAlterColumnTable;
+    class TCdcStreamDescription;
+    class TColumnDescription;
+    class TColumnTableDescription;
+    class TIndexDescription;
+    class TIndexedTableCreationConfig;
+    class TModifyScheme;
+    class TMultiColumnStatisticsDescription;
+    class TPathDescription;
+    class TPartitionConfig;
+    class TSequenceDescription;
+    class TTableDescription;
+    class TTTLSettings;
+}
 
 namespace NYql{
     struct TKikimrTableMetadata;
@@ -41,10 +64,18 @@ enum class EAlterOperationKind {
 
 struct TPathId;
 
+// The current dump schema cannot represent named tiers or their placement policy.
+bool HasDataTieringSettings(const NKikimrSchemeOp::TPartitionConfig& config,
+    const NKikimrSchemeOp::TTTLSettings& ttl);
+bool HasDataTieringSettings(const NKikimrSchemeOp::TTableDescription& table);
+
 
 THashSet<EAlterOperationKind> GetAlterOperationKinds(const Ydb::Table::AlterTableRequest* req);
 bool BuildAlterTableModifyScheme(const TString& path, const Ydb::Table::AlterTableRequest* req, NKikimrSchemeOp::TModifyScheme* modifyScheme,
     const TTableProfiles& profiles, const TPathId& resolvedPathId,
+    Ydb::StatusIds::StatusCode& status, TString& error);
+bool BuildAlterTableForExpressionValidation(const TString& path, const Ydb::Table::AlterTableRequest* req,
+    NKikimrSchemeOp::TModifyScheme* modifyScheme, const TTableProfiles& profiles, const TPathId& resolvedPathId,
     Ydb::StatusIds::StatusCode& status, TString& error);
 bool BuildAlterTableModifyScheme(const Ydb::Table::AlterTableRequest* req, NKikimrSchemeOp::TModifyScheme* modifyScheme,
     const TTableProfiles& profiles, const TPathId& resolvedPathId,
@@ -74,6 +105,39 @@ bool BuildAlterTableSetColumnConstraintRequest(const Ydb::Table::AlterTableReque
 bool BuildAlterTableCompactRequest(const Ydb::Table::AlterTableRequest* req, NKikimrForcedCompaction::TForcedCompactionSettings* settings,
     Ydb::StatusIds::StatusCode& status, TString& error);
 
+// Internal SQL request builders. Public overloads share their implementations.
+THashSet<EAlterOperationKind> GetAlterOperationKinds(const NKikimrKqp::TKqpAlterTableRequest* req);
+bool BuildAlterTableModifyScheme(const TString& path, const NKikimrKqp::TKqpAlterTableRequest* req, NKikimrSchemeOp::TModifyScheme* modifyScheme,
+    const TTableProfiles& profiles, const TPathId& resolvedPathId,
+    Ydb::StatusIds::StatusCode& status, TString& error);
+bool BuildAlterTableModifyScheme(const NKikimrKqp::TKqpAlterTableRequest* req, NKikimrSchemeOp::TModifyScheme* modifyScheme,
+    const TTableProfiles& profiles, const TPathId& resolvedPathId,
+    Ydb::StatusIds::StatusCode& status, TString& error);
+bool BuildAlterColumnTableModifyScheme(const TString& path, const NKikimrKqp::TKqpAlterTableRequest* req,
+    NKikimrSchemeOp::TModifyScheme* modifyScheme, const TIntrusivePtr<NYql::TKikimrTableMetadata>& alteredTable, Ydb::StatusIds::StatusCode& status, TString& error);
+bool BuildAlterColumnTableModifyScheme(const NKikimrKqp::TKqpAlterTableRequest* req, NKikimrSchemeOp::TModifyScheme* modifyScheme,
+     const TIntrusivePtr<NYql::TKikimrTableMetadata>& alteredTable, Ydb::StatusIds::StatusCode& status, TString& error);
+
+bool FillAlterTableSettingsDesc(NKikimrSchemeOp::TTableDescription& out,
+    const NKikimrKqp::TKqpAlterTableRequest& in, const TTableProfiles& profiles,
+    Ydb::StatusIds::StatusCode& code, TString& error, const TAppData* appData);
+
+bool BuildAlterTableAddIndexRequest(const NKikimrKqp::TKqpAlterTableRequest* req, NKikimrIndexBuilder::TIndexBuildSettings* settings,
+    ui64 flags,
+    Ydb::StatusIds::StatusCode& status, TString& error);
+
+bool BuildAlterTableBloomFilterModifyScheme(const TString& path, const NKikimrKqp::TKqpAlterTableRequest* req,
+    NKikimrSchemeOp::TModifyScheme* modifyScheme,
+    Ydb::StatusIds::StatusCode& status, TString& error);
+bool BuildAlterTableBloomFilterModifyScheme(const NKikimrKqp::TKqpAlterTableRequest* req,
+    NKikimrSchemeOp::TModifyScheme* modifyScheme,
+    Ydb::StatusIds::StatusCode& status, TString& error);
+
+bool BuildAlterTableSetColumnConstraintRequest(const NKikimrKqp::TKqpAlterTableRequest* req, NKikimrSetColumnConstraint::TSetColumnConstraintSettings* settings,
+    Ydb::StatusIds::StatusCode& status, TString& error);
+bool BuildAlterTableCompactRequest(const NKikimrKqp::TKqpAlterTableRequest* req, NKikimrForcedCompaction::TForcedCompactionSettings* settings,
+    Ydb::StatusIds::StatusCode& status, TString& error);
+
 // out
 void FillColumnDescription(Ydb::Table::ColumnMeta& out, const NKikimrSchemeOp::TColumnDescription& in);
 void FillColumnDescription(Ydb::Table::DescribeTableResult& out,
@@ -86,10 +150,19 @@ void FillColumnDescription(Ydb::Table::CreateTableRequest& out, const NKikimrSch
 void FillColumnTableIndexDescription(Ydb::Table::CreateTableRequest& out, const NKikimrSchemeOp::TColumnTableDescription& in);
 // in
 bool FillColumnDescription(NKikimrSchemeOp::TTableDescription& out,
+    const google::protobuf::RepeatedPtrField<NKikimrKqp::TKqpColumnMetadataProto>& in,
+    Ydb::StatusIds::StatusCode& status, TString& error);
+bool FillColumnDescription(NKikimrSchemeOp::TTableDescription& out,
     const google::protobuf::RepeatedPtrField<Ydb::Table::ColumnMeta>& in, Ydb::StatusIds::StatusCode& status, TString& error);
+bool FillColumnsForExpressionValidation(NKikimrSchemeOp::TTableDescription& out,
+    const google::protobuf::RepeatedPtrField<Ydb::Table::ColumnMeta>& in, Ydb::StatusIds::StatusCode& status, TString& error);
+bool HasColumnExpressions(const google::protobuf::RepeatedPtrField<Ydb::Table::ColumnMeta>& columns);
 bool FillColumnDescription(NKikimrSchemeOp::TColumnTableDescription& out, const google::protobuf::RepeatedPtrField<Ydb::Table::ColumnMeta>& in,
     Ydb::StatusIds::StatusCode& status, TString& error);
 bool FillColumnDescription(NKikimrSchemeOp::TAlterColumnTable& out, const google::protobuf::RepeatedPtrField<Ydb::Table::ColumnMeta>& in,
+    Ydb::StatusIds::StatusCode& status, TString& error);
+bool FillColumnDescription(NKikimrSchemeOp::TAlterColumnTable& out,
+    const google::protobuf::RepeatedPtrField<NKikimrKqp::TKqpColumnMetadataProto>& in,
     Ydb::StatusIds::StatusCode& status, TString& error);
 bool ExtractColumnTypeInfo(NScheme::TTypeInfo& outTypeInfo, TString& outTypeMod,
     const Ydb::Type& inType, Ydb::StatusIds::StatusCode& status, TString& error);
@@ -101,13 +174,17 @@ void FillTableBoundary(Ydb::Table::CreateTableRequest& out,
     const NKikimrSchemeOp::TTableDescription& in, const NKikimrMiniKQL::TType& splitKeyType);
 
 // out
+// DescribeTableIndex may omit impl tables while an index is being rebuilt.
+bool HasCompleteIndexImplTableDescriptions(const NKikimrSchemeOp::TIndexDescription& index, TString* error = nullptr);
+
 void FillIndexDescription(Ydb::Table::DescribeTableResult& out,
-    const NKikimrSchemeOp::TTableDescription& in);
+    const NKikimrSchemeOp::TTableDescription& in, bool physicalBloomOnly = false);
 void FillIndexDescription(Ydb::Table::CreateTableRequest& out,
-    const NKikimrSchemeOp::TTableDescription& in);
+    const NKikimrSchemeOp::TTableDescription& in, bool physicalBloomOnly = false);
 // in
 bool FillIndexDescription(NKikimrSchemeOp::TIndexedTableCreationConfig& out,
-    const Ydb::Table::CreateTableRequest& in, bool enableCompactFulltext, Ydb::StatusIds::StatusCode& status, TString& error);
+    const Ydb::Table::CreateTableRequest& in, bool enableCompactFulltext, Ydb::StatusIds::StatusCode& status, TString& error,
+    bool physicalBloomOnly = false);
 
 // out
 void FillMultiColumnStatisticsDescription(Ydb::Table::DescribeTableResult& out,
@@ -184,12 +261,30 @@ void FillReadReplicasSettings(Ydb::Table::CreateTableRequest& out,
 void FillReadReplicasSettings(Ydb::Table::GlobalIndexSettings& out,
     const NKikimrSchemeOp::TTableDescription& in);
 
+// out
+void FillMetricsSettings(Ydb::Table::DescribeTableResult& out,
+    const NKikimrSchemeOp::TTableDescription& in);
+void FillMetricsSettings(Ydb::Table::CreateTableRequest& out,
+    const NKikimrSchemeOp::TTableDescription& in);
+
 // in
+THashSet<TStringBuf> GetSequenceBackedColumns(const NKikimrSchemeOp::TTableDescription& table);
+TString CheckStoredGeneratedSequenceDependency(const NKikimrSchemeOp::TColumnDescription& column,
+    const THashSet<TStringBuf>& sequenceColumns);
+bool ApplyColumnExpressionValidationResult(NKikimrSchemeOp::TTableDescription& table,
+    const NKikimrSchemeOp::TTableDescription& result, TString& error);
+bool CopyValidatedExpressionDependencies(NKikimrSchemeOp::TTableDescription& table,
+    const NKikimrSchemeOp::TTableDescription& validatedSchema, Ydb::StatusIds::StatusCode& status, TString& error);
 bool FillTableDescription(NKikimrSchemeOp::TModifyScheme& out,
     const Ydb::Table::CreateTableRequest& in, const TTableProfiles& profiles,
-    Ydb::StatusIds::StatusCode& status, TString& error, bool indexedTable = false);
+    Ydb::StatusIds::StatusCode& status, TString& error, bool indexedTable = false,
+    const NKikimrSchemeOp::TTableDescription* validatedColumnSchema = nullptr);
+// Restore physical Bloom prefixes from a row-table snapshot without creating index objects.
+void RestoreRowTableBloomFilterSettings(NKikimrSchemeOp::TTableDescription& out,
+    const Ydb::Table::CreateTableRequest& in);
 bool FillColumnTableDescription(NKikimrSchemeOp::TModifyScheme& out,
-    const Ydb::Table::CreateTableRequest& in, Ydb::StatusIds::StatusCode& status, TString& error);
+    const Ydb::Table::CreateTableRequest& in, Ydb::StatusIds::StatusCode& status, TString& error,
+    const TString& sourceDatabase = {}, const TString& targetDatabase = {});
 
 
 // out

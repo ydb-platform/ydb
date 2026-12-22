@@ -7,6 +7,8 @@ from copy import deepcopy
 import logging
 import yatest.common
 
+from ydb.tests.library.harness.cluster_topology import yaml_has_bridge_piles
+
 _all_stress_utils = None
 
 
@@ -16,9 +18,24 @@ def _init_stress_utils():
     if _all_stress_utils is not None:
         return
 
+    is_bridge = yaml_has_bridge_piles(yatest.common.get_param('cluster_path', None))
     _all_stress_utils = {
         'Cdc': {
-            'args': ["--endpoint", "grpc://{node_host}:2135",],
+            'pre_nemesis_args': [
+                "--endpoint", "grpc://{node_host}:2135",
+                "--path", "cdc_{node_host}_{test_run_uuid}",
+                "--phase", "prepare",
+            ],
+            'args': [
+                "--endpoint", "grpc://{node_host}:2135",
+                "--path", "cdc_{node_host}_{test_run_uuid}",
+                "--phase", "run",
+            ],
+            'post_nemesis_args': [
+                "--endpoint", "grpc://{node_host}:2135",
+                "--path", "cdc_{node_host}_{test_run_uuid}",
+                "--phase", "clean",
+            ],
             'local_path': 'ydb/tests/stress/cdc/cdc'
         },
         'Ctas': {
@@ -36,9 +53,10 @@ def _init_stress_utils():
             'local_path': 'ydb/tests/stress/kafka/kafka_streams_test'
         },
         'NodeBroker': {
-            'args': ["--endpoint", "grpc://{node_host}:2135",
-                     "--mon-endpoint", "http://{node_host}:8765",
-                     ],
+            'args': [
+                "--endpoint", "grpc://{node_host}:2135",
+                "--mon-endpoint", "http://{node_host}:8765",
+            ] + (['{bridge_pile_arg}'] if is_bridge else []),
             'local_path': 'ydb/tests/stress/node_broker/node_broker'
         },
         'Olap': {
@@ -120,7 +138,9 @@ def _init_stress_utils():
             'args': [
                 "--endpoint", "{node_host}:2135",
                 "--partitions-count", "10",
-                "--prefix", "streaming_stress/run_{global_run_id}"
+                "--path", "streaming_stress/run_{global_run_id}",
+                "--streamlookup",
+                "--mon-endpoint", "http://{node_host}:8765",
             ],
             'local_path': 'ydb/tests/stress/streaming/streaming'
         },
@@ -176,20 +196,66 @@ def _init_stress_utils():
 
     for table_type in ['row', 'column']:
         _all_stress_utils[f'Kv_{table_type}'] = {
-            'args': ["--endpoint", "grpc://{node_host}:2135",
-                     "--store_type", table_type, "--kv_prefix", f"workload_kv_{table_type}_{{node_host}}_iter_{{iteration_num}}_{{uuid}}"],
+            'pre_nemesis_args': [
+                "--endpoint", "grpc://{node_host}:2135",
+                "--store_type", table_type,
+                "--kv_prefix", f"workload_kv_{table_type}_{{node_host}}_{{test_run_uuid}}",
+                "--phase", "prepare",
+            ],
+            'args': [
+                "--endpoint", "grpc://{node_host}:2135",
+                "--store_type", table_type,
+                "--kv_prefix", f"workload_kv_{table_type}_{{node_host}}_{{test_run_uuid}}",
+                "--phase", "run",
+            ],
+            'post_nemesis_args': [
+                "--endpoint", "grpc://{node_host}:2135",
+                "--store_type", table_type,
+                "--kv_prefix", f"workload_kv_{table_type}_{{node_host}}_{{test_run_uuid}}",
+                "--phase", "clean",
+            ],
             'local_path': 'ydb/tests/stress/kv/workload_kv'
         }
         _all_stress_utils[f'Log_{table_type}'] = {
-            'args': ["--endpoint", "grpc://{node_host}:2135",
-                     "--store_type", table_type,
-                     "--log_prefix", f"log_{table_type}_{{node_host}}_iter_{{iteration_num}}_{{uuid}}"],
+            'pre_nemesis_args': [
+                "--endpoint", "grpc://{node_host}:2135",
+                "--store_type", table_type,
+                "--log_prefix", f"log_{table_type}_{{node_host}}_{{test_run_uuid}}",
+                "--phase", "prepare",
+            ],
+            'args': [
+                "--endpoint", "grpc://{node_host}:2135",
+                "--store_type", table_type,
+                "--log_prefix", f"log_{table_type}_{{node_host}}_{{test_run_uuid}}",
+                "--phase", "run",
+            ],
+            'post_nemesis_args': [
+                "--endpoint", "grpc://{node_host}:2135",
+                "--store_type", table_type,
+                "--log_prefix", f"log_{table_type}_{{node_host}}_{{test_run_uuid}}",
+                "--phase", "clean",
+            ],
             'local_path': 'ydb/tests/stress/log/workload_log'
         }
         _all_stress_utils[f'Mixed_{table_type}'] = {
-            'args': ["--endpoint", "grpc://{node_host}:2135",
-                     "--store_type", table_type,
-                     "--mixed_prefix", f"mixed_{table_type}_{{node_host}}_iter_{{iteration_num}}_{{uuid}}"],
+            'pre_nemesis_args': [
+                "--endpoint", "grpc://{node_host}:2135",
+                "--store_type", table_type,
+                "--mixed_prefix", f"mixed_{table_type}_{{node_host}}_{{test_run_uuid}}",
+                "--phase", "prepare",
+            ],
+            'args': [
+                "--endpoint", "grpc://{node_host}:2135",
+                "--store_type", table_type,
+                "--mixed_prefix", f"mixed_{table_type}_{{node_host}}_{{test_run_uuid}}",
+                "--phase", "run",
+            ],
+            'post_nemesis_args': [
+                "--endpoint", "grpc://{node_host}:2135",
+                "--store_type", table_type,
+                "--mixed_prefix", f"mixed_{table_type}_{{node_host}}_{{test_run_uuid}}",
+                "--phase", "clean",
+            ],
             'local_path': 'ydb/tests/stress/mixedpy/workload_mixed'
         }
         _all_stress_utils[f'SimpleQueue_{table_type}'] = {

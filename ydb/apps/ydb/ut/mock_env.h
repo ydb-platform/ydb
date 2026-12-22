@@ -80,29 +80,23 @@ class TMockGrpcServiceBase : public TServiceImpl, public TMockGrpcService {
 
 class TDiscoveryImpl : public TMockGrpcServiceBase<Ydb::Discovery::V1::DiscoveryService::Service> {
 public:
-    TDiscoveryImpl(const TString& address, ui16 port)
-        : Address(address)
-        , Port(port)
-    {
+    TDiscoveryImpl(const TString& address, ui16 port) {
+        auto* endpoint = Result.add_endpoints();
+        endpoint->set_address(address);
+        endpoint->set_port(port);
     }
 
     grpc::Status ListEndpoints(grpc::ServerContext* context, const Ydb::Discovery::ListEndpointsRequest* request, Ydb::Discovery::ListEndpointsResponse* response) {
         Y_UNUSED(context);
         Y_UNUSED(request);
-        Ydb::Discovery::ListEndpointsResult res;
-        auto* endpoint = res.add_endpoints();
-        endpoint->set_address(Address);
-        endpoint->set_port(Port);
         auto* operation = response->mutable_operation();
         operation->set_ready(true);
         operation->set_status(Ydb::StatusIds::SUCCESS);
-        operation->mutable_result()->PackFrom(res);
+        operation->mutable_result()->PackFrom(Result);
         return grpc::Status();
     }
 
-private:
-    TString Address;
-    ui16 Port;
+    Ydb::Discovery::ListEndpointsResult Result;
 };
 
 class TSchemeImpl : public TMockGrpcServiceBase<Ydb::Scheme::V1::SchemeService::Service> {
@@ -113,7 +107,11 @@ public:
     };
 
     grpc::Status ListDirectory(grpc::ServerContext* context, const Ydb::Scheme::ListDirectoryRequest* request, Ydb::Scheme::ListDirectoryResponse* response) {
-        CheckClientMetadata(context, "x-ydb-database", TEST_DATABASE);
+        if (ExpectedDatabase) {
+            CheckClientMetadata(context, "x-ydb-database", ExpectedDatabase);
+        } else {
+            CheckNoClientMetadata(context, "x-ydb-database");
+        }
         if (Token) {
             CheckClientMetadata(context, "x-ydb-auth-ticket", Token);
         } else {
@@ -139,7 +137,7 @@ public:
         }
         auto* operation = response->mutable_operation();
         operation->set_ready(true);
-        operation->set_status(Ydb::StatusIds::SUCCESS);
+        operation->set_status(ListDirectoryStatus);
         operation->mutable_result()->PackFrom(res);
         return grpc::Status();
     }
@@ -186,6 +184,7 @@ public:
 
     void ClearExpectations() {
         ExpectedClientCert = Token = {};
+        ExpectedDatabase = TEST_DATABASE;
         Directories.clear();
     }
 
@@ -193,6 +192,8 @@ public:
         ExpectedClientCert = cert;
     }
 
+    Ydb::StatusIds::StatusCode ListDirectoryStatus = Ydb::StatusIds::SUCCESS;
+    TString ExpectedDatabase = TEST_DATABASE;
     TString Token;
     TString ExpectedClientCert;
     THashMap<TString, TDirectory> Directories;
@@ -485,7 +486,7 @@ public:
         return copy;
     }
 
-    TString RunCli(TList<TString> args, const THashMap<TString, TString>& env = {}, const TString& profileFileContent = {}) {
+    TString RunCli(TList<TString> args, const THashMap<TString, TString>& env = {}, const TString& profileFileContent = {}, TString* stderrOutput = nullptr) {
         ClearFailures();
 
         if (profileFileContent) {
@@ -499,7 +500,8 @@ public:
             true,
             false,
             GetEndEnv(env),
-            ExpectedExitCode
+            ExpectedExitCode,
+            stderrOutput
         );
         CheckExpectations();
         // reset
@@ -507,7 +509,7 @@ public:
         return output;
     }
 
-    TString RunCliWithInput(TList<TString> args, const TString& input, const THashMap<TString, TString>& env = {}, const TString& profileFileContent = {}) {
+    TString RunCliWithInput(TList<TString> args, const TString& input, const THashMap<TString, TString>& env = {}, const TString& profileFileContent = {}, TString* stderrOutput = nullptr) {
         ClearFailures();
 
         if (profileFileContent) {
@@ -522,7 +524,8 @@ public:
             true,
             false,
             GetEndEnv(env),
-            ExpectedExitCode
+            ExpectedExitCode,
+            stderrOutput
         );
         CheckExpectations();
         // reset

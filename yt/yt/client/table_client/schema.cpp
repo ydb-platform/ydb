@@ -25,6 +25,7 @@
 #include <yt/yt_proto/yt/client/tablet_client/proto/lock_mask.pb.h>
 
 #include <optional>
+#include <ranges>
 
 namespace NYT::NTableClient {
 
@@ -57,6 +58,15 @@ int GetLockPriority(ELockType lockType)
         default:
             YT_ABORT();
     }
+}
+
+i64 GetHashMapMemoryUsage(const THashMap<TStringBuf, int>& map)
+{
+    // Bucket array plus per-node overhead. Keys are TStringBuf views into
+    // column names that are already accounted for by TColumnSchema.
+    return
+        map.bucket_count() * sizeof(void*) +
+        map.size() * (sizeof(void*) + sizeof(std::pair<const TStringBuf, int>));
 }
 
 } // namespace
@@ -147,6 +157,15 @@ void FromProto(TLockMask* lockMask, const NTabletClient::NProto::TLockMask& prot
     *lockMask = TLockMask(bitmap, size);
 }
 
+void FormatValue(TStringBuilderBase* builder, const TLockMask& lockMask, TStringBuf /*spec*/)
+{
+    builder->AppendFormat(
+        "%v",
+        MakeFormattableView(std::views::iota(0, lockMask.GetSize()), [&] (TStringBuilderBase* itemBuilder, int index) {
+            itemBuilder->AppendFormat("%v", lockMask.Get(index));
+        }));
+}
+
 ////////////////////////////////////////////////////////////////////////////////
 
 TColumnSchema::TColumnSchema()
@@ -157,7 +176,7 @@ TColumnSchema::TColumnSchema()
 { }
 
 TColumnSchema::TColumnSchema(
-    const std::string& name,
+    TStringBuf name,
     EValueType type,
     std::optional<ESortOrder> sortOrder)
     : TColumnSchema(
@@ -167,7 +186,7 @@ TColumnSchema::TColumnSchema(
 { }
 
 TColumnSchema::TColumnSchema(
-    const std::string& name,
+    TStringBuf name,
     ESimpleLogicalValueType type,
     std::optional<ESortOrder> sortOrder)
     : TColumnSchema(
@@ -177,11 +196,11 @@ TColumnSchema::TColumnSchema(
 { }
 
 TColumnSchema::TColumnSchema(
-    const std::string& name,
+    TStringBuf name,
     TLogicalTypePtr type,
     std::optional<ESortOrder> sortOrder)
-    : StableName_(name)
-    , Name_(name)
+    : StableName_(std::string(name))
+    , Name_(std::string(name))
     , SortOrder_(sortOrder)
 {
     SetLogicalType(std::move(type));
@@ -989,6 +1008,9 @@ TTableSchemaPtr TTableSchema::ToQuery() const
 TTableSchemaPtr TTableSchema::WithSystemColumns(const TSystemColumnOptions& options) const
 {
     std::vector<TColumnSchema> columns;
+    columns.reserve(Columns().size() + options.EnableTableIndex + options.EnableRowIndex + options.EnableRangeIndex);
+    columns = Columns();
+
     auto safeAdd = [&] (const std::string& name, const ESimpleLogicalValueType type) {
         const auto existing = FindColumn(name);
         if (!existing) {
@@ -1008,11 +1030,6 @@ TTableSchemaPtr TTableSchema::WithSystemColumns(const TSystemColumnOptions& opti
 
     if (options.EnableRangeIndex) {
         safeAdd(RangeIndexColumnName, ESimpleLogicalValueType::Int64);
-    }
-
-    if (ColumnInfo_) {
-        const auto& info = *ColumnInfo_;
-        columns.insert(columns.end(), info.Columns.begin(), info.Columns.end());
     }
 
     return New<TTableSchema>(
@@ -1374,6 +1391,19 @@ TTableSchemaPtr TTableSchema::ToReplicationLog() const
         DeletedColumns());
 }
 
+int TTableSchema::GetReplicationLogColumnCount() const
+{
+    if (IsSorted()) {
+        constexpr int TimestampAndChangeTypeColumnCount = 2;
+        constexpr int ReplicationLogColumnsPerValueColumn = 2;
+        return TimestampAndChangeTypeColumnCount + GetKeyColumnCount() +
+            ReplicationLogColumnsPerValueColumn * GetValueColumnCount();
+    }
+
+    constexpr int TimestampAndTabletIndexColumnCount = 2;
+    return TimestampAndTabletIndexColumnCount + GetColumnCount();
+}
+
 TTableSchemaPtr TTableSchema::ToUnversionedUpdate(bool sorted) const
 {
     YT_VERIFY(IsSorted());
@@ -1476,6 +1506,9 @@ i64 TTableSchema::GetMemoryUsage() const
     for (const auto& column : Columns()) {
         usage += column.GetMemoryUsage();
     }
+    usage += GetHashMapMemoryUsage(StableNameToColumnIndex_);
+    usage += GetHashMapMemoryUsage(NameToColumnIndex_);
+    usage += GetHashMapMemoryUsage(StableNameToDeletedColumnIndex_);
     return usage;
 }
 
@@ -1491,6 +1524,9 @@ i64 TTableSchema::GetMemoryUsage(i64 threshold) const
 
         usage += column.GetMemoryUsage(threshold - usage);
     }
+    usage += GetHashMapMemoryUsage(StableNameToColumnIndex_);
+    usage += GetHashMapMemoryUsage(NameToColumnIndex_);
+    usage += GetHashMapMemoryUsage(StableNameToDeletedColumnIndex_);
     return usage;
 }
 

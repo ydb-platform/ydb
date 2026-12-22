@@ -1,24 +1,52 @@
 #pragma once
 
+#include <library/cpp/time_provider/monotonic_provider.h>
+
 #include <util/datetime/base.h>
+#include <util/generic/hash.h>
 #include <util/generic/ptr.h>
 #include <util/stream/output.h>
 
+#include <atomic>
 #include <list>
 #include <memory>
+#include <variant>
 
 namespace NKikimr::NKqp::NScheduler {
+
+    using TTimeProviderPtr = TIntrusivePtr<NMonotonic::IMonotonicTimeProvider>;
 
     namespace NHdrf {
         using TQueryId = ui64;
         using TPoolId = TString;
         using TDatabaseId = TPoolId;
 
+        struct TFullPoolId {
+            TDatabaseId DatabaseId;
+            TPoolId PoolId;
+
+            bool operator==(const TFullPoolId&) const = default;
+        };
+
         using TId = std::variant<TQueryId, TPoolId>;
 
         struct TStaticAttributes;
 
+        namespace NStatic {
+            struct TTreeElement;
+
+            class TPool;
+            class TDatabase;
+            class TRoot;
+
+            using TPoolPtr = std::shared_ptr<const TPool>;
+            using TDatabasePtr = std::shared_ptr<const TDatabase>;
+            using TRootPtr = std::shared_ptr<const TRoot>;
+        } // namespace NStatic
+
         namespace NDynamic {
+            struct TTreeElement;
+
             class TQuery;
             class TPool;
             class TDatabase;
@@ -31,12 +59,6 @@ namespace NKikimr::NKqp::NScheduler {
         } // namespace NDynamic
 
         namespace NSnapshot {
-            enum class ELeafFairShare : ui8 {
-                DEFAULT_FIFO = 0,
-                ALLOW_OVERLIMIT = 1,
-                EQUAL_TO_PARENT = 2,
-            };
-
             struct TTreeElement;
 
             class TQuery;
@@ -71,10 +93,18 @@ namespace NKikimr::NKqp::NScheduler {
     struct TOptions {
         bool Enabled = true;
         TDelayParams DelayParams;
-        NHdrf::NSnapshot::ELeafFairShare FairShareMode = NHdrf::NSnapshot::ELeafFairShare::EQUAL_TO_PARENT;
+        bool MemoryEnabled = true; // TODO: remove later when FeatureFlags.EnableComputeSchedulerMemory=true always.
+        TTimeProviderPtr TimeProvider = {};
     };
 
 } // namespace NKikimr::NKqp::NScheduler
+
+template <>
+struct THash<NKikimr::NKqp::NScheduler::NHdrf::TFullPoolId> {
+    size_t operator()(const NKikimr::NKqp::NScheduler::NHdrf::TFullPoolId& id) const {
+        return CombineHashes(THash<TString>{}(id.DatabaseId), THash<TString>{}(id.PoolId));
+    }
+};
 
 Y_DECLARE_OUT_SPEC(inline, NKikimr::NKqp::NScheduler::NHdrf::TId, out, id) {
     if (id.index() == 0) {

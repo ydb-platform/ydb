@@ -520,9 +520,8 @@ private:
                     .Build();
 
             const auto queryCacheMode = State_->Configuration->QueryCacheMode.Get().GetOrElse(EQueryCacheMode::Disable);
-            if (State_->Configuration->QueryCacheCombineChunksReplace.Get().GetOrElse(DEFAULT_QUERY_CACHE_COMBINE_CHUNKS_REPLACE)
-                && queryCacheMode != EQueryCacheMode::Disable
-                && queryCacheMode != EQueryCacheMode::Readonly)
+            if (queryCacheMode != EQueryCacheMode::Disable &&
+                queryCacheMode != EQueryCacheMode::Readonly)
             {
                 settingsBuilder
                     .Add()
@@ -951,10 +950,9 @@ private:
                 for (auto& column: columns) {
                     columnSet.insert(column);
                 }
-                if (mergeOut.RowSpec->HasAuxColumns()) {
-                    for (auto item: mergeOut.RowSpec->GetAuxColumns()) {
-                        columnSet.insert(item.first);
-                    }
+                const auto auxColumns = mergeOut.RowSpec->GetAuxColumns();
+                for (const auto& item : auxColumns) {
+                    columnSet.insert(item.first);
                 }
 
                 newOp = Build<TYtMerge>(ctx, merge.Pos())
@@ -985,10 +983,9 @@ private:
                 for (auto& column: columns) {
                     columnSet.insert(column);
                 }
-                if (mergeOut.RowSpec->HasAuxColumns()) {
-                    for (auto item: mergeOut.RowSpec->GetAuxColumns()) {
-                        columnSet.insert(item.first);
-                    }
+                const auto auxColumns = mergeOut.RowSpec->GetAuxColumns();
+                for (const auto& item : auxColumns) {
+                    columnSet.insert(item.first);
                 }
 
                 auto persistInput = Build<TYtPath>(ctx, persist.Pos())

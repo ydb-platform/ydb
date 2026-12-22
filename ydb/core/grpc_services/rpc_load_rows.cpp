@@ -224,6 +224,15 @@ const Ydb::Table::BulkUpsertRequest* GetProtoRequest(IRequestOpCtx* req) {
     return TEvBulkUpsertRequest::GetProtoRequest(req);
 }
 
+static NWorkloadManager::TBulkUpsertContext MakeBulkUpsertContext(IRequestOpCtx* request, const TString& tablePath) {
+    return {
+        .PoolId = GetProtoRequest(request)->pool_id(),
+        .AppName = request->GetPeerMetaValues(NYdb::YDB_APPLICATION_NAME).GetOrElse(""),
+        .UserToken = request->GetInternalToken(),
+        .TablePath = tablePath,
+    };
+}
+
 static TString GetUserSID(const IRequestOpCtx* request) {
     if (request == nullptr ) {
         return BUILTIN_ACL_NO_USER_SID;
@@ -244,6 +253,7 @@ public:
             NWilson::TSpan(TWilsonKqp::BulkUpsertActor, request->GetWilsonTraceId(), name))
         , Request(request)
         , Database(Request->GetDatabaseName().GetOrElse(""))
+        , TablePath(Request->NormalizePath(GetProtoRequest(Request.get())->table()))
     {
     }
 
@@ -259,6 +269,10 @@ private:
         Request->ReplyWithYdbStatus(Ydb::StatusIds::CANCELLED);
     }
 
+    std::optional<NWorkloadManager::TBulkUpsertContext> GetBulkUpsertContext() const override {
+        return MakeBulkUpsertContext(Request.get(), GetTable());
+    }
+
     bool ReportCostInfoEnabled() const {
         return GetProtoRequest(Request.get())->operation_params().report_cost_info() == Ydb::FeatureFlag::ENABLED;
     }
@@ -272,7 +286,7 @@ private:
     }
 
     const TString& GetTable() const override {
-        return GetProtoRequest(Request.get())->table();
+        return TablePath;
     }
 
     void RaiseIssue(const NYql::TIssue& issue) override {
@@ -370,6 +384,7 @@ private:
 private:
     std::unique_ptr<IRequestOpCtx> Request;
     const TString Database;
+    const TString TablePath;
 };
 
 class TUploadColumnsRPCPublic : public NTxProxy::TUploadRowsBase<NKikimrServices::TActivity::GRPC_REQ> {
@@ -384,6 +399,7 @@ public:
             GetDuration(GetProtoRequest(request)->operation_params().operation_timeout()), diskQuotaExceeded)
         , Request(request)
         , Database(Request->GetDatabaseName().GetOrElse(""))
+        , TablePath(Request->NormalizePath(GetProtoRequest(Request.get())->table()))
     {
     }
 
@@ -397,6 +413,10 @@ private:
     void OnBeforePoison(const TActorContext&) override {
         // Client is gone, but we need to "reply" anyway?
         Request->ReplyWithYdbStatus(Ydb::StatusIds::CANCELLED);
+    }
+
+    std::optional<NWorkloadManager::TBulkUpsertContext> GetBulkUpsertContext() const override {
+        return MakeBulkUpsertContext(Request.get(), GetTable());
     }
 
     bool ReportCostInfoEnabled() const {
@@ -423,7 +443,7 @@ private:
     }
 
     const TString& GetTable() const override {
-        return GetProtoRequest(Request.get())->table();
+        return TablePath;
     }
 
     const TString& GetSourceData() const override {
@@ -581,7 +601,105 @@ private:
 
     bool ValidateInputBatch(TString& errorMessage) {
         return ValidateNotNullColumns(errorMessage) &&
-            ValidateUtf8(errorMessage);
+            ValidateUtf8(errorMessage) &&
+            (!IsBulkUpsertValidationEnabled() || ValidateTemporalColumns(errorMessage));
+    }
+
+    template <typename TYdb, typename TArray>
+    bool ValidateTemporalColumn(const TString& columnName, TString& errorMessage) {
+        const auto column = Batch->GetColumnByName(columnName);
+        if (!column) {
+            // With a CSV header YdbSchema can include columns absent from the batch.
+            if (GetSourceType() == EUploadSource::CSV && GetCsvSettings().header()) {
+                return true;
+            }
+            errorMessage = "Missing temporal column: " + columnName;
+            return false;
+        }
+
+        const auto validate = [&](const auto& array) {
+            for (int64_t row = 0; row < column->length(); ++row) {
+                if (array.IsValid(row) && !NUdf::IsValidLayoutValue<TYdb>(array.Value(row))) {
+                    errorMessage = TStringBuilder() << "Invalid " << NUdf::GetDataTypeInfo(NUdf::TDataType<TYdb>::Slot).Name
+                        << " value in column " << columnName << " at row " << row;
+                    return false;
+                }
+            }
+            return true;
+        };
+        if (column->type_id() == TArray::TypeClass::type_id) {
+            return validate(static_cast<const TArray&>(*column));
+        }
+        if constexpr (std::is_same_v<TYdb, NUdf::TInterval>) {
+            if (column->type_id() == arrow::Type::DURATION) {
+                if (static_cast<const arrow::DurationType&>(*column->type()).unit() != arrow::TimeUnit::MICRO) {
+                    errorMessage = TStringBuilder() << "Expected duration[us] for Interval column " << columnName
+                        << ", got " << column->type()->ToString();
+                    return false;
+                }
+                return validate(static_cast<const arrow::DurationArray&>(*column));
+            }
+        }
+        // InplaceConvertColumns reuses the signed integer buffers after validation.
+        if constexpr (std::is_same_v<TYdb, NUdf::TDatetime>) {
+            if (column->type_id() == arrow::Type::INT32) {
+                return validate(static_cast<const arrow::Int32Array&>(*column));
+            }
+        }
+        if constexpr (std::is_same_v<TYdb, NUdf::TTimestamp>) {
+            if (column->type_id() == arrow::Type::INT64) {
+                return validate(static_cast<const arrow::Int64Array&>(*column));
+            }
+            if (column->type_id() == arrow::Type::TIMESTAMP) {
+                if (static_cast<const arrow::TimestampType&>(*column->type()).unit() != arrow::TimeUnit::MICRO) {
+                    errorMessage = TStringBuilder() << "Expected timestamp[us] for Timestamp column " << columnName
+                        << ", got " << column->type()->ToString();
+                    return false;
+                }
+                return validate(static_cast<const arrow::TimestampArray&>(*column));
+            }
+        }
+        errorMessage = TStringBuilder() << "Unexpected Arrow type " << column->type()->ToString()
+            << " for " << NUdf::GetDataTypeInfo(NUdf::TDataType<TYdb>::Slot).Name << " column " << columnName;
+        return false;
+    }
+
+    bool ValidateTemporalColumns(TString& errorMessage) {
+        for (const auto& [name, type] : YdbSchema) {
+            bool valid;
+            switch (type.GetTypeId()) {
+                case NScheme::NTypeIds::Date:
+                    valid = ValidateTemporalColumn<NUdf::TDate, arrow::UInt16Array>(name, errorMessage);
+                    break;
+                case NScheme::NTypeIds::Datetime:
+                    valid = ValidateTemporalColumn<NUdf::TDatetime, arrow::UInt32Array>(name, errorMessage);
+                    break;
+                case NScheme::NTypeIds::Timestamp:
+                    valid = ValidateTemporalColumn<NUdf::TTimestamp, arrow::UInt64Array>(name, errorMessage);
+                    break;
+                case NScheme::NTypeIds::Interval:
+                    valid = ValidateTemporalColumn<NUdf::TInterval, arrow::Int64Array>(name, errorMessage);
+                    break;
+                case NScheme::NTypeIds::Date32:
+                    valid = ValidateTemporalColumn<NUdf::TDate32, arrow::Int32Array>(name, errorMessage);
+                    break;
+                case NScheme::NTypeIds::Datetime64:
+                    valid = ValidateTemporalColumn<NUdf::TDatetime64, arrow::Int64Array>(name, errorMessage);
+                    break;
+                case NScheme::NTypeIds::Timestamp64:
+                    valid = ValidateTemporalColumn<NUdf::TTimestamp64, arrow::Int64Array>(name, errorMessage);
+                    break;
+                case NScheme::NTypeIds::Interval64:
+                    valid = ValidateTemporalColumn<NUdf::TInterval64, arrow::Int64Array>(name, errorMessage);
+                    break;
+                default:
+                    continue;
+            }
+            if (!valid) {
+                return false;
+            }
+        }
+        return true;
     }
 
     bool ValidateNotNullColumns(TString& errorMessage) {
@@ -641,35 +759,49 @@ private:
 private:
     std::unique_ptr<IRequestOpCtx> Request;
     const TString Database;
+    const TString TablePath;
 
     const Ydb::Formats::CsvSettings& GetCsvSettings() const {
         return GetProtoRequest(Request.get())->csv_settings();
     }
 };
 
-void DoBulkUpsertRequest(std::unique_ptr<IRequestOpCtx> p, const IFacilityProvider& f) {
-    bool diskQuotaExceeded = p->GetDiskQuotaExceeded();
+// Both gRPC and local RPC enter here; internal upload actors remain unrestricted.
+class TBulkUpsertRPC : public TActorBootstrapped<TBulkUpsertRPC> {
+public:
+    explicit TBulkUpsertRPC(IRequestOpCtx* request)
+        : Request(request)
+    {}
 
-    if (GetProtoRequest(p.get())->has_arrow_batch_settings()) {
-        f.RegisterActor(new TUploadColumnsRPCPublic(p.release(), diskQuotaExceeded));
-    } else if (GetProtoRequest(p.get())->has_csv_settings()) {
-        f.RegisterActor(new TUploadColumnsRPCPublic(p.release(), diskQuotaExceeded));
-    } else {
-        f.RegisterActor(new TUploadRowsRPCPublic(p.release(), diskQuotaExceeded, "BulkRowsUpsertActor"));
+    void Bootstrap() {
+        if (!AppData()->FeatureFlags.GetEnableClientModifications()) {
+            Request->RaiseIssue(NYql::TIssue("Client data writes are disabled"));
+            Request->ReplyWithYdbStatus(StatusIds::PRECONDITION_FAILED);
+            PassAway();
+            return;
+        }
+
+        const bool diskQuotaExceeded = Request->GetDiskQuotaExceeded();
+        const auto* proto = GetProtoRequest(Request.get());
+        if (proto->has_arrow_batch_settings() || proto->has_csv_settings()) {
+            Register(new TUploadColumnsRPCPublic(Request.release(), diskQuotaExceeded));
+        } else {
+            Register(new TUploadRowsRPCPublic(Request.release(), diskQuotaExceeded, "BulkRowsUpsertActor"));
+        }
+        PassAway();
     }
+
+private:
+    std::unique_ptr<IRequestOpCtx> Request;
+};
+
+void DoBulkUpsertRequest(std::unique_ptr<IRequestOpCtx> p, const IFacilityProvider& f) {
+    f.RegisterActor(new TBulkUpsertRPC(p.release()));
 }
 
 template<>
 IActor* TEvBulkUpsertRequest::CreateRpcActor(NKikimr::NGRpcService::IRequestOpCtx* msg) {
-    bool diskQuotaExceeded = msg->GetDiskQuotaExceeded();
-
-    if (GetProtoRequest(msg)->has_arrow_batch_settings()) {
-        return new TUploadColumnsRPCPublic(msg, diskQuotaExceeded);
-    } else if (GetProtoRequest(msg)->has_csv_settings()) {
-        return new TUploadColumnsRPCPublic(msg, diskQuotaExceeded);
-    } else {
-        return new TUploadRowsRPCPublic(msg, diskQuotaExceeded, "BulkRowsUpsertActor");
-    }
+    return new TBulkUpsertRPC(msg);
 }
 
 

@@ -1,5 +1,8 @@
 #include "kqp_compile_service.h"
+#include <ydb/core/kqp/common/warmup/warmup.h>
 
+#include <ydb/core/kqp/tracing/kqp_compile_trace.h>
+#include <ydb/core/kqp/tracing/kqp_query_rendering.h>
 #include <ydb/core/actorlib_impl/long_timer.h>
 #include <ydb/core/base/appdata.h>
 #include <ydb/library/wilson_ids/wilson.h>
@@ -7,7 +10,7 @@
 #include <ydb/core/kqp/counters/kqp_counters.h>
 #include <ydb/core/kqp/gateway/kqp_metadata_loader.h>
 #include <ydb/core/kqp/host/kqp_host.h>
-#include <ydb/core/kqp/host/kqp_translate.h>
+#include <ydb/core/path_aliasing/path_normalizer.h>
 #include <ydb/core/kqp/session_actor/kqp_worker_common.h>
 
 #include <ydb/library/security/util.h>
@@ -21,9 +24,13 @@
 #include <library/cpp/string_utils/base64/base64.h>
 #include <library/cpp/digest/md5/md5.h>
 
+#include <util/random/random.h>
 #include <util/string/escape.h>
 
 #include <ydb/core/base/cputime.h>
+
+#include <algorithm>
+#include <functional>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::KQP_COMPILE_ACTOR
 
@@ -35,6 +42,24 @@ const TString YqlName = "CompileActor";
 
 inline TString GetQueryTextForLog(const TString& queryText) {
     return EscapeC(NKikimr::ProtectQueryForLoggingIfSensitive(queryText));
+}
+
+// Picks the optimizer for one compilation. NewRBORolloutRatio applies only when EnableNewRBO is set.
+bool ShouldUseNewRBO(const NKikimrConfig::TTableServiceConfig& config, const TKqpQueryId& queryId) {
+    // ANALYZE scans use UDAF factories unsupported by new RBO.
+    if (!config.GetEnableNewRBO() || queryId.Settings().IsAnalyze) {
+        return false;
+    }
+
+    const double ratio = config.GetNewRBORolloutRatio();
+    if (ratio >= 1.0) {
+        return true;
+    }
+    // A NaN ratio fails both this check and the draw below, so it selects the YQL optimizer.
+    if (ratio <= 0.0) {
+        return false;
+    }
+    return RandomNumber<double>() < ratio;
 }
 
 } // namespace
@@ -55,6 +80,7 @@ public:
 
     TKqpCompileActor(const TActorId& owner, const TKqpSettings::TConstPtr& kqpSettings,
         const TTableServiceConfig& tableServiceConfig,
+        const std::shared_ptr<const NPathAliasing::TPathNormalizer>& pathNormalizer,
         const TQueryServiceConfig& queryServiceConfig,
         TIntrusivePtr<TModuleResolverState> moduleResolverState, TIntrusivePtr<TKqpCounters> counters,
         const TGUCSettings::TPtr& gUCSettings,
@@ -63,11 +89,10 @@ public:
         TKqpDbCountersPtr dbCounters, std::optional<TKqpFederatedQuerySetup> federatedQuerySetup,
         const TIntrusivePtr<TUserRequestContext>& userRequestContext,
         NWilson::TTraceId traceId, TKqpTempTablesState::TConstPtr tempTablesState, bool collectFullDiagnostics,
-        bool perStatementResult,
-        ECompileActorAction compileAction, TMaybe<TQueryAst> queryAst,
+        ECompileActorAction compileAction,
         std::shared_ptr<NYql::TExprContext> splitCtx,
         NYql::TExprNode::TPtr splitExpr,
-        bool usePessimisticLocks)
+        bool usePessimisticLocks, TOptimizerInput optimizerInput)
         : Owner(owner)
         , ModuleResolverState(moduleResolverState)
         , Counters(counters)
@@ -76,45 +101,56 @@ public:
         , FederatedQuerySetup(federatedQuerySetup)
         , Uid(uid)
         , QueryId(queryId)
-        , QueryRef(QueryId.Text, QueryId.QueryParameterTypes, queryAst)
+        , QueryRef(QueryId.Text(), QueryId.QueryParameterTypes())
         , UserToken(userToken)
         , ClientAddress(clientAddress)
         , DbCounters(dbCounters)
         , KqpSettings(kqpSettings)
         , TableServiceConfig(tableServiceConfig)
+        , PathNormalizer(pathNormalizer)
         , QueryServiceConfig(queryServiceConfig)
         , CompilationTimeout(TDuration::MilliSeconds(tableServiceConfig.GetCompileTimeoutMs()))
         , SplitCtx(std::move(splitCtx))
         , SplitExpr(std::move(splitExpr))
         , UserRequestContext(userRequestContext)
-        , CompileActorSpan(TWilsonKqp::CompileActor, std::move(traceId), "CompileActor")
+        , CompileActorSpan(TWilsonKqp::CompileActor, std::move(traceId), "Compile query")
         , TempTablesState(std::move(tempTablesState))
         , CollectFullDiagnostics(collectFullDiagnostics)
         , CompileAction(compileAction)
-        , QueryAst(std::move(queryAst))
-        , EnableNewRBO(tableServiceConfig.GetEnableNewRBO())
-        , EnableFallbackToYqlOptimizer(tableServiceConfig.GetEnableFallbackToYqlOptimizer())
+        // Drawn once per actor: fallback retries rebuild the config from this value.
+        , EnableNewRBO(ShouldUseNewRBO(tableServiceConfig, queryId))
+        // Detailed fallback policies require a retry with the legacy optimizer.
+        , EnableFallbackToYqlOptimizer(tableServiceConfig.GetEnableFallbackToYqlOptimizer()
+            || tableServiceConfig.GetEnableFallbackOnDML()
+            || tableServiceConfig.GetEnableFallbackOnMultipleStatements()
+            || tableServiceConfig.GetEnableFallbackOnRowTables())
         , UsePessimisticLocks(usePessimisticLocks)
+        , OptimizerInput(std::move(optimizerInput))
     {
         Config = BuildConfiguration(tableServiceConfig);
-        PerStatementResult = perStatementResult && Config->GetEnablePerStatementQueryExecution();
+        // The compile actor works concurrently with the compile service that started it.
+        MarkSpawn(CompileActorSpan);
     }
 
     TKikimrConfiguration::TPtr BuildConfiguration(const TTableServiceConfig& tableServiceConfig) {
         NYql::TKikimrConfiguration::TPtr config = MakeIntrusive<TKikimrConfiguration>();
 
-        config->Init(KqpSettings->DefaultSettings.GetDefaultSettings(), QueryId.Cluster, KqpSettings->Settings, false);
+        config->Init(KqpSettings->DefaultSettings.GetDefaultSettings(), TString(QueryId.Cluster()), KqpSettings->Settings, false);
 
-        if (!QueryId.Database.empty()) {
-            config->_KqpTablePathPrefix = QueryId.Database;
+        if (!QueryId.Database().empty()) {
+            config->_KqpTablePathPrefix = TString(QueryId.Database());
         }
 
         config->ApplyServiceConfig(tableServiceConfig);
+        if (PathNormalizer) {
+            config->NormalizePath = [normalizer = PathNormalizer](TStringBuf path) { return normalizer->NormalizePath(path); };
+        }
 
-        // This is either the default setting or the explicit exclusion of a new RBO when compilation fails and recompilation is attempted.
+        // ANALYZE scans use UDAF factories unsupported by new RBO. Select the
+        // YQL optimizer on their first attempt, as well as on fallback retries.
         config->SetEnableNewRBO(EnableNewRBO);
 
-        if (QueryId.Settings.QueryType == NKikimrKqp::QUERY_TYPE_SQL_GENERIC_SCRIPT || QueryId.Settings.QueryType == NKikimrKqp::QUERY_TYPE_SQL_GENERIC_QUERY) {
+        if (QueryId.Settings().QueryType == NKikimrKqp::QUERY_TYPE_SQL_GENERIC_SCRIPT || QueryId.Settings().QueryType == NKikimrKqp::QUERY_TYPE_SQL_GENERIC_QUERY) {
             ui32 scriptResultRowsLimit = QueryServiceConfig.GetScriptResultRowsLimit();
             if (scriptResultRowsLimit > 0) {
                 config->_ResultRowsLimit = scriptResultRowsLimit;
@@ -123,7 +159,7 @@ public:
             }
         }
 
-        if (IsIn({NKikimrKqp::QUERY_TYPE_SQL_GENERIC_SCRIPT, NKikimrKqp::QUERY_TYPE_SQL_GENERIC_QUERY, NKikimrKqp::QUERY_TYPE_SQL_GENERIC_CONCURRENT_QUERY}, QueryId.Settings.QueryType)) {
+        if (IsIn({NKikimrKqp::QUERY_TYPE_SQL_GENERIC_SCRIPT, NKikimrKqp::QUERY_TYPE_SQL_GENERIC_QUERY, NKikimrKqp::QUERY_TYPE_SQL_GENERIC_CONCURRENT_QUERY}, QueryId.Settings().QueryType)) {
             config->_KqpYqlConstraintsTransformerEnabled = AppData()->FeatureFlags.GetEnableKqpConstraintsTransformer();
         }
 
@@ -145,9 +181,6 @@ public:
 
     void Bootstrap(const TActorContext& ctx) {
         switch(CompileAction) {
-            case ECompileActorAction::PARSE:
-                StartParsing(ctx);
-                break;
             case ECompileActorAction::COMPILE:
                 StartCompilation(ctx);
                 break;
@@ -163,6 +196,28 @@ public:
         }
 
         TBase::Die(ctx);
+    }
+
+    // Every exit, including Die, passes here.
+    void PassAway() override {
+        ReleaseCompilationState();
+        TBase::PassAway();
+    }
+
+    // Releasing the compiler takes CPU after the reply: its span follows the compilation
+    // in a flow of its own instead of delaying it.
+    void ReleaseCompilationState() {
+        NWilson::TSpan span(TCompileTraceLevels::Step, CompileActorSpan.GetTraceId(), "Release compilation state",
+            NWilson::EFlags::NONE, TActivationContext::ActorSystem());
+        MarkSpawn(span);
+        if (!CompileActorSpan) {
+            LinkFollowsFrom(span, CompileActorSpan.GetTraceId());
+        }
+        AsyncCompileResult.Reset();
+        AsyncSplitResult.Reset();
+        KqpHost.Reset();
+        Gateway.Reset();
+        span.EndOk();
     }
 
 private:
@@ -194,18 +249,6 @@ private:
 
 
 private:
-    TVector<TQueryAst> GetAstStatements(const TActorContext &ctx) {
-        TString cluster = QueryId.Cluster;
-        TKqpTranslationSettingsBuilder settingsBuilder(ConvertType(QueryId.Settings.QueryType), cluster, QueryId.Text, Config->GetYqlBindingsMode(), GUCSettings);
-        settingsBuilder.SetKqpTablePathPrefix(Config->_KqpTablePathPrefix.Get().GetRef())
-            .SetIsEnableExternalDataSources(AppData(ctx)->FeatureFlags.GetEnableExternalDataSources())
-            .SetApplicationName(ApplicationName)
-            .SetQueryParameters(QueryId.QueryParameterTypes)
-            .SetFromConfig(*Config);
-
-        return ParseStatements(QueryId.Text, QueryId.Settings.Syntax, QueryId.IsSql(), settingsBuilder, PerStatementResult);
-    }
-
     void ReplySplitResult(const TActorContext &ctx, IKqpHost::TSplitResult&& result) {
         Y_UNUSED(ctx);
         YDB_LOG_DEBUG("Send split result",
@@ -214,23 +257,25 @@ private:
             {"success", GetYdbStatus(result)},
             {"issues", result.Issues().ToOneLineString()});
 
+        const auto status = GetYdbStatus(result);
         auto responseEv = MakeHolder<TEvKqp::TEvSplitResponse>(
-            GetYdbStatus(result), result.Issues(),
+            status, result.Issues(),
             QueryId, std::move(result.Exprs), std::move(result.World), std::move(result.Ctx));
-        Send(Owner, responseEv.Release());
+        AsyncSplitResult.Reset();
+        KqpHost.Reset();
+        // End the spans before the receiver can consume the result.
+        FinishCompileTrace(status);
+        EndQueryTraceSpan(CompileActorSpan, status);
+        Send(Owner, responseEv.Release(), 0, 0, CompileActorSpan.GetTraceId());
 
         Counters->ReportCompileFinish(DbCounters);
-
-        if (CompileActorSpan) {
-            CompileActorSpan.End();
-        }
 
         PassAway();
     }
 
     void StartSplitting(const TActorContext &ctx) {
         Become(&TKqpCompileActor::SplitState);
-        if (QueryId.Settings.Syntax == Ydb::Query::Syntax::SYNTAX_PG) {
+        if (QueryId.Settings().Syntax == Ydb::Query::Syntax::SYNTAX_PG) {
             NYql::TIssue issue(NYql::TPosition(), "PostgreSQL syntax is not supported");
             return ReplyError(Ydb::StatusIds::BAD_REQUEST, {issue});
         }
@@ -257,6 +302,9 @@ private:
 
     void HandleSplit(TEvKqp::TEvContinueProcess::TPtr &ev, const TActorContext &ctx) {
         Y_ENSURE(!ev->Get()->QueryId);
+        if (CompileTrace) {
+            CompileTrace->ResumeWaits();
+        }
 
         if (!ev->Get()->Finished) {
             ContinueSplittig(ctx);
@@ -265,11 +313,6 @@ private:
 
         auto splitResult = std::move(AsyncSplitResult->GetResult());
         ReplySplitResult(ctx, std::move(splitResult));
-    }
-
-    void StartParsing(const TActorContext &ctx) {
-        Become(&TKqpCompileActor::CompileState);
-        ReplyParseResult(ctx, GetAstStatements(ctx));
     }
 
     void StartCompilation(const TActorContext &ctx) {
@@ -283,9 +326,9 @@ private:
 
         YDB_LOG_DEBUG_CTX(ctx, "Starting query compilation",
             {"self", ctx.SelfID},
-            {"cluster", QueryId.Cluster},
-            {"database", QueryId.Database},
-            {"queryText", GetQueryTextForLog(QueryId.Text)},
+            {"cluster", QueryId.Cluster()},
+            {"database", QueryId.Database()},
+            {"queryText", GetQueryTextForLog(QueryId.Text())},
             {"startTime", StartTime});
 
         TimeoutTimerActorId = CreateLongTimer(ctx, CompilationTimeout, new IEventHandle(SelfId(), SelfId(),
@@ -298,12 +341,12 @@ private:
             return ReplyError(Ydb::StatusIds::BAD_REQUEST, {issue});
         }
         if (UsePessimisticLocks
-                && QueryId.Settings.QueryType != NKikimrKqp::QUERY_TYPE_SQL_GENERIC_QUERY
-                && QueryId.Settings.QueryType != NKikimrKqp::QUERY_TYPE_SQL_GENERIC_CONCURRENT_QUERY) {
+                && QueryId.Settings().QueryType != NKikimrKqp::QUERY_TYPE_SQL_GENERIC_QUERY
+                && QueryId.Settings().QueryType != NKikimrKqp::QUERY_TYPE_SQL_GENERIC_CONCURRENT_QUERY) {
             NYql::TIssue issue(NYql::TPosition(), "Read Committed isolation level is supported only for generic query.");
             return ReplyError(Ydb::StatusIds::BAD_REQUEST, {issue});
         }
-        if (QueryId.Settings.Syntax == Ydb::Query::Syntax::SYNTAX_PG) {
+        if (QueryId.Settings().Syntax == Ydb::Query::Syntax::SYNTAX_PG) {
             NYql::TIssue issue(NYql::TPosition(), "PostgreSQL syntax is not supported");
             return ReplyError(Ydb::StatusIds::BAD_REQUEST, {issue});
         }
@@ -317,7 +360,7 @@ private:
     void StartCompilationWithSettings(IKqpHost::TPrepareSettings& prepareSettings) {
         NCpuTime::TCpuTimer timer(CompileCpuTime);
 
-        switch (QueryId.Settings.QueryType) {
+        switch (QueryId.Settings().QueryType) {
             case NKikimrKqp::QUERY_TYPE_SQL_DML:
                 AsyncCompileResult = KqpHost->PrepareDataQuery(QueryRef, prepareSettings);
                 break;
@@ -345,8 +388,10 @@ private:
                 break;
 
             default:
-                YQL_ENSURE(false, "Unexpected query type: " << QueryId.Settings.QueryType);
+                YQL_ENSURE(false, "Unexpected query type: " << QueryId.Settings().QueryType);
         }
+
+        EnableNewRBO = Config->GetEnableNewRBO();
     }
 
     void Continue(const TActorContext &ctx) {
@@ -363,36 +408,53 @@ private:
     }
 
     IKqpHost::TPrepareSettings PrepareCompilationSettings(const TActorContext &ctx) {
+        // A restarted compilation gets its own trace.
+        FinishCompileTrace(Ydb::StatusIds::ABORTED);
+        if (CompileActorSpan) {
+            CompileTrace = MakeIntrusive<TCompileTrace>(CompileActorSpan.GetTraceId(), ctx.ActorSystem());
+        }
+        std::function<NWilson::TTraceId()> traceParentProvider;
+        if (CompileTrace) {
+            // Bind to this compilation, even if the actor later starts another one.
+            traceParentProvider = [trace = CompileTrace] { return trace->GetCurrentParent(); };
+        }
         TKqpRequestCounters::TPtr counters = new TKqpRequestCounters;
         counters->Counters = Counters;
         counters->DbCounters = DbCounters;
         counters->TxProxyMon = Counters->TxProxyMon;
         std::shared_ptr<NYql::IKikimrGateway::IKqpTableMetadataLoader> loader =
             std::make_shared<TKqpTableMetadataLoader>(
-                QueryId.Cluster, TlsActivationContext->ActorSystem(), Config, true, TempTablesState, FederatedQuerySetup);
-        Gateway = CreateKikimrIcGateway(QueryId.Cluster, QueryId.Settings.QueryType, QueryId.Database, QueryId.DatabaseId, std::move(loader),
-            ctx.ActorSystem(), ctx.SelfID.NodeId(), counters, QueryServiceConfig);
-        Gateway->SetToken(QueryId.Cluster, UserToken);
+                TString(QueryId.Cluster()), TlsActivationContext->ActorSystem(), Config, true, TempTablesState, FederatedQuerySetup,
+                CompileActorSpan.GetTraceId(), traceParentProvider);
+        Gateway = CreateKikimrIcGateway(TString(QueryId.Cluster()), QueryId.Settings().QueryType, TString(QueryId.Database()), TString(QueryId.DatabaseId()), std::move(loader),
+            ctx.ActorSystem(), ctx.SelfID.NodeId(), counters, QueryServiceConfig, CompileActorSpan.GetTraceId(), std::move(traceParentProvider));
+        Gateway->SetToken(TString(QueryId.Cluster()), UserToken);
         Gateway->SetClientAddress(ClientAddress);
 
         Config->FeatureFlags = AppData(ctx)->FeatureFlags;
+        Config->FeatureFlags.SetDisablePgCompatibility(QueryId.DisablePgCompatibility());
 
-        KqpHost = CreateKqpHost(Gateway, QueryId.Cluster, QueryId.Database, Config, ModuleResolverState->ModuleResolver,
+        // Retain the session's temporary-table snapshot for compilation retries.
+        KqpHost = CreateKqpHost(Gateway, TString(QueryId.Cluster()), TString(QueryId.Database()), Config, ModuleResolverState->ModuleResolver,
             FederatedQuerySetup, UserToken, GUCSettings, QueryServiceConfig, ApplicationName, AppData(ctx)->FunctionRegistry,
-            false, false, std::move(TempTablesState), nullptr, SplitCtx.get(), UserRequestContext, UsePessimisticLocks);
+            false, QueryId.Settings().IsInternalCall, TempTablesState, nullptr, SplitCtx.get(), UserRequestContext, UsePessimisticLocks,
+            EnableNewRBO ? OptimizerInput : TOptimizerInput{});
 
         IKqpHost::TPrepareSettings prepareSettings;
-        prepareSettings.DocumentApiRestricted = QueryId.Settings.DocumentApiRestricted;
-        prepareSettings.IsInternalCall = QueryId.Settings.IsInternalCall;
-        prepareSettings.RuntimeParameterSizeLimit = QueryId.Settings.RuntimeParameterSizeLimit;
-        prepareSettings.RuntimeParameterSizeLimitSatisfied = QueryId.Settings.RuntimeParameterSizeLimitSatisfied;
-        // For NEW RBO YqlSelect is force.
-        if (EnableNewRBO) {
+        prepareSettings.DocumentApiRestricted = QueryId.Settings().DocumentApiRestricted;
+        prepareSettings.IsInternalCall = QueryId.Settings().IsInternalCall;
+        prepareSettings.RuntimeParameterSizeLimit = QueryId.Settings().RuntimeParameterSizeLimit;
+        prepareSettings.RuntimeParameterSizeLimitSatisfied = QueryId.Settings().RuntimeParameterSizeLimitSatisfied;
+        // Internal ANALYZE scans require legacy translation; new RBO forces YqlSelect.
+        if (QueryId.Settings().IsAnalyze) {
+            prepareSettings.YqlSelect = NSQLTranslation::EYqlSelect::Disable;
+        } else if (EnableNewRBO) {
             prepareSettings.YqlSelect = NSQLTranslation::EYqlSelect::Force;
         }
         prepareSettings.UsePessimisticLocks = UsePessimisticLocks;
+        prepareSettings.CompileTrace = CompileTrace;
 
-        switch (QueryId.Settings.Syntax) {
+        switch (QueryId.Settings().Syntax) {
             case Ydb::Query::Syntax::SYNTAX_YQL_V1:
                 prepareSettings.UsePgParser = false;
                 prepareSettings.SyntaxVersion = 1;
@@ -405,8 +467,15 @@ private:
         return prepareSettings;
     }
 
+    void FinishCompileTrace(Ydb::StatusIds::StatusCode status) {
+        if (CompileTrace) {
+            CompileTrace->Finish(status == Ydb::StatusIds::SUCCESS);
+            CompileTrace.Reset();
+        }
+    }
+
     void AddMessageToReplayLog(const TString& queryPlan) {
-        if (NKikimr::IsQueryWithSensitiveInfo(QueryId.Text)) {
+        if (NKikimr::IsQueryWithSensitiveInfo(QueryId.Text())) {
             // Skip both replay log and QueryDiagnostics replay message for sensitive queries.
             return;
         }
@@ -422,8 +491,8 @@ private:
         replayMessage.InsertValue("query_id", Uid);
         replayMessage.InsertValue("version", "1.0");
         NJson::TJsonValue queryParameterTypes(NJson::JSON_MAP);
-        if (QueryId.QueryParameterTypes) {
-            for (const auto& [paramName, paramType] : *QueryId.QueryParameterTypes) {
+        if (QueryId.QueryParameterTypes()) {
+            for (const auto& [paramName, paramType] : *QueryId.QueryParameterTypes()) {
                 queryParameterTypes[paramName] = Base64Encode(paramType.SerializeAsString());
             }
         }
@@ -431,9 +500,9 @@ private:
         replayMessage.InsertValue("created_at", ToString(TlsActivationContext->ActorSystem()->Timestamp().Seconds()));
         // Keep the field for compatibility with existing query replay datasets.
         replayMessage.InsertValue("query_syntax", "1");
-        replayMessage.InsertValue("query_database", QueryId.Database);
-        replayMessage.InsertValue("query_cluster", QueryId.Cluster);
-        replayMessage.InsertValue("query_type", ToString(QueryId.Settings.QueryType));
+        replayMessage.InsertValue("query_database", QueryId.Database());
+        replayMessage.InsertValue("query_cluster", QueryId.Cluster());
+        replayMessage.InsertValue("query_type", ToString(QueryId.Settings().QueryType));
 
         if (CollectFullDiagnostics) {
             NJson::TJsonValue tablesMetaUserView(NJson::JSON_ARRAY);
@@ -448,7 +517,7 @@ private:
         }
 
         replayMessage.InsertValue("query_plan", queryPlan);
-        replayMessage.InsertValue("query_text", EscapeC(QueryId.Text));
+        replayMessage.InsertValue("query_text", EscapeC(QueryId.Text()));
         replayMessage.InsertValue("table_metadata", TString(NJson::WriteJson(tablesMeta, false)));
         replayMessage.InsertValue("table_meta_serialization_type", EMetaSerializationType::EncodedProto);
 
@@ -462,7 +531,7 @@ private:
         ReplayMessage = std::move(message);
     }
 
-    void Reply() {
+    void Reply(TOptimizerCacheOutput cacheOutput = {}, std::optional<TString> preCboSnapshot = std::nullopt) {
         Y_ENSURE(KqpCompileResult);
         YDB_LOG_DEBUG("Send response",
             {"self", SelfId()},
@@ -475,7 +544,10 @@ private:
             KqpCompileResult->ReplayMessageUserView = std::move(*ReplayMessageUserView);
         }
         auto responseEv = MakeHolder<TEvKqp::TEvCompileResponse>(KqpCompileResult);
+        responseEv->PreCboSnapshot = std::move(preCboSnapshot);
 
+        responseEv->CacheOutput = std::move(cacheOutput);
+        responseEv->CacheOutput.ShouldInvalidateInputGraph |= InputGraphRejectedOnFailure;
         responseEv->ReplayMessage = std::move(ReplayMessage);
         ReplayMessage = std::nullopt;
         ReplayMessageUserView = std::nullopt;
@@ -483,13 +555,17 @@ private:
         stats.FromCache = false;
         stats.DurationUs = (TInstant::Now() - StartTime).MicroSeconds();
         stats.CpuTimeUs = CompileCpuTime.MicroSeconds();
-        Send(Owner, responseEv.Release());
+
+        // End the spans before the receiver can consume the result. The
+        // receiver links its span to this one: it waited for the result.
+        CompileActorSpan.Attribute("ydb.actor.type", TString("TKqpCompileActor"));
+        CompileActorSpan.Attribute("ydb.cpu_us", static_cast<i64>(CompileCpuTime.MicroSeconds()));
+        FinishCompileTrace(KqpCompileResult->Status);
+        auto compileSpanId = CompileActorSpan.GetTraceId();
+        EndQueryTraceSpan(CompileActorSpan, KqpCompileResult->Status);
+        Send(Owner, responseEv.Release(), 0, 0, std::move(compileSpanId));
 
         Counters->ReportCompileFinish(DbCounters);
-
-        if (CompileActorSpan) {
-            CompileActorSpan.End();
-        }
 
         PassAway();
     }
@@ -497,10 +573,11 @@ private:
     void ReplyError(Ydb::StatusIds::StatusCode status, const TIssues& issues) {
         auto meta = CollectMeta();
         if (!KqpCompileResult) {
-            KqpCompileResult = TKqpCompileResult::Make(Uid, status, issues, ETableReadType::Other, CompileCpuTime, std::move(QueryId), std::move(QueryAst), meta);
+            KqpCompileResult = TKqpCompileResult::Make(Uid, status, issues, ETableReadType::Other, CompileCpuTime, std::move(QueryId), meta);
         } else {
-            KqpCompileResult = TKqpCompileResult::Make(Uid, status, issues, ETableReadType::Other, CompileCpuTime, std::move(KqpCompileResult->Query), std::move(KqpCompileResult->QueryAst), meta);
+            KqpCompileResult = TKqpCompileResult::Make(Uid, status, issues, ETableReadType::Other, CompileCpuTime, std::move(KqpCompileResult->Query), meta);
         }
+        KqpCompileResult->UsedNewRbo = EnableNewRBO;
 
         Reply();
     }
@@ -522,51 +599,6 @@ private:
             << ", at state:" << state);
     }
 
-    void ReplyParseResult(const TActorContext &ctx, TVector<TQueryAst>&& astStatements) {
-        Y_UNUSED(ctx);
-
-        if (astStatements.empty()) {
-            NYql::TIssue issue(NYql::TPosition(), "Parsing result of query is empty");
-            ReplyError(Ydb::StatusIds::INTERNAL_ERROR, {issue});
-            return;
-        }
-
-        for (size_t statementId = 0; statementId < astStatements.size(); ++statementId) {
-            if (!astStatements[statementId].Ast || !astStatements[statementId].Ast->IsOk() || !astStatements[statementId].Ast->Root) {
-                YDB_LOG_ERROR("Get parsing result with error statement",
-                    {"self", SelfId()},
-                    {"owner", Owner},
-                    {"id", statementId});
-
-                auto status = GetYdbStatus(astStatements[statementId].Ast->Issues);
-
-                NYql::TIssue issue(NYql::TPosition(), "Error while parsing query.");
-                for (const auto& i : astStatements[statementId].Ast->Issues) {
-                    issue.AddSubIssue(MakeIntrusive<NYql::TIssue>(i));
-                }
-
-                ReplyError(status, {issue});
-                return;
-            }
-        }
-
-        YDB_LOG_DEBUG("Send parsing result statements",
-            {"self", SelfId()},
-            {"owner", Owner},
-            {"size", astStatements.size()});
-
-        auto responseEv = MakeHolder<TEvKqp::TEvParseResponse>(QueryId, std::move(astStatements));
-        Send(Owner, responseEv.Release());
-
-        Counters->ReportCompileFinish(DbCounters);
-
-        if (CompileActorSpan) {
-            CompileActorSpan.End();
-        }
-
-        PassAway();
-    }
-
     void FillCompileResult(std::unique_ptr<NKikimrKqp::TPreparedQuery> preparingQuery, NKikimrKqp::EQueryType queryType,
             bool allowCache, bool success) {
         auto preparedQueryHolder = std::make_shared<TPreparedQueryHolder>(
@@ -579,6 +611,9 @@ private:
 
     void HandleCompile(TEvKqp::TEvContinueProcess::TPtr &ev, const TActorContext &ctx) {
         Y_ENSURE(!ev->Get()->QueryId);
+        if (CompileTrace) {
+            CompileTrace->ResumeWaits();
+        }
 
         TYqlLogScope logScope(ctx, NKikimrServices::KQP_YQL, YqlName, UserRequestContext->TraceId);
 
@@ -589,12 +624,20 @@ private:
         }
 
         auto kqpResult = std::move(AsyncCompileResult->GetResult());
+        // Native frontend fallback can switch optimizers during asynchronous
+        // preparation, after the initial Prepare call has returned.
+        EnableNewRBO = Config->GetEnableNewRBO();
         auto status = GetYdbStatus(kqpResult);
         auto meta = CollectMeta();
 
+        if (EnableNewRBO && status != Ydb::StatusIds::SUCCESS) {
+            // A legacy retry replaces the host. Keep RBO's rejection decision from this attempt.
+            InputGraphRejectedOnFailure = KqpHost->TakeOptimizerCacheOutput().ShouldInvalidateInputGraph;
+        }
+
         if (kqpResult.NeedToSplit) {
             KqpCompileResult = TKqpCompileResult::Make(
-                Uid, status, kqpResult.Issues(), ETableReadType::Other, CompileCpuTime, std::move(QueryId), std::move(QueryAst), meta, true);
+                Uid, status, CollectIssues(kqpResult.Issues()), ETableReadType::Other, CompileCpuTime, std::move(QueryId), meta, true);
             Reply();
             return;
         }
@@ -603,8 +646,12 @@ private:
             Counters->ReportCompileNewRBOFailed(DbCounters);
             // Disable compilation with new RBO.
             EnableNewRBO = false;
+            FallbackToYqlOptimizerIssue = NYql::TIssue(TStringBuilder()
+                                                       << "Compilation with the new RBO failed: "
+                                                       << kqpResult.Issues().ToOneLineString());
+            FallbackToYqlOptimizerIssue->SetCode(NYql::DEFAULT_ERROR, NYql::TSeverityIds::S_INFO);
             TString logMessage = "Compilation with new RBO failed, retrying with YQL optimizer";
-            RebuildConfigAndStartCompilation(ctx, std::move(logMessage));
+            RebuildConfigAndStartCompilation(ctx, std::move(logMessage), status, kqpResult.Issues());
             return;
         } else if (IsSuitableToReportSuccessOnNewRBO(status)) {
             Counters->ReportCompileNewRBOSuccess(DbCounters);
@@ -612,7 +659,6 @@ private:
             Counters->ReportCompileNewRBOFailed(DbCounters);
         }
 
-        auto database = QueryId.Database;
         if (kqpResult.SqlVersion) {
             Counters->ReportSqlVersion(DbCounters, *kqpResult.SqlVersion);
         }
@@ -623,9 +669,10 @@ private:
 
         ETableReadType maxReadType = ExtractMostHeavyReadType(kqpResult.QueryPlan);
 
-        auto queryType = QueryId.Settings.QueryType;
+        auto queryType = QueryId.Settings().QueryType;
 
-        KqpCompileResult = TKqpCompileResult::Make(Uid, status, kqpResult.Issues(), maxReadType, CompileCpuTime, std::move(QueryId), std::move(QueryAst), meta);
+        KqpCompileResult = TKqpCompileResult::Make(Uid, status, CollectIssues(kqpResult.Issues()), maxReadType, CompileCpuTime, std::move(QueryId), meta);
+        KqpCompileResult->UsedNewRbo = EnableNewRBO;
         KqpCompileResult->CommandTagName = kqpResult.CommandTagName;
 
         if (status == Ydb::StatusIds::SUCCESS) {
@@ -651,15 +698,16 @@ private:
             Counters->ReportCompileError(DbCounters);
         }
 
-        Reply();
+        auto cacheOutput = status == Ydb::StatusIds::SUCCESS && EnableNewRBO ? KqpHost->TakeOptimizerCacheOutput() : TOptimizerCacheOutput{};
+        Reply(std::move(cacheOutput), std::move(kqpResult.PreCboSnapshot));
     }
 
     void HandleTimeout() {
         YDB_LOG_NOTICE("Query compilation timed out",
             {"self", SelfId()},
-            {"cluster", QueryId.Cluster},
-            {"database", QueryId.Database},
-            {"queryText", GetQueryTextForLog(QueryId.Text)},
+            {"cluster", QueryId.Cluster()},
+            {"database", QueryId.Database()},
+            {"queryText", GetQueryTextForLog(QueryId.Text())},
             {"startTime", StartTime});
 
         NYql::TIssue issue(NYql::TPosition(), "Query compilation timed out.");
@@ -669,24 +717,56 @@ private:
     NJson::TJsonValue CollectMeta() {
         NJson::TJsonValue meta;
         NJson::TJsonValue parameters;
-        if (QueryId.QueryParameterTypes) {
+        if (QueryId.QueryParameterTypes()) {
             NProtobufJson::TProto2JsonConfig config;
             config.SetEnumMode(NProtobufJson::TProto2JsonConfig::EnumName);
-            for (const auto& [name, typedValue] : *QueryId.QueryParameterTypes) {
+            for (const auto& [name, typedValue] : *QueryId.QueryParameterTypes()) {
                 NProtobufJson::Proto2Json(typedValue, parameters[name], config);
             }
         }
         meta["parameters"] = parameters;
+        if (UserToken && !UserToken->GetUserSID().empty()) {
+            const auto groupSids = UserToken->GetGroupSIDs();
+            // Null marks an oversized group set; a missing field means legacy metadata.
+            NJson::TJsonValue groups(NJson::JSON_NULL);
+            if (groupSids.size() <= MaxWarmupGroupSids) {
+                groups.SetType(NJson::JSON_ARRAY);
+                size_t bytes = 0;
+                for (const auto& sid : groupSids) {
+                    if (sid.size() > MaxWarmupGroupSidsBytes - bytes) {
+                        groups = NJson::TJsonValue(NJson::JSON_NULL);
+                        break;
+                    }
+                    bytes += sid.size();
+                    groups.AppendValue(sid);
+                }
+            }
+            meta["user_group_sids"] = std::move(groups);
+        }
         return meta;
     }
 
 private:
-    void RebuildConfigAndStartCompilation(const TActorContext &ctx, TString&& logMessage) {
+    NYql::TIssues CollectIssues(const NYql::TIssues& issues) const {
+        if (!FallbackToYqlOptimizerIssue) {
+            return issues;
+        }
+
+        NYql::TIssues result;
+        result.AddIssue(*FallbackToYqlOptimizerIssue);
+        result.AddIssues(issues);
+        return result;
+    }
+
+    void RebuildConfigAndStartCompilation(const TActorContext &ctx, TString&& logMessage,
+                                          Ydb::StatusIds::StatusCode status, const NYql::TIssues& issues) {
         YDB_LOG_ERROR_CTX(ctx, "Rebuilding compile configuration and restarting compilation",
             {"logMessage", logMessage},
             {"self", ctx.SelfID},
-            {"database", QueryId.Database},
-            {"queryText", GetQueryTextForLog(QueryId.Text)});
+            {"database", QueryId.Database()},
+            {"status", Ydb::StatusIds_StatusCode_Name(status)},
+            {"issues", issues},
+            {"queryText", GetQueryTextForLog(QueryId.Text())});
 
         // Explicitly drop a pointer to result, it holds pointer `TExprNode` allocated from `TExprContext` in KqpHost
         // and we want rebuild a KqpHost.
@@ -699,7 +779,8 @@ private:
     }
 
     bool IsSuitableToFallbackToYqlOptimizer(Ydb::StatusIds::StatusCode status) {
-        return EnableNewRBO && EnableFallbackToYqlOptimizer && status != Ydb::StatusIds::SUCCESS;
+        return EnableNewRBO && EnableFallbackToYqlOptimizer && status != Ydb::StatusIds::SUCCESS
+            && !(OptimizerInput.PreCboGraph && IsCompileInterrupted(status));
     }
 
     bool IsSuitableToReportSuccessOnNewRBO(Ydb::StatusIds::StatusCode status) {
@@ -725,6 +806,7 @@ private:
     TKikimrConfiguration::TPtr Config;
     TKqpSettings::TConstPtr KqpSettings;
     TTableServiceConfig TableServiceConfig;
+    std::shared_ptr<const NPathAliasing::TPathNormalizer> PathNormalizer;
     TQueryServiceConfig QueryServiceConfig;
     TDuration CompilationTimeout;
     TInstant StartTime;
@@ -743,37 +825,40 @@ private:
 
     TIntrusivePtr<TUserRequestContext> UserRequestContext;
     NWilson::TSpan CompileActorSpan;
+    TCompileTrace::TPtr CompileTrace;
 
     TKqpTempTablesState::TConstPtr TempTablesState;
     bool CollectFullDiagnostics;
 
-    bool PerStatementResult;
     ECompileActorAction CompileAction;
-    TMaybe<TQueryAst> QueryAst;
     bool EnableNewRBO;
+    bool InputGraphRejectedOnFailure = false;
+    TMaybe<NYql::TIssue> FallbackToYqlOptimizerIssue;
     bool EnableFallbackToYqlOptimizer;
     bool UsePessimisticLocks;
+    TOptimizerInput OptimizerInput;
 };
 
 IActor* CreateKqpCompileActor(const TActorId& owner, const TKqpSettings::TConstPtr& kqpSettings,
     const TTableServiceConfig& tableServiceConfig,
+    const std::shared_ptr<const NPathAliasing::TPathNormalizer>& pathNormalizer,
     const TQueryServiceConfig& queryServiceConfig,
     TIntrusivePtr<TModuleResolverState> moduleResolverState, TIntrusivePtr<TKqpCounters> counters,
     const TString& uid, const TKqpQueryId& query, const TIntrusiveConstPtr<NACLib::TUserToken>& userToken, const TString& clientAddress,
     std::optional<TKqpFederatedQuerySetup> federatedQuerySetup, TKqpDbCountersPtr dbCounters, const TGUCSettings::TPtr& gUCSettings,
     const TMaybe<TString>& applicationName, const TIntrusivePtr<TUserRequestContext>& userRequestContext,
     NWilson::TTraceId traceId, TKqpTempTablesState::TConstPtr tempTablesState,
-    ECompileActorAction compileAction, TMaybe<TQueryAst> queryAst, bool collectFullDiagnostics,
-    bool perStatementResult, std::shared_ptr<NYql::TExprContext> splitCtx, NYql::TExprNode::TPtr splitExpr,
-    bool usePessimisticLocks)
+    ECompileActorAction compileAction, bool collectFullDiagnostics,
+    std::shared_ptr<NYql::TExprContext> splitCtx, NYql::TExprNode::TPtr splitExpr,
+    bool usePessimisticLocks, TOptimizerInput optimizerInput)
 {
-    return new TKqpCompileActor(owner, kqpSettings, tableServiceConfig, queryServiceConfig,
+    return new TKqpCompileActor(owner, kqpSettings, tableServiceConfig, pathNormalizer, queryServiceConfig,
                                 moduleResolverState, counters, gUCSettings, applicationName,
                                 uid, query, userToken, clientAddress, dbCounters,
                                 federatedQuerySetup, userRequestContext,
                                 std::move(traceId), std::move(tempTablesState), collectFullDiagnostics,
-                                perStatementResult, compileAction, std::move(queryAst),
-                                std::move(splitCtx), std::move(splitExpr), usePessimisticLocks);
+                                compileAction,
+                                std::move(splitCtx), std::move(splitExpr), usePessimisticLocks, std::move(optimizerInput));
 }
 
 } // namespace NKikimr::NKqp

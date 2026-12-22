@@ -4,6 +4,9 @@
             "status": "SUCCESS"
         },
         "describe_result": {
+            "availability_period": {
+                "unlimited": {}
+            },
             "connection_params": {
                 "connection_string": "text",
                 "database": "/Root/dedicated_db",
@@ -754,7 +757,7 @@
             "text": "Unable to parse the 'pdisk_id' parameter"
         },
         "storage_nodes_database": {
-            "FieldsAvailable": "0000010000000110011000000110100000011",
+            "FieldsAvailable": "0000010000000110000000000110100000011",
             "FieldsRequired": "0000000000000000000000000000000000011",
             "FoundNodes": "0",
             "MaximumDisksPerNode": "1",
@@ -802,8 +805,8 @@
         }
     },
     "test.TestViewer.test_storage_groups": {
-        "FieldsAvailable": "1111110111111111111111111111",
-        "FieldsRequired": "1111111111111111111111111111",
+        "FieldsAvailable": "11111111111111111110111111111111111111111",
+        "FieldsRequired": "11111111111111111111111111111111111111111",
         "FoundGroups": 5,
         "GroupSizeInUnitsChecks": {
             "GroupSizeOnly": {
@@ -818,6 +821,8 @@
         "StorageGroups": [
             {
                 "Available": "not-zero-number-text",
+                "BridgeMode": false,
+                "BridgeSyncStatus": "NOT_REQUIRED",
                 "CapacityAlert": "GREEN",
                 "DiskSpace": "Green",
                 "DiskSpaceUsage": "not-zero-number",
@@ -831,25 +836,31 @@
                 "Limit": "not-zero-number-text",
                 "MaxNormalizedOccupancy": "not-zero-number",
                 "MaxPDiskUsage": "not-zero-number",
-                "MaxVDiskRawUsage": 0,
-                "MaxVDiskSlotUsage": 0,
+                "MaxVDiskRawUsage": "number",
+                "MaxVDiskSlotUsage": "number",
                 "MissingDisks": "0",
                 "Overall": "Green",
                 "PoolName": "static",
                 "State": "ok",
+                "StateInfo": {
+                    "Status": "ok"
+                },
                 "Usage": "number",
-                "Used": "0",
+                "Used": "text",
                 "VDisks": [
                     {
-                        "AllocatedSize": "0",
+                        "AllocatedSize": "text",
                         "AvailableSize": "not-zero-number-text",
                         "DiskSpace": "Green",
+                        "HasWhiteboardData": true,
                         "NodeId": 1,
                         "PDisk": {
                             "AvailableSize": "not-zero-number-text",
                             "DecommitStatus": "DECOMMIT_NONE",
                             "DiskSpace": "Green",
                             "Guid": "1",
+                            "HasWhiteboardData": true,
+                            "MaintenanceStatus": "NO_REQUEST",
                             "PDiskId": "1-1",
                             "Path": "SectorMap:1:64",
                             "SlotCount": "not-zero-number-text",
@@ -878,16 +889,18 @@
                                 "SlotSizeInUnits": 1,
                                 "State": "Normal",
                                 "SystemSize": "not-zero-number-text",
-                                "TotalSize": "not-zero-number-text"
+                                "TotalSize": "not-zero-number-text",
+                                "UserChunkPoolSize": "not-zero-number-text"
                             }
                         },
                         "Status": "READY",
                         "VDiskId": "0-1-0-0-0",
                         "Whiteboard": {
-                            "AllocatedSize": "0",
+                            "AllocatedSize": "text",
                             "AvailableSize": "not-zero-number-text",
                             "CapacityAlert": "GREEN",
                             "ChangeTime": "not-zero-number-text",
+                            "DetailedReplicationStatus": "Replicated",
                             "DiskSpace": "Green",
                             "FrontQueues": "Green",
                             "GroupSizeInUnits": 0,
@@ -915,9 +928,9 @@
                                 "Ring": 0,
                                 "VDisk": 0
                             },
-                            "VDiskRawUsage": 0,
+                            "VDiskRawUsage": "number",
                             "VDiskSlotId": 0,
-                            "VDiskSlotUsage": 0,
+                            "VDiskSlotUsage": "number",
                             "VDiskState": "OK"
                         }
                     }
@@ -925,6 +938,8 @@
             },
             {
                 "Available": "not-zero-number-text",
+                "BridgeMode": false,
+                "BridgeSyncStatus": "NOT_REQUIRED",
                 "CapacityAlert": "GREEN",
                 "DiskSpace": "Green",
                 "DiskSpaceUsage": "not-zero-number",
@@ -939,26 +954,32 @@
                 "Limit": "not-zero-number-text",
                 "MaxNormalizedOccupancy": "not-zero-number",
                 "MaxPDiskUsage": "not-zero-number",
-                "MaxVDiskRawUsage": 0,
-                "MaxVDiskSlotUsage": 0,
+                "MaxVDiskRawUsage": "number",
+                "MaxVDiskSlotUsage": "number",
                 "MediaType": "ROT,Kind:0",
                 "MissingDisks": "0",
                 "Overall": "Green",
                 "PoolName": "dynamic_storage_pool:1",
                 "State": "ok",
+                "StateInfo": {
+                    "Status": "ok"
+                },
                 "Usage": "number",
-                "Used": "0",
+                "Used": "text",
                 "VDisks": [
                     {
-                        "AllocatedSize": "0",
+                        "AllocatedSize": "text",
                         "AvailableSize": "not-zero-number-text",
                         "DiskSpace": "Green",
+                        "HasWhiteboardData": true,
                         "NodeId": 1,
                         "PDisk": {
                             "AvailableSize": "not-zero-number-text",
                             "DecommitStatus": "DECOMMIT_NONE",
                             "DiskSpace": "Green",
                             "Guid": "1",
+                            "HasWhiteboardData": true,
+                            "MaintenanceStatus": "NO_REQUEST",
                             "PDiskId": "1-1",
                             "Path": "SectorMap:1:64",
                             "SlotCount": "not-zero-number-text",
@@ -987,16 +1008,18 @@
                                 "SlotSizeInUnits": 1,
                                 "State": "Normal",
                                 "SystemSize": "not-zero-number-text",
-                                "TotalSize": "not-zero-number-text"
+                                "TotalSize": "not-zero-number-text",
+                                "UserChunkPoolSize": "not-zero-number-text"
                             }
                         },
                         "Status": "READY",
                         "VDiskId": "2181038080-2-0-0-0",
                         "Whiteboard": {
-                            "AllocatedSize": "0",
+                            "AllocatedSize": "text",
                             "AvailableSize": "not-zero-number-text",
                             "CapacityAlert": "GREEN",
                             "ChangeTime": "not-zero-number-text",
+                            "DetailedReplicationStatus": "Replicated",
                             "DiskSpace": "Green",
                             "FrontQueues": "Green",
                             "GroupSizeInUnits": 1,
@@ -1024,9 +1047,9 @@
                                 "Ring": 0,
                                 "VDisk": 0
                             },
-                            "VDiskRawUsage": 0,
+                            "VDiskRawUsage": "number",
                             "VDiskSlotId": 1000,
-                            "VDiskSlotUsage": 0,
+                            "VDiskSlotUsage": "number",
                             "VDiskState": "OK"
                         }
                     }
@@ -1034,6 +1057,8 @@
             },
             {
                 "Available": "not-zero-number-text",
+                "BridgeMode": false,
+                "BridgeSyncStatus": "NOT_REQUIRED",
                 "CapacityAlert": "GREEN",
                 "DiskSpace": "Green",
                 "DiskSpaceUsage": "not-zero-number",
@@ -1048,26 +1073,32 @@
                 "Limit": "not-zero-number-text",
                 "MaxNormalizedOccupancy": "not-zero-number",
                 "MaxPDiskUsage": "not-zero-number",
-                "MaxVDiskRawUsage": 0,
-                "MaxVDiskSlotUsage": 0,
+                "MaxVDiskRawUsage": "number",
+                "MaxVDiskSlotUsage": "number",
                 "MediaType": "ROT,Kind:0",
                 "MissingDisks": "0",
                 "Overall": "Green",
                 "PoolName": "dynamic_storage_pool:1",
                 "State": "ok",
+                "StateInfo": {
+                    "Status": "ok"
+                },
                 "Usage": "number",
-                "Used": "0",
+                "Used": "text",
                 "VDisks": [
                     {
-                        "AllocatedSize": "0",
+                        "AllocatedSize": "text",
                         "AvailableSize": "not-zero-number-text",
                         "DiskSpace": "Green",
+                        "HasWhiteboardData": true,
                         "NodeId": 1,
                         "PDisk": {
                             "AvailableSize": "not-zero-number-text",
                             "DecommitStatus": "DECOMMIT_NONE",
                             "DiskSpace": "Green",
                             "Guid": "1",
+                            "HasWhiteboardData": true,
+                            "MaintenanceStatus": "NO_REQUEST",
                             "PDiskId": "1-1",
                             "Path": "SectorMap:1:64",
                             "SlotCount": "not-zero-number-text",
@@ -1096,16 +1127,18 @@
                                 "SlotSizeInUnits": 1,
                                 "State": "Normal",
                                 "SystemSize": "not-zero-number-text",
-                                "TotalSize": "not-zero-number-text"
+                                "TotalSize": "not-zero-number-text",
+                                "UserChunkPoolSize": "not-zero-number-text"
                             }
                         },
                         "Status": "READY",
                         "VDiskId": "2181038081-2-0-0-0",
                         "Whiteboard": {
-                            "AllocatedSize": "0",
+                            "AllocatedSize": "text",
                             "AvailableSize": "not-zero-number-text",
                             "CapacityAlert": "GREEN",
                             "ChangeTime": "not-zero-number-text",
+                            "DetailedReplicationStatus": "Replicated",
                             "DiskSpace": "Green",
                             "FrontQueues": "Green",
                             "GroupSizeInUnits": 1,
@@ -1133,17 +1166,19 @@
                                 "Ring": 0,
                                 "VDisk": 0
                             },
-                            "VDiskRawUsage": 0,
+                            "VDiskRawUsage": "number",
                             "VDiskSlotId": 1001,
-                            "VDiskSlotUsage": 0,
+                            "VDiskSlotUsage": "number",
                             "VDiskState": "OK"
                         }
                     }
                 ]
             },
             {
-                "AllocationUnits": "34",
+                "AllocationUnits": "not-zero-number-text",
                 "Available": "not-zero-number-text",
+                "BridgeMode": false,
+                "BridgeSyncStatus": "NOT_REQUIRED",
                 "CapacityAlert": "GREEN",
                 "DiskSpace": "Green",
                 "DiskSpaceUsage": "not-zero-number",
@@ -1158,26 +1193,32 @@
                 "Limit": "not-zero-number-text",
                 "MaxNormalizedOccupancy": "not-zero-number",
                 "MaxPDiskUsage": "not-zero-number",
-                "MaxVDiskRawUsage": 0,
-                "MaxVDiskSlotUsage": 0,
+                "MaxVDiskRawUsage": "number",
+                "MaxVDiskSlotUsage": "number",
                 "MediaType": "ROT",
                 "MissingDisks": "0",
                 "Overall": "Green",
                 "PoolName": "/Root/dedicated_db:hdd",
                 "State": "ok",
+                "StateInfo": {
+                    "Status": "ok"
+                },
                 "Usage": "number",
-                "Used": "0",
+                "Used": "text",
                 "VDisks": [
                     {
-                        "AllocatedSize": "0",
+                        "AllocatedSize": "text",
                         "AvailableSize": "not-zero-number-text",
                         "DiskSpace": "Green",
+                        "HasWhiteboardData": true,
                         "NodeId": 1,
                         "PDisk": {
                             "AvailableSize": "not-zero-number-text",
                             "DecommitStatus": "DECOMMIT_NONE",
                             "DiskSpace": "Green",
                             "Guid": "1",
+                            "HasWhiteboardData": true,
+                            "MaintenanceStatus": "NO_REQUEST",
                             "PDiskId": "1-1",
                             "Path": "SectorMap:1:64",
                             "SlotCount": "not-zero-number-text",
@@ -1206,16 +1247,18 @@
                                 "SlotSizeInUnits": 1,
                                 "State": "Normal",
                                 "SystemSize": "not-zero-number-text",
-                                "TotalSize": "not-zero-number-text"
+                                "TotalSize": "not-zero-number-text",
+                                "UserChunkPoolSize": "not-zero-number-text"
                             }
                         },
                         "Status": "READY",
                         "VDiskId": "2181038082-2-0-0-0",
                         "Whiteboard": {
-                            "AllocatedSize": "0",
+                            "AllocatedSize": "text",
                             "AvailableSize": "not-zero-number-text",
                             "CapacityAlert": "GREEN",
                             "ChangeTime": "not-zero-number-text",
+                            "DetailedReplicationStatus": "Replicated",
                             "DiskSpace": "Green",
                             "FrontQueues": "Green",
                             "GroupSizeInUnits": 0,
@@ -1243,17 +1286,19 @@
                                 "Ring": 0,
                                 "VDisk": 0
                             },
-                            "VDiskRawUsage": 0,
+                            "VDiskRawUsage": "number",
                             "VDiskSlotId": 1002,
-                            "VDiskSlotUsage": 0,
+                            "VDiskSlotUsage": "number",
                             "VDiskState": "OK"
                         }
                     }
                 ]
             },
             {
-                "AllocationUnits": "54",
+                "AllocationUnits": "not-zero-number-text",
                 "Available": "not-zero-number-text",
+                "BridgeMode": false,
+                "BridgeSyncStatus": "NOT_REQUIRED",
                 "CapacityAlert": "GREEN",
                 "DiskSpace": "Green",
                 "DiskSpaceUsage": "not-zero-number",
@@ -1268,26 +1313,32 @@
                 "Limit": "not-zero-number-text",
                 "MaxNormalizedOccupancy": "not-zero-number",
                 "MaxPDiskUsage": "not-zero-number",
-                "MaxVDiskRawUsage": 0,
-                "MaxVDiskSlotUsage": 0,
+                "MaxVDiskRawUsage": "number",
+                "MaxVDiskSlotUsage": "number",
                 "MediaType": "ROT",
                 "MissingDisks": "0",
                 "Overall": "Green",
                 "PoolName": "/Root/shared_db:hdd",
                 "State": "ok",
+                "StateInfo": {
+                    "Status": "ok"
+                },
                 "Usage": "number",
-                "Used": "0",
+                "Used": "text",
                 "VDisks": [
                     {
-                        "AllocatedSize": "0",
+                        "AllocatedSize": "text",
                         "AvailableSize": "not-zero-number-text",
                         "DiskSpace": "Green",
+                        "HasWhiteboardData": true,
                         "NodeId": 1,
                         "PDisk": {
                             "AvailableSize": "not-zero-number-text",
                             "DecommitStatus": "DECOMMIT_NONE",
                             "DiskSpace": "Green",
                             "Guid": "1",
+                            "HasWhiteboardData": true,
+                            "MaintenanceStatus": "NO_REQUEST",
                             "PDiskId": "1-1",
                             "Path": "SectorMap:1:64",
                             "SlotCount": "not-zero-number-text",
@@ -1316,16 +1367,18 @@
                                 "SlotSizeInUnits": 1,
                                 "State": "Normal",
                                 "SystemSize": "not-zero-number-text",
-                                "TotalSize": "not-zero-number-text"
+                                "TotalSize": "not-zero-number-text",
+                                "UserChunkPoolSize": "not-zero-number-text"
                             }
                         },
                         "Status": "READY",
                         "VDiskId": "2181038083-2-0-0-0",
                         "Whiteboard": {
-                            "AllocatedSize": "0",
+                            "AllocatedSize": "text",
                             "AvailableSize": "not-zero-number-text",
                             "CapacityAlert": "GREEN",
                             "ChangeTime": "not-zero-number-text",
+                            "DetailedReplicationStatus": "Replicated",
                             "DiskSpace": "Green",
                             "FrontQueues": "Green",
                             "GroupSizeInUnits": 0,
@@ -1353,9 +1406,9 @@
                                 "Ring": 0,
                                 "VDisk": 0
                             },
-                            "VDiskRawUsage": 0,
+                            "VDiskRawUsage": "number",
                             "VDiskSlotId": 1003,
-                            "VDiskSlotUsage": 0,
+                            "VDiskSlotUsage": "number",
                             "VDiskState": "OK"
                         }
                     }
@@ -5288,6 +5341,8 @@
                     }
                 ],
                 "DomainDescription": {
+                    "DatabaseSchemaVersion": "text",
+                    "DiskSpaceQuotaUsage": "not-empty-object",
                     "DiskSpaceUsage": "not-empty-object",
                     "DomainKey": {
                         "PathId": "not-zero-number-text",
@@ -5297,7 +5352,7 @@
                     "PQPartitionsInside": "0",
                     "PQPartitionsLimit": "1000000",
                     "PathId_Depricated": "1",
-                    "PathsInside": "41",
+                    "PathsInside": "42",
                     "PathsLimit": "10000",
                     "ProcessingParams": {
                         "Coordinators": [
@@ -5331,7 +5386,8 @@
                         "MaxTableColumnNameLength": "255",
                         "MaxTableColumns": "200",
                         "MaxTableIndices": "20",
-                        "MaxTableKeyColumns": "30"
+                        "MaxTableKeyColumns": "30",
+                        "MaxTiers": "36"
                     },
                     "SchemeShardId_Depricated": "72057594046678944",
                     "SecurityState": {
@@ -5509,6 +5565,8 @@
                     }
                 ],
                 "DomainDescription": {
+                    "DatabaseSchemaVersion": "text",
+                    "DiskSpaceQuotaUsage": "not-empty-object",
                     "DiskSpaceUsage": "not-empty-object",
                     "DomainKey": {
                         "PathId": "not-zero-number-text",
@@ -5517,8 +5575,8 @@
                     "PQGroupsInside": "0",
                     "PQPartitionsInside": "0",
                     "PQPartitionsLimit": "1000000",
-                    "PathId_Depricated": "36",
-                    "PathsInside": "34",
+                    "PathId_Depricated": "37",
+                    "PathsInside": "35",
                     "PathsLimit": "10000",
                     "ProcessingParams": {
                         "Coordinators": [
@@ -5560,7 +5618,8 @@
                         "MaxTableColumnNameLength": "255",
                         "MaxTableColumns": "200",
                         "MaxTableIndices": "20",
-                        "MaxTableKeyColumns": "30"
+                        "MaxTableKeyColumns": "30",
+                        "MaxTiers": "36"
                     },
                     "SchemeShardId_Depricated": "72057594046678944",
                     "SecurityState": {
@@ -5633,6 +5692,8 @@
                     }
                 ],
                 "DomainDescription": {
+                    "DatabaseSchemaVersion": "text",
+                    "DiskSpaceQuotaUsage": "not-empty-object",
                     "DiskSpaceUsage": "not-empty-object",
                     "DomainKey": {
                         "PathId": "not-zero-number-text",
@@ -5641,8 +5702,8 @@
                     "PQGroupsInside": "0",
                     "PQPartitionsInside": "0",
                     "PQPartitionsLimit": "1000000",
-                    "PathId_Depricated": "38",
-                    "PathsInside": "29",
+                    "PathId_Depricated": "39",
+                    "PathsInside": "30",
                     "PathsLimit": "10000",
                     "ProcessingParams": {
                         "Coordinators": [
@@ -5680,7 +5741,8 @@
                         "MaxTableColumnNameLength": "255",
                         "MaxTableColumns": "200",
                         "MaxTableIndices": "20",
-                        "MaxTableKeyColumns": "30"
+                        "MaxTableKeyColumns": "30",
+                        "MaxTiers": "36"
                     },
                     "SchemeShardId_Depricated": "72057594046678944",
                     "SecurityState": {
@@ -5769,6 +5831,8 @@
                     }
                 ],
                 "DomainDescription": {
+                    "DatabaseSchemaVersion": "text",
+                    "DiskSpaceQuotaUsage": "not-empty-object",
                     "DiskSpaceUsage": "not-empty-object",
                     "DomainKey": {
                         "PathId": "not-zero-number-text",
@@ -5777,8 +5841,8 @@
                     "PQGroupsInside": "0",
                     "PQPartitionsInside": "0",
                     "PQPartitionsLimit": "1000000",
-                    "PathId_Depricated": "37",
-                    "PathsInside": "34",
+                    "PathId_Depricated": "38",
+                    "PathsInside": "35",
                     "PathsLimit": "10000",
                     "ProcessingParams": {
                         "Coordinators": [
@@ -5820,7 +5884,8 @@
                         "MaxTableColumnNameLength": "255",
                         "MaxTableColumns": "200",
                         "MaxTableIndices": "20",
-                        "MaxTableKeyColumns": "30"
+                        "MaxTableKeyColumns": "30",
+                        "MaxTiers": "36"
                     },
                     "SchemeShardId_Depricated": "72057594046678944",
                     "SecurityState": {
@@ -5899,7 +5964,7 @@
         "administration_bscontrollerinfo_root": {
             "BSGroupInfo": [
                 {
-                    "DataSize": "0",
+                    "DataSize": "text",
                     "ErasureSpecies": 0,
                     "GroupId": 2181038080,
                     "VDiskInfo": [
@@ -5919,7 +5984,7 @@
                     ]
                 },
                 {
-                    "DataSize": "0",
+                    "DataSize": "text",
                     "ErasureSpecies": 0,
                     "GroupId": 2181038081,
                     "VDiskInfo": [
@@ -5939,7 +6004,7 @@
                     ]
                 },
                 {
-                    "DataSize": "0",
+                    "DataSize": "text",
                     "ErasureSpecies": 0,
                     "GroupId": 2181038082,
                     "VDiskInfo": [
@@ -5959,7 +6024,7 @@
                     ]
                 },
                 {
-                    "DataSize": "0",
+                    "DataSize": "text",
                     "ErasureSpecies": 0,
                     "GroupId": 2181038083,
                     "VDiskInfo": [
@@ -9216,8 +9281,8 @@
         }
     },
     "test.TestViewer.test_viewer_groups_allocation_units_without_pool_name": {
-        "FieldsAvailable": "1000000100000100000100011111",
-        "FieldsRequired": "0000000000000100000000000011",
+        "FieldsAvailable": "11111111111111000000100000100000100011111",
+        "FieldsRequired": "00000000000000000000000000100000000000011",
         "FoundGroups": 5,
         "StorageGroups": [
             {
@@ -9230,11 +9295,11 @@
                 "GroupId": "2181038081"
             },
             {
-                "AllocationUnits": "34",
+                "AllocationUnits": "not-zero-number-text",
                 "GroupId": "2181038082"
             },
             {
-                "AllocationUnits": "54",
+                "AllocationUnits": "not-zero-number-text",
                 "GroupId": "2181038083"
             }
         ],
@@ -9242,8 +9307,8 @@
     },
     "test.TestViewer.test_viewer_groups_group_by_capacity_alert": [
         {
-            "FieldsAvailable": "1111110111111011111011110001",
-            "FieldsRequired": "0100000000010000000000000001",
+            "FieldsAvailable": "11111111111111111110111111011111111111111",
+            "FieldsRequired": "11111111111110100000000010000000000000011",
             "FoundGroups": 5,
             "StorageGroupGroups": [
                 {
@@ -9256,33 +9321,45 @@
                     "LatencyPutUserData": "accepted-value",
                     "Limit": "not-zero-number-text",
                     "Usage": "number",
-                    "Used": "0"
+                    "Used": "text"
                 }
             ],
             "TotalGroups": 5
         },
         {
-            "FieldsAvailable": "1111110111111011111011110001",
-            "FieldsRequired": "0100000000010000000000000001",
+            "FieldsAvailable": "11111111111111111110111111111111111111111",
+            "FieldsRequired": "00100000000010100000000010100000000000011",
             "FoundGroups": 5,
             "StorageGroups": [
                 {
+                    "BridgeMode": false,
+                    "BridgeSyncStatus": "NOT_REQUIRED",
                     "CapacityAlert": "GREEN",
                     "GroupId": "0"
                 },
                 {
+                    "BridgeMode": false,
+                    "BridgeSyncStatus": "NOT_REQUIRED",
                     "CapacityAlert": "GREEN",
                     "GroupId": "2181038080"
                 },
                 {
+                    "BridgeMode": false,
+                    "BridgeSyncStatus": "NOT_REQUIRED",
                     "CapacityAlert": "GREEN",
                     "GroupId": "2181038081"
                 },
                 {
+                    "AllocationUnits": "not-zero-number",
+                    "BridgeMode": false,
+                    "BridgeSyncStatus": "NOT_REQUIRED",
                     "CapacityAlert": "GREEN",
                     "GroupId": "2181038082"
                 },
                 {
+                    "AllocationUnits": "not-zero-number",
+                    "BridgeMode": false,
+                    "BridgeSyncStatus": "NOT_REQUIRED",
                     "CapacityAlert": "GREEN",
                     "GroupId": "2181038083"
                 }
@@ -9292,8 +9369,8 @@
     ],
     "test.TestViewer.test_viewer_groups_group_by_pool_name": [
         {
-            "FieldsAvailable": "1000000100000000000100011111",
-            "FieldsRequired": "0000000000000000000000000011",
+            "FieldsAvailable": "11111111111111000000100000000000100011111",
+            "FieldsRequired": "11111111111110000000000000000000000000011",
             "FoundGroups": 5,
             "StorageGroupGroups": [
                 {
@@ -9328,11 +9405,13 @@
             "TotalGroups": 5
         },
         {
-            "FieldsAvailable": "1000000100000000000100011111",
-            "FieldsRequired": "0000000000000000000000000011",
+            "FieldsAvailable": "11111111111111000000100000000000100011111",
+            "FieldsRequired": "11111111111110000000000000000000000000011",
             "FoundGroups": 1,
             "StorageGroups": [
                 {
+                    "BridgeMode": false,
+                    "BridgeSyncStatus": "NOT_REQUIRED",
                     "GroupId": "0",
                     "PoolName": "static"
                 }
@@ -9412,6 +9491,11 @@
                 "Address": "",
                 "Host": "text",
                 "Id": 1,
+                "Location": {
+                    "DataCenter": "1",
+                    "Rack": "1",
+                    "Unit": "1"
+                },
                 "PhysicalLocation": {
                     "Body": 1,
                     "DataCenter": 49,
@@ -9429,6 +9513,7 @@
                 "Address": "",
                 "Host": "text",
                 "Id": 50000,
+                "Location": {},
                 "PhysicalLocation": {
                     "Body": 0,
                     "DataCenter": 0,
@@ -9446,6 +9531,7 @@
                 "Address": "",
                 "Host": "text",
                 "Id": 50001,
+                "Location": {},
                 "PhysicalLocation": {
                     "Body": 0,
                     "DataCenter": 0,
@@ -9463,6 +9549,7 @@
                 "Address": "",
                 "Host": "text",
                 "Id": 50001,
+                "Location": {},
                 "PhysicalLocation": {
                     "Body": 0,
                     "DataCenter": 0,
@@ -9480,6 +9567,11 @@
                 "Address": "",
                 "Host": "text",
                 "Id": 1,
+                "Location": {
+                    "DataCenter": "1",
+                    "Rack": "1",
+                    "Unit": "1"
+                },
                 "PhysicalLocation": {
                     "Body": 1,
                     "DataCenter": 49,
@@ -9495,6 +9587,7 @@
                 "Address": "",
                 "Host": "text",
                 "Id": 50001,
+                "Location": {},
                 "PhysicalLocation": {
                     "Body": 0,
                     "DataCenter": 0,
@@ -9510,6 +9603,7 @@
                 "Address": "",
                 "Host": "text",
                 "Id": 50000,
+                "Location": {},
                 "PhysicalLocation": {
                     "Body": 0,
                     "DataCenter": 0,
@@ -10068,8 +10162,8 @@
                     "DiskSpaceUsage": "not-zero-number",
                     "MaxNormalizedOccupancy": "not-zero-number",
                     "MaxPDiskUsage": "not-zero-number",
-                    "MaxVDiskRawUsage": 0,
-                    "MaxVDiskSlotUsage": 0,
+                    "MaxVDiskRawUsage": "number",
+                    "MaxVDiskSlotUsage": "number",
                     "NetworkUtilization": "number",
                     "NetworkUtilizationMax": "number",
                     "NetworkUtilizationMin": "number",
@@ -10079,13 +10173,16 @@
                             "AvailableSize": "not-zero-number-text",
                             "Category": "0",
                             "ChangeTime": "not-zero-number-text",
+                            "DecommitStatus": "DECOMMIT_NONE",
                             "Device": "Green",
                             "EnforcedDynamicSlotSize": "not-zero-number-text",
                             "ExpectedSlotCount": 16,
                             "ExpectedSlotSize": "0",
                             "Guid": "1",
+                            "HasWhiteboardData": true,
                             "LogTotalSize": "not-zero-number-text",
                             "LogUsedSize": "not-zero-number-text",
+                            "MaintenanceStatus": "NO_REQUEST",
                             "NodeId": 1,
                             "NumActiveSlots": 5,
                             "PDiskCapacityAlert": "GREEN",
@@ -10096,6 +10193,7 @@
                             "SerialNumber": "",
                             "SlotSizeInUnits": 1,
                             "State": "Normal",
+                            "Status": "accepted-value",
                             "SystemSize": "not-zero-number-text",
                             "TotalSize": "not-zero-number-text"
                         }
@@ -10114,7 +10212,7 @@
                             "PingTimeUs": "text",
                             "ScopeId": {
                                 "X1": "72057594046678944",
-                                "X2": "36"
+                                "X2": "37"
                             },
                             "Utilization": "number"
                         },
@@ -10131,7 +10229,7 @@
                             "PingTimeUs": "text",
                             "ScopeId": {
                                 "X1": "72057594046678944",
-                                "X2": "37"
+                                "X2": "38"
                             },
                             "Utilization": "number"
                         }
@@ -10251,15 +10349,17 @@
                     "UptimeSeconds": "number",
                     "VDisks": [
                         {
-                            "AllocatedSize": "0",
+                            "AllocatedSize": "text",
                             "AvailableSize": "not-zero-number-text",
                             "CapacityAlert": "GREEN",
                             "ChangeTime": "not-zero-number-text",
+                            "DetailedReplicationStatus": "Replicated",
                             "DiskSpace": "Green",
                             "FrontQueues": "Green",
                             "GroupSizeInUnits": 0,
                             "Guid": "1",
                             "HasUnreadableBlobs": false,
+                            "HasWhiteboardData": true,
                             "IncarnationGuid": "not-zero-number-text",
                             "InstanceGuid": "not-zero-number-text",
                             "Kind": "0",
@@ -10285,21 +10385,23 @@
                                 "Ring": 0,
                                 "VDisk": 0
                             },
-                            "VDiskRawUsage": 0,
+                            "VDiskRawUsage": "number",
                             "VDiskSlotId": 0,
-                            "VDiskSlotUsage": 0,
+                            "VDiskSlotUsage": "number",
                             "VDiskState": "OK"
                         },
                         {
-                            "AllocatedSize": "0",
+                            "AllocatedSize": "text",
                             "AvailableSize": "not-zero-number-text",
                             "CapacityAlert": "GREEN",
                             "ChangeTime": "not-zero-number-text",
+                            "DetailedReplicationStatus": "Replicated",
                             "DiskSpace": "Green",
                             "FrontQueues": "Green",
                             "GroupSizeInUnits": 1,
                             "Guid": "1",
                             "HasUnreadableBlobs": false,
+                            "HasWhiteboardData": true,
                             "IncarnationGuid": "not-zero-number-text",
                             "InstanceGuid": "not-zero-number-text",
                             "Kind": "0",
@@ -10325,21 +10427,23 @@
                                 "Ring": 0,
                                 "VDisk": 0
                             },
-                            "VDiskRawUsage": 0,
+                            "VDiskRawUsage": "number",
                             "VDiskSlotId": 1000,
-                            "VDiskSlotUsage": 0,
+                            "VDiskSlotUsage": "number",
                             "VDiskState": "OK"
                         },
                         {
-                            "AllocatedSize": "0",
+                            "AllocatedSize": "text",
                             "AvailableSize": "not-zero-number-text",
                             "CapacityAlert": "GREEN",
                             "ChangeTime": "not-zero-number-text",
+                            "DetailedReplicationStatus": "Replicated",
                             "DiskSpace": "Green",
                             "FrontQueues": "Green",
                             "GroupSizeInUnits": 1,
                             "Guid": "1",
                             "HasUnreadableBlobs": false,
+                            "HasWhiteboardData": true,
                             "IncarnationGuid": "not-zero-number-text",
                             "InstanceGuid": "not-zero-number-text",
                             "Kind": "0",
@@ -10365,21 +10469,23 @@
                                 "Ring": 0,
                                 "VDisk": 0
                             },
-                            "VDiskRawUsage": 0,
+                            "VDiskRawUsage": "number",
                             "VDiskSlotId": 1001,
-                            "VDiskSlotUsage": 0,
+                            "VDiskSlotUsage": "number",
                             "VDiskState": "OK"
                         },
                         {
-                            "AllocatedSize": "0",
+                            "AllocatedSize": "text",
                             "AvailableSize": "not-zero-number-text",
                             "CapacityAlert": "GREEN",
                             "ChangeTime": "not-zero-number-text",
+                            "DetailedReplicationStatus": "Replicated",
                             "DiskSpace": "Green",
                             "FrontQueues": "Green",
                             "GroupSizeInUnits": 0,
                             "Guid": "1",
                             "HasUnreadableBlobs": false,
+                            "HasWhiteboardData": true,
                             "IncarnationGuid": "not-zero-number-text",
                             "InstanceGuid": "not-zero-number-text",
                             "Kind": "0",
@@ -10405,21 +10511,23 @@
                                 "Ring": 0,
                                 "VDisk": 0
                             },
-                            "VDiskRawUsage": 0,
+                            "VDiskRawUsage": "number",
                             "VDiskSlotId": 1002,
-                            "VDiskSlotUsage": 0,
+                            "VDiskSlotUsage": "number",
                             "VDiskState": "OK"
                         },
                         {
-                            "AllocatedSize": "0",
+                            "AllocatedSize": "text",
                             "AvailableSize": "not-zero-number-text",
                             "CapacityAlert": "GREEN",
                             "ChangeTime": "not-zero-number-text",
+                            "DetailedReplicationStatus": "Replicated",
                             "DiskSpace": "Green",
                             "FrontQueues": "Green",
                             "GroupSizeInUnits": 0,
                             "Guid": "1",
                             "HasUnreadableBlobs": false,
+                            "HasWhiteboardData": true,
                             "IncarnationGuid": "not-zero-number-text",
                             "InstanceGuid": "not-zero-number-text",
                             "Kind": "0",
@@ -10445,9 +10553,9 @@
                                 "Ring": 0,
                                 "VDisk": 0
                             },
-                            "VDiskRawUsage": 0,
+                            "VDiskRawUsage": "number",
                             "VDiskSlotId": 1003,
-                            "VDiskSlotUsage": 0,
+                            "VDiskSlotUsage": "number",
                             "VDiskState": "OK"
                         }
                     ]
@@ -10473,8 +10581,8 @@
                     "Database": "/Root/dedicated_db",
                     "MaxNormalizedOccupancy": 0,
                     "MaxPDiskUsage": 0,
-                    "MaxVDiskRawUsage": 0,
-                    "MaxVDiskSlotUsage": 0,
+                    "MaxVDiskRawUsage": "number",
+                    "MaxVDiskSlotUsage": "number",
                     "NetworkUtilization": "number",
                     "NetworkUtilizationMax": "number",
                     "NetworkUtilizationMin": "number",
@@ -10510,7 +10618,7 @@
                             "PingTimeUs": "text",
                             "ScopeId": {
                                 "X1": "72057594046678944",
-                                "X2": "37"
+                                "X2": "38"
                             },
                             "Utilization": "number"
                         }
@@ -10534,7 +10642,7 @@
                             "PingTimeUs": "text",
                             "ScopeId": {
                                 "X1": "72057594046678944",
-                                "X2": "36"
+                                "X2": "37"
                             },
                             "Utilization": "number"
                         },
@@ -10551,7 +10659,7 @@
                             "PingTimeUs": "text",
                             "ScopeId": {
                                 "X1": "72057594046678944",
-                                "X2": "36"
+                                "X2": "37"
                             },
                             "Utilization": "number"
                         }
@@ -10685,8 +10793,8 @@
                     "Database": "/Root/shared_db",
                     "MaxNormalizedOccupancy": 0,
                     "MaxPDiskUsage": 0,
-                    "MaxVDiskRawUsage": 0,
-                    "MaxVDiskSlotUsage": 0,
+                    "MaxVDiskRawUsage": "number",
+                    "MaxVDiskSlotUsage": "number",
                     "NetworkUtilization": "number",
                     "NetworkUtilizationMax": "number",
                     "NetworkUtilizationMin": "number",
@@ -10722,7 +10830,7 @@
                             "PingTimeUs": "text",
                             "ScopeId": {
                                 "X1": "72057594046678944",
-                                "X2": "36"
+                                "X2": "37"
                             },
                             "Utilization": "number"
                         }
@@ -10746,7 +10854,7 @@
                             "PingTimeUs": "text",
                             "ScopeId": {
                                 "X1": "72057594046678944",
-                                "X2": "37"
+                                "X2": "38"
                             },
                             "Utilization": "number"
                         },
@@ -10763,7 +10871,7 @@
                             "PingTimeUs": "text",
                             "ScopeId": {
                                 "X1": "72057594046678944",
-                                "X2": "37"
+                                "X2": "38"
                             },
                             "Utilization": "number"
                         }
@@ -10887,8 +10995,8 @@
                     "Database": "/Root/shared_db",
                     "MaxNormalizedOccupancy": 0,
                     "MaxPDiskUsage": 0,
-                    "MaxVDiskRawUsage": 0,
-                    "MaxVDiskSlotUsage": 0,
+                    "MaxVDiskRawUsage": "number",
+                    "MaxVDiskSlotUsage": "number",
                     "NetworkUtilization": "number",
                     "NetworkUtilizationMax": "number",
                     "NetworkUtilizationMin": "number",
@@ -10924,7 +11032,7 @@
                             "PingTimeUs": "text",
                             "ScopeId": {
                                 "X1": "72057594046678944",
-                                "X2": "36"
+                                "X2": "37"
                             },
                             "Utilization": "number"
                         }
@@ -10948,7 +11056,7 @@
                             "PingTimeUs": "text",
                             "ScopeId": {
                                 "X1": "72057594046678944",
-                                "X2": "37"
+                                "X2": "38"
                             },
                             "Utilization": "number"
                         },
@@ -10965,7 +11073,7 @@
                             "PingTimeUs": "text",
                             "ScopeId": {
                                 "X1": "72057594046678944",
-                                "X2": "37"
+                                "X2": "38"
                             },
                             "Utilization": "number"
                         }
@@ -11099,8 +11207,8 @@
                     "DiskSpaceUsage": "not-zero-number",
                     "MaxNormalizedOccupancy": "not-zero-number",
                     "MaxPDiskUsage": "not-zero-number",
-                    "MaxVDiskRawUsage": 0,
-                    "MaxVDiskSlotUsage": 0,
+                    "MaxVDiskRawUsage": "number",
+                    "MaxVDiskSlotUsage": "number",
                     "NetworkUtilization": "number",
                     "NetworkUtilizationMax": "number",
                     "NetworkUtilizationMin": "number",
@@ -11110,13 +11218,16 @@
                             "AvailableSize": "not-zero-number-text",
                             "Category": "0",
                             "ChangeTime": "not-zero-number-text",
+                            "DecommitStatus": "DECOMMIT_NONE",
                             "Device": "Green",
                             "EnforcedDynamicSlotSize": "not-zero-number-text",
                             "ExpectedSlotCount": 16,
                             "ExpectedSlotSize": "0",
                             "Guid": "1",
+                            "HasWhiteboardData": true,
                             "LogTotalSize": "not-zero-number-text",
                             "LogUsedSize": "not-zero-number-text",
+                            "MaintenanceStatus": "NO_REQUEST",
                             "NodeId": 1,
                             "NumActiveSlots": 5,
                             "PDiskCapacityAlert": "GREEN",
@@ -11127,6 +11238,7 @@
                             "SerialNumber": "",
                             "SlotSizeInUnits": 1,
                             "State": "Normal",
+                            "Status": "accepted-value",
                             "SystemSize": "not-zero-number-text",
                             "TotalSize": "not-zero-number-text"
                         }
@@ -11145,7 +11257,7 @@
                             "PingTimeUs": "text",
                             "ScopeId": {
                                 "X1": "72057594046678944",
-                                "X2": "36"
+                                "X2": "37"
                             },
                             "Utilization": "number"
                         },
@@ -11162,7 +11274,7 @@
                             "PingTimeUs": "text",
                             "ScopeId": {
                                 "X1": "72057594046678944",
-                                "X2": "37"
+                                "X2": "38"
                             },
                             "Utilization": "number"
                         }
@@ -11334,15 +11446,17 @@
                     "UptimeSeconds": "number",
                     "VDisks": [
                         {
-                            "AllocatedSize": "0",
+                            "AllocatedSize": "text",
                             "AvailableSize": "not-zero-number-text",
                             "CapacityAlert": "GREEN",
                             "ChangeTime": "not-zero-number-text",
+                            "DetailedReplicationStatus": "Replicated",
                             "DiskSpace": "Green",
                             "FrontQueues": "Green",
                             "GroupSizeInUnits": 0,
                             "Guid": "1",
                             "HasUnreadableBlobs": false,
+                            "HasWhiteboardData": true,
                             "IncarnationGuid": "not-zero-number-text",
                             "InstanceGuid": "not-zero-number-text",
                             "Kind": "0",
@@ -11368,21 +11482,23 @@
                                 "Ring": 0,
                                 "VDisk": 0
                             },
-                            "VDiskRawUsage": 0,
+                            "VDiskRawUsage": "number",
                             "VDiskSlotId": 0,
-                            "VDiskSlotUsage": 0,
+                            "VDiskSlotUsage": "number",
                             "VDiskState": "OK"
                         },
                         {
-                            "AllocatedSize": "0",
+                            "AllocatedSize": "text",
                             "AvailableSize": "not-zero-number-text",
                             "CapacityAlert": "GREEN",
                             "ChangeTime": "not-zero-number-text",
+                            "DetailedReplicationStatus": "Replicated",
                             "DiskSpace": "Green",
                             "FrontQueues": "Green",
                             "GroupSizeInUnits": 1,
                             "Guid": "1",
                             "HasUnreadableBlobs": false,
+                            "HasWhiteboardData": true,
                             "IncarnationGuid": "not-zero-number-text",
                             "InstanceGuid": "not-zero-number-text",
                             "Kind": "0",
@@ -11408,21 +11524,23 @@
                                 "Ring": 0,
                                 "VDisk": 0
                             },
-                            "VDiskRawUsage": 0,
+                            "VDiskRawUsage": "number",
                             "VDiskSlotId": 1000,
-                            "VDiskSlotUsage": 0,
+                            "VDiskSlotUsage": "number",
                             "VDiskState": "OK"
                         },
                         {
-                            "AllocatedSize": "0",
+                            "AllocatedSize": "text",
                             "AvailableSize": "not-zero-number-text",
                             "CapacityAlert": "GREEN",
                             "ChangeTime": "not-zero-number-text",
+                            "DetailedReplicationStatus": "Replicated",
                             "DiskSpace": "Green",
                             "FrontQueues": "Green",
                             "GroupSizeInUnits": 1,
                             "Guid": "1",
                             "HasUnreadableBlobs": false,
+                            "HasWhiteboardData": true,
                             "IncarnationGuid": "not-zero-number-text",
                             "InstanceGuid": "not-zero-number-text",
                             "Kind": "0",
@@ -11448,21 +11566,23 @@
                                 "Ring": 0,
                                 "VDisk": 0
                             },
-                            "VDiskRawUsage": 0,
+                            "VDiskRawUsage": "number",
                             "VDiskSlotId": 1001,
-                            "VDiskSlotUsage": 0,
+                            "VDiskSlotUsage": "number",
                             "VDiskState": "OK"
                         },
                         {
-                            "AllocatedSize": "0",
+                            "AllocatedSize": "text",
                             "AvailableSize": "not-zero-number-text",
                             "CapacityAlert": "GREEN",
                             "ChangeTime": "not-zero-number-text",
+                            "DetailedReplicationStatus": "Replicated",
                             "DiskSpace": "Green",
                             "FrontQueues": "Green",
                             "GroupSizeInUnits": 0,
                             "Guid": "1",
                             "HasUnreadableBlobs": false,
+                            "HasWhiteboardData": true,
                             "IncarnationGuid": "not-zero-number-text",
                             "InstanceGuid": "not-zero-number-text",
                             "Kind": "0",
@@ -11488,21 +11608,23 @@
                                 "Ring": 0,
                                 "VDisk": 0
                             },
-                            "VDiskRawUsage": 0,
+                            "VDiskRawUsage": "number",
                             "VDiskSlotId": 1002,
-                            "VDiskSlotUsage": 0,
+                            "VDiskSlotUsage": "number",
                             "VDiskState": "OK"
                         },
                         {
-                            "AllocatedSize": "0",
+                            "AllocatedSize": "text",
                             "AvailableSize": "not-zero-number-text",
                             "CapacityAlert": "GREEN",
                             "ChangeTime": "not-zero-number-text",
+                            "DetailedReplicationStatus": "Replicated",
                             "DiskSpace": "Green",
                             "FrontQueues": "Green",
                             "GroupSizeInUnits": 0,
                             "Guid": "1",
                             "HasUnreadableBlobs": false,
+                            "HasWhiteboardData": true,
                             "IncarnationGuid": "not-zero-number-text",
                             "InstanceGuid": "not-zero-number-text",
                             "Kind": "0",
@@ -11528,9 +11650,9 @@
                                 "Ring": 0,
                                 "VDisk": 0
                             },
-                            "VDiskRawUsage": 0,
+                            "VDiskRawUsage": "number",
                             "VDiskSlotId": 1003,
-                            "VDiskSlotUsage": 0,
+                            "VDiskSlotUsage": "number",
                             "VDiskState": "OK"
                         }
                     ]
@@ -11546,8 +11668,8 @@
                     "Database": "/Root/shared_db",
                     "MaxNormalizedOccupancy": 0,
                     "MaxPDiskUsage": 0,
-                    "MaxVDiskRawUsage": 0,
-                    "MaxVDiskSlotUsage": 0,
+                    "MaxVDiskRawUsage": "number",
+                    "MaxVDiskSlotUsage": "number",
                     "NetworkUtilization": "number",
                     "NetworkUtilizationMax": "number",
                     "NetworkUtilizationMin": "number",
@@ -11583,7 +11705,7 @@
                             "PingTimeUs": "text",
                             "ScopeId": {
                                 "X1": "72057594046678944",
-                                "X2": "36"
+                                "X2": "37"
                             },
                             "Utilization": "number"
                         }
@@ -11607,7 +11729,7 @@
                             "PingTimeUs": "text",
                             "ScopeId": {
                                 "X1": "72057594046678944",
-                                "X2": "37"
+                                "X2": "38"
                             },
                             "Utilization": "number"
                         },
@@ -11624,7 +11746,7 @@
                             "PingTimeUs": "text",
                             "ScopeId": {
                                 "X1": "72057594046678944",
-                                "X2": "37"
+                                "X2": "38"
                             },
                             "Utilization": "number"
                         }
@@ -11748,8 +11870,8 @@
                     "Database": "/Root/dedicated_db",
                     "MaxNormalizedOccupancy": 0,
                     "MaxPDiskUsage": 0,
-                    "MaxVDiskRawUsage": 0,
-                    "MaxVDiskSlotUsage": 0,
+                    "MaxVDiskRawUsage": "number",
+                    "MaxVDiskSlotUsage": "number",
                     "NetworkUtilization": "number",
                     "NetworkUtilizationMax": "number",
                     "NetworkUtilizationMin": "number",
@@ -11785,7 +11907,7 @@
                             "PingTimeUs": "text",
                             "ScopeId": {
                                 "X1": "72057594046678944",
-                                "X2": "37"
+                                "X2": "38"
                             },
                             "Utilization": "number"
                         }
@@ -11809,7 +11931,7 @@
                             "PingTimeUs": "text",
                             "ScopeId": {
                                 "X1": "72057594046678944",
-                                "X2": "36"
+                                "X2": "37"
                             },
                             "Utilization": "number"
                         },
@@ -11826,7 +11948,7 @@
                             "PingTimeUs": "text",
                             "ScopeId": {
                                 "X1": "72057594046678944",
-                                "X2": "36"
+                                "X2": "37"
                             },
                             "Utilization": "number"
                         }
@@ -14405,8 +14527,8 @@
                     "DiskSpaceUsage": "not-zero-number",
                     "MaxNormalizedOccupancy": "not-zero-number",
                     "MaxPDiskUsage": "not-zero-number",
-                    "MaxVDiskRawUsage": 0,
-                    "MaxVDiskSlotUsage": 0,
+                    "MaxVDiskRawUsage": "number",
+                    "MaxVDiskSlotUsage": "number",
                     "NetworkUtilization": "number",
                     "NetworkUtilizationMax": "number",
                     "NetworkUtilizationMin": "number",
@@ -14416,13 +14538,16 @@
                             "AvailableSize": "not-zero-number-text",
                             "Category": "0",
                             "ChangeTime": "not-zero-number-text",
+                            "DecommitStatus": "DECOMMIT_NONE",
                             "Device": "Green",
                             "EnforcedDynamicSlotSize": "not-zero-number-text",
                             "ExpectedSlotCount": 16,
                             "ExpectedSlotSize": "0",
                             "Guid": "1",
+                            "HasWhiteboardData": true,
                             "LogTotalSize": "not-zero-number-text",
                             "LogUsedSize": "not-zero-number-text",
+                            "MaintenanceStatus": "NO_REQUEST",
                             "NodeId": 1,
                             "NumActiveSlots": 5,
                             "PDiskCapacityAlert": "GREEN",
@@ -14433,6 +14558,7 @@
                             "SerialNumber": "",
                             "SlotSizeInUnits": 1,
                             "State": "Normal",
+                            "Status": "accepted-value",
                             "SystemSize": "not-zero-number-text",
                             "TotalSize": "not-zero-number-text"
                         }
@@ -14451,7 +14577,7 @@
                             "PingTimeUs": "text",
                             "ScopeId": {
                                 "X1": "72057594046678944",
-                                "X2": "36"
+                                "X2": "37"
                             },
                             "Utilization": "number"
                         },
@@ -14468,7 +14594,7 @@
                             "PingTimeUs": "text",
                             "ScopeId": {
                                 "X1": "72057594046678944",
-                                "X2": "37"
+                                "X2": "38"
                             },
                             "Utilization": "number"
                         }
@@ -14588,15 +14714,17 @@
                     "UptimeSeconds": "number",
                     "VDisks": [
                         {
-                            "AllocatedSize": "0",
+                            "AllocatedSize": "text",
                             "AvailableSize": "not-zero-number-text",
                             "CapacityAlert": "GREEN",
                             "ChangeTime": "not-zero-number-text",
+                            "DetailedReplicationStatus": "Replicated",
                             "DiskSpace": "Green",
                             "FrontQueues": "Green",
                             "GroupSizeInUnits": 0,
                             "Guid": "1",
                             "HasUnreadableBlobs": false,
+                            "HasWhiteboardData": true,
                             "IncarnationGuid": "not-zero-number-text",
                             "InstanceGuid": "not-zero-number-text",
                             "Kind": "0",
@@ -14622,21 +14750,23 @@
                                 "Ring": 0,
                                 "VDisk": 0
                             },
-                            "VDiskRawUsage": 0,
+                            "VDiskRawUsage": "number",
                             "VDiskSlotId": 0,
-                            "VDiskSlotUsage": 0,
+                            "VDiskSlotUsage": "number",
                             "VDiskState": "OK"
                         },
                         {
-                            "AllocatedSize": "0",
+                            "AllocatedSize": "text",
                             "AvailableSize": "not-zero-number-text",
                             "CapacityAlert": "GREEN",
                             "ChangeTime": "not-zero-number-text",
+                            "DetailedReplicationStatus": "Replicated",
                             "DiskSpace": "Green",
                             "FrontQueues": "Green",
                             "GroupSizeInUnits": 1,
                             "Guid": "1",
                             "HasUnreadableBlobs": false,
+                            "HasWhiteboardData": true,
                             "IncarnationGuid": "not-zero-number-text",
                             "InstanceGuid": "not-zero-number-text",
                             "Kind": "0",
@@ -14662,21 +14792,23 @@
                                 "Ring": 0,
                                 "VDisk": 0
                             },
-                            "VDiskRawUsage": 0,
+                            "VDiskRawUsage": "number",
                             "VDiskSlotId": 1000,
-                            "VDiskSlotUsage": 0,
+                            "VDiskSlotUsage": "number",
                             "VDiskState": "OK"
                         },
                         {
-                            "AllocatedSize": "0",
+                            "AllocatedSize": "text",
                             "AvailableSize": "not-zero-number-text",
                             "CapacityAlert": "GREEN",
                             "ChangeTime": "not-zero-number-text",
+                            "DetailedReplicationStatus": "Replicated",
                             "DiskSpace": "Green",
                             "FrontQueues": "Green",
                             "GroupSizeInUnits": 1,
                             "Guid": "1",
                             "HasUnreadableBlobs": false,
+                            "HasWhiteboardData": true,
                             "IncarnationGuid": "not-zero-number-text",
                             "InstanceGuid": "not-zero-number-text",
                             "Kind": "0",
@@ -14702,21 +14834,23 @@
                                 "Ring": 0,
                                 "VDisk": 0
                             },
-                            "VDiskRawUsage": 0,
+                            "VDiskRawUsage": "number",
                             "VDiskSlotId": 1001,
-                            "VDiskSlotUsage": 0,
+                            "VDiskSlotUsage": "number",
                             "VDiskState": "OK"
                         },
                         {
-                            "AllocatedSize": "0",
+                            "AllocatedSize": "text",
                             "AvailableSize": "not-zero-number-text",
                             "CapacityAlert": "GREEN",
                             "ChangeTime": "not-zero-number-text",
+                            "DetailedReplicationStatus": "Replicated",
                             "DiskSpace": "Green",
                             "FrontQueues": "Green",
                             "GroupSizeInUnits": 0,
                             "Guid": "1",
                             "HasUnreadableBlobs": false,
+                            "HasWhiteboardData": true,
                             "IncarnationGuid": "not-zero-number-text",
                             "InstanceGuid": "not-zero-number-text",
                             "Kind": "0",
@@ -14742,21 +14876,23 @@
                                 "Ring": 0,
                                 "VDisk": 0
                             },
-                            "VDiskRawUsage": 0,
+                            "VDiskRawUsage": "number",
                             "VDiskSlotId": 1002,
-                            "VDiskSlotUsage": 0,
+                            "VDiskSlotUsage": "number",
                             "VDiskState": "OK"
                         },
                         {
-                            "AllocatedSize": "0",
+                            "AllocatedSize": "text",
                             "AvailableSize": "not-zero-number-text",
                             "CapacityAlert": "GREEN",
                             "ChangeTime": "not-zero-number-text",
+                            "DetailedReplicationStatus": "Replicated",
                             "DiskSpace": "Green",
                             "FrontQueues": "Green",
                             "GroupSizeInUnits": 0,
                             "Guid": "1",
                             "HasUnreadableBlobs": false,
+                            "HasWhiteboardData": true,
                             "IncarnationGuid": "not-zero-number-text",
                             "InstanceGuid": "not-zero-number-text",
                             "Kind": "0",
@@ -14782,9 +14918,9 @@
                                 "Ring": 0,
                                 "VDisk": 0
                             },
-                            "VDiskRawUsage": 0,
+                            "VDiskRawUsage": "number",
                             "VDiskSlotId": 1003,
-                            "VDiskSlotUsage": 0,
+                            "VDiskSlotUsage": "number",
                             "VDiskState": "OK"
                         }
                     ]
@@ -14810,8 +14946,8 @@
                     "DiskSpaceUsage": "not-zero-number",
                     "MaxNormalizedOccupancy": "not-zero-number",
                     "MaxPDiskUsage": "not-zero-number",
-                    "MaxVDiskRawUsage": 0,
-                    "MaxVDiskSlotUsage": 0,
+                    "MaxVDiskRawUsage": "number",
+                    "MaxVDiskSlotUsage": "number",
                     "NetworkUtilization": "number",
                     "NetworkUtilizationMax": "number",
                     "NetworkUtilizationMin": "number",
@@ -14821,13 +14957,16 @@
                             "AvailableSize": "not-zero-number-text",
                             "Category": "0",
                             "ChangeTime": "not-zero-number-text",
+                            "DecommitStatus": "DECOMMIT_NONE",
                             "Device": "Green",
                             "EnforcedDynamicSlotSize": "not-zero-number-text",
                             "ExpectedSlotCount": 16,
                             "ExpectedSlotSize": "0",
                             "Guid": "1",
+                            "HasWhiteboardData": true,
                             "LogTotalSize": "not-zero-number-text",
                             "LogUsedSize": "not-zero-number-text",
+                            "MaintenanceStatus": "NO_REQUEST",
                             "NodeId": 1,
                             "NumActiveSlots": 5,
                             "PDiskCapacityAlert": "GREEN",
@@ -14838,6 +14977,7 @@
                             "SerialNumber": "",
                             "SlotSizeInUnits": 1,
                             "State": "Normal",
+                            "Status": "accepted-value",
                             "SystemSize": "not-zero-number-text",
                             "TotalSize": "not-zero-number-text"
                         }
@@ -14856,7 +14996,7 @@
                             "PingTimeUs": "text",
                             "ScopeId": {
                                 "X1": "72057594046678944",
-                                "X2": "36"
+                                "X2": "37"
                             },
                             "Utilization": "number"
                         },
@@ -14873,7 +15013,7 @@
                             "PingTimeUs": "text",
                             "ScopeId": {
                                 "X1": "72057594046678944",
-                                "X2": "37"
+                                "X2": "38"
                             },
                             "Utilization": "number"
                         }
@@ -14993,15 +15133,17 @@
                     "UptimeSeconds": "number",
                     "VDisks": [
                         {
-                            "AllocatedSize": "0",
+                            "AllocatedSize": "text",
                             "AvailableSize": "not-zero-number-text",
                             "CapacityAlert": "GREEN",
                             "ChangeTime": "not-zero-number-text",
+                            "DetailedReplicationStatus": "Replicated",
                             "DiskSpace": "Green",
                             "FrontQueues": "Green",
                             "GroupSizeInUnits": 0,
                             "Guid": "1",
                             "HasUnreadableBlobs": false,
+                            "HasWhiteboardData": true,
                             "IncarnationGuid": "not-zero-number-text",
                             "InstanceGuid": "not-zero-number-text",
                             "Kind": "0",
@@ -15027,21 +15169,23 @@
                                 "Ring": 0,
                                 "VDisk": 0
                             },
-                            "VDiskRawUsage": 0,
+                            "VDiskRawUsage": "number",
                             "VDiskSlotId": 0,
-                            "VDiskSlotUsage": 0,
+                            "VDiskSlotUsage": "number",
                             "VDiskState": "OK"
                         },
                         {
-                            "AllocatedSize": "0",
+                            "AllocatedSize": "text",
                             "AvailableSize": "not-zero-number-text",
                             "CapacityAlert": "GREEN",
                             "ChangeTime": "not-zero-number-text",
+                            "DetailedReplicationStatus": "Replicated",
                             "DiskSpace": "Green",
                             "FrontQueues": "Green",
                             "GroupSizeInUnits": 1,
                             "Guid": "1",
                             "HasUnreadableBlobs": false,
+                            "HasWhiteboardData": true,
                             "IncarnationGuid": "not-zero-number-text",
                             "InstanceGuid": "not-zero-number-text",
                             "Kind": "0",
@@ -15067,21 +15211,23 @@
                                 "Ring": 0,
                                 "VDisk": 0
                             },
-                            "VDiskRawUsage": 0,
+                            "VDiskRawUsage": "number",
                             "VDiskSlotId": 1000,
-                            "VDiskSlotUsage": 0,
+                            "VDiskSlotUsage": "number",
                             "VDiskState": "OK"
                         },
                         {
-                            "AllocatedSize": "0",
+                            "AllocatedSize": "text",
                             "AvailableSize": "not-zero-number-text",
                             "CapacityAlert": "GREEN",
                             "ChangeTime": "not-zero-number-text",
+                            "DetailedReplicationStatus": "Replicated",
                             "DiskSpace": "Green",
                             "FrontQueues": "Green",
                             "GroupSizeInUnits": 1,
                             "Guid": "1",
                             "HasUnreadableBlobs": false,
+                            "HasWhiteboardData": true,
                             "IncarnationGuid": "not-zero-number-text",
                             "InstanceGuid": "not-zero-number-text",
                             "Kind": "0",
@@ -15107,21 +15253,23 @@
                                 "Ring": 0,
                                 "VDisk": 0
                             },
-                            "VDiskRawUsage": 0,
+                            "VDiskRawUsage": "number",
                             "VDiskSlotId": 1001,
-                            "VDiskSlotUsage": 0,
+                            "VDiskSlotUsage": "number",
                             "VDiskState": "OK"
                         },
                         {
-                            "AllocatedSize": "0",
+                            "AllocatedSize": "text",
                             "AvailableSize": "not-zero-number-text",
                             "CapacityAlert": "GREEN",
                             "ChangeTime": "not-zero-number-text",
+                            "DetailedReplicationStatus": "Replicated",
                             "DiskSpace": "Green",
                             "FrontQueues": "Green",
                             "GroupSizeInUnits": 0,
                             "Guid": "1",
                             "HasUnreadableBlobs": false,
+                            "HasWhiteboardData": true,
                             "IncarnationGuid": "not-zero-number-text",
                             "InstanceGuid": "not-zero-number-text",
                             "Kind": "0",
@@ -15147,21 +15295,23 @@
                                 "Ring": 0,
                                 "VDisk": 0
                             },
-                            "VDiskRawUsage": 0,
+                            "VDiskRawUsage": "number",
                             "VDiskSlotId": 1002,
-                            "VDiskSlotUsage": 0,
+                            "VDiskSlotUsage": "number",
                             "VDiskState": "OK"
                         },
                         {
-                            "AllocatedSize": "0",
+                            "AllocatedSize": "text",
                             "AvailableSize": "not-zero-number-text",
                             "CapacityAlert": "GREEN",
                             "ChangeTime": "not-zero-number-text",
+                            "DetailedReplicationStatus": "Replicated",
                             "DiskSpace": "Green",
                             "FrontQueues": "Green",
                             "GroupSizeInUnits": 0,
                             "Guid": "1",
                             "HasUnreadableBlobs": false,
+                            "HasWhiteboardData": true,
                             "IncarnationGuid": "not-zero-number-text",
                             "InstanceGuid": "not-zero-number-text",
                             "Kind": "0",
@@ -15187,9 +15337,9 @@
                                 "Ring": 0,
                                 "VDisk": 0
                             },
-                            "VDiskRawUsage": 0,
+                            "VDiskRawUsage": "number",
                             "VDiskSlotId": 1003,
-                            "VDiskSlotUsage": 0,
+                            "VDiskSlotUsage": "number",
                             "VDiskState": "OK"
                         }
                     ]
@@ -15215,8 +15365,8 @@
                     "DiskSpaceUsage": "not-zero-number",
                     "MaxNormalizedOccupancy": "not-zero-number",
                     "MaxPDiskUsage": "not-zero-number",
-                    "MaxVDiskRawUsage": 0,
-                    "MaxVDiskSlotUsage": 0,
+                    "MaxVDiskRawUsage": "number",
+                    "MaxVDiskSlotUsage": "number",
                     "NetworkUtilization": "number",
                     "NetworkUtilizationMax": "number",
                     "NetworkUtilizationMin": "number",
@@ -15226,13 +15376,16 @@
                             "AvailableSize": "not-zero-number-text",
                             "Category": "0",
                             "ChangeTime": "not-zero-number-text",
+                            "DecommitStatus": "DECOMMIT_NONE",
                             "Device": "Green",
                             "EnforcedDynamicSlotSize": "not-zero-number-text",
                             "ExpectedSlotCount": 16,
                             "ExpectedSlotSize": "0",
                             "Guid": "1",
+                            "HasWhiteboardData": true,
                             "LogTotalSize": "not-zero-number-text",
                             "LogUsedSize": "not-zero-number-text",
+                            "MaintenanceStatus": "NO_REQUEST",
                             "NodeId": 1,
                             "NumActiveSlots": 5,
                             "PDiskCapacityAlert": "GREEN",
@@ -15243,6 +15396,7 @@
                             "SerialNumber": "",
                             "SlotSizeInUnits": 1,
                             "State": "Normal",
+                            "Status": "accepted-value",
                             "SystemSize": "not-zero-number-text",
                             "TotalSize": "not-zero-number-text"
                         }
@@ -15261,7 +15415,7 @@
                             "PingTimeUs": "text",
                             "ScopeId": {
                                 "X1": "72057594046678944",
-                                "X2": "36"
+                                "X2": "37"
                             },
                             "Utilization": "number"
                         },
@@ -15278,7 +15432,7 @@
                             "PingTimeUs": "text",
                             "ScopeId": {
                                 "X1": "72057594046678944",
-                                "X2": "37"
+                                "X2": "38"
                             },
                             "Utilization": "number"
                         }
@@ -15398,15 +15552,17 @@
                     "UptimeSeconds": "number",
                     "VDisks": [
                         {
-                            "AllocatedSize": "0",
+                            "AllocatedSize": "text",
                             "AvailableSize": "not-zero-number-text",
                             "CapacityAlert": "GREEN",
                             "ChangeTime": "not-zero-number-text",
+                            "DetailedReplicationStatus": "Replicated",
                             "DiskSpace": "Green",
                             "FrontQueues": "Green",
                             "GroupSizeInUnits": 0,
                             "Guid": "1",
                             "HasUnreadableBlobs": false,
+                            "HasWhiteboardData": true,
                             "IncarnationGuid": "not-zero-number-text",
                             "InstanceGuid": "not-zero-number-text",
                             "Kind": "0",
@@ -15432,21 +15588,23 @@
                                 "Ring": 0,
                                 "VDisk": 0
                             },
-                            "VDiskRawUsage": 0,
+                            "VDiskRawUsage": "number",
                             "VDiskSlotId": 0,
-                            "VDiskSlotUsage": 0,
+                            "VDiskSlotUsage": "number",
                             "VDiskState": "OK"
                         },
                         {
-                            "AllocatedSize": "0",
+                            "AllocatedSize": "text",
                             "AvailableSize": "not-zero-number-text",
                             "CapacityAlert": "GREEN",
                             "ChangeTime": "not-zero-number-text",
+                            "DetailedReplicationStatus": "Replicated",
                             "DiskSpace": "Green",
                             "FrontQueues": "Green",
                             "GroupSizeInUnits": 1,
                             "Guid": "1",
                             "HasUnreadableBlobs": false,
+                            "HasWhiteboardData": true,
                             "IncarnationGuid": "not-zero-number-text",
                             "InstanceGuid": "not-zero-number-text",
                             "Kind": "0",
@@ -15472,21 +15630,23 @@
                                 "Ring": 0,
                                 "VDisk": 0
                             },
-                            "VDiskRawUsage": 0,
+                            "VDiskRawUsage": "number",
                             "VDiskSlotId": 1000,
-                            "VDiskSlotUsage": 0,
+                            "VDiskSlotUsage": "number",
                             "VDiskState": "OK"
                         },
                         {
-                            "AllocatedSize": "0",
+                            "AllocatedSize": "text",
                             "AvailableSize": "not-zero-number-text",
                             "CapacityAlert": "GREEN",
                             "ChangeTime": "not-zero-number-text",
+                            "DetailedReplicationStatus": "Replicated",
                             "DiskSpace": "Green",
                             "FrontQueues": "Green",
                             "GroupSizeInUnits": 1,
                             "Guid": "1",
                             "HasUnreadableBlobs": false,
+                            "HasWhiteboardData": true,
                             "IncarnationGuid": "not-zero-number-text",
                             "InstanceGuid": "not-zero-number-text",
                             "Kind": "0",
@@ -15512,21 +15672,23 @@
                                 "Ring": 0,
                                 "VDisk": 0
                             },
-                            "VDiskRawUsage": 0,
+                            "VDiskRawUsage": "number",
                             "VDiskSlotId": 1001,
-                            "VDiskSlotUsage": 0,
+                            "VDiskSlotUsage": "number",
                             "VDiskState": "OK"
                         },
                         {
-                            "AllocatedSize": "0",
+                            "AllocatedSize": "text",
                             "AvailableSize": "not-zero-number-text",
                             "CapacityAlert": "GREEN",
                             "ChangeTime": "not-zero-number-text",
+                            "DetailedReplicationStatus": "Replicated",
                             "DiskSpace": "Green",
                             "FrontQueues": "Green",
                             "GroupSizeInUnits": 0,
                             "Guid": "1",
                             "HasUnreadableBlobs": false,
+                            "HasWhiteboardData": true,
                             "IncarnationGuid": "not-zero-number-text",
                             "InstanceGuid": "not-zero-number-text",
                             "Kind": "0",
@@ -15552,21 +15714,23 @@
                                 "Ring": 0,
                                 "VDisk": 0
                             },
-                            "VDiskRawUsage": 0,
+                            "VDiskRawUsage": "number",
                             "VDiskSlotId": 1002,
-                            "VDiskSlotUsage": 0,
+                            "VDiskSlotUsage": "number",
                             "VDiskState": "OK"
                         },
                         {
-                            "AllocatedSize": "0",
+                            "AllocatedSize": "text",
                             "AvailableSize": "not-zero-number-text",
                             "CapacityAlert": "GREEN",
                             "ChangeTime": "not-zero-number-text",
+                            "DetailedReplicationStatus": "Replicated",
                             "DiskSpace": "Green",
                             "FrontQueues": "Green",
                             "GroupSizeInUnits": 0,
                             "Guid": "1",
                             "HasUnreadableBlobs": false,
+                            "HasWhiteboardData": true,
                             "IncarnationGuid": "not-zero-number-text",
                             "InstanceGuid": "not-zero-number-text",
                             "Kind": "0",
@@ -15592,9 +15756,9 @@
                                 "Ring": 0,
                                 "VDisk": 0
                             },
-                            "VDiskRawUsage": 0,
+                            "VDiskRawUsage": "number",
                             "VDiskSlotId": 1003,
-                            "VDiskSlotUsage": 0,
+                            "VDiskSlotUsage": "number",
                             "VDiskState": "OK"
                         }
                     ]
@@ -15620,8 +15784,8 @@
                     "DiskSpaceUsage": "not-zero-number",
                     "MaxNormalizedOccupancy": "not-zero-number",
                     "MaxPDiskUsage": "not-zero-number",
-                    "MaxVDiskRawUsage": 0,
-                    "MaxVDiskSlotUsage": 0,
+                    "MaxVDiskRawUsage": "number",
+                    "MaxVDiskSlotUsage": "number",
                     "NetworkUtilization": "number",
                     "NetworkUtilizationMax": "number",
                     "NetworkUtilizationMin": "number",
@@ -15631,13 +15795,16 @@
                             "AvailableSize": "not-zero-number-text",
                             "Category": "0",
                             "ChangeTime": "not-zero-number-text",
+                            "DecommitStatus": "DECOMMIT_NONE",
                             "Device": "Green",
                             "EnforcedDynamicSlotSize": "not-zero-number-text",
                             "ExpectedSlotCount": 16,
                             "ExpectedSlotSize": "0",
                             "Guid": "1",
+                            "HasWhiteboardData": true,
                             "LogTotalSize": "not-zero-number-text",
                             "LogUsedSize": "not-zero-number-text",
+                            "MaintenanceStatus": "NO_REQUEST",
                             "NodeId": 1,
                             "NumActiveSlots": 5,
                             "PDiskCapacityAlert": "GREEN",
@@ -15648,6 +15815,7 @@
                             "SerialNumber": "",
                             "SlotSizeInUnits": 1,
                             "State": "Normal",
+                            "Status": "accepted-value",
                             "SystemSize": "not-zero-number-text",
                             "TotalSize": "not-zero-number-text"
                         }
@@ -15666,7 +15834,7 @@
                             "PingTimeUs": "text",
                             "ScopeId": {
                                 "X1": "72057594046678944",
-                                "X2": "36"
+                                "X2": "37"
                             },
                             "Utilization": "number"
                         },
@@ -15683,7 +15851,7 @@
                             "PingTimeUs": "text",
                             "ScopeId": {
                                 "X1": "72057594046678944",
-                                "X2": "37"
+                                "X2": "38"
                             },
                             "Utilization": "number"
                         }
@@ -15803,15 +15971,17 @@
                     "UptimeSeconds": "number",
                     "VDisks": [
                         {
-                            "AllocatedSize": "0",
+                            "AllocatedSize": "text",
                             "AvailableSize": "not-zero-number-text",
                             "CapacityAlert": "GREEN",
                             "ChangeTime": "not-zero-number-text",
+                            "DetailedReplicationStatus": "Replicated",
                             "DiskSpace": "Green",
                             "FrontQueues": "Green",
                             "GroupSizeInUnits": 0,
                             "Guid": "1",
                             "HasUnreadableBlobs": false,
+                            "HasWhiteboardData": true,
                             "IncarnationGuid": "not-zero-number-text",
                             "InstanceGuid": "not-zero-number-text",
                             "Kind": "0",
@@ -15837,21 +16007,23 @@
                                 "Ring": 0,
                                 "VDisk": 0
                             },
-                            "VDiskRawUsage": 0,
+                            "VDiskRawUsage": "number",
                             "VDiskSlotId": 0,
-                            "VDiskSlotUsage": 0,
+                            "VDiskSlotUsage": "number",
                             "VDiskState": "OK"
                         },
                         {
-                            "AllocatedSize": "0",
+                            "AllocatedSize": "text",
                             "AvailableSize": "not-zero-number-text",
                             "CapacityAlert": "GREEN",
                             "ChangeTime": "not-zero-number-text",
+                            "DetailedReplicationStatus": "Replicated",
                             "DiskSpace": "Green",
                             "FrontQueues": "Green",
                             "GroupSizeInUnits": 1,
                             "Guid": "1",
                             "HasUnreadableBlobs": false,
+                            "HasWhiteboardData": true,
                             "IncarnationGuid": "not-zero-number-text",
                             "InstanceGuid": "not-zero-number-text",
                             "Kind": "0",
@@ -15877,21 +16049,23 @@
                                 "Ring": 0,
                                 "VDisk": 0
                             },
-                            "VDiskRawUsage": 0,
+                            "VDiskRawUsage": "number",
                             "VDiskSlotId": 1000,
-                            "VDiskSlotUsage": 0,
+                            "VDiskSlotUsage": "number",
                             "VDiskState": "OK"
                         },
                         {
-                            "AllocatedSize": "0",
+                            "AllocatedSize": "text",
                             "AvailableSize": "not-zero-number-text",
                             "CapacityAlert": "GREEN",
                             "ChangeTime": "not-zero-number-text",
+                            "DetailedReplicationStatus": "Replicated",
                             "DiskSpace": "Green",
                             "FrontQueues": "Green",
                             "GroupSizeInUnits": 1,
                             "Guid": "1",
                             "HasUnreadableBlobs": false,
+                            "HasWhiteboardData": true,
                             "IncarnationGuid": "not-zero-number-text",
                             "InstanceGuid": "not-zero-number-text",
                             "Kind": "0",
@@ -15917,21 +16091,23 @@
                                 "Ring": 0,
                                 "VDisk": 0
                             },
-                            "VDiskRawUsage": 0,
+                            "VDiskRawUsage": "number",
                             "VDiskSlotId": 1001,
-                            "VDiskSlotUsage": 0,
+                            "VDiskSlotUsage": "number",
                             "VDiskState": "OK"
                         },
                         {
-                            "AllocatedSize": "0",
+                            "AllocatedSize": "text",
                             "AvailableSize": "not-zero-number-text",
                             "CapacityAlert": "GREEN",
                             "ChangeTime": "not-zero-number-text",
+                            "DetailedReplicationStatus": "Replicated",
                             "DiskSpace": "Green",
                             "FrontQueues": "Green",
                             "GroupSizeInUnits": 0,
                             "Guid": "1",
                             "HasUnreadableBlobs": false,
+                            "HasWhiteboardData": true,
                             "IncarnationGuid": "not-zero-number-text",
                             "InstanceGuid": "not-zero-number-text",
                             "Kind": "0",
@@ -15957,21 +16133,23 @@
                                 "Ring": 0,
                                 "VDisk": 0
                             },
-                            "VDiskRawUsage": 0,
+                            "VDiskRawUsage": "number",
                             "VDiskSlotId": 1002,
-                            "VDiskSlotUsage": 0,
+                            "VDiskSlotUsage": "number",
                             "VDiskState": "OK"
                         },
                         {
-                            "AllocatedSize": "0",
+                            "AllocatedSize": "text",
                             "AvailableSize": "not-zero-number-text",
                             "CapacityAlert": "GREEN",
                             "ChangeTime": "not-zero-number-text",
+                            "DetailedReplicationStatus": "Replicated",
                             "DiskSpace": "Green",
                             "FrontQueues": "Green",
                             "GroupSizeInUnits": 0,
                             "Guid": "1",
                             "HasUnreadableBlobs": false,
+                            "HasWhiteboardData": true,
                             "IncarnationGuid": "not-zero-number-text",
                             "InstanceGuid": "not-zero-number-text",
                             "Kind": "0",
@@ -15997,9 +16175,9 @@
                                 "Ring": 0,
                                 "VDisk": 0
                             },
-                            "VDiskRawUsage": 0,
+                            "VDiskRawUsage": "number",
                             "VDiskSlotId": 1003,
-                            "VDiskSlotUsage": 0,
+                            "VDiskSlotUsage": "number",
                             "VDiskState": "OK"
                         }
                     ]
@@ -16025,8 +16203,8 @@
                     "DiskSpaceUsage": "not-zero-number",
                     "MaxNormalizedOccupancy": "not-zero-number",
                     "MaxPDiskUsage": "not-zero-number",
-                    "MaxVDiskRawUsage": 0,
-                    "MaxVDiskSlotUsage": 0,
+                    "MaxVDiskRawUsage": "number",
+                    "MaxVDiskSlotUsage": "number",
                     "NetworkUtilization": "number",
                     "NetworkUtilizationMax": "number",
                     "NetworkUtilizationMin": "number",
@@ -16036,13 +16214,16 @@
                             "AvailableSize": "not-zero-number-text",
                             "Category": "0",
                             "ChangeTime": "not-zero-number-text",
+                            "DecommitStatus": "DECOMMIT_NONE",
                             "Device": "Green",
                             "EnforcedDynamicSlotSize": "not-zero-number-text",
                             "ExpectedSlotCount": 16,
                             "ExpectedSlotSize": "0",
                             "Guid": "1",
+                            "HasWhiteboardData": true,
                             "LogTotalSize": "not-zero-number-text",
                             "LogUsedSize": "not-zero-number-text",
+                            "MaintenanceStatus": "NO_REQUEST",
                             "NodeId": 1,
                             "NumActiveSlots": 5,
                             "PDiskCapacityAlert": "GREEN",
@@ -16053,6 +16234,7 @@
                             "SerialNumber": "",
                             "SlotSizeInUnits": 1,
                             "State": "Normal",
+                            "Status": "accepted-value",
                             "SystemSize": "not-zero-number-text",
                             "TotalSize": "not-zero-number-text"
                         }
@@ -16071,7 +16253,7 @@
                             "PingTimeUs": "text",
                             "ScopeId": {
                                 "X1": "72057594046678944",
-                                "X2": "36"
+                                "X2": "37"
                             },
                             "Utilization": "number"
                         },
@@ -16088,7 +16270,7 @@
                             "PingTimeUs": "text",
                             "ScopeId": {
                                 "X1": "72057594046678944",
-                                "X2": "37"
+                                "X2": "38"
                             },
                             "Utilization": "number"
                         }
@@ -16260,15 +16442,17 @@
                     "UptimeSeconds": "number",
                     "VDisks": [
                         {
-                            "AllocatedSize": "0",
+                            "AllocatedSize": "text",
                             "AvailableSize": "not-zero-number-text",
                             "CapacityAlert": "GREEN",
                             "ChangeTime": "not-zero-number-text",
+                            "DetailedReplicationStatus": "Replicated",
                             "DiskSpace": "Green",
                             "FrontQueues": "Green",
                             "GroupSizeInUnits": 0,
                             "Guid": "1",
                             "HasUnreadableBlobs": false,
+                            "HasWhiteboardData": true,
                             "IncarnationGuid": "not-zero-number-text",
                             "InstanceGuid": "not-zero-number-text",
                             "Kind": "0",
@@ -16294,21 +16478,23 @@
                                 "Ring": 0,
                                 "VDisk": 0
                             },
-                            "VDiskRawUsage": 0,
+                            "VDiskRawUsage": "number",
                             "VDiskSlotId": 0,
-                            "VDiskSlotUsage": 0,
+                            "VDiskSlotUsage": "number",
                             "VDiskState": "OK"
                         },
                         {
-                            "AllocatedSize": "0",
+                            "AllocatedSize": "text",
                             "AvailableSize": "not-zero-number-text",
                             "CapacityAlert": "GREEN",
                             "ChangeTime": "not-zero-number-text",
+                            "DetailedReplicationStatus": "Replicated",
                             "DiskSpace": "Green",
                             "FrontQueues": "Green",
                             "GroupSizeInUnits": 1,
                             "Guid": "1",
                             "HasUnreadableBlobs": false,
+                            "HasWhiteboardData": true,
                             "IncarnationGuid": "not-zero-number-text",
                             "InstanceGuid": "not-zero-number-text",
                             "Kind": "0",
@@ -16334,21 +16520,23 @@
                                 "Ring": 0,
                                 "VDisk": 0
                             },
-                            "VDiskRawUsage": 0,
+                            "VDiskRawUsage": "number",
                             "VDiskSlotId": 1000,
-                            "VDiskSlotUsage": 0,
+                            "VDiskSlotUsage": "number",
                             "VDiskState": "OK"
                         },
                         {
-                            "AllocatedSize": "0",
+                            "AllocatedSize": "text",
                             "AvailableSize": "not-zero-number-text",
                             "CapacityAlert": "GREEN",
                             "ChangeTime": "not-zero-number-text",
+                            "DetailedReplicationStatus": "Replicated",
                             "DiskSpace": "Green",
                             "FrontQueues": "Green",
                             "GroupSizeInUnits": 1,
                             "Guid": "1",
                             "HasUnreadableBlobs": false,
+                            "HasWhiteboardData": true,
                             "IncarnationGuid": "not-zero-number-text",
                             "InstanceGuid": "not-zero-number-text",
                             "Kind": "0",
@@ -16374,21 +16562,23 @@
                                 "Ring": 0,
                                 "VDisk": 0
                             },
-                            "VDiskRawUsage": 0,
+                            "VDiskRawUsage": "number",
                             "VDiskSlotId": 1001,
-                            "VDiskSlotUsage": 0,
+                            "VDiskSlotUsage": "number",
                             "VDiskState": "OK"
                         },
                         {
-                            "AllocatedSize": "0",
+                            "AllocatedSize": "text",
                             "AvailableSize": "not-zero-number-text",
                             "CapacityAlert": "GREEN",
                             "ChangeTime": "not-zero-number-text",
+                            "DetailedReplicationStatus": "Replicated",
                             "DiskSpace": "Green",
                             "FrontQueues": "Green",
                             "GroupSizeInUnits": 0,
                             "Guid": "1",
                             "HasUnreadableBlobs": false,
+                            "HasWhiteboardData": true,
                             "IncarnationGuid": "not-zero-number-text",
                             "InstanceGuid": "not-zero-number-text",
                             "Kind": "0",
@@ -16414,21 +16604,23 @@
                                 "Ring": 0,
                                 "VDisk": 0
                             },
-                            "VDiskRawUsage": 0,
+                            "VDiskRawUsage": "number",
                             "VDiskSlotId": 1002,
-                            "VDiskSlotUsage": 0,
+                            "VDiskSlotUsage": "number",
                             "VDiskState": "OK"
                         },
                         {
-                            "AllocatedSize": "0",
+                            "AllocatedSize": "text",
                             "AvailableSize": "not-zero-number-text",
                             "CapacityAlert": "GREEN",
                             "ChangeTime": "not-zero-number-text",
+                            "DetailedReplicationStatus": "Replicated",
                             "DiskSpace": "Green",
                             "FrontQueues": "Green",
                             "GroupSizeInUnits": 0,
                             "Guid": "1",
                             "HasUnreadableBlobs": false,
+                            "HasWhiteboardData": true,
                             "IncarnationGuid": "not-zero-number-text",
                             "InstanceGuid": "not-zero-number-text",
                             "Kind": "0",
@@ -16454,9 +16646,9 @@
                                 "Ring": 0,
                                 "VDisk": 0
                             },
-                            "VDiskRawUsage": 0,
+                            "VDiskRawUsage": "number",
                             "VDiskSlotId": 1003,
-                            "VDiskSlotUsage": 0,
+                            "VDiskSlotUsage": "number",
                             "VDiskState": "OK"
                         }
                     ]
@@ -18330,7 +18522,7 @@
                     "CoresTotal": "not-zero-number",
                     "CoresUsed": "not-zero-number",
                     "DatabaseQuotas": {},
-                    "Id": "36",
+                    "Id": "37",
                     "MemoryLimit": "not-zero-number-text",
                     "MemoryStats": {},
                     "Metrics": "not-empty-object",
@@ -18401,11 +18593,11 @@
                 {
                     "CoresUsed": "not-zero-number",
                     "DatabaseQuotas": {},
-                    "Id": "38",
+                    "Id": "39",
                     "Metrics": "not-empty-object",
                     "Name": "/Root/serverless_db",
                     "Owner": "root",
-                    "ResourceId": "37",
+                    "ResourceId": "38",
                     "State": "RUNNING",
                     "StateStats": [
                         {
@@ -18424,7 +18616,7 @@
                     "CoresTotal": "not-zero-number",
                     "CoresUsed": "not-zero-number",
                     "DatabaseQuotas": {},
-                    "Id": "37",
+                    "Id": "38",
                     "MemoryLimit": "not-zero-number-text",
                     "MemoryStats": {},
                     "Metrics": "not-empty-object",
@@ -18537,7 +18729,7 @@
                     "CoresTotal": "not-zero-number",
                     "CoresUsed": "not-zero-number",
                     "DatabaseQuotas": {},
-                    "Id": "36",
+                    "Id": "37",
                     "MemoryLimit": "not-zero-number-text",
                     "MemoryStats": {},
                     "Metrics": "not-empty-object",
@@ -18604,12 +18796,12 @@
                 {
                     "CoresUsed": "not-zero-number",
                     "DatabaseQuotas": {},
-                    "Id": "38",
+                    "Id": "39",
                     "Metrics": "not-empty-object",
                     "Name": "/Root/serverless_db",
                     "Overall": "Green",
                     "Owner": "root",
-                    "ResourceId": "37",
+                    "ResourceId": "38",
                     "State": "RUNNING",
                     "StateStats": [
                         {
@@ -18624,7 +18816,7 @@
                     "CoresTotal": "not-zero-number",
                     "CoresUsed": "not-zero-number",
                     "DatabaseQuotas": {},
-                    "Id": "37",
+                    "Id": "38",
                     "MemoryLimit": "not-zero-number-text",
                     "MemoryStats": {},
                     "Metrics": "not-empty-object",
@@ -18689,7 +18881,7 @@
         "ResponseTime": "not-zero-number-text",
         "VDiskStateInfo": [
             {
-                "AllocatedSize": "0",
+                "AllocatedSize": "text",
                 "AvailableSize": "not-zero-number-text",
                 "ChangeTime": "not-zero-number-text",
                 "DiskSpace": 1,
@@ -18724,7 +18916,7 @@
                 "VDiskState": 5
             },
             {
-                "AllocatedSize": "0",
+                "AllocatedSize": "text",
                 "AvailableSize": "not-zero-number-text",
                 "ChangeTime": "not-zero-number-text",
                 "DiskSpace": 1,
@@ -18759,7 +18951,7 @@
                 "VDiskState": 5
             },
             {
-                "AllocatedSize": "0",
+                "AllocatedSize": "text",
                 "AvailableSize": "not-zero-number-text",
                 "ChangeTime": "not-zero-number-text",
                 "DiskSpace": 1,
@@ -18794,7 +18986,7 @@
                 "VDiskState": 5
             },
             {
-                "AllocatedSize": "0",
+                "AllocatedSize": "text",
                 "AvailableSize": "not-zero-number-text",
                 "ChangeTime": "not-zero-number-text",
                 "DiskSpace": 1,
@@ -18829,7 +19021,7 @@
                 "VDiskState": 5
             },
             {
-                "AllocatedSize": "0",
+                "AllocatedSize": "text",
                 "AvailableSize": "not-zero-number-text",
                 "ChangeTime": "not-zero-number-text",
                 "DiskSpace": 1,

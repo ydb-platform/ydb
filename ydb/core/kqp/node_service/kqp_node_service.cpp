@@ -4,8 +4,8 @@
 
 #include <ydb/core/actorlib_impl/long_timer.h>
 #include <ydb/core/base/feature_flags.h>
-#include <ydb/core/cms/console/configs_dispatcher.h>
-#include <ydb/core/cms/console/console.h>
+#include <ydb/core/cms/console/events/configs_dispatcher.h>
+#include <ydb/core/cms/console/events/console.h>
 #include <ydb/core/protos/tx_datashard.pb.h>
 #include <ydb/core/mon/mon.h>
 
@@ -38,8 +38,9 @@ using namespace NActors;
 
 namespace {
 
-// Min interval between stats send from scan/compute actor to executor
-constexpr TDuration MinStatInterval = TDuration::MilliSeconds(20);
+// Min interval between stats send from scan/compute actor to executor. A report walks all the channels of the task,
+// and a busy compute actor with hundreds of channels paid for it on every 20 ms
+constexpr TDuration MinStatInterval = TDuration::MilliSeconds(200);
 // Max interval in case of no activity
 constexpr TDuration MaxStatInterval = TDuration::Seconds(1);
 
@@ -65,6 +66,7 @@ public:
         , FederatedQuerySetup(federatedQuerySetup)
     {
         CaFactory_->AccountDefaultPoolInScheduler.store(config.GetComputeSchedulerSettings().GetAccountDefaultPool());
+        CaFactory_->EnableTaskAwareMemoryAvailability.store(config.GetEnableTaskAwareMemoryAvailability());
         EnableSmallComputeMemoryAllocations = config.GetEnableSmallComputeMemoryAllocations();
         EnableChannelMemoryTracking = config.GetEnableChannelMemoryTracking();
         if (config.HasIteratorReadsRetrySettings()) {
@@ -73,9 +75,7 @@ public:
         if (config.HasIteratorReadQuotaSettings()) {
             SetIteratorReadsQuotaSettings(config.GetIteratorReadQuotaSettings());
         }
-        if (config.HasWriteActorSettings()) {
-            SetWriteActorSettings(config.GetWriteActorSettings());
-        }
+        ApplyWriteActorSettings(config);
     }
 
     void Bootstrap() {
@@ -146,7 +146,8 @@ private:
     }
 
     void HandleWork(TEvKqpNode::TEvStartKqpTasksRequest::TPtr ev) {
-        NWilson::TSpan sendTasksSpan(TWilsonKqp::KqpNodeSendTasks, NWilson::TTraceId(ev->TraceId), "KqpNode.SendTasks", NWilson::EFlags::AUTO_END);
+        NWilson::TSpan sendTasksSpan(TWilsonKqp::KqpNodeSendTasks, NWilson::TTraceId(ev->TraceId), "Dispatch tasks", NWilson::EFlags::AUTO_END);
+        sendTasksSpan.Attribute("ydb.actor.type", TString("TKqpNodeService"));
 
         const auto executerId = ev->Sender;
 
@@ -302,6 +303,7 @@ private:
                 {"config", Config.DebugString()});
         }
 
+        CaFactory_->EnableTaskAwareMemoryAvailability.store(event.GetConfig().GetTableServiceConfig().GetEnableTaskAwareMemoryAvailability());
         EnableSmallComputeMemoryAllocations = event.GetConfig().GetTableServiceConfig().GetEnableSmallComputeMemoryAllocations();
         EnableChannelMemoryTracking = event.GetConfig().GetTableServiceConfig().GetEnableChannelMemoryTracking();
 
@@ -313,9 +315,7 @@ private:
             SetIteratorReadsQuotaSettings(event.GetConfig().GetTableServiceConfig().GetIteratorReadQuotaSettings());
         }
 
-        if (event.GetConfig().GetTableServiceConfig().HasWriteActorSettings()) {
-            SetWriteActorSettings(event.GetConfig().GetTableServiceConfig().GetWriteActorSettings());
-        }
+        ApplyWriteActorSettings(event.GetConfig().GetTableServiceConfig());
 
         auto responseEv = MakeHolder<NConsole::TEvConsole::TEvConfigNotificationResponse>(event);
         Send(ev->Sender, responseEv.Release(), IEventHandle::FlagTrackDelivery, ev->Cookie);
@@ -347,11 +347,33 @@ private:
         SetReadIteratorBackoffSettings(ptr);
     }
 
+    void ApplyWriteActorSettings(const NKikimrConfig::TTableServiceConfig& config) {
+        if (config.HasWriteActorSettings()) {
+            SetWriteActorSettings(config.GetWriteActorSettings());
+        } else {
+            // Removing the section restores the native retry delays and disables the payload limit.
+            NKqp::SetWriteActorSettings(MakeIntrusive<TWriteActorSettings>());
+        }
+    }
+
     void SetWriteActorSettings(const NKikimrConfig::TTableServiceConfig::TWriteActorSettings& settings) {
         auto ptr = MakeIntrusive<NKikimr::NKqp::TWriteActorSettings>();
 
         ptr->InFlightMemoryLimitPerActorBytes = settings.GetInFlightMemoryLimitPerActorBytes();
-        ptr->ColumnShardMaxOperationBytes = settings.GetColumnShardMaxOperationBytes();
+
+        ptr->EnableDataShardWritePayloadLimit = settings.GetEnableDataShardWritePayloadLimit();
+        ptr->DataShardMaxWritePayloadBytes = settings.GetDataShardMaxWritePayloadBytes();
+
+        ui64 configuredMaxOperationBytes = settings.GetColumnShardMaxOperationBytes();
+        if (configuredMaxOperationBytes < 1_MB || configuredMaxOperationBytes > 1_GB) {
+            auto defaultValue = NKikimrConfig::TTableServiceConfig::TWriteActorSettings::default_instance().GetColumnShardMaxOperationBytes();
+            YDB_LOG_ERROR("ColumnShardMaxOperationBytes is outside the allowed range [1 MB, 1 GB]; using the default",
+                {"marker", "KQPNS"},
+                {"configuredBytes", configuredMaxOperationBytes},
+                {"defaultBytes", defaultValue});
+            configuredMaxOperationBytes = defaultValue;
+        }
+        ptr->ColumnShardMaxOperationBytes = configuredMaxOperationBytes;
 
         ptr->StartRetryDelay = TDuration::MilliSeconds(settings.GetStartRetryDelayMs());
         ptr->MaxRetryDelay = TDuration::MilliSeconds(settings.GetMaxRetryDelayMs());

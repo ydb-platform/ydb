@@ -36,7 +36,7 @@ private:
 
     void Handle(TEvExecuteSkipLevelTest::TPtr ev) {
         ev->Get()->Action();
-        Send(ReplyTo, new TEvSkipLevelTestExecuted());
+        Send(ReplyTo, NActors::NewEvent<TEvSkipLevelTestExecuted>());
         PassAway();
     }
 
@@ -62,9 +62,9 @@ void RunInActorContext(const std::function<void()>& action) {
     const NActors::TActorId edge = runtime.AllocateEdgeActor();
     const NActors::TActorId executor = runtime.Register(new TSkipLevelTestExecutor(edge));
 
-    auto* request = new TEvExecuteSkipLevelTest();
+    auto* request = NActors::NewEvent<TEvExecuteSkipLevelTest>();
     request->Action = action;
-    runtime.Send(new IEventHandle(executor, edge, request));
+    runtime.Send(IEventHandle::Create(executor, edge, request));
 
     TAutoPtr<IEventHandle> handle;
     runtime.GrabEdgeEventRethrow<TEvSkipLevelTestExecuted>(handle);

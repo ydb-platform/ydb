@@ -127,7 +127,7 @@ public:
         Requests.emplace(chunk.RequestCookie, TRequestInfo{key, chunkIndex});
 
         // Every chunk carries the same PerGenerationCounter: only the barrier-bearing command is sequence-checked.
-        auto ev = std::make_unique<TEvBlobStorage::TEvCollectGarbage>(TabletInfo->TabletID, RecordGeneration,
+        auto ev = NActors::MakeEventUnique<TEvBlobStorage::TEvCollectGarbage>(TabletInfo->TabletID, RecordGeneration,
             PerGenerationCounter, channel, advanceBarrier, CollectOperation->Header.CollectGeneration,
             CollectOperation->Header.CollectStep, MakeChunk(info.Keep, keepOffset, keepCount),
             MakeChunk(info.DoNotKeep, doNotKeepOffset, doNotKeepCount), TInstant::Max(), true,
@@ -194,7 +194,7 @@ public:
         } else if (++chunk.TryCounter < CollectorMaxErrors) {
             // Keep the mapping until this chunk's timer fires, then assign the retry a fresh cookie.
             TActivationContext::Schedule(TActivationContext::Monotonic() + chunk.BackoffTimer.Next(),
-                new IEventHandle(TEvents::TSystem::Wakeup, 0, SelfId(), {}, nullptr, ev->Cookie));
+                IEventHandle::Create(TEvents::TSystem::Wakeup, 0, SelfId(), {}, nullptr, ev->Cookie));
         } else {
             HandleErrorAndDie();
         }
@@ -204,7 +204,7 @@ public:
         YDB_LOG_DEBUG("Collector send CompleteGC",
             {"marker", "KVC19"},
             {"tabletId", TabletInfo->TabletID});
-        Send(KeyValueActorId, new TEvKeyValue::TEvCompleteGC(false));
+        Send(KeyValueActorId, NActors::NewEvent<TEvKeyValue::TEvCompleteGC>(false));
         PassAway();
     }
 

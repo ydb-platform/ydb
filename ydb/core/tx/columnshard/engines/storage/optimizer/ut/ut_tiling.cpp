@@ -133,7 +133,7 @@ private:
 
     void Handle(TEvExecuteTilingTest::TPtr ev) {
         ev->Get()->Action();
-        Send(ReplyTo, new TEvTilingTestExecuted());
+        Send(ReplyTo, NActors::NewEvent<TEvTilingTestExecuted>());
         PassAway();
     }
 
@@ -159,9 +159,9 @@ void RunInActorContext(const std::function<void()>& action) {
     const NActors::TActorId edge = runtime.AllocateEdgeActor();
     const NActors::TActorId executor = runtime.Register(new TTilingTestExecutor(edge));
 
-    auto* request = new TEvExecuteTilingTest();
+    auto* request = NActors::NewEvent<TEvExecuteTilingTest>();
     request->Action = action;
-    runtime.Send(new IEventHandle(executor, edge, request));
+    runtime.Send(IEventHandle::Create(executor, edge, request));
 
     TAutoPtr<IEventHandle> handle;
     runtime.GrabEdgeEventRethrow<TEvTilingTestExecuted>(handle);

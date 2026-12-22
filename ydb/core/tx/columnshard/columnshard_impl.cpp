@@ -677,8 +677,8 @@ void TColumnShard::StartCompactionDataFetching(const std::shared_ptr<NOlap::NCom
         NOlap::NBlobOperations::EConsumer::GENERAL_COMPACTION, indexChanges->GetTaskIdentifier(), processGuard, TabletID());
     auto env = std::make_shared<NOlap::NDataFetcher::TEnvironment>(DataAccessorsManager.GetObjectPtrVerified(), StoragesManager);
     const bool needBlobs = indexChanges->NeedConstruction();
-    std::shared_ptr<NOlap::NDataFetcher::IFetchCallback> executor = std::make_shared<TCompactionExecutor>(TabletID(), SelfId(), indexChanges,
-        actualIndexInfo, Counters.GetIndexationCounters(), TabletActivityImpl, needBlobs);
+    std::shared_ptr<NOlap::NDataFetcher::IFetchCallback> executor = std::make_shared<TCompactionExecutor>(
+        TabletID(), SelfId(), indexChanges, actualIndexInfo, Counters.GetIndexationCounters(), TabletActivityImpl, needBlobs);
     if (needBlobs) {
         NOlap::NDataFetcher::TPortionsDataFetcher::StartFullPortionsFetching(
             std::move(rInput), std::move(executor), env, NConveyorComposite::ESpecialTaskCategory::Compaction);
@@ -1188,7 +1188,7 @@ void TColumnShard::Handle(TEvDataShard::TEvCompactTable::TPtr& ev, const TActorC
         }
         ForcedCompactionActualizeSchema = cascade;
         ++ForcedCompactionOperation;
-        ForcedCompactionSnapshot = GetOutdatedSnapshot();
+        ForcedCompactionSnapshot = NOlap::TSnapshot::MaxForPlanStep(SnapshotOrdering.GetMaxObservedStep());
     }
     // a planner with a forced mode (tiling-s) starts it for a new operation and ignores a retry
     if (ForcedCompactionSnapshot) {

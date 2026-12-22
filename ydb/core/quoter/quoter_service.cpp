@@ -22,7 +22,10 @@ constexpr double TICK_RATE_EPSILON = 0.0000000001;
 
 static_assert(EventSpaceBegin(NKikimr::TKikimrEvents::ES_QUOTA) == EventSpaceBegin(NKikimr::TEvQuota::ES_QUOTA), "quoter event ids mismatch");
 
-NMonitoring::IHistogramCollectorPtr GetLatencyHistogramBuckets() {
+NMonitoring::IHistogramCollectorPtr GetLatencyHistogramBuckets(bool compact) {
+    if (compact) {
+        return NMonitoring::ExplicitHistogram({0, 20, 50, 100, 500, 1000, 2000, 5000, 10000, 30000, 50000});
+    }
     return NMonitoring::ExplicitHistogram({0, 1, 2, 5, 10, 20, 50, 100, 500, 1000, 2000, 5000, 10000, 30000, 50000});
 }
 

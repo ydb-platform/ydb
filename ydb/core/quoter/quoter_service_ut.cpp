@@ -9,6 +9,7 @@
 #include <ydb/core/tx/scheme_cache/scheme_cache.h>
 #include <ydb/core/base/path.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
+#include <ydb/library/testlib/helpers.h>
 #include <ydb/public/api/protos/ydb_status_codes.pb.h>
 #include <ydb/library/ydb_issue/proto/issue_id.pb.h>
 
@@ -21,6 +22,42 @@ namespace NKikimr {
 using namespace Tests;
 
 Y_UNIT_TEST_SUITE(TQuoterServiceTest) {
+    Y_UNIT_TEST_TWIN(ResourceLatencyBuckets, Compact) {
+        TServerSettings serverSettings(0);
+        serverSettings.SetUseRealThreads(false);
+        if constexpr (Compact) {
+            serverSettings.FeatureFlags.SetEnableCompactQuoterResourceHistograms(true);
+        }
+        TServer server(serverSettings, true);
+        auto* runtime = server.GetRuntime();
+
+        using TLeaf = TEvQuota::TResourceLeaf;
+        runtime->Send(new IEventHandle(MakeQuoterServiceID(), runtime->AllocateEdgeActor(),
+            new TEvQuota::TEvRequest(TEvQuota::EResourceOperator::And, {
+                TLeaf(TLeaf::QuoterSystem, TLeaf::MakeTaggedRateRes(1, 1000), 1)
+            }, TDuration::Max())));
+        auto reply = runtime->GrabEdgeEvent<TEvQuota::TEvClearance>();
+        UNIT_ASSERT(reply->Result == TEvQuota::TEvClearance::EResult::Success);
+
+        const NMonitoring::TBucketBounds full = {
+            0, 1, 2, 5, 10, 20, 50, 100, 500, 1000, 2000, 5000, 10000, 30000, 50000, NMonitoring::HISTOGRAM_INF_BOUND};
+        const NMonitoring::TBucketBounds compact = {
+            0, 20, 50, 100, 500, 1000, 2000, 5000, 10000, 30000, 50000, NMonitoring::HISTOGRAM_INF_BOUND};
+        auto checkBounds = [](const NMonitoring::THistogramPtr& histogram, const NMonitoring::TBucketBounds& expected) {
+            UNIT_ASSERT(histogram);
+            auto snapshot = histogram->Snapshot();
+            UNIT_ASSERT_VALUES_EQUAL(snapshot->Count(), expected.size());
+            for (ui32 i = 0; i < snapshot->Count(); ++i) {
+                UNIT_ASSERT_VALUES_EQUAL(snapshot->UpperBound(i), expected[i]);
+            }
+        };
+        auto service = runtime->GetAppData().Counters->GetSubgroup("counters", "quoter_service");
+        auto resource = service->GetSubgroup("quoter", "__StaticRatedQuoter")->GetSubgroup("resource", "__StaticRatedResource");
+        checkBounds(service->FindHistogram("RequestLatencyMs"), full);
+        checkBounds(resource->FindHistogram("RequestQueueTimeMs"), Compact ? compact : full);
+        checkBounds(resource->FindHistogram("RequestTimeMs"), Compact ? compact : full);
+    }
+
     Y_UNIT_TEST(StaticRateLimiter) {
         TServerSettings serverSettings(0);
         TServer server = TServer(serverSettings, true);

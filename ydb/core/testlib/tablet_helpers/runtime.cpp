@@ -464,9 +464,12 @@ namespace NKikimr {
     }
 
     void ForwardToTablet(TTestActorRuntime &runtime, ui64 tabletId, const TActorId& sender, IEventBase *ev, ui32 nodeIndex, bool sysTablet) {
-        runtime.Send(IEventHandle::Create(MakeTabletResolverID(), sender,
-            NActors::NewEvent<TEvTabletResolver::TEvForward>(tabletId, IEventHandle::Create(TActorId(), sender, ev), TEvTabletResolver::TEvForward::TResolveFlags{},
-                sysTablet ? TEvTabletResolver::TEvForward::EActor::SysTablet : TEvTabletResolver::TEvForward::EActor::Tablet)), nodeIndex);
+        auto payload = IEventHandle::CreateUnique(TActorId(), sender, ev);
+        auto forward = NActors::MakeEventUnique<TEvTabletResolver::TEvForward>(tabletId, nullptr,
+            TEvTabletResolver::TEvForward::TResolveFlags{},
+            sysTablet ? TEvTabletResolver::TEvForward::EActor::SysTablet : TEvTabletResolver::TEvForward::EActor::Tablet);
+        forward->Ev.Reset(payload.release());
+        runtime.Send(IEventHandle::Create(MakeTabletResolverID(), sender, forward.release()), nodeIndex);
     }
 
     void InvalidateTabletResolverCache(TTestActorRuntime &runtime, ui64 tabletId, ui32 nodeIndex) {

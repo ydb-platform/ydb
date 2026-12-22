@@ -83,7 +83,7 @@ namespace NKikimr {
 
         void Handle(TEvMediatorTimecast::TEvRegisterTablet::TPtr& ev) {
             const ui64 tabletId = ev->Get()->TabletId;
-            Send(ev->Sender, NActors::NewEvent<TEvMediatorTimecast::TEvRegisterTabletResult>(tabletId, new TMediatorTimecastEntry(Step, Step)));
+            Send(ev->Sender, NActors::NewEvent<TEvMediatorTimecast::TEvRegisterTabletResult>(tabletId, MakeIntrusive<TMediatorTimecastEntry>(Step, Step)));
         }
 
         void Handle(TEvMediatorTimecast::TEvUpdate::TPtr& ev) {

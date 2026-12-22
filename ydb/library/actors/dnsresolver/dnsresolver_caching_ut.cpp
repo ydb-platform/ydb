@@ -156,7 +156,7 @@ Y_UNIT_TEST_SUITE(CachingDnsResolver) {
 
     private:
         void SendReply(const TActorId& sender, ui64 cookie, TMockReply&& reply) {
-            auto res = THolder<TEvDns::TEvGetHostByNameResult>(NActors::NewEvent<TEvDns::TEvGetHostByNameResult>());
+            auto res = THolder(NActors::NewEvent<TEvDns::TEvGetHostByNameResult>());
             res->Status = reply.Status;
             if (res->Status != 0) {
                 res->ErrorText = ares_strerror(res->Status);

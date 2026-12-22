@@ -1086,12 +1086,12 @@ Y_UNIT_TEST(ReclaimUsesRealSharedCachePassiveBytesOnNextTick) {
         GetServiceCounters(fixture.CountersRoot, "tablets")->GetSubgroup("type", "S_CACHE"));
 
     const auto reader = runtime.AllocateEdgeActor();
-    auto saved = THolder<TEvSaveCompactedPages>(NActors::NewEvent<TEvSaveCompactedPages>(collection));
+    auto saved = NActors::MakeEventUnique<TEvSaveCompactedPages>(collection);
     auto page = MakeIntrusive<TPage>(
         location.Offset, location.Size, location.Type, location.Crc32, nullptr);
     page->ProvideBody(TSharedData::Copy(body.data(), body.size()));
     saved->Pages.push_back(std::move(page));
-    runtime.Send(IEventHandle::Create(cacheActor, reader, saved.Release()));
+    runtime.Send(IEventHandle::Create(cacheActor, reader, saved.release()));
     runtime.Send(IEventHandle::Create(
         cacheActor, reader,
         NActors::NewEvent<TEvRequest>(NTabletFlatExecutor::NBlockIO::EPriority::Fast, collection, TVector<NKikimr::NTable::NPage::TPageLocation>{ location })));

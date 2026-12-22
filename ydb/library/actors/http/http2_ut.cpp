@@ -1231,7 +1231,7 @@ Y_UNIT_TEST_SUITE(Http2Integration) {
         NActors::IActor* proxy = NHttp::CreateHttpProxy();
         NActors::TActorId proxyId = actorSystem.Register(proxy);
 
-        THolder<NHttp::TEvHttpProxy::TEvAddListeningPort> add = THolder<NHttp::TEvHttpProxy::TEvAddListeningPort>(NActors::NewEvent<NHttp::TEvHttpProxy::TEvAddListeningPort>(port));
+        THolder<NHttp::TEvHttpProxy::TEvAddListeningPort> add = THolder(NActors::NewEvent<NHttp::TEvHttpProxy::TEvAddListeningPort>(port));
         add->AllowHttp2 = true;
         actorSystem.Send(NActors::IEventHandle::Create(proxyId, actorSystem.AllocateEdgeActor(), add.Release()), 0, true);
         actorSystem.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvConfirmListen>(handle);
@@ -1384,7 +1384,7 @@ Y_UNIT_TEST_SUITE(Http2Integration) {
         NActors::IActor* proxy = NHttp::CreateHttpProxy();
         NActors::TActorId proxyId = actorSystem.Register(proxy);
 
-        THolder<NHttp::TEvHttpProxy::TEvAddListeningPort> add = THolder<NHttp::TEvHttpProxy::TEvAddListeningPort>(NActors::NewEvent<NHttp::TEvHttpProxy::TEvAddListeningPort>(port));
+        THolder<NHttp::TEvHttpProxy::TEvAddListeningPort> add = THolder(NActors::NewEvent<NHttp::TEvHttpProxy::TEvAddListeningPort>(port));
         add->AllowHttp2 = true;
         actorSystem.Send(NActors::IEventHandle::Create(proxyId, actorSystem.AllocateEdgeActor(), add.Release()), 0, true);
         actorSystem.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvConfirmListen>(handle);
@@ -3332,7 +3332,7 @@ Y_UNIT_TEST_SUITE(Http2OutgoingIntegration) {
         NActors::TActorId proxyId = actorSystem.Register(proxy);
 
         // Start a server with AllowHttp2 = true
-        THolder<NHttp::TEvHttpProxy::TEvAddListeningPort> add = THolder<NHttp::TEvHttpProxy::TEvAddListeningPort>(NActors::NewEvent<NHttp::TEvHttpProxy::TEvAddListeningPort>(port));
+        THolder<NHttp::TEvHttpProxy::TEvAddListeningPort> add = THolder(NActors::NewEvent<NHttp::TEvHttpProxy::TEvAddListeningPort>(port));
         add->AllowHttp2 = true;
         actorSystem.Send(NActors::IEventHandle::Create(proxyId, actorSystem.AllocateEdgeActor(), add.Release()), 0, true);
         actorSystem.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvConfirmListen>(handle);
@@ -3380,7 +3380,7 @@ Y_UNIT_TEST_SUITE(Http2OutgoingIntegration) {
         NActors::TActorId proxyId = actorSystem.Register(proxy);
 
         // Server with AllowHttp2 = true (supports both)
-        THolder<NHttp::TEvHttpProxy::TEvAddListeningPort> add = THolder<NHttp::TEvHttpProxy::TEvAddListeningPort>(NActors::NewEvent<NHttp::TEvHttpProxy::TEvAddListeningPort>(port));
+        THolder<NHttp::TEvHttpProxy::TEvAddListeningPort> add = THolder(NActors::NewEvent<NHttp::TEvHttpProxy::TEvAddListeningPort>(port));
         add->AllowHttp2 = true;
         actorSystem.Send(NActors::IEventHandle::Create(proxyId, actorSystem.AllocateEdgeActor(), add.Release()), 0, true);
         actorSystem.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvConfirmListen>(handle);

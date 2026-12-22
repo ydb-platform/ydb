@@ -1138,7 +1138,7 @@ CRA/5XcX13GJwHHj6LCoc3sL7mt8qV9HKY2AOZ88mpObzISZxgPpdKCfjsrdm63V
         NActors::IActor* proxy = NHttp::CreateHttpProxy();
         NActors::TActorId proxyId = actorSystem.Register(proxy);
 
-        THolder<NHttp::TEvHttpProxy::TEvAddListeningPort> add = THolder<NHttp::TEvHttpProxy::TEvAddListeningPort>(NActors::NewEvent<NHttp::TEvHttpProxy::TEvAddListeningPort>(port));
+        THolder<NHttp::TEvHttpProxy::TEvAddListeningPort> add = THolder(NActors::NewEvent<NHttp::TEvHttpProxy::TEvAddListeningPort>(port));
         ///////// https configuration
         add->Secure = true;
         add->CertificateFile = certificateFile.Name();
@@ -2130,7 +2130,7 @@ Y_UNIT_TEST_SUITE(THttpProxyWithMTls) {
             ProxyId = ActorSystem.Register(proxy);
 
             Port = PortManager.GetTcpPort();
-            THolder<NHttp::TEvHttpProxy::TEvAddListeningPort> add = THolder<NHttp::TEvHttpProxy::TEvAddListeningPort>(NActors::NewEvent<NHttp::TEvHttpProxy::TEvAddListeningPort>(Port));
+            THolder<NHttp::TEvHttpProxy::TEvAddListeningPort> add = THolder(NActors::NewEvent<NHttp::TEvHttpProxy::TEvAddListeningPort>(Port));
             if (secureConnection) {
                 add->Secure = true;
                 add->CertificateFile = ServerCertFile.Name();

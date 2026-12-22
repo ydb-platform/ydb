@@ -151,7 +151,7 @@ Y_UNIT_TEST_SUITE(HttpProxyTlsInitialization) {
         TIpPort port = portManager.GetTcpPort();
 
         TSimulatedProxy proxy;
-        THolder<NHttp::TEvHttpProxy::TEvAddListeningPort> add = THolder<NHttp::TEvHttpProxy::TEvAddListeningPort>(NActors::NewEvent<NHttp::TEvHttpProxy::TEvAddListeningPort>(port));
+        THolder<NHttp::TEvHttpProxy::TEvAddListeningPort> add = THolder(NActors::NewEvent<NHttp::TEvHttpProxy::TEvAddListeningPort>(port));
         add->Secure = true;
         add->SslCertificatePem = MALFORMED_PEM;
         proxy.AddListeningPort(std::move(add));
@@ -175,7 +175,7 @@ Y_UNIT_TEST_SUITE(HttpProxyTlsInitialization) {
         TIpPort port = portManager.GetTcpPort();
 
         TSimulatedProxy proxy;
-        THolder<NHttp::TEvHttpProxy::TEvAddListeningPort> add = THolder<NHttp::TEvHttpProxy::TEvAddListeningPort>(NActors::NewEvent<NHttp::TEvHttpProxy::TEvAddListeningPort>(port));
+        THolder<NHttp::TEvHttpProxy::TEvAddListeningPort> add = THolder(NActors::NewEvent<NHttp::TEvHttpProxy::TEvAddListeningPort>(port));
         add->Secure = true;
         add->CertificateFile = certificateFile.Name();
         add->PrivateKeyFile = certificateFile.Name();
@@ -198,7 +198,7 @@ Y_UNIT_TEST_SUITE(HttpProxyTlsInitialization) {
         TIpPort port = portManager.GetTcpPort();
 
         TSimulatedProxy proxy;
-        THolder<NHttp::TEvHttpProxy::TEvAddListeningPort> add = THolder<NHttp::TEvHttpProxy::TEvAddListeningPort>(NActors::NewEvent<NHttp::TEvHttpProxy::TEvAddListeningPort>(port));
+        THolder<NHttp::TEvHttpProxy::TEvAddListeningPort> add = THolder(NActors::NewEvent<NHttp::TEvHttpProxy::TEvAddListeningPort>(port));
         add->Secure = true;
         add->CertificateFile = certificateFile.Name();
         add->PrivateKeyFile = privateKeyFile.Name();
@@ -215,7 +215,7 @@ Y_UNIT_TEST_SUITE(HttpProxyTlsInitialization) {
         TIpPort port = portManager.GetTcpPort();
 
         TSimulatedProxy proxy;
-        THolder<NHttp::TEvHttpProxy::TEvAddListeningPort> add = THolder<NHttp::TEvHttpProxy::TEvAddListeningPort>(NActors::NewEvent<NHttp::TEvHttpProxy::TEvAddListeningPort>(port));
+        THolder<NHttp::TEvHttpProxy::TEvAddListeningPort> add = THolder(NActors::NewEvent<NHttp::TEvHttpProxy::TEvAddListeningPort>(port));
         add->Secure = true;
         add->SslCertificatePem = TString(server.Certificate) + EC_PRIVATE_KEY_PEM;
         proxy.AddListeningPort(std::move(add));
@@ -235,7 +235,7 @@ Y_UNIT_TEST_SUITE(HttpProxyTlsInitialization) {
         TIpPort port = portManager.GetTcpPort();
 
         TSimulatedProxy proxy;
-        THolder<NHttp::TEvHttpProxy::TEvAddListeningPort> add = THolder<NHttp::TEvHttpProxy::TEvAddListeningPort>(NActors::NewEvent<NHttp::TEvHttpProxy::TEvAddListeningPort>(port));
+        THolder<NHttp::TEvHttpProxy::TEvAddListeningPort> add = THolder(NActors::NewEvent<NHttp::TEvHttpProxy::TEvAddListeningPort>(port));
         add->Secure = true;
         add->CertificateFile = certificateFile.Name();
         add->PrivateKeyFile = privateKeyFile.Name();
@@ -251,7 +251,7 @@ Y_UNIT_TEST_SUITE(HttpProxyTlsInitialization) {
         runtime.Initialize();
 
         NActors::TActorId proxyId = runtime.Register(NHttp::CreateHttpProxy());
-        THolder<NHttp::TEvHttpProxy::TEvAddListeningPort> add = THolder<NHttp::TEvHttpProxy::TEvAddListeningPort>(NActors::NewEvent<NHttp::TEvHttpProxy::TEvAddListeningPort>(port));
+        THolder<NHttp::TEvHttpProxy::TEvAddListeningPort> add = THolder(NActors::NewEvent<NHttp::TEvHttpProxy::TEvAddListeningPort>(port));
         add->Secure = true;
         add->SslCertificatePem = GenerateServerPem();
         runtime.Send(NActors::IEventHandle::Create(proxyId, runtime.AllocateEdgeActor(), add.Release()), 0, true);
@@ -272,7 +272,7 @@ Y_UNIT_TEST_SUITE(HttpProxyTlsInitialization) {
             "The prebound socket must be listening before the acceptor sees it");
 
         TSimulatedProxy proxy;
-        THolder<NHttp::TEvHttpProxy::TEvAddListeningPort> add = THolder<NHttp::TEvHttpProxy::TEvAddListeningPort>(NActors::NewEvent<NHttp::TEvHttpProxy::TEvAddListeningPort>(port));
+        THolder<NHttp::TEvHttpProxy::TEvAddListeningPort> add = THolder(NActors::NewEvent<NHttp::TEvHttpProxy::TEvAddListeningPort>(port));
         add->Secure = true;
         add->SslCertificatePem = MALFORMED_PEM;
         add->PreboundSocket = socket;
@@ -298,7 +298,7 @@ Y_UNIT_TEST_SUITE(HttpProxyTlsInitialization) {
         runtime.Initialize();
 
         NActors::TActorId proxyId = runtime.Register(NHttp::CreateHttpProxy());
-        THolder<NHttp::TEvHttpProxy::TEvAddListeningPort> add = THolder<NHttp::TEvHttpProxy::TEvAddListeningPort>(NActors::NewEvent<NHttp::TEvHttpProxy::TEvAddListeningPort>(port));
+        THolder<NHttp::TEvHttpProxy::TEvAddListeningPort> add = THolder(NActors::NewEvent<NHttp::TEvHttpProxy::TEvAddListeningPort>(port));
         add->Secure = true;
         add->SslCertificatePem = GenerateServerPem();
         runtime.Send(NActors::IEventHandle::Create(proxyId, runtime.AllocateEdgeActor(), add.Release()), 0, true);

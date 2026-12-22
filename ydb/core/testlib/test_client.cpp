@@ -2982,7 +2982,7 @@ namespace Tests {
         runtime->Send(IEventHandle::Create(
             MakeSchemeCacheID(),
             sender,
-            NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySet>(request.Release())),
+            NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySet>(TAutoPtr(request.Release()))),
             nodeIdx);
         auto ev = runtime->GrabEdgeEvent<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(sender);
         Y_ABORT_UNLESS(ev);

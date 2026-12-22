@@ -1,6 +1,7 @@
 #include "schemeshard__op_traits.h"
 #include "schemeshard__operation_common.h"
 #include "schemeshard__operation_part.h"
+#include "schemeshard_generated_column_utils.h"
 #include "schemeshard_impl.h"
 
 #include <ydb/core/base/kmeans_clusters.h>
@@ -9,7 +10,6 @@
 #include <ydb/core/mind/hive/hive.h>
 #include <ydb/core/protos/datashard_config.pb.h>
 #include <ydb/core/protos/flat_scheme_op.pb.h>
-#include <ydb/core/protos/generated_column.pb.h>
 #include <ydb/core/scheme/scheme_tabledefs.h>  // for IsAllowedKeyType
 
 #include <util/generic/algorithm.h>
@@ -28,54 +28,6 @@ void PrepareScheme(NKikimrSchemeOp::TTableDescription& schema) {
         col.ClearId();
     }
     schema.ClearKeyColumnIds();
-}
-
-bool CheckColumnConstraints(const NKikimrSchemeOp::TTableDescription& desc, TString& errMsg) {
-    THashSet<TString> keyColumns(desc.GetKeyColumnNames().begin(), desc.GetKeyColumnNames().end());
-    THashSet<TString> sequenceColumns;
-    for (const auto& column : desc.GetColumns()) {
-        if (column.HasDefaultFromSequence()) {
-            sequenceColumns.insert(column.GetName());
-        }
-    }
-
-    for (const auto& column : desc.GetColumns()) {
-        if (const auto& expression = column.GetDefaultFromExpression();
-            column.HasDefaultFromExpression() && expression.GetStored() && !expression.GetWritable())
-        {
-            for (const auto& dependency : expression.GetDependencyColumnNames()) {
-                if (sequenceColumns.contains(dependency)) {
-                    errMsg = TStringBuilder() << "STORED generated column '" << column.GetName()
-                        << "' cannot depend on Serial column '" << dependency << "'";
-                    return false;
-                }
-            }
-        }
-
-        const auto& type = column.GetType();
-        if (type == "Uuid") {
-            if (!AppData()->FeatureFlags.GetEnableUuidAsPrimaryKey() && keyColumns.contains(column.GetName())) {
-                errMsg = TStringBuilder() << "Uuid as primary key is forbiden by configuration: " << column.GetName();
-                return false;
-            }
-        }
-
-        if (column.GetNotNull()) {
-            bool isPrimaryKey = keyColumns.contains(column.GetName());
-
-            if (isPrimaryKey && !AppData()->FeatureFlags.GetEnableNotNullColumns()) {
-                errMsg = TStringBuilder() << "It is not allowed to create not null pk: " << column.GetName();
-                return false;
-            }
-
-            if (!isPrimaryKey && !AppData()->FeatureFlags.GetEnableNotNullDataColumns()) {
-                errMsg = TStringBuilder() << "It is not allowed to create not null data column: " << column.GetName();
-                return false;
-            }
-        }
-    }
-
-    return true;
 }
 
 bool InitPartitioning(const NKikimrSchemeOp::TTableDescription& op,
@@ -643,7 +595,7 @@ public:
 
         TString errStr;
 
-        if (!CheckColumnConstraints(schema, errStr)) {
+        if (!CheckCreateTableColumnConstraints(schema, errStr)) {
             result->SetError(NKikimrScheme::StatusPreconditionFailed, errStr);
             return result;
         }

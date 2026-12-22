@@ -29,6 +29,14 @@ bool IsDeleteTtlEnabled(const NKikimrSchemeOp::TTTLSettings& ttl) {
     });
 }
 
+bool ValidateTtlColumnExpression(const TString& columnName, bool virtualGenerated, TString& error) {
+    if (virtualGenerated) {
+        error = Sprintf("Cannot enable TTL on virtual generated column: '%s'", columnName.c_str());
+        return false;
+    }
+    return true;
+}
+
 bool ValidateTtlSettings(const NKikimrSchemeOp::TTTLSettings& ttl,
     const TMap<ui32, TTableInfo::TColumn>& sourceColumns,
     const TMap<ui32, TTableInfo::TColumn>& alterColumns,
@@ -68,8 +76,7 @@ bool ValidateTtlSettings(const NKikimrSchemeOp::TTTLSettings& ttl,
             return false;
         }
 
-        if (IsVirtualGeneratedColumn(*column)) {
-            errStr = Sprintf("Cannot enable TTL on virtual generated column: '%s'", colName.data());
+        if (!ValidateTtlColumnExpression(colName, IsVirtualGeneratedColumn(*column), errStr)) {
             return false;
         }
 

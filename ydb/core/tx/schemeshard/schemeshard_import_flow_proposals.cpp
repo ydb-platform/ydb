@@ -2,6 +2,7 @@
 #include "schemeshard_import_helpers.h"
 
 #include "index/index_utils.h"
+#include "schemeshard_generated_column_utils.h"
 #include "schemeshard_path_describer.h"
 #include "schemeshard_xxport__helpers.h"
 
@@ -13,7 +14,6 @@
 #include <ydb/core/persqueue/public/schema/schema_propose.h>
 #include <ydb/core/protos/s3_settings.pb.h>
 #include <ydb/core/protos/fs_settings.pb.h>
-#include <ydb/core/tx/schemeshard/index/index_utils.h>
 #include <ydb/core/ydb_convert/kesus_description.h>
 #include <ydb/core/ydb_convert/table_description.h>
 #include <ydb/core/ydb_convert/topic_description.h>
@@ -264,6 +264,21 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateTablePropose(
         Ydb::StatusIds::StatusCode status;
         if (!FillTableDescription(modifyScheme, *item.Table, ss->TableProfiles, status, error, true, item.ValidatedTableColumns.Get())) {
             return nullptr;
+        }
+        // Check the assembled schema and indexes that may be built after restoring the data
+        // while the replica placeholder still exists.
+        if (item.ReplicationConfig && item.ValidatedTableColumns) {
+            if (!CheckReplicaImportColumnExpressions(tableDesc, error)) {
+                return nullptr;
+            }
+            for (const auto& index : item.Table->indexes()) {
+                if (!NTableIndex::IsLocalTableIndex(index.type_case())
+                    && !NTableIndex::ValidateVirtualGeneratedIndexColumns(
+                        tableDesc, index.index_columns(), index.data_columns(), error))
+                {
+                    return nullptr;
+                }
+            }
         }
 
         const bool physicalBloomOnly = !AppData()->FeatureFlags.GetEnableLocalIndexAsSchemeObject();

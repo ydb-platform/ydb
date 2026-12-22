@@ -4467,11 +4467,12 @@ Y_UNIT_TEST_SUITE(TImportTests) {
         }
     }
 
-    TString ImportTableRequest() {
-        return R"(
+    TString ImportTableRequest(TStringBuf settings = "") {
+        return TStringBuilder() << R"(
             ImportFromS3Settings {
               endpoint: "localhost:%d"
               scheme: HTTP
+        )" << settings << R"(
               items {
                 source_prefix: ""
                 destination_path: "/MyRoot/Table"
@@ -5080,30 +5081,222 @@ Y_UNIT_TEST_SUITE(TImportTests) {
         env.TestWaitNotification(runtime, txId);
     }
 
-    Y_UNIT_TEST(ReplicaImportKeepsPlaceholderWhenGeneratedModeIsDisabled) {
+    void CheckReplicaImportKeepsPlaceholder(THashMap<TString, TString> backup, TStringBuf issue,
+            void (TFeatureFlags::*setFeatureFlag)(bool) = nullptr, bool materializeIndexes = false) {
         TTestBasicRuntime runtime;
-        TTestEnv env(runtime, TTestEnvOptions().RunFakeConfigDispatcher(true).SetupKqpProxy(true));
-        runtime.GetAppData().FeatureFlags.SetEnableDefaultFromExpression(true);
-        runtime.GetAppData().FeatureFlags.SetEnableGeneratedStored(true);
-        runtime.GetAppData().FeatureFlags.SetEnableGeneratedVirtual(false);
+        TTestEnv env(runtime, TTestEnvOptions().RunFakeConfigDispatcher(true).SetupKqpProxy(true)
+            .EnableTablePgTypes(true).DisablePgCompatibility(false).EnableParameterizedDecimal(true)
+            .EnableIndexMaterialization(materializeIndexes));
+        auto& flags = runtime.GetAppData().FeatureFlags;
+        flags.SetEnableDefaultFromExpression(true);
+        flags.SetEnableGeneratedStored(true);
+        flags.SetEnableGeneratedVirtual(true);
+        if (materializeIndexes) {
+            flags.SetEnableBackupTableChecksum(true);
+        }
         CreateReplicaPlaceholder(runtime, env, 10);
         const auto placeholder = DescribePath(runtime, "/MyRoot/Table").GetPathId();
 
         TPortManager ports;
         const auto port = ports.GetPort();
-        TS3Mock s3(ColumnExpressionBackup("fallback", /*withVirtual=*/true), TS3Mock::TSettings(port));
+        TS3Mock s3(std::move(backup), TS3Mock::TSettings(port));
         UNIT_ASSERT(s3.Start());
 
         constexpr ui64 importId = 100;
-        TestImport(runtime, importId, "/MyRoot", Sprintf(ImportTableRequest().c_str(), port));
+        TBlockEvents<TEvPrivate::TEvImportColumnExpressionValidationResult> validation(runtime, [](const auto& ev) {
+            return ev->Get()->ImportId == importId;
+        });
+        TBlockEvents<TEvTxAllocatorClient::TEvAllocateResult> allocate(runtime, [&](const auto& ev) {
+            return setFeatureFlag && ev->Cookie == importId;
+        });
+        ui32 drops = 0;
+        auto proposals = runtime.AddObserver<TEvSchemeShard::TEvModifySchemeTransaction>([&](const auto& ev) {
+            for (const auto& tx : ev->Get()->Record.GetTransaction()) {
+                if (tx.GetOperationType() == NKikimrSchemeOp::ESchemeOpDropTable) {
+                    ++drops;
+                }
+            }
+        });
+
+        TestImport(runtime, importId, "/MyRoot", Sprintf(ImportTableRequest(
+            materializeIndexes ? "index_population_mode: INDEX_POPULATION_MODE_IMPORT" : "").c_str(), port));
+        runtime.WaitFor("KQP column expression validation result", [&] { return !validation.empty(); });
+        UNIT_ASSERT_VALUES_EQUAL_C(validation.front()->Get()->Status, Ydb::StatusIds::SUCCESS, validation.front()->Get()->Error);
+        validation.Stop().Unblock();
+        if (setFeatureFlag) {
+            runtime.WaitFor("transaction allocation after scheme acceptance", [&] { return !allocate.empty(); });
+            (flags.*setFeatureFlag)(false);
+            allocate.Stop().Unblock();
+        }
         env.TestWaitNotification(runtime, importId);
-        UNIT_ASSERT_STRING_CONTAINS(ImportIssues(runtime, importId, Ydb::StatusIds::CANCELLED),
-            "VIRTUAL GENERATED columns are disabled. Column: generated");
+        UNIT_ASSERT_STRING_CONTAINS(ImportIssues(runtime, importId, Ydb::StatusIds::CANCELLED), issue);
 
         const auto desc = DescribePath(runtime, "/MyRoot/Table");
+        UNIT_ASSERT_VALUES_EQUAL_C(drops, 0u, desc.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL(desc.GetStatus(), NKikimrScheme::StatusSuccess);
         UNIT_ASSERT_VALUES_EQUAL(desc.GetPathId(), placeholder);
         UNIT_ASSERT_VALUES_EQUAL(desc.GetPathDescription().GetTable().GetReplicationConfig().GetImportState(),
             TTableReplicationConfig::WAITING_IMPORT);
+    }
+
+    THashMap<TString, TString> ReplicaGeneratedColumnBackup(
+            TStringBuf key, TStringBuf sequence, TStringBuf mode, TStringBuf family = "") {
+        return {
+            {"/metadata.json", R"({"version": 0})"},
+            {"/scheme.pb", TStringBuilder() << R"pb(
+                columns {
+                    name: "key"
+                    type { optional_type { item { type_id: INT64 } } }
+            )pb" << sequence << R"pb(
+                }
+                columns {
+                    name: "generated"
+                    type { optional_type { item { type_id: INT64 } } }
+                    family: ")pb" << family << R"pb("
+                    generated_from_expression {
+                        expression: "key + 1l"
+                        mode: )pb" << mode << R"pb(
+                    }
+                }
+                primary_key: ")pb" << key << '"'},
+            {"/data_00.csv", ""},
+        };
+    }
+
+    Y_UNIT_TEST_TWIN(ReplicaImportKeepsPlaceholderForInvalidGeneratedColumn, GeneratedKey) {
+        if constexpr (GeneratedKey) {
+            CheckReplicaImportKeepsPlaceholder(ReplicaGeneratedColumnBackup("generated", "", "MODE_STORED"),
+                "Generated column 'generated' cannot be part of the primary key");
+        } else {
+            CheckReplicaImportKeepsPlaceholder(ReplicaGeneratedColumnBackup("key", R"pb(
+                from_sequence { name: "_serial_column_key" data_type { type_id: INT64 } }
+            )pb", "MODE_STORED"), "STORED generated column 'generated' cannot depend on Serial column 'key'");
+        }
+    }
+
+    Y_UNIT_TEST_TWIN(ReplicaImportKeepsPlaceholderWhenGeneratedModeIsDisabled, Stored) {
+        CheckReplicaImportKeepsPlaceholder(
+            ReplicaGeneratedColumnBackup("key", "", Stored ? "MODE_STORED" : "MODE_VIRTUAL"),
+            Stored ? "STORED GENERATED columns are disabled. Column: generated"
+                   : "VIRTUAL GENERATED columns are disabled. Column: generated",
+            Stored ? &TFeatureFlags::SetEnableGeneratedStored : &TFeatureFlags::SetEnableGeneratedVirtual);
+    }
+
+    Y_UNIT_TEST(ReplicaImportKeepsPlaceholderWhenDefaultExpressionsAreDisabled) {
+        CheckReplicaImportKeepsPlaceholder(ColumnExpressionBackup(), "DEFAULT expressions are disabled. Column: value",
+            &TFeatureFlags::SetEnableDefaultFromExpression);
+    }
+
+    Y_UNIT_TEST(ReplicaImportKeepsPlaceholderForVirtualColumnInFamily) {
+        CheckReplicaImportKeepsPlaceholder(ReplicaGeneratedColumnBackup("key", "", "MODE_VIRTUAL", "data"),
+            "Cannot set column family for virtual generated column 'generated'");
+    }
+
+    Y_UNIT_TEST(ReplicaImportKeepsPlaceholderWhenNotNullDataColumnsAreDisabled) {
+        auto backup = ColumnExpressionBackup();
+        backup.at("/scheme.pb") = R"pb(
+            columns { name: "key" type { optional_type { item { type_id: UINT64 } } } }
+            columns { name: "value" type { type_id: UINT64 } default_from_expression { expression: "42ul" } }
+            primary_key: "key"
+        )pb";
+        CheckReplicaImportKeepsPlaceholder(std::move(backup), "It is not allowed to create not null data column: value",
+            &TFeatureFlags::SetEnableNotNullDataColumns);
+    }
+
+    Y_UNIT_TEST(ReplicaImportKeepsPlaceholderForPostgreSQLDefaultExpression) {
+        auto backup = ColumnExpressionBackup();
+        backup.at("/scheme.pb") = R"pb(
+            columns { name: "key" type { optional_type { item { type_id: UINT64 } } } }
+            columns { name: "value" type { pg_type { type_name: "pgint8" oid: 20 } } default_from_expression { expression: "ToPg(42l)" } }
+            primary_key: "key"
+        )pb";
+        CheckReplicaImportKeepsPlaceholder(std::move(backup),
+            "PostgreSQL types are not supported for columns with DEFAULT or GENERATED expressions: value");
+    }
+
+    Y_UNIT_TEST_TWIN(ReplicaImportKeepsPlaceholderWhenExpressionTypeIsDisabled, Decimal) {
+        auto backup = ColumnExpressionBackup();
+        backup.at("/scheme.pb") = Decimal ? R"pb(
+            columns { name: "key" type { optional_type { item { type_id: UINT64 } } } }
+            columns {
+                name: "value"
+                type { optional_type { item { decimal_type { precision: 35 scale: 10 } } } }
+                default_from_expression { expression: "Decimal(\"1.11\", 35, 10)" }
+            }
+            primary_key: "key"
+        )pb" : R"pb(
+            columns { name: "key" type { optional_type { item { type_id: UINT64 } } } }
+            columns {
+                name: "value"
+                type { optional_type { item { type_id: DATETIME64 } } }
+                default_from_expression { expression: "Datetime64(\"2021-01-01T00:00:00Z\")" }
+            }
+            primary_key: "key"
+        )pb";
+        CheckReplicaImportKeepsPlaceholder(std::move(backup),
+            Decimal ? "support for parametrized decimal is disabled" : "support for new date/time 64 types is disabled",
+            Decimal ? &TFeatureFlags::SetEnableParameterizedDecimal : &TFeatureFlags::SetEnableTableDatetime64);
+    }
+
+    Y_UNIT_TEST(ReplicaImportKeepsPlaceholderWhenExpressionDependencyTypeIsDisabled) {
+        const TTestDataWithScheme backup(R"pb(
+            columns { name: "key" type { optional_type { item { type_id: UINT64 } } } }
+            columns { name: "event_time" type { optional_type { item { type_id: DATETIME64 } } } }
+            columns {
+                name: "generated"
+                type { optional_type { item { type_id: UINT64 } } }
+                generated_from_expression {
+                    expression: "IF(event_time IS NULL, 0ul, 1ul)"
+                    mode: MODE_STORED
+                }
+            }
+            primary_key: "key"
+        )pb", {TTestData("", "")});
+        CheckReplicaImportKeepsPlaceholder(ConvertTestData(backup),
+            "specified for column 'event_time', but support for new date/time 64 types is disabled",
+            &TFeatureFlags::SetEnableTableDatetime64);
+    }
+
+    Y_UNIT_TEST(ReplicaImportKeepsPlaceholderForVirtualTtlColumn) {
+        auto backup = ColumnExpressionBackup("fallback", /*withVirtual=*/true);
+        backup.at("/scheme.pb") += R"pb(
+            ttl_settings {
+                value_since_unix_epoch {
+                    column_name: "generated"
+                    column_unit: UNIT_SECONDS
+                    expire_after_seconds: 1
+                }
+            }
+        )pb";
+        CheckReplicaImportKeepsPlaceholder(std::move(backup), "Cannot enable TTL on virtual generated column: 'generated'");
+    }
+
+    Y_UNIT_TEST(ReplicaImportKeepsPlaceholderForVirtualIndexKey) {
+        auto backup = ColumnExpressionBackup("fallback", /*withVirtual=*/true);
+        backup.at("/scheme.pb") += R"pb(
+            indexes { name: "by_generated" index_columns: "generated" global_index {} }
+        )pb";
+        TTestDataWithScheme tableBackup(std::move(backup.at("/scheme.pb")),
+            {TTestData(std::move(backup.at("/data_00.csv")), "")});
+        tableBackup.Metadata = R"({"version": 1})";
+        TTestDataWithScheme indexBackup(R"pb(
+            columns { name: "generated" type { optional_type { item { type_id: UINT64 } } } }
+            columns { name: "key" type { optional_type { item { type_id: UINT64 } } } }
+            primary_key: "generated"
+            primary_key: "key"
+        )pb", {TTestData("2,1\n", "")});
+        indexBackup.Metadata = R"({"version": 1})";
+        CheckReplicaImportKeepsPlaceholder(
+            ConvertTestData({{"", std::move(tableBackup)}, {"/by_generated/indexImplTable", std::move(indexBackup)}}),
+            "VIRTUAL generated column 'generated' cannot be used as an index key", nullptr, /*materializeIndexes=*/true);
+    }
+
+    Y_UNIT_TEST(ReplicaImportKeepsPlaceholderForVirtualIndexCover) {
+        auto backup = ColumnExpressionBackup("fallback", /*withVirtual=*/true);
+        backup.at("/scheme.pb") += R"pb(
+            indexes { name: "by_value" index_columns: "value" data_columns: "generated" global_index {} }
+        )pb";
+        CheckReplicaImportKeepsPlaceholder(std::move(backup), "VIRTUAL generated column 'generated' cannot be used as an index data column");
     }
 
     void CheckImportedReplica(TTestBasicRuntime& runtime, const TString& path,
@@ -5126,6 +5319,46 @@ Y_UNIT_TEST_SUITE(TImportTests) {
                 UNIT_ASSERT_VALUES_EQUAL(config.GetSnapshotReplicationFeeds(i).GetName(), expectedFeeds->at(i));
             }
         }
+    }
+
+    Y_UNIT_TEST(ReplicaImportRestoresColumnExpressionsAfterPlaceholderDrop) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().RunFakeConfigDispatcher(true).SetupKqpProxy(true));
+        runtime.GetAppData().FeatureFlags.SetEnableDefaultFromExpression(true);
+        runtime.GetAppData().FeatureFlags.SetEnableGeneratedVirtual(true);
+        CreateReplicaPlaceholder(runtime, env, 10);
+        const auto placeholder = DescribePath(runtime, "/MyRoot/Table").GetPathId();
+
+        TPortManager ports;
+        const auto port = ports.GetPort();
+        TS3Mock s3(ColumnExpressionBackup("fallback", /*withVirtual=*/true), TS3Mock::TSettings(port));
+        UNIT_ASSERT(s3.Start());
+
+        TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> creates(runtime, [](const auto& ev) {
+            return AnyOf(ev->Get()->Record.GetTransaction(), [](const auto& tx) {
+                return tx.GetCreateIndexedTable().GetTableDescription().GetReplicationConfig().GetImportState()
+                    == TTableReplicationConfig::IMPORTING;
+            });
+        });
+        constexpr ui64 importId = 100;
+        TestImport(runtime, importId, "/MyRoot", Sprintf(ImportTableRequest().c_str(), port));
+        runtime.WaitFor("replica recreation after dropping the placeholder", [&] { return !creates.empty(); });
+        TestLs(runtime, "/MyRoot/Table", false, NLs::PathNotExist);
+        creates.Stop().clear();
+        RebootTablet(runtime, TTestTxConfig::SchemeShard, runtime.AllocateEdgeActor());
+
+        env.TestWaitNotification(runtime, importId);
+        TestGetImport(runtime, importId, "/MyRoot", Ydb::StatusIds::SUCCESS);
+        CheckImportedReplica(runtime, "/MyRoot/Table");
+        const auto desc = DescribePath(runtime, "/MyRoot/Table");
+        UNIT_ASSERT_UNEQUAL(desc.GetPathId(), placeholder);
+        const auto& columns = desc.GetPathDescription().GetTable().GetColumns();
+        UNIT_ASSERT_VALUES_EQUAL(columns.size(), 4);
+        UNIT_ASSERT_VALUES_EQUAL(columns[1].GetDefaultFromExpression().GetExprText(), "RandomNumber(1) * 0ul + 42ul");
+        const auto& generated = columns[3].GetDefaultFromExpression();
+        UNIT_ASSERT_VALUES_EQUAL(generated.GetExprText(), "key + 1ul");
+        UNIT_ASSERT_VALUES_EQUAL(generated.DependencyColumnNamesSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(generated.GetDependencyColumnNames(0), "key");
     }
 
     enum class EFinalizeReboot {

@@ -24,6 +24,7 @@
 #include <ydb/core/tablet/tablet_counters_aggregator.h>
 #include <ydb/core/tablet/tablet_counters_protobuf.h>
 #include <ydb/core/util/pb.h>
+#include <ydb/core/ydb_convert/table_description.h>
 
 #include <yql/essentials/minikql/mkql_type_ops.h>
 
@@ -600,6 +601,60 @@ bool ValidateNewColumnExpression(const NKikimrSchemeOp::TColumnDescription& col,
     return true;
 }
 
+bool ValidateColumnExpressionType(const TString& columnName, bool pgType, TString& error) {
+    if (pgType) {
+        error = Sprintf("PostgreSQL types are not supported for columns with DEFAULT or GENERATED expressions: %s", columnName.c_str());
+        return false;
+    }
+    return true;
+}
+
+bool ValidateColumnTypeFeatures(const NKikimrSchemeOp::TColumnDescription& column, TStringBuf typeName,
+    const NScheme::TTypeInfo& typeInfo, const TTableInfo::TCreateAlterDataFeatureFlags& featureFlags, TString& error)
+{
+    const auto& columnName = column.GetName();
+    switch (typeInfo.GetTypeId()) {
+    case NScheme::NTypeIds::Date32:
+    case NScheme::NTypeIds::Datetime64:
+    case NScheme::NTypeIds::Timestamp64:
+    case NScheme::NTypeIds::Interval64:
+        if (!featureFlags.EnableTableDatetime64) {
+            error = Sprintf("Type '%s' specified for column '%s', but support for new date/time 64 types is disabled (EnableTableDatetime64 feature flag is off)", column.GetType().data(), columnName.data());
+            return false;
+        }
+        break;
+    case NScheme::NTypeIds::Decimal: {
+        const auto decimalType = NScheme::TDecimalType::ParseTypeName(typeName);
+        if (!featureFlags.EnableParameterizedDecimal && decimalType != NScheme::TDecimalType::Default()) {
+            error = Sprintf("Type '%s' specified for column '%s', but support for parametrized decimal is disabled (EnableParameterizedDecimal feature flag is off)", column.GetType().data(), columnName.data());
+            return false;
+        }
+        break;
+    }
+    case NScheme::NTypeIds::Pg:
+        if (featureFlags.DisablePgCompatibility) {
+            error = Sprintf("PostgreSQL compatibility is disabled for column '%s'", columnName.c_str());
+            return false;
+        }
+        if (!featureFlags.EnableTablePgTypes) {
+            error = Sprintf("Type '%s' specified for column '%s', but support for pg types is disabled (EnableTablePgTypes feature flag is off)", column.GetType().data(), columnName.data());
+            return false;
+        }
+        break;
+    default:
+        break;
+    }
+    return true;
+}
+
+bool ValidateGeneratedPrimaryKeyColumn(const TString& columnName, bool generated, TString& error) {
+    if (generated) {
+        error = Sprintf("Generated column '%s' cannot be part of the primary key", columnName.c_str());
+        return false;
+    }
+    return true;
+}
+
 bool ValidateGeneratedColumnDependencies(
     const TTableInfo* source,
     const NKikimrSchemeOp::TTableDescription& op,
@@ -644,6 +699,97 @@ bool ValidateGeneratedColumnDependencies(
 }
 
 } // namespace
+
+bool CheckCreateTableColumnConstraints(const NKikimrSchemeOp::TTableDescription& table, TString& error) {
+    const auto& flags = AppData()->FeatureFlags;
+    const auto sequenceColumns = GetSequenceBackedColumns(table);
+    const THashSet<TStringBuf> keyColumns(table.GetKeyColumnNames().begin(), table.GetKeyColumnNames().end());
+    for (const auto& column : table.GetColumns()) {
+        if (auto dependencyError = CheckStoredGeneratedSequenceDependency(column, sequenceColumns); dependencyError) {
+            error = std::move(dependencyError);
+            return false;
+        }
+
+        const auto& name = column.GetName();
+        const bool isPrimaryKey = keyColumns.contains(name);
+        if (column.GetType() == "Uuid" && isPrimaryKey && !flags.GetEnableUuidAsPrimaryKey()) {
+            error = TStringBuilder() << "Uuid as primary key is forbiden by configuration: " << name;
+            return false;
+        }
+        if (column.GetNotNull()) {
+            if (isPrimaryKey && !flags.GetEnableNotNullColumns()) {
+                error = TStringBuilder() << "It is not allowed to create not null pk: " << name;
+                return false;
+            }
+            if (!isPrimaryKey && !flags.GetEnableNotNullDataColumns()) {
+                error = TStringBuilder() << "It is not allowed to create not null data column: " << name;
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+bool CheckReplicaImportColumnExpressions(const NKikimrSchemeOp::TTableDescription& table, TString& error) {
+    if (!CheckCreateTableColumnConstraints(table, error)) {
+        return false;
+    }
+
+    const auto* appData = AppData();
+    const auto& flags = appData->FeatureFlags;
+    const TTableInfo::TCreateAlterDataFeatureFlags expressionFlags = {
+        .EnableTablePgTypes = flags.GetEnableTablePgTypes(),
+        .DisablePgCompatibility = flags.GetDisablePgCompatibility(),
+        .EnableTableDatetime64 = flags.GetEnableTableDatetime64(),
+        .EnableParameterizedDecimal = flags.GetEnableParameterizedDecimal(),
+        .EnableDetailedMetrics = false,
+        .EnableGeneratedStored = flags.GetEnableGeneratedStored(),
+        .EnableGeneratedVirtual = flags.GetEnableGeneratedVirtual(),
+        .EnableDefaultFromExpression = flags.GetEnableDefaultFromExpression(),
+    };
+    const auto usesDefaultFamily = [&](const auto& column) {
+        if (column.HasFamily()) {
+            return column.GetFamily() == 0;
+        }
+        const auto& name = column.GetFamilyName();
+        return !name || name == "default" || AnyOf(table.GetPartitionConfig().GetColumnFamilies(), [&](const auto& family) {
+            return family.HasId() && family.GetId() == 0 && family.GetName() == name;
+        });
+    };
+
+    for (const auto& column : table.GetColumns()) {
+        const auto& name = column.GetName();
+        const auto typeName = NMiniKQL::AdaptLegacyYqlType(column.GetType());
+        NScheme::TTypeInfo typeInfo;
+        if (!GetTypeInfo(appData->TypeRegistry->GetType(typeName), column.GetTypeInfo(), typeName, name, typeInfo, error)
+            || !ValidateColumnTypeFeatures(column, typeName, typeInfo, expressionFlags, error))
+        {
+            return false;
+        }
+        if (!column.HasDefaultFromExpression()) {
+            continue;
+        }
+        const auto& expression = column.GetDefaultFromExpression();
+        if (!ValidateNewColumnExpression(column, expressionFlags, /*isAlter=*/false,
+                !expression.GetStored() && !usesDefaultFamily(column), error)
+            || !ValidateColumnExpressionType(name, typeInfo.GetTypeId() == NScheme::NTypeIds::Pg, error))
+        {
+            return false;
+        }
+        if (IsIn(table.GetKeyColumnNames(), name)
+            && !ValidateGeneratedPrimaryKeyColumn(name, !expression.GetWritable(), error))
+        {
+            return false;
+        }
+        const auto& ttl = table.GetTTLSettings();
+        if (ttl.HasEnabled() && ttl.GetEnabled().GetColumnName() == name
+            && !ValidateTtlColumnExpression(name, !expression.GetStored(), error))
+        {
+            return false;
+        }
+    }
+    return true;
+}
 
 TTableInfo::TAlterDataPtr TTableInfo::CreateAlterData(
     TPtr source,
@@ -950,36 +1096,8 @@ TTableInfo::TAlterDataPtr TTableInfo::CreateAlterData(
                 return nullptr;
             }
 
-            switch (typeInfo.GetTypeId()) {
-            case NScheme::NTypeIds::Date32:
-            case NScheme::NTypeIds::Datetime64:
-            case NScheme::NTypeIds::Timestamp64:
-            case NScheme::NTypeIds::Interval64:
-                if (!featureFlags.EnableTableDatetime64) {
-                    errStr = Sprintf("Type '%s' specified for column '%s', but support for new date/time 64 types is disabled (EnableTableDatetime64 feature flag is off)", col.GetType().data(), colName.data());
-                    return nullptr;
-                }
-                break;
-            case NScheme::NTypeIds::Decimal: {
-                const auto decimalType = NScheme::TDecimalType::ParseTypeName(typeName);
-                if (!featureFlags.EnableParameterizedDecimal && decimalType != NScheme::TDecimalType::Default()){
-                    errStr = Sprintf("Type '%s' specified for column '%s', but support for parametrized decimal is disabled (EnableParameterizedDecimal feature flag is off)", col.GetType().data(), colName.data());
-                    return nullptr;
-                }
-                break;
-            }
-            case NScheme::NTypeIds::Pg:
-                if (featureFlags.DisablePgCompatibility) {
-                    errStr = Sprintf("PostgreSQL compatibility is disabled for column '%s'", colName.c_str());
-                    return nullptr;
-                }
-                if (!featureFlags.EnableTablePgTypes) {
-                    errStr = Sprintf("Type '%s' specified for column '%s', but support for pg types is disabled (EnableTablePgTypes feature flag is off)", col.GetType().data(), colName.data());
-                    return nullptr;
-                }
-                break;
-            default:
-                break;
+            if (!ValidateColumnTypeFeatures(col, typeName, typeInfo, featureFlags, errStr)) {
+                return nullptr;
             }
 
             ui32 colId = col.HasId() ? col.GetId() : alterData->NextColumnId;
@@ -1022,8 +1140,7 @@ TTableInfo::TAlterDataPtr TTableInfo::CreateAlterData(
 
         if (col.HasDefaultFromExpression()) {
             const auto& column = alterData->Columns.at(colName2Id.at(colName));
-            if (column.PType.GetTypeId() == NScheme::NTypeIds::Pg) {
-                errStr = Sprintf("PostgreSQL types are not supported for columns with DEFAULT or GENERATED expressions: %s", colName.c_str());
+            if (!ValidateColumnExpressionType(colName, column.PType.GetTypeId() == NScheme::NTypeIds::Pg, errStr)) {
                 return nullptr;
             }
         }
@@ -1418,8 +1535,7 @@ TTableInfo::TAlterDataPtr TTableInfo::CreateAlterData(
             errStr = Sprintf("Key column '%s' must belong to the default family", keyName.data());
             return nullptr;
         }
-        if (column.IsGenerated()) {
-            errStr = Sprintf("Generated column '%s' cannot be part of the primary key", keyName.data());
+        if (!ValidateGeneratedPrimaryKeyColumn(keyName, column.IsGenerated(), errStr)) {
             return nullptr;
         }
         column.KeyOrder = keyOrder;

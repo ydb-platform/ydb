@@ -109,6 +109,44 @@ Y_UNIT_TEST_SUITE(TSchemeShardExportToFsTests) {
         )", tempDir.Path().c_str()));
     }
 
+    Y_UNIT_TEST(BackupAcceptedAfterCancellationDoesNotUpload) {
+        TTempDir tempDir;
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+        runtime.GetAppData().FeatureFlags.SetEnableFsBackups(true);
+        runtime.GetAppData().FeatureFlags.SetEnableBackupTableChecksum(false);
+        CreateExportTable(runtime, env);
+
+        NActors::TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> backups(runtime, [](const auto& ev) {
+            return ev->Get()->Record.GetTransaction(0).GetOperationType() == NKikimrSchemeOp::ESchemeOpBackup;
+        });
+        TestExport(runtime, 101, "/MyRoot", Sprintf(R"(
+            ExportToFsSettings {
+                base_path: "%s"
+                items { source_path: "/MyRoot/Table" destination_path: "backup/Table" }
+                compression: "zstd"
+            }
+        )", tempDir.Path().c_str()));
+        runtime.WaitFor("backup proposal", [&] { return !backups.empty(); });
+        const auto backupTxId = backups.front()->Get()->Record.GetTxId();
+        TestCancelExport(runtime, 102, "/MyRoot", 101);
+        env.TestWaitNotification(runtime, 101);
+        TestGetExport(runtime, 101, "/MyRoot", Ydb::StatusIds::CANCELLED);
+
+        NActors::TBlockEvents<TEvDataShard::TEvProposeTransaction> tasks(runtime, [&](const auto& ev) {
+            return ev->Get()->Record.GetTxId() == backupTxId;
+        });
+        backups.Stop().Unblock();
+        runtime.WaitFor("cancelled backup task", [&] { return !tasks.empty(); });
+        NKikimrTxDataShard::TFlatSchemeTransaction tx;
+        UNIT_ASSERT(tx.ParseFromString(tasks.front()->Get()->GetTxBody()));
+        UNIT_ASSERT(tx.HasBackup());
+        UNIT_ASSERT(!tx.GetBackup().HasFSSettings());
+        tasks.Stop().Unblock();
+        env.TestWaitNotification(runtime, backupTxId);
+        TestGetExport(runtime, 101, "/MyRoot", Ydb::StatusIds::CANCELLED);
+    }
+
     Y_UNIT_TEST(LateAutoDropRejectionDoesNotFailForget) {
         TTempDir tempDir;
         TTestBasicRuntime runtime;

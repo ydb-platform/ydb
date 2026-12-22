@@ -1645,7 +1645,9 @@ private:
         TExportInfo::TPtr exportInfo = Self->Exports.at(id);
         NIceDb::TNiceDb db(txc.DB);
 
-        if (exportInfo->IsFinished()) {
+        // A backup accepted after cancellation still needs its export route
+        // so PrepareExportBackup can suppress the upload on the shards.
+        if (exportInfo->IsFinished() && record.GetStatus() != NKikimrScheme::StatusAccepted) {
             Self->TxIdToExport.erase(txId);
             return;
         }

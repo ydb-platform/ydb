@@ -2,11 +2,41 @@
 
 #include "bytecode.h"
 #include "public.h"
+#include "type_builder.h"
 
 #include <util/datetime/base.h>
 #include <util/generic/noncopyable.h>
+#include <util/generic/vector.h>
+
+#include <memory>
+#include <span>
+
+class TDynamicLibrary;
 
 namespace NYdb::NWasm {
+
+struct TNativeHostFunction {
+    TString Name;
+    void* Address = nullptr;
+    TVector<EWebAssemblyValueType> Params;
+    EWebAssemblyValueType Result = EWebAssemblyValueType::Void;
+};
+
+// An immutable generation. The WAVM thunks call into Library directly.
+struct TNativeHostModule {
+    TNativeHostModule(TString name, std::span<const TNativeHostFunction> exports, std::shared_ptr<TDynamicLibrary> library = {});
+    ~TNativeHostModule();
+
+    const TString Name;
+
+private:
+    friend class TWebAssemblyCompartment;
+    struct TImpl;
+    const std::shared_ptr<TDynamicLibrary> Library_;
+    const std::unique_ptr<const TImpl> Impl_;
+};
+
+using TNativeHostModulePtr = std::shared_ptr<const TNativeHostModule>;
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -19,7 +49,10 @@ struct IWebAssemblyCompartment: public TNonCopyable {
     virtual void AddModule(TStringBuf wast, TStringBuf name = "") = 0;
 
     //! Adds precompiled module. ObjectCode must be present.
-    virtual void AddPrecompiledModule(const TModuleBytecode& bytecode, TStringBuf name = "") = 0;
+    //! Native imports are scoped to this module. The compartment and its clones
+    //! retain each provider until all linked code has been destroyed.
+    virtual void AddPrecompiledModule(
+        const TModuleBytecode& bytecode, TStringBuf name = "", std::span<const TNativeHostModulePtr> nativeModules = {}) = 0;
 
     //! Adds sdk.
     virtual void AddSdk(const TModuleBytecode& bytecode) = 0;
@@ -30,6 +63,8 @@ struct IWebAssemblyCompartment: public TNonCopyable {
 
     //! Returns an opaque pointer to the function with name |name|.
     virtual void* GetFunction(const std::string& functionName) = 0;
+    //! Bind the last added guest without matching an earlier guest or the SDK.
+    virtual void* GetFunctionInLastModule(const std::string& functionName) = 0;
     //! Finds an export in the same module instance as an exported function.
     virtual void* GetFunctionInSameModule(void* exportedFunction, const std::string& functionName) = 0;
     //! Returns an opaque pointer to the function with index |index|.

@@ -22,7 +22,7 @@ The snippets come from the runnable examples linked below. Each example sets up 
 
 - Python
 
-  [Executable example on GitHub](https://github.com/ydb-platform/ydb-python-sdk/tree/745d6dfb66dd7a5a8c3a9f6e0988935d4708c504/examples/ydb_tech/topic)
+  [Executable example on GitHub](https://github.com/ydb-platform/ydb-python-sdk/tree/91f5919938d7e8d53673bce2941953ebfcc5e974/examples/ydb_tech/topic)
 
 - C#
 
@@ -1006,7 +1006,7 @@ The metadata size limit is no more than 1000 keys.
 
   In the example below, there is no explicit call to `tx.commit()` — it happens implicitly upon successful completion of the `callee` lambda.
 
-  [Example on GitHub](https://github.com/ydb-platform/ydb-python-sdk/tree/745d6dfb66dd7a5a8c3a9f6e0988935d4708c504/examples/ydb_tech/topic)
+  [Example on GitHub](https://github.com/ydb-platform/ydb-python-sdk/tree/91f5919938d7e8d53673bce2941953ebfcc5e974/examples/ydb_tech/topic)
 
   {% list tabs %}
 
@@ -1016,7 +1016,7 @@ The metadata size limit is no more than 1000 keys.
 
   - Native SDK (Asyncio)
 
-    [Example on GitHub](https://github.com/ydb-platform/ydb-python-sdk/tree/745d6dfb66dd7a5a8c3a9f6e0988935d4708c504/examples/ydb_tech/topic)
+    [Example on GitHub](https://github.com/ydb-platform/ydb-python-sdk/tree/91f5919938d7e8d53673bce2941953ebfcc5e974/examples/ydb_tech/topic)
 
     {% code "/.generated/sdk-snippets/python/examples/ydb_tech/topic/async_example.py#topic_write_tx" lang="python" %}
 
@@ -1678,13 +1678,13 @@ Typically, the topic read progress is stored on the server in each `Consumer`. H
 
   - Native SDK
 
-    [Example on GitHub](https://github.com/ydb-platform/ydb-python-sdk/tree/745d6dfb66dd7a5a8c3a9f6e0988935d4708c504/examples/ydb_tech/topic)
+    [Example on GitHub](https://github.com/ydb-platform/ydb-python-sdk/tree/91f5919938d7e8d53673bce2941953ebfcc5e974/examples/ydb_tech/topic)
 
     {% code "/.generated/sdk-snippets/python/examples/ydb_tech/topic/sync_example.py#topic_read_tx" lang="python" %}
 
   - Native SDK (Asyncio)
 
-    [Example on GitHub](https://github.com/ydb-platform/ydb-python-sdk/tree/745d6dfb66dd7a5a8c3a9f6e0988935d4708c504/examples/ydb_tech/topic)
+    [Example on GitHub](https://github.com/ydb-platform/ydb-python-sdk/tree/91f5919938d7e8d53673bce2941953ebfcc5e974/examples/ydb_tech/topic)
 
     {% code "/.generated/sdk-snippets/python/examples/ydb_tech/topic/async_example.py#topic_read_tx" lang="python" %}
 

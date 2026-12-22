@@ -22,7 +22,7 @@
 
 - Python
 
-  [Исполняемый пример на GitHub](https://github.com/ydb-platform/ydb-python-sdk/tree/745d6dfb66dd7a5a8c3a9f6e0988935d4708c504/examples/ydb_tech/topic)
+  [Исполняемый пример на GitHub](https://github.com/ydb-platform/ydb-python-sdk/tree/91f5919938d7e8d53673bce2941953ebfcc5e974/examples/ydb_tech/topic)
 
 - C#
 
@@ -1022,7 +1022,7 @@
 
   В примере ниже нет явного вызова `tx.commit()` — он происходит неявно при успешном завершении лямбды `callee`.
 
-  [Пример на GitHub](https://github.com/ydb-platform/ydb-python-sdk/tree/745d6dfb66dd7a5a8c3a9f6e0988935d4708c504/examples/ydb_tech/topic)
+  [Пример на GitHub](https://github.com/ydb-platform/ydb-python-sdk/tree/91f5919938d7e8d53673bce2941953ebfcc5e974/examples/ydb_tech/topic)
 
   {% list tabs %}
   - Native SDK
@@ -1031,7 +1031,7 @@
 
   - Native SDK (Asyncio)
 
-    [Пример на GitHub](https://github.com/ydb-platform/ydb-python-sdk/tree/745d6dfb66dd7a5a8c3a9f6e0988935d4708c504/examples/ydb_tech/topic)
+    [Пример на GitHub](https://github.com/ydb-platform/ydb-python-sdk/tree/91f5919938d7e8d53673bce2941953ebfcc5e974/examples/ydb_tech/topic)
 
     {% code "/.generated/sdk-snippets/python/examples/ydb_tech/topic/async_example.py#topic_write_tx" lang="python" %}
 
@@ -1732,13 +1732,13 @@
 
   - Native SDK
 
-    [Пример на GitHub](https://github.com/ydb-platform/ydb-python-sdk/tree/745d6dfb66dd7a5a8c3a9f6e0988935d4708c504/examples/ydb_tech/topic)
+    [Пример на GitHub](https://github.com/ydb-platform/ydb-python-sdk/tree/91f5919938d7e8d53673bce2941953ebfcc5e974/examples/ydb_tech/topic)
 
     {% code "/.generated/sdk-snippets/python/examples/ydb_tech/topic/sync_example.py#topic_read_tx" lang="python" %}
 
   - Native SDK (Asyncio)
 
-    [Пример на GitHub](https://github.com/ydb-platform/ydb-python-sdk/tree/745d6dfb66dd7a5a8c3a9f6e0988935d4708c504/examples/ydb_tech/topic)
+    [Пример на GitHub](https://github.com/ydb-platform/ydb-python-sdk/tree/91f5919938d7e8d53673bce2941953ebfcc5e974/examples/ydb_tech/topic)
 
     {% code "/.generated/sdk-snippets/python/examples/ydb_tech/topic/async_example.py#topic_read_tx" lang="python" %}
 

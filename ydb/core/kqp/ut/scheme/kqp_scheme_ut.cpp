@@ -5817,7 +5817,7 @@ Y_UNIT_TEST_SUITE(KqpScheme) {
             auto& runtime = *kikimr.GetTestServer().GetRuntime();
             const ui64 validationShard = kikimr.GetValidateIndexTabletId();
             runtime.Send(MakePipePerNodeCacheID(false), NActors::TActorId(),
-                NActors::NewEvent<TEvPipeCache::TEvForward>(
+                new TEvPipeCache::TEvForward(
                     new TEvents::TEvPoisonPill(), validationShard, false));
             auto afterReboot = execute(R"sql(
                 SELECT COUNT(*) AS Count
@@ -15445,10 +15445,13 @@ Y_UNIT_TEST_SUITE(KqpScheme) {
         runtime.Send(firstOwner, edgeActor, new TEvents::TEvPoison());
         finishPromise.GetFuture().GetValueSync();
 
-        runtime.Send(MakeTabletResolverID(), edgeActor, NActors::NewEvent<TEvTabletResolver::TEvForward>(
+        runtime.Send(MakeTabletResolverID(), edgeActor, new TEvTabletResolver::TEvForward(
             Tests::SchemeRoot,
-            new IEventHandle(TActorId(), edgeActor, new TEvents::TEvPoisonPill())));
-        runtime.Send(MakeTabletResolverID(), TActorId(), NActors::NewEvent<TEvTabletResolver::TEvTabletProblem>(Tests::SchemeRoot, TActorId()));
+            new IEventHandle(TActorId(), edgeActor, new TEvents::TEvPoisonPill()),
+            {},
+            TEvTabletResolver::TEvForward::EActor::Tablet
+        ));
+        runtime.Send(MakeTabletResolverID(), TActorId(), new TEvTabletResolver::TEvTabletProblem(Tests::SchemeRoot, TActorId()));
 
         // Check delete first directory
 

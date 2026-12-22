@@ -198,7 +198,7 @@ struct TWaitersAfterReconciliationTest : public TOutboundTest {
 
         // the discovery reply is an ack, held like the others: the reconciliation stays open until the acks
         // are let go, and the acks of the old GenMinor which come first are ignored
-        Runtime->Send(Debug0->NodeActorId, Control0, NActors::NewEvent<NActors::TEvInterconnect::TEvNodeDisconnected>(Runtime->GetNodeId(1)), NodeIndex0, true);
+        Runtime->Send(Debug0->NodeActorId, Control0, new NActors::TEvInterconnect::TEvNodeDisconnected(Runtime->GetNodeId(1)), NodeIndex0, true);
         UNIT_ASSERT_C(WaitFor([&]() { return GetGenMinor(Debug0) == genMinor + 1; }, TDuration::Seconds(5)),
             TStringBuilder() << "no minor reconciliation, " << SessionDetails());
         UNIT_ASSERT_C(Debug0->Reconciliation.load() != 0, SessionDetails());
@@ -296,7 +296,7 @@ struct TDroppedDiscoveryTest : public TOutboundTest {
         auto genMinor = GetGenMinor(Debug0);
 
         Debug1->DropDiscoveryCount.store(1);
-        Runtime->Send(Debug0->NodeActorId, Control0, NActors::NewEvent<NActors::TEvInterconnect::TEvNodeDisconnected>(Runtime->GetNodeId(1)), NodeIndex0, true);
+        Runtime->Send(Debug0->NodeActorId, Control0, new NActors::TEvInterconnect::TEvNodeDisconnected(Runtime->GetNodeId(1)), NodeIndex0, true);
 
         UNIT_ASSERT_C(WaitFor([&]() { return GetGenMinor(Debug0) == genMinor + 1 && Debug0->Reconciliation.load() == 0; }, TDuration::Seconds(5)),
             TStringBuilder() << "the retry did not reconcile, " << SessionDetails());
@@ -559,7 +559,7 @@ struct TGiveUpTest : public TSessionTest {
         // the peer cannot answer a discovery while its channel service is locked
         std::unique_lock serviceLock(Service1->Mutex);
 
-        Runtime->Send(session->NodeActorId, Control0, NActors::NewEvent<NActors::TEvInterconnect::TEvNodeDisconnected>(peerNodeId), NodeIndex0, true);
+        Runtime->Send(session->NodeActorId, Control0, new NActors::TEvInterconnect::TEvNodeDisconnected(peerNodeId), NodeIndex0, true);
 
         UNIT_ASSERT_C(WaitFor([&]() { return session->Terminating.load(); }, TDuration::Seconds(15)),
             TStringBuilder() << "the session did not give up, reconciliation log: " << GetReconciliationLog(session));
@@ -601,7 +601,7 @@ struct TStaleDataTest : public TOutboundTest {
             TStringBuilder() << "the messages did not reach the receiver, pending " << Debug1->PendingDataCount.load());
         auto genMinor = GetGenMinor(Debug0);
 
-        Runtime->Send(Debug0->NodeActorId, Control0, NActors::NewEvent<NActors::TEvInterconnect::TEvNodeDisconnected>(Runtime->GetNodeId(1)), NodeIndex0, true);
+        Runtime->Send(Debug0->NodeActorId, Control0, new NActors::TEvInterconnect::TEvNodeDisconnected(Runtime->GetNodeId(1)), NodeIndex0, true);
         UNIT_ASSERT_C(WaitFor([&]() { return GetGenMinor(Debug0) == genMinor + 1 && Debug0->Reconciliation.load() == 0; }, TDuration::Seconds(5)),
             TStringBuilder() << "not reconciled, " << SessionDetails());
         // everything was resent, and the stale copies are still ahead of the resent ones
@@ -633,7 +633,7 @@ struct TNullModeTest : public TOutboundTest {
         auto producer = Runtime->Register(new TProducerActor(Service0, 1, ProducerSettings, OutputQuotaManager), NodeIndex0);
         auto consumer = Runtime->AllocateEdgeActor(1);
         Actors.insert(producer);
-        Runtime->Send(producer, Control0, NActors::NewEvent<TEvTestPrivate::TEvStart>(consumer), NodeIndex0, true);
+        Runtime->Send(producer, Control0, new TEvTestPrivate::TEvStart(consumer), NodeIndex0, true);
 
         auto finished = WaitFinished(Control0, NodeIndex0, "the producer");
         UNIT_ASSERT_C(!finished.Error, finished.Reason);
@@ -669,7 +669,7 @@ struct TEarlyFinishSubscribeTest : public TSessionTest {
         auto consumer = Runtime->Register(new TConsumerActor(Service1, 1, ConsumerSettings, InputQuotaManager), NodeIndex1);
         Actors.insert(producer);
         Actors.insert(consumer);
-        Runtime->Send(consumer, Control1, NActors::NewEvent<TEvTestPrivate::TEvStart>(producer), NodeIndex1, true);
+        Runtime->Send(consumer, Control1, new TEvTestPrivate::TEvStart(producer), NodeIndex1, true);
         UNIT_ASSERT_C(WaitFor([&]() {
             auto descriptor = FindInputDescriptor(Debug1, 1);
             return descriptor && descriptor->EarlyFinished.load();
@@ -694,7 +694,7 @@ struct TEarlyFinishSubscribeTest : public TSessionTest {
         }, TDuration::Seconds(10)), TStringBuilder() << "the interconnect disconnect did not reach both node sessions, log0="
             << GetReconciliationLog(Debug0) << ", log1=" << GetReconciliationLog(Debug1));
 
-        Runtime->Send(producer, Control0, NActors::NewEvent<TEvTestPrivate::TEvStart>(consumer), NodeIndex0, true);
+        Runtime->Send(producer, Control0, new TEvTestPrivate::TEvStart(consumer), NodeIndex0, true);
         WaitChannel([&]() { return TStringBuilder() << "log0=" << GetReconciliationLog(Debug0) << ", log1=" << GetReconciliationLog(Debug1); });
         CheckSensors();
         Destroy();
@@ -730,7 +730,7 @@ struct TLateDiscoveryReplyTest : public TOutboundTest {
 
         // a minor reconciliation: its 1st reply waits at the sender, its retry in the channel service of the receiver
         Debug0->PauseChannelAck();
-        Runtime->Send(Debug0->NodeActorId, Control0, NActors::NewEvent<NActors::TEvInterconnect::TEvNodeDisconnected>(Runtime->GetNodeId(1)), NodeIndex0, true);
+        Runtime->Send(Debug0->NodeActorId, Control0, new NActors::TEvInterconnect::TEvNodeDisconnected(Runtime->GetNodeId(1)), NodeIndex0, true);
         UNIT_ASSERT_C(WaitFor([&]() { return Debug1->OutputNodeGenMinor.load() == genMinor + 1; }, TDuration::Seconds(5)), details());
         std::unique_lock serviceLock(Service1->Mutex);
         UNIT_ASSERT_VALUES_EQUAL_C(GetReconciliationCount(Debug0), 1, details());

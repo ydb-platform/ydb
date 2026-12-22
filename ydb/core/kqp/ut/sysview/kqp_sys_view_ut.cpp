@@ -1959,7 +1959,7 @@ order by SessionId;)", "%Y-%m-%d %H:%M:%S %Z", sessionsSet.front().GetId().data(
             lookup.Path = SplitPath(path);
             lookup.Operation = TNavigate::OpTable;
             runtime.Send(IEventHandle::Create(MakeSchemeCacheID(), owner,
-                NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySet>(request.Release())), tenant.NodeIdx);
+                NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySet>(TAutoPtr(request.Release()))), tenant.NodeIdx);
             auto metadata = runtime.GrabEdgeEvent<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(owner, TDuration::Seconds(10));
             UNIT_ASSERT(metadata);
             const auto& entry = metadata->Get()->Request->ResultSet.at(0);
@@ -2059,7 +2059,7 @@ order by SessionId;)", "%Y-%m-%d %H:%M:%S %Z", sessionsSet.front().GetId().data(
         }
         const auto edge = runtime.AllocateEdgeActor();
         runtime.Send(IEventHandle::Create(MakeSchemeCacheID(), edge,
-            NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySet>(navigate.Release())));
+            NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySet>(TAutoPtr(navigate.Release()))));
         auto response = runtime.GrabEdgeEvent<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(edge);
         UNIT_ASSERT_VALUES_EQUAL(response->Get()->Request->ErrorCount, 0);
 

@@ -258,15 +258,15 @@ private:
             {"issues", result.Issues().ToOneLineString()});
 
         const auto status = GetYdbStatus(result);
-        auto responseEv = THolder<TEvKqp::TEvSplitResponse>(NActors::NewEvent<TEvKqp::TEvSplitResponse>(
+        auto responseEv = NActors::MakeEventUnique<TEvKqp::TEvSplitResponse>(
             status, result.Issues(),
-            QueryId, std::move(result.Exprs), std::move(result.World), std::move(result.Ctx)));
+            QueryId, std::move(result.Exprs), std::move(result.World), std::move(result.Ctx));
         AsyncSplitResult.Reset();
         KqpHost.Reset();
         // End the spans before the receiver can consume the result.
         FinishCompileTrace(status);
         EndQueryTraceSpan(CompileActorSpan, status);
-        Send(Owner, responseEv.Release(), 0, 0, CompileActorSpan.GetTraceId());
+        Send(Owner, responseEv.release(), 0, 0, CompileActorSpan.GetTraceId());
 
         Counters->ReportCompileFinish(DbCounters);
 
@@ -541,7 +541,7 @@ private:
         if (ReplayMessageUserView) {
             KqpCompileResult->ReplayMessageUserView = std::move(*ReplayMessageUserView);
         }
-        auto responseEv = THolder<TEvKqp::TEvCompileResponse>(NActors::NewEvent<TEvKqp::TEvCompileResponse>(KqpCompileResult));
+        auto responseEv = NActors::MakeEventUnique<TEvKqp::TEvCompileResponse>(KqpCompileResult);
         responseEv->PreCboSnapshot = std::move(preCboSnapshot);
 
         responseEv->CacheOutput = std::move(cacheOutput);
@@ -561,7 +561,7 @@ private:
         FinishCompileTrace(KqpCompileResult->Status);
         auto compileSpanId = CompileActorSpan.GetTraceId();
         EndQueryTraceSpan(CompileActorSpan, KqpCompileResult->Status);
-        Send(Owner, responseEv.Release(), 0, 0, std::move(compileSpanId));
+        Send(Owner, responseEv.release(), 0, 0, std::move(compileSpanId));
 
         Counters->ReportCompileFinish(DbCounters);
 

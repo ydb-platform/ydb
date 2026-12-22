@@ -108,25 +108,25 @@ struct TPreCboFixture {
     void SendByUid(const TString& uid, const TString& user = "root@builtin", bool usePessimisticLocks = false,
         bool warmup = false, TInstant deadline = TInstant::Max(),
         TGUCSettings::TPtr guc = std::make_shared<TGUCSettings>(), TKqpTempTablesState::TConstPtr tempTables = nullptr) {
-        auto request = THolder<TEvKqp::TEvCompileRequest>(NActors::NewEvent<TEvKqp::TEvCompileRequest>(Token(user), "", uid,
+        auto request = NActors::MakeEventUnique<TEvKqp::TEvCompileRequest>(Token(user), "", uid,
             Nothing(), true, false, deadline, DbCounters, std::move(guc), Nothing(),
-            std::make_shared<std::atomic<bool>>(true), Context()));
+            std::make_shared<std::atomic<bool>>(true), Context());
         request->TempTablesState = std::move(tempTables);
         request->UsePessimisticLocks = usePessimisticLocks;
         request->IsWarmupCompilation = warmup;
-        Runtime.Send(IEventHandle::Create(ServiceActor, Edge, request.Release()));
+        Runtime.Send(IEventHandle::Create(ServiceActor, Edge, request.release()));
     }
 
     void SendRecompile(const TString& uid, const TString& user = "root@builtin", TQueryCacheEntryToken stale = {}, bool prepare = false,
         TGUCSettings::TPtr guc = std::make_shared<TGUCSettings>(), bool usePessimisticLocks = false,
         TKqpTempTablesState::TConstPtr tempTables = nullptr) {
-        auto request = THolder<TEvKqp::TEvRecompileRequest>(NActors::NewEvent<TEvKqp::TEvRecompileRequest>(Token(user), "", uid,
+        auto request = NActors::MakeEventUnique<TEvKqp::TEvRecompileRequest>(Token(user), "", uid,
             Nothing(), prepare, TInstant::Max(), nullptr, std::move(guc), Nothing(),
-            std::make_shared<std::atomic<bool>>(true), Context()));
+            std::make_shared<std::atomic<bool>>(true), Context());
         request->TempTablesState = std::move(tempTables);
         request->StaleEntry = std::move(stale);
         request->UsePessimisticLocks = usePessimisticLocks;
-        Runtime.Send(IEventHandle::Create(ServiceActor, Edge, request.Release()));
+        Runtime.Send(IEventHandle::Create(ServiceActor, Edge, request.release()));
     }
 
     void SetPgCompatibilityDisabled(bool disabled) {

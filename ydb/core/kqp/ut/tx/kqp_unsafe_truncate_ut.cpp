@@ -1714,7 +1714,7 @@ Y_UNIT_TEST_SUITE(KqpUnsafeTruncate) {
             // handlers, as when the process hosting this query disappears.
             for (const auto& actor : {executer, sessionActor}) {
                 const auto node = actor.NodeId() - runtime.GetFirstNodeId();
-                runtime.Send(IEventHandle::Create(actor, {}, NActors::NewEvent<TEvents::TEvResumeRunnable>(new TKqpActorCrash()),
+                runtime.Send(new IEventHandle(actor, {}, new TEvents::TEvResumeRunnable(new TKqpActorCrash()),
                     TEvents::TEvResumeRunnable::EventFlags), node, true);
             }
             runtime.WaitFor("KQP session and executer destroyed", [&] {

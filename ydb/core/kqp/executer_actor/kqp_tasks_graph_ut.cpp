@@ -412,7 +412,7 @@ public:
         YDB_LOG_DEBUG("Tasks graph after BuildAllTasks",
             {"tasksGraphDump", Graph->DumpToString()});
 
-        auto reply = THolder<TEvBuildTasksDone>(NActors::NewEvent<TEvBuildTasksDone>());
+        auto reply = THolder(NActors::NewEvent<TEvBuildTasksDone>());
         reply->Result.StageIdBases = Graph->GetStageIdBases();
         for (const auto& [stageId, stageInfo] : Graph->GetStagesInfo()) {
             reply->Result.TasksPerStage[stageId] = static_cast<ui32>(stageInfo.Tasks.size());
@@ -647,9 +647,9 @@ private:
     }
 
     void ReplyError(const NActors::TActorContext& ctx, TString msg) {
-        auto reply = THolder<TEvBuildTasksDone>(NActors::NewEvent<TEvBuildTasksDone>());
+        auto reply = NActors::MakeEventUnique<TEvBuildTasksDone>();
         reply->ErrorMessage = std::move(msg);
-        ctx.Send(Owner, reply.Release());
+        ctx.Send(Owner, reply.release());
         Die(ctx);
     }
 

@@ -657,7 +657,7 @@ public:
         entry.Status = TNavigate::EStatus::Ok;
         entry.Kind = kind;
         entry.DomainInfo = MakeIntrusive<NSchemeCache::TDomainInfo>(databaseId, resourcesId);
-        Runtime.Send(lookup->Sender, Edge, NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(navigate.Release()));
+        Runtime.Send(lookup->Sender, Edge, new TEvTxProxySchemeCache::TEvNavigateKeySetResult(navigate.Release()));
     }
 
     void SendQuery(bool split = false, ui32 value = 42) {
@@ -670,7 +670,7 @@ public:
             : "SELECT " + ToString(value) + " AS compile_limit;";
         TMaybe<TKqpQueryId> query = TKqpQueryId(TString(DefaultKikimrPublicClusterName), "/Root", "", "root@builtin",
             sql, TKqpQuerySettings(type), nullptr, *gucSettings);
-        auto request = THolder<TEvKqp::TEvCompileRequest>(NActors::NewEvent<TEvKqp::TEvCompileRequest>(token, "", Nothing(),
+        auto request = THolder(NActors::NewEvent<TEvKqp::TEvCompileRequest>(token, "", Nothing(),
             std::move(query), false, false, TInstant::Max(), nullptr, gucSettings, Nothing(),
             std::make_shared<std::atomic<bool>>(true), context));
         if (split) {
@@ -1674,7 +1674,7 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
             shared.Kind = TNavigate::KindSubdomain;
             shared.DomainInfo = MakeIntrusive<NSchemeCache::TDomainInfo>(sharedId, sharedId);
         }
-        test.Runtime.Send(worker, test.Edge, NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(navigate.Release()));
+        test.Runtime.Send(worker, test.Edge, new TEvTxProxySchemeCache::TEvNavigateKeySetResult(navigate.Release()));
 
         const auto response = test.ReceiveValidation();
         UNIT_ASSERT_VALUES_EQUAL(response->Cookie, 7u);

@@ -1623,7 +1623,7 @@ public:
         LinkedPipeCache = true;
         Send(
             PipeCacheId,
-            NActors::NewEvent<TEvPipeCache::TEvForward>(evWrite.release(), shardId, /* subscribe */ true),
+            new TEvPipeCache::TEvForward(evWrite.release(), shardId, /* subscribe */ true),
             0,
             cookie,
             NWilson::TTraceId(ParentTraceId));
@@ -1889,7 +1889,7 @@ public:
             {"tabletId", tabletId});
 
         YQL_ENSURE(TxId);
-        Send(MakePipePerNodeCacheID(false), NActors::NewEvent<TEvPipeCache::TEvForward>(
+        Send(MakePipePerNodeCacheID(false), new TEvPipeCache::TEvForward(
             new TEvDataShard::TEvProposeTransactionAttach(tabletId, *TxId),
             tabletId, /* subscribe */ true), 0, state.Cookie, NWilson::TTraceId(ParentTraceId));
     }
@@ -5354,7 +5354,7 @@ public:
 
         Send(
             NKikimr::MakePipePerNodeCacheID(false),
-            NActors::NewEvent<TEvPipeCache::TEvForward>(evWrite.release(), shardId, /* subscribe */ true),
+            new TEvPipeCache::TEvForward(evWrite.release(), shardId, /* subscribe */ true),
             0,
             isRollback ? RollbackMessageCookie : 0,
             BufferWriteActorStateSpan.GetTraceId());
@@ -5424,7 +5424,7 @@ public:
 
             Send(
                 MakePipePerNodeCacheID(false),
-                NActors::NewEvent<TEvPipeCache::TEvForward>(ev.release(), tabletId, /* subscribe */ true),
+                new TEvPipeCache::TEvForward(ev.release(), tabletId, /* subscribe */ true),
                 0,
                 0,
                 BufferWriteActorStateSpan.GetTraceId());
@@ -5468,7 +5468,7 @@ public:
             {"shards", affectedSet.size()});
         Send(
             MakePipePerNodeCacheID(false),
-            NActors::NewEvent<TEvPipeCache::TEvForward>(ev.Release(), *Coordinator, /* subscribe */ true),
+            new TEvPipeCache::TEvForward(ev.Release(), *Coordinator, /* subscribe */ true),
             0,
             0,
             BufferWriteActorStateSpan.GetTraceId());
@@ -5772,7 +5772,7 @@ public:
             {"tabletId", tabletId});
 
         YQL_ENSURE(TxId);
-        Send(MakePipePerNodeCacheID(false), NActors::NewEvent<TEvPipeCache::TEvForward>(
+        Send(MakePipePerNodeCacheID(false), new TEvPipeCache::TEvForward(
             new TEvDataShard::TEvProposeTransactionAttach(tabletId, *TxId),
             tabletId, /* subscribe */ true), 0, state.Cookie, BufferWriteActorStateSpan.GetTraceId());
     }
@@ -6838,7 +6838,7 @@ public:
                         || state == IKqpTransactionManager::EShardState::PREPARED
                         || (state == IKqpTransactionManager::EShardState::EXECUTING && IsImmediateCommit)) {
                     TxManager->SetError(shardId);
-                    Send(MakePipePerNodeCacheID(false), NActors::NewEvent<TEvPipeCache::TEvForward>(
+                    Send(MakePipePerNodeCacheID(false), new TEvPipeCache::TEvForward(
                         new TEvDataShard::TEvCancelTransactionProposal(*TxId), shardId, false));
                 }
             }

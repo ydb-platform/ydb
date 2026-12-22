@@ -1222,9 +1222,9 @@ Y_UNIT_TEST_SUITE(TKqpQueryTrace) {
         trace->Push(unrelated);
         auto request = runtime.GrabEdgeEventRethrow<NStat::TEvStatistics::TEvGetStatistics>(statistics);
         UNIT_ASSERT(!future.IsReady());
-        auto response = THolder<NStat::TEvStatistics::TEvGetStatisticsResult>(NActors::NewEvent<NStat::TEvStatistics::TEvGetStatisticsResult>());
+        auto response = NActors::MakeEventUnique<NStat::TEvStatistics::TEvGetStatisticsResult>();
         response->Success = false;
-        runtime.Send(IEventHandle::Create(request->Sender, statistics, response.Release()));
+        runtime.Send(IEventHandle::Create(request->Sender, statistics, response.release()));
         runtime.WaitFor("Metadata result", [&] { return future.IsReady(); });
         UNIT_ASSERT(future.GetValue().Success()); // Optional statistics failure preserves metadata.
         UNIT_ASSERT(future.GetValue().Metadata && !future.GetValue().Metadata->StatsLoaded);
@@ -1384,7 +1384,7 @@ Y_UNIT_TEST_SUITE(TKqpQueryTrace) {
                     if (traced) {
                         traceId = NWilson::TTraceId::NewTraceId(15, 4095);
                     }
-                    runtime.Send(IEventHandle::Create(NKqp::MakeKqpProxyID(runtime.GetNodeId()), replyTo,
+                    runtime.Send(new IEventHandle(NKqp::MakeKqpProxyID(runtime.GetNodeId()), replyTo,
                         request.Release(), 0, 0, nullptr, std::move(traceId)));
                 };
                 send(sender, traceFirst);
@@ -1531,7 +1531,7 @@ Y_UNIT_TEST_SUITE(TKqpQueryTrace) {
             request->Record.MutableRequest()->SetType(type);
             request->Record.MutableRequest()->SetSessionId(session);
             ActorIdToProto(firstSender, request->Record.MutableRequestActorId());
-            runtime.Send(IEventHandle::Create(NKqp::MakeKqpProxyID(runtime.GetNodeId(0)), firstSender, request.Release()));
+            runtime.Send(new IEventHandle(NKqp::MakeKqpProxyID(runtime.GetNodeId(0)), firstSender, request.Release()));
             TDispatchOptions blocked;
             blocked.FinalEvents.emplace_back([&](IEventHandle&) { return bool(compile); });
             runtime.DispatchEvents(blocked);
@@ -2255,7 +2255,7 @@ Y_UNIT_TEST_SUITE(TKqpQueryTrace) {
         if (tracing) {
             traceId = NWilson::TTraceId::NewTraceId(15, 4095);
         }
-        runtime.Send(IEventHandle::Create(NKqp::MakeKqpProxyID(runtime.GetNodeId(requestNode)), sender,
+        runtime.Send(new IEventHandle(NKqp::MakeKqpProxyID(runtime.GetNodeId(requestNode)), sender,
             request.Release(), 0, 0, nullptr, std::move(traceId)));
         TDispatchOptions compileBlocked;
         compileBlocked.FinalEvents.emplace_back([&](IEventHandle&) { return bool(blockedCompile); });

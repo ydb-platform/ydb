@@ -305,9 +305,9 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerService) {
         runtime.GrabEdgeEvent<NMemory::TEvConsumerRegister>(memory);
         const auto sender = runtime.AllocateEdgeActor();
         auto add = [&](double weight) {
-            auto ev = THolder<NScheduler::TEvAddDatabase>(NActors::NewEvent<NScheduler::TEvAddDatabase>("db"));
+            auto ev = NActors::MakeEventUnique<NScheduler::TEvAddDatabase>("db");
             ev->Weight = weight;
-            runtime.Send(IEventHandle::Create(service, sender, ev.Release()));
+            runtime.Send(IEventHandle::Create(service, sender, ev.release()));
             return scheduler->GetStaticTree();
         };
         const auto first = add(1);
@@ -347,7 +347,7 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerService) {
         remove();
         UNIT_ASSERT(!scheduler->GetStaticTree()->GetDatabase("db")->GetPool(poolId));
 
-        auto add = THolder<NScheduler::TEvAddQuery>(NActors::NewEvent<NScheduler::TEvAddQuery>());
+        auto add = THolder(NActors::NewEvent<NScheduler::TEvAddQuery>());
         add->DatabaseId = "db";
         if (!DefaultPool) {
             add->PoolId = poolId;
@@ -396,11 +396,11 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerService) {
             runtime.Send(IEventHandle::Create(service, sender, NActors::NewEvent<NScheduler::TEvAddPool>("db", "pool", settings)), 0, true);
 
             auto registerQuery = [&](ui64 id) {
-                auto event = THolder<NScheduler::TEvAddQuery>(NActors::NewEvent<NScheduler::TEvAddQuery>());
+                auto event = NActors::MakeEventUnique<NScheduler::TEvAddQuery>();
                 event->DatabaseId = "db";
                 event->PoolId = "pool";
                 event->QueryId = id;
-                runtime.Send(IEventHandle::Create(service, sender, event.Release(), 0, id), 0, true);
+                runtime.Send(IEventHandle::Create(service, sender, event.release(), 0, id), 0, true);
                 return runtime.GrabEdgeEvent<NScheduler::TEvQueryResponse>(sender)->Get()->Query;
             };
 
@@ -487,7 +487,7 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerService) {
             runtime.Send(manager, executer, start.Release(), 1, true);
             auto request = runtime.GrabEdgeEvent<NScheduler::TEvAddQuery>(schedulerActor);
             state->MarkRequestAsCancelled(executer);
-            auto response = THolder<NScheduler::TEvQueryResponse>(NActors::NewEvent<NScheduler::TEvQueryResponse>());
+            auto response = THolder(NActors::NewEvent<NScheduler::TEvQueryResponse>());
             if (Enabled) {
                 response->Query = scheduler.AddOrUpdateQuery("database", "pool", 42);
                 if (canonical) {
@@ -818,11 +818,11 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerService) {
         const TActorId sender = runtime.AllocateEdgeActor();
         runtime.Send(IEventHandle::Create(service, sender, NActors::NewEvent<NScheduler::TEvAddPool>("db", "pool", poolSettings)), 0, true);
 
-        auto addQuery = THolder<NScheduler::TEvAddQuery>(NActors::NewEvent<NScheduler::TEvAddQuery>());
+        auto addQuery = NActors::MakeEventUnique<NScheduler::TEvAddQuery>();
         addQuery->DatabaseId = "db";
         addQuery->PoolId = "pool";
         addQuery->QueryId = 1;
-        runtime.Send(IEventHandle::Create(service, sender, addQuery.Release(), 0, 1), 0, true);
+        runtime.Send(IEventHandle::Create(service, sender, addQuery.release(), 0, 1), 0, true);
         UNIT_ASSERT_VALUES_EQUAL(!!runtime.GrabEdgeEvent<NScheduler::TEvQueryResponse>(sender)->Get()->Query, CpuEnabled);
 
         runtime.SimulateSleep(TDuration::Seconds(1));

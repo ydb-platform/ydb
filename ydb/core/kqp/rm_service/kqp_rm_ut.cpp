@@ -1299,10 +1299,10 @@ void KqpRm::TotalLimitReconfigure() {
     // the resource broker queue config as the resource manager receives it; the handler does not reply, so
     // dispatch in short slices until the node total shows the new limit
     auto setTotal = [&](ui64 memory, ui64 expectedFree) {
-        auto response = THolder<TEvResourceBroker::TEvConfigResponse>(NActors::NewEvent<TEvResourceBroker::TEvConfigResponse>());
+        auto response = NActors::MakeEventUnique<TEvResourceBroker::TEvConfigResponse>();
         response->QueueConfig.ConstructInPlace();
         response->QueueConfig->MutableLimit()->SetMemory(memory);
-        Runtime->Send(IEventHandle::Create(ResourceManagers.front(), Runtime->AllocateEdgeActor(), response.Release()));
+        Runtime->Send(IEventHandle::Create(ResourceManagers.front(), Runtime->AllocateEdgeActor(), response.release()));
         for (int i = 0; i < 100 && rm->GetLocalResources().Memory != expectedFree; ++i) {
             Runtime->DispatchEvents(TDispatchOptions(), TDuration::MilliSeconds(10));
         }
@@ -3384,10 +3384,10 @@ void KqpRm::ArenaShrinksWhenNodeTotalDrops() {
 
     // the resource broker queue config as the resource manager receives it, as in TotalLimitReconfigure
     auto setTotal = [&](ui64 memory) {
-        auto response = THolder<TEvResourceBroker::TEvConfigResponse>(NActors::NewEvent<TEvResourceBroker::TEvConfigResponse>());
+        auto response = NActors::MakeEventUnique<TEvResourceBroker::TEvConfigResponse>();
         response->QueueConfig.ConstructInPlace();
         response->QueueConfig->MutableLimit()->SetMemory(memory);
-        Runtime->Send(IEventHandle::Create(ResourceManagers.front(), Runtime->AllocateEdgeActor(), response.Release()));
+        Runtime->Send(IEventHandle::Create(ResourceManagers.front(), Runtime->AllocateEdgeActor(), response.release()));
         Runtime->DispatchEvents(TDispatchOptions(), TDuration::MilliSeconds(10));
     };
 
@@ -3432,10 +3432,10 @@ void KqpRm::ArenaReclaimsSurplusWhileGrowthIsWanted() {
 
     auto rm = GetKqpResourceManager(ResourceManagers.front().NodeId());
     auto setTotal = [&](ui64 memory) {
-        auto response = THolder<TEvResourceBroker::TEvConfigResponse>(NActors::NewEvent<TEvResourceBroker::TEvConfigResponse>());
+        auto response = NActors::MakeEventUnique<TEvResourceBroker::TEvConfigResponse>();
         response->QueueConfig.ConstructInPlace();
         response->QueueConfig->MutableLimit()->SetMemory(memory);
-        Runtime->Send(IEventHandle::Create(ResourceManagers.front(), Runtime->AllocateEdgeActor(), response.Release()));
+        Runtime->Send(IEventHandle::Create(ResourceManagers.front(), Runtime->AllocateEdgeActor(), response.release()));
         Runtime->DispatchEvents(TDispatchOptions(), TDuration::MilliSeconds(10));
     };
 

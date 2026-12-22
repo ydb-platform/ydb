@@ -77,7 +77,7 @@ public:
     }
 
     void ExpectClosingQueryCancelled(const TString& sessionId) {
-        auto request = THolder<TEvKqp::TEvQueryRequest>(NActors::NewEvent<TEvKqp::TEvQueryRequest>());
+        auto request = NActors::MakeEventUnique<TEvKqp::TEvQueryRequest>();
         auto* query = request->Record.MutableRequest();
         query->SetSessionId(sessionId);
         query->SetDatabase("/Root");
@@ -85,7 +85,7 @@ public:
         query->SetType(NKikimrKqp::QUERY_TYPE_SQL_DML);
         query->SetQuery("SELECT 1;");
         query->SetKeepSession(true);
-        Runtime->Send(IEventHandle::Create(Proxy(), Sender, request.Release()));
+        Runtime->Send(IEventHandle::Create(Proxy(), Sender, request.release()));
         auto response = Runtime->GrabEdgeEventRethrow<TEvKqp::TEvQueryResponse>(Sender);
         UNIT_ASSERT_VALUES_EQUAL(response->Get()->Record.GetYdbStatus(), Ydb::StatusIds::CANCELLED);
         UNIT_ASSERT_STRING_CONTAINS(response->Get()->Record.ShortDebugString(), "KILL SESSION");

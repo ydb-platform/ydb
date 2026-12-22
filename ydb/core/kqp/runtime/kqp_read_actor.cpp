@@ -1081,7 +1081,7 @@ public:
         ReadIdByTabletId[state->TabletId].push_back(id);
 
         bool newPipe = HasEstablishedPipe.insert(state->TabletId).second;
-        Send(PipeCacheId, NActors::NewEvent<TEvPipeCache::TEvForward>(
+        Send(PipeCacheId, new TEvPipeCache::TEvForward(
             ev.Release(), state->TabletId, TEvPipeCache::TEvForwardOptions{
                 .AutoConnect = newPipe,
                 .Subscribe = newPipe}),
@@ -1352,7 +1352,7 @@ public:
             auto* state = Reads[id].Shard;
             auto cancel = MakeHolder<TEvDataShard::TEvReadCancel>();
             cancel->Record.SetReadId(id);
-            Send(PipeCacheId, NActors::NewEvent<TEvPipeCache::TEvForward>(cancel.Release(), state->TabletId, false));
+            Send(PipeCacheId, new TEvPipeCache::TEvForward(cancel.Release(), state->TabletId, false));
 
             Reads[id].Reset();
             ResetReads++;
@@ -1621,7 +1621,7 @@ public:
                             {"limit", limit},
                             {"seqNo", record.GetSeqNo()});
                         bool newPipe = HasEstablishedPipe.insert(Reads[id].Shard->TabletId).second;
-                        Send(PipeCacheId, NActors::NewEvent<TEvPipeCache::TEvForward>(request.Release(), Reads[id].Shard->TabletId, TEvPipeCache::TEvForwardOptions{
+                        Send(PipeCacheId, new TEvPipeCache::TEvForward(request.Release(), Reads[id].Shard->TabletId, TEvPipeCache::TEvForwardOptions{
                             .AutoConnect = newPipe,
                             .Subscribe = newPipe}),
                             IEventHandle::FlagTrackDelivery);

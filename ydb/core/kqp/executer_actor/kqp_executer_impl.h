@@ -1116,11 +1116,11 @@ protected:
         if (IsSchedulable()) {
             const auto schedulerServiceId = MakeKqpSchedulerServiceId(SelfId().NodeId());
 
-            auto addQueryEvent = THolder<NScheduler::TEvAddQuery>(NActors::NewEvent<NScheduler::TEvAddQuery>());
+            auto addQueryEvent = NActors::MakeEventUnique<NScheduler::TEvAddQuery>();
             addQueryEvent->DatabaseId = databaseId;
             addQueryEvent->PoolId = poolId;
             addQueryEvent->QueryId = TxId;
-            this->Send(schedulerServiceId, addQueryEvent.Release(), 0, TxId);
+            this->Send(schedulerServiceId, addQueryEvent.release(), 0, TxId);
 
             Query = (co_await ActorWaitForEvent<NScheduler::TEvQueryResponse>(TxId))->Get()->Query; // TODO: Y_DEFER
         }
@@ -1966,9 +1966,9 @@ protected:
         this->Send(Target, ResponseEv.release());
 
         if (IsSchedulable()) {
-            auto removeQueryEvent = THolder<NScheduler::TEvRemoveQuery>(NActors::NewEvent<NScheduler::TEvRemoveQuery>());
+            auto removeQueryEvent = NActors::MakeEventUnique<NScheduler::TEvRemoveQuery>();
             removeQueryEvent->QueryId = TxId;
-            this->Send(MakeKqpSchedulerServiceId(SelfId().NodeId()), removeQueryEvent.Release());
+            this->Send(MakeKqpSchedulerServiceId(SelfId().NodeId()), removeQueryEvent.release());
         }
 
         for (auto channelPair: ResultChannelProxies) {

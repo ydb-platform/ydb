@@ -3773,7 +3773,7 @@ Y_UNIT_TEST_SUITE(KqpSinkTx) {
                 UNIT_ASSERT(emptyTablet);
                 UNIT_ASSERT(emptyTablet->SysLocksTable().GetRawLock(lockId));
                 const auto hasOpenTx = [&](ui64 shard) {
-                    runtime.SendToPipe(shard, edge, NActors::NewEvent<TEvDataShard::TEvGetOpenTxs>(pathId));
+                    runtime.SendToPipe(shard, edge, new TEvDataShard::TEvGetOpenTxs(pathId));
                     return runtime.GrabEdgeEventRethrow<TEvDataShard::TEvGetOpenTxsResult>(edge)->Get()->OpenTxs.contains(lockId);
                 };
                 UNIT_ASSERT(hasOpenTx(dataShard));
@@ -4161,7 +4161,7 @@ Y_UNIT_TEST_SUITE(KqpSinkTx) {
 
             if constexpr (LoseIndependentCopy) {
                 const auto table = Navigate(runtime, edge, path, NSchemeCache::TSchemeCacheNavigate::EOp::OpUnknown);
-                runtime.SendToPipe(left, edge, NActors::NewEvent<TEvDataShard::TEvGetOpenTxs>(table->ResultSet.at(0).TableId.PathId));
+                runtime.SendToPipe(left, edge, new TEvDataShard::TEvGetOpenTxs(table->ResultSet.at(0).TableId.PathId));
                 const auto open = runtime.GrabEdgeEventRethrow<TEvDataShard::TEvGetOpenTxsResult>(edge);
                 UNIT_ASSERT(!open->Get()->OpenTxs.contains(lockId));
                 LoseLockOnShard(runtime, edge, left, lockId, lockNodeId);

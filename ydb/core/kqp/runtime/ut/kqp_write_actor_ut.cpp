@@ -303,7 +303,7 @@ public:
     }
 
     void Execute(TSinkOwner::TAction action = [](auto&, auto&) {}) {
-        Runtime.Send(Owner, Edge, NActors::NewEvent<TSinkOwner::TEvExecute>(std::move(action)));
+        Runtime.Send(Owner, Edge, new TSinkOwner::TEvExecute(std::move(action)));
         UNIT_ASSERT(Runtime.GrabEdgeEvent<TEvents::TEvWakeup>(Edge, TDuration::Seconds(1)));
         UNIT_ASSERT_C(Callbacks.Errors.Empty(), Callbacks.Errors.ToOneLineString());
     }
@@ -373,7 +373,7 @@ public:
 
     void FailWriteTerminally(const TWrite& write, const NKikimrDataEvents::TEvWriteResult::EStatus& status) {
         SendWriteError(write, status);
-        Runtime.Send(Owner, Edge, NActors::NewEvent<TSinkOwner::TEvExecute>([](auto&, auto&) {}));
+        Runtime.Send(Owner, Edge, new TSinkOwner::TEvExecute([](auto&, auto&) {}));
         UNIT_ASSERT(Runtime.GrabEdgeEvent<TEvents::TEvWakeup>(Edge, TDuration::Seconds(1)));
         UNIT_ASSERT_C(!Callbacks.Errors.Empty(),
             "Expected the query to fail once the retry budget is exhausted");
@@ -411,7 +411,7 @@ public:
             RowPartitions = std::move(partitions);
         }
         // Exhaust the write budget through the normal retry path, without timers.
-        Runtime.Send(write->Sender, PipeCache, NActors::NewEvent<TEvPipeCache::TEvDeliveryProblem>(write->Get()->TabletId, false));
+        Runtime.Send(write->Sender, PipeCache, new TEvPipeCache::TEvDeliveryProblem(write->Get()->TabletId, false));
         Resolve();
     }
 
@@ -487,7 +487,7 @@ private:
         sharding->AddColumnShards(ShardId);
         sharding->MutableHashSharding()->AddColumns("key");
         entry.ColumnTableInfo = std::move(info);
-        Runtime.Send(event->Sender, SchemeCache, NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(request));
+        Runtime.Send(event->Sender, SchemeCache, new TEvTxProxySchemeCache::TEvNavigateKeySetResult(request));
     }
 
     void ResolveRowTable() {
@@ -507,7 +507,7 @@ private:
         auto& entry = request->ResultSet.front();
         entry.Status = NSchemeCache::TSchemeCacheRequest::EStatus::OkData;
         entry.KeyDescription->Partitioning = std::make_shared<TPartitioning>(std::move(partitions));
-        Runtime.Send(event->Sender, SchemeCache, NActors::NewEvent<TEvTxProxySchemeCache::TEvResolveKeySetResult>(request));
+        Runtime.Send(event->Sender, SchemeCache, new TEvTxProxySchemeCache::TEvResolveKeySetResult(request));
     }
 
     TIntrusivePtr<TKqpCounters> Counters = MakeIntrusive<TKqpCounters>(MakeIntrusive<NMonitoring::TDynamicCounters>());
@@ -583,7 +583,7 @@ Y_UNIT_TEST_SUITE(KqpBufferWriteActor) {
 
     void SendBufferFrame(TTestActorRuntime& runtime, TActorId edge, TActorId owner, TVector<ui64> keys, bool close) {
         // Queue the frame behind the owner's bootstrap, even for the first send after Register().
-        runtime.Send(owner, edge, NActors::NewEvent<TSinkOwner::TEvExecute>([=](auto& sink, auto& factory) {
+        runtime.Send(owner, edge, new TSinkOwner::TEvExecute([=](auto& sink, auto& factory) {
             sink.SendData(MakeData(factory, keys), 0, Nothing(), close);
         }), 0, /*viaActorSystem=*/true);
         UNIT_ASSERT(runtime.GrabEdgeEvent<TEvents::TEvWakeup>(edge));
@@ -680,7 +680,7 @@ Y_UNIT_TEST_SUITE(KqpBufferWriteActor) {
         if (returning) {
             UNIT_ASSERT_VALUES_EQUAL(callbacks.ReturnedKeys, (TVector<ui64>{42, 43}));
         }
-        runtime.Send(buffer, edge, NActors::NewEvent<TEvKqpBuffer::TEvTerminate>());
+        runtime.Send(buffer, edge, new TEvKqpBuffer::TEvTerminate());
         runtime.Send(owner, edge, new TEvents::TEvPoison());
         UNIT_ASSERT(runtime.GrabEdgeEvent<TEvents::TEvWakeup>(edge));
     }
@@ -735,7 +735,7 @@ Y_UNIT_TEST_SUITE(KqpBufferWriteActor) {
             }
             // Cumulative bytes also catch a projection charged during construction and detached before Send.
             const auto bytes = alloc->Ref().GetOffloadedBytes();
-            runtime.Send(buffer, edge, NActors::NewEvent<TEvKqpBuffer::TEvTerminate>());
+            runtime.Send(buffer, edge, new TEvKqpBuffer::TEvTerminate());
             runtime.Send(owner, edge, new TEvents::TEvPoison());
             UNIT_ASSERT(runtime.GrabEdgeEvent<TEvents::TEvWakeup>(edge));
             return bytes;
@@ -778,7 +778,7 @@ Y_UNIT_TEST_SUITE(KqpBufferWriteActor) {
         const auto owner = runtime.Register(new TSinkOwner(callbacks, settings));
         SendBufferFrame(runtime, edge, owner, {41}, false);
         runtime.WaitFor("first frame acknowledged", [&] { return callbacks.Resumes > 0; });
-        runtime.Send(owner, edge, NActors::NewEvent<TSinkOwner::TEvExecute>([&receiverLimit](auto& sink, auto& factory) {
+        runtime.Send(owner, edge, new TSinkOwner::TEvExecute([&receiverLimit](auto& sink, auto& factory) {
             sink.SendData(MakeData(factory, {42}), 0, Nothing(), true);
             // Admit exactly the first RETURNING batch, independently of the allocator's page size.
             auto& pool = factory.GetPagePool();
@@ -805,7 +805,7 @@ Y_UNIT_TEST_SUITE(KqpBufferWriteActor) {
 
         callbacks.ReturningRowLimit = 2;
         const auto resumes = callbacks.Resumes;
-        runtime.Send(owner, edge, NActors::NewEvent<TSinkOwner::TEvExecute>([](auto& sink, auto& factory) {
+        runtime.Send(owner, edge, new TSinkOwner::TEvExecute([](auto& sink, auto& factory) {
             factory.GetPagePool().SetLimit(0);
             factory.GetPagePool().SetIncreaseMemoryLimitCallback({});
             sink.OnOutputConsumerReady();
@@ -818,14 +818,14 @@ Y_UNIT_TEST_SUITE(KqpBufferWriteActor) {
         runtime.Send(new IEventHandle(request->Sender, pipe,
             NEvents::TDataEvents::TEvWriteResult::BuildCompleted(ShardId).release(), 0, request->Cookie));
         runtime.WaitFor("closing ACK delivered after quota error", [&] { return replies.begin()->second == 3; });
-        runtime.Send(owner, edge, NActors::NewEvent<TSinkOwner::TEvExecute>([](auto& sink, auto&) {
+        runtime.Send(owner, edge, new TSinkOwner::TEvExecute([](auto& sink, auto&) {
             UNIT_ASSERT_VALUES_EQUAL(sink.GetEgressStats().Chunks, 1);
         }), 0, /*viaActorSystem=*/true);
         UNIT_ASSERT(runtime.GrabEdgeEvent<TEvents::TEvWakeup>(edge));
         UNIT_ASSERT(!callbacks.Finished);
         UNIT_ASSERT_VALUES_EQUAL(callbacks.Resumes, resumes);
         UNIT_ASSERT_VALUES_EQUAL(callbacks.Errors.Size(), 1);
-        runtime.Send(buffer, edge, NActors::NewEvent<TEvKqpBuffer::TEvTerminate>());
+        runtime.Send(buffer, edge, new TEvKqpBuffer::TEvTerminate());
         runtime.Send(owner, edge, new TEvents::TEvPoison());
         UNIT_ASSERT(runtime.GrabEdgeEvent<TEvents::TEvWakeup>(edge));
     }
@@ -855,7 +855,7 @@ Y_UNIT_TEST_SUITE(KqpBufferWriteActor) {
         const auto owner = runtime.Register(new TSinkOwner(returning, settings));
         SendBufferFrame(runtime, edge, owner, {41, 42, 43}, true);
         runtime.SimulateSleep(TDuration::MilliSeconds(1));
-        runtime.Send(owner, edge, NActors::NewEvent<TSinkOwner::TEvExecute>([](auto& sink, auto&) {
+        runtime.Send(owner, edge, new TSinkOwner::TEvExecute([](auto& sink, auto&) {
             UNIT_ASSERT_VALUES_EQUAL(sink.GetEgressStats().Chunks, 1);
         }));
         UNIT_ASSERT(runtime.GrabEdgeEvent<TEvents::TEvWakeup>(edge));
@@ -877,7 +877,7 @@ Y_UNIT_TEST_SUITE(KqpBufferWriteActor) {
 
         for (size_t limit : {2, 3}) {
             returning.ReturningRowLimit = limit;
-            runtime.Send(owner, edge, NActors::NewEvent<TSinkOwner::TEvExecute>([](auto& sink, auto&) {
+            runtime.Send(owner, edge, new TSinkOwner::TEvExecute([](auto& sink, auto&) {
                 sink.OnOutputConsumerReady();
                 UNIT_ASSERT_VALUES_EQUAL(sink.GetEgressStats().Chunks, 1);
             }));
@@ -889,7 +889,7 @@ Y_UNIT_TEST_SUITE(KqpBufferWriteActor) {
         // After the early closing ACK, one message carries both the rows and IsFinal.
         UNIT_ASSERT_VALUES_EQUAL(replies.at(forward), 2);
         UNIT_ASSERT_C(returning.Errors.Empty(), returning.Errors.ToOneLineString());
-        runtime.Send(buffer, edge, NActors::NewEvent<TEvKqpBuffer::TEvTerminate>());
+        runtime.Send(buffer, edge, new TEvKqpBuffer::TEvTerminate());
         for (const auto id : {firstOwner, owner}) {
             runtime.Send(id, edge, new TEvents::TEvPoison());
             UNIT_ASSERT(runtime.GrabEdgeEvent<TEvents::TEvWakeup>(edge));
@@ -955,7 +955,7 @@ Y_UNIT_TEST_SUITE(KqpBufferWriteActor) {
         UNIT_ASSERT_VALUES_EQUAL(returning.ReturnedKeys, (TVector<ui64>{42}));
         UNIT_ASSERT_VALUES_EQUAL(other.ReturnedKeys, (TVector<ui64>{43}));
         // A's input was acknowledged before the flush. B has received only rows.
-        runtime.Send(producerB, edge, NActors::NewEvent<TSinkOwner::TEvExecute>([](auto& sink, auto&) {
+        runtime.Send(producerB, edge, new TSinkOwner::TEvExecute([](auto& sink, auto&) {
             UNIT_ASSERT(sink.GetFreeSpace() < 0);
             UNIT_ASSERT_VALUES_EQUAL(sink.GetEgressStats().Chunks, 0);
         }));
@@ -972,7 +972,7 @@ Y_UNIT_TEST_SUITE(KqpBufferWriteActor) {
         runtime.WaitFor("producer B finished", [&] { return other.Finished; });
         UNIT_ASSERT_C(returning.Errors.Empty(), returning.Errors.ToOneLineString());
         UNIT_ASSERT_C(other.Errors.Empty(), other.Errors.ToOneLineString());
-        runtime.Send(buffer, edge, NActors::NewEvent<TEvKqpBuffer::TEvTerminate>());
+        runtime.Send(buffer, edge, new TEvKqpBuffer::TEvTerminate());
         for (const auto owner : {producerA, producerB}) {
             runtime.Send(owner, edge, new TEvents::TEvPoison());
             UNIT_ASSERT(runtime.GrabEdgeEvent<TEvents::TEvWakeup>(edge));
@@ -1032,7 +1032,7 @@ Y_UNIT_TEST_SUITE(KqpBufferWriteActor) {
             *settings.AddReturningColumns() = settings.GetColumns(0);
         }
         const auto owner = runtime.Register(new TSinkOwner(callbacks, settings));
-        runtime.Send(owner, edge, NActors::NewEvent<TSinkOwner::TEvExecute>([](auto& sink, auto& factory) {
+        runtime.Send(owner, edge, new TSinkOwner::TEvExecute([](auto& sink, auto& factory) {
             sink.SendData(MakeData(factory, {1}), 0, Nothing(), true);
         }), 0, /*viaActorSystem=*/true);
         UNIT_ASSERT(runtime.GrabEdgeEvent<TEvents::TEvWakeup>(edge));
@@ -1041,12 +1041,12 @@ Y_UNIT_TEST_SUITE(KqpBufferWriteActor) {
         });
         UNIT_ASSERT_C(callbacks.Errors.Empty(), callbacks.Errors.ToOneLineString());
         auto flushStatement = [&] {
-            auto flush = THolder<TEvKqpBuffer::TEvFlush>(NActors::NewEvent<TEvKqpBuffer::TEvFlush>());
+            auto flush = MakeHolder<TEvKqpBuffer::TEvFlush>();
             flush->ExecuterActorId = edge;
             runtime.Send(buffer, edge, flush.Release());
         };
         auto commit = [&] {
-            auto event = THolder<TEvKqpBuffer::TEvCommit>(NActors::NewEvent<TEvKqpBuffer::TEvCommit>());
+            auto event = MakeHolder<TEvKqpBuffer::TEvCommit>();
             event->ExecuterActorId = edge;
             event->TxId = 99;
             runtime.Send(buffer, edge, event.Release());
@@ -1067,7 +1067,7 @@ Y_UNIT_TEST_SUITE(KqpBufferWriteActor) {
         const auto& operation = record.GetOperations(0);
         UNIT_ASSERT(operation.HasWriteSeqNum());
         runtime.EnableScheduleForActor(write->Sender);
-        runtime.Send(write->Sender, pipe, NActors::NewEvent<TEvPipeCache::TEvDeliveryProblem>(ShardId, false));
+        runtime.Send(write->Sender, pipe, new TEvPipeCache::TEvDeliveryProblem(ShardId, false));
         auto resolve = runtime.GrabEdgeEvent<TResolve>(scheme);
         UNIT_ASSERT(resolve);
         auto replyToResolve = [&](bool success) {
@@ -1079,7 +1079,7 @@ Y_UNIT_TEST_SUITE(KqpBufferWriteActor) {
             } else {
                 request->ErrorCount = 1;
             }
-            runtime.Send(resolve->Sender, scheme, NActors::NewEvent<TEvTxProxySchemeCache::TEvResolveKeySetResult>(request));
+            runtime.Send(resolve->Sender, scheme, new TEvTxProxySchemeCache::TEvResolveKeySetResult(request));
         };
         if (retryTimer) {
             replyToResolve(false);
@@ -1091,7 +1091,7 @@ Y_UNIT_TEST_SUITE(KqpBufferWriteActor) {
                 commit();
             }
             // A forced flush and another delivery notification must leave the original cookie valid.
-            runtime.Send(write->Sender, pipe, NActors::NewEvent<TEvPipeCache::TEvDeliveryProblem>(ShardId, false));
+            runtime.Send(write->Sender, pipe, new TEvPipeCache::TEvDeliveryProblem(ShardId, false));
             runtime.SimulateSleep(TDuration::MilliSeconds(1));
             for (const auto& event : runtime.CaptureMailboxEvents(pipe.Hint(), pipe.NodeId())) {
                 UNIT_ASSERT(event->GetTypeRewrite() != TEvPipeCache::EvForward);
@@ -1178,7 +1178,7 @@ Y_UNIT_TEST_SUITE(KqpBufferWriteActor) {
 
     void CheckPendingRollback(TTestActorRuntime& runtime, TActorId writer, TActorId edge, TActorId pipeCache,
             const IKqpTransactionManagerPtr& manager, const std::function<void()>& deliverLateEvent) {
-        auto rollback = THolder<TEvKqpBuffer::TEvRollback>(NActors::NewEvent<TEvKqpBuffer::TEvRollback>());
+        auto rollback = MakeHolder<TEvKqpBuffer::TEvRollback>();
         rollback->ExecuterActorId = edge;
         runtime.Send(writer, edge, rollback.Release());
         auto rollbackWrite = runtime.GrabEdgeEvent<TEvPipeCache::TEvForward>(pipeCache);
@@ -1253,7 +1253,7 @@ Y_UNIT_TEST_SUITE(KqpBufferWriteActor) {
         TCallbacks callbacks;
         const auto owner = runtime.Register(new TSinkOwner(callbacks, settings));
         runtime.SimulateSleep(TDuration::MilliSeconds(1));
-        runtime.Send(owner, edge, NActors::NewEvent<TSinkOwner::TEvExecute>([](auto& sink, auto& factory) {
+        runtime.Send(owner, edge, new TSinkOwner::TEvExecute([](auto& sink, auto& factory) {
             sink.SendData(MakeData(factory, {1}), 0, Nothing(), true);
         }));
         UNIT_ASSERT(runtime.GrabEdgeEvent<TEvents::TEvWakeup>(edge));
@@ -1267,12 +1267,12 @@ Y_UNIT_TEST_SUITE(KqpBufferWriteActor) {
             request->ResultSet.front().Status = NSchemeCache::TSchemeCacheRequest::EStatus::OkData;
             request->ResultSet.front().KeyDescription->Partitioning = partitioning;
             runtime.Send(initialResolve->Sender, schemeCache,
-                NActors::NewEvent<TEvTxProxySchemeCache::TEvResolveKeySetResult>(request));
+                new TEvTxProxySchemeCache::TEvResolveKeySetResult(request));
         }
         runtime.WaitFor("forward sink finished", [&] { return callbacks.Finished || !callbacks.Errors.Empty(); });
         UNIT_ASSERT_C(callbacks.Errors.Empty(), callbacks.Errors.ToOneLineString());
 
-        auto flush = THolder<TEvKqpBuffer::TEvFlush>(NActors::NewEvent<TEvKqpBuffer::TEvFlush>());
+        auto flush = MakeHolder<TEvKqpBuffer::TEvFlush>();
         flush->ExecuterActorId = edge;
         runtime.Send(writer, edge, flush.Release());
         auto dataWrite = runtime.GrabEdgeEvent<TEvPipeCache::TEvForward>(pipeCache);
@@ -1286,14 +1286,14 @@ Y_UNIT_TEST_SUITE(KqpBufferWriteActor) {
             if (split) {
                 // The WSN write is still unacknowledged when its pipe breaks.
                 UNIT_ASSERT(record.GetOperations(0).HasWriteSeqNum());
-                runtime.Send(dataWrite->Sender, pipeCache, NActors::NewEvent<TEvPipeCache::TEvDeliveryProblem>(ShardId, false));
+                runtime.Send(dataWrite->Sender, pipeCache, new TEvPipeCache::TEvDeliveryProblem(ShardId, false));
                 auto resolve = runtime.GrabEdgeEvent<TEvTxProxySchemeCache::TEvResolveKeySet>(schemeCache);
                 UNIT_ASSERT(resolve);
                 auto request = std::move(resolve->Get()->Request);
                 auto& entry = request->ResultSet.at(0);
                 entry.Status = NSchemeCache::TSchemeCacheRequest::EStatus::OkData;
                 entry.KeyDescription->Partitioning = MakeSplitPartitioning();
-                runtime.Send(resolve->Sender, schemeCache, NActors::NewEvent<TEvTxProxySchemeCache::TEvResolveKeySetResult>(request));
+                runtime.Send(resolve->Sender, schemeCache, new TEvTxProxySchemeCache::TEvResolveKeySetResult(request));
 
                 auto error = runtime.GrabEdgeEvent<TEvKqpBuffer::TEvError>(edge);
                 UNIT_ASSERT(error);
@@ -1305,7 +1305,7 @@ Y_UNIT_TEST_SUITE(KqpBufferWriteActor) {
                     UNIT_ASSERT(event->GetTypeRewrite() != TEvPipeCache::EvForward);
                 }
             }
-            runtime.Send(writer, edge, NActors::NewEvent<TEvKqpBuffer::TEvTerminate>());
+            runtime.Send(writer, edge, new TEvKqpBuffer::TEvTerminate());
             runtime.Send(owner, edge, new TEvents::TEvPoison());
             UNIT_ASSERT(runtime.GrabEdgeEvent<TEvents::TEvWakeup>(edge));
             return;
@@ -1340,7 +1340,7 @@ Y_UNIT_TEST_SUITE(KqpBufferWriteActor) {
                 return ev->Sender == writer;
             });
             const auto otherOwner = runtime.Register(new TSinkOwner(otherCallbacks, std::move(settings)));
-            runtime.Send(otherOwner, edge, NActors::NewEvent<TSinkOwner::TEvExecute>([](auto& sink, auto& factory) {
+            runtime.Send(otherOwner, edge, new TSinkOwner::TEvExecute([](auto& sink, auto& factory) {
                 sink.SendData(MakeData(factory, {1}), 0, Nothing(), true);
             }), 0, /* viaActorSystem */ true);
             UNIT_ASSERT(runtime.GrabEdgeEvent<TEvents::TEvWakeup>(edge));
@@ -1366,7 +1366,7 @@ Y_UNIT_TEST_SUITE(KqpBufferWriteActor) {
             UNIT_ASSERT(!manager->BrokenLocks());
         }
 
-        auto commit = THolder<TEvKqpBuffer::TEvCommit>(NActors::NewEvent<TEvKqpBuffer::TEvCommit>());
+        auto commit = MakeHolder<TEvKqpBuffer::TEvCommit>();
         commit->ExecuterActorId = edge;
         commit->TxId = 99;
         runtime.Send(writer, edge, commit.Release());
@@ -1403,7 +1403,7 @@ Y_UNIT_TEST_SUITE(KqpBufferWriteActor) {
                 auto& entry = request->ResultSet.at(0);
                 entry.Status = NSchemeCache::TSchemeCacheRequest::EStatus::OkData;
                 entry.KeyDescription->Partitioning = topology;
-                runtime.Send(resolve->Sender, schemeCache, NActors::NewEvent<TEvTxProxySchemeCache::TEvResolveKeySetResult>(request));
+                runtime.Send(resolve->Sender, schemeCache, new TEvTxProxySchemeCache::TEvResolveKeySetResult(request));
             };
             // A repeated stale result must neither complete the round nor
             // invalidate a participant. Only an accepted result resets the budget.
@@ -1440,7 +1440,7 @@ Y_UNIT_TEST_SUITE(KqpBufferWriteActor) {
                 UNIT_ASSERT(error->Get()->StatusCode == NYql::NDqProto::StatusIds::UNAVAILABLE);
                 UNIT_ASSERT(!manager->BrokenLocks());
             }
-            runtime.Send(writer, edge, NActors::NewEvent<TEvKqpBuffer::TEvTerminate>());
+            runtime.Send(writer, edge, new TEvKqpBuffer::TEvTerminate());
             runtime.Send(owner, edge, new TEvents::TEvPoison());
             UNIT_ASSERT(runtime.GrabEdgeEvent<TEvents::TEvWakeup>(edge));
             return;
@@ -1452,7 +1452,7 @@ Y_UNIT_TEST_SUITE(KqpBufferWriteActor) {
         entry.KeyDescription->Partitioning = split ? MakeSplitPartitioning() : partitioning;
 
         if (outcome == EResolveOutcome::MissingTableMetadata) {
-            runtime.Send(resolve->Sender, schemeCache, NActors::NewEvent<TEvTxProxySchemeCache::TEvResolveKeySetResult>(request));
+            runtime.Send(resolve->Sender, schemeCache, new TEvTxProxySchemeCache::TEvResolveKeySetResult(request));
             auto write = runtime.GrabEdgeEvent<TEvPipeCache::TEvForward>(pipeCache);
             UNIT_ASSERT(write);
             const auto& record = static_cast<const NEvents::TDataEvents::TEvWrite&>(*write->Get()->Ev).Record;
@@ -1467,7 +1467,7 @@ Y_UNIT_TEST_SUITE(KqpBufferWriteActor) {
             return;
         }
         if (outcome == EResolveOutcome::RejectedLock) {
-            runtime.Send(resolve->Sender, schemeCache, NActors::NewEvent<TEvTxProxySchemeCache::TEvResolveKeySetResult>(request));
+            runtime.Send(resolve->Sender, schemeCache, new TEvTxProxySchemeCache::TEvResolveKeySetResult(request));
             auto error = runtime.GrabEdgeEvent<TEvKqpBuffer::TEvError>(edge);
             UNIT_ASSERT(error);
             UNIT_ASSERT(error->Get()->StatusCode == NYql::NDqProto::StatusIds::ABORTED);
@@ -1477,14 +1477,14 @@ Y_UNIT_TEST_SUITE(KqpBufferWriteActor) {
             for (const auto& event : runtime.CaptureMailboxEvents(pipeCache.Hint(), pipeCache.NodeId())) {
                 UNIT_ASSERT(event->GetTypeRewrite() != TEvPipeCache::EvForward);
             }
-            runtime.Send(writer, edge, NActors::NewEvent<TEvKqpBuffer::TEvTerminate>());
+            runtime.Send(writer, edge, new TEvKqpBuffer::TEvTerminate());
             runtime.Send(owner, edge, new TEvents::TEvPoison());
             UNIT_ASSERT(runtime.GrabEdgeEvent<TEvents::TEvWakeup>(edge));
             return;
         }
 
         CheckPendingRollback(runtime, writer, edge, pipeCache, manager, [&] {
-            runtime.Send(resolve->Sender, schemeCache, NActors::NewEvent<TEvTxProxySchemeCache::TEvResolveKeySetResult>(request));
+            runtime.Send(resolve->Sender, schemeCache, new TEvTxProxySchemeCache::TEvResolveKeySetResult(request));
         });
         UNIT_ASSERT_C(callbacks.Errors.Empty(), callbacks.Errors.ToOneLineString());
 
@@ -1572,7 +1572,7 @@ Y_UNIT_TEST_SUITE(KqpBufferWriteActor) {
         }
 
         void Write(TVector<ui64> keys, TString value = "value", bool finished = true) {
-            Runtime.Send(Owner, Edge, NActors::NewEvent<TSinkOwner::TEvExecute>(
+            Runtime.Send(Owner, Edge, new TSinkOwner::TEvExecute(
                 [keys = std::move(keys), value = std::move(value), finished](auto& sink, auto& factory) {
                     sink.SendData(MakeData(factory, keys, value), 0, Nothing(), finished);
                 }), 0, /*viaActorSystem=*/true);
@@ -1585,13 +1585,13 @@ Y_UNIT_TEST_SUITE(KqpBufferWriteActor) {
         }
 
         void Flush() {
-            auto ev = THolder<TEvKqpBuffer::TEvFlush>(NActors::NewEvent<TEvKqpBuffer::TEvFlush>());
+            auto ev = MakeHolder<TEvKqpBuffer::TEvFlush>();
             ev->ExecuterActorId = Edge;
             Runtime.Send(Writer, Edge, ev.Release());
         }
 
         void Commit() {
-            auto ev = THolder<TEvKqpBuffer::TEvCommit>(NActors::NewEvent<TEvKqpBuffer::TEvCommit>());
+            auto ev = MakeHolder<TEvKqpBuffer::TEvCommit>();
             ev->ExecuterActorId = Edge;
             ev->TxId = 99;
             Runtime.Send(Writer, Edge, ev.Release());
@@ -1699,13 +1699,13 @@ Y_UNIT_TEST_SUITE(KqpBufferWriteActor) {
         auto& entry = request->ResultSet.front();
         entry.Status = NSchemeCache::TSchemeCacheRequest::EStatus::OkData;
         entry.KeyDescription->Partitioning = partitioning;
-        fixture.Runtime.Send(resolve->Sender, schemeCache, NActors::NewEvent<TEvTxProxySchemeCache::TEvResolveKeySetResult>(request));
+        fixture.Runtime.Send(resolve->Sender, schemeCache, new TEvTxProxySchemeCache::TEvResolveKeySetResult(request));
         fixture.CheckNoWrite();
 
         fixture.Flush();
         fixture.ReplyWithWriteLock(GrabOrdinaryWrite(fixture, 1, 2, 27));
         UNIT_ASSERT(fixture.Runtime.GrabEdgeEvent<TEvKqpBuffer::TEvResult>(fixture.Edge));
-        fixture.Runtime.Send(fixture.Writer, fixture.Edge, NActors::NewEvent<TEvKqpBuffer::TEvTerminate>());
+        fixture.Runtime.Send(fixture.Writer, fixture.Edge, new TEvKqpBuffer::TEvTerminate());
         fixture.StopSink();
         fixture.Runtime.Send(secondOwner, fixture.Edge, new TEvents::TEvPoison());
         UNIT_ASSERT(fixture.Runtime.GrabEdgeEvent<TEvents::TEvWakeup>(fixture.Edge));
@@ -1730,7 +1730,7 @@ Y_UNIT_TEST_SUITE(KqpBufferWriteActor) {
             fixture.ReplyWithWriteLock(tail);
         }
         UNIT_ASSERT(fixture.Runtime.GrabEdgeEvent<TEvKqpBuffer::TEvResult>(fixture.Edge));
-        fixture.Runtime.Send(fixture.Writer, fixture.Edge, NActors::NewEvent<TEvKqpBuffer::TEvTerminate>());
+        fixture.Runtime.Send(fixture.Writer, fixture.Edge, new TEvKqpBuffer::TEvTerminate());
         fixture.StopSink();
     }
 
@@ -1864,7 +1864,7 @@ Y_UNIT_TEST_SUITE(KqpBufferWriteActor) {
         UNIT_ASSERT_STRING_CONTAINS(error->Get()->Issues.ToOneLineString(),
             "requires 16777217 bytes, exceeding DataShardMaxWritePayloadBytes of 16777216");
         fixture.CheckNoWrite();
-        fixture.Runtime.Send(fixture.Writer, fixture.Edge, NActors::NewEvent<TEvKqpBuffer::TEvTerminate>());
+        fixture.Runtime.Send(fixture.Writer, fixture.Edge, new TEvKqpBuffer::TEvTerminate());
         fixture.StopSink();
     }
 
@@ -1917,7 +1917,7 @@ Y_UNIT_TEST_SUITE(KqpBufferWriteActor) {
             }
         }
         fixture.CheckNoWrite();
-        fixture.Runtime.Send(fixture.Writer, fixture.Edge, NActors::NewEvent<TEvKqpBuffer::TEvTerminate>());
+        fixture.Runtime.Send(fixture.Writer, fixture.Edge, new TEvKqpBuffer::TEvTerminate());
         fixture.StopSink();
     }
 
@@ -1961,7 +1961,7 @@ Y_UNIT_TEST_SUITE(KqpBufferWriteActor) {
             UNIT_ASSERT_VALUES_EQUAL(write.Record.GetTxMode(), NKikimrDataEvents::TEvWrite::MODE_PREPARE);
             UNIT_ASSERT_VALUES_EQUAL(write.Record.OperationsSize(), 0);
         }
-        fixture.Runtime.Send(fixture.Writer, fixture.Edge, NActors::NewEvent<TEvKqpBuffer::TEvTerminate>());
+        fixture.Runtime.Send(fixture.Writer, fixture.Edge, new TEvKqpBuffer::TEvTerminate());
         fixture.StopSink();
         fixture.Runtime.Send(owner, fixture.Edge, new TEvents::TEvPoison());
         UNIT_ASSERT(fixture.Runtime.GrabEdgeEvent<TEvents::TEvWakeup>(fixture.Edge));
@@ -2034,7 +2034,7 @@ Y_UNIT_TEST_SUITE(KqpBufferWriteActor) {
         auto sendBatch = [&](TCallbacks& callbacks, i64 priority, TVector<ui64> keys) {
             settings.SetPriority(priority);
             const auto owner = runtime.Register(new TSinkOwner(callbacks, settings));
-            runtime.Send(owner, edge, NActors::NewEvent<TSinkOwner::TEvExecute>([keys = std::move(keys)](auto& sink, auto& factory) {
+            runtime.Send(owner, edge, new TSinkOwner::TEvExecute([keys = std::move(keys)](auto& sink, auto& factory) {
                 sink.SendData(MakeData(factory, keys), 0, Nothing(), true);
             }), 0, /* viaActorSystem */ true);
             UNIT_ASSERT(runtime.GrabEdgeEvent<TEvents::TEvWakeup>(edge));
@@ -2065,7 +2065,7 @@ Y_UNIT_TEST_SUITE(KqpBufferWriteActor) {
         TCallbacks otherCallbacks;
         const auto firstOwner = sendBatch(firstCallbacks, 0, {1, 2, 3, 4, 5, 6});
         auto firstWrite = grabWrite(ShardId);
-        runtime.Send(firstWrite->Sender, pipeCache, NActors::NewEvent<TEvPipeCache::TEvDeliveryProblem>(ShardId, /* notDelivered */ false));
+        runtime.Send(firstWrite->Sender, pipeCache, new TEvPipeCache::TEvDeliveryProblem(ShardId, /* notDelivered */ false));
         auto resolve = runtime.GrabEdgeEvent<TEvTxProxySchemeCache::TEvResolveKeySet>(schemeCache);
         UNIT_ASSERT(resolve);
         UNIT_ASSERT_VALUES_EQUAL(resolve->Sender, firstWrite->Sender);
@@ -2086,7 +2086,7 @@ Y_UNIT_TEST_SUITE(KqpBufferWriteActor) {
         UNIT_ASSERT_VALUES_EQUAL(manager->GetLocks(OtherShardId).size(), 1u);
 
         // All writes have their ACKs. Only the outstanding resolve can keep PREPARE from starting.
-        auto commit = THolder<TEvKqpBuffer::TEvCommit>(NActors::NewEvent<TEvKqpBuffer::TEvCommit>());
+        auto commit = MakeHolder<TEvKqpBuffer::TEvCommit>();
         commit->ExecuterActorId = edge;
         commit->TxId = commitTxId;
         runtime.Send(buffer, edge, commit.Release());
@@ -2098,7 +2098,7 @@ Y_UNIT_TEST_SUITE(KqpBufferWriteActor) {
         auto& entry = request->ResultSet.at(0);
         entry.Status = NSchemeCache::TSchemeCacheRequest::EStatus::OkData;
         entry.KeyDescription->Partitioning = partitioning;
-        runtime.Send(resolve->Sender, schemeCache, NActors::NewEvent<TEvTxProxySchemeCache::TEvResolveKeySetResult>(request));
+        runtime.Send(resolve->Sender, schemeCache, new TEvTxProxySchemeCache::TEvResolveKeySetResult(request));
         THashSet<ui64> prepared;
         for (size_t i = 0; i < 2; ++i) {
             auto write = runtime.GrabEdgeEvent<TEvPipeCache::TEvForward>(pipeCache, TDuration::Seconds(5));
@@ -2110,7 +2110,7 @@ Y_UNIT_TEST_SUITE(KqpBufferWriteActor) {
             prepared.insert(write->Get()->TabletId);
         }
         UNIT_ASSERT(prepared.contains(ShardId) && prepared.contains(OtherShardId));
-        runtime.Send(buffer, edge, NActors::NewEvent<TEvKqpBuffer::TEvTerminate>());
+        runtime.Send(buffer, edge, new TEvKqpBuffer::TEvTerminate());
         for (const auto& owner : {firstOwner, otherOwner}) {
             runtime.Send(owner, edge, new TEvents::TEvPoison());
             UNIT_ASSERT(runtime.GrabEdgeEvent<TEvents::TEvWakeup>(edge));
@@ -2176,7 +2176,7 @@ Y_UNIT_TEST_SUITE(KqpBufferWriteActor) {
             settings.SetLockMode(NKikimrDataEvents::PESSIMISTIC_NONE);
             settings.SetDisablePessimisticLocks(true);
             const auto owner = runtime.Register(new TSinkOwner(callbacks, std::move(settings)));
-            runtime.Send(owner, edge, NActors::NewEvent<TSinkOwner::TEvExecute>([keys = std::move(keys)](auto& sink, auto& factory) {
+            runtime.Send(owner, edge, new TSinkOwner::TEvExecute([keys = std::move(keys)](auto& sink, auto& factory) {
                 sink.SendData(MakeData(factory, keys), 0, Nothing(), true);
             }), 0, /* viaActorSystem */ true);
             UNIT_ASSERT(runtime.GrabEdgeEvent<TEvents::TEvWakeup>(edge));
@@ -2220,14 +2220,14 @@ Y_UNIT_TEST_SUITE(KqpBufferWriteActor) {
         const auto queuedOwner = sendBatch(queuedCallbacks, otherTable, "/Root/OtherTable", 2, {4});
         waitForSink(queuedCallbacks);
 
-        auto commit = THolder<TEvKqpBuffer::TEvCommit>(NActors::NewEvent<TEvKqpBuffer::TEvCommit>());
+        auto commit = MakeHolder<TEvKqpBuffer::TEvCommit>();
         commit->ExecuterActorId = edge;
         commit->TxId = commitTxId;
         runtime.Send(buffer, edge, commit.Release());
         runtime.SimulateSleep(TDuration::MilliSeconds(1));
         // The second writer still has its pipe subscription, but no outstanding WRITE.
         runtime.EnableScheduleForActor(otherWrite->Sender, true);
-        runtime.Send(otherWrite->Sender, pipeCache, NActors::NewEvent<TEvPipeCache::TEvDeliveryProblem>(OtherShardId, false));
+        runtime.Send(otherWrite->Sender, pipeCache, new TEvPipeCache::TEvDeliveryProblem(OtherShardId, false));
         runtime.SimulateSleep(TDuration::MilliSeconds(20));
         UNIT_ASSERT_C(runtime.CaptureMailboxEvents(pipeCache.Hint(), pipeCache.NodeId()).empty(),
             "A pipe failure must not send the queued batch before PREPARE");
@@ -2329,7 +2329,7 @@ Y_UNIT_TEST_SUITE(KqpBufferWriteActor) {
             .Alloc = alloc,
         }, writer));
         UNIT_ASSERT(runtime.GrabEdgeEvent<TEvents::TEvWakeup>(edge));
-        auto commit = THolder<TEvKqpBuffer::TEvCommit>(NActors::NewEvent<TEvKqpBuffer::TEvCommit>());
+        auto commit = MakeHolder<TEvKqpBuffer::TEvCommit>();
         commit->ExecuterActorId = edge;
         commit->TxId = 99;
         runtime.Send(writer, edge, commit.Release());

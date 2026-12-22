@@ -2394,10 +2394,10 @@ public:
             {"lastSeqNo", readInfo.LastSeqNo});
 
         bool newPipe = PipesCreated.insert(shardId).second;
-        TlsActivationContext->Send(NActors::IEventHandle::Create(
+        TlsActivationContext->Send(new NActors::IEventHandle(
             NKikimr::MakePipePerNodeCacheID(false),
             SelfId,
-            NActors::NewEvent<TEvPipeCache::TEvForward>(request.Release(), shardId, TEvPipeCache::TEvForwardOptions{
+            new TEvPipeCache::TEvForward(request.Release(), shardId, TEvPipeCache::TEvForwardOptions{
                 .AutoConnect = newPipe,
                 .Subscribe = newPipe}),
             IEventHandle::FlagTrackDelivery));
@@ -2426,10 +2426,10 @@ public:
             {"lockTxId", record.GetLockTxId()},
             {"lockNodeId", record.GetLockNodeId()});
 
-        TlsActivationContext->Send(NActors::IEventHandle::Create(
+        TlsActivationContext->Send(new NActors::IEventHandle(
             NKikimr::MakePipePerNodeCacheID(false),
             SelfId,
-            NActors::NewEvent<TEvPipeCache::TEvForward>(
+            new TEvPipeCache::TEvForward(
                 request.release(),
                 shardId,
                 TEvPipeCache::TEvForwardOptions{
@@ -3329,13 +3329,13 @@ private:
 
     void ResolveTablePartitioning(std::unique_ptr<NSchemeCache::TSchemeCacheRequest>&& request) {
         this->Send(MakeSchemeCacheID(),
-            NActors::NewEvent<TEvTxProxySchemeCache::TEvResolveKeySet>(request.release()), 0, 0, ReadSpan.GetTraceId());
+            NActors::NewEvent<TEvTxProxySchemeCache::TEvResolveKeySet>(TAutoPtr(request.release())), 0, 0, ReadSpan.GetTraceId());
     }
 
     void CancelRead(ui64 readId, ui64 shardId) {
         auto cancel = MakeHolder<TEvDataShard::TEvReadCancel>();
         cancel->Record.SetReadId(readId);
-        this->Send(PipeCacheId, NActors::NewEvent<TEvPipeCache::TEvForward>(cancel.Release(), shardId, false));
+        this->Send(PipeCacheId, new TEvPipeCache::TEvForward(cancel.Release(), shardId, false));
     }
 
 public:

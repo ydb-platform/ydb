@@ -283,7 +283,7 @@ Y_UNIT_TEST_SUITE(KqpSplit) {
     }
 
     THolder<NKqp::TEvKqp::TEvQueryRequest> MakeSQLRequest(const TString &sql, bool dml) {
-        auto request = THolder<NKqp::TEvKqp::TEvQueryRequest>(NActors::NewEvent<NKqp::TEvKqp::TEvQueryRequest>());
+        auto request = THolder(NActors::NewEvent<NKqp::TEvKqp::TEvQueryRequest>());
         if (dml) {
             request->Record.MutableRequest()->MutableTxControl()->mutable_begin_tx()->mutable_serializable_read_write();
             request->Record.MutableRequest()->MutableTxControl()->set_commit_tx(true);
@@ -933,7 +933,7 @@ Y_UNIT_TEST_SUITE(KqpSplit) {
             return beforeFirstResult ? !blockedReads.empty() : !blockedAcks.empty();
         });
         setup.Runtime->Send(reader, setup.Sender,
-            NActors::NewEvent<TEvPipeCache::TEvDeliveryProblem>(shards.at(0), true));
+            new TEvPipeCache::TEvDeliveryProblem(shards.at(0), true));
         auto reply = setup.Runtime->GrabEdgeEventRethrow<TEvKqp::TEvQueryResponse>(setup.Sender);
         UNIT_ASSERT_C(reply->Get()->Record.GetYdbStatus() != Ydb::StatusIds::SUCCESS,
             reply->Get()->Record.DebugString());
@@ -1324,7 +1324,7 @@ Y_UNIT_TEST_SUITE(KqpSplit) {
         s.Runtime->WaitFuture(captured.GetFuture());
 
         for (auto& ev : evts) {
-            auto undelivery = THolder<TEvPipeCache::TEvDeliveryProblem>(NActors::NewEvent<TEvPipeCache::TEvDeliveryProblem>(shards[0], true));
+            auto undelivery = MakeHolder<TEvPipeCache::TEvDeliveryProblem>(shards[0], true);
 
             s.Runtime->Send(ev->Sender, s.Sender, undelivery.Release());
         }
@@ -1583,7 +1583,7 @@ Y_UNIT_TEST_SUITE(KqpSplit) {
         shim->ReadsReceived.WaitI();
         Cerr << "delivery problem -----------------------------------------------------------" << Endl;
         UNIT_ASSERT_EQUAL(shards.size(), 1);
-        auto undelivery = THolder<TEvPipeCache::TEvDeliveryProblem>(NActors::NewEvent<TEvPipeCache::TEvDeliveryProblem>(shards[0], true));
+        auto undelivery = MakeHolder<TEvPipeCache::TEvDeliveryProblem>(shards[0], true);
 
         UNIT_ASSERT_EQUAL(shim->Captured.size(), 1);
         // send delivery problem, read should be restarted (it will be second retry attempt for this read)
@@ -1640,7 +1640,7 @@ Y_UNIT_TEST_SUITE(KqpSplit) {
         shim->ReadsReceived.WaitI();
 
         UNIT_ASSERT_EQUAL(shards.size(), 1);
-        auto undelivery = THolder<TEvPipeCache::TEvDeliveryProblem>(NActors::NewEvent<TEvPipeCache::TEvDeliveryProblem>(shards[0], true));
+        auto undelivery = MakeHolder<TEvPipeCache::TEvDeliveryProblem>(shards[0], true);
 
         UNIT_ASSERT_EQUAL(shim->Captured.size(), 1);
         // send delivery problem, read should be restarted (it will be second retry attempt for this read)
@@ -1693,7 +1693,7 @@ Y_UNIT_TEST_SUITE(KqpSplit) {
         shim->ReadsReceived.WaitI();
 
         UNIT_ASSERT_EQUAL(shards.size(), 1);
-        auto undelivery = THolder<TEvPipeCache::TEvDeliveryProblem>(NActors::NewEvent<TEvPipeCache::TEvDeliveryProblem>(shards[0], true));
+        auto undelivery = MakeHolder<TEvPipeCache::TEvDeliveryProblem>(shards[0], true);
 
         UNIT_ASSERT_EQUAL(shim->Captured.size(), 1);
         s.Runtime->Send(shim->Captured[0]->Sender, s.Sender, undelivery.Release());
@@ -1739,7 +1739,7 @@ Y_UNIT_TEST_SUITE(KqpSplit) {
         shim->ReadsReceived.WaitI();
 
         UNIT_ASSERT_EQUAL(shards.size(), 1);
-        auto undelivery = THolder<TEvPipeCache::TEvDeliveryProblem>(NActors::NewEvent<TEvPipeCache::TEvDeliveryProblem>(shards[0], true));
+        auto undelivery = MakeHolder<TEvPipeCache::TEvDeliveryProblem>(shards[0], true);
 
         UNIT_ASSERT_EQUAL(shim->Captured.size(), 1);
         s.Runtime->Send(shim->Captured[0]->Sender, s.Sender, undelivery.Release());
@@ -1786,7 +1786,7 @@ Y_UNIT_TEST_SUITE(KqpSplit) {
         shim->ReadsReceived.WaitI();
 
         UNIT_ASSERT_EQUAL(shards.size(), 1);
-        auto undelivery = THolder<TEvPipeCache::TEvDeliveryProblem>(NActors::NewEvent<TEvPipeCache::TEvDeliveryProblem>(shards[0], true));
+        auto undelivery = MakeHolder<TEvPipeCache::TEvDeliveryProblem>(shards[0], true);
 
         UNIT_ASSERT_EQUAL(shim->Captured.size(), 1);
         s.Runtime->Send(shim->Captured[0]->Sender, s.Sender, undelivery.Release());

@@ -112,7 +112,7 @@ public:
             Settings.Counters->SentIteratorCancels->Inc();
             auto cancel = MakeHolder<TEvDataShard::TEvReadCancel>();
             cancel->Record.SetReadId(readId);
-            Send(PipeCacheId, NActors::NewEvent<TEvPipeCache::TEvForward>(cancel.Release(), state.ShardId, false));
+            Send(PipeCacheId, new TEvPipeCache::TEvForward(cancel.Release(), state.ShardId, false));
         }
         ReadIdToState.clear();
 
@@ -427,7 +427,7 @@ public:
         const auto readId = record.GetReadId();
 
         Send(PipeCacheId,
-            NActors::NewEvent<TEvPipeCache::TEvForward>(
+            new TEvPipeCache::TEvForward(
                 request.Release(),
                 shardId,
                 TEvPipeCache::TEvForwardOptions{
@@ -634,7 +634,7 @@ public:
             const bool needToCreatePipe = !shardState.HasPipe;
 
             Send(PipeCacheId,
-                NActors::NewEvent<TEvPipeCache::TEvForward>(
+                new TEvPipeCache::TEvForward(
                     request.Release(), shardId, TEvPipeCache::TEvForwardOptions{
                         .AutoConnect = needToCreatePipe,
                         .Subscribe = needToCreatePipe,

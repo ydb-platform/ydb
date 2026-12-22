@@ -908,7 +908,7 @@ public:
         if (!AreAllTheTopicsAndPartitionsKnown()) {
             auto navigate = QueryState->BuildSchemeCacheNavigate();
             Become(&TKqpSessionActor::ExecuteState);
-            Send(MakeSchemeCacheID(), NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySet>(navigate.release()),
+            Send(MakeSchemeCacheID(), NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySet>(TAutoPtr(navigate.release())),
                 0, 0, QueryState->KqpSessionSpan.GetTraceId());
             return;
         }
@@ -2769,10 +2769,10 @@ public:
 
     void InvalidateQuery() {
         if (QueryState->CompileResult) {
-            auto invalidateEv = THolder<TEvKqp::TEvCompileInvalidateRequest>(NActors::NewEvent<TEvKqp::TEvCompileInvalidateRequest>(
-                QueryState->CompileResult->Uid, QueryState->PublishedEntry, Settings.DbCounters));
+            auto invalidateEv = NActors::MakeEventUnique<TEvKqp::TEvCompileInvalidateRequest>(
+                QueryState->CompileResult->Uid, QueryState->PublishedEntry, Settings.DbCounters);
 
-            Send(MakeKqpCompileServiceID(SelfId().NodeId()), invalidateEv.Release());
+            Send(MakeKqpCompileServiceID(SelfId().NodeId()), invalidateEv.release());
         }
     }
 

@@ -114,7 +114,7 @@ public:
             Settings.Counters->SentIteratorCancels->Inc();
             auto cancel = MakeHolder<NEvents::TDataEvents::TEvLockRowsCancel>();
             cancel->Record.SetRequestId(requestId);
-            Send(PipeCacheId, NActors::NewEvent<TEvPipeCache::TEvForward>(cancel.Release(), state.ShardId, false));
+            Send(PipeCacheId, new TEvPipeCache::TEvForward(cancel.Release(), state.ShardId, false));
         }
         LockIdToState.clear();
 
@@ -299,7 +299,7 @@ public:
         const ui64 requestId = record.GetRequestId();
 
         Send(PipeCacheId,
-            NActors::NewEvent<TEvPipeCache::TEvForward>(
+            new TEvPipeCache::TEvForward(
                 request.Release(),
                 shardId,
                 TEvPipeCache::TEvForwardOptions{

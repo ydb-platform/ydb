@@ -63,7 +63,7 @@ struct TTestBootstrap {
         Runtime.Send(IEventHandle::Create(
             HttpSenderActorId,
             HttpProxyActorId,
-            NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingResponse>(event->Request, response.release())));
+            NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingResponse>(event->Request, NHttp::THttpIncomingResponsePtr(response.release()))));
     }
 
     void RaiseHttpProxySuccessResponse() {

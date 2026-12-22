@@ -51,7 +51,7 @@ void RestartSchemeShardAndSyncCache(TTestActorRuntime& runtime, const TString& t
 
     const auto [oldPipe, oldGeneration] = connect(TDuration::Seconds(30));
     runtime.Send(MakePipePerNodeCacheID(false), sender,
-        NActors::NewEvent<TEvPipeCache::TEvForward>(
+        new TEvPipeCache::TEvForward(
             new TEvents::TEvPoisonPill(), Tests::SchemeRoot, false));
 
     auto destroyed = runtime.GrabEdgeEventRethrow<TEvTabletPipe::TEvClientDestroyed>(
@@ -71,7 +71,7 @@ void RestartSchemeShardAndSyncCache(TTestActorRuntime& runtime, const TString& t
     entry.Operation = NSchemeCache::TSchemeCacheNavigate::OpTable;
     entry.SyncVersion = true;
     runtime.Send(MakeSchemeCacheID(), sender,
-        NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySet>(request.Release()));
+        new TEvTxProxySchemeCache::TEvNavigateKeySet(request.Release()));
 
     auto response = runtime.GrabEdgeEventRethrow<
         TEvTxProxySchemeCache::TEvNavigateKeySetResult>(sender, TDuration::Seconds(30));
@@ -1723,7 +1723,7 @@ THolder<NSchemeCache::TSchemeCacheNavigate> Navigate(TTestActorRuntime& runtime,
     entry.RequestType = TNavigate::TEntry::ERequestType::ByPath;
     entry.Operation = op;
     entry.ShowPrivatePath = true;
-    runtime.Send(MakeSchemeCacheID(), sender, NActors::NewEvent<TEvRequest>(request.Release()));
+    runtime.Send(MakeSchemeCacheID(), sender, new TEvRequest(request.Release()));
 
     auto ev = runtime.GrabEdgeEventRethrow<TEvResponse>(sender);
     UNIT_ASSERT(ev);

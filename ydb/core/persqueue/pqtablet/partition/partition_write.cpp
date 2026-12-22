@@ -25,6 +25,7 @@
 #include <library/cpp/time_provider/time_provider.h>
 
 #include <util/folder/path.h>
+#include <util/generic/algorithm.h>
 #include <util/string/escape.h>
 #include <util/system/byteorder.h>
 
@@ -358,16 +359,18 @@ void TPartition::AnswerCurrentWrites(const TActorContext& ctx) {
             }
 
             if (!already && partNo + 1 == totalParts) {
+                const ui64 storedSeqNo = writeResponse.Msg.MaxSeqNo.value_or(seqNo);
+                const ui64 storedOffset = offset + writeResponse.Msg.LogicalMessageCount - 1;
                 if (it == SourceIdStorage.GetInMemorySourceIds().end()) {
                     PQ_ENSURE(!writeResponse.Msg.HeartbeatVersion);
                     TabletCounters.Cumulative()[COUNTER_PQ_SID_CREATED].Increment(1);
-                    SourceIdStorage.RegisterSourceId(s, seqNo, offset, CurrentTimestamp, producerEpoch);
+                    SourceIdStorage.RegisterSourceId(s, storedSeqNo, storedOffset, CurrentTimestamp, producerEpoch);
                 } else if (const auto& hbVersion = writeResponse.Msg.HeartbeatVersion) {
                     SourceIdStorage.RegisterSourceId(s, it->second.Updated(
-                        seqNo, offset, CurrentTimestamp, THeartbeat{*hbVersion, writeResponse.Msg.Data}, producerEpoch));
+                        storedSeqNo, storedOffset, CurrentTimestamp, THeartbeat{*hbVersion, writeResponse.Msg.Data}, producerEpoch));
                 } else {
                     SourceIdStorage.RegisterSourceId(s, it->second.Updated(
-                        seqNo, offset, CurrentTimestamp, producerEpoch));
+                        storedSeqNo, storedOffset, CurrentTimestamp, producerEpoch));
                 }
 
                 TabletCounters.Cumulative()[COUNTER_PQ_WRITE_OK].Increment(1);
@@ -1243,17 +1246,32 @@ void TPartition::TryCorrectStartOffset(TMaybe<ui64> offset)
 }
 
 void TPartition::SendInfoToAutopartitioningManager(const TWriteMsg& p) {
-    if (!p.Msg.PartitionKeys.empty()) {
-        for (const auto& [partitionKey, size] : p.Msg.PartitionKeys) {
-            AutopartitioningManager->OnWrite(p.Msg.SourceId, size, 1, partitionKey);
-        }
-    } else {
-        AutopartitioningManager->OnWrite(p.Msg.SourceId, p.Msg.Data.size(), 1, p.Msg.ChoosePartitionKey);
+    const auto& msg = p.Msg;
+    const bool isBatch = msg.IsBatch || msg.LogicalMessageCount > 1;
+    // Account for the entire batch on its first part.
+    if (isBatch && msg.PartNo > 0) {
+        return;
+    }
+
+    const ui64 totalSize = isBatch && msg.TotalParts > 1 ? msg.TotalSize : msg.Data.size();
+    const ui64 messageCount = msg.LogicalMessageCount;
+    if (msg.PartitionKeys.empty()) {
+        AutopartitioningManager->OnWrite(msg.SourceId, totalSize, messageCount, msg.ChoosePartitionKey);
+        return;
+    }
+
+    const ui64 keyCount = msg.PartitionKeys.size();
+    const bool hasKeySizes = AnyOf(msg.PartitionKeys, [](const auto& key) { return key.second != 0; });
+    for (ui64 i = 0; i < keyCount; ++i) {
+        const auto& [partitionKey, size] = msg.PartitionKeys[i];
+        const ui64 keySize = hasKeySizes ? size : totalSize / keyCount + (i < totalSize % keyCount);
+        const ui64 keyMessageCount = messageCount / keyCount + (i < messageCount % keyCount);
+        AutopartitioningManager->OnWrite(msg.SourceId, keySize, keyMessageCount, partitionKey);
     }
 }
 
 bool TPartition::ValidateBatchMessage(const TActorContext& ctx, const TWriteMsg& p) {
-    if (p.Msg.LogicalMessageCount <= 1) {
+    if (!p.Msg.IsBatch && p.Msg.LogicalMessageCount <= 1) {
         return true;
     }
 
@@ -1351,7 +1369,7 @@ bool TPartition::ExecRequest(TWriteMsg& p, ProcessParameters& parameters, TEvKey
     if (!p.Msg.DisableDeduplication &&
         ((sourceId.SeqNo() && *sourceId.SeqNo() >= p.Msg.SeqNo) || (p.InitialSeqNo && p.InitialSeqNo.value() >= p.Msg.SeqNo))
     ) {
-        if (p.Msg.MaxSeqNo.has_value() && sourceId.SeqNo() && p.Msg.SeqNo < *sourceId.SeqNo()
+        if (p.Msg.MaxSeqNo.has_value() && sourceId.SeqNo() && p.Msg.SeqNo <= *sourceId.SeqNo()
             && *sourceId.SeqNo() < *p.Msg.MaxSeqNo) {
             CancelOneWriteOnWrite(ctx,
                                     TStringBuilder() << "Batch write for sourceId: " << EscapeC(p.Msg.SourceId)
@@ -1651,7 +1669,7 @@ bool TPartition::ExecRequest(TWriteMsg& p, ProcessParameters& parameters, TEvKey
 
         sourceId.Update(
             p.Msg.MaxSeqNo.value_or(p.Msg.SeqNo),
-            curOffset,
+            curOffset + p.Msg.LogicalMessageCount - 1,
             CurrentTimestamp,
             p.Msg.ProducerEpoch);
 

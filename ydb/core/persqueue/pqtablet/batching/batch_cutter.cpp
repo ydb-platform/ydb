@@ -1,6 +1,7 @@
 #include "batch_cutter.h"
 
 #include <ydb/core/persqueue/public/codecs/kafka.h>
+#include <ydb/core/persqueue/public/constants.h>
 #include <ydb/public/sdk/cpp/src/library/kafka/kafka_records.h>
 #include <ydb/core/persqueue/public/write_meta/write_meta.h>
 #include <ydb/core/protos/grpc_pq_old.pb.h>
@@ -83,7 +84,8 @@ TVector<TReadResult> TKafkaBatchCutter::Cut(const TBatchCutterData& data, const 
         }
 
         const auto& record = batch.Records[i];
-        const ui64 seqNo = NKafka::GetRecordSeqNo(batch, i, record);
+        const auto ydbSeqNo = NKafka::GetYdbRecordSeqNo(record);
+        const ui64 seqNo = ydbSeqNo.value_or(NKafka::GetRecordSeqNo(batch, i, record));
         TReadResult item = data.ReadResult;
         item.SetOffset(offset);
         item.SetSeqNo(seqNo);
@@ -98,6 +100,24 @@ TVector<TReadResult> TKafkaBatchCutter::Cut(const TBatchCutterData& data, const 
             itemChunk.SetData(CompressPayload(TStringBuf(record.Value->data(), record.Value->size()), codec));
         } else {
             itemChunk.ClearData();
+        }
+        itemChunk.ClearMessageMeta();
+        for (const auto& header : record.Headers) {
+            if (NKafka::IsYdbSeqNoHeader(header)) {
+                continue;
+            }
+            auto* meta = itemChunk.AddMessageMeta();
+            if (header.Key) {
+                meta->set_key(header.Key->data(), header.Key->size());
+            }
+            if (header.Value) {
+                meta->set_value(header.Value->data(), header.Value->size());
+            }
+        }
+        if (record.Key) {
+            auto* meta = itemChunk.AddMessageMeta();
+            meta->set_key(MESSAGE_ATTRIBUTE_KEY);
+            meta->set_value(record.Key->data(), record.Key->size());
         }
         TString serializedChunk;
         Y_ENSURE(itemChunk.SerializeToString(&serializedChunk));

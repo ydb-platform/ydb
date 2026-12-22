@@ -3,6 +3,7 @@
 #include "kafka.h"
 
 #include <optional>
+#include <string_view>
 #include <utility>
 
 namespace NKafka {
@@ -686,6 +687,11 @@ TString WriteKafkaRecordBatch(const TKafkaRecordBatch& batch, TKafkaVersion vers
 
 std::pair<EKafkaErrors, ui64> GetBatchBaseSeqNo(const TKafkaBatchHeader& header);
 std::pair<EKafkaErrors, ui64> GetBatchMaxSeqNo(const TKafkaBatchHeader& header, ui64 baseSeqNo);
+i64 GetRecordTimestamp(i64 baseTimestamp, i64 timestampDelta);
 ui64 GetRecordSeqNo(const TKafkaRecordBatch& batch, size_t recordIndex, const TKafkaRecord& record);
+
+inline constexpr std::string_view YDB_SEQ_NO_HEADER = "__ydb_seq_no";
+bool IsYdbSeqNoHeader(const TKafkaHeader& header);
+std::optional<ui64> GetYdbRecordSeqNo(const TKafkaRecord& record);
 
 } // namespace NKafka

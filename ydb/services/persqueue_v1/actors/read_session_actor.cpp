@@ -7,6 +7,7 @@
 #include <ydb/core/persqueue/public/constants.h>
 #include <ydb/library/persqueue/topic_parser/counters.h>
 #include <ydb/library/persqueue/topic_parser/topic_parser.h>
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/codecs.h>
 
 #include <library/cpp/protobuf/util/repeated_field_utils.h>
 #include <library/cpp/random_provider/random_provider.h>
@@ -845,7 +846,11 @@ void TReadSessionActor<UseMigrationProtocol>::Handle(typename TEvReadInit::TPtr&
         ReadTimestampMs = 0; // read_from per topic only
         ReadOnlyLocal = true;
         DirectRead = init.direct_read();
-        BatchingSupported = init.is_batching_supported();
+        for (const auto codec : init.client_codecs().codecs()) {
+            if (NYdb::NTopic::IsBatchCodec(static_cast<NYdb::NTopic::ECodec>(codec))) {
+                SupportedBatchCodecs.insert(codec);
+            }
+        }
         if (init.reader_name()) {
             PeerName = init.reader_name();
         }
@@ -1413,7 +1418,7 @@ void TReadSessionActor<UseMigrationProtocol>::Handle(TEvPersQueue::TEvLockPartit
         ctx.SelfID, ClientId, ClientPath, Cookie, Session, partitionId, record.GetGeneration(),
         record.GetStep(), record.GetTabletId(), it->second, ClientDC, RangesMode,
         converterIter->second, database, DirectRead, UseMigrationProtocol, maxLag, readTimestampMs,
-        topic, notCommitedToFinishParents, PartitionMaxInFlightBytes, BatchingSupported));
+        topic, notCommitedToFinishParents, PartitionMaxInFlightBytes, SupportedBatchCodecs));
 
     if (SessionsActive) {
         PartsPerSession.DecFor(Partitions.size(), 1);

@@ -4,6 +4,7 @@
 #include <ydb/core/persqueue/events/internal.h>
 
 #include <util/generic/hash.h>
+#include <util/generic/hash_set.h>
 #include <util/generic/string.h>
 #include <util/generic/vector.h>
 
@@ -22,6 +23,7 @@ struct TReadProcessingContext {
     ui64 Size = 0;
     bool IsInternal = false;
     NActors::TActorId ReplyTo;
+    THashSet<i32> SupportedBatchCodecs;
     NActors::TActorId ResponseActor;
     THolder<NActors::IEventBase> Event;
 };

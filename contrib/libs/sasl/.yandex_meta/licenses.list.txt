@@ -29,6 +29,10 @@
 
 
 ====================COPYRIGHT====================
+ * Copyright (C) 2011-2012 Howard Chu, All rights reserved. <hyc@symas.com>
+
+
+====================COPYRIGHT====================
  * Copyright (c) 1987, 1993
  *	The Regents of the University of California.  All rights reserved.
 

@@ -383,7 +383,7 @@
 /* #undef HAVE_WS2TCPIP_H */
 
 /* Should we keep handle to DB open in SASLDB plugin? */
-/* #undef KEEP_DB_OPEN */
+#define KEEP_DB_OPEN /**/
 
 /* Ignore IP Address in Kerberos 4 tickets? */
 /* #undef KRB4_IGNORE_IP_ADDRESS */
@@ -440,7 +440,7 @@
 /* #undef SASL_GDBM */
 
 /* Use LMDB for SASLdb */
-/* #undef SASL_LMDB */
+#define SASL_LMDB /**/
 
 /* Use NDBM for SASLdb */
 /* #undef SASL_NDBM */

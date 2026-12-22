@@ -100,9 +100,10 @@ namespace {
         } else {
             listSettings.Filter([](const NScheme::TSchemeEntry& entry) {
                 using EType = NScheme::ESchemeEntryType;
+                // Keep the CLI's existing leaf selection. A recursive listing must
+                // not turn additional, disabled object types into required items.
                 return FilterLegacyExportItems(entry)
-                    || (entry.Type == EType::Directory && !IsInternalDir(entry))
-                    || IsIn({EType::Replication, EType::Transfer, EType::ExternalTable, EType::Secret}, entry.Type);
+                    || (entry.Type == EType::Directory && !IsInternalDir(entry));
             });
             listSettings.ListDirectorySettings_.Header({{YDB_CLIENT_CAPABILITIES, YDB_CLIENT_CAPABILITY_EXPLICIT_EXPORT_ITEMS}});
         }

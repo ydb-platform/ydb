@@ -22,6 +22,8 @@
 #include <util/generic/ptr.h>
 #include <util/string/builder.h>
 
+#include <algorithm>
+
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::TX_PROXY
 
 namespace NKikimr {
@@ -190,10 +192,15 @@ class TExportRPC: public TRpcOperationRequestActor<TDerived, TEvRequest, true>, 
         }
 
         switch (entry.Kind) {
-            case NSchemeCache::TSchemeCacheNavigate::KindPath:
-                return DirectoryExportEnabled && entry.Self && entry.Self->Info.GetPathType() == NKikimrSchemeOp::EPathTypeDir
-                    && !entry.Path.empty() && !NNaming::IsInternalName(entry.Path.back())
-                    && CanonizePath(entry.Path) != CanonizePath(this->GetDatabaseName());
+            case NSchemeCache::TSchemeCacheNavigate::KindPath: {
+                if (!DirectoryExportEnabled || !entry.Self || entry.Self->Info.GetPathType() != NKikimrSchemeOp::EPathTypeDir) {
+                    return false;
+                }
+                // Omit directory metadata below reserved names, but retain the
+                // existing traversal of user tables under nested prefixes.
+                return entry.Path.size() > DatabaseDepth
+                    && std::none_of(entry.Path.begin() + DatabaseDepth, entry.Path.end(), NNaming::IsInternalName);
+            }
             case NSchemeCache::TSchemeCacheNavigate::KindTable:
                 return !IsAsyncReplica(entry);
             case NSchemeCache::TSchemeCacheNavigate::KindSecret:
@@ -567,7 +574,7 @@ class TExportRPC: public TRpcOperationRequestActor<TDerived, TEvRequest, true>, 
                 }
                 for (const NSchemeCache::TSchemeCacheNavigate::TListNodeEntry::TChild& child : entry.ListNodeEntry->Children) {
                     const NSchemeCache::TSchemeCacheNavigate::EKind kind = child.Kind;
-                    if ((isRoot || DirectoryExportEnabled) && kind == NSchemeCache::TSchemeCacheNavigate::KindPath) {
+                    if (isRoot && kind == NSchemeCache::TSchemeCacheNavigate::KindPath) {
                         // Skip children that we don't want to export
                         if (NNaming::IsInternalName(child.Name)) {
                             continue;
@@ -704,6 +711,7 @@ public:
         }
         InitCommonSourcePath();
         DirectoryExportEnabled = (IsS3Export || IsFsExport) && AppData()->FeatureFlags.GetEnableDirectoryExport();
+        DatabaseDepth = NKikimr::SplitPath(this->GetDatabaseName()).size();
         if (ExplicitItems && !DirectoryExportEnabled) {
             return this->Reply(StatusIds::UNSUPPORTED, TIssuesIds::DEFAULT_ERROR, "Explicit item export is disabled");
         }
@@ -832,6 +840,7 @@ private:
     std::vector<TRegExMatch> ExcludeRegexps;
     const bool ExplicitItems;
     bool DirectoryExportEnabled = false;
+    size_t DatabaseDepth = 0;
     bool ShouldExportSecrets = false;
     bool UserHasDbManagementAccess = false;
 }; // TExportRPC

@@ -570,9 +570,7 @@ Y_UNIT_TEST_SUITE(ExportTest) {
         service.ExpectBucket(TEST_BUCKET).ExpectS3Endpoint(TEST_S3_ENDPOINT)
             .ExpectS3AccessKey("test-key").ExpectS3SecretKey("test-access-key").ExpectCommonDstPrefix("dst")
             .ExpectItem(root, "target").ExpectItem(root + "/archive", "target/archive").ExpectItem(root + "/orders", "target/orders")
-            .ExpectItem(root + "/coord", "target/coord").ExpectItem(root + "/replica", "target/replica")
-            .ExpectItem(root + "/external", "target/external").ExpectItem(root + "/transfer", "target/transfer")
-            .ExpectItem(root + "/key", "target/key");
+            .ExpectItem(root + "/coord", "target/coord");
         RunCli(ExportArgs({"--item", "src=app,dst=target", "--exclude", "/skip$"}));
     }
 

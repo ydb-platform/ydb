@@ -3063,6 +3063,16 @@ Y_UNIT_TEST_SUITE_F(BackupPathTest, TBackupPathTestFixture) {
     Y_UNIT_TEST(ExportEmptyDirectories) {
         ExportEmptyDirectoriesImpl<NExport::TExportToS3Settings>(*this);
     }
+    Y_UNIT_TEST(DirectoryExportKeepsTablesUnderNestedExportPrefix) {
+        Server().GetRuntime()->GetAppData().FeatureFlags.SetEnableDirectoryExport(true);
+        const auto created = YdbQueryClient().ExecuteQuery(
+            "CREATE TABLE `/Root/app/export-reports/annual/orders` (key Uint32, PRIMARY KEY (key))",
+            NQuery::TTxControl::NoTx()).GetValueSync();
+        UNIT_ASSERT_C(created.IsSuccess(), created.GetIssues().ToString());
+        WaitOpSuccess(YdbExportClient().ExportToS3(MakeExportSettings("/Root/app", "Prefix")).GetValueSync());
+        UNIT_ASSERT(GetS3Data().contains("/test_bucket/Prefix/export-reports/annual/orders/scheme.pb"));
+    }
+
     Y_UNIT_TEST(ConflictingTableDestinationsWithoutDirectories) {
         Server().GetRuntime()->GetAppData().FeatureFlags.SetEnableDirectoryExport(true);
         auto settings = MakeExportSettings("/Root/RecursiveFolderProcessing", "Prefix");

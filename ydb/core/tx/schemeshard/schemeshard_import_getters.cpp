@@ -336,21 +336,182 @@ protected:
     const TStringBuf StoragePrefix;
 };
 
-// Downloads scheme-related objects from backup storage.
-class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
+static bool IsCurrentSchemeGetter(const TImportInfo& importInfo, ui32 itemIdx, const TActorId& getter) {
+    return importInfo.State == TImportInfo::EState::Waiting
+        && importInfo.Items.at(itemIdx).SchemeGetter == getter;
+}
+
+// Runs on the SchemeShard mailbox so validation and import state changes are serialized.
+class TImportColumnExpressionValidation : public TActorBootstrapped<TImportColumnExpressionValidation> {
     using TValidationClient = NKqp::TColumnExpressionValidationClient;
 
-    struct TEvColumnExpressionTimeout : TEventLocal<TEvColumnExpressionTimeout, TEvents::ES_PRIVATE> {
-        explicit TEvColumnExpressionTimeout(ui64 cookie)
+    struct TEvAttemptTimeout : TEventLocal<TEvAttemptTimeout, EventSpaceBegin(TEvents::ES_PRIVATE) + 1> {
+        explicit TEvAttemptTimeout(ui64 cookie)
             : Cookie(cookie)
         {}
 
         const ui64 Cookie;
     };
 
-    static constexpr auto ColumnExpressionValidationTimeout = TDuration::Minutes(3);
-    static constexpr auto ColumnExpressionValidationRetryDelay = TDuration::Seconds(3);
+    static constexpr auto ValidationTimeout = TDuration::Minutes(3);
+    static constexpr auto RetryDelay = TDuration::Seconds(3);
 
+public:
+    struct TEvResult : TEventLocal<TEvResult, EventSpaceBegin(TEvents::ES_PRIVATE)> {
+        TEvResult(Ydb::StatusIds::StatusCode status, TString error, NKikimrSchemeOp::TTableDescription columns)
+            : Status(status)
+            , Error(std::move(error))
+            , Columns(std::move(columns))
+        {}
+
+        const Ydb::StatusIds::StatusCode Status;
+        const TString Error;
+        NKikimrSchemeOp::TTableDescription Columns;
+    };
+
+    TImportColumnExpressionValidation(TActorId replyTo, TImportInfo::TPtr importInfo, ui32 itemIdx,
+        TString database, std::weak_ptr<TImportSchemeGetterContext> getterContext)
+        : ReplyTo(replyTo)
+        , ImportInfo(std::move(importInfo))
+        , ItemIdx(itemIdx)
+        , Database(std::move(database))
+        , GetterContext(std::move(getterContext))
+    {}
+
+    void Bootstrap() {
+        Become(&TThis::StateWork);
+        StartAttempt();
+    }
+
+    void PassAway() override {
+        Validation.Stop(TActivationContext::AsActorContext());
+        if (auto context = GetterContext.lock()) {
+            if (const auto next = context->ReleaseValidation(ValidationSlot)) {
+                Send(next, new TEvents::TEvWakeup());
+            }
+        }
+        TActorBootstrapped<TThis>::PassAway();
+    }
+
+private:
+    std::shared_ptr<TImportSchemeGetterContext> CheckOwner() {
+        auto context = GetterContext.lock();
+        if (!context || !IsCurrentSchemeGetter(*ImportInfo, ItemIdx, ReplyTo)) {
+            Finish(Ydb::StatusIds::CANCELLED);
+            return {};
+        }
+        if (!context->CheckDatabase(ImportInfo->DomainPathId)) {
+            Finish(Ydb::StatusIds::SCHEME_ERROR, "Import database no longer exists");
+            return {};
+        }
+        return context;
+    }
+
+    void StartAttempt() {
+        if (Validation.IsActive()) {
+            return;
+        }
+        const auto context = CheckOwner();
+        if (!context || !context->AcquireValidation(ValidationSlot, SelfId())) {
+            return;
+        }
+
+        const auto& table = *ImportInfo->Items.at(ItemIdx).Table;
+        NKikimrSchemeOp::TTableDescription schema;
+        Ydb::StatusIds::StatusCode status;
+        TString error;
+        if (!FillColumnsForExpressionValidation(schema, table.columns(), status, error)) {
+            return Finish(status, std::move(error));
+        }
+
+        const auto now = TActivationContext::Now();
+        if (!Deadline) {
+            Deadline = now + ValidationTimeout;
+        }
+        if (now >= Deadline) {
+            return Finish(Ydb::StatusIds::TIMEOUT, "Column expression validation ran out of time");
+        }
+
+        const auto attemptDeadline = Min(Deadline, now + TDuration::Minutes(1));
+        const auto cookie = ++AttemptCookie;
+        Schedule(attemptDeadline - now, new TEvAttemptTimeout(cookie));
+
+        using EMode = TValidationClient::ERouteMode;
+        const auto mode = std::exchange(ForceBoardLookupOnRetry, false) ? EMode::BoardOnly : EMode::PreferLocal;
+        const auto& ctx = TActivationContext::AsActorContext();
+        HandleStep(ctx, Validation.Begin(ctx, {Database, attemptDeadline, cookie, mode}, schema));
+    }
+
+    void HandleAttemptTimeout(TEvAttemptTimeout::TPtr& ev) {
+        const auto& ctx = TActivationContext::AsActorContext();
+        HandleStep(ctx, Validation.OnTimeout(ctx, ev->Get()->Cookie));
+    }
+
+    void HandleStep(const TActorContext& ctx, TValidationClient::TStep step) {
+        if (std::holds_alternative<TValidationClient::TReadyToSend>(step)) {
+            if (!CheckOwner()) {
+                return;
+            }
+            step = Validation.Dispatch(ctx);
+        }
+
+        if (auto* failure = std::get_if<TValidationClient::TFailure>(&step)) {
+            if (!CheckOwner()) {
+                return;
+            }
+            const auto error = failure->Kind == TValidationClient::EFailure::EmptyBoard
+                ? TString("No KQP node found for import database") : failure->GetErrorMessage();
+            if (!NKqp::IsRetryableColumnExpressionValidationStatus(failure->Status)) {
+                return Finish(failure->Status, error);
+            }
+            if (TActivationContext::Now() + RetryDelay < Deadline) {
+                ForceBoardLookupOnRetry = failure->IsLocalKqpUnavailable();
+                Schedule(RetryDelay, new TEvents::TEvWakeup());
+                return;
+            }
+            return Finish(failure->Status, TStringBuilder() << "Column expression validation ran out of time: " << error);
+        }
+
+        if (auto* success = std::get_if<TValidationClient::TSuccess>(&step)) {
+            if (CheckOwner()) {
+                Finish(Ydb::StatusIds::SUCCESS, {}, std::move(success->Columns));
+            }
+        }
+    }
+
+    STATEFN(StateWork) {
+        const auto& ctx = TActivationContext::AsActorContext();
+        auto step = Validation.Handle(ctx, *ev);
+        if (!std::holds_alternative<TValidationClient::TNotHandled>(step)) {
+            return HandleStep(ctx, std::move(step));
+        }
+
+        switch (ev->GetTypeRewrite()) {
+            hFunc(TEvAttemptTimeout, HandleAttemptTimeout);
+            sFunc(TEvents::TEvWakeup, StartAttempt);
+            sFunc(TEvents::TEvPoisonPill, PassAway);
+        }
+    }
+
+    void Finish(Ydb::StatusIds::StatusCode status, TString error = {}, NKikimrSchemeOp::TTableDescription columns = {}) {
+        Send(ReplyTo, new TEvResult(status, std::move(error), std::move(columns)));
+        PassAway();
+    }
+
+    const TActorId ReplyTo;
+    const TImportInfo::TPtr ImportInfo;
+    const ui32 ItemIdx;
+    const TString Database;
+    const std::weak_ptr<TImportSchemeGetterContext> GetterContext;
+    TImportSchemeGetterContext::TValidationSlot ValidationSlot;
+    TValidationClient Validation;
+    TInstant Deadline;
+    ui64 AttemptCookie = 0;
+    bool ForceBoardLookupOnRetry = false;
+};
+
+// Downloads scheme-related objects from backup storage.
+class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
     static TString GetItemSource(const TImportInfo& importInfo, ui32 itemIdx) {
         TString srcPrefix = importInfo.GetItemSrcPrefix(itemIdx);
 
@@ -876,131 +1037,45 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
         ValidateFileAndContinue(TableChecksumKey, content, nextStep);
     }
 
-    bool IsCurrentSchemeGetter() const {
-        return ImportInfo->State == TImportInfo::EState::Waiting
-            && ImportInfo->Items.at(ItemIdx).SchemeGetter == SelfId();
-    }
-
-    std::shared_ptr<TImportSchemeGetterContext> CheckColumnExpressionDatabase() {
-        auto context = GetterContext.lock();
-        if (!context) {
-            PassAway();
-            return {};
-        }
-        if (context->CheckDatabase(ImportInfo->DomainPathId)) {
-            return context;
-        }
-        Reply(Ydb::StatusIds::SCHEME_ERROR, "Import database no longer exists");
-        return {};
-    }
-
-    bool CheckColumnExpressionOwner() {
-        if (!IsCurrentSchemeGetter()) {
-            PassAway();
-            return false;
-        }
-
-        return bool(CheckColumnExpressionDatabase());
-    }
-
     void ValidateColumnExpressions() {
-        if (ColumnExpressionValidation.IsActive() || !IsCurrentSchemeGetter()) {
+        if (!IsCurrentSchemeGetter(*ImportInfo, ItemIdx, SelfId())) {
             return;
         }
         const auto& table = ImportInfo->Items.at(ItemIdx).Table;
         if (!table || table->store_type() == Ydb::Table::STORE_TYPE_COLUMN || !HasColumnExpressions(table->columns())) {
             return DownloadSchemeDependencies();
         }
-        const auto context = CheckColumnExpressionDatabase();
-        if (!context) {
-            return;
-        }
         Become(&TThis::StateValidateColumnExpressions);
-        if (!context->AcquireValidation(ValidationSlot, SelfId())) {
+        ColumnExpressionValidator = TActivationContext::AsActorContext().RegisterWithSameMailbox(
+            new TImportColumnExpressionValidation(SelfId(), ImportInfo, ItemIdx, Database, GetterContext));
+    }
+
+    void HandleValidatedColumns(TImportColumnExpressionValidation::TEvResult::TPtr& ev) {
+        if (ev->Sender != ColumnExpressionValidator) {
             return;
         }
+        ColumnExpressionValidator = {};
 
-        NKikimrSchemeOp::TTableDescription schema;
-        Ydb::StatusIds::StatusCode status;
-        TString error;
-        if (!FillColumnsForExpressionValidation(schema, table->columns(), status, error)) {
-            return Reply(status, error);
+        const auto context = GetterContext.lock();
+        if (!context || !IsCurrentSchemeGetter(*ImportInfo, ItemIdx, SelfId())) {
+            return PassAway();
+        }
+        if (!context->CheckDatabase(ImportInfo->DomainPathId)) {
+            return Reply(Ydb::StatusIds::SCHEME_ERROR, "Import database no longer exists");
         }
 
-        const auto now = TActivationContext::Now();
-        if (!ColumnExpressionValidationDeadline) {
-            ColumnExpressionValidationDeadline = now + ColumnExpressionValidationTimeout;
+        auto& result = *ev->Get();
+        if (result.Status != Ydb::StatusIds::SUCCESS) {
+            return Reply(result.Status, result.Error);
         }
-        if (now >= ColumnExpressionValidationDeadline) {
-            return Reply(Ydb::StatusIds::TIMEOUT, "Column expression validation ran out of time");
-        }
-
-        const auto deadline = Min(ColumnExpressionValidationDeadline, now + TDuration::Minutes(1));
-        const auto cookie = ++ColumnExpressionCookie;
-        Schedule(deadline - now, new TEvColumnExpressionTimeout(cookie));
-
-        using EMode = TValidationClient::ERouteMode;
-        const auto mode = std::exchange(ForceBoardLookupOnRetry, false) ? EMode::BoardOnly : EMode::PreferLocal;
-        const auto& ctx = TActivationContext::AsActorContext();
-        HandleColumnExpressionStep(ctx, ColumnExpressionValidation.Begin(ctx, {Database, deadline, cookie, mode}, schema));
-    }
-
-    void HandleColumnExpressionTimeout(TEvColumnExpressionTimeout::TPtr& ev) {
-        const auto& ctx = TActivationContext::AsActorContext();
-        HandleColumnExpressionStep(ctx, ColumnExpressionValidation.OnTimeout(ctx, ev->Get()->Cookie));
-    }
-
-    void HandleColumnExpressionStep(const TActorContext& ctx, TValidationClient::TStep step) {
-        if (std::holds_alternative<TValidationClient::TReadyToSend>(step)) {
-            if (!CheckColumnExpressionOwner()) {
-                return;
-            }
-            step = ColumnExpressionValidation.Dispatch(ctx);
-        }
-
-        if (auto* failure = std::get_if<TValidationClient::TFailure>(&step)) {
-            ForceBoardLookupOnRetry = failure->IsLocalKqpUnavailable();
-            const auto error = failure->Kind == TValidationClient::EFailure::EmptyBoard
-                ? TString("No KQP node found for import database") : failure->GetErrorMessage();
-            return RetryColumnExpressions(failure->Status, error);
-        }
-
-        if (auto* success = std::get_if<TValidationClient::TSuccess>(&step)) {
-            if (!CheckColumnExpressionOwner()) {
-                return;
-            }
-
-            ImportInfo->Items.at(ItemIdx).ValidatedTableColumns = std::move(success->Columns);
-            ReleaseColumnExpressionSlot();
-            DownloadSchemeDependencies();
-        }
-    }
-
-    void RetryColumnExpressions(Ydb::StatusIds::StatusCode status, const TString& error) {
-        if (!CheckColumnExpressionOwner()) {
-            return;
-        }
-        if (!NKqp::IsRetryableColumnExpressionValidationStatus(status)) {
-            return Reply(status, error);
-        }
-        if (TActivationContext::Now() + ColumnExpressionValidationRetryDelay < ColumnExpressionValidationDeadline) {
-            Schedule(ColumnExpressionValidationRetryDelay, new TEvents::TEvWakeup());
-            return;
-        }
-        Reply(status, TStringBuilder() << "Column expression validation ran out of time: " << error);
-    }
-
-    void ReleaseColumnExpressionSlot() {
-        if (auto context = GetterContext.lock()) {
-            if (const auto next = context->ReleaseValidation(ValidationSlot)) {
-                Send(next, new TEvents::TEvWakeup());
-            }
-        }
+        ImportInfo->Items.at(ItemIdx).ValidatedTableColumns = std::move(result.Columns);
+        DownloadSchemeDependencies();
     }
 
     void PassAway() override {
-        ColumnExpressionValidation.Stop(TActivationContext::AsActorContext());
-        ReleaseColumnExpressionSlot();
+        if (ColumnExpressionValidator) {
+            Send(ColumnExpressionValidator, new TEvents::TEvPoisonPill());
+        }
         TGetterFromS3<TSchemeGetter>::PassAway();
     }
 
@@ -1669,15 +1744,8 @@ public:
     }
 
     STATEFN(StateValidateColumnExpressions) {
-        const auto& ctx = TActivationContext::AsActorContext();
-        auto step = ColumnExpressionValidation.Handle(ctx, *ev);
-        if (!std::holds_alternative<TValidationClient::TNotHandled>(step)) {
-            return HandleColumnExpressionStep(ctx, std::move(step));
-        }
-
         switch (ev->GetTypeRewrite()) {
-            hFunc(TEvColumnExpressionTimeout, HandleColumnExpressionTimeout);
-            sFunc(TEvents::TEvWakeup, ValidateColumnExpressions);
+            hFunc(TImportColumnExpressionValidation::TEvResult, HandleValidatedColumns);
             sFunc(TEvents::TEvPoisonPill, PassAway);
         }
     }
@@ -1729,11 +1797,7 @@ private:
     const ui32 ItemIdx;
     const TString Database;
     const std::weak_ptr<TImportSchemeGetterContext> GetterContext;
-    TImportSchemeGetterContext::TValidationSlot ValidationSlot;
-    TValidationClient ColumnExpressionValidation;
-    TInstant ColumnExpressionValidationDeadline;
-    ui64 ColumnExpressionCookie = 0;
-    bool ForceBoardLookupOnRetry = false;
+    TActorId ColumnExpressionValidator;
 
     const TString MetadataKey;
     TString TableChecksumKey;

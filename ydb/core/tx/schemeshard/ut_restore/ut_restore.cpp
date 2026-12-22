@@ -4672,22 +4672,20 @@ Y_UNIT_TEST_SUITE(TImportTests) {
     void CheckImportValidationSlotHeldOnRetry(TTestBasicRuntime& runtime, TBlockEvents<TColumnExpressionResponse>& replies,
         const ui32& sent, ui32 limit)
     {
-        const auto getter = replies.front()->GetRecipientRewrite();
+        const auto validator = replies.front()->GetRecipientRewrite();
         const auto compiler = replies.front()->Sender;
         const auto cookie = replies.front()->Cookie;
-        runtime.EnableScheduleForActor(getter);
+        runtime.EnableScheduleForActor(validator);
 
-        TBlockEvents<TEvents::TEvWakeup> retries(runtime, [getter](const auto& ev) { return ev->Recipient == getter; });
+        TBlockEvents<TEvents::TEvWakeup> retries(runtime, [validator](const auto& ev) { return ev->Recipient == validator; });
         size_t readyCount = 0;
-        auto schemeReady = runtime.AddObserver<TEvPrivate::TEvImportSchemeReady>([&](const auto& ev) {
-            if (ev->Sender == getter) {
-                ++readyCount;
-            }
+        auto schemeReady = runtime.AddObserver<TEvPrivate::TEvImportSchemeReady>([&](const auto&) {
+            ++readyCount;
         });
 
         auto overloaded = MakeHolder<TColumnExpressionResponse>();
         overloaded->Record.SetStatus(Ydb::StatusIds::OVERLOADED);
-        runtime.Send(new IEventHandle(getter, compiler, overloaded.Release(), 0, cookie));
+        runtime.Send(new IEventHandle(validator, compiler, overloaded.Release(), 0, cookie));
         runtime.WaitFor("validation slot owner enters retry backoff", [&] { return !retries.empty(); });
 
         // Release the original valid result while its attempt is already in backoff.
@@ -4700,13 +4698,13 @@ Y_UNIT_TEST_SUITE(TImportTests) {
         runtime.WaitFor("retry result is ready", [&] { return replies.size() >= limit; });
         UNIT_ASSERT_VALUES_EQUAL(sent, limit + 1);
         UNIT_ASSERT_VALUES_EQUAL(readyCount, 0u);
-        UNIT_ASSERT_VALUES_EQUAL(replies.back()->GetRecipientRewrite(), getter);
+        UNIT_ASSERT_VALUES_EQUAL(replies.back()->GetRecipientRewrite(), validator);
         UNIT_ASSERT_UNEQUAL(replies.back()->Cookie, cookie);
 
         // Hand off only the retry result. All other validation slots stay occupied.
         std::swap(replies.front(), replies.back());
         replies.Unblock(1);
-        runtime.WaitFor("first waiting getter receives a validation slot", [&] { return sent > limit + 1; });
+        runtime.WaitFor("first waiting validator receives a validation slot", [&] { return sent > limit + 1; });
         UNIT_ASSERT_VALUES_EQUAL(sent, limit + 2);
     }
 
@@ -4805,35 +4803,35 @@ Y_UNIT_TEST_SUITE(TImportTests) {
         TestImport(runtime, importId, "/MyRoot", Sprintf(ImportTableRequest().c_str(), port));
         runtime.WaitFor("column expression validation started", [&] { return !requests.empty(); });
         UNIT_ASSERT_VALUES_EQUAL(requests.front()->Get()->Record.GetLogicalDatabase(), "/MyRoot");
-        const auto getter = requests.front()->Sender;
+        const auto validator = requests.front()->Sender;
         const auto compiler = requests.front()->Recipient;
         const auto cookie = requests.front()->Cookie;
-        runtime.EnableScheduleForActor(getter);
+        runtime.EnableScheduleForActor(validator);
         requests.clear();
 
         const auto start = runtime.GetCurrentTime();
-        TBlockEvents<TEvents::TEvWakeup> retries(runtime, [getter](const auto& ev) { return ev->Recipient == getter; });
+        TBlockEvents<TEvents::TEvWakeup> retries(runtime, [validator](const auto& ev) { return ev->Recipient == validator; });
         auto response = MakeHolder<NKqp::NPrivateEvents::TEvValidateColumnExpressionsResponse>();
         response->Record.SetStatus(Ydb::StatusIds::OVERLOADED);
-        runtime.Send(new IEventHandle(getter, compiler, response.Release(), 0, cookie));
-        runtime.WaitFor("getter scheduled a retry", [&] { return !retries.empty(); });
+        runtime.Send(new IEventHandle(validator, compiler, response.Release(), 0, cookie));
+        runtime.WaitFor("validator scheduled a retry", [&] { return !retries.empty(); });
 
         auto duplicate = MakeHolder<NKqp::NPrivateEvents::TEvValidateColumnExpressionsResponse>();
         duplicate->Record.SetStatus(Ydb::StatusIds::OVERLOADED);
-        runtime.Send(new IEventHandle(getter, compiler, duplicate.Release(), 0, cookie));
+        runtime.Send(new IEventHandle(validator, compiler, duplicate.Release(), 0, cookie));
         auto staleSuccess = MakeHolder<NKqp::NPrivateEvents::TEvValidateColumnExpressionsResponse>();
         staleSuccess->Record.SetStatus(Ydb::StatusIds::SUCCESS);
         staleSuccess->Record.MutableResult();
-        runtime.Send(new IEventHandle(getter, compiler, staleSuccess.Release(), 0, cookie));
+        runtime.Send(new IEventHandle(validator, compiler, staleSuccess.Release(), 0, cookie));
         runtime.SimulateSleep(TDuration::MilliSeconds(1));
         UNIT_ASSERT_VALUES_EQUAL(retries.size(), 1u);
         UNIT_ASSERT(requests.empty());
         TestLs(runtime, "/MyRoot/Table", false, NLs::PathNotExist);
 
         if constexpr (CancelBeforeRetry) {
-            TBlockEvents<TEvents::TEvPoisonPill> cancellations(runtime, [getter](const auto& ev) { return ev->Recipient == getter; });
+            TBlockEvents<TEvents::TEvPoisonPill> cancellations(runtime, [validator](const auto& ev) { return ev->Recipient == validator; });
             TestCancelImport(runtime, importId + 1, "/MyRoot", importId);
-            runtime.WaitFor("getter was cancelled", [&] { return !cancellations.empty(); });
+            runtime.WaitFor("validator was cancelled", [&] { return !cancellations.empty(); });
 
             retries.Stop().Unblock();
             runtime.SimulateSleep(TDuration::Seconds(1));
@@ -4845,9 +4843,9 @@ Y_UNIT_TEST_SUITE(TImportTests) {
         }
 
         retries.Stop().Unblock();
-        runtime.WaitFor("getter sent a new validation request", [&] { return !requests.empty(); });
+        runtime.WaitFor("validator sent a new validation request", [&] { return !requests.empty(); });
         UNIT_ASSERT_VALUES_EQUAL(requests.front()->Get()->Record.GetLogicalDatabase(), "/MyRoot");
-        UNIT_ASSERT_VALUES_EQUAL(requests.front()->Sender, getter);
+        UNIT_ASSERT_VALUES_EQUAL(requests.front()->Sender, validator);
         UNIT_ASSERT_UNEQUAL(requests.front()->Cookie, cookie);
         UNIT_ASSERT(runtime.GetCurrentTime() - start >= TDuration::Seconds(3));
         requests.Stop().Unblock();
@@ -4872,7 +4870,7 @@ Y_UNIT_TEST_SUITE(TImportTests) {
         TestImport(runtime, importId, "/MyRoot", Sprintf(ImportTableRequest().c_str(), port));
         runtime.WaitFor("column expression validation requested", [&] { return !requests.empty(); });
 
-        const auto getter = requests.front()->Sender;
+        const auto validator = requests.front()->Sender;
         const auto cookie = requests.front()->Cookie;
         const auto compiler = requests.front()->GetRecipientRewrite();
         NActors::TBlockEvents<IEventHandle> bootstraps(runtime, [compiler](const auto& ev) {
@@ -4880,17 +4878,17 @@ Y_UNIT_TEST_SUITE(TImportTests) {
         });
         Y_DEFER { bootstraps.Stop().Unblock(); };
         NActors::TBlockEvents<NKqp::NPrivateEvents::TEvValidateColumnExpressionsResponse> replies(runtime,
-            [getter](const auto& ev) { return ev->Recipient == getter; });
+            [validator](const auto& ev) { return ev->Recipient == validator; });
         requests.Stop().Unblock();
         runtime.WaitFor("column expression validation admitted", [&] { return !bootstraps.empty(); });
 
         TestCancelImport(runtime, importId + 1, "/MyRoot", importId);
         env.TestWaitNotification(runtime, importId);
-        runtime.WaitFor("import scheme getter stopped", [&] { return !runtime.FindActor(getter); });
+        runtime.WaitFor("import column expression validator stopped", [&] { return !runtime.FindActor(validator); });
 
         const auto sendProbe = [&](ui64 probeCookie) {
             auto probe = MakeHolder<NKqp::NPrivateEvents::TEvValidateColumnExpressionsRequest>(NKikimrSchemeOp::TTableDescription{});
-            runtime.Send(new IEventHandle(compiler, getter, probe.Release(), 0, probeCookie), 0, true);
+            runtime.Send(new IEventHandle(compiler, validator, probe.Release(), 0, probeCookie), 0, true);
         };
         const auto expectReply = [&](ui64 expectedCookie, Ydb::StatusIds::StatusCode status) {
             runtime.WaitFor("column expression validation reply", [&] { return !replies.empty(); }, TDuration::Seconds(30));
@@ -4898,7 +4896,7 @@ Y_UNIT_TEST_SUITE(TImportTests) {
             UNIT_ASSERT_VALUES_EQUAL(replies.front()->Get()->Record.GetStatus(), status);
             replies.Unblock(1);
         };
-        // Check the stopped getter's admission entry using its original sender ID.
+        // Check the stopped validator's admission entry using its original sender ID.
         sendProbe(cookie + 1);
         expectReply(cookie + 1, Ydb::StatusIds::OVERLOADED);
         bootstraps.Stop().Unblock();
@@ -4926,30 +4924,30 @@ Y_UNIT_TEST_SUITE(TImportTests) {
         const auto compiler = requests.front()->Recipient;
         const auto cookie = requests.front()->Cookie;
         const auto& request = requests.front()->Get()->Record;
-        const auto getter = requests.front()->Sender;
+        const auto validator = requests.front()->Sender;
         const auto firstDeadline = TInstant::MicroSeconds(request.GetDeadlineMicros());
-        runtime.EnableScheduleForActor(getter);
+        runtime.EnableScheduleForActor(validator);
         requests.clear();
 
-        TBlockEvents<TEvents::TEvWakeup> retries(runtime, [getter](const auto& ev) { return ev->Recipient == getter; });
+        TBlockEvents<TEvents::TEvWakeup> retries(runtime, [validator](const auto& ev) { return ev->Recipient == validator; });
         auto response = MakeHolder<NKqp::NPrivateEvents::TEvValidateColumnExpressionsResponse>();
         response->Record.SetStatus(Ydb::StatusIds::OVERLOADED);
-        runtime.Send(new IEventHandle(getter, compiler, response.Release(), 0, cookie));
-        runtime.WaitFor("getter scheduled a retry", [&] { return !retries.empty(); });
+        runtime.Send(new IEventHandle(validator, compiler, response.Release(), 0, cookie));
+        runtime.WaitFor("validator scheduled a retry", [&] { return !retries.empty(); });
         runtime.UpdateCurrentTime(firstDeadline + TDuration::Seconds(110));
         retries.Stop().Unblock();
 
-        runtime.WaitFor("getter retried column expression validation", [&] { return !requests.empty(); });
-        UNIT_ASSERT_VALUES_EQUAL(requests.front()->Sender, getter);
+        runtime.WaitFor("validator retried column expression validation", [&] { return !requests.empty(); });
+        UNIT_ASSERT_VALUES_EQUAL(requests.front()->Sender, validator);
         UNIT_ASSERT_UNEQUAL(requests.front()->Cookie, cookie);
         const auto deadline = TInstant::MicroSeconds(requests.front()->Get()->Record.GetDeadlineMicros());
         UNIT_ASSERT_VALUES_EQUAL(deadline, firstDeadline + TDuration::Minutes(2));
         const auto finalCookie = requests.front()->Cookie;
         requests.clear();
 
-        TBlockEvents<IEventHandle> pendingTimers(runtime, [getter](const auto& ev) {
+        TBlockEvents<IEventHandle> pendingTimers(runtime, [validator](const auto& ev) {
             // The runtime stamps scheduled events with an empty sender.
-            return DeliverLateSuccess && ev->Recipient == getter && !ev->Sender
+            return DeliverLateSuccess && ev->Recipient == validator && !ev->Sender
                 && ev->GetTypeRewrite() != TEvents::TEvWakeup::EventType;
         });
 
@@ -4958,7 +4956,7 @@ Y_UNIT_TEST_SUITE(TImportTests) {
             auto success = MakeHolder<NKqp::NPrivateEvents::TEvValidateColumnExpressionsResponse>();
             success->Record.SetStatus(Ydb::StatusIds::SUCCESS);
             success->Record.MutableResult();
-            runtime.Send(new IEventHandle(getter, compiler, success.Release(), 0, finalCookie));
+            runtime.Send(new IEventHandle(validator, compiler, success.Release(), 0, finalCookie));
         }
         env.TestWaitNotification(runtime, importId);
 

@@ -13,13 +13,13 @@
 namespace NKikimr {
 namespace NSchemeShard {
 
-// The SchemeShard and all its scheme getters share a mailbox.
+// The SchemeShard, scheme getters and their validation actors share a mailbox.
 class TImportSchemeGetterContext {
 public:
     static constexpr ui32 MaxConcurrentValidations = 8;
 
     struct TValidationSlot : TIntrusiveListItem<TValidationSlot> {
-        TActorId Getter;
+        TActorId Waiter;
         bool Granted = false;
     };
 
@@ -27,7 +27,7 @@ public:
         : CheckDatabase(std::move(checkDatabase))
     {}
 
-    bool AcquireValidation(TValidationSlot& slot, const TActorId& getter) {
+    bool AcquireValidation(TValidationSlot& slot, const TActorId& waiter) {
         if (slot.Granted) {
             return true;
         }
@@ -37,7 +37,7 @@ public:
             return true;
         }
         if (slot.Empty()) {
-            slot.Getter = getter;
+            slot.Waiter = waiter;
             WaitingValidations.PushBack(&slot);
         }
         return false;
@@ -54,7 +54,7 @@ public:
         }
         auto* next = WaitingValidations.PopFront();
         next->Granted = true;
-        return next->Getter;
+        return next->Waiter;
     }
 
     const std::function<bool(TPathId)> CheckDatabase;

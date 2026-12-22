@@ -68,42 +68,6 @@ struct TUpsertCost {
     }
 };
 
-namespace {
-
-class TRowWriter : public NArrow::IRowWriter {
-public:
-    TRowWriter(TVector<std::pair<TSerializedCellVec, TString>>& rows, ui32 keySize)
-        : Rows(rows)
-        , KeySize(keySize)
-        , RowCost(0)
-    {}
-
-    void AddRow(const TConstArrayRef<TCell>& cells) override {
-        ui64 sz = 0;
-        for (const auto& cell : cells) {
-            sz += cell.Size();
-        }
-        RowCost += TUpsertCost::OneRowCost(sz);
-
-        TConstArrayRef<TCell> keyCells = cells.first(KeySize);
-        TConstArrayRef<TCell> valueCells = cells.subspan(KeySize);
-
-        TSerializedCellVec serializedKey(keyCells);
-        Rows.emplace_back(std::move(serializedKey), TSerializedCellVec::Serialize(valueCells));
-    }
-
-    float GetRuCost() const {
-        return TUpsertCost::CostToRu(RowCost);
-    }
-
-private:
-    TVector<std::pair<TSerializedCellVec, TString>>& Rows;
-    ui32 KeySize;
-    float RowCost;
-};
-
-}
-
 namespace NTxProxy {
 
 void DoLongTxWriteSameMailbox(const TActorContext& ctx, const TActorId& replyTo,

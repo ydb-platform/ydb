@@ -10,6 +10,7 @@
 #include <ydb/core/base/path.h>
 #include <ydb/core/base/tablet_pipecache.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
+#include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/testlib/basics/appdata.h>
 #include <ydb/core/testlib/tablet_helpers.h>
 #include <ydb/core/testlib/tx_helpers.h>
@@ -4209,14 +4210,14 @@ Y_UNIT_TEST_SUITE(AttachmentLifecycle) {
     }
 
     class TSecondDestinationGate {
-        static constexpr ui64 TargetId = 2;
-
         TTestActorRuntime& Runtime;
         bool Hold = true;
         TAutoPtr<IEventHandle> Held;
         TTestActorRuntime::TEventObserverHolder Observer;
 
     public:
+        static constexpr ui64 TargetId = 2;
+
         explicit TSecondDestinationGate(TTestActorRuntime& runtime)
             : Runtime(runtime)
             , Observer(runtime.AddObserver([this](IEventHandle::TPtr& ev) {
@@ -4277,6 +4278,55 @@ Y_UNIT_TEST_SUITE(AttachmentLifecycle) {
         for (const auto* path : {"/Root/replica1", "/Root/replica2"}) {
             AssertDestinationMode(env, path, NKikimrSchemeOp::TTableReplicationConfig::REPLICATION_MODE_NONE);
         }
+    }
+
+    Y_UNIT_TEST(ShouldDetachPausedDestinationWhenControllerRestartsDuringDeferredDoneAfterPauseInterruptedCreation) {
+        // given
+        TTestEnv env(true, NTestHelpers::ERuntimeMode::Simulated);
+        auto& runtime = env.GetRuntime();
+        TSecondDestinationGate gate(runtime);
+        const auto info = StartReplication(env, 2, "root@builtin", true);
+        const auto run = runtime.GrabEdgeEvent<TEvService::TEvRunWorker>(env.GetSender());
+        const auto worker = TWorkerId::Parse(run->Get()->Record.GetWorker());
+        AttachWorkers(env, info.ControllerId, {worker});
+        gate.Wait();
+        gate.Drop();
+        env.Send<TEvService::TEvTxIdResult>(info.ControllerId,
+            new TEvService::TEvGetTxId(TVector<TRowVersion>{TRowVersion(5000, 0)}));
+        RequestPause(env, info, 145);
+        UNIT_ASSERT_C(runtime.GrabEdgeEvent<TEvService::TEvStopWorker>(env.GetSender(), TDuration::Seconds(30)),
+            "PAUSE did not stop the worker");
+        gate.Wait();
+        const auto done = env.Send<TEvController::TEvAlterReplicationResult>(info.ControllerId, MakeDoneRequest(info, 146));
+        UNIT_ASSERT_VALUES_EQUAL(done->Get()->Record.GetStatus(), NKikimrReplication::TEvAlterReplicationResult::SUCCESS);
+        SendWorkerStopped(env, info.ControllerId, worker);
+        runtime.WaitFor("removed worker", [&] {
+            return !ReadWorkerHeartbeatStep(env, info.ControllerId, worker);
+        }, TDuration::Seconds(10));
+        const auto description = DescribeReplication(env, info);
+        const auto& targets = description->Get()->Record.GetTargets();
+        const auto paused = FindIf(targets, [&](const auto& target) { return target.GetId() == worker.TargetId(); });
+        UNIT_ASSERT(paused != targets.end());
+        const TWorkerId interrupted(worker.ReplicationId(), TSecondDestinationGate::TargetId, 0);
+        UNIT_ASSERT(ReadPersistedDstState(runtime, info.ControllerId, interrupted) == TReplication::EDstState::Alter);
+        NActors::TBlockEvents<TEvPrivate::TEvResumeDeferredAlter> resumes(runtime);
+
+        // when
+        RestartController(env, info.ControllerId);
+
+        // then
+        runtime.WaitFor("handled ALTER result of the interrupted destination", [&] {
+            return ReadPersistedDstState(runtime, info.ControllerId, interrupted) == TReplication::EDstState::Done;
+        }, TDuration::Seconds(20));
+        UNIT_ASSERT_C(!resumes.empty(), "The restarted controller did not try to resume the deferred DONE");
+        UNIT_ASSERT_C(!DescribeReplication(env, info)->Get()->Record.GetState().HasDone(),
+            "The restarted controller completed DONE while the paused destination was still read-only");
+        AssertDestinationMode(env, paused->GetDstPath(), NKikimrSchemeOp::TTableReplicationConfig::REPLICATION_MODE_READ_ONLY);
+        resumes.Stop().Unblock();
+        runtime.WaitFor("completed DONE", [&] {
+            return DescribeReplication(env, info)->Get()->Record.GetState().HasDone();
+        }, TDuration::Seconds(30));
+        AssertDestinationMode(env, paused->GetDstPath(), NKikimrSchemeOp::TTableReplicationConfig::REPLICATION_MODE_NONE);
     }
 
     Y_UNIT_TEST(ShouldDetachAllDestinationsWhenOneIsCreatedDuringDeferredDone) {

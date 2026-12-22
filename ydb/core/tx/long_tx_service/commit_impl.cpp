@@ -477,7 +477,7 @@ namespace NLongTxService {
 
     private:
         void SendToTablet(ui64 tabletId, THolder<IEventBase> event, bool subscribe = true) {
-            Send(Services.LeaderPipeCache, NActors::NewEvent<TEvPipeCache::TEvForward>(event.Release(), tabletId, subscribe));
+            Send(Services.LeaderPipeCache, new TEvPipeCache::TEvForward(event.Release(), tabletId, subscribe));
         }
 
     private:

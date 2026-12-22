@@ -170,15 +170,15 @@ Y_UNIT_TEST_SUITE(BootstrapperTest) {
                     return;
                 }
                 ++lookupCount;
-                auto reply = THolder<TEvStateStorage::TEvInfo>(NActors::NewEvent<TEvStateStorage::TEvInfo>(
+                auto reply = NActors::MakeEventUnique<TEvStateStorage::TEvInfo>(
                     c.LookupHasLeader ? NKikimrProto::OK : NKikimrProto::NODATA,
                     TTestTxConfig::TxTablet0, ev->Get()->Cookie,
                     c.LookupHasLeader ? oldLeader : TActorId{}, TActorId{},
                     oldGeneration, 0, false, 0, TEvStateStorage::TSignature{},
-                    TVector<TEvStateStorage::TEvInfo::TFollowerInfo>{}));
+                    TVector<TEvStateStorage::TEvInfo::TFollowerInfo>{});
                 reply->ClusterStateGeneration = c.LookupGeneration;
                 reply->ClusterStateGuid = c.LookupGuid;
-                runtime.Send(IEventHandle::Create(ev->Sender, ev->Recipient, reply.Release(), 0, ev->Cookie),
+                runtime.Send(IEventHandle::Create(ev->Sender, ev->Recipient, reply.release(), 0, ev->Cookie),
                     ev->Sender.NodeId() - runtime.GetNodeId(0));
                 ev.Reset();
             });

@@ -2181,7 +2181,7 @@ void TTablet::ReassignYellowChannels(TVector<ui32> &&yellowMoveChannels) {
         {"marker", "TSYS30"});
 
     Send(MakePipePerNodeCacheID(false),
-        NActors::NewEvent<TEvPipeCache::TEvForward>(
+        new TEvPipeCache::TEvForward(
             new TEvHive::TEvReassignTabletSpace(Info->TabletID, std::move(yellowMoveChannels)),
             Info->HiveId,
             /* subscribe */ false));
@@ -2698,7 +2698,7 @@ IActor* CreateTabletFollower(const TActorId &launcher, TTabletStorageInfo *info,
 
 void TTablet::SendIntrospectionData() {
     const TActorId tabletStateServiceId = NNodeWhiteboard::MakeNodeWhiteboardServiceId(SelfId().NodeId());
-    Send(tabletStateServiceId, NActors::NewEvent<NNodeWhiteboard::TEvWhiteboard::TEvIntrospectionData>(TabletID(), IntrospectionTrace.Release()));
+    Send(tabletStateServiceId, new NNodeWhiteboard::TEvWhiteboard::TEvIntrospectionData(TabletID(), IntrospectionTrace.Release()));
     IntrospectionTrace.Reset(NTracing::CreateTrace(NTracing::ITrace::TypeSysTabletBootstrap));
 }
 

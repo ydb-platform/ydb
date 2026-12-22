@@ -874,7 +874,7 @@ Y_UNIT_TEST_SUITE(LongTxService) {
         for (ui32 i = 0; i < snapshotsCount; ++i) {
             const TActorId sender = runtime.AllocateEdgeActor(0);
             snapshotSenders.emplace_back(sender);
-            auto request = THolder<TEvLongTxService::TEvAcquireReadSnapshot>(NActors::NewEvent<TEvLongTxService::TEvAcquireReadSnapshot>(
+            auto request = THolder(NActors::NewEvent<TEvLongTxService::TEvAcquireReadSnapshot>(
                 "/dc-1", hasTable ? TVector<::NKikimr::TTableId>{ table } : TVector<::NKikimr::TTableId>{}));
             const TRowVersion requestedVersion(runtime.GetCurrentTime().MilliSeconds(), 123);
             if (explicitVersion) {
@@ -1619,7 +1619,7 @@ Y_UNIT_TEST_SUITE(LockWaitGraph) {
         runtime.Send(
             MakeLongTxServiceID(nodeId),
             sender,
-            NActors::NewEvent<TEvLongTxService::TEvGetLockWaitGraph>(),
+            new TEvLongTxService::TEvGetLockWaitGraph,
             nodeIdx);
         auto result = runtime.GrabEdgeEventRethrow<TEvLongTxService::TEvGetLockWaitGraphResult>(sender);
         TVector<std::pair<ui64, ui64>> edges;

@@ -88,7 +88,7 @@ Y_UNIT_TEST_SUITE(TLocalTests) {
         TTenantTestRuntime runtime(DefaultTenantTestConfig);
         TAutoPtr<IEventHandle> handle;
 
-        runtime.SendToPipe(SCHEME_SHARD1_ID, runtime.Sender, NActors::NewEvent<TEvTest::TEvHoldResolve>(true));
+        runtime.SendToPipe(SCHEME_SHARD1_ID, runtime.Sender, new TEvTest::TEvHoldResolve(true));
         runtime.GrabEdgeEventRethrow<TEvents::TEvWakeup>(handle);
 
         NKikimrTabletBase::TMetrics limit;
@@ -109,7 +109,7 @@ Y_UNIT_TEST_SUITE(TLocalTests) {
                                       NActors::NewEvent<TEvLocal::TEvAddTenant>(TENANT1_2_NAME, limit)));
         runtime.GrabEdgeEventRethrow<TEvents::TEvWakeup>(handle);
 
-        runtime.SendToPipe(SCHEME_SHARD1_ID, runtime.Sender, NActors::NewEvent<TEvTest::TEvHoldResolve>(false));
+        runtime.SendToPipe(SCHEME_SHARD1_ID, runtime.Sender, new TEvTest::TEvHoldResolve(false));
 
         auto reply1 = runtime.GrabEdgeEventRethrow<TEvLocal::TEvTenantStatus>(handle);
         UNIT_ASSERT_VALUES_EQUAL(reply1->TenantName, TENANT1_1_NAME);
@@ -132,7 +132,7 @@ Y_UNIT_TEST_SUITE(TLocalTests) {
         TTenantTestRuntime runtime(DefaultTenantTestConfig);
         TAutoPtr<IEventHandle> handle;
 
-        runtime.SendToPipe(SCHEME_SHARD1_ID, runtime.Sender, NActors::NewEvent<TEvTest::TEvHoldResolve>(true));
+        runtime.SendToPipe(SCHEME_SHARD1_ID, runtime.Sender, new TEvTest::TEvHoldResolve(true));
         runtime.GrabEdgeEventRethrow<TEvents::TEvWakeup>(handle);
 
         NKikimrTabletBase::TMetrics limit;
@@ -162,7 +162,7 @@ Y_UNIT_TEST_SUITE(TLocalTests) {
         UNIT_ASSERT_VALUES_EQUAL(reply2->TenantName, TENANT1_1_NAME);
         UNIT_ASSERT(reply2->Status == TEvLocal::TEvTenantStatus::STOPPED);
 
-        runtime.SendToPipe(SCHEME_SHARD1_ID, runtime.Sender, NActors::NewEvent<TEvTest::TEvHoldResolve>(false));
+        runtime.SendToPipe(SCHEME_SHARD1_ID, runtime.Sender, new TEvTest::TEvHoldResolve(false));
 
         auto reply3 = runtime.GrabEdgeEventRethrow<TEvLocal::TEvTenantStatus>(handle);
         UNIT_ASSERT_VALUES_EQUAL(reply3->TenantName, TENANT1_2_NAME);

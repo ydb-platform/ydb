@@ -202,7 +202,7 @@ class TBoardLookupActor : public TActorBootstrapped<TBoardLookupActor> {
                     }
                     return;
                 }
-                auto reply = THolder<TEvStateStorage::TEvBoardInfo>(NActors::NewEvent<TEvStateStorage::TEvBoardInfo>(
+                auto reply = THolder(NActors::NewEvent<TEvStateStorage::TEvBoardInfo>(
                     TEvStateStorage::TEvBoardInfo::EStatus::Ok, Path));
                 reply->InfoEntries = std::move(Info);
                 Send(Owner, std::move(reply), 0, Cookie);
@@ -338,7 +338,7 @@ class TBoardLookupActor : public TActorBootstrapped<TBoardLookupActor> {
                 }
             }
             if (update.has_value()) {
-                auto reply = THolder<TEvStateStorage::TEvBoardInfoUpdate>(NActors::NewEvent<TEvStateStorage::TEvBoardInfoUpdate>(
+                auto reply = THolder(NActors::NewEvent<TEvStateStorage::TEvBoardInfoUpdate>(
                     TEvStateStorage::TEvBoardInfo::EStatus::Ok, Path));
                 reply->Updates = { { oid, std::move(update.value()) } };
                 Send(Owner, std::move(reply), 0, Cookie);
@@ -413,7 +413,7 @@ class TBoardLookupActor : public TActorBootstrapped<TBoardLookupActor> {
             }
 
             if (isStateSubscribe && !updates.empty()) {
-                auto reply = THolder<TEvStateStorage::TEvBoardInfoUpdate>(NActors::NewEvent<TEvStateStorage::TEvBoardInfoUpdate>(
+                auto reply = THolder(NActors::NewEvent<TEvStateStorage::TEvBoardInfoUpdate>(
                     TEvStateStorage::TEvBoardInfo::EStatus::Ok, Path));
                 reply->Updates = std::move(updates);
                 Send(Owner, std::move(reply), 0, Cookie);
@@ -600,7 +600,7 @@ class TBoardLookupActor : public TActorBootstrapped<TBoardLookupActor> {
             }
         }
         if (isStateSubscribe && !updates.empty()) {
-            auto reply = THolder<TEvStateStorage::TEvBoardInfoUpdate>(NActors::NewEvent<TEvStateStorage::TEvBoardInfoUpdate>(
+            auto reply = THolder(NActors::NewEvent<TEvStateStorage::TEvBoardInfoUpdate>(
                 TEvStateStorage::TEvBoardInfo::EStatus::Ok, Path));
             reply->Updates = std::move(updates);
             Send(Owner, std::move(reply), 0, Cookie);

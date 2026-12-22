@@ -158,7 +158,7 @@ public:
 
         // Schedule execution timeout
         {
-            THolder<IEventHandle> wakeupEv = THolder<IEventHandle>(IEventHandle::Create(ctx.SelfID, ctx.SelfID, NActors::NewEvent<TEvents::TEvWakeup>()));
+            THolder<IEventHandle> wakeupEv = THolder(IEventHandle::Create(ctx.SelfID, ctx.SelfID, NActors::NewEvent<TEvents::TEvWakeup>()));
             ExecTimeoutCookieHolder.Reset(ISchedulerCookie::Make2Way());
 
             CreateLongTimer(ctx, ExecTimeoutPeriod, wakeupEv, AppData(ctx)->SystemPoolId, ExecTimeoutCookieHolder.Get());
@@ -417,7 +417,7 @@ public:
                 {"perShardStatesSize", PerShardStates.size()},
                 {"marker", "P3"});
 
-            Send(Services.LeaderPipeCache, NActors::NewEvent<TEvPipeCache::TEvForward>(
+            Send(Services.LeaderPipeCache, new TEvPipeCache::TEvForward(
                     new TEvDataShard::TEvProposeTransaction(NKikimrTxDataShard::TX_KIND_SNAPSHOT,
                         ctx.SelfID, TxId, txBody, TxFlags),
                     shardId, true));
@@ -655,7 +655,7 @@ public:
                     state.Status == TPerShardState::EStatus::Wait ||
                     state.Status == TPerShardState::EStatus::Prepared))
             {
-                Send(Services.LeaderPipeCache, NActors::NewEvent<TEvPipeCache::TEvForward>(
+                Send(Services.LeaderPipeCache, new TEvPipeCache::TEvForward(
                     new TEvDataShard::TEvCancelTransactionProposal(TxId),
                     shardId, false));
             }
@@ -760,7 +760,7 @@ public:
             {"to", SelectedCoordinator},
             {"marker", "P5"});
 
-        Send(Services.LeaderPipeCache, NActors::NewEvent<TEvPipeCache::TEvForward>(req.Release(), SelectedCoordinator, true));
+        Send(Services.LeaderPipeCache, new TEvPipeCache::TEvForward(req.Release(), SelectedCoordinator, true));
         Become(&TThis::StateWaitPlan);
     }
 
@@ -1210,7 +1210,7 @@ public:
 
         // Schedule execution timeout
         {
-            THolder<IEventHandle> wakeupEv = THolder<IEventHandle>(IEventHandle::Create(ctx.SelfID, ctx.SelfID, NActors::NewEvent<TEvents::TEvWakeup>()));
+            THolder<IEventHandle> wakeupEv = THolder(IEventHandle::Create(ctx.SelfID, ctx.SelfID, NActors::NewEvent<TEvents::TEvWakeup>()));
             ExecTimeoutCookieHolder.Reset(ISchedulerCookie::Make2Way());
 
             CreateLongTimer(ctx, ExecTimeoutPeriod, wakeupEv, AppData(ctx)->SystemPoolId, ExecTimeoutCookieHolder.Get());
@@ -1469,7 +1469,7 @@ public:
             {"shardId", shardId},
             {"marker", "P3"});
 
-        Send(Services.LeaderPipeCache, NActors::NewEvent<TEvPipeCache::TEvForward>(tosend.Release(), shardId, true));
+        Send(Services.LeaderPipeCache, new TEvPipeCache::TEvForward(tosend.Release(), shardId, true));
     }
 
     void HandleResponse(TEvDataShard::TEvRefreshVolatileSnapshotResponse::TPtr& ev, const TActorContext& ctx) {

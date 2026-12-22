@@ -1713,7 +1713,7 @@ void TLongTxServiceActor::Handle(TEvLongTxService::TEvUpdateLockWaitEdges::TPtr&
 }
 
 void TLongTxServiceActor::Handle(TEvLongTxService::TEvGetLockWaitGraph::TPtr& ev) {
-    auto response = THolder<TEvLongTxService::TEvGetLockWaitGraphResult>(NActors::NewEvent<TEvLongTxService::TEvGetLockWaitGraphResult>());
+    auto response = THolder(NActors::NewEvent<TEvLongTxService::TEvGetLockWaitGraphResult>());
     response->WaitEdges.reserve(WaitEdges.size());
     for (const auto& [id, edge] : WaitEdges) {
         response->WaitEdges.push_back(TEvLongTxService::TEvGetLockWaitGraphResult::TWaitEdge{

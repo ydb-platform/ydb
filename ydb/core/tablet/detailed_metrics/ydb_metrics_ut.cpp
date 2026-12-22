@@ -124,7 +124,7 @@ void SendDataShardMetrics(
             aggregatorId,
             edgeActorId,
             NActors::NewEvent<TEvTabletCounters::TEvTabletAddCounters>(
-                new TEvTabletCounters::TInFlightCookie(),
+                MakeIntrusive<TEvTabletCounters::TInFlightCookie>(),
                 tabletId,
                 TTabletTypes::DataShard,
                 TPathId(1113, 1001),
@@ -157,7 +157,7 @@ void SendDataShardMetrics(
             aggregatorId,
             edgeActorId,
             NActors::NewEvent<TEvTabletCounters::TEvTabletAddCounters>(
-                new TEvTabletCounters::TInFlightCookie(),
+                MakeIntrusive<TEvTabletCounters::TInFlightCookie>(),
                 tabletId,
                 TTabletTypes::DataShard,
                 TPathId(1113, 1001),

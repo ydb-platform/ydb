@@ -299,7 +299,7 @@ namespace {
             ev->Record.SetOverloadSubscribe(seqNo);
             state->SentOverloadSeqNo = seqNo;
 
-            ctx.Send(LeaderPipeCache, NActors::NewEvent<TEvPipeCache::TEvForward>(ev.release(), shardId, true), IEventHandle::FlagTrackDelivery);
+            ctx.Send(LeaderPipeCache, new TEvPipeCache::TEvForward(ev.release(), shardId, true), IEventHandle::FlagTrackDelivery);
         }
 
         void MakeShardRequests(const TActorContext& ctx) {
@@ -362,7 +362,7 @@ namespace {
                 ev->Record.SetOverloadSubscribe(seqNo);
                 eraseRetryStates[idx]->SentOverloadSeqNo = seqNo;
 
-                ctx.Send(LeaderPipeCache, NActors::NewEvent<TEvPipeCache::TEvForward>(ev.release(), shardId, true), IEventHandle::FlagTrackDelivery);
+                ctx.Send(LeaderPipeCache, new TEvPipeCache::TEvForward(ev.release(), shardId, true), IEventHandle::FlagTrackDelivery);
 
                 ShardRepliesLeft.insert(shardId);
             }

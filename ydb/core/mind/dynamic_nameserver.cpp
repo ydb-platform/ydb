@@ -160,13 +160,13 @@ public:
     void OnSuccess(const TActorContext &ctx) override {
         TBase::OnSuccess(ctx);
 
-        auto reply = THolder<TEvInterconnect::TEvNodeInfo>(NActors::NewEvent<TEvInterconnect::TEvNodeInfo>(NodeId));
+        auto reply = NActors::MakeEventUnique<TEvInterconnect::TEvNodeInfo>(NodeId);
         auto it = Config->DynamicNodes.find(NodeId);
         if (it != Config->DynamicNodes.end())
             reply->Node = MakeHolder<TEvInterconnect::TNodeInfo>(it->first, it->second.Address,
                                                          it->second.Host, it->second.ResolveHost,
                                                          it->second.Port, it->second.Location);
-        ctx.Send(OrigRequest->Sender, reply.Release());
+        ctx.Send(OrigRequest->Sender, reply.release());
     }
 
     void OnError(const TString &error, const TActorContext &ctx) override {
@@ -665,7 +665,7 @@ void TDynamicNameserver::Handle(TEvInterconnect::TEvGetNode::TPtr &ev, const TAc
         {"eventString", ev->Get()->ToString()});
 
     ui32 nodeId = ev->Get()->NodeId;
-    auto reply = THolder<TEvInterconnect::TEvNodeInfo>(NActors::NewEvent<TEvInterconnect::TEvNodeInfo>(nodeId));
+    auto reply = NActors::MakeEventUnique<TEvInterconnect::TEvNodeInfo>(nodeId);
     auto config = AppData(ctx)->DynamicNameserviceConfig;
 
     if (!config || nodeId <= config->MaxStaticNodeId) {
@@ -674,7 +674,7 @@ void TDynamicNameserver::Handle(TEvInterconnect::TEvGetNode::TPtr &ev, const TAc
             reply->Node = MakeHolder<TEvInterconnect::TNodeInfo>(it->first, it->second.Address,
                                                          it->second.Host, it->second.ResolveHost,
                                                          it->second.Port, it->second.Location);
-        ctx.Send(ev->Sender, reply.Release());
+        ctx.Send(ev->Sender, reply.release());
     } else {
         ui32 domain = AppData()->DomainsInfo->GetDomain()->DomainUid;
         const auto& config = DynamicConfigs[domain];

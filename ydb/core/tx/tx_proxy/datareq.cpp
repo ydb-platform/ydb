@@ -1779,7 +1779,7 @@ void TDataReq::Handle(TEvPrivate::TEvReattachToShard::TPtr &ev, const TActorCont
     // Try to reattach transaction to a new tablet
     const TActorId pipeCache = CanUseFollower ? Services.FollowerPipeCache : Services.LeaderPipeCache;
 
-    Send(pipeCache, NActors::NewEvent<TEvPipeCache::TEvForward>(
+    Send(pipeCache, new TEvPipeCache::TEvForward(
                 new TEvDataShard::TEvProposeTransactionAttach(tabletId, TxId),
                 tabletId, true), 0, ++perTablet->ReattachState.Cookie);
 }
@@ -2070,7 +2070,7 @@ void TDataReq::CancelProposal(ui64 exceptTablet) {
 
     for (const auto &x : PerTablet)
         if (x.first != exceptTablet) {
-            Send(Services.LeaderPipeCache, NActors::NewEvent<TEvPipeCache::TEvForward>(
+            Send(Services.LeaderPipeCache, new TEvPipeCache::TEvForward(
                 new TEvDataShard::TEvCancelTransactionProposal(TxId),
                 x.first,
                 false
@@ -2980,7 +2980,7 @@ void TDataReq::RegisterPlan(const TActorContext &ctx) {
         {"to", SelectedCoordinator},
         {"marker", "P7"});
 
-    Send(Services.LeaderPipeCache, NActors::NewEvent<TEvPipeCache::TEvForward>(req.Release(), SelectedCoordinator, true));
+    Send(Services.LeaderPipeCache, new TEvPipeCache::TEvForward(req.Release(), SelectedCoordinator, true));
     CoordinatorStatus = ECoordinatorStatus::Waiting;
     Become(&TThis::StateWaitPlan);
 }

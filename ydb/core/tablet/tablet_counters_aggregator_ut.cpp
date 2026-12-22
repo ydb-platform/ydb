@@ -75,7 +75,7 @@ void TestHeavy(const ui32 v, ui32 numWorkers) {
         for (auto i = 1; i <= NODES; ++i) {
             nodes->emplace_back(TEvInterconnect::TNodeInfo(i, "::", "localhost", "localhost", 1234, TNodeLocation()));
         }
-        THolder<TEvInterconnect::TEvNodesInfo> nodesInfo = THolder<TEvInterconnect::TEvNodesInfo>(NActors::NewEvent<TEvInterconnect::TEvNodesInfo>(nodes));
+        THolder<TEvInterconnect::TEvNodesInfo> nodesInfo = THolder(NActors::NewEvent<TEvInterconnect::TEvNodesInfo>(nodes));
         runtime.Send(NActors::IEventHandle::Create(a, edge, nodesInfo.Release()), 0, true);
     }
 
@@ -874,7 +874,7 @@ Y_UNIT_TEST_SUITE(TTabletLabeledCountersAggregator) {
             nodes->emplace_back(TEvInterconnect::TNodeInfo(1, "::", "localhost", "localhost", 1234, TNodeLocation()));
             nodes->emplace_back(TEvInterconnect::TNodeInfo(2, "::", "localhost", "localhost", 1234, TNodeLocation()));
             nodes->emplace_back(TEvInterconnect::TNodeInfo(3, "::", "localhost", "localhost", 1234, TNodeLocation()));
-            THolder<TEvInterconnect::TEvNodesInfo> nodesInfo = THolder<TEvInterconnect::TEvNodesInfo>(NActors::NewEvent<TEvInterconnect::TEvNodesInfo>(nodes));
+            THolder<TEvInterconnect::TEvNodesInfo> nodesInfo = THolder(NActors::NewEvent<TEvInterconnect::TEvNodesInfo>(nodes));
             runtime.Send(NActors::IEventHandle::Create(a, edge, nodesInfo.Release()), 0, true);
         }
 
@@ -982,7 +982,7 @@ Y_UNIT_TEST_SUITE(TTabletLabeledCountersAggregator) {
             nodes->emplace_back(TEvInterconnect::TNodeInfo(1, "::", "localhost", "localhost", 1234, TNodeLocation()));
             nodes->emplace_back(TEvInterconnect::TNodeInfo(2, "::", "localhost", "localhost", 1234, TNodeLocation()));
             nodes->emplace_back(TEvInterconnect::TNodeInfo(3, "::", "localhost", "localhost", 1234, TNodeLocation()));
-            THolder<TEvInterconnect::TEvNodesInfo> nodesInfo = THolder<TEvInterconnect::TEvNodesInfo>(NActors::NewEvent<TEvInterconnect::TEvNodesInfo>(nodes));
+            THolder<TEvInterconnect::TEvNodesInfo> nodesInfo = THolder(NActors::NewEvent<TEvInterconnect::TEvNodesInfo>(nodes));
             runtime.Send(NActors::IEventHandle::Create(a, edge, nodesInfo.Release()), 0, true);
         }
 
@@ -1059,7 +1059,7 @@ Y_UNIT_TEST_SUITE(TTabletLabeledCountersAggregator) {
             nodes->emplace_back(TEvInterconnect::TNodeInfo(1, "::", "localhost", "localhost", 1234, TNodeLocation()));
             nodes->emplace_back(TEvInterconnect::TNodeInfo(2, "::", "localhost", "localhost", 1234, TNodeLocation()));
             nodes->emplace_back(TEvInterconnect::TNodeInfo(3, "::", "localhost", "localhost", 1234, TNodeLocation()));
-            THolder<TEvInterconnect::TEvNodesInfo> nodesInfo = THolder<TEvInterconnect::TEvNodesInfo>(NActors::NewEvent<TEvInterconnect::TEvNodesInfo>(nodes));
+            THolder<TEvInterconnect::TEvNodesInfo> nodesInfo = THolder(NActors::NewEvent<TEvInterconnect::TEvNodesInfo>(nodes));
             runtime.Send(NActors::IEventHandle::Create(a, edge, nodesInfo.Release()), 0, true);
         }
 

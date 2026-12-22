@@ -935,9 +935,9 @@ namespace NTabletPipe {
     }
 
     void SendDataWithSeqNo(TActorId self, TActorId clientId, IEventBase *payload, ui64 seqNo, ui64 cookie, NWilson::TTraceId traceId) {
-        auto event = THolder<TEvTabletPipe::TEvMessage>(NActors::NewEvent<TEvTabletPipe::TEvMessage>(self, THolder<IEventBase>(payload)));
+        auto event = NActors::MakeEventUnique<TEvTabletPipe::TEvMessage>(self, THolder<IEventBase>(payload));
         event->SetSeqNo(seqNo);
-        TActivationContext::Send(IEventHandle::Create(clientId, self, event.Release(), 0, cookie, nullptr, std::move(traceId)));
+        TActivationContext::Send(IEventHandle::Create(clientId, self, event.release(), 0, cookie, nullptr, std::move(traceId)));
     }
 
     void SendData(TActorId self, TActorId clientId, ui32 eventType, TIntrusivePtr<TEventSerializedData> buffer, ui64 cookie, NWilson::TTraceId traceId) {

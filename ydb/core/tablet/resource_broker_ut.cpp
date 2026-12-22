@@ -180,14 +180,14 @@ static void CheckConfigure(TTestActorRuntime &runtime, TActorId broker, TActorId
 static void SubmitOwnedTask(TTestActorRuntime &runtime, TActorId broker, TActorId sender,
            ui64 id, ui64 cpu, const TString &type, ui64 tabletId, ui32 followerId = 0)
 {
-    auto event = THolder<TEvResourceBroker::TEvSubmitTask>(NActors::NewEvent<TEvResourceBroker::TEvSubmitTask>(id,
+    auto event = NActors::MakeEventUnique<TEvResourceBroker::TEvSubmitTask>(id,
                                                               "task-" + ToString(id),
                                                               TResourceValues{{cpu, 0}},
                                                               type,
                                                               5,
-                                                              nullptr));
+                                                              nullptr);
     event->SetOwner(tabletId, followerId);
-    runtime.Send(IEventHandle::Create(broker, sender, event.Release()));
+    runtime.Send(IEventHandle::Create(broker, sender, event.release()));
 }
 
 static THashMap<TString, TEvResourceBroker::TQueueUsage> GetQueueUsage(TTestActorRuntime &runtime, TActorId broker, TActorId sender)
@@ -448,11 +448,11 @@ Y_UNIT_TEST_SUITE(TResourceBroker) {
         auto broker = runtime.Register(CreateResourceBrokerActor(MakeTestConfig(), counters));
         WaitForBootstrap(runtime);
         auto owner = std::make_shared<int>(0);
-        auto event = THolder<TEvResourceBroker::TEvSubmitTask>(NActors::NewEvent<TEvResourceBroker::TEvSubmitTask>(1, "cancelled", TResourceValues{{1, 100}}, "scan", 5, nullptr));
+        auto event = NActors::MakeEventUnique<TEvResourceBroker::TEvSubmitTask>(1, "cancelled", TResourceValues{{1, 100}}, "scan", 5, nullptr);
         event->Task.KeepOnClientDeath = true;
         event->Task.OwnerLease = owner;
         owner.reset();
-        runtime.Send(IEventHandle::Create(broker, sender, event.Release()));
+        runtime.Send(IEventHandle::Create(broker, sender, event.release()));
         WaitForError(runtime, 1, TEvResourceBroker::TStatus::UNKNOWN_TASK);
         CheckCounters(counters, "queue", "queue_scan", 0, 0, 0, 0, 0);
     }

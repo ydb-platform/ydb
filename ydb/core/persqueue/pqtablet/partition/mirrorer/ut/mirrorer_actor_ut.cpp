@@ -509,7 +509,7 @@ struct TMirrorerEnv {
 
     void ResolveNavigation(size_t index, const TString& owner = "topic-owner@builtin") {
         UNIT_ASSERT(index < Navigations.size());
-        auto response = NActors::MakeEventUnique<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(TAutoPtr(Navigations[index]->Request.Release()));
+        auto response = NActors::MakeEventUnique<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(std::move(Navigations[index]->Request));
         auto& entry = response->Request->ResultSet.at(0);
         entry.Status = NSchemeCache::TSchemeCacheNavigate::EStatus::Ok;
         entry.SecurityObject = MakeIntrusive<TSecurityObject>(owner, TString(), false);

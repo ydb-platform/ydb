@@ -1601,7 +1601,7 @@ struct TSecretDescriberEnv {
     void ResolveOwner() {
         UNIT_ASSERT(Navigation);
         UNIT_ASSERT_VALUES_EQUAL(Navigation->Request->DatabaseName, "/Root");
-        auto response = NActors::MakeEventUnique<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(TAutoPtr(Navigation->Request.Release()));
+        auto response = NActors::MakeEventUnique<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(std::move(Navigation->Request));
         auto& entry = response->Request->ResultSet.at(0);
         entry.Status = NSchemeCache::TSchemeCacheNavigate::EStatus::Ok;
         entry.SecurityObject = MakeIntrusive<TSecurityObject>("topic-owner@builtin", TString(), false);

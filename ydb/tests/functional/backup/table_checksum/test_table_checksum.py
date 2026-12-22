@@ -623,17 +623,16 @@ def test_multiple_tables_with_index(storage, ydb_cluster, ydb_endpoint, ydb_root
         scheme = text_format.Parse(
             backup.read(scheme_file, prefix=index_prefix).decode(), ydb_table_pb2.CreateTableRequest()
         )
-        assert len(scheme.primary_key) > 1
-        scheme.primary_key[:] = list(reversed(scheme.primary_key))
-        write_index_file_with_checksum(scheme_file, text_format.MessageToString(scheme).encode())
-        rebuilt = f"{ydb_root}/index_rebuilt"
-        backup.restore(
-            rebuilt,
-            prefix="indexed",
-            index_population_mode=auto_mode,
-        )
-        assert table_rows(pool, rebuilt) == expected["indexed"]
-        assert table_checksum(pool, f"{rebuilt}/{index_path}") == index_checksum
+        primary_key = list(scheme.primary_key)
+        assert len(primary_key) > 1
+        for suffix, altered_key in (("reordered", primary_key[::-1]), ("shortened", primary_key[:-1])):
+            scheme.primary_key[:] = altered_key
+            write_index_file_with_checksum(scheme_file, text_format.MessageToString(scheme).encode())
+            rebuilt = f"{ydb_root}/index_rebuilt_{suffix}"
+            operation = backup.restore(rebuilt, prefix="indexed", index_population_mode=auto_mode)
+            assert any("it will be built from the table data" in issue.message for issue in operation.issues)
+            assert table_rows(pool, rebuilt) == expected["indexed"]
+            assert table_checksum(pool, f"{rebuilt}/{index_path}") == index_checksum
 
 
 def test_row_and_column_tables(ydb_cluster, ydb_endpoint, ydb_root, ydb_client, tmp_path):

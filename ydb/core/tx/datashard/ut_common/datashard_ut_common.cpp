@@ -841,7 +841,8 @@ ui64 TFakeMiniKQLProxy::Plan(ui64 stepId, const TMap<ui64, TFakeProxyTx::TPtr>& 
                     break;
                 //Cerr << ">>> imm to " << shard << Endl;
                 UNIT_ASSERT(ShardActors.contains(shard));
-                Tester.Runtime.Send(IEventHandle::Create(ShardActors[shard], Tester.Sender, immEvent.Release()));
+                THolder<IEventHandle> handle(new IEventHandle(ShardActors[shard], Tester.Sender, immEvent.Release()));
+                Tester.Runtime.Send(handle.Release());
                 immEvents.pop_front();
                 ++prevTxId;
             }
@@ -1032,7 +1033,7 @@ ui64 TFakeMiniKQLProxy::Plan(ui64 stepId, const TMap<ui64, TFakeProxyTx::TPtr>& 
 
                 //tx->AddProposeShardResult(shard, event);
                 if (event->Record.GetStatus() == NKikimrTxDataShard::TEvProposeTransactionResult::RESPONSE_DATA) {
-                    Tester.Runtime.Send(IEventHandle::Create(handle->Sender, Tester.Sender, new TEvStreamDataAck));
+                    Tester.Runtime.Send(new IEventHandle(handle->Sender, Tester.Sender, new TEvStreamDataAck));
                     tx->AddPlanStepShardResult(shard, event, false);
                 } else {
                     UNIT_ASSERT(event->IsComplete());
@@ -1049,7 +1050,7 @@ ui64 TFakeMiniKQLProxy::Plan(ui64 stepId, const TMap<ui64, TFakeProxyTx::TPtr>& 
                 ev->Record.SetMessageSizeLimit(1 << 30);
                 ev->Record.SetReservedMessages(10);
                 ev->Record.SetRowLimit(1 << 20);
-                Tester.Runtime.Send(IEventHandle::Create(handle->Sender, Tester.Sender, ev.Release()));
+                Tester.Runtime.Send(new IEventHandle(handle->Sender, Tester.Sender, ev.Release()));
                 break;
             }
         }
@@ -1159,7 +1160,7 @@ static ui64 RunSchemeTx(
         sender = runtime.AllocateEdgeActor();
     }
 
-    runtime.Send(IEventHandle::Create(MakeTxProxyID(), sender, request.Release()), 0, viaActorSystem);
+    runtime.Send(new IEventHandle(MakeTxProxyID(), sender, request.Release()), 0, viaActorSystem);
     auto ev = runtime.GrabEdgeEventRethrow<TEvTxUserProxy::TEvProposeTransactionStatus>(sender);
 
     UNIT_ASSERT_VALUES_EQUAL_C(ev->Get()->Record.GetStatus(), expectedStatus, "Status: " << ev->Get()->Record.GetStatus() << " Issues: " << ev->Get()->Record.GetIssues());
@@ -1429,7 +1430,7 @@ void SendCreateVolatileSnapshot(
         tx->AddTables()->SetTablePath(path);
     }
     tx->SetTimeoutMs(timeout.MilliSeconds());
-    runtime.Send(IEventHandle::Create(MakeTxProxyID(), sender, request.Release()));
+    runtime.Send(new IEventHandle(MakeTxProxyID(), sender, request.Release()));
 }
 
 TRowVersion GrabCreateVolatileSnapshotResult(
@@ -1481,7 +1482,7 @@ bool RefreshVolatileSnapshot(
         }
         tx->SetSnapshotStep(snapshot.Step);
         tx->SetSnapshotTxId(snapshot.TxId);
-        runtime.Send(IEventHandle::Create(MakeTxProxyID(), sender, request.Release()));
+        runtime.Send(new IEventHandle(MakeTxProxyID(), sender, request.Release()));
     }
 
     auto ev = runtime.GrabEdgeEventRethrow<TEvTxUserProxy::TEvProposeTransactionStatus>(sender);
@@ -1507,7 +1508,7 @@ bool DiscardVolatileSnapshot(
         }
         tx->SetSnapshotStep(snapshot.Step);
         tx->SetSnapshotTxId(snapshot.TxId);
-        runtime.Send(IEventHandle::Create(MakeTxProxyID(), sender, request.Release()));
+        runtime.Send(new IEventHandle(MakeTxProxyID(), sender, request.Release()));
     }
 
     auto ev = runtime.GrabEdgeEventRethrow<TEvTxUserProxy::TEvProposeTransactionStatus>(sender);
@@ -1574,7 +1575,7 @@ TRowVersion CommitWrites(
             tx->AddTables()->SetTablePath(path);
         }
         tx->SetWriteTxId(writeTxId);
-        runtime.Send(IEventHandle::Create(MakeTxProxyID(), sender, request.Release()));
+        runtime.Send(new IEventHandle(MakeTxProxyID(), sender, request.Release()));
     }
 
     auto ev = runtime.GrabEdgeEventRethrow<TEvTxUserProxy::TEvProposeTransactionStatus>(sender);

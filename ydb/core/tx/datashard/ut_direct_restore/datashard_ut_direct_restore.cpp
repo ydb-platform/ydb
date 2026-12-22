@@ -1146,8 +1146,8 @@ Y_UNIT_TEST_TWIN(RejectDiskQuotaExceeded, beforeBegin) {
         record.MutablePathDescription()->MutableDomainDescription()->MutableDomainState()
             ->SetDiskQuotaExceeded(beforeBegin);
         msg->Result = NSchemeCache::TDescribeResult::Create(record);
-        notification.Reset(IEventHandle::Create(ev->Recipient, ev->Sender,
-            NActors::NewEvent<TUpdated>(msg->Key, msg->Path, msg->PathId, msg->Result)));
+        notification.Reset(new IEventHandle(ev->Recipient, ev->Sender,
+            new TUpdated(msg->Key, msg->Path, msg->PathId, msg->Result)));
     });
     auto [shards, tableId] = env.CreateUtf8Table();
     const auto desc = env.TableDescription(shards[0], tableId);

@@ -118,7 +118,7 @@ public:
                 {"scanStatus", (int)scanStatus});
         }
 
-        TActivationContext::Send(IEventHandle::Create(Sender, SelfId(), response.Release()));
+        TActivationContext::Send(new IEventHandle(Sender, SelfId(), response.Release()));
         PassAway();
         return nullptr;
     }

@@ -1416,7 +1416,7 @@ Y_UNIT_TEST_SUITE(TCompactionScanOutputsTest) {
             UNIT_ASSERT(!env.PendingPuts.empty());
             UNIT_ASSERT(!env.Result);
             if (cancel) {
-                env.Runtime.Send(IEventHandle::Create(env.Driver, env.Owner, new TEvents::TEvPoison));
+                env.Runtime.Send(new IEventHandle(env.Driver, env.Owner, new TEvents::TEvPoison));
                 env.Drain();
                 UNIT_ASSERT(env.Result);
                 UNIT_ASSERT_VALUES_EQUAL(env.Result->Get<NOps::TEvResult>()->Status, EStatus::Term);
@@ -1781,7 +1781,7 @@ Y_UNIT_TEST_SUITE(TCompactionScanOutputsTest) {
         env.ConfirmChannel(1);
         UNIT_ASSERT(!env.PendingPuts.empty());
         UNIT_ASSERT(!env.Result);
-        env.Runtime.Send(IEventHandle::Create(env.Driver, env.Owner, new TEvents::TEvPoison));
+        env.Runtime.Send(new IEventHandle(env.Driver, env.Owner, new TEvents::TEvPoison));
         env.Drain();
         UNIT_ASSERT(env.Result);
         UNIT_ASSERT_VALUES_EQUAL(env.Result->Get<NOps::TEvResult>()->Status, EStatus::Term);

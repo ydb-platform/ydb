@@ -3904,7 +3904,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Follower) {
         UNIT_ASSERT_C(updateCookie, "the leader didn't send an update to the follower");
         loseFollower = false;
 
-        env->Send(IEventHandle::Create(leaderSys, followerSys, new TEvents::TEvUndelivered(
+        env->Send(new IEventHandle(leaderSys, followerSys, new TEvents::TEvUndelivered(
             TEvTablet::TEvFollowerUpdate::EventType, TEvents::TEvUndelivered::ReasonActorUnknown), 0, *updateCookie));
         env->SimulateSleep(TDuration::MilliSeconds(100));
         UNIT_ASSERT_VALUES_EQUAL(numDetached, 0);
@@ -4054,7 +4054,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Follower) {
                 if (Debug) {
                     Cerr << "...killing the follower tablet" << Endl;
                 }
-                ctx.Send(IEventHandle::Create(FollowerTabletActor, LeaderTabletActor, new TEvents::TEvPoison()), 0, true);
+                ctx.Send(new IEventHandle(FollowerTabletActor, LeaderTabletActor, new TEvents::TEvPoison()), 0, true);
             }
         }
 
@@ -4824,7 +4824,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Cold) {
         env.SendSync(new NFake::TEvExecute{new TTxLoanSnapshot(snapBody)});
         env.SendSync(new NFake::TEvExecute{new TTxCheckOnlyColdParts});
         const auto second = env->AllocateEdgeActor();
-        env->Send(IEventHandle::Create(tablet, second, new TEvTablet::TEvMoveData({1})));
+        env->Send(new IEventHandle(tablet, second, new TEvTablet::TEvMoveData({1})));
         env.SendEv(tablet, new NFake::TEvExecute{new TTxDummy});
         env.WaitForWakeUp();
         gcAck.Stop().Unblock();
@@ -4863,7 +4863,7 @@ Y_UNIT_TEST_SUITE(TFlatTableExecutor_Cold) {
         env->WaitFor("committed loan is still loading", [&] { return !cacheRead.empty() || !blobRead.empty(); });
 
         const auto requester = env->AllocateEdgeActor();
-        env->Send(IEventHandle::Create(tablet, requester, new TEvTablet::TEvMoveData({1})));
+        env->Send(new IEventHandle(tablet, requester, new TEvTablet::TEvMoveData({1})));
         // A direct callback runs even while database transactions wait for the switch.
         env.SendEv(tablet, new NFake::TEvExecute{[](auto*, const auto& ctx) {
             ctx.Send(ctx.SelfID, new NFake::TEvReturn);

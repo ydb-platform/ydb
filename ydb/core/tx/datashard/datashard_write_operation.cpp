@@ -886,7 +886,7 @@ void TWriteOperation::OnCleanup(TDataShard& self, std::vector<std::unique_ptr<IE
 
         auto result = NEvents::TDataEvents::TEvWriteResult::BuildError(self.TabletID(), GetTxId(), status, reason);
 
-        replies.push_back(IEventHandle::CreateUnique(GetTarget(), self.SelfId(), result.release(), 0, GetCookie()));
+        replies.push_back(std::make_unique<IEventHandle>(GetTarget(), self.SelfId(), result.release(), 0, GetCookie()));
     }
 }
 

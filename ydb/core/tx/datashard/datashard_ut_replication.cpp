@@ -187,7 +187,7 @@ Y_UNIT_TEST_SUITE(DataShardReplication) {
         config.SetConsistencyLevel(GlobalConsistency
             ? NKikimrSchemeOp::TTableReplicationConfig::CONSISTENCY_LEVEL_GLOBAL
             : NKikimrSchemeOp::TTableReplicationConfig::CONSISTENCY_LEVEL_ROW);
-        runtime.Send(IEventHandle::Create(MakeTxProxyID(), sender, request.Release()));
+        runtime.Send(new IEventHandle(MakeTxProxyID(), sender, request.Release()));
         const auto altered = runtime.GrabEdgeEventRethrow<TEvTxUserProxy::TEvProposeTransactionStatus>(sender);
         UNIT_ASSERT_VALUES_EQUAL(altered->Get()->Record.GetStatus(),
             TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecInProgress);
@@ -544,7 +544,7 @@ Y_UNIT_TEST_SUITE(DataShardReplication) {
             auto* config = desc.MutableIncrementalBackupConfig();
             config->SetMode(NKikimrSchemeOp::TTableIncrementalBackupConfig::RESTORE_MODE_INCREMENTAL_BACKUP);
             config->SetConsistency(NKikimrSchemeOp::TTableIncrementalBackupConfig::CONSISTENCY_STRONG);
-            runtime.Send(IEventHandle::Create(MakeTxProxyID(), sender, request.Release()));
+            runtime.Send(new IEventHandle(MakeTxProxyID(), sender, request.Release()));
             auto result = runtime.GrabEdgeEventRethrow<TEvTxUserProxy::TEvProposeTransactionStatus>(sender);
             UNIT_ASSERT_VALUES_EQUAL(result->Get()->Record.GetStatus(),
                 TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecInProgress);
@@ -718,7 +718,7 @@ Y_UNIT_TEST_SUITE(DataShardReplication) {
             column.SetName("extra");
             column.SetType("Uint32");
         }
-        runtime.Send(IEventHandle::Create(MakeTxProxyID(), sender, request.Release()));
+        runtime.Send(new IEventHandle(MakeTxProxyID(), sender, request.Release()));
         const auto altered = runtime.GrabEdgeEventRethrow<TEvTxUserProxy::TEvProposeTransactionStatus>(sender);
         UNIT_ASSERT_VALUES_EQUAL(altered->Get()->Record.GetStatus(),
             TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecInProgress);
@@ -833,7 +833,7 @@ Y_UNIT_TEST_SUITE(DataShardReplication) {
         table.SetName("table-1");
         table.MutableReplicationConfig()->SetMode(NKikimrSchemeOp::TTableReplicationConfig::REPLICATION_MODE_READ_ONLY);
         table.MutableReplicationConfig()->SetConsistencyLevel(NKikimrSchemeOp::TTableReplicationConfig::CONSISTENCY_LEVEL_ROW);
-        runtime.Send(IEventHandle::Create(MakeTxProxyID(), sender, request.Release()));
+        runtime.Send(new IEventHandle(MakeTxProxyID(), sender, request.Release()));
         auto response = runtime.GrabEdgeEventRethrow<TEvTxUserProxy::TEvProposeTransactionStatus>(sender);
         UNIT_ASSERT_VALUES_EQUAL_C(response->Get()->Record.GetStatus(),
             TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecInProgress,

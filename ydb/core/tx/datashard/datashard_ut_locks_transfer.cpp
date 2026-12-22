@@ -855,7 +855,7 @@ Y_UNIT_TEST(AncestorGcBatchesSmallLocksAndReservesIdsUntilCommit) {
     auto retry = first.CreateWrite(env.TableId, TVector<ui64>{owner}, shard, TWriteOperation::Upsert({}));
     retry->Record.MutableOperations(0)->MutableWriteSeqNum()->SetWriteSeqNum(1);
     const auto retrySender = runtime.AllocateEdgeActor();
-    runtime.Send(IEventHandle::Create(shardActor, retrySender, retry.release()), 0, true);
+    runtime.Send(new IEventHandle(shardActor, retrySender, retry.release()), 0, true);
     runtime.WaitFor("LockId reuse executed before GC confirmation", [&] { return finished() > beforeRetry; });
     UNIT_ASSERT_VALUES_EQUAL(gcCommit.size(), 1);
     gcCommit.Stop().Unblock();

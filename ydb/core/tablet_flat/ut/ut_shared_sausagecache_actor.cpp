@@ -32,7 +32,6 @@ namespace NKikimr::NSharedCache {
 using namespace NActors;
 using namespace NTabletFlatExecutor;
 using namespace NPageCollection;
-using TMetadataCollections = TVector<TIntrusiveConstPtr<NPageCollection::IPageCollection>>;
 
 static const ui64 NO_QUEUE_COOKIE = 1;
 static const ui64 ASYNC_QUEUE_COOKIE = 2;
@@ -825,7 +824,7 @@ Y_UNIT_TEST_SUITE(TBlockIO_Actor) {
             auto read = runtime.GrabEdgeEvent<TEvBlobStorage::TEvGet>(proxy, TDuration::Seconds(5));
             UNIT_ASSERT_VALUES_EQUAL(read->Sender, bioActor);
 
-            runtime.Send(IEventHandle::Create(bioActor, sender, new TEvents::TEvPoison()));
+            runtime.Send(new IEventHandle(bioActor, sender, new TEvents::TEvPoison()));
             auto result = runtime.GrabEdgeEvent<NBlockIO::TEvData>(sender, TDuration::Seconds(5));
             UNIT_ASSERT_VALUES_EQUAL(result->Get()->Status, NKikimrProto::ERROR);
             UNIT_ASSERT_VALUES_EQUAL(result->Cookie, eventCookie);

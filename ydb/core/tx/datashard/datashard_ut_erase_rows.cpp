@@ -213,7 +213,7 @@ void EraseRows(
         }
 
         IEventBase* MakeRequest() const override {
-            auto request = THolder<TEvRequest>(NActors::NewEvent<TEvRequest>());
+            auto request = MakeHolder<TEvRequest>();
             request->Record = MakeEraseRowsRequest(TableId, KeyTags, Keys);
             return request.Release();
         }
@@ -282,7 +282,7 @@ void ConditionalEraseRows(
         }
 
         IEventBase* MakeRequest() const override {
-            auto request = THolder<TEvRequest>(NActors::NewEvent<TEvRequest>());
+            auto request = MakeHolder<TEvRequest>();
             request->Record.SetTableId(TableId.PathId.LocalPathId);
             request->Record.SetSchemaVersion(TableId.SchemaVersion);
             request->Record.MutableExpiration()->SetColumnId(ColumnId);
@@ -346,7 +346,7 @@ void DistributedEraseTx(
         }
 
         IEventBase* MakeRequest() const override {
-            return NActors::NewEvent<TEvRequest>(
+            return new TEvRequest(
                 NKikimrTxDataShard::TX_KIND_DISTRIBUTED_ERASE, SelfId(), TxId, Tx.SerializeAsString()
             );
         }
@@ -1574,7 +1574,7 @@ tkey = 100, key = 4
             auto ev = runtime.GrabEdgeEventRethrow<TEvResponse>(sender);
             UNIT_ASSERT_VALUES_EQUAL(ev->Get()->Record.GetStatus(), status);
             UNIT_ASSERT_STRING_CONTAINS(ev->Get()->Record.GetErrorDescription(), error);
-            runtime.Send(IEventHandle::Create(eraser, sender, new TEvents::TEvPoisonPill()));
+            runtime.Send(new IEventHandle(eraser, sender, new TEvents::TEvPoisonPill()));
 
             runtime.SetObserverFunc(prevObserver);
         };
@@ -1687,27 +1687,27 @@ tkey = 100, key = 4
         auto badRequest = [&](TEvResponse::ProtoRecordType::EStatus status, const TString& error, TRequestMaker maker) {
             const auto eraser = runtime.Register(NDataShard::CreateDistributedEraser(sender, "/Root", tableId, indexes));
 
-            runtime.Send(IEventHandle::Create(eraser, sender, maker()), 0, true);
+            runtime.Send(new IEventHandle(eraser, sender, maker()), 0, true);
             auto ev = runtime.GrabEdgeEventRethrow<TEvResponse>(sender);
             UNIT_ASSERT_VALUES_EQUAL(ev->Get()->Record.GetStatus(), status);
             UNIT_ASSERT_STRING_CONTAINS(ev->Get()->Record.GetErrorDescription(), error);
 
-            runtime.Send(IEventHandle::Create(eraser, sender, new TEvents::TEvPoisonPill()));
+            runtime.Send(new IEventHandle(eraser, sender, new TEvents::TEvPoisonPill()));
         };
 
         badRequest(TEvResponse::ProtoRecordType::BAD_REQUEST, "Unknown condition", []() -> IEventBase* {
-            return NActors::NewEvent<TEvRequest>();
+            return new TEvRequest();
         });
 
         badRequest(TEvResponse::ProtoRecordType::BAD_REQUEST, "Cannot parse key", []() -> IEventBase* {
-            auto request = THolder<TEvRequest>(NActors::NewEvent<TEvRequest>());
+            auto request = MakeHolder<TEvRequest>();
             request->Record.MutableExpiration();
             request->Record.AddKeyColumns("trash");
             return request.Release();
         });
 
         badRequest(TEvResponse::ProtoRecordType::BAD_REQUEST, "Key column is absent", []() -> IEventBase* {
-            auto request = THolder<TEvRequest>(NActors::NewEvent<TEvRequest>());
+            auto request = MakeHolder<TEvRequest>();
             request->Record.MutableExpiration();
             for (const auto& key : SerializeKeys({1, 2})) {
                 request->Record.AddKeyColumns(key);

@@ -32,7 +32,7 @@ Y_UNIT_TEST_SUITE(TDataShardTrace) {
         TAutoPtr<IEventHandle> handle;
 
         THolder<NKqp::TEvKqp::TEvQueryRequest> request = MakeSQLRequest(sql, true);
-        runtime.Send(IEventHandle::Create(NKqp::MakeKqpProxyID(runtime.GetNodeId()), sender, request.Release(), 0, 0, nullptr, std::move(traceId)));
+        runtime.Send(new IEventHandle(NKqp::MakeKqpProxyID(runtime.GetNodeId()), sender, request.Release(), 0, 0, nullptr, std::move(traceId)));
         auto ev = runtime.GrabEdgeEventRethrow<NKqp::TEvKqp::TEvQueryResponse>(sender);
         UNIT_ASSERT_VALUES_EQUAL(ev->Get()->Record.GetYdbStatus(), code);
         runtime.SimulateSleep(TDuration::MilliSeconds(1));

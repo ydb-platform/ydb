@@ -110,7 +110,7 @@ ui64 AsyncAlterFreezeState(TServer::TPtr server, const TString& workingDir, cons
 
     auto& runtime = *server->GetRuntime();
     const auto sender = runtime.AllocateEdgeActor();
-    runtime.Send(IEventHandle::Create(MakeTxProxyID(), sender, request.Release()), 0, false);
+    runtime.Send(new IEventHandle(MakeTxProxyID(), sender, request.Release()), 0, false);
 
     auto ev = runtime.GrabEdgeEventRethrow<TEvTxUserProxy::TEvProposeTransactionStatus>(sender);
     UNIT_ASSERT_VALUES_EQUAL_C(ev->Get()->Record.GetStatus(),
@@ -3224,7 +3224,7 @@ Y_UNIT_TEST_SUITE(Cdc) {
         // Inject a local request on node 1. A remote sender would require the
         // interconnect session normally attached when crossing the network.
         const auto readSender = runtime.AllocateEdgeActor(1);
-        runtime.Send(IEventHandle::Create(destinationActor, readSender, request.Release()), 1, true);
+        runtime.Send(new IEventHandle(destinationActor, readSender, request.Release()), 1, true);
         auto result = runtime.GrabEdgeEventRethrow<TEvDataShard::TEvReadResult>(readSender, TDuration::Seconds(5));
         UNIT_ASSERT_C(result, "HEAD read must finish despite the destination timecast lag");
         UNIT_ASSERT_C(destination->GetMaxObservedStep() < writeVersion.Step,
@@ -4291,7 +4291,7 @@ Y_UNIT_TEST_SUITE(Cdc) {
                 if (delayedPrepared && !duplicatePrepared) {
                     auto duplicate = MakeHolder<TEvPersQueue::TEvProposeTransactionResult>();
                     duplicate->Record.CopyFrom(record);
-                    duplicatePrepared = IEventHandle::CreateUnique(ev->Recipient, ev->Sender, duplicate.Release());
+                    duplicatePrepared = std::make_unique<IEventHandle>(ev->Recipient, ev->Sender, duplicate.Release());
                 }
             }
         });
@@ -7208,7 +7208,7 @@ Y_UNIT_TEST_SUITE(Cdc) {
         desc.SetName("Table");
         fillAlter(desc);
         const auto sender = runtime.AllocateEdgeActor();
-        runtime.Send(IEventHandle::Create(MakeTxProxyID(), sender, request.Release()));
+        runtime.Send(new IEventHandle(MakeTxProxyID(), sender, request.Release()));
         const auto proposed = runtime.GrabEdgeEventRethrow<TEvTxUserProxy::TEvProposeTransactionStatus>(sender);
         UNIT_ASSERT_VALUES_EQUAL(proposed->Get()->Record.GetStatus(),
             TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecInProgress);

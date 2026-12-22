@@ -757,7 +757,7 @@ Y_UNIT_TEST(AnalyzeContinuesOnQueryAbort) {
                 return;
             }
             const TActorId target = ev->Sender;
-            auto* handle = IEventHandle::Create(
+            auto* handle = new IEventHandle(
                 target, TActorId(),
                 new TEvKqp::TEvAbortExecution(
                     NYql::NDqProto::StatusIds::TIMEOUT,

@@ -507,13 +507,13 @@ void TTxCoordinator::Handle(TEvTabletPipe::TEvServerDisconnected::TPtr& ev, cons
 }
 
 void TTxCoordinator::SendViaSession(const TActorId& sessionId, const TActorId& target, IEventBase* event, ui32 flags, ui64 cookie) {
-    TAutoPtr<IEventHandle> ev = IEventHandle::Create(target, SelfId(), event, flags, cookie);
+    THolder<IEventHandle> ev = MakeHolder<IEventHandle>(target, SelfId(), event, flags, cookie);
 
     if (sessionId) {
         ev->Rewrite(TEvInterconnect::EvForward, sessionId);
     }
 
-    TActivationContext::Send(ev);
+    TActivationContext::Send(ev.Release());
 }
 
 void TTxCoordinator::IcbRegister() {

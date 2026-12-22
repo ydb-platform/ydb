@@ -695,7 +695,7 @@ Y_UNIT_TEST_SUITE(TTxDataShardUploadRows) {
             config.SetMode(TConfig::REPLICATION_MODE_READ_ONLY);
             config.SetConsistencyLevel(TConfig::CONSISTENCY_LEVEL_ROW);
             config.SetImportState(state);
-            runtime.Send(IEventHandle::Create(MakeTxProxyID(), sender, request.Release()));
+            runtime.Send(new IEventHandle(MakeTxProxyID(), sender, request.Release()));
             const auto result = runtime.GrabEdgeEventRethrow<TEvTxUserProxy::TEvProposeTransactionStatus>(sender);
             UNIT_ASSERT_VALUES_EQUAL(result->Get()->Record.GetStatus(),
                 TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecInProgress);

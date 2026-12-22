@@ -1130,7 +1130,7 @@ Y_UNIT_TEST_SUITE(MoveData) {
         env->WaitFor("first vacuum GC acknowledgement", [&] { return !gcAck.empty(); });
 
         const auto secondSubscriber = env->AllocateEdgeActor();
-        env->Send(IEventHandle::Create(tablet, secondSubscriber, new TEvTablet::TEvMoveData({5})));
+        env->Send(new IEventHandle(tablet, secondSubscriber, new TEvTablet::TEvMoveData({5})));
         env.SendEv(tablet, new NFake::TEvCall{[](auto*, const auto& ctx) {
             ctx.Send(ctx.SelfID, new NFake::TEvReturn);
         }});

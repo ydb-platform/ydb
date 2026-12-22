@@ -589,7 +589,7 @@ Y_UNIT_TEST_SUITE(BasicStatistics) {
             auto res = ev->Get()->MakeErrorResponse(
                 NKikimrProto::ERROR, "Something went wrong", TGroupId::FromValue(groupId));
             ui32 nodeIdx = ev->Sender.NodeId() - runtime.GetFirstNodeId();
-            runtime.Send(IEventHandle::Create(ev->Sender, proxy, res.release()), nodeIdx, true);
+            runtime.Send(new IEventHandle(ev->Sender, proxy, res.release()), nodeIdx, true);
         }
         TDispatchOptions rebootOptions;
         rebootOptions.FinalEvents.emplace_back(TEvTablet::EvBoot);

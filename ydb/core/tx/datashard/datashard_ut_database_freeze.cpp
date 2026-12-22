@@ -112,7 +112,7 @@ struct TFreezeEnv {
         tx.MutableAlterTable()->SetName("Table");
         tx.MutableAlterTable()->MutablePartitionConfig()->SetFreezeState(freeze
             ? NKikimrSchemeOp::EFreezeState::Freeze : NKikimrSchemeOp::EFreezeState::Unfreeze);
-        Runtime.Send(IEventHandle::Create(MakeTxProxyID(), Sender, request.Release()));
+        Runtime.Send(new IEventHandle(MakeTxProxyID(), Sender, request.Release()));
         const auto response = Runtime.GrabEdgeEventRethrow<TEvTxUserProxy::TEvProposeTransactionStatus>(Sender);
         WaitTxNotification(Server, Sender, response->Get()->Record.GetTxId());
         TableId = ResolveTableId(Server, Sender, "/Root/Table");
@@ -505,7 +505,7 @@ void CheckFinalResolvedAfterTopicSplit(bool restartDataShard) {
     split.SetPartition(1);
     // P1 is the upper half of the 128-bit hash space; split it at 3/4.
     split.SetSplitBoundary(TString(1, '\xc0'));
-    env.Runtime.Send(IEventHandle::Create(MakeTxProxyID(), env.Sender, splitRequest.Release()));
+    env.Runtime.Send(new IEventHandle(MakeTxProxyID(), env.Sender, splitRequest.Release()));
     const auto splitResponse = env.Runtime.GrabEdgeEventRethrow<TEvTxUserProxy::TEvProposeTransactionStatus>(env.Sender);
     UNIT_ASSERT_VALUES_EQUAL_C(splitResponse->Get()->Record.GetStatus(),
         TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecInProgress,
@@ -1018,14 +1018,14 @@ Y_UNIT_TEST_SUITE(DataShardDatabaseFreeze) {
             std::vector<ui32>{1, 2}, std::vector<TCell>{TCell::Make(ui32(1)), TCell::Make(ui32(10))});
         // Queue both public requests before dispatch. The write handler appends its
         // delayed proposal after the fence that is already in the same mailbox.
-        env.Runtime.Send(IEventHandle::Create(shardActor, env.Sender, request.release()), 0, true);
+        env.Runtime.Send(new IEventHandle(shardActor, env.Sender, request.release()), 0, true);
         auto fence = MakeHolder<TEvDataShard::TEvDatabaseFreeze>();
         fence->Record.SetEpoch(1);
         fence->Record.SetSchemeShardId(env.TableId.PathId.OwnerId);
         fence->Record.SetDomainOwnerId(env.Domain().OwnerId);
         fence->Record.SetDomainLocalPathId(env.Domain().LocalPathId);
         fence->Record.SetStage(TStage::FENCE_WRITES);
-        env.Runtime.Send(IEventHandle::Create(shardActor, env.Sender, fence.Release()), 0, true);
+        env.Runtime.Send(new IEventHandle(shardActor, env.Sender, fence.Release()), 0, true);
         auto frozen = env.Runtime.GrabEdgeEventRethrow<TEvDataShard::TEvDatabaseFreezeResult>(env.Sender);
         UNIT_ASSERT_VALUES_EQUAL(frozen->Get()->Record.GetStatus(), ui32(Ydb::StatusIds::SUCCESS));
         auto result = env.Runtime.GrabEdgeEventRethrow<NEvents::TDataEvents::TEvWriteResult>(env.Sender);
@@ -1179,7 +1179,7 @@ Y_UNIT_TEST_SUITE(DataShardDatabaseFreeze) {
         split.clear();
         auto retry = MakeHolder<TEvDataShard::TEvSplit>();
         retry->Record.CopyFrom(splitRecord);
-        env.Runtime.Send(IEventHandle::Create(actor, proposer, retry.Release()), 0, true);
+        env.Runtime.Send(new IEventHandle(actor, proposer, retry.Release()), 0, true);
         WaitTxNotification(env.Server, env.Sender, splitTxId);
         UNIT_ASSERT_VALUES_EQUAL(GetTableShards(env.Server, env.Sender, "/Root/Table").size(), 2);
         ExecSQL(env.Server, env.Sender, "UPSERT INTO `/Root/Table` (key, value) VALUES (2, 20);");

@@ -1102,12 +1102,12 @@ Y_UNIT_TEST_SUITE(DataShardReadIterator) {
             return ev->GetTypeName().Contains("TEvActivateLowExecution");
         });
         for (ui64 readId : {2, 3}) {
-            runtime.Send(IEventHandle::Create(shardActor, sender, makeRead(readId).release()), 0, true);
+            runtime.Send(new IEventHandle(shardActor, sender, makeRead(readId).release()), 0, true);
         }
         runtime.WaitFor("blocked low-priority activation", [&] { return !blockedActivations.empty(); }, TDuration::Seconds(5));
         UNIT_ASSERT_VALUES_EQUAL(helper.GetSimpleCounter("table-1", "DataShard/ReadIteratorsCount"), 2);
 
-        runtime.Send(IEventHandle::Create(shardActor, sender, makeRead(4).release()), 0, true);
+        runtime.Send(new IEventHandle(shardActor, sender, makeRead(4).release()), 0, true);
         std::map<ui64, TEvDataShard::TEvReadResult::TPtr> results;
         for (size_t i = 0; i < 2; ++i) {
             auto ev = runtime.GrabEdgeEventRethrow<TEvDataShard::TEvReadResult>(sender, TDuration::Seconds(5));
@@ -5341,7 +5341,7 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorConsistency) {
         // It's too difficult to make TEvRead across the network
         // Fake disconnect by closing all known pipes instead
         for (auto pipe : shardPipes[shards.at(0)]) {
-            runtime.Send(IEventHandle::Create(pipe, sender, new TEvents::TEvPoison), 0, true);
+            runtime.Send(new IEventHandle(pipe, sender, new TEvents::TEvPoison), 0, true);
         }
         shardPipes[shards.at(0)].clear();
 
@@ -5355,7 +5355,7 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorConsistency) {
             auto proxy = ev->Recipient;
             ui32 groupId = GroupIDFromBlobStorageProxyID(proxy);
             auto response = ev->Get()->MakeErrorResponse(NKikimrProto::ERROR, "Something went wrong", TGroupId::FromValue(groupId));
-            runtime.Send(IEventHandle::Create(ev->Sender, proxy, response.release()), 0, true);
+            runtime.Send(new IEventHandle(ev->Sender, proxy, response.release()), 0, true);
         }
         blockedCommit.clear();
 
@@ -5446,7 +5446,7 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorConsistency) {
             auto proxy = ev->Recipient;
             ui32 groupId = GroupIDFromBlobStorageProxyID(proxy);
             auto response = ev->Get()->MakeErrorResponse(NKikimrProto::ERROR, "Something went wrong", TGroupId::FromValue(groupId));
-            runtime.Send(IEventHandle::Create(ev->Sender, proxy, response.release()), 0, true);
+            runtime.Send(new IEventHandle(ev->Sender, proxy, response.release()), 0, true);
         }
         blockedCommit.clear();
 
@@ -5472,7 +5472,7 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorConsistency) {
 
         for (auto& ev : blockedStateRequest) {
             Cerr << "... killing state actor " << ev->GetRecipientRewrite() << Endl;
-            runtime.Send(IEventHandle::Create(ev->GetRecipientRewrite(), sender, new TEvents::TEvPoison), 0, true);
+            runtime.Send(new IEventHandle(ev->GetRecipientRewrite(), sender, new TEvents::TEvPoison), 0, true);
         }
         blockedStateRequest.Stop().Unblock();
 
@@ -5589,7 +5589,7 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorConsistency) {
             auto proxy = ev->Recipient;
             ui32 groupId = GroupIDFromBlobStorageProxyID(proxy);
             auto response = ev->Get()->MakeErrorResponse(NKikimrProto::ERROR, "Something went wrong", TGroupId::FromValue(groupId));
-            runtime.Send(IEventHandle::Create(ev->Sender, proxy, response.release()), 0, true);
+            runtime.Send(new IEventHandle(ev->Sender, proxy, response.release()), 0, true);
         }
         runtime.SimulateSleep(TDuration::Seconds(1));
 
@@ -5708,7 +5708,7 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorConsistency) {
             return false;
         });
         runtime.Send(
-            IEventHandle::Create(shard1actor, {},
+            new IEventHandle(shard1actor, {},
                 new TEvLongTxService::TEvLockStatus(tx1lockId, tx1lockNode, NKikimrLongTxService::TEvLockStatus::STATUS_UNAVAILABLE)),
             0, true);
         runtime.WaitFor("blocked commits", [&]{ return blockedCommits.size() >= 1; });
@@ -5719,7 +5719,7 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorConsistency) {
             auto proxy = ev->Recipient;
             ui32 groupId = GroupIDFromBlobStorageProxyID(proxy);
             auto response = ev->Get()->MakeErrorResponse(NKikimrProto::ERROR, "Something went wrong", TGroupId::FromValue(groupId));
-            runtime.Send(IEventHandle::Create(ev->Sender, proxy, response.release()), 0, true);
+            runtime.Send(new IEventHandle(ev->Sender, proxy, response.release()), 0, true);
         }
         runtime.SimulateSleep(TDuration::Seconds(1));
 
@@ -5839,7 +5839,7 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorConsistency) {
             auto proxy = ev->Recipient;
             ui32 groupId = GroupIDFromBlobStorageProxyID(proxy);
             auto response = ev->Get()->MakeErrorResponse(NKikimrProto::ERROR, "Something went wrong", TGroupId::FromValue(groupId));
-            runtime.Send(IEventHandle::Create(ev->Sender, proxy, response.release()), 0, true);
+            runtime.Send(new IEventHandle(ev->Sender, proxy, response.release()), 0, true);
         }
         runtime.SimulateSleep(TDuration::Seconds(1));
 
@@ -5960,7 +5960,7 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorConsistency) {
             return false;
         });
         runtime.Send(
-            IEventHandle::Create(shard1actor, {},
+            new IEventHandle(shard1actor, {},
                 new TEvLongTxService::TEvLockStatus(tx1lockId, tx1lockNode, NKikimrLongTxService::TEvLockStatus::STATUS_UNAVAILABLE)),
             0, true);
         runtime.WaitFor("blocked commits", [&]{ return blockedCommits.size() >= 1; });
@@ -5978,7 +5978,7 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorConsistency) {
             auto proxy = ev->Recipient;
             ui32 groupId = GroupIDFromBlobStorageProxyID(proxy);
             auto response = ev->Get()->MakeErrorResponse(NKikimrProto::ERROR, "Something went wrong", TGroupId::FromValue(groupId));
-            runtime.Send(IEventHandle::Create(ev->Sender, proxy, response.release()), 0, true);
+            runtime.Send(new IEventHandle(ev->Sender, proxy, response.release()), 0, true);
         }
         runtime.SimulateSleep(TDuration::Seconds(1));
 
@@ -6116,7 +6116,7 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorConsistency) {
             auto proxy = ev->Recipient;
             ui32 groupId = GroupIDFromBlobStorageProxyID(proxy);
             auto response = ev->Get()->MakeErrorResponse(NKikimrProto::ERROR, "Something went wrong", TGroupId::FromValue(groupId));
-            runtime.Send(IEventHandle::Create(ev->Sender, proxy, response.release()), 0, true);
+            runtime.Send(new IEventHandle(ev->Sender, proxy, response.release()), 0, true);
         }
         runtime.SimulateSleep(TDuration::Seconds(1));
 
@@ -6410,10 +6410,10 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorFastCancel) {
         auto cancel3 = std::make_unique<TEvDataShard::TEvReadCancel>();
         cancel3->Record.SetReadId(3);
 
-        runtime.Send(IEventHandle::Create(shardActor, sender, request2.release()), 0, true);
-        runtime.Send(IEventHandle::Create(shardActor, sender, request3.release()), 0, true);
-        runtime.Send(IEventHandle::Create(shardActor, sender, cancel2.release()), 0, true);
-        runtime.Send(IEventHandle::Create(shardActor, sender, cancel3.release()), 0, true);
+        runtime.Send(new IEventHandle(shardActor, sender, request2.release()), 0, true);
+        runtime.Send(new IEventHandle(shardActor, sender, request3.release()), 0, true);
+        runtime.Send(new IEventHandle(shardActor, sender, cancel2.release()), 0, true);
+        runtime.Send(new IEventHandle(shardActor, sender, cancel3.release()), 0, true);
 
         auto ev = runtime.GrabEdgeEvent<TEvDataShard::TEvReadResult>(sender, TDuration::Seconds(1));
         UNIT_ASSERT_C(!ev, "Unexpected response received (should have been cancelled)");
@@ -8691,7 +8691,7 @@ Y_UNIT_TEST_SUITE(DataShardReadIteratorVectorTopK) {
             runtime.Send(IEventHandle::Create(actor, fixture.Helper.Sender,
                 NActors::NewEvent<TEvTablet::TEvTabletDead>(tablet, TEvTablet::TEvTabletDead::ReasonPill, 0)));
         } else {
-            runtime.Send(IEventHandle::Create(actor, fixture.Helper.Sender, new TEvents::TEvPoison()));
+            runtime.Send(new IEventHandle(actor, fixture.Helper.Sender, new TEvents::TEvPoison()));
         }
         runtime.WaitFor("DataShard shutdown with a registered scan", [&] { return !runtime.FindActor(actor); });
     }

@@ -667,7 +667,7 @@ Y_UNIT_TEST_SUITE(TLegacyPageReadEnv) {
                 TSharedPageRef::MakePrivate(*f.Source->Store->GetPage(slot, location.Offset)));
             auto envelope = NActors::IEventHandle::CreateUnique(
                 TActorId(), TActorId(), result.Release(), 0, ui64(ERequestTypeCookie::Transaction));
-            auto& typed = *CheckedCast<NSharedCache::TEvResult*>(envelope->GetBase());
+            auto& typed = *CheckedCast<NSharedCache::TEvResult*>(envelope.GetBase());
             const auto view = protocol.ReadResult(typed);
             UNIT_ASSERT(view.Status == status);
             UNIT_ASSERT(view.PageCollection == descriptor.Get());
@@ -676,7 +676,7 @@ Y_UNIT_TEST_SUITE(TLegacyPageReadEnv) {
             UNIT_ASSERT_VALUES_EQUAL(view.Cookie, cookie);
             UNIT_ASSERT_VALUES_EQUAL(view.PageCount, 1);
             UNIT_ASSERT(view.Kind == EPageCacheResultKind::Pages);
-            UNIT_ASSERT_VALUES_EQUAL(envelope->Cookie, ui64(ERequestTypeCookie::Transaction));
+            UNIT_ASSERT_VALUES_EQUAL(envelope.Cookie, ui64(ERequestTypeCookie::Transaction));
             TStringStream originalText;
             TStringStream commonText;
             typed.Describe(originalText);

@@ -2806,7 +2806,7 @@ void TDataShard::SendWithConfirmedReadOnlyLease(
             : Span(std::move(span))
         {
             const ui32 flags = 0;
-            Ev = THolder<IEventHandle>(IEventHandle::Create(target, src, event, flags, cookie, nullptr, Span.GetTraceId()));
+            Ev = MakeHolder<IEventHandle>(target, src, event, flags, cookie, nullptr, Span.GetTraceId());
 
             if (sessionId) {
                 Ev->Rewrite(TEvInterconnect::EvForward, sessionId);
@@ -4405,7 +4405,7 @@ std::unique_ptr<IEventHandle> TDataShard::GenerateReadSetNoData(const TActorId& 
         FillSplitTrajectory(source, *msg->Record.MutableBalanceTrackList());
     }
 
-    return IEventHandle::CreateUnique(recipient, SelfId(), msg.release());
+    return std::make_unique<IEventHandle>(recipient, SelfId(), msg.release());
 }
 
 void TDataShard::SendReadSetNoData(const TActorContext& ctx, const TActorId& recipient, ui64 step, ui64 txId, ui64 source, ui64 target)
@@ -5007,13 +5007,13 @@ void SendViaSession(const TActorId& sessionId,
                     ui64 cookie,
                     NWilson::TTraceId traceId)
 {
-    TAutoPtr<IEventHandle> ev = IEventHandle::Create(target, src, event, flags, cookie, nullptr, std::move(traceId));
+    THolder<IEventHandle> ev = MakeHolder<IEventHandle>(target, src, event, flags, cookie, nullptr, std::move(traceId));
 
     if (sessionId) {
         ev->Rewrite(TEvInterconnect::EvForward, sessionId);
     }
 
-    TActivationContext::Send(ev);
+    TActivationContext::Send(ev.Release());
 }
 
 class TBreakWriteConflictsTxObserver : public NTable::ITransactionObserver {

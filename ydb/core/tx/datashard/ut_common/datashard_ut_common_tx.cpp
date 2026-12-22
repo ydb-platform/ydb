@@ -86,7 +86,7 @@ void TTransactionState::TReadPromise::SendAck(ui64 maxRows, ui64 maxBytes) {
     msg->Record.SetMaxRows(maxRows);
     msg->Record.SetMaxBytes(maxBytes);
     ui32 nodeIndex = Sender.NodeId() - State.Runtime.GetNodeId(0);
-    State.Runtime.Send(IEventHandle::Create(LastSender, Sender, msg), nodeIndex, true);
+    State.Runtime.Send(new IEventHandle(LastSender, Sender, msg), nodeIndex, true);
 }
 
 std::unique_ptr<TEvDataShard::TEvReadResult> TTransactionState::TReadPromise::NextResult(TDuration simTimeout) {

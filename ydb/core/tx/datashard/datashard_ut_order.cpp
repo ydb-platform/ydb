@@ -2193,7 +2193,7 @@ namespace {
         tx.AddColumns("key");
         tx.AddColumns("value");
 
-        runtime.Send(IEventHandle::Create(MakeTxProxyID(), sender, request.Release()));
+        runtime.Send(new IEventHandle(MakeTxProxyID(), sender, request.Release()));
     }
 
 }
@@ -3932,7 +3932,7 @@ Y_UNIT_TEST(TestUnprotectedReadsThenWriteVisibility) {
                                 update->Record.SetMediator(mediatorId);
                                 update->Record.SetBucket(bucket);
                                 update->Record.SetTimeBarrier(passedStep);
-                                runtime.Send(IEventHandle::Create(ev->GetRecipientRewrite(), ev->GetRecipientRewrite(), update), nodeIndex, /* viaActorSystem */ true);
+                                runtime.Send(new IEventHandle(ev->GetRecipientRewrite(), ev->GetRecipientRewrite(), update), nodeIndex, /* viaActorSystem */ true);
                             }
                         }
                     }
@@ -4250,7 +4250,7 @@ Y_UNIT_TEST(UncommittedReadSetAck) {
         auto proxy = ev->Recipient;
         ui32 groupId = GroupIDFromBlobStorageProxyID(proxy);
         auto res = ev->Get<TEvBlobStorage::TEvPut>()->MakeErrorResponse(NKikimrProto::ERROR, "Something went wrong", TGroupId::FromValue(groupId));
-        runtime.Send(IEventHandle::Create(ev->Sender, proxy, res.release()), 1, true);
+        runtime.Send(new IEventHandle(ev->Sender, proxy, res.release()), 1, true);
     }
     capturedCommits.clear();
 

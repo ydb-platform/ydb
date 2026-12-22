@@ -37,7 +37,7 @@ public:
     }
 
     void Finish() {
-        Send(Budget, NActors::NewEvent<TEvBudget::TEvStopped>());
+        Send(Budget, new TEvBudget::TEvStopped());
         PassAway();
     }
 
@@ -205,7 +205,7 @@ Y_UNIT_TEST_SUITE(AnalyzeScanBudget) {
         env.ExpectWaiting();
         env.Finish(first);
         const auto second = env.ExpectStart(3);
-        env.Runtime.Send(env.Budget, first, NActors::NewEvent<TEvBudget::TEvStopped>(), 0, true);
+        env.Runtime.Send(env.Budget, first, new TEvBudget::TEvStopped(), 0, true);
         env.Submit(tableB, 2, 5);
         env.ExpectWaiting();
         env.Finish(second);
@@ -221,7 +221,7 @@ Y_UNIT_TEST_SUITE(AnalyzeScanBudget) {
         env.Submit(table, 1, 2);
         const auto second = env.ExpectStart(2);
         env.Submit(table, 1, 3);
-        env.Runtime.Send(env.Budget, env.Edge, NActors::NewEvent<TEvBudget::TEvConfigure>(0, 0), 0, true);
+        env.Runtime.Send(env.Budget, env.Edge, new TEvBudget::TEvConfigure(0, 0), 0, true);
         env.ExpectWaiting();
         env.Finish(first);
         env.ExpectWaiting();

@@ -4128,7 +4128,7 @@ Y_UNIT_TEST_SUITE(DataShardSnapshots) {
             ui32 key = 1;
             TCell keyCell = TCell::Make(key);
             req->Record.AddKeyColumns(TSerializedCellVec::Serialize(TArrayRef<const TCell>(&keyCell, 1)));
-            runtime.Send(IEventHandle::Create(shardActors.at(0), sender, req.release()), 0, true);
+            runtime.Send(new IEventHandle(shardActors.at(0), sender, req.release()), 0, true);
             // Give shard 1 a chance to process this request incorrectly
             Cerr << "... sleeping for 1 second" << Endl;
             runtime.SimulateSleep(TDuration::Seconds(1));
@@ -4291,9 +4291,9 @@ Y_UNIT_TEST_SUITE(DataShardSnapshots) {
             if (step > state.MaxAllowedStep) {
                 Cerr << "... blocked step " << step << " at node " << nodeId << " bucket " << bucket << Endl;
                 // Generate an blocked event we would resend when on unblock
-                auto* newMsg = new TEvMediatorTimecast::TEvUpdate();
+                auto* newMsg = new TEvMediatorTimecast::TEvUpdate;
                 newMsg->Record = msg->Record;
-                bucketState.LastBlocked.reset(IEventHandle::Create(
+                bucketState.LastBlocked.reset(new IEventHandle(
                     ev->Recipient,
                     ev->Sender,
                     newMsg,

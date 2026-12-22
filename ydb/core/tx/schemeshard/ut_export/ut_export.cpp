@@ -732,7 +732,7 @@ namespace {
                             return TTestActorRuntime::EEventAction::PROCESS;
                         }
 
-                        injectResult = THolder<IEventHandle>(IEventHandle::Create(ev->Recipient, ev->Sender,
+                        injectResult = THolder(IEventHandle::Create(ev->Recipient, ev->Sender,
                             NActors::NewEvent<NWrappers::NExternalStorage::TEvUploadPartResponse>(
                                 std::nullopt,
                                 Aws::Utils::Outcome<Aws::S3::Model::UploadPartResult, Aws::S3::S3Error>(
@@ -3775,10 +3775,10 @@ partitioning_settings {
                 const auto* msg = ev->Get<NSharedCache::TEvResult>();
                 UNIT_ASSERT_VALUES_EQUAL(msg->Status, NKikimrProto::OK);
 
-                auto result = THolder<NSharedCache::TEvResult>(NActors::NewEvent<NSharedCache::TEvResult>(msg->PageCollection, NKikimrProto::ERROR, msg->Cookie));
+                auto result = NActors::MakeEventUnique<NSharedCache::TEvResult>(msg->PageCollection, NKikimrProto::ERROR, msg->Cookie);
                 std::move(msg->Pages.begin(), msg->Pages.end(), std::back_inserter(result->Pages));
 
-                injectResult = THolder<IEventHandle>(IEventHandle::Create(ev->Recipient, ev->Sender, result.Release(), ev->Flags, ev->Cookie));
+                injectResult = THolder(IEventHandle::Create(ev->Recipient, ev->Sender, result.release(), ev->Flags, ev->Cookie));
                 return TTestActorRuntime::EEventAction::DROP;
             }
 
@@ -4277,7 +4277,7 @@ partitioning_settings {
                 }
 
                 case NWrappers::NExternalStorage::EvCompleteMultipartUploadResponse: {
-                    injectResult = THolder<IEventHandle>(IEventHandle::Create(ev->Recipient, ev->Sender,
+                    injectResult = THolder(IEventHandle::Create(ev->Recipient, ev->Sender,
                         NActors::NewEvent<NWrappers::NExternalStorage::TEvCompleteMultipartUploadResponse>(
                             std::nullopt,
                             Aws::Utils::Outcome<Aws::S3::Model::CompleteMultipartUploadResult, Aws::S3::S3Error>(
@@ -4713,12 +4713,12 @@ partitioning_settings {
                     // NWrappers::ShouldRetry treats as retryable - set the real code explicitly.
                     error.SetResponseCode(Aws::Http::HttpResponseCode::NOT_FOUND);
 
-                    auto response = THolder<NWrappers::NExternalStorage::TEvCompleteMultipartUploadResponse>(NActors::NewEvent<NWrappers::NExternalStorage::TEvCompleteMultipartUploadResponse>(
+                    auto response = NActors::MakeEventUnique<NWrappers::NExternalStorage::TEvCompleteMultipartUploadResponse>(
                         std::nullopt,
                         Aws::Utils::Outcome<Aws::S3::Model::CompleteMultipartUploadResult, Aws::S3::S3Error>(error)
-                    ));
+                    );
                     // Reply to the uploader (the request's sender) on behalf of the storage wrapper.
-                    injectResult = THolder<IEventHandle>(IEventHandle::Create(ev->Sender, ev->Recipient, response.Release(), 0, ev->Cookie));
+                    injectResult = THolder(IEventHandle::Create(ev->Sender, ev->Recipient, response.release(), 0, ev->Cookie));
                     return TTestActorRuntime::EEventAction::DROP;
                 }
 

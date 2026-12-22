@@ -704,7 +704,7 @@ Y_UNIT_TEST_SUITE(TSubscriberSinglePathUpdateTest) {
 
         auto newConfig = MakeIntrusive<TStateStorageInfo>(*stateStorageInfo);
         newConfig->ClusterStateGeneration++;
-        runtime.Send(replica, edge, NActors::NewEvent<TEvStateStorage::TEvUpdateGroupConfig>(nullptr, nullptr, newConfig));
+        runtime.Send(replica, edge, new TEvStateStorage::TEvUpdateGroupConfig(nullptr, nullptr, newConfig));
 
         ++pathVersion;
         runtime.Send(replica, edge, GenerateUpdate(GenerateDescribe(Path, PathId, pathVersion)));
@@ -834,7 +834,7 @@ Y_UNIT_TEST_SUITE(TSubscriberSyncQuorumTest) {
             auto newConfig = MakeIntrusive<TStateStorageInfo>(*stateStorageInfo);
             newConfig->ClusterStateGeneration++;
             Cerr << "Updating cluster state generation on replica: " << replica << '\n';
-            runtime.Send(replica, edge, NActors::NewEvent<TEvStateStorage::TEvUpdateGroupConfig>(nullptr, nullptr, newConfig));
+            runtime.Send(replica, edge, new TEvStateStorage::TEvUpdateGroupConfig(nullptr, nullptr, newConfig));
 
             ++cookie;
             runtime.Send(IEventHandle::Create(subscriber, edge, NActors::NewEvent<NInternalEvents::TEvSyncRequest>(), 0, cookie));
@@ -893,7 +893,7 @@ Y_UNIT_TEST_SUITE(TSubscriberSyncQuorumTest) {
         });
         auto newConfig = MakeIntrusive<TStateStorageInfo>(*stateStorageInfo);
         newConfig->ClusterStateGeneration++;
-        runtime.Send(replica, edge, NActors::NewEvent<TEvStateStorage::TEvUpdateGroupConfig>(nullptr, nullptr, newConfig));
+        runtime.Send(replica, edge, new TEvStateStorage::TEvUpdateGroupConfig(nullptr, nullptr, newConfig));
         runtime.Send(replica, edge, GenerateUpdate(GenerateDescribe(Path, TPathId(DomainId, 1), 1)));
         runtime.WaitFor("notification with mismatched cluster state", [&]() {
             return mismatchBlocker.size() == 1;

@@ -4250,7 +4250,7 @@ void TSchemeShard::ResumeStreamingQueriesOperations(const TVector<TPathId>& ids)
         Y_ABORT_UNLESS(streamingQuery->OperationOwnerActorId);
 
         const auto path = TPath::Init(id, this);
-        auto ev = THolder<NMetadata::NProvider::TEvTrackOperationCompletion>(NActors::NewEvent<NMetadata::NProvider::TEvTrackOperationCompletion>());
+        auto ev = THolder(NActors::NewEvent<NMetadata::NProvider::TEvTrackOperationCompletion>());
         ev->SetTypeId("STREAMING_QUERY");
         ev->SetPathId(id);
         ev->SetRequestGeneration(Generation());
@@ -8887,9 +8887,9 @@ void TSchemeShard::SetPartitioning(TPathId pathId, const std::vector<TShardIdx>&
     }
 
     auto path = TPath::Init(pathId, this);
-    auto ev = THolder<NSysView::TEvSysView::TEvSetPartitioning>(NActors::NewEvent<NSysView::TEvSysView::TEvSetPartitioning>(GetDomainKey(pathId), pathId, path.PathString()));
+    auto ev = NActors::MakeEventUnique<NSysView::TEvSysView::TEvSetPartitioning>(GetDomainKey(pathId), pathId, path.PathString());
     ev->ShardIndices.swap(shardIndices);
-    Send(SysPartitionStatsCollector, ev.Release());
+    Send(SysPartitionStatsCollector, ev.release());
 }
 
 void TSchemeShard::SetPartitioning(TPathId pathId, TOlapStoreInfo::TPtr storeInfo) {
@@ -8910,9 +8910,9 @@ void TSchemeShard::SetPartitioning(TPathId pathId, TTableInfo::TPtr tableInfo, T
     }
 
     auto path = TPath::Init(pathId, this);
-    auto ev = THolder<NSysView::TEvSysView::TEvSetPartitioning>(NActors::NewEvent<NSysView::TEvSysView::TEvSetPartitioning>(GetDomainKey(pathId), pathId, path.PathString()));
+    auto ev = NActors::MakeEventUnique<NSysView::TEvSysView::TEvSetPartitioning>(GetDomainKey(pathId), pathId, path.PathString());
     ev->ShardIndices.swap(shardIndices);
-    Send(SysPartitionStatsCollector, ev.Release());
+    Send(SysPartitionStatsCollector, ev.release());
 
     tableInfo->SetPartitioning(std::move(newPartitioning));
 
@@ -8929,9 +8929,9 @@ void TSchemeShard::MovePartitioning(TPathId pathId, TTableInfo::TPtr tableInfo, 
         );
     }
     auto path = TPath::Init(pathId, this);
-    auto ev = THolder<NSysView::TEvSysView::TEvSetPartitioning>(NActors::NewEvent<NSysView::TEvSysView::TEvSetPartitioning>(GetDomainKey(pathId), pathId, path.PathString()));
+    auto ev = NActors::MakeEventUnique<NSysView::TEvSysView::TEvSetPartitioning>(GetDomainKey(pathId), pathId, path.PathString());
     ev->ShardIndices.swap(shardIndices);
-    Send(SysPartitionStatsCollector, ev.Release());
+    Send(SysPartitionStatsCollector, ev.release());
 
     if (!tableInfo->IsBackup) {
         const auto& partitionStats = tableInfo->GetStats().PartitionStats;
@@ -8961,9 +8961,9 @@ void TSchemeShard::CopyPartitioning(TPathId pathId, TTableInfo::TPtr tableInfo, 
         );
     }
     auto path = TPath::Init(pathId, this);
-    auto ev = THolder<NSysView::TEvSysView::TEvSetPartitioning>(NActors::NewEvent<NSysView::TEvSysView::TEvSetPartitioning>(GetDomainKey(pathId), pathId, path.PathString()));
+    auto ev = NActors::MakeEventUnique<NSysView::TEvSysView::TEvSetPartitioning>(GetDomainKey(pathId), pathId, path.PathString());
     ev->ShardIndices.swap(shardIndices);
-    Send(SysPartitionStatsCollector, ev.Release());
+    Send(SysPartitionStatsCollector, ev.release());
 
     if (!tableInfo->IsBackup) {
         for (const auto& shardIdx : tableInfo->GetPartitionStore() | std::views::keys) {
@@ -9017,9 +9017,9 @@ void TSchemeShard::ApplySplitMerge(
         );
     }
     auto path = TPath::Init(pathId, this);
-    auto ev = THolder<NSysView::TEvSysView::TEvSetPartitioning>(NActors::NewEvent<NSysView::TEvSysView::TEvSetPartitioning>(GetDomainKey(pathId), pathId, path.PathString()));
+    auto ev = NActors::MakeEventUnique<NSysView::TEvSysView::TEvSetPartitioning>(GetDomainKey(pathId), pathId, path.PathString());
     ev->ShardIndices.swap(shardIndices);
-    Send(SysPartitionStatsCollector, ev.Release());
+    Send(SysPartitionStatsCollector, ev.release());
 }
 
 void TSchemeShard::OnShardRemoved(const TShardIdx& shardIdx) {
@@ -9902,7 +9902,7 @@ void TSchemeShard::ResolveSA() {
         entry.RequestType = TNavigate::TEntry::ERequestType::ByTableId;
         entry.RedirectRequired = false;
 
-        Send(MakeSchemeCacheID(), NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySet>(navigate.release()));
+        Send(MakeSchemeCacheID(), NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySet>(TAutoPtr(navigate.release())));
     } else {
         StatisticsAggregatorId = subDomainInfo->GetTenantStatisticsAggregatorID();
         YDB_LOG_DEBUG_COMP(NKikimrServices::STATISTICS, "ResolveSA()",

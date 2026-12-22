@@ -1280,9 +1280,8 @@ void TSideEffects::DoCheckBarriers(TSchemeShard *ss, NTabletFlatExecutor::TTrans
         TStorageChanges dbChanges;
         TOperationContext context{ss, txc, ctx, *this, dbChanges};
 
-        THolder<TEvPrivate::TEvCompleteBarrier> msg = THolder<TEvPrivate::TEvCompleteBarrier>(NActors::NewEvent<TEvPrivate::TEvCompleteBarrier>(txId, name));
-        TEvPrivate::TEvCompleteBarrier::TPtr personalEv = (TEventHandle<TEvPrivate::TEvCompleteBarrier>*) IEventHandle::Create(
-                    context.SS->SelfId(), context.SS->SelfId(), msg.Release());
+        auto personalEv = IEventHandle::Downcast<TEvPrivate::TEvCompleteBarrier>(IEventHandle::Create(
+            context.SS->SelfId(), context.SS->SelfId(), NActors::NewEvent<TEvPrivate::TEvCompleteBarrier>(txId, name)));
 
         for (auto& partId: blockedParts) {
             operation->Parts.at(partId)->HandleReply(personalEv, context);

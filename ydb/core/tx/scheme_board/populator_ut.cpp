@@ -1247,7 +1247,7 @@ Y_UNIT_TEST_SUITE(TPopulatorQuorumTest) {
                 const ui32 node = replica.NodeId() - runtime.GetNodeId(0);
                 if (active.contains(replica)) {
                     runtime.Send(replica, node ? reader : writer,
-                        NActors::NewEvent<TEvStateStorage::TEvUpdateGroupConfig>(nullptr, nullptr, info), node);
+                        new TEvStateStorage::TEvUpdateGroupConfig(nullptr, nullptr, info), node);
                 } else {
                     const auto actor = runtime.Register(CreateSchemeBoardReplica(info, index), node);
                     runtime.RegisterService(replica, actor, node);
@@ -1257,7 +1257,7 @@ Y_UNIT_TEST_SUITE(TPopulatorQuorumTest) {
             }
             for (ui32 node : xrange(runtime.GetNodeCount())) {
                 runtime.Send(MakeStateStorageProxyID(), node ? reader : writer,
-                    NActors::NewEvent<TEvStateStorage::TEvUpdateGroupConfig>(nullptr, nullptr, info), node);
+                    new TEvStateStorage::TEvUpdateGroupConfig(nullptr, nullptr, info), node);
             }
             for (const auto& replica : active) {
                 if (!next.contains(replica)) {

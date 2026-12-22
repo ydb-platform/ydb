@@ -742,6 +742,12 @@ typedef STACK_OF(X509_OBJECT) Cryptography_STACK_OF_X509_OBJECT;
 #include <string.h>
 
 
+#if OPENSSL_VERSION_NUMBER >= 0x30000000L && !CRYPTOGRAPHY_IS_LIBRESSL
+/* OpenSSL 3 no longer encodes a function number in error codes. */
+#define ERR_GET_FUNC(code) 0
+#define FIPS_mode() EVP_default_properties_is_fips_enabled(NULL)
+#define FIPS_mode_set(mode) EVP_default_properties_enable_fips(NULL, (mode))
+#endif
 
 
 

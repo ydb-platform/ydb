@@ -1,6 +1,7 @@
 #include "not_null_test_enums.h"
 
 #include <ydb/core/kqp/compute_actor/kqp_compute_events.h>
+#include <ydb/core/kqp/rm_service/kqp_snapshot_manager.h>
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
 #include <ydb/core/tx/datashard/datashard.h>
 #include <ydb/core/tx/columnshard/columnshard.h>
@@ -164,31 +165,26 @@ Y_UNIT_TEST_SUITE(KqpOlapSetNotNull) {
         constexpr ui64 rowCount = 100000;
         constexpr ui64 rowsPerWrite = 10000;
         const auto position = Arg<0>();
-        const ui64 nullKey = position == ENullPosition::None ? rowCount : position == ENullPosition::First ? 0 : rowCount - 1;
+        const ui64 firstNullKey = position == ENullPosition::None ? rowCount : position == ENullPosition::First ? 0 : rowCount - 2;
         for (ui64 begin = 0; begin < rowCount; begin += rowsPerWrite) {
             f.Success(TStringBuilder() << R"(
                 $rows = ListMap(ListFromRange()" << begin << "ul, " << begin + rowsPerWrite << R"(ul),
                     ($x) -> { RETURN AsStruct($x AS item); });
                 UPSERT INTO `/Root/t` (k, v)
-                SELECT item, IF(item = )" << nullKey << R"(ul, CAST(NULL AS Utf8),
+                SELECT item, IF(item BETWEEN )" << firstNullKey << "ul AND " << firstNullKey + 1 << R"(ul, CAST(NULL AS Utf8),
                     CAST(')" << TString(128, 'x') << R"(' AS Utf8)) FROM AS_TABLE($rows);
             )");
         }
 
         auto& runtime = *f.Kikimr.GetTestServer().GetRuntime();
         TActorId validator;
-        ui64 scannedRows = 0;
-        ui32 batches = 0;
+        ui64 returnedRows = 0;
         const auto previous = runtime.SetObserverFunc([&](TAutoPtr<IEventHandle>& ev) {
             if (ev->GetTypeRewrite() == TEvDataShard::TEvKqpScan::EventType) {
                 validator = ev->Sender;
-                // Make the boundary keys deterministic despite asynchronous portion reads.
-                ev->Get<TEvDataShard::TEvKqpScan>()->Record.SetReverse(false);
+                UNIT_ASSERT_VALUES_EQUAL(ev->Get<TEvDataShard::TEvKqpScan>()->Record.GetItemsLimit(), 1);
             } else if (ev->GetTypeRewrite() == TEvKqpCompute::TEvScanData::EventType && ev->Recipient == validator) {
-                if (const auto& batch = ev->Get<TEvKqpCompute::TEvScanData>()->ArrowBatch) {
-                    scannedRows += batch->num_rows();
-                    ++batches;
-                }
+                returnedRows += ev->Get<TEvKqpCompute::TEvScanData>()->GetRowsCount();
             }
 
             return TTestActorRuntime::EEventAction::PROCESS;
@@ -198,17 +194,11 @@ Y_UNIT_TEST_SUITE(KqpOlapSetNotNull) {
         runtime.SetObserverFunc(previous);
         UNIT_ASSERT_VALUES_EQUAL_C(alter.GetStatus(),
             position == ENullPosition::None ? EStatus::SUCCESS : EStatus::PRECONDITION_FAILED, alter.GetIssues().ToString());
-        if (position == ENullPosition::First) {
-            UNIT_ASSERT_VALUES_EQUAL(batches, 1);
-            UNIT_ASSERT_LT(scannedRows, rowCount);
-        } else {
-            UNIT_ASSERT_GT(batches, 1);
-            UNIT_ASSERT_VALUES_EQUAL(scannedRows, rowCount);
-        }
+        UNIT_ASSERT_VALUES_EQUAL(returnedRows, position == ENullPosition::None ? 0u : 1u);
 
         auto result = f.Execute("SELECT COUNT(*), COUNT(v) FROM `/Root/t`;");
         UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
-        CompareYson(position == ENullPosition::None ? "[[100000u;100000u]]" : "[[100000u;99999u]]",
+        CompareYson(position == ENullPosition::None ? "[[100000u;100000u]]" : "[[100000u;99998u]]",
             FormatResultSetYson(result.GetResultSet(0)));
     }
 
@@ -415,7 +405,7 @@ Y_UNIT_TEST_SUITE(KqpOlapSetNotNull) {
             PARTITION BY HASH(k) WITH (STORE=COLUMN, PARTITION_COUNT=1);
         )", true);
         f.Success("UPSERT INTO `/Root/anchor` (k) VALUES (1u);");
-        f.Success("UPSERT INTO `/Root/t` (k, v) VALUES (1u, NULL), (2u, 'keep'u);");
+        f.Success("UPSERT INTO `/Root/t` (k, v, w) VALUES (1u, NULL, 1u), (2u, 'keep'u, 2u);");
 
         // Pin the data snapshot without resolving the schema of the target table.
         const auto beginSnapshot = [&] {
@@ -440,6 +430,7 @@ Y_UNIT_TEST_SUITE(KqpOlapSetNotNull) {
 
         auto controlTx = beginSnapshot();
         auto oldTx = beginSnapshot();
+        auto beforeDrop = beginSnapshot();
         f.Success("DELETE FROM `/Root/t` WHERE k = 1u;");
         auto control = readSnapshot(controlTx);
         UNIT_ASSERT_C(control.IsSuccess(), control.GetIssues().ToString());
@@ -449,6 +440,9 @@ Y_UNIT_TEST_SUITE(KqpOlapSetNotNull) {
         std::optional<NQuery::TTransaction> afterSet;
         if (project) {
             afterSet = beginSnapshot();
+            // Removing the newer constraint must restore the boundary for v.
+            f.Success("ALTER TABLE `/Root/t` ALTER COLUMN w SET NOT NULL;", true);
+            f.Success("ALTER TABLE `/Root/t` DROP COLUMN w;", true);
             auto& server = f.Kikimr.GetTestServer();
             auto& runtime = *server.GetRuntime();
             const auto schemeShard = Tests::ChangeStateStorage(Tests::SchemeRoot, server.GetSettings().Domain);
@@ -474,6 +468,11 @@ Y_UNIT_TEST_SUITE(KqpOlapSetNotNull) {
         UNIT_ASSERT_C(HasIssue(historical.GetIssues(), NYql::TIssuesIds::KIKIMR_SCHEME_MISMATCH, [](const auto& issue) {
             return TStringBuf(issue.GetMessage()).Contains("SET NOT NULL");
         }), historical.GetIssues().ToString());
+
+        f.Success("ALTER TABLE `/Root/t` ALTER COLUMN v DROP NOT NULL;", true);
+        const auto restored = readSnapshot(beforeDrop);
+        UNIT_ASSERT_C(restored.IsSuccess(), restored.GetIssues().ToString());
+        CompareYson(project ? R"([[1u;#];[2u;["keep"]]])" : "[[1u]]", FormatResultSetYson(restored.GetResultSet(0)));
     }
 
     Y_UNIT_TEST(WriteAndReadAcrossPrimaryKeyConstraint) {
@@ -1042,8 +1041,7 @@ Y_UNIT_TEST_SUITE(KqpOlapSetNotNull) {
         UNIT_ASSERT_C(blockerPlanStep != 0 && !blocker.HasValue(),
             "The test did not establish a pending distributed plan on the old-write shard");
 
-        // The pending plan makes GetMaxReadVersion older than GetOutdatedSnapshot.
-        // NoTxWrite commits at GetOutdatedSnapshot while this plan is still pending.
+        // The pending plan keeps the readable snapshot behind the NoTx commit.
         runtime.Send(oldWriteResult.Release());
         const auto bulkResult = runtime.WaitFuture(bulk);
         UNIT_ASSERT_C(bulkResult.IsSuccess(), bulkResult.GetIssues().ToString());
@@ -1351,13 +1349,13 @@ Y_UNIT_TEST_SUITE(KqpOlapSetNotNull) {
 
         runtime.WaitFor("guard installed before old BulkUpsert commits", [&] { return !!firstValidation; });
 
-        const auto guardSnapshot = controller->GetTheOnlyShard()->GetLastPlannedSnapshot();
+        const auto guardSnapshot = controller->GetTheOnlyShard()->GetSnapshotOrdering().GetLastPlannedSnapshot();
 
         const auto advanceTimecastPast = [&](ui64 step) {
             runtime.Send(new IEventHandle(MakeMediatorTimecastProxyID(), controller->GetTheOnlyShard()->SelfId(),
                 new TEvMediatorTimecast::TEvWaitPlanStep(shardId, step + 1)));
             runtime.WaitFor("mediator frontier passes requested step", [&] {
-                return controller->GetTheOnlyShard()->GetOutdatedSnapshot().GetPlanStep() > step;
+                return controller->GetTheOnlyShard()->GetSnapshotOrdering().GetMaxObservedStep() > step;
             }, TDuration::Seconds(30));
         };
 
@@ -1455,7 +1453,7 @@ Y_UNIT_TEST_SUITE(KqpOlapSetNotNull) {
             }
         }
 
-        UNIT_ASSERT(controller->GetTheOnlyShard()->GetLastPlannedSnapshot() == guardSnapshot);
+        UNIT_ASSERT(controller->GetTheOnlyShard()->GetSnapshotOrdering().GetLastPlannedSnapshot() == guardSnapshot);
 
         // SchemeShard retries the original ALTER after the tablet-pipe reconnect.
         afterReboot = true;
@@ -1498,6 +1496,58 @@ Y_UNIT_TEST_SUITE(KqpOlapSetNotNull) {
 
     Y_UNIT_TEST(RecoveredValidationCoversPhysicalCleanupBeforeTimecastRegistration) {
         CheckRecoveredValidation(ERecoveredData::CleanedAfterRepair);
+    }
+
+    Y_UNIT_TEST(BlindUpsertAfterSetNotNullDoesNotAcquireSnapshot) {
+        TFixture f(ETableKind::Column, true, 1);
+        f.Success(SetNotNull, true);
+
+        auto& runtime = *f.Kikimr.GetTestServer().GetRuntime();
+        bool acquired = false;
+        auto observer = runtime.AddObserver<TEvKqpSnapshot::TEvCreateSnapshotRequest>([&](auto& ev) {
+            acquired |= ev->Get()->MvccSnapshot;
+        });
+
+        f.Success("UPSERT INTO `/Root/t` (k, v) VALUES (1u, 'one'u);");
+        UNIT_ASSERT(!acquired);
+
+        f.CheckRows(R"([[1u;"one"]])");
+        UNIT_ASSERT(acquired);
+    }
+
+    Y_UNIT_TEST(ValidationSnapshotCoversCommittedNoTxWrite) {
+        TFixture f(ETableKind::Column, true, 1);
+        const auto write = f.Write(EWriteMode::BulkUpsert, 1, EWriteValue::Null);
+        UNIT_ASSERT_C(write.IsSuccess(), write.GetIssues().ToString());
+
+        auto& runtime = *f.Kikimr.GetTestServer().GetRuntime();
+        TActorId validator;
+        NOlap::TSnapshot committed = NOlap::TSnapshot::Zero();
+        auto drain = runtime.AddObserver<NColumnShard::TEvPrivate::TEvColumnConstraintWritesDrained>([&](auto& ev) {
+            validator = ev->Recipient;
+            committed = ev->Get()->MaxCommittedNoTxSnapshot;
+            UNIT_ASSERT(committed.Valid());
+        });
+        using TAcquireResult = NLongTxService::TEvLongTxService::TEvAcquireReadSnapshotResult;
+        bool acquired = false;
+        auto acquire = runtime.AddObserver<TAcquireResult>([&](auto& ev) {
+            if (ev->Recipient == validator) {
+                acquired = true;
+                ev->Get()->Snapshot = TRowVersion(committed.GetPlanStep() - 1, Max<ui64>());
+            }
+        });
+        bool scanned = false;
+        auto scan = runtime.AddObserver<TEvDataShard::TEvKqpScan>([&](auto& ev) {
+            if (ev->Sender == validator) {
+                const auto& snapshot = ev->Get()->Record.GetSnapshot();
+                UNIT_ASSERT_VALUES_EQUAL(NOlap::TSnapshot(snapshot.GetStep(), snapshot.GetTxId()), committed);
+                scanned = true;
+            }
+        });
+
+        const auto alter = f.Execute(SetNotNull, true);
+        UNIT_ASSERT_VALUES_EQUAL_C(alter.GetStatus(), EStatus::PRECONDITION_FAILED, alter.GetIssues().ToString());
+        UNIT_ASSERT(acquired && scanned);
     }
 }
 

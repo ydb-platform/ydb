@@ -1,13 +1,16 @@
 #include "columnshard_impl.h"
 
 #include <ydb/core/base/path.h>
-#include <ydb/core/formats/arrow/arrow_helpers.h>
 #include <ydb/core/kqp/compute_actor/kqp_compute_events.h>
 #include <ydb/core/protos/set_column_constraint.pb.h>
 #include <ydb/core/tx/long_tx_service/public/events.h>
 #include <ydb/core/tx/scheme_cache/helpers.h>
 
 #include <ydb/library/actors/core/actor_bootstrapped.h>
+#include <ydb/library/formats/arrow/protos/ssa.pb.h>
+
+#include <algorithm>
+#include <initializer_list>
 
 namespace NKikimr::NColumnShard {
 namespace {
@@ -30,17 +33,45 @@ std::unique_ptr<TEvColumnShard::TEvValidateRowConditionResponse> MakeValidationR
 
 std::unique_ptr<TEvDataShard::TEvKqpScan> MakeValidationScan(
     const NKikimrTxColumnShard::TEvValidateRowConditionRequest& request, const NOlap::TIndexInfo& indexInfo) {
+    using TAssignment = NKikimrSSA::TProgram::TAssignment;
+    NKikimrSSA::TProgram program;
+    const auto columnIds = indexInfo.GetColumnIds(false);
+    ui32 lastColumnId = columnIds[columnIds.size() - 1];
+    const auto addFunction = [&](TAssignment::EFunction op, std::initializer_list<ui32> inputs) {
+        auto* assign = program.AddCommand()->MutableAssign();
+        assign->MutableColumn()->SetId(++lastColumnId);
+        auto* function = assign->MutableFunction();
+        function->SetId(op);
+        for (ui32 input : inputs) {
+            function->AddArguments()->SetId(input);
+        }
+
+        return lastColumnId;
+    };
+
     auto scan = std::make_unique<TEvDataShard::TEvKqpScan>();
+    ui32 predicate = 0;
     for (const auto& name : request.GetNotNullColumns()) {
         const auto index = indexInfo.GetColumnIndexOptional(name);
         if (!index || !indexInfo.GetColumnFeaturesVerifiedByIndex(*index).GetIsSetNotNullInProgress()) {
             return {};
         }
 
-        scan->Record.AddColumnTags(indexInfo.GetColumnIdByIndexVerified(*index));
+        const ui32 columnId = indexInfo.GetColumnIdByIndexVerified(*index);
+        scan->Record.AddColumnTags(columnId);
+        const ui32 isNull = addFunction(TAssignment::FUNC_IS_NULL, { columnId });
+        predicate = predicate ? addFunction(TAssignment::FUNC_BINARY_OR, { predicate, isNull }) : isNull;
     }
 
-    // The scan must apply MVCC and deletions before checking NULL values.
+    // The reader can combine this predicate with its Uint8 deduplication mask.
+    const ui32 filterId = addFunction(TAssignment::FUNC_CAST_TO_UINT8, { predicate });
+    program.AddCommand()->MutableFilter()->MutablePredicate()->SetId(filterId);
+    program.AddCommand()->MutableProjection()->AddColumns()->SetId(filterId);
+    NKikimrSSA::TOlapProgram olapProgram;
+    olapProgram.SetProgram(program.SerializeAsString());
+    scan->Record.SetOlapProgram(olapProgram.SerializeAsString());
+    scan->Record.SetOlapProgramType(NKikimrSchemeOp::OLAP_PROGRAM_SSA_PROGRAM_WITH_PARAMETERS);
+    scan->Record.SetItemsLimit(1);
     scan->Record.SetLocalPathId(request.GetPathId());
     scan->Record.SetTxId(request.GetId());
     scan->Record.SetDataFormat(NKikimrDataEvents::FORMAT_ARROW);
@@ -48,7 +79,6 @@ std::unique_ptr<TEvDataShard::TEvKqpScan> MakeValidationScan(
 }
 
 class TColumnConstraintValidator: public TActorBootstrapped<TColumnConstraintValidator> {
-    static constexpr ui64 ScanPingTag = 1;
     static constexpr TDuration ScanPingInterval = TDuration::Seconds(15);
 
     const TActorId Shard;
@@ -57,6 +87,7 @@ class TColumnConstraintValidator: public TActorBootstrapped<TColumnConstraintVal
     const ui64 OperationId;
     const ui64 TabletId;
     const TTableId TableId;
+    NOlap::TSnapshot MaxCommittedNoTxSnapshot = NOlap::TSnapshot::Zero();
     NKqp::TSnapshotHandle SnapshotHandle;
     std::unique_ptr<TEvDataShard::TEvKqpScan> Request;
     TActorId Scanner;
@@ -98,8 +129,6 @@ class TColumnConstraintValidator: public TActorBootstrapped<TColumnConstraintVal
             return;
         }
 
-        // Validation assumes that a fresh MVCC snapshot covers drained writes and
-        // that future compaction or actualization preserves their logical rows.
         Send(NLongTxService::MakeLongTxServiceID(SelfId().NodeId()),
             new NLongTxService::TEvLongTxService::TEvAcquireReadSnapshot(CanonizePath(entry.Path), { TableId }),
             IEventHandle::FlagTrackDelivery);
@@ -116,9 +145,11 @@ class TColumnConstraintValidator: public TActorBootstrapped<TColumnConstraintVal
         }
 
         SnapshotHandle = std::move(result.SnapshotHandle);
+        // An immediate NoTx write can finish locally before the coordinator observes its commit step.
+        const auto readVersion = std::max(NOlap::TSnapshot(result.Snapshot.Step, result.Snapshot.TxId), MaxCommittedNoTxSnapshot);
         auto* snapshot = Request->Record.MutableSnapshot();
-        snapshot->SetStep(result.Snapshot.Step);
-        snapshot->SetTxId(result.Snapshot.TxId);
+        snapshot->SetStep(readVersion.GetPlanStep());
+        snapshot->SetTxId(readVersion.GetTxId());
         Send(Shard, Request.release());
     }
 
@@ -131,16 +162,17 @@ class TColumnConstraintValidator: public TActorBootstrapped<TColumnConstraintVal
     }
 
     void ScheduleScanPing() {
-        Schedule(ScanPingInterval, new TEvents::TEvWakeup(ScanPingTag));
+        Schedule(ScanPingInterval, new TEvents::TEvWakeup());
     }
 
-    void Handle(TEvents::TEvWakeup::TPtr& ev) {
-        if (ev->Get()->Tag == ScanPingTag) {
-            Send(Scanner, new NKqp::TEvKqpCompute::TEvScanPing());
-            ScheduleScanPing();
-        } else {
-            Navigate(TableId);
-        }
+    void PingScanner() {
+        Send(Scanner, new NKqp::TEvKqpCompute::TEvScanPing());
+        ScheduleScanPing();
+    }
+
+    void Handle(TEvPrivate::TEvColumnConstraintWritesDrained::TPtr& ev) {
+        MaxCommittedNoTxSnapshot = ev->Get()->MaxCommittedNoTxSnapshot;
+        Navigate(TableId);
     }
 
     void Handle(NKqp::TEvKqpCompute::TEvScanInitActor::TPtr& ev) {
@@ -153,13 +185,9 @@ class TColumnConstraintValidator: public TActorBootstrapped<TColumnConstraintVal
     }
 
     void Handle(NKqp::TEvKqpCompute::TEvScanData::TPtr& ev) {
-        if (const auto& batch = ev->Get()->ArrowBatch) {
-            for (const auto& column : batch->columns()) {
-                if (column->null_count()) {
-                    Finish(false, NKikimrSetColumnConstraint::DONE, "Constraint violation: NULL value found.");
-                    return;
-                }
-            }
+        if (!ev->Get()->IsEmpty()) {
+            Finish(false, NKikimrSetColumnConstraint::DONE, "Constraint violation: NULL value found.");
+            return;
         }
 
         if (ev->Get()->Finished) {
@@ -203,7 +231,8 @@ public:
 
     STFUNC(StateWork) {
         switch (ev->GetTypeRewrite()) {
-            hFunc(TEvents::TEvWakeup, Handle);
+            cFunc(TEvents::TEvWakeup::EventType, PingScanner);
+            hFunc(TEvPrivate::TEvColumnConstraintWritesDrained, Handle);
             hFunc(TEvTxProxySchemeCache::TEvNavigateKeySetResult, Handle);
             hFunc(NLongTxService::TEvLongTxService::TEvAcquireReadSnapshotResult, Handle);
             hFunc(TEvents::TEvUndelivered, Handle);
@@ -261,7 +290,7 @@ void TColumnShard::Handle(TEvColumnShard::TEvValidateRowConditionRequest::TPtr& 
 
     validation.ActorId = ctx.Register(new TColumnConstraintValidator(
         SelfId(), ev->Sender, ev->Cookie, request.GetId(), TabletID(), TTableId(request.GetOwnerId(), request.GetPathId()), std::move(scan)));
-    OperationsManager->NotifyWhenWritesBeforeSchemaFinish(validation.ActorId, *internalPathId, schema->GetVersion());
+    OperationsManager->NotifyWhenWritesBeforeSchemaFinish(*this, validation.ActorId, *internalPathId, schema->GetVersion());
 }
 
 void TColumnShard::Handle(TEvPrivate::TEvColumnConstraintValidationFinished::TPtr& ev, const TActorContext&) {

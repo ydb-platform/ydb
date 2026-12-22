@@ -1159,8 +1159,8 @@ message TColumnTableDescription {
 
     repeated TMultiColumnStatisticsDescription MultiColumnStatistics = 18;
 
-    // First snapshot compatible with the most recent nullable to NOT NULL transition.
-    optional NKikimrProto.TRowVersion NotNullSince = 19;
+    // First compatible snapshot for each column tightened by SET NOT NULL.
+    map<uint32, NKikimrProto.TRowVersion> NotNullSince = 19;
 }
 
 message TAlterColumnTable {

@@ -896,7 +896,10 @@ class TSchemeCache: public TMonitorableActor<TSchemeCache> {
 
         void FillTableInfoFromColumnTable(const NKikimrSchemeOp::TPathDescription& pathDesc) {
             const auto& desc = pathDesc.GetColumnTableDescription();
-            NotNullSince = TRowVersion::FromProto(desc.GetNotNullSince());
+            NotNullSince = TRowVersion::Min();
+            for (const auto& [_, since] : desc.GetNotNullSince()) {
+                NotNullSince = std::max(NotNullSince, TRowVersion::FromProto(since));
+            }
 
             THashMap<TString, ui32> nameToId;
             const auto& schemaDesc = desc.GetSchema();

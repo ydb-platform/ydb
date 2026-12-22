@@ -241,7 +241,7 @@ public:
 
     std::vector<ui64> GetLockIdsOfNotProposedTransactions() const;
     bool HasWriteOperations(const TInternalPathId pathId) const;
-    void NotifyWhenWritesBeforeSchemaFinish(TActorId subscriber, TInternalPathId pathId, ui64 schemaVersion);
+    void NotifyWhenWritesBeforeSchemaFinish(const TColumnShard& owner, TActorId subscriber, TInternalPathId pathId, ui64 schemaVersion);
 
     void UnsubscribeFromWriteCompletion(TActorId subscriber) {
         WriteCompletionSubscribers.erase(subscriber);
@@ -346,9 +346,10 @@ private:
     TOperationWriteId BuildNextOperationWriteId();
     void RegisterInsertWriteIds(const TWriteOperation& owner);
     void RemoveOperationOnExecute(const TWriteOperation::TPtr& op, NTabletFlatExecutor::TTransactionContext& txc);
-    void RemoveOperationOnComplete(const TWriteOperation::TPtr& op);
+    void RemoveOperationOnComplete(const TColumnShard& owner, const TWriteOperation::TPtr& op);
     void OnTransactionFinishOnExecute(const TVector<TWriteOperation::TPtr>& operations, const TLockFeatures& lock, const ui64 txId,
         NTabletFlatExecutor::TTransactionContext& txc);
-    void OnTransactionFinishOnComplete(const TVector<TWriteOperation::TPtr>& operations, const TLockFeatures& lock, const ui64 txId);
+    void OnTransactionFinishOnComplete(
+        const TColumnShard& owner, const TVector<TWriteOperation::TPtr>& operations, const TLockFeatures& lock, ui64 txId);
 };
 }   // namespace NKikimr::NColumnShard

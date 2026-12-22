@@ -140,10 +140,13 @@ bool NeedSnapshot(const TKqpTransactionContext& txCtx, const NYql::TKikimrConfig
     if (!commitTx)
         return true;
 
-    // The session must check this snapshot even when the optimizer folded the entire read.
+    // A logical read can depend on NOT NULL even when the optimizer removed its scan.
     for (const auto& table : physicalQuery.GetTableInfos()) {
         if (table.HasNotNullSince()) {
-            return true;
+            const auto* operations = txCtx.TableOperations.FindPtr(table.GetTableName());
+            if (operations && (*operations & KikimrReadOps())) {
+                return true;
+            }
         }
     }
 

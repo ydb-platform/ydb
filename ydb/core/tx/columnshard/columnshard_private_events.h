@@ -101,6 +101,7 @@ struct TEvPrivate {
 
         EvPassWriteGate,
         EvColumnConstraintValidationFinished,
+        EvColumnConstraintWritesDrained,
         EvEnd
     };
 
@@ -558,6 +559,15 @@ struct TEvPrivate {
 
         explicit TEvColumnConstraintValidationFinished(ui64 operationId)
             : OperationId(operationId)
+        {
+        }
+    };
+
+    struct TEvColumnConstraintWritesDrained: public TEventLocal<TEvColumnConstraintWritesDrained, EvColumnConstraintWritesDrained> {
+        const NOlap::TSnapshot MaxCommittedNoTxSnapshot;
+
+        explicit TEvColumnConstraintWritesDrained(const NOlap::TSnapshot& maxCommittedNoTxSnapshot)
+            : MaxCommittedNoTxSnapshot(maxCommittedNoTxSnapshot)
         {
         }
     };

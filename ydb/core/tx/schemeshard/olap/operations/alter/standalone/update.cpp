@@ -10,16 +10,21 @@ TConclusionStatus TStandaloneSchemaUpdate::DoRestoreImpl(
     const TUpdateRestoreContext& context, const TColumnTableInfo::TPtr& alterData) {
     UpdateSchema = alterData->AlterBody->HasAlterSchema();
     UpdateTTL = alterData->AlterBody->HasAlterTtlSettings();
-    const auto& originalColumns = context.GetOriginalEntityAsVerified<TStandaloneTable>().GetTableSchemaVerified().GetColumns();
-    for (const auto& column : alterData->AlterBody->GetAlterSchema().GetAlterColumns()) {
-        const auto* previous = originalColumns.GetByName(column.GetName());
-        if (column.GetNotNull() && previous && !previous->IsNotNull()) {
-            SetsNotNull = true;
-            break;
+    TargetStandalone = std::make_shared<TStandaloneTable>(context.GetOriginalEntity().GetPathId(), alterData);
+    if (UpdateSchema) {
+        const auto& originalColumns = context.GetOriginalEntityAsVerified<TStandaloneTable>().GetTableSchemaVerified().GetColumns();
+        const auto& targetColumns = TargetStandalone->GetTableSchemaVerified().GetColumns();
+        auto& notNullSince = *alterData->Description.MutableNotNullSince();
+        for (const auto& [id, original] : originalColumns.GetColumns()) {
+            const auto* target = targetColumns.GetById(id);
+            if (!target || !target->IsNotNull()) {
+                notNullSince.erase(id);
+            } else if (!original.IsNotNull()) {
+                NewlyNotNullColumns.push_back(id);
+            }
         }
     }
 
-    TargetStandalone = std::make_shared<TStandaloneTable>(context.GetOriginalEntity().GetPathId(), alterData);
     return TConclusionStatus::Success();
 }
 
@@ -124,11 +129,11 @@ NKikimr::TConclusionStatus TStandaloneSchemaUpdate::DoInitializeImpl(const TUpda
 }
 
 TConclusionStatus TStandaloneSchemaUpdate::DoFinishImpl(const TUpdateFinishContext& context) {
-    if (SetsNotNull) {
+    for (const ui32 id : NewlyNotNullColumns) {
         const auto& snapshot = context.GetSnapshotVerified();
-        auto* since = GetTargetTableInfo()->Description.MutableNotNullSince();
-        since->SetStep(snapshot.GetPlanStep());
-        since->SetTxId(snapshot.GetTxId());
+        auto& since = (*GetTargetTableInfo()->Description.MutableNotNullSince())[id];
+        since.SetStep(snapshot.GetPlanStep());
+        since.SetTxId(snapshot.GetTxId());
     }
 
     return TConclusionStatus::Success();

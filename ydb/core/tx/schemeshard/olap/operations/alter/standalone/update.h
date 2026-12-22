@@ -14,7 +14,7 @@ private:
     bool UpdateSchema = false;
     bool UpdateTTL = false;
     std::shared_ptr<TStandaloneTable> TargetStandalone;
-    bool SetsNotNull = false;
+    TVector<ui32> NewlyNotNullColumns;
     virtual TConclusionStatus DoInitializeImpl(const TUpdateInitializationContext& context) override;
     virtual TConclusionStatus DoRestoreImpl(
         const TUpdateRestoreContext& context, const TColumnTableInfo::TPtr& alterData) override;

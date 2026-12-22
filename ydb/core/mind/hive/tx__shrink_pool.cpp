@@ -15,6 +15,7 @@ class TTxShrinkPool : public TTransactionBase<THive> {
     const ui64 Version;
     const TSubDomainKey SubDomain;
     TSideEffects SideEffects;
+    ui64 ShrinkRevision = 0;
 
 public:
     TTxShrinkPool(TEvHive::TEvShrinkStoragePool::TPtr ev, THive* hive)
@@ -125,12 +126,15 @@ public:
         reply->Record.SetVersion(Version);
         reply->Record.MutableSubDomain()->CopyFrom(SubDomain);
         SideEffects.Send(Source, reply.release(), 0, Cookie);
-        Self->StartShrinkPool(StoragePool, SideEffects);
+        ShrinkRevision = storagePool->BeginShrink();
         return true;
     }
 
     void Complete(const TActorContext& ctx) override {
         SideEffects.Complete(ctx, Self->Requests);
+        if (ShrinkRevision) {
+            Self->StartShrinkPool(StoragePool, ShrinkRevision);
+        }
     }
 };
 
@@ -140,7 +144,7 @@ ITransaction* THive::CreateShrinkPool(TEvHive::TEvShrinkStoragePool::TPtr ev) {
 
 class TTxShrinkPoolReply : public TTransactionBase<THive> {
     TEvHive::TEvShrinkStoragePoolReply::TPtr Event;
-    TSideEffects SideEffects;
+    ui64 ShrinkRevision = 0;
 
     TTxType GetTxType() const override { return NHive::TXTYPE_SHRINK_POOL_REPLY; }
 
@@ -152,7 +156,6 @@ public:
     }
 
     bool Execute(TTransactionContext& txc, const TActorContext&) override {
-        SideEffects.Reset(Self->SelfId());
         if (Event->Get()->Record.GetStatus() != NKikimrProto::OK) {
             return true;
         }
@@ -183,13 +186,15 @@ public:
         if (domainInfo->AddShrinkingPool(poolName)) {
             db.Table<Schema::SubDomain>().Key(domainKey).Update<Schema::SubDomain::ShrinkingStoragePools>(domainInfo->ShrinkingPoolsString());
         }
-        Self->StartShrinkPool(poolName, SideEffects);
+        ShrinkRevision = storagePool.BeginShrink();
         return true;
     }
 
     void Complete(const TActorContext& ctx) override {
+        if (ShrinkRevision) {
+            Self->StartShrinkPool(Event->Get()->Record.GetStoragePool(), ShrinkRevision);
+        }
         ctx.Send(Self->ShrinkPoolInitiator, Event->Release(), 0, Event->Cookie);
-        SideEffects.Complete(ctx, Self->Requests);
     }
 };
 

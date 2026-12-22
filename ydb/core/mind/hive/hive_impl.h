@@ -810,7 +810,7 @@ protected:
 
     void SendToBSControllerPipe(TEvBlobStorage::TEvControllerSelectGroups* request);
     void SendToRootHivePipe(IEventBase* payload, bool track);
-    void SendToConsolePipe(IEventBase* payload, bool track);
+    TActorId GetOrCreatePipe(TActorId& client, ui64 tabletId);
     void RestartBSControllerPipe();
     void RestartRootHivePipe();
 
@@ -1438,11 +1438,11 @@ protected:
     void MakeScaleRecommendation();
 
     void StartShrinkPool(TStoragePoolInfo& pool);
-    void StartShrinkPool(const TString& poolName, TSideEffects& sideEffects);
+    void StartShrinkPool(const TString& poolName, ui64 revision);
     bool ReassignInactiveGroups(TStoragePoolInfo& pool);
     bool MoveDataInactiveGroups(TStoragePoolInfo& pool);
     void CheckRemainingHistory(TStoragePoolInfo& pool);
-    void CheckRemainingHistory(const TString& poolName, TVector<TStoragePoolInfo::THistoryEntry> cuts, TSideEffects& sideEffects);
+    void CheckRemainingHistory(TStoragePoolInfo& pool, TSideEffects& sideEffects);
 };
 
 } // NHive

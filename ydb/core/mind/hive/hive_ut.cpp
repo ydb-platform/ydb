@@ -19661,6 +19661,50 @@ Y_UNIT_TEST_SUITE(THiveTest) {
             runtime.GrabEdgeEventRethrow<TEvHive::TEvShrinkStoragePoolReply>(handle);
         }
         UNIT_ASSERT_GT(GetTabletTxCompleted(runtime, hiveTablet, "Hive/TxShrinkPoolReply"), 0);
+
+        // Deliver tenant Done after the root has executed the reply transaction but before its commit.
+        const auto rootActor = ResolveTablet(runtime, hiveTablet);
+        auto* root = dynamic_cast<NHive::THive*>(runtime.FindActor(rootActor));
+        UNIT_ASSERT(root);
+        TSet<ui32> reportedGroups;
+        bool sentDone = false;
+        TTestActorRuntimeBase::TEventFilter previousFilter;
+        previousFilter = runtime.SetEventFilter([&](TTestActorRuntimeBase& rt, TAutoPtr<IEventHandle>& ev) {
+            if (ev->Sender == rootActor && ev->Type == TEvHive::EvShrinkStoragePoolDone && ev->GetTypeRewrite() == TEvTabletPipe::EvSend) {
+                sentDone = true;
+                const auto& groups = ev->Get<TEvHive::TEvShrinkStoragePoolDone>()->Record.GetGroupsToRemove();
+                reportedGroups.insert(groups.begin(), groups.end());
+            }
+            return previousFilter(rt, ev);
+        });
+        Y_DEFER { runtime.SetEventFilter(std::move(previousFilter)); };
+
+        TBlockEvents<TEvTablet::TEvCommitResult> commits(runtime, [&](const auto& ev) { return ev->Get()->TabletID == hiveTablet; });
+        auto tenantReply = std::make_unique<TEvHive::TEvShrinkStoragePoolReply>();
+        tenantReply->Record.SetStatus(NKikimrProto::OK);
+        tenantReply->Record.SetStoragePool("def1");
+        tenantReply->Record.SetVersion(version);
+        tenantReply->Record.MutableSubDomain()->SetSchemeShard(TTestTxConfig::SchemeShard);
+        tenantReply->Record.MutableSubDomain()->SetPathId(1);
+        *tenantReply->Record.MutableGroupsToRemove() = groupsToRemove;
+        runtime.SendToPipe(hiveTablet, senderA, tenantReply.release(), 0, GetPipeConfigWithRetries());
+        runtime.WaitFor("root shrink reply awaiting commit", [&] {
+            return !commits.empty() && !root->GetStoragePool("def1").ShrinkHistoryInitialized;
+        }, TDuration::Seconds(30));
+
+        UNIT_ASSERT_VALUES_EQUAL(groupsToRemove.size(), 2);
+        const ui32 tenantGroup = groupsToRemove[0];
+        auto tenantDone = std::make_unique<TEvHive::TEvShrinkStoragePoolDone>();
+        tenantDone->Record.SetStoragePool("def1");
+        tenantDone->Record.AddGroupsToRemove(tenantGroup);
+        runtime.SendToPipe(hiveTablet, senderA, tenantDone.release(), 0, GetPipeConfigWithRetries());
+        runtime.WaitFor("root received early tenant Done", [&] {
+            return root->GetStoragePool("def1").TenantGroupsToRemove.has_value();
+        }, TDuration::Seconds(30));
+        UNIT_ASSERT(!sentDone);
+        commits.Stop().Unblock();
+        runtime.WaitFor("root notified Console", [&] { return sentDone; }, TDuration::Seconds(30));
+        UNIT_ASSERT_VALUES_EQUAL(reportedGroups, TSet<ui32>{tenantGroup});
     }
 
     void TestShrinkStoragePool(TTestBasicRuntime& runtime, bool& activeZone) {
@@ -19719,6 +19763,7 @@ Y_UNIT_TEST_SUITE(THiveTest) {
             }
         }
         auto pendingCuts = channelsByGroup;
+        THashMap<ui32, NKikimrTabletBase::TEvCutTabletHistory> heldCuts;
         bool allowLastCut = false;
         auto cutObserver = runtime.AddObserver<TEvTablet::TEvCutTabletHistory>([&](auto& ev) {
             const auto& cut = ev->Get()->Record;
@@ -19730,11 +19775,20 @@ Y_UNIT_TEST_SUITE(THiveTest) {
             auto& pending = it->second;
             const TTabletChannel channel{cut.GetTabletID(), cut.GetChannel()};
             if (!allowLastCut && pending.size() == 1 && pending.contains(channel)) {
-                ev.Reset(); // Withhold this cut, including retries, until Hive has processed the others.
+                heldCuts.try_emplace(cut.GetGroupID(), cut);
+                ev.Reset(); // Hold the final cut and suppress retries until it is released.
                 return;
             }
             pending.erase(channel);
         });
+
+        auto getChannelHistory = [](NHive::THive& hive, ui64 tabletId, ui32 channelId) -> const auto& {
+            const auto* tablet = hive.FindTablet(tabletId);
+            UNIT_ASSERT_C(tablet && tablet->TabletStorageInfo, "No storage info for tablet " << tabletId);
+            const auto* channel = tablet->TabletStorageInfo->ChannelInfo(channelId);
+            UNIT_ASSERT_C(channel, "No history for tablet " << tabletId << " channel " << channelId);
+            return channel->History;
+        };
 
         TSet<ui32> sentDoneGroups;
         TTestActorRuntimeBase::TEventFilter previousFilter;
@@ -19748,11 +19802,7 @@ Y_UNIT_TEST_SUITE(THiveTest) {
                 UNIT_ASSERT_VALUES_EQUAL(record.GroupsToRemoveSize(), 1);
                 const ui32 group = record.GetGroupsToRemove(0);
                 for (const auto& [tabletId, channelId] : channelsByGroup[group]) {
-                    const auto* tablet = hive->FindTablet(tabletId);
-                    UNIT_ASSERT_C(tablet && tablet->TabletStorageInfo, "No storage info for tablet " << tabletId);
-                    const auto* channel = tablet->TabletStorageInfo->ChannelInfo(channelId);
-                    UNIT_ASSERT_C(channel, "No history for tablet " << tabletId << " channel " << channelId);
-                    for (const auto& entry : channel->History) {
+                    for (const auto& entry : getChannelHistory(*hive, tabletId, channelId)) {
                         UNIT_ASSERT_VALUES_UNEQUAL_C(entry.GroupID, group,
                             "Hive sent ShrinkStoragePoolDone while tablet " << tabletId << " channel " << channelId
                             << " still referenced group " << group << " from generation " << entry.FromGeneration);
@@ -19857,27 +19907,33 @@ Y_UNIT_TEST_SUITE(THiveTest) {
                 UNIT_ASSERT_C(attempt < 10, "Hive did not reach the last outstanding history cut");
                 sendCuts();
                 const auto& pending = pendingCuts[group];
-                if (pending.size() == 1 && channelsReferencingGroup() == pending) {
+                if (pending.size() == 1 && heldCuts.contains(group) && channelsReferencingGroup() == pending) {
                     break;
                 }
             }
-            UNIT_ASSERT(!done);
-            TBlockEvents<TEvTablet::TEvCommitResult> commitResults(runtime, [&](const auto& ev) {
-                return ev->Get()->TabletID == hiveTablet && pendingCuts[group].empty();
+            // Keep the same Hive and executor alive through the cut and its commit acknowledgement.
+            activeZone = false;
+            const auto liveHiveId = ResolveTablet(runtime, hiveTablet);
+            auto* hive = dynamic_cast<NHive::THive*>(runtime.FindActor(liveHiveId));
+            UNIT_ASSERT(hive);
+            const auto& cut = heldCuts.at(group);
+            auto hasHeldEntry = [&] {
+                const auto& history = getChannelHistory(*hive, cut.GetTabletID(), cut.GetChannel());
+                return std::ranges::any_of(history, [&](const auto& entry) {
+                    return entry.GroupID == group && entry.FromGeneration == cut.GetFromGeneration();
+                });
+            };
+            UNIT_ASSERT_C(hasHeldEntry(), "Final cut entry is missing before release: " << cut.ShortDebugString());
+            TBlockEvents<TEvTablet::TEvCommitResult> commitResults(runtime, [executorId = hive->ExecutorID()](const auto& ev) {
+                return ev->GetRecipientRewrite() == executorId;
             });
             allowLastCut = true;
-            for (int attempt = 0; !pendingCuts[group].empty(); ++attempt) {
-                UNIT_ASSERT_C(attempt < 10, "Hive did not receive the last history cut");
-                sendCuts();
-            }
-            runtime.WaitFor("Hive commit acknowledgement after the last history cut", [&] {
-                return !commitResults.empty() || !sentDoneGroups.empty();
+            runtime.SendToPipe(hiveTablet, senderA, new TEvTablet::TEvCutTabletHistory(cut), 0, GetPipeConfigWithRetries());
+            runtime.WaitFor("final history entry cut with Hive commit acknowledgements blocked", [&] {
+                return !hasHeldEntry() && !commitResults.empty();
             }, TDuration::Seconds(30));
-            UNIT_ASSERT_C(sentDoneGroups.empty(), "Hive sent ShrinkStoragePoolDone before the last history cut was acknowledged");
+            UNIT_ASSERT_C(sentDoneGroups.empty(), "Hive sent ShrinkStoragePoolDone before committing " << cut.ShortDebugString());
             commitResults.Stop().Unblock();
-        }
-        for (int attempt = 0; attempt < 10 && !done; ++attempt) {
-            sendCuts();
         }
         runtime.WaitFor("ShrinkStoragePoolDone after all history cuts", [&] { return done; }, TDuration::Minutes(2));
         UNIT_ASSERT_VALUES_EQUAL(receivedMoves, expectedMoves);

@@ -79,6 +79,14 @@ struct TStoragePoolInfo {
     ui64 ConsoleVersion = 0;
     THashSet<THistoryEntry, THistoryHash> RemainingHistory;
     bool NeedShrinkFromTenant = false;
+    std::optional<std::unordered_set<TStorageGroupId>> TenantGroupsToRemove;
+    ui64 ShrinkRevision = 0;
+    bool ShrinkHistoryInitialized = false;
+
+    ui64 BeginShrink() {
+        ShrinkHistoryInitialized = false;
+        return ++ShrinkRevision;
+    }
     TEvHive::TEvShrinkStoragePool::TPtr ShrinkRequest;
 
     TStoragePoolInfo(const TString& name, THiveSharedSettings* hive);

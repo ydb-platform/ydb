@@ -10,6 +10,7 @@ class TTxDeleteTabletResult : public TTransactionBase<THive> {
     TEvTabletBase::TEvDeleteTabletResult::TPtr Result;
     TTabletId TabletId;
     TSideEffects SideEffects;
+    THashMap<TString, TVector<TStoragePoolInfo::THistoryEntry>> CutsByPool;
     bool Success;
 
 public:
@@ -34,20 +35,16 @@ public:
             if (msg->Status == NKikimrProto::OK) {
                 NIceDb::TNiceDb db(txc.DB);
                 db.Table<Schema::Metrics>().Key(tablet->Id, 0).Delete();
-                THashMap<TString, TVector<TStoragePoolInfo::THistoryEntry>> cutsByPool;
                 for (const TTabletChannelInfo& channelInfo : tablet->TabletStorageInfo->Channels) {
                     auto& pool = Self->GetStoragePool(channelInfo.StoragePool);
                     for (const TTabletChannelInfo::THistoryEntry& historyInfo : channelInfo.History) {
                         const TStoragePoolInfo::THistoryEntry entry{TabletId, channelInfo.Channel, historyInfo.FromGeneration};
                         if (pool.RemainingHistory.contains(entry)) {
-                            cutsByPool[pool.Name].push_back(entry);
+                            CutsByPool[pool.Name].push_back(entry);
                         }
                         db.Table<Schema::TabletChannelGen>().Key(tablet->Id, channelInfo.Channel, historyInfo.FromGeneration).Delete();
                     }
                     db.Table<Schema::TabletChannel>().Key(tablet->Id, channelInfo.Channel).Delete();
-                }
-                for (auto& [poolName, cuts] : cutsByPool) {
-                    Self->CheckRemainingHistory(poolName, std::move(cuts), SideEffects);
                 }
                 for (TFollowerTabletInfo& follower : tablet->Followers) {
                     auto fullTabletId = follower.GetFullTabletId();
@@ -102,6 +99,14 @@ public:
             }
             Self->UpdateCounterDeleteTabletQueueSize();
             Self->UpdateCounterTabletsDeleting();
+        }
+        for (const auto& [name, cuts] : CutsByPool) {
+            if (auto* pool = Self->FindStoragePool(name)) {
+                for (const auto& cut : cuts) {
+                    pool->RemainingHistory.erase(cut);
+                }
+                Self->CheckRemainingHistory(*pool, SideEffects);
+            }
         }
         SideEffects.Complete(ctx, Self->Requests);
     }

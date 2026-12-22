@@ -5,6 +5,7 @@
 #include <ydb/core/protos/labeled_counters.pb.h>
 
 #include <util/generic/hash.h>
+#include <util/generic/hash_set.h>
 
 namespace NKikimr {
 namespace NSysView {
@@ -25,6 +26,21 @@ public:
         ByTabletType.clear();
         ByGRpcRequest.clear();
         ByGroupName.clear();
+    }
+
+    void RemoveLabeledCounters(const THashSet<TString>& groupNames) {
+        auto* groups = ProtoCounters.MutableLabeledCounters();
+        for (int i = 0; i < groups->size();) {
+            const auto& name = groups->Get(i).GetAggregatedPerTablets().GetGroup();
+            if (!groupNames.contains(name)) {
+                ++i;
+                continue;
+            }
+            ByGroupName.erase(name);
+            // Swap message pointers: the index entries for retained groups stay valid.
+            groups->SwapElements(i, groups->size() - 1);
+            groups->RemoveLast();
+        }
     }
 
     void Swap(TDbServiceCounters& other) {

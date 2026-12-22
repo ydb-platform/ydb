@@ -1,9 +1,11 @@
 #include "common.h"
 
+#include <ydb/core/base/feature_flags_service.h>
 #include <ydb/core/base/metadata.h>
 #include <ydb/core/base/path.h>
 #include <ydb/core/base/tablet_pipe.h>
 #include <ydb/core/kqp/common/events/events.h>
+#include <ydb/core/kqp/common/events/script_executions.h>
 #include <ydb/core/kqp/gateway/behaviour/streaming_query/common/utils.h>
 #include <ydb/core/kqp/gateway/behaviour/streaming_query/object.h>
 #include <ydb/core/kqp/script_executions/common/kqp_script_executions.h>
@@ -2076,6 +2078,100 @@ Y_UNIT_TEST_SUITE(KqpStreamingOperationContinuation) {
         UNIT_ASSERT(failedState.GetStatus() == NKikimrKqp::TStreamingQueryState::STATUS_STOPPED);
         UNIT_ASSERT(!failedState.HasCurrentExecutionId());
         f.Exec("DROP STREAMING QUERY ContinuedQuery;");
+        f.CheckDropped();
+    }
+
+    Y_UNIT_TEST(RecoversAfterLosingAccessToStreamingScriptExecution) {
+        TContinuationTest f(/* initializeMetadata */ false);
+        f.Runtime.SetFastSimulatedTime(false);
+        f.Exec(f.CreateQuery());
+        auto denied = f.Runtime.AddObserver<TEvGetScriptExecutionOperation>([&](auto& ev) {
+            f.Runtime.Send(new IEventHandle(ev->Sender, ev->Recipient,
+                new TEvGetScriptExecutionOperationResponse(Ydb::StatusIds::UNAUTHORIZED, { NYql::TIssue("Script lookup denied") }),
+                /* flags */ 0, ev->Cookie));
+            ev.Reset();
+        });
+        const auto result = f.Runtime.WaitFuture(f.Start("ALTER STREAMING QUERY ContinuedQuery SET (RUN = TRUE)"), TDuration::Seconds(60));
+        UNIT_ASSERT(!result.IsSuccess());
+        UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "Script lookup denied");
+        denied.Remove();
+
+        const auto state = f.CheckRow();
+        UNIT_ASSERT_C(state.GetStatus() == NKikimrKqp::TStreamingQueryState::STATUS_STARTING, state.DebugString());
+        UNIT_ASSERT(state.HasCurrentExecutionId());
+        f.Exec("ALTER STREAMING QUERY ContinuedQuery SET (RUN = FALSE)");
+        const auto stopped = f.CheckRow();
+        UNIT_ASSERT(!stopped.HasCurrentExecutionId());
+        UNIT_ASSERT_VALUES_EQUAL(stopped.PreviousExecutionIdsSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(stopped.GetPreviousExecutionIds(0), state.GetCurrentExecutionId());
+        f.Exec("DROP STREAMING QUERY ContinuedQuery");
+        f.CheckDropped();
+    }
+
+    Y_UNIT_TEST(ClearsMissingStreamingScriptExecution) {
+        TContinuationTest f(/* initializeMetadata */ false);
+        f.Runtime.SetFastSimulatedTime(false);
+        f.Exec(f.CreateQuery());
+        auto acknowledgeWithoutCreating = f.Runtime.AddObserver<TEvKqp::TEvScriptRequest>([&](auto& ev) {
+            const auto& id = ev->Get()->ExecutionId.value();
+            f.Runtime.Send(new IEventHandle(
+                ev->Sender, ev->Recipient, new TEvKqp::TEvScriptResponse(ScriptExecutionOperationFromExecutionId(id), id,
+                                               Ydb::Query::EXEC_STATUS_STARTING, Ydb::Query::EXEC_MODE_EXECUTE), /* flags */ 0, ev->Cookie));
+            ev.Reset();
+        });
+        const auto result = f.Runtime.WaitFuture(f.Start("ALTER STREAMING QUERY ContinuedQuery SET (RUN = TRUE)"), TDuration::Seconds(60));
+        UNIT_ASSERT(!result.IsSuccess());
+        UNIT_ASSERT_STRING_CONTAINS(result.GetIssues().ToString(), "Script execution operation not found");
+        acknowledgeWithoutCreating.Remove();
+
+        const auto state = f.CheckRow();
+        UNIT_ASSERT_C(state.GetStatus() == NKikimrKqp::TStreamingQueryState::STATUS_STOPPED, state.DebugString());
+        UNIT_ASSERT(!state.HasCurrentExecutionId());
+        f.Exec("DROP STREAMING QUERY ContinuedQuery");
+        f.CheckDropped();
+    }
+
+    Y_UNIT_TEST(StopsExistingStreamingQueryDuringSecureScriptMigration) {
+        TContinuationTest f(/* initializeMetadata */ false);
+        f.Runtime.SetFastSimulatedTime(false);
+        const auto setSecure = [&](bool secure) {
+            f.Runtime.GetAppData().FeatureFlags.SetEnableSecureScriptExecutions(secure);
+            f.Runtime.Send(MakeKqpProxyID(f.Runtime.GetNodeId()), f.Runtime.AllocateEdgeActor(), new TEvFeatureFlags::TEvChanged());
+        };
+        setSecure(false);
+        f.Exec(f.CreateQuery());
+        f.Exec("ALTER STREAMING QUERY ContinuedQuery SET (RUN = TRUE)");
+        const auto executionId = f.CheckRow().GetCurrentExecutionId();
+        UNIT_ASSERT(executionId);
+
+        TBlockEvents<TEvTxUserProxy::TEvProposeTransaction> migration(f.Runtime, [](const auto& ev) {
+            const auto& scheme = ev->Get()->Record.GetTransaction().GetModifyScheme();
+            return scheme.GetOperationType() == NKikimrSchemeOp::ESchemeOpModifyACL && scheme.GetModifyACL().GetName() == "script_executions";
+        });
+        setSecure(true);
+        f.WaitFor("script table ACL update in flight", [&] {
+            return !migration.empty();
+        });
+
+        bool cancelRequested = false;
+        auto cancelObserver = f.Runtime.AddObserver<TEvCancelScriptExecutionOperation>([&](const auto&) {
+            cancelRequested = true;
+        });
+        auto stop = f.Start("ALTER STREAMING QUERY ContinuedQuery SET (RUN = FALSE)");
+        f.WaitFor("cancellation submitted during migration", [&] {
+            return cancelRequested;
+        });
+        UNIT_ASSERT(!stop.HasValue());
+        migration.Unblock().Stop();
+
+        const auto result = f.Runtime.WaitFuture(stop, TDuration::Seconds(60));
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        const auto state = f.CheckRow();
+        UNIT_ASSERT_C(state.GetStatus() == NKikimrKqp::TStreamingQueryState::STATUS_STOPPED, state.DebugString());
+        UNIT_ASSERT(!state.HasCurrentExecutionId());
+        UNIT_ASSERT_VALUES_EQUAL(state.PreviousExecutionIdsSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(state.GetPreviousExecutionIds(0), executionId);
+        f.Exec("DROP STREAMING QUERY ContinuedQuery");
         f.CheckDropped();
     }
 

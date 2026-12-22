@@ -57,6 +57,7 @@ SRCS(
     rpc_rate_limiter_api.cpp
     rpc_read_columns.cpp
     rpc_read_rows.cpp
+    rpc_read_secret.cpp
     rpc_read_table.cpp
     rpc_remove_directory.cpp
     rpc_rename_tables.cpp
@@ -197,6 +198,7 @@ PEERDIR(
     ydb/core/discovery
     ydb/core/engine
     ydb/core/formats
+    ydb/core/fq/libs/audit
     ydb/core/fq/libs/control_plane_proxy/events
     ydb/core/fq/libs/events
     ydb/core/grpc_services/base
@@ -207,19 +209,23 @@ PEERDIR(
     ydb/core/health_check
     ydb/core/io_formats/ydb_dump
     ydb/core/kesus/tablet
-    ydb/core/kqp/common
     ydb/core/kqp/common/events
-    ydb/core/kqp/opt
+    ydb/core/kqp/common/simple
+    ydb/core/kqp/common/stats
+    ydb/core/kqp/executer_actor/shards_resolver
+    ydb/core/kqp/query_plan
     ydb/core/kqp/script_executions/common
     ydb/core/local_indexes/bloom
     ydb/core/persqueue/deferred_publish
     ydb/core/protos
+    ydb/core/quoter/public
     ydb/core/scheme
+    ydb/core/scheme/mkql
     ydb/core/security
     ydb/core/security/ldap_auth_provider
     ydb/core/security/sasl
     ydb/core/statistics
-    ydb/core/sys_view
+    ydb/core/sys_view/scan_factory
     ydb/core/tx
     ydb/core/tx/data_events
     ydb/core/tx/datashard
@@ -235,6 +241,7 @@ PEERDIR(
     ydb/library/protobuf_printer
     ydb/library/services
     ydb/library/yaml_config
+    ydb/library/yaml_json
     ydb/public/api/grpc/draft
     ydb/public/api/protos
     ydb/public/lib/fq
@@ -275,12 +282,12 @@ RECURSE(
     local_grpc
     local_rpc
     tablet
-    ydb_over_fq
 )
 
 RECURSE_FOR_TESTS(
     grpc_request_check_actor_ut
     grpc_request_tracing_ut
     ut
+    ut_cms
     ut_read_rows_bench
 )

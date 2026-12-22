@@ -3,6 +3,7 @@
 #include "schemeshard__operation_part.h"
 #include "schemeshard_impl.h"
 
+#include <ydb/core/base/auth.h>
 #include <ydb/core/mind/hive/hive.h>
 #include <ydb/core/tx/replication/controller/public_events.h>
 #include <ydb/core/util/proto_duration.h>
@@ -21,8 +22,24 @@ namespace {
 struct IStrategy {
     virtual TPathElement::EPathType GetPathType() const = 0;
     virtual bool Validate(TProposeResponse& result, const NKikimrSchemeOp::TReplicationDescription& desc, const TOperationContext& context) const = 0;
+    virtual bool ValidateNewPath(TProposeResponse& result, const NKikimrSchemeOp::TReplicationDescription& desc) const = 0;
     virtual void Proccess(NKikimrReplication::TReplicationConfig& config, const TString& owner) const = 0;
 };
+
+// Root kinds are not checked here: the source is another cluster, the controller checks them.
+bool QualifiesForSchemaSync(const NKikimrReplication::TReplicationConfig& config) {
+    using TConfig = NKikimrReplication::TReplicationConfig;
+    const auto& flags = AppData()->FeatureFlags;
+    const auto bootstrap = config.GetBootstrap();
+    return flags.GetEnableAsyncReplicationSchemaSync()
+        && flags.GetEnableAsyncReplicationSchemaChanges()
+        && config.GetConsistencySettings().HasRow()
+        && config.GetInitialScan()
+        && (bootstrap == TConfig::BOOTSTRAP_MODE_UNSPECIFIED || bootstrap == TConfig::BOOTSTRAP_MODE_SCAN)
+        && !config.GetSrcConnectionParams().GetEndpoint().empty()
+        && config.HasSpecific()
+        && config.GetSpecific().TargetsSize() > 0;
+}
 
 struct TReplicationStrategy : public IStrategy {
     TPathElement::EPathType GetPathType() const override {
@@ -65,6 +82,15 @@ struct TReplicationStrategy : public IStrategy {
                 result.SetError(NKikimrScheme::StatusInvalidParameter, "Availability period is not set");
                 return true;
             }
+        }
+
+        return false;
+    }
+
+    bool ValidateNewPath(TProposeResponse& result, const NKikimrSchemeOp::TReplicationDescription& desc) const override {
+        if (desc.GetConfig().GetConsistencySettings().HasGlobal() && !AppData()->FeatureFlags.GetEnableCdcKeyRangePartitioning()) {
+            result.SetError(NKikimrScheme::StatusPreconditionFailed, "Asynchronous replication with GLOBAL consistency level is disabled (EnableCdcKeyRangePartitioning)");
+            return true;
         }
 
         return false;
@@ -137,6 +163,10 @@ struct TTransferStrategy : public IStrategy {
             return true;
         }
 
+        return false;
+    }
+
+    bool ValidateNewPath(TProposeResponse&, const NKikimrSchemeOp::TReplicationDescription&) const override {
         return false;
     }
 
@@ -471,6 +501,10 @@ public:
             }
         }
 
+        if (Strategy->ValidateNewPath(*result, desc)) {
+            return result;
+        }
+
         TString errStr;
         if (!context.SS->CheckApplyIf(Transaction, errStr)) {
             result->SetError(NKikimrScheme::StatusPreconditionFailed, errStr);
@@ -485,9 +519,51 @@ public:
         }
 
         const auto& connectionParams = desc.GetConfig().GetSrcConnectionParams();
+        if (desc.GetConfig().HasConsumerName()) {
+            if (desc.GetConfig().GetConsumerName().empty()) {
+                result->SetError(NKikimrScheme::StatusInvalidParameter, "CONSUMER must not be empty");
+                return result;
+            }
+            if (desc.GetConfig().HasTransferSpecific()) {
+                result->SetError(NKikimrScheme::StatusInvalidParameter,
+                    "CONSUMER is not supported for transfers; use the transfer's CONSUMER option");
+                return result;
+            }
+        }
         if (connectionParams.HasCaCert() && !connectionParams.GetEnableSsl()) {
             result->SetError(NKikimrScheme::StatusInvalidParameter, "CA_CERT has no effect in non-secure mode");
             return result;
+        }
+
+        // Validated before MaterializeLeaf, which would leave a refused path behind.
+        if (desc.GetConfig().HasBootstrap()) {
+            if (desc.GetConfig().HasTransferSpecific()) {
+                result->SetError(NKikimrScheme::StatusInvalidParameter,
+                    "BOOTSTRAP is not supported for a transfer");
+                return result;
+            }
+            const auto bootstrap = desc.GetConfig().GetBootstrap();
+            const bool scans = bootstrap == NKikimrReplication::TReplicationConfig::BOOTSTRAP_MODE_SCAN;
+            const bool switchover = bootstrap == NKikimrReplication::TReplicationConfig::BOOTSTRAP_MODE_SWITCHOVER;
+
+            // BOOTSTRAP names what INITIAL_SCAN only implied. Both may be given, but not with
+            // contradictory meanings.
+            if (desc.GetConfig().HasInitialScan() && desc.GetConfig().GetInitialScan() != scans) {
+                result->SetError(NKikimrScheme::StatusInvalidParameter,
+                    "BOOTSTRAP and INITIAL_SCAN contradict each other");
+                return result;
+            }
+            // A switchover demotes tables the replication did not create, bypassing every
+            // protection a replica table has, so it needs a real cluster administrator. "All
+            // users are admins by default" does not count, as for an index implementation
+            // table alter.
+            const bool clusterAdmin = IsAdministrator(AppData(), context.UserToken.Get())
+                && !AppData()->AdministrationAllowedSIDs.empty();
+            if (switchover && !clusterAdmin) {
+                result->SetError(NKikimrScheme::StatusAccessDenied,
+                    "BOOTSTRAP = 'SWITCHOVER' requires a cluster administrator");
+                return result;
+            }
         }
 
         path.MaterializeLeaf(owner);
@@ -510,12 +586,31 @@ public:
 
         Strategy->Proccess(*desc.MutableConfig(), owner);
 
+        if (desc.GetConfig().HasBootstrap()) {
+            desc.MutableConfig()->SetInitialScan(
+                desc.GetConfig().GetBootstrap() == NKikimrReplication::TReplicationConfig::BOOTSTRAP_MODE_SCAN);
+        }
+
         if (desc.GetConfig().HasTransferSpecific()) {
             desc.MutableConfig()->ClearInitialScan();
         } else if (!desc.GetConfig().HasInitialScan()) {
             desc.MutableConfig()->SetInitialScan(AppData()->ReplicationConfig.GetInitialScan());
         }
-        if (desc.GetConfig().GetInitialScan()) {
+        if (QualifiesForSchemaSync(desc.GetConfig())) {
+            auto& schemaSync = *desc.MutableConfig()->MutableSchemaSync();
+            schemaSync.SetEnabled(true);
+            if (AppData()->FeatureFlags.GetEnableTopicReplication()) {
+                schemaSync.SetFollowTopics(true);
+            } else {
+                schemaSync.ClearFollowTopics();
+            }
+        } else {
+            desc.MutableConfig()->ClearSchemaSync();
+        }
+        // A switchover has nothing to wait for: its destination tables already hold the data.
+        const bool startsWorking = desc.GetConfig().GetInitialScan()
+            || desc.GetConfig().GetBootstrap() == NKikimrReplication::TReplicationConfig::BOOTSTRAP_MODE_SWITCHOVER;
+        if (startsWorking) {
             desc.MutableState()->MutableStandBy();
         } else {
             desc.MutableState()->MutablePaused();

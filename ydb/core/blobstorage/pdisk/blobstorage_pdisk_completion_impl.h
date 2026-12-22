@@ -7,6 +7,7 @@
 #include "blobstorage_pdisk_util_signal_event.h"
 
 #include <ydb/core/blobstorage/lwtrace_probes/blobstorage_probes.h>
+#include <ydb/library/actors/core/event_bundle.h>
 
 #include <library/cpp/containers/stack_vector/stack_vec.h>
 
@@ -25,28 +26,21 @@ class TPDisk;
 class TCompletionEventSender : public TCompletionAction {
     TPDisk *PDisk;
     const TActorId Recipient;
-    THolder<IEventBase> Event;
+    std::unique_ptr<IEventBase> Event;
     ::NMonitoring::TDynamicCounters::TCounterPtr Counter;
 
 public:
-    THolder<TRequestBase> Req;
+    std::unique_ptr<TRequestBase> Req;
 
-    TCompletionEventSender(TPDisk *pDisk, const TActorId &recipient, IEventBase *event,
-            ::NMonitoring::TDynamicCounters::TCounterPtr &counter)
+    TCompletionEventSender(TPDisk *pDisk, const TActorId &recipient, std::unique_ptr<IEventBase> event,
+            ::NMonitoring::TDynamicCounters::TCounterPtr counter = nullptr)
         : PDisk(pDisk)
         , Recipient(recipient)
-        , Event(event)
-        , Counter(counter)
+        , Event(std::move(event))
+        , Counter(std::move(counter))
     {}
 
-    TCompletionEventSender(TPDisk *pDisk, const TActorId &recipient, IEventBase *event)
-        : PDisk(pDisk)
-        , Recipient(recipient)
-        , Event(event)
-        , Counter(nullptr)
-    {}
-
-    TCompletionEventSender(TPDisk *pDisk, THolder<TRequestBase> req)
+    TCompletionEventSender(TPDisk *pDisk, std::unique_ptr<TRequestBase> req)
         : PDisk(pDisk)
         , Counter(nullptr)
         , Req(std::move(req))
@@ -67,7 +61,7 @@ public:
 
 class TCompletionChunkWrite : public TCompletionAction {
     const TActorId Recipient;
-    THolder<TEvChunkWriteResult> Event;
+    std::unique_ptr<TEvChunkWriteResult> Event;
     TPDiskMon *Mon;
     ui32 PDiskId;
     NHPTimer::STime StartTime;
@@ -81,11 +75,11 @@ public:
     TEvChunkWrite::TPartsPtr Parts;
     std::optional<TAlignedData> Buffer;
 
-    TCompletionChunkWrite(const TActorId &recipient, TEvChunkWriteResult *event,
+    TCompletionChunkWrite(const TActorId &recipient, std::unique_ptr<TEvChunkWriteResult> event,
             TPDiskMon *mon, ui32 pdiskId, NHPTimer::STime startTime, size_t sizeBytes,
             ui8 priorityClass, std::function<void()> onDestroy, TReqId reqId, NWilson::TSpan&& span)
         : Recipient(recipient)
-        , Event(event)
+        , Event(std::move(event))
         , Mon(mon)
         , PDiskId(pdiskId)
         , StartTime(startTime)
@@ -161,7 +155,7 @@ public:
         }
         LWTRACK(PDiskChunkResponseTime, Orbit, PDiskId, ReqId.Id, PriorityClass, responseTimeMs, SizeBytes);
         Event->Orbit = std::move(Orbit);
-        actorSystem->Send(Recipient, Event.Release());
+        actorSystem->Send(Recipient, Event.release());
         if (Mon) {
             Mon->GetWriteCounter(PriorityClass)->CountResponse();
         }
@@ -171,8 +165,49 @@ public:
     void Release(TActorSystem *actorSystem) override {
         Event->Status = NKikimrProto::CORRUPTED;
         Event->ErrorReason = ErrorReason;
-        actorSystem->Send(Recipient, Event.Release());
+        actorSystem->Send(Recipient, Event.release());
         Span.EndError(ErrorReason);
+        delete this;
+    }
+};
+
+// One piece of a PreformattedSectors write. The write's own completion runs when the last piece is done, as a
+// failure if any piece failed. A piece dropped unsent (TChunkWrite::AbortPiece, when the PDisk stops) counts as a
+// failed one, so the write is always answered exactly once.
+class TCompletionChunkWritePreformattedPiece : public TCompletionAction {
+    TIntrusivePtr<TChunkWrite> Write;
+
+public:
+    TCompletionChunkWritePreformattedPiece(TChunkWrite *write)
+        : Write(write)
+    {
+        TCompletionAction::ShouldBeExecutedInCompletionThread = false; // as TCompletionChunkWrite
+    }
+
+    void Exec(TActorSystem *actorSystem) override {
+        Done(actorSystem, false);
+    }
+
+    void Release(TActorSystem *actorSystem) override {
+        Done(actorSystem, true);
+    }
+
+private:
+    void Done(TActorSystem *actorSystem, bool failed) {
+        if (failed) {
+            Write->PreformattedPieceFailed.store(true);
+        }
+        if (Write->PreformattedPiecesInFlight.fetch_sub(1) == 1) {
+            TCompletionChunkWrite *completion = Write->Completion.release();
+            if (Write->PreformattedPieceFailed.load()) {
+                completion->ErrorReason = failed && !ErrorReason.empty()
+                    ? ErrorReason
+                    : TString("a piece of the preformatted write failed");
+                completion->Release(actorSystem);
+            } else {
+                completion->Exec(actorSystem);
+            }
+        }
         delete this;
     }
 };
@@ -473,9 +508,9 @@ public:
 
     void Exec(TActorSystem *actorSystem) override {
         auto ev = Result != EIoResult::Ok
-            ? std::make_unique<TEvChunkReadRawResult>(NKikimrProto::ERROR, "I/O error")
-            : std::make_unique<TEvChunkReadRawResult>(std::move(Buffer));
-        actorSystem->Send(new IEventHandle(Sender, {}, ev.release(), 0, Cookie));
+            ? MakeBundled<TEvChunkReadRawResult>({.Recipient = Sender, .Cookie = Cookie}, NKikimrProto::ERROR, "I/O error")
+            : MakeBundled<TEvChunkReadRawResult>({.Recipient = Sender, .Cookie = Cookie}, std::move(Buffer));
+        actorSystem->Send(std::move(ev));
         Release(actorSystem);
     }
 
@@ -510,10 +545,10 @@ public:
     }
 
     void Exec(TActorSystem *actorSystem) override {
-        auto ev = Result != EIoResult::Ok
-            ? std::make_unique<TEvChunkWriteRawResult>(NKikimrProto::ERROR, "I/O error")
-            : std::make_unique<TEvChunkWriteRawResult>(NKikimrProto::OK, TString());
-        actorSystem->Send(new IEventHandle(Sender, {}, ev.release(), 0, Cookie));
+        const bool ok = Result == EIoResult::Ok;
+        auto ev = MakeBundled<TEvChunkWriteRawResult>({.Recipient = Sender, .Cookie = Cookie},
+            ok ? NKikimrProto::OK : NKikimrProto::ERROR, ok ? TString() : TString("I/O error"));
+        actorSystem->Send(std::move(ev));
         Release(actorSystem);
     }
 

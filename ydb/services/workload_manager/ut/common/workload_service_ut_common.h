@@ -184,8 +184,10 @@ struct TSampleQueries {
     template <typename TResult>
     static void CheckNotFound(const TResult& result, const TString& poolId) {
         UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), NYdb::EStatus::NOT_FOUND, result.GetIssues().ToString());
-        UNIT_ASSERT_STRING_CONTAINS(
-            result.GetIssues().ToString(), TStringBuilder() << "Resource pool " << poolId << " not found or you don't have access permissions");
+        const auto& issues = result.GetIssues();
+        UNIT_ASSERT_VALUES_EQUAL_C(issues.Size(), 1, issues.ToString());
+        UNIT_ASSERT_VALUES_EQUAL(TString(issues.begin()->GetMessage()),
+            TStringBuilder() << "Resource pool \"" << poolId << "\" does not exist or you do not have permission to describe it.");
     }
 
     struct TSelect42 {

@@ -9,4 +9,6 @@ PEERDIR(
     yql/essentials/core/histogram/test_support
 )
 
+INCLUDE(${ARCADIA_ROOT}/yql/essentials/benchmark_common.inc)
+
 END()

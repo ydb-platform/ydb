@@ -1,3 +1,8 @@
+#if defined(__APPLE__) && !defined(_DARWIN_UNLIMITED_SELECT)
+    // Allow select() to use dynamically sized descriptor sets for high-numbered FIFO descriptors.
+    #define _DARWIN_UNLIMITED_SELECT
+#endif
+
 #include "connection.h"
 #include "packet_connection.h"
 #include "private.h"
@@ -19,6 +24,12 @@
 #include <errno.h>
 
 #include <sys/stat.h>
+
+#ifdef _darwin_
+    #include <sys/select.h>
+
+    #include <vector>
+#endif
 
 #ifdef _linux_
     #include <sys/ioctl.h>
@@ -54,6 +65,13 @@ using namespace NConcurrency;
 ////////////////////////////////////////////////////////////////////////////////
 
 constinit const auto Logger = NetLogger;
+
+#ifdef _darwin_
+// Missed FIFO notifications add about one polling period to read/EOF detection.
+// 100 ms trades that fallback latency for at most ten wakeups per second per pending read;
+// normal poller notifications still trigger IO immediately.
+constexpr auto PipeReadPollPeriod = TDuration::MilliSeconds(100);
+#endif
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -865,6 +883,9 @@ public:
 
             TDelayedExecutor::CancelAndClear(WriteTimeoutCookie_);
             TDelayedExecutor::CancelAndClear(ReadTimeoutCookie_);
+#ifdef _darwin_
+            TDelayedExecutor::CancelAndClear(ReadPollCookie_);
+#endif
 
             if (SynchronousIOCount_ > 0) {
                 return;
@@ -1114,6 +1135,9 @@ protected:
         , Poller_(std::move(poller))
         , UseDeliveryFence_(useDeliveryFence)
         , PipePath_(std::move(filePath))
+#ifdef _darwin_
+        , IsPipe_(true)
+#endif
     { }
 
     TFDConnectionImpl(
@@ -1133,6 +1157,9 @@ protected:
         , LocalAddress_(localAddress)
         , RemoteAddress_(remoteAddress)
         , Poller_(std::move(poller))
+#ifdef _darwin_
+        , IsPipe_(false)
+#endif
     { }
 
     ~TFDConnectionImpl()
@@ -1268,6 +1295,12 @@ private:
 
     TDelayedExecutorCookie ReadTimeoutCookie_;
     TDelayedExecutorCookie WriteTimeoutCookie_;
+#ifdef _darwin_
+    const bool IsPipe_;
+    // Accessed only while the read direction is running.
+    bool PipeReadStarted_ = false;
+    TDelayedExecutorCookie ReadPollCookie_;
+#endif
 
     static NLogging::TLogger MakeLogger(TConnectionId id, const std::string& endpoint)
     {
@@ -1338,10 +1371,15 @@ private:
 
                 direction->Pending |= forcefullyConsiderPending;
 
-                // Start operation only if this direction already has pending
-                // event otherwise reading from FIFO before opening by writer
-                // will return EOF immediately.
+                // Normally wait for an event to avoid reading EOF before a FIFO writer opens.
                 needRetry = direction->Pending;
+#ifdef _darwin_
+                if (direction->Direction == EDirection::Read && IsPipe_) {
+                    // PerformIO checks FIFO readiness before attempting the first read.
+                    direction->Pending = true;
+                    needRetry = true;
+                }
+#endif
             }
         }
 
@@ -1378,7 +1416,7 @@ private:
             direction->Running = true;
         }
 
-        auto result = direction->Operation->PerformIO(FD_.Get());
+        auto result = PerformIO(*direction);
         if (result.IsOK()) {
             direction->BytesTransferred += result.Value().ByteCount;
         } else {
@@ -1435,6 +1473,13 @@ private:
             if (needRearm) {
                 YT_VERIFY(!needRetry && !needUnregister);
                 Arm(EPollControl::BacklogEmpty);
+#ifdef _darwin_
+                if (direction->Direction == EDirection::Read && IsPipe_ && !ReadPollCookie_) {
+                    ReadPollCookie_ = TDelayedExecutor::Submit(
+                        BIND(&TFDConnectionImpl::PollPipeRead, MakeWeak(this)),
+                        PipeReadPollPeriod);
+                }
+#endif
             }
         }
 
@@ -1450,6 +1495,60 @@ private:
             YT_UNUSED_FUTURE(Poller_->Unregister(this));
         }
     }
+
+    TErrorOr<TIOResult> PerformIO(const TIODirection& direction)
+    {
+#ifdef _darwin_
+        if (direction.Direction == EDirection::Read && IsPipe_ && !PipeReadStarted_) {
+            // kqueue can miss EOF when a FIFO writer closes without writing. select() detects it,
+            // but unlike read() does not report readiness before the first writer opens the FIFO.
+            // Once readiness has been observed, normal reads can distinguish EAGAIN from EOF;
+            // do not gate later reads on select(), since reading EOF clears its readiness indication.
+            auto readable = CheckPipeReadable();
+            if (!readable.IsOK()) {
+                return TError(std::move(readable));
+            }
+            if (!readable.Value()) {
+                return TIOResult{.Retry = true, .ByteCount = 0};
+            }
+            PipeReadStarted_ = true;
+        }
+#endif
+        return direction.Operation->PerformIO(FD_.Get());
+    }
+
+#ifdef _darwin_
+    TErrorOr<bool> CheckPipeReadable() const
+    {
+        auto fd = FD_.Get();
+        while (true) {
+            // select() accepts a contiguous bitset larger than fd_set on Darwin.
+            std::vector<fd_set> readSet(fd / FD_SETSIZE + 1);
+            FD_SET(fd % FD_SETSIZE, &readSet[fd / FD_SETSIZE]);
+            timeval timeout{};
+            auto result = ::select(fd + 1, readSet.data(), nullptr, nullptr, &timeout);
+            if (result >= 0) {
+                return result != 0;
+            }
+            if (errno != EINTR) {
+                return MakeSystemError("FIFO readiness check failed");
+            }
+        }
+    }
+
+    void PollPipeRead()
+    {
+        {
+            auto guard = Guard(Lock_);
+            ReadPollCookie_.Reset();
+            if (ShutdownRequested_ || !ReadError_.IsOK() || !ReadDirection_.Operation) {
+                return;
+            }
+            ReadDirection_.Pending = true;
+        }
+        Poller_->Retry(this);
+    }
+#endif
 
     TFuture<void> AbortIO(TError error)
     {

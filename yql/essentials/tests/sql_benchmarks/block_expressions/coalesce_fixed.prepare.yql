@@ -1,0 +1,6 @@
+SELECT
+    ToPg(IF(index % 2 == 0, Just(index), Nothing(Int64?))) AS left_value,
+    ToPg(index + 1L) AS right_value
+FROM
+    Input
+;

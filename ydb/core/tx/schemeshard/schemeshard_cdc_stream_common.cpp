@@ -8,9 +8,46 @@
 namespace NKikimr::NSchemeShard::NCdcStreamAtTable {
 
 bool IsIndexTypeSupportedForCdc(NKikimrSchemeOp::EIndexType type) {
+    // Every index whose impl tables are maintained incrementally (and thus can be replicated
+    // through the changefeeds of those impl tables).
     return type == NKikimrSchemeOp::EIndexTypeGlobal
         || type == NKikimrSchemeOp::EIndexTypeGlobalUnique
-        || type == NKikimrSchemeOp::EIndexTypeGlobalVectorKmeansTree;
+        || type == NKikimrSchemeOp::EIndexTypeGlobalVectorKmeansTree
+        || type == NKikimrSchemeOp::EIndexTypeGlobalFulltextPlain
+        || type == NKikimrSchemeOp::EIndexTypeGlobalFulltextCompact
+        || type == NKikimrSchemeOp::EIndexTypeGlobalFulltextRelevance
+        || type == NKikimrSchemeOp::EIndexTypeGlobalFulltextCompactRelevance
+        || type == NKikimrSchemeOp::EIndexTypeGlobalHnsw
+        || type == NKikimrSchemeOp::EIndexTypeGlobalJson
+        || type == NKikimrSchemeOp::EIndexTypeGlobalJsonCompact;
+}
+
+bool HasCdcStreamOnImplTables(const TPath& indexPath) {
+    for (const auto& [implTableName, implTablePathId] : indexPath.Base()->GetChildren()) {
+        TPath implTable = indexPath.Child(implTableName);
+        if (implTable.IsDeleted()) {
+            continue;
+        }
+        for (const auto& [childName, childPathId] : implTable.Base()->GetChildren()) {
+            TPath child = implTable.Child(childName);
+            if (!child.IsDeleted() && child.IsCdcStream()) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool CheckIndexBaseLock(const NKikimrSchemeOp::TModifyScheme& tx, const TPath& workingDirPath,
+    TOperationContext& context, TString& errStr)
+{
+    if (!workingDirPath.IsTableIndex()) {
+        return true;
+    }
+
+    auto guarded = tx;
+    MaybeGuardIndexWithBaseCdcScanLock(guarded, workingDirPath, context);
+    return context.SS->CheckLocks(workingDirPath.Parent().Base()->PathId, guarded, errStr);
 }
 
 void MaybeGuardIndexWithBaseCdcScanLock(
@@ -134,7 +171,7 @@ void CheckSrcDirOnPropose(
     const TPath::TChecker& checks,
     const TPath& path,
     TTxId op,
-    bool internal)
+    const TCdcStreamAccess& access)
 {
     checks
         .NotEmpty()
@@ -143,13 +180,10 @@ void CheckSrcDirOnPropose(
         .IsResolved()
         .NotDeleted()
         .IsTable()
-        .NotUnderDeleting();
+        .NotUnderDeleting()
+        .CanCreateCdcStream(access);
 
     if (checks) {
-        if (!internal || !path.IsImportingReplica()) {
-            checks.NotAsyncReplicaTable();
-        }
-
         if (!path.IsInsideTableIndexPath(false)) {
             checks.IsCommonSensePath();
         }

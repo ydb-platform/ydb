@@ -3,6 +3,8 @@
 #include "context.h"
 #include "select_yql_window.h"
 
+#include <util/generic/algorithm.h>
+
 namespace NSQLTranslationV1 {
 
 class TYqlAggregation final: public IYqlWindowLikeNode, private TYqlAggregationArgs {
@@ -21,8 +23,14 @@ public:
 
     bool DoInit(TContext& ctx, ISource* src) override {
         TAstListNodeImpl dummy(GetPos()); // For a legacy interopability
-        if (!NSQLTranslationV1::Init(ctx, src, Args) ||
-            !Aggregation_->InitAggr(ctx, /*isFactory=*/false, src, dummy, Args)) {
+
+        for (const ui32 index : Aggregation_->GetFactoryColumnIndices()) {
+            if (index < Args.size() && !Args[index]->Init(ctx, src)) {
+                return false;
+            }
+        }
+
+        if (!Aggregation_->InitAggr(ctx, /*isFactory=*/false, src, dummy, Args)) {
             return false;
         }
 
@@ -42,7 +50,9 @@ public:
 
         Apply_ = L(std::move(Apply_), Options());
         Apply_ = L(std::move(Apply_), TypeStub());
-        Apply_ = L(std::move(Apply_), ExtractorBody(ctx));
+        for (auto& body : Aggregation_->GetExtractorBodies(/*many=*/false, ctx)) {
+            Apply_ = L(std::move(Apply_), std::move(body));
+        }
 
         return true;
     }
@@ -66,9 +76,8 @@ private:
         }
 
         factory = L(std::move(factory), Name());
-        for (TNodePtr arg : Args | std::views::drop(1)) {
-            factory = L(std::move(factory), std::move(arg));
-        }
+        Aggregation_->AddFactoryArguments(factory);
+
         return factory;
     }
 
@@ -90,10 +99,6 @@ private:
         return Y("Void");
     }
 
-    TNodePtr ExtractorBody(TContext& ctx) const {
-        return Aggregation_->GetExtractorBody(/*many=*/false, ctx);
-    }
-
     bool IsDistinct() const {
         return Mode == EAggregateMode::Distinct ||
                Mode == EAggregateMode::OverWindowDistinct;
@@ -110,20 +115,51 @@ private:
 
 bool IsSupported(EAggregationType type) {
     return type == NORMAL ||
-           type == COUNT;
+           type == COUNT ||
+           type == PAYLOAD_PREDICATE ||
+           type == LIST ||
+           type == PERCENTILE;
 }
 
-bool IsSupported(const TVector<TNodePtr>& args) {
-    return args.size() == 1;
+namespace {
+
+bool IsSubqueryFreeArgument(const TNodePtr& node) {
+    if (node->GetOpName() == "YqlSubLink") {
+        return false;
+    }
+
+    if (node->IsLiteral() || node->IsNull() || node->IsPlainColumn() || node->GetOpName() == "QuotedAtom") {
+        return true;
+    }
+
+    if (const auto* tuple = node->GetTupleNode()) {
+        return AllOf(tuple->Elements(), IsSubqueryFreeArgument);
+    }
+
+    if (const auto* call = node->GetCallNode()) {
+        return AllOf(call->GetArgs(), IsSubqueryFreeArgument);
+    }
+
+    return false;
 }
 
-bool IsSupported(TYqlAggregationArgs& args) {
-    return IsSupported(args.Type) &&
-           IsSupported(args.Args);
-}
+} // namespace
 
 TNodeResult BuildYqlAggregation(TPosition position, TYqlAggregationArgs&& args) {
-    if (!IsSupported(args)) {
+    if (args.Mode == EAggregateMode::OverWindowDistinct) {
+        return std::unexpected(ESQLError::UnsupportedYqlSelect);
+    }
+
+    if (args.Type == PAYLOAD_PREDICATE && args.Mode == EAggregateMode::Distinct) {
+        return std::unexpected(ESQLError::UnsupportedYqlSelect);
+    }
+
+    if (!IsSupported(args.Type)) {
+        return std::unexpected(ESQLError::UnsupportedYqlSelect);
+    }
+
+    if (args.Type == PAYLOAD_PREDICATE &&
+        !AllOf(args.Args, IsSubqueryFreeArgument)) {
         return std::unexpected(ESQLError::UnsupportedYqlSelect);
     }
 

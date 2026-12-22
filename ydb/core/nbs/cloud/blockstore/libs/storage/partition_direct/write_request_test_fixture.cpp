@@ -11,16 +11,19 @@ void TWriteClientMock::OnWriteBlocksResponse(
     const TWriteRequestResponse& response)
 {
     Y_UNUSED(bundle);
-    AllCompletedWrites = AllCompletedWrites.Include(response.CompletedWrites);
+    AllCompletedWrites = AllCompletedWrites.Union(response.Hosts.WithCopy);
     Response = response;
 }
 
 void TWriteClientMock::OnBelatedWriteBlocksResponse(
     std::shared_ptr<TWriteRequestBundle> bundle,
-    THostMask hosts)
+    TWriteHostsState hosts)
 {
     Y_UNUSED(bundle);
-    AllCompletedWrites = AllCompletedWrites.Include(hosts);
+    AllCompletedWrites = AllCompletedWrites.Union(hosts.WithCopy);
+    BelatedConfirmed = BelatedConfirmed.Union(hosts.Confirmed);
+    BelatedUncertain = BelatedUncertain.Union(hosts.Uncertain);
+    BelatedFullyAnswered = BelatedFullyAnswered.Union(hosts.GetFullyAnswered());
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -184,11 +187,13 @@ TWriteRequestTestFixture::GetManyPBuffersHandlerWithImmediateOkResponse()
 
 TWriteRequestExecutorPtr TWriteRequestTestFixture::CreateRequestExecutor(
     TRequestHeaders headers,
-    EWriteMode writeMode)
+    EWriteMode writeMode,
+    const TBlockChecksums& checksums)
 {
     auto originalRequest =
         std::make_shared<TWriteBlocksLocalRequest>(std::move(headers));
     originalRequest->Sglist = MakeSgList();
+    originalRequest->Checksums = checksums;
 
     auto bundle = std::make_shared<TWriteRequestBundle>(
         Runtime->GetActorSystem(0),

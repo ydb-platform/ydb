@@ -1,4 +1,5 @@
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
+#include <ydb/core/kqp/ut/rbo/effects/kqp_effects_helpers.h>
 
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/proto/accessor.h>
 
@@ -59,18 +60,6 @@ void PrepareTablesToUnpack(TSession session) {
             Value UTF8,
             PRIMARY KEY (Key)
         );
-
-        CREATE TABLE `/Root/PgKey` (
-            Key pgint4,
-            Value String,
-            PRIMARY KEY (Key)
-        );
-        CREATE TABLE `/Root/PgComplexKey` (
-            Key pgint4,
-            Fk pgint4,
-            Value String,
-            PRIMARY KEY (Key, Fk)
-        );
     )").GetValueSync();
     UNIT_ASSERT_C(result1.IsSuccess(), result1.GetIssues().ToString());
 
@@ -126,7 +115,27 @@ void PrepareTablesToUnpack(TSession session) {
             ("1", "2"),
             ("5", "-1"),
             ("3", "3");
+    )", TTxControl::BeginTx().CommitTx()).GetValueSync();
+    UNIT_ASSERT_C(result2.IsSuccess(), result2.GetIssues().ToString());
+}
 
+void PreparePgTablesToUnpack(TSession session) {
+    auto result1 = session.ExecuteSchemeQuery(R"(
+        CREATE TABLE `/Root/PgKey` (
+            Key pgint4,
+            Value String,
+            PRIMARY KEY (Key)
+        );
+        CREATE TABLE `/Root/PgComplexKey` (
+            Key pgint4,
+            Fk pgint4,
+            Value String,
+            PRIMARY KEY (Key, Fk)
+        );
+    )").GetValueSync();
+    UNIT_ASSERT_C(result1.IsSuccess(), result1.GetIssues().ToString());
+
+    auto result2 = session.ExecuteDataQuery(R"(
         REPLACE INTO `/Root/PgKey` (Key, Value) VALUES
             (100p, "Value20"),
             (101p, "Value21"),
@@ -142,7 +151,6 @@ void PrepareTablesToUnpack(TSession session) {
             (5p, 105p, "Value3");
     )", TTxControl::BeginTx().CommitTx()).GetValueSync();
     UNIT_ASSERT_C(result2.IsSuccess(), result2.GetIssues().ToString());
-
 }
 
 Y_UNIT_TEST_SUITE(KqpExtractPredicateLookup) {
@@ -151,15 +159,28 @@ void Test(
     const TString& query,
     const TString& answer,
     THashSet<TString> allowScans = {},
-    NYdb::TParams params = TParamsBuilder().Build())
+    NYdb::TParams params = TParamsBuilder().Build(),
+    bool withPgTypes = false,
+    std::optional<bool> newRbo = std::nullopt)
 {
     TKikimrSettings settings;
     settings.SetDomainRoot(KikimrDefaultUtDomainRoot);
+    settings.SetDisablePgCompatibility(!withPgTypes);
+    if (newRbo.has_value()) {
+        settings.SetWithSampleTables(false);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableNewRBO(false);
+    }
     TKikimrRunner kikimr(settings);
     auto db = kikimr.GetTableClient();
     auto session = db.CreateSession().GetValueSync().GetSession();
 
     PrepareTablesToUnpack(session);
+    if (withPgTypes) {
+        PreparePgTablesToUnpack(session);
+    }
+    if (newRbo.value_or(false)) {
+        EnableNewRbo(kikimr);
+    }
 
     TExecDataQuerySettings execSettings;
     execSettings.CollectQueryStats(ECollectQueryStatsMode::Basic);
@@ -171,7 +192,12 @@ void Test(
     CompareYson(answer, FormatResultSetYson(result.GetResultSet(0)));
 
     auto explain = session.ExplainDataQuery(query).ExtractValueSync();
+    UNIT_ASSERT_C(explain.IsSuccess(), explain.GetIssues().ToString());
     UNIT_ASSERT(explain.GetPlan().contains("Lookup"));
+    if (newRbo.value_or(false)) {
+        // A base-table lookup after an index scan alone would also satisfy the plan check.
+        UNIT_ASSERT_C(explain.GetAst().contains("KqpIndexLookupJoin"), explain.GetAst());
+    }
     Cerr << explain.GetPlan();
 
     NJson::TJsonValue plan;
@@ -397,7 +423,7 @@ Y_UNIT_TEST(ComplexRange) {
         2);
 }
 
-Y_UNIT_TEST(PointJoin) {
+Y_UNIT_TEST_TWIN(PointJoin, NewRbo) {
     Test(
         R"(
             DECLARE $p as Int32;
@@ -412,7 +438,7 @@ Y_UNIT_TEST(PointJoin) {
             [[2];[103];["Value3"];[103];["Value23"]]
         ])",
         {"/Root/SimpleKey"},
-        TParamsBuilder().AddParam("$p").Int32(1).Build().Build());
+        TParamsBuilder().AddParam("$p").Int32(1).Build().Build(), /*withPgTypes=*/false, NewRbo);
 
     Test(
         R"(
@@ -427,7 +453,7 @@ Y_UNIT_TEST(PointJoin) {
             [[3u];[103];["Value2"];[103];["Value23"]]
         ])",
         {"/Root/SimpleKey"},
-        TParamsBuilder().AddParam("$p").Int32(3).Build().Build());
+        TParamsBuilder().AddParam("$p").Int32(3).Build().Build(), /*withPgTypes=*/false, NewRbo);
 
     Test(
         R"(
@@ -441,7 +467,7 @@ Y_UNIT_TEST(PointJoin) {
         R"([
         ])",
         {"/Root/SimpleKey"},
-        TParamsBuilder().AddParam("$p").Int32(-2).Build().Build());
+        TParamsBuilder().AddParam("$p").Int32(-2).Build().Build(), /*withPgTypes=*/false, NewRbo);
 
     Test(
         R"(
@@ -456,7 +482,12 @@ Y_UNIT_TEST(PointJoin) {
             [[3u];[103];["Value2"];[103];["Value23"];["103-2"]]
         ])",
         {"/Root/SimpleKey", "/Root/UintComplexKeyWithIndex/Index/indexImplTable"},
-        TParamsBuilder().AddParam("$p").Int32(3).Build().Build());
+        TParamsBuilder().AddParam("$p").Int32(3).Build().Build(), /*withPgTypes=*/false, NewRbo);
+
+    // Keep the pgint4 query on its original optimizer settings.
+    if (NewRbo) {
+        return;
+    }
 
     Test(
         R"(
@@ -472,7 +503,7 @@ Y_UNIT_TEST(PointJoin) {
             ["2";"103";["Value3"];"103";["Value23"]]
         ])",
         {"/Root/PgKey"},
-        TParamsBuilder().AddParam("$p").Pg(TPgValue(TPgValue::VK_TEXT, "1", TPgType("pgint4"))).Build().Build());
+        TParamsBuilder().AddParam("$p").Pg(TPgValue(TPgValue::VK_TEXT, "1", TPgType("pgint4"))).Build().Build(), /* withPgTypes */ true);
 }
 
 Y_UNIT_TEST(SqlInJoin) {
@@ -542,7 +573,7 @@ Y_UNIT_TEST(SqlInJoin) {
             ["2";"103";["Value3"]]
         ])",
         {"/Root/PgKey"},
-        TParamsBuilder().AddParam("$p").Pg(TPgValue(TPgValue::VK_TEXT, "1", TPgType("pgint4"))).Build().Build());
+        TParamsBuilder().AddParam("$p").Pg(TPgValue(TPgValue::VK_TEXT, "1", TPgType("pgint4"))).Build().Build(), /* withPgTypes */ true);
 }
 
 } // suite

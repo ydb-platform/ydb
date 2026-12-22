@@ -41,6 +41,17 @@ bool EnsureWatermarkExpr(const TPosition pos, TCoArgument arg, TExprBase body, T
 
 }   // anonymous namespace
 
+std::pair<TString, TString> AdjustDatabaseAndTopicPaths(
+    const TString& requestedDatabase, const TString& requestedPath, const THashSet<TString>& databasePathsToAdjust) {
+    if (databasePathsToAdjust.contains(requestedDatabase)) {
+        auto pos = requestedPath.find('/');
+        Y_ENSURE(pos != TString::npos, "topic name is expected in format <account>/<path>");
+        return { requestedDatabase + requestedPath.substr(0, pos), requestedPath.substr(pos + 1) };
+    }
+
+    return { requestedDatabase, requestedPath };
+}
+
 void Add(TVector<TCoNameValueTuple>& settings, TStringBuf name, TStringBuf value, TPositionHandle pos, TExprContext& ctx) {
     settings.push_back(Build<TCoNameValueTuple>(ctx, pos).Name().Build(name) .Value<TCoAtom>().Build(value) .Done());
 }

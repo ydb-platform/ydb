@@ -49,14 +49,20 @@ TExprNode::TPtr ConvertToPhysical(const TVector<TIntrusivePtr<TOpRoot>>& roots, 
     TVector<THashMap<ui32, TPositionHandle>> allStagePos;
 
     // As in the old optimizer, PRAGMA OptForceOlapPushdownDistinct marks a
-    // DISTINCT key in the read program unless aggregates are pushed down.
+    // DISTINCT key in the read program unless PRAGMA OptEnableOlapPushdownAggregate
+    // is set. The server setting alone does not turn it off.
     const auto& config = *rboCtx.KqpCtx.Config;
     std::optional<TString> forcedDistinctKey;
     if (const auto key = config.OptForceOlapPushdownDistinct.Get();
-        key && !key->empty() && config.HasOptEnableOlapPushdown() && !config.GetEnableOlapPushdownAggregate()) {
+        key && !key->empty() && config.HasOptEnableOlapPushdown() && !config.OptEnableOlapPushdownAggregate.Get().GetOrElse(false)) {
         forcedDistinctKey = *key;
     }
     const ui64 forcedDistinctLimit = config.OptForceOlapPushdownDistinctLimit.Get().GetOrElse(0);
+    // As in the old optimizer, PRAGMA OptEnableOlapProvideComputeSharding passes the keys
+    // of an aggregate to the column table read under it, see MatchOlapComputeSharding.
+    const bool provideComputeSharding = config.HasOptEnableOlapPushdown() &&
+                                        config.HasOptEnableOlapProvideComputeSharding() &&
+                                        config.GetEnableOlapPushdownAggregate();
 
     TVector<TPhysicalNames> allNames;
     allNames.reserve(roots.size());
@@ -93,12 +99,19 @@ TExprNode::TPtr ConvertToPhysical(const TVector<TIntrusivePtr<TOpRoot>>& roots, 
         THashSet<const IOperator*> olapAggregateInputs;
         // By read, the trivial DISTINCT whose key the read program marks.
         THashMap<const IOperator*, TOlapDistinct> olapDistincts;
+        // By read, the keys of the aggregate over it that column shards send rows to compute tasks by.
+        THashMap<const IOperator*, TOlapComputeSharding> olapComputeShardings;
         for (const auto& iter : *root) {
             const auto* op = iter.Current;
             if (op->Kind != EOperator::Aggregate) {
                 continue;
             }
             const auto& aggregate = CastOperator<TOpAggregate>(*op);
+            if (provideComputeSharding) {
+                if (auto computeSharding = MatchOlapComputeSharding(aggregate, root->PlanProps.InfoUnitRegistry)) {
+                    olapComputeShardings.emplace(computeSharding->Read, std::move(*computeSharding));
+                }
+            }
             if (!aggregate.IsPushedToOlap()) {
                 if (forcedDistinctKey) {
                     if (auto olapDistinct = MatchOlapDistinct(aggregate, *forcedDistinctKey, root->PlanProps.InfoUnitRegistry)) {
@@ -107,7 +120,7 @@ TExprNode::TPtr ConvertToPhysical(const TVector<TIntrusivePtr<TOpRoot>>& roots, 
                 }
                 continue;
             }
-            auto olapAggregate = MatchOlapAggregate(aggregate, ctx);
+            auto olapAggregate = MatchOlapAggregate(aggregate, config.GetEnableOlapScalarApply(), ctx);
             Y_ENSURE(olapAggregate, "An aggregate pushed to column shards no longer matches its read");
             olapAggregateInputs.insert(olapAggregate->Read);
             if (olapAggregate->Map) {
@@ -126,11 +139,14 @@ TExprNode::TPtr ConvertToPhysical(const TVector<TIntrusivePtr<TOpRoot>>& roots, 
                 carrierColumn = table.Metadata->KeyColumnNames.front();
             }
             TPhysicalSourceBuilder builder(opRead, ctx, opRead.Pos, names, root->PlanProps.InfoUnitRegistry,
-                table.Metadata->Kind == NYql::EKikimrTableKind::SysView, std::move(carrierColumn));
+                table.Metadata->Kind == NYql::EKikimrTableKind::SysView, std::move(carrierColumn), config.MaxSequentialReadsInFlight.Get());
             if (olapAggregate) {
                 builder.WithOlapAggregate(*olapAggregate);
             } else if (const auto* olapDistinct = olapDistincts.FindPtr(&opRead)) {
                 builder.WithOlapDistinct(*olapDistinct, forcedDistinctLimit);
+            }
+            if (const auto* computeSharding = olapComputeShardings.FindPtr(&opRead)) {
+                builder.WithOlapComputeSharding(*computeSharding);
             }
             auto body = builder.BuildPhysicalOp();
             if (const auto& stageSource = builder.GetStageSource()) {
@@ -351,30 +367,29 @@ TExprNode::TPtr ConvertToPhysical(const TVector<TIntrusivePtr<TOpRoot>>& roots, 
                 auto* edge = root->PlanProps.GetStageInputEdge(lookup, 0);
                 Y_ENSURE(edge && IsConnection<TStreamLookupConnection>(edge->Connection()),
                     "A table lookup must be fed by a stream lookup connection");
+                TExprNode::TPtr inputType;
                 if (lookup.KeysFromInputLookup) {
                     // The output of the input lookup is passed as is: the rows it fetched are the lookup keys.
                     const auto inputLookup = CastOperator<TOpTableLookup>(lookup.GetInput());
                     const auto* leftRowType = lookupJoinLeftRowTypes.at(inputLookup.Get());
                     lookupJoinLeftRowTypes[&lookup] = leftRowType;
-                    edge->SetStreamLookupInputType(NLookupJoinBuilder::BuildKeysFromInputLookupType(
-                        *inputLookup, leftRowType, names, root->PlanProps.InfoUnitRegistry, ctx));
+                    inputType = NLookupJoinBuilder::BuildKeysFromInputLookupType(
+                        *inputLookup, leftRowType, names, root->PlanProps.InfoUnitRegistry, ctx);
                 } else {
                     auto keys = NLookupJoinBuilder::BuildLookupKeys(lookup, stageBodies.at(inputStageId).AsNarrow(ctx), ctx, names);
                     stageBodies[inputStageId] = NPhysicalConvertionUtils::TStageBody::Narrow(keys.InputStage);
-                    edge->SetStreamLookupInputType(keys.InputType);
+                    inputType = std::move(keys.InputType);
                     lookupJoinLeftRowTypes[&lookup] = keys.LeftRowType;
                 }
 
+                auto projection = NLookupJoinBuilder::BuildLookupProjection(lookup, names, root->PlanProps.InfoUnitRegistry, ctx);
+                edge->SetStreamLookupSchema(std::move(inputType), std::move(projection.Columns));
                 if (lookup.IsJoin()) {
                     YQL_CLOG(TRACE, CoreDq) << "Converted TableLookupJoin " << opStageId;
                 } else {
                     auto streamInput = Build<TCoToStream>(ctx, op->Pos).Input(currentStageBody.AsNarrow(ctx)).Done().Ptr();
-                    TVector<std::pair<TString, TString>> renames;
-                    for (const auto id : lookup.GetColumns()) {
-                        renames.emplace_back(root->PlanProps.InfoUnitRegistry.Get(id).GetColumnName(), names.Get(id));
-                    }
                     currentStageBody = NPhysicalConvertionUtils::TStageBody::Narrow(
-                        NPhysicalConvertionUtils::BuildRenameMap(streamInput, renames, ctx));
+                        NPhysicalConvertionUtils::BuildRenameMap(streamInput, projection.Renames, ctx));
 
                     YQL_CLOG(TRACE, CoreDq) << "Converted TableLookup " << opStageId;
                 }

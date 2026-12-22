@@ -1,0 +1,5 @@
+SELECT
+    ListLast(DictPayloads(dictionary)) AS value
+FROM
+    Input
+;

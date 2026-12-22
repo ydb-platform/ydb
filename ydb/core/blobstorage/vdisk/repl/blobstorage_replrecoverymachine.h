@@ -68,6 +68,7 @@ namespace NKikimr {
                 const TLogoBlobID Id;
                 TStackVec<TRope, 8> Parts;
                 ui32 PartsMask = 0;
+                ui32 SourcePartsMask = 0; // DSProxy reports source parts without returning their data
                 ui32 DisksRepliedOK = 0;
                 ui32 DisksRepliedNODATA = 0;
                 ui32 DisksRepliedNOT_YET = 0;
@@ -80,15 +81,26 @@ namespace NKikimr {
 
                 void AddData(ui32 diskIdx, const TLogoBlobID& id, NKikimrProto::EReplyStatus status, TRope&& data) {
                     Y_ABORT_UNLESS(id.FullID() == Id);
+                    RecordReply(diskIdx, id.PartId(), status);
+                    if (status == NKikimrProto::OK) {
+                        AddPart(id, std::move(data));
+                    }
+                }
+
+                void AddPart(const TLogoBlobID& id, TRope&& data) {
+                    const ui8 partIdx = id.PartId() - 1;
+                    Y_ABORT_UNLESS(id.FullID() == Id && partIdx < Parts.size());
+                    PartsMask |= 1 << partIdx;
+                    Parts[partIdx] = std::move(data);
+                }
+
+                void RecordReply(ui32 diskIdx, ui32 partId, NKikimrProto::EReplyStatus status) {
                     switch (status) {
-                        case NKikimrProto::OK: {
-                            const ui8 partIdx = id.PartId() - 1;
-                            Y_ABORT_UNLESS(partIdx < Parts.size());
-                            PartsMask |= 1 << partIdx;
-                            Parts[partIdx] = std::move(data);
+                        case NKikimrProto::OK:
+                            Y_ABORT_UNLESS(partId && partId <= Parts.size());
+                            SourcePartsMask |= 1u << (partId - 1);
                             DisksRepliedOK |= 1 << diskIdx;
                             break;
-                        }
 
                         case NKikimrProto::NODATA:
                             DisksRepliedNODATA |= 1 << diskIdx;
@@ -127,26 +139,10 @@ namespace NKikimr {
             void Recover(TPartSet& item, TRecoveredBlobsQueue& rbq, TBlobProcessor&& processor) {
                 const TLogoBlobID& id = item.Id;
                 Y_VERIFY_S(!id.PartId(), ReplCtx->VCtx->VDiskLogPrefix);
-                Y_VERIFY_S(!LastRecoveredId || *LastRecoveredId < id, ReplCtx->VCtx->VDiskLogPrefix);
-                LastRecoveredId = id;
-
+                Y_VERIFY_S(!LostVec.empty() && LostVec.front().Id == id, ReplCtx->VCtx->VDiskLogPrefix);
                 RecoverMetadata(id, rbq);
 
-                while (!LostVec.empty() && LostVec.front().Id < id) {
-                    SkipItem(LostVec.front(), processor);
-                    LostVec.pop_front();
-                }
-
-                if (LostVec.empty() || LostVec.front().Id != id) {
-                    YDB_LOG_ERROR_COMP(BS_REPL, VDISKP(ReplCtx->VCtx->VDiskLogPrefix, "blob not in LostVec"),
-                        {"marker", "BSVR27"},
-                        {"blobId", id});
-                    return;
-                }
-
                 const TLost& lost = LostVec.front();
-                Y_VERIFY_S(lost.Id == id, ReplCtx->VCtx->VDiskLogPrefix);
-
                 const NMatrix::TVectorType parts = lost.PartsToRecover;
 
                 const TBlobStorageGroupType groupType = ReplCtx->VCtx->Top->GType;
@@ -198,7 +194,7 @@ namespace NKikimr {
                         }
 
                         ui32 numSmallParts = 0, numMissingParts = 0, numHuge = 0;
-                        std::array<TRope, 8> partData; // part data for small blobs
+                        std::array<TRope, TErasureType::MaxTotalParts> partData; // part data for small blobs
                         NMatrix::TVectorType small(0, parts.GetSize());
 
                         for (ui8 i = parts.FirstPosition(); i != parts.GetSize(); i = parts.NextPosition(i)) {
@@ -225,8 +221,9 @@ namespace NKikimr {
 
                         if (numSmallParts) {
                             // fill in disk blob buffer
-                            AddBlobToQueue(id, TDiskBlob::CreateFromDistinctParts(&partData[0], &partData[numSmallParts],
-                                small, id.BlobSize(), Arena, ReplCtx->VDiskCfg->BlobHeaderMode, std::nullopt), small,
+                            AddBlobToQueue(id, TDiskBlob::CreateFromDistinctParts(partData.data(),
+                                partData.data() + numSmallParts, small, id.BlobSize(), Arena,
+                                ReplCtx->VDiskCfg->BlobHeaderMode, std::nullopt), small,
                                 false, rbq);
                         }
 
@@ -339,17 +336,12 @@ namespace NKikimr {
                 return LostVec.empty() && MetadataParts.empty();
             }
 
-            void ClearPossiblePhantom() {
-                for (TLost& item : LostVec) {
-                    item.PossiblePhantom = false;
-                }
+            size_t NumTasks() const {
+                return LostVec.size();
             }
 
-            template<typename TCallback>
-            void ForEach(TCallback&& callback) {
-                for (const TLost& item : LostVec) {
-                    callback(item.Id, item.PartsToRecover, item.Ingress);
-                }
+            const auto& GetTask(size_t index) const {
+                return LostVec.at(index);
             }
 
         private:
@@ -357,7 +349,7 @@ namespace NKikimr {
             struct TLost {
                 const TLogoBlobID Id;
                 const NMatrix::TVectorType PartsToRecover;
-                bool PossiblePhantom;
+                const bool PossiblePhantom;
                 const TIngress Ingress;
 
                 TLost(const TLogoBlobID &id, const NMatrix::TVectorType &partsToRecover, const bool possiblePhantom,
@@ -377,7 +369,6 @@ namespace NKikimr {
             TLostVec LostVec;
             TDeque<TLogoBlobID> MetadataParts;
             TRopeArena Arena;
-            std::optional<TLogoBlobID> LastRecoveredId;
 
             void AddBlobToQueue(const TLogoBlobID& id, TRope blob, NMatrix::TVectorType parts, bool isHugeBlob,
                     TRecoveredBlobsQueue& rbq) {

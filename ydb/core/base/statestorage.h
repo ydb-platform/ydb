@@ -358,6 +358,9 @@ struct TEvStateStorage {
         const ui64 LockedFor;
         const TSignature Signature;
         TVector<TFollowerInfo> Followers;
+        // Cluster-state version of this request's immutable StateStorage configuration; zero means unknown.
+        ui64 ClusterStateGeneration = 0;
+        ui64 ClusterStateGuid = 0;
 
         TEvInfo(NKikimrProto::EReplyStatus status, ui64 tabletId, ui64 cookie, const TActorId &leader, const TActorId &leaderTablet, ui32 gen, ui32 step, bool locked, ui64 lockedFor, const TSignature &sig, TVector<TFollowerInfo>&& followers)
             : Status(status)
@@ -578,7 +581,6 @@ struct TStateStorageInfo : public TThrRefBase {
         bool UseRingSpecificNodeSelection;
         TVector<TActorId> Replicas;
 
-        TActorId SelectReplica(ui32 hash) const;
         ui32 ContentHash() const;
     };
 
@@ -588,9 +590,13 @@ struct TStateStorageInfo : public TThrRefBase {
         ui32 NToSelect = 0;
         TBridgePileId BridgePileId;
         TVector<TRing> Rings;
+        bool UseRingIndexForNodeSelection = false;
+
+        TActorId SelectReplica(ui32 ringIdx, ui64 key, ui32 legacyHash) const;
 
         TString ToString() const;
-        bool SameConfiguration(const TStateStorageInfo::TRingGroup& rg);
+        bool SameSelectionParameters(const TRingGroup& rg) const;
+        bool SameConfiguration(const TStateStorageInfo::TRingGroup& rg) const;
     };
 
     TVector<TRingGroup> RingGroups;
@@ -631,6 +637,9 @@ enum class EBoardLookupMode {
     SecondNonEmptyDoubleTime,
     MajorityDoubleTime,
     Subscription,
+    // Require two nonempty replies, collecting all available replicas before
+    // returning. A slow replica may delay the result by at most one second.
+    SecondWithAllReplies,
 };
 
 struct TBoardRetrySettings {

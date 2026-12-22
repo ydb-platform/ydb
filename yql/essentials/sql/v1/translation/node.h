@@ -185,6 +185,7 @@ public:
     virtual const TString* GetLiteral(const TString& type) const;
     virtual const TString* GetColumnName() const;
     virtual bool IsPlainColumn() const;
+    virtual bool CanBeType() const;
     virtual bool IsTableRow() const;
     virtual void AssumeColumn();
     virtual const TString* GetSourceName() const;
@@ -304,6 +305,16 @@ using TNodePtr = INode::TPtr;
 
 bool Init(TContext& ctx, ISource* src, const TVector<TNodePtr>& nodes);
 
+template <typename T, typename TGetNode = std::identity>
+bool Init(TContext& ctx, ISource* src, const TVector<T>& nodes, TGetNode getNode = {}) {
+    for (const auto& node : nodes) {
+        if (!std::invoke(getNode, node)->Init(ctx, src)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 using TNodeResult = TSQLResult<TNonNull<TNodePtr>>;
 
 TNodeResult Wrap(TNodePtr node);
@@ -331,6 +342,7 @@ protected:
     const TString* GetLiteral(const TString& type) const override;
     const TString* GetColumnName() const override;
     bool IsPlainColumn() const override;
+    bool CanBeType() const override;
     bool IsTableRow() const override;
     void AssumeColumn() override;
     const TString* GetSourceName() const override;
@@ -777,8 +789,14 @@ struct TGeneratedColumn {
     bool Stored = false;
 };
 
+struct TDefaultExpression {
+    TString ContextPrefix;
+    TString ExprText;
+    TNodePtr Expr;
+};
+
 struct TColumnOptions {
-    TNodePtr DefaultExpr;
+    TMaybe<TDefaultExpression> Default;
     TVector<TIdentifier> Families;
     TMaybe<TCompression> Compression;
     bool Nullable = true;
@@ -802,7 +820,7 @@ struct TColumnSchema {
     TString Name;
     TNodePtr Type;
     TVector<TIdentifier> Families;
-    TNodePtr DefaultExpr;
+    TMaybe<TDefaultExpression> Default;
     TMaybe<TCompression> Compression;
     const ETypeOfChange TypeOfChange = ETypeOfChange::Nothing;
     bool Nullable = false;
@@ -943,7 +961,7 @@ public:
     bool IsReliable() const;
     bool IsUseSourceAsColumn() const;
     bool IsUseSource() const;
-    bool CanBeType() const;
+    bool CanBeType() const override;
 
 private:
     bool DoInit(TContext& ctx, ISource* src) override;
@@ -1101,6 +1119,10 @@ protected:
 
     // `YqlSelect` aggregation needs a lambda without a `row` parameter
     virtual TNodePtr GetExtractorBody(bool many, TContext& ctx) const = 0;
+
+    virtual TVector<TNodePtr> GetExtractorBodies(bool many, TContext& ctx) const {
+        return {GetExtractorBody(many, ctx)};
+    }
 
     TString Name_;
     TString Func_;
@@ -1346,6 +1368,8 @@ struct TChangefeedSettings {
 
     TNodePtr Mode;
     TNodePtr Format;
+    TNodePtr Compression;
+    TNodePtr CompressionLevel;
     TNodePtr InitialScan;
     TNodePtr UserSIDs;
     TNodePtr TraceIds;

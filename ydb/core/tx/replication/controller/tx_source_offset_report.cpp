@@ -11,7 +11,16 @@ bool TController::TracksSourceOffsets(const TWorkerId& id) const {
     const auto* target = FindTarget(id);
     return replication && target
         && replication->GetConfig().GetConsistencySettings().HasGlobal()
-        && target->GetKind() != TReplication::ETargetKind::Transfer;
+        && (target->GetKind() == TReplication::ETargetKind::Table
+            || target->GetKind() == TReplication::ETargetKind::IndexTable);
+}
+
+bool TController::NeedsRowIndexHeartbeats(const TWorkerId& id) const {
+    const auto replication = Find(id.ReplicationId());
+    const auto* target = FindTarget(id);
+    // The stream keeps its resolved timestamps after the index is ready.
+    return replication && target && target->IsIndexBuild()
+        && !replication->GetConfig().GetConsistencySettings().HasGlobal();
 }
 
 void TController::SetReplicationError(TReplication& replication, const TReplication::ITarget& target) const {

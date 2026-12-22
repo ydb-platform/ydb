@@ -15,8 +15,9 @@ template <NYson::CYsonFormattable T>
 void FormatValue(TStringBuilderBase* builder, const T& value, TStringBuf /*spec*/)
 {
     TStringBuilderStream stream(builder);
-    NYson::TYsonWriter writer(&stream, NYson::TYsonFormatTraits<T>::YsonFormat);
+    NYson::TBufferedYsonWriter writer(&stream, NYson::TYsonFormatTraits<T>::YsonFormat);
     Serialize(value, &writer);
+    writer.Flush();
 }
 
 ////////////////////////////////////////////////////////////////////////////////

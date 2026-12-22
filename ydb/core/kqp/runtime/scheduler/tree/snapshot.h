@@ -1,12 +1,16 @@
 #pragma once
 
-#include "common.h"
+#include "static.h"
 
 #include <library/cpp/time_provider/monotonic.h>
 
 namespace NKikimr::NKqp::NScheduler::NHdrf::NSnapshot {
 
-    struct TTreeElement : public virtual TTreeElementBase<ETreeType::SNAPSHOT> {
+    using TQueriesToResume = std::vector<std::pair<NDynamic::TQueryPtr, ui64>>;
+
+    struct TTreeElement : public virtual TTreeElementBase<ETreeType::SNAPSHOT>, public TStaticAttributes {
+        const std::weak_ptr<NDynamic::TTreeElement> Origin;
+
         ui64 CpuFairShare = 0;
 
         std::atomic<ui64> CpuMaxDemand = 0;
@@ -21,27 +25,28 @@ namespace NKikimr::NKqp::NScheduler::NHdrf::NSnapshot {
         ui64 MemoryDemand = 0;
         ui64 MemoryUsage = 0;
 
-        explicit TTreeElement(const TId& id, const TStaticAttributes& attrs = {}) : TTreeElementBase(id, attrs) {}
+        explicit TTreeElement(const std::shared_ptr<NDynamic::TTreeElement>& origin, const TStaticAttributes& attrs = {});
+
+        ui64 GetChildrenCpuGuarantee() const;
 
         TPool* GetParent() const;
 
         virtual void AccountSnapshotDuration(TDuration period);
         virtual void UpdateBottomUp(ui64 totalCpuLimit, TDuration period);
-        void UpdateTopDown();
+        TQueriesToResume UpdateTopDown();
 
     private:
         void UpdateMemoryTopDown();
-        void UpdateCpuTopDown();
+        void UpdateCpuTopDown(TQueriesToResume& queriesToResume);
         void DistributeFairShare();
     };
 
     class TQuery : public TTreeElement, public NHdrf::TQuery<ETreeType::SNAPSHOT>, public std::enable_shared_from_this<TQuery> {
     public:
-        TQuery(const TQueryId& queryId, const NDynamic::TQueryPtr& query);
+        explicit TQuery(const NDynamic::TQueryPtr& origin);
 
         void UpdateBottomUp(ui64 totalCpuLimit, TDuration period) override;
-
-        std::weak_ptr<NDynamic::TQuery> Origin; // TODO: why public?
+        NDynamic::TQueryPtr PublishSnapshot();
 
         ui64 CpuUsage = 0;
         ui64 CpuThrottle = 0;
@@ -56,7 +61,14 @@ namespace NKikimr::NKqp::NScheduler::NHdrf::NSnapshot {
 
     class TPool : public TTreeElement, public NHdrf::TPool<ETreeType::SNAPSHOT> {
     public:
-        TPool(const TPoolId& id, const std::optional<TPoolCounters>& counters, const TStaticAttributes& attrs = {});
+        TPool(const NDynamic::TPoolPtr& origin, const std::optional<TPoolCounters>& counters, const NStatic::TPoolPtr& pool = {});
+
+        const TStaticAttributes& GetConfiguredAttributes() const {
+            static const TStaticAttributes defaults;
+            return StaticPool ? static_cast<const TStaticAttributes&>(*StaticPool) : defaults;
+        }
+
+        const NStatic::TPoolPtr StaticPool;
 
         void AccountSnapshotDuration(TDuration period) override;
     };
@@ -64,17 +76,17 @@ namespace NKikimr::NKqp::NScheduler::NHdrf::NSnapshot {
     // The memory of the default pool is not limited by the pool itself. Always a child of its database.
     class TDefaultPool : public TPool {
     public:
-        TDefaultPool(const TPoolId& id, const std::optional<TPoolCounters>& counters, const TStaticAttributes& attrs = {});
+        TDefaultPool(const NDynamic::TPoolPtr& origin, const std::optional<TPoolCounters>& counters, const NStatic::TPoolPtr& pool = {});
     };
 
     class TDatabase : public TPool {
     public:
-        explicit TDatabase(const TDatabaseId& id, const TStaticAttributes& attrs = {});
+        explicit TDatabase(const NDynamic::TPoolPtr& origin, const NStatic::TPoolPtr& pool = {});
     };
 
     class TRoot : public TPool {
     public:
-        TRoot();
+        TRoot(const NDynamic::TPoolPtr& origin, const NStatic::TRootPtr& tree, TMonotonic timestamp = TMonotonic::Now());
 
         bool IsRoot() const final {
             return true;
@@ -84,11 +96,12 @@ namespace NKikimr::NKqp::NScheduler::NHdrf::NSnapshot {
         void RemoveDatabase(const TDatabaseId& databaseId);
         TDatabasePtr GetDatabase(const TDatabaseId& databaseId) const;
 
-        // Calculates the snapshot relative to the previous one
-        void Update(const TRootPtr& previous);
+        // Returns runtime queries whose CPU fair share became positive, with their new shares.
+        TQueriesToResume Update(const TRootPtr& previous);
 
     public:
-        const TMonotonic Timestamp = TMonotonic::Now();
+        const TMonotonic Timestamp;
+        const NStatic::TRootPtr StaticTree;
         ui64 TotalCpuLimit = Infinity();
         ui64 TotalMemoryLimit = Infinity();
     };

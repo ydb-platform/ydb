@@ -1,0 +1,5 @@
+SELECT
+    YQL::Append(YQL::Append(items, item), next_item) AS value
+FROM
+    Input
+;

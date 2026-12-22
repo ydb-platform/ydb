@@ -1,7 +1,15 @@
+#include <ydb/public/lib/ydb_cli/commands/sqs_workload/consts.h>
+#include <ydb/public/lib/ydb_cli/commands/sqs_workload/http_client.h>
+#include <ydb/public/lib/ydb_cli/commands/sqs_workload/utils.h>
 #include <ydb/public/lib/ydb_cli/commands/sqs_workload/sqs_workload_run_read.h>
 #include <ydb/public/lib/ydb_cli/commands/sqs_workload/sqs_workload_run_write.h>
 #include <ydb/public/lib/ydb_cli/commands/sqs_workload/sqs_workload_scenario.h>
 #include <ydb/public/lib/ydb_cli/commands/ydb_service_topic.h>
+
+#include <aws/core/http/standard/StandardHttpResponse.h>
+#include <aws/sqs/model/DeleteMessageBatchRequest.h>
+#include <aws/sqs/model/ReceiveMessageRequest.h>
+#include <aws/sqs/model/SendMessageBatchRequest.h>
 
 #include <library/cpp/testing/unittest/registar.h>
 
@@ -29,6 +37,45 @@ namespace NYdb::NConsoleClient {
 
         private:
             Aws::SDKOptions Options;
+        };
+
+        // Keep the AWS request construction and SQS response parsing on the real code path.
+        class TQueueTransport final : public Aws::Http::HttpClient {
+        public:
+            std::shared_ptr<Aws::Http::HttpResponse> MakeRequest(
+                const std::shared_ptr<Aws::Http::HttpRequest>& request,
+                Aws::Utils::RateLimits::RateLimiterInterface*,
+                Aws::Utils::RateLimits::RateLimiterInterface*) const override {
+                UNIT_ASSERT(request->GetMethod() == Aws::Http::HttpMethod::HTTP_POST);
+                UNIT_ASSERT_VALUES_EQUAL(request->GetContentType(), "application/x-amz-json-1.1");
+                ++Calls;
+                Headers = request->GetHeaders();
+                Body = Aws::Utils::Json::JsonValue(*request->GetContentBody());
+                UNIT_ASSERT_C(Body.WasParseSuccessful(), Body.GetErrorMessage());
+                auto response = std::make_shared<Aws::Http::Standard::StandardHttpResponse>(request);
+                response->SetResponseCode(Code);
+                response->GetResponseBody() << Reply;
+                return response;
+            }
+
+            mutable size_t Calls = 0;
+            mutable Aws::Http::HeaderValueCollection Headers;
+            mutable Aws::Utils::Json::JsonValue Body;
+            Aws::Http::HttpResponseCode Code = Aws::Http::HttpResponseCode::OK;
+            Aws::String Reply;
+        };
+
+        class TQueueHttpFactory final : public TMeasuringHttpClientFactory {
+        public:
+            TQueueHttpFactory()
+                : TMeasuringHttpClientFactory(nullptr)
+            {}
+
+            std::shared_ptr<Aws::Http::HttpClient> CreateHttpClient(const Aws::Client::ClientConfiguration&) const override {
+                return Transport;
+            }
+
+            std::shared_ptr<TQueueTransport> Transport = std::make_shared<TQueueTransport>();
         };
 
         template <typename TCommand>
@@ -185,6 +232,142 @@ namespace NYdb::NConsoleClient {
 
             UNIT_ASSERT(scenario.SqsClient);
             scenario.DestroySqsClient();
+        }
+
+        Y_UNIT_TEST(JsonFifoBatchLifecycle) {
+            using namespace Aws::SQS::Model;
+            TAwsSdkGuard awsSdk;
+            auto factory = std::make_shared<TQueueHttpFactory>();
+            Aws::Http::SetHttpClientFactory(factory);
+            Aws::Http::InitHttp();
+            auto& http = *factory->Transport;
+
+            TSqsWorkloadScenario scenario;
+            scenario.Endpoint = "http://localhost:8771";
+            scenario.TotalSec = TDuration::Seconds(1);
+            scenario.WindowSec = TDuration::Seconds(1);
+            scenario.Quiet = true;
+            scenario.ValidateMessagesOrder = true;
+            scenario.AwsAccessKeyId = "test";
+            scenario.AwsSecretKey = "test";
+            scenario.InitStatsCollector(1, 1);
+            auto config = MakeEmptyConfig();
+            config.UseIamAuth = true;
+            config.SecurityToken = "test-subject";
+            scenario.InitSqsClient(config);
+
+            http.Reply = R"({"QueueUrl":"http://localhost:8771/orders@billing"})";
+            const auto url = scenario.GetQueueUrl("orders", "billing");
+            UNIT_ASSERT_VALUES_EQUAL(url, "http://localhost:8771/orders@billing");
+            UNIT_ASSERT_VALUES_EQUAL(http.Headers.at("x-amz-target"), "AmazonSQS.GetQueueUrl");
+            UNIT_ASSERT_VALUES_EQUAL(http.Headers.at("x-yacloud-subjecttoken"), "test-subject");
+            UNIT_ASSERT_VALUES_EQUAL(http.Body.View().GetString("QueueName"), "orders@billing");
+
+            // The workload wrapper uses the start of each message for a millisecond timestamp.
+            SendMessageBatchRequest send;
+            send.SetQueueUrl(url.c_str());
+            send.SetAdditionalCustomHeaderValue(AMZ_TARGET_HEADER, SQS_TARGET_SEND_MESSAGE_BATCH);
+            SendMessageBatchRequestEntry order;
+            order.WithId("first").WithMessageBody("0000000000000_paid")
+                .WithMessageGroupId("shop").WithMessageDeduplicationId("order-1");
+            order.AddMessageAttributes("currency", MessageAttributeValue().WithDataType("String").WithStringValue("USD"));
+            const unsigned char invoice[] = {0, 0xff};
+            order.AddMessageAttributes("invoice", MessageAttributeValue().WithDataType("Binary")
+                .WithBinaryValue(Aws::Utils::ByteBuffer(invoice, sizeof(invoice))));
+            send.AddEntries(order);
+            send.AddEntries(SendMessageBatchRequestEntry().WithId("second").WithMessageBody("0000000000000_refund"));
+            http.Reply = R"({
+                "Successful":[{"Id":"first","MessageId":"m1","MD5OfMessageBody":"abc","SequenceNumber":"42"}],
+                "Failed":[{"Id":"second","Code":"MissingParameter","Message":"Missing group","SenderFault":true}]
+            })";
+            const auto sent = scenario.SqsClient->SendMessageBatch(send);
+            UNIT_ASSERT(sent.IsSuccess());
+            UNIT_ASSERT_VALUES_EQUAL(http.Headers.at("x-amz-target"), "AmazonSQS.SendMessageBatch");
+            UNIT_ASSERT_VALUES_EQUAL(http.Body.View().GetString("QueueUrl"), url.c_str());
+            const auto entries = http.Body.View().GetArray("Entries");
+            UNIT_ASSERT_VALUES_EQUAL(entries.GetLength(), 2);
+            UNIT_ASSERT_VALUES_EQUAL(entries[0].GetString("MessageGroupId"), "shop");
+            UNIT_ASSERT_VALUES_EQUAL(entries[0].GetString("MessageDeduplicationId"), "order-1");
+            const auto attributes = entries[0].GetObject("MessageAttributes");
+            UNIT_ASSERT_VALUES_EQUAL(attributes.GetObject("currency").GetString("StringValue"), "USD");
+            UNIT_ASSERT_VALUES_EQUAL(attributes.GetObject("invoice").GetString("BinaryValue"), "AP8=");
+            UNIT_ASSERT_VALUES_EQUAL(entries[1].GetString("Id"), "second");
+            UNIT_ASSERT(!entries[1].KeyExists("MessageGroupId"));
+            const auto payload = entries[0].GetString("MessageBody");
+            UNIT_ASSERT(ExtractSendTimestamp(payload) > 0);
+            UNIT_ASSERT_VALUES_EQUAL(payload.substr(payload.find('_')), "_paid");
+            UNIT_ASSERT_VALUES_EQUAL(sent.GetResult().GetSuccessful().size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(sent.GetResult().GetSuccessful().front().GetId(), "first");
+            UNIT_ASSERT_VALUES_EQUAL(sent.GetResult().GetSuccessful().front().GetSequenceNumber(), "42");
+            UNIT_ASSERT_VALUES_EQUAL(sent.GetResult().GetFailed().size(), 1);
+            const auto& rejected = sent.GetResult().GetFailed().front();
+            UNIT_ASSERT_VALUES_EQUAL(rejected.GetId(), "second");
+            UNIT_ASSERT_VALUES_EQUAL(rejected.GetCode(), "MissingParameter");
+            UNIT_ASSERT(rejected.GetSenderFault());
+
+            ReceiveMessageRequest receive;
+            receive.SetAdditionalCustomHeaderValue(AMZ_TARGET_HEADER, SQS_TARGET_RECEIVE_MESSAGE);
+            receive.WithQueueUrl(url.c_str()).WithMaxNumberOfMessages(5).WithVisibilityTimeout(30).WithWaitTimeSeconds(1);
+            http.Reply = R"({"Messages":[{"MessageId":"m1","ReceiptHandle":"receipt-1","Body":")" + payload +
+                R"(","MD5OfBody":"abc","MD5OfMessageAttributes":"def","Attributes":{"MessageGroupId":"shop"}}]})";
+            const auto received = scenario.SqsClient->ReceiveMessage(receive);
+            UNIT_ASSERT(received.IsSuccess());
+            UNIT_ASSERT_VALUES_EQUAL(http.Headers.at("x-amz-target"), "AmazonSQS.ReceiveMessage");
+            UNIT_ASSERT_VALUES_EQUAL(http.Body.View().GetInteger("MaxNumberOfMessages"), 5);
+            UNIT_ASSERT_VALUES_EQUAL(http.Body.View().GetInteger("VisibilityTimeout"), 30);
+            UNIT_ASSERT_VALUES_EQUAL(http.Body.View().GetInteger("WaitTimeSeconds"), 1);
+            UNIT_ASSERT_VALUES_EQUAL(received.GetResult().GetMessages().size(), 1);
+            const auto& message = received.GetResult().GetMessages().front();
+            UNIT_ASSERT_VALUES_EQUAL(message.GetMessageId(), sent.GetResult().GetSuccessful().front().GetMessageId());
+            UNIT_ASSERT_VALUES_EQUAL(message.GetBody(), payload);
+            UNIT_ASSERT_VALUES_EQUAL(message.GetAttributes().at(MessageSystemAttributeName::MessageGroupId), "shop");
+
+            DeleteMessageBatchRequest ack;
+            ack.SetQueueUrl(url.c_str());
+            ack.SetAdditionalCustomHeaderValue(AMZ_TARGET_HEADER, SQS_TARGET_DELETE_MESSAGE_BATCH);
+            ack.AddEntries(DeleteMessageBatchRequestEntry().WithId(message.GetMessageId()).WithReceiptHandle(message.GetReceiptHandle()));
+            http.Reply = R"({"Successful":[{"Id":"m1"}]})";
+            const auto deleted = scenario.SqsClient->DeleteMessageBatch(ack);
+            UNIT_ASSERT(deleted.IsSuccess());
+            UNIT_ASSERT_VALUES_EQUAL(http.Headers.at("x-amz-target"), "AmazonSQS.DeleteMessageBatch");
+            const auto acknowledgements = http.Body.View().GetArray("Entries");
+            UNIT_ASSERT_VALUES_EQUAL(acknowledgements.GetLength(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(acknowledgements[0].GetString("Id"), "m1");
+            UNIT_ASSERT_VALUES_EQUAL(acknowledgements[0].GetString("ReceiptHandle"), "receipt-1");
+            UNIT_ASSERT_VALUES_EQUAL(deleted.GetResult().GetSuccessful().size(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(deleted.GetResult().GetSuccessful().front().GetId(), "m1");
+
+            http.Reply = "{}";
+            const auto empty = scenario.SqsClient->ReceiveMessage(receive);
+            UNIT_ASSERT(empty.IsSuccess() && empty.GetResult().GetMessages().empty());
+            // Drain the collected events synchronously. An empty poll must not count as a delivery.
+            scenario.StatsCollector->PrintWindowStatsLoop(std::make_shared<std::atomic_bool>(true));
+            UNIT_ASSERT_VALUES_EQUAL(scenario.StatsCollector->GetTotalReadMessages(), 1);
+
+            http.Reply = R"({"Messages":[{"MessageId":"m0","ReceiptHandle":"receipt-0","Body":"1_old",
+                "MD5OfBody":"abc","MD5OfMessageAttributes":"def","Attributes":{"MessageGroupId":"shop"}}]})";
+            UNIT_ASSERT_EXCEPTION_CONTAINS(scenario.SqsClient->ReceiveMessage(receive), std::runtime_error, "out of order");
+        }
+
+        Y_UNIT_TEST(QueueLookupDoesNotRetryAccessDenied) {
+            TAwsSdkGuard awsSdk;
+            auto factory = std::make_shared<TQueueHttpFactory>();
+            Aws::Http::SetHttpClientFactory(factory);
+            Aws::Http::InitHttp();
+            auto& http = *factory->Transport;
+
+            TSqsWorkloadScenario scenario;
+            scenario.Endpoint = "http://localhost:8771";
+            scenario.AwsAccessKeyId = "test";
+            scenario.AwsSecretKey = "test";
+            scenario.InitSqsClient(MakeEmptyConfig());
+
+            http.Code = Aws::Http::HttpResponseCode::FORBIDDEN;
+            http.Reply = R"({"message":"Access denied"})";
+            UNIT_ASSERT(scenario.GetQueueUrl("orders", "billing", TString("archive")).empty());
+            UNIT_ASSERT_VALUES_EQUAL(http.Calls, 1);
+            UNIT_ASSERT_VALUES_EQUAL(http.Body.View().GetString("QueueName"), "archive");
+            UNIT_ASSERT(!http.Headers.contains("x-yacloud-subjecttoken"));
         }
 
         Y_UNIT_TEST(ReadCommandRegistersAwsSdkLogOption) {

@@ -99,7 +99,7 @@ namespace NKikimr {
 
         void UndertakerCheckToDie(const TActorContext &ctx) {
             if (UndertakerCounter == 0) {
-                ctx.Send(UndertakerNotifyId, new TEvents::TEvPoisonTaken());
+                ctx.Send(UndertakerNotifyId, NActors::NewEvent<TEvents::TEvPoisonTaken>());
                 static_cast<TDerivedActor *>(this)->Die(ctx);
             }
         }

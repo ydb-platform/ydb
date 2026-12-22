@@ -41,7 +41,7 @@ The binary representation of the vector can be stored in the {{ ydb-short-name }
 
 {% note info %}
 
-Currently {{ ydb-short-name }} does not support storing `Tagged`, so before storing binary representation vectors you must call [Untag](../../builtins/basic#as-tagged).
+Currently {{ ydb-short-name }} does not support storing `Tagged`, so before storing binary representation vectors you must call [Untag](../../builtins/basic.md#as-tagged).
 
 {% endnote %}
 
@@ -55,8 +55,12 @@ Currently {{ ydb-short-name }} does not support storing `Tagged`, so before stor
 Knn::ToBinaryStringFloat(List<Float>{Flags:AutoMap})->Tagged<String, "FloatVector">
 Knn::ToBinaryStringFloat16(List<Float>{Flags:AutoMap})->Tagged<String, "Float16Vector">
 Knn::ToBinaryStringBFloat16(List<Float>{Flags:AutoMap})->Tagged<String, "BFloat16Vector">
+Knn::ToBinaryStringFloat8E4M3(List<Float>{Flags:AutoMap})->Tagged<String, "Float8E4M3Vector">
+Knn::ToBinaryStringFloat8E5M2(List<Float>{Flags:AutoMap})->Tagged<String, "Float8E5M2Vector">
 Knn::ToBinaryStringUint8(List<Uint8>{Flags:AutoMap})->Tagged<String, "Uint8Vector">
 Knn::ToBinaryStringInt8(List<Int8>{Flags:AutoMap})->Tagged<String, "Int8Vector">
+Knn::ToBinaryStringUint4(List<Uint8>{Flags:AutoMap})->Tagged<String, "Uint4Vector">
+Knn::ToBinaryStringInt4(List<Int8>{Flags:AutoMap})->Tagged<String, "Int4Vector">
 Knn::ToBinaryStringBit(List<Double>{Flags:AutoMap})->Tagged<String, "BitVector">
 Knn::ToBinaryStringBit(List<Float>{Flags:AutoMap})->Tagged<String, "BitVector">
 Knn::ToBinaryStringBit(List<Uint8>{Flags:AutoMap})->Tagged<String, "BitVector">
@@ -68,13 +72,17 @@ Knn::FloatFromBinaryString(String{Flags:AutoMap})->List<Float>?
 
 Conversion functions for vector data convert an array of elements into a byte string with the following format:
 
-- **Main part** — a contiguous array of elements ([knn-serializer.h](https://github.com/ydb-platform/ydb/blob/0b506f56e399e0b4e6a6a4267799da68a3164bf7/ydb/library/yql/udfs/common/knn/knn-serializer.h#L19))
-- **Type** — 1 byte at the end of the string that specifies the data type ([knn-defines.h](https://github.com/ydb-platform/ydb/blob/24026648dd7463d58e1470aa8981b17677116e7c/ydb/library/yql/udfs/common/knn/knn-defines.h#L5)):
+- **Main part** — a contiguous array of elements ([knn-serializer-shared.h](https://github.com/ydb-platform/ydb/blob/4b6ee4f96913d1f7e21f7674fca6ab4abb1bc091/ydb/library/yql/udfs/common/knn/knn-serializer-shared.h))
+- **Type** — 1 byte at the end of the string that specifies the data type ([knn-defines.h](https://github.com/ydb-platform/ydb/blob/4b6ee4f96913d1f7e21f7674fca6ab4abb1bc091/ydb/library/yql/udfs/common/knn/knn-defines.h)):
   - `1` — `Float` (4 bytes per element)
   - `2` — `Uint8` (1 byte per element)
   - `3` — `Int8` (1 byte per element)
   - `4` — `Float16` (2 bytes per element, [IEEE-754 binary16](https://en.wikipedia.org/wiki/Half-precision_floating-point_format))
   - `5` — `BFloat16` (2 bytes per element, [bfloat16](https://en.wikipedia.org/wiki/Bfloat16_floating-point_format))
+  - `6`: `Float8E4M3` (1 byte per element, [E4M3FN](https://en.wikipedia.org/wiki/Minifloat#Machine_learning))
+  - `7`: `Float8E5M2` (1 byte per element, [E5M2](https://en.wikipedia.org/wiki/Minifloat#Machine_learning))
+  - `8`: `Uint4` (4 bits per element)
+  - `9`: `Int4` (4 bits per element)
   - `10` — `Bit` (1 bit per element)
 
 For example, a vector of 5 elements of type `Float` will be serialized into a 21-byte string:
@@ -82,11 +90,99 @@ For example, a vector of 5 elements of type `Float` will be serialized into a 21
 
 The `Bit` format has an additional byte before the type marker storing the number of unused bits in the last data byte.
 
+The `Uint4` and `Int4` formats pack two coordinates per byte: the first occupies the low four bits, and the second occupies the high four bits. `Int4` uses two's complement.
+
+An additional byte before the type marker stores the number of unused four-bit positions: `0` for an even dimension and `1` for an odd dimension. For an odd dimension, the unused high four bits of the last data byte must be zero.
+
+The serialized length is `ceil(N / 2) + 2` bytes for `N` coordinates. For example, five coordinates occupy five bytes: three bytes of coordinate data, one padding-count byte, and one type byte.
+
 #### Implementation details {#functions-convert-details}
 
 `ToBinaryStringFloat16` and `ToBinaryStringBFloat16` round `Float` coordinates to the nearest representable value, with ties to even. `FloatFromBinaryString` converts them back to `Float`. Use `vector_type=float16` or `vector_type=bfloat16` for vector indexes storing these formats.
 
 The `ToBinaryStringBit` function maps coordinates that are greater than `0` to `1`. All other coordinates are mapped to `0`.
+
+`ToBinaryStringFloat8E4M3` and `ToBinaryStringFloat8E5M2` convert `List<Float>` to E4M3FN (maximum finite magnitude 448) and E5M2 (57344), respectively, without scaling. Both round to the nearest representable value, with ties to even, saturate overflow and infinities to the maximum finite value with the same sign, and convert NaN inputs to a canonical NaN. Calculations use `Float`. For vector indexes, use `vector_type="float8_e4m3"` or `vector_type="float8_e5m2"`.
+
+`ToBinaryStringInt4` and `ToBinaryStringUint4` convert `List<Int8>` and `List<Uint8>` to packed 4-bit vectors, clamping coordinates to [-8, 7] and [0, 15], respectively, without scaling. Distance and similarity functions return `NULL` for malformed packed data. For vector indexes, use `vector_type="int4"` or `vector_type="uint4"`.
+
+`FloatFromBinaryString` decodes these formats to `List<Float>` containing the quantized coordinates. Serialize query vectors using the same format as the stored vectors.
+
+{% if backend_name == "YDB" %}
+
+### Text embedder {#applyremoteembedder}
+
+`ApplyRemoteEmbedder` calls a remote model from YQL to convert text into numeric vectors for vector search. The function accepts a single string or a batch of rows. It sends rows from the table to the service in batches. The service must support the [OpenAI Embeddings API](https://developers.openai.com/api/reference/resources/embeddings/methods/create). See the [text embedding examples](#applyremoteembedder-examples).
+
+#### Scalar signature {#applyremoteembedder-scalar}
+
+```text
+Knn::ApplyRemoteEmbedder(
+    Text: String, Model: String, BaseUrl: String, SecretPath: String,
+    MaxRetries: Uint32?, Timeout: Uint32?
+) -> Struct<Embedding: String, Status: Uint32>
+```
+
+#### Batch signature {#applyremoteembedder-batch}
+
+```text
+Knn::ApplyRemoteEmbedder(
+    InputStream: Stream<Struct<Text: String, PassThrough: T>>,
+    Model: String, BaseUrl: String, SecretPath: String,
+    BatchSize: Uint32?, MaxTokensPerSecond: Uint32?, MaxRetries: Uint32?, Timeout: Uint32?
+) -> Stream<Struct<Embedding: String, PassThrough: T, Status: Uint32>>
+```
+
+#### Parameters {#applyremoteembedder-options}
+
+| Argument | Default | Effect |
+| --- | --- | --- |
+| `InputStream` | Required for batch calls | A stream with exactly two fields in each row. `Text` is a `String` containing the text for the model. `PassThrough` can have any type `T` and contains metadata that the function returns with the embedding. For example, pass a document ID to join the result with the source table. |
+| `Text` | Required for scalar calls | Text the function sends to the model. |
+| `Model` | Required | ID of a model supported by the service. |
+| `BaseUrl` | Required | Absolute HTTPS URL reachable from the database nodes. It can include a port and a path prefix. The function rejects URLs with embedded credentials, a query string (including API version parameters), or a fragment. |
+| `SecretPath` | Required | Absolute path to the schema secret containing the service's API token, supplied as a `String` literal. {{ ydb-short-name }} adds the `Bearer` prefix when it sends the token. To store the token, use the [CREATE SECRET](../../syntax/create-secret.md) statement. The user running the query needs the [`SELECT ROW` permission on the secret](../../../../concepts/datamodel/secrets.md#secret_access). |
+| `BatchSize` | `32` | Maximum rows per batch request. Must be greater than zero. |
+| `MaxTokensPerSecond` | `0` | Target number of input tokens per second during batch processing. Use `0` for no limit. |
+| `MaxRetries` | `5` | Number of additional attempts after a transport error or HTTP `408`, `429`, or `5xx`. Use `0` for one attempt. |
+| `Timeout` | `60` | Timeout in seconds for each HTTP attempt. Must be greater than zero. All attempts and waits for one text or one batch share a limit of `2 × Timeout` seconds. For example, with `Timeout = 30`, one attempt can take up to 30 seconds, and all attempts and waits can take up to 60 seconds in total. |
+
+#### Implementation details
+
+The function appends `/embeddings` to the base path and sends a JSON `POST` request for `float` coordinates. For example, the base URL `https://api.openai.com/v1` yields the path `/v1/embeddings`.
+
+A batch holds at most 1,024 rows and 1 MiB of estimated input, including row overhead and measurable `PassThrough` data. The function matches each vector to its input row by the `index` in the service response.
+
+If the UDF cannot estimate the size of a `PassThrough` value, as with a dictionary (`Dict`), it sends that row in a batch of its own regardless of `BatchSize`. Pass a small document ID for predictable batching.
+
+When rate limiting is enabled, the function estimates one token per input byte, with a minimum of one per text.
+
+##### Results and errors {#applyremoteembedder-results}
+
+On success, `Status` contains the HTTP `2xx` status and `Embedding` contains a [binary `Float` vector](#functions-convert-format). You can write it directly to a `String` column, pass it to a [distance function](#functions-distance), or inspect its coordinates with `FloatFromBinaryString`.
+
+On a failed request, `Embedding` is an empty string. A failed batch returns one row per input, each with its original `PassThrough` and the same `Status`.
+
+| `Status` | Cause |
+| --- | --- |
+| `0` | The final attempt failed with a transport error, such as a timeout. |
+| `300`-`499` | The service returned an error. Retries depend on the response status and `MaxRetries`. For example, a `429` response is eligible for retry even if its body exceeds 16 MiB. If it is the final response, the function returns `429`. |
+| `502` | The function received an invalid HTTP response, such as a response with more than 64 KiB of headers or a `2xx` response with a compressed body. |
+| `502` | The HTTP `2xx` response body exceeds 16 MiB. The function stops processing the response immediately. |
+| `502` | The HTTP `2xx` response contains invalid embedding data, for example a row's vector is missing. The function stops processing the response immediately. |
+| `502` | With rate limiting enabled, the count in `usage.prompt_tokens` exceeds the function's estimate by at least `2 × Timeout × MaxTokensPerSecond` tokens. The function discards the entire batch's vectors even after HTTP `200`. To raise this threshold, increase `Timeout` or `MaxTokensPerSecond`. |
+
+The YQL query fails in the following cases.
+
+| Cause | Condition |
+| --- | --- |
+| Invalid arguments | For example, `Timeout` is zero. |
+| Unavailable secret | The function cannot retrieve the secret specified by `SecretPath`. |
+| Text size limit | The input text exceeds 1 MiB in a scalar call. |
+| Row size limit | An input row exceeds the size limit in bytes. |
+| Time limit | The delay required by the token rate limit reaches or exceeds the time remaining for the batch. |
+
+{% endif %}
 
 ### Distance and similarity functions {#functions-distance}
 
@@ -123,7 +219,7 @@ In case of mismatched lengths or formats, these functions return `NULL`.
 
 {% note info %}
 
-All distance and similarity functions support overloads when first or second arguments are `Tagged<String, "FloatVector">`, `Tagged<String, "Float16Vector">`, `Tagged<String, "BFloat16Vector">`, `Tagged<String, "Uint8Vector">`, `Tagged<String, "Int8Vector">`, `Tagged<String, "BitVector">`.
+All distance and similarity functions support overloads when first or second arguments are `Tagged<String, "FloatVector">`, `Tagged<String, "Float16Vector">`, `Tagged<String, "BFloat16Vector">`, `Tagged<String, "Float8E4M3Vector">`, `Tagged<String, "Float8E5M2Vector">`, `Tagged<String, "Uint8Vector">`, `Tagged<String, "Int8Vector">`, `Tagged<String, "Uint4Vector">`, `Tagged<String, "Int4Vector">`, `Tagged<String, "BitVector">`.
 
 If both arguments are `Tagged`, tag values should match, or the query will raise an error.
 
@@ -145,7 +241,7 @@ Error: Failed to find UDF function: Knn.CosineDistance, reason: Error: Module: K
 CREATE TABLE Facts (
     id Uint64,        -- Id of fact
     user Utf8,        -- User name
-    fact Utf8,        -- Human-readable description of a user fact
+    fact Utf8 NULL,   -- Human-readable description of a user fact
     embedding String, -- Binary representation of embedding vector (result of Knn::ToBinaryStringFloat)
     PRIMARY KEY (id)
 );
@@ -281,7 +377,23 @@ $facts = AsList(
 
 An ML model can do quantization, or it can be done manually with YQL.
 
-Below there is a quantization example in YQL.
+The following examples show quantization in YQL.
+
+#### Float -> FP8 {#approximate-vector-search-scalar-quantization-fp8}
+
+```yql
+$vector = Knn::ToBinaryStringFloat8E4M3([1.0625f, 2.0f]);
+SELECT Knn::FloatFromBinaryString($vector); -- [1.0, 2.0]
+```
+
+#### Int8/Uint8 -> Int4/Uint4 {#approximate-vector-search-scalar-quantization-int4}
+
+```yql
+$signed = Knn::ToBinaryStringInt4([-128t, -9t, 8t, 127t]);
+$unsigned = Knn::ToBinaryStringUint4([0ut, 15ut, 16ut, 255ut]);
+SELECT Knn::FloatFromBinaryString($signed); -- [-8.0, -8.0, 7.0, 7.0]
+SELECT Knn::FloatFromBinaryString($unsigned); -- [0.0, 15.0, 15.0, 15.0]
+```
 
 #### Float -> Int8 {#approximate-vector-search-scalar-quantization-map}
 
@@ -342,3 +454,50 @@ LIMIT $K;
 ```
 
 {% endif %}
+
+{% if backend_name == "YDB" %}
+
+## Embedding computation examples {#applyremoteembedder-examples}
+
+### Compute vector for a search phrase
+
+This query computes a vector for a search phrase and returns the ten closest facts by cosine distance. Use the same model, `text-embedding-3-small`, for the vectors stored in `Facts.embedding`. Each attempt to call the embedding service has a 30-second timeout and uses the token stored at `/Root/embedder_token`.
+
+```yql
+$embedding = (SELECT Knn::ApplyRemoteEmbedder(
+    'How do I reset my password?', 'text-embedding-3-small',
+    'https://api.openai.com/v1', '/Root/embedder_token', 30u AS Timeout
+));
+
+SELECT id, fact, Knn::CosineDistance(embedding, $embedding.Embedding) AS distance
+FROM Facts
+ORDER BY distance ASC
+LIMIT 10;
+```
+
+### Compute vectors in batches
+
+This query sends batches of texts from the [`Facts` table](#exact-vector-search-examples-create) to the embedding service and receives a batch of vectors for each request. It skips rows where `fact` is `NULL` or an empty string. `CAST(fact AS String)` yields `String?`, and [`Unwrap`](../../builtins/basic.md#unwrap) extracts the `String` required for `Text`.
+
+`PROCESS ... USING` passes the rows to the function through `TableRows()`. The final `SELECT` returns each successful embedding with its fact ID.
+
+```yql
+$input = SELECT
+    Unwrap(CAST(fact AS String)) AS Text,
+    id AS PassThrough
+FROM Facts
+WHERE fact IS NOT NULL AND Length(fact) > 0;
+
+$results = PROCESS $input
+    USING Knn::ApplyRemoteEmbedder(
+        TableRows(), 'text-embedding-3-small', 'https://api.openai.com/v1',
+        '/Root/embedder_token', 16u
+    );
+
+SELECT PassThrough AS id, Embedding
+FROM $results
+WHERE Status BETWEEN 200u AND 299u;
+```
+
+{% endif %}
+

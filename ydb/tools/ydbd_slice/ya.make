@@ -28,6 +28,7 @@ PY_SRCS(
 
 PEERDIR(
     ydb/tools/cfg
+    ydb/tools/cfg/config_yaml
     ydb/public/sdk/python
     ydb/public/sdk/python/enable_v3_new_behavior
     contrib/python/PyYAML

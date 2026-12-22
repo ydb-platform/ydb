@@ -19,6 +19,9 @@ message TPageCollection {
 
     optional TLargeGlobId LargeGlobId = 6;
 
+    // Payload blobs use LargeGlobId.Group unless stored in a separate BlobStorage group.
+    optional uint32 DataGroup = 7;
+
     // Page collection may be serialized with some meta blobs (its meanings is defined
     // at application level), may be used for quick cooking on a receiver side,
     // i.e. without extra blob loadings at page collection warming stage. This kind of
@@ -49,6 +52,13 @@ message TBundle {
     // An optional epoch used for ordering bundles in logical time
 
     optional int64 Epoch = 5;
+
+    // Overrides the common TLogTableSnap.CompactionLevel for this bundle.
+    // When absent, the bundle inherits the common level.
+    // Allows one atomic part switch to introduce outputs at different levels.
+    // Ordinary levels are generations; 255 minus the stable tier slot denotes
+    // that tier's final parts. Slot 0 is default.
+    optional uint32 CompactionLevel = 6;
 }
 
 message TBundleChange {
@@ -92,6 +102,8 @@ message TLogTableSnap {
     optional uint32 Legacy2_ = 5;
     optional uint32 Legacy3_ = 6;
 
+    // Common level for bundles without their own CompactionLevel,
+    // and for legacy DbPartMetaInfoBody entries.
     optional uint32 CompactionLevel = 7;
 
     repeated TBundle Bundles = 8;
@@ -203,6 +215,8 @@ message TTablePartSwitch {
 
     repeated NKikimrProto.TLogoBlobID LeavingTxStatus = 16;
     optional TLogTxStatusSnap IntroducedTxStatus = 17;
+
+    reserved 18;
 }
 
 message TExternalGcEntry {

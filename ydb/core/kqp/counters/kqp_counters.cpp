@@ -250,6 +250,9 @@ void TKqpCountersBase::Init() {
     CompileTotal = YdbGroup->GetNamedCounter("name", "table.query.compilation.count", true);
     CompileNewRBOSuccess = KqpGroup->GetCounter("Compilation/NewRBO/Success", true);
     CompileNewRBOFailed = KqpGroup->GetCounter("Compilation/NewRBO/Failed", true);
+    PreCboGraphAttempts = KqpGroup->GetCounter("Compilation/PreCboGraph/Attempts", true);
+    PreCboGraphResumed = KqpGroup->GetCounter("Compilation/PreCboGraph/Resumed", true);
+    PreCboGraphRejected = KqpGroup->GetCounter("Compilation/PreCboGraph/Rejected", true);
     CompileErrors = YdbGroup->GetNamedCounter("name", "table.query.compilation.error_count", true);
     CompileActive = YdbGroup->GetNamedCounter("name", "table.query.compilation.active_count", false);
 
@@ -779,10 +782,34 @@ TKqpCounters::TKqpCounters(const ::NMonitoring::TDynamicCounterPtr& counters, co
     CompileQueryCacheSize = YdbGroup->GetNamedCounter("name", "table.query.compilation.cached_query_count", false);
     CompileQueryCacheBytes = YdbGroup->GetNamedCounter("name", "table.query.compilation.cache_size_bytes", false);
     CompileQueryCacheEvicted = YdbGroup->GetNamedCounter("name", "table.query.compilation.cache_evictions", true);
+    CompileQueryCacheVersion = KqpGroup->GetCounter("Compilation/QueryCache/Version", false);
+    PreCboGraphEnabled = KqpGroup->GetCounter("Compilation/PreCboGraph/Enabled", false);
+    PreCboGraphs = KqpGroup->GetCounter("Compilation/QueryCache/PreCboGraphs", false);
+    PreCboGraphBytes = KqpGroup->GetCounter("Compilation/QueryCache/PreCboGraphBytes", false);
+    PreCboGraphBudgetBytes = KqpGroup->GetCounter("Compilation/PreCboGraph/BudgetBytes", false);
+    PreCboGraphStored = KqpGroup->GetCounter("Compilation/PreCboGraph/Stored", true);
+    PreCboGraphBudgetRejected = KqpGroup->GetCounter("Compilation/PreCboGraph/BudgetRejected", true);
+    PreCboGraphDuration = KqpGroup->GetHistogram(
+        "Compilation/PreCboGraph/DurationMs", NMonitoring::ExponentialHistogram(20, 2, 1));
+    WithoutPreCboGraphDuration = KqpGroup->GetHistogram(
+        "Compilation/WithoutPreCboGraph/DurationMs", NMonitoring::ExponentialHistogram(20, 2, 1));
+    PreCboGraphCpuTimeUs = KqpGroup->GetCounter("Compilation/PreCboGraph/CPUTimeUs", true);
+    WithoutPreCboGraphCpuTimeUs = KqpGroup->GetCounter("Compilation/WithoutPreCboGraph/CPUTimeUs", true);
+    PeepholeCache.Hits = KqpGroup->GetCounter("Compilation/PeepholeCache/Hits", true);
+    PeepholeCache.Misses = KqpGroup->GetCounter("Compilation/PeepholeCache/Misses", true);
+    PeepholeCache.Bytes = KqpGroup->GetCounter("Compilation/PeepholeCache/Bytes");
+    PeepholeCache.Entries = KqpGroup->GetCounter("Compilation/PeepholeCache/Entries");
+    PeepholeCache.Evictions = KqpGroup->GetCounter("Compilation/PeepholeCache/Evictions", true);
+    PeepholeCache.RejectedTooLarge = KqpGroup->GetCounter("Compilation/PeepholeCache/RejectedTooLarge", true);
     CompileQueueWaitTime = KqpGroup->GetHistogram(
         "Compilation/QueueWaitTimeMs", NMonitoring::ExponentialHistogram(20, 2, 1));
 
     CompileQueueSize = KqpGroup->GetCounter("Compilation/QueueSize", false);
+    ColumnExpressionValidationQueueSize = KqpGroup->GetCounter("ColumnExpressionValidation/QueueSize", false);
+    ColumnExpressionValidationQueueWaitTime = KqpGroup->GetHistogram(
+        "ColumnExpressionValidation/QueueWaitTimeMs", NMonitoring::ExponentialHistogram(20, 2, 1));
+    ColumnExpressionValidationRejected = KqpGroup->GetCounter("ColumnExpressionValidation/Requests/Rejected", true);
+    ColumnExpressionValidationTimeout = KqpGroup->GetCounter("ColumnExpressionValidation/Requests/Timeout", true);
 
     /* Compile computation pattern service */
     CompiledComputationPatterns = KqpGroup->GetCounter("ComputationPatternCompilation/CompiledComputationPatterns");
@@ -853,6 +880,9 @@ TKqpCounters::TKqpCounters(const ::NMonitoring::TDynamicCounterPtr& counters, co
     DataShardIteratorFails = KqpGroup->GetCounter("IteratorReads/DatashardFails", true);
     DataShardIteratorMessages = KqpGroup->GetCounter("IteratorReads/DatashardMessages", true);
     IteratorDeliveryProblems = KqpGroup->GetCounter("IteratorReads/DeliveryProblems", true);
+    VectorScoreRows = KqpGroup->GetCounter("IteratorReads/VectorScoreRows", true);
+    VectorScoreEmbeddingPayloadBytes = KqpGroup->GetCounter("IteratorReads/VectorScoreEmbeddingPayloadBytes", true);
+    VectorScoreOmittedRows = KqpGroup->GetCounter("IteratorReads/VectorScoreOmittedRows", true);
     StreamLookupIteratorTotalQuotaBytesInFlight = KqpGroup->GetCounter("IteratorReads/StreamLookupIteratorTotalQuotaBytesInFlight", false);
     StreamLookupIteratorTotalQuotaBytesExceeded = KqpGroup->GetCounter("IteratorReads/StreamLookupIteratorTotalQuotaBytesExceeded", true);
     
@@ -1149,6 +1179,18 @@ void TKqpCounters::ReportCompileQueueWaitTime(const TDuration& duration) {
     CompileQueueWaitTime->Collect(duration.MilliSeconds());
 }
 
+void TKqpCounters::ReportColumnExpressionValidationQueueWaitTime(const TDuration& duration) {
+    ColumnExpressionValidationQueueWaitTime->Collect(duration.MilliSeconds());
+}
+
+void TKqpCounters::ReportColumnExpressionValidationStatus(Ydb::StatusIds::StatusCode status) {
+    if (status == Ydb::StatusIds::OVERLOADED) {
+        ColumnExpressionValidationRejected->Inc();
+    } else if (status == Ydb::StatusIds::TIMEOUT) {
+        ColumnExpressionValidationTimeout->Inc();
+    }
+}
+
 void TKqpCounters::ReportLeaseUpdateLatency(const TDuration& duration) {
     LeaseUpdateLatency->Collect(duration.MilliSeconds());
 }
@@ -1373,6 +1415,27 @@ void TKqpCounters::ReportCompileNewRBOFailed(TKqpDbCountersPtr dbCounters) {
     TKqpCountersBase::ReportCompileNewRBOFailed();
     if (dbCounters) {
         dbCounters->ReportCompileNewRBOFailed();
+    }
+}
+
+void TKqpCounters::ReportPreCboGraphAttempt(const TKqpDbCountersPtr& dbCounters) {
+    PreCboGraphAttempts->Inc();
+    if (dbCounters) {
+        dbCounters->PreCboGraphAttempts->Inc();
+    }
+}
+
+void TKqpCounters::ReportPreCboGraphResumed(const TKqpDbCountersPtr& dbCounters) {
+    PreCboGraphResumed->Inc();
+    if (dbCounters) {
+        dbCounters->PreCboGraphResumed->Inc();
+    }
+}
+
+void TKqpCounters::ReportPreCboGraphRejected(const TKqpDbCountersPtr& dbCounters) {
+    PreCboGraphRejected->Inc();
+    if (dbCounters) {
+        dbCounters->PreCboGraphRejected->Inc();
     }
 }
 

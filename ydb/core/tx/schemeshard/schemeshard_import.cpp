@@ -6,6 +6,7 @@
 
 #include <ydb/core/tx/schemeshard/index/index_build_info.h>
 
+#include <util/generic/algorithm.h>
 #include <util/generic/xrange.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::IMPORT
@@ -17,7 +18,9 @@ namespace {
 
     void FillIssues(NKikimrImport::TImport& import, const TImportInfo& importInfo,
         NYql::TSeverityIds::ESeverityId severity = NYql::TSeverityIds::S_ERROR) {
-        if (importInfo.Issue) {
+        if (importInfo.Issue && !AnyOf(importInfo.Items, [&](const auto& item) {
+            return item.Issue == importInfo.Issue;
+        })) {
             AddIssue(import, importInfo.Issue, severity);
         }
 
@@ -130,11 +133,14 @@ namespace {
 
     void FillItemProgress(TSchemeShard* ss, const TImportInfo& importInfo, ui32 itemIdx,
         Ydb::Import::ImportItemProgress& itemProgress) {
+        Y_ABORT_UNLESS(itemIdx < importInfo.Items.size());
+        const auto& item = importInfo.Items.at(itemIdx);
+        if (item.Kesus) {
+            return;
+        }
 
         AddTransferringItemProgress(ss, importInfo, itemIdx, itemProgress);
 
-        Y_ABORT_UNLESS(itemIdx < importInfo.Items.size());
-        const auto& item = importInfo.Items.at(itemIdx);
         if (!item.Table || !itemProgress.has_start_time()) {
             return;
         }
@@ -253,7 +259,9 @@ void TSchemeShard::PersistCreateImport(NIceDb::TNiceDb& db, const TImportInfo& i
         NIceDb::TUpdate<Schema::Imports::DomainPathLocalId>(importInfo.DomainPathId.LocalPathId),
         NIceDb::TUpdate<Schema::Imports::Items>(importInfo.Items.size()),
         NIceDb::TUpdate<Schema::Imports::PeerName>(importInfo.PeerName),
-        NIceDb::TUpdate<Schema::Imports::SanitizedToken>(importInfo.SanitizedToken)
+        NIceDb::TUpdate<Schema::Imports::SanitizedToken>(importInfo.SanitizedToken),
+        NIceDb::TUpdate<Schema::Imports::CanRestoreRateLimiterMetering>(importInfo.CanRestoreRateLimiterMetering),
+        NIceDb::TUpdate<Schema::Imports::EnableTableChecksum>(importInfo.EnableBackupTableChecksum)
     );
 
     if (importInfo.UserSID) {
@@ -278,16 +286,21 @@ void TSchemeShard::PersistNewImportItem(NIceDb::TNiceDb& db, const TImportInfo& 
         NIceDb::TUpdate<Schema::ImportItems::SrcPath>(item.SrcPath),
         NIceDb::TUpdate<Schema::ImportItems::ParentIndex>(item.ParentIdx)
     );
+    if (item.ExportItemIV) {
+        db.Table<Schema::ImportItems>().Key(importInfo.Id, itemIdx).Update(
+            NIceDb::TUpdate<Schema::ImportItems::EncryptionIV>(item.ExportItemIV->GetBinaryString())
+        );
+    }
 }
 
-void TSchemeShard::PersistSchemaMappingImportFields(NIceDb::TNiceDb& db, const TImportInfo& importInfo, ui32 itemsSizeBefore) {
-    for (ui32 itemIdx = importInfo.Items.size(); itemIdx < itemsSizeBefore; ++itemIdx) {
+void TSchemeShard::PersistSchemaMappingImportFields(NIceDb::TNiceDb& db, const TImportInfo& importInfo, const TVector<TImportInfo::TItem>& resolvedItems) {
+    for (ui32 itemIdx = resolvedItems.size(); itemIdx < importInfo.Items.size(); ++itemIdx) {
         db.Table<Schema::ImportItems>().Key(importInfo.Id, itemIdx).Delete();
     }
 
     // There can be new items, so do at least the same as for creation
-    for (ui32 itemIdx : xrange(importInfo.Items.size())) {
-        const auto& item = importInfo.Items.at(itemIdx);
+    for (ui32 itemIdx : xrange(resolvedItems.size())) {
+        const auto& item = resolvedItems.at(itemIdx);
 
         db.Table<Schema::ImportItems>().Key(importInfo.Id, itemIdx).Update(
             NIceDb::TUpdate<Schema::ImportItems::DstPathName>(item.DstPathName),
@@ -295,6 +308,11 @@ void TSchemeShard::PersistSchemaMappingImportFields(NIceDb::TNiceDb& db, const T
             NIceDb::TUpdate<Schema::ImportItems::SrcPrefix>(item.SrcPrefix),
             NIceDb::TUpdate<Schema::ImportItems::SrcPath>(item.SrcPath)
         );
+        if (item.HasIndexMapping()) {
+            db.Table<Schema::ImportItems>().Key(importInfo.Id, itemIdx).Update(
+                NIceDb::TUpdate<Schema::ImportItems::IndexIVs>(item.ExportIndexIVs)
+            );
+        }
         if (item.ExportItemIV) {
             db.Table<Schema::ImportItems>().Key(importInfo.Id, itemIdx).Update(
                 NIceDb::TUpdate<Schema::ImportItems::EncryptionIV>(item.ExportItemIV->GetBinaryString())
@@ -383,6 +401,10 @@ void TSchemeShard::PersistImportItemScheme(NIceDb::TNiceDb& db, const TImportInf
         );
     }
 
+    if (item.Kesus) {
+        record.Update(NIceDb::TUpdate<Schema::ImportItems::Kesus>(item.Kesus->SerializeAsString()));
+    }
+
     if (item.SysView) {
         record.Update(
             NIceDb::TUpdate<Schema::ImportItems::SysView>(item.SysView->SerializeAsString())
@@ -467,6 +489,10 @@ void TSchemeShard::Handle(TEvPrivate::TEvImportSchemeQueryResult::TPtr& ev, cons
     Execute(CreateTxProgressImport(ev), ctx);
 }
 
+void TSchemeShard::Handle(TEvPrivate::TEvImportKesusResult::TPtr& ev, const TActorContext& ctx) {
+    Execute(CreateTxProgressImport(ev), ctx);
+}
+
 void TSchemeShard::ResumeImports(const TVector<ui64>& ids, const TActorContext& ctx) {
     for (const ui64 id : ids) {
         Execute(CreateTxProgressImport(id), ctx);
@@ -504,7 +530,8 @@ bool NeedToBuildIndexes(const TImportInfo& importInfo, ui32 itemIdx) {
         case Ydb::Import::ImportFromS3Settings::INDEX_POPULATION_MODE_BUILD:
             return true;
         case Ydb::Import::ImportFromS3Settings::INDEX_POPULATION_MODE_AUTO:
-            return item.ChildItems.empty();
+            // During scheme validation the impl tables have been downloaded but have no child items yet.
+            return item.MaterializedIndexes.empty() && item.ChildItems.empty();
         case Ydb::Import::ImportFromS3Settings::INDEX_POPULATION_MODE_IMPORT:
             return false;
         default:

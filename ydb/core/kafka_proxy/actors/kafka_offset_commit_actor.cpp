@@ -143,11 +143,17 @@ void TKafkaOffsetCommitActor::Handle(TEvTabletPipe::TEvClientDestroyed::TPtr& ev
 
 void TKafkaOffsetCommitActor::ProcessPipeProblem(ui64 tabletId, const TActorContext& ctx) {
     auto cookiesIt = TabletIdToCookies.find(tabletId);
-    AFL_ENSURE(cookiesIt != TabletIdToCookies.end())("tablet_id", tabletId)("group", Message->GroupId.value())("database", Context->DatabasePath);
+    YDB_LOG_ENSURE(cookiesIt != TabletIdToCookies.end(),
+        {"tabletId", tabletId},
+        {"group", Message->GroupId.value()},
+        {"database", Context->DatabasePath});
 
     for (auto cookie: cookiesIt->second) {
         auto requestInfoIt = CookieToRequestInfo.find(cookie);
-        AFL_ENSURE(requestInfoIt != CookieToRequestInfo.end())("tablet_id", tabletId)("cookie", cookie)("database", Context->DatabasePath);
+        YDB_LOG_ENSURE(requestInfoIt != CookieToRequestInfo.end(),
+            {"tabletId", tabletId},
+            {"cookie", cookie},
+            {"database", Context->DatabasePath});
 
         if (!requestInfoIt->second.Done) {
             requestInfoIt->second.Done = true;
@@ -319,7 +325,9 @@ void TKafkaOffsetCommitActor::SendCommits(const TActorContext& ctx) {
 void TKafkaOffsetCommitActor::Handle(TEvPersQueue::TEvResponse::TPtr& ev, const TActorContext& ctx) {
     const auto& partitionResult = ev->Get()->Record.GetPartitionResponse();
     auto requestInfo = CookieToRequestInfo.find(partitionResult.GetCookie());
-    AFL_ENSURE(requestInfo != CookieToRequestInfo.end())("cookie", partitionResult.GetCookie())("database", Context->DatabasePath);
+    YDB_LOG_ENSURE(requestInfo != CookieToRequestInfo.end(),
+        {"cookie", partitionResult.GetCookie()},
+        {"database", Context->DatabasePath});
 
     requestInfo->second.Done = true;
     const auto pqError = ev->Get()->Record.GetErrorCode();
@@ -397,7 +405,8 @@ void TKafkaOffsetCommitActor::SendAuthRequest(const NActors::TActorContext& ctx)
         topicConverterFactory
     );
 
-    auto topicsToConverter = topicHandler->GetReadTopicsList(topicsToResolve, false, Context->DatabasePath);
+    auto topicsToConverter = topicHandler->GetReadTopicsList(topicsToResolve, false, Context->DatabasePath,
+        NKikimr::AppData()->FeatureFlags.GetEnableRelativePaths());
     if (!topicsToConverter.IsValid) {
         YDB_LOG_CRIT("Commit offsets failed. topicsToConverter is not valid",
             {LogPrefix()});
@@ -408,7 +417,7 @@ void TKafkaOffsetCommitActor::SendAuthRequest(const NActors::TActorContext& ctx)
 
     AuthInitActor = ctx.Register(new NKikimr::NGRpcProxy::V1::TReadInitAndAuthActor(
             ctx, ctx.SelfID, Message->GroupId.value(), 0, "",
-            NKikimr::NMsgBusProxy::CreatePersQueueMetaCacheV2Id(), NKikimr::MakeSchemeCacheID(), nullptr, Context->Token.UserToken, topicsToConverter,
+            Context->DatabasePath, NKikimr::MakeSchemeCacheID(), nullptr, Context->Token.UserToken, topicsToConverter,
         topicHandler->GetLocalCluster(), false)
     );
 }

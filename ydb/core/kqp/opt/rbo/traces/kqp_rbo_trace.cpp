@@ -1,3 +1,4 @@
+#include "../explain/kqp_explain_context.h"
 #include "kqp_rbo_trace.h"
 
 #include <yql/essentials/ast/yql_type_string.h>
@@ -620,10 +621,11 @@ optimizer_trace::Node BuildPlanNode(
     TPlanProps& planProps,
     ui32 opts,
     const std::string& id,
-    TTraceBuildState* state)
+    TTraceBuildState* state,
+    TExplainContext& explain)
 {
     const auto& registry = planProps.InfoUnitRegistry;
-    optimizer_trace::Node node(id, ToStdString(op->GetExplainName()), ToStdString(op->ToString(ctx, registry)));
+    optimizer_trace::Node node(id, ToStdString(op->GetExplainName()), ToStdString(op->ToString(ctx, registry, &explain)));
     AttachStageTarget(state, *op, id);
     AttachOperatorTarget(state, *op, id);
     AttachPlanOverview(state, op);
@@ -647,8 +649,13 @@ optimizer_trace::Node BuildPlanNode(
         node.field("JoinAlgo", FormatJoinAlgo(*op->Props.JoinAlgo));
     }
 
-    AddShuffleDecisionField(node, "LeftShuffleBy", "Left shuffle by", op->Props.LeftShuffleBy, registry, op);
-    AddShuffleDecisionField(node, "RightShuffleBy", "Right shuffle by", op->Props.RightShuffleBy, registry, op);
+    if (op->Kind == EOperator::Join && (op->Props.JoinAlgo == EJoinAlgoType::GraceJoin || op->Props.JoinAlgo == EJoinAlgoType::ReverseBlockJoin)) {
+        const auto& join = CastOperator<TOpJoin>(*op);
+        if (!join.JoinKeys.Items().empty()) {
+            AddShuffleDecisionField(node, "LeftShuffleBy", "Left shuffle by", join.GetInputShuffle(0), registry, op);
+            AddShuffleDecisionField(node, "RightShuffleBy", "Right shuffle by", join.GetInputShuffle(1), registry, op);
+        }
+    }
 
     if (op->Props.OrderEnforcer) {
         node.field("OrderEnforcer", FormatOrderEnforcer(*op->Props.OrderEnforcer, registry))
@@ -708,16 +715,17 @@ optimizer_trace::Node BuildPlanNode(
     }
 
     for (size_t i = 0; i < op->GetChildren().size(); ++i) {
-        node.child(BuildPlanNode(op->GetChildren()[i], ctx, planProps, opts, id + "-" + std::to_string(i), state));
+        node.child(BuildPlanNode(op->GetChildren()[i], ctx, planProps, opts, id + "-" + std::to_string(i), state, explain));
     }
     return node;
 }
 
 optimizer_trace::Node BuildPlanNodeFromRoot(TOpRoot& root, TExprContext& ctx, ui32 opts, TTraceBuildState* state) {
+    TExplainContext explain;
     const auto& registry = root.PlanProps.InfoUnitRegistry;
     const auto& subplans = root.PlanProps.Subplans;
     if (subplans.Empty()) {
-        return BuildPlanNode(root.GetInput().Get(), ctx, root.PlanProps, opts, "n-0", state);
+        return BuildPlanNode(root.GetInput().Get(), ctx, root.PlanProps, opts, "n-0", state, explain);
     }
     optimizer_trace::Node container("n", "Plan", "Plan");
     size_t index = 0;
@@ -731,10 +739,10 @@ optimizer_trace::Node BuildPlanNodeFromRoot(TOpRoot& root, TExprContext& ctx, ui
         if (!subplan.DependentIUs.Empty()) {
             AddInfoUnitField(sub, "SubplanDependentIUs", "Subplan dependent IUs", subplan.DependentIUs, registry);
         }
-        sub.child(BuildPlanNode(subplan.Plan.Get(), ctx, root.PlanProps, opts, subplanId + "-0", state));
+        sub.child(BuildPlanNode(subplan.Plan.Get(), ctx, root.PlanProps, opts, subplanId + "-0", state, explain));
         container.child(sub);
     }
-    container.child(BuildPlanNode(root.GetInput().Get(), ctx, root.PlanProps, opts, "n-" + std::to_string(index), state));
+    container.child(BuildPlanNode(root.GetInput().Get(), ctx, root.PlanProps, opts, "n-" + std::to_string(index), state, explain));
     return container;
 }
 

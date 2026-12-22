@@ -22,10 +22,14 @@
 
 #include <library/cpp/protobuf/util/repeated_field_utils.h>
 
+#include <util/generic/algorithm.h>
 #include <util/string/strip.h>
 #include <util/charset/utf8.h>
 
 #include <algorithm>
+#include <cstdlib>
+#include <optional>
+#include <utility>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::PQ_READ_PROXY
 
@@ -42,7 +46,7 @@ using namespace NPersQueue;
 using namespace NSchemeCache;
 
 bool IsKafkaBatchDataChunk(const NKikimrPQClient::TDataChunk& proto) {
-    return proto.HasCodec() && proto.GetCodec() + 1 == static_cast<i32>(Ydb::Topic::CODEC_KAFKA_BATCH);
+    return proto.HasCodec() && proto.GetCodec() + 1 == static_cast<i32>(Ydb::Topic::CODEC_BATCH_KAFKA);
 }
 
 #ifdef PQ_LOG_PREFIX
@@ -723,6 +727,7 @@ void TReadSessionActor::Handle(TEvPQProxy::TEvReadInit::TPtr& ev, const TActorCo
     RequestId = event->RequestId;
 
     ReadOnlyLocal = init.GetReadOnlyLocal();
+    SkipTopicsWithRestrictedWriteMode = AppData(ctx)->FeatureFlags.GetEnableSkipReadTopicsWithRestrictedWriteMode();
 
     if (init.GetCommitIntervalMs()) {
         CommitInterval = Min(CommitInterval, TDuration::MilliSeconds(init.GetCommitIntervalMs()));
@@ -809,6 +814,19 @@ void TReadSessionActor::SendAuthRequest(const TActorContext& ctx) {
 
 
 void TReadSessionActor::HandleDescribeTopicsResponse(TEvDescribeTopicsResponse::TPtr& ev, const TActorContext& ctx) {
+    if (InitDone || !SkipTopicsWithRestrictedWriteMode) {
+        for (const auto& entry : ev->Get()->Result->ResultSet) {
+            if (!entry.PQGroupInfo) {
+                continue;
+            }
+            const auto& pqDescr = entry.PQGroupInfo->Description;
+            if (const auto error = NPQ::GetWriteModeError(pqDescr.GetPQTabletConfig())) {
+                CloseSession(error->Reason, error->Code, ctx);
+                return;
+            }
+        }
+    }
+
     TString dbId, folderId;
     for (const auto& entry : ev->Get()->Result->ResultSet) {
         if (!entry.PQGroupInfo)
@@ -844,7 +862,7 @@ void TReadSessionActor::HandleDescribeTopicsResponse(TEvDescribeTopicsResponse::
 
 void TReadSessionActor::CreateInitAndAuthActor(const TActorContext& ctx) {
     AuthInitActor = ctx.Register(new V1::TReadInitAndAuthActor(
-            ctx, ctx.SelfID, InternalClientId, Cookie, Session, PqMetaCache, NewSchemeCache, Counters, Token,
+            ctx, ctx.SelfID, InternalClientId, Cookie, Session, Database, NewSchemeCache, Counters, Token,
             TopicsList, TopicsHandler.GetLocalCluster()
     ));
 }
@@ -890,6 +908,8 @@ void TReadSessionActor::RegisterSession(const TActorId& pipe, const TString& top
 
 void TReadSessionActor::RegisterSessions(const TActorContext& ctx) {
     InitDone = true;
+
+    LogSession(ctx);
 
     for (auto& t : Topics) {
         auto& topic = t.first;
@@ -994,6 +1014,28 @@ void TReadSessionActor::Handle(V1::TEvPQProxy::TEvAuthResultOk::TPtr& ev, const 
     AuthInflight = false;
 
     if (!InitDone) {
+        auto& topics = ev->Get()->TopicAndTablets;
+        if (SkipTopicsWithRestrictedWriteMode) {
+            std::optional<NPQ::TWriteModeError> firstWriteModeError;
+            EraseNodesIf(topics, [&](const auto& entry) {
+                const auto& [name, topic] = entry;
+                if (auto error = NPQ::GetWriteModeError(topic.WriteMode)) {
+                    YDB_LOG_INFO_CTX(ctx, "Skipping topic with restricted write mode",
+                        {PQ_LOG_PREFIX},
+                        {"topic", topic.TopicNameConverter->GetPrimaryPath()},
+                        {"reason", error->Reason});
+                    if (!firstWriteModeError) {
+                        firstWriteModeError = std::move(error);
+                    }
+                    TopicsList.Topics.erase(name);
+                    return true;
+                }
+                return false;
+            });
+            if (topics.empty() && firstWriteModeError) {
+                return CloseSession(firstWriteModeError->Reason, firstWriteModeError->Code, ctx);
+            }
+        }
 
         ui32 initBorder = AppData(ctx)->PQConfig.GetReadInitLatencyBigMs();
         ui32 readBorder = AppData(ctx)->PQConfig.GetReadLatencyBigMs();
@@ -1028,7 +1070,7 @@ void TReadSessionActor::Handle(V1::TEvPQProxy::TEvAuthResultOk::TPtr& ev, const 
         Y_ABORT_UNLESS(!BalancersInitStarted);
         BalancersInitStarted = true;
 
-        for (auto& [name, t] : ev->Get()->TopicAndTablets) {
+        for (auto& [name, t] : topics) {
             auto& topicHolder = Topics[t.TopicNameConverter->GetInternalName()];
             if (!topicHolder) {
                 topicHolder = std::make_shared<TTopicHolder>();
@@ -1911,8 +1953,28 @@ void TReadSessionActor::HandlePoison(TEvPQProxy::TEvDieCommand::TPtr& ev, const 
 }
 
 
+void TReadSessionActor::LogSession(const TActorContext& ctx) {
+    YDB_LOG_INFO_CTX(ctx, "Read session",
+        {PQ_LOG_PREFIX},
+        {"userAgent", UserAgent},
+        {"proto", "v0"},
+        {"user", Token ? Token->GetUserSID() : "-"},
+        {"database", Database},
+        {"ipaddress", PeerName},
+        {"consumerName", ClientPath},
+        {"nodeId", ctx.SelfID.NodeId()},
+        {"authority", Authority},
+        {"topics", V1::FormatReadSessionTopics(Topics)},
+        {"durationSec", (ctx.Now() - StartTime).Seconds()});
+
+    LogSessionDeadline = ctx.Now() + TDuration::Hours(1) + TDuration::Seconds(rand() % 60);
+}
+
 void TReadSessionActor::HandleWakeup(const TActorContext& ctx) {
     ctx.Schedule(Min(CommitInterval, CHECK_ACL_DELAY), new TEvents::TEvWakeup());
+    if (ctx.Now() >= LogSessionDeadline) {
+        LogSession(ctx);
+    }
     MakeCommit(ctx);
     if (!AuthInflight && (ForceACLCheck || (ctx.Now() - LastACLCheckTimestamp > TDuration::Seconds(AppData(ctx)->PQConfig.GetACLRetryTimeoutSec()) && RequestNotChecked))) {
         ForceACLCheck = false;
@@ -2259,7 +2321,9 @@ void TPartitionActor::Handle(TEvPersQueue::TEvResponse::TPtr& ev, const TActorCo
 
     if (ev->Get()->Record.HasErrorCode() && ev->Get()->Record.GetErrorCode() != NPersQueue::NErrorCode::OK) {
         const auto errorCode = ev->Get()->Record.GetErrorCode();
-        if (errorCode == NPersQueue::NErrorCode::WRONG_COOKIE || errorCode == NPersQueue::NErrorCode::BAD_REQUEST) {
+        if (errorCode == NPersQueue::NErrorCode::WRONG_COOKIE
+            || errorCode == NPersQueue::NErrorCode::BAD_REQUEST
+            || ev->Get()->Record.GetPartitionResponse().GetCloseSession()) {
             Counters.Errors.Inc();
             ctx.Send(ParentId, new TEvPQProxy::TEvCloseSession("status is not ok: " + ev->Get()->Record.GetErrorReason(), ev->Get()->Record.GetErrorCode()));
         } else {

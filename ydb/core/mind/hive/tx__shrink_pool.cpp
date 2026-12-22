@@ -65,7 +65,18 @@ public:
             ReplyWithError("unknown domain");
             return true;
         }
-        if (NewSize > storagePool->Groups.size()) {
+        std::vector<TStorageGroupInfo*> activeGroups;
+        TVector<TStorageGroupId> groupsToRemove;
+        for (auto& [_, group] : storagePool->Groups) {
+            if (group.IsReported()) {
+                if (group.IsActive()) {
+                    activeGroups.push_back(&group);
+                } else {
+                    groupsToRemove.push_back(group.Id);
+                }
+            }
+        }
+        if (NewSize > activeGroups.size() + groupsToRemove.size()) {
             ReplyWithError("cannot increase number of groups with ShrinkPool operation");
             return true;
         }
@@ -74,43 +85,33 @@ public:
             return true;
         }
 
-        i64 groupsToRemove = std::ssize(storagePool->Groups) - static_cast<i64>(NewSize);
-        // groupsToRemove < InactiveGroups - we are cancelling some group removals
-        std::ranges::sort(storagePool->InactiveGroups, TGroupCmp(), [storagePool](auto groupId) { return &storagePool->GetStorageGroup(groupId); });
-        while (groupsToRemove < std::ssize(storagePool->InactiveGroups)) {
-            auto groupId = storagePool->InactiveGroups.back();
+        if (activeGroups.size() < NewSize) {
+            std::ranges::sort(groupsToRemove, TGroupCmp(), [storagePool](auto groupId) { return &storagePool->GetStorageGroup(groupId); });
+        }
+        for (size_t size = activeGroups.size(); size < NewSize; ++size) {
+            auto groupId = groupsToRemove.back();
             YDB_LOG_DEBUG("THive::TTxShrinkPool::Execute marking storage group as active",
                 {"logPrefix", GetLogPrefix()},
                 {"groupId", groupId});
-            auto& groupInfo = storagePool->GetStorageGroup(groupId);
-            groupInfo.Status = EGroupState::Active;
+            storagePool->InactiveGroups.erase(groupId);
             db.Table<Schema::Group>().Key(groupId).Delete();
-            storagePool->InactiveGroups.pop_back();
+            groupsToRemove.pop_back();
         }
-        // groupsToRemove > InactiveGroups - we need to remove some more groups
-        if (groupsToRemove > std::ssize(storagePool->InactiveGroups)) {
-            std::vector<TStorageGroupInfo*> groups;
-            groups.reserve(storagePool->Groups.size());
-            for (auto& [_, groupInfo] : storagePool->Groups) {
-                groups.push_back(&groupInfo);
-            }
-            std::ranges::sort(groups, TGroupCmp());
-            auto newGroupsToRemove = groups
-                | std::views::filter([&] (auto* group) { return group->IsActive(); })
-                | std::views::take(groupsToRemove - std::ssize(storagePool->InactiveGroups));
-            storagePool->InactiveGroups.reserve(static_cast<size_t>(groupsToRemove));
-            for (auto* group : newGroupsToRemove) {
+        if (activeGroups.size() > NewSize) {
+            std::ranges::sort(activeGroups, TGroupCmp());
+            for (auto* group : activeGroups | std::views::take(activeGroups.size() - NewSize)) {
                 YDB_LOG_DEBUG("THive::TTxShrinkPool::Execute marking storage group as inactive",
                     {"logPrefix", GetLogPrefix()},
                     {"groupId", group->Id});
-                group->Status = EGroupState::Inactive;
+                storagePool->InactiveGroups.insert(group->Id);
                 db.Table<Schema::Group>().Key(group->Id).Update(
                     NIceDb::TUpdate<Schema::Group::StoragePool>(StoragePool),
                     NIceDb::TUpdate<Schema::Group::Status>(EGroupState::Inactive)
                 );
-                storagePool->InactiveGroups.push_back(group->Id);
-           }
+                groupsToRemove.push_back(group->Id);
+            }
         }
+        std::ranges::sort(groupsToRemove);
 
         if (domainInfo->AddShrinkingPool(StoragePool)) {
             db.Table<Schema::SubDomain>().Key(SubDomain).Update<Schema::SubDomain::ShrinkingStoragePools>(domainInfo->ShrinkingPoolsString());
@@ -118,7 +119,8 @@ public:
 
         auto reply = std::make_unique<TEvHive::TEvShrinkStoragePoolReply>();
         reply->Record.SetStatus(NKikimrProto::OK);
-        reply->Record.MutableGroupsToRemove()->Assign(storagePool->InactiveGroups.begin(), storagePool->InactiveGroups.end());
+        reply->Record.MutableGroupsToRemove()->Assign(groupsToRemove.begin(), groupsToRemove.end());
+        storagePool->GroupsToRemove = std::move(groupsToRemove);
         reply->Record.SetStoragePool(StoragePool);
         reply->Record.SetVersion(Version);
         reply->Record.MutableSubDomain()->CopyFrom(SubDomain);
@@ -161,8 +163,6 @@ public:
         const auto& groupsToRemove = Event->Get()->Record.GetGroupsToRemove();
         std::unordered_set<TStorageGroupId> inactiveGroups(groupsToRemove.begin(), groupsToRemove.end());
         for (auto groupId : inactiveGroups) {
-            auto& groupInfo = storagePool.GetStorageGroup(groupId);
-            groupInfo.Status = EGroupState::Inactive;
             db.Table<Schema::Group>().Key(groupId).Update(
                 NIceDb::TUpdate<Schema::Group::StoragePool>(poolName),
                 NIceDb::TUpdate<Schema::Group::Status>(EGroupState::Inactive)
@@ -170,12 +170,11 @@ public:
         }
         for (auto groupId : storagePool.InactiveGroups) {
             if (!inactiveGroups.contains(groupId)) {
-                auto& groupInfo = storagePool.GetStorageGroup(groupId);
-                groupInfo.Status = EGroupState::Active;
                 db.Table<Schema::Group>().Key(groupId).Delete();
             }
         }
-        storagePool.InactiveGroups.assign(inactiveGroups.begin(), inactiveGroups.end());
+        storagePool.GroupsToRemove.assign(inactiveGroups.begin(), inactiveGroups.end());
+        storagePool.InactiveGroups = std::move(inactiveGroups);
         auto domainKey = TSubDomainKey(Event->Get()->Record.GetSubDomain());
         auto* domainInfo = Self->FindDomain(domainKey);
         Y_ENSURE(domainInfo); // we are handling a response from domain's hive - we must know this domain

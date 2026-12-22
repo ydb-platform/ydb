@@ -7,7 +7,7 @@ namespace NKikimr {
     namespace NVDiskMon {
 
         TLtcHisto::TLtcHisto(
-                const TIntrusivePtr<::NMonitoring::TDynamicCounters>& counters,
+                const NMonGroup::TCounterGroups& counters,
                 const TString &name,
                 const TString &value,
                 NPDisk::EDeviceType type)
@@ -15,23 +15,23 @@ namespace NKikimr {
         {}
 
         TLtcHisto::TLtcHisto(
-                const TIntrusivePtr<::NMonitoring::TDynamicCounters>& counters,
+                const NMonGroup::TCounterGroups& counters,
                 const TString &name,
                 const TString &value,
                 NMonitoring::TBucketBounds bounds)
         {
-            auto group = counters->GetSubgroup(name, value);
-            ThroughputBytes = group->GetCounter("requestBytes", true);
+            const auto group = counters.GetSubgroup(name, value);
+            ThroughputBytes = group.Regular->GetCounter("requestBytes", true);
 
             // Set up Histo
-            TIntrusivePtr<::NMonitoring::TDynamicCounters> histoGroup;
-            histoGroup = group->GetSubgroup("subsystem", "latency_histo");
+            const auto [histoGroup, extendedHistoGroup] = group.GetSubgroup("subsystem", "latency_histo");
 
             auto h = NMonitoring::ExplicitHistogram(std::move(bounds));
             Histo = histoGroup->GetHistogram("LatencyMs", std::move(h));
             LatencyUsMax.Init(histoGroup->GetCounter("LatencyUsMax", false));
-            LatencyUsCompletedSum = histoGroup->GetCounter("LatencyUsCompletedSum", true);
-            LatencyCompletedCount = histoGroup->GetCounter("LatencyCompletedCount", true,
+            LatencyUsCompletedSum = extendedHistoGroup->GetCounter("LatencyUsCompletedSum", true,
+                NMonGroup::GetVDiskCounterVisibility());
+            LatencyCompletedCount = extendedHistoGroup->GetCounter("LatencyCompletedCount", true,
                 NMonGroup::GetVDiskCounterVisibility());
             InFlightLatencyUsSum = histoGroup->GetCounter("InFlightLatencyUsSum", false);
             InFlightCount = histoGroup->GetCounter("InFlightCount", false);

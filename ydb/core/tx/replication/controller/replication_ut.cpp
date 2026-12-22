@@ -1,14 +1,37 @@
 #include "replication.h"
+#include "target_cdc.h"
 #include "target_table.h"
+#include "target_topic.h"
 #include "util.h"
 
 #include <ydb/core/protos/replication.pb.h>
+#include <ydb/core/tx/replication/controller/protos/cdc_target.pb.h>
+#include <ydb/library/testlib/helpers.h>
 
 #include <library/cpp/testing/unittest/registar.h>
+
+#include <util/charset/utf8.h>
+#include <util/generic/algorithm.h>
+#include <util/generic/size_literals.h>
 
 namespace NKikimr::NReplication::NController {
 
 Y_UNIT_TEST_SUITE(Replication) {
+    Y_UNIT_TEST(TruncatedIssueKeepsUtf8) {
+        for (size_t pad = 0; pad < 4; ++pad) {
+            TString issue = TString(2_KB - 6 + pad, 'x') + "\xE2\x82\xAC\xE2\x82\xAC\xE2\x82\xAC";
+            TruncatedIssue(issue);
+            UNIT_ASSERT_LE(issue.size(), 2_KB);
+            UNIT_ASSERT_C(IsUtf(issue), pad);
+            UNIT_ASSERT(issue.EndsWith("..."));
+        }
+
+        TString shortIssue = "\xE2\x82\xAC";
+        UNIT_ASSERT_VALUES_EQUAL(TruncatedIssue(shortIssue), "\xE2\x82\xAC");
+        TString ascii(3_KB, 'x');
+        UNIT_ASSERT_VALUES_EQUAL(TruncatedIssue(ascii).size(), 2_KB);
+    }
+
     Y_UNIT_TEST(SourceRetryClassification) {
         struct TCase {
             NYdb::EStatus Status;
@@ -106,6 +129,93 @@ Y_UNIT_TEST_SUITE(Replication) {
         UNIT_ASSERT_VALUES_EQUAL(replication->GetConfig().GetSrcConnectionParams().GetIamCredentials().GetResourceId(), "");
     }
 
+    Y_UNIT_TEST(RemovingCdcTargetsUpdatesTheirParent) {
+        auto replication = MakeIntrusive<TReplication>(ui64(1), TPathId(1, 2),
+            NKikimrReplication::TReplicationConfig(), "/Root");
+        auto addFeed = [&](ui64 id, ui64 parentId) {
+            NKikimrReplicationController::TCdcTarget cdc;
+            cdc.SetParentTargetId(parentId);
+            replication->AddTarget(id, TReplication::ETargetKind::CdcTopic,
+                TTargetCdcTopic::MakeConfig("source", "destination", cdc));
+        };
+        addFeed(3, 1);
+        addFeed(4, 1);
+        addFeed(5, 2);
+
+        replication->RemoveTarget(3);
+        UNIT_ASSERT_VALUES_EQUAL(replication->GetCdcChildren(1).size(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(replication->GetCdcChildren(1).front()->GetId(), 4);
+
+        replication->RemoveTarget(4);
+        UNIT_ASSERT(replication->GetCdcChildren(1).empty());
+        UNIT_ASSERT_VALUES_EQUAL(replication->GetCdcChildren(2).front()->GetId(), 5);
+    }
+
+    Y_UNIT_TEST(IamResourceIdAfterAlter) {
+        NKikimrReplication::TReplicationConfig config;
+        auto& params = *config.MutableSrcConnectionParams();
+        params.SetEndpoint("source:2135");
+        params.SetDatabase("/Source");
+        auto& iam = *params.MutableIamCredentials();
+        iam.SetServiceAccountId("account");
+        iam.MutableInitialToken()->SetTokenSecretName("/Root/initial");
+
+        const auto check = [&](auto change, const TString& expectedId) {
+            auto replication = MakeIntrusive<TReplication>(ui64(1), TPathId(1, 2), config, "/Root");
+            // A resolved secret has both the reference and its runtime value.
+            replication->UpdateSecret("resolved");
+            replication->UpdateResourceId("cloud");
+            auto next = config;
+            change(*next.MutableSrcConnectionParams());
+            replication->SetConfig(std::move(next));
+            const auto& updated = replication->GetConfig().GetSrcConnectionParams().GetIamCredentials();
+            UNIT_ASSERT_VALUES_EQUAL(updated.HasResourceId(), !expectedId.empty());
+            UNIT_ASSERT_VALUES_EQUAL(replication->IsCredentialsReady(), !expectedId.empty());
+            UNIT_ASSERT_VALUES_EQUAL(updated.GetResourceId(), expectedId);
+        };
+        check([](auto&) {}, "cloud");
+        check([](auto& p) { p.SetEndpoint("other:2135"); }, "");
+        check([](auto& p) { p.SetDatabase("/Other"); }, "");
+        check([](auto& p) { p.SetEnableSsl(true); }, "");
+        check([](auto& p) { p.SetCaCert("other"); }, "");
+        check([](auto& p) { p.MutableIamCredentials()->SetServiceAccountId("other"); }, "");
+        check([](auto& p) { p.MutableIamCredentials()->MutableInitialToken()->SetTokenSecretName("/Root/other"); }, "");
+
+        iam.MutableInitialToken()->ClearTokenSecretName();
+        iam.MutableInitialToken()->SetToken("resolved");
+        check([](auto&) {}, "cloud");
+        check([](auto& p) { p.MutableIamCredentials()->MutableInitialToken()->SetToken("other"); }, "");
+    }
+
+    Y_UNIT_TEST(IamResourceIdStaysUnresolvedAcrossAlters) {
+        NKikimrReplication::TReplicationConfig config;
+        auto& params = *config.MutableSrcConnectionParams();
+        params.SetEndpoint("source:2135");
+        params.SetDatabase("/Source");
+        auto& iam = *params.MutableIamCredentials();
+        iam.SetServiceAccountId("account");
+        iam.MutableInitialToken()->SetTokenSecretName("/Root/initial");
+        iam.SetResourceId("original-cloud");
+        auto replication = MakeIntrusive<TReplication>(ui64(1), TPathId(1, 2), config, "/Root");
+
+        // Older SchemeShards send the original ID on both the source change and resume.
+        params.SetEndpoint("other:2135");
+        const auto apply = [&] {
+            auto next = config;
+            replication->SetConfig(std::move(next));
+        };
+        apply();
+        UNIT_ASSERT(!replication->IsCredentialsReady());
+        apply();
+        UNIT_ASSERT(!replication->GetConfig().GetSrcConnectionParams().GetIamCredentials().HasResourceId());
+        UNIT_ASSERT(!replication->IsCredentialsReady());
+
+        replication->UpdateResourceId("new-cloud");
+        apply();
+        UNIT_ASSERT(replication->IsCredentialsReady());
+        UNIT_ASSERT_VALUES_EQUAL(replication->GetConfig().GetSrcConnectionParams().GetIamCredentials().GetResourceId(), "new-cloud");
+    }
+
     Y_UNIT_TEST(InitialScanIsImmutable) {
         NKikimrReplication::TReplicationConfig config;
         config.SetInitialScan(false);
@@ -114,6 +224,92 @@ Y_UNIT_TEST_SUITE(Replication) {
         config.ClearInitialScan();
         replication->SetConfig(std::move(config));
         UNIT_ASSERT(!replication->GetConfig().GetInitialScan());
+    }
+
+    Y_UNIT_TEST(SchemaSyncModeIsImmutable) {
+        NKikimrReplication::TReplicationConfig config;
+        config.MutableSchemaSync()->SetEnabled(true);
+        auto replication = MakeIntrusive<TReplication>(ui64(1), TPathId(1, 2), config, "/Root/db");
+        UNIT_ASSERT(IsSchemaSync(replication->GetConfig()));
+
+        config.ClearSchemaSync();
+        replication->SetConfig(std::move(config));
+        UNIT_ASSERT(IsSchemaSync(replication->GetConfig()));
+
+        NKikimrReplication::TReplicationConfig plain;
+        auto other = MakeIntrusive<TReplication>(ui64(2), TPathId(1, 3), plain, "/Root/db");
+        plain.MutableSchemaSync()->SetEnabled(true);
+        other->SetConfig(std::move(plain));
+        UNIT_ASSERT(!IsSchemaSync(other->GetConfig()));
+    }
+
+    Y_UNIT_TEST(SchemaSyncDefaults) {
+        const NKikimrReplication::TReplicationDefaults defaults;
+        UNIT_ASSERT_VALUES_EQUAL(defaults.GetSchemaSyncPollIntervalSeconds(), 60);
+        UNIT_ASSERT_VALUES_EQUAL(defaults.GetSchemaSyncWalkIntervalSeconds(), 600);
+        UNIT_ASSERT_EQUAL(defaults.GetSchemaSyncErrorPolicy(),
+            NKikimrReplication::TReplicationDefaults::SCHEMA_SYNC_ERROR_POLICY_FAIL_OBJECT);
+    }
+
+    Y_UNIT_TEST_TWIN(ConsumerNameIsImmutable, configured) {
+        NKikimrReplication::TReplicationConfig config;
+        if (configured) {
+            config.SetConsumerName("account/replication-reader");
+        }
+        auto replication = MakeIntrusive<TReplication>(ui64(1), TPathId(1, 2), config, "/Root");
+        for (const TString& replacement : {TString(), TString("another-reader")}) {
+            NKikimrReplication::TReplicationConfig update;
+            if (!replacement.empty()) {
+                update.SetConsumerName(replacement);
+            }
+            replication->SetConfig(std::move(update));
+            UNIT_ASSERT_VALUES_EQUAL(replication->GetConfig().HasConsumerName(), configured);
+            if (configured) {
+                UNIT_ASSERT_VALUES_EQUAL(replication->GetConfig().GetConsumerName(), "account/replication-reader");
+            }
+        }
+    }
+
+    Y_UNIT_TEST(InitialStateFollowsInitialScanAndSwitchover) {
+        // A replication that takes over its destination tables must start working, not wait paused
+        // for an import that will never come: the tables already hold the data. Getting this wrong
+        // creates the targets and then never starts a worker.
+        NKikimrReplication::TReplicationConfig config;
+        config.SetInitialScan(false);
+        UNIT_ASSERT_VALUES_EQUAL(InitialReplicationState(config), TReplication::EState::Paused);
+
+        config.SetBootstrap(NKikimrReplication::TReplicationConfig::BOOTSTRAP_MODE_SWITCHOVER);
+        UNIT_ASSERT_VALUES_EQUAL(InitialReplicationState(config), TReplication::EState::Ready);
+
+        config.SetBootstrap(NKikimrReplication::TReplicationConfig::BOOTSTRAP_MODE_IMPORT);
+        UNIT_ASSERT_VALUES_EQUAL(InitialReplicationState(config), TReplication::EState::Paused);
+
+        config.SetBootstrap(NKikimrReplication::TReplicationConfig::BOOTSTRAP_MODE_SCAN);
+        config.SetInitialScan(true);
+        UNIT_ASSERT_VALUES_EQUAL(InitialReplicationState(config), TReplication::EState::Ready);
+    }
+
+    Y_UNIT_TEST(FinalScanProgressClearedWhenStreamLeavesReady) {
+        auto replication = MakeIntrusive<TReplication>(ui64(1), TPathId(1, 2),
+            NKikimrReplication::TReplicationConfig(), "/Root/db");
+        auto* target = replication->FindTarget(replication->AddTarget(TReplication::ETargetKind::Table,
+            std::make_shared<TTargetTable::TTableConfig>("/Root/table", "/Root/replica")));
+        target->SetStreamState(TReplication::EStreamState::Ready);
+        target->SetFinalScanProgress(0, std::make_pair(4u, 4u));
+        target->SetStreamState(TReplication::EStreamState::Ready);
+        UNIT_ASSERT(target->GetFinalScanProgress(0));
+        // Another source connection revision never sees it.
+        UNIT_ASSERT(!target->GetFinalScanProgress(1));
+        for (const auto state : {TReplication::EStreamState::Error, TReplication::EStreamState::Creating}) {
+            target->SetStreamState(state);
+            UNIT_ASSERT(!target->GetFinalScanProgress(0));
+        }
+        target->SetStreamState(TReplication::EStreamState::Ready);
+        UNIT_ASSERT(!target->GetFinalScanProgress(0));
+        target->SetFinalScanProgress(0, std::nullopt);
+        UNIT_ASSERT(target->GetFinalScanProgress(0));
+        target->SetStreamState(TReplication::EStreamState::Removing);
+        UNIT_ASSERT(!target->GetFinalScanProgress(0));
     }
 
     struct TLagSetup {
@@ -138,6 +334,29 @@ Y_UNIT_TEST_SUITE(Replication) {
             Other->UpdateLag(1, TDuration::Seconds(2));
         }
     };
+
+    Y_UNIT_TEST(MirroredTopicsDoNotMaskWorkerLag) {
+        for (const auto kind : {TReplication::ETargetKind::Topic, TReplication::ETargetKind::CdcTopic}) {
+            TLagSetup s;
+            TReplication::ITarget::IConfig::TPtr config;
+            if (kind == TReplication::ETargetKind::CdcTopic) {
+                NKikimrReplicationController::TCdcTarget cdc;
+                cdc.SetParentTargetId(s.Target->GetId());
+                config = TTargetCdcTopic::MakeConfig("source", "destination", cdc);
+            } else {
+                config = std::make_shared<TTargetTopic::TTopicConfig>("source", "destination");
+            }
+            const auto child = s.Replication->AddTarget(kind, config);
+            UNIT_ASSERT(!s.Replication->FindTarget(child)->GetLag());
+            UNIT_ASSERT(s.Replication->GetLag() == TDuration::Seconds(5));
+            s.Target->InvalidateLag(1);
+            UNIT_ASSERT(!s.Replication->GetLag());
+            s.Target->UpdateLag(1, TDuration::Seconds(7));
+            UNIT_ASSERT(s.Replication->GetLag() == TDuration::Seconds(7));
+            s.Replication->RemoveTarget(child);
+            UNIT_ASSERT(s.Replication->GetLag() == TDuration::Seconds(7));
+        }
+    }
 
     Y_UNIT_TEST(WorkerLagPropagatesMaximumChanges) {
         TLagSetup s;
@@ -182,6 +401,47 @@ Y_UNIT_TEST_SUITE(Replication) {
         s.Replication->SetLagChangedCallback({});
         s.Target->InvalidateLag(1);
         UNIT_ASSERT_VALUES_EQUAL(changes.size(), expected.size());
+    }
+
+    Y_UNIT_TEST(IndexTargetsAreGroupedByTable) {
+        auto replication = MakeIntrusive<TReplication>(ui64(1), TPathId(1, 2),
+            NKikimrReplication::TReplicationConfig(), "/Root/db");
+        const auto addTable = [&](const TString& path) {
+            return replication->AddTarget(TReplication::ETargetKind::Table,
+                std::make_shared<TTargetTable::TTableConfig>(path, path + "_replica"));
+        };
+        const auto addIndex = [&](const TString& src, bool srcIsImpl) {
+            return replication->AddTarget(TReplication::ETargetKind::IndexTable,
+                std::make_shared<TTargetIndexTable::TIndexTableConfig>(src, src + "_replica", srcIsImpl));
+        };
+        const auto ids = [&](const TString& table) {
+            TVector<ui64> result;
+            for (const auto* target : replication->GetIndexTargets(table)) {
+                result.push_back(target->GetId());
+            }
+            Sort(result);
+            return result;
+        };
+
+        addTable("/Root/a");
+        addTable("/Root/b");
+        const auto byValue = addIndex("/Root/a/by_value", false);
+        const auto level = addIndex("/Root/a/idx/indexImplLevelTable", true);
+        const auto posting = addIndex("/Root/a/idx/indexImplPostingTable", true);
+        const auto other = addIndex("/Root/b/by_value", false);
+
+        UNIT_ASSERT_VALUES_EQUAL(ids("/Root/a"), (TVector<ui64>{byValue, level, posting}));
+        UNIT_ASSERT_VALUES_EQUAL(ids("/Root/a/"), (TVector<ui64>{byValue, level, posting}));
+        UNIT_ASSERT_VALUES_EQUAL(ids("/Root/b"), (TVector<ui64>{other}));
+        UNIT_ASSERT(ids("/Root/c").empty());
+
+        replication->RemoveTarget(level);
+        UNIT_ASSERT_VALUES_EQUAL(ids("/Root/a"), (TVector<ui64>{byValue, posting}));
+        replication->RemoveTarget(other);
+        UNIT_ASSERT(ids("/Root/b").empty());
+        replication->AddTarget(level, TReplication::ETargetKind::IndexTable,
+            std::make_shared<TTargetIndexTable::TIndexTableConfig>("/Root/a/idx/indexImplLevelTable", "/x", true));
+        UNIT_ASSERT_VALUES_EQUAL(ids("/Root/a"), (TVector<ui64>{byValue, level, posting}));
     }
 
     Y_UNIT_TEST(InvalidWorkerLagCannotBeMasked) {
@@ -234,9 +494,9 @@ Y_UNIT_TEST_SUITE(Replication) {
         const auto base = replication->AddTarget(TReplication::ETargetKind::Table,
             std::make_shared<TTargetTable::TTableConfig>("/Root/table", "/Root/replica"));
         const auto index = replication->AddTarget(TReplication::ETargetKind::IndexTable,
-            std::make_shared<TTargetIndexTable::TIndexTableConfig>("/Root/table/by_value", "/Root/replica/by_value"));
+            std::make_shared<TTargetIndexTable::TIndexTableConfig>("/Root/table/by_value", "/Root/replica/by_value", false));
         const auto otherIndex = replication->AddTarget(TReplication::ETargetKind::IndexTable,
-            std::make_shared<TTargetIndexTable::TIndexTableConfig>("/Root/table/other", "/Root/replica/other"));
+            std::make_shared<TTargetIndexTable::TIndexTableConfig>("/Root/table/other", "/Root/replica/other", false));
         replication->UpdateLag(base, TDuration::Seconds(1));
         replication->UpdateLag(index, TDuration::Seconds(20));
         replication->UpdateLag(otherIndex, TDuration::Seconds(20));
@@ -258,13 +518,39 @@ Y_UNIT_TEST_SUITE(Replication) {
         UNIT_ASSERT(!replication->GetLag());
     }
 
+    Y_UNIT_TEST(LateTargetDoesNotHideLag) {
+        NKikimrReplication::TReplicationConfig config;
+        auto replication = MakeIntrusive<TReplication>(ui64(1), TPathId(1, 2), config, "/Root/db");
+        const auto first = replication->AddTarget(TReplication::ETargetKind::Table,
+            std::make_shared<TTargetTable::TTableConfig>("/src/a", "/dst/a"));
+        auto* target = replication->FindTarget(first);
+        target->AddWorker(1);
+        target->UpdateLag(1, TDuration::Seconds(3));
+        UNIT_ASSERT_VALUES_EQUAL(replication->GetLag().value_or(TDuration::Max()), TDuration::Seconds(3));
+
+        const auto late = replication->AddTarget(TReplication::ETargetKind::Table,
+            std::make_shared<TTargetTable::TTableConfig>("/src/b", "/dst/b"));
+        replication->MarkLateTarget(late);
+        UNIT_ASSERT_VALUES_EQUAL(replication->GetLag().value_or(TDuration::Max()), TDuration::Seconds(3));
+
+        replication->FindTarget(late)->AddWorker(1);
+        UNIT_ASSERT_VALUES_EQUAL(replication->GetLag().value_or(TDuration::Max()), TDuration::Seconds(3));
+
+        replication->FindTarget(late)->UpdateLag(1, TDuration::Seconds(5));
+        UNIT_ASSERT_VALUES_EQUAL(replication->GetLag().value_or(TDuration::Max()), TDuration::Seconds(5));
+
+        // Once reported, a silent worker makes the lag unknown again, as for any target.
+        replication->FindTarget(late)->InvalidateLag(1);
+        UNIT_ASSERT(!replication->GetLag());
+    }
+
     Y_UNIT_TEST(RemoveTargetClearsPendingLag) {
         auto replication = MakeIntrusive<TReplication>(ui64(1), TPathId(1, 2),
             NKikimrReplication::TReplicationConfig(), "/Root/db");
         const auto base = replication->AddTarget(TReplication::ETargetKind::Table,
             std::make_shared<TTargetTable::TTableConfig>("/Root/table", "/Root/replica"));
         const auto index = replication->AddTarget(TReplication::ETargetKind::IndexTable,
-            std::make_shared<TTargetIndexTable::TIndexTableConfig>("/Root/table/by_value", "/Root/replica/by_value"));
+            std::make_shared<TTargetIndexTable::TIndexTableConfig>("/Root/table/by_value", "/Root/replica/by_value", false));
         replication->UpdateLag(base, TDuration::Seconds(1));
         UNIT_ASSERT(!replication->GetLag());
 

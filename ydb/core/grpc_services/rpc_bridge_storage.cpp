@@ -71,6 +71,7 @@ namespace NKikimr::NGRpcService {
             to.mutable_piles()->Reserve(from.piles_size());
             for (auto& pile : *from.mutable_piles()) {
                 auto* row = to.add_piles();
+                row->set_pending_backup_configs(pile.pending_backup_configs());
                 if (pile.has_pile_name()) {
                     row->set_pile_name(std::move(*pile.mutable_pile_name()));
                 }
@@ -134,6 +135,24 @@ namespace NKikimr::NGRpcService {
                 if (group.has_physical_group_id()) {
                     row->set_physical_group_id(group.physical_group_id());
                 }
+                if (group.has_virtual_group_id()) {
+                    row->set_virtual_group_id(group.virtual_group_id());
+                }
+                if (group.has_blob_depot_id()) {
+                    row->set_blob_depot_id(group.blob_depot_id());
+                }
+                if (group.has_virtual_group_state()) {
+                    row->set_virtual_group_state(std::move(*group.mutable_virtual_group_state()));
+                }
+                if (group.has_desired_config_revision()) {
+                    row->set_desired_config_revision(group.desired_config_revision());
+                }
+                if (group.has_applied_config_revision()) {
+                    row->set_applied_config_revision(group.applied_config_revision());
+                }
+                if (group.has_provisioning_error()) {
+                    row->set_provisioning_error(std::move(*group.mutable_provisioning_error()));
+                }
                 if (group.has_storage_pool()) {
                     MovePool(*group.mutable_storage_pool(), *row->mutable_storage_pool());
                 }
@@ -192,8 +211,10 @@ namespace NKikimr::NGRpcService {
                     if (Query.HasStoragePool() && Query.GetStoragePool().empty()) {
                         return Fail(Ydb::StatusIds::BAD_REQUEST, "Storage pool name must not be empty");
                     }
-                    if (Query.HasStoragePoolId() && !Query.GetStoragePoolId().pool_id()) {
-                        return Fail(Ydb::StatusIds::BAD_REQUEST, "storage_pool_id.pool_id must not be zero");
+                    for (const auto& pool : Query.GetStoragePoolIds()) {
+                        if (!pool.pool_id()) {
+                            return Fail(Ydb::StatusIds::BAD_REQUEST, "storage_pool_id.pool_id must not be zero");
+                        }
                     }
                     for (const auto status : Query.GetStatuses()) {
                         if (status < NKikimrBridge::SYNCED || status > NKikimrBridge::UNKNOWN) {
@@ -426,7 +447,7 @@ namespace NKikimr::NGRpcService {
         if (proto->has_storage_pool_name()) {
             query.SetStoragePool(proto->storage_pool_name());
         } else if (proto->has_storage_pool_id()) {
-            auto* id = query.MutableStoragePoolId();
+            auto* id = query.AddStoragePoolIds();
             id->set_box_id(proto->storage_pool_id().box_id());
             id->set_pool_id(proto->storage_pool_id().pool_id());
         }

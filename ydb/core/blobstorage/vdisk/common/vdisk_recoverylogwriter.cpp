@@ -24,45 +24,29 @@ LWTRACE_USING(BLOBSTORAGE_PROVIDER);
             struct TItem {
                 ::NMonitoring::TDynamicCounters::TCounterPtr Msgs;
                 ::NMonitoring::TDynamicCounters::TCounterPtr Bytes;
-
-                TItem()
-                    : Msgs()
-                    , Bytes()
-                {}
-
-                TItem(const TString &prefix, const TString& name, TIntrusivePtr<::NMonitoring::TDynamicCounters> mon) {
-                    Msgs = mon->GetCounter(prefix + name + "Msgs", true, NMonGroup::GetVDiskCounterVisibility());
-                    Bytes = mon->GetCounter(prefix + name + "Bytes", true, NMonGroup::GetVDiskCounterVisibility());
-                }
-
-                void Update(i64 size) {
-                    ++*Msgs;
-                    *Bytes += size;
-                }
             };
 
+            TIntrusivePtr<::NMonitoring::TDynamicCounters> ExtendedGroup;
             TVector<TItem> Counters;
 
-            TCounters(TIntrusivePtr<::NMonitoring::TDynamicCounters> mon) {
-                auto group = mon->GetSubgroup("subsystem", "logrecs");
-                LogRecords = group->GetCounter("LogRecords", true);
-                Counters.reserve(static_cast<size_t>(TLogSignature::Max));
-                TString prefix("Log");
-
-                for (int i = static_cast<int>(TLogSignature::First);
-                     i < static_cast<int>(TLogSignature::Max); i++) {
-                    TLogSignature s(i);
-                    if (s == TLogSignature::First) {
-                        Counters.emplace_back(TItem());
-                    } else {
-                        Counters.emplace_back(TItem(prefix, s.ToString(), group));
-                    }
-                }
-            }
+            TCounters(const NMonGroup::TCounterGroups& groups)
+                : LogRecords(groups.Regular->GetCounter("LogRecords", true))
+                , ExtendedGroup(groups.Extended)
+                , Counters(static_cast<size_t>(TLogSignature::Max))
+            {}
 
             void Update(TLogSignature signature, i64 size) {
                 ++*LogRecords;
-                Counters[static_cast<int>(signature)].Update(size);
+                auto& item = Counters[static_cast<int>(signature)];
+                // Registers on the first record, so signatures a VDisk never logs are not exported.
+                if (!item.Msgs) {
+                    const TString name = "Log" + signature.ToString();
+                    const auto visibility = NMonGroup::GetVDiskCounterVisibility();
+                    item.Msgs = ExtendedGroup->GetCounter(name + "Msgs", true, visibility);
+                    item.Bytes = ExtendedGroup->GetCounter(name + "Bytes", true, visibility);
+                }
+                ++*item.Msgs;
+                *item.Bytes += size;
             }
         };
 
@@ -142,7 +126,8 @@ LWTRACE_USING(BLOBSTORAGE_PROVIDER);
             *LsmLogBytesWritten += msgSize;
             // update generic counters
             Counters.Update(signature, msgSize);
-            std::unique_ptr<IEventHandle> converted(ev->Forward(YardID).Release());
+            ev->Rewrite(ev->Type, YardID);
+            std::unique_ptr<IEventHandle> converted(ev.Release());
 
             if (lsnSegmentStart == CurSentLsn + 1) {
                 // rewrite and send message;
@@ -176,7 +161,8 @@ LWTRACE_USING(BLOBSTORAGE_PROVIDER);
                 Counters.Update(signature, msgSize);
                 LWTRACK(VDiskRecoveryLogWriterVPutIsSent, log->Orbit, Owner, lsn);
             }
-            std::unique_ptr<IEventHandle> converted(ev->Forward(YardID).Release());
+            ev->Rewrite(ev->Type, YardID);
+            std::unique_ptr<IEventHandle> converted(ev.Release());
 
             if (lsnSegmentStart == CurSentLsn + 1) {
                 // rewrite and send message;
@@ -192,7 +178,7 @@ LWTRACE_USING(BLOBSTORAGE_PROVIDER);
         void Handle(TEvBlobStorage::TEvVCompact::TPtr &ev, const TActorContext &ctx) {
             Y_UNUSED(ev);
             ui64 lsn = CurSentLsn + 1;
-            ctx.Send(SkeletonID, new NPDisk::TEvCutLog(Owner, OwnerRound, lsn, 0, 0, 0, 0));
+            ctx.Send(SkeletonID, NActors::NewEvent<NPDisk::TEvCutLog>(Owner, OwnerRound, lsn, 0, 0, 0, 0));
         }
 
         void HandlePoison(TEvents::TEvPoisonPill::TPtr &ev, const TActorContext &ctx) {
@@ -214,7 +200,7 @@ LWTRACE_USING(BLOBSTORAGE_PROVIDER);
 
         TRecoveryLogWriter(const TActorId &yardID, const TActorId &skeletonID,
                            NPDisk::TOwner owner, NPDisk::TOwnerRound ownerRound, ui64 startLsn,
-                           TIntrusivePtr<::NMonitoring::TDynamicCounters> counters)
+                           const NMonGroup::TCounterGroups& counters)
             : TActorBootstrapped<TRecoveryLogWriter>()
             , YardID(yardID)
             , SkeletonID(skeletonID)
@@ -222,14 +208,14 @@ LWTRACE_USING(BLOBSTORAGE_PROVIDER);
             , OwnerRound(ownerRound)
             , CurSentLsn(startLsn)
             , Queue()
-            , LsmLogBytesWritten(counters->GetSubgroup("subsystem", "lsmhull")->GetCounter("LsmLogBytesWritten", true))
-            , Counters(counters)
+            , LsmLogBytesWritten(counters.Regular->GetSubgroup("subsystem", "lsmhull")->GetCounter("LsmLogBytesWritten", true))
+            , Counters(counters.GetSubgroup("subsystem", "logrecs"))
         {}
     };
 
     IActor* CreateRecoveryLogWriter(const TActorId &yardID, const TActorId &skeletonID, NPDisk::TOwner owner,
                                     NPDisk::TOwnerRound ownerRound,
-                                    ui64 startLsn, TIntrusivePtr<::NMonitoring::TDynamicCounters> counters) {
+                                    ui64 startLsn, const NMonGroup::TCounterGroups& counters) {
         return new TRecoveryLogWriter(yardID, skeletonID, owner, ownerRound, startLsn, counters);
     }
 

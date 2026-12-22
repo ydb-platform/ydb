@@ -5,7 +5,6 @@
 #include <ydb/core/blobstorage/pdisk/blobstorage_pdisk_data.h>
 
 #include <ydb/core/util/hp_timer_helpers.h>
-#include <ydb/core/util/stlog.h>
 #include <ydb/library/actors/core/log.h>
 #include <ydb/library/services/services.pb.h>
 
@@ -114,8 +113,8 @@ void TDDiskActor::TDirectIoOpBase::OnComplete(NActors::TActorSystem* actorSystem
     // Defer logical Done() until retries finish or fail terminally.
     if (Y_UNLIKELY(PrepareRetry())) {
         ++RetryCount;
-        auto ev = std::make_unique<TDDiskActor::TEvPrivate::TEvRetryIO>(guard.Release());
-        actorSystem->Send(new IEventHandle(DDiskId, {}, ev.release()));
+        actorSystem->Send(IEventHandle::Create(DDiskId, {},
+            NActors::NewEvent<TDDiskActor::TEvPrivate::TEvRetryIO>(guard.Release())));
         return;
     }
 
@@ -340,12 +339,12 @@ void TDDiskActor::TPersistentBufferPartIoOp::Reply(NActors::TActorSystem* actorS
     switch (opType) {
         case TUringOperationBase::EREAD: {
             TRope data = status == TReplyStatus::OK ? ExtractData() : TRope();
-            reply = std::make_unique<TEvPrivate::TEvReadPersistentBufferPart>(
+            reply = NActors::MakeEventUnique<TEvPrivate::TEvReadPersistentBufferPart>(
                 GetCookie(), PartCookie, status, std::move(reason), std::move(data), IsRestore);
             break;
         }
         case TUringOperationBase::EWRITE:
-            reply = std::make_unique<TEvPrivate::TEvWritePersistentBufferPart>(
+            reply = NActors::MakeEventUnique<TEvPrivate::TEvWritePersistentBufferPart>(
                 GetCookie(), PartCookie, status, reason, IsErase);
             break;
         default:

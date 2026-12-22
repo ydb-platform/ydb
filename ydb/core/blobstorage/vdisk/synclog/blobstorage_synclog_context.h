@@ -95,7 +95,7 @@ public:
         , SyncLogFirstLsnToKeep(std::move(syncLogFirstLsnToKeep))
         , IFaceMonGroup(VCtx->VDiskCounters, "subsystem", "synclog")
         , CountersMonGroup(VCtx->VDiskCounters, "subsystem", "synclogcounters")
-        , PhantomFlagStorageGroup(VCtx->VDiskCounters, "subsystem", "phantomflagstorage")
+        , PhantomFlagStorageGroup(VCtx->VDiskCounters.Regular, "subsystem", "phantomflagstorage")
         , IsReadOnlyVDisk(isReadOnlyVDisk)
         , EnablePhantomFlagStorage(enablePhantomFlagStorage)
         , EnablePersistentPhantomFlagStorage(enablePersistentPhantomFlagStorage)

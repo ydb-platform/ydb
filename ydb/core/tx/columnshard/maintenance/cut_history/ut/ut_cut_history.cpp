@@ -13,7 +13,8 @@
 #include <ydb/core/tx/columnshard/data_sharing/modification/tasks/modification.h>
 #include <ydb/core/tx/columnshard/engines/column_engine_logs.h>
 #include <ydb/core/tx/columnshard/engines/storage/granule/granule.h>
-#include <ydb/core/tx/columnshard/engines/storage/indexes/max/meta.h>
+#include <ydb/core/tx/columnshard/engines/storage/indexes/min_max/meta.h>
+#include <ydb/core/tx/columnshard/engines/storage/indexes/portions/extractor/default.h>
 #include <ydb/core/tx/columnshard/test_helper/columnshard_ut_common.h>
 #include <ydb/core/tx/columnshard/test_helper/controllers.h>
 
@@ -171,10 +172,11 @@ public:
         metadata->MutableLocalDB()->SetFetchOnStart(false);
         metadata->MutableLocalDB()->SetMemoryCacheSize(128 << 20);
         if (tieredIndex) {
-            *schema->AddIndexes() =
-                NOlap::NIndexes::TIndexMetaContainer(std::make_shared<NOlap::NIndexes::NMax::TIndexMeta>(
-                                                         3000, "ts_max_bs", NOlap::IStoragesManager::DefaultStorageId, inheritPortionStorage, 1))
-                    .SerializeToProto();
+            *schema->AddIndexes() = NOlap::NIndexes::TIndexMetaContainer(
+                std::make_shared<NOlap::NIndexes::NMinMax::TIndexMeta>(3000, "ts_min_max_bs", NOlap::IStoragesManager::DefaultStorageId,
+                    inheritPortionStorage, 1,
+                    NOlap::NIndexes::TReadDataExtractorContainer(std::make_shared<NOlap::NIndexes::TDefaultDataExtractor>())))
+                                        .SerializeToProto();
             TTestSchema::InitTiersAndTtl(specials, table->MutableTtlSettings());
         }
         for (ui32 i = 1; i < tableCount; ++i) {
@@ -213,7 +215,9 @@ public:
     }
 
     ui64 ReadRows(ui64 tableId = TableId) {
-        return ReadAllAsBatch(Runtime, tableId, NOlap::TSnapshot(ReadStep.Val(), 1), Table.Schema)->num_rows();
+        const auto* shard = Controller->GetTheOnlyShard();
+        const auto snapshot = shard->GetSnapshotOrdering().GetMaxAllowedScanSnapshot(shard->GetProgressTxController());
+        return ReadAllAsBatch(Runtime, tableId, snapshot, Table.Schema)->num_rows();
     }
 
     void PrepareTableForDrop() {
@@ -236,7 +240,7 @@ public:
         UNIT_ASSERT(droppedPath);
         const auto dropStep = SetupSchema(Runtime, Sender, TTestSchema::DropTableTxBody(TableId, 2), 1001);
         for (ui32 i = 0; i < 60 && index.IsGranuleExists(*droppedPath); ++i) {
-            PlanCommit(Runtime, Sender, TPlanStep{ dropStep.Val() + i + 1 }, TSet<ui64>{});
+            AdvanceMediatorTime(Runtime, Sender, dropStep.Val() + i + 1);
             WakeupAndDispatch(1);
         }
         UNIT_ASSERT_C(!index.IsGranuleExists(*droppedPath), "drop must remove the populated path before continuing");
@@ -430,6 +434,19 @@ public:
         WakeupAndDispatch();
     }
 
+    void PrepareDeferredLoading() {
+        Schema();
+        Controller->DisableBackground(EBackground::Compaction);
+        Write(1, 0, 1000);
+        Restart(NewGroup);
+        WakeupAndDispatch();
+        Runtime.GetAppData().ColumnShardConfig.MutableDeferredPortionLoadingSettings()->SetEnabled(true);
+    }
+
+    bool AreAllPortionsLoaded() {
+        return Controller->GetTheOnlyShard()->GetIndexAs<NOlap::TColumnEngineForLogs>().AreAllPortionsLoaded(std::nullopt);
+    }
+
     void PrepareColdCachePortions(ui32 portionCount = 3) {
         auto* config = Runtime.GetAppData().ColumnShardConfig.MutableCutHistory();
         config->SetScanBatchSize(2);
@@ -510,7 +527,7 @@ public:
         }
         UNIT_ASSERT(livePortions);
         ReadStep = TPlanStep{ cleanupStep + 1 };
-        PlanCommit(Runtime, Sender, TabletId, ReadStep, TSet<ui64>{});
+        AdvanceMediatorTime(Runtime, Sender, ReadStep.Val());
         WakeupAndDispatch();
         ui32 obsoletePortions = 0;
         for (ui32 i = 0; i < 60; ++i) {
@@ -751,6 +768,28 @@ Y_UNIT_TEST_SUITE(TColumnShardCutHistory) {
         TFixture f;
         f.PrepareUncommittedPortions();
         f.Start();
+        f.WaitForCutHistory();
+        UNIT_ASSERT(f.Journal().empty());
+        UNIT_ASSERT(!f.GetLiveOldBlobs().empty());
+    }
+
+    // a portion not loaded yet must keep its history, so the search waits for every portion
+    Y_UNIT_TEST(FirstGCBeforeAllPortionsLoaded) {
+        TFixture f;
+        f.PrepareDeferredLoading();
+        f.Controller->DisableBackground(EBackground::PortionLoading);
+        bool firstGCCompleted = false;
+        auto gcObserver = f.Runtime.AddObserver<TEvPrivate::TEvGarbageCollectionFinished>([&](auto&) {
+            firstGCCompleted = true;
+        });
+        const ui64 scans = f.Samples("Scan");
+        f.Start();
+        f.WaitFor([&] {
+            return firstGCCompleted;
+        });
+        UNIT_ASSERT(!f.AreAllPortionsLoaded());
+        UNIT_ASSERT_VALUES_EQUAL(f.Samples("Scan"), scans);
+        f.Controller->EnableBackground(EBackground::PortionLoading);
         f.WaitForCutHistory();
         UNIT_ASSERT(f.Journal().empty());
         UNIT_ASSERT(!f.GetLiveOldBlobs().empty());

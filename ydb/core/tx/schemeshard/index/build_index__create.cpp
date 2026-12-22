@@ -290,6 +290,13 @@ public:
                 }
             }
         } else if (settings.has_column_build_operation()) {
+            // The DataShard receiver can be deployed before SchemeShard sends generated builds.
+            for (const auto& column : settings.column_build_operation().column()) {
+                if (column.has_default_from_expression() || column.HasGeneratedProgram()) {
+                    return Reply(Ydb::StatusIds::PRECONDITION_FAILED, "Adding STORED GENERATED columns is not supported");
+                }
+            }
+
             bool allFromSequence = settings.column_build_operation().column_size() > 0;
             for (int i = 0; i < settings.column_build_operation().column_size(); i++) {
                 if (settings.column_build_operation().column(i).default_from_sequence().empty()) {

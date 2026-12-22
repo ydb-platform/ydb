@@ -576,7 +576,7 @@ class TGeneratedColumnScanTest : public TFillIfUnsetTest {
 public:
     static constexpr ui64 BuildId = 42;
 
-    TGeneratedColumnScanTest()
+    explicit TGeneratedColumnScanTest(bool seedRow = true)
         : TFillIfUnsetTest(TShardedTableOptions().Columns({
             {"key", "Uint32", true, false},
             {"value", "Uint32", false, false},
@@ -584,6 +584,10 @@ public:
             {"b", "Uint32", false, false},
         }), MakeExpression())
     {
+        if (!seedRow) {
+            return;
+        }
+
         auto request = MakeWriteRequest(std::nullopt, TWrite::MODE_IMMEDIATE, TWrite::TOperation::OPERATION_UPSERT,
             GetTableId(), std::vector<ui32>{1, 3, 4},
             std::vector<TCell>{TCell::Make<ui32>(100), TCell::Make<ui32>(7), TCell::Make<ui32>(11)});
@@ -787,6 +791,30 @@ Y_UNIT_TEST_SUITE(DataShardFillIfUnset) {
             keys.push_back(std::move(binary.Str));
         }
         CheckGeneratedKeyBackfill("pgvarchar:10", keys, CompositeKey);
+    }
+
+    Y_UNIT_TEST(EmptyGeneratedScanReportsZeroMetering) {
+        TGeneratedColumnScanTest test(/*seedRow=*/false);
+        test.SendAndWait(test.MakeScan());
+        const auto response = test.WaitTerminalResponse();
+        UNIT_ASSERT_VALUES_EQUAL_C(response.GetStatus(), NKikimrIndexBuilder::DONE, response.DebugString());
+        UNIT_ASSERT_C(response.HasMeteringStats(), response.DebugString());
+        UNIT_ASSERT(!response.HasLastKeyAck());
+
+        const auto& metering = response.GetMeteringStats();
+        UNIT_ASSERT_VALUES_EQUAL(metering.GetReadRows(), 0u);
+        UNIT_ASSERT_VALUES_EQUAL(metering.GetReadBytes(), 0u);
+        UNIT_ASSERT_VALUES_EQUAL(metering.GetUploadRows(), 0u);
+        UNIT_ASSERT_VALUES_EQUAL(metering.GetUploadBytes(), 0u);
+    }
+
+    Y_UNIT_TEST(EmptyDefaultScanOmitsMetering) {
+        TFillIfUnsetTest test;
+        test.SendAndWait(test.MakeDefaultScan(1, test.TakeSnapshot()));
+        const auto response = test.WaitTerminalResponse();
+        UNIT_ASSERT_VALUES_EQUAL_C(response.GetStatus(), NKikimrIndexBuilder::DONE, response.DebugString());
+        UNIT_ASSERT_C(!response.HasMeteringStats(), response.DebugString());
+        UNIT_ASSERT(!response.HasLastKeyAck());
     }
 
     Y_UNIT_TEST(GeneratedScanPreservesDecimalKey) {

@@ -200,6 +200,9 @@ private:
 };
 
 class TLineageScanner {
+    // Table name and schema ID; ID is 0 for writes or when DistinctReadSchemas is disabled.
+    using TTableKey = std::pair<TStringBuf, ui64>;
+
 public:
     TLineageScanner(const TExprNode& root, TTypeAnnotationContext& ctx, TExprContext& exprCtx, const TLineageRunOptions& options)
         : Root_(root)
@@ -221,7 +224,7 @@ public:
         , SchemaRefs_(Allocator_.get())
         , LineageRefs_(Allocator_.get())
     {
-        if (Options_.Version != 1 && Options_.Version != 2) {
+        if (Options_.Version < 1 || Options_.Version > 3) {
             throw yexception() << "Unsupported LineageVersion is provided: " << Options_.Version;
         }
     }
@@ -264,15 +267,15 @@ public:
         }
         writer.OnKeyedItem("Reads");
         writer.OnBeginList();
-        for (const auto& [tableName, tableId] : TableIds_) {
+        for (const auto& [tableKey, tableId] : TableIds_) {
             writer.OnListItem();
             writer.OnBeginMap();
             writer.OnKeyedItem("Id");
             writer.OnInt64Scalar(tableId);
             writer.OnKeyedItem("Name");
-            writer.OnStringScalar(tableName);
-            WriteSchemaRef(writer, tableName);
-            WriteProviderSchemaRef(writer, tableName);
+            writer.OnStringScalar(tableKey.first);
+            WriteSchemaRef(writer, tableKey);
+            WriteProviderSchemaRef(writer, tableKey);
             writer.OnEndMap();
         }
         writer.OnEndList();
@@ -292,8 +295,8 @@ public:
             writer.OnInt64Scalar(++NextWriteId_);
             writer.OnKeyedItem("Name");
             writer.OnStringScalar(w.first);
-            WriteSchemaRef(writer, w.first);
-            WriteProviderSchemaRef(writer, w.first);
+            WriteSchemaRef(writer, {w.first, 0});
+            WriteProviderSchemaRef(writer, {w.first, 0});
             WriteLineageRef(writer, w.first);
             writer.OnEndMap();
         }
@@ -405,18 +408,32 @@ private:
                 readTables.emplace_back(tableName, r.first, i.Key);
             }
         }
-        SortBy(readTables, [](const auto& x) { return std::get<0>(x); });
-        for (const auto& r : readTables) {
-            const auto& tableName = std::get<0>(r);
-            const auto* readNode = std::get<1>(r);
-            const auto* key = std::get<2>(r);
-            auto [it, inserted] = TableIds_.try_emplace(tableName, 0);
-            if (inserted) {
-                it->second = ++NextReadId_;
-                const TStructExprType& itemType = *key->GetTypeAnn()->Cast<TListExprType>()->GetItemType()->Cast<TStructExprType>();
-                AddSchemaRef(&itemType, tableName);
+        SortBy(readTables, [](const auto& read) {
+            return std::get<0>(read);
+        });
+        {
+            const bool distinctReadSchemas = Ctx_.LineageSettings.DistinctReadSchemas();
+            TSchemaMapLimited schemaIds(Allocator_.get());
+            for (const auto& r : readTables) {
+                const auto& tableName = std::get<0>(r);
+                const auto* readNode = std::get<1>(r);
+                const auto* key = std::get<2>(r);
+                const auto* itemType = key->GetTypeAnn()->Cast<TListExprType>()->GetItemType()->Cast<TStructExprType>();
+                ui32 schemaId = 0;
+                if (distinctReadSchemas) {
+                    schemaId = schemaIds.try_emplace(itemType, schemaIds.size() + 1).first->second;
+                }
+                const TTableKey tableKey{tableName, schemaId};
+                auto [it, inserted] = TableIds_.try_emplace(tableKey, 0);
+                if (inserted) {
+                    it->second = ++NextReadId_;
+                    AddSchemaRef(itemType, tableKey);
+                } else if (Options_.AmbiguousReadSchemas && !distinctReadSchemas &&
+                           !TSchemaEqualTo{}(SchemaRefs_.at(tableKey), itemType)) {
+                    Options_.AmbiguousReadSchemas->insert(TString(tableName));
+                }
+                ReadIds_.try_emplace(readNode, TVectorLimited<ui32>(Allocator_.get())).first->second.push_back(it->second);
             }
-            ReadIds_.try_emplace(readNode, TVectorLimited<ui32>(Allocator_.get())).first->second.push_back(it->second);
         }
         THashMapLimited<TStringBuf, TVectorLimited<NodeDataProviderPair>> writeTables(Allocator_.get());
         for (const auto& w : Writes_) {
@@ -429,7 +446,7 @@ private:
         for (const auto& w : writeTables) {
             auto data = w.second[0].first->Child(3);
             const auto& itemType = *GetSeqItemType(*data->GetTypeAnn()).Cast<TStructExprType>();
-            AddSchemaRef(&itemType, w.first);
+            AddSchemaRef(&itemType, {w.first, 0});
             if (w.second.size() == 1) {
                 AddLineageRef(*CollectLineage(*data), w.first);
             } else {
@@ -448,12 +465,12 @@ private:
         }
     }
 
-    void AddSchemaRef(const TStructExprType* itemType, const TStringBuf& tableName) {
+    void AddSchemaRef(const TStructExprType* itemType, const TTableKey& tableKey) {
         auto [it, inserted] = SchemaSets_.try_emplace(itemType, 1);
         if (!inserted) {
             it->second += 1;
         }
-        SchemaRefs_[tableName] = it->first;
+        SchemaRefs_[tableKey] = it->first;
     }
 
     void AddLineageRef(const TLineage& lineage, const TStringBuf& tableName) {
@@ -674,8 +691,8 @@ private:
         writer.OnEndList();
     }
 
-    void WriteSchemaRef(NYson::TYsonWriter& writer, const TStringBuf& tableName) {
-        const auto schema = SchemaRefs_[tableName];
+    void WriteSchemaRef(NYson::TYsonWriter& writer, const TTableKey& tableKey) {
+        const auto schema = SchemaRefs_.at(tableKey);
         if (Options_.Version > 1 && SchemaSets_[schema] > 1) {
             writer.OnKeyedItem("SchemaRef");
             writer.OnInt64Scalar(SchemaSets_[schema] - 1);
@@ -685,8 +702,8 @@ private:
         }
     }
 
-    void WriteProviderSchemaRef(NYson::TYsonWriter& writer, const TStringBuf& tableName) {
-        const auto schema = SchemaRefs_[tableName];
+    void WriteProviderSchemaRef(NYson::TYsonWriter& writer, const TTableKey& tableKey) {
+        const auto schema = SchemaRefs_.at(tableKey);
         if (Options_.Version > 1 && SchemaSets_[schema] > 1) {
             writer.OnKeyedItem("YtSchemaRef");
             writer.OnInt64Scalar(SchemaSets_[schema] - 1);
@@ -966,6 +983,9 @@ private:
         if (auto itFlatten = flattenColumns.find(&node); itFlatten != flattenColumns.end()) {
             return it->second = itFlatten->second;
         }
+        // Discarding these bindings loses the source of nested member and computed expressions.
+        const TFieldsLineageMap emptyFlattenColumns(Allocator_.get());
+        const auto& nestedFlattenColumns = Ctx_.LineageSettings.FixFlattenColumns() ? flattenColumns : emptyFlattenColumns;
 
         if (node.IsCallable("Member")) {
             if (&node.Head() == arg && src && src->IsColumnBased()) {
@@ -987,7 +1007,7 @@ private:
                 }
             }
 
-            auto inner = ScanExprLineage(node.Head(), arg, src, visited, TFieldsLineageMap(Allocator_.get()));
+            auto inner = ScanExprLineage(node.Head(), arg, src, visited, nestedFlattenColumns);
             if (!inner) {
                 return Nothing();
             }
@@ -1031,7 +1051,7 @@ private:
                 continue;
             }
 
-            auto inner = ScanExprLineage(*child, arg, src, visited, TFieldsLineageMap(Allocator_.get()));
+            auto inner = ScanExprLineage(*child, arg, src, visited, nestedFlattenColumns);
             if (!inner) {
                 return Nothing();
             }
@@ -1200,9 +1220,12 @@ private:
     const TExprNode* CollectFlattenChain(const TExprNode& body, const TExprNode& arg, const TLineage& innerLineage,
                                          TFieldsLineageMap& flattenColumns) {
         const TExprNode* value = &body;
+        // Later flatten inputs may refer to arguments bound by earlier stages.
+        const TFieldsLineageMap emptyFlattenColumns(Allocator_.get());
+        const auto& chainColumns = Ctx_.LineageSettings.FixFlattenColumns() ? flattenColumns : emptyFlattenColumns;
         while (value->IsCallable({"FlatMap", "OrderedFlatMap"})) {
             TNodeMap<TMaybe<TFieldsLineage>> visited;
-            auto res = ScanExprLineage(value->Head(), &arg, &innerLineage, visited, TFieldsLineageMap(Allocator_.get()));
+            auto res = ScanExprLineage(value->Head(), &arg, &innerLineage, visited, chainColumns);
             if (!res) {
                 TFieldsLineage all(Allocator_.get());
                 CollectAllItems(innerLineage, all.Items);
@@ -1899,37 +1922,257 @@ private:
     TNodeSetLimited HasReads_;
     TMemoryPool StringPool_;
     THashSetLimited<TStringBuf> Strings_;
-    TMapLimited<TStringBuf, ui32> TableIds_;
+    TMapLimited<TTableKey, ui32> TableIds_;
     // Sets: value -> duplication's count
     TSchemaMapLimited SchemaSets_;
     TLineageMapLimited LineageSets_;
     TIndexMapLimited IndexSets_;
-    // Refs: tableName -> value
-    THashMapLimited<TStringBuf, const TStructExprType*> SchemaRefs_;
+    THashMapLimited<TTableKey, const TStructExprType*> SchemaRefs_;
     THashMapLimited<TStringBuf, TMapLimited<TStringBuf, const TOrderedLineageVector*>> LineageRefs_;
 };
 
-template <typename Compare, typename Fun>
-void IterateTwoLists(NYT::TNode::TListType& listFirst, NYT::TNode::TListType& listSecond, Compare comp, Fun action)
-{
-    if (listFirst.size() != listSecond.size()) {
-        throw yexception() << "Iterate over two lists with different sizes";
+using TReadNames = TVectorLimited<TStringBuf>;
+// Field name and transform; an absent transform means unknown.
+using TDependencyKey = std::pair<TStringBuf, TMaybe<TStringBuf>>;
+// Dependency key -> input IDs, referring to individual reads or read sets.
+using TDependencyGroups = TMapLimited<TDependencyKey, TVectorLimited<i64>>;
+// Schema node pairs already found equal, so shared schemas need not be compared again.
+using TCheckedSchemas = THashSetLimited<std::pair<const NYT::TNode*, const NYT::TNode*>>;
+
+struct TLineageReferences {
+    explicit TLineageReferences(IAllocator* allocator)
+        : Allocator(allocator)
+        , Sections(allocator)
+        , InputNames(allocator)
+        , Dependencies(allocator)
+        , CheckedInputs(allocator)
+    {
     }
 
-    TVector<NYT::TNode::TListType::iterator> itFirst;
-    for (auto it = listFirst.begin(); it != listFirst.end(); ++it) {
-        itFirst.push_back(it);
-    }
-    Sort(itFirst, comp);
+    IAllocator* Allocator;
+    // Section name -> entry ID -> entry node.
+    THashMapLimited<TStringBuf, THashMapLimited<i64, const NYT::TNode*>> Sections;
+    // Read or read-set ID -> sorted unique table names.
+    TMapLimited<i64, TReadNames> InputNames;
+    // Resolved dependency-list node -> dependencies grouped by field and transform.
+    THashMapLimited<const NYT::TNode*, TDependencyGroups> Dependencies;
+    // Pairs of cached InputNames vectors already found equal across the two lineages.
+    THashSetLimited<std::pair<const TReadNames*, const TReadNames*>> CheckedInputs;
+};
 
-    TVector<NYT::TNode::TListType::iterator> itSecond;
-    for (auto it = listSecond.begin(); it != listSecond.end(); ++it) {
-        itSecond.push_back(it);
+TLineageReferences IndexLineageReferences(const NYT::TNode& lineage, IAllocator* allocator) {
+    TLineageReferences result(allocator);
+    for (const TStringBuf section : {"Reads", "ReadSets", "SchemaSets", "YtSchemaSets", "LineageSets"}) {
+        if (lineage.HasKey(section)) {
+            for (const auto& entry : lineage[section].AsList()) {
+                const auto id = entry["Id"].AsInt64();
+                auto& index = result.Sections.try_emplace(section, allocator).first->second;
+                YQL_ENSURE(index.emplace(id, &entry).second, "Duplicate " << section << " reference " << id);
+            }
+        }
     }
-    Sort(itSecond, comp);
+    return result;
+}
 
-    for (size_t i = 0; i < itFirst.size(); ++i) {
-        action(*itFirst[i], *itSecond[i]);
+const NYT::TNode& Reference(const TLineageReferences& references, TStringBuf section, i64 id) {
+    const auto collection = references.Sections.find(section);
+    YQL_ENSURE(collection != references.Sections.end(), "Missing reference section " << section);
+    const auto entry = collection->second.find(id);
+    YQL_ENSURE(entry != collection->second.end(), "Missing " << section << " reference " << id);
+    return *entry->second;
+}
+
+const NYT::TNode* FindSchema(const NYT::TNode& table, const TLineageReferences& references, TStringBuf field) {
+    if (table.HasKey(field)) {
+        return &table[field];
+    }
+    const TStringBuf reference = field == "Schema" ? "SchemaRef" : "YtSchemaRef";
+    if (table.HasKey(reference)) {
+        const TStringBuf section = field == "Schema" ? "SchemaSets" : "YtSchemaSets";
+        return &Reference(references, section, table[reference].AsInt64())[field];
+    }
+    return nullptr;
+}
+
+bool SchemasEqual(const NYT::TNode* first, const NYT::TNode* second, TCheckedSchemas& checked) {
+    if (first == second) {
+        return true;
+    }
+    if (!first || !second) {
+        return false;
+    }
+    if (checked.contains(std::pair{first, second})) {
+        return true;
+    }
+    if (*first != *second) {
+        return false;
+    }
+    checked.emplace(first, second);
+    return true;
+}
+
+void FindAmbiguousReadSchemas(const NYT::TNode& lineage, const TLineageReferences& references,
+                              THashSetLimited<TStringBuf>& ambiguous) {
+    if (!lineage.HasKey("Reads")) {
+        return;
+    }
+    THashMapLimited<TStringBuf, const NYT::TNode*> reads(references.Allocator);
+    TCheckedSchemas checked(references.Allocator);
+    for (const auto& read : lineage["Reads"].AsList()) {
+        const auto& name = read["Name"].AsString();
+        const auto [previous, inserted] = reads.emplace(name, &read);
+        if (!inserted && !ambiguous.contains(name)) {
+            for (const TStringBuf field : {"Schema", "YtSchema"}) {
+                if (!SchemasEqual(FindSchema(*previous->second, references, field), FindSchema(read, references, field), checked)) {
+                    ambiguous.insert(name);
+                }
+            }
+        }
+    }
+}
+
+const TReadNames& NormalizeInputNames(i64 input, TLineageReferences& references) {
+    const auto [cached, inserted] = references.InputNames.try_emplace(input, references.Allocator);
+    if (inserted) {
+        const auto readSets = references.Sections.find("ReadSets");
+        if (readSets != references.Sections.end() && readSets->second.contains(input)) {
+            for (const auto& read : readSets->second.at(input)->AsMap().at("Inputs").AsList()) {
+                cached->second.push_back(Reference(references, "Reads", read.AsInt64())["Name"].AsString());
+            }
+        } else {
+            cached->second.push_back(Reference(references, "Reads", input)["Name"].AsString());
+        }
+        SortUnique(cached->second);
+    }
+    return cached->second;
+}
+
+const TDependencyGroups& NormalizeDependencies(const NYT::TNode& entries, TLineageReferences& references) {
+    const auto& resolved = entries.Size() == 1 && entries[0].HasKey("Ref")
+                               ? Reference(references, "LineageSets", entries[0]["Ref"].AsInt64())["Lineage"]
+                               : entries;
+    const auto [cached, inserted] = references.Dependencies.try_emplace(&resolved, references.Allocator);
+    if (inserted) {
+        for (const auto& entry : resolved.AsList()) {
+            YQL_ENSURE(entry.AsMap().size() == 3, "Unexpected lineage dependency fields");
+            const auto input = entry["Input"].AsInt64();
+            if (NormalizeInputNames(input, references).empty()) {
+                continue;
+            }
+            TMaybe<TStringBuf> transforms;
+            if (!entry["Transforms"].IsNull()) {
+                transforms = entry["Transforms"].AsString();
+            }
+            const TDependencyKey key{entry["Field"].AsString(), transforms};
+            cached->second.try_emplace(key, references.Allocator).first->second.push_back(input);
+        }
+        for (auto& [key, inputs] : cached->second) {
+            SortUnique(inputs);
+        }
+    }
+    return cached->second;
+}
+
+TReadNames MergeInputNames(const TVectorLimited<i64>& inputs, TLineageReferences& references) {
+    TReadNames result(references.Allocator);
+    for (const auto input : inputs) {
+        const auto& names = NormalizeInputNames(input, references);
+        result.insert(result.end(), names.begin(), names.end());
+    }
+    SortUnique(result);
+    return result;
+}
+
+bool DependencyInputsEqual(const TVectorLimited<i64>& first, const TVectorLimited<i64>& second,
+                           TLineageReferences& firstReferences, TLineageReferences& secondReferences) {
+    if (first.size() != 1 || second.size() != 1) {
+        return MergeInputNames(first, firstReferences) == MergeInputNames(second, secondReferences);
+    }
+    const auto& firstNames = NormalizeInputNames(first.front(), firstReferences);
+    const auto& secondNames = NormalizeInputNames(second.front(), secondReferences);
+    const auto pair = std::pair{&firstNames, &secondNames};
+    if (firstReferences.CheckedInputs.contains(pair)) {
+        return true;
+    }
+    if (firstNames != secondNames) {
+        return false;
+    }
+    firstReferences.CheckedInputs.insert(pair);
+    return true;
+}
+
+bool DependenciesEqual(const NYT::TNode& first, const NYT::TNode& second,
+                       TLineageReferences& firstReferences, TLineageReferences& secondReferences) {
+    const auto& firstGroups = NormalizeDependencies(first, firstReferences);
+    const auto& secondGroups = NormalizeDependencies(second, secondReferences);
+    if (firstGroups.size() != secondGroups.size()) {
+        return false;
+    }
+    for (const auto& [key, inputs] : firstGroups) {
+        const auto other = secondGroups.find(key);
+        if (other == secondGroups.end() || !DependencyInputsEqual(inputs, other->second, firstReferences, secondReferences)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void CompareFieldLineages(const NYT::TNode& first, const NYT::TNode& second,
+                          TLineageReferences& firstReferences, TLineageReferences& secondReferences) {
+    YQL_ENSURE(first.HasKey("Lineage") == second.HasKey("Lineage"), "'Writes' lineage sections are different");
+    if (!first.HasKey("Lineage")) {
+        return;
+    }
+    const auto& firstLineage = first["Lineage"];
+    const auto& secondLineage = second["Lineage"];
+    if (!firstLineage.IsMap() || !secondLineage.IsMap()) {
+        YQL_ENSURE(firstLineage == secondLineage, "'Writes' lineage sections are different");
+        return;
+    }
+    YQL_ENSURE(firstLineage.Size() == secondLineage.Size(), "Numbers of output lineage fields are different");
+    for (const auto& [field, entries] : firstLineage.AsMap()) {
+        YQL_ENSURE(secondLineage.HasKey(field), "Missing output lineage field " << field);
+        YQL_ENSURE(DependenciesEqual(entries, secondLineage[field], firstReferences, secondReferences),
+                   "Lineage for '" << field << "' is different");
+    }
+}
+
+void CompareTableMetadata(const NYT::TNode& first, const NYT::TNode& second) {
+    for (const auto& [key, value] : first.AsMap()) {
+        if (key == "Id" || key == "Schema" || key == "SchemaRef" || key == "YtSchema" || key == "YtSchemaRef" || key == "Lineage") {
+            continue;
+        }
+        YQL_ENSURE(second.HasKey(key) && value == second[key], "Table metadata differs for '" << key << "'");
+    }
+}
+
+void CompareTables(const NYT::TNode& first, const NYT::TNode& second, TStringBuf section,
+                   TLineageReferences& firstReferences, TLineageReferences& secondReferences,
+                   const THashSetLimited<TStringBuf>& ambiguous,
+                   TCheckedSchemas& checkedSchemas) {
+    YQL_ENSURE(first.HasKey(section) == second.HasKey(section), "'" << section << "' sections are different");
+    if (!first.HasKey(section)) {
+        return;
+    }
+    const auto& firstTables = first[section].AsList();
+    const auto& secondTables = second[section].AsList();
+    YQL_ENSURE(firstTables.size() == secondTables.size(), "'" << section << "' sections have different sizes");
+    for (size_t index = 0; index < firstTables.size(); ++index) {
+        const auto& firstTable = firstTables[index];
+        const auto& secondTable = secondTables[index];
+        CompareTableMetadata(firstTable, secondTable);
+        CompareTableMetadata(secondTable, firstTable);
+        // Multiple read schemas cannot be matched reliably by table name;
+        // legacy captures may retain only one of those schemas.
+        if (section != "Reads" || !ambiguous.contains(firstTable["Name"].AsString())) {
+            for (const TStringBuf field : {"Schema", "YtSchema"}) {
+                YQL_ENSURE(SchemasEqual(FindSchema(firstTable, firstReferences, field), FindSchema(secondTable, secondReferences, field), checkedSchemas),
+                           "'" << section << "' sections are different for '" << field << "'");
+            }
+        }
+        if (section == "Writes") {
+            CompareFieldLineages(firstTable, secondTable, firstReferences, secondReferences);
+        }
     }
 }
 
@@ -1948,80 +2191,31 @@ void ValidateLineage(const TString& lineageStr) {
             [](auto& it) { YQL_ENSURE(it["Lineage"].IsMap()); });
 }
 
-void CheckEquvalentLineages(const TString& lineageFirst, const TString& lineageSecond) {
-    auto lineageNode1 = NYT::NodeFromYsonString(lineageFirst);
-    auto lineageNode2 = NYT::NodeFromYsonString(lineageSecond);
-
-    THashMap<i64, NYT::TNode> idToPath1;
-    THashMap<i64, NYT::TNode> idToPath2;
-    IterateTwoLists(lineageNode1["Reads"].AsList(),
-                    lineageNode2["Reads"].AsList(),
-                    // clang-format off
-                    [](NYT::TNode::TListType::iterator it1, NYT::TNode::TListType::iterator it2) {
-                        return it1->AsMap()["Name"].AsString() > it2->AsMap()["Name"].AsString();
-                    },
-                    // clang-format on
-                    [&idToPath1, &idToPath2](auto& it1, auto& it2) {
-                        idToPath1[it1["Id"].AsInt64()] = it1["Name"];
-                        idToPath2[it2["Id"].AsInt64()] = it2["Name"];
-                        it1["Id"] = it1["Name"], it2["Id"] = it2["Name"];
-                        if (NodeToCanonicalYsonString(it1) != NodeToCanonicalYsonString(it2)) {
-                            throw yexception() << "'Reads' sections are different";
-                        } });
-
-    IterateTwoLists(lineageNode1["Writes"].AsList(),
-                    lineageNode2["Writes"].AsList(),
-                    // clang-format off
-                    [](NYT::TNode::TListType::iterator it1, NYT::TNode::TListType::iterator it2) {
-                        return it1->AsMap()["Name"].AsString() > it2->AsMap()["Name"].AsString();
-                    },
-                    // clang-format on
-                    [&idToPath1, &idToPath2](auto& it1, auto& it2) {
-                        it1["Id"] = it1["Name"], it2["Id"] = it2["Name"];
-                        if (it1.AsMap().size() != it2.AsMap().size()) {
-                            throw yexception() << "Keys in 'Writes' section are different";
-                        }
-                        for (auto& [key, value] : it1.AsMap()) {
-                            if (key == "Lineage") {
-                                if (it1["Lineage"].AsMap().size() != it2["Lineage"].AsMap().size()) {
-                                    throw yexception() << "Numbers of output fields 'Lineage' section are different";
-                                }
-                                for (auto& [fieldName, fieldLineage] : it1["Lineage"].AsMap()) {
-                                    ForEach(fieldLineage.AsList().begin(),
-                                            fieldLineage.AsList().end(),
-                                            [&idToPath1](auto& it) {
-                                                it["Input"] = idToPath1[it["Input"].AsInt64()];
-                                            });
-                                    ForEach(it2["Lineage"][fieldName].AsList().begin(),
-                                            it2["Lineage"][fieldName].AsList().end(),
-                                            [&idToPath2](auto& it) {
-                                                it["Input"] = idToPath2[it["Input"].AsInt64()];
-                                            });
-                                    IterateTwoLists(fieldLineage.AsList(),
-                                                    it2["Lineage"].AsMap()[fieldName].AsList(),
-                                                    [](NYT::TNode::TListType::iterator it1, NYT::TNode::TListType::iterator it2) {
-                                                        if (it1->AsMap()["Field"].AsString() == it2->AsMap()["Field"].AsString()) {
-                                                            if (it1->AsMap()["Input"].AsString() == it2->AsMap()["Input"].AsString()) {
-                                                                const auto& transforms1 = it1->AsMap()["Transforms"].IsNull() ? "#" : it1->AsMap()["Transforms"].AsString();
-                                                                const auto& transforms2 = it2->AsMap()["Transforms"].IsNull() ? "#" : it2->AsMap()["Transforms"].AsString();
-                                                                return transforms1 > transforms2;
-                                                            } else {
-                                                                return it1->AsMap()["Input"].AsString() > it2->AsMap()["Input"].AsString();
-                                                            }
-                                                        }
-                                                        return it1->AsMap()["Field"].AsString() > it2->AsMap()["Field"].AsString();
-                                                    },
-                                                    [fieldName](auto& itt1, auto& itt2) {
-                                                        if (NodeToCanonicalYsonString(itt1) != NodeToCanonicalYsonString(itt2)) {
-                                                            throw yexception() << "Lineage for '" << fieldName << "' are different";
-                                                        } });
-                                }
-                            } else {
-                                if (NodeToCanonicalYsonString(it1[key]) != NodeToCanonicalYsonString(it2[key])) {
-                                    throw yexception() << "'Writes' sections are different for '" << key << "'";
-                                }
-                            }
-                        } });
+void CheckEquvalentLineages(const TString& lineageFirst, const TString& lineageSecond,
+                            const THashSet<TString>& ambiguousReadSchemas, TMaybe<ui64> memoryLimit) {
+    auto allocator = MakeLimitingAllocator(memoryLimit.GetOrElse(TLineageSettings{}.LineageMemoryLimit), TDefaultAllocator::Instance());
+    auto first = NYT::NodeFromYsonString(lineageFirst);
+    auto second = NYT::NodeFromYsonString(lineageSecond);
+    auto firstReferences = IndexLineageReferences(first, allocator.get());
+    auto secondReferences = IndexLineageReferences(second, allocator.get());
+    THashSetLimited<TStringBuf> ambiguous(allocator.get());
+    ambiguous.insert(ambiguousReadSchemas.begin(), ambiguousReadSchemas.end());
+    FindAmbiguousReadSchemas(first, firstReferences, ambiguous);
+    FindAmbiguousReadSchemas(second, secondReferences, ambiguous);
+    TCheckedSchemas checkedSchemas(allocator.get());
+    // Tables are emitted in name order; only dependency ordering needs normalization.
+    for (const TString section : {"Reads", "Writes"}) {
+        CompareTables(first, second, section, firstReferences, secondReferences, ambiguous, checkedSchemas);
+    }
+    for (auto* lineage : {&first, &second}) {
+        for (const TString section : {"Reads", "Writes", "SchemaSets", "YtSchemaSets", "LineageSets", "ReadSets"}) {
+            lineage->AsMap().erase(section);
+        }
+        if (!lineage->HasKey("Version")) {
+            (*lineage)["Version"] = 1;
+        }
+    }
+    YQL_ENSURE(first == second, "Metadata is different");
 }
 
 } // namespace NYql

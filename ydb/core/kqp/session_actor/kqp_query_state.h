@@ -178,6 +178,7 @@ public:
     TPreparedQueryHolder::TConstPtr PreparedQuery;
     TString QueryTextForLogging;
     TKqpCompileResult::TConstPtr CompileResult;
+    TQueryCacheEntryToken PublishedEntry;
     TVector<NKikimrKqp::TParameterDescription> ResultParams;
     TKqpStatsCompile CompileStats;
     TIntrusivePtr<TKqpTransactionContext> TxCtx;
@@ -394,6 +395,13 @@ public:
 
                 if (input.GetTypeCase() == NKqpProto::TKqpPhyConnection::kSequencer) {
                     addTable(input.GetSequencer().GetTable());
+                }
+
+                if (input.HasVectorSearch()) {
+                    const auto& vectorSearch = input.GetVectorSearch();
+                    addTable(vectorSearch.GetTable());
+                    addTable(vectorSearch.GetLevelTable());
+                    addTable(vectorSearch.GetPostingTable());
                 }
             }
 

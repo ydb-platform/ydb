@@ -1,0 +1,6 @@
+SELECT
+    index AS payload,
+    BITCAST(index % 2 AS Uint32) AS selector
+FROM
+    Input
+;

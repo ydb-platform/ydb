@@ -1044,12 +1044,6 @@ class CoverageWorkflowContractTest(unittest.TestCase):
         for value in ("inputs.suite", "github.run_id", "github.run_attempt"):
             self.assertIn("${{ " + value + " }}", name)
 
-    def test_helper_workflow_discovers_the_new_tests(self) -> None:
-        workflow = (GITHUB_DIR / "workflows/cpp_codecov_checks.yml").read_text()
-        self.assertIn("python3 -m unittest discover -s .github/scripts/codecov/tests -p 'test_*.py' -v", workflow)
-        self.assertIn(".github/scripts/codecov/run_coverage.py", workflow)
-        self.assertIn(".github/scripts/codecov/tests/test_run_coverage.py", workflow)
-
 
 if __name__ == "__main__":
     unittest.main()

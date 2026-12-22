@@ -11,7 +11,9 @@ items:
     path: spilling/toc_p.yaml
 - name: Diagnostic examples
   items:
-    - name: Overloaded shard
-      href: examples/schemas/overloaded-shard-simple-case.md
+  - name: Overloaded shard
+    href: examples/schemas/overloaded-shard-simple-case.md
 - name: Clock skew between client hosts and the cluster
   href: client-clock-skew.md
+- name: Diagnosing topic clients by SDK metrics
+  href: topic-sdk-metrics.md

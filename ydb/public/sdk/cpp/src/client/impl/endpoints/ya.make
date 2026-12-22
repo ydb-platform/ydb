@@ -5,6 +5,7 @@ SRCS(
 )
 
 PEERDIR(
+    contrib/libs/grpc
     library/cpp/monlib/metrics
     ydb/public/api/grpc
 )

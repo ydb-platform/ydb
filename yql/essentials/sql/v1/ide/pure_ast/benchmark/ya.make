@@ -1,5 +1,3 @@
-NO_BUILD_IF(SANITIZER_TYPE)
-
 G_BENCHMARK()
 
 SRCS(
@@ -15,5 +13,7 @@ RESOURCE(
     yql/essentials/tests/sql/suites/select_yql_tpch/q15.yql yql-tpch-q15.yql
     yql/essentials/tests/sql/suites/select_yql_tpcds/q47.yql yql-tpcds-q47.yql
 )
+
+INCLUDE(${ARCADIA_ROOT}/yql/essentials/benchmark_common.inc)
 
 END()

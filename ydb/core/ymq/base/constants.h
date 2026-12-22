@@ -9,6 +9,8 @@ namespace NKikimr::NSQS {
 
 constexpr size_t MAX_SHARDS_COUNT = 32;
 constexpr size_t MAX_PARTITIONS_COUNT = 128;
+constexpr size_t TOPIC_MIN_ACTIVE_PARTITIONS = 1;
+constexpr size_t TOPIC_MAX_ACTIVE_PARTITIONS = 10;
 
 constexpr char const ConsumerName[] = "ydb-sqs-consumer";
 

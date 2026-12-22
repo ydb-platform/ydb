@@ -16,7 +16,7 @@ class TTabletStatsActor : public NActors::TActorBootstrapped<TTabletStatsActor> 
 
     void RequestBatch() {
         RequestInFlight = true;
-        Send(Owner, new TEvCollectTabletStats());
+        Send(Owner, NActors::NewEvent<TEvCollectTabletStats>());
     }
 
     void Handle(TEvTabletStatsChanged::TPtr ev) {
@@ -55,14 +55,14 @@ class TTabletStatsActor : public NActors::TActorBootstrapped<TTabletStatsActor> 
                 RequestBatch();
             } else {
                 TimerScheduled = true;
-                Schedule(*deadline - now, new NActors::TEvents::TEvWakeup());
+                Schedule(*deadline - now, NActors::NewEvent<NActors::TEvents::TEvWakeup>());
             }
         }
     }
 
     void Handle(TEvGetTabletStats::TPtr ev) {
         const auto& query = *ev->Get();
-        auto result = std::make_unique<TEvTabletStats>();
+        auto result = NActors::MakeEventUnique<TEvTabletStats>();
         if (query.TabletId) {
             if (auto it = Tablets.find(*query.TabletId); it != Tablets.end()) {
                 result->Tablets.push_back(it->second);

@@ -107,6 +107,9 @@ Y_UNIT_TEST_SUITE(KqpScan) {
         tableService->SetEnableFallbackToYqlOptimizer(false);
         // Exercise NewRBO on row tables instead of the default row-table fallback policy.
         tableService->SetEnableFallbackOnRowTables(false);
+        // Detailed fallback policies also enable legacy retries; keep this test on NewRBO.
+        tableService->SetEnableFallbackOnDML(false);
+        tableService->SetEnableFallbackOnMultipleStatements(false);
         tableService->SetBackportMode(NKikimrConfig::TTableServiceConfig_EBackportMode_All);
         tableService->SetEnableKqpScanQuerySourceRead(true);
         TKikimrRunner kikimr(settings);
@@ -2844,7 +2847,8 @@ Y_UNIT_TEST_SUITE(KqpScan) {
 
                 auto resp = MakeHolder<NKqp::TEvKqpExecuter::TEvStreamDataAck>(record.GetSeqNo(), record.GetChannelId());
                 resp->Record.SetEnough(false);
-                runtime->Send(new IEventHandle(ev->Sender, sender, resp.Release()));
+                // Queue the ACK to avoid re-entering the executer while the event filter holds the runtime mutex.
+                runtime->SendAsync(new IEventHandle(ev->Sender, sender, resp.Release()));
                 return true;
             } else if (ev->GetTypeRewrite() == NKikimr::TEvDataShard::TEvRead::EventType) {
                 if (captureEvRead) {

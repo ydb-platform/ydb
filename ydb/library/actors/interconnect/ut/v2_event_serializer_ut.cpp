@@ -834,6 +834,27 @@ Y_UNIT_TEST_SUITE(EventSerializerV2) {
         }
     }
 
+    Y_UNIT_TEST(XdcSendCreditOwnedByWireStager) {
+        TEventSerializer serializer(/*checksumming=*/true, /*useExternalDataChannel=*/true,
+            /*trackXdcSendCredit=*/false);
+        serializer.Push(MakeIndexedEvent(1, 7, 8192, true));
+
+        std::vector<TRcBuf> mainBufs;
+        std::vector<TRcBuf> xdcBufs;
+        auto [mainSpans, xdcSpans] = SerializeXdc(serializer, mainBufs, xdcBufs);
+        UNIT_ASSERT(!xdcSpans.empty());
+        serializer.IssueMainBytes(serializer.GetCumulativeProducedMain());
+        UNIT_ASSERT_VALUES_EQUAL(serializer.GetXdcAllowedToSend(), 0u);
+
+        TEventDeserializer deserializer(TScopeId{});
+        TEventProcessor processor;
+        deserializer.Push(TRcBuf::Copy(TContiguousSpan(ConcatSpans(mainSpans))), &processor, {});
+        size_t xdcPos = 0;
+        FeedXdc(deserializer, ConcatSpans(xdcSpans), xdcPos, processor);
+        UNIT_ASSERT_VALUES_EQUAL(processor.Events.size(), 1u);
+        CheckIndexedEvent(*processor.Events.front(), 1, 8192, true);
+    }
+
     Y_UNIT_TEST(XdcFragmentedMainAndXdc) {
         constexpr ui64 numEvents = 40;
         TEventSerializer ser(true, true);

@@ -12,6 +12,7 @@
 #include <ydb/core/blobstorage/base/vdisk_priorities.h>
 
 #include <atomic>
+#include <optional>
 #include <ydb/core/blobstorage/lwtrace_probes/blobstorage_probes.h>
 #include <ydb/core/blobstorage/crypto/secured_block.h>
 #include <ydb/library/schlab/schine/job_kind.h>
@@ -221,7 +222,7 @@ public:
     {}
 
     std::unique_ptr<NPDisk::TEvCompactionBidder> ToEvent() const {
-        auto ev = std::make_unique<NPDisk::TEvCompactionBidder>(Kind, Owner, OwnerRound, BidderId);
+        auto ev = NActors::MakeEventUnique<NPDisk::TEvCompactionBidder>(Kind, Owner, OwnerRound, BidderId);
         ev->RoundId = RoundId;
         ev->HasCandidate = HasCandidate;
         ev->NeedChunks = NeedChunks;
@@ -360,7 +361,8 @@ public:
     void *Cookie;
     TCallback LogCallback;
     NPDisk::TCommitRecord CommitRecord;
-    THolder<NPDisk::TEvLogResult> Result;
+    // Keep each record available to its callback. Only completed batches need an envelope.
+    std::optional<NPDisk::TEvLogResult> Result;
     std::function<void()> OnDestroy;
 
     bool Replied = false;
@@ -414,7 +416,7 @@ public:
     }
 
     void Abort(TActorSystem* actorSystem) override {
-        auto *result = new NPDisk::TEvLogResult(NKikimrProto::CORRUPTED,
+        auto *result = NActors::NewEvent<NPDisk::TEvLogResult>(NKikimrProto::CORRUPTED,
             0, "TLogWrite is being aborted", 0);
         result->Results.emplace_back(Lsn, Cookie);
         actorSystem->Send(Sender, result);
@@ -590,9 +592,10 @@ public:
     TAtomic Pieces = 0;
     TAtomic Aborted = 0;
 
-    THolder<TCompletionChunkWrite> Completion;
+    std::unique_ptr<TCompletionChunkWrite> Completion;
 
     TChunkWrite(const NPDisk::TEvChunkWrite &ev, const TActorId &sender, TReqId reqId, NWilson::TSpan span);
+    ~TChunkWrite() override;
 
     void RegisterPiece() {
         AtomicIncrement(Pieces);
@@ -637,7 +640,7 @@ public:
 
     void Abort(TActorSystem* actorSystem) override {
         if (!AtomicSwap(&Aborted, true)) {
-            actorSystem->Send(Sender, new NPDisk::TEvChunkWriteResult(NKikimrProto::CORRUPTED, ChunkIdx, Cookie, 0, "TChunkWrite is being aborted"));
+            actorSystem->Send(Sender, NActors::NewEvent<NPDisk::TEvChunkWriteResult>(NKikimrProto::CORRUPTED, ChunkIdx, Cookie, 0, "TChunkWrite is being aborted"));
         }
     }
 };
@@ -812,7 +815,7 @@ public:
     ui32 SizeChunks;
     bool ForHousekeeping;
     EAllocationPurpose Purpose;
-    bool IsDDisk;
+    bool ReplyOnStop;
     NKikimrBlobStorage::TPDiskSpaceColor::E RefuseAtColor;
 
     TChunkReserve(const NPDisk::TEvChunkReserve &ev, const TActorId &sender, TAtomicBase reqIdx)
@@ -820,7 +823,7 @@ public:
         , SizeChunks(ev.SizeChunks)
         , ForHousekeeping(ev.ForHousekeeping)
         , Purpose(ev.Purpose)
-        , IsDDisk(ev.IsDDisk)
+        , ReplyOnStop(ev.IsDDisk || ev.ReplyOnStop)
         , RefuseAtColor(ev.RefuseAtColor)
     {}
 
@@ -829,11 +832,11 @@ public:
     }
 
     void Abort(TActorSystem* actorSystem) override {
-        if (!IsDDisk) {
+        if (!ReplyOnStop) {
             return;
         }
         TString errorReason = "PDisk stopped before processing chunk reserve";
-        actorSystem->Send(Sender, new NPDisk::TEvChunkReserveResult(
+        actorSystem->Send(Sender, NActors::NewEvent<NPDisk::TEvChunkReserveResult>(
             NKikimrProto::CORRUPTED, 0, errorReason), 0, Cookie);
     }
 };
@@ -845,23 +848,27 @@ class TChunkForget : public TRequestBase {
 public:
     TVector<TChunkIdx> ForgetChunks;
     bool IsDDisk;
+    bool ReplyOnStop;
 
     TChunkForget(const NPDisk::TEvChunkForget &ev, const TActorId &sender, TAtomicBase reqIdx)
         : TRequestBase(sender, TReqId(TReqId::ChunkForget, reqIdx), ev.Owner, ev.OwnerRound, NPriInternal::LogWrite)
         , ForgetChunks(std::move(ev.ForgetChunks))
         , IsDDisk(ev.IsDDisk)
+        , ReplyOnStop(ev.IsDDisk || ev.ReplyOnStop)
     {}
+
+    void DeduplicateChunks();
 
     ERequestType GetType() const override {
         return ERequestType::RequestChunkForget;
     }
 
     void Abort(TActorSystem* actorSystem) override {
-        if (!IsDDisk) {
+        if (!ReplyOnStop) {
             return;
         }
         TString errorReason = "PDisk stopped before processing chunk forget";
-        actorSystem->Send(Sender, new NPDisk::TEvChunkForgetResult(
+        actorSystem->Send(Sender, NActors::NewEvent<NPDisk::TEvChunkForgetResult>(
             NKikimrProto::CORRUPTED, 0, errorReason), 0, Cookie);
     }
 
@@ -918,12 +925,12 @@ public:
     }
 
     void Abort(TActorSystem* actorSystem) override {
-        TEvHttpInfoResult *reportResult = new TEvHttpInfoResult(EndCustomer);
+        TEvHttpInfoResult *reportResult = NActors::NewEvent<TEvHttpInfoResult>(EndCustomer);
         if (DoGetSchedule) {
-            reportResult->HttpInfoRes = new NMon::TEvHttpInfoRes("", 0, NMon::IEvHttpInfoRes::EContentType::Custom);
+            reportResult->HttpInfoRes = NActors::NewEvent<NMon::TEvHttpInfoRes>("", 0, NMon::IEvHttpInfoRes::EContentType::Custom);
             actorSystem->Send(Sender, reportResult);
         } else {
-            reportResult->HttpInfoRes = new NMon::TEvHttpInfoRes("");
+            reportResult->HttpInfoRes = NActors::NewEvent<NMon::TEvHttpInfoRes>("");
             actorSystem->Send(Sender, reportResult);
         }
     }
@@ -1166,7 +1173,7 @@ public:
     }
 
     void Abort(TActorSystem *actorSystem) override {
-        actorSystem->Send(Sender, new TEvReadMetadataResult(EPDiskMetadataOutcome::ERROR, std::nullopt));
+        actorSystem->Send(Sender, NActors::NewEvent<TEvReadMetadataResult>(EPDiskMetadataOutcome::ERROR, std::nullopt));
     }
 };
 
@@ -1174,7 +1181,9 @@ class TInitialReadMetadataResult : public TRequestBase {
 public:
     const NMeta::TSlotKey Key;
     std::optional<TString> ErrorReason;
-    TMetadataHeader Header;
+    bool UnknownSequenceNumber = false;
+    ui64 LastPartSequence = 0;
+    std::optional<TMetadataHeader> Header;
     TRcBuf Payload;
 
     TInitialReadMetadataResult(NMeta::TSlotKey key, TAtomicBase reqIdx)
@@ -1190,11 +1199,16 @@ public:
 class TWriteMetadata : public TRequestBase {
 public:
     TRcBuf Metadata;
+    std::optional<TRcBuf> ExpectedMetadata;
+    TMetadataWriteGuard Guard;
     TMainKey MainKey;
 
-    TWriteMetadata(TActorId sender, TRcBuf&& metadata, const TMainKey& mainKey, TAtomicBase reqIdx)
+    TWriteMetadata(TActorId sender, TRcBuf&& metadata, std::optional<TRcBuf> expectedMetadata,
+            TMetadataWriteGuard guard, const TMainKey& mainKey, TAtomicBase reqIdx)
         : TRequestBase(sender, TReqId(TReqId::WriteMetadata, reqIdx), OwnerSystem, 0, NPriInternal::Other)
         , Metadata(std::move(metadata))
+        , ExpectedMetadata(std::move(expectedMetadata))
+        , Guard(guard)
         , MainKey(mainKey)
     {}
 
@@ -1203,7 +1217,7 @@ public:
     }
 
     void Abort(TActorSystem *actorSystem) override {
-        actorSystem->Send(Sender, new TEvWriteMetadataResult(EPDiskMetadataOutcome::ERROR, std::nullopt));
+        actorSystem->Send(Sender, NActors::NewEvent<TEvWriteMetadataResult>(EPDiskMetadataOutcome::ERROR, std::nullopt));
     }
 };
 
@@ -1221,7 +1235,7 @@ public:
     }
 
     void Abort(TActorSystem *actorSystem) override {
-        actorSystem->Send(Sender, new TEvWriteMetadataResult(EPDiskMetadataOutcome::ERROR, std::nullopt));
+        actorSystem->Send(Sender, NActors::NewEvent<TEvWriteMetadataResult>(EPDiskMetadataOutcome::ERROR, std::nullopt));
     }
 };
 

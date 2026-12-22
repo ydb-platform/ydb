@@ -101,7 +101,7 @@ bool TProtoBuilder::WriteData(NYql::NDq::TDqSerializedBatch&& data, const std::f
     TThrowingBindTerminator t;
     TGuard<TScopedAlloc> allocGuard(Alloc);
 
-    TMemoryUsageInfo memInfo("ProtoBuilder");
+    TMemoryUsageHolder memInfo("ProtoBuilder");
     THolderFactory holderFactory(Alloc.Ref(), memInfo);
     const auto transportVersion = NDqProto::EDataTransportVersion::DATA_TRANSPORT_VERSION_UNSPECIFIED;
 
@@ -120,7 +120,7 @@ bool TProtoBuilder::WriteData(TVector<NYql::NDq::TDqSerializedBatch>&& rows, con
     TThrowingBindTerminator t;
     TGuard<TScopedAlloc> allocGuard(Alloc);
 
-    TMemoryUsageInfo memInfo("ProtoBuilder");
+    TMemoryUsageHolder memInfo("ProtoBuilder");
     THolderFactory holderFactory(Alloc.Ref(), memInfo);
     const auto transportVersion = NDqProto::EDataTransportVersion::DATA_TRANSPORT_VERSION_UNSPECIFIED;
     YQL_ENSURE(!ResultType->IsMulti());

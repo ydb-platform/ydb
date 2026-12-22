@@ -37,6 +37,7 @@ namespace NBoot {
         TAutoPtr<TCompactionLogicState> Comp;
         TAutoPtr<TExecutorBorrowLogic> Loans;
         THashMap<ui32, NTable::TRowVersionRanges> RemovedRowVersions;
+        THashMap<TLogoBlobID, ui32> PartTiers;
 
         THolder<IPageCacheLoadedCollections> PageCollections;
         bool ShouldSnapshotScheme = false;
@@ -83,6 +84,7 @@ private:
     TIntrusivePtr<NBoot::TStages> PageCacheWaiter;
 
     const ui64 BootAttempt;
+    ui64& LastPartLoadCookie;
     TMonotonic BootTimestamp;
 
     const TIntrusiveConstPtr<TTabletStorageInfo> Info;
@@ -90,7 +92,7 @@ private:
     TLoadBlobQueue LoadBlobQueue;
 
     THashMap<TLogoBlobID, TIntrusivePtr<NBoot::TLoadBlobs>> EntriesToLoad;
-    THashMap<const NPageCollection::IPageCollection*, TIntrusivePtr<NBoot::IStep>> Loads;
+    THashMap<ui64, TIntrusivePtr<NBoot::IStep>> Loads;
 
     struct TMetadataLoad {
         TIntrusivePtr<NBoot::IStep> Step;
@@ -125,8 +127,14 @@ private:
     inline NBoot::TBack& State() const noexcept { return *State_; }
 
 public:
-    TExecutorBootLogic(IOps*, IExecutorPageCache& pageCache, const TActorId&, ui64 bootAttempt,
-        TTabletStorageInfo *info, ui64 maxBytesInFly);
+    TExecutorBootLogic(
+        IOps*,
+        IExecutorPageCache& pageCache,
+        const TActorId&,
+        ui64 bootAttempt,
+        ui64& lastPartLoadCookie,
+        TTabletStorageInfo* info,
+        ui64 maxBytesInFly);
     ~TExecutorBootLogic();
 
     void Describe(IOutputStream&) const;

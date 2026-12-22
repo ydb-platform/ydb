@@ -13,8 +13,13 @@ TEST_SRCS(
     test_workload_manager.py
     test_statistics.py
     test_compact.py
+    test_btree_v2_rollback.py
     test_in_memory.py
     test_snapshot_retention.py
+)
+
+PY_SRCS(
+    ${ARCADIA_ROOT}/ydb/core/tablet_flat/protos/flat_table_part.proto=ydb.core.tablet_flat.protos.flat_table_part
 )
 
 SIZE(LARGE)
@@ -31,6 +36,9 @@ DEPENDS(
 )
 
 PEERDIR(
+    contrib/python/requests
+    ydb/core/protos
+    ydb/core/scheme/protos
     ydb/tests/library
     ydb/tests/datashard/lib
     ydb/tests/library/compatibility

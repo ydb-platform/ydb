@@ -1,0 +1,2 @@
+DECLARE $key1 AS Uint32;
+DELETE FROM Tmp WHERE Key1 = $key1;

@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 
+import logging
 import os
 import select
 import signal
@@ -9,11 +10,16 @@ import time
 import uuid
 import pexpect
 import pytest
+import yaml
 
+from pathlib import Path
 from pexpect.spawnbase import SpawnBase
 from typing import List, Optional
 from ydb.tests.functional.ydb_cli.ydb_cli_helpers import ydb_bin, BaseCliTestWithDatabase
 from ydb.tests.oss.ydb_sdk_import import ydb
+
+
+logger = logging.getLogger(__name__)
 
 
 class BaseInteractiveTest(BaseCliTestWithDatabase):
@@ -166,3 +172,50 @@ class BaseInteractiveTest(BaseCliTestWithDatabase):
             .with_column(ydb.Column("name", ydb.OptionalType(ydb.PrimitiveType.Utf8)))
             .with_primary_keys("id"),
         )
+
+
+class BaseSqlInteractiveTest(BaseInteractiveTest):
+    @classmethod
+    def run_interactive_session(cls, queries: List[str], tmp_path: Path, extra_args: List[str] = None, endpoint: Optional[str] = None) -> BaseInteractiveTest.ExecutionResult:
+        extra_args = cls._with_profile_isolation(extra_args)
+
+        stdin_content = "\n".join(queries) + "\n"
+        stdin_path = str(tmp_path / f"interactive_stdin_{uuid.uuid4().hex}.txt")
+        with open(stdin_path, "w") as f:
+            f.write(stdin_content)
+
+        with open(stdin_path, "r") as stdin_file:
+            result = cls.execute_ydb_cli_command(extra_args, endpoint=endpoint, stdin=stdin_file, check_exit_code=False)
+
+        logger.debug("stdin:\n%s", stdin_content)
+        return result
+
+    def _wait_for_prompt(self, child):
+        """Wait for the YQL interactive prompt to appear."""
+        child.expect("YQL\033\\[22;39m>", timeout=self.PROMPT_TIMEOUT)
+
+    def _discard_and_exit(self, child):
+        try:
+            child.sendcontrol("c")
+            self._wait_for_prompt(child)
+            self._send_query(child, "exit")
+            child.expect("Bye!", timeout=10)
+        finally:
+            self.close_interactive(child)
+
+    @classmethod
+    def create_profile(cls, profile_name: str, profile_file: str, active: bool = False):
+        profile_data = {
+            "profiles": {
+                profile_name: {
+                    "endpoint": cls.grpc_endpoint(),
+                    "database": cls.root_dir,
+                }
+            }
+        }
+
+        if active:
+            profile_data["active_profile"] = profile_name
+
+        with open(profile_file, "w") as f:
+            yaml.dump(profile_data, f)

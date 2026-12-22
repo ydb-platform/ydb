@@ -55,6 +55,7 @@ struct TScopedState: public TThrRefBase {
     TDeferredAtom CurrCluster;
     bool PragmaClassicDivision = true;
     bool PragmaCheckedOps = false;
+    TMaybe<TStringBuf> TestBitImplementation;
     bool StrictJoinKeyTypes = false;
     bool UnicodeLiterals = false;
     bool WarnUntypedStringLiterals = false;
@@ -275,7 +276,9 @@ public:
         return MatchRecognizeAggregations_;
     }
 
-    bool IsAnyUnusedHintForToken(NYql::TPosition tokenPos, std::function<bool(NSQLTranslation::TSQLHint)> pred);
+    bool IsAnyUnusedHintForToken(
+        NYql::TPosition tokenPos,
+        std::function<bool(NSQLTranslation::TSQLHint)> pred = [](const auto&) { return true; });
 
     TVector<NSQLTranslation::TSQLHint> PullHintForToken(NYql::TPosition tokenPos);
 
@@ -383,6 +386,7 @@ public:
     bool SimpleColumns = true;
     bool CoalesceJoinKeysOnQualifiedAll = false;
     bool PragmaDirectRead = false;
+    bool StrictSqlPragmaArgsValidation = false;
     bool PragmaYsonFast = true;
     bool PragmaYsonAutoConvert = false;
     bool PragmaYsonStrict = true;

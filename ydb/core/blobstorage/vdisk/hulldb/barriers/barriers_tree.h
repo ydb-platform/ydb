@@ -4,7 +4,10 @@
 #include "barriers_chain.h"
 #include <ydb/core/blobstorage/vdisk/hulldb/base/hullbase_barrier.h>
 #include <ydb/core/blobstorage/vdisk/ingress/blobstorage_ingress.h>
+#include <util/generic/noncopyable.h>
 #include <util/system/sanitizers.h>
+
+#include <array>
 
 namespace NKikimr {
     namespace NBarriers {
@@ -69,22 +72,23 @@ namespace NKikimr {
         // Barriers Database Tree
         // Index tree is built of these structures: [TabletId, Channel] -> [Entry]
         ////////////////////////////////////////////////////////////////////////////////////////////
-        class TTree {
+        class TTree final : public TAtomicRefCount<TTree> {
+            friend class TMemView;
+
             // Main index for TabletId, Channel
             using TIndex = THashMap<TIndexKey, TTreeEntry>;
             // Deleted keys (data structure below is better in terms of memory consumption)
-            using TDead = THashSet<TIndexKey>;
+            using TDeadChannels = THashSet<TIndexKey>;
+            using TDeadTablets = THashSet<ui64>;
 
             TIntrusivePtr<TIngressCache> IngressCache;
-            TString VDiskLogPrefix;
             const bool DropBarriersOnTabletDeletion;
             TIndex Index;
-            TDead Dead;
-            THashSet<ui64> DeadTablets;
+            TCowPtr<TAtomicSharedPtr<TDeadChannels>> Dead{new TDeadChannels};
+            TCowPtr<TAtomicSharedPtr<TDeadTablets>> DeadTablets{new TDeadTablets};
 
-        public:
-            TTree(TIntrusivePtr<TIngressCache> ingressCache, const TString &vdiskLogPrefix,
-                    bool dropBarriersOnTabletDeletion);
+            // The writer filters ignored barriers and duplicate deletions before detaching a shard.
+            bool IgnoresBarrier(const TKeyBarrier &key) const;
             void Update(
                     bool gcOnlySynced,
                     const TKeyBarrier &key,
@@ -92,7 +96,11 @@ namespace NKikimr {
             void MarkTabletDeleted(ui64 tabletId);
             // Bulk version for marking many tablets at once (VDisk start); it makes a single
             // pass over the index instead of probing all 256 channels of every tablet.
-            void MarkTabletsDeleted(const THashSet<ui64> &tabletIds);
+            void MarkTabletsDeleted(const TVector<ui64> &tabletIds);
+
+        public:
+            TTree(TIntrusivePtr<TIngressCache> ingressCache, bool dropBarriersOnTabletDeletion);
+            TTree(const TTree &other);
             bool IsTabletDeleted(ui64 tabletId) const;
             bool CanDropBarriers(ui64 tabletId) const {
                 return DropBarriersOnTabletDeletion && IsTabletDeleted(tabletId);
@@ -141,65 +149,52 @@ namespace NKikimr {
         // Barriers Database Memory View Snapshot
         ////////////////////////////////////////////////////////////////////////////////////////////
         class TMemViewSnap {
-            std::shared_ptr<TTree> Tree;
+            friend class TMemView;
+
+            struct TDirectory final : TAtomicRefCount<TDirectory> {
+                static constexpr size_t ShardCount = 256;
+                std::array<TCowPtr<TIntrusivePtr<TTree>>, ShardCount> Shards;
+
+                static size_t GetShardIndex(ui64 tabletId);
+            };
+
+            using TDirectoryPtr = TCowPtr<TIntrusivePtr<TDirectory>>;
+            TDirectoryPtr Directory;
+
+            explicit TMemViewSnap(TDirectoryPtr directory)
+                : Directory(std::move(directory))
+            {}
+
+            const TTree *FindShard(ui64 tabletId) const;
 
         public:
-            TMemViewSnap(std::shared_ptr<TTree> tree)
-                : Tree(std::move(tree))
-            {}
             TMemViewSnap(const TMemViewSnap &) = default;
             TMemViewSnap(TMemViewSnap &&) = default;
             TMemViewSnap &operator=(const TMemViewSnap &) = default;
             TMemViewSnap &operator=(TMemViewSnap &&) = default;
             void GetBarrier(ui64 tabletId, ui8 channel, TMaybe<TCurrentBarrier> &soft,
-                    TMaybe<TCurrentBarrier> &hard) const
-            {
-                return Tree->GetBarrier(tabletId, channel, soft, hard);
-            }
-            bool IsTabletDeleted(ui64 tabletId) const {
-                return Tree->IsTabletDeleted(tabletId);
-            }
-            bool CanDropBarriers(ui64 tabletId) const {
-                return Tree->CanDropBarriers(tabletId);
-            }
-            void Output(IOutputStream &str) const { return Tree->Output(str); }
+                    TMaybe<TCurrentBarrier> &hard) const;
+            bool IsTabletDeleted(ui64 tabletId) const;
+            bool CanDropBarriers(ui64 tabletId) const;
+            void Output(IOutputStream &str) const;
         };
 
         ////////////////////////////////////////////////////////////////////////////////////////////
         // TMemView
         // Barriers Database Memory View
         ////////////////////////////////////////////////////////////////////////////////////////////
-        class TMemView {
-            struct TTreeWithLog {
-                // log of enqueued updates
-                using TLogRec = std::pair<TKeyBarrier, TMemRecBarrier>;
-                using TLog = TDeque<TLogRec>;
+        class TMemView : private TMoveOnly {
+            using TDirectory = TMemViewSnap::TDirectory;
 
-                std::shared_ptr<TTree> Tree;
-                TLog Log;
-                TDeque<ui64> DeletedTabletsLog;
-
-                TTreeWithLog(TIntrusivePtr<TIngressCache> ingressCache, const TString &vdiskLogPrefix,
-                        bool dropBarriersOnTabletDeletion);
-                void RollUp(bool gcOnlySynced);
-                void Update(
-                        bool gcOnlySynced,
-                        const TKeyBarrier &key,
-                        const TMemRecBarrier &memRec);
-                void MarkTabletDeleted(bool gcOnlySynced, ui64 tabletId);
-                void MarkTabletsDeleted(bool gcOnlySynced, const THashSet<ui64> &tabletIds);
-                bool Shared() const;
-                bool NeedRollUp() const;
-                TMemViewSnap GetSnapshot() const;
-            };
-
+            TIntrusivePtr<TIngressCache> IngressCache;
             const bool GCOnlySynced;
-            std::unique_ptr<TTreeWithLog> Active;
-            std::unique_ptr<TTreeWithLog> Passive;
+            const bool DropBarriersOnTabletDeletion;
+            TMemViewSnap::TDirectoryPtr Directory;
+
+            TTree &GetWritableShard(size_t shardIndex);
 
         public:
-            TMemView(TIntrusivePtr<TIngressCache> ingrCache, const TString &vdiskLogPrefix, bool gcOnlySynced,
-                    bool dropBarriersOnTabletDeletion);
+            TMemView(TIntrusivePtr<TIngressCache> ingressCache, bool gcOnlySynced, bool dropBarriersOnTabletDeletion);
             void Update(const TKeyBarrier &key, const TMemRecBarrier &memRec);
             void MarkTabletDeleted(ui64 tabletId);
             void MarkTabletsDeleted(const THashSet<ui64> &tabletIds);

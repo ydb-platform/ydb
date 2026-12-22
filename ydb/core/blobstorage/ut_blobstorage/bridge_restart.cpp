@@ -41,8 +41,8 @@ void CheckControllerRecoveryWithSuspendedPileDown(bool restartPrimary) {
 
     const auto waitForLocalSuspension = [&](ui32 nodeId) {
         const auto edge = runtime->AllocateEdgeActor(nodeId, __FILE__, __LINE__);
-        runtime->Send(new IEventHandle(MakeBlobStorageNodeWardenID(nodeId), edge,
-            new TEvNodeWardenQueryStorageConfig(true)), nodeId);
+        runtime->Send(IEventHandle::Create(MakeBlobStorageNodeWardenID(nodeId), edge,
+            NActors::NewEvent<TEvNodeWardenQueryStorageConfig>(true)), nodeId);
         const auto deadline = runtime->GetClock() + TDuration::Seconds(30);
         for (;;) {
             auto response = env.WaitForEdgeActorEvent<TEvNodeWardenStorageConfig>(edge, false, deadline);
@@ -62,7 +62,7 @@ void CheckControllerRecoveryWithSuspendedPileDown(bool restartPrimary) {
                 break;
             }
         }
-        runtime->Send(new IEventHandle(TEvents::TSystem::Unsubscribe, 0,
+        runtime->Send(IEventHandle::Create(TEvents::TSystem::Unsubscribe, 0,
             MakeBlobStorageNodeWardenID(nodeId), edge, nullptr, 0), nodeId);
         runtime->DestroyActor(edge);
     };
@@ -161,7 +161,7 @@ Y_UNIT_TEST_SUITE(BridgeRestart) {
         auto put = [&](TString data) {
             const TLogoBlobID id(100500, 1, ++step, 0, data.size(), 0);
             runtime->WrapInActorContext(sender, [&] {
-                SendToBSProxy(sender, groupId, new TEvBlobStorage::TEvPut(id, data,
+                SendToBSProxy(sender, groupId, NActors::NewEvent<TEvBlobStorage::TEvPut>(id, data,
                     runtime->GetClock() + TDuration::Seconds(30)));
             });
             auto response = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvPutResult>(sender, false,
@@ -174,8 +174,8 @@ Y_UNIT_TEST_SUITE(BridgeRestart) {
         SwitchBridgePileState(env, 1, NKikimrBridge::TClusterState::DISCONNECTED);
         SwitchBridgePileState(env, 2, NKikimrBridge::TClusterState::DISCONNECTED);
         // The root's acknowledgement can precede propagation to the local bridge proxy.
-        runtime->Send(new IEventHandle(MakeBlobStorageNodeWardenID(1), sender,
-            new TEvNodeWardenQueryStorageConfig(true)), 1);
+        runtime->Send(IEventHandle::Create(MakeBlobStorageNodeWardenID(1), sender,
+            NActors::NewEvent<TEvNodeWardenQueryStorageConfig>(true)), 1);
         const auto disconnectDeadline = runtime->GetClock() + TDuration::Seconds(30);
         for (;;) {
             auto response = env.WaitForEdgeActorEvent<TEvNodeWardenStorageConfig>(sender, false, disconnectDeadline);
@@ -186,7 +186,7 @@ Y_UNIT_TEST_SUITE(BridgeRestart) {
                 break;
             }
         }
-        runtime->Send(new IEventHandle(TEvents::TSystem::Unsubscribe, 0,
+        runtime->Send(IEventHandle::Create(TEvents::TSystem::Unsubscribe, 0,
             MakeBlobStorageNodeWardenID(1), sender, nullptr, 0), 1);
         for (ui32 nodeId = 9; nodeId <= 24; ++nodeId) {
             env.StopNode(nodeId);

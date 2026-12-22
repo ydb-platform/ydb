@@ -7,6 +7,7 @@
 #include <ydb/library/actors/helpers/future_callback.h>
 #include <ydb/library/mkql_proto/mkql_proto.h>
 #include <ydb/library/query_actor/query_actor.h>
+#include <ydb/library/sql_identifier/sql_identifier.h>
 #include <ydb/library/yverify_stream/yverify_stream.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/params/params.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/proto/accessor.h>
@@ -15,8 +16,7 @@
 #include <library/cpp/threading/future/future.h>
 #include <util/generic/maybe.h>
 #include <util/generic/string.h>
-#include <util/string/escape.h>
-#include <util/string/subst.h>
+#include <util/string/builder.h>
 #include <yql/essentials/minikql/comp_nodes/mkql_saveload.h>
 #include <yql/essentials/minikql/computation/mkql_computation_node_holders.h>
 #include <yql/essentials/minikql/computation/mkql_computation_node_pack.h>
@@ -31,16 +31,6 @@
 #include <variant>
 
 namespace NKikimr::NMiniKQL {
-
-namespace NPrivate {
-
-TString QuoteStreamingAggregationIdentifier(const TStringBuf& name) {
-    auto escaped = EscapeC(name);
-    SubstGlobal(escaped, "`", "\\`");
-    return TStringBuilder() << '`' << escaped << '`';
-}
-
-}   // namespace NPrivate
 
 namespace {
 
@@ -306,7 +296,7 @@ public:
         : TBase(mutables, kind, flow, itemArg, stateArg, keyArg, outKey, outInit, outUpdate, outFinish, keyType, savedStateArg, outSave, outLoad,
               savedStateType, mergeArg, outMerge)
         , ComputeCtx(computeCtx)
-        , StateTablePath(NPrivate::QuoteStreamingAggregationIdentifier(stateTablePath))
+        , StateTablePath(QuoteYqlIdentifier(stateTablePath))
     {
         MKQL_ENSURE(!stateTablePath.empty(), "Streaming aggregation output state table path is empty");
     }
@@ -915,8 +905,7 @@ public:
 
         const auto tableColumn = [columns = AS_VALUE(TStructLiteral, binding.GetValue(1))](const TStringBuf& name) {
             const auto index = columns->GetType()->GetMemberIndex(name);
-            return NPrivate::QuoteStreamingAggregationIdentifier(
-                TString(AS_VALUE(TDataLiteral, columns->GetValue(index))->AsValue().AsStringRef()));
+            return QuoteYqlIdentifier(TString(AS_VALUE(TDataLiteral, columns->GetValue(index))->AsValue().AsStringRef()));
         };
 
         const auto* const keys = AS_TYPE(TStructType, KeyType);

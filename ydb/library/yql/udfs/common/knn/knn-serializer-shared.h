@@ -10,6 +10,7 @@
 #include <util/string/printf.h>
 
 #include <functional>
+#include <limits>
 
 namespace NKnnVectorSerialization {
 
@@ -94,13 +95,31 @@ namespace NKnnVectorSerialization {
         return true;
     }
 
+    inline bool TryGetBitElementCount(TStringBuf data, size_t& count) {
+        if (data.size() < HeaderLen + 1 || static_cast<ui8>(data.back()) != Format<bool>) {
+            return false;
+        }
+        const size_t payloadSize = data.size() - HeaderLen - 1;
+        if (payloadSize > std::numeric_limits<size_t>::max() / 8) {
+            return false;
+        }
+        const size_t capacity = payloadSize * 8;
+        const ui8 padding = static_cast<ui8>(data[payloadSize]);
+        if (padding >= 8 || padding > capacity) {
+            return false;
+        }
+        count = capacity - padding;
+        return true;
+    }
+
     inline bool IsExpectedFormat(TStringBuf data, EFormat format, ui32 dimensions, size_t elementSize) {
         if (data.empty() || format != static_cast<ui8>(data.back())) {
             return false;
         }
 
         if (format == EFormat::BitVector) {
-            return data.size() >= 2 && dimensions == (data.size() - 2) * 8 - data[data.size() - 2];
+            size_t count = 0;
+            return TryGetBitElementCount(data, count) && count == dimensions;
         }
         if (format == EFormat::Int4Vector || format == EFormat::Uint4Vector) {
             size_t count = 0;
@@ -118,9 +137,11 @@ namespace NKnnVectorSerialization {
                 static_cast<ui8>(data.back()), static_cast<ui8>(format));
         }
         if (format == EFormat::BitVector) {
-            const auto actualDim = data.size() >= 2 ? (data.size() - 2) * 8 - static_cast<ui8>(data[data.size() - 2]) : 0;
-            return TStringBuilder() << "Vector dimension mismatch: got " << static_cast<int>(actualDim)
-                << " expected " << dimensions;
+            size_t count = 0;
+            if (!TryGetBitElementCount(data, count)) {
+                return "Invalid bit vector payload or padding";
+            }
+            return TStringBuilder() << "Vector dimension mismatch: got " << count << " expected " << dimensions;
         }
         if (format == EFormat::Int4Vector || format == EFormat::Uint4Vector) {
             size_t count = 0;
@@ -274,18 +295,18 @@ namespace NKnnVectorSerialization {
     class TDeserializer<bool> {
     private:
         const TStringBuf Data_;
+        size_t Count_ = 0;
 
     public:
         TDeserializer() = delete;
         TDeserializer(const TStringBuf data)
             : Data_(data)
         {
-            Y_ENSURE(data.size() > HeaderLen + 1);
-            Y_ENSURE(data[data.size() - HeaderLen] == Format<bool>);
+            Y_ENSURE(TryGetBitElementCount(data, Count_));
         }
 
         size_t GetElementCount() const {
-            return (Data_.size() - HeaderLen - 1) * 8 - Data_[Data_.size() - HeaderLen - 1];
+            return Count_;
         }
 
         void DoDeserialize(std::function<void(const bool&)>&& elementHandler) const {
@@ -297,7 +318,8 @@ namespace NKnnVectorSerialization {
                 }
             }
 
-            size_t unusedBits = static_cast<ui8>(Data_[Data_.size() - HeaderLen - 1]);
+            const size_t payloadSize = Data_.size() - HeaderLen - 1;
+            size_t unusedBits = payloadSize * 8 - Count_;
             const auto readTailBlock = [&]<typename T>(const char* ptr) {
                 const T& x = *reinterpret_cast<const T*>(ptr);
                 for (ui64 mask = static_cast<T>(1) << (sizeof(T) * 8 - 1 - unusedBits); mask; mask >>= 1) {
@@ -306,7 +328,7 @@ namespace NKnnVectorSerialization {
             };
 
             const char* const tail = Data_.data() + full64s * sizeof(ui64);
-            ui8 tailMask = Data_.size() - HeaderLen - 1 - full64s * sizeof(ui64);
+            ui8 tailMask = payloadSize - full64s * sizeof(ui64);
             for (ui8 ptr = 1; tailMask; tailMask &= ~ptr, ptr <<= 1) {
                 if (!(tailMask & ptr)) {
                     continue;

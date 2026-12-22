@@ -394,18 +394,21 @@ class PeerApiTest(ApiCase):
         await self.post("pile1", "/peer/push", {"snapshot": {}}, expect=400)
 
     async def test_prepare_then_abort(self):
-        snapshot = self.c.inst("pile1").replica.state.copy()
+        replica = self.c.inst("pile1").replica
+        snapshot = replica.state.copy()
         snapshot.generation += 1
         snapshot.revision += 1
-        reply = await self.post("pile1", "/peer/prepare", {
-            "from": "pile2", "proposal_id": "p1", "snapshot": snapshot.to_json()})
-        self.assertEqual(reply["ok"], True)
-        self.assertEqual((await self.get("pile1", "/state"))["prepared"], {"proposal_id": "p1", "generation": 2})
-        other = await self.post("pile1", "/peer/prepare", {
-            "from": "pile2", "proposal_id": "p2", "snapshot": snapshot.to_json()})
-        self.assertEqual((other["ok"], other["reason"]), (False, "busy"))
-        await self.post("pile1", "/peer/abort", {"from": "pile2", "proposal_id": "p1"})
-        self.assertIsNone((await self.get("pile1", "/state"))["prepared"])
+        # Keep the reservation active until the explicit abort.
+        with mock.patch.object(replica, "_clock", new=lambda: 0.0):
+            reply = await self.post("pile1", "/peer/prepare", {
+                "from": "pile2", "proposal_id": "p1", "snapshot": snapshot.to_json()})
+            self.assertEqual(reply["ok"], True)
+            self.assertEqual((await self.get("pile1", "/state"))["prepared"], {"proposal_id": "p1", "generation": 2})
+            other = await self.post("pile1", "/peer/prepare", {
+                "from": "pile2", "proposal_id": "p2", "snapshot": snapshot.to_json()})
+            self.assertEqual((other["ok"], other["reason"]), (False, "busy"))
+            await self.post("pile1", "/peer/abort", {"from": "pile2", "proposal_id": "p1"})
+            self.assertIsNone((await self.get("pile1", "/state"))["prepared"])
 
     async def test_prepare_for_a_wrong_generation_is_refused(self):
         snapshot = self.c.inst("pile1").replica.state.copy()

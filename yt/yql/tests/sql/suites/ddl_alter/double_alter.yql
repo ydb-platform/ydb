@@ -1,0 +1,5 @@
+/* custom error: table content after another table modifications in the same transaction */
+USE plato;
+
+ALTER TABLE Input ADD COLUMN extra Float;
+ALTER TABLE Input ADD COLUMN another String;

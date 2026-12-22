@@ -122,7 +122,7 @@ namespace {
     TString CompileProgram(const TProgramFactory& factory, ui32 keyCount) {
         auto functionRegistry = CreateFunctionRegistry(CreateBuiltinRegistry());
         TScopedAlloc alloc(__LOCATION__);
-        TTypeEnvironment env(alloc);
+        TTypeEnvironment env(alloc, /*voidWithEffects=*/true);
         TKikimrProgramBuilder pgmBuilder(env, *functionRegistry);
         return SerializeRuntimeNode(factory(pgmBuilder, keyCount), env);
     }

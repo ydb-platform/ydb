@@ -115,10 +115,13 @@ struct TEvExternal {
     private:
         YDB_READONLY(ui64, ExternalProcessId, 0);
         YDB_READONLY_DEF(std::vector<std::shared_ptr<TStageFeatures>>, Stages);
+        YDB_READONLY(bool, Background, false);
     public:
-        explicit TEvStartProcess(const ui64 externalProcessId, const std::vector<std::shared_ptr<TStageFeatures>>& stages)
+        explicit TEvStartProcess(const ui64 externalProcessId, const std::vector<std::shared_ptr<TStageFeatures>>& stages,
+            const bool background = false)
             : ExternalProcessId(externalProcessId)
-            , Stages(stages) {
+            , Stages(stages)
+            , Background(background) {
         }
     };
 

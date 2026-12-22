@@ -35,6 +35,8 @@
 #include <util/string/escape.h>
 #include <util/generic/overloaded.h>
 
+#include <memory>
+
 // FIXME: this check is obsolete; TEvVGet message generators check expected reply size by their own
 #ifndef BS_EVVGET_SIZE_VERIFY
 #define BS_EVVGET_SIZE_VERIFY 0
@@ -45,6 +47,8 @@
 #endif
 
 namespace NKikimr {
+
+    struct TVDiskLeaderStateSnapshot;
 
     namespace NBackpressure {
 
@@ -564,7 +568,7 @@ namespace NKikimr {
                 byteSize, this->ToString().data());
 
             if (SkeletonFrontIDPtr && MsgCtx.IntQueueId != NKikimrBlobStorage::IntUnknown) {
-                ctx.Send(*SkeletonFrontIDPtr, new TEvVDiskRequestCompleted(MsgCtx, std::move(ev), DoNotResendFromSkeletonFront));
+                ctx.Send(*SkeletonFrontIDPtr, NActors::NewEvent<TEvVDiskRequestCompleted>(MsgCtx, std::move(ev), DoNotResendFromSkeletonFront));
             } else {
                 TActivationContext::Send(ev.release());
             }
@@ -2695,10 +2699,14 @@ namespace NKikimr {
     {
         TEvVCheckReadinessResult() = default;
 
-        TEvVCheckReadinessResult(NKikimrProto::EReplyStatus status, bool checksumming) {
+        TEvVCheckReadinessResult(NKikimrProto::EReplyStatus status, bool checksumming,
+                ui32 leaderElectionProtocolVersion = 0) {
             Record.SetStatus(status);
             Record.SetExtraBlockChecksSupport(true);
             Record.SetChecksumming(checksumming);
+            if (leaderElectionProtocolVersion) {
+                Record.SetLeaderElectionProtocolVersion(leaderElectionProtocolVersion);
+            }
         }
     };
 
@@ -2981,6 +2989,10 @@ namespace NKikimr {
             VDiskIDFromVDiskID(sourceVDisk, Record.MutableSourceVDiskID());
             VDiskIDFromVDiskID(targetVDisk, Record.MutableTargetVDiskID());
         }
+
+        TSyncState GetReadCursor() const {
+            return SyncStateFromSyncState(Record.HasReadAfter() ? Record.GetReadAfter() : Record.GetSyncState());
+        }
     };
 
     struct TEvBlobStorage::TEvVSyncResult
@@ -3124,14 +3136,17 @@ namespace NKikimr {
     struct TEvVGenerationChange: public TEventLocal<TEvVGenerationChange, TEvBlobStorage::EvVGenerationChange> {
         TVDiskID NewVDiskId;
         TIntrusivePtr<TBlobStorageGroupInfo> NewInfo;
+        ui64 GenerationStartLsn; // filled by Skeleton for SyncLog
 
-        TEvVGenerationChange(const TVDiskID &newVDiskId, const TIntrusivePtr<TBlobStorageGroupInfo> &newInfo)
+        TEvVGenerationChange(const TVDiskID &newVDiskId, const TIntrusivePtr<TBlobStorageGroupInfo> &newInfo,
+                ui64 generationStartLsn = 0)
             : NewVDiskId(newVDiskId)
             , NewInfo(newInfo)
+            , GenerationStartLsn(generationStartLsn)
         {}
 
         TEvVGenerationChange *Clone() {
-            return new TEvVGenerationChange(NewVDiskId, NewInfo);
+            return NActors::NewEvent<TEvVGenerationChange>(NewVDiskId, NewInfo, GenerationStartLsn);
         }
 
         TString ToString() const override {
@@ -3370,6 +3385,7 @@ namespace NKikimr {
             TEvBlobStorage::EvGetSkeletonStateResult> {
     public:
         TActorId ChunkKeeperActorId;
+        std::shared_ptr<const TVDiskLeaderStateSnapshot> LeaderState;
 
         TEvGetSkeletonStateResult(TActorId chunkKeeperActorId);
     };

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "config.h"
 #include "public.h"
 #include "registry.h"
 #include "remote.h"
@@ -82,6 +83,7 @@ public:
     void Stop();
 
     void Reconfigure(const TSolomonExporterDynamicConfigPtr& dynamicConfig);
+    void DoReconfigure(TSolomonExporterDynamicConfigPtr dynamicConfig);
 
     NYTree::IYPathServicePtr GetSensorService();
 
@@ -90,12 +92,13 @@ public:
 private:
     const TSolomonExporterConfigPtr Config_;
     const TSolomonRegistryPtr Registry_;
-
     const NConcurrency::TActionQueuePtr ControlQueue_;
     const NConcurrency::IThreadPoolPtr OffloadThreadPool_;
     const NConcurrency::IThreadPoolPtr EncodingOffloadThreadPool_;
 
+    TSolomonExporterMetricsAllowDenyRules MetricsAllowDenyRules_;
     TFuture<void> CollectorFuture_;
+    std::atomic<bool> Stopped_ = false;
 
     NConcurrency::TAsyncReaderWriterLock Lock_;
     std::vector<std::pair<i64, TInstant>> Window_;

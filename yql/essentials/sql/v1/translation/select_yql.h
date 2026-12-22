@@ -2,6 +2,8 @@
 
 #include "node.h"
 
+#include <variant>
+
 namespace NSQLTranslationV1 {
 
 struct TFlattenByArg {
@@ -46,8 +48,10 @@ enum class EYqlJoinKind {
 };
 
 struct TYqlJoinConstraint {
+    using TUsingColumns = TVector<TDeferredAtom>;
+
     EYqlJoinKind Kind;
-    TNullable<TNodePtr> Condition;
+    std::variant<std::monostate, TNonNull<TNodePtr>, TUsingColumns> Condition;
 };
 
 struct TYqlJoin {
@@ -154,6 +158,8 @@ TNodePtr GetYqlSource(const TNodePtr& node);
 TSourcePtr ToTableExpression(TYqlSource source);
 
 TNodePtr ToTableExpression(TNodePtr source);
+
+bool HasUnprojectedOrderByColumn(const TNodePtr& source);
 
 TYqlSelectArgs DestructYqlSelect(TNodePtr node);
 

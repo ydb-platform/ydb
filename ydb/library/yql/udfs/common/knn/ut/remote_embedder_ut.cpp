@@ -154,7 +154,7 @@ namespace {
     struct TSetup {
         TScopedAlloc Alloc{__LOCATION__};
         TTypeEnvironment Env{Alloc};
-        TMemoryUsageInfo Memory{"RemoteEmbedderTest"};
+        TMemoryUsageHolder Memory{"RemoteEmbedderTest"};
         THolderFactory Holders{Alloc.Ref(), Memory};
         TDefaultValueBuilder Builder{Holders, NUdf::EValidatePolicy::Exception};
         TIntrusivePtr<IMutableFunctionRegistry> Registry = CreateFunctionRegistry({})->Clone();

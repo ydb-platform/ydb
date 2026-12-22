@@ -2,6 +2,7 @@
 
 #include "type_ann_columnorder.h"
 #include "type_ann_list.h"
+#include "type_ann_yql_projection.h"
 
 #include <yql/essentials/core/issue/yql_issue.h>
 #include <yql/essentials/core/yql_expr_optimize.h>
@@ -121,7 +122,7 @@ bool IsOptionalAggregation(const TExprNode::TPtr& options) {
 
 bool IsYqlRank(const TExprNode& node) {
     return node.IsCallable("YqlWin") &&
-        IsIn({"rank", "denserank", "percentrank"}, node.Head().Content());
+           IsIn({"rank", "denserank", "percentrank"}, node.Head().Content());
 }
 
 TStringBuf YqlRankDisplayName(TStringBuf name) {
@@ -471,16 +472,13 @@ TVector<TYqlResultItemLabel> YqlSetItemLabels(const TExprNode::TPtr& input) {
 
         TString name(label->Content());
 
-        bool isSynthetic = (3 < item->ChildrenSize() &&
-                            HasSetting(*item->Child(2), "synthetic"));
-
         bool isShadowingWarning = (3 < item->ChildrenSize() &&
                                    HasSetting(*item->Child(2), "warnShadow"));
 
         TYqlResultItemLabel x;
         x.Position = label->Pos();
         x.Content = std::move(name);
-        x.IsSynthetic = isSynthetic;
+        x.IsSynthetic = IsYqlSyntheticResultItem(*item);
         x.IsShadowingWarning = isShadowingWarning;
 
         labels.emplace_back(std::move(x));
@@ -498,49 +496,6 @@ TYqlColumnOrder ToColumnOrder(TVector<TYqlResultItemLabel> labels) {
         });
     }
     return order;
-}
-
-TString YqlWithoutName(TStringBuf source, TStringBuf name) {
-    return TStringBuilder() << source << "." << name;
-}
-
-TString YqlWithoutItemName(TStringBuf itemName, bool isJoin) {
-    TString alias;
-    const TStringBuf name = RemoveAlias(itemName, alias);
-    return isJoin && !alias.empty() ? YqlWithoutName(alias, name) : TString(name);
-}
-
-TString YqlWithoutColumnName(const TExprNode& column, bool isJoin) {
-    return isJoin
-        ? YqlWithoutName(column.Head().Content(), column.Tail().Content())
-        : TString(column.Tail().Content());
-}
-
-void ReportMissingYqlWithoutItem(
-    TStringBuf name,
-    TPositionHandle position,
-    const TVector<const TItemExprType*>& items,
-    bool isJoin,
-    TExtContext& ctx)
-{
-    TVector<const TItemExprType*> namedItems(Reserve(items.size()));
-    for (const auto* item : items) {
-        namedItems.push_back(ctx.Expr.MakeType<TItemExprType>(
-            YqlWithoutItemName(item->GetName(), isJoin), item->GetItemType()));
-    }
-    const auto currentType = ctx.Expr.MakeType<TStructExprType>(namedItems);
-    FindOrReportMissingMember(name, position, *currentType, ctx.Expr);
-}
-
-TExprNode::TPtr GetYqlWithoutForStarResult(const TExprNode& setItem) {
-    YQL_ENSURE(setItem.IsCallable("YqlSetItem"));
-    const auto& settings = setItem.Head();
-    const auto result = GetSetting(settings, "result");
-    const bool hasStarResult = result && AnyOf(
-        result->Tail().Children(), [](const auto& item) {
-            return item->Tail().Tail().IsCallable("YqlStar");
-        });
-    return hasStarResult ? GetSetting(settings, "without") : nullptr;
 }
 
 bool IsSqlInEquality(const TExprNode& comparison) {
@@ -564,70 +519,6 @@ bool IsSqlInEquality(const TExprNode& comparison) {
 }
 
 } // namespace
-
-bool ValidateYqlWithoutSetting(TExprNode& setting, TExprContext& ctx) {
-    if (!EnsureTupleMinSize(setting, 2, ctx) ||
-        !EnsureTupleMaxSize(setting, 3, ctx) ||
-        !EnsureTuple(*setting.Child(1), ctx)) {
-        return false;
-    }
-
-    for (const auto& column : setting.Child(1)->Children()) {
-        if (!EnsureTupleSize(*column, 2, ctx) ||
-            !EnsureAtom(column->Head(), ctx) ||
-            !EnsureAtom(column->Tail(), ctx)) {
-            return false;
-        }
-    }
-
-    if (setting.ChildrenSize() == 3 &&
-        (!EnsureAtom(*setting.Child(2), ctx) || setting.Child(2)->Content() != "if_exists")) {
-        ctx.AddError(TIssue(ctx.GetPosition(setting.Child(2)->Pos()), "Expected if_exists"));
-        return false;
-    }
-    return true;
-}
-
-bool IsYqlWithoutItem(TStringBuf itemName, const TExprNode& without, bool isJoin) {
-    const TString normalizedItemName = YqlWithoutItemName(itemName, isJoin);
-    return AnyOf(without.Child(1)->Children(), [&](const auto& column) {
-        return normalizedItemName == YqlWithoutColumnName(*column, isJoin);
-    });
-}
-
-IGraphTransformer::TStatus ApplyYqlWithoutToStar(
-    const TExprNode& setItem,
-    const TInputs& inputs,
-    TVector<const TItemExprType*>& items,
-    TExtContext& ctx)
-{
-    YQL_ENSURE(setItem.IsCallable("YqlSetItem"));
-    const auto without = GetSetting(setItem.Head(), "without");
-    if (!without) {
-        return IGraphTransformer::TStatus::Ok;
-    }
-
-    const bool isJoin = CountIf(inputs, [](const auto& input) {
-        return input.Priority == TInput::Current;
-    }) > 1;
-    YQL_ENSURE(
-        without->ChildrenSize() == 2 || without->ChildrenSize() == 3,
-        "Expected WITHOUT setting with 2 or 3 children, got " << without->ChildrenSize());
-    const bool ifExists = without->ChildrenSize() == 3;
-    for (const auto& column : without->Child(1)->Children()) {
-        const TString name = YqlWithoutColumnName(*column, isJoin);
-        const size_t itemCount = items.size();
-        EraseIf(items, [&](const auto* item) {
-            return YqlWithoutItemName(item->GetName(), isJoin) == name;
-        });
-        if (items.size() == itemCount && !ifExists) {
-            ReportMissingYqlWithoutItem(name, column->Tail().Pos(), items, isJoin, ctx);
-            return IGraphTransformer::TStatus::Error;
-        }
-    }
-
-    return IGraphTransformer::TStatus::Ok;
-}
 
 // The executable zero-argument rank key is built later from the window ORDER BY specification.
 // During lambda rebuilding, YqlWin needs only the same key type to infer legacy nullable results.
@@ -790,20 +681,19 @@ IGraphTransformer::TStatus PromoteYqlAggOptions(
     return IGraphTransformer::TStatus::Repeat;
 }
 
-TVector<TExprNode::TPtr> InferYqlGroupRefTypes(
-    const TExprNode& groupExprs, const TExprNode& groupSets, TExprContext& ctx)
-{
-    TVector<TExprNode::TPtr> types(Reserve(groupExprs.ChildrenSize()));
+namespace {
 
+template <class TKeyAt>
+TVector<TExprNode::TPtr> MakeGroupRefTypes(ui32 size, TKeyAt keyAt, const TExprNode& groupSets, TExprContext& ctx) {
+    TVector<TExprNode::TPtr> types(Reserve(size));
     const TVector<ui32> notNulls = GroupingSetsSortedNotNullIndexes(groupSets);
     const auto isNullable = [&](ui32 index) -> bool {
         return !std::ranges::binary_search(notNulls, index);
     };
 
-    for (ui32 i = 0; i < groupExprs.ChildrenSize(); ++i) {
-        const auto& g = *groupExprs.Child(i);
-        const auto& lambda = g.Tail();
-        const TTypeAnnotationNode& typeAnn = *lambda.GetTypeAnn();
+    for (ui32 i = 0; i < size; ++i) {
+        const TExprNode& g = keyAt(i);
+        const TTypeAnnotationNode& typeAnn = *g.GetTypeAnn();
 
         TExprNode::TPtr type = ExpandType(g.Pos(), typeAnn, ctx);
 
@@ -823,17 +713,33 @@ TVector<TExprNode::TPtr> InferYqlGroupRefTypes(
     return types;
 }
 
+} // namespace
+
+TVector<TExprNode::TPtr> InferYqlGroupRefTypes(
+    const TExprNode& groupExprs, const TExprNode& groupSets, TExprContext& ctx)
+{
+    return MakeGroupRefTypes(groupExprs.ChildrenSize(), [&](ui32 i) -> const TExprNode& {
+        return *groupExprs.Child(i)->Child(1);
+    }, groupSets, ctx);
+}
+
+TVector<TExprNode::TPtr> InferYqlGroupRefTypes(
+    TArrayRef<const TExprNode*> keys, const TExprNode& groupSets, TExprContext& ctx)
+{
+    return MakeGroupRefTypes(keys.size(), [&](ui32 i) -> const TExprNode& {
+        return *keys[i];
+    }, groupSets, ctx);
+}
+
 IGraphTransformer::TStatus InferYqlImplicitUsingJoinColumns(
     const TExprNode::TPtr& predicate,
     const TInputs& groupInputs,
     const TVector<ui32>& lhsIndexes,
     const TVector<ui32>& rhsIndexes,
-    const TExprNode& setItem,
     TVector<std::pair<TString, TString>>& implicitUsing,
     TExtContext& ctx)
 {
     auto equalities = GetImplicitUsingEqualities(predicate);
-    const auto without = GetYqlWithoutForStarResult(setItem);
 
     implicitUsing.clear();
     implicitUsing.reserve(equalities.size());
@@ -849,16 +755,131 @@ IGraphTransformer::TStatus InferYqlImplicitUsingJoinColumns(
             return status;
         }
 
-        if (without &&
-            (IsYqlWithoutItem(entry.first, *without, /*isJoin=*/true) ||
-             IsYqlWithoutItem(entry.second, *without, /*isJoin=*/true))) {
-            continue;
-        }
-
         implicitUsing.emplace_back(std::move(entry));
     }
 
     return IGraphTransformer::TStatus::Ok;
+}
+
+IGraphTransformer::TStatus InferYqlUnionByNameType(
+    const TExprNode& settings, const TExprNode::TListType& children,
+    TColumnOrder& order, const TStructExprType*& type, TExtContext& ctx, bool& isUniversal)
+{
+    isUniversal = AnyOf(children, [](const auto& child) {
+        return child->GetTypeAnn()->GetKind() == ETypeAnnotationKind::Universal;
+    });
+    if (isUniversal) {
+        return IGraphTransformer::TStatus::Ok;
+    }
+    auto normalization = BuildYqlUnionByName(settings, children, ctx.Expr, ctx.Types);
+    if (!normalization) {
+        return IGraphTransformer::TStatus::Error;
+    }
+    TExprNode::TListType typedInputs;
+    for (size_t index = 0; index < children.size(); ++index) {
+        // Temporary type carriers; these nodes are never inserted into the query graph.
+        auto input = ctx.Expr.NewArgument(children[index]->Pos(), "union_input");
+        input->SetTypeAnn(ctx.Expr.MakeType<TListExprType>(normalization->Types[index]));
+        typedInputs.push_back(std::move(input));
+    }
+    order = normalization->Order;
+    return InferUnionType(settings.Pos(), typedInputs, type, ctx, /*areHashesChecked=*/false, isUniversal);
+}
+
+IGraphTransformer::TStatus YqlSelectWriteOptionsWrapper(
+    const TExprNode::TPtr& input, TExprNode::TPtr& output, TExtContext& ctx)
+{
+    if (!EnsureMinMaxArgsCount(*input, 2, 3, ctx.Expr)) {
+        return IGraphTransformer::TStatus::Error;
+    }
+    const auto& select = input->Head();
+    auto& settings = *input->Child(1);
+    output = input->ChildPtr(1);
+    if (settings.GetTypeAnn() && settings.GetTypeAnn()->GetKind() == ETypeAnnotationKind::Universal) {
+        return IGraphTransformer::TStatus::Repeat;
+    }
+    if (!EnsureTuple(settings, ctx.Expr)) {
+        return IGraphTransformer::TStatus::Error;
+    }
+    const bool hasStar = input->ChildrenSize() == 3;
+    if (hasStar) {
+        const auto& flag = input->Tail();
+        bool isUniversal;
+        if (!EnsureAtomOrUniversal(flag, ctx.Expr, isUniversal)) {
+            return IGraphTransformer::TStatus::Error;
+        }
+        if (isUniversal) {
+            return IGraphTransformer::TStatus::Repeat;
+        }
+        if (flag.Content() != "has_star") {
+            ctx.Expr.AddError(TIssue(flag.Pos(ctx.Expr), "Expected has_star"));
+            return IGraphTransformer::TStatus::Error;
+        }
+    }
+    if (!select.IsCallable("YqlSelect") || !select.GetTypeAnn() ||
+        select.GetTypeAnn()->GetKind() != ETypeAnnotationKind::List) {
+        return IGraphTransformer::TStatus::Repeat;
+    }
+
+    const auto* itemType = select.GetTypeAnn()->Cast<TListExprType>()->GetItemType();
+    if (itemType->GetKind() != ETypeAnnotationKind::Struct) {
+        return IGraphTransformer::TStatus::Repeat;
+    }
+    const auto& arms = GetSetting(select.Head(), "set_items")->Tail();
+    const bool singleArm = arms.ChildrenSize() == 1;
+    if (!singleArm && (ctx.Types.PositionalUnionAll || HasSetting(select.Head(), "union_by_name"))) {
+        // Positional set operations inherit the first arm's resolved column order.
+        const auto order = ctx.Types.LookupColumnOrder(select);
+        if (order && !std::ranges::is_sorted(*order, {}, &TColumnOrder::TOrderedItem::PhysicalName)) {
+            auto columns = MakeAtomList(input->Pos(), order->GetPhysicalNames(), ctx.Expr);
+            output = AddSetting(settings, input->Pos(), "columns", columns, ctx.Expr);
+        }
+        return IGraphTransformer::TStatus::Repeat;
+    }
+
+    // A rewritten star may now consist entirely of scalar result items.
+    // Legacy also wraps a set operation with a top-level ORDER BY in SELECT *.
+    if (hasStar || (!ctx.Types.PositionalUnionAll && HasSetting(select.Head(), "sort"))) {
+        return IGraphTransformer::TStatus::Repeat;
+    }
+
+    const auto pos = input->Pos();
+    const auto autoHint = ctx.Expr.NewList(pos, {ctx.Expr.NewAtom(pos, "auto")});
+    TExprNode::TListType columns;
+    THashSet<TStringBuf> named;
+    size_t mergedUnnamed = 0;
+    for (const auto& arm : arms.Children()) {
+        const auto result = GetSetting(arm->Head(), "result");
+        if (!result) {
+            return IGraphTransformer::TStatus::Repeat;
+        }
+        size_t armUnnamed = 0;
+        for (const auto& item : result->Tail().Children()) {
+            if (!item->Head().IsAtom()) {
+                return IGraphTransformer::TStatus::Repeat;
+            }
+            if (IsYqlSyntheticResultItem(*item)) {
+                // TColumns::Merge matches unnamed slots by their ordinal within each arm.
+                if (++armUnnamed > mergedUnnamed) {
+                    mergedUnnamed = armUnnamed;
+                    columns.push_back(autoHint);
+                }
+            } else if (singleArm || named.insert(item->Head().Content()).second) {
+                columns.push_back(item->HeadPtr());
+            }
+        }
+    }
+
+    if (!singleArm && !mergedUnnamed) {
+        const auto& row = *itemType->Cast<TStructExprType>();
+        if (columns.size() != row.GetSize() || IsSortedBy(columns, [](const auto& col) { return col->Content(); }) ||
+            AnyOf(named, [&](TStringBuf name) { return !row.FindItem(name); })) {
+            return IGraphTransformer::TStatus::Repeat;
+        }
+    }
+
+    output = AddSetting(settings, pos, "columns", ctx.Expr.NewList(pos, std::move(columns)), ctx.Expr);
+    return IGraphTransformer::TStatus::Repeat;
 }
 
 IGraphTransformer::TStatus InferYqlInferUnionType(
@@ -991,8 +1012,8 @@ IGraphTransformer::TStatus ValidateYqlWarnShadow(
         }
 
         if (!AnyOf(inputs, [&](const TInput& input) {
-            return input.Type->FindItemType(alias);
-        })) {
+                return input.Type->FindItemType(alias);
+            })) {
             continue;
         }
 
@@ -1241,8 +1262,8 @@ IGraphTransformer::TStatus ValidateYqlSublinkInCollectionItemsNullable(
     }
 
     auto issue = TIssue(ctx.Expr.GetPosition(input->Pos()),
-        "IN may produce unexpected result when used with nullable arguments. "
-        "Consider adding 'PRAGMA AnsiInForEmptyOrNullableItemsCollections;'");
+                        "IN may produce unexpected result when used with nullable arguments. "
+                        "Consider adding 'PRAGMA AnsiInForEmptyOrNullableItemsCollections;'");
     SetIssueCode(EYqlIssueCode::TIssuesIds_EIssueCode_CORE_LEGACY_IN_FOR_EMPTY_OR_NULLABLE, issue);
     if (!ctx.Expr.AddWarning(issue)) {
         return IGraphTransformer::TStatus::Error;
@@ -1599,10 +1620,10 @@ IGraphTransformer::TStatus YqlWinWrapper(
     if (isRank) {
         const auto windowExpr = GetSetting(*input->Child(2), "window_expr");
         const TExprNode::TPtr& key = input->ChildrenSize() > 4
-            ? input->ChildPtr(4)
-            : windowExpr
-                ? windowExpr->TailPtr()
-                : input->ChildPtr(3);
+                                         ? input->ChildPtr(4)
+                                     : windowExpr
+                                         ? windowExpr->TailPtr()
+                                         : input->ChildPtr(3);
 
         // clang-format off
         keyExtractor = ctx.Expr.Builder(keyExtractor->Pos())

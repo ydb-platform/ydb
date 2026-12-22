@@ -1,0 +1,6 @@
+SELECT
+    index AS first,
+    index + 1 AS second
+FROM
+    Input
+;

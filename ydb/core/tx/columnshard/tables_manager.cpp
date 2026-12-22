@@ -121,14 +121,6 @@ std::vector<NOlap::TSnapshot> TTablesManager::GetReadOnlyTablesSnapshots() const
     return std::vector<NOlap::TSnapshot>(ReadOnlyTablesSnapshots.begin(), ReadOnlyTablesSnapshots.end());
 }
 
-NOlap::TSnapshot TTablesManager::ResolveReadSnapshot(
-    const TSchemeShardLocalPathId schemeShardLocalPathId, const NOlap::TSnapshot& requestSnapshot) const {
-    if (const auto copyVersion = GetCopyVersionOptional(schemeShardLocalPathId)) {
-        return *copyVersion;
-    }
-    return requestSnapshot;
-}
-
 void TTablesManager::RegisterReadOnlyTableSnapshot(const NOlap::TSnapshot& version) {
     ReadOnlyTablesSnapshots.insert(version);
 }
@@ -486,8 +478,8 @@ bool TTablesManager::IsReadyForStartWrite(const TInternalPathId pathId, const bo
     return HasPrimaryIndex() && HasTable(pathId, withDeleted);
 }
 
-bool TTablesManager::IsReadyForFinishWrite(const TInternalPathId pathId, const NOlap::TSnapshot& minReadSnapshot) const {
-    return HasPrimaryIndex() && HasTable(pathId, false, minReadSnapshot);
+bool TTablesManager::IsTableAvailableAt(const TInternalPathId pathId, const NOlap::TSnapshot& snapshot) const {
+    return HasPrimaryIndex() && HasTable(pathId, false, snapshot);
 }
 
 bool TTablesManager::HasPreset(const ui32 presetId) const {

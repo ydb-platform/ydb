@@ -203,8 +203,9 @@ public:
         , IsMultiMatches(args.IsMultiMatches)
         , SelectBody(MakeSelect())
         , SelectWithKeys(MakeSelectWithKeys())
+        , StatsLevel(args.StatsLevel)
     {
-        switch (args.StatsLevel) {
+        switch (StatsLevel) {
             // Shift priorities by one level (minimum level is Basic)
 #define TRANSLATE(DQ, PROTO)                        \
     case TCollectStatsLevel::DQ:                    \
@@ -253,7 +254,7 @@ private:
         InFlight = component->GetCounter("InFlight");
         ActiveSessions = component->GetCounter("Sessions");
         ErrorsGroup = component;
-        if (StatsMode != Ydb::Query::STATS_MODE_PROFILE) {
+        if (StatsLevel != TCollectStatsLevel::Profile) {
             // We don't need detailed by-query/by-task error statistics
             ErrorsGroup = ErrorsGroup->GetSubgroup("task_id", "") = component->GetSubgroup("tx_id", "");
         }
@@ -1045,6 +1046,7 @@ private:
     NYql::NUdf::ITypeInfoHelper::TPtr TypeInfoHelper = new NKikimr::NMiniKQL::TTypeInfoHelper();
     const TString SelectBody;
     const TString SelectWithKeys;
+    const TCollectStatsLevel StatsLevel;
     TVector<TSessionState::TPtr> Sessions;
     TSet<TLookupState::TPtr> InflightRequests;
     ui64 InflightCreateSession = 0;

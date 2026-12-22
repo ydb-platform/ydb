@@ -295,11 +295,10 @@ void ReadSetting(const NProtoBuf::Message& entry, const TString& query, const TV
         issues.AddIssue(TStringBuilder() << "Invalid string literal for " << name);
         return;
     }
-    // Older dumps wrote references verbatim. Interpreting a raw \x62 as 'b'
-    // could silently bind a table or a data source to a different object.
-    const auto value = literal.SubStr(1, literal.size() - 2);
+    // A legacy reference like a\'b could mean either a literal backslash
+    // followed by a quote or just a quote. Never bind to a different object.
     if ((name == "DATA_SOURCE" || TStringBuf(name).EndsWith("_SECRET_NAME") || TStringBuf(name).EndsWith("_SECRET_PATH"))
-        && literal.front() == '\'' && value.Contains('\\') && value != EscapeSqlString(decoded.Str()))
+        && literal.Contains('\\') && !query.StartsWith(EscapedSettingsHeader))
     {
         issues.AddIssue(TStringBuilder() << "Ambiguous escape in " << name << ". Recreate the dump with an updated client.");
         return;

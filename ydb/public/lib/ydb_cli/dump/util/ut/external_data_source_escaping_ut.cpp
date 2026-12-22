@@ -69,7 +69,7 @@ Y_UNIT_TEST_SUITE(ExternalDataSourceDumpEscaping) {
     }
 
     Y_UNIT_TEST(SecretNamesAndPathsSurviveRestore) {
-        for (const TStringBuf name : {"plain", "a\"b", "a'b", R"(a\b)", R"(a\1b)", R"(a\x62)", R"(a\'"b)"}) {
+        for (const TStringBuf name : {"plain", "a\"b", "a'b", R"(a\b)", R"(a\1b)", R"(a\x62)", R"(a\'b)", R"(a\'"b)"}) {
             for (const bool schemaSecret : {false, true}) {
                 const TString setting = schemaSecret ? "PASSWORD_SECRET_PATH" : "PASSWORD_SECRET_NAME";
                 const TString secret = (schemaSecret ? TString("/Root/") : TString()) + name;
@@ -106,7 +106,7 @@ Y_UNIT_TEST_SUITE(ExternalDataSourceDumpEscaping) {
     }
 
     Y_UNIT_TEST(ExternalTableDataSourcePathSurvivesRestore) {
-        for (const TStringBuf name : {"plain", "a\"b", "a'b", R"(a\b)", R"(a\1b)", R"(a\x62)", R"(a\'"b)"}) {
+        for (const TStringBuf name : {"plain", "a\"b", "a'b", R"(a\b)", R"(a\1b)", R"(a\x62)", R"(a\'b)", R"(a\'"b)"}) {
             Ydb::Table::DescribeExternalTableResult description;
             description.mutable_self()->set_name("table`name");
             description.set_data_source_path(TString("/Root/") + name);
@@ -188,7 +188,7 @@ WITH (DATA_SOURCE = '/Root/a\x62', LOCATION = 'data/');)";
 
         TString source = R"(-- database: "/Root"
 CREATE EXTERNAL DATA SOURCE IF NOT EXISTS `source`
-WITH (SOURCE_TYPE = 'PostgreSQL', LOCATION = 'localhost:5432', PASSWORD_SECRET_PATH = '/Root/a\x62');)";
+WITH (SOURCE_TYPE = 'PostgreSQL', LOCATION = 'localhost:5432', PASSWORD_SECRET_PATH = '/Root/a\'b');)";
         NYql::TIssues sourceIssues;
         UNIT_ASSERT(!RewriteCreateExternalDataSourceQuery(source, "/New", "/New/source", sourceIssues));
         UNIT_ASSERT_STRING_CONTAINS(sourceIssues.ToString(), "Ambiguous escape in PASSWORD_SECRET_PATH");

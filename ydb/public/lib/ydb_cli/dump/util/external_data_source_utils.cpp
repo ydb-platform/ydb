@@ -25,6 +25,7 @@ TString BuildCreateExternalDataSourceQuery(
     const TString& db)
 {
     return std::format(
+        "{}\n"
         "-- database: \"{}\"\n"
         "CREATE EXTERNAL DATA SOURCE IF NOT EXISTS {}\n"
         "WITH (\n"
@@ -32,6 +33,7 @@ TString BuildCreateExternalDataSourceQuery(
         "{}"
         "{}\n"
         ");",
+        EscapedSettingsHeader,
         db.c_str(),
         NKikimr::QuoteYqlIdentifier(description.self().name()).c_str(),
         KeyValueToString("SOURCE_TYPE", description.source_type()),

@@ -16,6 +16,9 @@ namespace NSQLv1Generated {
 
 namespace NYdb::NDump {
 
+// Legacy dumps wrote WITH settings verbatim, including backslashes in object names.
+inline constexpr char EscapedSettingsHeader[] = "-- ydb dump settings: yql-v1";
+
 struct TQueryStringSetting {
     TString Name;
     TString Value;

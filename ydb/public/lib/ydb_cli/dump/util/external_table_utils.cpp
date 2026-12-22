@@ -48,6 +48,7 @@ TString BuildCreateExternalTableQuery(
     const Ydb::Table::DescribeExternalTableResult& description)
 {
     return std::format(
+        "{}\n"
         "-- database: \"{}\"\n"
         "-- backup root: \"{}\"\n"
         "CREATE EXTERNAL TABLE IF NOT EXISTS {} (\n"
@@ -57,6 +58,7 @@ TString BuildCreateExternalTableQuery(
         "{}"
         "{}\n"
         ");",
+        EscapedSettingsHeader,
         db.c_str(),
         backupRoot.c_str(),
         NKikimr::QuoteYqlIdentifier(description.self().name()).c_str(),

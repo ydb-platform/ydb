@@ -157,6 +157,7 @@ TString BuildCreateReplicationQuery(
     }
 
     return std::format(
+        "{}\n"
         "-- database: \"{}\"\n"
         "-- backup root: \"{}\"\n"
         "CREATE ASYNC REPLICATION `{}`\n"
@@ -165,6 +166,7 @@ TString BuildCreateReplicationQuery(
         "WITH (\n"
         "{}\n"
         ");",
+        EscapedSettingsHeader,
         db.c_str(),
         backupRoot.c_str(),
         name.c_str(),
@@ -199,6 +201,7 @@ TString BuildCreateTransferQuery(
     CleanQuery(cleanedLambdaCreateQuery, TStringBuilder() << TRANSFER_LAMBDA_DEFAULT_NAME << " = " << lambdaName << ";");
 
     return std::format(
+        "{}\n"
         "-- database: \"{}\"\n"
         "-- backup root: \"{}\"\n"
         "{}\n\n"
@@ -207,6 +210,7 @@ TString BuildCreateTransferQuery(
         "WITH (\n"
         "{}\n"
         ");",
+        EscapedSettingsHeader,
         db.c_str(),
         backupRoot.c_str(),
         cleanedLambdaCreateQuery.c_str(),

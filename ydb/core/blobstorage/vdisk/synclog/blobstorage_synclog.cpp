@@ -348,12 +348,13 @@ namespace NKikimr {
                     const TIntrusivePtr<TSyncLogCtx> &slCtx,
                     const TIntrusivePtr<TBlobStorageGroupInfo> &ginfo,
                     const TVDiskID &selfVDiskId,
+                    ui64 generationStartLsn,
                     std::unique_ptr<TSyncLogRepaired> repaired)
                 : TActorBootstrapped<TSyncLogActor>()
                 , SlCtx(slCtx)
                 , GInfo(ginfo)
                 , SelfVDiskId(selfVDiskId)
-                , GenerationStartLsn(slCtx->LsnMngr->GetLastAllocatedLsnForSyncLog())
+                , GenerationStartLsn(generationStartLsn)
                 , Repaired(std::move(repaired))
                 , NeighborsPtr()
                 , VDiskIncarnationGuid(Repaired->SyncLogPtr->Header.VDiskIncarnationGuid)
@@ -367,8 +368,9 @@ namespace NKikimr {
             const TIntrusivePtr<TSyncLogCtx> &slCtx,
             const TIntrusivePtr<TBlobStorageGroupInfo> &ginfo,
             const TVDiskID &selfVDiskId,
+            ui64 generationStartLsn,
             std::unique_ptr<NSyncLog::TSyncLogRepaired> repaired) {
-        return new TSyncLogActor(slCtx, ginfo, selfVDiskId, std::move(repaired));
+        return new TSyncLogActor(slCtx, ginfo, selfVDiskId, generationStartLsn, std::move(repaired));
     }
 
 } // NKikimr

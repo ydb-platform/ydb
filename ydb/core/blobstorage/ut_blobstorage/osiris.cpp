@@ -776,7 +776,7 @@ Y_UNIT_TEST_SUITE(Osiris) {
         definition->SetGroupState(NKikimrBlobStorage::TGroupState::DC_FAILURE_INV2_PENDING);
         env.Runtime->FilterFunction = [](ui32, std::unique_ptr<IEventHandle>& event) {
             if (event->GetTypeRewrite() == TEvBlobStorage::EvVSyncResult) {
-                event->Get<TEvBlobStorage::TEvVSyncResult>()->Record.ClearGenerationStartLsn();
+                event->Get<TEvBlobStorage::TEvVSyncResult>()->Record.SetGenerationStartLsn(Max<ui64>());
             }
             return true;
         };
@@ -913,15 +913,20 @@ Y_UNIT_TEST_SUITE(Osiris) {
                 }
                 case TEvBlobStorage::EvVSyncResult: {
                     NKikimrBlobStorage::TEvVSyncResult& reply = event->Get<TEvBlobStorage::TEvVSyncResult>()->Record;
+                    if (reply.GetStatus() == NKikimrProto::OK || reply.GetStatus() == NKikimrProto::ALREADY) {
+                        UNIT_ASSERT(reply.HasGenerationStartLsn());
+                    }
                     TVDiskID peer = VDiskIDFromVDiskID(reply.GetVDiskID());
                     if (withholdQuorum) {
-                        // Legacy replies may unblock a rolling restart, but cannot confirm a live state change.
-                        if (states.State == NKikimrBlobStorage::TGroupState::DC_FAILURE
-                                || (peer.FailRealm == 1 && peer.FailDomain == 0)) {
+                        // One legacy peer must not waive the LSN check for the other peers.
+                        if (peer.FailRealm == 1 && peer.FailDomain == 0) {
                             reply.ClearGenerationStartLsn();
                         } else {
                             reply.SetGenerationStartLsn(Max<ui64>());
                         }
+                    } else if (states.State == NKikimrBlobStorage::TGroupState::DC_FAILURE_INV1) {
+                        // All peers still run the old protocol during this transition.
+                        reply.ClearGenerationStartLsn();
                     }
                     break;
                 }
@@ -999,6 +1004,7 @@ Y_UNIT_TEST_SUITE(Osiris) {
         states = {NKikimrBlobStorage::TGroupState::DC_FAILURE_INV1,
             {TDataCenterState::INCLUDED, TDataCenterState::INCLUDED, TDataCenterState::EXCLUDED}};
         applyStates();
+        checkReplicationFlags(true);
         const TString data(4096, 'U');
         const TLogoBlobID blobId(1, 1, 1, 0, data.size(), 0);
         TBlobStorageGroupInfo::TOrderNums subgroup;

@@ -281,13 +281,6 @@ namespace NKikimr {
             Handle(std::move(outcome), ctx);
         }
 
-        void ReportGenerationSync(const NKikimrBlobStorage::TEvVSyncResult& reply, const TSyncState& applied,
-                const TActorContext& ctx) {
-            if (Task->MarkGenerationSynced(reply, applied)) {
-                ctx.Send(SyncerCtx->SkeletonId, new TEvPeerSyncedForGeneration(Task->VDiskId, reply.HasGenerationStartLsn()));
-            }
-        }
-
         void Handle(TEvBlobStorage::TEvVSyncResult::TPtr &ev, const TActorContext &ctx) {
             if (Stopping) {
                 return;
@@ -297,10 +290,6 @@ namespace NKikimr {
                     HandleTailResult(ev, ctx);
                 }
                 return;
-            }
-            // Only the request cursor has landed locally. This reply may still have data to apply.
-            if (!Task->IsFullRecoveryTask()) {
-                ReportGenerationSync(ev->Get()->Record, Task->GetCurrent().SyncState, ctx);
             }
             TSjOutcome outcome = Task->Handle(ev, SelfId());
             Handle(std::move(outcome), ctx);
@@ -365,7 +354,7 @@ namespace NKikimr {
                 return Stop(TSyncStatusVal::ProtocolError, ctx);
             }
             if (Task->HasCommittedBaseline()) {
-                ReportGenerationSync(record, Task->GetCheckpoint(), ctx);
+                Task->ReportGenerationSync(record, Task->GetCheckpoint());
             }
             Tail->AtEnd = record.GetFinished() || record.GetStatus() == NKikimrProto::ALREADY;
             if (end != Tail->Staged) {

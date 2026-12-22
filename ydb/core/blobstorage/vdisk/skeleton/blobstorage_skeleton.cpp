@@ -2233,8 +2233,7 @@ namespace NKikimr {
 
         void Handle(TEvPeerSyncedForGeneration::TPtr& ev, const TActorContext& ctx) {
             TVDiskID peer = ev->Get()->Peer;
-            if (GenerationSync && SelfVDiskId.SameGroupAndGeneration(peer)
-                    && (ev->Get()->HasBoundary || GenerationSync->AllowLegacyPeers)) {
+            if (GenerationSync && SelfVDiskId.SameGroupAndGeneration(peer)) {
                 GenerationSync->Peers |= TBlobStorageGroupInfo::TGroupVDisks(&GInfo->GetTopology(), peer);
                 TryFinishGenerationSync(ctx);
             }
@@ -2761,7 +2760,8 @@ namespace NKikimr {
                     Config->PhantomFlagStorageLimit,
                     Config->VolatilePhantomFlagStorageBlobSizeLimit);
             GenerationStartLsn = Db->LsnMngr->GetLastAllocatedLsnForSyncLog();
-            Db->SyncLogID.Set(ctx.Register(CreateSyncLogActor(slCtx, GInfo, SelfVDiskId, std::move(repairedSyncLog))));
+            Db->SyncLogID.Set(ctx.Register(CreateSyncLogActor(slCtx, GInfo, SelfVDiskId, GenerationStartLsn,
+                std::move(repairedSyncLog))));
             ActiveActors.Insert(Db->SyncLogID, __FILE__, __LINE__, ctx, NKikimrServices::BLOBSTORAGE); // keep forever
 
             // create HullLogCtx
@@ -2893,8 +2893,7 @@ namespace NKikimr {
                     && GInfo->GetTopology().GetTotalFailRealmsNum() == 3 && !GInfo->IsFailRealmExcluded(SelfVDiskId.FailRealm);
                 if (waitForSync) {
                     if (!GenerationSync) {
-                        // Allow the first upgraded disk to restart while its peers still use the old protocol.
-                        GenerationSync = TGenerationSync{.Peers = &GInfo->GetTopology(), .AllowLegacyPeers = true};
+                        GenerationSync = TGenerationSync{.Peers = &GInfo->GetTopology()};
                     }
                     GenerationSync->RepeatOsiris = true;
                 }
@@ -3290,7 +3289,6 @@ namespace NKikimr {
                         .Peers = &msg->NewInfo->GetTopology(),
                         .RepeatOsiris = previousDurability != nextDurability || RepeatOsirisId
                             || (GenerationSync && GenerationSync->RepeatOsiris),
-                        .AllowLegacyPeers = !stateChanged && GenerationSync && GenerationSync->AllowLegacyPeers,
                     };
                 }
                 GenerationStartLsn = Db->LsnMngr ? Db->LsnMngr->GetLastAllocatedLsnForSyncLog() : 0;
@@ -4198,7 +4196,6 @@ namespace NKikimr {
         struct TGenerationSync {
             TBlobStorageGroupInfo::TGroupVDisks Peers;
             bool RepeatOsiris = false;
-            bool AllowLegacyPeers = false;
         };
         std::optional<TGenerationSync> GenerationSync;
         ui64 GenerationStartLsn = 0;

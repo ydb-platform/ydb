@@ -51,12 +51,14 @@ submodule, oversized file or truncated GitHub tree fails the update.
 Both documentation languages use the same root-relative path and region:
 
 ```markdown
-{% code "/.generated/sdk-snippets/go/examples/ydb_tech/topic/main.go" lang="go" lines="[BEGIN topic_create]-[END topic_create]" %}
+{% code "/.generated/sdk-snippets/go/examples/ydb_tech/topic/main.go#topic_create" lang="go" %}
 ```
 
+Enclose each fragment in source comments marked `[START topic_create]` and
+`[END topic_create]`. The fragment name follows `#` in the directive.
 Regions use Latin letters, digits and underscores. They must be unique within a
 file, nonempty, paired and free of overlaps or nesting. `lang` is required.
-Validation runs before Diplodoc, so missing markers cannot use its fallback behavior.
+Validation checks the region names before Diplodoc renders the article.
 
 ## Cache and offline builds
 

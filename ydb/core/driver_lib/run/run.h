@@ -15,8 +15,7 @@
 #include <ydb/core/formats/factory.h>
 #include <ydb/public/lib/base/msgbus.h>
 #include <ydb/core/client/server/grpc_server.h>
-#include <ydb/core/fq/libs/shared_resources/interface/shared_resources.h>
-#include <ydb/core/kqp/common/kqp.h>
+#include <ydb/core/kqp/common/shutdown/controller.h>
 #include <ydb/core/base/memory_controller_iface.h>
 #include <ydb/core/tablet/node_tablet_monitor.h>
 #include <ydb/core/tablet/tablet_setup.h>
@@ -31,6 +30,11 @@ using TGRpcServersFactory = std::function<TGRpcServers()>;
 
 struct TGRpcServersWrapper {
     TGRpcServers Servers;
+    // Servers stopped by TGRpcServersManager::Stop() or replaced by Start() which may still be
+    // referenced by request contexts of alive actors; destroyed once all their
+    // requests have deregistered or, at the latest, together with the wrapper
+    // in ~TKikimrRunner(), after ActorSystem.Destroy().
+    TGRpcServers RetiredServers;
     TGRpcServersFactory GrpcServersFactory;
     TMutex Mutex;
     std::atomic<bool> IsDisabled = false;
@@ -49,7 +53,6 @@ protected:
     TIntrusivePtr<NScheme::TTypeRegistry> TypeRegistry;
     TIntrusivePtr<NMiniKQL::IMutableFunctionRegistry> FunctionRegistry;
     TIntrusivePtr<TFormatFactory> FormatFactory;
-    NFq::IYqSharedResources::TPtr YqSharedResources;
 
     TAutoPtr<TMon> Monitoring;
     ::NMonitoring::TDynamicCounterPtr Counters;
@@ -65,6 +68,7 @@ protected:
     THolder<NYdb::TDriver> YdbDriver;
 
     std::vector<std::shared_ptr<void>> GlobalObjects;
+    TIntrusivePtr<TServiceInitializersList> ModuleServiceInitializers;
 
     THolder<NKqp::TKqpShutdownController> KqpShutdownController;
 

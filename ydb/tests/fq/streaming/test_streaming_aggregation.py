@@ -254,7 +254,10 @@ class TestStreamingAggregation(StreamingTestBase):
         future = kikimr.ydb_client.query_async(query, timeout=120)
         time.sleep(1)
         self.write_stream(
-            [json.dumps(dict(key=key, value=value)) for key, value in [("a", 2), ("b", 10), ("a", 3), ("b", -3), ("a", 1000)]],
+            [
+                json.dumps(dict(key=key, value=value))
+                for key, value in [("a", 2), ("b", 10), ("a", 3), ("b", -3), ("a", 1000)]
+            ],
             endpoint=endpoint,
         )
         future.result(timeout=120)
@@ -409,7 +412,9 @@ class TestStreamingAggregation(StreamingTestBase):
             assert "state_table_path" not in ast
             batches = [([2], 3), ([3], 6)] if checkpoints else [([2, 3], 6)]
             for values, expected in batches:
-                self.write_stream([json.dumps(dict(key="a", subkey="b", value=value)) for value in values], endpoint=endpoint)
+                self.write_stream(
+                    [json.dumps(dict(key="a", subkey="b", value=value)) for value in values], endpoint=endpoint
+                )
                 self.check_rows(kikimr, f"SELECT value FROM `{names['first']}`;", [(expected,)])
 
     @pytest.mark.parametrize("modify_first", [False, True])
@@ -513,7 +518,7 @@ class TestStreamingAggregation(StreamingTestBase):
 
     # The read actor's TRACE cell formatter does not support parameterized Decimal types.
     # Remove this workaround after https://github.com/ydb-platform/ydb/issues/54964 is fixed.
-    # Keep DEBUG for KQP_COMPUTE and preserve the default TRACE level for other components.
+    # Limit KQP_COMPUTE to DEBUG even if the global log level is set to TRACE.
     @pytest.mark.parametrize("kikimr", [{"log_levels": {"KQP_COMPUTE": 7}}], indirect=True)
     @pytest.mark.parametrize("nullable", [False, True])
     def test_standard_aggregates_use_defaults(self, kikimr, entity_name, nullable):
@@ -649,6 +654,34 @@ class TestStreamingAggregation(StreamingTestBase):
             self.check_rows(kikimr, result, [(key, 3, 6) for key in keys])
             self.write_stream([json.dumps(dict(key=key, value=5)) for key in keys], endpoint=endpoint)
             self.check_rows(kikimr, result, [(key, 4, 11) for key in keys])
+
+    @pytest.mark.parametrize("kikimr", [{"enable_streaming_query_state_recompute": True}], indirect=True)
+    def test_alter_text_preserves_output_state(self, kikimr, entity_name):
+        names, endpoint, body = self.setup_validation(kikimr, entity_name, ValidationCase("alter"))
+        query, table = names["query"], names["first"]
+        body = """
+            PRAGMA ydb.MaxTasksPerStage = '1';
+            PRAGMA ydb.OverridePlanner = @@ [
+                {"tx": 0, "stage": 0, "tasks": 1},
+                {"tx": 0, "stage": 1, "tasks": 1}
+            ] @@;
+        """ + body
+        rows = f"SELECT key, subkey, value FROM `{table}` ORDER BY key, subkey;"
+        with self.running_query(kikimr, query, body):
+            self.write_stream([json.dumps(dict(key="a", subkey="b", value=v)) for v in (2, 3)], endpoint=endpoint)
+            self.check_rows(kikimr, rows, [("a", "b", 5)])
+            self.wait_completed_checkpoints(kikimr, query)
+            updated = body.replace("GROUP BY key, subkey", "WHERE value > 0 GROUP BY key, subkey")
+            kikimr.ydb_client.query(
+                f"ALTER STREAMING QUERY `{query}` SET (FORCE = FALSE) AS DO BEGIN {updated} END DO;"
+            )
+            self.write_stream([json.dumps(dict(key="a", subkey="b", value=v)) for v in (4, -100)], endpoint=endpoint)
+            self.check_rows(kikimr, rows, [("a", "b", 9)])
+            self.wait_completed_checkpoints(kikimr, query)
+            self.restart_streaming_node(kikimr)
+            self.wait_completed_checkpoints(kikimr, query)
+            self.write_stream([json.dumps(dict(key="a", subkey="b", value=1))], endpoint=endpoint)
+            self.check_rows(kikimr, rows, [("a", "b", 10)])
 
     @pytest.mark.parametrize("valid_load", [False, True], ids=["invalid_load", "checkpoint_recovery"])
     def test_udaf_serialization_use_defaults(self, kikimr, entity_name, valid_load):

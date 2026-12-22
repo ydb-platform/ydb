@@ -1,5 +1,6 @@
 #include "ic_storage_transport_actor.h"
 
+#include <ydb/core/nbs/cloud/blockstore/libs/common/block_checksums.h>
 #include <ydb/core/nbs/cloud/blockstore/libs/storage/model/disk_description.h>
 
 #include <ydb/core/nbs/cloud/storage/core/libs/actors/helpers.h>
@@ -11,6 +12,8 @@ namespace NYdb::NBS::NBlockStore::NStorage::NTransport {
 
 using namespace NActors;
 using namespace NKikimr;
+
+static_assert(ChecksumUnitSize == NDDisk::IntegrityUnitSize);
 
 namespace {
 
@@ -86,9 +89,11 @@ void RejectRequestsForNode(
     for (auto it = map.begin(); it != map.end();) {
         auto& request = it->second;
         if (request->ServiceId.NodeId() == nodeId) {
+            // The node is gone while the connect, PBuffer registration
+            // included, is pending.
             NKikimrBlobStorage::NDDisk::TEvConnectResult record;
-            SetSessionBrokenError(record);
-            request->DisconnectPromise.SetValue(nodeId);
+            SetUndeliveryError(record);
+            request->ConnectPromise.SetValue(std::move(record));
 
             map.erase(it++);
         } else {
@@ -97,9 +102,23 @@ void RejectRequestsForNode(
     }
 }
 
+// Attaches the payload. A non-empty checksums vector is the caller's
+// checksums and is sent verbatim. An empty vector is a temporary fallback:
+// compute the checksums after the copy when checksums are enabled.
 template <typename TRequest>
-void AttachPayload(TRequest& request, TRope rope, bool enableChecksums)
+void AttachPayload(
+    TRequest& request,
+    TRope rope,
+    const TBlockChecksums& checksums,
+    bool enableChecksums)
 {
+    if (!checksums.empty()) {
+        Y_DEBUG_ABORT_UNLESS(
+            checksums.size() == rope.size() / ChecksumUnitSize);
+        request.AddPayloadWithChecksum(std::move(rope), checksums);
+        return;
+    }
+
     if (enableChecksums) {
         request.AddPayloadThenChecksum(std::move(rope));
     } else {
@@ -199,6 +218,8 @@ void TICStorageTransportActor::HandleConnect(
     Y_ABORT_UNLESS(inserted);
 
     const auto& request = *it->second;
+    // Keep track of the subscription even if this attempt never connects.
+    ICSubscribedNodes.try_emplace(request.ServiceId.NodeId());
 
     SendWithUndeliveryTracking(
         ctx,
@@ -264,11 +285,7 @@ void TICStorageTransportActor::HandleConnectResult(
             SendPBufferRegistration(requestId, ctx);
             return;
         }
-        request.ConnectPromise.SetValue(std::move(ev->Get()->Record));
-
-        ICSubscribedNodes[request.ServiceId.NodeId()].push_back(
-            request.DisconnectPromise);
-        ConnectRequests.erase(requestId);
+        CompleteConnect(requestId, std::move(ev->Get()->Record), request);
     } else {
         // That means that request is already completed
         LOG_WARN(
@@ -278,6 +295,20 @@ void TICStorageTransportActor::HandleConnectResult(
             LogTitle.GetWithTime().c_str(),
             requestId);
     }
+}
+
+void TICStorageTransportActor::CompleteConnect(
+    ui64 requestId,
+    TEvTransportPrivate::TConnect::TResult result,
+    TEvTransportPrivate::TConnect& request)
+{
+    // A failed attempt has no live connection to notify on session loss.
+    if (result.GetStatus() == NKikimrBlobStorage::NDDisk::TReplyStatus::OK) {
+        ICSubscribedNodes[request.ServiceId.NodeId()].push_back(
+            std::move(request.DisconnectPromise));
+    }
+    request.ConnectPromise.SetValue(std::move(result));
+    ConnectRequests.erase(requestId);
 }
 
 void TICStorageTransportActor::CompletePBufferConnection(
@@ -291,10 +322,7 @@ void TICStorageTransportActor::CompletePBufferConnection(
         result.SetStatus(
             static_cast<NKikimrBlobStorage::NDDisk::TReplyStatus::E>(status));
         result.SetErrorReason(std::move(reason));
-        request.ConnectPromise.SetValue(std::move(result));
-        ICSubscribedNodes[request.ServiceId.NodeId()].push_back(
-            request.DisconnectPromise);
-        ConnectRequests.erase(requestId);
+        CompleteConnect(requestId, std::move(result), request);
     }
 }
 
@@ -461,7 +489,11 @@ void TICStorageTransportActor::HandleWritePersistentBuffer(
         const auto& sglist = guard.Get();
         TRope rope = TRope::Uninitialized(SgListGetSize(sglist));
         SgListCopy(sglist, CreateSgList(rope));
-        AttachPayload(*request, std::move(rope), EnableChecksums);
+        AttachPayload(
+            *request,
+            std::move(rope),
+            msg->Checksums,
+            EnableChecksums);
         // TODO(RFC 006): checksums should be computed by the Partition and
         // carried down to here rather than recomputed post-copy; computing it
         // after SgListCopy only covers corruption from this point on and bakes
@@ -603,7 +635,11 @@ void TICStorageTransportActor::HandleWriteToManyPersistentBuffers(
         const auto& sglist = guard.Get();
         TRope rope = TRope::Uninitialized(SgListGetSize(sglist));
         SgListCopy(sglist, CreateSgList(rope));
-        AttachPayload(*request, std::move(rope), EnableChecksums);
+        AttachPayload(
+            *request,
+            std::move(rope),
+            msg->Checksums,
+            EnableChecksums);
         // TODO(RFC 006): checksums should be computed by the Partition and
         // carried down to here rather than recomputed post-copy; computing it
         // after SgListCopy only covers corruption from this point on and bakes
@@ -660,13 +696,12 @@ void TICStorageTransportActor::HandleWriteToManyPersistentBuffersUndelivery(
         auto& requestInfo = *r;
         auto& request = *requestInfo.Request;
 
-        // Will reply undelivered only for coordinator.
-        const NKikimrBlobStorage::NDDisk::TDDiskId coordinator[1] = {
-            request.PersistentBufferIds[0]};
-        auto response = MakeWritePersistentBuffersResult(
+        // Undelivery completes every pending indirect target.
+        auto response = MakeFailedIndirectWriteResult(
             NKikimrBlobStorage::NDDisk::TReplyStatus::ERROR,
             UndeliveryErrorMessage,
-            coordinator);
+            request.PersistentBufferIds[0],
+            requestInfo.WaitingReplies);
         request.Reply(response->Record);
         WriteToManyPBuffersRequests.erase(requestId);
     } else {
@@ -745,7 +780,11 @@ void TICStorageTransportActor::HandleWriteToDDisk(
         const auto& sglist = guard.Get();
         TRope rope = TRope::Uninitialized(SgListGetSize(sglist));
         SgListCopy(sglist, CreateSgList(rope));
-        AttachPayload(*request, std::move(rope), EnableChecksums);
+        AttachPayload(
+            *request,
+            std::move(rope),
+            msg->Checksums,
+            EnableChecksums);
 
         SendWithUndeliveryTracking(
             ctx,
@@ -1579,13 +1618,11 @@ void TICStorageTransportActor::RejectAllSessionRequestsForNode(
             continue;
         }
 
-        TVector<NKikimrBlobStorage::NDDisk::TDDiskId> remaining(
-            requestInfo.WaitingReplies.begin(),
-            requestInfo.WaitingReplies.end());
-        auto response = MakeWritePersistentBuffersResult(
+        auto response = MakeFailedIndirectWriteResult(
             NKikimrBlobStorage::NDDisk::TReplyStatus::OUTDATED,
             SessionBrokenErrorMessage,
-            remaining);
+            requestInfo.Request->PersistentBufferIds[0],
+            requestInfo.WaitingReplies);
         requestInfo.Request->Reply(response->Record);
         WriteToManyPBuffersRequests.erase(it++);
     }

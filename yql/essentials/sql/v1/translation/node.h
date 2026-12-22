@@ -185,6 +185,7 @@ public:
     virtual const TString* GetLiteral(const TString& type) const;
     virtual const TString* GetColumnName() const;
     virtual bool IsPlainColumn() const;
+    virtual bool CanBeType() const;
     virtual bool IsTableRow() const;
     virtual void AssumeColumn();
     virtual const TString* GetSourceName() const;
@@ -304,6 +305,16 @@ using TNodePtr = INode::TPtr;
 
 bool Init(TContext& ctx, ISource* src, const TVector<TNodePtr>& nodes);
 
+template <typename T, typename TGetNode = std::identity>
+bool Init(TContext& ctx, ISource* src, const TVector<T>& nodes, TGetNode getNode = {}) {
+    for (const auto& node : nodes) {
+        if (!std::invoke(getNode, node)->Init(ctx, src)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 using TNodeResult = TSQLResult<TNonNull<TNodePtr>>;
 
 TNodeResult Wrap(TNodePtr node);
@@ -331,6 +342,7 @@ protected:
     const TString* GetLiteral(const TString& type) const override;
     const TString* GetColumnName() const override;
     bool IsPlainColumn() const override;
+    bool CanBeType() const override;
     bool IsTableRow() const override;
     void AssumeColumn() override;
     const TString* GetSourceName() const override;
@@ -751,19 +763,6 @@ private:
     TString Repr_;
 };
 
-struct TTopicRef {
-    TString RefName;
-    TDeferredAtom Cluster;
-    TNodePtr Consumers;
-    TNodePtr Settings;
-    TNodePtr Keys;
-
-    TTopicRef() = default;
-    TTopicRef(TString refName, TDeferredAtom cluster, TNodePtr keys);
-    TTopicRef(const TTopicRef&) = default;
-    TTopicRef& operator=(const TTopicRef&) = default;
-};
-
 struct TIdentifier {
     TPosition Pos;
     TString Name;
@@ -790,8 +789,14 @@ struct TGeneratedColumn {
     bool Stored = false;
 };
 
+struct TDefaultExpression {
+    TString ContextPrefix;
+    TString ExprText;
+    TNodePtr Expr;
+};
+
 struct TColumnOptions {
-    TNodePtr DefaultExpr;
+    TMaybe<TDefaultExpression> Default;
     TVector<TIdentifier> Families;
     TMaybe<TCompression> Compression;
     bool Nullable = true;
@@ -815,7 +820,7 @@ struct TColumnSchema {
     TString Name;
     TNodePtr Type;
     TVector<TIdentifier> Families;
-    TNodePtr DefaultExpr;
+    TMaybe<TDefaultExpression> Default;
     TMaybe<TCompression> Compression;
     const ETypeOfChange TypeOfChange = ETypeOfChange::Nothing;
     bool Nullable = false;
@@ -956,7 +961,7 @@ public:
     bool IsReliable() const;
     bool IsUseSourceAsColumn() const;
     bool IsUseSource() const;
-    bool CanBeType() const;
+    bool CanBeType() const override;
 
 private:
     bool DoInit(TContext& ctx, ISource* src) override;
@@ -1114,6 +1119,10 @@ protected:
 
     // `YqlSelect` aggregation needs a lambda without a `row` parameter
     virtual TNodePtr GetExtractorBody(bool many, TContext& ctx) const = 0;
+
+    virtual TVector<TNodePtr> GetExtractorBodies(bool many, TContext& ctx) const {
+        return {GetExtractorBody(many, ctx)};
+    }
 
     TString Name_;
     TString Func_;
@@ -1359,6 +1368,8 @@ struct TChangefeedSettings {
 
     TNodePtr Mode;
     TNodePtr Format;
+    TNodePtr Compression;
+    TNodePtr CompressionLevel;
     TNodePtr InitialScan;
     TNodePtr UserSIDs;
     TNodePtr TraceIds;
@@ -1483,100 +1494,12 @@ public:
 
     TMaybe<TDeferredAtom> InheritPermissions;
 
-    // SOURCE="IAM_DELEGATION" makes an external secret (no SOURCE: the value is stored); parameters of IAM delegation secrets:
+    // SOURCE="YC_IAM_DELEGATION" makes an external secret (no SOURCE: the value is stored); parameters of IAM delegation secrets:
     TMaybe<TDeferredAtom> Source;
     TMaybe<TDeferredAtom> ServiceAccountId;
     TMaybe<TDeferredAtom> CloudId;
 
     bool ValidateParameters(TContext& ctx, TPosition stmBeginPos, TSecretParameters::EOperationMode mode);
-};
-
-struct TTopicConsumerSettings {
-    struct TLocalSinkSettings {
-        // no special settings
-    };
-
-    TNodePtr Important;
-    NYql::TResetableSetting<TNodePtr, void> AvailabilityPeriod;
-    NYql::TResetableSetting<TNodePtr, void> ReadFromTs;
-    NYql::TResetableSetting<TNodePtr, void> SupportedCodecs;
-    TNodePtr Type;
-    TNodePtr KeepMessagesOrder;
-    TNodePtr DefaultProcessingTimeout;
-    TNodePtr MaxProcessingAttempts;
-    TNodePtr DeadLetterPolicy;
-    TNodePtr DeadLetterQueue;
-    TNodePtr ReceiveMessageWaitTime;
-    TNodePtr ReceiveMessageDelay;
-};
-
-struct TTopicConsumerDescription {
-    explicit TTopicConsumerDescription(TIdentifier name)
-        : Name(std::move(name))
-    {
-    }
-
-    TIdentifier Name;
-    TTopicConsumerSettings Settings;
-};
-struct TTopicSettings {
-    NYql::TResetableSetting<TNodePtr, void> MinPartitions;
-    NYql::TResetableSetting<TNodePtr, void> MaxPartitions;
-    NYql::TResetableSetting<TNodePtr, void> RetentionPeriod;
-    NYql::TResetableSetting<TNodePtr, void> RetentionStorage;
-    NYql::TResetableSetting<TNodePtr, void> SupportedCodecs;
-    NYql::TResetableSetting<TNodePtr, void> PartitionWriteSpeed;
-    NYql::TResetableSetting<TNodePtr, void> PartitionWriteBurstSpeed;
-    NYql::TResetableSetting<TNodePtr, void> MeteringMode;
-    NYql::TResetableSetting<TNodePtr, void> AutoPartitioningStabilizationWindow;
-    NYql::TResetableSetting<TNodePtr, void> AutoPartitioningUpUtilizationPercent;
-    NYql::TResetableSetting<TNodePtr, void> AutoPartitioningDownUtilizationPercent;
-    NYql::TResetableSetting<TNodePtr, void> AutoPartitioningStrategy;
-    NYql::TResetableSetting<TNodePtr, void> MetricsLevel;
-    NYql::TResetableSetting<TNodePtr, void> ContentBasedDeduplication;
-
-    bool IsSet() const {
-        return MinPartitions ||
-               MaxPartitions ||
-               RetentionPeriod ||
-               RetentionStorage ||
-               SupportedCodecs ||
-               PartitionWriteSpeed ||
-               PartitionWriteBurstSpeed ||
-               MeteringMode ||
-               AutoPartitioningStabilizationWindow ||
-               AutoPartitioningUpUtilizationPercent ||
-               AutoPartitioningDownUtilizationPercent ||
-               AutoPartitioningStrategy ||
-               MetricsLevel ||
-               ContentBasedDeduplication;
-    }
-};
-
-struct TCreateTopicParameters {
-    TVector<TTopicConsumerDescription> Consumers;
-    TTopicSettings TopicSettings;
-    bool ExistingOk;
-};
-
-struct TAlterTopicParameters {
-    TVector<TTopicConsumerDescription> AddConsumers;
-    THashMap<TString, TTopicConsumerDescription> AlterConsumers;
-    TVector<TIdentifier> DropConsumers;
-    TTopicSettings TopicSettings;
-    bool MissingOk;
-};
-
-struct TDropTopicParameters {
-    bool MissingOk;
-};
-
-struct TStreamingQuerySettings {
-    inline static constexpr char RESERVED_FEATURE_PREFIX[] = "__";
-    inline static constexpr char QUERY_TEXT_FEATURE[] = "__query_text";
-    inline static constexpr char QUERY_AST_FEATURE[] = "__query_ast";
-
-    TObjectFeatureNodePtr Features;
 };
 
 TString IdContent(TContext& ctx, const TString& str);
@@ -1702,15 +1625,7 @@ TNodePtr BuildCreateAsyncReplication(TPosition pos, const TString& id,
 TNodePtr BuildAlterAsyncReplication(TPosition pos, const TString& id,
                                     std::map<TString, TNodePtr>&& settings,
                                     const TObjectOperatorContext& context);
-TNodePtr BuildDropAsyncReplication(TPosition pos, const TString& id, bool cascade, const TObjectOperatorContext& context);
-TNodePtr BuildCreateTransfer(TPosition pos, const TString& id, const TString& source, const TString& target,
-                             const TString& transformLambda,
-                             std::map<TString, TNodePtr>&& settings,
-                             const TObjectOperatorContext& context);
-TNodePtr BuildAlterTransfer(TPosition pos, const TString& id, std::optional<TString>&& transformLambda,
-                            std::map<TString, TNodePtr>&& settings,
-                            const TObjectOperatorContext& context);
-TNodePtr BuildDropTransfer(TPosition pos, const TString& id, bool cascade, const TObjectOperatorContext& context);
+TNodePtr BuildDropAsyncReplication(TPosition pos, const TString& id, const TString& mode, const TObjectOperatorContext& context);
 TNodePtr BuildWriteResult(TPosition pos, const TString& label, TNodePtr settings);
 TNodePtr BuildMaterialize(TPosition pos, TSourcePtr source, const TString& serviceId, TNodePtr cluster, TTableHints hints, TString alias, TScopedStatePtr scoped);
 TNodePtr BuildCommitClusters(TPosition pos);
@@ -1720,13 +1635,6 @@ TNodePtr BuildPragma(TPosition pos, const TString& prefix, const TString& name, 
 TNodePtr BuildSqlLambda(TPosition pos, TVector<TString>&& args, TVector<TNodePtr>&& exprSeq);
 TNodePtr BuildWorldIfNode(TPosition pos, TNodePtr predicate, TNodePtr thenNode, TNodePtr elseNode, bool isEvaluate);
 TNodePtr BuildWorldForNode(TPosition pos, TNodePtr list, TNodePtr bodyNode, TNodePtr elseNode, bool isEvaluate, bool isParallel);
-
-TNodePtr BuildCreateTopic(TPosition pos, const TTopicRef& tr, const TCreateTopicParameters& params,
-                          TScopedStatePtr scoped);
-TNodePtr BuildAlterTopic(TPosition pos, const TTopicRef& tr, const TAlterTopicParameters& params,
-                         TScopedStatePtr scoped);
-TNodePtr BuildDropTopic(TPosition pos, const TTopicRef& topic, const TDropTopicParameters& params,
-                        TScopedStatePtr scoped);
 
 TNodePtr BuildCreateSecret(
     TPosition pos,

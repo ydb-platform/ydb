@@ -7,21 +7,29 @@
 #include <ydb/core/backup/common/checksum.h>
 #include <ydb/core/backup/common/encryption.h>
 #include <ydb/core/backup/common/fields_wrappers.h>
+#include <ydb/core/backup/common/index_metadata_scheme.h>
 #include <ydb/core/backup/common/metadata.h>
+#include <ydb/core/backup/common/omit_backup.h>
 #include <ydb/core/backup/regexp/regexp.h>
 #include <ydb/core/base/appdata_fwd.h>
 #include <ydb/core/base/table_index.h>
+#include <ydb/core/kesus/tablet/quoter_resource_tree.h>
+#include <ydb/core/kesus/tablet/semaphore_limits.h>
 #include <ydb/core/wrappers/retry_policy.h>
 #include <ydb/core/wrappers/s3_storage_config.h>
 #include <ydb/core/wrappers/s3_wrapper.h>
+#include <ydb/core/ydb_convert/kesus_description.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/hfunc.h>
 #include <ydb/library/backup/proto/proto.h>
+#include <ydb/public/api/protos/ydb_coordination.pb.h>
 #include <ydb/public/api/protos/ydb_import.pb.h>
+#include <ydb/public/api/protos/ydb_rate_limiter.pb.h>
 #include <ydb/public/lib/ydb_cli/dump/files/files.h>
 
 #include <library/cpp/json/json_reader.h>
 
+#include <util/generic/hash_set.h>
 #include <util/stream/file.h>
 #include <util/system/fs.h>
 #include <util/folder/path.h>
@@ -210,9 +218,14 @@ protected:
     }
 
     bool MaybeDecrypt(const TString& content, TString& result, NBackup::EBackupFileType fileType, ui32 shardNumber = 0) {
-        if (Key && IV) {
+        return MaybeDecryptWithIV(content, result, fileType, IV, shardNumber);
+    }
+
+    bool MaybeDecryptWithIV(const TString& content, TString& result, NBackup::EBackupFileType fileType,
+            const TMaybe<NBackup::TEncryptionIV>& itemIV, ui32 shardNumber = 0) {
+        if (Key && itemIV) {
             try {
-                NBackup::TEncryptionIV expectedIV = NBackup::TEncryptionIV::Combine(*IV, fileType, 0 /* backupItemNumber: already combined */, shardNumber);
+                NBackup::TEncryptionIV expectedIV = NBackup::TEncryptionIV::Combine(*itemIV, fileType, 0 /* backupItemNumber: already combined */, shardNumber);
                 auto buffer = NBackup::TEncryptedFileDeserializer::DecryptFullFile(*Key, expectedIV, TBuffer(content.data(), content.size()));
                 result.assign(buffer.Data(), buffer.Size());
                 return true;
@@ -385,6 +398,10 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
         return schemeKey.EndsWith(NYdb::NDump::NFiles::CreateTopic().FileName);
     }
 
+    static bool IsKesus(TStringBuf schemeKey) {
+        return schemeKey.EndsWith(NYdb::NDump::NFiles::CreateCoordinationNode().FileName);
+    }
+
     static bool IsReplication(TStringBuf schemeKey) {
         return schemeKey.EndsWith(NYdb::NDump::NFiles::CreateAsyncReplication().FileName);
     }
@@ -447,7 +464,9 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
             case NKikimrSchemeOp::EPathTypeExternalTable:
                 return AppData()->Icb->BackupControls.S3Controls.EnableExternalTableImport.AtomicLoad()->Get();
             case NKikimrSchemeOp::EPathTypeSysView:
-                return AppData()->FeatureFlags.GetEnableSysViewPermissionsExport();
+                return AppData()->Icb->BackupControls.S3Controls.EnableSysViewPermissionsImport.AtomicLoad()->Get();
+            case NKikimrSchemeOp::EPathTypeKesus:
+                return AppData()->Icb->BackupControls.S3Controls.EnableKesusImport.AtomicLoad()->Get();
             case NKikimrSchemeOp::EPathTypePersQueueGroup:
             case NKikimrSchemeOp::EPathTypeTable:
                 return true;
@@ -509,7 +528,7 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
             Y_ABORT_UNLESS(ItemIdx < ImportInfo->Items.size());
             auto& item = ImportInfo->Items.at(ItemIdx);
             if (!item.Metadata.HasEnablePermissions()) {
-                return StartCheckingMaterializedIndexes(); // permissions are optional if we don't know if they were created during export
+                return StartDownloadingAdditionalObjects(); // permissions are optional if we don't know if they were created during export
             } else {
                 return Reply(Ydb::StatusIds::BAD_REQUEST,
                     TStringBuilder() << PermissionsKey << ": no permissions file found");
@@ -531,13 +550,41 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
         );
 
         const bool canSkip = IndexPopulationMode != Ydb::Import::ImportFromS3Settings::INDEX_POPULATION_MODE_IMPORT;
-        if (canSkip && NoObjectFound(result.GetError().GetErrorType())) {
+        auto skipIndex = [&]() {
             Y_ABORT_UNLESS(ItemIdx < ImportInfo->Items.size());
             auto& item = ImportInfo->Items.at(ItemIdx);
-            item.MaterializedIndexes.clear();
-            return StartDownloadingChangefeeds();
+            const TString name(TStringBuf(IndexImplTablePrefixes.at(IndexCheckedMaterializedIndexImplTable).ImplTablePrefix).Before('/'));
+            IndexesToRebuild.insert(name);
+            EraseIf(item.MaterializedIndexes, [&](const auto& entry) {
+                return TStringBuf(entry.first.ImplTablePrefix).Before('/') == name;
+            });
+            DownloadMaterializedIndexes();
+        };
+
+        if (NoObjectFound(result.GetError().GetErrorType())) {
+            if (canSkip) {
+                return skipIndex();
+            }
+            return Reply(Ydb::StatusIds::BAD_REQUEST,
+                TStringBuilder() << CurrentMaterializedIndexSchemeKey()
+                    << ": materialized index data is missing from the backup. IMPORT mode requires exported index data. "
+                    << "Use BUILD or AUTO to rebuild indexes from table data, or export with include_index_data=true");
         } else if (!CheckResult(result, "HeadObject")) {
             return;
+        }
+
+        Y_ABORT_UNLESS(IndexCheckedMaterializedIndexImplTable < IndexImplTablePrefixes.size());
+        if (Key && !IndexImplTablePrefixes[IndexCheckedMaterializedIndexImplTable].IV) {
+            // Index data cannot be decrypted without its IV
+            if (canSkip) {
+                YDB_LOG_NOTICE("No index IV in schema mapping, index will be rebuilt",
+                    {"self", SelfId()},
+                    {"key", CurrentMaterializedIndexSchemeKey()},
+                );
+                return skipIndex();
+            }
+            return Reply(Ydb::StatusIds::BAD_REQUEST,
+                TStringBuilder() << CurrentMaterializedIndexSchemeKey() << ": no index IV in schema mapping");
         }
 
         GetObject(CurrentMaterializedIndexSchemeKey(), result.GetResult().GetContentLength());
@@ -605,6 +652,14 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
                 TStringBuilder() << MetadataKey << ": failed to parse metadata: " << e.what());
         }
 
+        const auto& checksumParseError = item.Metadata.GetTableChecksumParseError();
+        if (ImportInfo->ShouldValidateTableChecksum() && checksumParseError) {
+            return Reply(
+                Ydb::StatusIds::BAD_REQUEST,
+                TStringBuilder()
+                    << MetadataKey << ": failed to parse metadata: " << checksumParseError);
+        }
+
         if (item.Metadata.HasVersion() && item.Metadata.GetVersion() == 0) {
             NeedValidateChecksums = false;
         }
@@ -653,6 +708,16 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
 
         if (IsCreatedByQuery(SchemeKey)) {
             item.CreationQuery = content;
+        } else if (IsKesus(SchemeKey)) {
+            Ydb::Coordination::CreateNodeRequest request;
+            if (!NYdb::NBackup::ParseProto(content, request)) {
+                return Reply(Ydb::StatusIds::BAD_REQUEST,
+                    TStringBuilder() << SchemeKey << ": cannot parse coordination node scheme");
+            }
+            request.clear_path();
+            request.mutable_config()->clear_path();
+            item.Kesus.ConstructInPlace();
+            *item.Kesus->mutable_node() = std::move(request);
         } else if (IsTopic(SchemeKey)) {
             Ydb::Topic::CreateTopicRequest request;
             if (!NYdb::NBackup::ParseProto(content, request)) {
@@ -678,10 +743,16 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
         }
 
         auto nextStep = [this]() {
-            if (NeedDownloadPermissions) {
-                StartDownloadingPermissions();
+            const auto& item = ImportInfo->Items.at(ItemIdx);
+            if (item.ParentIdx == Max<ui32>()
+                && item.Table
+                && item.Table->store_type() != Ydb::Table::STORE_TYPE_COLUMN
+                && ImportInfo->ShouldValidateTableChecksum()
+                && item.Metadata.IsTableChecksumEnabled())
+            {
+                StartDownloadingTableChecksum();
             } else {
-                StartCheckingMaterializedIndexes();
+                ContinueAfterScheme();
             }
         };
 
@@ -689,6 +760,67 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
             StartValidatingChecksum(SchemeKey, content, nextStep);
         } else {
             nextStep();
+        }
+    }
+
+    void ContinueAfterScheme() {
+        if (NeedDownloadPermissions) {
+            StartDownloadingPermissions();
+        } else {
+            StartDownloadingAdditionalObjects();
+        }
+    }
+
+    void DownloadTableChecksum() {
+        if (TableChecksumSize) {
+            GetObject(TableChecksumKey, *TableChecksumSize);
+        } else {
+            HeadObject(TableChecksumKey);
+        }
+    }
+
+    void HandleTableChecksum(TEvExternalStorage::TEvHeadObjectResponse::TPtr& ev) {
+        constexpr i64 MaxTableChecksumSize = 1024;
+
+        const auto& result = ev->Get()->Result;
+        if (IsNoSuchKeyError(result)) {
+            return Reply(Ydb::StatusIds::BAD_REQUEST, TableChecksumKey + ": missing table checksum file");
+        }
+        if (!CheckResult(result, "HeadObject")) {
+            return;
+        }
+        const auto size = result.GetResult().GetContentLength();
+        if (size <= 0) {
+            return Reply(Ydb::StatusIds::BAD_REQUEST, TableChecksumKey + ": empty table checksum file");
+        }
+        if (size > MaxTableChecksumSize) {
+            return Reply(
+                Ydb::StatusIds::BAD_REQUEST,
+                TableChecksumKey + ": table checksum file is too large");
+        }
+        TableChecksumSize = size;
+        DownloadTableChecksum();
+    }
+
+    void HandleTableChecksum(TEvExternalStorage::TEvGetObjectResponse::TPtr& ev) {
+        const auto& msg = *ev->Get();
+        if (!CheckResult(msg.Result, "GetObject")) {
+            return;
+        }
+        TString content;
+        if (!MaybeDecrypt(msg.Body, content, NBackup::EBackupFileType::TableChecksum)) {
+            return;
+        }
+        auto& metadata = ImportInfo->Items.at(ItemIdx).Metadata;
+        try {
+            metadata.SetTableChecksum(NBackup::ParseTableChecksumFile(content));
+        } catch (const std::exception& e) {
+            return Reply(Ydb::StatusIds::BAD_REQUEST, TStringBuilder() << TableChecksumKey << ": " << e.what());
+        }
+        if (NeedValidateChecksums) {
+            StartValidatingChecksum(TableChecksumKey, content, [this] { ContinueAfterScheme(); });
+        } else {
+            ContinueAfterScheme();
         }
     }
 
@@ -726,11 +858,135 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
         item.Permissions = std::move(permissions);
 
         auto nextStep = [this]() {
-            StartCheckingMaterializedIndexes();
+            StartDownloadingAdditionalObjects();
         };
 
         if (NeedValidateChecksums) {
             StartValidatingChecksum(PermissionsKey, content, nextStep);
+        } else {
+            nextStep();
+        }
+    }
+
+    bool FailKesus(const TString& error, Ydb::StatusIds::StatusCode status = Ydb::StatusIds::BAD_REQUEST) {
+        Reply(status, TStringBuilder() << (KesusObjectKey.empty() ? MetadataKey : KesusObjectKey) << ": " << error);
+        return false;
+    }
+
+    bool ValidateKesusMetadata() {
+        const auto& metadata = ImportInfo->Items.at(ItemIdx).Metadata;
+        if (!metadata.GetRateLimiterResources() || !metadata.GetSemaphores()) {
+            return FailKesus("Coordination node metadata must contain rate_limiter_resources and semaphores lists");
+        }
+        for (const auto& resource : *metadata.GetRateLimiterResources()) {
+            const TString& path = resource.ResourcePath;
+            if (path.empty() || path != NKesus::CanonizeQuoterResourcePath(path)) {
+                return FailKesus("Invalid or noncanonical resource path");
+            }
+        }
+        return true;
+    }
+
+    void DownloadNextKesusObject() {
+        const auto& item = ImportInfo->Items.at(ItemIdx);
+        const auto& resources = *item.Metadata.GetRateLimiterResources();
+        const auto& semaphores = *item.Metadata.GetSemaphores();
+        if (!DownloadingSemaphores && KesusObjectIdx == resources.size()) {
+            DownloadingSemaphores = true;
+            KesusObjectIdx = 0;
+        }
+        if (DownloadingSemaphores && KesusObjectIdx == semaphores.size()) {
+            return Reply();
+        }
+        const TString& prefix = DownloadingSemaphores
+            ? semaphores.at(KesusObjectIdx).ExportPrefix : resources.at(KesusObjectIdx).ExportPrefix;
+        KesusObjectKey = TStringBuilder() << GetItemSource(*ImportInfo, ItemIdx) << '/' << prefix << '/'
+            << (DownloadingSemaphores ? "create_semaphore.pb" : NYdb::NDump::NFiles::CreateRateLimiter().FileName);
+        ResetRetries();
+        Become(&TThis::StateDownloadKesusObjects);
+        DownloadKesusObject();
+    }
+
+    void HandleKesusObject(TEvExternalStorage::TEvHeadObjectResponse::TPtr& ev) {
+        const auto& result = ev->Get()->Result;
+        if (IsNoSuchKeyError(result)) {
+            FailKesus(DownloadingSemaphores ? "no semaphore file found" : "no rate limiter resource file found");
+            return;
+        }
+        if (!CheckResult(result, "HeadObject")) {
+            return;
+        }
+        const auto length = result.GetResult().GetContentLength();
+        if (length <= 0) {
+            FailKesus("Coordination node file is empty");
+            return;
+        }
+        GetObject(KesusObjectKey, length);
+    }
+
+    void HandleKesusObject(TEvExternalStorage::TEvGetObjectResponse::TPtr& ev) {
+        const auto& msg = *ev->Get();
+        if (!CheckResult(msg.Result, "GetObject")) {
+            return;
+        }
+        TString content;
+        if (!MaybeDecrypt(msg.Body, content, DownloadingSemaphores
+                ? NBackup::EBackupFileType::CoordinationNodeCreateSemaphore
+                : NBackup::EBackupFileType::CoordinationNodeCreateRateLimiter, KesusObjectIdx)) {
+            return;
+        }
+        if (content.empty()) {
+            FailKesus("Coordination node file is empty");
+            return;
+        }
+
+        NKikimrSchemeOp::TImportKesus part;
+        const auto& metadata = ImportInfo->Items.at(ItemIdx).Metadata;
+        if (DownloadingSemaphores) {
+            auto& semaphore = *part.add_semaphores();
+            if (!NYdb::NBackup::ParseProto(content, semaphore)) {
+                FailKesus("cannot parse semaphore");
+                return;
+            }
+            if (semaphore.name() != metadata.GetSemaphores()->at(KesusObjectIdx).Name) {
+                FailKesus("Semaphore name differs from metadata");
+                return;
+            }
+            if (!semaphore.limit() || semaphore.name().size() > NKesus::MaxSemaphoreNameSize
+                || semaphore.data().size() > NKesus::MaxSemaphoreDataSize) {
+                FailKesus("Invalid semaphore limit, name length or data size");
+                return;
+            }
+            semaphore.clear_req_id();
+        } else {
+            Ydb::RateLimiter::CreateResourceRequest request;
+            if (!NYdb::NBackup::ParseProto(content, request) || !request.has_resource()) {
+                FailKesus("cannot parse rate limiter resource");
+                return;
+            }
+            auto& resource = *request.mutable_resource();
+            const auto& path = metadata.GetRateLimiterResources()->at(KesusObjectIdx).ResourcePath;
+            if (!resource.resource_path().empty() && resource.resource_path() != path) {
+                FailKesus("Resource path differs from metadata");
+                return;
+            }
+            resource.set_resource_path(path);
+            Ydb::StatusIds::StatusCode status;
+            TString error;
+            if (!ValidateRateLimiterResourceProperties(resource, ImportInfo->CanRestoreRateLimiterMetering, status, error)) {
+                FailKesus(error, status);
+                return;
+            }
+            *part.add_resources() = std::move(resource);
+        }
+        auto nextStep = [this, part = std::move(part)]() {
+            ImportInfo->Items.at(ItemIdx).Kesus->MergeFrom(part);
+            ++KesusObjectIdx;
+            DownloadNextKesusObject();
+        };
+        if (NeedValidateChecksums) {
+            // Validate the original text, before applying metadata paths or dropping unknown fields.
+            StartValidatingChecksum(KesusObjectKey, content, std::move(nextStep));
         } else {
             nextStep();
         }
@@ -749,8 +1005,11 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
             return;
         }
 
+        Y_ABORT_UNLESS(IndexCheckedMaterializedIndexImplTable < IndexImplTablePrefixes.size());
+        const auto& indexImplTablePrefix = IndexImplTablePrefixes[IndexCheckedMaterializedIndexImplTable];
+
         TString content;
-        if (!MaybeDecrypt(msg.Body, content, NBackup::EBackupFileType::TableSchema, IndexCheckedMaterializedIndexImplTable)) {
+        if (!MaybeDecryptWithIV(msg.Body, content, NBackup::EBackupFileType::TableSchema, indexImplTablePrefix.IV)) {
             return;
         }
 
@@ -768,17 +1027,12 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
                 TStringBuilder() << CurrentMaterializedIndexSchemeKey() << ": cannot parse index");
         }
 
-        Y_ABORT_UNLESS(IndexCheckedMaterializedIndexImplTable < IndexImplTablePrefixes.size());
-        const auto& indexImplTablePrefix = IndexImplTablePrefixes[IndexCheckedMaterializedIndexImplTable];
         item.MaterializedIndexes.emplace_back(indexImplTablePrefix, std::move(request));
 
         auto nextStep = [this]() {
-            if (++IndexCheckedMaterializedIndexImplTable >= IndexImplTablePrefixes.size()) {
-                StartDownloadingChangefeeds();
-            } else {
-                Become(&TThis::StateCheckIndexes);
-                HeadObject(CurrentMaterializedIndexSchemeKey());
-            }
+            ++IndexCheckedMaterializedIndexImplTable;
+            Become(&TThis::StateCheckIndexes);
+            DownloadMaterializedIndexes();
         };
 
         if (NeedValidateChecksums) {
@@ -869,6 +1123,7 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
 
         auto nextStep = [this]() {
             if (++IndexDownloadedChangefeed >= ChangefeedsPrefixes.size()) {
+                DropOmittedChangefeeds();
                 Reply();
             } else {
                 Become(&TThis::StateDownloadChangefeeds);
@@ -886,6 +1141,27 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
     template <typename T>
     static void Resize(::google::protobuf::RepeatedPtrField<T>* repeatedField, ui64 size) {
         while (size--) repeatedField->Add();
+    }
+
+    // Older backups may contain streams created by async replication or incremental backup.
+    void DropOmittedChangefeeds() {
+        Y_ABORT_UNLESS(ItemIdx < ImportInfo->Items.size());
+        auto& changefeeds = *ImportInfo->Items.at(ItemIdx).Changefeeds.MutableChangefeeds();
+
+        for (int i = 0; i < changefeeds.size();) {
+            if (!::NKikimr::NBackup::IsChangefeedOmittedFromBackup(changefeeds.Get(i).GetChangefeed())) {
+                ++i;
+                continue;
+            }
+
+            YDB_LOG_INFO("Skip changefeed omitted from export",
+                {"self", SelfId()},
+                {"importId", ImportInfo->Id},
+                {"itemIdx", ItemIdx},
+                {"changefeed", changefeeds.Get(i).GetChangefeed().name()},
+            );
+            changefeeds.DeleteSubrange(i, 1);
+        }
     }
 
     void HandleChangefeeds(TEvExternalStorage::TEvListObjectsResponse::TPtr& ev) {
@@ -942,6 +1218,10 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
         Download(PermissionsKey);
     }
 
+    void DownloadKesusObject() {
+        Download(KesusObjectKey);
+    }
+
     static bool NeedToCheckMaterializedIndexes(Ydb::Import::ImportFromS3Settings::IndexPopulationMode mode) {
         switch (mode) {
         case Ydb::Import::ImportFromS3Settings::INDEX_POPULATION_MODE_IMPORT:
@@ -962,44 +1242,73 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
         IndexCheckedMaterializedIndexImplTable = 0;
         item.MaterializedIndexes.clear();
 
-        if (const auto& indexes = item.Metadata.GetIndexes()) {
-            IndexImplTablePrefixes.reserve(indexes->size());
-            for (const auto& index : *indexes) {
-                IndexImplTablePrefixes.push_back(index);
-            }
-
-            DownloadMaterializedIndexes();
-        } else {
-            if (!Key) { // not encrypted
-                if (item.Table) {
-                    IndexImplTablePrefixes.reserve(item.Table->indexes_size());
-
-                    for (const auto& index : item.Table->indexes()) {
-                        const auto indexType = NTableIndex::TryConvertIndexType(index.type_case(), AppData()->FeatureFlags.GetEnableCompactFulltextIndex());
-                        if (!indexType) {
-                            return Reply(Ydb::StatusIds::BAD_REQUEST, TStringBuilder() << MetadataKey << ": unsupported index"
-                                << ": name# " << index.name()
-                                << ": type# " << static_cast<int>(index.type_case()));
-                        }
-
-                        const TVector<TString> indexColumns(index.index_columns().begin(), index.index_columns().end());
-
-                        for (const auto& implTable : NTableIndex::GetImplTables(*indexType, indexColumns)) {
-                            const TString implTablePrefix = TStringBuilder() << index.name() << "/" << implTable;
-                            IndexImplTablePrefixes.push_back({implTablePrefix, implTablePrefix});
-                        }
-                    }
-                }
-
-                DownloadMaterializedIndexes();
-            } else {
-                Reply(Ydb::StatusIds::BAD_REQUEST, TStringBuilder() << MetadataKey << ": no indexes described in table metadata");
+        const auto backupIndexes = item.Table ? NBackup::GetBackupIndexes(*item.Table) : TVector<NBackup::TBackupIndex>{};
+        IndexesToRebuild.clear();
+        for (const auto& index : backupIndexes) {
+            if (index.ImplTables.empty()) {
+                IndexesToRebuild.insert(index.Name);
             }
         }
+
+        const auto& prefixes = item.ExportIndexIVs.GetExportPrefixes();
+        const auto& indexIVs = item.ExportIndexIVs.GetIVs();
+        const bool strict = IndexPopulationMode == Ydb::Import::ImportFromS3Settings::INDEX_POPULATION_MODE_IMPORT;
+        if (Key && item.Table && !prefixes.empty()) {
+            // SchemeShard records the directories it actually exported. An older DataShard
+            // can list a different full-text layout in metadata.json and renumber later indexes.
+            THashSet<TStringBuf> mappedIndexes;
+            for (const auto& [path, prefix] : prefixes) {
+                mappedIndexes.insert(TStringBuf(path).Before('/'));
+            }
+            for (auto& index : NBackup::MakeIndexesMetadata(backupIndexes, 0, false)) {
+                const auto it = prefixes.find(index.ImplTablePrefix);
+                if (it != prefixes.end()) {
+                    index.ExportPrefix = it->second;
+                    IndexImplTablePrefixes.push_back(std::move(index));
+                } else {
+                    const auto name = TStringBuf(index.ImplTablePrefix).Before('/');
+                    if (mappedIndexes.contains(name) || indexIVs.contains(index.ImplTablePrefix)) {
+                        if (strict) {
+                            return Reply(Ydb::StatusIds::BAD_REQUEST, TStringBuilder() << "Missing index export prefix in schema mapping: " << index.ImplTablePrefix);
+                        }
+                        IndexesToRebuild.emplace(name);
+                    }
+                }
+            }
+        } else if (const auto& indexes = item.Metadata.GetIndexes()) {
+            // Without a directory mapping, a layout mismatch can shift all encrypted prefixes.
+            if (item.Table && (Key || strict)) {
+                if (const auto issue = NBackup::GetIndexMetadataIssue(backupIndexes, *indexes)) {
+                    if (strict) {
+                        return Reply(Ydb::StatusIds::BAD_REQUEST, TStringBuilder() << MetadataKey << ": " << issue);
+                    }
+                    return StartDownloadingChangefeeds();
+                }
+            }
+            IndexImplTablePrefixes.assign(indexes->begin(), indexes->end());
+        } else if (!Key) {
+            IndexImplTablePrefixes = NBackup::MakeIndexesMetadata(backupIndexes, 0, false);
+        } else {
+            return Reply(Ydb::StatusIds::BAD_REQUEST, TStringBuilder() << MetadataKey << ": no indexes described in table metadata");
+        }
+
+        for (auto& index : IndexImplTablePrefixes) {
+            if (const auto it = indexIVs.find(index.ImplTablePrefix); it != indexIVs.end()) {
+                index.IV = NBackup::TEncryptionIV::FromBinaryString(it->second);
+            }
+        }
+        DownloadMaterializedIndexes();
     }
 
     void DownloadMaterializedIndexes() {
-        if (!IndexImplTablePrefixes.empty()) {
+        while (IndexCheckedMaterializedIndexImplTable < IndexImplTablePrefixes.size()) {
+            const auto& prefix = IndexImplTablePrefixes[IndexCheckedMaterializedIndexImplTable].ImplTablePrefix;
+            if (!IndexesToRebuild.contains(prefix.substr(0, prefix.find('/')))) {
+                break;
+            }
+            ++IndexCheckedMaterializedIndexImplTable;
+        }
+        if (IndexCheckedMaterializedIndexImplTable < IndexImplTablePrefixes.size()) {
             HeadObject(CurrentMaterializedIndexSchemeKey());
         } else {
             StartDownloadingChangefeeds();
@@ -1037,6 +1346,12 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
         }
     }
 
+    void StartDownloadingTableChecksum() {
+        ResetRetries();
+        Become(&TThis::StateDownloadTableChecksum);
+        DownloadTableChecksum();
+    }
+
     void StartDownloadingScheme() {
         ResetRetries();
         DownloadScheme();
@@ -1047,6 +1362,17 @@ class TSchemeGetter: public TGetterFromS3<TSchemeGetter> {
         ResetRetries();
         DownloadPermissions();
         Become(&TThis::StateDownloadPermissions);
+    }
+
+    void StartDownloadingAdditionalObjects() {
+        if (auto& item = ImportInfo->Items.at(ItemIdx); item.Kesus) {
+            if (!ValidateKesusMetadata()) {
+                return;
+            }
+            DownloadNextKesusObject();
+        } else {
+            StartCheckingMaterializedIndexes();
+        }
     }
 
     void StartCheckingMaterializedIndexes() {
@@ -1070,6 +1396,7 @@ public:
         , ReplyTo(replyTo)
         , ItemIdx(itemIdx)
         , MetadataKey(MetadataKeyFromSettings(*ImportInfo, itemIdx))
+        , TableChecksumKey(SchemeKeyFromSettings(*ImportInfo, itemIdx, NBackup::TableChecksumFileName))
         , SchemeKey(SchemeKeyFromSettings(*ImportInfo, itemIdx, "scheme.pb"))
         , PermissionsKey(PermissionsKeyFromSettings(*ImportInfo, itemIdx))
         , IndexPopulationMode(ImportInfo->GetIndexPopulationMode())
@@ -1103,12 +1430,31 @@ public:
         }
     }
 
+    STATEFN(StateDownloadTableChecksum) {
+        switch (ev->GetTypeRewrite()) {
+            hFunc(TEvExternalStorage::TEvHeadObjectResponse, HandleTableChecksum);
+            hFunc(TEvExternalStorage::TEvGetObjectResponse, HandleTableChecksum);
+            sFunc(TEvents::TEvWakeup, DownloadTableChecksum);
+            sFunc(TEvents::TEvPoisonPill, PassAway);
+        }
+    }
+
     STATEFN(StateDownloadPermissions) {
         switch (ev->GetTypeRewrite()) {
             hFunc(TEvExternalStorage::TEvHeadObjectResponse, HandlePermissions);
             hFunc(TEvExternalStorage::TEvGetObjectResponse, HandlePermissions);
 
             sFunc(TEvents::TEvWakeup, DownloadPermissions);
+            sFunc(TEvents::TEvPoisonPill, PassAway);
+        }
+    }
+
+    STATEFN(StateDownloadKesusObjects) {
+        switch (ev->GetTypeRewrite()) {
+            hFunc(TEvExternalStorage::TEvHeadObjectResponse, HandleKesusObject);
+            hFunc(TEvExternalStorage::TEvGetObjectResponse, HandleKesusObject);
+
+            sFunc(TEvents::TEvWakeup, DownloadKesusObject);
             sFunc(TEvents::TEvPoisonPill, PassAway);
         }
     }
@@ -1150,15 +1496,21 @@ private:
     const ui32 ItemIdx;
 
     const TString MetadataKey;
+    const TString TableChecksumKey;
+    TMaybe<ui64> TableChecksumSize;
     TString SchemeKey;
     NBackup::EBackupFileType SchemeFileType = NBackup::EBackupFileType::TableSchema;
     const TString PermissionsKey;
+    TString KesusObjectKey;
+    ui32 KesusObjectIdx = 0;
+    bool DownloadingSemaphores = false;
     ui32 SchemePropertiesIdx = 0;
 
     TVector<TString> ChangefeedsPrefixes;
     ui64 IndexDownloadedChangefeed = 0;
 
     TVector<NBackup::TIndexMetadata> IndexImplTablePrefixes;
+    THashSet<TString> IndexesToRebuild;
     ui64 IndexCheckedMaterializedIndexImplTable = 0;
     Ydb::Import::ImportFromS3Settings::IndexPopulationMode IndexPopulationMode;
 

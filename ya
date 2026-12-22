@@ -46,33 +46,33 @@ REGISTRY_ENDPOINT = os.environ.get("YA_REGISTRY_ENDPOINT", "https://devtools-reg
 PLATFORM_MAP = {
     "data": {
         "win32": {
-            "md5": "61fd5aad83ad944ee554ab2befc9346c",
+            "md5": "bc91ac553effb9f63792145ab30684c4",
             "urls": [
-                f"{REGISTRY_ENDPOINT}/13904429248"
+                f"{REGISTRY_ENDPOINT}/14584100173"
             ]
         },
         "darwin": {
-            "md5": "f8c4ff010882b68ab59d637665fb54a6",
+            "md5": "4f5e8fde3ebffa759419fc3faffddf44",
             "urls": [
-                f"{REGISTRY_ENDPOINT}/13904426184"
+                f"{REGISTRY_ENDPOINT}/14584098798"
             ]
         },
         "darwin-arm64": {
-            "md5": "e7871292da121ddb28658506615d07e1",
+            "md5": "7d1a106319c199df1b2f0b028429b675",
             "urls": [
-                f"{REGISTRY_ENDPOINT}/13904422593"
+                f"{REGISTRY_ENDPOINT}/14584097104"
             ]
         },
         "linux-aarch64": {
-            "md5": "f9f2afa7c0e516cd5bcbe25f4a0d373a",
+            "md5": "30483daed80a3118a6c6f9a4a9235396",
             "urls": [
-                f"{REGISTRY_ENDPOINT}/13904419724"
+                f"{REGISTRY_ENDPOINT}/14584095213"
             ]
         },
         "linux": {
-            "md5": "02bc3e778fa1ebcecd3fce3c0cbc70db",
+            "md5": "abd275e19cd7538cf2931e72a2b1f1ab",
             "urls": [
-                f"{REGISTRY_ENDPOINT}/13904432191"
+                f"{REGISTRY_ENDPOINT}/14584101484"
             ]
         }
     }
@@ -349,7 +349,12 @@ def main():
         """match by max prefix length, prefer shortest"""
 
         def _key_for_platform(platform):
-            return len(os.path.commonprefix([target_platform, platform])), -len(platform)
+            prefix_length = 0
+            for target_char, platform_char in zip(target_platform, platform):
+                if target_char != platform_char:
+                    break
+                prefix_length += 1
+            return prefix_length, -len(platform)
 
         return _key_for_platform
 

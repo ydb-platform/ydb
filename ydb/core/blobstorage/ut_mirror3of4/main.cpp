@@ -3,6 +3,7 @@
 #include <ydb/core/util/actorsys_test/testactorsys.h>
 #include <ydb/core/blobstorage/base/blobstorage_events.h>
 #include <ydb/core/blobstorage/backpressure/queue_backpressure_client.h>
+#include <ydb/core/blobstorage/dsproxy/dsproxy.h>
 #include <ydb/core/blobstorage/pdisk/mock/pdisk_mock.h>
 #include <ydb/core/blobstorage/vdisk/vdisk_actor.h>
 #include <ydb/core/blobstorage/vdisk/common/vdisk_config.h>
@@ -279,6 +280,19 @@ private:
             auto vdiskCounters = Counters->GetSubgroup("vdisk", ToString(i));
             runtime.RegisterService(info.GetActorId(i), runtime.Register(CreateVDisk(vcfg, Info, vdiskCounters),
                 TActorId(), 0, std::nullopt, pdisk.NodeId));
+
+            auto proxyCounters = Counters->GetSubgroup("proxy", ToString(i));
+            auto mon = MakeIntrusive<TDsProxyNodeMon>(proxyCounters, true);
+            auto pool = MakeIntrusive<TStoragePoolCounters>(proxyCounters, TString(), NPDisk::DEVICE_TYPE_SSD);
+            auto *proxy = CreateBlobStorageGroupProxyConfigured(TIntrusivePtr(Info), nullptr, false, mon,
+                std::move(pool), TBlobStorageProxyParameters{
+                    .Controls = {
+                        .EnablePutBatching = TControlWrapper(DefaultEnablePutBatching, false, true),
+                        .EnableVPatch = TControlWrapper(DefaultEnableVPatch, false, true),
+                    },
+                });
+            runtime.RegisterService(MakeBlobStorageProxyID(info.GroupID), runtime.Register(proxy, TActorId(), 0,
+                std::nullopt, pdisk.NodeId));
         }
     }
 
@@ -289,7 +303,7 @@ private:
 void ReplicationTest(const TString datum) {
     TTestEnv env(TBlobStorageGroupType::ErasureMirror3of4);
     const TLogoBlobID blobId(1, 1, 1, 0, datum.size(), 0);
-    std::map<ui32, std::vector<ui8>> diskToParts = {{0, {1}}, {1, {2}}, {2, {1}}, {3, {3}}, {4, {3}}, {5, {2, 3}}};
+    std::map<ui32, std::vector<ui8>> diskToParts;
     auto checkPartsInPlace = [&](auto *coro) {
         for (ui32 i = 0; i < coro->Info->GetTotalVDisksNum(); ++i) {
             auto res = coro->GetExtr(coro->Info->GetVDiskId(i), blobId);
@@ -315,6 +329,12 @@ void ReplicationTest(const TString datum) {
     };
     env.Run([&](auto *coro) {
         coro->CreateQueuesAndWaitForReady();
+        TBlobStorageGroupInfo::TOrderNums subgroup;
+        coro->Info->GetTopology().PickSubgroup(blobId.Hash(), subgroup);
+        diskToParts = {
+            {subgroup[0], {1}}, {subgroup[1], {2}}, {subgroup[2], {1}},
+            {subgroup[3], {3}}, {subgroup[4], {3}}, {subgroup[5], {2, 3}},
+        };
         for (const auto& [diskOrderNum, partIds] : diskToParts) {
             for (const ui8 partId : partIds) {
                 UNIT_ASSERT_VALUES_EQUAL(coro->Put(coro->Info->GetVDiskId(diskOrderNum), TLogoBlobID(blobId, partId),

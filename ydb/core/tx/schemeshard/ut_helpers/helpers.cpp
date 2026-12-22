@@ -97,11 +97,46 @@ namespace NSchemeShardUT_Private {
         return result;
     }
 
+    static void ConfigureRuntimeForS3Request(TTestActorRuntime& runtime, const IEventBase& request) {
+        bool usesS3 = false;
+        switch (request.Type()) {
+        case TEvSchemeShard::EvModifySchemeTransaction: {
+            const auto& record = static_cast<const TEvSchemeShard::TEvModifySchemeTransaction&>(request).Record;
+            for (const auto& tx : record.GetTransaction()) {
+                if (tx.GetBackup().HasS3Settings() || tx.GetRestore().HasS3Settings()) {
+                    usesS3 = true;
+                    break;
+                }
+            }
+            break;
+        }
+        case TEvExport::EvCreateExportRequest: {
+            const auto& record = static_cast<const TEvExport::TEvCreateExportRequest&>(request).Record;
+            usesS3 = record.GetRequest().HasExportToS3Settings();
+            break;
+        }
+        case TEvImport::EvCreateImportRequest: {
+            const auto& record = static_cast<const TEvImport::TEvCreateImportRequest&>(request).Record;
+            usesS3 = record.GetRequest().HasImportFromS3Settings();
+            break;
+        }
+        }
+
+        if (usesS3) {
+            // The S3 mock serves real HTTP on another thread. Fast simulated
+            // timers can exhaust the scheduling limit before its replies arrive.
+            // Keep this mode for subsequent waits, cancellation, and reboots.
+            runtime.SetFastSimulatedTime(false);
+        }
+    }
+
     template <typename TEvResponse, typename TEvRequest, typename TStatus>
     static ui32 ReliableProposeImpl(
         NActors::TTestActorRuntime& runtime, const TActorId& proposer,
         TEvRequest* evRequest, const TVector<TStatus>& expectedStatuses)
     {
+        ConfigureRuntimeForS3Request(runtime, *evRequest);
+
         TActorId sender = runtime.AllocateEdgeActor();
         ui64 txId = evRequest->Record.GetTxId();
         runtime.Send(new IEventHandle(proposer, sender, evRequest));
@@ -1121,6 +1156,7 @@ namespace NSchemeShardUT_Private {
     GENERIC_HELPERS(BackupBackupCollection, NKikimrSchemeOp::EOperationType::ESchemeOpBackupBackupCollection, &NKikimrSchemeOp::TModifyScheme::MutableBackupBackupCollection)
     GENERIC_HELPERS(BackupIncrementalBackupCollection, NKikimrSchemeOp::EOperationType::ESchemeOpBackupIncrementalBackupCollection, &NKikimrSchemeOp::TModifyScheme::MutableBackupIncrementalBackupCollection)
     GENERIC_HELPERS(RestoreBackupCollection, NKikimrSchemeOp::EOperationType::ESchemeOpRestoreBackupCollection, &NKikimrSchemeOp::TModifyScheme::MutableRestoreBackupCollection)
+    GENERIC_HELPERS(CreateLongIncrementalRestoreOp, NKikimrSchemeOp::EOperationType::ESchemeOpCreateLongIncrementalRestoreOp, &NKikimrSchemeOp::TModifyScheme::MutableRestoreBackupCollection)
 
     // sysview
     GENERIC_HELPERS(CreateSysView, NKikimrSchemeOp::EOperationType::ESchemeOpCreateSysView, &NKikimrSchemeOp::TModifyScheme::MutableCreateSysView)
@@ -1399,6 +1435,22 @@ namespace NSchemeShardUT_Private {
         return TestGetExport(runtime, TTestTxConfig::SchemeShard, id, dbName, expectedStatus);
     }
 
+    NKikimrExport::TListExportsResponse TestListExports(TTestActorRuntime& runtime, ui64 schemeshardId, const TString& dbName,
+            ui64 pageSize, const TString& pageToken, const TString& kind) {
+        AsyncSend(runtime, schemeshardId, new TEvExport::TEvListExportsRequest(dbName, pageSize, pageToken, kind));
+
+        TAutoPtr<IEventHandle> handle;
+        auto ev = runtime.GrabEdgeEvent<TEvExport::TEvListExportsResponse>(handle);
+        const auto& response = ev->Record.GetResponse();
+        UNIT_ASSERT_VALUES_EQUAL(response.GetStatus(), Ydb::StatusIds::SUCCESS);
+        return response;
+    }
+
+    NKikimrExport::TListExportsResponse TestListExports(TTestActorRuntime& runtime, const TString& dbName,
+            ui64 pageSize, const TString& pageToken, const TString& kind) {
+        return TestListExports(runtime, TTestTxConfig::SchemeShard, dbName, pageSize, pageToken, kind);
+    }
+
     TEvExport::TEvCancelExportRequest* CancelExportRequest(ui64 txId, const TString& dbName, ui64 exportId) {
         return new TEvExport::TEvCancelExportRequest(txId, dbName, exportId);
     }
@@ -1510,6 +1562,22 @@ namespace NSchemeShardUT_Private {
     NKikimrImport::TEvGetImportResponse TestGetImport(TTestActorRuntime& runtime, ui64 id, const TString& dbName,
             Ydb::StatusIds::StatusCode expectedStatus) {
         return TestGetImport(runtime, TTestTxConfig::SchemeShard, id, dbName, expectedStatus);
+    }
+
+    NKikimrImport::TListImportsResponse TestListImports(TTestActorRuntime& runtime, ui64 schemeshardId, const TString& dbName,
+            ui64 pageSize, const TString& pageToken, const TString& kind) {
+        AsyncSend(runtime, schemeshardId, new TEvImport::TEvListImportsRequest(dbName, pageSize, pageToken, kind));
+
+        TAutoPtr<IEventHandle> handle;
+        auto ev = runtime.GrabEdgeEvent<TEvImport::TEvListImportsResponse>(handle);
+        const auto& response = ev->Record.GetResponse();
+        UNIT_ASSERT_VALUES_EQUAL(response.GetStatus(), Ydb::StatusIds::SUCCESS);
+        return response;
+    }
+
+    NKikimrImport::TListImportsResponse TestListImports(TTestActorRuntime& runtime, const TString& dbName,
+            ui64 pageSize, const TString& pageToken, const TString& kind) {
+        return TestListImports(runtime, TTestTxConfig::SchemeShard, dbName, pageSize, pageToken, kind);
     }
 
     TEvImport::TEvCancelImportRequest* CancelImportRequest(ui64 txId, const TString& dbName, ui64 importId) {
@@ -1918,6 +1986,7 @@ namespace NSchemeShardUT_Private {
                                         (let acl '('AclByteSizeLimit (Uint64 '%lu)))
                                         (let columns '('TableColumnsLimit (Uint64 '%lu)))
                                         (let columnColumns '('ColumnTableColumnsLimit (Uint64 '%lu)))
+                                        (let tiers '('TiersLimit (Uint64 '%lu)))
                                         (let colName '('TableColumnNameLengthLimit (Uint64 '%lu)))
                                         (let keyCols '('TableKeyColumnsLimit (Uint64 '%lu)))
                                         (let indices '('TableIndicesLimit (Uint64 '%lu)))
@@ -1930,11 +1999,11 @@ namespace NSchemeShardUT_Private {
                                         (let pqPartitions '('PQPartitionsLimit (Uint64 '%lu)))
                                         (let exports '('ExportsLimit (Uint64 '%lu)))
                                         (let imports '('ImportsLimit (Uint64 '%lu)))
-                                        (let ret (AsList (UpdateRow 'SubDomains key '(depth paths child acl columns columnColumns colName keyCols indices streams shards pathShards consCopy maxPathLength extraSymbols pqPartitions exports imports))))
+                                        (let ret (AsList (UpdateRow 'SubDomains key '(depth paths child acl columns columnColumns tiers colName keyCols indices streams shards pathShards consCopy maxPathLength extraSymbols pqPartitions exports imports))))
                                         (return ret)
                                     )
                                  )", domainId, limits.MaxDepth, limits.MaxPaths, limits.MaxChildrenInDir, limits.MaxAclBytesSize,
-                               limits.MaxTableColumns, limits.MaxColumnTableColumns, limits.MaxTableColumnNameLength, limits.MaxTableKeyColumns,
+                               limits.MaxTableColumns, limits.MaxColumnTableColumns, limits.MaxTiers, limits.MaxTableColumnNameLength, limits.MaxTableKeyColumns,
                                limits.MaxTableIndices, limits.MaxTableCdcStreams,
                                limits.MaxShards, limits.MaxShardsInPath, limits.MaxConsistentCopyTargets,
                                limits.MaxPathElementLength, escapedStr.c_str(), limits.MaxPQPartitions,
@@ -2814,7 +2883,7 @@ namespace NSchemeShardUT_Private {
     // class TFakeDataReq {
     TFakeDataReq::TFakeDataReq(NActors::TTestActorRuntime &runtime, ui64 txId, const TString &table, const TString &query)
         : Runtime(runtime)
-        , Env(Alloc)
+        , Env(Alloc, /*voidWithEffects=*/true)
         , TxId(txId)
         , Table(table)
         , Query(query)
@@ -3032,6 +3101,8 @@ namespace NSchemeShardUT_Private {
                 TablePartitioningInfo.Partitioning.back().Defined = true;
                 TablePartitioningInfo.Partitioning.back().Datashard = pi.GetDatashardId();
             }
+
+            TablePartitioningInfo.Version = pathDesc.GetSelf().GetVersion().GetTablePartitionVersion();
         };
 
         TestLs(Runtime, Table, true, fnFillInfo);
@@ -3048,7 +3119,7 @@ namespace NSchemeShardUT_Private {
         // send empty result to other tx participants etc.)
         if (range.IsEmptyRange(KeyColumnTypes)) {
             partitions.push_back(TKeyDesc::TPartitionInfo(Partitioning.begin()->Datashard));
-            return std::make_shared<TPartitioning>(std::move(partitions));
+            return std::make_shared<TPartitioning>(std::move(partitions), Version);
         }
 
         TVector<TBorder>::const_iterator low = LowerBound(Partitioning.begin(), Partitioning.end(), true,
@@ -3062,14 +3133,14 @@ namespace NSchemeShardUT_Private {
             partitions.push_back(TKeyDesc::TPartitionInfo(low->Datashard));
 
             if (range.Point)
-                return std::make_shared<TPartitioning>(std::move(partitions));
+                return std::make_shared<TPartitioning>(std::move(partitions), Version);
 
             int prevComp = CompareBorders<true, true>(low->KeyTuple.GetCells(), range.To, low->Point || low->Inclusive, range.InclusiveTo, KeyColumnTypes);
             if (prevComp >= 0)
-                return std::make_shared<TPartitioning>(std::move(partitions));
+                return std::make_shared<TPartitioning>(std::move(partitions), Version);
         } while (++low != Partitioning.end());
 
-        return std::make_shared<TPartitioning>(std::move(partitions));
+        return std::make_shared<TPartitioning>(std::move(partitions), Version);
     }
 
     TEvSchemeShard::TEvModifySchemeTransaction* CombineSchemeTransactions(const TVector<TEvSchemeShard::TEvModifySchemeTransaction*>& transactions) {
@@ -3091,6 +3162,8 @@ namespace NSchemeShardUT_Private {
 
     void AsyncSend(TTestActorRuntime &runtime, ui64 targetTabletId, IEventBase *ev,
             ui32 nodeIndex, TActorId sender) {
+        ConfigureRuntimeForS3Request(runtime, *ev);
+
         if (sender == TActorId()) {
             ForwardToTablet(runtime, targetTabletId, runtime.AllocateEdgeActor(nodeIndex), ev);
         } else {
@@ -3202,7 +3275,11 @@ namespace NSchemeShardUT_Private {
 
     void UploadRow(TTestActorRuntime& runtime, const TString& tablePath, int partitionIdx, const TVector<ui32>& keyTags, const TVector<ui32>& valueTags, const TVector<TCell>& keys, const TVector<TCell>& values)
     {
-        auto tableDesc = DescribePath(runtime, tablePath, true, true);
+        UploadRow(runtime, DescribePath(runtime, tablePath, true, true), partitionIdx, keyTags, valueTags, keys, values);
+    }
+
+    void UploadRow(TTestActorRuntime& runtime, const NKikimrScheme::TEvDescribeSchemeResult& tableDesc, int partitionIdx, const TVector<ui32>& keyTags, const TVector<ui32>& valueTags, const TVector<TCell>& keys, const TVector<TCell>& values)
+    {
         const auto& tablePartitions = tableDesc.GetPathDescription().GetTablePartitions();
         UNIT_ASSERT(partitionIdx < tablePartitions.size());
         const ui64 datashardTabletId = tablePartitions[partitionIdx].GetDatashardId();

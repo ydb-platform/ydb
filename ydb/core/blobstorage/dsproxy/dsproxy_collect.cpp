@@ -25,6 +25,7 @@ class TBlobStorageGroupCollectGarbageRequest : public TBlobStorageGroupRequestAc
     const bool Hard;
     const bool Collect;
     const bool Decommission;
+    const ui64 DecommissionTabletId;
     const bool IgnoreBlock;
     const TWriteSource WriteSource;
 
@@ -133,6 +134,7 @@ class TBlobStorageGroupCollectGarbageRequest : public TBlobStorageGroupRequestAc
             Channel, Collect, CollectGeneration, CollectStep, Keep.release(), DoNotKeep.release(), Deadline, false, WriteSource,
             Hard, IgnoreBlock);
         ev->RestartCounter = counter;
+        ev->DecommissionTabletId = DecommissionTabletId;
         ev->Decommission = Decommission;
         return ev;
     }
@@ -160,6 +162,7 @@ public:
         , Hard(params.Common.Event->Hard)
         , Collect(params.Common.Event->Collect)
         , Decommission(params.Common.Event->Decommission)
+        , DecommissionTabletId(params.Common.Event->DecommissionTabletId)
         , IgnoreBlock(params.Common.Event->IgnoreBlock)
         , WriteSource(params.Common.Event->WriteSource)
         , QuorumTracker(Info.Get())
@@ -190,7 +193,12 @@ public:
         }
 
         for (const auto& vdisk : Info->GetVDisks()) {
-            SendCollectGarbageRequest(Info->GetVDiskId(vdisk.OrderNumber));
+            const auto vd = Info->GetVDiskId(vdisk.OrderNumber);
+            if (!Info->IsWriteTargetRealm(vd.FailRealm)) {
+                QuorumTracker.ExcludeDisk(vd);
+                continue;
+            }
+            SendCollectGarbageRequest(vd);
         }
 
         Become(&TBlobStorageGroupCollectGarbageRequest::StateWait);

@@ -154,7 +154,8 @@ public:
                 .IsResolved()
                 .NotDeleted()
                 .NotUnderDeleting()
-                .IsTableIndex();
+                .IsTableIndex()
+                .NotUnderOperation();
 
             if (!context.IsAllowedPrivateTables) {
                 checks.IsCommonSensePath();
@@ -196,6 +197,9 @@ public:
 
         if (tableIndexAlter.HasVectorIndexKmeansTreeDescription()) {
             newIndexData->SpecializedIndexDescription = tableIndexAlter.GetVectorIndexKmeansTreeDescription();
+        }
+        if (tableIndexAlter.HasHnswIndexDescription()) {
+            newIndexData->SpecializedIndexDescription = tableIndexAlter.GetHnswIndexDescription();
         }
 
         Y_ABORT_UNLESS(!context.SS->FindTx(OperationId));

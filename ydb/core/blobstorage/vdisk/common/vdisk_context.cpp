@@ -34,11 +34,12 @@ namespace NKikimr {
                 TReplQuoter::TPtr replPDiskWriteQuoter,
                 TReplQuoter::TPtr replNodeRequestQuoter,
                 TReplQuoter::TPtr replNodeResponseQuoter,
-                TIntrusivePtr<::NMonitoring::TDynamicCounters> vdiskSpaceReportCounters)
+                TIntrusivePtr<::NMonitoring::TDynamicCounters> vdiskSpaceReportCounters,
+                TIntrusivePtr<::NMonitoring::TDynamicCounters> vdiskExtendedCounters)
         : TBSProxyContext(vdiskCounters->GetSubgroup("subsystem", "memhull"))
         , VDiskActorId(vdiskActorId)
         , Top(std::move(top))
-        , VDiskCounters(vdiskCounters)
+        , VDiskCounters{vdiskCounters, std::move(vdiskExtendedCounters)}
         , VDiskSpaceReportCounters(std::move(vdiskSpaceReportCounters))
         , VDiskMemCounters(vdiskCounters->GetSubgroup("subsystem", "memhull"))
         , Histograms(VDiskCounters, type)
@@ -54,7 +55,6 @@ namespace NKikimr {
         , CompIndexFresh(VDiskMemCounters->GetCounter("MemTotal:CompIndexFresh"))
         , CompData(VDiskMemCounters->GetCounter("MemTotal:CompData"))
         , CompIndex(VDiskMemCounters->GetCounter("MemTotal:CompIndex"))
-        , IteratorsCache(VDiskMemCounters->GetCounter("MemTotal:IteratorsCache"))
         , Replication(VDiskMemCounters->GetCounter("MemTotal:Replication"))
         , SyncLogCache(VDiskMemCounters->GetCounter("MemTotal:SyncLogCache"))
         , ActorSystem(as)
@@ -63,10 +63,9 @@ namespace NKikimr {
         , ReplNodeRequestQuoter(std::move(replNodeRequestQuoter))
         , ReplNodeResponseQuoter(std::move(replNodeResponseQuoter))
         , CostTracker()
-        , OOSMonGroup(std::make_shared<NMonGroup::TOutOfSpaceGroup>(VDiskCounters, "subsystem", "oos"))
+        , OOSMonGroup(std::make_shared<NMonGroup::TOutOfSpaceGroup>(VDiskCounters.Regular, "subsystem", "oos"))
         , ResponseStatusMonGroup(std::make_shared<NMonGroup::TResponseStatusGroup>(VDiskCounters))
         , OutOfSpaceState(Top->GetTotalVDisksNum(), Top->GetOrderNumber(ShortSelfVDisk))
-        , CostMonGroup(vdiskCounters, "subsystem", "cost")
         , Logger(as ? ActorSystemLogger(as) : DevNullLogger())
     {
         Y_ABORT_UNLESS(!VDiskLogPrefix.empty());

@@ -12,16 +12,7 @@ namespace NKikimr {
         /////////////////////////////////////////////////////////////////////////////////////////////
         TIntrusivePtr<TBarriersDsSnapshot::TBarriersEssence> TBarriersDsSnapshot::CreateEssence(
                 const THullCtxPtr &hullCtx) const {
-            return TBarriersDsSnapshot::TBarriersEssence::Create(hullCtx, *this);
-        }
-
-        TIntrusivePtr<TBarriersDsSnapshot::TBarriersEssence> TBarriersDsSnapshot::CreateEssence(
-                const THullCtxPtr &hullCtx,
-                ui64 firstTabletId,
-                ui64 lastTabletId,
-                int debugLevel) const {
-            return TBarriersDsSnapshot::TBarriersEssence::Create(hullCtx, *this,
-                firstTabletId, lastTabletId, debugLevel);
+            return TBarriersDsSnapshot::TBarriersEssence::Create(hullCtx, MemViewSnap);
         }
 
         /////////////////////////////////////////////////////////////////////////////////////////////
@@ -30,11 +21,9 @@ namespace NKikimr {
         TBarriersDs::TBarriersDs(const TLevelIndexSettings &settings, std::shared_ptr<TRopeArena> arena)
             : TBase(settings, std::move(arena))
             , VDiskLogPrefix(settings.HullCtx->VCtx->VDiskLogPrefix)
-            , CollectByCompleteDeletionBlock(settings.HullCtx->CollectByCompleteDeletionBlock)
             , MemView(std::make_unique<TMemView>(
                 TIngressCache::Create(settings.HullCtx->VCtx->Top, settings.HullCtx->VCtx->ShortSelfVDisk),
-                settings.HullCtx->VCtx->VDiskLogPrefix,
-                settings.HullCtx->GCOnlySynced))
+                settings.HullCtx->GCOnlySynced, settings.HullCtx->DropBarriersOnTabletDeletion))
         {}
 
         TBarriersDs::TBarriersDs(
@@ -44,11 +33,9 @@ namespace NKikimr {
                 std::shared_ptr<TRopeArena> arena)
             : TBase(settings, pb, entryPointLsn, std::move(arena))
             , VDiskLogPrefix(settings.HullCtx->VCtx->VDiskLogPrefix)
-            , CollectByCompleteDeletionBlock(settings.HullCtx->CollectByCompleteDeletionBlock)
             , MemView(std::make_unique<TMemView>(
                 TIngressCache::Create(settings.HullCtx->VCtx->Top, settings.HullCtx->VCtx->ShortSelfVDisk),
-                settings.HullCtx->VCtx->VDiskLogPrefix,
-                settings.HullCtx->GCOnlySynced))
+                settings.HullCtx->GCOnlySynced, settings.HullCtx->DropBarriersOnTabletDeletion))
         {}
 
 
@@ -77,15 +64,11 @@ namespace NKikimr {
         }
 
         void TBarriersDs::MarkTabletDeleted(ui64 tabletId) {
-            if (CollectByCompleteDeletionBlock) {
-                MemView->MarkTabletDeleted(tabletId);
-            }
+            MemView->MarkTabletDeleted(tabletId);
         }
 
         void TBarriersDs::MarkTabletsDeleted(const THashSet<ui64> &tabletIds) {
-            if (CollectByCompleteDeletionBlock) {
-                MemView->MarkTabletsDeleted(tabletIds);
-            }
+            MemView->MarkTabletsDeleted(tabletIds);
         }
 
         void TBarriersDs::UpdateMemView(const TBarriersSst &sst) {
@@ -96,25 +79,29 @@ namespace NKikimr {
             }
         }
 
-        TBarriersDsSnapshot TBarriersDs::GetSnapshot(TActorSystem *as) {
-            return TBarriersDsSnapshot(TBase::GetSnapshot(as), MemView->GetSnapshot());
+        TBarriersDsSnapshot TBarriersDs::GetSnapshot(TActorSystem *) {
+            return GetIndexSnapshot();
         }
 
         TBarriersDsSnapshot TBarriersDs::GetIndexSnapshot() {
-            return TBarriersDsSnapshot(TBase::GetIndexSnapshot(), MemView->GetSnapshot());
+            return TBarriersDsSnapshot(TBase::GetIndexSnapshot(), GetMemViewSnapshot());
+        }
+
+        TMemViewSnap TBarriersDs::GetMemViewSnapshot() {
+            return MemView->GetSnapshot();
         }
 
         void TBarriersDs::BuildMemView() {
             TBase::TLevelIndexSnapshot snap = TBase::GetIndexSnapshot();
             TBase::TLevelIndexSnapshot::TForwardIterator it(Settings.HullCtx, &snap);
-            THeapIterator<TKeyBarrier, TMemRecBarrier, true> heapIt(&it);
+
             TIndexRecordMerger<TKeyBarrier, TMemRecBarrier> merger(Settings.HullCtx->VCtx->Top->GType);
             auto callback = [&] (TKeyBarrier key, auto* merger) -> bool {
                 const TMemRecBarrier& memRec = merger->GetMemRec();
                 MemView->Update(key, memRec);
                 return true;
             };
-            heapIt.Walk(TKeyBarrier::First(), &merger, callback);
+            it.Walk(TKeyBarrier::First(), &merger, callback);
         }
 
     } // NBarriers

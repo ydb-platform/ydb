@@ -22,7 +22,7 @@ public:
         , Batch(batch)
     {
         Data->MutableWriteMeta().OnStage(NEvWrite::EWriteStage::WaitFlush);
-        AFL_VERIFY(Batch.HasContainer());
+        YDB_LOG_VERIFY(Batch.HasContainer());
     }
 };
 
@@ -34,9 +34,11 @@ private:
     const std::vector<TWriteUnit> WriteUnits;
     const NOlap::TWritingContext Context;
     std::optional<std::vector<NArrow::TSerializedBatch>> BuildSlices();
+    void ReplyError(const TString& message, const bool isInternal);
 
 protected:
     virtual void DoExecute(const std::shared_ptr<ITask>& taskPtr) override;
+    virtual void DoOnCannotExecute(const TString& reason) override;
 
 public:
     virtual TString GetTaskClassIdentifier() const override {
@@ -51,7 +53,7 @@ public:
         , WriteUnits(std::move(writeUnits))
         , Context(context)
     {
-        AFL_VERIFY(WriteUnits.size());
+        YDB_LOG_VERIFY(WriteUnits.size());
         for (auto&& i : WriteUnits) {
             i.GetData()->MutableWriteMeta().OnStage(NEvWrite::EWriteStage::PackSlicesConstruction);
         }

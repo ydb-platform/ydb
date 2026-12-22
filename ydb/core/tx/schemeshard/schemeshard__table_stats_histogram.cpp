@@ -1,4 +1,5 @@
 #include "schemeshard_impl.h"
+#include "index/index_build_info.h"
 
 #include <ydb/core/base/appdata.h>
 #include <ydb/core/protos/table_stats.pb.h>
@@ -167,13 +168,16 @@ const char* ToString(ESplitReason splitReason) {
 
 class TTxPartitionHistogram: public NTabletFlatExecutor::TTransactionBase<TSchemeShard> {
     TEvDataShard::TEvGetTableStatsResult::TPtr Ev;
+    const TIndexBuildId HnswBuildId;
 
     TSideEffects SplitOpSideEffects;
 
 public:
-    explicit TTxPartitionHistogram(TSelf* self, TEvDataShard::TEvGetTableStatsResult::TPtr& ev)
+    TTxPartitionHistogram(TSelf* self, TEvDataShard::TEvGetTableStatsResult::TPtr& ev, TIndexBuildId hnswBuildId)
         : TBase(self)
         , Ev(ev)
+        , HnswBuildId(hnswBuildId)
+        , DemandTracking(AppData()->FeatureFlags.GetEnableSplitMergeDemandTracking())
     {
     }
 
@@ -186,12 +190,22 @@ public:
     bool Execute(TTransactionContext& txc, const TActorContext& ctx) override;
     void Complete(const TActorContext& ctx) override;
 
+private:
+    bool RecordHnswBuildStatus();
+
+    // Tx-level snapshot of the EnableSplitMergeDemandTracking feature flag.
+    const bool DemandTracking;
+
 }; // TTxStorePartitionStats
 
 
 void TSchemeShard::Handle(TEvDataShard::TEvGetTableStatsResult::TPtr& ev, const TActorContext& ctx) {
     auto* msg = ev->Get();
     const auto& rec = msg->Record;
+    const auto* buildId = HnswProbeAliases.FindPtr(ev->Recipient);
+    if (!buildId && (rec.HasHnswIndexBuildId() || rec.HasHnswProbeRound())) {
+        return;
+    }
 
     TabletCounters->Percentile()[COUNTER_GET_TABLE_STATS_RESULT_ARENA_SPACE_USED].IncrementFor(msg->Arena->Get()->SpaceUsed());
 
@@ -209,7 +223,7 @@ void TSchemeShard::Handle(TEvDataShard::TEvGetTableStatsResult::TPtr& ev, const 
         {"schemeshard", TabletID()},
     );
 
-    Execute(new TTxPartitionHistogram(this, ev), ctx);
+    Execute(new TTxPartitionHistogram(this, ev, buildId ? *buildId : InvalidIndexBuildId), ctx);
 }
 
 
@@ -222,7 +236,8 @@ TSmallVec<NScheme::TTypeInfo> GetKeyColumnTypes(const TTableInfo& tableInfo) {
 }
 
 THolder<TEvSchemeShard::TEvModifySchemeTransaction> SplitRequest(
-    TSchemeShard* ss, TTxId& txId, const TPathId& pathId, TTabletId datashardId, const TString& keyBuff)
+    TSchemeShard* ss, TTxId& txId, const TPathId& pathId, TTabletId datashardId, const TString& keyBuff,
+    bool loadSplitLineage)
 {
     auto request = MakeHolder<TEvSchemeShard::TEvModifySchemeTransaction>(ui64(txId), ui64(ss->SelfTabletId()));
     auto& record = request->Record;
@@ -242,12 +257,47 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> SplitRequest(
 
     split.AddSourceTabletId(ui64(datashardId));
     split.AddSplitBoundary()->SetSerializedKeyPrefix(keyBuff);
+    // Travels with the op (persisted in TxInFlightV2 with the tx state) so ApplySplitMerge,
+    // run at op completion, knows whether to deepen the by-load split lineage -- no fire-time stamping.
+    split.SetLoadSplitLineage(loadSplitLineage);
 
     return request;
 }
 
+bool TTxPartitionHistogram::RecordHnswBuildStatus() {
+    const auto* build = Self->IndexBuilds.FindPtr(HnswBuildId);
+    if (!build) {
+        return false;
+    }
+    auto& buildInfo = **build;
+    const auto& rec = Ev->Get()->Record;
+    const bool legacy = !rec.HasHnswIndexBuildId() && !rec.HasHnswProbeRound();
+    if (buildInfo.HnswProbeReplyTo != Ev->Recipient
+            || (!legacy && (rec.GetHnswIndexBuildId() != ui64(HnswBuildId) || rec.GetHnswProbeRound() != buildInfo.HnswProbeRound))
+            || rec.GetFollowerId() || !buildInfo.HnswProbeTablets.contains(rec.GetDatashardId())
+            || buildInfo.HnswPostingPathId != TPathId(rec.GetTableOwnerId(), rec.GetTableLocalId())) {
+        return false;
+    }
+
+    auto& status = buildInfo.HnswBuildStatuses[rec.GetDatashardId()];
+    // Legacy tablets omit the shard state until their first statistics refresh.
+    status.ShardReady = rec.GetShardState() == NKikimrTxDataShard::Ready || (legacy && !rec.HasShardState());
+    status.StatisticsReady = legacy || rec.GetHnswStatisticsDisabled() || (rec.GetFullStatsReady() && rec.GetHnswStatsFresh());
+    status.Building = rec.GetHnswBuildInProgress();
+    status.Finished = rec.HasHnswBuildFinished() ? rec.GetHnswBuildFinished() : !status.Building;
+    status.Released = !rec.HasHnswBuildReleased() || rec.GetHnswBuildReleased();
+    status.FallbackReason = legacy ? "DataShard does not support coordinated HNSW construction" : rec.GetHnswFallbackReason();
+    return status.ShardReady && (legacy || rec.GetHnswStatsFresh());
+}
+
 bool TTxPartitionHistogram::Execute(TTransactionContext& txc, const TActorContext& ctx) {
     const auto& rec = Ev->Get()->Record;
+
+    // Record the reply in the transaction that admits its split. Before the coordinator
+    // can advance, any accepted split is visible in the table's in-flight operations.
+    if (HnswBuildId != InvalidIndexBuildId && !RecordHnswBuildStatus()) {
+        return true;
+    }
 
     // NOTE: EvGetTableStatsResult must contain data for split-by-size or split-by-load decisions.
     //
@@ -270,6 +320,11 @@ bool TTxPartitionHistogram::Execute(TTransactionContext& txc, const TActorContex
         ? TPathId(TOwnerId(rec.GetTableOwnerId()), TLocalPathId(rec.GetTableLocalId()))
         : Self->MakeLocalId(TLocalPathId(rec.GetTableLocalId()));
 
+    // The histogram may have been requested before the schema fence was installed.
+    if (Self->IsDatabaseFreezeBlocking(tableId)) {
+        return true;
+    }
+
     // Save CPU resources when potential split will certainly be immediately rejected by Self->IgniteOperation()
     TString inflightLimitErrStr;
     if (!Self->CheckInFlightLimit(TTxState::ETxType::TxSplitTablePartition, inflightLimitErrStr)) {
@@ -283,6 +338,17 @@ bool TTxPartitionHistogram::Execute(TTransactionContext& txc, const TActorContex
             {"keyAccessBucketCount", rec.GetTableStats().GetKeyAccessSample().GetBuckets().size()},
             {"schemeshard", Self->TabletID()},
         );
+        // Slot limit exhausted at the histogram stage too: this partition is a deferred split
+        // candidate (histogram data only drives splits, so the direction is known here) --
+        // record it for the fair scheduler (resolve its shard/table locally first).
+        Self->NoteSplitMergeDeferral();
+        if (DemandTracking) {
+            const auto shardIt = Self->TabletIdToShardIdx.find(datashardId);
+            if (auto* table = Self->Tables.FindPtr(tableId); table && shardIt != Self->TabletIdToShardIdx.end()) {
+                Self->RecordSplitDeferral(tableId, **table, shardIt->second,
+                    TPartitionSplitMergeState::EDeferralReason::InFlightLimit, ctx.Now(), DemandTracking);
+            }
+        }
         return true;
     }
 
@@ -351,14 +417,15 @@ bool TTxPartitionHistogram::Execute(TTransactionContext& txc, const TActorContex
 
     // The second priority is split-by-load
     if ((splitReason == ESplitReason::NO_SPLIT) && trySplitByLoad) {
-        // NOTE: When considering split-by-load, prefer using the current CPU usage
-        //       from the EvGetTableStatsResult message. It is the most recent
-        //       and the most accurate. However, it may not be present in some cases.
-        //       If this happens, use the cached CPU usage, which is reported
-        //       by the leader though the EvPeriodicTableStats messages.
-        ui64 currentCpuUsage = rec.GetTabletMetrics().GetCPU();
-
-        if (!(rec.GetTabletMetrics().HasCPU())) {
+        // Prefer keyed CPU from the most recent response. Older datashards do
+        // not report it, so preserve the previous fallback to their total CPU.
+        // If neither is present, use the cached split CPU from periodic stats.
+        ui64 currentCpuUsage = 0;
+        if (rec.GetTableStats().HasCPUWithKeys()) {
+            currentCpuUsage = rec.GetTableStats().GetCPUWithKeys();
+        } else if (rec.GetTabletMetrics().HasCPU()) {
+            currentCpuUsage = rec.GetTabletMetrics().GetCPU();
+        } else {
             const auto* stats = tableInfo->GetStats().PartitionStats.FindPtr(shardIdx);
 
             if (!stats) {
@@ -372,7 +439,7 @@ bool TTxPartitionHistogram::Execute(TTransactionContext& txc, const TActorContex
                 return true;
             }
 
-            currentCpuUsage = stats->GetCurrentRawCpuUsage();
+            currentCpuUsage = stats->GetSplitCpuUsage();
         }
 
         if (tableInfo->CheckSplitByLoad(
@@ -446,7 +513,8 @@ bool TTxPartitionHistogram::Execute(TTransactionContext& txc, const TActorContex
         return true;
     }
 
-    auto request = SplitRequest(Self, txId, tableId, datashardId, splitKey.GetBuffer());
+    auto request = SplitRequest(Self, txId, tableId, datashardId, splitKey.GetBuffer(),
+        /* loadSplitLineage */ splitReason == ESplitReason::SPLIT_BY_LOAD);
 
     YDB_LOG_NOTICE_CTX(ctx, "TTxPartitionHistogram Propose",
         {"datashard", datashardId},
@@ -463,6 +531,25 @@ bool TTxPartitionHistogram::Execute(TTransactionContext& txc, const TActorContex
 
     dbChanges.Apply(Self, txc, ctx);
     SplitOpSideEffects.ApplyOnExecute(Self, txc, ctx);
+
+    // Only clear the deferred state when the op actually ignited; on rejection the
+    // recorded demand must survive so the shard keeps its fair-scheduling turn.
+    const bool ignited = response
+        && (response->IsAccepted() || response->IsDone() || response->IsConditionalAccepted());
+    if (!ignited) {
+        YDB_LOG_NOTICE_CTX(ctx, "Histogram split propose rejected; deferred state kept",
+            {"status", response ? NKikimrScheme::EStatus_Name(response->Record.GetStatus()) : TString("unknown")},
+            {"reason", response ? response->Record.GetReason() : TString()},
+        );
+        return true;
+    }
+
+    if (DemandTracking) {
+        // The shard got a slot: drop it from the deferred set and reset its stuck counters.
+        // The by-load reason is NOT stamped here -- it travels with the op
+        // (TTxState::LoadSplitLineage, persisted in TxInFlightV2) and is applied at op completion.
+        Self->RecordSplitApplied(tableId, *tableInfo, shardIdx, ctx.Now());
+    }
 
     return true;
 }

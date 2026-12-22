@@ -1,10 +1,11 @@
 #include "distconf.h"
 #include "distconf_statestorage_config_generator.h"
 
+#include <ydb/core/blobstorage/base/pdisk_filter.h>
+#include <ydb/core/blobstorage/base/storage_pool_pile_override.h>
 #include <ydb/core/mind/bscontroller/group_geometry_info.h>
 #include <ydb/library/yaml_config/yaml_config_helpers.h>
 #include <ydb/library/yaml_json/yaml_to_json.h>
-#include <library/cpp/streams/zstd/zstd.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT BS_NODE
 
@@ -16,6 +17,11 @@ namespace NKikimr::NStorage {
             return "self-management is not enabled";
         }
         const auto& smConfig = config->GetSelfManagementConfig();
+        if (Cfg->BridgeConfig && std::ranges::none_of(Cfg->BridgeConfig->GetPiles(), [](const auto& pile) {
+                return pile.GetType() == NKikimrBridge::REGULAR;
+            })) {
+            return "a new bridged cluster requires a REGULAR pile for its initial primary";
+        }
 
         const bool noStaticGroup = !config->HasBlobStorageConfig() || // either no BlobStorageConfig section at all
             !config->GetBlobStorageConfig().HasServiceSet() || // or no ServiceSet in there
@@ -63,9 +69,13 @@ namespace NKikimr::NStorage {
 
                     const auto& piles = bridge->GetPiles();
                     for (int i = 0; i < piles.size(); ++i) {
+                        if (piles.Get(i).GetType() == NKikimrBridge::BACKUP) {
+                            continue; // provision-pile allocates its static group part
+                        }
                         prefix << "pile# " << i << ' ';
-                        allocateGroup(TBridgePileId::FromPileIndex(i), bridgeProxyGroupId);
-                        auto *pile = group->MutableBridgeGroupState()->AddPile();
+                        const auto pileId = TBridgePileId::FromPileIndex(i);
+                        allocateGroup(pileId, bridgeProxyGroupId);
+                        auto *pile = NBridge::AddGroupPile(group->MutableBridgeGroupState(), pileId);
                         groupId.CopyToProto(pile, &NKikimrBridge::TGroupState::TPile::SetGroupId);
                         pile->SetGroupGeneration(1);
                         pile->SetStage(NKikimrBridge::TGroupState::SYNCED);
@@ -97,26 +107,6 @@ namespace NKikimr::NStorage {
 
         if (const auto& error = UpdateConfigComposite(*config, Cfg->StartupConfigYaml, std::nullopt)) {
             return TStringBuilder() << "failed to update config yaml: " << *error;
-        }
-
-        if (Cfg->StartupStorageYaml) {
-            ui64 storageVersion = 0;
-            try {
-                storageVersion = NYamlConfig::GetStorageMetadata(*Cfg->StartupStorageYaml).Version.value_or(0);
-            } catch (const std::exception& ex) {
-                return TStringBuilder() << "failed to parse initial storage YAML: " << ex.what();
-            }
-            if (storageVersion) {
-                return TStringBuilder() << "initial storage config version must be zero";
-            }
-
-            TString s;
-            if (TStringOutput output(s); true) {
-                TZstdCompress zstd(&output);
-                zstd << *Cfg->StartupStorageYaml;
-            }
-            config->SetCompressedStorageYaml(s);
-            config->SetExpectedStorageYamlVersion(storageVersion + 1);
         }
 
         if (Cfg->DomainsConfig && Cfg->DomainsConfig->StateStorageSize() == 1) { // the StateStorage config is already defined explicitly, just migrate it
@@ -232,7 +222,21 @@ namespace NKikimr::NStorage {
 
         auto& config = *params.Config;
         const auto& replacedDisks = params.ReplacedDisks;
-        const auto& selfManagementConfig = config.GetSelfManagementConfig();
+        auto selfManagementConfig = config.GetSelfManagementConfig();
+        const auto pileRegistry = GetConfigPileRegistry(config);
+        if (params.BridgePileId && pileRegistry && params.BridgePileId.GetPileIndex() < pileRegistry->PilesSize()) {
+            const auto& pileName = pileRegistry->GetPiles(params.BridgePileId.GetPileIndex()).GetName();
+            if (const auto *rule = FindStoragePoolPileOverride(config.GetBlobStorageConfig(), pileName, std::nullopt)) {
+                ApplyStoragePoolPileOverride(selfManagementConfig, *rule);
+                if (rule->HasErasureSpecies()) {
+                    TBlobStorageGroupType::EErasureSpecies species;
+                    if (!TBlobStorageGroupType::ParseErasureName(species, rule->GetErasureSpecies())) {
+                        throw TExConfigError() << "invalid static group pile override ErasureSpecies";
+                    }
+                    params.GroupType = TBlobStorageGroupType(species);
+                }
+            }
+        }
         const auto& selfHealAllowedNodes = selfManagementConfig.GetStaticGroupSelfHealAllowedNodes();
         NKikimrConfig::TBlobStorageConfig *bsConfig = config.MutableBlobStorageConfig();
         if (params.Reassignments) {
@@ -287,13 +291,17 @@ namespace NKikimr::NStorage {
             }
         };
 
-        auto checkMatch = [&](NKikimrBlobStorage::EPDiskType type, bool sharedWithOs, bool readCentric, ui64 kind) {
+        auto checkMatch = [&](ui32 nodeId, NKikimrBlobStorage::EPDiskType type, bool sharedWithOs, bool readCentric, ui64 kind) {
             if (selfManagementConfig.HasPDiskType() && type == selfManagementConfig.GetPDiskType()) {
                 return true;
             }
             for (const auto& pdiskFilter : selfManagementConfig.GetPDiskFilter()) {
                 bool m = true;
                 for (const auto& p : pdiskFilter.GetProperty()) {
+                    if (HasUnknownPDiskFilterFields(p)) {
+                        m = false;
+                        break;
+                    }
                     bool pMatch = false;
                     switch (p.GetPropertyCase()) {
                         case NKikimrBlobStorage::TPDiskFilter::TRequiredProperty::kType:
@@ -308,6 +316,14 @@ namespace NKikimr::NStorage {
                         case NKikimrBlobStorage::TPDiskFilter::TRequiredProperty::kKind:
                             pMatch = p.GetKind() == kind;
                             break;
+                        case NKikimrBlobStorage::TPDiskFilter::TRequiredProperty::kLocation: {
+                            if (!IsValidPDiskFilterLocation(p.GetLocation())) {
+                                throw TExConfigError() << "Location requires current string fields";
+                            }
+                            const auto it = nodeLocations.find(nodeId);
+                            pMatch = it != nodeLocations.end() && MatchPDiskLocation(it->second, TNodeLocation(p.GetLocation()));
+                            break;
+                        }
                         case NKikimrBlobStorage::TPDiskFilter::TRequiredProperty::PROPERTY_NOT_SET:
                             throw TExConfigError() << "invalid TPDiskFilter record";
                     }
@@ -353,7 +369,7 @@ namespace NKikimr::NStorage {
                 auto& maxId = maxPDiskId[pdiskId.NodeId];
                 maxId = Max(maxId, pdiskId.PDiskId);
 
-                if (!checkMatch(pdisk.GetType(), pdisk.GetSharedWithOs(), pdisk.GetReadCentric(), pdisk.GetKind())) {
+                if (!checkMatch(pdiskId.NodeId, pdisk.GetType(), pdisk.GetSharedWithOs(), pdisk.GetReadCentric(), pdisk.GetKind())) {
                     continue;
                 }
 
@@ -425,6 +441,9 @@ namespace NKikimr::NStorage {
 
             for (const auto& group : ss.GetGroups()) {
                 if (TGroupId::FromProto(&group, &NKikimrBlobStorage::TGroupInfo::GetGroupID) == params.GroupId) {
+                    if (group.GetErasureSpecies() != params.GroupType.GetErasure()) {
+                        throw TExConfigError() << "can't change erasure of existing static group";
+                    }
                     existingGroup = true;
                     groupGeneration = group.GetGroupGeneration();
                     generation.emplace(group.GetGroupGeneration());
@@ -519,6 +538,28 @@ namespace NKikimr::NStorage {
             maxVSlotId[vslot.PDiskId] = Max(maxVSlotId[vslot.PDiskId], vslot.VSlotId.VSlotId);
         }
 
+        // static VDisks take slot ids below the ones BSC allocates from (its PDisks start with NextVSlotId of 1000), as
+        // BSC (of older versions) doesn't check VSlots of static VDisks, and VSlots of BSC being deleted are not even
+        // listed in base config; ids of the destroyed static VDisks are kept until they are slain; when static ids have
+        // already reached BSC's range, new ones go above every VSlot listed
+        static constexpr ui32 MinBscVSlotId = 1000;
+        THashMap<TPDiskId, ui32> maxStaticVSlotId;
+        if (bsConfig->HasServiceSet()) {
+            for (const auto& vdisk : bsConfig->GetServiceSet().GetVDisks()) {
+                const auto& location = vdisk.GetVDiskLocation();
+                auto& maxId = maxStaticVSlotId[TPDiskId(location.GetNodeID(), location.GetPDiskID())];
+                maxId = Max(maxId, location.GetVDiskSlotID());
+            }
+        }
+        auto allocateVSlotId = [&](TPDiskId pdiskId) {
+            ui32& id = maxStaticVSlotId[pdiskId];
+            if (++id >= MinBscVSlotId) {
+                id = Max(id, maxVSlotId[pdiskId] + 1);
+            }
+            maxVSlotId[pdiskId] = Max(maxVSlotId[pdiskId], id);
+            return id;
+        };
+
         // build PDisk locator map (nodeId:path -> pdiskId)
         THashSet<std::tuple<ui32, TString>> pdiskLocations;
         for (const auto& [pdiskId, item] : pdisks) {
@@ -531,7 +572,7 @@ namespace NKikimr::NStorage {
             if (pdiskLocations.contains(std::make_tuple(nodeId, drive.GetPath()))) {
                 return;
             }
-            if (checkMatch(drive.GetType(), drive.GetSharedWithOs(), drive.GetReadCentric(), drive.GetKind())) {
+            if (checkMatch(nodeId, drive.GetType(), drive.GetSharedWithOs(), drive.GetReadCentric(), drive.GetKind())) {
                 const TPDiskId pdiskId(nodeId, ++maxPDiskId[nodeId]);
                 if (const auto [it, inserted] = pdisks.try_emplace(pdiskId); inserted) {
                     TPDiskInfo& pdiskInfo = it->second;
@@ -586,7 +627,7 @@ namespace NKikimr::NStorage {
             pdiskState.ExpectedSlotCount = expectedSlotCount;
             pdiskState.SlotSizeInUnits = settings.SlotSizeInUnits;
             pdiskState.SlotSizeInBytes = settings.SlotSizeInBytes;
-            pdiskState.BridgePileId = ResolveNodePileId(pdiskState.Location);
+            pdiskState.BridgePileId = ResolveNodePileId(pileRegistry, pdiskState.Location).value_or(TBridgePileId());
             pdiskState.Usable = pdiskState.Usable && nodeAllowFilter;
             if (!nodeAllowFilter) {
                 pdiskState.WhyUnusable += 'H'; // node is not in the self-heal allow-list
@@ -604,7 +645,7 @@ namespace NKikimr::NStorage {
         request.ExistingGroup = existingGroup;
         request.TryToRelocateLocallyFirst = params.TryToRelocateBrokenDisksLocallyFirst;
         request.IgnoreGroupLayoutChecks = params.LayoutPolicy.AllowsRelaxedPlacement();
-        request.BridgePileId = params.BridgePileId;
+        request.PileScope = NBridge::GetPlacementPileId(params.BridgePileId, BridgeInfo.get());
 
         NBsController::TGroupGeometryInfo geometry(params.GroupType.GetErasure(), selfManagementConfig.GetGeometry());
         const NBsController::TGroupMapper::TOptions options{
@@ -656,11 +697,15 @@ namespace NKikimr::NStorage {
                 break;
             }
         }
+        TVector<std::optional<NKikimrBlobStorage::TDataCenterState::EState>> realmStates;
         if (!sGroup) {
             sGroup = sSet->AddGroups();
             params.GroupId.CopyToProto(sGroup, &NKikimrBlobStorage::TGroupInfo::SetGroupID);
             sGroup->SetErasureSpecies(params.GroupType.GetErasure());
         } else {
+            for (const auto& realm : sGroup->GetRings()) {
+                realmStates.push_back(realm.HasState() ? std::optional(realm.GetState()) : std::nullopt);
+            }
             sGroup->ClearRings();
         }
         sGroup->SetGroupGeneration(params.GroupGeneration);
@@ -721,6 +766,9 @@ namespace NKikimr::NStorage {
         NBsController::TGroupMapper::Traverse(groupDefinition, [&](TVDiskIdShort vdiskId, TPDiskId pdiskId) {
             if (!sRealm || vdiskId.FailRealm != prev.FailRealm) {
                 sRealm = sGroup->AddRings();
+                if (vdiskId.FailRealm < realmStates.size() && realmStates[vdiskId.FailRealm]) {
+                    sRealm->SetState(*realmStates[vdiskId.FailRealm]);
+                }
                 sDomain = nullptr;
             }
             if (!sDomain || vdiskId.FailDomain != prev.FailDomain) {
@@ -742,7 +790,7 @@ namespace NKikimr::NStorage {
             } else {
                 sLoc->SetNodeID(pdiskId.NodeId);
                 sLoc->SetPDiskID(pdiskId.PDiskId);
-                sLoc->SetVDiskSlotID(++maxVSlotId[pdiskId]); // keep VDiskSlotID for unchanged items
+                sLoc->SetVDiskSlotID(allocateVSlotId(pdiskId)); // keep VDiskSlotID for unchanged items
                 sLoc->SetPDiskGuid(pdisk.GetPDiskGuid());
 
                 auto *sDisk = sSet->AddVDisks();
@@ -797,12 +845,18 @@ namespace NKikimr::NStorage {
         }
         std::map<TBridgePileId, THashMap<TString, std::vector<std::tuple<ui32, TNodeLocation>>>> nodes;
         bool goodConfig = true;
+        // piles are taken into account only when the config is bridged one
+        const auto pileRegistry = baseConfig.HasClusterState() ? GetConfigPileRegistry(baseConfig) : std::nullopt;
         for (const auto& node : baseConfig.GetAllNodes()) {
             if (!nodesToUse.empty() && !nodesToUse.contains(node.GetNodeId())) {
                 continue;
             }
             TNodeLocation location(node.GetLocation());
-            TBridgePileId pileId = ResolveNodePileId(location);
+            TBridgePileId pileId = ResolveNodePileId(pileRegistry, location).value_or(TBridgePileId());
+            if (pileId && NBridge::GetPileState(baseConfig.GetClusterState(), pileId) ==
+                    NKikimrBridge::TClusterState::INACTIVE) {
+                continue; // INACTIVE pile has no state storage replicas
+            }
             nodes[pileId][location.GetDataCenterId()].emplace_back(node.GetNodeId(), location);
         }
         for (auto& [pileId, nodesByDataCenter] : nodes) {

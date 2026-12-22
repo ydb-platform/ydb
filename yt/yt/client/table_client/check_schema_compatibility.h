@@ -16,6 +16,7 @@ struct TTableSchemaCompatibilityOptions
     bool ForbidExtraComputedColumns = true;
     bool IgnoreStableNamesDifference = false;
     bool AllowTimestampColumns = false;
+    bool AllowKeyColumnAppend = false;
 };
 
 // Validates that values from table with inputSchema also match outputSchema.

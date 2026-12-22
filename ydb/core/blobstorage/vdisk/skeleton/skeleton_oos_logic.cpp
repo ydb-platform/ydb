@@ -279,7 +279,7 @@ namespace NKikimr {
     }
 
     bool TOutOfSpaceLogic::Allow(const TActorContext& /*ctx*/, TEvLocalSyncData::TPtr &ev) const {
-        const ESpaceColor color = GetSpaceColor();
+        const ESpaceColor color = VCtx->GetOutOfSpaceState().GetLocalColor();
         auto &stat = Stat->Lookup(TStat::LocalSyncData, color).HandleMsg(ev->Get()->ByteSize());
         return stat.Pass(DefaultAllow(color));
     }

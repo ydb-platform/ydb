@@ -136,6 +136,8 @@ ISubConsumerClientPtr CreateSubConsumerClient(
     const NYPath::TRichYPath& consumerPath,
     const NYPath::TRichYPath& queuePath);
 
+void ValidateConsumerSchema(const NTableClient::TTableSchema& schema);
+
 const NTableClient::TTableSchemaPtr& GetConsumerSchema();
 const NTableClient::TTableSchemaPtr& GetMultiConsumerSchema();
 

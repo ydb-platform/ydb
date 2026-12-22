@@ -376,6 +376,7 @@ namespace NKikimr {
                         break;
                     case NKikimrProto::DEADLINE:
                         ++Stat.VDiskRespDEADLINE;
+                        HasTransientErrors = true;
                         break;
                     case NKikimrProto::TRYLATER:
                     case NKikimrProto::TRYLATER_TIME:

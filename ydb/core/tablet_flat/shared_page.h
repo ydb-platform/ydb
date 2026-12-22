@@ -21,6 +21,7 @@ enum EPageState {
     PageStateRequested,
     PageStateRequestedAsync,
     PageStatePending,
+    PageStatePendingWalk,
     PageStateEvicted,
 };
 
@@ -28,7 +29,9 @@ struct TPage
     : public TSharedPageHandle
     , public TIntrusiveListItem<TPage>
 {
-    ui32 State : 4 = PageStateNo;
+    // Note: 16-bit types on purpose, MSVC packs bit-fields by declared type size
+    ui16 State : 4 = PageStateNo;
+    ui16 BodyAccountedAsMetadata : 1 = 0;
     ECacheMode CacheMode : 2 = ECacheMode::Regular;
 
     ES3FIFOPageLocation Location : 4 = ES3FIFOPageLocation::None;
@@ -49,12 +52,17 @@ struct TPage
         , Collection(collection)
     {}
 
+    bool IsPending() const {
+        return State == PageStatePending || State == PageStatePendingWalk;
+    }
+
     bool HasMissingBody() const {
         switch (State) {
             case PageStateNo:
             case PageStateRequested:
             case PageStateRequestedAsync:
             case PageStatePending:
+            case PageStatePendingWalk:
                 return true;
 
             default:

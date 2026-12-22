@@ -1,6 +1,5 @@
 #pragma once
 
-#include "flat_sausagecache.h"
 #include "flat_sausage_packet.h"
 #include "flat_sausage_writer.h"
 #include "flat_sausage_solid.h"
@@ -11,6 +10,12 @@ namespace NKikimr {
 namespace NTabletFlatExecutor {
 namespace NWriter {
 
+    struct TWrittenPageCollection : TMoveOnly {
+        TIntrusiveConstPtr<NPageCollection::IPageCollection> PageCollection;
+        TVector<NPageCollection::TLoadedPage> RegularPages;
+        TVector<NPageCollection::TLoadedPage> StickyPages;
+    };
+
     class TBlocks {
     public:
         using ECache = NTable::NPage::ECache;
@@ -19,25 +24,28 @@ namespace NWriter {
         using TPageId = NTable::NPage::TPageId;
         using TPageOffset = NTable::NPage::TPageOffset;
         using TPageLocation = NTable::NPage::TPageLocation;
-        using TPageCollection = TPrivatePageCache::TPageCollection;
 
-        struct TResult : TMoveOnly {
-            TIntrusiveConstPtr<NPageCollection::IPageCollection> PageCollection;
-            TVector<NPageCollection::TLoadedPage> RegularPages;
-            TVector<NPageCollection::TLoadedPage> StickyPages;
-        };
+        using TResult = TWrittenPageCollection;
 
-        TBlocks(ICone *cone, ui8 channel, ECache cache, ECacheMode cacheMode, ui32 block, bool stickyFlatIndex, bool isOuter = false, bool v2Only = false)
+        TBlocks(
+                ICone* cone,
+                ui8 channel,
+                ui8 pageTableChannel,
+                ECache cache,
+                ECacheMode cacheMode,
+                ui32 block,
+                bool stickyFlatIndex,
+                bool isOuter,
+                bool v2Only)
             : Cone(cone)
-            , Channel(channel)
+            , PageTableChannel(pageTableChannel)
             , Cache(cache)
             , CacheMode(cacheMode)
             , StickyFlatIndex(stickyFlatIndex)
             , IsOuter(isOuter)
             , V2OnlyMode(v2Only && !isOuter)
-            , Writer(Cone->CookieRange(1), Channel, block, V2OnlyMode)
-        {
-        }
+            , Writer(Cone->CookieRange(ICone::RawCookieRange), channel, block, V2OnlyMode)
+        {}
 
         explicit operator bool() const noexcept
         {
@@ -53,12 +61,15 @@ namespace NWriter {
                     Cone->Put(std::move(glob));
                 }
 
-                auto largeGlobId = CutToChunks(meta);
+                // Use Raw for redirected metadata so multiple tiers can share the descriptor channel without exhausting Pack.
+                const ui32 cookieRange = PageTableChannel == Writer.Channel ? ICone::PackCookieRange : ICone::RawCookieRange;
+                const NPageCollection::TPageCollectionId id(
+                    Cone->Put(cookieRange, PageTableChannel, meta, Writer.MaxBlobSize), Writer.DataGroup());
 
                 if (IsOuter) {
-                    Result.PageCollection = MakeIntrusiveConst<NPageCollection::TOuterPageCollection>(largeGlobId, std::move(meta));
+                    Result.PageCollection = MakeIntrusiveConst<NPageCollection::TOuterPageCollection>(id, std::move(meta));
                 } else {
-                    Result.PageCollection = MakeIntrusiveConst<NPageCollection::TPageCollection>(largeGlobId, std::move(meta));
+                    Result.PageCollection = MakeIntrusiveConst<NPageCollection::TPageCollection>(id, std::move(meta));
                 }
             }
 
@@ -122,14 +133,8 @@ namespace NWriter {
         }
 
     private:
-        NPageCollection::TLargeGlobId CutToChunks(TArrayRef<const char> body)
-        {
-            return Cone->Put(0, Channel, body, Writer.MaxBlobSize);
-        }
-
-    private:
         ICone * const Cone = nullptr;
-        const ui8 Channel = Max<ui8>();
+        const ui8 PageTableChannel;
         const ECache Cache = ECache::None;
         const ECacheMode CacheMode = ECacheMode::Regular;
         const bool StickyFlatIndex;

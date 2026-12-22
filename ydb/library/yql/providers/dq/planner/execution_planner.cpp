@@ -116,6 +116,9 @@ namespace NYql::NDqs {
         _MaxDataSizePerJob = 0;
     }
 
+    // Returns false if a source in this physical graph explicitly disallows fallback.
+    // Sinks and providers without DQ integration are not checked.
+    // A positive result does not establish whole-query fallback support.
     bool TDqsExecutionPlanner::CanFallback() {
         THashSet<TString> sources;
         bool flag = true;
@@ -578,7 +581,7 @@ namespace NYql::NDqs {
 
         StagePrograms.clear();
 
-        TScopedAlloc alloc(__LOCATION__, NKikimr::TAlignedPagePoolCounters(), FunctionRegistry->SupportsSizedAllocators());
+        TScopedAlloc alloc(__LOCATION__);
         TTypeEnvironment typeEnv(alloc);
         TVector<NNodes::TExprBase> fakeReads;
         NCommon::TMkqlCommonCallableCompiler compiler;

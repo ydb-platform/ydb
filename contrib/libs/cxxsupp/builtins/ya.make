@@ -12,9 +12,9 @@ LICENSE(
 
 LICENSE_TEXTS(.yandex_meta/licenses.list.txt)
 
-VERSION(23.1.1)
+VERSION(23.1.2)
 
-ORIGINAL_SOURCE(https://github.com/llvm/llvm-project/archive/llvmorg-23.1.1.tar.gz)
+ORIGINAL_SOURCE(https://github.com/llvm/llvm-project/archive/llvmorg-23.1.2.tar.gz)
 
 NO_COMPILER_WARNINGS()
 
@@ -96,6 +96,12 @@ IF (ARCH_ARM64 OR ARCH_X86_64)
 ENDIF()
 
 IF (ARCH_ARM6 OR ARCH_ARM7)
+    # Yocto passes -mfloat-abi=hard even though ARM7_FLOAT_ABI is softfp.
+    IF (ARM6_FLOAT_ABI == "hard" OR ARM7_FLOAT_ABI == "hard" OR OS_YOCTO)
+        CFLAGS(
+            -DCOMPILER_RT_ARMHF_TARGET=1
+        )
+    ENDIF()
     SRCS(
         absvdi2.c
         absvsi2.c

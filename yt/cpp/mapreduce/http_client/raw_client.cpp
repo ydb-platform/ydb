@@ -255,7 +255,7 @@ TNodeId THttpRawClient::Link(
     return ParseGuidFromResponse(RequestWithoutRetry(Context_, mutationId, header)->GetResponse());
 }
 
-TLockId THttpRawClient::Lock(
+TRawLockResult THttpRawClient::Lock(
     TMutationId& mutationId,
     const TTransactionId& transactionId,
     const TYPath& path,
@@ -265,7 +265,8 @@ TLockId THttpRawClient::Lock(
     THttpHeader header("POST", "lock");
     header.AddMutationId();
     header.MergeParameters(NRawClient::SerializeParamsForLock(transactionId, Context_.Config->Prefix, path, mode, options));
-    return ParseGuidFromResponse(RequestWithoutRetry(Context_, mutationId, header)->GetResponse());
+    auto response = RequestWithoutRetry(Context_, mutationId, header);
+    return NRawClient::ParseLockResponse(NodeFromYsonString(response->GetResponse()));
 }
 
 void THttpRawClient::Unlock(
@@ -327,6 +328,9 @@ void THttpRawClient::PingTransaction(const TTransactionId& transactionId)
     if (const auto& serviceTicketAuth = Context_.ServiceTicketAuth) {
         const auto serviceTicket = serviceTicketAuth->Ptr->IssueServiceTicket();
         headers->Add("X-Ya-Service-Ticket", serviceTicket);
+        if (!Context_.UserTicket.empty()) {
+            headers->Add("X-Ya-User-Ticket", Context_.UserTicket);
+        }
     } else if (const auto& token = Context_.Token; !token.empty()) {
         headers->Add("Authorization", "OAuth " + token);
     }
@@ -1105,6 +1109,10 @@ std::unique_ptr<IOutputStreamWithResponse> THttpRawClient::WriteTableFragment(
     header.SetInputFormat(format);
     header.SetRequestCompression(ToString(Context_.Config->ContentEncoding));
     header.AddParameter("cookie", cookie.Underlying());
+
+    if (!Context_.Config->TableWriter.Empty()) {
+        header.AddParameter("table_writer", Context_.Config->TableWriter);
+    }
 
     TRequestConfig config;
     config.IsHeavy = true;

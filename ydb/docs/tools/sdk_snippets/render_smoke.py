@@ -112,10 +112,7 @@ def main():
             original = page.read_text().splitlines()
             resolved = original.copy()
             for line, path, attrs in refs:
-                name = re.fullmatch(r'\[BEGIN (\w+)\]-\[END \1\]', attrs['lines'])
-                if not name:
-                    raise RuntimeError(f'{page}:{line}: expected one named region')
-                content = textwrap.dedent(source_regions[path][name[1]])
+                content = textwrap.dedent(source_regions[path][attrs['region']])
                 indent = re.match(r'[ \t]*', original[line - 1])[0]
                 resolved[line - 1] = '\n'.join(indent + part for part in
                     [f"```{attrs['lang']}", *content.splitlines(), '```'])
@@ -141,7 +138,7 @@ def main():
             for relative, expected in expected_pages.items():
                 target = output / Path(relative).with_suffix('.html' if format == 'html' else '.md')
                 rendered = target.read_text()
-                if '{% code' in rendered or '[BEGIN ' in rendered or '[END ' in rendered:
+                if '{% code' in rendered or '[START ' in rendered or '[END ' in rendered:
                     raise RuntimeError(f'{relative}: unexpanded directive or marker in {format}')
                 if format == 'md':
                     compare(expected, fences(rendered), relative, format)

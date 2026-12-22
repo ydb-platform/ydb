@@ -23,6 +23,8 @@
 #include <memory>
 #include <tuple>
 
+#define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::BS_LOAD_TEST
+
 namespace NKikimr {
 
 namespace {
@@ -112,7 +114,9 @@ public:
     void Handle(NDDisk::TEvWrite::TPtr& ev, const TActorContext& ctx) {
         const TRope& payload = ev->Get()->GetPayload(0);
         const size_t payloadSize = payload.size();
-        const size_t maxOffset = BufferSize > payloadSize ? BufferSize - payloadSize : 0;
+        Y_ABORT_UNLESS(payloadSize <= BufferSize, "simulated DDisk write of %zu bytes exceeds the %zu-byte buffer",
+            payloadSize, BufferSize);
+        const size_t maxOffset = BufferSize - payloadSize;
         const size_t slots = maxOffset / WriteAlignment;
         const size_t offset = slots ? (Rng() % (slots + 1)) * WriteAlignment : 0;
         CopyPayload(payload, RawBuffer + offset);
@@ -124,7 +128,9 @@ public:
     void HandleRead(NDDisk::TEvRead::TPtr& ev, const TActorContext& ctx) {
         const auto& selector = ev->Get()->Record.GetSelector();
         const size_t size = selector.GetSize();
-        const size_t maxOffset = BufferSize > size ? BufferSize - size : 0;
+        Y_ABORT_UNLESS(size <= BufferSize, "simulated DDisk read of %zu bytes exceeds the %zu-byte buffer",
+            size, BufferSize);
+        const size_t maxOffset = BufferSize - size;
         const size_t slots = maxOffset / WriteAlignment;
         const size_t offset = slots ? (Rng() % (slots + 1)) * WriteAlignment : 0;
 
@@ -352,6 +358,17 @@ public:
         if (Simulate && SimulateActorsCount == 0) {
             SimulateActorsCount = 1;
         }
+        if (Simulate) {
+            // The simulator copies each request into or out of a fixed-size buffer.
+            if (IoSizeBytes > SimulatedBufferSizeBytes) {
+                ythrow TLoadActorException() << "IoSizeBytes must not exceed "
+                    << SimulatedBufferSizeBytes << " bytes (simulated DDisk buffer size) when Simulate is set";
+            }
+            if (BackgroundWriteRatio > 0 && BackgroundWriteSizeBytes > SimulatedBufferSizeBytes) {
+                ythrow TLoadActorException() << "BackgroundWriteSizeKiB must not exceed "
+                    << (SimulatedBufferSizeBytes >> 10) << " KiB (simulated DDisk buffer size) when Simulate is set";
+            }
+        }
         AlignSourceData = !cmd.HasAlignSourceData() || cmd.GetAlignSourceData();
 
         ui64 nextBaseChunk = 0;
@@ -436,7 +453,8 @@ public:
         if (msg.GetStatus() != NKikimrBlobStorage::NDDisk::TReplyStatus::OK) {
             TStringStream str;
             str << "ddisk connect failed, Status# " << NKikimrBlobStorage::NDDisk::TReplyStatus::E_Name(msg.GetStatus());
-            LOG_INFO(ctx, NKikimrServices::BS_LOAD_TEST, "%s", str.Str().c_str());
+            YDB_LOG_INFO_CTX(ctx, "Ddisk connect failed",
+                {"status", NKikimrBlobStorage::NDDisk::TReplyStatus::E_Name(msg.GetStatus())});
             FinishAndDie(ctx, str.Str());
             return;
         }
@@ -874,7 +892,9 @@ public:
             str << "TEvWriteResult error, Status# "
                 << NKikimrBlobStorage::NDDisk::TReplyStatus::E_Name(msg.GetStatus())
                 << " ErrorReason# " << msg.GetErrorReason();
-            LOG_ERROR(ctx, NKikimrServices::BS_LOAD_TEST, "%s", str.Str().c_str());
+            YDB_LOG_ERROR_CTX(ctx, "TEvWriteResult",
+                {"status", NKikimrBlobStorage::NDDisk::TReplyStatus::E_Name(msg.GetStatus())},
+                {"errorReason", msg.GetErrorReason()});
             if (!TerminalError) {
                 TerminalError = str.Str();
             }
@@ -898,7 +918,9 @@ public:
             str << "TEvReadResult error, Status# "
                 << NKikimrBlobStorage::NDDisk::TReplyStatus::E_Name(msg.GetStatus())
                 << " ErrorReason# " << msg.GetErrorReason();
-            LOG_ERROR(ctx, NKikimrServices::BS_LOAD_TEST, "%s", str.Str().c_str());
+            YDB_LOG_ERROR_CTX(ctx, "TEvReadResult error",
+                {"status", NKikimrBlobStorage::NDDisk::TReplyStatus::E_Name(msg.GetStatus())},
+                {"errorReason", msg.GetErrorReason()});
             if (!TerminalError) {
                 TerminalError = str.Str();
             }

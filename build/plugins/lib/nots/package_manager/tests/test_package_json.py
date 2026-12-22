@@ -1,8 +1,32 @@
-import os
+import json
 
 import pytest
 
-from build.plugins.lib.nots.package_manager import PackageJson, PackageJsonWorkspaceError
+from build.plugins.lib.nots.package_manager import PackageJson
+
+
+@pytest.mark.parametrize(
+    "section", ["dependencies", "devDependencies", "optionalDependencies", "peerDependencies", "pnpm"]
+)
+def test_package_json_rejects_link_dependencies(tmp_path, section):
+    path = tmp_path / "package.json"
+    dependencies = {"pkg": "link:../pkg"}
+    manifest = {section: {"overrides": dependencies} if section == "pnpm" else dependencies}
+    path.write_text(json.dumps(manifest))
+
+    with pytest.raises(ValueError, match="package.json: dependency 'pkg'.*link:"):
+        PackageJson.load(str(path))
+
+
+@pytest.mark.parametrize("section", ["dependencies", "devDependencies", "optionalDependencies", "peerDependencies"])
+def test_package_json_rejects_link_in_package_extensions(tmp_path, section):
+    path = tmp_path / "package.json"
+    manifest = {"pnpm": {"packageExtensions": {"parent@1": {section: {"pkg": "link:../pkg"}}}}}
+    path.write_text(json.dumps(manifest))
+
+    with pytest.raises(ValueError, match="unsupported protocol in 'link:../pkg'") as error:
+        PackageJson.load(str(path))
+    assert f"pnpm.packageExtensions[parent@1].{section}.pkg" in str(error.value)
 
 
 def test_get_name_exist():
@@ -25,61 +49,6 @@ def test_get_name_none():
     assert name == "packages-foo"
 
 
-def test_get_workspace_dep_spec_paths_ok():
-    pj = PackageJson("/packages/foo/package.json")
-    pj.data = {
-        "dependencies": {
-            "@yandex-int/bar": "workspace:../bar",
-        },
-        "devDependencies": {
-            "@yandex-int/baz": "workspace:../baz",
-        },
-    }
-
-    ws_dep_spec_paths = pj.get_workspace_dep_spec_paths()
-
-    assert ws_dep_spec_paths == [
-        ("@yandex-int/bar", "../bar"),
-        ("@yandex-int/baz", "../baz"),
-    ]
-
-
-def test_get_workspace_dep_spec_paths_invalid_path():
-    pj = PackageJson("/packages/foo/package.json")
-    pj.data = {
-        "dependencies": {
-            "@yandex-int/bar": "workspace:*",
-        },
-    }
-
-    with pytest.raises(PackageJsonWorkspaceError) as e:
-        pj.get_workspace_dep_spec_paths()
-
-    assert (
-        str(e.value)
-        == "Expected relative path specifier for workspace dependency, but got 'workspace:*' for @yandex-int/bar in /packages/foo/package.json"
-    )
-
-
-def test_get_workspace_dep_paths_ok():
-    pj = PackageJson("/packages/foo/package.json")
-    pj.data = {
-        "dependencies": {
-            "@yandex-int/bar": "workspace:../bar",
-        },
-        "devDependencies": {
-            "@yandex-int/baz": "workspace:../baz",
-        },
-    }
-
-    ws_dep_paths = pj.get_workspace_dep_paths()
-
-    assert ws_dep_paths == [
-        "/packages/bar",
-        "/packages/baz",
-    ]
-
-
 def test_get_dep_specifier():
     pj = PackageJson("/packages/foo/package.json")
     pj.data = {
@@ -100,139 +69,46 @@ def test_get_dep_specifier():
     assert eslint_spec == ">= 7.27.0", "Got unexpected eslint specifier: {}".format(eslint_spec)
 
 
-def test_get_workspace_dep_paths_with_custom_base_path():
-    pj = PackageJson("/packages/foo/package.json")
-    pj.data = {
-        "dependencies": {
-            "@yandex-int/bar": "workspace:../bar",
-        },
-        "devDependencies": {
-            "@yandex-int/baz": "workspace:../baz",
-        },
-    }
-
-    ws_dep_paths = pj.get_workspace_dep_paths(base_path="custom/dir")
-
-    assert ws_dep_paths == [
-        "custom/bar",
-        "custom/baz",
-    ]
+@pytest.mark.parametrize("indent", ["  ", "    ", "\t"])
+def test_write_preserves_indent(tmp_path, indent):
+    source = tmp_path / "package.json"
+    data = {"name": "example", "engines": {"pnpm": "10"}}
+    original = json.dumps(data, indent=indent) + "\n"
+    source.write_text(original)
+    package_json = PackageJson.load(str(source))
+    package_json.data["engines"]["pnpm"] = "11.27.0"
+    output = tmp_path / "generated.json"
+    package_json.write(str(output))
+    assert output.read_text() == original.replace('"10"', '"11.27.0"')
+    assert source.read_text() == original
 
 
-def test_get_workspace_deps_ok(monkeypatch):
-    pj = PackageJson("/packages/foo/package.json")
-    pj.data = {
-        "dependencies": {
-            "@yandex-int/bar": "workspace:../bar",
-        },
-        "devDependencies": {
-            "@yandex-int/baz": "workspace:../baz",
-        },
-    }
-
-    def load_mock(cls, path):
-        p = PackageJson(path)
-        p.data = {
-            "name": "@yandex-int/{}".format(os.path.basename(os.path.dirname(path))),
-        }
-        return p
-
-    monkeypatch.setattr(PackageJson, "load", classmethod(load_mock))
-
-    ws_deps = pj.get_workspace_deps()
-
-    assert len(ws_deps) == 2
-    assert ws_deps[0].path == "/packages/bar/package.json"
-    assert ws_deps[1].path == "/packages/baz/package.json"
+def test_read_redetects_indent(tmp_path):
+    source = tmp_path / "package.json"
+    package_json = PackageJson(str(source))
+    for indent in ("\t", "    ", None):
+        source.write_text(json.dumps({"name": "example"}, indent=indent))
+        package_json.read()
+        package_json.write()
+        assert source.read_text() == json.dumps({"name": "example"}, indent=indent or "  ") + "\n"
 
 
-def test_get_workspace_deps_with_wrong_name(monkeypatch):
-    pj = PackageJson("/packages/foo/package.json")
-    pj.data = {
-        "dependencies": {
-            "@yandex-int/bar": "workspace:../bar",
-        },
-    }
-
-    def load_mock(cls, path):
-        p = PackageJson(path)
-        p.data = {
-            "name": "@shouldbe/{}".format(os.path.basename(os.path.dirname(path))),
-        }
-        return p
-
-    monkeypatch.setattr(PackageJson, "load", classmethod(load_mock))
-
-    with pytest.raises(PackageJsonWorkspaceError) as e:
-        pj.get_workspace_deps()
-
-    assert (
-        str(e.value)
-        == "Workspace dependency name mismatch, found '@yandex-int/bar' instead of '@shouldbe/bar' in /packages/foo/package.json"
+@pytest.mark.parametrize(
+    "flags, local, common, missing",
+    [
+        ({"native@1.0.0": True}, {"native@1.0.0": "npm:@fat/native@1.0.0"}, {}, []),
+        ({"native@1.0.0": True}, {}, {"native@1.0.0": "npm:@fat/native@1.0.0"}, []),
+        ({"native@1.0.0": False}, {}, {}, []),
+        ({"native@1.0.0": True, "other@2.0.0": False}, {}, {}, ["native@1.0.0"]),
+    ],
+)
+def test_prebuilder_requires_overrides_for_enabled_prebuilds(flags, local, common, missing):
+    pj = PackageJson("/package.json")
+    pj.data = {"@yatool/prebuilder": {"usePrebuild": flags}, "pnpm": {"overrides": local}}
+    before = dict(common)
+    valid, messages = pj.validate_prebuilds(common)
+    assert valid == (not missing)
+    assert messages == (
+        ["These packages have addons but overrides are not set:"] + ["  - " + key for key in missing] if missing else []
     )
-
-
-def test_get_workspace_map_ok(monkeypatch):
-    pj = PackageJson("/packages/foo/package.json")
-    pj.data = {
-        "dependencies": {
-            "@yandex-int/bar": "workspace:../bar",
-        },
-    }
-
-    def load_mock(cls, path):
-        name = os.path.basename(os.path.dirname(path))
-        p = PackageJson(path)
-        p.data = {
-            "name": "@yandex-int/{}".format(name),
-            "dependencies": ({"@yandex-int/qux": "workspace:../qux"} if name == "bar" else {}),
-        }
-        return p
-
-    monkeypatch.setattr(PackageJson, "load", classmethod(load_mock))
-
-    ws_map = pj.get_workspace_map()
-
-    assert len(ws_map) == 3
-    assert ws_map["/packages/foo"][0].path == "/packages/foo/package.json"
-    assert ws_map["/packages/foo"][1] == 0
-    assert ws_map["/packages/bar"][0].path == "/packages/bar/package.json"
-    assert ws_map["/packages/bar"][1] == 1
-    assert ws_map["/packages/qux"][0].path == "/packages/qux/package.json"
-    assert ws_map["/packages/qux"][1] == 2
-
-
-def test_get_bin_path_string():
-    # arrange
-    pj = PackageJson("/packages/foo/package.json")
-    pj.data = {
-        "name": "next",
-        "bin": "./dist/bin/next",
-    }
-
-    # act + assert
-    assert pj.get_bin_path() == "./dist/bin/next"
-
-
-def test_get_bin_path_same_name():
-    # arrange
-    pj = PackageJson("/packages/foo/package.json")
-    pj.data = {
-        "name": "next",
-        "bin": {"next": "./dist/bin/next"},
-    }
-
-    # act + assert
-    assert pj.get_bin_path() == "./dist/bin/next"
-
-
-def test_get_bin_path_custom_bin_name():
-    # arrange
-    pj = PackageJson("/packages/foo/package.json")
-    pj.data = {
-        "name": "typescript",
-        "bin": {"tsc": "./bin/tsc"},
-    }
-
-    # act + assert
-    assert pj.get_bin_path("tsc") == "./bin/tsc"
+    assert common == before

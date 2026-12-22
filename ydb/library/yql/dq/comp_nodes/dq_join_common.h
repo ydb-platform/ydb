@@ -2,8 +2,14 @@
 #include "dq_hash_join_table.h"
 #include "dq_block_hash_join_settings.h"
 #include "dq_join_filters.h"
+#include "dq_mark_join.h"
+#include "dq_rh_hash.h"
 #include <algorithm>
+#include <array>
+#include <iterator>
 #include <numeric>
+#include <string>
+#include <unordered_map>
 #include <vector>
 #include <ydb/library/yql/dq/comp_nodes/hash_join_utils/alloc.h>
 #include <ydb/library/yql/dq/comp_nodes/hash_join_utils/layout_converter_common.h>
@@ -14,22 +20,34 @@
 #include <yql/essentials/minikql/computation/mkql_computation_node_holders.h>
 #include <yql/essentials/minikql/mkql_node_cast.h>
 #include <yql/essentials/minikql/mkql_program_builder.h>
+#include <yql/essentials/minikql/mkql_rh_hash_utils.h>
 #include <yql/essentials/minikql/mkql_type_builder.h>
+#include <util/str_stl.h>
 
 namespace NKikimr::NMiniKQL {
 
-// The join a hash join node actually computes: the SQL kind plus the physical side whose rows that
-// kind preserves. Passed as a single template argument so nothing has to carry the side at runtime.
+constexpr bool PadsWithNulls(EJoinKind kind, ESide preserved, ESide side) {
+    return kind == EJoinKind::Full || (kind == EJoinKind::Left && side != preserved);
+}
+
+// Preserved identifies the logical left input after the build-side swap. Full preserves both inputs.
 struct TPhysicalJoin {
     EJoinKind Kind;
-    ESide Preserved = ESide::Probe;
+    ESide Preserved;
     // empty equality keys turn the hash lookup into a cartesian scan
-    bool IsGrid = Kind == EJoinKind::Cross;
+    bool IsGrid;
+    bool Mark = false;
 
-    constexpr ESide NullSupplying() const {
-        return OtherSide(Preserved);
+    constexpr bool PreservesRows(ESide side) const {
+        return Kind == EJoinKind::Full || (side == Preserved && (Kind == EJoinKind::Left || LeftSemiOrOnly(Kind)));
+    }
+
+    constexpr bool OutputsPreservedSideOnly() const {
+        return LeftSemiOrOnly(Kind) && !Mark;
     }
 };
+
+inline constexpr int MarkValuesCount = 3;
 
 struct TColumnsMetadata {
     TMKQLVector<ui32> KeyColumns;
@@ -41,6 +59,10 @@ struct TJoinMetadata {
     TColumnsMetadata Probe;
     TKeyTypes KeyTypes;
 };
+
+void EnsureNoPgTypes(TType* type);
+
+void EnsureNoResourceKeys(const TVector<TType*>& columnTypes, const TVector<ui32>& keyColumns);
 
 TKeyTypes KeyTypesFromColumns(const TMKQLVector<TType*>& types, const TMKQLVector<ui32>& keyIndexes);
 
@@ -299,17 +321,13 @@ template <typename Source> class TInMemoryHashJoin {
         , Table_(Layouts_.Build)
     {}
 
-    TPackResult Flatten(TMKQLVector<TPackResult> tuples) {
-        return Layouts_.Build->Flatten(tuples);
-    }
-
     EFetchResult MatchRows([[maybe_unused]] TComputationContext& ctx,
                            JoinMatchFun<TSingleTuple> auto consumeOneOrTwoTuples, auto isFull) {
         while (!Sources_.Build.Finished()) {
             FetchResult<IBlockLayoutConverter::TPackResult> var = Sources_.Build.FetchRow();
             switch (AsStatus(var)) {
             case NYql::NUdf::EFetchStatus::Finish: {
-                Table_.BuildWith(Flatten(std::move(BuildChunks_)));
+                Table_.BuildWith(Flatten(*Layouts_.Build, std::exchange(BuildChunks_, {})));
                 break;
             }
             case NYql::NUdf::EFetchStatus::Yield: {
@@ -395,6 +413,183 @@ template <typename Source> class TInMemoryHashJoin {
     size_t BuildCursor_ = 0;
 };
 
+// Keeps the first row of each key of an ANY input. The rows are split into hash buckets that spill
+// like the build side of the join.
+template <TSpillerSettings Settings> class TAnyRows {
+    struct TRowRef {
+        ui32 Page;
+        ui32 Row;
+    };
+    struct TNeverEqual {
+        bool operator()(TRowRef, TRowRef) const {
+            return false;
+        }
+    };
+    using TKeys = TDqRobinHoodHashSet<TRowRef, TNeverEqual, TMKQLAllocator<char>>;
+
+  public:
+    TAnyRows(ISpiller::TPtr spiller, const NPackedTuple::TTupleLayout* layout)
+        : Spiller_(spiller)
+        , Layout_(layout)
+        , Input_(std::in_place, std::move(spiller), layout)
+    {}
+
+    FetchResult<TPackResult> FetchRow(auto& source, std::predicate auto lowMemory) {
+        while (Input_) {
+            if (Input_->SpillWhile(lowMemory) == ESpillResult::Spilling) {
+                return Yield{};
+            }
+            for (int index = 0; index < Settings.Buckets; ++index) {
+                if (Input_->GetBuckets()[index].IsSpilled()) {
+                    Keys_[index].reset();
+                }
+            }
+            FetchResult<TPackResult> page = source.FetchRow();
+            switch (AsStatus(page)) {
+            case NYql::NUdf::EFetchStatus::Yield:
+                return Yield{};
+            case NYql::NUdf::EFetchStatus::Ok:
+                for (TSingleTuple row : GetPayload(page)) {
+                    AddRow(row, lowMemory);
+                }
+                break;
+            case NYql::NUdf::EFetchStatus::Finish:
+                for (std::optional<TKeys>& keys : Keys_) {
+                    keys.reset();
+                }
+                Buckets_ = std::move(Input_->GetBuckets());
+                Input_.reset();
+                break;
+            }
+        }
+        while (Ready_.empty()) {
+            if (BucketIndex_ == std::ssize(Buckets_)) {
+                return Finish{};
+            }
+            TBucket& bucket = Buckets_[BucketIndex_];
+            bucket.DetatchBuildingPage();
+            if (!bucket.IsSpilled()) {
+                std::ranges::move(bucket.ReleaseInMemoryPages(), std::back_inserter(Ready_));
+                ++BucketIndex_;
+                continue;
+            }
+            if (!Unique_) {
+                Unique_.emplace();
+                Keys_[BucketIndex_].emplace(TNeverEqual{}, InitialKeysCapacity);
+                NextRead_ = 0;
+            }
+            while (std::ssize(Reads_) < Settings.SpillingPagesAtTime && NextRead_ < std::ssize(*bucket.SpilledPages)) {
+                Reads_.push_back(Spiller_->Extract((*bucket.SpilledPages)[NextRead_++]));
+            }
+            if (!Reads_.empty()) {
+                if (!Reads_.front().IsReady()) {
+                    return Yield{};
+                }
+                std::optional<NYql::TChunkedBuffer> buffer = Reads_.front().ExtractValueSync();
+                Reads_.pop_front();
+                MKQL_ENSURE(buffer, "spilled ANY join page is lost");
+                AddUniqueRows(Parse(std::move(*buffer), Layout_));
+                continue;
+            }
+            // Spilled pages are older than the ones left in memory.
+            for (const TPackResult& page : bucket.ReleaseInMemoryPages()) {
+                AddUniqueRows(page);
+            }
+            Unique_->DetatchBuildingPage();
+            std::ranges::move(Unique_->ReleaseInMemoryPages(), std::back_inserter(Ready_));
+            Unique_.reset();
+            Keys_[BucketIndex_].reset();
+            ++BucketIndex_;
+        }
+        TPackResult page = std::move(Ready_.front());
+        Ready_.pop_front();
+        return One<TPackResult>{std::move(page)};
+    }
+
+  private:
+    static constexpr ui64 InitialKeysCapacity = 64;
+
+    void AddRow(TSingleTuple row, std::predicate auto lowMemory) {
+        const int index = Settings.BucketIndex(row);
+        TBucket& bucket = Input_->GetBuckets()[index];
+        std::optional<TKeys>& keys = Keys_[index];
+        if (!bucket.IsSpilled() && CanMatch(row)) {
+            if (!keys) {
+                keys.emplace(TNeverEqual{}, InitialKeysCapacity);
+            }
+            if (!InsertKey(*keys, bucket, row)) {
+                return;
+            }
+            if (!TryGrow(*keys, lowMemory)) {
+                keys.reset();
+                bucket.SpilledPages.emplace();
+            }
+        }
+        Input_->AddRow(row);
+    }
+
+    void AddUniqueRows(const TPackResult& page) {
+        TKeys& keys = *Keys_[BucketIndex_];
+        for (TSingleTuple row : page) {
+            if (!CanMatch(row) || InsertKey(keys, *Unique_, row)) {
+                Unique_->BuildingPage.AppendTuple(row, Layout_);
+                Unique_->DetatchBuildingPageIfLimitReached<Settings.BucketSizeBytes>();
+                keys.CheckGrow();
+            }
+        }
+    }
+
+    bool CanMatch(TSingleTuple row) const {
+        return Layout_->KeysEqual(row.PackedData, row.OverflowBegin, row.PackedData, row.OverflowBegin);
+    }
+
+    bool InsertKey(TKeys& keys, const TBucket& bucket, TSingleTuple row) const {
+        const TRowRef ref{static_cast<ui32>(bucket.InMemoryPages().size()), static_cast<ui32>(bucket.BuildingPage.NTuples)};
+        bool isNew = false;
+        keys.InsertWithEqual(ref, NPackedTuple::Hash(row.PackedData), isNew, [&](TRowRef stored, TRowRef) {
+            const TSingleTuple first = Resolve(bucket, stored);
+            return Layout_->KeysEqual(first.PackedData, first.OverflowBegin, row.PackedData, row.OverflowBegin);
+        });
+        return isNew;
+    }
+
+    TSingleTuple Resolve(const TBucket& bucket, TRowRef ref) const {
+        const TPackResult& page = ref.Page < bucket.InMemoryPages().size() ? bucket.InMemoryPages()[ref.Page] : bucket.BuildingPage;
+        return {page.PackedTuples.data() + ref.Row * Layout_->TotalRowSize, page.Overflow.data()};
+    }
+
+    static bool TryGrow(TKeys& keys, std::predicate auto lowMemory) {
+        const ui64 capacity = keys.GetCapacity();
+        if (!RHHashTableNeedsGrow(keys.GetSize(), capacity)) {
+            return true;
+        }
+        const ui64 bytes = capacity * CalculateRHHashTableGrowFactor(capacity) * TKeys::GetCellSize();
+        const ui64 limit = TlsAllocState->GetLimit();
+        if (lowMemory() || (limit != 0 && TlsAllocState->GetAllocated() + bytes > limit)) {
+            return false;
+        }
+        try {
+            keys.CheckGrow();
+        } catch (const TMemoryLimitExceededException&) {
+            return false;
+        }
+        return true;
+    }
+
+    ISpiller::TPtr Spiller_;
+    const NPackedTuple::TTupleLayout* Layout_;
+    std::optional<TBucketsSpiller<Settings>> Input_;
+    std::array<std::optional<TKeys>, Settings.Buckets> Keys_;
+    TBuckets Buckets_;
+    int BucketIndex_ = 0;
+    std::optional<TBucket> Unique_;
+    int NextRead_ = 0;
+    TMKQLDeque<TFuturePage> Reads_;
+    TMKQLDeque<TPackResult> Ready_;
+};
+
+constexpr size_t PrefetchBatchRows = 32;
+
 template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class THybridHashJoin {
     struct Logger {
         Logger(TComputationContext& ctx, TString name)
@@ -419,11 +614,11 @@ template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class 
 
     // Row-preserving side is hashed, so its rows are emitted by scanning the table after the probe is done
     static constexpr bool PreservedRowsInBuildTable() {
-        return Join.Preserved == ESide::Build && (Join.Kind == EJoinKind::Left || LeftSemiOrOnly(Join.Kind));
+        return Join.PreservesRows(ESide::Build);
     }
 
     static constexpr bool PreservedRowsInProbeStream() {
-        return Join.Preserved == ESide::Probe && (Join.Kind == EJoinKind::Left || LeftSemiOrOnly(Join.Kind));
+        return Join.PreservesRows(ESide::Probe);
     }
 
     // Keep the same per-row representation for keyed and grid joins. A keyed probe page is consumed
@@ -612,18 +807,60 @@ template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class 
     };
 
     THybridHashJoin(TSides<Source> sources, TComputationContext& ctx, TString componentName,
-                    TSides<const NPackedTuple::TTupleLayout*> layouts)
+                    TSides<const NPackedTuple::TTupleLayout*> layouts, TSides<bool> any,
+                    std::optional<TMarkJoinKeys> markKeys = std::nullopt)
         : Logger_(ctx, componentName)
         , Layouts_(layouts)
+        , Any_(any)
         , Spiller_(ctx.SpillerFactory ? ctx.SpillerFactory->CreateSpiller() : nullptr)
         , Sources_(std::move(sources))
     {
+        MKQL_ENSURE(!IsGrid || (!Any_.Build && !Any_.Probe), "ANY join requires equality keys");
+        MKQL_ENSURE(Join.Mark == markKeys.has_value(), "mark keys must be set only for a mark join");
+        if constexpr (Join.Mark) {
+            Mark_.emplace(Spiller_, layouts, std::move(*markKeys));
+        }
     }
 
     struct Finish {};
 
-    TPackResult Flatten(TMKQLVector<TPackResult> tuples) {
-        return Layouts_.Build->Flatten(tuples);
+    bool SkipsProbeRow(TSingleTuple tuple) {
+        if constexpr (Join.Mark) {
+            return Mark_->SkipsProbeRow(tuple);
+        }
+        return false;
+    }
+
+    void PrepareRows(TPackResult& pack, ESide side) {
+        if constexpr (Join.Mark) {
+            Mark_->Prepare(pack, side);
+        }
+    }
+
+    void AddBuildTable(int bucket, const TTable& table) {
+        if constexpr (Join.Mark) {
+            Mark_->AddBuildTable(bucket, table);
+        }
+    }
+
+    void ReleaseMarkGroups() {
+        if constexpr (Join.Mark) {
+            Mark_->ReleaseGroups();
+        }
+    }
+
+    FetchResult<TPackResult> FetchInput(Source& source, ESide side, std::predicate auto lowMemory) {
+        if (!Any_.SelectSide(side)) {
+            return source.FetchRow();
+        }
+        if (!AnyRows_) {
+            AnyRows_.emplace(Spiller_, Layouts_.SelectSide(side));
+        }
+        auto result = AnyRows_->FetchRow(source, lowMemory);
+        if (std::holds_alternative<NMiniKQL::Finish>(result)) {
+            AnyRows_.reset();
+        }
+        return result;
     }
 
     EFetchResult WaitWhileSpilling() {
@@ -682,19 +919,28 @@ template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class 
             return hasSpiller && TlsAllocState->IsMemoryYellowZoneEnabled();
         };
         auto finishProbeRow = [&](TSingleTuple probeRow, bool found) {
-            if constexpr (PreservedRowsInProbeStream()) {
-                if constexpr (Join.Kind == EJoinKind::Left || Join.Kind == EJoinKind::LeftOnly) {
-                    if (!found) {
-                        consume(probeRow);
-                    }
-                } else if constexpr (Join.Kind == EJoinKind::LeftSemi) {
-                    if (found) {
-                        consume(probeRow);
-                    }
+            if constexpr (Join.Mark) {
+                if (found) {
+                    consume(probeRow, EMarkValue::True);
+                } else if (const std::optional<EMarkValue> mark = Mark_->Unmatched(probeRow)) {
+                    consume(probeRow, *mark);
+                }
+            } else if constexpr (PreservedRowsInProbeStream() && Join.Kind == EJoinKind::LeftSemi) {
+                if (found) {
+                    consume(probeRow, ESide::Probe);
+                }
+            } else if constexpr (PreservedRowsInProbeStream()) {
+                if (!found) {
+                    consume(probeRow, ESide::Probe);
                 }
             }
         };
         auto lookupToTable = [&](TTable& table, TSingleTuple probeRow, size_t& buildCursor, bool& found) {
+            if constexpr (Join.Mark) {
+                if (!Mark_->NeedsLookup(probeRow)) {
+                    return true;
+                }
+            }
             if constexpr (HasFilter) {
                 filter->StartProbeRow(probeRow);
             }
@@ -707,7 +953,7 @@ template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class 
                 found = true;
                 table.MarkUsed(tableMatch);
                 if constexpr (Join.Kind == EJoinKind::Inner || Join.Kind == EJoinKind::Left ||
-                              Join.Kind == EJoinKind::Cross) {
+                              Join.Kind == EJoinKind::Full || Join.Kind == EJoinKind::Cross) {
                     consume(TSides<TSingleTuple>{.Build = tableMatch, .Probe = probeRow});
                 }
             };
@@ -730,17 +976,23 @@ template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class 
             }
             return true;
         };
+        if constexpr (Join.Mark) {
+            if (notEnoughMemory() && Mark_->SpillWhile(notEnoughMemory) == ESpillResult::Spilling) {
+                return WaitWhileSpilling();
+            }
+        }
         if (std::get_if<Init>(&State_)) {
             State_ = FetchingBuild{*this};
         } else if (auto* s = std::get_if<FetchingBuild>(&State_)) {
             FetchingBuild& state = *s;
             if (!state.Pack.has_value()) {
-                FetchResult<TPackResult> var = state.Build.FetchRow();
+                FetchResult<TPackResult> var = FetchInput(state.Build, ESide::Build, notEnoughMemory);
                 NYql::NUdf::EFetchStatus status = AsStatus(var);
                 if (status == NYql::NUdf::EFetchStatus::Yield) {
                     return EFetchResult::Yield;
                 } else if (status == NYql::NUdf::EFetchStatus::Ok) {
                     state.Pack = std::move(GetPayload(var));
+                    PrepareRows(*state.Pack, ESide::Build);
                 } else {
                     MKQL_ENSURE(status == NYql::NUdf::EFetchStatus::Finish, "unhandled status");
                     MKQL_ENSURE(state.Build.Finished(), "sanity check");
@@ -759,6 +1011,9 @@ template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class 
                 }
                 for (TSingleTuple tuple: *state.Pack) { 
                     state.Spiller.AddRow(tuple); 
+                    if constexpr (Join.Mark) {
+                        Mark_->AddBuildRow(tuple);
+                    }
                 }
                 state.Pack = std::nullopt;
             }
@@ -803,21 +1058,24 @@ template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class 
                 MKQL_ENSURE(table, "sanity check");
                 TBucket& buildBucket = state.Spiller.GetBuckets()[*smallestBucket];
 
-                table->BuildWith(Flatten(buildBucket.ReleaseInMemoryPages()));
+                table->BuildWith(Flatten(*Layouts_.Build, buildBucket.ReleaseInMemoryPages()));
+                AddBuildTable(*smallestBucket, *table);
                 MKQL_ENSURE(state.Spiller.GetBuckets()[*smallestBucket].Empty(), "this bucket should be empty now");
             }
 
         } else if (auto* s = std::get_if<Probing>(&State_)) {
             Probing& state = *s;
             if (!state.FetchedPack.has_value()) {
-                FetchResult<TPackResult> var = state.Probe.FetchRow();
+                FetchResult<TPackResult> var = FetchInput(state.Probe, ESide::Probe, notEnoughMemory);
                 NYql::NUdf::EFetchStatus status = AsStatus(var);
                 if (status == NYql::NUdf::EFetchStatus::Yield) {
                     return EFetchResult::Yield;
                 } else if (status == NYql::NUdf::EFetchStatus::Ok) {
                     state.FetchedPack = std::move(GetPayload(var));
+                    PrepareRows(*state.FetchedPack, ESide::Probe);
                 } else {
                     MKQL_ENSURE(status == NYql::NUdf::EFetchStatus::Finish, "unexpected enum");
+                    ReleaseMarkGroups();
                     if constexpr (PreservedRowsInBuildTable()) {
                         if (!EmitPreservedBuildRowsFromInMemoryBuckets(state.Spiller, state.PreservedBucketIndex,
                                                                        state.PreservedResumeIndex, consume, isFull)) {
@@ -870,15 +1128,50 @@ template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class 
                     MKQL_ENSURE(false, "unhandled ESpillResult case");
                 }
                 ui32 idx = 0;
-                for (TSingleTuple tuple : *state.FetchedPack) {
+                const TPackResult& fetchedPack = *state.FetchedPack;
+                const size_t packWidth = fetchedPack.NTuples ? fetchedPack.PackedTuples.size() / fetchedPack.NTuples : 0;
+                std::array<const TTable*, PrefetchBatchRows> batchTables;
+                ui32 batchEnd = 0;
+                auto prefetchBatch = [&](ui32 first) {
+                    const ui32 count = std::min<ui32>(PrefetchBatchRows, fetchedPack.NTuples - first);
+                    const ui8* rows[PrefetchBatchRows];
+                    for (ui32 i = 0; i < count; ++i) {
+                        const TSingleTuple ahead{fetchedPack.PackedTuples.data() + packWidth * (first + i),
+                                                 fetchedPack.Overflow.data()};
+                        rows[i] = ahead.PackedData;
+                        batchTables[i] = std::get_if<TTable>(&state.Spiller.GetState().Buckets[Settings.BucketIndex(ahead)]);
+                        if (batchTables[i]) {
+                            batchTables[i]->PrefetchDirectory(rows[i]);
+                        }
+                    }
+                    for (ui32 i = 0; i < count; ++i) {
+                        if (batchTables[i]) {
+                            batchTables[i]->PrefetchBuffer(rows[i]);
+                        }
+                    }
+                    for (ui32 i = 0; i < count; ++i) {
+                        if (batchTables[i]) {
+                            batchTables[i]->PrefetchTuple(rows[i]);
+                        }
+                    }
+                    batchEnd = first + count;
+                };
+                for (TSingleTuple tuple : fetchedPack) {
                     if (idx++ < state.ResumeIndex) {
                         continue;
+                    }
+                    if constexpr (!IsGrid) {
+                        if (idx > batchEnd) {
+                            prefetchBatch(idx - 1);
+                        }
                     }
                     if constexpr (IsGrid) {
                         if (!MatchGridRowInMemory(state, tuple, lookupToTable, finishProbeRow, isFull)) {
                             state.ResumeIndex = idx - 1;
                             return EFetchResult::One;
                         }
+                    } else if (SkipsProbeRow(tuple)) {
+                        finishProbeRow(tuple, false);
                     } else {
                         int bucketIndex = Settings.BucketIndex(tuple);
                         bool thisBucketSpilled = state.Spiller.IsBucketSpilled(bucketIndex);
@@ -968,7 +1261,8 @@ template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class 
                             vec.push_back(GetPage(std::move(future), ESide::Build));
                         }
                         NJoinTable::TNeumannJoinTable table{Layouts_.Build, PreservedRowsInBuildTable()};
-                        table.BuildWith(Flatten(std::move(vec)));
+                        table.BuildWith(Flatten(*Layouts_.Build, vec));
+                        AddBuildTable(state.SelectedPair->BucketIndex, table);
                         state.SelectedPair->Table = TTableAndSomeData{.Table = std::move(table), .Futures = {}};
                     } else {
                         return WaitWhileSpilling();
@@ -1089,6 +1383,7 @@ template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class 
                                 return EFetchResult::One;
                             }
                         }
+                        ReleaseMarkGroups();
                         state.SelectedPair = std::nullopt;
                     } else {
                         const bool matchBitsReady = [&]() {
@@ -1117,6 +1412,10 @@ template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class 
                 }
             }
         } else if (std::get_if<Finish>(&State_)) {
+            if constexpr (Join.Mark) {
+                return Mark_->Refine([&](TSingleTuple row, EMarkValue mark) { consume(row, mark); }, isFull,
+                                     notEnoughMemory);
+            }
             return EFetchResult::Finish;
         } else {
             MKQL_ENSURE(false, "unreachable");
@@ -1128,7 +1427,8 @@ template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class 
     // Both emit helpers return false when they stopped on a full output; the caller must return
     // control to the batch loop and call MatchRows again to pick the scan up where it left off.
     bool EmitPreservedBuildRows(TTable& table, size_t& resumeIndex, auto consume, auto isFull) {
-        return table.ForEachWhereUsed(Join.Kind == EJoinKind::LeftSemi, resumeIndex, consume, isFull);
+        return table.ForEachWhereUsed(Join.Kind == EJoinKind::LeftSemi, resumeIndex,
+                                      [&](TSingleTuple row) { consume(row, ESide::Build); }, isFull);
     }
 
     template <typename TSpiller>
@@ -1153,8 +1453,11 @@ template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class 
   private:
     const Logger Logger_;
     TSides<const NPackedTuple::TTupleLayout*> Layouts_;
+    const TSides<bool> Any_;
+    std::optional<TAnyRows<Settings>> AnyRows_;
     ISpiller::TPtr Spiller_;
     Sources Sources_;
+    std::optional<TMarkJoin<Settings>> Mark_;
     std::variant<Init, FetchingBuild, BuildingInMemoryTable, Probing, DumpRestOfPages, JoinPairsOfPartitions, Finish>
         State_ = Init{};
 };
@@ -1179,6 +1482,19 @@ inline TBlockHashJoinSettings ParseHashJoinSettingsTuple(TRuntimeNode node) {
         for (ui32 i = 0; i < keys->GetValuesCount(); ++i) {
             settings.EqualNullsKeys.push_back(AS_VALUE(TDataLiteral, keys->GetValue(i))->AsValue().Get<ui32>());
         }
+    }
+    if (settingsTuple->GetValuesCount() >= 3) {
+        settings.Mark = AS_VALUE(TDataLiteral, settingsTuple->GetValue(2))->AsValue().Get<bool>();
+    }
+    if (settingsTuple->GetValuesCount() >= 4) {
+        const auto* keys = AS_VALUE(TTupleLiteral, settingsTuple->GetValue(3));
+        settings.MarkKeys.reserve(keys->GetValuesCount());
+        for (ui32 i = 0; i < keys->GetValuesCount(); ++i) {
+            settings.MarkKeys.push_back(AS_VALUE(TDataLiteral, keys->GetValue(i))->AsValue().Get<ui32>());
+        }
+    }
+    if (settingsTuple->GetValuesCount() >= 5) {
+        settings.Any = GetAnyJoinSettings(AS_VALUE(TDataLiteral, settingsTuple->GetValue(4))->AsValue().Get<ui32>());
     }
     return settings;
 }
@@ -1246,7 +1562,8 @@ TResult* DispatchHashJoinByKind(EJoinKind kind, ESide preservedSide, bool isGrid
     using enum EJoinKind;
     switch (kind) {
     case Inner:
-        return new Wrapper<TPhysicalJoin{Inner}>(std::forward<Args>(args)...);
+        return DispatchHashJoinByMode<Wrapper, TResult, Inner>(preservedSide, isGrid,
+                                                               std::forward<Args>(args)...);
     case LeftOnly:
         return DispatchHashJoinByMode<Wrapper, TResult, LeftOnly>(preservedSide, isGrid,
                                                                   std::forward<Args>(args)...);
@@ -1256,13 +1573,136 @@ TResult* DispatchHashJoinByKind(EJoinKind kind, ESide preservedSide, bool isGrid
     case Left:
         return DispatchHashJoinByMode<Wrapper, TResult, Left>(preservedSide, isGrid,
                                                               std::forward<Args>(args)...);
+    case Full:
+        return DispatchHashJoinByMode<Wrapper, TResult, Full>(preservedSide, isGrid,
+                                                              std::forward<Args>(args)...);
     case Cross:
-        return new Wrapper<TPhysicalJoin{Cross}>(std::forward<Args>(args)...);
+        return DispatchHashJoinByMode<Wrapper, TResult, Cross>(preservedSide, isGrid,
+                                                               std::forward<Args>(args)...);
     default:
         break;
     }
     MKQL_ENSURE(false, unsupportedMessage);
     Y_UNREACHABLE();
+}
+
+inline void ResetMarkRenames(TDqRenames<ESide>& renames) {
+    for (auto& rename : renames) {
+        if (rename.Side == ESide::Build) {
+            rename.Index = 0;
+        }
+    }
+}
+
+template <template <TPhysicalJoin> class Wrapper, typename TResult, typename... Args>
+TResult* DispatchMarkHashJoin(Args&&... args) {
+    return new Wrapper<TPhysicalJoin{EJoinKind::LeftSemi, ESide::Probe, false, true}>(std::forward<Args>(args)...);
+}
+
+inline void ValidateMarkJoin(const TBlockHashJoinSettings& settings, EJoinKind kind, size_t keyCount,
+                             const TJoinFilters& filters) {
+    MKQL_ENSURE(kind == EJoinKind::LeftSemi, "mark join must be encoded as LeftSemi");
+    MKQL_ENSURE(!settings.LeftIsBuild(), "mark join requires the right side to be the build side");
+    MKQL_ENSURE(keyCount > 0, "mark join requires join keys");
+    MKQL_ENSURE(!filters, "mark join does not support join filters");
+    MKQL_ENSURE(settings.Any == EAnyJoinSettings::None, "mark join does not support ANY");
+    MKQL_ENSURE(settings.MarkKeys.size() <= MaxMarkKeys, "too many mark keys");
+    for (ui32 key : settings.MarkKeys) {
+        MKQL_ENSURE(key < keyCount, "mark key index is out of range");
+        MKQL_ENSURE(std::count(settings.MarkKeys.begin(), settings.MarkKeys.end(), key) == 1,
+                    "mark key index is duplicated");
+        MKQL_ENSURE(std::find(settings.EqualNullsKeys.begin(), settings.EqualNullsKeys.end(), key) ==
+                        settings.EqualNullsKeys.end(),
+                    "mark key must not use EqualNulls");
+    }
+}
+
+inline TVector<ui32> HashJoinEqualNullsKeys(const TBlockHashJoinSettings& settings) {
+    TVector<ui32> keys = settings.EqualNullsKeys;
+    if (settings.Mark) {
+        keys.insert(keys.end(), settings.MarkKeys.begin(), settings.MarkKeys.end());
+    }
+    return keys;
+}
+
+inline bool IsNullableKeyType(TType* type) {
+    while (type->IsTagged()) {
+        type = AS_TYPE(TTaggedType, type)->GetBaseType();
+    }
+    return type->IsOptional() || type->IsNull();
+}
+
+template <typename TConverter>
+TMarkJoinKeys MakeMarkJoinKeys(const TBlockHashJoinSettings& settings, TSides<TConverter*> converters,
+                               const TSides<TVector<TType*>>& userTypes) {
+    TMarkJoinKeys keys;
+    for (ui32 index = 0; index < settings.MarkKeys.size(); ++index) {
+        const ui32 inputColumn = settings.MarkKeys[index];
+        TSides<ui32> packedColumns;
+        for (ESide side : EachSide) {
+            const auto& innerColumns = converters.SelectSide(side)->GetInnerColumns(inputColumn);
+            MKQL_ENSURE(innerColumns.size() == 1, "mark key must be a single packed column");
+            const auto* layout = converters.SelectSide(side)->GetTupleLayout();
+            const auto it = std::find_if(layout->KeyColumns.begin(), layout->KeyColumns.end(),
+                                         [&](const auto& column) { return column.OriginalColumnIndex == innerColumns.front(); });
+            MKQL_ENSURE(it != layout->KeyColumns.end(), "mark key is not a packed key column");
+            packedColumns.SelectSide(side) = std::distance(layout->KeyColumns.begin(), it);
+        }
+        MKQL_ENSURE(packedColumns.Build == packedColumns.Probe,
+                    "mark key is packed differently on build and probe sides");
+        keys.Columns.push_back(packedColumns.Build);
+        if (IsNullableKeyType(userTypes.Probe[inputColumn])) {
+            keys.ProbeNullable |= 1u << index;
+        }
+        if (IsNullableKeyType(userTypes.Build[inputColumn])) {
+            keys.BuildNullable |= 1u << index;
+        }
+    }
+    return keys;
+}
+
+template <typename TInputTypes, typename TKeyCols>
+void ApplyLeftBuildSwap(bool leftIsBuild, TSides<TInputTypes>& inputTypes, TSides<TKeyCols>& keyColumns,
+                        TDqRenames<ESide>& renames) {
+    if (!leftIsBuild) {
+        return;
+    }
+    std::swap(inputTypes.Build, inputTypes.Probe);
+    std::swap(keyColumns.Build, keyColumns.Probe);
+    for (auto& rename : renames) {
+        rename.Side = OtherSide(rename.Side);
+    }
+}
+
+inline ESide PreservedSideForLeftBuild(bool leftIsBuild) {
+    return leftIsBuild ? ESide::Build : ESide::Probe;
+}
+
+template <typename T>
+TSides<T> SidesForLeftBuild(bool leftIsBuild, T left, T right) {
+    if (leftIsBuild) {
+        return {.Build = std::move(left), .Probe = std::move(right)};
+    }
+    return {.Build = std::move(right), .Probe = std::move(left)};
+}
+
+inline TJoinFilters ParseJoinFiltersForBuildSide(const TComputationNodeFactoryContext& ctx, TCallable& callable,
+                                                 ui32 firstInput, bool leftIsBuild) {
+    TJoinFilters filters = ParseJoinFilters(ctx, callable, firstInput);
+    if (leftIsBuild) {
+        filters.SwapSides();
+    }
+    return filters;
+}
+
+inline TVector<ui32> EqualNullsInputColumns(const TVector<ui32>& equalNullsKeys, const TVector<ui32>& keyColumns) {
+    TVector<ui32> columns;
+    columns.reserve(equalNullsKeys.size());
+    for (ui32 joinKeyIdx : equalNullsKeys) {
+        MKQL_ENSURE(joinKeyIdx < keyColumns.size(), "EqualNulls key index is out of range");
+        columns.push_back(keyColumns[joinKeyIdx]);
+    }
+    return columns;
 }
 
 template <typename TKeyCols, typename TInputTypes>
@@ -1323,12 +1763,12 @@ void ApplyKeyColumnPermutation(TSides<TKeyCols>& keyColumns, TSides<TInputTypes>
     }
 }
 
-inline TSides<TVector<TType*>> ForceOptionalOnNullableSide(const TSides<TVector<TType*>>& itemTypes, EJoinKind kind,
-                                                           ESide nullableSide, const TTypeEnvironment& env) {
+inline TSides<TVector<TType*>> MakeHashJoinUserTypes(const TSides<TVector<TType*>>& itemTypes, EJoinKind kind,
+                                                    ESide preserved, const TTypeEnvironment& env) {
     TSides<TVector<TType*>> userTypes;
     for (ESide side : EachSide) {
         for (TType* thisType : itemTypes.SelectSide(side)) {
-            if (kind == EJoinKind::Left && side == nullableSide && !thisType->IsOptional()) {
+            if (PadsWithNulls(kind, preserved, side) && !thisType->IsOptional() && !thisType->IsNull()) {
                 userTypes.SelectSide(side).push_back(TOptionalType::Create(thisType, env));
             } else {
                 userTypes.SelectSide(side).push_back(thisType);
@@ -1341,7 +1781,9 @@ inline TSides<TVector<TType*>> ForceOptionalOnNullableSide(const TSides<TVector<
 template <TPhysicalJoin Join, typename Converter>
 struct TPackedTupleOutputBase : NNonCopyable::TMoveOnly {
     struct Empty {};
-    using BuildNullIfNeeded = std::conditional_t<Join.Kind == EJoinKind::Left, TPackResult, Empty>;
+    static constexpr bool Outer = Join.Kind == EJoinKind::Left || Join.Kind == EJoinKind::Full;
+    using TNullRows = std::conditional_t<Outer, TSides<TPackResult>, Empty>;
+    using MarksIfNeeded = std::conditional_t<Join.Mark, TPackResult, Empty>;
 
     TPackedTupleOutputBase(const TDqRenames<ESide>* renames, TSides<Converter*> converters)
         : Renames_(renames)
@@ -1361,6 +1803,29 @@ struct TPackedTupleOutputBase : NNonCopyable::TMoveOnly {
         return Output_.Build.AllocatedBytes() + Output_.Probe.AllocatedBytes();
     }
 
+    void InitNullRows(const TSides<TVector<TType*>>& types, auto pack) {
+        if constexpr (Outer) {
+            for (const auto side : EachSide) {
+                if (!PadsWithNulls(Join.Kind, Join.Preserved, side)) {
+                    continue;
+                }
+                const auto& columns = types.SelectSide(side);
+                auto& row = Nulls_.SelectSide(side);
+                auto* converter = Converters_.SelectSide(side);
+                if (columns.empty()) {
+                    // A keyless input can have only a row count, with no columns to pack.
+                    row.PackedTuples.resize(converter->GetTupleLayout()->TotalRowSize, 0);
+                    row.NTuples = 1;
+                    continue;
+                }
+                for (auto* type : columns) {
+                    MKQL_ENSURE(type->IsOptional() || type->IsNull(), "Expected an optional or null outer join column");
+                }
+                pack(converter, columns, row);
+            }
+        }
+    }
+
     auto MakeConsumeFn() {
         struct ConsumeFn {
             TPackedTupleOutputBase& Self;
@@ -1372,17 +1837,30 @@ struct TPackedTupleOutputBase : NNonCopyable::TMoveOnly {
                 }
             }
 
-            void operator()(TSingleTuple tuple) {
-                if constexpr (Join.Kind == EJoinKind::Left) {
-                    const TSingleTuple null{.PackedData = Self.Nulls_.PackedTuples.data(),
-                                            .OverflowBegin = Self.Nulls_.Overflow.data()};
+            void operator()(TSingleTuple tuple, ESide side) {
+                if constexpr (Outer) {
+                    const auto& nulls = Self.Nulls_.SelectSide(OtherSide(side));
                     TSides<TSingleTuple> row;
-                    row.SelectSide(Join.Preserved) = tuple;
-                    row.SelectSide(Join.NullSupplying()) = null;
+                    row.SelectSide(side) = tuple;
+                    row.SelectSide(OtherSide(side)) = {.PackedData = nulls.PackedTuples.data(),
+                                                       .OverflowBegin = nulls.Overflow.data()};
                     (*this)(row);
-                } else if constexpr (SemiOrOnlyJoin(Join.Kind)) {
+                } else if constexpr (Join.OutputsPreservedSideOnly()) {
                     Self.Output_.SelectSide(Join.Preserved)
                         .AppendTuple(tuple, Self.Converters_.SelectSide(Join.Preserved)->GetTupleLayout());
+                }
+            }
+
+            void operator()(TSingleTuple tuple, EMarkValue mark) {
+                if constexpr (Join.Mark) {
+                    const auto* layout = Self.Converters_.Build->GetTupleLayout();
+                    const TSingleTuple value{
+                        .PackedData = Self.Marks_.PackedTuples.data() + layout->TotalRowSize * static_cast<ui32>(mark),
+                        .OverflowBegin = Self.Marks_.Overflow.data()};
+                    (*this)(TSides<TSingleTuple>{.Build = value, .Probe = tuple});
+                } else {
+                    Y_UNUSED(tuple, mark);
+                    MKQL_ENSURE(false, "mark value in a join without a mark");
                 }
             }
         };
@@ -1391,20 +1869,20 @@ struct TPackedTupleOutputBase : NNonCopyable::TMoveOnly {
 
 protected:
     void AssertSizeIsSane() const {
-        if constexpr (LeftSemiOrOnly(Join.Kind)) {
-            MKQL_ENSURE(Output_.SelectSide(Join.NullSupplying()).NTuples == 0,
+        if constexpr (Join.OutputsPreservedSideOnly()) {
+            MKQL_ENSURE(Output_.SelectSide(OtherSide(Join.Preserved)).NTuples == 0,
                         "Left Only and Left Semi join types shouldn't collect any tuples on the non-output side");
-        } else if constexpr (Join.Kind == EJoinKind::Left || Join.Kind == EJoinKind::Inner ||
-                             Join.Kind == EJoinKind::Cross) {
+        } else {
             MKQL_ENSURE(Output_.Build.NTuples == Output_.Probe.NTuples,
-                        "Inner, Left and Cross join types must collect same amount of tuples from build and probe");
+                        "Join output must have the same number of rows on both sides");
         }
     }
 
     const TDqRenames<ESide>* Renames_;
     TSides<Converter*> Converters_;
     TSides<TPackResult> Output_;
-    BuildNullIfNeeded Nulls_;
+    TNullRows Nulls_;
+    MarksIfNeeded Marks_;
 };
 
 template <typename JoinType, typename OutputType, typename FlushSink>
@@ -1436,6 +1914,15 @@ EFetchResult RunPackedHashJoinBatch(TComputationContext& ctx, JoinType& join, Ou
     }
     onFlush(output.Flush());
     return EFetchResult::One;
+}
+
+inline NYql::NUdf::TCounter MakeJoinOutputRowsCounter(TComputationContext& ctx) {
+    if (!ctx.CountersProvider) {
+        return {};
+    }
+    // id will be assigned externally in future versions
+    const TString id = TString(Operator_Join) + "0";
+    return ctx.CountersProvider->GetCounter(id, Counter_OutputRows, /*deriv=*/false);
 }
 
 } // namespace NKikimr::NMiniKQL

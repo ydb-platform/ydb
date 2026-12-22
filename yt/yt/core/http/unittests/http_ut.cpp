@@ -1,5 +1,14 @@
-#include <yt/yt/core/test_framework/framework.h>
-#include <yt/yt/core/test_framework/test_key.h>
+#include <yt/yt/core/actions/invoker_util.h>
+
+#include <yt/yt/core/concurrency/async_stream.h>
+#include <yt/yt/core/concurrency/async_stream_helpers.h>
+#include <yt/yt/core/concurrency/poller.h>
+#include <yt/yt/core/concurrency/scheduler.h>
+#include <yt/yt/core/concurrency/thread_pool_poller.h>
+
+#include <yt/yt/core/crypto/tls.h>
+
+#include <yt/yt/core/dns/dns_resolver.h>
 
 #include <yt/yt/core/http/client.h>
 #include <yt/yt/core/http/compression.h>
@@ -16,7 +25,8 @@
 #include <yt/yt/core/https/config.h>
 #include <yt/yt/core/https/server.h>
 
-#include <yt/yt/core/dns/dns_resolver.h>
+#include <yt/yt/core/misc/error.h>
+#include <yt/yt/core/misc/finally.h>
 
 #include <yt/yt/core/net/config.h>
 #include <yt/yt/core/net/connection.h>
@@ -26,22 +36,14 @@
 
 #include <yt/yt/core/rpc/public.h>
 
-#include <yt/yt/core/concurrency/async_stream.h>
-#include <yt/yt/core/concurrency/async_stream_helpers.h>
-#include <yt/yt/core/concurrency/poller.h>
-#include <yt/yt/core/concurrency/scheduler.h>
-#include <yt/yt/core/concurrency/thread_pool_poller.h>
-
-#include <yt/yt/core/crypto/tls.h>
-
-#include <yt/yt/core/misc/error.h>
-#include <yt/yt/core/misc/finally.h>
+#include <yt/yt/core/test_framework/framework.h>
+#include <yt/yt/core/test_framework/test_key.h>
 
 #include <library/cpp/testing/common/network.h>
 
 #include <library/cpp/yt/string/stream.h>
 
-#include <library/cpp/yt/threading/atomic_object.h>
+#include <library/cpp/yt/system/atomic_object.h>
 
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -166,6 +168,8 @@ struct TFakeConnection
 {
     std::string Input;
     std::string Output;
+    TNetworkAddress RemoteAddress;
+    bool Reusable = true;
 
     TConnectionId GetId() const override
     {
@@ -216,7 +220,7 @@ struct TFakeConnection
 
     bool IsReusable() const override
     {
-        return true;
+        return Reusable;
     }
 
     TFuture<void> Abort() override
@@ -241,7 +245,7 @@ struct TFakeConnection
 
     const TNetworkAddress& GetRemoteAddress() const override
     {
-        THROW_ERROR_EXCEPTION("Not implemented");
+        return RemoteAddress;
     }
 
     int GetHandle() const override
@@ -657,6 +661,27 @@ TEST(THttpInputTest, Simple)
 
 ////////////////////////////////////////////////////////////////////////////////
 
+TEST(TConnectionPoolTest, IdleConnectionBecomesUnusable)
+{
+    auto dialer = New<TDialerMock>(/*underlying*/ nullptr);
+    auto config = New<TClientConfig>();
+    config->MaxIdleConnections = 1;
+    auto pool = New<TConnectionPool>(dialer, config, GetNullInvoker());
+
+    auto connection = New<TFakeConnection>();
+    pool->Release(connection);
+    // TLS can remain idle after TCP reports a peer disconnect.
+    connection->Reusable = false;
+
+    auto fresh = New<TFakeConnection>();
+    EXPECT_CALL(*dialer, Dial).WillOnce(testing::Return(MakeFuture<IConnectionPtr>(fresh)));
+    auto result = WaitFor(pool->Connect(connection->GetRemoteAddress()))
+        .ValueOrThrow();
+    EXPECT_EQ(fresh, result);
+}
+
+////////////////////////////////////////////////////////////////////////////////
+
 class THttpServerTest
     : public ::testing::TestWithParam<bool>
 {
@@ -781,7 +806,7 @@ class TRecordingDnsResolver
     : public NDns::IDnsResolver
 {
 public:
-    NThreading::TAtomicObject<NDns::TDnsResolveOptions> LastOptions;
+    TAtomicObject<NDns::TDnsResolveOptions> LastOptions;
 
     TFuture<TNetworkAddress> Resolve(
         const std::string& /*hostName*/,
@@ -1477,7 +1502,7 @@ INSTANTIATE_TEST_SUITE_P(WithTls, THttpServerTest, ::testing::Values(true));
 
 ////////////////////////////////////////////////////////////////////////////////
 
-TEST(THttpServerTest, TestOwnPoller)
+TEST(THttpServerTest, OwnPoller)
 {
     auto port = NTesting::GetFreePort();
     auto url = Format("http://localhost:%v", port);
@@ -1547,7 +1572,7 @@ TEST(THttpHandlerMatchingTest, Simple)
 
 ////////////////////////////////////////////////////////////////////////////////
 
-TEST(TRangeHeadersTest, Test)
+TEST(TRangeHeadersTest, ParseBytesRange)
 {
     auto headers = New<THeaders>();
     EXPECT_EQ(FindBytesRange(headers), std::nullopt);
@@ -1829,6 +1854,29 @@ TEST_W(TContentEncodingServerTest, RequestIsDecodedPerContentEncoding)
     auto headers = New<THeaders>();
     headers->Set("Content-Encoding", "gzip");
     auto rsp = WaitFor(Client->Post(TestUrl + "/echo", Encode(body, "gzip"), headers)).ValueOrThrow();
+
+    ASSERT_EQ(EStatusCode::OK, rsp->GetStatusCode());
+    EXPECT_EQ(ToString(body), ReadAll(rsp));
+}
+
+TEST_W(TContentEncodingServerTest, DecodedRequestHeadersDescribeDecodedBody)
+{
+    Server->AddHandler("/echo", BIND([] (const IRequestPtr& req, const IResponseWriterPtr& rsp) {
+        EXPECT_FALSE(req->GetHeaders()->Find("Content-Encoding"));
+        EXPECT_FALSE(req->GetHeaders()->Find("Content-Length"));
+        EXPECT_EQ("preserved", req->GetHeaders()->GetOrThrow("X-Test"));
+        New<TEchoHttpHandler>()->HandleRequest(req, rsp);
+    }));
+    Server->Start();
+
+    auto body = TSharedRef::FromString(std::string(10'000, 'd'));
+    auto encodedBody = Encode(body, "gzip");
+    auto headers = New<THeaders>();
+    headers->Set("Content-Encoding", "gzip");
+    headers->Set("Content-Length", ToString(encodedBody.Size()));
+    headers->Set("X-Test", "preserved");
+    auto rsp = WaitFor(Client->Post(TestUrl + "/echo", encodedBody, headers))
+        .ValueOrThrow();
 
     ASSERT_EQ(EStatusCode::OK, rsp->GetStatusCode());
     EXPECT_EQ(ToString(body), ReadAll(rsp));

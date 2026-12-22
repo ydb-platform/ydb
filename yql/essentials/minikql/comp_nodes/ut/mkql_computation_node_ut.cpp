@@ -1,6 +1,6 @@
 #include "mkql_computation_node_ut.h"
-#include "mkql_program_builder_test_utils.h"
 
+#include <yql/essentials/minikql/comp_nodes/test_support/mkql_program_builder_test_utils.h>
 #include <yql/essentials/minikql/mkql_node_printer.h>
 #include <yql/essentials/minikql/mkql_node_cast.h>
 #include <yql/essentials/minikql/mkql_string_util.h>
@@ -2849,6 +2849,56 @@ Y_UNIT_TEST_LLVM(TestNow) {
     const auto graph = setup.BuildGraph(pgmReturn);
     const auto tuple = graph->GetValue();
     UNIT_ASSERT_VALUES_EQUAL(tuple.GetElement(0).template Get<ui64>(), expectedValue);
+}
+
+Y_UNIT_TEST_LLVM(TestSkipMappedListDoesNotEvaluateSkippedItems) {
+    for (const auto& rows : {TVector<ui64>{}, TVector<ui64>{0}, TVector<ui64>{0, 1, 2}}) {
+        for (const ui64 count : {0ULL, 1ULL, 2ULL, 3ULL, 4ULL}) {
+            TSetup<LLVM> setup;
+            auto& pb = *setup.PgmBuilder;
+            const auto skipCount = NTest::ConvertValueToLiteralNode(pb, count);
+            const auto list = pb.LazyList(NTest::ConvertValueToLiteralNode(pb, rows));
+            const auto mapped = pb.Map(list, [&](TRuntimeNode item) {
+                const auto checked = pb.Ensure(item, pb.GreaterOrEqual(item, skipCount),
+                                               NTest::ConvertValueToLiteralNode(pb, TStringBuf("Skipped item was evaluated")), "", 0, 0);
+                return pb.Add(checked, NTest::ConvertValueToLiteralNode(pb, ui64(10)));
+            });
+            const auto graph = setup.BuildGraph(pb.Skip(mapped, skipCount));
+            TVector<ui64> expected;
+            for (ui64 index = count; index < rows.size(); ++index) {
+                expected.push_back(rows[index] + 10);
+            }
+            AssertUnboxedValueElementEqual(graph->GetValue(), expected);
+        }
+    }
+}
+
+Y_UNIT_TEST_LLVM(TestSkipStreamPreservesOutputOnYieldAndFinish) {
+    using TRow = std::tuple<ui64, TString>;
+    const TVector<TRow> rows = {{0, "0"}, {1, "1"}, {2, "2"}, {0, "4"}, {1, "6"}, {2, "7"}, {0, "8"}, {1, "9"}, {2, "10"}, {0, "11"}, {1, "13"}, {2, "14"}};
+    for (ui64 count = 0; count <= rows.size() + 1; ++count) {
+        TSetup<LLVM> setup;
+        auto& pb = *setup.PgmBuilder;
+        TCallableBuilder source(*setup.Env, "TestYieldStream", pb.NewStreamType(NTest::ConvertToMinikqlType<TRow>(pb)));
+        const auto graph = setup.BuildGraph(pb.Skip(TRuntimeNode(source.Build(), /*isImmediate=*/false), NTest::ConvertValueToLiteralNode(pb, count)));
+        const auto stream = graph->GetValue();
+        auto index = Min<ui64>(count, rows.size());
+        for (;;) {
+            NUdf::TUnboxedValue value = NUdf::TUnboxedValuePod(ui64(42));
+            const auto status = stream.Fetch(value);
+            if (status == NUdf::EFetchStatus::Ok) {
+                UNIT_ASSERT(index < rows.size());
+                AssertUnboxedValueElementEqual(value, rows[index++]);
+            } else {
+                AssertUnboxedValueElementEqual(value, ui64(42));
+                if (status == NUdf::EFetchStatus::Finish) {
+                    break;
+                }
+                UNIT_ASSERT_VALUES_EQUAL(status, NUdf::EFetchStatus::Yield);
+            }
+        }
+        UNIT_ASSERT_VALUES_EQUAL(index, rows.size());
+    }
 }
 
 Y_UNIT_TEST_LLVM(TestSkipAndTakeOverStream) {

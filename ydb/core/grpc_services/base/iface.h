@@ -1,5 +1,7 @@
 #pragma once
 
+#include <ydb/core/audit/audit_log.h>
+
 #include <util/generic/fwd.h>
 #include <ydb/library/actors/wilson/wilson_span.h>
 
@@ -27,14 +29,19 @@ struct  TRlPath;
 
 namespace NGRpcService {
 
-using TAuditLogParts = TVector<std::pair<TString, TString>>;
+using TAuditLogParts = NAudit::TAuditLogFields;
 using TAuditLogHook = std::function<void (ui32 status, const TAuditLogParts&)>;
 
 class IRequestCtxBaseMtSafe {
 public:
     void EnablePathNormalization() noexcept;
     void DisablePathNormalization() noexcept;
-    TString NormalizePath(TStringBuf path) const;
+    // With relative paths enabled, resolve relative paths against base.
+    // An empty base means the request's database path. A relative base is resolved
+    // against that database; an absolute base is used as-is.
+    // With relative paths disabled, base is ignored and only aliases are applied.
+    // logicalPath receives the resolved path before alias mapping, for client-visible names.
+    TString NormalizePath(TStringBuf path, TStringBuf base = {}, TString* logicalPath = nullptr) const;
 
     virtual TMaybe<TString> GetTraceId() const = 0;
     virtual NWilson::TTraceId GetWilsonTraceId() const = 0;

@@ -30,7 +30,7 @@ class PreparationTests(unittest.TestCase):
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name)
         self.cache = self.root / "cache"
-        self.data = b"// [BEGIN topic_create]\ncreateTopic();\n// [END topic_create]\n"
+        self.data = b"// [START topic_create]\ncreateTopic();\n// [END topic_create]\n"
         self.path = "examples/ydb_tech/topic/main.ts"
         self.source = {
             "repository": "https://github.com/ydb-platform/ydb-js-sdk",
@@ -45,8 +45,18 @@ class PreparationTests(unittest.TestCase):
         }}}
         self.page = self.root / "ru" / "topic.md"
         self.page.parent.mkdir()
-        self.page.write_text("{% code \"/.generated/sdk-snippets/javascript/examples/ydb_tech/topic/main.ts\" "
-                             "lang=\"typescript\" lines=\"[BEGIN topic_create]-[END topic_create]\" %}\n")
+        self.page.write_text(
+            '{% code "/.generated/sdk-snippets/javascript/examples/ydb_tech/topic/main.ts#topic_create" '
+            'lang="typescript" %}\n'
+        )
+
+    def test_requires_a_single_named_region(self):
+        original = self.page.read_text()
+        for selector in ("", "#", "#a#b", "#../topic_create", '#topic_create" lines="1-9'):
+            with self.subTest(selector=selector):
+                self.page.write_text(original.replace("#topic_create", selector))
+                with self.assertRaises(cli.SnippetError):
+                    self.prepare(github=FakeGitHub(self.data))
 
     def prepare(self, **kwargs):
         cli.prepare(self.root, self.manifest, self.lock, self.cache, **kwargs)
@@ -150,13 +160,13 @@ class PreparationTests(unittest.TestCase):
 class RegionTests(unittest.TestCase):
     def test_invalid_regions_are_rejected(self):
         invalid = [
-            "// [BEGIN a]\n// [END a]",
-            "// [END a]\nx\n// [BEGIN a]",
-            "// [BEGIN a]\n// [BEGIN b]\nx\n// [END b]\n// [END a]",
-            "// [BEGIN a]\nx\n// [END b]",
-            "// [BEGIN a]\nx",
-            "// [BEGIN auth-static]\nx\n// [END auth-static]",
-            "// [BEGIN a]\nx\n// [END a]\n// [BEGIN a]\nx\n// [END a]",
+            "// [START a]\n// [END a]",
+            "// [END a]\nx\n// [START a]",
+            "// [START a]\n// [START b]\nx\n// [END b]\n// [END a]",
+            "// [START a]\nx\n// [END b]",
+            "// [START a]\nx",
+            "// [START auth-static]\nx\n// [END auth-static]",
+            "// [START a]\nx\n// [END a]\n// [START a]\nx\n// [END a]",
         ]
         for source in invalid:
             with self.subTest(source=source), self.assertRaises(cli.SnippetError):

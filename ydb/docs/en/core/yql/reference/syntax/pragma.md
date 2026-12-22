@@ -64,6 +64,21 @@ SELECT * FROM test;`
 
 The prefix is not added if the table name is an absolute path (starts with /).
 
+### RelativePathPrefix {#relative-path-prefix}
+
+| Value type | Default |
+| --- | --- |
+| String | — |
+
+Sets the prefix for schema object paths relative to the database root. The `RelativePathPrefix` value must be a string literal and must not start with `/`. Specify the pragma only once, only at the top level, and before SQL statements. It cannot be combined with `TablePathPrefix`. The pragma applies only to relative schema object paths in the SQL query; absolute paths remain unchanged.
+
+```yql
+PRAGMA RelativePathPrefix = "folder";
+SELECT * FROM test;
+```
+
+{% if feature_bulk_tables and backend_name != "YDB" %}
+
 ### UseTablePrefixForEach {#use-table-prefix-for-each}
 
 | Value type | Default |
@@ -71,6 +86,12 @@ The prefix is not added if the table name is an absolute path (starts with /).
 | Flag | false |
 
 EACH uses [TablePathPrefix](#table-path-prefix) for each list item.
+
+{% else %}
+
+<a id="use-table-prefix-for-each"></a>
+
+{% endif %}
 
 ### Warning {#warning}
 
@@ -207,7 +228,7 @@ Output the [column order](select/order_by.md) in SELECT/JOIN/UNION ALL and prese
 
 ### PositionalUnionAll {#positionalunionall}
 
-Enable the standard column-by-column execution for [UNION ALL](select/union.md#unionall). This automatically enables
+Enable the standard column-by-column execution for [UNION ALL](select/union.md#union-all). This automatically enables
 [ordered columns](#orderedcolumns).
 
 ### RegexUseRe2
@@ -250,6 +271,31 @@ UnicodeLiterals is a [scoped](pragma.md#pragmascope) setting.
 When this mode is enabled, a warning will be generated for string literals without suffixes like "foo"/'bar'/@@multiline@@. It can be suppressed by explicitly choosing the suffix `s` for the `String` type, or `u` for the `Utf8` type.
 WarnUntypedStringLiterals is a [scoped](pragma.md#pragmascope) setting.
 
+{% if backend_name != "YDB" %}
+
+### RuntimeLogLevel {#runtime-log-level}
+
+| Value type | Default |
+| --- | --- |
+| String, one of `Trace`, `Debug`, `Info`, `Notice`, `Warn`, `Error`, `Fatal` | `Info` |
+
+Allows you to change the logging level of calculations (for example, for UDFs) during query execution or at the stage of declaring the UDF signature.
+
+{% endif %}
+
+### SimplePg
+
+`SimplePg`/`DisableSimplePg`
+
+| Value Type | Default |
+| --- | --- |
+| Flag | false |
+
+When enabled, functions from the [SimplePg](../udf/list/simple_pg.md) module are imported into the global function scope.
+When disabled, the `SimplePg::` prefix is ​​required to call them.
+
+`SimplePg` is a [scoped](#pragmascope) setting.
+
 ### AllowDotInAlias
 
 | Value type | Default |
@@ -282,7 +328,7 @@ Increasing the limit on the number of dimensions in [GROUP BY](select/group-by.m
 | --- | --- |
 | Positive number | 5 |
 
-Increasing the limit on the number of dimensions in [GROUP BY](select/group-by.md#rollup-cube-group-sets).
+Increasing the limit on the number of dimensions in [GROUP BY](select/group-by.md#rollup).
 
 Use this option with care, because the computational complexity of the query grows exponentially with the number of dimensions.
 
@@ -447,7 +493,7 @@ SELECT $foo;
 | ----- | ------------------------ |
 | 0     | Cost-based optimizer is disabled. |
 | 1     | Cost-based optimizer is disabled, but estimates are computed and available. |
-| 2     | Cost-based optimizer is enabled only for queries that include [column-oriented tables](../concepts/glossary.md#column-oriented-table). |
+| 2     | Cost-based optimizer is enabled only for queries that include [column-oriented tables](../../../concepts/glossary.md#column-oriented-table). |
 | 3     | Cost-based optimizer is enabled for all queries, but `LookupJoin` is preferred for row-oriented tables. |
 | 4     | Cost-based optimizer is enabled for all queries. |
 
@@ -511,6 +557,15 @@ Selecting a cluster for calculations that don't access tables.
 | Flag | false |
 
 Getting diagnostic information from YQL as an additional result of a query.
+
+{% if backend_name != "YDB" %}
+
+### `DebugPositions`
+
+Disable deduplication of expression evaluation that may lead to errors (`Ensure`/`Unwrap` or UDF call).
+This may result in slower query at the cost of increasing the precision of the position that will be tied to a runtime error.
+
+{% endif %}
 
 {% endif %}
 

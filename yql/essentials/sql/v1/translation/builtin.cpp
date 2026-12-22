@@ -10,7 +10,7 @@
 #include <yql/essentials/ast/yql_type_string.h>
 #include <yql/essentials/public/udf/udf_data_type.h>
 #include <yql/essentials/core/sql_types/simple_types.h>
-#include <yql/essentials/core/sql_types/spark_functions.h>
+#include <yql/essentials/core/spark_meta/functions.h>
 #include <yql/essentials/core/langver/feature.gen.h>
 #include <yql/essentials/minikql/mkql_program_builder.h>
 #include <yql/essentials/minikql/mkql_type_ops.h>
@@ -40,10 +40,16 @@ TNodePtr ApplySparkBinding(TPosition pos, TStringBuf binding, const TVector<TNod
     return new TCallNodeImpl(pos, "Apply", applyArgs);
 }
 
-TNodeResult BuildSparkAggregation(TPosition pos, TStringBuf name, TNodePtr input, EAggregateMode mode) {
+TNodeResult BuildSparkAggregation(TPosition pos, TStringBuf name, const TVector<TNodePtr>& arguments, EAggregateMode mode) {
     const auto& function = NYql::NSpark::GetAggregateFunction(name);
+    TNodePtr input = arguments.front();
     if (!function.PreprocessorBinding.empty()) {
-        input = ApplySparkBinding(pos, function.PreprocessorBinding, {input});
+        TVector<TNodePtr> preprocessArguments{input};
+        if (function.HasNullTreatment) {
+            preprocessArguments.push_back(arguments.size() == 2 ? arguments[1]
+                                                                : new TCallNodeImpl(pos, "Bool", {BuildQuotedAtom(pos, "false")}));
+        }
+        input = ApplySparkBinding(pos, function.PreprocessorBinding, preprocessArguments);
     }
     TVector<TNodePtr> aggregates(Reserve(function.Arity));
     for (ui32 index = 0; index < function.Arity; ++index) {
@@ -388,6 +394,42 @@ public:
     TYqlAsAtom(TPosition pos, const TVector<TNodePtr>& args)
         : TLiteralStringAtom(pos, args.size() == 1 ? args[0] : nullptr, "Literal string is required as argument")
     {
+    }
+};
+
+class TDynamicImport final: public TCallNode {
+public:
+    TDynamicImport(TPosition pos, const TVector<TNodePtr>& args)
+        : TCallNode(pos, "LazyBind!", 2, 2, args)
+    {
+    }
+
+    bool DoInit(TContext& ctx, ISource* src) override {
+        if (!ctx.EnsureAvailable(Pos_, NYql::NFeature::DynamicLibrary) || !ValidateArguments(ctx)) {
+            return false;
+        }
+        const auto* name = Args_[0]->GetLiteral("String");
+        const auto* symbol = Args_[1]->GetLiteral("String");
+        if (!name || !symbol) {
+            ctx.Error(Pos_) << "DynamicImport requires literal module name and symbol strings";
+            return false;
+        }
+        if (name->empty() || symbol->empty()) {
+            ctx.Error(Pos_) << "DynamicImport module name and symbol name must not be empty";
+            return false;
+        }
+        if (name->Contains('/')) {
+            ctx.Error(Pos_) << "Dynamic library name must not contain '/': " << *name;
+            return false;
+        }
+        const TString moduleName = TStringBuilder() << "/dynlib/" << *name;
+        Args_[0] = BuildQuotedAtom(Args_[0]->GetPos(), moduleName);
+        Args_[1] = BuildQuotedAtom(Args_[1]->GetPos(), *symbol);
+        return TCallNode::DoInit(ctx, src);
+    }
+
+    TPtr DoClone() const override {
+        return new TDynamicImport(GetPos(), CloneContainer(Args_));
     }
 };
 
@@ -3328,6 +3370,7 @@ struct TBuiltinFuncData {
 
             // Atom builtins
             {"asatom", {"AsAtom", "Normal", BuildSimpleBuiltinFactoryCallback<TYqlAsAtom>()}},
+            {"dynamicimport", {"DynamicImport", "Normal", BuildSimpleBuiltinFactoryCallback<TDynamicImport>(), NYql::NFeature::DynamicLibrary.MinLangVer}},
             {"secureparam", {"SecureParam", "Normal", BuildNamedBuiltinFactoryCallback<TYqlAtom>("SecureParam")}},
 
             {"void", {"Void", "Normal", BuildNamedArgcBuiltinFactoryCallback<TCallNodeImpl>("Void", 0, 0)}},
@@ -3953,6 +3996,14 @@ TNodeResult BuildBuiltinFunc(
         }
     }
 
+    // Choose the TestBit implementation by language version unless TestBitStringSemantics overrides it.
+    if (ns == "core" && name == "TestBit") {
+        const TStringBuf defaultImplementation = ctx.Settings.LangVer >= NYql::NFeature::TestBit.MinLangVer
+                                                     ? "TestBitNew"
+                                                     : "TestBitLegacy";
+        name = ctx.Scoped->TestBitImplementation.GetOrElse(defaultImplementation);
+    }
+
     TString lowerName = to_lower(name);
 
     TString moduleResource;
@@ -3981,7 +4032,7 @@ TNodeResult BuildBuiltinFunc(
                 ctx.Error(pos) << "Spark aggregate functions do not support OVER";
                 return std::unexpected(ESQLError::Basic);
             }
-            return BuildSparkAggregation(pos, lowerName, args.front(), aggMode);
+            return BuildSparkAggregation(pos, lowerName, args, aggMode);
         }
         return TNonNull(ApplySparkBinding(pos, functionInfo->GetBindingName(args.size()), args));
     }
@@ -4398,6 +4449,10 @@ TNodeResult BuildBuiltinFunc(
                 return Wrap(BuildYqlWindow(pos, std::move(wargs)));
             }
 
+            if (isYqlSelect && IsIn({"sessionwindow", "sessionstart", "sessionstate"}, normalizedName)) {
+                return UnsupportedYqlSelect(ctx, funcInfo.CanonicalSqlName);
+            }
+
             if (isYqlSelect && normalizedName == "grouping") {
                 return Wrap(BuildYqlGrouping(pos, args));
             }
@@ -4780,10 +4835,10 @@ void EnumerateBuiltins(const std::function<void(std::string_view name, const TFu
         };
     }
 
-    NYql::NSpark::EnumerateFunctions([&map](const TString& name, const TString& bindingName) {
-        if (!bindingName.empty()) {
+    NYql::NSpark::EnumerateFunctions([&map](const TString& name, const NYql::NSpark::TFunction& function) {
+        if (function.IsAggregate || !function.BindingName.empty()) {
             map[TString("Spark::") + name] = {
-                .Kind = "Normal",
+                .Kind = function.IsAggregate ? "Agg" : "Normal",
             };
         }
     });

@@ -1,12 +1,13 @@
-#include "scan.h"
+#include "factory.h"
 
-#include <ydb/core/kqp/compute_actor/kqp_compute_events.h>
+#include <ydb/core/kqp/common/events/scan.h>
 
 #include <ydb/core/sys_view/auth/group_members.h>
 #include <ydb/core/sys_view/auth/groups.h>
 #include <ydb/core/sys_view/auth/owners.h>
 #include <ydb/core/sys_view/auth/permissions.h>
 #include <ydb/core/sys_view/auth/users.h>
+#include <ydb/core/sys_view/common/common.h>
 #include <ydb/core/sys_view/common/registry.h>
 #include <ydb/core/sys_view/compile_cache/compile_cache.h>
 #include <ydb/core/sys_view/nodes/nodes.h>
@@ -38,6 +39,20 @@ namespace NKikimr {
 namespace NSysView {
 
 using NKikimrSysView::ESysViewType;
+
+namespace {
+
+THolder<NActors::IActor> CreateSystemViewScanImpl(const NActors::TActorId& ownerId, ui32 scanId,
+    const TString& database, const TMaybe<NKikimrSysView::TSysViewDescription>& sysViewInfo,
+    const TTableId& tableId, const TString& tablePath,
+    TVector<TSerializedTableRange> ranges, const TArrayRef<NMiniKQL::TKqpComputeContextBase::TColumn>& columns,
+    TIntrusiveConstPtr<NACLib::TUserToken> userToken, bool reverse);
+
+THolder<NActors::IActor> CreateSystemViewScanImpl(const NActors::TActorId& ownerId, ui32 scanId,
+    const TString& database, const TMaybe<NKikimrSysView::TSysViewDescription>& sysViewInfo,
+    const TTableId& tableId, const TString& tablePath,
+    const TTableRange& tableRange, const TArrayRef<NMiniKQL::TKqpComputeContextBase::TColumn>& columns,
+    TIntrusiveConstPtr<NACLib::TUserToken> userToken, bool reverse);
 
 class TSysViewRangesReader : public TActor<TSysViewRangesReader> {
 public:
@@ -77,6 +92,7 @@ public:
             hFunc(NKqp::TEvKqpCompute::TEvScanDataAck, Handle);
             hFunc(NKikimr::NKqp::TEvKqpCompute::TEvScanData, Handle);
             hFunc(NKikimr::NKqp::TEvKqpCompute::TEvScanError, ResendToOwnerAndDie);
+            hFunc(NKikimr::NKqp::TEvKqpCompute::TEvScanWarning, Handle);
             hFunc(NKqp::TEvKqp::TEvAbortExecution, HandleAbortExecution);
             cFunc(TEvents::TEvPoison::EventType, PassAway);
             hFunc(NActors::TEvInterconnect::TEvNodeDisconnected, ResendToOwnerAndDie);
@@ -97,7 +113,7 @@ public:
         Y_DEBUG_ABORT_UNLESS(ack->Sender == OwnerId);
         if (!ScanActorId) {
             if (CurrentRange < Ranges.size()) {
-                auto actor = CreateSystemViewScan(
+                auto actor = CreateSystemViewScanImpl(
                     SelfId(), ScanId, Database, SysViewInfo, TableId, TablePath, Ranges[CurrentRange].ToTableRange(),
                     Columns, UserToken, Reverse);
                 ScanActorId = Register(actor.Release());
@@ -125,6 +141,10 @@ public:
         }
 
         TBase::Send(OwnerId, THolder(data->Release().Release()));
+    }
+
+    void Handle(NKqp::TEvKqpCompute::TEvScanWarning::TPtr& ev) {
+        TBase::Send(OwnerId, ev->Release().Release());
     }
 
     void HandleAbortExecution(NKqp::TEvKqp::TEvAbortExecution::TPtr& ev) {
@@ -171,7 +191,7 @@ private:
     TMaybe<TActorId> ScanActorId;
 };
 
-THolder<NActors::IActor> CreateSystemViewScan(
+THolder<NActors::IActor> CreateSystemViewScanImpl(
     const NActors::TActorId& ownerId,
     ui32 scanId,
     const TString& database,
@@ -183,8 +203,18 @@ THolder<NActors::IActor> CreateSystemViewScan(
     TIntrusiveConstPtr<NACLib::TUserToken> userToken,
     bool reverse
 ) {
+    if (ranges.empty()) {
+        auto scan = CreateSystemViewScanImpl(ownerId, scanId, database, sysViewInfo, tableId, tablePath,
+            TTableRange({}, false, {}, false), columns, std::move(userToken), reverse);
+        if (auto* mode = dynamic_cast<TSystemViewScanMode*>(scan.Get())) {
+            mode->SetEmptyScan();
+            return scan;
+        }
+        return {};
+    }
+
     if (ranges.size() == 1) {
-        return CreateSystemViewScan(ownerId, scanId, database, sysViewInfo, tableId, tablePath, ranges[0].ToTableRange(),
+        return CreateSystemViewScanImpl(ownerId, scanId, database, sysViewInfo, tableId, tablePath, ranges[0].ToTableRange(),
                                     columns, std::move(userToken), reverse);
     } else {
         return MakeHolder<TSysViewRangesReader>(ownerId, scanId, database, sysViewInfo, tableId, tablePath, ranges,
@@ -192,7 +222,7 @@ THolder<NActors::IActor> CreateSystemViewScan(
     }
 }
 
-THolder<NActors::IActor> CreateSystemViewScan(
+THolder<NActors::IActor> CreateSystemViewScanImpl(
     const NActors::TActorId& ownerId,
     ui32 scanId,
     const TString& database,
@@ -282,6 +312,35 @@ THolder<NActors::IActor> CreateSystemViewScan(
     default:
         return {};
     }
+}
+
+class TSystemViewScanFactory final : public ISystemViewScanFactory {
+public:
+    THolder<NActors::IActor> Create(const NActors::TActorId& ownerId, ui32 scanId,
+        const TString& database, const TMaybe<NKikimrSysView::TSysViewDescription>& sysViewInfo,
+        const TTableId& tableId, const TString& tablePath,
+        TVector<TSerializedTableRange> ranges, const TArrayRef<NMiniKQL::TKqpComputeContextBase::TColumn>& columns,
+        TIntrusiveConstPtr<NACLib::TUserToken> userToken, bool reverse) const override
+    {
+        return CreateSystemViewScanImpl(ownerId, scanId, database, sysViewInfo, tableId, tablePath,
+            std::move(ranges), columns, std::move(userToken), reverse);
+    }
+
+    THolder<NActors::IActor> Create(const NActors::TActorId& ownerId, ui32 scanId,
+        const TString& database, const TMaybe<NKikimrSysView::TSysViewDescription>& sysViewInfo,
+        const TTableId& tableId, const TString& tablePath,
+        const TTableRange& tableRange, const TArrayRef<NMiniKQL::TKqpComputeContextBase::TColumn>& columns,
+        TIntrusiveConstPtr<NACLib::TUserToken> userToken, bool reverse) const override
+    {
+        return CreateSystemViewScanImpl(ownerId, scanId, database, sysViewInfo, tableId, tablePath,
+            tableRange, columns, std::move(userToken), reverse);
+    }
+};
+
+} // namespace
+
+ISystemViewScanFactory* CreateSystemViewScanFactory() {
+    return new TSystemViewScanFactory;
 }
 
 } // NSysView

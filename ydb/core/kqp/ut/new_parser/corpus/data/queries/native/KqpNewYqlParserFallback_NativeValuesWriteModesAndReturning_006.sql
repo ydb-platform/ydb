@@ -1,0 +1,1 @@
+DELETE FROM w WHERE id=3 RETURNING id,value;

@@ -4,6 +4,26 @@
 
 namespace NKikimr::NBlobDepot {
 
+    void TBlobDepotAgent::TBlocksManager::RefreshBlock(ui64 tabletId, TBlock& block) {
+        NKikimrBlobDepot::TEvQueryBlocks queryBlocks;
+        queryBlocks.AddTabletIds(tabletId);
+        block.RefreshId = Agent.Issue(std::move(queryBlocks), this, std::make_shared<TQueryBlockContext>(
+            TActivationContext::Monotonic(), tabletId));
+    }
+
+    void TBlobDepotAgent::TBlocksManager::RevokeLeases() {
+        for (auto& [tabletId, block] : Blocks) {
+            block.ExpirationTimestamp = TMonotonic::Zero();
+            if (block.RefreshId) {
+                // A late reply must not renew a revoked lease. Keep waiters on the replacement query.
+                Agent.DropTabletRequest(std::exchange(block.RefreshId, 0));
+                if (!block.PendingBlockChecks.Empty()) {
+                    RefreshBlock(tabletId, block);
+                }
+            }
+        }
+    }
+
     NKikimrProto::EReplyStatus TBlobDepotAgent::TBlocksManager::CheckBlockForTablet(ui64 tabletId, std::optional<ui32> generation,
             TQuery *query, ui32 *blockedGeneration) {
         NKikimrProto::EReplyStatus status = NKikimrProto::UNKNOWN;
@@ -19,10 +39,7 @@ namespace NKikimr::NBlobDepot {
         }
         bool refreshQueried = false;
         if (status != NKikimrProto::BLOCKED && now + block.TimeToLive / 2 >= block.ExpirationTimestamp && !block.RefreshId) {
-            NKikimrBlobDepot::TEvQueryBlocks queryBlocks;
-            queryBlocks.AddTabletIds(tabletId);
-            block.RefreshId = Agent.Issue(std::move(queryBlocks), this, std::make_shared<TQueryBlockContext>(
-                TActivationContext::Monotonic(), tabletId));
+            RefreshBlock(tabletId, block);
             refreshQueried = true;
         }
         if (status == NKikimrProto::UNKNOWN) {
@@ -96,7 +113,9 @@ namespace NKikimr::NBlobDepot {
 
     void TBlobDepotAgent::TBlocksManager::SetBlockForTablet(ui64 tabletId, ui32 blockedGeneration, TMonotonic timestamp, TDuration timeToLive) {
         auto& block = Blocks[tabletId];
-        Y_ABORT_UNLESS(block.BlockedGeneration <= blockedGeneration);
+        if (blockedGeneration < block.BlockedGeneration) {
+            return; // a newer block notification overtook this response
+        }
         block.BlockedGeneration = blockedGeneration;
         block.TimeToLive = timeToLive;
         block.ExpirationTimestamp = timestamp + timeToLive;
@@ -104,6 +123,7 @@ namespace NKikimr::NBlobDepot {
             Agent.DropTabletRequest(block.RefreshId);
             block.RefreshId = 0;
         }
+        IssueOnUpdateBlock(block);
     }
 
     void TBlobDepotAgent::TBlocksManager::OnBlockedTablets(const NProtoBuf::RepeatedPtrField<NKikimrBlobDepot::TEvPushNotify::TBlockedTablet>& tablets) {

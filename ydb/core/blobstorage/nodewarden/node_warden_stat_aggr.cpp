@@ -4,6 +4,11 @@ using namespace NKikimr;
 using namespace NStorage;
 
 void TNodeWarden::ReportLatencies() {
+    // The pipe queues every message until connected. The next tick sends a full snapshot.
+    if (!RegisteredAtController) {
+        return;
+    }
+
     std::unique_ptr<TEvBlobStorage::TEvControllerUpdateGroupStat> ev;
 
     for (const auto& kv : PerAggregatorInfo) {

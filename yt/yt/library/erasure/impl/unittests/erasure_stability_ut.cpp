@@ -2,6 +2,8 @@
 
 #include <yt/yt/library/erasure/impl/codec.h>
 
+#include <library/cpp/yt/compact_containers/compact_vector.h>
+
 #include <util/random/random.h>
 
 namespace NYT::NErasure {
@@ -37,7 +39,7 @@ TEST_P(TErasureStabilityTest, TErasureStabilityTest)
     }
 
     const auto& codecParams = codec->GetParams();
-    std::vector<TSharedRef> dataParts;
+    TCompactVector<TSharedRef, 3> dataParts;
     for (int i = 0; i < codecParams.DataPartCount; ++i) {
         dataParts.push_back(TSharedRef::FromBlob(GenerateDataBuffer(codecParams.WordSize)));
     }

@@ -1,6 +1,8 @@
 **/*.tar.gz
 .generated/
 
+# Keep generated instructions separate from the tracked AGENTS.md.
+/.ruler-generated/
 
 # START Ruler Generated Files
 /.agents/skills
@@ -23,6 +25,5 @@
 /.windsurf/rules
 /.windsurf/rules.bak
 /.windsurf/skills
-/AGENTS.md
 /AGENTS.md.bak
 # END Ruler Generated Files

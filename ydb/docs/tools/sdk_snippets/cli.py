@@ -24,7 +24,7 @@ STAGING_ROOT = ".generated/sdk-snippets"
 REPOSITORY = re.compile(r"https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)\Z")
 SHA = re.compile(r"[0-9a-f]{40}\Z")
 DIGEST = re.compile(r"[0-9a-f]{64}\Z")
-MARKER = re.compile(r"\[(BEGIN|END) ([A-Za-z0-9_]+)\]")
+MARKER = re.compile(r"\[(START|END) ([A-Za-z0-9_]+)\]")
 DIRECTIVE = re.compile(r"\{%\s*code\s+([\"'])(.*?)\1(.*?)%\}")
 ATTRIBUTE = re.compile(r"([a-z-]+)\s*=\s*([\"'])(.*?)\2")
 
@@ -303,22 +303,23 @@ def update(manifest_path, lock_path, cache, sdk=None, ref=None, kind=None, githu
 def regions(text, label):
     found = {}
     opened = None
-    for index, line in enumerate(text.splitlines()):
+    lines = text.splitlines()
+    for index, line in enumerate(lines):
         markers = list(MARKER.finditer(line))
-        if ("[BEGIN " in line or "[END " in line) and len(markers) != 1:
+        if ("[START " in line or "[END " in line) and len(markers) != 1:
             raise SnippetError("{}:{}: invalid region marker".format(label, index + 1))
         if not markers:
             continue
         marker = markers[0]
         action, name = marker.groups()
-        if action == "BEGIN":
+        if action == "START":
             if opened or name in found:
                 raise SnippetError("{}:{}: nested or duplicate region {}".format(label, index + 1, name))
             opened = (name, index)
         else:
             if not opened or opened[0] != name:
                 raise SnippetError("{}:{}: unmatched region {}".format(label, index + 1, name))
-            content = "\n".join(text.splitlines()[opened[1] + 1:index])
+            content = "\n".join(lines[opened[1] + 1:index])
             if not content.strip():
                 raise SnippetError("{}:{}: empty region {}".format(label, index + 1, name))
             found[name] = content
@@ -350,16 +351,18 @@ def directives(root):
             if not matches:
                 raise SnippetError("{}:{}: malformed SDK code directive".format(page, number))
             for match in matches:
-                path = match[2]
+                path, _, region = match[2].partition("#")
+                if not re.fullmatch(r"[A-Za-z0-9_]+", region):
+                    raise SnippetError("{}:{}: expected a named SDK region after #".format(page, number))
                 if not path.startswith("/" + STAGING_ROOT + "/"):
                     raise SnippetError("{}:{}: SDK snippets require a root-relative staging path".format(page, number))
                 attributes = ATTRIBUTE.findall(match[3])
-                attrs = {}
+                attrs = {"region": region}
                 remainder = ATTRIBUTE.sub("", match[3]).strip()
                 if remainder:
                     raise SnippetError("{}:{}: unsupported SDK code attributes".format(page, number))
                 for key, _, value in attributes:
-                    if key in attrs or key not in ("lang", "lines", "keep-indents"):
+                    if key in attrs or key not in ("lang", "keep-indents"):
                         raise SnippetError("{}:{}: duplicate or unsupported attribute {}".format(page, number, key))
                     attrs[key] = value
                 if not attrs.get("lang"):
@@ -402,10 +405,8 @@ def validate(root, manifest, lock, staging=None):
         label = "{}:{}".format(page.relative_to(root), number)
         if sdk not in sources or key not in text_by_path or not allowed(path, sources[sdk]["include"]):
             raise SnippetError(label + ": referenced file is not in the lock allowlist: " + key)
-        if "lines" in attrs:
-            selected = re.fullmatch(r"\[BEGIN ([A-Za-z0-9_]+)\]-\[END \1\]", attrs["lines"])
-            if not selected or selected[1] not in text_by_path[key][1]:
-                raise SnippetError(label + ": referenced region is missing or invalid: " + attrs["lines"])
+        if attrs["region"] not in text_by_path[key][1]:
+            raise SnippetError(label + ": referenced region is missing: " + attrs["region"])
         count += 1
     if not count:
         raise SnippetError("documentation contains no SDK code references")
@@ -474,11 +475,8 @@ def selected_snippets(root, lock, cache):
         data = cached_data(cache, file, key)
         if data is None:
             raise SnippetError("diff requires cached source file: " + key)
-        text = data.decode("utf-8")
-        name = attrs.get("lines", "")
-        if name:
-            selected = re.fullmatch(r"\[BEGIN ([A-Za-z0-9_]+)\]-\[END \1\]", name)
-            text = regions(text, key).get(selected[1]) if selected else None
+        name = attrs["region"]
+        text = regions(data.decode("utf-8"), key).get(name)
         values[page.relative_to(root).as_posix() + " " + key + " " + name] = text
     return values
 

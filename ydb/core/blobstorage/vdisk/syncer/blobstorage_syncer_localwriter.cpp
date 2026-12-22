@@ -2,6 +2,8 @@
 #include <ydb/core/blobstorage/vdisk/synclog/blobstorage_synclogmsgreader.h>
 #include <ydb/core/blobstorage/vdisk/synclog/blobstorage_synclogmsgwriter.h>
 
+#include <deque>
+
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::BS_SYNCER
 
 namespace NKikimr {
@@ -223,10 +225,11 @@ namespace NKikimr {
         TActorId SkeletonId;
         TActorId ParentId;
         std::unique_ptr<TEvLocalSyncData> Ev;
-        std::vector<TString> Chunks;
+        std::deque<TString> Chunks;
         TSyncState OldSyncState;
 
         ui32 ChunksInFlight = 0;
+        NKikimrProto::EReplyStatus Status = NKikimrProto::OK;
         bool CompressChunks;
         ui32 MaxChunksInFlight;
         ui32 MaxChunksSize;
@@ -277,15 +280,15 @@ namespace NKikimr {
         }
 
         void Handle(const TEvLocalSyncDataResult::TPtr& ev) {
-            if (ev->Get()->Status == NKikimrProto::OK) {
-                --ChunksInFlight;
-                if (Chunks.empty() && ChunksInFlight == 0) {
-                    Finish(NKikimrProto::OK);
-                } else {
-                    SendChunks();
-                }
-            } else {
-                Finish(ev->Get()->Status);
+            --ChunksInFlight;
+            if (Status == NKikimrProto::OK && ev->Get()->Status != NKikimrProto::OK) {
+                Status = ev->Get()->Status;
+                Chunks.clear();
+            }
+            if (Chunks.empty() && !ChunksInFlight) {
+                Finish(Status);
+            } else if (Status == NKikimrProto::OK) {
+                SendChunks();
             }
         }
 
@@ -302,8 +305,8 @@ namespace NKikimr {
                     break;
                 }
                 const TSyncState& syncState = isLastChunk ? Ev->SyncState : OldSyncState;
-                Send(SkeletonId, new TEvLocalSyncData(Ev->VDiskID, syncState, std::move(Chunks.back())));
-                Chunks.pop_back();
+                Send(SkeletonId, new TEvLocalSyncData(Ev->VDiskID, syncState, std::move(Chunks.front())));
+                Chunks.pop_front();
                 ++ChunksInFlight;
             }
         }
@@ -319,14 +322,14 @@ namespace NKikimr {
                 const TActorId& skeletonId,
                 const TActorId& parentId,
                 std::unique_ptr<TEvLocalSyncData> ev,
-                const TSyncState& oldSyncState)
+                const TSyncState& oldSyncState, ui32 maxChunksInFlight)
             : VCtx(vctx)
             , SkeletonId(skeletonId)
             , ParentId(parentId)
             , Ev(std::move(ev))
             , OldSyncState(oldSyncState)
             , CompressChunks(vconfig->EnableSyncLogChunkCompression)
-            , MaxChunksInFlight(vconfig->MaxSyncLogChunksInFlight)
+            , MaxChunksInFlight(maxChunksInFlight)
             , MaxChunksSize(vconfig->MaxSyncDataCutterChunkSize)
         {}
 
@@ -338,8 +341,8 @@ namespace NKikimr {
 
     IActor* CreateLocalSyncDataCutter(const TIntrusivePtr<TVDiskConfig>& vconfig, const TIntrusivePtr<TVDiskContext>& vctx,
         const TActorId& skeletonId, const TActorId& parentId, std::unique_ptr<TEvLocalSyncData> ev,
-        const TSyncState& oldSyncState) {
-        return new TLocalSyncDataCutterActor(vconfig, vctx, skeletonId, parentId, std::move(ev), oldSyncState);
+        const TSyncState& oldSyncState, ui32 maxChunksInFlight) {
+        return new TLocalSyncDataCutterActor(vconfig, vctx, skeletonId, parentId, std::move(ev), oldSyncState, maxChunksInFlight);
     }
 
 

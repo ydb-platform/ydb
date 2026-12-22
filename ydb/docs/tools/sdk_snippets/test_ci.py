@@ -16,19 +16,21 @@ spec.loader.exec_module(graph_compare)
 class NativePreparationTests(unittest.TestCase):
     def test_prepares_each_checkout_before_creating_its_graph(self):
         events = []
-        with patch.object(graph_compare, 'exec', side_effect=lambda command: events.append(command)), \
+        with tempfile.TemporaryDirectory() as workdir, \
+                patch.object(graph_compare, 'exec', side_effect=lambda command: events.append(command)), \
                 patch.object(graph_compare, 'prepare_sdk_snippets', side_effect=lambda: events.append('prepare')), \
-                patch.dict(os.environ, {'workdir': '/tmp/graphs'}):
-            graph_compare.main('./ya make', '/tmp/graph.json', '/tmp/context.json', 'base', 'head')
+                patch.dict(os.environ, {'workdir': workdir}):
+            (Path(workdir) / 'graph_selected.json').write_text('{"graph": []}')
+            graph_compare.main('./ya make', str(Path(workdir) / 'graph.json'), 'context.json', 'base', 'head')
         self.assertEqual(events[0:3], [
             'git checkout base', 'prepare',
-            './ya make ydb --cache-tests --save-graph-to /tmp/graphs/graph_base.json '
-            '--save-context-to /tmp/graphs/context_base.json',
+            f'./ya make ydb --cache-tests --save-graph-to {workdir}/graph_base.json '
+            f'--save-context-to {workdir}/context_base.json',
         ])
         self.assertEqual(events[3:6], [
             'git checkout head', 'prepare',
-            './ya make ydb --cache-tests --save-graph-to /tmp/graphs/graph_head.json '
-            '--save-context-to /tmp/graphs/context_head.json',
+            f'./ya make ydb --cache-tests --save-graph-to {workdir}/graph_head.json '
+            f'--save-context-to {workdir}/context_head.json',
         ])
 
     def test_uses_the_preparation_python_for_a_locked_checkout(self):

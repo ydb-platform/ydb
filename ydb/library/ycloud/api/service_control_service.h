@@ -23,9 +23,13 @@ namespace NCloud {
 
         static_assert(EvEnd < EventSpaceEnd(TKikimrEvents::ES_SERVICE_CONTROL_SERVICE), "expect EvEnd < EventSpaceEnd(TKikimrEvents::ES_SERVICE_CONTROL_SERVICE)");
 
-        struct TEvSetupDelegationRequest : TEvGrpcProtoRequest<TEvSetupDelegationRequest, EvSetupDelegationRequest, yandex::cloud::priv::iam::v1::SetupDelegationRequest> {};
+        struct TEvSetupDelegationRequest : TEvGrpcProtoRequest<TEvSetupDelegationRequest, EvSetupDelegationRequest, yandex::cloud::priv::iam::v1::SetupDelegationRequest> {
+            TMonotonic Deadline = TMonotonic::Max();
+        };
         struct TEvSetupDelegationResponse : TEvGrpcProtoResponse<TEvSetupDelegationResponse, EvSetupDelegationResponse, ydb::yc::priv::operation::Operation> {};
-        struct TEvRevokeDelegationRequest : TEvGrpcProtoRequest<TEvRevokeDelegationRequest, EvRevokeDelegationRequest, yandex::cloud::priv::iam::v1::RevokeDelegationRequest> {};
+        struct TEvRevokeDelegationRequest : TEvGrpcProtoRequest<TEvRevokeDelegationRequest, EvRevokeDelegationRequest, yandex::cloud::priv::iam::v1::RevokeDelegationRequest> {
+            TMonotonic Deadline = TMonotonic::Max();
+        };
         struct TEvRevokeDelegationResponse : TEvGrpcProtoResponse<TEvRevokeDelegationResponse, EvRevokeDelegationResponse, ydb::yc::priv::operation::Operation> {};
     };
 }

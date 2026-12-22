@@ -4,7 +4,6 @@
 #include <ydb/core/blobstorage/vdisk/common/vdisk_queues.h>
 #include <ydb/core/blobstorage/base/vdisk_sync_common.h>
 
-#include <ydb/core/util/stlog.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT BS_VDISK_BALANCING
 
@@ -86,7 +85,9 @@ namespace {
         void Handle(NPDisk::TEvChunkReadResult::TPtr ev) {
             ++Responses;
             auto *msg = ev->Get();
-            if (msg->Status != NKikimrProto::EReplyStatus::OK) {
+            if (msg->Status != NKikimrProto::EReplyStatus::OK || !msg->Data.IsReadable()) {
+                // PDisk reports bad sectors as gaps in an OK result; leave such a part on this handoff,
+                // it is skipped by SendPartsOnMain and restored by scrub
                 return;
             }
             ui64 i = reinterpret_cast<ui64>(msg->Cookie);
@@ -163,6 +164,7 @@ namespace {
 
         void SendPartsOnMain(const TActorId& selfId, TVector<TPart>& parts) {
             THashMap<TVDiskID, std::unique_ptr<TEvBlobStorage::TEvVMultiPut>> vDiskToEv;
+            const bool usesPoolCutoff = GInfo->GetPoolMinHugeBlobInBytes() || AppData()->FeatureFlags.GetEnablePerPoolHugeBlobSize();
             for (auto& part: parts) {
                 if (part.PartsData.empty()) {
                     continue;
@@ -174,7 +176,8 @@ namespace {
                     size_t dataSize = data.size();
                     auto vDiskId = GetMainReplicaVDiskId(*GInfo, key);
 
-                    if (Ctx->HugeBlobCtx->IsHugeBlob(GInfo->GetTopology().GType, part.Key, Ctx->MinHugeBlobInBytes)) {
+                    if ((usesPoolCutoff && dataSize + TDiskBlob::MaxHeaderSize > MaxVMultiPutItemSize) ||
+                            Ctx->HugeBlobCtx->IsHugeBlob(GInfo->GetTopology().GType, part.Key, Ctx->MinHugeBlobInBytes)) {
                         // TODO(alexvru): checksumming here
                         auto ev = std::make_unique<TEvBlobStorage::TEvVPut>(
                             key, std::move(data), vDiskId,
@@ -194,6 +197,9 @@ namespace {
                         auto& ev = vDiskToEv[vDiskId];
                         if (!ev) {
                             ev = std::make_unique<TEvBlobStorage::TEvVMultiPut>(vDiskId, TInstant::Max(), NKikimrBlobStorage::EPutHandleClass::AsyncBlob, true, nullptr);
+                            if (usesPoolCutoff) {
+                                ev->Record.SetUsesPerPoolHugeBlobSize(true);
+                            }
                         }
 
                         // TODO(alexvru): checksumming here
@@ -228,7 +234,7 @@ namespace {
 
         void Handle(TEvBlobStorage::TEvVMultiPutResult::TPtr ev) {
             ++Responses;
-            auto rec = ev->Get()->Record;
+            const auto& rec = ev->Get()->Record;
             if (rec.GetStatus()  != NKikimrProto::OK) {
                 YDB_LOG_WARN(VDISKP(Ctx->VCtx, "MultiPut failed"),
                     {"marker", "BSVB33"},
@@ -236,7 +242,7 @@ namespace {
                 return;
             }
 
-            const auto& items = ev->Get()->Record.GetItems();
+            const auto& items = rec.GetItems();
             for (const auto& item: items) {
                 if (item.GetStatus() != NKikimrProto::OK) {
                     YDB_LOG_WARN(VDISKP(Ctx->VCtx, "MultiPut item failed"),

@@ -1,0 +1,5 @@
+SELECT
+    IF(index % 2 == 0, Just(AsTuple(NULL)), Nothing(Tuple<Null>?)) AS item
+FROM
+    Input
+;

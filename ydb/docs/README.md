@@ -74,11 +74,18 @@ All documentation tools are in [`.ruler/`](.ruler/):
 
 This folder provides two scripts to help you work with the documentation locally:
 
-### Install diplodoc CLI
+### Install the build dependencies
 
 ```bash
 npm install -g @diplodoc/cli@latest
+python3 -m pip install -r tools/feature_flags/requirements.txt -r tools/sdk_snippets/requirements.txt
 ```
+
+Both scripts prepare the [SDK examples](tools/sdk_snippets/README.md) before
+running Diplodoc. The first build downloads the files pinned in
+`sdk-snippets.lock.yaml` from GitHub. Subsequent builds reuse the verified cache.
+For a native build, run `python3 ydb/docs/tools/sdk-snippets prepare` from the
+repository root before `./ya make ydb/docs`.
 
 ### `build.sh` - Build Documentation Only
 

@@ -33,20 +33,31 @@ namespace NMonitoring {
                 if (metricType == NMonitoring::EMetricType::GAUGE) {
                     EncoderImpl_->OnDouble(ZERO_TIME, static_cast<double>(counter->Val()));
                 } else {
+                    if (const auto start = counter->StartTimeSeconds()) {
+                        EncoderImpl_->OnStartTimeSeconds(*start);
+                    }
                     EncoderImpl_->OnUint64(ZERO_TIME, counter->Val());
                 }
 
+                EncoderImpl_->OnMemOnly(counter->IsMemOnly());
                 EncoderImpl_->OnMetricEnd();
             }
 
             void OnHistogram(
                 const TString& labelName, const TString& labelValue,
                 IHistogramSnapshotPtr snapshot, bool derivative) override {
+                OnHistogramSnapshot(labelName, labelValue, std::move(snapshot), derivative, false);
+            }
+
+            void OnHistogramSnapshot(
+                const TString& labelName, const TString& labelValue,
+                IHistogramSnapshotPtr snapshot, bool derivative, bool memOnly) override {
                 NMonitoring::EMetricType metricType = derivative ? EMetricType::HIST_RATE : EMetricType::HIST;
 
                 EncoderImpl_->OnMetricBegin(metricType);
                 EncodeLabels(labelName, labelValue);
                 EncoderImpl_->OnHistogram(ZERO_TIME, snapshot);
+                EncoderImpl_->OnMemOnly(memOnly);
                 EncoderImpl_->OnMetricEnd();
             }
 

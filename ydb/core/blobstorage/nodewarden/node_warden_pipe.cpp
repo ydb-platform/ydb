@@ -21,6 +21,8 @@ void TNodeWarden::EstablishPipe() {
         .DoFirstRetryInstantly = false,
     }));
     RegisteredAtController = false;
+    ++ControllerServiceSetGeneration;
+    ControllerServicesDropped = false; // this registration brings full state
 
     YDB_LOG_DEBUG("EstablishPipe",
         {"marker", "NW21"},
@@ -49,6 +51,9 @@ void TNodeWarden::EstablishPipe() {
 
 void TNodeWarden::Handle(TEvTabletPipe::TEvClientConnected::TPtr ev) {
     TEvTabletPipe::TEvClientConnected *msg = ev->Get();
+    if (msg->ClientId != PipeClientId) {
+        return;
+    }
     if (msg->Status != NKikimrProto::OK) {
         YDB_LOG_ERROR("TEvTabletPipe::TEvClientConnected",
             {"marker", "NW71"},
@@ -70,6 +75,9 @@ void TNodeWarden::Handle(TEvTabletPipe::TEvClientConnected::TPtr ev) {
 
 void TNodeWarden::Handle(TEvTabletPipe::TEvClientDestroyed::TPtr ev) {
     TEvTabletPipe::TEvClientDestroyed *msg = ev->Get();
+    if (msg->ClientId && msg->ClientId != PipeClientId) {
+        return;
+    }
     YDB_LOG_ERROR("Handle(TEvTabletPipe::TEvClientDestroyed)",
         {"marker", "NW42"},
         {"clientId", msg->ClientId},
@@ -91,21 +99,22 @@ void TNodeWarden::SendRegisterNode() {
     YDB_LOG_DEBUG("SendRegisterNode",
         {"marker", "NW20"});
 
-    TVector<ui32> startedDynamicGroups, generations;
+    TVector<ui32> subscribedGroups, generations;
     for (const auto& [groupId, group] : Groups) {
-        // RegisterNode carries dynamic groups that are either actively proxied now or marked as sticky
-        // local-placement subscriptions (MustSubscribe) to keep their updates across reconnects.
-        if ((group.ProxyId || group.MustSubscribe) &&
-                TGroupID(groupId).ConfigurationType() == EGroupConfigurationType::Dynamic &&
-                (!group.Info || group.Info->DecommitStatus != NKikimrBlobStorage::TGroupDecommitStatus::DONE)) {
-            startedDynamicGroups.push_back(groupId);
+        const auto type = TGroupID(groupId).ConfigurationType();
+        // A virtual bridge member has no local VSlots from which BSC could recover its subscription.
+        // An outstanding lookup may also have lost its reply when the pipe disconnected.
+        const bool virtualMember = type == EGroupConfigurationType::Virtual && (!group.Info || group.Info->GetBridgePileId());
+        // A dynamic group can become physical again after decommission.
+        if ((group.ProxyId || group.MustSubscribe) && (type == EGroupConfigurationType::Dynamic || virtualMember)) {
+            subscribedGroups.push_back(groupId);
             generations.push_back(group.Info ? group.Info->GroupGeneration : 0);
         }
     }
 
     WorkingLocalDrives = ListLocalDrives();
 
-    auto ev = std::make_unique<TEvBlobStorage::TEvControllerRegisterNode>(LocalNodeId, startedDynamicGroups, generations,
+    auto ev = std::make_unique<TEvBlobStorage::TEvControllerRegisterNode>(LocalNodeId, subscribedGroups, generations,
         WorkingLocalDrives);
     FillInVDiskStatus(ev->Record.MutableVDiskStatus(), true);
     ev->Record.SetDeclarativePDiskManagement(true);
@@ -128,10 +137,6 @@ void TNodeWarden::SendRegisterNode() {
     if (!Cfg->ConfigDirPath.empty() && YamlConfig) {
         ev->Record.SetMainConfigVersion(YamlConfig->GetMainConfigVersion());
         ev->Record.SetMainConfigHash(NYaml::GetConfigHash(YamlConfig->GetMainConfig()));
-        if (YamlConfig->HasStorageConfigVersion()) {
-            ev->Record.SetStorageConfigVersion(YamlConfig->GetStorageConfigVersion());
-            ev->Record.SetStorageConfigHash(NYaml::GetConfigHash(YamlConfig->GetStorageConfig()));
-        }
     }
 
     // report working syncers to the controller
@@ -139,7 +144,7 @@ void TNodeWarden::SendRegisterNode() {
         FillInWorkingSyncer(ev->Record.MutableSyncerState(), const_cast<TWorkingSyncer&>(syncer), true);
     }
 
-    SendToController(std::move(ev));
+    SendToController(std::move(ev), ++RegisterNodeCookie);
 }
 
 void TNodeWarden::SendInitialGroupRequests() {

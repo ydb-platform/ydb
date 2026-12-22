@@ -11,9 +11,13 @@
 
 
 #include <util/generic/hash.h>
+#include <util/generic/hash_set.h>
 #include <util/generic/maybe.h>
 #include <util/string/ascii.h>
 #include <util/string/cast.h>
+
+#include <algorithm>
+#include <vector>
 
 #define JSON_TO_FIELD(EProtoCppType, name, json, JsonCheckType, ProtoSet, JsonGet)        \
     case FieldDescriptor::EProtoCppType: {                                          \
@@ -88,10 +92,9 @@ static void JsonString2Duration(const NJson::TJsonValue& json,
                  const NProtobufJson::TJson2ProtoConfig& config) {
     using namespace google::protobuf;
     if (json.IsMap()) {
-        const auto& m = json.GetMap();
         Duration duration;
-        duration.set_seconds(m.contains("Seconds") ? m.at("Seconds").GetInteger() : 0);
-        duration.set_nanos(m.contains("Nanos") ? m.at("Nanos").GetInteger() : 0);
+        duration.set_seconds(json["Seconds"].GetInteger());
+        duration.set_nanos(json["Nanos"].GetInteger());
         proto.CopyFrom(duration);
 
         return;
@@ -290,40 +293,14 @@ static TString ResolveFieldNameInJson(const NJson::TJsonValue& json,
 }
 
 static void
-Json2SingleField(const NJson::TJsonValue& json,
+Json2SingleField(const NJson::TJsonValue& fieldJson,
                  google::protobuf::Message& proto,
                  const google::protobuf::FieldDescriptor& field,
-                 const NProtobufJson::TJson2ProtoConfig& config,
-                 bool isMapValue = false) {
+                 const NProtobufJson::TJson2ProtoConfig& config) {
     using namespace google::protobuf;
 
     const Reflection* reflection = proto.GetReflection();
     Y_ASSERT(!!reflection);
-
-    const NJson::TJsonValue* fieldJsonPtr = &json;
-    TString nameHolder;
-    TStringBuf name;
-    if (!isMapValue) {
-        nameHolder = ResolveFieldNameInJson(json, field, config);
-        name = nameHolder;
-        const NJson::TJsonValue& fieldJson = json[name];
-        if (auto fieldJsonType = fieldJson.GetType(); fieldJsonType == NJson::JSON_UNDEFINED || fieldJsonType == NJson::JSON_NULL) {
-            if (field.is_required() && !field.has_default_value() && !reflection->HasField(proto, &field) && config.CheckRequiredFields) {
-                ythrow yexception() << "JSON has no field for required field "
-                                    << name << ".";
-            }
-            return;
-        }
-        if (name) {  // For compatibility with previous implementation. Not sure if GetFieldName is allowed to return empty strings,
-            fieldJsonPtr = &fieldJson;
-        }
-    }
-
-    const NJson::TJsonValue& fieldJson = *fieldJsonPtr;
-
-    if (name && config.UnknownFieldsCollector) {
-        config.UnknownFieldsCollector->OnEnterMapItem(nameHolder);
-    }
 
     switch (field.cpp_type()) {
         JSON_TO_FIELD(CPPTYPE_INT32, field.name(), fieldJson, IsInteger, SetInt32, GetInteger);
@@ -363,9 +340,6 @@ Json2SingleField(const NJson::TJsonValue& json,
                                 << static_cast<int>(field.cpp_type()) << ".";
     }
 
-    if (name && config.UnknownFieldsCollector) {
-        config.UnknownFieldsCollector->OnLeaveMapItem();
-    }
 }
 
 static void
@@ -439,7 +413,7 @@ Json2RepeatedFieldValue(const NJson::TJsonValue& jsonValue,
 
                 const FieldDescriptor* valueField = innerProto->GetDescriptor()->map_value();
                 Y_ENSURE(valueField, "Map entry value field not found.");
-                Json2SingleField(jsonValue, *innerProto, *valueField, config, /*isMapValue=*/true);
+                Json2SingleField(jsonValue, *innerProto, *valueField, config);
             } else {
                 NProtobufJson::MergeJson2Proto(jsonValue, *innerProto, config);
             }
@@ -454,21 +428,12 @@ Json2RepeatedFieldValue(const NJson::TJsonValue& jsonValue,
 }
 
 static void
-Json2RepeatedField(const NJson::TJsonValue& json,
+Json2RepeatedField(const NJson::TJsonValue& fieldJson,
                    google::protobuf::Message& proto,
                    const google::protobuf::FieldDescriptor& field,
-                   const NProtobufJson::TJson2ProtoConfig& config) {
+                   const NProtobufJson::TJson2ProtoConfig& config,
+                   TStringBuf name) {
     using namespace google::protobuf;
-
-    TString name = ResolveFieldNameInJson(json, field, config);
-
-    const NJson::TJsonValue& fieldJson = json[name];
-    if (fieldJson.GetType() == NJson::JSON_UNDEFINED || fieldJson.GetType() == NJson::JSON_NULL)
-        return;
-
-    if (config.UnknownFieldsCollector) {
-        config.UnknownFieldsCollector->OnEnterMapItem(name);
-    }
 
     bool isMap = fieldJson.GetType() == NJson::JSON_MAP;
     bool treatObjectAsSingleElement = false;
@@ -544,12 +509,167 @@ Json2RepeatedField(const NJson::TJsonValue& json,
         }
     }
 
-    if (config.UnknownFieldsCollector) {
-        config.UnknownFieldsCollector->OnLeaveMapItem();
-    }
 }
 
 namespace NProtobufJson {
+    namespace {
+        void MergeFields(const NJson::TJsonValue& json, google::protobuf::Message& proto,
+                         const google::protobuf::Descriptor& descriptor, const TJson2ProtoConfig& config) {
+            using google::protobuf::FieldDescriptor;
+            const auto merge = [&](const FieldDescriptor& field, const TString& name, const NJson::TJsonValue& value) {
+                if (value.GetType() == NJson::JSON_UNDEFINED || value.GetType() == NJson::JSON_NULL) {
+                    if (config.CheckRequiredFields && field.is_required() && !field.has_default_value() && !proto.GetReflection()->HasField(proto, &field)) {
+                        ythrow yexception() << "JSON has no field for required field " << name << ".";
+                    }
+                    return;
+                }
+                const bool collect = config.UnknownFieldsCollector && (field.is_repeated() || name);
+                if (collect) {
+                    config.UnknownFieldsCollector->OnEnterMapItem(name);
+                }
+                if (field.is_repeated()) {
+                    Json2RepeatedField(value, proto, field, config, name);
+                } else {
+                    // Preserve the legacy behavior for generators returning an empty name.
+                    Json2SingleField(name ? value : json, proto, field, config);
+                }
+                if (collect) {
+                    config.UnknownFieldsCollector->OnLeaveMapItem();
+                }
+            };
+
+            const int count = descriptor.field_count();
+            if (config.NameGenerator || config.UseJsonName || config.AllowFieldNameAliases ||
+                config.FieldNameMode != TJson2ProtoConfig::FieldNameOriginalCase) {
+                for (int i = 0; i < count; ++i) {
+                    const auto& field = *descriptor.field(i);
+                    const auto name = ResolveFieldNameInJson(json, field, config);
+                    merge(field, name, json[name]);
+                }
+                return;
+            }
+
+            const auto& object = json.GetMap();
+            using EMode = TJson2ProtoConfig::EFieldTraversalMode;
+            bool byKeys = config.FieldTraversalMode == EMode::ByInputKeys ||
+                          (config.FieldTraversalMode == EMode::Auto && object.size() < static_cast<size_t>(count));
+            // Proto3 forbids required fields. For proto2, check labels before skipping
+            // missing fields so that required-field errors keep declaration order.
+            if (byKeys && config.CheckRequiredFields &&
+                descriptor.file()->syntax() != google::protobuf::FileDescriptor::SYNTAX_PROTO3) {
+                for (int i = 0; i < count; ++i) {
+                    if (descriptor.field(i)->is_required()) {
+                        byKeys = false;
+                        break;
+                    }
+                }
+            }
+            if (!byKeys) {
+                for (int i = 0; i < count; ++i) {
+                    const auto& field = *descriptor.field(i);
+                    merge(field, field.name(), json[field.name()]);
+                }
+                return;
+            }
+
+            // Keep declaration order for oneof conflicts, callbacks and partial merges on error.
+            struct TMatch {
+                const FieldDescriptor* Field;
+                const NJson::TJsonValue* Value;
+            };
+            std::vector<TMatch> matches;
+            matches.reserve(std::min(object.size(), static_cast<size_t>(count)));
+            for (const auto& [key, value] : object) {
+                if (const auto* field = descriptor.FindFieldByName(key)) {
+                    matches.push_back({field, &value});
+                }
+            }
+            std::sort(matches.begin(), matches.end(), [](const TMatch& a, const TMatch& b) {
+                return a.Field->index() < b.Field->index();
+            });
+            for (const auto& [field, value] : matches) {
+                merge(*field, field->name(), *value);
+            }
+        }
+
+        class TJsonReaderValidationCallbacks: public NJson::TParserCallbacks {
+        public:
+            TJsonReaderValidationCallbacks(NJson::TJsonValue& value, ui64 maxDepth)
+                : TParserCallbacks(value, true)
+                , MaxDepth(maxDepth)
+            {
+            }
+
+            bool OnOpenMap() override {
+                return TParserCallbacks::OnOpenMap() && IsWithinDepthLimit(ValuesStack.size());
+            }
+
+            bool OnOpenArray() override {
+                return TParserCallbacks::OnOpenArray() && IsWithinDepthLimit(ValuesStack.size());
+            }
+
+            bool OnMapKey(const TStringBuf& key) override {
+                // The previous value is already stored, including null and containers.
+                Y_ENSURE(!ValuesStack.back()->Has(key), "duplicate JSON key \"" << key << "\"");
+                // ReadJsonTree counts the pending field value as an extra stack entry.
+                return TParserCallbacks::OnMapKey(key) && IsWithinDepthLimit(ValuesStack.size() + 1);
+            }
+
+        private:
+            bool IsWithinDepthLimit(size_t depth) const {
+                return MaxDepth == 0 || depth <= MaxDepth;
+            }
+
+            const ui64 MaxDepth;
+        };
+
+        void ValidateFieldAliases(const NJson::TJsonValue& json, const google::protobuf::Descriptor& descriptor,
+                                  const TJson2ProtoConfig& config) {
+            const auto& jsonMap = json.GetMap();
+            for (int f = 0; f < descriptor.field_count(); ++f) {
+                const auto* field = descriptor.field(f);
+                THashSet<TString> names{GetFieldName(*field, config)};
+                if (!field->json_name().empty()) {
+                    names.insert(TString(field->json_name()));
+                }
+                if (!field->name().empty()) {
+                    names.insert(TString(field->name()));
+                }
+
+                auto matched = jsonMap.end();
+                for (const auto& name : names) {
+                    const auto it = jsonMap.find(name);
+                    if (it != jsonMap.end()) {
+                        Y_ENSURE(matched == jsonMap.end(), "multiple JSON keys \"" << matched->first << "\" and \"" << name
+                                                                                   << "\" for field \"" << field->full_name() << "\"");
+                        matched = it;
+                    }
+                }
+            }
+        }
+
+        void ValidateOneofConflicts(const NJson::TJsonValue& json, const google::protobuf::Descriptor& descriptor,
+                                    const TJson2ProtoConfig& config) {
+            THashMap<const google::protobuf::OneofDescriptor*, const google::protobuf::FieldDescriptor*> oneofs;
+            for (int f = 0; f < descriptor.field_count(); ++f) {
+                const auto* field = descriptor.field(f);
+                const auto* oneof = field->containing_oneof();
+                if (!oneof || !HasFieldValue(json, ResolveFieldNameInJson(json, *field, config))) {
+                    continue;
+                }
+
+                const auto [it, inserted] = oneofs.emplace(oneof, field);
+                Y_ENSURE(inserted, "multiple fields \"" << it->second->name() << "\" and \"" << field->name()
+                                                        << "\" for oneof \"" << oneof->full_name() << "\"");
+            }
+        }
+    } // namespace
+
+    void NDetail::ReadJsonTreeWithDuplicateKeyValidation(IInputStream& in, const NJson::TJsonReaderConfig& config, NJson::TJsonValue& value) {
+        TJsonReaderValidationCallbacks callbacks(value, config.MaxDepth);
+        Y_ENSURE(NJson::ReadJson(&in, &config, &callbacks), "Failed to parse JSON");
+    }
+
     void MergeJson2Proto(const NJson::TJsonValue& json, google::protobuf::Message& proto, const TJson2ProtoConfig& config) {
         if (json.IsNull()) {
             return;
@@ -610,16 +730,14 @@ namespace NProtobufJson {
         }
         Y_ENSURE(json.IsMap(), "Failed to merge json to proto for message: " << descriptor->full_name() << ", expected json map.");
 
-        for (int f = 0, endF = descriptor->field_count(); f < endF; ++f) {
-            const google::protobuf::FieldDescriptor* field = descriptor->field(f);
-            Y_ASSERT(!!field);
-
-            if (field->is_repeated()) {
-                Json2RepeatedField(json, proto, *field, config);
-            } else {
-                Json2SingleField(json, proto, *field, config);
-            }
+        if (!config.AllowMultipleFieldAliases && config.AllowFieldNameAliases) {
+            ValidateFieldAliases(json, *descriptor, config);
         }
+        if (!config.AllowOneofConflicts) {
+            ValidateOneofConflicts(json, *descriptor, config);
+        }
+
+        MergeFields(json, proto, *descriptor, config);
 
         if (!config.AllowUnknownFields || config.UnknownFieldsCollector) {
             THashMap<TString, bool> knownFields;
@@ -651,7 +769,12 @@ namespace NProtobufJson {
         jsonCfg.AllowComments = config.AllowComments;
 
         NJson::TJsonValue jsonValue;
-        ReadJsonTree(json, &jsonCfg, &jsonValue, /* throwOnError = */ true);
+        if (!config.AllowDuplicateJsonKeys) {
+            TJsonReaderValidationCallbacks callbacks(jsonValue, jsonCfg.MaxDepth);
+            Y_ENSURE(NJson::ReadJson(json, &jsonCfg, &callbacks), "Failed to parse JSON");
+        } else {
+            ReadJsonTree(json, &jsonCfg, &jsonValue, /* throwOnError = */ true);
+        }
 
         MergeJson2Proto(jsonValue, proto, config);
     }

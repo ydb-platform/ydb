@@ -1,6 +1,6 @@
 #include "../mkql_match_recognize_nfa.h"
 #include "mkql_computation_node_ut.h"
-#include "mkql_program_builder_test_utils.h"
+#include <yql/essentials/minikql/comp_nodes/test_support/mkql_program_builder_test_utils.h>
 #include <yql/essentials/minikql/computation/mkql_computation_node_impl.h>
 #include <yql/essentials/core/sql_types/match_recognize.h>
 #include <library/cpp/testing/unittest/registar.h>
@@ -194,7 +194,7 @@ Y_UNIT_TEST(SingleEpsilonsEliminated) {
 // In the full implementation pattern variables are calculated as lambda predicates on input partition
 // For the sake of simplification, in these tests predicates are replaced with bool literal values,
 // that can be set explicitly in the tests body. So, the values of input rows are irrelevant and not used.
-TMemoryUsageInfo memUsage("MatchedVars");
+TMemoryUsageHolder memUsage("MatchedVars");
 Y_UNIT_TEST(SingleVarAcceptNothing) {
     TScopedAlloc alloc(__LOCATION__);
     THolderFactory holderFactory(alloc.Ref(), memUsage);

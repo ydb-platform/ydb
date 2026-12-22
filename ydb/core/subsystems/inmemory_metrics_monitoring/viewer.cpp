@@ -155,7 +155,7 @@ TString RenderPage() {
 <link rel='stylesheet' href='../static/metric-chart/chart.css'>
 <style>
 .container.imm-page{width:100%;max-width:none;margin-left:0;margin-right:0;padding:0 12px;box-sizing:border-box}.imm-page>.imm{margin:8px 0;padding:0}
-.imm{max-width:none;margin:8px auto;padding:0 14px;color:#30343b;font:13px/1.4 Arial,sans-serif}.imm header,.imm-controls,.imm-stats{display:flex;align-items:center;gap:8px;flex-wrap:wrap}.imm header{justify-content:space-between}.imm-controls{padding:6px 0;background:white;border:0;border-bottom:1px solid #e3e7ed;border-radius:0;margin:8px 0}.imm select,.imm input[type=search],.imm button{padding:3px 7px;border:1px solid #cbd2dc;border-radius:5px;background:white}.imm select{max-width:100%}.imm button,.imm input,.imm select{font:inherit;line-height:18px;box-sizing:border-box}.imm button{cursor:pointer}.imm button:hover{background:#edf3fa}.imm table{width:100%;border-collapse:collapse;white-space:nowrap}.imm td,.imm th{padding:5px 8px;border-bottom:1px solid #e4e8ee;text-align:left}.imm th{background:#f5f7fa}.imm-scroll{overflow:auto}.imm-muted{color:#707985;font-size:12px}.imm-error{color:#a32828}.imm details{margin:16px 0}.imm summary{cursor:pointer}.imm a{color:#246da2}.imm-chart{position:relative;border:1px solid #e3e7ed;border-radius:8px;padding:8px;margin-bottom:8px;background:white}.imm-dot{display:inline-block;width:10px;height:10px;border-radius:50%;margin-right:8px}.imm-legend-name{white-space:normal;min-width:200px}.imm-legend-hidden{opacity:.45}.imm-sort{border:0!important;background:none!important;padding:0!important;font-weight:bold}.imm #imm-count{margin:6px 0}.imm [data-control=field]{min-width:0}.imm-empty{padding:70px 20px;text-align:center;color:#707985}.imm-note{padding:10px 14px;background:#fff7e5;border-radius:5px;margin:10px 0}.imm-active{color:#246da2}
+.imm{max-width:none;margin:8px auto;padding:0 14px;color:#30343b;font:13px/1.4 Arial,sans-serif}.imm header,.imm-controls,.imm-stats{display:flex;align-items:center;gap:8px;flex-wrap:wrap}.imm header{justify-content:space-between}.imm-controls{padding:6px 0;background:white;border:0;border-bottom:1px solid #e3e7ed;border-radius:0;margin:8px 0}.imm select,.imm input[type=search],.imm button{padding:3px 7px;border:1px solid #cbd2dc;border-radius:5px;background:white}.imm select{max-width:100%}.imm button,.imm input,.imm select{font:inherit;line-height:18px;box-sizing:border-box}.imm button{cursor:pointer}.imm button:hover{background:#edf3fa}.imm table{width:100%;border-collapse:collapse;white-space:nowrap}.imm td,.imm th{padding:5px 8px;border-bottom:1px solid #e4e8ee;text-align:left}.imm th{background:#f5f7fa}.imm-scroll{overflow:auto}.imm-muted{color:#707985;font-size:12px}.imm-error{color:#a32828}.imm details{margin:16px 0}.imm summary{cursor:pointer}.imm a{color:#246da2}.imm-chart{position:relative;border:1px solid #e3e7ed;border-radius:8px;padding:8px;margin-bottom:8px;background:white}.imm-dot{display:inline-block;width:10px;height:10px;border-radius:50%;margin-right:8px}.imm .imm-legend-name{white-space:pre-wrap;min-width:200px}.imm-legend-hidden{opacity:.45}.imm-sort{border:0!important;background:none!important;padding:0!important;font-weight:bold}.imm #imm-count{margin:6px 0}.imm [data-control=field]{min-width:0}.imm-empty{padding:70px 20px;text-align:center;color:#707985}.imm-note{padding:10px 14px;background:#fff7e5;border-radius:5px;margin:10px 0}.imm-active{color:#246da2}
 @media(max-width:650px){.imm{padding:0 10px}.imm-controls{gap:10px}.imm [data-control=field]{min-width:0;width:100%}.imm-stats{gap:8px}}
 .imm-query{border:1px solid #e3e7ed;border-radius:8px;padding:8px;margin-top:8px}.imm-query-heading,.imm-query-actions,.imm-condition{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin:6px 0}.imm-query input,.imm-query textarea{padding:3px 7px;border:1px solid #cbd2dc;border-radius:5px}.imm-query textarea{display:block;width:100%;box-sizing:border-box;font-family:monospace}.imm-query code{display:block;overflow-wrap:anywhere;color:#246da2}.imm-query select{appearance:none;-webkit-appearance:none;background-image:none}.imm-query button[aria-pressed=true]{background:#e4eef9}.imm-condition input{max-width:100%;box-sizing:border-box}
 
@@ -208,7 +208,7 @@ TString RenderPage() {
 
 </div>
 <script type='module'>
-import {createMetricChart,seriesStats,defaultChartSettings,formatMetricValue,formatSeriesName} from '../static/metric-chart/chart.js';
+import {createMetricChart,createMetricChartCursorGroup,seriesStats,defaultChartSettings,formatMetricValue,formatSeriesName} from '../static/metric-chart/chart.js';
 import {createInMemoryMetricsClient,parseQuery,formatQuery} from '../static/metric-chart/client.js';
 (() => {
  const $=id=>document.getElementById('imm-'+id);
@@ -216,14 +216,19 @@ import {createInMemoryMetricsClient,parseQuery,formatQuery} from '../static/metr
  const params=new URLSearchParams(location.search);
  let field=params.get('metric')||'harmonizer.budget', lines=[], series=[], common=[], hidden=new Set(), fixed=null, begin=0,end=0,controller,timer,version=0,sort='name',direction=1,lastToggle=null,limited=false;
  const text=(tag,value,cls)=>{const n=document.createElement(tag);n.textContent=value;if(cls)n.className=cls;return n;};
- const numeric=v=>v===null||v===undefined?null:Number.isFinite(Number(v))?Number(v):null;
+ function numeric(v){
+  if(v==null)return null;
+  if(typeof v==='string'&&/^-?\d+$/.test(v))return BigInt(v);
+  return Number.isFinite(Number(v))?Number(v):null;
+ }
  const visible=()=>series.map(s=>({...s,...lineSettings.get(s.key)})).map(s=>({...s,display:formatSeriesName(s,s.format??settingsFor(s.queryId).format)})).filter(s=>(s.display+' '+s.metric+' '+s.name+' '+s.labels).toLowerCase().includes($('filter').value.toLowerCase()));
  const client=createInMemoryMetricsClient({endpoint:location.pathname});
+ const cursorGroup=createMetricChartCursorGroup();
  let charts=[],chartSettings={...defaultChartSettings,legend:true};
  const querySettings=new Map(),lineSettings=new Map();
  const settingsFor=id=>$('separate').checked?{...chartSettings,...querySettings.get(id)}:chartSettings;
  const settingsTarget=()=>$('settings-target').value==='all'?null:Number($('settings-target').value);
- let editors=[],appliedQueries=[],nextQueryId=0;
+ let editors=[],appliedQueries=[],loadedQueries=null,nextQueryId=0;
  const pageControl=$;
  function createEditor(initial){
   const id=++nextQueryId,card=pageControl('editor-template').content.firstElementChild.cloneNode(true);
@@ -304,8 +309,13 @@ import {createInMemoryMetricsClient,parseQuery,formatQuery} from '../static/metr
  function legend(){
   const list=visible().filter(s=>settingsFor(s.queryId).legend).map(s=>({...s,stat:stats(s)}));
   $('legend-panel').hidden=!list.length;$('toggle-legend').setAttribute('aria-pressed',String(list.length>0));
-  list.sort((a,b)=>{if(sort==='name')return direction*a.display.localeCompare(b.display);const x=numeric(a.stat[sort]),y=numeric(b.stat[sort]);return x===null?y===null?0:1:y===null?-1:direction*(x-y);});
-  $('legend').replaceChildren();$('count').textContent=list.length+' / '+series.length+' series'+(limited?' (matching lines limited)':'');
+  list.sort((a,b)=>{
+   if(sort==='name')return direction*a.display.localeCompare(b.display);
+   const x=numeric(a.stat[sort]),y=numeric(b.stat[sort]);
+   if(x===null||y===null)return Number(x===null)-Number(y===null);
+   return x<y?-direction:x>y?direction:0;
+  });
+  $('legend').replaceChildren();$('count').textContent=list.length+' / '+series.length+' series'+(limited?' (matching series limited)':'');
   list.forEach((s,index)=>{const r=document.createElement('tr');if(hidden.has(s.key))r.className='imm-legend-hidden';const c=document.createElement('td'),check=document.createElement('input');check.type='checkbox';check.checked=!hidden.has(s.key);check.setAttribute('aria-label','Show '+(s.display));
    check.addEventListener('click',e=>{const anchor=list.findIndex(line=>line.key===lastToggle);if(e.shiftKey&&anchor!==-1){for(let i=Math.min(index,anchor);i<=Math.max(index,anchor);i++)check.checked?hidden.delete(list[i].key):hidden.add(list[i].key);}else check.checked?hidden.delete(s.key):hidden.add(s.key);lastToggle=s.key;draw();});c.append(check);r.append(c);
    const name=text('td',s.display,'imm-legend-name'),dot=text('span','','imm-dot');dot.style.background=s.color;name.prepend(dot);r.append(name);
@@ -317,30 +327,40 @@ import {createInMemoryMetricsClient,parseQuery,formatQuery} from '../static/metr
   if(fixed){[begin,end]=fixed;}else{end=series.length?Math.max(...series.map(s=>s.end)):Date.now();begin=end-Number($('period').value)*1000;}
 
   legend();for(const chart of charts)chart.destroy();charts=[];$('charts').replaceChildren();$('notes').replaceChildren();
-  if(series.some(s=>s.truncated))$('notes').append(text('p','History is truncated to the latest 1000 points per line.','imm-note'));
-  if(limited)$('notes').append(text('p','Comparison is limited to 16 matching lines per query and 64 series in total.','imm-note'));
-  const separate=$('separate').checked;$('charts').classList.toggle('imm-separated',separate);$('charts').style.setProperty('--columns',$('columns').value);$('columns-label').hidden=!separate;updateSettingsTargets();
-  const groups=separate&&appliedQueries.length?appliedQueries.map((q,index)=>({id:q.id,title:'Query '+String.fromCharCode(65+index)+' \u00b7 '+q.metric})): [{id:null,title:'All queries'}];
+  const counts=new Set(series.filter(s=>s.truncated).map(s=>s.points.length));
+  if(counts.size){
+   const [count]=counts;
+   $('notes').append(text('p',counts.size===1&&count>0
+    ?'History is truncated: '+count.toLocaleString('en-US')+' point'+(count===1?'':'s')+' returned per truncated line.'
+    :'History is truncated for some lines.','imm-note'));
+  }
+  if(limited)$('notes').append(text('p','Comparison is limited to 16 matching series per query and 64 series in total.','imm-note'));
+  const separate=$('separate').checked;$('charts').classList.toggle('imm-separated',separate);$('charts').style.setProperty('--columns',$('columns').value);$('columns-label').hidden=!separate;
+  // While a refresh is pending or has failed, label the charts with the queries that produced the data.
+  const queries=loadedQueries??appliedQueries;
+  updateSettingsTargets(queries);
+  const groups=separate&&queries.length?queries.map((q,index)=>({id:q.id,title:'Query '+String.fromCharCode(65+index)+' \u00b7 '+q.metric})): [{id:null,title:'All queries'}];
   for(const group of groups){const chart=text('div','','imm-chart');$('charts').append(chart);if(separate){const heading=text('div','','imm-chart-heading'),button=text('button','Settings');button.type='button';button.setAttribute('aria-label','Settings for '+group.title);button.addEventListener('click',()=>{$('settings-target').value=String(group.id);$('settings').open=true;loadSettings();});heading.append(text('div',group.title,'imm-chart-title'),button);chart.append(heading);}drawChart(chart,group);}
  }
  function drawChart(element,group){
   const active=visible().filter(s=>!hidden.has(s.key)&&(group.id===null||s.queryId===group.id));
   const host=document.createElement('div');element.append(host);
-  const chart=createMetricChart(host,{settings:settingsFor(group.id),onPin:()=>{$('auto').checked=false;clearTimeout(timer);},onRangeChange:({from,to})=>{fixed=[from,to];$('auto').checked=false;clearTimeout(timer);draw();}});charts.push(chart);
-  chart.setData({series:active,begin,end,title:group.title,emptyText:!appliedQueries.length?'No applied queries. Use Apply queries.':!series.length?'No lines match the applied query.':active.length?'No retained numeric samples in this interval':'No visible series. Select rows in the legend.'});
+  const chart=createMetricChart(host,{cursorGroup,settings:settingsFor(group.id),onPin:()=>{$('auto').checked=false;clearTimeout(timer);},onRangeChange:({from,to})=>{fixed=[from,to];$('auto').checked=false;clearTimeout(timer);draw();}});charts.push(chart);
+  chart.setData({series:active,begin,end,title:group.title,emptyText:!(loadedQueries??appliedQueries).length?'No applied queries. Use Apply queries.':!series.length?'No lines match the applied query.':active.length?'No retained numeric samples in this interval':'No visible series. Select rows in the legend.'});
  }
  async function refresh(){
   clearTimeout(timer);if(controller)controller.abort();controller=new AbortController();const current=++version,signal=controller.signal;$('status').textContent='Loading metrics...';$('status').className='imm-muted';
   try{const data=await client.request({seconds:$('period').value,signal});if(current!==version)return;lines=data.lines;showMetadata(data);
-   const response=await client.queryMany(appliedQueries,{seconds:$('period').value,signal,catalog:data});if(current!==version)return;limited=response.limited;const result=response.series;
-   series=result;for(const key of lineSettings.keys())if(!result.some(s=>s.key===key))lineSettings.delete(key);hidden=new Set([...hidden].filter(k=>result.some(s=>s.key===k)));lastToggle=null;draw();$('status').textContent='Updated '+new Date().toLocaleTimeString();
+   const queries=appliedQueries;
+   const response=await client.queryMany(queries,{seconds:$('period').value,signal,catalog:data});if(current!==version)return;limited=response.limited;const result=response.series;
+   loadedQueries=queries;series=result;for(const key of lineSettings.keys())if(!result.some(s=>s.key===key))lineSettings.delete(key);hidden=new Set([...hidden].filter(k=>result.some(s=>s.key===k)));lastToggle=null;draw();$('status').textContent='Updated '+new Date().toLocaleTimeString();
   }catch(e){if(e.name==='AbortError')return;$('status').textContent=e.message+' \u00b7 Showing last successful data (stale)';$('status').className='imm-error';}
   finally{if(current===version&&$('auto').checked&&!fixed)timer=setTimeout(refresh,2000);}
  }
- function updateSettingsTargets(){
+ function updateSettingsTargets(queries){
   const previous=$('settings-target').value;$('settings-target').replaceChildren(text('option','All charts'));
   $('settings-target').firstElementChild.value='all';
-  if($('separate').checked)for(const [index,query] of appliedQueries.entries()){const option=text('option','Query '+String.fromCharCode(65+index)+' - '+query.metric);option.value=query.id;$('settings-target').append(option);}
+  if($('separate').checked)for(const [index,query] of queries.entries()){const option=text('option','Query '+String.fromCharCode(65+index)+' - '+query.metric);option.value=query.id;$('settings-target').append(option);}
   $('settings-target').value=[...$('settings-target').options].some(o=>o.value===previous)?previous:'all';$('settings-target-label').hidden=!$('separate').checked;loadSettings();
  }
  function loadSettings(){
@@ -368,7 +388,17 @@ import {createInMemoryMetricsClient,parseQuery,formatQuery} from '../static/metr
  $('settings-reset').addEventListener('click',()=>{const id=settingsTarget();if(id===null){chartSettings={...defaultChartSettings,legend:true};querySettings.clear();lineSettings.clear();}else querySettings.delete(id);draw();});
  $('toggle-legend').addEventListener('click',()=>{const show=$('legend-panel').hidden;chartSettings.legend=show;for(const settings of querySettings.values())delete settings.legend;draw();});
  $('line-target').addEventListener('change',loadLineSettings);
- for(const name of ['line-display','line-fill','line-format','line-color','line-width'])$(name).addEventListener('input',()=>{if(!$('line-width').checkValidity())return;const key=$('line-target').value;if(!key)return;lineSettings.set(key,{type:$('line-display').value,format:$('line-format').value||undefined,fill:$('line-fill').value===''?undefined:$('line-fill').value==='true',color:$('line-color').value,width:Number($('line-width').value)});draw();});
+ const lineOverrides={
+  'line-display':value=>({type:value}),
+  'line-fill':value=>({fill:value===''?undefined:value==='true'}),
+  'line-format':value=>({format:value||undefined}),
+  'line-color':value=>({color:value}),
+  'line-width':value=>({width:value===''?undefined:Number(value)}),
+ };
+ for(const [name,read] of Object.entries(lineOverrides))$(name).addEventListener('input',()=>{
+  const key=$('line-target').value,input=$(name);if(!key||!input.checkValidity())return;
+  lineSettings.set(key,{...lineSettings.get(key),...read(input.value)});draw();
+ });
  $('line-reset').addEventListener('click',()=>{lineSettings.delete($('line-target').value);draw();});
  $('root').addEventListener('keydown',e=>{if(e.key==='Enter'&&(e.ctrlKey||e.metaKey)&&!e.defaultPrevented){e.preventDefault();applyQueries();}});
  $('apply').addEventListener('click',applyQueries);$('add-query').addEventListener('click',()=>{addEditor({metric:editors.at(-1).card.querySelector('[data-control=field]').value,filters:[]});});
@@ -398,7 +428,7 @@ TString RenderOverviewPage() {
     return R"HTML(
 <link rel='stylesheet' href='../static/metric-chart/chart.css'>
 <style>
-.container.imo-page{width:100%;max-width:none;margin:0;padding:0 12px;box-sizing:border-box}.imo{font:13px/1.4 Arial,sans-serif;color:#30343b;margin:8px 0}.imo header{display:flex;align-items:center;gap:12px;flex-wrap:wrap}.imo header span{margin-left:auto;color:#707985}.imo a{color:#246da2}.imo button,.imo input,.imo select{font:inherit;padding:3px 7px;border:1px solid #cbd2dc;border-radius:4px;background:white}.imo h3{font-size:14px;margin:14px 0 6px}.imo table{width:100%;border-collapse:collapse}.imo th,.imo td{text-align:left;padding:5px 8px;border-bottom:1px solid #e4e8ee;vertical-align:top}.imo th{background:#f5f7fa}.imo-scroll{overflow:auto}.imo #imo-summary{display:flex;gap:8px;flex-wrap:wrap;margin:12px 0}.imo-summary-item{padding:8px 12px;background:#f5f7fa;border:1px solid #e3e7ed;border-radius:5px}.imo dl{display:grid;grid-template-columns:max-content 1fr;gap:4px 16px;margin:8px 0}.imo dd{margin:0;overflow-wrap:anywhere}.imo td a{display:block}.imo-error{color:#a32828!important}.imo-details{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:24px}.imo-details section{min-width:0}.imo-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}.imo-card{min-width:0;border:1px solid #e3e7ed;border-radius:8px;padding:8px;background:white}.imo-card h3{margin:0 0 6px}.imo-card nav{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:8px}.imo-card nav a{font-size:12px}@media(max-width:800px){.imo-grid{grid-template-columns:1fr}}@media(max-width:700px){.imo-details{grid-template-columns:1fr;gap:0}}
+.container.imo-page{width:100%;max-width:none;margin:0;padding:0 12px;box-sizing:border-box}.imo{font:13px/1.4 Arial,sans-serif;color:#30343b;margin:8px 0}.imo header{display:flex;align-items:center;gap:12px;flex-wrap:wrap}.imo header span{margin-left:auto;color:#707985}.imo a{color:#246da2}.imo button,.imo input,.imo select{font:inherit;padding:3px 7px;border:1px solid #cbd2dc;border-radius:4px;background:white}.imo h3{font-size:14px;margin:14px 0 6px}.imo table{width:100%;border-collapse:collapse}.imo th,.imo td{text-align:left;padding:5px 8px;border-bottom:1px solid #e4e8ee;vertical-align:top}.imo th{background:#f5f7fa}.imo-scroll{overflow:auto}.imo #imo-summary{display:flex;gap:8px;flex-wrap:wrap;margin:12px 0}.imo-summary-item{padding:8px 12px;background:#f5f7fa;border:1px solid #e3e7ed;border-radius:5px}.imo dl{display:grid;grid-template-columns:max-content 1fr;gap:4px 16px;margin:8px 0}.imo dd{margin:0;overflow-wrap:anywhere}.imo td a{display:block}.imo-error{color:#a32828!important}.imo-details{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:24px}.imo-details section{min-width:0}.imo-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px}.imo-card{min-width:0;border:1px solid #e3e7ed;border-radius:8px;padding:8px;background:white}.imo-card h3{margin:0 0 6px}.imo-card nav{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:8px}.imo-card nav a{font-size:12px}@media(max-width:1200px){.imo-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}@media(max-width:800px){.imo-grid{grid-template-columns:1fr}}@media(max-width:700px){.imo-details{grid-template-columns:1fr;gap:0}}
 </style>
 <div class='imo' id='imo-root'>
 <header><a href='metrics'>Metric viewer</a><label>History <select id='imo-period' aria-label='History range'><option value='60'>1 min</option><option value='300' selected>5 min</option><option value='900'>15 min</option><option value='3600'>1 hour</option></select></label><button id='imo-now' type='button'>Now</button><label><input id='imo-live' type='checkbox'> Live via JSON</label><button id='imo-refresh' type='button'>Refresh</button><span id='imo-status' role='status'>Loading registry...</span></header>
@@ -408,7 +438,7 @@ TString RenderOverviewPage() {
 <section><h3>Storage state</h3><dl id='imo-storage'></dl></section></div>
 <section><h3>Chunk allocation by storage line</h3><div id='imo-allocation'></div></section>
 <h3>Metric lines</h3><input id='imo-filter' type='search' aria-label='Filter metric lines' placeholder='Filter by metric or labels'>
-<div class='imo-scroll'><table><thead><tr><th>ID</th><th>Line</th><th>Metrics</th><th>Labels</th><th>Frontend</th><th>Chunks</th><th>State</th></tr></thead><tbody id='imo-lines'></tbody></table></div>
+<div class='imo-scroll'><table><thead><tr><th>ID</th><th>Line</th><th>Metrics</th><th>Series</th><th>Labels</th><th>Frontend</th><th>Chunks</th><th>State</th></tr></thead><tbody id='imo-lines'></tbody></table></div>
 </div>
 <script type='module' src='../static/inmemory-metrics/overview.js'></script>
 )HTML";

@@ -9,6 +9,21 @@ namespace NHive {
 class TTxUpdateTabletMetrics : public TTransactionBase<THive> {
     TEvHive::TEvTabletMetrics::TPtr Event;
     TAutoPtr<TEvLocal::TEvTabletMetricsAck> Reply;
+
+    static bool HasOnlyNamedResources(const NKikimrTabletBase::TMetrics& metrics,
+                                      std::vector<const google::protobuf::FieldDescriptor*>& fields) {
+        if (!metrics.NamedResourcesSize() || metrics.HasCPU() || metrics.HasMemory() || metrics.HasNetwork()) {
+            return false;
+        }
+        // A present zero, an unknown field, or any future metric still requires a heartbeat.
+        const auto* reflection = metrics.GetReflection();
+        if (!reflection->GetUnknownFields(metrics).empty()) {
+            return false;
+        }
+        reflection->ListFields(metrics, &fields);
+        return fields.size() == 1;
+    }
+
 public:
     TTxUpdateTabletMetrics(TEvHive::TEvTabletMetrics::TPtr& ev, THive* hive)
         : TBase(hive)
@@ -23,37 +38,59 @@ public:
         auto& record = Event->Get()->Record;
         TNodeId nodeId = Event->Sender.NodeId();
         NIceDb::TNiceDb db(txc.DB);
+        TNodeInfo* node = Self->FindNode(nodeId);
+        if (node != nullptr) {
+            // Validate tablet metrics against the limits advertised in this batch.
+            node->UpdateResourceMaximum(record.GetResourceMaximum());
+        }
+        std::vector<const google::protobuf::FieldDescriptor*> fields;
         for (const auto& metrics : record.GetTabletMetrics()) {
             TTabletId tabletId = metrics.GetTabletID();
             TFollowerId followerId = metrics.GetFollowerID();
             //LOG_DEBUG_S(*TlsActivationContext, NKikimrServices::HIVE, GetLogPrefix() <<"THive::TTxUpdateTabletMetrics::Execute Tablet: " << tabletId);
             TTabletInfo* tablet = Self->FindTablet(tabletId, followerId);
             if (tablet != nullptr && metrics.HasResourceUsage()) {
-                tablet->UpdateResourceUsage(metrics.GetResourceUsage());
+                const NKikimrTabletBase::TMetrics* resourceUsage = &metrics.GetResourceUsage();
+                NKikimrTabletBase::TMetrics withoutNamed;
+                if (resourceUsage->NamedResourcesSize() && (!tablet->Node || tablet->Node->Id != nodeId)) {
+                    // A late report from the previous node must not replace the new node's estimate.
+                    YDB_LOG_DEBUG("THive::TTxUpdateTabletMetrics::Execute ignoring named resources from another node",
+                        {"logPrefix", GetLogPrefix()},
+                        {"tablet", tablet->ToString()},
+                        {"nodeId", nodeId});
+                    withoutNamed = *resourceUsage;
+                    withoutNamed.ClearNamedResources();
+                    resourceUsage = &withoutNamed;
+                }
+                const bool onlyNamed = HasOnlyNamedResources(*resourceUsage, fields);
+                const auto namedBefore = onlyNamed ? tablet->GetResourceValues().NamedResources : TNamedResourceValues{};
+                tablet->UpdateResourceUsage(*resourceUsage);
+                // a periodic resend of named resources by local, which changed nothing, is not persisted
+                const bool unchangedResend = onlyNamed && tablet->GetResourceValues().NamedResources == namedBefore;
+                if (!unchangedResend) {
+                    tablet->Statistics.SetLastAliveTimestamp(now.MilliSeconds());
+                    tablet->ActualizeTabletStatistics(now);
+                    Self->EnqueueUpdateMetrics(tablet);
 
-                tablet->Statistics.SetLastAliveTimestamp(now.MilliSeconds());
-                tablet->ActualizeTabletStatistics(now);
-                Self->EnqueueUpdateMetrics(tablet);
-                    
-                if (tablet->IsLeader()) {
-                    db.Table<Schema::Tablet>()
-                        .Key(tabletId)
-                        .Update<Schema::Tablet::Statistics>(tablet->Statistics);
-                } else {
-                    db.Table<Schema::TabletFollowerTablet>()
-                        .Key(tabletId, followerId)
-                        .Update<Schema::TabletFollowerTablet::Statistics>(tablet->Statistics);
+                    if (tablet->IsLeader()) {
+                        db.Table<Schema::Tablet>()
+                            .Key(tabletId)
+                            .Update<Schema::Tablet::Statistics>(tablet->Statistics);
+                    } else {
+                        db.Table<Schema::TabletFollowerTablet>()
+                            .Key(tabletId, followerId)
+                            .Update<Schema::TabletFollowerTablet::Statistics>(tablet->Statistics);
+                    }
                 }
             }
             Reply->Record.AddTabletId(tabletId);
             Reply->Record.AddFollowerId(followerId);
         }
-        TNodeInfo* node = Self->FindNode(nodeId);
         if (node != nullptr) {
-            node->UpdateResourceMaximum(record.GetResourceMaximum());
             node->UpdateResourceTotalUsage(record, db);
             node->Statistics.SetLastAliveTimestamp(now.MilliSeconds());
             node->ActualizeNodeStatistics(now);
+            Self->UpdateNodeCounters(*node);
             YDB_LOG_TRACE("THive::TTxUpdateTabletMetrics::Execute accumulated node resource usage",
                 {"logPrefix", GetLogPrefix()},
                 {"nodeId", nodeId},
@@ -69,7 +106,7 @@ public:
     }
 
     void Complete(const TActorContext& ctx) override {
-        ctx.Send(Event->Sender, Reply.Release());
+        ctx.Send(Event->Sender, Reply.Release(), 0, Event->Cookie);
         Self->UpdateTabletMetricsInProgress--;
     }
 };

@@ -2,7 +2,7 @@
 
 This article provides examples of using the {{ ydb-short-name }} SDK to work with [topics](../../concepts/datamodel/topic.md).
 
-The snippets below are parts of the complete executable examples linked in the next section. The applications create uniquely named topics and consumers and remove them after completing the scenarios. Setup and helper functions are included in those applications.
+The snippets come from the runnable examples linked below. Each example sets up the connection, creates uniquely named topics with consumers, and deletes the topics when it finishes.
 
 ## Examples of working with topics
 
@@ -10,31 +10,31 @@ The snippets below are parts of the complete executable examples linked in the n
 
 - C++
 
-  [Executable example on GitHub](https://github.com/ydb-platform/ydb-cpp-sdk/tree/57e19f101afcfa49caab6a8fb24d6c222c362bd2/examples/ydb_tech/topic)
+  [Executable example on GitHub](https://github.com/ydb-platform/ydb-cpp-sdk/tree/e9e0deb28aa7ae2be1a47ef6904ebb390a744e37/examples/ydb_tech/topic)
 
 - Go
 
-  [Executable example on GitHub](https://github.com/ydb-platform/ydb-go-sdk/tree/8ad2661ef04180780d314fb0706ec3f8a7ccfc8d/examples/ydb_tech/topic)
+  [Executable example on GitHub](https://github.com/ydb-platform/ydb-go-sdk/tree/366936eb9a29ac1908ae1de09fb428d7de693eb4/examples/ydb_tech/topic)
 
 - Java
 
-  [Executable example on GitHub](https://github.com/ydb-platform/ydb-java-examples/tree/a220a4a6648b26136315e63349bccc5408e7841b/examples/ydb_tech/topic)
+  [Executable example on GitHub](https://github.com/ydb-platform/ydb-java-examples/tree/29422695b9826fca0faa926223aac4268fca9b1c/examples/ydb_tech/topic)
 
 - Python
 
-  [Executable example on GitHub](https://github.com/ydb-platform/ydb-python-sdk/tree/0409ca98c5ee473919298ec09a2c4ec0d5e21a43/examples/ydb_tech/topic)
+  [Executable example on GitHub](https://github.com/ydb-platform/ydb-python-sdk/tree/745d6dfb66dd7a5a8c3a9f6e0988935d4708c504/examples/ydb_tech/topic)
 
 - C#
 
-  [Executable example on GitHub](https://github.com/ydb-platform/ydb-dotnet-sdk/tree/783cfd6c1803bbd607577c5b59c4ae0cc9a5d9a7/examples/ydb_tech/topic)
+  [Executable example on GitHub](https://github.com/ydb-platform/ydb-dotnet-sdk/tree/50d78e21e90086e9cb97490d2f2eb57e688c362e/examples/ydb_tech/topic)
 
 - JavaScript
 
-  [Executable example on GitHub](https://github.com/ydb-platform/ydb-js-sdk/tree/e107f68250200a6ddfaa6074ccd1ec48ed1ae839/examples/ydb_tech/topic)
+  [Executable example on GitHub](https://github.com/ydb-platform/ydb-js-sdk/tree/70c261863d00498e809798002e675b31f3d7626a/examples/ydb_tech/topic)
 
 - Rust
 
-  [Executable example on GitHub](https://github.com/ydb-platform/ydb-rs-sdk/tree/041636b79c6d607c6ce2e594b28bb510db514680/ydb/examples/ydb_tech/topic)
+  [Executable example on GitHub](https://github.com/ydb-platform/ydb-rs-sdk/tree/695f41a4dcc23faca0ddf8889dcbe584ca3186e9/ydb/examples/ydb_tech/topic)
 
 - PHP
 
@@ -56,19 +56,19 @@ The snippets below are parts of the complete executable examples linked in the n
 
   Application code snippet for initializing the {{ ydb-short-name }} driver:
 
-  {% code "/.generated/sdk-snippets/cpp/examples/ydb_tech/topic/main.cpp" lang="cpp" lines="[BEGIN topic_init]-[END topic_init]" %}
+  {% code "/.generated/sdk-snippets/cpp/examples/ydb_tech/topic/main.cpp#topic_init" lang="cpp" %}
 
   This example uses an authentication token stored in the `YDB_TOKEN` environment variable. For more information, see [connecting to a database](../../concepts/connect.md) and [authentication](../../security/authentication.md).
 
   Application code snippet for creating a client:
 
-  {% code "/.generated/sdk-snippets/cpp/examples/ydb_tech/topic/main.cpp" lang="cpp" lines="[BEGIN topic_client]-[END topic_client]" %}
+  {% code "/.generated/sdk-snippets/cpp/examples/ydb_tech/topic/main.cpp#topic_client" lang="cpp" %}
 
 - Go
 
   To work with topics, an instance of the {{ ydb-short-name }} driver created using `ydb.Open` is used. The topic client is available via the `db.Topic()` method.
 
-  {% code "/.generated/sdk-snippets/go/examples/ydb_tech/topic/main.go" lang="go" lines="[BEGIN topic_init]-[END topic_init]" %}
+  {% code "/.generated/sdk-snippets/go/examples/ydb_tech/topic/main.go#topic_init" lang="go" %}
 
 - Java
 
@@ -78,7 +78,7 @@ The snippets below are parts of the complete executable examples linked in the n
 
   Application code snippet for initializing the {{ ydb-short-name }} transport:
 
-  {% code "/.generated/sdk-snippets/java/examples/ydb_tech/topic/src/main/java/tech/ydb/examples/topic/TopicExample.java" lang="java" lines="[BEGIN topic_init]-[END topic_init]" %}
+  {% code "/.generated/sdk-snippets/java/examples/ydb_tech/topic/src/main/java/tech/ydb/examples/topic/TopicExample.java#topic_init" lang="java" %}
 
   This example uses the helper method `CloudAuthHelper.getAuthProviderFromEnviron()`, which obtains a token from environment variables.
   For example, `YDB_ACCESS_TOKEN_CREDENTIALS`.
@@ -88,7 +88,7 @@ The snippets below are parts of the complete executable examples linked in the n
 
   Application code snippet for creating a client:
 
-  {% code "/.generated/sdk-snippets/java/examples/ydb_tech/topic/src/main/java/tech/ydb/examples/topic/TopicExample.java" lang="java" lines="[BEGIN topic_client]-[END topic_client]" %}
+  {% code "/.generated/sdk-snippets/java/examples/ydb_tech/topic/src/main/java/tech/ydb/examples/topic/TopicExample.java#topic_client" lang="java" %}
 
   Both code examples above use a ( [try-with-resources](https://docs.oracle.com/javase/tutorial/essential/exceptions/tryResourceClose.html)) block.
   This allows automatically closing the client and transport when exiting this block, as both are descendants of `AutoCloseable`.
@@ -100,7 +100,7 @@ The snippets below are parts of the complete executable examples linked in the n
 
   Application code snippet for creating various topic clients:
 
-  {% code "/.generated/sdk-snippets/dotnet/examples/ydb_tech/topic/Program.cs" lang="csharp" lines="[BEGIN topic_init]-[END topic_init]" %}
+  {% code "/.generated/sdk-snippets/dotnet/examples/ydb_tech/topic/Program.cs#topic_init" lang="csharp" %}
 
 - Python
 
@@ -110,22 +110,22 @@ The snippets below are parts of the complete executable examples linked in the n
 
   - Native SDK
 
-    {% code "/.generated/sdk-snippets/python/examples/ydb_tech/topic/sync_example.py" lang="python" lines="[BEGIN topic_init]-[END topic_init]" %}
+    {% code "/.generated/sdk-snippets/python/examples/ydb_tech/topic/sync_example.py#topic_init" lang="python" %}
 
   - Native SDK (Asyncio)
 
-    {% code "/.generated/sdk-snippets/python/examples/ydb_tech/topic/async_example.py" lang="python" lines="[BEGIN topic_init]-[END topic_init]" %}
+    {% code "/.generated/sdk-snippets/python/examples/ydb_tech/topic/async_example.py#topic_init" lang="python" %}
 
   {% endlist %}
 
   For more information, see [connecting to a database](../../concepts/connect.md) and [authentication](../../security/authentication.md).
 - JavaScript
 
-  {% code "/.generated/sdk-snippets/javascript/examples/ydb_tech/topic/main.ts" lang="typescript" lines="[BEGIN topic_init]-[END topic_init]" %}
+  {% code "/.generated/sdk-snippets/javascript/examples/ydb_tech/topic/main.ts#topic_init" lang="typescript" %}
 
 - Rust
 
-  {% code "/.generated/sdk-snippets/rust/ydb/examples/ydb_tech/topic/main.rs" lang="rust" lines="[BEGIN topic_init]-[END topic_init]" %}
+  {% code "/.generated/sdk-snippets/rust/ydb/examples/ydb_tech/topic/main.rs#topic_init" lang="rust" %}
 
 - PHP
 
@@ -147,7 +147,7 @@ The only required parameter for creating a topic is its path; the other paramete
 
   Example of creating a topic with three partitions and ZSTD codec support:
 
-  {% code "/.generated/sdk-snippets/cpp/examples/ydb_tech/topic/main.cpp" lang="cpp" lines="[BEGIN topic_create]-[END topic_create]" %}
+  {% code "/.generated/sdk-snippets/cpp/examples/ydb_tech/topic/main.cpp#topic_create" lang="cpp" %}
 
 - Go
 
@@ -155,7 +155,7 @@ The only required parameter for creating a topic is its path; the other paramete
 
   Example of creating a topic with a list of supported codecs and a minimum number of partitions
 
-  {% code "/.generated/sdk-snippets/go/examples/ydb_tech/topic/main.go" lang="go" lines="[BEGIN topic_create]-[END topic_create]" %}
+  {% code "/.generated/sdk-snippets/go/examples/ydb_tech/topic/main.go#topic_create" lang="go" %}
 
 - Python
 
@@ -165,11 +165,11 @@ The only required parameter for creating a topic is its path; the other paramete
 
   - Native SDK
 
-    {% code "/.generated/sdk-snippets/python/examples/ydb_tech/topic/sync_example.py" lang="python" lines="[BEGIN topic_create]-[END topic_create]" %}
+    {% code "/.generated/sdk-snippets/python/examples/ydb_tech/topic/sync_example.py#topic_create" lang="python" %}
 
   - Native SDK (Asyncio)
 
-    {% code "/.generated/sdk-snippets/python/examples/ydb_tech/topic/async_example.py" lang="python" lines="[BEGIN topic_create]-[END topic_create]" %}
+    {% code "/.generated/sdk-snippets/python/examples/ydb_tech/topic/async_example.py#topic_create" lang="python" %}
 
   {% endlist %}
 - Java
@@ -178,21 +178,21 @@ The only required parameter for creating a topic is its path; the other paramete
 
   Example of creating a topic with a list of supported codecs and a minimum number of partitions
 
-  {% code "/.generated/sdk-snippets/java/examples/ydb_tech/topic/src/main/java/tech/ydb/examples/topic/TopicExample.java" lang="java" lines="[BEGIN topic_create]-[END topic_create]" %}
+  {% code "/.generated/sdk-snippets/java/examples/ydb_tech/topic/src/main/java/tech/ydb/examples/topic/TopicExample.java#topic_create" lang="java" %}
 
 - C#
 
   Example of creating a topic with a list of supported codecs and a minimum number of partitions:
 
-  {% code "/.generated/sdk-snippets/dotnet/examples/ydb_tech/topic/Program.cs" lang="csharp" lines="[BEGIN topic_create]-[END topic_create]" %}
+  {% code "/.generated/sdk-snippets/dotnet/examples/ydb_tech/topic/Program.cs#topic_create" lang="csharp" %}
 
 - JavaScript
 
-  {% code "/.generated/sdk-snippets/javascript/examples/ydb_tech/topic/main.ts" lang="typescript" lines="[BEGIN topic_create]-[END topic_create]" %}
+  {% code "/.generated/sdk-snippets/javascript/examples/ydb_tech/topic/main.ts#topic_create" lang="typescript" %}
 
 - Rust
 
-  {% code "/.generated/sdk-snippets/rust/ydb/examples/ydb_tech/topic/main.rs" lang="rust" lines="[BEGIN topic_create]-[END topic_create]" %}
+  {% code "/.generated/sdk-snippets/rust/ydb/examples/ydb_tech/topic/main.rs#topic_create" lang="rust" %}
 
 - PHP
 
@@ -212,7 +212,7 @@ The only required parameter for creating a topic is its path; the other paramete
 
   Example of adding an [important reader](../../concepts/datamodel/topic#important-consumer) to a topic and setting the [message retention time](../../concepts/datamodel/topic#retention-time) for the topic to two days:
 
-  {% code "/.generated/sdk-snippets/cpp/examples/ydb_tech/topic/main.cpp" lang="cpp" lines="[BEGIN topic_alter]-[END topic_alter]" %}
+  {% code "/.generated/sdk-snippets/cpp/examples/ydb_tech/topic/main.cpp#topic_alter" lang="cpp" %}
 
 - Go
 
@@ -222,7 +222,7 @@ The only required parameter for creating a topic is its path; the other paramete
 
   Example of adding a reader to a topic
 
-  {% code "/.generated/sdk-snippets/go/examples/ydb_tech/topic/main.go" lang="go" lines="[BEGIN topic_alter]-[END topic_alter]" %}
+  {% code "/.generated/sdk-snippets/go/examples/ydb_tech/topic/main.go#topic_alter" lang="go" %}
 
 - Python
 
@@ -232,11 +232,11 @@ The only required parameter for creating a topic is its path; the other paramete
 
   - Native SDK
 
-    {% code "/.generated/sdk-snippets/python/examples/ydb_tech/topic/sync_example.py" lang="python" lines="[BEGIN topic_alter]-[END topic_alter]" %}
+    {% code "/.generated/sdk-snippets/python/examples/ydb_tech/topic/sync_example.py#topic_alter" lang="python" %}
 
   - Native SDK (Asyncio)
 
-    {% code "/.generated/sdk-snippets/python/examples/ydb_tech/topic/async_example.py" lang="python" lines="[BEGIN topic_alter]-[END topic_alter]" %}
+    {% code "/.generated/sdk-snippets/python/examples/ydb_tech/topic/async_example.py#topic_alter" lang="python" %}
 
   {% endlist %}
 - Java
@@ -245,18 +245,18 @@ The only required parameter for creating a topic is its path; the other paramete
 
   You can see the full list of settings [in the SDK code](https://github.com/ydb-platform/ydb-java-sdk/blob/master/topic/src/main/java/tech/ydb/topic/settings/AlterTopicSettings.java#L23).
 
-  {% code "/.generated/sdk-snippets/java/examples/ydb_tech/topic/src/main/java/tech/ydb/examples/topic/TopicExample.java" lang="java" lines="[BEGIN topic_alter]-[END topic_alter]" %}
+  {% code "/.generated/sdk-snippets/java/examples/ydb_tech/topic/src/main/java/tech/ydb/examples/topic/TopicExample.java#topic_alter" lang="java" %}
 
 - C#
 
   {% include [feature-not-supported](../../_includes/feature-not-supported.md) %}
 - JavaScript
 
-  {% code "/.generated/sdk-snippets/javascript/examples/ydb_tech/topic/main.ts" lang="typescript" lines="[BEGIN topic_alter]-[END topic_alter]" %}
+  {% code "/.generated/sdk-snippets/javascript/examples/ydb_tech/topic/main.ts#topic_alter" lang="typescript" %}
 
 - Rust
 
-  {% code "/.generated/sdk-snippets/rust/ydb/examples/ydb_tech/topic/main.rs" lang="rust" lines="[BEGIN topic_alter]-[END topic_alter]" %}
+  {% code "/.generated/sdk-snippets/rust/ydb/examples/ydb_tech/topic/main.rs#topic_alter" lang="rust" %}
 
 - PHP
 
@@ -278,12 +278,12 @@ The only required parameter for creating a topic is its path; the other paramete
 
   You can access this description as follows:
 
-  {% code "/.generated/sdk-snippets/cpp/examples/ydb_tech/topic/main.cpp" lang="cpp" lines="[BEGIN topic_describe]-[END topic_describe]" %}
+  {% code "/.generated/sdk-snippets/cpp/examples/ydb_tech/topic/main.cpp#topic_describe" lang="cpp" %}
 
   There is a separate method for getting information about a reader - `DescribeConsumer`.
 - Go
 
-  {% code "/.generated/sdk-snippets/go/examples/ydb_tech/topic/main.go" lang="go" lines="[BEGIN topic_describe]-[END topic_describe]" %}
+  {% code "/.generated/sdk-snippets/go/examples/ydb_tech/topic/main.go#topic_describe" lang="go" %}
 
 - Python
 
@@ -291,11 +291,11 @@ The only required parameter for creating a topic is its path; the other paramete
 
   - Native SDK
 
-    {% code "/.generated/sdk-snippets/python/examples/ydb_tech/topic/sync_example.py" lang="python" lines="[BEGIN topic_describe]-[END topic_describe]" %}
+    {% code "/.generated/sdk-snippets/python/examples/ydb_tech/topic/sync_example.py#topic_describe" lang="python" %}
 
   - Native SDK (Asyncio)
 
-    {% code "/.generated/sdk-snippets/python/examples/ydb_tech/topic/async_example.py" lang="python" lines="[BEGIN topic_describe]-[END topic_describe]" %}
+    {% code "/.generated/sdk-snippets/python/examples/ydb_tech/topic/async_example.py#topic_describe" lang="python" %}
 
   {% endlist %}
 - Java
@@ -304,18 +304,18 @@ The only required parameter for creating a topic is its path; the other paramete
 
   You can see the full list of description fields [in the SDK code](https://github.com/ydb-platform/ydb-java-sdk/blob/master/topic/src/main/java/tech/ydb/topic/description/TopicDescription.java#L19).
 
-  {% code "/.generated/sdk-snippets/java/examples/ydb_tech/topic/src/main/java/tech/ydb/examples/topic/TopicExample.java" lang="java" lines="[BEGIN topic_describe]-[END topic_describe]" %}
+  {% code "/.generated/sdk-snippets/java/examples/ydb_tech/topic/src/main/java/tech/ydb/examples/topic/TopicExample.java#topic_describe" lang="java" %}
 
 - C#
 
   {% include [feature-not-supported](../../_includes/feature-not-supported.md) %}
 - JavaScript
 
-  {% code "/.generated/sdk-snippets/javascript/examples/ydb_tech/topic/main.ts" lang="typescript" lines="[BEGIN topic_describe]-[END topic_describe]" %}
+  {% code "/.generated/sdk-snippets/javascript/examples/ydb_tech/topic/main.ts#topic_describe" lang="typescript" %}
 
 - Rust
 
-  {% code "/.generated/sdk-snippets/rust/ydb/examples/ydb_tech/topic/main.rs" lang="rust" lines="[BEGIN topic_describe]-[END topic_describe]" %}
+  {% code "/.generated/sdk-snippets/rust/ydb/examples/ydb_tech/topic/main.rs#topic_describe" lang="rust" %}
 
 - PHP
 
@@ -331,11 +331,11 @@ To delete a topic, just specify its path.
 
 - C++
 
-  {% code "/.generated/sdk-snippets/cpp/examples/ydb_tech/topic/main.cpp" lang="cpp" lines="[BEGIN topic_drop]-[END topic_drop]" %}
+  {% code "/.generated/sdk-snippets/cpp/examples/ydb_tech/topic/main.cpp#topic_drop" lang="cpp" %}
 
 - Go
 
-  {% code "/.generated/sdk-snippets/go/examples/ydb_tech/topic/main.go" lang="go" lines="[BEGIN topic_drop]-[END topic_drop]" %}
+  {% code "/.generated/sdk-snippets/go/examples/ydb_tech/topic/main.go#topic_drop" lang="go" %}
 
 - Python
 
@@ -343,28 +343,28 @@ To delete a topic, just specify its path.
 
   - Native SDK
 
-    {% code "/.generated/sdk-snippets/python/examples/ydb_tech/topic/sync_example.py" lang="python" lines="[BEGIN topic_drop]-[END topic_drop]" %}
+    {% code "/.generated/sdk-snippets/python/examples/ydb_tech/topic/sync_example.py#topic_drop" lang="python" %}
 
   - Native SDK (Asyncio)
 
-    {% code "/.generated/sdk-snippets/python/examples/ydb_tech/topic/async_example.py" lang="python" lines="[BEGIN topic_drop]-[END topic_drop]" %}
+    {% code "/.generated/sdk-snippets/python/examples/ydb_tech/topic/async_example.py#topic_drop" lang="python" %}
 
   {% endlist %}
 - Java
 
-  {% code "/.generated/sdk-snippets/java/examples/ydb_tech/topic/src/main/java/tech/ydb/examples/topic/TopicExample.java" lang="java" lines="[BEGIN topic_drop]-[END topic_drop]" %}
+  {% code "/.generated/sdk-snippets/java/examples/ydb_tech/topic/src/main/java/tech/ydb/examples/topic/TopicExample.java#topic_drop" lang="java" %}
 
 - C#
 
-  {% code "/.generated/sdk-snippets/dotnet/examples/ydb_tech/topic/Program.cs" lang="csharp" lines="[BEGIN topic_drop]-[END topic_drop]" %}
+  {% code "/.generated/sdk-snippets/dotnet/examples/ydb_tech/topic/Program.cs#topic_drop" lang="csharp" %}
 
 - JavaScript
 
-  {% code "/.generated/sdk-snippets/javascript/examples/ydb_tech/topic/main.ts" lang="typescript" lines="[BEGIN topic_drop]-[END topic_drop]" %}
+  {% code "/.generated/sdk-snippets/javascript/examples/ydb_tech/topic/main.ts#topic_drop" lang="typescript" %}
 
 - Rust
 
-  {% code "/.generated/sdk-snippets/rust/ydb/examples/ydb_tech/topic/main.rs" lang="rust" lines="[BEGIN topic_drop]-[END topic_drop]" %}
+  {% code "/.generated/sdk-snippets/rust/ydb/examples/ydb_tech/topic/main.rs#topic_drop" lang="rust" %}
 
 - PHP
 
@@ -396,7 +396,7 @@ Currently, only connections with matching [source and message group](../../conce
 
     See the full list of settings [in the header file](https://github.com/ydb-platform/ydb/blob/main/ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/write_session.h#L56).
 
-    {% code "/.generated/sdk-snippets/cpp/examples/ydb_tech/topic/main.cpp" lang="cpp" lines="[BEGIN topic_start_writer]-[END topic_start_writer]" %}
+    {% code "/.generated/sdk-snippets/cpp/examples/ydb_tech/topic/main.cpp#topic_start_writer" lang="cpp" %}
 
   - ISimpleBlockingWriteSession
 
@@ -404,7 +404,7 @@ Currently, only connections with matching [source and message group](../../conce
 
     See the full list of settings [in the header file](https://github.com/ydb-platform/ydb/blob/main/ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/write_session.h#L56).
 
-    {% code "/.generated/sdk-snippets/cpp/examples/ydb_tech/topic/main.cpp" lang="cpp" lines="[BEGIN topic_start_writer_blocking]-[END topic_start_writer_blocking]" %}
+    {% code "/.generated/sdk-snippets/cpp/examples/ydb_tech/topic/main.cpp#topic_start_writer_blocking" lang="cpp" %}
 
   - IProducer
 
@@ -421,12 +421,12 @@ Currently, only connections with matching [source and message group](../../conce
 
     See the full list of settings [in the header file](https://github.com/ydb-platform/ydb/blob/main/ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/producer.h#L10).
 
-    {% code "/.generated/sdk-snippets/cpp/examples/ydb_tech/topic/main.cpp" lang="cpp" lines="[BEGIN topic_start_producer]-[END topic_start_producer]" %}
+    {% code "/.generated/sdk-snippets/cpp/examples/ydb_tech/topic/main.cpp#topic_start_producer" lang="cpp" %}
 
   {% endlist %}
 - Go
 
-  {% code "/.generated/sdk-snippets/go/examples/ydb_tech/topic/main.go" lang="go" lines="[BEGIN topic_start_writer]-[END topic_start_writer]" %}
+  {% code "/.generated/sdk-snippets/go/examples/ydb_tech/topic/main.go#topic_start_writer" lang="go" %}
 
 - Python
 
@@ -434,11 +434,11 @@ Currently, only connections with matching [source and message group](../../conce
 
   - Native SDK
 
-    {% code "/.generated/sdk-snippets/python/examples/ydb_tech/topic/sync_example.py" lang="python" lines="[BEGIN topic_start_writer]-[END topic_start_writer]" %}
+    {% code "/.generated/sdk-snippets/python/examples/ydb_tech/topic/sync_example.py#topic_start_writer" lang="python" %}
 
   - Native SDK (Asyncio)
 
-    {% code "/.generated/sdk-snippets/python/examples/ydb_tech/topic/async_example.py" lang="python" lines="[BEGIN topic_start_writer]-[END topic_start_writer]" %}
+    {% code "/.generated/sdk-snippets/python/examples/ydb_tech/topic/async_example.py#topic_start_writer" lang="python" %}
 
   {% endlist %}
 - Java
@@ -449,44 +449,44 @@ Currently, only connections with matching [source and message group](../../conce
 
     Initializing writer settings:
 
-    {% code "/.generated/sdk-snippets/java/examples/ydb_tech/topic/src/main/java/tech/ydb/examples/topic/TopicExample.java" lang="java" lines="[BEGIN topic_writer_settings]-[END topic_writer_settings]" %}
+    {% code "/.generated/sdk-snippets/java/examples/ydb_tech/topic/src/main/java/tech/ydb/examples/topic/TopicExample.java#topic_writer_settings" lang="java" %}
 
     Creating a synchronous writer:
 
-    {% code "/.generated/sdk-snippets/java/examples/ydb_tech/topic/src/main/java/tech/ydb/examples/topic/TopicExample.java" lang="java" lines="[BEGIN topic_sync_writer]-[END topic_sync_writer]" %}
+    {% code "/.generated/sdk-snippets/java/examples/ydb_tech/topic/src/main/java/tech/ydb/examples/topic/TopicExample.java#topic_sync_writer" lang="java" %}
 
     After creating the writer, it must be initialized. There are two methods for this:
 
     - `init()`: non-blocking, starts the initialization process in the background and does not wait for it to complete.
 
-      {% code "/.generated/sdk-snippets/java/examples/ydb_tech/topic/src/main/java/tech/ydb/examples/topic/TopicExample.java" lang="java" lines="[BEGIN topic_sync_writer_init]-[END topic_sync_writer_init]" %}
+      {% code "/.generated/sdk-snippets/java/examples/ydb_tech/topic/src/main/java/tech/ydb/examples/topic/TopicExample.java#topic_sync_writer_init" lang="java" %}
 
     - `initAndWait()`: blocking, starts the initialization process and waits for it to complete. If an error occurs during initialization, an exception is thrown.
 
-      {% code "/.generated/sdk-snippets/java/examples/ydb_tech/topic/src/main/java/tech/ydb/examples/topic/TopicExample.java" lang="java" lines="[BEGIN topic_sync_writer_init_wait]-[END topic_sync_writer_init_wait]" %}
+      {% code "/.generated/sdk-snippets/java/examples/ydb_tech/topic/src/main/java/tech/ydb/examples/topic/TopicExample.java#topic_sync_writer_init_wait" lang="java" %}
 
   - Asynchronous API
 
     Initializing writer settings:
 
-    {% code "/.generated/sdk-snippets/java/examples/ydb_tech/topic/src/main/java/tech/ydb/examples/topic/TopicExample.java" lang="java" lines="[BEGIN topic_writer_settings]-[END topic_writer_settings]" %}
+    {% code "/.generated/sdk-snippets/java/examples/ydb_tech/topic/src/main/java/tech/ydb/examples/topic/TopicExample.java#topic_writer_settings" lang="java" %}
 
     Creating and initializing an asynchronous writer:
 
-    {% code "/.generated/sdk-snippets/java/examples/ydb_tech/topic/src/main/java/tech/ydb/examples/topic/TopicExample.java" lang="java" lines="[BEGIN topic_async_writer]-[END topic_async_writer]" %}
+    {% code "/.generated/sdk-snippets/java/examples/ydb_tech/topic/src/main/java/tech/ydb/examples/topic/TopicExample.java#topic_async_writer" lang="java" %}
 
   {% endlist %}
 - C#
 
-  {% code "/.generated/sdk-snippets/dotnet/examples/ydb_tech/topic/Program.cs" lang="csharp" lines="[BEGIN topic_start_writer]-[END topic_start_writer]" %}
+  {% code "/.generated/sdk-snippets/dotnet/examples/ydb_tech/topic/Program.cs#topic_start_writer" lang="csharp" %}
 
 - JavaScript
 
-  {% code "/.generated/sdk-snippets/javascript/examples/ydb_tech/topic/main.ts" lang="typescript" lines="[BEGIN topic_start_writer]-[END topic_start_writer]" %}
+  {% code "/.generated/sdk-snippets/javascript/examples/ydb_tech/topic/main.ts#topic_start_writer" lang="typescript" %}
 
 - Rust
 
-  {% code "/.generated/sdk-snippets/rust/ydb/examples/ydb_tech/topic/main.rs" lang="rust" lines="[BEGIN topic_start_writer]-[END topic_start_writer]" %}
+  {% code "/.generated/sdk-snippets/rust/ydb/examples/ydb_tech/topic/main.rs#topic_start_writer" lang="rust" %}
 
 - PHP
 
@@ -516,7 +516,7 @@ Currently, only connections with matching [source and message group](../../conce
 
     This is how writing multiple messages in an event loop without handlers might look:
 
-    {% code "/.generated/sdk-snippets/cpp/examples/ydb_tech/topic/main.cpp" lang="cpp" lines="[BEGIN topic_write]-[END topic_write]" %}
+    {% code "/.generated/sdk-snippets/cpp/examples/ydb_tech/topic/main.cpp#topic_write" lang="cpp" %}
 
   - ISimpleBlockingWriteSession
 
@@ -524,7 +524,7 @@ Currently, only connections with matching [source and message group](../../conce
 
     Sending to the server, as with `IWriteSession`, is performed in the background. To wait for all writes to complete and close the session, call `Close()`.
 
-    {% code "/.generated/sdk-snippets/cpp/examples/ydb_tech/topic/main.cpp" lang="cpp" lines="[BEGIN topic_write_blocking]-[END topic_write_blocking]" %}
+    {% code "/.generated/sdk-snippets/cpp/examples/ydb_tech/topic/main.cpp#topic_write_blocking" lang="cpp" %}
 
   - IProducer
 
@@ -532,7 +532,7 @@ Currently, only connections with matching [source and message group](../../conce
 
     `Flush` waits for the accumulated data to be delivered to the server; `Close` waits for the remaining messages in the buffer to be sent and terminates the producer.
 
-    {% code "/.generated/sdk-snippets/cpp/examples/ydb_tech/topic/main.cpp" lang="cpp" lines="[BEGIN topic_write_producer]-[END topic_write_producer]" %}
+    {% code "/.generated/sdk-snippets/cpp/examples/ydb_tech/topic/main.cpp#topic_write_producer" lang="cpp" %}
 
     See a detailed example in the [ydb-platform/ydb repository](https://github.com/ydb-platform/ydb/tree/main/ydb/public/sdk/cpp/examples/topic_writer/producer/basic_write).
 
@@ -545,7 +545,7 @@ Currently, only connections with matching [source and message group](../../conce
 
   By default, Write is performed asynchronously – data from messages is read and saved to the internal buffer, and sending occurs in the background. The Writer itself reconnects to {{ ydb-short-name }} when the connection is broken and retries sending messages as long as possible. When an error is received after which it is impossible to continue, the Writer stops and subsequent Write calls will fail with an error.
 
-  {% code "/.generated/sdk-snippets/go/examples/ydb_tech/topic/main.go" lang="go" lines="[BEGIN topic_write]-[END topic_write]" %}
+  {% code "/.generated/sdk-snippets/go/examples/ydb_tech/topic/main.go#topic_write" lang="go" %}
 
   To write by key to multiple partitions, use `WithWriteToManyPartitions(...)` when creating the writer and fill in the `Key` field in `topicwriter.Message`.
 
@@ -555,7 +555,7 @@ Currently, only connections with matching [source and message group](../../conce
   - `KafkaHashPartitionChooser` — analogous to Kafka: MurmurHash of the key modulo the number of partitions. Convenient when migrating from Kafka. Not supported when auto-partitioning is enabled.
   - `WithWriterPartitionByPartitionID` — write to the partition specified in the `PartitionID` field of the message. Does not combine with key-based routing; when a partition is split, the writer must be recreated manually.
 
-  {% code "/.generated/sdk-snippets/go/examples/ydb_tech/topic/main.go" lang="go" lines="[BEGIN topic_multiwriter]-[END topic_multiwriter]" %}
+  {% code "/.generated/sdk-snippets/go/examples/ydb_tech/topic/main.go#topic_multiwriter" lang="go" %}
 
   See a detailed example with key-based routing, alternative strategies (`KafkaHash` and `PartitionID`), and the transactional variant in the [ydb-go-sdk](https://github.com/ydb-platform/ydb-go-sdk/blob/master/examples/topic/topicwriter/topicwriter_to_many_partitions.go) repository.
 - Python
@@ -566,15 +566,37 @@ Currently, only connections with matching [source and message group](../../conce
 
   - Native SDK
 
-    {% code "/.generated/sdk-snippets/python/examples/ydb_tech/topic/sync_example.py" lang="python" lines="[BEGIN topic_write]-[END topic_write]" %}
+    {% code "/.generated/sdk-snippets/python/examples/ydb_tech/topic/sync_example.py#topic_write" lang="python" %}
 
-    {% code "/.generated/sdk-snippets/python/examples/ydb_tech/topic/sync_example.py" lang="python" lines="[BEGIN topic_write_manual]-[END topic_write_manual]" %}
+    {% code "/.generated/sdk-snippets/python/examples/ydb_tech/topic/sync_example.py#topic_write_manual" lang="python" %}
 
   - Native SDK (Asyncio)
 
-    {% code "/.generated/sdk-snippets/python/examples/ydb_tech/topic/async_example.py" lang="python" lines="[BEGIN topic_write]-[END topic_write]" %}
+    {% code "/.generated/sdk-snippets/python/examples/ydb_tech/topic/async_example.py#topic_write" lang="python" %}
 
   {% endlist %}
+
+  To write by key to multiple partitions, use `topic_client.multiwriter()` (Python SDK 3.37.0 or later). Pass a string key in the `key` parameter of each message. The SDK selects the partition by key and preserves the order of messages with the same key.
+
+  {% list tabs %}
+
+  - Native SDK
+
+    {% code "/.generated/sdk-snippets/python/examples/ydb_tech/topic/sync_example.py#topic_multiwriter" lang="python" %}
+
+  - Native SDK (Asyncio)
+
+    {% code "/.generated/sdk-snippets/python/examples/ydb_tech/topic/async_example.py#topic_multiwriter" lang="python" %}
+
+  {% endlist %}
+
+  The regular `topic_client.writer()` rejects keyed messages.
+
+  To select a routing strategy explicitly, pass it to `multiwriter()` using the `partition_chooser` parameter, for example `partition_chooser=ydb.TopicWriterPartitionByKeyBound()`.
+
+  - `ydb.TopicWriterPartitionByKeyBound()` selects the partition whose key range contains the hashed key. The SDK uses this strategy by default when auto-partitioning is enabled or the topic description includes key ranges.
+  - `ydb.TopicWriterPartitionByKeyKafka()` uses a Kafka-compatible key hash modulo the partition count. This is the default for topics with a fixed partition count and no key ranges. This strategy rejects partitions with key ranges. For topics with auto-partitioning, use `ydb.TopicWriterPartitionByKeyBound()`.
+
 - Java
 
   {% list tabs %}
@@ -588,7 +610,7 @@ Currently, only connections with matching [source and message group](../../conce
     For example, errors may occur that cause the writer to terminate before the messages from the queue are sent.
     If you need confirmation of successful writing for each message, use an asynchronous writer and check the status returned by the `send` method.
 
-    {% code "/.generated/sdk-snippets/java/examples/ydb_tech/topic/src/main/java/tech/ydb/examples/topic/TopicExample.java" lang="java" lines="[BEGIN topic_write_sync]-[END topic_write_sync]" %}
+    {% code "/.generated/sdk-snippets/java/examples/ydb_tech/topic/src/main/java/tech/ydb/examples/topic/TopicExample.java#topic_write_sync" lang="java" %}
 
   - Asynchronous API
 
@@ -599,22 +621,22 @@ Currently, only connections with matching [source and message group](../../conce
     In this case, you should either skip messages or retry writing with exponential backoff.
     You can also increase the size of the client buffer (`setMaxSendBufferMemorySize`) to handle a larger volume of messages before it fills up.
 
-    {% code "/.generated/sdk-snippets/java/examples/ydb_tech/topic/src/main/java/tech/ydb/examples/topic/TopicExample.java" lang="java" lines="[BEGIN topic_write_async]-[END topic_write_async]" %}
+    {% code "/.generated/sdk-snippets/java/examples/ydb_tech/topic/src/main/java/tech/ydb/examples/topic/TopicExample.java#topic_write_async" lang="java" %}
 
   {% endlist %}
 - C#
 
   Asynchronous writing of a message to a topic.
 
-  {% code "/.generated/sdk-snippets/dotnet/examples/ydb_tech/topic/Program.cs" lang="csharp" lines="[BEGIN topic_write]-[END topic_write]" %}
+  {% code "/.generated/sdk-snippets/dotnet/examples/ydb_tech/topic/Program.cs#topic_write" lang="csharp" %}
 
 - JavaScript
 
-  {% code "/.generated/sdk-snippets/javascript/examples/ydb_tech/topic/main.ts" lang="typescript" lines="[BEGIN topic_write]-[END topic_write]" %}
+  {% code "/.generated/sdk-snippets/javascript/examples/ydb_tech/topic/main.ts#topic_write" lang="typescript" %}
 
 - Rust
 
-  {% code "/.generated/sdk-snippets/rust/ydb/examples/ydb_tech/topic/main.rs" lang="rust" lines="[BEGIN topic_write]-[END topic_write]" %}
+  {% code "/.generated/sdk-snippets/rust/ydb/examples/ydb_tech/topic/main.rs#topic_write" lang="rust" %}
 
 - PHP
 
@@ -636,7 +658,7 @@ Currently, only connections with matching [source and message group](../../conce
 
     Example of setting up a `TAcksEvent` handler for a write session:
 
-    {% code "/.generated/sdk-snippets/cpp/examples/ydb_tech/topic/main.cpp" lang="cpp" lines="[BEGIN topic_write_ack]-[END topic_write_ack]" %}
+    {% code "/.generated/sdk-snippets/cpp/examples/ydb_tech/topic/main.cpp#topic_write_ack" lang="cpp" %}
 
     In such a write session, `TAcksEvent` events will not be delivered to the user via `GetEvent` / `GetEvents`; instead, when receiving confirmations from the server, the SDK will call the passed handler. Similarly, handlers for other event types can be configured.
 
@@ -648,14 +670,14 @@ Currently, only connections with matching [source and message group](../../conce
 
     Confirmations from the server arrive the same way as for `IWriteSession`: via the `AcksHandler` handler in `TProducerSettings::EventHandlers`. To wait for the accumulated buffer to be delivered to the server, call `Flush()`.
 
-    {% code "/.generated/sdk-snippets/cpp/examples/ydb_tech/topic/main.cpp" lang="cpp" lines="[BEGIN topic_producer_ack]-[END topic_producer_ack]" %}
+    {% code "/.generated/sdk-snippets/cpp/examples/ydb_tech/topic/main.cpp#topic_producer_ack" lang="cpp" %}
 
   {% endlist %}
 - Go
 
   When connecting, you can specify the synchronous message write option - topicoptions.WithSyncWrite(true). Then Write will return only after receiving confirmation from the server that all messages passed in the call have been saved. At the same time, the SDK will, as usual, reconnect and retry sending messages if necessary. In this mode, the context only controls the timeout for waiting for a response from the SDK, i.e., even after the context is canceled, the SDK will continue trying to send messages.
 
-  {% code "/.generated/sdk-snippets/go/examples/ydb_tech/topic/main.go" lang="go" lines="[BEGIN topic_write_ack]-[END topic_write_ack]" %}
+  {% code "/.generated/sdk-snippets/go/examples/ydb_tech/topic/main.go#topic_write_ack" lang="go" %}
 
 - Python
 
@@ -668,11 +690,11 @@ Currently, only connections with matching [source and message group](../../conce
 
   - Native SDK
 
-    {% code "/.generated/sdk-snippets/python/examples/ydb_tech/topic/sync_example.py" lang="python" lines="[BEGIN topic_write_ack]-[END topic_write_ack]" %}
+    {% code "/.generated/sdk-snippets/python/examples/ydb_tech/topic/sync_example.py#topic_write_ack" lang="python" %}
 
   - Native SDK (Asyncio)
 
-    {% code "/.generated/sdk-snippets/python/examples/ydb_tech/topic/async_example.py" lang="python" lines="[BEGIN topic_write_ack]-[END topic_write_ack]" %}
+    {% code "/.generated/sdk-snippets/python/examples/ydb_tech/topic/async_example.py#topic_write_ack" lang="python" %}
 
   {% endlist %}
 - Java
@@ -680,17 +702,17 @@ Currently, only connections with matching [source and message group](../../conce
   The `send` method returns `CompletableFuture<WriteAck>`. Its successful completion means the write is confirmed by the server.
   The `WriteAck` structure contains information about seqNo, offset, and write status:
 
-  {% code "/.generated/sdk-snippets/java/examples/ydb_tech/topic/src/main/java/tech/ydb/examples/topic/TopicExample.java" lang="java" lines="[BEGIN topic_write_ack]-[END topic_write_ack]" %}
+  {% code "/.generated/sdk-snippets/java/examples/ydb_tech/topic/src/main/java/tech/ydb/examples/topic/TopicExample.java#topic_write_ack" lang="java" %}
 
 - C#
 
   Asynchronous write of a message to a topic. In case of internal buffer overflow, it will wait for the buffer to become free for retransmission.
 
-  {% code "/.generated/sdk-snippets/dotnet/examples/ydb_tech/topic/Program.cs" lang="csharp" lines="[BEGIN topic_write_ack]-[END topic_write_ack]" %}
+  {% code "/.generated/sdk-snippets/dotnet/examples/ydb_tech/topic/Program.cs#topic_write_ack" lang="csharp" %}
 
   If the server is unavailable, messages may accumulate in a queue waiting to be sent. To control the wait time, you can use a cancellation token (`CancellationToken`). However, with this approach, there is a risk that the user may cancel the sending of an already confirmed message.
 
-  {% code "/.generated/sdk-snippets/dotnet/examples/ydb_tech/topic/Program.cs" lang="csharp" lines="[BEGIN topic_write_deadline]-[END topic_write_deadline]" %}
+  {% code "/.generated/sdk-snippets/dotnet/examples/ydb_tech/topic/Program.cs#topic_write_deadline" lang="csharp" %}
 
 - JavaScript
 
@@ -699,11 +721,11 @@ Currently, only connections with matching [source and message group](../../conce
   - Exceeding the internal buffer size `maxBufferBytes` (default value = 256MiB).
   - By the tick of the periodic send interval `flushIntervalMs` (default value = 10ms).
 
-  {% code "/.generated/sdk-snippets/javascript/examples/ydb_tech/topic/main.ts" lang="typescript" lines="[BEGIN topic_write_ack]-[END topic_write_ack]" %}
+  {% code "/.generated/sdk-snippets/javascript/examples/ydb_tech/topic/main.ts#topic_write_ack" lang="typescript" %}
 
 - Rust
 
-  {% code "/.generated/sdk-snippets/rust/ydb/examples/ydb_tech/topic/main.rs" lang="rust" lines="[BEGIN topic_write_ack]-[END topic_write_ack]" %}
+  {% code "/.generated/sdk-snippets/rust/ydb/examples/ydb_tech/topic/main.rs#topic_write_ack" lang="rust" %}
 
 - PHP
 
@@ -726,7 +748,7 @@ Learn more about [data compression in topics](../../concepts/datamodel/topic#mes
     The compression used when sending messages via the `Write` method is set when [creating a write session](#start-writer) with the `Codec` and `CompressionLevel` settings. By default, the GZIP codec is selected.
     Example of creating a write session without message compression:
 
-    {% code "/.generated/sdk-snippets/cpp/examples/ydb_tech/topic/main.cpp" lang="cpp" lines="[BEGIN topic_codec]-[END topic_codec]" %}
+    {% code "/.generated/sdk-snippets/cpp/examples/ydb_tech/topic/main.cpp#topic_codec" lang="cpp" %}
 
     If you need to send a message compressed with a different codec within a write session, you can use the `WriteEncoded` method specifying the codec and the size of the uncompressed message. For a successful write using this method, the codec used must be allowed in the topic settings.
 
@@ -734,13 +756,13 @@ Learn more about [data compression in topics](../../concepts/datamodel/topic#mes
 
     The codec is set when [creating a write session](#start-writer) in `TWriteSessionSettings` — the same `Codec` and `CompressionLevel` settings as for `IWriteSession`. The `WriteEncoded` method is not available.
 
-    {% code "/.generated/sdk-snippets/cpp/examples/ydb_tech/topic/main.cpp" lang="cpp" lines="[BEGIN topic_codec_blocking]-[END topic_codec_blocking]" %}
+    {% code "/.generated/sdk-snippets/cpp/examples/ydb_tech/topic/main.cpp#topic_codec_blocking" lang="cpp" %}
 
   - IProducer
 
     The codec is set in `TProducerSettings` when [creating a producer](#start-writer) — the same `Codec` and `CompressionLevel` settings as for `IWriteSession`.
 
-    {% code "/.generated/sdk-snippets/cpp/examples/ydb_tech/topic/main.cpp" lang="cpp" lines="[BEGIN topic_codec_producer]-[END topic_codec_producer]" %}
+    {% code "/.generated/sdk-snippets/cpp/examples/ydb_tech/topic/main.cpp#topic_codec_producer" lang="cpp" %}
 
   {% endlist %}
 - Go
@@ -749,7 +771,7 @@ Learn more about [data compression in topics](../../concepts/datamodel/topic#mes
 
   If necessary, you can set a fixed codec in the connection options. Then that codec will be used and no measurements will be performed.
 
-  {% code "/.generated/sdk-snippets/go/examples/ydb_tech/topic/main.go" lang="go" lines="[BEGIN topic_codec]-[END topic_codec]" %}
+  {% code "/.generated/sdk-snippets/go/examples/ydb_tech/topic/main.go#topic_codec" lang="go" %}
 
 - Python
 
@@ -757,11 +779,11 @@ Learn more about [data compression in topics](../../concepts/datamodel/topic#mes
 
   If necessary, you can set a fixed codec in the connection options. Then that codec will be used and no measurements will be performed.
 
-  {% code "/.generated/sdk-snippets/python/examples/ydb_tech/topic/sync_example.py" lang="python" lines="[BEGIN topic_codec]-[END topic_codec]" %}
+  {% code "/.generated/sdk-snippets/python/examples/ydb_tech/topic/sync_example.py#topic_codec" lang="python" %}
 
 - Java
 
-  {% code "/.generated/sdk-snippets/java/examples/ydb_tech/topic/src/main/java/tech/ydb/examples/topic/TopicExample.java" lang="java" lines="[BEGIN topic_codec]-[END topic_codec]" %}
+  {% code "/.generated/sdk-snippets/java/examples/ydb_tech/topic/src/main/java/tech/ydb/examples/topic/TopicExample.java#topic_codec" lang="java" %}
 
 - C#
 
@@ -770,13 +792,13 @@ Learn more about [data compression in topics](../../concepts/datamodel/topic#mes
 
   The JavaScript SDK expects a `CompressionCodec` object with `compress` and `decompress` functions. Import `RAW_CODEC` and `GZIP_CODEC` from `@ydbjs/topic/codec`. For LZOP and custom codecs, provide the implementation; the complete example defines `lzopCodec` and `customCodec`.
 
-  {% code "/.generated/sdk-snippets/javascript/examples/ydb_tech/topic/main.ts" lang="typescript" lines="[BEGIN topic_codec_raw]-[END topic_codec_raw]" %}
+  {% code "/.generated/sdk-snippets/javascript/examples/ydb_tech/topic/main.ts#topic_codec_raw" lang="typescript" %}
 
-  {% code "/.generated/sdk-snippets/javascript/examples/ydb_tech/topic/main.ts" lang="typescript" lines="[BEGIN topic_codec_gzip]-[END topic_codec_gzip]" %}
+  {% code "/.generated/sdk-snippets/javascript/examples/ydb_tech/topic/main.ts#topic_codec_gzip" lang="typescript" %}
 
-  {% code "/.generated/sdk-snippets/javascript/examples/ydb_tech/topic/main.ts" lang="typescript" lines="[BEGIN topic_codec_lzop]-[END topic_codec_lzop]" %}
+  {% code "/.generated/sdk-snippets/javascript/examples/ydb_tech/topic/main.ts#topic_codec_lzop" lang="typescript" %}
 
-  {% code "/.generated/sdk-snippets/javascript/examples/ydb_tech/topic/main.ts" lang="typescript" lines="[BEGIN topic_codec_custom]-[END topic_codec_custom]" %}
+  {% code "/.generated/sdk-snippets/javascript/examples/ydb_tech/topic/main.ts#topic_codec_custom" lang="typescript" %}
 
 - Rust
 
@@ -806,7 +828,7 @@ For more information about writing without deduplication, see the [corresponding
     If the `ProducerId` option is not specified in the write session settings, a write session without deduplication will be created.
     Example of creating such a write session:
 
-    {% code "/.generated/sdk-snippets/cpp/examples/ydb_tech/topic/main.cpp" lang="cpp" lines="[BEGIN topic_no_dedup]-[END topic_no_dedup]" %}
+    {% code "/.generated/sdk-snippets/cpp/examples/ydb_tech/topic/main.cpp#topic_no_dedup" lang="cpp" %}
 
     To enable deduplication, you need to specify the `ProducerId` option in the write session settings or explicitly enable deduplication by calling the `DeduplicationEnabled()` method, for example, as in the ["Connecting to a topic"](#start-writer) section.
 
@@ -814,7 +836,7 @@ For more information about writing without deduplication, see the [corresponding
 
     The behavior is the same as for `IWriteSession`: if `ProducerId` is not specified, the session is created without deduplication.
 
-    {% code "/.generated/sdk-snippets/cpp/examples/ydb_tech/topic/main.cpp" lang="cpp" lines="[BEGIN topic_no_dedup_blocking]-[END topic_no_dedup_blocking]" %}
+    {% code "/.generated/sdk-snippets/cpp/examples/ydb_tech/topic/main.cpp#topic_no_dedup_blocking" lang="cpp" %}
 
   - IProducer
 
@@ -859,30 +881,30 @@ The metadata size limit is no more than 1000 keys.
 
     Metadata is set in the `TWriteMessage` object and passed to `Write()`:
 
-    {% code "/.generated/sdk-snippets/cpp/examples/ydb_tech/topic/main.cpp" lang="cpp" lines="[BEGIN topic_write_metadata]-[END topic_write_metadata]" %}
+    {% code "/.generated/sdk-snippets/cpp/examples/ydb_tech/topic/main.cpp#topic_write_metadata" lang="cpp" %}
 
   - ISimpleBlockingWriteSession
 
     The same `TWriteMessage` is used as for `IWriteSession`: metadata is set via `MessageMeta()` and passed to `Write()`:
 
-    {% code "/.generated/sdk-snippets/cpp/examples/ydb_tech/topic/main.cpp" lang="cpp" lines="[BEGIN topic_write_metadata_blocking]-[END topic_write_metadata_blocking]" %}
+    {% code "/.generated/sdk-snippets/cpp/examples/ydb_tech/topic/main.cpp#topic_write_metadata_blocking" lang="cpp" %}
 
   - IProducer
 
     As with write sessions, metadata is set in `TWriteMessage` via `MessageMeta()`. The difference of `IProducer` is that the message also contains a partitioning key, by which the producer selects a partition:
 
-    {% code "/.generated/sdk-snippets/cpp/examples/ydb_tech/topic/main.cpp" lang="cpp" lines="[BEGIN topic_write_metadata_producer]-[END topic_write_metadata_producer]" %}
+    {% code "/.generated/sdk-snippets/cpp/examples/ydb_tech/topic/main.cpp#topic_write_metadata_producer" lang="cpp" %}
 
   {% endlist %}
 - Go
 
   Metadata is set in the `Metadata` field of the `topicwriter.Message` structure:
 
-  {% code "/.generated/sdk-snippets/go/examples/ydb_tech/topic/main.go" lang="go" lines="[BEGIN topic_write_metadata]-[END topic_write_metadata]" %}
+  {% code "/.generated/sdk-snippets/go/examples/ydb_tech/topic/main.go#topic_write_metadata" lang="go" %}
 
   When reading, metadata is available in the `Metadata` field of the message:
 
-  {% code "/.generated/sdk-snippets/go/examples/ydb_tech/topic/main.go" lang="go" lines="[BEGIN topic_read_metadata]-[END topic_read_metadata]" %}
+  {% code "/.generated/sdk-snippets/go/examples/ydb_tech/topic/main.go#topic_read_metadata" lang="go" %}
 
 - Java
 
@@ -890,15 +912,15 @@ The metadata size limit is no more than 1000 keys.
 
   You can pass `List` such objects at once:
 
-  {% code "/.generated/sdk-snippets/java/examples/ydb_tech/topic/src/main/java/tech/ydb/examples/topic/TopicExample.java" lang="java" lines="[BEGIN topic_write_metadata]-[END topic_write_metadata]" %}
+  {% code "/.generated/sdk-snippets/java/examples/ydb_tech/topic/src/main/java/tech/ydb/examples/topic/TopicExample.java#topic_write_metadata" lang="java" %}
 
   Or add each `MetadataItem` separately:
 
-  {% code "/.generated/sdk-snippets/java/examples/ydb_tech/topic/src/main/java/tech/ydb/examples/topic/TopicExample.java" lang="java" lines="[BEGIN topic_write_metadata_add]-[END topic_write_metadata_add]" %}
+  {% code "/.generated/sdk-snippets/java/examples/ydb_tech/topic/src/main/java/tech/ydb/examples/topic/TopicExample.java#topic_write_metadata_add" lang="java" %}
 
   When reading, you can get these message metadata by calling the `getMetadataItems()` method on it:
 
-  {% code "/.generated/sdk-snippets/java/examples/ydb_tech/topic/src/main/java/tech/ydb/examples/topic/TopicExample.java" lang="java" lines="[BEGIN topic_read_metadata]-[END topic_read_metadata]" %}
+  {% code "/.generated/sdk-snippets/java/examples/ydb_tech/topic/src/main/java/tech/ydb/examples/topic/TopicExample.java#topic_read_metadata" lang="java" %}
 
 - Python
 
@@ -908,25 +930,25 @@ The metadata size limit is no more than 1000 keys.
 
   - Native SDK
 
-    {% code "/.generated/sdk-snippets/python/examples/ydb_tech/topic/sync_example.py" lang="python" lines="[BEGIN topic_write_metadata]-[END topic_write_metadata]" %}
+    {% code "/.generated/sdk-snippets/python/examples/ydb_tech/topic/sync_example.py#topic_write_metadata" lang="python" %}
 
   - Native SDK (Asyncio)
 
-    {% code "/.generated/sdk-snippets/python/examples/ydb_tech/topic/async_example.py" lang="python" lines="[BEGIN topic_write_metadata]-[END topic_write_metadata]" %}
+    {% code "/.generated/sdk-snippets/python/examples/ydb_tech/topic/async_example.py#topic_write_metadata" lang="python" %}
 
   {% endlist %}
 
   During reading, metadata can be obtained from the `metadata_items` field of the `PublicMessage` object:
 
-  {% code "/.generated/sdk-snippets/python/examples/ydb_tech/topic/sync_example.py" lang="python" lines="[BEGIN topic_read_metadata]-[END topic_read_metadata]" %}
+  {% code "/.generated/sdk-snippets/python/examples/ydb_tech/topic/sync_example.py#topic_read_metadata" lang="python" %}
 
 - C#
 
-  {% code "/.generated/sdk-snippets/dotnet/examples/ydb_tech/topic/Program.cs" lang="csharp" lines="[BEGIN topic_write_metadata]-[END topic_write_metadata]" %}
+  {% code "/.generated/sdk-snippets/dotnet/examples/ydb_tech/topic/Program.cs#topic_write_metadata" lang="csharp" %}
 
 - JavaScript
 
-  {% code "/.generated/sdk-snippets/javascript/examples/ydb_tech/topic/main.ts" lang="typescript" lines="[BEGIN topic_write_metadata]-[END topic_write_metadata]" %}
+  {% code "/.generated/sdk-snippets/javascript/examples/ydb_tech/topic/main.ts#topic_write_metadata" lang="typescript" %}
 
 - Rust
 
@@ -951,19 +973,19 @@ The metadata size limit is no more than 1000 keys.
 
     To write to a topic in a transaction, you need to pass a reference to the transaction object to the `Write` method of the write session.
 
-    [Example on GitHub](https://github.com/ydb-platform/ydb-cpp-sdk/tree/57e19f101afcfa49caab6a8fb24d6c222c362bd2/examples/ydb_tech/topic)
+    [Example on GitHub](https://github.com/ydb-platform/ydb-cpp-sdk/tree/e9e0deb28aa7ae2be1a47ef6904ebb390a744e37/examples/ydb_tech/topic)
 
     `NextToken` in the complete example waits for `TReadyToAcceptEvent` and returns its `ContinuationToken`, as shown in the writing event loop above. The asynchronous writer requires this token when sending a message in a transaction.
 
-    {% code "/.generated/sdk-snippets/cpp/examples/ydb_tech/topic/main.cpp" lang="cpp" lines="[BEGIN topic_write_tx]-[END topic_write_tx]" %}
+    {% code "/.generated/sdk-snippets/cpp/examples/ydb_tech/topic/main.cpp#topic_write_tx" lang="cpp" %}
 
   - ISimpleBlockingWriteSession
 
     Like `IWriteSession`, `ISimpleBlockingWriteSession` supports writing in transactions. Since the simple variant does not have `ContinuationToken`, the transaction object is passed as the second argument to `Write()`.
 
-    [Example on GitHub](https://github.com/ydb-platform/ydb-cpp-sdk/tree/57e19f101afcfa49caab6a8fb24d6c222c362bd2/examples/ydb_tech/topic)
+    [Example on GitHub](https://github.com/ydb-platform/ydb-cpp-sdk/tree/e9e0deb28aa7ae2be1a47ef6904ebb390a744e37/examples/ydb_tech/topic)
 
-    {% code "/.generated/sdk-snippets/cpp/examples/ydb_tech/topic/main.cpp" lang="cpp" lines="[BEGIN topic_write_tx_blocking]-[END topic_write_tx_blocking]" %}
+    {% code "/.generated/sdk-snippets/cpp/examples/ydb_tech/topic/main.cpp#topic_write_tx_blocking" lang="cpp" %}
 
   - IProducer
 
@@ -974,9 +996,9 @@ The metadata size limit is no more than 1000 keys.
 
   To write to a topic in a transaction, you need to create a transactional writer by calling [TopicClient.StartTransactionalWriter](https://pkg.go.dev/github.com/ydb-platform/ydb-go-sdk/v3/topic#Client.StartTransactionalWriter). After that, you can send messages as usual. There is no need to close the transactional writer — it happens automatically when the transaction completes.
 
-  [Example on GitHub](https://github.com/ydb-platform/ydb-go-sdk/tree/8ad2661ef04180780d314fb0706ec3f8a7ccfc8d/examples/ydb_tech/topic)
+  [Example on GitHub](https://github.com/ydb-platform/ydb-go-sdk/tree/366936eb9a29ac1908ae1de09fb428d7de693eb4/examples/ydb_tech/topic)
 
-  {% code "/.generated/sdk-snippets/go/examples/ydb_tech/topic/main.go" lang="go" lines="[BEGIN topic_write_tx]-[END topic_write_tx]" %}
+  {% code "/.generated/sdk-snippets/go/examples/ydb_tech/topic/main.go#topic_write_tx" lang="go" %}
 
 - Python
 
@@ -984,19 +1006,19 @@ The metadata size limit is no more than 1000 keys.
 
   In the example below, there is no explicit call to `tx.commit()` — it happens implicitly upon successful completion of the `callee` lambda.
 
-  [Example on GitHub](https://github.com/ydb-platform/ydb-python-sdk/tree/0409ca98c5ee473919298ec09a2c4ec0d5e21a43/examples/ydb_tech/topic)
+  [Example on GitHub](https://github.com/ydb-platform/ydb-python-sdk/tree/745d6dfb66dd7a5a8c3a9f6e0988935d4708c504/examples/ydb_tech/topic)
 
   {% list tabs %}
 
   - Native SDK
 
-    {% code "/.generated/sdk-snippets/python/examples/ydb_tech/topic/sync_example.py" lang="python" lines="[BEGIN topic_write_tx]-[END topic_write_tx]" %}
+    {% code "/.generated/sdk-snippets/python/examples/ydb_tech/topic/sync_example.py#topic_write_tx" lang="python" %}
 
   - Native SDK (Asyncio)
 
-    [Example on GitHub](https://github.com/ydb-platform/ydb-python-sdk/tree/0409ca98c5ee473919298ec09a2c4ec0d5e21a43/examples/ydb_tech/topic)
+    [Example on GitHub](https://github.com/ydb-platform/ydb-python-sdk/tree/745d6dfb66dd7a5a8c3a9f6e0988935d4708c504/examples/ydb_tech/topic)
 
-    {% code "/.generated/sdk-snippets/python/examples/ydb_tech/topic/async_example.py" lang="python" lines="[BEGIN topic_write_tx]-[END topic_write_tx]" %}
+    {% code "/.generated/sdk-snippets/python/examples/ydb_tech/topic/async_example.py#topic_write_tx" lang="python" %}
 
   {% endlist %}
 - Java
@@ -1005,21 +1027,21 @@ The metadata size limit is no more than 1000 keys.
 
   - Synchronous API
 
-    [Example on GitHub](https://github.com/ydb-platform/ydb-java-examples/tree/a220a4a6648b26136315e63349bccc5408e7841b/examples/ydb_tech/topic)
+    [Example on GitHub](https://github.com/ydb-platform/ydb-java-examples/tree/29422695b9826fca0faa926223aac4268fca9b1c/examples/ydb_tech/topic)
 
     In the settings of the `SendSettings` method `send`, you can specify a transaction.
     Then the message will be written together with the commit of that transaction.
 
-    {% code "/.generated/sdk-snippets/java/examples/ydb_tech/topic/src/main/java/tech/ydb/examples/topic/TopicExample.java" lang="java" lines="[BEGIN topic_write_tx_sync]-[END topic_write_tx_sync]" %}
+    {% code "/.generated/sdk-snippets/java/examples/ydb_tech/topic/src/main/java/tech/ydb/examples/topic/TopicExample.java#topic_write_tx_sync" lang="java" %}
 
   - Asynchronous API
 
-    [Example on GitHub](https://github.com/ydb-platform/ydb-java-examples/tree/a220a4a6648b26136315e63349bccc5408e7841b/examples/ydb_tech/topic)
+    [Example on GitHub](https://github.com/ydb-platform/ydb-java-examples/tree/29422695b9826fca0faa926223aac4268fca9b1c/examples/ydb_tech/topic)
 
     In the settings of the `SendSettings` method `send`, you can specify a transaction.
     Then the message will be written together with the commit of that transaction.
 
-    {% code "/.generated/sdk-snippets/java/examples/ydb_tech/topic/src/main/java/tech/ydb/examples/topic/TopicExample.java" lang="java" lines="[BEGIN topic_write_tx_async]-[END topic_write_tx_async]" %}
+    {% code "/.generated/sdk-snippets/java/examples/ydb_tech/topic/src/main/java/tech/ydb/examples/topic/TopicExample.java#topic_write_tx_async" lang="java" %}
 
   {% endlist %}
 
@@ -1060,13 +1082,13 @@ A topic can have multiple Consumers, and the server stores its own read progress
 
   To create a connection to an existing topic `my-topic` through a previously added reader `my-consumer`, use the following code:
 
-  {% code "/.generated/sdk-snippets/cpp/examples/ydb_tech/topic/main.cpp" lang="cpp" lines="[BEGIN topic_start_reader]-[END topic_start_reader]" %}
+  {% code "/.generated/sdk-snippets/cpp/examples/ydb_tech/topic/main.cpp#topic_start_reader" lang="cpp" %}
 
 - Go
 
   To create a connection to an existing topic `my-topic` through a previously added reader `my-consumer`, use the following code:
 
-  {% code "/.generated/sdk-snippets/go/examples/ydb_tech/topic/main.go" lang="go" lines="[BEGIN topic_start_reader]-[END topic_start_reader]" %}
+  {% code "/.generated/sdk-snippets/go/examples/ydb_tech/topic/main.go#topic_start_reader" lang="go" %}
 
 - Python
 
@@ -1076,11 +1098,11 @@ A topic can have multiple Consumers, and the server stores its own read progress
 
   - Native SDK
 
-    {% code "/.generated/sdk-snippets/python/examples/ydb_tech/topic/sync_example.py" lang="python" lines="[BEGIN topic_start_reader]-[END topic_start_reader]" %}
+    {% code "/.generated/sdk-snippets/python/examples/ydb_tech/topic/sync_example.py#topic_start_reader" lang="python" %}
 
   - Native SDK (Asyncio)
 
-    {% code "/.generated/sdk-snippets/python/examples/ydb_tech/topic/async_example.py" lang="python" lines="[BEGIN topic_start_reader]-[END topic_start_reader]" %}
+    {% code "/.generated/sdk-snippets/python/examples/ydb_tech/topic/async_example.py#topic_start_reader" lang="python" %}
 
   {% endlist %}
 - Java
@@ -1091,56 +1113,56 @@ A topic can have multiple Consumers, and the server stores its own read progress
 
     Initializing reader settings
 
-    {% code "/.generated/sdk-snippets/java/examples/ydb_tech/topic/src/main/java/tech/ydb/examples/topic/TopicExample.java" lang="java" lines="[BEGIN topic_reader_settings]-[END topic_reader_settings]" %}
+    {% code "/.generated/sdk-snippets/java/examples/ydb_tech/topic/src/main/java/tech/ydb/examples/topic/TopicExample.java#topic_reader_settings" lang="java" %}
 
     Creating a synchronous reader
 
-    {% code "/.generated/sdk-snippets/java/examples/ydb_tech/topic/src/main/java/tech/ydb/examples/topic/TopicExample.java" lang="java" lines="[BEGIN topic_sync_reader]-[END topic_sync_reader]" %}
+    {% code "/.generated/sdk-snippets/java/examples/ydb_tech/topic/src/main/java/tech/ydb/examples/topic/TopicExample.java#topic_sync_reader" lang="java" %}
 
     After creating a synchronous reader, you need to initialize it. To do this, use one of two methods:
 
     - `init()`: non-blocking, starts the initialization process in the background and does not wait for it to complete.
 
-    {% code "/.generated/sdk-snippets/java/examples/ydb_tech/topic/src/main/java/tech/ydb/examples/topic/TopicExample.java" lang="java" lines="[BEGIN topic_sync_reader_background]-[END topic_sync_reader_background]" %}
+    {% code "/.generated/sdk-snippets/java/examples/ydb_tech/topic/src/main/java/tech/ydb/examples/topic/TopicExample.java#topic_sync_reader_background" lang="java" %}
 
     - `initAndWait()`: blocking, starts the initialization process and waits for it to complete. If an error occurs during initialization, an exception is thrown.
 
-    {% code "/.generated/sdk-snippets/java/examples/ydb_tech/topic/src/main/java/tech/ydb/examples/topic/TopicExample.java" lang="java" lines="[BEGIN topic_sync_reader_init]-[END topic_sync_reader_init]" %}
+    {% code "/.generated/sdk-snippets/java/examples/ydb_tech/topic/src/main/java/tech/ydb/examples/topic/TopicExample.java#topic_sync_reader_init" lang="java" %}
 
   - Asynchronous API
 
     Initializing reader settings
 
-    {% code "/.generated/sdk-snippets/java/examples/ydb_tech/topic/src/main/java/tech/ydb/examples/topic/TopicExample.java" lang="java" lines="[BEGIN topic_reader_settings]-[END topic_reader_settings]" %}
+    {% code "/.generated/sdk-snippets/java/examples/ydb_tech/topic/src/main/java/tech/ydb/examples/topic/TopicExample.java#topic_reader_settings" lang="java" %}
 
     For an asynchronous reader, in addition to the general read settings `ReaderSettings`, you will need the event handler settings `ReadEventHandlersSettings`, in which you must pass an instance of a `ReadEventHandler` subclass.
     It will describe how to handle various events that occur during reading.
 
-    {% code "/.generated/sdk-snippets/java/examples/ydb_tech/topic/src/main/java/tech/ydb/examples/topic/TopicExample.java" lang="java" lines="[BEGIN topic_handler_settings]-[END topic_handler_settings]" %}
+    {% code "/.generated/sdk-snippets/java/examples/ydb_tech/topic/src/main/java/tech/ydb/examples/topic/TopicExample.java#topic_handler_settings" lang="java" %}
 
     Optionally, in `ReadEventHandlersSettings` you can specify an executor on which message processing will occur; by default, the internal SDK thread is used.
 
     To implement an event handler, you can inherit from `AbstractReadEventHandler` and override the `onMessages` method.
     The `onMessages` method is called each time the SDK receives the next batch of messages from the server. Within a single call, one or more messages arrive, which can be acknowledged (`commit`) either individually or after processing the entire batch. Example implementation:
 
-    {% code "/.generated/sdk-snippets/java/examples/ydb_tech/topic/src/main/java/tech/ydb/examples/topic/TopicExample.java" lang="java" lines="[BEGIN topic_read_batch_individual_commit]-[END topic_read_batch_individual_commit]" %}
+    {% code "/.generated/sdk-snippets/java/examples/ydb_tech/topic/src/main/java/tech/ydb/examples/topic/TopicExample.java#topic_read_batch_individual_commit" lang="java" %}
 
     Creating and initializing an asynchronous reader:
 
-    {% code "/.generated/sdk-snippets/java/examples/ydb_tech/topic/src/main/java/tech/ydb/examples/topic/TopicExample.java" lang="java" lines="[BEGIN topic_async_reader]-[END topic_async_reader]" %}
+    {% code "/.generated/sdk-snippets/java/examples/ydb_tech/topic/src/main/java/tech/ydb/examples/topic/TopicExample.java#topic_async_reader" lang="java" %}
 
   {% endlist %}
 - C#
 
-  {% code "/.generated/sdk-snippets/dotnet/examples/ydb_tech/topic/Program.cs" lang="csharp" lines="[BEGIN topic_start_reader]-[END topic_start_reader]" %}
+  {% code "/.generated/sdk-snippets/dotnet/examples/ydb_tech/topic/Program.cs#topic_start_reader" lang="csharp" %}
 
 - JavaScript
 
-  {% code "/.generated/sdk-snippets/javascript/examples/ydb_tech/topic/main.ts" lang="typescript" lines="[BEGIN topic_start_reader]-[END topic_start_reader]" %}
+  {% code "/.generated/sdk-snippets/javascript/examples/ydb_tech/topic/main.ts#topic_start_reader" lang="typescript" %}
 
 - Rust
 
-  {% code "/.generated/sdk-snippets/rust/ydb/examples/ydb_tech/topic/main.rs" lang="rust" lines="[BEGIN topic_start_reader]-[END topic_start_reader]" %}
+  {% code "/.generated/sdk-snippets/rust/ydb/examples/ydb_tech/topic/main.rs#topic_start_reader" lang="rust" %}
 
 - PHP
 
@@ -1154,11 +1176,11 @@ You can also use the extended connection creation option to specify multiple top
 
 - C++
 
-  {% code "/.generated/sdk-snippets/cpp/examples/ydb_tech/topic/main.cpp" lang="cpp" lines="[BEGIN topic_reader_selectors]-[END topic_reader_selectors]" %}
+  {% code "/.generated/sdk-snippets/cpp/examples/ydb_tech/topic/main.cpp#topic_reader_selectors" lang="cpp" %}
 
 - Go
 
-  {% code "/.generated/sdk-snippets/go/examples/ydb_tech/topic/main.go" lang="go" lines="[BEGIN topic_reader_selectors]-[END topic_reader_selectors]" %}
+  {% code "/.generated/sdk-snippets/go/examples/ydb_tech/topic/main.go#topic_reader_selectors" lang="go" %}
 
   Also, the example above sets the time from which to start reading messages.
 - Python
@@ -1166,25 +1188,25 @@ You can also use the extended connection creation option to specify multiple top
   Functionality is under development.
 - Java
 
-  {% code "/.generated/sdk-snippets/java/examples/ydb_tech/topic/src/main/java/tech/ydb/examples/topic/TopicExample.java" lang="java" lines="[BEGIN topic_reader_selectors]-[END topic_reader_selectors]" %}
+  {% code "/.generated/sdk-snippets/java/examples/ydb_tech/topic/src/main/java/tech/ydb/examples/topic/TopicExample.java#topic_reader_selectors" lang="java" %}
 
 - C#
 
-  {% code "/.generated/sdk-snippets/dotnet/examples/ydb_tech/topic/Program.cs" lang="csharp" lines="[BEGIN topic_reader_selectors]-[END topic_reader_selectors]" %}
+  {% code "/.generated/sdk-snippets/dotnet/examples/ydb_tech/topic/Program.cs#topic_reader_selectors" lang="csharp" %}
 
 - JavaScript
 
-  {% code "/.generated/sdk-snippets/javascript/examples/ydb_tech/topic/main.ts" lang="typescript" lines="[BEGIN topic_reader_selectors_partitions]-[END topic_reader_selectors_partitions]" %}
+  {% code "/.generated/sdk-snippets/javascript/examples/ydb_tech/topic/main.ts#topic_reader_selectors_partitions" lang="typescript" %}
 
-  {% code "/.generated/sdk-snippets/javascript/examples/ydb_tech/topic/main.ts" lang="typescript" lines="[BEGIN topic_reader_selectors_lag]-[END topic_reader_selectors_lag]" %}
+  {% code "/.generated/sdk-snippets/javascript/examples/ydb_tech/topic/main.ts#topic_reader_selectors_lag" lang="typescript" %}
 
-  {% code "/.generated/sdk-snippets/javascript/examples/ydb_tech/topic/main.ts" lang="typescript" lines="[BEGIN topic_reader_selectors_from]-[END topic_reader_selectors_from]" %}
+  {% code "/.generated/sdk-snippets/javascript/examples/ydb_tech/topic/main.ts#topic_reader_selectors_from" lang="typescript" %}
 
-  {% code "/.generated/sdk-snippets/javascript/examples/ydb_tech/topic/main.ts" lang="typescript" lines="[BEGIN topic_reader_selectors_multiple]-[END topic_reader_selectors_multiple]" %}
+  {% code "/.generated/sdk-snippets/javascript/examples/ydb_tech/topic/main.ts#topic_reader_selectors_multiple" lang="typescript" %}
 
 - Rust
 
-  {% code "/.generated/sdk-snippets/rust/ydb/examples/ydb_tech/topic/main.rs" lang="rust" lines="[BEGIN topic_reader_selectors]-[END topic_reader_selectors]" %}
+  {% code "/.generated/sdk-snippets/rust/ydb/examples/ydb_tech/topic/main.rs#topic_reader_selectors" lang="rust" %}
 
 - PHP
 
@@ -1230,7 +1252,7 @@ You can use [transactions](#read-tx). In this case, the read position will chang
 
   Full example of reading a topic in a transaction with writing to a table: [`topic-read-in-transaction-example.rs`](https://github.com/ydb-platform/ydb-rs-sdk/blob/master/ydb/examples/topic-read-in-transaction-example.rs).
 
-  {% code "/.generated/sdk-snippets/rust/ydb/examples/ydb_tech/topic/main.rs" lang="rust" lines="[BEGIN topic_read_tx]-[END topic_read_tx]" %}
+  {% code "/.generated/sdk-snippets/rust/ydb/examples/ydb_tech/topic/main.rs#topic_read_tx" lang="rust" %}
 
 - PHP
 
@@ -1249,7 +1271,7 @@ You can use [transactions](#read-tx). In this case, the read position will chang
   Reading messages one by one is not supported in the C++ SDK. The `TDataReceivedEvent` event contains a batch of messages.
 - Go
 
-  {% code "/.generated/sdk-snippets/go/examples/ydb_tech/topic/main.go" lang="go" lines="[BEGIN topic_read_one]-[END topic_read_one]" %}
+  {% code "/.generated/sdk-snippets/go/examples/ydb_tech/topic/main.go#topic_read_one" lang="go" %}
 
 - Python
 
@@ -1257,11 +1279,11 @@ You can use [transactions](#read-tx). In this case, the read position will chang
 
   - Native SDK
 
-    {% code "/.generated/sdk-snippets/python/examples/ydb_tech/topic/sync_example.py" lang="python" lines="[BEGIN topic_read_one]-[END topic_read_one]" %}
+    {% code "/.generated/sdk-snippets/python/examples/ydb_tech/topic/sync_example.py#topic_read_one" lang="python" %}
 
   - Native SDK (Asyncio)
 
-    {% code "/.generated/sdk-snippets/python/examples/ydb_tech/topic/async_example.py" lang="python" lines="[BEGIN topic_read_one]-[END topic_read_one]" %}
+    {% code "/.generated/sdk-snippets/python/examples/ydb_tech/topic/async_example.py#topic_read_one" lang="python" %}
 
   {% endlist %}
 - Java
@@ -1272,7 +1294,7 @@ You can use [transactions](#read-tx). In this case, the read position will chang
 
     To read messages one by one without processing acknowledgment, use the following code:
 
-    {% code "/.generated/sdk-snippets/java/examples/ydb_tech/topic/src/main/java/tech/ydb/examples/topic/TopicExample.java" lang="java" lines="[BEGIN topic_read_one]-[END topic_read_one]" %}
+    {% code "/.generated/sdk-snippets/java/examples/ydb_tech/topic/src/main/java/tech/ydb/examples/topic/TopicExample.java#topic_read_one" lang="java" %}
 
   - Asynchronous API
 
@@ -1281,11 +1303,11 @@ You can use [transactions](#read-tx). In this case, the read position will chang
   {% endlist %}
 - C#
 
-  {% code "/.generated/sdk-snippets/dotnet/examples/ydb_tech/topic/Program.cs" lang="csharp" lines="[BEGIN topic_read_one]-[END topic_read_one]" %}
+  {% code "/.generated/sdk-snippets/dotnet/examples/ydb_tech/topic/Program.cs#topic_read_one" lang="csharp" %}
 
 - JavaScript
 
-  {% code "/.generated/sdk-snippets/javascript/examples/ydb_tech/topic/main.ts" lang="typescript" lines="[BEGIN topic_read_one]-[END topic_read_one]" %}
+  {% code "/.generated/sdk-snippets/javascript/examples/ydb_tech/topic/main.ts#topic_read_one" lang="typescript" %}
 
 - Rust
 
@@ -1306,16 +1328,16 @@ You can use [transactions](#read-tx). In this case, the read position will chang
 
   When setting up a read session with the `SimpleDataHandlers` setting, it is enough to pass a handler for data messages. The SDK will call this handler for each batch of messages received from the server. Read acknowledgments will not be sent by default.
 
-  {% code "/.generated/sdk-snippets/cpp/examples/ydb_tech/topic/main.cpp" lang="cpp" lines="[BEGIN topic_read_batch]-[END topic_read_batch]" %}
+  {% code "/.generated/sdk-snippets/cpp/examples/ydb_tech/topic/main.cpp#topic_read_batch" lang="cpp" %}
 
-  {% code "/.generated/sdk-snippets/cpp/examples/ydb_tech/topic/main.cpp" lang="cpp" lines="[BEGIN topic_read_batch_session]-[END topic_read_batch_session]" %}
+  {% code "/.generated/sdk-snippets/cpp/examples/ydb_tech/topic/main.cpp#topic_read_batch_session" lang="cpp" %}
 
-  {% code "/.generated/sdk-snippets/cpp/examples/ydb_tech/topic/main.cpp" lang="cpp" lines="[BEGIN topic_read_batch_wait]-[END topic_read_batch_wait]" %}
+  {% code "/.generated/sdk-snippets/cpp/examples/ydb_tech/topic/main.cpp#topic_read_batch_wait" lang="cpp" %}
 
   In this example, after creating the session, the main thread waits for the session to be closed by the server in the `GetEvent` method; other event types will not arrive.
 - Go
 
-  {% code "/.generated/sdk-snippets/go/examples/ydb_tech/topic/main.go" lang="go" lines="[BEGIN topic_read_batch]-[END topic_read_batch]" %}
+  {% code "/.generated/sdk-snippets/go/examples/ydb_tech/topic/main.go#topic_read_batch" lang="go" %}
 
 - Python
 
@@ -1323,11 +1345,11 @@ You can use [transactions](#read-tx). In this case, the read position will chang
 
   - Native SDK
 
-    {% code "/.generated/sdk-snippets/python/examples/ydb_tech/topic/sync_example.py" lang="python" lines="[BEGIN topic_read_batch]-[END topic_read_batch]" %}
+    {% code "/.generated/sdk-snippets/python/examples/ydb_tech/topic/sync_example.py#topic_read_batch" lang="python" %}
 
   - Native SDK (Asyncio)
 
-    {% code "/.generated/sdk-snippets/python/examples/ydb_tech/topic/async_example.py" lang="python" lines="[BEGIN topic_read_batch]-[END topic_read_batch]" %}
+    {% code "/.generated/sdk-snippets/python/examples/ydb_tech/topic/async_example.py#topic_read_batch" lang="python" %}
 
   {% endlist %}
 - Java
@@ -1342,16 +1364,16 @@ You can use [transactions](#read-tx). In this case, the read position will chang
 
     To read a batch of messages without processing acknowledgment, use the following code:
 
-    {% code "/.generated/sdk-snippets/java/examples/ydb_tech/topic/src/main/java/tech/ydb/examples/topic/TopicExample.java" lang="java" lines="[BEGIN topic_read_batch]-[END topic_read_batch]" %}
+    {% code "/.generated/sdk-snippets/java/examples/ydb_tech/topic/src/main/java/tech/ydb/examples/topic/TopicExample.java#topic_read_batch" lang="java" %}
 
   {% endlist %}
 - C#
 
-  {% code "/.generated/sdk-snippets/dotnet/examples/ydb_tech/topic/Program.cs" lang="csharp" lines="[BEGIN topic_read_batch]-[END topic_read_batch]" %}
+  {% code "/.generated/sdk-snippets/dotnet/examples/ydb_tech/topic/Program.cs#topic_read_batch" lang="csharp" %}
 
 - JavaScript
 
-  {% code "/.generated/sdk-snippets/javascript/examples/ydb_tech/topic/main.ts" lang="typescript" lines="[BEGIN topic_read_batch]-[END topic_read_batch]" %}
+  {% code "/.generated/sdk-snippets/javascript/examples/ydb_tech/topic/main.ts#topic_read_batch" lang="typescript" %}
 
 - Rust
 
@@ -1381,7 +1403,7 @@ If an error occurs on message commit, you can log the error and continue working
   Reading messages one by one is not supported in the C++ SDK. The `TDataReceivedEvent` event contains a batch of messages.
 - Go
 
-  {% code "/.generated/sdk-snippets/go/examples/ydb_tech/topic/main.go" lang="go" lines="[BEGIN topic_read_commit]-[END topic_read_commit]" %}
+  {% code "/.generated/sdk-snippets/go/examples/ydb_tech/topic/main.go#topic_read_commit" lang="go" %}
 
   By default, `Commit` is a fast call: it saves data in an internal buffer and immediately returns control, while the actual sending happens later. Therefore, to avoid losing the last commits before exiting the program, you need to explicitly close the reader using the `Reader.Close()` call.
 - Python
@@ -1392,11 +1414,11 @@ If an error occurs on message commit, you can log the error and continue working
 
   - Native SDK
 
-    {% code "/.generated/sdk-snippets/python/examples/ydb_tech/topic/sync_example.py" lang="python" lines="[BEGIN topic_read_commit]-[END topic_read_commit]" %}
+    {% code "/.generated/sdk-snippets/python/examples/ydb_tech/topic/sync_example.py#topic_read_commit" lang="python" %}
 
   - Native SDK (Asyncio)
 
-    {% code "/.generated/sdk-snippets/python/examples/ydb_tech/topic/async_example.py" lang="python" lines="[BEGIN topic_read_commit]-[END topic_read_commit]" %}
+    {% code "/.generated/sdk-snippets/python/examples/ydb_tech/topic/async_example.py#topic_read_commit" lang="python" %}
 
   {% endlist %}
 - Java
@@ -1408,21 +1430,21 @@ If an error occurs on message commit, you can log the error and continue working
   If a commit error occurs, do not attempt to retry it. The error is most likely caused by a session closure.
   The reader (not necessarily the same one) will create a new session for this partition, and the message will be read again.
 
-  {% code "/.generated/sdk-snippets/java/examples/ydb_tech/topic/src/main/java/tech/ydb/examples/topic/TopicExample.java" lang="java" lines="[BEGIN topic_read_commit]-[END topic_read_commit]" %}
+  {% code "/.generated/sdk-snippets/java/examples/ydb_tech/topic/src/main/java/tech/ydb/examples/topic/TopicExample.java#topic_read_commit" lang="java" %}
 
 - C#
 
-  {% code "/.generated/sdk-snippets/dotnet/examples/ydb_tech/topic/Program.cs" lang="csharp" lines="[BEGIN topic_read_commit]-[END topic_read_commit]" %}
+  {% code "/.generated/sdk-snippets/dotnet/examples/ydb_tech/topic/Program.cs#topic_read_commit" lang="csharp" %}
 
 - JavaScript
 
-  {% code "/.generated/sdk-snippets/javascript/examples/ydb_tech/topic/main.ts" lang="typescript" lines="[BEGIN topic_read_commit]-[END topic_read_commit]" %}
+  {% code "/.generated/sdk-snippets/javascript/examples/ydb_tech/topic/main.ts#topic_read_commit" lang="typescript" %}
 
 - Rust
 
-  {% code "/.generated/sdk-snippets/rust/ydb/examples/ydb_tech/topic/main.rs" lang="rust" lines="[BEGIN topic_read_commit]-[END topic_read_commit]" %}
+  {% code "/.generated/sdk-snippets/rust/ydb/examples/ydb_tech/topic/main.rs#topic_read_commit" lang="rust" %}
 
-  {% code "/.generated/sdk-snippets/rust/ydb/examples/ydb_tech/topic/main.rs" lang="rust" lines="[BEGIN topic_read_commit_ack]-[END topic_read_commit_ack]" %}
+  {% code "/.generated/sdk-snippets/rust/ydb/examples/ydb_tech/topic/main.rs#topic_read_commit_ack" lang="rust" %}
 
 - PHP
 
@@ -1438,15 +1460,15 @@ If an error occurs on message commit, you can log the error and continue working
 
   Similarly to [the example above](#no-commit), when setting up a read session with the `SimpleDataHandlers` setting, it is sufficient to pass a handler for data messages. The SDK will call this handler for each message batch received from the server. Passing the `commitDataAfterProcessing = true` parameter means that the SDK will send read acknowledgments for all messages to the server after the handler execution.
 
-  {% code "/.generated/sdk-snippets/cpp/examples/ydb_tech/topic/main.cpp" lang="cpp" lines="[BEGIN topic_read_batch_commit]-[END topic_read_batch_commit]" %}
+  {% code "/.generated/sdk-snippets/cpp/examples/ydb_tech/topic/main.cpp#topic_read_batch_commit" lang="cpp" %}
 
-  {% code "/.generated/sdk-snippets/cpp/examples/ydb_tech/topic/main.cpp" lang="cpp" lines="[BEGIN topic_read_batch_commit_session]-[END topic_read_batch_commit_session]" %}
+  {% code "/.generated/sdk-snippets/cpp/examples/ydb_tech/topic/main.cpp#topic_read_batch_commit_session" lang="cpp" %}
 
-  {% code "/.generated/sdk-snippets/cpp/examples/ydb_tech/topic/main.cpp" lang="cpp" lines="[BEGIN topic_read_batch_commit_wait]-[END topic_read_batch_commit_wait]" %}
+  {% code "/.generated/sdk-snippets/cpp/examples/ydb_tech/topic/main.cpp#topic_read_batch_commit_wait" lang="cpp" %}
 
 - Go
 
-  {% code "/.generated/sdk-snippets/go/examples/ydb_tech/topic/main.go" lang="go" lines="[BEGIN topic_read_batch_commit]-[END topic_read_batch_commit]" %}
+  {% code "/.generated/sdk-snippets/go/examples/ydb_tech/topic/main.go#topic_read_batch_commit" lang="go" %}
 
   By default, `Commit` is a fast call: it saves data to an internal buffer and immediately returns control, while the actual sending happens later. Therefore, to avoid losing the last commits before exiting the program, the reader must be closed explicitly.
 - Python
@@ -1455,11 +1477,11 @@ If an error occurs on message commit, you can log the error and continue working
 
   - Native SDK
 
-    {% code "/.generated/sdk-snippets/python/examples/ydb_tech/topic/sync_example.py" lang="python" lines="[BEGIN topic_read_batch_commit]-[END topic_read_batch_commit]" %}
+    {% code "/.generated/sdk-snippets/python/examples/ydb_tech/topic/sync_example.py#topic_read_batch_commit" lang="python" %}
 
   - Native SDK (Asyncio)
 
-    {% code "/.generated/sdk-snippets/python/examples/ydb_tech/topic/async_example.py" lang="python" lines="[BEGIN topic_read_batch_commit]-[END topic_read_batch_commit]" %}
+    {% code "/.generated/sdk-snippets/python/examples/ydb_tech/topic/async_example.py#topic_read_batch_commit" lang="python" %}
 
   {% endlist %}
 
@@ -1476,16 +1498,16 @@ If an error occurs on message commit, you can log the error and continue working
 
     In the `onMessages` handler, you can commit the entire batch of messages by calling `commit` on the event.
 
-    {% code "/.generated/sdk-snippets/java/examples/ydb_tech/topic/src/main/java/tech/ydb/examples/topic/TopicExample.java" lang="java" lines="[BEGIN topic_read_batch_commit]-[END topic_read_batch_commit]" %}
+    {% code "/.generated/sdk-snippets/java/examples/ydb_tech/topic/src/main/java/tech/ydb/examples/topic/TopicExample.java#topic_read_batch_commit" lang="java" %}
 
   {% endlist %}
 - C#
 
-  {% code "/.generated/sdk-snippets/dotnet/examples/ydb_tech/topic/Program.cs" lang="csharp" lines="[BEGIN topic_read_batch_commit]-[END topic_read_batch_commit]" %}
+  {% code "/.generated/sdk-snippets/dotnet/examples/ydb_tech/topic/Program.cs#topic_read_batch_commit" lang="csharp" %}
 
 - JavaScript
 
-  {% code "/.generated/sdk-snippets/javascript/examples/ydb_tech/topic/main.ts" lang="typescript" lines="[BEGIN topic_read_batch_commit]-[END topic_read_batch_commit]" %}
+  {% code "/.generated/sdk-snippets/javascript/examples/ydb_tech/topic/main.ts#topic_read_batch_commit" lang="typescript" %}
 
 - Rust
 
@@ -1510,7 +1532,7 @@ Instead of committing messages to the server, you can store the read progress yo
 
   Example of setting up a handler:
 
-  {% code "/.generated/sdk-snippets/cpp/examples/ydb_tech/topic/main.cpp" lang="cpp" lines="[BEGIN topic_client_offset]-[END topic_client_offset]" %}
+  {% code "/.generated/sdk-snippets/cpp/examples/ydb_tech/topic/main.cpp#topic_client_offset" lang="cpp" %}
 
   Here, `GetOffsetToReadFrom` is part of the example, not the SDK. Use your own method to determine the required starting read position for a partition with the given partition id.
 
@@ -1521,11 +1543,11 @@ Instead of committing messages to the server, you can store the read progress yo
 
   In the default reader mode, offsets up to the position specified by `res.StartFrom` are committed on the server. After that, re-reading the same messages by moving the position back becomes impossible. To disable automatic acknowledgment, use the no-commit mode when creating the reader.
 
-  {% code "/.generated/sdk-snippets/go/examples/ydb_tech/topic/main.go" lang="go" lines="[BEGIN topic_client_offset]-[END topic_client_offset]" %}
+  {% code "/.generated/sdk-snippets/go/examples/ydb_tech/topic/main.go#topic_client_offset" lang="go" %}
 
   {% endnote %}
 
-  {% code "/.generated/sdk-snippets/go/examples/ydb_tech/topic/main.go" lang="go" lines="[BEGIN topic_client_offset_storage]-[END topic_client_offset_storage]" %}
+  {% code "/.generated/sdk-snippets/go/examples/ydb_tech/topic/main.go#topic_client_offset_storage" lang="go" %}
 
 - Python
 
@@ -1537,12 +1559,12 @@ Instead of committing messages to the server, you can store the read progress yo
   To do this, pass the `StartPartitionSessionSettings` settings with the specified offset via `setReadOffset` to the `confirm` method.
   Also, by calling `setCommitOffset`, you can specify the offset that should be considered committed.
 
-  {% code "/.generated/sdk-snippets/java/examples/ydb_tech/topic/src/main/java/tech/ydb/examples/topic/TopicExample.java" lang="java" lines="[BEGIN topic_client_offset]-[END topic_client_offset]" %}
+  {% code "/.generated/sdk-snippets/java/examples/ydb_tech/topic/src/main/java/tech/ydb/examples/topic/TopicExample.java#topic_client_offset" lang="java" %}
 
   You can also configure the `setReadFrom` reader to read events with write timestamps not less than the given one.
 - JavaScript
 
-  {% code "/.generated/sdk-snippets/javascript/examples/ydb_tech/topic/main.ts" lang="typescript" lines="[BEGIN topic_client_offset]-[END topic_client_offset]" %}
+  {% code "/.generated/sdk-snippets/javascript/examples/ydb_tech/topic/main.ts#topic_client_offset" lang="typescript" %}
 
 - C#
 
@@ -1568,24 +1590,24 @@ Typically, the topic read progress is stored on the server in each `Consumer`. H
 
   In `NYdb::NTopic::TReadSessionSettings`, call `WithoutConsumer()`:
 
-  {% code "/.generated/sdk-snippets/cpp/examples/ydb_tech/topic/main.cpp" lang="cpp" lines="[BEGIN topic_no_consumer]-[END topic_no_consumer]" %}
+  {% code "/.generated/sdk-snippets/cpp/examples/ydb_tech/topic/main.cpp#topic_no_consumer" lang="cpp" %}
 
   On reconnection, the read progress is not saved on the server. To avoid starting from the beginning, pass the offset in `TStartPartitionSessionEvent::Confirm` each time a partition reading session starts — see [storing position on the client](#client-commit).
 - Go
 
   You need to pass an empty string as the consumer name and the `topicoptions.WithReaderWithoutConsumer(false)` option (**experimental** mode, see [VERSIONING](https://github.com/ydb-platform/ydb-go-sdk/blob/master/VERSIONING.md) in the SDK repository). In the read selector, specify the topic path and the list of partitions. Message commits are not available in this mode (`CommitModeNone`); on reconnections, progress must be restored on the client side — see [storing position on the client](#client-commit).
 
-  {% code "/.generated/sdk-snippets/go/examples/ydb_tech/topic/main.go" lang="go" lines="[BEGIN topic_no_consumer]-[END topic_no_consumer]" %}
+  {% code "/.generated/sdk-snippets/go/examples/ydb_tech/topic/main.go#topic_no_consumer" lang="go" %}
 
 - Java
 
   To read without a consumer, you should explicitly specify this in the reader settings `ReaderSettings` by calling `withoutConsumer()`:
 
-  {% code "/.generated/sdk-snippets/java/examples/ydb_tech/topic/src/main/java/tech/ydb/examples/topic/TopicExample.java" lang="java" lines="[BEGIN topic_no_consumer]-[END topic_no_consumer]" %}
+  {% code "/.generated/sdk-snippets/java/examples/ydb_tech/topic/src/main/java/tech/ydb/examples/topic/TopicExample.java#topic_no_consumer" lang="java" %}
 
   In this case, note that when the connection is re-established, the progress on the server will be reset. Therefore, to avoid starting reading from the beginning, you should pass the starting read offset in the SDK each time a partition reading session starts:
 
-  {% code "/.generated/sdk-snippets/java/examples/ydb_tech/topic/src/main/java/tech/ydb/examples/topic/TopicExample.java" lang="java" lines="[BEGIN topic_no_consumer_offset]-[END topic_no_consumer_offset]" %}
+  {% code "/.generated/sdk-snippets/java/examples/ydb_tech/topic/src/main/java/tech/ydb/examples/topic/TopicExample.java#topic_no_consumer_offset" lang="java" %}
 
 - Python
 
@@ -1597,9 +1619,9 @@ Typically, the topic read progress is stored on the server in each `Consumer`. H
 
   Example:
 
-  {% code "/.generated/sdk-snippets/python/examples/ydb_tech/topic/sync_example.py" lang="python" lines="[BEGIN topic_no_consumer_handler]-[END topic_no_consumer_handler]" %}
+  {% code "/.generated/sdk-snippets/python/examples/ydb_tech/topic/sync_example.py#topic_no_consumer_handler" lang="python" %}
 
-  {% code "/.generated/sdk-snippets/python/examples/ydb_tech/topic/sync_example.py" lang="python" lines="[BEGIN topic_no_consumer]-[END topic_no_consumer]" %}
+  {% code "/.generated/sdk-snippets/python/examples/ydb_tech/topic/sync_example.py#topic_no_consumer" lang="python" %}
 
 - C#
 
@@ -1626,9 +1648,9 @@ Typically, the topic read progress is stored on the server in each `Consumer`. H
 
   Before reading from a topic, the client code must pass a reference to a transaction object in the session event receiving settings.
 
-  [Example on GitHub](https://github.com/ydb-platform/ydb-cpp-sdk/tree/57e19f101afcfa49caab6a8fb24d6c222c362bd2/examples/ydb_tech/topic)
+  [Example on GitHub](https://github.com/ydb-platform/ydb-cpp-sdk/tree/e9e0deb28aa7ae2be1a47ef6904ebb390a744e37/examples/ydb_tech/topic)
 
-  {% code "/.generated/sdk-snippets/cpp/examples/ydb_tech/topic/main.cpp" lang="cpp" lines="[BEGIN topic_read_tx]-[END topic_read_tx]" %}
+  {% code "/.generated/sdk-snippets/cpp/examples/ydb_tech/topic/main.cpp#topic_read_tx" lang="cpp" %}
 
   {% note warning %}
 
@@ -1638,15 +1660,15 @@ Typically, the topic read progress is stored on the server in each `Consumer`. H
 
   Acknowledgment of `TStopPartitionSessionEvent` event processing must be done after calling `Commit`.
 
-  {% code "/.generated/sdk-snippets/cpp/examples/ydb_tech/topic/main.cpp" lang="cpp" lines="[BEGIN topic_read_tx_deferred_stop]-[END topic_read_tx_deferred_stop]" %}
+  {% code "/.generated/sdk-snippets/cpp/examples/ydb_tech/topic/main.cpp#topic_read_tx_deferred_stop" lang="cpp" %}
 
 - Go
 
   To read messages within a transaction, use the [`Reader.PopMessagesBatchTx`](https://pkg.go.dev/github.com/ydb-platform/ydb-go-sdk/v3/topic/topicreader#Reader.PopMessagesBatchTx) method. It reads a batch of messages and adds their commit to the transaction, so you do not need to commit these messages separately. The message reader can be reused in different transactions. However, it is important that the order of transaction commits matches the order of messages received from the reader, because message commits in a topic must be performed strictly in order. The easiest way to do this is to use the reader in a loop.
 
-  [Example on GitHub](https://github.com/ydb-platform/ydb-go-sdk/tree/8ad2661ef04180780d314fb0706ec3f8a7ccfc8d/examples/ydb_tech/topic)
+  [Example on GitHub](https://github.com/ydb-platform/ydb-go-sdk/tree/366936eb9a29ac1908ae1de09fb428d7de693eb4/examples/ydb_tech/topic)
 
-  {% code "/.generated/sdk-snippets/go/examples/ydb_tech/topic/main.go" lang="go" lines="[BEGIN topic_read_tx]-[END topic_read_tx]" %}
+  {% code "/.generated/sdk-snippets/go/examples/ydb_tech/topic/main.go#topic_read_tx" lang="go" %}
 
 - Python
 
@@ -1656,15 +1678,15 @@ Typically, the topic read progress is stored on the server in each `Consumer`. H
 
   - Native SDK
 
-    [Example on GitHub](https://github.com/ydb-platform/ydb-python-sdk/tree/0409ca98c5ee473919298ec09a2c4ec0d5e21a43/examples/ydb_tech/topic)
+    [Example on GitHub](https://github.com/ydb-platform/ydb-python-sdk/tree/745d6dfb66dd7a5a8c3a9f6e0988935d4708c504/examples/ydb_tech/topic)
 
-    {% code "/.generated/sdk-snippets/python/examples/ydb_tech/topic/sync_example.py" lang="python" lines="[BEGIN topic_read_tx]-[END topic_read_tx]" %}
+    {% code "/.generated/sdk-snippets/python/examples/ydb_tech/topic/sync_example.py#topic_read_tx" lang="python" %}
 
   - Native SDK (Asyncio)
 
-    [Example on GitHub](https://github.com/ydb-platform/ydb-python-sdk/tree/0409ca98c5ee473919298ec09a2c4ec0d5e21a43/examples/ydb_tech/topic)
+    [Example on GitHub](https://github.com/ydb-platform/ydb-python-sdk/tree/745d6dfb66dd7a5a8c3a9f6e0988935d4708c504/examples/ydb_tech/topic)
 
-    {% code "/.generated/sdk-snippets/python/examples/ydb_tech/topic/async_example.py" lang="python" lines="[BEGIN topic_read_tx]-[END topic_read_tx]" %}
+    {% code "/.generated/sdk-snippets/python/examples/ydb_tech/topic/async_example.py#topic_read_tx" lang="python" %}
 
   {% endlist %}
 - Java
@@ -1673,24 +1695,24 @@ Typically, the topic read progress is stored on the server in each `Consumer`. H
 
   - Synchronous API
 
-    [Example on GitHub](https://github.com/ydb-platform/ydb-java-examples/tree/a220a4a6648b26136315e63349bccc5408e7841b/examples/ydb_tech/topic)
+    [Example on GitHub](https://github.com/ydb-platform/ydb-java-examples/tree/29422695b9826fca0faa926223aac4268fca9b1c/examples/ydb_tech/topic)
 
     In the `ReceiveSettings` settings of the `receive` method, you can specify a transaction:
 
-    {% code "/.generated/sdk-snippets/java/examples/ydb_tech/topic/src/main/java/tech/ydb/examples/topic/TopicExample.java" lang="java" lines="[BEGIN topic_read_tx_sync]-[END topic_read_tx_sync]" %}
+    {% code "/.generated/sdk-snippets/java/examples/ydb_tech/topic/src/main/java/tech/ydb/examples/topic/TopicExample.java#topic_read_tx_sync" lang="java" %}
 
     Then the received message will be committed together with the transaction. You do not need to commit it separately.
     The `receive` method will link the message offsets with the transaction on the server by calling `sendUpdateOffsetsInTransaction` and return control when it receives a response.
 
   - Asynchronous API
 
-    [Example on GitHub](https://github.com/ydb-platform/ydb-java-examples/tree/a220a4a6648b26136315e63349bccc5408e7841b/examples/ydb_tech/topic)
+    [Example on GitHub](https://github.com/ydb-platform/ydb-java-examples/tree/29422695b9826fca0faa926223aac4268fca9b1c/examples/ydb_tech/topic)
 
     After receiving a message in the `onMessages` handler, you can associate one or more messages with a transaction.
     To do this, call a separate method `reader.updateOffsetsInTransaction` and wait for its execution on the server.
     This method takes a list of offsets as a parameter. For convenience, `Message` and `DataReceivedEvent` have a method `getPartitionOffsets()` that returns such a list.
 
-    {% code "/.generated/sdk-snippets/java/examples/ydb_tech/topic/src/main/java/tech/ydb/examples/topic/TopicExample.java" lang="java" lines="[BEGIN topic_read_tx_async]-[END topic_read_tx_async]" %}
+    {% code "/.generated/sdk-snippets/java/examples/ydb_tech/topic/src/main/java/tech/ydb/examples/topic/TopicExample.java#topic_read_tx_async" lang="java" %}
 
   {% endlist %}
 
@@ -1702,7 +1724,7 @@ Typically, the topic read progress is stored on the server in each `Consumer`. H
 
   Full example of reading a topic in a transaction with writing to a table: [`topic-read-in-transaction-example.rs`](https://github.com/ydb-platform/ydb-rs-sdk/blob/master/ydb/examples/topic-read-in-transaction-example.rs).
 
-  {% code "/.generated/sdk-snippets/rust/ydb/examples/ydb_tech/topic/main.rs" lang="rust" lines="[BEGIN topic_read_tx]-[END topic_read_tx]" %}
+  {% code "/.generated/sdk-snippets/rust/ydb/examples/ydb_tech/topic/main.rs#topic_read_tx" lang="rust" %}
 
 - PHP
 
@@ -1731,13 +1753,13 @@ In case of a *hard interrupt*, the client receives a notification that it can no
 
   A fragment of the event loop might look like this:
 
-  {% code "/.generated/sdk-snippets/cpp/examples/ydb_tech/topic/main.cpp" lang="cpp" lines="[BEGIN topic_soft_stop]-[END topic_soft_stop]" %}
+  {% code "/.generated/sdk-snippets/cpp/examples/ydb_tech/topic/main.cpp#topic_soft_stop" lang="cpp" %}
 
 - Go
 
   The client code immediately receives all messages available in the buffer (on the SDK side), even if they are not enough to form a packet during batch processing.
 
-  {% code "/.generated/sdk-snippets/go/examples/ydb_tech/topic/main.go" lang="go" lines="[BEGIN topic_soft_stop]-[END topic_soft_stop]" %}
+  {% code "/.generated/sdk-snippets/go/examples/ydb_tech/topic/main.go#topic_soft_stop" lang="go" %}
 
 - Python
 
@@ -1747,11 +1769,11 @@ In case of a *hard interrupt*, the client receives a notification that it can no
 
   - Native SDK
 
-    {% code "/.generated/sdk-snippets/python/examples/ydb_tech/topic/sync_example.py" lang="python" lines="[BEGIN topic_soft_stop]-[END topic_soft_stop]" %}
+    {% code "/.generated/sdk-snippets/python/examples/ydb_tech/topic/sync_example.py#topic_soft_stop" lang="python" %}
 
   - Native SDK (Asyncio)
 
-    {% code "/.generated/sdk-snippets/python/examples/ydb_tech/topic/async_example.py" lang="python" lines="[BEGIN topic_soft_stop]-[END topic_soft_stop]" %}
+    {% code "/.generated/sdk-snippets/python/examples/ydb_tech/topic/async_example.py#topic_soft_stop" lang="python" %}
 
   {% endlist %}
 - Java
@@ -1768,7 +1790,7 @@ In case of a *hard interrupt*, the client receives a notification that it can no
     To be able to respond to such an event, you should override the `onStopPartitionSession(StopPartitionSessionEvent event)` method in the `ReadEventHandler` descendant object (see [Connecting to a topic for reading messages](#start-reader)).
     `event.confirm()` must be called, because the server expects this response to continue the shutdown.
 
-    {% code "/.generated/sdk-snippets/java/examples/ydb_tech/topic/src/main/java/tech/ydb/examples/topic/TopicExample.java" lang="java" lines="[BEGIN topic_soft_stop]-[END topic_soft_stop]" %}
+    {% code "/.generated/sdk-snippets/java/examples/ydb_tech/topic/src/main/java/tech/ydb/examples/topic/TopicExample.java#topic_soft_stop" lang="java" %}
 
   {% endlist %}
 - C#
@@ -1800,13 +1822,13 @@ In case of a *hard interrupt*, the client receives a notification that it can no
 
   An event loop fragment may look like this:
 
-  {% code "/.generated/sdk-snippets/cpp/examples/ydb_tech/topic/main.cpp" lang="cpp" lines="[BEGIN topic_hard_stop]-[END topic_hard_stop]" %}
+  {% code "/.generated/sdk-snippets/cpp/examples/ydb_tech/topic/main.cpp#topic_hard_stop" lang="cpp" %}
 
 - Go
 
   When reading is interrupted, the context of the message or batch of messages is cancelled.
 
-  {% code "/.generated/sdk-snippets/go/examples/ydb_tech/topic/main.go" lang="go" lines="[BEGIN topic_hard_stop]-[END topic_hard_stop]" %}
+  {% code "/.generated/sdk-snippets/go/examples/ydb_tech/topic/main.go#topic_hard_stop" lang="go" %}
 
 - Python
 
@@ -1816,11 +1838,11 @@ In case of a *hard interrupt*, the client receives a notification that it can no
 
   - Native SDK
 
-    {% code "/.generated/sdk-snippets/python/examples/ydb_tech/topic/sync_example.py" lang="python" lines="[BEGIN topic_hard_stop]-[END topic_hard_stop]" %}
+    {% code "/.generated/sdk-snippets/python/examples/ydb_tech/topic/sync_example.py#topic_hard_stop" lang="python" %}
 
   - Native SDK (Asyncio)
 
-    {% code "/.generated/sdk-snippets/python/examples/ydb_tech/topic/async_example.py" lang="python" lines="[BEGIN topic_hard_stop]-[END topic_hard_stop]" %}
+    {% code "/.generated/sdk-snippets/python/examples/ydb_tech/topic/async_example.py#topic_hard_stop" lang="python" %}
 
   {% endlist %}
 - Java
@@ -1833,7 +1855,7 @@ In case of a *hard interrupt*, the client receives a notification that it can no
 
   - Asynchronous API
 
-    {% code "/.generated/sdk-snippets/java/examples/ydb_tech/topic/src/main/java/tech/ydb/examples/topic/TopicExample.java" lang="java" lines="[BEGIN topic_hard_stop]-[END topic_hard_stop]" %}
+    {% code "/.generated/sdk-snippets/java/examples/ydb_tech/topic/src/main/java/tech/ydb/examples/topic/TopicExample.java#topic_hard_stop" lang="java" %}
 
   {% endlist %}
 - C#
@@ -1876,9 +1898,9 @@ To configure different minimum and maximum limits, also set the strategy to
 
   The SDK supports two modes for reading topics with auto-scaling enabled: full support mode and compatibility mode. The reading mode is set in the read session creation parameters. By default, compatibility mode is used.
 
-  {% code "/.generated/sdk-snippets/cpp/examples/ydb_tech/topic/main.cpp" lang="cpp" lines="[BEGIN topic_autoscale_reader_full]-[END topic_autoscale_reader_full]" %}
+  {% code "/.generated/sdk-snippets/cpp/examples/ydb_tech/topic/main.cpp#topic_autoscale_reader_full" lang="cpp" %}
 
-  {% code "/.generated/sdk-snippets/cpp/examples/ydb_tech/topic/main.cpp" lang="cpp" lines="[BEGIN topic_autoscale_reader_compat]-[END topic_autoscale_reader_compat]" %}
+  {% code "/.generated/sdk-snippets/cpp/examples/ydb_tech/topic/main.cpp#topic_autoscale_reader_compat" lang="cpp" %}
 
   In full support mode, when all messages from a partition have been read, the `TEndPartitionSessionEvent` event arrives. After receiving this event, no new messages will appear in the partition for reading. To continue reading from child partitions, you must call `Confirm()`, thereby confirming that the application is ready to receive messages from child partitions. If messages from all partitions are processed in a single thread, then `Confirm()` can be called immediately after receiving `TEndPartitionSessionEvent`. If messages from different partitions are processed in different threads, you should finish processing the messages, for example, execute the accumulated batch, commit them, or save the read position in your own database, and only then call `Confirm()`.
 
@@ -1886,7 +1908,7 @@ To configure different minimum and maximum limits, also set the strategy to
 
   A fragment of the event loop might look like this:
 
-  {% code "/.generated/sdk-snippets/cpp/examples/ydb_tech/topic/main.cpp" lang="cpp" lines="[BEGIN topic_autoscale_end]-[END topic_autoscale_end]" %}
+  {% code "/.generated/sdk-snippets/cpp/examples/ydb_tech/topic/main.cpp#topic_autoscale_end" lang="cpp" %}
 
   In compatibility mode, there is no explicit signal that reading from a partition is complete, and the server will try to heuristically determine that the client has processed the partition to the end. This may cause a delay between finishing reading from the original partition and starting reading from its child partitions.
 
@@ -1897,23 +1919,23 @@ To configure different minimum and maximum limits, also set the strategy to
 
   Enabling topic autoscaling during its creation is done using the `topicoptions.CreateWithAutoPartitioningSettings` option:
 
-  {% code "/.generated/sdk-snippets/go/examples/ydb_tech/topic/main.go" lang="go" lines="[BEGIN topic_autoscale_create_basic]-[END topic_autoscale_create_basic]" %}
+  {% code "/.generated/sdk-snippets/go/examples/ydb_tech/topic/main.go#topic_autoscale_create_basic" lang="go" %}
 
   If necessary, you can also set other parameters in AutoPartitioningSettings:
 
-  {% code "/.generated/sdk-snippets/go/examples/ydb_tech/topic/main.go" lang="go" lines="[BEGIN topic_autoscale_create]-[END topic_autoscale_create]" %}
+  {% code "/.generated/sdk-snippets/go/examples/ydb_tech/topic/main.go#topic_autoscale_create" lang="go" %}
 
   Enabling autoscaling for an existing topic is done using the `topicoptions.AlterWithAutoPartitioningStrategy` option of `.Topic().Alter`:
 
-  {% code "/.generated/sdk-snippets/go/examples/ydb_tech/topic/main.go" lang="go" lines="[BEGIN topic_autoscale_alter_basic]-[END topic_autoscale_alter_basic]" %}
+  {% code "/.generated/sdk-snippets/go/examples/ydb_tech/topic/main.go#topic_autoscale_alter_basic" lang="go" %}
 
-  {% code "/.generated/sdk-snippets/go/examples/ydb_tech/topic/main.go" lang="go" lines="[BEGIN topic_autoscale_alter]-[END topic_autoscale_alter]" %}
+  {% code "/.generated/sdk-snippets/go/examples/ydb_tech/topic/main.go#topic_autoscale_alter" lang="go" %}
 
   The SDK supports two modes for reading topics with autoscaling enabled: full support mode and compatibility mode. The reading mode is set by the `topicoptions.WithReaderSupportSplitMergePartitions` option when creating the reader. By default, full support mode (`true`) is used.
 
-  {% code "/.generated/sdk-snippets/go/examples/ydb_tech/topic/main.go" lang="go" lines="[BEGIN topic_autoscale_reader_full]-[END topic_autoscale_reader_full]" %}
+  {% code "/.generated/sdk-snippets/go/examples/ydb_tech/topic/main.go#topic_autoscale_reader_full" lang="go" %}
 
-  {% code "/.generated/sdk-snippets/go/examples/ydb_tech/topic/main.go" lang="go" lines="[BEGIN topic_autoscale_reader_compat]-[END topic_autoscale_reader_compat]" %}
+  {% code "/.generated/sdk-snippets/go/examples/ydb_tech/topic/main.go#topic_autoscale_reader_compat" lang="go" %}
 
 - Python
 
@@ -1923,23 +1945,23 @@ To configure different minimum and maximum limits, also set the strategy to
 
   - Native SDK
 
-    {% code "/.generated/sdk-snippets/python/examples/ydb_tech/topic/sync_example.py" lang="python" lines="[BEGIN topic_autoscale_create]-[END topic_autoscale_create]" %}
+    {% code "/.generated/sdk-snippets/python/examples/ydb_tech/topic/sync_example.py#topic_autoscale_create" lang="python" %}
 
   - Native SDK (Asyncio)
 
-    {% code "/.generated/sdk-snippets/python/examples/ydb_tech/topic/async_example.py" lang="python" lines="[BEGIN topic_autoscale_create]-[END topic_autoscale_create]" %}
+    {% code "/.generated/sdk-snippets/python/examples/ydb_tech/topic/async_example.py#topic_autoscale_create" lang="python" %}
 
   {% endlist %}
 
   Modifying an existing topic is done using the `alter_auto_partitioning_settings` argument of `alter_topic`:
 
-  {% code "/.generated/sdk-snippets/python/examples/ydb_tech/topic/sync_example.py" lang="python" lines="[BEGIN topic_autoscale_alter]-[END topic_autoscale_alter]" %}
+  {% code "/.generated/sdk-snippets/python/examples/ydb_tech/topic/sync_example.py#topic_autoscale_alter" lang="python" %}
 
   The SDK supports two modes for reading topics with autoscaling enabled: full support mode and compatibility mode. The reading mode is set by the `auto_partitioning_support` argument when creating the reader. By default, full support mode is used.
 
-  {% code "/.generated/sdk-snippets/python/examples/ydb_tech/topic/sync_example.py" lang="python" lines="[BEGIN topic_autoscale_reader_full]-[END topic_autoscale_reader_full]" %}
+  {% code "/.generated/sdk-snippets/python/examples/ydb_tech/topic/sync_example.py#topic_autoscale_reader_full" lang="python" %}
 
-  {% code "/.generated/sdk-snippets/python/examples/ydb_tech/topic/sync_example.py" lang="python" lines="[BEGIN topic_autoscale_reader_compat]-[END topic_autoscale_reader_compat]" %}
+  {% code "/.generated/sdk-snippets/python/examples/ydb_tech/topic/sync_example.py#topic_autoscale_reader_compat" lang="python" %}
 
   From a practical point of view, the modes do not differ for the end user. The full support mode differs from the compatibility mode in who guarantees the reading order — the client or the server. The compatibility mode is achieved by server-side processing and is generally slower.
 - JavaScript
@@ -1972,23 +1994,23 @@ Most often, it is convenient to commit within the reader that receives messages.
 
   Committing outside the read session is done using the `NYdb::NTopic::TTopicClient::CommitOffset` method:
 
-  {% code "/.generated/sdk-snippets/cpp/examples/ydb_tech/topic/main.cpp" lang="cpp" lines="[BEGIN topic_commit_outside]-[END topic_commit_outside]" %}
+  {% code "/.generated/sdk-snippets/cpp/examples/ydb_tech/topic/main.cpp#topic_commit_outside" lang="cpp" %}
 
   If there is an active read session at the time of commit (for example, via `CreateReadSession`), it is recommended to pass its ID using the `ReadSessionId` option in `NYdb::NTopic::TCommitOffsetSettings`. This allows the server not to interrupt the current read session:
 
   In this SDK version, `IReadSession::GetSessionId()` identifies the local SDK object. Obtain the active server session ID from the partition consumer statistics returned by `DescribeConsumer`.
 
-  {% code "/.generated/sdk-snippets/cpp/examples/ydb_tech/topic/main.cpp" lang="cpp" lines="[BEGIN topic_commit_outside_session]-[END topic_commit_outside_session]" %}
+  {% code "/.generated/sdk-snippets/cpp/examples/ydb_tech/topic/main.cpp#topic_commit_outside_session" lang="cpp" %}
 
 - Go
 
   Acknowledgment of processing outside the reader is performed using the `db.Topic().CommitOffset` method:
 
-  {% code "/.generated/sdk-snippets/go/examples/ydb_tech/topic/main.go" lang="go" lines="[BEGIN topic_commit_outside]-[END topic_commit_outside]" %}
+  {% code "/.generated/sdk-snippets/go/examples/ydb_tech/topic/main.go#topic_commit_outside" lang="go" %}
 
   If there is an active read session at the time of commit (via `StartReader` or `StartListener`), it is recommended to pass its ID using the `WithCommitOffsetReadSessionID` option. This allows the server not to interrupt the current read session:
 
-  {% code "/.generated/sdk-snippets/go/examples/ydb_tech/topic/main.go" lang="go" lines="[BEGIN topic_commit_outside_session]-[END topic_commit_outside_session]" %}
+  {% code "/.generated/sdk-snippets/go/examples/ydb_tech/topic/main.go#topic_commit_outside_session" lang="go" %}
 
 - Python
 
@@ -1998,11 +2020,11 @@ Most often, it is convenient to commit within the reader that receives messages.
 
   - Native SDK
 
-    {% code "/.generated/sdk-snippets/python/examples/ydb_tech/topic/sync_example.py" lang="python" lines="[BEGIN topic_commit_outside]-[END topic_commit_outside]" %}
+    {% code "/.generated/sdk-snippets/python/examples/ydb_tech/topic/sync_example.py#topic_commit_outside" lang="python" %}
 
   - Native SDK (Asyncio)
 
-    {% code "/.generated/sdk-snippets/python/examples/ydb_tech/topic/async_example.py" lang="python" lines="[BEGIN topic_commit_outside]-[END topic_commit_outside]" %}
+    {% code "/.generated/sdk-snippets/python/examples/ydb_tech/topic/async_example.py#topic_commit_outside" lang="python" %}
 
   {% endlist %}
 - JavaScript
@@ -2010,7 +2032,7 @@ Most often, it is convenient to commit within the reader that receives messages.
   {% include [feature-not-supported](../../_includes/feature-not-supported.md) %}
 - Java
 
-  {% code "/.generated/sdk-snippets/java/examples/ydb_tech/topic/src/main/java/tech/ydb/examples/topic/TopicExample.java" lang="java" lines="[BEGIN topic_commit_outside]-[END topic_commit_outside]" %}
+  {% code "/.generated/sdk-snippets/java/examples/ydb_tech/topic/src/main/java/tech/ydb/examples/topic/TopicExample.java#topic_commit_outside" lang="java" %}
 
 - C#
 

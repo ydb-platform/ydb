@@ -11,4 +11,11 @@ SRCS(
     lexer.cpp
 )
 
+PEERDIR_FROM_POLICY(
+    ALLOW
+    cml/util/yql_split_code/lib
+    extsearch/geo/tools/yql_formatter
+    logos/projects/ads/mldwh/querygen
+)
+
 END()

@@ -13,6 +13,9 @@
 
 namespace NKikimr::NColumnShard {
 
+inline constexpr ui32 FirstDataChannel = 2;
+inline constexpr ui64 FirstDistributedTxId = ui64{ 1 } << 48;
+
 struct TLimits {
 private:
     static constexpr ui64 MAX_BLOB_SIZE_LIMIT = 8 * 1024 * 1024;

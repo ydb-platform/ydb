@@ -35,13 +35,6 @@ TString ErrorDistinctByGroupKey(const TString& column) {
     return TStringBuilder() << "Unable to use DISTINCT by grouping column: " << column << ". You should leave one of them.";
 }
 
-TTopicRef::TTopicRef(TString refName, TDeferredAtom cluster, TNodePtr keys)
-    : RefName(std::move(refName))
-    , Cluster(std::move(cluster))
-    , Keys(std::move(keys))
-{
-}
-
 INode::INode(TPosition pos)
     : Pos_(std::move(pos))
 {
@@ -165,6 +158,10 @@ const TString* INode::GetColumnName() const {
 
 bool INode::IsPlainColumn() const {
     return GetColumnName() != nullptr;
+}
+
+bool INode::CanBeType() const {
+    return false;
 }
 
 bool INode::IsTableRow() const {
@@ -443,12 +440,7 @@ void INode::DoAdd(TNodePtr node) {
 }
 
 bool Init(TContext& ctx, ISource* src, const TVector<TNodePtr>& nodes) {
-    for (const TNodePtr& node : nodes) {
-        if (!node->Init(ctx, src)) {
-            return false;
-        }
-    }
-    return true;
+    return Init<TNodePtr>(ctx, src, nodes);
 }
 
 TNodeResult Wrap(TNodePtr node) {
@@ -513,6 +505,10 @@ const TString* IProxyNode::GetColumnName() const {
 
 bool IProxyNode::IsPlainColumn() const {
     return Inner_->IsPlainColumn();
+}
+
+bool IProxyNode::CanBeType() const {
+    return Inner_->CanBeType();
 }
 
 bool IProxyNode::IsTableRow() const {
@@ -1332,6 +1328,10 @@ public:
         : TAstListNode(pos)
     {
         Add("quote", BuildAtom(pos, content, flags));
+    }
+
+    TString GetOpName() const final {
+        return "QuotedAtom";
     }
 
 protected:
@@ -2685,6 +2685,10 @@ public:
         return ColumnOnly_ ? Ids_[0].Expr->GetColumnName() : nullptr;
     }
 
+    bool CanBeType() const override {
+        return ColumnOnly_ && Ids_[0].Expr->CanBeType();
+    }
+
     bool IsPlainColumn() const override {
         if (GetColumnName()) {
             return true;
@@ -3789,8 +3793,8 @@ bool TSecretParameters::ValidateParameters(TContext& ctx, const TPosition stmBeg
     TString source;
     if (Source) {
         source = to_upper(Source->GetLiteral() ? *Source->GetLiteral() : TString());
-        if (source != "IAM_DELEGATION") {
-            ctx.Error(stmBeginPos) << "Unknown secret SOURCE: " << source << ". Expected IAM_DELEGATION";
+        if (source != "YC_IAM_DELEGATION") {
+            ctx.Error(stmBeginPos) << "Unknown secret SOURCE: " << source << ". Expected YC_IAM_DELEGATION";
             return false;
         }
     }
@@ -3801,22 +3805,22 @@ bool TSecretParameters::ValidateParameters(TContext& ctx, const TPosition stmBeg
 
     if (isDelegation) {
         if (Value) {
-            ctx.Error(stmBeginPos) << "Parameter VALUE is not allowed for secrets with SOURCE IAM_DELEGATION";
+            ctx.Error(stmBeginPos) << "Parameter VALUE is not allowed for secrets with SOURCE YC_IAM_DELEGATION";
             return false;
         }
         if (mode == EOperationMode::Create && !ServiceAccountId) {
-            ctx.Error(stmBeginPos) << "Parameter SERVICE_ACCOUNT_ID must be set for secrets with SOURCE IAM_DELEGATION";
+            ctx.Error(stmBeginPos) << "Parameter SERVICE_ACCOUNT_ID must be set for secrets with SOURCE YC_IAM_DELEGATION";
             return false;
         }
         if (mode == EOperationMode::Alter && !hasDelegationParams) {
-            ctx.Error(stmBeginPos) << "Parameter SERVICE_ACCOUNT_ID or RESOURCE must be set to alter a secret with SOURCE IAM_DELEGATION";
+            ctx.Error(stmBeginPos) << "Parameter SERVICE_ACCOUNT_ID or RESOURCE must be set to alter a secret with SOURCE YC_IAM_DELEGATION";
             return false;
         }
         return true;
     }
 
     if (hasDelegationParams) {
-        ctx.Error(stmBeginPos) << "Parameters SERVICE_ACCOUNT_ID and RESOURCE are allowed only for secrets with SOURCE IAM_DELEGATION";
+        ctx.Error(stmBeginPos) << "Parameters SERVICE_ACCOUNT_ID and RESOURCE are allowed only for secrets with SOURCE YC_IAM_DELEGATION";
         return false;
     }
     if (!Value) {

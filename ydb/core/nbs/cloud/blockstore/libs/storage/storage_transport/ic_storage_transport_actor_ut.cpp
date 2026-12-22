@@ -56,7 +56,7 @@ struct TRegistrationFixture
         reply->Record.SetStatus(connectStatus);
         reply->Record.SetDDiskInstanceGuid(123);
         Runtime.Send(
-            IEventHandle::Create(
+            new IEventHandle(
                 Transport,
                 Peer,
                 reply.release(),
@@ -79,7 +79,7 @@ struct TRegistrationFixture
             NDDisk::TEvGetPersistentBufferRegistrationTokenResult>(status);
         reply->Record.SetToken(42);
         Runtime.Send(
-            IEventHandle::Create(
+            new IEventHandle(
                 Transport,
                 Peer,
                 reply.release(),
@@ -97,7 +97,7 @@ struct TRegistrationFixture
         UNIT_ASSERT(!Future.HasValue());
         UNIT_ASSERT_VALUES_EQUAL(registration->Get()->Record.GetToken(), 42);
         Runtime.Send(
-            IEventHandle::Create(
+            new IEventHandle(
                 Transport,
                 Peer,
                 new NDDisk::TEvRegisterPersistentBufferResult(
@@ -117,7 +117,7 @@ struct TRegistrationFixture
                 std::make_unique<NDDisk::TEvListPersistentBufferResult>();
             reply->Record.SetStatus(listStatus);
             Runtime.Send(
-                IEventHandle::Create(
+                new IEventHandle(
                     Transport,
                     Peer,
                     reply.release(),
@@ -284,7 +284,7 @@ Y_UNIT_TEST_SUITE(TICStorageTransportRegistrationTest)
                     fixture.Peer,
                     false);
         fixture.Runtime.Send(
-            IEventHandle::Create(
+            new IEventHandle(
                 fixture.Transport,
                 fixture.Peer,
                 new NDDisk::TEvRegisterPersistentBufferResult(TStatus::BUSY),

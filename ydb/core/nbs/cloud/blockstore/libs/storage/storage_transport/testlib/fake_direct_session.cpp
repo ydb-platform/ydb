@@ -52,17 +52,17 @@ private:
     const TActorId& newSender)
 {
     if (ev->HasEvent()) {
-        return IEventHandle::CreateUnique(
+        return std::unique_ptr<IEventHandle>(new IEventHandle(
             ev->Recipient,
             newSender,
             ev->ReleaseBase().Release(),
             ev->Flags,
             ev->Cookie,
             nullptr,
-            std::move(ev->TraceId));
+            std::move(ev->TraceId)));
     }
 
-    return IEventHandle::CreateUnique(
+    return std::unique_ptr<IEventHandle>(new IEventHandle(
         ev->Type,
         ev->Flags,
         ev->Recipient,
@@ -70,7 +70,7 @@ private:
         ev->ReleaseChainBuffer(),
         ev->Cookie,
         nullptr,
-        std::move(ev->TraceId));
+        std::move(ev->TraceId)));
 }
 
 }   // namespace
@@ -183,7 +183,7 @@ void TFakeDirectSession::UnregisterReceiveCallback(const TActorId& localActorId)
     }
     if (bridgeId) {
         ActorSystem->Send(
-            IEventHandle::Create(bridgeId, TActorId(), new TEvents::TEvPoison()));
+            new IEventHandle(bridgeId, TActorId(), new TEvents::TEvPoison()));
     }
 }
 
@@ -201,7 +201,7 @@ void TFakeDirectSession::Shutdown()
     for (auto& [localActorId, reg]: toDrop) {
         Y_UNUSED(localActorId);
         if (reg.BridgeId) {
-            ActorSystem->Send(IEventHandle::Create(
+            ActorSystem->Send(new IEventHandle(
                 reg.BridgeId,
                 TActorId(),
                 new TEvents::TEvPoison()));

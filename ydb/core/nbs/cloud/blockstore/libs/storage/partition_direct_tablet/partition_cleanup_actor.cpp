@@ -285,13 +285,14 @@ private:
             target.ToString().c_str(),
             cookie);
 
-        ctx.Send(IEventHandle::Create(
+        auto ev = std::make_unique<IEventHandle>(
             target,
             ctx.SelfID,
             event.release(),
             IEventHandle::FlagTrackDelivery |
                 IEventHandle::FlagSubscribeOnSession,
-            cookie));
+            cookie);
+        ctx.Send(ev.release());
     }
 
     void OnWipeResult(
@@ -428,7 +429,7 @@ private:
                     Params.Generation,
                     std::nullopt,
                     request->DBGIndex);
-                ctx.Send(IEventHandle::Create(
+                ctx.Send(new IEventHandle(
                     request->Target,
                     ctx.SelfID,
                     new NDDisk::TEvUnregisterPersistentBuffer(creds),

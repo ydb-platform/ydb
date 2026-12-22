@@ -251,7 +251,7 @@ TPersistResultFuture SendVChunkConfigUpdate(
     TDirtyMapStateProto dirtyMapState = {})
 {
     auto request =
-        NActors::MakeEventUnique<TEvPartitionDirectPrivate::TEvUpdateVChunkConfig>(
+        std::make_unique<TEvPartitionDirectPrivate::TEvUpdateVChunkConfig>(
             std::move(config),
             std::move(dirtyMapState));
     auto future = request->UpdateCompleted.GetFuture();
@@ -294,7 +294,7 @@ TPersistResultFuture SendDirtyMapStateUpdate(
     TDirtyMapStateProto state;
 
     auto request =
-        NActors::MakeEventUnique<TEvPartitionDirectPrivate::TEvUpdateDirtyMapState>(
+        std::make_unique<TEvPartitionDirectPrivate::TEvUpdateDirtyMapState>(
             vChunkIndex,
             std::move(state));
     auto future = request->UpdateCompleted.GetFuture();
@@ -446,10 +446,12 @@ void StopFastPathService(
     ui64 partitionTabletId,
     const TActorId& edge)
 {
+    auto request = std::make_unique<
+        TEvPartitionDirectPrivate::TEvFastPathServiceShutdown>();
     env.Runtime->SendToPipe(
         partitionTabletId,
         edge,
-        NActors::NewEvent<TEvPartitionDirectPrivate::TEvFastPathServiceShutdown>(),
+        request.release(),
         0,
         TTestActorSystem::GetPipeConfigWithRetries());
 
@@ -504,7 +506,7 @@ void WriteBlock(
     request->Record.MutableBlocks()->AddBuffers(data);
 
     env.Runtime->Send(
-        IEventHandle::Create(loadActorAdapter, edge, request.release()),
+        new IEventHandle(loadActorAdapter, edge, request.release()),
         edge.NodeId());
 
     auto res = env.WaitForEdgeActorEvent<TEvService::TEvWriteBlocksResponse>(
@@ -528,7 +530,7 @@ void WriteBlockExpectFailure(
     request->Record.MutableBlocks()->AddBuffers(data);
 
     env.Runtime->Send(
-        IEventHandle::Create(
+        new IEventHandle(
             loadActorAdapter,
             edge,
             request.release(),
@@ -574,7 +576,7 @@ TString ReadBlock(
     request->Record.SetBlocksCount(1);
 
     env.Runtime->Send(
-        IEventHandle::Create(loadActorAdapter, edge, request.release()),
+        new IEventHandle(loadActorAdapter, edge, request.release()),
         edge.NodeId());
 
     auto res = env.WaitForEdgeActorEvent<TEvService::TEvReadBlocksResponse>(
@@ -682,7 +684,7 @@ void BasicWriteRead(EWriteMode writeMode)
         request->Record.SetBlocksCount(1);
 
         runtime->Send(
-            IEventHandle::Create(loadActorAdapter, edge, request.release()),
+            new IEventHandle(loadActorAdapter, edge, request.release()),
             edge.NodeId());
 
         auto res = env.WaitForEdgeActorEvent<TEvService::TEvReadBlocksResponse>(
@@ -725,7 +727,7 @@ void BasicWriteRead(EWriteMode writeMode)
         request->Record.MutableBlocks()->AddBuffers(expectedData);
 
         runtime->Send(
-            IEventHandle::Create(loadActorAdapter, edge, request.release()),
+            new IEventHandle(loadActorAdapter, edge, request.release()),
             edge.NodeId());
 
         auto res =
@@ -742,7 +744,7 @@ void BasicWriteRead(EWriteMode writeMode)
         request->Record.SetBlocksCount(1);
 
         runtime->Send(
-            IEventHandle::Create(loadActorAdapter, edge, request.release()),
+            new IEventHandle(loadActorAdapter, edge, request.release()),
             edge.NodeId());
 
         auto res = env.WaitForEdgeActorEvent<TEvService::TEvReadBlocksResponse>(
@@ -767,7 +769,7 @@ void BasicWriteRead(EWriteMode writeMode)
         request->Record.SetBlocksCount(1);
 
         runtime->Send(
-            IEventHandle::Create(loadActorAdapter, edge, request.release()),
+            new IEventHandle(loadActorAdapter, edge, request.release()),
             edge.NodeId());
 
         auto res = env.WaitForEdgeActorEvent<TEvService::TEvReadBlocksResponse>(
@@ -789,7 +791,7 @@ void BasicWriteRead(EWriteMode writeMode)
         request->Record.SetBlocksCount(1);
 
         runtime->Send(
-            IEventHandle::Create(loadActorAdapter, edge, request.release()),
+            new IEventHandle(loadActorAdapter, edge, request.release()),
             edge.NodeId());
 
         auto res = env.WaitForEdgeActorEvent<TEvService::TEvReadBlocksResponse>(
@@ -849,7 +851,7 @@ void ShouldWriteAndReadBlocksInDifferentRegions(
         request->Record.MutableBlocks()->AddBuffers(expectedData[i]);
 
         runtime->Send(
-            IEventHandle::Create(loadActorAdapter, edge, request.release()),
+            new IEventHandle(loadActorAdapter, edge, request.release()),
             edge.NodeId());
 
         auto res =
@@ -869,7 +871,7 @@ void ShouldWriteAndReadBlocksInDifferentRegions(
         request->Record.SetBlocksCount(1);
 
         runtime->Send(
-            IEventHandle::Create(loadActorAdapter, edge, request.release()),
+            new IEventHandle(loadActorAdapter, edge, request.release()),
             edge.NodeId());
 
         auto res = env.WaitForEdgeActorEvent<TEvService::TEvReadBlocksResponse>(
@@ -920,7 +922,7 @@ void RandomWrites(EWriteMode writeMode)
         request->Record.MutableBlocks()->AddBuffers(std::move(data));
 
         runtime->Send(
-            IEventHandle::Create(loadActorAdapter, edge, request.release()),
+            new IEventHandle(loadActorAdapter, edge, request.release()),
             edge.NodeId());
 
         auto res =
@@ -938,7 +940,7 @@ void RandomWrites(EWriteMode writeMode)
         request->Record.SetBlocksCount(1);
 
         runtime->Send(
-            IEventHandle::Create(loadActorAdapter, edge, request.release()),
+            new IEventHandle(loadActorAdapter, edge, request.release()),
             edge.NodeId());
 
         auto res = env.WaitForEdgeActorEvent<TEvService::TEvReadBlocksResponse>(
@@ -997,7 +999,7 @@ void ShouldWriteAndReadMultipleBlocks(
         request->Record.MutableBlocks()->AddBuffers(expectedData);
 
         runtime->Send(
-            IEventHandle::Create(loadActorAdapter, edge, request.release()),
+            new IEventHandle(loadActorAdapter, edge, request.release()),
             edge.NodeId());
 
         auto res =
@@ -1015,7 +1017,7 @@ void ShouldWriteAndReadMultipleBlocks(
         request->Record.SetBlocksCount(blocksToWrite);
 
         runtime->Send(
-            IEventHandle::Create(loadActorAdapter, edge, request.release()),
+            new IEventHandle(loadActorAdapter, edge, request.release()),
             edge.NodeId());
 
         auto res = env.WaitForEdgeActorEvent<TEvService::TEvReadBlocksResponse>(
@@ -2635,7 +2637,7 @@ Y_UNIT_TEST_SUITE(TPartitionDirectTest)
             request->Record.MutableBlocks()->AddBuffers(expectedData);
 
             runtime->Send(
-                IEventHandle::Create(loadActorAdapter, edge, request.release()),
+                new IEventHandle(loadActorAdapter, edge, request.release()),
                 edge.NodeId());
 
             auto res =
@@ -2659,7 +2661,7 @@ Y_UNIT_TEST_SUITE(TPartitionDirectTest)
             request->Record.SetBlocksCount(1);
 
             runtime->Send(
-                IEventHandle::Create(loadActorAdapter, edge, request.release()),
+                new IEventHandle(loadActorAdapter, edge, request.release()),
                 edge.NodeId());
 
             auto res =
@@ -2751,7 +2753,7 @@ Y_UNIT_TEST_SUITE(TPartitionDirectTest)
             request->Record.SetStartIndex(startIndex);
             request->Record.MutableBlocks()->AddBuffers(TString(4096, fill));
             runtime->Send(
-                IEventHandle::Create(loadActorAdapter, edge, request.release()),
+                new IEventHandle(loadActorAdapter, edge, request.release()),
                 edge.NodeId());
         };
 
@@ -2787,7 +2789,7 @@ Y_UNIT_TEST_SUITE(TPartitionDirectTest)
             request->Record.SetStartIndex(startIndex);
             request->Record.SetBlocksCount(1);
             runtime->Send(
-                IEventHandle::Create(loadActorAdapter, edge, request.release()),
+                new IEventHandle(loadActorAdapter, edge, request.release()),
                 edge.NodeId());
 
             auto res =
@@ -2877,7 +2879,7 @@ Y_UNIT_TEST_SUITE(TPartitionDirectTest)
                             "Disk not found");
 
                     runtime->Send(
-                        IEventHandle::Create(
+                        new IEventHandle(
                             ev->Sender,
                             ev->Recipient,
                             response.release(),
@@ -2901,7 +2903,7 @@ Y_UNIT_TEST_SUITE(TPartitionDirectTest)
             request->Record.MutableBlocks()->AddBuffers(expectedData);
 
             runtime->Send(
-                IEventHandle::Create(loadActorAdapter, edge, request.release()),
+                new IEventHandle(loadActorAdapter, edge, request.release()),
                 edge.NodeId());
 
             auto res =
@@ -2918,7 +2920,7 @@ Y_UNIT_TEST_SUITE(TPartitionDirectTest)
             request->Record.SetBlocksCount(1);
 
             runtime->Send(
-                IEventHandle::Create(loadActorAdapter, edge, request.release()),
+                new IEventHandle(loadActorAdapter, edge, request.release()),
                 edge.NodeId());
 
             auto res =
@@ -2973,7 +2975,7 @@ Y_UNIT_TEST_SUITE(TPartitionDirectTest)
             request->Record.MutableBlocks()->AddBuffers(expectedData);
 
             runtime->Send(
-                IEventHandle::Create(loadActorAdapter, edge, request.release()),
+                new IEventHandle(loadActorAdapter, edge, request.release()),
                 edge.NodeId());
 
             auto res =
@@ -3002,7 +3004,7 @@ Y_UNIT_TEST_SUITE(TPartitionDirectTest)
             request->Record.SetBlocksCount(1);
 
             runtime->Send(
-                IEventHandle::Create(loadActorAdapter, edge, request.release()),
+                new IEventHandle(loadActorAdapter, edge, request.release()),
                 edge.NodeId());
 
             auto res =
@@ -4303,7 +4305,7 @@ Y_UNIT_TEST_SUITE(TPartitionDirectTest)
             }
             injectUndelivery = false;
             runtime->Send(
-                IEventHandle::Create(
+                new IEventHandle(
                     ev->Sender,
                     ev->GetRecipientRewrite(),
                     new NActors::TEvents::TEvUndelivered(

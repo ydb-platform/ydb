@@ -145,7 +145,7 @@ public:
     void StopProxy()
     {
         Runtime.Send(
-            IEventHandle::Create(Proxy, Edge, new TEvents::TEvPoisonPill()));
+            new IEventHandle(Proxy, Edge, new TEvents::TEvPoisonPill()));
         Runtime.DispatchEvents(
             TDispatchOptions(),
             TDuration::MilliSeconds(100));
@@ -183,7 +183,7 @@ public:
             TEvBlobStorage::TEvControllerAllocateDDiskBlockGroupResult>();
         result->Record.SetStatus(status);
         Runtime.Send(
-            IEventHandle::Create(Proxy, Edge, result.release(), 0, cookie));
+            new IEventHandle(Proxy, Edge, result.release(), 0, cookie));
     }
 
     void InjectInFlightAllocateResult(NKikimrProto::EReplyStatus status)

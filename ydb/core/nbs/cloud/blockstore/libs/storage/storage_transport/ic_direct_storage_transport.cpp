@@ -254,7 +254,7 @@ template <typename TEvent>
     std::unique_ptr<TEvent> event,
     NWilson::TTraceId traceId)
 {
-    TAutoPtr<IEventHandle> handle = IEventHandle::Create(
+    auto handle = MakeHolder<IEventHandle>(
         recipient,
         entry.ReplyActorId,
         event.release(),
@@ -265,7 +265,7 @@ template <typename TEvent>
 
     // No replyCallback: the long-lived TSessionReplyRouter is already
     // registered for ReplyActorId and demultiplexes by cookie.
-    if (entry.Session->Send(handle)) {
+    if (entry.Session->Send(handle.Release())) {
         return true;
     }
 

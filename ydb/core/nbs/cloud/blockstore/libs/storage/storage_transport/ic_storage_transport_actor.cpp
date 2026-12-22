@@ -522,7 +522,7 @@ void TICStorageTransportActor::HandleWritePersistentBuffer(
         std::make_unique<NDDisk::TEvWritePersistentBufferResult>();
     SetCantAcquireStatus(errorResponse->Record);
 
-    ctx.Send(IEventHandle::Create(
+    ctx.Send(MakeHolder<IEventHandle>(
         ctx.SelfID,
         ctx.SelfID,
         errorResponse.release(),
@@ -668,7 +668,7 @@ void TICStorageTransportActor::HandleWriteToManyPersistentBuffers(
         NKikimrBlobStorage::NDDisk::TReplyStatus::UNKNOWN,
         CantAcquireDataErrorMessage,
         msg->PersistentBufferIds);
-    ctx.Send(IEventHandle::Create(
+    ctx.Send(MakeHolder<IEventHandle>(
         ctx.SelfID,
         ctx.SelfID,
         errorResponse.release(),
@@ -804,10 +804,10 @@ void TICStorageTransportActor::HandleWriteToDDisk(
         LogTitle.GetWithTime().c_str(),
         requestId);
 
-    auto errorResponse = NActors::MakeEventUnique<NKikimr::NDDisk::TEvWriteResult>();
+    auto errorResponse = std::make_unique<NKikimr::NDDisk::TEvWriteResult>();
     SetCantAcquireStatus(errorResponse->Record);
 
-    ctx.Send(IEventHandle::Create(
+    ctx.Send(MakeHolder<IEventHandle>(
         ctx.SelfID,
         ctx.SelfID,
         errorResponse.release(),
@@ -900,7 +900,7 @@ void TICStorageTransportActor::HandleBatchErasePersistentBuffer(
         request->AddErase(pBufferKey.Lsn, pBufferKey.Generation);
     }
 
-    ctx.Send(IEventHandle::Create(
+    ctx.Send(MakeHolder<IEventHandle>(
         msg->ServiceId,
         ctx.SelfID,
         request.release(),

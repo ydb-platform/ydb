@@ -178,7 +178,9 @@ private:
     }
 
     NUdf::EFetchStatus FindBuffer() {
-        Batch.clear();
+        if (!IsWide) {
+            Batch.clear();
+        }
 
         if (ReadySet ? FindNotified() : FindPolled()) {
             return NUdf::EFetchStatus::Ok;

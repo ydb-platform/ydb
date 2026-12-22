@@ -1013,8 +1013,8 @@ Y_UNIT_TEST_SUITE(DataShardFillIfUnset) {
             return response->Get()->Record.GetStatus();
         };
 
-        UNIT_ASSERT_VALUES_EQUAL(rawUpload(false), NKikimrTxDataShard::TError::SCHEME_ERROR);
-        UNIT_ASSERT_VALUES_EQUAL(rawUpload(true), NKikimrTxDataShard::TError::OK);
+        UNIT_ASSERT_VALUES_EQUAL(rawUpload(false), ui32(NKikimrTxDataShard::TError::SCHEME_ERROR));
+        UNIT_ASSERT_VALUES_EQUAL(rawUpload(true), ui32(NKikimrTxDataShard::TError::OK));
         uploads.Stop().Unblock();
         const auto response = test.WaitTerminalResponse();
         UNIT_ASSERT_VALUES_EQUAL_C(response.GetStatus(), NKikimrIndexBuilder::DONE, response.DebugString());

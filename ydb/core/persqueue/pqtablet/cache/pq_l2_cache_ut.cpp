@@ -47,7 +47,7 @@ struct TCacheProbe {
     }
 
     void Send(THolder<TCacheL2Request> request) {
-        Runtime.Send(IEventHandle::Create(Cache, Edge, NActors::NewEvent<TEvPqCache::TEvCacheL2Request>(request.Release())), 0, true);
+        Runtime.Send(IEventHandle::Create(Cache, Edge, NActors::NewEvent<TEvPqCache::TEvCacheL2Request>(TAutoPtr(request.Release()))), 0, true);
     }
 
     void Add(TCacheBlobL2 blob) {

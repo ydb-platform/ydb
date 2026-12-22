@@ -138,14 +138,14 @@ void TMirrorDescriber::DescribeTopic(const TActorContext& ctx) {
             const bool hasValue = result.HasValue();
             if (hasValue) {
                 const auto& value = result.GetValue();
-                ev = THolder<TEvPQ::TEvMirrorTopicDescription>(NActors::NewEvent<TEvPQ::TEvMirrorTopicDescription>(value));
+                ev = THolder(NActors::NewEvent<TEvPQ::TEvMirrorTopicDescription>(value));
                 actorSystem->Send(NActors::IEventHandle::Create(selfId, selfId, ev.Release(), 0, generation));
                 return;
             }
             try {
-                ev = THolder<TEvPQ::TEvMirrorTopicDescription>(NActors::NewEvent<TEvPQ::TEvMirrorTopicDescription>(result.GetValue()));
+                ev = THolder(NActors::NewEvent<TEvPQ::TEvMirrorTopicDescription>(result.GetValue()));
             } catch (...) {
-                ev = THolder<TEvPQ::TEvMirrorTopicDescription>(NActors::NewEvent<TEvPQ::TEvMirrorTopicDescription>(CurrentExceptionMessage()));
+                ev = THolder(NActors::NewEvent<TEvPQ::TEvMirrorTopicDescription>(CurrentExceptionMessage()));
             }
             actorSystem->Send(NActors::IEventHandle::Create(selfId, selfId, ev.Release(), 0, generation));
         }

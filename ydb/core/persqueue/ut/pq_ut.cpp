@@ -1337,9 +1337,9 @@ void TestMirroredOffsetSurvivesRestart(bool kafkaBatch) {
         // Only an empty partition advances its boundaries to the replicated position.
         const ui64 expectedStartOffset = prefill ? 0 : mirroredOffset;
         const ui64 expectedEndOffset = prefill ? 1 : mirroredOffset;
-        auto replicationData = THolder<TEvPQ::TEvReplicationData>(NActors::NewEvent<TEvPQ::TEvReplicationData>());
+        auto replicationData = NActors::MakeEventUnique<TEvPQ::TEvReplicationData>();
         replicationData->MirroredOffset = mirroredOffset;
-        tc.Runtime->Send(IEventHandle::Create(partitionActor, mirrorer, replicationData.Release(), 0, 17));
+        tc.Runtime->Send(IEventHandle::Create(partitionActor, mirrorer, replicationData.release(), 0, 17));
         tc.Runtime->SimulateSleep(TDuration::Seconds(1));
         PQGetPartInfo(expectedStartOffset, expectedEndOffset, tc);
 
@@ -2689,8 +2689,8 @@ Y_UNIT_TEST(DirectReadOldPipe) {
 
         auto pipe = CmdCreateSession(sessionSettings, tc);
 
-        tc.Runtime->SendToPipe(tc.TabletId, tc.Edge,
-            NActors::NewEvent<TEvTabletPipe::TEvServerDisconnected>(0, pipe, TActorId{}), 0, GetPipeConfigWithRetries());
+        auto event = MakeHolder<TEvTabletPipe::TEvServerDisconnected>(0, pipe, TActorId{});
+        tc.Runtime->SendToPipe(tc.TabletId, tc.Edge, event.Release(), 0, GetPipeConfigWithRetries());
         readSettings.Pipe = pipe;
 
         CmdRead(readSettings, tc);

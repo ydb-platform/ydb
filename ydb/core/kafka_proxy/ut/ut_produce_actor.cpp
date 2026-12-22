@@ -46,7 +46,7 @@ namespace {
                     entry.TableId = {};
                     response->ResultSet.push_back(entry);
                 }
-                Send(ev->Sender, NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(response.release()));
+                Send(ev->Sender, NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(TAutoPtr(response.release())));
             }
 
             void Handle(TEvReplyTopicNotFound::TPtr&, const TActorContext&) {

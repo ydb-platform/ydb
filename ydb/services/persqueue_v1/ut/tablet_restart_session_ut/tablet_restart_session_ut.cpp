@@ -130,7 +130,7 @@ NKikimrSchemeOp::TPersQueueGroupDescription NavigatePqGroup(
     navigate->ResultSet.push_back(std::move(entry));
 
     runtime.Send(MakeSchemeCacheID(), edge,
-        NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySet>(navigate.release()),
+        new TEvTxProxySchemeCache::TEvNavigateKeySet(navigate.release()),
         0, true);
     auto response = runtime.GrabEdgeEvent<TEvTxProxySchemeCache::TEvNavigateKeySetResult>();
     UNIT_ASSERT(response);

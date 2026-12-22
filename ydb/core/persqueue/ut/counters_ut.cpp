@@ -1050,7 +1050,7 @@ void ConsumerDetailedMetrics(const TConsumerDetailedPartitionLevelMetricsTestPar
 Y_UNIT_TEST_SUITE(PQCountersLabeled) {
     void WakeupPqTablet(TTestContext& tc) {
         const auto pipe = tc.Runtime->ConnectToPipe(tc.TabletId, tc.Edge, 0, GetPipeConfigWithRetries());
-        tc.Runtime->SendToPipe(pipe, tc.Edge, NActors::NewEvent<TEvents::TEvWakeup>());
+        tc.Runtime->SendToPipe(pipe, tc.Edge, new TEvents::TEvWakeup());
         tc.Runtime->SendToPipe(pipe, tc.Edge, new TEvPersQueue::TEvOffsets());
         TAutoPtr<IEventHandle> handle;
         tc.Runtime->GrabEdgeEvent<TEvPersQueue::TEvOffsetsResponse>(handle);
@@ -1155,7 +1155,7 @@ Y_UNIT_TEST_SUITE(PQCountersLabeled) {
         const auto report = [&](const TString& group) {
             auto counters = CreateProtobufTabletLabeledCounters<EClientLabeledCounters_descriptor>(group, 0);
             counters.GetCounters()[METRIC_COMMIT_MESSAGE_LAG].Set(10);
-            tc.Runtime->SendToPipe(pipe, tc.Edge, NActors::NewEvent<TEvPQ::TEvPartitionLabeledCounters>(TPartitionId(0), counters));
+            tc.Runtime->SendToPipe(pipe, tc.Edge, new TEvPQ::TEvPartitionLabeledCounters(TPartitionId(0), counters));
         };
         const TString activeGroup = "active/0/topic";
         report(activeGroup);
@@ -1164,7 +1164,7 @@ Y_UNIT_TEST_SUITE(PQCountersLabeled) {
             const TString group = TStringBuilder() << "removed-" << i << "/0/topic";
             removedGroups.insert(group);
             report(group);
-            tc.Runtime->SendToPipe(pipe, tc.Edge, NActors::NewEvent<TEvPQ::TEvPartitionLabeledCountersDrop>(TPartitionId(0), group));
+            tc.Runtime->SendToPipe(pipe, tc.Edge, new TEvPQ::TEvPartitionLabeledCountersDrop(TPartitionId(0), group));
         }
         // A response on the same pipe ensures all snapshots and drops have reached the tablet.
         tc.Runtime->SendToPipe(pipe, tc.Edge, new TEvPersQueue::TEvOffsets());
@@ -1380,7 +1380,7 @@ Y_UNIT_TEST_SUITE(PQCountersLabeled) {
                 ua->SetValue(attr);
             }
             NSchemeCache::TDescribeResult::TCPtr cres = result;
-            auto event = THolder<TEvTxProxySchemeCache::TEvWatchNotifyUpdated>(NActors::NewEvent<TEvTxProxySchemeCache::TEvWatchNotifyUpdated>(0, "/Root", TPathId{}, cres));
+            auto event = THolder(NActors::NewEvent<TEvTxProxySchemeCache::TEvWatchNotifyUpdated>(0, "/Root", TPathId{}, cres));
             TActorId pipeClient = tc.Runtime->ConnectToPipe(tc.BalancerTabletId, tc.Edge, 0, GetPipeConfigWithRetries());
             tc.Runtime->SendToPipe(tc.BalancerTabletId, tc.Edge, event.Release(), 0, GetPipeConfigWithRetries(), pipeClient);
 
@@ -1608,7 +1608,7 @@ Y_UNIT_TEST_SUITE(PQCountersLabeled) {
                     ua->SetValue(attr);
                 }
                 NSchemeCache::TDescribeResult::TCPtr cres = result;
-                auto event = THolder<TEvTxProxySchemeCache::TEvWatchNotifyUpdated>(NActors::NewEvent<TEvTxProxySchemeCache::TEvWatchNotifyUpdated>(0, "/Root", TPathId{}, cres));
+                auto event = THolder(NActors::NewEvent<TEvTxProxySchemeCache::TEvWatchNotifyUpdated>(0, "/Root", TPathId{}, cres));
                 TActorId pipeClient = tc.Runtime->ConnectToPipe(tc.BalancerTabletId, tc.Edge, 0, GetPipeConfigWithRetries());
                 tc.Runtime->SendToPipe(tc.BalancerTabletId, tc.Edge, event.Release(), 0, GetPipeConfigWithRetries(), pipeClient);
 
@@ -1729,7 +1729,7 @@ Y_UNIT_TEST_SUITE(PQCountersLabeled) {
                 ua->SetValue(attr);
             }
             NSchemeCache::TDescribeResult::TCPtr cres = result;
-            auto event = THolder<TEvTxProxySchemeCache::TEvWatchNotifyUpdated>(NActors::NewEvent<TEvTxProxySchemeCache::TEvWatchNotifyUpdated>(0, "/Root", TPathId{}, cres));
+            auto event = THolder(NActors::NewEvent<TEvTxProxySchemeCache::TEvWatchNotifyUpdated>(0, "/Root", TPathId{}, cres));
             TActorId pipeClient = tc.Runtime->ConnectToPipe(tc.BalancerTabletId, tc.Edge, 0, GetPipeConfigWithRetries());
             tc.Runtime->SendToPipe(tc.BalancerTabletId, tc.Edge, event.Release(), 0, GetPipeConfigWithRetries(), pipeClient);
 
@@ -1818,7 +1818,7 @@ Y_UNIT_TEST_SUITE(PQCountersLabeled) {
                 ua->SetValue(attr);
             }
             NSchemeCache::TDescribeResult::TCPtr cres = result;
-            auto event = THolder<TEvTxProxySchemeCache::TEvWatchNotifyUpdated>(NActors::NewEvent<TEvTxProxySchemeCache::TEvWatchNotifyUpdated>(0, "/Root", TPathId{}, cres));
+            auto event = THolder(NActors::NewEvent<TEvTxProxySchemeCache::TEvWatchNotifyUpdated>(0, "/Root", TPathId{}, cres));
             TActorId pipeClient = tc.Runtime->ConnectToPipe(tc.BalancerTabletId, tc.Edge, 0, GetPipeConfigWithRetries());
             tc.Runtime->SendToPipe(tc.BalancerTabletId, tc.Edge, event.Release(), 0, GetPipeConfigWithRetries(), pipeClient);
 
@@ -1964,7 +1964,7 @@ Y_UNIT_TEST_SUITE(PQCountersLabeled) {
                 ua->SetValue(attr);
             }
             NSchemeCache::TDescribeResult::TCPtr cres = result;
-            auto event = THolder<TEvTxProxySchemeCache::TEvWatchNotifyUpdated>(NActors::NewEvent<TEvTxProxySchemeCache::TEvWatchNotifyUpdated>(0, "/Root", TPathId{}, cres));
+            auto event = THolder(NActors::NewEvent<TEvTxProxySchemeCache::TEvWatchNotifyUpdated>(0, "/Root", TPathId{}, cres));
             TActorId pipeClient = tc.Runtime->ConnectToPipe(tc.BalancerTabletId, tc.Edge, 0, GetPipeConfigWithRetries());
             tc.Runtime->SendToPipe(tc.BalancerTabletId, tc.Edge, event.Release(), 0, GetPipeConfigWithRetries(), pipeClient);
 

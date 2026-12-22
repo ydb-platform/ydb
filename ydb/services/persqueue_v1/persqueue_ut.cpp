@@ -4662,9 +4662,9 @@ Y_UNIT_TEST_SUITE(TPersQueueTest) {
         runtime->Send(new IEventHandle(session, edge, init.Release()));
 
         auto acknowledgeWrite = [&] {
-            auto result = THolder<TStreamContext::TEvWriteFinished>(NActors::NewEvent<TStreamContext::TEvWriteFinished>());
+            auto result = NActors::MakeEventUnique<TStreamContext::TEvWriteFinished>();
             result->Success = true;
-            runtime->Send(IEventHandle::Create(session, edge, result.Release()));
+            runtime->Send(IEventHandle::Create(session, edge, result.release()));
         };
 
         using TEvWriteRequest = TStreamContext::TRpcEvents::TEvWriteRequest;

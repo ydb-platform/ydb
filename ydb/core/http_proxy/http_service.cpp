@@ -78,7 +78,7 @@ namespace NKikimr::NHttpProxy {
         TBase::Become(&THttpProxyActor::StateWork);
         const auto& config = Config.GetHttpConfig();
         THolder<NHttp::TEvHttpProxy::TEvAddListeningPort> ev =
-            THolder<NHttp::TEvHttpProxy::TEvAddListeningPort>(NActors::NewEvent<NHttp::TEvHttpProxy::TEvAddListeningPort>(config.GetPort()));
+            THolder(NActors::NewEvent<NHttp::TEvHttpProxy::TEvAddListeningPort>(config.GetPort()));
         ev->MaxRecycledRequestsCount = 0;
         ev->Secure = config.GetSecure();
         ev->CertificateFile = config.GetCert();

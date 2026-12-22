@@ -243,19 +243,19 @@ void SendScale(
     TMaybe<TString> boundary = TString("m"),
     TMaybe<NKikimrPQ::TPartitionScaleParticipants> participants = Nothing()
 ) {
-    auto ev = THolder<TEvScaleStatus>(NActors::NewEvent<TEvScaleStatus>());
+    auto ev = NActors::MakeEventUnique<TEvScaleStatus>();
     ev->PartitionId = partitionId;
     ev->Status = status;
     ev->SplitBoundary = std::move(boundary);
     ev->Participants = std::move(participants);
-    tc.Runtime->Send(IEventHandle::Create(host, tc.Edge, ev.Release()));
+    tc.Runtime->Send(IEventHandle::Create(host, tc.Edge, ev.release()));
     DispatchFor(tc);
 }
 
 void SendConfig(TTestContext& tc, const TActorId& host, const NKikimrPQ::TPQTabletConfig& config) {
-    auto ev = THolder<TEvSendConfig>(NActors::NewEvent<TEvSendConfig>());
+    auto ev = NActors::MakeEventUnique<TEvSendConfig>();
     ev->Config = config;
-    tc.Runtime->Send(IEventHandle::Create(host, tc.Edge, ev.Release()));
+    tc.Runtime->Send(IEventHandle::Create(host, tc.Edge, ev.release()));
     DispatchFor(tc);
 }
 
@@ -692,17 +692,17 @@ Y_UNIT_TEST(ReorderPrefersSmallerPrescribedChildren) {
     early.AddChildPartitionIds(2);
     early.AddChildPartitionIds(3);
 
-    auto first = THolder<TEvScaleStatus>(NActors::NewEvent<TEvScaleStatus>());
+    auto first = NActors::MakeEventUnique<TEvScaleStatus>();
     first->PartitionId = 0;
     first->SplitBoundary = TString("m");
     first->Participants = late;
-    tc.Runtime->Send(IEventHandle::Create(host, tc.Edge, first.Release()));
+    tc.Runtime->Send(IEventHandle::Create(host, tc.Edge, first.release()));
 
-    auto second = THolder<TEvScaleStatus>(NActors::NewEvent<TEvScaleStatus>());
+    auto second = NActors::MakeEventUnique<TEvScaleStatus>();
     second->PartitionId = 1;
     second->SplitBoundary = TString("n");
     second->Participants = early;
-    tc.Runtime->Send(IEventHandle::Create(host, tc.Edge, second.Release()));
+    tc.Runtime->Send(IEventHandle::Create(host, tc.Edge, second.release()));
     DispatchFor(tc);
 
     tc.Runtime->Send(IEventHandle::Create(host, tc.Edge, NActors::NewEvent<TEvUpdateDb>("/Root")));
@@ -911,9 +911,9 @@ Y_UNIT_TEST(UpdateConfigClearsMirrorInfoWhenMirroringDisabled) {
     ));
     Y_UNUSED(tc.Runtime->GrabEdgeEvent<TEvMirrorHandled>(TDuration::Seconds(10)));
 
-    auto ev = THolder<TEvUpdateConfig>(NActors::NewEvent<TEvUpdateConfig>());
+    auto ev = NActors::MakeEventUnique<TEvUpdateConfig>();
     ev->Config = MakeScaleConfig(10, 1, false);
-    tc.Runtime->Send(IEventHandle::Create(host, tc.Edge, ev.Release()));
+    tc.Runtime->Send(IEventHandle::Create(host, tc.Edge, ev.release()));
     DispatchFor(tc);
 }
 

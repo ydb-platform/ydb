@@ -40,9 +40,9 @@ class TMirrorCredentialsInitializer
                 } catch (...) {
                     error = CurrentExceptionMessage();
                 }
-                event = THolder<TEvPQ::TEvCredentialsCreated>(NActors::NewEvent<TEvPQ::TEvCredentialsCreated>(error));
+                event = THolder(NActors::NewEvent<TEvPQ::TEvCredentialsCreated>(error));
             } else {
-                event = THolder<TEvPQ::TEvCredentialsCreated>(NActors::NewEvent<TEvPQ::TEvCredentialsCreated>(result.GetValue()));
+                event = THolder(NActors::NewEvent<TEvPQ::TEvCredentialsCreated>(result.GetValue()));
             }
             actorSystem->Send(NActors::IEventHandle::Create(selfId, selfId, event.Release()));
         });
@@ -160,7 +160,7 @@ public:
         entry.Path = SplitPath(TopicPath);
         entry.Operation = NSchemeCache::TSchemeCacheNavigate::OpPath;
         entry.RedirectRequired = false;
-        Send(MakeSchemeCacheID(), NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySet>(request.Release()));
+        Send(MakeSchemeCacheID(), NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySet>(TAutoPtr(request.Release())));
     }
 
     STATEFN(StateWork) {

@@ -588,7 +588,7 @@ void TMirrorer::TryToSendReplicationData(const TActorContext& ctx) {
         return;
     }
 
-    auto event = THolder<TEvPQ::TEvReplicationData>(NActors::NewEvent<TEvPQ::TEvReplicationData>());
+    auto event = THolder(NActors::NewEvent<TEvPQ::TEvReplicationData>());
     for (const auto& [consumer, offset] : offsetsByConsumersToSend) {
         (event->OffsetsByConsumers)[consumer] = offset;
 

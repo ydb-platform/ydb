@@ -727,10 +727,10 @@ void TUserActionProcessorFixture::SendCalcPredicate(ui64 step,
                                                     ui64 begin,
                                                     ui64 end)
 {
-    auto event = THolder<TEvPQ::TEvTxCalcPredicate>(NActors::NewEvent<TEvPQ::TEvTxCalcPredicate>(step, txId));
+    auto event = NActors::MakeEventUnique<TEvPQ::TEvTxCalcPredicate>(step, txId);
     event->AddOperation(consumer, begin, end);
 
-    Ctx->Runtime->SingleSys()->Send(IEventHandle::Create(ActorId, Ctx->Edge, event.Release()));
+    Ctx->Runtime->SingleSys()->Send(IEventHandle::Create(ActorId, Ctx->Edge, event.release()));
 }
 
 void TUserActionProcessorFixture::WaitCalcPredicateResult(const TCalcPredicateMatcher& matcher)

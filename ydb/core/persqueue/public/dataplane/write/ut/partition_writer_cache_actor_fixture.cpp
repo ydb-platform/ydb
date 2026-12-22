@@ -189,7 +189,7 @@ void TPartitionWriterCacheActorFixture::EnsureNoDisconnected()
 
 void TPartitionWriterCacheActorFixture::CompleteDelayedGetOwnership()
 {
-    Ctx->Runtime->Send(PQTablet->SelfId(), Ctx->Edge, NActors::NewEvent<TPQTabletMock::TEvCompleteDelayedGetOwnership>(), 0, true);
+    Ctx->Runtime->Send(PQTablet->SelfId(), Ctx->Edge, new TPQTabletMock::TEvCompleteDelayedGetOwnership(), 0, true);
 }
 
 void TPartitionWriterCacheActorFixture::WaitForPartitionWriterOps(const TWaitForPartitionWriterOpsParams& params)

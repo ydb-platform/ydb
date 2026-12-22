@@ -40,7 +40,7 @@ public:
         , Path(std::move(path))
         , Database(std::move(database))
         , Token(std::move(token))
-        , Response(THolder<TEvPQProxy::TEvPartitionLocationResponse>(NActors::NewEvent<TEvPQProxy::TEvPartitionLocationResponse>()))
+        , Response(THolder(NActors::NewEvent<TEvPQProxy::TEvPartitionLocationResponse>()))
     {
     }
 

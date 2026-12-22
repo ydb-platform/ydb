@@ -598,7 +598,7 @@ public:
     }
 
     THolder<TEvPQ::TEvFetchResponse> CreateErrorReply(Ydb::StatusIds::StatusCode status, const TString& message) {
-        auto response = THolder<TEvPQ::TEvFetchResponse>(NActors::NewEvent<TEvPQ::TEvFetchResponse>());
+        auto response = THolder(NActors::NewEvent<TEvPQ::TEvFetchResponse>());
         response->Status = status;
         response->Message = message;
         return response;
@@ -606,7 +606,7 @@ public:
 
     void EnsureResponse() {
         if (!Response) {
-            Response = THolder<TEvPQ::TEvFetchResponse>(NActors::NewEvent<TEvPQ::TEvFetchResponse>());
+            Response = THolder(NActors::NewEvent<TEvPQ::TEvFetchResponse>());
 
             for (size_t i = 0; i < PartitionStatus.size(); ++i) {
                 Response->Response.AddPartResult();

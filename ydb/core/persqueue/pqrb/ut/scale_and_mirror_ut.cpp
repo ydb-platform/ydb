@@ -1601,11 +1601,11 @@ struct TSecretDescriberEnv {
     void ResolveOwner() {
         UNIT_ASSERT(Navigation);
         UNIT_ASSERT_VALUES_EQUAL(Navigation->Request->DatabaseName, "/Root");
-        auto response = THolder<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(Navigation->Request.Release()));
+        auto response = NActors::MakeEventUnique<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(TAutoPtr(Navigation->Request.Release()));
         auto& entry = response->Request->ResultSet.at(0);
         entry.Status = NSchemeCache::TSchemeCacheNavigate::EStatus::Ok;
         entry.SecurityObject = MakeIntrusive<TSecurityObject>("topic-owner@builtin", TString(), false);
-        Context.Runtime->Send(IEventHandle::Create(NavigationSender, MakeSchemeCacheID(), response.Release()));
+        Context.Runtime->Send(IEventHandle::Create(NavigationSender, MakeSchemeCacheID(), response.release()));
         auto request = Context.Runtime->GrabEdgeEvent<TEvResolveSecret>(SecretService, TDuration::Seconds(5));
         UNIT_ASSERT(request);
         SecretRequest = request->Get()->MakeCopy();

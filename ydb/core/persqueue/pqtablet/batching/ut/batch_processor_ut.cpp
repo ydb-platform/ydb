@@ -163,7 +163,7 @@ TReadResult MakeCustomBatchReadResult(ui64 offset, ui64 messagesCount) {
 }
 
 THolder<TEvPQ::TEvProxyResponse> MakeProxyResponse(TVector<TReadResult> results) {
-    auto event = THolder<TEvPQ::TEvProxyResponse>(NActors::NewEvent<TEvPQ::TEvProxyResponse>(1, false));
+    auto event = THolder(NActors::NewEvent<TEvPQ::TEvProxyResponse>(1, false));
     auto* cmdRead = event->Response->MutablePartitionResponse()->MutableCmdReadResult();
     for (auto& result : results) {
         cmdRead->AddResult()->Swap(&result);

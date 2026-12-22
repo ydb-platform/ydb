@@ -543,6 +543,63 @@ def test_table_checksum_types(
         assert table_checksum(pool, restored) == expected_checksum
 
 
+@pytest.mark.parametrize("ydb_cluster", [{"disabled_feature_flags": ["enable_compact_fulltext_index"]}], indirect=True)
+def test_fulltext_posting_checksum_includes_row_id(ydb_cluster, ydb_endpoint, ydb_root, ydb_client_session, tmp_path):
+    pool = ydb_client_session(ydb_root)
+    source = f"{ydb_root}/documents"
+    index_path = "search/indexImplTable"
+    posting = f"{source}/{index_path}"
+    pool.retry_operation_sync(
+        lambda session: session.execute_scheme(
+            f"""
+            CREATE TABLE `{source}` (
+                pk Utf8 NOT NULL,
+                body Utf8 NOT NULL,
+                PRIMARY KEY (pk)
+            );
+            """
+        )
+    )
+    pool.retry_operation_sync(
+        lambda session: session.execute_scheme(
+            f"ALTER TABLE `{source}` ADD INDEX search GLOBAL USING fulltext_plain ON (body) WITH (tokenizer=standard);"
+        )
+    )
+    insert = f'INSERT INTO `{source}` (pk, body) VALUES ("doc"u, "hello"u);'
+    select_posting = f"SELECT __ydb_token AS token, __ydb_row_id AS doc_id FROM `{posting}`;"
+    execute(pool, insert)
+    (before,) = query_rows(pool, select_posting)
+    before_posting_digest = table_checksum(pool, posting)
+    before_main_digest = table_checksum(pool, source)
+
+    execute(pool, f'DELETE FROM `{source}` WHERE pk = "doc"u;')
+    execute(pool, insert)
+    (after,) = query_rows(pool, select_posting)
+    posting_digest = table_checksum(pool, posting)
+    main_digest = table_checksum(pool, source)
+    assert before.token == after.token
+    assert before.doc_id != after.doc_id
+    assert before_posting_digest["count"] == posting_digest["count"] == "1"
+    assert before_posting_digest["hash"] != posting_digest["hash"]
+    assert before_main_digest["count"] == main_digest["count"] == "1"
+    assert before_main_digest["hash"] != main_digest["hash"]
+
+    with grpc.insecure_channel(ydb_endpoint) as channel:
+        backup = BackupStorage("fs", tmp_path, channel, ydb_root)
+        backup.wait(backup.start_export([(source, "table")], include_index_data=True))
+        assert backup.read_table_checksum() == main_digest
+        assert backup.read_table_checksum(prefix=f"table/{index_path}") == posting_digest
+        restored = f"{ydb_root}/restored"
+        operation = backup.restore(
+            restored, index_population_mode=ydb_import_pb2.ImportFromS3Settings.INDEX_POPULATION_MODE_IMPORT
+        )
+        assert not any(
+            "it will be built from the table data" in issue.message for issue in operation.issues
+        ), operation.issues
+        assert table_checksum(pool, restored) == main_digest
+        assert table_checksum(pool, f"{restored}/{index_path}") == posting_digest
+
+
 @pytest.mark.parametrize("storage", ["s3", "fs"])
 def test_multiple_tables_with_index(storage, ydb_cluster, ydb_endpoint, ydb_root, ydb_client_session, tmp_path):
     place_checksum_tablets(ydb_cluster)

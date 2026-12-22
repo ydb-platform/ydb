@@ -15340,6 +15340,7 @@ public:
     void EditIndexMapping(EIndexImportScenario scenario);
     void SwapIndexFiles(const NBackup::TMetadata& metadata, const TString& file);
     void RestoreTables(Ydb::Import::ImportFromS3Settings::IndexPopulationMode mode, EIndexImportScenario scenario);
+    void RestoreWithMissingIndexDigest();
 
 private:
     void AddChangefeed(const char* name);
@@ -15675,6 +15676,49 @@ void TMaterializedIndexBackup::RestoreTables(Ydb::Import::ImportFromS3Settings::
             CheckRestoredRows(Runtime, restoredPath, "/" + indexName + "/indexImplTable", 3);
         }
     }
+}
+
+void TMaterializedIndexBackup::RestoreWithMissingIndexDigest() {
+    const TString restoredPath = "/MyRoot/Restored";
+    const TString indexDir = restoredPath + "/by_value";
+    ui64 indexRestoreTxId = 0;
+    auto proposalObserver =
+        Runtime.AddObserver<TEvSchemeShard::TEvModifySchemeTransaction>([&](const auto& ev) {
+            const auto& record = ev->Get()->Record;
+            for (const auto& tx : record.GetTransaction()) {
+                if (tx.GetOperationType() == NKikimrSchemeOp::ESchemeOpRestore
+                    && tx.GetWorkingDir() == indexDir
+                    && tx.GetRestore().GetTableName() == "indexImplTable")
+                {
+                    indexRestoreTxId = record.GetTxId();
+                }
+            }
+        });
+
+    bool strippedDigest = false;
+    auto replyObserver = Runtime.AddObserver<TEvDataShard::TEvSchemaChanged>([&](const auto& ev) {
+        auto& record = ev->Get()->Record;
+        if (indexRestoreTxId
+            && record.GetTxId() == indexRestoreTxId
+            && record.GetOpResult().GetSuccess())
+        {
+            UNIT_ASSERT(!record.GetOpResult().GetDataDigest().empty());
+            record.MutableOpResult()->ClearDataDigest();
+            strippedDigest = true;
+        }
+    });
+
+    TestImport(
+        Runtime, ++TxId, "/MyRoot",
+        Storage.ImportRequest(
+            Ydb::Import::ImportFromS3Settings::INDEX_POPULATION_MODE_IMPORT, { restoredPath }));
+    Env.TestWaitNotification(Runtime, TxId);
+    UNIT_ASSERT(strippedDigest);
+    const auto result = TestGetImport(Runtime, TxId, "/MyRoot", Ydb::StatusIds::CANCELLED);
+    const auto issues =
+        NYql::IssuesFromMessageAsString(result.GetResponse().GetEntry().GetIssues());
+    UNIT_ASSERT_STRING_CONTAINS(issues, indexDir + "/indexImplTable: shard: ");
+    UNIT_ASSERT_STRING_CONTAINS(issues, ", error: shard did not provide a table digest");
 }
 
 void ExportImportMaterializedIndexes(bool isFs, bool encrypted,
@@ -16221,6 +16265,13 @@ Y_UNIT_TEST_SUITE(TEncryptedMaterializedIndexTests) {
         ExportImportComplexIndex(
             false, NKikimrSchemeOp::EIndexTypeGlobalFulltextCompactRelevance,
             { .CorruptEncryptedIndexFile = "table_checksum.json.enc" });
+    }
+
+    Y_UNIT_TEST(ShouldNameIndexBackingTableWhenShardDigestIsMissing) {
+        TMaterializedIndexBackup backup(false, true, { .EnableTableChecksum = true });
+        backup.CreateTables();
+        backup.ExportTables(EIndexExportEvent::None, false);
+        backup.RestoreWithMissingIndexDigest();
     }
 
     Y_UNIT_TEST_FLAG(DataShardWithoutIndexPrefixes, IsFs) {

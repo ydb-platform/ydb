@@ -1760,6 +1760,9 @@ private:
             output << "shard: " << shardId << ", error: " << status.Error;
         }
 
+        if (!output.empty() && item.ParentIdx != Max<ui32>()) {
+            return TStringBuilder() << item.DstPathName << ": " << output;
+        }
         return output;
     }
 

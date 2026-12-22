@@ -15,7 +15,6 @@
 
 #include <contrib/libs/apache/arrow/cpp/src/arrow/type.h>
 #include <library/cpp/json/json_reader.h>
-#include <library/cpp/json/json_writer.h>
 
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::TX_COLUMNSHARD
 
@@ -270,42 +269,38 @@ public:
 
 }   // namespace
 
-/// Registered as "tiling-s"; the settings travel in the same JSON blob of the planner container as tiling++'s.
+/// Registered as "tiling-s"; the settings are stored in a message of their own in the planner container.
 class TSnapshotTilingPlannerConstructor: public IOptimizerPlannerConstructor {
 private:
     using TBase = IOptimizerPlannerConstructor;
     TSnapshotTilingSettings Settings;
 
     void DoSerializeToProto(TProto& proto) const override {
-        proto.MutableTiling()->SetJson(NJson::WriteJson(Settings.SerializeToJson(), /*formatOutput=*/false));
+        Settings.SerializeToProto(*proto.MutableSnapshotTiling());
     }
 
     bool DoDeserializeFromProto(const TProto& proto) override {
-        if (!proto.HasTiling()) {
+        TConclusionStatus status = TConclusionStatus::Success();
+        if (proto.HasSnapshotTiling()) {
+            status = Settings.DeserializeFromProto(proto.GetSnapshotTiling());
+        } else if (!proto.HasTiling()) {
             YDB_LOG_ERROR("",
                 {"error", "cannot parse tiling-s compaction planner from proto"},
                 {"proto", proto.DebugString()});
             return false;
+        } else if (proto.GetTiling().HasJson()) {
+            // The settings as they were stored before they had a message of their own: JSON text in tiling++'s message.
+            NJson::TJsonValue json;
+            if (!NJson::ReadJsonFastTree(proto.GetTiling().GetJson(), &json)) {
+                YDB_LOG_ERROR("",
+                    {"error", "cannot parse tiling-s compaction planner from proto"},
+                    {"description", "the settings are not valid JSON"});
+                return false;
+            }
+            status = Settings.DeserializeFromJson(json, /*strict=*/false);
         }
-        if (!proto.GetTiling().HasJson()) {
-            return true;
-        }
-        NJson::TJsonValue json;
-        if (!NJson::ReadJsonFastTree(proto.GetTiling().GetJson(), &json)) {
-            YDB_LOG_ERROR("",
-                {"error", "cannot parse tiling-s compaction planner from proto"},
-                {"description", "the settings are not valid JSON"});
-            return false;
-        }
-        // The stored settings may come from another version, and a failure here keeps the tablet from starting: an
-        // unknown key is ignored, and settings that do not pass the validation give way to the defaults.
-        std::vector<TString> unknownKeys;
-        const auto status = Settings.DeserializeFromJson(json, &unknownKeys);
-        for (const auto& key : unknownKeys) {
-            YDB_LOG_WARN("",
-                {"event", "tiling-s_unknown_setting_ignored"},
-                {"key", key});
-        }
+        // The stored settings may come from another version, and a failure here keeps the tablet from starting: settings
+        // that do not pass the validation give way to the defaults.
         if (status.IsFail()) {
             YDB_LOG_ERROR("",
                 {"error", "tiling-s settings from proto are not usable, the defaults are taken"},

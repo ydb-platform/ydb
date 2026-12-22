@@ -272,31 +272,105 @@ Y_UNIT_TEST_SUITE(TilingSSettings) {
         TSnapshotTilingSettings restored;
         UNIT_ASSERT(restored.DeserializeFromJson(back).IsSuccess());
         UNIT_ASSERT(restored.SerializeToJson() == back);
-        // The two delays take null for not set, written back as null; an absent key is the default.
-        UNIT_ASSERT(back["delay_trigger_seconds"].IsUInteger() && back["delay_overload_seconds"].IsNull());
+        // The two delays take null for not set, written back as zero; an absent key is the default.
+        UNIT_ASSERT_VALUES_EQUAL(back["delay_trigger_seconds"].GetUIntegerSafe(), settings.DelayTrigger->Seconds());
+        UNIT_ASSERT_VALUES_EQUAL(back["delay_overload_seconds"].GetUIntegerSafe(), 0);
         NJson::TJsonValue delays(NJson::JSON_MAP);
         delays["delay_trigger_seconds"] = NJson::TJsonValue(NJson::JSON_NULL);
         TSnapshotTilingSettings withoutTrigger;
         UNIT_ASSERT(withoutTrigger.DeserializeFromJson(delays).IsSuccess());
         UNIT_ASSERT(!withoutTrigger.DelayTrigger && !withoutTrigger.DelayOverload);
-        UNIT_ASSERT(withoutTrigger.SerializeToJson()["delay_trigger_seconds"].IsNull());
+        UNIT_ASSERT_VALUES_EQUAL(withoutTrigger.SerializeToJson()["delay_trigger_seconds"].GetUIntegerSafe(), 0);
         delays["delay_trigger_seconds"] = 60;
         delays["delay_overload_seconds"] = 120;
         TSnapshotTilingSettings withBoth;
         UNIT_ASSERT(withBoth.DeserializeFromJson(delays).IsSuccess());
         UNIT_ASSERT_VALUES_EQUAL(*withBoth.DelayTrigger, TDuration::Minutes(1));
         UNIT_ASSERT_VALUES_EQUAL(*withBoth.DelayOverload, TDuration::Minutes(2));
-        // A value that fails the validation and an unknown key are errors.
+        // A value that fails the validation, a value of another type and an unknown key are errors.
         json["ideal_sweep_budgets"] = 0;
+        UNIT_ASSERT(!settings.DeserializeFromJson(json).IsSuccess());
+        json["ideal_sweep_budgets"] = "4";
+        UNIT_ASSERT(!settings.DeserializeFromJson(json).IsSuccess());
+        json["ideal_sweep_budgets"] = -4;
         UNIT_ASSERT(!settings.DeserializeFromJson(json).IsSuccess());
         NJson::TJsonValue unknown(NJson::JSON_MAP);
         unknown["no_such_setting"] = 1;
-        UNIT_ASSERT(!settings.DeserializeFromJson(unknown).IsSuccess());
-        // Settings stored by another version are read with the unknown keys set aside.
-        TSnapshotTilingSettings stored;
-        std::vector<TString> unknownKeys;
-        UNIT_ASSERT(stored.DeserializeFromJson(unknown, &unknownKeys).IsSuccess());
-        UNIT_ASSERT_EQUAL(unknownKeys, (std::vector<TString>{ "no_such_setting" }));
+        UNIT_ASSERT(!TSnapshotTilingSettings().DeserializeFromJson(unknown).IsSuccess());
+        // The keys of the planner container itself are not the planner's to judge.
+        NJson::TJsonValue container(NJson::JSON_MAP);
+        container["node_portions_count_limit"] = 1000;
+        container["weight_kff"] = 1.5;
+        UNIT_ASSERT(TSnapshotTilingSettings().DeserializeFromJson(container).IsSuccess());
+        // Settings that were stored as JSON text are read with the unknown keys ignored.
+        UNIT_ASSERT(TSnapshotTilingSettings().DeserializeFromJson(unknown, /*strict=*/false).IsSuccess());
+    }
+
+    Y_UNIT_TEST(Proto) {
+        // The stored form holds every setting, a delay that is not set as zero, and reads back to the same settings.
+        TSnapshotTilingSettings settings;
+        settings.TriggerHeight = 3;
+        settings.SettleTime = TDuration::Seconds(7);
+        settings.DelayTrigger.reset();
+        TSnapshotTilingSettings::TProto proto;
+        settings.SerializeToProto(proto);
+        UNIT_ASSERT(proto.HasDelayTriggerSeconds() && proto.HasDelayOverloadSeconds() && proto.HasMaxPriorityGap());
+        UNIT_ASSERT(!proto.HasTaskBytes() && !proto.HasTaskPortions());
+        UNIT_ASSERT_VALUES_EQUAL(proto.GetDelayTriggerSeconds(), 0);
+        TSnapshotTilingSettings restored;
+        UNIT_ASSERT(restored.DeserializeFromProto(proto).IsSuccess());
+        UNIT_ASSERT_VALUES_EQUAL(restored.TriggerHeight, 3);
+        UNIT_ASSERT_VALUES_EQUAL(restored.SettleTime, TDuration::Seconds(7));
+        UNIT_ASSERT(!restored.DelayTrigger && !restored.DelayOverload);
+        UNIT_ASSERT(restored.SerializeToJson() == settings.SerializeToJson());
+        // An absent field is the default.
+        TSnapshotTilingSettings fromEmpty;
+        UNIT_ASSERT(fromEmpty.DeserializeFromProto(TSnapshotTilingSettings::TProto()).IsSuccess());
+        UNIT_ASSERT(fromEmpty.SerializeToJson() == TSnapshotTilingSettings().SerializeToJson());
+        // A value beyond the range of its setting is an error, not a wrap.
+        proto.SetTreeLevelsCount(257);
+        UNIT_ASSERT(!restored.DeserializeFromProto(proto).IsSuccess());
+        proto.SetTreeLevelsCount(settings.TreeLevelsCount);
+        proto.SetCompactionThreads(1ULL << 32);
+        UNIT_ASSERT(!restored.DeserializeFromProto(proto).IsSuccess());
+    }
+
+    Y_UNIT_TEST(PlannerConstructor) {
+        const auto build = [] {
+            return IOptimizerPlannerConstructor::BuildDefault("tiling-s");
+        };
+        NJson::TJsonValue json(NJson::JSON_MAP);
+        json["trigger_height"] = 3;
+        json["task_bytes"] = 128ULL * 1024 * 1024;
+        json["delay_trigger_seconds"] = NJson::TJsonValue(NJson::JSON_NULL);
+        json["node_portions_count_limit"] = 1000;
+        const auto fromJson = build();
+        const auto status = fromJson->DeserializeFromJson(json);
+        UNIT_ASSERT_C(status.IsSuccess(), status.GetErrorMessage());
+        // The planner stores its settings in a message of its own.
+        IOptimizerPlannerConstructor::TProto proto;
+        fromJson->SerializeToProto(proto);
+        UNIT_ASSERT(proto.HasSnapshotTiling() && !proto.HasTiling());
+        UNIT_ASSERT_VALUES_EQUAL(proto.GetSnapshotTiling().GetTriggerHeight(), 3);
+        UNIT_ASSERT_VALUES_EQUAL(proto.GetSnapshotTiling().GetLevelTaskBytes(), 128ULL * 1024 * 1024);
+        UNIT_ASSERT_VALUES_EQUAL(proto.GetNodePortionsCountLimit(), 1000);
+        const auto fromProto = build();
+        UNIT_ASSERT(fromProto->DeserializeFromProto(proto));
+        UNIT_ASSERT(fromProto->IsEqualTo(fromJson));
+        // Settings stored as JSON text in tiling++'s message, the way they were before, still read, the unknown keys
+        // ignored.
+        IOptimizerPlannerConstructor::TProto text;
+        text.SetNodePortionsCountLimit(1000);
+        text.MutableTiling()->SetJson(R"({"trigger_height": 3, "task_bytes": 134217728, "delay_trigger_seconds": null, "no_such_setting": 1})");
+        const auto fromText = build();
+        UNIT_ASSERT(fromText->DeserializeFromProto(text));
+        UNIT_ASSERT(fromText->IsEqualTo(fromJson));
+        // Stored settings that do not pass the validation give way to the defaults instead of failing the tablet.
+        IOptimizerPlannerConstructor::TProto broken;
+        broken.MutableSnapshotTiling()->SetTriggerHeight(1);
+        const auto fromBroken = build();
+        UNIT_ASSERT(fromBroken->DeserializeFromProto(broken));
+        UNIT_ASSERT(fromBroken->IsEqualTo(build()));
     }
 }
 

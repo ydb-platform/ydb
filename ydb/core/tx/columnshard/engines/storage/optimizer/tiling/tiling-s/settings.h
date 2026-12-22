@@ -1,5 +1,7 @@
 #pragma once
 
+#include <ydb/core/protos/flat_scheme_op.pb.h>
+
 #include <ydb/library/conclusion/status.h>
 
 #include <library/cpp/json/writer/json_value.h>
@@ -7,12 +9,14 @@
 #include <util/system/types.h>
 
 #include <optional>
-#include <vector>
 
 namespace NKikimr::NOlap::NStorageOptimizer::NSnapshotTiling {
 
 /// Settings of the tiling-s planner.
 struct TSnapshotTilingSettings {
+    /// The message the settings are stored in.
+    using TProto = NKikimrSchemeOp::TCompactionPlannerConstructorContainer::TSnapshotTilingOptimizer;
+
     /// Portions below this blob size go to the accumulator.
     ui64 AccumulatorPortionSizeLimit = 512ULL * 1024;
     /// Width threshold T: wider than T against the level below stays on the current level.
@@ -67,15 +71,24 @@ struct TSnapshotTilingSettings {
 
     TConclusionStatus Validate() const;
 
-    /// The keys are the field names in snake case; durations end in _seconds: settle_time_seconds, delay_trigger_seconds,
-    /// delay_overload_seconds, stall_retry_seconds; task_bytes and task_portions set the budget of all three task kinds
-    /// at once. The two delays take null for not set; a key that is absent means the default.
+    /// The stored form: every setting, so that a later change of a default leaves the table as it was set up; a delay
+    /// that is not set is stored as zero.
+    void SerializeToProto(TProto& proto) const;
+
+    /// A field that is absent leaves its setting as it is; task_bytes and task_portions set the budget of all three task
+    /// kinds at once, unless a kind has a field of its own. A value beyond the range of its setting is an error. Ends
+    /// with Validate.
+    TConclusionStatus DeserializeFromProto(const TProto& proto);
+
+    /// The stored form as JSON. The keys are the field names of the message in snake case; durations end in _seconds:
+    /// settle_time_seconds, delay_trigger_seconds, delay_overload_seconds, stall_retry_seconds.
     NJson::TJsonValue SerializeToJson() const;
 
-    /// Strict: an unknown key is an error, except the two keys of the planner container itself, node_portions_count_limit
-    /// and weight_kff, which the container reads before it hands the same object down. Ends with Validate. With
-    /// unknownKeys the unknown keys are collected there instead: settings stored by another version are read that way.
-    TConclusionStatus DeserializeFromJson(const NJson::TJsonValue& json, std::vector<TString>* unknownKeys = nullptr);
+    /// The same keys, converted to the message and read from it; the two delays take null, or zero, for not set, and a
+    /// key that is absent means the default. Strict: an unknown key is an error, except the two keys of the planner
+    /// container itself, node_portions_count_limit and weight_kff, which the container reads before it hands the same
+    /// object down. Not strict, unknown keys are ignored: settings that were stored as JSON text are read that way.
+    TConclusionStatus DeserializeFromJson(const NJson::TJsonValue& json, const bool strict = true);
 };
 
 }   // namespace NKikimr::NOlap::NStorageOptimizer::NSnapshotTiling

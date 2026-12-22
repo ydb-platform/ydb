@@ -8,6 +8,7 @@ SRCS(
 PEERDIR(
     contrib/libs/apache/arrow
     library/cpp/json
+    library/cpp/protobuf/json
     ydb/core/base
     ydb/core/formats/arrow
     ydb/core/protos

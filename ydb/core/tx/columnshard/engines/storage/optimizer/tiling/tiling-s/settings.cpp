@@ -2,12 +2,35 @@
 
 #include <ydb/core/tx/columnshard/engines/storage/optimizer/tiling/counters.h>
 
+#include <library/cpp/protobuf/json/json2proto.h>
+#include <library/cpp/protobuf/json/proto2json.h>
 #include <util/string/builder.h>
 
+#include <concepts>
+#include <exception>
 #include <optional>
-#include <type_traits>
+#include <tuple>
 
 namespace NKikimr::NOlap::NStorageOptimizer::NSnapshotTiling {
+
+namespace {
+
+/// A setting takes the value of its field, which is 64 bits wide whatever the setting is; the range is checked before.
+template <std::unsigned_integral T>
+void Assign(T& setting, const ui64 value) {
+    setting = static_cast<T>(value);
+}
+
+void Assign(TDuration& setting, const ui64 seconds) {
+    setting = TDuration::Seconds(seconds);
+}
+
+/// Zero seconds: the delay is not set.
+void Assign(std::optional<TDuration>& setting, const ui64 seconds) {
+    setting = seconds ? std::optional<TDuration>(TDuration::Seconds(seconds)) : std::nullopt;
+}
+
+}   // namespace
 
 TConclusionStatus TSnapshotTilingSettings::Validate() const {
     if (WidthThreshold < 1) {
@@ -64,159 +87,122 @@ TConclusionStatus TSnapshotTilingSettings::Validate() const {
     return TConclusionStatus::Success();
 }
 
-NJson::TJsonValue TSnapshotTilingSettings::SerializeToJson() const {
-    NJson::TJsonValue json(NJson::JSON_MAP);
-    json["accumulator_portion_size_limit"] = AccumulatorPortionSizeLimit;
-    json["width_threshold"] = static_cast<ui64>(WidthThreshold);
-    json["tree_levels_count"] = static_cast<ui64>(TreeLevelsCount);
-    json["trigger_height"] = TriggerHeight;
-    json["overload_height"] = OverloadHeight;
-    json["accumulator_trigger_portions"] = AccumulatorTriggerPortions;
-    json["accumulator_overload_portions"] = AccumulatorOverloadPortions;
-    json["accumulator_task_bytes"] = AccumulatorTaskBytes;
-    json["level_task_bytes"] = LevelTaskBytes;
-    json["snapshot_task_bytes"] = SnapshotTaskBytes;
-    json["accumulator_task_portions"] = AccumulatorTaskPortions;
-    json["level_task_portions"] = LevelTaskPortions;
-    json["snapshot_task_portions"] = SnapshotTaskPortions;
-    json["ideal_sweep_budgets"] = static_cast<ui64>(IdealSweepBudgets);
-    json["portion_expected_size"] = PortionExpectedSize;
-    json["min_task_portions_factor"] = static_cast<ui64>(MinTaskPortionsFactor);
-    json["settle_time_seconds"] = SettleTime.Seconds();
-    // Not set is written as null: an absent key would read back as the default.
-    const auto optionalSeconds = [](const std::optional<TDuration>& value) {
-        return value ? NJson::TJsonValue(value->Seconds()) : NJson::TJsonValue(NJson::JSON_NULL);
+void TSnapshotTilingSettings::SerializeToProto(TProto& proto) const {
+    proto.SetAccumulatorPortionSizeLimit(AccumulatorPortionSizeLimit);
+    proto.SetWidthThreshold(WidthThreshold);
+    proto.SetTreeLevelsCount(TreeLevelsCount);
+    proto.SetTriggerHeight(TriggerHeight);
+    proto.SetOverloadHeight(OverloadHeight);
+    proto.SetAccumulatorTriggerPortions(AccumulatorTriggerPortions);
+    proto.SetAccumulatorOverloadPortions(AccumulatorOverloadPortions);
+    proto.SetAccumulatorTaskBytes(AccumulatorTaskBytes);
+    proto.SetLevelTaskBytes(LevelTaskBytes);
+    proto.SetSnapshotTaskBytes(SnapshotTaskBytes);
+    proto.SetAccumulatorTaskPortions(AccumulatorTaskPortions);
+    proto.SetLevelTaskPortions(LevelTaskPortions);
+    proto.SetSnapshotTaskPortions(SnapshotTaskPortions);
+    proto.SetIdealSweepBudgets(IdealSweepBudgets);
+    proto.SetPortionExpectedSize(PortionExpectedSize);
+    proto.SetMinTaskPortionsFactor(MinTaskPortionsFactor);
+    proto.SetSettleTimeSeconds(SettleTime.Seconds());
+    // Not set is stored as zero: an absent field would read back as the default.
+    proto.SetDelayTriggerSeconds(DelayTrigger ? DelayTrigger->Seconds() : 0);
+    proto.SetDelayOverloadSeconds(DelayOverload ? DelayOverload->Seconds() : 0);
+    proto.SetStallRetrySeconds(StallRetry.Seconds());
+    proto.SetCompactionThreads(CompactionThreads);
+    proto.SetMaxPriorityGap(MaxPriorityGap);
+}
+
+TConclusionStatus TSnapshotTilingSettings::DeserializeFromProto(const TProto& proto) {
+    // A duration is kept in microseconds.
+    const ui64 maxSeconds = Max<ui64>() / 1'000'000;
+    for (const auto& [name, value, max] : std::initializer_list<std::tuple<const char*, ui64, ui64>>{
+             { "width_threshold", proto.GetWidthThreshold(), Max<ui8>() },
+             { "tree_levels_count", proto.GetTreeLevelsCount(), Max<ui8>() },
+             { "ideal_sweep_budgets", proto.GetIdealSweepBudgets(), Max<ui32>() },
+             { "min_task_portions_factor", proto.GetMinTaskPortionsFactor(), Max<ui32>() },
+             { "settle_time_seconds", proto.GetSettleTimeSeconds(), maxSeconds },
+             { "delay_trigger_seconds", proto.GetDelayTriggerSeconds(), maxSeconds },
+             { "delay_overload_seconds", proto.GetDelayOverloadSeconds(), maxSeconds },
+             { "stall_retry_seconds", proto.GetStallRetrySeconds(), maxSeconds },
+             { "compaction_threads", proto.GetCompactionThreads(), Max<ui32>() },
+             { "max_priority_gap", proto.GetMaxPriorityGap(), Max<ui32>() },
+         }) {
+        if (value > max) {
+            return TConclusionStatus::Fail(TStringBuilder() << "tiling-s: " << name << " must not exceed " << max);
+        }
+    }
+    // The shorthands first: a kind with a field of its own takes that one below.
+    if (proto.HasTaskBytes()) {
+        AccumulatorTaskBytes = LevelTaskBytes = SnapshotTaskBytes = proto.GetTaskBytes();
+    }
+    if (proto.HasTaskPortions()) {
+        AccumulatorTaskPortions = LevelTaskPortions = SnapshotTaskPortions = proto.GetTaskPortions();
+    }
+    const auto take = [](const bool has, const ui64 value, auto& setting) {
+        if (has) {
+            Assign(setting, value);
+        }
     };
-    json["delay_trigger_seconds"] = optionalSeconds(DelayTrigger);
-    json["delay_overload_seconds"] = optionalSeconds(DelayOverload);
-    json["stall_retry_seconds"] = StallRetry.Seconds();
-    json["compaction_threads"] = static_cast<ui64>(CompactionThreads);
-    json["max_priority_gap"] = static_cast<ui64>(MaxPriorityGap);
+    take(proto.HasAccumulatorPortionSizeLimit(), proto.GetAccumulatorPortionSizeLimit(), AccumulatorPortionSizeLimit);
+    take(proto.HasWidthThreshold(), proto.GetWidthThreshold(), WidthThreshold);
+    take(proto.HasTreeLevelsCount(), proto.GetTreeLevelsCount(), TreeLevelsCount);
+    take(proto.HasTriggerHeight(), proto.GetTriggerHeight(), TriggerHeight);
+    take(proto.HasOverloadHeight(), proto.GetOverloadHeight(), OverloadHeight);
+    take(proto.HasAccumulatorTriggerPortions(), proto.GetAccumulatorTriggerPortions(), AccumulatorTriggerPortions);
+    take(proto.HasAccumulatorOverloadPortions(), proto.GetAccumulatorOverloadPortions(), AccumulatorOverloadPortions);
+    take(proto.HasAccumulatorTaskBytes(), proto.GetAccumulatorTaskBytes(), AccumulatorTaskBytes);
+    take(proto.HasLevelTaskBytes(), proto.GetLevelTaskBytes(), LevelTaskBytes);
+    take(proto.HasSnapshotTaskBytes(), proto.GetSnapshotTaskBytes(), SnapshotTaskBytes);
+    take(proto.HasAccumulatorTaskPortions(), proto.GetAccumulatorTaskPortions(), AccumulatorTaskPortions);
+    take(proto.HasLevelTaskPortions(), proto.GetLevelTaskPortions(), LevelTaskPortions);
+    take(proto.HasSnapshotTaskPortions(), proto.GetSnapshotTaskPortions(), SnapshotTaskPortions);
+    take(proto.HasIdealSweepBudgets(), proto.GetIdealSweepBudgets(), IdealSweepBudgets);
+    take(proto.HasPortionExpectedSize(), proto.GetPortionExpectedSize(), PortionExpectedSize);
+    take(proto.HasMinTaskPortionsFactor(), proto.GetMinTaskPortionsFactor(), MinTaskPortionsFactor);
+    take(proto.HasSettleTimeSeconds(), proto.GetSettleTimeSeconds(), SettleTime);
+    take(proto.HasDelayTriggerSeconds(), proto.GetDelayTriggerSeconds(), DelayTrigger);
+    take(proto.HasDelayOverloadSeconds(), proto.GetDelayOverloadSeconds(), DelayOverload);
+    take(proto.HasStallRetrySeconds(), proto.GetStallRetrySeconds(), StallRetry);
+    take(proto.HasCompactionThreads(), proto.GetCompactionThreads(), CompactionThreads);
+    take(proto.HasMaxPriorityGap(), proto.GetMaxPriorityGap(), MaxPriorityGap);
+    return Validate();
+}
+
+NJson::TJsonValue TSnapshotTilingSettings::SerializeToJson() const {
+    TProto proto;
+    SerializeToProto(proto);
+    NJson::TJsonValue json;
+    NProtobufJson::Proto2Json(
+        proto, json, NProtobufJson::TProto2JsonConfig().SetFieldNameMode(NProtobufJson::TProto2JsonConfig::FieldNameSnakeCaseDense));
     return json;
 }
 
-TConclusionStatus TSnapshotTilingSettings::DeserializeFromJson(const NJson::TJsonValue& json, std::vector<TString>* unknownKeys) {
+TConclusionStatus TSnapshotTilingSettings::DeserializeFromJson(const NJson::TJsonValue& json, const bool strict) {
     if (!json.IsMap()) {
         return TConclusionStatus::Fail("tiling-s: FEATURES must be a JSON object");
     }
-    const auto readUnsigned = [](const TString& name, const NJson::TJsonValue& value, const ui64 max, auto& field) {
-        if (!value.IsUInteger()) {
-            return TConclusionStatus::Fail(TStringBuilder() << "tiling-s: " << name << " must be an unsigned integer");
-        }
-        const ui64 parsed = value.GetUInteger();
-        if (parsed > max) {
-            return TConclusionStatus::Fail(TStringBuilder() << "tiling-s: " << name << " must not exceed " << max);
-        }
-        field = static_cast<std::remove_reference_t<decltype(field)>>(parsed);
-        return TConclusionStatus::Success();
-    };
-    // The shorthands task_bytes and task_portions set every kind that no key of its own sets, whatever the key order.
-    std::optional<ui64> taskBytes;
-    std::optional<ui64> taskPortions;
-    bool accumulatorBytesSet = false, levelBytesSet = false, snapshotBytesSet = false;
-    bool accumulatorPortionsSet = false, levelPortionsSet = false, snapshotPortionsSet = false;
-    for (const auto& [name, value] : json.GetMapSafe()) {
-        TConclusionStatus status = TConclusionStatus::Success();
-        if (name == "accumulator_portion_size_limit") {
-            status = readUnsigned(name, value, Max<ui64>(), AccumulatorPortionSizeLimit);
-        } else if (name == "width_threshold") {
-            status = readUnsigned(name, value, Max<ui8>(), WidthThreshold);
-        } else if (name == "tree_levels_count") {
-            status = readUnsigned(name, value, Max<ui8>(), TreeLevelsCount);
-        } else if (name == "trigger_height") {
-            status = readUnsigned(name, value, Max<ui64>(), TriggerHeight);
-        } else if (name == "overload_height") {
-            status = readUnsigned(name, value, Max<ui64>(), OverloadHeight);
-        } else if (name == "accumulator_trigger_portions") {
-            status = readUnsigned(name, value, Max<ui64>(), AccumulatorTriggerPortions);
-        } else if (name == "accumulator_overload_portions") {
-            status = readUnsigned(name, value, Max<ui64>(), AccumulatorOverloadPortions);
-        } else if (name == "task_bytes") {
-            status = readUnsigned(name, value, Max<ui64>(), taskBytes.emplace());
-        } else if (name == "task_portions") {
-            status = readUnsigned(name, value, Max<ui64>(), taskPortions.emplace());
-        } else if (name == "accumulator_task_bytes") {
-            status = readUnsigned(name, value, Max<ui64>(), AccumulatorTaskBytes);
-            accumulatorBytesSet = true;
-        } else if (name == "level_task_bytes") {
-            status = readUnsigned(name, value, Max<ui64>(), LevelTaskBytes);
-            levelBytesSet = true;
-        } else if (name == "snapshot_task_bytes") {
-            status = readUnsigned(name, value, Max<ui64>(), SnapshotTaskBytes);
-            snapshotBytesSet = true;
-        } else if (name == "accumulator_task_portions") {
-            status = readUnsigned(name, value, Max<ui64>(), AccumulatorTaskPortions);
-            accumulatorPortionsSet = true;
-        } else if (name == "level_task_portions") {
-            status = readUnsigned(name, value, Max<ui64>(), LevelTaskPortions);
-            levelPortionsSet = true;
-        } else if (name == "snapshot_task_portions") {
-            status = readUnsigned(name, value, Max<ui64>(), SnapshotTaskPortions);
-            snapshotPortionsSet = true;
-        } else if (name == "ideal_sweep_budgets") {
-            status = readUnsigned(name, value, Max<ui32>(), IdealSweepBudgets);
-        } else if (name == "portion_expected_size") {
-            status = readUnsigned(name, value, Max<ui64>(), PortionExpectedSize);
-        } else if (name == "min_task_portions_factor") {
-            status = readUnsigned(name, value, Max<ui32>(), MinTaskPortionsFactor);
-        } else if (name == "settle_time_seconds") {
-            ui64 seconds = 0;
-            status = readUnsigned(name, value, Max<ui64>() / 1'000'000, seconds);
-            if (status.IsSuccess()) {
-                SettleTime = TDuration::Seconds(seconds);
-            }
-        } else if (name == "delay_trigger_seconds" || name == "delay_overload_seconds") {
-            auto& delay = name == "delay_trigger_seconds" ? DelayTrigger : DelayOverload;
-            ui64 seconds = 0;
-            if (value.IsNull()) {
-                delay.reset();
-            } else if (status = readUnsigned(name, value, Max<ui64>() / 1'000'000, seconds); status.IsSuccess()) {
-                delay = TDuration::Seconds(seconds);
-            }
-        } else if (name == "stall_retry_seconds") {
-            ui64 seconds = 0;
-            status = readUnsigned(name, value, Max<ui64>() / 1'000'000, seconds);
-            if (status.IsSuccess()) {
-                StallRetry = TDuration::Seconds(seconds);
-            }
-        } else if (name == "compaction_threads") {
-            status = readUnsigned(name, value, Max<ui32>(), CompactionThreads);
-        } else if (name == "max_priority_gap") {
-            status = readUnsigned(name, value, Max<ui32>(), MaxPriorityGap);
-        } else if (name == "node_portions_count_limit" || name == "weight_kff") {
-            // The planner container's own keys (IOptimizerPlannerConstructor::DeserializeFromJson).
-        } else if (unknownKeys) {
-            unknownKeys->push_back(name);
-        } else {
-            return TConclusionStatus::Fail(TStringBuilder() << "tiling-s: unknown setting " << name);
-        }
-        if (status.IsFail()) {
-            return status;
-        }
+    // The planner container's own keys (IOptimizerPlannerConstructor::DeserializeFromJson).
+    NJson::TJsonValue settings = json;
+    settings.EraseValue("node_portions_count_limit");
+    settings.EraseValue("weight_kff");
+    TProto proto;
+    try {
+        NProtobufJson::Json2Proto(settings, proto,
+            NProtobufJson::TJson2ProtoConfig()
+                .SetFieldNameMode(NProtobufJson::TJson2ProtoConfig::FieldNameSnakeCaseDense)
+                .SetAllowUnknownFields(!strict));
+    } catch (const std::exception& e) {
+        return TConclusionStatus::Fail(TStringBuilder() << "tiling-s: " << e.what());
     }
-    if (taskBytes) {
-        if (!accumulatorBytesSet) {
-            AccumulatorTaskBytes = *taskBytes;
-        }
-        if (!levelBytesSet) {
-            LevelTaskBytes = *taskBytes;
-        }
-        if (!snapshotBytesSet) {
-            SnapshotTaskBytes = *taskBytes;
-        }
+    // The converter takes null for an absent key, which would leave a delay at its default.
+    if (json["delay_trigger_seconds"].IsNull()) {
+        proto.SetDelayTriggerSeconds(0);
     }
-    if (taskPortions) {
-        if (!accumulatorPortionsSet) {
-            AccumulatorTaskPortions = *taskPortions;
-        }
-        if (!levelPortionsSet) {
-            LevelTaskPortions = *taskPortions;
-        }
-        if (!snapshotPortionsSet) {
-            SnapshotTaskPortions = *taskPortions;
-        }
+    if (json["delay_overload_seconds"].IsNull()) {
+        proto.SetDelayOverloadSeconds(0);
     }
-    return Validate();
+    return DeserializeFromProto(proto);
 }
 
 }   // namespace NKikimr::NOlap::NStorageOptimizer::NSnapshotTiling

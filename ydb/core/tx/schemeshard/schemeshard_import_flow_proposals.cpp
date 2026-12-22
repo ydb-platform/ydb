@@ -126,7 +126,7 @@ bool CheckIndexMaterializationCompatible(
     }
 
     const TString indexPrefix = TStringBuilder() << indexDesc.GetName() << "/";
-    for (const auto& [metadata, scheme] : item.MaterializedIndexes) {
+    for (const auto& [metadata, scheme, tableMetadata, checksumIssue] : item.MaterializedIndexes) {
         if (!metadata.ImplTablePrefix.StartsWith(indexPrefix)) {
             continue;
         }
@@ -152,10 +152,17 @@ bool CheckIndexMaterializationCompatible(
         google::protobuf::util::MessageDifferencer diff;
         // TypeId is redundant with Type, and the backup scheme is parsed without it.
         diff.IgnoreField(NKikimrSchemeOp::TColumnDescription::descriptor()->FindFieldByName("TypeId"));
-        if (!std::equal(backupDesc.GetColumns().begin(), backupDesc.GetColumns().end(),
-                expectedIt->second.GetColumns().begin(), [&](const auto& a, const auto& b) { return diff.Compare(a, b); }) ||
-            !std::equal(backupDesc.GetKeyColumnNames().begin(), backupDesc.GetKeyColumnNames().end(),
-                expectedIt->second.GetKeyColumnNames().begin())) {
+        if (!std::equal(
+                backupDesc.GetColumns().begin(), backupDesc.GetColumns().end(),
+                expectedIt->second.GetColumns().begin(), expectedIt->second.GetColumns().end(),
+                [&](const auto& a, const auto& b) {
+                    return diff.Compare(a, b);
+                })
+            || !std::equal(
+                backupDesc.GetKeyColumnNames().begin(), backupDesc.GetKeyColumnNames().end(),
+                expectedIt->second.GetKeyColumnNames().begin(),
+                expectedIt->second.GetKeyColumnNames().end()))
+        {
             error = TStringBuilder() << "materialized index '" << indexDesc.GetName()
                 << "' has a scheme incompatible with this database";
             return false;
@@ -295,7 +302,9 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> CreateTablePropose(
                     materializedIndexes.insert(childPath.substr(start, end == TString::npos ? end : end - start));
                 }
             } else {
-                for (const auto& [metadata, scheme] : item.MaterializedIndexes) {
+                for (const auto& [metadata, scheme, tableMetadata, checksumIssue] :
+                     item.MaterializedIndexes)
+                {
                     auto pos = metadata.ImplTablePrefix.find('/');
                     materializedIndexes.insert(pos == TStringBuf::npos ? metadata.ImplTablePrefix : metadata.ImplTablePrefix.substr(0, pos));
                 }
@@ -548,12 +557,12 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> RestoreTableDataPropose(
         metadata = &importInfo.Items[item.ParentIdx].Metadata;
     }
 
-    if (!metadata->HasVersion() || metadata->GetVersion() > 0) {
-        task.SetValidateChecksums(!importInfo.GetSkipChecksumValidation());
+    if (importInfo.ShouldValidateFileChecksum(*metadata)) {
+        task.SetValidateChecksums(true);
     }
 
-    if (item.ParentIdx == Max<ui32>() && importInfo.ShouldValidateTableChecksum()) {
-        if (const auto& checksum = metadata->GetTableChecksum(); checksum && !checksum->Error) {
+    if (importInfo.ShouldValidateTableChecksum()) {
+        if (const auto& checksum = item.Metadata.GetTableChecksum(); checksum && !checksum->Error) {
             task.SetTableChecksumAlgorithm(checksum->Algorithm);
         }
     }

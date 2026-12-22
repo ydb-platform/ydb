@@ -1844,6 +1844,17 @@ ui64 TStorage::GetLastOffset() const {
     return FirstOffset + Messages.size();
 }
 
+static ui64 SaturatedDiff(ui64 a, ui64 b) {
+    return a >= b ? a - b : 0;
+}
+
+ui64 GetMessageCountInQueue(const TStorage& storage, ui64 partitionEndOffset) {
+    const auto& metrics = storage.GetMetrics();
+    ui64 uncommited = SaturatedDiff(metrics.InflightMessageCount, metrics.CommittedMessageCount);
+    ui64 unreaded = SaturatedDiff(partitionEndOffset, storage.GetLastOffset());
+    return uncommited + unreaded;
+}
+
 ui64 TStorage::GetFirstUncommittedOffset() const {
     if (SlowMessages.empty()) {
         return FirstUncommittedOffset;

@@ -3,7 +3,7 @@
 """
 Integration tests for Parquet min/max predicate pushdown in S3 Federated Query.
 
-Tests cover UUID equality, a missing UUID value, and BETWEEN predicates.
+Tests cover timestamp and UUID predicates.
 """
 
 import struct
@@ -58,6 +58,57 @@ class TestS3ParquetPushdown:
             source_ops.extend(op for op in node.get("Operators", []) if op.get("SourceType") == "s3")
         assert len(source_ops) == 1, plan
         return source_ops[0]
+
+    @pytest.mark.parametrize(
+        "predicate, pushed_columns",
+        [
+            pytest.param('COALESCE(ts != Timestamp("2024-06-14T00:00:00Z"), false)', ("ts",), id="timestamp_ne"),
+            pytest.param('COALESCE(Timestamp("2024-06-14T00:00:00Z") != ts, false)', ("ts",), id="reversed_ne"),
+            pytest.param(
+                'NOT (id1 = Uuid("00000000-0000-4000-8000-000000000001") '
+                'AND id2 = Uuid("00000000-0000-4000-8000-000000000002"))',
+                ("id1", "id2"),
+                id="not_and",
+            ),
+            pytest.param(
+                'id1 = Uuid("00000000-0000-4000-8000-000000000003") '
+                'AND COALESCE(ts != Timestamp("2024-06-14T00:00:00Z"), false)',
+                ("ts",),
+                id="partial",
+            ),
+        ],
+    )
+    def test_s3_push_down_parquet_mixed_row_group(self, s3, client, unique_prefix, predicate, pushed_columns):
+        def ids(first, second):
+            values = [self._yql_uuid_bytes(f"00000000-0000-4000-8000-{i:012d}") for i in (first, second)]
+            return pa.array(values, type=pa.binary(length=16))
+
+        table = pa.table(
+            {
+                "n": pa.array([1, 2], type=pa.int32()),
+                "ts": pa.array([1_718_323_200_000, 1_718_409_600_000], type=pa.timestamp(unit="ms")),
+                "id1": ids(first=1, second=3),
+                "id2": ids(first=2, second=4),
+            }
+        )
+        filename = "mixed_row_group.parquet"
+        conn = self.setup_s3_and_connection(s3, client, unique_prefix, filename, table)
+        for enabled in (False, True):
+            uuid_enabled = enabled and "id1" in pushed_columns
+            sql = f'''
+                PRAGMA s3.UsePredicatePushdown = "{str(enabled).lower()}";
+                PRAGMA s3.UseUuidPredicatePushdown = "{str(uuid_enabled).lower()}";
+                SELECT n
+                FROM `{conn}`.`/{filename}`
+                WITH (FORMAT="parquet", SCHEMA=(n Int32 NOT NULL, ts Timestamp, id1 Uuid NOT NULL, id2 Uuid NOT NULL))
+                WHERE {predicate};
+                '''
+            source = self._explain_s3_source(client, sql)
+            for name in ("ts", "id1", "id2"):
+                assert (name in source.get("Filter", "")) == (enabled and name in pushed_columns), source
+
+            rows = client.execute(sql).result_set().rows
+            assert [row[0] for row in rows] == [2], sql
 
     # =========================================================================
     # UUID pushdown tests

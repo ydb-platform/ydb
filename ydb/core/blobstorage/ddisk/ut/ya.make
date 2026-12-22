@@ -22,6 +22,7 @@ SRCS(
     ddisk_sync_ut.cpp
     integrity_manager_ut.cpp
     persistent_buffer_mon_ut.cpp
+    persistent_buffer_restore_ut.cpp
     persistent_buffer_barriers_manager_ut.cpp
     persistent_buffer_space_allocator_ut.cpp
     tablet_stats_ut.cpp

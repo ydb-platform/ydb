@@ -169,6 +169,7 @@ namespace NKikimr::NBlobDepot {
             : std::nullopt;
 
         IsConnected = true; // outstanding queries can now receive replies from this tablet pipe
+        BlocksManager.OnConnect();
 #ifndef KIKIMR_DISABLE_S3_OPS
         if (S3BackendSettings) {
             InitS3(msg.GetName());

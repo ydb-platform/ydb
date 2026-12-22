@@ -1115,6 +1115,7 @@ void TKqpNewRBOTransformer::InitializeRBOOptimizationStages() {
     logicalStage_II_Rules.emplace_back(std::make_unique<TPushFilterThroughAggregateRule>());
     logicalStage_II_Rules.emplace_back(std::make_unique<TPushFilterThroughUnionAllRule>());
     logicalStage_II_Rules.emplace_back(std::make_unique<TEliminateLeftJoinRule>());
+    logicalStage_II_Rules.emplace_back(std::make_unique<TEliminateDuplicateSortKeysRule>());
     logicalStage_II_Rules.emplace_back(std::make_unique<TPushLimitIntoSortRule>());
     logicalStage_II_Rules.emplace_back(std::make_unique<TPushTopSortThroughUnionAllRule>());
     // FIXME: Supply temporary equality keys before CBO and physical join selection.
@@ -1186,6 +1187,8 @@ void TKqpNewRBOTransformer::InitializeRBOOptimizationStages() {
 
     // Index lookup join has a different representation from regular join, so we need a special rewrite rule.
     TVector<std::unique_ptr<IRule>> physicalJoinRules;
+    // Late inlining can merge sort keys, for example two aliases of the same aggregate.
+    physicalJoinRules.emplace_back(std::make_unique<TEliminateDuplicateSortKeysRule>());
     physicalJoinRules.emplace_back(std::make_unique<TRewriteJoinToIndexLookupJoinRule>());
     RBO.AddStage(std::make_unique<TRuleBasedStage>("Physical rewrites II", std::move(physicalJoinRules)));
 

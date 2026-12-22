@@ -70,6 +70,23 @@ void CheckMapPullup(const TString& kind, bool fromLeft, EMapUse use, bool expect
 } // namespace
 
 Y_UNIT_TEST_SUITE(KqpRboRuleMatching) {
+    Y_UNIT_TEST(RepeatedSortKeysKeepTheFirstOrder) {
+        TIdTestContext f;
+        const auto a = f.Id(), b = f.Id();
+        TSortIUs order{{a, {false, true}}, {b, {true, false}}, {a, {true, false}}};
+        TIntrusivePtr<IOperator> input = MakeIntrusive<TOpSort>(f.Read({a, b}), f.Pos, std::move(order));
+        TEliminateDuplicateSortKeysRule rule;
+        UNIT_ASSERT(rule.QuickMatch(input));
+        UNIT_ASSERT(rule.MatchAndApply(input, f.RboCtx, f.Props));
+        const auto& keys = CastOperator<TOpSort>(*input).GetSortElements().Items();
+        UNIT_ASSERT_VALUES_EQUAL(keys.size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(keys[0].first, a);
+        UNIT_ASSERT(!keys[0].second.Ascending && keys[0].second.NullsFirst);
+        UNIT_ASSERT_VALUES_EQUAL(keys[1].first, b);
+        UNIT_ASSERT(keys[1].second.Ascending && !keys[1].second.NullsFirst);
+        UNIT_ASSERT(!rule.MatchAndApply(input, f.RboCtx, f.Props));
+    }
+
     Y_UNIT_TEST(FuseFiltersRevisitsTheReplacement) {
         TIdTestContext f;
         const auto a = f.Id(), b = f.Id(), c = f.Id();

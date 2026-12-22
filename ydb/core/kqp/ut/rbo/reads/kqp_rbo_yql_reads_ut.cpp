@@ -1649,6 +1649,14 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
             {"select a, b from `/Root/t` where c > 3 order by a desc, b desc limit 2", "[[2;2];[1;2]]", true, false, true},
             {"select a, b from `/Root/t` order by a desc, b desc", "[[2;2];[2;1];[1;2];[1;1];[0;9]]", true, false, true},
             {"select a, b from `/Root/t` where a = 1 order by b desc limit 1", "[[1;2]]", true, true, true},
+            // Repeated keys keep the first direction and leave distinct tie-breakers in place.
+            {"select a, b from `/Root/t` order by c, c", "[[0;9];[2;1];[2;2];[1;2];[1;1]]", false, false},
+            {"select a, b from `/Root/t` order by b desc, b, a limit 3", "[[0;9];[1;2];[2;2]]", false, false},
+            {"select a, b from `/Root/t` order by a desc, b desc, a limit 2", "[[2;2];[2;1]]", true, true, true},
+            // Inlining can bind different aliases to the same column or aggregate result.
+            {"select a as x, a as y, b as z from `/Root/t` order by x, y desc, z limit 2", "[[0;0;9];[1;1;1]]", true, true},
+            {"select b, count(*) as x, count(*) as y from `/Root/t` group by b order by x, y desc, b limit 2",
+                "[[9;1u;1u];[1;2u;2u]]", false, false},
             // The sort stays for keys out of the key order, for a computed key and for keys in both directions.
             {"select a, b from `/Root/t` where c > 3 order by c limit 2", "[[2;2];[1;2]]", false, false},
             {"select a + b as s from `/Root/t` where c > 3 order by s limit 2", "[[2];[3]]", false, false},
@@ -1658,6 +1666,7 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         auto querySession = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
         for (const auto& testCase : cases) {
             const TString query = "PRAGMA YqlSelect = 'force'; " + testCase.Query + ";";
+            const auto before = GetNewRBOCompileCounters(kikimr);
             auto explain = querySession.ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx(),
                 NYdb::NQuery::TExecuteQuerySettings().ExecMode(NQuery::EExecMode::Explain)).ExtractValueSync();
             UNIT_ASSERT_C(explain.IsSuccess(), query << ": " << explain.GetIssues().ToString());
@@ -1676,6 +1685,9 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
 
             auto result = querySession.ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx()).ExtractValueSync();
             UNIT_ASSERT_C(result.IsSuccess(), query << ": " << result.GetIssues().ToString());
+            const auto after = GetNewRBOCompileCounters(kikimr);
+            UNIT_ASSERT_C(after.first > before.first, query);
+            UNIT_ASSERT_VALUES_EQUAL_C(after.second, before.second, query);
             CompareYson(testCase.Expected, FormatResultSetYson(result.GetResultSet(0)));
         }
 
@@ -1733,6 +1745,7 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
             {"select a, b from `/Root/n` order by a desc, b desc limit 3", "[[[2];#];[[1];[2]];[[0];[1]]]"},
             {"select a, b from `/Root/n` order by a, b", "[[#;#];[#;[1]];[[0];#];[[0];[1]];[[1];[2]];[[2];#]]"},
             {"select a, b from `/Root/n` order by a, b limit 3", "[[#;#];[#;[1]];[[0];#]]"},
+            {"select a, b from `/Root/n` order by a, a desc, b limit 3", "[[#;#];[#;[1]];[[0];#]]"},
             // The second key column after a point of the first one, which can be NULL as well.
             {"select b from `/Root/n` where a = 0 order by b desc", "[[[1]];[#]]"},
             {"select b from `/Root/n` where a is null order by b desc", "[[[1]];[#]]"},

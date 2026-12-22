@@ -34,6 +34,7 @@ public:
         const auto token = context->client_metadata().find("x-ydb-auth-ticket");
         if (token != context->client_metadata().end() && token->second == "restore-user@builtin"
             && query.Contains("CREATE EXTERNAL DATA SOURCE IF NOT EXISTS `" + ExpectedPath + "`")
+            && query.Contains("DATABASE_NAME = '/Remote'")
             && query.Contains(ExpectedSetting + " = '" + ExpectedSecret + "'"))
         {
             ++CreateRequests;
@@ -52,7 +53,9 @@ public:
     }
 };
 
-void CheckRestore(const TString& root, bool schemaSecret, Ydb::StatusIds::StatusCode createStatus, bool malformedQuery = false) {
+void CheckRestore(const TString& root, bool schemaSecret, Ydb::StatusIds::StatusCode createStatus, bool malformedQuery = false,
+    const TString& database = "/Old")
+{
     NTesting::InitPortManagerFromEnv();
     const auto port = NTesting::GetFreePort();
     const TString endpoint = TStringBuilder() << "127.0.0.1:" << port;
@@ -73,10 +76,10 @@ void CheckRestore(const TString& root, bool schemaSecret, Ydb::StatusIds::Status
     const auto path = TFsPath(dump.Name()).Child("source");
     path.MkDirs();
     TFileOutput(path.Child(NFiles::CreateExternalDataSource().FileName)).Write(TStringBuilder()
-        << "-- database: \"/Old\"\n"
+        << "-- database: \"" << database << "\"\n"
         << (malformedQuery ? "CREATE EXTERNAL TABLE" : "CREATE EXTERNAL DATA SOURCE")
         << " IF NOT EXISTS `source`\nWITH (\n"
-        << "  SOURCE_TYPE = 'Ydb',\n  LOCATION = 'localhost:2135',\n"
+        << "  SOURCE_TYPE = 'Ydb',\n  LOCATION = 'localhost:2135',\n  DATABASE_NAME = '/Remote',\n"
         << "  AUTH_METHOD = 'IAM',\n  SERVICE_ACCOUNT_ID = 'service-account',\n"
         << "  RESOURCE_ID = 'resource',\n  " << query.ExpectedSetting << " = '"
         << (schemaSecret ? "/Old/secrets/token" : "token") << "'\n);\n");
@@ -109,6 +112,10 @@ Y_UNIT_TEST_SUITE(RestoreExternalDataSource) {
 
     Y_UNIT_TEST(MalformedCreateQueryIsRejectedBeforeExecution) {
         CheckRestore("/New", true, Ydb::StatusIds::SUCCESS, true);
+    }
+
+    Y_UNIT_TEST(LegacyDumpWithoutDatabaseKeepsInitialTokenPath) {
+        CheckRestore("/Old", true, Ydb::StatusIds::SUCCESS, false, "");
     }
 
     Y_UNIT_TEST(SecretValidationErrorsArePropagated) {

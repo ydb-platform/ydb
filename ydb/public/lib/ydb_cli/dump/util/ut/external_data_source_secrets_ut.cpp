@@ -16,6 +16,7 @@ CREATE EXTERNAL DATA SOURCE IF NOT EXISTS `source`
 WITH (
   SOURCE_TYPE = 'Ydb',
   LOCATION = 'localhost:2135',
+  DATABASE_NAME = '/Remote',
   AUTH_METHOD = 'IAM',
   INITIAL_TOKEN_SECRET_PATH = '/Old/secrets/token',
   SERVICE_ACCOUNT_ID = 'service-account',
@@ -46,6 +47,7 @@ CREATE EXTERNAL DATA SOURCE IF NOT EXISTS `source`
 WITH (
   SOURCE_TYPE = 'Ydb',
   LOCATION = 'localhost:2135',
+  DATABASE_NAME = '/Remote',
   AUTH_METHOD = 'IAM',
   SERVICE_ACCOUNT_ID = 'service-account',
   RESOURCE_ID = 'resource',

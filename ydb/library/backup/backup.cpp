@@ -1133,7 +1133,16 @@ void BackupExternalDataSource(TDriver driver, const TString& db, const TString& 
     NTable::TTableClient client(driver);
     VerifyStatusOrSkip(NDump::DescribeExternalDataSource(client, dbPath, description), "error describing external data source");
     CanonizeForBackup(description);
-    const auto creationQuery = NDump::BuildCreateExternalDataSourceQuery(description, db);
+    // Absolute dump sources can omit the database in TDumpSettings. Preserve
+    // the source database in SQL without changing traversal or exclusions.
+    TString database = db;
+    if (database.empty()) {
+        const auto driverDatabase = NConsoleClient::NormalizePath(TString(driver.GetConfig().GetDatabase()));
+        if (driverDatabase.StartsWith('/') && dbPath.StartsWith(driverDatabase + "/")) {
+            database = driverDatabase;
+        }
+    }
+    const auto creationQuery = NDump::BuildCreateExternalDataSourceQuery(description, database);
 
     WriteCreationQueryToFile(creationQuery, fsBackupFolder, NDump::NFiles::CreateExternalDataSource());
     BackupPermissions(driver, dbPath, fsBackupFolder);

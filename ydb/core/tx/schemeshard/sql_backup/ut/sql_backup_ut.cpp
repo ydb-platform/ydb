@@ -44,6 +44,7 @@ Y_UNIT_TEST_SUITE(TSqlBackupProvider) {
             source.SetName("source");
             source.SetSourceType("Ydb");
             source.SetLocation("localhost:2135");
+            (*source.MutableProperties()->MutableProperties())["database_name"] = "/Remote";
             auto& iam = *source.MutableAuth()->MutableIam();
             iam.SetServiceAccountId("service-account");
             iam.SetResourceId("resource");
@@ -61,6 +62,7 @@ Y_UNIT_TEST_SUITE(TSqlBackupProvider) {
             NYql::TIssues issues;
             UNIT_ASSERT_C(provider->RewriteCreateQuery(query, "/New", "/New/source", issues), issues.ToString());
             UNIT_ASSERT_STRING_CONTAINS(query, "CREATE EXTERNAL DATA SOURCE IF NOT EXISTS `/New/source`");
+            UNIT_ASSERT_STRING_CONTAINS(query, "DATABASE_NAME = '/Remote'");
             if (schemaSecret) {
                 UNIT_ASSERT_STRING_CONTAINS(query, "INITIAL_TOKEN_SECRET_PATH = '/New/secrets/token'");
                 UNIT_ASSERT(!query.Contains("/Old/secrets/token"));

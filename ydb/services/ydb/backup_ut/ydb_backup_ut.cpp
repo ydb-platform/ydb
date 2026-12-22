@@ -3594,6 +3594,45 @@ Y_UNIT_TEST_SUITE(BackupRestore) {
         );
     }
 
+    Y_UNIT_TEST(RestoreInitialTokenWithImplicitDumpDatabase) {
+        NKikimrConfig::TAppConfig config;
+        config.MutableQueryServiceConfig()->AddAvailableExternalDataSources("Ydb");
+        TKikimrWithGrpcAndRootSchema server(config);
+        server.GetRuntime()->GetAppData().FeatureFlags.SetEnableExternalDataSources(true);
+        server.GetRuntime()->GetAppData().FeatureFlags.SetEnableSchemaSecrets(true);
+        auto driver = TDriver(TDriverConfig().SetEndpoint(Sprintf("localhost:%u", server.GetPort())).SetDatabase("/Root"));
+        NQuery::TQueryClient queryClient(driver);
+        auto session = queryClient.GetSession().ExtractValueSync().GetSession();
+        ExecuteQuery(session, "CREATE SECRET `token` WITH (value = 'secret');", true);
+        ExecuteQuery(session, R"(
+            CREATE EXTERNAL DATA SOURCE `/Root/source` WITH (
+                SOURCE_TYPE = 'Ydb',
+                LOCATION = 'localhost:2135',
+                DATABASE_NAME = '/Remote',
+                AUTH_METHOD = 'IAM',
+                SERVICE_ACCOUNT_ID = 'service-account',
+                RESOURCE_ID = 'resource',
+                INITIAL_TOKEN_SECRET_PATH = '/Root/token'
+            );
+        )", true);
+
+        TTempDir dump;
+        NDump::TClient client(driver);
+        const auto saved = client.Dump("/Root", dump.Path(), NDump::TDumpSettings().SchemaOnly(true));
+        UNIT_ASSERT_C(saved.IsSuccess(), saved.GetIssues().ToString());
+
+        TSchemeClient scheme(driver);
+        const auto directory = scheme.MakeDirectory("/Root/New").ExtractValueSync();
+        UNIT_ASSERT_C(directory.IsSuccess(), directory.GetIssues().ToString());
+        ExecuteQuery(session, "CREATE SECRET `/Root/New/token` WITH (value = 'new');", true);
+        const auto restored = client.Restore(dump.Path(), "/Root/New", NDump::TRestoreSettings().RestoreACL(false));
+        UNIT_ASSERT_C(restored.IsSuccess(), restored.GetIssues().ToString());
+        TTableClient tableClient(driver);
+        auto tableSession = tableClient.CreateSession().ExtractValueSync().GetSession();
+        const auto description = DescribeExternalDataSource(tableSession, "/Root/New/source");
+        UNIT_ASSERT_VALUES_EQUAL(description.properties().at("INITIAL_TOKEN_SECRET_PATH"), "/Root/New/token");
+    }
+
     Y_UNIT_TEST_TWIN(RestoreExternalDataSourceWithoutSecret, UseSchemeSecret) {
         NKikimrConfig::TAppConfig config;
         config.MutableFeatureFlags()->SetDisableOldSecretCreation(false);

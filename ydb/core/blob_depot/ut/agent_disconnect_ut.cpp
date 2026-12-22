@@ -1087,6 +1087,49 @@ Y_UNIT_TEST_SUITE(BlobDepotAgentDisconnect) {
         UNIT_ASSERT(!canContinue(nullptr));
     }
 
+    Y_UNIT_TEST(DiscoverFindsNewerBlobWhenCandidateIsCollected) {
+        TTestEnv env(TLocalMode{});
+        const auto agentId = env.StartAgent();
+        const auto edge = env.Runtime.AllocateEdgeActor();
+        const auto otherAgent = env.Connect(1);
+        const TString data = "test-data";
+        const TLogoBlobID candidate(12345, 1, 1, 0, data.size(), 0);
+        const TLogoBlobID newer(12345, 1, 2, 0, data.size(), 0);
+        const auto put = [&](const TLogoBlobID& id) {
+            env.Runtime.SendAsync(new IEventHandle(agentId, edge, new TEvBlobStorage::TEvPut(id, data, TInstant::Max())));
+            const auto result = env.Runtime.GrabEdgeEventRethrow<TEvBlobStorage::TEvPutResult>(edge, TDuration::Seconds(1));
+            UNIT_ASSERT(result);
+            UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->Status, NKikimrProto::OK, result->Get()->ErrorReason);
+        };
+        put(candidate);
+
+        TBlockEvents<TEvBlobStorage::TEvGetResult> reads(env.Runtime, [&](const auto& ev) {
+            return ev->Recipient == agentId;
+        });
+        env.Runtime.SendAsync(new IEventHandle(agentId, edge,
+            new TEvBlobStorage::TEvDiscover(12345, 1, true, true, TInstant::Max(), 0, false)));
+        env.Runtime.WaitFor("Discover physical read", [&] { return !reads.empty(); }, TDuration::Seconds(1));
+
+        // The leader writes the next log entry and collects the previous one while a follower is reading it.
+        put(newer);
+        env.CollectGarbage(otherAgent, candidate.Step(), false);
+        for (auto& ev : reads) {
+            auto& msg = *ev->Get();
+            for (ui32 i = 0; i < msg.ResponseSz; ++i) {
+                msg.Responses[i].Status = NKikimrProto::NODATA;
+                msg.Responses[i].Buffer = {};
+            }
+        }
+        reads.Stop().Unblock();
+
+        const auto result = env.Runtime.GrabEdgeEventRethrow<TEvBlobStorage::TEvDiscoverResult>(edge,
+            TDuration::Seconds(1));
+        UNIT_ASSERT_C(result, "Discover did not finish after its candidate was collected");
+        UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->Status, NKikimrProto::OK, result->Get()->ErrorReason);
+        UNIT_ASSERT_VALUES_EQUAL(result->Get()->Id, newer);
+        UNIT_ASSERT_VALUES_EQUAL(result->Get()->Buffer, data);
+    }
+
     Y_UNIT_TEST(GetPhysicalReadCompletesAfterDisconnect) {
         CheckGetCompletesAfterDisconnect(false);
     }

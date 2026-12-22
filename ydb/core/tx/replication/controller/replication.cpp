@@ -401,6 +401,7 @@ public:
         TLagProvider::RemoveLag(it->second, id);
         LateTargets.erase(id);
         HeldTargets.erase(id);
+        SyncDoneTargets.erase(id);
         Targets.erase(it);
         NotifyLagChanged(previousLag);
     }

@@ -551,7 +551,9 @@ public:
                 SequenceColumns.push_back({
                     .ColumnIdx = i,
                     .SequencePath = column.default_from_sequence(),
-                    .BitReverse = column.bit_reverse_sequence_value(),
+                    // __ydb_row_id is never created by the user and it's always bitreverse
+                    .BitReverse = column.bit_reverse_sequence_value()
+                        || column.GetColumnName() == NKikimr::NTableIndex::NFulltext::RowIdColumn,
                 });
             }
         }

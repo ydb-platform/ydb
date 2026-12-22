@@ -1989,8 +1989,10 @@ Y_UNIT_TEST_SUITE(TSchemeShardMoveTest) {
                            {NLs::IsTable, NLs::IndexesCount(2)});
 
         auto preMoveDomainDesc = DescribePath(runtime, "/MyRoot");
-        // Wait until temporary index build tablets are actually deleted
-        const ui64 expectedDomainShards = 4;
+        // Wait until temporary index build tablets are actually deleted.
+        // 5 shards: main table + JSON index impl + 2 uniform shards of the auto-provisioned
+        // unique index over __ydb_row_id + root.
+        const ui64 expectedDomainShards = 5;
         for (int i = 0; i < 5; i++) {
             if (preMoveDomainDesc.GetPathDescription().GetDomainDescription().GetShardsInside() != expectedDomainShards) {
                 runtime.SimulateSleep(TDuration::Seconds(1));

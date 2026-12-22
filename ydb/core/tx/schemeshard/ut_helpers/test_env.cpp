@@ -728,6 +728,18 @@ NSchemeShardUT_Private::TTestEnv::TTestEnv(TTestActorRuntime& runtime, const TTe
     if (opts.MaxStoredIndexBuilds_) {
         app.SchemeShardConfig.SetMaxStoredIndexBuilds(*opts.MaxStoredIndexBuilds_);
     }
+    if (opts.BuildIndexMaxBatchRows_) {
+        app.SchemeShardConfig.SetBuildIndexMaxBatchRows(*opts.BuildIndexMaxBatchRows_);
+    }
+    if (opts.BuildIndexMaxBatchBytes_) {
+        app.SchemeShardConfig.SetBuildIndexMaxBatchBytes(*opts.BuildIndexMaxBatchBytes_);
+    }
+    if (opts.BuildColumnsMaxBatchRows_) {
+        app.SchemeShardConfig.SetBuildColumnsMaxBatchRows(*opts.BuildColumnsMaxBatchRows_);
+    }
+    if (opts.BuildColumnsMaxBatchBytes_) {
+        app.SchemeShardConfig.SetBuildColumnsMaxBatchBytes(*opts.BuildColumnsMaxBatchBytes_);
+    }
 
     // graph settings
     if (opts.GraphBackendType_) {

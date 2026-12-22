@@ -2,6 +2,7 @@
 
 #include "factories.h"
 #include "kqp_setup.h"
+#include "perf_counters.h"
 #include "subprocess.h"
 
 #include <ydb/library/yql/dq/comp_nodes/ut/utils/preallocated_spiller.h>
@@ -1373,11 +1374,15 @@ size_t CountBlockResults(const TUnboxedValue& stream, size_t outputWidth)
 template<bool LLVM, bool Spilling>
 TRunResult MeasureGraph(IComputationGraph& graph, size_t outputWidth)
 {
+    TPerfCounters counters;
+    TRunResult result;
+    auto& stats = result.Execution.emplace();
     const long maxRssBefore = GetMaxRSS();
+    counters.Start();
     const auto start = GetThreadCPUTime();
     const size_t outputRows = CountBlockResults(graph.GetValue(), outputWidth);
-    TRunResult result;
-    result.ResultTime = GetThreadCPUTimeDelta(start);
+    stats.ThreadTime = GetThreadCPUTimeDelta(start);
+    counters.Stop(stats);
     result.MaxRSSDelta = GetMaxRSSDelta(maxRssBefore);
     Cerr << "Output row count: " << outputRows << Endl;
     return result;
@@ -1545,7 +1550,8 @@ void RunTestDqBlock(TRunParams params, TTestResultCollector& printout)
         } else {
             finalResult = result;
         }
-        Cerr << "Run time: " << result.ResultTime.MilliSeconds() << "ms" << Endl;
+        Cerr << "Run time: " << result.Execution->ThreadTime.MicroSeconds() << "us, cycles: "
+             << result.Execution->Cycles << ", instructions: " << result.Execution->Instructions << Endl;
     }
 
     if (params.EnableVerification) {

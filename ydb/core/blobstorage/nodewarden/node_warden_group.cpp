@@ -50,7 +50,7 @@ namespace NKikimr::NStorage {
         }
         for (const auto& [actor, subscribed] : proxies->second) {
             if (subscribed) {
-                Send(actor, new TEvBridgeProxyReadLayouts(layouts));
+                Send(actor, NActors::NewEvent<TEvBridgeProxyReadLayouts>(layouts));
             }
         }
     }
@@ -254,7 +254,7 @@ namespace NKikimr::NStorage {
 
                     if (ep.GetLifeCyclePhase() == TBlobStorageGroupInfo::ELCP_IN_TRANSITION) {
                         // re-request group configuration for this group after some timeout
-                        TActivationContext::Schedule(TDuration::Seconds(1), new IEventHandle(TEvPrivate::EvGetGroup, 0,
+                        TActivationContext::Schedule(TDuration::Seconds(1), IEventHandle::Create(TEvPrivate::EvGetGroup, 0,
                             SelfId(), {}, nullptr, groupId));
                     }
                 }
@@ -289,12 +289,12 @@ namespace NKikimr::NStorage {
             group.Info.Reset();
             group.NodeLayoutInfo.Reset();
             if (group.GroupResolver) {
-                TActivationContext::Send(new IEventHandle(TEvents::TSystem::Poison, 0, group.GroupResolver, {}, nullptr, 0));
+                TActivationContext::Send(IEventHandle::Create(TEvents::TSystem::Poison, 0, group.GroupResolver, {}, nullptr, 0));
                 group.GroupResolver = {};
             }
             RequestGroupConfig(groupId, group);
             if (group.ProxyId) {
-                Send(group.ProxyId, new TEvBlobStorage::TEvConfigureProxy(nullptr, nullptr));
+                Send(group.ProxyId, NActors::NewEvent<TEvBlobStorage::TEvConfigureProxy>(nullptr, nullptr));
             }
         } else if (groupChanged) {
             // group has changed; obtain main encryption key for this group and try to parse group info from the protobuf
@@ -358,7 +358,7 @@ namespace NKikimr::NStorage {
 
                 // forward ConfigureProxy anyway, because when we switch to BlobDepot agent, we still need to update
                 // ds proxy configuration
-                auto msg = std::make_unique<TEvBlobStorage::TEvConfigureProxy>(info, group.NodeLayoutInfo, std::move(counters));
+                auto msg = NActors::MakeEventUnique<TEvBlobStorage::TEvConfigureProxy>(info, group.NodeLayoutInfo, std::move(counters));
                 if (info && group.AgentTabletId) {
                     if (info->DecommitStatus == NKikimrBlobStorage::TGroupDecommitStatus::DONE) {
                         group.AgentHasProxy = false;
@@ -394,8 +394,8 @@ namespace NKikimr::NStorage {
                 Y_ABORT_UNLESS(numErased == 1);
 
                 for (auto& [timestamp, ev] : queue) {
-                    THolder<IEventHandle> tmp(ev.release());
-                    TActivationContext::Forward(tmp, tmp->GetForwardOnNondeliveryRecipient());
+                    const TActorId recipient = ev->GetForwardOnNondeliveryRecipient();
+                    TActivationContext::Send(IEventHandle::Forward(std::move(ev), recipient));
                 }
 
                 GroupPendingQueue.erase(it);
@@ -403,7 +403,7 @@ namespace NKikimr::NStorage {
         }
 
         if (group.GroupResolver && group.Info) {
-            TActivationContext::Send(new IEventHandle(TEvents::TSystem::Poison, 0, group.GroupResolver, {}, nullptr, 0));
+            TActivationContext::Send(IEventHandle::Create(TEvents::TSystem::Poison, 0, group.GroupResolver, {}, nullptr, 0));
             group.GroupResolver = {};
         }
 
@@ -452,7 +452,7 @@ namespace NKikimr::NStorage {
                 group.GroupResolver = RegisterWithSameMailbox(CreateGroupResolverActor(groupId));
             }
             group.GetGroupRequestPending = true;
-            Send(SelfId(), new TEvNodeWardenQueryCache(Sprintf("G%08" PRIx32, groupId), true));
+            Send(SelfId(), NActors::NewEvent<TEvNodeWardenQueryCache>(Sprintf("G%08" PRIx32, groupId), true));
         }
     }
 
@@ -499,10 +499,10 @@ namespace NKikimr::NStorage {
                 {"groupId", groupId},
                 {"proxyId", group.ProxyId});
             if (group.ProxyId) {
-                TActivationContext::Send(new IEventHandle(TEvents::TSystem::Poison, 0, group.ProxyId, {}, nullptr, 0));
+                TActivationContext::Send(IEventHandle::Create(TEvents::TSystem::Poison, 0, group.ProxyId, {}, nullptr, 0));
             }
             if (group.GroupResolver) {
-                TActivationContext::Send(new IEventHandle(TEvents::TSystem::Poison, 0, group.GroupResolver, {}, nullptr, 0));
+                TActivationContext::Send(IEventHandle::Create(TEvents::TSystem::Poison, 0, group.GroupResolver, {}, nullptr, 0));
             }
             TVector<TVDiskRecord*> disks;
             for (auto& vdisk : group.VDisksOfGroup) {
@@ -517,7 +517,7 @@ namespace NKikimr::NStorage {
             if (parent) {
                 SendBridgeReadLayouts(*parent);
             }
-            Send(SelfId(), new TEvNodeWardenUnsubscribeFromCache(Sprintf("G%08" PRIx32, groupId)));
+            Send(SelfId(), NActors::NewEvent<TEvNodeWardenUnsubscribeFromCache>(Sprintf("G%08" PRIx32, groupId)));
             CheckStandbySeals(); // no proxy of the group is started here anymore
 
             // report group deletion to whiteboard

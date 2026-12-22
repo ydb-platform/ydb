@@ -68,9 +68,7 @@ inline IEventHandle *CreateEventForBSProxy(TActorId sender, TActorId recipient, 
     std::unique_ptr<IEventBase> ptr(ev);
     const ui32 flags = NActors::IEventHandle::FlagTrackDelivery | NActors::IEventHandle::FlagForwardOnNondelivery;
     const TActorId nw = MakeBlobStorageNodeWardenID(sender.NodeId());
-    auto *res = new IEventHandle(recipient, sender, ptr.get(), flags, cookie, &nw, std::move(traceId));
-    ptr.release();
-    return res;
+    return IEventHandle::Create(recipient, sender, ptr.release(), flags, cookie, &nw, std::move(traceId));
 }
 
 inline IEventHandle *CreateEventForBSProxy(TActorId sender, ui32 groupId, IEventBase *ev, ui64 cookie, NWilson::TTraceId traceId = {}) {
@@ -2392,9 +2390,10 @@ struct TEvBlobStorage {
         static THolder<TEvCollectGarbage> CreateHardBarrier(ui64 tabletId, ui32 recordGeneration,
                 ui32 perGenerationCounter, ui32 channel, ui32 collectGeneration, ui32 collectStep, TInstant deadline,
                 TWriteSource writeSource = UnknownWriteSource()) {
-            return MakeHolder<TEvCollectGarbage>(tabletId, recordGeneration, perGenerationCounter, channel,
+            return THolder<TEvCollectGarbage>(NActors::NewEvent<TEvCollectGarbage>(
+                    tabletId, recordGeneration, perGenerationCounter, channel,
                     true /*collect*/, collectGeneration, collectStep, nullptr /*keep*/, nullptr /*doNotKeep*/,
-                    deadline, false /*isMultiCollectAllowed*/, writeSource, true /*hard*/, false /*ignoreBlock*/);
+                    deadline, false /*isMultiCollectAllowed*/, writeSource, true /*hard*/, false /*ignoreBlock*/));
         }
 
         TString Print(bool isFull) const {

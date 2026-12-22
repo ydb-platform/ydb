@@ -40,7 +40,7 @@ bool ValidateVDiskGetResponseChecksum(NKikimrProto::EReplyStatus replyStatus,
 
 void TGetImpl::PrepareReply(NKikimrProto::EReplyStatus status, TString errorReason, TLogContext &logCtx,
         TAutoPtr<TEvBlobStorage::TEvGetResult> &outGetResult) {
-    outGetResult.Reset(new TEvBlobStorage::TEvGetResult(status, QuerySize, Info->GroupID));
+    outGetResult.Reset(NActors::NewEvent<TEvBlobStorage::TEvGetResult>(status, QuerySize, Info->GroupID));
     ReplyBytes = 0;
     outGetResult->BlockedGeneration = BlockedGeneration;
     outGetResult->ErrorReason = errorReason;

@@ -221,7 +221,7 @@ namespace NKikimr {
             if (PendingPeerStatuses.empty()) {
                 CompletePoll();
             } else {
-                Schedule(TDuration::Seconds(3), new TEvTimeout(PollGeneration));
+                Schedule(TDuration::Seconds(3), NActors::NewEvent<TEvTimeout>(PollGeneration));
             }
         }
 
@@ -241,11 +241,11 @@ namespace NKikimr {
                     || !LastTokenPriority || *LastTokenPriority != tokenPriority) {
                 LastGroupGeneration = groupGeneration;
                 LastTokenPriority = tokenPriority;
-                Send(ParentId, new TEvReplTokenPriority(groupGeneration, tokenPriority));
+                Send(ParentId, NActors::NewEvent<TEvReplTokenPriority>(groupGeneration, tokenPriority));
             }
 
             Become(&TThis::StateWaitingRefresh);
-            Schedule(TDuration::Seconds(5), new TEvRefresh(PollGeneration));
+            Schedule(TDuration::Seconds(5), NActors::NewEvent<TEvRefresh>(PollGeneration));
         }
 
         void Handle(TEvBlobStorage::TEvVStatusResult::TPtr ev) {
@@ -511,7 +511,7 @@ namespace NKikimr {
             State = AwaitToken;
             RequestedReplicationToken = true;
             ReplCtx->MonGroup.ReplIsWaitingForToken() = true;
-            if (!Send(MakeBlobStorageReplBrokerID(), new TEvQueryReplToken(
+            if (!Send(MakeBlobStorageReplBrokerID(), NActors::NewEvent<TEvQueryReplToken>(
                     ReplCtx->VDiskCfg->BaseInfo.PDiskId,
                     EnableReplTokenPriority ? *TokenPriority : DefaultReplTokenPriority,
                     EnableReplTokenPriority))) {
@@ -538,13 +538,13 @@ namespace NKikimr {
 
         void SubscribeToFeatureFlags() {
             if (!std::exchange(SubscribedToFeatureFlags, true)) {
-                Send(MakeFeatureFlagsServiceID(), new TEvFeatureFlags::TEvSubscribe("BS_REPL_SCHEDULER"));
+                Send(MakeFeatureFlagsServiceID(), NActors::NewEvent<TEvFeatureFlags::TEvSubscribe>("BS_REPL_SCHEDULER"));
             }
         }
 
         void UnsubscribeFromFeatureFlags() {
             if (std::exchange(SubscribedToFeatureFlags, false)) {
-                Send(MakeFeatureFlagsServiceID(), new TEvFeatureFlags::TEvUnsubscribe);
+                Send(MakeFeatureFlagsServiceID(), NActors::NewEvent<TEvFeatureFlags::TEvUnsubscribe>());
             }
         }
 
@@ -568,7 +568,7 @@ namespace NKikimr {
             }
 
             if (RequestedReplicationToken || HoldingReplicationToken) {
-                Send(MakeBlobStorageReplBrokerID(), new TEvUpdateReplTokenPriority(
+                Send(MakeBlobStorageReplBrokerID(), NActors::NewEvent<TEvUpdateReplTokenPriority>(
                     DefaultReplTokenPriority, enabled));
             }
 
@@ -588,7 +588,7 @@ namespace NKikimr {
             TokenPriority = tokenPriority;
             ReplCtx->MonGroup.ReplTokenPriority() = tokenPriority;
             if (priorityChanged && (RequestedReplicationToken || HoldingReplicationToken)) {
-                Send(MakeBlobStorageReplBrokerID(), new TEvUpdateReplTokenPriority(tokenPriority));
+                Send(MakeBlobStorageReplBrokerID(), NActors::NewEvent<TEvUpdateReplTokenPriority>(tokenPriority));
             }
             if (State == AwaitGroupStatus) {
                 RequestReplicationToken();
@@ -639,7 +639,7 @@ namespace NKikimr {
 
                 case Replication:
                     // this is successive quantum, so we just continue as we have the token
-                    Send(ev->Sender, new TEvReplResume);
+                    Send(ev->Sender, NActors::NewEvent<TEvReplResume>());
                     break;
 
                 default:
@@ -660,7 +660,7 @@ namespace NKikimr {
             Transition(AwaitToken, Replication);
             if (!ResumeIfReady()) {
                 Transition(Replication, WaitQueues);
-                Schedule(TDuration::Seconds(5), ResumeForceToken = new TEvResumeForce);
+                Schedule(TDuration::Seconds(5), ResumeForceToken = NActors::NewEvent<TEvResumeForce>());
             }
         }
 
@@ -673,7 +673,7 @@ namespace NKikimr {
                 if (State != Replication) {
                     Transition(WaitQueues, Replication);
                 }
-                Send(ReplJobActorId, new TEvReplResume);
+                Send(ReplJobActorId, NActors::NewEvent<TEvReplResume>());
                 ResumeForceToken = nullptr;
             }
             return ready;
@@ -682,7 +682,7 @@ namespace NKikimr {
         void Handle(TEvResumeForce::TPtr ev) {
             if (ev->Get() == ResumeForceToken) {
                 Transition(WaitQueues, Replication);
-                Send(ReplJobActorId, new TEvReplResume);
+                Send(ReplJobActorId, NActors::NewEvent<TEvReplResume>());
                 ResumeForceToken = nullptr;
             }
         }
@@ -694,7 +694,7 @@ namespace NKikimr {
             if (State == WaitQueues) {
                 ++ReplCtx->MonGroup.ReplTokenPreemptions();
                 ResumeForceToken = nullptr;
-                Send(MakeBlobStorageReplBrokerID(), new TEvReleaseReplToken);
+                Send(MakeBlobStorageReplBrokerID(), NActors::NewEvent<TEvReleaseReplToken>());
                 HoldingReplicationToken = false;
                 ReplCtx->MonGroup.ReplIsHoldingToken() = false;
                 State = Plan;
@@ -712,7 +712,7 @@ namespace NKikimr {
                 TDonorQueueActors(donor.QueueActors.AsyncReadQueueActorId, donor.QueueActors.FastReadQueueActorId))));
             Send(donor.QueueActors.AsyncReadQueueActorId, new TEvents::TEvPoison); // kill the queue actor
             Send(donor.QueueActors.FastReadQueueActorId, new TEvents::TEvPoison); // kill the queue actor
-            Send(MakeBlobStorageNodeWardenID(SelfId().NodeId()), new TEvBlobStorage::TEvDropDonor(donor.NodeId,
+            Send(MakeBlobStorageNodeWardenID(SelfId().NodeId()), NActors::NewEvent<TEvBlobStorage::TEvDropDonor>(donor.NodeId,
                 donor.PDiskId, donor.VSlotId, donor.VDiskId));
         }
 
@@ -720,7 +720,7 @@ namespace NKikimr {
             Y_VERIFY_S(ev->Sender == ReplJobActorId &&
                 ev->Cookie == static_cast<ui64>(EReplDone::NonPhantomsRemain), ReplCtx->VCtx->VDiskLogPrefix);
             if (!std::exchange(UnrecoveredNonphantomBlobs, true)) {
-                TActivationContext::Send(new IEventHandle(TEvBlobStorage::EvReplDone, 0, ReplCtx->SkeletonId,
+                TActivationContext::Send(IEventHandle::Create(TEvBlobStorage::EvReplDone, 0, ReplCtx->SkeletonId,
                     SelfId(), nullptr, static_cast<ui64>(EReplDone::NonPhantomsRemain)));
             }
         }
@@ -827,7 +827,7 @@ namespace NKikimr {
 
                 if (State == WaitQueues || State == Replication) {
                     // release token as we have finished replicating
-                    Send(MakeBlobStorageReplBrokerID(), new TEvReleaseReplToken);
+                    Send(MakeBlobStorageReplBrokerID(), NActors::NewEvent<TEvReleaseReplToken>());
                     Y_DEBUG_ABORT_UNLESS(!RequestedReplicationToken);
                     Y_DEBUG_ABORT_UNLESS(HoldingReplicationToken);
                     HoldingReplicationToken = false;
@@ -841,13 +841,13 @@ namespace NKikimr {
                 if (!BlobsToReplicatePtr->IsEmpty()) {
                     // try again for unreplicated blobs in some future
                     State = Relaxation;
-                    Schedule(ReplCtx->VDiskCfg->ReplTimeInterval, new TEvents::TEvWakeup);
+                    Schedule(ReplCtx->VDiskCfg->ReplTimeInterval, NActors::NewEvent<TEvents::TEvWakeup>());
                     // report outcome of every pass as the remaining blobs may become phantom-like or not depending on
                     // the state of other disks of the group
                     const EReplDone outcome = UnrecoveredNonphantomBlobs
                         ? EReplDone::NonPhantomsRemain
                         : EReplDone::OnlyPhantomsRemain; // semi-finished replication
-                    TActivationContext::Send(new IEventHandle(TEvBlobStorage::EvReplDone, 0, ReplCtx->SkeletonId,
+                    TActivationContext::Send(IEventHandle::Create(TEvBlobStorage::EvReplDone, 0, ReplCtx->SkeletonId,
                         SelfId(), nullptr, static_cast<ui64>(outcome)));
                 } else {
                     // no more blobs to replicate; replication will not resume
@@ -860,7 +860,7 @@ namespace NKikimr {
                     ReplCtx->MonGroup.ReplItemsRemaining() = 0;
                     ReplCtx->MonGroup.ReplItemsDone() = 0;
                     ReplCtx->MonGroup.ReplIsHoldingToken() = false;
-                    TActivationContext::Send(new IEventHandle(TEvBlobStorage::EvReplDone, 0, ReplCtx->SkeletonId,
+                    TActivationContext::Send(IEventHandle::Create(TEvBlobStorage::EvReplDone, 0, ReplCtx->SkeletonId,
                         SelfId(), nullptr, static_cast<ui64>(EReplDone::Finished)));
                 }
             } else {
@@ -870,7 +870,7 @@ namespace NKikimr {
                     // Yield is deliberately a release followed by a fresh request at the next TEvReplStarted. A
                     // priority change while the yield is pending may therefore cause one stale handoff, but this keeps
                     // the token protocol simple: every request still has exactly one terminal release.
-                    Send(MakeBlobStorageReplBrokerID(), new TEvReleaseReplToken);
+                    Send(MakeBlobStorageReplBrokerID(), NActors::NewEvent<TEvReleaseReplToken>());
                     Y_VERIFY_S(HoldingReplicationToken, ReplCtx->VCtx->VDiskLogPrefix);
                     HoldingReplicationToken = false;
                     ReplCtx->MonGroup.ReplIsHoldingToken() = false;
@@ -1014,7 +1014,7 @@ namespace NKikimr {
             }
             str << "\n";
 
-            Send(ev->Sender, new NMon::TEvHttpInfoRes(str.Str(), TDbMon::ReplId));
+            Send(ev->Sender, NActors::NewEvent<NMon::TEvHttpInfoRes>(str.Str(), TDbMon::ReplId));
         }
 
         void HandleGenerationChange(TEvVGenerationChange::TPtr& ev) {
@@ -1031,9 +1031,9 @@ namespace NKikimr {
                     // A score belongs to one group generation. Until the new poll completes, keep an existing broker
                     // request at the default priority instead of retaining urgency calculated for the old layout.
                     Send(MakeBlobStorageReplBrokerID(),
-                        new TEvUpdateReplTokenPriority(DefaultReplTokenPriority));
+                        NActors::NewEvent<TEvUpdateReplTokenPriority>(DefaultReplTokenPriority));
                 }
-                Send(GroupStatusTrackerId, new TEvUpdateGroupInfo(ReplCtx->GInfo));
+                Send(GroupStatusTrackerId, NActors::NewEvent<TEvUpdateGroupInfo>(ReplCtx->GInfo));
             }
         }
 
@@ -1054,7 +1054,7 @@ namespace NKikimr {
         void Handle(TEvReplInvoke::TPtr ev) {
             if (ReplJobActorId) {
                 const TActorId selfId = SelfId();
-                TActivationContext::Send(new IEventHandle(ReplJobActorId, ev->Sender, ev->Release().Release(), 0, ev->Cookie,
+                TActivationContext::Send(IEventHandle::Create(ReplJobActorId, ev->Sender, ev->Release().Release(), 0, ev->Cookie,
                     &selfId));
             } else {
                 ev->Get()->Callback(UnreplicatedBlobRecords, TString());
@@ -1100,7 +1100,7 @@ namespace NKikimr {
             if (State == AwaitToken || State == WaitQueues || State == Replication) {
                 Y_DEBUG_ABORT_UNLESS(RequestedReplicationToken || HoldingReplicationToken);
                 if (RequestedReplicationToken || HoldingReplicationToken) {
-                    Send(MakeBlobStorageReplBrokerID(), new TEvReleaseReplToken);
+                    Send(MakeBlobStorageReplBrokerID(), NActors::NewEvent<TEvReleaseReplToken>());
                 }
                 ReplCtx->MonGroup.ReplIsWaitingForToken() = false;
             } else {

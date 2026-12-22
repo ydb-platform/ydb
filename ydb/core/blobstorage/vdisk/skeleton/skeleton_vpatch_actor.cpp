@@ -218,7 +218,7 @@ namespace NKikimr::NPrivate {
             if (!Deadline || liveDuration > CommonLiveTime) {
                 liveDuration = CommonLiveTime;
             }
-            Schedule(liveDuration, new TKikimrEvents::TEvWakeup);
+            Schedule(liveDuration, NActors::NewEvent<TKikimrEvents::TEvWakeup>());
 
             ui32 cookie = 0;
             std::unique_ptr<TEvBlobStorage::TEvVGet> msg = TEvBlobStorage::TEvVGet::CreateRangeIndexQuery(VDiskId, Deadline,
@@ -754,7 +754,7 @@ namespace NKikimr::NPrivate {
             YDB_LOG_DEBUG("NotifySkeletonAboutDying;",
                 {"marker", "BSVSP17"},
                 {"VDiskLogPrefix", VDiskLogPrefix});
-            Send(LeaderId, new TEvVPatchDyingRequest(PatchedBlobId));
+            Send(LeaderId, NActors::NewEvent<TEvVPatchDyingRequest>(PatchedBlobId));
         }
 
         void HandleInStartState(TKikimrEvents::TEvWakeup::TPtr &/*ev*/) {

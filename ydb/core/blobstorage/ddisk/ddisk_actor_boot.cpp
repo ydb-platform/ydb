@@ -61,7 +61,7 @@ namespace NKikimr::NDDisk {
             {"marker", "BSDD01"},
             {"DDiskId", DDiskId},
             {"PDiskActorId", BaseInfo.PDiskActorID});
-        Send(BaseInfo.PDiskActorID, new NPDisk::TEvYardInit(BaseInfo.InitOwnerRound, TVDiskID(Info->GroupID,
+        Send(BaseInfo.PDiskActorID, NActors::NewEvent<NPDisk::TEvYardInit>(BaseInfo.InitOwnerRound, TVDiskID(Info->GroupID,
             Info->GroupGeneration, BaseInfo.VDiskIdShort), BaseInfo.PDiskGuid, SelfId(), SelfId(), BaseInfo.VDiskSlotId,
             0 /*groupSizeInUnits*/, !Config.ForcePDiskFallback /*getUringRouterClient*/,
             Config.IdleSpinUs, Config.DevNullMode));
@@ -166,7 +166,7 @@ namespace NKikimr::NDDisk {
             }
             PersistentBufferUniqueId = chunkMap.GetUniqueId();
         }
-        Send(BaseInfo.PDiskActorID, new NPDisk::TEvReadLog(PDiskParams->Owner, PDiskParams->OwnerRound));
+        Send(BaseInfo.PDiskActorID, NActors::NewEvent<NPDisk::TEvReadLog>(PDiskParams->Owner, PDiskParams->OwnerRound));
     }
 
     void TDDiskActor::Handle(NPDisk::TEvReadLogResult::TPtr ev) {
@@ -237,7 +237,7 @@ namespace NKikimr::NDDisk {
             ValidateChecksumsModeAfterLogReplay();
             ReconcileStartupReservations();
         } else {
-            Send(BaseInfo.PDiskActorID, new NPDisk::TEvReadLog(PDiskParams->Owner, PDiskParams->OwnerRound,
+            Send(BaseInfo.PDiskActorID, NActors::NewEvent<NPDisk::TEvReadLog>(PDiskParams->Owner, PDiskParams->OwnerRound,
                 msg.NextPosition));
         }
     }
@@ -276,7 +276,7 @@ namespace NKikimr::NDDisk {
             if (Stopping) {
                 co_return;
             }
-            auto request = std::make_unique<NPDisk::TEvChunkForget>(PDiskParams->Owner,
+            auto request = NActors::MakeEventUnique<NPDisk::TEvChunkForget>(PDiskParams->Owner,
                 PDiskParams->OwnerRound, TVector<TChunkIdx>{chunk});
             request->IsDDisk = true;
             const ui64 cookie = NActors::AllocateWaitCookie();
@@ -367,7 +367,7 @@ namespace NKikimr::NDDisk {
 
     void TDDiskActor::StartHandlingQueries() {
         InitUring();
-        TActivationContext::Send(new IEventHandle(TEvPrivate::EvHandleSingleQuery, 0, SelfId(), SelfId(), nullptr, 0));
+        TActivationContext::Send(IEventHandle::Create(TEvPrivate::EvHandleSingleQuery, 0, SelfId(), SelfId(), nullptr, 0));
     }
 
     void TDDiskActor::HandleSingleQuery() {
@@ -424,8 +424,8 @@ namespace NKikimr::NDDisk {
             .IsDDisk = signature == TLogSignature::SignatureDDiskChunkMap,
             .Ticket = std::move(ticket),
         }).second);
-        Send(BaseInfo.PDiskActorID, new NPDisk::TEvLog(PDiskParams->Owner, PDiskParams->OwnerRound, signature, cr,
-            TRcBuf(std::move(buffer)), {lsn, lsn}, nullptr, TWriteSource::DDiskBoot),
+        Send(BaseInfo.PDiskActorID, NActors::NewEvent<NPDisk::TEvLog>(PDiskParams->Owner, PDiskParams->OwnerRound, signature, cr,
+            TRcBuf(std::move(buffer)), TLsnSeg{lsn, lsn}, nullptr, TWriteSource::DDiskBoot),
             IEventHandle::FlagTrackDelivery, cookie);
     }
 

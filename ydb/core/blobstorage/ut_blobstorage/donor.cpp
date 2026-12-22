@@ -106,7 +106,7 @@ Y_UNIT_TEST_SUITE(Donor) {
         const TLogoBlobID blob(1, 1, 1, 0, 1, 0);
         auto put = [&]() {
             runtime.WrapInActorContext(edge, [&] {
-                SendToBSProxy(edge, groupId, new TEvBlobStorage::TEvPut(blob, "x", env.Now() + TDuration::Seconds(30)));
+                SendToBSProxy(edge, groupId, NActors::NewEvent<TEvBlobStorage::TEvPut>(blob, "x", env.Now() + TDuration::Seconds(30)));
             });
             auto result = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvPutResult>(edge, false,
                 env.Now() + TDuration::Seconds(30));
@@ -151,7 +151,7 @@ Y_UNIT_TEST_SUITE(Donor) {
             const TString buffer = TStringBuilder() << "blob number " << i;
             TLogoBlobID id(1, 1, 1, 0, buffer.size(), 0);
             runtime->WrapInActorContext(edge, [&] {
-                SendToBSProxy(edge, groupId, new TEvBlobStorage::TEvPut(id, buffer, TInstant::Max()));
+                SendToBSProxy(edge, groupId, NActors::NewEvent<TEvBlobStorage::TEvPut>(id, buffer, TInstant::Max()));
             });
             auto res = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvPutResult>(edge, false);
             UNIT_ASSERT_VALUES_EQUAL(res->Get()->Status, NKikimrProto::OK);
@@ -432,7 +432,7 @@ Y_UNIT_TEST_SUITE(Donor) {
         for (ui32 i = 0; i < 20; ++i) {
             TLogoBlobID id(1, 1, i, 0, buffer.size(), 0);
             runtime->WrapInActorContext(edge, [&] {
-                SendToBSProxy(edge, groupId, new TEvBlobStorage::TEvPut(id, buffer, TInstant::Max()));
+                SendToBSProxy(edge, groupId, NActors::NewEvent<TEvBlobStorage::TEvPut>(id, buffer, TInstant::Max()));
             });
             auto res = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvPutResult>(edge, false);
             UNIT_ASSERT_VALUES_EQUAL(res->Get()->Status, NKikimrProto::OK);
@@ -468,7 +468,7 @@ Y_UNIT_TEST_SUITE(Donor) {
                     donorRequestsCount++;
                     auto reply = std::make_unique<TEvBlobStorage::TEvVGetResult>();
                     reply->MakeError(NKikimrProto::NOTREADY, "BS_QUEUE is not ready", msg->Record);
-                    env.Runtime->Send(new IEventHandle(ev->Sender, ev->GetRecipientRewrite(), reply.release(), 0, ev->Cookie), ev->Sender.NodeId());
+                    env.Runtime->Send(IEventHandle::Create(ev->Sender, ev->GetRecipientRewrite(), reply.release(), 0, ev->Cookie), ev->Sender.NodeId());
                     return false;
                 }
             }
@@ -539,7 +539,7 @@ Y_UNIT_TEST_SUITE(Donor) {
                     if (donorRequests == 1) {
                         auto reply = std::make_unique<TEvBlobStorage::TEvVGetResult>();
                         reply->MakeError(NKikimrProto::DEADLINE, "donor read timeout", msg->Record);
-                        runtime.Send(new IEventHandle(ev->Sender, ev->GetRecipientRewrite(), reply.release(), 0,
+                        runtime.Send(IEventHandle::Create(ev->Sender, ev->GetRecipientRewrite(), reply.release(), 0,
                             ev->Cookie), ev->Sender.NodeId());
                         return false;
                     }
@@ -556,7 +556,7 @@ Y_UNIT_TEST_SUITE(Donor) {
             UNIT_ASSERT_C(predicate(), phase);
         };
 
-        runtime.Send(new IEventHandle(TEvBlobStorage::EvCommenceRepl, 0, acceptorActor, {}, nullptr, 0),
+        runtime.Send(IEventHandle::Create(TEvBlobStorage::EvCommenceRepl, 0, acceptorActor, {}, nullptr, 0),
             acceptorActor.NodeId());
         waitUntil([&] { return peerRead != nullptr; }, "peer fallback was not requested");
         UNIT_ASSERT_VALUES_EQUAL(dropRequests, 0);
@@ -564,7 +564,7 @@ Y_UNIT_TEST_SUITE(Donor) {
 
         auto* get = peerRead->Get<TEvBlobStorage::TEvGet>();
         auto result = get->MakeErrorResponse(NKikimrProto::ERROR, "peer read failure", TGroupId::FromValue(groupId));
-        runtime.Send(new IEventHandle(peerRead->Sender, peerRead->GetRecipientRewrite(), result.release(), 0,
+        runtime.Send(IEventHandle::Create(peerRead->Sender, peerRead->GetRecipientRewrite(), result.release(), 0,
             peerRead->Cookie), peerRead->Sender.NodeId());
         peerRead.reset();
 
@@ -601,7 +601,7 @@ Y_UNIT_TEST_SUITE(Donor) {
         for (ui32 i = 0; i < 20; ++i) {
             TLogoBlobID id(1, 1, i, 0, buffer.size(), 0);
             runtime->WrapInActorContext(edge, [&] {
-                SendToBSProxy(edge, groupId, new TEvBlobStorage::TEvPut(id, buffer, TInstant::Max()));
+                SendToBSProxy(edge, groupId, NActors::NewEvent<TEvBlobStorage::TEvPut>(id, buffer, TInstant::Max()));
             });
             auto res = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvPutResult>(edge, false);
             UNIT_ASSERT_VALUES_EQUAL(res->Get()->Status, NKikimrProto::OK);
@@ -646,7 +646,7 @@ Y_UNIT_TEST_SUITE(Donor) {
                     }
                     auto reply = std::make_unique<TEvBlobStorage::TEvVGetResult>();
                     reply->MakeError(NKikimrProto::NOTREADY, "BS_QUEUE is not ready", msg->Record);
-                    env.Runtime->Send(new IEventHandle(ev->Sender, ev->GetRecipientRewrite(), reply.release(), 0, ev->Cookie), ev->Sender.NodeId());
+                    env.Runtime->Send(IEventHandle::Create(ev->Sender, ev->GetRecipientRewrite(), reply.release(), 0, ev->Cookie), ev->Sender.NodeId());
                     return false;
                 }
             }
@@ -694,7 +694,7 @@ Y_UNIT_TEST_SUITE(Donor) {
                 ++CurrentGeneration;
                 CurrentStep = 1;
                 Data.clear();
-                SendToBSProxy(SelfId(), GroupId, new TEvBlobStorage::TEvCollectGarbage(TabletId, CurrentGeneration, 0, 0,
+                SendToBSProxy(SelfId(), GroupId, NActors::NewEvent<TEvBlobStorage::TEvCollectGarbage>(TabletId, CurrentGeneration, 0, 0,
                     true, CurrentGeneration - 1, Max<ui32>(), nullptr, nullptr, TInstant::Max(), false));
             }
 
@@ -727,7 +727,7 @@ Y_UNIT_TEST_SUITE(Donor) {
                 }
 
                 const TLogoBlobID id(TabletId, CurrentGeneration, CurrentStep, 0, len, 0);
-                SendToBSProxy(SelfId(), GroupId, new TEvBlobStorage::TEvPut(id, data, TInstant::Max()));
+                SendToBSProxy(SelfId(), GroupId, NActors::NewEvent<TEvBlobStorage::TEvPut>(id, data, TInstant::Max()));
                 Cerr << "Put# " << id << Endl;
                 Data.emplace(id);
 
@@ -738,7 +738,7 @@ Y_UNIT_TEST_SUITE(Donor) {
             void Handle(TEvBlobStorage::TEvPutResult::TPtr ev) {
                 UNIT_ASSERT_VALUES_EQUAL(ev->Get()->Status, NKikimrProto::OK);
                 --PutsInFlight;
-                Schedule(TDuration::MicroSeconds(RandomNumber(1000u)), new TEvents::TEvWakeup);
+                Schedule(TDuration::MicroSeconds(RandomNumber(1000u)), NActors::NewEvent<TEvents::TEvWakeup>());
             }
 
             STRICT_STFUNC(StateFunc,
@@ -785,7 +785,7 @@ Y_UNIT_TEST_SUITE(Donor) {
                     for (const auto& id : writer->Data) {
                         auto ev = TEvBlobStorage::TEvVGet::CreateExtremeDataQuery(info->GetVDiskId(i), TInstant::Max(),
                             NKikimrBlobStorage::FastRead, {}, {}, {id});
-                        runtime.Send(new IEventHandle(queueId, edge, ev.release()), queueId.NodeId());
+                        runtime.Send(IEventHandle::Create(queueId, edge, ev.release()), queueId.NodeId());
                         auto res = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvVGetResult>(edge, false);
                         UNIT_ASSERT_VALUES_EQUAL(res->Get()->Record.GetStatus(), NKikimrProto::OK);
                         for (const auto& item : res->Get()->Record.GetResult()) {
@@ -795,7 +795,7 @@ Y_UNIT_TEST_SUITE(Donor) {
                             }
                         }
                     }
-                    runtime.Send(new IEventHandle(TEvents::TSystem::Poison, 0, queueId, {}, nullptr, 0), queueId.NodeId());
+                    runtime.Send(IEventHandle::Create(TEvents::TSystem::Poison, 0, queueId, {}, nullptr, 0), queueId.NodeId());
                 }
                 for (const auto& id : writer->Data) {
                     UNIT_ASSERT(parts[id] >= 6);
@@ -805,7 +805,7 @@ Y_UNIT_TEST_SUITE(Donor) {
                 resumePending = true;
             } else {
                 if (resumePending) {
-                    runtime.Send(new IEventHandle(TEvents::TSystem::Bootstrap, 0, writerId, {}, nullptr, 0), 1);
+                    runtime.Send(IEventHandle::Create(TEvents::TSystem::Bootstrap, 0, writerId, {}, nullptr, 0), 1);
                     resumePending = false;
                     env.Sim(TDuration::MilliSeconds(RandomNumber(1000u)));
                 }
@@ -952,7 +952,7 @@ Y_UNIT_TEST_SUITE(Donor) {
             };
 
             runtime->WrapInActorContext(edge, [&] {
-                SendToBSProxy(edge, groupId, new TEvBlobStorage::TEvPut(logoBlobId, buffer, TInstant::Max(),
+                SendToBSProxy(edge, groupId, NActors::NewEvent<TEvBlobStorage::TEvPut>(logoBlobId, buffer, TInstant::Max(),
                     NKikimrBlobStorage::TabletLog, TEvBlobStorage::TEvPut::TacticDefault, /*issueKeepFlag=*/ true));
             });
             auto res = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvPutResult>(edge, false);
@@ -1020,7 +1020,7 @@ Y_UNIT_TEST_SUITE(Donor) {
 
         // Get blob
         {
-            auto ev = new TEvBlobStorage::TEvGet(logoBlobId, 0, 0, TInstant::Max(), NKikimrBlobStorage::EGetHandleClass::FastRead);
+            auto ev = NActors::NewEvent<TEvBlobStorage::TEvGet>(logoBlobId, 0, 0, TInstant::Max(), NKikimrBlobStorage::EGetHandleClass::FastRead);
             runtime->WrapInActorContext(edge, [&] {SendToBSProxy(edge, groupId, ev);});
             auto res = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvGetResult>(edge, false);
             UNIT_ASSERT_VALUES_EQUAL(res->Get()->Status, NKikimrProto::OK);
@@ -1057,7 +1057,7 @@ Y_UNIT_TEST_SUITE(Donor) {
                 const ui64 cookie = 42;
                 auto query = makeQuery(acceptor, TInstant::Max(), NKikimrBlobStorage::FastRead,
                     TEvBlobStorage::TEvVGet::EFlags::None, {}, {{id, 0, 0, &cookie}}, std::nullopt);
-                runtime->Send(new IEventHandle(queueId, readEdge, query.release()), queueId.NodeId());
+                runtime->Send(IEventHandle::Create(queueId, readEdge, query.release()), queueId.NodeId());
                 const auto res = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvVGetResult>(readEdge);
                 env.Runtime->FilterFunction = {};
 

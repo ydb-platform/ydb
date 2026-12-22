@@ -76,7 +76,7 @@ namespace NKikimr {
             auto task = std::move(ev->Get()->Task);
             const bool good = TPeerSyncState::Good(task->GetCurrent().LastSyncStatus);
             if (Scheduler) {
-                ctx.Send(Scheduler, new TEvSyncerJobDone(std::move(task)));
+                ctx.Send(Scheduler, NActors::NewEvent<TEvSyncerJobDone>(std::move(task)));
                 Die(ctx);
             } else if (Stopping) {
                 FinishStopped(ctx);
@@ -96,23 +96,23 @@ namespace NKikimr {
 
         void Handle(TEvFullSyncTailCommitted::TPtr& ev, const TActorContext& ctx) {
             TailCommitted = true;
-            ctx.Send(NotifyId, new TEvSyncerFullSyncedWithPeer(TargetVDiskId, ev->Get()->State, SelfId()));
+            ctx.Send(NotifyId, NActors::NewEvent<TEvSyncerFullSyncedWithPeer>(TargetVDiskId, ev->Get()->State, SelfId()));
         }
 
         void Handle(TEvAdoptFullSyncTail::TPtr& ev, const TActorContext& ctx) {
             Y_ABORT_UNLESS(TailCommitted && !Stopping && !Scheduler);
             Scheduler = ev->Sender;
             if (Job) {
-                ctx.Send(Job, new TEvAdoptFullSyncTail);
+                ctx.Send(Job, NActors::NewEvent<TEvAdoptFullSyncTail>());
             } else {
-                ctx.Send(Scheduler, new TEvSyncerJobDone(std::move(FinishedTask)));
+                ctx.Send(Scheduler, NActors::NewEvent<TEvSyncerJobDone>(std::move(FinishedTask)));
                 Die(ctx);
             }
         }
 
         void ReportBaseline(const TActorContext& ctx) {
             BaselineReady = true;
-            ctx.Send(NotifyId, new TEvFullSyncBaselineReady);
+            ctx.Send(NotifyId, NActors::NewEvent<TEvFullSyncBaselineReady>());
         }
 
         void Handle(TEvFullSyncBaselineReady::TPtr& ev, const TActorContext& ctx) {
@@ -129,7 +129,7 @@ namespace NKikimr {
                 Commit(ctx);
             } else {
                 Y_ABORT_UNLESS(Job && BaselineReady);
-                ctx.Send(Job, new TEvDrainFullSyncTail);
+                ctx.Send(Job, NActors::NewEvent<TEvDrainFullSyncTail>());
             }
         }
 
@@ -149,7 +149,7 @@ namespace NKikimr {
         void RerunTaskAfterTimeout(const TActorContext &ctx) {
             YDB_LOG_DEBUG_CTX(ctx, VDISKP(SyncerCtx->VCtx->VDiskLogPrefix, "TSyncerRLDFullSyncProxyActor(%s): RerunTaskAfterTimeout", TargetVDiskId.ToString().data()));
             auto timeout = SyncerCtx->Config->SyncerRLDRetryTimeout;
-            ctx.Schedule(timeout, new TEvSyncerRLDWakeup(nullptr));
+            ctx.Schedule(timeout, NActors::NewEvent<TEvSyncerRLDWakeup>(nullptr));
             // state func
             Become(&TThis::WaitForTimeoutStateFunc);
         }
@@ -179,7 +179,7 @@ namespace NKikimr {
         void Handle(TEvSyncerCommitDone::TPtr &ev, const TActorContext &ctx) {
             Y_UNUSED(ev);
             YDB_LOG_DEBUG_CTX(ctx, VDISKP(SyncerCtx->VCtx->VDiskLogPrefix, "TSyncerRLDFullSyncProxyActor(%s): FINISH", TargetVDiskId.ToString().data()));
-            ctx.Send(NotifyId, new TEvSyncerFullSyncedWithPeer(TargetVDiskId, FinishedTask->GetCurrent()));
+            ctx.Send(NotifyId, NActors::NewEvent<TEvSyncerFullSyncedWithPeer>(TargetVDiskId, FinishedTask->GetCurrent()));
             Die(ctx);
         }
 
@@ -193,7 +193,7 @@ namespace NKikimr {
         // HandlePoison
         ////////////////////////////////////////////////////////////////////////
         void FinishStopped(const TActorContext& ctx) {
-            ctx.Send(NotifyId, new TEvents::TEvGone);
+            ctx.Send(NotifyId, NActors::NewEvent<TEvents::TEvGone>());
             Die(ctx);
         }
 
@@ -201,7 +201,7 @@ namespace NKikimr {
             if (!Stopping) {
                 Stopping = true;
                 if (Job) {
-                    ctx.Send(Job, new TEvCancelFullSyncJob);
+                    ctx.Send(Job, NActors::NewEvent<TEvCancelFullSyncJob>());
                 } else {
                     FinishStopped(ctx);
                 }

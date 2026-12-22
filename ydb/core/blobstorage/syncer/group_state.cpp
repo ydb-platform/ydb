@@ -98,7 +98,7 @@ class TGroupStateActor : public TActorBootstrapped<TGroupStateActor> {
             Send(MakeBlobStorageNodeWardenID(group->RepairNode), request.release(), 0, group->RepairCookie);
         }
         if (group->RepairNode != SelfId().NodeId() && !--RepairNodeSubscriptions.at(group->RepairNode)) {
-            Send(TActivationContext::InterconnectProxy(group->RepairNode), new TEvents::TEvUnsubscribe);
+            Send(TActivationContext::InterconnectProxy(group->RepairNode), NActors::NewEvent<TEvents::TEvUnsubscribe>());
             RepairNodeSubscriptions.erase(group->RepairNode);
         }
         RunningRepairs.erase(group->RepairCookie);
@@ -231,7 +231,7 @@ class TGroupStateActor : public TActorBootstrapped<TGroupStateActor> {
         }
         group->ProposalCookie = ++NextCookie;
         Proposals.emplace(group->ProposalCookie, groupId);
-        Send(OwnerId, new TEvGroupState::TEvPropose(groupId, group->Info.Generation, group->Next), 0, group->ProposalCookie);
+        Send(OwnerId, NActors::NewEvent<TEvGroupState::TEvPropose>(groupId, group->Info.Generation, group->Next), 0, group->ProposalCookie);
     }
 
     void FinishStatusRound(ui32 groupId, TGroup* group) {
@@ -316,7 +316,7 @@ class TGroupStateActor : public TActorBootstrapped<TGroupStateActor> {
             Cursor = it == StatusPollGroups.end() ? *StatusPollGroups.begin() : *it;
         }
         RunRepairs();
-        Schedule(PollInterval, new TEvents::TEvWakeup);
+        Schedule(PollInterval, NActors::NewEvent<TEvents::TEvWakeup>());
     }
 
     void Handle(TEvGroupState::TEvProposalResult::TPtr& ev) {

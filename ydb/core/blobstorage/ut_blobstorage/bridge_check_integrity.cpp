@@ -50,7 +50,7 @@ namespace {
             return true;
         };
         env.Runtime->WrapInActorContext(edge, [&] {
-            SendToBSProxy(edge, groupId, new TEvBlobStorage::TEvCheckIntegrity(id, TInstant::Max(),
+            SendToBSProxy(edge, groupId, NActors::NewEvent<TEvBlobStorage::TEvCheckIntegrity>(id, TInstant::Max(),
                 NKikimrBlobStorage::FastRead, healthyFirst));
         });
         WaitUntil(env, [&] { return requests[0] && requests[1]; }, "both synchronized copies queried");
@@ -70,7 +70,7 @@ namespace {
                 }
             }
             const auto& request = requests[pile];
-            env.Runtime->Send(new IEventHandle(request->Sender, request->Recipient, reply.release(), 0,
+            env.Runtime->Send(IEventHandle::Create(request->Sender, request->Recipient, reply.release(), 0,
                 request->Cookie), request->Sender.NodeId());
             env.Sim(TDuration::MilliSeconds(100));
         };
@@ -122,26 +122,26 @@ Y_UNIT_TEST_SUITE(BridgeCheckIntegrity) {
             env.Runtime->WrapInActorContext(edge, [&] { SendToBSProxy(edge, target, ev); });
         };
 
-        send(groupId, new TEvBlobStorage::TEvPut(id, data, TInstant::Max()));
+        send(groupId, NActors::NewEvent<TEvBlobStorage::TEvPut>(id, data, TInstant::Max()));
         auto putResult = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvPutResult>(edge, false);
         UNIT_ASSERT_VALUES_EQUAL_C(putResult->Get()->Status, NKikimrProto::OK, putResult->Get()->ErrorReason);
 
-        send(partGroupId, new TEvBlobStorage::TEvCheckIntegrity(id, TInstant::Max(), NKikimrBlobStorage::FastRead));
+        send(partGroupId, NActors::NewEvent<TEvBlobStorage::TEvCheckIntegrity>(id, TInstant::Max(), NKikimrBlobStorage::FastRead));
         auto checkResult = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvCheckIntegrityResult>(edge, false);
         UNIT_ASSERT_VALUES_EQUAL_C(checkResult->Get()->Status, NKikimrProto::ERROR, checkResult->Get()->ErrorReason);
 
-        send(partGroupId, new TEvBlobStorage::TEvGet(id, 0, 0, TInstant::Max(), NKikimrBlobStorage::FastRead));
+        send(partGroupId, NActors::NewEvent<TEvBlobStorage::TEvGet>(id, 0, 0, TInstant::Max(), NKikimrBlobStorage::FastRead));
         auto getResult = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvGetResult>(edge, false);
         UNIT_ASSERT_VALUES_EQUAL_C(getResult->Get()->Status, NKikimrProto::ERROR, getResult->Get()->ErrorReason);
 
-        send(partGroupId, new TEvBlobStorage::TEvRange(id.TabletID(), TLogoBlobID(id.TabletID(), 0, 0, 0, 0, 0),
+        send(partGroupId, NActors::NewEvent<TEvBlobStorage::TEvRange>(id.TabletID(), TLogoBlobID(id.TabletID(), 0, 0, 0, 0, 0),
             TLogoBlobID(id.TabletID(), Max<ui32>(), Max<ui32>(), TLogoBlobID::MaxChannel, TLogoBlobID::MaxBlobSize,
             TLogoBlobID::MaxCookie), false, TInstant::Max(), true));
         auto rangeResult = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvRangeResult>(edge, false);
         UNIT_ASSERT_VALUES_EQUAL_C(rangeResult->Get()->Status, NKikimrProto::ERROR, rangeResult->Get()->ErrorReason);
 
         // fenced with the generation of the part, the check of the copy in the part is served
-        auto ev = std::make_unique<TEvBlobStorage::TEvCheckIntegrity>(id, TInstant::Max(),
+        auto ev = NActors::MakeEventUnique<TEvBlobStorage::TEvCheckIntegrity>(id, TInstant::Max(),
             NKikimrBlobStorage::FastRead);
         ev->ForceGroupGeneration = partGeneration;
         send(partGroupId, ev.release());
@@ -200,7 +200,7 @@ Y_UNIT_TEST_SUITE(BridgeCheckIntegrity) {
                 const TActorId edge = env.Runtime->AllocateEdgeActor(nodeId, __FILE__, __LINE__);
                 const TInstant deadline = env.Runtime->GetClock() + TDuration::Minutes(5);
                 for (;;) {
-                    env.Runtime->Send(new IEventHandle(TEvBlobStorage::EvScrubAwait, 0, vdiskActorId, edge, nullptr,
+                    env.Runtime->Send(IEventHandle::Create(TEvBlobStorage::EvScrubAwait, 0, vdiskActorId, edge, nullptr,
                         RandomNumber<ui64>()), nodeId);
                     auto ev = env.WaitForEdgeActorEvent<TEvScrubNotify>(edge, false, deadline);
                     UNIT_ASSERT_C(ev, "no successful scrub cycle of VDiskId# " << info->GetVDiskId(i));

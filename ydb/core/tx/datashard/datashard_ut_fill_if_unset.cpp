@@ -1,6 +1,7 @@
 #include "datashard_ut_common_kqp.h"
 
 #include <ydb/core/base/blobstorage.h>
+#include <ydb/core/base/tablet_pipecache.h>
 #include <ydb/core/protos/generated_column.pb.h>
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/testlib/tablet_helpers.h>
@@ -20,6 +21,7 @@
 #include <util/generic/map.h>
 
 #include <optional>
+#include <type_traits>
 
 namespace NKikimr {
 namespace {
@@ -906,6 +908,66 @@ Y_UNIT_TEST_SUITE(DataShardFillIfUnset) {
         UNIT_ASSERT_VALUES_EQUAL_C(correct.GetStatus(), NKikimrIndexBuilder::DONE, correct.DebugString());
         UNIT_ASSERT_VALUES_EQUAL(uploads, 1u);
         test.ExpectRows({{100, 93}});
+    }
+
+    Y_UNIT_TEST_TWIN(RetriedUploadDiagnostics, Generated) {
+        std::conditional_t<Generated, TGeneratedColumnScanTest, TFillIfUnsetTest> test;
+        auto request = [&] {
+            if constexpr (Generated) {
+                return test.MakeScan();
+            } else {
+                test.InsertKeys({100});
+                return test.MakeDefaultScan(1, test.TakeSnapshot());
+            }
+        }();
+        request->Record.MutableScanSettings()->SetMaxBatchRetries(1);
+        const auto buildId = request->Record.GetId();
+        TTestActorRuntime& runtime = test.Runtime;
+        const auto client = runtime.AllocateEdgeActor();
+        std::optional<NKikimrTxDataShard::TEvBuildIndexProgressResponse> progress;
+        auto observeProgress = runtime.AddObserver<TEvDataShard::TEvBuildIndexProgressResponse>([&](const auto& event) {
+            const auto& record = event->Get()->Record;
+            if (record.GetId() == buildId && record.GetStatus() == NKikimrIndexBuilder::IN_PROGRESS) {
+                progress = record;
+            }
+        });
+
+        TBlockEvents<TUpload> uploads(runtime);
+        runtime.SendToPipe(test.GetShardId(), client, request.Release(), 0, GetPipeConfigWithRetries());
+        runtime.WaitFor("first upload attempt", [&] { return !uploads.empty(); }, TDuration::Seconds(10));
+        UNIT_ASSERT_VALUES_EQUAL(uploads.size(), 1u);
+        const auto firstUploader = uploads.front()->Sender;
+        uploads.clear();
+
+        bool sawFailedAttempt = false;
+        auto observeFailure = runtime.AddObserver<TEvTxUserProxy::TEvUploadRowsResponse>([&](const auto& event) {
+            if (event->Sender == firstUploader) {
+                UNIT_ASSERT_VALUES_EQUAL(event->Get()->Status, Ydb::StatusIds::UNAVAILABLE);
+                UNIT_ASSERT_STRING_CONTAINS(event->Get()->Issues.ToString(), "Failed to connect to shard");
+                sawFailedAttempt = true;
+            }
+        });
+        runtime.Send(new IEventHandle(firstUploader, client, new TEvPipeCache::TEvDeliveryProblem(test.GetShardId(), false)));
+        runtime.WaitFor("retried upload attempt", [&] { return !uploads.empty(); }, TDuration::Seconds(10));
+        UNIT_ASSERT(sawFailedAttempt);
+        UNIT_ASSERT(!progress);
+        UNIT_ASSERT_VALUES_EQUAL(uploads.size(), 1u);
+        UNIT_ASSERT_VALUES_UNEQUAL(uploads.front()->Sender, firstUploader);
+        uploads.Stop().Unblock();
+
+        const auto terminal = test.WaitTerminalResponse();
+        UNIT_ASSERT_VALUES_EQUAL_C(terminal.GetStatus(), NKikimrIndexBuilder::DONE, terminal.DebugString());
+        UNIT_ASSERT(progress);
+        UNIT_ASSERT_VALUES_EQUAL(progress->GetUploadStatus(), Ydb::StatusIds::SUCCESS);
+        UNIT_ASSERT_VALUES_EQUAL(terminal.GetUploadStatus(), Ydb::StatusIds::SUCCESS);
+        const int expectedIssues = Generated ? 0 : 1;
+        UNIT_ASSERT_VALUES_EQUAL_C(progress->IssuesSize(), expectedIssues, progress->DebugString() + terminal.DebugString());
+        UNIT_ASSERT_VALUES_EQUAL_C(terminal.IssuesSize(), expectedIssues, terminal.DebugString());
+        if constexpr (!Generated) {
+            UNIT_ASSERT_STRING_CONTAINS(progress->GetIssues(0).message(), "Failed to connect to shard");
+            UNIT_ASSERT_VALUES_EQUAL(terminal.GetIssues(0).message(), progress->GetIssues(0).message());
+        }
+        test.ExpectRows({{100, Generated ? 93u : 555u}});
     }
 
     Y_UNIT_TEST_TWIN(RejectedGeneratedRoundPreservesScanAndTerminal, PreparationError) {

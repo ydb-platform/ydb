@@ -1550,8 +1550,8 @@ TRestoreResult TRestoreClient::CheckSecretsAndRewriteTheirPathsIfNeeded(TString&
     const TFsPath& fsPath, const TLog* log, NQuery::TQueryClient& queryClient)
 {
     auto secretSettings = GetSecretSettings(query);
-    TString restoreDatabase(DriverConfig.GetDatabase());
-    if (!restoreDatabase.empty() && !restoreDatabase.StartsWith('/')
+    TString restoreDatabase = NormalizePath(TString(DriverConfig.GetDatabase()));
+    if (!restoreDatabase.StartsWith('/')
         && AnyOf(secretSettings, [](const auto& setting) { return setting.Name == "INITIAL_TOKEN_SECRET_PATH"; }))
     {
         if (auto result = FindClusterRootPath(); !result.IsSuccess()) {

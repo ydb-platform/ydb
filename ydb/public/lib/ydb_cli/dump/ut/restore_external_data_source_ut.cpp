@@ -74,7 +74,7 @@ public:
 };
 
 void CheckRestore(const TString& root, bool schemaSecret, Ydb::StatusIds::StatusCode createStatus, bool malformedQuery = false,
-    const TString& database = "/Old", const TString& folder = "", const TString& driverDatabase = "")
+    const TString& database = "/Old", const TString& folder = "", const char* driverDatabase = nullptr)
 {
     NTesting::InitPortManagerFromEnv();
     const auto port = NTesting::GetFreePort();
@@ -103,7 +103,7 @@ void CheckRestore(const TString& root, bool schemaSecret, Ydb::StatusIds::Status
         << "  AUTH_METHOD = 'IAM',\n  SERVICE_ACCOUNT_ID = 'service-account',\n"
         << "  RESOURCE_ID = 'resource',\n  " << query.ExpectedSetting << " = '"
         << (schemaSecret ? "/Old/secrets/token" : "token") << "'\n);\n");
-    TDriver driver(TDriverConfig().SetEndpoint(endpoint).SetDatabase(driverDatabase.empty() ? root : driverDatabase)
+    TDriver driver(TDriverConfig().SetEndpoint(endpoint).SetDatabase(driverDatabase ? driverDatabase : root.c_str())
         .SetDiscoveryMode(EDiscoveryMode::Off).SetAuthToken("restore-user@builtin"));
     TClient client(driver);
     const auto result = client.Restore(path.GetPath(), root + folder,
@@ -144,6 +144,7 @@ Y_UNIT_TEST_SUITE(RestoreExternalDataSource) {
         CheckRestore("/New", true, Ydb::StatusIds::SUCCESS, false, "/Old", "/secrets");
         CheckRestore("/New", true, Ydb::StatusIds::SUCCESS, false, "/Old/", "/secrets");
         CheckRestore("/Root/tenant", true, Ydb::StatusIds::SUCCESS, false, "/Old", "/secrets", "tenant");
+        CheckRestore("/Root", true, Ydb::StatusIds::SUCCESS, false, "/Old", "/secrets", "");
     }
 
     Y_UNIT_TEST(SecretValidationErrorsArePropagated) {

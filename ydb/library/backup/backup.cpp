@@ -1140,10 +1140,8 @@ void BackupExternalDataSource(TDriver driver, const TString& db, const TString& 
     TString database = db;
     if (database.empty() || database == "/") {
         auto driverDatabase = NConsoleClient::NormalizePath(TString(driver.GetConfig().GetDatabase()));
-        if (!driverDatabase.empty() && !driverDatabase.StartsWith('/')
-            && description.properties().contains("INITIAL_TOKEN_SECRET_PATH"))
-        {
-            driverDatabase = JoinDatabasePath(FindClusterRootPath(driver), driverDatabase);
+        if (!driverDatabase.StartsWith('/') && description.properties().contains("INITIAL_TOKEN_SECRET_PATH")) {
+            driverDatabase = NConsoleClient::NormalizePath(JoinDatabasePath(FindClusterRootPath(driver), driverDatabase));
         }
         if (driverDatabase.StartsWith('/') && (!dbPath.StartsWith('/') || dbPath.StartsWith(driverDatabase + "/"))) {
             database = driverDatabase;

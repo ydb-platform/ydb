@@ -320,7 +320,7 @@ void PersistDDiskTouch(
     ui32 vChunkIndex)
 {
     auto request =
-        NActors::MakeEventUnique<TEvPartitionDirectPrivate::TEvSetVChunkTouched>(
+        std::make_unique<TEvPartitionDirectPrivate::TEvSetVChunkTouched>(
             vChunkIndex);
     auto future = request->UpdateCompleted.GetFuture();
 
@@ -618,7 +618,7 @@ void SendAddHostToDBG(
     env.Runtime->SendToPipe(
         partition,
         sender,
-        NActors::NewEvent<TEvPartitionDirectPrivate::TEvAddHostToDBG>(
+        new TEvPartitionDirectPrivate::TEvAddHostToDBG(
             dbgId,
             dbgConnectionsConfigGeneration),
         0,
@@ -640,7 +640,7 @@ void SendRemoveHostFromDBG(
     env.Runtime->SendToPipe(
         partition,
         sender,
-        NActors::NewEvent<TEvPartitionDirectPrivate::TEvRemoveHostFromDBG>(
+        new TEvPartitionDirectPrivate::TEvRemoveHostFromDBG(
             dbgId,
             hostIndex,
             dbgConnectionsConfigGeneration),
@@ -1385,7 +1385,7 @@ Y_UNIT_TEST_SUITE(TPartitionDirectTest)
         env.Runtime->SendToPipe(
             partition,
             sender,
-            NActors::NewEvent<TEvPartitionDirectPrivate::TEvAddHostToDBG>(0, 0),
+            new TEvPartitionDirectPrivate::TEvAddHostToDBG(0, 0),
             0,
             TTestActorSystem::GetPipeConfigWithRetries());
         runtime->DestroyActor(sender);
@@ -1453,7 +1453,7 @@ Y_UNIT_TEST_SUITE(TPartitionDirectTest)
             env.Runtime->SendToPipe(
                 partition,
                 sender,
-                NActors::NewEvent<TEvPartitionDirectPrivate::TEvAddHostToDBG>(0, 0),
+                new TEvPartitionDirectPrivate::TEvAddHostToDBG(0, 0),
                 0,
                 TTestActorSystem::GetPipeConfigWithRetries());
             runtime->DestroyActor(sender);
@@ -1809,7 +1809,7 @@ Y_UNIT_TEST_SUITE(TPartitionDirectTest)
         runtime->SendToPipe(
             partition,
             sender,
-            NActors::NewEvent<TEvPartitionDirectPrivate::TEvPoison>("test shutdown"),
+            new TEvPartitionDirectPrivate::TEvPoison("test shutdown"),
             0,
             TTestActorSystem::GetPipeConfigWithRetries());
         runtime->DestroyActor(sender);
@@ -3641,7 +3641,8 @@ Y_UNIT_TEST_SUITE(TPartitionDirectTest)
         runtime->SendToPipe(
             tabletId,
             edge,
-            NActors::NewEvent<TEvPartitionDirectPrivate::TEvPoison>("test"),
+            std::make_unique<TEvPartitionDirectPrivate::TEvPoison>("test")
+                .release(),
             0,
             TTestActorSystem::GetPipeConfigWithRetries());
 
@@ -3811,7 +3812,7 @@ Y_UNIT_TEST_SUITE(TPartitionDirectTest)
             env.Runtime->SendToPipe(
                 partition,
                 sender,
-                NActors::NewEvent<TEvPartitionDirectPrivate::TEvAddHostToDBG>(
+                new TEvPartitionDirectPrivate::TEvAddHostToDBG(
                     dbgId,
                     dbgConnectionsConfigGeneration),
                 0,

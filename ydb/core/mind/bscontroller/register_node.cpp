@@ -421,6 +421,7 @@ public:
                 Self->SendInReply(*Request, std::move(Response));
                 Self->Execute(new TTxUpdateNodeDrives(std::move(UpdateNodeDrivesRecord), Self));
             }
+            Self->ScheduleSyncers();
         }
         Self->ShredState.OnNodeReportTxComplete();
     }

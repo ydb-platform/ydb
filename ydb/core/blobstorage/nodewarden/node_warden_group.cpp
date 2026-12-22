@@ -155,7 +155,7 @@ namespace NKikimr::NStorage {
     }
 
     void TNodeWarden::ApplyGroupInfo(ui32 groupId, ui32 generation, const NKikimrBlobStorage::TGroupInfo *newGroup,
-            bool fromController, bool fromResolver) {
+            bool fromController, bool fromResolver, THashMap<TGroupId, bool> *pendingLayouts) {
         // if the group is marked as 'ejected', this is a race
         if (EjectedGroups.count(groupId)) {
             return;
@@ -385,15 +385,22 @@ namespace NKikimr::NStorage {
         }
 
         if (previousInfo != group.Info) {
+            auto updateLayouts = [&](TGroupId id, bool resolveMissing = false) {
+                if (!pendingLayouts) {
+                    SendBridgeReadLayouts(id, resolveMissing);
+                } else if (BridgeReadLayoutSubscribers.contains(id)) {
+                    (*pendingLayouts)[id] |= resolveMissing;
+                }
+            };
             const auto id = TGroupId::FromValue(groupId);
-            SendBridgeReadLayouts(id, true);
+            updateLayouts(id, true);
             const auto parent = group.Info ? group.Info->GetBridgeProxyGroupId() : std::nullopt;
             const auto previousParent = previousInfo ? previousInfo->GetBridgeProxyGroupId() : std::nullopt;
             if (parent && *parent != id) {
-                SendBridgeReadLayouts(*parent);
+                updateLayouts(*parent);
             }
             if (previousParent && previousParent != parent && *previousParent != id) {
-                SendBridgeReadLayouts(*previousParent);
+                updateLayouts(*previousParent);
             }
         }
 
@@ -422,6 +429,8 @@ namespace NKikimr::NStorage {
 
     void TNodeWarden::ApplyGroupInfoFromServiceSet(const NKikimrBlobStorage::TNodeWardenServiceSet& serviceSet,
             bool isStatic, bool comprehensive) {
+        // A proxy can precede its parts in the same service set. Resolve missing layouts only after applying them all.
+        THashMap<TGroupId, bool> pendingLayouts;
         std::unordered_set<ui32> seenGroupIds;
         for (const auto& group : serviceSet.GetGroups()) {
             const ui32 groupId = group.GetGroupID();
@@ -431,8 +440,11 @@ namespace NKikimr::NStorage {
                 if (isStatic) {
                     seenGroupIds.insert(groupId);
                 }
-                ApplyGroupInfo(groupId, group.GetGroupGeneration(), &group, true, false);
+                ApplyGroupInfo(groupId, group.GetGroupGeneration(), &group, true, false, &pendingLayouts);
             }
+        }
+        for (const auto& [id, resolveMissing] : pendingLayouts) {
+            SendBridgeReadLayouts(id, resolveMissing);
         }
         if (isStatic && comprehensive) {
             for (const ui32 groupId : StaticGroupIds) {

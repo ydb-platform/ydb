@@ -192,6 +192,8 @@ void DistributeMemoryBudget(const std::vector<TTreeElement*>& children, ui64 bud
     }
 }
 
+} // namespace
+
 ui64 CalculateColdStartShare(ui64 startBudget, ui64 limit, double weight, double activeWeightSum) {
     if (limit == 0 || startBudget == 0) {
         return 0;
@@ -204,8 +206,6 @@ ui64 CalculateColdStartShare(ui64 startBudget, ui64 limit, double weight, double
     const ui64 share = raw >= static_cast<long double>(cap) ? cap : static_cast<ui64>(raw);
     return Max<ui64>(share, 1);
 }
-
-} // namespace
 
 void TTreeElement::DistributeFairShare() {
     const ui64 totalGuaranteedShare = GetChildrenCpuGuarantee();
@@ -397,15 +397,14 @@ void TQuery::UpdateCpuBottomUp(ui64 totalCpuLimit, TDuration period) {
 ui64 TQuery::UpdateMemoryBottomUp() {
     if (IsClosing()) {
         MemoryDemand = MemoryUsage;
-        HasActiveMemoryConsumer = false;
     } else {
         const ui64 liveMemoryDemand = MemoryUsage + Min(PendingOptionalDemand, Infinity() - MemoryUsage);
         MemoryDemand = Max(MemoryDemand, liveMemoryDemand);
-        HasActiveMemoryConsumer = GetMemoryLimit() > 0;
     }
     const ui64 unclampedMemoryDemand = GetMemoryLimit() > 0 ? MemoryDemand : 0;
 
     TTreeElement::UpdateMemoryBottomUp();
+    HasActiveMemoryConsumer = !IsClosing() && MemoryDemand > 0;
     return unclampedMemoryDemand;
 }
 

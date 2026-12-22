@@ -95,7 +95,37 @@ void TQuery::CreateSnapshot(const NSnapshot::TPool& pool) {
         snapshot->MemoryStartShare = Infinity();
         MemoryFairShare = Infinity();
     } else {
-        const ui64 memoryShare = pool.MemoryFairShare > 0 ? pool.MemoryFairShare : pool.MemoryStartShare;
+        ui64 poolMemoryShare = pool.MemoryFairShare > 0 ? pool.MemoryFairShare : pool.MemoryStartShare;
+        double activeWeightSum = 0;
+        ui64 closingMemoryUsage = 0;
+        if (const auto* parent = GetParent()) {
+            parent->ForEachChild<TQuery>([&](const TQuery* child, size_t) {
+                if (child == this || child->ReadOnly) {
+                    return;
+                }
+                if (child->IsClosing()) {
+                    const ui64 usage = child->MemoryUsage;
+                    closingMemoryUsage += Min(usage, Infinity() - closingMemoryUsage);
+                } else if (child->MemoryDemand > 0 || child->MemoryUsage > 0 || child->PendingOptionalDemand > 0) {
+                    const auto childSnapshot = child->GetSnapshot();
+                    activeWeightSum += childSnapshot ? childSnapshot->GetWeight() : snapshot->GetWeight();
+                }
+            });
+        } else {
+            pool.ForEachChild<NSnapshot::TQuery>([&](const NSnapshot::TQuery* child, size_t) {
+                if (child->IsClosing()) {
+                    closingMemoryUsage += Min(child->MemoryUsage, Infinity() - closingMemoryUsage);
+                } else if (child->HasActiveMemoryConsumer) {
+                    activeWeightSum += child->GetWeight();
+                }
+            });
+        }
+        if (poolMemoryShare != Infinity()) {
+            poolMemoryShare -= Min(closingMemoryUsage, poolMemoryShare);
+        }
+        const ui64 memoryShare = activeWeightSum > 0
+            ? NSnapshot::CalculateColdStartShare(poolMemoryShare, snapshot->GetMemoryLimit(), snapshot->GetWeight(), activeWeightSum)
+            : Min(poolMemoryShare, snapshot->GetMemoryLimit());
         snapshot->MemoryFairShare = memoryShare;
         snapshot->MemoryStartShare = memoryShare;
         MemoryFairShare = memoryShare;

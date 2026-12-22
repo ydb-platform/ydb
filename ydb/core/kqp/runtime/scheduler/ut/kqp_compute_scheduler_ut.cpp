@@ -4968,6 +4968,68 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerMemory) {
         mHeavy.DecreaseDemand(1'000);
     }
 
+    Y_UNIT_TEST(EmptyCoordinatorsDoNotStealHeadroomAndActivePoolColdStartsFairly) {
+        /*
+            Scenario:
+            - Empty TKqpExecuter coordinator registrations (MemoryDemand == 0, MemoryUsage == 0) in a
+              sibling pool or in the same pool do not mark HasActiveMemoryConsumer, so active consumers
+              keep 100% of Pass-2 headroom while empty coordinators still receive MemoryStartShare.
+            - Newcomers arriving mid-tick into an already active pool receive CalculateColdStartShare
+              (poolShare / (K + 1)) via CreateSnapshot instead of 100% of the loaded pool.
+        */
+        auto scheduler = MakeScheduler(1'000);
+        scheduler->SetMandatoryMemoryReserve(20.0);
+        scheduler->AddOrUpdatePool("db1", "pActive", {});
+        scheduler->AddOrUpdatePool("db1", "pCoord", {});
+
+        auto qActive = scheduler->AddOrUpdateQuery("db1", "pActive", 1);
+        auto qCoord = scheduler->AddOrUpdateQuery("db1", "pCoord", 2);
+        auto qSamePoolCoord = scheduler->AddOrUpdateQuery("db1", "pActive", 3);
+        TSchedulableMemory mActive(qActive);
+        mActive.IncreaseDemand(100);
+        scheduler->UpdateFairShare();
+
+        // 1. Neither pCoord nor qSamePoolCoord steals Pass-2 headroom from qActive, while both still get
+        //    weighted cold-start shares (1000 / 2 = 500) published to their dynamic queries.
+        const auto pActiveSnap = scheduler->GetSnapshotPool("db1", "pActive");
+        const auto pCoordSnap = scheduler->GetSnapshotPool("db1", "pCoord");
+        UNIT_ASSERT_VALUES_EQUAL(pActiveSnap->MemoryFairShare, 1'000);
+        UNIT_ASSERT_VALUES_EQUAL(pCoordSnap->MemoryFairShare, 0);
+        UNIT_ASSERT_VALUES_EQUAL(pCoordSnap->MemoryStartShare, 500);
+
+        UNIT_ASSERT_VALUES_EQUAL(qActive->GetSnapshot()->MemoryFairShare, 1'000);
+        UNIT_ASSERT_VALUES_EQUAL(ui64(qActive->MemoryFairShare), 1'000);
+        UNIT_ASSERT_VALUES_EQUAL(mActive.GetAvailability(), 800);
+
+        UNIT_ASSERT_VALUES_EQUAL(qSamePoolCoord->GetSnapshot()->MemoryFairShare, 0);
+        UNIT_ASSERT_VALUES_EQUAL(qSamePoolCoord->GetSnapshot()->MemoryStartShare, 500);
+        UNIT_ASSERT_VALUES_EQUAL(ui64(qSamePoolCoord->MemoryFairShare), 500);
+        UNIT_ASSERT_VALUES_EQUAL(TSchedulableMemory(qSamePoolCoord).GetAvailability(), 400);
+
+        UNIT_ASSERT_VALUES_EQUAL(qCoord->GetSnapshot()->MemoryFairShare, 0);
+        UNIT_ASSERT_VALUES_EQUAL(qCoord->GetSnapshot()->MemoryStartShare, 500);
+        UNIT_ASSERT_VALUES_EQUAL(ui64(qCoord->MemoryFairShare), 500);
+        UNIT_ASSERT_VALUES_EQUAL(TSchedulableMemory(qCoord).GetAvailability(), 400);
+
+        UNIT_ASSERT(scheduler->RemoveQuery(2));
+        UNIT_ASSERT(scheduler->RemoveQuery(3));
+        scheduler->UpdateFairShare();
+
+        // 2. Sequential mid-tick newcomers in active pActive (1 active consumer qActive) get 1000/2 = 500
+        //    and then 1000/3 = 333 via CreateSnapshot instead of 1000.
+        auto [qNew1, init1] = scheduler->AddOrUpdateQuery("db1", "pActive", 10, 100);
+        UNIT_ASSERT_VALUES_EQUAL(ui64(qNew1->MemoryFairShare), 500);
+        UNIT_ASSERT_VALUES_EQUAL(TSchedulableMemory(qNew1).GetAvailability(), 400);
+
+        auto [qNew2, init2] = scheduler->AddOrUpdateQuery("db1", "pActive", 11, 100);
+        UNIT_ASSERT_VALUES_EQUAL(ui64(qNew2->MemoryFairShare), 333);
+        UNIT_ASSERT_VALUES_EQUAL(TSchedulableMemory(qNew2).GetAvailability(), 266);
+
+        init1.reset();
+        init2.reset();
+        mActive.DecreaseDemand(100);
+    }
+
 }
 
 } // namespace NKikimr::NKqp::NScheduler

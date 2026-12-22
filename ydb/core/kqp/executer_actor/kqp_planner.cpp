@@ -647,9 +647,11 @@ NYql::NDqProto::TDqTask* TKqpPlanner::SerializeTaskForExecution(const TTask& tas
 
 // optimizeProtoForLocalExecution - if we want to execute compute actor locally and don't want to serialize & then deserialize proto message
 // instead we just give ptr to proto message and after that we swap/copy it
-std::unique_ptr<IEventHandle> TKqpPlanner::ExecuteDataComputeTask(ui64 taskId, ui32 computeTasksSize) {
+std::unique_ptr<IEventHandle> TKqpPlanner::ExecuteDataComputeTask(ui64 taskId, ui32 computeTasksSize, NYql::NDqProto::TDqTask* taskDesc) {
     auto& task = TasksGraph.GetTask(taskId);
-    auto* taskDesc = SerializeTaskForExecution(task);
+    if (!taskDesc) {
+        taskDesc = SerializeTaskForExecution(task);
+    }
 
     if (!QueryQuotaManager && NScheduler::IsMemoryScheduled()) {
         // the pool limits the memory in the scheduler, not in the resource manager
@@ -780,18 +782,47 @@ std::unique_ptr<IEventHandle> TKqpPlanner::PlanExecution() {
     PrepareCheckpoints();
 
     auto executeLocalTasks = [this](const TVector<ui64>& tasks) -> std::unique_ptr<IEventHandle> {
-        const ui64 lightLimit = CaFactory_ ? CaFactory_->MkqlLightProgramMemoryLimit.load() : 0;
-        NScheduler::TSchedulableMemoryPtr initialMemory;
-        if (Query && lightLimit > 0 && tasks.size() > 1 && NScheduler::IsMemoryScheduled()) {
-            initialMemory = std::make_shared<NScheduler::TSchedulableMemory>(Query);
-            initialMemory->IncreaseDemand(tasks.size() * lightLimit);
+        if (!Query || tasks.size() <= 1 || !NScheduler::IsMemoryScheduled()) {
+            for (ui64 taskId : tasks) {
+                if (auto error = ExecuteDataComputeTask(taskId, tasks.size())) {
+                    return error;
+                }
+            }
+            return nullptr;
         }
+
+        ui64 lightLimit = 0;
+        ui64 heavyLimit = 0;
+        if (CaFactory_) {
+            lightLimit = CaFactory_->MkqlLightProgramMemoryLimit;
+            heavyLimit = CaFactory_->MkqlHeavyProgramMemoryLimit;
+        }
+        struct TPreparedLocalTask {
+            ui64 TaskId = 0;
+            NYql::NDqProto::TDqTask* Desc = nullptr;
+            ui64 InitialDemand = 0;
+        };
+        TVector<TPreparedLocalTask> prepared;
+        prepared.reserve(tasks.size());
+        ui64 totalInitialDemand = 0;
         for (ui64 taskId : tasks) {
-            if (auto error = ExecuteDataComputeTask(taskId, tasks.size())) {
+            auto* desc = SerializeTaskForExecution(TasksGraph.GetTask(taskId));
+            const ui64 demand = lightLimit + EstimateTaskElasticMemory(*desc, lightLimit, lightLimit, heavyLimit);
+            totalInitialDemand += demand;
+            prepared.push_back({.TaskId = taskId, .Desc = desc, .InitialDemand = demand});
+        }
+
+        NScheduler::TSchedulableMemoryPtr initialMemory;
+        if (totalInitialDemand > 0) {
+            initialMemory = std::make_shared<NScheduler::TSchedulableMemory>(Query);
+            initialMemory->IncreaseDemand(totalInitialDemand);
+        }
+        for (const auto& item : prepared) {
+            if (auto error = ExecuteDataComputeTask(item.TaskId, tasks.size(), item.Desc)) {
                 return error;
             }
-            if (initialMemory) {
-                initialMemory->DecreaseDemand(lightLimit);
+            if (initialMemory && item.InitialDemand > 0) {
+                initialMemory->DecreaseDemand(item.InitialDemand);
             }
         }
         return nullptr;

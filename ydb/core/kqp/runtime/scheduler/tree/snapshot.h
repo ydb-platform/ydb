@@ -8,6 +8,8 @@ namespace NKikimr::NKqp::NScheduler::NHdrf::NSnapshot {
 
     using TQueriesToResume = std::vector<std::pair<NDynamic::TQueryPtr, ui64>>;
 
+    ui64 CalculateColdStartShare(ui64 startBudget, ui64 limit, double weight, double activeWeightSum);
+
     struct TTreeElement : public virtual TTreeElementBase<ETreeType::SNAPSHOT>, public TStaticAttributes {
         const std::weak_ptr<NDynamic::TTreeElement> Origin;
 

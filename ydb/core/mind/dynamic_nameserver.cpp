@@ -48,7 +48,7 @@ public:
 
     void SendRequest() {
         Owner->OpenPipe(Config->NodeBrokerPipe);
-        TAutoPtr<TEvNodeBroker::TEvResolveNode> request = new TEvNodeBroker::TEvResolveNode();
+        TAutoPtr<TEvNodeBroker::TEvResolveNode> request = new TEvNodeBroker::TEvResolveNode;
         request->Record.SetNodeId(NodeId);
         NTabletPipe::SendData(TActorBase::SelfId(), Config->NodeBrokerPipe, request.Release());
     }
@@ -340,7 +340,7 @@ void TDynamicNameserver::RequestEpochUpdate(ui32 domain,
 {
     OpenPipe(domain);
 
-    TAutoPtr<TEvNodeBroker::TEvListNodes> request = new TEvNodeBroker::TEvListNodes();
+    TAutoPtr<TEvNodeBroker::TEvListNodes> request = new TEvNodeBroker::TEvListNodes;
     request->Record.SetMinEpoch(epoch);
     NTabletPipe::SendData(ctx, DynamicConfigs[domain]->NodeBrokerPipe, request.Release());
     EpochUpdates[domain] = epoch;
@@ -642,7 +642,7 @@ void TDynamicNameserver::Handle(TEvInterconnect::TEvListNodes::TPtr &ev,
             if (const auto& d = dinfo->Domain) {
                 ui32 domain = d->DomainUid;
                 if (ProtocolState == EProtocolState::UseEpochProtocol) {
-                    TAutoPtr<TEvNodeBroker::TEvListNodes> request = new TEvNodeBroker::TEvListNodes();
+                    TAutoPtr<TEvNodeBroker::TEvListNodes> request = new TEvNodeBroker::TEvListNodes;
                     request->Record.SetCachedVersion(DynamicConfigs[domain]->Epoch.Version);
                     NTabletPipe::SendData(ctx, DynamicConfigs[domain]->NodeBrokerPipe, request.Release());
                 } else if (ProtocolState == EProtocolState::UseDeltaProtocol) {

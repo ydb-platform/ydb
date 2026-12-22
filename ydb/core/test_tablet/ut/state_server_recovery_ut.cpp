@@ -102,7 +102,7 @@ void RecoverStateServer(EInterruption interruption) {
         auto readState = std::make_unique<TEvStateServerRequest>();
         readState->Record.MutableRead()->SetTabletId(tabletId);
         readState->Record.MutableRead()->SetGeneration(generation);
-        runtime.Send(IEventHandle::Create(MakeStateServerInterfaceActorId(), edge, readState.release()));
+        runtime.Send(new IEventHandle(MakeStateServerInterfaceActorId(), edge, readState.release()));
         auto state = runtime.GrabEdgeEventRethrow<TEvStateServerReadResult>(edge);
         const auto& record = state->Get()->Record;
         UNIT_ASSERT_EQUAL(record.GetStatus(), TStateServer::OK);

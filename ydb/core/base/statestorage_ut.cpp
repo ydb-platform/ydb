@@ -19,9 +19,8 @@ Y_UNIT_TEST_SUITE(TStateStorageEventScopes) {
     bool Passes(ui32 type, const TScopeId& origin, const TScopeId& local) {
         auto filter = std::make_shared<TEventFilter>();
         RegisterStateStorageEventScopes(filter);
-        auto ev = IEventHandle::CreateUnique(TActorId(), type, 0, TActorId(), TActorId(), nullptr, 0,
-            origin, NWilson::TTraceId{});
-        return filter->CheckIncomingEvent(*ev, local);
+        IEventHandle ev(TActorId(), type, 0, TActorId(), TActorId(), nullptr, 0, origin, {});
+        return filter->CheckIncomingEvent(ev, local);
     }
 
     const TScopeId SystemScope(0, 1);

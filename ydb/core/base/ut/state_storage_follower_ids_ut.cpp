@@ -652,7 +652,7 @@ void KillNodeAndWaitForRestart(
         << "\n";
 
     runtime.Send(
-        IEventHandle::Create(
+        new IEventHandle(
             MakeLocalID(nodeId),
             TActorId(),
             new TEvents::TEvPoisonPill()

@@ -392,7 +392,7 @@ void TBoardSubscriberTestBase::ResubscribeAfterReplicaShutdown() {
     UNIT_ASSERT_VALUES_EQUAL(lookups.size(), 1);
 
     // the shutdown comes with the cookie of the lookup it answers
-    Context->Send(IEventHandle::Create(lookups.front().Sender, replica, new TEvStateStorage::TEvReplicaShutdown(), 0,
+    Context->Send(new IEventHandle(lookups.front().Sender, replica, new TEvStateStorage::TEvReplicaShutdown(), 0,
         lookups.front().Cookie), 1, true);
     Context->WaitFor("another lookup of the replica", [&] { return lookups.size() > 1; }, TDuration::Seconds(30));
 }
@@ -419,7 +419,7 @@ void TBoardSubscriberTestBase::ResubscribeAfterUndeliveredReconnect() {
             if (lookups.size() == 2) {
                 // the lookup of the reconnect finds no replica actor
                 undelivered = true;
-                Context->Send(IEventHandle::Create(ev->Sender, replica, new TEvents::TEvUndelivered(
+                Context->Send(new IEventHandle(ev->Sender, replica, new TEvents::TEvUndelivered(
                     TEvStateStorage::TEvReplicaBoardLookup::EventType, TEvents::TEvUndelivered::ReasonActorUnknown), 0,
                     ev->Cookie), 1, true);
                 ev.Reset();
@@ -443,7 +443,7 @@ void TBoardSubscriberTestBase::ResubscribeAfterUndeliveredReconnect() {
     }
     UNIT_ASSERT_VALUES_EQUAL(lookups.size(), 1);
 
-    Context->Send(IEventHandle::Create(lookups.front().Sender, replica, new TEvStateStorage::TEvReplicaShutdown(), 0,
+    Context->Send(new IEventHandle(lookups.front().Sender, replica, new TEvStateStorage::TEvReplicaShutdown(), 0,
         lookups.front().Cookie), 1, true);
     Context->WaitFor("the lookup of the reconnect", [&] { return undelivered; }, TDuration::Seconds(30));
     Context->WaitFor("another lookup of the replica after the undelivered one", [&] { return lookups.size() > 2; },
@@ -540,7 +540,7 @@ void TBoardSubscriberTestBase::RepublishAfterInitialUndelivery() {
 
         if (publicationAttempts == 1) {
             Context->EnableScheduleForActor(ev->Sender);
-            Context->Send(IEventHandle::Create(
+            Context->Send(new IEventHandle(
                 ev->Sender,
                 ev->Recipient,
                 new TEvents::TEvUndelivered(
@@ -798,7 +798,7 @@ void TBoardSubscriberTestBase::CheckLookupWithMissingReplica(bool silent, bool q
         if (ev->GetTypeRewrite() == TEvStateStorage::TEvReplicaBoardLookup::EventType
                 && (ev->Recipient == replicas.back() || (!quorum && ev->Recipient == replicas[1]))) {
             if (!silent) {
-                Context->Send(IEventHandle::Create(ev->Sender, ev->Recipient,
+                Context->Send(new IEventHandle(ev->Sender, ev->Recipient,
                     new TEvents::TEvUndelivered(ev->GetTypeRewrite(), TEvents::TEvUndelivered::ReasonActorUnknown),
                     0, ev->Cookie), 0);
             }

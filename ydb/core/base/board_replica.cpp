@@ -137,14 +137,14 @@ class TBoardReplicaActor : public TActorBootstrapped<TBoardReplicaActor> {
         }
 
         auto reply = std::make_unique<TEvStateStorage::TEvReplicaBoardPublishAck>();
-        TAutoPtr<IEventHandle> resp = IEventHandle::Create(
+        auto resp = std::make_unique<IEventHandle>(
             owner, SelfId(), reply.release(),
             IEventHandle::FlagTrackDelivery, ev->Cookie);
 
         if (ev->InterconnectSession) {
             resp->Rewrite(TEvInterconnect::EvForward, ev->InterconnectSession);
         }
-        TActivationContext::Send(resp);
+        TActivationContext::Send(resp.release());
     }
 
     void CleanupEntry(ui32 entryIndex, TActorId session) {
@@ -305,12 +305,12 @@ class TBoardReplicaActor : public TActorBootstrapped<TBoardReplicaActor> {
             }
         }
 
-        TAutoPtr<IEventHandle> resp = IEventHandle::Create(
+        auto resp = std::make_unique<IEventHandle>(
             ev->Sender, SelfId(), reply.release(), flags, ev->Cookie);
         if (ev->InterconnectSession) {
             resp->Rewrite(TEvInterconnect::EvForward, ev->InterconnectSession);
         }
-        TActivationContext::Send(resp);
+        TActivationContext::Send(resp.release());
     }
 
     void Handle(TEvents::TEvUndelivered::TPtr &ev) {

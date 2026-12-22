@@ -142,7 +142,7 @@ Y_UNIT_TEST_SUITE(TTabletResolver) {
         auto* ready = update->Record.AddReadyFollowers();
         ActorIdToProto(follower, ready->MutableActorId());
         TEvTablet::SetReadyFollower(ready, followerId, userFollower);
-        runtime.Send(IEventHandle::Create(subscription->Sender, leader, update.Release(), 0, subscription->Cookie), 0, true);
+        runtime.Send(new IEventHandle(subscription->Sender, leader, update.Release(), 0, subscription->Cookie), 0, true);
 
         // State Storage still has no followers. Only the announcement can resolve this ID.
         TEvTabletResolver::TEvForward::TResolveFlags flags;
@@ -162,7 +162,7 @@ Y_UNIT_TEST_SUITE(TTabletResolver) {
         auto connect = runtime.GrabEdgeEventRethrow<TEvTabletPipe::TEvConnect>(follower, TDuration::Seconds(5));
         UNIT_ASSERT(connect);
         // Delivery to a vanished local interconnect session preserves the original remote sender.
-        runtime.Send(IEventHandle::Create(pipe, follower, new TEvents::TEvUndelivered(
+        runtime.Send(new IEventHandle(pipe, follower, new TEvents::TEvUndelivered(
             TEvTabletPipe::TEvConnect::EventType, TEvents::TEvUndelivered::ReasonActorUnknown), 0, connect->Cookie));
         auto failed = runtime.GrabEdgeEventRethrow<TEvTabletPipe::TEvClientConnected>(pipeOwner, TDuration::Seconds(5));
         UNIT_ASSERT(failed);
@@ -175,7 +175,7 @@ Y_UNIT_TEST_SUITE(TTabletResolver) {
         auto active = MakeHolder<TEvTablet::TEvTabletStateUpdate>(tabletId, probe->Get()->Record.GetSeqNo(),
             NKikimrTabletBase::TEvTabletStateUpdate::StateActive, userFollower);
         active->Record.SetLeader(false);
-        runtime.Send(IEventHandle::Create(probe->Sender, follower, active.Release(), 0, probe->Cookie), 1, true);
+        runtime.Send(new IEventHandle(probe->Sender, follower, active.Release(), 0, probe->Cookie), 1, true);
         UNIT_ASSERT_VALUES_EQUAL(DoResolveTablet(runtime, tabletId, flags)->Tablet, follower);
     }
 

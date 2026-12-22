@@ -330,7 +330,7 @@ Y_UNIT_TEST_SUITE(TTenantPoolTests) {
         checker(runtime.GrabEdgeEvent<TEvStatus>(sender), EState::TENANT_ASSIGNED);
 
         // Get status from domain pool
-        runtime.Send(IEventHandle::Create(tenantPool, sender, new TEvTenantPool::TEvGetStatus(true)));
+        runtime.Send(new IEventHandle(tenantPool, sender, new TEvTenantPool::TEvGetStatus(true)));
         checker(runtime.GrabEdgeEvent<TEvStatus>(sender), expected);
     }
 

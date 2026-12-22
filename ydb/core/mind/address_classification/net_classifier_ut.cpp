@@ -184,7 +184,7 @@ Y_UNIT_TEST_SUITE(TNetClassifierTest) {
         NHttp::TEvHttpProxy::TEvHttpIncomingRequest* request = actorSystem.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(handle);
         UNIT_ASSERT_EQUAL(request->Request->URL, uri);
 
-        actorSystem.Send(NActors::IEventHandle::Create(handle->Sender, serverId, MakeHttpResponse(request, FormNetData())), 0, true);
+        actorSystem.Send(new NActors::IEventHandle(handle->Sender, serverId, MakeHttpResponse(request, FormNetData())), 0, true);
 
         // subscriber waits for proper net data update
         while (true) {

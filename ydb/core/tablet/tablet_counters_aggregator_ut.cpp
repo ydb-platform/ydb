@@ -97,7 +97,7 @@ void TestHeavy(const ui32 v, ui32 numWorkers) {
             }
         }
         Cerr << "Sending message to " << cc[i % numWorkers] << " from " << aggregatorId <<  " id " << i << "\n";
-        runtime.Send(NActors::IEventHandle::Create(cc[i % numWorkers], aggregatorId, response.Release(), 0, i), 0, true);
+        runtime.Send(new NActors::IEventHandle(cc[i % numWorkers], aggregatorId, response.Release(), 0, i), 0, true);
     }
     {
         TDispatchOptions options;
@@ -889,7 +889,7 @@ Y_UNIT_TEST_SUITE(TTabletLabeledCountersAggregator) {
             counter1.SetValue(13);
             counter1.SetType(TLabeledCounterOptions::CT_SIMPLE);
             counter1.SetAggregateFunc(TLabeledCounterOptions::EAF_SUM);
-            runtime.Send(NActors::IEventHandle::Create(cc[0], edge, response.Release(), 0, 1), 0, true);
+            runtime.Send(new NActors::IEventHandle(cc[0], edge, response.Release(), 0, 1), 0, true);
         }
 
         {
@@ -904,7 +904,7 @@ Y_UNIT_TEST_SUITE(TTabletLabeledCountersAggregator) {
             counter1.SetValue(13);
             counter1.SetType(TLabeledCounterOptions::CT_SIMPLE);
             counter1.SetAggregateFunc(TLabeledCounterOptions::EAF_SUM);
-            runtime.Send(NActors::IEventHandle::Create(cc[1], edge, response.Release(), 0, 2), 0, true);
+            runtime.Send(new NActors::IEventHandle(cc[1], edge, response.Release(), 0, 2), 0, true);
         }
 
         {
@@ -919,7 +919,7 @@ Y_UNIT_TEST_SUITE(TTabletLabeledCountersAggregator) {
             counter1.SetValue(13);
             counter1.SetType(TLabeledCounterOptions::CT_SIMPLE);
             counter1.SetAggregateFunc(TLabeledCounterOptions::EAF_SUM);
-            runtime.Send(NActors::IEventHandle::Create(cc[2], edge, response.Release(), 0, 3), 0, true);
+            runtime.Send(new NActors::IEventHandle(cc[2], edge, response.Release(), 0, 3), 0, true);
         }
 
         runtime.DispatchEvents();
@@ -997,7 +997,7 @@ Y_UNIT_TEST_SUITE(TTabletLabeledCountersAggregator) {
             counter1.SetValue(13);
             counter1.SetType(TLabeledCounterOptions::CT_SIMPLE);
             counter1.SetAggregateFunc(TLabeledCounterOptions::EAF_SUM);
-            runtime.Send(NActors::IEventHandle::Create(cc[0], edge, response.Release(), 0, 1), 0, true);
+            runtime.Send(new NActors::IEventHandle(cc[0], edge, response.Release(), 0, 1), 0, true);
         }
 
         {
@@ -1012,7 +1012,7 @@ Y_UNIT_TEST_SUITE(TTabletLabeledCountersAggregator) {
             counter1.SetValue(13);
             counter1.SetType(TLabeledCounterOptions::CT_SIMPLE);
             counter1.SetAggregateFunc(TLabeledCounterOptions::EAF_SUM);
-            runtime.Send(NActors::IEventHandle::Create(cc[1], edge, response.Release(), 0, 2), 0, true);
+            runtime.Send(new NActors::IEventHandle(cc[1], edge, response.Release(), 0, 2), 0, true);
         }
 
         runtime.DispatchEvents();

@@ -101,7 +101,7 @@ Y_UNIT_TEST_SUITE(LocalPartitionReader) {
         auto* getOffsetResponse = new TEvPersQueue::TEvResponse;
         getOffsetResponse->Record.SetErrorCode(NPersQueue::NErrorCode::OK);
         getOffsetResponse->Record.MutablePartitionResponse()->MutableCmdGetClientOffsetResult()->SetOffset(INITIAL_OFFSET);
-        runtime.Send(IEventHandle::Create(reader, pqtablet, getOffsetResponse));
+        runtime.Send(new IEventHandle(reader, pqtablet, getOffsetResponse));
 
         auto handshake = runtime.GrabEdgeEventRethrow<TEvWorker::TEvHandshake>(handle);
         Y_UNUSED(handshake);
@@ -111,7 +111,7 @@ Y_UNIT_TEST_SUITE(LocalPartitionReader) {
 
             GrabReadPQRequest(runtime, INITIAL_OFFSET + i * 2);
 
-            runtime.Send(IEventHandle::Create(reader, pqtablet, GenerateData(i)));
+            runtime.Send(new IEventHandle(reader, pqtablet, GenerateData(i)));
 
             GrabDataEvent(runtime, i);
 
@@ -136,7 +136,7 @@ Y_UNIT_TEST_SUITE(LocalPartitionReader) {
 
             auto* getOffsetResponse = new TEvPersQueue::TEvResponse;
             getOffsetResponse->Record.SetErrorCode(NPersQueue::NErrorCode::INITIALIZING);
-            runtime.Send(IEventHandle::Create(reader, pqtablet, getOffsetResponse));
+            runtime.Send(new IEventHandle(reader, pqtablet, getOffsetResponse));
         }
 
         GrabInitialPQRequest(runtime);
@@ -144,7 +144,7 @@ Y_UNIT_TEST_SUITE(LocalPartitionReader) {
         auto* getOffsetResponse = new TEvPersQueue::TEvResponse;
         getOffsetResponse->Record.SetErrorCode(NPersQueue::NErrorCode::OK);
         getOffsetResponse->Record.MutablePartitionResponse()->MutableCmdGetClientOffsetResult()->SetOffset(INITIAL_OFFSET);
-        runtime.Send(IEventHandle::Create(reader, pqtablet, getOffsetResponse));
+        runtime.Send(new IEventHandle(reader, pqtablet, getOffsetResponse));
 
         auto handshake = runtime.GrabEdgeEventRethrow<TEvWorker::TEvHandshake>(handle);
         Y_UNUSED(handshake);
@@ -167,7 +167,7 @@ Y_UNIT_TEST_SUITE(LocalPartitionReader) {
         auto* getOffsetResponse = new TEvPersQueue::TEvResponse;
         getOffsetResponse->Record.SetErrorCode(NPersQueue::NErrorCode::OK);
         getOffsetResponse->Record.MutablePartitionResponse()->MutableCmdGetClientOffsetResult()->SetOffset(INITIAL_OFFSET);
-        runtime.Send(IEventHandle::Create(reader, pqtablet, getOffsetResponse));
+        runtime.Send(new IEventHandle(reader, pqtablet, getOffsetResponse));
 
         auto handshake = runtime.GrabEdgeEventRethrow<TEvWorker::TEvHandshake>(handle);
         Y_UNUSED(handshake);
@@ -179,7 +179,7 @@ Y_UNIT_TEST_SUITE(LocalPartitionReader) {
 
             runtime.SimulateSleep(TDuration::Seconds(1));
 
-            runtime.Send(IEventHandle::Create(reader, pqtablet, GenerateUnavailableData()));
+            runtime.Send(new IEventHandle(reader, pqtablet, GenerateUnavailableData()));
         }
 
         for (auto i = 0; i < 3; ++i) {
@@ -189,7 +189,7 @@ Y_UNIT_TEST_SUITE(LocalPartitionReader) {
 
             GrabReadPQRequest(runtime, INITIAL_OFFSET + i * 2);
 
-            runtime.Send(IEventHandle::Create(reader, pqtablet, GenerateData(i)));
+            runtime.Send(new IEventHandle(reader, pqtablet, GenerateData(i)));
 
             GrabDataEvent(runtime, i);
 
@@ -203,7 +203,7 @@ Y_UNIT_TEST_SUITE(LocalPartitionReader) {
 
             runtime.SimulateSleep(TDuration::Seconds(1));
 
-            runtime.Send(IEventHandle::Create(reader, pqtablet, GenerateUnavailableData()));
+            runtime.Send(new IEventHandle(reader, pqtablet, GenerateUnavailableData()));
         }
 
         for (auto i = 3; i < 5; ++i) {
@@ -213,7 +213,7 @@ Y_UNIT_TEST_SUITE(LocalPartitionReader) {
 
             GrabReadPQRequest(runtime, INITIAL_OFFSET + i * 2);
 
-            runtime.Send(IEventHandle::Create(reader, pqtablet, GenerateData(i)));
+            runtime.Send(new IEventHandle(reader, pqtablet, GenerateData(i)));
 
             GrabDataEvent(runtime, i);
 
@@ -246,7 +246,7 @@ Y_UNIT_TEST_SUITE(LocalPartitionReader) {
         auto* getOffsetResponse = new TEvPersQueue::TEvResponse;
         getOffsetResponse->Record.SetStatus(NMsgBusProxy::MSTATUS_ERROR);
         getOffsetResponse->Record.SetErrorCode(errorCode);
-        runtime.Send(IEventHandle::Create(reader, pqtablet, getOffsetResponse));
+        runtime.Send(new IEventHandle(reader, pqtablet, getOffsetResponse));
 
         // Expected (post-fix): the reader gracefully reports it is gone so the
         // Worker can recreate/retry it. On the current code this line is never

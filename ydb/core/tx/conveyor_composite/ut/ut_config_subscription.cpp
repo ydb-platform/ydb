@@ -100,10 +100,10 @@ Y_UNIT_TEST_SUITE(TCompositeConveyorConfigSubscription) {
         update->Record.AddItemKinds((ui32)NKikimrConsole::TConfigItem::CompositeConveyorConfigItem);
         update->Record.MutableConfig()->MutableCompositeConveyorConfig()->SetEnabled(true);
         fixture.Runtime.Send(
-            NActors::IEventHandle::Create(fixture.Distributor, fixture.Sink, update.Release(), 0, updateCookie));
+            new NActors::IEventHandle(fixture.Distributor, fixture.Sink, update.Release(), 0, updateCookie));
         fixture.CheckResponse(updateSubscriptionId, updateCookie);
 
-        fixture.Runtime.Send(NActors::IEventHandle::Create(fixture.Distributor, fixture.Sink,
+        fixture.Runtime.Send(new NActors::IEventHandle(fixture.Distributor, fixture.Sink,
             new NActors::TEvents::TEvUndelivered(NConsole::TEvConfigsDispatcher::EvSetConfigSubscriptionRequest,
                 NActors::TEvents::TEvUndelivered::ReasonActorUnknown)));
         fixture.Runtime.SimulateSleep(TDuration::Seconds(2));
@@ -116,7 +116,7 @@ Y_UNIT_TEST_SUITE(TCompositeConveyorConfigSubscription) {
         fixture.CheckSubscription();
         fixture.CheckResponse(SubscriptionId, NotificationCookie);
 
-        fixture.Runtime.Send(NActors::IEventHandle::Create(fixture.Distributor, fixture.Sink,
+        fixture.Runtime.Send(new NActors::IEventHandle(fixture.Distributor, fixture.Sink,
             new NActors::TEvents::TEvUndelivered(NConsole::TEvConsole::EvConfigNotificationResponse,
                 NActors::TEvents::TEvUndelivered::ReasonActorUnknown)));
         fixture.Runtime.SimulateSleep(TDuration::Seconds(2));

@@ -316,7 +316,7 @@ namespace NTabletPipe {
         }
 
         void Connect(const TActorContext &ctx) {
-            SendEvent(IEventHandle::Create(GetTabletLeader(), ctx.SelfID, new TEvTabletPipe::TEvConnect(TabletId, ctx.SelfID, GenerateConnectFeatures()),
+            SendEvent(new IEventHandle(GetTabletLeader(), ctx.SelfID, new TEvTabletPipe::TEvConnect(TabletId, ctx.SelfID, GenerateConnectFeatures()),
                 IEventHandle::FlagTrackDelivery, ++ConnectCookie), ctx);
             Become(&TThis::StateConnect);
         }
@@ -836,7 +836,7 @@ namespace NTabletPipe {
                     case TEvTabletPipe::EvMessage: {
                         // Send local self -> server message without conversions
                         THolder<TEvTabletPipe::TEvMessage> msg(ev->Release<TEvTabletPipe::TEvMessage>().Release());
-                        ctx.Send(IEventHandle::Create(ServerId, SelfId(), msg.Release(),
+                        ctx.Send(new IEventHandle(ServerId, SelfId(), msg.Release(),
                                 IEventHandle::FlagTrackDelivery, ev->Cookie, nullptr, std::move(ev->TraceId)));
                         break;
                     }
@@ -844,12 +844,12 @@ namespace NTabletPipe {
                         // Repackage event in a self -> sender form with an original type
                         THolder<IEventHandle> directEv;
                         if (ev->HasEvent()) {
-                            directEv = THolder<IEventHandle>(IEventHandle::Create(ev->Sender, SelfId(), ev->ReleaseBase().Release(),
-                                    IEventHandle::FlagTrackDelivery, ev->Cookie, nullptr, std::move(ev->TraceId)));
+                            directEv = MakeHolder<IEventHandle>(ev->Sender, SelfId(), ev->ReleaseBase().Release(),
+                                    IEventHandle::FlagTrackDelivery, ev->Cookie, nullptr, std::move(ev->TraceId));
                         } else {
-                            directEv = THolder<IEventHandle>(IEventHandle::Create(ev->Type, IEventHandle::FlagTrackDelivery,
+                            directEv = MakeHolder<IEventHandle>(ev->Type, IEventHandle::FlagTrackDelivery,
                                     ev->Sender, SelfId(), ev->ReleaseChainBuffer(), ev->Cookie, nullptr,
-                                    std::move(ev->TraceId)));
+                                    std::move(ev->TraceId));
                         }
                         // Rewrite into EvSend and send to the server
                         directEv->Rewrite(TEvTabletPipe::EvSend, ServerId);
@@ -864,7 +864,7 @@ namespace NTabletPipe {
                     SupportsDataInPayload);
 
                 // Send a remote self -> server message
-                SendEvent(IEventHandle::Create(ServerId, SelfId(), msg.Release(), IEventHandle::FlagTrackDelivery, 0,
+                SendEvent(new IEventHandle(ServerId, SelfId(), msg.Release(), IEventHandle::FlagTrackDelivery, 0,
                     nullptr, std::move(ev->TraceId)), ctx);
             }
         }
@@ -941,7 +941,7 @@ namespace NTabletPipe {
     }
 
     void SendData(TActorId self, TActorId clientId, ui32 eventType, TIntrusivePtr<TEventSerializedData> buffer, ui64 cookie, NWilson::TTraceId traceId) {
-        auto ev = IEventHandle::Create(eventType, 0, clientId, self, buffer, cookie, nullptr, std::move(traceId));
+        auto ev = new IEventHandle(eventType, 0, clientId, self, buffer, cookie, nullptr, std::move(traceId));
         ev->Rewrite(TEvTabletPipe::EvSend, clientId);
         TActivationContext::Send(ev);
     }
@@ -953,7 +953,7 @@ namespace NTabletPipe {
     }
 
     void SendData(const TActorContext& ctx, const TActorId& clientId, ui32 eventType, TIntrusivePtr<TEventSerializedData> buffer, ui64 cookie, NWilson::TTraceId traceId) {
-        auto ev = IEventHandle::Create(eventType, 0, clientId, ctx.SelfID, buffer, cookie, nullptr, std::move(traceId));
+        auto ev = new IEventHandle(eventType, 0, clientId, ctx.SelfID, buffer, cookie, nullptr, std::move(traceId));
         ev->Rewrite(TEvTabletPipe::EvSend, clientId);
         ctx.Send(ev);
     }

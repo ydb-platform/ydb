@@ -60,7 +60,7 @@ struct TTestEnv {
         auto* request = new TEvWhiteboard::TEvPDiskStateRequest;
         request->Record.SetIncludeDDiskState(includeDDiskState);
         request->Record.SetChangedSince(changedSince);
-        Runtime.Send(IEventHandle::Create(Board, Client, request));
+        Runtime.Send(new IEventHandle(Board, Client, request));
         return Runtime.GrabEdgeEventRethrow<TEvWhiteboard::TEvPDiskStateResponse>(Client)->Get()->Record;
     }
 

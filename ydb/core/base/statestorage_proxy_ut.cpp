@@ -164,7 +164,7 @@ public:
     void Reply(ui32 index, THolder<TEvStateStorage::TEvReplicaInfo> reply) {
         reply->Record.SetCookie(ReplicaCookies[index]);
         reply->Record.SetSignature(index + 1);
-        Runtime.SendAsync(IEventHandle::Create(Requests[index], Replicas[index], reply.Release()));
+        Runtime.SendAsync(new IEventHandle(Requests[index], Replicas[index], reply.Release()));
     }
 
     void Empty(ui32 index, NKikimrProto::EReplyStatus status = NKikimrProto::ERROR) {
@@ -190,7 +190,7 @@ public:
     }
 
     void Fail(ui32 index) {
-        Runtime.SendAsync(IEventHandle::Create(Requests[index], Replicas[index], new TEvents::TEvUndelivered(
+        Runtime.SendAsync(new IEventHandle(Requests[index], Replicas[index], new TEvents::TEvUndelivered(
             RequestEventType, TEvents::TEvUndelivered::Disconnected, true),
             0, ReplicaCookies[index]));
     }
@@ -289,7 +289,7 @@ public:
             TabletId, leader, TActorId(), generation, 0, true, 0, 0, 0);
         reply->Record.SetCookie(ReplicaCookies[index]);
         reply->Record.SetSignature(index + 1);
-        Runtime.SendAsync(IEventHandle::Create(Requests[index], Replicas[index], reply.Release()));
+        Runtime.SendAsync(new IEventHandle(Requests[index], Replicas[index], reply.Release()));
     }
 
     void Elapse(TDuration duration = TDuration::MilliSeconds(1)) {
@@ -990,7 +990,7 @@ class TDeleteFixture {
 
     auto RequestInfo(const TActorId& proxy, const TActorId& edge, IEventBase* request,
             NKikimrProto::EReplyStatus expectedStatus) {
-        Runtime.SendAsync(IEventHandle::Create(proxy, edge, request));
+        Runtime.SendAsync(new IEventHandle(proxy, edge, request));
         auto result = Runtime.GrabEdgeEvent<TEvStateStorage::TEvInfo>(edge, TDuration::Seconds(5));
         UNIT_ASSERT(result);
         UNIT_ASSERT_VALUES_EQUAL(result->Get()->Status, expectedStatus);
@@ -1130,7 +1130,7 @@ public:
                 TStateStorageInfo::TSelection selection;
                 info->SelectReplicas(TabletId, &selection, group);
                 for (const auto& replica : selection) {
-                    Runtime.SendAsync(IEventHandle::Create(replica, edge, new TEvStateStorage::TEvReplicaDumpRequest()));
+                    Runtime.SendAsync(new IEventHandle(replica, edge, new TEvStateStorage::TEvReplicaDumpRequest()));
                     auto dump = Runtime.GrabEdgeEvent<TEvStateStorage::TEvReplicaDump>(edge, TDuration::Seconds(5));
                     UNIT_ASSERT_C(dump, replica);
                     const auto& record = dump->Get()->Record;
@@ -1177,7 +1177,7 @@ void CheckDeleteConfigMismatch(bool newerGeneration) {
         const TActorId replica = group.Rings[index].Replicas.front();
         auto request = runtime.GrabEdgeEvent<TEvStateStorage::TEvReplicaDelete>(replica);
         UNIT_ASSERT(request);
-        runtime.SendAsync(IEventHandle::Create(request->Sender, replica,
+        runtime.SendAsync(new IEventHandle(request->Sender, replica,
             new TEvStateStorage::TEvReplicaInfo(tabletId, NKikimrProto::OK, replyGeneration, replyGuid),
             0, request->Cookie));
     };
@@ -1317,7 +1317,7 @@ Y_UNIT_TEST_SUITE(TStateStorageMonitoring) {
                 if (cookie.Defined()) {
                     msg->Record.SetCookie(*cookie);
                 }
-                runtime.Send(IEventHandle::Create(lookup->Sender, replica, msg.Release()));
+                runtime.Send(new IEventHandle(lookup->Sender, replica, msg.Release()));
             };
             reply(ui64{1});
             reply(Max<ui64>());
@@ -1376,7 +1376,7 @@ Y_UNIT_TEST_SUITE(TStateStorageGuardianRingGroups) {
         auto reply = MakeHolder<TEvStateStorage::TEvReplicaInfo>(TabletId, leader, tabletLeader, Generation, 0, false, 0,
             0, 0);
         reply->Record.SetCookie(lookup->Get()->Record.GetCookie());
-        runtime.Send(IEventHandle::Create(lookup->Sender, replicas[0], reply.Release()));
+        runtime.Send(new IEventHandle(lookup->Sender, replicas[0], reply.Release()));
 
         // the pile comes back, and its ring group is part of the configuration again
         runtime.Send(IEventHandle::Create(proxy, TActorId(), NActors::NewEvent<TEvStateStorage::TEvUpdateGroupConfig>(
@@ -1388,7 +1388,7 @@ Y_UNIT_TEST_SUITE(TStateStorageGuardianRingGroups) {
         // the replica knows nothing of the tablet, so the guardian writes the leader there
         reply = MakeHolder<TEvStateStorage::TEvReplicaInfo>(TabletId, NKikimrProto::ERROR, 0, 0);
         reply->Record.SetCookie(lookup->Get()->Record.GetCookie());
-        runtime.Send(IEventHandle::Create(lookup->Sender, replicas[1], reply.Release()));
+        runtime.Send(new IEventHandle(lookup->Sender, replicas[1], reply.Release()));
         auto update = runtime.GrabEdgeEvent<TEvStateStorage::TEvReplicaUpdate>(replicas[1]);
         UNIT_ASSERT(update);
         const auto& record = update->Get()->Record;
@@ -1413,7 +1413,7 @@ Y_UNIT_TEST_SUITE(TStateStorageFollowerGuardian) {
 
         // New registration, duplicate, state update, duplicate of the update.
         for (bool candidate : {true, true, false, false}) {
-            runtime.SendAsync(IEventHandle::Create(replica, guardian,
+            runtime.SendAsync(new IEventHandle(replica, guardian,
                 new TEvStateStorage::TEvReplicaRegFollower(
                     tabletId, 1, follower, followerTablet, candidate, 0, 0)));
             auto ping = runtime.GrabEdgeEvent<TEvTablet::TEvPing>(guardian);
@@ -1461,7 +1461,7 @@ Y_UNIT_TEST_SUITE(TStateStorageFollowerGuardian) {
             ++attempts[ev->Recipient];
             if (unavailable.contains(ev->Recipient)) {
                 runtime.EnableScheduleForActor(ev->Sender);
-                runtime.Send(IEventHandle::Create(ev->Sender, ev->Recipient,
+                runtime.Send(new IEventHandle(ev->Sender, ev->Recipient,
                     new TEvents::TEvUndelivered(TEvStateStorage::TEvReplicaRegFollower::EventType,
                         TEvents::TEvUndelivered::Disconnected), 0, ev->Cookie));
                 ev.Reset();

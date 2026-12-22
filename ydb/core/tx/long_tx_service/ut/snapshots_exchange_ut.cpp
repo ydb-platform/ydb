@@ -97,7 +97,7 @@ public:
 
     void StopReplicas(std::initializer_list<size_t> indices) {
         for (const auto index : indices) {
-            Runtime.Send(IEventHandle::Create(Replicas.at(index), {}, new TEvents::TEvPoisonPill()), 0, true);
+            Runtime.Send(new IEventHandle(Replicas.at(index), {}, new TEvents::TEvPoisonPill()), 0, true);
         }
         Runtime.SimulateSleep(TDuration::MilliSeconds(1));
     }
@@ -157,7 +157,7 @@ public:
         auto* node = snapshots->AddNodesCollectionInfo();
         node->SetNodeId(Peer.NodeId());
         node->SetUpdateTime(Runtime.GetCurrentTime().Seconds());
-        Runtime.Send(IEventHandle::Create(Exchanger, Peer, reply), 1, true);
+        Runtime.Send(new IEventHandle(Exchanger, Peer, reply), 1, true);
         Runtime.SimulateSleep(TDuration::MilliSeconds(1));
     }
 
@@ -352,7 +352,7 @@ Y_UNIT_TEST_SUITE(SnapshotExchangeSubscription) {
         test.StopReplicas({1, 2});
         test.WaitForFailure(1);
         const auto attempts = test.Subscribers.size();
-        test.Runtime.Send(IEventHandle::Create(test.Exchanger, {}, new TEvents::TEvPoison()), 0, true);
+        test.Runtime.Send(new IEventHandle(test.Exchanger, {}, new TEvents::TEvPoison()), 0, true);
         test.Runtime.SimulateSleep(TDuration::Seconds(1));
         UNIT_ASSERT(!test.Runtime.FindActor(test.Exchanger));
         UNIT_ASSERT_VALUES_EQUAL(test.Subscribers.size(), attempts);
@@ -376,11 +376,11 @@ Y_UNIT_TEST_SUITE(SnapshotExchangeSubscription) {
         auto* collected = new TEvLongTxService::TEvCollectSnapshotsResult();
         collected->Record.MutableSnapshots()->SetBorderStep(Max<ui64>());
         collected->Record.MutableSnapshots()->SetBorderTxId(Max<ui64>());
-        test.Runtime.Send(IEventHandle::Create(collect->Sender, test.Peer, collected), 1, true);
+        test.Runtime.Send(new IEventHandle(collect->Sender, test.Peer, collected), 1, true);
         auto propagate = test.Runtime.GrabEdgeEventRethrow<TEvLongTxService::TEvPropagateSnapshots>(test.Peer, TDuration::Seconds(3));
         UNIT_ASSERT(propagate);
-        test.Runtime.Send(IEventHandle::Create(propagate->Sender, test.Peer, new TEvLongTxService::TEvPropagateSnapshotsResult()), 1, true);
-        test.Runtime.Send(IEventHandle::Create(publisher, {}, new TEvents::TEvPoisonPill()), 1, true);
+        test.Runtime.Send(new IEventHandle(propagate->Sender, test.Peer, new TEvLongTxService::TEvPropagateSnapshotsResult()), 1, true);
+        test.Runtime.Send(new IEventHandle(publisher, {}, new TEvents::TEvPoisonPill()), 1, true);
         test.Runtime.SimulateSleep(TDuration::MilliSeconds(1100));
         UNIT_ASSERT_VALUES_EQUAL(test.CollectRequests, 1);
     }

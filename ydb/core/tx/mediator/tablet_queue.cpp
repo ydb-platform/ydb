@@ -178,7 +178,7 @@ class TTxMediatorTabletQueue : public TActor<TTxMediatorTabletQueue> {
                     {"mediator", Mediator},
                     {"to", x},
                     {"evx", evx});
-                ctx.Send(IEventHandle::Create(TEvMediatorTimecast::TEvUpdate::EventType, sendFlags, x, ctx.SelfID, data, 0));
+                ctx.Send(new IEventHandle(TEvMediatorTimecast::TEvUpdate::EventType, sendFlags, x, ctx.SelfID, data, 0));
             }
         }
     }
@@ -418,7 +418,7 @@ class TTxMediatorTabletQueue : public TActor<TTxMediatorTabletQueue> {
             {"to", source},
             {"evx", evx});
         const ui32 sendFlags = IEventHandle::FlagTrackDelivery;
-        ctx.Send(IEventHandle::Create(TEvMediatorTimecast::TEvUpdate::EventType, sendFlags, source, ctx.SelfID, data, 0));
+        ctx.Send(new IEventHandle(TEvMediatorTimecast::TEvUpdate::EventType, sendFlags, source, ctx.SelfID, data, 0));
     }
 
     void Handle(TEvents::TEvUndelivered::TPtr& ev, const TActorContext& ctx) {
@@ -509,7 +509,7 @@ class TTxMediatorTabletQueue : public TActor<TTxMediatorTabletQueue> {
             const TActorContext& ctx)
     {
         // Note: we don't use delivery flags and rely on pipe server notification instead
-        auto ev = IEventHandle::CreateUnique(watcher->ActorId, ctx.SelfID, response.release(), 0, watcher->Cookie);
+        auto ev = std::make_unique<IEventHandle>(watcher->ActorId, ctx.SelfID, response.release(), 0, watcher->Cookie);
 
         // We have a stateful protocol and must ensure messages are not skipped unexpectedly
         // Send it using the same session initial subscription was received from

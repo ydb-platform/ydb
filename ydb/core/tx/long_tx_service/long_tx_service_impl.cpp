@@ -999,11 +999,11 @@ void TLongTxServiceActor::Handle(TEvLongTxService::TEvUnsubscribeLock::TPtr& ev)
 void TLongTxServiceActor::SendViaSession(const TActorId& sessionId, const TActorId& recipient,
         IEventBase* event, ui32 flags, ui64 cookie)
 {
-    TAutoPtr<IEventHandle> ev = IEventHandle::Create(recipient, SelfId(), event, flags, cookie);
+    auto ev = MakeHolder<IEventHandle>(recipient, SelfId(), event, flags, cookie);
     if (sessionId) {
         ev->Rewrite(TEvInterconnect::EvForward, sessionId);
     }
-    TActivationContext::Send(ev);
+    TActivationContext::Send(ev.Release());
 }
 
 void TLongTxServiceActor::SendReply(ERequestType type, TActorId sender, ui64 cookie,
@@ -1069,10 +1069,10 @@ void TLongTxServiceActor::SendProxyRequest(ui32 nodeId, ERequestType type, THold
     if (ev->HasBuffer()) {
         auto type = ev->GetTypeRewrite();
         auto buffer = ev->ReleaseChainBuffer();
-        pendingEv.Reset(IEventHandle::Create(type, flags, target, SelfId(), std::move(buffer), cookie));
+        pendingEv.Reset(new IEventHandle(type, flags, target, SelfId(), std::move(buffer), cookie));
     } else {
         auto event = ev->ReleaseBase();
-        pendingEv.Reset(IEventHandle::Create(target, SelfId(), event.Release(), flags, cookie));
+        pendingEv.Reset(new IEventHandle(target, SelfId(), event.Release(), flags, cookie));
     }
     Y_ABORT_UNLESS(pendingEv->Recipient.NodeId() == nodeId);
 

@@ -234,7 +234,7 @@ Y_UNIT_TEST_SUITE(TPipeCacheTest) {
 
         // Test that killing the client triggers TEvDeliveryProblem with Cookie==2
         {
-            runtime.Send(IEventHandle::Create(client1, sender, new TEvents::TEvPoison), 0, true);
+            runtime.Send(new IEventHandle(client1, sender, new TEvents::TEvPoison), 0, true);
             auto ev = runtime.GrabEdgeEventRethrow<TEvPipeCache::TEvDeliveryProblem>(sender, TDuration::Seconds(1));
             UNIT_ASSERT(ev);
             UNIT_ASSERT_VALUES_EQUAL(ev->Cookie, 2u);
@@ -283,7 +283,7 @@ Y_UNIT_TEST_SUITE(TPipeCacheTest) {
 
         // Test that killing the new client does not trigger TEvDeliveryProblem
         {
-            runtime.Send(IEventHandle::Create(client2, sender, new TEvents::TEvPoison), 0, true);
+            runtime.Send(new IEventHandle(client2, sender, new TEvents::TEvPoison), 0, true);
             auto ev = runtime.GrabEdgeEventRethrow<TEvPipeCache::TEvDeliveryProblem>(sender, TDuration::Seconds(1));
             UNIT_ASSERT(!ev);
         }

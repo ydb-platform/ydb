@@ -211,7 +211,7 @@ namespace NKikimr::NTestShard {
             void ProcessPacket(TStateServerInterfaceActor *self) {
                 Y_ABORT_UNLESS(!ResponseQ.empty());
                 TResponseInfo& response = ResponseQ.front();
-                TActivationContext::Send(IEventHandle::Create(response.Type, 0, response.Sender, self->SelfId(),
+                TActivationContext::Send(new IEventHandle(response.Type, 0, response.Sender, self->SelfId(),
                     MakeIntrusive<TEventSerializedData>(std::move(ReadBuffer), TEventSerializationInfo{}),
                     response.Cookie));
                 ResponseQ.pop_front();

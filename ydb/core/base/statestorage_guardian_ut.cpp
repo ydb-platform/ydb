@@ -47,7 +47,7 @@ void CheckGuardianRegistration(ERegistrationFailure failure) {
     THashMap<TActorId, TActorId> replicaServices;
     // Keep both the leader record and the address of the previous guardian.
     for (const TActorId& replica : replicas) {
-        runtime.Send(IEventHandle::Create(replica, edge, new TEvStateStorage::TEvReplicaLookup(tabletId, 1, 0, 0)));
+        runtime.Send(new IEventHandle(replica, edge, new TEvStateStorage::TEvReplicaLookup(tabletId, 1, 0, 0)));
         auto info = runtime.GrabEdgeEvent<TEvStateStorage::TEvReplicaInfo>(edge);
         replicaServices[info->Sender] = replica;
         auto update = MakeHolder<TEvStateStorage::TEvReplicaUpdate>();
@@ -59,7 +59,7 @@ void CheckGuardianRegistration(ERegistrationFailure failure) {
         update->Record.SetProposedStep(step);
         update->Record.SetSignature(info->Get()->Record.GetSignature());
         update->Record.SetIsGuardian(true);
-        runtime.Send(IEventHandle::Create(replica, oldGuardian, update.Release()));
+        runtime.Send(new IEventHandle(replica, oldGuardian, update.Release()));
         auto updated = runtime.GrabEdgeEvent<TEvStateStorage::TEvReplicaInfo>(oldGuardian);
         UNIT_ASSERT_VALUES_EQUAL(updated->Get()->Record.GetCurrentStep(), step);
     }
@@ -137,7 +137,7 @@ void CheckGuardianRegistration(ERegistrationFailure failure) {
     }
 
     for (const TActorId& replica : replicas) {
-        runtime.Send(IEventHandle::Create(replica, followerGuardian,
+        runtime.Send(new IEventHandle(replica, followerGuardian,
             new TEvStateStorage::TEvReplicaRegFollower(tabletId, 1, follower, followerTablet, false, 0, 0)));
     }
     runtime.WaitFor("every replica notified the new guardian and the leader learned about the follower", [&] {
@@ -338,7 +338,7 @@ Y_UNIT_TEST_SUITE(TStateStorageGuardian) {
 
         auto registerFollower = [&](const TActorId& replica) {
             const TActorId follower = runtime.AllocateEdgeActor();
-            runtime.Send(IEventHandle::Create(replica, runtime.AllocateEdgeActor(), new TEvStateStorage::TEvReplicaRegFollower(
+            runtime.Send(new IEventHandle(replica, runtime.AllocateEdgeActor(), new TEvStateStorage::TEvReplicaRegFollower(
                 tabletId, 1, follower, runtime.AllocateEdgeActor(), false, 0, 0)));
             runtime.SimulateSleep(TDuration::MilliSeconds(100));
             return follower;
@@ -347,7 +347,7 @@ Y_UNIT_TEST_SUITE(TStateStorageGuardian) {
         UNIT_ASSERT_C(Find(followerList, x) != followerList.end(), JoinSeq(", ", followerList));
 
         // the same replicas, so the guardian keeps its children
-        runtime.Send(IEventHandle::Create(guardian, MakeStateStorageProxyID(), resolved->Release().Release()), 0, true);
+        runtime.Send(new IEventHandle(guardian, MakeStateStorageProxyID(), resolved->Release().Release()), 0, true);
         runtime.SimulateSleep(TDuration::MilliSeconds(10));
 
         const TActorId y = registerFollower(replicas[1]);
@@ -396,7 +396,7 @@ Y_UNIT_TEST_SUITE(TStateStorageGuardian) {
         runtime.SimulateSleep(TDuration::MilliSeconds(100));
 
         const TActorId follower = runtime.AllocateEdgeActor();
-        runtime.Send(IEventHandle::Create(replicas[0], runtime.AllocateEdgeActor(), new TEvStateStorage::TEvReplicaRegFollower(
+        runtime.Send(new IEventHandle(replicas[0], runtime.AllocateEdgeActor(), new TEvStateStorage::TEvReplicaRegFollower(
             tabletId, 1, follower, runtime.AllocateEdgeActor(), false, 0, 0)));
         runtime.SimulateSleep(TDuration::MilliSeconds(100));
         UNIT_ASSERT_C(Find(followerList, follower) != followerList.end(), JoinSeq(", ", followerList));
@@ -406,7 +406,7 @@ Y_UNIT_TEST_SUITE(TStateStorageGuardian) {
         auto& groupReplicas = withoutFirst->ReplicaGroups[0].Replicas;
         groupReplicas.erase(groupReplicas.begin());
         const ui32 refreshesBefore = refreshes;
-        runtime.Send(IEventHandle::Create(guardian, MakeStateStorageProxyID(), withoutFirst.Release()), 0, true);
+        runtime.Send(new IEventHandle(guardian, MakeStateStorageProxyID(), withoutFirst.Release()), 0, true);
         runtime.WaitFor("the leader gets the list again", [&] { return refreshes > refreshesBefore; },
             TDuration::Seconds(1));
 

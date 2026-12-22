@@ -175,7 +175,7 @@ namespace NLongTxService {
 
             const auto mode = writable ? NKikimrLongTxService::TEvBeginTx::MODE_READ_WRITE
                                        : NKikimrLongTxService::TEvBeginTx::MODE_READ_ONLY;
-            runtime.Send(IEventHandle::Create(service, sender, new TEvLongTxService::TEvBeginTx("/dc-1", mode), 0, 123), 0, true);
+            runtime.Send(new IEventHandle(service, sender, new TEvLongTxService::TEvBeginTx("/dc-1", mode), 0, 123), 0, true);
             const auto response = runtime.GrabEdgeEventRethrow<TEvLongTxService::TEvBeginTxResult>(sender);
             UNIT_ASSERT_VALUES_EQUAL_C(response->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS,
                 response->Get()->Record.ShortDebugString());
@@ -193,7 +193,7 @@ namespace NLongTxService {
                 // The retry changes only the snapshot, keeping the transaction
                 // identity allocated before the original coordinator reply.
                 UNIT_ASSERT(txId.UniqueId.GetTimeMs() <= original.Step);
-                runtime.Send(IEventHandle::Create(service, sender, new TEvLongTxService::TEvRollbackTx(txId), 0, 124), 0, true);
+                runtime.Send(new IEventHandle(service, sender, new TEvLongTxService::TEvRollbackTx(txId), 0, 124), 0, true);
                 const auto rollback = runtime.GrabEdgeEventRethrow<TEvLongTxService::TEvRollbackTxResult>(sender);
                 UNIT_ASSERT_VALUES_EQUAL(rollback->Cookie, 124);
                 UNIT_ASSERT_VALUES_EQUAL(rollback->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS);
@@ -218,7 +218,7 @@ Y_UNIT_TEST_SUITE(LongTxService) {
         // Begin a new transaction at node 1
         {
             runtime.Send(
-                IEventHandle::Create(service1, sender1,
+                new IEventHandle(service1, sender1,
                     new TEvLongTxService::TEvBeginTx("/dc-1",
                         NKikimrLongTxService::TEvBeginTx::MODE_WRITE_ONLY)),
                 0, true);
@@ -232,7 +232,7 @@ Y_UNIT_TEST_SUITE(LongTxService) {
         // Issue an empty attach message at node 2
         {
             runtime.Send(
-                IEventHandle::Create(service2, sender2,
+                new IEventHandle(service2, sender2,
                     new TEvLongTxService::TEvAttachColumnShardWrites(txId)),
                 1, true);
             auto ev = runtime.GrabEdgeEventRethrow<TEvLongTxService::TEvAttachColumnShardWritesResult>(sender2);
@@ -243,7 +243,7 @@ Y_UNIT_TEST_SUITE(LongTxService) {
         // Commit this transaction at node 2
         {
             runtime.Send(
-                IEventHandle::Create(service2, sender2,
+                new IEventHandle(service2, sender2,
                     new TEvLongTxService::TEvCommitTx(txId)),
                 1, true);
             auto ev = runtime.GrabEdgeEventRethrow<TEvLongTxService::TEvCommitTxResult>(sender2);
@@ -254,7 +254,7 @@ Y_UNIT_TEST_SUITE(LongTxService) {
         // Rollback this transaction at node 2
         {
             runtime.Send(
-                IEventHandle::Create(service2, sender2,
+                new IEventHandle(service2, sender2,
                     new TEvLongTxService::TEvRollbackTx(txId)),
                 1, true);
             auto ev = runtime.GrabEdgeEventRethrow<TEvLongTxService::TEvRollbackTxResult>(sender2);
@@ -284,7 +284,7 @@ Y_UNIT_TEST_SUITE(LongTxService) {
         // Rollback this transaction at node 2
         {
             runtime.Send(
-                IEventHandle::Create(service2, sender2,
+                new IEventHandle(service2, sender2,
                     new TEvLongTxService::TEvRollbackTx(txId)),
                 1, true);
             auto ev = runtime.GrabEdgeEventRethrow<TEvLongTxService::TEvRollbackTxResult>(sender2);
@@ -297,7 +297,7 @@ Y_UNIT_TEST_SUITE(LongTxService) {
             auto badTxId = txId;
             badTxId.NodeId = runtime.GetNodeId(1) + 1;
             runtime.Send(
-                IEventHandle::Create(service2, sender2,
+                new IEventHandle(service2, sender2,
                     new TEvLongTxService::TEvCommitTx(badTxId)),
                 1, true);
             auto ev = runtime.GrabEdgeEventRethrow<TEvLongTxService::TEvCommitTxResult>(sender2);
@@ -331,7 +331,7 @@ Y_UNIT_TEST_SUITE(LongTxService) {
         // Begin a new read-only transaction at node 1
         {
             runtime.Send(
-                IEventHandle::Create(service1, sender1,
+                new IEventHandle(service1, sender1,
                     new TEvLongTxService::TEvBeginTx("/dc-1",
                         NKikimrLongTxService::TEvBeginTx::MODE_READ_ONLY)),
                 0, true);
@@ -346,7 +346,7 @@ Y_UNIT_TEST_SUITE(LongTxService) {
         // Begin a new read-write transaction at node 1
         {
             runtime.Send(
-                IEventHandle::Create(service1, sender1,
+                new IEventHandle(service1, sender1,
                     new TEvLongTxService::TEvBeginTx("/dc-1",
                         NKikimrLongTxService::TEvBeginTx::MODE_READ_WRITE)),
                 0, true);
@@ -375,7 +375,7 @@ Y_UNIT_TEST_SUITE(LongTxService) {
 
         {
             runtime.Send(
-                IEventHandle::Create(service1, sender1,
+                new IEventHandle(service1, sender1,
                     new TEvLongTxService::TEvSubscribeLock(987, node1)),
                 0, true);
             auto ev = runtime.GrabEdgeEventRethrow<TEvLongTxService::TEvLockStatus>(sender1);
@@ -387,7 +387,7 @@ Y_UNIT_TEST_SUITE(LongTxService) {
 
         {
             runtime.Send(
-                IEventHandle::Create(service2, sender2,
+                new IEventHandle(service2, sender2,
                     new TEvLongTxService::TEvSubscribeLock(987, node1)),
                 1, true);
             auto ev = runtime.GrabEdgeEventRethrow<TEvLongTxService::TEvLockStatus>(sender2);
@@ -399,7 +399,7 @@ Y_UNIT_TEST_SUITE(LongTxService) {
 
         {
             runtime.Send(
-                IEventHandle::Create(service1, sender1,
+                new IEventHandle(service1, sender1,
                     new TEvLongTxService::TEvSubscribeLock(123, node1)),
                 0, true);
             auto ev = runtime.GrabEdgeEventRethrow<TEvLongTxService::TEvLockStatus>(sender1);
@@ -412,7 +412,7 @@ Y_UNIT_TEST_SUITE(LongTxService) {
 
         {
             runtime.Send(
-                IEventHandle::Create(service2, sender2,
+                new IEventHandle(service2, sender2,
                     new TEvLongTxService::TEvSubscribeLock(123, node1)),
                 1, true);
             auto ev = runtime.GrabEdgeEventRethrow<TEvLongTxService::TEvLockStatus>(sender2);
@@ -472,7 +472,7 @@ Y_UNIT_TEST_SUITE(LongTxService) {
         // We should eventually get an unavailable result
         {
             runtime.Send(
-                IEventHandle::Create(service2, sender2,
+                new IEventHandle(service2, sender2,
                     new TEvLongTxService::TEvSubscribeLock(234, node1)),
                 1, true);
             auto ev = runtime.GrabEdgeEventRethrow<TEvLongTxService::TEvLockStatus>(sender2);
@@ -537,7 +537,7 @@ Y_UNIT_TEST_SUITE(LongTxService) {
                          NActors::NewEvent<TEvLongTxService::TEvAcquireReadSnapshot>("/dc-1", TVector<NKikimr::TTableId>{ table }), 0, 11), 0, true);
         runtime.Send(IEventHandle::Create(service, otherSender,
                          NActors::NewEvent<TEvLongTxService::TEvAcquireReadSnapshot>("/dc-1", TVector<NKikimr::TTableId>{ otherTable }), 0, 12), 0, true);
-        runtime.Send(IEventHandle::Create(service, beginSender,
+        runtime.Send(new IEventHandle(service, beginSender,
                          new TEvLongTxService::TEvBeginTx("/dc-1", Writable
                                  ? NKikimrLongTxService::TEvBeginTx::MODE_READ_WRITE
                                  : NKikimrLongTxService::TEvBeginTx::MODE_READ_ONLY), 0, 13),
@@ -579,7 +579,7 @@ Y_UNIT_TEST_SUITE(LongTxService) {
 
         if constexpr (Writable) {
             UNIT_ASSERT(txId.UniqueId.GetTimeMs() <= original.Step);
-            runtime.Send(IEventHandle::Create(service, beginSender, new TEvLongTxService::TEvRollbackTx(txId)), 0, true);
+            runtime.Send(new IEventHandle(service, beginSender, new TEvLongTxService::TEvRollbackTx(txId)), 0, true);
             const auto rollback = runtime.GrabEdgeEventRethrow<TEvLongTxService::TEvRollbackTxResult>(beginSender);
             UNIT_ASSERT_VALUES_EQUAL(rollback->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS);
         }
@@ -607,7 +607,7 @@ Y_UNIT_TEST_SUITE(LongTxService) {
             ev->Get()->Record.SetStep(runtime.GetCurrentTime().MilliSeconds() - 5001);
         });
 
-        runtime.Send(IEventHandle::Create(service, sender, new TEvLongTxService::TEvBeginTx("/dc-1", mode), 0, 123), 0, true);
+        runtime.Send(new IEventHandle(service, sender, new TEvLongTxService::TEvBeginTx("/dc-1", mode), 0, 123), 0, true);
         const auto response = runtime.GrabEdgeEventRethrow<TEvLongTxService::TEvBeginTxResult>(sender);
         UNIT_ASSERT_VALUES_EQUAL(response->Cookie, 123);
         UNIT_ASSERT_VALUES_EQUAL(response->Get()->Record.GetStatus(), Ydb::StatusIds::UNAVAILABLE);
@@ -625,7 +625,7 @@ Y_UNIT_TEST_SUITE(LongTxService) {
             ev->Get()->Record.SetStep(runtime.GetCurrentTime().MilliSeconds());
             fresh = TRowVersion(ev->Get()->Record.GetStep(), Max<ui64>());
         });
-        runtime.Send(IEventHandle::Create(service, sender, new TEvLongTxService::TEvBeginTx("/dc-1", mode), 0, 124), 0, true);
+        runtime.Send(new IEventHandle(service, sender, new TEvLongTxService::TEvBeginTx("/dc-1", mode), 0, 124), 0, true);
         const auto acquired = runtime.GrabEdgeEventRethrow<TEvLongTxService::TEvBeginTxResult>(sender);
         UNIT_ASSERT_VALUES_EQUAL(acquired->Cookie, 124);
         UNIT_ASSERT_VALUES_EQUAL_C(acquired->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS,
@@ -635,7 +635,7 @@ Y_UNIT_TEST_SUITE(LongTxService) {
         UNIT_ASSERT_VALUES_EQUAL(txId.NodeId, Writable ? runtime.GetNodeId(0) : 0);
         UNIT_ASSERT_VALUES_EQUAL(txId.UniqueId != TULID::Min(), Writable);
         if constexpr (Writable) {
-            runtime.Send(IEventHandle::Create(service, sender, new TEvLongTxService::TEvRollbackTx(txId), 0, 125), 0, true);
+            runtime.Send(new IEventHandle(service, sender, new TEvLongTxService::TEvRollbackTx(txId), 0, 125), 0, true);
             const auto rollback = runtime.GrabEdgeEventRethrow<TEvLongTxService::TEvRollbackTxResult>(sender);
             UNIT_ASSERT_VALUES_EQUAL(rollback->Cookie, 125);
             UNIT_ASSERT_VALUES_EQUAL(rollback->Get()->Record.GetStatus(), Ydb::StatusIds::SUCCESS);

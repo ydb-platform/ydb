@@ -92,7 +92,7 @@ namespace {
         }
 
         // Confirm the actor is gone and drain any extra rebuild result before checking the count
-        runtime.Send(IEventHandle::Create(rebuild, owner, new TEvents::TEvPing, IEventHandle::FlagTrackDelivery), 0, true);
+        runtime.Send(new IEventHandle(rebuild, owner, new TEvents::TEvPing, IEventHandle::FlagTrackDelivery), 0, true);
         auto undelivered = runtime.GrabEdgeEventRethrow<TEvents::TEvUndelivered>(owner);
         UNIT_ASSERT_VALUES_EQUAL(undelivered->Get()->SourceType, TEvents::TEvPing::EventType);
         UNIT_ASSERT_VALUES_EQUAL(rangeRequests, 1);

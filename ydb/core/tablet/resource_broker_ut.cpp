@@ -166,9 +166,9 @@ static void CheckConfigure(TTestActorRuntime &runtime, TActorId broker, TActorId
                            const NKikimrResourceBroker::TResourceBrokerConfig &config,
                            bool success)
 {
-    TAutoPtr<TEvResourceBroker::TEvConfigure> event = new TEvResourceBroker::TEvConfigure();
+    TAutoPtr<TEvResourceBroker::TEvConfigure> event = new TEvResourceBroker::TEvConfigure;
     event->Record.CopyFrom(config);
-    runtime.Send(IEventHandle::Create(broker, sender, event.Release()));
+    runtime.Send(new IEventHandle(broker, sender, event.Release()));
 
     TAutoPtr<IEventHandle> handle;
     auto reply = runtime.GrabEdgeEventRethrow<TEvResourceBroker::TEvConfigureResult>(handle);
@@ -902,9 +902,9 @@ Y_UNIT_TEST_SUITE(TResourceBroker) {
         config.MutableResourceLimit()->AddResource(1000);
         config.MutableResourceLimit()->AddResource(1000);
         config.MutableQueues(1)->SetWeight(50);
-        TAutoPtr<TEvResourceBroker::TEvConfigure> event1 = new TEvResourceBroker::TEvConfigure();
+        TAutoPtr<TEvResourceBroker::TEvConfigure> event1 = new TEvResourceBroker::TEvConfigure;
         event1->Record.CopyFrom(config);
-        runtime.Send(IEventHandle::Create(brokerId, sender, event1.Release()));
+        runtime.Send(new IEventHandle(brokerId, sender, event1.Release()));
 
         WaitForResourceAllocation(runtime, 2);
         WaitForResourceAllocation(runtime, 3);

@@ -325,7 +325,7 @@ void CreateLocalUser2(TTestEnv& env, const TString& database, const TString& nam
         createUser.SetUser(name);
         createUser.SetPassword("passwd");
 
-        runtime->Send(IEventHandle::Create(MakeTxProxyID(), edge, ev.Release()), 0);
+        runtime->Send(new IEventHandle(MakeTxProxyID(), edge, ev.Release()), 0);
         Cerr << __FUNCTION__ << " call tx-proxy" << Endl;
 
         TAutoPtr<IEventHandle> handle;
@@ -372,7 +372,7 @@ void CreateLocalGroup2(TTestEnv& env, const TString& database, const TString& na
 
         createGroup.SetGroup(name);
 
-        runtime->Send(IEventHandle::Create(MakeTxProxyID(), edge, ev.Release()), 0);
+        runtime->Send(new IEventHandle(MakeTxProxyID(), edge, ev.Release()), 0);
         Cerr << __FUNCTION__ << " call tx-proxy" << Endl;
 
         TAutoPtr<IEventHandle> handle;

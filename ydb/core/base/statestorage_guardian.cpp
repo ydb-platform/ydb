@@ -445,7 +445,7 @@ class TTabletGuardian : public TActorBootstrapped<TTabletGuardian> {
 
     void PassAway() override {
         const TActorId proxyActorID = MakeStateStorageProxyID();
-        TActivationContext::Send(IEventHandle::Create(TEvents::TSystem::Unsubscribe, 0, proxyActorID, SelfId(), nullptr, 0));
+        TActivationContext::Send(new IEventHandle(TEvents::TSystem::Unsubscribe, 0, proxyActorID, SelfId(), nullptr, 0));
         TActorBootstrapped::PassAway();
     }
 

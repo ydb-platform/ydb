@@ -244,7 +244,7 @@ Y_UNIT_TEST_SUITE(BootstrapperTest) {
             // peer online for bootstrap quorum, even after it was classified
             // Disconnected when this round started. This seed leaves us the
             // winner if a buggy handler accepts the peer as Free.
-            runtime.Send(IEventHandle::Create(firstBootstrapper,
+            runtime.Send(new IEventHandle(firstBootstrapper,
                 MakeBootstrapperID(TTestTxConfig::TxTablet0, runtime.GetNodeId(0)),
                 new TEvBootstrapper::TEvWatch(TTestTxConfig::TxTablet0, Max<ui64>() - 1, 77)), 1);
             runtime.SimulateSleep(TDuration::MilliSeconds(1));
@@ -474,7 +474,7 @@ Y_UNIT_TEST_SUITE(BootstrapperTest) {
         runtime.SimulateSleep(TDuration::Seconds(1));
         UNIT_ASSERT_C(!dead, "The original instance should be preserved");
 
-        runtime.Send(IEventHandle::Create(instance, launcher, new TEvents::TEvPoison), 1);
+        runtime.Send(new IEventHandle(instance, launcher, new TEvents::TEvPoison), 1);
         runtime.WaitFor("original instance to stop", [&]{ return dead; });
 
         ui32 gen2;
@@ -763,7 +763,7 @@ void SendConfigUpdate(TTestBasicRuntime& runtime,
         notification->Record.SetLocal(true);
         notification->Record.AddItemKinds((ui32)NKikimrConsole::TConfigItem::BootstrapConfigItem);
 
-        runtime.Send(IEventHandle::Create(bootstrappers[i], configDispatcher, notification.Release(), nodeIdx, 1));
+        runtime.Send(new IEventHandle(bootstrappers[i], configDispatcher, notification.Release(), nodeIdx, 1));
 
         auto responseEvent = runtime.GrabEdgeEventRethrow<NConsole::TEvConsole::TEvConfigNotificationResponse>(configDispatcher);
         UNIT_ASSERT(responseEvent);
@@ -927,7 +927,7 @@ Y_UNIT_TEST_SUITE(ConfiguredTabletBootstrapperTest) {
         notification->Record.SetLocal(true);
         notification->Record.AddItemKinds((ui32)NKikimrConsole::TConfigItem::BootstrapConfigItem);
 
-        runtime.Send(IEventHandle::Create(configuredBootstrapper, configDispatcher, notification.Release(), 0, 1));
+        runtime.Send(new IEventHandle(configuredBootstrapper, configDispatcher, notification.Release(), 0, 1));
 
         auto responseEvent = runtime.GrabEdgeEventRethrow<NConsole::TEvConsole::TEvConfigNotificationResponse>(configDispatcher);
         UNIT_ASSERT(responseEvent);
@@ -971,7 +971,7 @@ Y_UNIT_TEST_SUITE(ConfiguredTabletBootstrapperTest) {
         notification->Record.SetLocal(true);
         notification->Record.AddItemKinds((ui32)NKikimrConsole::TConfigItem::BootstrapConfigItem);
 
-        runtime.Send(IEventHandle::Create(configuredBootstrapper, configDispatcher, notification.Release(), 0, 1));
+        runtime.Send(new IEventHandle(configuredBootstrapper, configDispatcher, notification.Release(), 0, 1));
 
         auto responseEvent = runtime.GrabEdgeEventRethrow<NConsole::TEvConsole::TEvConfigNotificationResponse>(configDispatcher);
         UNIT_ASSERT(responseEvent);
@@ -1023,7 +1023,7 @@ Y_UNIT_TEST_SUITE(ConfiguredTabletBootstrapperTest) {
         notification->Record.SetLocal(true);
         notification->Record.AddItemKinds((ui32)NKikimrConsole::TConfigItem::BootstrapConfigItem);
 
-        runtime.Send(IEventHandle::Create(configuredBootstrapper, configDispatcher, notification.Release(), 0, 1));
+        runtime.Send(new IEventHandle(configuredBootstrapper, configDispatcher, notification.Release(), 0, 1));
 
         auto responseEvent = runtime.GrabEdgeEventRethrow<NConsole::TEvConsole::TEvConfigNotificationResponse>(configDispatcher);
         UNIT_ASSERT(responseEvent);
@@ -1086,7 +1086,7 @@ Y_UNIT_TEST_SUITE(ConfiguredTabletBootstrapperTest) {
             notification->Record.SetLocal(true);
             notification->Record.AddItemKinds((ui32)NKikimrConsole::TConfigItem::BootstrapConfigItem);
 
-            runtime.Send(IEventHandle::Create(configuredBootstrapper0, configDispatcher, notification.Release(), 0, 1));
+            runtime.Send(new IEventHandle(configuredBootstrapper0, configDispatcher, notification.Release(), 0, 1));
 
             auto responseEvent = runtime.GrabEdgeEventRethrow<NConsole::TEvConsole::TEvConfigNotificationResponse>(configDispatcher);
             UNIT_ASSERT(responseEvent);
@@ -1100,7 +1100,7 @@ Y_UNIT_TEST_SUITE(ConfiguredTabletBootstrapperTest) {
             notification->Record.SetLocal(true);
             notification->Record.AddItemKinds((ui32)NKikimrConsole::TConfigItem::BootstrapConfigItem);
 
-            runtime.Send(IEventHandle::Create(configuredBootstrapper1, configDispatcher, notification.Release(), 1, 1));
+            runtime.Send(new IEventHandle(configuredBootstrapper1, configDispatcher, notification.Release(), 1, 1));
 
             auto responseEvent = runtime.GrabEdgeEventRethrow<NConsole::TEvConsole::TEvConfigNotificationResponse>(configDispatcher);
             UNIT_ASSERT(responseEvent);

@@ -493,7 +493,7 @@ Y_UNIT_TEST_SUITE(TTabletPipeTest) {
             // the client received the EvConnectResult
             runtime.SetObserverFunc([clientId, sender, &runtime](TAutoPtr<IEventHandle>& event) {
                 if (event->Type == TEvTabletPipe::EvConnect) {
-                    runtime.Send(IEventHandle::Create(clientId, sender, new TEvents::TEvPoisonPill()), 0);
+                    runtime.Send(new IEventHandle(clientId, sender, new TEvents::TEvPoisonPill()), 0);
                 }
                 return TTestActorRuntime::EEventAction::PROCESS;
             });
@@ -856,7 +856,7 @@ Y_UNIT_TEST_SUITE(TTabletPipeTest) {
         auto sessionId = handle->Sender;
         Cout << "SessionId: " << sessionId << "\n";
 
-        runtime.Send(IEventHandle::Create(sessionId, sender1, new TEvents::TEvPoisonPill), 0);
+        runtime.Send(new IEventHandle(sessionId, sender1, new TEvents::TEvPoisonPill), 0);
         {
             TDispatchOptions options;
             options.FinalEvents.push_back(TDispatchOptions::TFinalEventCondition(TEvTabletPipe::EvClientConnected, 1));
@@ -1089,7 +1089,7 @@ Y_UNIT_TEST_SUITE(TTabletPipeTest) {
         }
 
         void SendViaSession(const TActorId &sessionId, const TActorContext &ctx, const TActorId &recipient, TAutoPtr<IEventBase> msg, ui32 flags = 0, ui64 cookie = 0) {
-            TAutoPtr<IEventHandle> ev = IEventHandle::Create(recipient, ctx.SelfID, msg.Release(), flags, cookie);
+            TAutoPtr<IEventHandle> ev = new IEventHandle(recipient, ctx.SelfID, msg.Release(), flags, cookie);
 
             if (sessionId) {
                 ev->Rewrite(TEvInterconnect::EvForward, sessionId);
@@ -1385,7 +1385,7 @@ Y_UNIT_TEST_SUITE(TTabletPipeTest) {
         }
 
         void Reply(ui64 cookie, ui64 generation, NKikimrProto::EReplyStatus status = NKikimrProto::OK) {
-            Runtime.Send(IEventHandle::Create(Client, Server,
+            Runtime.Send(new IEventHandle(Client, Server,
                 new TEvTabletPipe::TEvConnectResult(status, TabletId, Client,
                     status == NKikimrProto::OK ? Server : TActorId{}, true, generation, {}), 0, cookie),
                 ServerNode, true);
@@ -1416,9 +1416,9 @@ Y_UNIT_TEST_SUITE(TTabletPipeTest) {
         }
 
         void QueuePayload() {
-            TAutoPtr<IEventHandle> event = IEventHandle::Create(Client, Owner, new TEvents::TEvPing());
+            auto event = MakeHolder<IEventHandle>(Client, Owner, new TEvents::TEvPing());
             event->Rewrite(TEvTabletPipe::EvSend, Client);
-            Runtime.Send(event, 0, true);
+            Runtime.Send(event.Release(), 0, true);
         }
 
         void Tick() {

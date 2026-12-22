@@ -50,7 +50,7 @@ namespace NKikimr::NTestShard {
                 Send(TabletActorId, ev.release(), 0, 0, std::move(traceId));
             }
             if (!DoSomeActionInFlight) {
-                TActivationContext::Send(IEventHandle::Create(EvDoSomeAction, 0, SelfId(), {}, nullptr, 0));
+                TActivationContext::Send(new IEventHandle(EvDoSomeAction, 0, SelfId(), {}, nullptr, 0));
                 DoSomeActionInFlight = true;
             }
             return;
@@ -92,7 +92,7 @@ namespace NKikimr::NTestShard {
                 YDB_LOG_ERROR("Received RACE in TEvStateServerWriteResult",
                     {"marker", "TS35"},
                     {"tabletId", TabletId});
-                TActivationContext::Send(IEventHandle::Create(TEvents::TSystem::Poison, 0, TabletActorId, SelfId(), nullptr, 0));
+                TActivationContext::Send(new IEventHandle(TEvents::TSystem::Poison, 0, TabletActorId, SelfId(), nullptr, 0));
                 PassAway();
                 return;
 

@@ -86,7 +86,7 @@ namespace NTabletPipe {
                 ? MakeIntrusive<TEventSerializedData>(TRope(msg.GetPayload(0)), std::move(serializationInfo))
                 : MakeIntrusive<TEventSerializedData>(record.GetBuffer(), std::move(serializationInfo));
 
-            TAutoPtr<IEventHandle> result = IEventHandle::Create(
+            auto result = std::make_unique<IEventHandle>(
                     ev->InterconnectSession,
                     record.GetType(),
                     0,
@@ -97,7 +97,7 @@ namespace NTabletPipe {
                     ev->OriginScopeId,
                     std::move(ev->TraceId));
             result->Rewrite(record.GetType(), RecipientId);
-            ctx.Send(result);
+            ctx.Send(result.release());
 
             if (ui64 seqNo = record.GetSeqNo()) {
                 YDB_LOG_TRACE_CTX(ctx, "Applying new remote seqNo",
@@ -121,14 +121,14 @@ namespace NTabletPipe {
 
             THolder<IEventHandle> result;
             if (msg->HasEvent()) {
-                result = THolder<IEventHandle>(IEventHandle::Create(ctx.SelfID, originalSender,
+                result = MakeHolder<IEventHandle>(ctx.SelfID, originalSender,
                         msg->ReleaseEvent().Release(), 0, ev->Cookie, nullptr,
-                        std::move(ev->TraceId)));
+                        std::move(ev->TraceId));
             } else {
-                result = THolder<IEventHandle>(IEventHandle::Create(
+                result = MakeHolder<IEventHandle>(
                         msg->Type, 0, ctx.SelfID, originalSender,
                         msg->ReleaseBuffer(), ev->Cookie, nullptr,
-                        std::move(ev->TraceId)));
+                        std::move(ev->TraceId));
             }
 
             result->Rewrite(msg->Type, RecipientId);
@@ -155,10 +155,10 @@ namespace NTabletPipe {
 
             IEventHandle* result;
             if (ev->HasEvent()) {
-                result = IEventHandle::Create(ctx.SelfID, originalSender, ev->ReleaseBase().Release(), 0, ev->Cookie, nullptr,
+                result = new IEventHandle(ctx.SelfID, originalSender, ev->ReleaseBase().Release(), 0, ev->Cookie, nullptr,
                         std::move(ev->TraceId));
             } else {
-                result = IEventHandle::Create(ev->Type, 0, ctx.SelfID, originalSender, ev->ReleaseChainBuffer(), ev->Cookie,
+                result = new IEventHandle(ev->Type, 0, ctx.SelfID, originalSender, ev->ReleaseChainBuffer(), ev->Cookie,
                         nullptr, std::move(ev->TraceId));
             }
 
@@ -260,7 +260,7 @@ namespace NTabletPipe {
         }
 
         void SendToClient(const TActorContext& ctx, TAutoPtr<IEventBase> msg, ui32 flags = 0, ui64 cookie = 0) {
-            TAutoPtr<IEventHandle> ev = IEventHandle::Create(ClientId, ctx.SelfID, msg.Release(), flags, cookie);
+            TAutoPtr<IEventHandle> ev = new IEventHandle(ClientId, ctx.SelfID, msg.Release(), flags, cookie);
 
             if (InterconnectSession) {
                 ev->Rewrite(TEvInterconnect::EvForward, InterconnectSession);

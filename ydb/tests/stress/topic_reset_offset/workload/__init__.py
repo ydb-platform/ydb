@@ -5,15 +5,18 @@
    (small / medium / large). Each partition is paced on its own schedule so
    write timestamps — and therefore FROM_WRITTEN_AT offsets — differ across
    partitions. Preload writes enough data that Head compactifies (8 MiB).
+   After preload the workload reads every message and records the server
+   written_at, which is the timestamp FROM_WRITTEN_AT actually compares.
 2. For `--duration` seconds rewind consumers independently: each consumer has
    its own reset loop with a random start delay and pause, so rewinds are not
-   aligned. Kinds: earliest, latest, a timestamp in a preload gap, timestamps
-   before/after the written range, and a timestamp reset overlapped with a write
-   that has not been acknowledged yet. Only that consumer's readers pause around
-   its reset. Writers pause for latest, both timestamp edges, the in-range
-   check, and the in-flight overlap. After every successful CLI call,
+   aligned. Kinds: earliest, latest, a timestamp inside the preload range,
+   timestamps before/after the written range, and a timestamp reset overlapped
+   with a write that has not been acknowledged yet. Only that consumer's readers
+   pause around its reset. Writers pause for latest, both timestamp edges, the
+   in-range check, and the in-flight overlap. After every successful CLI call,
    describe_consumer must show the expected committed_offset, and a rewind that
-   leaves messages must be followed by an acknowledged commit.
+   leaves messages must be followed by an acknowledged commit from a fresh
+   reader.
 3. A light reader and optional live small-message writer run in parallel so
    session drops are exercised. The in-flight kind sends its own write and
    resets before that write is acknowledged, so FROM_WRITTEN_AT has to see the
@@ -23,6 +26,7 @@ TODO: rewrite onto Python SDK TopicClient.reset_offset when it exists. Drop the
 bundled ydb CLI after that.
 """
 import concurrent.futures
+import datetime
 import logging
 import os
 import random
@@ -102,7 +106,8 @@ class Workload:
         self.last_write_ts = 0.0
         self.partition_first_ts = [0.0] * self.partitions
         self.partition_last_ts = [0.0] * self.partitions
-        self.writes = {partition_id: [] for partition_id in range(self.partitions)}
+        self.written_at = {partition_id: {} for partition_id in range(self.partitions)}
+        self.scan_consumer = "timestamp-scan"
         self.errors = []
         self.errors_lock = threading.Lock()
         self.stats_lock = threading.Lock()
@@ -170,7 +175,7 @@ class Workload:
             self.topic_name,
             min_active_partitions=self.partitions,
             max_active_partitions=self.partitions,
-            consumers=list(self.consumers),
+            consumers=list(self.consumers) + [self.scan_consumer],
             partition_write_speed_bytes_per_second=speed,
             partition_write_burst_bytes=max(speed, 2 * self.large_message_bytes),
         )
@@ -209,18 +214,6 @@ class Workload:
             if self.stop.is_set() and not (consumer and self.ack_needed[consumer].is_set()):
                 return
             time.sleep(0.05)
-
-    def _ack_count(self, consumer):
-        with self.stats_lock:
-            return self.stats["ack_commits"][consumer]
-
-    def _wait_ack(self, consumer, baseline):
-        deadline = time.time() + 10
-        while time.time() < deadline:
-            if self._ack_count(consumer) > baseline:
-                return True
-            time.sleep(0.05)
-        return False
 
     def _close_quietly(self, session, **close_kwargs):
         if session is None:
@@ -265,7 +258,7 @@ class Workload:
                     wave_bytes = 0
                 timeout = 120 if size >= MEGABYTE else 10
                 t_before = time.time()
-                ack = writer.write_with_ack(
+                writer.write_with_ack(
                     ydb.TopicWriterMessage(self._payload(size, f"{partition_id}-{index}")),
                     timeout=timeout,
                 )
@@ -273,12 +266,6 @@ class Workload:
                 if first_ts == 0.0:
                     first_ts = t_before
                 last_ts = t_after
-                offset = getattr(ack, "offset", None)
-                if offset is None:
-                    offset = index
-                # Server FROM_WRITTEN_AT uses WriteTimestamp, which sits between
-                # send and ack. Record both so expected committed is a range.
-                self.writes[partition_id].append((offset, t_before, t_after))
                 wave_bytes += size
                 written += 1
                 self._inc("written")
@@ -343,6 +330,61 @@ class Workload:
             self.last_write_ts,
         )
         self._assert_preload_visible()
+        self._snapshot_written_at()
+
+    def _written_at_epoch(self, written_at):
+        if written_at.tzinfo is None:
+            written_at = written_at.replace(tzinfo=datetime.timezone.utc)
+        return written_at.timestamp()
+
+    def _snapshot_partition(self, partition_id):
+        selector = ydb.TopicReaderSelector(path=self.topic_name, partitions=[partition_id])
+        reader = None
+        stamps = {}
+        deadline = time.time() + 120
+        try:
+            reader = self.driver.topic_client.reader(
+                selector,
+                consumer=self.scan_consumer,
+                buffer_size_bytes=max(32 * MEGABYTE, 2 * self.large_message_bytes),
+            )
+            while len(stamps) < self.messages_per_partition:
+                remaining = deadline - time.time()
+                if remaining <= 0:
+                    raise AssertionError(
+                        f"timed out reading written_at for partition {partition_id}: "
+                        f"got {len(stamps)} of {self.messages_per_partition}"
+                    )
+                try:
+                    batch = reader.receive_batch(max_messages=8, timeout=min(5.0, remaining))
+                except (TimeoutError, concurrent.futures.TimeoutError):
+                    continue
+                if batch is None:
+                    continue
+                for message in batch.messages:
+                    stamps[message.offset] = self._written_at_epoch(message.written_at)
+        finally:
+            self._close_quietly(reader, flush=False, timeout=1)
+        missing = [offset for offset in range(self.messages_per_partition) if offset not in stamps]
+        if missing:
+            raise AssertionError(
+                f"partition {partition_id} is missing written_at for offsets {missing[:8]}"
+            )
+        return stamps
+
+    def _snapshot_written_at(self):
+        logger.info("snapshot written_at partitions=%s", self.partitions)
+        for partition_id in range(self.partitions):
+            stamps = self._snapshot_partition(partition_id)
+            self.written_at[partition_id] = stamps
+            self.partition_first_ts[partition_id] = stamps[0]
+            self.partition_last_ts[partition_id] = stamps[self.messages_per_partition - 1]
+            logger.info(
+                "written_at partition %s first=%.3f last=%.3f",
+                partition_id,
+                self.partition_first_ts[partition_id],
+                self.partition_last_ts[partition_id],
+            )
 
     def _write_loop(self, writer_id):
         producer_id = f"live-{writer_id}"
@@ -449,48 +491,29 @@ class Workload:
             hi = self.last_write_ts if self.last_write_ts > lo else time.time()
         return lo, hi
 
-    def _is_write_gap(self, prev_after, cur_before):
-        # Preload sleeps 2s between waves. Anything this long is a burst boundary
-        # the tablet will not Kafka-batch across.
-        return cur_before - prev_after >= 1.0
-
-    def _gap_cutoffs(self, prev_after, cur_before):
-        # Whole seconds strictly after the previous ack and at or before the next send.
-        # The server truncates FROM_WRITTEN_AT down to a second, and WriteTimestamp sits
-        # inside (t_before, t_after] on this host's clock.
-        if not self._is_write_gap(prev_after, cur_before):
-            return []
-        first = int(prev_after) + 1
-        last = int(cur_before)
-        if first > last:
-            return []
-        return list(range(first, last + 1))
-
     def _exact_offset(self, partition_id, cutoff):
-        # None means this partition cannot be checked exactly: the cutoff falls inside
-        # a burst (Kafka batch) or a live write may have landed after the preload.
-        writes = self.writes[partition_id]
-        for i, (offset, t_before, t_after) in enumerate(writes):
-            if t_after < cutoff:
-                continue
-            if t_before >= cutoff and (i == 0 or self._is_write_gap(writes[i - 1][2], t_before)):
+        # First preload offset whose server written_at is at or after the cutoff.
+        # None means a live write may already have landed at or after this cutoff.
+        stamps = self.written_at[partition_id]
+        for offset in range(self.messages_per_partition):
+            if stamps[offset] >= cutoff:
                 return offset
-            return None
         if self.last_live_write_ts >= cutoff:
             return None
         return END_OFFSET
 
     def _pick_random_timestamp(self):
-        candidates = []
-        for writes in self.writes.values():
-            for i in range(1, len(writes)):
-                candidates.extend(self._gap_cutoffs(writes[i - 1][2], writes[i][1]))
-        if not candidates:
-            raise AssertionError("preload produced no whole-second gap to check FROM_WRITTEN_AT")
-        cutoff = random.choice(candidates)
+        lo, hi = self._preload_time_range()
+        first = int(lo) + 1
+        last = int(hi)
+        if first > last:
+            raise AssertionError(
+                f"preload written_at range is too short for an in-range cutoff: {lo}..{hi}"
+            )
+        cutoff = random.randint(first, last)
         expected = {pid: self._exact_offset(pid, cutoff) for pid in range(self.partitions)}
-        if not any(value is not None for value in expected.values()):
-            raise AssertionError(f"cutoff {cutoff} is ambiguous on every partition")
+        if not any(isinstance(value, int) for value in expected.values()):
+            raise AssertionError(f"cutoff {cutoff} does not land inside any partition")
         logger.info(
             "FROM_WRITTEN_AT t_sec=%s expected=%s",
             cutoff,
@@ -893,19 +916,11 @@ class Workload:
                         needs_ack = any(isinstance(value, int) for value in expected.values())
                     else:
                         needs_ack = kind in READABLE_KINDS
-            # The background reader is still paused, so the baseline does not include a
-            # commit queued before this rewind. It checks pause before receive_batch.
+            # Background readers stay paused: ResetOffset closes their sessions, and a
+            # rewind onto a single leftover message is easy to miss until they reconnect.
+            # A fresh reader commits from the offset describe_consumer just verified.
             if needs_ack:
-                if self.readers_per_consumer > 0:
-                    baseline = self._ack_count(consumer)
-                    self.ack_needed[consumer].set()
-                    reader_pause.clear()
-                    try:
-                        acked = self._wait_ack(consumer, baseline)
-                    finally:
-                        self.ack_needed[consumer].clear()
-                else:
-                    acked = self._ack_one_batch(consumer)
+                acked = self._ack_one_batch(consumer)
                 if not acked:
                     raise AssertionError(f"no acknowledged commit after {kind} reset for {consumer}")
             self._inc("reset_ok", consumer, kind)

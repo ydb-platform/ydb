@@ -2395,3 +2395,68 @@ Pear;15;33'''
         with_predicate_ingress_bytes = int(stat[graph_name]["IngressBytes"]["sum"])
 
         assert without_predicate_ingress_bytes > with_predicate_ingress_bytes, stat
+
+    @yq_v2
+    @pytest.mark.parametrize(
+        "predicate, pushed_columns",
+        [
+            pytest.param('COALESCE(ts != Timestamp("2024-06-14T00:00:00Z"), false)', ("ts",), id="timestamp_ne"),
+            pytest.param('COALESCE(Timestamp("2024-06-14T00:00:00Z") != ts, false)', ("ts",), id="reversed_ne"),
+            pytest.param(
+                'NOT (started = Timestamp("2024-06-14T00:00:00Z") AND finished = Timestamp("2024-06-15T00:00:00Z"))',
+                ("started", "finished"),
+                id="not_and",
+            ),
+            pytest.param(
+                'CAST(started AS Utf8) = "2024-06-15T00:00:00Z"u '
+                'AND COALESCE(ts != Timestamp("2024-06-14T00:00:00Z"), false)',
+                ("ts",),
+                id="partial",
+            ),
+        ],
+    )
+    def test_s3_push_down_parquet_mixed_row_group(self, kikimr, s3, client, unique_prefix, predicate, pushed_columns):
+        timestamps = pa.array([1_718_323_200_000, 1_718_409_600_000], type=pa.timestamp(unit="ms"))
+        table = pa.table(
+            {
+                "n": pa.array([1, 2], type=pa.int32()),
+                "ts": timestamps,
+                "started": timestamps,
+                "finished": pa.array([1_718_409_600_000, 1_718_496_000_000], type=pa.timestamp(unit="ms")),
+            }
+        )
+        filename = "mixed_row_group.parquet"
+        pq.write_table(table, yatest.common.work_path(filename), row_group_size=2)
+        s3_helpers.create_bucket_and_upload_file(
+            filename, s3.s3_url, bucket_name="fbucket", base_path=yatest.common.work_path()
+        )
+        kikimr.control_plane.wait_bootstrap(node_index=1)
+        conn = unique_prefix + "conn"
+        client.create_storage_connection(conn, bucket="fbucket")
+
+        for enabled in (False, True):
+            sql = f'''
+                PRAGMA s3.UsePredicatePushdown = "{str(enabled).lower()}";
+                SELECT n
+                FROM `{conn}`.`/{filename}`
+                WITH (FORMAT="parquet", SCHEMA=(
+                    n Int32 NOT NULL, ts Timestamp, started Timestamp NOT NULL, finished Timestamp NOT NULL
+                ))
+                WHERE {predicate};
+                '''
+            query_id = client.create_query(name="mixed_row_group", text=sql).result.query_id
+            client.wait_query_status(query_id, fq.QueryMeta.COMPLETED)
+            rows = client.get_result_data(query_id).result.result_set.rows
+            assert [row.items[0].int32_value for row in rows] == [2], sql
+
+            plan = json.loads(client.describe_query(query_id).result.query.plan.json)
+            nodes = [plan["Plan"]]
+            sources = []
+            while nodes:
+                node = nodes.pop()
+                nodes.extend(node.get("Plans", []))
+                sources.extend(op for op in node.get("Operators", []) if op.get("SourceType") == "s3")
+            assert len(sources) == 1, plan
+            pushed_filter = sources[0].get("Filter", "")
+            for name in ("ts", "started", "finished"):
+                assert (name in pushed_filter) == (enabled and name in pushed_columns), sources[0]

@@ -21,6 +21,19 @@ namespace {
         return statistics;
     }
 
+    using TComparison = NYql::NConnector::NApi::TPredicate::TComparison;
+
+    NYql::NConnector::NApi::TPredicate TimestampComparison(const TString& column, TComparison::EOperation operation, i64 value) {
+        NYql::NConnector::NApi::TPredicate predicate;
+        auto* comparison = predicate.mutable_comparison();
+        comparison->set_operation(operation);
+        comparison->mutable_left_value()->set_column(column);
+        auto* constant = comparison->mutable_right_value()->mutable_typed_value();
+        constant->mutable_type()->set_type_id(Ydb::Type::TIMESTAMP);
+        constant->mutable_value()->set_int64_value(value);
+        return predicate;
+    }
+
 } // namespace
 
 Y_UNIT_TEST_SUITE(MatchPredicate) {
@@ -134,15 +147,12 @@ Y_UNIT_TEST_SUITE(MatchPredicate) {
                                 }
                             )proto")));
     }
-<<<<<<< HEAD
-} // Y_UNIT_TEST_SUITE(MatchPredicate)
-=======
 
     Y_UNIT_TEST(TimestampNotEqual) {
         const auto value = TInstant::MicroSeconds(2);
         const auto before = TInstant::MicroSeconds(1);
         const auto after = TInstant::MicroSeconds(3);
-        auto predicate = BuildPredicate(ComparisonPredicate("ts", "NE", "TIMESTAMP", "int64_value: 2"));
+        auto predicate = TimestampComparison("ts", TComparison::NE, /* value */ 2);
         auto matches = [&](TInstant lo, TInstant hi) {
             return MatchPredicate(TMap<TString, NYql::NGenericPushDown::TColumnStatistics>{ { "ts", BuildTimestampStats(lo, hi) } }, predicate);
         };
@@ -165,28 +175,27 @@ Y_UNIT_TEST_SUITE(MatchPredicate) {
         const TMap<TString, NYql::NGenericPushDown::TColumnStatistics> columns{ { "ts",
             BuildTimestampStats(TInstant::MicroSeconds(1), TInstant::MicroSeconds(3)) } };
 
-        for (const auto* operation : { "EQ", "NE", "L", "LE", "G", "GE" }) {
+        for (const auto operation : { TComparison::EQ, TComparison::NE, TComparison::L, TComparison::LE, TComparison::G, TComparison::GE }) {
             NYql::NConnector::NApi::TPredicate predicate;
-            *predicate.mutable_negation()->mutable_operand() =
-                BuildPredicate(ComparisonPredicate("ts", operation, "TIMESTAMP", "int64_value: 2"));
-            UNIT_ASSERT_C(MatchPredicate(columns, predicate), operation);
+            *predicate.mutable_negation()->mutable_operand() = TimestampComparison("ts", operation, /* value */ 2);
+            UNIT_ASSERT_C(MatchPredicate(columns, predicate), static_cast<int>(operation));
         }
     }
 
     Y_UNIT_TEST(NegatedConjunction) {
         NYql::NConnector::NApi::TPredicate predicate;
         auto* conjunction = predicate.mutable_negation()->mutable_operand()->mutable_conjunction();
-        *conjunction->add_operands() = BuildPredicate(ComparisonPredicate("id1", "EQ", "UUID", "low_128: 1 high_128: 0"));
-        *conjunction->add_operands() = BuildPredicate(ComparisonPredicate("id2", "EQ", "UUID", "low_128: 2 high_128: 0"));
+        *conjunction->add_operands() = TimestampComparison("started", TComparison::EQ, /* value */ 1);
+        *conjunction->add_operands() = TimestampComparison("finished", TComparison::EQ, /* value */ 2);
 
-        const auto a = UuidBytesFromHalves(/* low */ 1, /* high */ 0);
-        const auto b = UuidBytesFromHalves(/* low */ 2, /* high */ 0);
+        const auto a = TInstant::MicroSeconds(1);
+        const auto b = TInstant::MicroSeconds(2);
         TMap<TString, NYql::NGenericPushDown::TColumnStatistics> columns;
-        columns["id1"] = BuildUuidStats(a, a);
+        columns["started"] = BuildTimestampStats(a, a);
         UNIT_ASSERT(MatchPredicate(columns, predicate));
-        columns["id2"] = BuildUuidStats(a, b);
+        columns["finished"] = BuildTimestampStats(a, b);
         UNIT_ASSERT(MatchPredicate(columns, predicate));
-        columns["id2"] = BuildUuidStats(b, b);
+        columns["finished"] = BuildTimestampStats(b, b);
         UNIT_ASSERT(!MatchPredicate(columns, predicate));
     }
 
@@ -218,100 +227,4 @@ Y_UNIT_TEST_SUITE(MatchPredicate) {
         columns["ts"] = BuildTimestampStats(TInstant::MicroSeconds(1), TInstant::MicroSeconds(2));
         UNIT_ASSERT(!MatchPredicate(columns, predicate));
     }
-
-    Y_UNIT_TEST(UuidStatsComparators) {
-        const TString lo = TString(16, '\x10');
-        const TString hi = TString(16, '\x20');
-        const TString inside = TString(16, '\x15');
-        const TString below = TString(16, '\x00');
-        const TString above = TString(16, '\x30');
-        const TString point = TString(16, '\x05');
-
-        const auto insideH = UuidHalves(inside);
-        UNIT_ASSERT_VALUES_EQUAL(inside.size(), 16);
-        UNIT_ASSERT_VALUES_EQUAL(UuidBytesFromHalves(insideH.first, insideH.second), inside);
-
-        UNIT_ASSERT(MatchUuid(lo, hi, "EQ", inside));
-        UNIT_ASSERT(!MatchUuid(lo, hi, "EQ", below));
-        UNIT_ASSERT(!MatchUuid(lo, hi, "EQ", above));
-        UNIT_ASSERT(MatchUuid(lo, hi, "EQ", lo));
-        UNIT_ASSERT(MatchUuid(lo, hi, "EQ", hi));
-        UNIT_ASSERT(!MatchUuid(lo, hi, "L", lo));
-        UNIT_ASSERT(!MatchUuid(lo, hi, "G", hi));
-        UNIT_ASSERT(!MatchUuid(point, point, "NE", point));
-        UNIT_ASSERT(MatchUuid(lo, hi, "NE", inside));
-
-        const auto belowH = UuidHalves(below);
-        const auto missHiH = UuidHalves(TString(16, '\x05'));
-        const auto aboveH = UuidHalves(above);
-        UNIT_ASSERT(!MatchPredicate(TMap<TString, NYql::NGenericPushDown::TColumnStatistics>{ { { "col1", BuildUuidStats(lo, hi) } } },
-            BuildPredicate(TStringBuilder() << "between {\n"
-                                            << "    value { column: \"col1\" }\n"
-                                            << "    least { typed_value { type { type_id: UUID } value { low_128: " << belowH.first
-                                            << " high_128: " << belowH.second << " } } }\n"
-                                            << "    greatest { typed_value { type { type_id: UUID } value { low_128: " << missHiH.first
-                                            << " high_128: " << missHiH.second << " } } }\n"
-                                            << "}\n")));
-        UNIT_ASSERT(MatchPredicate(TMap<TString, NYql::NGenericPushDown::TColumnStatistics>{ { { "col1", BuildUuidStats(lo, hi) } } },
-            BuildPredicate(TStringBuilder() << "between {\n"
-                                            << "    value { column: \"col1\" }\n"
-                                            << "    least { typed_value { type { type_id: UUID } value { low_128: " << insideH.first
-                                            << " high_128: " << insideH.second << " } } }\n"
-                                            << "    greatest { typed_value { type { type_id: UUID } value { low_128: " << aboveH.first
-                                            << " high_128: " << aboveH.second << " } } }\n"
-                                            << "}\n")));
-
-        UNIT_ASSERT(MatchPredicate(TMap<TString, NYql::NGenericPushDown::TColumnStatistics>{ { { "col1", BuildUuidStats(lo, hi) } } },
-            BuildPredicate(ComparisonPredicate("col1", "EQ", "INT64", "int64_value: 1"))));
-    }
-
-    Y_UNIT_TEST(UuidBetweenInvalidStatsKeepsGroup) {
-        const auto bound = UuidHalves(TString(16, '\x30'));
-        const auto predicate =
-            BuildPredicate(TStringBuilder() << "between { value { column: \"col1\" }"
-                                            << " least { typed_value { type { type_id: UUID } value { low_128: " << bound.first
-                                            << " high_128: " << bound.second << " } } }"
-                                            << " greatest { typed_value { type { type_id: UUID } value { low_128: " << bound.first
-                                            << " high_128: " << bound.second << " } } } }");
-        for (const size_t lowSize : { 0, 8, 16, 32 }) {
-            for (const size_t highSize : { 0, 8, 16, 32 }) {
-                const auto stats = BuildUuidStats(TString(lowSize, '\x10'), TString(highSize, '\x20'));
-                const bool matched = MatchPredicate(TMap<TString, NYql::NGenericPushDown::TColumnStatistics>{ { "col1", stats } }, predicate);
-                UNIT_ASSERT_VALUES_EQUAL(matched, lowSize != 16 || highSize != 16);
-            }
-        }
-        auto stats = BuildUuidStats(TString(16, '\x10'), TString(16, '\x20'));
-        stats.UuidStats->lowValue.Clear();
-        UNIT_ASSERT(MatchPredicate(TMap<TString, NYql::NGenericPushDown::TColumnStatistics>{ { "col1", stats } }, predicate));
-        stats.UuidStats->lowValue = TString(16, '\x10');
-        stats.UuidStats->highValue.Clear();
-        UNIT_ASSERT(MatchPredicate(TMap<TString, NYql::NGenericPushDown::TColumnStatistics>{ { "col1", stats } }, predicate));
-    }
-
-    Y_UNIT_TEST(UuidStatsWrongLengthKeepsGroup) {
-        // UuidStats with lowValue/highValue not 16 bytes -> Unknown -> keep group.
-        const TString shortLo(8, '\x10');
-        const TString shortHi(8, '\x20');
-        const TString inside(16, '\x15');
-        const auto insideH = UuidHalves(inside);
-
-        UNIT_ASSERT(MatchPredicate(TMap<TString, NYql::NGenericPushDown::TColumnStatistics>{ { { "col1", BuildUuidStats(shortLo, shortHi) } } },
-            BuildPredicate(ComparisonPredicate(
-                "col1", "EQ", "UUID", TStringBuilder() << "low_128: " << insideH.first << " high_128: " << insideH.second))));
-    }
-
-    Y_UNIT_TEST(UuidStatsMissingMinMaxKeepsGroup) {
-        // UuidStats present but lowValue/highValue not set -> Unknown -> keep group.
-        NYql::NGenericPushDown::TColumnStatistics stats;
-        stats.ColumnType.set_type_id(::Ydb::Type::UUID);
-        stats.UuidStats.ConstructInPlace();
-        // lowValue and highValue are TMaybe<TString>, not set.
-
-        const TString inside(16, '\x15');
-        const auto insideH = UuidHalves(inside);
-        UNIT_ASSERT(MatchPredicate(TMap<TString, NYql::NGenericPushDown::TColumnStatistics>{ { { "col1", stats } } },
-            BuildPredicate(ComparisonPredicate(
-                "col1", "EQ", "UUID", TStringBuilder() << "low_128: " << insideH.first << " high_128: " << insideH.second))));
-    }
-}   // Y_UNIT_TEST_SUITE(MatchPredicate)
->>>>>>> 7589e0ecf6e (YQ-5970 Fixed missing rows with S3 Parquet predicate pushdown (#64235))
+} // Y_UNIT_TEST_SUITE(MatchPredicate)

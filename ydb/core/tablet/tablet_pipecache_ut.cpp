@@ -67,7 +67,7 @@ Y_UNIT_TEST_SUITE(TPipeCacheTest) {
             auto serverId = ev->Recipient;
             Y_ABORT_UNLESS(ServerToClient.contains(serverId));
             auto clientId = ServerToClient.at(serverId);
-            ctx.Send(ev->Sender, new TEvCustomTablet::TEvHelloResponse(serverId, clientId));
+            ctx.Send(ev->Sender, NActors::NewEvent<TEvCustomTablet::TEvHelloResponse>(serverId, clientId));
         }
 
         void OnDetach(const TActorContext& ctx) override {
@@ -124,8 +124,8 @@ Y_UNIT_TEST_SUITE(TPipeCacheTest) {
         TActorId sender = runtime.AllocateEdgeActor();
         for (size_t i = 0; i < 20; ++i) {
             runtime.AdvanceCurrentTime(TDuration::Seconds(2));
-            runtime.Send(new IEventHandle(cacheActor, sender, new TEvPipeCache::TEvForward(
-                new TEvCustomTablet::TEvHelloRequest,
+            runtime.Send(IEventHandle::Create(cacheActor, sender, NActors::NewEvent<TEvPipeCache::TEvForward>(
+                NActors::NewEvent<TEvCustomTablet::TEvHelloRequest>(),
                 TTestTxConfig::TxTablet0,
                 false)), 0, true);
             runtime.GrabEdgeEventRethrow<TEvCustomTablet::TEvHelloResponse>(sender);
@@ -144,7 +144,7 @@ Y_UNIT_TEST_SUITE(TPipeCacheTest) {
 
         TActorId sender = runtime.AllocateEdgeActor();
 
-        runtime.Send(new IEventHandle(cacheActor, sender, new TEvPipeCache::TEvGetTabletNode(TTestTxConfig::TxTablet0)));
+        runtime.Send(IEventHandle::Create(cacheActor, sender, NActors::NewEvent<TEvPipeCache::TEvGetTabletNode>(TTestTxConfig::TxTablet0)));
         auto ev1 = runtime.GrabEdgeEventRethrow<TEvPipeCache::TEvGetTabletNodeResult>(sender);
         UNIT_ASSERT_VALUES_EQUAL(ev1->Get()->TabletId, TTestTxConfig::TxTablet0);
         UNIT_ASSERT_VALUES_EQUAL(ev1->Get()->NodeId, 0);
@@ -160,7 +160,7 @@ Y_UNIT_TEST_SUITE(TPipeCacheTest) {
             runtime.DispatchEvents(options);
         }
 
-        runtime.Send(new IEventHandle(cacheActor, sender, new TEvPipeCache::TEvGetTabletNode(TTestTxConfig::TxTablet0)));
+        runtime.Send(IEventHandle::Create(cacheActor, sender, NActors::NewEvent<TEvPipeCache::TEvGetTabletNode>(TTestTxConfig::TxTablet0)));
         auto ev2 = runtime.GrabEdgeEventRethrow<TEvPipeCache::TEvGetTabletNodeResult>(sender);
         UNIT_ASSERT_VALUES_EQUAL(ev2->Get()->TabletId, TTestTxConfig::TxTablet0);
         UNIT_ASSERT_VALUES_EQUAL(ev2->Get()->NodeId, runtime.GetNodeId(0));
@@ -194,9 +194,9 @@ Y_UNIT_TEST_SUITE(TPipeCacheTest) {
 
         TActorId client1;
         {
-            runtime.Send(new IEventHandle(cacheActor, sender, new TEvPipeCache::TEvForward(
-                new TEvCustomTablet::TEvHelloRequest,
-                TTestTxConfig::TxTablet0, {
+            runtime.Send(IEventHandle::Create(cacheActor, sender, NActors::NewEvent<TEvPipeCache::TEvForward>(
+                NActors::NewEvent<TEvCustomTablet::TEvHelloRequest>(),
+                TTestTxConfig::TxTablet0, TEvPipeCache::TEvForwardOptions{
                     .Subscribe = true,
                     .SubscribeCookie = 1,
                 })), 0, true);
@@ -207,9 +207,9 @@ Y_UNIT_TEST_SUITE(TPipeCacheTest) {
 
         // Resubscribe which will also change cookie
         {
-            runtime.Send(new IEventHandle(cacheActor, sender, new TEvPipeCache::TEvForward(
-                new TEvCustomTablet::TEvHelloRequest,
-                TTestTxConfig::TxTablet0, {
+            runtime.Send(IEventHandle::Create(cacheActor, sender, NActors::NewEvent<TEvPipeCache::TEvForward>(
+                NActors::NewEvent<TEvCustomTablet::TEvHelloRequest>(),
+                TTestTxConfig::TxTablet0, TEvPipeCache::TEvForwardOptions{
                     .Subscribe = true,
                     .SubscribeCookie = 2,
                 })), 0, true);
@@ -220,9 +220,9 @@ Y_UNIT_TEST_SUITE(TPipeCacheTest) {
 
         // Test forward without auto-connect or subscribe will use pipe that is currently subscribed
         {
-            runtime.Send(new IEventHandle(cacheActor, sender, new TEvPipeCache::TEvForward(
-                new TEvCustomTablet::TEvHelloRequest,
-                TTestTxConfig::TxTablet0, {
+            runtime.Send(IEventHandle::Create(cacheActor, sender, NActors::NewEvent<TEvPipeCache::TEvForward>(
+                NActors::NewEvent<TEvCustomTablet::TEvHelloRequest>(),
+                TTestTxConfig::TxTablet0, TEvPipeCache::TEvForwardOptions{
                     .AutoConnect = false,
                     .Subscribe = false,
                 })), 0, true);
@@ -234,7 +234,7 @@ Y_UNIT_TEST_SUITE(TPipeCacheTest) {
 
         // Test that killing the client triggers TEvDeliveryProblem with Cookie==2
         {
-            runtime.Send(new IEventHandle(client1, sender, new TEvents::TEvPoison), 0, true);
+            runtime.Send(IEventHandle::Create(client1, sender, new TEvents::TEvPoison), 0, true);
             auto ev = runtime.GrabEdgeEventRethrow<TEvPipeCache::TEvDeliveryProblem>(sender, TDuration::Seconds(1));
             UNIT_ASSERT(ev);
             UNIT_ASSERT_VALUES_EQUAL(ev->Cookie, 2u);
@@ -242,9 +242,9 @@ Y_UNIT_TEST_SUITE(TPipeCacheTest) {
 
         // Test forward without auto-connect or subscribe will not create a new client
         {
-            runtime.Send(new IEventHandle(cacheActor, sender, new TEvPipeCache::TEvForward(
-                new TEvCustomTablet::TEvHelloRequest,
-                TTestTxConfig::TxTablet0, {
+            runtime.Send(IEventHandle::Create(cacheActor, sender, NActors::NewEvent<TEvPipeCache::TEvForward>(
+                NActors::NewEvent<TEvCustomTablet::TEvHelloRequest>(),
+                TTestTxConfig::TxTablet0, TEvPipeCache::TEvForwardOptions{
                     .AutoConnect = false,
                     .Subscribe = false,
                 })), 0, true);
@@ -256,9 +256,9 @@ Y_UNIT_TEST_SUITE(TPipeCacheTest) {
         // Test forward with auto-connect but without subscribe will create and use a new client
         TActorId client2;
         {
-            runtime.Send(new IEventHandle(cacheActor, sender, new TEvPipeCache::TEvForward(
-                new TEvCustomTablet::TEvHelloRequest,
-                TTestTxConfig::TxTablet0, {
+            runtime.Send(IEventHandle::Create(cacheActor, sender, NActors::NewEvent<TEvPipeCache::TEvForward>(
+                NActors::NewEvent<TEvCustomTablet::TEvHelloRequest>(),
+                TTestTxConfig::TxTablet0, TEvPipeCache::TEvForwardOptions{
                     .Subscribe = false,
                 })), 0, true);
             auto ev = runtime.GrabEdgeEventRethrow<TEvCustomTablet::TEvHelloResponse>(sender, TDuration::Seconds(1));
@@ -270,9 +270,9 @@ Y_UNIT_TEST_SUITE(TPipeCacheTest) {
 
         // Test forward without auto-connect or subscribe will not use pipe that is active but not subscribed
         {
-            runtime.Send(new IEventHandle(cacheActor, sender, new TEvPipeCache::TEvForward(
-                new TEvCustomTablet::TEvHelloRequest,
-                TTestTxConfig::TxTablet0, {
+            runtime.Send(IEventHandle::Create(cacheActor, sender, NActors::NewEvent<TEvPipeCache::TEvForward>(
+                NActors::NewEvent<TEvCustomTablet::TEvHelloRequest>(),
+                TTestTxConfig::TxTablet0, TEvPipeCache::TEvForwardOptions{
                     .AutoConnect = false,
                     .Subscribe = false,
                 })), 0, true);
@@ -283,7 +283,7 @@ Y_UNIT_TEST_SUITE(TPipeCacheTest) {
 
         // Test that killing the new client does not trigger TEvDeliveryProblem
         {
-            runtime.Send(new IEventHandle(client2, sender, new TEvents::TEvPoison), 0, true);
+            runtime.Send(IEventHandle::Create(client2, sender, new TEvents::TEvPoison), 0, true);
             auto ev = runtime.GrabEdgeEventRethrow<TEvPipeCache::TEvDeliveryProblem>(sender, TDuration::Seconds(1));
             UNIT_ASSERT(!ev);
         }

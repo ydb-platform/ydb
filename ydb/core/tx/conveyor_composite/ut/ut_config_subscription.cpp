@@ -24,8 +24,8 @@ private:
         const auto& kinds = ev->Get()->ConfigItemKinds;
         UNIT_ASSERT_VALUES_EQUAL(kinds.size(), 1);
         const ui64 observation = kinds.front() | (ui64(ev->Flags & NActors::IEventHandle::FlagTrackDelivery) << 32);
-        ctx.Send(Sink, new NActors::TEvents::TEvWakeup(observation));
-        ctx.Send(ev->Sender, new NConsole::TEvConfigsDispatcher::TEvSetConfigSubscriptionResponse());
+        ctx.Send(Sink, NActors::NewEvent<NActors::TEvents::TEvWakeup>(observation));
+        ctx.Send(ev->Sender, NActors::NewEvent<NConsole::TEvConfigsDispatcher::TEvSetConfigSubscriptionResponse>());
 
         auto notification = MakeHolder<NConsole::TEvConsole::TEvConfigNotificationRequest>();
         notification->Record.SetSubscriptionId(SubscriptionId);
@@ -100,10 +100,10 @@ Y_UNIT_TEST_SUITE(TCompositeConveyorConfigSubscription) {
         update->Record.AddItemKinds((ui32)NKikimrConsole::TConfigItem::CompositeConveyorConfigItem);
         update->Record.MutableConfig()->MutableCompositeConveyorConfig()->SetEnabled(true);
         fixture.Runtime.Send(
-            new NActors::IEventHandle(fixture.Distributor, fixture.Sink, update.Release(), 0, updateCookie));
+            NActors::IEventHandle::Create(fixture.Distributor, fixture.Sink, update.Release(), 0, updateCookie));
         fixture.CheckResponse(updateSubscriptionId, updateCookie);
 
-        fixture.Runtime.Send(new NActors::IEventHandle(fixture.Distributor, fixture.Sink,
+        fixture.Runtime.Send(NActors::IEventHandle::Create(fixture.Distributor, fixture.Sink,
             new NActors::TEvents::TEvUndelivered(NConsole::TEvConfigsDispatcher::EvSetConfigSubscriptionRequest,
                 NActors::TEvents::TEvUndelivered::ReasonActorUnknown)));
         fixture.Runtime.SimulateSleep(TDuration::Seconds(2));
@@ -116,7 +116,7 @@ Y_UNIT_TEST_SUITE(TCompositeConveyorConfigSubscription) {
         fixture.CheckSubscription();
         fixture.CheckResponse(SubscriptionId, NotificationCookie);
 
-        fixture.Runtime.Send(new NActors::IEventHandle(fixture.Distributor, fixture.Sink,
+        fixture.Runtime.Send(NActors::IEventHandle::Create(fixture.Distributor, fixture.Sink,
             new NActors::TEvents::TEvUndelivered(NConsole::TEvConsole::EvConfigNotificationResponse,
                 NActors::TEvents::TEvUndelivered::ReasonActorUnknown)));
         fixture.Runtime.SimulateSleep(TDuration::Seconds(2));

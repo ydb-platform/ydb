@@ -152,8 +152,8 @@ private:
     const NKikimrConfig::TCompositeConveyorConfig InitialConfig;
 
     void Handle(NConsole::TEvConfigsDispatcher::TEvSetConfigSubscriptionRequest::TPtr& ev, const NActors::TActorContext& ctx) {
-        ctx.Send(Sink, new NActors::TEvents::TEvWakeup(ev->Get()->ConfigItemKinds.front()));
-        ctx.Send(ev->Sender, new NConsole::TEvConfigsDispatcher::TEvSetConfigSubscriptionResponse());
+        ctx.Send(Sink, NActors::NewEvent<NActors::TEvents::TEvWakeup>(ev->Get()->ConfigItemKinds.front()));
+        ctx.Send(ev->Sender, NActors::NewEvent<NConsole::TEvConfigsDispatcher::TEvSetConfigSubscriptionResponse>());
 
         auto notification = MakeHolder<NConsole::TEvConsole::TEvConfigNotificationRequest>();
         notification->Record.SetSubscriptionId(InitialSubscriptionId);
@@ -228,7 +228,7 @@ public:
         itemId->SetGeneration(cookie);
         update->Record.AddItemKinds((ui32)NKikimrConsole::TConfigItem::CompositeConveyorConfigItem);
         update->Record.MutableConfig()->MutableCompositeConveyorConfig()->CopyFrom(config);
-        Runtime.Send(new NActors::IEventHandle(Distributor, Dispatcher, update.Release(), 0, cookie));
+        Runtime.Send(NActors::IEventHandle::Create(Distributor, Dispatcher, update.Release(), 0, cookie));
         return {id, cookie};
     }
 
@@ -261,13 +261,13 @@ public:
 
     void RegisterProcess(const ESpecialTaskCategory category, const TString& scopeId, const ui64 processId) {
         Runtime.Send(Distributor, Sink,
-            new TEvExecution::TEvRegisterProcess(TCPULimitsConfig(1000), category, scopeId, processId));
+            NActors::NewEvent<TEvExecution::TEvRegisterProcess>(TCPULimitsConfig(1000), category, scopeId, processId));
     }
 
     void Submit(TAtomicCounter& counter, const ESpecialTaskCategory category, const ui64 processId = 0,
         const TDuration executionDuration = TDuration::Zero()) {
         Runtime.Send(Distributor, Sink,
-            new TEvExecution::TEvNewTask(std::make_shared<TCounterTask>(counter, executionDuration), category, processId));
+            NActors::NewEvent<TEvExecution::TEvNewTask>(std::make_shared<TCounterTask>(counter, executionDuration), category, processId));
     }
 
     ui64 Run(const ESpecialTaskCategory category) {
@@ -1613,7 +1613,7 @@ Y_UNIT_TEST_SUITE(TCompositeConveyorRuntimeUpdate) {
             std::array<TAtomicCounter, 16>* perWorker, const ui32 count, const TDuration d) {
             for (ui32 i = 0; i < count; ++i) {
                 fixture.Runtime.Send(fixture.Distributor, fixture.Sink,
-                    new TEvExecution::TEvNewTask(
+                    NActors::NewEvent<TEvExecution::TEvNewTask>(
                         std::make_shared<TIndexedTask>(done, d, accounted, perWorker),
                         ESpecialTaskCategory::Scan, processId));
             }

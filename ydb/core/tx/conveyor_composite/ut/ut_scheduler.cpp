@@ -237,7 +237,7 @@ namespace NKikimr::NConveyorComposite {
             void RegisterProcess(const ui64 processId, const TSchedulerQueryIdentity& identity,
                                  const ESpecialTaskCategory category = ESpecialTaskCategory::Scan, const TString& scopeId = "scope", double scopeLimit = 1000) {
                 const auto schedulerPool = identity.IsServiceQuery ? std::nullopt : std::make_optional(MakeSchedulerPool());
-                Runtime.Send(Distributor, Sink, new TEvExecution::TEvRegisterProcess(TCPULimitsConfig(scopeLimit), category, scopeId, processId, identity.QueryId, schedulerPool));
+                Runtime.Send(Distributor, Sink, NActors::NewEvent<TEvExecution::TEvRegisterProcess>(TCPULimitsConfig(scopeLimit), category, scopeId, processId, identity.QueryId, schedulerPool));
             }
 
             void SendQueryResponse(const NKqp::NScheduler::NHdrf::NDynamic::TQueryPtr& query) {
@@ -247,13 +247,13 @@ namespace NKikimr::NConveyorComposite {
                 UNIT_ASSERT_VALUES_EQUAL(request->Get()->DatabaseId, "database");
                 UNIT_ASSERT_VALUES_EQUAL(request->Get()->PoolId, "pool");
                 UNIT_ASSERT_VALUES_EQUAL(request->Cookie, request->Get()->QueryId);
-                auto response = std::make_unique<NKqp::NScheduler::TEvQueryResponse>();
+                auto response = NActors::MakeEventUnique<NKqp::NScheduler::TEvQueryResponse>();
                 response->Query = query;
-                Runtime.Send(new NActors::IEventHandle(request->Sender, Scheduler, response.release(), 0, request->Cookie));
+                Runtime.Send(NActors::IEventHandle::Create(request->Sender, Scheduler, response.release(), 0, request->Cookie));
             }
 
             void UnregisterProcess(ui64 processId, ESpecialTaskCategory category = ESpecialTaskCategory::Scan) {
-                Runtime.Send(Distributor, Sink, new TEvExecution::TEvUnregisterProcess(category, processId));
+                Runtime.Send(Distributor, Sink, NActors::NewEvent<TEvExecution::TEvUnregisterProcess>(category, processId));
             }
 
             void PrimeBatching() {
@@ -266,8 +266,8 @@ namespace NKikimr::NConveyorComposite {
                 WaitFor([&] { return !results.empty(); });
                 auto& result = *results.front()->Get();
                 // Feed a deterministic delivery estimate through the normal accounting event.
-                auto delayed = MakeHolder<TEvInternal::TEvTaskProcessedResult>(result.DetachResults(),
-                                                                               TDuration::Seconds(1), result.GetWorkerIdx(), result.GetWorkersPoolId(), result.GetQueryIdentity());
+                auto delayed = THolder<TEvInternal::TEvTaskProcessedResult>(NActors::NewEvent<TEvInternal::TEvTaskProcessedResult>(result.DetachResults(),
+                                                                               TDuration::Seconds(1), result.GetWorkerIdx(), result.GetWorkersPoolId(), result.GetQueryIdentity()));
                 Runtime.Send(Distributor, results.front()->Sender, delayed.Release());
                 results.Stop().clear();
             }
@@ -308,7 +308,7 @@ namespace NKikimr::NConveyorComposite {
             }
 
             void Submit(TAtomicCounter& counter, const ui64 processId, const ESpecialTaskCategory category = ESpecialTaskCategory::Scan) {
-                Runtime.Send(Distributor, Sink, new TEvExecution::TEvNewTask(std::make_shared<TCounterTask>(counter), category, processId));
+                Runtime.Send(Distributor, Sink, NActors::NewEvent<TEvExecution::TEvNewTask>(std::make_shared<TCounterTask>(counter), category, processId));
             }
 
             void WaitFor(const std::function<bool()>& predicate) {
@@ -511,7 +511,7 @@ namespace NKikimr::NConveyorComposite {
             }
             const auto previousTimers = timers;
             for (ui32 i = 0; i < 3; ++i) {
-                fixture.Runtime.Send(fixture.Distributor, fixture.Sink, new NActors::TEvents::TEvWakeup());
+                fixture.Runtime.Send(fixture.Distributor, fixture.Sink, NActors::NewEvent<NActors::TEvents::TEvWakeup>());
                 fixture.Runtime.SimulateSleep(TDuration::MilliSeconds(1));
                 UNIT_ASSERT_VALUES_EQUAL(timers, previousTimers);
             }
@@ -532,7 +532,7 @@ namespace NKikimr::NConveyorComposite {
             if (NoQueuedTasks) {
                 fixture.Submit(executed, 2);
             } else {
-                fixture.Runtime.Send(fixture.Distributor, fixture.Sink, new NActors::TEvents::TEvWakeup());
+                fixture.Runtime.Send(fixture.Distributor, fixture.Sink, NActors::NewEvent<NActors::TEvents::TEvWakeup>());
             }
             fixture.WaitFor([&] { return executed.Val() == 1; });
             if (!NoQueuedTasks) {
@@ -1190,7 +1190,7 @@ namespace NKikimr::NConveyorComposite {
                     auto task = std::make_shared<TCounterTask>(executed);
                     queued.emplace_back(task);
                     fixture.Runtime.Send(fixture.Distributor, fixture.Sink,
-                                         new TEvExecution::TEvNewTask(std::move(task), ESpecialTaskCategory::Scan, id));
+                                         NActors::NewEvent<TEvExecution::TEvNewTask>(std::move(task), ESpecialTaskCategory::Scan, id));
                 }
                 fixture.Runtime.SimulateSleep(TDuration::MilliSeconds(1));
                 UNIT_ASSERT_VALUES_EQUAL(query.Query->GetParent()->CpuUsage.load(), 1);
@@ -1412,7 +1412,7 @@ namespace NKikimr::NConveyorComposite {
                 auto queued = std::make_shared<TCounterTask>(cancelled);
                 const std::weak_ptr<ITask> queuedRef = queued;
                 fixture.Runtime.Send(fixture.Distributor, fixture.Sink,
-                                     new TEvExecution::TEvNewTask(std::move(queued), ESpecialTaskCategory::Scan, 1));
+                                     NActors::NewEvent<TEvExecution::TEvNewTask>(std::move(queued), ESpecialTaskCategory::Scan, 1));
                 for (ui64 id = 1; id <= processes; ++id) {
                     fixture.UnregisterProcess(id);
                 }
@@ -1479,7 +1479,7 @@ namespace NKikimr::NConveyorComposite {
                 auto task = std::make_shared<TCounterTask>(cancelled);
                 const std::weak_ptr<ITask> queuedTask = task;
                 fixture.Runtime.Send(fixture.Distributor, fixture.Sink,
-                                     new TEvExecution::TEvNewTask(std::move(task), ESpecialTaskCategory::Scan, 1));
+                                     NActors::NewEvent<TEvExecution::TEvNewTask>(std::move(task), ESpecialTaskCategory::Scan, 1));
                 UNIT_ASSERT(!queuedTask.expired());
                 fixture.UnregisterProcess(1);
                 UNIT_ASSERT(queuedTask.expired());

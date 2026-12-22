@@ -294,7 +294,7 @@ void CreateLocalUser2(TTestEnv& env, const TString& database, const TString& nam
     const auto edge = runtime->AllocateEdgeActor(0);
     TString userToken;
     {
-        runtime->Send(new IEventHandle(MakeTicketParserID(), edge, new TEvTicketParser::TEvAuthorizeTicket({
+        runtime->Send(IEventHandle::Create(MakeTicketParserID(), edge, NActors::NewEvent<TEvTicketParser::TEvAuthorizeTicket>(TEvTicketParser::TEvAuthorizeTicket::TInitializationFieldsWithTicket{
             .Ticket = token,
             .Database = database,
             .TraceContext = {PEER_NAME, REQUEST_ID},
@@ -325,7 +325,7 @@ void CreateLocalUser2(TTestEnv& env, const TString& database, const TString& nam
         createUser.SetUser(name);
         createUser.SetPassword("passwd");
 
-        runtime->Send(new IEventHandle(MakeTxProxyID(), edge, ev.Release()), 0);
+        runtime->Send(IEventHandle::Create(MakeTxProxyID(), edge, ev.Release()), 0);
         Cerr << __FUNCTION__ << " call tx-proxy" << Endl;
 
         TAutoPtr<IEventHandle> handle;
@@ -342,7 +342,7 @@ void CreateLocalGroup2(TTestEnv& env, const TString& database, const TString& na
     const auto edge = runtime->AllocateEdgeActor(0);
     TString userToken;
     {
-        runtime->Send(new IEventHandle(MakeTicketParserID(), edge, new TEvTicketParser::TEvAuthorizeTicket({
+        runtime->Send(IEventHandle::Create(MakeTicketParserID(), edge, NActors::NewEvent<TEvTicketParser::TEvAuthorizeTicket>(TEvTicketParser::TEvAuthorizeTicket::TInitializationFieldsWithTicket{
             .Ticket = token,
             .Database = database,
             .TraceContext = {PEER_NAME, REQUEST_ID},
@@ -372,7 +372,7 @@ void CreateLocalGroup2(TTestEnv& env, const TString& database, const TString& na
 
         createGroup.SetGroup(name);
 
-        runtime->Send(new IEventHandle(MakeTxProxyID(), edge, ev.Release()), 0);
+        runtime->Send(IEventHandle::Create(MakeTxProxyID(), edge, ev.Release()), 0);
         Cerr << __FUNCTION__ << " call tx-proxy" << Endl;
 
         TAutoPtr<IEventHandle> handle;

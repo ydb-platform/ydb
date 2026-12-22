@@ -315,7 +315,7 @@ public:
 
 private:
     void SendCancelSnapshotProposal(TShardState& state, const TActorContext& ctx) {
-        ctx.Send(Services.LeaderPipeCache, new TEvPipeCache::TEvForward(
+        ctx.Send(Services.LeaderPipeCache, NActors::NewEvent<TEvPipeCache::TEvForward>(
             new TEvDataShard::TEvCancelTransactionProposal(TxId),
             state.ShardId, false));
     }
@@ -323,10 +323,10 @@ private:
     void SendInterruptReadTable(TShardState& state, const TActorContext& ctx) {
         // We send TEvCancelTransactionProposal for cases where datashard
         // decided to prepare our immediate read table transaction.
-        ctx.Send(Services.LeaderPipeCache, new TEvPipeCache::TEvForward(
+        ctx.Send(Services.LeaderPipeCache, NActors::NewEvent<TEvPipeCache::TEvForward>(
             new TEvDataShard::TEvCancelTransactionProposal(state.ReadTxId),
             state.ShardId, false));
-        ctx.Send(Services.LeaderPipeCache, new TEvPipeCache::TEvForward(
+        ctx.Send(Services.LeaderPipeCache, NActors::NewEvent<TEvPipeCache::TEvForward>(
             new TEvTxProcessing::TEvInterruptTransaction(state.ReadTxId),
             state.ShardId, false));
     }
@@ -394,13 +394,13 @@ private:
                 req->Record.SetPathId(TableId.PathId.LocalPathId);
                 req->Record.SetStep(PlanStep);
                 req->Record.SetTxId(TxId);
-                Send(Services.LeaderPipeCache, new TEvPipeCache::TEvForward(
+                Send(Services.LeaderPipeCache, NActors::NewEvent<TEvPipeCache::TEvForward>(
                     req.Release(), shardId, false));
             }
         }
 
-        Send(Services.LeaderPipeCache, new TEvPipeCache::TEvUnlink(0));
-        Send(Services.FollowerPipeCache, new TEvPipeCache::TEvUnlink(0));
+        Send(Services.LeaderPipeCache, NActors::NewEvent<TEvPipeCache::TEvUnlink>(0));
+        Send(Services.FollowerPipeCache, NActors::NewEvent<TEvPipeCache::TEvUnlink>(0));
 
         if (ResolveInProgress) {
             // Actor cannot die until it receives a reply
@@ -427,7 +427,7 @@ private:
     void SendAllocateInitialTxId(const TActorContext& ctx) {
         YDB_LOG_DEBUG("Allocating TxId",
             {"logPrefix", LogPrefix});
-        ctx.Send(MakeTxProxyID(), new TEvTxUserProxy::TEvAllocateTxId);
+        ctx.Send(MakeTxProxyID(), NActors::NewEvent<TEvTxUserProxy::TEvAllocateTxId>());
 
         Become(&TThis::StateInitial);
     }
@@ -483,7 +483,7 @@ private:
         YDB_LOG_DEBUG("Sending TEvNagivateKeySet",
             {"logPrefix", LogPrefix},
             {"tablePath", Settings.TablePath});
-        ctx.Send(Services.SchemeCache, new TEvTxProxySchemeCache::TEvNavigateKeySet(request.Release()));
+        ctx.Send(Services.SchemeCache, NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySet>(request.Release()));
 
         Become(&TThis::StateWaitNavigate);
     }
@@ -761,7 +761,7 @@ private:
         YDB_LOG_DEBUG("Sending TEvResolveKeySet",
             {"logPrefix", LogPrefix},
             {"tablePath", Settings.TablePath});
-        ctx.Send(Services.SchemeCache, new TEvTxProxySchemeCache::TEvResolveKeySet(request));
+        ctx.Send(Services.SchemeCache, NActors::NewEvent<TEvTxProxySchemeCache::TEvResolveKeySet>(request));
         ResolveInProgress = true;
 
         WallClockResolveStarted = Now();
@@ -966,7 +966,7 @@ private:
         YDB_LOG_DEBUG("Sending CreateVolatileSnapshot tx",
             {"logPrefix", LogPrefix},
             {"shardId", state.ShardId});
-        ctx.Send(Services.LeaderPipeCache, new TEvPipeCache::TEvForward(
+        ctx.Send(Services.LeaderPipeCache, NActors::NewEvent<TEvPipeCache::TEvForward>(
                 new TEvDataShard::TEvProposeTransaction(
                     NKikimrTxDataShard::TX_KIND_SNAPSHOT,
                     ctx.SelfID, TxId, txBody, txFlags),
@@ -1097,7 +1097,7 @@ private:
                 CancelProposal(shardId);
                 ReportStatus(status, code, true, ctx);
                 // Try to gather some more errors (logging and counters)
-                Become(&TThis::StatePrepareErrors, ctx, TDuration::MilliSeconds(500), new TEvents::TEvWakeup);
+                Become(&TThis::StatePrepareErrors, ctx, TDuration::MilliSeconds(500), NActors::NewEvent<TEvents::TEvWakeup>());
                 return HandlePrepareErrors(ev, ctx);
             }
             case NKikimrTxDataShard::TEvProposeTransactionResult::ABORTED:
@@ -1182,7 +1182,7 @@ private:
             ReportStatus(TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ProxyShardUnknown, NKikimrIssues::TStatusIds::TIMEOUT, true, ctx);
         }
 
-        Become(&TThis::StatePrepareErrors, ctx, TDuration::MilliSeconds(500), new TEvents::TEvWakeup);
+        Become(&TThis::StatePrepareErrors, ctx, TDuration::MilliSeconds(500), NActors::NewEvent<TEvents::TEvWakeup>());
         return HandlePrepareErrors(ev, ctx);
     }
 
@@ -1207,7 +1207,7 @@ private:
                 YDB_LOG_TRACE("Sending TEvCancelTransactionProposal",
                     {"logPrefix", LogPrefix},
                     {"shardId", shardId});
-                Send(Services.LeaderPipeCache, new TEvPipeCache::TEvForward(
+                Send(Services.LeaderPipeCache, NActors::NewEvent<TEvPipeCache::TEvForward>(
                     new TEvDataShard::TEvCancelTransactionProposal(TxId),
                     shardId, false));
             }
@@ -1371,7 +1371,7 @@ private:
             {"logPrefix", LogPrefix},
             {"selectedCoordinator", SelectedCoordinator});
 
-        Send(Services.LeaderPipeCache, new TEvPipeCache::TEvForward(req.Release(), SelectedCoordinator, true));
+        Send(Services.LeaderPipeCache, NActors::NewEvent<TEvPipeCache::TEvForward>(req.Release(), SelectedCoordinator, true));
         Become(&TThis::StateReadTable);
     }
 
@@ -1492,7 +1492,7 @@ private:
                 state.RefreshTimer = CreateLongTimer(
                     ctx,
                     SNAPSHOT_TIMEOUT / 2,
-                    new IEventHandle(ctx.SelfID, ctx.SelfID, new TEvPrivate::TEvRefreshShard(shardId, ++state.RefreshSeqNo)));
+                    IEventHandle::Create(ctx.SelfID, ctx.SelfID, NActors::NewEvent<TEvPrivate::TEvRefreshShard>(shardId, ++state.RefreshSeqNo)));
 
                 if (state.ShardPosition == ShardList.end()) {
                     // We don't want to read from this shard at this time
@@ -1569,7 +1569,7 @@ private:
                 YDB_LOG_DEBUG("Allocating a new ReadTxId",
                     {"logPrefix", LogPrefix},
                     {"shardId", shardId});
-                ctx.Send(MakeTxProxyID(), new TEvTxUserProxy::TEvAllocateTxId);
+                ctx.Send(MakeTxProxyID(), NActors::NewEvent<TEvTxUserProxy::TEvAllocateTxId>());
                 AllocatingReadTxId = true;
             } else {
                 YDB_LOG_DEBUG("Waiting for a new ReadTxId",
@@ -1648,7 +1648,7 @@ private:
             {"readTxId", state.ReadTxId});
 
         // TODO: support followers?
-        Send(Services.LeaderPipeCache, new TEvPipeCache::TEvForward(
+        Send(Services.LeaderPipeCache, NActors::NewEvent<TEvPipeCache::TEvForward>(
                 new TEvDataShard::TEvProposeTransaction(NKikimrTxDataShard::TX_KIND_SCAN,
                     ctx.SelfID, state.ReadTxId, txBody, txFlags),
                 shardId, true));
@@ -2065,7 +2065,7 @@ private:
                 code = NKikimrIssues::TStatusIds::BAD_REQUEST;
 
                 // Cancel proposal so it doesn't wait unnecessarily.
-                ctx.Send(Services.LeaderPipeCache, new TEvPipeCache::TEvForward(
+                ctx.Send(Services.LeaderPipeCache, NActors::NewEvent<TEvPipeCache::TEvForward>(
                     new TEvDataShard::TEvCancelTransactionProposal(state.ReadTxId),
                     state.ShardId, false));
                 break;
@@ -2518,7 +2518,7 @@ private:
         state.RetryTimer = CreateLongTimer(
                 ctx,
                 delay,
-                new IEventHandle(ctx.SelfID, ctx.SelfID, new TEvPrivate::TEvRetryShard(shardId, state.RetrySeqNo)));
+                IEventHandle::Create(ctx.SelfID, ctx.SelfID, NActors::NewEvent<TEvPrivate::TEvRetryShard>(shardId, state.RetrySeqNo)));
         return true;
     }
 
@@ -2575,7 +2575,7 @@ private:
         state.RefreshTimer = CreateLongTimer(
             ctx,
             SNAPSHOT_TIMEOUT / 2,
-            new IEventHandle(ctx.SelfID, ctx.SelfID, new TEvPrivate::TEvRefreshShard(state.ShardId, ++state.RefreshSeqNo)));
+            IEventHandle::Create(ctx.SelfID, ctx.SelfID, NActors::NewEvent<TEvPrivate::TEvRefreshShard>(state.ShardId, ++state.RefreshSeqNo)));
     }
 
     void ScheduleRefreshShardRetry(TShardState& state, const TActorContext& ctx) {
@@ -2583,7 +2583,7 @@ private:
         state.RefreshTimer = CreateLongTimer(
             ctx,
             state.SelectNextRefreshDelay(),
-            new IEventHandle(ctx.SelfID, ctx.SelfID, new TEvPrivate::TEvRefreshShard(state.ShardId, ++state.RefreshSeqNo)));
+            IEventHandle::Create(ctx.SelfID, ctx.SelfID, NActors::NewEvent<TEvPrivate::TEvRefreshShard>(state.ShardId, ++state.RefreshSeqNo)));
     }
 
     void HandleRefreshShard(TEvPrivate::TEvRefreshShard::TPtr& ev, const TActorContext&) {
@@ -2612,7 +2612,7 @@ private:
         req->Record.SetPathId(TableId.PathId.LocalPathId);
         req->Record.SetStep(PlanStep);
         req->Record.SetTxId(TxId);
-        Send(Services.LeaderPipeCache, new TEvPipeCache::TEvForward(req.Release(), shardId, true));
+        Send(Services.LeaderPipeCache, NActors::NewEvent<TEvPipeCache::TEvForward>(req.Release(), shardId, true));
     }
 
     void HandleReadTable(TEvDataShard::TEvRefreshVolatileSnapshotResponse::TPtr& ev, const TActorContext& ctx) {
@@ -2685,7 +2685,7 @@ private:
         // TODO: need a "resolve without changes" counter and exponential backoff
         YDB_LOG_DEBUG("Scheduling TEvResolveShards",
             {"logPrefix", LogPrefix});
-        ctx.Schedule(TDuration::MilliSeconds(64), new TEvPrivate::TEvResolveShards);
+        ctx.Schedule(TDuration::MilliSeconds(64), NActors::NewEvent<TEvPrivate::TEvResolveShards>());
         ResolveShardsScheduled = true;
     }
 
@@ -2706,8 +2706,8 @@ private:
         // Avoid setting DomainOwnerId to reduce possible races with schemeshard migration
         request->DatabaseName = Settings.DatabaseName;
         request->ResultSet.emplace_back(std::move(updatedKeyDesc));
-        ctx.Send(Services.SchemeCache, new TEvTxProxySchemeCache::TEvInvalidateTable(TableId, TActorId()));
-        ctx.Send(Services.SchemeCache, new TEvTxProxySchemeCache::TEvResolveKeySet(request));
+        ctx.Send(Services.SchemeCache, NActors::NewEvent<TEvTxProxySchemeCache::TEvInvalidateTable>(TableId, TActorId()));
+        ctx.Send(Services.SchemeCache, NActors::NewEvent<TEvTxProxySchemeCache::TEvResolveKeySet>(request));
         ResolveInProgress = true;
     }
 
@@ -3077,7 +3077,7 @@ private:
     void TryToInvalidateTable(TTableId tableId, const TActorContext& ctx) {
         const bool notYetInvalidated = InvalidatedTables.insert(tableId).second;
         if (notYetInvalidated) {
-            ctx.Send(Services.SchemeCache, new TEvTxProxySchemeCache::TEvInvalidateTable(tableId, TActorId()));
+            ctx.Send(Services.SchemeCache, NActors::NewEvent<TEvTxProxySchemeCache::TEvInvalidateTable>(tableId, TActorId()));
         }
     }
 

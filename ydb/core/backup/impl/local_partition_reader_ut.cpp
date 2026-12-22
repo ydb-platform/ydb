@@ -94,24 +94,24 @@ Y_UNIT_TEST_SUITE(LocalPartitionReader) {
         TActorId worker = runtime.AllocateEdgeActor();
         TAutoPtr<IEventHandle> handle;
 
-        runtime.Send(new IEventHandle(reader, worker, new TEvWorker::TEvHandshake));
+        runtime.Send(IEventHandle::Create(reader, worker, NActors::NewEvent<TEvWorker::TEvHandshake>()));
 
         GrabInitialPQRequest(runtime);
 
         auto* getOffsetResponse = new TEvPersQueue::TEvResponse;
         getOffsetResponse->Record.SetErrorCode(NPersQueue::NErrorCode::OK);
         getOffsetResponse->Record.MutablePartitionResponse()->MutableCmdGetClientOffsetResult()->SetOffset(INITIAL_OFFSET);
-        runtime.Send(new IEventHandle(reader, pqtablet, getOffsetResponse));
+        runtime.Send(IEventHandle::Create(reader, pqtablet, getOffsetResponse));
 
         auto handshake = runtime.GrabEdgeEventRethrow<TEvWorker::TEvHandshake>(handle);
         Y_UNUSED(handshake);
 
         for (auto i = 0; i < 3; ++i) {
-            runtime.Send(new IEventHandle(reader, worker, new TEvWorker::TEvPoll));
+            runtime.Send(IEventHandle::Create(reader, worker, NActors::NewEvent<TEvWorker::TEvPoll>()));
 
             GrabReadPQRequest(runtime, INITIAL_OFFSET + i * 2);
 
-            runtime.Send(new IEventHandle(reader, pqtablet, GenerateData(i)));
+            runtime.Send(IEventHandle::Create(reader, pqtablet, GenerateData(i)));
 
             GrabDataEvent(runtime, i);
 
@@ -129,14 +129,14 @@ Y_UNIT_TEST_SUITE(LocalPartitionReader) {
         TActorId worker = runtime.AllocateEdgeActor();
         TAutoPtr<IEventHandle> handle;
 
-        runtime.Send(new IEventHandle(reader, worker, new TEvWorker::TEvHandshake));
+        runtime.Send(IEventHandle::Create(reader, worker, NActors::NewEvent<TEvWorker::TEvHandshake>()));
 
         for (int i = 0; i < 5; ++i) {
             GrabInitialPQRequest(runtime);
 
             auto* getOffsetResponse = new TEvPersQueue::TEvResponse;
             getOffsetResponse->Record.SetErrorCode(NPersQueue::NErrorCode::INITIALIZING);
-            runtime.Send(new IEventHandle(reader, pqtablet, getOffsetResponse));
+            runtime.Send(IEventHandle::Create(reader, pqtablet, getOffsetResponse));
         }
 
         GrabInitialPQRequest(runtime);
@@ -144,7 +144,7 @@ Y_UNIT_TEST_SUITE(LocalPartitionReader) {
         auto* getOffsetResponse = new TEvPersQueue::TEvResponse;
         getOffsetResponse->Record.SetErrorCode(NPersQueue::NErrorCode::OK);
         getOffsetResponse->Record.MutablePartitionResponse()->MutableCmdGetClientOffsetResult()->SetOffset(INITIAL_OFFSET);
-        runtime.Send(new IEventHandle(reader, pqtablet, getOffsetResponse));
+        runtime.Send(IEventHandle::Create(reader, pqtablet, getOffsetResponse));
 
         auto handshake = runtime.GrabEdgeEventRethrow<TEvWorker::TEvHandshake>(handle);
         Y_UNUSED(handshake);
@@ -160,60 +160,60 @@ Y_UNIT_TEST_SUITE(LocalPartitionReader) {
         TActorId worker = runtime.AllocateEdgeActor();
         TAutoPtr<IEventHandle> handle;
 
-        runtime.Send(new IEventHandle(reader, worker, new TEvWorker::TEvHandshake));
+        runtime.Send(IEventHandle::Create(reader, worker, NActors::NewEvent<TEvWorker::TEvHandshake>()));
 
         GrabInitialPQRequest(runtime);
 
         auto* getOffsetResponse = new TEvPersQueue::TEvResponse;
         getOffsetResponse->Record.SetErrorCode(NPersQueue::NErrorCode::OK);
         getOffsetResponse->Record.MutablePartitionResponse()->MutableCmdGetClientOffsetResult()->SetOffset(INITIAL_OFFSET);
-        runtime.Send(new IEventHandle(reader, pqtablet, getOffsetResponse));
+        runtime.Send(IEventHandle::Create(reader, pqtablet, getOffsetResponse));
 
         auto handshake = runtime.GrabEdgeEventRethrow<TEvWorker::TEvHandshake>(handle);
         Y_UNUSED(handshake);
 
-        runtime.Send(new IEventHandle(reader, worker, new TEvWorker::TEvPoll));
+        runtime.Send(IEventHandle::Create(reader, worker, NActors::NewEvent<TEvWorker::TEvPoll>()));
 
         for (auto i = 0; i < 3; ++i) {
             GrabReadPQRequest(runtime, INITIAL_OFFSET);
 
             runtime.SimulateSleep(TDuration::Seconds(1));
 
-            runtime.Send(new IEventHandle(reader, pqtablet, GenerateUnavailableData()));
+            runtime.Send(IEventHandle::Create(reader, pqtablet, GenerateUnavailableData()));
         }
 
         for (auto i = 0; i < 3; ++i) {
             if (i != 0) {
-                runtime.Send(new IEventHandle(reader, worker, new TEvWorker::TEvPoll));
+                runtime.Send(IEventHandle::Create(reader, worker, NActors::NewEvent<TEvWorker::TEvPoll>()));
             }
 
             GrabReadPQRequest(runtime, INITIAL_OFFSET + i * 2);
 
-            runtime.Send(new IEventHandle(reader, pqtablet, GenerateData(i)));
+            runtime.Send(IEventHandle::Create(reader, pqtablet, GenerateData(i)));
 
             GrabDataEvent(runtime, i);
 
             // TODO check commit
         }
 
-        runtime.Send(new IEventHandle(reader, worker, new TEvWorker::TEvPoll));
+        runtime.Send(IEventHandle::Create(reader, worker, NActors::NewEvent<TEvWorker::TEvPoll>()));
 
         for (auto i = 0; i < 2; ++i) {
             GrabReadPQRequest(runtime, 9);
 
             runtime.SimulateSleep(TDuration::Seconds(1));
 
-            runtime.Send(new IEventHandle(reader, pqtablet, GenerateUnavailableData()));
+            runtime.Send(IEventHandle::Create(reader, pqtablet, GenerateUnavailableData()));
         }
 
         for (auto i = 3; i < 5; ++i) {
             if (i != 3) {
-                runtime.Send(new IEventHandle(reader, worker, new TEvWorker::TEvPoll));
+                runtime.Send(IEventHandle::Create(reader, worker, NActors::NewEvent<TEvWorker::TEvPoll>()));
             }
 
             GrabReadPQRequest(runtime, INITIAL_OFFSET + i * 2);
 
-            runtime.Send(new IEventHandle(reader, pqtablet, GenerateData(i)));
+            runtime.Send(IEventHandle::Create(reader, pqtablet, GenerateData(i)));
 
             GrabDataEvent(runtime, i);
 
@@ -237,7 +237,7 @@ Y_UNIT_TEST_SUITE(LocalPartitionReader) {
         TActorId worker = runtime.AllocateEdgeActor();
         TAutoPtr<IEventHandle> handle;
 
-        runtime.Send(new IEventHandle(reader, worker, new TEvWorker::TEvHandshake));
+        runtime.Send(IEventHandle::Create(reader, worker, NActors::NewEvent<TEvWorker::TEvHandshake>()));
 
         GrabInitialPQRequest(runtime);
 
@@ -246,7 +246,7 @@ Y_UNIT_TEST_SUITE(LocalPartitionReader) {
         auto* getOffsetResponse = new TEvPersQueue::TEvResponse;
         getOffsetResponse->Record.SetStatus(NMsgBusProxy::MSTATUS_ERROR);
         getOffsetResponse->Record.SetErrorCode(errorCode);
-        runtime.Send(new IEventHandle(reader, pqtablet, getOffsetResponse));
+        runtime.Send(IEventHandle::Create(reader, pqtablet, getOffsetResponse));
 
         // Expected (post-fix): the reader gracefully reports it is gone so the
         // Worker can recreate/retry it. On the current code this line is never

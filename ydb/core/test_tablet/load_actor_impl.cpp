@@ -20,11 +20,11 @@ namespace NKikimr::NTestShard {
     void TLoadActor::Registered(TActorSystem *sys, const TActorId& owner) {
         TActor::Registered(sys, owner);
         TabletActorId = owner;
-        auto ev = std::make_unique<IEventHandle>(TEvents::TSystem::Bootstrap, 0, SelfId(), owner, nullptr, 0);
+        TAutoPtr<IEventHandle> ev = IEventHandle::Create(TEvents::TSystem::Bootstrap, 0, SelfId(), owner, nullptr, 0);
         if (Settings.HasSecondsBeforeLoadStart()) {
-            sys->Schedule(TDuration::Seconds(Settings.GetSecondsBeforeLoadStart()), ev.release());
+            sys->Schedule(TDuration::Seconds(Settings.GetSecondsBeforeLoadStart()), ev);
         } else {
-            sys->Send(ev.release());
+            sys->Send(ev);
         }
 
         auto *appData = AppData();
@@ -59,9 +59,9 @@ namespace NKikimr::NTestShard {
             {"marker", "TS31"},
             {"tabletId", TabletId});
         if (Settings.HasStorageServerHost()) {
-            Send(MakeStateServerInterfaceActorId(), new TEvStateServerConnect(Settings.GetStorageServerHost(),
+            Send(MakeStateServerInterfaceActorId(), NActors::NewEvent<TEvStateServerConnect>(Settings.GetStorageServerHost(),
                 Settings.GetStorageServerPort()));
-            Send(TabletActorId, new TTestShard::TEvSwitchMode(TTestShard::EMode::STATE_SERVER_CONNECT));
+            Send(TabletActorId, NActors::NewEvent<TTestShard::TEvSwitchMode>(TTestShard::EMode::STATE_SERVER_CONNECT));
             IssuedConnect = true;
         } else {
             RunValidation(true);
@@ -71,10 +71,10 @@ namespace NKikimr::NTestShard {
 
     void TLoadActor::PassAway() {
         if (IssuedConnect) {
-            Send(MakeStateServerInterfaceActorId(), new TEvStateServerDisconnect);
+            Send(MakeStateServerInterfaceActorId(), NActors::NewEvent<TEvStateServerDisconnect>());
         }
         if (ValidationActorId) {
-            TActivationContext::Send(new IEventHandle(TEvents::TSystem::Poison, 0, ValidationActorId, SelfId(), nullptr, 0));
+            TActivationContext::Send(IEventHandle::Create(TEvents::TSystem::Poison, 0, ValidationActorId, SelfId(), nullptr, 0));
         }
         TActor::PassAway();
     }
@@ -83,7 +83,7 @@ namespace NKikimr::NTestShard {
         YDB_LOG_ERROR("Voluntary restart",
             {"marker", "TS00"},
             {"tabletId", TabletId});
-        TActivationContext::Send(new IEventHandle(TEvents::TSystem::Poison, 0, Tablet, TabletActorId, nullptr, 0));
+        TActivationContext::Send(IEventHandle::Create(TEvents::TSystem::Poison, 0, Tablet, TabletActorId, nullptr, 0));
     }
 
     void TLoadActor::Action() {
@@ -129,7 +129,7 @@ namespace NKikimr::NTestShard {
                     }
                 } else if (!WriteOnTimeScheduled) {
                     Y_ABORT_UNLESS(NextWriteTimestamp != TMonotonic::Max());
-                    TActivationContext::Schedule(NextWriteTimestamp, new IEventHandle(EvWriteOnTime, 0, SelfId(), {}, nullptr, 0));
+                    TActivationContext::Schedule(NextWriteTimestamp, IEventHandle::Create(EvWriteOnTime, 0, SelfId(), {}, nullptr, 0));
                     WriteOnTimeScheduled = true;
                 }
             }
@@ -144,13 +144,13 @@ namespace NKikimr::NTestShard {
             }
 
             if (!DoSomeActionInFlight && (canWriteMore || canReadMore)) {
-                TActivationContext::Send(new IEventHandle(EvDoSomeAction, 0, SelfId(), {}, nullptr, 0));
+                TActivationContext::Send(IEventHandle::Create(EvDoSomeAction, 0, SelfId(), {}, nullptr, 0));
                 DoSomeActionInFlight = true;
             }
 
             if (!DoSomeActionInFlight && ReadsInFlight.empty() && WritesInFlight.empty() && PatchesInFlight.empty() &&
                     DeletesInFlight.empty() && TransitionInFlight.empty()) {
-                TActivationContext::Schedule(TDuration::Seconds(1), new IEventHandle(EvDoSomeAction, 0, SelfId(), {}, nullptr, 0));
+                TActivationContext::Schedule(TDuration::Seconds(1), IEventHandle::Create(EvDoSomeAction, 0, SelfId(), {}, nullptr, 0));
                 DoSomeActionInFlight = true;
             }
         }
@@ -175,7 +175,7 @@ namespace NKikimr::NTestShard {
             YDB_LOG_ERROR("State server not connected",
                 {"marker", "TS33"},
                 {"tabletId", TabletId});
-            TActivationContext::Send(new IEventHandle(TEvents::TSystem::Poison, 0, TabletActorId, SelfId(), nullptr, 0));
+            TActivationContext::Send(IEventHandle::Create(TEvents::TSystem::Poison, 0, TabletActorId, SelfId(), nullptr, 0));
             PassAway();
         }
     }
@@ -303,7 +303,7 @@ namespace NKikimr::NTestShard {
     }
 
     void TTestShard::PassAway() {
-        TActivationContext::Send(new IEventHandle(TEvents::TSystem::Poison, 0, ActivityActorId, {}, {}, 0));
+        TActivationContext::Send(IEventHandle::Create(TEvents::TSystem::Poison, 0, ActivityActorId, {}, {}, 0));
         TKeyValueFlat::PassAway();
     }
 

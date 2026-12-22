@@ -12,9 +12,9 @@ void CheckAddTenant(TTenantTestRuntime &runtime, const TString &tenant, TEvLocal
     limit.SetCPU(cpu);
     limit.SetMemory(memory);
     limit.SetNetwork(network);
-    runtime.Send(new IEventHandle(MakeLocalID(runtime.GetNodeId(0)),
+    runtime.Send(IEventHandle::Create(MakeLocalID(runtime.GetNodeId(0)),
                                   runtime.Sender,
-                                  new TEvLocal::TEvAddTenant(tenant, limit)));
+                                  NActors::NewEvent<TEvLocal::TEvAddTenant>(tenant, limit)));
     TAutoPtr<IEventHandle> handle;
     auto reply = runtime.GrabEdgeEventRethrow<TEvLocal::TEvTenantStatus>(handle);
     UNIT_ASSERT_VALUES_EQUAL(reply->TenantName, tenant);
@@ -41,9 +41,9 @@ void CheckAlterTenant(TTenantTestRuntime &runtime, const TString &tenant, TEvLoc
     limit.SetCPU(cpu);
     limit.SetMemory(memory);
     limit.SetNetwork(network);
-    runtime.Send(new IEventHandle(MakeLocalID(runtime.GetNodeId(0)),
+    runtime.Send(IEventHandle::Create(MakeLocalID(runtime.GetNodeId(0)),
                                   runtime.Sender,
-                                  new TEvLocal::TEvAlterTenant(tenant, limit)));
+                                  NActors::NewEvent<TEvLocal::TEvAlterTenant>(tenant, limit)));
     TAutoPtr<IEventHandle> handle;
     auto reply = runtime.GrabEdgeEventRethrow<TEvLocal::TEvTenantStatus>(handle);
     UNIT_ASSERT_VALUES_EQUAL(reply->TenantName, tenant);
@@ -88,7 +88,7 @@ Y_UNIT_TEST_SUITE(TLocalTests) {
         TTenantTestRuntime runtime(DefaultTenantTestConfig);
         TAutoPtr<IEventHandle> handle;
 
-        runtime.SendToPipe(SCHEME_SHARD1_ID, runtime.Sender, new TEvTest::TEvHoldResolve(true));
+        runtime.SendToPipe(SCHEME_SHARD1_ID, runtime.Sender, NActors::NewEvent<TEvTest::TEvHoldResolve>(true));
         runtime.GrabEdgeEventRethrow<TEvents::TEvWakeup>(handle);
 
         NKikimrTabletBase::TMetrics limit;
@@ -96,20 +96,20 @@ Y_UNIT_TEST_SUITE(TLocalTests) {
         limit.SetMemory(1);
         limit.SetNetwork(1);
 
-        runtime.Send(new IEventHandle(MakeLocalID(runtime.GetNodeId(0)),
+        runtime.Send(IEventHandle::Create(MakeLocalID(runtime.GetNodeId(0)),
                                       runtime.Sender,
-                                      new TEvLocal::TEvAddTenant(TENANT1_1_NAME, limit)));
+                                      NActors::NewEvent<TEvLocal::TEvAddTenant>(TENANT1_1_NAME, limit)));
         runtime.GrabEdgeEventRethrow<TEvents::TEvWakeup>(handle);
 
-        runtime.Send(new IEventHandle(MakeLocalID(runtime.GetNodeId(0)),
+        runtime.Send(IEventHandle::Create(MakeLocalID(runtime.GetNodeId(0)),
                                       runtime.Sender,
-                                      new TEvLocal::TEvAddTenant(TENANT1_1_NAME, limit)));
-        runtime.Send(new IEventHandle(MakeLocalID(runtime.GetNodeId(0)),
+                                      NActors::NewEvent<TEvLocal::TEvAddTenant>(TENANT1_1_NAME, limit)));
+        runtime.Send(IEventHandle::Create(MakeLocalID(runtime.GetNodeId(0)),
                                       runtime.Sender,
-                                      new TEvLocal::TEvAddTenant(TENANT1_2_NAME, limit)));
+                                      NActors::NewEvent<TEvLocal::TEvAddTenant>(TENANT1_2_NAME, limit)));
         runtime.GrabEdgeEventRethrow<TEvents::TEvWakeup>(handle);
 
-        runtime.SendToPipe(SCHEME_SHARD1_ID, runtime.Sender, new TEvTest::TEvHoldResolve(false));
+        runtime.SendToPipe(SCHEME_SHARD1_ID, runtime.Sender, NActors::NewEvent<TEvTest::TEvHoldResolve>(false));
 
         auto reply1 = runtime.GrabEdgeEventRethrow<TEvLocal::TEvTenantStatus>(handle);
         UNIT_ASSERT_VALUES_EQUAL(reply1->TenantName, TENANT1_1_NAME);
@@ -132,7 +132,7 @@ Y_UNIT_TEST_SUITE(TLocalTests) {
         TTenantTestRuntime runtime(DefaultTenantTestConfig);
         TAutoPtr<IEventHandle> handle;
 
-        runtime.SendToPipe(SCHEME_SHARD1_ID, runtime.Sender, new TEvTest::TEvHoldResolve(true));
+        runtime.SendToPipe(SCHEME_SHARD1_ID, runtime.Sender, NActors::NewEvent<TEvTest::TEvHoldResolve>(true));
         runtime.GrabEdgeEventRethrow<TEvents::TEvWakeup>(handle);
 
         NKikimrTabletBase::TMetrics limit;
@@ -140,19 +140,19 @@ Y_UNIT_TEST_SUITE(TLocalTests) {
         limit.SetMemory(1);
         limit.SetNetwork(1);
 
-        runtime.Send(new IEventHandle(MakeLocalID(runtime.GetNodeId(0)),
+        runtime.Send(IEventHandle::Create(MakeLocalID(runtime.GetNodeId(0)),
                                       runtime.Sender,
-                                      new TEvLocal::TEvAddTenant(TENANT1_1_NAME, limit)));
+                                      NActors::NewEvent<TEvLocal::TEvAddTenant>(TENANT1_1_NAME, limit)));
         runtime.GrabEdgeEventRethrow<TEvents::TEvWakeup>(handle);
 
-        runtime.Send(new IEventHandle(MakeLocalID(runtime.GetNodeId(0)),
+        runtime.Send(IEventHandle::Create(MakeLocalID(runtime.GetNodeId(0)),
                                       runtime.Sender,
-                                      new TEvLocal::TEvAddTenant(TENANT1_2_NAME, limit)));
+                                      NActors::NewEvent<TEvLocal::TEvAddTenant>(TENANT1_2_NAME, limit)));
         runtime.GrabEdgeEventRethrow<TEvents::TEvWakeup>(handle);
 
-        runtime.Send(new IEventHandle(MakeLocalID(runtime.GetNodeId(0)),
+        runtime.Send(IEventHandle::Create(MakeLocalID(runtime.GetNodeId(0)),
                                       runtime.Sender,
-                                      new TEvLocal::TEvRemoveTenant(TENANT1_1_NAME)));
+                                      NActors::NewEvent<TEvLocal::TEvRemoveTenant>(TENANT1_1_NAME)));
 
         auto reply1 = runtime.GrabEdgeEventRethrow<TEvLocal::TEvTenantStatus>(handle);
         UNIT_ASSERT_VALUES_EQUAL(reply1->TenantName, TENANT1_1_NAME);
@@ -162,7 +162,7 @@ Y_UNIT_TEST_SUITE(TLocalTests) {
         UNIT_ASSERT_VALUES_EQUAL(reply2->TenantName, TENANT1_1_NAME);
         UNIT_ASSERT(reply2->Status == TEvLocal::TEvTenantStatus::STOPPED);
 
-        runtime.SendToPipe(SCHEME_SHARD1_ID, runtime.Sender, new TEvTest::TEvHoldResolve(false));
+        runtime.SendToPipe(SCHEME_SHARD1_ID, runtime.Sender, NActors::NewEvent<TEvTest::TEvHoldResolve>(false));
 
         auto reply3 = runtime.GrabEdgeEventRethrow<TEvLocal::TEvTenantStatus>(handle);
         UNIT_ASSERT_VALUES_EQUAL(reply3->TenantName, TENANT1_2_NAME);

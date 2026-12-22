@@ -19,7 +19,7 @@ static void ResetInterconnectProxyConfig(ui32 nodeId, const TActorContext &ctx)
     auto aid = TActivationContext::InterconnectProxy(nodeId);
     if (!aid)
         return;
-    ctx.Send(aid, new TEvInterconnect::TEvDisconnect);
+    ctx.Send(aid, NActors::NewEvent<TEvInterconnect::TEvDisconnect>());
 }
 
 template<typename TCacheMiss>
@@ -48,7 +48,7 @@ public:
 
     void SendRequest() {
         Owner->OpenPipe(Config->NodeBrokerPipe);
-        TAutoPtr<TEvNodeBroker::TEvResolveNode> request = new TEvNodeBroker::TEvResolveNode;
+        TAutoPtr<TEvNodeBroker::TEvResolveNode> request = new TEvNodeBroker::TEvResolveNode();
         request->Record.SetNodeId(NodeId);
         NTabletPipe::SendData(TActorBase::SelfId(), Config->NodeBrokerPipe, request.Release());
     }
@@ -160,7 +160,7 @@ public:
     void OnSuccess(const TActorContext &ctx) override {
         TBase::OnSuccess(ctx);
 
-        THolder<TEvInterconnect::TEvNodeInfo> reply(new TEvInterconnect::TEvNodeInfo(NodeId));
+        auto reply = THolder<TEvInterconnect::TEvNodeInfo>(NActors::NewEvent<TEvInterconnect::TEvNodeInfo>(NodeId));
         auto it = Config->DynamicNodes.find(NodeId);
         if (it != Config->DynamicNodes.end())
             reply->Node = MakeHolder<TEvInterconnect::TNodeInfo>(it->first, it->second.Address,
@@ -172,8 +172,7 @@ public:
     void OnError(const TString &error, const TActorContext &ctx) override {
         TBase::OnError(error, ctx);
 
-        THolder<TEvInterconnect::TEvNodeInfo> reply(new TEvInterconnect::TEvNodeInfo(NodeId));
-        ctx.Send(OrigRequest->Sender, reply.Release());
+        ctx.Send(OrigRequest->Sender, NActors::NewEvent<TEvInterconnect::TEvNodeInfo>(NodeId));
     }
 
     void ConvertToActor(TDynamicNameserver* owner, const TActorContext &ctx) override {
@@ -207,7 +206,7 @@ public:
     void OnError(const TString &error, const TActorContext &ctx) override {
         TBase::OnError(error, ctx);
 
-        auto reply = new TEvLocalNodeInfo;
+        auto reply = NActors::NewEvent<TEvLocalNodeInfo>();
         reply->NodeId = NodeId;
         ctx.Send(OrigRequest->Sender, reply);
     }
@@ -238,7 +237,7 @@ void TDynamicNameserver::Bootstrap(const TActorContext &ctx)
 
     ui32 featureFlagsItem = NKikimrConsole::TConfigItem::FeatureFlagsItem;
     Send(NConsole::MakeConfigsDispatcherID(SelfId().NodeId()),
-        new NConsole::TEvConfigsDispatcher::TEvSetConfigSubscriptionRequest(featureFlagsItem));
+        NActors::NewEvent<NConsole::TEvConfigsDispatcher::TEvSetConfigSubscriptionRequest>(featureFlagsItem));
 
     auto dinfo = AppData(ctx)->DomainsInfo;
     if (const auto& domain = dinfo->Domain) {
@@ -252,7 +251,7 @@ void TDynamicNameserver::Bootstrap(const TActorContext &ctx)
     EpochVersionCounter = counters->GetCounter("EpochVersion");
     UpdateCounters();
 
-    Send(MakeBlobStorageNodeWardenID(SelfId().NodeId()), new TEvNodeWardenQueryStorageConfig(true));
+    Send(MakeBlobStorageNodeWardenID(SelfId().NodeId()), NActors::NewEvent<TEvNodeWardenQueryStorageConfig>(true));
 
     Become(&TDynamicNameserver::StateFunc);
 }
@@ -270,21 +269,21 @@ void TDynamicNameserver::Handle(TEvNodeWardenStorageConfig::TPtr ev) {
 
         // unsubscribe from console nameservice config if we were operating without self-management before
         if (std::exchange(SubscribedToConsoleNSConfig, false)) {
-            auto unsubscribeAllQuery = std::make_unique<NConsole::TEvConfigsDispatcher::TEvRemoveConfigSubscriptionRequest>(SelfId());
-            Send(NConsole::MakeConfigsDispatcherID(SelfId().NodeId()), unsubscribeAllQuery.release());
+            Send(NConsole::MakeConfigsDispatcherID(SelfId().NodeId()),
+                NActors::NewEvent<NConsole::TEvConfigsDispatcher::TEvRemoveConfigSubscriptionRequest>(SelfId()));
 
-            auto subscribeFFsQuery = std::make_unique<NConsole::TEvConfigsDispatcher::TEvSetConfigSubscriptionRequest>(
-                NKikimrConsole::TConfigItem::FeatureFlagsItem,
-                SelfId()
-            );
-            Send(NConsole::MakeConfigsDispatcherID(SelfId().NodeId()), subscribeFFsQuery.release());
+            Send(NConsole::MakeConfigsDispatcherID(SelfId().NodeId()),
+                NActors::NewEvent<NConsole::TEvConfigsDispatcher::TEvSetConfigSubscriptionRequest>(
+                    NKikimrConsole::TConfigItem::FeatureFlagsItem,
+                    SelfId()
+                ));
         }
     } else if (!std::exchange(SubscribedToConsoleNSConfig, true)) {
-        auto subscribeNSQuery = std::make_unique<NConsole::TEvConfigsDispatcher::TEvSetConfigSubscriptionRequest>(
-            NKikimrConsole::TConfigItem::NameserviceConfigItem,
-            SelfId()
-        );
-        Send(NConsole::MakeConfigsDispatcherID(SelfId().NodeId()), subscribeNSQuery.release());
+        Send(NConsole::MakeConfigsDispatcherID(SelfId().NodeId()),
+            NActors::NewEvent<NConsole::TEvConfigsDispatcher::TEvSetConfigSubscriptionRequest>(
+                NKikimrConsole::TConfigItem::NameserviceConfigItem,
+                SelfId()
+            ));
     }
 }
 
@@ -293,8 +292,8 @@ void TDynamicNameserver::ReplaceNameserverSetup(TIntrusivePtr<TTableNameserverSe
         StaticConfig = std::move(newStaticConfig);
         InvalidateListNodesCache();
         for (const auto& [subscriber, onlyAliveDynamicNodes] : StaticNodeChangeSubscribers) {
-            TActivationContext::Send(new IEventHandle(SelfId(), subscriber,
-                new TEvInterconnect::TEvListNodes(false, onlyAliveDynamicNodes)));
+            TActivationContext::Send(IEventHandle::Create(SelfId(), subscriber,
+                NActors::NewEvent<TEvInterconnect::TEvListNodes>(false, onlyAliveDynamicNodes)));
         }
         UpdateCounters();
     }
@@ -341,7 +340,7 @@ void TDynamicNameserver::RequestEpochUpdate(ui32 domain,
 {
     OpenPipe(domain);
 
-    TAutoPtr<TEvNodeBroker::TEvListNodes> request = new TEvNodeBroker::TEvListNodes;
+    TAutoPtr<TEvNodeBroker::TEvListNodes> request = new TEvNodeBroker::TEvListNodes();
     request->Record.SetMinEpoch(epoch);
     NTabletPipe::SendData(ctx, DynamicConfigs[domain]->NodeBrokerPipe, request.Release());
     EpochUpdates[domain] = epoch;
@@ -352,7 +351,7 @@ void TDynamicNameserver::ResolveStaticNode(ui32 nodeId, TActorId sender, TMonoto
     auto it = StaticConfig->StaticNodeTable.find(nodeId);
 
     if (it == StaticConfig->StaticNodeTable.end()) {
-        auto reply = new TEvLocalNodeInfo;
+        auto reply = NActors::NewEvent<TEvLocalNodeInfo>();
         reply->NodeId = nodeId;
         ctx.Send(sender, reply);
         return;
@@ -376,7 +375,7 @@ void TDynamicNameserver::ResolveDynamicNode(ui32 nodeId,
         RegisterWithSameMailbox(CreateResolveActor(it->second.ResolveHost, it->second.Port, nodeId, it->second.Address, ev->Sender, SelfId(), deadline));
     } else if (config->ExpiredNodes.contains(nodeId)
                 && ctx.Now() < config->Epoch.End) {
-        auto reply = new TEvLocalNodeInfo;
+        auto reply = NActors::NewEvent<TEvLocalNodeInfo>();
         reply->NodeId = nodeId;
         ctx.Send(ev->Sender, reply);
     } else {
@@ -476,7 +475,7 @@ void TDynamicNameserver::SendNodesList(TActorId recipient, bool onlyAliveDynamic
         cache->Update(std::move(newNodes), newExpire, std::move(newPileMap));
     }
 
-    ctx.Send(recipient, new TEvInterconnect::TEvNodesInfo(cache->GetNodes(), cache->GetPileMap()));
+    ctx.Send(recipient, NActors::NewEvent<TEvInterconnect::TEvNodesInfo>(cache->GetNodes(), cache->GetPileMap()));
 }
 
 void TDynamicNameserver::SendNodesList(const TActorContext &ctx)
@@ -542,7 +541,7 @@ void TDynamicNameserver::UpdateState(const NKikimrNodeBroker::TNodesInfo &rec,
         InvalidateListNodesCache();
         config->Epoch = rec.GetEpoch();
         ctx.Schedule(config->Epoch.End - ctx.Now(),
-                     new TEvPrivate::TEvUpdateEpoch(domain, config->Epoch.Id + 1));
+                     NActors::NewEvent<TEvPrivate::TEvUpdateEpoch>(domain, config->Epoch.Id + 1));
     } else {
         // Note: this update may be optimized to only include new or updated nodes
         for (auto &node : rec.GetNodes()) {
@@ -643,7 +642,7 @@ void TDynamicNameserver::Handle(TEvInterconnect::TEvListNodes::TPtr &ev,
             if (const auto& d = dinfo->Domain) {
                 ui32 domain = d->DomainUid;
                 if (ProtocolState == EProtocolState::UseEpochProtocol) {
-                    TAutoPtr<TEvNodeBroker::TEvListNodes> request = new TEvNodeBroker::TEvListNodes;
+                    TAutoPtr<TEvNodeBroker::TEvListNodes> request = new TEvNodeBroker::TEvListNodes();
                     request->Record.SetCachedVersion(DynamicConfigs[domain]->Epoch.Version);
                     NTabletPipe::SendData(ctx, DynamicConfigs[domain]->NodeBrokerPipe, request.Release());
                 } else if (ProtocolState == EProtocolState::UseDeltaProtocol) {
@@ -666,7 +665,7 @@ void TDynamicNameserver::Handle(TEvInterconnect::TEvGetNode::TPtr &ev, const TAc
         {"eventString", ev->Get()->ToString()});
 
     ui32 nodeId = ev->Get()->NodeId;
-    THolder<TEvInterconnect::TEvNodeInfo> reply(new TEvInterconnect::TEvNodeInfo(nodeId));
+    auto reply = THolder<TEvInterconnect::TEvNodeInfo>(NActors::NewEvent<TEvInterconnect::TEvNodeInfo>(nodeId));
     auto config = AppData(ctx)->DynamicNameserviceConfig;
 
     if (!config || nodeId <= config->MaxStaticNodeId) {
@@ -719,7 +718,7 @@ void TDynamicNameserver::RegisterNewCacheMiss(TCacheMiss* cacheMiss, TDynamicCon
     if (cacheMiss->NeedScheduleDeadline && newEarliestDeadline) {
         YDB_LOG_DEBUG("TDynamicNameserver::RegisterNewCacheMiss: schedule wakeup for earliest deadline",
             {"deadline", cacheMiss->Deadline});
-        Schedule(cacheMiss->Deadline, new TEvents::TEvWakeup);
+        Schedule(cacheMiss->Deadline, NActors::NewEvent<TEvents::TEvWakeup>());
         cacheMiss->NeedScheduleDeadline = false;
     }
     config->PendingCacheMisses.Add(cacheMiss);
@@ -922,7 +921,7 @@ void TDynamicNameserver::Handle(TEvNodeBroker::TEvSyncNodesResponse::TPtr &ev, c
         auto* cacheMiss = config->PendingCacheMisses.Top();
         YDB_LOG_DEBUG("TDynamicNameserver::Handle TEvNodeBroker::TEvSyncNodesResponse: schedule next wakeup",
             {"deadline", cacheMiss->Deadline});
-        Schedule(cacheMiss->Deadline, new TEvents::TEvWakeup);
+        Schedule(cacheMiss->Deadline, NActors::NewEvent<TEvents::TEvWakeup>());
         cacheMiss->NeedScheduleDeadline = false;
     }
 }
@@ -993,7 +992,7 @@ void TDynamicNameserver::HandleWakeup(const TActorContext &ctx) {
         auto* cacheMiss = pendingCacheMisses.Top();
         YDB_LOG_DEBUG("TDynamicNameserver::HandleWakeup: schedule next wakeup",
             {"deadline", cacheMiss->Deadline});
-        Schedule(cacheMiss->Deadline, new TEvents::TEvWakeup);
+        Schedule(cacheMiss->Deadline, NActors::NewEvent<TEvents::TEvWakeup>());
         cacheMiss->NeedScheduleDeadline = false;
     }
 }

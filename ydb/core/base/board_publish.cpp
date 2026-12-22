@@ -27,19 +27,19 @@ class TBoardReplicaPublishActor : public TActorBootstrapped<TBoardReplicaPublish
     void Cleanup() {
         Send(Replica, new TEvStateStorage::TEvReplicaBoardCleanup(ClusterStateGeneration, ClusterStateGuid));
         if (Replica.NodeId() != SelfId().NodeId())
-            Send(TActivationContext::InterconnectProxy(Replica.NodeId()), new TEvents::TEvUnsubscribe());
+            Send(TActivationContext::InterconnectProxy(Replica.NodeId()), NActors::NewEvent<TEvents::TEvUnsubscribe>());
         PassAway();
     }
 
     void NotAvailable() {
-        Send(PublishActor, new TEvStateStorage::TEvPublishActorGone(Replica));
+        Send(PublishActor, NActors::NewEvent<TEvStateStorage::TEvPublishActorGone>(Replica));
         PassAway();
     }
 
     void NotAvailableUnsubscribe() {
         if (Replica.NodeId() != SelfId().NodeId())
-            Send(TActivationContext::InterconnectProxy(Replica.NodeId()), new TEvents::TEvUnsubscribe());
-        Send(PublishActor, new TEvStateStorage::TEvPublishActorGone(Replica));
+            Send(TActivationContext::InterconnectProxy(Replica.NodeId()), NActors::NewEvent<TEvents::TEvUnsubscribe>());
+        Send(PublishActor, NActors::NewEvent<TEvStateStorage::TEvPublishActorGone>(Replica));
         PassAway();
     }
 
@@ -138,7 +138,7 @@ class TBoardPublishActor : public TActorBootstrapped<TBoardPublishActor> {
                 Send(xpair.second.PublishActor, new TEvents::TEvPoisonPill());
         }
 
-        TActivationContext::Send(new IEventHandle(TEvents::TSystem::Unsubscribe, 0, MakeStateStorageProxyID(), SelfId(),
+        TActivationContext::Send(IEventHandle::Create(TEvents::TSystem::Unsubscribe, 0, MakeStateStorageProxyID(), SelfId(),
             nullptr, 0));
 
         TActor::PassAway();
@@ -175,7 +175,7 @@ class TBoardPublishActor : public TActorBootstrapped<TBoardPublishActor> {
                 if (usedReplicas.contains(it->first)) {
                     ++it;
                 } else {
-                    TActivationContext::Send(new IEventHandle(TEvents::TSystem::Poison, 0, it->second.PublishActor,
+                    TActivationContext::Send(IEventHandle::Create(TEvents::TSystem::Poison, 0, it->second.PublishActor,
                         SelfId(), nullptr, 0));
                     ReplicaPublishActors.erase(it++);
                 }
@@ -211,7 +211,7 @@ class TBoardPublishActor : public TActorBootstrapped<TBoardPublishActor> {
 
             if (now - retryState.LastRetryAt < GetCurrentDelay(retryState)) {
                 auto at = retryState.LastRetryAt + GetRetryDelay(retryState);
-                Schedule(at - now, new TEvPrivate::TEvRetryPublishActor(replica));
+                Schedule(at - now, NActors::NewEvent<TEvPrivate::TEvRetryPublishActor>(replica));
                 return;
             }
 
@@ -231,7 +231,7 @@ class TBoardPublishActor : public TActorBootstrapped<TBoardPublishActor> {
             auto delay = TDuration::Seconds(2);
             delay *= AppData()->RandomProvider->Uniform(50, 200);
             delay /= 100;
-            Schedule(delay, new TEvPrivate::TEvRetryPublishActor(replica));
+            Schedule(delay, NActors::NewEvent<TEvPrivate::TEvRetryPublishActor>(replica));
             return;
        }
 
@@ -271,7 +271,7 @@ public:
 
     void Bootstrap() {
         const TActorId proxyId = MakeStateStorageProxyID();
-        Send(proxyId, new TEvStateStorage::TEvResolveBoard(Path, true), IEventHandle::FlagTrackDelivery);
+        Send(proxyId, NActors::NewEvent<TEvStateStorage::TEvResolveBoard>(Path, true), IEventHandle::FlagTrackDelivery);
 
         Become(&TThis::StateResolve);
     }

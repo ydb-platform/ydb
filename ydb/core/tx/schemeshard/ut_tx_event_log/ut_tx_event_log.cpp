@@ -132,7 +132,8 @@ Y_UNIT_TEST_SUITE(TTxEventLogTest) {
             MakeSampleTxEvent(103, ETxType::TxMkDir, "/Root/d3"),
             settings);
         const ui64 resumeSeqNo = log.GetEndSeqNo();
-        TTxEventLog reopened = TTxEventLog::OpenFromSeqNo(resumeSeqNo);
+        TTxEventLog reopened = log;
+        reopened.ReopenAfterOverflow();
         const auto afterReopen = reopened.RegisterTxEvent(
             MakeSampleTxEvent(104, ETxType::TxMkDir, "/Root/d4"),
             settings);
@@ -145,8 +146,32 @@ Y_UNIT_TEST_SUITE(TTxEventLogTest) {
         UNIT_ASSERT(!reopened.IsOverflowed());
         UNIT_ASSERT(afterReopen.has_value());
         UNIT_ASSERT_VALUES_EQUAL(afterReopen->GetSeqNo(), 3u);
-        UNIT_ASSERT_VALUES_EQUAL(reopened.GetStartSeqNo(), 3u);
+        UNIT_ASSERT_VALUES_EQUAL(reopened.GetStartSeqNo(), resumeSeqNo);
         UNIT_ASSERT_VALUES_EQUAL(reopened.GetEndSeqNo(), 4u);
+        UNIT_ASSERT(reopened.HasStaleEvents());
+    }
+
+    Y_UNIT_TEST(ShouldDeleteStaleEventsInBatchesUntilNoneIsLeft) {
+        // given
+        TTxEventLogSettings settings;
+        settings.MaxBatchSize = 2;
+        TTxEventLog log;
+        for (ui64 txId = 101; txId <= 105; ++txId) {
+            UNIT_ASSERT(log.RegisterTxEvent(MakeSampleTxEvent(txId, ETxType::TxMkDir, "/Root/d"), settings).has_value());
+        }
+
+        // when
+        log.ConfirmSentUpTo(5, settings);
+        const bool hasStaleAfterConfirm = log.HasStaleEvents();
+        log.DeleteStaleEvents(settings.MaxBatchSize);
+        const bool hasStaleAfterSecondBatch = log.HasStaleEvents();
+        log.DeleteStaleEvents(settings.MaxBatchSize);
+
+        // then
+        UNIT_ASSERT(hasStaleAfterConfirm);
+        UNIT_ASSERT(hasStaleAfterSecondBatch);
+        UNIT_ASSERT(!log.HasStaleEvents());
+        UNIT_ASSERT_VALUES_EQUAL(log.GetStartSeqNo(), 6u);
     }
 }
 

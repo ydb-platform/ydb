@@ -10,12 +10,6 @@ namespace NKikimr::NIceDb {
 
 namespace NKikimr::NSchemeShard {
 
-enum class EDeleteBatchStatus {
-    PageFault,
-    Done,
-    HasMore,
-};
-
 struct TLoadEventLogResult {
     bool Ready = false;
     TTxEventLog Log;
@@ -36,10 +30,6 @@ public:
         ui64 fromSeqNo,
         ui64 maxBatchSize) const;
     void SaveLogChanges(NIceDb::TNiceDb& db, TTxEventLog& log) const;
-    EDeleteBatchStatus DeleteStaleEventsBatch(
-        NIceDb::TNiceDb& db,
-        const TTxEventLog& log,
-        ui64 maxDeleteCount) const;
 };
 
 }

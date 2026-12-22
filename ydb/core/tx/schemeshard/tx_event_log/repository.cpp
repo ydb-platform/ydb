@@ -20,6 +20,7 @@ TLoadEventLogResult TTxEventLogRepository::LoadEventLogHeader(NIceDb::TNiceDb& d
     return {
         true,
         TTxEventLog(
+            row.GetValueOrDefault<Schema::TxEventLog::FirstStoredSeqNo>(1),
             row.GetValueOrDefault<Schema::TxEventLog::StartSeqNo>(1),
             row.GetValueOrDefault<Schema::TxEventLog::EndSeqNo>(1),
             row.GetValueOrDefault<Schema::TxEventLog::Overflowed>(false),
@@ -78,6 +79,7 @@ void TTxEventLogRepository::SaveLogChanges(NIceDb::TNiceDb& db, TTxEventLog& log
 
     if (changes.HeaderDirty) {
         db.Table<Schema::TxEventLog>().Key(HeaderRowKey).Update(
+            NIceDb::TUpdate<Schema::TxEventLog::FirstStoredSeqNo>(log.FirstStoredSeqNo),
             NIceDb::TUpdate<Schema::TxEventLog::StartSeqNo>(log.StartSeqNo),
             NIceDb::TUpdate<Schema::TxEventLog::EndSeqNo>(log.EndSeqNo),
             NIceDb::TUpdate<Schema::TxEventLog::Overflowed>(log.Overflowed),
@@ -85,46 +87,6 @@ void TTxEventLogRepository::SaveLogChanges(NIceDb::TNiceDb& db, TTxEventLog& log
     }
 
     changes = {};
-}
-
-EDeleteBatchStatus TTxEventLogRepository::DeleteStaleEventsBatch(
-    NIceDb::TNiceDb& db,
-    const TTxEventLog& log,
-    ui64 maxDeleteCount) const
-{
-    if (log.GetStartSeqNo() <= 1) {
-        return EDeleteBatchStatus::Done;
-    }
-
-    const ui64 deleteLimit = std::max<ui64>(1, maxDeleteCount);
-    const ui64 maxStaleSeqNo = log.GetStartSeqNo() - 1;
-    auto range = db.Table<Schema::TxEventLog>()
-        .GreaterOrEqual(ui64(1))
-        .LessOrEqual(maxStaleSeqNo);
-    if (!range.Precharge(deleteLimit)) {
-        return EDeleteBatchStatus::PageFault;
-    }
-
-    auto rowset = range.Select();
-    if (!rowset.IsReady()) {
-        return EDeleteBatchStatus::PageFault;
-    }
-
-    TVector<ui64> staleSeqNos;
-    while (!rowset.EndOfSet() && staleSeqNos.size() < deleteLimit) {
-        staleSeqNos.push_back(rowset.GetValue<Schema::TxEventLog::SeqNo>());
-        if (staleSeqNos.size() < deleteLimit && !rowset.Next()) {
-            return EDeleteBatchStatus::PageFault;
-        }
-    }
-
-    for (const ui64 seqNo : staleSeqNos) {
-        db.Table<Schema::TxEventLog>().Key(seqNo).Delete();
-    }
-
-    return staleSeqNos.size() == deleteLimit
-        ? EDeleteBatchStatus::HasMore
-        : EDeleteBatchStatus::Done;
 }
 
 }

@@ -1,3 +1,4 @@
+#include <ydb/core/blobstorage/base/blobstorage_console_events.h>
 #include <ydb/core/blobstorage/ut_blobstorage/lib/env.h>
 #include <ydb/core/blobstorage/ut_blobstorage/lib/common.h>
 #include <ydb/core/blobstorage/ut_blobstorage/lib/scheme_cache_stub.h>
@@ -948,6 +949,19 @@ Y_UNIT_TEST_SUITE(BlobDepot) {
             return group.GetVirtualGroupInfo().GetDecommitStatus() == TRecommissionFixture::D::RECOMMISSIONING &&
                 group.VSlotIdSize();
         });
+        // Unlike a legacy interrupted decommission, this restore has a generation-bound destination.
+        // The bridge preflight must allow it to finish or be cancelled.
+        {
+            auto& env = f.Env;
+            const TActorId sender = env.Runtime->AllocateEdgeActor(env.Settings.ControllerNodeId, __FILE__, __LINE__);
+            auto request = std::make_unique<TEvBlobStorage::TEvControllerDistconfRequest>();
+            request->Record.SetOperation(NKikimrBlobStorage::TEvControllerDistconfRequest::ValidateBridgeConversion);
+            env.Runtime->SendToPipe(env.TabletId, sender, request.release(), 0,
+                TTestActorSystem::GetPipeConfigWithRetries());
+            const auto response = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvControllerDistconfResponse>(sender);
+            const auto& record = response->Get()->Record;
+            UNIT_ASSERT_C(record.GetStatus() == NKikimrBlobStorage::TEvControllerDistconfResponse::OK, record.DebugString());
+        }
         const auto generation = f.Describe().GetGroupGeneration();
         f.Recommission();
         UNIT_ASSERT_VALUES_EQUAL(f.Describe().GetGroupGeneration(), generation);

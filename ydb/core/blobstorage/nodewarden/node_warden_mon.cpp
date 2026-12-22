@@ -269,12 +269,14 @@ void TNodeWarden::RenderWholePage(IOutputStream& out) {
                         TABLED() { out << syncer.LastErrorReason; }
 
                         auto& stats = *syncer.SyncerDataStats;
-                        const ui64 bytesTotal = stats.BytesTotal;
+                        // The syncer counts each blob before processing it. Read the growing totals last
+                        // so they include every completion and error observed here.
                         const ui64 bytesDone = stats.BytesDone;
                         const ui64 bytesError = stats.BytesError;
-                        const ui64 blobsTotal = stats.BlobsTotal;
                         const ui64 blobsDone = stats.BlobsDone;
                         const ui64 blobsError = stats.BlobsError;
+                        const ui64 bytesTotal = stats.BytesTotal;
+                        const ui64 blobsTotal = stats.BlobsTotal;
 
                         TABLED() {
                             if (bytesTotal) {

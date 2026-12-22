@@ -1491,7 +1491,11 @@ TExprNode::TPtr TPhysicalAggregationBuilder::BuildNativeMetadata(const TVector<T
     if (!NativeVersion) {
         return {};
     }
-    Y_ENSURE(NativeVersion == DqNativeAggregationVersion, "Unsupported native aggregation descriptor version");
+    if (NativeVersion != DqNativeAggregationVersion) {
+        YQL_CLOG(TRACE, CoreDq) << "[NEW RBO Physical aggregation] Unsupported DqHashAggregationDescriptorVersion "
+            << NativeVersion << " (supported version " << DqNativeAggregationVersion << "), skipping native descriptors";
+        return {};
+    }
     TDqNativeAggregationParams native;
     native.Version = NativeVersion;
     ui32 state = 0;

@@ -4,7 +4,6 @@
 #include <ydb/core/kqp/opt/cbo/cbo_optimizer_new.h>
 #include <ydb/core/protos/config.pb.h>
 #include <ydb/core/protos/table_service_config.pb.h>
-#include <ydb/library/yql/dq/comp_nodes/dq_native_aggregation.h>
 #include <ydb/library/yql/providers/dq/common/yql_dq_settings.h>
 
 #include <util/generic/size_literals.h>
@@ -422,9 +421,7 @@ bool TKikimrConfiguration::GetDqHashOperatorsUseBlocks() const {
 }
 
 ui32 TKikimrConfiguration::GetDqHashAggregationDescriptorVersion() const {
-    const auto version = DqHashAggregationDescriptorVersion.Get().GetOrElse(
-        TTableServiceConfig::GetDqHashAggregationDescriptorVersion());
-    return version <= NKikimr::NMiniKQL::DqNativeAggregationVersion ? version : 0;
+    return DqHashAggregationDescriptorVersion.Get().GetOrElse(TTableServiceConfig::GetDqHashAggregationDescriptorVersion());
 }
 
 bool TKikimrConfiguration::GetUseBlockHashJoin() const {

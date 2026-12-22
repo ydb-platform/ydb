@@ -20,7 +20,6 @@
 #include <ydb/core/ydb_convert/ydb_convert.h>
 #include <ydb/library/aclib/aclib.h>
 #include <ydb/library/ydb_issue/issue_helpers.h>
-#include <ydb/library/yql/dq/comp_nodes/dq_native_aggregation.h>
 #include <ydb/library/yql/public/ydb_issue/ydb_issue_message.h>
 #include <ydb/public/api/protos/ydb_cms.pb.h>
 #include <ydb/public/api/protos/ydb_operation.pb.h>
@@ -533,7 +532,6 @@ public:
     {}
 
     void Bootstrap(const TActorContext& ctx) {
-        NormalizeAggregationVersion(TableServiceConfig, ctx);
         PathNormalizer = AppData(ctx)->GetPathNormalizer();
         UpdatePreCboGraphEnabled();
         HandleFeatureFlagsChanged();
@@ -875,15 +873,6 @@ private:
         PeepholeCache = enabled ? std::make_shared<TKqpPeepholeCache>(Budget, Counters->PeepholeCache) : nullptr;
     }
 
-    static void NormalizeAggregationVersion(TTableServiceConfig& config, const TActorContext& ctx) {
-        const auto version = config.GetDqHashAggregationDescriptorVersion();
-        if (version > NMiniKQL::DqNativeAggregationVersion) {
-            YDB_LOG_WARN_CTX(ctx, "Unsupported DqHashAggregationDescriptorVersion, resetting to 0",
-                {"version", version}, {"maxSupportedVersion", NMiniKQL::DqNativeAggregationVersion});
-            config.SetDqHashAggregationDescriptorVersion(0);
-        }
-    }
-
     void HandleConfig(NConsole::TEvConsole::TEvConfigNotificationRequest::TPtr& ev, const TActorContext& ctx) {
         auto &event = ev->Get()->Record;
         const bool aliasesChanged = ev->Get()->PathNormalizer.has_value()
@@ -892,9 +881,7 @@ private:
             PathNormalizer = *ev->Get()->PathNormalizer;
         }
 
-        auto* nextConfig = event.MutableConfig()->MutableTableServiceConfig();
-        NormalizeAggregationVersion(*nextConfig, ctx);
-        auto diff = ShouldInvalidateCompileCache(TableServiceConfig, *nextConfig);
+        auto diff = ShouldInvalidateCompileCache(TableServiceConfig, event.GetConfig().GetTableServiceConfig());
         if (aliasesChanged || diff.has_value()) {
             YDB_LOG_NOTICE("Query cache was invalidated due to config change, config change differencer",
                 {"output", diff.value_or("path aliases changed")});
@@ -903,7 +890,7 @@ private:
             ++ConfigGeneration;
         }
 
-        TableServiceConfig.Swap(nextConfig);
+        TableServiceConfig.Swap(event.MutableConfig()->MutableTableServiceConfig());
         ValidationQueue.SetLimits(TableServiceConfig.GetColumnExpressionValidationConfig());
         ConfigurePeepholeCache(aliasesChanged || diff.has_value());
         YDB_LOG_INFO_CTX(*TlsActivationContext, "Updated config");

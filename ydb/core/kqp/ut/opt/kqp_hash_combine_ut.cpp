@@ -650,7 +650,7 @@ Y_UNIT_TEST_SUITE(KqpNewRboNativeAggregation) {
         NKikimrConfig::TTableServiceConfig service;
         service.SetDqHashAggregationDescriptorVersion(2);
         config.ApplyServiceConfig(service);
-        UNIT_ASSERT_VALUES_EQUAL(config.GetDqHashAggregationDescriptorVersion(), 0u);
+        UNIT_ASSERT_VALUES_EQUAL(config.GetDqHashAggregationDescriptorVersion(), 2u);
 
         service.SetDqHashAggregationDescriptorVersion(1);
         config.ApplyServiceConfig(service);
@@ -659,7 +659,7 @@ Y_UNIT_TEST_SUITE(KqpNewRboNativeAggregation) {
         settings.front().SetName("DqHashAggregationDescriptorVersion");
         settings.front().SetValue("4294967295");
         config.Dispatch(settings);
-        UNIT_ASSERT_VALUES_EQUAL(config.GetDqHashAggregationDescriptorVersion(), 0u);
+        UNIT_ASSERT_VALUES_EQUAL(config.GetDqHashAggregationDescriptorVersion(), 4294967295u);
     }
 
     Y_UNIT_TEST(DescriptorVersionUpdates) {
@@ -667,6 +667,7 @@ Y_UNIT_TEST_SUITE(KqpNewRboNativeAggregation) {
         auto settings = MakeSettings(options);
         TCapturedLog logs;
         settings.SetLogCapture(logs);
+        settings.LogSettings = TTestLogSettings().AddLogPriority(NKikimrServices::KQP_YQL, NActors::NLog::PRI_TRACE);
         auto* config = settings.AppConfig.MutableTableServiceConfig();
         config->SetDqHashAggregationDescriptorVersion(2);
         TKikimrRunner kikimr(settings);
@@ -685,18 +686,19 @@ Y_UNIT_TEST_SUITE(KqpNewRboNativeAggregation) {
             options.Native = native;
             CheckCases(kikimr, {test}, options, pragma);
         };
-        const TString warning = "Unsupported DqHashAggregationDescriptorVersion";
+        const TString fallback = "Unsupported DqHashAggregationDescriptorVersion 2";
+        UNIT_ASSERT(!logs.Snapshot().Contains(fallback));
         check(false);
-        UNIT_ASSERT_STRING_CONTAINS(logs.Snapshot(), warning);
-        const auto afterBootstrap = logs.Snapshot().size();
+        UNIT_ASSERT(logs.Snapshot().Contains(fallback));
+        const auto afterFallback = logs.Snapshot().size();
         check(true, R"(PRAGMA ydb.DqHashAggregationDescriptorVersion = "1"; )");
         update(1);
         check(true);
         check(false, R"(PRAGMA ydb.DqHashAggregationDescriptorVersion = "0"; )");
-        UNIT_ASSERT(!logs.Snapshot().substr(afterBootstrap).Contains(warning));
         update(2);
+        UNIT_ASSERT(logs.Snapshot().find(fallback, afterFallback) == TString::npos);
         check(false);
-        UNIT_ASSERT_STRING_CONTAINS(logs.Snapshot().substr(afterBootstrap), warning);
+        UNIT_ASSERT(logs.Snapshot().find(fallback, afterFallback) != TString::npos);
         update(1);
         check(true);
     }

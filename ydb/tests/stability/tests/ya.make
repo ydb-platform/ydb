@@ -9,10 +9,12 @@ PY3TEST()
 
     PY_SRCS(
         all_workloads.py
+        topic_partition_moves.py
     )
     TEST_SRCS (
         test_workload_parallel.py
         test_per_workload.py
+        test_topic_partition_moves.py
     )
 
     PEERDIR (
@@ -23,6 +25,7 @@ PY3TEST()
     DEPENDS (
         ydb/tests/stability/nemesis
         ydb/tests/stability/tool
+        ydb/tests/stability/tests/background_kv
     )
 
     IF(NOT NOT_INCLUDE_CLI)

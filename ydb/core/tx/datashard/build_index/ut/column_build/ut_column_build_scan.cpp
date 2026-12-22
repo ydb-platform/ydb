@@ -2,6 +2,8 @@
 
 #include <ydb/core/base/blobstorage.h>
 #include <ydb/core/protos/generated_column.pb.h>
+#include <ydb/core/protos/set_column_constraint.pb.h>
+#include <ydb/core/tablet/resource_broker.h>
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/library/generated_columns/row_program.h>
 
@@ -638,6 +640,84 @@ Y_UNIT_TEST_SUITE(TTxDataShardColumnBuildScan) {
 
         test.RestartShard();
         UNIT_ASSERT_VALUES_EQUAL(test.WaitTerminalResponse().SerializeAsString(), aborted.SerializeAsString());
+    }
+
+    Y_UNIT_TEST(GeneratedCancelPreservesUnrelatedValidationScan) {
+        using NResourceBroker::TEvResourceBroker;
+        TGeneratedColumnScanTest test;
+        auto& runtime = test.Runtime;
+        auto& shard = test.FirstShard();
+        const auto pathId = test.GetTableId().PathId;
+        const auto columnId = NDataShard::GetAllTags(*shard.GetUserTables().at(pathId.LocalPathId)).at("value");
+        const auto validator = runtime.AllocateEdgeActor();
+        constexpr ui64 validationId = TGeneratedColumnScanTest::BuildId + 1;
+
+        TActorId executor;
+        ui64 taskId = 0;
+        auto submit = runtime.AddObserver<TEvResourceBroker::TEvSubmitTask>([&](const auto& event) {
+            if (event->Get()->Task.Type == "build_index" && event->Get()->Task.TabletId == test.GetShardId()) {
+                executor = event->Sender;
+                taskId = event->Get()->Task.TaskId;
+            }
+        });
+        TBlockEvents<TEvResourceBroker::TEvResourceAllocated> allocations(runtime, [&](const auto& event) {
+            return executor && event->GetRecipientRewrite() == executor && event->Get()->TaskId == taskId;
+        });
+        auto validation = MakeHolder<TEvDataShard::TEvValidateRowConditionRequest>();
+        validation->Record.SetId(validationId);
+        validation->Record.SetTabletId(test.GetShardId());
+        validation->Record.SetOwnerId(pathId.OwnerId);
+        validation->Record.SetPathId(pathId.LocalPathId);
+        validation->Record.AddNotNullColumns("a");
+        runtime.SendToPipe(test.GetShardId(), validator, validation.Release(), 0, GetPipeConfigWithRetries());
+        runtime.WaitFor("constraint validation waiting for CPU", [&] { return !allocations.empty(); }, TDuration::Seconds(10));
+        const auto* scan = shard.GetScanManager().Get(validationId);
+        UNIT_ASSERT(scan);
+        const auto scanIds = scan->ScanIds;
+
+        // Generated cancellation drops the hidden column before sending Finalize.
+        UNIT_ASSERT_VALUES_EQUAL(NDataShard::NKqpHelpers::KqpSchemeExec(runtime,
+            "ALTER TABLE `/Root/Table` DROP COLUMN value;"), "SUCCESS");
+        const auto& table = *shard.GetUserTables().at(pathId.LocalPathId);
+        UNIT_ASSERT(!table.Columns.contains(columnId));
+        const auto version = table.GetTableSchemaVersion() + 1;
+        const auto seqNo = shard.GetLastSchemeOpSeqNo();
+        constexpr ui64 txId = validationId + 1;
+        NKikimrTxDataShard::TFlatSchemeTransaction tx;
+        tx.MutableSeqNo()->SetGeneration(seqNo.Generation);
+        tx.MutableSeqNo()->SetRound(seqNo.Round + 1);
+        auto& finalize = *tx.MutableFinalizeBuildIndex();
+        finalize.MutablePathId()->SetOwnerId(pathId.OwnerId);
+        finalize.MutablePathId()->SetLocalId(pathId.LocalPathId);
+        finalize.SetTableSchemaVersion(version);
+        finalize.SetBuildIndexId(TGeneratedColumnScanTest::BuildId);
+        finalize.SetBuildColumnId(columnId);
+
+        const auto sender = runtime.AllocateEdgeActor();
+        runtime.SendToPipe(test.GetShardId(), sender, new TEvDataShard::TEvProposeTransaction(
+            NKikimrTxDataShard::TX_KIND_SCHEME, pathId.OwnerId, sender, txId, tx.SerializeAsString(),
+            NKikimrSubDomains::TProcessingParams()), 0, GetPipeConfigWithRetries());
+        const auto prepared = runtime.GrabEdgeEventRethrow<TEvDataShard::TEvProposeTransactionResult>(sender);
+        UNIT_ASSERT_C(prepared->Get()->IsPrepared(), prepared->Get()->Record.DebugString());
+        UNIT_ASSERT(prepared->Get()->Record.DomainCoordinatorsSize());
+        SendProposeToCoordinator(runtime, sender, {test.GetShardId()}, {
+            .TxId = txId,
+            .Coordinator = prepared->Get()->Record.GetDomainCoordinators(0),
+            .MinStep = prepared->Get()->Record.GetMinStep(),
+            .MaxStep = prepared->Get()->Record.GetMaxStep(),
+        });
+        const auto completed = runtime.GrabEdgeEventRethrow<TEvDataShard::TEvProposeTransactionResult>(sender);
+        UNIT_ASSERT_C(completed->Get()->IsComplete(), completed->Get()->Record.DebugString());
+        UNIT_ASSERT_VALUES_EQUAL(shard.GetUserTables().at(pathId.LocalPathId)->GetTableSchemaVersion(), version);
+        const auto* remaining = shard.GetScanManager().Get(validationId);
+        UNIT_ASSERT(remaining);
+        UNIT_ASSERT_VALUES_EQUAL(remaining->ScanIds, scanIds);
+
+        allocations.Stop().Unblock();
+        const auto validated = runtime.GrabEdgeEventRethrow<TEvDataShard::TEvValidateRowConditionResponse>(validator);
+        UNIT_ASSERT_VALUES_EQUAL(validated->Get()->Record.GetStatus(), NKikimrSetColumnConstraint::EValidateStatus::DONE);
+        UNIT_ASSERT(validated->Get()->Record.GetIsValid());
+        UNIT_ASSERT(!shard.GetScanManager().Get(validationId));
     }
 
     Y_UNIT_TEST_TWIN(RawStoredValuesSurviveGeneratedBackfill, BeforeAcknowledgement) {

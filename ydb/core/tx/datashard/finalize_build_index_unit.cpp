@@ -90,11 +90,13 @@ public:
         Y_ENSURE(step != 0 || params.GetBuildColumnId());
 
         const ui64 buildIndexId = params.GetBuildIndexId();
-        if (const auto* record = DataShard.GetScanManager().Get(buildIndexId)) {
+        // A cancelled constraint validation may still own the shared scan slot.
+        auto& scanManager = DataShard.GetScanManager();
+        if (const auto* record = scanManager.Find(buildIndexId)) {
             for (auto scanId : record->ScanIds) {
                 DataShard.CancelScan(tableInfo->LocalTid, scanId);
             }
-            DataShard.GetScanManager().Drop(buildIndexId);
+            scanManager.Drop(buildIndexId);
         }
 
         const auto& scans = DataShard.GetBuildIndexScanManager().GetScans();

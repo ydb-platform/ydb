@@ -52,6 +52,7 @@ YTEST_FIELDS_BASE = (
     df.TestIosDeviceType.value,
     df.TestIosRuntimeType.value,
     df.TestRecipes.value,
+    df.TestRequiredGlobalResources.value,
     df.TestPersistentRecipes.value,
 )
 
@@ -85,6 +86,7 @@ PY_EXEC_FIELDS_BASE = (
     df.TestFiles.test_srcs,
     df.TestPartition.value,
     df.TestRecipes.value,
+    df.TestRequiredGlobalResources.value,
     df.TestPersistentRecipes.value,
     df.TestTimeout.from_unit_with_default,
     df.UseArcadiaPython.value,
@@ -96,6 +98,7 @@ CHECK_FIELDS_BASE = (
     df.ScriptRelPath.first_flat,
     df.TestEnv.value,
     df.TestName.first_flat,
+    df.TestRequiredGlobalResources.value,
     df.UseArcadiaPython.value,
 )
 
@@ -111,6 +114,7 @@ LINTER_FIELDS_BASE = (
     df.LintFileProcessingTime.from_macro_args,
     df.CustomDependencies.depends_with_linter,
     df.LintGlobalResources.value,
+    df.TestRequiredGlobalResources.from_linter,
 )
 
 tidy_config_map = None
@@ -502,6 +506,17 @@ ordered_tidy_map = None
 
 
 def get_project_tidy_config(unit):
+    config_type = unit.get('_CLANG_TIDY_CONFIG_TYPE')
+    if config_type:
+        config_dir = unit.get('MODULE_COMMON_CONFIGS_DIR')
+        if not config_dir:
+            ymake.report_configure_error('CLANG_TIDY_CONFIG requires a project linters.make.inc')
+            return
+        if config_type in ('.', '..') or not re.fullmatch(r'[\w.-]+', config_type):
+            ymake.report_configure_error('CLANG_TIDY_CONFIG expects a file name next to linters.make.inc')
+            return
+        return os.path.join(config_dir, config_type)
+
     global ordered_tidy_map
     if ordered_tidy_map is None:
         ordered_tidy_map = prepare_config_map(get_tidy_config_map(unit, PROJECT_TIDY_CONFIG_MAP_PATH))
@@ -945,6 +960,7 @@ def ADD_PYTEST_BIN(fields: typing.Any, unit: ymake.Unit, *args: str):
         df.TestJar.value,
         df.DockerImage.value,
         df.ParallelTestsInSingleNode.value,
+        df.TestRequiredGlobalResources.value,
     )
 )
 def JAVA_TEST(fields: typing.Any, unit: ymake.Unit, *args: str):
@@ -985,6 +1001,7 @@ def JAVA_TEST(fields: typing.Any, unit: ymake.Unit, *args: str):
         df.ModuleType.value,
         df.ModuleLang.value,
         df.Classpath.value,
+        df.TestRequiredGlobalResources.value,
     )
 )
 def JAVA_TEST_DEPS(fields: typing.Any, unit: ymake.Unit, *args: str):
@@ -1255,6 +1272,8 @@ def clang_tidy(fields, unit, *args):
     else:
         default_config_path = get_default_tidy_config(unit)
         project_config_path = get_project_tidy_config(unit)
+        if not project_config_path:
+            return
 
     unit.set(["DEFAULT_TIDY_CONFIG", default_config_path])
     unit.set(["PROJECT_TIDY_CONFIG", project_config_path])

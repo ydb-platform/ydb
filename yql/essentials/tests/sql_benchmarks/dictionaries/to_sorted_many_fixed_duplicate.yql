@@ -1,0 +1,5 @@
+SELECT
+    ToSortedMultiDict(values) AS value
+FROM
+    Input
+;

@@ -2,11 +2,18 @@
 
 #include <ydb/core/tablet_flat/base/flat_row_eggs.h>
 #include "util_fmt_abort.h"
+#include <ydb/core/base/logoblob.h>
 #include <ydb/core/scheme/scheme_tablecell.h>
 #include <library/cpp/containers/stack_vector/stack_vec.h>
+#include <util/generic/vector.h>
 
 namespace NKikimr {
 namespace NTable {
+
+    struct TBlobSource {
+        TLogoBlobID Id;
+        EBlobRelocation Relocation = EBlobRelocation::None;
+    };
 
     class TRowState {
     public:
@@ -28,6 +35,7 @@ namespace NTable {
             Left_ = slots;
             Cells.assign(slots, { });
             State.assign(slots, { });
+            BlobSources.clear();
         }
 
         void Reset(TArrayRef<const TCell> cellDefaults)
@@ -37,11 +45,13 @@ namespace NTable {
             Left_ = cellDefaults.size();
             State.assign(Left_, { });
             Cells.assign(cellDefaults.begin(), cellDefaults.end());
+            BlobSources.clear();
         }
 
         ui32 Need() const noexcept { return Need_; }
         ui32 Left() const noexcept { return Left_; }
         TPos Size() const noexcept { return Cells.size(); }
+        void SkipBlobPayloads() noexcept { BlobPayloads = EBlobPayloads::Skip; }
         bool LoadBlobPayloads() const noexcept { return BlobPayloads == EBlobPayloads::Load; }
 
         bool operator==(ERowOp rop) const noexcept
@@ -124,6 +134,9 @@ namespace NTable {
                         continue;
                     }
                     Set(i, other.State[i], other.Cells[i]);
+                    if (const auto* source = other.GetBlobSource(i)) {
+                        SetBlobSource(i, *source);
+                    }
                 }
             }
         }
@@ -143,6 +156,19 @@ namespace NTable {
             return State[pos];
         }
 
+        void SetBlobSource(TPos pos, const TBlobSource& source)
+        {
+            if (BlobSources.empty()) {
+                BlobSources.resize(Cells.size());
+            }
+            BlobSources[pos] = source;
+        }
+
+        const TBlobSource* GetBlobSource(TPos pos) const noexcept
+        {
+            return !BlobSources.empty() && BlobSources[pos].Id ? &BlobSources[pos] : nullptr;
+        }
+
         bool IsFinalized() const noexcept
         {
             return (Rop == ERowOp::Upsert && Left_ == 0)
@@ -160,12 +186,15 @@ namespace NTable {
         }
 
     private:
+        friend struct TSavedRow;
         ERowOp Rop = ERowOp::Absent;
         EBlobPayloads BlobPayloads;
         ui32 Need_ = 0;     /* Dangled cells state      */
         ui32 Left_ = 0;     /* Cells with unknown state */
         TStackVec<TCellOp, 64> State;
         TSmallVec<TCell> Cells;
+        // Populated only when a scan materializes external blobs for relocation.
+        TVector<TBlobSource> BlobSources;
     };
 
 }

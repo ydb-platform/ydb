@@ -95,13 +95,13 @@ TExportToS3Response::TExportToS3Response(TStatus&& status, Ydb::Operations::Oper
     Metadata_.Settings.SecretKey(metadata.settings().secret_key());
 
     for (const auto& item : metadata.settings().items()) {
-        Metadata_.Settings.AppendItem({item.source_path(), item.destination_prefix(), item.destination_inherited(),
-            NScheme::ConvertProtoEntryType(item.expected_type())});
+        Metadata_.Settings.AppendItem({item.source_path(), item.destination_prefix(), NScheme::ConvertProtoEntryType(item.expected_type())});
     }
 
     Metadata_.Settings.Description(metadata.settings().description());
     Metadata_.Settings.NumberOfRetries(metadata.settings().number_of_retries());
     Metadata_.Settings.IncludeIndexData(metadata.settings().include_index_data());
+    Metadata_.Settings.ExplicitItems(metadata.settings().explicit_items());
 
     if (!metadata.settings().compression().empty()) {
         Metadata_.Settings.Compression(metadata.settings().compression());
@@ -137,13 +137,13 @@ TExportToFsResponse::TExportToFsResponse(TStatus&& status, Ydb::Operations::Oper
     Metadata_.Settings.BasePath(metadata.settings().base_path());
 
     for (const auto& item : metadata.settings().items()) {
-        Metadata_.Settings.AppendItem({item.source_path(), item.destination_path(), item.destination_inherited(),
-            NScheme::ConvertProtoEntryType(item.expected_type())});
+        Metadata_.Settings.AppendItem({item.source_path(), item.destination_path(), NScheme::ConvertProtoEntryType(item.expected_type())});
     }
 
     Metadata_.Settings.Description(metadata.settings().description());
     Metadata_.Settings.NumberOfRetries(metadata.settings().number_of_retries());
     Metadata_.Settings.IncludeIndexData(metadata.settings().include_index_data());
+    Metadata_.Settings.ExplicitItems(metadata.settings().explicit_items());
 
     if (!metadata.settings().compression().empty()) {
         Metadata_.Settings.Compression(metadata.settings().compression());
@@ -259,7 +259,6 @@ TFuture<TExportToS3Response> TExportClient::ExportToS3(const TExportToS3Settings
         protoItem.set_source_path(TStringType{item.Src});
         protoItem.set_destination_prefix(TStringType{item.Dst});
         if (settings.ExplicitItems_) {
-            protoItem.set_destination_inherited(item.DestinationInherited);
             protoItem.set_expected_type(NScheme::SchemeEntryTypeToProto(item.ExpectedType));
         }
     }
@@ -313,7 +312,6 @@ TFuture<TExportToFsResponse> TExportClient::ExportToFs(const TExportToFsSettings
         protoItem.set_source_path(TStringType{item.Src});
         protoItem.set_destination_path(TStringType{item.Dst});
         if (settings.ExplicitItems_) {
-            protoItem.set_destination_inherited(item.DestinationInherited);
             protoItem.set_expected_type(NScheme::SchemeEntryTypeToProto(item.ExpectedType));
         }
     }

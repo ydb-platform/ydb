@@ -513,6 +513,18 @@ TIntrusivePtr<TOpJoin> TOpJoin::WithInputs(TIntrusivePtr<IOperator> left, TIntru
     return MakeIntrusive<TOpJoin>(std::move(left), std::move(right), Pos, JoinKind, std::move(keys), JoinFilters);
 }
 
+TOrderedIUs<> TOpJoin::GetInputShuffle(ui32 inputIndex) const {
+    const auto& shuffle = inputIndex == 0 ? Props.LeftShuffleBy : Props.RightShuffleBy;
+    if (shuffle) {
+        return *shuffle;
+    }
+    TOrderedIUs<> keys;
+    for (const auto& key : JoinKeys.Items()) {
+        keys.Append(inputIndex == 0 ? key.first : key.second);
+    }
+    return keys;
+}
+
 TJoinIUs::TPairs TOpJoin::GetAllKeys() const {
     auto keys = JoinKeys.Items();
     keys.insert(keys.end(), MarkKeys.Items().begin(), MarkKeys.Items().end());

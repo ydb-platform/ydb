@@ -4,6 +4,8 @@
 
 #include <ydb/core/persqueue/public/utils.h>
 
+#include <util/generic/algorithm.h>
+
 namespace NKikimr::NPQ::NPartitionChooser {
 
 template<typename TPipeCreator>
@@ -25,7 +27,8 @@ public:
                 parentId, chooser, fullConverter, sourceId, preferedPartition, std::move(traceId),
                 config.GetPQTabletConfig().HasReplicatedTopicId()
                     ? &config.GetPQTabletConfig().GetReplicatedTopicId()
-                    : (config.GetPQTabletConfig().HasId() ? &config.GetPQTabletConfig().GetId() : nullptr))
+                    : (config.GetPQTabletConfig().HasId() ? &config.GetPQTabletConfig().GetId() : nullptr),
+                config.GetPQTabletConfig().GetYdbDatabasePath())
         , Graph(graph) {
     }
 
@@ -35,7 +38,12 @@ public:
         }
         BoundaryPartition = ChoosePartitionSync();
 
-        if (TThis::SourceId) {
+        if (TThis::MigrationEnabled) {
+            if (!BoundaryPartition) {
+                return TThis::ReplyError(TThis::PreferedPartition ? ErrorCode::WRITE_ERROR_PARTITION_INACTIVE : ErrorCode::INITIALIZING, "A partition not choosed", ctx);
+            }
+            TThis::InitTable(ctx);
+        } else if (TThis::SourceId) {
             GetOwnershipFast(ctx);
         } else {
             TThis::Partition = BoundaryPartition;
@@ -45,6 +53,13 @@ public:
 
     TActorIdentity SelfId() const {
         return TActor<TSMPartitionChooserActor<TPipeCreator>>::SelfId();
+    }
+
+    bool IsDescendant(ui32 parentId, ui32 partitionId) const override {
+        const auto* parent = Graph->GetPartition(parentId);
+        return parent && AnyOf(parent->AllChildren, [partitionId](const auto* child) {
+            return child->Id == partitionId;
+        });
     }
 
     void OnSelected(const TActorContext &ctx) override {

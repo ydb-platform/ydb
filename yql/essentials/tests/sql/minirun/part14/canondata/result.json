@@ -1328,6 +1328,20 @@
             "uri": "https://{canondata_backend}/1773845/ebf77941ed44040d8edc339731afefc98084125e/resource.tar.gz#test.test_select_yql-group_by_a_count_all_null-default.txt-Results_/results.txt"
         }
     ],
+    "test.test[select_yql-group_by_alias_where_collision-2025_01_after-Debug]": [
+        {
+            "checksum": "08135ea1138d5a135280322d41ed37a7",
+            "size": 446,
+            "uri": "https://{canondata_backend}/1946324/925dc6d936fcb7e98bb465e1b0b4919eaa8847e3/resource.tar.gz#test.test_select_yql-group_by_alias_where_collision-2025_02-Debug_/opt.yql"
+        }
+    ],
+    "test.test[select_yql-group_by_alias_where_collision-2025_01_after-Results]": [
+        {
+            "checksum": "b18e1645e02b90f9f75a9dcca0e7fdd7",
+            "size": 689,
+            "uri": "https://{canondata_backend}/1946324/925dc6d936fcb7e98bb465e1b0b4919eaa8847e3/resource.tar.gz#test.test_select_yql-group_by_alias_where_collision-2025_02-Results_/results.txt"
+        }
+    ],
     "test.test[select_yql-group_by_count_b-default.txt-Debug]": [
         {
             "checksum": "de10c287534dc74a2815e1145e20f44e",
@@ -1354,6 +1368,20 @@
             "checksum": "7bb3fb103287203c3ff375dc53de16e3",
             "size": 1552,
             "uri": "https://{canondata_backend}/1773845/ebf77941ed44040d8edc339731afefc98084125e/resource.tar.gz#test.test_select_yql-join_implicit_using_case_sensitivity_key-default.txt-Results_/results.txt"
+        }
+    ],
+    "test.test[select_yql-join_using_merged_key-default.txt-Debug]": [
+        {
+            "checksum": "683bea96738ecd380cb0c42cc84df746",
+            "size": 2505,
+            "uri": "https://{canondata_backend}/1775059/29f63f038f79d23db831605054c1616187ce23de/resource.tar.gz#test.test_select_yql-join_using_merged_key-default.txt-Debug_/opt.yql"
+        }
+    ],
+    "test.test[select_yql-join_using_merged_key-default.txt-Results]": [
+        {
+            "checksum": "814066eb10130a1bc9c6d38fbf5a80c7",
+            "size": 2111,
+            "uri": "https://{canondata_backend}/1775059/29f63f038f79d23db831605054c1616187ce23de/resource.tar.gz#test.test_select_yql-join_using_merged_key-default.txt-Results_/results.txt"
         }
     ],
     "test.test[select_yql-select_op_ordered_columns-default.txt-Debug]": [

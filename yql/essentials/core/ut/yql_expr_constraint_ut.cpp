@@ -6,7 +6,7 @@
 #include <yql/essentials/core/type_ann/type_ann_expr.h>
 #include <yql/essentials/core/yql_graph_transformer.h>
 #include <yql/essentials/core/yql_expr_optimize.h>
-#include <yql/essentials/core/yql_opt_utils.h>
+#include <yql/essentials/core/common_opt/yql_co_ifpresent.h>
 #include <yql/essentials/core/yql_expr_constraint_streaming.h>
 #include <yql/essentials/core/services/yql_transform_pipeline.h>
 #include <yql/essentials/core/peephole_opt/yql_opt_peephole_physical.h>
@@ -19,6 +19,8 @@
 #include <util/string/cast.h>
 #include <util/string/builder.h>
 #include <util/string/printf.h>
+
+#include <array>
 
 namespace NYql {
 
@@ -1023,6 +1025,57 @@ Y_UNIT_TEST(EmptyForMissingMultiOut) {
     const auto exprRoot = ParseAndAnnotate(s, exprCtx);
     CheckConstraint<TMultiConstraintNode>(exprRoot, "Extend", "Multi(0:{},1:{})");
     CheckConstraint<TMultiConstraintNode>(exprRoot, "FlatMap", "Multi(0:{})");
+}
+
+Y_UNIT_TEST(SwitchEmptyInputConstraints) {
+    struct TCase {
+        const char* Input;
+        const char* Handlers;
+        const char* ExpectedEmpty;
+        const char* ExpectedMulti;
+    };
+    const std::array<TCase, 15> cases = {{
+        {.Input = "empty", .Handlers = "'('0) constant", .ExpectedEmpty = "Empty", .ExpectedMulti = ""},
+        {.Input = "rows", .Handlers = "'('0) unknownVariants", .ExpectedEmpty = "", .ExpectedMulti = ""},
+        {.Input = "empty", .Handlers = "'('0) identity '('0) identity", .ExpectedEmpty = "Empty", .ExpectedMulti = ""},
+        {.Input = "empty", .Handlers = "'('0) constant '('0) identity", .ExpectedEmpty = "Empty", .ExpectedMulti = ""},
+        {.Input = "(Mux '(empty empty))", .Handlers = "'('0) constant '('1) constant", .ExpectedEmpty = "Empty", .ExpectedMulti = ""},
+        {.Input = "(Mux '(empty rows))", .Handlers = "'('0) constant '('1) constant", .ExpectedEmpty = "", .ExpectedMulti = "Multi(1:{})"},
+        {.Input = "(Mux '(empty rows))", .Handlers = "'('0) constant '('1) constantEmpty", .ExpectedEmpty = "Empty", .ExpectedMulti = ""},
+        {.Input = "(Mux '(empty rows empty))", .Handlers = "'('0 '2) unknownVariants '('1) constant", .ExpectedEmpty = "", .ExpectedMulti = "Multi(2:{})"},
+        {.Input = "(Mux '(empty rows empty))", .Handlers = "'('0 '2) constant", .ExpectedEmpty = "Empty", .ExpectedMulti = ""},
+        {.Input = "(Mux '(empty rows empty))", .Handlers = "'('0 '2) constant '('0) identity", .ExpectedEmpty = "Empty", .ExpectedMulti = ""},
+        {.Input = "(Mux '(empty rows empty))", .Handlers = "'('0 '2) unknownVariants '('1) identity", .ExpectedEmpty = "", .ExpectedMulti = "Multi(2:{})"},
+        {.Input = "(Mux '(empty rows empty))", .Handlers = "'('0 '1) identity '('2) constant", .ExpectedEmpty = "", .ExpectedMulti = "Multi(1:{})"},
+        {.Input = "(Mux '(empty rows))", .Handlers = "'('0) identity '('1) unknownVariants", .ExpectedEmpty = "", .ExpectedMulti = "Multi(1:{},2:{})"},
+        {.Input = "explicitEmpty", .Handlers = "'('1) constant", .ExpectedEmpty = "Empty", .ExpectedMulti = ""},
+        {.Input = "explicitEmpty", .Handlers = "'('1 '0) identity", .ExpectedEmpty = "", .ExpectedMulti = "Multi(1:{})"},
+    }};
+    const TParseAndAnnotateSettings settings{
+        .ConfigureTypes = [](TTypeAnnotationContext& types) { types.FixedSwitchBehavior = true; },
+    };
+    for (const auto& test : cases) {
+        const auto program = Sprintf(R"((
+            (let empty (List (ListType (DataType 'String))))
+            (let rows (AsList (String 'value)))
+            (let vt (VariantType (TupleType (DataType 'String) (DataType 'String))))
+            (let explicitEmpty (AssumeConstraints (AsList (Variant (String 'value) '0 vt))
+                '"{\"Multi\"=[[0u;{}];[1u;{\"Empty\"=#}]]}"))
+            (let identity (lambda '(items) items))
+            (let constant (lambda '(unused) (Iterator rows)))
+            (let constantEmpty (lambda '(unused) (Iterator empty)))
+            (let unknownVariants (lambda '(unused) (Iterator (Unpickle (ListType vt)
+                (Pickle (AsList (Variant (String 'value) '0 vt)))))))
+            (let result (Switch (Iterator %s) '0 %s))
+            (let sink (DataSink 'result))
+            (let world (Write! world sink (Key) (Collect result) '()))
+            (return (Commit! world sink))
+        ))", test.Input, test.Handlers);
+        TExprContext ctx;
+        const auto root = ParseAndAnnotate(program, ctx, settings);
+        CheckConstraint<TEmptyConstraintNode>(root, "Switch", test.ExpectedEmpty);
+        CheckConstraint<TMultiConstraintNode>(root, "Switch", test.ExpectedMulti);
+    }
 }
 
 Y_UNIT_TEST(SwitchWithReplicate) {
@@ -4041,11 +4094,11 @@ Y_UNIT_TEST(StreamingEventTimeThroughIf) {
         TStringBuf Constraint;
     };
     for (const auto& [body, constraint] : std::vector<TTestCase>{
-             {"(If predicate item (EmptyFrom item))", "Streaming(time)"},
-             {"(If predicate (EmptyFrom item) item)", "Streaming(time)"},
-             {"(If predicate item (Nothing (TypeOf item)))", "Streaming(time)"},
-             {"(If predicate item item)", "Streaming(time)"},
-             {"(If predicate item (Just (AsStruct '('actor (Member row 'actor)) '('time (String 'other)) '('username name))))", "Streaming"},
+             {.Body = "(If predicate item (EmptyFrom item))", .Constraint = "Streaming(time)"},
+             {.Body = "(If predicate (EmptyFrom item) item)", .Constraint = "Streaming(time)"},
+             {.Body = "(If predicate item (Nothing (TypeOf item)))", .Constraint = "Streaming(time)"},
+             {.Body = "(If predicate item item)", .Constraint = "Streaming(time)"},
+             {.Body = "(If predicate item (Just (AsStruct '('actor (Member row 'actor)) '('time (String 'other)) '('username name))))", .Constraint = "Streaming"},
          }) {
         const TString program = TStringBuilder() << R"((
             (let data (AsList (AsStruct
@@ -4178,6 +4231,7 @@ Y_UNIT_TEST(IfPresentConstantEmptyOptimization) {
 }
 
 Y_UNIT_TEST(IfPresentEmptyInputOptimization) {
+    TTypeAnnotationContext types;
     for (const TStringBuf input : {"nothing", "(If (Parameter 'condition (DataType 'Bool)) nothing nothing)", "(Ensure nothing (Bool 'false) (String 'pure_error))"}) {
         for (const bool multiple : {false, true}) {
             for (const TStringBuf fallback : {"nothing", "(Just (Bool 'false))"}) {
@@ -4196,9 +4250,9 @@ Y_UNIT_TEST(IfPresentEmptyInputOptimization) {
                 UNIT_ASSERT(node);
                 UNIT_ASSERT(node->Child(multiple ? 1 : 0)->GetConstraint<TEmptyConstraintNode>());
                 const auto expected = node->TailPtr();
-                UNIT_ASSERT(OptimizeIfPresent<true>(node, exprCtx) == expected);
-                UNIT_ASSERT(OptimizeIfPresent<false>(node, exprCtx) == expected);
-                UNIT_ASSERT((OptimizeIfPresent<false, false>(node, exprCtx) == expected));
+                UNIT_ASSERT(OptimizeIfPresent<EIfPresentFinalRewrite::ConvertToFlatMap>(node, exprCtx, types) == expected);
+                UNIT_ASSERT(OptimizeIfPresent<EIfPresentFinalRewrite::PullUpIndependentInputs>(node, exprCtx, types) == expected);
+                UNIT_ASSERT(OptimizeIfPresent<EIfPresentFinalRewrite::None>(node, exprCtx, types) == expected);
             }
         }
     }
@@ -4288,6 +4342,7 @@ Y_UNIT_TEST(IfPresentSkipsInputsAfterNothing) {
 }
 
 Y_UNIT_TEST(IfPresentPresentInputConstraints) {
+    TTypeAnnotationContext types;
     for (const TStringBuf input : {
              "(Just nothing)",
              "(Just (List (ListType (DataType 'Bool))))",
@@ -4311,7 +4366,7 @@ Y_UNIT_TEST(IfPresentPresentInputConstraints) {
         const auto node = FindNode(exprRoot, [](const TExprNode::TPtr& node) { return node->IsCallable("IfPresent"); });
         UNIT_ASSERT(node);
         UNIT_ASSERT_C(!node->Head().GetConstraint<TEmptyConstraintNode>(), input);
-        UNIT_ASSERT(OptimizeIfPresent<true>(node, exprCtx)->IsCallable("If"));
+        UNIT_ASSERT(OptimizeIfPresent<EIfPresentFinalRewrite::ConvertToFlatMap>(node, exprCtx, types)->IsCallable("If"));
     }
 }
 

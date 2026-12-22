@@ -124,6 +124,7 @@ bool CheckProgramImpl(const TString& program, const TOptions& options, TIssues& 
     auto userDataStorage = MakeIntrusive<TUserDataStorage>(nullptr, userDataTable, nullptr, nullptr);
     if (auto modules = dynamic_cast<TModuleResolver*>(moduleResolver.get())) {
         modules->AttachUserData(userDataStorage);
+        modules->SetQueryLangVer(options.LangVer);
     }
 
     TExprContext exprCtx(libCtx.NextUniqueId);

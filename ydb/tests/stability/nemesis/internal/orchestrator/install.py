@@ -9,15 +9,7 @@ from ydb.tools.cfg.config_yaml import load as load_cluster_yaml
 
 
 def _get_app_dir() -> str:
-    """Return the directory containing the nemesis binary.
-
-    When the program is executed as ``./nemesis install ...`` the binary
-    (or the ``__main__.py`` entry-point) lives next to the ``static/``
-    directory that must be uploaded to the orchestrator host.  All local
-    paths (binary, static assets, temporary service-unit files) are
-    resolved relative to this directory so that the install command works
-    regardless of the caller's working directory.
-    """
+    """Resolve the binary and relative install paths beside the invoked executable."""
     return os.path.dirname(os.path.abspath(sys.argv[0]))
 
 
@@ -55,49 +47,32 @@ def _run_external(argv: list, *, log_line: str, host: str | None = None) -> None
         ) from None
 
 
-def ensure_remote_install_dirs(host: str, settings: Settings, *, is_orchestrator: bool) -> None:
-    """
-    Create and verify target paths on the remote host before rsync.
-    rsync targets: {install_root}/bin/agent, optionally {install_root}/static/, cluster.yaml under root.
-    """
-    root = settings.install_root.rstrip("/")
-    dirs = [f"{root}/bin"]
-    if is_orchestrator:
-        dirs.append(f"{root}/static")
-
-    mkdir = "sudo mkdir -p " + " ".join(shlex.quote(d) for d in dirs)
-    verify = " && ".join(f"sudo test -d {shlex.quote(d)}" for d in dirs)
-    remote_script = f"{mkdir} && {verify}"
-
-    argv = _ssh_base() + [host, remote_script]
+def ensure_remote_install_dirs(host: str, settings: Settings) -> None:
+    bin_dir = shlex.quote(settings.install_root.rstrip("/") + "/bin")
     _run_external(
-        argv,
-        log_line=f"ensure remote dirs ({', '.join(dirs)})",
+        _ssh_base() + [host, f"sudo mkdir -p {bin_dir} && sudo test -d {bin_dir}"],
+        log_line=f"ensure remote bin directory {bin_dir}",
         host=host,
     )
 
 
-def _require_local_path(path: str, *, kind: str) -> None:
-    if kind == "dir":
-        if not os.path.isdir(path):
-            raise FileNotFoundError(f"Local path missing or not a directory: {path}")
-    else:
-        if not os.path.isfile(path):
-            raise FileNotFoundError(f"Local file missing: {path}")
+def _require_local_file(path: str) -> None:
+    if not os.path.isfile(path):
+        raise FileNotFoundError(f"Local file missing: {path}")
 
 
-def upload_binary(host, settings: Settings, is_orchestrator=False, yaml_config_location=None, database_config_location=None, app_dir=None):
+def upload_binary(host, settings: Settings, app_dir=None):
     if app_dir is None:
         app_dir = _get_app_dir()
 
     nemesis_binary = os.path.join(app_dir, "nemesis")
-    _require_local_path(nemesis_binary, kind="file")
+    _require_local_file(nemesis_binary)
 
     ssh_base = _ssh_base()
     ssh_rsh = shlex.join(ssh_base)
     root = settings.install_root.rstrip("/")
 
-    ensure_remote_install_dirs(host, settings, is_orchestrator=is_orchestrator)
+    ensure_remote_install_dirs(host, settings)
 
     _run_external(
         [
@@ -115,96 +90,30 @@ def upload_binary(host, settings: Settings, is_orchestrator=False, yaml_config_l
         host=host,
     )
 
-    if is_orchestrator:
-        # Use settings.static_location if it's an absolute path;
-        # otherwise resolve relative to app_dir (default: "static").
-        if os.path.isabs(settings.static_location):
-            static_dir = settings.static_location
-        else:
-            static_dir = os.path.join(app_dir, settings.static_location)
-        _require_local_path(static_dir, kind="dir")
+    for path, name in (
+        (settings.yaml_config_location, "cluster.yaml"),
+        (settings.database_config_location, "cluster_database.yaml"),
+    ):
+        if not path:
+            continue
+        _require_local_file(path)
         _run_external(
             [
                 "rsync",
                 "-aqLW",
-                "--del",
                 "--no-o",
                 "--no-g",
                 "--rsh={}".format(ssh_rsh),
                 "--rsync-path=sudo rsync",
-                static_dir + "/",
-                f"{host}:{root}/static/",
+                path,
+                f"{host}:{root}/{name}",
             ],
-            log_line="upload static/",
+            log_line=f"upload {name}",
             host=host,
         )
 
-        if yaml_config_location:
-            _require_local_path(yaml_config_location, kind="file")
-            _run_external(
-                [
-                    "rsync",
-                    "-aqLW",
-                    "--no-o",
-                    "--no-g",
-                    "--rsh={}".format(ssh_rsh),
-                    "--rsync-path=sudo rsync",
-                    yaml_config_location,
-                    f"{host}:{root}/cluster.yaml",
-                ],
-                log_line="upload cluster.yaml",
-                host=host,
-            )
-        if database_config_location:
-            _require_local_path(database_config_location, kind="file")
-            _run_external(
-                [
-                    "rsync",
-                    "-aqLW",
-                    "--no-o",
-                    "--no-g",
-                    "--rsh={}".format(ssh_rsh),
-                    "--rsync-path=sudo rsync",
-                    database_config_location,
-                    f"{host}:{root}/cluster_database.yaml",
-                ],
-                log_line="upload cluster_database.yaml",
-                host=host,
-            )
-    elif yaml_config_location:
-        _require_local_path(yaml_config_location, kind="file")
-        _run_external(
-            [
-                "rsync",
-                "-aqLW",
-                "--no-o",
-                "--no-g",
-                "--rsh={}".format(ssh_rsh),
-                "--rsync-path=sudo rsync",
-                yaml_config_location,
-                f"{host}:{root}/cluster.yaml",
-            ],
-            log_line="upload cluster.yaml (agent)",
-            host=host,
-        )
-        if database_config_location:
-            _require_local_path(database_config_location, kind="file")
-            _run_external(
-                [
-                    "rsync",
-                    "-aqLW",
-                    "--no-o",
-                    "--no-g",
-                    "--rsh={}".format(ssh_rsh),
-                    "--rsync-path=sudo rsync",
-                    database_config_location,
-                    f"{host}:{root}/cluster_database.yaml",
-                ],
-                log_line="upload cluster_database.yaml",
-                host=host,
-            )
     unit_file = os.path.join(app_dir, f"nemesis-agent.service.{host}")
-    _require_local_path(unit_file, kind="file")
+    _require_local_file(unit_file)
     _run_external(
         [
             "rsync",
@@ -302,7 +211,6 @@ TimeoutStopSec=150
 KillMode=mixed
 Environment=NEMESIS_USER=robot-nemesis
 Environment=NEMESIS_TYPE=orchestrator
-Environment=STATIC_LOCATION={root}/static
 Environment=APP_HOST=::
 Environment=APP_PORT={settings.app_port}
 Environment=MON_PORT={settings.mon_port}
@@ -376,16 +284,8 @@ Alias=nemesis.service
             )
 
     # Upload binaries to all hosts — collect futures so thread exceptions are not swallowed
-    futures = []
-    with ThreadPoolExecutor(max_workers=max(len(hosts), 1)) as executor:
-        futures.append(
-            executor.submit(upload_binary, orchestrator_host, settings, True, settings.yaml_config_location, settings.database_config_location, app_dir)
-        )
-        for host in agent_hosts:
-            futures.append(
-                executor.submit(upload_binary, host, settings, False, settings.yaml_config_location or None, settings.database_config_location, app_dir)
-            )
-
+    with ThreadPoolExecutor(max_workers=len(hosts)) as executor:
+        futures = [executor.submit(upload_binary, host, settings, app_dir) for host in hosts]
         for fut in as_completed(futures):
             fut.result()
 

@@ -95,9 +95,6 @@ public:
             }();
             if (ExpectExplicitItems) {
                 CHECK_EXP(settings.items(i).expected_type() != Ydb::Scheme::Entry::TYPE_UNSPECIFIED, "Missing expected type");
-                if (static_cast<size_t>(i) < ExpectedInherited.size()) {
-                    CHECK_EXP(settings.items(i).destination_inherited() == ExpectedInherited[i], "Wrong destination origin");
-                }
             }
             CHECK_EXP(destination == Items[i].second,
                 "Incorrect item destination at " << i << ": \"" << destination << "\" instead of \"" << Items[i].second << "\"");
@@ -196,7 +193,6 @@ public:
         IncludeIndexData = false;
         ExcludeRegexps.clear();
         ExpectExplicitItems = false;
-        ExpectedInherited.clear();
         LegacySelectedItem.Clear();
         ExpectedExportCalls = 1;
         ExportCalls = 0;
@@ -329,7 +325,6 @@ public:
     bool IncludeIndexData = false;
     std::vector<TString> ExcludeRegexps;
     bool ExpectExplicitItems = false;
-    std::vector<bool> ExpectedInherited;
     TMaybe<TString> LegacySelectedItem;
     int ExpectedExportCalls = 1;
     int ExportCalls = 0;
@@ -340,6 +335,13 @@ class TTableImpl : public TMockTableService {
 public:
     grpc::Status DescribeTable(grpc::ServerContext* context, const Ydb::Table::DescribeTableRequest* request, Ydb::Table::DescribeTableResponse* response) override {
         Y_UNUSED(context);
+        if (request->path() == DeniedPath) {
+            auto* op = response->mutable_operation();
+            op->set_ready(true);
+            op->set_status(Ydb::StatusIds::UNAUTHORIZED);
+            op->add_issues()->set_message("Access denied to " + DeniedPath);
+            return grpc::Status::OK;
+        }
         Ydb::Table::DescribeTableResult res;
         res.mutable_self()->set_name(TStringBuf(request->path()).RNextTok('/'));
         res.mutable_self()->set_type(Ydb::Scheme::Entry::TABLE);
@@ -359,7 +361,10 @@ public:
 
     void ClearExpectations() override {
         TableAttributes.clear();
+        DeniedPath.clear();
     }
+
+    TString DeniedPath;
 
 private:
     THashMap<TString, THashMap<TString, TString>> TableAttributes;
@@ -396,7 +401,6 @@ Y_UNIT_TEST_SUITE(ExportTest) {
                 scheme.ExpectListDirectory(root).ExpectChild(root, "skip", Ydb::Scheme::Entry::TABLE);
                 auto& service = Service<TExportImpl>();
                 service.ExpectExplicitItems = true;
-                service.ExpectedInherited = {false};
                 service.ExpectItem(root, "");
                 auto args = ExportArgs({}, {}, nfs);
                 if (nfs) {
@@ -436,16 +440,19 @@ Y_UNIT_TEST_SUITE(ExportTest) {
         }
     }
 
-    Y_UNIT_TEST_F(ExpandExternalDataSources, TExportFixture) {
+    Y_UNIT_TEST_F(ExpandExternalDataSourcesAndCoordinationNodes, TExportFixture) {
         for (const bool nfs : {false, true}) {
             Service<TSchemeImpl>()
                 .ExpectListDirectory(GetDatabase())
                 .ExpectChild(GetDatabase(), "nested", Ydb::Scheme::Entry::DIRECTORY)
                 .ExpectChild(GetDatabase(), "skip", Ydb::Scheme::Entry::EXTERNAL_DATA_SOURCE)
+                .ExpectChild(GetDatabase(), "skip_node", Ydb::Scheme::Entry::COORDINATION_NODE)
                 .ExpectListDirectory(GetDatabase() + "/nested")
+                .ExpectChild(GetDatabase() + "/nested", "coord", Ydb::Scheme::Entry::COORDINATION_NODE)
                 .ExpectChild(GetDatabase() + "/nested", "source", Ydb::Scheme::Entry::EXTERNAL_DATA_SOURCE);
             auto& service = Service<TExportImpl>();
             service.ExpectCommonDstPrefix("/dst")
+                .ExpectItem(GetDatabase() + "/nested/coord", nfs ? "" : "/dst/nested/coord")
                 .ExpectItem(GetDatabase() + "/nested/source", nfs ? "" : "/dst/nested/source");
 
             TList<TString> args = {"-e", GetEndpoint(), "-d", GetDatabase(), "export"};
@@ -551,14 +558,21 @@ Y_UNIT_TEST_SUITE(ExportTest) {
         scheme.ExpectListDirectory(root)
             .ExpectChild(root, "archive", Ydb::Scheme::Entry::DIRECTORY)
             .ExpectChild(root, "orders", Ydb::Scheme::Entry::TABLE)
+            .ExpectChild(root, "coord", Ydb::Scheme::Entry::COORDINATION_NODE)
+            .ExpectChild(root, "replica", Ydb::Scheme::Entry::REPLICATION)
+            .ExpectChild(root, "external", Ydb::Scheme::Entry::EXTERNAL_TABLE)
+            .ExpectChild(root, "transfer", Ydb::Scheme::Entry::TRANSFER)
+            .ExpectChild(root, "key", Ydb::Scheme::Entry::SECRET)
             .ExpectChild(root, "skip", Ydb::Scheme::Entry::TABLE)
             .ExpectListDirectory(root + "/archive");
         auto& service = Service<TExportImpl>();
         service.ExpectExplicitItems = true;
-        service.ExpectedInherited = {false, true, true};
         service.ExpectBucket(TEST_BUCKET).ExpectS3Endpoint(TEST_S3_ENDPOINT)
             .ExpectS3AccessKey("test-key").ExpectS3SecretKey("test-access-key").ExpectCommonDstPrefix("dst")
-            .ExpectItem(root, "target").ExpectItem(root + "/archive", "target/archive").ExpectItem(root + "/orders", "target/orders");
+            .ExpectItem(root, "target").ExpectItem(root + "/archive", "target/archive").ExpectItem(root + "/orders", "target/orders")
+            .ExpectItem(root + "/coord", "target/coord").ExpectItem(root + "/replica", "target/replica")
+            .ExpectItem(root + "/external", "target/external").ExpectItem(root + "/transfer", "target/transfer")
+            .ExpectItem(root + "/key", "target/key");
         RunCli(ExportArgs({"--item", "src=app,dst=target", "--exclude", "/skip$"}));
     }
 
@@ -997,6 +1011,20 @@ Y_UNIT_TEST_SUITE(ExportTest) {
         );
     }
 
+    Y_UNIT_TEST_F(DoNotStartPartialExportWhenTableAttributesAreInaccessible, TExportFixture) {
+        const TString root = GetDatabase() + "/reports";
+        Service<TSchemeImpl>()
+            .ExpectListDirectory(root)
+            .ExpectChild(root, "orders", Ydb::Scheme::Entry::TABLE)
+            .ExpectChild(root, "payments", Ydb::Scheme::Entry::TABLE);
+        Service<TTableImpl>().DeniedPath = root + "/payments";
+        Service<TExportImpl>().ExpectNoExportCall();
+        ExpectFail();
+        TString error;
+        RunCli(ExportArgs({"--include", "reports", "--exclude", "^scratch$"}), {}, {}, &error);
+        UNIT_ASSERT_STRING_CONTAINS(error, "Access denied to " + root + "/payments");
+    }
+
     Y_UNIT_TEST_F(ExcludeClientFilterFailsWhenAllItemsFilteredOut, TExportFixture) {
         Service<TSchemeImpl>()
             .ExpectListDirectory("/test_database/export-root")
@@ -1085,6 +1113,18 @@ Y_UNIT_TEST_SUITE(ExportTest) {
     }
 
     Y_UNIT_TEST_F(PassEncryptionKey, TExportFixture) {
+        // An incomplete configuration must never silently start an unencrypted export.
+        const TString keyFile = EnvFile("encryption-key", "key");
+        auto reject = [&](const TList<TString>& options, const TString& message) {
+            Service<TExportImpl>().ExpectNoExportCall();
+            ExpectFail();
+            TString error;
+            RunCli(ExportArgs(options), {}, {}, &error);
+            UNIT_ASSERT_STRING_CONTAINS(error, message);
+        };
+        reject({"--encryption-algorithm", "AES-128-GCM"}, "No encryption key provided");
+        reject({"--encryption-key-file", keyFile}, "No encryption algorithm provided");
+
         {
             Service<TExportImpl>()
                 .ExpectBucket(TEST_BUCKET)
@@ -1112,8 +1152,6 @@ Y_UNIT_TEST_SUITE(ExportTest) {
                 }
             );
         }
-
-        const TString keyFile = EnvFile("encryption-key", "key");
 
         {
             Service<TExportImpl>()

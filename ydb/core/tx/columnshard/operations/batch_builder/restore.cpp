@@ -13,7 +13,7 @@ namespace NKikimr::NOlap {
 std::unique_ptr<TEvColumnShard::TEvInternalScan> TModificationRestoreTask::DoBuildRequestInitiator() const {
     const auto& writeMetaData = WriteData.GetWriteMeta();
     auto request = std::make_unique<TEvColumnShard::TEvInternalScan>(
-        writeMetaData.GetPathId(), Context.GetApplyToSnapshot(), Context.GetLockId(), ReadOnlyConflicts);
+        writeMetaData.GetPathId(), Context.GetApplyToSnapshot(), Context.GetLockId(), ReadMode);
     request->TaskIdentifier = GetTaskId();
     request->SchemaVersion = Context.GetActualSchema()->GetVersion();
     YDB_LOG_DEBUG("",
@@ -81,14 +81,14 @@ NKikimr::TConclusionStatus TModificationRestoreTask::DoOnFinished() {
 }
 
 TModificationRestoreTask::TModificationRestoreTask(NEvWrite::TWriteData&& writeData, const std::shared_ptr<IMerger>& merger,
-    const NArrow::TContainerWithIndexes<arrow::RecordBatch>& incomingData, const TWritingContext& context, const bool readOnlyConflicts)
+    const NArrow::TContainerWithIndexes<arrow::RecordBatch>& incomingData, const TWritingContext& context, const EReadMode readMode)
     : TBase(context.GetTabletId(), context.GetTabletActorId(),
           writeData.GetWriteMeta().GetId() + "::" + ::ToString(writeData.GetWriteMeta().GetWriteId()))
     , WriteData(std::move(writeData))
     , Merger(merger)
     , IncomingData(incomingData)
     , Context(context)
-    , ReadOnlyConflicts(readOnlyConflicts)
+    , ReadMode(readMode)
 {
     YDB_LOG_VERIFY(context.GetApplyToSnapshot().Valid());
 }

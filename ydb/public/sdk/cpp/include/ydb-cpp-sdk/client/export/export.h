@@ -105,7 +105,6 @@ struct TExportToS3Settings : public TOperationRequestSettings<TExportToS3Setting
     struct TItem {
         std::string Src;
         std::string Dst;
-        bool DestinationInherited = false;
         NScheme::ESchemeEntryType ExpectedType = NScheme::ESchemeEntryType::Unknown;
     };
 
@@ -160,7 +159,6 @@ struct TExportToFsSettings : public TOperationRequestSettings<TExportToFsSetting
     struct TItem {
         std::string Src;
         std::string Dst;
-        bool DestinationInherited = false;
         NScheme::ESchemeEntryType ExpectedType = NScheme::ESchemeEntryType::Unknown;
     };
 

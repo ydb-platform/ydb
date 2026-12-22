@@ -896,7 +896,7 @@ void TConsumerActor::ProcessEventQueue() {
             skipMessageGroups.insert(static_cast<ui32>(Hash(skipMessageGroup)) & 0x7FFFFFFF);
         }
 
-        auto messages = Storage->Read(
+        auto read = Storage->Read(
             now,
             visibilityDeadline,
             position,
@@ -904,6 +904,11 @@ void TConsumerActor::ProcessEventQueue() {
             ev->Get()->GetMaxNumberOfMessages(),
             ev->Get()->GetReceiveAttemptId()
         );
+        if (read.Rejected) {
+            Send(ev->Sender, new TEvPQ::TEvMLPErrorResponse(PartitionId, Ydb::StatusIds::BAD_REQUEST, "Receive attempt names a message behind the head of its ordered group"), 0, ev->Cookie);
+            continue;
+        }
+        auto messages = std::move(read.Messages);
 
         const TDuration waitDuration = now - request.WaitForMessagesStartedAt;
         if (messages.empty() && ev->Get()->GetWaitDeadline() <= now) {
@@ -1326,13 +1331,10 @@ void TConsumerActor::NotifyPQRB(bool force) {
         auto ev = std::make_unique<TEvPQ::TEvMLPConsumerStatus>(Config.GetName(), PartitionId, useForReading);
 
         const auto& metrics = Storage->GetMetrics();
-        const i64 rawMessageCount = static_cast<i64>(PartitionEndOffset)
-            - static_cast<i64>(LastCommittedOffset)
-            - static_cast<i64>(metrics.CommittedMessageCount);
 
         ev->Record.SetLockedMessageCount(metrics.LockedMessageCount);
         ev->Record.SetDelayedMessageCount(metrics.DelayedMessageCount);
-        ev->Record.SetMessageCount(std::max<i64>(0, rawMessageCount));
+        ev->Record.SetMessageCount(GetMessageCountInQueue(*Storage, PartitionEndOffset));
 
         Send(PartitionActorId, std::move(ev));
         LastUseForReading = useForReading;

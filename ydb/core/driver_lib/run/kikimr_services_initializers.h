@@ -419,17 +419,6 @@ public:
     void InitializeServices(NActors::TActorSystemSetup* setup, const NKikimr::TAppData* appData) override;
 };
 
-class TKqpServiceInitializer : public IKikimrServicesInitializer {
-public:
-    TKqpServiceInitializer(const TKikimrRunConfig& runConfig, std::shared_ptr<TModuleFactories> factories,
-        IGlobalObjectStorage& globalObjects);
-
-    void InitializeServices(NActors::TActorSystemSetup* setup, const NKikimr::TAppData* appData) override;
-private:
-    std::shared_ptr<TModuleFactories> Factories;
-    IGlobalObjectStorage& GlobalObjects;
-};
-
 class TCompDiskLimiterInitializer: public IKikimrServicesInitializer {
 public:
     TCompDiskLimiterInitializer(const TKikimrRunConfig& runConfig);
@@ -511,16 +500,6 @@ public:
 class TSqsServiceInitializer : public IKikimrServicesInitializer {
 public:
     TSqsServiceInitializer(const TKikimrRunConfig& runConfig, const std::shared_ptr<TModuleFactories>& factories);
-
-    void InitializeServices(NActors::TActorSystemSetup* setup, const NKikimr::TAppData* appData) override;
-
-private:
-    std::shared_ptr<TModuleFactories> Factories;
-};
-
-class THttpProxyServiceInitializer : public IKikimrServicesInitializer {
-public:
-    THttpProxyServiceInitializer(const TKikimrRunConfig& runConfig, const std::shared_ptr<TModuleFactories>& factories);
 
     void InitializeServices(NActors::TActorSystemSetup* setup, const NKikimr::TAppData* appData) override;
 

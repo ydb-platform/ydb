@@ -119,6 +119,10 @@ namespace NKikimr::NGRpcService {
                 UNIT_ASSERT_VALUES_EQUAL(request.NormalizePath(path, {}), expected);
             }
             const TString prefix = "/Root/db/legacy";
+            TString logicalPath;
+            UNIT_ASSERT_VALUES_EQUAL(request.NormalizePath("legacy/.", {}, &logicalPath),
+                relativePathsEnabled ? "/Alias/db/new" : "legacy/.");
+            UNIT_ASSERT_VALUES_EQUAL(logicalPath, relativePathsEnabled ? "/Root/db/legacy" : "legacy/.");
             UNIT_ASSERT_VALUES_EQUAL(request.NormalizePath("table", prefix),
                 relativePathsEnabled ? "/Alias/db/new/table" : "table");
             UNIT_ASSERT_VALUES_EQUAL(request.NormalizePath("/Root/db/table", prefix), "/Alias/db/table");

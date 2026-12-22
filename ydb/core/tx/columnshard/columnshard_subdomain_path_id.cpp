@@ -108,8 +108,8 @@ void TColumnShard::Handle(TEvTxProxySchemeCache::TEvWatchNotifyUpdated::TPtr& ev
     const auto& domainState = msg->Result->GetPathDescription().GetDomainDescription().GetDomainState();
     const auto [quota, storage] = GetDatabaseSpaceErrors(domainState);
     const ui64 spaceStatus = domainState.GetStorageSpaceExhausted() && !storage
-        ? TSpaceWatcher::LegacyOutOfSpace
-        : (quota ? TSpaceWatcher::DiskQuotaExceeded : 0) | (storage ? TSpaceWatcher::StorageSpaceExhausted : 0);
+                                 ? TSpaceWatcher::LegacyOutOfSpace
+                                 : (quota ? TSpaceWatcher::DiskQuotaExceeded : 0) | (storage ? TSpaceWatcher::StorageSpaceExhausted : 0);
     Execute(new TTxPersistSubDomainOutOfSpace(this, spaceStatus, domainState.GetSmallBlobsQuotaExceeded()), ctx);
 }
 

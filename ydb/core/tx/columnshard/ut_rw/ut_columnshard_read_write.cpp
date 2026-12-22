@@ -3164,8 +3164,8 @@ Y_UNIT_TEST_SUITE(TColumnShardTestReadWrite) {
             if (separate) {
                 state->SetSeparateStorageSpaceErrors(true);
             }
-            ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender, new TEvTxProxySchemeCache::TEvWatchNotifyUpdated(
-                0, "/dc-1", TPathId(TTester::FAKE_SCHEMESHARD_TABLET_ID, 1), description));
+            ForwardToTablet(runtime, TTestTxConfig::TxTablet0, sender,
+                new TEvTxProxySchemeCache::TEvWatchNotifyUpdated(0, "/dc-1", TPathId(TTester::FAKE_SCHEMESHARD_TABLET_ID, 1), description));
             runtime.SimulateSleep(TDuration::MilliSeconds(100));
         };
 

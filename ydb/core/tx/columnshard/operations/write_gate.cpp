@@ -83,11 +83,10 @@ std::optional<TWriteGate::TRejection> TWriteGate::TryStartWrite(const bool isDel
             {"diskQuotaExceeded", quota},
             {"storageSpaceExhausted", storage},
             {"source", "dataevent"});
-        TRejection rejection{
-            { EOverloadStatus::Disk, quota || storage ? NError::DatabaseSpaceErrorMessage(quota, storage) : "Database is out of disk space" },
+        TRejection rejection{ { EOverloadStatus::Disk,
+                                  quota || storage ? NError::DatabaseSpaceErrorMessage(quota, storage) : "Database is out of disk space" },
             storage && !quota ? NKikimrDataEvents::TEvWriteResult::STATUS_DATABASE_STORAGE_SPACE_EXHAUSTED
-                              : NKikimrDataEvents::TEvWriteResult::STATUS_DATABASE_DISK_SPACE_QUOTA_EXCEEDED
-        };
+                              : NKikimrDataEvents::TEvWriteResult::STATUS_DATABASE_DISK_SPACE_QUOTA_EXCEEDED };
         if (quota && storage) {
             rejection.Issues = NError::DatabaseSpaceIssues(quota, storage);
         }

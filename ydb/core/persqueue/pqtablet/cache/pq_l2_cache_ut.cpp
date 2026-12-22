@@ -14,6 +14,9 @@ namespace {
 
 constexpr ui64 TabletId = 42;
 const TPartitionId Partition(1);
+constexpr ui64 MaxSizeMB = 32;
+// The limit on the number of blobs in TPersQueueCacheL2.
+constexpr ui64 MaxBlobCount = 1_TB / MAX_BLOB_SIZE;
 
 struct TCacheProbe {
     TTestBasicRuntime Runtime{1, false};
@@ -22,9 +25,9 @@ struct TCacheProbe {
     NMonitoring::TDynamicCounters::TCounterPtr SizeBytes;
     NMonitoring::TDynamicCounters::TCounterPtr SizeBlobs;
 
-    TCacheProbe() {
+    explicit TCacheProbe(bool catchExceptions = true) {
         TAppPrepare app;
-        app.FeatureFlags.SetEnableTabletRestartOnUnhandledExceptions(true);
+        app.FeatureFlags.SetEnableTabletRestartOnUnhandledExceptions(catchExceptions);
         Runtime.Initialize(app.Unwrap());
         Edge = Runtime.AllocateEdgeActor();
 
@@ -33,7 +36,7 @@ struct TCacheProbe {
         SizeBlobs = counters->GetCounter("NodeCacheSizeBlobs", false);
 
         TCacheL2Parameters params;
-        params.MaxSizeMB = 32;
+        params.MaxSizeMB = MaxSizeMB;
         params.KeepTime = TDuration::Seconds(10);
         Cache = Runtime.Register(CreateNodePersQueueL2Cache(params, counters));
         Runtime.EnableScheduleForActor(Cache);
@@ -54,6 +57,18 @@ struct TCacheProbe {
         auto request = MakeHolder<TCacheL2Request>(TabletId);
         request->StoredBlobs.push_back(std::move(blob));
         Send(std::move(request));
+    }
+
+    // Stores `count` blobs of the same size with consecutive offsets.
+    void AddMany(ui64 firstOffset, ui64 count, ui64 size) {
+        constexpr ui64 BatchSize = 1024;
+        for (ui64 i = 0; i < count; i += BatchSize) {
+            auto request = MakeHolder<TCacheL2Request>(TabletId);
+            for (ui64 j = i; j < Min(i + BatchSize, count); ++j) {
+                request->StoredBlobs.push_back(Blob(firstOffset + j, size));
+            }
+            Send(std::move(request));
+        }
     }
 
     void Rename(TCacheBlobL2 from, TCacheBlobL2 to) {
@@ -148,6 +163,47 @@ Y_UNIT_TEST(RenameToAbsentKeyPreservesSize) {
 
     UNIT_ASSERT_VALUES_EQUAL(probe.SizeBlobs->Val(), 2);
     UNIT_ASSERT_VALUES_EQUAL(probe.SizeBytes->Val(), 17);
+}
+
+Y_UNIT_TEST(CountLimitEvictionKeepsByteCount) {
+    // The cache is also limited by the number of blobs. Blobs evicted by that
+    // limit must leave CurrentSize too.
+    constexpr ui64 BlobSize = 100;
+    constexpr ui64 Extra = 1000;
+
+    TCacheProbe probe;
+    probe.AddMany(0, MaxBlobCount, BlobSize);
+    probe.Sync();
+    UNIT_ASSERT_VALUES_EQUAL(probe.SizeBlobs->Val(), MaxBlobCount);
+    UNIT_ASSERT_VALUES_EQUAL(probe.SizeBytes->Val(), MaxBlobCount * BlobSize);
+
+    probe.AddMany(MaxBlobCount, Extra, BlobSize);
+    probe.Sync();
+    UNIT_ASSERT_LE(static_cast<ui64>(probe.SizeBlobs->Val()), MaxBlobCount);
+    UNIT_ASSERT_VALUES_EQUAL(probe.SizeBytes->Val(), probe.SizeBlobs->Val() * BlobSize);
+}
+
+Y_UNIT_TEST(LargeBlobsAfterCountLimitEviction) {
+    // Small blobs hit the count limit long before the byte limit. Then large blobs
+    // push the small ones out, only a few blobs remain, and the bytes leaked by the
+    // count limit break CurrentSize <= Count * MAX_BLOB_SIZE.
+    constexpr ui64 SmallBlobSize = 100;
+    constexpr ui64 SmallBlobs = MaxSizeMB * 1_MB / SmallBlobSize;
+    constexpr ui64 LargeBlobs = MaxSizeMB * 1_MB / MAX_BLOB_SIZE;
+    static_assert(SmallBlobs > 2 * MaxBlobCount);
+
+    // Otherwise the actor dies silently and the test waits for it until the timeout.
+    TCacheProbe probe(/* catchExceptions */ false);
+    probe.AddMany(0, SmallBlobs, SmallBlobSize);
+    probe.Sync();
+
+    for (ui64 i = 0; i < LargeBlobs; ++i) {
+        probe.Add(probe.Blob(SmallBlobs + i, MAX_BLOB_SIZE));
+        probe.Sync();
+    }
+
+    UNIT_ASSERT_VALUES_EQUAL(probe.SizeBlobs->Val(), LargeBlobs);
+    UNIT_ASSERT_VALUES_EQUAL(probe.SizeBytes->Val(), LargeBlobs * MAX_BLOB_SIZE);
 }
 
 } // Y_UNIT_TEST_SUITE(PQCacheL2)

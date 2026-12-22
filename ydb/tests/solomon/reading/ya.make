@@ -24,6 +24,8 @@ ENDIF()
 INCLUDE(${ARCADIA_ROOT}/ydb/library/yql/tools/solomon_emulator/recipe/recipe.inc)
 
 PEERDIR(
+    contrib/python/grpcio
+    ydb/library/yql/providers/solomon/solomon_accessor/grpc
     ydb/library/yql/tools/solomon_emulator/client
     ydb/tests/library
     ydb/tests/library/test_meta

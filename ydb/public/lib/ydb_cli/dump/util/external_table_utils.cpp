@@ -1,6 +1,7 @@
 #include "external_table_utils.h"
 #include "query_utils.h"
 
+#include <ydb/library/sql_identifier/sql_identifier.h>
 #include <ydb/public/api/protos/ydb_table.pb.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/value/value.h>
 
@@ -49,7 +50,7 @@ TString BuildCreateExternalTableQuery(
     return std::format(
         "-- database: \"{}\"\n"
         "-- backup root: \"{}\"\n"
-        "CREATE EXTERNAL TABLE IF NOT EXISTS `{}` (\n"
+        "CREATE EXTERNAL TABLE IF NOT EXISTS {} (\n"
         "  {}\n"
         ") WITH (\n"
         "{},\n"
@@ -58,7 +59,7 @@ TString BuildCreateExternalTableQuery(
         ");",
         db.c_str(),
         backupRoot.c_str(),
-        description.self().name().c_str(),
+        NKikimr::QuoteYqlIdentifier(description.self().name()).c_str(),
         JoinSeq(",\n", std::views::transform(description.columns(), ColumnToString)).c_str(),
         KeyValueToString("DATA_SOURCE", description.data_source_path()),
         KeyValueToString("LOCATION", description.location()),
@@ -98,10 +99,9 @@ bool RewriteCreateExternalTableQuery(
     const TString& dbPath,
     NYql::TIssues& issues)
 {
-    if (!RewriteDataSourcePath(query, dbRestoreRoot, issues)) {
-        return false;
-    }
-    return RewriteCreateQuery(query, "CREATE EXTERNAL TABLE IF NOT EXISTS `{}`", dbPath, issues);
+    // Older dumps may contain an unescaped backtick in the original name.
+    return RewriteCreateQuery(query, "CREATE EXTERNAL TABLE IF NOT EXISTS `{}`", dbPath, issues)
+        && RewriteDataSourcePath(query, dbRestoreRoot, issues);
 }
 
 }

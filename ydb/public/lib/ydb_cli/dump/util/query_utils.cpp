@@ -1,5 +1,7 @@
 #include "query_utils.h"
 
+#include <ydb/library/sql_identifier/sql_identifier.h>
+
 #include <yql/essentials/parser/proto_ast/gen/v1_antlr4/SQLv1Antlr4Lexer.h>
 #include <yql/essentials/parser/proto_ast/gen/v1_proto_split_antlr4/SQLv1Antlr4Parser.pb.main.h>
 #include <yql/essentials/sql/settings/translation_settings.h>
@@ -451,8 +453,13 @@ bool RewriteObjectRefs(TString& query, TStringBuf restoreRoot, NYql::TIssues& is
 }
 
 bool RewriteCreateQuery(TString& query, std::string_view pattern, const std::string& dbPath, NYql::TIssues& issues) {
-    const auto searchPattern = std::vformat(pattern, std::make_format_args("\\S+"));
-    if (re2::RE2::Replace(&query, searchPattern, std::vformat(pattern, std::make_format_args(dbPath)))) {
+    const auto searchPattern = std::vformat(pattern, std::make_format_args("(\\S+)"));
+    const re2::StringPiece sql(query.c_str(), query.size());
+    re2::StringPiece name;
+    if (re2::RE2::PartialMatch(sql, searchPattern, &name)) {
+        // Replace the identifier including its backticks, without interpreting SQL escapes as RE2 substitutions.
+        const auto offset = name.data() - sql.data();
+        query.replace(offset - 1, name.size() + 2, NKikimr::QuoteYqlIdentifier(dbPath));
         return true;
     }
 
@@ -461,10 +468,17 @@ bool RewriteCreateQuery(TString& query, std::string_view pattern, const std::str
 }
 
 TString EscapeSqlString(TStringBuf value) {
-    TStringStream quoted;
-    NYql::EscapeArbitraryAtom(value, '"', &quoted);
-    auto escaped = quoted.Str().substr(1, quoted.Str().size() - 2);
-    // EscapeArbitraryAtom escapes double quotes; our SQL literals use single quotes.
+    TString escaped;
+    if (IsUtf<StrictUTF8::Yes>(value) && !AnyOf(value, [](unsigned char ch) { return ch < ' ' || ch == 0x7f; })) {
+        // Keep printable UTF-8 and double quotes readable by older restore clients.
+        escaped = TString(value);
+        SubstGlobal(escaped, "\\", "\\\\");
+    } else {
+        TStringStream quoted;
+        NYql::EscapeArbitraryAtom(value, '"', &quoted);
+        escaped = quoted.Str().substr(1, quoted.Str().size() - 2);
+        SubstGlobal(escaped, "\\\"", "\"");
+    }
     SubstGlobal(escaped, "'", "\\'");
     return escaped;
 }

@@ -3665,7 +3665,7 @@ Y_UNIT_TEST(ExternalTable) {
              "LOCATION = '/folder1/'",
              "FORMAT = 'csv_with_names'",
              "COMPRESSION = 'gzip'",
-             R"(PARTITIONED_BY = '[\"Year\"]')",
+             "PARTITIONED_BY = '[\"Year\"]'",
          }) {
         UNIT_ASSERT_C(query.find(expected) != std::string::npos,
             "ext_table is missing '" << expected << "': " << query);
@@ -3686,7 +3686,7 @@ Y_UNIT_TEST(ExternalTable) {
              "LOCATION = '/folder1/'",
              "FORMAT = 'csv_with_names'",
              "COMPRESSION = 'gzip'",
-             R"(PARTITIONED_BY = '[\"Year\"]')",
+             "PARTITIONED_BY = '[\"Year\"]'",
          }) {
         UNIT_ASSERT_C(recreated.find(expected) != std::string::npos,
             "recreated ext_table is missing '" << expected << "': " << recreated);
@@ -3729,7 +3729,7 @@ Y_UNIT_TEST(ExternalTable) {
         );
     )");
     auto multiQuery = checker.ShowCreateExternalTable(session, "ext_table_multi_partition");
-    UNIT_ASSERT_C(multiQuery.find(R"(PARTITIONED_BY = '[\"Year\", \"Month\"]')") != std::string::npos, multiQuery);
+    UNIT_ASSERT_C(multiQuery.find("PARTITIONED_BY = '[\"Year\", \"Month\"]'") != std::string::npos, multiQuery);
 
     ExecuteQuery(session, "DROP EXTERNAL TABLE `ext_table_multi_partition`;");
     ExecuteQuery(session, multiQuery);
@@ -3739,7 +3739,7 @@ Y_UNIT_TEST(ExternalTable) {
              "`Year` Int32 NOT NULL",
              "`Month` Int32 NOT NULL",
              "LOCATION = '/folder2/'",
-             R"(PARTITIONED_BY = '[\"Year\", \"Month\"]')",
+             "PARTITIONED_BY = '[\"Year\", \"Month\"]'",
          }) {
         UNIT_ASSERT_C(multiRecreated.find(expected) != std::string::npos,
             "recreated ext_table_multi_partition is missing '" << expected << "': " << multiRecreated);

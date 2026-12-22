@@ -11,6 +11,7 @@ SRCS(
 
 PEERDIR(
     library/cpp/protobuf/util
+    ydb/library/sql_identifier
     ydb/public/lib/ydb_cli/common
     ydb/public/lib/ydb_cli/dump/util/compatibility
     ydb/public/sdk/cpp/src/client/cms

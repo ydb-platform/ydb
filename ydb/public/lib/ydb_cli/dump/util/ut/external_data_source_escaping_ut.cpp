@@ -28,12 +28,13 @@ TString ReadSetting(const TString& query, TStringBuf name) {
 
 void AssertPropertyRoundTrip(const TString& value) {
     Ydb::Table::DescribeExternalDataSourceResult description;
-    description.mutable_self()->set_name("source");
+    description.mutable_self()->set_name("src`name");
     description.set_source_type("PostgreSQL");
     description.set_location("localhost:5432");
     (*description.mutable_properties())["DATABASE_NAME"] = value;
 
     auto query = BuildCreateExternalDataSourceQuery(description, "/Root");
+    AssertValidSql(query);
     NYql::TIssues issues;
     UNIT_ASSERT_C(RewriteCreateExternalDataSourceQuery(query, "/New", "/New/source", issues), issues.ToString());
     AssertValidSql(query);
@@ -107,7 +108,7 @@ Y_UNIT_TEST_SUITE(ExternalDataSourceDumpEscaping) {
     Y_UNIT_TEST(ExternalTableDataSourcePathSurvivesRestore) {
         for (const TStringBuf name : {"plain", "a\"b", "a'b", R"(a\b)", R"(a\1b)", R"(a\'"b)"}) {
             Ydb::Table::DescribeExternalTableResult description;
-            description.mutable_self()->set_name("table");
+            description.mutable_self()->set_name("table`name");
             description.set_data_source_path(TString("/Root/") + name);
             description.set_location("data/");
             auto* column = description.add_columns();
@@ -123,6 +124,31 @@ Y_UNIT_TEST_SUITE(ExternalDataSourceDumpEscaping) {
                 UNIT_ASSERT_VALUES_EQUAL(ReadSetting(query, "LOCATION"), "data/");
             }
         }
+    }
+
+    Y_UNIT_TEST(KeepPrintableValuesCompatibleWithOlderRestore) {
+        UNIT_ASSERT_VALUES_EQUAL(KeyValueToString("DATA_SOURCE", R"(/Root/a"b)"), R"(  DATA_SOURCE = '/Root/a"b')");
+        UNIT_ASSERT_VALUES_EQUAL(KeyValueToString("PASSWORD_SECRET_NAME", "токен"), "  PASSWORD_SECRET_NAME = 'токен'");
+        AssertPropertyRoundTrip(R"(a\"b)");
+    }
+
+    Y_UNIT_TEST(RewriteLegacyObjectNamesBeforeParsingSettings) {
+        TString source = R"(-- database: "/Root"
+CREATE EXTERNAL DATA SOURCE IF NOT EXISTS `a`b`
+WITH (SOURCE_TYPE = 'Ydb', LOCATION = 'localhost:2135', DATABASE_NAME = '/Remote', TOKEN_SECRET_PATH = '/Root/token');)";
+        NYql::TIssues issues;
+        UNIT_ASSERT_C(RewriteCreateExternalDataSourceQuery(source, "/New", R"(/New/a\b)", issues), issues.ToString());
+        AssertValidSql(source);
+        UNIT_ASSERT_STRING_CONTAINS(source, R"(IF NOT EXISTS `/New/a\\b`)");
+        UNIT_ASSERT_VALUES_EQUAL(ReadSetting(source, "TOKEN_SECRET_PATH"), "/New/token");
+
+        TString table = R"(-- database: "/Root"
+CREATE EXTERNAL TABLE IF NOT EXISTS `a`b` (key Uint64 NOT NULL)
+WITH (DATA_SOURCE = '/Root/source', LOCATION = 'data/');)";
+        UNIT_ASSERT_C(RewriteCreateExternalTableQuery(table, "/New", "/New/a`b", issues), issues.ToString());
+        AssertValidSql(table);
+        UNIT_ASSERT_STRING_CONTAINS(table, "IF NOT EXISTS `/New/a``b`");
+        UNIT_ASSERT_VALUES_EQUAL(ReadSetting(table, "DATA_SOURCE"), "/New/source");
     }
 
     Y_UNIT_TEST(ReadLegacyUnescapedDoubleQuotes) {

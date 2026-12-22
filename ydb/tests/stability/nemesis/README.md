@@ -45,7 +45,9 @@ the same process. It cannot restart a terminated process.
 ### Distributed cluster
 
 Use the cluster YAML that describes the running YDB installation. You need SSH,
-rsync and non-interactive sudo on the target hosts. Keep `static/` beside the binary.
+rsync and non-interactive sudo on the target hosts. The installer uses the bundled UI when
+there is no `static/` directory beside the binary. Use `--static-location PATH`
+to select a different directory. Relative paths resolve beside the binary.
 
 ```bash
 CLUSTER=/absolute/path/to/cluster.yaml

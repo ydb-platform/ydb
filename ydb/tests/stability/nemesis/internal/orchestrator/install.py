@@ -1,23 +1,18 @@
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import contextmanager
 import os
+from pathlib import Path
 import shlex
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 
 from ydb.tests.stability.nemesis.internal.config import Settings, AgentSettings
 from ydb.tools.cfg.config_yaml import load as load_cluster_yaml
 
 
 def _get_app_dir() -> str:
-    """Return the directory containing the nemesis binary.
-
-    When the program is executed as ``./nemesis install ...`` the binary
-    (or the ``__main__.py`` entry-point) lives next to the ``static/``
-    directory that must be uploaded to the orchestrator host.  All local
-    paths (binary, static assets, temporary service-unit files) are
-    resolved relative to this directory so that the install command works
-    regardless of the caller's working directory.
-    """
+    """Resolve the binary and relative install paths beside the invoked executable."""
     return os.path.dirname(os.path.abspath(sys.argv[0]))
 
 
@@ -86,6 +81,26 @@ def _require_local_path(path: str, *, kind: str) -> None:
             raise FileNotFoundError(f"Local file missing: {path}")
 
 
+@contextmanager
+def _static_directory(app_dir: str, location: str):
+    directory = os.path.join(app_dir, location)
+    if location != Settings.static_location or os.path.exists(directory):
+        _require_local_path(directory, kind="dir")
+        yield directory
+        return
+
+    from library.python import resource
+
+    prefix = "ydb/tests/stability/nemesis/static/"
+    with TemporaryDirectory(prefix="nemesis-ui-") as tmp:
+        static = Path(tmp) / "static"
+        static.mkdir()
+        for key in resource.resfs_files(prefix):
+            (static / key.removeprefix(prefix)).write_bytes(resource.resfs_read(key, builtin=True))
+        _require_local_path(str(static / "index.html"), kind="file")
+        yield str(static)
+
+
 def upload_binary(host, settings: Settings, is_orchestrator=False, yaml_config_location=None, database_config_location=None, app_dir=None):
     if app_dir is None:
         app_dir = _get_app_dir()
@@ -116,28 +131,22 @@ def upload_binary(host, settings: Settings, is_orchestrator=False, yaml_config_l
     )
 
     if is_orchestrator:
-        # Use settings.static_location if it's an absolute path;
-        # otherwise resolve relative to app_dir (default: "static").
-        if os.path.isabs(settings.static_location):
-            static_dir = settings.static_location
-        else:
-            static_dir = os.path.join(app_dir, settings.static_location)
-        _require_local_path(static_dir, kind="dir")
-        _run_external(
-            [
-                "rsync",
-                "-aqLW",
-                "--del",
-                "--no-o",
-                "--no-g",
-                "--rsh={}".format(ssh_rsh),
-                "--rsync-path=sudo rsync",
-                static_dir + "/",
-                f"{host}:{root}/static/",
-            ],
-            log_line="upload static/",
-            host=host,
-        )
+        with _static_directory(app_dir, settings.static_location) as static_dir:
+            _run_external(
+                [
+                    "rsync",
+                    "-aqLW",
+                    "--del",
+                    "--no-o",
+                    "--no-g",
+                    "--rsh={}".format(ssh_rsh),
+                    "--rsync-path=sudo rsync",
+                    static_dir + "/",
+                    f"{host}:{root}/static/",
+                ],
+                log_line="upload static/",
+                host=host,
+            )
 
         if yaml_config_location:
             _require_local_path(yaml_config_location, kind="file")

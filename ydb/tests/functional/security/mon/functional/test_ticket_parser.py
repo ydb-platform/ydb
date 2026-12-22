@@ -67,6 +67,7 @@ def _check_audit(cluster):
         assert record['remote_address'] not in ('', '{none}')
         assert record['status'] == status
         assert record['removed'] == removed
+        assert record['marked'] == '0'
         assert record.get('reason') == reason
         assert f'Builtin {subject}' not in json.dumps(record)
 

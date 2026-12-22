@@ -170,6 +170,8 @@ private:
     }
 };
 
+} // namespace
+
 // Parser with UseAccessServiceAuthenticationOnly() enabled. Used to verify that with this flag
 // the parser asks Access Service for authentication even when the request comes with permissions.
 class TTicketParserAuthenticationOnly : public TTicketParserImpl<TTicketParserAuthenticationOnly> {
@@ -200,15 +202,14 @@ public:
         return GetKey(request);
     }
 
-private:
+    using TBase::ClearCachedErrors;
+    using TBase::RefreshQueue;
     THashMap<TString, TTokenRecord> UserTokens;
 
     THashMap<TString, TTokenRecord>& GetUserTokens() {
         return UserTokens;
     }
 };
-
-} // namespace
 
 } // namespace NKikimr
 
@@ -236,7 +237,7 @@ Y_UNIT_TEST_SUITE(TTicketParserTest) {
         UNIT_ASSERT(record.CanDiscardCachedError());
 
         record.ResponsesLeft = 1;
-        UNIT_ASSERT(!record.CanDiscardCachedError());
+        UNIT_ASSERT(record.CanDiscardCachedError());
         record.ResponsesLeft = 0;
         record.AuthorizeRequests.emplace_back();
         UNIT_ASSERT(!record.CanDiscardCachedError());
@@ -244,6 +245,205 @@ Y_UNIT_TEST_SUITE(TTicketParserTest) {
 
         record.SetToken(new NACLib::TUserToken("user", {}));
         UNIT_ASSERT(!record.CanDiscardCachedError());
+    }
+
+    Y_UNIT_TEST(ClearCachedErrorsPreservesActiveRecordsAndRebuildsRefreshQueue) {
+        TTicketParserAuthenticationOnly parser(TTicketParserSettings{});
+        auto& tokens = parser.UserTokens;
+        auto& queue = parser.RefreshQueue;
+        const auto addError = [&](const TString& key, ui64 refreshTime) -> auto& {
+            auto& record = tokens.try_emplace(key, key, PEER_NAME, REQUEST_ID).first->second;
+            record.Error = {.Message = "Authorization failed"};
+            queue.push({key, TInstant::Seconds(refreshTime)});
+            return record;
+        };
+
+        // Removing the root leaves "ready" ahead of "waiting" until the heap is rebuilt.
+        addError("pending", 1).ResponsesLeft = 1;
+        addError("ready", 5).SetToken(new NACLib::TUserToken("user", {}));
+        addError("waiting", 2).AuthorizeRequests.emplace_back();
+        addError("remove", 6).Error.Retryable = false;
+        queue.push({"missing", TInstant::Seconds(7)});
+        queue.push({"pending", TInstant::Seconds(8)});
+
+        auto result = parser.ClearCachedErrors();
+        UNIT_ASSERT_VALUES_EQUAL(result.Removed, 1);
+        UNIT_ASSERT_VALUES_EQUAL(result.Marked, 1);
+        UNIT_ASSERT(!tokens.contains("remove"));
+        UNIT_ASSERT(tokens.at("pending").PendingDelete);
+        UNIT_ASSERT_VALUES_EQUAL(tokens.at("pending").ResponsesLeft, 1);
+        UNIT_ASSERT(tokens.at("ready").IsTokenReady());
+        UNIT_ASSERT(!tokens.at("ready").PendingDelete);
+        UNIT_ASSERT_VALUES_EQUAL(tokens.at("waiting").AuthorizeRequests.size(), 1);
+        UNIT_ASSERT(!tokens.at("waiting").PendingDelete);
+        UNIT_ASSERT_VALUES_EQUAL(queue.size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(queue.top().Key, "waiting");
+
+        result = parser.ClearCachedErrors();
+        UNIT_ASSERT_VALUES_EQUAL(result.Removed, 0);
+        UNIT_ASSERT_VALUES_EQUAL(result.Marked, 0);
+        UNIT_ASSERT(tokens.at("pending").PendingDelete);
+        UNIT_ASSERT_VALUES_EQUAL(queue.size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(queue.PopValue().Key, "waiting");
+        UNIT_ASSERT_VALUES_EQUAL(queue.PopValue().Key, "ready");
+    }
+
+    struct TPendingDeleteFixture {
+        using TAccessService = NCloud::TEvAccessService;
+        using TResult = TEvTicketParser::TEvAuthorizeTicketResult;
+
+        NKikimr::TAccessServiceMock Mock;
+        THolder<TAccessService::TEvAuthenticateResponse> Response;
+        TTestActorRuntime Runtime;
+        TTicketParserAuthenticationOnly* Parser;
+        TActorId ParserId;
+        TActorId Sender;
+        const TString Ticket = "Bearer user1";
+        const TString Key = Ticket + ":";
+
+        explicit TPendingDeleteFixture(bool retrySucceeds) {
+            Runtime.Initialize(TAppPrepare().Unwrap());
+            TTicketParserSettings settings;
+            SetUseAccessService<NKikimr::TAccessServiceMock>(settings.AuthConfig);
+            settings.AuthConfig.SetUseAccessServiceTLS(false);
+            settings.AuthConfig.SetAccessServiceEndpoint("localhost:0");
+            Parser = new TTicketParserAuthenticationOnly(settings);
+            ParserId = Runtime.Register(Parser);
+            Sender = Runtime.AllocateEdgeActor();
+
+            // Run the mock synchronously, but deliver each reply only when the test is ready.
+            Mock.UnavailableTokens.insert("user1");
+            Runtime.SetEventFilter([this](TTestActorRuntimeBase&, TAutoPtr<IEventHandle>& ev) {
+                if (ev->GetTypeRewrite() != TAccessService::EvAuthenticateRequest) {
+                    return false;
+                }
+                grpc::ServerContext context;
+                Response = MakeHolder<TAccessService::TEvAuthenticateResponse>();
+                Response->Status = Mock.Authenticate(&context, &ev->Get<TAccessService::TEvAuthenticateRequest>()->Request, &Response->Response);
+                Response->Request.Reset(ev.Release());
+                return true;
+            });
+            Runtime.SendAsync(new IEventHandle(ParserId, Sender, new TEvAuthorizeTicket({
+                .Ticket = Ticket,
+                .TraceContext = {PEER_NAME, REQUEST_ID},
+            })));
+            Runtime.WaitFor("initial authentication", [&] { return bool(Response); });
+            Mock.UnavailableTokens.clear();
+            if (!retrySucceeds) {
+                Mock.InvalidTokens.insert("user1");
+            }
+            DeliverResponse();
+            auto result = Runtime.GrabEdgeEvent<TResult>(Sender);
+            UNIT_ASSERT(result->Get()->HasError());
+            UNIT_ASSERT(result->Get()->Error.Retryable);
+            UNIT_ASSERT(Response);
+            UNIT_ASSERT_VALUES_EQUAL(Response->Status.Ok(), retrySucceeds);
+            UNIT_ASSERT_VALUES_EQUAL(Mock.AuthenticateCount.load(), 2);
+
+            auto cleared = Parser->ClearCachedErrors();
+            UNIT_ASSERT_VALUES_EQUAL(cleared.Removed, 0);
+            UNIT_ASSERT_VALUES_EQUAL(cleared.Marked, 1);
+            UNIT_ASSERT(Parser->UserTokens.at(Key).PendingDelete);
+            UNIT_ASSERT_VALUES_EQUAL(Parser->UserTokens.at(Key).ResponsesLeft, 1);
+        }
+
+        void DeliverResponse() {
+            const auto provider = Response->Request->Recipient;
+            Runtime.Send(ParserId, provider, Response.Release());
+        }
+    };
+
+    Y_UNIT_TEST(PendingDeleteIgnoresSuccessfulResponse) {
+        TPendingDeleteFixture f(true);
+        f.DeliverResponse();
+        UNIT_ASSERT(!f.Parser->UserTokens.contains(f.Key));
+        UNIT_ASSERT(f.Parser->RefreshQueue.empty());
+        UNIT_ASSERT_VALUES_EQUAL(f.Mock.AuthenticateCount.load(), 2);
+    }
+
+    Y_UNIT_TEST(PendingDeleteIgnoresFailedResponse) {
+        TPendingDeleteFixture f(false);
+        f.DeliverResponse();
+        UNIT_ASSERT(!f.Parser->UserTokens.contains(f.Key));
+        UNIT_ASSERT(f.Parser->RefreshQueue.empty());
+        UNIT_ASSERT_VALUES_EQUAL(f.Mock.AuthenticateCount.load(), 2);
+    }
+
+    Y_UNIT_TEST(PendingDeleteWaitsForLastResponse) {
+        TPendingDeleteFixture f(true);
+        auto& record = f.Parser->UserTokens.at(f.Key);
+        // The mock normally has just one outstanding reply. Simulate a second provider.
+        ++record.ResponsesLeft;
+        f.DeliverResponse();
+        UNIT_ASSERT(f.Parser->UserTokens.contains(f.Key));
+        UNIT_ASSERT(record.PendingDelete);
+        UNIT_ASSERT_VALUES_EQUAL(record.ResponsesLeft, 1);
+        UNIT_ASSERT(!record.IsTokenReady());
+        UNIT_ASSERT_VALUES_EQUAL(record.Error.Message, "Service Unavailable");
+        UNIT_ASSERT(f.Parser->RefreshQueue.empty());
+
+        f.Runtime.Send(f.ParserId, f.Sender, new TEvLdapAuthProvider::TEvEnrichGroupsResponse(
+            f.Key, TEvLdapAuthProvider::EStatus::UNAVAILABLE, {.Message = "LDAP unavailable"}));
+        UNIT_ASSERT(!f.Parser->UserTokens.contains(f.Key));
+        UNIT_ASSERT(f.Parser->RefreshQueue.empty());
+    }
+
+    Y_UNIT_TEST(PendingDeleteSkipsForcedAndScheduledRefresh) {
+        TPendingDeleteFixture f(true);
+        auto& record = f.Parser->UserTokens.at(f.Key);
+        const auto refreshTime = record.RefreshTime;
+        f.Runtime.Send(f.ParserId, f.Sender, new TEvTicketParser::TEvRefreshTicket(f.Key));
+        f.Parser->RefreshQueue.push({f.Key, f.Runtime.GetCurrentTime()});
+        f.Runtime.Send(f.ParserId, f.Sender, new TEvents::TEvWakeup());
+        UNIT_ASSERT(f.Parser->RefreshQueue.empty());
+        UNIT_ASSERT_VALUES_EQUAL(record.RefreshTime, refreshTime);
+        UNIT_ASSERT_VALUES_EQUAL(record.ResponsesLeft, 1);
+        UNIT_ASSERT_VALUES_EQUAL(f.Mock.AuthenticateCount.load(), 2);
+    }
+
+    void CheckPendingDeleteReuse(bool retrySucceeds) {
+        TPendingDeleteFixture f(retrySucceeds);
+        auto& record = f.Parser->UserTokens.at(f.Key);
+        f.Runtime.AdvanceCurrentTime(TDuration::Seconds(1));
+        const auto other = f.Runtime.AllocateEdgeActor();
+        for (auto sender : {f.Sender, other}) {
+            f.Runtime.Send(f.ParserId, sender, new TEvAuthorizeTicket({
+                .Ticket = f.Ticket,
+                .TraceContext = {"192.168.0.2", "new-request"},
+            }));
+            UNIT_ASSERT(!record.PendingDelete);
+            UNIT_ASSERT(!record.Error);
+            UNIT_ASSERT_VALUES_EQUAL(record.TraceContext.PeerName, "192.168.0.2");
+            UNIT_ASSERT_VALUES_EQUAL(record.TraceContext.RequestId, "new-request");
+            UNIT_ASSERT_VALUES_EQUAL(record.AccessTime, f.Runtime.GetCurrentTime());
+            UNIT_ASSERT_VALUES_EQUAL(record.ResponsesLeft, 1);
+        }
+        UNIT_ASSERT_VALUES_EQUAL(record.AuthorizeRequests.size(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(f.Mock.AuthenticateCount.load(), 2);
+        f.DeliverResponse();
+        for (auto sender : {f.Sender, other}) {
+            auto result = f.Runtime.GrabEdgeEvent<TEvTicketParser::TEvAuthorizeTicketResult>(sender);
+            if (retrySucceeds) {
+                UNIT_ASSERT_C(!result->Get()->HasError(), result->Get()->Error);
+                UNIT_ASSERT_VALUES_EQUAL(result->Get()->Token->GetUserSID(), "user1@as");
+            } else {
+                UNIT_ASSERT(result->Get()->HasError());
+                UNIT_ASSERT(!result->Get()->Error.Retryable);
+                UNIT_ASSERT_VALUES_EQUAL(result->Get()->Error.Message, "Invalid Token");
+            }
+        }
+        UNIT_ASSERT(record.AuthorizeRequests.empty());
+        UNIT_ASSERT_VALUES_EQUAL(record.ResponsesLeft, 0);
+        UNIT_ASSERT_VALUES_EQUAL(f.Mock.AuthenticateCount.load(), 2);
+        UNIT_ASSERT_VALUES_EQUAL(f.Parser->RefreshQueue.size(), 1);
+    }
+
+    Y_UNIT_TEST(PendingDeleteReusesSuccessfulRefreshForAllWaitingClients) {
+        CheckPendingDeleteReuse(true);
+    }
+
+    Y_UNIT_TEST(PendingDeleteReusesFailedRefreshForAllWaitingClients) {
+        CheckPendingDeleteReuse(false);
     }
 
     Y_UNIT_TEST(LoginGood) {

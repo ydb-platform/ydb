@@ -370,10 +370,6 @@ public:
         return Task_->GetStageId();
     }
 
-    const NDqProto::TDqTask& GetProgramTask() const {
-        return SharedProgram_ ? *SharedProgram_ : *Task_;
-    }
-
     const ::NYql::NDqProto::TProgram& GetProgram() const {
         return GetProgramTask().GetProgram();
     }
@@ -394,30 +390,29 @@ public:
         return GetProgramTask().GetParameters();
     }
 
-    const ::google::protobuf::Map<TProtoStringType, TProtoStringType>& GetTaskParams() const {
-        return Task_->GetTaskParams();
-    }
-
-    const TString* FindTaskParam(const TString& name) const {
+    // Task-specific overrides take precedence over stage defaults in both access paths.
+    const TString* FindTaskParam(std::string_view name) const {
+        const auto& params = Task_->GetTaskParams();
+        if (auto it = params.find(name); it != params.end()) {
+            return &it->second;
+        }
         if (SharedProgram_) {
             const auto& shared = SharedProgram_->GetTaskParams();
             if (auto it = shared.find(name); it != shared.end()) {
                 return &it->second;
             }
         }
-        const auto& params = GetTaskParams();
-        auto it = params.find(name);
-        return it == params.end() ? nullptr : &it->second;
+        return nullptr;
     }
 
     void CopyTaskParamsTo(THashMap<TString, TString>& params) const {
-        for (const auto& [key, value] : GetTaskParams()) {
-            params[key] = value;
-        }
         if (SharedProgram_) {
             for (const auto& [key, value] : SharedProgram_->GetTaskParams()) {
                 params[key] = value;
             }
+        }
+        for (const auto& [key, value] : Task_->GetTaskParams()) {
+            params[key] = value;
         }
     }
 
@@ -478,6 +473,9 @@ public:
     }
 
 private:
+    const NDqProto::TDqTask& GetProgramTask() const {
+        return SharedProgram_ ? *SharedProgram_ : *Task_;
+    }
 
     // external callback to retrieve parameter value.
     TDqTaskRunnerParameterProvider ParamProvider;

@@ -110,6 +110,26 @@ void CheckResourcesReleased(TTestActorRuntime& runtime, const TCreationState& st
 } // namespace
 
 Y_UNIT_TEST_SUITE(KqpComputeActorCreation) {
+    Y_UNIT_TEST(TaskParamsOverrideStageDefaults) {
+        TEvKqpNode::TEvStartKqpTasksRequest start;
+        auto& shared = (*start.Record.MutableStagePrograms())[7];
+        (*shared.MutableTaskParams())["partition"] = "default";
+        for (bool overridePartition : {false, true}) {
+            auto* task = start.Record.AddTasks();
+            task->SetStageId(7);
+            if (overridePartition) {
+                (*task->MutableTaskParams())["partition"] = "custom";
+            }
+            auto settings = start.GetTaskSettings(*task);
+            const auto* partition = settings.FindTaskParam("partition");
+            UNIT_ASSERT(partition);
+            UNIT_ASSERT_VALUES_EQUAL(*partition, overridePartition ? "custom" : "default");
+            THashMap<TString, TString> params;
+            settings.CopyTaskParamsTo(params);
+            UNIT_ASSERT_VALUES_EQUAL(params.at("partition"), *partition);
+        }
+    }
+
     Y_UNIT_TEST(SharedProgramSurvivesStartRequest) {
         class TCaptureFactory final : public TThrowingComputeActorFactory {
         public:

@@ -35,13 +35,13 @@ void EstimateTaskResources(TTaskResourceEstimation& ret, const TTaskResourceEsti
         + ret.MkqlProgramMemoryLimit;
 }
 
-bool IsHeavyProgram(const TDqTask& task) {
-    const auto& opts = task.GetProgram().GetSettings();
+bool IsHeavyProgram(const TProgram& program) {
+    const auto& opts = program.GetSettings();
     return opts.GetHasMapJoin() || opts.GetHasStateAggregation();
 }
 
-ui64 EstimateTaskElasticMemory(const TDqTask& task, ui64 initialLimit, ui64 lightLimit, ui64 heavyLimit) {
-    const ui64 expectedLimit = IsHeavyProgram(task) ? heavyLimit : lightLimit;
+ui64 EstimateTaskElasticMemory(const TProgram& program, ui64 initialLimit, ui64 lightLimit, ui64 heavyLimit) {
+    const ui64 expectedLimit = IsHeavyProgram(program) ? heavyLimit : lightLimit;
     return expectedLimit > initialLimit ? expectedLimit - initialLimit : 0;
 }
 

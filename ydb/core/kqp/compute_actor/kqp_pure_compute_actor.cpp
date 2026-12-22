@@ -53,7 +53,7 @@ TKqpComputeActor::TKqpComputeActor(
 void TKqpComputeActor::DoBootstrap() {
     const TActorSystem* actorSystem = TlsActivationContext->ActorSystem();
 
-    if (const auto* modules = GetTask().FindTaskParam(TString(NUdfStore::NWasm::WasmUdfModulesTaskParam))) {
+    if (const auto* modules = GetTask().FindTaskParam(NUdfStore::NWasm::WasmUdfModulesTaskParam)) {
         try {
             WasmQueryCompartment_.emplace(
                 NUdfStore::NWasm::ParseWasmUdfModulesTaskParam(*modules),

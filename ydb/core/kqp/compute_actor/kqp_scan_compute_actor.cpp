@@ -280,7 +280,7 @@ void TKqpScanComputeActor::DoBootstrap() {
     YDB_LOG_DEBUG("Starting KQP scan compute actor bootstrap",
         {"logPrefix", this->LogPrefix});
 
-    if (const auto* modules = GetTask().FindTaskParam(TString(NUdfStore::NWasm::WasmUdfModulesTaskParam))) {
+    if (const auto* modules = GetTask().FindTaskParam(NUdfStore::NWasm::WasmUdfModulesTaskParam)) {
         try {
             WasmQueryCompartment_.emplace(
                 NUdfStore::NWasm::ParseWasmUdfModulesTaskParam(*modules),

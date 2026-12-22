@@ -881,8 +881,7 @@ public:
             ui64 Initial = 0;
             ui64 Elastic = 0;
         };
-        auto taskMemoryOf = [&](const NYql::NDq::TDqTaskSettings& task) {
-            const auto& program = task.GetProgramTask();
+        auto taskMemoryOf = [&](const NYql::NDqProto::TProgram& program) {
             const ui64 initialLimit = !EnableSmallComputeMemoryAllocations && IsHeavyProgram(program) ? heavyLimit : lightLimit;
             return TTaskMemory{
                 .Initial = initialLimit,
@@ -892,8 +891,8 @@ public:
 
         ui64 externalMemory = 0;
         ui64 elasticMemory = 0;
-        for (auto& dqTask : *msg.MutableTasks()) {
-            const auto taskMemory = taskMemoryOf(ev->Get()->GetTaskSettings(dqTask));
+        for (const auto& dqTask : msg.GetTasks()) {
+            const auto taskMemory = taskMemoryOf(ev->Get()->GetTaskProgram(dqTask));
             externalMemory += taskMemory.Initial;
             elasticMemory += taskMemory.Elastic;
         }
@@ -962,7 +961,7 @@ public:
             const auto taskId = dqTask.GetId();
 
             auto task = ev->Get()->GetTaskSettings(dqTask);
-            const auto taskMemory = taskMemoryOf(task);
+            const auto taskMemory = taskMemoryOf(task.GetProgram());
             const auto initialMemoryLimit = taskMemory.Initial;
 
             NComputeActor::IKqpNodeComputeActorFactory::TCreateArgs createArgs{

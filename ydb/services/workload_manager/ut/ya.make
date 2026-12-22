@@ -55,6 +55,7 @@ PEERDIR(
     ydb/core/statistics/ut_common
     ydb/core/testlib/basics
     ydb/core/tx/data_events
+    ydb/core/tx/scheme_board
     ydb/core/tx/scheme_cache
     ydb/core/tx/tx_proxy
     ydb/library/yql/providers/pq/common

@@ -1,9 +1,13 @@
 #include <ydb/core/base/appdata_fwd.h>
+#include <ydb/core/grpc_services/local_rpc/local_rpc.h>
 #include <ydb/core/kqp/common/simple/services.h>
 #include <ydb/core/kqp/runtime/scheduler/kqp_compute_scheduler_service.h>
+#include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/testlib/basics/appdata.h>
 #include <ydb/core/testlib/basics/runtime.h>
+#include <ydb/core/tx/scheme_board/events.h>
 
+#include <ydb/public/api/grpc/ydb_scripting_v1.grpc.pb.h>
 #include <ydb/services/workload_manager/actors/actors.h>
 #include <ydb/services/workload_manager/actors/resource_pool_registry.h>
 #include <ydb/services/workload_manager/service/service.h>
@@ -165,6 +169,79 @@ Y_UNIT_TEST_SUITE(KqpWorkloadServiceActors) {
         UNIT_ASSERT(created && created->Get()->Config);
         UNIT_ASSERT_VALUES_EQUAL(created->Get()->Config->TotalCpuLimitPercentPerNode, 20);
         ydb->ExecuteSchemeQuery("DROP RESOURCE POOL ordinary_pool;");
+        auto removed = runtime.GrabEdgeEvent<TEvUpdatePoolInfo>(edge, FUTURE_WAIT_TIMEOUT);
+        UNIT_ASSERT(removed && !removed->Get()->Config);
+    }
+
+    Y_UNIT_TEST_TWIN(RegistryDeletionAfterRecreation, MissedGeneration) {
+        TPortManager ports;
+        Tests::TServerSettings settings(ports.GetPort());
+        settings.SetDomainName("Root").SetUseRealThreads(false);
+        settings.FeatureFlags.SetEnableResourcePools(true);
+        *settings.AppConfig->MutableFeatureFlags() = settings.FeatureFlags;
+        Tests::TServer::TPtr server = new Tests::TServer(settings);
+        auto& runtime = *server->GetRuntime();
+        NKqp::InitRoot(server, runtime.AllocateEdgeActor());
+        auto ddl = [&](const TString& sql) {
+            using TScript = NGRpcService::TGrpcRequestOperationCall<Ydb::Scripting::ExecuteYqlRequest, Ydb::Scripting::ExecuteYqlResponse>;
+            Ydb::Scripting::ExecuteYqlRequest request;
+            request.set_script(sql);
+            auto response =
+                runtime.WaitFuture(NRpcService::DoLocalRpc<TScript>(std::move(request), "/Root", Nothing(), runtime.GetActorSystem(0)));
+            UNIT_ASSERT_VALUES_EQUAL_C(response.operation().status(), Ydb::StatusIds::SUCCESS, response.operation().DebugString());
+        };
+
+        const auto registry = runtime.GetLocalServiceId(MakeResourcePoolRegistryId(runtime.GetNodeId()));
+        const auto edge = runtime.AllocateEdgeActor();
+        auto expectLimit = [&](double limit) {
+            auto update = runtime.GrabEdgeEvent<TEvUpdatePoolInfo>(edge, FUTURE_WAIT_TIMEOUT);
+            UNIT_ASSERT(update && update->Get()->Config);
+            UNIT_ASSERT_VALUES_EQUAL(update->Get()->Config->TotalCpuLimitPercentPerNode, limit);
+        };
+        ddl("CREATE RESOURCE POOL generations WITH (TOTAL_CPU_LIMIT_PERCENT_PER_NODE=20);");
+        runtime.Send(registry, edge, new TEvSubscribeOnPoolChanges("/Root", "generations"));
+        expectLimit(20);
+
+        const TString path = "/Root/.metadata/workload_manager/pools/generations";
+        auto forPool = [&](const auto& ev) {
+            return ev->Recipient == registry && ev->Get()->Path == path;
+        };
+        NActors::TBlockEvents<TSchemeBoardEvents::TEvNotifyDelete> deletes(runtime, forPool);
+        NActors::TBlockEvents<TSchemeBoardEvents::TEvNotifyUpdate> updates(runtime, forPool);
+        ddl("DROP RESOURCE POOL generations;");
+        runtime.WaitFor("first deletion", [&] {
+            return !deletes.empty();
+        }, FUTURE_WAIT_TIMEOUT);
+        ddl("CREATE RESOURCE POOL generations WITH (TOTAL_CPU_LIMIT_PERCENT_PER_NODE=30);");
+        runtime.WaitFor("new generation", [&] {
+            return !updates.empty();
+        }, FUTURE_WAIT_TIMEOUT);
+        const auto watcher = updates.front()->Sender;
+        const auto pathId = updates.front()->Get()->PathId;
+        UNIT_ASSERT(pathId);
+        UNIT_ASSERT(deletes.front()->Get()->PathId.LocalPathId < pathId.LocalPathId);
+
+        if (MissedGeneration) {
+            // Simulate reconnecting after DROP, CREATE and DROP. Only the final deletion arrives.
+            deletes.clear();
+        } else {
+            updates.Stop().Unblock();
+            expectLimit(30);
+            // The old deletion must be ignored. A different owner must trigger a fresh lookup
+            // without notifying the subscriber that the pool has been removed.
+            deletes.Stop().Unblock();
+            const TPathId foreignId(pathId.OwnerId + 1, pathId.LocalPathId);
+            runtime.Send(registry, watcher, new TSchemeBoardEvents::TEvNotifyDelete(path, foreignId, true));
+            expectLimit(30);
+        }
+        ddl("DROP RESOURCE POOL generations;");
+        if (MissedGeneration) {
+            runtime.WaitFor("final deletion", [&] {
+                return !deletes.empty();
+            }, FUTURE_WAIT_TIMEOUT);
+            UNIT_ASSERT_VALUES_EQUAL(deletes.front()->Get()->PathId, pathId);
+            deletes.Stop().Unblock();
+        }
         auto removed = runtime.GrabEdgeEvent<TEvUpdatePoolInfo>(edge, FUTURE_WAIT_TIMEOUT);
         UNIT_ASSERT(removed && !removed->Get()->Config);
     }

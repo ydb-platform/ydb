@@ -62,9 +62,7 @@ private:
         auto [db, inserted] = Databases.try_emplace(databaseId);
         auto& state = db->second;
         if (inserted) {
-            state.WatchKey = ++NextKey;
-            DatabaseByKey.emplace(state.WatchKey, databaseId);
-            Resolve(databaseId);
+            SubscribeDatabase(databaseId, state);
         }
         auto [pool, added] = state.Pools.try_emplace(poolId);
         if (added && state.SchemeShardId) {
@@ -94,6 +92,18 @@ private:
         for (const auto& subscriber : pool.Subscribers) {
             Send(subscriber, new TEvUpdatePoolInfo(databaseId, poolId, pool.Config, std::nullopt));
         }
+    }
+
+    void SubscribeDatabase(const TString& databaseId, TDatabase& state) {
+        state.WatchKey = ++NextKey;
+        DatabaseByKey.emplace(state.WatchKey, databaseId);
+        Resolve(databaseId);
+    }
+
+    // Copy the id before removing the watcher that owns it.
+    void ResubscribeDatabase(TString databaseId, TDatabase& state) {
+        UnsubscribeDatabase(state);
+        SubscribeDatabase(databaseId, state);
     }
 
     void Resolve(const TString& databaseId) {
@@ -134,7 +144,6 @@ private:
         }
         if (msg.DatabaseId != databaseId) {
             StopWatching(databaseId, state);
-            DatabaseByKey.erase(state.WatchKey);
             Databases.erase(databaseId);
             return;
         }
@@ -189,8 +198,17 @@ private:
         const auto& [databaseId, poolId] = it->second;
         auto& state = Databases.at(databaseId);
         auto& pool = state.Pools.at(poolId);
-        if (ev->Get()->PathId && pool.PathId && ev->Get()->PathId != pool.PathId) {
-            return;
+        const auto& pathId = ev->Get()->PathId;
+        if (pathId && pool.PathId) {
+            if (pathId.OwnerId != pool.PathId.OwnerId) {
+                // Local path ids are only comparable within the same SchemeShard.
+                ResubscribeDatabase(databaseId, state);
+                return;
+            }
+            // A name subscription may miss an entire pool generation during a disconnect.
+            if (pathId.LocalPathId < pool.PathId.LocalPathId) {
+                return;
+            }
         }
         pool.Config.reset();
         Notify(databaseId, poolId, pool);
@@ -203,8 +221,7 @@ private:
             Send(pool.Watcher, new TEvents::TEvPoison);
             state.Pools.erase(poolId);
             if (state.Pools.empty()) {
-                StopWatching(databaseId, state);
-                DatabaseByKey.erase(state.WatchKey);
+                UnsubscribeDatabase(state);
                 Databases.erase(databaseId);
             }
             Watchers.erase(it);
@@ -216,23 +233,33 @@ private:
         if (it == DatabaseByKey.end()) {
             return;
         }
-        auto& state = Databases.at(it->second);
-        StopWatching(it->second, state);
-        Databases.erase(it->second);
-        DatabaseByKey.erase(it);
+        const TString databaseId = it->second;
+        StopWatching(databaseId, Databases.at(databaseId));
+        Databases.erase(databaseId);
     }
 
-    void StopWatching(const TString& databaseId, TDatabase& state) {
+    void UnsubscribeDatabase(TDatabase& state) {
+        DatabaseByKey.erase(state.WatchKey);
         if (state.SchemeShardId) {
             Send(MakeSchemeCacheID(), new TEvTxProxySchemeCache::TEvWatchRemove(state.WatchKey));
+            state.SchemeShardId = 0;
         }
         for (auto& [poolId, pool] : state.Pools) {
-            pool.Config.reset();
-            Notify(databaseId, poolId, pool);
             if (pool.Watcher) {
                 Watchers.erase(pool.Watcher);
                 Send(pool.Watcher, new TEvents::TEvPoison);
+                pool.Watcher = {};
             }
+            pool.PathId = {};
+            pool.Config.reset();
+            pool.Deleted = false;
+        }
+    }
+
+    void StopWatching(const TString& databaseId, TDatabase& state) {
+        UnsubscribeDatabase(state);
+        for (const auto& [poolId, pool] : state.Pools) {
+            Notify(databaseId, poolId, pool);
         }
     }
 

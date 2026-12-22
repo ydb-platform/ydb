@@ -174,6 +174,7 @@ ydb/public/sdk/cpp/tests/integration/bulk_upsert BulkUpsert.RetryOverheadOnHappy
 ydb/public/sdk/cpp/tests/integration/sessions_pool YdbSdkSessionsPool.PeriodicTask/0
 ydb/public/sdk/cpp/tests/integration/sessions_pool YdbSdkSessionsPool.PeriodicTask/1
 ydb/public/tools/local_ydb/ut test_local_ydb.py.test_actor_system_config_changes_after_restart
+ydb/services/config/ut ConfigGRPCServiceReplaceRaces.RefusedConcurrentReplacementKeepsOngoingOne
 ydb/services/config/ut ConfigGRPCServiceReplaceRaces.ValidationTimeoutAfterLateTimerOfFinishedReplacement
 ydb/services/config/ut ConfigGRPCServiceReplaceRaces.ValidationTimeoutSurvivesTimerOfFinishedReplacement
 ydb/services/config/ut unittest.sole chunk

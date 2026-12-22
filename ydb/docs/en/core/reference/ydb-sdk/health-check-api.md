@@ -431,19 +431,17 @@ The number of cores is calculated by dividing the quota by the period $(quota / 
 
 ### NODE_UPTIME
 
-A node can reconnect after a process restart or after a loss of connectivity while the process keeps running. These messages do not by themselves confirm a process restart.
-
 #### Frequent node reconnections
 
-**Description:** The number of recorded reconnections for a node has reached the `YELLOW` threshold. By default, this is 10 reconnections within the last hour.
+**Description:** The number of node reconnections has reached the threshold. By default, this is set to 10 reconnections per hour.
 
-**Actions:** Use `issue_log.location` to identify the node. Check its uptime and logs for process restarts, connection losses, and network errors around the time of the issue. If there was no restart, investigate connectivity between cluster nodes; [Interconnect Overview](../ydb-ui/interconnect-overview.md) shows connection availability and the last recorded error.
+**Actions:** Check the logs to determine the reasons for the process restarts or connection losses.
 
 #### Node is reconnecting too often
 
-**Description:** The number of recorded reconnections for a node has reached the `ORANGE` threshold. By default, this is 30 reconnections within the last hour.
+**Description:** The number of node reconnections has reached the threshold. By default, this is set to 30 reconnections per hour.
 
-**Actions:** Use `issue_log.location` to identify the node. Check its uptime and logs for process restarts, connection losses, and network errors around the time of the issue. If there was no restart, investigate connectivity between cluster nodes; [Interconnect Overview](../ydb-ui/interconnect-overview.md) shows connection availability and the last recorded error.
+**Actions:** Check the logs to determine the reasons for the process restarts or connection losses.
 
 ### NODES_TIME_DIFFERENCE
 

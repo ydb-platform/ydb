@@ -3799,7 +3799,7 @@ Y_UNIT_TEST_SUITE(KqpOlap) {
                                 Cerr.Flush();
                                 for (auto&& i : csController->GetShardActualIds()) {
                                     runtime->Send(MakePipePerNodeCacheID(false), NActors::TActorId(),
-                                        NActors::NewEvent<TEvPipeCache::TEvForward>(new TEvents::TEvPoisonPill(), i, false));
+                                        new TEvPipeCache::TEvForward(new TEvents::TEvPoisonPill(), i, false));
                                 }
                             } else {
                                 prevIsFinished = msg->Finished;

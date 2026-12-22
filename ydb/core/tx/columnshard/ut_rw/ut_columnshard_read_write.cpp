@@ -3062,7 +3062,7 @@ Y_UNIT_TEST_SUITE(TColumnShardTestReadWrite) {
             UNIT_ASSERT_VALUES_EQUAL(reader.GetRecordsCount(), 10);
         };
         read();
-        t.Runtime.Send(shardId, t.Sender, NActors::NewEvent<NOlap::NBackground::TEvExecuteGeneralLocalTransaction>(std::move(compactTx)));
+        t.Runtime.Send(shardId, t.Sender, new NOlap::NBackground::TEvExecuteGeneralLocalTransaction(std::move(compactTx)));
         UNIT_ASSERT_VALUES_EQUAL(t.WaitResult(), TForcedCompactionTest::TResult::OK);
         UNIT_ASSERT(visiblePortions(scanSnapshot) == inputs);
         t.Reboot();
@@ -4848,7 +4848,7 @@ Y_UNIT_TEST_SUITE(TColumnShardTestReadWrite) {
             auto& consumer = portions[pathId].UpsertConsumer(NOlap::NGeneralCache::TPortionsMetadataCachePolicy::EConsumer::FETCH_ON_LOAD);
             consumer.AddPortion(portionToDrop);
             consumer.AddPortion(portionToKeep);
-            t.Runtime.Send(shard->SelfId(), t.Sender, NActors::NewEvent<TEvPrivate::TEvAskTabletDataAccessors>(std::move(portions), probe));
+            t.Runtime.Send(shard->SelfId(), t.Sender, new TEvPrivate::TEvAskTabletDataAccessors(std::move(portions), probe));
             t.Runtime.WaitFor("portion metadata fetched", [&] {
                 return probe->Result.has_value();
             }, TDuration::Seconds(10));
@@ -4866,9 +4866,9 @@ Y_UNIT_TEST_SUITE(TColumnShardTestReadWrite) {
             return ev->Get()->TabletID == TTestTxConfig::TxTablet0;
         });
         t.Runtime.Send(shard->SelfId(), t.Sender,
-            NActors::NewEvent<NOlap::NBackground::TEvExecuteGeneralLocalTransaction>(std::make_unique<TTxRunOnComplete>([&](const TActorContext& ctx) {
+            new NOlap::NBackground::TEvExecuteGeneralLocalTransaction(std::make_unique<TTxRunOnComplete>([&](const TActorContext& ctx) {
                 cleanup->Start(*shard);
-                auto event = NActors::MakeEventUnique<TEvPrivate::TEvWriteIndex>(cleanup, false);
+                auto event = std::make_unique<TEvPrivate::TEvWriteIndex>(cleanup, false);
                 event->SetPutStatus(NKikimrProto::OK);
                 ctx.Send(shard->SelfId(), event.release());
             })));

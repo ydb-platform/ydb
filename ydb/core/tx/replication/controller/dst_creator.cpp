@@ -683,7 +683,7 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
             }
 
             DstPathId = TPathId(record.GetPathOwnerId(), record.GetPathId());
-            if (!IsOwnedByThisReplication(DstPathId, desc.GetTable())) {
+            if (!IsOwnedByThisReplication(desc.GetTable())) {
                 return Error(NKikimrScheme::StatusPreconditionFailed, TStringBuilder()
                     << "`" << DstPath << "` is owned by another replication");
             }
@@ -820,26 +820,14 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
         return true;
     }
 
-    bool IsCreatedAfterReplication(const TPathId& tablePathId) const {
-        return tablePathId.OwnerId == PathId.OwnerId && tablePathId.LocalPathId > PathId.LocalPathId;
-    }
-
-    bool IsOwnedByThisReplication(const TPathId& tablePathId,
-            const NKikimrSchemeOp::TTableDescription& table) const
-    {
+    bool IsOwnedByThisReplication(const NKikimrSchemeOp::TTableDescription& table) const {
         const auto& config = table.GetReplicationConfig();
-        if (StrictOwnership && Kind == TReplication::ETargetKind::Table) {
-            // Schema sync creates and never adopts: only a table carrying this replication's mark is ours.
+        if (RequireOwnMark && Kind == TReplication::ETargetKind::Table) {
+            // Schema sync and GLOBAL initial scans create and never adopt: only a table carrying this replication's mark is ours.
             return HasOwnMark(table);
         }
-        if (config.HasOwnerPathId()) {
-            return TPathId::FromProto(config.GetOwnerPathId()) == PathId;
-        }
-        if (InitialScan && Consistency == EConsistencyLevel::Global) {
-            return IsCreatedAfterReplication(tablePathId);
-        }
         // Tables without an owner keep the legacy behavior.
-        return true;
+        return !config.HasOwnerPathId() || TPathId::FromProto(config.GetOwnerPathId()) == PathId;
     }
 
     // A destination bootstrapped by SWITCHOVER is an ordinary writable table until the controller
@@ -1192,9 +1180,7 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
             return;
         }
 
-        if (Kind == TReplication::ETargetKind::IndexTable
-            && !IsOwnedByThisReplication(ev->Get()->PathId, desc.GetPathDescription().GetTable()))
-        {
+        if (Kind == TReplication::ETargetKind::IndexTable && !IsOwnedByThisReplication(desc.GetPathDescription().GetTable())) {
             return Error(NKikimrScheme::StatusPreconditionFailed, "Index table is not owned by this replication");
         }
         DstPathId = ev->Get()->PathId;
@@ -1206,7 +1192,7 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
 
     // An unmarked impl table (built by an index build) is ours only when its table is.
     bool NeedsIndexParentCheck(const NKikimrSchemeOp::TTableDescription& table) const {
-        return StrictOwnership && Kind == TReplication::ETargetKind::IndexTable
+        return RequireOwnMark && Kind == TReplication::ETargetKind::IndexTable
             && !table.GetReplicationConfig().HasOwnerPathId();
     }
 
@@ -1461,6 +1447,7 @@ public:
         , LogPrefix(CreateActorLogPrefix("DstCreator", ReplicationId, TargetId))
         , Database(settings.Database)
         , StrictOwnership(settings.StrictOwnership)
+        , RequireOwnMark(StrictOwnership || (InitialScan && Consistency == EConsistencyLevel::Global))
         , ProbeOnly(settings.ProbeOnly)
         , IndexTargets(settings.IndexTargets)
     {
@@ -1476,7 +1463,7 @@ public:
             return Error(NKikimrScheme::StatusNotAvailable, "Destination create stopped by DONE");
         }
 
-        AssignOwner = StrictOwnership || AppData()->FeatureFlags.GetEnableAsyncReplicationTableOwnership();
+        AssignOwner = RequireOwnMark || AppData()->FeatureFlags.GetEnableAsyncReplicationTableOwnership();
         // An index implementation table inherits the base table's settings at the time its index is created.
         RestoreBloomPrefixes = Kind == TReplication::ETargetKind::Table
             && !AppData()->FeatureFlags.GetEnableLocalIndexAsSchemeObject();
@@ -1594,6 +1581,7 @@ private:
     bool NeedToCheck = false;
     bool AssignOwner = false;
     const bool StrictOwnership;
+    const bool RequireOwnMark;
     const bool ProbeOnly;
     const std::optional<THashSet<TString>> IndexTargets;
     bool RestoreBloomPrefixes = false;

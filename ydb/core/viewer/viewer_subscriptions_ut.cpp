@@ -167,7 +167,7 @@ Y_UNIT_TEST_SUITE(ViewerSubscriptions) {
             "MakeWhiteboardRequest must record the target node in SubscriptionNodeIds for each subscribed request");
 
         collector.Armed = true;
-        runtime.Send(IEventHandle::Create(wbActor, TActorId(), new TEvents::TEvPoison()));
+        runtime.Send(new IEventHandle(wbActor, TActorId(), new TEvents::TEvPoison()));
         runtime.SimulateSleep(TDuration::Seconds(1));
 
         // PassAway sorts+dedups SubscriptionNodeIds, so exactly one unsubscribe
@@ -211,7 +211,7 @@ Y_UNIT_TEST_SUITE(ViewerSubscriptions) {
             "MakeViewerRequest must record the target node in SubscriptionNodeIds");
 
         collector.Armed = true;
-        runtime.Send(IEventHandle::Create(vActor, TActorId(), new TEvents::TEvPoison()));
+        runtime.Send(new IEventHandle(vActor, TActorId(), new TEvents::TEvPoison()));
         runtime.SimulateSleep(TDuration::Seconds(1));
 
         UNIT_ASSERT_VALUES_EQUAL_C(collector.CountForNode(remoteNodeId, remoteProxy), 1u,

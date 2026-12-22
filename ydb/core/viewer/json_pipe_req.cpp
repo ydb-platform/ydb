@@ -326,7 +326,7 @@ void TViewerPipeClient::SendRequest(TActorId recipient, IEventBase* ev, ui32 fla
 }
 
 void TViewerPipeClient::SendRequestToPipe(TActorId pipe, IEventBase* ev, ui64 cookie, NWilson::TTraceId traceId) {
-    std::unique_ptr<IEventHandle> event = IEventHandle::CreateUnique(pipe, SelfId(), ev, 0 /*flags*/, cookie, nullptr /*forwardOnNondelivery*/, std::move(traceId));
+    std::unique_ptr<IEventHandle> event = std::make_unique<IEventHandle>(pipe, SelfId(), ev, 0 /*flags*/, cookie, nullptr /*forwardOnNondelivery*/, std::move(traceId));
     event->Rewrite(TEvTabletPipe::EvSend, pipe);
     SendEvent(std::move(event));
 }
@@ -1027,7 +1027,7 @@ TViewerPipeClient::TRequestResponse<TEvTxProxySchemeCache::TEvNavigateKeySetResu
 }
 
 void TViewerPipeClient::RequestTxProxyDescribe(const TString& path, const NKikimrSchemeOp::TDescribeOptions& options) {
-    auto request = MakeHolder<TEvTxUserProxy::TEvNavigate>();
+    THolder<TEvTxUserProxy::TEvNavigate> request(new TEvTxUserProxy::TEvNavigate());
     request->Record.MutableDescribePath()->SetPath(path);
     request->Record.MutableDescribePath()->MutableOptions()->CopyFrom(options);
     if (Event && !Event->Get()->UserToken.empty()) {

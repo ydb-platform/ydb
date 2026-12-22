@@ -334,7 +334,7 @@ Y_UNIT_TEST_SUITE(Viewer) {
             request->Record.SetMergeFields("NodeId,PDiskId");
         }
         const TActorId sender = runtime.AllocateEdgeActor();
-        runtime.Send(IEventHandle::Create(MakeViewerID(0), sender, request.Release()));
+        runtime.Send(new IEventHandle(MakeViewerID(0), sender, request.Release()));
         TAutoPtr<IEventHandle> handle;
         const auto* response = runtime.GrabEdgeEvent<TEvViewer::TEvViewerResponse>(handle);
 
@@ -1650,7 +1650,7 @@ Y_UNIT_TEST_SUITE(Viewer) {
                     pending.set_copy_bytes_per_second(0);
                 }
             }
-            runtime.Send(IEventHandle::Create(ev->Sender, ev->GetRecipientRewrite(), result.release(), 0, ev->Cookie));
+            runtime.Send(new IEventHandle(ev->Sender, ev->GetRecipientRewrite(), result.release(), 0, ev->Cookie));
             return TTestActorRuntime::EEventAction::DROP;
         });
 
@@ -1920,7 +1920,7 @@ Y_UNIT_TEST_SUITE(Viewer) {
                     }
                 }
             }
-            runtime.Send(IEventHandle::Create(ev->Sender, ev->GetRecipientRewrite(), result.release(), 0, ev->Cookie));
+            runtime.Send(new IEventHandle(ev->Sender, ev->GetRecipientRewrite(), result.release(), 0, ev->Cookie));
             return TTestActorRuntime::EEventAction::DROP;
         });
         const auto sender = runtime.AllocateEdgeActor();
@@ -2484,7 +2484,7 @@ Y_UNIT_TEST_SUITE(Viewer) {
                             }
                         }
                     }
-                    runtime.Send(IEventHandle::Create(ev->Sender, ev->Recipient, response.release(), 0, ev->Cookie),
+                    runtime.Send(new IEventHandle(ev->Sender, ev->Recipient, response.release(), 0, ev->Cookie),
                         ev->Sender.NodeId() - firstNodeId);
                     return TTestActorRuntime::EEventAction::DROP;
                 }
@@ -2538,7 +2538,7 @@ Y_UNIT_TEST_SUITE(Viewer) {
                         state->SetPeerName(TStringBuilder() << "node" << nodeIndex << ':' << 19001 + nodeIndex);
                         state->SetConnected(true);
                     }
-                    runtime.Send(IEventHandle::Create(ev->Sender, ev->Recipient, response.release(), 0, ev->Cookie),
+                    runtime.Send(new IEventHandle(ev->Sender, ev->Recipient, response.release(), 0, ev->Cookie),
                         ev->Sender.NodeId() - firstNodeId);
                     return TTestActorRuntime::EEventAction::DROP;
                 }
@@ -2551,7 +2551,7 @@ Y_UNIT_TEST_SUITE(Viewer) {
                             && !options.SilentNodeIndexes.contains(ev->Recipient.NodeId() - firstNodeId)) {
                         auto response = std::make_unique<TEvWhiteboard::TEvSystemStateResponse>();
                         addSystemState(response->Record, ev->Recipient.NodeId());
-                        runtime.Send(IEventHandle::Create(ev->Sender, ev->Recipient, response.release(), 0, ev->Cookie),
+                        runtime.Send(new IEventHandle(ev->Sender, ev->Recipient, response.release(), 0, ev->Cookie),
                             ev->Sender.NodeId() - firstNodeId);
                     }
                     return TTestActorRuntime::EEventAction::DROP;
@@ -2574,7 +2574,7 @@ Y_UNIT_TEST_SUITE(Viewer) {
                             response->Record.MutableLocationResponded()->AddNodeId(nodeId);
                             addSystemState(*system, nodeId);
                         }
-                        runtime.Send(IEventHandle::Create(ev->Sender, ev->Recipient, response.release(), 0, ev->Cookie),
+                        runtime.Send(new IEventHandle(ev->Sender, ev->Recipient, response.release(), 0, ev->Cookie),
                             ev->Sender.NodeId() - firstNodeId);
                     }
                     return TTestActorRuntime::EEventAction::DROP;
@@ -3851,7 +3851,7 @@ Y_UNIT_TEST_SUITE(Viewer) {
         for (ui32 index = 0; index < 2; ++index) {
             request->Record.MutableLocation()->AddNodeId(runtime.GetNodeId(index));
         }
-        runtime.Send(IEventHandle::Create(MakeViewerID(0), sender, request.Release()));
+        runtime.Send(new IEventHandle(MakeViewerID(0), sender, request.Release()));
         TAutoPtr<IEventHandle> handle;
         auto* result = runtime.GrabEdgeEvent<TEvViewer::TEvViewerResponse>(handle);
         const auto& disks = result->Record.GetPDiskResponse().GetDDiskStateInfo();
@@ -4406,7 +4406,7 @@ Y_UNIT_TEST_SUITE(Viewer) {
             auto* channel = tablet->add_channels();
             channel->set_data_size(bytes);
             channel->set_count(1);
-            runtime.Send(IEventHandle::Create(disk->Sender, scan, response.release(), 0, disk->Cookie));
+            runtime.Send(new IEventHandle(disk->Sender, scan, response.release(), 0, disk->Cookie));
         };
         if (timeOut) {
             if (scenario == EStorageStatsScenario::TimeoutAfterBatch) {
@@ -6741,7 +6741,7 @@ Y_UNIT_TEST_SUITE(Viewer) {
                     if (!latePoolsReply) {
                         auto reply = std::make_unique<NSysView::TEvSysView::TEvGetStoragePoolsResponse>();
                         reply->Record.CopyFrom(ev->Get<NSysView::TEvSysView::TEvGetStoragePoolsResponse>()->Record);
-                        latePoolsReply.Reset(IEventHandle::Create(poolsRequester, ev->Sender, reply.release()));
+                        latePoolsReply.Reset(new IEventHandle(poolsRequester, ev->Sender, reply.release()));
                     }
                     return TTestActorRuntime::EEventAction::DROP;
                 }
@@ -9501,7 +9501,7 @@ Y_UNIT_TEST_SUITE(Viewer) {
                 // Reproduce issue #43676: TEvUndelivered for EvSubscribeForCancel was
                 // mishandled as a whiteboard node failure while DataRequests > 0, causing
                 // ReplyAndPassAway and then Cancelled to each call PassAway().
-                runtime.Send(IEventHandle::Create(
+                runtime.Send(new IEventHandle(
                     ev->Sender,
                     ev->Recipient,
                     new TEvents::TEvUndelivered(

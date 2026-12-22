@@ -2621,16 +2621,16 @@ Y_UNIT_TEST_SUITE(TBlobStorageWardenTest) {
         };
 
         for (const auto& subscriber : {cancelled, dead, live}) {
-            runtime.Send(new IEventHandle(warden, subscriber, new TEvNodeWardenQueryStorageConfig(true)), 1);
+            runtime.Send(IEventHandle::Create(warden, subscriber, NActors::NewEvent<TEvNodeWardenQueryStorageConfig>(true)), 1);
         }
-        runtime.Send(new IEventHandle(TEvents::TSystem::Unsubscribe, 0, warden, cancelled, nullptr, 0), 1);
+        runtime.Send(IEventHandle::Create(TEvents::TSystem::Unsubscribe, 0, warden, cancelled, nullptr, 0), 1);
         runtime.Sim([&] { return runtime.HasImmediateEvents(); });
 
         auto updateConfig = [&](ui64 generation, std::set<TActorId> waiting) {
             auto config = std::make_shared<NKikimrBlobStorage::TStorageConfig>();
             config->SetGeneration(generation);
-            runtime.Send(new IEventHandle(warden, configSender,
-                new TEvNodeWardenStorageConfig(std::move(config), false, std::make_shared<TBridgeInfo>())), 1);
+            runtime.Send(IEventHandle::Create(warden, configSender,
+                NActors::NewEvent<TEvNodeWardenStorageConfig>(std::move(config), false, std::make_shared<TBridgeInfo>())), 1);
 
             waiting.insert(configSender);
             while (!waiting.empty()) {

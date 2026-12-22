@@ -1,0 +1,43 @@
+syntax = "proto3";
+option cc_enable_arenas = true;
+
+package NKikimrReplicationSchemeEvents;
+
+import "ydb/core/protos/flat_scheme_op.proto";
+
+message TEntityRef {
+    string Path = 1;
+    uint64 PathOwnerId = 2;
+    uint64 LocalPathId = 3;
+}
+
+message TEventVersion {
+    uint64 TxId = 1;
+    uint64 PlanStep = 2;
+    uint64 ObjectVersion = 3;
+}
+
+message TResourcePoolUpserted {
+    NKikimrSchemeOp.TResourcePoolDescription Description = 1;
+}
+
+message TResourcePoolDropped {
+}
+
+message TEvent {
+    uint64 SeqNo = 1;
+    TEntityRef Entity = 2;
+    TEventVersion Version = 3;
+    uint64 CreatedAtUs = 4;
+    string Owner = 5;
+    bytes ACL = 6;
+
+    oneof Payload {
+        TResourcePoolUpserted ResourcePoolUpserted = 100;
+        TResourcePoolDropped ResourcePoolDropped = 101;
+    }
+}
+
+message TEventBatch {
+    repeated TEvent Events = 1;
+}

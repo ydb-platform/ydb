@@ -2808,6 +2808,48 @@ message TImmediateControlsConfig {
             DefaultValue: 16 }];
     }
     optional TViewerControls ViewerControls = 24;
+
+    message TReplicationControls {
+        message TSchemeEventsControls {
+            optional uint64 Enabled = 1 [(ControlOptions) = {
+                Description: "Enables processing of scheme events; when disabled, events stay in the SchemeShard tx event log",
+                MinValue: 0,
+                MaxValue: 1,
+                DefaultValue: 1 }];
+            optional uint64 ReadBatchSize = 2 [(ControlOptions) = {
+                Description: "Max tx events requested from SchemeShard at once",
+                MinValue: 1,
+                MaxValue: 10000,
+                DefaultValue: 1000 }];
+            optional uint64 HandlerTimeoutMs = 3 [(ControlOptions) = {
+                Description: "Time given to one attempt of a scheme event handler",
+                MinValue: 1,
+                MaxValue: 600000,
+                DefaultValue: 10000 }];
+            optional uint64 HandlerAttempts = 4 [(ControlOptions) = {
+                Description: "Attempts of a scheme event handler before the event is reported as failed",
+                MinValue: 1,
+                MaxValue: 100,
+                DefaultValue: 3 }];
+            optional uint64 PublishTimeoutMs = 5 [(ControlOptions) = {
+                Description: "Time given to one attempt to write scheme events to the topic",
+                MinValue: 1,
+                MaxValue: 600000,
+                DefaultValue: 30000 }];
+            optional uint64 RetryInitialDelayMs = 6 [(ControlOptions) = {
+                Description: "Delay before the first retry of a failed step",
+                MinValue: 1,
+                MaxValue: 60000,
+                DefaultValue: 100 }];
+            optional uint64 RetryMaxDelayMs = 7 [(ControlOptions) = {
+                Description: "Longest delay between retries while a step keeps failing, plus up to 25% of jitter",
+                MinValue: 1,
+                MaxValue: 600000,
+                DefaultValue: 30000 }];
+        }
+        optional TSchemeEventsControls SchemeEvents = 1;
+    }
+    optional TReplicationControls ReplicationControls = 25;
 };
 
 message TMeteringConfig {

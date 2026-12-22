@@ -736,6 +736,62 @@ Y_UNIT_TEST_SUITE(TStateStorageProxyLookup) {
         UNIT_ASSERT_VALUES_EQUAL(f.ReplyLeader, f.Leader);
     }
 
+    Y_UNIT_TEST(InvalidRepliesLeaveReplicaPending) {
+        TLookupFixture f;
+        f.Empty(0);
+        f.Empty(1);
+        f.Empty(2, NKikimrProto::TIMEOUT);
+        auto missingStatus = MakeHolder<TEvStateStorage::TEvReplicaInfo>();
+        missingStatus->Record.SetTabletID(f.TabletId);
+        f.Reply(2, std::move(missingStatus));
+        auto unpaired = MakeHolder<TEvStateStorage::TEvReplicaInfo>(f.TabletId, NKikimrProto::ERROR, 0, 0);
+        ActorIdToProto(f.Leader, unpaired->Record.AddFollower());
+        f.Reply(2, std::move(unpaired));
+        f.Reply(2, MakeHolder<TEvStateStorage::TEvReplicaInfo>(f.TabletId + 1, NKikimrProto::ERROR, 0, 0));
+        const auto cookie = f.ReplicaCookies[2];
+        f.ReplicaCookies[2] = f.Replicas.size();
+        f.Empty(2);
+        f.ReplicaCookies[2] = cookie;
+        f.ExpectPending();
+        f.Empty(2);
+        f.ExpectReply(NKikimrProto::NODATA);
+    }
+
+    Y_UNIT_TEST(InvalidLateRepliesDoNotSupplySignatures) {
+        TLookupFixture f(TEvStateStorage::TProxyOptions::SigAsync);
+        f.Empty(0);
+        f.Empty(1);
+        f.Empty(2);
+        f.ExpectReply(NKikimrProto::NODATA);
+        f.Empty(3);
+        const auto cookie = f.ReplicaCookies[4];
+        f.ReplicaCookies[4] = Max<ui64>();
+        f.Empty(4);
+        f.ReplicaCookies[4] = cookie;
+        f.Empty(4, NKikimrProto::TIMEOUT);
+        f.Elapse();
+        UNIT_ASSERT_VALUES_EQUAL(f.SignatureUpdateCount, 0);
+        f.Empty(4);
+        f.Elapse();
+        UNIT_ASSERT_VALUES_EQUAL(f.SignatureUpdateCount, 1);
+        UNIT_ASSERT_VALUES_EQUAL(f.Signatures.GetReplicaSignature(f.Replicas[4]), 5);
+    }
+
+    Y_UNIT_TEST(ConflictingLeaderTabletDoesNotCompleteQuorum) {
+        TLookupFixture f;
+        auto reply = [&](ui32 index, const TActorId& tablet) {
+            f.Reply(index, MakeHolder<TEvStateStorage::TEvReplicaInfo>(
+                f.TabletId, f.Leader, tablet, 100, 0, false, 0, 0, 0));
+        };
+        reply(0, f.Edge);
+        reply(1, f.Edge);
+        reply(2, f.OtherLeader);
+        f.ExpectPending();
+        reply(2, f.Edge);
+        f.ExpectReply(NKikimrProto::OK);
+        UNIT_ASSERT_VALUES_EQUAL(f.ReplyLeader, f.Leader);
+    }
+
     Y_UNIT_TEST(DuplicateEmptyReplyDoesNotCountTwice) {
         TLookupFixture f;
         f.Empty(0);

@@ -251,16 +251,29 @@ class TStateStorageProxyRequest : public TActor<TStateStorageProxyRequest> {
         return true;
     }
 
-    void MergeReply(TActorId &sender, TEvStateStorage::TEvReplicaInfo *ev) {
+    bool ValidateReply(TActorId &sender, TEvStateStorage::TEvReplicaInfo *ev) {
         const auto &record = ev->Record;
-        const NKikimrProto::EReplyStatus status = record.GetStatus();
-        const ui64 cookie = record.GetCookie();
-
-        if (!CheckConfigVersion(sender, ev)) {
-            return;
+        const auto status = record.GetStatus();
+        // An unusable reply is neither a vote for an empty tablet nor a signature.
+        // Leave this replica pending so a later valid reply can still count.
+        if (!record.HasCookie() || record.GetCookie() >= Replicas || record.GetTabletID() != TabletID ||
+                !record.HasStatus() ||
+                (status != NKikimrProto::OK && status != NKikimrProto::ERROR && status != NKikimrProto::NODATA) ||
+                (!record.FollowerInfoSize() && record.FollowerSize() != record.FollowerTabletSize())) {
+            YDB_LOG_ERROR("StateStorageProxy ignored invalid replica reply",
+                {"sender", sender}, {"tabletId", TabletID}, {"cookie", record.GetCookie()}, {"status", (ui32)status});
+            return false;
         }
+        return CheckConfigVersion(sender, ev);
+    }
 
-        Y_ABORT_UNLESS(cookie < Replicas);
+    bool MergeReply(TActorId &sender, TEvStateStorage::TEvReplicaInfo *ev) {
+        if (!ValidateReply(sender, ev)) {
+            return false;
+        }
+        const auto &record = ev->Record;
+        const auto status = record.GetStatus();
+        const ui64 cookie = record.GetCookie();
         auto replicaId = ReplicaSelection->SelectedReplicas[cookie];
 
         if (Signature.HasReplicaSignature(replicaId)) {
@@ -269,13 +282,9 @@ class TStateStorageProxyRequest : public TActor<TStateStorageProxyRequest> {
                 {"replica", replicaId},
                 {"signature", Signature.GetReplicaSignature(replicaId)},
                 {"ev", ev->ToString()});
-            return;
+            return false;
         }
-        UndeliveredReplicas.erase(replicaId);
-        Signature.SetReplicaSignature(replicaId, ev->Record.GetSignature());
-
-        switch (status) {
-        case NKikimrProto::OK: {
+        if (status == NKikimrProto::OK) {
             const ui32 gen = record.GetCurrentGeneration();
             const ui32 step = record.GetCurrentStep();
             const TActorId leader = ActorIdFromProto(record.GetCurrentLeader());
@@ -286,6 +295,12 @@ class TStateStorageProxyRequest : public TActor<TStateStorageProxyRequest> {
                 const bool reset = gen > ReplyGeneration || step > ReplyStep || leader != ReplyLeader;
                 const TActorId replyLeaderTablet = ActorIdFromProto(record.GetCurrentLeaderTablet());
 
+                if (leader == ReplyLeader && ReplyLeaderTablet && replyLeaderTablet && ReplyLeaderTablet != replyLeaderTablet) {
+                    YDB_LOG_ERROR("StateStorageProxy ignored conflicting leader tablet",
+                        {"replica", replicaId}, {"tabletId", TabletID}, {"leader", leader});
+                    return false;
+                }
+
                 ReplyGeneration = gen;
                 ReplyStep = step;
 
@@ -294,8 +309,6 @@ class TStateStorageProxyRequest : public TActor<TStateStorageProxyRequest> {
                     ReplyLeaderTablet = replyLeaderTablet;
                 } else if (!ReplyLeaderTablet) {
                     ReplyLeaderTablet = replyLeaderTablet;
-                } else {
-                    Y_ABORT_UNLESS(ReplyLeaderTablet == replyLeaderTablet || !replyLeaderTablet);
                 }
 
                 // todo: accurate handling of locked flag
@@ -304,17 +317,14 @@ class TStateStorageProxyRequest : public TActor<TStateStorageProxyRequest> {
 
                 ReplicaSelection->MergeReply(TStateStorageInfo::TSelection::StatusOk, &ReplyStatus, cookie, reset);
             }
-            break;
-        }
-        // NOTE: replicas currently reply with ERROR when there is no data for the tablet
-        case NKikimrProto::ERROR:
-        case NKikimrProto::NODATA:
+        } else {
+            // Legacy replicas use ERROR for an absent tablet, newer ones may use NODATA.
             ++NoDataReplies;
             ReplicaSelection->MergeReply(TStateStorageInfo::TSelection::StatusNoInfo, &ReplyStatus, cookie, false);
-            break;
-        default:
-            Y_ABORT();
         }
+
+        UndeliveredReplicas.erase(replicaId);
+        Signature.SetReplicaSignature(replicaId, ev->Record.GetSignature());
 
         // NOTE: The "FollowerInfo" field is preferred: if it is populated,
         //       it should be used. However, it may not be populated, if the message
@@ -345,9 +355,6 @@ class TStateStorageProxyRequest : public TActor<TStateStorageProxyRequest> {
                 );
             }
         } else {
-            // NOTE: "Follower" and "FollowerTablet" should have the same number of entries.
-            Y_ABORT_UNLESS(record.FollowerSize() == record.FollowerTabletSize());
-
             // TODO: Remove this code once Follower and FollowerTablet fields
             //       become fully deprecated and are removed from the API.
             //       For now this code should be here to be able to handle messages
@@ -365,6 +372,7 @@ class TStateStorageProxyRequest : public TActor<TStateStorageProxyRequest> {
                 );
             }
         }
+        return true;
     }
 
     template<typename TEv>
@@ -508,8 +516,9 @@ class TStateStorageProxyRequest : public TActor<TStateStorageProxyRequest> {
             {"ringGroup", RingGroupIndex},
             {"ev", ev->Get()->ToString()});
         TEvStateStorage::TEvReplicaInfo *msg = ev->Get();
-        MergeReply(ev->Sender, msg);
-        CheckLookupReply();
+        if (MergeReply(ev->Sender, msg)) {
+            CheckLookupReply();
+        }
     }
 
     // update handling
@@ -589,8 +598,9 @@ class TStateStorageProxyRequest : public TActor<TStateStorageProxyRequest> {
             {"ringGroup", RingGroupIndex},
             {"ev", ev->Get()->ToString()});
         TEvStateStorage::TEvReplicaInfo *msg = ev->Get();
-        MergeReply(ev->Sender, msg);
-        CheckUpdateReply();
+        if (MergeReply(ev->Sender, msg)) {
+            CheckUpdateReply();
+        }
     }
 
     // async wait for full signature
@@ -654,12 +664,11 @@ class TStateStorageProxyRequest : public TActor<TStateStorageProxyRequest> {
 
         TEvStateStorage::TEvReplicaInfo *msg = ev->Get();
 
-        if (!CheckConfigVersion(ev->Sender, msg)) {
+        if (!ValidateReply(ev->Sender, msg)) {
             return;
         }
 
         const ui64 cookie = msg->Record.GetCookie();
-        Y_ABORT_UNLESS(cookie < Replicas);
         const auto replicaId = ReplicaSelection->SelectedReplicas[cookie];
         if (Signature.HasReplicaSignature(replicaId)) {
             YDB_LOG_ERROR("TStateStorageProxyRequest::HandleUpdateSig duplicated TEvReplicaInfo",

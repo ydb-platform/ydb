@@ -129,6 +129,8 @@ Y_UNIT_TEST_SUITE(ExternalDataSourceDumpEscaping) {
     Y_UNIT_TEST(KeepPrintableValuesCompatibleWithOlderRestore) {
         UNIT_ASSERT_VALUES_EQUAL(KeyValueToString("DATA_SOURCE", R"(/Root/a"b)"), R"(  DATA_SOURCE = '/Root/a"b')");
         UNIT_ASSERT_VALUES_EQUAL(KeyValueToString("PASSWORD_SECRET_NAME", "токен"), "  PASSWORD_SECRET_NAME = 'токен'");
+        UNIT_ASSERT_VALUES_EQUAL(KeyValueToString("DATA_SOURCE", R"(/Root/a\x62)"), R"(  DATA_SOURCE = '/Root/a\x5Cx62')");
+        UNIT_ASSERT_VALUES_EQUAL(KeyValueToString("TOKEN_SECRET_PATH", R"(/Root/a\b)"), R"(  TOKEN_SECRET_PATH = '/Root/a\x5Cb')");
         AssertPropertyRoundTrip(R"(a\"b)");
     }
 

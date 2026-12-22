@@ -73,7 +73,7 @@ WITH (
   DATABASE_NAME = 'db',
   AUTH_METHOD = 'BASIC',
   LOGIN = 'login',
-  PASSWORD_SECRET_PATH = '/Root/a\\b'
+  PASSWORD_SECRET_PATH = '/Root/a\x5Cb'
 );
 )sql");
 

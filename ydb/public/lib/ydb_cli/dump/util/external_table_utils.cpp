@@ -47,8 +47,7 @@ TString BuildCreateExternalTableQuery(
     const TString& backupRoot,
     const Ydb::Table::DescribeExternalTableResult& description)
 {
-    return std::format(
-        "{}\n"
+    return MarkEscapedSettings(std::format(
         "-- database: \"{}\"\n"
         "-- backup root: \"{}\"\n"
         "CREATE EXTERNAL TABLE IF NOT EXISTS {} (\n"
@@ -58,7 +57,6 @@ TString BuildCreateExternalTableQuery(
         "{}"
         "{}\n"
         ");",
-        EscapedSettingsHeader,
         db.c_str(),
         backupRoot.c_str(),
         NKikimr::QuoteYqlIdentifier(description.self().name()).c_str(),
@@ -69,7 +67,7 @@ TString BuildCreateExternalTableQuery(
             ? ""
             : std::string(",\n") +
                 JoinSeq(",\n", std::views::transform(description.content(), PropertyToString)).c_str()
-    );
+    ));
 }
 
 namespace {

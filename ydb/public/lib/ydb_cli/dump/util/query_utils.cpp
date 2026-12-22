@@ -266,6 +266,12 @@ TString GetDatabase(const TString& query) {
 
 namespace {
 
+constexpr char EscapedSettingsHeader[] = "-- ydb dump settings: yql-v1";
+
+bool IsObjectReference(TStringBuf name) {
+    return name == "DATA_SOURCE" || name.EndsWith("_SECRET_NAME") || name.EndsWith("_SECRET_PATH");
+}
+
 void ReadSetting(const NProtoBuf::Message& entry, const TString& query, const TVector<TString>& names,
     TVector<TQueryStringSetting>& settings, NYql::TIssues& issues)
 {
@@ -297,9 +303,7 @@ void ReadSetting(const NProtoBuf::Message& entry, const TString& query, const TV
     }
     // A legacy reference like a\'b could mean either a literal backslash
     // followed by a quote or just a quote. Never bind to a different object.
-    if ((name == "DATA_SOURCE" || TStringBuf(name).EndsWith("_SECRET_NAME") || TStringBuf(name).EndsWith("_SECRET_PATH"))
-        && literal.Contains('\\') && !query.StartsWith(EscapedSettingsHeader))
-    {
+    if (IsObjectReference(name) && literal.Contains('\\') && !query.StartsWith(EscapedSettingsHeader)) {
         issues.AddIssue(TStringBuilder() << "Ambiguous escape in " << name << ". Recreate the dump with an updated client.");
         return;
     }
@@ -491,9 +495,21 @@ TString EscapeSqlString(TStringBuf value) {
     return escaped;
 }
 
+TString MarkEscapedSettings(TString query) {
+    if (query.Contains('\\')) {
+        query.insert(0, TStringBuilder() << EscapedSettingsHeader << '\n');
+    }
+    return query;
+}
+
 std::string KeyValueToString(std::string_view key, std::string_view value) {
-    // indented to follow the default YQL formatting
-    return std::format("  {} = '{}'", key, EscapeSqlString(value).c_str());
+    auto escaped = EscapeSqlString(value);
+    if (IsObjectReference(key)) {
+        // Old restore clients pass references through RE2 replacement syntax.
+        // Make them reject an unsupported escape instead of losing a backslash.
+        SubstGlobal(escaped, R"(\\)", R"(\x5C)");
+    }
+    return std::format("  {} = '{}'", key, escaped.c_str());
 }
 
 bool IsSchemaSecret(TStringBuf secretName) {

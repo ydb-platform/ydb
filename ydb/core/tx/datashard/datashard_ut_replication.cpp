@@ -2036,6 +2036,113 @@ Y_UNIT_TEST_SUITE(DataShardReplication) {
         UNIT_ASSERT_VALUES_EQUAL(JoinSeq(",", transferredKeys), "1,5");
     }
 
+    Y_UNIT_TEST(ShouldTransferLockChangeRecordsOfAllWriteTxsWhenEachPageHoldsOneRecord) {
+        // given
+        TPortManager pm;
+        TServerSettings settings(pm.GetPort(2134));
+        settings.FeatureFlags.SetEnableGlobalReplicationAsyncIndexCommit(true);
+        settings.SetDomainName("Root").SetUseRealThreads(false);
+        Tests::TServer::TPtr server = new TServer(settings);
+        auto& runtime = *server->GetRuntime();
+        const auto sender = runtime.AllocateEdgeActor();
+        InitRoot(server, sender);
+        CreateShardedTable(server, sender, "/Root", "table-1", TShardedTableOptions()
+            .Replicated(true)
+            .ReplicationConsistencyLevel(EConsistencyLevel::Global)
+            .Indexes({{"by_value", {"value"}, {}, NKikimrSchemeOp::EIndexTypeGlobalAsync}})
+        );
+        const auto shard = GetTableShards(server, sender, "/Root/table-1").at(0);
+        const auto tableId = ResolveTableId(server, sender, "/Root/table-1");
+        ApplyChanges(server, shard, tableId, "source", {
+            TChange{.Offset = 0, .WriteTxId = 900, .Key = 1, .Value = 11},
+            TChange{.Offset = 1, .WriteTxId = 17, .Key = 2, .Value = 22},
+            TChange{.Offset = 2, .WriteTxId = 410, .Key = 5, .Value = 55},
+            TChange{.Offset = 3, .WriteTxId = 17, .Key = 6, .Value = 66},
+            TChange{.Offset = 4, .WriteTxId = 58, .Key = 3, .Value = 33},
+            TChange{.Offset = 5, .WriteTxId = 233, .Key = 7, .Value = 77},
+            TChange{.Offset = 6, .WriteTxId = 17, .Key = 4, .Value = 44},
+        });
+        SetSplitMergePartCountLimit(server->GetRuntime(), -1);
+        const auto splitSender = runtime.AllocateEdgeActor();
+        THashMap<TActorId, ui64> dstActorToTabletId;
+        THashMap<ui64, TVector<ui32>> dstTabletIdToKeys;
+        auto requests = runtime.AddObserver<TEvDataShard::TEvGetLockChangeRecords>([&](auto& ev) {
+            dstActorToTabletId[ev->Sender] = ev->Get()->Record.GetDstTabletId();
+            ev->Get()->Record.SetMaxBytes(1);
+        });
+        auto replies = runtime.AddObserver<TEvDataShard::TEvLockChangeRecords>([&](auto& ev) {
+            for (const auto& record : ev->Get()->Record.GetPage().GetRecords()) {
+                dstTabletIdToKeys[dstActorToTabletId.at(ev->Recipient)].push_back(ReadLockChangeRecordKey(record.GetBody()));
+            }
+        });
+
+        // when
+        WaitTxNotification(server, splitSender, AsyncSplitTable(server, splitSender, "/Root/table-1", shard, 5));
+
+        // then
+        const auto shards = GetTableShards(server, sender, "/Root/table-1");
+        UNIT_ASSERT_VALUES_EQUAL(shards.size(), 2u);
+        UNIT_ASSERT_VALUES_EQUAL(JoinSeq(",", dstTabletIdToKeys[shards.at(0)]), "2,4,3,1");
+        UNIT_ASSERT_VALUES_EQUAL(JoinSeq(",", dstTabletIdToKeys[shards.at(1)]), "6,7,5");
+    }
+
+    Y_UNIT_TEST(ShouldRejectLockChangeRecordsRequestWhenDestinationHasAckedSnapshot) {
+        // given
+        TPortManager pm;
+        TServerSettings settings(pm.GetPort(2134));
+        settings.FeatureFlags.SetEnableGlobalReplicationAsyncIndexCommit(true);
+        settings.SetDomainName("Root").SetUseRealThreads(false);
+        Tests::TServer::TPtr server = new TServer(settings);
+        auto& runtime = *server->GetRuntime();
+        const auto sender = runtime.AllocateEdgeActor();
+        InitRoot(server, sender);
+        CreateShardedTable(server, sender, "/Root", "table-1", TShardedTableOptions()
+            .Replicated(true)
+            .ReplicationConsistencyLevel(EConsistencyLevel::Global)
+            .Indexes({{"by_value", {"value"}, {}, NKikimrSchemeOp::EIndexTypeGlobalAsync}})
+        );
+        const auto shard = GetTableShards(server, sender, "/Root/table-1").at(0);
+        const auto tableId = ResolveTableId(server, sender, "/Root/table-1");
+        ApplyChanges(server, shard, tableId, "source", {
+            TChange{.Offset = 0, .WriteTxId = 123, .Key = 1, .Value = 11},
+            TChange{.Offset = 1, .WriteTxId = 123, .Key = 5, .Value = 55},
+        });
+        SetSplitMergePartCountLimit(server->GetRuntime(), -1);
+        const auto splitSender = runtime.AllocateEdgeActor();
+        THashMap<TActorId, ui64> dstActorToTabletId;
+        ui64 servedDstTabletId = 0;
+        auto requests = runtime.AddObserver<TEvDataShard::TEvGetLockChangeRecords>([&](auto& ev) {
+            dstActorToTabletId[ev->Sender] = ev->Get()->Record.GetDstTabletId();
+        });
+        auto replies = runtime.AddObserver<TEvDataShard::TEvLockChangeRecords>([&](auto& ev) {
+            const ui64 dstTabletId = dstActorToTabletId.at(ev->Recipient);
+            if (!servedDstTabletId) {
+                servedDstTabletId = dstTabletId;
+            }
+            if (dstTabletId != servedDstTabletId) {
+                ev.Reset();
+            }
+        });
+        ui64 ackedDstTabletId = 0;
+        auto acks = runtime.AddObserver<TEvDataShard::TEvSplitTransferSnapshotAck>([&](auto& ev) {
+            ackedDstTabletId = ev->Get()->Record.GetTabletId();
+        });
+        AsyncSplitTable(server, splitSender, "/Root/table-1", shard, 5);
+        runtime.WaitFor("snapshot ack of the served destination", [&] { return ackedDstTabletId != 0; });
+        UNIT_ASSERT_VALUES_EQUAL(ackedDstTabletId, servedDstTabletId);
+        SimulateSleep(server, TDuration::Seconds(1));
+
+        // when
+        auto request = MakeHolder<TEvDataShard::TEvGetLockChangeRecords>();
+        request->Record.SetDstTabletId(ackedDstTabletId);
+        runtime.SendToPipe(shard, sender, request.Release(), 0, GetPipeConfigWithRetries());
+
+        // then
+        const auto reply = runtime.GrabEdgeEventRethrow<TEvDataShard::TEvLockChangeRecords>(sender);
+        UNIT_ASSERT_VALUES_EQUAL(static_cast<ui32>(reply->Get()->Record.GetStatus()),
+            static_cast<ui32>(NKikimrTxDataShard::TEvLockChangeRecords::WRONG_SHARD_STATE));
+    }
+
     Y_UNIT_TEST(AsyncIndexNewSourceAfterPageFault) {
         TPortManager pm;
         TServerSettings settings(pm.GetPort(2134));

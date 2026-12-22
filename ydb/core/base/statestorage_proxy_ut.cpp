@@ -1408,14 +1408,14 @@ Y_UNIT_TEST_SUITE(TStateStorageFollowerGuardian) {
         UNIT_ASSERT_VALUES_EQUAL(stored.GetFollowerId(), 1);
         UNIT_ASSERT(!stored.GetIsCandidate());
         // The replica has processed the conflict before answering the lookup.
-        // Inspect the mailbox directly: observers may see a queued ping more than once.
-        UNIT_ASSERT(!runtime.GrabEdgeEvent<TEvTablet::TEvPing>(guardian, TDuration::Zero()));
+        // The guardian only receives acknowledgements. Inspect its queue without dispatching events.
+        UNIT_ASSERT(runtime.CaptureMailboxEvents(guardian.Hint(), guardian.NodeId()).empty());
 
         runtime.SendAsync(new IEventHandle(replica, guardian, new TEvStateStorage::TEvReplicaRegFollower(
             tabletId, 1, follower, followerTablet, false, 0, 0)));
         auto retry = runtime.GrabEdgeEvent<TEvTablet::TEvPing>(guardian);
         UNIT_ASSERT_VALUES_EQUAL(retry->Sender, replica);
-        UNIT_ASSERT(!runtime.GrabEdgeEvent<TEvTablet::TEvPing>(guardian, TDuration::Zero()));
+        UNIT_ASSERT(runtime.CaptureMailboxEvents(guardian.Hint(), guardian.NodeId()).empty());
     }
 
     Y_UNIT_TEST(FollowerRecoveryClearsMissingReplica) {

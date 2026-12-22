@@ -19,22 +19,13 @@ TCommandDatabaseAttribute::TCommandDatabaseAttribute()
 }
 
 TCommandDatabaseAttributeGet::TCommandDatabaseAttributeGet()
-    : TYdbReadOnlyCommand("get", {"list"}, "Get attributes")
+    : TDatabaseCommand("get", {"list"}, "Get attributes")
 {}
-
-void TCommandDatabaseAttributeGet::Config(TConfig& config) {
-    TYdbCommand::Config(config);
-    config.SetFreeArgsNum(0);
-}
-
-void TCommandDatabaseAttributeGet::Parse(TConfig& config) {
-    TClientCommand::Parse(config);
-}
 
 int TCommandDatabaseAttributeGet::Run(TConfig& config) {
     auto driver = CreateDriver(config);
     NCms::TCmsClient client(driver);
-    auto result = client.GetDatabaseStatus(config.Database).GetValueSync();
+    auto result = client.GetDatabaseStatus(TargetDatabase(config), FillSettings(NCms::TGetDatabaseStatusSettings())).GetValueSync();
     NStatusHelpers::ThrowOnErrorOrPrintIssues(result);
 
     const auto& attrs = result.GetAttributes();
@@ -46,17 +37,17 @@ int TCommandDatabaseAttributeGet::Run(TConfig& config) {
 }
 
 TCommandDatabaseAttributeSet::TCommandDatabaseAttributeSet()
-    : TYdbCommand("set", {}, "Set attribute(s)")
+    : TDatabaseCommand("set", {}, "Set attribute(s)")
 {}
 
 void TCommandDatabaseAttributeSet::Config(TConfig& config) {
-    TYdbCommand::Config(config);
-    config.SetFreeArgsMin(1);
+    TDatabaseCommand::Config(config);
+    config.SetFreeArgsNum(1, NLastGetopt::TOpts::UNLIMITED_ARGS);
     SetFreeArgTitle(0, "<ATTRIBUTE>", "NAME=VALUE (non-empty value)");
 }
 
 void TCommandDatabaseAttributeSet::Parse(TConfig& config) {
-    TClientCommand::Parse(config);
+    TDatabaseCommand::Parse(config);
 
     for (size_t i = 0; i < config.ParseResult->GetFreeArgCount(); ++i) {
         TString attr = config.ParseResult->GetFreeArgs()[i];
@@ -88,23 +79,23 @@ int TCommandDatabaseAttributeSet::Run(TConfig& config) {
     }
 
     auto settings = NCms::TAlterDatabaseSettings().AlterAttributes(attributes);
-    auto status = client.AlterDatabase(config.Database, settings).GetValueSync();
+    auto status = client.AlterDatabase(TargetDatabase(config), FillSettings(settings)).GetValueSync();
     NStatusHelpers::ThrowOnErrorOrPrintIssues(status);
     return EXIT_SUCCESS;
 }
 
 TCommandDatabaseAttributeDel::TCommandDatabaseAttributeDel()
-    : TYdbCommand("delete", {"del", "remove", "rm"}, "Delete attribute(s)")
+    : TDatabaseCommand("delete", {"del", "remove", "rm"}, "Delete attribute(s)")
 {}
 
 void TCommandDatabaseAttributeDel::Config(TConfig& config) {
-    TYdbCommand::Config(config);
-    config.SetFreeArgsMin(1);
+    TDatabaseCommand::Config(config);
+    config.SetFreeArgsNum(1, NLastGetopt::TOpts::UNLIMITED_ARGS);
     SetFreeArgTitle(0, "<ATTRIBUTE>", "NAME");
 }
 
 void TCommandDatabaseAttributeDel::Parse(TConfig& config) {
-    TClientCommand::Parse(config);
+    TDatabaseCommand::Parse(config);
 
     for (size_t i = 0; i < config.ParseResult->GetFreeArgCount(); ++i) {
         TString key = config.ParseResult->GetFreeArgs()[i];
@@ -123,7 +114,7 @@ int TCommandDatabaseAttributeDel::Run(TConfig& config) {
     }
 
     auto settings = NCms::TAlterDatabaseSettings().AlterAttributes(attributes);
-    auto status = client.AlterDatabase(config.Database, settings).GetValueSync();
+    auto status = client.AlterDatabase(TargetDatabase(config), FillSettings(settings)).GetValueSync();
     NStatusHelpers::ThrowOnErrorOrPrintIssues(status);
     return EXIT_SUCCESS;
 }

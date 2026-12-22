@@ -124,6 +124,10 @@ namespace NKikimr::NBlobDepot {
                         hotWriteCharge = dataBytes + footerBytes;
                     }
 
+                    if (Self->RecommissionClosing) {
+                        finishWithError(NKikimrProto::ERROR, "group is switching to physical service");
+                        continue;
+                    }
                     if (!Self->CheckBridgeGeneration(Request->Get()->Record.GetBridgeGroupGeneration())) {
                         responseRecord->SetBridgeGroupGeneration(Self->Config.GetBridgeGroupGeneration());
                         finishWithError(NKikimrProto::RACE, "bridge group generation changed");

@@ -107,6 +107,17 @@ bool TCommonUploadOps<TEvRequest, TEvResponse>::Execute(TDataShard* self, TTrans
         return true;
     }
 
+    if (record.GetRequireNoActiveColumnBuild()) {
+        const auto buildingColumn = FindIf(tableInfo.Columns.begin(), tableInfo.Columns.end(), [](const auto& item) {
+            return item.second.IsBuildInProgress;
+        });
+        if (buildingColumn != tableInfo.Columns.end()) {
+            SetError(NKikimrTxDataShard::TError::SCHEME_ERROR,
+                TStringBuilder() << "ImportData is unavailable while column " << buildingColumn->second.Name << " is being built");
+            return true;
+        }
+    }
+
     if (record.GetSchemaVersion() && tableInfo.GetTableSchemaVersion() &&
         record.GetSchemaVersion() != tableInfo.GetTableSchemaVersion())
     {

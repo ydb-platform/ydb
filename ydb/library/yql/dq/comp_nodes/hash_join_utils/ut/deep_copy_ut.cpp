@@ -154,7 +154,7 @@ Y_UNIT_TEST_SUITE(TPackedTupleDeepCopy) {
         std::vector<TPackResult> res;
         res.push_back(std::move(first));
         res.push_back(std::move(second));
-        first = converter->GetTupleLayout()->Flatten(res);
+        first = Flatten(*converter->GetTupleLayout(), res);
 
         for (int index = 0; index < 2; ++index) {
             converter->Unpack(first, index, concatOut.data() + 4*index);

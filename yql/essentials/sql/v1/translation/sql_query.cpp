@@ -3013,6 +3013,24 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
         },
     }),
     TableElemExt({
+        .CanonicalName = "EmptyStructDistinctFix",
+        .IsYqlSelectCompatible = true,
+        .IsAllowedForProject = false,
+        .MinValues = 1,
+        .MaxValues = 1,
+        .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
+            auto& ctx = query.Context();
+            TString mode;
+            if (pragmaValueDefault || !values[0].GetLiteral(mode, ctx) || (mode != "legacy" && mode != "fail" && mode != "new")) {
+                query.Error() << "Expected `legacy|fail|new' argument for: " << pragma;
+                return {};
+            }
+            return BuildPragma(ctx.Pos(), TString(ConfigProviderName), "flags",
+                               TVector<TDeferredAtom>{TDeferredAtom(ctx.Pos(), TString("EmptyStructDistinctFix")), values[0]},
+                               /*valueDefault=*/false);
+        },
+    }),
+    TableElemExt({
         .CanonicalName = "UdfBridge",
         .IsYqlSelectCompatible = true,
         .IsAllowedForProject = false,

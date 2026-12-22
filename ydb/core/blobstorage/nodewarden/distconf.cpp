@@ -277,6 +277,9 @@ namespace NKikimr::NStorage {
             // there can be cases when config has been edited manually and has greater version than provided by the leader
             const bool advancesLocal = !LocalCommittedStorageConfig || LocalCommittedStorageConfig->GetGeneration() < config.GetGeneration();
             LocalCommittedStorageConfig = CommittedStorageConfig = std::make_shared<NKikimrBlobStorage::TStorageConfig>(config);
+            if (RecoveredLegacyBase && config.GetGeneration() >= RecoveredLegacyBase->GetGeneration()) {
+                RecoveredLegacyBase.reset();
+            }
 
             std::vector<TString> drives;
             EnumerateConfigDrives(config, SelfId().NodeId(), [&](auto& /*node*/, auto& drive) {
@@ -284,6 +287,10 @@ namespace NKikimr::NStorage {
                 if (NKikimrBlobStorage::TPDiskMetadataRecord& m = MetadataByPath[path]; !m.HasCommittedStorageConfig()) {
                     m.MutableCommittedStorageConfig()->CopyFrom(config);
                 } else if (const auto& committed = m.GetCommittedStorageConfig(); committed.GetGeneration() < config.GetGeneration()) {
+                    if (HasConfigBallot(m) && !IsVotingConfig(committed) && IsVotingConfig(config)) {
+                        // The cache can still contain a retired vote while the exit acknowledgement is in flight.
+                        m.Clear();
+                    }
                     m.MutableCommittedStorageConfig()->CopyFrom(config);
                 } else if (config.GetGeneration() < committed.GetGeneration()) {
                     // this is strange situation: one of disks contains newer config than a locally committed one
@@ -637,6 +644,7 @@ namespace NKikimr::NStorage {
             hFunc(TEvPrivate::TEvStorageConfigLoaded, Handle);
             hFunc(TEvPrivate::TEvStorageConfigStored, Handle);
             hFunc(TEvNodeWardenWriteMetadataResult, Handle);
+            hFunc(TEvPDiskRestarted, [&](auto& ev) { CheckVoterAfterRestart(ev->Get()->Path); });
             hFunc(TEvPrivate::TEvScatterTaskTimeout, Handle);
             fFunc(TEvBlobStorage::EvNodeWardenStorageConfigConfirm, HandleConfigConfirm);
             hFunc(TEvNodeWardenDynamicConfigSubscribe, Handle);

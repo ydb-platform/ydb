@@ -300,6 +300,7 @@ class TReplication::TImpl: public TLagProvider {
         request.RowConsistency = Config.GetConsistencySettings().GetLevelCase()
             == NKikimrReplication::TConsistencySettings::kRow;
         if (request.FollowTopics) {
+            request.ConsumerName = Config.GetConsumerName();
             // The consumer name does not affect the check.
             request.TopicMirrorError = TTopicMirrorSettings(Config.GetSrcConnectionParams(), "/", "replication").Error;
         }
@@ -552,6 +553,11 @@ public:
             config.MutableSchemaSync()->CopyFrom(Config.GetSchemaSync());
         } else {
             config.ClearSchemaSync();
+        }
+        if (Config.HasConsumerName()) {
+            config.SetConsumerName(Config.GetConsumerName());
+        } else {
+            config.ClearConsumerName();
         }
         if (Config.GetSrcConnectionParams().SerializeAsString() != config.GetSrcConnectionParams().SerializeAsString()) {
             // A deferred ALTER installs the config before ResetCredentials.
@@ -1108,6 +1114,11 @@ bool IsSwitchover(const NKikimrReplication::TReplicationConfig& config) {
 
 bool IsSchemaSync(const NKikimrReplication::TReplicationConfig& config) {
     return config.GetSchemaSync().GetEnabled();
+}
+
+bool FailsReplicationOnObjectError() {
+    return AppData()->ReplicationConfig.GetSchemaSyncErrorPolicy()
+        == NKikimrReplication::TReplicationDefaults::SCHEMA_SYNC_ERROR_POLICY_FAIL_REPLICATION;
 }
 
 TReplication::EState InitialReplicationState(const NKikimrReplication::TReplicationConfig& config) {

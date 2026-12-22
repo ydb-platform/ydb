@@ -5,6 +5,7 @@
 #include "yql_co_sqlselect.h"
 #include "yql_co_yqlselect.h"
 
+#include <yql/essentials/core/langver/feature.gen.h>
 #include <yql/essentials/core/sql_types/yql_atom_enums.h>
 #include <yql/essentials/core/yql_expr_type_annotation.h>
 #include <yql/essentials/core/yql_join.h>
@@ -7632,6 +7633,13 @@ void RegisterCoSimpleCallables1(TCallableOptimizerMap& map) {
 
     map["SqlAggregateAll"] = [](const TExprNode::TPtr& node, TExprContext& ctx, TOptimizeContext& optCtx) {
         YQL_CLOG(DEBUG, Core) << "Expand " << node->Content();
+        const auto* itemType = GetSeqItemType(node->Head().GetTypeAnn());
+        const auto mode = optCtx.Types->EmptyStructDistinctMode.GetOrElse(
+            IsAvailable(NFeature::FixSqlAggregateAllEmptyStruct, *optCtx.Types) ? EEmptyStructDistinctMode::New : EEmptyStructDistinctMode::Legacy);
+        if (mode == EEmptyStructDistinctMode::New && itemType && itemType->Cast<TStructExprType>()->GetSize() == 0) {
+            auto one = ctx.NewCallable(node->Pos(), "Uint64", {ctx.NewAtom(node->Pos(), "1")});
+            return KeepColumnOrder(ctx.NewCallable(node->Pos(), "Take", {node->HeadPtr(), one}), *node, ctx, *optCtx.Types);
+        }
         auto voidNode = ctx.NewCallable(node->Pos(), "Void", {});
         auto emptyTuple = ctx.NewList(node->Pos(), {});
         auto res = ctx.NewCallable(node->Pos(), "Aggregate", { node->HeadPtr(), voidNode, emptyTuple, emptyTuple});
@@ -7946,7 +7954,7 @@ void RegisterCoSimpleCallables1(TCallableOptimizerMap& map) {
     map["PgIsUnknown"] = std::bind(&ExpandPgIsUnknown, _1, _2);
     map["PgCast"] = std::bind(&OptimizePgCastOverPgConst, _1, _2);
 
-    map["Ensure"] = [](const TExprNode::TPtr& node, TExprContext& /*ctx*/, TOptimizeContext& /*optCtx*/) {
+    map["Ensure"] = [](const TExprNode::TPtr& node, TExprContext& ctx, TOptimizeContext& optCtx) {
         TCoEnsure self(node);
         TMaybeNode<TCoBool> pred;
         if (self.Predicate().Maybe<TCoJust>()) {
@@ -7957,7 +7965,7 @@ void RegisterCoSimpleCallables1(TCallableOptimizerMap& map) {
 
         if (pred && FromString<bool>(pred.Cast().Literal().Value())) {
             YQL_CLOG(DEBUG, Core) << node->Content() << " with literal True";
-            return self.Value().Ptr();
+            return KeepWorld(self.Value().Ptr(), *node, ctx, *optCtx.Types);
         }
         return node;
     };

@@ -147,6 +147,7 @@ public:
     // static global
     NCommon::TConfSetting<TString, Static> Auth;
     NCommon::TConfSetting<TDuration, Static> TempTablesTtl;
+    NCommon::TConfSetting<TDuration, Static> _DefaultTempTablesTtl;
     NCommon::TConfSetting<bool, Static> KeepTempTables;
     NCommon::TConfSetting<ui32, Static> InflightTempTablesLimit;
     NCommon::TConfSetting<EReleaseTempDataMode, Static> ReleaseTempData;
@@ -163,6 +164,7 @@ public:
     NCommon::TConfSetting<bool, Static> QueryCacheIgnoreTableRevision;
     NCommon::TConfSetting<TString, Static> QueryCacheSalt;
     NCommon::TConfSetting<TDuration, Static> QueryCacheTtl;
+    NCommon::TConfSetting<TDuration, Static> _DefaultQueryCacheTtl;
     NCommon::TConfSetting<bool, Static> QueryCacheUseExpirationTimeout;
     NCommon::TConfSetting<bool, Static> QueryCacheUseForCalc;
     NCommon::TConfSetting<bool, Static> QueryCacheReportProgress;
@@ -172,6 +174,7 @@ public:
     NCommon::TConfSetting<TDuration, Static> BinaryExpirationInterval;
     NCommon::TConfSetting<bool, Static> IgnoreTypeV3;
     NCommon::TConfSetting<TDuration, Static> FileCacheTtl;
+    NCommon::TConfSetting<TDuration, Static> _DefaultFileCacheTtl;
     NCommon::TConfSetting<bool, Static> _EnableFileCacheLock;
     NCommon::TConfSetting<TString, Static> _ImpersonationUser;
     NCommon::TConfSetting<EInferSchemaMode, Static> InferSchemaMode;
@@ -418,6 +421,9 @@ EJoinCollectColumnarStatisticsMode GetJoinCollectColumnarStatisticsMode(const TY
 using TSecureTmpStatePtr = std::shared_ptr<const std::atomic<bool>>;
 
 TString GetUserTablesTmpFolder(const TYtSettings& settings, const TString& cluster);
+TDuration GetTempTablesTtl(const TYtSettings& settings, const TString& cluster);
+TDuration GetQueryCacheTtl(const TYtSettings& settings, const TString& cluster);
+TDuration GetFileCacheTtl(const TYtSettings& settings, TStringBuf fileStorage);
 TString GetSecureTmpOwner(const TYqlOperationOptions& operationOptions);
 TString GetTablesTmpFolder(const TYtSettings& settings, const TString& cluster, const TSecureTmpStatePtr& useSecureTmp, const TYqlOperationOptions& operationOptions);
 

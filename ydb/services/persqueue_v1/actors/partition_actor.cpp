@@ -37,7 +37,7 @@ TPartitionActor::TPartitionActor(
         const ui64 tabletID, const TTopicCounters& counters,
         const TString& clientDC, bool rangesMode, const NPersQueue::TTopicConverterPtr& topic, const TString& database,
         bool directRead, EProtocol protocol, ui32 maxTimeLagMs, ui64 readTimestampMs, const TTopicHolder::TPtr& topicHolder,
-        const std::unordered_set<ui64>& notCommitedToFinishParents, ui64 partitionMaxInFlightBytes, bool canReadBatches
+        const std::unordered_set<ui64>& notCommitedToFinishParents, ui64 partitionMaxInFlightBytes, const THashSet<i32>& supportedBatchCodecs
 )
     : TBase(NKikimrServices::PQ_READ_PROXY)
     , ParentId(parentId)
@@ -82,7 +82,7 @@ TPartitionActor::TPartitionActor(
     , Topic(topic)
     , Database(database)
     , DirectRead(directRead)
-    , CanReadBatches(canReadBatches)
+    , SupportedBatchCodecs(supportedBatchCodecs)
     , PartitionInFlightMemoryController(partitionMaxInFlightBytes)
     , Protocol(protocol)
     , FirstRead(true)
@@ -537,7 +537,7 @@ i32 GetDataChunkCodec(const NKikimrPQClient::TDataChunk& proto) {
 }
 
 void SetKafkaBatchBaseOffsetIfNeeded(NKikimrPQClient::TDataChunk& proto, ui64 offset) {
-    if (GetDataChunkCodec(proto) == Ydb::Topic::CODEC_KAFKA_BATCH) {
+    if (GetDataChunkCodec(proto) == Ydb::Topic::CODEC_BATCH_KAFKA) {
         NKafka::SetKafkaBatchBaseOffset(*proto.MutableData(), offset);
     }
 }
@@ -657,13 +657,12 @@ bool FillBatchedData(
             }
         }
 
-        auto* message = currentBatch->add_message_data();
-
-        message->set_seq_no(r.GetSeqNo());
-        message->set_offset(r.GetOffset());
-        message->set_data(proto.GetData());
-        message->set_uncompressed_size(r.GetUncompressedSize());
         if constexpr (Protocol == EProtocol::PQv1) {
+            auto* message = currentBatch->add_message_data();
+            message->set_seq_no(r.GetSeqNo());
+            message->set_offset(r.GetOffset());
+            message->set_data(proto.GetData());
+            message->set_uncompressed_size(r.GetUncompressedSize());
             message->set_create_timestamp_ms(r.GetCreateTimestampMS());
 
             message->set_explicit_hash(r.GetExplicitHash());
@@ -673,12 +672,7 @@ bool FillBatchedData(
                 message->set_codec(NPQ::ToV1Codec((NPersQueueCommon::ECodec)proto.GetCodec()));
             }
         } else {
-            *message->mutable_created_at() =
-                ::google::protobuf::util::TimeUtil::MillisecondsToTimestamp(r.GetCreateTimestampMS());
-
-            message->set_message_group_id(GetBatchSourceId(currentBatch));
-            auto* msgMeta = message->mutable_metadata_items();
-            *msgMeta = (proto.GetMessageMeta());
+            AddTopicReadResult(currentBatch, r, proto);
         }
         hasData = true;
     }
@@ -1835,7 +1829,9 @@ NKikimrClient::TPersQueueRequest TPartitionActor::MakeReadRequest(
         read->SetBytes(maxSize);
     }
     read->SetReadToBlobEnd(true);
-    read->SetCanReadBatches(CanReadBatches);
+    for (const auto codec : SupportedBatchCodecs) {
+        read->AddSupportedBatchCodecs(codec);
+    }
     if (maxTimeLagMs) {
         read->SetMaxTimeLagMs(maxTimeLagMs);
     }

@@ -129,6 +129,22 @@ Y_UNIT_TEST_SUITE(TColumnEngineTruncateCleanup) {
         UNIT_ASSERT(changes->GetTruncatesToDrop().front() == std::make_pair(PathId, later));
     }
 
+    Y_UNIT_TEST(LoadRemovesPortionThatAppearedAtTruncate) {
+        const auto removedAt = WithEngine([](TColumnEngineForLogs& engine) {
+            engine.RegisterTableToLoad(PathId);
+            auto& granule = engine.MutableGranuleVerified(PathId);
+            granule.AddTruncate(Truncate);
+            TCompactedPortionInfoConstructor constructor(PathId, 1);
+            constructor.SetSchemaVersion(1);
+            constructor.SetAppearanceSnapshot(Truncate);
+            constructor.MutableMeta() = MakeTestPortionMeta(1, 10, 10, TSnapshot(5, 1), {});
+            const auto portion = constructor.Build();
+            engine.AddPortionLoadedOnStart(granule, portion);
+            return portion->GetRemoveSnapshotOptional();
+        });
+        UNIT_ASSERT(removedAt == Truncate);
+    }
+
     Y_UNIT_TEST(FinalPortionBatchLeavesMarkerForNextPass) {
         const auto [portions, markers] = WithEngine([](TColumnEngineForLogs& engine) {
             engine.RegisterTableToLoad(PathId);

@@ -592,31 +592,6 @@ Y_UNIT_TEST_SUITE(TColumnShardTruncate) {
         UNIT_ASSERT_VALUES_EQUAL(granule.GetDataStats().GetWritten().GetRecordsCount(), 10);
     }
 
-    Y_UNIT_TEST(TruncateCoversCompactionAtTheSameSnapshot) {
-        TTruncateShard shard({ .DeferredLoading = false });
-        shard.Controller->DisableBackground(NYDBTest::ICSController::EBackground::Cleanup);
-        shard.WriteAndCommit(TableId, { 0, 100 });
-        shard.Controller->EnableBackground(NYDBTest::ICSController::EBackground::Compaction);
-        shard.SendPeriodicWakeup();
-        shard.Runtime.WaitFor("compacted", [&] {
-            return shard.Controller->GetCompactionFinishedCounter().Val() > 0;
-        }, TDuration::Seconds(30));
-        shard.Controller->DisableBackground(NYDBTest::ICSController::EBackground::Compaction);
-        const auto active = shard.Engine().GetTables().begin()->second->GetActivePortions();
-        const auto it = std::find_if(active.begin(), active.end(), [](const auto& portion) {
-            return portion->GetPortionType() == NOlap::EPortionType::Compacted;
-        });
-        UNIT_ASSERT(it != active.end());
-        const auto appearance = (*it)->GetAppearanceSnapshotVerified();
-        UNIT_ASSERT((*it)->RecordSnapshotMin() < appearance);
-        const auto portionId = (*it)->GetPortionId();
-        shard.PersistTruncates({ appearance });
-        shard.Reboot();
-
-        const auto& portion = shard.Engine().GetTables().begin()->second->GetPortionVerified(portionId);
-        UNIT_ASSERT_VALUES_EQUAL(portion.GetRemoveSnapshotVerified(), appearance);
-    }
-
     Y_UNIT_TEST(TruncateRemovesCompactionOutputPublishedBetweenExecuteAndComplete) {
         TTruncateShard shard({ .DeferredLoading = false });
         shard.Controller->DisableBackground(NYDBTest::ICSController::EBackground::Cleanup);

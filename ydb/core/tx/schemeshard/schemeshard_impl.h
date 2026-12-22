@@ -451,6 +451,10 @@ public:
     ui32 MaxRestoreBuildIndexShardsInFlight = 0;
     ui32 MaxBuildIndexShardsInFlight = 0;
     ui32 MaxStoredIndexBuilds = 0;
+    ui32 BuildIndexMaxBatchRows = 0;
+    ui64 BuildIndexMaxBatchBytes = 0;
+    ui32 BuildColumnsMaxBatchRows = 0;
+    ui64 BuildColumnsMaxBatchBytes = 0;
 
     TDuration StatsMaxExecuteTime;
     TDuration StatsBatchTimeout;
@@ -1870,6 +1874,9 @@ public:
     void AddIndexBuild(const std::shared_ptr<TIndexBuildInfo>& indexInfo);
 
     void PersistCreateBuildIndex(NIceDb::TNiceDb& db, const TIndexBuildInfo& indexInfo);
+
+    NKikimrIndexBuilder::TIndexBuildScanSettings ResolveIndexBuildScanSettings(
+        const NKikimrIndexBuilder::TIndexBuildScanSettings& requested, bool isColumnBuild) const;
     void PersistBuildIndexSpecializedDescription(NIceDb::TNiceDb& db, const TIndexBuildInfo& info);
     void PersistBuildIndexState(NIceDb::TNiceDb& db, const TIndexBuildInfo& indexInfo);
     void PersistBuildIndexAddIssue(NIceDb::TNiceDb& db, TIndexBuildInfo& indexInfo, const TString& issue);

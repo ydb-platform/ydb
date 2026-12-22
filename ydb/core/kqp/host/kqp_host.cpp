@@ -3077,8 +3077,8 @@ private:
                 // Literal provider settings apply to the whole compilation.
                 // The legacy configuration pass replays them in source order,
                 // including any configuration emitted by SQL translation.
-                // Each frontend reports its own source position for a declaration.
-                SessionCtx->Tables().ResetBindings();
+                // Frontends report different positions. Loaded metadata still needs its table arguments.
+                SessionCtx->Tables().ResetBindingPosition();
                 input = LegacyCompile(ctx);
                 if (!input) { return {nullptr, false}; }
                 return {&GetYqlTransformer(SessionCtx->Config().GetEnableNewRBO()), false};

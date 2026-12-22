@@ -1,7 +1,6 @@
 #include <ydb/core/kqp/common/compilation/events.h>
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
-#include <ydb/core/kqp/ut/common/kqp_rbo_ut_settings.h>
 #include <ydb/core/kqp/tracing/test_util/kqp_trace_test_helpers.h>
 #include <ydb/core/kqp/tracing/kqp_query_rendering.h>
 #include <ydb/core/kqp/tracing/kqp_execution_rendering.h>
@@ -929,8 +928,9 @@ Y_UNIT_TEST_SUITE(TKqpQueryTrace) {
         auto settings = ExternalTracingSettings();
         settings.SetUseRealThreads(false);
         auto* config = settings.AppConfig.MutableTableServiceConfig();
-        config->SetEnableNewRBO(NewRbo);
-        NKqp::DisableRowTableDmlFallbacks(*config);
+        config->SetEnableNewRBO(true);
+        config->SetEnableFallbackToYqlOptimizer(true);
+        config->SetEnableFallbackOnRowTables(!NewRbo);
         config->SetCompileMaxActiveRequests(2);
         settings.FeatureFlags.SetEnableCompileCacheV2(CompileCacheV2);
         settings.FeatureFlags.SetEnableFdwTempTableCache(true);
@@ -1005,6 +1005,15 @@ Y_UNIT_TEST_SUITE(TKqpQueryTrace) {
             const auto* hit = FindAttribute(*FindSpan(trace, "Compile query"), "ydb.compile.generic_plan_hit");
             UNIT_ASSERT_VALUES_EQUAL_C(hit && hit->value().bool_value(), reuse, trace.PrintTraces());
             UNIT_ASSERT_VALUES_EQUAL_C(FindSpan(trace, "Compile physical query") != nullptr, !reuse, trace.PrintTraces());
+            // Optimizer fallback must keep the original reservation for the waiting compiler.
+            UNIT_ASSERT_VALUES_EQUAL_C(std::ranges::count_if(trace.Spans, [](const auto& span) {
+                return span.name() == "Lookup generic plan";
+            }), 1, trace.PrintTraces());
+            if (!reuse) {
+                UNIT_ASSERT_VALUES_EQUAL_C(std::ranges::count_if(trace.Spans, [](const auto& span) {
+                    return span.name() == "Set up compilation";
+                }), NewRbo ? 1 : 2, trace.PrintTraces());
+            }
         };
         // The second request found the plan under construction and waited for it inside the compiler.
         check(first, 17, firstTrace, false);

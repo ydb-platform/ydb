@@ -429,11 +429,17 @@ private:
                 if (PlanLookup) {
                     // Lookup needs only metadata. Create the gateway and compiler contexts on a miss.
                     prepareSettings.GenericPlanner = PlanLookup;
-                    AsyncCompileResult = TGenericPlanLookup::ReuseOrPrepare(PlanLookup, PlanTableLoader(), QueryRef.Text,
-                        CompileTrace, [this, prepareSettings] {
-                            CreateHost();
-                            return KqpHost->PrepareGenericQuery(QueryRef, prepareSettings);
-                        });
+                    auto prepare = [this, prepareSettings] {
+                        CreateHost();
+                        return KqpHost->PrepareGenericQuery(QueryRef, prepareSettings);
+                    };
+                    // A second lookup would release our pending build and wake its waiters.
+                    if (FallbackToYqlOptimizerIssue) {
+                        AsyncCompileResult = prepare();
+                    } else {
+                        AsyncCompileResult = TGenericPlanLookup::ReuseOrPrepare(PlanLookup, PlanTableLoader(), QueryRef.Text,
+                            CompileTrace, std::move(prepare));
+                    }
                 } else {
                     AsyncCompileResult = KqpHost->PrepareGenericQuery(QueryRef, prepareSettings, SplitExpr.get());
                 }

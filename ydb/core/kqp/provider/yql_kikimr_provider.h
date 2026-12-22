@@ -284,12 +284,12 @@ public:
 
     void Reset() {
         Tables.clear();
-        ResetBindings();
-    }
-
-    void ResetBindings() {
         TableArguments.clear();
         Bindings.reset();
+        BindingsDeclaredAt.Clear();
+    }
+
+    void ResetBindingPosition() {
         BindingsDeclaredAt.Clear();
     }
 

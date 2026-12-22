@@ -17,6 +17,7 @@
 #include <ydb/core/statistics/ut_common/ut_common.h>
 #include <ydb/core/tx/scheme_cache/scheme_cache.h>
 #include <ydb/library/yql/dq/actors/compute/dq_compute_actor.h>
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/draft/ydb_scripting.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/proto/accessor.h>
 
 #include <yql/essentials/ast/yql_ast.h>
@@ -556,15 +557,16 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
             UNIT_ASSERT(physical.GetTransactions(0).TablesSize() && prototype.GetTransactions(0).TablesSize());
             const auto& actual = physical.GetTransactions(0).GetTables(0).GetId();
             const auto& parameter = prototype.GetTransactions(0).GetTables(0).GetId();
-            UNIT_ASSERT_VALUES_EQUAL(actual.GetPath(), path);
+            UNIT_ASSERT_VALUES_EQUAL(actual.GetPath(), CanonizePath(path));
+            UNIT_ASSERT_VALUES_EQUAL(physical.GetTableInfos(0).GetTableName(), CanonizePath(path));
             UNIT_ASSERT(actual.GetTableId());
             UNIT_ASSERT_VALUES_EQUAL(parameter.GetPath(), "__ydb_bind/0");
             UNIT_ASSERT(!parameter.GetOwnerId() && !parameter.GetTableId() && !parameter.GetVersion());
             UNIT_ASSERT(holder.GetUseKqpTasksGraphV2());
             UNIT_ASSERT(holder.GetLlvmSettings().GetUseLlvmExternalDirective() == false);
         };
-        run("/Root/KeyValueLargePartition", false);
-        run("/Root/KeyValue", true);
+        run("/Root//KeyValueLargePartition", false);
+        run("/Root//KeyValue/", true);
         // Progress uses the per-transaction JSON even when only BASIC stats were requested.
         TString progress;
         for (const auto& tx : compiled->PreparedQuery->GetPhysicalQuery().GetTransactions()) {
@@ -1214,6 +1216,33 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
         UNIT_ASSERT_C(executed.IsSuccess(), executed.GetIssues().ToString());
     }
 
+    Y_UNIT_TEST_TWIN(BoundViewSchemaChange, NewRbo) {
+        TKikimrSettings settings;
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableNewRBO(NewRbo);
+        settings.AppConfig.MutableTableServiceConfig()->SetEnableFallbackToYqlOptimizer(true);
+        settings.FeatureFlags.SetEnableFdwTempTableCache(true);
+        TKikimrRunner kikimr(settings);
+        auto schema = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
+        auto session = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
+        auto ddl = [&](const TString& sql) {
+            const auto result = schema.ExecuteSchemeQuery(sql).GetValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        };
+
+        // Only the view changes between the bound read and the direct read.
+        ddl("CREATE VIEW `/Root/V` WITH (security_invoker = true) AS SELECT Key FROM `/Root/KeyValue`");
+        const auto first = session.ExecuteQuery(BindTables({"/Root/V"}) + "SELECT Key FROM " + BoundTable(0),
+            NQuery::TTxControl::BeginTx(NQuery::TTxSettings::SerializableRW())).GetValueSync();
+        UNIT_ASSERT_C(first.IsSuccess(), first.GetIssues().ToString());
+        UNIT_ASSERT(first.GetTransaction());
+        ddl("DROP VIEW `/Root/V`");
+        ddl("CREATE VIEW `/Root/V` WITH (security_invoker = true) AS SELECT Key FROM `/Root/KeyValue` WHERE Key > 1ul");
+        const auto second = session.ExecuteQuery("SELECT Key FROM `/Root/V`",
+            NQuery::TTxControl::Tx(*first.GetTransaction())).GetValueSync();
+        UNIT_ASSERT_VALUES_EQUAL_C(second.GetStatus(), EStatus::ABORTED, second.GetIssues().ToString());
+        UNIT_ASSERT_STRING_CONTAINS(second.GetIssues().ToString(), "Scheme changed for '/Root/V'");
+    }
+
     // Result columns follow the SQL. Accesses, EXPLAIN and errors refer to the physical tables.
     Y_UNIT_TEST_TWIN(BoundTableCompilation, NewRbo) {
         NKikimrConfig::TAppConfig config;
@@ -1367,6 +1396,18 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
         // Even when a real table exists at the logical path, neither table may be affected.
         scheme("CREATE TABLE `/Root/__ydb_bind/0` (id Uint64 NOT NULL, PRIMARY KEY (id))");
         write("UPSERT INTO `/Root/__ydb_bind/0` (id) VALUES (42ul)");
+        {
+            NScripting::TScriptingClient scripting(kikimr.GetDriver());
+            const auto script = BindTables({"/Root/_temp/tmp_9"}) + "DELETE FROM " + b0 + " WHERE id > 0ul;";
+            auto checkRejected = [](const NYdb::TStatus& status) {
+                UNIT_ASSERT(!status.IsSuccess());
+                UNIT_ASSERT_STRING_CONTAINS(status.GetIssues().ToString(), "TableBindings is not supported in YQL scripts");
+            };
+            checkRejected(scripting.ExecuteYqlScript(script).GetValueSync());
+            auto stream = scripting.StreamExecuteYqlScript(script).GetValueSync();
+            UNIT_ASSERT_C(stream.IsSuccess(), stream.GetIssues().ToString());
+            checkRejected(stream.ReadNext().GetValueSync());
+        }
         rejectScheme("SHOW CREATE TABLE `/Root/__ydb_bind/0`");
         rejectScheme("DROP TABLE `/Root/__ydb_bind/0`");
         rejectScheme("TRUNCATE TABLE `/Root/__ydb_bind/0`");

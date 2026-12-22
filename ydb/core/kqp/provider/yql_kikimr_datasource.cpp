@@ -557,23 +557,23 @@ public:
                 res.ReportIssues(ctx.IssueManager);
                 TString cluster = it.first.first;
                 TString tablePath = table.second;
-                if (SessionCtx->Tables().IsBoundPath(tablePath)) {
-                    if (res.Metadata->Temporary) {
+                YQL_ENSURE(res.Metadata);
+                const bool bound = SessionCtx->Tables().IsBoundPath(tablePath);
+                if (res.Metadata->Temporary) {
+                    if (bound) {
                         ctx.AddError(TIssue(ctx.GetPosition(input->Pos()), "Cannot bind a session temporary table"));
                         return TStatus::Error;
                     }
-                    res.Metadata = SessionCtx->Tables().RegisterTableArgument(tablePath, res.Metadata);
-                } else if (res.Metadata->Temporary) {
                     tablePath = *res.Metadata->QueryName;
                 }
                 TKikimrTableDescription* tableDesc = &SessionCtx->Tables().GetTable(cluster, tablePath);
-
-                YQL_ENSURE(res.Metadata);
-                tableDesc->Metadata = res.Metadata;
+                tableDesc->Metadata = bound
+                    ? SessionCtx->Tables().RegisterTableArgument(tablePath, res.Metadata)
+                    : res.Metadata;
 
                 bool sysColumnsEnabled = SessionCtx->Config().SystemColumnsEnabled();
-                YQL_ENSURE(res.Metadata->Indexes.size() == res.Metadata->ImplTables.size());
-                for (auto implTable : res.Metadata->ImplTables) {
+                YQL_ENSURE(tableDesc->Metadata->Indexes.size() == tableDesc->Metadata->ImplTables.size());
+                for (auto implTable : tableDesc->Metadata->ImplTables) {
                     // Local indexes (e.g. column-store bloom / bloom-ngram / min-max) have
                     // no impl table, so their slot is null. Skip them.
                     if (!implTable) {
@@ -610,6 +610,7 @@ public:
                         preparingQuery
                         && res.Metadata->Kind == EKikimrTableKind::View
                 ) {
+                    // Transactions compare view versions by physical path across bound and direct reads.
                     const auto& viewMetadata = *res.Metadata;
                     auto* viewInfo = preparingQuery->MutablePhysicalQuery()->MutableViewInfos()->Add();
                     viewInfo->SetTableName(viewMetadata.Name);
@@ -683,6 +684,13 @@ protected:
             if (!SessionCtx->Config().FeatureFlags.GetEnableFdwTempTableCache()) {
                 ctx.AddError(YqlIssue(ctx.GetPosition(pos), TIssuesIds::KIKIMR_PRAGMA_NOT_SUPPORTED,
                     "Table bindings are disabled"));
+                return false;
+            }
+            // Legacy scripts recompile query blocks without the original pragmas.
+            const auto type = SessionCtx->Query().Type;
+            if (type == EKikimrQueryType::YqlScript || type == EKikimrQueryType::YqlScriptStreaming) {
+                ctx.AddError(YqlIssue(ctx.GetPosition(pos), TIssuesIds::KIKIMR_PRAGMA_NOT_SUPPORTED,
+                    "PRAGMA ydb.TableBindings is not supported in YQL scripts"));
                 return false;
             }
             // One declaration per request: a second one would silently replace the first.

@@ -1,5 +1,7 @@
 #include "table_bindings.h"
 
+#include <ydb/core/base/path.h>
+
 #include <library/cpp/json/json_reader.h>
 
 #include <util/generic/algorithm.h>
@@ -67,8 +69,8 @@ TTableBindings::TPtr TTableBindings::Parse(TStringBuf json, TString& error) {
             error = TStringBuilder() << "physical path " << physical.Quote() << " is not an absolute table path";
             return {};
         }
-        // A client can bind both sides of a self-join to the same table.
-        result->ByLogical.emplace(logical, physical);
+        // Transaction schema checks use the physical path as the table key.
+        result->ByLogical.emplace(logical, CanonizePath(physical));
     }
     return result;
 }

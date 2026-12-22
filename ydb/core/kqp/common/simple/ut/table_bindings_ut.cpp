@@ -7,7 +7,7 @@ namespace NKikimr::NKqp {
 Y_UNIT_TEST_SUITE(TableBindings) {
     Y_UNIT_TEST(ParsesAndResolves) {
         TString error;
-        const auto bindings = TTableBindings::Parse(R"({"tables":{"__ydb_bind/1":"/Root/other/t","__ydb_bind/0":"/Root/pool/_temp/_pool_17"},"version":1})", error);
+        const auto bindings = TTableBindings::Parse(R"({"tables":{"__ydb_bind/1":"/Root//other/t/","__ydb_bind/0":"/Root/pool/_temp/_pool_17"},"version":1})", error);
         UNIT_ASSERT_C(bindings, error);
         // The binding replaces the prefix the translator added; anything under the table follows.
         UNIT_ASSERT_VALUES_EQUAL(bindings->Resolve("/Root/pool/__ydb_bind/0"), "/Root/pool/_temp/_pool_17");

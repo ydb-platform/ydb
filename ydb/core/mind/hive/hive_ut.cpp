@@ -3929,6 +3929,19 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         UNIT_ASSERT_VALUES_EQUAL(conflict.ResultsSize(), 1);
         UNIT_ASSERT_C(conflict.GetResults(0).GetErrorReason() == NKikimrHive::ERROR_REASON_CREATE_PARAMETERS_MISMATCH, conflict.GetResults(0).ShortDebugString());
 
+        const ui64 newOwner = MakeTabletID(false, 2);
+        runtime.SendToPipe(hive, sender,
+            new TEvHive::TEvAdoptTablet(implicitId, owner, implicit.GetOwnerIdx(), TTabletTypes::TxAllocator,
+                                        newOwner, implicit.GetOwnerIdx()), 0, GetPipeConfigWithRetries());
+        TAutoPtr<IEventHandle> adoptHandle;
+        const auto adopted = runtime.GrabEdgeEventRethrow<TEvHive::TEvAdoptTabletReply>(adoptHandle)->Record;
+        UNIT_ASSERT_VALUES_EQUAL(adopted.GetStatus(), NKikimrProto::OK);
+        implicit.SetOwner(newOwner);
+        const auto afterAdoption = send(implicit);
+        UNIT_ASSERT_VALUES_EQUAL(afterAdoption.ResultsSize(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(afterAdoption.GetResults(0).GetStatus(), NKikimrProto::OK);
+        UNIT_ASSERT_VALUES_EQUAL(afterAdoption.GetResults(0).GetTabletID(), implicitId);
+
         // The range reply may be lost after commit and before the caller persisted it.
         RebootTablet(runtime, hive, sender);
         const auto rebootedImplicit = send(implicit);

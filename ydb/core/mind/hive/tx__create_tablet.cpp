@@ -350,7 +350,9 @@ public:
         const auto domain = ObjectDomain ? ObjectDomain
             : AllowedDomains.empty() ? Self->GetRootDomainKey() : AllowedDomains.front();
         const auto allowed = AllowedDomains.empty() ? TVector<TSubDomainKey>{domain} : AllowedDomains;
-        if (tablet.Type != TabletType || tablet.ObjectId != TFullObjectId{OwnerId, ObjectId}
+        // OwnerToTablet already matched the owner. After adoption the accounting
+        // key may still refer to the former owner until Hive reloads the tablet.
+        if (tablet.Type != TabletType || tablet.ObjectId.second != ObjectId
                 || tablet.ObjectDomain != domain || tablet.NodeFilter.AllowedDomains != allowed
                 || tablet.IsBackup != IsBackup || tablet.BootMode != BootMode || tablet.BalancerPolicy != BalancerPolicy
                 || tablet.NodeFilter.BackupPileId != BackupPileId

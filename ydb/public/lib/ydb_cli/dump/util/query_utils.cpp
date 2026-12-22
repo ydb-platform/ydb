@@ -401,7 +401,7 @@ void RewriteSecretSettings(
     for (auto& secretSetting : secretSettings) {
         // Old dumps without a source database cannot be rebased reliably.
         // Keep the initial token path as it appeared in those dumps.
-        if (database.empty() && secretSetting.Name == "INITIAL_TOKEN_SECRET_PATH") {
+        if ((database.empty() || database == "/") && secretSetting.Name == "INITIAL_TOKEN_SECRET_PATH") {
             continue;
         }
         if (IsSchemaSecret(secretSetting.Value)) {

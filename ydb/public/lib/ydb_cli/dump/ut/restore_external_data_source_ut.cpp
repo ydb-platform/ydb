@@ -116,6 +116,7 @@ Y_UNIT_TEST_SUITE(RestoreExternalDataSource) {
 
     Y_UNIT_TEST(LegacyDumpWithoutDatabaseKeepsInitialTokenPath) {
         CheckRestore("/Old", true, Ydb::StatusIds::SUCCESS, false, "");
+        CheckRestore("/Old", true, Ydb::StatusIds::SUCCESS, false, "/");
     }
 
     Y_UNIT_TEST(SecretValidationErrorsArePropagated) {

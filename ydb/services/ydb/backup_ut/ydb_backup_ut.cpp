@@ -3594,7 +3594,7 @@ Y_UNIT_TEST_SUITE(BackupRestore) {
         );
     }
 
-    Y_UNIT_TEST(RestoreInitialTokenWithImplicitDumpDatabase) {
+    Y_UNIT_TEST_TWIN(RestoreInitialTokenWithImplicitDumpDatabase, VirtualRoot) {
         NKikimrConfig::TAppConfig config;
         config.MutableQueryServiceConfig()->AddAvailableExternalDataSources("Ydb");
         TKikimrWithGrpcAndRootSchema server(config);
@@ -3618,7 +3618,11 @@ Y_UNIT_TEST_SUITE(BackupRestore) {
 
         TTempDir dump;
         NDump::TClient client(driver);
-        const auto saved = client.Dump("/Root", dump.Path(), NDump::TDumpSettings().SchemaOnly(true));
+        NDump::TDumpSettings settings;
+        if (VirtualRoot) {
+            settings.Database("/");
+        }
+        const auto saved = client.Dump("/Root", dump.Path(), settings.SchemaOnly(true));
         UNIT_ASSERT_C(saved.IsSuccess(), saved.GetIssues().ToString());
 
         TSchemeClient scheme(driver);

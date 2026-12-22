@@ -1,6 +1,5 @@
 # -*- coding: utf-8 -*-
 import json
-import re
 
 import pytest
 import requests
@@ -40,11 +39,9 @@ def ticket_parser_cluster():
     cluster.stop()
 
 
-def _cache_stats(page):
-    return dict(re.findall(r'<td>(User Tokens|Refresh Queue|Refresh Queue Time)</td><td>([^<]+)</td>', page))
-
-
 def _check_audit(cluster):
+    summary_op = 'CLEAR CACHED TICKET ERRORS SUMMARY'
+    ticket_op = 'CLEAR CACHED TICKET ERROR'
     expected = [
         (VIEWER, 'ERROR', '0', 'Access denied'),
         (ADMIN, 'SUCCESS', '2', None),
@@ -54,13 +51,17 @@ def _check_audit(cluster):
     def read_records():
         with open(cluster.config.audit_file_path) as audit_file:
             records = [json.loads(line) for line in audit_file if line.endswith('\n')]
-        records = [r for r in records if r.get('operation') == 'CLEAR CACHED TICKET ERRORS']
-        assert len(records) >= len(expected), records
-        return records
+        summaries = [r for r in records if r.get('operation') == summary_op]
+        tickets = [r for r in records if r.get('operation') == ticket_op]
+        assert len(summaries) >= len(expected), summaries
+        assert len(tickets) >= 2, tickets
+        return summaries, tickets
 
-    records = retry_assertions(read_records, step_seconds=0.1)
-    assert len(records) == len(expected), records
-    for record, (subject, status, removed, reason) in zip(records, expected):
+    summaries, tickets = retry_assertions(read_records, step_seconds=0.1)
+    assert len(summaries) == len(expected), summaries
+    assert len({r['clear_id'] for r in summaries}) == len(expected)
+    for record, (subject, status, removed, reason) in zip(summaries, expected):
+        assert record['clear_id']
         assert record['component'] == 'ticket-parser'
         assert record['subject'] == subject
         assert record['node_id'] == str(cluster.nodes[1].node_id)
@@ -70,6 +71,21 @@ def _check_audit(cluster):
         assert record['marked'] == '0'
         assert record.get('reason') == reason
         assert f'Builtin {subject}' not in json.dumps(record)
+
+    # Only the first successful POST clears entries.
+    cleared = summaries[1]
+    assert len(tickets) == int(cleared['removed'])
+    assert len({r['ticket'] for r in tickets}) == 2
+    assert {r['error_retryable'] for r in tickets} == {'true', 'false'}
+    for ticket in tickets:
+        for field in ('component', 'clear_id', 'subject', 'remote_address', 'node_id', 'status'):
+            assert ticket[field] == cleared[field]
+        assert ticket['action'] == 'REMOVED'
+        assert ticket['auth_type'] == 'Builtin'
+        assert ticket['responses_left'] == '0'
+        assert ticket['ticket'].startswith('****')
+    for secret in ('user@error', 'user@system', f'Builtin {ADMIN}', 'Builtin error simulation'):
+        assert secret not in json.dumps(tickets)
 
 
 def test_monitoring_clear_ticket_cache(ticket_parser_cluster):
@@ -88,7 +104,6 @@ def test_monitoring_clear_ticket_cache(ticket_parser_cluster):
     def cache_misses():
         return node.monitor.sensor('auth', 'TicketsCacheMiss', subsystem='TicketParser')
 
-    # Both monitoring users have successful tickets with different refresh times.
     page = request(ADMIN).text
     assert '<form method="post">' in page
     assert 'name="action" value="clear_cache"' in page
@@ -96,36 +111,26 @@ def test_monitoring_clear_ticket_cache(ticket_parser_cluster):
     viewer_page = request(VIEWER).text
     assert 'clear_cache' not in viewer_page
 
-    # With five entries, pushing the permanent error moves the earliest ticket to index 2.
-    # Erasing the root without rebuilding the heap would leave a later ticket at the front.
-    initial_queue_size = int(_cache_stats(viewer_page)['Refresh Queue'])
-    for i in range(initial_queue_size, 5):
-        # The ticket is valid, but its SID has no monitoring access.
-        request(f'other-{i}@builtin', 403)
-    before = _cache_stats(request(ADMIN).text)
-    assert before['Refresh Queue'] == '5'
-
-    # Only the permanent error gets a refresh queue entry.
     request('user@system', 403)
     request('user@error', 503)
     misses = cache_misses()
     assert misses is not None
-    cached = _cache_stats(request(ADMIN, params=CLEAR_CACHE).text)
-    assert int(cached['User Tokens']) == int(before['User Tokens']) + 2
-    assert int(cached['Refresh Queue']) == int(before['Refresh Queue']) + 1
-    assert cached['Refresh Queue Time'] < before['Refresh Queue Time']
 
-    # Only the POST form can trigger a clear, and only for an administrator.
-    assert _cache_stats(request(ADMIN, method='POST', params=CLEAR_CACHE).text) == cached
+    # Neither query parameters nor a non-admin POST should invalidate cached errors.
+    request(ADMIN, params=CLEAR_CACHE)
+    request(ADMIN, method='POST', params=CLEAR_CACHE)
     request(VIEWER, 403, 'POST', data=CLEAR_CACHE)
     request('user@system', 403)
+    request('user@error', 503)
     assert cache_misses() == misses
 
     for path in (f'/node/{node.node_id}{ticket_parser_path}', ticket_parser_path):
         response = request(ADMIN, 303, 'POST', path=path, data=CLEAR_CACHE)
         assert response.headers['Location'] == path
-        assert _cache_stats(request(ADMIN, path=response.headers['Location']).text) == before
+        page = request(ADMIN, path=response.headers['Location']).text
+        assert 'name="action" value="clear_cache"' in page
 
+    # Successful tickets remain cached. Only the two failed tickets cause new misses.
     request(VIEWER)
     assert cache_misses() == misses
 

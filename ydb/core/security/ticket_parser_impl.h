@@ -33,6 +33,7 @@
 #include <library/cpp/monlib/service/pages/mon_page.h>
 
 #include <util/generic/algorithm.h>
+#include <util/generic/guid.h>
 #include <util/generic/queue.h>
 #include <util/generic/strbuf.h>
 #include <util/stream/file.h>
@@ -156,7 +157,7 @@ protected:
         TString Database;
         TStackVec<TString> AdditionalSIDs;
         bool RefreshRetryableErrorImmediately = false;
-        bool PendingDelete = false; // Keep the record until the last response or a new authorization request.
+        bool PendingDelete = false;
         TExternalAuthInfo ExternalAuthInfo;
         bool IsLowRequestPriority = false;
 
@@ -1796,23 +1797,25 @@ private:
         size_t Marked = 0;
     };
 
-    TClearCachedErrorsResult ClearCachedErrors() {
+    TClearCachedErrorsResult ClearCachedErrors(const TString& subject = {}, const TString& remoteAddress = {},
+            const TString& clearId = {}) {
         auto& userTokens = GetDerived()->GetUserTokens();
         TClearCachedErrorsResult result;
-        EraseNodesIf(userTokens, [&result](auto& entry) {
+        EraseNodesIf(userTokens, [&](auto& entry) {
             auto& record = entry.second;
-            if (!record.CanDiscardCachedError()) {
+            if (!record.CanDiscardCachedError() || record.PendingDelete) {
                 return false;
             }
             if (record.ResponsesLeft == 0) {
                 ++result.Removed;
-                return true;
-            }
-            if (!record.PendingDelete) {
+            } else {
                 record.PendingDelete = true;
                 ++result.Marked;
             }
-            return false;
+            if (clearId) {
+                AuditLogClearCachedError(record, subject, remoteAddress, clearId);
+            }
+            return !record.PendingDelete;
         });
 
         auto& queue = RefreshQueue.Container();
@@ -1826,21 +1829,38 @@ private:
     }
 
 private:
-    void AuditLogClearCachedErrors(const NMon::TEvHttpInfo& ev, const TClearCachedErrorsResult& result, const TString& reason = {}) const {
-        using TLogClassConfig = NKikimrConfig::TAuditConfig::TLogClassConfig;
-        NACLibProto::TUserToken token;
-        const bool hasSubject = token.ParseFromString(ev.UserToken) && !token.GetUserSID().empty();
-        const auto subjectType = hasSubject ? token.GetSubjectType() : NACLibProto::SUBJECT_TYPE_ANONYMOUS;
-        if (!AppData()->AuditConfig.EnableLogging(TLogClassConfig::ClusterAdmin, TLogClassConfig::Completed, subjectType)) {
+    void AuditLogClearCachedError(const TTokenRecordBase& record, const TString& subject,
+            const TString& remoteAddress, const TString& clearId) const {
+        AUDIT_LOG(
+            const auto ticket = record.GetMaskedTicket();
+            AUDIT_PART("component", "ticket-parser")
+            AUDIT_PART("operation", "CLEAR CACHED TICKET ERROR")
+            AUDIT_PART("clear_id", clearId)
+            AUDIT_PART("subject", subject)
+            AUDIT_PART("remote_address", remoteAddress)
+            AUDIT_PART("node_id", ToString(this->SelfId().NodeId()))
+            AUDIT_PART("status", "SUCCESS")
+            AUDIT_PART("action", record.PendingDelete ? "MARKED_FOR_DELETION" : "REMOVED")
+            AUDIT_PART("ticket", ticket)
+            AUDIT_PART("auth_type", record.GetAuthType())
+            AUDIT_PART("database", record.Database.empty() ? "{none}" : record.Database)
+            AUDIT_PART("error_retryable", record.Error.Retryable ? "true" : "false")
+            AUDIT_PART("responses_left", ToString(record.ResponsesLeft))
+        );
+    }
+
+    void AuditLogClearCachedErrorsSummary(const TClearCachedErrorsResult& result, const TString& subject,
+            const TString& remoteAddress, const TString& clearId, const TString& reason = {}) const {
+        if (!clearId) {
             return;
         }
 
-        const auto remoteAddress = ev.Request.GetRemoteAddr();
         AUDIT_LOG(
             AUDIT_PART("component", "ticket-parser")
-            AUDIT_PART("operation", "CLEAR CACHED TICKET ERRORS")
-            AUDIT_PART("subject", hasSubject ? token.GetUserSID() : "{none}")
-            AUDIT_PART("remote_address", remoteAddress.empty() ? "{none}" : remoteAddress)
+            AUDIT_PART("operation", "CLEAR CACHED TICKET ERRORS SUMMARY")
+            AUDIT_PART("clear_id", clearId)
+            AUDIT_PART("subject", subject)
+            AUDIT_PART("remote_address", remoteAddress)
             AUDIT_PART("node_id", ToString(this->SelfId().NodeId()))
             AUDIT_PART("status", reason.empty() ? "SUCCESS" : "ERROR")
             AUDIT_PART("reason", reason)
@@ -1853,17 +1873,25 @@ private:
         const auto& request = ev->Get()->Request;
         const bool canClearTicketCache = CanClearTicketCache(ev->Get()->UserToken);
         if (request.GetMethod() == HTTP_METHOD_POST && request.GetPostParams().Get("action") == "clear_cache") {
+            using TLogClassConfig = NKikimrConfig::TAuditConfig::TLogClassConfig;
+            NACLibProto::TUserToken token;
+            const bool hasSubject = token.ParseFromString(ev->Get()->UserToken) && !token.GetUserSID().empty();
+            const auto subjectType = hasSubject ? token.GetSubjectType() : NACLibProto::SUBJECT_TYPE_ANONYMOUS;
+            const TString subject = hasSubject ? token.GetUserSID() : "{none}";
+            const auto address = request.GetRemoteAddr();
+            const TString remoteAddress = address.empty() ? "{none}" : address;
+            const TString clearId = AppData()->AuditConfig.EnableLogging(TLogClassConfig::ClusterAdmin, TLogClassConfig::Completed, subjectType)
+                ? CreateGuidAsString() : TString();
             if (!canClearTicketCache) {
-                AuditLogClearCachedErrors(*ev->Get(), {}, "Access denied");
+                AuditLogClearCachedErrorsSummary({}, subject, remoteAddress, clearId, "Access denied");
                 Send(ev->Sender, new NMon::TEvHttpInfoRes(NMonitoring::HTTPFORBIDDEN, 0, NMon::TEvHttpInfoRes::Custom));
                 return;
             }
 
-            const auto result = ClearCachedErrors();
-            AuditLogClearCachedErrors(*ev->Get(), result);
+            const auto result = ClearCachedErrors(subject, remoteAddress, clearId);
+            AuditLogClearCachedErrorsSummary(result, subject, remoteAddress, clearId);
             YDB_LOG_INFO_COMP(NKikimrServices::TICKET_PARSER, "Ticket cache clear requested",
-                {"remoteAddress", request.GetRemoteAddr()},
-
+                {"remoteAddress", address},
                 {"removed", result.Removed},
                 {"marked", result.Marked});
             Send(ev->Sender, new NMon::TEvHttpInfoRes("HTTP/1.1 303 See Other\r\nLocation: /actors/ticket_parser\r\n\r\n",

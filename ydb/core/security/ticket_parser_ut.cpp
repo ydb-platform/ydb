@@ -1,4 +1,5 @@
 #include <ydb/core/testlib/test_client.h>
+#include <ydb/core/testlib/audit_helpers/audit_helper.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/driver/driver.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/table/table.h>
 #include <library/cpp/testing/unittest/registar.h>
@@ -286,6 +287,95 @@ Y_UNIT_TEST_SUITE(TTicketParserTest) {
         UNIT_ASSERT_VALUES_EQUAL(queue.size(), 2);
         UNIT_ASSERT_VALUES_EQUAL(queue.PopValue().Key, "waiting");
         UNIT_ASSERT_VALUES_EQUAL(queue.PopValue().Key, "ready");
+    }
+
+    Y_UNIT_TEST(ClearCachedErrorsAudit) {
+        struct TClearRequest : NMonitoring::TMonService2HttpRequest {
+            TClearRequest()
+                : TMonService2HttpRequest(nullptr, nullptr, nullptr, nullptr, "/actors/ticket_parser", nullptr)
+            {}
+
+            HTTP_METHOD GetMethod() const override {
+                return HTTP_METHOD_POST;
+            }
+
+            const TCgiParameters& GetPostParams() const override {
+                return Params;
+            }
+
+            TString GetRemoteAddr() const override {
+                return PEER_NAME;
+            }
+
+            const TCgiParameters Params{"action=clear_cache"};
+        } request;
+
+        std::vector<std::string> lines;
+        TTestActorRuntime runtime;
+        runtime.AuditLogBackends = Tests::CreateTestAuditLogBackends(lines);
+        runtime.Initialize(TAppPrepare().Unwrap());
+        runtime.GetAppData().AdministrationAllowedSIDs = {"admin"};
+        auto* parser = new TTicketParserAuthenticationOnly(TTicketParserSettings{});
+        const auto parserId = runtime.Register(parser);
+        const auto sender = runtime.AllocateEdgeActor();
+        const auto clear = [&] {
+            runtime.SendAsync(new IEventHandle(parserId, sender,
+                new NMon::TEvHttpInfo(request, NACLib::TUserToken("admin", {}).SerializeAsString())));
+            auto response = runtime.GrabEdgeEvent<NMon::IEvHttpInfoRes>(sender);
+            TStringStream output;
+            response->Get()->Output(output);
+            UNIT_ASSERT_STRING_CONTAINS(output.Str(), "303 See Other");
+        };
+        const auto addError = [&](const TString& key) -> auto& {
+            auto& record = parser->UserTokens.try_emplace(key, key, PEER_NAME, REQUEST_ID).first->second;
+            record.Error = {.Message = "private provider error"};
+            return record;
+        };
+
+        // A disabled audit class must not affect the clear itself.
+        addError("disabled");
+        clear();
+        UNIT_ASSERT(parser->UserTokens.empty());
+
+        using TLogClass = NKikimrConfig::TAuditConfig::TLogClassConfig;
+        NKikimrConfig::TAuditConfig config;
+        auto* logClass = config.AddLogClassConfig();
+        logClass->SetLogClass(TLogClass::ClusterAdmin);
+        logClass->SetEnableLogging(true);
+        logClass->AddLogPhase(TLogClass::Completed);
+        runtime.GetAppData().AuditConfig = config;
+
+        auto& pending = addError("secret-ticket");
+        pending.ResponsesLeft = 1;
+        pending.Database = "/Root/test";
+        const auto masked = pending.GetMaskedTicket();
+        addError("remove").Error.Retryable = false;
+        addError("ready").SetToken(new NACLib::TUserToken("user", {}));
+        addError("waiting").AuthorizeRequests.emplace_back();
+        clear();
+        clear();
+        runtime.Send(parserId, sender, new TEvLdapAuthProvider::TEvEnrichGroupsResponse(
+            "secret-ticket", TEvLdapAuthProvider::EStatus::UNAVAILABLE, {.Message = "LDAP unavailable"}));
+        UNIT_ASSERT(!parser->UserTokens.contains("secret-ticket"));
+
+        // Wait for all prior messages in the audit writer's mailbox.
+        NAudit::SendAuditLog(runtime.SingleSys(), {{"operation", "END OF TEST"}});
+        runtime.WaitFor("audit writer", [&] {
+            return !lines.empty() && lines.back().find("END OF TEST") != std::string::npos;
+        });
+        UNIT_ASSERT_VALUES_EQUAL(lines.size(), 5); // Two summaries, two tickets and the end marker.
+        const auto marked = Tests::FindAuditLine(lines, "action=MARKED_FOR_DELETION");
+        UNIT_ASSERT_STRING_CONTAINS(marked, "ticket=" + masked);
+        UNIT_ASSERT_STRING_CONTAINS(marked, "database=/Root/test");
+        UNIT_ASSERT_STRING_CONTAINS(marked, "responses_left=1");
+        UNIT_ASSERT_STRING_CONTAINS(marked, "error_retryable=true");
+        UNIT_ASSERT_STRING_CONTAINS(Tests::FindAuditLine(lines, "action=REMOVED"), "responses_left=0");
+        UNIT_ASSERT_STRING_CONTAINS(Tests::FindAuditLine(lines, "marked=1"), "removed=1");
+        UNIT_ASSERT_STRING_CONTAINS(Tests::FindAuditLine(lines, "marked=0"), "removed=0");
+        for (const auto& line : lines) {
+            UNIT_ASSERT(line.find("secret-ticket") == std::string::npos);
+            UNIT_ASSERT(line.find("private provider error") == std::string::npos);
+        }
     }
 
     struct TPendingDeleteFixture {

@@ -19,6 +19,7 @@ namespace NKikimr {
 namespace NKqp {
 
 struct TKqpQueryRef;
+class TGenericPlanner;
 
 using TSqlVersion = ui16;
 
@@ -55,6 +56,7 @@ public:
     };
 
     struct TPrepareSettings: public TExecSettings {
+        std::shared_ptr<TGenericPlanner> GenericPlanner;
         TMaybe<bool> IsInternalCall;
         TMaybe<bool> ConcurrentResults;
         bool UsePessimisticLocks = false;
@@ -84,6 +86,7 @@ public:
     virtual ~IKqpHost() {}
 
     virtual TOptimizerCacheOutput TakeOptimizerCacheOutput() = 0;
+    virtual bool HasTableBindings() const = 0;
 
     /* Data queries */
     virtual IAsyncQueryResultPtr ExplainDataQuery(const TKqpQueryRef& query, bool isSql) = 0;

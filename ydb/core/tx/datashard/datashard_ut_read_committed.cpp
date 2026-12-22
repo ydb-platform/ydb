@@ -256,7 +256,7 @@ Y_UNIT_TEST(PessimisticNoneModeConcurrentInserts) {
     UNIT_ASSERT(executor);
     auto counter = MakeIntrusive<TLookupCounter>();
     runtime.RunCall([&] {
-        executor->Enqueue(new TInstallLookupCounter(shard->GetLocalTableId(tableId), counter));
+        return executor->Enqueue(new TInstallLookupCounter(shard->GetLocalTableId(tableId), counter));
     });
     runtime.WaitFor("install lookup counter", [&] { return counter->Installed; });
 

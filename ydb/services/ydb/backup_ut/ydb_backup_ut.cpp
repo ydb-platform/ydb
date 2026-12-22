@@ -2642,6 +2642,26 @@ Y_UNIT_TEST_SUITE(BackupRestore) {
         UNIT_ASSERT_STRINGS_EQUAL(FetchShowCreateDdl(session, "STREAMING QUERY", queryPath), localDdl);
         CreateRestoreLambda(driver, archive.Path(), restoreRoot, NDump::TRestoreSettings().Replace(true))();
         UNIT_ASSERT_STRINGS_EQUAL(FetchShowCreateDdl(session, "STREAMING QUERY", queryPath), archivedDdl);
+
+        ExecuteQuery(session, R"(
+            CREATE STREAMING QUERY `/Root/src/relative` WITH (RUN = FALSE) AS DO BEGIN
+                INSERT INTO `src/output` SELECT * FROM `src/input`;
+            END DO;
+        )", /* isDDL */ true);
+        TTempDir relativeArchive;
+        NDump::TClient client(driver);
+        const auto dumped = client.Dump("/Root/src/relative", relativeArchive.Path());
+        UNIT_ASSERT_C(dumped.IsSuccess(), dumped.GetIssues());
+        const auto relativeSql =
+            TFileInput(relativeArchive.Path().Child("relative").Child(NDump::NFiles::CreateStreamingQuery().FileName)).ReadAll();
+        UNIT_ASSERT_STRING_CONTAINS(relativeSql, "-- database: \"/Root\"");
+
+        const auto restored = client.Restore(relativeArchive.Path(), restoreRoot);
+        UNIT_ASSERT_C(restored.IsSuccess(), restored.GetIssues());
+        const auto relativeDdl = FetchShowCreateDdl(session, "STREAMING QUERY", "/Root/copy/v1/relative");
+        UNIT_ASSERT_STRING_CONTAINS(relativeDdl, "copy/v1/input");
+        UNIT_ASSERT_STRING_CONTAINS(relativeDdl, "copy/v1/output");
+        UNIT_ASSERT(!relativeDdl.Contains("src/"));
     }
 
     Y_UNIT_TEST(StreamingQueryDatabaseDumpRestore) {

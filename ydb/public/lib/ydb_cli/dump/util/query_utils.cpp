@@ -229,6 +229,60 @@ std::optional<TString> DecodeIdentifier(TStringBuf token) {
     return TString(token);
 }
 
+THashSet<TString> CollectQualifiers(const NSQLTranslation::TParsedTokenList& tokens) {
+    TStringBuf previous;
+    THashSet<TString> qualifiers;
+    for (const auto& token : tokens) {
+        if (token.Name == "WS" || token.Name == "COMMENT") {
+            continue;
+        }
+
+        if (token.Name == "DOT" && previous) {
+            if (auto name = DecodeIdentifier(previous)) {
+                qualifiers.insert(std::move(*name));
+            }
+        }
+
+        previous = token.Content;
+    }
+
+    return qualifiers;
+}
+
+void PreserveImplicitAlias(const TRule_named_single_source& source, const TString& path, const THashSet<TString>& qualifiers,
+    NSQLTranslation::TParsedTokenList& tokens) {
+    if (source.HasBlock3() || qualifiers.empty()) {
+        return;
+    }
+
+    const auto& hinted = source.GetRule_hinted_single_source1();
+    TString alias = path;
+    if (!qualifiers.contains(alias)) {
+        // A named VIEW can make the implicit source label "table:index".
+        const auto& read = hinted.GetRule_single_source1().GetAlt_single_source1().GetRule_table_ref1();
+        const auto& key = read.GetBlock3().GetAlt1().GetRule_table_key1();
+        if (!key.HasBlock2() || !key.GetBlock2().GetRule_view_name2().HasAlt_view_name1()) {
+            return;
+        }
+
+        const auto name = DecodeIdentifier(tokens.at(key.GetBlock2().GetRule_view_name2().GetStartTokenIndex()).Content);
+        if (!name) {
+            return;
+        }
+
+        alias += ":" + *name;
+
+        if (!qualifiers.contains(alias)) {
+            return;
+        }
+    }
+
+    // The alias follows table hints and MATCH_RECOGNIZE, before any sampling clause.
+    const auto end =
+        source.HasBlock2() ? source.GetBlock2().GetRule_row_pattern_recognition_clause1().GetEndTokenIndex() : hinted.GetEndTokenIndex();
+    tokens.at(end).Content += " AS " + NKikimr::QuoteYqlIdentifier(alias);
+}
+
 TString AbsolutePath(TStringBuf path, TStringBuf prefix) {
     if (path.StartsWith('/')) {
         return TString(path);
@@ -450,16 +504,23 @@ void TReferenceRewriterBase::VisitReferences(const NProtoBuf::Message& root) {
             if (!binding->HasBlock1()) {
                 BindCte(std::move(name));
             }
-        } else if (const auto* read = dynamic_cast<const TRule_table_ref*>(&message)) {
+        } else if (const auto* source = dynamic_cast<const TRule_named_single_source*>(&message)) {
+            const auto& single = source->GetRule_hinted_single_source1().GetRule_single_source1();
+            if (!single.HasAlt_single_source1()) {
+                return true;
+            }
+
+            const auto& read = single.GetAlt_single_source1().GetRule_table_ref1();
+
             if (VisibleCte) {
-                const auto* name = GetCTERef(*read);
+                const auto* name = GetCTERef(read);
                 if (name && IsVisibleCte(VisibleCte, IdentifierValue(Tokens.at(name->GetStartTokenIndex()).Content))) {
-                    return false;
+                    return true;
                 }
             }
 
-            const auto* cluster = read->HasBlock1() ? &read->GetBlock1().GetRule_cluster_expr1() : nullptr;
-            const auto& key = read->GetBlock3();
+            const auto* cluster = read.HasBlock1() ? &read.GetBlock1().GetRule_cluster_expr1() : nullptr;
+            const auto& key = read.GetBlock3();
             if (!cluster && key.HasAlt2()) {
                 const auto& call = key.GetAlt2();
                 auto name = DecodeIdentifier(Tokens.at(call.GetRule_an_id_expr1().GetStartTokenIndex()).Content);
@@ -468,14 +529,15 @@ void TReferenceRewriterBase::VisitReferences(const NProtoBuf::Message& root) {
                 }
             }
 
-            if (key.HasAlt3() && !read->HasBlock2() && !key.GetAlt3().HasBlock2() && !key.GetAlt3().HasBlock3()
-                && NamedSources.contains(BindingName(key.GetAlt3().GetRule_bind_parameter1()))) {
-                return false;
+            if (key.HasAlt3() && !read.HasBlock2() && !key.GetAlt3().HasBlock2() && !key.GetAlt3().HasBlock3() &&
+                NamedSources.contains(BindingName(key.GetAlt3().GetRule_bind_parameter1()))) {
+                return true;
             }
 
             const auto* table = key.HasAlt1() ? &key.GetAlt1().GetRule_table_key1().GetRule_id_table_or_type1() : nullptr;
-            VisitTable(cluster, read->HasBlock2(), table ? std::optional(table->GetStartTokenIndex()) : std::nullopt, GetTokenIndexRange(*read));
-            return !table;   // Table function arguments can contain subqueries.
+            VisitTable(
+                cluster, read.HasBlock2(), table ? std::optional(table->GetStartTokenIndex()) : std::nullopt, GetTokenIndexRange(read), source);
+            return true;   // Table function arguments and hints can contain subqueries.
         } else {
             return VisitSpecific(message);
         }
@@ -573,7 +635,8 @@ bool TReferenceRewriterBase::VisitSpecific(const google::protobuf::Message& mess
     return true;
 }
 
-void TReferenceRewriterBase::VisitTable(const TRule_cluster_expr* cluster, bool temporary, std::optional<ui32> pathToken, const TTokenIndexRange& range) {
+void TReferenceRewriterBase::VisitTable(const TRule_cluster_expr* cluster, bool temporary, std::optional<ui32> pathToken,
+    const TTokenIndexRange& range, const TRule_named_single_source* source) {
     const bool external = cluster ? RewriteCluster(*cluster, /* allowBinding */ !temporary) : ExternalCluster;
 
     if (temporary) {
@@ -607,7 +670,7 @@ void TReferenceRewriterBase::VisitTable(const TRule_cluster_expr* cluster, bool 
         }
     }
 
-    Tables.push_back({*pathToken, std::move(path), cluster ? nullptr : VisibleCte, {}});
+    Tables.push_back({ *pathToken, std::move(path), cluster ? nullptr : VisibleCte, source, {} });
 }
 
 TString TReferenceRewriterBase::CommonTablePrefix() const {
@@ -655,11 +718,17 @@ void TReferenceRewriterBase::RewriteTables() {
         LiteralTablePrefix = CommonTablePrefix();
     }
 
+    const auto qualifiers = CollectQualifiers(Tokens);
+
     for (const auto& table : Tables) {
         auto& token = Tokens.at(table.TokenIndex).Content;
         const auto& relocated = LiteralTablePrefix && !table.Path.StartsWith('/') ? table.Path : table.RelocatedPath;
         if (relocated != table.Path) {
             token = NKikimr::QuoteYqlIdentifier(relocated);
+
+            if (table.Source) {
+                PreserveImplicitAlias(*table.Source, table.Path, qualifiers, Tokens);
+            }
         }
 
         if (IsVisibleCte(table.VisibleCte, relocated)) {

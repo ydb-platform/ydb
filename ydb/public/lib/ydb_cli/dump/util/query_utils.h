@@ -33,6 +33,7 @@ class TRule_bind_parameter;
 class TRule_cluster_expr;
 class TRule_expr;
 class TRule_named_nodes_stmt;
+class TRule_named_single_source;
 class TRule_object_ref;
 class TRule_pragma_stmt;
 class TRule_sql_query;
@@ -69,7 +70,8 @@ public:
 
 protected:
     virtual bool VisitSpecific(const google::protobuf::Message& message);
-    void VisitTable(const NSQLv1Generated::TRule_cluster_expr* cluster, bool temporary, std::optional<ui32> pathToken, const NSQLTranslationV1::TTokenIndexRange& range);
+    void VisitTable(const NSQLv1Generated::TRule_cluster_expr* cluster, bool temporary, std::optional<ui32> pathToken,
+        const NSQLTranslationV1::TTokenIndexRange& range, const NSQLv1Generated::TRule_named_single_source* source = nullptr);
 
 private:
     class TPathRewriter;
@@ -81,13 +83,14 @@ private:
 
     struct TCteBinding {
         TString Name;
-        const TCteBinding* Outer;
+        const TCteBinding* Outer = nullptr;
     };
 
     struct TTableReference {
-        ui32 TokenIndex;
+        ui32 TokenIndex = 0;
         TString Path;
-        const TCteBinding* VisibleCte;
+        const TCteBinding* VisibleCte = nullptr;
+        const NSQLv1Generated::TRule_named_single_source* Source = nullptr;
         TString RelocatedPath;
     };
 

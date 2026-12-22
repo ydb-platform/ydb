@@ -689,6 +689,14 @@ public:
 
     const TUnorderedIUs& GetColumns() const Y_LIFETIME_BOUND { return Columns_; }
     TUnorderedIUs& GetColumns() Y_LIFETIME_BOUND { return Columns_; }
+    // OriginalPredicate keeps range keys available for lookup rewrites. Once the range is final,
+    // a row source only returns columns used by the remaining plan. Diagnostic plans may lack liveness.
+    const TUnorderedIUs& GetSourceColumns() const Y_LIFETIME_BOUND {
+        if (StorageType == NYql::EStorageType::RowStorage && HasRanges() && Props.Analysis.LiveOut) {
+            return *Props.Analysis.LiveOut;
+        }
+        return Columns_;
+    }
     // Columns needed by embedded programs, independently of consumer liveness.
     // Inspect the OLAP program; never rewrite it as part of column pruning.
     TUnorderedIUs GetRequiredColumns(TExprContext& ctx) const;

@@ -666,6 +666,83 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         TestRangePushdown(ColumnStore);
     }
 
+    Y_UNIT_TEST(RowRangeReadColumns) {
+        NKikimrConfig::TAppConfig appConfig;
+        auto* config = appConfig.MutableTableServiceConfig();
+        config->SetEnableNewRBO(true);
+        config->SetEnableFallbackOnRowTables(false);
+        config->SetEnableFallbackToYqlOptimizer(false);
+        TKikimrRunner kikimr(NKqp::TKikimrSettings(appConfig).SetWithSampleTables(false));
+        auto db = kikimr.GetTableClient();
+        auto session = db.CreateSession().GetValueSync().GetSession();
+        const auto schema = session.ExecuteSchemeQuery(R"(
+            CREATE TABLE t (
+                doc Int64 NOT NULL, id Int64 NOT NULL, line Int64 NOT NULL, flag Int64 NOT NULL,
+                PRIMARY KEY (doc, id)
+            ) WITH (PARTITION_AT_KEYS = (2));
+        )").GetValueSync();
+        UNIT_ASSERT_C(schema.IsSuccess(), schema.GetIssues().ToString());
+
+        NYdb::TValueBuilder rows;
+        rows.BeginList();
+        for (const auto& [doc, id, line, flag] : TVector<std::tuple<i64, i64, i64, i64>>{
+                 {1, 1, 20, 0}, {1, 2, 10, 1}, {2, 1, 30, 1}}) {
+            rows.AddListItem().BeginStruct()
+                .AddMember("doc").Int64(doc)
+                .AddMember("id").Int64(id)
+                .AddMember("line").Int64(line)
+                .AddMember("flag").Int64(flag)
+            .EndStruct();
+        }
+        const auto seed = db.BulkUpsert("/Root/t", rows.EndList().Build()).GetValueSync();
+        UNIT_ASSERT_C(seed.IsSuccess(), seed.GetIssues().ToString());
+        const auto index = session.ExecuteSchemeQuery("ALTER TABLE t ADD INDEX by_line GLOBAL ON (doc, line)").GetValueSync();
+        UNIT_ASSERT_C(index.IsSuccess(), index.GetIssues().ToString());
+
+        auto querySession = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
+        const auto check = [&](const TString& sql, const TString& expected, std::optional<ui64> expectedBytes = {}) {
+            const TString query = "PRAGMA ydb.CostBasedOptimizationLevel = '0'; " + sql;
+            auto result = querySession.ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx(),
+                NYdb::NQuery::TExecuteQuerySettings().StatsMode(NYdb::NQuery::EStatsMode::Basic)).ExtractValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), query << ": " << result.GetIssues().ToString());
+            UNIT_ASSERT_VALUES_EQUAL_C(FormatResultSetYson(result.GetResultSet(0)), expected, query);
+            if (expectedBytes) {
+                ui64 bytes = 0;
+                UNIT_ASSERT(result.GetStats());
+                for (const auto& phase : result.GetStats()->GetQueryPhases()) {
+                    for (const auto& table : phase.GetTableAccess()) {
+                        bytes += table.GetReads().GetBytes();
+                    }
+                }
+                UNIT_ASSERT_VALUES_EQUAL_C(bytes, *expectedBytes, query);
+            }
+        };
+
+        // Each stored Int64 adds eight bytes per row. Both sources need only line.
+        check("SELECT line FROM t VIEW PRIMARY KEY WHERE doc = 1 ORDER BY line", "[[10];[20]]", 16);
+        check("SELECT line FROM t VIEW by_line WHERE doc = 1 ORDER BY line", "[[10];[20]]", 16);
+        check("SELECT line FROM t VIEW PRIMARY KEY WHERE doc IN (1, 2) ORDER BY line", "[[10];[20];[30]]", 24);
+        // A residual filter still needs its inputs, even when one of them also bounds the range.
+        check("SELECT line FROM t VIEW PRIMARY KEY WHERE doc = 1 AND flag = 1", "[[10]]", 32);
+        check("SELECT line FROM t VIEW PRIMARY KEY WHERE doc >= 1 AND doc + flag = 2", "[[10]]", 72);
+        // The index must still supply both primary key columns for the lookup of flag.
+        check("SELECT flag FROM t VIEW by_line WHERE doc = 1 AND line = 10", "[[1]]", 24);
+        // Keep keys used by the projection and by the merge across shards, and count rows with no live columns.
+        check("SELECT doc FROM t VIEW PRIMARY KEY WHERE doc = 1", "[[1];[1]]", 16);
+        check("SELECT line FROM t VIEW PRIMARY KEY WHERE doc >= 1 ORDER BY doc, id", "[[20];[10];[30]]");
+        check("SELECT COUNT(*) FROM t VIEW PRIMARY KEY WHERE doc = 1", "[[2u]]");
+
+        const auto plan = ExecuteExplain(querySession, "SELECT line FROM t VIEW PRIMARY KEY WHERE doc = 1 AND flag = 1");
+        const auto simplified = GetSimplifiedPlan(plan);
+        const auto* read = FindOperatorByStringField(simplified, "Name", "TableRangeScan");
+        UNIT_ASSERT_C(read, plan);
+        UNIT_ASSERT_C(StringArrayFieldContains(*read, "ReadRangesKeys", "doc"), plan);
+        UNIT_ASSERT_C(!StringArrayFieldContains(*read, "ReadColumns", "doc"), plan);
+        UNIT_ASSERT_C(StringArrayFieldContains(*read, "ReadColumns", "line"), plan);
+        UNIT_ASSERT_C(StringArrayFieldContains(*read, "ReadColumns", "flag"), plan);
+        UNIT_ASSERT_VALUES_EQUAL_C((*read)["Columns"].GetArraySafe().size(), 2, plan);
+    }
+
     Y_UNIT_TEST(LiteralRanges) {
         NKikimrConfig::TAppConfig appConfig;
         appConfig.MutableTableServiceConfig()->SetEnableNewRBO(true);

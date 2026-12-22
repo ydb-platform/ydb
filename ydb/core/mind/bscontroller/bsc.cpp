@@ -1124,11 +1124,11 @@ void TBlobStorageController::SetHostRecords(THostRecordMap hostRecords) {
 }
 
 void TBlobStorageController::IssueInitialGroupContent() {
-    auto ev = THolder<TEvControllerNotifyGroupChange>(NActors::NewEvent<TEvControllerNotifyGroupChange>());
+    auto ev = NActors::MakeEventUnique<TEvControllerNotifyGroupChange>();
     for (const auto& kv : GroupMap) {
         ev->Created.push_back(kv.first);
     }
-    Send(StatProcessorActorId, ev.Release());
+    Send(StatProcessorActorId, ev.release());
 }
 
 void TBlobStorageController::ValidateInternalState() {

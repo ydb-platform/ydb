@@ -628,7 +628,7 @@ void TBlobStorageController::UpdateSystemViews() {
 
     if (!SysViewChangedPDisks.empty() || !SysViewChangedVSlots.empty() || !SysViewChangedGroups.empty() ||
             !SysViewChangedStoragePools.empty() || SysViewChangedSettings) {
-        auto update = THolder<TEvControllerUpdateSystemViews>(NActors::NewEvent<TEvControllerUpdateSystemViews>());
+        auto update = NActors::MakeEventUnique<TEvControllerUpdateSystemViews>();
         update->HostRecords = HostRecords;
         update->GroupReserveMin = GroupReserveMin;
         update->GroupReservePart = GroupReservePart;
@@ -851,7 +851,7 @@ void TBlobStorageController::UpdateSystemViews() {
         SysViewChangedStoragePools.clear();
         SysViewChangedSettings = false;
 
-        Send(SystemViewsCollectorId, update.Release());
+        Send(SystemViewsCollectorId, update.release());
     }
 
     Schedule(UpdateSystemViewsPeriod, NActors::NewEvent<TEvPrivate::TEvUpdateSystemViews>());

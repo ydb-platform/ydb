@@ -190,6 +190,17 @@ bool CreateAlterContinuousBackup(TOperationId opId, const TTxTransaction& tx, TO
             }
         }
 
+        // The backup table adds the change metadata column
+        const ui64 maxColumns = backupTablePath.DomainInfo()->GetSchemeLimits().MaxTableColumns;
+        if (ui64(schema.ColumnsSize()) + 1 > maxColumns) {
+            result = {CreateReject(opId, NKikimrScheme::StatusSchemeError, TStringBuilder()
+                << "Too many columns for incremental backup table"
+                << ", table: " << tablePath.PathString()
+                << ", columns: " << schema.ColumnsSize() + 1
+                << ", limit: " << maxColumns)};
+            return false;
+        }
+
         NKikimrSchemeOp::TRotateCdcStream rotateCdcStreamOp;
         rotateCdcStreamOp.SetTableName(tableName);
         rotateCdcStreamOp.SetOldStreamName(*lastStreamName);

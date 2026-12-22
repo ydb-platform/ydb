@@ -144,7 +144,7 @@ void TSubscriberTest::InvalidNotification() {
     const TActorId subscriber = Context->CreateSubscriber<TSchemeBoardEvents::TEvNotifyDelete>(edge, "path");
 
     // send notification directly to subscriber
-    auto* notify = NActors::NewEvent<NInternalEvents::TEvNotifyBuilder>(TPathId(1, 1));
+    auto* notify = new NInternalEvents::TEvNotifyBuilder(TPathId(1, 1));
     notify->SetPathDescription(MakeOpaquePathDescription("", GenerateDescribe("another/path", TPathId(1, 1))));
     Context->Send(subscriber, edge, notify);
 

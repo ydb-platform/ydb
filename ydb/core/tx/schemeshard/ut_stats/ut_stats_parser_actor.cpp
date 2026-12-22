@@ -44,7 +44,7 @@ Y_UNIT_TEST_SUITE(TStatsParserActor) {
         const TActorId sender = runtime.AllocateEdgeActor();
         runtime.Send(parserId, sender, new TEvents::TEvPoison());
 
-        runtime.Send(IEventHandle::Create(parserId, sender,
+        runtime.Send(new IEventHandle(parserId, sender,
             new TEvDataShard::TEvPeriodicTableStats(12345, 1, 2),
             IEventHandle::FlagTrackDelivery));
 

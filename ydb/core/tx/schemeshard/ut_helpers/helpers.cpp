@@ -139,7 +139,7 @@ namespace NSchemeShardUT_Private {
 
         TActorId sender = runtime.AllocateEdgeActor();
         ui64 txId = evRequest->Record.GetTxId();
-        runtime.Send(IEventHandle::Create(proposer, sender, evRequest));
+        runtime.Send(new IEventHandle(proposer, sender, evRequest));
 
         auto evResponse = runtime.GrabEdgeEvent<TEvResponse>(sender);
         UNIT_ASSERT(evResponse);
@@ -2158,7 +2158,7 @@ namespace NSchemeShardUT_Private {
                 tx->AddTables()->SetTablePath(path);
             }
             tx->SetTimeoutMs(timeout.MilliSeconds());
-            runtime.Send(IEventHandle::Create(MakeTxProxyID(), sender, request.Release()));
+            runtime.Send(new IEventHandle(MakeTxProxyID(), sender, request.Release()));
         }
 
         auto ev = runtime.GrabEdgeEventRethrow<TEvTxUserProxy::TEvProposeTransactionStatus>(sender);

@@ -518,7 +518,7 @@ class TSubscriberProxy: public TMonitorableActor<TDerived> {
         }
 
         ReplicaSubscriber = TActorId();
-        this->Send(Parent, NActors::NewEvent<NInternalEvents::TEvNotifyBuilder>(Path, true));
+        this->Send(Parent, new NInternalEvents::TEvNotifyBuilder(Path, true));
         this->Become(&TDerived::StateSleep, Delay, NActors::NewEvent<TEvents::TEvWakeup>());
         Delay = Min(Delay * 2, MaxDelay);
     }
@@ -1172,7 +1172,7 @@ class TSubscriber: public TMonitorableActor<TDerived> {
                 this->Send(proxy, new TEvents::TEvPoisonPill());
             }
         }
-        TActivationContext::Send(IEventHandle::Create(TEvents::TSystem::Unsubscribe, 0, MakeStateStorageProxyID(),
+        TActivationContext::Send(new IEventHandle(TEvents::TSystem::Unsubscribe, 0, MakeStateStorageProxyID(),
             this->SelfId(), nullptr, 0));
 
         TMonitorableActor<TDerived>::PassAway();

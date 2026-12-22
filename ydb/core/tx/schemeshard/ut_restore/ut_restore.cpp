@@ -6875,8 +6875,8 @@ Y_UNIT_TEST_SUITE(TImportTests) {
                 auto notification = MakeHolder<TEvDataShard::TEvSchemaChanged>();
                 notification->Record = record;
                 notification->Record.SetGeneration(record.GetGeneration() + 1);
-                duplicate = THolder<IEventHandle>(IEventHandle::Create(
-                    ev->GetRecipientRewrite(), ev->Sender, notification.Release()));
+                duplicate = MakeHolder<IEventHandle>(
+                    ev->GetRecipientRewrite(), ev->Sender, notification.Release());
             }
         });
 
@@ -15173,7 +15173,7 @@ void CheckIncompleteVectorIndexExport(bool isFs, bool prefixed, EIncompleteIndex
         UNIT_ASSERT(backup.HasYTSettings());
         UNIT_ASSERT_VALUES_EQUAL(backup.GetTable().GetTable().GetTableIndexes(0)
             .IndexImplTableDescriptionsSize(), 1);
-        runtime.Send(IEventHandle::Create(ev->Sender, ev->GetRecipientRewrite(),
+        runtime.Send(new IEventHandle(ev->Sender, ev->GetRecipientRewrite(),
             new TEvSchemeShard::TEvModifySchemeTransactionResult(NKikimrScheme::StatusSchemeError,
                 record.GetTxId(), TTestTxConfig::SchemeShard, "Backup proposal received")));
         return true;

@@ -4547,7 +4547,7 @@ Y_UNIT_TEST_SUITE(TBackupCollectionTests) {
             R"(Name: "MyCollection1")");
         const auto sender = runtime.AllocateEdgeActor();
         const auto subscriber = CreateNotificationSubscriber(runtime, TTestTxConfig::SchemeShard);
-        runtime.Send(IEventHandle::Create(subscriber, sender,
+        runtime.Send(new IEventHandle(subscriber, sender,
             new TEvSchemeShard::TEvNotifyTxCompletion(txId)));
         const auto completion = runtime.GrabEdgeEvent<TEvSchemeShard::TEvNotifyTxCompletionResult>(
             sender, TDuration::Seconds(30));

@@ -354,7 +354,7 @@ void TSchemeShard::RetryNodeSubscribe(ui32 nodeId) {
     }
 
     for (const auto& ownerActorId : nodeState.Owners) {
-        Send(IEventHandle::Create(ownerActorId, SelfId(),
+        Send(new IEventHandle(ownerActorId, SelfId(),
             new TEvSchemeShard::TEvOwnerActorAck(),
             IEventHandle::FlagTrackDelivery | IEventHandle::FlagSubscribeOnSession));
     }

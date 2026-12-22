@@ -104,8 +104,8 @@ class TReplicaPopulator: public TMonitorableActor<TReplicaPopulator> {
         }
 
         auto update = msg->HasDescription()
-            ? THolder<NInternalEvents::TEvUpdateBuilder>(NActors::NewEvent<NInternalEvents::TEvUpdateBuilder>(Owner, Generation, msg->Description))
-            : THolder<NInternalEvents::TEvUpdateBuilder>(NActors::NewEvent<NInternalEvents::TEvUpdateBuilder>(Owner, Generation));
+            ? MakeHolder<NInternalEvents::TEvUpdateBuilder>(Owner, Generation, msg->Description)
+            : MakeHolder<NInternalEvents::TEvUpdateBuilder>(Owner, Generation);
 
         if (msg->HasDeletedLocalPathIds()) {
             auto& deletedLocalPathIds = *update->Record.MutableDeletedLocalPathIds();
@@ -664,8 +664,8 @@ class TPopulator: public TMonitorableActor<TPopulator> {
             Y_ABORT_UNLESS(replicaPopulator != nullptr);
 
             auto update = desc
-                ? THolder<NInternalEvents::TEvUpdateBuilder>(NActors::NewEvent<NInternalEvents::TEvUpdateBuilder>(Owner, Generation, *desc, isDeletion))
-                : THolder<NInternalEvents::TEvUpdateBuilder>(NActors::NewEvent<NInternalEvents::TEvUpdateBuilder>(Owner, Generation, pathId));
+                ? MakeHolder<NInternalEvents::TEvUpdateBuilder>(Owner, Generation, *desc, isDeletion)
+                : MakeHolder<NInternalEvents::TEvUpdateBuilder>(Owner, Generation, pathId);
             if (!isDeletion) {
                 update->SetDescribeSchemeResultSerialized(desc->DescribeSchemeResultSerialized);
             }
@@ -788,10 +788,10 @@ class TPopulator: public TMonitorableActor<TPopulator> {
 
         auto it = Descriptions.find(pathId);
         if (it == Descriptions.end()) {
-            update = THolder<NInternalEvents::TEvUpdateBuilder>(NActors::NewEvent<NInternalEvents::TEvUpdateBuilder>(Owner, Generation, pathId));
+            update = MakeHolder<NInternalEvents::TEvUpdateBuilder>(Owner, Generation, pathId);
         } else {
             const auto& desc = it->second;
-            update = THolder<NInternalEvents::TEvUpdateBuilder>(NActors::NewEvent<NInternalEvents::TEvUpdateBuilder>(Owner, Generation, desc));
+            update = MakeHolder<NInternalEvents::TEvUpdateBuilder>(Owner, Generation, desc);
             update->SetDescribeSchemeResultSerialized(desc.DescribeSchemeResultSerialized);
         }
         update->Record.SetNeedAck(true);
@@ -1015,7 +1015,7 @@ class TPopulator: public TMonitorableActor<TPopulator> {
             if (neededReplicas.contains(it->first)) {
                 ++it;
             } else {
-                TActivationContext::Send(IEventHandle::Create(TEvents::TSystem::Poison, 0, it->second, SelfId(), nullptr, 0));
+                TActivationContext::Send(new IEventHandle(TEvents::TSystem::Poison, 0, it->second, SelfId(), nullptr, 0));
                 ReplicaToReplicaPopulatorBackMap.erase(it->second);
                 ReplicaToReplicaPopulator.erase(it++);
             }
@@ -1116,7 +1116,7 @@ class TPopulator: public TMonitorableActor<TPopulator> {
         for (const auto& x : ReplicaToReplicaPopulator) {
             Send(x.second, new TEvents::TEvPoisonPill());
         }
-        TActivationContext::Send(IEventHandle::Create(TEvents::TSystem::Unsubscribe, 0, MakeStateStorageProxyID(), SelfId(),
+        TActivationContext::Send(new IEventHandle(TEvents::TSystem::Unsubscribe, 0, MakeStateStorageProxyID(), SelfId(),
             nullptr, 0));
 
         TMonitorableActor::PassAway();

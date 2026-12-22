@@ -228,7 +228,7 @@ Y_UNIT_TEST_SUITE(TFileStoreWithReboots) {
         // First delivery advances alter-fs from ConfigureParts to Propose.
         // The second delivery reproduces a late duplicate reply for the same op.
         runtime.Send(suppressed.front().Release(), 0, true);
-        runtime.Send(IEventHandle::Create(recipient, sender, duplicate.Release()), 0, true);
+        runtime.Send(new IEventHandle(recipient, sender, duplicate.Release()), 0, true);
 
         env.TestWaitNotification(runtime, alterTxId);
 

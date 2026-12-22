@@ -660,8 +660,8 @@ namespace {
                     retryable ? "SlowDown" : "AccessDenied", "Injected marker upload failure", retryable);
                 error.SetResponseCode(retryable ? Aws::Http::HttpResponseCode::SERVICE_UNAVAILABLE
                     : Aws::Http::HttpResponseCode::FORBIDDEN);
-                Runtime().Send(IEventHandle::Create(ev->Sender, ev->Recipient,
-                    NActors::NewEvent<TEvPutObjectResponse>(key, TEvPutObjectResponse::TOutcome(std::move(error)))), 0, true);
+                Runtime().Send(new IEventHandle(ev->Sender, ev->Recipient,
+                    new TEvPutObjectResponse(key, TEvPutObjectResponse::TOutcome(std::move(error)))), 0, true);
                 ev.Reset();
             });
             const ui64 exportId = StartCompletionMarkerExport();
@@ -2116,8 +2116,8 @@ namespace {
                     auto notification = MakeHolder<TEvDataShard::TEvSchemaChanged>();
                     notification->Record = record;
                     notification->Record.SetGeneration(record.GetGeneration() + 1);
-                    duplicate = THolder<IEventHandle>(IEventHandle::Create(
-                        ev->GetRecipientRewrite(), ev->Sender, notification.Release()));
+                    duplicate = MakeHolder<IEventHandle>(
+                        ev->GetRecipientRewrite(), ev->Sender, notification.Release());
                 }
                 if (record.GetOrigin() == partition00) {
                     ++partition00Reports;
@@ -3041,8 +3041,8 @@ Y_UNIT_TEST_SUITE_F(TExportToS3Tests, TExportFixture) {
             }
             Aws::Client::AWSError<Aws::S3::S3Errors> error(Aws::S3::S3Errors::ACCESS_DENIED, "AccessDenied", "Injected shard failure", false);
             error.SetResponseCode(Aws::Http::HttpResponseCode::FORBIDDEN);
-            Runtime().Send(IEventHandle::Create(ev->Sender, ev->Recipient,
-                NActors::NewEvent<TEvPutObjectResponse>(key, TEvPutObjectResponse::TOutcome(std::move(error)))), 0, true);
+            Runtime().Send(new IEventHandle(ev->Sender, ev->Recipient,
+                new TEvPutObjectResponse(key, TEvPutObjectResponse::TOutcome(std::move(error)))), 0, true);
             ev.Reset();
         });
         const ui64 exportId = StartCompletionMarkerExport();
@@ -4999,8 +4999,8 @@ partitioning_settings {
         Aws::Client::AWSError<Aws::S3::S3Errors> error(
             Aws::S3::S3Errors::ACCESS_DENIED, "AccessDenied", "Injected schema upload failure", false);
         error.SetResponseCode(Aws::Http::HttpResponseCode::FORBIDDEN);
-        Runtime().Send(IEventHandle::Create(failed->Sender, failed->Recipient,
-            NActors::NewEvent<TEvPutObjectResponse>(TString(failed->Get()->Request.GetKey()),
+        Runtime().Send(new IEventHandle(failed->Sender, failed->Recipient,
+            new TEvPutObjectResponse(TString(failed->Get()->Request.GetKey()),
                 TEvPutObjectResponse::TOutcome(std::move(error)))), 0, true);
 
         // Poison is sent after cancellation commits. No further response from

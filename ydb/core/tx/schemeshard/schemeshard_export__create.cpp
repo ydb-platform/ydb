@@ -1627,7 +1627,7 @@ private:
                         }
 
                         ctx.TActivationContext::Schedule(TDuration::Seconds(10),
-                            IEventHandle::Create(Self->SelfId(), Self->SelfId(), ev.Release()));
+                            new IEventHandle(Self->SelfId(), Self->SelfId(), ev.Release()));
                         Self->TxIdToExport[txId] = {exportInfo->Id, itemIdx};
 
                         return;

@@ -530,7 +530,7 @@ private:
         ));
 
         SendProgressUpdate();
-        TActivationContext::Schedule(ProgressPollingInterval, IEventHandle::Create(Populator, SelfId(), new TSchemeBoardMonEvents::TEvInfoRequest(1)));
+        TActivationContext::Schedule(ProgressPollingInterval, new IEventHandle(Populator, SelfId(), new TSchemeBoardMonEvents::TEvInfoRequest(1)));
     }
 
     void Handle(TSchemeBoardMonEvents::TEvInfoResponse::TPtr& ev) {
@@ -552,7 +552,7 @@ private:
             return ReplySuccess();
         }
 
-        TActivationContext::Schedule(ProgressPollingInterval, IEventHandle::Create(Populator, SelfId(), new TSchemeBoardMonEvents::TEvInfoRequest(1)));
+        TActivationContext::Schedule(ProgressPollingInterval, new IEventHandle(Populator, SelfId(), new TSchemeBoardMonEvents::TEvInfoRequest(1)));
     }
 
     void SendProgressUpdate() {

@@ -931,7 +931,7 @@ void TSideEffects::DoUpdateTempDirsToMakeState(TSchemeShard* ss, const TActorCon
         }
 
         if (it == tempDirsByOwner.end()) {
-            ctx.Send(IEventHandle::Create(ownerActorId, ss->SelfId(),
+            ctx.Send(new IEventHandle(ownerActorId, ss->SelfId(),
                 new TEvSchemeShard::TEvOwnerActorAck(),
                 IEventHandle::FlagTrackDelivery | IEventHandle::FlagSubscribeOnSession));
 

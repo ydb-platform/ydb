@@ -1716,7 +1716,7 @@ struct TLoadAndSplitSimulator {
                             << Endl;
 
                         TestRuntime->SendAsync(
-                            IEventHandle::Create(
+                            new IEventHandle(
                                 readRequestTarget,
                                 SenderActorId,
                                 MakeSimpleReadRequest().release()
@@ -1933,7 +1933,7 @@ struct TLoadAndSplitSimulator {
                         msg_copy->Record.CopyFrom(msg->Record);
 
                         std::unique_ptr<IEventHandle> msg_copy_handle(
-                            IEventHandle::Create(
+                            new IEventHandle(
                                 ev->GetRecipientRewrite(),
                                 ev->Sender,
                                 msg_copy.release(),

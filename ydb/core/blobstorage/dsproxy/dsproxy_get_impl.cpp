@@ -362,7 +362,8 @@ EStrategyOutcome TGetImpl::RunBoldStrategy(TLogContext &logCtx) {
     if (MustRestoreFirst) {
         strategies.push_back(&s2);
     }
-    return Blackboard.RunStrategies(logCtx, strategies, AccelerationParams);
+    return Blackboard.RunStrategies(logCtx, strategies, AccelerationParams, nullptr, GetExpiredVDiskSet(),
+        TBlobStorageGroupInfo::EQuorum::Read);
 }
 
 EStrategyOutcome TGetImpl::RunMirror3dcStrategy(TLogContext &logCtx) {
@@ -370,7 +371,8 @@ EStrategyOutcome TGetImpl::RunMirror3dcStrategy(TLogContext &logCtx) {
         return EStrategyOutcome::Error("Mirror-3-dc read exceeds the group failure model");
     }
     return Blackboard.RunStrategy(logCtx,
-        TMirror3dcGetStrategy(NodeLayout, PhantomCheck, MustRestoreFirst, false), AccelerationParams);
+        TMirror3dcGetStrategy(NodeLayout, PhantomCheck, MustRestoreFirst, false), AccelerationParams, nullptr,
+        GetExpiredVDiskSet(), TBlobStorageGroupInfo::EQuorum::Read);
 }
 
 EStrategyOutcome TGetImpl::RunMirror3of4Strategy(TLogContext &logCtx) {
@@ -381,7 +383,8 @@ EStrategyOutcome TGetImpl::RunMirror3of4Strategy(TLogContext &logCtx) {
     if (MustRestoreFirst) {
         strategies.push_back(&s2);
     }
-    return Blackboard.RunStrategies(logCtx, strategies, AccelerationParams);
+    return Blackboard.RunStrategies(logCtx, strategies, AccelerationParams, nullptr, GetExpiredVDiskSet(),
+        TBlobStorageGroupInfo::EQuorum::Read);
 }
 
 EStrategyOutcome TGetImpl::RunStrategies(TLogContext &logCtx) {

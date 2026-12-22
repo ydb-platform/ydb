@@ -244,13 +244,13 @@ TRdmaCtx* GetCtx(const NInterconnect::TAddress& addr) {
 
 }
 
-class TNetworkInterfaceCache{
+class TNetworkInterfaceCache {
 public:
     TNetworkInterfaceCache() {
         Interfaces = NAddr::GetNetworkInterfaces();
     }
     TRdmaCtx* GetAndUpdate(const TString& interfaceName) {
-        //TODO: Maybe implement invalidation by time?
+        //TODO: Maybe implement invalidation and rescan ifaces
         {
             std::shared_lock lock(Mtx);
             auto it = Cache.find(interfaceName);
@@ -264,24 +264,25 @@ public:
             if (it != Cache.end()) {
                 return it->second;
             }
-            TRdmaCtx* linkLocalCtx = nullptr;
+            TRdmaCtx* ifaceCtx = nullptr;
             for (const auto& interface : Interfaces) {
                 if (interface.Name == interfaceName) {
                     NInterconnect::TAddress address(*interface.Address);
                     if (TRdmaCtx* ctx = GetCtx(address)) {
                         if (!address.IsLinkLocal()) {
-                            return ctx;
+                            ifaceCtx = ctx;
+                            break;
                         }
-                        if (!linkLocalCtx) {
-                            linkLocalCtx = ctx;
+                        if (!ifaceCtx) {
+                            ifaceCtx = ctx;
                         }
                     }
                 }
             }
-            if (linkLocalCtx) {
-                Cache[interfaceName] = linkLocalCtx;
+            if (ifaceCtx) {
+                Cache[interfaceName] = ifaceCtx;
             }
-            return linkLocalCtx;
+            return ifaceCtx;
         }
     }
 private:

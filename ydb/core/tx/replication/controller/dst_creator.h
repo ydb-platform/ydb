@@ -3,6 +3,10 @@
 #include "replication.h"
 #include "required.h"
 
+#include <util/generic/hash_set.h>
+
+#include <optional>
+
 namespace NKikimrSchemeOp {
     class TTableReplicationConfig;
 }
@@ -50,6 +54,13 @@ struct TDstCreatorSettings {
     TString StreamPath;
     bool StrictOwnership = false;
     bool ProbeOnly = false; // report only whether the destination is ours
+    std::optional<THashSet<TString>> IndexTargets; // src paths of the table's index targets relative to it; unset skips the check
+};
+
+enum class ETopicBootstrap {
+    Create,
+    Import,
+    Switchover,
 };
 
 struct TDstTopicCreatorSettings {
@@ -62,7 +73,7 @@ struct TDstTopicCreatorSettings {
     TRequired<ui64> TargetId;
     TRequired<TString> SrcPath;
     TRequired<TString> DstPath;
-    bool Switchover = false;
+    ETopicBootstrap Bootstrap = ETopicBootstrap::Create;
 };
 
 IActor* CreateDstCreator(TReplication* replication, ui64 targetId, const TActorContext& ctx, bool probeOnly = false);

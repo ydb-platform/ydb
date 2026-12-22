@@ -33,6 +33,7 @@ namespace NKikimr::NBlobDepot {
         // Physical assimilate exposes storage-info versions as blocks keyed by the complemented tablet ID.
         std::map<ui64, ui32> BridgeBlocks;
         friend class TBlobDepot;
+        friend class TRecommissioner;
         void IndexBridgeBlock(ui64 tabletId, const TBlock& block);
 
         // tablets whose data still has to be dropped after a complete deletion has been seen; the

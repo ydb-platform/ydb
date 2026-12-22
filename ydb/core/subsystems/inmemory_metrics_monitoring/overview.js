@@ -41,13 +41,13 @@ function draw(){
 const labels=values=>(values||[]).map(label=>label.name+'='+label.value).join(', ');
 function entries(id,values){
     $(id).replaceChildren();
-    for(const [label,value] of values)$(id).append(text('dt',label),text('dd',value));
+    for(const [label,value] of values)$(id).append(text('dt',label),text('dd',value===undefined?'Unavailable':String(value)));
 }
 const lineColumns=[
     {title:'ID',value:r=>r.line.id},
     {title:'Line',value:r=>r.line.name},
     {title:'Metrics',value:r=>r.names.join(', ')},
-    {title:'Series',value:r=>r.line.field_count,descending:true},
+    {title:'Series',value:r=>r.line.field_count??r.line.fields.length,descending:true},
     {title:'Labels',value:r=>r.lineLabels},
     {title:'Frontend',value:r=>r.line.frontend},
     {title:'Chunks',value:r=>r.line.chunks,descending:true},
@@ -76,7 +76,14 @@ if(poolPage){
 }
 function drawLines(){
     if(!data)return;
-    const needle=$('filter').value.toLowerCase(),rows=document.createDocumentFragment();
+    const filter=$('filter'),truncated=data.lines.some(line=>line.fields_truncated);
+    let note=$('fields-note');
+    if(truncated&&!note){
+        note=text('p','Some series counts are incomplete. Metric-name search only covers the fields returned by the server.');
+        note.id='imo-fields-note';note.setAttribute('role','status');filter.after(note);
+    }
+    if(note)note.hidden=!truncated;
+    const needle=filter.value.toLowerCase(),rows=document.createDocumentFragment();
     const hideClosed=$('hide-closed').checked;
     const matches=[];
     for(const line of data.lines){
@@ -104,8 +111,8 @@ function drawLines(){
         for(const metric of names){
             const link=text('a',metric);link.href='metrics?'+new URLSearchParams({metric});metrics.append(link);
         }
-        row.append(text('td',line.id),name,metrics,text('td',line.field_count),text('td',lineLabels),text('td',line.frontend),
-            text('td',line.chunks),text('td',state));
+        row.append(text('td',line.id),name,metrics,text('td',line.fields_truncated?line.fields.length+'+':line.field_count??line.fields.length),text('td',lineLabels),text('td',line.frontend),
+            text('td',line.chunks??'Unavailable'),text('td',state));
         rows.append(row);
     }
     $('lines').replaceChildren(rows);

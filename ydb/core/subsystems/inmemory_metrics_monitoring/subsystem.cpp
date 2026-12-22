@@ -12,7 +12,6 @@
 #include <util/generic/hash.h>
 #include <util/string/cast.h>
 #include <util/string/builder.h>
-
 #include <algorithm>
 
 namespace NKikimr::NInMemoryMetricsMonitoring {
@@ -25,6 +24,7 @@ class TViewer : public TActorBootstrapped<TViewer> {
         ui64 Cookie = 0;
         int SubRequestId = 0;
         TDuration Period;
+        TMonotonic Deadline;
         bool IncludeHistory = false;
         bool Overview = false;
         TString Pool;
@@ -33,6 +33,7 @@ class TViewer : public TActorBootstrapped<TViewer> {
     const TString InstanceId = CreateGuidAsString();
     THashMap<ui64, TRequest> Pending;
     ui64 NextRequest = 0;
+    bool WakeupScheduled = false;
 
     void Reply(const TRequest& request, TStringBuf status, const TString& body) {
         TStringBuilder response;
@@ -53,6 +54,20 @@ class TViewer : public TActorBootstrapped<TViewer> {
         TStringBuf page = params.Get("page");
         bool overview = page == "overview" || page == "dashboard" || page == "pool";
         if (params.Get("format") != "json") {
+            TStringBuf uri = ev->Get()->Request.GetUri();
+            if (uri.Before('?') == "/actors/metrics/" && uri.find_first_of("\r\n") == TStringBuf::npos) {
+                // The handler lookup strips the slash, but the browser still uses it
+                // to resolve relative URLs. A relative redirect keeps /node/<id>.
+                TStringBuilder response;
+                response << "HTTP/1.1 302 Found\r\nLocation: ../metrics";
+                if (size_t query = uri.find('?'); query != TStringBuf::npos) {
+                    response << uri.SubStr(query);
+                }
+                response << "\r\nContent-Length: 0\r\nCache-Control: no-store\r\n\r\n";
+                Send(ev->Sender, new NMon::TEvHttpInfoRes(response, ev->Get()->SubRequestId,
+                    NMon::IEvHttpInfoRes::Custom), 0, ev->Cookie);
+                return;
+            }
             Send(ev->Sender, new NMon::TEvHttpInfoRes(
                 overview ? RenderOverviewPage() : RenderPage(),
                 ev->Get()->SubRequestId), 0, ev->Cookie);
@@ -95,8 +110,13 @@ class TViewer : public TActorBootstrapped<TViewer> {
             Error(request, "503 Service Unavailable", "Metrics registry is busy or stopped");
             return;
         }
+        request.Deadline = TActivationContext::Monotonic() + TDuration::Seconds(10);
         Pending.emplace(id, request);
-        Schedule(TDuration::Seconds(10), new TEvents::TEvWakeup(id));
+        // All requests have the same timeout, so a new deadline cannot precede the armed wakeup.
+        if (!WakeupScheduled) {
+            Schedule(request.Deadline, new TEvents::TEvWakeup());
+            WakeupScheduled = true;
+        }
     }
 
     void Handle(TEvInMemoryMetricsSnapshot::TPtr ev) {
@@ -112,11 +132,21 @@ class TViewer : public TActorBootstrapped<TViewer> {
             request.Overview ? std::span<const TMetricPoolUsage>(ev->Get()->Pools) : std::span<const TMetricPoolUsage>(), request.Pool));
     }
 
-    void Handle(TEvents::TEvWakeup::TPtr ev) {
-        const auto it = Pending.find(ev->Get()->Tag);
-        if (it != Pending.end()) {
-            Error(it->second, "504 Gateway Timeout", "Metrics snapshot timed out");
-            Pending.erase(it);
+    void Handle(TEvents::TEvWakeup::TPtr) {
+        TMonotonic now = TActivationContext::Monotonic();
+        TMonotonic next = TMonotonic::Max();
+        for (THashMap<ui64, TRequest>::iterator it = Pending.begin(); it != Pending.end();) {
+            if (it->second.Deadline <= now) {
+                Error(it->second, "504 Gateway Timeout", "Metrics snapshot timed out");
+                Pending.erase(it++);
+            } else {
+                next = std::min(next, it->second.Deadline);
+                ++it;
+            }
+        }
+        WakeupScheduled = !Pending.empty();
+        if (WakeupScheduled) {
+            Schedule(next, new TEvents::TEvWakeup());
         }
     }
 

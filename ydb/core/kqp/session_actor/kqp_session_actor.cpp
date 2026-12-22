@@ -240,6 +240,7 @@ public:
             TIntrusivePtr<NACLib::TUserContext> userCtx)
         : Owner(owner)
         , QueryCache(std::move(queryCache))
+        , CountPlanUsageInSession(!QueryCache->CountsAccesses())
         , SessionId(sessionId)
         , ResourceManager_(std::move(resourceManager))
         , CaFactory_(std::move(caFactory))
@@ -783,7 +784,15 @@ public:
         if (admissionResult == EAdmissionResult::Reject) {
             google::protobuf::RepeatedPtrField<Ydb::Issue::IssueMessage> issues;
             NYql::IssuesToMessage(std::move(ev->Get()->Issues), &issues);
-            ReplyQueryError(ev->Get()->Status, TStringBuilder() << "Query failed during adding/waiting in workload pool " << poolId, issues);
+            const auto status = ev->Get()->Status;
+            TString message;
+            if (issues.empty() || (status != Ydb::StatusIds::NOT_FOUND && status != Ydb::StatusIds::UNAUTHORIZED)) {
+                message = "Query failed during resource pool admission";
+                if (poolId) {
+                    message += " for \"" + poolId + "\"";
+                }
+            }
+            ReplyQueryError(status, message, std::move(issues));
             return;
         }
 
@@ -939,10 +948,12 @@ public:
         if (QueryState->TryGetFromCache(*QueryCache, query, Counters, SelfId(), QuickPathWarmupAttribution()) && !QueryState->CompileResult->NeedToSplit) {
             LWTRACK(KqpSessionQueryCompiled, QueryState->Orbit, TStringBuilder() << QueryState->CompileResult->Status);
 
+            if (CountPlanUsageInSession) {
+                QueryState->CompileResult->IncUsage();
+            }
             // even if we have successfully compilation result, it doesn't mean anything
             // in terms of current schema version of the table if response of compilation is from the cache.
             // because of that, we are forcing to run schema version check
-            QueryState->CompileResult->IncUsage();
             if (QueryState->NeedCheckTableVersions()) {
                 auto ev = QueryState->BuildNavigateKeySet();
                 Send(MakeSchemeCacheID(), ev.release(), 0, 0, QueryState->KqpSessionSpan.GetTraceId());
@@ -1046,12 +1057,11 @@ public:
             return;
         }
 
-        QueryState->CompileResult->IncUsage();
+        if (CountPlanUsageInSession) {
+            QueryState->CompileResult->IncUsage();
+        }
         LWTRACK(KqpSessionQueryCompiled, QueryState->Orbit, TStringBuilder() << QueryState->CompileResult->Status);
-        // even if we have successfully compilation result, it doesn't mean anything
-        // in terms of current schema version of the table if response of compilation is from the cache.
-        // because of that, we are forcing to run schema version check
-        if (QueryState->NeedCheckTableVersions()) {
+        if (ev->Get()->CheckTableVersions || QueryState->NeedCheckTableVersions()) {
             auto ev = QueryState->BuildNavigateKeySet();
             Send(MakeSchemeCacheID(), ev.release(), 0, 0, QueryState->KqpSessionSpan.GetTraceId());
             return;
@@ -1359,6 +1369,7 @@ public:
         auto snapMgrActorId = RegisterWithSameMailbox(snapMgr);
 
         auto ev = std::make_unique<TEvKqpSnapshot::TEvCreateSnapshotRequest>(QueryState->GetTableIdsForSnapshot(), QueryId, std::move(QueryState->Orbit));
+        ev->SessionId = SessionId;
         Send(snapMgrActorId, ev.release(), 0, 0, QueryState->AcquireSnapshotSpan.GetTraceId());
     }
 
@@ -2761,7 +2772,7 @@ public:
     void InvalidateQuery() {
         if (QueryState->CompileResult) {
             auto invalidateEv = MakeHolder<TEvKqp::TEvCompileInvalidateRequest>(
-                QueryState->CompileResult, Settings.DbCounters);
+                QueryState->CompileResult->Uid, QueryState->PublishedEntry, Settings.DbCounters);
 
             Send(MakeKqpCompileServiceID(SelfId().NodeId()), invalidateEv.Release());
         }
@@ -4677,6 +4688,7 @@ private:
 private:
     TActorId Owner;
     TKqpQueryCachePtr QueryCache;
+    const bool CountPlanUsageInSession;
     TString SessionId;
 
     std::shared_ptr<NKikimr::NKqp::NRm::IKqpResourceManager> ResourceManager_;

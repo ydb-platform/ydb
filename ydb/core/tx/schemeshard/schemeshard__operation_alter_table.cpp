@@ -7,6 +7,7 @@
 #include <ydb/core/base/auth.h>
 #include <ydb/core/base/hive.h>
 #include <ydb/core/base/subdomain.h>
+#include <ydb/core/protos/generated_column.pb.h>
 
 #include <util/generic/algorithm.h>
 
@@ -1019,9 +1020,11 @@ public:
                     return result;
                 }
             }
-            if (AnyOf(alter.GetColumns(), [](const auto& column) { return column.HasDefaultFromExpression(); })) {
+            if (AnyOf(alter.GetColumns(), [](const auto& column) {
+                return column.DefaultValue_case() != NKikimrSchemeOp::TColumnDescription::DEFAULTVALUE_NOT_SET;
+            })) {
                 result->SetError(NKikimrScheme::StatusPreconditionFailed,
-                    "Cannot set an expression default on replicated table");
+                    "Cannot alter column defaults on replicated table");
                 return result;
             }
         }

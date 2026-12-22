@@ -4,6 +4,7 @@
 #include <ydb/core/blobstorage/ut_blobstorage/lib/ut_helpers.h>
 #include <ydb/core/blob_depot/events.h>
 #include <ydb/core/base/counters.h>
+#include <ydb/core/base/hive.h>
 #include <ydb/core/base/tablet.h>
 #include <ydb/core/base/tablet_resolver.h>
 #include <ydb/core/control/lib/immediate_control_board_impl.h>
@@ -12,13 +13,14 @@
 #include <ydb/library/testlib/helpers.h>
 
 #ifndef KIKIMR_DISABLE_S3_OPS
-#include <ydb/core/base/hive.h>
 #include <ydb/core/base/services/blobstorage_service_id.h>
 #include <ydb/core/blob_depot/blob_limits.h>
 #include <ydb/core/blob_depot/s3_router_events.h>
 #include <ydb/core/blob_depot/schema.h>
 #include <ydb/core/tablet_flat/shared_cache_events.h>
 #include <ydb/core/tablet_flat/shared_sausagecache.h>
+#include <ydb/core/tablet_flat/test/libs/exec/s3_part.h>
+#include <ydb/core/tablet_flat/test/libs/exec/dummy.h>
 #include <ydb/core/blob_depot/types.h>
 #include <ydb/core/protos/s3_settings.pb.h>
 #include <ydb/core/protos/tx_proxy.pb.h>
@@ -524,6 +526,37 @@ Y_UNIT_TEST_SUITE(BlobDepot) {
         TestBasicBlock(tenv, 100, tenv.BlobDepot);
     }
 
+    Y_UNIT_TEST(BlockCacheInvalidatedOnUpdateAndReboot) {
+        ui32 seed;
+        LoadSeed(seed);
+        TBlobDepotTestEnvironment tenv(seed);
+        auto& env = *tenv.Env;
+        constexpr ui64 tabletId = 100;
+        auto blockAndRead = [&](ui32 issuerNode, ui32 generation) {
+            const auto issuer = env.Runtime->AllocateEdgeActor(issuerNode);
+            SendTEvBlock(env, issuer, tenv.BlobDepot, tabletId, generation);
+            const auto block = CaptureTEvBlockResult(env, issuer);
+            UNIT_ASSERT_VALUES_EQUAL(block->Get()->Status, NKikimrProto::OK);
+
+            const auto reader = env.Runtime->AllocateEdgeActor(1);
+            env.Runtime->WrapInActorContext(reader, [&] {
+                SendToBSProxy(reader, tenv.BlobDepot, new TEvBlobStorage::TEvGetBlock(tabletId, TInstant::Max()));
+            });
+            const auto result = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvGetBlockResult>(reader);
+            UNIT_ASSERT_VALUES_EQUAL(result->Get()->Status, NKikimrProto::OK);
+            UNIT_ASSERT_VALUES_EQUAL(result->Get()->BlockedGeneration, generation);
+        };
+
+        blockAndRead(1, 1);
+        // A successful BLOCK on node 1 granted a lease even though it never queried the tablet.
+        blockAndRead(2, 2);
+        const auto depot = TryGetBlobDepotTabletId(env, tenv.BlobDepot);
+        UNIT_ASSERT(depot);
+        RebootBlobDepotTablet(env, *depot);
+        // The new depot generation cannot notify node 1 about its QueryBlocks lease from before the reboot.
+        blockAndRead(2, 3);
+    }
+
     Y_UNIT_TEST(StorageInfoVersion) {
         ui32 seed;
         LoadSeed(seed);
@@ -871,6 +904,321 @@ Y_UNIT_TEST_SUITE(BlobDepot) {
         }
     }
 
+    Y_UNIT_TEST(RecommissionAfterTabletRestart) {
+        TRecommissionFixture f;
+        f.Decommit();
+        f.WriteThroughDepot();
+        const auto restarted = f.Env.Runtime->GetClock();
+        RebootBlobDepotTablet(f.Env, f.Describe().GetVirtualGroupInfo().GetBlobDepotId());
+        // The tablet lost its list of lease holders. Count the unknown lease from restart, even
+        // when the controller asks for preparation later.
+        f.Env.Sim(TDuration::Seconds(25));
+        f.Recommission();
+        f.Env.Sim(TDuration::Seconds(15));
+        UNIT_ASSERT(!f.Describe().VSlotIdSize());
+        f.WaitFor([](const auto& group) { return group.VSlotIdSize(); });
+        UNIT_ASSERT(f.Env.Runtime->GetClock() < restarted + TDuration::Seconds(75));
+        f.WaitFor([](const auto& group) { return !group.HasVirtualGroupInfo() && group.VSlotIdSize(); });
+        f.CheckReads();
+    }
+
+    Y_UNIT_TEST(RecommissionLostForwardReply) {
+        bool hold = true;
+        ui32 replies = 0;
+        TRecommissionFixture f;
+        f.Env.Runtime->FilterFunction = [&](ui32, std::unique_ptr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() == TEvBlobStorage::EvControllerGroupDecommittedResponse) {
+                ++replies;
+                if (hold) {
+                    ev->Get<TEvBlobStorage::TEvControllerGroupDecommittedResponse>()->Record.SetStatus(NKikimrProto::ERROR);
+                }
+            }
+            return true;
+        };
+        f.Decommit();
+        f.WaitFor([&](const auto&) { return replies != 0; });
+        f.WriteThroughDepot();
+        f.Recommission();
+        f.Env.Sim(TDuration::Seconds(5));
+        UNIT_ASSERT(!f.Describe().VSlotIdSize());
+        const auto failed = replies;
+        hold = false;
+        f.WaitFor([&](const auto&) { return replies > failed; });
+        f.Env.Runtime->FilterFunction = {};
+        f.WaitFor([](const auto& group) {
+            return group.GetVirtualGroupInfo().GetDecommitStatus() == TRecommissionFixture::D::RECOMMISSIONING &&
+                group.VSlotIdSize();
+        });
+        const auto generation = f.Describe().GetGroupGeneration();
+        f.Recommission();
+        UNIT_ASSERT_VALUES_EQUAL(f.Describe().GetGroupGeneration(), generation);
+        f.Recommission(true);
+        f.WaitFor([](const auto& group) {
+            return group.GetVirtualGroupInfo().GetDecommitStatus() == TRecommissionFixture::D::DONE && !group.VSlotIdSize();
+        });
+        f.Env.Sim(TDuration::Seconds(10));
+        f.CheckReads();
+    }
+
+    Y_UNIT_TEST(RecommissionRoundTrip) {
+        bool sealed = false;
+        ui32 cleanupNode = 0;
+        std::unique_ptr<IEventHandle> cleanup;
+        TRecommissionFixture f;
+        f.Decommit();
+        f.WriteThroughDepot();
+        const ui64 depot = f.Describe().GetVirtualGroupInfo().GetBlobDepotId();
+        f.Env.Runtime->FilterFunction = [&](ui32, std::unique_ptr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() == TEvBlobDepot::EvApplyConfigResult) {
+                const auto& record = ev->Get<TEvBlobDepot::TEvApplyConfigResult>()->Record;
+                if (record.GetTabletId() == depot && record.HasRecommissionedGeneration()) {
+                    sealed = true;
+                    return false;
+                }
+            }
+            return true;
+        };
+        f.Recommission();
+        f.WaitFor([&](const auto&) { return sealed; });
+        UNIT_ASSERT_VALUES_EQUAL(f.Describe().GetVirtualGroupInfo().GetBlobDepotId(), depot);
+        f.Env.Runtime->FilterFunction = [&](ui32 node, std::unique_ptr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() == TEvHive::EvGetTabletStorageInfoResult &&
+                    ev->Get<TEvHive::TEvGetTabletStorageInfoResult>()->Record.GetTabletID() == depot) {
+                cleanupNode = node;
+                cleanup = std::move(ev);
+                return false;
+            }
+            return true;
+        };
+        RebootBlobDepotTablet(f.Env, depot);
+        f.WaitFor([&](const auto&) { return !!cleanup; });
+        f.Env.Runtime->FilterFunction = {};
+        const auto group = f.Describe();
+        UNIT_ASSERT(group.GetVirtualGroupInfo().GetState() == NKikimrBlobStorage::EVirtualGroupState::DELETING);
+        UNIT_ASSERT(!group.GetVirtualGroupInfo().GetBlobDepotId());
+        f.CheckReads();
+        f.Env.Runtime->Send(cleanup.release(), cleanupNode);
+        f.WaitFor([](const auto& group) { return !group.HasVirtualGroupInfo() && group.VSlotIdSize(); });
+        f.CheckReads();
+        const auto edge = f.Env.Runtime->AllocateEdgeActor(1);
+        f.Env.Runtime->WrapInActorContext(edge, [&] {
+            SendToBSProxy(edge, f.Group, new TEvBlobStorage::TEvGetBlock(f.Tablet, TInstant::Max()));
+        });
+        auto result = f.Env.WaitForEdgeActorEvent<TEvBlobStorage::TEvGetBlockResult>(edge);
+        UNIT_ASSERT_VALUES_EQUAL(result->Get()->Status, NKikimrProto::OK);
+        UNIT_ASSERT_VALUES_EQUAL(result->Get()->BlockedGeneration, 1);
+        f.Blobs.emplace_back(f.Test.DataGen(4096), f.Tablet, 3, 3);
+        VerifiedPut(f.Env, 1, f.Group, f.Blobs.back(), f.State);
+        f.Env.RestartNode(f.Env.Settings.ControllerNodeId);
+        f.Env.Sim(TDuration::Seconds(30));
+        f.CheckReads();
+    }
+
+    void CheckRecommissionConcurrentChanges(bool restart) {
+        std::unique_ptr<IEventHandle> copied;
+        ui32 copiedNode = 0;
+        TRecommissionFixture f;
+        f.Decommit();
+        f.WriteThroughDepot();
+        const auto depot = f.Describe().GetVirtualGroupInfo().GetBlobDepotId();
+
+        // The destination has the Keep, but the worker has not acknowledged the batch.
+        f.Env.Runtime->FilterFunction = [&](ui32 node, std::unique_ptr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() == TEvBlobStorage::EvPutResult) {
+                const auto& result = *ev->Get<TEvBlobStorage::TEvPutResult>();
+                if (result.Id == f.Blobs.front().Id && result.Status == NKikimrProto::OK) {
+                    copied = std::move(ev);
+                    copiedNode = node;
+                    return false;
+                }
+            }
+            return true;
+        };
+        f.Recommission();
+        f.WaitFor([&](const auto&) { return !!copied; });
+        f.Env.Runtime->FilterFunction = {};
+
+        TBlobInfo earlier(f.Test.DataGen(128), f.Tablet - 1, 1);
+        f.State[f.Tablet - 1];
+        VerifiedPut(f.Env, 2, f.Group, earlier, f.State);
+        UNIT_ASSERT(earlier.Status == TBlobInfo::WRITTEN);
+        VerifiedCollectGarbage(f.Env, 1, f.Group, f.Tablet, 3, 1, 0, true, 1, 1,
+            nullptr, new TVector<TLogoBlobID>{f.Blobs.front().Id}, false, false, f.Blobs, f.State);
+        UNIT_ASSERT(f.Blobs.front().Status == TBlobInfo::COLLECTED);
+        VerifiedBlock(f.Env, 1, f.Group, f.Tablet, 2, f.State);
+        UNIT_ASSERT_VALUES_EQUAL(f.State[f.Tablet].BlockedGen, 2);
+        if (restart) {
+            RebootBlobDepotTablet(f.Env, depot);
+        } else {
+            f.Env.Runtime->Send(copied.release(), copiedNode);
+        }
+        f.WaitFor([](const auto& group) { return !group.HasVirtualGroupInfo() && group.VSlotIdSize(); });
+        f.CheckReads();
+
+        const auto edge = f.Env.Runtime->AllocateEdgeActor(1);
+        SendTEvGet(f.Env, edge, f.Group, earlier.Id);
+        auto inserted = CaptureTEvGetResult(f.Env, edge, false);
+        UNIT_ASSERT_VALUES_EQUAL(inserted->Get()->Status, NKikimrProto::OK);
+        UNIT_ASSERT_VALUES_EQUAL(inserted->Get()->Responses[0].Status, NKikimrProto::OK);
+        UNIT_ASSERT_VALUES_EQUAL(inserted->Get()->Responses[0].Buffer.ConvertToString(), earlier.Data);
+        SendTEvGet(f.Env, edge, f.Group, f.Blobs.front().Id, false, true);
+        auto result = CaptureTEvGetResult(f.Env, edge);
+        UNIT_ASSERT_VALUES_EQUAL(result->Get()->Status, NKikimrProto::OK);
+        const auto& item = result->Get()->Responses[0];
+        UNIT_ASSERT(item.Status == NKikimrProto::NODATA || (item.Status == NKikimrProto::OK && item.DoNotKeep));
+    }
+
+    Y_UNIT_TEST(RecommissionConcurrentChanges) {
+        CheckRecommissionConcurrentChanges(false);
+    }
+
+    Y_UNIT_TEST(RecommissionConcurrentChangesAfterRestart) {
+        CheckRecommissionConcurrentChanges(true);
+    }
+
+    Y_UNIT_TEST_TWIN(RecommissionBusyGroup, insertBeforeEnd) {
+        std::unique_ptr<IEventHandle> held;
+        ui32 heldNode = 0;
+        bool closing = false;
+        ui32 step = 1;
+        TRecommissionFixture f;
+        f.Decommit();
+        if (insertBeforeEnd) {
+            // Leave an idle key beyond the first batch. New writes sort before it.
+            for (ui32 i = 2; i <= 65; ++i) {
+                auto& blob = f.Blobs.emplace_back(f.Test.DataGen(128), f.Tablet, i, 1, i == 65 ? 100 : 1);
+                VerifiedPut(f.Env, 2, f.Group, blob, f.State);
+            }
+        }
+        f.Env.Runtime->FilterFunction = [&](ui32 node, std::unique_ptr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() == TEvBlobDepot::EvApplyConfigResult) {
+                if (ev->Get<TEvBlobDepot::TEvApplyConfigResult>()->Record.GetRecommissionSealToken()) {
+                    closing = true;
+                }
+            } else if (!closing && !held && ev->GetTypeRewrite() == TEvBlobStorage::EvPut) {
+                const auto& put = *ev->Get<TEvBlobStorage::TEvPut>();
+                if (put.WriteSource == TWriteSource::BlobDepotRestore && put.Id.TabletID() == f.Tablet &&
+                        put.Id.Step() == step) {
+                    held = std::move(ev);
+                    heldNode = node;
+                    return false;
+                }
+            }
+            return true;
+        };
+        f.Recommission();
+        for (;;) {
+            f.WaitFor([&](const auto&) { return closing || held; });
+            if (closing) {
+                break;
+            }
+            UNIT_ASSERT_C(step <= 8, "busy group never reached the final pass");
+            // Insert more than a batch ahead of the current cursor.
+            ++step;
+            for (ui32 i = 0; i < 65; ++i) {
+                auto& blob = f.Blobs.emplace_back(f.Test.DataGen(128), f.Tablet, i, 1, step);
+                VerifiedPut(f.Env, 2, f.Group, blob, f.State);
+                UNIT_ASSERT(blob.Status == TBlobInfo::WRITTEN);
+            }
+            f.Env.Runtime->Send(held.release(), heldNode);
+        }
+        f.Env.Runtime->FilterFunction = {};
+        UNIT_ASSERT(step > 2);
+        f.WaitFor([](const auto& group) { return !group.HasVirtualGroupInfo() && group.VSlotIdSize(); });
+        f.CheckReads();
+    }
+
+    Y_UNIT_TEST(RecommissionTwoCycles) {
+        bool stale = false;
+        bool rejected = false;
+        TRecommissionFixture f;
+        f.Decommit();
+        const auto firstDepot = f.Describe().GetVirtualGroupInfo().GetBlobDepotId();
+        f.Blobs.emplace_back(f.Test.DataGen(1 << 20), f.Tablet, 2, 2);
+        VerifiedPut(f.Env, 1, f.Group, f.Blobs.back(), f.State);
+        auto block = [&](ui64 tablet, ui32 generation, ui32 version) {
+            const auto edge = f.Env.Runtime->AllocateEdgeActor(1);
+            f.Env.Runtime->WrapInActorContext(edge, [&] {
+                SendToBSProxy(edge, f.Group, new TEvBlobStorage::TEvBlock(tablet, generation,
+                    TInstant::Max(), TWriteSource::Unknown, version));
+            });
+            return CaptureTEvBlockResult(f.Env, edge);
+        };
+        UNIT_ASSERT_VALUES_EQUAL(block(f.Tablet + 1, 10, 5)->Get()->Status, NKikimrProto::OK);
+        UNIT_ASSERT_VALUES_EQUAL(block(f.Tablet + 2, Max<ui32>(), 5)->Get()->Status, NKikimrProto::OK);
+        for (ui32 pass = 0; pass < 2; ++pass) {
+            if (pass) {
+                f.Env.Runtime->FilterFunction = [&](ui32, std::unique_ptr<IEventHandle>& ev) {
+                    if (!stale && ev->GetTypeRewrite() == TEvBlobStorage::EvControllerGroupDecommittedNotify) {
+                        auto& record = ev->Get<TEvBlobStorage::TEvControllerGroupDecommittedNotify>()->Record;
+                        UNIT_ASSERT_UNEQUAL(record.GetBlobDepotId(), firstDepot);
+                        record.SetBlobDepotId(firstDepot);
+                        stale = true;
+                    } else if (stale && ev->GetTypeRewrite() == TEvBlobStorage::EvControllerGroupDecommittedResponse) {
+                        rejected |= ev->Get<TEvBlobStorage::TEvControllerGroupDecommittedResponse>()->Record.GetStatus()
+                            == NKikimrProto::ERROR;
+                    }
+                    return true;
+                };
+                DecommitGroup(f.Test, f.Group, false);
+                f.WaitFor([](const auto& group) {
+                    return group.GetVirtualGroupInfo().GetDecommitStatus() == TRecommissionFixture::D::DONE;
+                });
+                f.Env.Runtime->FilterFunction = {};
+                UNIT_ASSERT(stale && rejected);
+            }
+            f.Recommission();
+            f.WaitFor([](const auto& group) { return !group.HasVirtualGroupInfo() && group.VSlotIdSize(); });
+            f.CheckReads();
+            const auto obsolete = block(f.Tablet + 1, 11, 4);
+            UNIT_ASSERT_VALUES_EQUAL(obsolete->Get()->Status, NKikimrProto::ERROR);
+            UNIT_ASSERT(obsolete->Get()->IsTabletStorageInfoVersionObsolete);
+            UNIT_ASSERT_VALUES_EQUAL(block(f.Tablet + 2, 11, 5)->Get()->Status, NKikimrProto::ALREADY);
+        }
+    }
+
+    Y_UNIT_TEST(RecommissionEncryptedGroup) {
+        TRecommissionFixture f(true);
+        f.Decommit();
+        f.WriteThroughDepot();
+        f.Recommission();
+        f.WaitFor([](const auto& group) { return !group.HasVirtualGroupInfo() && group.VSlotIdSize(); });
+        f.CheckReads();
+        VerifiedRange(f.Env, 2, f.Group, f.Tablet, f.Blobs.front().Id, f.Blobs.back().Id, true, false, f.Blobs, f.State);
+        VerifiedDiscover(f.Env, 2, f.Group, f.Tablet, 1, true, true, 0, false, f.Blobs, f.State);
+        VerifiedCheckIntegrity(f.Env, 2, f.Group, f.Blobs.front(), f.State);
+    }
+
+    Y_UNIT_TEST(RecommissionWaitsForCleanDisks) {
+        std::vector<std::pair<ui32, std::unique_ptr<IEventHandle>>> slays;
+        TRecommissionFixture f;
+        f.Env.Runtime->FilterFunction = [&](ui32 node, std::unique_ptr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() == NPDisk::TEvSlayResult::EventType &&
+                    ev->Get<NPDisk::TEvSlayResult>()->VDiskId.GroupID.GetRawId() == f.Group) {
+                slays.emplace_back(node, std::move(ev));
+                return false;
+            }
+            return true;
+        };
+        f.Decommit();
+        f.WaitFor([&](const auto&) { return !slays.empty(); });
+        f.Recommission();
+        f.WaitFor([](const auto& group) {
+            const auto& info = group.GetVirtualGroupInfo();
+            return info.GetRecommissionPhase() == "decommitted" && !info.GetErrorReason().empty();
+        });
+        UNIT_ASSERT(!f.Describe().VSlotIdSize());
+        f.CheckReads();
+        f.Env.Runtime->FilterFunction = {};
+        for (auto& [node, ev] : slays) {
+            f.Env.Runtime->Send(ev.release(), node);
+        }
+        f.Env.Sim(TDuration::Seconds(10));
+        f.Recommission();
+        f.WaitFor([](const auto& group) { return !group.HasVirtualGroupInfo() && group.VSlotIdSize(); });
+        f.CheckReads();
+    }
+
     Y_UNIT_TEST(DecommitTxTypeCounters) {
         TActorId assimilator; // read by the filter below, so it must outlive tenv
         TBlobDepotTestEnvironment tenv;
@@ -1013,7 +1361,7 @@ Y_UNIT_TEST_SUITE(BlobDepot) {
         UNIT_ASSERT_C(predicate() && env.Runtime->GetClock() <= deadline, "timed out waiting for S3 condition");
     }
 
-    TLogoBlobID CompactBlobDepotTable(TEnvironmentSetup& env, ui64 tabletId, ui32 tableId) {
+    void SetupTabletCompactionServices(TEnvironmentSetup& env) {
         auto& runtime = *env.Runtime;
         // The blob-storage fixture normally keeps tablet tables in memory.
         for (const auto node : runtime.GetNodes()) {
@@ -1023,6 +1371,11 @@ Y_UNIT_TEST_SUITE(BlobDepot) {
             runtime.RegisterService(NSharedCache::MakeSharedPageCacheId(),
                 runtime.Register(NSharedCache::CreateSharedPageCache({}, counters), node));
         }
+    }
+
+    TLogoBlobID CompactBlobDepotTable(TEnvironmentSetup& env, ui64 tabletId, ui32 tableId) {
+        SetupTabletCompactionServices(env);
+        auto& runtime = *env.Runtime;
         TLogoBlobID collection;
         runtime.FilterFunction = [&](ui32, std::unique_ptr<IEventHandle>& ev) {
             if (ev->GetTypeRewrite() == NSharedCache::TEvAttach::EventType) {
@@ -1410,6 +1763,15 @@ Y_UNIT_TEST_SUITE(BlobDepot) {
         UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->Status, NKikimrProto::OK, result->Get()->ToString());
     }
 
+    void SetS3KeepFlagTwice(TEnvironmentSetup& env, const TActorId& edge, ui32 groupId, TLogoBlobID id) {
+        for (ui32 counter = 1; counter <= 2; ++counter) {
+            SendTEvCollectGarbage(env, edge, groupId, id.TabletID(), id.Generation(), counter, id.Channel(), false,
+                id.Generation(), id.Step(), new TVector<TLogoBlobID>{id}, nullptr, false, false);
+            const auto result = CaptureTEvCollectGarbageResult(env, edge, false);
+            UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->Status, NKikimrProto::OK, result->Get()->ToString());
+        }
+    }
+
     TString ReadFromS3VirtualGroup(TEnvironmentSetup& env, const TActorId& edge, ui32 groupId, TLogoBlobID id,
             ui32 shift = 0, ui32 size = 0, bool waitForHttp = false) {
         const auto deadline = env.Runtime->GetClock() + TDuration::Seconds(10);
@@ -1513,6 +1875,112 @@ Y_UNIT_TEST_SUITE(BlobDepot) {
         RebootBlobDepotTablet(env, WaitForS3VirtualGroup(env, group));
         const auto newReader = env.Runtime->AllocateEdgeActor(3);
         UNIT_ASSERT_VALUES_EQUAL(ReadFromS3VirtualGroup(env, newReader, group, id, 0, 0, true), "original");
+    }
+
+    Y_UNIT_TEST_QUAD(RowTablePartsOnS3AfterRestart, keyIndexInDescriptor, groupIndexesInDescriptor) {
+        namespace T = NFake::NS3PartTest;
+        using NTable::NPage::EPage;
+        using namespace NWrappers::NExternalStorage;
+        const TString bucket = "row-table-parts";
+        const ui64 tabletId = MakeTabletID(false, 61294);
+        TEnvironmentSetup env(MakeCoolingTestSettings(false));
+        auto& runtime = *env.Runtime;
+        const ui32 s3Group = CreateS3VirtualGroup(env, bucket);
+        const ui32 hotGroup = env.GetGroups().at(0);
+        SetupTabletCompactionServices(env);
+        for (const auto node : runtime.GetNodes()) {
+            auto& flags = runtime.GetNode(node)->AppData->FeatureFlags;
+            flags.SetEnableDataTiering(true);
+            flags.SetEnableLocalDBBtreeIndex(true);
+            flags.SetEnableLocalDBBtreeIndexV2(false);
+            flags.SetEnableLocalDBFlatIndex(false);
+        }
+
+        TActorId owner, tablet, bootstrapper;
+        auto boot = [&](ui32 node) {
+            owner = runtime.AllocateEdgeActor(node);
+            auto* info = TTestActorSystem::CreateTestTabletInfo(tabletId, TTabletTypes::Dummy,
+                env.Settings.Erasure.GetErasure(), hotGroup, 4);
+            info->Channels[3].History[0].GroupID = s3Group;
+            bootstrapper = runtime.CreateTestBootstrapper(info, [owner](TActorId tablet, TTabletStorageInfo* info) {
+                return new NFake::TDummy(tablet, info, owner, ui32(NFake::TDummy::EFlg::Comp));
+            }, node);
+            auto ready = env.WaitForEdgeActorEvent<NFake::TEvReady>(owner, false, runtime.GetClock() + TDuration::Seconds(30));
+            UNIT_ASSERT_C(ready, "test tablet did not boot on node " << node);
+            tablet = ready->Get()->ActorId;
+        };
+        auto run = [&](T::EAction action) {
+            runtime.Send(new IEventHandle(tablet, owner,
+                T::MakeRequest(action, owner, keyIndexInDescriptor, groupIndexesInDescriptor)), owner.NodeId());
+            UNIT_ASSERT(env.WaitForEdgeActorEvent<TEvents::TEvWakeup>(owner, false, runtime.GetClock() + TDuration::Seconds(30)));
+        };
+
+        boot(1);
+        run(T::EAction::Create);
+        run(T::EAction::WriteHot);
+        run(T::EAction::WriteCold);
+        THashSet<TLogoBlobID> coldData;
+        bool hotData = false;
+        bool hotDescriptor = false;
+        runtime.FilterFunction = [&](ui32, std::unique_ptr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() == NSharedCache::TEvAttach::EventType) {
+                const auto& collection = *ev->Get<NSharedCache::TEvAttach>()->PageCollection;
+                if (collection.Label().TabletID() == tabletId) {
+                    UNIT_ASSERT_VALUES_EQUAL(collection.Label().Channel(), 2u);
+                    for (ui32 page = 0; page < collection.MetaPages(); ++page) {
+                        const auto type = EPage(collection.Page(page).Type);
+                        if (type == EPage::DataPage || type == EPage::Schem2) {
+                            const auto glob = collection.Glob(collection.Bounds(page).Lo.Blob);
+                            if (type == EPage::DataPage && glob.Group == s3Group) {
+                                coldData.insert(glob.Logo);
+                            } else {
+                                UNIT_ASSERT_VALUES_EQUAL(glob.Group, hotGroup);
+                                hotData |= type == EPage::DataPage;
+                                hotDescriptor |= type == EPage::Schem2;
+                            }
+                        }
+                    }
+                }
+            }
+            return true;
+        };
+        runtime.Send(new IEventHandle(tablet, owner, new NFake::TEvCompact(T::TableId, true)), owner.NodeId());
+        UNIT_ASSERT(env.WaitForEdgeActorEvent<NFake::TEvCompacted>(owner, false, runtime.GetClock() + TDuration::Seconds(30)));
+        WaitForS3Condition(env, [&] { return hotData && hotDescriptor && !coldData.empty(); });
+        runtime.FilterFunction = {};
+        run(T::EAction::Read);
+
+        THashSet<TString> dataObjects;
+        const auto& objects = Singleton<TFakeExternalStorage>()->GetBucket(bucket);
+        for (const auto& blob : coldData) {
+            const auto resolved = WaitForPublishedS3Range(env, owner, s3Group, blob, blob);
+            const auto locator = TS3Locator::FromProto(resolved.GetResolvedKeys(0).GetValueChain(0).GetS3Locator());
+            const auto key = locator.MakeObjectName("vg");
+            UNIT_ASSERT_C(objects.GetObject(key), "missing S3 object for data blob " << blob);
+            dataObjects.insert(key);
+        }
+
+        // The second node has never cached pages from this tablet.
+        runtime.Send(new IEventHandle(bootstrapper, owner, new TEvents::TEvPoisonPill), owner.NodeId());
+        WaitForS3Condition(env, [&] { return !runtime.GetActor(tablet); });
+        runtime.DestroyActor(owner);
+        boot(2);
+        bool readDataObject = false;
+        runtime.FilterFunction = [&](ui32, std::unique_ptr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() == TEvGetObjectRequest::EventType) {
+                const auto& request = ev->Get<TEvGetObjectRequest>()->GetRequest();
+                if (request.GetBucket() == bucket && dataObjects.contains(TString(request.GetKey().c_str()))) {
+                    UNIT_ASSERT_STRING_CONTAINS(request.GetRange().c_str(), "bytes=");
+                    readDataObject = true;
+                }
+            }
+            return true;
+        };
+        run(T::EAction::ReadHot);
+        run(T::EAction::ReadCold);
+        run(T::EAction::Read);
+        UNIT_ASSERT_C(readDataObject, "cold-cache reads did not fetch any row data object from S3");
+        runtime.FilterFunction = {};
     }
 
     Y_UNIT_TEST(S3ScannerRetriesATimedOutPageAndCollectsTheOrphan) {
@@ -3048,12 +3516,7 @@ Y_UNIT_TEST_SUITE(BlobDepot) {
 
         PutToS3VirtualGroup(env, edge, groupId, id, "abcdefgh");
         WaitForS3Condition(env, [&] { return injectedError; });
-        for (ui32 counter = 1; counter <= 2; ++counter) {
-            SendTEvCollectGarbage(env, edge, groupId, id.TabletID(), 1, counter, id.Channel(), false, 1, 1,
-                new TVector<TLogoBlobID>{id}, nullptr, false, false);
-            auto result = CaptureTEvCollectGarbageResult(env, edge, false);
-            UNIT_ASSERT_VALUES_EQUAL_C(result->Get()->Status, NKikimrProto::OK, result->Get()->ToString());
-        }
+        SetS3KeepFlagTwice(env, edge, groupId, id);
 
         WaitForS3Condition(env, [&] { return bucket.GetSize() == 1; });
         UNIT_ASSERT_VALUES_EQUAL(attempts.size(), 2);
@@ -4008,6 +4471,8 @@ Y_UNIT_TEST_SUITE(BlobDepot) {
         RebootBlobDepotTablet(env, tabletId);
         runtime.Send(std::move(dataPage), dataNode);
         WaitForS3Condition(env, [&] { return !bucket.GetObject(singleKey); });
+        // The last owner must retain the pack both when the keep flag changes and when it is repeated.
+        SetS3KeepFlagTwice(env, edge, groupId, second);
         const auto reader = runtime.AllocateEdgeActor(3);
         UNIT_ASSERT_VALUES_EQUAL(ReadFromS3VirtualGroup(env, reader, groupId, first), "abcd");
         UNIT_ASSERT_VALUES_EQUAL(ReadFromS3VirtualGroup(env, reader, groupId, second), "wxyz");

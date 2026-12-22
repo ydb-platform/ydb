@@ -165,6 +165,11 @@ class IDataShardInMemoryRestoreActor;
 class IDataShardInMemoryStateActor;
 
 ///
+struct TIndexBuildUploadTarget {
+    ui32 TableId;
+    NTable::TDatabase::TChangeCounter Head;
+};
+
 class TDataShard
     : public NKikimr::NTabletFlatExecutor::TTabletActor<TActor<TDataShard>>
     , public NTabletFlatExecutor::TTabletExecutedFlat
@@ -249,7 +254,10 @@ class TDataShard
     class TTxCompleteVacuum;
 
     template <typename T> friend class TTxDirectBase;
+    template <typename TRequest, typename TResponse> friend class TCommonUploadOps;
     class TTxUploadRows;
+    class TTxCheckIndexBuildUpload;
+    class TCheckIndexBuildUpload;
     class TTxEraseRows;
 
     class TTxReadViaPipeline;
@@ -402,6 +410,7 @@ class TDataShard
             EvRebuildHnswIndex,
             EvStartHnswSnapshotScan,
             EvHnswSnapshotFinished,
+            EvIndexBuildUploadChecked,
             EvEnd
         };
 
@@ -667,6 +676,21 @@ class TDataShard
         };
 
         struct TEvReadonlyLeaseConfirmation: public TEventLocal<TEvReadonlyLeaseConfirmation, EvReadonlyLeaseConfirmation> {};
+
+        struct TEvIndexBuildUploadChecked
+            : public TEventLocal<TEvIndexBuildUploadChecked, EvIndexBuildUploadChecked>
+        {
+            TEvIndexBuildUploadChecked(TEvDataShard::TEvUploadRowsRequest::TPtr request, TIndexBuildUploadTarget target,
+                    NKikimrTxDataShard::TError::EKind status)
+                : Request(std::move(request))
+                , Target(target)
+                , Status(status)
+            {}
+
+            TEvDataShard::TEvUploadRowsRequest::TPtr Request;
+            const TIndexBuildUploadTarget Target;
+            const NKikimrTxDataShard::TError::EKind Status;
+        };
 
         struct TEvPlanPredictedTxs : public TEventLocal<TEvPlanPredictedTxs, EvPlanPredictedTxs> {};
 
@@ -1376,6 +1400,7 @@ class TDataShard
             Sys_SubDomainTablesMetricsLevel = 48,
             Sys_DatabaseFreeze = 49,
             Sys_LocksFormatVersion = 50,
+            Sys_IndexBuildUploadGeneration = 51,
 
             // reserved
             SysPipeline_Flags = 1000,
@@ -1512,6 +1537,7 @@ class TDataShard
     void Handle(TEvDataShard::TEvKqpScan::TPtr& ev, const TActorContext& ctx);
     void HandleSafe(TEvDataShard::TEvKqpScan::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvDataShard::TEvUploadRowsRequest::TPtr& ev, const TActorContext& ctx);
+    void Handle(TEvPrivate::TEvIndexBuildUploadChecked::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvDataShard::TEvEraseRowsRequest::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvDataShard::TEvOverloadUnsubscribe::TPtr& ev, const TActorContext& ctx);
     void Handle(TEvDataShard::TEvConditionalEraseRowsRequest::TPtr& ev, const TActorContext& ctx);
@@ -2070,7 +2096,10 @@ public:
             entry->Building = false;
             entry->BuildReadPin.reset();
             const ui64 desired = HnswCacheMemoryTracker ? HnswCacheMemoryTracker->GetDemand(entry->MemoryOwner) : 0;
-            entry->RetryMemoryBytes = Max(entry->RetryMemoryBytes, desired > Max<ui64>() / 2 ? Max<ui64>() : desired * 2);
+            const ui64 limit = HnswCacheMemoryTracker ? HnswCacheMemoryTracker->GetLimit() : 0;
+            const ui64 retryLimit = limit ? limit : THnswCacheMemoryTracker::InitialBuildMemoryBytes;
+            const ui64 nextDemand = desired > retryLimit / 2 ? retryLimit : desired * 2;
+            entry->RetryMemoryBytes = Min(Max(entry->RetryMemoryBytes, nextDemand), retryLimit);
             if (HnswCacheMemoryTracker && !keepDemand) {
                 HnswCacheMemoryTracker->ResetDemand(entry->MemoryOwner);
             }
@@ -2130,6 +2159,7 @@ public:
     }
 
     void Handle(TEvHnswCache::TEvEvictIdleGraph::TPtr& ev, const TActorContext&);
+    void Handle(TEvHnswCache::TEvCheckReclaimable::TPtr& ev, const TActorContext&);
 
     void Handle(NMemory::TEvConsumerLimit::TPtr&, const TActorContext&) {
         Y_ENSURE(HnswCacheMemoryTracker);
@@ -2492,7 +2522,8 @@ public:
     bool LoadChangeRecordCommits(NIceDb::TNiceDb& db, TVector<IDataShardChangeCollector::TChange>& records);
     void ScheduleRemoveLockChanges(ui64 lockId);
     void ScheduleAncestorGc(ILocksDb::TAncestorGcTask task);
-    void ScheduleRemoveAbandonedLockChanges();
+    void ScheduleRemoveAbandonedLockChanges(const NTable::TDatabase& db);
+    bool ShouldKeepStagedIndexChanges(const NTable::TDatabase& db, const TUserTable& table, ui64 writeTxId) const;
     void ScheduleRemoveSchemaSnapshot(const TSchemaSnapshotKey& key);
     void ScheduleRemoveAbandonedSchemaSnapshots();
 
@@ -2648,6 +2679,8 @@ public:
 
     bool CheckChangesQueueOverflow(ui64 cookie = 0) const;
     void CheckChangesQueueNoOverflow(ui64 cookie = 0);
+    ui64 GetChangesQueueItemsLimit() const;
+    ui64 GetChangesQueueBytesLimit() const;
 
     void DeleteReadIterator(TReadIteratorsMap::iterator it);
     void DeleteReadIterator(TReadIteratorsLocalMap::iterator it);
@@ -3326,7 +3359,7 @@ private:
         TActorId BuildActor;
         std::shared_ptr<std::atomic<bool>> CancelBuild;
         bool OpenTransactionsTracked = false;
-        ui64 RetryMemoryBytes = 4 * 1024 * 1024;
+        ui64 RetryMemoryBytes = THnswCacheMemoryTracker::InitialBuildMemoryBytes;
         ui64 EvictedMemoryBytes = 0;
         ui32 InitialBuildAttemptsLeft = 0;
         ui64 CoordinatedBuildId = 0;
@@ -3379,6 +3412,7 @@ private:
     }
 
     bool RearmHnswBuildAfterEviction(THnswIndexCacheEntry& entry);
+    static bool CanEvictHnswGraph(const THnswIndexCacheEntry* entry, const TString& key);
     void EvictHnswIndex(ui32 localTid, const TPathId& indexId, THnswIndexCacheEntry& entry, ui64 bytes);
 
     THnswIndexCacheEntry* FindHnswIndexEntry(ui32 localTid, TPathId indexId) {
@@ -3547,6 +3581,9 @@ private:
     TControlWrapper ChangeRecordDebugPrint;
 
     TControlWrapper ReadIteratorKeysExtBlobsPrecharge;
+
+    TControlWrapper ChangesQueueItemsLimit;
+    TControlWrapper ChangesQueueBytesLimit;
 
     // Set of InRS keys to remove from local DB.
     THashSet<TReadSetKey> InRSToRemove;
@@ -3910,6 +3947,7 @@ protected:
             HFunc(TEvPrivate::TEvStartHnswSnapshotScan, Handle);
             HFunc(TEvHnswCache::TEvRegistered, Handle);
             HFunc(TEvHnswCache::TEvEvictIdleGraph, Handle);
+            HFunc(TEvHnswCache::TEvCheckReclaimable, Handle);
             HFunc(NMemory::TEvConsumerLimit, Handle);
             HFunc(TEvents::TEvUndelivered, Handle);
             HFunc(TEvLongTxService::TEvLockStatus, Handle);
@@ -3990,9 +4028,11 @@ protected:
             HFunc(TEvPrivate::TEvStartHnswSnapshotScan, Handle);
             HFunc(TEvHnswCache::TEvRegistered, Handle);
             HFunc(TEvHnswCache::TEvEvictIdleGraph, Handle);
+            HFunc(TEvHnswCache::TEvCheckReclaimable, Handle);
             HFunc(NMemory::TEvConsumerLimit, Handle);
             HFunc(TEvDataShard::TEvKqpScan, Handle);
             HFunc(TEvDataShard::TEvUploadRowsRequest, Handle);
+            HFunc(TEvPrivate::TEvIndexBuildUploadChecked, Handle);
             HFunc(TEvDataShard::TEvEraseRowsRequest, Handle);
             HFunc(TEvDataShard::TEvOverloadUnsubscribe, Handle);
             HFunc(TEvDataShard::TEvConditionalEraseRowsRequest, Handle);
@@ -4115,6 +4155,7 @@ protected:
             HFunc(TEvPrivate::TEvStartHnswSnapshotScan, Handle);
             HFunc(TEvHnswCache::TEvRegistered, Handle);
             HFunc(TEvHnswCache::TEvEvictIdleGraph, Handle);
+            HFunc(TEvHnswCache::TEvCheckReclaimable, Handle);
             HFunc(NMemory::TEvConsumerLimit, Handle);
             HFunc(TEvents::TEvUndelivered, Handle);
         default:

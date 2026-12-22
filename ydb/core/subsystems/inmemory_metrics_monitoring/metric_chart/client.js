@@ -24,10 +24,13 @@ export function parseQuery(source) {
   return {metric:name,filters};
  }
 export function formatQuery(query){const name=/^[A-Za-z_][A-Za-z0-9_./-]*$/.test(query.metric)?query.metric:JSON.stringify(query.metric);return name+'{'+query.filters.map(f=>JSON.stringify(f.label)+f.op+JSON.stringify(f.value)).join(', ')+'}';}
+ // Matching is per Unicode code point: '?' matches one code point, '*' any run of code points.
  function globMatch(value,pattern){
-  return pattern.split('|').some(part=>{let i=0,j=0,star=-1,retry=0;
-   while(i<value.length){if(j<part.length&&(part[j]==='?'||part[j]===value[i])){i++;j++;}else if(part[j]==='*'){star=j++;retry=i;}else if(star>=0){j=star+1;i=++retry;}else return false;}
-   while(part[j]==='*')j++;return j===part.length;
+  const chars=Array.from(value);
+  return pattern.split('|').some(part=>{const mask=Array.from(part);let i=0,j=0,star=-1,retry=0;
+   // A pattern star is a wildcard even when the current value character is '*'.
+   while(i<chars.length){if(mask[j]==='*'){star=j++;retry=i;}else if(j<mask.length&&(mask[j]==='?'||mask[j]===chars[i])){i++;j++;}else if(star>=0){j=star+1;i=++retry;}else return false;}
+   while(mask[j]==='*')j++;return j===mask.length;
   });
  }
 export function queryMatches(labels,filters){
@@ -37,19 +40,24 @@ export function queryMatches(labels,filters){
  }
 
 // Saved queries from before service-qualified names may span several services.
-export function metricMatcher(metric,lines){
- const exact=field=>field.name===metric;
- if(!metric.startsWith('monium.')||lines.some(line=>line.fields.some(exact)))return exact;
- return field=>{
-  if(!field.name.startsWith('monium.'))return false;
+function makeMetricMatcher(metric,lines){
+ const exact=(field,name=field.name)=>name===metric;
+ if(!metric.startsWith('monium.')||lines.some(line=>line.fields.some(field=>exact(field))))return exact;
+ return (field,name=field.name)=>{
+  if(!name.startsWith('monium.'))return false;
   const labels=field.labels;
   const histogram=labels.at(-1)?.name==='upper_bound'&&labels.at(-2)?.name==='histogram_type';
   const sensor=labels.at(histogram?-3:-1)?.value;
   const service=labels.find(label=>label.name==='counters')?.value;
-  if(!sensor||!service||field.name!=='monium.'+service)return false;
+  if(!sensor||!service||name!=='monium.'+service)return false;
   const prefix=histogram?(labels.at(-2).value==='rate'?'histogram_rate.':'histogram.'):'';
   return metric==='monium.'+prefix+sensor;
  };
+}
+
+export function metricMatcher(metric,lines){
+ const matches=makeMetricMatcher(metric,lines);
+ return field=>matches(field);
 }
 
 export function createInMemoryMetricsClient({endpoint}){
@@ -74,27 +82,35 @@ export function createInMemoryMetricsClient({endpoint}){
   const lines=(catalog.history_lines??catalog.lines).filter(line=>!(line.closed&&line.closed_at_ms<begin)).sort((a,b)=>
    Number(!!a.closed)-Number(!!b.closed)||(b.closed_at_ms||0)-(a.closed_at_ms||0));
   for(const [queryIndex,query] of queries.entries()){
-   const matchesMetric=metricMatcher(query.metric,lines);
+   if(result.length>=64&&limited)break;
+   const matchesMetric=makeMetricMatcher(query.metric,lines);
    const selected=new Map(),limit=Math.min(16,64-result.length);
+   let hasSelectedHistory=false;
    for(const line of lines){
+    if(selected.size>=limit&&limited&&!hasSelectedHistory)break;
     const sampled=line.name.startsWith('monium.page.')&&line.frontend==='group';
     const mergeHistory=sampled||line.name.startsWith('inmemory_metrics.');
+    if(selected.size>=limit&&limited&&!mergeHistory)continue;
     for(const [index,field] of line.fields.entries()){
-     if(!matchesMetric(field))continue;
+     // Once the display limit is known, only already selected merged histories can still grow.
+     if(selected.size>=limit&&limited&&(!mergeHistory||!hasSelectedHistory))break;
+     const metric=field.name;
+     if(!matchesMetric(field,metric))continue;
      const labels=[...common,...line.labels,...field.labels];
      if(!queryMatches(labels,query.filters))continue;
-     const id=mergeHistory?JSON.stringify([field.name,labels.map(l=>[l.name,l.value]).sort(([a],[b])=>a.localeCompare(b))]):JSON.stringify([line.id,index]);
+     const id=mergeHistory?JSON.stringify([metric,labels.map(l=>[l.name,l.value]).sort(([a],[b])=>a.localeCompare(b))]):JSON.stringify([line.id,index]);
      if(!selected.has(id)){
       if(selected.size>=limit){limited=true;continue;}
-      selected.set(id,{line,field,labels,sampled,mergeHistory,parts:[]});
+      hasSelectedHistory||=mergeHistory;
+      selected.set(id,{line,metric,labels,sampled,mergeHistory,parts:[]});
      }
      selected.get(id).parts.push({lineId:line.id,index});
     }
    }
-   for(const [id,{line,field,labels:labelValues,sampled,mergeHistory,parts}] of selected){
+   for(const [id,{line,metric,labels:labelValues,sampled,mergeHistory,parts}] of selected){
     // Visit the preferred (live or most recently closed) page last so it
     // wins if multiple generations contain the same sampling timestamp.
-    const samples=new Map(),points=[],intervals=[];let end=catalog.timestamp_ms??0,truncated=false;
+    const samples=new Map(),points=[],intervals=[];let end=catalog.timestamp_ms??0,truncated=false,closed=line.closed;
     for(const {lineId,index} of parts.reverse()){
      if(!details.has(lineId))details.set(lineId,await request({line:lineId,seconds,signal}));
      const detail=details.get(lineId);
@@ -102,6 +118,7 @@ export function createInMemoryMetricsClient({endpoint}){
      const row=detail.lines[0];
      end=Math.max(end,detail.timestamp_ms);
      if(!row)continue;
+     if(lineId===line.id)closed=row.closed??line.closed;
      truncated||=!!row.truncated;
      if(mergeHistory&&line.frontend==='on_change'&&row.points.length){
       const start=row.points.reduce((first,p)=>Math.min(first,p.timestamp_ms),Infinity);
@@ -124,7 +141,7 @@ export function createInMemoryMetricsClient({endpoint}){
       }
       coveredUntil=Math.max(coveredUntil??interval.end,interval.end);
      }
-     if(!line.closed&&Number.isFinite(coveredUntil)&&coveredUntil<end){
+     if(!closed&&Number.isFinite(coveredUntil)&&coveredUntil<end){
       samples.set(coveredUntil+1,{time:coveredUntil+1,value:null,raw:null});
      }
      for(const point of [...samples.values()].sort((a,b)=>a.time-b.time)){
@@ -137,8 +154,8 @@ export function createInMemoryMetricsClient({endpoint}){
     const k=mergeHistory?JSON.stringify([query.id,id]):query.id+'|'+query.metric+'|'+line.name+'|'+JSON.stringify([...line.labels].sort((a,b)=>a.name.localeCompare(b.name)))+'|'+parts[0].index;
     const labels=labelText(labelValues),queryLabel=String.fromCharCode(65+queryIndex);
     result.push({key:k,queryId:query.id,color:queries.length===1?color(k,{...line,labels:labelValues}):palette[result.length%palette.length],
-     name:line.name,metric:field.name,queryLabel,labelValues,labels,display:queryLabel+' · '+field.name+(labels?' · '+labels:''),
-     step:line.frontend==='on_change',readable:line.readable,closed:line.closed,truncated,end,points});
+     name:line.name,metric,queryLabel,labelValues,labels,display:queryLabel+' · '+metric+(labels?' · '+labels:''),
+     step:line.frontend==='on_change',readable:line.readable,closed,truncated,end,points});
    }
   }
   return {catalog,series:result,limited};

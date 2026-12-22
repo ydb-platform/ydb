@@ -103,9 +103,9 @@ public:
         return TPredicateContainer();
     }
 
-    std::optional<NArrow::NMerger::TSortableBatchPosition::TFoundPosition> FindFirstIncluded(
+    TConclusion<std::optional<NArrow::NMerger::TSortableBatchPosition::TFoundPosition>> FindFirstIncluded(
         NArrow::NMerger::TRWSortableBatchPosition& begin) const;
-    std::optional<NArrow::NMerger::TSortableBatchPosition::TFoundPosition> FindFirstExcluded(
+    TConclusion<std::optional<NArrow::NMerger::TSortableBatchPosition::TFoundPosition>> FindFirstExcluded(
         NArrow::NMerger::TRWSortableBatchPosition& begin) const;
 };
 

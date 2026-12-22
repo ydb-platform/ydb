@@ -48,6 +48,7 @@ private:
         bool CollectRows = false;
         std::vector<std::pair<TOwnedCellVec, bool>> CollectedRows;
 
+        NWilson::TSpan Span;
 
         bool IsAllLocksFinished() const {
             return LocksInflight == 0;
@@ -85,6 +86,9 @@ public:
     static constexpr char ActorName[] = "KQP_BUFFER_LOCK_ACTOR";
 
     void PassAway() final {
+        for (auto& [_, state] : CookieToLockState) {
+            EndQueryTraceSpan(state.Span, Ydb::StatusIds::STATUS_CODE_UNSPECIFIED);
+        }
         EndQueryTraceSpan(LockActorSpan, Ydb::StatusIds::STATUS_CODE_UNSPECIFIED);
         Settings.Counters->StreamLookupActorsCount->Dec();
 
@@ -168,7 +172,7 @@ public:
             const NWilson::TTraceId& traceId) override
     {
         if (!LockActorSpan) {
-            LockActorSpan = NWilson::TSpan(TWilsonKqp::LockActor, NWilson::TTraceId(traceId), "Lock rows");
+            LockActorSpan = NWilson::TSpan(TWilsonKqp::LockActor, NWilson::TTraceId(traceId), "Buffer lock actor");
         }
         YDB_LOG_ENSURE(mvccSnapshot.GetStep() || mvccSnapshot.GetTxId()); // Snapshot must be set for the operation.
         TKqpStreamLockSettings lockSettings(Settings.HolderFactory);
@@ -237,8 +241,12 @@ public:
             if (!lockRequest) {
                 break;
             }
+            // A re-resolve continues the same batch, even when no requests remain in flight.
+            if (!state.LocksInflight && !state.Span) {
+                state.Span = LockActorSpan.CreateChild(TWilsonKqp::LockActor, "Lock rows");
+            }
             ++state.LocksInflight;
-            StartLockRequest(cookie, shardId, std::move(lockRequest));
+            StartLockRequest(cookie, shardId, std::move(lockRequest), state.Span);
         }
     }
 
@@ -274,7 +282,8 @@ public:
         return KeyColumnTypes;
     }
 
-    void StartLockRequest(ui64 cookie, ui64 shardId, THolder<NEvents::TDataEvents::TEvLockRows> request) {
+    void StartLockRequest(ui64 cookie, ui64 shardId, THolder<NEvents::TDataEvents::TEvLockRows> request,
+            const NWilson::TSpan& span) {
         Settings.Counters->SentLocks->Inc();
         auto& record = request->Record;
 
@@ -299,7 +308,7 @@ public:
                 }),
             IEventHandle::FlagTrackDelivery,
             0,
-            LockActorSpan.GetTraceId());
+            span.GetTraceId());
 
         shardState.HasPipe = true;
         LinkedPipeCache = true;
@@ -489,6 +498,8 @@ public:
         LockIdToState.erase(requestIt);
 
         if (lockState.LocksInflight == 0 && !PendingResolves.contains(cookie)) {
+            EndQueryTraceSpan(lockState.Span, Ydb::StatusIds::SUCCESS);
+            lockState.Span = {};
             Settings.Callbacks->OnLookupTaskFinished(cookie, Settings.TableId.PathId);
         }
     }
@@ -577,7 +588,7 @@ public:
             }
             const ui64 newRequestId = lockRequest->Record.GetRequestId();
             ++lockState.LocksInflight;
-            StartLockRequest(failedRequest.LockCookie, failedRequest.ShardId, std::move(lockRequest));
+            StartLockRequest(failedRequest.LockCookie, failedRequest.ShardId, std::move(lockRequest), lockState.Span);
             LockIdToState.at(newRequestId).RetryAttempts = failedRequest.RetryAttempts;
         }
         LockIdToState.erase(failedRequestId);
@@ -591,10 +602,10 @@ public:
         PendingResolves.insert(LockIdToState.at(failedRequestId).LockCookie);
         LockIdToState.erase(failedRequestId);
         LockSendTime.erase(failedRequestId);
-        return ResolveTableShards();
+        return ResolveTableShards(lockState.Span);
     }
 
-    bool ResolveTableShards() {
+    bool ResolveTableShards(const NWilson::TSpan& span) {
         if (ResolveShardsInProgress) {
             return true;
         }
@@ -622,7 +633,7 @@ public:
 
         Settings.Counters->IteratorsShardResolve->Inc();
 
-        Send(MakeSchemeCacheID(), new TEvTxProxySchemeCache::TEvResolveKeySet(request), 0, 0, LockActorSpan.GetTraceId());
+        Send(MakeSchemeCacheID(), new TEvTxProxySchemeCache::TEvResolveKeySet(request), 0, 0, span.GetTraceId());
         return true;
     }
 
@@ -671,6 +682,11 @@ public:
             NYql::EYqlIssueCode id,
             const TString& message,
             const NYql::TIssues& subIssues = {}) {
+        for (auto& [_, state] : CookieToLockState) {
+            if (state.Span) {
+                state.Span.EndError(message);
+            }
+        }
         if (LockActorSpan) {
             LockActorSpan.EndError(message);
         }

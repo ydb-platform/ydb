@@ -1,8 +1,10 @@
 #include "defs.h"
+#include "dsproxy_env_mock_ut.h"
 #include "dsproxy_vdisk_mock_ut.h"
 
 #include <ydb/core/testlib/basics/runtime.h>
 #include <ydb/core/testlib/actor_helpers.h>
+#include <ydb/core/blobstorage/base/vdisk_sync_common.h>
 #include <ydb/core/blobstorage/groupinfo/blobstorage_groupinfo.h>
 #include <ydb/core/blobstorage/vdisk/common/vdisk_events.h>
 #include <ydb/core/blobstorage/dsproxy/dsproxy_get_impl.h>
@@ -95,6 +97,247 @@ Y_UNIT_TEST(Mirror3dcBatchGetKeepsPerBlobErrors) {
             }
         }
     }
+}
+
+TAutoPtr<TEvBlobStorage::TEvGetResult> GetReplicationParts(TGroupMock& group, const TLogoBlobID& id,
+        ui32 targetIdx, std::initializer_list<ui32> parts, bool delayFirstRead = false) {
+    const auto info = group.GetInfo();
+    const ui32 target = info->GetOrderNumber(group.GetVDiskInSubgroup(id, targetIdx).GetVDiskId());
+    TArrayHolder<TEvBlobStorage::TEvGet::TQuery> queries(new TEvBlobStorage::TEvGet::TQuery[parts.size()]);
+    ui32 index = 0;
+    for (ui32 part : parts) {
+        queries[index++].Set(TLogoBlobID(id, part));
+    }
+    TEvBlobStorage::TEvGet request(queries, parts.size(), TInstant::Max(), NKikimrBlobStorage::AsyncRead);
+    request.ReplicationTarget = target;
+    request.ForceGroupGeneration = info->GroupGeneration;
+    TGetImpl getImpl(info, group.MakeGroupQueues(), &request, nullptr, TAccelerationParams{});
+    TLogContext logCtx(NKikimrServices::BS_PROXY_GET, false);
+    logCtx.LogAcc.IsLogEnabled = false;
+    TDeque<std::unique_ptr<TEvBlobStorage::TEvVGet>> gets;
+    auto result = getImpl.GenerateInitialRequests(logCtx, gets);
+    ui32 slowMask = 0;
+    TDeque<std::unique_ptr<TEvBlobStorage::TEvVPut>> puts;
+    while (!result) {
+        if (gets.empty() && slowMask) {
+            getImpl.AccelerateGet(logCtx, slowMask, gets, puts);
+            UNIT_ASSERT(puts.empty());
+        }
+        UNIT_ASSERT(!gets.empty());
+        auto get = std::move(gets.front());
+        gets.pop_front();
+        const ui32 source = info->GetOrderNumber(VDiskIDFromVDiskID(get->Record.GetVDiskID()));
+        UNIT_ASSERT_UNEQUAL(source, target);
+        UNIT_ASSERT_VALUES_EQUAL(get->Record.GetHandleClass(), NKikimrBlobStorage::AsyncRead);
+        if (delayFirstRead && !slowMask) {
+            slowMask = 1u << source;
+            continue;
+        }
+        UNIT_ASSERT(!(slowMask & (1u << source)));
+        TEvBlobStorage::TEvVGetResult reply;
+        group.OnVGet(*get, reply);
+        getImpl.OnVGetResult(logCtx, reply, gets, puts, result);
+        UNIT_ASSERT(puts.empty());
+    }
+    UNIT_ASSERT_VALUES_EQUAL(result->Status, NKikimrProto::OK);
+    UNIT_ASSERT_VALUES_EQUAL(result->ResponseSz, parts.size());
+    index = 0;
+    for (ui32 part : parts) {
+        UNIT_ASSERT_VALUES_EQUAL(result->Responses[index].Id, TLogoBlobID(id, part));
+        ++index;
+    }
+    return result;
+}
+
+Y_UNIT_TEST(ReplicationUsesJobQueuesAndCancelsPendingReads) {
+    TTestBasicRuntime runtime(1, false);
+    runtime.SetDispatchTimeout(TDuration::Seconds(5));
+    SetupRuntime(runtime);
+    TDSProxyEnv env;
+    env.Configure(runtime, TBlobStorageGroupType::Erasure4Plus2Block, 0, 0, TBlobStorageGroupInfo::EEM_NONE);
+
+    const TLogoBlobID part(1, 1, 1, 0, 1024, 0, 1);
+    const ui32 target = env.Info->GetOrderNumber(env.Info->GetVDiskInSubgroup(0, part.Hash()));
+    auto tracker = std::make_shared<TMessageRelevanceTracker>();
+    auto queues = std::make_shared<TQueueActorMap>();
+    for (const auto& peer : env.Info->GetVDisks()) {
+        if (peer.OrderNumber != target) {
+            queues->emplace(peer.VDiskIdShort, runtime.AllocateEdgeActor());
+        }
+    }
+
+    const auto client = runtime.AllocateEdgeActor();
+    TEvBlobStorage::TEvGet request(part, 0, 0, TInstant::Max(), NKikimrBlobStorage::AsyncRead);
+    request.ForceGroupGeneration = env.Info->GroupGeneration;
+    request.ReplicationTarget = target;
+    request.ReplicationQueues = std::make_shared<TReplicationQueues>(queues, tracker);
+    const auto send = [&] {
+        runtime.Send(new IEventHandle(env.RealProxyActorId, client,
+            new TEvBlobStorage::TEvGet(TEvBlobStorage::CloneEventPolicy, request)));
+    };
+    const auto expectError = [&] {
+        const auto result = runtime.GrabEdgeEventRethrow<TEvBlobStorage::TEvGetResult>(client);
+        UNIT_ASSERT_VALUES_EQUAL(result->Get()->Status, NKikimrProto::ERROR);
+        UNIT_ASSERT_VALUES_EQUAL(result->Get()->Responses[0].Id, part);
+    };
+    send();
+    TAutoPtr<IEventHandle> handle;
+    const auto* get = runtime.GrabEdgeEventRethrow<TEvBlobStorage::TEvVGet>(handle);
+    const TVDiskIdShort peer(VDiskIDFromVDiskID(get->Record.GetVDiskID()));
+    UNIT_ASSERT_VALUES_EQUAL(handle->Recipient, queues->at(peer));
+    UNIT_ASSERT(handle->Flags & IEventHandle::FlagTrackDelivery);
+    UNIT_ASSERT_VALUES_EQUAL(get->Record.GetMsgQoS().GetExtQueueId(), NKikimrBlobStorage::GetAsyncRead);
+    UNIT_ASSERT(get->MessageRelevanceTracker);
+    UNIT_ASSERT(get->MessageRelevanceTracker->GetStatus() == TMessageRelevance::EStatus::Relevant);
+
+    // Simulate the job going away while the VGet waits in the scheduler's queue.
+    tracker.reset();
+    UNIT_ASSERT(get->MessageRelevanceTracker->GetStatus() == TMessageRelevance::EStatus::CancelledExternally);
+    auto reply = std::make_unique<TEvBlobStorage::TEvVGetResult>();
+    reply->MakeError(NKikimrProto::ERROR, "external cancellation", get->Record);
+    runtime.Send(new IEventHandle(handle->Sender, handle->Recipient, reply.release(), 0, handle->Cookie));
+    expectError();
+
+    // An incomplete queue map must not redirect the read to the ordinary AsyncRead queues.
+    tracker = std::make_shared<TMessageRelevanceTracker>();
+    request.ReplicationQueues = std::make_shared<TReplicationQueues>(std::make_shared<TQueueActorMap>(), tracker);
+    send();
+    expectError();
+}
+
+Y_UNIT_TEST(ReplicationRetainsCompletedPartsWithoutOrdinaryQueueQuorum) {
+    TTestBasicRuntime runtime(1, false);
+    runtime.SetDispatchTimeout(TDuration::Seconds(5));
+    SetupRuntime(runtime);
+    TDSProxyEnv env;
+    env.Configure(runtime, TBlobStorageGroupType::Erasure4Plus2Block, 0, 0, TBlobStorageGroupInfo::EEM_NONE);
+
+    // Five VDisks with all ordinary queues connected are insufficient for a 4+2 quorum.
+    for (ui32 i = 0; i < 3; ++i) {
+        const auto queue = env.GroupQueues->DisksByOrderNumber[i]->Queues.GetAsyncRead.ActorId;
+        runtime.Send(new IEventHandle(env.RealProxyActorId, queue, new TEvProxyQueueState(env.Info->GetVDiskId(i),
+            NKikimrBlobStorage::GetAsyncRead, false, false, false, nullptr)));
+    }
+
+    const TLogoBlobID blob(1, 1, 1, 0, 1024, 0);
+    const ui32 target = env.Info->GetOrderNumber(env.Info->GetVDiskInSubgroup(6, blob.Hash()));
+    const auto tracker = std::make_shared<TMessageRelevanceTracker>();
+    auto queues = std::make_shared<TQueueActorMap>();
+    for (const auto& peer : env.Info->GetVDisks()) {
+        if (peer.OrderNumber != target) {
+            queues->emplace(peer.VDiskIdShort, runtime.AllocateEdgeActor());
+        }
+    }
+
+    TArrayHolder<TEvBlobStorage::TEvGet::TQuery> queries(new TEvBlobStorage::TEvGet::TQuery[2]);
+    queries[0].Set(TLogoBlobID(blob, 1));
+    queries[1].Set(TLogoBlobID(blob, 2));
+    auto request = std::make_unique<TEvBlobStorage::TEvGet>(queries, 2, TInstant::Max(), NKikimrBlobStorage::AsyncRead);
+    request->ForceGroupGeneration = env.Info->GroupGeneration;
+    request->ReplicationTarget = target;
+    request->ReplicationQueues = std::make_shared<TReplicationQueues>(queues, tracker);
+    const auto client = runtime.AllocateEdgeActor();
+    runtime.Send(new IEventHandle(env.RealProxyActorId, client, request.release()));
+
+    // The handoff needs two parts. Only the first source replies before the request deadline.
+    const auto primary = env.Info->GetVDiskInSubgroup(0, blob.Hash());
+    const auto handle = runtime.GrabEdgeEventRethrow<TEvBlobStorage::TEvVGet>(queues->at(TVDiskIdShort(primary)));
+    const auto* get = handle->Get();
+    const auto id = LogoBlobIDFromLogoBlobID(get->Record.GetExtremeQueries(0).GetId());
+    UNIT_ASSERT_VALUES_EQUAL(id, TLogoBlobID(blob, 1));
+    const TString data(env.Info->Type.PartSize(id), 'x');
+    auto reply = std::make_unique<TEvBlobStorage::TEvVGetResult>();
+    reply->Record.SetStatus(NKikimrProto::OK);
+    *reply->Record.MutableVDiskID() = get->Record.GetVDiskID();
+    reply->AddResult(NKikimrProto::OK, id, 0, TRope(data));
+    runtime.Send(new IEventHandle(handle->Sender, handle->Recipient, reply.release(), 0, handle->Cookie));
+    runtime.Send(new IEventHandle(TEvBlobStorage::EvDeadline, 0, handle->Sender, env.ProxyActorId, nullptr, 0));
+
+    const auto result = runtime.GrabEdgeEventRethrow<TEvBlobStorage::TEvGetResult>(client);
+    UNIT_ASSERT_VALUES_EQUAL(result->Get()->Status, NKikimrProto::OK);
+    UNIT_ASSERT_VALUES_EQUAL(result->Get()->ResponseSz, 2);
+    const auto& completed = result->Get()->Responses[0];
+    UNIT_ASSERT_VALUES_EQUAL(completed.Status, NKikimrProto::OK);
+    UNIT_ASSERT_VALUES_EQUAL(completed.Buffer.ConvertToString(), data);
+    UNIT_ASSERT_VALUES_EQUAL(result->Get()->Responses[1].Status, NKikimrProto::ERROR);
+    UNIT_ASSERT(result->Get()->ReplicationStat);
+    UNIT_ASSERT_VALUES_EQUAL(result->Get()->ReplicationStat->LogoBlobDataSize, data.size());
+}
+
+Y_UNIT_TEST(ReplicationRestoresRawParts) {
+    TActorSystemStub actorSystemStub;
+    for (const auto& [species, name] : TErasureType::ErasureNames) {
+        if (species == TErasureType::ErasureNone) {
+            continue;
+        }
+        const TBlobStorageGroupType type(species);
+        const bool threeDC = species == TErasureType::ErasureMirror3dc;
+        for (bool crc : {false, true}) {
+            TGroupMock group(0, species, threeDC ? 4 : type.BlobSubgroupSize(), threeDC ? 3 : 1, 1);
+            TBlobTestSet blobs;
+            blobs.GenerateSet(crc ? 2 : 0, 1, 701);
+            const auto& [id, data] = blobs.Get(0);
+            TDataPartSet expected;
+            group.PrepareDataParts(id, data, expected);
+            // Supply exactly enough other parts, including the first parity part for block codes.
+            for (ui32 i = 1; i <= type.DataParts(); ++i) {
+                group.PutPartAtSlot(id, i, i + 1, data);
+            }
+            const auto result = type.ErasureFamily() == TErasureType::ErasureMirror
+                ? GetReplicationParts(group, id, 0, {1})
+                : GetReplicationParts(group, id, type.TotalPartCount(), {type.TotalPartCount(), 1, 1});
+            for (ui32 i = 0; i < result->ResponseSz; ++i) {
+                const auto& response = result->Responses[i];
+                UNIT_ASSERT_VALUES_EQUAL_C(response.Status, NKikimrProto::OK, "erasure# " << name << " id# " << response.Id);
+                UNIT_ASSERT_VALUES_EQUAL(response.Buffer.ConvertToString(),
+                    expected.Parts[response.Id.PartId() - 1].OwnedString.ConvertToString());
+            }
+        }
+    }
+}
+
+Y_UNIT_TEST(ReplicationAcceleratesAroundSlowPeer) {
+    TActorSystemStub actorSystemStub;
+    TGroupMock group(0, TErasureType::Erasure4Plus2Block, 8, 1, 1);
+    TBlobTestSet blobs;
+    blobs.GenerateSet(0, 1);
+    const auto& [id, data] = blobs.Get(0);
+    group.Put(id, data);
+    const auto result = GetReplicationParts(group, id, 0, {1}, /*delayFirstRead=*/ true);
+    TDataPartSet expected;
+    group.PrepareDataParts(id, data, expected);
+    UNIT_ASSERT_VALUES_EQUAL(result->Responses[0].Status, NKikimrProto::OK);
+    UNIT_ASSERT_VALUES_EQUAL(result->Responses[0].Buffer.ConvertToString(), expected.Parts[0].OwnedString.ConvertToString());
+}
+
+Y_UNIT_TEST(ReplicationWithoutPeers) {
+    TActorSystemStub actorSystemStub;
+    TGroupMock group(0, TErasureType::ErasureNone, 1, 1, 1);
+    const TLogoBlobID id(1, 1, 1, 0, 100, 0);
+    const auto result = GetReplicationParts(group, id, 0, {1});
+    UNIT_ASSERT_VALUES_EQUAL(result->Responses[0].Status, NKikimrProto::ERROR);
+    UNIT_ASSERT(!result->Responses[0].Buffer);
+}
+
+Y_UNIT_TEST(ReplicationKeepsExactPartWhenRestorationIsImpossible) {
+    TActorSystemStub actorSystemStub;
+    TGroupMock group(0, TErasureType::Erasure4Plus2Block, 8, 1, 1);
+    TBlobTestSet blobs;
+    blobs.GenerateSet(2, 1);
+    const auto& [id, data] = blobs.Get(0);
+    group.PutPartAtSlot(id, 7, 1, data);
+    group.PutPartAtSlot(id, 1, 2, data);
+    group.CorruptPart(id, 1, 2);
+    for (ui32 i : {0, 2, 3}) {
+        group.GetVDiskInSubgroup(id, i).SetError(NKikimrProto::ERROR);
+    }
+    const auto result = GetReplicationParts(group, id, 6, {1, 2});
+    TDataPartSet expected;
+    group.PrepareDataParts(id, data, expected);
+    UNIT_ASSERT_VALUES_EQUAL(result->Responses[0].Status, NKikimrProto::OK);
+    UNIT_ASSERT_VALUES_EQUAL(result->Responses[0].Buffer.ConvertToString(), expected.Parts[0].OwnedString.ConvertToString());
+    UNIT_ASSERT_VALUES_EQUAL(result->Responses[1].Status, NKikimrProto::ERROR);
+    UNIT_ASSERT(!result->Responses[1].Buffer);
 }
 
 void TestIntervalsAndCrcAllOk(TErasureType::EErasureSpecies erasureSpecies, bool isVerboseNoDataEnabled, bool checkCrc) {

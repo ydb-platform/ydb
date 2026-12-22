@@ -15,17 +15,56 @@
 #include <ydb/core/testlib/tx_helpers.h>
 #include <ydb/core/tx/replication/ut_helpers/test_env.h>
 #include <ydb/core/tx/schemeshard/schemeshard.h>
+#include <ydb/core/tx/tx_proxy/proxy.h>
 #include <ydb/library/mkql_proto/protos/minikql.pb.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/table/table.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/client.h>
 
 #include <library/cpp/testing/unittest/registar.h>
 
+#include <util/generic/hash_set.h>
+#include <util/system/mutex.h>
+
 #include <atomic>
 #include <memory>
 #include <optional>
 
 namespace NKikimr::NReplication::NController {
+
+struct TStopWorkerLog {
+    TMutex Lock;
+    THashSet<TWorkerId> Workers;
+};
+
+// Forwards everything to the source tx proxy; while armed, answers the describe of one path as unavailable.
+class TDescribeGate: public TActor<TDescribeGate> {
+public:
+    TDescribeGate(const TActorId& proxy, const TString& path, std::shared_ptr<std::atomic<bool>> armed)
+        : TActor(&TThis::StateWork)
+        , Proxy(proxy)
+        , Path(path)
+        , Armed(std::move(armed))
+    {
+    }
+
+    STATEFN(StateWork) {
+        if (ev->GetTypeRewrite() == TEvTxUserProxy::EvNavigate && Armed->load()
+            && ev->Get<TEvTxUserProxy::TEvNavigate>()->Record.GetDescribePath().GetPath() == Path)
+        {
+            auto result = MakeHolder<NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResultBuilder>();
+            result->Record.SetStatus(NKikimrScheme::StatusNotAvailable);
+            result->Record.SetPath(Path);
+            Send(ev->Sender, result.Release());
+            return;
+        }
+        TActivationContext::Forward(ev, Proxy);
+    }
+
+private:
+    const TActorId Proxy;
+    const TString Path;
+    std::shared_ptr<std::atomic<bool>> Armed;
+};
 
 // Forwards everything to the replication service; holds TEvStopWorker and TEvSchemaChangeResult while closed.
 class TServiceGate: public TActor<TServiceGate> {
@@ -34,11 +73,12 @@ public:
     static constexpr ui64 ReleaseSchemaResultsTag = 0x6a7f;
 
     TServiceGate(const TActorId& service, std::shared_ptr<std::atomic<bool>> closed,
-            std::shared_ptr<std::atomic<bool>> schemaResultsClosed)
+            std::shared_ptr<std::atomic<bool>> schemaResultsClosed, std::shared_ptr<TStopWorkerLog> stops)
         : TActor(&TThis::StateWork)
         , Service(service)
         , Closed(std::move(closed))
         , SchemaResultsClosed(std::move(schemaResultsClosed))
+        , Stops(std::move(stops))
     {
     }
 
@@ -53,6 +93,10 @@ public:
                 held.clear();
                 return;
             }
+        }
+        if (ev->GetTypeRewrite() == TEvService::EvStopWorker) {
+            TGuard<TMutex> guard(Stops->Lock);
+            Stops->Workers.insert(TWorkerId::Parse(ev->Get<TEvService::TEvStopWorker>()->Record.GetWorker()));
         }
         if (ev->GetTypeRewrite() == TEvService::EvStopWorker && Closed->load()) {
             Held.push_back(ev);
@@ -69,8 +113,46 @@ private:
     const TActorId Service;
     std::shared_ptr<std::atomic<bool>> Closed;
     std::shared_ptr<std::atomic<bool>> SchemaResultsClosed;
+    std::shared_ptr<TStopWorkerLog> Stops;
     TVector<TAutoPtr<IEventHandle>> Held;
     TVector<TAutoPtr<IEventHandle>> HeldSchemaResults;
+};
+
+// Forwards everything to the tx proxy; holds TEvAllocateTxId while closed.
+class TTxProxyGate: public TActor<TTxProxyGate> {
+public:
+    static constexpr ui64 ReleaseTag = 0x7a11;
+
+    TTxProxyGate(const TActorId& proxy, std::shared_ptr<std::atomic<bool>> closed,
+            std::shared_ptr<std::atomic<ui32>> held)
+        : TActor(&TThis::StateWork)
+        , Proxy(proxy)
+        , Closed(std::move(closed))
+        , HeldCount(std::move(held))
+    {
+    }
+
+    STATEFN(StateWork) {
+        if (ev->GetTypeRewrite() == TEvents::TSystem::Wakeup && ev->Get<TEvents::TEvWakeup>()->Tag == ReleaseTag) {
+            for (auto& event : Held) {
+                TActivationContext::Forward(event, Proxy);
+            }
+            Held.clear();
+            return;
+        }
+        if (ev->GetTypeRewrite() == TEvTxUserProxy::EvAllocateTxId && Closed->load()) {
+            Held.push_back(ev);
+            ++*HeldCount;
+            return;
+        }
+        TActivationContext::Forward(ev, Proxy);
+    }
+
+private:
+    const TActorId Proxy;
+    std::shared_ptr<std::atomic<bool>> Closed;
+    std::shared_ptr<std::atomic<ui32>> HeldCount;
+    TVector<TAutoPtr<IEventHandle>> Held;
 };
 
 // Two clusters; replication /Root/src -> /Root/dst created by ModifyScheme with SchemaSync in the config.
@@ -101,7 +183,11 @@ public:
     explicit TSchemaSyncEnv(bool schemaSync = true, const TFeatureFlags& flags = DefaultFlags(),
             const TVector<TString>& sourceSetup = {}, const TString& srcRoot = "/Root/src",
             const TString& endpointOverride = {}, const TString& sourceHost = {},
-            const TString& sourceToken = "root@builtin")
+            const TString& sourceToken = "root@builtin", ui32 minVersionWalkIntervalSeconds = 0,
+            ui32 pollIntervalSeconds = 1,
+            NKikimrReplication::TReplicationConfig::EBootstrapMode bootstrap =
+                NKikimrReplication::TReplicationConfig::BOOTSTRAP_MODE_UNSPECIFIED,
+            const TString& consumerName = {})
         : Source(flags)
         , Destination(flags)
     {
@@ -112,14 +198,22 @@ public:
             Exec(Source, query);
         }
         auto& runtime = Destination.GetRuntime();
-        runtime.GetAppData().ReplicationConfig.SetSchemaSyncPollIntervalSeconds(1);
+        runtime.GetAppData().ReplicationConfig.SetSchemaSyncPollIntervalSeconds(pollIntervalSeconds);
+        runtime.GetAppData().ReplicationConfig.SetSchemaSyncMinVersionWalkIntervalSeconds(minVersionWalkIntervalSeconds);
         const auto service = runtime.Register(CreateReplicationService());
-        ServiceGate = runtime.Register(new TServiceGate(service, StopWorkerHeld, SchemaChangeResultHeld));
+        ServiceGate = runtime.Register(new TServiceGate(service, StopWorkerHeld, SchemaChangeResultHeld, StoppedWorkers));
         runtime.RegisterService(MakeReplicationServiceId(runtime.GetNodeId(0)), ServiceGate);
         const auto endpoint = sourceHost
             ? sourceHost + Source.GetEndpoint().substr(Source.GetEndpoint().rfind(':'))
             : Source.GetEndpoint();
-        CreateReplication(schemaSync, srcRoot, endpointOverride ? endpointOverride : endpoint, sourceToken);
+        auto config = MakeConfig(endpointOverride ? endpointOverride : endpoint, schemaSync, srcRoot, sourceToken);
+        if (bootstrap != NKikimrReplication::TReplicationConfig::BOOTSTRAP_MODE_UNSPECIFIED) {
+            config.SetBootstrap(bootstrap);
+        }
+        if (consumerName) {
+            config.SetConsumerName(consumerName);
+        }
+        CreateReplication(std::move(config));
         ControllerId = Destination.GetDescription(ReplicationPath)
             .GetPathDescription().GetReplicationDescription().GetControllerId();
         UNIT_ASSERT(ControllerId);
@@ -168,9 +262,8 @@ public:
         return TInstant::Seconds(walk.seconds()) + TDuration::MicroSeconds(walk.nanos() / 1000) > since;
     }
 
-    // Waits for a round that started after now to complete.
-    NKikimrReplication::TEvDescribeReplicationResult WaitRound() {
-        const auto since = TInstant::Now();
+    // Waits for a round that finishes after since.
+    NKikimrReplication::TEvDescribeReplicationResult WaitRound(TInstant since = TInstant::Now()) {
         NKikimrReplication::TEvDescribeReplicationResult result;
         WaitFor([&] {
             result = Describe();
@@ -217,6 +310,33 @@ public:
         UNIT_ASSERT_C(record.GetStatus() == NKikimrReplication::TEvDescribeReplicationResult::SUCCESS,
             record.ShortDebugString());
         return record;
+    }
+
+    // Simple and cumulative controller counters by name, without the tablet type prefix.
+    THashMap<TString, ui64> Counters() {
+        const auto response = Destination.Send<TEvTablet::TEvGetCountersResponse>(ControllerId, new TEvTablet::TEvGetCounters());
+        const auto& app = response->Get()->Record.GetTabletCounters().GetAppCounters();
+        THashMap<TString, ui64> counters;
+        for (const auto& counter : app.GetSimpleCounters()) {
+            counters[TString(TStringBuf(counter.GetName()).After('/'))] = counter.GetValue();
+        }
+        for (const auto& counter : app.GetCumulativeCounters()) {
+            counters[TString(TStringBuf(counter.GetName()).After('/'))] = counter.GetValue();
+        }
+        return counters;
+    }
+
+    TString TargetIssue(const TString& dstPath) {
+        const auto desc = Describe();
+        TStringBuilder issues;
+        for (const auto& target : desc.GetTargets()) {
+            if (target.GetDstPath() == dstPath) {
+                for (const auto& issue : target.GetIssues()) {
+                    issues << issue.message() << ";";
+                }
+            }
+        }
+        return issues;
     }
 
     // RebootTablet() waits for TEvBoot via the test dispatcher, which does not work with real threads
@@ -281,6 +401,12 @@ public:
         ForwardToTablet(Destination.GetRuntime(), ControllerId, Destination.GetSender(), new TEvPrivate::TEvCancelCreateStream());
     }
 
+    // Another replication into /Root/dst, without schema sync.
+    void CreateLegacyReplication(const TString& name, const TString& srcRoot) {
+        auto config = MakeConfig(Source.GetEndpoint(), false, srcRoot);
+        CreateReplication(std::move(config), name, ++NextTxId);
+    }
+
     // Schema barrier replies to workers wait at the service while held.
     void HoldSchemaChangeResult(bool hold) {
         SchemaChangeResultHeld->store(hold);
@@ -305,6 +431,26 @@ public:
         if (!hold) {
             Destination.GetRuntime().Send(new IEventHandle(ServiceGate, Destination.GetSender(),
                 new TEvents::TEvWakeup(TServiceGate::ReleaseTag)));
+        }
+    }
+
+    bool WasWorkerStopped(const TWorkerId& id) {
+        TGuard<TMutex> guard(StoppedWorkers->Lock);
+        return StoppedWorkers->Workers.contains(id);
+    }
+
+    // Destination tx id allocations wait at the gate while held.
+    void HoldAllocateTxId(bool hold) {
+        auto& runtime = Destination.GetRuntime();
+        if (!TxProxyGate) {
+            const auto proxy = runtime.GetLocalServiceId(MakeTxProxyID());
+            TxProxyGate = runtime.Register(new TTxProxyGate(proxy, AllocateHeld, AllocateHeldCount));
+            runtime.RegisterService(MakeTxProxyID(), TxProxyGate);
+        }
+        AllocateHeld->store(hold);
+        if (!hold) {
+            runtime.Send(new IEventHandle(TxProxyGate, Destination.GetSender(),
+                new TEvents::TEvWakeup(TTxProxyGate::ReleaseTag)));
         }
     }
 
@@ -401,17 +547,17 @@ public:
     }
 
 private:
-    void CreateReplication(bool schemaSync, const TString& srcRoot, const TString& endpoint, const TString& token) {
+    void CreateReplication(NKikimrReplication::TReplicationConfig config,
+            const TString& name = "replication", ui64 txId = 281474976715000) {
         namespace TEvSchemeShard = NSchemeShard::TEvSchemeShard;
         const ui64 schemeShard = Destination.GetPathId("/Root").OwnerId;
-        const ui64 txId = 281474976715000;
         auto request = MakeHolder<TEvSchemeShard::TEvModifySchemeTransaction>(txId, schemeShard);
         auto& tx = *request->Record.AddTransaction();
         tx.SetOperationType(NKikimrSchemeOp::ESchemeOpCreateReplication);
         tx.SetWorkingDir("/Root");
         auto& desc = *tx.MutableReplication();
-        desc.SetName("replication");
-        *desc.MutableConfig() = MakeConfig(endpoint, schemaSync, srcRoot, token);
+        desc.SetName(name);
+        *desc.MutableConfig() = std::move(config);
 
         auto& runtime = Destination.GetRuntime();
         const auto edge = runtime.AllocateEdgeActor();
@@ -440,7 +586,11 @@ public:
     ui64 NextTxId = 281474976716000;
     std::shared_ptr<std::atomic<bool>> StopWorkerHeld = std::make_shared<std::atomic<bool>>(false);
     std::shared_ptr<std::atomic<bool>> SchemaChangeResultHeld = std::make_shared<std::atomic<bool>>(false);
+    std::shared_ptr<TStopWorkerLog> StoppedWorkers = std::make_shared<TStopWorkerLog>();
     TActorId ServiceGate;
+    std::shared_ptr<std::atomic<bool>> AllocateHeld = std::make_shared<std::atomic<bool>>(false);
+    std::shared_ptr<std::atomic<ui32>> AllocateHeldCount = std::make_shared<std::atomic<ui32>>(0);
+    TActorId TxProxyGate;
 };
 
 }

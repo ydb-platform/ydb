@@ -544,6 +544,8 @@ common:
     to: /concepts/query_execution/federated_query/$1
 
 ru:
+  - from: /concepts/streaming-query(?:[.]html|[.]md)?/?$
+    to: /concepts/streaming-query/streaming-query
   - from: /devops/migration/index(?:[.]html|[.]md)?/?$
     to: /recipes/async-replication/index
   - from: /devops/migration/?$
@@ -602,6 +604,8 @@ ru:
     to: /devops/concepts/node-authorization.md
 
 en:
+  - from: /concepts/streaming-query(?:[.]html|[.]md)?/?$
+    to: /concepts/streaming-query/streaming-query
   - from: /devops/migration/index(?:[.]html|[.]md)?/?$
     to: /recipes/async-replication/index
   - from: /devops/migration/?$

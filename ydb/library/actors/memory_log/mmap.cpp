@@ -25,19 +25,29 @@ void TMemoryLog::TMMapArea::MMap(size_t amount) {
     }
 
 #elif defined(_win_)
-    Mapping = ::CreateFileMapping(
-        (HANDLE)-1, nullptr, PAGE_READWRITE, 0, amount, nullptr);
-    if (Mapping == NULL) {
+    HANDLE mapping = ::CreateFileMapping(
+        INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, amount, nullptr);
+    if (!mapping) {
         throw std::bad_alloc();
     }
-    BufPtr = ::MapViewOfFile(Mapping, FILE_MAP_WRITE, 0, 0, amount);
-    if (BufPtr == NULL) {
-        throw std::bad_alloc();
-    }
+    BufPtr = MapViewOrClose(mapping, amount);
+    Mapping = mapping;
 #endif
 
     Size = amount;
 }
+
+#if defined(_win_)
+void* TMemoryLog::TMMapArea::MapViewOrClose(HANDLE mapping, size_t amount) {
+    void* view = ::MapViewOfFile(mapping, FILE_MAP_WRITE, 0, 0, amount);
+    if (!view) {
+        BOOL result = ::CloseHandle(mapping);
+        Y_ABORT_UNLESS(result != 0);
+        throw std::bad_alloc();
+    }
+    return view;
+}
+#endif
 
 void TMemoryLog::TMMapArea::MUnmap() {
     if (BufPtr == nullptr) {

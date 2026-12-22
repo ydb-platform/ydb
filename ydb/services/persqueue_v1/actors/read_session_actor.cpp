@@ -6,6 +6,7 @@
 #include <ydb/core/persqueue/public/constants.h>
 #include <ydb/core/persqueue/public/metrics/metrics.h>
 #include <ydb/library/persqueue/topic_parser/counters.h>
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/topic/codecs.h>
 
 #include <library/cpp/protobuf/util/repeated_field_utils.h>
 #include <library/cpp/random_provider/random_provider.h>
@@ -13,6 +14,8 @@
 #include <util/string/join.h>
 #include <util/string/strip.h>
 
+#include <cstdlib>
+#include <optional>
 #include <utility>
 
 namespace NKikimr::NGRpcProxy::V1 {
@@ -60,6 +63,8 @@ TReadSessionActor<Protocol>::TReadSessionActor(
     , AutoPartitioningSupport(false)
 {
     Y_ASSERT(Request);
+
+    Authority = Request->GetAuthority();
 
     if (auto value = Request->GetPeerMetaValues(NYdb::YDB_APPLICATION_NAME)) {
         UserAgent = *value;
@@ -874,7 +879,11 @@ void TReadSessionActor<Protocol>::Handle(typename TEvReadInit::TPtr& ev, const T
         ReadTimestampMs = 0; // read_from per topic only
         ReadOnlyLocal = true;
         DirectRead = init.direct_read();
-        BatchingSupported = init.is_batching_supported();
+        for (const auto codec : init.client_codecs().codecs()) {
+            if (NYdb::NTopic::IsBatchCodec(static_cast<NYdb::NTopic::ECodec>(codec))) {
+                SupportedBatchCodecs.insert(codec);
+            }
+        }
         if (init.reader_name()) {
             PeerName = init.reader_name();
         }
@@ -1146,10 +1155,22 @@ void TReadSessionActor<Protocol>::Handle(TEvPQProxy::TEvAuthResultOk::TPtr& ev, 
                 SLIBigLatency.Inc();
             }
         }
+        const bool skipRestrictedTopics = AppData(ctx)->FeatureFlags.GetEnableSkipReadTopicsWithRestrictedWriteMode();
+        std::optional<NPQ::TWriteModeError> firstWriteModeError;
         for (const auto& [name, t] : ev->Get()->TopicAndTablets) { // TODO: return something from Init and Auth Actor (Full Path - ?)
-            if (const auto error = NPQ::GetWriteModeError(t.WriteMode)) {
-                CloseSession(ConvertOldCode(error->Code), error->Reason, ctx);
-                return;
+            if (auto error = NPQ::GetWriteModeError(t.WriteMode)) {
+                if (!skipRestrictedTopics) {
+                    return CloseSession(ConvertOldCode(error->Code), error->Reason, ctx);
+                }
+                LOG_I("Skipping topic with restricted write mode",
+                    {"topic", t.TopicNameConverter->GetPrimaryPath()},
+                    {"reason", error->Reason});
+                if (!firstWriteModeError) {
+                    firstWriteModeError = std::move(error);
+                }
+                // Future ACL checks describe only topics admitted to this session.
+                TopicsList.Topics.erase(name);
+                continue;
             }
 
             auto internalName = t.TopicNameConverter->GetInternalName();
@@ -1201,6 +1222,10 @@ void TReadSessionActor<Protocol>::Handle(TEvPQProxy::TEvAuthResultOk::TPtr& ev, 
                 return CloseSession(PersQueue::ErrorCode::BAD_REQUEST,
                     "cannot read from topics with different metering modes", ctx);
             }
+        }
+
+        if (Topics.empty() && firstWriteModeError) {
+            return CloseSession(ConvertOldCode(firstWriteModeError->Code), firstWriteModeError->Reason, ctx);
         }
 
         if (IsQuotaRequired()) {
@@ -1282,6 +1307,8 @@ bool TReadSessionActor<Protocol>::InitSession(const TActorContext& ctx) {
 
         NumPartitionsFromTopic[topic->FullConverter->GetInternalName()] = 0;
     }
+
+    LogSession(ctx);
 
     ctx.Schedule(TDuration::Seconds(AppData(ctx)->PQConfig.GetACLRetryTimeoutSec()), new TEvents::TEvWakeup(EWakeupTag::RecheckAcl));
 
@@ -1411,7 +1438,7 @@ void TReadSessionActor<Protocol>::Handle(TEvPersQueue::TEvLockPartition::TPtr& e
         ctx.SelfID, ClientId, ClientPath, Cookie, Session, partitionId, record.GetGeneration(),
         record.GetStep(), record.GetTabletId(), it->second, ClientDC, RangesMode,
         converterIter->second, database, DirectRead, Protocol, maxLag, readTimestampMs,
-        topic, notCommitedToFinishParents, PartitionMaxInFlightBytes, BatchingSupported));
+        topic, notCommitedToFinishParents, PartitionMaxInFlightBytes, SupportedBatchCodecs));
 
     if (SessionsActive) {
         PartsPerSession.DecFor(Partitions.size(), 1);
@@ -2530,10 +2557,31 @@ void TReadSessionActor<Protocol>::Handle(TEvents::TEvWakeup::TPtr& ev, const TAc
 }
 
 template <EProtocol Protocol>
+void TReadSessionActor<Protocol>::LogSession(const TActorContext& ctx) {
+    LOG_I("Read session",
+        {"userAgent", UserAgent},
+        {"proto", Protocol == EProtocol::PQv1 ? "v1" : "topic"},
+        {"user", Token ? Token->GetUserSID() : "-"},
+        {"database", Request->GetDatabaseName().GetOrElse(TString())},
+        {"consumerName", ReadWithoutConsumer ? "-" : NPQ::MetricsConsumerName(ClientId)},
+        {"ipaddress", PeerName},
+        {"nodeId", ctx.SelfID.NodeId()},
+        {"authority", Authority},
+        {"topics", FormatReadSessionTopics(Topics)},
+        {"durationSec", (ctx.Now() - StartTime).Seconds()});
+
+    LogSessionDeadline = ctx.Now() + TDuration::Hours(1) + TDuration::Seconds(rand() % 60);
+}
+
+template <EProtocol Protocol>
 void TReadSessionActor<Protocol>::RecheckACL(const TActorContext& ctx) {
     const auto timeout = TDuration::Seconds(AppData(ctx)->PQConfig.GetACLRetryTimeoutSec());
 
     ctx.Schedule(timeout, new TEvents::TEvWakeup(EWakeupTag::RecheckAcl));
+
+    if (ctx.Now() >= LogSessionDeadline) {
+        LogSession(ctx);
+    }
 
     const bool authTimedOut = (ctx.Now() - LastACLCheckTimestamp) > timeout;
 
@@ -2624,6 +2672,15 @@ void TReadSessionActor<Protocol>::Handle(TEvPQProxy::TEvReadingFinished::TPtr& e
             auto* r = result.mutable_end_partition_session();
             r->set_partition_session_id(partitionInfo.Partition.AssignId);
 
+            for (const auto& range : msg->ChildPartitionKeyRanges) {
+                auto* out = r->add_child_partition_key_ranges();
+                if (range.HasFromBound()) {
+                    out->set_from_bound(range.GetFromBound());
+                }
+                if (range.HasToBound()) {
+                    out->set_to_bound(range.GetToBound());
+                }
+            }
             for (auto p : msg->AdjacentPartitionIds) {
                 r->add_adjacent_partition_ids(p);
             }

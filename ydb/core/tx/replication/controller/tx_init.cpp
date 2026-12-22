@@ -86,6 +86,9 @@ class TController::TTxInit: public TTxBase {
             Self->CommittedVersions[rid] = TRowVersion(
                 rowset.GetValueOrDefault<Schema::Replications::CommittedStep>(0),
                 rowset.GetValueOrDefault<Schema::Replications::CommittedTxId>(0));
+            if (rowset.GetValueOrDefault<Schema::Replications::FirstCommitProposed>(true)) {
+                Self->ReplicationsWithProposedFirstCommit.insert(rid);
+            }
             if (rowset.GetValueOrDefault<Schema::Replications::DeferredAlter>(false)) {
                 Self->DeferredAlters.insert(rid);
             }
@@ -118,6 +121,7 @@ class TController::TTxInit: public TTxBase {
             state.InitialRoundDone = rowset.GetValueOrDefault<Schema::SchemaSync::InitialRoundDone>(false);
             state.RoundIssue = rowset.GetValue<Schema::SchemaSync::RoundIssue>();
             state.NextObjectId = rowset.GetValueOrDefault<Schema::SchemaSync::NextObjectId>(1);
+            state.NotReplicatedCount = rowset.GetValueOrDefault<Schema::SchemaSync::NotReplicatedCount>(0);
 
             if (!rowset.Next()) {
                 return false;
@@ -151,6 +155,14 @@ class TController::TTxInit: public TTxBase {
                 .Split('/').SkipEmpty().Collect(&object.NotReplicatedIndexes);
             object.Kind = rowset.GetValueOrDefault<Schema::SchemaObjects::Kind>();
             object.PartitionCount = rowset.GetValueOrDefault<Schema::SchemaObjects::PartitionCount>();
+            object.RetryAfter = TInstant::MicroSeconds(rowset.GetValueOrDefault<Schema::SchemaObjects::RetryAfter>());
+            object.RetryDelay = TDuration::MicroSeconds(rowset.GetValueOrDefault<Schema::SchemaObjects::RetryDelay>());
+            object.RemovalRetryAfter = TInstant::MicroSeconds(rowset.GetValueOrDefault<Schema::SchemaObjects::RemovalRetryAfter>());
+            object.RemovalRetryDelay = TDuration::MicroSeconds(rowset.GetValueOrDefault<Schema::SchemaObjects::RemovalRetryDelay>());
+            object.RemovalAttemptDelayed = rowset.GetValueOrDefault<Schema::SchemaObjects::RemovalAttemptDelayed>();
+            if (object.TargetId && object.SrcIdentity) {
+                replication->GetSchemaSync().Identified.insert(object.TargetId);
+            }
             replication->GetSchemaSync().Objects[object.Id] = std::move(object);
 
             if (!rowset.Next()) {
@@ -211,6 +223,10 @@ class TController::TTxInit: public TTxBase {
                 : dstState);
             target->SetDstPathId(dstPathId);
             target->SetIssue(issue);
+            TVector<TString> notReplicatedIndexes;
+            StringSplitter(rowset.GetValueOrDefault<Schema::Targets::NotReplicatedIndexes>(TString()))
+                .Split('/').SkipEmpty().Collect(&notReplicatedIndexes);
+            target->SetNotReplicatedIndexes(notReplicatedIndexes);
             const auto indexBuild = rowset.GetValueOrDefault<Schema::Targets::IndexBuild>(TString());
             if (indexBuild) {
                 target->SetIndexBuild(true);
@@ -230,6 +246,7 @@ class TController::TTxInit: public TTxBase {
                 Y_ABORT_UNLESS(barrier.Schema.ParseFromString(
                     rowset.GetValue<Schema::Targets::SchemaBarrierChange>()));
                 barrier.DstAlterTxId = rowset.GetValueOrDefault<Schema::Targets::DstAlterTxId>(0);
+                barrier.DstAlterBuildIndex = rowset.GetValueOrDefault<Schema::Targets::DstAlterBuildIndex>(TString());
                 NKikimrReplicationController::TSchemaBarrierFlushTxIds writeTxIdsBeforeSchemaChange;
                 Y_ABORT_UNLESS(writeTxIdsBeforeSchemaChange.ParseFromString(
                     rowset.GetValueOrDefault<Schema::Targets::SchemaBarrierFlushTxIds>(TString())));
@@ -243,6 +260,21 @@ class TController::TTxInit: public TTxBase {
             }
         }
 
+        return true;
+    }
+
+    bool ApplySchemaObjectNotReplicatedIndexes() {
+        for (const auto& [_, replication] : Self->Replications) {
+            if (!IsSchemaSync(replication->GetConfig())) {
+                continue;
+            }
+            for (const auto& [_, object] : replication->GetSchemaSync().Objects) {
+                auto* target = object.TargetId ? replication->FindTarget(object.TargetId) : nullptr;
+                if (target && target->GetKind() == TReplication::ETargetKind::Table) {
+                    target->SetNotReplicatedIndexes(object.NotReplicatedIndexes);
+                }
+            }
+        }
         return true;
     }
 
@@ -487,6 +519,7 @@ class TController::TTxInit: public TTxBase {
             && LoadSchemaSync(db)
             && LoadSchemaObjects(db)
             && LoadTargets(db)
+            && ApplySchemaObjectNotReplicatedIndexes()
             && LoadSrcStreams(db)
             && LoadTxIds(db)
             && LoadWorkers(db)

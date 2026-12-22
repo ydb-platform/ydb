@@ -23,7 +23,9 @@ Y_UNIT_TEST_SUITE(SqlResourcePool) {
             UNIT_FAIL("Expected RunYdb to throw for non-existent resource pool");
         } catch (const yexception& e) {
             UNIT_ASSERT_STRING_CONTAINS(e.what(), "exitcode: 1");
-            UNIT_ASSERT_STRING_CONTAINS(e.what(), "Resource pool nonexistent_pool_12345 not found");
+            UNIT_ASSERT_STRING_CONTAINS(e.what(), "Status: NOT_FOUND");
+            UNIT_ASSERT_STRING_CONTAINS(e.what(),
+                R"(Resource pool "nonexistent_pool_12345" does not exist or you do not have permission to describe it.)");
         }
     }
 

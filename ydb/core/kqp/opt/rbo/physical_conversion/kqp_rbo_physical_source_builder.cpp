@@ -298,11 +298,9 @@ NPhysicalConvertionUtils::TStageBody TPhysicalSourceBuilder::BuildPhysicalOp() {
             TKqpReadTableSettings settings;
             if (Read.SortDir != ESortDir::None) {
                 settings.SetSorting(Read.SortDir == ESortDir::Asc ? ERequestSorting::ASC : ERequestSorting::DESC);
-                if (Read.Limit) {
-                    settings.SetItemsLimit(Read.Limit);
-                }
-            } else if (Read.Limit) {
-                // As in the old optimizer, a read with a limit reads one shard at a time, so it stops at the limit.
+            }
+            if (Read.Limit) {
+                // Read one shard at a time so the limit applies across shards, including in key order.
                 settings.SetItemsLimit(Read.Limit);
                 settings.SequentialInFlight = 1;
             }
@@ -319,6 +317,10 @@ NPhysicalConvertionUtils::TStageBody TPhysicalSourceBuilder::BuildPhysicalOp() {
                 .Done().Ptr();
                 // clang-format on
             } else {
+                // An explicit pragma overrides the single-shard default for an unsorted LIMIT, including with zero.
+                if (MaxSequentialReadsInFlight) {
+                    settings.SequentialInFlight = *MaxSequentialReadsInFlight;
+                }
                 // clang-format off
                 sourceSettings = Build<TKqpReadRangesSourceSettings>(Ctx, Pos)
                     .Table(Read.TableCallable)

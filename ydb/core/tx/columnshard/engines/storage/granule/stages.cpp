@@ -76,8 +76,8 @@ bool TGranuleFinishAccessorsLoading::DoExecute(NTabletFlatExecutor::TTransaction
     return true;
 }
 
-bool TGranuleOptimizerLoading::DoExecute(NTabletFlatExecutor::TTransactionContext& /*txc*/, const TActorContext& /*ctx*/) {
-    Self->AddPortionsToOptimizer(Self->GetActivePortions());
+bool TRegisterActivePortions::DoExecute(NTabletFlatExecutor::TTransactionContext& /*txc*/, const TActorContext& /*ctx*/) {
+    Self->RegisterActivePortions(Self->GetActivePortions(), /*onLoad=*/true);
     return true;
 }
 

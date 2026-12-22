@@ -11,6 +11,7 @@
 
 #include <util/generic/yexception.h>
 #include <ydb/core/protos/flat_scheme_op.pb.h>
+#include <ydb/core/protos/generated_column.pb.h>
 #include <ydb/core/protos/table_metrics_settings.pb.h>
 #include <ydb/public/api/protos/ydb_cms.pb.h>
 #include <ydb/public/api/protos/ydb_coordination.pb.h>
@@ -97,6 +98,8 @@ struct TSplitSettings {
     TControlWrapper DisableForceShardSplit;
     TControlWrapper EnableSplitMergeFairScheduling;
     TControlWrapper MergeBySizeEnabled;
+    TControlWrapper MaxShardsToMerge;
+    TControlWrapper SplitMergeInFlightLimit;
 
     TSplitSettings()
         : SplitMergePartCountLimit(2000, -1, 1000000)
@@ -111,6 +114,8 @@ struct TSplitSettings {
         , DisableForceShardSplit(0, 0, 1)
         , EnableSplitMergeFairScheduling(0, 0, 1)
         , MergeBySizeEnabled(1, 0, 1)
+        , MaxShardsToMerge(64, 2, 100000)
+        , SplitMergeInFlightLimit(500, 1, 100000)
     {}
 
     void Register(TIntrusivePtr<NKikimr::TControlBoard>& icb) {
@@ -129,6 +134,8 @@ struct TSplitSettings {
 
         TControlBoard::RegisterSharedControl(EnableSplitMergeFairScheduling,   icb->SchemeShardControls.EnableSplitMergeFairScheduling);
         TControlBoard::RegisterSharedControl(MergeBySizeEnabled,               icb->SchemeShardControls.MergeBySizeEnabled);
+        TControlBoard::RegisterSharedControl(MaxShardsToMerge,                 icb->SchemeShardControls.MaxShardsToMerge);
+        TControlBoard::RegisterSharedControl(SplitMergeInFlightLimit,          icb->SchemeShardControls.SplitMergeInFlightLimit);
     }
 
     TForceShardSplitSettings GetForceShardSplitSettings() const {
@@ -172,7 +179,7 @@ struct TBackupToS3Settings {
         , EnableExternalTableImport(1, 0, 1)
         , EnableSysViewPermissionsExport(1, 0, 1)
         , EnableSysViewPermissionsImport(1, 0, 1)
-        , EnableKesusExport(0, 0, 1)
+        , EnableKesusExport(1, 0, 1)
         , EnableSecretsExport(0, 0, 1)
     {}
 
@@ -308,7 +315,7 @@ struct TPartitionConfigMerger {
         NKikimrSchemeOp::TPartitionConfig& result,
         const NKikimrSchemeOp::TPartitionConfig& src, const NKikimrSchemeOp::TPartitionConfig& changes,
         const ::google::protobuf::RepeatedPtrField<NKikimrSchemeOp::TColumnDescription>& columns,
-        const TAppData* appData, const bool isServerlessDomain, TString& errDescr);
+        const TAppData* appData, const bool isServerlessDomain, TString& errDescr, bool allowDisabledKeyWithPrefixes = false);
 
     static bool ApplyChangesInColumnFamilies(
         NKikimrSchemeOp::TPartitionConfig& result,
@@ -1017,6 +1024,11 @@ struct TTableInfo : public TSimpleRefCount<TTableInfo> {
         ui32 SuccessShardCount;
         THashMap<TShardIdx, TTxState::TShardStatus> ShardStatuses;
         ui64 DataTotalSize;
+        TString TableDigest;
+
+        NYql::NDigest::TState GetMergedTableDigest(
+            TStringBuf algorithm,
+            bool validateRowCount) const;
     };
 
     struct TAlterTableInfo : TSimpleRefCount<TAlterTableInfo> {
@@ -1335,6 +1347,8 @@ public:
 
     void ResetDescriptionCache();
     TVector<ui32> FillDescriptionCache(TPathElement::TPtr pathInfo);
+    // Tablet-free overload for the CopyTable proposal builders and the benchmark.
+    TVector<ui32> FillDescriptionCache(const TString& name, TPathId pathId);
 
     void SetRoom(const TStorageRoom& room) {
         // WARNING: this is legacy support code
@@ -4061,6 +4075,7 @@ struct TExportInfo: public TSimpleRefCount<TExportInfo> {
 
     TMaybe<TString> CancelRequestedBy;
 
+    bool EnableBackupTableChecksum = false;
     bool EnableChecksums = false;
     bool EnablePermissions = false;
     bool IncludeIndexData = false;
@@ -4106,6 +4121,12 @@ struct TExportInfo: public TSimpleRefCount<TExportInfo> {
 
     bool IsWorking() const {
         return State == EState::Transferring;
+    }
+
+    bool ShouldComputeTableChecksum(ui32 itemIdx) const {
+        return EnableBackupTableChecksum && Kind != EKind::YT && itemIdx < Items.size()
+            && Items[itemIdx].SourcePathType == NKikimrSchemeOp::EPathTypeTable
+            && Items[itemIdx].ParentIdx == Max<ui32>();
     }
 
     bool IsDropping() const {
@@ -4208,6 +4229,11 @@ struct TImportInfo: public TSimpleRefCount<TImportInfo> {
         TString Issue;
         TPathId StreamImplPathId;
         TMaybe<NBackup::TEncryptionIV> ExportItemIV;
+        NKikimrSchemeOp::TExportIndexIVs ExportIndexIVs;
+
+        bool HasIndexMapping() const {
+            return ExportIndexIVs.IVsSize() || ExportIndexIVs.ExportPrefixesSize();
+        }
 
         ui32 ParentIdx = Max<ui32>();
         TVector<ui32> ChildItems;
@@ -4245,6 +4271,7 @@ struct TImportInfo: public TSimpleRefCount<TImportInfo> {
     TActorId SchemaMappingGetter;
     bool CanRestoreRateLimiterMetering = false;
 
+    bool EnableBackupTableChecksum = false;
     EState State = EState::Invalid;
     TString Issue;
     TVector<TItem> Items;
@@ -4329,6 +4356,10 @@ public:
         });
     }
 
+    bool ShouldValidateTableChecksum() const {
+        return EnableBackupTableChecksum && !GetSkipChecksumValidation();
+    }
+
     Ydb::Import::ImportFromS3Settings::IndexPopulationMode GetIndexPopulationMode() const {
         return Visit([](const auto& settings) {
             return settings.index_population_mode();
@@ -4393,7 +4424,8 @@ public:
 
     void AddNotifySubscriber(const TActorId& actorId);
 
-    struct TFillItemsFromSchemaMappingResult {
+    struct TResolveItemsFromSchemaMappingResult {
+        TVector<TItem> Items;
         bool Success = true;
         TString ErrorMessage;
         size_t ErrorsCount = 0;
@@ -4418,9 +4450,8 @@ public:
     // - if user specified no items, fills all from schema mapping;
     // - if user specified explicit filtering, takes from schema mapping only those allowed by filter.
     //
-    // Replaces current items list with a new list of items.
     // Generates an error if there are no item explicitly specified by filter.
-    TFillItemsFromSchemaMappingResult FillItemsFromSchemaMapping(TSchemeShard* ss);
+    TResolveItemsFromSchemaMappingResult ResolveItemsFromSchemaMapping(TSchemeShard* ss);
 }; // TImportInfo
 // } // NImport
 

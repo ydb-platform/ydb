@@ -79,29 +79,6 @@ TValue BuildLogBatchValue(const std::vector<TLogMessage>& logBatch) {
     return rows.Build();
 }
 
-TDuration MeasureBulkUpsertWallTime(
-    TTableClient& tableClient,
-    const std::string& table,
-    uint64_t logOffset,
-    uint32_t idOffset,
-    const TBulkUpsertSettings& settings,
-    size_t batchSize)
-{
-    std::vector<TLogMessage> logBatch;
-    GetLogBatch(logOffset, logBatch, idOffset, batchSize);
-    auto rows = BuildLogBatchValue(logBatch);
-
-    const auto start = TInstant::Now();
-    const auto status = tableClient.BulkUpsert(table, std::move(rows), settings).GetValueSync();
-    const auto elapsed = TInstant::Now() - start;
-
-    if (!status.IsSuccess()) {
-        throw NStatusHelpers::TYdbErrorException(status);
-    }
-
-    return elapsed;
-}
-
 TStatus WriteLogBatch(TTableClient& tableClient, const std::string& table, const std::vector<TLogMessage>& logBatch,
                    const TRetryOperationSettings& retrySettings) {
     auto rowsValue = BuildLogBatchValue(logBatch);

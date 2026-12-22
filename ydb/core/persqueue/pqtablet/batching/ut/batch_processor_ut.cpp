@@ -7,6 +7,7 @@
 #include <ydb/core/testlib/basics/runtime.h>
 #include <ydb/library/actors/core/events.h>
 #include <ydb/library/services/services.pb.h>
+#include <ydb/public/lib/base/msgbus_status.h>
 #include <ydb/public/sdk/cpp/src/library/kafka/kafka_messages_int.h>
 #include <ydb/public/sdk/cpp/src/library/kafka/kafka_records.h>
 
@@ -144,6 +145,21 @@ TReadResult MakePlainReadResult(
     readResult.SetIsBatch(isBatch);
     readResult.SetData(SerializeDataChunk(std::move(chunk)));
     return readResult;
+}
+
+TReadResult MakeCustomBatchReadResult(ui64 offset, ui64 messagesCount) {
+    NKikimrPQClient::TDataChunk chunk;
+    chunk.SetChunkType(NKikimrPQClient::TDataChunk::REGULAR);
+    chunk.SetCodec(20001 - 1);
+    chunk.SetData("opaque batch");
+
+    TReadResult result;
+    result.SetOffset(offset);
+    result.SetSeqNo(offset);
+    result.SetLogicalMessageCount(messagesCount);
+    result.SetIsBatch(true);
+    result.SetData(SerializeDataChunk(std::move(chunk)));
+    return result;
 }
 
 THolder<TEvPQ::TEvProxyResponse> MakeProxyResponse(TVector<TReadResult> results) {
@@ -435,24 +451,40 @@ Y_UNIT_TEST_SUITE(TConsumerBatchProcessorTest) {
         UNIT_ASSERT_VALUES_EQUAL(results.Get(0).GetOffset(), 10u);
     }
 
-    Y_UNIT_TEST(UnknownBatchCodecIsKeptAsOriginal) {
+    Y_UNIT_TEST(UnsupportedBatchCodecReturnsError) {
         TEnv env;
         const auto actor = env.RegisterConsumer();
 
-        auto unknown = MakePlainReadResult(15, "gzip-batch", true);
+        for (const ui64 offset : {0u, 2u}) {
+            env.Send(actor, new TEvProcessBatch(MakeReadContext(
+                env.Edge,
+                {MakeCustomBatchReadResult(0, 5), MakePlainReadResult(5, "next")},
+                "user",
+                7,
+                offset)));
+
+            const auto ev = env.Grab<TEvProcessBatchResult>();
+            const auto& context = ev->Get()->Context;
+            const auto& response = *static_cast<TEvPQ::TEvProxyResponse*>(context.Event.Get())->Response;
+            UNIT_ASSERT_VALUES_EQUAL(response.GetStatus(), NMsgBusProxy::MSTATUS_ERROR);
+            UNIT_ASSERT_VALUES_EQUAL(static_cast<ui32>(response.GetErrorCode()), static_cast<ui32>(NPersQueue::NErrorCode::BAD_REQUEST));
+            UNIT_ASSERT_STRING_CONTAINS(response.GetErrorReason(), "Unsupported batch codec 20001");
+            UNIT_ASSERT_VALUES_EQUAL(GetCmdReadResult(context).ResultSize(), 0);
+        }
+
+        // A batch entirely before the requested offset does not prevent reading later messages.
         env.Send(actor, new TEvProcessBatch(MakeReadContext(
             env.Edge,
-            {unknown, MakePlainReadResult(16, "next")},
+            {MakeCustomBatchReadResult(0, 5), MakePlainReadResult(5, "next")},
             "user",
             7,
-            15,
-            1)));
+            5)));
 
         const auto ev = env.Grab<TEvProcessBatchResult>();
         const auto& results = GetCmdReadResult(ev->Get()->Context).GetResult();
         UNIT_ASSERT_VALUES_EQUAL(results.size(), 1);
-        UNIT_ASSERT_VALUES_EQUAL(results.Get(0).GetOffset(), 15u);
-        UNIT_ASSERT(results.Get(0).GetIsBatch());
+        UNIT_ASSERT_VALUES_EQUAL(results.Get(0).GetOffset(), 5u);
+        UNIT_ASSERT(!results.Get(0).GetIsBatch());
     }
 
     Y_UNIT_TEST(SkipKafkaRecordsBeforeReadStartOffset) {
@@ -470,6 +502,31 @@ Y_UNIT_TEST_SUITE(TConsumerBatchProcessorTest) {
         const auto& results = GetCmdReadResult(ev->Get()->Context).GetResult();
         UNIT_ASSERT_VALUES_EQUAL(results.size(), 1);
         UNIT_ASSERT_VALUES_EQUAL(results.Get(0).GetOffset(), 11u);
+    }
+
+    Y_UNIT_TEST(SupportedBatchCodecKeepsBatchWhenProcessingOtherCodecs) {
+        TEnv env;
+        const auto actor = env.RegisterConsumer();
+
+        auto context = MakeReadContext(
+            env.Edge,
+            {MakeCustomBatchReadResult(10, 2), MakeKafkaBatchReadResult(MakeKafkaBatchPayload(), 12)},
+            "user",
+            7,
+            11);
+        context.SupportedBatchCodecs = {20001};
+        env.Send(actor, new TEvProcessBatch(std::move(context)));
+
+        const auto ev = env.Grab<TEvProcessBatchResult>();
+        const auto& results = GetCmdReadResult(ev->Get()->Context).GetResult();
+        UNIT_ASSERT_VALUES_EQUAL(results.size(), 3);
+        UNIT_ASSERT(results.Get(0).GetIsBatch());
+        UNIT_ASSERT_VALUES_EQUAL(results.Get(0).GetOffset(), 10u);
+        UNIT_ASSERT_VALUES_EQUAL(results.Get(0).GetLogicalMessageCount(), 2u);
+        UNIT_ASSERT(!results.Get(1).GetIsBatch());
+        UNIT_ASSERT_VALUES_EQUAL(results.Get(1).GetOffset(), 12u);
+        UNIT_ASSERT(!results.Get(2).GetIsBatch());
+        UNIT_ASSERT_VALUES_EQUAL(results.Get(2).GetOffset(), 13u);
     }
 
     Y_UNIT_TEST(CorruptKafkaBatchKeepsOriginalAndReplies) {
@@ -652,7 +709,6 @@ Y_UNIT_TEST_SUITE(TConsumerBatchProcessorTest) {
         const auto actor = env.RegisterConsumer();
 
         env.Send(actor, new TEvents::TEvPing());
-        env.DispatchQuiet();
 
         env.Send(actor, new TEvProcessBatch(MakeReadContext(env.Edge, {MakePlainReadResult(1, "ok")})));
         const auto ev = env.Grab<TEvProcessBatchResult>();
@@ -758,10 +814,8 @@ Y_UNIT_TEST_SUITE(TBatchProcessorTest) {
         env.Grab<TEvProcessBatchKeysResult>();
 
         env.Send(actor, new TEvPQ::TEvConsumerRemoved("nobody"));
-        env.DispatchQuiet();
 
         env.Send(actor, new TEvPQ::TEvConsumerRemoved("alice"));
-        env.DispatchQuiet();
 
         env.Send(actor, new TEvProcessBatch(MakeReadContext(
             env.Edge,
@@ -783,7 +837,6 @@ Y_UNIT_TEST_SUITE(TBatchProcessorTest) {
         const auto actor = env.RegisterBatchProcessor();
 
         env.Send(actor, new TEvents::TEvPing());
-        env.DispatchQuiet();
 
         env.Send(actor, new TEvProcessBatch(MakeReadContext(env.Edge, {MakePlainReadResult(1, "ok")}, "user")));
         UNIT_ASSERT_VALUES_EQUAL(GetCmdReadResult(env.Grab<TEvProcessBatchResult>()->Get()->Context).GetResult().size(), 1);

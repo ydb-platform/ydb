@@ -42,15 +42,16 @@ NYdb::NTable::TSession CreateTableSession(TTestEnv& env, NYdb::NTable::TTableCli
 TReplicationTestInfo StartReplication(TTestEnv& env, int targetCount = 1, const TString& token = "root@builtin", bool globalConsistency = false,
     bool withIndex = false, NKikimrSchemeOp::EIndexType indexType = NKikimrSchemeOp::EIndexTypeGlobal, bool mockService = true,
     TMaybe<bool> initialScan = Nothing(), std::shared_ptr<std::atomic<ui32>> workerStarts = {}, TMaybe<ui32> sourcePartitions = Nothing(),
-    TDuration commitInterval = TDuration::Seconds(10));
+    TDuration commitInterval = TDuration::Seconds(10), bool twinDestinations = false);
 
-void AttachWorkers(TTestEnv& env, ui64 controllerId, std::initializer_list<TWorkerId> workers);
+void AttachWorkers(TTestEnv& env, ui64 controllerId, std::initializer_list<TWorkerId> workers,
+    bool rowIndexHeartbeats = true);
 
 ui32 ReadSchemaBarrierPhase(TTestEnv& env, ui64 controllerId, const TWorkerId& worker);
 
 void WaitForAppliedSchemaBarrier(TTestEnv& env, ui64 controllerId, const TWorkerId& worker);
 
-TWorkerId RegisterSecondWorkerAndCompleteSet(TTestEnv& env, ui64 controllerId, const TWorkerId& first);
+TWorkerId RegisterSecondWorker(TTestEnv& env, ui64 controllerId, const TWorkerId& first);
 
 TEvController::TEvDescribeReplicationResult::TPtr DescribeReplication(TTestEnv& env, const TReplicationTestInfo& info);
 

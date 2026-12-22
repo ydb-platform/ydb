@@ -1,0 +1,7 @@
+SELECT
+    TRUE AS predicate,
+    index - 500000 AS then_value,
+    Unwrap(index / 2) AS else_value
+FROM
+    Input
+;

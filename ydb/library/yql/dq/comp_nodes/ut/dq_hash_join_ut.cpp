@@ -3554,6 +3554,7 @@ Y_UNIT_TEST_SUITE(TDqHashJoinBasicTest) {
     struct TAnyJoinTestSource {
         const NPackedTuple::TTupleLayout* Layout;
         TMKQLDeque<TPackResult> Pages{};
+        size_t* PagesRead = nullptr;
 
         void AddKeys(ui32 count, bool collide = false) {
             const TVector<ui64> keys = FirstKeys(count);
@@ -3574,6 +3575,9 @@ Y_UNIT_TEST_SUITE(TDqHashJoinBasicTest) {
 
         FetchResult<TPackResult> FetchRow() {
             if (auto page = GetFrontOrNull(Pages)) {
+                if (PagesRead) {
+                    ++*PagesRead;
+                }
                 return One<TPackResult>{std::move(*page)};
             }
             return Finish{};
@@ -3585,11 +3589,12 @@ Y_UNIT_TEST_SUITE(TDqHashJoinBasicTest) {
     };
 
     template <TSpillerSettings Settings, TPhysicalJoin Join>
-    size_t RunAnyJoin(TDqSetup<false, true>& setup, TSides<TAnyJoinTestSource> sources, TSides<bool> any, auto consume) {
+    size_t RunAnyJoin(TDqSetup<false, true>& setup, TSides<TAnyJoinTestSource> sources, TSides<bool> any,
+                      auto consume, bool canSpill = true) {
         auto graph = setup.BuildGraph(setup.PgmBuilder->NewDataLiteral<ui64>(0));
         auto& ctx = graph->GetContext();
         auto spiller = std::make_shared<TControlledWriteSpillerFactory>(std::make_shared<TMockSpillerFactory>());
-        ctx.SpillerFactory = spiller;
+        ctx.SpillerFactory = canSpill ? spiller : nullptr;
         const TSides<const NPackedTuple::TTupleLayout*> layouts{sources.Build.Layout, sources.Probe.Layout};
         NJoinPackedTuples::THybridHashJoin<TAnyJoinTestSource, Settings, Join> join(
             std::move(sources), ctx, "AnyJoin", layouts, any);
@@ -3607,7 +3612,7 @@ Y_UNIT_TEST_SUITE(TDqHashJoinBasicTest) {
         return spiller->TotalPuts();
     }
 
-    void CheckAnyJoinKeys(bool spill) {
+    void CheckAnyJoinKeys(bool spill, bool canSpill = true) {
         TDqSetup<false, true> setup;
         setup.Alloc.Ref().ForcefullySetMemoryYellowZone(spill);
         constexpr TSpillerSettings settings{.Buckets = 8, .BucketSizeBytes = 200, .SpillingPagesAtTime = 2};
@@ -3617,7 +3622,9 @@ Y_UNIT_TEST_SUITE(TDqHashJoinBasicTest) {
             {.Role = NPackedTuple::EColumnRole::Payload, .DataSize = sizeof(ui64)}});
         TSides<TAnyJoinTestSource> sources{{layout.Get()}, {layout.Get()}};
         const ui32 count = spill ? 64 : 5000;
-        const ui32 firstPageRows = spill ? 32 : count;
+        const ui32 firstPageRows = count / 2;
+        size_t probePagesRead = 0;
+        sources.Probe.PagesRead = &probePagesRead;
         for (ESide side : EachSide) {
             auto& source = sources.SelectSide(side);
             source.AddKeys(firstPageRows, /*collide=*/spill);
@@ -3625,6 +3632,9 @@ Y_UNIT_TEST_SUITE(TDqHashJoinBasicTest) {
         }
         TVector<ui64> keys;
         auto consume = [&](TSides<TSingleTuple> pair) {
+            if (!canSpill && keys.empty()) {
+                UNIT_ASSERT_VALUES_EQUAL(probePagesRead, 1u);
+            }
             const ui64 build = ReadUnaligned<ui64>(pair.Build.PackedData + layout->KeyColumnsOffset);
             const ui64 probe = ReadUnaligned<ui64>(pair.Probe.PackedData + layout->KeyColumnsOffset);
             UNIT_ASSERT_VALUES_EQUAL(build, probe);
@@ -3636,7 +3646,8 @@ Y_UNIT_TEST_SUITE(TDqHashJoinBasicTest) {
             }
             keys.push_back(probe);
         };
-        const auto writes = RunAnyJoin<settings, join>(setup, std::move(sources), {.Build = true, .Probe = true}, consume);
+        const auto writes = RunAnyJoin<settings, join>(
+            setup, std::move(sources), {.Build = true, .Probe = true}, consume, canSpill);
         Sort(keys);
         UNIT_ASSERT_VALUES_EQUAL(keys, FirstKeys(count));
         // With colliding hashes both sides spill the same partition. The 96 rows
@@ -3648,8 +3659,8 @@ Y_UNIT_TEST_SUITE(TDqHashJoinBasicTest) {
         CheckAnyJoinKeys(true);
     }
 
-    Y_UNIT_TEST(TestAnyRowsDedupInMemory) {
-        CheckAnyJoinKeys(false);
+    Y_UNIT_TEST_TWIN(TestAnyRowsDedupInMemory, CanSpill) {
+        CheckAnyJoinKeys(false, CanSpill);
     }
 
     Y_UNIT_TEST(TestAnyProbeReplayReleasesOtherPartitions) {

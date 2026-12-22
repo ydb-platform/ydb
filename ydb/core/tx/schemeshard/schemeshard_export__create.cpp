@@ -1645,17 +1645,22 @@ private:
         TExportInfo::TPtr exportInfo = Self->Exports.at(id);
         NIceDb::TNiceDb db(txc.DB);
 
-        // A backup accepted after cancellation still needs its export route
-        // so PrepareExportBackup can suppress the upload on the shards.
-        if (exportInfo->IsFinished() && record.GetStatus() != NKikimrScheme::StatusAccepted) {
-            Self->TxIdToExport.erase(txId);
-            return;
-        }
+        if (exportInfo->IsFinished() || exportInfo->IsDropping() || exportInfo->IsAutoDropping()) {
+            // Cancel and Forget may precede the reply to a backup proposal. Its
+            // transaction must not upload data or be mistaken for a table drop.
+            if (record.GetStatus() == NKikimrScheme::StatusAccepted) {
+                const TOperationId opId(txId, FirstSubTxId);
+                if (auto* tx = Self->FindTx(opId); tx && tx->TxType == TTxState::TxBackup) {
+                    tx->Cancel = true;
+                    Self->PersistCancelTx(db, opId, *tx);
+                    Self->TxIdToExport.erase(txId);
+                    return;
+                }
+            }
 
-        if (exportInfo->IsDropping() || exportInfo->IsAutoDropping()) {
             const auto expected = itemIdx < exportInfo->Items.size()
                 ? exportInfo->Items.at(itemIdx).WaitTxId : exportInfo->WaitTxId;
-            if (txId != expected) {
+            if (exportInfo->IsFinished() || txId != expected) {
                 Self->TxIdToExport.erase(txId);
                 return;
             }

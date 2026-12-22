@@ -221,7 +221,7 @@ struct TBackup {
         Y_ABORT_UNLESS(context.SS->ColumnTables.contains(pathId));
         auto table = context.SS->ColumnTables.at(pathId);
         NKikimrSchemeOp::TBackupTask backup = table->BackupSettings;
-        if (backup.HasS3Settings() && !PrepareExportBackup(opId.GetTxId(), backup, context)) {
+        if (txState.Cancel || (backup.HasS3Settings() && !PrepareExportBackup(opId.GetTxId(), backup, context))) {
             // Let ColumnShard report the failed backup without creating an uploader.
             backup.Clear();
         }
@@ -441,7 +441,7 @@ struct TBackup {
         }
         const auto& [info, itemIdx] = *exportItem;
         auto& item = info->Items.at(itemIdx);
-        if (item.WaitTxId != InvalidTxId) {
+        if (info->IsDropping() || info->IsAutoDropping() || item.WaitTxId != InvalidTxId) {
             return;
         }
         item.WaitTxId = backupTxId;

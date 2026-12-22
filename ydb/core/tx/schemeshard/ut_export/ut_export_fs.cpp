@@ -109,7 +109,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardExportToFsTests) {
         )", tempDir.Path().c_str()));
     }
 
-    Y_UNIT_TEST(BackupAcceptedAfterCancellationDoesNotUpload) {
+    Y_UNIT_TEST_QUAD(BackupAcceptedAfterCancellationDoesNotUpload, Forget, Compression) {
         TTempDir tempDir;
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);
@@ -124,14 +124,22 @@ Y_UNIT_TEST_SUITE(TSchemeShardExportToFsTests) {
             ExportToFsSettings {
                 base_path: "%s"
                 items { source_path: "/MyRoot/Table" destination_path: "backup/Table" }
-                compression: "zstd"
+                %s
             }
-        )", tempDir.Path().c_str()));
+        )", tempDir.Path().c_str(), Compression ? "compression: \"zstd\"" : ""));
         runtime.WaitFor("backup proposal", [&] { return !backups.empty(); });
         const auto backupTxId = backups.front()->Get()->Record.GetTxId();
         TestCancelExport(runtime, 102, "/MyRoot", 101);
         env.TestWaitNotification(runtime, 101);
         TestGetExport(runtime, 101, "/MyRoot", Ydb::StatusIds::CANCELLED);
+
+        NActors::TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> drops(runtime, [](const auto& ev) {
+            return ev->Get()->Record.GetTransaction(0).GetOperationType() == NKikimrSchemeOp::ESchemeOpDropTable;
+        });
+        if (Forget) {
+            TestForgetExport(runtime, 103, "/MyRoot", 101);
+            runtime.WaitFor("Forget cleanup proposal", [&] { return !drops.empty(); });
+        }
 
         NActors::TBlockEvents<TEvDataShard::TEvProposeTransaction> tasks(runtime, [&](const auto& ev) {
             return ev->Get()->Record.GetTxId() == backupTxId;
@@ -144,7 +152,13 @@ Y_UNIT_TEST_SUITE(TSchemeShardExportToFsTests) {
         UNIT_ASSERT(!tx.GetBackup().HasFSSettings());
         tasks.Stop().Unblock();
         env.TestWaitNotification(runtime, backupTxId);
-        TestGetExport(runtime, 101, "/MyRoot", Ydb::StatusIds::CANCELLED);
+        if (Forget) {
+            drops.Stop().Unblock();
+            env.TestWaitNotification(runtime, 101);
+            TestGetExport(runtime, 101, "/MyRoot", Ydb::StatusIds::NOT_FOUND);
+        } else {
+            TestGetExport(runtime, 101, "/MyRoot", Ydb::StatusIds::CANCELLED);
+        }
     }
 
     Y_UNIT_TEST(LateAutoDropRejectionDoesNotFailForget) {

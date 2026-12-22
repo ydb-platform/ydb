@@ -494,6 +494,10 @@ void TSchemeShard::Handle(TEvPrivate::TEvImportSchemeQueryResult::TPtr& ev, cons
     Execute(CreateTxProgressImport(ev), ctx);
 }
 
+void TSchemeShard::Handle(TEvPrivate::TEvImportColumnExpressionValidationResult::TPtr& ev, const TActorContext& ctx) {
+    Execute(CreateTxProgressImport(ev), ctx);
+}
+
 void TSchemeShard::Handle(TEvPrivate::TEvImportKesusResult::TPtr& ev, const TActorContext& ctx) {
     Execute(CreateTxProgressImport(ev), ctx);
 }

@@ -32,7 +32,6 @@
 #include <ydb/core/tx/datashard/datashard.h>
 #include <ydb/core/tx/scheme_cache/scheme_cache.h>
 #include <ydb/core/tx/schemeshard/schemeshard_billing_helpers.h>
-#include <ydb/core/tx/schemeshard/schemeshard_import_getters.h>
 #include <ydb/core/tx/schemeshard/schemeshard_impl.h>
 #include <ydb/core/tx/schemeshard/schemeshard_private.h>
 #include <ydb/core/tx/schemeshard/ut_helpers/helpers.h>
@@ -4667,126 +4666,127 @@ Y_UNIT_TEST_SUITE(TImportTests) {
         UNIT_ASSERT_STRING_CONTAINS(ImportIssues(runtime, importId, Ydb::StatusIds::CANCELLED), "uses CurrentLanguageVersion");
     }
 
-    using TColumnExpressionResponse = NKqp::NPrivateEvents::TEvValidateColumnExpressionsResponse;
-
-    void CheckImportValidationSlotHeldOnRetry(TTestBasicRuntime& runtime, TBlockEvents<TColumnExpressionResponse>& replies,
-        const ui32& sent, ui32 limit)
-    {
-        const auto validator = replies.front()->GetRecipientRewrite();
-        const auto compiler = replies.front()->Sender;
-        const auto cookie = replies.front()->Cookie;
-        runtime.EnableScheduleForActor(validator);
-
-        TBlockEvents<TEvents::TEvWakeup> retries(runtime, [validator](const auto& ev) { return ev->Recipient == validator; });
-        size_t readyCount = 0;
-        auto schemeReady = runtime.AddObserver<TEvPrivate::TEvImportSchemeReady>([&](const auto&) {
-            ++readyCount;
-        });
-
-        auto overloaded = MakeHolder<TColumnExpressionResponse>();
-        overloaded->Record.SetStatus(Ydb::StatusIds::OVERLOADED);
-        runtime.Send(new IEventHandle(validator, compiler, overloaded.Release(), 0, cookie));
-        runtime.WaitFor("validation slot owner enters retry backoff", [&] { return !retries.empty(); });
-
-        // Release the original valid result while its attempt is already in backoff.
-        replies.Unblock(1);
-        runtime.SimulateSleep(TDuration::MilliSeconds(1));
-        UNIT_ASSERT_VALUES_EQUAL(sent, limit);
-        UNIT_ASSERT_VALUES_EQUAL(readyCount, 0u);
-
-        retries.Stop().Unblock();
-        runtime.WaitFor("retry result is ready", [&] { return replies.size() >= limit; });
-        UNIT_ASSERT_VALUES_EQUAL(sent, limit + 1);
-        UNIT_ASSERT_VALUES_EQUAL(readyCount, 0u);
-        UNIT_ASSERT_VALUES_EQUAL(replies.back()->GetRecipientRewrite(), validator);
-        UNIT_ASSERT_UNEQUAL(replies.back()->Cookie, cookie);
-
-        // Hand off only the retry result. All other validation slots stay occupied.
-        std::swap(replies.front(), replies.back());
-        replies.Unblock(1);
-        runtime.WaitFor("first waiting validator receives a validation slot", [&] { return sent > limit + 1; });
-        UNIT_ASSERT_VALUES_EQUAL(sent, limit + 2);
-    }
-
-    Y_UNIT_TEST_TWIN(ImportsShareColumnExpressionValidationLimit, CancelWaiting) {
+    Y_UNIT_TEST(ImportsValidateColumnExpressionsIndependently) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions().RunFakeConfigDispatcher(true).SetupKqpProxy(true));
         runtime.GetAppData().FeatureFlags.SetEnableDefaultFromExpression(true);
         TPortManager ports;
         const auto port = ports.GetPort();
-        constexpr ui32 limit = TImportSchemeGetterContext::MaxConcurrentValidations;
-        constexpr ui32 tables = limit + 2;
 
-        THashMap<TString, TString> objects;
-        TVector<NKikimrImport::TCreateImportRequest> imports(2);
-        for (auto& request : imports) {
-            auto* settings = request.MutableImportFromS3Settings();
-            settings->set_endpoint(TStringBuilder() << "localhost:" << port);
-            settings->set_scheme(Ydb::Import::ImportFromS3Settings::HTTP);
-        }
-        for (ui32 i = 0; i < tables; ++i) {
+        constexpr ui32 firstTables = 9;
+        auto objects = ColumnExpressionBackup();
+        NKikimrImport::TCreateImportRequest firstRequest;
+        auto& settings = *firstRequest.MutableImportFromS3Settings();
+        settings.set_endpoint(TStringBuilder() << "localhost:" << port);
+        settings.set_scheme(Ydb::Import::ImportFromS3Settings::HTTP);
+        for (ui32 i = 0; i < firstTables; ++i) {
             const TString name = TStringBuilder() << "Table" << i;
             for (auto& [file, contents] : ColumnExpressionBackup()) {
                 objects.emplace(TStringBuilder() << '/' << name << file, std::move(contents));
             }
-            // In the cancellation case the second import must contain only waiters.
-            const size_t importIndex = CancelWaiting ? size_t(i >= limit) : i % imports.size();
-            auto* item = imports[importIndex].MutableImportFromS3Settings()->add_items();
+            auto* item = settings.add_items();
             item->set_source_prefix(name);
             item->set_destination_path(TStringBuilder() << "/MyRoot/" << name);
         }
         TS3Mock s3(std::move(objects), TS3Mock::TSettings(port));
         UNIT_ASSERT(s3.Start());
 
-        THashSet<TString> schemes;
-        auto schemeDownloads = runtime.AddObserver<NWrappers::NExternalStorage::TEvGetObjectResponse>([&](const auto& ev) {
-            const auto& response = *ev->Get();
-            if (response.IsSuccess() && response.Key && response.Key->EndsWith("/scheme.pb")) {
-                schemes.insert(*response.Key);
-            }
-        });
-        ui32 sent = 0;
-        auto requests = runtime.AddObserver<NKqp::NPrivateEvents::TEvValidateColumnExpressionsRequest>([&](const auto&) {
-            ++sent;
-        });
-        TBlockEvents<TColumnExpressionResponse> replies(runtime, [](const auto& ev) {
-            return ev->Get()->Record.GetStatus() == Ydb::StatusIds::SUCCESS;
-        });
+        TBlockEvents<NKqp::NPrivateEvents::TEvValidateColumnExpressionsRequest> requests(runtime);
         constexpr ui64 firstImport = 100;
-        TestImport(runtime, firstImport, "/MyRoot", imports[0].DebugString());
-        if constexpr (CancelWaiting) {
-            runtime.WaitFor("all validation slots occupied", [&] { return replies.size() == limit; });
-        }
-        TestImport(runtime, firstImport + 1, "/MyRoot", imports[1].DebugString());
+        TestImport(runtime, firstImport, "/MyRoot", firstRequest.DebugString());
+        runtime.WaitFor("first import requested validation for every item", [&] { return requests.size() == firstTables; });
 
-        runtime.WaitFor("downloaded schemas and admitted validations", [&] {
-            return schemes.size() == tables && replies.size() >= limit;
+        constexpr ui64 secondImport = firstImport + 1;
+        TestImport(runtime, secondImport, "/MyRoot", Sprintf(ImportTableRequest().c_str(), port));
+        runtime.WaitFor("second import requested validation", [&] { return requests.size() == firstTables + 1; });
+
+        THashSet<TActorId> senders;
+        for (const auto& request : requests) {
+            UNIT_ASSERT(senders.insert(request->Sender).second);
+        }
+
+        // Hold the first import's requests while the second import completes.
+        std::swap(requests.front(), requests.back());
+        requests.Unblock(1);
+        env.TestWaitNotification(runtime, secondImport);
+        TestGetImport(runtime, secondImport, "/MyRoot", Ydb::StatusIds::SUCCESS);
+
+        requests.Stop().Unblock();
+        env.TestWaitNotification(runtime, firstImport);
+        TestGetImport(runtime, firstImport, "/MyRoot", Ydb::StatusIds::SUCCESS);
+    }
+
+    Y_UNIT_TEST(ImportOwnsColumnExpressionValidationAfterSchemeDownload) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().RunFakeConfigDispatcher(true).SetupKqpProxy(true));
+        runtime.GetAppData().FeatureFlags.SetEnableDefaultFromExpression(true);
+        TPortManager ports;
+        const auto port = ports.GetPort();
+        TS3Mock s3(ColumnExpressionBackup(), TS3Mock::TSettings(port));
+        UNIT_ASSERT(s3.Start());
+
+        ui32 validationRequests = 0;
+        auto observeRequests = runtime.AddObserver<NKqp::NPrivateEvents::TEvValidateColumnExpressionsRequest>([&](const auto&) {
+            ++validationRequests;
         });
-        runtime.SimulateSleep(TDuration::MilliSeconds(200));
-        UNIT_ASSERT_VALUES_EQUAL(sent, limit);
+        TBlockEvents<TEvPrivate::TEvImportSchemeReady> schemes(runtime);
+        TBlockEvents<TEvPrivate::TEvImportColumnExpressionValidationResult> results(runtime);
 
-        if constexpr (CancelWaiting) {
-            TestCancelImport(runtime, firstImport + 2, "/MyRoot", firstImport + 1);
-            env.TestWaitNotification(runtime, firstImport + 1);
-            TestGetImport(runtime, firstImport + 1, "/MyRoot", Ydb::StatusIds::CANCELLED);
-            replies.Stop().Unblock();
-            env.TestWaitNotification(runtime, firstImport);
-            TestGetImport(runtime, firstImport, "/MyRoot");
-            UNIT_ASSERT_VALUES_EQUAL(sent, limit);
-            for (ui32 i = limit; i < tables; ++i) {
-                TestLs(runtime, TStringBuilder() << "/MyRoot/Table" << i, false, NLs::PathNotExist);
+        constexpr ui64 importId = 100;
+        TestImport(runtime, importId, "/MyRoot", Sprintf(ImportTableRequest().c_str(), port));
+        runtime.WaitFor("scheme getter finished", [&] { return !schemes.empty(); });
+        UNIT_ASSERT(schemes.front()->Get()->Success);
+        UNIT_ASSERT_VALUES_EQUAL(validationRequests, 0u);
+
+        schemes.Stop().Unblock();
+        runtime.WaitFor("SchemeShard received validation result", [&] { return !results.empty(); });
+        UNIT_ASSERT_VALUES_EQUAL(results.front()->Get()->Status, Ydb::StatusIds::SUCCESS);
+        UNIT_ASSERT_VALUES_EQUAL(validationRequests, 1u);
+        TestLs(runtime, "/MyRoot/Table", false, NLs::PathNotExist);
+
+        TestCancelImport(runtime, importId + 1, "/MyRoot", importId);
+        env.TestWaitNotification(runtime, importId);
+        results.Stop().Unblock();
+        TestGetImport(runtime, importId, "/MyRoot", Ydb::StatusIds::CANCELLED);
+        TestLs(runtime, "/MyRoot/Table", false, NLs::PathNotExist);
+    }
+
+    Y_UNIT_TEST(SiblingFailureStopsImportColumnExpressionValidation) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().RunFakeConfigDispatcher(true).SetupKqpProxy(true));
+        runtime.GetAppData().FeatureFlags.SetEnableDefaultFromExpression(true);
+        TPortManager ports;
+        const auto port = ports.GetPort();
+        auto objects = ColumnExpressionBackup();
+        objects["/broken/metadata.json"] = "invalid metadata";
+        TS3Mock s3(std::move(objects), TS3Mock::TSettings(port));
+        UNIT_ASSERT(s3.Start());
+
+        TBlockEvents<TEvPrivate::TEvImportSchemeReady> failedSchemes(runtime, [](const auto& ev) {
+            return ev->Get()->ItemIdx == 1;
+        });
+        TBlockEvents<NKqp::NPrivateEvents::TEvValidateColumnExpressionsRequest> requests(runtime);
+        constexpr ui64 importId = 100;
+        TestImport(runtime, importId, "/MyRoot", Sprintf(R"pb(
+            ImportFromS3Settings {
+                endpoint: "localhost:%d"
+                scheme: HTTP
+                items { destination_path: "/MyRoot/Table" }
+                items { source_prefix: "broken" destination_path: "/MyRoot/Broken" }
             }
-            return;
-        }
+        )pb", port));
 
-        CheckImportValidationSlotHeldOnRetry(runtime, replies, sent, limit);
+        runtime.WaitFor("one item validating and another failing", [&] { return !requests.empty() && !failedSchemes.empty(); });
+        UNIT_ASSERT(!failedSchemes.front()->Get()->Success);
+        const auto validator = requests.front()->Sender;
+        failedSchemes.Stop().Unblock();
+        env.TestWaitNotification(runtime, importId);
+        runtime.WaitFor("column expression validator stopped", [&] { return !runtime.FindActor(validator); });
+        requests.Stop().Unblock();
 
-        replies.Stop().Unblock();
-        for (ui32 i = 0; i < imports.size(); ++i) {
-            env.TestWaitNotification(runtime, firstImport + i);
-            TestGetImport(runtime, firstImport + i, "/MyRoot");
-        }
-        UNIT_ASSERT_VALUES_EQUAL(sent, tables + 1);
+        TestGetImport(runtime, importId, "/MyRoot", Ydb::StatusIds::CANCELLED);
+        TestLs(runtime, "/MyRoot/Table", false, NLs::PathNotExist);
+        TestLs(runtime, "/MyRoot/Broken", false, NLs::PathNotExist);
     }
 
     Y_UNIT_TEST_TWIN(ColumnExpressionValidationRetriesAfterOverload, CancelBeforeRetry) {
@@ -4829,16 +4829,13 @@ Y_UNIT_TEST_SUITE(TImportTests) {
         TestLs(runtime, "/MyRoot/Table", false, NLs::PathNotExist);
 
         if constexpr (CancelBeforeRetry) {
-            TBlockEvents<TEvents::TEvPoisonPill> cancellations(runtime, [validator](const auto& ev) { return ev->Recipient == validator; });
             TestCancelImport(runtime, importId + 1, "/MyRoot", importId);
-            runtime.WaitFor("validator was cancelled", [&] { return !cancellations.empty(); });
+            env.TestWaitNotification(runtime, importId);
+            runtime.WaitFor("validator was cancelled", [&] { return !runtime.FindActor(validator); });
 
             retries.Stop().Unblock();
-            runtime.SimulateSleep(TDuration::Seconds(1));
-            UNIT_ASSERT_C(requests.empty(), "Cancelled import restarted column expression validation");
-            cancellations.Stop().Unblock();
-            env.TestWaitNotification(runtime, importId);
             TestGetImport(runtime, importId, "/MyRoot", Ydb::StatusIds::CANCELLED);
+            UNIT_ASSERT_C(requests.empty(), "Cancelled import restarted column expression validation");
             return;
         }
 
@@ -5320,6 +5317,62 @@ Y_UNIT_TEST_SUITE(TImportTests) {
         TestLs(runtime, database + "/RolledBack", false, NLs::PathNotExist);
     }
 
+    Y_UNIT_TEST(PlainTableImportRejectsReplacedDatabaseAfterSchemeDownload) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime);
+
+        ui64 txId = 100;
+        const TString database = "/MyRoot/Tenant";
+        const auto createDatabase = [&] {
+            TestCreateSubDomain(runtime, ++txId, "/MyRoot", R"pb(
+                Name: "Tenant"
+                PlanResolution: 50
+                TimeCastBucketsPerMediator: 2
+            )pb");
+            env.TestWaitNotification(runtime, txId);
+        };
+        createDatabase();
+
+        TPortManager ports;
+        const auto port = ports.GetPort();
+        const TTestDataWithScheme backup(Utf8KeyValueScheme(), {TTestData("a,b\n", "")});
+        TS3Mock s3(ConvertTestData(backup), TS3Mock::TSettings(port));
+        UNIT_ASSERT(s3.Start());
+
+        TBlockEvents<TEvPrivate::TEvImportSchemeReady> schemes(runtime);
+        ui32 createProposals = 0;
+        auto observeCreates = runtime.AddObserver<TEvSchemeShard::TEvModifySchemeTransaction>([&](const auto& ev) {
+            createProposals += AnyOf(ev->Get()->Record.GetTransaction(), [](const auto& tx) {
+                return tx.HasCreateTable() || tx.HasCreateIndexedTable();
+            });
+        });
+
+        const ui64 importId = ++txId;
+        TestImport(runtime, importId, database, Sprintf(R"pb(
+            ImportFromS3Settings {
+                endpoint: "localhost:%d"
+                scheme: HTTP
+                items { destination_path: "/MyRoot/Tenant/Table" }
+            }
+        )pb", port));
+
+        runtime.WaitFor("plain table schema downloaded", [&] { return !schemes.empty(); });
+        UNIT_ASSERT(schemes.front()->Get()->Success);
+
+        TestDropSubDomain(runtime, ++txId, "/MyRoot", "Tenant");
+        env.TestWaitNotification(runtime, txId);
+        createDatabase();
+
+        schemes.Stop().Unblock();
+        env.TestWaitNotification(runtime, importId);
+        const auto importResult = TestGetImport(runtime, importId, "", Ydb::StatusIds::CANCELLED);
+        UNIT_ASSERT_STRING_CONTAINS(
+            NYql::IssuesFromMessageAsString(importResult.GetResponse().GetEntry().GetIssues()),
+            "Import database no longer exists");
+        UNIT_ASSERT_VALUES_EQUAL(createProposals, 0u);
+        TestLs(runtime, database + "/Table", false, NLs::PathNotExist);
+    }
+
     Y_UNIT_TEST_FLAGS(ImportColumnExpressionValidationUsesDestinationDatabase, DropDatabase, Reboot) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);
@@ -5379,7 +5432,7 @@ Y_UNIT_TEST_SUITE(TImportTests) {
             if constexpr (!Reboot) {
                 lookups.Stop().Unblock();
             }
-            runtime.SimulateSleep(TDuration::Seconds(5));
+            env.TestWaitNotification(runtime, importId);
             TestGetImport(runtime, importId, "", Ydb::StatusIds::CANCELLED);
             return;
         }

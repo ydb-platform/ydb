@@ -72,9 +72,7 @@ private:
     TEvImport::TEvListObjectsInS3ExportRequest::TPtr Request;
 }; // TListObjectsInS3ExportGetterFallback
 
-IActor* CreateSchemeGetter(const TActorId& replyTo, TImportInfo::TPtr importInfo, ui32 itemIdx,
-    TMaybe<NBackup::TEncryptionIV>, TString, std::weak_ptr<TImportSchemeGetterContext>)
-{
+IActor* CreateSchemeGetter(const TActorId& replyTo, TImportInfo::TPtr importInfo, ui32 itemIdx, TMaybe<NBackup::TEncryptionIV>) {
     return new TSchemeGetterFallback(replyTo, std::move(importInfo), itemIdx);
 }
 

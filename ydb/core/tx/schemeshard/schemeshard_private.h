@@ -67,6 +67,7 @@ namespace TEvPrivate {
         EvKesusSemaphoresDescribeResult,
         EvImportKesusResult,
         EvProgressHnswIndexBuild,
+        EvImportColumnExpressionValidationResult,
         EvEnd
     };
 
@@ -153,6 +154,25 @@ namespace TEvPrivate {
             : ImportId(id)
             , Success(success)
             , Error(error)
+        {}
+    };
+
+    struct TEvImportColumnExpressionValidationResult
+        : public TEventLocal<TEvImportColumnExpressionValidationResult, EvImportColumnExpressionValidationResult>
+    {
+        const ui64 ImportId;
+        const ui32 ItemIdx;
+        const Ydb::StatusIds::StatusCode Status;
+        const TString Error;
+        NKikimrSchemeOp::TTableDescription Columns;
+
+        TEvImportColumnExpressionValidationResult(ui64 id, ui32 itemIdx, Ydb::StatusIds::StatusCode status,
+            TString error, NKikimrSchemeOp::TTableDescription columns)
+            : ImportId(id)
+            , ItemIdx(itemIdx)
+            , Status(status)
+            , Error(std::move(error))
+            , Columns(std::move(columns))
         {}
     };
 

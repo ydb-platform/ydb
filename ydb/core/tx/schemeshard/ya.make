@@ -309,6 +309,7 @@ SRCS(
     schemeshard_impl.cpp
     schemeshard_impl.h
     schemeshard_import.cpp
+    schemeshard_import_column_expression_validator.cpp
     schemeshard_import_helpers.cpp
     schemeshard_import__cancel.cpp
     schemeshard_import__create.cpp
@@ -393,7 +394,6 @@ PEERDIR(
     ydb/core/blob_depot
     ydb/core/blobstorage/base
     ydb/core/blockstore/core
-    ydb/core/discovery
     ydb/core/engine
     ydb/core/engine/minikql
     ydb/core/external_sources

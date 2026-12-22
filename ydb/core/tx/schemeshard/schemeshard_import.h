@@ -5,9 +5,6 @@
 #include <ydb/core/protos/import.pb.h>
 
 namespace NKikimr {
-
-struct TPathId;
-
 namespace NSchemeShard {
 
 struct TEvImport {

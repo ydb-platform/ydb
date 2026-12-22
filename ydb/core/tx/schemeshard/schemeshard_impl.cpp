@@ -5940,7 +5940,6 @@ bool TSchemeShard::IsSchemeShardConfigured() const {
 }
 
 void TSchemeShard::Die(const TActorContext &ctx) {
-    ImportSchemeGetterContext.reset();
     ctx.Send(SchemeBoardPopulator, new TEvents::TEvPoisonPill());
     ctx.Send(TxAllocatorClient, new TEvents::TEvPoisonPill());
     ctx.Send(SysPartitionStatsCollector, new TEvents::TEvPoisonPill());
@@ -5964,6 +5963,9 @@ void TSchemeShard::Die(const TActorContext &ctx) {
     }
     for (TActorId schemeQueryExecutor : RunningImportSchemeQueryExecutors) {
         ctx.Send(schemeQueryExecutor, new TEvents::TEvPoisonPill());
+    }
+    for (TActorId validator : RunningImportColumnExpressionValidators) {
+        ctx.Send(validator, new TEvents::TEvPoisonPill());
     }
     for (TActorId restorer : RunningImportKesusRestorers) {
         ctx.Send(restorer, new TEvents::TEvPoisonPill());
@@ -6325,6 +6327,7 @@ void TSchemeShard::StateWork(STFUNC_SIG) {
         HFuncTraced(TEvPrivate::TEvImportSchemeReady, Handle);
         HFuncTraced(TEvPrivate::TEvImportSchemaMappingReady, Handle);
         HFuncTraced(TEvPrivate::TEvImportSchemeQueryResult, Handle);
+        HFuncTraced(TEvPrivate::TEvImportColumnExpressionValidationResult, Handle);
         HFuncTraced(TEvPrivate::TEvImportKesusResult, Handle);
         // } // NImport
 

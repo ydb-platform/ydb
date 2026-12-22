@@ -99,7 +99,6 @@ private:
     NActors::TActorId InFlightReadPipeServerId;
     bool InFlightReadDisconnected = false;
     bool ReadInFlight = false;
-    bool CleanupPending = false;
     bool CleanupInFlight = false;
 };
 

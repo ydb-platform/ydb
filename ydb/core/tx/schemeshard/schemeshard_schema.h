@@ -2811,9 +2811,11 @@ struct Schema : NIceDb::Schema {
         struct EndSeqNo : Column<4, NScheme::NTypeIds::Uint64> {};
         struct Overflowed : Column<5, NScheme::NTypeIds::Bool> {};
         struct ResyncRequired : Column<6, NScheme::NTypeIds::Bool> {};
+        struct FirstStoredSeqNo : Column<7, NScheme::NTypeIds::Uint64> {};
 
+        using Precharge = NoAutoPrecharge;
         using TKey = TableKey<SeqNo>;
-        using TColumns = TableColumns<SeqNo, Record, StartSeqNo, EndSeqNo, Overflowed, ResyncRequired>;
+        using TColumns = TableColumns<SeqNo, Record, StartSeqNo, EndSeqNo, Overflowed, ResyncRequired, FirstStoredSeqNo>;
     };
 
     using TTables = SchemaTables<

@@ -6,8 +6,14 @@
 
 namespace NKikimr::NSchemeShard {
 
-TTxEventLog::TTxEventLog(ui64 startSeqNo, ui64 endSeqNo, bool overflowed, bool resyncRequired)
-    : StartSeqNo(std::max<ui64>(1, startSeqNo))
+TTxEventLog::TTxEventLog(
+    ui64 firstStoredSeqNo,
+    ui64 startSeqNo,
+    ui64 endSeqNo,
+    bool overflowed,
+    bool resyncRequired)
+    : FirstStoredSeqNo(std::max<ui64>(1, firstStoredSeqNo))
+    , StartSeqNo(std::max<ui64>(1, startSeqNo))
     , EndSeqNo(std::max(StartSeqNo, endSeqNo))
     , Overflowed(overflowed)
     , ResyncRequired(overflowed || resyncRequired)
@@ -18,10 +24,10 @@ TTxEventLog::TTxEventLog(ui64 startSeqNo, ui64 endSeqNo, bool overflowed, bool r
     }
 }
 
-TTxEventLog TTxEventLog::OpenFromSeqNo(ui64 startSeqNo) {
-    TTxEventLog log(startSeqNo, startSeqNo, false, true);
-    log.PendingChanges.HeaderDirty = true;
-    return log;
+void TTxEventLog::ReopenAfterOverflow() {
+    Overflowed = false;
+    ResyncPositionReported = true;
+    PendingChanges.HeaderDirty = true;
 }
 
 std::optional<NKikimrScheme::TTxEvent> TTxEventLog::RegisterTxEvent(
@@ -62,16 +68,22 @@ void TTxEventLog::ConfirmSentUpTo(ui64 seqNo, const TTxEventLogSettings& setting
         return;
     }
 
-    const ui64 oldStart = StartSeqNo;
-    const ui64 totalToDelete = newStart - oldStart;
     StartSeqNo = newStart;
+    PendingChanges.HeaderDirty = true;
+    DeleteStaleEvents(settings.MaxBatchSize);
+}
 
-    const ui64 inlineLimit = std::max<ui64>(1, settings.MaxBatchSize);
-    const ui64 inlineCount = std::min(totalToDelete, inlineLimit);
-    if (PendingChanges.DeleteFromSeqNo == 0) {
-        PendingChanges.DeleteFromSeqNo = oldStart;
+void TTxEventLog::DeleteStaleEvents(ui64 maxDeleteCount) {
+    if (!HasStaleEvents()) {
+        return;
     }
-    PendingChanges.DeleteToSeqNo = std::max(PendingChanges.DeleteToSeqNo, oldStart + inlineCount - 1);
+
+    const ui64 deleteCount = std::min(StartSeqNo - FirstStoredSeqNo, std::max<ui64>(1, maxDeleteCount));
+    if (PendingChanges.DeleteFromSeqNo == 0) {
+        PendingChanges.DeleteFromSeqNo = FirstStoredSeqNo;
+    }
+    FirstStoredSeqNo += deleteCount;
+    PendingChanges.DeleteToSeqNo = FirstStoredSeqNo - 1;
     PendingChanges.HeaderDirty = true;
 }
 
@@ -129,6 +141,10 @@ bool TTxEventLog::IsOverflowed() const {
 
 bool TTxEventLog::IsResyncRequired() const {
     return ResyncRequired;
+}
+
+bool TTxEventLog::HasStaleEvents() const {
+    return FirstStoredSeqNo < StartSeqNo;
 }
 
 }

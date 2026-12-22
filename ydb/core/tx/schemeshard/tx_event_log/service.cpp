@@ -145,7 +145,7 @@ struct TTxEventLogService::TTxReadEventBatch : public NTabletFlatExecutor::TTran
         const auto settings = Service.Controls.Snapshot();
         Service.Log.Activate();
         if (Service.Log.IsOverflowed()) {
-            Service.Log = TTxEventLog::OpenFromSeqNo(Service.Log.GetEndSeqNo());
+            Service.Log.ReopenAfterOverflow();
             Service.Repository.SaveLogChanges(db, Service.Log);
         } else {
             if (!NeedsResync) {
@@ -153,11 +153,7 @@ struct TTxEventLogService::TTxReadEventBatch : public NTabletFlatExecutor::TTran
             } else if (fromSeqNo > Service.Log.GetEndSeqNo()) {
                 Service.Log.RequireResync();
             }
-            const ui64 prevStart = Service.Log.GetStartSeqNo();
             Service.Log.ConfirmSentUpTo(confirmedSeqNo, settings);
-            if (Service.Log.GetStartSeqNo() - prevStart > settings.MaxBatchSize) {
-                Service.CleanupPending = true;
-            }
             Service.Repository.SaveLogChanges(db, Service.Log);
         }
 
@@ -214,7 +210,6 @@ struct TTxEventLogService::TTxReadEventBatch : public NTabletFlatExecutor::TTran
 
 struct TTxEventLogService::TTxDeleteStaleEvents : public NTabletFlatExecutor::TTransactionBase<TSchemeShard> {
     TTxEventLogService& Service;
-    bool HasMore = false;
 
     TTxDeleteStaleEvents(TSchemeShard* self, TTxEventLogService& service)
         : TBase(self)
@@ -228,18 +223,13 @@ struct TTxEventLogService::TTxDeleteStaleEvents : public NTabletFlatExecutor::TT
 
     bool Execute(NTabletFlatExecutor::TTransactionContext& txc, const TActorContext&) override {
         NIceDb::TNiceDb db(txc.DB);
-        const auto settings = Service.Controls.Snapshot();
-        const auto status = Service.Repository.DeleteStaleEventsBatch(db, Service.Log, settings.MaxBatchSize);
-        if (status == EDeleteBatchStatus::PageFault) {
-            return false;
-        }
-        HasMore = status == EDeleteBatchStatus::HasMore;
+        Service.Log.DeleteStaleEvents(Service.Controls.Snapshot().MaxBatchSize);
+        Service.Repository.SaveLogChanges(db, Service.Log);
         return true;
     }
 
     void Complete(const TActorContext& ctx) override {
         Service.CleanupInFlight = false;
-        Service.CleanupPending = HasMore;
         Service.StartStaleEventsCleanup(ctx);
     }
 };
@@ -253,7 +243,6 @@ TTxEventLogService::TTxEventLogService(
     , Log(std::move(log))
     , Repository(repository)
     , Controls(controls)
-    , CleanupPending(Log.GetStartSeqNo() > 1)
 {
 }
 
@@ -263,19 +252,17 @@ std::optional<NKikimrScheme::TTxEvent> TTxEventLogService::RegisterTxEvent(
     const TTxState& txState,
     TInstant now)
 {
-    const bool wasOverflowed = Log.IsOverflowed();
+    if (Log.IsOverflowed()) {
+        return std::nullopt;
+    }
     auto event = Log.RegisterTxEvent(BuildTxEvent(txId, txState, now, Self), Controls.Snapshot());
     Repository.SaveLogChanges(db, Log);
-    if (!wasOverflowed && Log.IsOverflowed()) {
-        CleanupPending = true;
-    }
     return event;
 }
 
 void TTxEventLogService::SkipTxEvent(NIceDb::TNiceDb& db) {
     if (Log.SkipTxEvent()) {
         Repository.SaveLogChanges(db, Log);
-        CleanupPending = true;
     }
 }
 
@@ -348,7 +335,7 @@ void TTxEventLogService::ReadEventBatch(
 }
 
 void TTxEventLogService::StartStaleEventsCleanup(const NActors::TActorContext& ctx) {
-    if (!CleanupPending || CleanupInFlight || !Controls.Snapshot().ReadEnabled) {
+    if (!Log.HasStaleEvents() || CleanupInFlight || !Controls.Snapshot().ReadEnabled) {
         return;
     }
     CleanupInFlight = true;

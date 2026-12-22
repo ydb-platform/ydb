@@ -22,14 +22,19 @@ struct TTxEventLogSettings {
 class TTxEventLog {
 public:
     TTxEventLog() = default;
-    TTxEventLog(ui64 startSeqNo, ui64 endSeqNo, bool overflowed, bool resyncRequired);
-
-    static TTxEventLog OpenFromSeqNo(ui64 startSeqNo);
+    TTxEventLog(
+        ui64 firstStoredSeqNo,
+        ui64 startSeqNo,
+        ui64 endSeqNo,
+        bool overflowed,
+        bool resyncRequired);
 
     std::optional<NKikimrScheme::TTxEvent> RegisterTxEvent(
         NKikimrScheme::TTxEvent event,
         const TTxEventLogSettings& settings);
     void ConfirmSentUpTo(ui64 seqNo, const TTxEventLogSettings& settings);
+    void DeleteStaleEvents(ui64 maxDeleteCount);
+    void ReopenAfterOverflow();
     void Activate();
     bool SkipTxEvent();
     void RequireResync();
@@ -40,6 +45,7 @@ public:
     ui64 GetEndSeqNo() const;
     bool IsOverflowed() const;
     bool IsResyncRequired() const;
+    bool HasStaleEvents() const;
 
 private:
     friend class TTxEventLogRepository;
@@ -51,6 +57,7 @@ private:
         bool HeaderDirty = false;
     };
 
+    ui64 FirstStoredSeqNo = 1;
     ui64 StartSeqNo = 1;
     ui64 EndSeqNo = 1;
     bool Overflowed = false;

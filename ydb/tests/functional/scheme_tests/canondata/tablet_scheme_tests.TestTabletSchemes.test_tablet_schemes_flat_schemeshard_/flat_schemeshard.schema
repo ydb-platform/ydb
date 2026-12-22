@@ -10995,6 +10995,11 @@
                 "ColumnId": 6,
                 "ColumnName": "ResyncRequired",
                 "ColumnType": "Bool"
+            },
+            {
+                "ColumnId": 7,
+                "ColumnName": "FirstStoredSeqNo",
+                "ColumnType": "Uint64"
             }
         ],
         "ColumnsDropped": [],
@@ -11006,7 +11011,8 @@
                     3,
                     4,
                     5,
-                    6
+                    6,
+                    7
                 ],
                 "RoomID": 0,
                 "Codec": 0,

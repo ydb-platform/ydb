@@ -3736,7 +3736,7 @@ bool TTableInfo::CheckCanMergePartitions(const TSplitMergeSettings& splitSetting
             widthCapped = true;
             break;
         }
-        if (!TryAddShardToMerge(splitSettings, forceShardSplitSettings, GetPartitions()[pi]->ShardIdx, shardsToMerge, partOwners, totalSize, totalLoad, cpuMergeThreshold, mainTableForIndex, now, shardMergeReason, shardMergeByLoad)) {
+        if (!TryAddShardToMerge(splitSettings, GetPartitions()[pi]->ShardIdx, shardsToMerge, partOwners, totalSize, totalLoad, cpuMergeThreshold, mainTableForIndex, now, shardMergeReason, shardMergeByLoad)) {
             break;
         }
     }
@@ -3748,7 +3748,7 @@ bool TTableInfo::CheckCanMergePartitions(const TSplitMergeSettings& splitSetting
             widthCapped = true;
             break;
         }
-        if (!TryAddShardToMerge(splitSettings, forceShardSplitSettings, GetPartitions()[pi]->ShardIdx, shardsToMerge, partOwners, totalSize, totalLoad, cpuMergeThreshold, mainTableForIndex, now, shardMergeReason, shardMergeByLoad)) {
+        if (!TryAddShardToMerge(splitSettings, GetPartitions()[pi]->ShardIdx, shardsToMerge, partOwners, totalSize, totalLoad, cpuMergeThreshold, mainTableForIndex, now, shardMergeReason, shardMergeByLoad)) {
             break;
         }
     }

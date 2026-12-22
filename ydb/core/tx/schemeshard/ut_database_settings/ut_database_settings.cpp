@@ -4,6 +4,8 @@
 #include <ydb/core/cms/console/console.h>
 #include <ydb/core/protos/config.pb.h>
 #include <ydb/core/protos/schemeshard_database_settings.pb.h>
+#include <ydb/core/testlib/audit_helpers/audit_helper.h>
+#include <ydb/core/tx/schemeshard/schemeshard_impl.h>
 #include <ydb/core/tx/schemeshard/schemeshard_info_types.h>
 
 #include <util/folder/dirut.h>
@@ -12,7 +14,6 @@
 #include <util/string/printf.h>
 #include <util/string/strip.h>
 
-#include <set>
 
 using namespace NKikimr;
 using namespace NSchemeShard;
@@ -122,10 +123,12 @@ Y_UNIT_TEST_SUITE(TSchemeShardDatabaseSettings) {
             PostChangeDatabaseSettings(
                 runtime, schemeShard,
                 "SplitByLoadEnabled=1&MergeByLoadMinUptimeSec=600").Contains("DatabaseSettings"),
-            "expected redirect");
+            "expected redirect"
+        );
         UNIT_ASSERT_C(
             PostChangeDatabaseSettings(runtime, schemeShard, "MergeByLoadMinUptimeSec=nonsense").Contains("Invalid"),
-            "expected rejection");
+            "expected rejection"
+        );
 
         SaveHtml("database_settings_overridden", GetDatabaseSettingsHtml(runtime, schemeShard));
     }
@@ -161,66 +164,51 @@ Y_UNIT_TEST_SUITE(TSchemeShardDatabaseSettings) {
             {"MergeBySizeEnabled", "0"},
             {"MergeByLoadMinUptimeSec", "123"},
             {"MergeByLoadMinLowLoadDurationSec", "456"},
+            {"MaxShardsToMerge", "8"},
         };
 
-        // set: stored and effective pick the value up, source becomes DATABASE
-        for (const auto& [knob, value] : knobs) {
+        // set: each POST patches one knob, previously set knobs stay stored
+        for (size_t i = 0; i < knobs.size(); ++i) {
+            const auto& [knob, value] = knobs[i];
             UNIT_ASSERT_C(
                 PostChangeDatabaseSettings(runtime, schemeShard, TString(knob) + "=" + value).Contains("DatabaseSettings"),
-                "expected redirect for " << knob);
+                "expected redirect for " << knob
+            );
 
             const auto page = GetDatabaseSettingsHtml(runtime, schemeShard);
-            const auto row = GetKnobRow(page, knob);
-            UNIT_ASSERT_VALUES_EQUAL_C(row.Stored, value, "stored, knob: " << knob);
-            UNIT_ASSERT_VALUES_EQUAL_C(row.Effective, value, "effective, knob: " << knob);
-            UNIT_ASSERT_VALUES_EQUAL_C(row.Source, "DATABASE", "effective source, knob: " << knob);
-        }
-
-        // a POST is the complete state, so only the last knob is stored by
-        // now; restore the full state in one POST before the clears
-        {
-            TString params;
-            for (const auto& [knob, value] : knobs) {
-                params += (params ? "&" : TString()) + TString(knob) + "=" + TString(value);
-            }
-            UNIT_ASSERT_C(
-                PostChangeDatabaseSettings(runtime, schemeShard, params).Contains("DatabaseSettings"),
-                "expected redirect for the full state");
-
-            const auto page = GetDatabaseSettingsHtml(runtime, schemeShard);
-            for (const auto& [knob, value] : knobs) {
-                const auto row = GetKnobRow(page, knob);
-                UNIT_ASSERT_VALUES_EQUAL_C(row.Stored, value, "stored full state, knob: " << knob);
-                UNIT_ASSERT_VALUES_EQUAL_C(row.Source, "DATABASE", "source full state, knob: " << knob);
-            }
-        }
-
-        // clear one field per POST, re-sending the not-yet-cleared siblings
-        // (a POST is the complete state: an absent/empty field = inherit)
-        std::set<TString> cleared;
-        for (const auto& [knob, value] : knobs) {
-            TString params;
-            for (const auto& [otherKnob, otherValue] : knobs) {
-                if (otherKnob == knob || cleared.contains(TString(otherKnob))) {
-                    continue; // omitted: cleared to inherit
-                }
-                params += (params ? "&" : TString()) + TString(otherKnob) + "=" + TString(otherValue);
-            }
-            UNIT_ASSERT_C(
-                PostChangeDatabaseSettings(runtime, schemeShard, params).Contains("DatabaseSettings"),
-                "expected redirect for " << knob);
-
-            cleared.insert(TString(knob));
-            const auto page = GetDatabaseSettingsHtml(runtime, schemeShard);
-            for (const auto& [otherKnob, otherValue] : knobs) {
-                const auto otherRow = GetKnobRow(page, otherKnob);
-                if (otherKnob == knob || cleared.contains(TString(otherKnob))) {
-                    // cleared now (or by an earlier iteration): reverts to base
-                    UNIT_ASSERT_VALUES_EQUAL_C(otherRow.Stored, "", "stored after clear, knob: " << otherKnob);
-                    UNIT_ASSERT_VALUES_EQUAL_C(otherRow.Source, otherRow.BaseSource, "sources must agree after clear, knob: " << otherKnob);
+            for (size_t j = 0; j < knobs.size(); ++j) {
+                const auto row = GetKnobRow(page, knobs[j].first);
+                if (j <= i) {
+                    UNIT_ASSERT_VALUES_EQUAL_C(row.Stored, knobs[j].second, "stored, knob: " << knobs[j].first);
+                    UNIT_ASSERT_VALUES_EQUAL_C(row.Effective, knobs[j].second, "effective, knob: " << knobs[j].first);
+                    UNIT_ASSERT_VALUES_EQUAL_C(row.Source, "DATABASE", "effective source, knob: " << knobs[j].first);
                 } else {
-                    UNIT_ASSERT_VALUES_EQUAL_C(otherRow.Stored, otherValue, "sibling must stay stored, knob: " << otherKnob);
-                    UNIT_ASSERT_VALUES_EQUAL_C(otherRow.Source, "DATABASE", "sibling source, knob: " << otherKnob);
+                    UNIT_ASSERT_VALUES_EQUAL_C(row.Stored, "", "not set yet, knob: " << knobs[j].first);
+                }
+            }
+        }
+
+        // clear one field per POST (empty value = inherit); the other fields
+        // are absent from the request and stay stored. Cleared in reverse
+        // order: knobs after the current one are already cleared, knobs
+        // before it must stay stored.
+        for (ptrdiff_t i = knobs.size() - 1; i >= 0; --i) {
+            const auto& [knob, value] = knobs[i];
+            UNIT_ASSERT_C(
+                PostChangeDatabaseSettings(runtime, schemeShard, TString(knob) + "=").Contains("DatabaseSettings"),
+                "expected redirect for " << knob
+            );
+
+            const auto page = GetDatabaseSettingsHtml(runtime, schemeShard);
+            for (size_t j = 0; j < knobs.size(); ++j) {
+                const auto row = GetKnobRow(page, knobs[j].first);
+                if (static_cast<ptrdiff_t>(j) >= i) {
+                    UNIT_ASSERT_VALUES_EQUAL_C(row.Stored, "", "stored after clear, knob: " << knobs[j].first);
+                    UNIT_ASSERT_VALUES_EQUAL_C(row.Effective, row.Base, "effective must equal base after clear, knob: " << knobs[j].first);
+                    UNIT_ASSERT_VALUES_EQUAL_C(row.Source, row.BaseSource, "sources must agree after clear, knob: " << knobs[j].first);
+                } else {
+                    UNIT_ASSERT_VALUES_EQUAL_C(row.Stored, knobs[j].second, "sibling must stay stored, knob: " << knobs[j].first);
+                    UNIT_ASSERT_VALUES_EQUAL_C(row.Source, "DATABASE", "sibling source, knob: " << knobs[j].first);
                 }
             }
         }
@@ -242,7 +230,8 @@ Y_UNIT_TEST_SUITE(TSchemeShardDatabaseSettings) {
         // the database stores Enabled=1 for both gates
         UNIT_ASSERT_C(
             PostChangeDatabaseSettings(runtime, schemeShard, "SplitByLoadEnabled=1&MergeBySizeEnabled=1").Contains("DatabaseSettings"),
-            "expected redirect");
+            "expected redirect"
+        );
 
         // the ICB gate goes down on the node
         TControlBoard::SetValue(0, runtime.GetAppData().Icb->SchemeShardControls.SplitByLoadEnabled);
@@ -284,7 +273,8 @@ Y_UNIT_TEST_SUITE(TSchemeShardDatabaseSettings) {
             PostChangeDatabaseSettings(
                 runtime, schemeShard,
                 "SplitByLoadEnabled=0&MergeByLoadMinUptimeSec=123&MergeByLoadMinLowLoadDurationSec=456").Contains("DatabaseSettings"),
-            "expected redirect");
+            "expected redirect"
+        );
 
         // reboot forces TTxInit to re-load everything from the local DB
         RebootTablet(runtime, schemeShard, runtime.AllocateEdgeActor());
@@ -325,16 +315,19 @@ Y_UNIT_TEST_SUITE(TSchemeShardDatabaseSettings) {
         // store a valid value first
         UNIT_ASSERT_C(
             PostChangeDatabaseSettings(runtime, schemeShard, "MergeByLoadMinUptimeSec=900").Contains("DatabaseSettings"),
-            "expected redirect");
+            "expected redirect"
+        );
         UNIT_ASSERT_VALUES_EQUAL(GetKnobRow(GetDatabaseSettingsHtml(runtime, schemeShard), "MergeByLoadMinUptimeSec").Stored, "900");
 
         // a bad value in any field rejects the whole change
         UNIT_ASSERT_C(
             PostChangeDatabaseSettings(runtime, schemeShard, "MergeByLoadMinUptimeSec=100&MergeByLoadMinLowLoadDurationSec=-1").Contains("Invalid"),
-            "expected rejection");
+            "expected rejection"
+        );
         UNIT_ASSERT_C(
             PostChangeDatabaseSettings(runtime, schemeShard, "SplitByLoadEnabled=maybe").Contains("Invalid"),
-            "expected rejection");
+            "expected rejection"
+        );
 
         // the previously stored value is intact
         UNIT_ASSERT_VALUES_EQUAL(GetKnobRow(GetDatabaseSettingsHtml(runtime, schemeShard), "MergeByLoadMinUptimeSec").Stored, "900");
@@ -345,13 +338,14 @@ Y_UNIT_TEST_SUITE(TSchemeShardDatabaseSettings) {
     // ESplitMergeSetting, and every field must exist in SchemeShardControls.
     Y_UNIT_TEST(SplitMergeSettingsMirrorMapping) {
         const auto* splitDescriptor = NKikimrDatabaseSettings::TSplitMergeSettings::descriptor();
-        UNIT_ASSERT_VALUES_EQUAL(splitDescriptor->field_count(), 4);
+        UNIT_ASSERT_VALUES_EQUAL(splitDescriptor->field_count(), 5);
 
         const TStringBuf expectedNames[] = {
             "SplitByLoadEnabled",
             "MergeBySizeEnabled",
             "MergeByLoadMinUptimeSec",
             "MergeByLoadMinLowLoadDurationSec",
+            "MaxShardsToMerge",
         };
         for (int i = 0; i < splitDescriptor->field_count(); ++i) {
             const auto* field = splitDescriptor->field(i);
@@ -379,8 +373,79 @@ Y_UNIT_TEST_SUITE(TSchemeShardDatabaseSettings) {
             const auto* field = descriptor->field(i);
             UNIT_ASSERT_C(
                 page.Contains(TStringBuilder() << ">" << field->name() << "<"),
-                "config field not rendered on BaseSettings: " << field->name());
+                "config field not rendered on BaseSettings: " << field->name()
+            );
         }
+    }
+
+    // The feature-flag registry drives the boot bake, ApplyConsoleConfigs and
+    // the DevUI section: every key must be a bool scalar field of TFeatureFlags,
+    // names must be unique, exactly one member is boot-only.
+    Y_UNIT_TEST(FeatureFlagRegistryMatchesProto) {
+        UNIT_ASSERT_C(std::size(NSchemeShard::FeatureFlagRegistry) >= 25, "registry unexpectedly small");
+
+        const auto* descriptor = NKikimrConfig::TFeatureFlags::descriptor();
+        size_t bootOnly = 0;
+        for (size_t i = 0; i < std::size(NSchemeShard::FeatureFlagRegistry); ++i) {
+            const auto& desc = NSchemeShard::FeatureFlagRegistry[i];
+            const auto* field = descriptor->FindFieldByName(desc.ConfigName);
+            UNIT_ASSERT_C(field, "TFeatureFlags has no field: " << desc.ConfigName);
+            UNIT_ASSERT_C(
+                !field->is_repeated() && field->cpp_type() == google::protobuf::FieldDescriptor::CPPTYPE_BOOL,
+                "TFeatureFlags field is not a bool scalar: " << desc.ConfigName
+            );
+            for (size_t j = i + 1; j < std::size(NSchemeShard::FeatureFlagRegistry); ++j) {
+                UNIT_ASSERT_C(NSchemeShard::FeatureFlagRegistry[j].ConfigName != desc.ConfigName, "duplicate registry name: " << desc.ConfigName);
+                UNIT_ASSERT_C(NSchemeShard::FeatureFlagRegistry[j].Member != desc.Member, "duplicate registry member: " << desc.ConfigName);
+            }
+            bootOnly += desc.BootOnly;
+        }
+        UNIT_ASSERT_VALUES_EQUAL_C(bootOnly, 1, "exactly one boot-only flag expected");
+    }
+
+    // The BaseSettings feature-flags section: every registry flag rendered
+    // with its read discipline; boot-only flags marked restart required.
+    Y_UNIT_TEST(FeatureFlagsDisciplineOnBaseSettings) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions());
+        const auto page = GetPageHtml(runtime, TTestTxConfig::SchemeShard, "BaseSettings");
+
+        UNIT_ASSERT_C(page.Contains("Feature flags:"), "feature flags section missing");
+
+        // exact-cell matches (a prefix would also match the ...Serverless
+        // variant); aliased members render under their config field names
+        UNIT_ASSERT_C(page.Contains(">EnableBackgroundCompaction<"), "first member missing");
+        UNIT_ASSERT_C(page.Contains(">EnableVectorIndexTtl<"), "last member missing");
+        UNIT_ASSERT_C(page.Contains(">EnableDataErasure<"), "aliased config name missing (EnableShred member)");
+        UNIT_ASSERT_C(page.Contains(">EnableUniqConstraint<"), "aliased config name missing (EnableInitialUniqueIndex member)");
+
+        // the boot-only marking must sit on the EnableOnlineAddUniqueIndex
+        // row itself, not just somewhere on the page
+        const size_t rowStart = page.find("EnableOnlineAddUniqueIndex");
+        UNIT_ASSERT_C(rowStart != TString::npos, "the boot-only flag must be rendered");
+        const size_t nextRow = page.find("<tr", rowStart + 1);
+        UNIT_ASSERT_C(
+            nextRow != TString::npos
+                && page.substr(rowStart, nextRow - rowStart).Contains("Boot-only (restart required)"),
+            "the boot-only marking must be on the same row"
+        );
+
+        // the discipline distribution is pinned: exactly one boot-only flag,
+        // the rest live
+        size_t bootOnly = 0;
+        size_t live = 0;
+        size_t pos = page.find("Boot-only (restart required)");
+        while (pos != TString::npos) {
+            ++bootOnly;
+            pos = page.find("Boot-only (restart required)", pos + 1);
+        }
+        pos = page.find("Live (config reload)");
+        while (pos != TString::npos) {
+            ++live;
+            pos = page.find("Live (config reload)", pos + 1);
+        }
+        UNIT_ASSERT_VALUES_EQUAL_C(bootOnly, 1, "exactly one boot-only flag expected");
+        UNIT_ASSERT_VALUES_EQUAL_C(live, 24, "24 live flags expected");
     }
 
     // Load-bearing for the CODE source label: a control's default must equal
@@ -388,7 +453,8 @@ Y_UNIT_TEST_SUITE(TSchemeShardDatabaseSettings) {
     // the hand-written ctor defaults of the ICB-control group structs (they
     // rule between construction and registration, where a divergence would
     // make the two layers disagree), and the generated board controls (the
-    // shared controls the wrappers bind to). The mirror-mapping UT pins the
+    // shared controls the wrappers bind to). Member addition is caught by the
+    // static_asserts next to the structs; the mirror-mapping UT pins the
     // db-overridable subset of the same fields.
     Y_UNIT_TEST(RegisteredControlsDefaultsMatchProto) {
         const auto checkSection = [](
@@ -403,14 +469,14 @@ Y_UNIT_TEST_SUITE(TSchemeShardDatabaseSettings) {
                 UNIT_ASSERT_C(field, "control has no proto field: " << name);
                 UNIT_ASSERT_C(
                     field->options().HasExtension(NKikimrConfig::ControlOptions),
-                    "proto field without ControlOptions: " << name);
+                    "proto field without ControlOptions: " << name
+                );
                 const auto& options = field->options().GetExtension(NKikimrConfig::ControlOptions);
-                UNIT_ASSERT_C(
-                    options.HasDefaultValue(),
-                    "proto field without DefaultValue: " << name);
+                UNIT_ASSERT_C(options.HasDefaultValue(), "proto field without DefaultValue: " << name);
                 UNIT_ASSERT_VALUES_EQUAL_C(
                     i64(wrapper->GetDefault()), i64(options.GetDefaultValue()),
-                    "ctor default diverged from the proto default, control: " << name);
+                    "ctor default diverged from the proto default, control: " << name
+                );
                 ++matched;
             }
             return matched;
@@ -432,12 +498,16 @@ Y_UNIT_TEST_SUITE(TSchemeShardDatabaseSettings) {
             {"DisableForceShardSplit", &splitMerge.DisableForceShardSplit},
             {"EnableSplitMergeFairScheduling", &splitMerge.EnableSplitMergeFairScheduling},
             {"MergeBySizeEnabled", &splitMerge.MergeBySizeEnabled},
+            {"MaxShardsToMerge", &splitMerge.MaxShardsToMerge},
+            {"SplitMergeInFlightLimit", &splitMerge.SplitMergeInFlightLimit},
         };
         UNIT_ASSERT_VALUES_EQUAL(
             checkSection(
                 *NKikimrConfig::TImmediateControlsConfig::TSchemeShardControls::descriptor(),
-                splitMergeWrappers, std::size(splitMergeWrappers)),
-            std::size(splitMergeWrappers));
+                splitMergeWrappers, std::size(splitMergeWrappers)
+            ),
+            std::size(splitMergeWrappers)
+        );
 
         NSchemeShard::TIncrementalRestoreSettings incrementalRestore;
         const std::pair<TStringBuf, const NKikimr::TControlWrapper*> incrementalRestoreWrappers[] = {
@@ -448,8 +518,10 @@ Y_UNIT_TEST_SUITE(TSchemeShardDatabaseSettings) {
         UNIT_ASSERT_VALUES_EQUAL(
             checkSection(
                 *NKikimrConfig::TImmediateControlsConfig::TSchemeShardControls::descriptor(),
-                incrementalRestoreWrappers, std::size(incrementalRestoreWrappers)),
-            std::size(incrementalRestoreWrappers));
+                incrementalRestoreWrappers, std::size(incrementalRestoreWrappers)
+            ),
+            std::size(incrementalRestoreWrappers)
+        );
 
         // the generated board controls the wrappers bind to: every admissible
         // field of the consumed sections must exist as a created control
@@ -471,9 +543,10 @@ Y_UNIT_TEST_SUITE(TSchemeShardDatabaseSettings) {
         for (const auto& [section, prefix] : sections) {
             for (int i = 0; i < section->field_count(); ++i) {
                 const auto* field = section->field(i);
-                const bool admissible = !field->is_repeated()
-                    && (field->type() == google::protobuf::FieldDescriptor::TYPE_UINT64
-                        || field->type() == google::protobuf::FieldDescriptor::TYPE_INT64);
+                const bool admissible = !field->is_repeated() && (
+                    field->type() == google::protobuf::FieldDescriptor::TYPE_UINT64
+                    || field->type() == google::protobuf::FieldDescriptor::TYPE_INT64
+                );
                 if (!admissible) {
                     continue;
                 }
@@ -483,11 +556,13 @@ Y_UNIT_TEST_SUITE(TSchemeShardDatabaseSettings) {
                 UNIT_ASSERT_C(
                     field->options().HasExtension(NKikimrConfig::ControlOptions)
                         && field->options().GetExtension(NKikimrConfig::ControlOptions).HasDefaultValue(),
-                    "proto field without ControlOptions/DefaultValue: " << name);
+                    "proto field without ControlOptions/DefaultValue: " << name
+                );
                 UNIT_ASSERT_VALUES_EQUAL_C(
                     i64(it->second->GetDefault()),
                     i64(field->options().GetExtension(NKikimrConfig::ControlOptions).GetDefaultValue()),
-                    "board default diverged from the proto default, control: " << name);
+                    "board default diverged from the proto default, control: " << name
+                );
             }
         }
     }
@@ -529,12 +604,14 @@ Y_UNIT_TEST_SUITE(TSchemeShardDatabaseSettings) {
                 )
             )",
             nonRootPathId,
-            HexEncode(serialized).c_str());
+            HexEncode(serialized).c_str()
+        );
         NKikimrMiniKQL::TResult result;
         UNIT_ASSERT_VALUES_EQUAL_C(
             LocalMiniKQL(runtime, schemeShard, update, result, err),
             NKikimrProto::EReplyStatus::OK,
-            "injection failed: " << err);
+            "injection failed: " << err
+        );
 
         // read the row's DatabaseSettings cell back (no-persist-back comparator)
         const auto readRow = [&](TString& out) {
@@ -546,16 +623,19 @@ Y_UNIT_TEST_SUITE(TSchemeShardDatabaseSettings) {
                         (return (AsList (SetResult 'Row (SelectRow 'SubDomains key row)) ))
                     )
                 )",
-                nonRootPathId);
+                nonRootPathId
+            );
             NKikimrMiniKQL::TResult selectResult;
             UNIT_ASSERT_VALUES_EQUAL_C(
                 LocalMiniKQL(runtime, schemeShard, select, selectResult, err),
                 NKikimrProto::EReplyStatus::OK,
-                "select failed: " << err);
+                "select failed: " << err
+            );
             UNIT_ASSERT_C(
                 selectResult.SerializeToString(&out)
                     && selectResult.ByteSize() > 0,
-                "injected row not found by select");
+                "injected row not found by select"
+            );
         };
 
         TString before;
@@ -601,7 +681,8 @@ Y_UNIT_TEST_SUITE(TSchemeShardDatabaseSettings) {
             }
             UNIT_ASSERT_C(false, TStringBuilder()
                 << "expected base=" << base << " source=" << source
-                << ", got: " << GetKnobRow(GetDatabaseSettingsHtml(runtime, schemeShard), "MergeByLoadMinUptimeSec").Base);
+                << ", got: " << GetKnobRow(GetDatabaseSettingsHtml(runtime, schemeShard), "MergeByLoadMinUptimeSec").Base
+            );
             return GetKnobRow(GetDatabaseSettingsHtml(runtime, schemeShard), "MergeByLoadMinUptimeSec");
         };
 
@@ -649,10 +730,125 @@ Y_UNIT_TEST_SUITE(TSchemeShardDatabaseSettings) {
         deliverConfig(false);
         waitRow("999", "ICB");
 
-        // the UT root database is classified as serverless by the editor:
-        // a config redefinition is not applicable (CONFIG_DATABASE: n/a)
+        // the dedicated branch: a delivered SchemeShardConfig value on the
+        // BaseSettings page is labeled CONFIG_DATABASE — the root database
+        // owns its nodes, so a database-scoped redefinition is its own
+        {
+            auto ev = new NConsole::TEvConsole::TEvConfigNotificationRequest();
+            ev->Record.MutableConfig()->MutableSchemeShardConfig()->SetStatsBatchTimeoutMs(555);
+            ForwardToTablet(runtime, schemeShard, runtime.AllocateEdgeActor(), ev);
+        }
+        {
+            const auto page = GetPageHtml(runtime, schemeShard, "BaseSettings");
+            UNIT_ASSERT_C(page.Contains(">StatsBatchTimeoutMs<"), "the delivered config field is not rendered");
+            UNIT_ASSERT_C(
+                page.Contains(ToString(ESplitMergeSettingSource::CONFIG_DATABASE)),
+                "the delivered config value must be labeled CONFIG_DATABASE"
+            );
+        }
+
+        // the UT root database owns its nodes (not serverless): no serverless
+        // marking, the dedicated CONFIG_DATABASE labeling applies
         UNIT_ASSERT_C(
-            GetDatabaseSettingsHtml(runtime, schemeShard).Contains("CONFIG_DATABASE: n/a"),
-            "serverless marking expected on the editor page");
+            !GetDatabaseSettingsHtml(runtime, schemeShard).Contains("serverless database"),
+            "the root database must not be marked serverless"
+        );
+    }
+
+    // Dark-launch reversibility: the feature flag gates the override layer
+    // only — turning it off makes the stored overrides inert (the banner says
+    // so, effective values fall back to the base), turning it back on
+    // re-applies them. The flag is node-level state (AppData), so the test
+    // flips it directly.
+    Y_UNIT_TEST(FeatureFlagGatesStoredOverrides) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions());
+        runtime.GetAppData().FeatureFlags.SetEnableDatabaseLevelSettings(true);
+        const ui64 schemeShard = TTestTxConfig::SchemeShard;
+
+        UNIT_ASSERT_C(
+            PostChangeDatabaseSettings(runtime, schemeShard, "SplitByLoadEnabled=0").Contains("DatabaseSettings"),
+            "expected redirect"
+        );
+        {
+            const auto row = GetKnobRow(GetDatabaseSettingsHtml(runtime, schemeShard), "SplitByLoadEnabled");
+            UNIT_ASSERT_VALUES_EQUAL_C(row.Effective, "0", "override in force");
+            UNIT_ASSERT_VALUES_EQUAL_C(row.Source, "DATABASE", "override source");
+            UNIT_ASSERT_C(!GetDatabaseSettingsHtml(runtime, schemeShard).Contains("feature flag is off"), "no banner expected");
+        }
+
+        // the flag goes off: the stored override goes inert, the page says why
+        runtime.GetAppData().FeatureFlags.SetEnableDatabaseLevelSettings(false);
+        {
+            const auto row = GetKnobRow(GetDatabaseSettingsHtml(runtime, schemeShard), "SplitByLoadEnabled");
+            UNIT_ASSERT_VALUES_EQUAL_C(row.Effective, "1", "the override is inert, base value in force");
+            UNIT_ASSERT_VALUES_EQUAL_C(row.Source, "CODE", "pristine base source");
+            UNIT_ASSERT_VALUES_EQUAL_C(row.Stored, "0", "the override is kept");
+            UNIT_ASSERT_C(
+                GetDatabaseSettingsHtml(runtime, schemeShard).Contains("feature flag is off"),
+                "the flag-off banner must appear while overrides are stored"
+            );
+        }
+
+        // the flag goes back on: the override re-applies, the banner is gone
+        runtime.GetAppData().FeatureFlags.SetEnableDatabaseLevelSettings(true);
+        {
+            const auto row = GetKnobRow(GetDatabaseSettingsHtml(runtime, schemeShard), "SplitByLoadEnabled");
+            UNIT_ASSERT_VALUES_EQUAL_C(row.Effective, "0", "the override re-applies");
+            UNIT_ASSERT_VALUES_EQUAL_C(row.Source, "DATABASE", "override source");
+            UNIT_ASSERT_C(
+                !GetDatabaseSettingsHtml(runtime, schemeShard).Contains("feature flag is off"),
+                "the banner must disappear"
+            );
+        }
+    }
+
+    // A FeatureFlagsItem delivery is a complete snapshot, not a patch: every
+    // flag the snapshot reassigns must produce a NOTICE in the schemeshard log.
+    Y_UNIT_TEST(FeatureFlagSnapshotChangeIsLogged) {
+        std::vector<std::string> logLines;
+        TTestBasicRuntime runtime;
+        runtime.SetLogBackend(new Tests::TMemoryLogBackend(logLines));
+        TTestEnv env(runtime, TTestEnvOptions().SchemeShardLogPriority(NLog::PRI_NOTICE));
+        const ui64 schemeShard = TTestTxConfig::SchemeShard;
+
+        auto ev = new NConsole::TEvConsole::TEvConfigNotificationRequest();
+        // both flags have a false compiled-in default: enabling them in the
+        // snapshot is a change (a true-default flag would log nothing)
+        ev->Record.MutableConfig()->MutableFeatureFlags()->SetEnableDataErasure(true);
+        ev->Record.MutableConfig()->MutableFeatureFlags()->SetEnableRebuildIndex(true);
+        ForwardToTablet(runtime, schemeShard, runtime.AllocateEdgeActor(), ev);
+
+        runtime.WaitFor(
+            "feature flag change NOTICEs",
+            [&] {
+                size_t changed = 0;
+                for (const auto& line : logLines) {
+                    if (line.find("ApplyConsoleConfigs: feature flag has been changed") != std::string::npos
+                        && line.find("EnableDataErasure") != std::string::npos) {
+                        ++changed;
+                    }
+                }
+                return changed > 0;
+            },
+            TDuration::Seconds(10)
+        );
+
+        // exactly two NOTICEs: the snapshot leaves every other flag at its
+        // current value (an unset true-default flag resolves to its default)
+        size_t totalChanged = 0;
+        bool shredValues = false;
+        for (const auto& line : logLines) {
+            if (line.find("ApplyConsoleConfigs: feature flag has been changed") == std::string::npos) {
+                continue;
+            }
+            Cerr << "FLAG CHANGE LINE: " << line << Endl;
+            if (line.find("flag=EnableDataErasure newValue=true oldValue=false") != std::string::npos) {
+                shredValues = true;
+            }
+            ++totalChanged;
+        }
+        UNIT_ASSERT_VALUES_EQUAL_C(totalChanged, 2, "exactly the two changed flags must be logged");
+        UNIT_ASSERT_C(shredValues, "the NOTICE must carry the old and new values");
     }
 }

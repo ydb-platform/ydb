@@ -117,7 +117,7 @@ void FillHnswPostingTableDescription(
 
 // Number of overridable split/merge knobs (indexes into the provenance array
 // returned by ResolveSplitMergeSettingsSources).
-static constexpr size_t SplitMergeSettingsOverridableCount = 4;
+static constexpr size_t SplitMergeSettingsOverridableCount = 5;
 
 // Knob order of the overridable split/merge settings.
 enum class ESplitMergeSetting : size_t {
@@ -125,6 +125,7 @@ enum class ESplitMergeSetting : size_t {
     MergeBySizeEnabled = 1,
     MergeByLoadMinUptimeSec = 2,
     MergeByLoadMinLowLoadDurationSec = 3,
+    MaxShardsToMerge = 4,
 };
 
 // Source of a resolved setting value: the layer it came from. The line
@@ -511,6 +512,8 @@ public:
     bool EnableResourcePoolsOnServerless = false;
     bool EnableInitialUniqueIndex = false;
     bool EnableAddUniqueIndex = false;
+    // Boot-only: baked in OnActivateExecutor, skipped by ApplyConsoleConfigs —
+    // a config reload needs a restart.
     bool EnableOnlineAddUniqueIndex = false;
     bool EnableConsistentVectorIndexBuild = false;
     bool EnableHnswIndex = false;
@@ -520,7 +523,6 @@ public:
     bool EnableExternalDataSourcesOnServerless = false;
     bool EnableShred = false;
     bool EnableExternalSourceSchemaInference = false;
-    bool EnableMoveColumnTable = false;
     bool EnableVectorIndexTtl = false;
 
     TShardDeleter ShardDeleter;
@@ -2523,6 +2525,46 @@ public:
         virtual void DoExecute(NTabletFlatExecutor::TTransactionContext &txc, const TActorContext &ctx) = 0;
         virtual void DoComplete(const TActorContext &ctx) = 0;
     };
+};
+
+// One registry entry: the TFeatureFlags field, the native bool it feeds and
+// whether the member is boot-only (baked at boot, skipped on config delivery).
+struct TFeatureFlagBinding {
+    TStringBuf ConfigName;
+    bool TSchemeShard::*Member;
+    bool BootOnly;
+};
+
+// The single registry of the schemeshard-consumed feature flags: walked by
+// the boot bake, ApplyConsoleConfigs and the DevUI section — a flag missing
+// here is absent everywhere. Adding a flag is one line here plus the member
+// declaration.
+inline constexpr TFeatureFlagBinding FeatureFlagRegistry[] = {
+    {"EnableBackgroundCompaction", &TSchemeShard::EnableBackgroundCompaction, false},
+    {"EnableBackgroundCompactionServerless", &TSchemeShard::EnableBackgroundCompactionServerless, false},
+    {"EnableBorrowedSplitCompaction", &TSchemeShard::EnableBorrowedSplitCompaction, false},
+    {"EnableMoveIndex", &TSchemeShard::EnableMoveIndex, false},
+    {"EnableRebuildIndex", &TSchemeShard::EnableRebuildIndex, false},
+    {"EnableAlterDatabaseCreateHiveFirst", &TSchemeShard::EnableAlterDatabaseCreateHiveFirst, false},
+    {"EnableStatistics", &TSchemeShard::EnableStatistics, false},
+    {"EnableWasmCompileController", &TSchemeShard::EnableWasmCompileController, false},
+    {"EnableServerlessExclusiveDynamicNodes", &TSchemeShard::EnableServerlessExclusiveDynamicNodes, false},
+    {"EnableAddColumsWithDefaults", &TSchemeShard::EnableAddColumsWithDefaults, false},
+    {"EnableReplaceIfExistsForExternalEntities", &TSchemeShard::EnableReplaceIfExistsForExternalEntities, false},
+    {"EnableTempTables", &TSchemeShard::EnableTempTables, false},
+    {"EnableUniqConstraint", &TSchemeShard::EnableInitialUniqueIndex, false},
+    {"EnableAddUniqueIndex", &TSchemeShard::EnableAddUniqueIndex, false},
+    {"EnableOnlineAddUniqueIndex", &TSchemeShard::EnableOnlineAddUniqueIndex, true},
+    {"EnableConsistentVectorIndexBuild", &TSchemeShard::EnableConsistentVectorIndexBuild, false},
+    {"EnableHnswIndex", &TSchemeShard::EnableHnswIndex, false},
+    {"EnableFulltextIndex", &TSchemeShard::EnableFulltextIndex, false},
+    {"EnableCompactFulltextIndex", &TSchemeShard::EnableCompactFulltextIndex, false},
+    {"EnableJsonIndex", &TSchemeShard::EnableJsonIndex, false},
+    {"EnableResourcePoolsOnServerless", &TSchemeShard::EnableResourcePoolsOnServerless, false},
+    {"EnableExternalDataSourcesOnServerless", &TSchemeShard::EnableExternalDataSourcesOnServerless, false},
+    {"EnableDataErasure", &TSchemeShard::EnableShred, false},
+    {"EnableExternalSourceSchemaInference", &TSchemeShard::EnableExternalSourceSchemaInference, false},
+    {"EnableVectorIndexTtl", &TSchemeShard::EnableVectorIndexTtl, false},
 };
 
 } // namespace NSchemeShard

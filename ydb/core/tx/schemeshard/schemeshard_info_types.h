@@ -138,6 +138,12 @@ struct TSplitMergeICBControls {
 
 };
 
+// The ctor defaults are pinned against the proto ControlOptions.DefaultValue
+// by RegisteredControlsDefaultsMatchProto (ut_database_settings), which lists
+// every member by hand — adding a member must extend that list.
+static_assert(sizeof(TSplitMergeICBControls) == 14 * sizeof(NKikimr::TControlWrapper),
+    "TSplitMergeICBControls member set changed: update RegisteredControlsDefaultsMatchProto");
+
 // Plain-value split/merge settings for the split-merge decision points:
 // a snapshot of the node-level TSplitMergeICBControls merged with
 // database-level overrides.
@@ -154,6 +160,10 @@ struct TSplitMergeSettings {
     bool DisableForceShardSplit = false;
     bool EnableSplitMergeFairScheduling = false;
     bool MergeBySizeEnabled = false;
+    // Uncapped for a default-constructed snapshot: the real value comes from
+    // the node-level control via the TSplitMergeICBControls constructor (and
+    // may be overridden per database).
+    ui64 MaxShardsToMerge = Max<ui64>();
 
     TSplitMergeSettings() = default;
     explicit TSplitMergeSettings(const TSplitMergeICBControls& node)
@@ -171,6 +181,7 @@ struct TSplitMergeSettings {
         , DisableForceShardSplit(node.DisableForceShardSplit != 0)
         , EnableSplitMergeFairScheduling(node.EnableSplitMergeFairScheduling != 0)
         , MergeBySizeEnabled(node.MergeBySizeEnabled != 0)
+        , MaxShardsToMerge(ui64(node.MaxShardsToMerge))
     {}
 
     friend bool operator==(const TSplitMergeSettings& a, const TSplitMergeSettings& b) {
@@ -185,7 +196,8 @@ struct TSplitMergeSettings {
             && a.ForceShardSplitDataSize == b.ForceShardSplitDataSize
             && a.DisableForceShardSplit == b.DisableForceShardSplit
             && a.EnableSplitMergeFairScheduling == b.EnableSplitMergeFairScheduling
-            && a.MergeBySizeEnabled == b.MergeBySizeEnabled;
+            && a.MergeBySizeEnabled == b.MergeBySizeEnabled
+            && a.MaxShardsToMerge == b.MaxShardsToMerge;
     }
 };
 
@@ -278,6 +290,12 @@ struct TIncrementalRestoreSettings {
                                              icb->SchemeShardControls.MaxIncrementalRestoreStageDurationSeconds);
     }
 };
+
+// Pinned against the proto ControlOptions.DefaultValue by
+// RegisteredControlsDefaultsMatchProto (ut_database_settings), which lists
+// every member by hand — adding a member must extend that list.
+static_assert(sizeof(TIncrementalRestoreSettings) == 3 * sizeof(NKikimr::TControlWrapper),
+    "TIncrementalRestoreSettings member set changed: update RegisteredControlsDefaultsMatchProto");
 
 
 struct TBindingsRoomsChange {

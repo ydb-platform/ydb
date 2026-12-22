@@ -1705,6 +1705,7 @@ NKikimrDatabaseSettings::TSplitMergeSettings TSchemeShard::BuildBaseSplitMergeSe
     base.SetMergeBySizeEnabled(i64(SplitSettingsICBControls.MergeBySizeEnabled) != 0);
     base.SetMergeByLoadMinUptimeSec(i64(SplitSettingsICBControls.MergeByLoadMinUptimeSec));
     base.SetMergeByLoadMinLowLoadDurationSec(i64(SplitSettingsICBControls.MergeByLoadMinLowLoadDurationSec));
+    base.SetMaxShardsToMerge(i64(SplitSettingsICBControls.MaxShardsToMerge));
     return base;
 }
 
@@ -1725,6 +1726,7 @@ void TSchemeShard::ResolveSplitMergeSettings(
             {ESplitMergeSetting::MergeBySizeEnabled, &SplitSettingsICBControls.MergeBySizeEnabled},
             {ESplitMergeSetting::MergeByLoadMinUptimeSec, &SplitSettingsICBControls.MergeByLoadMinUptimeSec},
             {ESplitMergeSetting::MergeByLoadMinLowLoadDurationSec, &SplitSettingsICBControls.MergeByLoadMinLowLoadDurationSec},
+            {ESplitMergeSetting::MaxShardsToMerge, &SplitSettingsICBControls.MaxShardsToMerge},
         };
         // The knob's config field is looked up by name in SchemeShardControls;
         // the mirrored TSplitMergeSettings descriptor owns the names.
@@ -1784,6 +1786,12 @@ void TSchemeShard::ResolveSplitMergeSettings(
         stored.HasMergeByLoadMinLowLoadDurationSec(),
         ui64(stored.GetMergeByLoadMinLowLoadDurationSec()),
         settings.MergeByLoadMinLowLoadDurationSec
+    );
+    apply(
+        ESplitMergeSetting::MaxShardsToMerge,
+        stored.HasMaxShardsToMerge(),
+        ui64(stored.GetMaxShardsToMerge()),
+        settings.MaxShardsToMerge
     );
 
     // The ICB kill switch is one-directional: an ICB-disabled knob stays off
@@ -6200,6 +6208,21 @@ void TSchemeShard::OnTabletDead(TEvTablet::TEvTabletDead::TPtr &ev, const TActor
     Die(ctx);
 }
 
+namespace {
+
+// The TFeatureFlags value for a registry entry, by reflection on the config
+// field name — aliases (e.g. member EnableShred fed by EnableDataErasure) cannot drift.
+bool GetFeatureFlagValue(const NKikimrConfig::TFeatureFlags& flags, TStringBuf name) {
+    const auto* field = NKikimrConfig::TFeatureFlags::descriptor()->FindFieldByName(name);
+    Y_ABORT_UNLESS(
+        field && !field->is_repeated() && field->cpp_type() == google::protobuf::FieldDescriptor::CPPTYPE_BOOL,
+        "TFeatureFlags has no bool scalar field: %s", TString(name).c_str()
+    );
+    return flags.GetReflection()->GetBool(flags, field);
+}
+
+} // namespace
+
 void TSchemeShard::OnActivateExecutor(const TActorContext &ctx) {
     const TTabletId selfTabletId = SelfTabletId();
 
@@ -6210,33 +6233,13 @@ void TSchemeShard::OnActivateExecutor(const TActorContext &ctx) {
     auto appData = AppData(ctx);
     Y_ABORT_UNLESS(appData);
 
-    EnableBackgroundCompaction = appData->FeatureFlags.GetEnableBackgroundCompaction();
-    EnableBackgroundCompactionServerless = appData->FeatureFlags.GetEnableBackgroundCompactionServerless();
-    EnableBorrowedSplitCompaction = appData->FeatureFlags.GetEnableBorrowedSplitCompaction();
-    EnableMoveIndex = appData->FeatureFlags.GetEnableMoveIndex();
-    EnableRebuildIndex = appData->FeatureFlags.GetEnableRebuildIndex();
-    EnableAlterDatabaseCreateHiveFirst = appData->FeatureFlags.GetEnableAlterDatabaseCreateHiveFirst();
-    EnableStatistics = appData->FeatureFlags.GetEnableStatistics();
-    EnableWasmCompileController = appData->FeatureFlags.GetEnableWasmCompileController();
-    EnableServerlessExclusiveDynamicNodes = appData->FeatureFlags.GetEnableServerlessExclusiveDynamicNodes();
-    EnableAddColumsWithDefaults = appData->FeatureFlags.GetEnableAddColumsWithDefaults();
-    EnableReplaceIfExistsForExternalEntities = appData->FeatureFlags.GetEnableReplaceIfExistsForExternalEntities();
-    EnableTempTables = appData->FeatureFlags.GetEnableTempTables();
-    EnableInitialUniqueIndex = appData->FeatureFlags.GetEnableUniqConstraint();
-    EnableAddUniqueIndex = appData->FeatureFlags.GetEnableAddUniqueIndex();
-    EnableOnlineAddUniqueIndex = appData->FeatureFlags.GetEnableOnlineAddUniqueIndex();
-    EnableConsistentVectorIndexBuild = appData->FeatureFlags.GetEnableConsistentVectorIndexBuild();
-    EnableHnswIndex = appData->FeatureFlags.GetEnableHnswIndex();
-    EnableFulltextIndex = appData->FeatureFlags.GetEnableFulltextIndex();
-    EnableCompactFulltextIndex = appData->FeatureFlags.GetEnableCompactFulltextIndex();
-    EnableJsonIndex = appData->FeatureFlags.GetEnableJsonIndex();
-    EnableResourcePoolsOnServerless = appData->FeatureFlags.GetEnableResourcePoolsOnServerless();
-    EnableExternalDataSourcesOnServerless = appData->FeatureFlags.GetEnableExternalDataSourcesOnServerless();
-    EnableShred = appData->FeatureFlags.GetEnableDataErasure();
-    EnableExternalSourceSchemaInference = appData->FeatureFlags.GetEnableExternalSourceSchemaInference();
-    EnableVectorIndexTtl = appData->FeatureFlags.GetEnableVectorIndexTtl();
+    // The boot bake of the consumed feature flags; BootOnly members are not
+    // refreshed by ApplyConsoleConfigs — a reload needs a restart.
+    for (const auto& desc : FeatureFlagRegistry) {
+        this->*desc.Member = GetFeatureFlagValue(appData->FeatureFlags, desc.ConfigName);
+    }
 
-    SplitSettings.Register(appData->Icb);
+    SplitSettingsICBControls.Register(appData->Icb);
 
     ConfigureCompactionQueues(appData->CompactionConfig, ctx);
     ConfigureStatsBatching(appData->SchemeShardConfig, ctx);
@@ -6270,6 +6273,11 @@ void TSchemeShard::OnActivateExecutor(const TActorContext &ctx) {
 
     TControlBoard::RegisterSharedControl(MaxCommitRedoMB, icb.TabletControls.MaxCommitRedoMB);
 
+    // The FeatureFlags seed below only matters while the board control does
+    // not exist yet: RegisterSharedControl rebinds the wrapper to an existing
+    // board control (discarding the seed), but stores the wrapper's own
+    // control onto the board otherwise. The paths agree today because the
+    // proto default (0) equals the TControlWrapper implicit default.
     AllowDataColumnForIndexTable = appData->FeatureFlags.GetEnableDataColumnForIndexTable();
     TControlBoard::RegisterSharedControl(AllowDataColumnForIndexTable, icb.SchemeShardControls.AllowDataColumnForIndexTable);
 
@@ -9405,30 +9413,24 @@ void TSchemeShard::ApplyConsoleConfigs(const NKikimrConfig::TFeatureFlags& featu
         AllowServerlessStorageBilling = (i64)featureFlags.GetAllowServerlessStorageBillingForSchemeShard();
     }
 
-    EnableBackgroundCompaction = featureFlags.GetEnableBackgroundCompaction();
-    EnableBackgroundCompactionServerless = featureFlags.GetEnableBackgroundCompactionServerless();
-    EnableBorrowedSplitCompaction = featureFlags.GetEnableBorrowedSplitCompaction();
-    EnableMoveIndex = featureFlags.GetEnableMoveIndex();
-    EnableRebuildIndex = featureFlags.GetEnableRebuildIndex();
-    EnableAlterDatabaseCreateHiveFirst = featureFlags.GetEnableAlterDatabaseCreateHiveFirst();
-    EnableStatistics = featureFlags.GetEnableStatistics();
-    EnableWasmCompileController = featureFlags.GetEnableWasmCompileController();
-    EnableServerlessExclusiveDynamicNodes = featureFlags.GetEnableServerlessExclusiveDynamicNodes();
-    EnableAddColumsWithDefaults = featureFlags.GetEnableAddColumsWithDefaults();
-    EnableTempTables = featureFlags.GetEnableTempTables();
-    EnableReplaceIfExistsForExternalEntities = featureFlags.GetEnableReplaceIfExistsForExternalEntities();
-    EnableResourcePoolsOnServerless = featureFlags.GetEnableResourcePoolsOnServerless();
-    EnableInitialUniqueIndex = featureFlags.GetEnableUniqConstraint();
-    EnableAddUniqueIndex = featureFlags.GetEnableAddUniqueIndex();
-    EnableConsistentVectorIndexBuild = featureFlags.GetEnableConsistentVectorIndexBuild();
-    EnableHnswIndex = featureFlags.GetEnableHnswIndex();
-    EnableFulltextIndex = featureFlags.GetEnableFulltextIndex();
-    EnableCompactFulltextIndex = featureFlags.GetEnableCompactFulltextIndex();
-    EnableJsonIndex = featureFlags.GetEnableJsonIndex();
-    EnableExternalDataSourcesOnServerless = featureFlags.GetEnableExternalDataSourcesOnServerless();
-    EnableShred = featureFlags.GetEnableDataErasure();
-    EnableExternalSourceSchemaInference = featureFlags.GetEnableExternalSourceSchemaInference();
-    EnableVectorIndexTtl = featureFlags.GetEnableVectorIndexTtl();
+    // A FeatureFlagsItem delivery is a complete snapshot, not a patch: log
+    // every flag the snapshot changes (snapshot-induced resets must be
+    // visible). BootOnly members are skipped.
+    for (const auto& desc : FeatureFlagRegistry) {
+        if (desc.BootOnly) {
+            continue;
+        }
+        const bool newValue = GetFeatureFlagValue(featureFlags, desc.ConfigName);
+        if (this->*desc.Member == newValue) {
+            continue;
+        }
+        YDB_LOG_NOTICE_CTX(ctx, "ApplyConsoleConfigs: feature flag has been changed",
+            {"flag", desc.ConfigName},
+            {"oldValue", this->*desc.Member},
+            {"newValue", newValue},
+        );
+        this->*desc.Member = newValue;
+    }
 }
 
 void TSchemeShard::ConfigureStatsBatching(const NKikimrConfig::TSchemeShardConfig& config, const TActorContext& ctx) {
@@ -9474,7 +9476,7 @@ void TSchemeShard::ConfigureStatsOperations(const NKikimrConfig::TSchemeShardCon
     // The split/merge types the config omits fall back to the
     // `SplitMergeInFlightLimit` ICB control - a partial config must not leave
     // them with the unbounded generic proto default (10000).
-    ApplySplitMergeInFlightDefaults(InFlightLimits, SplitSettings.SplitMergeInFlightLimit);
+    ApplySplitMergeInFlightDefaults(InFlightLimits, SplitSettingsICBControls.SplitMergeInFlightLimit);
 
     for (auto it = InFlightLimits.begin(); it != InFlightLimits.end(); ++it) {
         YDB_LOG_NOTICE_CTX(ctx, "OperationsProcessing config, in-flight limit for tx type",

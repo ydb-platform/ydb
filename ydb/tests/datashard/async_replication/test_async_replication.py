@@ -218,6 +218,48 @@ class TestAsyncReplication(TestAsyncReplicationBase):
         self.do_test_async_replication(table_name, pk_types, all_types, index, ttl, unique, sync)
 
 
+class TestColumnExpressionsBase(TestAsyncReplicationBase):
+    columns = {
+        "d": "d Uint64 DEFAULT RandomNumber(1) * 0ul + 42ul",
+        "v": "v Uint64 GENERATED ALWAYS AS (value + 20ul) VIRTUAL",
+        "s": "s Uint64 GENERATED ALWAYS AS (value + 10ul) STORED",
+    }
+
+    @classmethod
+    def get_extra_feature_flags(cls):
+        return super().get_extra_feature_flags() + [
+            "enable_default_from_expression",
+            "enable_generated_stored",
+            "enable_generated_virtual",
+        ]
+
+    def create_table_with_expressions(self, cluster, table, expressions):
+        definitions = ["key Uint64", "value Uint64"] + [self.columns[name] for name in expressions]
+        cluster.query(f"CREATE TABLE `{table}` ({', '.join(definitions)}, PRIMARY KEY (key))")
+        if "d" in expressions:
+            cluster.query(f"INSERT INTO `{table}` (key, value, d) VALUES (1, 7, 77)")
+        else:
+            cluster.query(f"INSERT INTO `{table}` (key, value) VALUES (1, 7)")
+        cluster.query(f"INSERT INTO `{table}` (key, value) VALUES (2, 8)")
+
+    @staticmethod
+    def select_rows(cluster, table, expressions):
+        columns = ["key", "value", *expressions]
+        rows = cluster.query(f"SELECT {', '.join(columns)} FROM `{table}` ORDER BY key")
+        return [tuple(row[name] for name in columns) for row in rows]
+
+    def check_new_row(self, cluster, table, expressions):
+        generated_and_default = {"d": 42, "s": 19, "v": 29}
+        expected = (3, 9, *(generated_and_default[name] for name in expressions))
+        assert self.select_rows(cluster, table, expressions)[-1] == expected
+        if "s" in expressions or "v" in expressions:
+            generated = "s" if "s" in expressions else "v"
+            with pytest.raises(ydb.issues.Error, match="(?i)generated column"):
+                cluster.query(f"ALTER TABLE `{table}` ALTER COLUMN {generated} SET DEFAULT 5ul")
+            with pytest.raises(ydb.issues.Error, match="(?i)used by generated column"):
+                cluster.query(f"ALTER TABLE `{table}` DROP COLUMN value")
+
+
 class TestAsyncReplicationSchemaChanges(TestAsyncReplicationBase):
     @classmethod
     def get_extra_feature_flags(cls):
@@ -260,6 +302,55 @@ class TestAsyncReplicationSchemaChanges(TestAsyncReplicationBase):
         rows = destination.query(f"SELECT key, extra FROM `{table_name}` ORDER BY key")
         assert len(rows) == 2
         assert rows[1].key == 2 and rows[1].extra == 42
+
+
+class TestAsyncReplicationColumnExpressions(TestColumnExpressionsBase):
+    @classmethod
+    def get_extra_grpc_services(cls):
+        return ["replication"]
+
+    @classmethod
+    def get_extra_feature_flags(cls):
+        return super().get_extra_feature_flags() + ["enable_async_replication_schema_changes"]
+
+    @pytest.mark.parametrize("expressions", ["d", "s", "v", "dvs"])
+    def test_replicated_column_expressions(self, expressions):
+        database = self.get_database()
+        table = f"expressions_{self.hash_short}"
+        table_path = f"{database}/{table}"
+        source = Query.create(database, self.get_endpoint(self.clusters[0]))
+        destination = Query.create(database, self.get_endpoint(self.clusters[1]))
+
+        self.create_table_with_expressions(source, table, expressions)
+        destination.query(f"""
+            CREATE ASYNC REPLICATION `replication_{table}`
+            FOR `{table_path}` AS `{table_path}`
+            WITH (
+                CONNECTION_STRING = 'grpc://{self.get_endpoint(self.clusters[0])}/?database={database}',
+                INITIAL_SCAN = TRUE
+            )
+        """)
+
+        assert wait_for(lambda: DMLOperations(destination).table_exists(table), timeout_seconds=100)
+
+        def check_replica():
+            expected = self.select_rows(source, table, expressions)
+            assert wait_for(lambda: self.select_rows(destination, table, expressions) == expected,
+                            timeout_seconds=100)
+
+        check_replica()
+
+        if "v" in expressions:
+            source.query(f"ALTER TABLE `{table}` ADD COLUMN extra Uint64")
+
+        update = "value = 12, d = 99" if "d" in expressions else "value = 12"
+        source.query(f"UPDATE `{table}` SET {update} WHERE key = 1")
+        source.query(f"DELETE FROM `{table}` WHERE key = 2")
+        check_replica()
+
+        assert wait_for(lambda: self.replication_done(destination, table), timeout_seconds=100)
+        self.write_after_done(destination, table, f"INSERT INTO `{table}` (key, value) VALUES (3, 9)")
+        self.check_new_row(destination, table, expressions)
 
 
 class TestAsyncReplicationSerial(TestAsyncReplicationBase):

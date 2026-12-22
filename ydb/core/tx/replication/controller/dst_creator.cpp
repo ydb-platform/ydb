@@ -10,13 +10,16 @@
 #include <ydb/core/base/table_index.h>
 #include <ydb/core/base/tablet_pipecache.h>
 #include <ydb/core/cms/console/configs_dispatcher.h>
+#include <ydb/core/kqp/common/column_expression_validation/client.h>
 #include <ydb/core/persqueue/public/constants.h>
 #include <ydb/core/persqueue/public/schema/schema.h>
 #include <ydb/core/persqueue/public/utils.h>
 #include <ydb/core/protos/console_config.pb.h>
+#include <ydb/core/protos/generated_column.pb.h>
 #include <ydb/core/protos/pqconfig.pb.h>
 #include <ydb/core/protos/replication.pb.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
+#include <ydb/core/tx/replication/common/describe_table.h>
 #include <ydb/core/tx/replication/common/family_settings.h>
 #include <ydb/core/tx/replication/ydb_proxy/ydb_proxy.h>
 #include <ydb/core/tx/scheme_board/events.h>
@@ -24,11 +27,13 @@
 #include <ydb/core/tx/scheme_cache/scheme_cache.h>
 #include <ydb/core/tx/schemeshard/schemeshard.h>
 #include <ydb/core/tx/tx_proxy/proxy.h>
+#include <ydb/core/util/backoff.h>
 #include <ydb/core/ydb_convert/table_description.h>
 #include <ydb/core/ydb_convert/topic_description.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/hfunc.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/proto/accessor.h>
+#include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/resources/ydb_resources.h>
 
 #include <util/generic/hash.h>
 
@@ -118,6 +123,64 @@ bool AreLiteralDefaultsEqual(
     return expectedDefault.SerializeAsString() == actualDefault.SerializeAsString();
 }
 
+bool AreExpressionDefaultsEqual(
+        const NKikimrSchemeOp::TColumnDescription& expected,
+        const NKikimrSchemeOp::TColumnDescription& actual)
+{
+    if (expected.HasDefaultFromExpression() != actual.HasDefaultFromExpression()) {
+        return false;
+    }
+
+    if (!expected.HasDefaultFromExpression()) {
+        return true;
+    }
+
+    const auto& expectedDefault = expected.GetDefaultFromExpression();
+    const auto& actualDefault = actual.GetDefaultFromExpression();
+    const auto& expectedDependencies = expectedDefault.GetDependencyColumnNames();
+    const auto& actualDependencies = actualDefault.GetDependencyColumnNames();
+
+    return expectedDefault.GetExprText() == actualDefault.GetExprText()
+        && expectedDefault.GetExprTextVersion() == actualDefault.GetExprTextVersion()
+        && expectedDefault.GetStored() == actualDefault.GetStored()
+        && expectedDefault.GetWritable() == actualDefault.GetWritable()
+        && std::is_permutation(expectedDependencies.begin(), expectedDependencies.end(),
+            actualDependencies.begin(), actualDependencies.end());
+}
+
+Ydb::Table::CreateTableRequest MakeCreateTableRequest(const NYdb::NTable::TTableDescription& description) {
+    Ydb::Table::CreateTableRequest scheme;
+    description.SerializeTo(scheme);
+
+    // Recover expression metadata omitted by SDK serialization.
+    const auto& source = NYdb::TProtoAccessor::GetProto(description);
+    THashMap<TStringBuf, const Ydb::Table::ColumnMeta*> defaults;
+    for (const auto& column : source.columns()) {
+        const bool hasExpression = column.has_default_from_expression() || column.has_generated_from_expression();
+        if (column.has_from_literal() || hasExpression) {
+            defaults.emplace(column.name(), &column);
+        }
+    }
+
+    for (auto& column : *scheme.mutable_columns()) {
+        const auto it = defaults.find(column.name());
+        if (it == defaults.end()) {
+            continue;
+        }
+
+        const auto& original = *it->second;
+        if (original.has_from_literal()) {
+            column.mutable_from_literal()->CopyFrom(original.from_literal());
+        } else if (original.has_default_from_expression()) {
+            column.mutable_default_from_expression()->CopyFrom(original.default_from_expression());
+        } else {
+            column.mutable_generated_from_expression()->CopyFrom(original.generated_from_expression());
+        }
+    }
+
+    return scheme;
+}
+
 bool IsImported(const NKikimrSchemeOp::TTableDescription& table) {
     return table.GetReplicationConfig().GetImportState() == NKikimrSchemeOp::TTableReplicationConfig::IMPORTED;
 }
@@ -126,6 +189,16 @@ bool IsImported(const NKikimrSchemeOp::TTableDescription& table) {
 
 class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
     friend class TDstSchemeTxActor<TDstCreator>;
+
+    using TValidationClient = NKqp::TColumnExpressionValidationClient;
+
+    struct TEvColumnExpressionTimeout : TEventLocal<TEvColumnExpressionTimeout, TEvents::ES_PRIVATE> {
+        explicit TEvColumnExpressionTimeout(ui64 cookie)
+            : Cookie(cookie)
+        {}
+
+        const ui64 Cookie;
+    };
 
     bool IsStandby() const {
         return DesiredState == TReplication::EState::Ready;
@@ -226,7 +299,9 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
             } else {
                 Send(YdbProxy, new TEvYdbProxy::TEvDescribeTableRequest(SrcPath, NYdb::NTable::TDescribeTableSettings()
                     .WithSetVal(true)
-                    .RequestType("replication")
+                    // Older sources use the request type to reject unsupported expressions.
+                    .RequestType(DescribeTableRequestType)
+                    .Header({{NYdb::YDB_CLIENT_CAPABILITIES, ColumnExpressionsCapability}})
                     .WithKeyShardBoundary(true)),
                     0,
                     RetryGeneration);
@@ -327,7 +402,6 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
                 << ", issue: " << result.GetIssues().ToOneLineString());
         }
 
-        Ydb::Table::CreateTableRequest scheme;
         const auto description = result.GetTableDescription();
         if (StrictOwnership && Kind == TReplication::ETargetKind::Table && !Switchover) {
             if (const auto index = FindBuildingIndex(description)) {
@@ -341,22 +415,88 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
             return Error(NKikimrScheme::StatusNotAvailable, TStringBuilder()
                 << "Source index has no replication target yet: " << *missing);
         }
-        description.SerializeTo(scheme);
-
-        // SDK table descriptions do not retain literal defaults when serialized.
-        const auto& source = NYdb::TProtoAccessor::GetProto(description);
-        THashMap<TStringBuf, const Ydb::TypedValue*> literalDefaults;
-        for (const auto& column : source.columns()) {
-            if (column.has_from_literal()) {
-                literalDefaults.emplace(column.name(), &column.from_literal());
-            }
+        auto scheme = MakeCreateTableRequest(description);
+        if (HasColumnExpressions(scheme.columns())) {
+            return ValidateColumnExpressions(std::move(scheme));
         }
-        for (auto& column : *scheme.mutable_columns()) {
-            if (const auto it = literalDefaults.find(column.name()); it != literalDefaults.end()) {
-                column.mutable_from_literal()->CopyFrom(*it->second);
-            }
+        PrepareCreateTable(std::move(scheme));
+    }
+
+    void ValidateColumnExpressions(Ydb::Table::CreateTableRequest scheme) {
+        NKikimrSchemeOp::TTableDescription schema;
+        Ydb::StatusIds::StatusCode status;
+        TString error;
+        if (!FillColumnsForExpressionValidation(schema, scheme.columns(), status, error)) {
+            return Error(NKikimrScheme::StatusSchemeError, error);
         }
 
+        PendingTableScheme = std::move(scheme);
+        const auto& ctx = TActivationContext::AsActorContext();
+        const auto deadline = ctx.Now() + TDuration::Minutes(1);
+        const auto cookie = ++RetryGeneration;
+        Become(&TThis::StateValidateColumnExpressions);
+        ctx.Schedule(deadline, new TEvColumnExpressionTimeout(cookie));
+
+        using EMode = TValidationClient::ERouteMode;
+        const auto mode = std::exchange(ForceBoardLookupOnRetry, false) ? EMode::BoardOnly : EMode::PreferLocal;
+        HandleColumnExpressionStep(ctx, ColumnExpressionValidation.Begin(ctx, {CanonizePath(Database), deadline, cookie, mode}, schema));
+    }
+
+    STATEFN(StateValidateColumnExpressions) {
+        const auto& ctx = TActivationContext::AsActorContext();
+        auto step = ColumnExpressionValidation.Handle(ctx, *ev);
+        if (!std::holds_alternative<TValidationClient::TNotHandled>(step)) {
+            return HandleColumnExpressionStep(ctx, std::move(step));
+        }
+
+        switch (ev->GetTypeRewrite()) {
+            hFunc(TEvColumnExpressionTimeout, HandleColumnExpressionTimeout);
+            hFunc(TEvents::TEvWakeup, Handle);
+        default:
+            return StateBase(ev);
+        }
+    }
+
+    void HandleColumnExpressionTimeout(TEvColumnExpressionTimeout::TPtr& ev) {
+        const auto& ctx = TActivationContext::AsActorContext();
+        HandleColumnExpressionStep(ctx, ColumnExpressionValidation.OnTimeout(ctx, ev->Get()->Cookie));
+    }
+
+    void HandleColumnExpressionStep(const TActorContext& ctx, TValidationClient::TStep step) {
+        if (std::holds_alternative<TValidationClient::TReadyToSend>(step)) {
+            step = ColumnExpressionValidation.Dispatch(ctx);
+        }
+
+        if (auto* failure = std::get_if<TValidationClient::TFailure>(&step)) {
+            ForceBoardLookupOnRetry = failure->IsLocalKqpUnavailable();
+            const auto error = failure->Kind == TValidationClient::EFailure::EmptyBoard
+                ? TString("No KQP node found for replication database") : failure->GetErrorMessage();
+            return RetryColumnExpressions(failure->Status, error);
+        }
+
+        if (auto* success = std::get_if<TValidationClient::TSuccess>(&step)) {
+            ++RetryGeneration;
+            PrepareCreateTable(std::move(PendingTableScheme), &success->Columns);
+        }
+    }
+
+    void RetryColumnExpressions(Ydb::StatusIds::StatusCode status, const TString& error) {
+        ++RetryGeneration;
+        if (!NKqp::IsRetryableColumnExpressionValidationStatus(status)) {
+            return Error(ConvertStatus(static_cast<NYdb::EStatus>(status)), error);
+        }
+        const auto delay = ColumnExpressionValidationBackoff.Next();
+        YDB_LOG_WARN("Waiting for column expression validation",
+            {"destination", DstPath},
+            {"status", Ydb::StatusIds::StatusCode_Name(status)},
+            {"error", error},
+            {"retryDelay", delay});
+        Schedule(delay, new TEvents::TEvWakeup(RetryGeneration));
+    }
+
+    void PrepareCreateTable(Ydb::Table::CreateTableRequest scheme,
+            const NKikimrSchemeOp::TTableDescription* validatedColumnSchema = nullptr)
+    {
         // async indexes are unsupported if the EnableAsyncIndexReplication feature flag is unset,
         // others are always supported
         auto& indexes = *scheme.mutable_indexes();
@@ -386,7 +526,7 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
         }
         const bool indexedTable = scheme.indexes_size() || hasSequences;
 
-        if (!FillTableDescription(TxBody, scheme, TableProfiles, status, error, indexedTable)) {
+        if (!FillTableDescription(TxBody, scheme, TableProfiles, status, error, indexedTable, validatedColumnSchema)) {
             return Error(NKikimrScheme::StatusSchemeError, error);
         }
 
@@ -1008,9 +1148,21 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
                 return false;
             }
 
+            if (column.GetNotNull() != it->second->GetNotNull()) {
+                error = TStringBuilder() << "Column nullability mismatch"
+                    << ": name: " << column.GetName()
+                    << ", expected NOT NULL: " << column.GetNotNull()
+                    << ", got: " << it->second->GetNotNull();
+                return false;
+            }
+
             if (!AreLiteralDefaultsEqual(column, *it->second)) {
                 error = TStringBuilder() << "Column literal default mismatch"
                     << ": name: " << column.GetName();
+                return false;
+            }
+            if (!AreExpressionDefaultsEqual(column, *it->second)) {
+                error = TStringBuilder() << "Column expression mismatch: " << column.GetName();
                 return false;
             }
 
@@ -1249,6 +1401,11 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
     }
 
     void Handle(TEvents::TEvUndelivered::TPtr& ev) {
+        // The validation state consumes delivery failures for its own attempt.
+        if (ev->Get()->SourceType == NKqp::NPrivateEvents::TEvValidateColumnExpressionsRequest::EventType) {
+            return;
+        }
+
         YDB_LOG_TRACE("Handle",
             {"ev", ev->Get()->ToString()});
         Retry();
@@ -1346,6 +1503,10 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
         const auto state = CurrentStateFunc();
         if (state == &TThis::StateDescribeSrcPath) {
             DescribeSrcPath();
+        } else if (state == &TThis::StateValidateColumnExpressions) {
+            if (!ColumnExpressionValidation.IsActive()) {
+                ValidateColumnExpressions(std::move(PendingTableScheme));
+            }
         } else if (state == &TThis::StateDescribeStream) {
             DescribeStream();
         } else if (state == &TThis::StateDescribeDstPath) {
@@ -1372,8 +1533,12 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
         YdbProxy = ev->Get()->YdbProxy;
         // The old proxy discards its outstanding requests on shutdown.
         // Ignore late replies/retries and validate using the new credentials.
-        if (CurrentStateFunc() == &TThis::StateDescribeSrcPath) {
+        if (CurrentStateFunc() == &TThis::StateDescribeSrcPath || CurrentStateFunc() == &TThis::StateValidateColumnExpressions) {
+            ColumnExpressionValidation.Stop(TActivationContext::AsActorContext());
             ++RetryGeneration;
+            ColumnExpressionValidationBackoff.Reset();
+            ForceBoardLookupOnRetry = false;
+            PendingTableScheme.Clear();
             DescribeSrcPath();
         } else if (CurrentStateFunc() == &TThis::StateDescribeStream) {
             ++RetryGeneration;
@@ -1384,6 +1549,7 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
     }
 
     void PassAway() override {
+        ColumnExpressionValidation.Stop(TActivationContext::AsActorContext());
         if (const auto& actorId = std::exchange(TopicPreparer, {})) {
             Send(actorId, new TEvents::TEvPoison());
         }
@@ -1568,6 +1734,10 @@ private:
     TString Owner;
     TVector<TString> NotReplicatedIndexes;
     TTableProfiles TableProfiles;
+    TValidationClient ColumnExpressionValidation;
+    bool ForceBoardLookupOnRetry = false;
+    TBackoff ColumnExpressionValidationBackoff{TDuration::Seconds(10), TDuration::Minutes(1)};
+    Ydb::Table::CreateTableRequest PendingTableScheme;
     NKikimrSchemeOp::TModifyScheme TxBody;
     NKikimrSchemeOp::TModifyScheme AttachTx;
     struct TRefusal {

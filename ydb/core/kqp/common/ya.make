@@ -64,6 +64,7 @@ GENERATE_ENUM_SERIALIZATION(kqp_resolve.h)
 END()
 
 RECURSE(
+    column_expression_validation
     compilation
     compile_cache
     dynamic_function_registry

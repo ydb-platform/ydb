@@ -30,7 +30,7 @@ function onSlowOperationsLoaded(data) {
             var immediate = false;
             var readOnly = false;
 
-            for (var flag of profile.BasicInfo.Flags) {
+            for (var flag of profile.BasicInfo.Flags || []) {
                 if (flag == "ReadOnly")
                     readOnly = true;
                 else if (flag == "Immediate")

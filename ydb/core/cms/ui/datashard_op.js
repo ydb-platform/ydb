@@ -42,7 +42,7 @@ class Operation {
         $('#ds-op-info-received-at').text(timeToString(info.BasicInfo.ReceivedAt));
         $('#ds-op-info-min-step').text(info.BasicInfo.MinStep);
         $('#ds-op-info-max-step').text(info.BasicInfo.MaxStep);
-        $('#ds-op-info-flags').text(info.BasicInfo.Flags.join(", "));
+        $('#ds-op-info-flags').text((info.BasicInfo.Flags || []).join(", "));
 
         // Fill execution plan.
         var profile = new Map();

@@ -1566,7 +1566,9 @@ public:
                             : NKMeans::CreateClustersAutoDetect(std::move(distanceSettings), top.GetTargetVector(), 0, error);
                         YQL_ENSURE(VectorScoreClusters, "Invalid vector score settings: " << error);
                     }
-                    distance = embedding ? VectorScoreClusters->CalcDistance(embedding.AsStringRef(), top.GetTargetVector()) : Max<double>();
+                    distance = embedding
+                        ? VectorScoreClusters->CalcDistance(embedding.AsStringRef(), top.GetTargetVector())
+                        : std::numeric_limits<double>::infinity();
                 }
                 rowSize += sizeof(double);
                 if (returnCosineSimilarity) {

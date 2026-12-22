@@ -84,6 +84,14 @@ namespace NKikimr::NStorage {
             && config.GetSelfManagementConfig().GetEnableDistconfCommitBarrier();
     }
 
+    inline bool IsVotingExit(const NKikimrBlobStorage::TStorageConfig& config) {
+        return RequiresCommitBarrier(config) && config.GetPrevConfig().GetGeneration() && !config.HasClusterState()
+            && config.GetSelfManagementConfig().GetEnabled() && !config.GetSelfManagementConfig().GetEnableDistconfCommitBarrier();
+    }
+
+    bool StageLegacyCheckpoint(NKikimrBlobStorage::TPDiskMetadataRecord& record,
+        const NKikimrBlobStorage::TStorageConfig& config);
+
     // The staged record may only be written after the root confirms this exact checkpoint as fresh.
     bool StageReplicaCheckpoint(NKikimrBlobStorage::TPDiskMetadataRecord& record,
         const NKikimrBlobStorage::TStorageConfig& config, ui32 nodeId, const TString& path);
@@ -96,6 +104,13 @@ namespace NKikimr::NStorage {
 
     inline bool HasConfigBallot(const NKikimrBlobStorage::TPDiskMetadataRecord& record) {
         return record.HasPromisedBallot() || record.HasAcceptedBallot();
+    }
+
+    inline bool ShouldStageLegacyCheckpoint(const TEvNodeWardenWriteMetadata& write,
+            const NKikimrBlobStorage::TPDiskMetadataRecord& current) {
+        const auto& published = write.Record.GetCommittedStorageConfig();
+        return write.IsCheckpoint && !IsVotingConfig(published) && (IsVotingExit(published)
+            || IsVotingConfig(current.GetCommittedStorageConfig()) || (!HasConfigBallot(current) && HasConfigBallot(write.Record)));
     }
 
     void SetStorageConfigParent(NKikimrBlobStorage::TStorageConfig& config, const NKikimrBlobStorage::TStorageConfig& parent);
@@ -392,6 +407,7 @@ namespace NKikimr::NStorage {
 
         // currently active storage config
         TStorageConfigPtr StorageConfig;
+        TStorageConfigPtr RecoveredLegacyBase; // published after voting ended, pending full proposal recovery
         TString MainConfigYaml; // YAML sent to Console
         std::optional<ui64> MainConfigYamlVersion;
         TString MainConfigFetchYaml; // YAML returned by Console

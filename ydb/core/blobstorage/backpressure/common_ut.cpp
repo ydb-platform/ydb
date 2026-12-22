@@ -27,12 +27,12 @@ private:
         switch (ev->GetTypeRewrite()) {
             case TEvents::THelloWorld::Ping:
                 Timer.ConstructInPlace(true);
-                Schedule(TDuration::Seconds(5), new TEvents::TEvWakeup);
+                Schedule(TDuration::Seconds(5), NActors::NewEvent<TEvents::TEvWakeup>());
                 break;
 
             case TEvents::TSystem::Wakeup:
                 Passed = Timer->Passed();
-                Send(ReplyTo, new TEvents::TEvWakeup);
+                Send(ReplyTo, NActors::NewEvent<TEvents::TEvWakeup>());
                 PassAway();
                 break;
         }
@@ -67,7 +67,7 @@ Y_UNIT_TEST_SUITE(TBSQueueTimerTest) {
         double passed = 0;
         const TActorId actor = runtime.Register(new TVirtualTimerActor(edge, passed));
         runtime.EnableScheduleForActor(actor);
-        runtime.Send(new IEventHandle(actor, edge, new TEvents::TEvPing));
+        runtime.Send(IEventHandle::Create(actor, edge, new TEvents::TEvPing));
 
         runtime.GrabEdgeEvent<TEvents::TEvWakeup>(edge, TDuration::Seconds(10));
         UNIT_ASSERT_DOUBLES_EQUAL(passed, 5.0, 1e-5);

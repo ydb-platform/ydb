@@ -1138,8 +1138,10 @@ public:
                 getIssues());
             return;
         }
-        case NKikimrDataEvents::TEvWriteResult::STATUS_DATABASE_DISK_SPACE_QUOTA_EXCEEDED: {
-            YDB_LOG_ERROR("Received EvWriteResult with database disk space quota exceeded status.",
+        case NKikimrDataEvents::TEvWriteResult::STATUS_DATABASE_DISK_SPACE_QUOTA_EXCEEDED:
+        case NKikimrDataEvents::TEvWriteResult::STATUS_DATABASE_STORAGE_SPACE_EXHAUSTED: {
+            const auto statusInfo = NEvWrite::NErrorCodes::TOperator::GetStatusInfo(ev->Get()->GetStatus()).DetachResult();
+            YDB_LOG_ERROR("Received EvWriteResult with a database space error.",
                 {"logPrefix", this->LogPrefix},
                 {"tablePath", TablePath},
                 {"shardID", ev->Get()->Record.GetOrigin()},
@@ -1149,8 +1151,8 @@ public:
             TxManager->SetError(ev->Get()->Record.GetOrigin());
             RuntimeError(
                 NYql::NDqProto::StatusIds::UNAVAILABLE,
-                NYql::TIssuesIds::KIKIMR_DATABASE_DISK_SPACE_QUOTA_EXCEEDED,
-                TStringBuilder() << "Disk space exhausted. Table `"
+                statusInfo.GetIssueCode(),
+                TStringBuilder() << statusInfo.GetIssueGeneralText() << ". Table `"
                     << TablePath << "`.",
                 getIssues());
             return;
@@ -6128,8 +6130,10 @@ public:
                 getIssues());
             return;
         }
-        case NKikimrDataEvents::TEvWriteResult::STATUS_DATABASE_DISK_SPACE_QUOTA_EXCEEDED: {
-            YDB_LOG_ERROR("Received external EvWriteResult with database disk space quota exceeded status.",
+        case NKikimrDataEvents::TEvWriteResult::STATUS_DATABASE_DISK_SPACE_QUOTA_EXCEEDED:
+        case NKikimrDataEvents::TEvWriteResult::STATUS_DATABASE_STORAGE_SPACE_EXHAUSTED: {
+            const auto statusInfo = NEvWrite::NErrorCodes::TOperator::GetStatusInfo(ev->Get()->GetStatus()).DetachResult();
+            YDB_LOG_ERROR("Received external EvWriteResult with a database space error.",
                 {"logPrefix", this->LogPrefix},
                 {"shardID", ev->Get()->Record.GetOrigin()},
                 {"sink", this->SelfId()},
@@ -6137,8 +6141,8 @@ public:
             TxManager->SetError(ev->Get()->Record.GetOrigin());
             ReplyError(
                 NYql::NDqProto::StatusIds::UNAVAILABLE,
-                NYql::TIssuesIds::KIKIMR_DATABASE_DISK_SPACE_QUOTA_EXCEEDED,
-                TStringBuilder() << "Disk space exhausted. " << GetPathes(ev->Get()->Record.GetOrigin()) << ".",
+                statusInfo.GetIssueCode(),
+                TStringBuilder() << statusInfo.GetIssueGeneralText() << ". " << GetPathes(ev->Get()->Record.GetOrigin()) << ".",
                 getIssues());
             return;
         }

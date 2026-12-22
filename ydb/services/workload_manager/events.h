@@ -114,6 +114,7 @@ struct TEvContinueRequest: public NActors::TEventLocal<TEvContinueRequest, TWork
         const auto& issue = *Issues.begin();
 
         return issue.GetCode() == NYql::TIssuesIds::KIKIMR_DATABASE_DISK_SPACE_QUOTA_EXCEEDED ||
+               issue.GetCode() == NYql::TIssuesIds::KIKIMR_DATABASE_STORAGE_SPACE_EXHAUSTED ||
                issue.GetCode() == NYql::TIssuesIds::KIKIMR_DISK_GROUP_OUT_OF_SPACE;
     }
 
@@ -127,7 +128,7 @@ struct TEvContinueRequest: public NActors::TEventLocal<TEvContinueRequest, TWork
         if (Status == Ydb::StatusIds::UNSUPPORTED) {
             return EAdmissionResult::ContinueWithoutPool;
         }
-        // A WM bookkeeping write can fail on disk quota while the user query
+        // A WM bookkeeping write can run out of disk space while the user query
         // can still execute (for example, a read). Preserve its pool and issues.
         if (Status == Ydb::StatusIds::SUCCESS || IsDiskFull()) {
             return EAdmissionResult::ContinueInPool;

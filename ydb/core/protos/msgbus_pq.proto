@@ -39,7 +39,9 @@ message TPersQueuePartitionRequest {
 
         optional uint64 SizeEstimate = 18;
         optional bool ReadToBlobEnd = 19 [default = false];
-        optional bool CanReadBatches = 20 [default = false];
+        reserved 20;
+        reserved "CanReadBatches";
+        repeated int32 SupportedBatchCodecs = 21; // Topic API codec IDs
     }
 
     message TCmdUpdateReadMetrics {

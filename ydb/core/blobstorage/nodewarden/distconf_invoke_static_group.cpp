@@ -171,7 +171,7 @@ namespace NKikimr::NStorage {
             if (!StaticGroupStateActor) {
                 StaticGroupStateActor = Register(NGroupSyncer::CreateGroupStateActor(SelfId()));
             }
-            auto update = std::make_unique<NGroupSyncer::TEvGroupState::TEvUpdate>(id);
+            auto update = NActors::MakeEventUnique<NGroupSyncer::TEvGroupState::TEvUpdate>(id);
             update->Info = std::move(info);
             Send(StaticGroupStateActor, update.release());
             generations.emplace(id, generation);
@@ -181,7 +181,7 @@ namespace NKikimr::NStorage {
         }
         for (const auto& [id, generation] : StaticGroupRepairGenerations) {
             if (!generations.contains(id)) {
-                Send(StaticGroupStateActor, new NGroupSyncer::TEvGroupState::TEvUpdate(id));
+                Send(StaticGroupStateActor, NActors::NewEvent<NGroupSyncer::TEvGroupState::TEvUpdate>(id));
             }
         }
         StaticGroupRepairGenerations = std::move(generations);
@@ -371,7 +371,7 @@ namespace NKikimr::NStorage {
 
         WaitingForReassignInputs = true;
         HandleFailoverQueued();
-        Send(MakeBlobStorageNodeWardenID(SelfId().NodeId()), new TEvNodeWardenQueryBaseConfig);
+        Send(MakeBlobStorageNodeWardenID(SelfId().NodeId()), NActors::NewEvent<TEvNodeWardenQueryBaseConfig>());
     }
 
     void TInvokeRequestHandlerActor::IssueVStatusQueries(const NKikimrBlobStorage::TGroupInfo& group) {
@@ -389,7 +389,7 @@ namespace NKikimr::NStorage {
 
     void TInvokeRequestHandlerActor::IssueVStatusQuery(TActorId actorId, TVDiskID vdiskId) {
         if (PendingVDiskIds.empty()) {
-            TActivationContext::Schedule(TDuration::Seconds(30), new IEventHandle(TEvents::TSystem::Wakeup, 0,
+            TActivationContext::Schedule(TDuration::Seconds(30), IEventHandle::Create(TEvents::TSystem::Wakeup, 0,
                 SelfId(), {}, nullptr, VStatusTimeoutCookie));
         }
         ActorToVDisk.emplace(actorId, vdiskId);
@@ -407,7 +407,7 @@ namespace NKikimr::NStorage {
                 VStatusQueriesAwaitingConnection[nodeId].emplace_back(actorId, vdiskId);
             }
             if (inserted) {
-                Send(TActivationContext::InterconnectProxy(nodeId), new TEvInterconnect::TEvConnectNode);
+                Send(TActivationContext::InterconnectProxy(nodeId), NActors::NewEvent<TEvInterconnect::TEvConnectNode>());
             }
         }
     }
@@ -419,11 +419,11 @@ namespace NKikimr::NStorage {
             {"VDiskId", vdiskId},
             {"actorId", actorId});
 
-        auto ev = std::make_unique<IEventHandle>(actorId, SelfId(), new TEvBlobStorage::TEvVStatus(vdiskId), IEventHandle::FlagTrackDelivery);
+        auto ev = IEventHandle::CreateUnique(actorId, SelfId(), new TEvBlobStorage::TEvVStatus(vdiskId), IEventHandle::FlagTrackDelivery);
         if (sessionId) {
             ev->Rewrite(TEvInterconnect::EvForward, sessionId);
         }
-        TActivationContext::Send(ev.release());
+        TActivationContext::Send(std::move(ev));
     }
 
     void TInvokeRequestHandlerActor::SendPendingVStatusQueries(ui32 nodeId, TActorId sessionId) {

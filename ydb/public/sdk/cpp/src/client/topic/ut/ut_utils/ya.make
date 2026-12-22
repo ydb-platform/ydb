@@ -1,12 +1,14 @@
 LIBRARY()
 
 SRCS(
+    reader_buffer_metrics_registry.h
     reader_metrics_fixtures.h
     reader_metrics_registry.h
     topic_sdk_test_setup.cpp
     topic_sdk_test_setup.h
     txusage_fixture.cpp
     txusage_fixture.h
+    writer_metrics_registry.h
 )
 
 PEERDIR(

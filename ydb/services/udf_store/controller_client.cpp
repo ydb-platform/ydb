@@ -339,18 +339,16 @@ void TUdfStoreService::Handle(TEvCompileController::TEvAssignCompile::TPtr& ev) 
     for (const auto& libraryUid : record.GetLibraryUids()) {
         libraryUids[libraryUid.GetName()] = libraryUid.GetUid();
     }
-    if (!IsNamePending(name, EUdfType::WASM)) {
-        PendingWasmCompile.push_back(TPendingUdf{
-            .Name = name,
-            .Uid = key.GetUid(),
-            .Type = EUdfType::WASM,   // The manifest travels with the assignment: this node must compile
-            // the upload the controller decided on, not whatever its own
-            // snapshot happens to show right now.
-            .Manifest = record.GetManifest(),
-            .ModuleExtension = GetModuleExtensionFromManifest(record.GetManifest()),
-            .LibraryUids = std::move(libraryUids),
-        });
-    }
+    // A load of an older version does not occupy a compile slot. Always
+    // enqueue the controller's upload once its assignment has been accepted.
+    PendingWasmCompile.push_back(TPendingUdf{
+        .Name = name,
+        .Uid = key.GetUid(),
+        .Type = EUdfType::WASM,
+        .Manifest = record.GetManifest(),
+        .ModuleExtension = GetModuleExtensionFromManifest(record.GetManifest()),
+        .LibraryUids = std::move(libraryUids),
+    });
     if (!WasmCompileInProgress) {
         FetchNextWasmCompile();
     }
@@ -367,7 +365,7 @@ void TUdfStoreService::Handle(TEvCompileController::TEvArtifactReady::TPtr& ev) 
         return;
     }
     const auto* udf = CurrentSnapshot->GetUdfByName(key.GetName());
-    if (!udf || udf->GetUid() != key.GetUid()) {
+    if (!udf || udf->GetType() != EUdfType::WASM || udf->GetUid() != key.GetUid()) {
         // The snapshot has not caught up with the compile that just finished;
         // the next refresh enqueues the load anyway. This event only shortens
         // the wait when the snapshot is already current.

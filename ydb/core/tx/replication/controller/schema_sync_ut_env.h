@@ -186,7 +186,8 @@ public:
             const TString& sourceToken = "root@builtin", ui32 minVersionWalkIntervalSeconds = 0,
             ui32 pollIntervalSeconds = 1,
             NKikimrReplication::TReplicationConfig::EBootstrapMode bootstrap =
-                NKikimrReplication::TReplicationConfig::BOOTSTRAP_MODE_UNSPECIFIED)
+                NKikimrReplication::TReplicationConfig::BOOTSTRAP_MODE_UNSPECIFIED,
+            const TString& consumerName = {})
         : Source(flags)
         , Destination(flags)
     {
@@ -208,6 +209,9 @@ public:
         auto config = MakeConfig(endpointOverride ? endpointOverride : endpoint, schemaSync, srcRoot, sourceToken);
         if (bootstrap != NKikimrReplication::TReplicationConfig::BOOTSTRAP_MODE_UNSPECIFIED) {
             config.SetBootstrap(bootstrap);
+        }
+        if (consumerName) {
+            config.SetConsumerName(consumerName);
         }
         CreateReplication(std::move(config));
         ControllerId = Destination.GetDescription(ReplicationPath)
@@ -530,6 +534,28 @@ public:
         const auto status = NKikimr::LocalQuery(Destination.GetRuntime(), ControllerId, program, result);
         UNIT_ASSERT_VALUES_EQUAL(status, NKikimrProto::OK);
         return result;
+    }
+
+    // Targets a round has marked initial sync done.
+    ui32 SyncDoneTargets() {
+        const auto rows = LocalQuery(R"((
+            (let range '('('ReplicationId (Null) (Void)) '('Id (Null) (Void))))
+            (return (AsList (SetResult 'R (SelectRange 'Targets range '('InitialSyncDone) '()))))
+        ))").GetValue().GetStruct(0).GetOptional().GetStruct(0);
+        ui32 count = 0;
+        for (size_t i = 0; i < rows.ListSize(); ++i) {
+            const auto& value = rows.GetList(i).GetStruct(0);
+            count += value.HasOptional() && value.GetOptional().GetBool();
+        }
+        return count;
+    }
+
+    ui32 SchemaObjectRows() {
+        const auto rows = LocalQuery(R"((
+            (let range '('('ReplicationId (Null) (Void)) '('Id (Null) (Void))))
+            (return (AsList (SetResult 'R (SelectRange 'SchemaObjects range '('Id) '()))))
+        ))").GetValue().GetStruct(0).GetOptional().GetStruct(0);
+        return rows.ListSize();
     }
 
     ui64 GetReplicationId() {

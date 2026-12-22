@@ -575,5 +575,7 @@ message TFeatureFlags {
     optional bool EnableGroupRecommission = 440 [default = false];
     // PersQueue cluster discovery returns only the local cluster.
     optional bool EnablePQClusterDiscoveryLocalOnly = 441 [default = false];
-    optional bool EnableExportCancelledAutoDropping = 442 [default = false];
+    // Enable periodic storage usage reports from KeyValue tablets to SchemeShard for disk quota accounting.
+    optional bool EnablePeriodicKeyValueStats = 442 [default = false];
+    optional bool EnableExportCancelledAutoDropping = 443 [default = false];
 }

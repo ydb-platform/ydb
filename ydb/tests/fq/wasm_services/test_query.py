@@ -98,7 +98,11 @@ def test_host_rejects_module_result_exceeding_manifest(client, services, yq_vers
 
 
 @yq_v1
-@pytest.mark.parametrize('batch_config', [{'rows': 64, 'bytes': 592}], indirect=True)
+@pytest.mark.parametrize('batch_config', [
+    {'rows': 64, 'bytes': 592},
+    {'rows': 64, 'buffered_rows': 2},
+    {'rows': 64, 'buffered_bytes': 3 * 288 - 1},  # Only two whole Profile results fit.
+], indirect=True)
 @pytest.mark.parametrize('protocol', ['http', 'grpc'])
 def test_batch_profiles(client, services, protocol, yq_version, batch_config):
     query_id = start(client, batch_query(f'profiles_{protocol}', [42, 42, 43, 44, 45]))

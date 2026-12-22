@@ -145,16 +145,22 @@ Y_UNIT_TEST_SUITE(TFqWasmQueryTest) {
         TQueryTransformEnv env(Bindings(http, grpc)[2], 5000, 2, 0, 10, 2 * sizeof(TProfileResult));
         env.Output->BlockAfterRows = 1;
         env.Setup.Execute([](NYql::NDq::TFakeActor& actor) {
-            UNIT_ASSERT_VALUES_EQUAL(actor.DqAsyncOutput->GetFreeSpace(), 2);
+            UNIT_ASSERT_VALUES_EQUAL(actor.DqAsyncOutput->GetFreeRows(), 2);
+            UNIT_ASSERT_VALUES_EQUAL(actor.DqAsyncOutput->GetFreeSpace(), 2 * sizeof(TProfileResult));
         });
         env.Start({ 42, 43 }, false);
         http.State->Wait();
+        env.Setup.Execute([](NYql::NDq::TFakeActor& actor) {
+            UNIT_ASSERT_VALUES_EQUAL(actor.DqAsyncOutput->GetFreeRows(), 0);
+            UNIT_ASSERT_VALUES_EQUAL(actor.DqAsyncOutput->GetFreeSpace(), 0);
+        });
         http.State->Reply(0, HttpBatchPayload({ 42, 43 }), 200);
         Eventually([&] {
             return env.Output->Blocked.load();
         });
         env.Setup.Execute([](NYql::NDq::TFakeActor& actor) {
-            UNIT_ASSERT_VALUES_EQUAL(actor.DqAsyncOutput->GetFreeSpace(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(actor.DqAsyncOutput->GetFreeRows(), 1);
+            UNIT_ASSERT_VALUES_EQUAL(actor.DqAsyncOutput->GetFreeSpace(), sizeof(TProfileResult));
         });
         env.Start({ 44 });
         env.Output->BlockAfterRows = 0;
@@ -179,14 +185,16 @@ Y_UNIT_TEST_SUITE(TFqWasmQueryTest) {
         env.Start({ 42, 43, 44 }, false);
         UNIT_ASSERT_VALUES_EQUAL(http.State->Wait()->Payload, "{\"ids\":[42,43]}");
         env.Setup.Execute([](NYql::NDq::TFakeActor& actor) {
-            UNIT_ASSERT_VALUES_EQUAL(actor.DqAsyncOutput->GetFreeSpace(), 2);
+            UNIT_ASSERT_VALUES_EQUAL(actor.DqAsyncOutput->GetFreeRows(), 2);
+            UNIT_ASSERT_VALUES_EQUAL(actor.DqAsyncOutput->GetFreeSpace(), 2 * sizeof(TProfileResult));
         });
         http.State->Reply(0, HttpBatchPayload({ 42, 43 }), 200);
         Eventually([&] {
             return env.Output->Blocked.load();
         });
         env.Setup.Execute([](NYql::NDq::TFakeActor& actor) {
-            UNIT_ASSERT_VALUES_EQUAL(actor.DqAsyncOutput->GetFreeSpace(), 3);
+            UNIT_ASSERT_VALUES_EQUAL(actor.DqAsyncOutput->GetFreeRows(), 3);
+            UNIT_ASSERT_VALUES_EQUAL(actor.DqAsyncOutput->GetFreeSpace(), 3 * sizeof(TProfileResult));
         });
         env.Start({ 45, 46, 47 });
         UNIT_ASSERT_VALUES_EQUAL(http.State->Count(), 1);

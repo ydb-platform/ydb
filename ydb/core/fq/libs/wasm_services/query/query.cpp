@@ -218,8 +218,7 @@ public:
         const auto& desc = args.OutputDesc.GetTransform();
         InputPositions = BindFields(static_cast<TType*>(DeserializeNode(desc.GetInputType(), args.TypeEnv)), Method.Input);
         OutputPositions = BindFields(static_cast<TType*>(DeserializeNode(desc.GetOutputType(), args.TypeEnv)), Method.Output);
-        const auto reservation = std::max(Method.MaxInputRowBytes, Method.MaxOutputRowBytes);
-        MaxRows = std::min<ui64>(Config->MaxRows, Config->MaxBufferedBytes / reservation);
+        MaxRows = std::min<ui64>(Config->MaxRows, Config->MaxBufferedBytes / RowReservation);
         DispatchRows =
             std::min({ Config->BatchRows, Method.MaxBatchRows, (Config->BatchBytes - ui32(sizeof(TServiceRequest))) / Method.MaxInputRowBytes,
                 (Config->BatchBytes - ui32(sizeof(TServiceResult))) / Method.MaxOutputRowBytes });
@@ -257,14 +256,11 @@ public:
     }
 
     i64 GetFreeSpace() const override {
-        // DQ's estimated row size is always at least one byte, but can be
-        // smaller than the wire framing (e.g. an empty String). Advertising one
-        // byte per reserved row also bounds the final whole row returned by Pop.
-        return Failed || Finished ? 0 : static_cast<i64>(MaxRows - BufferedRows());
+        return GetFreeRows() * RowReservation;
     }
 
-    bool AllowFreeSpaceOvercommit() const override {
-        return false;
+    ui64 GetFreeRows() const override {
+        return Failed || Finished ? 0 : MaxRows - BufferedRows();
     }
 
     const TDqAsyncStats& GetEgressStats() const override {
@@ -275,7 +271,7 @@ public:
         try {
             Y_ENSURE(!checkpoint, "WASM services do not support checkpoints");
             Y_ENSURE(!Finished && !Failed && !batch.IsWide(), "Invalid WASM service input batch");
-            Y_ENSURE(batch.RowCount() <= MaxRows - BufferedRows(), "WASM service row/byte quota exceeded");
+            Y_ENSURE(batch.RowCount() <= GetFreeRows(), "WASM service row/byte quota exceeded");
             batch.ForEachRow([&](const NUdf::TUnboxedValue& row) {
                 TString bytes(Method.MaxInputRowBytes, '\0');
                 TRowWriter writer(bytes.Detach(), bytes.size());
@@ -480,6 +476,7 @@ private:
 
     const std::shared_ptr<const TPreparedConfig> Config;
     const TServiceMethod& Method;
+    const ui32 RowReservation = std::max(Method.MaxInputRowBytes, Method.MaxOutputRowBytes);
     const TBinding Binding;
     const std::shared_ptr<TSharedTransport> SharedTransport;
     const ui64 Index;

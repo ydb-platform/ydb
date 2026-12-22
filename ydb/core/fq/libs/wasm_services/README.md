@@ -258,9 +258,12 @@ describes a nonempty GET representation and the connection remains open.
 The native test harness requires empty guest TLS on callback threads, while
 allowing the runtime to notify synchronously on its owner during a poll/wait race.
 
-The WASM output transform opts out of DQ channel overcommit. Its advertised byte
-budget conservatively reserves one byte per available row because DQ row-size
-estimates can be smaller than the service wire encoding. This keeps both row and
-output-memory reservations bounded while DQ waits for capacity to become available.
+The WASM output transform reserves the larger of the maximum input and output
+row sizes for each buffered row. `GetFreeRows()` reports the remaining slots
+under both `MaxBufferedRows` and `MaxBufferedBytes`, counting queued inputs,
+in-flight rows and undelivered results. `GetFreeSpace()` reports the bytes
+available for those slots. DQ applies the row limit to each batch even when
+channel overcommit allows more bytes. Delivering results frees slots and
+resumes the compute actor.
 
 Per-call aliases and the common metric schema are documented in [MONITORING.md](MONITORING.md).

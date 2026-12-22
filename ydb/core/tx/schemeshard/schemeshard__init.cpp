@@ -103,6 +103,85 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
         }
     }
 
+    // Table-index paths alive in Paths without index metadata, e.g. left by an old DROP BACKUP COLLECTION
+    void RecoverIndexesWithoutMetadata(NIceDb::TNiceDb& db, const TActorContext& ctx) {
+        THashSet<TPathId> underOperation;
+        for (const auto& [_, txState] : Self->TxInFlight) {
+            underOperation.insert(txState.TargetPathId);
+            if (txState.SourcePathId) {
+                underOperation.insert(txState.SourcePathId);
+            }
+        }
+
+        TVector<TPathElement::TPtr> broken;
+        for (const auto& [pathId, path] : Self->PathsById) {
+            if (path->IsTableIndex() && !path->Dropped() && !Self->Indexes.contains(pathId)) {
+                broken.push_back(path);
+            }
+        }
+
+        for (const auto& index : broken) {
+            const auto parent = Self->PathsById.at(index->ParentPathId);
+
+            TVector<TPathElement::TPtr> subtree = {index};
+            bool busy = underOperation.contains(parent->PathId);
+            for (size_t i = 0; i < subtree.size(); ++i) {
+                busy |= underOperation.contains(subtree[i]->PathId);
+                for (const auto& [_, childId] : subtree[i]->GetChildren()) {
+                    const auto child = Self->PathsById.at(childId);
+                    if (!child->Dropped()) {
+                        subtree.push_back(child);
+                    }
+                }
+            }
+
+            if (!parent->Dropped() || busy) {
+                // Type, keys and state cannot be restored reliably: keep the index visible but Invalid
+                Self->Indexes.Set(index->PathId, new TTableIndexInfo(1,
+                    NKikimrSchemeOp::EIndexTypeInvalid, NKikimrSchemeOp::EIndexStateInvalid, {}));
+                YDB_LOG_CRIT_CTX(ctx, "TTxInit: table index has no metadata, marked as invalid",
+                    {"pathId", index->PathId},
+                    {"parentPathId", parent->PathId},
+                    {"parentDropped", parent->Dropped()},
+                    {"underOperation", busy},
+                    {"schemeshard", Self->TabletID()},
+                );
+                continue;
+            }
+
+            // The parent table is dropped: finish the drop of the index subtree
+            const TTxId txId = parent->DropTxId;
+            THashSet<TPathId> dropped;
+            for (const auto& node : subtree) {
+                node->SetDropped(parent->StepDropped, txId);
+                Self->PersistDropStep(db, node->PathId, node->StepDropped, TOperationId(txId, 0));
+                dropped.insert(node->PathId);
+
+                const ui64 version = Max<ui64>();
+                Self->PersistPublishingPath(db, txId, node->PathId, version);
+                Self->Publications[txId].Paths.emplace(
+                    std::make_pair(node->PathId, version), TPathDbRef(Self, node->PathId, "publish path"));
+                Publications[txId].push_back(node->PathId);
+            }
+
+            THashSet<TShardIdx> shards;
+            for (const auto& [shardIdx, shardInfo] : Self->ShardInfos) {
+                if (dropped.contains(shardInfo.PathId)) {
+                    shards.insert(shardIdx);
+                    OnComplete.DeleteShard(shardIdx);
+                }
+            }
+
+            YDB_LOG_CRIT_CTX(ctx, "TTxInit: dropped table index without metadata under a dropped table",
+                {"pathId", index->PathId},
+                {"parentPathId", parent->PathId},
+                {"droppedPaths", dropped.size()},
+                {"deletedShards", shards.size()},
+                {"schemeshard", Self->TabletID()},
+            );
+        }
+    }
+
     typedef std::tuple<TPathId, TPathId, TString, TString,
                        TPathElement::EPathType,
                        TStepId, TTxId, TStepId, TTxId,
@@ -4843,6 +4922,8 @@ struct TSchemeShard::TTxInit : public TTransactionBase<TSchemeShard> {
                 );
             }
         }
+
+        RecoverIndexesWithoutMetadata(db, ctx);
 
         // Other persistent params
         for (const auto& si : Self->ShardInfos) {

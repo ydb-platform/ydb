@@ -50,14 +50,14 @@ bool ValidateWriteSessionSettings(const TWriteSessionSettings& settings, NYdb::N
         return true;
     }
 
-    if (settings.Codec_ != ECodec::KAFKA_BATCH) {
-        issues.AddIssue("BatchInnerCodec can be set only when Codec is KAFKA_BATCH.");
+    if (!IsBatchCodec(settings.Codec_)) {
+        issues.AddIssue("BatchInnerCodec can be set only for a batch codec.");
         return false;
     }
 
     const ECodec innerCodec = *settings.BatchInnerCodec_;
     if (innerCodec != ECodec::GZIP && innerCodec != ECodec::ZSTD) {
-        issues.AddIssue("BatchInnerCodec supports only GZIP and ZSTD when Codec is KAFKA_BATCH.");
+        issues.AddIssue("BatchInnerCodec supports only GZIP and ZSTD.");
         return false;
     }
 
@@ -65,9 +65,13 @@ bool ValidateWriteSessionSettings(const TWriteSessionSettings& settings, NYdb::N
 }
 using TTxIdOpt = std::optional<TTxId>;
 
+bool HasWriteRequestData(const Ydb::Topic::StreamWriteMessage_WriteRequest& request) {
+    return request.messages_size() || request.encoded_batch_size();
+}
+
 TTxIdOpt GetTransactionId(const Ydb::Topic::StreamWriteMessage_WriteRequest& request)
 {
-    Y_ABORT_UNLESS(request.messages_size());
+    Y_ABORT_UNLESS(HasWriteRequestData(request));
 
     if (!request.has_tx()) {
         return std::nullopt;
@@ -784,6 +788,13 @@ void TWriteSessionImpl::DeleteTx(const TTransactionId& txId)
 }
 
 void TWriteSessionImpl::WriteInternal(TContinuationToken&&, TWriteMessage&& message) {
+    if (message.Codec && IsBatchCodec(*message.Codec)) {
+        with_lock(Lock) {
+            CloseImpl(EStatus::BAD_REQUEST, "Writing pre-encoded batches through TWriteMessage is not supported");
+        }
+        return;
+    }
+
     auto issues = ValidateDeferredPublicationMessage(message);
     if (!issues.Empty()) {
         with_lock(Lock) {
@@ -1391,7 +1402,7 @@ TWriteSessionImpl::TProcessSrvMessageResult TWriteSessionImpl::ProcessServerMess
                 const uint64_t baseOffset = ack.has_written() ? ack.written().offset() : 0;
 
                 for (size_t i = 0; i < ackCount; ++i) {
-                    const uint64_t msgId = firstMsgId + i;
+                    const uint64_t msgId = ackCount > 1 ? GetIdImpl(SentPackedMessage.front().MessageSeqNos[i]) : firstMsgId;
                     TrySignalAllAcksReceived(msgId);
 
                     acksEvent.Acks.push_back(TWriteSessionEvent::TWriteAck{
@@ -1433,7 +1444,8 @@ bool TWriteSessionImpl::CleanupOnAcknowledgedImpl(uint64_t id) {
     uint64_t size = 0;
     uint64_t compressedSize = 0;
     size_t packedMessageCount = 1;
-    if(!SentPackedMessage.empty() && SentPackedMessage.front().Offset == id) {
+    const bool hasPackedMessage = !SentPackedMessage.empty() && SentPackedMessage.front().Offset == id;
+    if (hasPackedMessage) {
         const auto& front = SentPackedMessage.front();
         const ui64 memoryToRelease = front.Compressed ? front.Data.size() : front.OriginalMemoryUsage;
         auto memoryUsage = OnMemoryUsageChangedImpl(-static_cast<i64>(memoryToRelease));
@@ -1448,8 +1460,6 @@ bool TWriteSessionImpl::CleanupOnAcknowledgedImpl(uint64_t id) {
         (*Counters->MessagesWritten) += front.MessageCount;
         (*Counters->MessagesInflight) -= front.MessageCount;
         (*Counters->BytesWritten) += front.OriginalSize;
-
-        SentPackedMessage.pop();
     } else {
         size = sentFront.Size;
         (*Counters->BytesWritten) += sentFront.Size;
@@ -1467,7 +1477,7 @@ bool TWriteSessionImpl::CleanupOnAcknowledgedImpl(uint64_t id) {
     if (packedMessageCount > 1) {
         for (size_t i = 0; i < packedMessageCount; ++i) {
             Y_ABORT_UNLESS(!SentOriginalMessages.empty());
-            Y_ABORT_UNLESS(SentOriginalMessages.front().Id == id + i);
+            Y_ABORT_UNLESS(SentOriginalMessages.front().Id == GetIdImpl(SentPackedMessage.front().MessageSeqNos[i]));
             WrittenInTx.erase(SentOriginalMessages.front().Id);
             SentOriginalMessages.pop();
         }
@@ -1475,6 +1485,9 @@ bool TWriteSessionImpl::CleanupOnAcknowledgedImpl(uint64_t id) {
         Y_ABORT_UNLESS(sentFront.Id == id);
         WrittenInTx.erase(id);
         SentOriginalMessages.pop();
+    }
+    if (hasPackedMessage) {
+        SentPackedMessage.pop();
     }
 
     (*Counters->BytesInflightTotal) = MemoryUsage;
@@ -1554,13 +1567,16 @@ void TWriteSessionImpl::CompressImpl(TBlock&& block_) {
     Y_ABORT_UNLESS(block_.Valid);
 
     const i64 baseSequence = static_cast<i64>(GetSeqNoImpl(block_.Offset));
+    const ECodec codec = block_.MessageCount == 1 && IsBatchCodec(Settings.Codec_)
+        ? Settings.BatchInnerCodec_.value_or(ECodec::RAW)
+        : Settings.Codec_;
     std::shared_ptr<TBlock> blockPtr(std::make_shared<TBlock>());
     blockPtr->Move(block_);
     // Client owns CompressionExecutor. Capturing it here keeps that pool alive until this
     // task finishes on a pool thread, and destroying the pool from its own thread leaves the
     // sibling workers unjoined (YDBBUGS-957).
     auto lambda = [cbContext = SelfContext,
-                   codec = Settings.Codec_,
+                   codec,
                    batchInnerCodec = Settings.BatchInnerCodec_,
                    level = Settings.CompressionLevel_,
                    baseSequence,
@@ -1568,20 +1584,25 @@ void TWriteSessionImpl::CompressImpl(TBlock&& block_) {
                    blockPtr]() mutable {
         Y_ABORT_UNLESS(!blockPtr->Compressed);
 
-        const ICodec* codecImpl = TCodecMap::GetTheCodecMap().GetOrThrow(static_cast<ui32>(codec));
-        TWriteBlockCompression compression{
-            .Codec = codec,
-            .Payloads = blockPtr->OriginalDataRefs,
-            .CreatedAt = blockPtr->CreatedAt,
-            .MessageKeys = blockPtr->MessageKeys,
-            .Data = blockPtr->Data,
-            .CodecID = blockPtr->CodecID,
-            .Compressed = blockPtr->Compressed,
-            .BaseSequence = baseSequence,
-            .BatchInnerCodec = batchInnerCodec,
-            .CompressionLevel = level,
-        };
-        codecImpl->CompressWriteBlock(compression);
+        if (codec != ECodec::RAW) {
+            const ICodec* codecImpl = TCodecMap::GetTheCodecMap().GetOrThrow(static_cast<ui32>(codec));
+            TWriteBlockCompression compression{
+                .Codec = codec,
+                .Payloads = blockPtr->OriginalDataRefs,
+                .CreatedAt = blockPtr->CreatedAt,
+                .MessageKeys = blockPtr->MessageKeys,
+                .Data = blockPtr->Data,
+                .CodecID = blockPtr->CodecID,
+                .Compressed = blockPtr->Compressed,
+                .BaseSequence = baseSequence,
+                .BatchInnerCodec = batchInnerCodec,
+                .CompressionLevel = level,
+                .MessageMetadata = blockPtr->MessageMetadata,
+                .MessageSeqNos = blockPtr->MessageSeqNos,
+            };
+            codecImpl->CompressWriteBlock(compression);
+        }
+        blockPtr->MessageMetadata.clear();
         if (auto self = cbContext->LockShared()) {
             self->OnCompressed(std::move(*blockPtr), isSyncCompression);
         }
@@ -1716,6 +1737,7 @@ size_t TWriteSessionImpl::WriteBatchImpl() {
     size_t size = 0;
     for (size_t i = 0; i != CurrentBatch.Messages.size();) {
         TBlock block{};
+        size_t seenPartitionKeys = 0;
         for (; block.OriginalSize < MaxBlockSize && i != CurrentBatch.Messages.size(); ++i) {
             auto& currMessage = CurrentBatch.Messages[i];
 
@@ -1737,6 +1759,15 @@ size_t TWriteSessionImpl::WriteBatchImpl() {
             block.OriginalDataRefs.emplace_back(datum);
             block.CreatedAt.emplace_back(createTs);
             block.MessageKeys.emplace_back(GetMessageKey(currMessage.MessageMeta));
+            if (IsBatchCodec(Settings.Codec_)) {
+                block.MessageMetadata.push_back(currMessage.MessageMeta);
+                block.MessageSeqNos.push_back(GetSeqNoImpl(id));
+                for (const auto& [key, value] : currMessage.MessageMeta) {
+                    if (key == NWriteSessionGrpc::PARTITION_KEY_META_KEY) {
+                        NWriteSessionGrpc::AddPartitionKeySample(block.PartitionKeysSample, seenPartitionKeys, value);
+                    }
+                }
+            }
             if (CurrentBatch.Messages[i].Codec.has_value()) {
                 Y_ABORT_UNLESS(CurrentBatch.Messages.size() == 1);
                 block.CodecID = static_cast<ui32>(*currMessage.Codec);
@@ -1867,7 +1898,7 @@ bool TWriteSessionImpl::TxIsChanged(const Ydb::Topic::StreamWriteMessage_WriteRe
 {
     Y_ABORT_UNLESS(writeRequest);
 
-    if (!writeRequest->messages_size()) {
+    if (!HasWriteRequestData(*writeRequest)) {
         return false;
     }
 
@@ -1880,7 +1911,7 @@ bool TWriteSessionImpl::DeferredPublishIsChanged(const Ydb::Topic::StreamWriteMe
 {
     Y_ABORT_UNLESS(Lock.IsLocked());
 
-    if (!writeRequest.messages_size()) {
+    if (!HasWriteRequestData(writeRequest)) {
         return false;
     }
 
@@ -1897,7 +1928,7 @@ void TWriteSessionImpl::SendBatchBlock(
 {
     Y_ABORT_UNLESS(Lock.IsLocked());
     Y_ABORT_UNLESS(writeRequest);
-    Y_ABORT_UNLESS(block.MessageCount > 1);
+    Y_ABORT_UNLESS(block.MessageCount > 0);
 
     if (!BatchingSupported) {
         ThrowFatalError("Server does not support messages batching");
@@ -1913,33 +1944,22 @@ void TWriteSessionImpl::SendBatchBlock(
     }
 
     const auto& firstMessage = batchMessages.front();
-    if (writeRequest->messages_size() == 0) {
+    if (!HasWriteRequestData(*writeRequest)) {
         SetWriteContext(*writeRequest, firstMessage.WriteContext);
     }
-    auto* msgData = writeRequest->add_messages();
-
-    msgData->set_seq_no(static_cast<i64>(GetSeqNoImpl(batchMessages.back().Id)));
-    *msgData->mutable_created_at() =
+    auto* encodedBatch = writeRequest->add_encoded_batch();
+    encodedBatch->set_min_seq_no(static_cast<i64>(GetSeqNoImpl(firstMessage.Id)));
+    encodedBatch->set_max_seq_no(static_cast<i64>(GetSeqNoImpl(batchMessages.back().Id)));
+    encodedBatch->set_messages_count(static_cast<i64>(batchMessages.size()));
+    *encodedBatch->mutable_created_at() =
         ::google::protobuf::util::TimeUtil::MillisecondsToTimestamp(firstMessage.CreatedAt.MilliSeconds());
 
-    for (auto& [k, v] : firstMessage.MessageMeta) {
-        auto* pair = msgData->add_metadata_items();
-        pair->set_key(TStringType{k});
-        pair->set_value(TStringType{v});
-    }
-    for (size_t i = 1; i < batchMessages.size(); ++i) {
-        for (auto& [k, v] : batchMessages[i].MessageMeta) {
-            if (k != NGrpc::PARTITION_KEY_META_KEY) {
-                continue;
-            }
-            auto* pair = msgData->add_metadata_items();
-            pair->set_key(TStringType{k});
-            pair->set_value(TStringType{v});
-        }
+    for (const auto& key : block.PartitionKeysSample) {
+        encodedBatch->add_partition_keys_sample(TStringType{key});
     }
 
-    msgData->set_uncompressed_size(static_cast<i64>(block.OriginalSize));
-    msgData->set_data(block.Data.data(), block.Data.size());
+    encodedBatch->set_uncompressed_size(static_cast<i64>(block.OriginalSize));
+    encodedBatch->set_data(block.Data.data(), block.Data.size());
 
     for (auto& message : batchMessages) {
         SentOriginalMessages.emplace(std::move(message));
@@ -1958,7 +1978,7 @@ void TWriteSessionImpl::SendStandardBlock(
         Y_ABORT_UNLESS(!OriginalMessagesToSend.empty());
 
         auto& message = OriginalMessagesToSend.front();
-        if (writeRequest->messages_size() == 0) {
+        if (!HasWriteRequestData(*writeRequest)) {
             SetWriteContext(*writeRequest, message.WriteContext);
         }
         auto* msgData = writeRequest->add_messages();
@@ -2002,7 +2022,9 @@ void TWriteSessionImpl::SendImpl() {
         while (IsReadyToSendNextImpl()) {
             const auto& block = PackedMessagesToSend.top();
             Y_ABORT_UNLESS(block.Valid);
-            if (writeRequest->messages_size() > 0 && prevCodec != block.CodecID) {
+            const bool sendAsBatchBlock = IsBatchCodec(static_cast<ECodec>(block.CodecID));
+            if (HasWriteRequestData(*writeRequest) &&
+                (prevCodec != block.CodecID || (writeRequest->encoded_batch_size() > 0) != sendAsBatchBlock)) {
                 break;
             }
             if (TxIsChanged(writeRequest)) {
@@ -2020,8 +2042,6 @@ void TWriteSessionImpl::SendImpl() {
             prevCodec = block.CodecID;
             writeRequest->set_codec(static_cast<i32>(block.CodecID));
 
-            const bool sendAsBatchBlock = block.MessageCount > 1;
-
             if (sendAsBatchBlock) {
                 SendBatchBlock(block, writeRequest);
             } else {
@@ -2037,9 +2057,10 @@ void TWriteSessionImpl::SendImpl() {
         UpdateTokenIfNeededImpl();
         LOG_LAZY(DbDriverState->Log,
             TLOG_DEBUG,
-            LogPrefixImpl() << "Send " << writeRequest->messages_size() << " message(s) ("
+            LogPrefixImpl() << "Send " << writeRequest->messages_size() << " message(s) and "
+                << writeRequest->encoded_batch_size() << " encoded batch(es) ("
                 << OriginalMessagesToSend.size() << " left), first sequence number is "
-                << writeRequest->messages(0).seq_no()
+                << (writeRequest->encoded_batch_size() ? writeRequest->encoded_batch(0).min_seq_no() : writeRequest->messages(0).seq_no())
         );
         Processor->Write(std::move(clientMessage));
     }

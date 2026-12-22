@@ -157,13 +157,16 @@ bool TCommonUploadOps<TEvRequest, TEvResponse>::Execute(TDataShard* self, TTrans
         const bool fillsOrdinaryDefaults = upsertIfExists && !valueIds.empty()
             && AllOf(valueIds, [&](ui32 id) {
                 const auto* column = tableInfo.Columns.FindPtr(id);
-                return column && column->IsBuildInProgress && !column->IsStoredGenerated;
+                return column && column->IsBuildInProgress && !column->IsStoredGenerated && !column->BuildIndexId;
             });
         if (!fillsOrdinaryDefaults && AnyOf(tableInfo.Columns, [&](const auto& entry) {
             const auto& [id, column] = entry;
-            return column.IsStoredGenerated && (column.IsBuildInProgress || !IsIn(valueIds, id));
+            if (column.IsStoredExpression && column.IsBuildInProgress) {
+                return true;
+            }
+            return column.IsStoredGenerated && !IsIn(valueIds, id);
         })) {
-            // A raw upload does not evaluate generated expressions. Old imports may
+            // A raw upload does not evaluate column expressions. Old imports may
             // omit the schema version, so enforce this against the live table.
             SetError(NKikimrTxDataShard::TError::SCHEME_ERROR,
                 "Upload requires a ready table and values for all STORED generated columns");
@@ -198,17 +201,28 @@ bool TCommonUploadOps<TEvRequest, TEvResponse>::Execute(TDataShard* self, TTrans
 
     // Prepare (id, Type) vector for value columns
     TVector<NTable::TTag> tagsForSelect;
-    TVector<std::pair<ui32, NScheme::TTypeInfo>> valueCols;
+    struct TUploadColumn {
+        ui32 Id;
+        NScheme::TTypeInfo Type;
+        std::optional<size_t> ReadPosition;
+    };
+    TVector<TUploadColumn> valueCols;
     for (const auto& colId : record.GetRowScheme().GetValueColumnIds()) {
         auto* col = tableInfo.Columns.FindPtr(colId);
         if (!col) {
             SetError(NKikimrTxDataShard::TError::SCHEME_ERROR, Sprintf("Missing column with id=%" PRIu32, colId));
             return true;
         }
-        valueCols.emplace_back(colId, col->Type);
-        if (fillIfUnset) {
+        std::optional<size_t> readPosition;
+        // Literal DEFAULT backfills can include several columns. Preserve values
+        // computed by concurrent inserts or replaces into expression columns.
+        if (fillIfUnset || (upsertIfExists && record.GetDisableChangeCollection() && !writeToTableShadow
+            && col->IsBuildInProgress && col->IsStoredExpression))
+        {
+            readPosition = tagsForSelect.size();
             tagsForSelect.push_back(colId);
         }
+        valueCols.push_back({colId, col->Type, readPosition});
     }
 
     TVector<TRawTypeValue> key;
@@ -220,7 +234,7 @@ bool TCommonUploadOps<TEvRequest, TEvResponse>::Execute(TDataShard* self, TTrans
     bool pageFault = false;
     bool commitAdded = false;
     using EBlobPayloads = NTable::TRowState::EBlobPayloads;
-    NTable::TRowState rowState(tagsForSelect.size(), fillIfUnset ? EBlobPayloads::Skip : EBlobPayloads::Load);
+    NTable::TRowState rowState(tagsForSelect.size(), tagsForSelect.empty() ? EBlobPayloads::Load : EBlobPayloads::Skip);
 
     absl::flat_hash_set<ui64> volatileDependencies;
 
@@ -268,22 +282,25 @@ bool TCommonUploadOps<TEvRequest, TEvResponse>::Execute(TDataShard* self, TTrans
                 // in upsert if exists mode we must be sure that we insert only existing rows.
                 continue;
             }
-            if (fillIfUnset && rowState.GetCellOp(0) != NTable::ECellOp::Empty) {
-                // An explicit NULL counts as a value already written.
+        }
+
+        value.clear();
+        for (size_t i = 0; i < valueCols.size(); ++i) {
+            const auto& column = valueCols[i];
+            // An explicit NULL is an already written value.
+            if (column.ReadPosition && rowState.GetCellOp(*column.ReadPosition) != NTable::ECellOp::Empty) {
                 continue;
             }
+            value.emplace_back(column.Id, NTable::ECellOp::Set,
+                TRawTypeValue(valueCells.GetCells()[i].AsRef(), column.Type.GetTypeId()));
+        }
+        if (value.empty() && !tagsForSelect.empty()) {
+            continue;
         }
 
         if (auto error = CheckUploadValueSizeLimit(valueCells.GetCells())) {
             SetError(NKikimrTxDataShard::TError::BAD_ARGUMENT, error);
             return true;
-        }
-
-        value.clear();
-        size_t vi = 0;
-        for (const auto& vt : valueCols) {
-            value.emplace_back(NTable::TUpdateOp(vt.first, NTable::ECellOp::Set, TRawTypeValue(valueCells.GetCells()[vi].AsRef(), vt.second.GetTypeId())));
-            ++vi;
         }
 
         if (!writeToTableShadow) {

@@ -196,7 +196,7 @@ public:
         if (schemaGuard && Transaction.GetInternal() && op.HasLockTxId() && lockTxId == OperationId.GetTxId()) {
             const auto* buildId = context.SS->TxIdToIndexBuilds.FindPtr(lockTxId);
             const auto* build = buildId ? context.SS->IndexBuilds.FindPtr(*buildId) : nullptr;
-            if (!build || !(*build)->IsBuildGeneratedColumn() || (*build)->IsBroken
+            if (!build || !(*build)->HasColumnExpressions() || (*build)->IsBroken
                 || (*build)->State != TIndexBuildInfo::EState::Locking
                 || (*build)->LockTxId != lockTxId || (*build)->LockTxDone
                 || (*build)->TablePathId != pathId

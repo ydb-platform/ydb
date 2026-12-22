@@ -10,6 +10,7 @@
 #include <ydb/core/kqp/provider/yql_kikimr_provider.h>
 #include <ydb/core/scheme/scheme_type_info.h>
 #include <ydb/core/protos/generated_column.pb.h>
+#include <ydb/core/protos/index_builder.pb.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
 #include <ydb/core/tx/data_events/events.h>
 #include <ydb/core/tx/datashard/datashard.h>
@@ -2565,7 +2566,7 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
 
     Y_UNIT_TEST(WholeRowReferenceRejected) {
         TTestFixture fixture;
-        fixture.Rejects(DefaultExprDDL("v Int32 DEFAULT TableRow().other"), "TableRow requires data source");
+        fixture.Rejects(DefaultExprDDL("v Int32 DEFAULT TableRow().other"), "TableRow() only as a dependency");
         fixture.Rejects(DefaultExprDDL("v Int32 DEFAULT JoinTableRow().other"), "JoinTableRow requires data source");
     }
 
@@ -2817,20 +2818,137 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         )");
     }
 
-    Y_UNIT_TEST(AddColumnWithDefaultExprRejected) {
+    Y_UNIT_TEST(AddColumnWithDefaultExpr) {
         TTestFixture fixture;
         fixture.Exec(DefaultExprDDL("v Int32"));
-        fixture.Rejects(TStringBuilder()
-                << "ALTER TABLE TestTable ADD COLUMN w Uint64 DEFAULT " << DefaultExpr << ";",
-            "Column addition with a DEFAULT expression is not supported");
+        fixture.Exec("INSERT INTO TestTable (k) VALUES (1), (2);");
+        fixture.Exec(TStringBuilder() << "ALTER TABLE TestTable ADD COLUMN w Uint64 NOT NULL DEFAULT " << DefaultExpr << ";");
+        AssertFromExpression(fixture.ColumnDesc("/Root/TestTable", "w"), DefaultExpr);
+        fixture.Exec("INSERT INTO TestTable (k) VALUES (3);");
+        fixture.Exec("UPSERT INTO TestTable (k, w) VALUES (2, 99ul);");
+        fixture.Check("SELECT k, w FROM TestTable ORDER BY k;", "[[1;42u];[2;99u];[3;42u]]");
     }
 
-    Y_UNIT_TEST(AddColumnWithCoercibleDefaultExprRejected) {
+    Y_UNIT_TEST(AddColumnWithCoercibleDefaultExpr) {
         TTestFixture fixture;
         fixture.Exec(DefaultExprDDL("v Int32"));
-        fixture.Rejects(TStringBuilder()
-                << "ALTER TABLE TestTable ADD COLUMN w Int64 DEFAULT " << DefaultExpr << ";",
-            "Column addition with a DEFAULT expression is not supported");
+        fixture.Exec("INSERT INTO TestTable (k) VALUES (1);");
+        fixture.Exec(TStringBuilder() << "ALTER TABLE TestTable ADD COLUMN w Int64 DEFAULT " << DefaultExpr << ";");
+        AssertFromExpression(fixture.ColumnDesc("/Root/TestTable", "w"), DefaultExpr);
+        fixture.Exec("INSERT INTO TestTable (k) VALUES (2);");
+        fixture.Check("SELECT k, w FROM TestTable ORDER BY k;", "[[1;[42]];[2;[42]]]");
+    }
+
+    Y_UNIT_TEST(AddColumnEvaluatesDefaultOnceForExistingRows) {
+        TTestFixture fixture;
+        TScopedEpochRandomProvider random;
+        fixture.Exec("CREATE TABLE TestTable (k Int32 NOT NULL, PRIMARY KEY (k)) WITH (PARTITION_AT_KEYS = (2));");
+        fixture.Exec("INSERT INTO TestTable (k) VALUES (1), (2), (3);");
+
+        random.SetEpoch(1);
+        fixture.Exec(R"(ALTER TABLE TestTable
+            ADD COLUMN r Uint64 NOT NULL DEFAULT RandomNumber(1),
+            ADD COLUMN fixed_value Uint64 DEFAULT ListLength(AsList(1, 2, 3));)");
+        AssertFromExpression(fixture.ColumnDesc("/Root/TestTable", "r"), "RandomNumber(1)");
+        AssertFromExpression(fixture.ColumnDesc("/Root/TestTable", "fixed_value"), "ListLength(AsList(1, 2, 3))");
+        fixture.Check("SELECT COUNT(DISTINCT r), COUNT_IF((r >> 60) == 1ul) FROM TestTable;", "[[1u;3u]]");
+        fixture.Check("SELECT k, fixed_value FROM TestTable ORDER BY k;", "[[1;[3u]];[2;[3u]];[3;[3u]]]");
+
+        random.SetEpoch(2);
+        fixture.Exec("INSERT INTO TestTable (k) VALUES (4);");
+        fixture.Check("SELECT r >> 60, fixed_value FROM TestTable WHERE k = 4;", "[[2u;[3u]]]");
+    }
+
+    Y_UNIT_TEST(AddColumnBackfillsTableRowDefaultPerRow) {
+        TTestFixture fixture;
+        fixture.Exec(DefaultExprDDL(TStringBuilder() << "v Uint64 DEFAULT " << DefaultExpr));
+        fixture.Exec("INSERT INTO TestTable (k) VALUES (1), (2), (3);");
+        fixture.Exec("ALTER TABLE TestTable ADD COLUMN r Uint64 NOT NULL DEFAULT RandomNumber(TableRow());");
+        AssertFromExpression(fixture.ColumnDesc("/Root/TestTable", "r"), "RandomNumber(TableRow())");
+        UNIT_ASSERT_VALUES_EQUAL(fixture.QueryUint64("SELECT COUNT(DISTINCT r) FROM TestTable;"), 3u);
+
+        fixture.Exec("INSERT INTO TestTable (k) VALUES (4), (5), (6);");
+        UNIT_ASSERT_VALUES_EQUAL(fixture.QueryUint64("SELECT COUNT(DISTINCT r) FROM TestTable WHERE k >= 4;"), 3u);
+        fixture.Check("SELECT v FROM TestTable WHERE k = 6;", "[[[42u]]]");
+        fixture.Exec("UPDATE TestTable SET r = 99ul WHERE k = 1;");
+        fixture.Check("SELECT r FROM TestTable WHERE k = 1;", "[[99u]]");
+
+        const auto ddl = fixture.ShowCreateTable("/Root/TestTable");
+        fixture.Exec("DROP TABLE TestTable;");
+        fixture.Exec(ddl);
+        AssertFromExpression(fixture.ColumnDesc("/Root/TestTable", "r"), "RandomNumber(TableRow())");
+        fixture.Exec("INSERT INTO TestTable (k) VALUES (1), (2);");
+        UNIT_ASSERT_VALUES_EQUAL(fixture.QueryUint64("SELECT COUNT(DISTINCT r) FROM TestTable;"), 2u);
+    }
+
+    Y_UNIT_TEST(AddColumnDefaultBackfillPreservesConcurrentReplace) {
+        TTestFixture fixture(TKikimrSettings(DefaultExprAppConfig()).SetWithSampleTables(false).SetUseRealThreads(false));
+        TScopedEpochRandomProvider random;
+        fixture.Exec(DefaultExprDDL("v Int32"));
+        fixture.Exec("INSERT INTO TestTable (k) VALUES (1), (2);");
+
+        auto& kikimr = fixture.Runner();
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        auto client = kikimr.GetQueryClient();
+        NActors::TBlockEvents<TEvDataShard::TEvBuildIndexCreateRequest> backfill(runtime);
+        Y_DEFER { backfill.Stop().Unblock(); };
+        random.SetEpoch(1);
+        auto build = kikimr.RunInThreadPool([&] {
+            return client.ExecuteQuery("ALTER TABLE TestTable ADD COLUMN r Uint64 NOT NULL DEFAULT RandomNumber(1);",
+                TTxControl::NoTx());
+        });
+
+        runtime.WaitFor("literal backfill request", [&] { return !backfill.empty(); });
+        const auto& request = backfill.front()->Get()->Record;
+        UNIT_ASSERT(request.HasSnapshotStep());
+        const auto& column = request.GetColumnBuildSettings().Getcolumn(0);
+        UNIT_ASSERT(column.default_from_literal().has_value());
+        UNIT_ASSERT(!column.HasGeneratedProgram());
+        random.SetEpoch(2);
+        fixture.Exec("REPLACE INTO TestTable (k) VALUES (1);");
+        fixture.Exec("UPSERT INTO TestTable (k) VALUES (3);");
+
+        backfill.Stop().Unblock();
+        const auto result = runtime.WaitFuture(build);
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        fixture.Check("SELECT k, r >> 60 FROM TestTable ORDER BY k;", "[[1;2u];[2;1u];[3;2u]]");
+    }
+
+    Y_UNIT_TEST(AddColumnTableRowDefaultPreservesSqlAndScope) {
+        TTestFixture fixture;
+        fixture.Exec(DefaultExprDDL("v Int32"));
+        fixture.Exec("INSERT INTO TestTable (k) VALUES (1), (2);");
+
+        const TString expression = "RandomNumber(`TaBlE_Row` /* row dependency */ ())";
+        fixture.Exec(TStringBuilder() << "ALTER TABLE TestTable ADD COLUMN r Uint64 DEFAULT " << expression << ";");
+        AssertFromExpression(fixture.ColumnDesc("/Root/TestTable", "r"), expression);
+        UNIT_ASSERT_VALUES_EQUAL(fixture.QueryUint64("SELECT COUNT(DISTINCT r) FROM TestTable;"), 2u);
+
+        fixture.Rejects("SELECT TableRow() AS `default`;", "TableRow requires data source");
+        fixture.Rejects("ALTER TABLE TestTable ADD COLUMN invalid Uint64 DEFAULT RandomNumber(TableRow(1));",
+            "TableRow requires");
+    }
+
+    Y_UNIT_TEST(AddColumnBackfillsNullableDefault) {
+        TTestFixture fixture;
+        fixture.Exec(DefaultExprDDL("v Int32"));
+        fixture.Exec("INSERT INTO TestTable (k) VALUES (1), (2);");
+        fixture.Exec("ALTER TABLE TestTable ADD COLUMN w Uint64 DEFAULT IF(RandomNumber(1) * 0ul == 0ul, NULL, 42ul);");
+        fixture.Check("SELECT k, w FROM TestTable ORDER BY k;", "[[1;#];[2;#]]");
+    }
+
+    Y_UNIT_TEST(AddColumnRejectsDefaultUsingTableRowAsValue) {
+        TTestFixture fixture;
+        fixture.Exec(DefaultExprDDL("v Int32"));
+        fixture.Rejects("ALTER TABLE TestTable ADD COLUMN w Utf8 DEFAULT CAST(TableRow() AS Utf8);",
+            "TableRow() only as a dependency");
+    }
+
+    Y_UNIT_TEST(AddColumnRejectsNullableDefaultForNotNull) {
+        TTestFixture fixture;
+        fixture.Exec(DefaultExprDDL("v Int32"));
+        fixture.Rejects("ALTER TABLE TestTable ADD COLUMN w Uint64 NOT NULL DEFAULT IF(RandomNumber(1) * 0ul == 0ul, NULL, 42ul);",
+            "nullable");
     }
 
     Y_UNIT_TEST(AddColumnWithDefaultLiteralAccepted) {

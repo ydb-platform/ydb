@@ -362,8 +362,8 @@ IGraphTransformer::TStatus CoerceColumnLambdaToColumnType(TExprNode::TPtr& lambd
     return IGraphTransformer::TStatus::Ok;
 }
 
-TString CompileGeneratedRowProgram(const TExprNode::TPtr& lambda, TExprContext& ctx,
-    TTypeAnnotationContext& typeCtx, TKikimrSessionContext& sessionCtx)
+TString CompileColumnRowProgram(const TExprNode::TPtr& lambda, TExprContext& ctx,
+    TTypeAnnotationContext& typeCtx, TKikimrSessionContext& sessionCtx, const TPeepholeSettings& settings = {})
 {
     const auto langVersion = sessionCtx.Config().GetDefaultLangVer();
     const auto pos = lambda->Pos();
@@ -375,7 +375,7 @@ TString CompileGeneratedRowProgram(const TExprNode::TPtr& lambda, TExprContext& 
 
     TExprNode::TPtr optimized;
     bool hasNonDeterministicFunctions = false;
-    const auto status = PeepHoleOptimizeNode(closure.Ptr(), optimized, ctx, typeCtx, nullptr, hasNonDeterministicFunctions);
+    const auto status = PeepHoleOptimizeNode(closure.Ptr(), optimized, ctx, typeCtx, nullptr, hasNonDeterministicFunctions, settings);
     if (status != IGraphTransformer::TStatus::Ok) {
         return {};
     }
@@ -400,9 +400,9 @@ TString CompileGeneratedRowProgram(const TExprNode::TPtr& lambda, TExprContext& 
         const auto result = MkqlBuildLambda(optimizedLambda.Ref(), buildContext, {row});
         return NKikimr::NGeneratedColumns::SerializeRowProgram(row, result, env, langVersion);
     } catch (const NKikimr::TMemoryLimitExceededException&) {
-        ctx.AddError(TIssue(ctx.GetPosition(pos), "Memory limit exceeded while compiling generated column"));
+        ctx.AddError(TIssue(ctx.GetPosition(pos), "Memory limit exceeded while compiling column backfill"));
     } catch (const std::exception& error) {
-        ctx.AddError(TIssue(ctx.GetPosition(pos), TStringBuilder() << "Failed to compile generated column: " << error.what()));
+        ctx.AddError(TIssue(ctx.GetPosition(pos), TStringBuilder() << "Failed to compile column backfill: " << error.what()));
     }
     return {};
 }
@@ -898,12 +898,12 @@ namespace {
         }
 
         for (const auto& item : constraintList.Cast()) {
-            if (item.Name().Value() != "defaultSource" || !item.Value().IsValid()) {
+            if (item.Name() != "defaultSource" || !item.Value().IsValid()) {
                 continue;
             }
 
             const TExprNode& source = item.Value().Cast().Ref();
-            if (source.ChildrenSize() == 2 && source.Child(0)->IsAtom() && source.Child(1)->IsAtom()) {
+            if (source.ChildrenSize() >= 2 && source.Child(0)->IsAtom() && source.Child(1)->IsAtom()) {
                 return &source;
             }
         }
@@ -1065,6 +1065,14 @@ namespace {
         return IGraphTransformer::TStatus::Ok;
     }
 
+    void SetWritableDefaultExpression(TKikimrColumnMetadata& column, TStringBuf expression) {
+        column.DefaultExpression = TDefaultExpressionColumnInfo{};
+        column.DefaultExpression->ExprText = TString(expression);
+        column.DefaultExpression->Stored = true;
+        column.DefaultExpression->Writable = true;
+        column.SetDefaultFromExpression();
+    }
+
     bool ParseConstraintNode(TExprContext& ctx, const TTypeAnnotationContext& typeCtx, TKikimrColumnMetadata& columnMeta, const TExprList& columnTuple,
         TCoNameValueTuple constraint, bool& needEval, const TExprNode* defaultSource, bool isAddColumn = false)
     {
@@ -1119,18 +1127,20 @@ namespace {
                     return false;
                 }
             } else {
-                if (isAddColumn) {
-                    ctx.AddError(TIssue(ctx.GetPosition(constraint.Pos()),
-                        "Column addition with a DEFAULT expression is not supported"));
-                    return false;
-                }
-                columnMeta.DefaultExpression = TDefaultExpressionColumnInfo{};
-                columnMeta.DefaultExpression->ExprText = TString(defaultSource->Child(1)->Content());
-                columnMeta.DefaultExpression->Stored = true;
-                columnMeta.DefaultExpression->Writable = true;
-                columnMeta.SetDefaultFromExpression();
+                SetWritableDefaultExpression(columnMeta, defaultSource->Child(1)->Content());
             }
 
+        } else if (constraint.Name() == "defaultForRow") {
+            if (!defaultSource) {
+                ctx.AddError(TIssue(ctx.GetPosition(constraint.Pos()), "DEFAULT expressions are disabled"));
+                return false;
+            }
+            if (columnMeta.IsDefaultKindDefined()) {
+                ctx.AddError(TIssue(ctx.GetPosition(constraint.Pos()),
+                    "DEFAULT with TableRow() cannot be combined with another DEFAULT"));
+                return false;
+            }
+            SetWritableDefaultExpression(columnMeta, defaultSource->Child(1)->Content());
         } else if (constraint.Name().Value() == "serial") {
             if (isAddColumn) {
                 ctx.AddError(TIssue(ctx.GetPosition(constraint.Pos()),
@@ -1398,7 +1408,7 @@ private:
             }
 
             if (info.IsDefaultKindDefined() && !(info.IsDefaultFromExpression() && info.DefaultExpression->IsGenerated())) {
-                if (op == TYdbOperation::Upsert && !info.IsBuildInProgress) {
+                if (op == TYdbOperation::Upsert && (!info.IsBuildInProgress || info.IsDefaultFromExpression())) {
                     generateColumnsIfInsertColumnsSet.emplace(name);
                 }
 
@@ -2596,6 +2606,73 @@ private:
         return TStatus::Ok;
     }
 
+    TStatus AnnotateDefaultColumnBuild(TKiAlterTable node, size_t columnCount, const TKikimrTableDescription& table,
+        const TExprList& columnTuple, const TKikimrColumnMetadata& column, const TTypeAnnotationNode& targetType,
+        TExprContext& ctx)
+    {
+        const auto pos = ctx.GetPosition(columnTuple.Pos());
+        const auto& config = SessionCtx->Config();
+        if (!CheckDefaultExpressionEnabled(config, columnTuple.Pos(), column.Name, ctx)) {
+            return TStatus::Error;
+        }
+        if (table.Metadata->IsOlap() || table.Metadata->StoreType == EStoreType::Column
+            || table.Metadata->TableType == ETableType::ExternalTable)
+        {
+            ctx.AddError(TIssue(pos, "ADD COLUMN with a DEFAULT expression is supported only for row tables"));
+            return TStatus::Error;
+        }
+        if (SessionCtx->Query().TranslationSettings.AnsiLexer) {
+            ctx.AddError(TIssue(pos, "ANSI lexer is not supported in ADD COLUMN DEFAULT expressions"));
+            return TStatus::Error;
+        }
+        const auto* source = FindDefaultSourceConstraint(columnTuple);
+        YQL_ENSURE(source);
+        if (!CheckDefaultExpressionPragmas(source->Head().Content(), SessionCtx->Query().TranslationSettings,
+            columnTuple.Pos(), ctx))
+        {
+            return TStatus::Error;
+        }
+
+        const auto& expression = *column.DefaultExpression;
+        const auto sql = MakeColumnExpressionSql(EKikimrQueryType::Query, table.Metadata->Cluster, config, ctx, Types.Modules);
+        auto lambda = CompileTypedDefaultColumn(expression.ExprText, expression.ExprTextVersion, column.Name,
+            targetType, ctx, sql, Types, config.FeatureFlags.GetDisablePgCompatibility());
+        if (!lambda) {
+            return TStatus::Error;
+        }
+        const auto* row = &lambda->Head().Head();
+        const bool usesRow = !!FindNode(lambda->TailPtr(), [row](const TExprNode::TPtr& expr) { return expr.Get() == row; });
+        if (usesRow && (node.Actions().Size() != 1 || columnCount != 1)) {
+            ctx.AddError(TIssue(pos, "ADD COLUMN with a row-dependent DEFAULT cannot be combined with other ALTER TABLE actions"));
+            return TStatus::Error;
+        }
+        if (usesRow && targetType.GetKind() == ETypeAnnotationKind::Pg) {
+            ctx.AddError(TIssue(pos, "PostgreSQL types are not supported for row-dependent DEFAULT backfills"));
+            return TStatus::Error;
+        }
+
+        const auto program = CompileColumnRowProgram(lambda, ctx, Types, *SessionCtx,
+            TPeepholeSettings{.WithNonDeterministicRules = false});
+        if (program.empty()) {
+            return TStatus::Error;
+        }
+
+        const auto constraints = columnTuple.Item(2).Cast<TCoNameValueTuple>().Value().Cast<TCoNameValueTupleList>();
+        for (auto constraint : constraints) {
+            if (constraint.Value().Raw() != source) {
+                continue;
+            }
+            auto value = ctx.NewList(source->Pos(), {source->HeadPtr(), source->ChildPtr(1),
+                ctx.NewAtom(source->Pos(), program), ctx.NewAtom(source->Pos(), usesRow ? "row" : "once")});
+            if (!InstantAnnotateTypes(value, ctx, false, Types)) {
+                return TStatus::Error;
+            }
+            constraint.Ptr()->ChildRef(TCoNameValueTuple::idx_Value) = std::move(value);
+            return TStatus::Ok;
+        }
+        YQL_ENSURE(false, "Missing DEFAULT source constraint");
+    }
+
     TStatus ValidateAddGeneratedColumn(TKiAlterTable node, size_t columnCount, const TKikimrTableDescription& table,
         const TExprList& columnTuple, TKikimrColumnMetadata& column, TExprContext& ctx)
     {
@@ -2652,7 +2729,7 @@ private:
         {
             return TStatus::Error;
         }
-        program = CompileGeneratedRowProgram(lambda, ctx, Types, *SessionCtx);
+        program = CompileColumnRowProgram(lambda, ctx, Types, *SessionCtx);
         return program.empty() ? TStatus::Error : TStatus::Ok;
     }
 
@@ -2754,11 +2831,33 @@ private:
                     TKikimrColumnMetadata columnMeta;
                     columnMeta.Name = name;
                     if (columnTuple.Size() > 2) {
-                        const auto& columnConstraints = columnTuple.Item(2).Cast<TCoNameValueTuple>();
-                        const auto* defaultSource = SessionCtx->Config().FeatureFlags.GetEnableDefaultFromExpression()
-                            ? FindDefaultSourceConstraint(columnTuple)
-                            : nullptr;
-                        for(const auto& constraint: columnConstraints.Value().Cast<TCoNameValueTupleList>()) {
+                        const auto constraints = columnTuple.Item(2).Cast<TCoNameValueTuple>().Value().Cast<TCoNameValueTupleList>();
+                        const TExprNode* defaultSource = nullptr;
+                        for (auto constraint : constraints) {
+                            if (constraint.Name() != "defaultSource") {
+                                continue;
+                            }
+                            const auto* source = constraint.Value().Raw();
+                            if (defaultSource || !source || !source->IsList() || source->ChildrenSize() < 2
+                                || !source->Child(0)->IsAtom() || !source->Child(1)->IsAtom())
+                            {
+                                ctx.AddError(TIssue(ctx.GetPosition(constraint.Pos()), "Invalid DEFAULT expression source"));
+                                return TStatus::Error;
+                            }
+                            // Only the program compiled below belongs in the build request.
+                            if (source->ChildrenSize() > 2) {
+                                auto rawSource = ctx.NewList(source->Pos(), {source->HeadPtr(), source->ChildPtr(1)});
+                                if (!InstantAnnotateTypes(rawSource, ctx, false, Types)) {
+                                    return TStatus::Error;
+                                }
+                                constraint.Ptr()->ChildRef(TCoNameValueTuple::idx_Value) = std::move(rawSource);
+                            }
+                            defaultSource = constraint.Value().Raw();
+                        }
+                        if (!SessionCtx->Config().FeatureFlags.GetEnableDefaultFromExpression()) {
+                            defaultSource = nullptr;
+                        }
+                        for (const auto& constraint : constraints) {
                             bool needEval = false;
                             if (!ParseConstraintNode(ctx, Types, columnMeta, columnTuple, constraint, needEval, defaultSource,
                                     /* isAddColumn */ true))
@@ -2780,6 +2879,13 @@ private:
                         return TStatus::Error;
                     }
 
+                    if (columnMeta.IsDefaultFromExpression() && columnMeta.DefaultExpression->Writable) {
+                        const auto& targetType = columnMeta.NotNull ? *actualType : *columnType->Cast<TTypeExprType>()->GetType();
+                        const auto status = AnnotateDefaultColumnBuild(node, listNode.Size(), *table, columnTuple, columnMeta, targetType, ctx);
+                        if (status != TStatus::Ok) {
+                            return status;
+                        }
+                    }
                     if (columnMeta.IsDefaultFromExpression() && columnMeta.DefaultExpression->IsGenerated()) {
                         if (columnMeta.DefaultExpression->Stored) {
                             const auto status = ValidateAddGeneratedColumn(node, listNode.Size(), *table, columnTuple, columnMeta, ctx);

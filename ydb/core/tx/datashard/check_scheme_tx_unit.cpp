@@ -924,7 +924,7 @@ bool TCheckSchemeTxUnit::CheckGeneratedBuildIdentity(TActiveTransaction *activeT
             && !finalize.GetOutcome().HasApply() && !finalize.GetOutcome().HasCancel();
     // Cancellation can finalize after the hidden column is dropped.
     const bool validColumn = starting
-        ? column && column->IsStoredGenerated && column->IsBuildInProgress
+        ? column && column->IsStoredExpression && column->IsBuildInProgress
             && (!column->BuildIndexId || column->BuildIndexId == buildId)
         : (column ? column->MatchesActiveBuild(buildId)
             : !finalize.GetOutcome().HasApplyColumn() && table && !AnyOf(table->Columns, [&](const auto& entry) {

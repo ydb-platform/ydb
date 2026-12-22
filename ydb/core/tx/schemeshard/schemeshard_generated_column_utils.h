@@ -21,7 +21,7 @@ inline void FillDataShardColumnDefault(const TTableInfo::TColumn& column, NKikim
     } else if (column.DefaultKind == ETableColumnDefaultKind::FromExpression) {
         NKikimrSchemeOp::TDefaultExpressionColumnDescription expression;
         Y_ENSURE(expression.ParseFromString(column.DefaultValue));
-        if (expression.GetStored() && !expression.GetWritable()) {
+        if (expression.GetStored() && (!expression.GetWritable() || column.IsBuildInProgress)) {
             descr.MutableDefaultFromExpression()->Swap(&expression);
         }
     }

@@ -338,6 +338,7 @@ struct TUserTable : public TThrRefBase {
         bool SetNotNullInProgress = false;
         bool IsBuildInProgress = false;
         bool IsStoredGenerated = false;
+        bool IsStoredExpression = false;
         ui64 BuildIndexId = 0;
         // Set when the column default is a sequence: the path as written in the DDL
         // (possibly relative to the table). The data shard resolves it against its own

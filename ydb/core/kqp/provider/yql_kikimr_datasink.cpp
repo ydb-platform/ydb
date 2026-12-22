@@ -2,6 +2,7 @@
 
 #include <ydb/core/kqp/common/kqp_yql.h>
 #include <ydb/core/kqp/provider/yql_kikimr_settings.h>
+#include <ydb/core/kqp/sql/translator.h>
 #include <ydb/library/yql/dq/type_ann/dq_type_ann.h>
 #include <ydb/services/metadata/optimization/abstract.h>
 
@@ -875,6 +876,14 @@ public:
                 }
 
                 auto& value = constraint.Ptr()->ChildRef(TCoNameValueTuple::idx_Value);
+                if (FindNode(value, [](const TExprNode::TPtr& node) {
+                    return node->IsCallable(NKqp::DefaultTableRowCallable);
+                })) {
+                    // The column compiler will validate and compile the original SQL.
+                    constraint.Ptr()->ChildRef(0) = ctx.NewAtom(constraint.Pos(), "defaultForRow");
+                    value = ctx.NewAtom(value->Pos(), "");
+                    continue;
+                }
                 if (IsEvaluatedDefaultNode(value)) {
                     continue;
                 }

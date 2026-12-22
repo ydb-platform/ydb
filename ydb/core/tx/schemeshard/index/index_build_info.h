@@ -216,7 +216,7 @@ struct TIndexBuildInfo: public TSimpleRefCount<TIndexBuildInfo> {
                 setting->mutable_default_from_literal()->CopyFrom(DefaultFromLiteral);
             }
 
-            if (DefaultFromExpression) {
+            if (DefaultFromExpression && !DefaultFromLiteral.has_value()) {
                 *setting->mutable_default_from_expression() = *DefaultFromExpression;
             }
 
@@ -1001,8 +1001,15 @@ public:
         return BuildKind == EBuildKind::BuildColumns;
     }
 
+    bool HasColumnExpressions() const {
+        return IsBuildColumns() && AnyOf(BuildColumns, [](const auto& column) {
+            return column.DefaultFromExpression.Defined();
+        });
+    }
+
     bool IsBuildGeneratedColumn() const {
-        return IsBuildColumns() && BuildColumns.size() == 1 && BuildColumns.front().DefaultFromExpression;
+        return IsBuildColumns() && BuildColumns.size() == 1 && BuildColumns.front().DefaultFromExpression
+            && !BuildColumns.front().DefaultFromLiteral.has_value();
     }
 
     bool HasFromSequenceBuildColumn() const {

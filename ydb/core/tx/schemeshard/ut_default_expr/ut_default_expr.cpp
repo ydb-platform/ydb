@@ -668,7 +668,9 @@ Y_UNIT_TEST_SUITE(TSchemeShardDefaultExprTest) {
             for (const bool featureEnabled : {true, false}) {
                 runtime.GetAppData().FeatureFlags.SetEnableDefaultFromExpression(featureEnabled);
                 TestAlterTable(runtime, ++txId, "/MyRoot", schema.DebugString(),
-                    {{NKikimrScheme::StatusInvalidParameter, "Adding a column with a DEFAULT expression is not supported"}});
+                    {{NKikimrScheme::StatusInvalidParameter, featureEnabled
+                        ? "Adding a column with a DEFAULT expression requires a column build operation"
+                        : "DEFAULT expressions are disabled"}});
                 UNIT_ASSERT(!FindColumn(DescribePath(runtime, "/MyRoot/Table"), "ts"));
                 UNIT_ASSERT_VALUES_EQUAL(CountRows(runtime, "/MyRoot/Table"), 1u);
             }

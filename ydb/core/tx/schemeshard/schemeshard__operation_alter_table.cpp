@@ -66,10 +66,10 @@ bool CheckAllowedFields(const TMessage& message, THashSet<TString>&& allowedFiel
     return true;
 }
 
-bool MatchesGeneratedColumnBuild(const TTxTransaction& tx, TOperationId operationId, TPathId pathId, const TSchemeShard& ss) {
+bool MatchesExpressionColumnBuild(const TTxTransaction& tx, TOperationId operationId, TPathId pathId, const TSchemeShard& ss) {
     const auto& alter = tx.GetAlterTable();
     if (!tx.GetInternal() || tx.GetOperationType() != NKikimrSchemeOp::ESchemeOpAlterTable
-        || operationId.GetSubTxId() != FirstSubTxId || alter.ColumnsSize() != 1
+        || operationId.GetSubTxId() != FirstSubTxId
         || !CheckAllowedFields(alter, {"Name", "PathId", "Id_Deprecated", "Columns"}))
     {
         return false;
@@ -83,16 +83,23 @@ bool MatchesGeneratedColumnBuild(const TTxTransaction& tx, TOperationId operatio
     }
 
     const auto& info = **build;
-    if (!info.IsBuildGeneratedColumn() || info.IsBroken || info.TablePathId != pathId
+    if (!info.IsBuildColumns() || info.IsBroken || info.TablePathId != pathId
+        || info.BuildColumns.size() != alter.ColumnsSize()
         || info.State != TIndexBuildInfo::EState::AlterMainTable || info.AlterMainTableTxId != txId
         || info.AlterMainTableTxDone || !info.LockTxId || tx.GetLockGuard().GetOwnerTxId() != ui64(info.LockTxId))
     {
         return false;
     }
 
-    NKikimrSchemeOp::TColumnDescription expected;
-    return info.BuildColumns.front().FillAlterColumnDescription(expected)
-        && google::protobuf::util::MessageDifferencer::Equals(alter.GetColumns(0), expected);
+    for (size_t i = 0; i < info.BuildColumns.size(); ++i) {
+        NKikimrSchemeOp::TColumnDescription expected;
+        if (!info.BuildColumns[i].FillAlterColumnDescription(expected)
+            || !google::protobuf::util::MessageDifferencer::Equals(alter.GetColumns(i), expected))
+        {
+            return false;
+        }
+    }
+    return true;
 }
 
 TString CheckCdcActivation(const TTxTransaction& tx, const TPath& tablePath, TOperationContext& context) {
@@ -238,7 +245,7 @@ bool CheckIndexNotNullConstraints(const NKikimrSchemeOp::TTableDescription& alte
 TTableInfo::TAlterDataPtr ParseParams(const TPath& path, TTableInfo::TPtr table, const NKikimrSchemeOp::TTableDescription& alter,
                                       const bool shadowDataAllowed, const THashSet<TString>& localSequences,
                                       TString& errStr, NKikimrScheme::EStatus& status, TOperationContext& context,
-                                      bool isInternal, bool isGeneratedColumnBuild) {
+                                      bool isInternal, bool isExpressionColumnBuild) {
     const TAppData* appData = AppData(context.Ctx);
 
     if (!path.IsCommonSensePath()) {
@@ -342,7 +349,7 @@ TTableInfo::TAlterDataPtr ParseParams(const TPath& path, TTableInfo::TPtr table,
     for (auto& col : *copyAlter.MutableColumns()) {
         const bool hasLiteralDefault = col.HasDefaultFromLiteral();
         const bool hasSequenceDefault = col.HasDefaultFromSequence();
-        const bool hasDefault = hasLiteralDefault || hasSequenceDefault || isGeneratedColumnBuild;
+        const bool hasDefault = hasLiteralDefault || hasSequenceDefault || (isExpressionColumnBuild && col.HasDefaultFromExpression());
         if (hasLiteralDefault && !context.SS->EnableAddColumsWithDefaults) {
             errStr = Sprintf("Adding columns with defaults is disabled");
             status = NKikimrScheme::StatusInvalidParameter;
@@ -445,7 +452,7 @@ TTableInfo::TAlterDataPtr ParseParams(const TPath& path, TTableInfo::TPtr table,
         .EnableParameterizedDecimal = AppData()->FeatureFlags.GetEnableParameterizedDecimal(),
         .EnableDetailedMetrics = AppData()->FeatureFlags.GetEnableDataShardDetailedMetrics(),
         .EnableColumnStatistics = AppData()->FeatureFlags.GetEnableColumnStatistics(),
-        .EnableGeneratedStored = isGeneratedColumnBuild || AppData()->FeatureFlags.GetEnableGeneratedStored(),
+        .EnableGeneratedStored = isExpressionColumnBuild || AppData()->FeatureFlags.GetEnableGeneratedStored(),
         .EnableGeneratedVirtual = AppData()->FeatureFlags.GetEnableGeneratedVirtual(),
         .EnableDataTiering = AppData()->FeatureFlags.GetEnableDataTiering(),
         .EnableDefaultFromExpression = AppData()->FeatureFlags.GetEnableDefaultFromExpression(),
@@ -911,12 +918,17 @@ public:
             return result;
         }
 
-        const bool isGeneratedColumnBuild = AnyOf(alter.GetColumns(), [](const auto& column) {
+        const bool isExpressionColumnBuild = AnyOf(alter.GetColumns(), [](const auto& column) {
             return column.GetIsBuildInProgress() && column.HasDefaultFromExpression()
-                && column.GetDefaultFromExpression().GetStored() && !column.GetDefaultFromExpression().GetWritable();
+                && column.GetDefaultFromExpression().GetStored();
         });
-        if (isGeneratedColumnBuild && !MatchesGeneratedColumnBuild(Transaction, OperationId, path.Base()->PathId, *context.SS)) {
-            result->SetError(NKikimrScheme::StatusInvalidParameter, "Adding a STORED GENERATED column requires a column build operation");
+        if (isExpressionColumnBuild && !MatchesExpressionColumnBuild(Transaction, OperationId, path.Base()->PathId, *context.SS)) {
+            const bool generated = AnyOf(alter.GetColumns(), [](const auto& column) {
+                return column.HasDefaultFromExpression() && !column.GetDefaultFromExpression().GetWritable();
+            });
+            result->SetError(NKikimrScheme::StatusInvalidParameter, generated
+                ? "Adding a STORED GENERATED column requires a column build operation"
+                : "Adding a column with a DEFAULT expression requires a column build operation");
             return result;
         }
 
@@ -1019,7 +1031,7 @@ public:
         NKikimrScheme::EStatus status;
         TTableInfo::TAlterDataPtr alterData = ParseParams(
             path, table, alter, IsShadowDataAllowed(), localSequences, errStr, status, context,
-            /*isInternal=*/ Transaction.GetInternal(), isGeneratedColumnBuild);
+            /*isInternal=*/ Transaction.GetInternal(), isExpressionColumnBuild);
         if (!alterData) {
             result->SetError(status, errStr);
             return result;

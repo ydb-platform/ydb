@@ -30,6 +30,8 @@ message TColumnBuildSetting {
     optional uint32 ColumnId = 8;
     // MiniKQL program supplied by KQP and used only during the generated-column build.
     optional bytes GeneratedProgram = 9;
+    // KQP evaluates the program once before submitting a literal backfill to SchemeShard.
+    optional bool EvaluateDefaultOnce = 10;
 }
 
 message TColumnBuildSettings {

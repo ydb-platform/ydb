@@ -38,7 +38,7 @@ bool ValidateColumnBuildAlter(const TModifyScheme& modifyScheme,
     bool hasGeneratedColumn = false;
     for (const auto& column : buildSettings.column()) {
         columnsToBuild.insert(column.GetColumnName());
-        hasGeneratedColumn |= column.has_default_from_expression();
+        hasGeneratedColumn |= column.has_default_from_expression() && !column.GetEvaluateDefaultOnce();
     }
     for (const auto& column : modifyScheme.GetAlterTable().GetColumns()) {
         // Also reject repeated descriptors rather than silently ignoring them.

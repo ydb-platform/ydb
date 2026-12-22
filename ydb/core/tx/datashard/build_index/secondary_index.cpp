@@ -539,6 +539,7 @@ class TGeneratedColumnScan final
     NGeneratedColumns::TRowColumn OutputSchema;
     TVector<TInputColumn> InputColumns;
     TVector<TCell> InputCells;
+    std::optional<size_t> DefaultColumnPosition;
     std::unique_ptr<NGeneratedColumns::IRowProgram> Program;
 
 public:
@@ -590,6 +591,10 @@ public:
                 ScanTags.push_back(*id);
             }
         }
+        if (column.default_from_expression().GetWritable()) {
+            DefaultColumnPosition = ScanTags.size();
+            ScanTags.push_back(ColumnBuild->ColumnId);
+        }
         UploadColumnsTypes = BuildTypes(tableInfo, columnBuildSettings);
         Bytecode = column.GetGeneratedProgram();
     }
@@ -632,6 +637,10 @@ private:
     }
 
     EScan Feed(TArrayRef<const TCell> key, const TRow& row) final {
+        // A replay must not re-evaluate a volatile default for a row already filled.
+        if (DefaultColumnPosition && row.GetCellOp(*DefaultColumnPosition) != NTable::ECellOp::Empty) {
+            return EScan::Feed;
+        }
         const auto cells = *row;
         const auto inputLimit = Config.GetMaxInputRowBytes();
         const auto keyBytes = TSerializedCellVec::SerializedSize(key);

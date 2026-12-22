@@ -701,7 +701,13 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         env.TestWaitNotification(runtime, txId);
         UNIT_ASSERT(FindColumn(DescribePath(runtime, "/MyRoot/Table"), "next"));
     }
-    Y_UNIT_TEST_TWIN(GeneratedAlterAcceptanceSurvivesRestart, Active) {
+    enum class EExpressionBackfill {
+        Generated,
+        DefaultRowProgram,
+        DefaultLiteral,
+    };
+
+    void CheckExpressionAlterAcceptanceSurvivesRestart(bool active, EExpressionBackfill kind) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions().EnableAddColumsWithDefaults(true));
         const auto planStepObservers = AdvanceFakeMediatorSteps(runtime);
@@ -716,12 +722,34 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> alters(runtime, isAlter);
         const auto buildId = ++txId;
         const auto sender = runtime.AllocateEdgeActor();
-        SendStoredGeneratedBuildRequest(runtime, sender, MakeStoredGeneratedIncrementRequest(runtime, buildId));
+        auto request = MakeStoredGeneratedIncrementRequest(runtime, buildId);
+        if (kind != EExpressionBackfill::Generated) {
+            runtime.GetAppData().FeatureFlags.SetEnableDefaultFromExpression(true);
+            auto* buildColumn = request->Record.MutableSettings()->mutable_column_build_operation()->mutable_column(0);
+            auto* expression = buildColumn->mutable_default_from_expression();
+            expression->SetExprText("CAST(RandomNumber(TableRow()) % 1ul + 42ul AS Int32)");
+            expression->SetWritable(true);
+            expression->ClearDependencyColumnNames();
+
+            if (kind == EExpressionBackfill::DefaultLiteral) {
+                expression->SetExprText("CAST(RandomNumber(1) % 1ul + 42ul AS Int32)");
+                buildColumn->ClearGeneratedProgram();
+                buildColumn->mutable_default_from_literal()->mutable_value()->set_int32_value(42);
+            } else {
+                NMiniKQL::TScopedAlloc alloc(__LOCATION__);
+                NMiniKQL::TTypeEnvironment types(alloc);
+                NMiniKQL::TProgramBuilder builder(types, *runtime.GetAppData().FunctionRegistry);
+                const auto row = builder.Arg(NMiniKQL::TStructTypeBuilder(types).Build());
+                buildColumn->SetGeneratedProgram(NGeneratedColumns::SerializeRowProgram(row,
+                    builder.NewDataLiteral<i32>(42), types));
+            }
+        }
+        SendStoredGeneratedBuildRequest(runtime, sender, std::move(request));
         runtime.WaitFor("generated ALTER", [&] { return !alters.empty(); }, TDuration::Seconds(30));
         const auto original = alters.front()->Get()->Record;
         const auto alterTxId = original.GetTxId();
         TBlockEvents<TEvTxProxy::TEvProposeTransaction> plans(runtime, [&](const auto& event) {
-            return Active && event->Get()->Record.GetTransaction().GetTxId() == alterTxId;
+            return active && event->Get()->Record.GetTransaction().GetTxId() == alterTxId;
         });
         TBlockEvents<TEvSchemeShard::TEvModifySchemeTransactionResult> accepted(runtime, [&](const auto& event) {
             return event->Get()->Record.GetTxId() == alterTxId;
@@ -729,13 +757,13 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         alters.Stop().Unblock();
         runtime.WaitFor("accepted generated ALTER", [&] { return !accepted.empty(); }, TDuration::Seconds(30));
         UNIT_ASSERT_VALUES_EQUAL(accepted.front()->Get()->Record.GetStatus(), NKikimrScheme::StatusAccepted);
-        if (Active) {
+        if (active) {
             runtime.WaitFor("active ALTER before plan", [&] { return !plans.empty(); }, TDuration::Seconds(30));
         } else {
             env.TestWaitNotification(runtime, alterTxId);
         }
         ui32 columnId = 0;
-        if (!Active) {
+        if (!active) {
             const auto hidden = DescribePath(runtime, "/MyRoot/Table");
             UNIT_ASSERT(FindColumn(hidden, "g"));
             UNIT_ASSERT(FindColumn(hidden, "g")->GetIsBuildInProgress());
@@ -746,14 +774,14 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         TBlockEvents<TEvSchemeShard::TEvNotifyTxCompletion> completion(runtime, [&](const auto& event) {
             return event->Get()->Record.GetTxId() == alterTxId && event->Sender == event->Recipient;
         });
-        if (Active) {
+        if (active) {
             plans.clear();
             SetSchemeshardReadOnlyMode(runtime, true);
         }
         RebootTablet(runtime, TTestTxConfig::SchemeShard, sender);
         runtime.WaitFor("original ALTER completion subscription", [&] { return !completion.empty(); }, TDuration::Seconds(30));
         UNIT_ASSERT_VALUES_EQUAL(completion.front()->Get()->Record.GetTxId(), alterTxId);
-        if (Active) {
+        if (active) {
             TBlockEvents<TEvSchemeShard::TEvModifySchemeTransactionResult> refusal(runtime, [&](const auto& event) {
                 return event->Get()->Record.GetTxId() == alterTxId;
             });
@@ -790,11 +818,22 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         UNIT_ASSERT_VALUES_UNEQUAL(column->GetId(), 0u);
         UNIT_ASSERT_VALUES_EQUAL(column->GetId(), columnId);
         UNIT_ASSERT_VALUES_EQUAL(column->GetType(), "Int32");
+        UNIT_ASSERT_VALUES_EQUAL(column->GetDefaultFromExpression().GetWritable(), kind != EExpressionBackfill::Generated);
         CheckGeneratedInt32Values(runtime, shard, 42);
         TestAlterTable(runtime, ++txId, "/MyRoot", R"(Name: "Table" Columns { Name: "next" Type: "Uint32" })");
         env.TestWaitNotification(runtime, txId);
         UNIT_ASSERT(FindColumn(DescribePath(runtime, "/MyRoot/Table"), "next"));
     }
+
+    Y_UNIT_TEST_TWIN(GeneratedAlterAcceptanceSurvivesRestart, Active) {
+        CheckExpressionAlterAcceptanceSurvivesRestart(Active, EExpressionBackfill::Generated);
+    }
+
+    Y_UNIT_TEST_TWIN(DefaultExpressionAlterAcceptanceSurvivesRestart, UseRowProgram) {
+        CheckExpressionAlterAcceptanceSurvivesRestart(true,
+            UseRowProgram ? EExpressionBackfill::DefaultRowProgram : EExpressionBackfill::DefaultLiteral);
+    }
+
     Y_UNIT_TEST_TWIN(GeneratedIgnoresLateAlterReply, ProposalReply) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);
@@ -986,10 +1025,9 @@ Y_UNIT_TEST_SUITE(TSchemeShardGeneratedColumnsTest) {
         auto* defaultExpression = writable->Record.MutableSettings()->mutable_column_build_operation()
             ->mutable_column(0)->mutable_default_from_expression();
         defaultExpression->SetWritable(true);
-        defaultExpression->SetExprText("42");
-        defaultExpression->ClearDependencyColumnNames();
+        runtime.GetAppData().FeatureFlags.SetEnableDefaultFromExpression(true);
         const auto rejected = SendStoredGeneratedBuildRequest(runtime, sender, std::move(writable), Ydb::StatusIds::BAD_REQUEST);
-        UNIT_ASSERT_STRING_CONTAINS(rejected.DebugString(), "Column addition with a DEFAULT expression is not supported");
+        UNIT_ASSERT_STRING_CONTAINS(rejected.DebugString(), "DEFAULT expressions cannot reference columns");
         UNIT_ASSERT(!FindColumn(DescribePath(runtime, "/MyRoot/Table"), "g"));
 
         const auto checkNotRegistered = [&](ui64 buildId) {

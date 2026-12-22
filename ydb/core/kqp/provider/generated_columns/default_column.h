@@ -21,9 +21,14 @@ bool CheckDefaultExpressionPragmas(TStringBuf prefix, const NSQLTranslation::TTr
     TPositionHandle pos, TExprContext& ctx);
 
 // Compiles the raw body of a new DEFAULT into `(lambda '(row) <expr>)`.
-// The lambda argument is an unused empty struct: a DEFAULT expression cannot reference columns.
+// DEFAULT expressions can use the argument as an evaluation dependency of a volatile function.
 TExprNode::TPtr CompileDefaultExpr(const TString& expression, ui32 exprTextVersion, const TString& columnName, TExprContext& ctx,
     const TColumnExpressionSql& sql);
+
+TExprNode::TPtr CompileTypedDefaultColumn(
+    const TString& expression, ui32 exprTextVersion, const TString& columnName,
+    const TTypeAnnotationNode& columnType, TExprContext& ctx, const TColumnExpressionSql& sql,
+    TTypeAnnotationContext& types, bool disablePgCompatibility);
 
 bool ValidateDefaultColumnDefinition(const TString& expression, ui32 exprTextVersion, const TString& columnName,
     const TTypeAnnotationNode& columnType, TExprContext& ctx, const TColumnExpressionSql& sql,

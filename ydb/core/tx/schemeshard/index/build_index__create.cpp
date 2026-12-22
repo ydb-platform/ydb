@@ -99,11 +99,10 @@ public:
 
         const auto tablePath = TPath::Resolve(settings.source_path(), Self);
         ui64 expectedSchemaVersion = 0;
-        const bool storedGenerated = AnyOf(settings.column_build_operation().column(), [](const auto& column) {
-            const auto& expression = column.default_from_expression();
-            return column.has_default_from_expression() && expression.GetStored() && !expression.GetWritable();
+        const bool expressionBuild = AnyOf(settings.column_build_operation().column(), [](const auto& column) {
+            return column.has_default_from_expression();
         });
-        if (storedGenerated) {
+        if (expressionBuild) {
             NKikimrSchemeOp::TModifyScheme alter;
             if (!settings.GetAlterMainTablePayload().UnpackTo(&alter) || alter.ApplyIfSize() != 1) {
                 return Reply(Ydb::StatusIds::PRECONDITION_FAILED, "Missing generated-column table schema guard (ApplyIf)");
@@ -326,9 +325,14 @@ public:
             }
         } else if (settings.has_column_build_operation()) {
             const auto& columns = settings.column_build_operation().column();
-            const bool generated = AnyOf(columns, [](const auto& column) { return column.has_default_from_expression(); });
-            if (generated) {
+            const bool usesRowProgram = AnyOf(columns, [](const auto& column) {
+                return column.has_default_from_expression()
+                    && (!column.default_from_expression().GetWritable() || !column.default_from_literal().has_value());
+            });
+            if (expressionBuild) {
                 buildInfo->ExpectedTableSchemaVersion = expectedSchemaVersion;
+            }
+            if (usesRowProgram) {
                 const auto validation = ValidateGeneratedColumnBuild(settings.column_build_operation(), buildInfo->TablePathId);
                 if (validation.IsFail()) {
                     if (validation.GetStatus() == Ydb::StatusIds::BAD_REQUEST) {
@@ -341,7 +345,8 @@ public:
             const bool allFromSequence = !columns.empty() && AllOf(columns, [](const auto& column) {
                 return !column.default_from_sequence().empty();
             });
-            if (!Self->EnableAddColumsWithDefaults && !allFromSequence && !generated) {
+            const bool storedGenerated = usesRowProgram && !columns[0].default_from_expression().GetWritable();
+            if (!Self->EnableAddColumsWithDefaults && !allFromSequence && !storedGenerated) {
                 return Reply(Ydb::StatusIds::PRECONDITION_FAILED, "Adding columns with defaults is disabled");
             }
 
@@ -349,6 +354,28 @@ public:
             buildInfo->BuildKind = TIndexBuildInfo::EBuildKind::BuildColumns;
             buildInfo->BuildColumns.reserve(columns.size());
             for (const auto& colInfo : columns) {
+                if (colInfo.GetEvaluateDefaultOnce()) {
+                    return makeReply("DEFAULT backfill program must be evaluated before the build");
+                }
+                if (colInfo.has_default_from_expression() && !usesRowProgram) {
+                    const auto& expression = colInfo.default_from_expression();
+                    if (!AppData()->FeatureFlags.GetEnableDefaultFromExpression()) {
+                        return Reply(Ydb::StatusIds::PRECONDITION_FAILED, "DEFAULT expressions are disabled");
+                    }
+                    if (!expression.GetWritable() || !expression.GetStored() || expression.GetExprText().empty()
+                        || !expression.GetDependencyColumnNames().empty() || !colInfo.default_from_sequence().empty()
+                        || colInfo.HasGeneratedProgram())
+                    {
+                        return makeReply("Expected a writable DEFAULT expression with a backfill literal");
+                    }
+                    NScheme::TTypeInfo typeInfo;
+                    TString typeMod;
+                    Ydb::StatusIds::StatusCode status;
+                    TString error;
+                    if (!ExtractColumnTypeInfo(typeInfo, typeMod, colInfo.default_from_literal().type(), status, error)) {
+                        return Reply(status, error);
+                    }
+                }
                 bool notNull = colInfo.HasNotNull() && colInfo.GetNotNull();
                 TString familyName = colInfo.HasFamily() ? colInfo.GetFamily() : "";
                 if (!colInfo.default_from_sequence().empty()) {
@@ -485,21 +512,28 @@ private:
         }
         const auto& column = settings.column(0);
         const auto& expression = column.default_from_expression();
-        if (expression.GetWritable()) {
-            return TYdbConclusionStatus::Fail("Column addition with a DEFAULT expression is not supported");
-        }
-
         const auto& flags = AppData()->FeatureFlags;
-        if (!flags.GetEnableGeneratedStored()) {
-            return TYdbConclusionStatus::Fail(Ydb::StatusIds::PRECONDITION_FAILED, "STORED GENERATED columns are disabled");
-        }
-        if (!flags.GetEnableAddColumnGeneratedStored()) {
-            return TYdbConclusionStatus::Fail(Ydb::StatusIds::PRECONDITION_FAILED, "Adding STORED GENERATED columns is disabled");
+        if (expression.GetWritable()) {
+            if (!flags.GetEnableDefaultFromExpression()) {
+                return TYdbConclusionStatus::Fail(Ydb::StatusIds::PRECONDITION_FAILED, "DEFAULT expressions are disabled");
+            }
+            if (!expression.GetDependencyColumnNames().empty()) {
+                return TYdbConclusionStatus::Fail("DEFAULT expressions cannot reference columns");
+            }
+        } else {
+            if (!flags.GetEnableGeneratedStored()) {
+                return TYdbConclusionStatus::Fail(Ydb::StatusIds::PRECONDITION_FAILED, "STORED GENERATED columns are disabled");
+            }
+            if (!flags.GetEnableAddColumnGeneratedStored()) {
+                return TYdbConclusionStatus::Fail(Ydb::StatusIds::PRECONDITION_FAILED, "Adding STORED GENERATED columns is disabled");
+            }
         }
         if (!expression.GetStored() || expression.GetExprText().empty()
             || !column.default_from_sequence().empty() || column.default_from_literal().has_value())
         {
-            return TYdbConclusionStatus::Fail("Expected a STORED GENERATED expression without DEFAULT or sequence");
+            return TYdbConclusionStatus::Fail(expression.GetWritable()
+                ? "Expected a stored DEFAULT expression with a row program"
+                : "Expected a STORED GENERATED expression without DEFAULT or sequence");
         }
 
         return TYdbConclusionStatus::Success();

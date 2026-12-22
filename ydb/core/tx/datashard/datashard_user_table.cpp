@@ -411,14 +411,17 @@ void TUserTable::ParseProto(const NKikimrSchemeOp::TTableDescription& descr)
         }
         switch (col.GetDefaultValueCase()) {
             case NKikimrSchemeOp::TColumnDescription::kDefaultFromExpression:
-                column.IsStoredGenerated = col.GetDefaultFromExpression().GetStored()
-                    && !col.GetDefaultFromExpression().GetWritable();
+                column.IsStoredExpression = col.GetDefaultFromExpression().GetStored();
+                column.IsStoredGenerated = column.IsStoredExpression && !col.GetDefaultFromExpression().GetWritable();
                 break;
             case NKikimrSchemeOp::TColumnDescription::kDefaultFromSequence:
+                column.IsStoredExpression = false;
                 column.IsStoredGenerated = false;
                 column.DefaultFromSequence = col.GetDefaultFromSequence();
                 break;
             case NKikimrSchemeOp::TColumnDescription::kEmptyDefault:
+            case NKikimrSchemeOp::TColumnDescription::kDefaultFromLiteral:
+                column.IsStoredExpression = false;
                 column.IsStoredGenerated = false;
                 column.DefaultFromSequence.clear();
                 break;
@@ -562,7 +565,7 @@ void TUserTable::AlterSchema(const NKikimrSchemeOp::TTableDescription* delta) {
         columnFamily->SetRoom(family.GetRoomId());
     }
 
-    // Keep stored generated metadata for the upload fence across alters,
+    // Keep stored expression metadata for the upload fence across alters,
     // tablet restarts and partition movement.
     google::protobuf::RepeatedPtrField<NKikimrSchemeOp::TColumnDescription> oldColumns;
     oldColumns.Swap(schema.MutableColumns());
@@ -596,7 +599,7 @@ void TUserTable::AlterSchema(const NKikimrSchemeOp::TTableDescription* delta) {
         if (column.BuildIndexId) {
             descr->SetBuildIndexId(column.BuildIndexId);
         }
-        if (column.IsStoredGenerated) {
+        if (column.IsStoredExpression) {
             *descr->MutableDefaultFromExpression() = *expressions.at(col.first);
         } else if (column.DefaultFromSequence) {
             descr->SetDefaultFromSequence(column.DefaultFromSequence);

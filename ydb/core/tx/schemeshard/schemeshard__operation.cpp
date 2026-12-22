@@ -296,7 +296,8 @@ NKikimrScheme::EStatus* PersistGeneratedBuildAcceptance(
     }
 
     auto& info = **build;
-    if (!info.IsBuildGeneratedColumn() || info.IsBroken || info.TablePathId != accepted->TargetPathId
+    const bool expressionAlter = tx.GetOperationType() == NKikimrSchemeOp::ESchemeOpAlterTable && info.HasColumnExpressions();
+    if ((!info.IsBuildGeneratedColumn() && !expressionAlter) || info.IsBroken || info.TablePathId != accepted->TargetPathId
         || !info.LockTxId || tx.GetLockGuard().GetOwnerTxId() != ui64(info.LockTxId))
     {
         return nullptr;
@@ -305,14 +306,13 @@ NKikimrScheme::EStatus* PersistGeneratedBuildAcceptance(
     using EState = TIndexBuildInfo::EState;
     switch (tx.GetOperationType()) {
     case NKikimrSchemeOp::ESchemeOpAlterTable:
-        // The ALTER proposal validates the exact generated descriptor and lock.
+        // The ALTER proposal validates the exact expression descriptor and lock.
         if (info.State == EState::AlterMainTable && info.AlterMainTableTxId == txId
             && !info.AlterMainTableTxDone && accepted->TxType == TTxState::TxAlterTable
-            && tx.GetAlterTable().ColumnsSize() == 1
-            && tx.GetAlterTable().GetColumns(0).GetIsBuildInProgress()
-            && tx.GetAlterTable().GetColumns(0).HasDefaultFromExpression()
-            && tx.GetAlterTable().GetColumns(0).GetDefaultFromExpression().GetStored()
-            && !tx.GetAlterTable().GetColumns(0).GetDefaultFromExpression().GetWritable())
+            && AnyOf(tx.GetAlterTable().GetColumns(), [](const auto& column) {
+                return column.GetIsBuildInProgress() && column.HasDefaultFromExpression()
+                    && column.GetDefaultFromExpression().GetStored();
+            }))
         {
             db.Table<Schema::IndexBuild>().Key(info.Id).Update(
                 NIceDb::TUpdate<Schema::IndexBuild::AlterMainTableTxStatus>(NKikimrScheme::StatusAccepted));

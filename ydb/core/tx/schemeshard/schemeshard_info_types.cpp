@@ -561,10 +561,6 @@ bool ValidateNewColumnExpression(const NKikimrSchemeOp::TColumnDescription& col,
     const auto& defaultExpression = col.GetDefaultFromExpression();
     const bool stored = defaultExpression.GetStored();
     if (defaultExpression.GetWritable()) {
-        if (isAlter) {
-            errStr = "Adding a column with a DEFAULT expression is not supported";
-            return false;
-        }
         if (!featureFlags.EnableDefaultFromExpression) {
             errStr = Sprintf("DEFAULT expressions are disabled. Column: %s", colName.c_str());
             return false;
@@ -578,7 +574,9 @@ bool ValidateNewColumnExpression(const NKikimrSchemeOp::TColumnDescription& col,
     }
 
     if (isAlter && stored && !col.GetIsBuildInProgress()) {
-        errStr = "Adding a STORED GENERATED column requires a column build operation";
+        errStr = defaultExpression.GetWritable()
+            ? "Adding a column with a DEFAULT expression requires a column build operation"
+            : "Adding a STORED GENERATED column requires a column build operation";
         return false;
     }
 

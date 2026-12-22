@@ -9,12 +9,16 @@
 #include <ydb/core/kqp/query_data/kqp_query_data.h>
 #include <ydb/core/kqp/session_actor/kqp_worker_common.h>
 #include <ydb/core/protos/auth.pb.h>
+#include <ydb/core/protos/datashard_config.pb.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
+#include <ydb/core/tx/datashard/const.h>
 #include <ydb/core/tx/schemeshard/index/build_index.h>
 #include <ydb/core/tx/schemeshard/schemeshard_forced_compaction.h>
 #include <ydb/core/tx/schemeshard/schemeshard_set_column_constraint.h>
 #include <ydb/core/tx/tx_proxy/proxy.h>
+#include <ydb/core/ydb_convert/table_description.h>
 #include <ydb/library/aclib/aclib.h>
+#include <ydb/library/generated_columns/row_program.h>
 #include <ydb/services/metadata/abstract/kqp_common.h>
 #include <yql/essentials/minikql/mkql_node.h>
 #include <yql/essentials/minikql/mkql_string_util.h>
@@ -75,6 +79,35 @@ bool CheckAlterAccess(const NACLib::TUserToken& userToken, const NSchemeCache::T
         }
     }
 
+    return true;
+}
+
+bool EvaluateColumnBuildDefault(NKikimrIndexBuilder::TColumnBuildSetting& column, TString& error) {
+    const auto* appData = AppData();
+    const auto& config = appData->DataShardConfig.GetGeneratedColumnBuild();
+    const auto& program = column.GetGeneratedProgram();
+    if (program.empty() || program.size() > config.GetMaxProgramBytes()) {
+        error = "Invalid DEFAULT backfill program size";
+        return false;
+    }
+
+    NScheme::TTypeInfo typeInfo;
+    TString typeMod;
+    Ydb::StatusIds::StatusCode status;
+    if (!ExtractColumnTypeInfo(typeInfo, typeMod, column.default_from_literal().type(), status, error)) {
+        return false;
+    }
+    try {
+        const NGeneratedColumns::TRowColumn result{column.GetColumnName(), typeInfo, column.GetNotNull(), typeMod};
+        *column.mutable_default_from_literal()->mutable_value() = NGeneratedColumns::EvaluateDefaultProgram(program,
+            result, *appData->FunctionRegistry, *TAppData::RandomProvider, *TAppData::TimeProvider,
+            config.GetProgramMemoryLimitBytes(), NDataShard::NLimits::MaxWriteValueSize);
+    } catch (const std::exception& e) {
+        error = TStringBuilder() << "Failed to evaluate DEFAULT for column '" << column.GetColumnName() << "': " << e.what();
+        return false;
+    }
+    column.ClearGeneratedProgram();
+    column.ClearEvaluateDefaultOnce();
     return true;
 }
 
@@ -1139,6 +1172,14 @@ public:
             case NKqpProto::TKqpSchemeOperation::kBuildOperation: {
                 const auto& buildOp = schemeOp.GetBuildOperation();
                 auto req = std::make_unique<NSchemeShard::TEvIndexBuilder::TEvCreateRequest>(TxId, Database, buildOp);
+                if (auto* settings = req->Record.MutableSettings(); settings->has_column_build_operation()) {
+                    for (auto& column : *settings->mutable_column_build_operation()->mutable_column()) {
+                        TString error;
+                        if (column.GetEvaluateDefaultOnce() && !EvaluateColumnBuildDefault(column, error)) {
+                            return ReplyErrorAndDie(Ydb::StatusIds::BAD_REQUEST, NYql::TIssue(error));
+                        }
+                    }
+                }
                 if (UserToken) {
                     req->Record.SetUserSID(UserToken->GetUserSID());
                 }

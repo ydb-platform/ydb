@@ -423,7 +423,9 @@ TExprNode::TPtr CompileScalarExpr(const TString& sqlText, ui32 exprTextVersion, 
 
     TNodeSet visited;
     // TypeOf still needs named column dependencies to recompile after schema changes.
-    if (lambda->Head().ChildrenSize() != 1 || UsesWholeRow(lambda->Tail(), &lambda->Head().Head(), visited)) {
+    if (lambda->Head().ChildrenSize() != 1
+        || (generated && UsesWholeRow(lambda->Tail(), &lambda->Head().Head(), visited)))
+    {
         ctx.AddError(TIssue(ctx.GetPosition(lambda->Pos()), TStringBuilder()
             << diagnostics.Subject << " must reference columns by name,"
             << " but it uses the whole row (for example TableRow() or JoinTableRow())"));
@@ -452,9 +454,9 @@ TMaybe<TVector<TExprNode::TPtr>> SplitBatchProjection(const TExprNode::TPtr& bat
 }
 
 TExprNode::TPtr CompileStoredProjection(const TString& sqlText, ui32 exprTextVersion, const TDiagnostics& diagnostics,
-    TExprContext& ctx, const TColumnExpressionSql& sql)
+    TExprContext& ctx, const TColumnExpressionSql& sql, NColumnExpression::TStoredExpression mode)
 {
-    auto graph = CompileVersionedSql(sqlText, exprTextVersion, diagnostics, ctx, sql, NColumnExpression::TStoredExpression{});
+    auto graph = CompileVersionedSql(sqlText, exprTextVersion, diagnostics, ctx, sql, mode);
     if (!graph) {
         ctx.AddError(TIssue(diagnostics.CompileFailure));
         return nullptr;
@@ -478,9 +480,10 @@ TExprNode::TPtr CompileStoredProjection(const TString& sqlText, ui32 exprTextVer
 }
 
 TMaybe<TVector<TExprNode::TPtr>> CompileStoredProjectionBatch(const TString& sqlText, ui32 exprTextVersion, size_t count,
-    const TDiagnostics& diagnostics, TExprContext& ctx, const TColumnExpressionSql& sql)
+    const TDiagnostics& diagnostics, TExprContext& ctx, const TColumnExpressionSql& sql,
+    NColumnExpression::TStoredExpression mode = {})
 {
-    auto projection = CompileStoredProjection(sqlText, exprTextVersion, diagnostics, ctx, sql);
+    auto projection = CompileStoredProjection(sqlText, exprTextVersion, diagnostics, ctx, sql, mode);
     if (!projection) {
         return Nothing();
     }
@@ -683,25 +686,57 @@ bool AnnotateDefaultColumnLambda(TExprNode::TPtr& lambda, const TStructExprType*
         && NColumnExpression::CheckColumnExpressionMemoryBudget(*lambda, ctx, sql);
 }
 
+// The volatile builtins use DependsOn arguments to control evaluation frequency.
+// A DEFAULT may use TableRow() there without exposing any table data.
+bool HasDefaultRowValue(const TExprNode& node, const TExprNode* row, TNodeSet& visited) {
+    if (&node == row) {
+        return true;
+    }
+    if (!visited.insert(&node).second) {
+        return false;
+    }
+    const bool volatileCall = TCoNonDeterministicBase::Match(&node);
+    for (const auto& child : node.Children()) {
+        if (volatileCall && child->IsCallable("DependsOn") && child->ChildrenSize() == 1 && child->Child(0) == row) {
+            continue;
+        }
+        if (HasDefaultRowValue(*child, row, visited)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 } // namespace
 
-bool ValidateDefaultColumnDefinition(const TString& expression, ui32 exprTextVersion, const TString& columnName,
+TExprNode::TPtr CompileTypedDefaultColumn(const TString& expression, ui32 exprTextVersion, const TString& columnName,
     const TTypeAnnotationNode& columnType, TExprContext& ctx, const TColumnExpressionSql& sql,
     TTypeAnnotationContext& types, bool disablePgCompatibility)
 {
     auto lambda = CompileDefaultExpr(expression, exprTextVersion, columnName, ctx, sql);
+    if (!lambda) {
+        return nullptr;
+    }
+
+    const auto diagnostics = DefaultDiagnostics(columnName);
+    TNodeSet visited;
+    if (HasDefaultRowValue(lambda->Tail(), &lambda->Head().Head(), visited)) {
+        ctx.AddError(TIssue(ctx.GetPosition(lambda->Pos()), TStringBuilder()
+            << diagnostics.Subject << " can use TableRow() only as a dependency of a non-deterministic function"));
+        return nullptr;
+    }
+
     const auto* emptyRowType = ctx.MakeType<TStructExprType>(TVector<const TItemExprType*>{});
-    if (!lambda || !CheckTypeAnnotationEffects(lambda->TailPtr(), ctx)
+    if (!CheckTypeAnnotationEffects(lambda->TailPtr(), ctx)
         || !AnnotateDefaultColumnLambda(lambda, emptyRowType, ctx, types, disablePgCompatibility, sql))
     {
-        return false;
+        return nullptr;
     }
 
     const auto* expressionType = lambda->GetTypeAnn().Get();
-    const auto diagnostics = DefaultDiagnostics(columnName);
     if (!expressionType) {
         ctx.AddError(TIssue(ctx.GetPosition(lambda->Pos()), TStringBuilder() << diagnostics.Subject << " has no inferred type"));
-        return false;
+        return nullptr;
     }
 
     const auto& columnUnwrapped = RemoveOptionality(columnType);
@@ -718,20 +753,21 @@ bool ValidateDefaultColumnDefinition(const TString& expression, ui32 exprTextVer
     {
         ctx.AddError(TIssue(ctx.GetPosition(lambda->Pos()), TStringBuilder()
             << diagnostics.Subject << " type mismatch, expected: " << columnUnwrapped << ", actual: " << expressionUnwrapped));
-        return false;
+        return nullptr;
     }
 
     if (needsConversion) {
         auto probe = ctx.DeepCopyLambda(*lambda, std::move(body));
         if (!AnnotateDefaultColumnLambda(probe, emptyRowType, ctx, types, disablePgCompatibility, sql)) {
-            return false;
+            return nullptr;
         }
 
-        expressionType = probe->GetTypeAnn().Get();
+        lambda = std::move(probe);
+        expressionType = lambda->GetTypeAnn().Get();
         if (!expressionType || !IsSameAnnotation(RemoveOptionality(*expressionType), columnUnwrapped)) {
             ctx.AddError(TIssue(ctx.GetPosition(lambda->Pos()), TStringBuilder()
                 << diagnostics.Subject << " cannot be implicitly converted to " << columnType));
-            return false;
+            return nullptr;
         }
     }
 
@@ -739,10 +775,18 @@ bool ValidateDefaultColumnDefinition(const TString& expression, ui32 exprTextVer
         ctx.AddError(TIssue(ctx.GetPosition(lambda->Pos()), TStringBuilder()
             << "Column " << columnName << " is declared NOT NULL, but its DEFAULT expression can evaluate to NULL (type "
             << *expressionType << "). Make the expression non-nullable, for example with COALESCE, or declare the column nullable"));
-        return false;
+        return nullptr;
     }
 
-    return true;
+    return lambda;
+}
+
+bool ValidateDefaultColumnDefinition(const TString& expression, ui32 exprTextVersion, const TString& columnName,
+    const TTypeAnnotationNode& columnType, TExprContext& ctx, const TColumnExpressionSql& sql,
+    TTypeAnnotationContext& types, bool disablePgCompatibility)
+{
+    return bool(CompileTypedDefaultColumn(expression, exprTextVersion, columnName, columnType, ctx, sql, types,
+        disablePgCompatibility));
 }
 
 TMaybe<TVector<TExprNode::TPtr>> CompileStoredDefaultExprs(TConstArrayRef<TString> expressions, ui32 exprTextVersion, TConstArrayRef<TString> columnNames,
@@ -758,7 +802,8 @@ TMaybe<TVector<TExprNode::TPtr>> CompileStoredDefaultExprs(TConstArrayRef<TStrin
         return Nothing();
     }
     const auto diagnostics = columnNames.size() == 1 ? DefaultDiagnostics(columnNames.front()) : BatchDiagnostics(/*generated=*/false);
-    return CompileStoredProjectionBatch(AssembleDefaultQuery(expressions), exprTextVersion, columnNames.size(), diagnostics, ctx, sql);
+    return CompileStoredProjectionBatch(AssembleDefaultQuery(expressions), exprTextVersion, columnNames.size(), diagnostics,
+        ctx, sql, {.WritableDefault = true});
 }
 
 }   // namespace NYql

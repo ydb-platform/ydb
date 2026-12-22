@@ -44,8 +44,8 @@ static bool IsTransientGeneratedCleanupStatus(NKikimrScheme::EStatus status) {
         status == NKikimrScheme::StatusResourceExhausted;
 }
 
-static bool IsGeneratedBuildReplyOutOfPhase(const TIndexBuildInfo& buildInfo, TTxId txId) {
-    if (!buildInfo.IsBuildGeneratedColumn()) {
+static bool IsExpressionBuildReplyOutOfPhase(const TIndexBuildInfo& buildInfo, TTxId txId) {
+    if (!buildInfo.HasColumnExpressions()) {
         return false;
     }
 
@@ -3865,7 +3865,7 @@ public:
             Y_ENSURE(false, "Unreachable");
 
         case TIndexBuildInfo::EState::Locking:
-            if (buildInfo.IsBuildGeneratedColumn() && !buildInfo.CreateSender && buildInfo.LockTxId != InvalidTxId &&
+            if (buildInfo.HasColumnExpressions() && !buildInfo.CreateSender && buildInfo.LockTxId != InvalidTxId &&
                 Self->Tables.contains(buildInfo.TablePathId))
             {
                 const auto* owner = Self->LockedPaths.FindPtr(buildInfo.TablePathId);
@@ -5487,7 +5487,7 @@ public:
 
         NIceDb::TNiceDb db(txc.DB);
 
-        if (IsGeneratedBuildReplyOutOfPhase(buildInfo, txId)) {
+        if (IsExpressionBuildReplyOutOfPhase(buildInfo, txId)) {
             return true;
         }
 
@@ -5648,7 +5648,7 @@ public:
             {"status", NKikimrScheme::EStatus_Name(record.GetStatus())},
         );
 
-        if (IsGeneratedBuildReplyOutOfPhase(buildInfo, txId)) {
+        if (IsExpressionBuildReplyOutOfPhase(buildInfo, txId)) {
             return true;
         }
 
@@ -5853,7 +5853,7 @@ public:
             Y_ENSURE(txId == buildInfo.LockTxId);
 
             buildInfo.LockTxStatus = record.GetStatus();
-            if (buildInfo.IsBuildGeneratedColumn() && buildInfo.LockTxId != InvalidTxId &&
+            if (buildInfo.HasColumnExpressions() && buildInfo.LockTxId != InvalidTxId &&
                 Self->Tables.contains(buildInfo.TablePathId))
             {
                 const auto* owner = Self->LockedPaths.FindPtr(buildInfo.TablePathId);
@@ -5873,7 +5873,7 @@ public:
         {
             Y_ENSURE(txId == buildInfo.AlterMainTableTxId);
 
-            if (buildInfo.IsBuildGeneratedColumn()
+            if (buildInfo.HasColumnExpressions()
                 && buildInfo.AlterMainTableTxStatus == NKikimrScheme::StatusAccepted)
             {
                 // Acceptance is committed atomically with the exact ALTER. A late refusal

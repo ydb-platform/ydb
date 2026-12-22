@@ -52,6 +52,7 @@ PEERDIR(
     ydb/core/ydb_convert
     ydb/library/actors/core
     ydb/library/json_index
+    ydb/library/generated_columns
     ydb/library/mkql_proto
     ydb/library/mkql_proto/protos
     ydb/library/plan2svg

@@ -32,7 +32,9 @@ bool ExpandColumnLambdas(TExprNode::TPtr& lambda, TExprContext& ctx, TTypeAnnota
 bool CheckColumnExpressionMemoryBudget(const TExprNode& root, TExprContext& ctx, const TColumnExpressionSql& sql);
 
 TStringBuf GetEvaluationCallName(TStringBuf name);
-struct TStoredExpression {};
+struct TStoredExpression {
+    bool WritableDefault = false;
+};
 struct TGeneratedExpression {
     const TString& Body;
 };

@@ -10,6 +10,13 @@
 
 #include <memory>
 
+class IRandomProvider;
+class ITimeProvider;
+
+namespace Ydb {
+class Value;
+}
+
 namespace NKikimr {
 struct TAlignedPagePoolCounters;
 }
@@ -58,5 +65,9 @@ TString SerializeRowProgram(NMiniKQL::TRuntimeNode row, NMiniKQL::TRuntimeNode r
 TRowProgramResult PrepareRowProgram(TStringBuf program, TConstArrayRef<TRowColumn> input, const TRowColumn& output,
     const NMiniKQL::IFunctionRegistry& registry, ui64 memoryLimit = ProgramMemoryLimit,
     const TAlignedPagePoolCounters* counters = nullptr);
+
+Ydb::Value EvaluateDefaultProgram(TStringBuf program, const TRowColumn& output,
+    const NMiniKQL::IFunctionRegistry& registry, IRandomProvider& random, ITimeProvider& time,
+    ui64 memoryLimit, ui64 maxCellBytes);
 
 }

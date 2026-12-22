@@ -71,23 +71,31 @@ namespace {
         exec.Ptr()->ChildRef(TKiExecDataQuery::idx_Ast) = astNode.Ptr();
     }
 
-    void FillGeneratedColumnBuild(const TGeneratedColumnConstraint& generated,
+    void FillExpressionColumnBuild(TStringBuf program,
         const NKikimrKqp::TKqpColumnMetadataProto& column, NKikimrIndexBuilder::TColumnBuildSetting& build)
     {
         build.SetColumnName(column.GetName());
-        build.SetGeneratedProgram(TString(generated.Program()));
+        build.SetGeneratedProgram(TString(program));
         const auto typeInfo = NKikimr::NScheme::TypeInfoModFromProtoColumnType(
             column.GetTypeId(), column.HasTypeInfo() ? &column.GetTypeInfo() : nullptr);
-        NKikimr::NScheme::ProtoFromTypeInfo(typeInfo.TypeInfo, *build.mutable_default_from_literal()->mutable_type());
+        NKikimr::NScheme::ProtoFromTypeInfo(typeInfo.TypeInfo, *build.mutable_default_from_literal()->mutable_type(),
+            !column.GetDefaultFromExpression().GetWritable() || column.GetNotNull());
 
         const auto& metadata = column.GetDefaultFromExpression();
         auto& expression = *build.mutable_default_from_expression();
         expression.SetExprText(metadata.GetExprText());
         expression.SetStored(metadata.GetStored());
+        if (metadata.HasWritable()) {
+            expression.SetWritable(metadata.GetWritable());
+        }
         expression.SetExprTextVersion(metadata.GetExprTextVersion());
         for (const auto& dependency : metadata.GetDependencies()) {
             expression.AddDependencyColumnNames(dependency);
         }
+    }
+
+    bool IsDefaultBuildConstraint(const TCoNameValueTuple& constraint) {
+        return constraint.Name() == "defaultSource" && constraint.Value().Ref().ChildrenSize() == 4;
     }
 
     TModifyPermissionsSettings ParsePermissionsSettings(TKiModifyPermissions modifyPermissions) {
@@ -2128,8 +2136,9 @@ public:
                         bool hasNotNullConstraint = false;
 
                         if (columnTuple.Size() > 2) {
-                            auto columnConstraints = columnTuple.Item(2).Cast<TCoNameValueTuple>();
-                            for (const auto& constraint: columnConstraints.Value().Cast<TCoNameValueTupleList>()) {
+                            const auto constraints = columnTuple.Item(2).Cast<TCoNameValueTuple>().Value().Cast<TCoNameValueTupleList>();
+                            const bool hasExpressionDefault = AnyOf(constraints, IsDefaultBuildConstraint);
+                            for (const auto& constraint : constraints) {
                                 if (constraint.Name().Value() == "serial") {
                                     ctx.AddError(TIssue(ctx.GetPosition(constraint.Pos()),
                                         "Column addition with serial data type is unsupported"));
@@ -2159,13 +2168,25 @@ public:
                                         if (columnBuild == nullptr) {
                                             columnBuild = indexBuildSettings.mutable_column_build_operation()->add_column();
                                         }
-                                        FillGeneratedColumnBuild(value, *add_column, *columnBuild);
+                                        FillExpressionColumnBuild(value.Program(), *add_column, *columnBuild);
                                     } else {
                                         hasGeneratedColumns = true;
                                         generated.SetWritable(false);
                                     }
+                                } else if (IsDefaultBuildConstraint(constraint)) {
+                                    const auto& value = constraint.Value().Ref();
+                                    add_column->SetDefaultKind(NKikimrKqp::TKqpColumnMetadataProto::DEFAULT_KIND_EXPRESSION);
+                                    auto& expression = *add_column->MutableDefaultFromExpression();
+                                    expression.SetExprText(TString(value.Child(1)->Content()));
+                                    expression.SetExprTextVersion(TDefaultExpressionColumnInfo::CurrentExprTextVersion);
+                                    expression.SetStored(true);
+                                    expression.SetWritable(true);
+                                    columnBuild = indexBuildSettings.mutable_column_build_operation()->add_column();
+                                    FillExpressionColumnBuild(value.Child(2)->Content(), *add_column, *columnBuild);
+                                    columnBuild->SetEvaluateDefaultOnce(value.Child(3)->Content() == "once");
+                                    hasDefaultValue = true;
                                 } else if (constraint.Name().Value() == "default") {
-                                    if (IsYqlNullExprNode(constraint.Value().Cast())) {
+                                    if (hasExpressionDefault || IsYqlNullExprNode(constraint.Value().Cast())) {
                                         continue;
                                     }
 
@@ -2204,7 +2225,7 @@ public:
                             }
                         }
 
-                        const bool isGenerated = add_column->HasDefaultFromExpression();
+                        const bool isGenerated = add_column->HasDefaultFromExpression() && !add_column->GetDefaultFromExpression().GetWritable();
                         if (hasNotNullConstraint && !isGenerated && !table.Metadata->IsOlap()) {
                             if (columnBuild == nullptr) {
                                 columnBuild = indexBuildSettings.mutable_column_build_operation()->add_column();

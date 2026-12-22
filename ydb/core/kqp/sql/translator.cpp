@@ -13,6 +13,7 @@
 
 #include <util/stream/str.h>
 #include <util/string/ascii.h>
+#include <util/string/builder.h>
 
 #include <optional>
 #include <vector>
@@ -24,45 +25,44 @@ namespace NKikimr::NKqp {
 
         constexpr TStringBuf Alias = "ApplyRemoteEmbedder";
 
-        TStringBuf GetAlias(TStringBuf name, bool normalize) {
+        bool IsFunctionName(TStringBuf name, TStringBuf expectedName, bool normalize) {
             TString decoded;
             if (name.size() >= 2 && name.StartsWith('`') && name.EndsWith('`')) {
                 name.Skip(1);
                 TStringOutput out(decoded);
                 size_t consumed = 0;
                 if (NYql::UnescapeArbitraryAtom(name, '`', &out, &consumed) != NYql::EUnescapeResult::OK || consumed != name.size()) {
-                    return {};
+                    return false;
                 }
                 name = decoded;
             } else if (name.size() >= 2 && name.StartsWith('"') && name.EndsWith('"')) {
-                // A doubled quote cannot be part of either alias.
+                // A doubled quote cannot be part of these builtin names.
                 name = name.SubStr(1, name.size() - 2);
             }
             TString normalized;
             if (normalize && name.Contains('_')) {
                 normalized = name;
                 if (NYql::NormalizeName({}, normalized)) {
-                    return {};
+                    return false;
                 }
                 name = normalized;
             }
-            return AsciiEqualsIgnoreCase(name, Alias) ? Alias : TStringBuf{};
+            return AsciiEqualsIgnoreCase(name, expectedName);
         }
 
-        bool MayContainAlias(TStringBuf query) {
-            constexpr TStringBuf prefix = "applyremoteembedder";
+        bool MayContainFunction(TStringBuf query, TStringBuf lowerName) {
             size_t matched = 0;
             for (const char c : query) {
                 if (c == '_') {
                     continue;
                 }
                 const auto lower = AsciiToLower(c);
-                if (lower == prefix[matched]) {
-                    if (++matched == prefix.size()) {
+                if (lower == lowerName[matched]) {
+                    if (++matched == lowerName.size()) {
                         return true;
                     }
                 } else {
-                    matched = lower == prefix.front() ? 1 : 0;
+                    matched = lower == lowerName.front() ? 1 : 0;
                 }
             }
             return query.Contains('`') && query.Contains('\\');
@@ -75,8 +75,8 @@ namespace NKikimr::NKqp {
             token.SetValue(TString(value));
         }
 
-        // The synthetic qualified name represents the single alias token in the SQL text.
-        void SetAliasTokenRange(google::protobuf::Message& node, ui32 index) {
+        // The synthetic qualified name represents one token in the SQL text.
+        void SetQualifiedNameTokenRange(google::protobuf::Message& node, ui32 index) {
             using google::protobuf::FieldDescriptor;
             const auto* descriptor = node.GetDescriptor();
             const auto* start = descriptor->FindFieldByName("StartTokenIndex");
@@ -92,7 +92,7 @@ namespace NKikimr::NKqp {
             reflection->ListFields(node, &fields);
             for (const auto* field : fields) {
                 if (field->cpp_type() == FieldDescriptor::CPPTYPE_MESSAGE) {
-                    SetAliasTokenRange(*reflection->MutableMessage(&node, field), index);
+                    SetQualifiedNameTokenRange(*reflection->MutableMessage(&node, field), index);
                 }
             }
         }
@@ -106,11 +106,17 @@ namespace NKikimr::NKqp {
         }
 
         template <class TQualifiedName>
-        void SetQualifiedName(TQualifiedName& name, TToken& function, const TToken& source, TStringBuf alias) {
+        void SetQualifiedNamePrefix(TQualifiedName& name, const TToken& source, TStringBuf module) {
             using TLexer = NALPDefaultAntlr4::SQLv1Antlr4Lexer;
-            SetToken(IdentifierToken(*name.MutableRule_an_id_or_type1()), source, TLexer::TOKEN_ID_PLAIN, 1, "Knn");
+            SetToken(IdentifierToken(*name.MutableRule_an_id_or_type1()), source, TLexer::TOKEN_ID_PLAIN, 1, module);
             SetToken(*name.MutableToken2(), source, TLexer::TOKEN_NAMESPACE, 2, "::");
-            SetToken(function, source, TLexer::TOKEN_ID_PLAIN, 1, alias);
+        }
+
+        template <class TQualifiedName>
+        void SetRemoteEmbedderName(TQualifiedName& name, TToken& function, const TToken& source) {
+            using TLexer = NALPDefaultAntlr4::SQLv1Antlr4Lexer;
+            SetQualifiedNamePrefix(name, source, "Knn");
+            SetToken(function, source, TLexer::TOKEN_ID_PLAIN, 1, Alias);
         }
 
         const TToken& NameToken(const TRule_unary_casual_subexpr& expr, bool ansi) {
@@ -147,13 +153,13 @@ namespace NKikimr::NKqp {
             if (!expr.GetBlock1().HasAlt1() && !TStringBuf(token.GetValue()).StartsWith('"')) {
                 return;
             }
-            if (const auto alias = GetAlias(token.GetValue(), /*normalize=*/true); !alias.empty()) {
+            if (IsFunctionName(token.GetValue(), Alias, /*normalize=*/true)) {
                 const auto index = expr.GetBlock1().GetStartTokenIndex();
                 const TToken source = token; // Switching alternatives invalidates the original token.
                 auto& name = QualifiedName(expr);
                 auto& function = IdentifierToken(*name.MutableBlock3()->MutableAlt1()->MutableRule_id_or_type1());
-                SetQualifiedName(name, function, source, alias);
-                SetAliasTokenRange(*expr.MutableBlock1(), index);
+                SetRemoteEmbedderName(name, function, source);
+                SetQualifiedNameTokenRange(*expr.MutableBlock1(), index);
             }
         }
 
@@ -169,13 +175,84 @@ namespace NKikimr::NKqp {
             if (identifier.HasAlt_an_id_expr2() && !TStringBuf(token.GetValue()).StartsWith('"')) {
                 return;
             }
-            if (const auto alias = GetAlias(token.GetValue(), /*normalize=*/false); !alias.empty()) {
+            if (IsFunctionName(token.GetValue(), Alias, /*normalize=*/false)) {
                 const auto index = block.GetStartTokenIndex();
                 const TToken source = token;
                 auto& name = *expr.MutableBlock1()->MutableAlt1();
                 auto& function = IdentifierToken(*name.MutableRule_an_id_or_type3());
-                SetQualifiedName(name, function, source, alias);
-                SetAliasTokenRange(*expr.MutableBlock1(), index);
+                SetRemoteEmbedderName(name, function, source);
+                SetQualifiedNameTokenRange(*expr.MutableBlock1(), index);
+            }
+        }
+
+        template <class TExpression>
+        void ReplaceTableRowCall(TExpression& expression, bool ansi, TStringBuf yql) {
+            const auto& suffix = expression.GetRule_unary_subexpr_suffix2().GetBlock1();
+            if (suffix.empty() || !suffix[0].GetBlock1().HasAlt2()) {
+                return;
+            }
+            const auto& call = suffix[0].GetBlock1().GetAlt2().GetRule_invoke_expr1();
+            const auto& tail = call.GetRule_invoke_expr_tail4();
+            if (call.HasBlock2() || tail.HasBlock1() || tail.HasBlock2()) {
+                return;
+            }
+
+            const auto& token = NameToken(expression, ansi);
+            if ((!expression.GetBlock1().HasAlt1() && !TStringBuf(token.GetValue()).StartsWith('"'))
+                || !IsFunctionName(token.GetValue(), "TableRow", /*normalize=*/true))
+            {
+                return;
+            }
+
+            // The surrounding DEFAULT retains its SQL text and source positions.
+            const auto index = expression.GetBlock1().GetStartTokenIndex();
+            const TToken source = token;
+            auto& name = QualifiedName(expression);
+            SetQualifiedNamePrefix(name, source, "YQL");
+            SetToken(*name.MutableBlock3()->MutableAlt2()->MutableToken1(), source,
+                NALPDefaultAntlr4::SQLv1Antlr4Lexer::TOKEN_STRING_VALUE, 1, yql);
+            SetQualifiedNameTokenRange(*expression.MutableBlock1(), index);
+            expression.MutableRule_unary_subexpr_suffix2()->MutableBlock1()->DeleteSubrange(0, 1);
+        }
+
+        void ReplaceDefaultTableRowCalls(google::protobuf::Message& message, bool ansi, TStringBuf yql, bool inDefault) {
+            struct TVisit {
+                google::protobuf::Message* Node;
+                bool InDefault;
+            };
+            TVector<TVisit> pending{{&message, inDefault}};
+            std::vector<const google::protobuf::FieldDescriptor*> fields;
+            while (!pending.empty()) {
+                auto [node, insideDefault] = pending.back();
+                pending.pop_back();
+                const auto* type = node->GetDescriptor();
+                if (type == TRule_column_option::descriptor()) {
+                    auto& option = static_cast<TRule_column_option&>(*node);
+                    if (option.HasAlt_column_option3()) {
+                        pending.push_back({option.MutableAlt_column_option3()->MutableRule_default_value1()->MutableRule_expr2(), true});
+                    }
+                    continue;
+                }
+                if (insideDefault && type == TRule_unary_casual_subexpr::descriptor()) {
+                    ReplaceTableRowCall(static_cast<TRule_unary_casual_subexpr&>(*node), ansi, yql);
+                } else if (insideDefault && type == TRule_in_unary_casual_subexpr::descriptor()) {
+                    ReplaceTableRowCall(static_cast<TRule_in_unary_casual_subexpr&>(*node), ansi, yql);
+                }
+
+                const auto* reflection = node->GetReflection();
+                reflection->ListFields(*node, &fields);
+                for (const auto* field : fields) {
+                    if (field->cpp_type() != google::protobuf::FieldDescriptor::CPPTYPE_MESSAGE) {
+                        continue;
+                    }
+                    if (field->is_repeated()) {
+                        for (int i = 0; i < reflection->FieldSize(*node, field); ++i) {
+                            pending.push_back({reflection->MutableRepeatedMessage(node, field, i), insideDefault});
+                        }
+                    } else {
+                        pending.push_back({reflection->MutableMessage(node, field), insideDefault});
+                    }
+                }
             }
         }
 
@@ -249,20 +326,41 @@ namespace NKikimr::NKqp {
             }
         }
 
+        enum class ESqlParserMode {
+            Standard,
+            Query,
+            DefaultExpression,
+        };
+
         class TKqpSqlParser final: public NSQLTranslation::IParser {
         public:
-            TKqpSqlParser(std::unique_ptr<NSQLTranslation::IParser> parser, bool ansi)
+            TKqpSqlParser(std::unique_ptr<NSQLTranslation::IParser> parser, bool ansi, ESqlParserMode mode)
                 : Parser_(std::move(parser))
                 , Ansi_(ansi)
+                , Mode_(mode)
             {
             }
 
             google::protobuf::Message* Parse(const TString& query, const TString& queryName,
                                              NAST::IErrorCollector& err, google::protobuf::Arena* arena) override {
                 auto* ast = Parser_->Parse(query, queryName, err, arena);
-                if (ast && MayContainAlias(query)) {
+                if (!ast) {
+                    return nullptr;
+                }
+                if (Mode_ == ESqlParserMode::DefaultExpression) {
+                    if (MayContainFunction(query, "tablerow")) {
+                        // The scalar SELECT binds "row" as the argument of its projection lambda.
+                        ReplaceDefaultTableRowCalls(*ast, Ansi_, "'row'", /*inDefault=*/true);
+                    }
+                    return ast;
+                }
+                if (MayContainFunction(query, "applyremoteembedder")) {
                     // Keep the original SQL and token positions for hints and diagnostics.
                     QualifyCalls(*ast, Ansi_);
+                }
+                if (MayContainFunction(query, "default") && MayContainFunction(query, "tablerow")) {
+                    const TString marker = TStringBuilder() << "'(" << DefaultTableRowCallable << ")'";
+                    ReplaceDefaultTableRowCalls(*ast, Ansi_, marker, /*inDefault=*/false);
                 }
                 return ast;
             }
@@ -270,40 +368,51 @@ namespace NKikimr::NKqp {
         private:
             const std::unique_ptr<NSQLTranslation::IParser> Parser_;
             const bool Ansi_;
+            const ESqlParserMode Mode_;
         };
 
         class TKqpSqlParserFactory final: public NSQLTranslation::IParserFactory {
         public:
-            TKqpSqlParserFactory(NSQLTranslation::TParserFactoryPtr factory, bool ansi)
+            TKqpSqlParserFactory(NSQLTranslation::TParserFactoryPtr factory, bool ansi, ESqlParserMode mode)
                 : Factory_(std::move(factory))
                 , Ansi_(ansi)
+                , Mode_(mode)
             {
             }
 
             std::unique_ptr<NSQLTranslation::IParser> MakeParser() const override {
-                return std::make_unique<TKqpSqlParser>(Factory_->MakeParser(), Ansi_);
+                return std::make_unique<TKqpSqlParser>(Factory_->MakeParser(), Ansi_, Mode_);
             }
 
         private:
             const NSQLTranslation::TParserFactoryPtr Factory_;
             const bool Ansi_;
+            const ESqlParserMode Mode_;
         };
+
+        NSQLTranslation::TTranslatorPtr MakeTranslator(bool isAmbiguityError, ESqlParserMode mode) {
+            NSQLTranslationV1::TLexers lexers;
+            lexers.Antlr4 = NSQLTranslationV1::MakeAntlr4LexerFactory();
+            lexers.Antlr4Ansi = NSQLTranslationV1::MakeAntlr4AnsiLexerFactory();
+
+            NSQLTranslationV1::TParsers parsers;
+            parsers.Antlr4 = NSQLTranslationV1::MakeAntlr4ParserFactory(isAmbiguityError);
+            parsers.Antlr4Ansi = NSQLTranslationV1::MakeAntlr4AnsiParserFactory();
+            if (mode != ESqlParserMode::Standard) {
+                parsers.Antlr4 = MakeIntrusive<TKqpSqlParserFactory>(std::move(parsers.Antlr4), /*ansi=*/false, mode);
+                parsers.Antlr4Ansi = MakeIntrusive<TKqpSqlParserFactory>(std::move(parsers.Antlr4Ansi), /*ansi=*/true, mode);
+            }
+            return NSQLTranslationV1::MakeTranslator(lexers, parsers);
+        }
 
     } // namespace
 
     NSQLTranslation::TTranslatorPtr MakeKqpSqlV1Translator(bool isAmbiguityError, bool enableRemoteEmbedderAlias) {
-        NSQLTranslationV1::TLexers lexers;
-        lexers.Antlr4 = NSQLTranslationV1::MakeAntlr4LexerFactory();
-        lexers.Antlr4Ansi = NSQLTranslationV1::MakeAntlr4AnsiLexerFactory();
+        return MakeTranslator(isAmbiguityError, enableRemoteEmbedderAlias ? ESqlParserMode::Query : ESqlParserMode::Standard);
+    }
 
-        NSQLTranslationV1::TParsers parsers;
-        parsers.Antlr4 = NSQLTranslationV1::MakeAntlr4ParserFactory(isAmbiguityError);
-        parsers.Antlr4Ansi = NSQLTranslationV1::MakeAntlr4AnsiParserFactory();
-        if (enableRemoteEmbedderAlias) {
-            parsers.Antlr4 = MakeIntrusive<TKqpSqlParserFactory>(std::move(parsers.Antlr4), /*ansi=*/false);
-            parsers.Antlr4Ansi = MakeIntrusive<TKqpSqlParserFactory>(std::move(parsers.Antlr4Ansi), /*ansi=*/true);
-        }
-        return NSQLTranslationV1::MakeTranslator(lexers, parsers);
+    NSQLTranslation::TTranslatorPtr MakeKqpDefaultExpressionTranslator(bool isAmbiguityError) {
+        return MakeTranslator(isAmbiguityError, ESqlParserMode::DefaultExpression);
     }
 
 } // namespace NKikimr::NKqp

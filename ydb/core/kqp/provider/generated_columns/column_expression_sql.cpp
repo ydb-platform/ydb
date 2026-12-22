@@ -590,6 +590,7 @@ TExprNode::TPtr CompileSqlV1(const TString& sqlText, TExprContext& ctx,
 {
     const auto* generated = std::get_if<TGeneratedExpression>(&mode);
     const auto* defaultExpression = std::get_if<TDefaultExpression>(&mode);
+    const auto* stored = std::get_if<TStoredExpression>(&mode);
     if (sql.IsDeadlineExpired()) {
         return nullptr;
     }
@@ -599,9 +600,10 @@ TExprNode::TPtr CompileSqlV1(const TString& sqlText, TExprContext& ctx,
     translationSettings.Flags.erase("DisableAnsiInForEmptyOrNullableItemsCollections");
     translationSettings.Flags.insert("AnsiInForEmptyOrNullableItemsCollections");
 
-    NSQLTranslation::TTranslators translators(nullptr,
-        NKikimr::NKqp::MakeKqpSqlV1Translator(sql.IsAmbiguityError, /*enableRemoteEmbedderAlias=*/false),
-        nullptr);
+    auto translator = defaultExpression || (stored && stored->WritableDefault)
+        ? NKikimr::NKqp::MakeKqpDefaultExpressionTranslator(sql.IsAmbiguityError)
+        : NKikimr::NKqp::MakeKqpSqlV1Translator(sql.IsAmbiguityError, /*enableRemoteEmbedderAlias=*/false);
+    NSQLTranslation::TTranslators translators(nullptr, std::move(translator), nullptr);
 
     const auto maxTokens = sql.EnforceMemoryBudget ? TMaybe<ui64>(ctx.NodesAllocationLimit) : Nothing();
     NSQLTranslation::TParsedTokenList standaloneTokens;

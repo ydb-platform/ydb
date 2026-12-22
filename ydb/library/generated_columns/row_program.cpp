@@ -2,6 +2,7 @@
 
 #include <ydb/core/engine/minikql/minikql_engine_host.h>
 #include <ydb/core/engine/mkql_keys.h>
+#include <ydb/library/mkql_proto/mkql_proto.h>
 
 #include <yql/essentials/minikql/comp_nodes/mkql_factories.h>
 #include <yql/essentials/minikql/computation/mkql_computation_node_holders.h>
@@ -72,16 +73,20 @@ TRowProgramNodes DeserializeRowProgram(TStringBuf program, const TTypeEnvironmen
 class TRowProgram final : public IRowProgram {
 public:
     TRowProgram(TStringBuf program, TConstArrayRef<TRowColumn> input, const TRowColumn& output,
-        const IFunctionRegistry& registry, ui64 memoryLimit, const TAlignedPagePoolCounters* counters)
+        const IFunctionRegistry& registry, ui64 memoryLimit, const TAlignedPagePoolCounters* counters,
+        TIntrusivePtr<IRandomProvider> random, TIntrusivePtr<ITimeProvider> time)
         : Registry(const_cast<IFunctionRegistry*>(&registry))
         , Alloc(__LOCATION__, counters ? *counters : TAlignedPagePoolCounters{})
         , Env(ConfigureAllocator(Alloc, memoryLimit))
+        , Random(std::move(random))
+        , Time(std::move(time))
         , Input(input.begin(), input.end())
         , Output(output)
     {
         const auto nodes = DeserializeRowProgram(program, Env);
         PrepareInput(AS_TYPE(TStructType, nodes.Argument));
-        PrepareOutput(nodes.Result.GetStaticType());
+        ResultType = nodes.Result.GetStaticType();
+        PrepareOutput(ResultType);
         PrepareGraph(nodes);
 
         Alloc.Release();
@@ -101,6 +106,20 @@ public:
 
             SetInputRow(cells);
             return SerializeResult(Graph->GetValue(), maxSerializedBytes);
+        }
+    }
+
+    Ydb::Value EvaluateDefault(ui64 maxCellBytes) {
+        TThrowingBindTerminator bind;
+        with_lock (Alloc) {
+            Y_DEFER { ReleaseRow(); };
+            SetInputRow({});
+            const auto value = Graph->GetValue();
+            TStringProviderBackend data;
+            Y_ENSURE(MakeResultCell(value, data).Size() <= maxCellBytes, "DEFAULT value exceeds the maximum cell size");
+            Ydb::Value result;
+            ExportValueToProto(ResultType, value, result);
+            return result;
         }
     }
 
@@ -171,14 +190,18 @@ private:
         RowEntry->SetValue(Graph->GetContext(), std::move(row));
     }
 
-    TRowProgramValue SerializeResult(const NUdf::TUnboxedValue& value, ui64 maxSerializedBytes) const {
+    TCell MakeResultCell(const NUdf::TUnboxedValue& value, TStringProviderBackend& data) const {
         Y_ENSURE(!Output.NotNull || value, "Generated column '" << Output.Name << "' must be non-NULL");
 
         TMaybe<TString> error;
-        TStringProviderBackend data;
         const auto cell = MakeCell(Output.Type, value, data, false, OutputTypeMod, &error);
         Y_ENSURE(!error, "Failed to convert generated column '" << Output.Name << "': " << error.GetOrElse(""));
+        return cell;
+    }
 
+    TRowProgramValue SerializeResult(const NUdf::TUnboxedValue& value, ui64 maxSerializedBytes) const {
+        TStringProviderBackend data;
+        const auto cell = MakeResultCell(value, data);
         const TConstArrayRef<TCell> cells{&cell, 1};
         Y_ENSURE(TSerializedCellVec::SerializedSize(cells) <= maxSerializedBytes,
             "Generated column result exceeds the backfill result limit");
@@ -198,8 +221,8 @@ private:
     const TIntrusiveConstPtr<IFunctionRegistry> Registry;
     TScopedAlloc Alloc;
     TTypeEnvironment Env;
-    const TIntrusivePtr<IRandomProvider> Random = CreateDefaultRandomProvider();
-    const TIntrusivePtr<ITimeProvider> Time = CreateDefaultTimeProvider();
+    const TIntrusivePtr<IRandomProvider> Random;
+    const TIntrusivePtr<ITimeProvider> Time;
 
     TVector<TRowColumn> Input;
     TRowColumn Output;
@@ -209,6 +232,7 @@ private:
     IComputationPattern::TPtr Pattern;
     TAutoPtr<IComputationGraph> Graph;
     IComputationExternalNode* RowEntry = nullptr;
+    TType* ResultType = nullptr;
 };
 
 }
@@ -231,7 +255,8 @@ TRowProgramResult PrepareRowProgram(TStringBuf program, TConstArrayRef<TRowColum
     TRowProgramResult result;
     try {
         Y_ENSURE(memoryLimit != 0, "Generated column memory limit must be positive");
-        result.Program = std::make_unique<TRowProgram>(program, input, output, registry, memoryLimit, counters);
+        result.Program = std::make_unique<TRowProgram>(program, input, output, registry, memoryLimit, counters,
+            CreateDefaultRandomProvider(), CreateDefaultTimeProvider());
     } catch (const TMemoryLimitExceededException&) {
         result.Issues.AddIssue(NYql::TIssue("Generated column program preparation exceeded its memory limit"));
     } catch (...) {
@@ -239,6 +264,15 @@ TRowProgramResult PrepareRowProgram(TStringBuf program, TConstArrayRef<TRowColum
     }
 
     return result;
+}
+
+Ydb::Value EvaluateDefaultProgram(TStringBuf program, const TRowColumn& output,
+    const NMiniKQL::IFunctionRegistry& registry, IRandomProvider& random, ITimeProvider& time,
+    ui64 memoryLimit, ui64 maxCellBytes)
+{
+    Y_ENSURE(memoryLimit != 0, "DEFAULT program memory limit must be positive");
+    TRowProgram compiled(program, {}, output, registry, memoryLimit, nullptr, &random, &time);
+    return compiled.EvaluateDefault(maxCellBytes);
 }
 
 }

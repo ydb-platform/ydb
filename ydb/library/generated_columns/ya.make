@@ -8,6 +8,7 @@ PEERDIR(
     ydb/core/engine
     ydb/core/engine/minikql
     ydb/core/scheme
+    ydb/library/mkql_proto
     library/cpp/random_provider
     library/cpp/time_provider
     yql/essentials/minikql/comp_nodes

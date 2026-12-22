@@ -1467,23 +1467,22 @@ public:
             return tablePromise.GetFuture();
         }
 
-        TTableId generatedColumnTable;
+        TTableId expressionColumnTable;
         if (AnyOf(req.add_columns(), [](const auto& column) {
-            const auto& expression = column.GetDefaultFromExpression();
-            return column.HasDefaultFromExpression() && !expression.GetWritable();
+            return column.HasDefaultFromExpression();
         })) {
             const auto& table = *SessionCtx->Tables().GetTable(cluster, req.path()).Metadata;
             if (!table.SchemaVersion) {
                 return MakeFuture(ResultFromIssues<TGenericResult>(TIssuesIds::KIKIMR_BAD_REQUEST,
-                    "Add a GENERATED column in a separate query after creating the table.", {}));
+                    "Add a column with a DEFAULT expression or a GENERATED column in a separate query after creating the table.", {}));
             }
-            generatedColumnTable = TTableId(table.PathId.OwnerId(), table.PathId.TableId(), table.SchemaVersion);
+            expressionColumnTable = TTableId(table.PathId.OwnerId(), table.PathId.TableId(), table.SchemaVersion);
         }
 
         auto profilesFuture = Gateway->GetTableProfiles();
         auto sessionCtx = SessionCtx;
         profilesFuture.Subscribe(
-            [tablePromise, sessionCtx, generatedColumnTable, alterReq = std::move(req), buildSettings = std::move(buildSettings)](
+            [tablePromise, sessionCtx, expressionColumnTable, alterReq = std::move(req), buildSettings = std::move(buildSettings)](
                 const TFuture<IKqpGateway::TKqpTableProfilesResult> &future) mutable {
                 auto profilesResult = future.GetValue();
                 if (!profilesResult.Success()) {
@@ -1520,8 +1519,8 @@ public:
                     return;
                 }
 
-                if (generatedColumnTable.SchemaVersion) {
-                    NSchemeHelpers::SetAlterTableVersionGuard(modifyScheme, generatedColumnTable.PathId, generatedColumnTable.SchemaVersion);
+                if (expressionColumnTable.SchemaVersion) {
+                    NSchemeHelpers::SetAlterTableVersionGuard(modifyScheme, expressionColumnTable.PathId, expressionColumnTable.SchemaVersion);
                 }
 
                 if (buildSettings.has_column_build_operation()) {

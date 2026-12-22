@@ -121,6 +121,8 @@ class TSchemeShard
     , public NTabletFlatExecutor::TTabletExecutedFlat
     , public IQuotaCounters
 {
+    friend class TTxEventLogService;
+
 private:
     class TPipeClientFactory : public NTabletPipe::IClientFactory {
     public:

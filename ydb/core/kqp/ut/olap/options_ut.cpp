@@ -243,6 +243,32 @@ Y_UNIT_TEST_SUITE(KqpOlapOptions) {
         }, TDuration::Seconds(30));
         UNIT_ASSERT_GT(defaultSteps, stepsBeforeResetWrites);
         UNIT_ASSERT_VALUES_EQUAL(pool->CpuBurstUsage.load(), cpuBeforeResetWrites);
+
+        if constexpr (SchedulingEnabled) {
+            // An absent default pool leaves tables without the option outside resource pools.
+            runtime.GetAppData().ColumnShardConfig.SetDefaultCompactionResourcePool("absent");
+            const auto finishedBeforeAbsent = controller->GetCompactionFinishedCounter().Val();
+            writePortions("unpooled");
+            runtime.WaitFor("absent default pool does not hold compaction", [&] {
+                return controller->GetCompactionFinishedCounter().Val() > finishedBeforeAbsent;
+            }, TDuration::Seconds(30));
+
+            // An existing default pool is used by such tables; it has no CPU here.
+            runtime.GetAppData().ColumnShardConfig.SetDefaultCompactionResourcePool("maintenance");
+            const auto retriesBeforeDefault = deferred;
+            const auto startsBeforeDefault = controller->GetCompactionStartedCounter().Val();
+            const auto finishedBeforeDefault = controller->GetCompactionFinishedCounter().Val();
+            const auto pooledStepsBeforeDefault = pooledSteps;
+            writePortions("unpooled");
+            runtime.WaitFor("default pool defers a table without the option", [&] {
+                return deferred > retriesBeforeDefault;
+            }, TDuration::Seconds(30));
+            UNIT_ASSERT_VALUES_EQUAL(controller->GetCompactionStartedCounter().Val(), startsBeforeDefault);
+            execute("ALTER RESOURCE POOL maintenance SET (TOTAL_CPU_LIMIT_PERCENT_PER_NODE='0.1');", TTxControl::NoTx());
+            runtime.WaitFor("compaction runs in the default pool", [&] {
+                return controller->GetCompactionFinishedCounter().Val() > finishedBeforeDefault && pooledSteps > pooledStepsBeforeDefault;
+            }, TDuration::Seconds(30));
+        }
     }
 
     Y_UNIT_TEST(ResetOptionsClassNameAliases) {

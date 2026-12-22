@@ -64,6 +64,7 @@
 #include <ydb/library/actors/struct_log/log_stack.h>
 #include <ydb/services/metadata/service.h>
 #include <ydb/services/workload_manager/common/helpers.h>
+#include <ydb/services/workload_manager/gateway.h>
 
 #include <library/cpp/lwtrace/mon/mon_lwtrace.h>
 #include <util/generic/object_counter.h>
@@ -531,7 +532,12 @@ TString TColumnShard::GetCompactionPool() const {
         return {};
     }
     const auto& index = TablesManager.GetPrimaryIndexSafe().GetVersionedIndex();
-    return index.IsEmpty() ? TString{} : index.GetLastSchema()->GetIndexInfo().GetCompactionResourcePool();
+    if (const TString pool = index.IsEmpty() ? TString{} : index.GetLastSchema()->GetIndexInfo().GetCompactionResourcePool()) {
+        return pool;
+    }
+    // Like a query without an explicit pool, a table without the option does not wait for an absent pool.
+    const TString& pool = app.ColumnShardConfig.GetDefaultCompactionResourcePool();
+    return pool && app.WorkloadManagerGateway && app.WorkloadManagerGateway->GetPoolSettings(DatabaseId, pool) ? pool : TString{};
 }
 
 void TColumnShard::TryScheduleCompaction(const std::set<TInternalPathId>& pathIds) {

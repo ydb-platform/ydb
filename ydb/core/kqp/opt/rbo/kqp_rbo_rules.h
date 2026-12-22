@@ -452,7 +452,7 @@ class TPushSimpleJoinFilterRule : public IRule {
     virtual bool MatchAndApply(TIntrusivePtr<IOperator> &input, TRBOContext &ctx, TPlanProps &props) override;
 };
 
-// FIXME: Remove synthetic keys once physical joins support keyless outer/semi/only joins directly.
+// Supply equality keys for joins that cannot run keyless.
 class TAddKeylessJoinKeysRule final : public IRule {
 public:
     TAddKeylessJoinKeysRule()

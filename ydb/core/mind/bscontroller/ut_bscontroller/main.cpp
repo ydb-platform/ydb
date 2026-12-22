@@ -5,10 +5,13 @@
 #include <ydb/core/mind/bscontroller/bsc.h>
 #include <ydb/core/mind/bscontroller/indir.h>
 #include <ydb/core/mind/bscontroller/impl.h>
+#include <ydb/core/mind/bscontroller/storage_stats_calculator.h>
+#include <ydb/core/mind/bscontroller/sys_view.h>
 #include <ydb/core/mind/bscontroller/types.h>
 #include <ydb/core/mind/bscontroller/ut_helpers.h>
 #include <ydb/core/protos/blobstorage_config.pb.h>
 #include <ydb/core/protos/blobstorage_distributed_config.pb.h>
+#include <ydb/core/sys_view/common/events.h>
 #include <ydb/core/testlib/basics/helpers.h>
 #include <ydb/core/testlib/basics/runtime.h>
 #include <ydb/core/testlib/tablet_helpers.h>
@@ -19,9 +22,12 @@
 
 #include <util/datetime/cputimer.h>
 #include <util/random/random.h>
+#include <util/stream/str.h>
+#include <util/ysaveload.h>
 
 #include <google/protobuf/text_format.h>
 
+#include <algorithm>
 #include <optional>
 
 using namespace NActors;
@@ -1253,6 +1259,72 @@ Y_UNIT_TEST_SUITE(BsControllerConfig) {
         }
     }
 
+    Y_UNIT_TEST(SystemViewGroupsEmptyOpenRange) {
+        TEnvironmentSetup env(1, 1);
+        bool activeZone;
+        env.Prepare("", [](TTestActorRuntime&) {}, activeZone);
+        env.DisableLogging();
+
+        NKikimrBlobStorage::TConfigRequest config;
+        env.DefineBox(1, "test box", {
+            {"/dev/disk1", NKikimrBlobStorage::ROT, false, false, 0},
+        }, env.GetNodes(), config);
+        env.DefineStoragePool(1, 1, "test pool", 1, NKikimrBlobStorage::ROT, false, config, "none");
+        UNIT_ASSERT(env.Invoke(config).GetSuccess());
+        env.Runtime->SimulateSleep(TDuration::Seconds(10));
+
+        using TEvSysView = NSysView::TEvSysView;
+        const TActorId edge = env.Runtime->AllocateEdgeActor();
+        env.Runtime->SendToPipe(env.TabletId, edge, new TEvSysView::TEvGetGroupsRequest,
+            env.NodeId, GetPipeConfigWithRetries());
+        auto groups = env.Runtime->GrabEdgeEventRethrow<TEvSysView::TEvGetGroupsResponse>(edge);
+        UNIT_ASSERT_VALUES_EQUAL(groups->Get()->Record.EntriesSize(), 1);
+        const ui32 groupId = groups->Get()->Record.GetEntries(0).GetKey().GetGroupId();
+
+        auto request = MakeHolder<TEvSysView::TEvGetGroupsRequest>();
+        request->Record.MutableFrom()->SetGroupId(groupId);
+        request->Record.SetInclusiveFrom(false);
+        request->Record.MutableTo()->SetGroupId(groupId);
+        request->Record.SetInclusiveTo(false);
+        env.Runtime->SendToPipe(env.TabletId, edge, request.Release(), env.NodeId, GetPipeConfigWithRetries());
+        auto response = env.Runtime->GrabEdgeEventRethrow<TEvSysView::TEvGetGroupsResponse>(edge);
+        UNIT_ASSERT_VALUES_EQUAL(response->Get()->Record.EntriesSize(), 0);
+    }
+
+    Y_UNIT_TEST(SystemViewGroupsReversedRange) {
+        TEnvironmentSetup env(1, 1);
+        bool activeZone;
+        env.Prepare("", [](TTestActorRuntime&) {}, activeZone);
+        env.DisableLogging();
+
+        NKikimrBlobStorage::TConfigRequest config;
+        env.DefineBox(1, "test box", {
+            {"/dev/disk1", NKikimrBlobStorage::ROT, false, false, 0},
+        }, env.GetNodes(), config);
+        env.DefineStoragePool(1, 1, "test pool", 2, NKikimrBlobStorage::ROT, false, config, "none");
+        UNIT_ASSERT(env.Invoke(config).GetSuccess());
+        env.Runtime->SimulateSleep(TDuration::Seconds(10));
+
+        using TEvSysView = NSysView::TEvSysView;
+        const TActorId edge = env.Runtime->AllocateEdgeActor();
+        env.Runtime->SendToPipe(env.TabletId, edge, new TEvSysView::TEvGetGroupsRequest,
+            env.NodeId, GetPipeConfigWithRetries());
+        auto groups = env.Runtime->GrabEdgeEventRethrow<TEvSysView::TEvGetGroupsResponse>(edge);
+        UNIT_ASSERT_VALUES_EQUAL(groups->Get()->Record.EntriesSize(), 2);
+        const ui32 fromGroupId = groups->Get()->Record.GetEntries(1).GetKey().GetGroupId();
+        const ui32 toGroupId = groups->Get()->Record.GetEntries(0).GetKey().GetGroupId();
+        UNIT_ASSERT(toGroupId < fromGroupId);
+
+        auto request = MakeHolder<TEvSysView::TEvGetGroupsRequest>();
+        request->Record.MutableFrom()->SetGroupId(fromGroupId);
+        request->Record.SetInclusiveFrom(true);
+        request->Record.MutableTo()->SetGroupId(toGroupId);
+        request->Record.SetInclusiveTo(false);
+        env.Runtime->SendToPipe(env.TabletId, edge, request.Release(), env.NodeId, GetPipeConfigWithRetries());
+        auto response = env.Runtime->GrabEdgeEventRethrow<TEvSysView::TEvGetGroupsResponse>(edge);
+        UNIT_ASSERT_VALUES_EQUAL(response->Get()->Record.EntriesSize(), 0);
+    }
+
     Y_UNIT_TEST(EmptyPhysicalGroupIsNotListableAndDoesNotCrashResourceCalculation) {
         TBlobStorageController::TGroupInfo group(TGroupId::FromValue(0x8200000f), 2, 0,
             TBlobStorageGroupType::Erasure4Plus2Block, 0, NKikimrBlobStorage::TVDiskKind::Default,
@@ -1659,6 +1731,56 @@ Y_UNIT_TEST_SUITE(BsControllerConfig) {
             UNIT_ASSERT(!response.GetStatus(1).GetSuccess());
             UNIT_ASSERT_VALUES_EQUAL(response.GetStatus(1).GetErrorDescription(), "command must be sole");
         });
+    }
+
+    Y_UNIT_TEST(StorageStatsSkipsPDisksWithoutHostLocations) {
+        TEnvironmentSetup env(1, 1);
+        env.SetupRuntime(1, 1);
+        TTestBasicRuntime& runtime = *env.Runtime;
+        const ui32 nodeId = runtime.GetNodeId(0);
+
+        NKikimrBlobStorage::TStorageConfig config;
+        auto* node = config.AddAllNodes();
+        node->SetNodeId(nodeId);
+        node->SetHost("host");
+        node->SetPort(19001);
+        node->MutableLocation()->SetDataCenter("dc");
+        node->MutableLocation()->SetRack("rack");
+        const THostRecordMap hosts = std::make_shared<THostRecordMapImpl>(config);
+
+        TControllerSystemViewsState state;
+        NKikimrSysView::TPDiskInfo disk;
+        disk.SetBoxId(1);
+        disk.SetCategory(TPDiskCategory(NPDisk::DEVICE_TYPE_ROT, 0).GetRaw());
+        disk.SetExpectedSlotCount(2);
+        disk.SetNumActiveSlots(1);
+        disk.SetSlotSizeInUnits(1);
+        disk.SetTotalSize(200);
+        disk.SetEnforcedDynamicSlotSize(100);
+        state.PDisks.emplace(TPDiskId(nodeId, 1), disk);
+        state.PDisks.emplace(TPDiskId(nodeId + 1, 1), disk);
+
+        const TSet<TBlobStorageController::TStoragePoolInfo::TPDiskFilter> filters{
+            {.Type = NKikimrBlobStorage::ROT}};
+        TStringStream filterData;
+        Save(&filterData, filters);
+        NKikimrSysView::TStoragePoolInfo& pool = state.StoragePools[{1, 1}];
+        pool.SetPDiskFilter(TBlobStorageController::TStoragePoolInfo::TPDiskFilter::ToString(filters));
+        pool.SetPDiskFilterData(filterData.Str());
+        pool.SetErasureSpeciesV2("none");
+
+        const TActorId edge = runtime.AllocateEdgeActor();
+        runtime.Register(CreateStorageStatsCoroCalculator(state, hosts, 0, 0).release(),
+            0, 0, TMailboxType::Simple, 0, edge);
+        const TAutoPtr<TEventHandle<TEvCalculateStorageStatsResponse>> response =
+            runtime.GrabEdgeEventRethrow<TEvCalculateStorageStatsResponse>(edge);
+        const std::vector<NKikimrSysView::TStorageStatsEntry>& stats = response->Get()->StorageStats;
+        const auto entry = std::find_if(stats.begin(), stats.end(), [](const NKikimrSysView::TStorageStatsEntry& item) {
+            return item.GetErasureSpecies() == "none";
+        });
+        UNIT_ASSERT(entry != stats.end());
+        UNIT_ASSERT_VALUES_EQUAL(entry->GetAvailableGroupsToCreate(), 1);
+        UNIT_ASSERT_VALUES_EQUAL(entry->GetImmediateGroupsToCreate(), 1);
     }
 
     Y_UNIT_TEST(UnsupportedCommandError) {

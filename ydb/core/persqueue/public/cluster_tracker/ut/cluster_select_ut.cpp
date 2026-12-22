@@ -41,6 +41,8 @@ Y_UNIT_TEST_SUITE(TClusterSelectTest) {
         // Malformed pairs are skipped, the rest is kept.
         UNIT_ASSERT(ParseClusterWeightsCsv("klg,sas:4,:5,vla:,myt:x,iva:-1,man:1:2")
             == TParsed(TWeights{{"sas", 4}}, {}));
+        // A repeated numeric weight keeps the last value.
+        UNIT_ASSERT(ParseClusterWeightsCsv("klg:2,klg:3") == TParsed(TWeights{{"klg", 3}}, {}));
     }
 
     Y_UNIT_TEST(ParseClusterWeightsCsvDisabled) {

@@ -377,7 +377,7 @@ Y_UNIT_TEST_SUITE(BatchMemory) {
         batch.AddBlob(MakeSimpleBlob("sidC", 5, "data-c1", 3, true, 100, "pk", "hk"));
         batch.AddBlob(MakeSimpleBlob("sidB", 2, "data-b2", 2));
         batch.Pack();
-        UNIT_ASSERT(batch.Header.GetFormat() == NKikimrPQ::TBatchHeader::ECompressed);
+        UNIT_ASSERT_VALUES_EQUAL(batch.Header.GetFormat(), static_cast<ui32>(NKikimrPQ::TBatchHeader::ECompressed));
 
         TVector<TClientBlob> blobs;
         batch.UnpackTo(&blobs);
@@ -1126,7 +1126,11 @@ Y_UNIT_TEST_SUITE(BatchUnpackMalformed) {
     TBatch MakePackedBatch(ui32 blobCount) {
         TBatch batch(0, 0);
         for (ui32 i = 0; i < blobCount; ++i) {
-            batch.AddBlob(MakeSimpleBlob("src", i + 1, TString(1 + i, 'a' + i)));
+            auto ts = TInstant::Seconds(101 + i);
+            batch.AddBlob(TClientBlob(
+                TString("src"), i + 1, TString(1 + i, 'a' + i), TMaybe<TPartData>(),
+                ts, ts + TDuration::Seconds(1), 0, "", ""
+            ));
         }
         batch.Pack();
         return batch;

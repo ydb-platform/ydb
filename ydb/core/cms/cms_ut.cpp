@@ -2075,6 +2075,19 @@ Y_UNIT_TEST_SUITE(TCmsTest) {
         );
     }
 
+    Y_UNIT_TEST(VDisksEvictionUnknownHostLeavesNoRequest)
+    {
+        TCmsTestEnv env(TTestEnvOpts(8).WithSentinel());
+        auto reply = env.CheckPermissionRequest(
+            MakePermissionRequest(TRequestOptions("user").WithEvictVDisks(),
+                MakeAction(TAction::SHUTDOWN_HOST, "unknown-host", 60000000)),
+            TStatus::NO_SUCH_HOST);
+        UNIT_ASSERT_VALUES_EQUAL(reply.PermissionsSize(), 0);
+        env.CheckListRequests("user", 0);
+        env.RestartCms();
+        env.CheckListRequests("user", 0);
+    }
+
     Y_UNIT_TEST(VDisksEvictionShouldFailOnUnsupportedAction)
     {
         TCmsTestEnv env(TTestEnvOpts(8).WithSentinel());

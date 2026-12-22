@@ -19,7 +19,7 @@ TVector<TString> ParseFnxClusterCsv(TStringBuf csv);
 
 // "cluster:weight" pairs separated by `,` or `;`. Malformed pairs are skipped.
 // The second map contains explicit client write overrides: "+" allows (true), "-" denies (false).
-// Numeric weights do not set an override.
+// Numeric weights do not set an override. A later numeric weight overwrites an earlier one.
 std::pair<absl::flat_hash_map<TString, ui64>, absl::flat_hash_map<TString, bool>> ParseClusterWeightsCsv(TStringBuf csv);
 
 // `tableName` next to the Cluster table: `.../Cluster` -> `.../<tableName>`.

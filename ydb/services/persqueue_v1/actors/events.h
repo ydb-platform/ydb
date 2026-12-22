@@ -474,12 +474,13 @@ struct TEvPQProxy {
 
     struct TEvPartitionStatus : public NActors::TEventLocal<TEvPartitionStatus, EvPartitionStatus> {
         TEvPartitionStatus(const TPartitionId& partition,
-                           const ui64 offset, const ui64 endOffset, const ui64 writeTimestampEstimateMs, ui64 nodeId, ui64 generation,
+                           const ui64 offset, TMaybe<ui64> retainedStartOffset, const ui64 endOffset, const ui64 writeTimestampEstimateMs, ui64 nodeId, ui64 generation,
                            const TExplicitType<bool> clientHasAnyCommits,
                            const TExplicitType<ui64> readOffset,
                            const TExplicitType<bool> init = true)
             : Partition(partition)
             , Offset(offset)
+            , RetainedStartOffset(std::move(retainedStartOffset))
             , EndOffset(endOffset)
             , ClientHasAnyCommits(clientHasAnyCommits)
             , WriteTimestampEstimateMs(writeTimestampEstimateMs)
@@ -491,6 +492,7 @@ struct TEvPQProxy {
 
         TPartitionId Partition;
         ui64 Offset;
+        TMaybe<ui64> RetainedStartOffset;
         ui64 EndOffset;
         bool ClientHasAnyCommits;
         ui64 WriteTimestampEstimateMs;
@@ -653,6 +655,7 @@ struct TEvPQProxy {
 
         std::vector<ui32> AdjacentPartitionIds;
         std::vector<ui32> ChildPartitionIds;
+        std::vector<NKikimrPQ::TPartitionKeyRange> ChildPartitionKeyRanges;
 
         ui64 EndOffset;
     };

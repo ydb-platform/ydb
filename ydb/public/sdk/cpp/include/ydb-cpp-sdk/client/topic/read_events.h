@@ -6,6 +6,9 @@
 
 #include <util/datetime/base.h>
 
+#include <optional>
+#include <string>
+#include <vector>
 
 namespace NYdb::inline Dev::NTopic {
 
@@ -282,10 +285,22 @@ struct TReadSessionEvent {
     struct TStartPartitionSessionEvent: public TPartitionSessionAccessor,
                                         public TPrintable<TStartPartitionSessionEvent> {
         explicit TStartPartitionSessionEvent(TPartitionSession::TPtr, uint64_t committedOffset, uint64_t endOffset);
+        explicit TStartPartitionSessionEvent(TPartitionSession::TPtr, uint64_t committedOffset, uint64_t readOffset,
+                                            uint64_t endOffset, std::optional<uint64_t> retainedStartOffset);
 
         //! Current committed offset in partition session.
         uint64_t GetCommittedOffset() const {
             return CommittedOffset;
+        }
+
+        //! Read position reported when the partition session starts.
+        uint64_t GetReadOffset() const {
+            return ReadOffset;
+        }
+
+        //! Earliest retained offset, when reported by the server.
+        std::optional<uint64_t> GetRetainedStartOffset() const {
+            return RetainedStartOffset;
         }
 
         //! Offset of first not existing message in partition session.
@@ -300,7 +315,9 @@ struct TReadSessionEvent {
 
     private:
         uint64_t CommittedOffset;
+        uint64_t ReadOffset;
         uint64_t EndOffset;
+        std::optional<uint64_t> RetainedStartOffset;
     };
 
     //! Server command for stopping and destroying partition session.
@@ -325,7 +342,14 @@ struct TReadSessionEvent {
     //! Server command for ending partition session.
     //! This is a hint that all messages from the partition have been read and will no longer appear, and that the client must commit offsets.
     struct TEndPartitionSessionEvent: public TPartitionSessionAccessor, public TPrintable<TEndPartitionSessionEvent> {
+        struct TPartitionKeyRange {
+            std::optional<std::string> FromBound; //!< Inclusive, absent for an unbounded lower end.
+            std::optional<std::string> ToBound;   //!< Exclusive, absent for an unbounded upper end.
+        };
+
         TEndPartitionSessionEvent(TPartitionSession::TPtr partitionSession, std::vector<uint32_t>&& adjacentPartitionIds, std::vector<uint32_t>&& childPartitionIds);
+        TEndPartitionSessionEvent(TPartitionSession::TPtr partitionSession, std::vector<uint32_t>&& adjacentPartitionIds,
+                                  std::vector<uint32_t>&& childPartitionIds, std::vector<TPartitionKeyRange>&& childPartitionKeyRanges);
 
         //! A list of the partition IDs that also participated in the partition's merge.
         const std::vector<uint32_t>& GetAdjacentPartitionIds() const {
@@ -337,6 +361,11 @@ struct TReadSessionEvent {
             return ChildPartitionIds;
         }
 
+        //! Key ranges in the same order as GetChildPartitionIds(). Empty for older servers.
+        const std::vector<TPartitionKeyRange>& GetChildPartitionKeyRanges() const {
+            return ChildPartitionKeyRanges;
+        }
+
         //! Confirm partition session destruction.
         //! Confirm has no effect if TPartitionSessionClosedEvent for same partition session with is received.
         void Confirm();
@@ -344,6 +373,7 @@ struct TReadSessionEvent {
     private:
         std::vector<uint32_t> AdjacentPartitionIds;
         std::vector<uint32_t> ChildPartitionIds;
+        std::vector<TPartitionKeyRange> ChildPartitionKeyRanges;
     };
 
     //! Status for partition session requested via TPartitionSession::RequestStatus()

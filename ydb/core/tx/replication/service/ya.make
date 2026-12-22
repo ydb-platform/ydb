@@ -2,10 +2,12 @@ LIBRARY()
 
 PEERDIR(
     library/cpp/json
+    library/cpp/string_utils/base64
     ydb/core/base
     ydb/core/change_exchange
     ydb/core/fq/libs/row_dispatcher/events
     ydb/core/io_formats/cell_maker
+    ydb/core/io_formats/json
     ydb/core/protos
     ydb/core/scheme
     ydb/core/scheme_types

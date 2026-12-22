@@ -317,9 +317,17 @@ void TPrintable<TCommitOffsetAcknowledgementEvent>::DebugString(TStringBuilder& 
 
 TStartPartitionSessionEvent::TStartPartitionSessionEvent(TPartitionSession::TPtr partitionSession, uint64_t committedOffset,
                                                          uint64_t endOffset)
+    : TStartPartitionSessionEvent(std::move(partitionSession), committedOffset, committedOffset, endOffset, std::nullopt) {
+}
+
+TStartPartitionSessionEvent::TStartPartitionSessionEvent(TPartitionSession::TPtr partitionSession, uint64_t committedOffset,
+                                                         uint64_t readOffset, uint64_t endOffset,
+                                                         std::optional<uint64_t> retainedStartOffset)
     : TPartitionSessionAccessor(std::move(partitionSession))
     , CommittedOffset(committedOffset)
-    , EndOffset(endOffset) {
+    , ReadOffset(readOffset)
+    , EndOffset(endOffset)
+    , RetainedStartOffset(retainedStartOffset) {
 }
 
 void TStartPartitionSessionEvent::Confirm(std::optional<uint64_t> readOffset, std::optional<uint64_t> commitOffset, std::optional<uint64_t> maxOffset) {
@@ -366,9 +374,15 @@ void TPrintable<TStopPartitionSessionEvent>::DebugString(TStringBuilder& ret, bo
 // NTopic::TReadSessionEvent::TEndPartitionSessionEvent
 
 TEndPartitionSessionEvent::TEndPartitionSessionEvent(TPartitionSession::TPtr partitionSession, std::vector<ui32>&& adjacentPartitionIds, std::vector<ui32>&& childPartitionIds)
+    : TEndPartitionSessionEvent(std::move(partitionSession), std::move(adjacentPartitionIds), std::move(childPartitionIds), {}) {
+}
+
+TEndPartitionSessionEvent::TEndPartitionSessionEvent(TPartitionSession::TPtr partitionSession, std::vector<ui32>&& adjacentPartitionIds,
+                                                     std::vector<ui32>&& childPartitionIds, std::vector<TPartitionKeyRange>&& childPartitionKeyRanges)
     : TPartitionSessionAccessor(std::move(partitionSession))
     , AdjacentPartitionIds(std::move(adjacentPartitionIds))
-    , ChildPartitionIds(std::move(childPartitionIds)) {
+    , ChildPartitionIds(std::move(childPartitionIds))
+    , ChildPartitionKeyRanges(std::move(childPartitionKeyRanges)) {
 }
 
 void TEndPartitionSessionEvent::Confirm() {

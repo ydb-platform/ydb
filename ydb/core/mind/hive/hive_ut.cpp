@@ -18358,6 +18358,9 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         UNIT_ASSERT_VALUES_EQUAL_C(GetSimpleCounter(runtime, hiveTablet, NHive::COUNTER_SHRINK_HISTORY_ENTRIES), 0,
             "remaining history is reported before any shrink was asked for");
 
+        ui32 moveDataSeen = 0;
+        auto moveDataObserver = runtime.AddObserver<TEvTablet::TEvMoveData>([&](auto&&) { ++moveDataSeen; });
+
         ui32 group;
         for (int attempt = 0;; ++attempt) {
             UNIT_ASSERT_LE(attempt, 10);
@@ -18375,9 +18378,7 @@ Y_UNIT_TEST_SUITE(THiveTest) {
                 break;
             }
         }
-        ui32 moveDataSeen = 0;
-        auto moveDataObserver = runtime.AddObserver<TEvTablet::TEvMoveData>([&](auto&&) { ++moveDataSeen; });
-        {
+        if (moveDataSeen == 0) {
             TDispatchOptions options;
             options.FinalEvents.emplace_back(TEvTablet::EvMoveData);
             runtime.DispatchEvents(options, TDuration::Seconds(30));

@@ -4353,11 +4353,25 @@ NKikimrSchemeOp::TChangefeedUnderlyingTopics ConvertChangefeedUnderlyingTopics(
     return result;
 }
 
+static TString SerializeIfPresent(bool present, const google::protobuf::Message& message) {
+    return present ? message.SerializeAsString() : TString();
+}
+
 void TSchemeShard::PersistBackupSettings(
         NIceDb::TNiceDb& db,
         TPathId pathId,
         const NKikimrSchemeOp::TBackupTask& settings)
 {
+    // NULL means that the DataShard chooses prefixes. An explicitly empty plan
+    // means that the backup must list no materialized indexes, including after reboot.
+    const TString prefixBytes = settings.GetIndexExportPrefixes().SerializeAsString();
+    const auto prefixUpdate = [&]<class TColumn>() -> NIceDb::TUpdateOp {
+        if (settings.HasIndexExportPrefixes()) {
+            return NIceDb::TUpdate<TColumn>(prefixBytes);
+        }
+        return NIceDb::TNull<TColumn>();
+    };
+
 #define PERSIST_BACKUP_SETTINGS(Kind) \
     if (settings.Has##Kind()) { \
         if (IsLocalId(pathId)) { \
@@ -4370,7 +4384,10 @@ void TSchemeShard::PersistBackupSettings(
                 NIceDb::TUpdate<Schema::BackupSettings::ChangefeedUnderlyingTopics>(ConvertChangefeedUnderlyingTopics(settings.GetChangefeedUnderlyingTopics()).SerializeAsString()), \
                 NIceDb::TUpdate<Schema::BackupSettings::NumberOfRetries>(settings.GetNumberOfRetries()), \
                 NIceDb::TUpdate<Schema::BackupSettings::EnableChecksums>(settings.GetEnableChecksums()), \
-                NIceDb::TUpdate<Schema::BackupSettings::EnablePermissions>(settings.GetEnablePermissions())); \
+                NIceDb::TUpdate<Schema::BackupSettings::EnablePermissions>(settings.GetEnablePermissions()), \
+                NIceDb::TUpdate<Schema::BackupSettings::EncryptionSettings>(SerializeIfPresent(settings.HasEncryptionSettings(), settings.GetEncryptionSettings())), \
+                NIceDb::TUpdate<Schema::BackupSettings::Compression>(SerializeIfPresent(settings.HasCompression(), settings.GetCompression())), \
+                prefixUpdate.operator()<Schema::BackupSettings::IndexExportPrefixes>()); \
         } else { \
             db.Table<Schema::MigratedBackupSettings>().Key(pathId.OwnerId, pathId.LocalPathId).Update( \
                 NIceDb::TUpdate<Schema::MigratedBackupSettings::TableName>(settings.GetTableName()), \
@@ -4381,7 +4398,10 @@ void TSchemeShard::PersistBackupSettings(
                 NIceDb::TUpdate<Schema::MigratedBackupSettings::ChangefeedUnderlyingTopics>(ConvertChangefeedUnderlyingTopics(settings.GetChangefeedUnderlyingTopics()).SerializeAsString()), \
                 NIceDb::TUpdate<Schema::MigratedBackupSettings::NumberOfRetries>(settings.GetNumberOfRetries()), \
                 NIceDb::TUpdate<Schema::MigratedBackupSettings::EnableChecksums>(settings.GetEnableChecksums()), \
-                NIceDb::TUpdate<Schema::MigratedBackupSettings::EnablePermissions>(settings.GetEnablePermissions())); \
+                NIceDb::TUpdate<Schema::MigratedBackupSettings::EnablePermissions>(settings.GetEnablePermissions()), \
+                NIceDb::TUpdate<Schema::MigratedBackupSettings::EncryptionSettings>(SerializeIfPresent(settings.HasEncryptionSettings(), settings.GetEncryptionSettings())), \
+                NIceDb::TUpdate<Schema::MigratedBackupSettings::Compression>(SerializeIfPresent(settings.HasCompression(), settings.GetCompression())), \
+                prefixUpdate.operator()<Schema::MigratedBackupSettings::IndexExportPrefixes>()); \
         } \
     }
 
@@ -5789,6 +5809,10 @@ void TSchemeShard::OnActivateExecutor(const TActorContext &ctx) {
     MaxRestoreBuildIndexShardsInFlight = appData->SchemeShardConfig.GetMaxRestoreBuildIndexShardsInFlight();
     MaxBuildIndexShardsInFlight = appData->SchemeShardConfig.GetMaxBuildIndexShardsInFlight();
     MaxStoredIndexBuilds = appData->SchemeShardConfig.GetMaxStoredIndexBuilds();
+    BuildIndexMaxBatchRows = appData->SchemeShardConfig.GetBuildIndexMaxBatchRows();
+    BuildIndexMaxBatchBytes = appData->SchemeShardConfig.GetBuildIndexMaxBatchBytes();
+    BuildColumnsMaxBatchRows = appData->SchemeShardConfig.GetBuildColumnsMaxBatchRows();
+    BuildColumnsMaxBatchBytes = appData->SchemeShardConfig.GetBuildColumnsMaxBatchBytes();
     ConfigureCondErase(appData->SchemeShardConfig, ctx);
 
     SendStatsIntervalSecondsDedicated = appData->StatisticsConfig.GetBaseStatsSendIntervalSecondsDedicated();
@@ -8735,6 +8759,10 @@ void TSchemeShard::ApplyConsoleConfigs(const NKikimrConfig::TAppConfig& appConfi
         MaxRestoreBuildIndexShardsInFlight = schemeShardConfig.GetMaxRestoreBuildIndexShardsInFlight();
         MaxBuildIndexShardsInFlight = schemeShardConfig.GetMaxBuildIndexShardsInFlight();
         MaxStoredIndexBuilds = schemeShardConfig.GetMaxStoredIndexBuilds();
+        BuildIndexMaxBatchRows = schemeShardConfig.GetBuildIndexMaxBatchRows();
+        BuildIndexMaxBatchBytes = schemeShardConfig.GetBuildIndexMaxBatchBytes();
+        BuildColumnsMaxBatchRows = schemeShardConfig.GetBuildColumnsMaxBatchRows();
+        BuildColumnsMaxBatchBytes = schemeShardConfig.GetBuildColumnsMaxBatchBytes();
         ConfigureCondErase(schemeShardConfig, ctx);
     } else {
         // The notification dropped the whole section: rebuild the split/merge

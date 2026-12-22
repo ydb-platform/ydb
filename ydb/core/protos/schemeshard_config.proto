@@ -47,4 +47,14 @@ message TSchemeShardConfig {
 
     // maximum recent index build operations to maintain (older ones are removed)
     optional uint32 MaxStoredIndexBuilds = 11 [default = 1000];
+
+    // Default scan batch limits for index build operations.
+    optional uint32 BuildIndexMaxBatchRows = 13 [default = 50000];
+    optional uint64 BuildIndexMaxBatchBytes = 14 [default = 8388608];
+
+    // Default scan batch limits for column build operations.
+    // Column backfill uploads are per-row read-modify-write transactions, so smaller batches
+    // bound transaction size and latency impact on the source shards.
+    optional uint32 BuildColumnsMaxBatchRows = 15 [default = 1000];
+    optional uint64 BuildColumnsMaxBatchBytes = 16 [default = 1048576];
 }

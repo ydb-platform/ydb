@@ -367,7 +367,7 @@ namespace NKikimr::NBlobDepot {
 
     void TS3Manager::ScheduleScan(TDuration delay) {
         if (!std::exchange(ScanScheduled, true)) {
-            TActivationContext::Schedule(delay, IEventHandle::Create(TEvPrivate::EvResumeS3Scan, 0, Self->SelfId(), {}, nullptr, 0));
+            TActivationContext::Schedule(delay, new IEventHandle(TEvPrivate::EvResumeS3Scan, 0, Self->SelfId(), {}, nullptr, 0));
         }
     }
 

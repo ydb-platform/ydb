@@ -25,15 +25,15 @@ namespace NKikimr::NBlobDepot {
 
     void TData::TResolveResultAccumulator::Send(NKikimrProto::EReplyStatus status, std::optional<TString> errorReason) {
         auto sendResult = [&](std::unique_ptr<TEvBlobDepot::TEvResolveResult> ev) {
-            TAutoPtr<IEventHandle> handle = IEventHandle::Create(Sender, Recipient, ev.release(), 0, Cookie);
+            auto handle = std::make_unique<IEventHandle>(Sender, Recipient, ev.release(), 0, Cookie);
             if (InterconnectSession) {
                 handle->Rewrite(TEvInterconnect::EvForward, InterconnectSession);
             }
-            TActivationContext::Send(handle);
+            TActivationContext::Send(handle.release());
         };
 
         if (status != NKikimrProto::OK) {
-            return sendResult(NActors::MakeEventUnique<TEvBlobDepot::TEvResolveResult>(status, std::move(errorReason)));
+            return sendResult(std::make_unique<TEvBlobDepot::TEvResolveResult>(status, std::move(errorReason)));
         }
 
         size_t lastResponseSize = 0;
@@ -51,7 +51,7 @@ namespace NKikimr::NBlobDepot {
                 if (ev) {
                     sendResult(std::move(ev));
                 }
-                ev = NActors::MakeEventUnique<TEvBlobDepot::TEvResolveResult>(NKikimrProto::OVERRUN, std::nullopt);
+                ev = std::make_unique<TEvBlobDepot::TEvResolveResult>(NKikimrProto::OVERRUN, std::nullopt);
                 lastResponseSize = ev->CalculateSerializedSize();
             }
             item.Swap(ev->Record.AddResolvedKeys());
@@ -62,7 +62,7 @@ namespace NKikimr::NBlobDepot {
             ev->Record.SetStatus(NKikimrProto::OK);
             sendResult(std::move(ev));
         } else { // no items in response -- all got filtered out
-            sendResult(NActors::MakeEventUnique<TEvBlobDepot::TEvResolveResult>(NKikimrProto::OK, std::nullopt));
+            sendResult(std::make_unique<TEvBlobDepot::TEvResolveResult>(NKikimrProto::OK, std::nullopt));
         }
     }
 

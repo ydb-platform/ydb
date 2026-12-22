@@ -606,7 +606,7 @@ public:
         YDB_LOG_DEBUG("Sending TEvControllerScrubStartQuantum",
             {"marker", "BSC13"},
             {"msg", ev->ToString()});
-        TActivationContext::Send(IEventHandle::Create(MakeBlobStorageNodeWardenID(scrub->VSlotId.NodeId), Self->SelfId(),
+        TActivationContext::Send(new IEventHandle(MakeBlobStorageNodeWardenID(scrub->VSlotId.NodeId), Self->SelfId(),
             ev.release(), 0, scrub->Cookie));
         SetInProgress(scrub);
         if (!scrub->State) { // scrubbing has just started for this disk

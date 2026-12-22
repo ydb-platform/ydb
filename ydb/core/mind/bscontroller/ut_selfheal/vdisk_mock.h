@@ -57,7 +57,7 @@ public:
     }
 
     void StopActor() {
-        TActivationContext::Send(IEventHandle::Create(TEvents::TSystem::Poison, 0, GetActorId(), {}, {}, 0));
+        TActivationContext::Send(new IEventHandle(TEvents::TSystem::Poison, 0, GetActorId(), {}, {}, 0));
         YDB_LOG_DEBUG_CTX_COMP(*TlsActivationContext, NKikimrServices::BS_NODE, "Destroyed",
             {"nodeId", NodeId},
             {"VDiskId", VDiskId});

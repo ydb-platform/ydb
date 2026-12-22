@@ -596,7 +596,7 @@ struct THarness {
     std::vector<NJson::TJsonValue> Logs(TStringBuf eventName) {
         // A logger mailbox barrier ensures all preceding actor logs reached the
         // actual native JSON backend before inspecting its output.
-        Runtime.SendAsync(NActors::IEventHandle::Create(Runtime.GetLogSettings(0)->LoggerActorId, Edge,
+        Runtime.SendAsync(new NActors::IEventHandle(Runtime.GetLogSettings(0)->LoggerActorId, Edge,
             new NActors::TLogComponentLevelRequest(NActors::NLog::PRI_DEBUG, SkipperLogComponent)));
         Runtime.GrabEdgeEvent<NActors::TLogComponentLevelResponse>(Edge);
         std::vector<NJson::TJsonValue> result;

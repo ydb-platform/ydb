@@ -301,7 +301,7 @@ namespace NKikimr::NBlobDepot {
         const TMonotonic now = TActivationContext::Monotonic();
         if (now < DeleteThrottleUntil) {
             if (!DeleteWakeupScheduled) {
-                TActivationContext::Schedule(DeleteThrottleUntil, IEventHandle::Create(TEvPrivate::EvDeleteThrottleWakeup,
+                TActivationContext::Schedule(DeleteThrottleUntil, new IEventHandle(TEvPrivate::EvDeleteThrottleWakeup,
                     0, Self->SelfId(), {}, nullptr, 0));
                 DeleteWakeupScheduled = true;
             }

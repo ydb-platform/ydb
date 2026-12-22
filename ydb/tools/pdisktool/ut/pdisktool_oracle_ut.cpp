@@ -110,7 +110,7 @@ struct TYard {
 
     void Stop() {
         Call<TEvYardControlResult>(NActors::NewEvent<TEvYardControl>(TEvYardControl::PDiskStop, nullptr));
-        Runtime->Send(IEventHandle::Create(PDiskActor, Edge, new NActors::TEvents::TEvPoisonPill));
+        Runtime->Send(new IEventHandle(PDiskActor, Edge, new NActors::TEvents::TEvPoisonPill));
     }
 };
 

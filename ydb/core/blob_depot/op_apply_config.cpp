@@ -48,7 +48,7 @@ namespace NKikimr::NBlobDepot {
             });
             auto ev = std::make_unique<TEvBlobDepot::TEvPushNotify>();
             ev->Record.SetRevokeBlockLeases(true);
-            TActivationContext::Send(IEventHandle::Create(connection.AgentId, connection.PipeServerId, ev.release(), 0, id));
+            TActivationContext::Send(new IEventHandle(connection.AgentId, connection.PipeServerId, ev.release(), 0, id));
         }
     }
 
@@ -264,7 +264,7 @@ namespace NKikimr::NBlobDepot {
         };
 
         auto responseEvent = std::make_unique<TEvBlobDepot::TEvApplyConfigResult>(TabletID(), ev->Get()->Record.GetTxId());
-        auto response = IEventHandle::CreateUnique(ev->Sender, SelfId(), responseEvent.release(), 0, ev->Cookie);
+        auto response = std::make_unique<IEventHandle>(ev->Sender, SelfId(), responseEvent.release(), 0, ev->Cookie);
         Execute(std::make_unique<TTxApplyConfig>(this, *ev->Get(), std::move(response), ev->InterconnectSession));
     }
 

@@ -112,7 +112,7 @@ TActorId ValidateCmd(const TActorId& parentId, TTestActorSystem& runtime, ui32 g
 
 void ValidateNoCmd(const TActorId& parentId, TTestActorSystem& runtime) {
     runtime.Schedule(TDuration::Minutes(30),
-        IEventHandle::Create(TEvents::TSystem::Wakeup, 0, parentId, {}, nullptr, 0), nullptr, 1);
+        new IEventHandle(TEvents::TSystem::Wakeup, 0, parentId, {}, nullptr, 0), nullptr, 1);
     auto res = runtime.WaitForEdgeActorEvent({parentId});
     UNIT_ASSERT_EQUAL(res->GetTypeRewrite(), TEvents::TSystem::Wakeup);
 }
@@ -142,7 +142,7 @@ void TestGroupDeletion(bool queueNextGroup, bool completionInFlight) {
                 }
                 return true;
             };
-            runtime.Send(IEventHandle::Create(firstReassigner, parentId, new TEvBlobStorage::TEvControllerConfigResponse), 1);
+            runtime.Send(new IEventHandle(firstReassigner, parentId, new TEvBlobStorage::TEvControllerConfigResponse), 1);
             const TInstant deadline = runtime.GetClock() + TDuration::Minutes(1);
             runtime.Sim([&] { return !heldCompletion && runtime.GetClock() < deadline; });
             UNIT_ASSERT(heldCompletion);
@@ -180,7 +180,7 @@ void TestGroupDeletion(bool queueNextGroup, bool completionInFlight) {
         result->SetSuccess(true);
         result->SetConfigTxSeqNo(1);
         result->AddStatus();
-        runtime.Send(IEventHandle::Create(secondReassigner, parentId, response.release()), 1);
+        runtime.Send(new IEventHandle(secondReassigner, parentId, response.release()), 1);
         ValidateCmd(parentId, runtime, 0x82000002, 1, 0, 0, 0);
     });
 }

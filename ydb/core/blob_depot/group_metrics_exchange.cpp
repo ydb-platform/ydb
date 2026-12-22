@@ -22,7 +22,7 @@ namespace NKikimr::NBlobDepot {
         }
 
         Send(MakeBlobStorageNodeWardenID(SelfId().NodeId()), ev.release());
-        TActivationContext::Schedule(TDuration::Seconds(10), IEventHandle::Create(TEvPrivate::EvDoGroupMetricsExchange, 0,
+        TActivationContext::Schedule(TDuration::Seconds(10), new IEventHandle(TEvPrivate::EvDoGroupMetricsExchange, 0,
             SelfId(), {}, nullptr, 0));
     }
 
@@ -173,7 +173,7 @@ namespace NKikimr::NBlobDepot {
 
         if (reschedule) {
             UpdateAgentsBlockingGC();
-            TActivationContext::Schedule(Window, IEventHandle::Create(TEvPrivate::EvUpdateThroughputs, 0,
+            TActivationContext::Schedule(Window, new IEventHandle(TEvPrivate::EvUpdateThroughputs, 0,
                 SelfId(), {}, nullptr, 0));
         }
     }

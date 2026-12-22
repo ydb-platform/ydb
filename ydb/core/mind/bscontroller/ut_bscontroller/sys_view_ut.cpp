@@ -105,7 +105,7 @@ struct TFixture {
 
     auto ReadStats() {
         using TEvSysView = NSysView::TEvSysView;
-        Runtime.Send(IEventHandle::Create(Collector, Edge, new TEvSysView::TEvGetStorageStatsRequest), 0, true);
+        Runtime.Send(new IEventHandle(Collector, Edge, new TEvSysView::TEvGetStorageStatsRequest), 0, true);
         return Runtime.GrabEdgeEventRethrow<TEvSysView::TEvGetStorageStatsResponse>(Edge)->Get()->Record;
     }
 

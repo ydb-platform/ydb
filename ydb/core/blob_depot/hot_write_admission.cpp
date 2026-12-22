@@ -78,7 +78,7 @@ namespace NKikimr::NBlobDepot {
         RefreshHotWriteRate();
         if ((!HotWriteCreditQueue.empty() || !InternalHotWriteWaiters.empty())
                 && !std::exchange(HotWriteAdmissionScheduled, true)) {
-            TActivationContext::Send(IEventHandle::Create(TEvPrivate::EvRunHotWriteAdmission, 0, SelfId(), {}, nullptr, 0));
+            TActivationContext::Send(new IEventHandle(TEvPrivate::EvRunHotWriteAdmission, 0, SelfId(), {}, nullptr, 0));
         }
     }
 
@@ -158,7 +158,7 @@ namespace NKikimr::NBlobDepot {
                 agent.HotWriteCreditRecallSent = true;
                 auto ev = std::make_unique<TEvBlobDepot::TEvPushNotify>();
                 ev->Record.SetRecallHotWriteCredits(true);
-                TActivationContext::Send(IEventHandle::Create(agent.Connection->AgentId, agent.Connection->PipeServerId,
+                TActivationContext::Send(new IEventHandle(agent.Connection->AgentId, agent.Connection->PipeServerId,
                     ev.release(), 0, ++agent.LastRequestId));
             }
         }
@@ -230,7 +230,7 @@ namespace NKikimr::NBlobDepot {
                 if (available >= bytes) {
                     Y_ABORT_UNLESS(InternalHotWriteGrants.emplace(actor, bytes).second);
                     ChargeHotWriteCredits(bytes);
-                    TActivationContext::Send(IEventHandle::Create(internal->second.EventType, 0, actor, SelfId(), nullptr, 0));
+                    TActivationContext::Send(new IEventHandle(internal->second.EventType, 0, actor, SelfId(), nullptr, 0));
                     InternalHotWriteWaiters.erase(internal);
                     PreferInternalHotWrite = false;
                     continue;

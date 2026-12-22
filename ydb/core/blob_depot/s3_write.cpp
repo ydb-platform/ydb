@@ -168,7 +168,7 @@ namespace NKikimr::NBlobDepot {
             PendingPrepareWrites.push_back(std::move(ev));
             Self->TabletCounters->Simple()[NKikimrBlobDepot::COUNTER_S3_PUT_PENDING_QUEUE_SIZE] = PendingPrepareWrites.size();
             if (timeThrottled && !PutWakeupScheduled) {
-                TActivationContext::Schedule(PutThrottleUntil, IEventHandle::Create(TEvPrivate::EvPutThrottleWakeup,
+                TActivationContext::Schedule(PutThrottleUntil, new IEventHandle(TEvPrivate::EvPutThrottleWakeup,
                     0, Self->SelfId(), {}, nullptr, 0));
                 PutWakeupScheduled = true;
             }
@@ -219,7 +219,7 @@ namespace NKikimr::NBlobDepot {
             {"queueSize", PendingPrepareWrites.size()});
 
         if (!PutWakeupScheduled) {
-            TActivationContext::Schedule(PutThrottleUntil, IEventHandle::Create(TEvPrivate::EvPutThrottleWakeup,
+            TActivationContext::Schedule(PutThrottleUntil, new IEventHandle(TEvPrivate::EvPutThrottleWakeup,
                 0, Self->SelfId(), {}, nullptr, 0));
             PutWakeupScheduled = true;
         }
@@ -234,7 +234,7 @@ namespace NKikimr::NBlobDepot {
         const TMonotonic now = TActivationContext::Monotonic();
         if (now < PutThrottleUntil) {
             if (!PutWakeupScheduled && !PendingPrepareWrites.empty()) {
-                TActivationContext::Schedule(PutThrottleUntil, IEventHandle::Create(TEvPrivate::EvPutThrottleWakeup,
+                TActivationContext::Schedule(PutThrottleUntil, new IEventHandle(TEvPrivate::EvPutThrottleWakeup,
                     0, Self->SelfId(), {}, nullptr, 0));
                 PutWakeupScheduled = true;
             }

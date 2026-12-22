@@ -226,7 +226,7 @@ struct TTestEnv {
     }
 
     void CollectGarbage(const TAgent& agent, ui32 step, bool hard, std::optional<TBlobSeqId> keep = {}) {
-        auto request = NActors::MakeEventUnique<TEvBlobDepot::TEvCollectGarbage>();
+        auto request = std::make_unique<TEvBlobDepot::TEvCollectGarbage>();
         auto& record = request->Record;
         record.SetTabletId(12345);
         record.SetGeneration(1);
@@ -293,7 +293,7 @@ struct TTestEnv {
     }
 
     void Block(const TAgent& agent, ui64 tabletId) {
-        auto request = NActors::MakeEventUnique<TEvBlobDepot::TEvBlock>();
+        auto request = std::make_unique<TEvBlobDepot::TEvBlock>();
         request->Record.SetTabletId(tabletId);
         request->Record.SetBlockedGeneration(1);
         request->Record.SetIssuerGuid(123);
@@ -581,7 +581,7 @@ struct TS3WriteEnv : TTestEnv {
     }
 
     void ReplyPut(const TStorage::TEvPutObjectRequest::TPtr& put) {
-        Runtime.SendAsync(IEventHandle::Create(put->Sender, Edge, new TStorage::TEvPutObjectResponse(
+        Runtime.SendAsync(new IEventHandle(put->Sender, Edge, new TStorage::TEvPutObjectResponse(
             TString(put->Get()->GetRequest().GetKey()), Aws::S3::Model::PutObjectResult{})));
     }
 
@@ -939,7 +939,7 @@ Y_UNIT_TEST_SUITE(BlobDepotAgentDisconnect) {
         TS3ReadEnv env;
         env.Get(env.AgentId, 0, TInstant::Max());
         env.Runtime.WaitFor("old agent's S3 GET", [&] { return !env.Reads.empty(); }, TDuration::Seconds(1));
-        env.Runtime.SendAsync(IEventHandle::Create(env.AgentId, env.Edge, new TEvents::TEvPoison));
+        env.Runtime.SendAsync(new IEventHandle(env.AgentId, env.Edge, new TEvents::TEvPoison));
         env.Runtime.WaitFor("old agent destroyed", [&] { return !env.Runtime.FindActor(env.AgentId); }, TDuration::Seconds(1));
 
         const auto oldRead = env.Runtime.GrabEdgeEventRethrow<TEvBlobStorage::TEvGetResult>(env.Edge, TDuration::Seconds(1));
@@ -1011,7 +1011,7 @@ Y_UNIT_TEST_SUITE(BlobDepotAgentDisconnect) {
         const auto canContinue = reads.front()->Get()->GetRequest().GetContinueRequestHandler();
         UNIT_ASSERT(canContinue);
         UNIT_ASSERT(canContinue(nullptr));
-        env.Runtime.SendAsync(IEventHandle::Create(failed->Sender, env.Edge, new TEvents::TEvUndelivered(
+        env.Runtime.SendAsync(new IEventHandle(failed->Sender, env.Edge, new TEvents::TEvUndelivered(
             TS3WriteEnv::TStorage::TEvGetObjectRequest::EventType, TEvents::TEvUndelivered::ReasonActorUnknown)));
         const auto range = env.Runtime.GrabEdgeEventRethrow<TEvBlobStorage::TEvRangeResult>(env.Edge, TDuration::Seconds(1));
         UNIT_ASSERT(range);
@@ -1748,7 +1748,7 @@ Y_UNIT_TEST_SUITE(BlobDepotAgentDisconnect) {
             auto context = std::make_shared<TS3DeleteContext>(env.Runtime.GetCurrentMonotonicTime() + TDuration::Seconds(10),
                 std::move(route));
             auto request = Aws::S3::Model::DeleteObjectRequest().WithBucket(bucketName).WithKey(key);
-            env.Runtime.SendAsync(IEventHandle::Create(router, edge, new TEvDeleteObjectRequest(request, std::move(context))));
+            env.Runtime.SendAsync(new IEventHandle(router, edge, new TEvDeleteObjectRequest(request, std::move(context))));
             const auto reply = env.Runtime.GrabEdgeEventRethrow<TEvDeleteObjectResponse>(edge, TDuration::Seconds(1));
             UNIT_ASSERT(reply);
             return reply->Get()->IsSuccess();

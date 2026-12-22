@@ -160,7 +160,7 @@ namespace NKikimr::NBlobDepot {
                 } else if (RestartTx) {
                     Self->Execute(std::make_unique<TTxPrepare>(*this));
                 } else {
-                    TActivationContext::Send(IEventHandle::Create(TEvPrivate::EvTxComplete, 0, Actor->SelfId(), {}, nullptr, 0));
+                    TActivationContext::Send(new IEventHandle(TEvPrivate::EvTxComplete, 0, Actor->SelfId(), {}, nullptr, 0));
                 }
             }
         };

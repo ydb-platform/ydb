@@ -61,7 +61,7 @@ namespace NKikimr::NBlobDepot {
                 }
             }
             Self->Data->CommitTrash(this);
-            TActivationContext::Send(IEventHandle::Create(NotifyEventType, 0, ParentId, {}, nullptr, Cookie));
+            TActivationContext::Send(new IEventHandle(NotifyEventType, 0, ParentId, {}, nullptr, Cookie));
         }
     };
 
@@ -367,7 +367,7 @@ namespace NKikimr::NBlobDepot {
 
             // the failure is likely to repeat right away (e.g. the group doesn't know yet that its decommission has
             // started), so retry with a delay; action remains in progress until then
-            TActivationContext::Schedule(AssimilateRetryBackoff.Next(), IEventHandle::Create(TEvPrivate::EvRetryAssimilate,
+            TActivationContext::Schedule(AssimilateRetryBackoff.Next(), new IEventHandle(TEvPrivate::EvRetryAssimilate,
                 0, SelfId(), {}, nullptr, 0));
         }
     }
@@ -423,7 +423,7 @@ namespace NKikimr::NBlobDepot {
 
         if (timeout) {
             ResumeScanDataForPlanningInFlight = true;
-            TActivationContext::Send(IEventHandle::Create(TEvPrivate::EvResumeScanDataForPlanning, 0, SelfId(), {}, nullptr, 0));
+            TActivationContext::Send(new IEventHandle(TEvPrivate::EvResumeScanDataForPlanning, 0, SelfId(), {}, nullptr, 0));
             return;
         }
 
@@ -507,7 +507,7 @@ namespace NKikimr::NBlobDepot {
                 {"numGets", Gets.size()});
 
             if (timeout) { // timeout hit, reschedule work
-                TActivationContext::Send(IEventHandle::Create(TEvPrivate::EvResumeScanDataForCopying, 0, SelfId(), {}, nullptr, 0));
+                TActivationContext::Send(new IEventHandle(TEvPrivate::EvResumeScanDataForCopying, 0, SelfId(), {}, nullptr, 0));
                 ResumeScanDataForCopyingInFlight = true;
             } else if (!ScanQ.empty()) {
                 using TQuery = TEvBlobStorage::TEvGet::TQuery;
@@ -531,7 +531,7 @@ namespace NKikimr::NBlobDepot {
             } else if (!EntriesToProcess) { // we have finished scanning the whole table without any entries, copying is done
                 OnCopyDone();
             } else if (std::exchange(CopyRetryNeeded, false)) { // some blobs couldn't be copied, try them again later
-                TActivationContext::Schedule(CopyRetryBackoff.Next(), IEventHandle::Create(
+                TActivationContext::Schedule(CopyRetryBackoff.Next(), new IEventHandle(
                     TEvPrivate::EvRestartScanDataForCopying, 0, SelfId(), {}, nullptr, 0));
             } else { // we have finished scanning, but we have replicated some data, restart scanning to ensure that nothing left
                 CopyRetryBackoff.Reset();
@@ -890,7 +890,7 @@ namespace NKikimr::NBlobDepot {
             // retry notification later; action is over, it is restarted on resume
             NTabletPipe::CloseAndForgetClient(SelfId(), PipeId);
             ActionInProgress = false;
-            TActivationContext::Schedule(TDuration::Seconds(5), IEventHandle::Create(TEvPrivate::EvResume, 0, SelfId(), {}, nullptr, 0));
+            TActivationContext::Schedule(TDuration::Seconds(5), new IEventHandle(TEvPrivate::EvResume, 0, SelfId(), {}, nullptr, 0));
         }
     }
 
@@ -954,7 +954,7 @@ namespace NKikimr::NBlobDepot {
         }
 
         Self->JsonHandler.Invalidate();
-        TActivationContext::Schedule(TDuration::Seconds(1), IEventHandle::Create(TEvPrivate::EvUpdateBytesCopiedQ, 0,
+        TActivationContext::Schedule(TDuration::Seconds(1), new IEventHandle(TEvPrivate::EvUpdateBytesCopiedQ, 0,
             SelfId(), {}, nullptr, 0));
     }
 

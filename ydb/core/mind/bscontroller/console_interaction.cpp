@@ -399,7 +399,7 @@ namespace NKikimr::NBsController {
 
         if (!std::exchange(ValidationTimeout, TActivationContext::Now() + TDuration::Minutes(2))) {
             // no timeout event was scheduled
-            TActivationContext::Schedule(ValidationTimeout, IEventHandle::Create(TEvPrivate::EvValidationTimeout, 0,
+            TActivationContext::Schedule(ValidationTimeout, new IEventHandle(TEvPrivate::EvValidationTimeout, 0,
                 Self.SelfId(), TActorId(), nullptr, ExpectedValidationTimeoutCookie));
         }
 
@@ -431,11 +431,11 @@ namespace NKikimr::NBsController {
         } else if (Self.YamlConfig) {
             response->Record.SetClusterYaml(GetSingleConfigYaml(*Self.YamlConfig));
         }
-        TAutoPtr<IEventHandle> h = IEventHandle::Create(ev->Sender, Self.SelfId(), response.release(), 0, ev->Cookie);
+        auto h = std::make_unique<IEventHandle>(ev->Sender, Self.SelfId(), response.release(), 0, ev->Cookie);
         if (ev->InterconnectSession) {
             h->Rewrite(TEvInterconnect::EvForward, ev->InterconnectSession);
         }
-        TActivationContext::Send(h);
+        TActivationContext::Send(h.release());
     }
 
     void TBlobStorageController::TConsoleInteraction::HandleValidationTimeout(TAutoPtr<IEventHandle>& ev) {
@@ -450,7 +450,7 @@ namespace NKikimr::NBsController {
         } else if (pending) {
             // the timer of a finished request; the one going on now relies on it for its deadline, as no timer of
             // its own was scheduled while this one was
-            TActivationContext::Schedule(ValidationTimeout, IEventHandle::Create(TEvPrivate::EvValidationTimeout, 0,
+            TActivationContext::Schedule(ValidationTimeout, new IEventHandle(TEvPrivate::EvValidationTimeout, 0,
                 Self.SelfId(), TActorId(), nullptr, ExpectedValidationTimeoutCookie));
         } else {
             ValidationTimeout = {};

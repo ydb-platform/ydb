@@ -219,12 +219,12 @@ namespace NKikimr::NBlobDepot {
         for (const auto& [key, waiter] : InternalHotWriteWaiters) {
             const TActorId actor = key.second;
             if (actor != SelfId() && actor != GroupAssimilatorId) {
-                TActivationContext::Send(IEventHandle::Create(waiter.EventType, 0, actor, SelfId(), nullptr, 0));
+                TActivationContext::Send(new IEventHandle(waiter.EventType, 0, actor, SelfId(), nullptr, 0));
             }
         }
         for (const TActorId& actorId : {GroupAssimilatorId, CopyBlobActorId, RecommissionerId}) {
             if (actorId) {
-                TActivationContext::Send(IEventHandle::Create(TEvents::TSystem::Poison, 0, actorId, SelfId(), nullptr, 0));
+                TActivationContext::Send(new IEventHandle(TEvents::TSystem::Poison, 0, actorId, SelfId(), nullptr, 0));
             }
         }
 

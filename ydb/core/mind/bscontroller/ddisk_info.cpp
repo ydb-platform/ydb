@@ -56,7 +56,7 @@ public:
     }
 
     void Complete(const TActorContext& ctx) override {
-        TActivationContext::Send(IEventHandle::Create(
+        TActivationContext::Send(new IEventHandle(
             Request->Sender,
             ctx.SelfID,
             Result.release(),
@@ -130,7 +130,7 @@ public:
     }
 
     void Complete(const TActorContext& ctx) override {
-        TActivationContext::Send(IEventHandle::Create(
+        TActivationContext::Send(new IEventHandle(
             Request->Sender,
             ctx.SelfID,
             Result.release(),

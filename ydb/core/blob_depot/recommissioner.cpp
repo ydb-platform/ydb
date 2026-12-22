@@ -344,7 +344,7 @@ namespace NKikimr::NBlobDepot {
                 }
                 // Do not export in-memory flags or blocks of uncommitted transactions.
                 tx.FinishTx();
-                TActivationContext::Send(IEventHandle::Create(EvIssueBatch, 0, SelfId(), {}, nullptr, 0));
+                TActivationContext::Send(new IEventHandle(EvIssueBatch, 0, SelfId(), {}, nullptr, 0));
             }));
         }
 
@@ -362,10 +362,10 @@ namespace NKikimr::NBlobDepot {
                         ++PendingAgents;
                         agent.PushCallbacks.emplace(id, [worker = SelfId(), attempt = DrainAttempt](
                                 TEvBlobDepot::TEvPushNotifyResult::TPtr) {
-                            TActivationContext::Send(IEventHandle::Create(EvAgentDrained, 0, worker, {}, nullptr, attempt));
+                            TActivationContext::Send(new IEventHandle(EvAgentDrained, 0, worker, {}, nullptr, attempt));
                         });
                     }
-                    TActivationContext::Send(IEventHandle::Create(connection->AgentId, connection->PipeServerId, ev.release(), 0, id));
+                    TActivationContext::Send(new IEventHandle(connection->AgentId, connection->PipeServerId, ev.release(), 0, id));
                 }
             }
             if (PendingAgents) {
@@ -543,7 +543,7 @@ namespace NKikimr::NBlobDepot {
 
     void TBlobDepot::OnRecommissionGcDrained() {
         if (RecommissionClosing && RecommissionerId) {
-            TActivationContext::Send(IEventHandle::Create(TRecommissioner::EvGcDrained, 0, RecommissionerId, {}, nullptr, 0));
+            TActivationContext::Send(new IEventHandle(TRecommissioner::EvGcDrained, 0, RecommissionerId, {}, nullptr, 0));
         }
     }
 

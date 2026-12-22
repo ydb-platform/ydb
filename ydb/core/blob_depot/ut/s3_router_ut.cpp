@@ -365,7 +365,7 @@ void SendRouterPut(TTestActorRuntime& runtime, TActorId router, TActorId sender,
     auto context = std::make_shared<TS3PutContext>(runtime.GetCurrentMonotonicTime() + timeout, source);
     auto request = Aws::S3::Model::PutObjectRequest().WithBucket("test-bucket").WithKey(std::move(key));
     request.SetContinueRequestHandler(std::move(canContinue));
-    runtime.Send(IEventHandle::Create(router, sender,
+    runtime.Send(new IEventHandle(router, sender,
         new TEvPutObjectRequest(request, TString("data"), std::move(context))), 0, true);
 }
 
@@ -396,7 +396,7 @@ Y_UNIT_TEST_SUITE(BlobDepotS3Router) {
         const auto old = runtime.Register(CreateBlobDepotS3Router(settings, 12345, endpoint));
         WaitReal(runtime, [&] { return !endpoint->Get().first.empty(); });
         const auto edge = runtime.AllocateEdgeActor();
-        runtime.Send(IEventHandle::Create(old, edge, new TEvents::TEvPoison));
+        runtime.Send(new IEventHandle(old, edge, new TEvents::TEvPoison));
 
         balancer->SetStatusCode(503);
         const auto replies = balancer->GetReplies();
@@ -473,7 +473,7 @@ Y_UNIT_TEST_SUITE(BlobDepotS3Router) {
         const auto stopped = runtime.AllocateEdgeActor();
         const auto live = runtime.AllocateEdgeActor();
         auto list = [&](TActorId sender) {
-            runtime.Send(IEventHandle::Create(router, sender, new TEvListObjectsRequest(Aws::S3::Model::ListObjectsRequest()
+            runtime.Send(new IEventHandle(router, sender, new TEvListObjectsRequest(Aws::S3::Model::ListObjectsRequest()
                 .WithBucket("test-bucket").WithPrefix("vg/"))), 0, true);
         };
 
@@ -580,7 +580,7 @@ Y_UNIT_TEST_SUITE(BlobDepotS3Router) {
         UNIT_ASSERT_STRING_CONTAINS(lastMessage, "different bucket");
 
         // the queued ones are answered when the router goes away without ever resolving the endpoint
-        runtime.Send(IEventHandle::Create(routerId, senderId, new TEvents::TEvPoison()), 0, true);
+        runtime.Send(new IEventHandle(routerId, senderId, new TEvents::TEvPoison()), 0, true);
         runtime.SimulateSleep(TDuration::Seconds(1));
         UNIT_ASSERT_VALUES_EQUAL(errorResponses, maxPendingRequests + 2);
         UNIT_ASSERT_VALUES_EQUAL(lastExceptionName, "ServiceUnavailable");
@@ -604,7 +604,7 @@ Y_UNIT_TEST_SUITE(BlobDepotS3Router) {
         UNIT_ASSERT(expired && !expired->Get()->IsSuccess());
         UNIT_ASSERT_VALUES_EQUAL(expired->Get()->Key.value(), "short");
         UNIT_ASSERT_STRING_CONTAINS(expired->Get()->GetError().GetMessage().c_str(), "expired while waiting for an endpoint");
-        runtime.Send(IEventHandle::Create(router, sender, new TEvents::TEvPoison), 0, true);
+        runtime.Send(new IEventHandle(router, sender, new TEvents::TEvPoison), 0, true);
         const auto remaining = runtime.GrabEdgeEvent<TEvPutObjectResponse>(sender, TDuration::Seconds(1));
         UNIT_ASSERT(remaining && !remaining->Get()->IsSuccess());
         UNIT_ASSERT_VALUES_EQUAL(remaining->Get()->Key.value(), "long");
@@ -630,7 +630,7 @@ Y_UNIT_TEST_SUITE(BlobDepotS3Router) {
         SendRouterGet(runtime, router, expired, "expired", TDuration::Seconds(1));
         auto deletion = Aws::S3::Model::DeleteObjectsRequest().WithBucket("test-bucket");
         auto deadline = std::make_shared<TS3RequestDeadline>(runtime.GetCurrentMonotonicTime() + TDuration::Seconds(1));
-        runtime.Send(IEventHandle::Create(router, expired, new TEvDeleteObjectsRequest(deletion, deadline)), 0, true);
+        runtime.Send(new IEventHandle(router, expired, new TEvDeleteObjectsRequest(deletion, deadline)), 0, true);
         const auto failure = runtime.GrabEdgeEvent<TEvGetObjectResponse>(expired, TDuration::Seconds(3));
         UNIT_ASSERT(failure && !failure->Get()->IsSuccess());
         UNIT_ASSERT_STRING_CONTAINS(failure->Get()->GetError().GetMessage().c_str(), "expired while waiting for an endpoint");
@@ -662,7 +662,7 @@ Y_UNIT_TEST_SUITE(BlobDepotS3Router) {
         const auto edge = runtime.AllocateEdgeActor();
         auto deletion = Aws::S3::Model::DeleteObjectsRequest().WithBucket("test-bucket");
         auto deadline = std::make_shared<TS3RequestDeadline>(runtime.GetCurrentMonotonicTime() + TDuration::Seconds(1));
-        runtime.Send(IEventHandle::Create(router, edge, new TEvDeleteObjectsRequest(deletion, deadline)), 0, true);
+        runtime.Send(new IEventHandle(router, edge, new TEvDeleteObjectsRequest(deletion, deadline)), 0, true);
         const auto expired = runtime.GrabEdgeEvent<TEvDeleteObjectsResponse>(edge, TDuration::Seconds(2));
         UNIT_ASSERT(expired && !expired->Get()->IsSuccess());
         UNIT_ASSERT_STRING_CONTAINS(expired->Get()->GetError().GetMessage().c_str(), "expired while waiting for an endpoint");
@@ -674,9 +674,9 @@ Y_UNIT_TEST_SUITE(BlobDepotS3Router) {
                 request.SetRange("bytes=0-3");
             }
             if constexpr (std::is_constructible_v<TRequest, const typename TRequest::TRequest&, TString&&>) {
-                runtime.Send(IEventHandle::Create(router, edge, new TRequest(request, "body")), 0, true);
+                runtime.Send(new IEventHandle(router, edge, new TRequest(request, "body")), 0, true);
             } else {
-                runtime.Send(IEventHandle::Create(router, edge, new TRequest(request)), 0, true);
+                runtime.Send(new IEventHandle(router, edge, new TRequest(request)), 0, true);
             }
             const auto reply = runtime.GrabEdgeEvent<TResponse>(edge, DefaultS3PutTimeout + TDuration::Seconds(1));
             UNIT_ASSERT(reply && !reply->Get()->IsSuccess());
@@ -805,7 +805,7 @@ Y_UNIT_TEST_SUITE(BlobDepotS3Router) {
         const auto live = std::make_shared<std::atomic_bool>(true);
         auto request = Aws::S3::Model::DeleteObjectRequest().WithBucket("test-bucket").WithKey("held");
         request.SetContinueRequestHandler([live](const auto*) { return live->load(); });
-        runtime.Send(IEventHandle::Create(router, edge, new TEvDeleteObjectRequest(request)), 0, true);
+        runtime.Send(new IEventHandle(router, edge, new TEvDeleteObjectRequest(request)), 0, true);
         WaitReal(runtime, [&] { return server.GetRequestsReceived() == 1; });
 
         // A single-object DELETE has no upload body, and the server has sent no response bytes.
@@ -872,13 +872,13 @@ Y_UNIT_TEST_SUITE(BlobDepotS3Router) {
         const auto edge = runtime.AllocateEdgeActor();
         for (size_t index = 0; index <= limit; ++index) {
             auto request = Aws::S3::Model::DeleteObjectRequest().WithBucket("test-bucket").WithKey(ToString(index));
-            runtime.Send(IEventHandle::Create(router, edge, new TEvDeleteObjectRequest(request)), 0, true);
+            runtime.Send(new IEventHandle(router, edge, new TEvDeleteObjectRequest(request)), 0, true);
         }
         const auto excess = runtime.GrabEdgeEvent<TEvDeleteObjectResponse>(edge, TDuration::Seconds(1));
         UNIT_ASSERT(excess && !excess->Get()->IsSuccess());
         UNIT_ASSERT_VALUES_EQUAL(excess->Get()->Key.value(), ToString(limit));
         UNIT_ASSERT_STRING_CONTAINS(excess->Get()->GetError().GetMessage().c_str(), "too many outstanding S3 deletes");
-        runtime.Send(IEventHandle::Create(router, edge, new TEvents::TEvPoison()), 0, true);
+        runtime.Send(new IEventHandle(router, edge, new TEvents::TEvPoison()), 0, true);
     }
 
     Y_UNIT_TEST(EndpointSwitchDoesNotAbortRequestsInFlight) {
@@ -975,7 +975,7 @@ Y_UNIT_TEST_SUITE(BlobDepotS3Router) {
 
         // NodeWarden poisons the router when its last agent releases it; the inner
         // wrapper still holds the request and reports its stats after the router is gone.
-        runtime.Send(IEventHandle::Create(routerId, edgeId, new TEvents::TEvPoison()), 0, true);
+        runtime.Send(new IEventHandle(routerId, edgeId, new TEvents::TEvPoison()), 0, true);
         runtime.SimulateSleep(TDuration::MilliSeconds(100));
 
         WaitReal(runtime, [&] { return result->Done.load(); }, TDuration::Seconds(10));

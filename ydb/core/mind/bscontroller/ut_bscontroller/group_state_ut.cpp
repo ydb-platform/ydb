@@ -102,7 +102,7 @@ public:
         if (status.DurabilityReplicated) {
             result->Record.SetDurabilityReplicated(*status.DurabilityReplicated && available);
         }
-        Runtime.Send(IEventHandle::Create(request.Sender, request.Recipient, result.release(), 0, request.Cookie), 0, true);
+        Runtime.Send(new IEventHandle(request.Sender, request.Recipient, result.release(), 0, request.Cookie), 0, true);
     }
 
     void AssertNoRequests() {
@@ -127,7 +127,7 @@ public:
         result->Record.SetGroupId(request->Get()->Record.GetGroupId());
         result->Record.SetGeneration(request->Get()->Record.GetGeneration());
         result->Record.SetStatus(status);
-        Runtime.Send(IEventHandle::Create(request->Sender, Warden, result.release(), 0, request->Cookie), 0, true);
+        Runtime.Send(new IEventHandle(request->Sender, Warden, result.release(), 0, request->Cookie), 0, true);
     }
 
     void AssertNoProposal() {
@@ -430,7 +430,7 @@ Y_UNIT_TEST_SUITE(BsControllerGroupState) {
         fixture.Update(9, NKikimrBlobStorage::TGroupState::DC_SOLO_INV2_PENDING, {TFailRealm::INCLUDED, TFailRealm::EXCLUDED, TFailRealm::EXCLUDED});
         fixture.ReplyRound(3);
         NGroupSyncer::TEvRunMirror3dcRepair::TPtr repair = fixture.GetRepair();
-        fixture.Runtime.Send(IEventHandle::Create(fixture.Actor, {},
+        fixture.Runtime.Send(new IEventHandle(fixture.Actor, {},
             new TEvents::TEvUndelivered(NGroupSyncer::TEvRunMirror3dcRepair::EventType, TEvents::TEvUndelivered::ReasonActorUnknown),
             0, repair->Cookie), 0, true);
         NGroupSyncer::TEvRunMirror3dcRepair::TPtr cancel =

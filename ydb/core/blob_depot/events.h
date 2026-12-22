@@ -115,7 +115,7 @@ namespace NKikimr {
         static auto MakeResponseFor(TEventHandle<TRequestEvent>& ev, TArgs&&... args) {
             auto event = std::make_unique<typename TResponseFor<TRequestEvent>::Type>(std::forward<TArgs>(args)...);
             auto *record = &event->Record;
-            auto handle = IEventHandle::CreateUnique(ev.Sender, ev.Recipient, event.release(), 0, ev.Cookie);
+            auto handle = std::make_unique<IEventHandle>(ev.Sender, ev.Recipient, event.release(), 0, ev.Cookie);
             if (ev.InterconnectSession) {
                 handle->Rewrite(TEvInterconnect::EvForward, ev.InterconnectSession);
             }

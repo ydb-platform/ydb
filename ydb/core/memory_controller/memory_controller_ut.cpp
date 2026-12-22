@@ -19,6 +19,7 @@
 #include <ydb/core/tx/limiter/grouped_memory/usage/service.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/testlib/test_runtime.h>
+#include <library/cpp/malloc/api/malloc.h>
 #include <util/generic/scope.h>
 
 #ifdef _linux_
@@ -48,7 +49,7 @@ struct TFixedProcessMemoryInfoProvider : public IProcessMemoryInfoProvider {
         return ProcessMemoryInfo;
     }
 
-    TProcessMemoryInfo ProcessMemoryInfo{0_MB, 0_MB, {}, {}, {}, {}};
+    TProcessMemoryInfo ProcessMemoryInfo{0_MB, 0_MB, {}, {}, {}, {}, {}};
 };
 
 // A memory controller on a bare runtime, driven through the provider and edge actors
@@ -93,6 +94,16 @@ struct TControllerFixture {
         Runtime.SimulateSleep(TDuration::Seconds(2));
     }
 };
+
+NKikimrConfig::TMemoryControllerConfig AllocatorPressureConfig() {
+    NKikimrConfig::TMemoryControllerConfig config;
+    config.SetHardLimitBytes(16_GB);
+    config.SetSharedCacheMinBytes(8_GB);
+    config.SetSharedCacheMaxBytes(8_GB);
+    config.SetMemTableMinBytes(0);
+    config.SetMemTableMaxBytes(0);
+    return config;
+}
 
 class TWithMemoryControllerServer : public TServer {
 public:
@@ -977,6 +988,162 @@ Y_UNIT_TEST_TWIN(OverLimitConsumptionConstrainsOtherConsumers, SharedCacheOverLi
     UNIT_ASSERT_DOUBLES_EQUAL(fixture.Counter(peerLimit), static_cast<i64>(256_MB), static_cast<i64>(1_KB));
 }
 
+Y_UNIT_TEST(AllocatorPressureCapsGrowthUntilResidentMemoryFalls) {
+    auto config = AllocatorPressureConfig();
+    config.SetHardLimitBytes(20_GB);
+    TControllerFixture fixture(config);
+    const bool usesTcMalloc = TStringBuf(NMalloc::MallocInfo().Name).StartsWith("tc");
+    const auto cacheActor = fixture.Runtime.AllocateEdgeActor();
+    const auto cache = fixture.Register(cacheActor, EMemoryConsumerKind::SharedCache);
+    cache->SetConsumption(6_GB);
+
+    auto& memory = fixture.Provider->ProcessMemoryInfo;
+    memory.AllocatedMemory = 7_GB;
+    memory.AllocatorCachesMemory = 4_GB;
+    memory.AnonRss = 10_GB;
+    memory.Rss = 15_GB - 256_MB;
+
+    const auto checkGrant = [&](ui64 reservation) {
+        fixture.Tick();
+        UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Stats/OtherConsumption"), 1_GB);
+        const ui64 expected = usesTcMalloc ? reservation : 2_GB;
+        UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Consumer/SharedCache/Reservation"), expected);
+        UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Consumer/SharedCache/Limit"), 6_GB + expected);
+    };
+    checkGrant(256_MB);
+
+    memory.Rss = 15_GB;
+    checkGrant(0);
+    memory.Rss = 16_GB;
+    checkGrant(0);
+
+    // The allocator reports less retained memory, but RSS is still high
+    memory.AllocatorCachesMemory = 0;
+    checkGrant(0);
+
+    memory.Rss = 14_GB;
+    checkGrant(1_GB);
+}
+
+Y_UNIT_TEST(AllocatorPressureUsesRetentionWithoutHigherRss) {
+    auto config = AllocatorPressureConfig();
+    config.SetHardLimitBytes(20_GB);
+    config.SetSoftLimitBytes(12_GB);
+    TProcessMemoryInfo memory{};
+    memory.AllocatedMemory = 7_GB;
+    memory.AllocatorCachesMemory = 8_GB - 256_MB;
+    memory.AnonRss = 10_GB;
+    memory.Rss = 11_GB;
+
+    const auto checkHeadroom = [&](ui64 expectedHardLimit, ui64 expectedHeadroom) {
+        bool hasMemTotalHardLimit = false;
+        const ui64 hardLimit = GetHardLimitBytes(config, memory, hasMemTotalHardLimit);
+        UNIT_ASSERT_VALUES_EQUAL(hardLimit, expectedHardLimit);
+        const auto budget = GetResidentBudget(
+            memory, 6_GB, hardLimit, hasMemTotalHardLimit,
+            /* hasAllocatorRetentionStats */ true);
+        UNIT_ASSERT_VALUES_EQUAL(budget.GrowthHeadroom, expectedHeadroom);
+    };
+    checkHeadroom(20_GB, 256_MB);
+
+    memory.Rss.reset();
+    memory.AnonRss = 15_GB - 128_MB;
+    checkHeadroom(20_GB, 128_MB);
+
+    memory.AnonRss.reset();
+    checkHeadroom(20_GB, 256_MB);
+
+    // The growth ceiling follows the effective hard limit even with an explicit soft limit
+    memory.CGroupLimit = 10_GB;
+    memory.Rss = 7_GB + 256_MB;
+    memory.AllocatorCachesMemory = 128_MB;
+    checkHeadroom(10_GB, 256_MB);
+}
+
+Y_UNIT_TEST(AllocatorPressureIgnoresCumulativeFreesWithoutRetentionStats) {
+    TProcessMemoryInfo memory{};
+    memory.AllocatedMemory = 7_GB;
+    memory.AllocatorCachesMemory = 9_GB - 256_MB;
+    memory.Rss = 17_GB;
+    memory.MemTotal = 20_GB;
+    memory.MemAvailable = 1_GB;
+    const auto budget = GetResidentBudget(
+        memory, 6_GB, 20_GB, /* hasMemTotalHardLimit */ true,
+        /* hasAllocatorRetentionStats */ false);
+    UNIT_ASSERT_VALUES_EQUAL(budget.ExternalConsumption, 12_GB);
+    UNIT_ASSERT_VALUES_EQUAL(budget.GrowthHeadroom, Max<ui64>());
+}
+
+Y_UNIT_TEST(AllocatorPressureHostBudgetDoesNotCountFileRssTwice) {
+    TProcessMemoryInfo memory{};
+    memory.AllocatedMemory = 7_GB;
+    memory.AllocatorCachesMemory = 7_GB + 512_MB;
+    memory.AnonRss = 10_GB - 256_MB;
+    memory.Rss = 18_GB;
+    memory.MemTotal = 20_GB;
+    memory.MemAvailable = 10_GB;
+    const auto budget = GetResidentBudget(
+        memory, 6_GB, 20_GB, /* hasMemTotalHardLimit */ true,
+        /* hasAllocatorRetentionStats */ true);
+    UNIT_ASSERT_VALUES_EQUAL(budget.ExternalConsumption, 256_MB);
+    UNIT_ASSERT_VALUES_EQUAL(budget.GrowthHeadroom, 256_MB);
+}
+
+Y_UNIT_TEST(AllocatorPressureHostBudgetUsesAllocatorFootprintWhenRssIsMissing) {
+    TProcessMemoryInfo memory{};
+    memory.AllocatedMemory = 7_GB;
+    memory.AllocatorCachesMemory = 1_GB;
+    memory.MemTotal = 20_GB;
+    memory.MemAvailable = 1_GB;
+    const auto budget = GetResidentBudget(
+        memory, 6_GB, 20_GB, /* hasMemTotalHardLimit */ true,
+        /* hasAllocatorRetentionStats */ true);
+    UNIT_ASSERT_VALUES_EQUAL(budget.ExternalConsumption, 11_GB);
+    UNIT_ASSERT_VALUES_EQUAL(budget.GrowthHeadroom, 0);
+}
+
+Y_UNIT_TEST(AllocatorGrowthAccountsForOutstandingConsumerUsage) {
+    TProcessMemoryInfo memory{};
+    memory.AllocatedMemory = 250_MB;
+    memory.AllocatorCachesMemory = 400_MB;
+    memory.Rss = 650_MB;
+
+    const auto headroom = [&](ui64 consumersConsumption) {
+        return GetResidentBudget(
+                   memory, consumersConsumption, 1000_MB, /* hasMemTotalHardLimit */ false,
+                   /* hasAllocatorRetentionStats */ true)
+            .GrowthHeadroom;
+    };
+    // Measured residency is 650 MiB, but outstanding usage fills the 750 MiB growth budget
+    UNIT_ASSERT_VALUES_EQUAL(headroom(350_MB), 0);
+    UNIT_ASSERT_VALUES_EQUAL(headroom(325_MB), 25_MB);
+}
+
+Y_UNIT_TEST(AllocatorPressureGrowthLimitIsIndependentOfLiveSoftLimit) {
+    auto config = AllocatorPressureConfig();
+    config.SetHardLimitBytes(20_GB);
+    config.SetSoftLimitBytes(12_GB);
+    TProcessMemoryInfo memory{};
+    memory.AllocatedMemory = 7_GB;
+    memory.AllocatorCachesMemory = 4_GB;
+    memory.AnonRss = 10_GB;
+
+    bool hasMemTotalHardLimit = false;
+    const ui64 hardLimit = GetHardLimitBytes(config, memory, hasMemTotalHardLimit);
+    UNIT_ASSERT_VALUES_EQUAL(GetSoftLimitBytes(config, hardLimit), 12_GB);
+    const auto checkHeadroom = [&](ui64 rss, ui64 expected) {
+        memory.Rss = rss;
+        const auto budget = GetResidentBudget(
+            memory, 6_GB, hardLimit, hasMemTotalHardLimit,
+            /* hasAllocatorRetentionStats */ true);
+        UNIT_ASSERT_VALUES_EQUAL(budget.GrowthHeadroom, expected);
+    };
+    checkHeadroom(14_GB - 256_MB, 1_GB + 256_MB);
+    checkHeadroom(14_GB, 1_GB);
+    checkHeadroom(15_GB - 256_MB, 256_MB);
+    checkHeadroom(15_GB, 0);
+}
+
 Y_UNIT_TEST(OverTargetConsumptionLimitsElasticConsumers) {
     NKikimrConfig::TMemoryControllerConfig config;
     config.SetHardLimitBytes(2_GB);
@@ -1445,7 +1612,7 @@ Y_UNIT_TEST(SoftLimitReductionUsesExactProjectedUsage) {
 
 Y_UNIT_TEST_TWIN(SoftLimitReductionTrimsGrowthBesidePinnedCache, HasHeadroom) {
     NKikimrConfig::TMemoryControllerConfig config;
-    config.SetHardLimitBytes(512_MB);
+    config.SetHardLimitBytes(600_MB);
     config.SetSoftLimitBytes(384_MB);
     config.SetTargetUtilizationBytes(448_MB);
     config.SetMemTableMinBytes(0);
@@ -1471,7 +1638,8 @@ Y_UNIT_TEST_TWIN(SoftLimitReductionTrimsGrowthBesidePinnedCache, HasHeadroom) {
 Y_UNIT_TEST_TWIN(SoftLimitReductionTrimsGrowthBeforeResidentGrants, HasHeadroom) {
     NKikimrConfig::TMemoryControllerConfig config;
     config.SetHardLimitBytes(100_GB);
-    config.SetTargetUtilizationBytes(80_GB);
+    config.SetSoftLimitBytes(70_GB);
+    config.SetTargetUtilizationBytes(75_GB);
     config.SetMemTableMinBytes(1_GB);
     config.SetMemTableMaxBytes(1_GB);
     TControllerFixture fixture(config);
@@ -1483,7 +1651,7 @@ Y_UNIT_TEST_TWIN(SoftLimitReductionTrimsGrowthBeforeResidentGrants, HasHeadroom)
     peer->SetReport({ .Used = 5_GB, .Demand = 5_GB + 640_MB });
     const auto memTableActor = fixture.Runtime.AllocateEdgeActor();
     fixture.RegisterMemTable(memTableActor, 1)->SetConsumption(1_GB);
-    fixture.Provider->ProcessMemoryInfo.AllocatedMemory = HasHeadroom ? 74_GB : 75_GB;
+    fixture.Provider->ProcessMemoryInfo.AllocatedMemory = HasHeadroom ? 69_GB : 70_GB;
 
     fixture.Tick();
     const auto cacheLimit =
@@ -1501,7 +1669,8 @@ Y_UNIT_TEST_TWIN(SoftLimitReductionTrimsGrowthBeforeResidentGrants, HasHeadroom)
 Y_UNIT_TEST(SoftLimitReductionUsesProratedGrowthExactly) {
     NKikimrConfig::TMemoryControllerConfig config;
     config.SetHardLimitBytes(100_GB);
-    config.SetTargetUtilizationBytes(80_GB);
+    config.SetSoftLimitBytes(70_GB);
+    config.SetTargetUtilizationBytes(75_GB);
     TControllerFixture fixture(config);
     const auto cacheActor = fixture.Runtime.AllocateEdgeActor();
     fixture.Register(cacheActor, EMemoryConsumerKind::SharedCache)->SetReport({ .LimitCap = 9_GB });
@@ -1511,7 +1680,7 @@ Y_UNIT_TEST(SoftLimitReductionUsesProratedGrowthExactly) {
     const auto memTableActor = fixture.Runtime.AllocateEdgeActor();
     const ui64 memTableUsed = 1_GB - 1;
     fixture.RegisterMemTable(memTableActor, 1)->SetConsumption(memTableUsed);
-    fixture.Provider->ProcessMemoryInfo.AllocatedMemory = 75_GB;
+    fixture.Provider->ProcessMemoryInfo.AllocatedMemory = 70_GB;
 
     fixture.Tick();
     UNIT_ASSERT_VALUES_EQUAL(fixture.Counter("Consumer/MemTable/Limit"), memTableUsed);
@@ -1525,7 +1694,7 @@ Y_UNIT_TEST(MinimumLimitGrowthUsesExactProjectedUsage) {
     constexpr ui64 Target = Limit - Limit / 8;
     constexpr ui64 Used = Limit / 2;
     NKikimrConfig::TMemoryControllerConfig config;
-    config.SetHardLimitBytes(Limit);
+    config.SetHardLimitBytes(2 * Limit);
     config.SetSoftLimitBytes(Limit);
     config.SetTargetUtilizationBytes(Target);
     config.SetMemTableMinBytes(0);

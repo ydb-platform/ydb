@@ -28,6 +28,7 @@
 #include <contrib/libs/apache/arrow/cpp/src/arrow/type.h>
 #include <contrib/libs/apache/arrow/cpp/src/arrow/memory_pool.h>
 
+#include <library/cpp/malloc/api/malloc.h>
 #include <util/stream/format.h>
 
 #include <tcmalloc/malloc_extension.h>
@@ -301,6 +302,7 @@ public:
         : Interval(interval)
         , MemTables(std::make_shared<TMemTableMemoryConsumersCollection>(counters))
         , ProcessMemoryInfoProvider(std::move(processMemoryInfoProvider))
+        , HasAllocatorRetentionStats(TStringBuf(NMalloc::MallocInfo().Name).StartsWith("tc"))
         , Config(config)
         , ResourceBrokerSelfConfig(resourceBrokerConfig)
         , Counters(counters)
@@ -400,14 +402,9 @@ private:
         // allocatedMemory = otherConsumption + consumersConsumption
         ui64 otherConsumption = SafeDiff(processMemoryInfo.AllocatedMemory, consumersConsumption);
 
-        ui64 externalConsumption = 0;
-        if (hasMemTotalHardLimit && processMemoryInfo.AnonRss.has_value()
-                && processMemoryInfo.MemTotal.has_value() && processMemoryInfo.MemAvailable.has_value()) {
-            // externalConsumption + AnonRss + MemAvailable = MemTotal
-            externalConsumption = SafeDiff(
-                SafeDiff(processMemoryInfo.MemTotal.value(), processMemoryInfo.AnonRss.value()),
-                processMemoryInfo.MemAvailable.value());
-        }
+        const auto [externalConsumption, residentGrowthHeadroom] = GetResidentBudget(
+            processMemoryInfo, consumersConsumption, hardLimitBytes, hasMemTotalHardLimit,
+            HasAllocatorRetentionStats);
 
         // targetConsumersConsumption + otherConsumption + externalConsumption = targetUtilizationBytes
         const ui64 targetConsumersConsumption = SafeDiff(
@@ -438,7 +435,8 @@ private:
         }
         // Minima shape nominal grants. Only headroom in measured usage can fund their growth.
         const ui64 allowedGrowth =
-            Min(requestedGrowth, SafeDiff(targetConsumersConsumption, consumersConsumption));
+            Min(Min(requestedGrowth, SafeDiff(targetConsumersConsumption, consumersConsumption)),
+                residentGrowthHeadroom);
         const ui64 projectedConsumersConsumption = consumersConsumption + allowedGrowth;
 
         Counters->GetCounter("Stats/AnonRss")->Set(processMemoryInfo.AnonRss.value_or(0));
@@ -910,6 +908,7 @@ private:
     TMap<EMemoryConsumerKind, TConsumerCollection> Collections;
     std::shared_ptr<TMemTableMemoryConsumersCollection> MemTables;
     const TIntrusiveConstPtr<IProcessMemoryInfoProvider> ProcessMemoryInfoProvider;
+    const bool HasAllocatorRetentionStats;
     NKikimrConfig::TMemoryControllerConfig Config;
     TResourceBrokerConfig ResourceBrokerSelfConfig;
     const TIntrusivePtr<::NMonitoring::TDynamicCounters> Counters;
@@ -917,6 +916,44 @@ private:
     std::optional<TResourceBrokerConfig> CurrentResourceBrokerConfig;
 };
 
+}
+
+TResidentBudget GetResidentBudget(
+    const TProcessMemoryInfo& info,
+    ui64 consumersConsumption,
+    ui64 hardLimitBytes,
+    bool hasMemTotalHardLimit,
+    bool hasAllocatorRetentionStats)
+{
+    TResidentBudget budget;
+    // TCMalloc reports retained free bytes, including cache reserves after trimming.
+    // The portion held resident by live allocations estimates fragmentation.
+    // LFAlloc reports cumulative frees.
+    const ui64 retainedBytes = hasAllocatorRetentionStats ? info.AllocatorCachesMemory : 0;
+    const ui64 allocatorFootprint = info.AllocatedMemory + retainedBytes;
+
+    if (hasMemTotalHardLimit && info.MemTotal.has_value() && info.MemAvailable.has_value()) {
+        const ui64 hostBusyBytes = SafeDiff(info.MemTotal.value(), info.MemAvailable.value());
+        budget.ExternalConsumption =
+            SafeDiff(hostBusyBytes, info.AnonRss.value_or(allocatorFootprint));
+    }
+
+    if (hasAllocatorRetentionStats) {
+        static const float ResidentGrowthLimitPercent =
+            NKikimrConfig::TMemoryControllerConfig::default_instance().GetSoftLimitPercent();
+        const ui64 anonRss = info.AnonRss.value_or(0);
+        // Host-wide accounting already includes non-anonymous pages in external consumption
+        const ui64 observedRss =
+            hasMemTotalHardLimit ? anonRss : Max(info.Rss.value_or(0), anonRss);
+        // Consumer reports can also include outstanding loads that need growth headroom
+        const ui64 liveBytes = Max(info.AllocatedMemory, consumersConsumption);
+        const ui64 budgetedResidentBytes = Max(observedRss, liveBytes + retainedBytes);
+        const ui64 processGrowthLimit = SafeDiff(
+            GetPercent(ResidentGrowthLimitPercent, hardLimitBytes), budget.ExternalConsumption);
+        budget.GrowthHeadroom = SafeDiff(processGrowthLimit, budgetedResidentBytes);
+    }
+
+    return budget;
 }
 
 IActor* CreateMemoryController(

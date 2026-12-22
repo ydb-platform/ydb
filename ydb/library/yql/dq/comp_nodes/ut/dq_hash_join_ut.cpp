@@ -3627,8 +3627,8 @@ Y_UNIT_TEST_SUITE(TDqHashJoinBasicTest) {
         sources.Probe.PagesRead = &probePagesRead;
         for (ESide side : EachSide) {
             auto& source = sources.SelectSide(side);
-            source.AddKeys(firstPageRows, /*collide=*/spill);
-            source.AddKeys(count, /*collide=*/spill);
+            source.AddKeys(firstPageRows, spill);
+            source.AddKeys(count, spill);
         }
         TVector<ui64> keys;
         auto consume = [&](TSides<TSingleTuple> pair) {
@@ -3638,8 +3638,6 @@ Y_UNIT_TEST_SUITE(TDqHashJoinBasicTest) {
             const ui64 build = ReadUnaligned<ui64>(pair.Build.PackedData + layout->KeyColumnsOffset);
             const ui64 probe = ReadUnaligned<ui64>(pair.Probe.PackedData + layout->KeyColumnsOffset);
             UNIT_ASSERT_VALUES_EQUAL(build, probe);
-            // The payload is the input page number. A duplicate on page 1 must
-            // never replace the first row, even across the final spill batch.
             for (ESide side : EachSide) {
                 const auto* payload = pair.SelectSide(side).PackedData + layout->PayloadOffset;
                 UNIT_ASSERT_VALUES_EQUAL(ReadUnaligned<ui64>(payload), probe < firstPageRows ? 0u : 1u);
@@ -3650,8 +3648,6 @@ Y_UNIT_TEST_SUITE(TDqHashJoinBasicTest) {
             setup, std::move(sources), {.Build = true, .Probe = true}, consume, canSpill);
         Sort(keys);
         UNIT_ASSERT_VALUES_EQUAL(keys, FirstKeys(count));
-        // With colliding hashes both sides spill the same partition. The 96 rows
-        // per side fill nine 10-row pages and one tail, each written exactly once.
         UNIT_ASSERT_VALUES_EQUAL(writes, spill ? 20u : 0u);
     }
 
@@ -3674,8 +3670,8 @@ Y_UNIT_TEST_SUITE(TDqHashJoinBasicTest) {
         TSides<TAnyJoinTestSource> sources{{layout.Get()}, {layout.Get()}};
         size_t pagesRead = 0;
         sources.Probe.PagesRead = &pagesRead;
-        sources.Probe.AddKeys(15, /*collide=*/true);
-        sources.Probe.AddKeys(64, /*collide=*/true);
+        sources.Probe.AddKeys(15, true);
+        sources.Probe.AddKeys(64, true);
         TVector<ui64> keys;
         const auto writes = RunAnyJoin<settings, join>(setup, std::move(sources), {.Build = false, .Probe = true},
             [&](TSingleTuple row, ESide) {
@@ -3684,16 +3680,12 @@ Y_UNIT_TEST_SUITE(TDqHashJoinBasicTest) {
                 UNIT_ASSERT_VALUES_EQUAL(ReadUnaligned<ui64>(row.PackedData + layout->PayloadOffset), pagesRead - 1);
                 keys.push_back(key);
             });
-        // The first 15 keys fit in one page without payload. The remaining
-        // 64 full rows need seven pages, including the final partial page.
         UNIT_ASSERT_VALUES_EQUAL(writes, 8u);
         UNIT_ASSERT_VALUES_EQUAL(keys, FirstKeys(64));
     }
 
     Y_UNIT_TEST(TestAnyProbeReplayReleasesOtherPartitions) {
         TDqSetup<false, true> setup;
-        // The last index must grow from 4 to 16 MiB. It fits on its own,
-        // but cannot grow while both other partitions still own their filters.
         setup.Alloc.Ref().ForcefullySetMemoryYellowZone(false);
         setup.Alloc.SetLimit(setup.Alloc.GetAllocated() + 30_MB);
         auto layout = NPackedTuple::TTupleLayout::Create({
@@ -3744,7 +3736,6 @@ Y_UNIT_TEST_SUITE(TDqHashJoinBasicTest) {
             const TVector<ui64> values = {10, 15, 20, 30, 5};
             td.Left = ConvertVectorsToTuples(*td.Setup, left, values);
 
-            // Duplicates after the spill must not replace the first row, including for NULL.
             TKeys right = {null};
             TVector<ui64> payload = {30};
             for (ui64 i = 1; i <= 8192; ++i) {

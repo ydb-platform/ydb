@@ -417,8 +417,8 @@ template <typename Source> class TInMemoryHashJoin {
     size_t BuildCursor_ = 0;
 };
 
-// Filter an ANY input directly in the join's partitions. The index refers to
-// rows by page and row number so moving a completed page preserves references.
+// Keeps the first row of each key of an ANY input. The rows are split into hash buckets that spill
+// like the build side of the join.
 template <TSpillerSettings Settings> class TAnyRows {
     struct TRowRef {
         ui32 Page;
@@ -433,7 +433,6 @@ template <TSpillerSettings Settings> class TAnyRows {
 
     struct TFilter {
         std::optional<TKeys> Keys;
-        // Build references the join's own pages. Streaming probe owns just the keys.
         THolder<TBucket> ProbeKeys;
         size_t PageBytes = 0;
 
@@ -446,17 +445,15 @@ template <TSpillerSettings Settings> class TAnyRows {
     };
 
   public:
-    explicit TAnyRows(const NPackedTuple::TTupleLayout* layout, bool keysOnly = false)
-        : Layout_(layout)
+    TAnyRows(const TSides<const NPackedTuple::TTupleLayout*>& layouts, ESide side)
+        : Layout_(layouts.SelectSide(side))
         , Filters_(Settings.Buckets)
     {
-        if (keysOnly) {
-            KeyLayout_ = NPackedTuple::TTupleLayout::Create(layout->KeyColumns);
+        if (side == ESide::Probe) {
+            KeyLayout_ = NPackedTuple::TTupleLayout::Create(Layout_->KeyColumns);
         }
     }
 
-    // Consume this side into the join's spiller. False means the source or a
-    // pending write yielded. The caller resumes with the same input and filters.
     bool Partition(auto& source, TBucketsSpiller<Settings>& input, bool canSpill) {
         for (;;) {
             if (canSpill) {
@@ -485,8 +482,8 @@ template <TSpillerSettings Settings> class TAnyRows {
         }
     }
 
-    const NPackedTuple::TTupleLayout* KeyLayout() const {
-        return KeyLayout_.Get();
+    const NPackedTuple::TTupleLayout* StoredLayout() const {
+        return KeyLayout_ ? KeyLayout_.Get() : Layout_;
     }
 
     void RestoreProbeKeys(const TPackResult& page) {
@@ -495,8 +492,6 @@ template <TSpillerSettings Settings> class TAnyRows {
         }
     }
 
-    // Filter a fresh page once, before the join can pause mid-row. Overflow
-    // offsets stay valid because only the fixed-width part moves within the page.
     void FilterProbePage(TPackResult& page, TProbeSpiller<Settings>* spiller = nullptr) {
         if (spiller && TlsAllocState->IsMemoryYellowZoneEnabled()) {
             auto largest = std::ranges::max_element(Filters_, {}, &TFilter::ProbeBytes);
@@ -563,7 +558,6 @@ template <TSpillerSettings Settings> class TAnyRows {
         if (!spiller) {
             filter.Keys->CheckGrow();
         } else if (!TryGrow(*filter.Keys)) {
-            // The new key has no stored row yet. Replay it with its payload.
             DeferProbe(*spiller, index);
             spiller->AddRow({.Val = row, .Side = ESide::Probe, .BucketIndex = index});
             return false;
@@ -581,16 +575,11 @@ template <TSpillerSettings Settings> class TAnyRows {
     void DeferProbe(TProbeSpiller<Settings>& spiller, int index) {
         auto& filter = Filters_[index];
         filter.Keys.reset();
-        spiller.DeferProbe(index, std::move(*filter.ProbeKeys));
-        filter.ProbeKeys.Reset();
+        spiller.DeferProbe(index, std::move(filter.ProbeKeys));
         filter.PageBytes = 0;
     }
 
     static constexpr ui64 InitialKeysCapacity = 64;
-
-    const NPackedTuple::TTupleLayout* StoredLayout() const {
-        return KeyLayout_ ? KeyLayout_.Get() : Layout_;
-    }
 
     void AddRow(TBucketsSpiller<Settings>& input, TSingleTuple row, bool canSpill) {
         const int index = Settings.BucketIndex(row);
@@ -731,7 +720,7 @@ template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class 
             , Spiller(self.Spiller_, self.Layouts_.Probe, std::move(init), self.Any_.Build || self.Any_.Probe)
         {
             if (self.Any_.Probe) {
-                self.AnyRows_.emplace(self.Layouts_.Probe, /*keysOnly=*/true);
+                self.AnyRows_.emplace(self.Layouts_, ESide::Probe);
             }
             using SpillerType = TProbeSpiller<Settings>;
             int inMemoryBuckets =
@@ -846,7 +835,6 @@ template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class 
                                 "probe pages and match keys are out of sync");
                 }
             }
-            // Drain resident tables before allocating a new table for a spilled build.
             if (self.Any_.Probe) {
                 for (const auto& [index, pair] : Pairs) {
                     if (pair.ResidentBuild) {
@@ -935,7 +923,7 @@ template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class 
             return state.Build.FetchRow();
         }
         if (!AnyRows_) {
-            AnyRows_.emplace(Layouts_.Build);
+            AnyRows_.emplace(Layouts_, ESide::Build);
         }
         if (!AnyRows_->Partition(state.Build, state.Spiller, !!Spiller_)) {
             return Yield{};
@@ -945,8 +933,6 @@ template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class 
     }
 
     void StartBuildReads(TFutureTableData& data, const TMKQLVector<ISpiller::TKey>& pages) {
-        // Filter spilled ANY rows in bounded batches. Even a single key can have
-        // arbitrarily many duplicate payloads on disk.
         const size_t end = Any_.Build
             ? std::min(pages.size(), data.NextPage + Settings.SpillingPagesAtTime)
             : pages.size();
@@ -970,14 +956,12 @@ template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class 
     void StartProbeReplay(PairAndMetadata& pair, TTable&& table) {
         pair.Table = TTableAndSomeData{.Table = std::move(table), .Futures = {}};
         if constexpr (TracksProbeMatches() && !IsGrid) {
-            // ANY probe rows are spilled before lookup, so they have no saved match bits.
             MKQL_ENSURE(pair.Buckets.ProbeMatchKeys.size() == (Any_.Probe ? 0 : pair.Buckets.Probe.size()),
                         "probe pages and match keys are out of sync");
         }
         if (Any_.Probe) {
-            // The probe loop consumes page keys from the back.
             std::ranges::reverse(pair.Buckets.Probe);
-            AnyRows_.emplace(Layouts_.Probe, /*keysOnly=*/true);
+            AnyRows_.emplace(Layouts_, ESide::Probe);
         }
     }
 
@@ -1210,10 +1194,10 @@ template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class 
                                 std::move(state.Spiller.GetState().ProbeMatchKeys[index]);
                         } else if (state.Spiller.IsProbeDeferred(index)) {
                             auto& pair = alreadyDumped[index];
-                            auto& pending = *state.Spiller.GetState().Deferred[index];
+                            auto& pending = state.Spiller.GetState().Deferred[index];
                             auto& table = std::get<TTable>(state.Spiller.GetState().Buckets[index]);
                             pair.ResidentBuild = MakeHolder<TTable>(std::move(table));
-                            pair.Probe = std::move(*pending.Rows.SpilledPages);
+                            pair.Probe = std::move(*pending.Rows->SpilledPages);
                             pair.ProbeKeyPages = pending.KeyPages;
                         }
                     }
@@ -1363,7 +1347,7 @@ template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class 
                         StartProbeReplay(pair, std::move(*pair.Buckets.ResidentBuild));
                     } else {
                         if (Any_.Build) {
-                            AnyRows_.emplace(Layouts_.Build);
+                            AnyRows_.emplace(Layouts_, ESide::Build);
                         }
                         StartBuildReads(std::get<TFutureTableData>(pair.Table), pair.Buckets.Build);
                     }
@@ -1531,8 +1515,7 @@ template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class 
                         if (table->Futures.front().IsReady() && matchBitsReady) {
                             auto& keyPages = state.SelectedPair->Buckets.ProbeKeyPages;
                             if (keyPages) {
-                                // Already probed before spilling. Restore membership only.
-                                AnyRows_->RestoreProbeKeys(GetPage(*GetFrontOrNull(table->Futures), AnyRows_->KeyLayout()));
+                                AnyRows_->RestoreProbeKeys(GetPage(*GetFrontOrNull(table->Futures), AnyRows_->StoredLayout()));
                                 --keyPages;
                                 return EFetchResult::One;
                             }

@@ -41,6 +41,18 @@ WITH (
         UNIT_ASSERT_C(Format(query, formatted, issues), issues.ToString());
     }
 
+    Y_UNIT_TEST(InitialTokenPathWithSpaces) {
+        for (const TString& root : {TString("/Old"), TString("/New")}) {
+            TString query = R"(-- database: "/Old"
+CREATE EXTERNAL DATA SOURCE IF NOT EXISTS `source` WITH (
+  INITIAL_TOKEN_SECRET_PATH = '/Old/my token'
+);)";
+            NYql::TIssues issues;
+            UNIT_ASSERT_C(RewriteCreateExternalDataSourceQuery(query, root, root + "/source", issues), issues.ToString());
+            UNIT_ASSERT_STRING_CONTAINS(query, "INITIAL_TOKEN_SECRET_PATH = '" + root + "/my token'");
+        }
+    }
+
     Y_UNIT_TEST(PreserveInitialTokenSecretName) {
         TString query = R"(-- database: "/Old"
 CREATE EXTERNAL DATA SOURCE IF NOT EXISTS `source`

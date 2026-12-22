@@ -375,7 +375,9 @@ bool RewriteObjectRefs(TString& query, TStringBuf restoreRoot, NYql::TIssues& is
 }
 
 bool RewriteCreateQuery(TString& query, std::string_view pattern, const std::string& dbPath, NYql::TIssues& issues) {
-    const auto searchPattern = std::vformat(pattern, std::make_format_args("\\S+"));
+    // A quoted secret path may contain spaces in databases allowing them.
+    const auto* valuePattern = pattern.ends_with("'{}'") ? "[^'\\r\\n]+" : "\\S+";
+    const auto searchPattern = std::vformat(pattern, std::make_format_args(valuePattern));
     if (re2::RE2::Replace(&query, searchPattern, std::vformat(pattern, std::make_format_args(dbPath)))) {
         return true;
     }

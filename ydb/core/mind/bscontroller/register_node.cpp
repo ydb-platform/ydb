@@ -685,7 +685,7 @@ void TBlobStorageController::OnWardenDisconnected(TNodeId nodeId, TActorId serve
         SysViewChangedVSlots.insert(it->first);
     }
     if (!updates.empty()) {
-        Send(SelfHealId, new TEvControllerUpdateSelfHealInfo(std::move(updates)));
+        Send(SelfHealId, NActors::NewEvent<TEvControllerUpdateSelfHealInfo>(std::move(updates)));
     }
     ScrubState.OnNodeDisconnected(nodeId);
     EraseKnownDrivesOnDisconnected(&node);
@@ -710,11 +710,11 @@ void TBlobStorageController::EraseKnownDrivesOnDisconnected(TNodeInfo *nodeInfo)
 void TBlobStorageController::SendToWarden(TNodeId nodeId, std::unique_ptr<IEventBase> ev, ui64 cookie) {
     Y_ABORT_UNLESS(nodeId);
     if (TNodeInfo* node = FindNode(nodeId); node && node->ConnectedServerId) {
-        auto h = std::make_unique<IEventHandle>(MakeBlobStorageNodeWardenID(nodeId), SelfId(), ev.release(), 0, cookie);
+        TAutoPtr<IEventHandle> h = IEventHandle::Create(MakeBlobStorageNodeWardenID(nodeId), SelfId(), ev.release(), 0, cookie);
         if (node->InterconnectSessionId) {
             h->Rewrite(TEvInterconnect::EvForward, node->InterconnectSessionId);
         }
-        TActivationContext::Send(h.release());
+        TActivationContext::Send(h);
     } else {
         YDB_LOG_WARN("SendToWarden dropped event",
             {"marker", "BSC17"},
@@ -724,11 +724,11 @@ void TBlobStorageController::SendToWarden(TNodeId nodeId, std::unique_ptr<IEvent
 }
 
 void TBlobStorageController::SendInReply(const IEventHandle& query, std::unique_ptr<IEventBase> ev) {
-    auto h = std::make_unique<IEventHandle>(query.Sender, SelfId(), ev.release(), 0, query.Cookie);
+    TAutoPtr<IEventHandle> h = IEventHandle::Create(query.Sender, SelfId(), ev.release(), 0, query.Cookie);
     if (query.InterconnectSession) {
         h->Rewrite(TEvInterconnect::EvForward, query.InterconnectSession);
     }
-    TActivationContext::Send(h.release());
+    TActivationContext::Send(h);
 }
 
 } // NKikimr::NBsController

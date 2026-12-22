@@ -711,7 +711,7 @@ namespace NKikimr::NBsController {
                 if (State) {
                     State->ApplyConfigUpdates();
                 }
-                TActivationContext::Send(new IEventHandle(TEvents::TSystem::Bootstrap, 0, MachineId, {}, nullptr, 0));
+                TActivationContext::Send(IEventHandle::Create(TEvents::TSystem::Bootstrap, 0, MachineId, {}, nullptr, 0));
             }
         };
 
@@ -848,7 +848,7 @@ namespace NKikimr::NBsController {
             if (--PendingFences) {
                 return;
             } else if (FenceFailed) {
-                Schedule(TDuration::Seconds(1), new TEvents::TEvBootstrap);
+                Schedule(TDuration::Seconds(1), NActors::NewEvent<TEvents::TEvBootstrap>());
             } else {
                 LocalLeasesFenced = static_cast<ui32>(ev->Cookie);
                 Bootstrap();
@@ -939,7 +939,7 @@ namespace NKikimr::NBsController {
             item.Path = NKikimr::SplitPath(database);
             item.RedirectRequired = false;
             item.Operation = NSchemeCache::TSchemeCacheNavigate::OpPath;
-            Send(MakeSchemeCacheID(), new TEvTxProxySchemeCache::TEvNavigateKeySet(req));
+            Send(MakeSchemeCacheID(), NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySet>(req));
         }
 
         void Handle(TEvTxProxySchemeCache::TEvNavigateKeySetResult::TPtr ev) {
@@ -1180,7 +1180,7 @@ namespace NKikimr::NBsController {
                     config.SetTabletId(tabletId);
                 });
             } else if (group->IsBackupPileMember() && record.GetStatus() == NKikimrProto::NOTREADY) {
-                Schedule(TDuration::Seconds(1), new TEvents::TEvBootstrap);
+                Schedule(TDuration::Seconds(1), NActors::NewEvent<TEvents::TEvBootstrap>());
             } else {
                 CreateFailed(TStringBuilder() << "failed to create BlobDepot tablet"
                     << " Reason# " << NKikimrHive::EErrorReason_Name(record.GetErrorReason())
@@ -1232,7 +1232,7 @@ namespace NKikimr::NBsController {
                 }
                 HiveDelete(record.GetForwardRequest().GetHiveTabletId(), tabletId);
             } else if (record.GetStatus() != NKikimrProto::OK) {
-                Schedule(TDuration::Minutes(1), new TEvents::TEvBootstrap);
+                Schedule(TDuration::Minutes(1), NActors::NewEvent<TEvents::TEvBootstrap>());
             } else if (Deleting) {
                 OnHiveDeletionComplete();
             } else {
@@ -1250,7 +1250,7 @@ namespace NKikimr::NBsController {
             if (record.GetStatus() == NKikimrProto::ERROR) {
                 DeleteBlobDepot();
             } else {
-                Schedule(TDuration::Minutes(1), new TEvents::TEvBootstrap);
+                Schedule(TDuration::Minutes(1), NActors::NewEvent<TEvents::TEvBootstrap>());
             }
         }
 
@@ -1334,7 +1334,7 @@ namespace NKikimr::NBsController {
                      (appliedConfig.GetPrepareRecommission() ? !record.HasRecommissionBytes() :
                         record.GetRecommissionedGeneration() != appliedConfig.GetRecommissionGeneration()))) {
                 // An older depot can acknowledge the config without confirming the restore. Retry after an upgrade.
-                Schedule(TDuration::Minutes(1), new TEvents::TEvBootstrap);
+                Schedule(TDuration::Minutes(1), NActors::NewEvent<TEvents::TEvBootstrap>());
                 return;
             }
 
@@ -1569,7 +1569,7 @@ namespace NKikimr::NBsController {
                     TGroupInfo *group = FindGroup(groupId);
                     Y_ABORT_UNLESS(group);
                     if (restart && group->VirtualGroupSetupMachineId) { // terminate currently running machine
-                        TActivationContext::Send(new IEventHandle(TEvents::TSystem::Poison, 0, std::exchange(
+                        TActivationContext::Send(IEventHandle::Create(TEvents::TSystem::Poison, 0, std::exchange(
                             group->VirtualGroupSetupMachineId, {}), {}, nullptr, 0));
                     }
                     // start new one, if required
@@ -1582,7 +1582,7 @@ namespace NKikimr::NBsController {
             if (!overlay->second || !overlay->second->VirtualGroupState) { // existing group was just deleted (or became non-virtual)
                 if (const TActorId actorId = base ? base->second->VirtualGroupSetupMachineId : TActorId()) {
                     state.Callbacks.push_back([actorId] {
-                        TActivationContext::Send(new IEventHandle(TEvents::TSystem::Poison, 0, actorId, {}, nullptr, 0));
+                        TActivationContext::Send(IEventHandle::Create(TEvents::TSystem::Poison, 0, actorId, {}, nullptr, 0));
                     });
                 }
             } else if (overlay->second->NeedAlter && *overlay->second->NeedAlter) {
@@ -1718,7 +1718,7 @@ namespace NKikimr::NBsController {
                 if (ErrorReason) {
                     ev->Record.SetErrorReason(ErrorReason);
                 }
-                auto reply = std::make_unique<IEventHandle>(Ev->Sender, Self->SelfId(), ev.release(), 0, Ev->Cookie);
+                auto reply = IEventHandle::CreateUnique(Ev->Sender, Self->SelfId(), ev.release(), 0, Ev->Cookie);
                 if (Ev->InterconnectSession) {
                     reply->Rewrite(TEvInterconnect::EvForward, Ev->InterconnectSession);
                 }

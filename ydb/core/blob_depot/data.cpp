@@ -319,7 +319,7 @@ namespace NKikimr::NBlobDepot {
                         Self->MoveData.BlobLocator.HasBlobSeqId() && mappingChanged) {
                     Self->MoveData.RecordTouched = true;
                     if (Self->CancelInternalHotWriteWait(Self->MoveData.GetCopyBytes(), Self->SelfId())) {
-                        Self->Send(Self->SelfId(), new TEvMoveDataContinue);
+                        Self->Send(Self->SelfId(), NActors::NewEvent<TEvMoveDataContinue>());
                     }
                 }
                 if (outcome != EUpdateOutcome::DROP && !Self->MoveData.NeedsAnotherPass &&
@@ -646,7 +646,7 @@ namespace NKikimr::NBlobDepot {
         }
         KeysMadeCertain.push_back(key);
         if (!CommitCertainKeysScheduled) {
-            TActivationContext::Schedule(TDuration::Seconds(1), new IEventHandle(TEvPrivate::EvCommitCertainKeys, 0,
+            TActivationContext::Schedule(TDuration::Seconds(1), IEventHandle::Create(TEvPrivate::EvCommitCertainKeys, 0,
                 Self->SelfId(), {}, nullptr, 0));
             CommitCertainKeysScheduled = true;
         }
@@ -682,7 +682,7 @@ namespace NKikimr::NBlobDepot {
                 if (Self->Data->KeysMadeCertain.empty()) {
                     Self->Data->CommitCertainKeysScheduled = false;
                 } else {
-                    TActivationContext::Schedule(TDuration::Seconds(1), new IEventHandle(TEvPrivate::EvCommitCertainKeys,
+                    TActivationContext::Schedule(TDuration::Seconds(1), IEventHandle::Create(TEvPrivate::EvCommitCertainKeys,
                         0, Self->SelfId(), {}, nullptr, 0));
                 }
             }

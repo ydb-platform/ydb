@@ -56,7 +56,7 @@ namespace NKikimr::NBsController {
                 }
 
                 if (CacheUpdate.KeyValuePairsSize()) {
-                    State.Outbox.emplace_back(Self->SelfId().NodeId(), std::make_unique<NStorage::TEvNodeWardenUpdateCache>(
+                    State.Outbox.emplace_back(Self->SelfId().NodeId(), NActors::MakeEventUnique<NStorage::TEvNodeWardenUpdateCache>(
                         std::move(CacheUpdate)), 0, true);
                 }
             }
@@ -922,8 +922,8 @@ namespace NKikimr::NBsController {
         }
 
         void TBlobStorageController::CommitSelfHealUpdates(TConfigState& state) {
-            auto ev = std::make_unique<TEvControllerNotifyGroupChange>();
-            auto sh = MakeHolder<TEvControllerUpdateSelfHealInfo>();
+            auto ev = NActors::MakeEventUnique<TEvControllerNotifyGroupChange>();
+            auto sh = THolder<TEvControllerUpdateSelfHealInfo>(NActors::NewEvent<TEvControllerUpdateSelfHealInfo>());
 
             for (auto&& [base, overlay] : state.Groups.Diff()) {
                 const TGroupId groupId = overlay->first;
@@ -1159,7 +1159,7 @@ namespace NKikimr::NBsController {
 
             if (UpdateSelfHealInfoMsg) {
                 UpdateSelfHealInfoMsg->ConfigTxSeqNo = Self.NextConfigTxSeqNo;
-                TActivationContext::Send(std::make_unique<IEventHandle>(Self.SelfHealId, Self.SelfId(), UpdateSelfHealInfoMsg.Release()));
+                TActivationContext::Send(IEventHandle::Create(Self.SelfHealId, Self.SelfId(), UpdateSelfHealInfoMsg.Release()));
             }
 
             for (ui32 groupId : GroupStateUpdates) {

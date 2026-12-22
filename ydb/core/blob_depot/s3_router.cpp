@@ -155,7 +155,7 @@ namespace NKikimr::NBlobDepot {
                 const auto& error = ev->GetError();
                 const int code = static_cast<int>(error.GetResponseCode());
                 if (code >= 500 && code < 600) {
-                    ActorSystem->Send(new IEventHandle(NotifyEventType, 0, RouterId, TActorId{}, nullptr, 0));
+                    ActorSystem->Send(IEventHandle::Create(NotifyEventType, 0, RouterId, TActorId{}, nullptr, 0));
                 }
             }
             return std::move(ev);
@@ -589,7 +589,7 @@ namespace NKikimr::NBlobDepot {
         }
 
         void ScheduleSweepRetiring() {
-            TActivationContext::Schedule(SweepRetiringInterval(), new IEventHandle(TEvPrivate::EvSweepRetiring, 0,
+            TActivationContext::Schedule(SweepRetiringInterval(), IEventHandle::Create(TEvPrivate::EvSweepRetiring, 0,
                 SelfId(), {}, nullptr, 0));
         }
 
@@ -612,7 +612,7 @@ namespace NKikimr::NBlobDepot {
                 {"id", LogId},
                 {"url", url});
 
-            Send(HttpProxyId, new NHttp::TEvHttpProxy::TEvHttpOutgoingRequest(
+            Send(HttpProxyId, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingRequest>(
                 NHttp::THttpOutgoingRequest::CreateRequestGet(url),
                 TDuration::Seconds(10)));
             RefreshInFlight = true;
@@ -623,7 +623,7 @@ namespace NKikimr::NBlobDepot {
         void ScheduleNextRefresh() {
             if (!RefreshScheduled && BalancerEnabled()) {
                 TActivationContext::Schedule(NextRefreshDelay(),
-                    new IEventHandle(TEvPrivate::EvBalancerTick, 0, SelfId(), SelfId(), nullptr, 0));
+                    IEventHandle::Create(TEvPrivate::EvBalancerTick, 0, SelfId(), SelfId(), nullptr, 0));
                 RefreshScheduled = true;
             }
         }

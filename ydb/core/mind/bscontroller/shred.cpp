@@ -52,7 +52,7 @@ namespace NKikimr::NBsController {
                     PDiskShredComplete.insert(pdiskId);
                 }
             }
-            TActivationContext::Schedule(TDuration::Seconds(20), new IEventHandle(TEvPrivate::EvUpdateShredState, 0,
+            TActivationContext::Schedule(TDuration::Seconds(20), IEventHandle::Create(TEvPrivate::EvUpdateShredState, 0,
                 Self->SelfId(), TActorId(), nullptr, 0));
         }
 
@@ -462,11 +462,11 @@ namespace NKikimr::NBsController {
             r.SetProgress10k(current.GetProgress10k());
         }
 
-        auto h = std::make_unique<IEventHandle>(Sender, Impl->Self->SelfId(), ev.release(), 0, Cookie);
+        TAutoPtr<IEventHandle> h = IEventHandle::Create(Sender, Impl->Self->SelfId(), ev.release(), 0, Cookie);
         if (InterconnectSession) {
             h->Rewrite(TEvInterconnect::EvForward, InterconnectSession);
         }
-        TActivationContext::Send(h.release());
+        TActivationContext::Send(h);
         if (Action) {
             Impl->UpdateShredState(0);
         }

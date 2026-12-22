@@ -345,7 +345,7 @@ struct THarness {
     }
 
     TCommandResult Command(TControllerCommand command) {
-        Runtime.SendAsync(new NActors::IEventHandle(Actor, Edge, new TEvSkipper::TEvCommand(std::move(command)), 0, 917));
+        Runtime.SendAsync(NActors::IEventHandle::Create(Actor, Edge, NActors::NewEvent<TEvSkipper::TEvCommand>(std::move(command)), 0, 917));
         auto reply = Runtime.GrabEdgeEvent<TEvSkipper::TEvCommandResult>(Edge);
         UNIT_ASSERT_VALUES_EQUAL(reply->Cookie, 917);
         return reply->Get()->Result;
@@ -387,7 +387,7 @@ struct THarness {
         execute.PlanId = plan;
         execute.AcknowledgeDatabaseRisk = acknowledge;
         Clients->HoldRecheck = true;
-        Runtime.SendAsync(new NActors::IEventHandle(Actor, Edge, new TEvSkipper::TEvCommand(execute), 0, DeferredExecuteCookie));
+        Runtime.SendAsync(NActors::IEventHandle::Create(Actor, Edge, NActors::NewEvent<TEvSkipper::TEvCommand>(execute), 0, DeferredExecuteCookie));
         Tick();
         UNIT_ASSERT(Clients->RecheckReply);
     }
@@ -400,7 +400,7 @@ struct THarness {
     }
 
     void Tick() {
-        Runtime.SendAsync(new NActors::IEventHandle(Actor, Edge, new TEvSkipper::TEvTick()));
+        Runtime.SendAsync(NActors::IEventHandle::Create(Actor, Edge, NActors::NewEvent<TEvSkipper::TEvTick>()));
         Runtime.GrabEdgeEvent<TEvSkipper::TEvTickComplete>(Edge);
     }
 
@@ -596,7 +596,7 @@ struct THarness {
     std::vector<NJson::TJsonValue> Logs(TStringBuf eventName) {
         // A logger mailbox barrier ensures all preceding actor logs reached the
         // actual native JSON backend before inspecting its output.
-        Runtime.SendAsync(new NActors::IEventHandle(Runtime.GetLogSettings(0)->LoggerActorId, Edge,
+        Runtime.SendAsync(NActors::IEventHandle::Create(Runtime.GetLogSettings(0)->LoggerActorId, Edge,
             new NActors::TLogComponentLevelRequest(NActors::NLog::PRI_DEBUG, SkipperLogComponent)));
         Runtime.GrabEdgeEvent<NActors::TLogComponentLevelResponse>(Edge);
         std::vector<NJson::TJsonValue> result;
@@ -3539,7 +3539,7 @@ Y_UNIT_TEST_SUITE(TSkipperActor) {
     Y_UNIT_TEST(StopAcknowledgesBeforeLateCompletionsAndPreventsNewCalls) {
         THarness fixture;
         const auto count = fixture.Clients->States.size() + fixture.Clients->Health.size();
-        fixture.Runtime.SendAsync(new NActors::IEventHandle(fixture.Actor, fixture.Edge, new TEvSkipper::TEvStop()));
+        fixture.Runtime.SendAsync(NActors::IEventHandle::Create(fixture.Actor, fixture.Edge, NActors::NewEvent<TEvSkipper::TEvStop>()));
         fixture.Runtime.GrabEdgeEvent<TEvSkipper::TEvStopped>(fixture.Edge);
         fixture.ReplyReads();
         fixture.Run(5);

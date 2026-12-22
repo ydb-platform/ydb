@@ -755,11 +755,11 @@ namespace NKikimr::NBsController {
         }
 
         void Complete(const TActorContext& ctx) override {
-            auto h = std::make_unique<IEventHandle>(RequestEv->Sender, ctx.SelfID, Result.release(), 0, RequestEv->Cookie);
+            TAutoPtr<IEventHandle> h = IEventHandle::Create(RequestEv->Sender, ctx.SelfID, Result.release(), 0, RequestEv->Cookie);
             if (RequestEv->InterconnectSession) {
                 h->Rewrite(TEvInterconnect::EvForward, RequestEv->InterconnectSession);
             }
-            TActivationContext::Send(h.release());
+            TActivationContext::Send(h);
 
             if (ChangedTabletId) {
                 if (!Self->CmsPipe) {

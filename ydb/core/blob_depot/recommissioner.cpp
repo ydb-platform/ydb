@@ -344,7 +344,7 @@ namespace NKikimr::NBlobDepot {
                 }
                 // Do not export in-memory flags or blocks of uncommitted transactions.
                 tx.FinishTx();
-                TActivationContext::Send(new IEventHandle(EvIssueBatch, 0, SelfId(), {}, nullptr, 0));
+                TActivationContext::Send(IEventHandle::Create(EvIssueBatch, 0, SelfId(), {}, nullptr, 0));
             }));
         }
 
@@ -362,14 +362,14 @@ namespace NKikimr::NBlobDepot {
                         ++PendingAgents;
                         agent.PushCallbacks.emplace(id, [worker = SelfId(), attempt = DrainAttempt](
                                 TEvBlobDepot::TEvPushNotifyResult::TPtr) {
-                            TActivationContext::Send(new IEventHandle(EvAgentDrained, 0, worker, {}, nullptr, attempt));
+                            TActivationContext::Send(IEventHandle::Create(EvAgentDrained, 0, worker, {}, nullptr, attempt));
                         });
                     }
-                    TActivationContext::Send(new IEventHandle(connection->AgentId, connection->PipeServerId, ev.release(), 0, id));
+                    TActivationContext::Send(IEventHandle::Create(connection->AgentId, connection->PipeServerId, ev.release(), 0, id));
                 }
             }
             if (PendingAgents) {
-                Schedule(TDuration::Seconds(1), new TEvents::TEvWakeup(DrainAttempt));
+                Schedule(TDuration::Seconds(1), NActors::NewEvent<TEvents::TEvWakeup>(DrainAttempt));
             } else if (admission != NKikimrBlobDepot::RECOMMISSION_OPEN) {
                 OnAgentsDrained();
             }
@@ -525,7 +525,7 @@ namespace NKikimr::NBlobDepot {
                 Barriers.erase(Barriers.begin(), Barriers.begin() + NumBarriers);
                 Self->RecommissionBytesCopied += CopiedBytes;
                 Retry.Reset();
-                Send(SelfId(), new TEvents::TEvWakeup);
+                Send(SelfId(), NActors::NewEvent<TEvents::TEvWakeup>());
             } else {
                 if (std::exchange(Self->RecommissionClosing, false)) {
                     Self->RecommissionCatchUpPasses = 0;
@@ -533,7 +533,7 @@ namespace NKikimr::NBlobDepot {
                     NotifyAgents(NKikimrBlobDepot::RECOMMISSION_OPEN);
                 }
                 Blobs.clear();
-                Schedule(Retry.Next(), new TEvents::TEvWakeup);
+                Schedule(Retry.Next(), NActors::NewEvent<TEvents::TEvWakeup>());
             }
             Self->RecommissionBytesInFlight = 0;
             Self->JsonHandler.Invalidate();
@@ -543,7 +543,7 @@ namespace NKikimr::NBlobDepot {
 
     void TBlobDepot::OnRecommissionGcDrained() {
         if (RecommissionClosing && RecommissionerId) {
-            TActivationContext::Send(new IEventHandle(TRecommissioner::EvGcDrained, 0, RecommissionerId, {}, nullptr, 0));
+            TActivationContext::Send(IEventHandle::Create(TRecommissioner::EvGcDrained, 0, RecommissionerId, {}, nullptr, 0));
         }
     }
 

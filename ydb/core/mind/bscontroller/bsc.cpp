@@ -413,7 +413,7 @@ void TBlobStorageController::OnActivateExecutor(const TActorContext& ctx) {
     VSlotNotReadyHistogramUpdate();
 
     // request static group configuration
-    Send(MakeBlobStorageNodeWardenID(SelfId().NodeId()), new TEvNodeWardenQueryStorageConfig(true), IEventHandle::FlagTrackDelivery);
+    Send(MakeBlobStorageNodeWardenID(SelfId().NodeId()), NActors::NewEvent<TEvNodeWardenQueryStorageConfig>(true), IEventHandle::FlagTrackDelivery);
 }
 
 void TBlobStorageController::Handle(TEvNodeWardenStorageConfig::TPtr ev) {
@@ -564,7 +564,7 @@ void TBlobStorageController::Handle(TEvNodeWardenStorageConfig::TPtr ev) {
         // this is the first time we get StorageConfig in this instance of BSC; tablet is not yet initialized, and
         // self management is disabled, so we need to query nodes explicitly in the old way: through nameservice and
         // Console tablet, which is the source of truth for this case
-        Send(GetNameserviceActorId(), new TEvInterconnect::TEvListNodes(true));
+        Send(GetNameserviceActorId(), NActors::NewEvent<TEvInterconnect::TEvListNodes>(true));
     }
 
     if (Loaded) {
@@ -820,7 +820,7 @@ void TBlobStorageController::ReconcileDataCenterStates() {
     Send(SelfId(), request.release());
     if (!DataCenterRetryScheduled) {
         DataCenterRetryScheduled = true;
-        TActivationContext::Schedule(TDuration::Seconds(5), new IEventHandle(TEvPrivate::EvReconcileDataCenterStates,
+        TActivationContext::Schedule(TDuration::Seconds(5), IEventHandle::Create(TEvPrivate::EvReconcileDataCenterStates,
             0, SelfId(), {}, nullptr, 0));
     }
 }
@@ -880,11 +880,11 @@ void TBlobStorageController::Handle(TEvBlobStorage::TEvControllerConfigResponse:
                     record.SetErrorReason(errorReason);
                 }
 
-                auto h = std::make_unique<IEventHandle>(req.Sender, SelfId(), response.release(), 0, req.Cookie);
+                TAutoPtr<IEventHandle> h = IEventHandle::Create(req.Sender, SelfId(), response.release(), 0, req.Cookie);
                 if (req.InterconnectSession) {
                     h->Rewrite(TEvInterconnect::EvForward, req.InterconnectSession);
                 }
-                TActivationContext::Send(h.release());
+                TActivationContext::Send(h);
                 break;
             }
 
@@ -917,7 +917,7 @@ void TBlobStorageController::Handle(TEvBlobStorage::TEvControllerDistconfRequest
     // prepare the response
     auto response = std::make_unique<TEvBlobStorage::TEvControllerDistconfResponse>();
     auto& rr = response->Record;
-    auto h = std::make_unique<IEventHandle>(ev->Sender, SelfId(), response.release(), 0, ev->Cookie);
+    auto h = IEventHandle::CreateUnique(ev->Sender, SelfId(), response.release(), 0, ev->Cookie);
     if (ev->InterconnectSession) {
         h->Rewrite(TEvInterconnect::EvForward, ev->InterconnectSession);
     }
@@ -1088,7 +1088,7 @@ void TBlobStorageController::Handle(TEvInterconnect::TEvNodesInfo::TPtr &ev) {
 void TBlobStorageController::SetHostRecords(THostRecordMap hostRecords) {
     if (std::exchange(HostRecords, std::move(hostRecords))) {
         // we already had some host records, so this isn't the first time this function called
-        Send(SelfHealId, new TEvPrivate::TEvUpdateHostRecords(HostRecords));
+        Send(SelfHealId, NActors::NewEvent<TEvPrivate::TEvUpdateHostRecords>(HostRecords));
         if (Loaded && GroupLayoutsAwaitHostRecords) {
             UpdateGroupLayoutStatus();
         }
@@ -1124,7 +1124,7 @@ void TBlobStorageController::SetHostRecords(THostRecordMap hostRecords) {
 }
 
 void TBlobStorageController::IssueInitialGroupContent() {
-    auto ev = MakeHolder<TEvControllerNotifyGroupChange>();
+    auto ev = THolder<TEvControllerNotifyGroupChange>(NActors::NewEvent<TEvControllerNotifyGroupChange>());
     for (const auto& kv : GroupMap) {
         ev->Created.push_back(kv.first);
     }
@@ -1308,7 +1308,7 @@ STFUNC(TBlobStorageController::StateWork) {
 
 void TBlobStorageController::SubscribeToFeatureFlags() {
     ReportPhantomsOnlyVDisksAsReady = AppData()->FeatureFlags.GetReportPhantomsOnlyVDisksAsReady();
-    Send(MakeFeatureFlagsServiceID(), new TEvFeatureFlags::TEvSubscribe("BS_CONTROLLER"));
+    Send(MakeFeatureFlagsServiceID(), NActors::NewEvent<TEvFeatureFlags::TEvSubscribe>("BS_CONTROLLER"));
 }
 
 void TBlobStorageController::Handle(TEvFeatureFlags::TEvChanged::TPtr /*ev*/) {
@@ -1331,7 +1331,7 @@ void TBlobStorageController::Handle(TEvFeatureFlags::TEvChanged::TPtr /*ev*/) {
 
 void TBlobStorageController::PassAway() {
     if (Loaded) {
-        Send(MakeFeatureFlagsServiceID(), new TEvFeatureFlags::TEvUnsubscribe);
+        Send(MakeFeatureFlagsServiceID(), NActors::NewEvent<TEvFeatureFlags::TEvUnsubscribe>());
     }
     if (ResponsivenessPinger) {
         ResponsivenessPinger->Detach(TActivationContext::ActorContextFor(ResponsivenessActorID));
@@ -1339,25 +1339,25 @@ void TBlobStorageController::PassAway() {
     }
     for (TActorId *ptr : {&SelfHealId, &GroupStateActorId, &StatProcessorActorId, &SystemViewsCollectorId, &ClusterBalanceActorId}) {
         if (const TActorId actorId = std::exchange(*ptr, {})) {
-            TActivationContext::Send(new IEventHandle(TEvents::TSystem::Poison, 0, actorId, SelfId(), nullptr, 0));
+            TActivationContext::Send(IEventHandle::Create(TEvents::TSystem::Poison, 0, actorId, SelfId(), nullptr, 0));
         }
     }
     for (const auto& [id, info] : GroupMap) {
         if (const auto& actorId = info->VirtualGroupSetupMachineId) {
-            TActivationContext::Send(new IEventHandle(TEvents::TSystem::Poison, 0, actorId, SelfId(), nullptr, 0));
+            TActivationContext::Send(IEventHandle::Create(TEvents::TSystem::Poison, 0, actorId, SelfId(), nullptr, 0));
         }
     }
     for (const auto& [groupId, info] : BlobDepotDeleteQueue) {
         if (const auto& actorId = info.VirtualGroupSetupMachineId) {
-            TActivationContext::Send(new IEventHandle(TEvents::TSystem::Poison, 0, actorId, SelfId(), nullptr, 0));
+            TActivationContext::Send(IEventHandle::Create(TEvents::TSystem::Poison, 0, actorId, SelfId(), nullptr, 0));
         }
     }
     if (CmsPipe) {
         NTabletPipe::CloseAndForgetClient(SelfId(), CmsPipe);
     }
-    TActivationContext::Send(new IEventHandle(TEvents::TSystem::Unsubscribe, 0, GetNameserviceActorId(), SelfId(),
+    TActivationContext::Send(IEventHandle::Create(TEvents::TSystem::Unsubscribe, 0, GetNameserviceActorId(), SelfId(),
         nullptr, 0));
-    TActivationContext::Send(new IEventHandle(TEvents::TSystem::Unsubscribe, 0, MakeBlobStorageNodeWardenID(SelfId().NodeId()),
+    TActivationContext::Send(IEventHandle::Create(TEvents::TSystem::Unsubscribe, 0, MakeBlobStorageNodeWardenID(SelfId().NodeId()),
         SelfId(), nullptr, 0));
     if (ConsoleInteraction) {
         ConsoleInteraction->Stop();
@@ -1739,7 +1739,7 @@ void TBlobStorageController::Handle(NStorage::TEvNodeConfigInvokeOnRootResult::T
         }
         auto ev = std::make_unique<NStorage::TEvNodeConfigInvokeOnRoot>();
         ev->Record.CopyFrom(cmd.Request);
-        TActivationContext::Schedule(cmd.Timer.Next(), new IEventHandle(
+        TActivationContext::Schedule(cmd.Timer.Next(), IEventHandle::Create(
             MakeBlobStorageNodeWardenID(SelfId().NodeId()), SelfId(), ev.release(), 0, it->first));
     } else {
         if (cmd.Alarmed) {

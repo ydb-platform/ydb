@@ -209,7 +209,7 @@ namespace NKikimr::NBlobDepot {
             }
             if (it != PendingEventQ.end() && EventBudgetUsed(timer, ++processed)) {
                 if (!ProcessPendingEventInFlight) {
-                    TActivationContext::Send(new IEventHandle(TEvPrivate::EvProcessPendingEvent, 0, SelfId(), {}, nullptr, 0));
+                    TActivationContext::Send(IEventHandle::Create(TEvPrivate::EvProcessPendingEvent, 0, SelfId(), {}, nullptr, 0));
                     ProcessPendingEventInFlight = true;
                 }
                 break;

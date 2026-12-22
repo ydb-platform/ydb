@@ -87,11 +87,11 @@ namespace NKikimr::NBlobDepot {
         for (auto& [groupId, group] : Groups) {
             if (!group.StatusRequestInFlight) {
                 group.StatusRequestInFlight = true;
-                SendToBSProxy(Self->SelfId(), groupId, new TEvBlobStorage::TEvStatus(TInstant::Max()), groupId);
+                SendToBSProxy(Self->SelfId(), groupId, NActors::NewEvent<TEvBlobStorage::TEvStatus>(TInstant::Max()), groupId);
             }
         }
 
-        TActivationContext::Schedule(TDuration::Seconds(5), new IEventHandle(TEvPrivate::EvKickSpaceMonitor, 0,
+        TActivationContext::Schedule(TDuration::Seconds(5), IEventHandle::Create(TEvPrivate::EvKickSpaceMonitor, 0,
             Self->SelfId(), {}, nullptr, 0));
     }
 

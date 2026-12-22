@@ -16,7 +16,7 @@ struct TEvTimer : TEventLocal<TEvTimer, EvTimer> {
     std::unique_ptr<IEventHandle> HitEvent;
 
     TEvTimer(const IEventHandle& ev)
-        : HitEvent(new IEventHandle(TEvents::TSystem::Wakeup, 0, ev.Sender, TActorId(), {}, ev.Cookie))
+        : HitEvent(IEventHandle::Create(TEvents::TSystem::Wakeup, 0, ev.Sender, TActorId(), {}, ev.Cookie))
     {}
 
     void Hit() {
@@ -31,7 +31,7 @@ public:
     {}
 
     void Handle(TEvArmTimer::TPtr ev) {
-        Schedule(ev->Get()->Timeout, new TEvTimer(*ev));
+        Schedule(ev->Get()->Timeout, NActors::NewEvent<TEvTimer>(*ev));
     }
 
     void Handle(TEvTimer::TPtr ev) {

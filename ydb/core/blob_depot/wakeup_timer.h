@@ -12,7 +12,7 @@ namespace NKikimr::NBlobDepot {
         void Schedule(NActors::TMonotonic when, NActors::TActorId recipient, ui32 eventType) {
             if (when < Deadline) {
                 Deadline = when;
-                NActors::TActivationContext::Schedule(when, new NActors::IEventHandle(eventType, 0,
+                NActors::TActivationContext::Schedule(when, NActors::IEventHandle::Create(eventType, 0,
                     recipient, {}, nullptr, when.GetValue()));
             }
         }

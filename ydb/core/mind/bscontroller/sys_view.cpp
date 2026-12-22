@@ -157,7 +157,7 @@ public:
             // Empty collections are valid, so the first calculation does not wait for them to be filled.
             if (InitialCalculation) {
                 InitialCalculation = false;
-                Schedule(StorageStatsUpdatePeriod, new TEvCalculateStorageStatsRequest());
+                Schedule(StorageStatsUpdatePeriod, NActors::NewEvent<TEvCalculateStorageStatsRequest>());
             }
             RunStorageStatsCalculator();
         }
@@ -165,7 +165,7 @@ public:
 
     void PassAway() override {
         if (StorageStatsCalculatorId) {
-            TActivationContext::Send(new IEventHandle(TEvents::TSystem::Poison, 0, StorageStatsCalculatorId, {}, nullptr, 0));
+            TActivationContext::Send(IEventHandle::Create(TEvents::TSystem::Poison, 0, StorageStatsCalculatorId, {}, nullptr, 0));
         }
 
         TActorBootstrapped::PassAway();
@@ -280,7 +280,7 @@ public:
         // so RunStorageStatsCalculator() requests a rerun right after it. The request is a flag: however many
         // ticks and updates arrive meanwhile, there is at most one calculation running and one pending.
         RunStorageStatsCalculator();
-        Schedule(StorageStatsUpdatePeriod, new TEvCalculateStorageStatsRequest());
+        Schedule(StorageStatsUpdatePeriod, NActors::NewEvent<TEvCalculateStorageStatsRequest>());
     }
 
     void RunStorageStatsCalculator() {
@@ -628,7 +628,7 @@ void TBlobStorageController::UpdateSystemViews() {
 
     if (!SysViewChangedPDisks.empty() || !SysViewChangedVSlots.empty() || !SysViewChangedGroups.empty() ||
             !SysViewChangedStoragePools.empty() || SysViewChangedSettings) {
-        auto update = MakeHolder<TEvControllerUpdateSystemViews>();
+        auto update = THolder<TEvControllerUpdateSystemViews>(NActors::NewEvent<TEvControllerUpdateSystemViews>());
         update->HostRecords = HostRecords;
         update->GroupReserveMin = GroupReserveMin;
         update->GroupReservePart = GroupReservePart;
@@ -854,7 +854,7 @@ void TBlobStorageController::UpdateSystemViews() {
         Send(SystemViewsCollectorId, update.Release());
     }
 
-    Schedule(UpdateSystemViewsPeriod, new TEvPrivate::TEvUpdateSystemViews);
+    Schedule(UpdateSystemViewsPeriod, NActors::NewEvent<TEvPrivate::TEvUpdateSystemViews>());
 }
 
 } // NKikimr::NBsController

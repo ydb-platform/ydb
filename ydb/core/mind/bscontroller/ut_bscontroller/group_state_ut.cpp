@@ -58,9 +58,9 @@ public:
         for (TGroupReplicationInfo::TVDisk& disk : Info.VDisks) {
             disk.Id = TVDiskID(groupId, generation, disk.Id.FailRealm, disk.Id.FailDomain, 0);
         }
-        std::unique_ptr<TEvGroupState::TEvUpdate> event = std::make_unique<TEvGroupState::TEvUpdate>(groupId);
+        std::unique_ptr<TEvGroupState::TEvUpdate> event = NActors::MakeEventUnique<TEvGroupState::TEvUpdate>(groupId);
         event->Info = Info;
-        Runtime.Send(new IEventHandle(Actor, Controller, event.release()), 0, true);
+        Runtime.Send(IEventHandle::Create(Actor, Controller, event.release()), 0, true);
     }
 
     void ReplyRound(ui32 requests, const TVDiskReplicationStatus& status = {}) {
@@ -102,7 +102,7 @@ public:
         if (status.DurabilityReplicated) {
             result->Record.SetDurabilityReplicated(*status.DurabilityReplicated && available);
         }
-        Runtime.Send(new IEventHandle(request.Sender, request.Recipient, result.release(), 0, request.Cookie), 0, true);
+        Runtime.Send(IEventHandle::Create(request.Sender, request.Recipient, result.release(), 0, request.Cookie), 0, true);
     }
 
     void AssertNoRequests() {
@@ -127,7 +127,7 @@ public:
         result->Record.SetGroupId(request->Get()->Record.GetGroupId());
         result->Record.SetGeneration(request->Get()->Record.GetGeneration());
         result->Record.SetStatus(status);
-        Runtime.Send(new IEventHandle(request->Sender, Warden, result.release(), 0, request->Cookie), 0, true);
+        Runtime.Send(IEventHandle::Create(request->Sender, Warden, result.release(), 0, request->Cookie), 0, true);
     }
 
     void AssertNoProposal() {
@@ -305,8 +305,8 @@ Y_UNIT_TEST_SUITE(BsControllerGroupState) {
             ui64 cookie = 0;
             UNIT_ASSERT(fixture.GetProposal(42, &cookie).State == ready);
             // The controller finishes the attempt without committing a new generation.
-            fixture.Runtime.Send(new IEventHandle(fixture.Actor, fixture.Controller,
-                new TEvGroupState::TEvProposalResult, 0, cookie), 0, true);
+            fixture.Runtime.Send(IEventHandle::Create(fixture.Actor, fixture.Controller,
+                NActors::NewEvent<TEvGroupState::TEvProposalResult>(), 0, cookie), 0, true);
 
             fixture.Runtime.SimulateSleep(TDuration::Seconds(6));
             fixture.AssertNoProposal();
@@ -416,8 +416,8 @@ Y_UNIT_TEST_SUITE(BsControllerGroupState) {
         fixture.Update(8, NKikimrBlobStorage::TGroupState::DC_SOLO_INV2_PENDING, {TFailRealm::INCLUDED, TFailRealm::EXCLUDED, TFailRealm::EXCLUDED});
         fixture.ReplyRound(3);
         NGroupSyncer::TEvRunMirror3dcRepair::TPtr repair = fixture.GetRepair();
-        fixture.Runtime.Send(new IEventHandle(fixture.Actor, {},
-            new TEvInterconnect::TEvNodeDisconnected(fixture.Warden.NodeId()), 0, repair->Cookie), 0, true);
+        fixture.Runtime.Send(IEventHandle::Create(fixture.Actor, {},
+            NActors::NewEvent<TEvInterconnect::TEvNodeDisconnected>(fixture.Warden.NodeId()), 0, repair->Cookie), 0, true);
         NGroupSyncer::TEvRunMirror3dcRepair::TPtr cancel =
             fixture.Runtime.GrabEdgeEventRethrow<NGroupSyncer::TEvRunMirror3dcRepair>(fixture.Warden);
         UNIT_ASSERT(cancel->Get()->Record.GetCancel());
@@ -430,7 +430,7 @@ Y_UNIT_TEST_SUITE(BsControllerGroupState) {
         fixture.Update(9, NKikimrBlobStorage::TGroupState::DC_SOLO_INV2_PENDING, {TFailRealm::INCLUDED, TFailRealm::EXCLUDED, TFailRealm::EXCLUDED});
         fixture.ReplyRound(3);
         NGroupSyncer::TEvRunMirror3dcRepair::TPtr repair = fixture.GetRepair();
-        fixture.Runtime.Send(new IEventHandle(fixture.Actor, {},
+        fixture.Runtime.Send(IEventHandle::Create(fixture.Actor, {},
             new TEvents::TEvUndelivered(NGroupSyncer::TEvRunMirror3dcRepair::EventType, TEvents::TEvUndelivered::ReasonActorUnknown),
             0, repair->Cookie), 0, true);
         NGroupSyncer::TEvRunMirror3dcRepair::TPtr cancel =

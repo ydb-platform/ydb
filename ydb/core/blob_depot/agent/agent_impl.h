@@ -389,7 +389,7 @@ namespace NKikimr::NBlobDepot {
                 return;
             }
             Send(MakeBlobStorageNodeWardenID(SelfId().NodeId()),
-                new NStorage::TEvNodeWardenReleaseBlobDepotS3Router(TabletId, std::exchange(S3RouterGeneration, 0)));
+                NActors::NewEvent<NStorage::TEvNodeWardenReleaseBlobDepotS3Router>(TabletId, std::exchange(S3RouterGeneration, 0)));
             S3WrapperId = {};
         }
 
@@ -419,7 +419,7 @@ namespace NKikimr::NBlobDepot {
                 // while being unconfigured
                 TActivationContext::Send(ev->Forward(ProxyId));
                 if (done) {
-                    TActivationContext::Send(new IEventHandle(TEvents::TSystem::Poison, 0, std::exchange(ProxyId, {}), {},
+                    TActivationContext::Send(IEventHandle::Create(TEvents::TSystem::Poison, 0, std::exchange(ProxyId, {}), {},
                         nullptr, 0));
                 }
             }

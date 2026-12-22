@@ -178,7 +178,7 @@ struct TEnvironmentSetup {
 
     TVector<std::tuple<TString, i32, ui32>> GetNodes() {
         const TActorId edge = Runtime->AllocateEdgeActor();
-        Runtime->Send(new IEventHandle(GetNameserviceActorId(), edge, new TEvInterconnect::TEvListNodes));
+        Runtime->Send(IEventHandle::Create(GetNameserviceActorId(), edge, NActors::NewEvent<TEvInterconnect::TEvListNodes>()));
         auto response = Runtime->GrabEdgeEventRethrow<TEvInterconnect::TEvNodesInfo>(edge);
         TVector<std::tuple<TString, i32, ui32>> res;
         for (const auto& nodeInfo : response->Get()->Nodes) {
@@ -292,7 +292,7 @@ struct TEnvironmentSetup {
             {}
 
             void Handle(TEvNodeWardenQueryStorageConfig::TPtr ev) {
-                Send(ev->Sender, new TEvNodeWardenStorageConfig(std::make_shared<NKikimrBlobStorage::TStorageConfig>(),
+                Send(ev->Sender, NActors::NewEvent<TEvNodeWardenStorageConfig>(std::make_shared<NKikimrBlobStorage::TStorageConfig>(),
                     false, nullptr));
             }
 
@@ -639,7 +639,7 @@ namespace {
                 const auto& location = hosts->GetLocation(id);
                 nodes->emplace_back(id, host, host, host, port, location);
             }
-            Runtime->SendToPipe(TabletId, Runtime->AllocateEdgeActor(), new TEvInterconnect::TEvNodesInfo(nodes), NodeId);
+            Runtime->SendToPipe(TabletId, Runtime->AllocateEdgeActor(), NActors::NewEvent<TEvInterconnect::TEvNodesInfo>(nodes), NodeId);
             Runtime->SimulateSleep(TDuration::MilliSeconds(1));
         }
 
@@ -750,7 +750,7 @@ Y_UNIT_TEST_SUITE(BsControllerNodeReports) {
             SetupStorage();
             SetupTablet();
             if (staticGroup) {
-                Runtime->SendToPipe(TabletId, Runtime->AllocateEdgeActor(), new TEvNodeWardenStorageConfig(
+                Runtime->SendToPipe(TabletId, Runtime->AllocateEdgeActor(), NActors::NewEvent<TEvNodeWardenStorageConfig>(
                     MakeStaticConfigWithDonor(Runtime->GetNodeId(0)), false, nullptr), NodeId, GetPipeConfigWithRetries());
             } else {
                 NKikimrBlobStorage::TConfigRequest request;
@@ -1269,7 +1269,7 @@ Y_UNIT_TEST_SUITE(BsControllerConfig) {
                     std::unique_ptr<TEvBlobStorage::TEvVStatusResult> result =
                         std::make_unique<TEvBlobStorage::TEvVStatusResult>(NKikimrProto::OK, disk, true, true, false, 1);
                     result->Record.SetDurabilityReplicated(true);
-                    env.Runtime->Send(new IEventHandle(event->Sender, event->Recipient,
+                    env.Runtime->Send(IEventHandle::Create(event->Sender, event->Recipient,
                         result.release(), 0, event->Cookie), 0, true);
                     return true;
                 }
@@ -1302,7 +1302,7 @@ Y_UNIT_TEST_SUITE(BsControllerConfig) {
             result->Record.SetGroupId(groupId);
             result->Record.SetGeneration(request.GetGeneration());
             result->Record.SetStatus(NKikimrProto::OK);
-            env.Runtime->Send(new IEventHandle(pendingRepair->Sender, pendingRepair->Recipient,
+            env.Runtime->Send(IEventHandle::Create(pendingRepair->Sender, pendingRepair->Recipient,
                 result.release(), 0, pendingRepair->Cookie), 0, true);
             pendingRepair.reset();
         };

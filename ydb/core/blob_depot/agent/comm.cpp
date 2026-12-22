@@ -323,7 +323,7 @@ namespace NKikimr::NBlobDepot {
         // Older tablets rate-limit recalls and rely on the agent returning idle credit.
         if (!SupportsHotWriteCreditRefill && HotWriteCreditAvailable && !std::exchange(HotWriteCreditReturnScheduled, true)) {
             TActivationContext::Schedule(TDuration::Seconds(1),
-                new IEventHandle(TEvPrivate::EvReturnIdleHotWriteCredits, 0, SelfId(), {}, nullptr, 0));
+                IEventHandle::Create(TEvPrivate::EvReturnIdleHotWriteCredits, 0, SelfId(), {}, nullptr, 0));
         }
     }
 
@@ -407,7 +407,7 @@ namespace NKikimr::NBlobDepot {
 
     template<typename T, typename TEvent>
     ui64 TBlobDepotAgent::Issue(T msg, TRequestSender *sender, TRequestContext::TPtr context, NWilson::TTraceId traceId) {
-        auto ev = std::make_unique<TEvent>();
+        auto ev = NActors::MakeEventUnique<TEvent>();
         if constexpr (requires { msg.SetBridgeGroupGeneration(0); }) {
             if (auto *query = dynamic_cast<TQuery*>(sender)) {
                 if (const auto generation = query->GetBridgeGroupGeneration()) {

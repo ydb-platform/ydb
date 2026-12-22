@@ -26,7 +26,7 @@ namespace NKikimr::NBlobDepot {
         if (settings) {
             RouterGeneration = Self->Executor()->Generation();
             Self->Send(MakeBlobStorageNodeWardenID(Self->SelfId().NodeId()),
-                new NStorage::TEvNodeWardenAcquireBlobDepotS3Router(Self->TabletID(), RouterGeneration, *settings));
+                NActors::NewEvent<NStorage::TEvNodeWardenAcquireBlobDepotS3Router>(Self->TabletID(), RouterGeneration, *settings));
             BasePath = MakeS3BasePath(settings->GetSettings(), Self->Config.GetName());
             DeleteRoute = std::make_shared<const TString>(TS3DeleteContext::MakeRouteKey(*settings));
             Bucket = settings->GetSettings().GetBucket();
@@ -58,20 +58,20 @@ namespace NKikimr::NBlobDepot {
 
     void TS3Manager::TerminateAllActors() {
         for (const auto& entry : ActiveUploaders) {
-            Self->Send(new IEventHandle(TEvents::TSystem::Poison, 0, entry.first, Self->SelfId(), nullptr, 0));
+            Self->Send(IEventHandle::Create(TEvents::TSystem::Poison, 0, entry.first, Self->SelfId(), nullptr, 0));
         }
         for (TActorId actorId : ActiveDeleters) {
-            Self->Send(new IEventHandle(TEvents::TSystem::Poison, 0, actorId, Self->SelfId(), nullptr, 0));
+            Self->Send(IEventHandle::Create(TEvents::TSystem::Poison, 0, actorId, Self->SelfId(), nullptr, 0));
         }
         if (PutProbe) {
             Self->Send(PutProbe, new TEvents::TEvPoison);
         }
         if (ScannerActorId) {
-            Self->Send(new IEventHandle(TEvents::TSystem::Poison, 0, ScannerActorId, Self->SelfId(), nullptr, 0));
+            Self->Send(IEventHandle::Create(TEvents::TSystem::Poison, 0, ScannerActorId, Self->SelfId(), nullptr, 0));
         }
         if (RouterGeneration) {
             Self->Send(MakeBlobStorageNodeWardenID(Self->SelfId().NodeId()),
-                new NStorage::TEvNodeWardenReleaseBlobDepotS3Router(Self->TabletID(), RouterGeneration,
+                NActors::NewEvent<NStorage::TEvNodeWardenReleaseBlobDepotS3Router>(Self->TabletID(), RouterGeneration,
                     Self->RestartingForConfigChange));
             WrapperId = {};
         }

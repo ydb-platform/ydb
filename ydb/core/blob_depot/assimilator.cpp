@@ -61,7 +61,7 @@ namespace NKikimr::NBlobDepot {
                 }
             }
             Self->Data->CommitTrash(this);
-            TActivationContext::Send(new IEventHandle(NotifyEventType, 0, ParentId, {}, nullptr, Cookie));
+            TActivationContext::Send(IEventHandle::Create(NotifyEventType, 0, ParentId, {}, nullptr, Cookie));
         }
     };
 
@@ -94,7 +94,7 @@ namespace NKikimr::NBlobDepot {
 
         void Complete(const TActorContext&) override {
             const bool del = Barrier.Generation() == Max<ui32>() && Barrier.Step() == Max<ui32>();
-            auto ev = std::make_unique<TEvBlobStorage::TEvCollectGarbage>(
+            auto ev = NActors::MakeEventUnique<TEvBlobStorage::TEvCollectGarbage>(
                 TabletId, Max<ui32>(), del ? Max<ui32>() : PerGenerationCounter, Channel, true, Barrier.Generation(),
                 Barrier.Step(), nullptr, nullptr, TInstant::Max(), false, TWriteSource::BlobDepotGC, /*hard=*/ true
             );
@@ -215,7 +215,7 @@ namespace NKikimr::NBlobDepot {
             {"id", Self->GetLogId()},
             {"selfId", SelfId()});
         Y_ABORT_UNLESS(Self->Config.GetIsDecommittingGroup());
-        SendToBSProxy(SelfId(), Self->Config.GetVirtualGroupId(), new TEvBlobStorage::TEvAssimilate(SkipBlocksUpTo,
+        SendToBSProxy(SelfId(), Self->Config.GetVirtualGroupId(), NActors::NewEvent<TEvBlobStorage::TEvAssimilate>(SkipBlocksUpTo,
             SkipBarriersUpTo, SkipBlobsUpTo, false, false));
     }
 
@@ -367,7 +367,7 @@ namespace NKikimr::NBlobDepot {
 
             // the failure is likely to repeat right away (e.g. the group doesn't know yet that its decommission has
             // started), so retry with a delay; action remains in progress until then
-            TActivationContext::Schedule(AssimilateRetryBackoff.Next(), new IEventHandle(TEvPrivate::EvRetryAssimilate,
+            TActivationContext::Schedule(AssimilateRetryBackoff.Next(), IEventHandle::Create(TEvPrivate::EvRetryAssimilate,
                 0, SelfId(), {}, nullptr, 0));
         }
     }
@@ -423,7 +423,7 @@ namespace NKikimr::NBlobDepot {
 
         if (timeout) {
             ResumeScanDataForPlanningInFlight = true;
-            TActivationContext::Send(new IEventHandle(TEvPrivate::EvResumeScanDataForPlanning, 0, SelfId(), {}, nullptr, 0));
+            TActivationContext::Send(IEventHandle::Create(TEvPrivate::EvResumeScanDataForPlanning, 0, SelfId(), {}, nullptr, 0));
             return;
         }
 
@@ -507,7 +507,7 @@ namespace NKikimr::NBlobDepot {
                 {"numGets", Gets.size()});
 
             if (timeout) { // timeout hit, reschedule work
-                TActivationContext::Send(new IEventHandle(TEvPrivate::EvResumeScanDataForCopying, 0, SelfId(), {}, nullptr, 0));
+                TActivationContext::Send(IEventHandle::Create(TEvPrivate::EvResumeScanDataForCopying, 0, SelfId(), {}, nullptr, 0));
                 ResumeScanDataForCopyingInFlight = true;
             } else if (!ScanQ.empty()) {
                 using TQuery = TEvBlobStorage::TEvGet::TQuery;
@@ -518,7 +518,7 @@ namespace NKikimr::NBlobDepot {
                     query->Set(id);
                     ++query;
                 }
-                auto ev = std::make_unique<TEvBlobStorage::TEvGet>(queries, sz, TInstant::Max(), NKikimrBlobStorage::EGetHandleClass::FastRead);
+                auto ev = NActors::MakeEventUnique<TEvBlobStorage::TEvGet>(queries, sz, TInstant::Max(), NKikimrBlobStorage::EGetHandleClass::FastRead);
                 ev->Decommission = true;
                 const ui64 getId = NextGetId++;
                 SendToBSProxy(SelfId(), Self->Config.GetVirtualGroupId(), ev.release(), getId);
@@ -531,7 +531,7 @@ namespace NKikimr::NBlobDepot {
             } else if (!EntriesToProcess) { // we have finished scanning the whole table without any entries, copying is done
                 OnCopyDone();
             } else if (std::exchange(CopyRetryNeeded, false)) { // some blobs couldn't be copied, try them again later
-                TActivationContext::Schedule(CopyRetryBackoff.Next(), new IEventHandle(
+                TActivationContext::Schedule(CopyRetryBackoff.Next(), IEventHandle::Create(
                     TEvPrivate::EvRestartScanDataForCopying, 0, SelfId(), {}, nullptr, 0));
             } else { // we have finished scanning, but we have replicated some data, restart scanning to ensure that nothing left
                 CopyRetryBackoff.Reset();
@@ -576,7 +576,7 @@ namespace NKikimr::NBlobDepot {
         const auto id = blobSeqId->MakeBlobId(Self->TabletID(), EBlobType::VG_DATA_BLOB, 0, source.BlobSize());
         const ui64 putId = NextPutId++;
         // Assimilation copies user payload and is subject to the destination's USER write admission.
-        SendToBSProxy(SelfId(), channel.GroupId, new TEvBlobStorage::TEvPut(TEvBlobStorage::TEvPut::TParameters{
+        SendToBSProxy(SelfId(), channel.GroupId, NActors::NewEvent<TEvBlobStorage::TEvPut>(TEvBlobStorage::TEvPut::TParameters{
             .BlobId = id,
             .Buffer = std::move(buffer),
             .Deadline = TInstant::Max(),
@@ -890,7 +890,7 @@ namespace NKikimr::NBlobDepot {
             // retry notification later; action is over, it is restarted on resume
             NTabletPipe::CloseAndForgetClient(SelfId(), PipeId);
             ActionInProgress = false;
-            TActivationContext::Schedule(TDuration::Seconds(5), new IEventHandle(TEvPrivate::EvResume, 0, SelfId(), {}, nullptr, 0));
+            TActivationContext::Schedule(TDuration::Seconds(5), IEventHandle::Create(TEvPrivate::EvResume, 0, SelfId(), {}, nullptr, 0));
         }
     }
 
@@ -954,7 +954,7 @@ namespace NKikimr::NBlobDepot {
         }
 
         Self->JsonHandler.Invalidate();
-        TActivationContext::Schedule(TDuration::Seconds(1), new IEventHandle(TEvPrivate::EvUpdateBytesCopiedQ, 0,
+        TActivationContext::Schedule(TDuration::Seconds(1), IEventHandle::Create(TEvPrivate::EvUpdateBytesCopiedQ, 0,
             SelfId(), {}, nullptr, 0));
     }
 

@@ -188,7 +188,7 @@ namespace NKikimr::NBlobDepot {
                 }
             }
 
-            Send(ParentId, new TEvDeleteResult(std::move(locatorsOk), std::move(locatorsThrottled),
+            Send(ParentId, NActors::NewEvent<TEvDeleteResult>(std::move(locatorsOk), std::move(locatorsThrottled),
                 std::move(locatorsError), std::move(httpErrorCounts)));
             PassAway();
         }
@@ -224,7 +224,7 @@ namespace NKikimr::NBlobDepot {
             if (httpCode > 0 && error && !throttled) {
                 httpErrorCounts[httpCode] = Locators.size();
             }
-            Send(ParentId, new TEvDeleteResult(std::move(locatorsOk), std::move(locatorsThrottled),
+            Send(ParentId, NActors::NewEvent<TEvDeleteResult>(std::move(locatorsOk), std::move(locatorsThrottled),
                 std::move(locatorsError), std::move(httpErrorCounts)));
             PassAway();
         }
@@ -301,7 +301,7 @@ namespace NKikimr::NBlobDepot {
         const TMonotonic now = TActivationContext::Monotonic();
         if (now < DeleteThrottleUntil) {
             if (!DeleteWakeupScheduled) {
-                TActivationContext::Schedule(DeleteThrottleUntil, new IEventHandle(TEvPrivate::EvDeleteThrottleWakeup,
+                TActivationContext::Schedule(DeleteThrottleUntil, IEventHandle::Create(TEvPrivate::EvDeleteThrottleWakeup,
                     0, Self->SelfId(), {}, nullptr, 0));
                 DeleteWakeupScheduled = true;
             }

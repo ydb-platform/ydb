@@ -44,7 +44,7 @@ public:
 
     void Complete(const TActorContext&) override {
         if (Failed) {
-            TActivationContext::Send(new IEventHandle(TEvents::TSystem::Poison, 0, Self->SelfId(), {}, {}, 0));
+            TActivationContext::Send(IEventHandle::Create(TEvents::TSystem::Poison, 0, Self->SelfId(), {}, {}, 0));
         } else {
             YDB_LOG_DEBUG("TTxInitScheme Complete",
                 {"marker", "BSCTXIS03"});

@@ -1,11 +1,13 @@
 #include "kqp_compile_service.h"
 #include "kqp_column_expression_validation.h"
+#include "peephole_cache.h"
 #include "helpers/kqp_compile_service_helpers.h"
 
 #include <ydb/core/kqp/tracing/kqp_trace_flow.h>
 #include <ydb/core/kqp/tracing/kqp_query_rendering.h>
 #include <ydb/core/actorlib_impl/long_timer.h>
 #include <ydb/core/base/appdata.h>
+#include <ydb/core/base/feature_flags_service.h>
 #include <ydb/core/base/path.h>
 #include <ydb/core/base/tabletid.h>
 #include <ydb/core/base/tablet_pipecache.h>
@@ -131,6 +133,7 @@ struct TKqpCompileRequest {
         bool SkipExactCache = false; // set from the compile actor's reply
         bool EnablePreCboCache = false;
         bool StartedWithSourceGraph = false;
+        IPeepholeLookupPtr PeepholeLookup;
     };
     TCompileAttempt Attempt;
     ui64 ConfigGeneration = 0;
@@ -568,9 +571,10 @@ public:
     void Bootstrap(const TActorContext& ctx) {
         PathNormalizer = AppData(ctx)->GetPathNormalizer();
         UpdatePreCboGraphEnabled();
+        HandleFeatureFlagsChanged();
+        Send(MakeFeatureFlagsServiceID(), new TEvFeatureFlags::TEvSubscribe("KQP peephole cache"));
 
         QueryReplayBackend.Reset(CreateQueryReplayBackend(TableServiceConfig, Counters, QueryReplayFactory));
-        // Subscribe for TableService config changes
         ui32 tableServiceConfigKind = (ui32) NKikimrConsole::TConfigItem::TableServiceConfigItem;
         Send(NConsole::MakeConfigsDispatcherID(SelfId().NodeId()),
              new NConsole::TEvConfigsDispatcher::TEvSetConfigSubscriptionRequest(
@@ -606,6 +610,7 @@ private:
 
             hFunc(NConsole::TEvConfigsDispatcher::TEvSetConfigSubscriptionResponse, HandleConfig);
             HFunc(NConsole::TEvConsole::TEvConfigNotificationRequest, HandleConfig);
+            sFunc(TEvFeatureFlags::TEvChanged, HandleFeatureFlagsChanged);
             hFunc(TEvents::TEvUndelivered, HandleUndelivery);
 
             hFunc(TEvKqp::TEvListQueryCacheQueriesRequest, Handle);
@@ -768,6 +773,10 @@ private:
 
     void PassAway() override {
         Send(MakeTenantPoolRootID(), new TEvents::TEvUnsubscribe());
+        Send(MakeFeatureFlagsServiceID(), new TEvFeatureFlags::TEvUnsubscribe());
+        if (PeepholeCache) {
+            PeepholeCache->Clear();
+        }
         if (DatabaseType == EDatabaseType::Unknown) {
             Send(MakePipePerNodeCacheID(false), new TEvPipeCache::TEvUnlink(MakeConsoleID()));
         }
@@ -883,6 +892,24 @@ private:
         Send(ev->Sender, response.release());
     }
 
+    void HandleFeatureFlagsChanged() {
+        ConfigurePeepholeCache(false);
+    }
+
+    void ConfigurePeepholeCache(bool invalidate) {
+        const bool enabled = CompileCacheV2 && TableServiceConfig.GetEnableNewRBO() && AppData()->FeatureFlags.GetEnableKqpPeepholeCache();
+        if (enabled == bool(PeepholeCache) && !invalidate) {
+            return;
+        }
+        // In-flight optimizers can still look up fragments in the cleared cache and count misses.
+        if (PeepholeCache) {
+            PeepholeCache->Clear();
+        }
+        // TODO(anely-d): Make this node-wide budget configurable through TableServiceConfig.
+        constexpr size_t Budget = 64_MB;
+        PeepholeCache = enabled ? std::make_shared<TKqpPeepholeCache>(Budget, Counters->PeepholeCache) : nullptr;
+    }
+
     void HandleConfig(NConsole::TEvConsole::TEvConfigNotificationRequest::TPtr& ev, const TActorContext& ctx) {
         auto &event = ev->Get()->Record;
         const bool aliasesChanged = ev->Get()->PathNormalizer.has_value()
@@ -902,6 +929,7 @@ private:
 
         TableServiceConfig.Swap(event.MutableConfig()->MutableTableServiceConfig());
         ValidationQueue.SetLimits(TableServiceConfig.GetColumnExpressionValidationConfig());
+        ConfigurePeepholeCache(aliasesChanged || diff.has_value());
         YDB_LOG_INFO_CTX(*TlsActivationContext, "Updated config");
         UpdatePreCboGraphEnabled();
 
@@ -1295,6 +1323,10 @@ private:
                     }
                 }
 
+                if (!isStale && PeepholeCache && compileRequest.Attempt.PeepholeLookup == PeepholeCache) {
+                    PeepholeCache->Publish(std::move(ev->Get()->CacheOutput.NewPeephole));
+                }
+
                 if (ev->Get()->ReplayMessage && !QueryReplayBackend->IsNull()) {
                     QueryReplayBackend->Collect(*ev->Get()->ReplayMessage);
                     if (published || rule.AttachReplayWithoutPublication) {
@@ -1624,17 +1656,19 @@ private:
     void StartCompilation(TKqpCompileRequest&& request, const TActorContext& ctx) {
         request.WaitSpan.EndOk();
         TOptimizerInput optimizerInput;
-        request.Attempt.MayBindTables = request.CanBindTables(AppData(ctx)->FeatureFlags.GetEnableFdwTempTableCache());
-        request.Attempt.EnablePreCboCache = QueryCache->SupportsPreCboCache() && TableServiceConfig.GetEnableNewRBO()
+        const bool compilingQuery = request.CompileSettings.Action == ECompileActorAction::COMPILE;
+        request.Attempt.EnablePreCboCache = compilingQuery && QueryCache->SupportsPreCboCache() && TableServiceConfig.GetEnableNewRBO()
             && !request.Query.Settings().IsAnalyze && request.CanShareCompilation()
-            && (request.CompileSettings.KeepInCache || request.Attempt.SourceEntry)
-            && request.CompileSettings.Action == ECompileActorAction::COMPILE;
+            && (request.CompileSettings.KeepInCache || request.Attempt.SourceEntry);
+        request.Attempt.PeepholeLookup = compilingQuery ? PeepholeCache : nullptr;
+        optimizerInput.PeepholeLookup = request.Attempt.PeepholeLookup;
         optimizerInput.EnablePreCboCache = request.Attempt.EnablePreCboCache;
         if (request.CanUseSourceGraph(ConfigGeneration, *QueryCache)) {
             optimizerInput.PreCboGraph = request.Attempt.SourceEntry->PreCboGraph;
             request.Attempt.StartedWithSourceGraph = true;
             Counters->ReportPreCboGraphAttempt(request.DbCounters);
         }
+        request.Attempt.MayBindTables = request.CanBindTables(AppData(ctx)->FeatureFlags.GetEnableFdwTempTableCache());
         std::shared_ptr<TGenericPlanSettings> genericPlan;
         if (request.CanUseGenericPlan()) {
             genericPlan = std::make_shared<TGenericPlanSettings>();
@@ -1749,6 +1783,7 @@ private:
     TKqpQueryCachePtr QueryCache;
     const bool CompileCacheV2;
     NActors::TTrivialLogThrottler GraphRejectionLog{TDuration::Minutes(1)};
+    std::shared_ptr<TKqpPeepholeCache> PeepholeCache;
     EDatabaseType DatabaseType = EDatabaseType::Unknown;
     bool DatabaseTypeCheckScheduled = false;
     TDuration DatabaseTypeRetryDelay = TDuration::Seconds(1);

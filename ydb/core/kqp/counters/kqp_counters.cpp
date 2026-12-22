@@ -800,6 +800,12 @@ TKqpCounters::TKqpCounters(const ::NMonitoring::TDynamicCounterPtr& counters, co
         "Compilation/WithoutPreCboGraph/DurationMs", NMonitoring::ExponentialHistogram(20, 2, 1));
     PreCboGraphCpuTimeUs = KqpGroup->GetCounter("Compilation/PreCboGraph/CPUTimeUs", true);
     WithoutPreCboGraphCpuTimeUs = KqpGroup->GetCounter("Compilation/WithoutPreCboGraph/CPUTimeUs", true);
+    PeepholeCache.Hits = KqpGroup->GetCounter("Compilation/PeepholeCache/Hits", true);
+    PeepholeCache.Misses = KqpGroup->GetCounter("Compilation/PeepholeCache/Misses", true);
+    PeepholeCache.Bytes = KqpGroup->GetCounter("Compilation/PeepholeCache/Bytes");
+    PeepholeCache.Entries = KqpGroup->GetCounter("Compilation/PeepholeCache/Entries");
+    PeepholeCache.Evictions = KqpGroup->GetCounter("Compilation/PeepholeCache/Evictions", true);
+    PeepholeCache.RejectedTooLarge = KqpGroup->GetCounter("Compilation/PeepholeCache/RejectedTooLarge", true);
     CompileQueueWaitTime = KqpGroup->GetHistogram(
         "Compilation/QueueWaitTimeMs", NMonitoring::ExponentialHistogram(20, 2, 1));
 

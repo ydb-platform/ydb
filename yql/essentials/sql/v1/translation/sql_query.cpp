@@ -225,6 +225,16 @@ bool AsyncReplicationSettingsEntry(std::map<TString, TNodePtr>& out,
             ctx.Context().Error() << "Non-empty literal of String type is expected for " << key.Name;
             return false;
         }
+    } else if (!create && keyName == "initial_token_secret_path") {
+        const auto* path = value->GetLiteral("String");
+        if (!path) {
+            ctx.Context().Error(in.GetRule_expr3()) << "Literal of String type is expected for " << key.Name;
+            return false;
+        }
+        if (path->empty() && !out.contains("initial_token_secret_name")) {
+            ctx.Context().Error(in.GetRule_expr3()) << "INITIAL_TOKEN_SECRET_PATH must not be empty in ALTER ASYNC REPLICATION";
+            return false;
+        }
     } else {
         if (!value->IsLiteral() || value->GetLiteralType() != "String") {
             ctx.Context().Error() << "Literal of String type is expected for " << key.Name;
@@ -2837,7 +2847,8 @@ template <typename T>
 PragmaStatementCb SetCtxField(T TContext::*field, bool value) {
     return [field, value](CB_SIG) -> TMaybe<TNodePtr> {
         bool enabled = true;
-        if (!values.empty() && (!values.front().GetLiteral() || !TryFromString(*values.front().GetLiteral(), enabled))) {
+        if (query.Context().StrictSqlPragmaArgsValidation && !values.empty() &&
+            (!values.front().GetLiteral() || !TryFromString(*values.front().GetLiteral(), enabled))) {
             query.Error() << "Expected 'true', 'false' or no parameter for: " << pragma;
             return {};
         }
@@ -2886,7 +2897,7 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
             if (!ctx.EnsureAvailable(ctx.Pos(), NYql::NFeature::DynamicLibrary)) {
                 return {};
             }
-            if (pragmaValueDefault) {
+            if ((values.size() != 2 && values.size() != 3) || pragmaValueDefault) {
                 query.Error() << "Expected module name, content and optional syntax for DynamicLibrary";
                 return {};
             }
@@ -2918,7 +2929,7 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
         .MaxValues = 2,
         .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
             auto& ctx = query.Context();
-            if (pragmaValueDefault) {
+            if ((values.size() != 1 && values.size() != 2) || pragmaValueDefault) {
                 query.Error() << "Expected file alias as pragma value";
                 return {};
             }
@@ -2948,7 +2959,7 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
         .MaxValues = 2,
         .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
             auto& ctx = query.Context();
-            if (pragmaValueDefault) {
+            if (values.size() != 2 || pragmaValueDefault) {
                 query.Error() << "Expected package name and version";
                 return {};
             }
@@ -2977,7 +2988,7 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
         .MaxValues = 3,
         .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
             auto& ctx = query.Context();
-            if (pragmaValueDefault) {
+            if (values.size() < 2U || values.size() > 3U || pragmaValueDefault) {
                 query.Error() << "Expected file alias, url and optional token name as pragma values";
                 return {};
             }
@@ -2993,6 +3004,10 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
         .MaxValues = 3,
         .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
             auto& ctx = query.Context();
+            if (values.size() < 3U) {
+                query.Error() << "Expected file alias, option key and value";
+                return {};
+            }
 
             return BuildPragma(ctx.Pos(), TString(ConfigProviderName), "SetFileOption", values, /*valueDefault=*/false);
         },
@@ -3005,11 +3020,29 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
         .MaxValues = 3,
         .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
             auto& ctx = query.Context();
-            if (pragmaValueDefault) {
+            if (values.size() < 2U || values.size() > 3U || pragmaValueDefault) {
                 query.Error() << "Expected folder alias, url and optional token name as pragma values";
                 return {};
             }
             return BuildPragma(ctx.Pos(), TString(ConfigProviderName), "AddFolderByUrl", values, /*valueDefault=*/false);
+        },
+    }),
+    TableElemExt({
+        .CanonicalName = "EmptyStructDistinctFix",
+        .IsYqlSelectCompatible = true,
+        .IsAllowedForProject = false,
+        .MinValues = 1,
+        .MaxValues = 1,
+        .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
+            auto& ctx = query.Context();
+            TString mode;
+            if (values.size() != 1 || pragmaValueDefault || !values[0].GetLiteral(mode, ctx) || (mode != "legacy" && mode != "fail" && mode != "new")) {
+                query.Error() << "Expected `legacy|fail|new' argument for: " << pragma;
+                return {};
+            }
+            return BuildPragma(ctx.Pos(), TString(ConfigProviderName), "flags",
+                               TVector<TDeferredAtom>{TDeferredAtom(ctx.Pos(), TString("EmptyStructDistinctFix")), values[0]},
+                               /*valueDefault=*/false);
         },
     }),
     TableElemExt({
@@ -3018,7 +3051,7 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
         .IsAllowedForProject = false,
         .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
             auto& ctx = query.Context();
-            if (pragmaValueDefault) {
+            if (!values.empty() || pragmaValueDefault) {
                 query.Error() << "Expected no pragma arguments";
                 return {};
             }
@@ -3035,6 +3068,14 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
         .MaxValues = 3,
         .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
             auto& ctx = query.Context();
+            if (values.empty()) {
+                query.Error() << "Expected non-empty file alias";
+                return {};
+            }
+            if (values.size() > 3) {
+                query.Error() << "Expected file alias and optional url and token name as pragma values";
+                return {};
+            }
 
             TString alias;
             if (!values.front().GetLiteral(alias, ctx)) {
@@ -3087,6 +3128,10 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
         .MaxValues = 3,
         .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
             auto& ctx = query.Context();
+            if (values.size() < 2U || values.size() > 3U) {
+                query.Error() << "Expected package name, url and optional token name as pragma values";
+                return {};
+            }
 
             TString packageName;
             if (!values.front().GetLiteral(packageName, ctx)) {
@@ -3157,6 +3202,10 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
         .MaxValues = 1,
         .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
             auto& ctx = query.Context();
+            if (values.size() != 1U) {
+                query.Error() << "Expected override library alias as pragma value";
+                return {};
+            }
 
             TString alias;
             if (!values.front().GetLiteral(alias, ctx)) {
@@ -3194,7 +3243,7 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
                 query.Error() << "RelativePathPrefix must be specified before SQL statements";
                 return {};
             }
-            if (!values.front().GetLiteral()) {
+            if (values.size() != 1 || !values.front().GetLiteral()) {
                 query.Error() << "Expected one relative path for: " << pragma;
                 return {};
             }
@@ -3218,18 +3267,24 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
             TString value;
             TMaybe<TString> arg;
 
-            if (!values.front().GetLiteral(value, ctx)) {
-                return {};
-            }
-
-            if (values.size() == 2) {
-                arg = value;
-                if (!values.back().GetLiteral(value, ctx)) {
+            if (values.size() == 1 || values.size() == 2) {
+                if (!values.front().GetLiteral(value, ctx)) {
                     return {};
                 }
-            }
 
-            if (!ctx.SetPathPrefix(value, arg)) {
+                if (values.size() == 2) {
+                    arg = value;
+                    if (!values.back().GetLiteral(value, ctx)) {
+                        return {};
+                    }
+                }
+
+                if (!ctx.SetPathPrefix(value, arg)) {
+                    return {};
+                }
+            } else {
+                query.Error() << "Expected path prefix or tuple of (Provider, PathPrefix) or"
+                              << " (Cluster, PathPrefix) as pragma value";
                 return {};
             }
 
@@ -3244,7 +3299,7 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
         .MaxValues = 1,
         .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
             auto& ctx = query.Context();
-            if (!values[0].GetLiteral() || !TryFromString(*values[0].GetLiteral(), ctx.PragmaGroupByLimit)) {
+            if (values.size() != 1 || !values[0].GetLiteral() || !TryFromString(*values[0].GetLiteral(), ctx.PragmaGroupByLimit)) {
                 query.Error() << "Expected unsigned integer literal as a single argument for: " << pragma;
                 return {};
             }
@@ -3259,7 +3314,7 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
         .MaxValues = 1,
         .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
             auto& ctx = query.Context();
-            if (!values[0].GetLiteral() || !TryFromString(*values[0].GetLiteral(), ctx.PragmaGroupByCubeLimit)) {
+            if (values.size() != 1 || !values[0].GetLiteral() || !TryFromString(*values[0].GetLiteral(), ctx.PragmaGroupByCubeLimit)) {
                 query.Error() << "Expected unsigned integer literal as a single argument for: " << pragma;
                 return {};
             }
@@ -3274,7 +3329,7 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
         .MaxValues = 1,
         .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
             auto& ctx = query.Context();
-            if (!values[0].GetLiteral() || !TryFromString(*values[0].GetLiteral(), ctx.ResultRowsLimit)) {
+            if (values.size() != 1 || !values[0].GetLiteral() || !TryFromString(*values[0].GetLiteral(), ctx.ResultRowsLimit)) {
                 query.Error() << "Expected unsigned integer literal as a single argument for: " << pragma;
                 return {};
             }
@@ -3290,7 +3345,7 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
         .MaxValues = 1,
         .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
             auto& ctx = query.Context();
-            if (!values[0].GetLiteral() || !TryFromString(*values[0].GetLiteral(), ctx.ResultSizeLimit)) {
+            if (values.size() != 1 || !values[0].GetLiteral() || !TryFromString(*values[0].GetLiteral(), ctx.ResultSizeLimit)) {
                 query.Error() << "Expected unsigned integer literal as a single argument for: " << pragma;
                 return {};
             }
@@ -3306,7 +3361,7 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
         .MaxValues = 1,
         .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
             auto& ctx = query.Context();
-            if (!values[0].GetLiteral()) {
+            if (values.size() != 1 || !values[0].GetLiteral()) {
                 query.Error() << "Expected LogLevel as a single argument for: " << pragma;
                 return {};
             }
@@ -3329,7 +3384,7 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
         .MaxValues = 2,
         .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
             auto& ctx = query.Context();
-            if (values.front().Empty() || values.back().Empty()) {
+            if (values.size() != 2U || values.front().Empty() || values.back().Empty()) {
                 query.Error() << "Expected arguments <action>, <issueId> for: " << pragma;
                 return {};
             }
@@ -3369,6 +3424,10 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
         .MaxValues = 1,
         .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
             auto& ctx = query.Context();
+            if (values.size() > 1) {
+                query.Error() << "Multiple arguments are not expected for " << pragma;
+                return {};
+            }
 
             if (values.empty()) {
                 values.emplace_back(TDeferredAtom(ctx.Pos(), "Hello, world! And best wishes from the YQL Team!"));
@@ -3390,7 +3449,7 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
         .MaxValues = 1,
         .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
             auto& ctx = query.Context();
-            if (!values[0].GetLiteral()) {
+            if (values.size() != 1 || !values[0].GetLiteral()) {
                 query.Error() << "Expected string literal as a single argument for: " << pragma;
                 return {};
             }
@@ -3410,7 +3469,7 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
         .MaxValues = 1,
         .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
             auto& ctx = query.Context();
-            if (!values[0].GetLiteral()) {
+            if (values.size() != 1 || !values[0].GetLiteral()) {
                 query.Error() << "Expected string literal as a single argument for: " << pragma;
                 return {};
             }
@@ -3426,7 +3485,7 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
         .MaxValues = 1,
         .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
             auto& ctx = query.Context();
-            if (!values[0].GetLiteral() || !TryFromString(*values[0].GetLiteral(), ctx.Scoped->PragmaClassicDivision)) {
+            if (values.size() != 1 || !values[0].GetLiteral() || !TryFromString(*values[0].GetLiteral(), ctx.Scoped->PragmaClassicDivision)) {
                 query.Error() << "Expected boolean literal as a single argument for: " << pragma;
                 return {};
             }
@@ -3441,10 +3500,32 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
         .MaxValues = 1,
         .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
             auto& ctx = query.Context();
-            if (!values[0].GetLiteral() || !TryFromString(*values[0].GetLiteral(), ctx.Scoped->PragmaCheckedOps)) {
+            if (values.size() != 1 || !values[0].GetLiteral() || !TryFromString(*values[0].GetLiteral(), ctx.Scoped->PragmaCheckedOps)) {
                 query.Error() << "Expected boolean literal as a single argument for: " << pragma;
                 return {};
             }
+            return TNodePtr{};
+        },
+    }),
+    TableElemExt({
+        .CanonicalName = "StrictSqlPragmaArgsValidation",
+        .IsYqlSelectCompatible = true,
+        .IsAllowedForProject = false,
+        .MinValues = 0,
+        .MaxValues = 1,
+        .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
+            auto& ctx = query.Context();
+            bool strict = true;
+            if (pragmaValueDefault || values.size() > 1 ||
+                (!values.empty() && (!values.front().GetLiteral() || !TryFromString(*values.front().GetLiteral(), strict)))) {
+                query.Error() << "Expected 'true', 'false' or no parameter for: " << pragma;
+                return {};
+            }
+            if (!strict && ctx.IsAvailable(NYql::NFeature::StrictSqlPragmaArgsValidation)) {
+                query.Error() << "Cannot disable " << pragma << " in this language version";
+                return {};
+            }
+            ctx.StrictSqlPragmaArgsValidation = strict;
             return TNodePtr{};
         },
     }),
@@ -3462,7 +3543,7 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
             };
             auto& ctx = query.Context();
             TString mode;
-            if (values[0].GetLiteral(mode, ctx)) {
+            if (values.size() == 1 && values[0].GetLiteral(mode, ctx)) {
                 if (const auto* binding = Bindings.FindPtr(mode)) {
                     ctx.Scoped->TestBitImplementation = *binding;
                     return TNodePtr{};
@@ -3495,7 +3576,7 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
         .MaxValues = 1,
         .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
             auto& ctx = query.Context();
-            if (!values[0].GetLiteral() || !TryFromString(*values[0].GetLiteral(), ctx.RotateJoinTree)) {
+            if (values.size() != 1 || !values[0].GetLiteral() || !TryFromString(*values[0].GetLiteral(), ctx.RotateJoinTree)) {
                 query.Error() << "Expected boolean literal as a single argument for: " << pragma;
                 return {};
             }
@@ -3510,7 +3591,7 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
         .MaxValues = 1,
         .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
             auto& ctx = query.Context();
-            if (!values[0].GetLiteral() || !TryFromString(*values[0].GetLiteral(), ctx.EnableSystemColumns)) {
+            if (values.size() != 1 || !values[0].GetLiteral() || !TryFromString(*values[0].GetLiteral(), ctx.EnableSystemColumns)) {
                 query.Error() << "Expected boolean literal as a single argument for: " << pragma;
                 return {};
             }
@@ -3542,7 +3623,7 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
         .MaxValues = 1,
         .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
             auto& ctx = query.Context();
-            if (!values.front().GetLiteral() || !TryFromString(*values.front().GetLiteral(), ctx.PragmaRegexUseRe2)) {
+            if (values.size() != 1U || !values.front().GetLiteral() || !TryFromString(*values.front().GetLiteral(), ctx.PragmaRegexUseRe2)) {
                 query.Error() << "Expected 'true' or 'false' for: " << pragma;
                 return {};
             }
@@ -3569,7 +3650,7 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
         .MaxValues = 1,
         .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
             auto& ctx = query.Context();
-            if (!values[0].GetLiteral()) {
+            if (values.size() != 1 || !values[0].GetLiteral()) {
                 query.Error() << "Expected string literal as a single argument for: " << pragma;
                 return {};
             }
@@ -3721,10 +3802,10 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
         .MaxValues = 1,
         .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
             auto& ctx = query.Context();
-            if (values[0].GetLiteral()) {
+            if (values.size() == 1 && values[0].GetLiteral()) {
                 ctx.CostBasedOptimizer = to_lower(*values[0].GetLiteral());
             }
-            if (!values[0].GetLiteral() || !(ctx.CostBasedOptimizer == "disable" || ctx.CostBasedOptimizer == "pg" || ctx.CostBasedOptimizer == "native"))
+            if (values.size() != 1 || !values[0].GetLiteral() || !(ctx.CostBasedOptimizer == "disable" || ctx.CostBasedOptimizer == "pg" || ctx.CostBasedOptimizer == "native"))
             {
                 query.Error() << "Expected `disable|pg|native' argument for: " << pragma;
                 return {};
@@ -3740,7 +3821,7 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
         .MaxValues = 1,
         .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
             auto& ctx = query.Context();
-            if (values[0].GetLiteral()) {
+            if (values.size() == 1 && values[0].GetLiteral()) {
                 ui32 version;
                 if (!TryFromString(*values[0].GetLiteral(), version)) {
                     query.Error() << "Expected integer argument for: " << pragma;
@@ -3780,7 +3861,9 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
         .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
             auto& ctx = query.Context();
 
-            const TString* literal = values[0].GetLiteral();
+            const TString* literal = values.size() == 1
+                                         ? values[0].GetLiteral()
+                                         : nullptr;
 
             if (!literal || !(*literal == "default" || *literal == "dq" || *literal == "ytflow")) {
                 query.Error() << "Expected `default|dq|ytflow' argument for: " << pragma;
@@ -3812,6 +3895,10 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
         .MaxValues = 1,
         .Cb = [](CB_SIG) -> TMaybe<TNodePtr> {
             auto& ctx = query.Context();
+            if (values.size() != 1) {
+                query.Error() << "Expected exactly one argument for: " << pragma;
+                return {};
+            }
             return BuildPragma(ctx.Pos(), TString(ConfigProviderName), "Layer", values, /*valueDefault=*/false);
         },
     }),
@@ -3828,7 +3915,7 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
                 return Nothing();
             }
 
-            const TString* literal = values[0].GetLiteral();
+            const TString* literal = values.size() == 1 ? values[0].GetLiteral() : nullptr;
             if (!literal) {
                 query.Error() << "Expected an only literal argument for: " << pragma;
                 return Nothing();
@@ -3857,6 +3944,11 @@ THashMap<TString, TPragmaDescr> PragmaDescrs{
             auto& ctx = query.Context();
 
             if (!ctx.EnsureAvailable(ctx.Pos(), NYql::NFeature::PersistableFlattenAndAggrExprs)) {
+                return Nothing();
+            }
+
+            if (!values.empty()) {
+                query.Error() << "Expected no pragma arguments";
                 return Nothing();
             }
 
@@ -4270,6 +4362,9 @@ TMaybe<TNodePtr> TSqlQuery::ApplyPragma(const TString& prefix, const TString& pr
                                         TVector<TDeferredAtom>& values, bool pragmaValueDefault, bool allowTopLevelPragmas, bool hasLexicalScope, bool failOnUnknownPragma) {
     const TString lowerPrefix = to_lower(prefix);
     auto validateCount = [&](ui32 minValues, ui32 maxValues) {
+        if (!Ctx_.StrictSqlPragmaArgsValidation) {
+            return true;
+        }
         if (auto error = NYql::ValidateArgumentCount(pragma, values.size(), minValues, maxValues)) {
             Error() << error;
             Ctx_.IncrementMonCounter("sql_errors", "BadPragmaValue");
@@ -4302,7 +4397,7 @@ TMaybe<TNodePtr> TSqlQuery::ApplyPragma(const TString& prefix, const TString& pr
             if (!validateCount(EnginePragmaValueCount, EnginePragmaValueCount)) {
                 return {};
             }
-            if (!values[0].GetLiteral() || !(*values[0].GetLiteral() == "disable" || *values[0].GetLiteral() == "auto" || *values[0].GetLiteral() == "force"))
+            if (values.size() != 1 || !values[0].GetLiteral() || !(*values[0].GetLiteral() == "disable" || *values[0].GetLiteral() == "auto" || *values[0].GetLiteral() == "force"))
             {
                 Error() << "Expected `disable|auto|force' argument for: " << pragma;
                 Ctx_.IncrementMonCounter("sql_errors", "BadPragmaValue");
@@ -4373,7 +4468,7 @@ TMaybe<TNodePtr> TSqlQuery::ApplyPragma(const TString& prefix, const TString& pr
                 if (values.empty()) {
                     Ctx_.PragmaYsonStrict = true;
                     return TNodePtr{};
-                } else if (values.front().GetLiteral() && TryFromString(*values.front().GetLiteral(), Ctx_.PragmaYsonStrict)) {
+                } else if (values.size() == 1U && values.front().GetLiteral() && TryFromString(*values.front().GetLiteral(), Ctx_.PragmaYsonStrict)) {
                     return TNodePtr{};
                 }
                 Error() << "Expected 'true', 'false' or no parameter for: " << pragma;
@@ -4385,7 +4480,7 @@ TMaybe<TNodePtr> TSqlQuery::ApplyPragma(const TString& prefix, const TString& pr
                     return TNodePtr{};
                 }
                 bool pragmaYsonDisableStrict;
-                if (values.front().GetLiteral() && TryFromString(*values.front().GetLiteral(), pragmaYsonDisableStrict)) {
+                if (values.size() == 1U && values.front().GetLiteral() && TryFromString(*values.front().GetLiteral(), pragmaYsonDisableStrict)) {
                     Ctx_.PragmaYsonStrict = !pragmaYsonDisableStrict;
                     return TNodePtr{};
                 }
@@ -4400,7 +4495,7 @@ TMaybe<TNodePtr> TSqlQuery::ApplyPragma(const TString& prefix, const TString& pr
                     return TNodePtr{};
                 }
                 bool pragmaYsonCastToString;
-                if (values.front().GetLiteral() && TryFromString(*values.front().GetLiteral(), pragmaYsonCastToString)) {
+                if (values.size() == 1U && values.front().GetLiteral() && TryFromString(*values.front().GetLiteral(), pragmaYsonCastToString)) {
                     Ctx_.YsonCastToString = allow ? pragmaYsonCastToString : !pragmaYsonCastToString;
                     return TNodePtr{};
                 }

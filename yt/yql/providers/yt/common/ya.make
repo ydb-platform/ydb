@@ -26,3 +26,7 @@ END()
 RECURSE(
     names
 )
+
+RECURSE_FOR_TESTS(
+    ut
+)

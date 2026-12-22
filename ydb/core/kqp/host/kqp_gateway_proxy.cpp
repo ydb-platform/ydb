@@ -6,6 +6,7 @@
 #include <ydb/core/formats/arrow/serializer/utils.h>
 #include <ydb/core/grpc_services/table_settings.h>
 #include <ydb/core/kqp/gateway/utils/scheme_helpers.h>
+#include <ydb/core/protos/generated_column.pb.h>
 #include <ydb/core/protos/metrics_config.pb.h>
 #include <ydb/core/protos/set_column_constraint.pb.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>
@@ -3280,6 +3281,9 @@ public:
             }
             if (const auto& initialScan = settings.Settings.InitialScan) {
                 config.SetInitialScan(*initialScan);
+            }
+            if (const auto& consumerName = settings.Settings.ConsumerName) {
+                config.SetConsumerName(*consumerName);
             }
             if (const auto& availabilityPeriod = settings.Settings.AvailabilityPeriod) {
                 config.MutableAvailabilityPeriod()->CopyFrom(*availabilityPeriod);

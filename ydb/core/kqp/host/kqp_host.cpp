@@ -142,6 +142,32 @@ bool CheckIsBatch(const TExprNode::TPtr& root, TExprContext& exprCtx) {
     return true;
 }
 
+// WITHOUT expands stars to three-argument YqlResultItems during type
+// annotation. Give explicit projections the optional settings list before
+// expansion so they remain distinguishable even if CSE shares their lambdas.
+IGraphTransformer::TStatus PreserveExplicitWithoutProjections(const TExprNode::TPtr& input, TExprNode::TPtr& output, TExprContext& ctx) {
+    TOptimizeExprSettings settings(nullptr);
+    settings.VisitChanges = false;
+    return OptimizeExpr(input, output, [](const TExprNode::TPtr& node, TExprContext& ctx) {
+        if (!node->IsCallable("YqlSetItem") || !HasSetting(node->Tail(), "without")) {
+            return node;
+        }
+        const auto result = GetSetting(node->Tail(), "result");
+        if (!result) {
+            return node;
+        }
+
+        TNodeOnNodeOwnedMap replacements;
+        for (const auto& item : result->Tail().Children()) {
+            if (item->ChildrenSize() == 3 && item->Child(1)->IsCallable("Void") && item->Head().IsAtom() && !item->Head().Content().empty()) {
+                replacements[item.Get()] = ctx.ChangeChildren(*item, {
+                    item->HeadPtr(), item->ChildPtr(1), ctx.NewList(item->Pos(), {}), item->TailPtr()});
+            }
+        }
+        return ctx.ReplaceNodes(TExprNode::TPtr(node), replacements);
+    }, ctx, settings);
+}
+
 bool HasSamplingRead(const TExprNode::TPtr& root) {
     return FindNode(root, [](const TExprNode::TPtr& node) {
         if (!TCoRead::Match(node.Get()) || node->ChildrenSize() <= TKiReadTable::idx_Settings ||
@@ -1644,6 +1670,7 @@ private:
                     }
                 }
                 NewParserSettings.Parameters = NewParserTypeSettings.Parameters;
+                NewParserSettings.ExtraSystemColumnPrefixes = translationSettings.ExtraSystemColumnPrefixes;
                 NewParserAst = std::move(parsed.Ast);
                 SessionCtx->Query().TranslationSettings = translationSettings;
                 YQL_CLOG(INFO, ProviderKqp) << "New YQL AST construction succeeded";
@@ -2674,6 +2701,7 @@ private:
             .AddIOAnnotation(false)
             .Add(endPass("Annotate IO"), "TraceEndIOAnnotation")
             .Add(beginPass("Annotate types"), "TraceBeginTypeAnnotation")
+            .Add(CreateFunctorTransformer(&PreserveExplicitWithoutProjections), "PreserveExplicitWithoutProjections")
             .AddTypeAnnotation()
             .Add(TCollectParametersTransformer::Sync(SessionCtx->QueryPtr()), "CollectParameters")
             .AddPostTypeAnnotation()

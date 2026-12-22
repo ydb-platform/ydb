@@ -375,7 +375,19 @@ public:
     }
 
     void Clear() override {
-        TBase::Clear();
+        decltype(QueryIndex) retiredQueries;
+        decltype(WarmupPendingHitUids) retiredWarmupUids;
+        ClearWith([&] {
+            QueryIndex.swap(retiredQueries);
+            WarmupPendingHitUids.swap(retiredWarmupUids);
+            CacheBytes = 0;
+            PreCboGraphBytes = 0;
+            PreCboGraphs = 0;
+            UpdateCounters();
+            WarmupWindowStart.reset();
+            AtomicSet(WarmupWindowClosedAtomic, 0);
+            AtomicSet(WarmupHasPendingAtomic, 0);
+        });
     }
 
 private:
@@ -416,15 +428,6 @@ private:
         if (it != QueryIndex.end() && it->second == std::get<TString>(evicted.Key)) {
             QueryIndex.erase(it);
         }
-    }
-
-    void OnCleared() {
-        CacheBytes = 0;
-        PreCboGraphBytes = 0;
-        PreCboGraphs = 0;
-        UpdateCounters();
-        QueryIndex.clear();
-        ResetWarmupLocked();
     }
 
     // Builds an entry without the lock: the plan size is the expensive part.
@@ -510,13 +513,6 @@ private:
             return false;
         }
         return true;
-    }
-
-    void ResetWarmupLocked() {
-        WarmupPendingHitUids.clear();
-        WarmupWindowStart.reset();
-        AtomicSet(WarmupWindowClosedAtomic, 0);
-        AtomicSet(WarmupHasPendingAtomic, 0);
     }
 
     ui64 CacheBytes = 0;

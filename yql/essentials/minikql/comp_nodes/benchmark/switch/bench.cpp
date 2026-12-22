@@ -36,7 +36,7 @@ void SwitchFirstMatch(benchmark::State& state) {
     const auto sequence = [&](TRuntimeNode list) { return Flow ? pb.ToFlow(list, {}) : pb.Iterator(list, {}); };
     const auto input = sequence(pb.NewList(variant, values));
     const auto handlerType = Flow ? pb.NewFlowType(number) : pb.NewStreamType(number);
-    TVector<TSwitchInput> handlers(probes + 1, {{1U}, handlerType, std::nullopt});
+    TVector<TSwitchInput> handlers(probes + 1, {.Indicies = {1U}, .InputType = handlerType, .ResultVariantOffset = std::nullopt});
     handlers.front().Indicies = {0U};
     const auto switched = pb.Switch(input, handlers, [&](ui32 index, TRuntimeNode items) {
         if (index == 0) {

@@ -422,7 +422,15 @@ namespace NKikimr {
             CreateQueuesForVDisks(*QueueActorMapPtr, SelfId(), ReplCtx->GInfo, ReplCtx->VCtx,
                     ReplCtx->GInfo->GetVDisks(), ReplCtx->MonGroup.GetGroup(),
                     replQueueClientId, NKikimrBlobStorage::EVDiskQueueId::GetAsyncRead,
-                    "PeerRepl", replInterconnectChannel, false);
+                    "PeerRepl", replInterconnectChannel, false, TBasicQueueActorIdWrapper(),
+                    [quoter = ReplCtx->VCtx->ReplNodeRequestQuoter, received = ReplCtx->MonGroup.ReplVGetBytesReceivedPtr()](ui64 bytes) {
+                        if (received) {
+                            received->Add(bytes);
+                        }
+                        if (quoter) {
+                            quoter->Take(TActivationContext::Monotonic(), bytes);
+                        }
+                    });
 
             for (const auto& [vdiskId, vdiskActorId] : ReplCtx->VDiskCfg->BaseInfo.DonorDiskIds) {
                 TIntrusivePtr<NBackpressure::TFlowRecord> flowRecord(new NBackpressure::TFlowRecord);

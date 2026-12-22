@@ -78,6 +78,7 @@ TIntrusivePtr<IOperator> EmitFinalAndIntermediateOperators(const TIntrusivePtr<T
     const auto sortElements = sort->GetSortElements();
     const auto limitCond = sort->LimitCond;
     const auto newSort = MakeIntrusive<TOpSort>(sort->GetInput(), pos, props, sortElements, limitCond, EOpPhase::Intermediate);
+    newSort->InputOrdered = sort->InputOrdered;
     // If we have a limit we emit sort -> limit.
     if (limitCond.has_value()) {
         auto finalProps = props;
@@ -110,6 +111,7 @@ TIntrusivePtr<IOperator> MaybePushToStageAndUpdateConnection(TIntrusivePtr<TOpSo
     sort->Props.StageId = prevStageId;
     sort->Props.StageInputEdges.clear();
     const auto newSort = MakeIntrusive<TOpSort>(input, sort->Pos, sort->Props, sort->GetSortElements(), sort->LimitCond, EOpPhase::Intermediate);
+    newSort->InputOrdered = sort->InputOrdered;
     // Is sort is a last op we need a map to eliminate a situation with empty stage.
     if (!IsLastOpInStage(sort)) {
         return newSort;
@@ -352,6 +354,42 @@ std::optional<TSortedRowRead> MatchSortedRowRead(const TIntrusivePtr<TOpSort>& s
     return result;
 }
 
+// A top sort over an ordered index lookup stream of its own stage (see TSelectIndexForTopSortRule). Each task gets the
+// rows in the sort order, and the merge connection out of the stage merges the tasks, so a task only has to take the
+// first rows. Without the merge connection the tasks would be combined in arbitrary order, so the sort stays.
+bool IsOverOrderedLookupStream(const TIntrusivePtr<TOpSort>& sort, const TPlanProps& props) {
+    if (!sort->InputOrdered || !sort->LimitCond || sort->Parents.size() != 1 || !sort->Parents.front().first) {
+        return false;
+    }
+    const auto [parent, childIndex] = sort->Parents.front();
+    const auto* edge = props.GetStageInputEdge(*parent, childIndex);
+    if (!edge || !IsConnection<TMergeConnection>(edge->Connection())) {
+        return false;
+    }
+
+    TVector<TInfoUnitId> keys;
+    for (const auto& [column, order] : sort->GetSortElements().Items()) {
+        keys.push_back(column);
+    }
+    auto input = sort->GetInput();
+    while (input->Kind == EOperator::Map || input->Kind == EOperator::Filter) {
+        if (input->Props.StageId != sort->Props.StageId) {
+            return false;
+        }
+        if (input->Kind == EOperator::Map) {
+            const auto& mapElements = CastOperator<TOpMap>(input)->GetMapElements();
+            for (const auto key : keys) {
+                if (const auto* element = mapElements.Find(key); element && !element->IsColumnAccess()) {
+                    return false;
+                }
+            }
+        }
+        input = CastOperator<IUnaryOperator>(input)->GetInput();
+    }
+    return input->Kind == EOperator::IndexLookupJoin && input->Props.StageId == sort->Props.StageId &&
+        CastOperator<TOpIndexLookupJoin>(input)->SatisfiesTopSort;
+}
+
 } // namespace
 
 bool TPropagateTopSortThroughStageRule::QuickMatch(const TIntrusivePtr<IOperator>& input) const {
@@ -377,6 +415,9 @@ TIntrusivePtr<IOperator> TPropagateTopSortThroughStageRule::SimpleMatchAndApply(
 
     if (CanPushSortToStage(sort, sortInput)) {
         return MaybePushToStageAndUpdateConnection(sort, sortInput, ctx.ExprCtx, props);
+    } else if (IsOverOrderedLookupStream(sort, props)) {
+        YQL_CLOG(TRACE, ProviderKqp) << "[NEW RBO] Top sort over an ordered index lookup stream becomes a limit per task";
+        return MakeIntrusive<TOpLimit>(sortInput, sort->Pos, sort->Props, *sort->LimitCond, EOpPhase::Intermediate);
     } else if (const auto sortedRead = MatchSortedRowRead(sort, ctx, props)) {
         const auto& read = sortedRead->Read;
         // Each task takes the first rows itself, unless a filter drops some of them later.
@@ -407,6 +448,7 @@ TIntrusivePtr<IOperator> TPropagateTopSortThroughStageRule::SimpleMatchAndApply(
         auto mapProps = map->Props;
         mapProps.StageInputEdges.clear();
         auto propagatedSort = MakeIntrusive<TOpSort>(map->GetInput(), sort->Pos, sortProps, sortElements, sort->LimitCond, EOpPhase::Intermediate);
+        propagatedSort->InputOrdered = sort->InputOrdered;
         return MakeIntrusive<TOpMap>(propagatedSort, map->Pos, mapProps, mapElements);
     } else if (CanPushSortToOlapRead(sort, sortInput, ctx, props.InfoUnitRegistry, sortDirecion)) {
         const auto read = CastOperator<TOpRead>(sortInput);

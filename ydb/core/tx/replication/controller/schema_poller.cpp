@@ -1,5 +1,6 @@
 #include "logging.h"
 #include "private_events.h"
+#include "replication.h"
 #include "schema_poller.h"
 #include "target_discoverer.h"
 #include "target_topic.h"
@@ -211,7 +212,10 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
                 gone = true;
             } else if (MaybeRetry(*req, result)) {
                 return;
+            } else if (!FailsReplicationOnObjectError()) {
+                return Unchecked(*req, result);
             }
+            // Strict keeps the old handling: not known to be gone, the round goes on.
         } else if (!IsKind(result.GetEntry().Type, req->ObjectKind)) {
             // Another kind of object took the path: the known one is gone.
             gone = true;
@@ -329,6 +333,9 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
             if (MaybeRetry(*req, result)) {
                 return;
             }
+            if (IsRetryableError(result) && !FailsReplicationOnObjectError()) {
+                return Undescribed(*req, result);
+            }
             return Fail(TStringBuilder() << "Cannot describe table " << req->SrcPath << ": " << StatusString(result));
         }
 
@@ -374,6 +381,9 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
             if (MaybeRetry(*req, result)) {
                 return;
             }
+            if (IsRetryableError(result) && !FailsReplicationOnObjectError()) {
+                return Undescribed(*req, result);
+            }
             return Fail(TStringBuilder() << "Cannot describe topic " << req->SrcPath << ": " << StatusString(result));
         }
 
@@ -395,6 +405,9 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
             // Left out of this round; the round is not a full walk, so the next poll walks again.
             return Vanished(*req);
         }
+        auto& topic = Result->Objects[req->ObjectIdx];
+        const bool known = Known.contains(std::make_pair(topic.SrcPath, topic.Identity));
+        const bool newTopic = !known && !Request.LegacyTopics.contains(topic.SrcPath);
         auto error = CheckTopic(Request.RowConsistency, description);
         const auto& partitions = description.GetPartitions();
         // Only roots are provisioned by the controller. The mirror recreates children by replaying splits.
@@ -418,9 +431,7 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
             YDB_LOG_INFO("Topic not replicated",
                 {"path", req->SrcPath},
                 {"reason", error});
-            auto& topic = Result->Objects[req->ObjectIdx];
-            const bool known = Known.contains(std::make_pair(topic.SrcPath, topic.Identity));
-            if (!known && !Request.LegacyTopics.contains(topic.SrcPath)) {
+            if (newTopic) {
                 if (KnownKinds.contains(topic.SrcPath)) {
                     // A replacement of a known object: the known one is gone, whatever now stands at its path.
                     ReplacedPaths.insert(topic.SrcPath);
@@ -438,8 +449,15 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
             // A legacy mirror: described in full so that adoption can classify it.
         }
 
-        auto& topic = Result->Objects[req->ObjectIdx];
         topic.PartitionCount = rootPartitions;
+        // Active and legacy targets may already own the consumer. Only a new topic waits for a free name.
+        if (newTopic) {
+            topic.Issue = CheckTopicConsumer(description, Request.ConsumerName);
+            if (topic.Issue) {
+                return MaybeDone();
+            }
+        }
+
         topic.Streams.clear();
         for (const auto& consumer : description.GetConsumers()) {
             topic.Streams.emplace_back(consumer.GetConsumerName());
@@ -533,6 +551,39 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
         MaybeDone();
     }
 
+    // Kept without targets, so its row stays; the round is not a full walk, so the next poll walks again.
+    void Undescribed(const TRequest& req, const NYdb::TStatus& status) {
+        YDB_LOG_WARN("Object not described this round",
+            {"path", req.SrcPath},
+            {"status", StatusString(status)});
+        Partial = true;
+        if (!Result->Error) {
+            Result->Error = TStringBuilder() << "Cannot describe " << req.SrcPath << ": " << StatusString(status);
+        }
+        Result->Objects[req.ObjectIdx].Undescribed = true;
+        if (const auto& seen = Result->Objects[req.ObjectIdx];
+            KnownKinds.contains(seen.SrcPath) && !Known.contains(std::make_pair(seen.SrcPath, seen.Identity)))
+        {
+            // Only the listing says the known object was replaced: it may be stale, so decide nothing this round.
+            VanishedObjects.insert(req.ObjectIdx);
+            SeenObjects.erase(req.SrcPath);
+        }
+        MaybeDone();
+    }
+
+    // Not known to be gone: the known object stays, the round is not a full walk and the next walk decides.
+    void Unchecked(const TRequest& req, const NYdb::TStatus& status) {
+        YDB_LOG_WARN("Known object not checked this round",
+            {"path", req.SrcPath},
+            {"status", StatusString(status)});
+        Partial = true;
+        if (!Result->Error) {
+            Result->Error = TStringBuilder() << "Cannot check " << req.SrcPath << ": " << StatusString(status);
+        }
+        Result->Absent.push_back(TResult::TGoneCheck{.SrcPath = req.SrcPath, .Gone = false});
+        MaybeDone();
+    }
+
     static bool IsKind(NYdb::NScheme::ESchemeEntryType type, TReplication::ETargetKind kind) {
         switch (kind) {
         case TReplication::ETargetKind::Topic:
@@ -577,6 +628,23 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
                 {"database", it->second.SrcPath});
             Inflight.erase(it);
             return StartWalk();
+        }
+        if ((it->second.Kind == EKind::DescribeTable || it->second.Kind == EKind::DescribeTopic
+                || it->second.Kind == EKind::CheckKnown)
+            && !FailsReplicationOnObjectError())
+        {
+            // Handled like the SDK's own deadline reply, whichever comes first; the late one finds no request.
+            auto req = TakeRequest(id);
+            NYdb::NIssue::TIssues issues;
+            issues.AddIssue("Request timeout");
+            const NYdb::TStatus status(NYdb::EStatus::CLIENT_DEADLINE_EXCEEDED, std::move(issues));
+            if (MaybeRetry(*req, status)) {
+                return;
+            }
+            if (req->Kind == EKind::CheckKnown) {
+                return Unchecked(*req, status);
+            }
+            return Undescribed(*req, status);
         }
         const TString path = it->second.SrcPath;
         Inflight.erase(it); // its timer fired and its SDK call ends with it: nothing to wait for
@@ -651,7 +719,7 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
             // After the source walk: a stream Ready by now was Ready before its describe.
             return DescribeLegacyDestinations();
         }
-        if (VanishedObjects) {
+        if (VanishedObjects || Partial) {
             // A scheme cache behind the listing reads as vanished: this round must not count as a full walk.
             Result->Version.reset();
             Result->VersionCoversScope = false;
@@ -801,6 +869,7 @@ private:
     THashMap<TString, TVector<TRequest>> ConfirmQueue; // failed topic describes by directory, not yet listed again
     THashMap<TString, TVector<TRequest>> ConfirmBatches; // the same, while their directory is listed again
     bool Checking = false;
+    bool Partial = false; // an object was left undescribed
     bool RootNotDirectory = false;
     static constexpr ui64 DestinationsTimeoutTag = 0; // request ids start at 1
     bool DescribingDestinations = false;

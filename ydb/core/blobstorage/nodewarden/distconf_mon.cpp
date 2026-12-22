@@ -194,6 +194,7 @@ namespace NKikimr::NStorage {
                 {"root_state", TString(TStringBuilder() << RootState)},
                 {"error_reason", ErrorReason},
                 {"has_quorum", GlobalQuorum},
+                {"metadata_writes_pending", !PersistQ.empty() || !PathsToRetry.empty()},
                 {"scepter", Scepter ? NJson::TJsonMap{
                     {"id", Scepter->Id},
                 } : NJson::TJsonValue{NJson::JSON_NULL}},

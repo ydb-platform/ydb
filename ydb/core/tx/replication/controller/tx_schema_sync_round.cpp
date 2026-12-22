@@ -91,7 +91,7 @@ public:
             Replication->SetSchemaWalkAgain(WalkAgain);
         }
 
-        state.RoundIssue.clear();
+        state.RoundIssue = result.Error; // set when an object was left undescribed
         state.LastRoundTime = now;
         if (result.Walked) {
             state.LastWalkTime = now;
@@ -99,7 +99,10 @@ public:
         if (result.Version && !WalkAgain) {
             state.Version = result.Version;
         }
-        state.InitialRoundDone = true;
+        if (!result.Error) {
+            // A partial first walk is not the discovery: PAUSE must not stop the rounds yet.
+            state.InitialRoundDone = true;
+        }
         PersistSchemaSyncState(db, rid, state);
 
         db.Table<Schema::Replications>().Key(rid).Update(
@@ -282,6 +285,35 @@ private:
         }
     }
 
+    // Strict policy only. Never Block: that would drop the destination topic.
+    void FailTopicTarget(NIceDb::TNiceDb& db, const TSchemaObject& object, const TActorContext& ctx) {
+        auto* target = Replication->FindTarget(object.TargetId);
+        if (!target || target->GetDstState() == TReplication::EDstState::Error
+            || target->GetDstState() == TReplication::EDstState::Removing)
+        {
+            return;
+        }
+        if (target->GetDstState() == TReplication::EDstState::Creating
+            || target->GetDstState() == TReplication::EDstState::Alter)
+        {
+            // Stopping a create or alter orphans the mirror or cancels a detach: decide after it ends.
+            WalkAgain = true;
+            return;
+        }
+        const auto rid = Replication->GetId();
+        target->SetDstState(TReplication::EDstState::Error);
+        target->SetIssue(object.Issue);
+        Self->SetReplicationError(*Replication, *target);
+        db.Table<Schema::Targets>().Key(rid, target->GetId()).Update(
+            NIceDb::TUpdate<Schema::Targets::DstState>(target->GetDstState()),
+            NIceDb::TUpdate<Schema::Targets::Issue>(target->GetIssue()));
+        db.Table<Schema::Replications>().Key(rid).Update(
+            NIceDb::TUpdate<Schema::Replications::State>(Replication->GetState()),
+            NIceDb::TUpdate<Schema::Replications::Issue>(Replication->GetIssue()));
+        YDB_LOG_ERROR_CTX(ctx, "Source topic cannot be followed: replication failed", {"rid", rid},
+            {"tid", target->GetId()}, {"srcPath", object.SrcPath});
+    }
+
     // The stored count is the one acted on: a restart re-runs the alter, which only adds up to it.
     void FollowPartitions(NIceDb::TNiceDb& db, TSchemaObject& object, const TSeenObject& seen, const TActorContext& ctx) {
         if (seen.PartitionCount <= object.PartitionCount || AppData()->FeatureFlags.GetEnableTopicSchemaReplication())
@@ -289,6 +321,9 @@ private:
             return;
         }
         auto* target = Replication->FindTarget(object.TargetId);
+        if (target && target->GetDstState() == TReplication::EDstState::Error) {
+            return; // failed for good: nothing to wait for; the stored count keeps the increase for a later walk
+        }
         if (!target || target->GetDstState() != TReplication::EDstState::Ready
             || Replication->GetState() != TReplication::EState::Ready
             || Replication->GetDesiredState() != TReplication::EState::Ready)
@@ -512,11 +547,13 @@ private:
                 }
                 if (!object.TargetId) {
                     retry.push_back(id);
-                } else if (object.Kind == TReplication::ETargetKind::Topic && seen->Finished) {
+                } else if (object.Kind == TReplication::ETargetKind::Topic && seen->Finished && !seen->Undescribed) {
                     // A table's issue only explains a deferred join.
                     UpdateTopicIssue(db, object, seen->Issue, ctx);
                     if (!seen->Issue) {
                         FollowPartitions(db, object, *seen, ctx);
+                    } else if (FailsReplicationOnObjectError()) {
+                        FailTopicTarget(db, object, ctx);
                     }
                 }
                 continue;

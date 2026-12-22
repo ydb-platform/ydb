@@ -136,11 +136,11 @@ TString CompiledDefaultBody(const NYql::TAstParseResult& result, TStringBuf cons
 
 void AssertDefaultInAllTableStatements(const TString& columnType, const TString& expression, TStringBuf expectedValue) {
     const TString column = "v " + columnType + " DEFAULT " + expression;
-    const std::pair<TString, TStringBuf> statements[] = {
+    const std::array<std::pair<TString, TStringBuf>, 3> statements = {{
         {"USE ydb; CREATE TABLE tbl (key Uint32, " + column + ", PRIMARY KEY (key));", "default"},
         {"USE ydb; ALTER TABLE tbl ADD COLUMN " + column + ";", "default"},
         {SetDefaultQuery(expression), "setDefaultValue"},
-    };
+    }};
 
     for (const auto& [query, constraintName] : statements) {
         const auto result = SqlToYql(query);
@@ -750,11 +750,11 @@ Y_UNIT_TEST(DefaultLiteralsKeepScalarValue) {
 }
 
 Y_UNIT_TEST(DefaultRandomFunctions) {
-    const std::pair<TString, TString> functions[] = {
+    const std::array<std::pair<TString, TString>, 3> functions = {{
         {"Random", "Double"},
         {"RandomNumber", "Uint64"},
         {"RandomUuid", "Uuid"},
-    };
+    }};
 
     for (const auto& [name, columnType] : functions) {
         AssertFunctionDefaultWithTableRow(name, columnType);
@@ -765,11 +765,11 @@ Y_UNIT_TEST(DefaultRandomFunctions) {
 }
 
 Y_UNIT_TEST(DefaultCurrentUtcFunctions) {
-    const std::pair<TString, TString> functions[] = {
+    const std::array<std::pair<TString, TString>, 3> functions = {{
         {"CurrentUtcDate", "Date"},
         {"CurrentUtcDatetime", "Datetime"},
         {"CurrentUtcTimestamp", "Timestamp"},
-    };
+    }};
 
     for (const auto& [name, columnType] : functions) {
         AssertFunctionDefaultWithTableRow(name, columnType);
@@ -804,12 +804,12 @@ Y_UNIT_TEST(DefaultTableRowScopeIsPerColumn) {
 }
 
 Y_UNIT_TEST(DefaultTableRowInValueArguments) {
-    const TString expressions[] = {
+    const std::array<TString, 4> expressions = {{
         "TableRow()",
         "Just(TableRow())",
         "TableRow().key",
         "AsTuple(Random(TableRow()), TableRow())",
-    };
+    }};
 
     for (const auto& expression : expressions) {
         const auto result = SqlToYql(SetDefaultQuery(expression));
@@ -820,11 +820,11 @@ Y_UNIT_TEST(DefaultTableRowInValueArguments) {
 Y_UNIT_TEST(DefaultColumnReferencesRejected) {
     for (const TString expression : {"key", "Random(key)", "Random(ListCreate(TypeOf(key)))"}) {
         const TString column = "v Double DEFAULT " + expression;
-        const TString queries[] = {
+        const std::array<TString, 3> queries = {{
             "USE ydb; CREATE TABLE tbl (key Uint32, " + column + ", PRIMARY KEY (key));",
             "USE ydb; ALTER TABLE tbl ADD COLUMN " + column + ";",
             SetDefaultQuery(expression),
-        };
+        }};
 
         for (const auto& query : queries) {
             AssertQueryErrorContains(query, R"(Column reference "key" is not allowed)");
@@ -913,11 +913,11 @@ Y_UNIT_TEST(DefaultTableMetadataFunctions) {
 }
 
 Y_UNIT_TEST(DefaultRejectsAggregationsAndWindowFunctions) {
-    const std::pair<TString, TStringBuf> cases[] = {
+    const std::array<std::pair<TString, TStringBuf>, 3> cases = {{
         {"Count(*)", "aggregation function"},
         {"Row_Number()", "Failed to use window function RowNumber without window specification"},
         {"Row_Number() OVER w", "Unable to find window specification for window 'w'"},
-    };
+    }};
 
     for (const auto& [expression, error] : cases) {
         const TString query = "USE ydb; PRAGMA DisableCompactNamedExprs; "

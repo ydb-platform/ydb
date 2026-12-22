@@ -63,4 +63,8 @@ YQL_LAST_ABI_VERSION()
 
 END()
 
+RECURSE(
+    new_parser
+)
+
 RECURSE_FOR_TESTS(ut lazy_provider/ut)

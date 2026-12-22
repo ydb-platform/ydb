@@ -6,6 +6,7 @@
 #include <ydb/core/persqueue/pqtablet/common/constants.h>
 #include <ydb/core/persqueue/events/global.h>
 #include <ydb/core/persqueue/public/utils.h>
+#include <ydb/core/persqueue/public/write_meta/write_meta.h>
 #include <ydb/core/protos/msgbus_pq.pb.h>
 #include <ydb/public/lib/base/msgbus_status.h>
 
@@ -21,9 +22,21 @@ using namespace NActors;
 
 namespace {
 
-bool HasBatchMessages(const NKikimrClient::TCmdReadResult& readResult) {
-    return AnyOf(readResult.GetResult(), [](const auto& result) {
-        return result.GetIsBatch();
+THashSet<i32> GetSupportedBatchCodecs(const NKikimrClient::TPersQueuePartitionRequest::TCmdRead& read) {
+    const auto& codecs = read.GetSupportedBatchCodecs();
+    return THashSet<i32>(codecs.begin(), codecs.end());
+}
+
+bool HasUnsupportedBatchMessages(const NKikimrClient::TCmdReadResult& readResult, const THashSet<i32>& supportedBatchCodecs) {
+    return AnyOf(readResult.GetResult(), [&supportedBatchCodecs](const auto& result) {
+        if (!result.GetIsBatch()) {
+            return false;
+        }
+        if (supportedBatchCodecs.empty()) {
+            return true;
+        }
+        const auto dataChunk = GetDeserializedData(result.GetData());
+        return !dataChunk.HasCodec() || !supportedBatchCodecs.contains(dataChunk.GetCodec() + 1);
     });
 }
 
@@ -45,7 +58,7 @@ public:
         , Response(new TEvPersQueue::TEvResponse)
         , DirectReadKey(directReadKey)
         , InitialReadOffset(request.GetPartitionRequest().GetCmdRead().GetOffset())
-        , CanReadBatches(request.GetPartitionRequest().GetCmdRead().GetCanReadBatches())
+        , SupportedBatchCodecs(GetSupportedBatchCodecs(request.GetPartitionRequest().GetCmdRead()))
         , BatchProcessorActor(batchProcessorActor)
     {
         YDB_LOG_ENSURE(Request.HasPartitionRequest() && Request.GetPartitionRequest().HasCmdRead());
@@ -110,7 +123,7 @@ private:
         YDB_LOG_ENSURE(responseRecord.HasPartitionResponse() && responseRecord.GetPartitionResponse().HasCmdReadResult());
         const auto& cmdReadResult = responseRecord.GetPartitionResponse().GetCmdReadResult();
 
-        if (!CanReadBatches && HasBatchMessages(cmdReadResult)) {
+        if (HasUnsupportedBatchMessages(cmdReadResult, SupportedBatchCodecs)) {
             PendingDirectRead = isDirectRead;
             PendingPartitionResponse.CopyFrom(partitionResponse);
 
@@ -124,6 +137,7 @@ private:
                 .Offset = InitialReadOffset,
                 .Count = cmdRead.HasCount() ? static_cast<ui32>(cmdRead.GetCount()) : std::numeric_limits<ui32>::max(),
                 .LastOffset = cmdRead.GetLastOffset() > 0 ? static_cast<ui64>(cmdRead.GetLastOffset()) : 0,
+                .SupportedBatchCodecs = SupportedBatchCodecs,
                 .ResponseActor = SelfId(),
                 .Event = std::move(proxyEvent)}));
             return;
@@ -369,7 +383,7 @@ private:
         auto* proxyResponse = static_cast<TEvPQ::TEvProxyResponse*>(context.Event.Get());
         YDB_LOG_ENSURE(proxyResponse);
 
-        if (PendingDirectRead) {
+        if (PendingDirectRead && proxyResponse->Response->GetErrorCode() == NPersQueue::NErrorCode::OK) {
             PreparedResponse = proxyResponse->Response;
             SendResponse(
                 ctx,
@@ -400,7 +414,7 @@ private:
     std::shared_ptr<NKikimrClient::TResponse> PreparedResponse;
     TDirectReadKey DirectReadKey;
     const ui64 InitialReadOffset;
-    const bool CanReadBatches;
+    const THashSet<i32> SupportedBatchCodecs;
     const TActorId BatchProcessorActor;
     bool InitialRequest = true;
     TMaybe<ui64> LastSkipOffset;

@@ -1044,6 +1044,19 @@ class TSchemaPoller: public TActorBootstrapped<TSchemaPoller> {
             return Fail(TStringBuilder() << "Cannot identify source database " << CanonizePath(Request.SourceDatabase)
                 << ": neither it, its .sys nor a scope root answered with a creation step");
         }
+        if (WalkSkipped && !Rechecked && !Result->ScanDone.empty()) {
+            const bool unfenced = !Request.SourceDatabaseIdentity && Request.SourceRootIdentities.empty() && !IdentityUnanswered;
+            if (!Result->SourceDatabaseIdentity && !unfenced) {
+                // Nothing checked this source: its scans wait for a walk.
+                Result->ScanDone.clear();
+            } else if (Result->SourceDatabaseIdentity) {
+                // Scan checks ran beside the identity describe: confirm the source still answers after them.
+                Rechecked = true;
+                if (StartRecheck()) {
+                    return;
+                }
+            }
+        }
         if (!WalkSkipped && !Rechecked) {
             Rechecked = true;
             if (StartRecheck()) {

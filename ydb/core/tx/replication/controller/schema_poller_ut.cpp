@@ -2360,6 +2360,62 @@ Y_UNIT_TEST_SUITE(SchemaPoller) {
         UNIT_ASSERT_VALUES_EQUAL(f.Calls("path:/Root"), 1);
     }
 
+    // A round that skips the walk confirms scans only from a source checked after them.
+    Y_UNIT_TEST(SkippedWalkConfirmsScansOnlyFromCheckedSource) {
+        auto setup = [](TFixture& f) {
+            f.State->Paths["/Root"] = EType::Directory;
+            f.State->Versions["/Root"] = 42;
+            auto desc = TableProto(false);
+            auto& cf = *desc.add_changefeeds();
+            cf.set_name("cf");
+            cf.set_state(Ydb::Table::ChangefeedDescription::STATE_ENABLED);
+            f.State->Tables["/Root/app/t"] = desc;
+        };
+        auto request = [](TFixture& f) {
+            auto request = f.Request();
+            request.KnownVersion = 42;
+            request.WalkDue = false;
+            request.ScanChecks.push_back({1, "/Root/app/t", "cf"});
+            return request;
+        };
+        {
+            TFixture f;
+            setup(f);
+            f.State->DescribedAs["/Root"] = {{100, 1}, {200, 1}};
+            auto req = request(f);
+            req.SourceDatabaseIdentity = "100:1";
+            auto result = f.Run(std::move(req));
+            UNIT_ASSERT(!result->Success);
+            UNIT_ASSERT(result->SourceMismatch);
+            UNIT_ASSERT(result->ScanDone.empty());
+        }
+        {
+            TFixture f;
+            setup(f);
+            f.State->CreatedAt["/Root"] = {100, 1};
+            auto req = request(f);
+            req.SourceDatabaseIdentity = "100:1";
+            auto result = f.Run(std::move(req));
+            UNIT_ASSERT_C(result->Success, result->Error);
+            UNIT_ASSERT(!result->Walked);
+            UNIT_ASSERT_VALUES_EQUAL(result->ScanDone, TVector<ui64>({1}));
+            UNIT_ASSERT_VALUES_EQUAL(f.Calls("path:/Root"), 2);
+        }
+        {
+            // Only a scope root is stored and a skipped walk does not check it.
+            TFixture f;
+            setup(f);
+            f.State->CreatedAt["/Root"] = {0, 1};
+            auto req = request(f);
+            req.SourceRootIdentities = {{"/Root/app", "100:7"}};
+            auto result = f.Run(std::move(req));
+            UNIT_ASSERT_C(result->Success, result->Error);
+            UNIT_ASSERT(!result->Walked);
+            UNIT_ASSERT(result->ScanDone.empty());
+            UNIT_ASSERT_VALUES_EQUAL(result->LastScanCheck, 1);
+        }
+    }
+
     // A capped round checks the scans after the last one checked and wraps; confirmed targets leave the request.
     Y_UNIT_TEST(ScanChecksRotateUnderTheCap) {
         TFixture f;

@@ -256,7 +256,7 @@ private:
         ErrorsGroup = component;
         if (StatsLevel != TCollectStatsLevel::Profile) {
             // We don't need detailed by-query/by-task error statistics
-            ErrorsGroup = ErrorsGroup->GetSubgroup("task_id", "") = component->GetSubgroup("tx_id", "");
+            ErrorsGroup = ErrorsGroup->GetSubgroup("task_id", "")->GetSubgroup("tx_id", "");
         }
     }
 

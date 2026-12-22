@@ -381,4 +381,6 @@ message TFeatureFlags {
     optional bool EnablePartitionMappingTableMigrationPhase2 = 436 [default = false];
     // Skip topics with restricted write mode when starting a read session with eligible topics.
     optional bool EnableSkipReadTopicsWithRestrictedWriteMode = 437 [default = false];
+    // PersQueue cluster discovery returns only the local cluster.
+    optional bool EnablePQClusterDiscoveryLocalOnly = 441 [default = false];
 }

@@ -294,15 +294,16 @@ class TestS3ParquetPushdown:
         # Five parallel readers must prefetch the sixth selected group afterwards.
         timestamps = [day * 86_400_000 for day in range(6) for _ in range(2)] + [None, None]
         fruits = [f"row-{i}" for i in range(len(timestamps))]
-        table = pa.table({
-            'ts': pa.array(timestamps, type=pa.timestamp('ms')),
-            'fruit': fruits,
-        })
+        table = pa.table(
+            {
+                'ts': pa.array(timestamps, type=pa.timestamp('ms')),
+                'fruit': fruits,
+            }
+        )
         filename = 'skipped_row_group.parquet'
         conn = self.setup_s3_and_connection(s3, client, unique_prefix, filename, table)
 
         sql = f'''
-            PRAGMA s3.UseUuidPredicatePushdown = "true";
             PRAGMA s3.ArrowParallelRowGroupCount = "5";
             PRAGMA s3.ArrowRowGroupReordering = "true";
             SELECT fruit

@@ -286,14 +286,12 @@ Y_UNIT_TEST_SUITE(MatchPredicate) {
         const auto constant = UuidHalves(constantYqlUuid);
         auto stats = BuildUuidStats(matchingRfcUuid, matchingRfcUuid);
         stats.UuidStats->IsRfc4122 = true;
-        const auto predicate = BuildPredicate(ComparisonPredicate(
-            "col1", "G", "UUID",
-            TStringBuilder() << "low_128: " << constant.first << " high_128: " << constant.second));
+        const auto predicate = BuildPredicate(
+            ComparisonPredicate("col1", "G", "UUID", TStringBuilder() << "low_128: " << constant.first << " high_128: " << constant.second));
 
         // The row is greater than the literal in YQL byte order, but its RFC
         // representation is smaller. RFC min/max cannot prune this row group.
-        UNIT_ASSERT(MatchPredicate(
-            TMap<TString, NYql::NGenericPushDown::TColumnStatistics>{{"col1", stats}}, predicate));
+        UNIT_ASSERT(MatchPredicate(TMap<TString, NYql::NGenericPushDown::TColumnStatistics>{ { "col1", stats } }, predicate));
     }
 
     Y_UNIT_TEST(UuidBetweenInvalidStatsKeepsGroup) {

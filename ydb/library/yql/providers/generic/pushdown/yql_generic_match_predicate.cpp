@@ -289,14 +289,29 @@ Triple CompareUuidStats(const TMaybe<TColumnStatistics>& statistics, ::NYql::NCo
         // differs from RFC 4122 byte order. RFC min/max cannot safely prune ranges.
         return Triple::Unknown;
     }
-    auto constant = TypedValueToUuidBytes(typedValue);
+    const auto constant = TypedValueToUuidBytes(typedValue);
     if (!constant || constant->size() != 16) {
         return Triple::Unknown;
     }
+    const auto& lo = *statistics->UuidStats->lowValue;
+    const auto& hi = *statistics->UuidStats->highValue;
     if (statistics->UuidStats->IsRfc4122) {
-        constant = YqlUuidBytesToRfc4122(std::move(*constant));
+        // Arrow exposes Parquet UUIDs as fixed-size binary. A reader can see the
+        // raw bytes even though the logical type specifies RFC 4122 byte order.
+        // Only return a definite result if both layouts agree for every row.
+        const auto rfc = YqlUuidBytesToRfc4122(*constant);
+        const auto outside = [&](const TString& value) {
+            return value < lo || hi < value;
+        };
+        if (outside(*constant) && outside(rfc)) {
+            return operation == TComparison::EQ ? Triple::False : Triple::True;
+        }
+        if (lo == hi && lo == *constant && lo == rfc) {
+            return operation == TComparison::EQ ? Triple::True : Triple::False;
+        }
+        return Triple::Unknown;
     }
-    return CompareMinMax(*statistics->UuidStats->lowValue, *statistics->UuidStats->highValue, operation, *constant);
+    return CompareMinMax(lo, hi, operation, *constant);
 }
 
 Triple MatchBetween(const TMap<TString, TColumnStatistics>& columns, const NYql::NConnector::NApi::TPredicate::TBetween& between) {

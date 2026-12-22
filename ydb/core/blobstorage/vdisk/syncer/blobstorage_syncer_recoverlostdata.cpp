@@ -85,7 +85,7 @@ namespace NKikimr {
                 return;
             }
             if (Phase == EPhase::Replaying) {
-                ctx.Send(ev->Sender, new TEvDrainFullSyncTail);
+                ctx.Send(ev->Sender, NActors::NewEvent<TEvDrainFullSyncTail>());
                 return;
             }
             Baselines |= TBlobStorageGroupInfo::TGroupVDisks(&GInfo->GetTopology(), it->second);
@@ -94,7 +94,7 @@ namespace NKikimr {
                 Phase = EPhase::Replaying;
                 for (const auto& [proxy, disk] : Proxies) {
                     if (Baselines[GInfo->GetOrderNumber(disk)]) {
-                        ctx.Send(proxy, new TEvDrainFullSyncTail);
+                        ctx.Send(proxy, NActors::NewEvent<TEvDrainFullSyncTail>());
                     }
                 }
             }
@@ -114,7 +114,7 @@ namespace NKikimr {
         void CancelOutstandingJobs(const TActorContext& ctx) {
             Phase = EPhase::Cancelling;
             for (const auto& [proxy, _] : Proxies) {
-                ctx.Send(proxy, new TEvCancelFullSyncJob);
+                ctx.Send(proxy, NActors::NewEvent<TEvCancelFullSyncJob>());
             }
             FinishIfDrained(ctx);
         }
@@ -188,7 +188,7 @@ namespace NKikimr {
             // data into Hull Db, but we don't want this data to sync back to other VDisks.
             // This is done by skeleton, because it have access to all Lsn positions (CurrentLsn,
             // AllocLsnForSyncLogLock, etc). Selected Lsn goes back to us via TEvOsirisDone reply.
-            ctx.Send(SyncerCtx->SkeletonId, new TEvCallOsiris());
+            ctx.Send(SyncerCtx->SkeletonId, NActors::NewEvent<TEvCallOsiris>());
             Become(&TThis::WaitOsirisStateFunc);
         }
 
@@ -235,7 +235,7 @@ namespace NKikimr {
             YDB_LOG_DEBUG_CTX(ctx, VDISKP(SyncerCtx->VCtx->VDiskLogPrefix, "TSyncerRecoverLostDataActor: FINISH"));
 
             TLocalSyncerState lss(TLocalVal::Final, Guid, DbBirthLsn);
-            ctx.Send(NotifyId, new TEvSyncerLostDataRecovered(lss, RecoveredPeers));
+            ctx.Send(NotifyId, NActors::NewEvent<TEvSyncerLostDataRecovered>(lss, RecoveredPeers));
             // Keep ownership until the parent acknowledges. A VDisk shutdown can race with delivery.
             Become(&TThis::WaitForTransfer);
         }

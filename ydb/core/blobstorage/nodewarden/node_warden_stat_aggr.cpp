@@ -4,6 +4,11 @@ using namespace NKikimr;
 using namespace NStorage;
 
 void TNodeWarden::ReportLatencies() {
+    // The pipe queues every message until connected. The next tick sends a full snapshot.
+    if (!RegisteredAtController) {
+        return;
+    }
+
     std::unique_ptr<TEvBlobStorage::TEvControllerUpdateGroupStat> ev;
 
     for (const auto& kv : PerAggregatorInfo) {
@@ -49,7 +54,7 @@ void TNodeWarden::StartAggregator(const TActorId& vdiskServiceId, ui32 groupId, 
 void TNodeWarden::StopAggregator(const TActorId& vdiskServiceId) {
     if (RunningVDiskServiceIds.erase(vdiskServiceId)) {
         const TActorId groupStatAggregatorId = MakeGroupStatAggregatorId(vdiskServiceId);
-        TActivationContext::Send(new IEventHandle(TEvents::TSystem::Poison, 0, groupStatAggregatorId, {}, nullptr, 0));
+        TActivationContext::Send(IEventHandle::Create(TEvents::TSystem::Poison, 0, groupStatAggregatorId, {}, nullptr, 0));
         PerAggregatorInfo.erase(vdiskServiceId);
     }
 }

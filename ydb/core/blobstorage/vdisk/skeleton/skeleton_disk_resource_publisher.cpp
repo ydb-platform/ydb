@@ -39,7 +39,7 @@ private:
         if (!LastSampleTime || now > *LastSampleTime) {
             Sample(now);
         }
-        Schedule(Interval, new TEvents::TEvWakeup);
+        Schedule(Interval, NActors::NewEvent<TEvents::TEvWakeup>());
     }
 
     void Sample(TMonotonic now) {

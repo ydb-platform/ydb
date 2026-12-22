@@ -55,7 +55,7 @@ namespace NOps {
             : TActorWithExceptionHandler(&TDriver::StateBoot)
             , NTable::TFeed(scan.Release(), *snapshot->Subset, snapshot->Snapshot)
             , Serial(serial)
-            , Args(args)
+            , Args(std::move(args))
             , Snapshot(std::move(snapshot))
             , MaxCyclesPerIteration(/* 10ms */ (NHPTimer::GetCyclesPerSecond() + 99) / 100)
             , ScanMemoryTag(NProfiling::MakeTag(TypeName(*Scan).c_str()))
@@ -344,6 +344,9 @@ namespace NOps {
 
             conf.Trace = Args.Trace;
             conf.Edge = Conf.LargeEdge;
+            if (!Args.ForceMaterializeGroups.empty()) {
+                conf.ForceMaterializeGroups = &Args.ForceMaterializeGroups;
+            }
             conf.Tablet = Args.Tablet;
 
             Cache = NTable::NFwd::MakeEnv(conf, Subset);

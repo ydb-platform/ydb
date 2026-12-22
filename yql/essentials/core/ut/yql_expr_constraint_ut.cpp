@@ -20,6 +20,8 @@
 #include <util/string/builder.h>
 #include <util/string/printf.h>
 
+#include <array>
+
 namespace NYql {
 
 Y_UNIT_TEST_SUITE(TYqlExprConstraints) {
@@ -1032,23 +1034,23 @@ Y_UNIT_TEST(SwitchEmptyInputConstraints) {
         const char* ExpectedEmpty;
         const char* ExpectedMulti;
     };
-    const TCase cases[] = {
-        {"empty", "'('0) constant", "Empty", ""},
-        {"rows", "'('0) unknownVariants", "", ""},
-        {"empty", "'('0) identity '('0) identity", "Empty", ""},
-        {"empty", "'('0) constant '('0) identity", "Empty", ""},
-        {"(Mux '(empty empty))", "'('0) constant '('1) constant", "Empty", ""},
-        {"(Mux '(empty rows))", "'('0) constant '('1) constant", "", "Multi(1:{})"},
-        {"(Mux '(empty rows))", "'('0) constant '('1) constantEmpty", "Empty", ""},
-        {"(Mux '(empty rows empty))", "'('0 '2) unknownVariants '('1) constant", "", "Multi(2:{})"},
-        {"(Mux '(empty rows empty))", "'('0 '2) constant", "Empty", ""},
-        {"(Mux '(empty rows empty))", "'('0 '2) constant '('0) identity", "Empty", ""},
-        {"(Mux '(empty rows empty))", "'('0 '2) unknownVariants '('1) identity", "", "Multi(2:{})"},
-        {"(Mux '(empty rows empty))", "'('0 '1) identity '('2) constant", "", "Multi(1:{})"},
-        {"(Mux '(empty rows))", "'('0) identity '('1) unknownVariants", "", "Multi(1:{},2:{})"},
-        {"explicitEmpty", "'('1) constant", "Empty", ""},
-        {"explicitEmpty", "'('1 '0) identity", "", "Multi(1:{})"},
-    };
+    const std::array<TCase, 15> cases = {{
+        {.Input = "empty", .Handlers = "'('0) constant", .ExpectedEmpty = "Empty", .ExpectedMulti = ""},
+        {.Input = "rows", .Handlers = "'('0) unknownVariants", .ExpectedEmpty = "", .ExpectedMulti = ""},
+        {.Input = "empty", .Handlers = "'('0) identity '('0) identity", .ExpectedEmpty = "Empty", .ExpectedMulti = ""},
+        {.Input = "empty", .Handlers = "'('0) constant '('0) identity", .ExpectedEmpty = "Empty", .ExpectedMulti = ""},
+        {.Input = "(Mux '(empty empty))", .Handlers = "'('0) constant '('1) constant", .ExpectedEmpty = "Empty", .ExpectedMulti = ""},
+        {.Input = "(Mux '(empty rows))", .Handlers = "'('0) constant '('1) constant", .ExpectedEmpty = "", .ExpectedMulti = "Multi(1:{})"},
+        {.Input = "(Mux '(empty rows))", .Handlers = "'('0) constant '('1) constantEmpty", .ExpectedEmpty = "Empty", .ExpectedMulti = ""},
+        {.Input = "(Mux '(empty rows empty))", .Handlers = "'('0 '2) unknownVariants '('1) constant", .ExpectedEmpty = "", .ExpectedMulti = "Multi(2:{})"},
+        {.Input = "(Mux '(empty rows empty))", .Handlers = "'('0 '2) constant", .ExpectedEmpty = "Empty", .ExpectedMulti = ""},
+        {.Input = "(Mux '(empty rows empty))", .Handlers = "'('0 '2) constant '('0) identity", .ExpectedEmpty = "Empty", .ExpectedMulti = ""},
+        {.Input = "(Mux '(empty rows empty))", .Handlers = "'('0 '2) unknownVariants '('1) identity", .ExpectedEmpty = "", .ExpectedMulti = "Multi(2:{})"},
+        {.Input = "(Mux '(empty rows empty))", .Handlers = "'('0 '1) identity '('2) constant", .ExpectedEmpty = "", .ExpectedMulti = "Multi(1:{})"},
+        {.Input = "(Mux '(empty rows))", .Handlers = "'('0) identity '('1) unknownVariants", .ExpectedEmpty = "", .ExpectedMulti = "Multi(1:{},2:{})"},
+        {.Input = "explicitEmpty", .Handlers = "'('1) constant", .ExpectedEmpty = "Empty", .ExpectedMulti = ""},
+        {.Input = "explicitEmpty", .Handlers = "'('1 '0) identity", .ExpectedEmpty = "", .ExpectedMulti = "Multi(1:{})"},
+    }};
     const TParseAndAnnotateSettings settings{
         .ConfigureTypes = [](TTypeAnnotationContext& types) { types.FixedSwitchBehavior = true; },
     };

@@ -41,6 +41,4 @@ bool AnnotateYqlGroupAliasRefs(TExprNode::TPtr& settings, const TExprNode& group
 
 TExprNode::TPtr BindYqlGroupAliasRef(const TExprNode& node, const TExprNode::TPtr& row, TExprContext& ctx);
 
-IGraphTransformer::TStatus YqlGroupAliasRefWrapper(const TExprNode::TPtr& input, TExprNode::TPtr& output, TContext& ctx);
-
 } // namespace NYql::NTypeAnnImpl

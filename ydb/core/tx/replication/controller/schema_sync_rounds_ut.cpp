@@ -1108,6 +1108,30 @@ Y_UNIT_TEST_SUITE(SchemaSyncRounds) {
         UNIT_ASSERT_VALUES_EQUAL_C(desc.GetSchemaSync().ObjectsSize(), 0, desc.ShortDebugString()); // adopted
         UNIT_ASSERT(!DstExists(env, "/Root/dst/fresh"));
     }
+
+    // A first walk that leaves a table undescribed is not the discovery: rounds go on while paused and it joins.
+    Y_UNIT_TEST(PartialFirstWalkKeepsDiscoveryWhilePaused) {
+        TSchemaSyncEnv env(true, TSchemaSyncEnv::DefaultFlags(), {}, "/Root/src/d");
+        PauseBeforeFirstRound(env);
+
+        auto& runtime = env.Source.GetRuntime();
+        auto armed = std::make_shared<std::atomic<bool>>(true);
+        const auto proxy = runtime.GetLocalServiceId(MakeTxProxyID());
+        runtime.RegisterService(MakeTxProxyID(), runtime.Register(new TDescribeGate(proxy, "/Root/src/d/t2", armed)));
+        env.Exec(env.Source, CreateDir);
+        env.WaitFor([&] {
+            return env.Describe().GetSchemaSync().GetRoundIssue().Contains("Cannot describe /Root/src/d/t2");
+        }, "partial round", TDuration::Seconds(120));
+
+        armed->store(false);
+        env.WaitFor([&] {
+            const auto desc = env.Describe();
+            return desc.TargetsSize() == 1 && desc.GetSchemaSync().GetInitialRoundDone();
+        }, "table joined while paused", TDuration::Seconds(120));
+        const auto desc = env.Describe();
+        UNIT_ASSERT_C(desc.GetState().HasPaused(), desc.ShortDebugString());
+        UNIT_ASSERT_C(!desc.GetSchemaSync().HasRoundIssue(), desc.ShortDebugString());
+    }
 }
 
 Y_UNIT_TEST_SUITE(SchemaSyncClock) {

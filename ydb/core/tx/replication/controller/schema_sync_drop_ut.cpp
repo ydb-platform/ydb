@@ -630,6 +630,8 @@ Y_UNIT_TEST_SUITE(SchemaSyncDrop) {
         }
         UNIT_ASSERT(indexTid);
         // Source version changes do not walk: only the backoff check decides. A restart walks once to see the drop.
+        // No round may persist the object over the seed before the restart loads it.
+        HoldSchemaRounds(env);
         SetObjectColumn(env, "/Root/src/t", "RemovalRetryDelay", TDuration::Minutes(10).MicroSeconds());
         env.SetDropStreamLimit(0);
         env.Exec(env.Source, "DROP TABLE `/Root/src/t`;");
@@ -637,6 +639,7 @@ Y_UNIT_TEST_SUITE(SchemaSyncDrop) {
         env.WaitFor([&] { return IsStreamRemoving(env, rid, tid) && IsStreamRemoving(env, rid, indexTid); }, "removal");
 
         FailStreamDrop(env, rid, indexTid);
+        UNIT_ASSERT_VALUES_EQUAL(ObjectColumn(env, "/Root/src/t", "RemovalRetryDelay"), TDuration::Minutes(10).MicroSeconds());
         ForwardToTablet(env.Destination.GetRuntime(), env.ControllerId, env.Destination.GetSender(),
             new TEvPrivate::TEvDropStreamResult(rid, tid, NYdb::TStatus(NYdb::EStatus::SUCCESS, {})));
         env.WaitFor([&] { return TargetDstState(env, rid, tid) == static_cast<ui32>(TReplication::EDstState::Done); },

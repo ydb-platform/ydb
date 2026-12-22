@@ -190,7 +190,7 @@ Y_UNIT_TEST_SUITE(RecoverLostDataGeneration) {
         }
         const TActorId edge = env.Runtime->AllocateEdgeActor(recoveringNode);
         env.Runtime->WrapInActorContext(edge, [&] {
-            SendToBSProxy(edge, groupId, new TEvBlobStorage::TEvGet(blob, 0, 0, TInstant::Max(),
+            SendToBSProxy(edge, groupId, NActors::NewEvent<TEvBlobStorage::TEvGet>(blob, 0, 0, TInstant::Max(),
                 NKikimrBlobStorage::FastRead));
         });
         auto res = env.WaitForEdgeActorEvent<TEvBlobStorage::TEvGetResult>(edge, false);

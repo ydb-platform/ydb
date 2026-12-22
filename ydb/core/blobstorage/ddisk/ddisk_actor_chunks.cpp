@@ -115,7 +115,7 @@ namespace NKikimr::NDDisk {
             CreatePersistentBufferChunkMapSnapshot(), &PersistentBufferChunkMapSnapshotLsn,
             {chunkIdx}, ticket);
         if (co_await WaitForLog(ticket)) {
-            Send(PersistentBufferActorId, new TEvPrivate::TEvDeallocatePersistentBufferChunkResult(chunkIdx));
+            Send(PersistentBufferActorId, NActors::NewEvent<TEvPrivate::TEvDeallocatePersistentBufferChunkResult>(chunkIdx));
             --*Counters.Chunks.ChunksOwned;
         }
     }
@@ -132,7 +132,7 @@ namespace NKikimr::NDDisk {
         const ui64 cookie = NActors::AllocateWaitCookie();
         Y_ABORT_UNLESS(!ReservationCookie);
         ReservationCookie = cookie;
-        auto request = std::make_unique<NPDisk::TEvChunkReserve>(PDiskParams->Owner,
+        auto request = NActors::MakeEventUnique<NPDisk::TEvChunkReserve>(PDiskParams->Owner,
             PDiskParams->OwnerRound, count);
         request->IsDDisk = true;
         Send(BaseInfo.PDiskActorID, request.release(), IEventHandle::FlagTrackDelivery, cookie);
@@ -210,7 +210,7 @@ namespace NKikimr::NDDisk {
         });
         if (!chunks.empty()) {
             YDB_LOG_NOTICE("DDisk releasing uncommitted reservations", {"DDiskId", DDiskId}, {"chunks", chunks});
-            auto request = std::make_unique<NPDisk::TEvChunkForget>(
+            auto request = NActors::MakeEventUnique<NPDisk::TEvChunkForget>(
                 PDiskParams->Owner, PDiskParams->OwnerRound, std::move(chunks));
             request->IsDDisk = true;
             Send(BaseInfo.PDiskActorID, request.release());
@@ -312,7 +312,7 @@ namespace NKikimr::NDDisk {
             {}, ticket);
         if (co_await WaitForLog(ticket)) {
             IssuePersistentBufferChunkAllocationInflight = false;
-            Send(PersistentBufferActorId, new TEvPrivate::TEvHandlePersistentBufferEventForChunk(chunkIdx));
+            Send(PersistentBufferActorId, NActors::NewEvent<TEvPrivate::TEvHandlePersistentBufferEventForChunk>(chunkIdx));
             ++*Counters.Chunks.ChunksOwned;
         }
     }

@@ -568,7 +568,7 @@ namespace NKikimr {
                 byteSize, this->ToString().data());
 
             if (SkeletonFrontIDPtr && MsgCtx.IntQueueId != NKikimrBlobStorage::IntUnknown) {
-                ctx.Send(*SkeletonFrontIDPtr, new TEvVDiskRequestCompleted(MsgCtx, std::move(ev), DoNotResendFromSkeletonFront));
+                ctx.Send(*SkeletonFrontIDPtr, NActors::NewEvent<TEvVDiskRequestCompleted>(MsgCtx, std::move(ev), DoNotResendFromSkeletonFront));
             } else {
                 TActivationContext::Send(ev.release());
             }
@@ -3143,7 +3143,7 @@ namespace NKikimr {
         {}
 
         TEvVGenerationChange *Clone() {
-            return new TEvVGenerationChange(NewVDiskId, NewInfo);
+            return NActors::NewEvent<TEvVGenerationChange>(NewVDiskId, NewInfo);
         }
 
         TString ToString() const override {

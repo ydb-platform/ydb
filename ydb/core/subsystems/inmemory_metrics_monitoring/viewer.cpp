@@ -155,7 +155,7 @@ TString RenderPage() {
 <link rel='stylesheet' href='../static/metric-chart/chart.css'>
 <style>
 .container.imm-page{width:100%;max-width:none;margin-left:0;margin-right:0;padding:0 12px;box-sizing:border-box}.imm-page>.imm{margin:8px 0;padding:0}
-.imm{max-width:none;margin:8px auto;padding:0 14px;color:#30343b;font:13px/1.4 Arial,sans-serif}.imm header,.imm-controls,.imm-stats{display:flex;align-items:center;gap:8px;flex-wrap:wrap}.imm header{justify-content:space-between}.imm-controls{padding:6px 0;background:white;border:0;border-bottom:1px solid #e3e7ed;border-radius:0;margin:8px 0}.imm select,.imm input[type=search],.imm button{padding:3px 7px;border:1px solid #cbd2dc;border-radius:5px;background:white}.imm select{max-width:100%}.imm button,.imm input,.imm select{font:inherit;line-height:18px;box-sizing:border-box}.imm button{cursor:pointer}.imm button:hover{background:#edf3fa}.imm table{width:100%;border-collapse:collapse;white-space:nowrap}.imm td,.imm th{padding:5px 8px;border-bottom:1px solid #e4e8ee;text-align:left}.imm th{background:#f5f7fa}.imm-scroll{overflow:auto}.imm-muted{color:#707985;font-size:12px}.imm-error{color:#a32828}.imm details{margin:16px 0}.imm summary{cursor:pointer}.imm a{color:#246da2}.imm-chart{position:relative;border:1px solid #e3e7ed;border-radius:8px;padding:8px;margin-bottom:8px;background:white}.imm-dot{display:inline-block;width:10px;height:10px;border-radius:50%;margin-right:8px}.imm-legend-name{white-space:normal;min-width:200px}.imm-legend-hidden{opacity:.45}.imm-sort{border:0!important;background:none!important;padding:0!important;font-weight:bold}.imm #imm-count{margin:6px 0}.imm [data-control=field]{min-width:0}.imm-empty{padding:70px 20px;text-align:center;color:#707985}.imm-note{padding:10px 14px;background:#fff7e5;border-radius:5px;margin:10px 0}.imm-active{color:#246da2}
+.imm{max-width:none;margin:8px auto;padding:0 14px;color:#30343b;font:13px/1.4 Arial,sans-serif}.imm header,.imm-controls,.imm-stats{display:flex;align-items:center;gap:8px;flex-wrap:wrap}.imm header{justify-content:space-between}.imm-controls{padding:6px 0;background:white;border:0;border-bottom:1px solid #e3e7ed;border-radius:0;margin:8px 0}.imm select,.imm input[type=search],.imm button{padding:3px 7px;border:1px solid #cbd2dc;border-radius:5px;background:white}.imm select{max-width:100%}.imm button,.imm input,.imm select{font:inherit;line-height:18px;box-sizing:border-box}.imm button{cursor:pointer}.imm button:hover{background:#edf3fa}.imm table{width:100%;border-collapse:collapse;white-space:nowrap}.imm td,.imm th{padding:5px 8px;border-bottom:1px solid #e4e8ee;text-align:left}.imm th{background:#f5f7fa}.imm-scroll{overflow:auto}.imm-muted{color:#707985;font-size:12px}.imm-error{color:#a32828}.imm details{margin:16px 0}.imm summary{cursor:pointer}.imm a{color:#246da2}.imm-chart{position:relative;border:1px solid #e3e7ed;border-radius:8px;padding:8px;margin-bottom:8px;background:white}.imm-dot{display:inline-block;width:10px;height:10px;border-radius:50%;margin-right:8px}.imm .imm-legend-name{white-space:pre-wrap;min-width:200px}.imm-legend-hidden{opacity:.45}.imm-sort{border:0!important;background:none!important;padding:0!important;font-weight:bold}.imm #imm-count{margin:6px 0}.imm [data-control=field]{min-width:0}.imm-empty{padding:70px 20px;text-align:center;color:#707985}.imm-note{padding:10px 14px;background:#fff7e5;border-radius:5px;margin:10px 0}.imm-active{color:#246da2}
 @media(max-width:650px){.imm{padding:0 10px}.imm-controls{gap:10px}.imm [data-control=field]{min-width:0;width:100%}.imm-stats{gap:8px}}
 .imm-query{border:1px solid #e3e7ed;border-radius:8px;padding:8px;margin-top:8px}.imm-query-heading,.imm-query-actions,.imm-condition{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin:6px 0}.imm-query input,.imm-query textarea{padding:3px 7px;border:1px solid #cbd2dc;border-radius:5px}.imm-query textarea{display:block;width:100%;box-sizing:border-box;font-family:monospace}.imm-query code{display:block;overflow-wrap:anywhere;color:#246da2}.imm-query select{appearance:none;-webkit-appearance:none;background-image:none}.imm-query button[aria-pressed=true]{background:#e4eef9}.imm-condition input{max-width:100%;box-sizing:border-box}
 
@@ -327,7 +327,13 @@ import {createInMemoryMetricsClient,parseQuery,formatQuery} from '../static/metr
   if(fixed){[begin,end]=fixed;}else{end=series.length?Math.max(...series.map(s=>s.end)):Date.now();begin=end-Number($('period').value)*1000;}
 
   legend();for(const chart of charts)chart.destroy();charts=[];$('charts').replaceChildren();$('notes').replaceChildren();
-  if(series.some(s=>s.truncated))$('notes').append(text('p','History is truncated to the latest 65,536 points per line.','imm-note'));
+  const counts=new Set(series.filter(s=>s.truncated).map(s=>s.points.length));
+  if(counts.size){
+   const [count]=counts;
+   $('notes').append(text('p',counts.size===1&&count>0
+    ?'History is truncated: '+count.toLocaleString('en-US')+' point'+(count===1?'':'s')+' returned per truncated line.'
+    :'History is truncated for some lines.','imm-note'));
+  }
   if(limited)$('notes').append(text('p','Comparison is limited to 16 matching series per query and 64 series in total.','imm-note'));
   const separate=$('separate').checked;$('charts').classList.toggle('imm-separated',separate);$('charts').style.setProperty('--columns',$('columns').value);$('columns-label').hidden=!separate;
   // While a refresh is pending or has failed, label the charts with the queries that produced the data.
@@ -374,6 +380,11 @@ import {createInMemoryMetricsClient,parseQuery,formatQuery} from '../static/metr
   const minimum=$('y-min').value===''?null:Number($('y-min').value),maximum=$('y-max').value===''?null:Number($('y-max').value),height=Number($('height').value);
   if(!$('height').checkValidity()||height<160||height>800||!$('y-min').checkValidity()||!$('y-max').checkValidity()||(minimum!==null&&!Number.isFinite(minimum))||(maximum!==null&&!Number.isFinite(maximum))||(minimum!==null&&maximum!==null&&minimum>=maximum)){$('settings-error').textContent='Use height 160-800 and Y minimum below maximum.';return;}
   const next={type:$('display').value,fill:$('fill').checked,format:$('format').value,height,unit:$('unit').value,precision:$('precision').value==='auto'?null:Number($('precision').value),min:minimum,max:maximum},id=settingsTarget(),current=id===null?chartSettings:settingsFor(id);
+  // Shared limits must remain valid with each query's overrides, even while charts are combined.
+  if(id===null)for(const overrides of querySettings.values()){
+   const {min,max}={...next,...overrides};
+   if(min!==null&&max!==null&&min>=max){$('settings-error').textContent='Y limits conflict with individual query settings. Use a minimum below the maximum.';return;}
+  }
   storeSettings(Object.fromEntries(Object.entries(next).filter(([key,value])=>value!==current[key])));
  }
  for(const name of ['display','fill','format','height','unit','precision','y-min','y-max'])$(name).addEventListener('input',applySettings);
@@ -382,7 +393,17 @@ import {createInMemoryMetricsClient,parseQuery,formatQuery} from '../static/metr
  $('settings-reset').addEventListener('click',()=>{const id=settingsTarget();if(id===null){chartSettings={...defaultChartSettings,legend:true};querySettings.clear();lineSettings.clear();}else querySettings.delete(id);draw();});
  $('toggle-legend').addEventListener('click',()=>{const show=$('legend-panel').hidden;chartSettings.legend=show;for(const settings of querySettings.values())delete settings.legend;draw();});
  $('line-target').addEventListener('change',loadLineSettings);
- for(const name of ['line-display','line-fill','line-format','line-color','line-width'])$(name).addEventListener('input',()=>{if(!$('line-width').checkValidity())return;const key=$('line-target').value;if(!key)return;lineSettings.set(key,{type:$('line-display').value,format:$('line-format').value||undefined,fill:$('line-fill').value===''?undefined:$('line-fill').value==='true',color:$('line-color').value,width:Number($('line-width').value)});draw();});
+ const lineOverrides={
+  'line-display':value=>({type:value}),
+  'line-fill':value=>({fill:value===''?undefined:value==='true'}),
+  'line-format':value=>({format:value||undefined}),
+  'line-color':value=>({color:value}),
+  'line-width':value=>({width:value===''?undefined:Number(value)}),
+ };
+ for(const [name,read] of Object.entries(lineOverrides))$(name).addEventListener('input',()=>{
+  const key=$('line-target').value,input=$(name);if(!key||!input.checkValidity())return;
+  lineSettings.set(key,{...lineSettings.get(key),...read(input.value)});draw();
+ });
  $('line-reset').addEventListener('click',()=>{lineSettings.delete($('line-target').value);draw();});
  $('root').addEventListener('keydown',e=>{if(e.key==='Enter'&&(e.ctrlKey||e.metaKey)&&!e.defaultPrevented){e.preventDefault();applyQueries();}});
  $('apply').addEventListener('click',applyQueries);$('add-query').addEventListener('click',()=>{addEditor({metric:editors.at(-1).card.querySelector('[data-control=field]').value,filters:[]});});

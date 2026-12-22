@@ -67,7 +67,6 @@ class BaseSettings:
 class Settings(BaseSettings):
     app_name: str = "Nemesis"
     nemesis_type: str = 'orchestrator'
-    static_location: str = 'static'
     hosts: list[str] = []
     app_host: str = '::'
     app_port: int = 31434

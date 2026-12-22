@@ -138,6 +138,7 @@ public:
         , AccelerationParams(accelerationParams)
         , History(Info)
     {
+        WrittenBeyondBarrier[0] = ev->WrittenBeyondBarrier;
         BlobMap.emplace(ev->Id, Blobs.size());
         Blobs.emplace_back(std::move(*ev), recipient, cookie, std::move(traceId), /*single=*/ true);
 
@@ -170,6 +171,7 @@ public:
             Y_ABORT_UNLESS(msg.HandleClass == putHandleClass);
             Y_ABORT_UNLESS(msg.Tactic == tactic);
             BlobMap.emplace(msg.Id, Blobs.size());
+            WrittenBeyondBarrier[Blobs.size()] = msg.WrittenBeyondBarrier;
             Blobs.emplace_back(std::move(msg), ev->Sender, ev->Cookie, std::move(ev->TraceId), /*single=*/ false);
 
             auto& blob = Blobs.back();

@@ -2,7 +2,6 @@
 
 #include "cache_storage.h"
 
-#include <util/generic/vector.h>
 #include <util/system/spinlock.h>
 
 namespace NKikimr::NKqp {
@@ -43,10 +42,7 @@ public:
     }
 
     void Clear() {
-        TVector<TValue> dropped;
-        TGuard<TAdaptiveLock> guard(Lock);
-        Storage.Clear(dropped);
-        Self().OnCleared();
+        ClearWith([this] { Self().OnCleared(); });
     }
 
     size_t Size() const {
@@ -60,6 +56,14 @@ public:
     }
 
 protected:
+    template <typename F>
+    void ClearWith(F&& onCleared) {
+        typename TStorage::TRetiredEntries retired;
+        TGuard<TAdaptiveLock> guard(Lock);
+        Storage.DetachEntries(retired);
+        onCleared();
+    }
+
     TInstant NowFor(bool promote) const {
         return (promote || Storage.HasTtl()) ? TDerived::Now() : TInstant::Zero();
     }

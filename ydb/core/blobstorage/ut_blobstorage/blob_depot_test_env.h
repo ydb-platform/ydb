@@ -169,21 +169,28 @@ struct TBlobDepotTestEnvironment {
 
     TBlobDepotTestEnvironment(ui32 seed = 0, ui32 numGroups = 1, ui32 nodeCount = 8,
             TBlobStorageGroupType erasure = TBlobStorageGroupType::ErasureMirror3of4,
-            const TFeatureFlags& featureFlags = {})
+            const TFeatureFlags& featureFlags = {}, bool encryption = false)
         : RandomSeed(seed)
         , Mt(seed)
         , Mt64(seed) {
         Cerr << "Mersenne random seed " << seed << Endl;
-        ConfigureEnvironment(numGroups, Env, RegularGroups, BlobDepot, nodeCount, erasure, featureFlags);
+        ConfigureEnvironment(numGroups, Env, RegularGroups, BlobDepot, nodeCount, erasure, featureFlags, encryption);
         BlobDepotTabletId = 0;
     }
 
     void ConfigureEnvironment(ui32 numGroups, std::unique_ptr<TEnvironmentSetup>& envPtr, std::vector<ui32>& regularGroups, ui32& blobDepot,
             ui32 nodeCount = 8, TBlobStorageGroupType erasure = TBlobStorageGroupType::ErasureMirror3of4,
-            const TFeatureFlags& featureFlags = {}) {
+            const TFeatureFlags& featureFlags = {}, bool encryption = false) {
         envPtr = std::make_unique<TEnvironmentSetup>(TEnvironmentSetup::TSettings{
             .NodeCount = nodeCount,
             .Erasure = erasure,
+            .Encryption = encryption,
+            .ConfigPreprocessor = [encryption](ui32, TNodeWardenConfig& config) {
+                if (encryption) {
+                    static const ui8 key[32] = "test tenant key";
+                    config.TenantKey = TEncryptionKey{.Key = {key, sizeof(key)}, .Version = 1, .Id = "tenant key"};
+                }
+            },
             .SetupHive = true,
             .FeatureFlags = featureFlags,
             .SetupResourceBroker = true,

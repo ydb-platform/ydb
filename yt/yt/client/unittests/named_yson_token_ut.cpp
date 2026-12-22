@@ -207,6 +207,7 @@ TEST(TNamedPositionalYsonConverterTest, VariantStruct)
     CHECK_BIDIRECTIONAL(IntStringVariant, "[1; foo]", "[string; foo]");
 
     CHECK_NAMED_TO_POSITIONAL_THROWS(IntStringVariant, "[str; foo]", "Unknown variant field");
+    CHECK_NAMED_TO_POSITIONAL_THROWS(IntStringVariant, "[int]", "Missing variant value");
 }
 
 TEST(TNamedPositionalYsonConverterTest, Optional)

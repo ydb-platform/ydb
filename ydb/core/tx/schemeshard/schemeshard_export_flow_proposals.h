@@ -63,10 +63,16 @@ TString RestoreExportBackupEncoding(
     NKikimrSchemeOp::TBackupTask& task);
 TString CheckMaterializedIndexCopies(TSchemeShard* ss, const TExportInfo& exportInfo);
 
-TConclusion<TString> ExportItemDestinationPrefix(TSchemeShard* ss, const TExportInfo& exportInfo, ui32 itemIdx);
+template <typename TSettings>
+TConclusion<TString> ExportItemDestinationPrefix(
+    TSchemeShard* ss,
+    const TExportInfo& exportInfo,
+    ui32 itemIdx,
+    const TSettings& exportSettings);
 
 // IV of a separate index impl-table export item
 NBackup::TEncryptionIV MakeExportIndexItemIV(const NBackup::TEncryptionIV& exportIV, ui32 itemIdx);
+TString GetExportItemIV(const TExportInfo& exportInfo, ui32 itemIdx);
 
 // Validate the materialized indexes and assign prefixes for encrypted export.
 TConclusion<TVector<NBackup::TIndexMetadata>> PrepareIndexExportMetadata(TSchemeShard* ss, const TPathId& tablePathId, bool encrypted);

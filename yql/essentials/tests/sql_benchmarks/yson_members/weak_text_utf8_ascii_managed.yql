@@ -1,0 +1,5 @@
+SELECT
+    WeakField(field, Utf8) AS result
+FROM
+    Input
+;

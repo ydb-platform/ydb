@@ -15,24 +15,11 @@ using namespace NKikimr::NKqp;
 void FinalizeJoinPhysicalProps(TOpJoin& join, const TRBOContext& rboCtx) {
     auto& props = join.Props;
     const auto& config = *rboCtx.KqpCtx.Config;
-    if (!props.JoinAlgo.has_value()) {
-        const auto joinMode = config.GetHashJoinMode();
-        switch (joinMode) {
-            case NYql::NDq::EHashJoinMode::Map: {
-                props.JoinAlgo = EJoinAlgoType::MapJoin;
-                break;
-            }
-            default: {
-                props.JoinAlgo = EJoinAlgoType::GraceJoin;
-                break;
-            }
-        }
-    }
-
+    props.JoinAlgo = GetPhysicalJoinAlgo(join, rboCtx);
+    props.UseBlockHashJoin = CanUseBlockHashJoin(join, rboCtx);
     if (join.IsMarkJoin()) {
         // Only the block hash join has a mark, and the decorrelation builds a mark join only when it is enabled.
-        Y_ENSURE(config.GetUseBlockHashJoin() && config.GetEnableBlockHashJoinMark(), "Mark joins are disabled");
-        props.UseBlockHashJoin = true;
+        Y_ENSURE(*props.UseBlockHashJoin && config.GetEnableBlockHashJoinMark(), "Mark joins are disabled or unsupported");
         // The mark of a row depends on every right row with its join keys, so a shuffle uses the join keys and
         // never the mark keys. Without join keys the right side is broadcast.
         const bool broadcast = join.JoinKeys.Items().empty() || props.JoinAlgo == EJoinAlgoType::MapJoin;
@@ -40,19 +27,14 @@ void FinalizeJoinPhysicalProps(TOpJoin& join, const TRBOContext& rboCtx) {
         return;
     }
 
-    const auto joinKind = GetValidJoinKind(join.JoinKind);
-    if (joinKind == "Cross") {
-        props.UseBlockHashJoin = config.GetUseBlockHashJoin() && config.GetUseBlockHashJoinForCross();
-        if (props.UseBlockHashJoin) {
+    if (*props.UseBlockHashJoin && join.JoinKeys.Items().empty()) {
+        // Only keyless left joins need a map join here. Cross joins already broadcast.
+        if (join.JoinKind == "Cross") {
             props.JoinAlgo = EJoinAlgoType::GraceJoin;
+        } else if (join.JoinKind != "Full") {
+            props.JoinAlgo = EJoinAlgoType::MapJoin;
         }
-        return;
     }
-
-    const auto joinAlgo = *props.JoinAlgo;
-    props.UseBlockHashJoin = config.GetUseBlockHashJoin()
-        && (joinAlgo == EJoinAlgoType::GraceJoin || joinAlgo == EJoinAlgoType::ReverseBlockJoin || joinAlgo == EJoinAlgoType::MapJoin)
-        && (joinKind == "Inner" || joinKind == "Left" || joinKind == "LeftSemi" || joinKind == "LeftOnly");
 }
 
 // A shared Read feeds a consumer stage through a UnionAll connection, any other
@@ -128,9 +110,11 @@ void AssignStage(IOperator* input, TRBOContext& ctx, TPlanProps& props) {
 
         FinalizeJoinPhysicalProps(*join, ctx);
 
-        // For cross-join or map join we build a stage with map and broadcast connections
-        // FIXME: We assume that right side is small one, map join also can work with hash shuffle connections.
-        if (join->JoinKind == "Cross" || join->Props.JoinAlgo == EJoinAlgoType::MapJoin) {
+        if (join->JoinKind == "Full" && join->JoinKeys.Items().empty()) {
+            // Without a partitioning key both inputs must meet in one task.
+            props.BindStageInput(*input, 0, props.StageGraph.Connect(props.GetStage(*join->GetLeftInput()), newStage, MakeIntrusive<TUnionAllConnection>(leftOutput)));
+            props.BindStageInput(*input, 1, props.StageGraph.Connect(props.GetStage(*join->GetRightInput()), newStage, MakeIntrusive<TUnionAllConnection>(rightOutput)));
+        } else if (join->JoinKind == "Cross" || join->Props.JoinAlgo == EJoinAlgoType::MapJoin) {
             props.BindStageInput(*input, 0, props.StageGraph.Connect(props.GetStage(*join->GetLeftInput()), newStage, MakeIntrusive<TMapConnection>(leftOutput)));
             props.BindStageInput(*input, 1, props.StageGraph.Connect(props.GetStage(*join->GetRightInput()), newStage, MakeIntrusive<TBroadcastConnection>(rightOutput)));
         }

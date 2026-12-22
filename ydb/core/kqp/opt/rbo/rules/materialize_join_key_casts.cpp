@@ -86,8 +86,7 @@ void RebindShuffleKeys(TOpJoin& join, const TJoinIUs::TPairs& converted) {
 // A broadcast preserves the input hash, but its equalities can still affect
 // CBO's choice of keys for a later shuffle join.
 bool MaterializeJoinKeyCasts(TOpJoin& join, TRBOContext& ctx, TPlanProps& props) {
-    if (join.Props.JoinAlgo == EJoinAlgoType::MapJoin ||
-        (!join.Props.JoinAlgo && ctx.KqpCtx.Config->GetHashJoinMode() == NYql::NDq::EHashJoinMode::Map)) {
+    if (GetPhysicalJoinAlgo(join, ctx) == EJoinAlgoType::MapJoin) {
         return std::ranges::any_of(join.JoinKeys.Items(), [&](const TJoinKey& key) {
             const auto [left, right, common] = GetJoinKeyTypes(join, key, ctx.ExprCtx, ctx.TypeCtx);
             return !IsSameAnnotation(RemoveOptionality(*left), RemoveOptionality(*right));

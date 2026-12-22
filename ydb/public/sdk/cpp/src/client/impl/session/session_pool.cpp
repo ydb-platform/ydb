@@ -248,19 +248,20 @@ bool TSessionPool::CheckAndFeedWaiterNewSession(bool active) {
 }
 
 void TSessionPool::ClearOldWaiters() {
-    std::lock_guard guard(Mtx_);
-
     std::vector<std::unique_ptr<IGetSessionCtx>> oldWaiters;
-    WaitersQueue_.GetOld(TDeadline::Now(), oldWaiters);
+    {
+        std::lock_guard guard(Mtx_);
+        WaitersQueue_.GetOld(TDeadline::Now(), oldWaiters);
+        if (!oldWaiters.empty()) {
+            UpdateStats();
+        }
+    }
 
+    // ReplyError can synchronously call GetSession on this pool.
     for (auto& waiter : oldWaiters) {
         FakeSessionsCounter_.Inc();
         ExternalStatCollector_.IncConnectionTimeouts();
         waiter->ReplyError(CLIENT_RESOURCE_EXHAUSTED_ACTIVE_SESSION_LIMIT);
-    }
-
-    if (!oldWaiters.empty()) {
-        UpdateStats();
     }
 }
 

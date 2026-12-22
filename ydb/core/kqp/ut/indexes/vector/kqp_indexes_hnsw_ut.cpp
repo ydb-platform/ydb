@@ -27,6 +27,255 @@ TDataQueryResult ExecuteDataQuery(TSession& session, const TString& query) {
 } // namespace
 
 Y_UNIT_TEST_SUITE(KqpHnswIndexes) {
+    void CheckRankedScoreTransport(TStringBuf metricDDL, TStringBuf metricFunction, bool ascending, bool enableScoreTransport = true) {
+        const bool innerProduct = metricFunction == "Knn::InnerProductSimilarity";
+        const bool cosine = metricFunction == "Knn::CosineDistance" || metricFunction == "Knn::CosineSimilarity";
+        auto settings = TKikimrSettings().SetEnableHnswIndex(true).SetNeedsStatsCollectors(true)
+            .SetUseRealThreads(false);
+        if (enableScoreTransport) {
+            NKikimrKqp::TKqpSetting setting;
+            setting.SetName("_KqpEnableHnswScoreTransport");
+            setting.SetValue("true");
+            settings.SetKqpSettings({setting});
+        }
+        TKikimrRunner kikimr(settings);
+        auto* runtime = kikimr.GetTestServer().GetRuntime();
+        auto db = kikimr.RunCall([&] { return kikimr.GetTableClient(); });
+        auto session = kikimr.RunCall([&] { return db.CreateSession().GetValueSync().GetSession(); });
+        auto scheme = [&](const TString& query) {
+            auto result = kikimr.RunCall([&] { return session.ExecuteSchemeQuery(query).ExtractValueSync(); });
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        };
+        scheme("CREATE TABLE `/Root/RankedVectors` (pk Int64 NOT NULL, emb String, payload String, PRIMARY KEY (pk));");
+        auto write = [&](const TString& query) {
+            auto result = kikimr.RunCall([&] { return ExecuteDataQuery(session, query); });
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        };
+        write(R"(
+            UPSERT INTO `/Root/RankedVectors` (pk, emb, payload) VALUES
+            (1, Untag(Knn::ToBinaryStringFloat([0.0f, 0.0f]), "FloatVector"), "one"),
+            (2, Untag(Knn::ToBinaryStringFloat([2.0f, 0.0f]), "FloatVector"), "two"),
+            (3, Untag(Knn::ToBinaryStringFloat([3.0f, 0.5f]), "FloatVector"), "three"),
+            (4, Untag(Knn::ToBinaryStringFloat([4.0f, 0.0f]), "FloatVector"), "four");
+        )");
+        if (cosine) {
+            write(R"(
+                UPSERT INTO `/Root/RankedVectors` (pk, emb) VALUES
+                (1, Untag(Knn::ToBinaryStringFloat([1.0f, 0.0f]), "FloatVector")),
+                (2, Untag(Knn::ToBinaryStringFloat([3.0f, 1.0f]), "FloatVector")),
+                (3, Untag(Knn::ToBinaryStringFloat([1e-20f, 1.0f]), "FloatVector")),
+                (4, Untag(Knn::ToBinaryStringFloat([-3.0f, 1.0f]), "FloatVector"));
+            )");
+        } else if (innerProduct) {
+            write(R"(UPSERT INTO `/Root/RankedVectors` (pk,emb,payload) VALUES
+                (1,Untag(Knn::ToBinaryStringFloat([1.0f,-0.5f]),"FloatVector"),"one"),
+                (5,Untag(Knn::ToBinaryStringFloat([-2.0f,1.0f]),"FloatVector"),"five"),
+                (6,Untag(Knn::ToBinaryStringFloat([-3.0f,-0.5f]),"FloatVector"),"six"),
+                (7,NULL,"null-vector");)");
+        }
+        scheme(TStringBuilder() << "ALTER TABLE `/Root/RankedVectors` ADD INDEX idx GLOBAL USING hnsw ON (emb) WITH ("
+            << metricDDL << ",vector_type=\"float\",vector_dimension=2,levels=1,clusters=1,min_rows=1)");
+        scheme(TStringBuilder() << "ALTER TABLE `/Root/RankedVectors` ADD INDEX covered_idx GLOBAL USING hnsw ON (emb) COVER (payload) WITH ("
+            << metricDDL << ",vector_type=\"float\",vector_dimension=2,levels=1,clusters=1,min_rows=1)");
+        bool emulateLegacyShard = false;
+        bool sawVectorRead = false;
+        ui64 scoredResults = 0;
+        ui64 omittedVectors = 0;
+        bool sawPositiveDistance = false;
+        bool sawNegativeDistance = false;
+        auto observer = runtime->SetObserverFunc([&](TAutoPtr<IEventHandle>& ev) {
+            if (ev->GetTypeRewrite() == TEvDataShard::TEvRead::EventType) {
+                auto* read = ev->Get<TEvDataShard::TEvRead>();
+                if (read->Record.HasVectorTopK()) {
+                    sawVectorRead = true;
+                    auto& top = *read->Record.MutableVectorTopK();
+                    if (!enableScoreTransport) {
+                        UNIT_ASSERT(!top.GetReturnScores());
+                        UNIT_ASSERT(!top.GetReturnCosineSimilarity());
+                        UNIT_ASSERT(!top.GetOmitVectorPayload());
+                        UNIT_ASSERT_UNEQUAL(read->Record.GetColumns(top.GetColumn()), 0);
+                    }
+                    if (emulateLegacyShard) {
+                        top.ClearReturnScores();
+                        top.ClearReturnCosineSimilarity();
+                    }
+                }
+            }
+            if (ev->GetTypeRewrite() == TEvDataShard::TEvReadResult::EventType) {
+                const auto* result = ev->Get<TEvDataShard::TEvReadResult>();
+                if (result->Record.VectorScoresSize() != 0) {
+                    ++scoredResults;
+                    UNIT_ASSERT_VALUES_EQUAL(result->Record.VectorScoresSize(), result->GetRowsCount());
+                    UNIT_ASSERT_VALUES_EQUAL(result->Record.VectorCosineSimilaritiesSize(),
+                        cosine ? result->Record.VectorScoresSize() : 0);
+                    for (double distance : result->Record.GetVectorScores()) {
+                        sawPositiveDistance |= distance > 0;
+                        sawNegativeDistance |= distance < 0;
+                    }
+                    for (ui32 i = 0; i < result->GetRowsCount(); ++i) {
+                        for (const auto& cell : result->GetCells(i)) {
+                            omittedVectors += cell.IsNull();
+                        }
+                    }
+                }
+            }
+            return TTestActorRuntime::EEventAction::PROCESS;
+        });
+        Y_DEFER { runtime->SetObserverFunc(observer); };
+        auto execute = [&](const TString& query, bool snapshot) {
+            auto result = kikimr.RunCall([&] { return session.ExecuteDataQuery(query,
+                TTxControl::BeginTx(snapshot ? TTxSettings::SnapshotRO() : TTxSettings::SerializableRW()).CommitTx()).ExtractValueSync(); });
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+            return NYdb::FormatResultSetYson(result.GetResultSet(0));
+        };
+        const TString orderBy = TStringBuilder() << " ORDER BY " << metricFunction
+            << "(emb,$q)" << (ascending ? " ASC" : " DESC") << " LIMIT 4;";
+        auto compare = [&] {
+            const ui64 queryKey = innerProduct ? 5 : 1;
+            for (bool snapshot : {false, true}) {
+                for (const TString& projection : TVector<TString>{"UNWRAP(CAST(pk AS String)) AS id", "pk", "pk, emb",
+                        TStringBuilder() << "pk, " << metricFunction << "(emb,$q) AS d", "pk, payload", "*"}) {
+                    const TString select = TStringBuilder() << "$q=(SELECT emb FROM `/Root/RankedVectors` WHERE pk="
+                        << queryKey << "); SELECT " << projection << " FROM `/Root/RankedVectors`";
+                    const auto expected = execute(select + " VIEW PRIMARY KEY" + orderBy, snapshot);
+                    for (const TString indexName : {"idx", "covered_idx"}) {
+                        const auto scoredBeforeQuery = scoredResults;
+                        const auto omittedBeforeQuery = omittedVectors;
+                        const auto actual = execute(select + " VIEW " + indexName + orderBy, snapshot);
+                        UNIT_ASSERT_VALUES_EQUAL(actual, expected);
+                        if (enableScoreTransport && !emulateLegacyShard && projection == "UNWRAP(CAST(pk AS String)) AS id") {
+                            UNIT_ASSERT_C(scoredResults > scoredBeforeQuery, "ID conversion did not use score transport");
+                            UNIT_ASSERT_C(omittedVectors > omittedBeforeQuery, "ID conversion retained the unprojected vector");
+                        }
+                    }
+                }
+            }
+        };
+        compare();
+        if (!enableScoreTransport) {
+            UNIT_ASSERT(sawVectorRead);
+            UNIT_ASSERT_VALUES_EQUAL(scoredResults, 0);
+            return;
+        }
+        const auto scoredBeforeLegacy = scoredResults;
+        emulateLegacyShard = true;
+        compare();
+        UNIT_ASSERT_VALUES_EQUAL(scoredResults, scoredBeforeLegacy);
+        emulateLegacyShard = false;
+        write("DELETE FROM `/Root/RankedVectors` WHERE pk=2;");
+        write(TStringBuilder() << R"(UPSERT INTO `/Root/RankedVectors` (pk,emb) VALUES
+            (3,Untag(Knn::ToBinaryStringFloat([1.0f,)" << (cosine ? "1.0f" : "0.0f") << R"(]),"FloatVector"));)");
+        compare();
+        UNIT_ASSERT_C(scoredResults > 0, "No reads exercised ranked score transport");
+        UNIT_ASSERT_C(omittedVectors > 0, "No reads exercised vector payload omission");
+        if (innerProduct) {
+            UNIT_ASSERT_C(sawPositiveDistance && sawNegativeDistance,
+                "Inner-product transport did not exercise both signs of canonical distance");
+            // Malformed stored vectors are rejected during index creation.
+            // Exercise nullable and malformed query vectors against a valid index.
+            for (const auto& [target, expectedStatus] : {
+                    std::pair{"(SELECT emb FROM `/Root/RankedVectors` WHERE pk=7)", NYdb::EStatus::SUCCESS},
+                    std::pair{"\"invalid-vector\"", NYdb::EStatus::BAD_REQUEST}}) {
+                auto targetSession = kikimr.RunCall([&] { return db.CreateSession().GetValueSync().GetSession(); });
+                auto result = kikimr.RunCall([&] { return targetSession.ExecuteDataQuery(
+                    TStringBuilder() << "$q=" << target << "; SELECT pk FROM `/Root/RankedVectors` VIEW idx" << orderBy,
+                    TTxControl::BeginTx(TTxSettings::SnapshotRO()).CommitTx()).ExtractValueSync(); });
+                UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), expectedStatus, result.GetIssues().ToString());
+                if (result.IsSuccess()) {
+                    UNIT_ASSERT_VALUES_EQUAL(result.GetResultSet(0).RowsCount(), 0);
+                }
+            }
+            // Compare score-only projections at a tie boundary without imposing
+            // an SQL order on keys with equal similarity.
+            write(R"(UPSERT INTO `/Root/RankedVectors` (pk,emb) VALUES
+                (6,Untag(Knn::ToBinaryStringFloat([2.0f,0.0f]),"FloatVector"));)");
+            const TString select = "$q=Knn::ToBinaryStringFloat([1.0f,0.0f]); SELECT Knn::InnerProductSimilarity(emb,$q) AS score "
+                "FROM `/Root/RankedVectors`";
+            const auto expected = execute(select + " VIEW PRIMARY KEY" + orderBy, false);
+            const auto actual = execute(select + " VIEW idx" + orderBy, false);
+            UNIT_ASSERT_VALUES_EQUAL(actual, expected);
+        }
+    }
+
+    Y_UNIT_TEST(HnswRankedScoreTransportMatchesGenericReads) {
+        CheckRankedScoreTransport("distance=euclidean", "Knn::EuclideanDistance", true);
+    }
+
+    Y_UNIT_TEST(HnswScoreTransportIsDisabledByDefault) {
+        CheckRankedScoreTransport("distance=euclidean", "Knn::EuclideanDistance", true, false);
+    }
+
+    Y_UNIT_TEST(HnswDrainsFinalPostingBatchPastReadBudget) {
+        TKikimrRunner kikimr(TKikimrSettings().SetEnableHnswIndex(true).SetUseRealThreads(false));
+        auto& runtime = *kikimr.GetTestServer().GetRuntime();
+        auto db = kikimr.RunCall([&] { return kikimr.GetTableClient(); });
+        auto session = kikimr.RunCall([&] { return db.CreateSession().GetValueSync().GetSession(); });
+        auto scheme = [&](const TString& query) {
+            const auto result = kikimr.RunCall([&] { return session.ExecuteSchemeQuery(query).ExtractValueSync(); });
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        };
+        scheme("CREATE TABLE `/Root/WideVectors` (pk Uint64 NOT NULL, emb String, payload String, PRIMARY KEY (pk));");
+        for (ui64 offset = 0; offset < 66; offset += 22) {
+            const auto result = kikimr.RunCall([&] { return ExecuteDataQuery(session,
+                TStringBuilder() << "$offset = " << offset << "ul;" << R"(
+                    $payload = String::LeftPad("", 524288ul, "x");
+                    $rows = ListMap(ListFromRange($offset, $offset + 22ul), ($key) -> {
+                        RETURN AsStruct($key AS pk, $payload AS payload,
+                            Untag(Knn::ToBinaryStringFloat([CAST($key AS Float), 1.0f]), "FloatVector") AS emb);
+                    });
+                    UPSERT INTO `/Root/WideVectors` SELECT * FROM AS_TABLE($rows);
+                )"); });
+            UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        }
+        scheme(R"(
+            ALTER TABLE `/Root/WideVectors` ADD INDEX idx GLOBAL USING hnsw ON (emb) COVER (payload)
+            WITH (distance=euclidean, vector_type=float, vector_dimension=2, levels=1, clusters=1, min_rows=1);
+        )");
+
+        bool sawOversizedFinalBatch = false;
+        auto observer = runtime.AddObserver<TEvDataShard::TEvReadResult>([&](auto& ev) {
+            const auto& result = *ev->Get();
+            if (result.Record.GetFinished() && result.Record.GetResultFormat() == NKikimrDataEvents::FORMAT_CELLVEC
+                    && result.GetRowsCount() == 66 && result.Record.HasStats()) {
+                ui64 payloadBytes = 0;
+                for (ui32 i = 0; i < result.GetRowsCount(); ++i) {
+                    for (const auto& cell : result.GetCells(i)) {
+                        payloadBytes += cell.Size();
+                    }
+                }
+                sawOversizedFinalBatch |= payloadBytes > 32_MB;
+            }
+        });
+        const auto result = kikimr.RunCall([&] { return session.ExecuteDataQuery(R"(
+            $q = Knn::ToBinaryStringFloat([0.0f, 1.0f]);
+            SELECT COUNT(*) AS count, SUM(LENGTH(payload)) AS bytes FROM (
+                SELECT payload FROM `/Root/WideVectors` VIEW idx
+                ORDER BY Knn::EuclideanDistance(emb, $q) LIMIT 66
+            );
+        )", TTxControl::BeginTx(TTxSettings::SnapshotRO()).CommitTx(),
+            TExecDataQuerySettings().OperationTimeout(TDuration::Seconds(10)).ClientTimeout(TDuration::Seconds(15)))
+                .ExtractValueSync(); });
+        UNIT_ASSERT_C(sawOversizedFinalBatch, "The posting shard did not finish with a batch over the read budget");
+        UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
+        TResultSetParser parser(result.GetResultSet(0));
+        UNIT_ASSERT(parser.TryNextRow());
+        UNIT_ASSERT_VALUES_EQUAL(parser.ColumnParser("count").GetUint64(), 66u);
+        UNIT_ASSERT_VALUES_EQUAL(parser.ColumnParser("bytes").GetOptionalUint64(), 66 * 512_KB);
+    }
+
+    Y_UNIT_TEST(HnswRankedInnerProductScoreTransportMatchesGenericReads) {
+        CheckRankedScoreTransport("similarity=inner_product", "Knn::InnerProductSimilarity", false);
+    }
+
+    Y_UNIT_TEST(HnswRankedManhattanScoreTransportMatchesGenericReads) {
+        CheckRankedScoreTransport("distance=manhattan", "Knn::ManhattanDistance", true);
+    }
+
+    Y_UNIT_TEST_QUAD(HnswRankedCosineScoreTransportMatchesGenericReads, SimilarityIndex, SimilarityOrder) {
+        CheckRankedScoreTransport(SimilarityIndex ? "similarity=cosine" : "distance=cosine",
+            SimilarityOrder ? "Knn::CosineSimilarity" : "Knn::CosineDistance", !SimilarityOrder);
+    }
+
     Y_UNIT_TEST(HnswMetadataRoundTrip) {
         NKikimrSchemeOp::TIndexDescription index;
         index.SetName("vidx");
@@ -250,8 +499,13 @@ Y_UNIT_TEST_SUITE(KqpHnswIndexes) {
                     NJson::ReadJsonTree(explained.GetPlan(), &plan, true);
                     UNIT_ASSERT_VALUES_EQUAL_C(CountPlanNodesByKv(plan, "Node Type", "VectorSearch"), 1u,
                         explained.GetPlan());
-                    const auto localTop = CountPlanNodesByKv(plan, "Name", "Top");
-                    UNIT_ASSERT_VALUES_EQUAL_C(localTop > 0, !fuse, explained.GetPlan());
+                    // Sorting on a materialized score lets the unfused plan
+                    // use TopSort followed by Merge.
+                    const auto merge = FindPlanNodeByKv(plan, "Node Type", "Merge");
+                    const bool mergesVectorResults = merge.IsDefined()
+                        && CountPlanNodesByKv(merge, "Node Type", "VectorSearch") > 0;
+                    const bool hasSeparateSortStage = CountPlanNodesByKv(plan, "Name", "Top") > 0 || mergesVectorResults;
+                    UNIT_ASSERT_VALUES_EQUAL_C(hasSeparateSortStage, !fuse, explained.GetPlan());
                     for (const ui64 limit : {0ul, 2ul, 3ul}) {
                         auto builder = db.GetParamsBuilder();
                         if (lookup) {
@@ -499,6 +753,8 @@ Y_UNIT_TEST_SUITE(KqpHnswIndexes) {
             UNIT_ASSERT_VALUES_EQUAL(status, NMsgBusProxy::MSTATUS_OK);
             UNIT_ASSERT_VALUES_EQUAL(GetTableShards(&kikimr.GetTestServer(), sender, posting).size(), 2u);
         }
+        const auto postingId = Navigate(*runtime, sender, posting,
+            NSchemeCache::TSchemeCacheNavigate::EOp::OpUnknown)->ResultSet.at(0).TableId.PathId.LocalPathId;
         const auto statsSettings = TExecDataQuerySettings().CollectQueryStats(ECollectQueryStatsMode::Basic);
         ui32 expectedPostingEf = 15;
         ui64 adaptivePostingReads = 0;
@@ -507,8 +763,7 @@ Y_UNIT_TEST_SUITE(KqpHnswIndexes) {
         const auto observer = runtime->SetObserverFunc([&](TAutoPtr<IEventHandle>& ev) {
             if (ev->GetTypeRewrite() == TEvDataShard::TEvRead::EventType) {
                 const auto& read = ev->Get<TEvDataShard::TEvRead>()->Record;
-                // Posting ranks emb at column 0; level reads rank column 2.
-                if (read.HasVectorTopK() && read.GetVectorTopK().GetColumn() == 0) {
+                if (read.GetTableId().GetTableId() == postingId && read.HasVectorTopK()) {
                     const ui32 ef = read.GetVectorTopK().GetHnswEfSearch();
                     if (allowPostingFallback && ef == 15) {
                         ++fallbackPostingReads;
@@ -659,6 +914,8 @@ Y_UNIT_TEST_SUITE(KqpHnswIndexes) {
         UNIT_ASSERT(!createText.Contains("hnsw_search_candidates"));
 
         const TString posting = "/Root/HnswView/vidx/indexImplPostingTable";
+        const auto postingId = Navigate(*runtime, runtime->AllocateEdgeActor(), posting,
+            NSchemeCache::TSchemeCacheNavigate::EOp::OpUnknown)->ResultSet.at(0).TableId.PathId.LocalPathId;
         ui32 expectedEfSearch = 15;
         ui64 vectorReads = 0;
         ui64 routedPostingReads = 0;
@@ -667,14 +924,13 @@ Y_UNIT_TEST_SUITE(KqpHnswIndexes) {
         auto observer = runtime->SetObserverFunc([&](TAutoPtr<IEventHandle>& ev) {
             if (ev->GetTypeRewrite() == TEvDataShard::TEvRead::EventType) {
                 const auto& read = ev->Get<TEvDataShard::TEvRead>()->Record;
-                if (read.HasVectorTopK() && read.GetVectorTopK().GetColumn() != 2) {
+                if (read.GetTableId().GetTableId() == postingId && read.HasVectorTopK()) {
                     observedEfSearch.emplace_back(read.GetVectorTopK().GetHnswEfSearch(), expectedEfSearch);
                     ++vectorReads;
-                    // The level read ranks column 2; the covered posting read
-                    // ranks emb at column 0. Two semantic clusters share this shard.
-                    if (checkRoutedPosting && read.GetVectorTopK().GetColumn() == 0) {
+                    if (checkRoutedPosting) {
                         ++routedPostingReads;
                         const auto* request = ev->Get<TEvDataShard::TEvRead>();
+                        // Two semantic clusters share this shard.
                         UNIT_ASSERT_VALUES_EQUAL(request->Ranges.size(), 1u);
                         // The read actor normalizes unbounded wire ranges to
                         // empty prefix keys, rather than a NULL-padded lower key.

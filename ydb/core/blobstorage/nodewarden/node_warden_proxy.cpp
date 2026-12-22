@@ -25,7 +25,7 @@ TActorId TNodeWarden::StartEjectedProxy(ui32 groupId) {
     .prefix##HDD = prefix##HDD,                 \
     .prefix##SSD = prefix##SSD
 
-void TNodeWarden::StartLocalProxy(ui32 groupId) {
+TActorId TNodeWarden::StartLocalProxy(ui32 groupId, bool privateOnly) {
     std::unique_ptr<IActor> proxy;
     TActorSystem *as = TActivationContext::ActorSystem();
 
@@ -96,10 +96,14 @@ void TNodeWarden::StartLocalProxy(ui32 groupId) {
                     // it is the bridge proxy, as the data resides in the piles
                     proxyActorId = as->Register(createPhysicalProxy(TControlWrapper(0, 0, 1'000'000)),
                         TMailboxType::ReadAsFilled, AppData()->SystemPoolId);
+                    if (privateOnly) {
+                        return proxyActorId;
+                    }
                     [[fallthrough]];
                 case NKikimrBlobStorage::TGroupDecommitStatus::DONE:
                     proxy.reset(NBlobDepot::CreateBlobDepotAgent(groupId, info, proxyActorId));
-                    group.AgentProxy = true;
+                    group.AgentTabletId = info->BlobDepotId;
+                    group.AgentHasProxy = !!proxyActorId;
                     break;
 
                 case NKikimrBlobStorage::TGroupDecommitStatus_E_TGroupDecommitStatus_E_INT_MIN_SENTINEL_DO_NOT_USE_:
@@ -117,8 +121,9 @@ void TNodeWarden::StartLocalProxy(ui32 groupId) {
         Y_DEBUG_ABORT_UNLESS(!EjectedGroups.contains(groupId));
     }
 
+    Y_ABORT_UNLESS(!privateOnly);
     // subscribe for group information changes through distconf cache
-    Send(SelfId(), new TEvNodeWardenQueryCache(Sprintf("G%08" PRIx32, groupId), true));
+    Send(SelfId(), NActors::NewEvent<TEvNodeWardenQueryCache>(Sprintf("G%08" PRIx32, groupId), true));
 
     auto id = as->Register(proxy.release(), TMailboxType::ReadAsFilled, AppData()->SystemPoolId);
 
@@ -137,6 +142,7 @@ void TNodeWarden::StartLocalProxy(ui32 groupId) {
 
     group.ProxyId = id;
     as->RegisterLocalService(MakeBlobStorageProxyID(groupId), id);
+    return id;
 }
 
 void TNodeWarden::StartVirtualGroupAgent(ui32 groupId) {
@@ -149,7 +155,7 @@ void TNodeWarden::StartVirtualGroupAgent(ui32 groupId) {
     auto info = NeedGroupInfo(groupId);
     group.ProxyId = as->Register(NBlobDepot::CreateBlobDepotAgent(groupId, std::move(info), {}),
         TMailboxType::ReadAsFilled, AppData()->SystemPoolId);
-    group.AgentProxy = true;
+    group.AgentTabletId = group.Info ? group.Info->BlobDepotId.value_or(0) : 0;
     as->RegisterLocalService(MakeBlobStorageProxyID(groupId), group.ProxyId);
 }
 
@@ -169,7 +175,7 @@ void TNodeWarden::HandleForwarded(TAutoPtr<::NActors::IEventHandle> &ev) {
     } else if (noGroup) {
         const TActorId errorProxy = StartEjectedProxy(id);
         TActivationContext::Forward(ev, errorProxy);
-        TActivationContext::Send(new IEventHandle(TEvents::TSystem::Poison, 0, errorProxy, {}, nullptr, 0));
+        TActivationContext::Send(IEventHandle::Create(TEvents::TSystem::Poison, 0, errorProxy, {}, nullptr, 0));
         return;
     } else if (groupId.ConfigurationType() == EGroupConfigurationType::Static && !Groups.count(id)) {
         const auto [it, inserted] = GroupPendingQueue.try_emplace(id);
@@ -210,8 +216,7 @@ void TNodeWarden::HandleGroupPendingQueueTick() {
                 TimeoutToQueue.emplace(timestamp, ptr);
                 break;
             } else {
-                THolder<IEventHandle> tmp(ev.release());
-                TActivationContext::Forward(tmp, errorProxy);
+                TActivationContext::Send(IEventHandle::Forward(std::move(ev), errorProxy));
                 queue.pop_front();
                 if (queue.empty()) {
                     GroupPendingQueue.erase(groupId);
@@ -219,11 +224,11 @@ void TNodeWarden::HandleGroupPendingQueueTick() {
                 }
             }
         }
-        TActivationContext::Send(new IEventHandle(TEvents::TSystem::Poison, 0, errorProxy, {}, nullptr, 0));
+        TActivationContext::Send(IEventHandle::Create(TEvents::TSystem::Poison, 0, errorProxy, {}, nullptr, 0));
     }
     TimeoutToQueue.erase(TimeoutToQueue.begin(), it);
 
-    TActivationContext::Schedule(TDuration::Seconds(1), new IEventHandle(TEvPrivate::EvGroupPendingQueueTick, 0,
+    TActivationContext::Schedule(TDuration::Seconds(1), IEventHandle::Create(TEvPrivate::EvGroupPendingQueueTick, 0,
         SelfId(), {}, nullptr, 0));
 }
 
@@ -267,7 +272,7 @@ void TNodeWarden::Handle(TEvInterpilePut::TPtr ev) {
         auto traceId = item.HasTraceId()
             ? NWilson::TTraceId(item.GetTraceId())
             : NWilson::TTraceId();
-        auto ev = std::make_unique<TEvBlobStorage::TEvPut>(TEvBlobStorage::TEvPut::TParameters{
+        auto ev = NActors::MakeEventUnique<TEvBlobStorage::TEvPut>(TEvBlobStorage::TEvPut::TParameters{
             .BlobId = LogoBlobIDFromLogoBlobID(item.GetBlobId()),
             .Buffer = TRope(msg.GetPayload(index)),
             .Deadline = item.HasDeadline() ? TInstant::FromValue(item.GetDeadline()) : TInstant::Max(),
@@ -315,11 +320,11 @@ void TNodeWarden::Handle(TEvBlobStorage::TEvPutResult::TPtr ev) {
     if (!--common.RepliesRemaining) {
         auto ev = std::make_unique<TEvInterpilePutResult>();
         common.Result.Swap(&ev->Record);
-        auto h = std::make_unique<IEventHandle>(common.Sender, SelfId(), ev.release(), 0, common.Cookie);
+        auto h = IEventHandle::CreateUnique(common.Sender, SelfId(), ev.release(), 0, common.Cookie);
         if (common.InterconnectSessionId) {
             h->Rewrite(TEvInterconnect::EvForward, common.InterconnectSessionId);
         }
-        TActivationContext::Send(h.release());
+        TActivationContext::Send(std::move(h));
     }
     InterpileRequests.erase(it);
 }

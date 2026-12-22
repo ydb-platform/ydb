@@ -1079,7 +1079,7 @@ TNodeResult TSqlTranslation::NamedExpr(
 
     if (nameTree) {
         exprNode = Wrap(SafeClone(TNodePtr(*exprNode)));
-        (*exprNode)->SetLabel(Id(*nameTree, *this));
+        (*exprNode)->SetLabel(Id(*nameTree, *this), Ctx_.Position(*nameTree));
     }
 
     return exprNode;
@@ -4083,6 +4083,7 @@ TSQLStatus TSqlTranslation::FrameBound(const TRule_window_frame_bound& rule, TFr
             auto block = rule.GetAlt_window_frame_bound2().GetBlock1();
             switch (block.Alt_case()) {
                 case TRule_window_frame_bound_TAlt2_TBlock1::kAlt1: {
+                    TColumnRefScope scope(Ctx_, EColumnRefState::Deny);
                     TSqlExpression boundExpr(*this);
                     auto result = boundExpr.Build(block.GetAlt1().GetRule_expr1());
                     if (!result) {

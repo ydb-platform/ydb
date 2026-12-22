@@ -458,7 +458,7 @@ namespace NKikimr {
                     RestoreQueue.resize(request->QuerySize);
                 } else if constexpr (std::is_same_v<TEvRequest, TEvBlobStorage::TEvRange>) {
                     State = TRangeState{
-                        .Response = std::make_unique<TEvBlobStorage::TEvRangeResult>(NKikimrProto::OK, request->From,
+                        .Response = NActors::MakeEventUnique<TEvBlobStorage::TEvRangeResult>(NKikimrProto::OK, request->From,
                             request->To, self.GroupId),
                     };
 
@@ -492,7 +492,7 @@ namespace NKikimr {
 
             template<typename TEvent, typename... TArgs>
             std::unique_ptr<IEventBase> CreateWithErrorReason(TEvent *origin, TArgs&&... args) {
-                auto event = std::make_unique<TEvent>(std::forward<TArgs>(args)...);
+                auto event = NActors::MakeEventUnique<TEvent>(std::forward<TArgs>(args)...);
                 event->ErrorReason = std::move(origin->ErrorReason);
                 return event;
             }
@@ -516,7 +516,7 @@ namespace NKikimr {
 
             std::unique_ptr<IEventBase> Combine(TThis& self, TEvBlobStorage::TEvPutResult *ev, auto *current) {
                 Y_DEBUG_ABORT_UNLESS(!current || current->Id == ev->Id);
-                auto result = std::make_unique<TEvBlobStorage::TEvPutResult>(ev->Status, ev->Id, StatusFlags, self.GroupId,
+                auto result = NActors::MakeEventUnique<TEvBlobStorage::TEvPutResult>(ev->Status, ev->Id, StatusFlags, self.GroupId,
                     ApproximateFreeSpaceShare);
                 result->ErrorReason = std::move(ev->ErrorReason);
                 // the blob written beyond the barrier in any pile is the one written beyond the barrier of the group
@@ -525,7 +525,7 @@ namespace NKikimr {
             }
 
             std::unique_ptr<IEventBase> Combine(TThis& /*self*/, TEvBlobStorage::TEvBlockResult *ev, auto *current) {
-                auto result = std::make_unique<TEvBlobStorage::TEvBlockResult>(ev->Status);
+                auto result = NActors::MakeEventUnique<TEvBlobStorage::TEvBlockResult>(ev->Status);
                 result->ErrorReason = std::move(ev->ErrorReason);
                 result->IsTabletStorageInfoVersionObsolete = ev->IsTabletStorageInfoVersionObsolete
                     || (current && current->IsTabletStorageInfoVersionObsolete);
@@ -692,7 +692,7 @@ namespace NKikimr {
                     }
                     auto& get = static_cast<TEvBlobStorage::TEvGet&>(*OriginalRequest);
                     const size_t numResponses = partialFallback ? queryIndices.size() : get.QuerySize;
-                    auto res = std::make_unique<TEvBlobStorage::TEvGetResult>(NKikimrProto::OK, numResponses, self.GroupId);
+                    auto res = NActors::MakeEventUnique<TEvBlobStorage::TEvGetResult>(NKikimrProto::OK, numResponses, self.GroupId);
                     for (ui32 i = 0; i < numResponses; ++i) {
                         const ui32 queryIndex = partialFallback ? queryIndices[i] : i;
                         res->Responses[i].Id = get.Queries[queryIndex].Id;
@@ -886,7 +886,7 @@ namespace NKikimr {
             }
 
             std::unique_ptr<IEventBase> MakeGetResult(TThis& self, TGetState& state) {
-                auto res = std::make_unique<TEvBlobStorage::TEvGetResult>(NKikimrProto::OK, state.NumResponses,
+                auto res = NActors::MakeEventUnique<TEvBlobStorage::TEvGetResult>(NKikimrProto::OK, state.NumResponses,
                     std::move(state.Responses), self.GroupId);
                 res->BlockedGeneration = state.BlockedGeneration;
                 return res;
@@ -916,7 +916,7 @@ namespace NKikimr {
                         RestartNeeded = true;
                         return nullptr;
                     } else {
-                        auto get = std::make_unique<TEvBlobStorage::TEvGet>(item.Id, 0, 0, Deadline,
+                        auto get = NActors::MakeEventUnique<TEvBlobStorage::TEvGet>(item.Id, 0, 0, Deadline,
                             GetHandleClass);
                         get->DataKind = DataKind;
                         self.SendQuery(shared_from_this(), item.ReadFrom, std::move(get), {.Index = RestoreIndex});
@@ -935,7 +935,7 @@ namespace NKikimr {
                     },
                     [&](TDiscoverState& state) -> std::unique_ptr<IEventBase> {
                         Y_ABORT_UNLESS(state.Id);
-                        return std::make_unique<TEvBlobStorage::TEvDiscoverResult>(state.Id, state.MinGeneration,
+                        return NActors::MakeEventUnique<TEvBlobStorage::TEvDiscoverResult>(state.Id, state.MinGeneration,
                             state.Buffer, state.BlockedGeneration);
                     },
                     [&](TRangeState& state) -> std::unique_ptr<IEventBase> {
@@ -979,7 +979,7 @@ namespace NKikimr {
                     Y_ABORT_UNLESS(item.Buffer.size() == item.Id.BlobSize());
                     const auto replyTo = sources.empty() ? self.SelfId() : self.Register(NBridge::CreateKeepCheckActor(
                         self.SelfId(), sources, *NBridge::GetGroupPile(state, bridgePileId), {item.Id}, /*waitForCheck=*/false));
-                    self.SendQuery(shared_from_this(), bridgePileId, std::make_unique<TEvBlobStorage::TEvPut>(
+                    self.SendQuery(shared_from_this(), bridgePileId, NActors::MakeEventUnique<TEvBlobStorage::TEvPut>(
                         TEvBlobStorage::TEvPut::TParameters{
                             .BlobId = item.Id,
                             .Buffer = TRope(TRcBuf(item.Buffer)),
@@ -1024,7 +1024,7 @@ namespace NKikimr {
                 state.BlockedGeneration = Max(state.BlockedGeneration, ev->BlockedGeneration);
 
                 if (ev->Status != NKikimrProto::OK && ev->Status != NKikimrProto::NODATA) {
-                    auto res = std::make_unique<TEvBlobStorage::TEvDiscoverResult>(ev->Status, state.MinGeneration,
+                    auto res = NActors::MakeEventUnique<TEvBlobStorage::TEvDiscoverResult>(ev->Status, state.MinGeneration,
                         state.BlockedGeneration);
                     res->ErrorReason = TStringBuilder() << "failed to discover PileId# " << pile.BridgePileId
                         << ": " << ev->ErrorReason;
@@ -1050,7 +1050,7 @@ namespace NKikimr {
                         {"groupId", self.GroupId},
                         {"blobId", state.Id},
                         {"bridgePileId", pile.BridgePileId});
-                    auto res = std::make_unique<TEvBlobStorage::TEvDiscoverResult>(NKikimrProto::ERROR,
+                    auto res = NActors::MakeEventUnique<TEvBlobStorage::TEvDiscoverResult>(NKikimrProto::ERROR,
                         state.MinGeneration, state.BlockedGeneration);
                     res->ErrorReason = TStringBuilder() << "piles have different data of the blob " << state.Id;
                     return res;
@@ -1062,7 +1062,7 @@ namespace NKikimr {
                     return nullptr;
                 }
                 if (!state.Winner) { // no winner or piles are in full sync
-                    return std::make_unique<TEvBlobStorage::TEvDiscoverResult>(NKikimrProto::NODATA,
+                    return NActors::MakeEventUnique<TEvBlobStorage::TEvDiscoverResult>(NKikimrProto::NODATA,
                         state.MinGeneration, state.BlockedGeneration);
                 }
                 if (!item.WriteTo.Empty()) {
@@ -1219,7 +1219,7 @@ namespace NKikimr {
                     return nullptr;
                 }
                 const auto& request = static_cast<TEvBlobStorage::TEvCheckIntegrity&>(*OriginalRequest);
-                auto result = std::make_unique<TEvBlobStorage::TEvCheckIntegrityResult>(NKikimrProto::OK);
+                auto result = NActors::MakeEventUnique<TEvBlobStorage::TEvCheckIntegrityResult>(NKikimrProto::OK);
                 result->Id = request.Id;
                 // The legacy field describes the first pile; diagnostics identify each pile's actual erasure scheme.
                 result->Erasure = responses.begin()->second->Erasure;
@@ -1333,7 +1333,7 @@ namespace NKikimr {
             // the proxy is in the registry of Node Warden before it gets the storage config it needs to serve requests,
             // so that every seal Node Warden handles from now on reaches it
             RegisterWithNodeWarden(AppData()->FeatureFlags.GetEnableBridgeProxyLocalPileFirstGet());
-            Send(MakeBlobStorageNodeWardenID(SelfId().NodeId()), new TEvNodeWardenQueryStorageConfig(/*subscribe=*/ true));
+            Send(MakeBlobStorageNodeWardenID(SelfId().NodeId()), NActors::NewEvent<TEvNodeWardenQueryStorageConfig>(/*subscribe=*/ true));
             Become(&TThis::StateWaitBridgeInfo);
             WaitBridgeInfoSince = TActivationContext::Monotonic();
             HandleWakeup();
@@ -1341,7 +1341,7 @@ namespace NKikimr {
 
         void RegisterWithNodeWarden(bool subscribeToReadLayouts) {
             SubscribedToReadLayouts = subscribeToReadLayouts;
-            Send(MakeBlobStorageNodeWardenID(SelfId().NodeId()), new NStorage::TEvNodeWardenRegisterBridgeProxy(GroupId,
+            Send(MakeBlobStorageNodeWardenID(SelfId().NodeId()), NActors::NewEvent<NStorage::TEvNodeWardenRegisterBridgeProxy>(GroupId,
                 true, subscribeToReadLayouts));
         }
 
@@ -1350,7 +1350,7 @@ namespace NKikimr {
         }
 
         void HandleWakeup() {
-            TActivationContext::Schedule(TDuration::Seconds(1), new IEventHandle(TEvents::TSystem::Wakeup, 0, SelfId(),
+            TActivationContext::Schedule(TDuration::Seconds(1), IEventHandle::Create(TEvents::TSystem::Wakeup, 0, SelfId(),
                 {}, nullptr, 0));
         }
 
@@ -1363,7 +1363,7 @@ namespace NKikimr {
             }
             if (deadline < PendingCheckAt) {
                 PendingCheckAt = deadline;
-                Schedule(deadline - TActivationContext::Monotonic(), new TEvCheckPendingRequests(deadline));
+                Schedule(deadline - TActivationContext::Monotonic(), NActors::NewEvent<TEvCheckPendingRequests>(deadline));
             }
         }
 
@@ -1460,15 +1460,15 @@ namespace NKikimr {
             BackgroundWritesInFlight.clear();
             BackgroundWritesParked.clear();
             for (const auto& request : std::exchange(StandbySealRequests, {})) {
-                Send(request.Sender, new NStorage::TEvNodeWardenStandbySealed, 0, request.Cookie);
+                Send(request.Sender, NActors::NewEvent<NStorage::TEvNodeWardenStandbySealed>(), 0, request.Cookie);
             }
-            Send(MakeBlobStorageNodeWardenID(SelfId().NodeId()), new NStorage::TEvNodeWardenRegisterBridgeProxy(GroupId,
+            Send(MakeBlobStorageNodeWardenID(SelfId().NodeId()), NActors::NewEvent<NStorage::TEvNodeWardenRegisterBridgeProxy>(GroupId,
                 false));
 
-            TActivationContext::Send(new IEventHandle(TEvents::TSystem::Unsubscribe, 0,
+            TActivationContext::Send(IEventHandle::Create(TEvents::TSystem::Unsubscribe, 0,
                 MakeBlobStorageNodeWardenID(SelfId().NodeId()), SelfId(), nullptr, 0));
             if (InnerProxyId) {
-                TActivationContext::Send(new IEventHandle(TEvents::TSystem::Poison, 0, InnerProxyId, SelfId(), nullptr, 0));
+                TActivationContext::Send(IEventHandle::Create(TEvents::TSystem::Poison, 0, InnerProxyId, SelfId(), nullptr, 0));
             }
             TActorBootstrapped::PassAway();
         }
@@ -1528,7 +1528,7 @@ namespace NKikimr {
             if (const auto *counters = GetRoutingCounters(*common)) {
                 ++*counters->RoutingRestarts;
             }
-            return {std::make_unique<IEventHandle>(SelfId(), request.Sender, ev.release(), 0, request.Cookie), common};
+            return {IEventHandle::CreateUnique(SelfId(), request.Sender, ev.release(), 0, request.Cookie), common};
         }
 
         // The request waiting for the pile which takes no part in data quorum by the new cluster state is restarted with
@@ -1653,7 +1653,7 @@ namespace NKikimr {
 
         // preserve the caller while waiting; handles of puts restarted by DS proxy come unaddressed
         std::unique_ptr<IEventHandle> MakePendingHandle(IEventHandle& ev) {
-            return std::make_unique<IEventHandle>(SelfId(), ev.Sender, ev.ReleaseBase().Release(), 0, ev.Cookie, nullptr,
+            return IEventHandle::CreateUnique(SelfId(), ev.Sender, ev.ReleaseBase().Release(), 0, ev.Cookie, nullptr,
                 std::move(ev.TraceId));
         }
 
@@ -1685,7 +1685,7 @@ namespace NKikimr {
             // The original nondelivery recipient handles a group service ID. The inner proxy is a concrete actor.
             // Track this hop so a missing inner proxy releases the observer even for an untracked client request.
             const ui32 flags = (ev.Flags & ~IEventHandle::FlagForwardOnNondelivery) | IEventHandle::FlagTrackDelivery;
-            TActivationContext::Send(new IEventHandle(InnerProxyId, *observer, ev.ReleaseBase().Release(), flags,
+            TActivationContext::Send(IEventHandle::Create(InnerProxyId, *observer, ev.ReleaseBase().Release(), flags,
                 ev.Cookie, nullptr, std::move(ev.TraceId)));
         }
 
@@ -1715,6 +1715,15 @@ namespace NKikimr {
             if constexpr (std::is_same_v<TEvent, TEvBlobStorage::TEvGet>) {
                 if (ev->Get()->ReplicationTarget && !ev->Get()->ForceGroupGeneration) {
                     ReplyWithError(*ev, "replication part request requires a physical group generation");
+                    return;
+                }
+            }
+            if constexpr (std::is_same_v<TEvent, TEvBlobStorage::TEvCollectGarbage>) {
+                // Piles do not know which depot owns the cleanup. Check before assigning their generations.
+                if (const auto& msg = *ev->Get(); msg.Decommission &&
+                        (Info->DecommitStatus != NKikimrBlobStorage::TGroupDecommitStatus::IN_PROGRESS ||
+                            msg.DecommissionTabletId != Info->BlobDepotId)) {
+                    ReplyWithError(*ev, "obsolete decommission cleanup");
                     return;
                 }
             }
@@ -1786,7 +1795,7 @@ namespace NKikimr {
                     msg.LeaderLeaseDuration = {}; // any retry must use the ordinary route
                     auto request = makeRequest();
                     auto query = [&](ELeaseQuery kind, ui64 tabletId) {
-                        auto block = std::make_unique<TEvBlobStorage::TEvGetBlock>(tabletId, msg.Deadline);
+                        auto block = NActors::MakeEventUnique<TEvBlobStorage::TEvGetBlock>(tabletId, msg.Deadline);
                         block->IsProxySubrequest = true;
                         SendQuery(request, BridgeInfo->SelfNodePile->BridgePileId, std::move(block), {.LeaseQuery = kind});
                     };
@@ -1956,7 +1965,7 @@ namespace NKikimr {
                 // do the ones issued afterwards (like restore writes)
                 ReplyWithError(*ev, replyTo, cookie, "inline pile has been removed from the cluster");
             } else if (groupId == GroupId) {
-                TActivationContext::Send(new IEventHandle(InnerProxyId, replyTo, ev.release(), 0, cookie, nullptr, std::move(traceId)));
+                TActivationContext::Send(IEventHandle::Create(InnerProxyId, replyTo, ev.release(), 0, cookie, nullptr, std::move(traceId)));
             } else {
                 SendToBSProxy(replyTo, groupId, ev.release(), cookie, std::move(traceId));
             }
@@ -2145,7 +2154,7 @@ namespace NKikimr {
 
         // the part of HOT_STANDBY pile has missed a write, and BSC gets it reconciled
         void MarkStandbyDirty(TGroupId targetGroupId, bool data) {
-            Send(MakeBlobStorageNodeWardenID(SelfId().NodeId()), new NStorage::TEvNodeWardenStandbyDirty(targetGroupId,
+            Send(MakeBlobStorageNodeWardenID(SelfId().NodeId()), NActors::NewEvent<NStorage::TEvNodeWardenStandbyDirty>(targetGroupId,
                 data));
         }
 
@@ -2245,7 +2254,7 @@ namespace NKikimr {
                     }
                     MarkStandbyDirty(request.TargetGroupId, data);
                 }
-                Send(request.Sender, new NStorage::TEvNodeWardenStandbySealed, 0, request.Cookie);
+                Send(request.Sender, NActors::NewEvent<NStorage::TEvNodeWardenStandbySealed>(), 0, request.Cookie);
                 return true;
             });
         }
@@ -2297,7 +2306,7 @@ namespace NKikimr {
                             return nullptr;
                         }
                         // allow only keep flags to be sent
-                        res = std::make_unique<TEvBlobStorage::TEvCollectGarbage>(ev.TabletId, ev.RecordGeneration,
+                        res = NActors::MakeEventUnique<TEvBlobStorage::TEvCollectGarbage>(ev.TabletId, ev.RecordGeneration,
                             ev.PerGenerationCounter, ev.Channel, false, 0, 0, new TVector<TLogoBlobID>(*ev.Keep),
                             nullptr, ev.Deadline, true, ev.WriteSource, false, false);
                     }
@@ -2329,13 +2338,13 @@ namespace NKikimr {
                     // enable reducing interpile traffic; clone the original message rather than
                     // rebuilding it, so that fields the remote pile needs (WriteSource, DataKind)
                     // survive the trip
-                    res = std::make_unique<TEvBlobStorage::TEvPut>(TEvBlobStorage::CloneEventPolicy, ev,
+                    res = NActors::MakeEventUnique<TEvBlobStorage::TEvPut>(TEvBlobStorage::CloneEventPolicy, ev,
                         /*reduceInterpileTraffic=*/ true);
                 }
             }
 
             if (!res) {
-                res = std::make_unique<TEvent>(TEvBlobStorage::CloneEventPolicy, ev);
+                res = NActors::MakeEventUnique<TEvent>(TEvBlobStorage::CloneEventPolicy, ev);
             }
 
             if constexpr (std::is_same_v<TEvent, TEvBlobStorage::TEvPut>) {
@@ -2491,7 +2500,7 @@ namespace NKikimr {
                         FinishRequest(*request);
                     } else if (request->RestartNeeded && item.Payload.LeaseQuery != ELeaseQuery::None) {
                         // Falling back from a local confirmation doesn't spend a routing restart.
-                        redispatch = std::make_unique<IEventHandle>(SelfId(), request->Sender,
+                        redispatch = IEventHandle::CreateUnique(SelfId(), request->Sender,
                             request->OriginalRequest.release(), 0, request->Cookie);
                         FinishRequest(*request);
                     } else if (request->RestartNeeded) {
@@ -2538,7 +2547,7 @@ namespace NKikimr {
                         {"groupGeneration", msg->Info->GroupGeneration});
                     Passthrough = true;
                 }
-                Send(InnerProxyId, new TEvBlobStorage::TEvConfigureProxy(std::move(msg->Info), msg->NodeLayoutInfo,
+                Send(InnerProxyId, NActors::NewEvent<TEvBlobStorage::TEvConfigureProxy>(std::move(msg->Info), msg->NodeLayoutInfo,
                     msg->StoragePoolCounters));
                 for (auto *queue : {&PendingForNextGeneration, &PendingForClusterState}) {
                     for (auto& [deadline, ev] : std::exchange(*queue, {})) {
@@ -2555,13 +2564,13 @@ namespace NKikimr {
             if (InnerProxyId && msg->Info && !msg->Info->IsInlinePile()) {
                 // the pile of the inline pile has been removed from the cluster along with its VDisks, the group serves
                 // as bridge proxy group only now
-                TActivationContext::Send(new IEventHandle(TEvents::TSystem::Poison, 0, InnerProxyId, SelfId(), nullptr, 0));
+                TActivationContext::Send(IEventHandle::Create(TEvents::TSystem::Poison, 0, InnerProxyId, SelfId(), nullptr, 0));
                 InnerProxyId = {};
             }
             if (InnerProxyId) {
                 // inner proxy has to see its group as an ordinary pile one
                 Y_ABORT_UNLESS(!msg->Info || msg->Info->IsInlinePile());
-                Send(InnerProxyId, new TEvBlobStorage::TEvConfigureProxy(
+                Send(InnerProxyId, NActors::NewEvent<TEvBlobStorage::TEvConfigureProxy>(
                     msg->Info ? msg->Info->MakeInlinePileView() : nullptr, msg->NodeLayoutInfo, msg->StoragePoolCounters));
             }
             if (!msg->Info) {

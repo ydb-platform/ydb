@@ -999,11 +999,8 @@ private:
         const auto digest = NYql::NDigest::TState::Deserialize(tableDigest);
         TCompletionChecksum checksum;
         checksum.Json = NBackup::SerializeTableChecksumFile(ToTableChecksum(digest));
-        if (checksum.Json && itemIdx < ui32(exportInfo.ExportMetadata.SchemaMappingSize())) {
-            const auto& mapping = exportInfo.ExportMetadata.GetSchemaMapping(itemIdx);
-            if (mapping.HasIV()) {
-                checksum.IV = NBackup::TEncryptionIV::FromBinaryString(mapping.GetIV());
-            }
+        if (const auto iv = GetExportItemIV(exportInfo, itemIdx); iv) {
+            checksum.IV = NBackup::TEncryptionIV::FromBinaryString(iv);
         }
         return checksum;
     }
@@ -1016,13 +1013,14 @@ private:
         const auto [checksumJson, iv] = BuildCompletionChecksum(exportInfo, itemIdx, tableDigest);
         if (exportInfo.Kind == TExportInfo::EKind::FS) {
             Ydb::Export::ExportToFsSettings settings;
-            Y_ABORT_UNLESS(
-                settings.ParseFromString(exportInfo.Settings)
-                && itemIdx < ui32(settings.items_size()));
+            Y_ABORT_UNLESS(settings.ParseFromString(exportInfo.Settings));
+            const auto destination =
+                ExportItemDestinationPrefix(Self, exportInfo, itemIdx, settings);
+            if (!destination) {
+                return destination.GetError();
+            }
             const TString prefix = CanonizePath(
-                TStringBuilder()
-                    << settings.base_path() << '/'
-                    << NBackup::NFieldsWrappers::GetItemDestination(settings.items(itemIdx)));
+                TStringBuilder() << settings.base_path() << '/' << destination.GetResult());
             return CreateExportCompletionUploader(
                 Self->SelfId(), exportInfo.Id, itemIdx, settings, prefix, checksumJson,
                 exportInfo.EnableChecksums, iv);
@@ -1032,7 +1030,7 @@ private:
         Y_ABORT_UNLESS(settings.ParseFromString(exportInfo.Settings));
         const auto prefix = itemIdx == Max<ui32>()
             ? TConclusion<TString>(NBackup::GetExportCompletionPrefix(settings))
-            : ExportItemDestinationPrefix(Self, exportInfo, itemIdx);
+            : ExportItemDestinationPrefix(Self, exportInfo, itemIdx, settings);
         if (!prefix) {
             return prefix.GetError();
         }

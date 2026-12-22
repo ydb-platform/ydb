@@ -1620,6 +1620,11 @@
                 "ColumnId": 36,
                 "ColumnName": "TiersLimit",
                 "ColumnType": "Uint64"
+            },
+            {
+                "ColumnId": 37,
+                "ColumnName": "SeparateStorageSpaceErrors",
+                "ColumnType": "Bool"
             }
         ],
         "ColumnsDropped": [],
@@ -1661,7 +1666,8 @@
                     33,
                     34,
                     35,
-                    36
+                    36,
+                    37
                 ],
                 "RoomID": 0,
                 "Codec": 0,

@@ -888,7 +888,7 @@ namespace NKikimr {
                     stream << "GuidRecovery: FINISH: " << outcome.ToString();
                 });
 
-                ctx.Send(NotifyId, new TEvVDiskGuidRecovered(std::move(outcome)));
+                ctx.Send(NotifyId, NActors::NewEvent<TEvVDiskGuidRecovered>(std::move(outcome)));
                 Die(ctx);
             }
 

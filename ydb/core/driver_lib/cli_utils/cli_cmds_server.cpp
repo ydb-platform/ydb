@@ -1,8 +1,12 @@
 #include "cli_cmds_server.h"
 
+#include <library/cpp/json/json_reader.h>
+#include <library/cpp/string_utils/base64/base64.h>
+
 #include <util/folder/path.h>
 #include <util/generic/yexception.h>
 #include <util/generic/ylimits.h>
+#include <util/stream/file.h>
 #include <util/stream/output.h>
 #include <util/string/cast.h>
 #include <util/system/file.h>
@@ -52,6 +56,12 @@ int TClientCommandServer::Run(TConfig& config) {
         Logger->Err() << "Startup bridge failover skipped. Attempt file already exists at "
             << BridgeFailoverAttemptFile << Endl;
         RunConfig.BridgeFailoverOnStartup.reset();
+    }
+
+    if (RunConfig.ReplaceConfigOnStartup && (!RunConfig.ServicesMask.EnableBSNodeWarden ||
+            RunConfig.NodeId > AppConfig.GetDynamicNameserviceConfig().GetMaxStaticNodeId() ||
+            AppConfig.GetFeatureFlags().GetForceDistconfDisable())) {
+        throw NYdb::NConsoleClient::TMisuseException() << "--replace-config-on-startup requires a static storage node with distconf";
     }
 
     if (RunConfig.BridgeFailoverOnStartup) {
@@ -105,6 +115,28 @@ void TClientCommandServer::Parse(TConfig& config) {
     InitCfg.ValidateOptions(config.Opts->GetOpts(), args);
 
     constexpr const char* absent = nullptr;
+    if (const char* path = args.GetOrElse(TString("replace-config-on-startup"), absent)) {
+        TUnbufferedFileInput input(path);
+        auto replace = std::make_shared<NKikimrBlobStorage::TEvNodeConfigInvokeOnRoot::TReplaceStorageConfig>();
+        try {
+            const auto json = NJson::ReadJsonTree(&input, true);
+            const auto& base = json["ExpectedBase"];
+            Y_ENSURE(json.GetMapSafe().size() == 2 && base.GetMapSafe().size() == 2);
+            replace->SetYAML(json["YAML"].GetStringSafe());
+            const auto& generation = base["Generation"];
+            auto* expected = replace->MutableExpectedBase();
+            expected->SetGeneration(generation.IsString()
+                ? FromString<ui64>(generation.GetString()) : generation.GetUIntegerSafe());
+            expected->SetFingerprint(Base64StrictDecode(base["Fingerprint"].GetStringSafe()));
+            Y_ENSURE(!replace->GetYAML().empty() && expected->GetGeneration() && !expected->GetFingerprint().empty());
+        } catch (const yexception&) {
+            throw NYdb::NConsoleClient::TMisuseException() << "--replace-config-on-startup expects JSON containing only "
+                "YAML and ExpectedBase with a positive Generation and a base64 Fingerprint";
+        }
+        replace->SetForce(true);
+        RunConfig.ReplaceConfigOnStartup = std::move(replace);
+    }
+
     const char* failedPile = args.GetOrElse(TString("bridge-failover-pile"), absent);
     const char* newPrimary = args.GetOrElse(TString("bridge-failover-new-primary"), absent);
     const char* generation = args.GetOrElse(TString("bridge-failover-expected-generation"), absent);

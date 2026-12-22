@@ -7,6 +7,7 @@
 #include <ydb/core/blobstorage/pdisk/blobstorage_pdisk_drivemodel_db.h>
 #include <ydb/core/blobstorage/pdisk/blobstorage_pdisk_factory.h>
 #include <ydb/core/nbs/cloud/blockstore/config/protos/ddisk_config.pb.h>
+#include <ydb/core/protos/blobstorage_distributed_config.pb.h>
 #include <ydb/library/pdisk_io/sector_map.h>
 
 #include <functional>
@@ -39,6 +40,7 @@ namespace NKikimr {
         std::unique_ptr<NKikimrConfig::TSelfManagementConfig> SelfManagementConfig;
         std::unique_ptr<NKikimrConfig::TBridgeConfig> BridgeConfig;
         std::optional<TBridgeFailoverOnStartup> BridgeFailoverOnStartup;
+        std::shared_ptr<const NKikimrBlobStorage::TEvNodeConfigInvokeOnRoot::TReplaceStorageConfig> ReplaceConfigOnStartup;
         std::unique_ptr<NKikimrConfig::TDynamicNodeConfig> DynamicNodeConfig;
         TString ConfigDirPath;
         std::optional<NKikimrBlobStorage::TYamlConfig> YamlConfig;

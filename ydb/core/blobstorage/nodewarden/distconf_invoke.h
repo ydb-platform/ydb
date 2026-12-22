@@ -206,9 +206,11 @@ namespace NKikimr::NStorage {
         void HandleWakeup();
         void HandleWakeup(STFUNC_SIG);
         void ReplyToFetchStorageConfig(const std::optional<TString>& mainConfigYaml, bool transient);
+        bool MatchesVotingBase(const TQuery::TReplaceStorageConfig& request) const;
         void ReplaceStorageConfig(const TQuery::TReplaceStorageConfig& request);
+        ui64 NextMainYamlVersion() const;
         void ValidateReplaceStorageConfig(ui64 expectedMainYamlVersion);
-        void ReplaceStorageConfigResume(ui64 expectedMainYamlVersion, bool enablingDistconf);
+        void ReplaceStorageConfigResume(ui64 expectedMainYamlVersion, bool enablingDistconf, bool force = false);
         void ReplaceStorageConfigExecute();
         void StartCommitConfirmation(const NKikimrBlobStorage::TStorageConfig *expected = nullptr);
         static std::vector<TSuccessfulDisk> GetCommittedDisks(const TEvGather::TCollectConfigs& collected,

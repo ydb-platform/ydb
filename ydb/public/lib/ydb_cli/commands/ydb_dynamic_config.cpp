@@ -499,7 +499,8 @@ void TCommandConfigReplace::Config(TConfig& config) {
         .StoreTrue(&DryRun);
     config.Opts->AddLongOption("allow-unknown-fields", "Allow fields not present in config")
         .StoreTrue(&AllowUnknownFields);
-    config.Opts->AddLongOption("force", "Ignore metadata on config replacement")
+    config.Opts->AddLongOption("force", "With Distconf voting, prioritize the replacement and skip BSC and Console checks. "
+        "The cluster, version and quorum must still match")
         .StoreTrue(&Force);
     config.AllowEmptyDatabase = AllowEmptyDatabase;
     config.SetFreeArgsNum(0);

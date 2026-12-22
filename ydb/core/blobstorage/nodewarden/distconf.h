@@ -95,7 +95,7 @@ namespace NKikimr::NStorage {
     // The staged record may only be written after the root confirms this exact checkpoint as fresh.
     bool StageReplicaCheckpoint(NKikimrBlobStorage::TPDiskMetadataRecord& record,
         const NKikimrBlobStorage::TStorageConfig& config, ui32 nodeId, const TString& path);
-    bool ApplyVotingConfig(NKikimrBlobStorage::TPDiskMetadataRecord& current,
+    bool CanPersistVotingConfig(const NKikimrBlobStorage::TPDiskMetadataRecord& current,
         const NKikimrBlobStorage::TPDiskMetadataRecord& update, bool checkpoint);
 
     inline bool HasLegacyProposal(const NKikimrBlobStorage::TPDiskMetadataRecord& record) {
@@ -120,8 +120,6 @@ namespace NKikimr::NStorage {
 
     bool IsValidConfigBallot(const NKikimrBlobStorage::TConfigBallot& ballot);
     bool IsValidConfigBallotRecord(const NKikimrBlobStorage::TPDiskMetadataRecord& record);
-    std::optional<TString> ValidateConfigRepair(const NKikimrBlobStorage::TStorageConfig& base,
-        const NKikimrBlobStorage::TStorageConfig& repair);
     bool ApplyConfigBallot(NKikimrBlobStorage::TPDiskMetadataRecord& record,
         const NKikimrBlobStorage::TConfigBallot& ballot, const NKikimrBlobStorage::TStorageConfig* config, bool commit = false,
         const std::optional<TString>& votingCluster = {});
@@ -494,7 +492,6 @@ namespace NKikimr::NStorage {
         ui64 ConfigRecoveryGeneration = 0;
         bool ConfigRecoveryRequired = false;
         bool ConfigRecoveryScheduled = false;
-        class TConfigRepairActor;
         class TConfigRefillActor;
         TActorId ConfigRefillActorId;
         std::optional<NKikimrBlobStorage::TStorageConfig> PendingConfigRefill;
@@ -994,12 +991,16 @@ namespace NKikimr::NStorage {
         >;
 
         struct TInvokeOperation {
-            enum class EKind { Regular, ConfigUpdate, BridgeFailover, DataCenterFailover };
+            enum class EKind { Regular, ConfigUpdate, ForcedReplace, BridgeFailover, DataCenterFailover };
+            enum class EPriority { Regular, ForcedReplace, Failover };
             TActorId ActorId; // originating actor id or empty if this was triggered by system
             EKind Kind = EKind::Regular;
 
-            bool IsFailover() const {
-                return Kind == EKind::BridgeFailover || Kind == EKind::DataCenterFailover;
+            EPriority Priority() const {
+                if (Kind == EKind::BridgeFailover || Kind == EKind::DataCenterFailover) {
+                    return EPriority::Failover;
+                }
+                return Kind == EKind::ForcedReplace ? EPriority::ForcedReplace : EPriority::Regular;
             }
         };
         std::deque<TInvokeOperation> InvokeQ; // operations queue; first is always the being executed one
@@ -1007,8 +1008,8 @@ namespace NKikimr::NStorage {
         std::deque<TEvNodeConfigInvokeOnRoot::TPtr> InvokeOnRootPending;
         bool DeadActorWaitingForProposition = false;
 
-        std::optional<TInvokeOperation::EKind> QueuedFailover(TActorId actor) const {
-            if (InvokeQ.size() > 1 && InvokeQ.front().ActorId == actor && !InvokeQ.front().IsFailover() && InvokeQ[1].IsFailover()) {
+        std::optional<TInvokeOperation::EKind> QueuedHigherPriorityOperation(TActorId actor) const {
+            if (InvokeQ.size() > 1 && InvokeQ.front().ActorId == actor && InvokeQ.front().Priority() < InvokeQ[1].Priority()) {
                 return InvokeQ[1].Kind;
             }
             return std::nullopt;
@@ -1016,7 +1017,7 @@ namespace NKikimr::NStorage {
 
         bool ShouldYieldToBridgeFailover(TActorId actor) const {
             using EKind = TInvokeOperation::EKind;
-            return QueuedFailover(actor) == EKind::BridgeFailover && InvokeQ.front().Kind == EKind::ConfigUpdate;
+            return QueuedHigherPriorityOperation(actor) == EKind::BridgeFailover && InvokeQ.front().Kind == EKind::ConfigUpdate;
         }
 
         class TInvokeRequestHandlerActor;

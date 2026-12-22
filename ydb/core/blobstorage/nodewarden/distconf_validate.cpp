@@ -6,9 +6,7 @@
 #include <ydb/core/blobstorage/base/data_center_states.h>
 #include <ydb/core/blobstorage/base/pdisk_config_validation.h>
 #include <ydb/core/blobstorage/base/storage_pool_pile_override.h>
-#include <ydb/core/config/validation/validators.h>
 #include <ydb/core/mind/bscontroller/group_geometry_info.h>
-#include <ydb/library/yaml_config/yaml_config.h>
 
 #include <google/protobuf/util/message_differencer.h>
 
@@ -194,55 +192,6 @@ namespace NKikimr::NStorage {
             return "ServiceSet section disappeared in proposed config";
         }
 
-        return {};
-    }
-
-    std::optional<TString> ValidateConfigRepair(const NKikimrBlobStorage::TStorageConfig& base,
-            const NKikimrBlobStorage::TStorageConfig& repair) {
-        if (!IsVotingConfig(base) || !IsVotingConfig(repair) || repair.GetGeneration() != base.GetGeneration() + 1
-                || TStorageConfigMeta(repair.GetPrevConfig()) != TStorageConfigMeta(base)
-                || !TDistributedConfigKeeper::CheckFingerprint(repair)) {
-            return "Expected a voting configuration based on the current checkpoint";
-        }
-        if (auto error = ValidateConfigUpdate(base, repair)) {
-            return error;
-        }
-        if (repair.HasStateStorageConfig() != repair.HasStateStorageBoardConfig()
-                || repair.HasStateStorageConfig() != repair.HasSchemeBoardConfig()) {
-            return "Incomplete State Storage configuration";
-        }
-        if (repair.HasStateStorageConfig()) {
-            for (const auto* config : {&repair.GetStateStorageConfig(), &repair.GetStateStorageBoardConfig(),
-                    &repair.GetSchemeBoardConfig()}) {
-                if (auto error = NConfig::ValidateStateStorageConfigLayout("State Storage", *config)) {
-                    return error;
-                }
-            }
-        }
-        if (repair.HasConfigComposite() == base.HasConfigComposite() && repair.GetConfigComposite() == base.GetConfigComposite()) {
-            return {};
-        }
-        TString yaml, fetchYaml;
-        if (auto error = DecomposeConfig(repair.GetConfigComposite(), &yaml, nullptr, &fetchYaml)) {
-            return error;
-        }
-        try {
-            const auto next = NYamlConfig::GetMainMetadata(yaml);
-            if (!next.Version || !next.Cluster) {
-                return "Missing cluster or version in the repair YAML";
-            }
-            if (base.HasConfigComposite()) {
-                if (auto error = DecomposeConfig(base.GetConfigComposite(), &yaml, nullptr, nullptr)) {
-                    return error;
-                }
-                const auto current = NYamlConfig::GetMainMetadata(yaml);
-                if (next.Cluster != current.Cluster || !current.Version || *next.Version != *current.Version + 1) {
-                    return "Keep the cluster name and increment the YAML version by one";
-                }
-            }
-        } catch (const std::exception& ex) {
-            return ex.what();
-        }
         return {};
     }
 

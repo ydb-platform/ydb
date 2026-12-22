@@ -400,6 +400,10 @@ struct TCommonAppOptions {
             .RequiredArgument("PILE").StoreResult(&BridgePileName);
         // The configs dispatcher replays the startup arguments when rebuilding its candidate configuration.
         // Only the server command acts on these options.
+        opts.AddLongOption("replace-config-on-startup",
+            "Request a forced distconf replacement from one static node. Provide JSON containing only YAML and "
+            "ExpectedBase (Generation and base64 Fingerprint)")
+            .RequiredArgument("PATH");
         opts.AddLongOption("bridge-failover-pile", "Disconnect this primary pile once at startup after it has been stopped or fenced")
             .RequiredArgument("PILE");
         opts.AddLongOption("bridge-failover-new-primary", "Make this synchronized pile the new primary by starting a node in it")

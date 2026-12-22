@@ -3,7 +3,6 @@ import base64
 import json
 import logging
 from contextlib import ExitStack
-from copy import deepcopy
 import yaml
 import tempfile
 import os
@@ -20,6 +19,7 @@ from ydb.tests.library.common.wait_for import retry_assertions, wait_for
 import ydb.tests.library.common.cms as cms
 from ydb.tests.library.clients.kikimr_http_client import SwaggerClient
 from ydb.tests.library.clients.kikimr_dynconfig_client import DynConfigClient
+from ydb.tests.library.harness import daemon
 from ydb.tests.library.harness.kikimr_runner import KiKiMR
 from ydb.tests.library.harness.kikimr_config import KikimrConfigGenerator
 from ydb.tests.library.kv.helpers import create_kv_tablets_and_wait_for_start
@@ -718,60 +718,38 @@ class TestKiKiMRDistConfBasic(DistConfKiKiMRTest):
         )
         return current, follower
 
-    def test_voting_repair_from_one_disk(self, tmp_path):
+    def test_voting_force_replace_on_startup(self, tmp_path):
         nodes = list(self.cluster.nodes.values())
         current, node = self._enable_voting(nodes)
-        policy = current["config"]["self_management_config"]
-        path = self.swagger_client.pdisk_info(node.node_id)["PDiskStateInfo"][0]["Path"]
-        cli = [node.binary_path, "admin", "blobstorage", "disk", "metadata"]
-
-        def read():
-            return json.loads(yatest.common.execute([*cli, "read", path, "--json"]).std_out)
-
-        node.stop()
-        before = read()
-        base = before["CommittedStorageConfig"]
-        generation = int(base["Generation"]) + 1
-        edited = deepcopy(before)
-        edited["CommittedStorageConfig"]["Generation"] = generation
-        edited["CommittedStorageConfig"]["SelfManagementConfig"]["AutomaticStateStorageManagement"] = True
-        metadata = tmp_path / "metadata.json"
-        metadata.write_text(json.dumps(edited))
-        policy["automatic_state_storage_management"] = True
+        meta = self._distconf_state(node)["configs"]["local_committed"]
+        request = tmp_path / "request.json"
+        current["config"]["self_management_config"]["automatic_state_storage_management"] = True
         bump_config_version(current)
-        config_path = tmp_path / "config.yaml"
-        write = [*cli, "write", path, "--from-json", str(metadata), "--committed-yaml", str(config_path),
-                 "--clear-proposed", "--validate-config"]
-        skipped = deepcopy(current)
-        bump_config_version(skipped)
-        config_path.write_text(yaml.safe_dump(skipped))
-        assert yatest.common.execute(write, check_exit_code=False).exit_code != 0
-        assert read() == before
-        config_path.write_text(yaml.safe_dump(current))
-        yatest.common.execute(write)
-
-        staged = read()
-        repair = staged.pop("RepairConfig")
-        assert staged == before
-        assert int(repair["Generation"]) == generation
-        assert repair["SelfManagementConfig"]["AutomaticStateStorageManagement"] is True
-        assert repair["PrevConfig"]["Generation"] == base["Generation"]
-        assert repair["PrevConfig"]["Fingerprint"] == base["Fingerprint"]
-        expected = {"generation": generation, "fingerprint": base64.b64decode(repair["Fingerprint"]).hex().upper()}
-        node.start()
-        self._wait_for_voting_config(current, nodes, expected)
+        request.write_text(json.dumps({
+            "YAML": yaml.safe_dump(current),
+            "ExpectedBase": {
+                "Generation": str(meta["generation"]),
+                "Fingerprint": base64.b64encode(bytes.fromhex(meta["fingerprint"])).decode(),
+            },
+        }))
 
         node.stop()
-        result = read()
-        assert "RepairConfig" not in result
-        assert result["CommittedStorageConfig"] == repair
-        node.start()
-        self._wait_for_voting_config(current, nodes, expected)
-
-        policy["automatic_state_storage_management"] = False
-        self._replace_config(current)
+        node.update_command(node.command + [f"--replace-config-on-startup={request}"])
+        daemon.Daemon.start(node)
         updated = self._wait_for_voting_config(current, nodes)
-        assert updated["generation"] == generation + 1
+        assert updated["generation"] == meta["generation"] + 1
+
+        config = tmp_path / "config.yaml"
+        current["config"]["self_management_config"]["automatic_state_storage_management"] = False
+        bump_config_version(current)
+        config.write_text(yaml.safe_dump(current))
+        cli = [os.environ["YDB_CLI_BINARY"], "-e", f"grpc://localhost:{node.port}", "-y",
+               "admin", "cluster", "config", "replace", "--force", "-f", str(config)]
+        yatest.common.execute(cli + ["--dry-run"])
+        assert self._distconf_state(node)["configs"]["local_committed"] == updated
+        yatest.common.execute(cli)
+        latest = self._wait_for_voting_config(current, nodes)
+        assert latest["generation"] == updated["generation"] + 1
 
     def test_voting_rollback_with_offline_node(self):
         nodes = list(self.cluster.nodes.values())

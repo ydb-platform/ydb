@@ -1177,9 +1177,10 @@ namespace NKikimr::NStorage {
                     return ConfirmReplicaCheckpoint(std::move(record), *msg);
                 } else if (!HasConfigBallot(record) && (IsVotingConfig(published)
                         || IsVotingConfig(write.Record.GetProposedStorageConfig()))) {
-                    if (!ApplyVotingConfig(record, write.Record, write.IsCheckpoint)) {
+                    if (!CanPersistVotingConfig(record, write.Record, write.IsCheckpoint)) {
                         return ReplyWrite(msg->PDiskGuid, NPDisk::EPDiskMetadataOutcome::ERROR, true);
                     }
+                    record = write.Record;
                 } else if (HasConfigBallot(record) && !write.IsCheckpoint) {
                     return ReplyWrite(msg->PDiskGuid, NPDisk::EPDiskMetadataOutcome::ERROR, true);
                 } else {

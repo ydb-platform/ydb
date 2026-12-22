@@ -734,6 +734,9 @@ void TNodeWarden::Bootstrap() {
     StartInvalidGroupProxy();
 
     StartDistributedConfigKeeper();
+    if (Cfg->ReplaceConfigOnStartup) {
+        SendStartupConfigReplacement(TDuration::Zero());
+    }
 
     HandleGroupPendingQueueTick();
 
@@ -1279,6 +1282,26 @@ void TNodeWarden::SendVDiskReport(TVSlotId vslotId, const TVDiskID &vDiskId,
         vReport->SetPhase(phase);
         SendToController(std::move(report));
     }
+}
+
+void TNodeWarden::SendStartupConfigReplacement(TDuration delay) {
+    auto ev = std::make_unique<TEvNodeConfigInvokeOnRoot>();
+    ev->Record.MutableReplaceStorageConfig()->CopyFrom(*Cfg->ReplaceConfigOnStartup);
+    const ui64 cookie = NextInvokeCookie++;
+    InvokeCallbacks.emplace(cookie, [this](TEvNodeConfigInvokeOnRootResult& msg) {
+        using TResult = NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult;
+        const auto status = msg.Record.GetStatus();
+        const ui64 generation = Cfg->ReplaceConfigOnStartup->GetExpectedBase().GetGeneration();
+        if (status == TResult::RACE || status == TResult::NO_QUORUM) {
+            SendStartupConfigReplacement(TDuration::Seconds(3));
+        } else if (status == TResult::OK) {
+            YDB_LOG_NOTICE("Startup config replacement succeeded", {"expectedGeneration", generation});
+        } else {
+            YDB_LOG_ERROR("Startup config replacement failed", {"expectedGeneration", generation},
+                {"status", TResult::EStatus_Name(status)});
+        }
+    });
+    TActivationContext::Schedule(delay, new IEventHandle(DistributedConfigKeeperId, SelfId(), ev.release(), 0, cookie));
 }
 
 void TNodeWarden::Handle(TEvNodeConfigInvokeOnRootResult::TPtr ev) {

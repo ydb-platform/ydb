@@ -33,18 +33,6 @@ def run_cli(args, input_data=None, allow_nonzero=False):
     return res
 
 
-def add_ballot(record, accepted):
-    record.PromisedBallot.Round = 7
-    record.PromisedBallot.RootId.RawX1 = 1
-    record.PromisedBallot.RootId.RawX2 = 1 << 32
-    if accepted:
-        proposed = record.ProposedStorageConfig
-        proposed.Generation = record.CommittedStorageConfig.Generation + 1
-        proposed.PrevConfig.CopyFrom(record.CommittedStorageConfig)
-        proposed.Fingerprint = hashlib.sha1(proposed.SerializeToString()).digest()
-        record.AcceptedBallot.CopyFrom(record.PromisedBallot)
-
-
 @pytest.mark.parametrize("accepted", [False, True], ids=["promise", "accept"])
 def test_ballot_metadata_round_trip(tmp_path, accepted):
     disk = tmp_path / "pdisk"
@@ -54,7 +42,15 @@ def test_ballot_metadata_round_trip(tmp_path, accepted):
     base = record.CommittedStorageConfig
     base.Generation = 41
     base.Fingerprint = hashlib.sha1(base.SerializeToString()).digest()
-    add_ballot(record, accepted)
+    record.PromisedBallot.Round = 7
+    record.PromisedBallot.RootId.RawX1 = 1
+    record.PromisedBallot.RootId.RawX2 = 1 << 32
+    if accepted:
+        proposed = record.ProposedStorageConfig
+        proposed.Generation = 42
+        proposed.PrevConfig.CopyFrom(base)
+        proposed.Fingerprint = hashlib.sha1(proposed.SerializeToString()).digest()
+        record.AcceptedBallot.CopyFrom(record.PromisedBallot)
 
     src = tmp_path / "metadata.pb.txt"
     metadata = ["admin", "blobstorage", "disk", "metadata"]
@@ -94,96 +90,6 @@ def test_ballot_metadata_round_trip(tmp_path, accepted):
         assert result.returncode != 0, modifier
         assert "with an accepted ballot" in result.stderr, result.stderr
         assert read_record() == record, modifier
-
-
-@pytest.mark.parametrize("ballot", ["spare", "promise", "accept"])
-def test_voting_metadata_repair(tmp_path, ballot):
-    disk = tmp_path / "pdisk"
-    with disk.open("wb") as f:
-        f.truncate(64 << 20)
-    src = tmp_path / "metadata.json"
-    metadata = ["admin", "blobstorage", "disk", "metadata"]
-    write = [*metadata, "write", str(disk), "--from-json", str(src)]
-
-    def read_record():
-        result = run_cli([*metadata, "read", str(disk), "--json"])
-        return json_format.Parse(result.stdout, TPDiskMetadataRecord())
-
-    record = TPDiskMetadataRecord()
-    base = record.CommittedStorageConfig
-    base.Generation = 41
-    base.SelfAssemblyUUID = "cluster"
-    base.SelfManagementConfig.Enabled = True
-    base.SelfManagementConfig.EnableDistconfCommitBarrier = True
-    base.AllNodes.add(NodeId=1, Host="localhost", Port=19001)
-    storage = base.BlobStorageConfig
-    storage.DefineBox.Host.add(HostConfigId=1, EnforcedNodeId=1)
-    storage.DefineHostConfig.add(HostConfigId=1).Rot.append("/disk")
-    ss = storage.ServiceSet
-    ss.PDisks.add(NodeID=1, PDiskID=1, PDiskGuid=1, Path="/disk", PDiskCategory=0)
-    group = ss.Groups.add(GroupID=0, GroupGeneration=1, ErasureSpecies=0)
-    loc = group.Rings.add().FailDomains.add().VDiskLocations.add(NodeID=1, PDiskID=1, VDiskSlotID=1, PDiskGuid=1)
-    vdisk = ss.VDisks.add(VDiskLocation=loc)
-    vdisk.VDiskID.GroupID = 0
-    vdisk.VDiskID.GroupGeneration = 1
-    base.Fingerprint = hashlib.sha1(base.SerializeToString()).digest()
-    if ballot != "spare":
-        add_ballot(record, ballot == "accept")
-
-    if ballot == "spare":
-        base.Generation += 1
-        src.write_text(json_format.MessageToJson(record))
-        assert run_cli(write, allow_nonzero=True).returncode != 0
-        assert read_record() == TPDiskMetadataRecord()
-        base.Generation -= 1
-    src.write_text(json_format.MessageToJson(record))
-    run_cli(write)
-    run_cli(write)
-    assert read_record() == record
-    edited = TPDiskMetadataRecord(CommittedStorageConfig=base)
-    edited.CommittedStorageConfig.Generation += 1
-    src.write_text(json_format.MessageToJson(edited))
-    if ballot == "accept":
-        result = run_cli(write, allow_nonzero=True)
-        assert result.returncode != 0 and "accepted ballot" in result.stderr, result.stderr
-        assert read_record() == record
-        return
-
-    if ballot == "spare":
-        for field in ("ConfigComposite", "SchemeBoardConfig"):
-            if field == "ConfigComposite":
-                edited.CommittedStorageConfig.ConfigComposite = b""
-            else:
-                edited.CommittedStorageConfig.SchemeBoardConfig.SetInParent()
-            src.write_text(json_format.MessageToJson(edited))
-            assert run_cli(write, allow_nonzero=True).returncode != 0
-            edited.CommittedStorageConfig.ClearField(field)
-        src.write_text(json_format.MessageToJson(edited))
-        config = tmp_path / "replacement.yaml"
-        config.write_text(yaml.safe_dump({"metadata": {"kind": "MainConfig", "version": 1}, "config": {}}))
-        missing_cluster = run_cli([*write, "--committed-yaml", str(config)], allow_nonzero=True)
-        assert missing_cluster.returncode != 0 and "Missing cluster" in missing_cluster.stderr, missing_cluster.stderr
-        assert read_record() == record
-        config.write_text(yaml.safe_dump({"metadata": {"kind": "MainConfig", "cluster": ""}, "config": {}}))
-        assert run_cli([*write, "--committed-yaml", str(config)], allow_nonzero=True).returncode != 0
-        config.write_text(yaml.safe_dump({"metadata": {"kind": "MainConfig", "version": 1, "cluster": ""}, "config": {}}))
-        run_cli([*write, "--committed-yaml", str(config)])
-    else:
-        run_cli(write)
-    staged = read_record()
-    repair = staged.RepairConfig
-    assert repair.Generation == 42 and bool(repair.ConfigComposite) == (ballot == "spare")
-    assert repair.PrevConfig.Generation == 41 and repair.PrevConfig.Fingerprint == base.Fingerprint
-    record.RepairConfig.CopyFrom(repair)
-    assert staged == record
-    edited.CommittedStorageConfig.Fingerprint = b"stale"
-    src.write_text(json_format.MessageToJson(edited))
-    assert run_cli(write, allow_nonzero=True).returncode != 0
-    src.write_text("{}")
-    assert run_cli(write, allow_nonzero=True).returncode != 0
-    assert read_record() == staged
-    run_cli([*metadata, "clean", str(disk)])
-    assert read_record() == TPDiskMetadataRecord()
 
 
 class TestPDiskMetadata(object):

@@ -284,8 +284,7 @@ namespace NKikimr::NStorage {
             std::vector<TString> drives;
             EnumerateConfigDrives(config, SelfId().NodeId(), [&](auto& /*node*/, auto& drive) {
                 const TString& path = drive.GetPath();
-                auto& m = MetadataByPath[path];
-                if (!m.HasCommittedStorageConfig()) {
+                if (NKikimrBlobStorage::TPDiskMetadataRecord& m = MetadataByPath[path]; !m.HasCommittedStorageConfig()) {
                     m.MutableCommittedStorageConfig()->CopyFrom(config);
                 } else if (const auto& committed = m.GetCommittedStorageConfig(); committed.GetGeneration() < config.GetGeneration()) {
                     if (HasConfigBallot(m) && !IsVotingConfig(committed) && IsVotingConfig(config)) {
@@ -307,7 +306,6 @@ namespace NKikimr::NStorage {
                 } else {
                     return;
                 }
-                m.ClearRepairConfig();
                 drives.push_back(path);
             });
             if (!drives.empty()) {

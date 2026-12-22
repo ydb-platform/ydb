@@ -94,6 +94,9 @@ namespace NKikimr::NStorage {
         if (op && op->Command.GetQueryConfig().GetRequireFresh()) {
             return true;
         }
+        if (op && op->Command.GetReplaceStorageConfig().GetForce() && op->Command.GetReplaceStorageConfig().GetDryRun()) {
+            return false;
+        }
         if (Self->HasPreparedBallot()) {
             return false;
         }
@@ -389,18 +392,6 @@ namespace NKikimr::NStorage {
 
                     case TQuery::kUpdateConfig:
                         return UpdateConfig(op.Command.MutableUpdateConfig());
-
-                    case TQuery::kRepairConfig: {
-                        const auto& repair = op.Command.GetRepairConfig().GetConfig();
-                        if (!Self->UsesConfigBallot(*Self->StorageConfig)
-                                || TStorageConfigMeta(repair.GetPrevConfig()) != TStorageConfigMeta(*Self->StorageConfig)) {
-                            throw TExRace() << "The configuration to repair is no longer current";
-                        }
-                        if (auto error = ValidateConfigRepair(*Self->StorageConfig, repair)) {
-                            throw TExError() << *error;
-                        }
-                        return UpdateConfig(op.Command.MutableRepairConfig());
-                    }
 
                     case TQuery::kQueryConfig:
                         return QueryConfig(op.Command.GetQueryConfig());
@@ -974,11 +965,11 @@ namespace NKikimr::NStorage {
 
     void TInvokeRequestHandlerActor::WaitOutPileLeases(TMonotonic until, std::function<void()> callback) {
         // nothing has been proposed yet, so the failover queued meanwhile interrupts the wait (see HandleFailoverQueued)
-        if (Self->QueuedFailover(SelfId()) == TInvokeOperation::EKind::BridgeFailover) {
+        if (Self->QueuedHigherPriorityOperation(SelfId()) == TInvokeOperation::EKind::BridgeFailover) {
             throw TExRace() << "Waiting out pile leases interrupted by bridge failover";
         }
         OnLeasesRetired = [this, callback = std::move(callback)] {
-            if (Self->QueuedFailover(SelfId()) == TInvokeOperation::EKind::BridgeFailover) {
+            if (Self->QueuedHigherPriorityOperation(SelfId()) == TInvokeOperation::EKind::BridgeFailover) {
                 // the end of the wait may come before the notification of the failover queued meanwhile
                 throw TExRace() << "Waiting out pile leases interrupted by bridge failover";
             }
@@ -1473,10 +1464,19 @@ namespace NKikimr::NStorage {
             ev->Release().Release(), IEventHandle::FlagSubscribeOnSession));
     }
 
+    bool TInvokeRequestHandlerActor::MatchesVotingBase(const TQuery::TReplaceStorageConfig& request) const {
+        return Self->SelfManagementEnabled && Self->StorageConfig && Self->UsesConfigBallot(*Self->StorageConfig)
+            && (!request.HasExpectedBase() || TStorageConfigMeta(request.GetExpectedBase()) == TStorageConfigMeta(*Self->StorageConfig));
+    }
+
     TDistributedConfigKeeper::TInvokeOperation::EKind TInvokeRequestHandlerActor::ClassifyForQueue() {
         using EKind = TInvokeOperation::EKind;
         if (const auto* op = std::get_if<TInvokeExternalOperation>(&Query)) {
             if (op->Command.HasReplaceStorageConfig()) {
+                const auto& request = op->Command.GetReplaceStorageConfig();
+                if (request.GetForce() && !request.GetDryRun() && MatchesVotingBase(request)) {
+                    return EKind::ForcedReplace;
+                }
                 return EKind::ConfigUpdate;
             }
             if (op->Command.HasChangeDataCenterState() && CanPrioritizeDataCenterChange(op->Command.GetChangeDataCenterState())) {
@@ -1542,14 +1542,14 @@ namespace NKikimr::NStorage {
         TInvokeOperation operation{actorId, handler->ClassifyForQueue()};
         const bool start = !deferExecution && queue.empty();
         auto pos = queue.end();
-        if (operation.IsFailover() && !queue.empty()) {
+        if (operation.Priority() != TInvokeOperation::EPriority::Regular && !queue.empty()) {
             pos = std::find_if(deferExecution ? queue.begin() : std::next(queue.begin()), queue.end(),
-                [](const TInvokeOperation& item) { return !item.IsFailover(); });
+                [&](const TInvokeOperation& item) { return item.Priority() < operation.Priority(); });
         }
         queue.insert(pos, operation);
         if (start) {
             TActivationContext::Send(new IEventHandle(TEvPrivate::EvExecuteQuery, 0, actorId, {}, nullptr, 0));
-        } else if (!deferExecution && QueuedFailover(queue.front().ActorId) && queue[1].ActorId == actorId) {
+        } else if (!deferExecution && QueuedHigherPriorityOperation(queue.front().ActorId) && queue[1].ActorId == actorId) {
             if (CurrentProposition && ShouldYieldToBridgeFailover(queue.front().ActorId)) {
                 const auto& command = std::get<TInvokeExternalOperation>(handler->Query).Command.GetSwitchBridgeClusterState();
                 ExpireScatterTask(CurrentProposition->ScatterCookie, false, &command.GetNewClusterState());

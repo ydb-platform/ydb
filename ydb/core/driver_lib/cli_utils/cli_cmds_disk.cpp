@@ -436,8 +436,7 @@ public:
 class TClientCommandDiskMetadataWrite : public TClientCommand {
 public:
     TClientCommandDiskMetadataWrite()
-        : TClientCommand("write", {}, "Write PDisk metadata from proto or JSON. With configuration voting enabled, "
-            "increment CommittedStorageConfig.Generation by one and keep its Fingerprint to request a repair on restart")
+        : TClientCommand("write", {}, "Write PDisk metadata from proto or JSON")
     {}
 
     TString Path;
@@ -531,8 +530,7 @@ public:
                 Cerr << "Failed to read " << label << " YAML file '" << path << "': " << ex.what() << Endl;
                 return false;
             }
-            const auto fetched = NStorage::IsVotingConfig(*cfg) ? std::nullopt : std::optional<TString>("");
-            if (auto err = NStorage::TDistributedConfigKeeper::UpdateConfigComposite(*cfg, yaml, fetched)) {
+            if (auto err = NStorage::TDistributedConfigKeeper::UpdateConfigComposite(*cfg, yaml, TString(""))) {
                 Cerr << "Failed to pack " << label << " YAML: " << *err << Endl;
                 return false;
             }
@@ -611,7 +609,8 @@ public:
 
     int Run(TConfig& /*config*/) override {
         try {
-            CleanPDiskMetadata(Path, MainKey);
+            const NKikimrBlobStorage::TPDiskMetadataRecord emptyRecord;
+            WritePDiskMetadata(Path, emptyRecord, MainKey);
             Cout << "PDisk metadata cleaned: " << Path << Endl;
             return EXIT_SUCCESS;
         } catch (const yexception& ex) {

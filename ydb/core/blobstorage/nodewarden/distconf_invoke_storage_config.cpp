@@ -344,7 +344,13 @@ namespace NKikimr::NStorage {
     }
 
     void TInvokeRequestHandlerActor::ReplaceStorageConfig(const TQuery::TReplaceStorageConfig& request) {
+        if (request.HasExpectedBase() && !Self->Scepter) {
+            throw TExRace() << "No working root to check the expected voting configuration";
+        }
         RunCommonChecks();
+        if (request.HasExpectedBase() && !MatchesVotingBase(request)) {
+            throw TExError() << "The expected voting configuration is no longer current";
+        }
         if (ConfigAwaitingCommit && TStorageConfigMeta(*ConfigAwaitingCommit) != TStorageConfigMeta(*Self->StorageConfig)) {
             throw TExRace() << "Configuration changed while confirming the repeated Replace";
         }
@@ -442,6 +448,10 @@ namespace NKikimr::NStorage {
         // make it proposed one
         ProposedStorageConfig = std::move(config);
 
+        if (request.GetForce() && MatchesVotingBase(request) && IsVotingConfig(ProposedStorageConfig)) {
+            return ReplaceStorageConfigResume(NextMainYamlVersion(), /*enablingDistconf=*/false, /*force=*/true);
+        }
+
         auto proceed = [this] {
             // check if we are enabling distconf by this operation and handle it accordingly
             if (!Self->SelfManagementEnabled && ProposedStorageConfig.GetSelfManagementConfig().GetEnabled()) {
@@ -500,6 +510,10 @@ namespace NKikimr::NStorage {
         }
     }
 
+    ui64 TInvokeRequestHandlerActor::NextMainYamlVersion() const {
+        return Self->MainConfigYamlVersion ? *Self->MainConfigYamlVersion + 1 : 0;
+    }
+
     void TInvokeRequestHandlerActor::ValidateReplaceStorageConfig(ui64 expectedMainYamlVersion) {
         if (MainYamlVersion != expectedMainYamlVersion) {
             throw TExError() << "Main config version must be increasing by one"
@@ -514,7 +528,7 @@ namespace NKikimr::NStorage {
         }
     }
 
-    void TInvokeRequestHandlerActor::ReplaceStorageConfigResume(ui64 expectedMainYamlVersion, bool enablingDistconf) {
+    void TInvokeRequestHandlerActor::ReplaceStorageConfigResume(ui64 expectedMainYamlVersion, bool enablingDistconf, bool force) {
         ValidateReplaceStorageConfig(expectedMainYamlVersion);
 
         auto *op = std::get_if<TInvokeExternalOperation>(&Query);
@@ -525,7 +539,7 @@ namespace NKikimr::NStorage {
         }
 
         EnablingDistconf = enablingDistconf;
-        if (request.GetSkipConsoleValidation()) {
+        if (force || request.GetSkipConsoleValidation()) {
             ReplaceStorageConfigExecute();
         } else if (!Self->EnqueueConsoleConfigValidation(SelfId(), enablingDistconf, NewYaml, request.GetAllowUnknownFields())) {
             throw TExRace() << "Console pipe is not available";
@@ -739,19 +753,22 @@ namespace NKikimr::NStorage {
 
     void TInvokeRequestHandlerActor::HandleFailoverQueued() const {
         using EKind = TInvokeOperation::EKind;
-        std::optional<EKind> failover = Self->QueuedFailover(SelfId());
-        if (!failover) {
+        const auto next = Self->QueuedHigherPriorityOperation(SelfId());
+        if (!next) {
             return;
         }
-        if (OnLeasesRetired && failover == EKind::BridgeFailover) {
+        if (OnLeasesRetired && next == EKind::BridgeFailover) {
             // the operation of any kind waiting out pile leases has proposed nothing, and the failover has to wait too
             throw TExRace() << "Waiting out pile leases interrupted by bridge failover";
         }
         if (WaitingForConfigValidation && ControllerOp == EControllerOp::OTHER) {
-            const char *kind = failover == EKind::BridgeFailover ? "bridge" : "data center";
+            if (next == EKind::ForcedReplace) {
+                throw TExRace() << "Config validation interrupted by forced Replace";
+            }
+            const char *kind = next == EKind::BridgeFailover ? "bridge" : "data center";
             throw TExRace() << "Config validation interrupted by " << kind << " failover";
         }
-        if (WaitingForReassignInputs && failover == EKind::DataCenterFailover) {
+        if (WaitingForReassignInputs && next == EKind::DataCenterFailover) {
             throw TExRace() << "Disk reassignment interrupted by data center failover";
         }
     }
@@ -871,7 +888,7 @@ namespace NKikimr::NStorage {
                 break;
 
             case EControllerOp::DISABLE_DISTCONF:
-                ValidateReplaceStorageConfig(Self->MainConfigYamlVersion ? *Self->MainConfigYamlVersion + 1 : 0);
+                ValidateReplaceStorageConfig(NextMainYamlVersion());
                 record.SetOperation(NKikimrBlobStorage::TEvControllerDistconfRequest::DisableDistconf);
                 record.SetDryRun(IsDryRun);
                 record.SetPeerName(replaceStorageConfig.GetPeerName());
@@ -932,10 +949,7 @@ namespace NKikimr::NStorage {
 
             case EControllerOp::DISABLE_DISTCONF:
             case EControllerOp::OTHER: {
-                const ui64 expectedMainYamlVersion = Self->MainConfigYamlVersion
-                    ? *Self->MainConfigYamlVersion + 1
-                    : 0;
-                ReplaceStorageConfigResume(expectedMainYamlVersion, false);
+                ReplaceStorageConfigResume(NextMainYamlVersion(), false);
                 ProposedStorageConfig.ClearConfigComposite();
                 break;
             }

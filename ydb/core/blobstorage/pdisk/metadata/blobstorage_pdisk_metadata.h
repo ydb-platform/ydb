@@ -11,11 +11,9 @@ namespace NPDisk {
 // reads metadata from PDisk (if available); returns std::nullopt when the PDisk has no metadata
 std::optional<NKikimrBlobStorage::TPDiskMetadataRecord> ReadPDiskMetadata(const TString& path, const TMainKey& mainKey);
 
-// On a voting disk, an edit of the next generation stages a repair for the root.
+// writes metadata record to PDisk (throws on error)
 void WritePDiskMetadata(const TString& path, const NKikimrBlobStorage::TPDiskMetadataRecord& record, const TMainKey& mainKey,
     bool committedConfigModified = false);
-
-void CleanPDiskMetadata(const TString& path, const TMainKey& mainKey);
 
 } // NPDisk
 } // NKikimr

@@ -1255,7 +1255,8 @@ void TImmediateControlBoardInitializer::InitializeServices(NActors::TActorSystem
 
 TBSNodeWardenInitializer::TBSNodeWardenInitializer(const TKikimrRunConfig& runConfig)
     : IKikimrServicesInitializer(runConfig)
-    , BridgeFailoverOnStartup(runConfig.BridgeFailoverOnStartup) {
+    , BridgeFailoverOnStartup(runConfig.BridgeFailoverOnStartup)
+    , ReplaceConfigOnStartup(runConfig.ReplaceConfigOnStartup) {
 }
 
 void TBSNodeWardenInitializer::InitializeServices(NActors::TActorSystemSetup* setup,
@@ -1263,6 +1264,7 @@ void TBSNodeWardenInitializer::InitializeServices(NActors::TActorSystemSetup* se
     setup->RegisterSubSystem<IPDiskSubsystem>(CreatePDiskSubsystem());
     TIntrusivePtr<TNodeWardenConfig> nodeWardenConfig(new TNodeWardenConfig());
     nodeWardenConfig->BridgeFailoverOnStartup = BridgeFailoverOnStartup;
+    nodeWardenConfig->ReplaceConfigOnStartup = ReplaceConfigOnStartup;
     const auto& selfHealConfig = Config.GetCmsConfig().GetSentinelConfig().GetStateStorageSelfHealConfig();
     if (const ui32 timeout = selfHealConfig.GetSelfHealStateRequestTimeout()) {
         nodeWardenConfig->SelfHealStateRequestTimeout = TDuration::MicroSeconds(timeout);

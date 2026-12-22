@@ -353,7 +353,7 @@ The status (severity) of the current issue `issue_log.status`:
 
 **Description:** These issues depend solely on the underlying `SYSTEM_TABLET` layer.
 
-#### Some nodes are restarting too often
+#### Some nodes are reconnecting too often
 
 **Description:** These issues depend solely on the underlying `NODE_UPTIME` layer.
 
@@ -431,17 +431,19 @@ The number of cores is calculated by dividing the quota by the period $(quota / 
 
 ### NODE_UPTIME
 
-#### The number of node restarts has increased
+A node can reconnect after a process restart or after a loss of connectivity while the process keeps running. These messages do not by themselves confirm a process restart.
 
-**Description:** The number of node restarts has exceeded the threshold. By default, this is set to 10 restarts per hour.
+#### Frequent node reconnections
 
-**Actions:** Check the logs to determine the reasons for the process restarts.
+**Description:** The number of recorded reconnections for a node has reached the `YELLOW` threshold. By default, this is 10 reconnections within the last hour.
 
-#### Node is restarting too often
+**Actions:** Use `issue_log.location` to identify the node. Check its uptime and logs for process restarts, connection losses, and network errors around the time of the issue. If there was no restart, investigate connectivity between cluster nodes; [Interconnect Overview](../ydb-ui/interconnect-overview.md) shows connection availability and the last recorded error.
 
-**Description:** The number of node restarts has exceeded the threshold. By default, this is set to 30 restarts per hour.
+#### Node is reconnecting too often
 
-**Actions:** Check the logs to determine the reasons for the process restarts.
+**Description:** The number of recorded reconnections for a node has reached the `ORANGE` threshold. By default, this is 30 reconnections within the last hour.
+
+**Actions:** Use `issue_log.location` to identify the node. Check its uptime and logs for process restarts, connection losses, and network errors around the time of the issue. If there was no restart, investigate connectivity between cluster nodes; [Interconnect Overview](../ydb-ui/interconnect-overview.md) shows connection availability and the last recorded error.
 
 ### NODES_TIME_DIFFERENCE
 

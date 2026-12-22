@@ -133,33 +133,33 @@ public:
             0,   // StartingMessageTimestamp;
             "QueryId");
         event->Record.MutableTransportMeta()->SetSeqNo(1);
-        Runtime.Send(IEventHandle::Create(RowDispatcher, readActorId, event, 0, generation));
+        Runtime.Send(new IEventHandle(RowDispatcher, readActorId, event, 0, generation));
     }
 
     void MockStopSession(const NYql::NPq::NProto::TDqPqTopicSource& source, TActorId readActorId) {
         auto event = std::make_unique<NFq::TEvRowDispatcher::TEvStopSession>();
         event->Record.MutableSource()->CopyFrom(source);
         event->Record.MutableTransportMeta()->SetSeqNo(1);
-        Runtime.Send(IEventHandle::Create(RowDispatcher, readActorId, event.release(), 0, 1));
+        Runtime.Send(new IEventHandle(RowDispatcher, readActorId, event.release(), 0, 1));
     }
 
     void MockNoSession(TActorId readActorId, ui64 generation) {
         auto event = std::make_unique<NFq::TEvRowDispatcher::TEvNoSession>();
-        Runtime.Send(IEventHandle::Create(RowDispatcher, readActorId, event.release(), 0, generation));
+        Runtime.Send(new IEventHandle(RowDispatcher, readActorId, event.release(), 0, generation));
     }
 
     void MockNewDataArrived(ui64 partitionId, TActorId topicSessionId, TActorId readActorId, ui64 generation = 1) {
         auto event = std::make_unique<NFq::TEvRowDispatcher::TEvNewDataArrived>();
         event->Record.SetPartitionId(partitionId);
         event->ReadActorId = readActorId;
-        Runtime.Send(IEventHandle::Create(RowDispatcher, topicSessionId, event.release(), 0, generation));
+        Runtime.Send(new IEventHandle(RowDispatcher, topicSessionId, event.release(), 0, generation));
     }
 
     void MockMessageBatch(ui64 partitionId, TActorId topicSessionId, TActorId readActorId, ui64 generation) {
         auto event = std::make_unique<NFq::TEvRowDispatcher::TEvMessageBatch>();
         event->Record.SetPartitionId(partitionId);
         event->ReadActorId = readActorId;
-        Runtime.Send(IEventHandle::Create(RowDispatcher, topicSessionId, event.release(), 0, generation));
+        Runtime.Send(new IEventHandle(RowDispatcher, topicSessionId, event.release(), 0, generation));
     }
 
     void MockSessionError(TActorId topicSessionId, TActorId readActorId, ui32 partitionId, bool isFatalError = false, ui64 generation = 1) {
@@ -167,25 +167,25 @@ public:
         event->ReadActorId = readActorId;
         event->IsFatalError = isFatalError;
         event->Record.SetPartitionId(partitionId);
-        Runtime.Send(IEventHandle::Create(RowDispatcher, topicSessionId, event.release(), 0, generation));
+        Runtime.Send(new IEventHandle(RowDispatcher, topicSessionId, event.release(), 0, generation));
     }
 
     void MockHeartbeat(ui64 partitionId, TActorId readActorId, ui64 generation) {
         auto event = std::make_unique<NFq::TEvRowDispatcher::TEvHeartbeat>();
         event->Record.SetPartitionId(partitionId);
-        Runtime.Send(IEventHandle::Create(RowDispatcher, readActorId, event.release(), 0, generation));
+        Runtime.Send(new IEventHandle(RowDispatcher, readActorId, event.release(), 0, generation));
     }
 
     void MockGetNextBatch(ui64 partitionId, TActorId readActorId, ui64 generation, ui64 seqNo = 2) {
         auto event = std::make_unique<NFq::TEvRowDispatcher::TEvGetNextBatch>();
         event->Record.SetPartitionId(partitionId);
         event->Record.MutableTransportMeta()->SetSeqNo(seqNo);
-        Runtime.Send(IEventHandle::Create(RowDispatcher, readActorId, event.release(), 0, generation));
+        Runtime.Send(new IEventHandle(RowDispatcher, readActorId, event.release(), 0, generation));
     }
 
     void MockUndelivered(TActorId readActorId, ui64 generation) {
         auto event = std::make_unique<NActors::TEvents::TEvUndelivered>(0, NActors::TEvents::TEvUndelivered::ReasonActorUnknown);
-        Runtime.Send(IEventHandle::Create(RowDispatcher, readActorId, event.release(), 0, generation));
+        Runtime.Send(new IEventHandle(RowDispatcher, readActorId, event.release(), 0, generation));
     }
 
     void ExpectStartSession(NActors::TActorId actorId, ui64 expectedGeneration = 1) {
@@ -379,7 +379,7 @@ Y_UNIT_TEST_SUITE(RowDispatcherTests) {
                 children.insert(ev->Recipient);
             }
         });
-        Runtime.Send(IEventHandle::Create(RowDispatcher, EdgeActor, new NActors::TEvents::TEvPoison()));
+        Runtime.Send(new IEventHandle(RowDispatcher, EdgeActor, new NActors::TEvents::TEvPoison()));
         ExpectPoisonPill(firstSession);
         ExpectPoisonPill(secondSession);
         Runtime.WaitFor("row dispatcher children stopped", [&] {
@@ -389,7 +389,7 @@ Y_UNIT_TEST_SUITE(RowDispatcherTests) {
 
         children.insert(RowDispatcher);
         for (const auto& actorId : children) {
-            Runtime.Send(IEventHandle::Create(actorId, EdgeActor, new NActors::TEvents::TEvPing(), IEventHandle::FlagTrackDelivery));
+            Runtime.Send(new IEventHandle(actorId, EdgeActor, new NActors::TEvents::TEvPing(), IEventHandle::FlagTrackDelivery));
             auto ev = Runtime.GrabEdgeEvent<NActors::TEvents::TEvUndelivered>(EdgeActor);
             UNIT_ASSERT_VALUES_EQUAL(ev->Sender, actorId);
             UNIT_ASSERT_VALUES_EQUAL(ev->Get()->Reason, NActors::TEvents::TEvUndelivered::ReasonActorUnknown);

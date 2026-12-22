@@ -60,7 +60,7 @@ public:
         if (ev->GetTypeRewrite() == TEvKqp::TEvQueryRequest::EventType) {
             const auto& request = *ev->Get<TEvKqp::TEvQueryRequest>();
             if (request.GetQuery().Contains("DECLARE $key") && request.GetQuery().Contains(TStringBuilder() << '`' << TablePath << '`')) {
-                auto response = THolder<TEvKqp::TEvQueryResponse>(NActors::NewEvent<TEvKqp::TEvQueryResponse>(MakeIntrusive<NActors::TProtoArenaHolder>()));
+                auto response = MakeHolder<TEvKqp::TEvQueryResponse>(MakeIntrusive<NActors::TProtoArenaHolder>());
                 if (Handler(request, *response)) {
                     Send(ev->Sender, response.Release(), 0, ev->Cookie);
                     return;
@@ -183,7 +183,7 @@ private:
             }
             const auto [recipient, cookie] = Replies.at(ev->Cookie);
             Replies.erase(ev->Cookie);
-            auto reply = THolder<IEventHandle>(IEventHandle::Create(recipient, ev->Sender, ev->ReleaseBase().Release(), 0, cookie));
+            auto reply = MakeHolder<IEventHandle>(recipient, ev->Sender, ev->ReleaseBase().Release(), 0, cookie);
             if (BlockCommit) {
                 PendingCommit.emplace_back(std::move(reply));
             } else {

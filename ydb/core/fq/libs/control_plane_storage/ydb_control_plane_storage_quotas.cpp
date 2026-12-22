@@ -101,9 +101,9 @@ void TYdbControlPlaneStorageActor::Handle(TEvQuotaService::TQuotaUsageRequest::T
                         analyticCount = quotaIt->second[FederatedQuery::QueryContent::QueryType::QueryContent_QueryType_ANALYTICS];
                         streamingCount = quotaIt->second[FederatedQuery::QueryContent::QueryType::QueryContent_QueryType_STREAMING];
                     }
-                    actorSystem->Send(NActors::IEventHandle::Create(ev->Sender, selfId,
+                    actorSystem->Send(new NActors::IEventHandle(ev->Sender, selfId,
                         new TEvQuotaService::TQuotaUsageResponse(SUBJECT_TYPE_CLOUD, it.first, QUOTA_ANALYTICS_COUNT_LIMIT, analyticCount)));
-                    actorSystem->Send(NActors::IEventHandle::Create(ev->Sender, selfId,
+                    actorSystem->Send(new NActors::IEventHandle(ev->Sender, selfId,
                         new TEvQuotaService::TQuotaUsageResponse(SUBJECT_TYPE_CLOUD, it.first, QUOTA_STREAMING_COUNT_LIMIT, streamingCount)));
                 }
                 quotas->Requests.clear();
@@ -117,9 +117,9 @@ void TYdbControlPlaneStorageActor::Handle(TEvQuotaService::TQuotaUsageRequest::T
             if (issues) {
                 for (auto& it : quotas->Requests) {
                     auto ev = it.second;
-                    actorSystem->Send(NActors::IEventHandle::Create(ev->Sender, selfId,
+                    actorSystem->Send(new NActors::IEventHandle(ev->Sender, selfId,
                         new TEvQuotaService::TQuotaUsageResponse(SUBJECT_TYPE_CLOUD, it.first, QUOTA_ANALYTICS_COUNT_LIMIT, *issues)));
-                    actorSystem->Send(NActors::IEventHandle::Create(ev->Sender, selfId,
+                    actorSystem->Send(new NActors::IEventHandle(ev->Sender, selfId,
                         new TEvQuotaService::TQuotaUsageResponse(SUBJECT_TYPE_CLOUD, it.first, QUOTA_STREAMING_COUNT_LIMIT, *issues)));
                 }
                 quotas->Requests.clear();

@@ -3360,8 +3360,8 @@ void CheckOffsetResolver(const TString& previousConsumer, const TString& targetC
         };
         runtime.DispatchEvents(options);
         // Repeated poison must not call PassAway twice during coroutine cancellation.
-        runtime.Send(NActors::IEventHandle::Create(resolver, owner, new NActors::TEvents::TEvPoison));
-        runtime.Send(NActors::IEventHandle::Create(resolver, owner, new NActors::TEvents::TEvPoison));
+        runtime.Send(new NActors::IEventHandle(resolver, owner, new NActors::TEvents::TEvPoison));
+        runtime.Send(new NActors::IEventHandle(resolver, owner, new NActors::TEvents::TEvPoison));
         runtime.Send(NActors::IEventHandle::Create(owner, owner, NActors::NewEvent<NActors::TEvents::TEvWakeup>()));
         runtime.GrabEdgeEvent<NActors::TEvents::TEvWakeup>(owner);
         provider->Pending.SetValue(NYql::TIssues{});   // Late callback after cancellation is harmless.

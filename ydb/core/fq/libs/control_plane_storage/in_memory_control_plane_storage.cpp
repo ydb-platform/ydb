@@ -929,8 +929,8 @@ private:
             {"logText", logText});
 
         TResult result = {};
-        NActors::TActivationContext::ActorSystem()->Send(IEventHandle::Create(ev->Sender, SelfId(),
-            NActors::NewEvent<TEvResult>(result), 0, ev->Cookie));
+        auto event = std::make_unique<TEvResult>(result);
+        NActors::TActivationContext::ActorSystem()->Send(new IEventHandle(ev->Sender, SelfId(), event.release(), 0, ev->Cookie));
     }
 
     template <typename TRequest, typename TResult, typename TEvResult, typename TAuditDetails>
@@ -941,8 +941,8 @@ private:
 
         TResult result = {};
         TAuditDetails auditDetails = {};
-        NActors::TActivationContext::ActorSystem()->Send(IEventHandle::Create(ev->Sender, SelfId(),
-            NActors::NewEvent<TEvResult>(result, auditDetails), 0, ev->Cookie));
+        auto event = std::make_unique<TEvResult>(result, auditDetails);
+        NActors::TActivationContext::ActorSystem()->Send(new IEventHandle(ev->Sender, SelfId(), event.release(), 0, ev->Cookie));
     }
 
 private:

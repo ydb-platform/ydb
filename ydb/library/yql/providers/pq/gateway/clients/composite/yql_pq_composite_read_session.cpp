@@ -124,7 +124,7 @@ class TDqPqReadBalancerActor final: public NActors::TActorWithExceptionHandler<T
         ~TValueReporter() {
             if (ActorSystem) {
                 LastValue.ClearAction();
-                ActorSystem->Send(IEventHandle::Create(
+                ActorSystem->Send(std::make_unique<IEventHandle>(
                     AggregatorActor, SelfId, new NDq::TPqInfoAggregationActorEvents::TEvUpdateCounter(LastValue)));
             }
         }
@@ -155,7 +155,7 @@ class TDqPqReadBalancerActor final: public NActors::TActorWithExceptionHandler<T
 
             Y_VALIDATE(ActorSystem, "ActorSystem is null");
             ActorSystem->Send(
-                IEventHandle::Create(AggregatorActor, SelfId, new NDq::TPqInfoAggregationActorEvents::TEvUpdateCounter(LastValue)));
+                std::make_unique<IEventHandle>(AggregatorActor, SelfId, new NDq::TPqInfoAggregationActorEvents::TEvUpdateCounter(LastValue)));
         }
 
         static TValueReporter ReadTimeValue(

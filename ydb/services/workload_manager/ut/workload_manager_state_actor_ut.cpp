@@ -88,7 +88,7 @@ struct TFixture {
     void SetResourcePoolsEnabled(bool enabled) {
         auto ev = std::make_unique<NConsole::TEvConsole::TEvConfigNotificationRequest>();
         ev->Record.MutableConfig()->MutableFeatureFlags()->SetEnableResourcePools(enabled);
-        Runtime.Send(IEventHandle::Create(StateActor, Sender, ev.release()));
+        Runtime.Send(new IEventHandle(StateActor, Sender, ev.release()));
         UNIT_ASSERT(Runtime.GrabEdgeEvent<NConsole::TEvConsole::TEvConfigNotificationResponse>(Sender, WAIT_TIMEOUT));
     }
 
@@ -97,7 +97,7 @@ struct TFixture {
         auto* featureFlags = ev->Record.MutableConfig()->MutableFeatureFlags();
         featureFlags->SetEnableResourcePools(true);
         featureFlags->SetEnableResourcePoolsOnServerless(enabled);
-        Runtime.Send(IEventHandle::Create(StateActor, Sender, ev.release()));
+        Runtime.Send(new IEventHandle(StateActor, Sender, ev.release()));
         UNIT_ASSERT(Runtime.GrabEdgeEvent<NConsole::TEvConsole::TEvConfigNotificationResponse>(Sender, WAIT_TIMEOUT));
     }
 
@@ -200,7 +200,7 @@ Y_UNIT_TEST_SUITE(WorkloadManagerStateActor) {
 
         UNIT_ASSERT(fx.TryCreateQueryClassifier(TEST_DB));
 
-        fx.Runtime.Send(IEventHandle::Create(fx.StateActor, fx.Sender, new TEvents::TEvPoison()));
+        fx.Runtime.Send(new IEventHandle(fx.StateActor, fx.Sender, new TEvents::TEvPoison()));
         UNIT_ASSERT(fx.Runtime.GrabEdgeEvent<NMetadata::NProvider::TEvUnsubscribeExternal>(fx.MetadataEdge, WAIT_TIMEOUT));
 
         UNIT_ASSERT(!fx.TryCreateQueryClassifier(TEST_DB));

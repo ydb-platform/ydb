@@ -1283,7 +1283,7 @@ Y_UNIT_TEST_SUITE(ResourcePoolClassifiersDdl) {
 
         auto* runtime = ydb->GetRuntime();
         const auto edgeActor = runtime->AllocateEdgeActor();
-        runtime->Send(IEventHandle::Create(MakeTxProxyID(), edgeActor, request.release()));
+        runtime->Send(new IEventHandle(MakeTxProxyID(), edgeActor, request.release()));
         runtime->GrabEdgeEvent<TEvTxUserProxy::TEvProposeTransactionStatus>(edgeActor, FUTURE_WAIT_TIMEOUT);
 
         IYdbSetup::WaitFor(FUTURE_WAIT_TIMEOUT, "pool drop", [ydb, poolId](TString& errorString) {

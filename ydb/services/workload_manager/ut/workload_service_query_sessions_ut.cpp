@@ -82,7 +82,7 @@ public:
 
     void HandleContinueRequest(NWorkloadManager::TEvContinueRequest::TPtr& ev) {
         senderId = ev->Sender;
-        Send(IEventHandle::Create(EdgeActorId, SelfId(), ev->Release().Release()));
+        Send(new IEventHandle(EdgeActorId, SelfId(), ev->Release().Release()));
         Become(&TSessionProxyActor::StateWait);
     }
 
@@ -95,7 +95,7 @@ public:
     }
 
     void HandleRelease(NWorkloadManager::TEvContinueRequest::TPtr& ev) {
-        Send(IEventHandle::Create(SessionActorId, senderId, ev->Release().Release()));
+        Send(new IEventHandle(SessionActorId, senderId, ev->Release().Release()));
     }
 
 private:
@@ -304,7 +304,7 @@ public:
 
     ~TQuerySessionTestFixture() {
         if (ProxyActorId && Ydb) {
-            Ydb->GetRuntime()->Send(IEventHandle::Create(ProxyActorId, TActorId(), new TEvents::TEvPoisonPill()));
+            Ydb->GetRuntime()->Send(new IEventHandle(ProxyActorId, TActorId(), new TEvents::TEvPoisonPill()));
         }
     }
 
@@ -350,7 +350,7 @@ Y_UNIT_TEST_SUITE(KqpWorkloadServiceQuerySessions) {
         TQuerySessionReader reader(f.GetYdb());
         reader.FetchAll(query);
 
-        runtime->Send(IEventHandle::Create(ev->Sender, edge, ev->Release().Release()));
+        runtime->Send(new IEventHandle(ev->Sender, edge, ev->Release().Release()));
 
         auto result = future.GetResult();
         TSampleQueries::TSelect42::CheckResult(result);
@@ -407,9 +407,9 @@ Y_UNIT_TEST_SUITE(KqpWorkloadServiceQuerySessions) {
         UNIT_ASSERT(!reader[0].WmEnterTime);
         UNIT_ASSERT(!reader[0].WmExitTime);
 
-        runtime.Send(IEventHandle::Create(evHanging->Sender, edgeHanging, evHanging->Release().Release()));
+        runtime.Send(new IEventHandle(evHanging->Sender, edgeHanging, evHanging->Release().Release()));
         auto evDelayed = runtime.GrabEdgeEvent<NWorkloadManager::TEvContinueRequest>(edgeDelayed);
-        runtime.Send(IEventHandle::Create(evDelayed->Sender, edgeDelayed, evDelayed->Release().Release()));
+        runtime.Send(new IEventHandle(evDelayed->Sender, edgeDelayed, evDelayed->Release().Release()));
 
         hangingRequest.GetResult();
         TSampleQueries::TSelect42::CheckResult(delayedRequest.GetResult());
@@ -455,7 +455,7 @@ Y_UNIT_TEST_SUITE(KqpWorkloadServiceQuerySessions) {
         UNIT_ASSERT_VALUES_EQUAL(reader[0].WmPoolId, NResourcePool::DEFAULT_POOL_ID);
         UNIT_ASSERT_VALUES_EQUAL(reader[0].WmClassifiedBy, "NONE");
 
-        runtime.Send(IEventHandle::Create(ev->Sender, edge, ev->Release().Release()));
+        runtime.Send(new IEventHandle(ev->Sender, edge, ev->Release().Release()));
         UNIT_ASSERT(future.GetValueSync().IsSuccess());
     }
 
@@ -493,7 +493,7 @@ Y_UNIT_TEST_SUITE(KqpWorkloadServiceQuerySessions) {
         UNIT_ASSERT_VALUES_EQUAL(reader[0].WmPoolId, "my_pool");
         UNIT_ASSERT_VALUES_EQUAL(reader[0].WmClassifiedBy, TString("CLASSIFIER: ") + classifierId);
 
-        runtime.Send(IEventHandle::Create(ev->Sender, edge, ev->Release().Release()));
+        runtime.Send(new IEventHandle(ev->Sender, edge, ev->Release().Release()));
         UNIT_ASSERT(future.GetValueSync().IsSuccess());
     }
 
@@ -598,7 +598,7 @@ Y_UNIT_TEST_SUITE(KqpWorkloadServiceQuerySessions) {
             UNIT_ASSERT_VALUES_EQUAL_C(event->Get()->Record.GetYdbStatus(), status, event->Get()->Record.DebugString());
         };
         auto release = [&](TEvContinueRequest::TPtr& event, TActorId edge) {
-            runtime.Send(IEventHandle::Create(event->Sender, edge, event->Release().Release()));
+            runtime.Send(new IEventHandle(event->Sender, edge, event->Release().Release()));
         };
 
         // Keep the only pool slot occupied until both observed requests queue.

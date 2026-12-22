@@ -225,7 +225,7 @@ public:
         } else {
             request = std::make_unique<TRequest>(coordinatorId, checkpointId, 100);
         }
-        GetRuntime()->Send(IEventHandle::Create(NYql::NDq::MakeCheckpointStorageID(), sender, request.release()));
+        GetRuntime()->Send(new IEventHandle(NYql::NDq::MakeCheckpointStorageID(), sender, request.release()));
 
         CheckCheckpointResponse<TResponse>(checkpointId, expectFailure);
     }

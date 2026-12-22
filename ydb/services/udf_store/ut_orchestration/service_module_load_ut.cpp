@@ -129,9 +129,9 @@ Y_UNIT_TEST_SUITE(TServiceModuleLoad) {
             return TTestActorRuntime::EEventAction::PROCESS;
         });
         using TResult = NMetadata::NRequest::TEvRequestResult<NMetadata::NRequest::TDialogYQLRequest>;
-        runtime.Send(IEventHandle::Create(loader, edge, new TResult(ArtifactRow(wasm.size(), object.size()))), 0, true);
-        runtime.Send(IEventHandle::Create(loader, edge, new TResult(Chunk(wasm))), 0, true);
-        runtime.Send(IEventHandle::Create(loader, edge, new TResult(Chunk(object))), 0, true);
+        runtime.Send(new IEventHandle(loader, edge, new TResult(ArtifactRow(wasm.size(), object.size()))), 0, true);
+        runtime.Send(new IEventHandle(loader, edge, new TResult(Chunk(wasm))), 0, true);
+        runtime.Send(new IEventHandle(loader, edge, new TResult(Chunk(object))), 0, true);
         auto response = runtime.GrabEdgeEventRethrow<TEvReadBodyResponse>(edge, TDuration::Seconds(10));
         UNIT_ASSERT(response);
         NWasm::GetWasmModuleCatalog().Unregister(TString(Name));

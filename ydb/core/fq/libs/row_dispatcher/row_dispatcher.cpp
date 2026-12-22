@@ -1002,7 +1002,7 @@ void TRowDispatcher::Handle(NFq::TEvRowDispatcher::TEvStartSession::TPtr& ev) {
 
         auto event = std::make_unique<NFq::TEvRowDispatcher::TEvStartSession>();
         event->Record.CopyFrom(ev->Get()->Record);
-        Send(IEventHandle::Create(sessionActorId, ev->Sender, event.release(), 0, consumerInfo->Generation));
+        Send(new IEventHandle(sessionActorId, ev->Sender, event.release(), 0, consumerInfo->Generation));
     }
     consumerInfo->EventsQueue.Send(new NFq::TEvRowDispatcher::TEvStartSessionAck(consumerInfo->Proto), consumerInfo->Generation);
     Metrics.ClientsCount->Set(Consumers.size());
@@ -1140,7 +1140,7 @@ void TRowDispatcher::DeleteConsumer(NActors::TActorId readActorId) {
     for (auto& [partitionId, partition] : consumer->Partitions) {
         auto event = std::make_unique<NFq::TEvRowDispatcher::TEvStopSession>();
         *event->Record.MutableSource() = consumer->SourceParams;
-        Send(IEventHandle::Create(partition.TopicSessionId, consumer->ReadActorId, event.release(), 0));
+        Send(new IEventHandle(partition.TopicSessionId, consumer->ReadActorId, event.release(), 0));
 
         TTopicSessionKey topicKey{ consumer->SourceParams.GetReadGroup(), consumer->SourceParams.GetEndpoint(),
             consumer->SourceParams.GetDatabase(), consumer->SourceParams.GetTopicPath(), partitionId };

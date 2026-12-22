@@ -147,15 +147,15 @@ protected:
                 {"name", name},
                 {"request", TrimForLogs(Request->Get()->Request.DebugString())},
                 {"ERROR", internalIssues.ToOneLineString()});
-            event = NActors::MakeEventUnique<TResponseEvent>(issues);
+            event = std::make_unique<TResponseEvent>(issues);
         } else {
             YDB_LOG_WARN_COMP(::NKikimrServices::YQ_CONTROL_PLANE_STORAGE, "SUCCESS",
                 {"name", name},
                 {"request", TrimForLogs(Request->Get()->Request.DebugString())});
             if constexpr (TResponseEvent::Auditable) {
-                event = NActors::MakeEventUnique<TResponseEvent>(result, auditDetails);
+                event = std::make_unique<TResponseEvent>(result, auditDetails);
             } else {
-                event = NActors::MakeEventUnique<TResponseEvent>(result);
+                event = std::make_unique<TResponseEvent>(result);
             }
         }
         SendResponseEventAndPassAway(std::move(event), !issues);

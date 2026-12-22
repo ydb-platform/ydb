@@ -55,7 +55,7 @@ public:
         Counters->InFly->Inc();
         Become(&TRetryActor::StateFunc);
         NActors::TActivationContext::Schedule(
-            Delay, NActors::IEventHandle::Create(Recipient, static_cast<const NActors::TActorId&>(SelfId()), CreateMessage()));
+            Delay, new NActors::IEventHandle(Recipient, static_cast<const NActors::TActorId&>(SelfId()), CreateMessage()));
     }
 
     STRICT_STFUNC(StateFunc,
@@ -68,7 +68,7 @@ public:
         if (delay) {
             Counters->Retry->Inc();
             NActors::TActivationContext::Schedule(
-                *delay, NActors::IEventHandle::Create(Recipient, static_cast<const NActors::TActorId&>(SelfId()), CreateMessage()));
+                *delay, new NActors::IEventHandle(Recipient, static_cast<const NActors::TActorId&>(SelfId()), CreateMessage()));
             return;
         }
         Counters->LatencyMs->Collect((TInstant::Now() - StartTime).MilliSeconds());

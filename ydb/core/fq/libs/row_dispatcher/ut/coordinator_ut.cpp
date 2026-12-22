@@ -80,7 +80,7 @@ public:
 
     void Ping(NActors::TActorId rowDispatcherId) {
         auto event = new NActors::TEvents::TEvPing();
-        Runtime.Send(NActors::IEventHandle::Create(Coordinator, rowDispatcherId, event));
+        Runtime.Send(new NActors::IEventHandle(Coordinator, rowDispatcherId, event));
 
         // TODO: GrabEdgeEvent is not working with events on other nodes ?!
         //auto eventHolder = Runtime.GrabEdgeEvent<NActors::TEvents::TEvPong>(rowDispatcherId, TDuration::Seconds(5));
@@ -91,7 +91,7 @@ public:
         const std::vector<ui64>& partitionId, const TVector<ui64>& nodeIds = {}) {
         auto event =
             new NFq::TEvRowDispatcher::TEvCoordinatorRequest(BuildPqTopicSourceSettings(endpoint, readGroup, topicName, nodeIds), partitionId);
-        Runtime.Send(NActors::IEventHandle::Create(Coordinator, readActorId, event));
+        Runtime.Send(new NActors::IEventHandle(Coordinator, readActorId, event));
     }
 
     NFq::NRowDispatcherProto::TEvGetAddressResponse ExpectResult(NActors::TActorId readActorId) {

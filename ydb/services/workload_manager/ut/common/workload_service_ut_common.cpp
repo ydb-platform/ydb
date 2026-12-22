@@ -106,7 +106,7 @@ public:
         if (!Settings_.HangUpDuringExecution_ || ExecutionContinued) {
             Send(ev->Sender, response.release());
         } else {
-            DelayedAckQueue.emplace(IEventHandle::Create(ev->Sender, SelfId(), response.release()));
+            DelayedAckQueue.emplace(new IEventHandle(ev->Sender, SelfId(), response.release()));
         }
     }
 
@@ -138,9 +138,9 @@ public:
 private:
     template <typename TEvent>
     void SendNotification() const {
-        Send(Owner, NActors::NewEvent<TEvent>());
+        Send(Owner, new TEvent());
         if (Settings_.InFlightCoordinatorActorId_) {
-            Send(*Settings_.InFlightCoordinatorActorId_, NActors::NewEvent<TEvent>());
+            Send(*Settings_.InFlightCoordinatorActorId_, new TEvent());
         }
     }
 

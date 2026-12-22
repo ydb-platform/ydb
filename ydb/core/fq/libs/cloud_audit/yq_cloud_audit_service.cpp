@@ -286,7 +286,7 @@ private:
                     {"statusMessage", status.Msg},
                     {"details", status.Details});
                 NActors::TActivationContext::Schedule(
-                    *delay, IEventHandle::Create(NKikimr::NFolderService::FolderServiceActorId(), Base::SelfId(), CreateRequest().release()));
+                    *delay, new IEventHandle(NKikimr::NFolderService::FolderServiceActorId(), Base::SelfId(), CreateRequest().release()));
                 return;
             }
             AuditServiceSensors->ReportCloudIdResolvedError();

@@ -215,7 +215,7 @@ struct TTestBootstrap: public TTestActorRuntime {
     }
 
     void MockNewCheckpointCoordinatorAckEvent(TActorId& sender) {
-        Send(IEventHandle::Create(CheckpointCoordinator, sender, new NYql::NDq::TEvDqCompute::TEvNewCheckpointCoordinatorAck()));
+        Send(new IEventHandle(CheckpointCoordinator, sender, new NYql::NDq::TEvDqCompute::TEvNewCheckpointCoordinatorAck()));
     }
 
     void MockCheckpointsMetadataResponse(NYql::TIssues issues = NYql::TIssues(), TVector<TCheckpointMetadata> checkpoints = {}) {
@@ -234,7 +234,7 @@ struct TTestBootstrap: public TTestActorRuntime {
         ev->Record.MutableCheckpoint()->SetId(checkpointId.SeqNo);
         ev->Record.SetStatus(NYql::NDqProto::TEvSaveTaskStateResult::OK);
         ev->Record.SetStateSizeBytes(100);
-        Send(IEventHandle::Create(CheckpointCoordinator, sender, ev.release()));
+        Send(new IEventHandle(CheckpointCoordinator, sender, ev.release()));
     }
 
     void MockNodeStateSaveFailedEvent(TCheckpointId& checkpointId, TActorId& sender) {
@@ -242,7 +242,7 @@ struct TTestBootstrap: public TTestActorRuntime {
         ev->Record.MutableCheckpoint()->SetGeneration(checkpointId.CoordinatorGeneration);
         ev->Record.MutableCheckpoint()->SetId(checkpointId.SeqNo);
         ev->Record.SetStatus(NYql::NDqProto::TEvSaveTaskStateResult::STORAGE_ERROR);
-        Send(IEventHandle::Create(CheckpointCoordinator, sender, ev.release()));
+        Send(new IEventHandle(CheckpointCoordinator, sender, ev.release()));
     }
 
     void MockSetCheckpointPendingCommitStatusResponse(TCheckpointId& checkpointId, NYql::TIssues issues = NYql::TIssues()) {
@@ -251,7 +251,7 @@ struct TTestBootstrap: public TTestActorRuntime {
     }
 
     void MockChangesCommittedEvent(TCheckpointId& checkpointId, TActorId& sender) {
-        Send(IEventHandle::Create(CheckpointCoordinator, sender,
+        Send(new IEventHandle(CheckpointCoordinator, sender,
             new NYql::NDq::TEvDqCompute::TEvStateCommitted(checkpointId.SeqNo, checkpointId.CoordinatorGeneration, ActorToTask[sender])));
     }
 
@@ -405,7 +405,7 @@ Y_UNIT_TEST_SUITE(TCheckpointCoordinatorTests) {
             UNIT_ASSERT(restore);
             UNIT_ASSERT_VALUES_EQUAL(restore->Get()->Record.GetCheckpoint().GetGeneration(), checkpointId.CoordinatorGeneration);
             UNIT_ASSERT_VALUES_EQUAL(restore->Get()->Record.GetCheckpoint().GetId(), checkpointId.SeqNo);
-            test.Send(IEventHandle::Create(test.CheckpointCoordinator, actor,
+            test.Send(new IEventHandle(test.CheckpointCoordinator, actor,
                 new NYql::NDq::TEvDqCompute::TEvRestoreFromCheckpointResult(restore->Get()->Record.GetCheckpoint(), test.ActorToTask.at(actor),
                     NYql::NDqProto::TEvRestoreFromCheckpointResult::OK, {})));
         }

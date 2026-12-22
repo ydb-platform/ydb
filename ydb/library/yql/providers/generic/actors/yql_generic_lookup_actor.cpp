@@ -502,7 +502,7 @@ private:
 
     static void SendError(NActors::TActorSystem* actorSystem, const NActors::TActorId& selfId, const NConnector::NApi::TError& error) {
         YQL_CLOG(ERROR, ProviderGeneric) << "ActorId=" << selfId << " Got GrpcError from Connector: " << error.Getmessage();
-        actorSystem->Send(selfId, NActors::NewEvent<TEvError>(std::move(error)));
+        actorSystem->Send(selfId, new TEvError(std::move(error)));
     }
 
     static void SendRetryOrError(

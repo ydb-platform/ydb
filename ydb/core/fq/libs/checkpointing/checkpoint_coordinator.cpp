@@ -925,7 +925,7 @@ void TCheckpointCoordinator::OnError(NYql::NDqProto::StatusIds::StatusCode statu
     NYql::TIssues issues;
     issues.AddIssue(std::move(issue));
     auto event = std::make_unique<NYql::NDq::TEvDq::TEvAbortExecution>(statusCode, issues);
-    TActivationContext::Send(IEventHandle::Create(ControlId, NActors::TActorId(), event.release()));
+    TActivationContext::Send(new IEventHandle(ControlId, NActors::TActorId(), event.release()));
 }
 
 void TCheckpointCoordinator::OnInternalError(const TString& message, const NYql::TIssues& subIssues) {

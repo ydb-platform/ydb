@@ -105,7 +105,7 @@ Y_UNIT_TEST_SUITE(LeaderElectionTests) {
             currentLeader = LeaderElection3;
         }
 
-        Runtime.Send(IEventHandle::Create(currentLeader, RowDispatcher, new NActors::TEvents::TEvPoisonPill()));
+        Runtime.Send(new IEventHandle(currentLeader, RowDispatcher, new NActors::TEvents::TEvPoisonPill()));
         auto coordinatorId4 = ExpectCoordinatorChanged();
         auto coordinatorId5 = ExpectCoordinatorChanged();
         UNIT_ASSERT(coordinatorId4 == coordinatorId5);
@@ -119,7 +119,7 @@ Y_UNIT_TEST_SUITE(LeaderElectionTests) {
             currentLeader = LeaderElection3;
         }
 
-        Runtime.Send(IEventHandle::Create(currentLeader, RowDispatcher, new NActors::TEvents::TEvPoisonPill()));
+        Runtime.Send(new IEventHandle(currentLeader, RowDispatcher, new NActors::TEvents::TEvPoisonPill()));
         auto coordinatorId6 = ExpectCoordinatorChanged();
         UNIT_ASSERT(coordinatorId6 != coordinatorId4);
     }

@@ -242,7 +242,7 @@ struct TRemoteQueueFixture: public NUnitTest::TBaseFixture {
 
     TRetryEventsQueue::ESessionState Undelivered(const TActorId& sender, ui32 reason) {
         TEvents::TEvUndelivered::TPtr event = reinterpret_cast<TEvents::TEvUndelivered::THandle*>(
-            IEventHandle::Create(SenderId, sender, new TEvents::TEvUndelivered(TEvDqCompute::TEvInjectCheckpoint::EventType, reason)));
+            new IEventHandle(SenderId, sender, new TEvents::TEvUndelivered(TEvDqCompute::TEvInjectCheckpoint::EventType, reason)));
         return Runtime.RunCall([&] {
             return Queue.HandleUndelivered(event);
         });

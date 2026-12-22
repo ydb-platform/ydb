@@ -65,7 +65,7 @@ public:
         TActorId txProxy = MakeTxProxyID();
         TActorId sender = runtime->AllocateEdgeActor();
         TAutoPtr<TEvTxUserProxy::TEvInvalidateTable> ev(new TEvTxUserProxy::TEvInvalidateTable(tableId));
-        runtime->Send(IEventHandle::Create(txProxy, sender, ev.Release()));
+        runtime->Send(new IEventHandle(txProxy, sender, ev.Release()));
         TAutoPtr<IEventHandle> handle;
         auto readSchemeStringResult = runtime->GrabEdgeEventRethrow<TEvTxUserProxy::TEvInvalidateTableResult>(handle);
         Y_UNUSED(readSchemeStringResult);
@@ -80,7 +80,7 @@ public:
 
         auto ev = runtime->GrabEdgeEventRethrow<TEvTabletResolver::TEvForwardResult>(sender);
         UNIT_ASSERT(ev && ev->Get()->Tablet);
-        runtime->Send(IEventHandle::Create(ev->Get()->Tablet, sender, new TEvents::TEvPoisonPill()));
+        runtime->Send(new IEventHandle(ev->Get()->Tablet, sender, new TEvents::TEvPoisonPill()));
         runtime->Send(IEventHandle::Create(MakeTabletResolverID(), sender, NActors::NewEvent<TEvTabletResolver::TEvTabletProblem>(tabletId, TActorId())));
     }
 

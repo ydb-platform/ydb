@@ -52,7 +52,7 @@ public:
         }
 
         // Send event to partition actor
-        ctx.Send(IEventHandle::Create(tabletId, ctx.SelfID, request.release()));
+        ctx.Send(new IEventHandle(tabletId, ctx.SelfID, request.release()));
 
         YDB_LOG_DEBUG_CTX(TActivationContext::AsActorContext(), "Grpc service: sent WriteBlocksRequest to partition",
             {"partition", diskIdStr.data()});
@@ -99,7 +99,7 @@ public:
         request->Record.SetBlocksCount(protoRequest->GetBlocksCount());
 
         // Send event to partition actor
-        ctx.Send(IEventHandle::Create(tabletId, ctx.SelfID, request.release()));
+        ctx.Send(new IEventHandle(tabletId, ctx.SelfID, request.release()));
 
         YDB_LOG_DEBUG_CTX(TActivationContext::AsActorContext(), "Grpc service: sent ReadBlocksRequest to partition",
             {"partition", diskIdStr.data()});

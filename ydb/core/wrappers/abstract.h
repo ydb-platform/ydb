@@ -166,7 +166,7 @@ public:
 
         const NActors::TActorId recipient = Adapter ? Adapter->GetRecipient(recipientId) : recipientId;
         if (doBackoff) {
-            auto* handle = NActors::IEventHandle::Create(recipient, NActors::TActorId(), finalEvent.release());
+            auto* handle = new NActors::IEventHandle(recipient, NActors::TActorId(), finalEvent.release());
             TlsActivationContext->ActorSystem()->Schedule(delay, handle);
         } else {
             TlsActivationContext->ActorSystem()->Send(recipient, finalEvent.release());

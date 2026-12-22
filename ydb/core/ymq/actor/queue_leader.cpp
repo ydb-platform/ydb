@@ -494,13 +494,13 @@ void TQueueLeader::OnQueryPrepared(TSqsEvents::TEvExecute::TPtr& ev, const TSqsE
         RLOG_SQS_REQ_WARN(req.RequestId, "Request preparation error: "
                            << "status=" << status << ", "
                            << "record=" << record);
-        Send(req.Sender, new TSqsEvents::TEvExecuted(record, req.Cb, req.Shard));
+        Send(req.Sender, MakeHolder<TSqsEvents::TEvExecuted>(record, req.Cb, req.Shard));
 
         for (const auto& def : query.Deferred) {
             RLOG_SQS_REQ_WARN(def->Get()->RequestId, "Request preparation error: "
                                                          << "status=" << status << ", "
                                                          << "record=" << record);
-            Send(def->Get()->Sender, new TSqsEvents::TEvExecuted(record, def->Get()->Cb, def->Get()->Shard));
+            Send(def->Get()->Sender, MakeHolder<TSqsEvents::TEvExecuted>(record, def->Get()->Cb, def->Get()->Shard));
         }
         query.Deferred.clear();
 
@@ -571,7 +571,7 @@ void TQueueLeader::OnQueryExecuted(TSqsEvents::TEvExecute::TPtr& ev, const TSqsE
 
     if (!retried) {
         RLOG_SQS_REQ_DEBUG(req.RequestId, "Sending executed reply");
-        Send(req.Sender, new TSqsEvents::TEvExecuted(record, req.Cb, req.Shard));
+        Send(req.Sender, MakeHolder<TSqsEvents::TEvExecuted>(record, req.Cb, req.Shard));
     }
 }
 

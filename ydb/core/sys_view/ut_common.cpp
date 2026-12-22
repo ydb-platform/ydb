@@ -84,7 +84,7 @@ NKikimrSchemeOp::TPathDescription DescribePath(TTestActorRuntime& runtime, TStri
     request->Record.MutableDescribePath()->MutableOptions()->SetShowPrivateTable(true);
     request->Record.MutableDescribePath()->MutableOptions()->SetReturnBoundaries(true);
     request->Record.MutableDescribePath()->MutableOptions()->SetReturnSetVal(true);
-    runtime.Send(IEventHandle::Create(MakeTxProxyID(), sender, request.Release()));
+    runtime.Send(new IEventHandle(MakeTxProxyID(), sender, request.Release()));
     return runtime.GrabEdgeEventRethrow<NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResult>(handle)->GetRecord().GetPathDescription();
 }
 

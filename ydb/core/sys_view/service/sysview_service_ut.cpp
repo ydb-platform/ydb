@@ -157,7 +157,7 @@ namespace NKikimr {
                 auto ack = MakeHolder<TEvSysView::TEvSendDbCountersResponse>();
                 ack->Record.SetDatabase(Database);
                 ack->Record.SetGeneration(generation);
-                runtime.Send(IEventHandle::Create(serviceId, runtime.AllocateEdgeActor(), ack.Release()), 0, true);
+                runtime.Send(new IEventHandle(serviceId, runtime.AllocateEdgeActor(), ack.Release()), 0, true);
             }
 
             NKikimrSysView::TEvSendDbCountersRequest GrabAndAck(TTestBasicRuntime& runtime, const TActorId& serviceId,

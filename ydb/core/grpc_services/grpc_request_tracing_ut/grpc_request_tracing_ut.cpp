@@ -58,10 +58,12 @@ struct TTestSetup {
 
     template <typename TEvType>
     void RequestCheckActor(std::unique_ptr<TEvType>&& ev) {
-        auto request = IEventHandle::Downcast<TEvType>(IEventHandle::Create(NGRpcService::CreateGRpcRequestProxyId(),
+        std::unique_ptr<IEventHandle> ieh = std::make_unique<IEventHandle>(NGRpcService::CreateGRpcRequestProxyId(),
             FakeMonActor,
             ev.release(),
-            IEventHandle::FlagTrackDelivery));
+            IEventHandle::FlagTrackDelivery);
+
+        TAutoPtr<TEventHandle<TEvType>> request = reinterpret_cast<TEventHandle<TEvType>*>(ieh.release());
 
         TActorId fakeGrpcRequestProxy = Runtime.AllocateEdgeActor();
         Runtime.Register(CreateGrpcRequestCheckActor<TEvType>(fakeGrpcRequestProxy,
@@ -606,7 +608,7 @@ Y_UNIT_TEST_SUITE(TGrpcRequestCheckActorTracing) {
 Y_UNIT_TEST(DoesNotFinishGrpcRequestProxySpanBeforeRuntimeEventPass) {
     TTestSetup setup("user1", "/Root/db");
 
-    std::unique_ptr<NGRpcService::TEvProxyRuntimeEvent> ev = NActors::MakeEventUnique<TTestProxyRuntimeEvent>(
+    std::unique_ptr<NGRpcService::TEvProxyRuntimeEvent> ev = std::make_unique<TTestProxyRuntimeEvent>(
         setup.DbPath,
         Nothing(),
         "runtime-event-trace-id",

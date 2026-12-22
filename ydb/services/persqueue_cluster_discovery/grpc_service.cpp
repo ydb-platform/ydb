@@ -60,7 +60,7 @@ static void DoDiscoverPQClustersRequest(std::unique_ptr<IRequestOpCtx> ctx, cons
     auto ev = dynamic_cast<TEvDiscoverPQClustersRequest*>(ctx.release());
     Y_ENSURE(ev);
 
-    auto evHandle = NActors::IEventHandle::CreateUnique(
+    auto evHandle = std::make_unique<NActors::IEventHandle>(
         NPQ::NClusterDiscovery::MakeClusterDiscoveryServiceID(),
         NPQ::NClusterDiscovery::MakeClusterDiscoveryServiceID(),
         ev

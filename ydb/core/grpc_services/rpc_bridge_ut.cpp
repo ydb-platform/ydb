@@ -173,7 +173,7 @@ struct TSetup {
         if (errorReason) {
             response->Record.SetErrorReason(errorReason);
         }
-        Runtime.Send(IEventHandle::Create(rpc, NodeWarden, response.release()), 0, true);
+        Runtime.Send(new IEventHandle(rpc, NodeWarden, response.release()), 0, true);
     }
 
     void PublishConfig(NKikimrBridge::TClusterState::EPileState secondaryState) {
@@ -258,7 +258,7 @@ void TestCompletion(ECompletion completion,
         response->Record.SetStatus(completion == ECompletion::Success
             ? NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult::OK
             : NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult::ERROR);
-        setup.Runtime.Send(IEventHandle::Create(rpc, setup.NodeWarden, response.release()), 0, true);
+        setup.Runtime.Send(new IEventHandle(rpc, setup.NodeWarden, response.release()), 0, true);
     }
     const auto response = setup.Runtime.WaitFuture(future);
     if (completion == ECompletion::Success) {
@@ -329,7 +329,7 @@ struct TModeSetup {
         }
         domain->AddStoragePools()->SetName("pool-a");
         domain->AddStoragePools()->SetName("pool-b");
-        Runtime.Send(IEventHandle::Create(Rpc, Edge, reply.release()), 0, true);
+        Runtime.Send(new IEventHandle(Rpc, Edge, reply.release()), 0, true);
     }
 
     auto GrabBscRequest() {
@@ -354,7 +354,7 @@ struct TModeSetup {
             pool->SetStoragePoolId(id++);
             pool->SetItemConfigGeneration(42);
         }
-        Runtime.Send(IEventHandle::Create(Rpc, Edge, reply.release()), 0, true);
+        Runtime.Send(new IEventHandle(Rpc, Edge, reply.release()), 0, true);
     }
 };
 
@@ -438,7 +438,7 @@ Y_UNIT_TEST_SUITE(BridgeDatabaseMode) {
                     status->SetFailReason(NKikimrBlobStorage::TConfigResponse::TStatus::kItemConfigGenerationMismatch);
                     status->SetErrorDescription("generation mismatch");
                 }
-                setup.Runtime.Send(IEventHandle::Create(setup.Rpc, setup.Edge, reply.release()), 0, true);
+                setup.Runtime.Send(new IEventHandle(setup.Rpc, setup.Edge, reply.release()), 0, true);
                 const auto result = setup.Runtime.WaitFuture(future);
                 UNIT_ASSERT_VALUES_EQUAL(result.operation().status(), success ? Ydb::StatusIds::SUCCESS : Ydb::StatusIds::ABORTED);
                 if (!success) {
@@ -516,7 +516,7 @@ Y_UNIT_TEST_SUITE(BridgeGetClusterStateConnectivity) {
             pile->SetRequiresConfigQuorum(true);
             pile->SetRequiresDataQuorum(i == 0);
         }
-        setup.Runtime.Send(IEventHandle::Create(rpc, setup.NodeWarden, response.release()), 0, true);
+        setup.Runtime.Send(new IEventHandle(rpc, setup.NodeWarden, response.release()), 0, true);
         const auto reply = setup.Runtime.WaitFuture(future);
         UNIT_ASSERT_VALUES_EQUAL(reply.operation().status(), Ydb::StatusIds::SUCCESS);
         Ydb::Bridge::GetClusterStateResult result;
@@ -566,7 +566,7 @@ Y_UNIT_TEST_SUITE(BridgeGetClusterStateConnectivity) {
         auto response = std::make_unique<NStorage::TEvNodeConfigInvokeOnRootResult>();
         response->Record.SetStatus(status);
         response->Record.SetErrorReason("connectivity query failed");
-        setup.Runtime.Send(IEventHandle::Create(rpc, setup.NodeWarden, response.release()), 0, true);
+        setup.Runtime.Send(new IEventHandle(rpc, setup.NodeWarden, response.release()), 0, true);
         const auto reply = setup.Runtime.WaitFuture(future);
         UNIT_ASSERT_VALUES_EQUAL(reply.operation().status(), expected);
     }
@@ -601,7 +601,7 @@ Y_UNIT_TEST_SUITE(BridgeGetClusterStateConnectivity) {
         // A late reply must not restart the completed request.
         auto response = std::make_unique<NStorage::TEvNodeConfigInvokeOnRootResult>();
         response->Record.MutablePileConnectivity();
-        setup.Runtime.Send(IEventHandle::Create(rpc, setup.NodeWarden, response.release()), 0, true);
+        setup.Runtime.Send(new IEventHandle(rpc, setup.NodeWarden, response.release()), 0, true);
         setup.Runtime.SimulateSleep(TDuration::MilliSeconds(1));
         UNIT_ASSERT_VALUES_EQUAL(setup.Started, 0);
         UNIT_ASSERT_VALUES_EQUAL(setup.Finished, 0);
@@ -660,7 +660,7 @@ Y_UNIT_TEST_SUITE(BridgeGetClusterStateUnbridgedStatus) {
                 report->AddBridgeConfigNodeIds(3);
                 report->AddUnreportedStaticNodeIds(5);
             }
-            setup.Runtime.Send(IEventHandle::Create(rpc, setup.NodeWarden, response.release()), 0, true);
+            setup.Runtime.Send(new IEventHandle(rpc, setup.NodeWarden, response.release()), 0, true);
 
             const auto reply = setup.Runtime.WaitFuture(future);
             UNIT_ASSERT_VALUES_EQUAL(reply.operation().status(), Ydb::StatusIds::SUCCESS);
@@ -705,7 +705,7 @@ Y_UNIT_TEST_SUITE(BridgeGetClusterStateUnbridgedStatus) {
             if (test.RootStatus == TResult::NO_QUORUM) {
                 response->Record.SetErrorReason("node reports unavailable");
             }
-            setup.Runtime.Send(IEventHandle::Create(rpc, setup.NodeWarden, response.release()), 0, true);
+            setup.Runtime.Send(new IEventHandle(rpc, setup.NodeWarden, response.release()), 0, true);
             const auto reply = setup.Runtime.WaitFuture(future);
             UNIT_ASSERT_VALUES_EQUAL_C(reply.operation().status(), test.Expected, reply.operation().DebugString());
             UNIT_ASSERT(!reply.operation().has_result());
@@ -771,7 +771,7 @@ struct TStorageSetup : TSetup {
     void ReplyWithStorage(TActorId rpc, const NKikimrBridge::TStorageState& state) {
         auto response = std::make_unique<TEvBlobStorage::TEvControllerQueryBridgeStorageResult>();
         response->Record.CopyFrom(state);
-        Runtime.Send(IEventHandle::Create(rpc, Bsc, response.release()), 0, true);
+        Runtime.Send(new IEventHandle(rpc, Bsc, response.release()), 0, true);
     }
 };
 
@@ -917,7 +917,7 @@ Y_UNIT_TEST_SUITE(BridgeBackupCredentials) {
         UNIT_ASSERT_VALUES_EQUAL(NACLib::TUserToken(body.GetUserToken()).GetUserSID(), "alice");
         auto result = std::make_unique<TEvBlobStorage::TEvControllerSetBackupCredentialsResult>();
         result->Record.SetStatus(Ydb::StatusIds::SUCCESS);
-        setup.Runtime.Send(IEventHandle::Create(submission->Sender, setup.Bsc, result.release()), 0, true);
+        setup.Runtime.Send(new IEventHandle(submission->Sender, setup.Bsc, result.release()), 0, true);
         const auto response = setup.Runtime.WaitFuture(future);
         const auto applied = OperationResult<Ydb::Bridge::SetBackupCredentialsResult>(response);
         UNIT_ASSERT(applied.SerializeAsString().empty());

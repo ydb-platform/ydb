@@ -80,7 +80,7 @@ Y_UNIT_TEST_SUITE(PartitionStats) {
             auto checkIt = check.begin();
 
             while (true) {
-                runtime.Send(IEventHandle::Create(collectorId, sender, get.Release()));
+                runtime.Send(new IEventHandle(collectorId, sender, get.Release()));
 
                 TAutoPtr<IEventHandle> handle;
                 auto result = runtime.GrabEdgeEvent<TEvSysView::TEvGetPartitionStatsResult>(handle);
@@ -197,7 +197,7 @@ Y_UNIT_TEST_SUITE(PartitionStats) {
         record.SetDomainKeyOwnerId(domainKey.OwnerId);
         record.SetDomainKeyPathId(domainKey.LocalPathId);
 
-        runtime.Send(IEventHandle::Create(collectorId, sender, get.Release()));
+        runtime.Send(new IEventHandle(collectorId, sender, get.Release()));
 
         TAutoPtr<IEventHandle> handle;
         auto result = runtime.GrabEdgeEvent<TEvSysView::TEvGetPartitionStatsResult>(handle);

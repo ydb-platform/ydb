@@ -49,7 +49,7 @@ public:
         Edge = Runtime.AllocateEdgeActor();
         for (ui32 node = 0; node < nodes; ++node) {
             const auto serviceId = MakeSysViewServiceID(Runtime.GetNodeId(node));
-            Runtime.Send(IEventHandle::Create(Runtime.GetLocalServiceId(serviceId, node),
+            Runtime.Send(new IEventHandle(Runtime.GetLocalServiceId(serviceId, node),
                 Edge, new TEvents::TEvPoison), node, /* viaActorSystem */ true);
             NodeEdges.push_back(Runtime.AllocateEdgeActor(node));
             Runtime.RegisterService(serviceId, NodeEdges.back(), node);
@@ -69,7 +69,7 @@ public:
     void Sync() {
         auto request = MakeHolder<TEvSysView::TEvConfigureProcessor>();
         request->Record.SetDatabase(Database);
-        Runtime.Send(IEventHandle::Create(Processor, Edge, request.Release()));
+        Runtime.Send(new IEventHandle(Processor, Edge, request.Release()));
         Runtime.GrabEdgeEvent<TEvSubDomain::TEvConfigureStatus>(Edge);
     }
 
@@ -113,7 +113,7 @@ public:
         NodeMetrics.at(node).FillSummary(*record.MutableMetrics());
         record.SetQueryMetricsTotalCpuTimeUs(NodeMetrics.at(node).GetTotalCpuTimeUs());
         record.SetQueryMetricsRetainedCpuTimeUs(NodeMetrics.at(node).GetRetainedCpuTimeUs());
-        Runtime.Send(IEventHandle::Create(Processor, NodeEdges.at(node), summary.Release()));
+        Runtime.Send(new IEventHandle(Processor, NodeEdges.at(node), summary.Release()));
     }
 
     TRequest TakeRequest(ui32 node) {
@@ -129,7 +129,7 @@ public:
         auto response = MakeHolder<TEvSysView::TEvGetIntervalMetricsResponse>();
         response->Record.SetIntervalEndUs(request->Get()->Record.GetIntervalEndUs());
         NodeMetrics.at(node).FillMetrics(request->Get()->Record, response->Record);
-        Runtime.Send(IEventHandle::Create(request->Sender, NodeEdges.at(node),
+        Runtime.Send(new IEventHandle(request->Sender, NodeEdges.at(node),
             response.Release(), 0, request->Cookie));
     }
 
@@ -155,7 +155,7 @@ public:
     TEntries Read(NKikimrSysView::EStatsType type = NKikimrSysView::METRICS_ONE_HOUR) {
         auto request = MakeHolder<TEvSysView::TEvGetQueryMetricsRequest>();
         request->Record.SetType(type);
-        Runtime.Send(IEventHandle::Create(Processor, Edge, request.Release()));
+        Runtime.Send(new IEventHandle(Processor, Edge, request.Release()));
         auto response = Runtime.GrabEdgeEvent<TEvSysView::TEvGetQueryMetricsResponse>(Edge);
         UNIT_ASSERT(!response->Get()->Record.GetOverloaded());
         UNIT_ASSERT(response->Get()->Record.GetLastBatch());
@@ -215,7 +215,7 @@ void SendDataShardCounters(TQueryMetricsEnv& env, ui64 nodeId, NKikimrSysView::E
     app->SetCumulativeCount(NDataShard::COUNTER_ENGINE_HOST_SELECT_ROW + 1);
     app->AddCumulative(NDataShard::COUNTER_ENGINE_HOST_SELECT_ROW);
     app->AddCumulative(readRows);
-    env.Runtime.Send(IEventHandle::Create(env.Processor, env.Edge, request.Release()));
+    env.Runtime.Send(new IEventHandle(env.Processor, env.Edge, request.Release()));
 }
 
 } // anonymous namespace

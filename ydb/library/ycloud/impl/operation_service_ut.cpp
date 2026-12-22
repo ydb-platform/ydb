@@ -234,9 +234,9 @@ Y_UNIT_TEST_SUITE(TOperationServiceTest) {
         UNIT_ASSERT_VALUES_EQUAL(expired->Get()->Status.GRpcStatusCode, grpc::StatusCode::DEADLINE_EXCEEDED);
 
         const auto client = f.Runtime->Register(NCloud::CreateOperationService(settings));
-        auto request = THolder<TEvents::TEvGetOperationRequest>(NActors::NewEvent<TEvents::TEvGetOperationRequest>());
+        auto request = MakeHolder<TEvents::TEvGetOperationRequest>();
         request->Deadline = TMonotonic::Now() + TDuration::Minutes(1);
-        f.Runtime->Send(IEventHandle::Create(client, f.Sender, request.Release()));
+        f.Runtime->Send(new IEventHandle(client, f.Sender, request.Release()));
         auto live = f.Runtime->GrabEdgeEvent<TEvents::TEvGetOperationResponse>(f.Sender);
         UNIT_ASSERT_VALUES_EQUAL(live->Get()->Status.GRpcStatusCode, grpc::StatusCode::UNAVAILABLE);
         UNIT_ASSERT_STRING_CONTAINS(live->Get()->Status.Msg, "server unavailable");

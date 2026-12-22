@@ -1213,7 +1213,7 @@ Y_UNIT_TEST_SUITE(SystemView) {
         ).GetValueSync());
 
         auto serviceToKill = MakeSysViewServiceID(env.GetServer().GetRuntime()->GetNodeId(2));
-        env.GetServer().GetRuntime()->Send(IEventHandle::Create(serviceToKill, TActorId(), new TEvents::TEvPoison()));
+        env.GetServer().GetRuntime()->Send(new IEventHandle(serviceToKill, TActorId(), new TEvents::TEvPoison()));
 
         auto it = client.StreamExecuteScanQuery(R"(
             SELECT
@@ -2670,7 +2670,7 @@ Y_UNIT_TEST_SUITE(SystemView) {
             auto ack = MakeHolder<NKqp::TEvKqpExecuter::TEvStreamDataAck>(record.GetSeqNo(), record.GetChannelId());
             ack->Record.SetEnough(false);
             ack->Record.SetFreeSpace(-1);
-            runtime.Send(NActors::IEventHandle::Create(ev->Sender, sender, ack.Release()));
+            runtime.Send(new NActors::IEventHandle(ev->Sender, sender, ack.Release()));
             return TTestActorRuntime::EEventAction::DROP;
         });
 
@@ -2714,7 +2714,7 @@ Y_UNIT_TEST_SUITE(SystemView) {
         auto resumeAck = MakeHolder<NKqp::TEvKqpExecuter::TEvStreamDataAck>(0, 0);
         resumeAck->Record.SetEnough(false);
         resumeAck->Record.SetFreeSpace(100_MB);
-        runtime.Send(NActors::IEventHandle::Create(executerId, sender, resumeAck.Release()));
+        runtime.Send(new NActors::IEventHandle(executerId, sender, resumeAck.Release()));
         auto reply = runtime.GrabEdgeEventRethrow<NKqp::TEvKqp::TEvQueryResponse>(streamSender);
         UNIT_ASSERT_VALUES_EQUAL_C(reply->Get()->Record.GetYdbStatus(), Ydb::StatusIds::SUCCESS,
             reply->Get()->Record.GetResponse().DebugString());

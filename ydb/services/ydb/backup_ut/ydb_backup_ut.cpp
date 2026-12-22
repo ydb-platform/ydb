@@ -5128,7 +5128,7 @@ Y_UNIT_TEST_SUITE(BackupRestoreS3) {
         tx.SetWorkingDir("/Root/articles/by_embedding");
         tx.SetOperationType(NKikimrSchemeOp::ESchemeOpDropTable);
         tx.MutableDrop()->SetName("indexImplPostingTable");
-        runtime.Send(IEventHandle::Create(MakeTxProxyID(), sender, request.Release()), 0, true);
+        runtime.Send(new IEventHandle(MakeTxProxyID(), sender, request.Release()), 0, true);
         using TStatus = TEvTxUserProxy::TEvProposeTransactionStatus;
         const auto proposed = runtime.GrabEdgeEventRethrow<TStatus>(sender);
         const auto& result = proposed->Get()->Record;

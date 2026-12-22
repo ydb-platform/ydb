@@ -114,7 +114,7 @@ protected:
     auto CreateMultipartUpload(const TString& key) {
         auto request = CreateMultipartUploadRequest().WithKey(key);
         auto response = Send<TEvCreateMultipartUploadResponse>(
-            NActors::NewEvent<TEvCreateMultipartUploadRequest>(request));
+            new TEvCreateMultipartUploadRequest(request));
         UNIT_ASSERT(response->Get());
         return response->Get()->Result;
     }
@@ -125,7 +125,7 @@ protected:
             .WithUploadId(uploadId.c_str())
             .WithPartNumber(partNumber);
         auto response = Send<TEvUploadPartResponse>(
-            NActors::NewEvent<TEvUploadPartRequest>(request, std::move(body)));
+            new TEvUploadPartRequest(request, std::move(body)));
         UNIT_ASSERT(response->Get());
         return response->Get()->Result;
     }
@@ -135,7 +135,7 @@ protected:
             .WithKey(key)
             .WithUploadId(uploadId.c_str());
         auto response = Send<TEvCompleteMultipartUploadResponse>(
-            NActors::NewEvent<TEvCompleteMultipartUploadRequest>(request));
+            new TEvCompleteMultipartUploadRequest(request));
         UNIT_ASSERT(response->Get());
         return response->Get()->Result;
     }
@@ -145,7 +145,7 @@ protected:
             .WithKey(key)
             .WithUploadId(uploadId.c_str());
         auto response = Send<TEvAbortMultipartUploadResponse>(
-            NActors::NewEvent<TEvAbortMultipartUploadRequest>(request));
+            new TEvAbortMultipartUploadRequest(request));
         UNIT_ASSERT(response->Get());
         return response->Get()->Result;
     }
@@ -190,7 +190,7 @@ protected:
             .WithPartNumber(partNumber)
             .WithCopySource(copySource.c_str());
         auto response = Send<TEvUploadPartCopyResponse>(
-            NActors::NewEvent<TEvUploadPartCopyRequest>(request));
+            new TEvUploadPartCopyRequest(request));
         UNIT_ASSERT(response->Get());
         return response->Get()->Result;
     }
@@ -823,7 +823,7 @@ class TFsStorageRestartTests : public TFsStorageTestBase {
 
 protected:
     void RestartWrapper() {
-        Runtime->Send(IEventHandle::Create(Wrapper, Edge, new TEvents::TEvPoison()));
+        Runtime->Send(new IEventHandle(Wrapper, Edge, new TEvents::TEvPoison()));
 
         TDispatchOptions options;
         options.FinalEvents.emplace_back(TEvents::TSystem::Poison, 1);
@@ -964,7 +964,7 @@ public:
 
         UNIT_ASSERT(TFsPath(incompleteKey).Exists());
 
-        Runtime->Send(IEventHandle::Create(Wrapper, Edge, new TEvents::TEvPoison()));
+        Runtime->Send(new IEventHandle(Wrapper, Edge, new TEvents::TEvPoison()));
         TDispatchOptions options;
         options.FinalEvents.emplace_back(TEvents::TSystem::Poison, 1);
         Runtime->DispatchEvents(options);

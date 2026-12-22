@@ -214,7 +214,7 @@ void KillTablet(TTestEnv& env, ui64 tabletId) {
 
     auto ev = runtime->GrabEdgeEventRethrow<TEvTabletResolver::TEvForwardResult>(sender);
     UNIT_ASSERT(ev && ev->Get()->Tablet);
-    runtime->Send(IEventHandle::Create(ev->Get()->Tablet, sender, new TEvents::TEvPoisonPill()));
+    runtime->Send(new IEventHandle(ev->Get()->Tablet, sender, new TEvents::TEvPoisonPill()));
     runtime->Send(IEventHandle::Create(MakeTabletResolverID(), sender, NActors::NewEvent<TEvTabletResolver::TEvTabletProblem>(tabletId, TActorId())));
 }
 

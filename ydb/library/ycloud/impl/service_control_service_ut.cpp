@@ -79,7 +79,7 @@ Y_UNIT_TEST_SUITE(TServiceControlServiceTest) {
             auto call = [&]<class TRequest, class TReply>(TActorId client, TString id) {
                 auto request = MakeHolder<TRequest>();
                 request->RequestId = std::move(id);
-                f.Runtime->Send(IEventHandle::Create(client, f.Sender, request.Release()));
+                f.Runtime->Send(new IEventHandle(client, f.Sender, request.Release()));
                 return f.Runtime->GrabEdgeEvent<TReply>(f.Sender);
             };
             auto setup = call.template operator()<TControl::TEvSetupDelegationRequest, TControl::TEvSetupDelegationResponse>(control, "setup-log");
@@ -191,7 +191,7 @@ Y_UNIT_TEST_SUITE(TServiceControlServiceTest) {
         auto checkExpired = [&]<class TRequest, class TResponse>() {
             auto request = MakeHolder<TRequest>();
             request->Deadline = expired;
-            f.Runtime->Send(IEventHandle::Create(serviceControlId, f.Sender, request.Release()));
+            f.Runtime->Send(new IEventHandle(serviceControlId, f.Sender, request.Release()));
             auto result = f.Runtime->GrabEdgeEvent<TResponse>(handle);
             UNIT_ASSERT(result);
             UNIT_ASSERT_VALUES_EQUAL(result->Status.GRpcStatusCode, grpc::StatusCode::DEADLINE_EXCEEDED);

@@ -161,7 +161,7 @@ struct TFixture {
             Server.ServerSettings->AppConfig->GetTableServiceConfig();
         auto& runtime = *Server.GetRuntime();
         const auto sender = runtime.AllocateEdgeActor();
-        runtime.Send(IEventHandle::Create(CreateGRpcRequestProxyId(), sender, update.Release()));
+        runtime.Send(new IEventHandle(CreateGRpcRequestProxyId(), sender, update.Release()));
         // The acknowledgment is sent after the proxy has installed the new snapshot.
         auto response = runtime.GrabEdgeEvent<NConsole::TEvConsole::TEvConfigNotificationResponse>(
             sender, TDuration::Seconds(30));

@@ -151,7 +151,7 @@ struct TSqsService::TQueueInfo : public TAtomicRefCount<TQueueInfo> {
         Counters_ = Counters_->GetCountersForNotLeaderNode();
         LWPROBE(DestroyLeader, UserName_, QueueName_, reason);
         LOG_SQS_INFO("Stop local leader [" << UserName_ << "/" << QueueName_ << "] actor " << LocalLeader_);
-        TActivationContext::Send(IEventHandle::Create(LocalLeader_, SelfId(), new TEvPoisonPill()));
+        TActivationContext::Send(new IEventHandle(LocalLeader_, SelfId(), new TEvPoisonPill()));
         LocalLeader_ = TActorId();
         if (FolderId_) {
             Y_ABORT_UNLESS(FolderCounters_);
@@ -510,7 +510,7 @@ void TSqsService::RequestSqsUsersList() {
     }
     RequestingUsersList_ = true;
     LOG_SQS_INFO("Request SQS users list");
-    auto navigateRequest = MakeHolder<TEvTxUserProxy::TEvNavigate>();
+    THolder<TEvTxUserProxy::TEvNavigate> navigateRequest(new TEvTxUserProxy::TEvNavigate());
     NKikimrSchemeOp::TDescribePath* record = navigateRequest->Record.MutableDescribePath();
     record->SetPath(Cfg().GetRoot());
     Send(MakeTxProxyID(), navigateRequest.Release());

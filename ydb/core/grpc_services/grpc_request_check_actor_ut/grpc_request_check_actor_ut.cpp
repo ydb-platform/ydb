@@ -138,10 +138,12 @@ struct TTestSetup {
         object.AddAccess(NACLib::EAccessType::Allow, NACLib::EAccessRights::ConnectDatabase, UserSid);
         TIntrusivePtr<TSecurityObject> securityObject = MakeIntrusive<TSecurityObject>(object.GetOwnerSID(), object.GetACL().SerializeAsString(), false);
 
-        auto request = IEventHandle::Downcast<TEvType>(IEventHandle::Create(NGRpcService::CreateGRpcRequestProxyId(),
+        std::unique_ptr<IEventHandle> ieh = std::make_unique<IEventHandle>(NGRpcService::CreateGRpcRequestProxyId(),
             FakeMonActor,
             ev.release(),
-            IEventHandle::FlagTrackDelivery));
+            IEventHandle::FlagTrackDelivery);
+
+        TAutoPtr<TEventHandle<TEvType>> request = reinterpret_cast<TEventHandle<TEvType>*>(ieh.release());
 
         TTestActorRuntime* runtime = Server->GetRuntime();
         TActorId fakeGrpcRequestProxy = runtime->AllocateEdgeActor();

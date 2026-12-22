@@ -1112,9 +1112,9 @@ Y_UNIT_TEST_SUITE(TPQCDTest) {
 
         auto& actorSystem = server.ActorSystem();
         const TActorId sender = actorSystem.AllocateEdgeActor();
-        auto resp = THolder<NKqp::TEvKqp::TEvQueryResponse>(NActors::NewEvent<NKqp::TEvKqp::TEvQueryResponse>());
+        auto resp = MakeHolder<NKqp::TEvKqp::TEvQueryResponse>();
         resp->Record.SetYdbStatus(Ydb::StatusIds::GENERIC_ERROR);
-        actorSystem.Send(IEventHandle::Create(
+        actorSystem.Send(new IEventHandle(
             NPQ::NClusterTracker::MakeClusterTrackerID(),
             sender,
             resp.Release()));

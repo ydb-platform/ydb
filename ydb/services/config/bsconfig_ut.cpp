@@ -404,7 +404,7 @@ config:
                 forwardedYaml = record.GetReplaceStorageConfig().GetYAML();
                 auto reply = std::make_unique<NStorage::TEvNodeConfigInvokeOnRootResult>();
                 reply->Record.SetStatus(NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult::OK);
-                runtime.Send(IEventHandle::Create(ev->Sender, ev->Recipient, reply.release(), 0, ev->Cookie));
+                runtime.Send(new IEventHandle(ev->Sender, ev->Recipient, reply.release(), 0, ev->Cookie));
                 ev.Reset();
             }
         });

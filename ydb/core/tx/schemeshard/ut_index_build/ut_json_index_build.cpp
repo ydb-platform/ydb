@@ -661,11 +661,16 @@ Y_UNIT_TEST_SUITE(JsonIndexBuildTest) {
             });
         };
 
+        // The auto-provisioned unique index over __ydb_row_id starts with uniform partitions
+        // (max_shards_in_flight = 2 in this harness), so it is already split.
+        TestDescribeResult(DescribePath(runtime, rowIdImpl, true, true, true), {
+            NLs::PathExist,
+            NLs::PartitionCount(2),
+        });
         split("/MyRoot/texts", R"(Tuple { Optional { Text: "ptwo" } })");
         // JSON tokens are binary strings, but a String key-prefix remains a supported deterministic
         // split boundary even when one side happens to be empty for a particular small corpus.
         split(compactImpl, R"(Tuple { Optional { Bytes: "m" } })");
-        split(rowIdImpl, R"(Tuple { Optional { Uint64: 9223372036854775808 } })");
 
         RebootJsonTableShardsAndAssertPartitions(runtime, "/MyRoot/texts", 2);
         RebootJsonTableShardsAndAssertPartitions(runtime, compactImpl, 2);

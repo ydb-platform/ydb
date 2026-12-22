@@ -3,13 +3,11 @@
 #include <ydb/public/lib/ydb_cli/dump/util/external_table_utils.h>
 #include <ydb/public/lib/ydb_cli/dump/util/query_utils.h>
 
-#include <yql/essentials/ast/yql_ast_escaping.h>
 #include <yql/essentials/public/issue/yql_issue.h>
 
 #include <library/cpp/testing/unittest/registar.h>
 
 #include <util/generic/vector.h>
-#include <util/stream/str.h>
 
 namespace NYdb::NDump {
 namespace {
@@ -20,6 +18,14 @@ void AssertValidSql(const TString& query) {
     UNIT_ASSERT_C(Format(query, formatted, issues), issues.ToString());
 }
 
+TString ReadSetting(const TString& query, TStringBuf name) {
+    NYql::TIssues issues;
+    const auto settings = GetQueryStringSettings(query, {TString(name)}, issues);
+    UNIT_ASSERT_C(issues.Empty(), issues.ToString());
+    UNIT_ASSERT_VALUES_EQUAL(settings.size(), 1);
+    return settings.front().Value;
+}
+
 void AssertPropertyRoundTrip(const TString& value) {
     Ydb::Table::DescribeExternalDataSourceResult description;
     description.mutable_self()->set_name("source");
@@ -27,31 +33,11 @@ void AssertPropertyRoundTrip(const TString& value) {
     description.set_location("localhost:5432");
     (*description.mutable_properties())["DATABASE_NAME"] = value;
 
-    const auto query = BuildCreateExternalDataSourceQuery(description, "/Root");
-    AssertValidSql(query);
-
-    const TStringBuf prefix = "DATABASE_NAME = ";
-    const auto property = query.find(prefix);
-    UNIT_ASSERT(property != TString::npos);
-    const auto start = property + prefix.size();
-    const auto end = query.find('\n', start);
-    UNIT_ASSERT(end != TString::npos);
-    const TStringBuf literal(query.data() + start, end - start);
-    UNIT_ASSERT(literal.StartsWith('\''));
-
-    TStringStream restored;
-    size_t readBytes = 0;
-    const auto status = NYql::UnescapeArbitraryAtom(literal.SubStr(1), '\'', &restored, &readBytes);
-    UNIT_ASSERT(status == NYql::EUnescapeResult::OK);
-    UNIT_ASSERT_VALUES_EQUAL(readBytes, literal.size() - 1);
-    UNIT_ASSERT_VALUES_EQUAL(restored.Str(), value);
-}
-
-TString ReadSetting(const TString& query, TStringBuf name) {
-    TString value;
+    auto query = BuildCreateExternalDataSourceQuery(description, "/Root");
     NYql::TIssues issues;
-    UNIT_ASSERT_C(GetQueryStringValue(query, name, value, issues), issues.ToString());
-    return value;
+    UNIT_ASSERT_C(RewriteCreateExternalDataSourceQuery(query, "/New", "/New/source", issues), issues.ToString());
+    AssertValidSql(query);
+    UNIT_ASSERT_VALUES_EQUAL(ReadSetting(query, "DATABASE_NAME"), value);
 }
 
 } // namespace
@@ -166,9 +152,57 @@ WITH (
         UNIT_ASSERT_VALUES_EQUAL(ReadSetting(tableQuery, "DATA_SOURCE"), "/New/a\"b");
     }
 
+    Y_UNIT_TEST(TransferLambdaIsNotASecretSetting) {
+        TString query = R"(-- database: "/Root"
+$lambda = ($row) -> {
+    RETURN @@
+PASSWORD_SECRET_NAME = example
+TOKEN_SECRET_PATH = '/Root/token'
+@@;
+};
+CREATE TRANSFER `tr` FROM `src` TO `dst` USING $lambda
+WITH (TOKEN_SECRET_PATH = '/Root/token');)";
+        NYql::TIssues issues;
+        UNIT_ASSERT_C(RewriteQuerySecretsNoCheck(query, "/New", issues), issues.ToString());
+        UNIT_ASSERT_STRING_CONTAINS(query, "PASSWORD_SECRET_NAME = example\nTOKEN_SECRET_PATH = '/Root/token'");
+        UNIT_ASSERT_STRING_CONTAINS(query, "WITH (TOKEN_SECRET_PATH = '/New/token')");
+    }
+
+    Y_UNIT_TEST(OnlyRewriteSettingsInWithClause) {
+        TString query = R"(-- database: "/Root"
+CREATE EXTERNAL DATA SOURCE IF NOT EXISTS `source` WITH (
+    DATABASE_NAME = 'old
+PASSWORD_SECRET_NAME = example
+database',
+    LOGIN = 'имя', AWS_ACCESS_KEY_ID_SECRET_PATH = '/Root/key with spaces', AWS_SECRET_ACCESS_KEY_SECRET_PATH = '/Root/secret'
+);)";
+        NYql::TIssues issues;
+        UNIT_ASSERT_C(RewriteCreateExternalDataSourceQuery(query, "/LongerRoot", "/LongerRoot/source", issues), issues.ToString());
+        UNIT_ASSERT_STRING_CONTAINS(query, "PASSWORD_SECRET_NAME = example");
+        UNIT_ASSERT_VALUES_EQUAL(ReadSetting(query, "AWS_ACCESS_KEY_ID_SECRET_PATH"), "/LongerRoot/key with spaces");
+        UNIT_ASSERT_VALUES_EQUAL(ReadSetting(query, "AWS_SECRET_ACCESS_KEY_SECRET_PATH"), "/LongerRoot/secret");
+    }
+
+    Y_UNIT_TEST(ExternalTablePropertiesRoundTrip) {
+        Ydb::Table::DescribeExternalTableResult description;
+        description.mutable_self()->set_name("table");
+        description.set_data_source_path("/Root/source");
+        description.set_location(R"(team's\folder)");
+        (*description.mutable_content())["FORMAT"] = R"(["team's\\format"])";
+        auto* column = description.add_columns();
+        column->set_name("key");
+        column->mutable_type()->set_type_id(Ydb::Type::UINT64);
+        auto query = BuildCreateExternalTableQuery("/Root", "/Root", description);
+        NYql::TIssues issues;
+        UNIT_ASSERT_C(RewriteCreateExternalTableQuery(query, "/New", "/New/table", issues), issues.ToString());
+        AssertValidSql(query);
+        UNIT_ASSERT_VALUES_EQUAL(ReadSetting(query, "LOCATION"), R"(team's\folder)");
+        UNIT_ASSERT_VALUES_EQUAL(ReadSetting(query, "FORMAT"), R"(team's\format)");
+    }
+
     Y_UNIT_TEST(MalformedSecretLiteralIsReported) {
         for (const TStringBuf literal : {R"('\1Z')", R"('\xZZ')", "'unterminated", "'token' garbage"}) {
-            TString query = TString("PASSWORD_SECRET_NAME = ") + literal;
+            TString query = TString("CREATE EXTERNAL DATA SOURCE `s` WITH (PASSWORD_SECRET_NAME = ") + literal + ");";
             NYql::TIssues issues;
             UNIT_ASSERT(!RewriteQuerySecretsNoCheck(query, "/New", issues));
             UNIT_ASSERT(!issues.Empty());
@@ -177,9 +211,9 @@ WITH (
 
     Y_UNIT_TEST(SecretRewriteFailureIsReported) {
         TString query = "";
-        TVector<TSecretSetting> secrets = {{"PASSWORD_SECRET_NAME", "token"}};
+        TVector<TQueryStringSetting> secrets = {{"PASSWORD_SECRET_NAME", "token"}};
         NYql::TIssues issues;
-        UNIT_ASSERT(!RewriteQuerySecrets(query, secrets, issues));
+        UNIT_ASSERT(!RewriteQuerySettings(query, secrets, issues));
         UNIT_ASSERT(!issues.Empty());
     }
 }

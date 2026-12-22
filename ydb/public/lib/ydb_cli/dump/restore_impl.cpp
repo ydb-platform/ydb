@@ -2,6 +2,7 @@
 #include "restore_impl.h"
 #include "restore_import_data.h"
 
+#include <ydb/library/sql_identifier/sql_identifier.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/discovery/discovery.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/proto/accessor.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/value/value.h>
@@ -1519,11 +1520,13 @@ TRestoreResult TRestoreClient::CheckSecretExistence(const TString& secretName, c
     TString createAccessQuery;
     TString dropAccessQuery;
     if (IsSchemaSecret(secretName)) {
-        createAccessQuery = std::format("GRANT describe schema ON `{}` TO `{}`;", secretName.c_str(), tmpUser.c_str());
-        dropAccessQuery = std::format("REVOKE describe schema ON `{}` FROM `{}`;", secretName.c_str(), tmpUser.c_str());
+        const auto path = NKikimr::QuoteYqlIdentifier(secretName);
+        createAccessQuery = TStringBuilder() << "GRANT describe schema ON " << path << " TO `" << tmpUser << "`;";
+        dropAccessQuery = TStringBuilder() << "REVOKE describe schema ON " << path << " FROM `" << tmpUser << "`;";
     } else {
-        createAccessQuery = std::format("CREATE OBJECT `{}:{}` (TYPE SECRET_ACCESS);", secretName.c_str(), tmpUser.c_str());
-        dropAccessQuery = std::format("DROP OBJECT `{}:{}` (TYPE SECRET_ACCESS);", secretName.c_str(), tmpUser.c_str());
+        const auto access = NKikimr::QuoteYqlIdentifier(secretName + ":" + tmpUser);
+        createAccessQuery = TStringBuilder() << "CREATE OBJECT " << access << " (TYPE SECRET_ACCESS);";
+        dropAccessQuery = TStringBuilder() << "DROP OBJECT " << access << " (TYPE SECRET_ACCESS);";
     }
 
     auto result = queryClient.RetryQuerySync([&](NQuery::TSession session) {
@@ -1559,7 +1562,7 @@ TRestoreResult TRestoreClient::CheckSecretsAndRewriteTheirPathsIfNeeded(TString&
             return Result<TRestoreResult>(fsPath.GetPath(), std::move(result));
         }
     }
-    if (!RewriteQuerySecrets(query, secretSettings, issues)) {
+    if (!RewriteQuerySettings(query, secretSettings, issues)) {
         return Result<TRestoreResult>(fsPath.GetPath(), EStatus::BAD_REQUEST, issues.ToString());
     }
 

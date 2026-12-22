@@ -1,6 +1,5 @@
 #include "query_utils.h"
 
-#include <yql/essentials/ast/yql_ast_escaping.h>
 #include <yql/essentials/parser/proto_ast/gen/v1_antlr4/SQLv1Antlr4Lexer.h>
 #include <yql/essentials/parser/proto_ast/gen/v1_proto_split_antlr4/SQLv1Antlr4Parser.pb.main.h>
 #include <yql/essentials/sql/settings/translation_settings.h>
@@ -10,11 +9,15 @@
 #include <yql/essentials/sql/v1/lexer/antlr4_ansi/lexer.h>
 #include <yql/essentials/sql/v1/proto_parser/antlr4/proto_parser.h>
 #include <yql/essentials/sql/v1/proto_parser/antlr4_ansi/proto_parser.h>
+#include <yql/essentials/public/escaping/escaping.h>
 #include <yql/essentials/public/issue/yql_issue.h>
 
 #include <library/cpp/protobuf/util/simple_reflection.h>
 
+#include <util/charset/utf8.h>
 #include <util/folder/pathsplit.h>
+#include <util/generic/algorithm.h>
+#include <util/generic/is_in.h>
 #include <util/stream/str.h>
 #include <util/string/builder.h>
 #include <util/string/strip.h>
@@ -259,41 +262,94 @@ TString GetDatabase(const TString& query) {
     return GetToken(query, R"(-- database: ")");
 }
 
-bool GetQueryStringValue(const TString& query, TStringBuf name, TString& value, NYql::TIssues& issues) {
-    value.clear();
-    TStringInput input(query);
-    const TString prefix = TStringBuilder() << name << " = ";
-    TString line;
-    while (input.ReadLine(line)) {
-        StripInPlace(line);
-        if (!line.StartsWith(prefix)) {
-            continue;
-        }
+namespace {
 
-        const TStringBuf literal = TStringBuf(line).SubStr(prefix.size());
-        if (!literal.StartsWith('\'')) {
-            issues.AddIssue(TStringBuilder() << "Expected a string literal for " << name);
-            return false;
+void ReadSetting(const NProtoBuf::Message& entry, const TString& query, const TVector<TString>& names,
+    TVector<TQueryStringSetting>& settings, NYql::TIssues& issues)
+{
+    TVector<const TToken*> tokens;
+    VisitAllFields(entry, [&](const NProtoBuf::Message& field) {
+        if (const auto* token = dynamic_cast<const TToken*>(&field)) {
+            tokens.push_back(token);
         }
-        TStringStream decoded;
-        size_t readBytes = 0;
-        const auto status = NYql::UnescapeArbitraryAtom(literal.SubStr(1), '\'', &decoded, &readBytes);
-        if (status != NYql::EUnescapeResult::OK) {
-            issues.AddIssue(TStringBuilder() << "Invalid string literal for " << name << ": " << NYql::UnescapeResultToString(status));
-            return false;
-        }
-        const auto tail = StripString(literal.SubStr(readBytes + 1));
-        if (!tail.empty() && tail != ",") {
-            issues.AddIssue(TStringBuilder() << "Unexpected text after string literal for " << name);
-            return false;
-        }
-        value = decoded.Str();
         return true;
+    });
+
+    if (tokens.empty() || !IsIn(names, tokens.front()->GetValue())) {
+        return;
     }
-    return true;
+    const auto& name = tokens.front()->GetValue();
+    const auto& token = *tokens.back();
+    const TStringBuf literal = token.GetValue();
+    if (tokens.size() != 3 || (!literal.StartsWith('\'') && !literal.StartsWith('"'))) {
+        issues.AddIssue(TStringBuilder() << "Expected a string literal for " << name);
+        return;
+    }
+
+    TStringStream decoded;
+    size_t readBytes = 0;
+    const auto status = NYql::UnescapeArbitraryAtom(literal.SubStr(1), literal.front(), &decoded, &readBytes);
+    if (status != NYql::EUnescapeResult::OK || readBytes + 1 != literal.size()) {
+        issues.AddIssue(TStringBuilder() << "Invalid string literal for " << name);
+        return;
+    }
+
+    // ANTLR counts Unicode code points within a line. TString::replace takes byte offsets.
+    TStringBuf line = query;
+    line.SkipPrefix("\xEF\xBB\xBF");
+    for (size_t i = 1; i < token.GetLine(); ++i) {
+        line.NextTok('\n');
+    }
+    const size_t offset = query.size() - line.size() + SubstrUTF8(line, 0, token.GetColumn()).size();
+    if (TStringBuf(query).SubStr(offset, literal.size()) != literal) {
+        issues.AddIssue(TStringBuilder() << "Cannot locate the string literal for " << name);
+        return;
+    }
+    settings.push_back({name, decoded.Str(), offset, literal.size()});
 }
 
-TVector<TSecretSetting> GetSecretSettings(const TString& query, NYql::TIssues* issues) {
+} // namespace
+
+TVector<TQueryStringSetting> GetQueryStringSettings(
+    const TString& query,
+    const TVector<TString>& names,
+    NYql::TIssues& issues)
+{
+    TRule_sql_query ast;
+    if (!SqlToProtoAst(query, ast, issues)) {
+        return {};
+    }
+
+    TVector<TQueryStringSetting> settings;
+    VisitAllFields(ast, [&](const NProtoBuf::Message& stmt) {
+        if (!dynamic_cast<const TRule_create_external_data_source_stmt*>(&stmt)
+            && !dynamic_cast<const TRule_create_table_stmt*>(&stmt)
+            && !dynamic_cast<const TRule_create_replication_stmt*>(&stmt)
+            && !dynamic_cast<const TRule_create_transfer_stmt*>(&stmt))
+        {
+            return true;
+        }
+
+        VisitAllFields(stmt, [&](const NProtoBuf::Message& field) {
+            if (dynamic_cast<const TRule_table_settings_entry*>(&field)
+                || dynamic_cast<const TRule_replication_settings_entry*>(&field)
+                || dynamic_cast<const TRule_transfer_settings_entry*>(&field))
+            {
+                ReadSetting(field, query, names, settings, issues);
+                return false;
+            }
+            return true;
+        });
+        return false;
+    });
+    if (!issues.Empty()) {
+        return {};
+    }
+    SortBy(settings, [](const auto& setting) { return setting.Offset; });
+    return settings;
+}
+
+TVector<TQueryStringSetting> GetSecretSettings(const TString& query, NYql::TIssues* issues) {
     static const TVector<TString> SECRET_SETTING_NAMES = [] {
         static const TVector<TString> settings = {
             "TOKEN_SECRET",
@@ -311,26 +367,8 @@ TVector<TSecretSetting> GetSecretSettings(const TString& query, NYql::TIssues* i
         return result;
     }();
 
-    TVector<TSecretSetting> result;
-    for (const auto& settingName : SECRET_SETTING_NAMES) {
-        TString secretSettingValue;
-        NYql::TIssues parseIssues;
-        if (!GetQueryStringValue(query, settingName, secretSettingValue, parseIssues)) {
-            if (issues) {
-                issues->AddIssues(parseIssues);
-            }
-            return {};
-        }
-        if (!secretSettingValue) {
-            continue;
-        }
-        result.push_back(TSecretSetting{
-            .Name = settingName,
-            .Value = secretSettingValue,
-        });
-    }
-
-    return result;
+    NYql::TIssues localIssues;
+    return GetQueryStringSettings(query, SECRET_SETTING_NAMES, issues ? *issues : localIssues);
 }
 
 bool SqlToProtoAst(const TString& queryStr, TRule_sql_query& queryProto, NYql::TIssues& issues) {
@@ -414,10 +452,7 @@ bool RewriteObjectRefs(TString& query, TStringBuf restoreRoot, NYql::TIssues& is
 
 bool RewriteCreateQuery(TString& query, std::string_view pattern, const std::string& dbPath, NYql::TIssues& issues) {
     const auto searchPattern = std::vformat(pattern, std::make_format_args("\\S+"));
-    auto replacement = std::vformat(pattern, std::make_format_args(dbPath));
-    // RE2 replacement strings interpret backslashes independently of SQL literals.
-    SubstGlobal(replacement, "\\", "\\\\");
-    if (re2::RE2::Replace(&query, searchPattern, replacement)) {
+    if (re2::RE2::Replace(&query, searchPattern, std::vformat(pattern, std::make_format_args(dbPath)))) {
         return true;
     }
 
@@ -444,7 +479,7 @@ bool IsSchemaSecret(TStringBuf secretName) {
 }
 
 void RewriteSecretSettings(
-    TVector<TSecretSetting>& secretSettings,
+    TVector<TQueryStringSetting>& secretSettings,
     const TString& database,
     const TString& dbRestoreRoot)
 {
@@ -455,17 +490,19 @@ void RewriteSecretSettings(
     }
 }
 
-bool RewriteQuerySecrets(
+bool RewriteQuerySettings(
     TString& query,
-    TVector<TSecretSetting>& secretSettings,
+    const TVector<TQueryStringSetting>& settings,
     NYql::TIssues& issues)
 {
-    for (auto& secretSetting : secretSettings) {
-        if (!RewriteCreateQuery(query, secretSetting.Name + " = '{}'", EscapeSqlString(secretSetting.Value), issues)) {
-           return false;
+    // Replace from right to left to preserve the offsets of the remaining literals.
+    for (auto it = settings.rbegin(); it != settings.rend(); ++it) {
+        if (it->Length < 2 || it->Offset > query.size() || it->Length > query.size() - it->Offset) {
+            issues.AddIssue(TStringBuilder() << "Invalid string literal range for " << it->Name);
+            return false;
         }
+        query.replace(it->Offset, it->Length, "'" + EscapeSqlString(it->Value) + "'");
     }
-
     return true;
 }
 
@@ -479,7 +516,7 @@ bool RewriteQuerySecretsNoCheck(
         return false;
     }
     RewriteSecretSettings(secretSettings, GetDatabase(query), dbRestoreRoot);
-    if (!RewriteQuerySecrets(query, secretSettings, issues)) {
+    if (!RewriteQuerySettings(query, secretSettings, issues)) {
         return false;
     }
 

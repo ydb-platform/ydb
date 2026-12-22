@@ -2056,7 +2056,7 @@ void TestExternalDataSourceSettingsArePreserved(
                     CREATE EXTERNAL DATA SOURCE `%s` WITH (
                         SOURCE_TYPE = "Ydb",
                         LOCATION = "192.168.1.1:8123",
-                        DATABASE_NAME = "/Root/test/",
+                        DATABASE_NAME = "/Root/team's\\test/",
                         AUTH_METHOD = "%s"
                         %s -- TOKEN_SECRET_NAME if needed
                         %s -- TOKEN_SECRET_PATH if needed
@@ -2132,7 +2132,7 @@ void TestExternalTableSettingsArePreserved(
                     value Utf8 NOT NULL
                 ) WITH (
                     DATA_SOURCE = "%s",
-                    LOCATION = "folder",
+                    LOCATION = "team's\\folder",
                     FORMAT = "csv_with_names",
                     COMPRESSION = "gzip"
                 );

@@ -76,17 +76,18 @@ bool RewriteDataSourcePath(
     const TString& dbRestoreRoot,
     NYql::TIssues& issues)
 {
-    TString dataSourcePath;
-    if (!GetQueryStringValue(query, "DATA_SOURCE", dataSourcePath, issues)) {
+    auto settings = GetQueryStringSettings(query, {"DATA_SOURCE"}, issues);
+    if (!issues.Empty()) {
         return false;
     }
-    if (dataSourcePath.empty()) {
-        issues.AddIssue("DATA_SOURCE setting is missing or empty");
+    if (settings.size() != 1 || settings.front().Value.empty()) {
+        issues.AddIssue("Expected one non-empty DATA_SOURCE setting");
         return false;
     }
 
-    dataSourcePath = RewriteAbsolutePath(dataSourcePath, GetDatabase(query), dbRestoreRoot);
-    return RewriteCreateQuery(query, "DATA_SOURCE = '{}'", EscapeSqlString(dataSourcePath), issues);
+    auto& path = settings.front().Value;
+    path = RewriteAbsolutePath(path, GetDatabase(query), dbRestoreRoot);
+    return RewriteQuerySettings(query, settings, issues);
 }
 
 }

@@ -134,14 +134,23 @@ public:
     void Run(const TString& tableName, EIndexScope scope) override {
         const auto description = DescribeTable(tableName, Client_);
         Y_ENSURE(description, "Unable to load table description for " << tableName);
-        NDetail::CheckIndexes(tableName, *description, scope, [this](const auto& path, const auto& columns, const auto& consume) {
-            ReadTable(path, columns, consume);
-        });
+        // A failed stream may already have delivered rows. Rebuild all comparison
+        // state on retry, and let consistency failures escape without retrying.
+        NStatusHelpers::ThrowOnError(Client_.RetryOperationSync([&](TSession session) {
+            try {
+                NDetail::CheckIndexes(tableName, *description, scope, [&](const auto& path, const auto& columns, const auto& consume) {
+                    ReadTable(session, path, columns, consume);
+                });
+                return TStatus(EStatus::SUCCESS, {});
+            } catch (const NStatusHelpers::TYdbErrorException& error) {
+                return error.GetStatus();
+            }
+        }, TRetryOperationSettings().Idempotent(true)));
     }
 
 private:
-    void ReadTable(const TString& path, const NDetail::TColumns& columns, const NDetail::TConsumeRow& consume) {
-        TMaybe<TTablePartIterator> iterator;
+    void ReadTable(TSession& session, const TString& path, const NDetail::TColumns& columns,
+                   const NDetail::TConsumeRow& consume) {
         TReadTableSettings settings;
         for (const auto& column : columns) {
             settings.AppendColumns(column);
@@ -149,17 +158,12 @@ private:
         if (ProgressTracker_) {
             ProgressTracker_->Start("rows read", "Reading " + path + "...");
         }
-        NStatusHelpers::ThrowOnError(Client_.RetryOperationSync([&](TSession session) {
-            auto result = session.ReadTable(path, settings).GetValueSync();
-            if (result.IsSuccess()) {
-                iterator = result;
-            }
-            return result;
-        }));
+        auto iterator = session.ReadTable(path, settings).ExtractValueSync();
+        NStatusHelpers::ThrowOnError(iterator);
 
         size_t rows = 0;
         for (;;) {
-            auto part = iterator->ReadNext().GetValueSync();
+            auto part = iterator.ReadNext().GetValueSync();
             if (!part.IsSuccess()) {
                 if (part.EOS()) {
                     break;

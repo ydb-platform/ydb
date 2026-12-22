@@ -145,6 +145,7 @@ private:
         size_t Succeeded = 0;
         size_t DuringBuild = 0;
         bool ReusedPk = false;
+        TString UnknownCommitReason;
     };
 
     TStatus Execute(NQuery::TSession& session, const NStress::TTransaction& tx, TAttempt& attempt) {
@@ -167,7 +168,19 @@ private:
             }
             ++attempt.Succeeded;
         }
-        return transaction.Commit().ExtractValueSync();
+        auto commit = transaction.Commit().ExtractValueSync();
+        if (commit.GetStatus() == EStatus::CLIENT_RESOURCE_EXHAUSTED) {
+            // gRPC can reject the request or fail to deliver the response. Only
+            // a successful rollback of this same tx proves it did not commit.
+            const auto rollback = transaction.Rollback().ExtractValueSync();
+            if (!rollback.IsSuccess()) {
+                attempt.UnknownCommitReason = TStringBuilder() << "Rollback failed: " << rollback;
+            }
+        } else if (commit.IsTransportError() || commit.GetStatus() == EStatus::UNDETERMINED) {
+            attempt.UnknownCommitReason = "No definitive Commit response";
+        }
+        // Preserve the original status for attempt accounting and SDK backoff.
+        return commit;
     }
 
     using TCounters = TMap<TString, ui64>;
@@ -258,8 +271,13 @@ private:
                 auto result = Execute(session, tx, attempt);
                 RecordAttempt(seed, tx, attempt, result, stats);
                 reusedPk |= attempt.ReusedPk;
+                // Never pass an ambiguous Commit outcome to the idempotent retry loop.
+                if (attempt.UnknownCommitReason) {
+                    ythrow yexception() << "Unknown Commit outcome, refusing to replay: " << attempt.UnknownCommitReason << "\n"
+                        << DescribeTransaction(seed, tx, attempt.Executed, result) << result.GetIssues().ToString();
+                }
                 return result;
-            }, NQuery::TRetryOperationSettings().Idempotent(false));
+            }, NQuery::TRetryOperationSettings().Idempotent(true));
 
             const bool aborted = status.GetStatus() == EStatus::ABORTED;
             if (!status.IsSuccess() && !aborted && !IsKeyConflict(status)) {

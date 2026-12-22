@@ -2,6 +2,7 @@
 
 import json
 import logging
+import os
 import random
 import shlex
 import subprocess
@@ -250,7 +251,9 @@ class WorkloadSecondaryIndex(WorkloadBase):
                     return
                 try:
                     with log.open("wb") as output:
-                        code = _run_process(command, self.stop, stop_file, output, self.config.timeout_seconds,
+                        # Keep the transient parent PID out of the replay command logged below.
+                        args = [command[0], "--subprocess", str(os.getpid()), *command[1:]]
+                        code = _run_process(args, self.stop, stop_file, output, self.config.timeout_seconds,
                                             partial(self._record_start, schema))
                 except subprocess.TimeoutExpired:
                     self._record_failure_metrics(path, table, dml_seed, report, exit_code=None)

@@ -20,7 +20,7 @@ TMaybe<TTableDescription> DescribeTable(const TString& tableName, TTableClient c
         res = describeResult.GetTableDescription();
         return describeResult;
     };
-    auto status = client.RetryOperationSync(describeFn);
+    auto status = client.RetryOperationSync(describeFn, TRetryOperationSettings().Idempotent(true));
     NStatusHelpers::ThrowOnError(status);
     return res;
 }

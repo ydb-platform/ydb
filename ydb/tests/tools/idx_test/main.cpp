@@ -13,6 +13,14 @@
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/scheme/scheme.h>
 #include <ydb/public/sdk/cpp/include/ydb-cpp-sdk/client/table/table.h>
 
+#if defined(__linux__)
+    #include <cerrno>
+    #include <csignal>
+    #include <cstring>
+    #include <sys/prctl.h>
+    #include <unistd.h>
+#endif
+
 using namespace NYdb;
 using namespace NYdb::NTable;
 using namespace NYdb::NScheme;
@@ -128,12 +136,12 @@ static void SaveReport(const NJson::TJsonValue& report, const TString& json) {
 }
 
 int main(int argc, char** argv) {
-
     TString endpoint;
     TString database;
     TString prefix;
     TString table = "TestTable1";
     TString json;
+    int parentPid = 0;
     bool createTable = false;
     ui32 rows = 1000;
     ui32 opsPerTx = 1;
@@ -178,6 +186,8 @@ int main(int argc, char** argv) {
     opts.AddLongOption("query-log", "Log stress transactions with parameters").RequiredArgument("PATH").StoreResult(&stress.LogPath);
     opts.AddLongOption("stop-file", "Stop scheduling stress work when this file appears, then run the usual checks")
         .RequiredArgument("PATH").StoreResult(&stress.StopFile);
+    opts.AddLongOption("subprocess", "Terminate when the parent process exits (Linux only)")
+        .RequiredArgument("PARENT_PID").StoreResult(&parentPid);
     auto percentage = [&](const char* name, const char* help, ui32& value) {
         opts.AddLongOption(name, help).RequiredArgument("PERCENT").StoreResult(&value);
     };
@@ -202,6 +212,23 @@ int main(int argc, char** argv) {
     opts.SetFreeArgTitle(0, "<WORKLOAD>", GetWorkLoadList());
 
     TOptsParseResult res(&opts, argc, argv);
+    if (res.Has("subprocess")) {
+        if (parentPid <= 0) {
+            Cerr << "--subprocess requires a positive parent PID" << Endl;
+            return 1;
+        }
+#if defined(__linux__)
+        if (prctl(PR_SET_PDEATHSIG, SIGKILL) == -1) {
+            Cerr << "Cannot set parent-death signal: " << std::strerror(errno) << Endl;
+            return 1;
+        }
+        // The parent could have died before main() or while arming the signal.
+        if (const auto actualParent = getppid(); actualParent != parentPid) {
+            Cerr << "Expected parent PID " << parentPid << ", got " << actualParent << Endl;
+            return 1;
+        }
+#endif
+    }
     size_t freeArgsPos = res.GetFreeArgsPos();
 
     argv += freeArgsPos;

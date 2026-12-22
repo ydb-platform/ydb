@@ -11,6 +11,7 @@
 
 #include <ydb/library/actors/core/event_local.h>
 #include <ydb/library/actors/core/events.h>
+#include <ydb/library/actors/core/monotonic.h>
 
 #include <util/datetime/base.h>
 
@@ -162,14 +163,16 @@ namespace TEvPrivate {
     {
         const ui64 ImportId;
         const ui32 ItemIdx;
+        const TMonotonic Deadline;
         const Ydb::StatusIds::StatusCode Status;
         const TString Error;
         NKikimrSchemeOp::TTableDescription Columns;
 
-        TEvImportColumnExpressionValidationResult(ui64 id, ui32 itemIdx, Ydb::StatusIds::StatusCode status,
+        TEvImportColumnExpressionValidationResult(ui64 id, ui32 itemIdx, TMonotonic deadline, Ydb::StatusIds::StatusCode status,
             TString error, NKikimrSchemeOp::TTableDescription columns)
             : ImportId(id)
             , ItemIdx(itemIdx)
+            , Deadline(deadline)
             , Status(status)
             , Error(std::move(error))
             , Columns(std::move(columns))

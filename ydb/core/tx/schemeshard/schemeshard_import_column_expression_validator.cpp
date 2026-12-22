@@ -3,6 +3,7 @@
 #include "schemeshard_private.h"
 
 #include <ydb/core/kqp/common/column_expression_validation/client.h>
+#include <ydb/core/util/backoff.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/actors/core/hfunc.h>
 
@@ -26,20 +27,19 @@ class TImportColumnExpressionValidator : public TActorBootstrapped<TImportColumn
 
     static constexpr auto ValidationTimeout = TDuration::Minutes(3);
     static constexpr auto AttemptTimeout = TDuration::Minutes(1);
-    static constexpr auto RetryDelay = TDuration::Seconds(3);
 
 public:
     TImportColumnExpressionValidator(TActorId replyTo, ui64 importId, ui32 itemIdx, TString database,
-        NKikimrSchemeOp::TTableDescription schema)
+        NKikimrSchemeOp::TTableDescription schema, TMonotonic startedAt)
         : ReplyTo(replyTo)
         , ImportId(importId)
         , ItemIdx(itemIdx)
         , Database(std::move(database))
         , Schema(std::move(schema))
+        , Deadline(startedAt + ValidationTimeout)
     {}
 
     void Bootstrap() {
-        Deadline = TActivationContext::Now() + ValidationTimeout;
         Become(&TThis::StateWork);
         StartAttempt();
     }
@@ -54,19 +54,20 @@ private:
         if (Validation.IsActive()) {
             return;
         }
-        const auto now = TActivationContext::Now();
+        const auto& ctx = TActivationContext::AsActorContext();
+        const auto now = ctx.Monotonic();
         if (now >= Deadline) {
             return Finish(Ydb::StatusIds::TIMEOUT, "Column expression validation ran out of time");
         }
 
-        const auto attemptDeadline = Min(Deadline, now + AttemptTimeout);
+        AttemptDeadline = Min(Deadline, now + AttemptTimeout);
         const auto cookie = ++AttemptCookie;
-        Schedule(attemptDeadline - now, new TEvAttemptTimeout(cookie));
+        Schedule(AttemptDeadline, new TEvAttemptTimeout(cookie));
 
         using EMode = TValidationClient::ERouteMode;
         const auto mode = std::exchange(ForceBoardLookupOnRetry, false) ? EMode::BoardOnly : EMode::PreferLocal;
-        const auto& ctx = TActivationContext::AsActorContext();
-        HandleStep(ctx, Validation.Begin(ctx, {Database, attemptDeadline, cookie, mode}, Schema));
+        // KQP uses a wall deadline. Monotonic time bounds the budget on this node.
+        HandleStep(ctx, Validation.Begin(ctx, {Database, ctx.Now() + (AttemptDeadline - now), cookie, mode}, Schema));
     }
 
     void HandleAttemptTimeout(TEvAttemptTimeout::TPtr& ev) {
@@ -76,26 +77,38 @@ private:
 
     void HandleStep(const TActorContext& ctx, TValidationClient::TStep step) {
         if (std::holds_alternative<TValidationClient::TReadyToSend>(step)) {
-            step = Validation.Dispatch(ctx);
+            step = ctx.Monotonic() < AttemptDeadline
+                ? Validation.Dispatch(ctx)
+                : Validation.OnTimeout(ctx, AttemptCookie);
         }
 
         if (auto* failure = std::get_if<TValidationClient::TFailure>(&step)) {
+            if (failure->Kind == TValidationClient::EFailure::MissingResult) {
+                return Finish(Ydb::StatusIds::INTERNAL_ERROR, "KQP returned no column expression validation result");
+            }
             const auto error = failure->Kind == TValidationClient::EFailure::EmptyBoard
                 ? TString("No KQP node found for import database") : failure->GetErrorMessage();
             if (!NKqp::IsRetryableColumnExpressionValidationStatus(failure->Status)) {
                 return Finish(failure->Status, error);
             }
-            if (ctx.Now() + RetryDelay < Deadline) {
-                ForceBoardLookupOnRetry = failure->IsLocalKqpUnavailable();
-                Schedule(RetryDelay, new TEvents::TEvWakeup());
-                return;
-            }
-            return Finish(failure->Status, TStringBuilder() << "Column expression validation ran out of time: " << error);
+            return Retry(ctx, error, failure->IsLocalKqpUnavailable());
         }
 
         if (auto* success = std::get_if<TValidationClient::TSuccess>(&step)) {
+            if (ctx.Monotonic() >= AttemptDeadline) {
+                return Retry(ctx, "No validation result before the deadline");
+            }
             Finish(Ydb::StatusIds::SUCCESS, {}, std::move(success->Columns));
         }
+    }
+
+    void Retry(const TActorContext& ctx, TStringBuf error, bool forceBoardLookup = false) {
+        const auto retryAt = ctx.Monotonic() + Backoff.Next();
+        if (retryAt >= Deadline) {
+            return Finish(Ydb::StatusIds::TIMEOUT, TStringBuilder() << "Column expression validation ran out of time: " << error);
+        }
+        ForceBoardLookupOnRetry = forceBoardLookup;
+        Schedule(retryAt, new TEvents::TEvWakeup());
     }
 
     STATEFN(StateWork) {
@@ -114,7 +127,7 @@ private:
 
     void Finish(Ydb::StatusIds::StatusCode status, TString error, NKikimrSchemeOp::TTableDescription columns = {}) {
         Send(ReplyTo, new TEvPrivate::TEvImportColumnExpressionValidationResult(
-            ImportId, ItemIdx, status, std::move(error), std::move(columns)));
+            ImportId, ItemIdx, Deadline, status, std::move(error), std::move(columns)));
         PassAway();
     }
 
@@ -123,8 +136,10 @@ private:
     const ui32 ItemIdx;
     const TString Database;
     const NKikimrSchemeOp::TTableDescription Schema;
+    const TMonotonic Deadline;
     TValidationClient Validation;
-    TInstant Deadline;
+    TMonotonic AttemptDeadline;
+    TBackoff Backoff{TDuration::Seconds(3), TDuration::Seconds(15)};
     ui64 AttemptCookie = 0;
     bool ForceBoardLookupOnRetry = false;
 };
@@ -132,9 +147,9 @@ private:
 } // namespace
 
 IActor* CreateImportColumnExpressionValidator(TActorId replyTo, ui64 importId, ui32 itemIdx, TString database,
-    NKikimrSchemeOp::TTableDescription schema)
+    NKikimrSchemeOp::TTableDescription schema, TMonotonic startedAt)
 {
-    return new TImportColumnExpressionValidator(replyTo, importId, itemIdx, std::move(database), std::move(schema));
+    return new TImportColumnExpressionValidator(replyTo, importId, itemIdx, std::move(database), std::move(schema), startedAt);
 }
 
 } // namespace NKikimr::NSchemeShard

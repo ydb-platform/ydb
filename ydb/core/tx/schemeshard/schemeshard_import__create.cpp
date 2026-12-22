@@ -2047,6 +2047,7 @@ private:
         if (item.Table && !IsColumnTable(item) && !item.ValidatedTableColumns
             && HasColumnExpressions(item.Table->columns()))
         {
+            const auto startedAt = ctx.Monotonic();
             NKikimrSchemeOp::TTableDescription schema;
             Ydb::StatusIds::StatusCode status;
             TString error;
@@ -2057,7 +2058,7 @@ private:
             const auto database = TPath::Init(importInfo->DomainPathId, Self).PathString();
             // Keep GetScheme until the result and the downloaded scheme can be committed together.
             item.ColumnExpressionValidator = ctx.Register(CreateImportColumnExpressionValidator(
-                Self->SelfId(), msg.ImportId, msg.ItemIdx, database, std::move(schema)));
+                Self->SelfId(), msg.ImportId, msg.ItemIdx, database, std::move(schema), startedAt));
             Self->RunningImportColumnExpressionValidators.emplace(item.ColumnExpressionValidator);
             return;
         }
@@ -2090,6 +2091,10 @@ private:
         }
         if (msg.Status != Ydb::StatusIds::SUCCESS) {
             return CancelAndPersist(db, importInfo, msg.ItemIdx, msg.Error, "cannot validate column expressions");
+        }
+        if (ctx.Monotonic() >= msg.Deadline) {
+            return CancelAndPersist(db, importInfo, msg.ItemIdx,
+                "Column expression validation ran out of time", "cannot validate column expressions");
         }
 
         item.ValidatedTableColumns = std::move(msg.Columns);

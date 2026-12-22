@@ -9,6 +9,6 @@ class TTableDescription;
 namespace NKikimr::NSchemeShard {
 
 NActors::IActor* CreateImportColumnExpressionValidator(NActors::TActorId replyTo, ui64 importId, ui32 itemIdx,
-    TString database, NKikimrSchemeOp::TTableDescription schema);
+    TString database, NKikimrSchemeOp::TTableDescription schema, TMonotonic startedAt);
 
 }

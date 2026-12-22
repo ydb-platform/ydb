@@ -12,6 +12,7 @@
 #include <ydb/core/base/localdb.h>
 #include <ydb/core/base/path.h>
 #include <ydb/core/base/table_index.h>
+#include <ydb/core/discovery/discovery.h>
 #include <ydb/core/kesus/tablet/events.h>
 #include <ydb/core/kqp/common/compilation/column_expressions.h>
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
@@ -4650,7 +4651,7 @@ Y_UNIT_TEST_SUITE(TImportTests) {
         };
     }
 
-    Y_UNIT_TEST(ColumnExpressionValidationRejectsDisallowedDefault) {
+    Y_UNIT_TEST_TWIN(ColumnExpressionValidationRejectsPermanentErrors, MissingResult) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions().RunFakeConfigDispatcher(true).SetupKqpProxy(true));
         runtime.GetAppData().FeatureFlags.SetEnableDefaultFromExpression(true);
@@ -4660,10 +4661,26 @@ Y_UNIT_TEST_SUITE(TImportTests) {
             "IF(CurrentLanguageVersion() = '', 42ul, RandomNumber(1) * 0ul + 42ul)"), TS3Mock::TSettings(port));
         UNIT_ASSERT(s3.Start());
 
+        ui32 validationRequests = 0;
+        TBlockEvents<NKqp::NPrivateEvents::TEvValidateColumnExpressionsRequest> requests(runtime, [&](const auto&) {
+            ++validationRequests;
+            return MissingResult;
+        });
         constexpr ui64 importId = 100;
         TestImport(runtime, importId, "/MyRoot", Sprintf(ImportTableRequest().c_str(), port));
+        if constexpr (MissingResult) {
+            runtime.WaitFor("column expression validation requested", [&] { return !requests.empty(); });
+            const auto& request = requests.front();
+            auto response = MakeHolder<NKqp::NPrivateEvents::TEvValidateColumnExpressionsResponse>();
+            response->Record.SetStatus(Ydb::StatusIds::SUCCESS);
+            runtime.Send(new IEventHandle(request->Sender, request->Recipient, response.Release(), 0, request->Cookie));
+        }
         env.TestWaitNotification(runtime, importId);
-        UNIT_ASSERT_STRING_CONTAINS(ImportIssues(runtime, importId, Ydb::StatusIds::CANCELLED), "uses CurrentLanguageVersion");
+        UNIT_ASSERT_VALUES_EQUAL(validationRequests, 1u);
+        const TStringBuf issue = MissingResult
+            ? "KQP returned no column expression validation result"
+            : "uses CurrentLanguageVersion";
+        UNIT_ASSERT_STRING_CONTAINS(ImportIssues(runtime, importId, Ydb::StatusIds::CANCELLED), issue);
     }
 
     Y_UNIT_TEST(ImportsValidateColumnExpressionsIndependently) {
@@ -4716,7 +4733,7 @@ Y_UNIT_TEST_SUITE(TImportTests) {
         TestGetImport(runtime, firstImport, "/MyRoot", Ydb::StatusIds::SUCCESS);
     }
 
-    Y_UNIT_TEST(ImportOwnsColumnExpressionValidationAfterSchemeDownload) {
+    Y_UNIT_TEST_TWIN(ImportOwnsColumnExpressionValidationAfterSchemeDownload, DelayAcceptance) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions().RunFakeConfigDispatcher(true).SetupKqpProxy(true));
         runtime.GetAppData().FeatureFlags.SetEnableDefaultFromExpression(true);
@@ -4744,10 +4761,21 @@ Y_UNIT_TEST_SUITE(TImportTests) {
         UNIT_ASSERT_VALUES_EQUAL(validationRequests, 1u);
         TestLs(runtime, "/MyRoot/Table", false, NLs::PathNotExist);
 
-        TestCancelImport(runtime, importId + 1, "/MyRoot", importId);
-        env.TestWaitNotification(runtime, importId);
+        if constexpr (DelayAcceptance) {
+            runtime.UpdateCurrentMonotonicTime(results.front()->Get()->Deadline);
+        } else {
+            TestCancelImport(runtime, importId + 1, "/MyRoot", importId);
+            env.TestWaitNotification(runtime, importId);
+        }
         results.Stop().Unblock();
-        TestGetImport(runtime, importId, "/MyRoot", Ydb::StatusIds::CANCELLED);
+        if constexpr (DelayAcceptance) {
+            env.TestWaitNotification(runtime, importId);
+            UNIT_ASSERT_STRING_CONTAINS(ImportIssues(runtime, importId, Ydb::StatusIds::CANCELLED),
+                "Column expression validation ran out of time");
+        } else {
+            TestGetImport(runtime, importId, "/MyRoot", Ydb::StatusIds::CANCELLED);
+        }
+        UNIT_ASSERT_VALUES_EQUAL(validationRequests, 1u);
         TestLs(runtime, "/MyRoot/Table", false, NLs::PathNotExist);
     }
 
@@ -4810,21 +4838,14 @@ Y_UNIT_TEST_SUITE(TImportTests) {
         requests.clear();
 
         const auto start = runtime.GetCurrentTime();
-        TBlockEvents<TEvents::TEvWakeup> retries(runtime, [validator](const auto& ev) { return ev->Recipient == validator; });
         auto response = MakeHolder<NKqp::NPrivateEvents::TEvValidateColumnExpressionsResponse>();
         response->Record.SetStatus(Ydb::StatusIds::OVERLOADED);
         runtime.Send(new IEventHandle(validator, compiler, response.Release(), 0, cookie));
-        runtime.WaitFor("validator scheduled a retry", [&] { return !retries.empty(); });
 
         auto duplicate = MakeHolder<NKqp::NPrivateEvents::TEvValidateColumnExpressionsResponse>();
         duplicate->Record.SetStatus(Ydb::StatusIds::OVERLOADED);
         runtime.Send(new IEventHandle(validator, compiler, duplicate.Release(), 0, cookie));
-        auto staleSuccess = MakeHolder<NKqp::NPrivateEvents::TEvValidateColumnExpressionsResponse>();
-        staleSuccess->Record.SetStatus(Ydb::StatusIds::SUCCESS);
-        staleSuccess->Record.MutableResult();
-        runtime.Send(new IEventHandle(validator, compiler, staleSuccess.Release(), 0, cookie));
-        runtime.SimulateSleep(TDuration::MilliSeconds(1));
-        UNIT_ASSERT_VALUES_EQUAL(retries.size(), 1u);
+        runtime.SimulateSleep(TDuration::Seconds(1));
         UNIT_ASSERT(requests.empty());
         TestLs(runtime, "/MyRoot/Table", false, NLs::PathNotExist);
 
@@ -4833,18 +4854,26 @@ Y_UNIT_TEST_SUITE(TImportTests) {
             env.TestWaitNotification(runtime, importId);
             runtime.WaitFor("validator was cancelled", [&] { return !runtime.FindActor(validator); });
 
-            retries.Stop().Unblock();
+            runtime.SimulateSleep(TDuration::Seconds(5));
             TestGetImport(runtime, importId, "/MyRoot", Ydb::StatusIds::CANCELLED);
             UNIT_ASSERT_C(requests.empty(), "Cancelled import restarted column expression validation");
             return;
         }
 
-        retries.Stop().Unblock();
         runtime.WaitFor("validator sent a new validation request", [&] { return !requests.empty(); });
         UNIT_ASSERT_VALUES_EQUAL(requests.front()->Get()->Record.GetLogicalDatabase(), "/MyRoot");
         UNIT_ASSERT_VALUES_EQUAL(requests.front()->Sender, validator);
         UNIT_ASSERT_UNEQUAL(requests.front()->Cookie, cookie);
         UNIT_ASSERT(runtime.GetCurrentTime() - start >= TDuration::Seconds(3));
+
+        auto staleSuccess = MakeHolder<NKqp::NPrivateEvents::TEvValidateColumnExpressionsResponse>();
+        staleSuccess->Record.SetStatus(Ydb::StatusIds::SUCCESS);
+        staleSuccess->Record.MutableResult();
+        runtime.Send(new IEventHandle(validator, compiler, staleSuccess.Release(), 0, cookie));
+        runtime.SimulateSleep(TDuration::MilliSeconds(1));
+        TestLs(runtime, "/MyRoot/Table", false, NLs::PathNotExist);
+        UNIT_ASSERT_VALUES_EQUAL(requests.size(), 1u);
+
         requests.Stop().Unblock();
         env.TestWaitNotification(runtime, importId);
         TestGetImport(runtime, importId, "/MyRoot", Ydb::StatusIds::SUCCESS);
@@ -4950,6 +4979,8 @@ Y_UNIT_TEST_SUITE(TImportTests) {
 
         runtime.UpdateCurrentTime(deadline);
         if constexpr (DeliverLateSuccess) {
+            // A backward wall-clock adjustment cannot extend the elapsed attempt.
+            runtime.UpdateCurrentWallTime(deadline - TDuration::Seconds(1));
             auto success = MakeHolder<NKqp::NPrivateEvents::TEvValidateColumnExpressionsResponse>();
             success->Record.SetStatus(Ydb::StatusIds::SUCCESS);
             success->Record.MutableResult();
@@ -5304,6 +5335,68 @@ Y_UNIT_TEST_SUITE(TImportTests) {
             }
             primary_key: "key"
         )pb", {TTestData("1,42\n", "")});
+    }
+
+    Y_UNIT_TEST(ColumnExpressionValidationUnavailableDatabaseDoesNotBlockAnotherImport) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().RunFakeConfigDispatcher(true).SetupKqpProxy(true));
+        runtime.GetAppData().FeatureFlags.SetEnableDefaultFromExpression(true);
+
+        ui64 txId = 100;
+        const TString tenant = "/MyRoot/Tenant";
+        TestCreateSubDomain(runtime, ++txId, "/MyRoot", R"pb(
+            Name: "Tenant"
+            PlanResolution: 50
+            TimeCastBucketsPerMediator: 2
+        )pb");
+        env.TestWaitNotification(runtime, txId);
+
+        TPortManager ports;
+        const auto port = ports.GetPort();
+        TS3Mock s3(ConvertTestData(ColumnExpressionLookupBackup()), TS3Mock::TSettings(port));
+        UNIT_ASSERT(s3.Start());
+
+        using TNavigate = NSchemeCache::TSchemeCacheNavigate;
+        auto failTenantLookup = runtime.AddObserver<TEvTxProxySchemeCache::TEvNavigateKeySetResult>([&](const auto& ev) {
+            auto& lookup = *ev->Get()->Request;
+            if (lookup.ResultSet.empty()) {
+                return;
+            }
+            auto& entry = lookup.ResultSet.front();
+            if (entry.Operation == TNavigate::OpPath && !entry.RedirectRequired && CanonizePath(entry.Path) == tenant) {
+                entry.Status = TNavigate::EStatus::LookupError;
+                lookup.ErrorCount = 1;
+            }
+        });
+        TBlockEvents<TEvDiscovery::TEvError> unavailable(runtime, [](const auto& ev) {
+            return ev->Get()->Status == TEvDiscovery::TEvError::RESOLVE_ERROR;
+        });
+        const auto unavailableImportId = ++txId;
+        TestImport(runtime, unavailableImportId, tenant, Sprintf(R"pb(
+            ImportFromS3Settings {
+                endpoint: "localhost:%d"
+                scheme: HTTP
+                items { destination_path: "/MyRoot/Tenant/Table" }
+            }
+        )pb", port));
+        runtime.WaitFor("nested database lookup failed", [&] { return !unavailable.empty(); });
+        const auto validator = unavailable.front()->Recipient;
+        runtime.EnableScheduleForActor(validator);
+        TBlockEvents<TEvents::TEvWakeup> retry(runtime, [validator](const auto& ev) { return ev->Recipient == validator; });
+        unavailable.Stop().Unblock();
+        runtime.WaitFor("nested validation is waiting to retry", [&] { return !retry.empty(); });
+
+        const auto healthyImportId = ++txId;
+        TestImport(runtime, healthyImportId, "/MyRoot", Sprintf(ImportTableRequest().c_str(), port));
+        env.TestWaitNotification(runtime, healthyImportId);
+        TestGetImport(runtime, healthyImportId, "/MyRoot", Ydb::StatusIds::SUCCESS);
+        UNIT_ASSERT(runtime.FindActor(validator));
+
+        runtime.AdvanceCurrentTime(TDuration::Minutes(3));
+        retry.Stop().Unblock();
+        env.TestWaitNotification(runtime, unavailableImportId);
+        TestGetImport(runtime, unavailableImportId, tenant, Ydb::StatusIds::CANCELLED);
+        TestLs(runtime, tenant + "/Table", false, NLs::PathNotExist);
     }
 
     void RollbackImplicitDirectory(TTestBasicRuntime& runtime, ui64 txId, const TString& database) {

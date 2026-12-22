@@ -77,8 +77,10 @@ message TPersistentBufferChunkMapLogRecord {
     // The persistent buffer write sequence at the last chunk release. New data headers must order after
     // it: released chunks are not read at restore, so their headers do not raise the sequence found on disk.
     optional uint64 WriteSequenceAtLastChunkRelease = 3;
-    // Physical chunk index -> WriteSequenceAtLastChunkRelease at the time the chunk was acquired, absent
-    // if zero. Restore ignores data headers of the chunk with a lower or equal write sequence: they were
-    // left there before the chunk was released.
+    // Physical chunk index -> WriteSequenceAtLastChunkRelease at acquisition, omitted if zero.
+    // Restore skips data headers in that chunk up to and including this sequence.
+    // For example, chunk A still holds a live record at sequence 10. PB releases chunk B at 11,
+    // reacquires it and writes sequence 12. Restore must skip B's old header at 11 and keep 12.
+    // Applying the same cutoff to A would also discard its live record at 10.
     map<uint32, uint64> IgnoreHeadersThroughSequence = 4;
 }

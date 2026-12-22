@@ -110,8 +110,7 @@ namespace NKikimr::NDDisk {
         auto it = std::ranges::find(PersistentBufferChunks, chunkIdx, &TPersistentBufferChunk::ChunkIdx);
         Y_DEBUG_ABORT_UNLESS(it != PersistentBufferChunks.end());
         PersistentBufferChunks.erase(it);
-        PersistentBufferWriteSequenceAtLastChunkRelease = Max(
-            PersistentBufferWriteSequenceAtLastChunkRelease, ev->Get()->WriteSequence);
+        PersistentBufferWriteSequence = Max(PersistentBufferWriteSequence, ev->Get()->WriteSequence);
         auto ticket = std::make_shared<TLogTicket>();
         IssuePDiskLogRecord(TLogSignature::SignaturePersistentBufferChunkMap, 0,
             CreatePersistentBufferChunkMapSnapshot(), &PersistentBufferChunkMapSnapshotLsn,
@@ -311,7 +310,7 @@ namespace NKikimr::NDDisk {
         // every new one gets a greater sequence.
         PersistentBufferChunks.push_back({
             .ChunkIdx = chunkIdx,
-            .IgnoreHeadersThroughSequence = PersistentBufferWriteSequenceAtLastChunkRelease,
+            .IgnoreHeadersThroughSequence = PersistentBufferWriteSequence,
         });
         auto ticket = std::make_shared<TLogTicket>();
         IssuePDiskLogRecord(TLogSignature::SignaturePersistentBufferChunkMap,
@@ -538,7 +537,7 @@ namespace NKikimr::NDDisk {
             }
         }
         record.SetUniqueId(PersistentBufferUniqueId);
-        record.SetWriteSequenceAtLastChunkRelease(PersistentBufferWriteSequenceAtLastChunkRelease);
+        record.SetWriteSequenceAtLastChunkRelease(PersistentBufferWriteSequence);
         Y_ABORT_UNLESS(PersistentBufferUniqueId != 0);
         return record;
     }

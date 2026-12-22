@@ -155,7 +155,7 @@ namespace {
     TDDiskActor::TDDiskActor(TVDiskConfig::TBaseInfo&& baseInfo, TIntrusivePtr<TBlobStorageGroupInfo> info,
             TPersistentBufferFormat&& pbFormat, TDDiskConfig&& ddiskConfig,
             TIntrusivePtr<NMonitoring::TDynamicCounters> counters, const std::vector<TPersistentBufferChunk>& initPersistentBufferChunks,
-            ui64 persistentBufferUniqueId, ui64 persistentBufferWriteSequenceAtLastChunkRelease,
+            ui64 persistentBufferUniqueId, ui64 persistentBufferWriteSequence,
             TIntrusivePtr<TPDiskParams> pDiskParams, NPDisk::TDiskFormatPtr diskFormat
 #if defined(__linux__)
             , std::shared_ptr<NPDisk::IUringRouterClient> uringRouter
@@ -164,7 +164,7 @@ namespace {
         : TDDiskActor(std::move(baseInfo), std::move(info), std::move(pbFormat), std::move(ddiskConfig), counters, true)
     {
         PersistentBufferUniqueId = persistentBufferUniqueId;
-        PersistentBufferWriteSequence = persistentBufferWriteSequenceAtLastChunkRelease;
+        PersistentBufferWriteSequence = persistentBufferWriteSequence;
         PDiskParams = pDiskParams;
         DiskFormat = std::move(diskFormat);
 #if defined(__linux__)

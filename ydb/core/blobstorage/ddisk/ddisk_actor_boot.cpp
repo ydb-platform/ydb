@@ -170,7 +170,7 @@ namespace NKikimr::NDDisk {
                 });
             }
             PersistentBufferUniqueId = chunkMap.GetUniqueId();
-            PersistentBufferWriteSequenceAtLastChunkRelease = chunkMap.GetWriteSequenceAtLastChunkRelease();
+            PersistentBufferWriteSequence = chunkMap.GetWriteSequenceAtLastChunkRelease();
         }
         Send(BaseInfo.PDiskActorID, NActors::NewEvent<NPDisk::TEvReadLog>(PDiskParams->Owner, PDiskParams->OwnerRound));
     }
@@ -343,7 +343,7 @@ namespace NKikimr::NDDisk {
         }
         auto pbActor = std::make_unique<TDDiskActor>(TVDiskConfig::TBaseInfo(BaseInfo),
             Info, TPersistentBufferFormat(PersistentBufferFormat), TDDiskConfig(Config), CountersParent,
-            PersistentBufferChunks, PersistentBufferUniqueId, PersistentBufferWriteSequenceAtLastChunkRelease,
+            PersistentBufferChunks, PersistentBufferUniqueId, PersistentBufferWriteSequence,
             PDiskParams, std::move(format)
 #if defined(__linux__)
             , UringRouter

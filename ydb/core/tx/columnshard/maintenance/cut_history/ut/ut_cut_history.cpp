@@ -132,7 +132,7 @@ public:
         if (group) {
             History.emplace_back(Controller->GetTheOnlyShard()->Generation() + 1, *group);
         }
-        Runtime.Send(IEventHandle::Create(TabletActor, Sender, new TKikimrEvents::TEvPoisonPill));
+        Runtime.Send(new IEventHandle(TabletActor, Sender, new TKikimrEvents::TEvPoisonPill));
         Boot();
     }
 
@@ -483,7 +483,7 @@ public:
                 failMetadata = false;
             }
             auto* replacement = NActors::NewEvent<TCacheEvents::TEvAskData>(ask->GetConsumer(), std::move(addresses), std::move(callback));
-            TAutoPtr<IEventHandle> handle = IEventHandle::Create(ev->Recipient, ev->Sender, replacement, ev->Flags, ev->Cookie);
+            THolder<IEventHandle> handle(IEventHandle::Create(ev->Recipient, ev->Sender, replacement, ev->Flags, ev->Cookie));
             handle->Rewrite(ev->GetTypeRewrite(), ev->GetRecipientRewrite());
             ev.Reset(handle.Release());
         });

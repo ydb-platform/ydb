@@ -2239,7 +2239,7 @@ Y_UNIT_TEST_SUITE(TColumnShardInit) {
                 const auto* msg = ev->Get<TEvTablet::TEvRestored>();
                 if (msg->TabletID == tabletId && !msg->Follower && !injected) {
                     injected = true;
-                    runtime.Send(IEventHandle::Create(msg->UserTabletActor, TActorId(),
+                    runtime.Send(new IEventHandle(msg->UserTabletActor, TActorId(),
                                      new TEvents::TEvUndelivered(NConsole::TEvConfigsDispatcher::EvSetConfigSubscriptionRequest,
                                          TEvents::TEvUndelivered::ReasonActorUnknown)), 0, true);
                 }
@@ -5147,7 +5147,7 @@ Y_UNIT_TEST_SUITE(TColumnShardConfigRuntime) {
         if (nodePortionsCountLimit) {
             columnShardConfig->SetNodePortionsCountLimit(*nodePortionsCountLimit);
         }
-        runtime.Send(IEventHandle::Create(shardActor, edge, request.Release()));
+        runtime.Send(new IEventHandle(shardActor, edge, request.Release()));
         TAutoPtr<IEventHandle> handle;
         runtime.GrabEdgeEventRethrow<NConsole::TEvConsole::TEvConfigNotificationResponse>(handle);
         UNIT_ASSERT(handle);

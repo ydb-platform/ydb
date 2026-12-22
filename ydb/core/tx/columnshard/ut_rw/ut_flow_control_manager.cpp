@@ -211,7 +211,7 @@ public:
         // FCM takes the publishing node from Sender, not from the payload. ReplyTo lives on the
         // local test node, so a fake service Sender is what lets tests heat node 42.
         const TActorId sender(nodeId, TStringBuf("seedFcmStat"));
-        Runtime.Send(IEventHandle::Create(TFlowControlManagerServiceOperator::MakeServiceId(Runtime.GetNodeId(0)), sender,
+        Runtime.Send(new IEventHandle(TFlowControlManagerServiceOperator::MakeServiceId(Runtime.GetNodeId(0)), sender,
                          new TEvNodeOverloadStatus(status, generation)), 0, true);
         return generation;
     }
@@ -375,7 +375,7 @@ void InstallFakeShardWriteResponder(
                 // Prefer a real node id so FCM tablet→node learning matches remoted service addressing.
                 // Must use (nodeId, poolId, localId, hint) — TActorId(ui32, ui64) is the raw (x1,x2) ctor.
                 const ui32 tabletNodeId = ev->Sender.NodeId() ? ev->Sender.NodeId() : rt.GetNodeId(0);
-                rt.Schedule(IEventHandle::Create(ev->Sender, TActorId(tabletNodeId, 0, shardTabletId, 0), factory(shardTabletId).release()),
+                rt.Schedule(new IEventHandle(ev->Sender, TActorId(tabletNodeId, 0, shardTabletId, 0), factory(shardTabletId).release()),
                     TDuration::Zero());
                 return true;
             }

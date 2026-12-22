@@ -495,7 +495,7 @@ Y_UNIT_TEST_SUITE(TDuplicateManagerActorTests) {
         UNIT_ASSERT(subscriberBefore->FilterReady);
 
         auto subscriberAfter = std::make_shared<TTestFilterSubscriber>();
-        runtime.Send(NActors::IEventHandle::Create(actorId, edgeActor, new NActors::TEvents::TEvPoison()), 0);
+        runtime.Send(new NActors::IEventHandle(actorId, edgeActor, new NActors::TEvents::TEvPoison()), 0);
         runtime.Send(MakeFilterRequestHandle(actorId, edgeActor, 1, 100, subscriberAfter));
 
         NActors::TDispatchOptions poisonOptions;

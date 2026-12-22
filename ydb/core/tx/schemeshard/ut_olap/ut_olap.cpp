@@ -35,7 +35,7 @@ using TTypeInfo = NScheme::TTypeInfo;
 bool IsSchemeTxCompleted(TTestBasicRuntime& runtime, ui64 txId) {
     const TActorId subscriber = NSchemeShardUT_Private::CreateNotificationSubscriber(runtime, TTestTxConfig::SchemeShard);
     const TActorId sender = runtime.AllocateEdgeActor();
-    runtime.Send(IEventHandle::Create(subscriber, sender, new TEvSchemeShard::TEvNotifyTxCompletion(txId)));
+    runtime.Send(new IEventHandle(subscriber, sender, new TEvSchemeShard::TEvNotifyTxCompletion(txId)));
 
     TAutoPtr<IEventHandle> handle;
     const auto* ev = runtime.GrabEdgeEventIf<TEvSchemeShard::TEvNotifyTxCompletionResult>(

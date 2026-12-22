@@ -324,7 +324,7 @@ Y_UNIT_TEST_SUITE(TExportActorLifecycle) {
             error.SetResponseCode(Aws::Http::HttpResponseCode::TOO_MANY_REQUESTS);
             using TResponse = NWrappers::TEvExternalStorage::TEvUploadPartResponse;
             runtime.Send(
-                IEventHandle::Create(ev->Sender, ev->Recipient, new TResponse(TString(request.GetKey()), TResponse::TOutcome(error))), 0, true);
+                new IEventHandle(ev->Sender, ev->Recipient, new TResponse(TString(request.GetKey()), TResponse::TOutcome(error))), 0, true);
             ev.Reset();
         });
 
@@ -397,7 +397,7 @@ Y_UNIT_TEST_SUITE(TExportActorLifecycle) {
         // for asynchronous HTTP requests in the simulated actor runtime.
         auto storageObserver = runtime.AddObserver<NWrappers::TEvExternalStorage::TEvPutObjectRequest>([&](auto& ev) {
             using TResponse = NWrappers::TEvExternalStorage::TEvPutObjectResponse;
-            runtime.Send(IEventHandle::Create(ev->Sender, ev->Recipient, new TResponse(TString(ev->Get()->Request.GetKey()),
+            runtime.Send(new IEventHandle(ev->Sender, ev->Recipient, new TResponse(TString(ev->Get()->Request.GetKey()),
                                                                          TResponse::TOutcome(Aws::S3::Model::PutObjectResult()))), 0, true);
             ev.Reset();
         });
@@ -461,7 +461,7 @@ Y_UNIT_TEST_SUITE(TExportActorLifecycle) {
             UNIT_ASSERT(!completed->Get()->Record.GetOpResult().GetSuccess());
             UNIT_ASSERT_STRING_CONTAINS(completed->Get()->Record.GetOpResult().GetExplain(), error);
         } else {
-            runtime.Send(IEventHandle::Create(exportActor, sender, new TEvents::TEvPoisonPill()), 0, true);
+            runtime.Send(new IEventHandle(exportActor, sender, new TEvents::TEvPoisonPill()), 0, true);
             TestWaitCondition(runtime, "export actor stopped", [&]() {
                 return GetExportActorsAliveCounter(runtime) == 0;
             });
@@ -573,17 +573,17 @@ Y_UNIT_TEST_SUITE(TExportActorLifecycle) {
             // Keep the cancelled actor alive until a late scan error has been handled.
             const NOlap::NBackground::TSessionControlContainer control(std::make_shared<NOlap::NBackground::TFakeStatusChannel>(),
                 std::make_shared<NOlap::NExport::TAbortSessionControl>("CS::EXPORT", "1"));
-            runtime.Send(IEventHandle::Create(exportActorId, sender, new NOlap::NBackground::TEvSessionControl(control)));
+            runtime.Send(new IEventHandle(exportActorId, sender, new NOlap::NBackground::TEvSessionControl(control)));
             TestWaitCondition(runtime, "cancel state save blocked", [&]() {
                 return cancelSaveBlocked;
             });
-            runtime.Send(IEventHandle::Create(exportActorId, sender, new NKqp::TEvKqpCompute::TEvScanError()));
+            runtime.Send(new IEventHandle(exportActorId, sender, new NKqp::TEvKqpCompute::TEvScanError()));
             TestWaitCondition(runtime, "late scan error handled", [&]() {
                 return ack->Val() == 0;
             });
         }
 
-        runtime.Send(IEventHandle::Create(exportActorId, sender, new TEvents::TEvPoisonPill()));
+        runtime.Send(new IEventHandle(exportActorId, sender, new TEvents::TEvPoisonPill()));
         TestWaitCondition(runtime, "export actor stopped", [&]() {
             return GetExportActorsAliveCounter(runtime) == 0;
         });

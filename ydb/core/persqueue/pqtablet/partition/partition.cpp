@@ -5439,6 +5439,7 @@ void TPartition::Handle(TEvPQ::TEvSubDomainStatus::TPtr& ev, const TActorContext
         }
         LegacySubDomainClear = true;
     } else {
+        // Storage field presence distinguishes a legacy combined block from a confirmed quota violation.
         const bool changed = SubDomainDiskQuotaExceeded != quota || SubDomainStorageSpaceExhausted != storage
             || (quota && SubDomainStorageSpaceKnown != storageKnown);
         SubDomainStorageSpaceKnown = storageKnown;

@@ -365,6 +365,7 @@ void TInitMetaStep::LoadMeta(const NKikimrClient::TResponse& kvResponse) {
         const bool storage = meta.GetSubDomainStorageSpaceExhausted();
         if (Partition()->HasSubDomainSpaceStatus()) {
             // Keep the current balancer notification and persist it with the next batch.
+            // A set quota bit without a storage field denotes a combined block.
             Partition()->SubDomainSpaceStatusDirty = Partition()->SubDomainDiskQuotaExceeded != quota
                 || Partition()->SubDomainStorageSpaceExhausted != storage
                 || (quota && Partition()->SubDomainStorageSpaceKnown != meta.HasSubDomainStorageSpaceExhausted());

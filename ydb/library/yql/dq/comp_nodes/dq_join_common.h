@@ -561,6 +561,33 @@ template <TSpillerSettings Settings> class TAnyRows {
     TBucket Unique_;
 };
 
+// After spilled ANY probe pairs move to ProbeState, probing only needs the
+// remaining in-memory pages. Spilled buckets must not come back from disk here.
+class TInMemoryRows {
+  public:
+    explicit TInMemoryRows(TBuckets buckets) {
+        for (TBucket& bucket : buckets) {
+            MKQL_ENSURE(!bucket.IsSpilled(), "spilled ANY probe bucket left for in-memory probing");
+            bucket.DetatchBuildingPage();
+            for (TPackResult& page : bucket.ReleaseInMemoryPages()) {
+                if (!page.Empty()) {
+                    Pages_.push_back(std::move(page));
+                }
+            }
+        }
+    }
+
+    FetchResult<TPackResult> FetchRow() {
+        if (auto page = GetFrontOrNull(Pages_)) {
+            return One<TPackResult>{std::move(*page)};
+        }
+        return Finish{};
+    }
+
+  private:
+    TMKQLDeque<TPackResult> Pages_;
+};
+
 constexpr size_t PrefetchBatchRows = 32;
 
 template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class THybridHashJoin {
@@ -640,10 +667,7 @@ template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class 
             , Spiller(self.Spiller_, self.Layouts_.Probe, std::move(state.ProbeState))
         {
             if (state.ProbeSpiller) {
-                // Spilled pairs have already moved to ProbeState. Only distinct
-                // in-memory rows remain in the probe source.
-                Probe.template emplace<TStoredRows>(self.Spiller_, self.Layouts_.Probe,
-                                                    std::move(state.ProbeSpiller->GetBuckets()));
+                Probe.template emplace<TInMemoryRows>(std::move(state.ProbeSpiller->GetBuckets()));
             }
             // The final dump pops pages from the back. Write the oldest pages first.
             if (self.Any_.Build || self.Any_.Probe) {
@@ -665,7 +689,7 @@ template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class 
                                           inMemoryBuckets, spilledBuckets));
         }
 
-        std::variant<Source, TStoredRows> Probe;
+        std::variant<Source, TInMemoryRows> Probe;
         TProbeSpiller<Settings> Spiller;
         std::optional<TPackResult> FetchedPack;
         ui32 ResumeIndex = 0;
@@ -817,6 +841,10 @@ template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class 
 
     struct Finish {};
 
+    bool CanSpill() const {
+        return !!Spiller_;
+    }
+
     bool SkipsProbeRow(TSingleTuple tuple) {
         if constexpr (Join.Mark) {
             return Mark_->SkipsProbeRow(tuple);
@@ -907,8 +935,8 @@ template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class 
     template <bool HasFilter>
     EFetchResult MatchRowsImpl([[maybe_unused]] TComputationContext& ctx, auto consume, auto isFull,
                                [[maybe_unused]] TPackedTuplePairFilter* filter) {
-        auto notEnoughMemory = [hasSpiller = !!Spiller_] {
-            return hasSpiller && TlsAllocState->IsMemoryYellowZoneEnabled();
+        auto notEnoughMemory = [this] {
+            return CanSpill() && TlsAllocState->IsMemoryYellowZoneEnabled();
         };
         auto finishProbeRow = [&](TSingleTuple probeRow, bool found) {
             if constexpr (Join.Mark) {
@@ -1360,39 +1388,48 @@ template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class 
                         }
                     }
                     if (table->CurrentProbePack.has_value()) {
-                        ui32 idx = 0;
-                        for (TSingleTuple probeTuple : *table->CurrentProbePack) {
-                            if (idx++ < table->ProbeResumeIndex) {
-                                continue;
-                            }
-                            // A nonzero cursor resumes the same accepted row after an output flush.
-                            if (Any_.Probe && !table->BuildCursor &&
-                                !AnyRows_->Accept(state.SelectedPair->BucketIndex, probeTuple)) {
-                                continue;
-                            }
-                            bool matched = false;
-                            if constexpr (TracksProbeMatches()) {
-                                MKQL_ENSURE(!table->CurrentMatchBits.Empty(),
-                                            "missing current probe page match state");
-                                matched = table->CurrentMatchBits.Get(idx - 1);
-                            }
-                            if (!lookupToTable(table->Table, probeTuple, table->BuildCursor, matched)) {
+                        const auto processProbePack = [&]<bool AnyProbe>() {
+                            ui32 idx = 0;
+                            for (TSingleTuple probeTuple : *table->CurrentProbePack) {
+                                if (idx++ < table->ProbeResumeIndex) {
+                                    continue;
+                                }
+                                // A nonzero cursor resumes the same accepted row after an output flush.
+                                if constexpr (AnyProbe) {
+                                    if (!table->BuildCursor &&
+                                        !AnyRows_->Accept(state.SelectedPair->BucketIndex, probeTuple)) {
+                                        continue;
+                                    }
+                                }
+                                bool matched = false;
+                                if constexpr (TracksProbeMatches()) {
+                                    MKQL_ENSURE(!table->CurrentMatchBits.Empty(),
+                                                "missing current probe page match state");
+                                    matched = table->CurrentMatchBits.Get(idx - 1);
+                                }
+                                if (!lookupToTable(table->Table, probeTuple, table->BuildCursor, matched)) {
+                                    if constexpr (TracksProbeMatches()) {
+                                        table->CurrentMatchBits.Set(idx - 1, matched);
+                                    }
+                                    table->ProbeResumeIndex = idx - 1;
+                                    return true;
+                                }
+                                if (lastProbePass) {
+                                    finishProbeRow(probeTuple, matched);
+                                }
                                 if constexpr (TracksProbeMatches()) {
                                     table->CurrentMatchBits.Set(idx - 1, matched);
                                 }
-                                table->ProbeResumeIndex = idx - 1;
-                                return EFetchResult::One;
+                                if (isFull()) {
+                                    table->ProbeResumeIndex = idx;
+                                    return true;
+                                }
                             }
-                            if (lastProbePass) {
-                                finishProbeRow(probeTuple, matched);
-                            }
-                            if constexpr (TracksProbeMatches()) {
-                                table->CurrentMatchBits.Set(idx - 1, matched);
-                            }
-                            if (isFull()) {
-                                table->ProbeResumeIndex = idx;
-                                return EFetchResult::One;
-                            }
+                            return false;
+                        };
+                        if (Any_.Probe ? processProbePack.template operator()<true>()
+                                       : processProbePack.template operator()<false>()) {
+                            return EFetchResult::One;
                         }
                         if constexpr (TracksProbeMatches()) {
                             MKQL_ENSURE(!table->CurrentMatchBits.Empty(),

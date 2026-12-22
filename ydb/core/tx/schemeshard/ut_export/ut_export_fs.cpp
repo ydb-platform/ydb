@@ -1022,7 +1022,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardExportToFsTests) {
         TestDescribeResult(DescribePath(runtime, "/MyRoot/export-102"), {NLs::PathExist, NLs::PathIdEqual(dirId)});
     }
 
-    Y_UNIT_TEST_TWIN(ExportCleanupPreservesReplacementDirectory, ReplaceTable) {
+    Y_UNIT_TEST_QUAD(ExportPreservesReplacementDirectory, Cleanup, ReplaceTable) {
         TTempDir tempDir;
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);
@@ -1036,9 +1036,11 @@ Y_UNIT_TEST_SUITE(TSchemeShardExportToFsTests) {
         TestCreateTable(runtime, 100, "/MyRoot", table);
         env.TestWaitNotification(runtime, 100);
 
-        NActors::TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> drops(runtime, [&](const auto& ev) {
-            const auto operation = ev->Get()->Record.GetTransaction(0).GetOperationType();
-            return operation == (ReplaceTable ? NKikimrSchemeOp::ESchemeOpDropTable : NKikimrSchemeOp::ESchemeOpRmDir);
+        const auto operation = Cleanup
+            ? (ReplaceTable ? NKikimrSchemeOp::ESchemeOpDropTable : NKikimrSchemeOp::ESchemeOpRmDir)
+            : (ReplaceTable ? NKikimrSchemeOp::ESchemeOpBackup : NKikimrSchemeOp::ESchemeOpCreateConsistentCopyTables);
+        NActors::TBlockEvents<TEvSchemeShard::TEvModifySchemeTransaction> proposals(runtime, [&](const auto& ev) {
+            return ev->Get()->Record.GetTransaction(0).GetOperationType() == operation;
         });
         TestExport(runtime, 101, "/MyRoot", Sprintf(R"(
             ExportToFsSettings {
@@ -1046,8 +1048,8 @@ Y_UNIT_TEST_SUITE(TSchemeShardExportToFsTests) {
                 items { source_path: "/MyRoot/Table" destination_path: "backup/Table" }
             }
         )", tempDir.Path().c_str()));
-        runtime.WaitFor("automatic cleanup proposal", [&] { return !drops.empty(); });
-        drops.Stop();
+        runtime.WaitFor("export proposal", [&] { return !proposals.empty(); });
+        proposals.Stop();
 
         if (ReplaceTable) {
             TestDropTable(runtime, 102, "/MyRoot/export-101", "0");
@@ -1070,9 +1072,12 @@ Y_UNIT_TEST_SUITE(TSchemeShardExportToFsTests) {
         TestDescribeResult(replacement, {NLs::PathExist});
         const auto pathId = replacement.GetPathDescription().GetSelf().GetPathId();
 
-        drops.Unblock();
+        proposals.Unblock();
         env.TestWaitNotification(runtime, 101);
-        TestGetExport(runtime, 101, "/MyRoot", Ydb::StatusIds::SUCCESS);
+        TestGetExport(runtime, 101, "/MyRoot", Cleanup ? Ydb::StatusIds::SUCCESS : Ydb::StatusIds::CANCELLED);
+        if (!Cleanup) {
+            UNIT_ASSERT(!FileExists(MakeExportPath(tempDir.Path(), "backup/Table", "scheme.pb")));
+        }
         TestForgetExport(runtime, 106, "/MyRoot", 101);
         env.TestWaitNotification(runtime, 101);
         TestGetExport(runtime, 101, "/MyRoot", Ydb::StatusIds::NOT_FOUND);

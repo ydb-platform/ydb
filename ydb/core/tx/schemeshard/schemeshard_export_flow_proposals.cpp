@@ -407,6 +407,7 @@ THolder<TEvSchemeShard::TEvModifySchemeTransaction> BackupPropose(
     auto& modifyScheme = *record.AddTransaction();
     modifyScheme.SetOperationType(NKikimrSchemeOp::ESchemeOpBackup);
     modifyScheme.SetInternal(true);
+    modifyScheme.AddApplyIf()->SetPathId(exportInfo.ExportPathId.LocalPathId);
 
     const TPath exportPath = TPath::Init(exportInfo.ExportPathId, ss);
     auto& task = *modifyScheme.MutableBackup();

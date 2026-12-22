@@ -35,6 +35,11 @@ namespace NKikimr::NKqp::NScheduler::NHdrf::NDynamic {
             std::atomic<ui8> SnapshotIdx = 0;      // protected by mutex
     };
 
+    struct TMemoryDemandLeaf {
+        std::atomic<ui64> MemoryDemand = 0;
+        std::atomic<ui64> PendingOptionalDemand = 0;
+    };
+
     struct TTreeElement : public virtual NHdrf::TTreeElementBase<ETreeType::DYNAMIC> {
         std::atomic<ui64> CpuUsage = 0;
         std::atomic<ui64> CpuMaxDemand = 0;
@@ -48,9 +53,6 @@ namespace NKikimr::NKqp::NScheduler::NHdrf::NDynamic {
         std::atomic<ui64> ReadBurstUsage = 0;
 
         std::atomic<ui64> AllMemoryUsage = 0;
-        std::atomic<ui64> ElasticMemoryUsage = 0;
-        std::atomic<ui64> AllMemoryDemand = 0;
-        std::atomic<ui64> ElasticMemoryDemand = 0;
         std::atomic<ui64> AllMemoryFairShare = Infinity();
         std::atomic<ui64> ElasticMemoryFairShare = Infinity();
 
@@ -58,18 +60,12 @@ namespace NKikimr::NKqp::NScheduler::NHdrf::NDynamic {
 
         explicit TTreeElement(const TId& id) : TTreeElementBase(id) {}
 
-        ui64 GetMandatoryMemoryUsage() const {
-            const ui64 all = AllMemoryUsage;
-            const ui64 elastic = ElasticMemoryUsage;
-            return all > elastic ? all - elastic : 0;
-        }
-
         TPool* GetParent() const;
 
         virtual NSnapshot::TTreeElement* TakeSnapshot() = 0;
     };
 
-    class TQuery : public TTreeElement, public NHdrf::TQuery<ETreeType::DYNAMIC>, public TSnapshotSwitch<NSnapshot::TQueryPtr>, public std::enable_shared_from_this<TQuery> {
+    class TQuery : public TTreeElement, public TMemoryDemandLeaf, public NHdrf::TQuery<ETreeType::DYNAMIC>, public TSnapshotSwitch<NSnapshot::TQueryPtr>, public std::enable_shared_from_this<TQuery> {
     public:
         // TODO: pass delay params directly to actors from table_service_config
         TQuery(const TQueryId& id, const TDelayParams* delayParams, bool initializeCpuDemand, bool readOnly = false);
@@ -143,7 +139,7 @@ namespace NKikimr::NKqp::NScheduler::NHdrf::NDynamic {
     };
 
     // The memory of the default pool is accounted, but not limited by the pool itself
-    class TDefaultPool : public TPool {
+    class TDefaultPool : public TPool, public TMemoryDemandLeaf {
     public:
         TDefaultPool(const TPoolId& id, const NMonitoring::TDynamicCounterPtr& counters);
 

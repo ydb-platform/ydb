@@ -46,9 +46,11 @@ namespace NKikimr::NKqp::NScheduler {
 
         namespace NDynamic {
             struct TTreeElement;
+            struct TMemoryDemandLeaf;
 
             class TQuery;
             class TPool;
+            class TDefaultPool;
             class TDatabase;
             class TRoot;
 

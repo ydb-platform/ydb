@@ -74,8 +74,8 @@ NSnapshot::TQuery* TQuery::TakeSnapshot() {
     newQuery->CpuUsage = CpuUsage;
     newQuery->CpuThrottle = CpuThrottle;
 
-    newQuery->AllMemoryDemand = AllMemoryDemand;
-    newQuery->ElasticMemoryDemand = ElasticMemoryDemand;
+    newQuery->AllMemoryDemand = MemoryDemand;
+    newQuery->PendingOptionalDemand = PendingOptionalDemand;
     if (ReadOnly) {
         newQuery->MemoryLimit = 0;
     }
@@ -331,8 +331,8 @@ TDefaultPool::TDefaultPool(const TPoolId& id, const NMonitoring::TDynamicCounter
 
 NSnapshot::TPool* TDefaultPool::CreateSnapshot(const NStatic::TPoolPtr& pool) {
     auto* snapshot = new NSnapshot::TDefaultPool(shared_from_this(), Counters, pool);
-    snapshot->AllMemoryDemand = AllMemoryDemand;
-    snapshot->ElasticMemoryDemand = ElasticMemoryDemand;
+    snapshot->AllMemoryDemand = MemoryDemand;
+    snapshot->PendingOptionalDemand = PendingOptionalDemand;
     return snapshot;
 }
 

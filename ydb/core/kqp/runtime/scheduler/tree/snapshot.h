@@ -26,10 +26,7 @@ namespace NKikimr::NKqp::NScheduler::NHdrf::NSnapshot {
         ui64 AllMemoryStartShare = 0; // fallback weighted share for cold-starting a query when AllMemoryFairShare is 0
         ui64 ElasticMemoryStartShare = 0;
         ui64 AllMemoryDemand = 0;
-        ui64 ElasticMemoryDemand = 0;
         ui64 AllMemoryUsage = 0;
-        ui64 MandatoryMemoryUsage = 0;
-        ui64 ElasticMemoryUsage = 0;
         bool HasActiveMemoryConsumer = false;
 
         explicit TTreeElement(const std::shared_ptr<NDynamic::TTreeElement>& origin, const TStaticAttributes& attrs = {});
@@ -69,6 +66,7 @@ namespace NKikimr::NKqp::NScheduler::NHdrf::NSnapshot {
 
         ui64 CpuUsage = 0;
         ui64 CpuThrottle = 0;
+        ui64 PendingOptionalDemand = 0;
 
         // The actual demand before smoothing, in micro-cores - PreciseCpuActualDemand is the max of these two.
         ui64 RawCpuActualDemand = 0;     // measured over the latest period by UpdateCpuBottomUp(), read by the next snapshot
@@ -106,6 +104,8 @@ namespace NKikimr::NKqp::NScheduler::NHdrf::NSnapshot {
         TDefaultPool(const NDynamic::TPoolPtr& origin, const std::optional<TPoolCounters>& counters, const NStatic::TPoolPtr& pool = {});
 
         ui64 UpdateMemoryBottomUp(double reservePercent) override;
+
+        ui64 PendingOptionalDemand = 0;
 
     protected:
         void PrepareMemoryFairShare(double) override {}

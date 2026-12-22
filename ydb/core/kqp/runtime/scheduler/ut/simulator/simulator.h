@@ -177,7 +177,8 @@ public:
             if (const auto memIt = Memories.find(qid); memIt != Memories.end()) {
                 StopTasksForQuery(qid);
                 if (const ui64 bytes = memIt->second.Usage) {
-                    FreeEntryMemory(memIt->second, bytes);
+                    memIt->second.Memory->DecreaseUsage(bytes);
+                    memIt->second.Usage = 0;
                 }
                 Memories.erase(memIt);
                 if (const auto queryIt = Queries.find(qid); queryIt != Queries.end()) {
@@ -232,9 +233,6 @@ public:
             const bool ok = entry.Memory->TryIncreaseUsage(bytes, optional);
             if (ok) {
                 entry.Usage += bytes;
-                if (optional) {
-                    entry.ElasticUsage += bytes;
-                }
             }
             reply << (ok ? "ok" : "no");
         } else if (cmd == "force_mem") {
@@ -261,7 +259,9 @@ public:
             const auto bytes = nonNegative(2, "Bytes");
             auto& entry = GetMemoryEntry(qid);
             Y_ENSURE(bytes <= entry.Usage, "Cannot free " << bytes << " bytes: query holds " << entry.Usage);
-            FreeEntryMemory(entry, bytes);
+            entry.Memory->DecreaseUsage(bytes);
+            entry.Memory->ClearPendingOptionalDemand();
+            entry.Usage -= bytes;
             reply << "ok";
         } else if (cmd == "avail") {
             reply << GetMemoryEntry(num(1)).Memory->GetAvailability();
@@ -318,7 +318,7 @@ public:
                 const ui64 parentShare = entry.Pool->AllMemoryFairShare;
                 const ui64 queryShare = queryIt != Queries.end() ? ui64(queryIt->second->AllMemoryFairShare) : parentShare;
                 const ui64 liveDemand = queryIt != Queries.end()
-                    ? ui64(queryIt->second->AllMemoryDemand)
+                    ? ui64(queryIt->second->MemoryDemand)
                     : entry.Demand;
                 reply << " " << qid
                       << ":" << poolId
@@ -393,21 +393,8 @@ private:
         TSchedulableMemoryPtr InitialMemory;
         NHdrf::NDynamic::TPool* Pool = nullptr;
         ui64 Usage = 0;
-        ui64 ElasticUsage = 0;
         ui64 Demand = 0;
     };
-
-    static void FreeEntryMemory(TMemoryEntry& entry, ui64 bytes) {
-        const ui64 elasticBytes = Min(bytes, entry.ElasticUsage);
-        if (elasticBytes) {
-            entry.Memory->DecreaseUsage(elasticBytes, true);
-            entry.ElasticUsage -= elasticBytes;
-        }
-        if (const ui64 mandatoryBytes = bytes - elasticBytes) {
-            entry.Memory->DecreaseUsage(mandatoryBytes, false);
-        }
-        entry.Usage -= bytes;
-    }
 
     TMemoryEntry& GetMemoryEntry(i64 qid) {
         const auto it = Memories.find(qid);

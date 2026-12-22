@@ -424,8 +424,8 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerService) {
                 UNIT_ASSERT(firstMemory.TryIncreaseUsage(200, false));
                 UNIT_ASSERT(secondMemory.TryIncreaseUsage(100, false));
                 UNIT_ASSERT(!secondMemory.TryIncreaseUsage(1, false));
-                firstMemory.DecreaseUsage(200, false);
-                secondMemory.DecreaseUsage(100, false);
+                firstMemory.DecreaseUsage(200);
+                secondMemory.DecreaseUsage(100);
             }
         }
     }
@@ -654,7 +654,7 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerService) {
         UNIT_ASSERT_VALUES_EQUAL(recorder->Used.load(), 10_MB);
         UNIT_ASSERT_VALUES_EQUAL(recorder->Demand.load(), 10_MB);
 
-        memory.DecreaseUsage(10_MB, false);
+        memory.DecreaseUsage(10_MB);
         runtime.SimulateSleep(TDuration::Seconds(1));
         UNIT_ASSERT_VALUES_EQUAL(recorder->Used.load(), 0);
     }
@@ -765,7 +765,7 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerService) {
         UNIT_ASSERT_VALUES_EQUAL(state->Get()->Limit, 1000_MB);
         UNIT_ASSERT_VALUES_EQUAL(state->Get()->Usage, 10_MB);
 
-        memory.DecreaseUsage(10_MB, false);
+        memory.DecreaseUsage(10_MB);
     }
 
     /* Scenario:
@@ -904,11 +904,11 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerService) {
         auto query = response->Get()->Query;
         UNIT_ASSERT(query);
         UNIT_ASSERT(response->Get()->InitialMemory);
-        UNIT_ASSERT_VALUES_EQUAL(query->AllMemoryDemand.load(), 128_MB);
+        UNIT_ASSERT_VALUES_EQUAL(query->MemoryDemand.load(), 128_MB);
         UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 128_MB);
 
         response->Get()->InitialMemory.reset();
-        UNIT_ASSERT_VALUES_EQUAL(query->AllMemoryDemand.load(), 0u);
+        UNIT_ASSERT_VALUES_EQUAL(query->MemoryDemand.load(), 0u);
         scheduler->UpdateFairShare();
         UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 0u);
     }

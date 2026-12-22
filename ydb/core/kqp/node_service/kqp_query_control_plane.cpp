@@ -148,22 +148,11 @@ TQueryMemoryDetails IQueryQuotaManager::GetMemoryDetails() const {
 
 namespace {
 
-class TQueryQuotaManagerBase : public IQueryQuotaManager {
-public:
-    using IQueryQuotaManager::IQueryQuotaManager;
-    using IQueryQuotaManager::FreeQuota;
-
-    virtual void FreeQuota(ui64 memorySize, bool isOptional) {
-        Y_UNUSED(isOptional);
-        FreeQuota(memorySize);
-    }
-};
-
 // Everything is taken from the resource manager, see FeatureFlags.EnableComputeSchedulerMemory
-class TQueryQuotaManager final : public TQueryQuotaManagerBase {
+class TQueryQuotaManager final : public IQueryQuotaManager {
 public:
     TQueryQuotaManager(TIntrusivePtr<NRm::TTxState> tx, bool enableTaskAwareMemoryAvailability)
-        : TQueryQuotaManagerBase(enableTaskAwareMemoryAvailability)
+        : IQueryQuotaManager(enableTaskAwareMemoryAvailability)
         , Tx(std::move(tx))
     {
         Y_ABORT_UNLESS(Tx && Tx->ResourceManager);
@@ -234,8 +223,6 @@ public:
         return true;
     }
 
-    using TQueryQuotaManagerBase::FreeQuota;
-
     void FreeQuota(ui64 memorySize) override {
         // uncounted before the release: never more than the tx holds
         const ui64 prev = AllocatedMemory.fetch_sub(memorySize);
@@ -279,11 +266,11 @@ private:
 };
 
 // The execution units are taken from the resource manager, the memory - from the compute scheduler
-class TSchedulerQueryQuotaManager final : public TQueryQuotaManagerBase {
+class TSchedulerQueryQuotaManager final : public IQueryQuotaManager {
 public:
     TSchedulerQueryQuotaManager(TIntrusivePtr<NRm::TTxState> tx, NScheduler::TSchedulableMemoryPtr memory,
         bool enableTaskAwareMemoryAvailability)
-        : TQueryQuotaManagerBase(enableTaskAwareMemoryAvailability)
+        : IQueryQuotaManager(enableTaskAwareMemoryAvailability)
         , Tx(std::move(tx))
         , Memory(std::move(memory))
     {
@@ -345,7 +332,7 @@ public:
             ", %" PRIu64 " bytes of elastic memory of %" PRIu64,
             Tx->TxId, executionUnits, prevUnits, externalMemory, prevExternal, elasticMemory, prevElastic);
 
-        DecreaseUsage(externalMemory, /* isOptional = */ false);
+        DecreaseUsage(externalMemory);
         if (Memory) {
             Memory->DecreaseDemand(externalMemory + elasticMemory);
         }
@@ -360,52 +347,33 @@ public:
     }
 
     bool AllocateQuota(ui64 memorySize, bool isOptional) override {
-        if (!TryIncreaseUsage(memorySize, isOptional)) {
-            // an optional refusal is the spilling signal of the caller, not a failure: not counted as one and not
-            // recorded (the last failed allocation is reported on OOM), the caller logs it
-            if (isOptional) {
-                Tx->Counters->RmOptionalMemoryRefused->Inc();
-            } else {
-                Tx->Counters->RmNotEnoughMemory->Inc();
-                AckFailedAllocation(memorySize);
-                YDB_LOG_WARN_COMP(NKikimrServices::KQP_COMPUTE, "",
-                    {"problem", "cannot_allocate_memory"},
-                    {"txId", Tx->TxId},
-                    {"memory", memorySize});
-            }
-
-            return false;
-        }
-
-        if (isOptional) {
-            OptionalMemory.fetch_add(memorySize, std::memory_order_relaxed);
-        }
-        Allocated(memorySize);
-        Tx->Counters->RmMemory->Add(memorySize);
-        Tx->Counters->RmExtraMemAllocs->Inc();
-        AckAllocation(memorySize);
-        return true;
+        return AllocateQuotaImpl(memorySize, isOptional, /* trackPendingDemand = */ true);
     }
 
-    void FreeQuota(ui64 memorySize, bool isOptional) override {
-        if (isOptional) {
-            const ui64 prevOptional = OptionalMemory.fetch_sub(memorySize, std::memory_order_relaxed);
-            Y_DEBUG_ABORT_UNLESS(prevOptional >= memorySize);
+    bool AllocateTaskExtraQuota(ui64 memorySize, bool isOptional) {
+        return AllocateQuotaImpl(memorySize, isOptional, /* trackPendingDemand = */ false);
+    }
+
+    void IncreasePendingOptionalDemand(ui64 bytes) {
+        if (Memory) {
+            Memory->IncreasePendingOptionalDemand(bytes);
         }
-        ReleaseQuota(memorySize, isOptional ? memorySize : 0);
+    }
+
+    void DecreasePendingOptionalDemand(ui64 bytes) {
+        if (Memory) {
+            Memory->DecreasePendingOptionalDemand(bytes);
+        }
     }
 
     void FreeQuota(ui64 memorySize) override {
-        ui64 currentOptional = OptionalMemory.load(std::memory_order_relaxed);
-        ui64 optionalSize = 0;
-        while (currentOptional > 0) {
-            optionalSize = std::min(memorySize, currentOptional);
-            if (OptionalMemory.compare_exchange_weak(currentOptional, currentOptional - optionalSize, std::memory_order_relaxed)) {
-                break;
-            }
-            optionalSize = 0;
-        }
-        ReleaseQuota(memorySize, optionalSize);
+        // uncounted before the release: never more than the tx holds
+        const ui64 prev = AllocatedMemory.fetch_sub(memorySize);
+        Y_DEBUG_ABORT_UNLESS(prev >= memorySize, "TxId: %" PRIu64 ", freeing %" PRIu64 " bytes of %" PRIu64 " allocated",
+            Tx->TxId, memorySize, prev);
+        DecreaseUsage(memorySize);
+        Tx->Counters->RmMemory->Sub(memorySize);
+        Tx->Counters->RmExtraMemFree->Inc();
     }
 
     ui64 GetCurrentQuota() const override {
@@ -465,26 +433,39 @@ public:
     }
 
 private:
-    bool TryIncreaseUsage(ui64 bytes, bool isOptional) {
-        return !Memory || Memory->TryIncreaseUsage(bytes, isOptional);
-    }
+    bool AllocateQuotaImpl(ui64 memorySize, bool isOptional, bool trackPendingDemand) {
+        if (!TryIncreaseUsage(memorySize, isOptional, trackPendingDemand)) {
+            // an optional refusal is the spilling signal of the caller, not a failure: not counted as one and not
+            // recorded (the last failed allocation is reported on OOM), the caller logs it
+            if (isOptional) {
+                Tx->Counters->RmOptionalMemoryRefused->Inc();
+            } else {
+                Tx->Counters->RmNotEnoughMemory->Inc();
+                AckFailedAllocation(memorySize);
+                YDB_LOG_WARN_COMP(NKikimrServices::KQP_COMPUTE, "",
+                    {"problem", "cannot_allocate_memory"},
+                    {"txId", Tx->TxId},
+                    {"memory", memorySize});
+            }
 
-    void DecreaseUsage(ui64 bytes, bool isOptional) {
-        if (Memory && bytes) {
-            Memory->DecreaseUsage(bytes, isOptional);
+            return false;
         }
+
+        Allocated(memorySize);
+        Tx->Counters->RmMemory->Add(memorySize);
+        Tx->Counters->RmExtraMemAllocs->Inc();
+        AckAllocation(memorySize);
+        return true;
     }
 
-    void ReleaseQuota(ui64 memorySize, ui64 optionalSize) {
-        // uncounted before the release: never more than the tx holds
-        const ui64 prev = AllocatedMemory.fetch_sub(memorySize);
-        Y_DEBUG_ABORT_UNLESS(prev >= memorySize, "TxId: %" PRIu64 ", freeing %" PRIu64 " bytes of %" PRIu64 " allocated",
-            Tx->TxId, memorySize, prev);
-        Y_DEBUG_ABORT_UNLESS(optionalSize <= memorySize);
-        DecreaseUsage(optionalSize, /* isOptional = */ true);
-        DecreaseUsage(memorySize - optionalSize, /* isOptional = */ false);
-        Tx->Counters->RmMemory->Sub(memorySize);
-        Tx->Counters->RmExtraMemFree->Inc();
+    bool TryIncreaseUsage(ui64 bytes, bool isOptional, bool trackPendingDemand = true) {
+        return !Memory || Memory->TryIncreaseUsage(bytes, isOptional, trackPendingDemand);
+    }
+
+    void DecreaseUsage(ui64 bytes) {
+        if (Memory && bytes) {
+            Memory->DecreaseUsage(bytes);
+        }
     }
 
     // counted after the grant: never more than the tx holds
@@ -542,7 +523,6 @@ private:
     std::atomic<ui64> ElasticMemory = 0;
     // Memory + ExternalMemory
     std::atomic<ui64> AllocatedMemory = 0;
-    std::atomic<ui64> OptionalMemory = 0;
     std::atomic<ui64> MaxAllocatedMemory = 0;
 
     // the statistics of Memory for the out-of-memory reports
@@ -581,7 +561,8 @@ struct TMemoryQuotaManager : public NYql::NDq::TGuaranteeQuotaManager {
     TMemoryQuotaManager(TQueryQuotaManagerPtr query, ui64 taskId
         , ui64 limit, ui64 step = 1_MB)
     : NYql::NDq::TGuaranteeQuotaManager(limit, limit, step)
-    , Query(std::dynamic_pointer_cast<TQueryQuotaManagerBase>(std::move(query)))
+    , Query(std::move(query))
+    , SchedulerQuery(dynamic_cast<TSchedulerQueryQuotaManager*>(Query.get()))
     , Accounting(Query ? Query->MemoryAccounting : nullptr)
     , Slot(Accounting ? Accounting->RegisterTask(taskId, limit) : TQueryMemoryAccounting::TSlot{})
     {
@@ -589,6 +570,7 @@ struct TMemoryQuotaManager : public NYql::NDq::TGuaranteeQuotaManager {
     }
 
     ~TMemoryQuotaManager() override {
+        ClearPendingOptionalExtra();
         Accounting->RemoveTask(Slot);
         if (Limit > Guarantee) {
             FreeExtraQuota(Limit - Guarantee);
@@ -613,22 +595,22 @@ struct TMemoryQuotaManager : public NYql::NDq::TGuaranteeQuotaManager {
     }
 
     bool AllocateExtraQuota(ui64 extraSize, bool isOptional) override {
-        const bool granted = Query->AllocateQuota(extraSize, isOptional);
-        if (granted && isOptional) {
-            OptionalExtraQuota += extraSize;
+        const bool granted = SchedulerQuery
+            ? SchedulerQuery->AllocateTaskExtraQuota(extraSize, isOptional)
+            : Query->AllocateQuota(extraSize, isOptional);
+        if (isOptional) {
+            if (granted) {
+                ClearPendingOptionalExtra();
+            } else {
+                SetPendingOptionalExtra(extraSize);
+            }
         }
         return granted;
     }
 
     void FreeExtraQuota(ui64 extraSize) override {
-        const ui64 optionalSize = std::min(extraSize, OptionalExtraQuota);
-        OptionalExtraQuota -= optionalSize;
-        if (optionalSize) {
-            Query->FreeQuota(optionalSize, /* isOptional = */ true);
-        }
-        if (const ui64 mandatorySize = extraSize - optionalSize) {
-            Query->FreeQuota(mandatorySize, /* isOptional = */ false);
-        }
+        ClearPendingOptionalExtra();
+        Query->FreeQuota(extraSize);
     }
 
     void UpdateMemInfo(void* op, ui64 extraMemory, ui32 /* efficiency */) override {
@@ -666,15 +648,33 @@ struct TMemoryQuotaManager : public NYql::NDq::TGuaranteeQuotaManager {
         return Query->MemoryConsumptionDetails();
     }
 
-    const std::shared_ptr<TQueryQuotaManagerBase> Query;
+    const TQueryQuotaManagerPtr Query;
+    TSchedulerQueryQuotaManager* const SchedulerQuery = nullptr;
     const std::shared_ptr<TQueryMemoryAccounting> Accounting;
 
 private:
+    void SetPendingOptionalExtra(ui64 bytes) {
+        if (!SchedulerQuery || !bytes) {
+            return;
+        }
+        const ui64 next = std::max(PendingOptionalExtra, bytes);
+        if (next != PendingOptionalExtra) {
+            SchedulerQuery->IncreasePendingOptionalDemand(next - PendingOptionalExtra);
+            PendingOptionalExtra = next;
+        }
+    }
+
+    void ClearPendingOptionalExtra() {
+        if (SchedulerQuery && PendingOptionalExtra) {
+            SchedulerQuery->DecreasePendingOptionalDemand(std::exchange(PendingOptionalExtra, 0));
+        }
+    }
+
     const TQueryMemoryAccounting::TSlot Slot;
     THashMap<void*, ui64> ExtraMemoryByOperator;
     ui64 OperatorsExtraMemory = 0;
     ui64 TotalExtraMemory = 0;
-    ui64 OptionalExtraQuota = 0;
+    ui64 PendingOptionalExtra = 0;
 };
 
 } // namespace
@@ -693,7 +693,7 @@ struct TChannelQuotaManager : public NYql::NDq::IMemoryQuotaManager {
     // the limit is external memory of the query quota manager, it returns it when it dies
     TChannelQuotaManager(TQueryQuotaManagerPtr query
         , ui64 limit, ui64 step = 1_MB)
-    : Query(std::dynamic_pointer_cast<TQueryQuotaManagerBase>(std::move(query)))
+    : Query(std::move(query))
     , Accounting(Query ? Query->MemoryAccounting : nullptr)
     , AvailableQuota(limit)
     , DataMemoryLimit(limit)
@@ -708,7 +708,7 @@ struct TChannelQuotaManager : public NYql::NDq::IMemoryQuotaManager {
         const ui64 limit = Accounting->GetChannelMemory();
         Accounting->FreeChannelMemory(limit);
         if (const ui64 memory = limit - DataMemoryLimit) {
-            FreeExtraChannelQuota(memory);
+            Query->FreeQuota(memory);
         }
     }
 
@@ -722,9 +722,6 @@ struct TChannelQuotaManager : public NYql::NDq::IMemoryQuotaManager {
 
             // the resource manager refuses an optional request at the spilling threshold
             if (Query->AllocateQuota(memoryRequired, isOptional)) {
-                if (isOptional) {
-                    OptionalExtraQuota.fetch_add(memoryRequired, std::memory_order_relaxed);
-                }
                 Accounting->AddChannelMemory(memoryRequired);
                 AvailableQuota.fetch_add(memoryRequired);
             } else {
@@ -756,7 +753,7 @@ struct TChannelQuotaManager : public NYql::NDq::IMemoryQuotaManager {
         while (available > threshold) {
             if (AvailableQuota.compare_exchange_weak(available, available - static_cast<i64>(AllocationStep))) {
                 if (Accounting->TryFreeChannelMemory(AllocationStep, DataMemoryLimit)) {
-                    FreeExtraChannelQuota(AllocationStep);
+                    Query->FreeQuota(AllocationStep);
                     available -= static_cast<i64>(AllocationStep);
                 } else {
                     AvailableQuota.fetch_add(AllocationStep);
@@ -778,29 +775,10 @@ struct TChannelQuotaManager : public NYql::NDq::IMemoryQuotaManager {
         return TString();
     }
 
-    void FreeExtraChannelQuota(ui64 memorySize) {
-        ui64 currentOptional = OptionalExtraQuota.load(std::memory_order_relaxed);
-        ui64 optionalSize = 0;
-        while (currentOptional > 0) {
-            optionalSize = std::min(memorySize, currentOptional);
-            if (OptionalExtraQuota.compare_exchange_weak(currentOptional, currentOptional - optionalSize, std::memory_order_relaxed)) {
-                break;
-            }
-            optionalSize = 0;
-        }
-        if (optionalSize) {
-            Query->FreeQuota(optionalSize, /* isOptional = */ true);
-        }
-        if (const ui64 mandatorySize = memorySize - optionalSize) {
-            Query->FreeQuota(mandatorySize, /* isOptional = */ false);
-        }
-    }
-
-    const std::shared_ptr<TQueryQuotaManagerBase> Query;
+    const TQueryQuotaManagerPtr Query;
     const std::shared_ptr<TQueryMemoryAccounting> Accounting;
     std::atomic<ui64> AllocatedQuota = 0;
     std::atomic<i64> AvailableQuota;
-    std::atomic<ui64> OptionalExtraQuota = 0;
     const ui64 DataMemoryLimit;
     const ui64 AllocationStep;
 };

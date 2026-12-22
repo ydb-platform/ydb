@@ -19,10 +19,6 @@ inline ui64 CalculateElasticMemoryShare(ui64 allMemoryBudget, double reservePerc
         : static_cast<ui64>(elasticPart);
 }
 
-// TODO: Once MKQL operators request elastic memory with optional = true (instead of optional = false
-// via IncreaseMemoryLimitCallback) and planned elastic demand is tracked in ElasticMemoryDemand,
-// inflate only the elastic part so already-counted mandatory demand is not reserved twice:
-//   Max(InflateDemandForMandatoryReserve(child->ElasticMemoryDemand, reservePercent), child->AllMemoryDemand)
 inline ui64 InflateDemandForMandatoryReserve(ui64 demand, double reservePercent) {
     if (demand == 0 || demand == Infinity() || reservePercent <= 0.0) {
         return demand;

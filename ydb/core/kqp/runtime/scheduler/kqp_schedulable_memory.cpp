@@ -82,6 +82,7 @@ i64 CalculateAvailability(ui64 usage, ui64 limit) {
 
 TSchedulableMemory::TSchedulableMemory(const TQueryPtr& query)
     : Leaf(query)
+    , DemandLeaf(query.get())
 {
     Y_ENSURE(query);
     auto* pool = query->GetParent();
@@ -93,15 +94,11 @@ TSchedulableMemory::TSchedulableMemory(const TQueryPtr& query)
 
 TSchedulableMemory::TSchedulableMemory(const TPoolPtr& pool)
     : Leaf(pool)
+    , DemandLeaf(dynamic_cast<TDefaultPool*>(pool.get()))
     , SkippedDatabase(pool ? pool->GetParent() : nullptr)
 {
-    Y_ENSURE(dynamic_cast<const TDefaultPool*>(pool.get()),
-        "Pool-level TSchedulableMemory without a query is only allowed for the default pool");
+    Y_ENSURE(DemandLeaf, "Pool-level TSchedulableMemory without a query is only allowed for the default pool");
     FindRoot(pool.get());
-}
-
-TTreeElement* TSchedulableMemory::GetLeaf() const {
-    return std::visit([](const auto& leaf) -> TTreeElement* { return leaf.get(); }, Leaf);
 }
 
 TTreeElement* TSchedulableMemory::NextParent(const TTreeElement* node) const {
@@ -109,32 +106,29 @@ TTreeElement* TSchedulableMemory::NextParent(const TTreeElement* node) const {
     return parent && parent == SkippedDatabase ? parent->GetParent() : parent;
 }
 
-bool TSchedulableMemory::TryIncreaseUsage(ui64 bytes, bool optional) {
+bool TSchedulableMemory::TryIncreaseUsage(ui64 bytes, bool optional, bool trackPendingDemand) {
     if (!bytes) {
         return true;
     }
 
-    TTreeElement* leaf = GetLeaf();
+    TTreeElement* leaf = Leaf.get();
     TTreeElement* failed = nullptr;
+    const auto recordOptionalRefusal = [&]() {
+        if (optional && trackPendingDemand) {
+            SetPendingOptionalDemand(bytes);
+        }
+    };
+
     if (optional && !SkippedDatabase) {
-        // TODO: While MKQL operators still allocate elastic pages with optional = false via
-        // IncreaseMemoryLimitCallback and rely on GetAvailability() < 0 to start spilling,
-        // AllMemoryUsage must be compared against ElasticMemoryFairShare. Once operators switch
-        // elastic allocations to optional = true, already-spent MandatoryMemoryUsage should
-        // consume the mandatory reserve (AllMemoryFairShare - ElasticMemoryFairShare) first instead
-        // of eating into ElasticMemoryFairShare:
-        //   check ElasticMemoryUsage + bytes <= ElasticMemoryFairShare && AllMemoryUsage + bytes <= AllMemoryFairShare
-        //   (see GetAvailability() TODO below).
-        //
         // Check ElasticMemoryFairShare on the leaf's own share and on any ancestor subtree whose
         // nominal share is compressed by sibling overshoot or an unpropagated limit shrink, while
         // keeping compliant subtrees isolated from peers using their own mandatory cushions.
         if (bytes <= static_cast<ui64>(std::numeric_limits<i64>::max()) && GetAvailability() < static_cast<i64>(bytes)) {
-            SetElasticMemoryDemand(bytes);
+            recordOptionalRefusal();
             return false;
         }
         if (!TryIncrease(leaf->AllMemoryUsage, bytes, leaf->ElasticMemoryFairShare)) {
-            SetElasticMemoryDemand(bytes);
+            recordOptionalRefusal();
             return false;
         }
         for (TTreeElement* node = NextParent(leaf); node; node = NextParent(node)) {
@@ -157,9 +151,7 @@ bool TSchedulableMemory::TryIncreaseUsage(ui64 bytes, bool optional) {
         for (TTreeElement* node = leaf; node != failed; node = NextParent(node)) {
             node->AllMemoryUsage -= bytes;
         }
-        if (optional) {
-            SetElasticMemoryDemand(bytes);
-        }
+        recordOptionalRefusal();
         return false;
     }
 
@@ -168,97 +160,89 @@ bool TSchedulableMemory::TryIncreaseUsage(ui64 bytes, bool optional) {
             [[maybe_unused]] const auto prevUsage = node->AllMemoryUsage.fetch_sub(bytes);
             Y_DEBUG_ABORT_UNLESS(prevUsage >= bytes);
         }
-        SetElasticMemoryDemand(bytes);
+        recordOptionalRefusal();
         return false;
     }
 
-    if (optional) {
-        for (TTreeElement* node = leaf; node; node = NextParent(node)) {
-            node->ElasticMemoryUsage += bytes;
-        }
-        ClearElasticMemoryDemand();
+    if (optional && trackPendingDemand) {
+        ClearPendingOptionalDemand();
     }
 
     return true;
 }
 
 void TSchedulableMemory::IncreaseUsage(ui64 bytes) {
-    for (TTreeElement* parent = GetLeaf(); parent; parent = NextParent(parent)) {
+    for (TTreeElement* parent = Leaf.get(); parent; parent = NextParent(parent)) {
         parent->AllMemoryUsage += bytes;
     }
 }
 
 TSchedulableMemory::~TSchedulableMemory() {
-    ClearElasticMemoryDemand();
-    DecreaseDemand(AllMemoryDemand);
+    ClearPendingOptionalDemand();
+    DecreaseDemand(MemoryDemand);
 }
 
 void TSchedulableMemory::IncreaseDemand(ui64 bytes) {
     if (!bytes) {
         return;
     }
-    GetLeaf()->AllMemoryDemand += bytes;
-    AllMemoryDemand += bytes;
+    DemandLeaf->MemoryDemand += bytes;
+    MemoryDemand += bytes;
 }
 
 void TSchedulableMemory::DecreaseDemand(ui64 bytes) {
     if (!bytes) {
         return;
     }
-    [[maybe_unused]] const auto prevDemand = AllMemoryDemand.fetch_sub(bytes);
+    [[maybe_unused]] const auto prevDemand = MemoryDemand.fetch_sub(bytes);
     Y_DEBUG_ABORT_UNLESS(prevDemand >= bytes);
-    [[maybe_unused]] const auto prevLeafDemand = GetLeaf()->AllMemoryDemand.fetch_sub(bytes);
+    [[maybe_unused]] const auto prevLeafDemand = DemandLeaf->MemoryDemand.fetch_sub(bytes);
     Y_DEBUG_ABORT_UNLESS(prevLeafDemand >= bytes);
 }
 
-void TSchedulableMemory::DecreaseUsage(ui64 bytes, bool optional) {
+void TSchedulableMemory::DecreaseUsage(ui64 bytes) {
     if (!bytes) {
         return;
     }
-    TTreeElement* leaf = GetLeaf();
-    for (TTreeElement* parent = leaf; parent; parent = NextParent(parent)) {
-        if (optional) {
-            [[maybe_unused]] const auto prevElastic = parent->ElasticMemoryUsage.fetch_sub(bytes);
-            Y_DEBUG_ABORT_UNLESS(prevElastic >= bytes);
-        }
+    for (TTreeElement* parent = Leaf.get(); parent; parent = NextParent(parent)) {
         [[maybe_unused]] const auto prevUsage = parent->AllMemoryUsage.fetch_sub(bytes);
         Y_DEBUG_ABORT_UNLESS(prevUsage >= bytes);
     }
-    if (optional || leaf->AllMemoryUsage == 0) {
-        ClearElasticMemoryDemand();
+    if (Leaf->AllMemoryUsage == 0) {
+        ClearPendingOptionalDemand();
     }
 }
 
-void TSchedulableMemory::SetElasticMemoryDemand(ui64 bytes) {
-    if (!bytes || ElasticMemoryDemand.load(std::memory_order_relaxed) == bytes) {
-        return;
-    }
-    TTreeElement* leaf = GetLeaf();
-    leaf->ElasticMemoryDemand.fetch_add(bytes);
-    if (const ui64 replaced = ElasticMemoryDemand.exchange(bytes)) {
-        [[maybe_unused]] const auto prevLeaf = leaf->ElasticMemoryDemand.fetch_sub(replaced);
-        Y_DEBUG_ABORT_UNLESS(prevLeaf >= replaced);
+void TSchedulableMemory::IncreasePendingOptionalDemand(ui64 bytes) {
+    if (bytes) {
+        DemandLeaf->PendingOptionalDemand.fetch_add(bytes);
     }
 }
 
-void TSchedulableMemory::ClearElasticMemoryDemand() {
-    if (!ElasticMemoryDemand.load(std::memory_order_relaxed)) {
+void TSchedulableMemory::DecreasePendingOptionalDemand(ui64 bytes) {
+    if (bytes) {
+        [[maybe_unused]] const auto prevLeaf = DemandLeaf->PendingOptionalDemand.fetch_sub(bytes);
+        Y_DEBUG_ABORT_UNLESS(prevLeaf >= bytes);
+    }
+}
+
+void TSchedulableMemory::SetPendingOptionalDemand(ui64 bytes) {
+    if (!bytes || PendingOptionalDemand.load(std::memory_order_relaxed) == bytes) {
         return;
     }
-    if (const ui64 claimed = ElasticMemoryDemand.exchange(0)) {
-        [[maybe_unused]] const auto prevLeaf = GetLeaf()->ElasticMemoryDemand.fetch_sub(claimed);
-        Y_DEBUG_ABORT_UNLESS(prevLeaf >= claimed);
+    IncreasePendingOptionalDemand(bytes);
+    DecreasePendingOptionalDemand(PendingOptionalDemand.exchange(bytes));
+}
+
+void TSchedulableMemory::ClearPendingOptionalDemand() {
+    if (!PendingOptionalDemand.load(std::memory_order_relaxed)) {
+        return;
     }
+    DecreasePendingOptionalDemand(PendingOptionalDemand.exchange(0));
 }
 
 i64 TSchedulableMemory::GetAvailability() const {
-    // TODO: Once MKQL operators switch elastic allocations to optional = true (and no longer rely on
-    // AllMemoryUsage crossing ElasticMemoryFairShare with optional = false to trigger spilling),
-    // change availability so already-spent MandatoryMemoryUsage consumes the mandatory reserve
-    // (AllMemoryFairShare - ElasticMemoryFairShare) rather than ElasticMemoryFairShare:
-    //   Min(CalculateAvailability(node->ElasticMemoryUsage, node->ElasticMemoryFairShare),
-    //       CalculateAvailability(node->AllMemoryUsage, node->AllMemoryFairShare))
-    const TTreeElement* boundedChild = GetLeaf();
+    const TTreeElement* boundedChild = Leaf.get();
     if (SkippedDatabase) {
         i64 availability = std::numeric_limits<i64>::max();
         for (const TTreeElement* node = boundedChild; node; node = NextParent(node)) {

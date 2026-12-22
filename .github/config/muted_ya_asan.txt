@@ -7,6 +7,7 @@ ydb/core/blobstorage/ut_blobstorage/ut_bridge BridgeRemovePile.RemovedPileDrives
 ydb/core/blobstorage/ut_blobstorage/ut_bridge BridgeRollback.ConversionCycles
 ydb/core/blobstorage/ut_blobstorage/ut_bridge unittest.[*/*] chunk
 ydb/core/blobstorage/ut_vdisk unittest.[*/*] chunk
+ydb/core/blobstorage/vdisk/synclog/ut_real_pdisk TBlobStorageSyncLogRealPDisk.CutLogAppendsDoNotFragmentDiskIndex
 ydb/core/blobstorage/vdisk/synclog/ut_real_pdisk TBlobStorageSyncLogRealPDisk.SyncLogDuplicateFreeChunkRealPDiskWithoutRestart
 ydb/core/fq/libs/state/ut unittest.sole chunk
 ydb/core/graph/shard/ut unittest.sole chunk
@@ -110,6 +111,7 @@ ydb/core/persqueue/public/schema/ut SchemaOps.AlterAutoPartitioningScaleUpAndDis
 ydb/core/persqueue/public/schema/ut SchemaOps.AlterRetentionStorageMb
 ydb/core/persqueue/public/schema/ut SchemaOps.AlterSharedConsumerDlqAndReadQuotas
 ydb/core/persqueue/public/schema/ut_light unittest.sole chunk
+ydb/core/statistics/aggregator/ut AnalyzeSampling.CollectAndPersistStatistics+ColumnShard+SmallHistogramBudget
 ydb/core/statistics/aggregator/ut AnalyzeSampling.CollectAndPersistStatistics+ColumnShard-SmallHistogramBudget
 ydb/core/statistics/service/ut ColumnStatistics.ManyColumns
 ydb/core/statistics/service/ut unittest.[*/*] chunk
@@ -117,6 +119,7 @@ ydb/core/transfer/ut/functional Transfer.LocalTopic_BigMessage
 ydb/core/transfer/ut/functional Transfer.RetentionGapDoesNotFailTransfer
 ydb/core/tx/columnshard/backup/async_jobs/ut unittest.sole chunk
 ydb/core/tx/columnshard/backup/iscan/ut unittest.sole chunk
+ydb/core/tx/columnshard/backup/iscan/ut_retry IScanS3Retry.UploaderMultipartExport
 ydb/core/tx/columnshard/backup/iscan/ut_retry IScanS3Retry.UploaderReportsResetAfterAcknowledgedBatch
 ydb/core/tx/columnshard/backup/iscan/ut_retry IScanS3Retry.UploaderReportsResetAfterS3Throttling
 ydb/core/tx/columnshard/data_accessor/ut unittest.sole chunk
@@ -263,3 +266,5 @@ ydb/tools/query_replay/ut test_query_replay_plans.py.TestQueryReplayPlans.test_m
 ydb/tools/query_replay/ut test_query_replay_plans.py.TestQueryReplayPlans.test_matching_plans[plan-lookup-yt]
 ydb/tools/query_replay/ut test_query_replay_plans.py.TestQueryReplayPlans.test_matching_plans[plan-upsert-write-local]
 ydb/tools/query_replay/ut test_query_replay_plans.py.TestQueryReplayPlans.test_matching_plans[plan-upsert-write-yt]
+ydb/tools/query_replay/ut test_query_replay_udf_load.py.TestQueryReplayUdfLoad.test_builtin_module_miss_stays_compile_error
+ydb/tools/query_replay/ut test_query_replay_udf_load.py.TestQueryReplayUdfLoad.test_invalid_so_hits_load_exception_and_exits_nonzero

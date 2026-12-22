@@ -71,6 +71,8 @@ public:
 };
 
 class TBSNodeWardenInitializer : public IKikimrServicesInitializer {
+    const std::optional<TBridgeFailoverOnStartup> BridgeFailoverOnStartup;
+
 public:
     TBSNodeWardenInitializer(const TKikimrRunConfig& runConfig);
 

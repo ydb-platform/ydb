@@ -462,6 +462,8 @@ void TInitInfoRangeStep::Handle(TEvKeyValue::TEvResponse::TPtr &ev, const TActor
 }
 
 void TInitInfoRangeStep::PostProcessing(const TActorContext& ctx) {
+    auto& sourceIdStorage = Partition()->SourceIdStorage;
+    sourceIdStorage.AdvanceSeqNoToReleasedSchemaChanges(sourceIdStorage.GetCommittedSchemaChangeVersion());
     Done(ctx);
 }
 

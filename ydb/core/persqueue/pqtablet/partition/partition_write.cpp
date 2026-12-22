@@ -303,6 +303,11 @@ void TPartition::AnswerCurrentWrites(const TActorContext& ctx) {
     );
     const auto now = ctx.Now();
 
+    if (SchemaChangeEmittedInCurrentWrite) {
+        SchemaChangeEmittedInCurrentWrite = false;
+        SourceIdStorage.AdvanceSeqNoToReleasedSchemaChanges(LastEmittedSchemaChange);
+    }
+
     for (auto it = PendingSchemaChangeResponses.begin(); it != PendingSchemaChangeResponses.end(); ) {
         auto& pending = *it;
         if (!pending.IsWrite()) {
@@ -423,7 +428,7 @@ void TPartition::AnswerCurrentWrites(const TActorContext& ctx) {
                     if (*scVersion > *scCommittedForDecision) {
                         // Persist LastSchemaChange without bumping SeqNo until the write is actually ACKed.
                         SourceIdStorage.RegisterSourceId(s, it->second.Updated(
-                            TSchemaChangeInfo{*scVersion, writeResponse.Msg.Data}));
+                            TSchemaChangeInfo{*scVersion, writeResponse.Msg.Data}, seqNo));
                     } else {
                         SourceIdStorage.RegisterSourceId(s, it->second.Updated(
                             seqNo, offset, CurrentTimestamp,
@@ -1541,7 +1546,7 @@ bool TPartition::ExecRequest(TWriteMsg& p, ProcessParameters& parameters, TEvKey
             {"scVersion", *scVersion}
         );
 
-        sourceId.Update(TSchemaChangeInfo{*scVersion, p.Msg.Data});
+        sourceId.Update(TSchemaChangeInfo{*scVersion, p.Msg.Data}, p.Msg.SeqNo);
 
         return true;
     }
@@ -2150,6 +2155,7 @@ void TPartition::EndAppendHeadWithNewWrites(const TActorContext& ctx)
             ExecRequest(scMsg, *Parameters, PersistRequest.Get());
 
             LastEmittedSchemaChange = schemaChange->Version;
+            SchemaChangeEmittedInCurrentWrite = true;
         }
     }
 

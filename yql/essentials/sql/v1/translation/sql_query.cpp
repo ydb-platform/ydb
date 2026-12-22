@@ -99,6 +99,7 @@ bool AsyncReplicationSettingsEntry(std::map<TString, TNodePtr>& out,
         "consistency_level",
         "commit_interval",
         "initial_scan",
+        "consumer",
         "bootstrap",
         "availability_period",
     };
@@ -143,6 +144,11 @@ bool AsyncReplicationSettingsEntry(std::map<TString, TNodePtr>& out,
     } else if (keyName == "initial_scan") {
         if (!value->IsLiteral() || value->GetLiteralType() != "Bool") {
             ctx.Context().Error() << "Literal of Bool type is expected for " << key.Name;
+            return false;
+        }
+    } else if (keyName == "consumer") {
+        if (!value->IsLiteral() || value->GetLiteralType() != "String" || value->GetLiteralValue().empty()) {
+            ctx.Context().Error() << "Non-empty literal of String type is expected for " << key.Name;
             return false;
         }
     } else {

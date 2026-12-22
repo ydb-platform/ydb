@@ -19,6 +19,7 @@ class TFeatureFlags: public TTestFeatureFlagsHolder<TFeatureFlags> {
 public:
     TFeatureFlags() {
         FeatureFlags.SetEnableAsyncReplicationTableOwnership(true);
+        FeatureFlags.SetEnableCdcKeyRangePartitioning(true);
     }
 };
 
@@ -147,8 +148,9 @@ public:
         }
     }
 
-    TEnv(const TFeatureFlags& featureFlags, bool init = true, ERuntimeMode runtimeMode = ERuntimeMode::RealThreads)
-        : Settings(Tests::TServerSettings(PortManager.GetPort(), {}, MakePqConfig())
+    TEnv(const TFeatureFlags& featureFlags, bool init = true, ERuntimeMode runtimeMode = ERuntimeMode::RealThreads,
+            const NKikimrPQ::TPQConfig& pqConfig = MakePqConfig())
+        : Settings(Tests::TServerSettings(PortManager.GetPort(), {}, pqConfig)
             .SetDomainName(DomainName)
             .SetFeatureFlags(featureFlags.FeatureFlags)
             .SetUseRealThreads(runtimeMode == ERuntimeMode::RealThreads)

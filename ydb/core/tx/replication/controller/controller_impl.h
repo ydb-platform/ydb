@@ -223,12 +223,14 @@ private:
     void ScheduleProcessQueues();
     void ProcessBootQueue(const TActorContext& ctx);
     void ProcessStopQueue(const TActorContext& ctx);
+    bool CanRunTargetWorkers(ui64 replicationId, ui64 targetId) const;
     bool IsValidWorker(const TWorkerId& id) const;
     bool HasWorkerSession(const TWorkerId& id, ui32 nodeId) const;
     bool TracksSourceOffsets(const TWorkerId& id) const;
     void SetReplicationError(TReplication& replication, const TReplication::ITarget& target) const;
     void DeleteProcessedSourceOffsets(ui64 replicationId, ui64 targetId, NIceDb::TNiceDb&);
     void StopWorkersForMismatch(ui64 replicationId, const TActorContext& ctx);
+    void StopIndexedTableWorkers(const std::pair<ui64, ui64>& key);
     TWorkerInfo* GetOrCreateWorker(const TWorkerId& id);
     void BootWorker(ui32 nodeId, const TWorkerId& id, const NKikimrReplication::TRunWorkerCommand& cmd);
     void ReplaySchemaChangeRecovery(ui32 nodeId, const TWorkerId& id);
@@ -241,6 +243,9 @@ private:
     TReplication::ITarget* FindTarget(const TWorkerId& id) const;
     bool IsHeartbeatParticipant(const TWorkerId& id) const;
     size_t CountHeartbeatParticipants() const;
+    bool IsBeforeFirstInitialScanCommit(const TReplication& replication) const;
+    bool ShouldShareFirstWriteTx(const TReplication& replication) const;
+    bool ShouldJoinFirstWriteTx(const TReplication& replication) const;
     void AllocateTxIds(const TActorContext& ctx);
     void SaveGlobalWriteTxs(NIceDb::TNiceDb& db);
     TVector<TString> GetCommitTablePaths(const TRowVersion& version) const;
@@ -255,6 +260,8 @@ private:
     void ProcessCreateStreamQueue(const TActorContext& ctx);
     void ProcessDropStreamQueue(const TActorContext& ctx);
     void RemoveTarget(NIceDb::TNiceDb& db, TReplication& replication, ui64 targetId);
+    static void SaveNotReplicatedIndexes(NIceDb::TNiceDb& db, ui64 rid, TReplication::ITarget& target,
+        const TVector<TString>& indexes, const TActorContext& ctx);
 
     // local transactions
     class TTxInitSchema;
@@ -417,6 +424,8 @@ private:
     TWorkerLagExpiryQueue LagExpiryQueue;
     bool LagExpiryScheduled = false;
     THashSet<TWorkerId> StoppingWorkers;
+    THashSet<std::pair<ui64, ui64>> TargetsWithStoppedIndexedTable;
+    THashSet<std::pair<ui64, ui64>> TargetsWithDeferredSchemaReport;
     static constexpr TDuration WorkerLagTimeout = TDuration::Seconds(60);
     THashSet<std::pair<ui64, ui64>> CompleteWorkerSets;
     TMap<std::pair<ui64, ui64>, TSchemaBarrier> SchemaBarriers;
@@ -475,6 +484,7 @@ private:
     THashMap<std::pair<ui64, ui64>, TActorId> IndexReadyActors;
     bool IndexBuildTxInFlight = false;
     TMap<ui64, TRowVersion> CommittedVersions; // Completed global frontier per replication.
+    THashSet<ui64> ReplicationsWithProposedFirstCommit;
     TGlobalWriteTxs GlobalWriteTxs{GlobalWriteTxsConfig, AllocatedTxIds}; // tx ids assigned to version
     TMap<TRowVersion, THashSet<ui32>> PendingTxId;
     bool AssignTxIdInFlight = false;

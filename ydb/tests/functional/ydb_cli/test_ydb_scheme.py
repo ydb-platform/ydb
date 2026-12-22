@@ -6,7 +6,7 @@ import yatest
 from ydb.tests.functional.ydb_cli.ydb_cli_helpers import ydb_bin, set_ydb_cli_test_canondata_root
 
 CLUSTER_CONFIG = dict(
-    extra_feature_flags=["enable_views", "enable_external_data_sources"],
+    extra_feature_flags=["enable_views", "enable_external_data_sources", "enable_cdc_key_range_partitioning"],
     extra_grpc_services=["view"],
     query_service_config=dict(available_external_data_sources=["ObjectStorage"]),
 )

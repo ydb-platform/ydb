@@ -117,6 +117,7 @@ void TController::RunTxDropDstResult(TEvPrivate::TEvDropDstResult::TPtr& ev, con
 
 void TController::RemoveTarget(NIceDb::TNiceDb& db, TReplication& replication, ui64 targetId) {
     const auto rid = replication.GetId();
+    TargetsWithDeferredSchemaReport.erase({rid, targetId});
     DeleteProcessedSourceOffsets(rid, targetId, db);
     DeleteCompletedSplitMergeWorkers(db, SplitMergeTransitions.ClearTarget(rid, targetId));
     EraseSchemaBarrier(db, {rid, targetId});
@@ -138,6 +139,10 @@ void TController::RemoveTarget(NIceDb::TNiceDb& db, TReplication& replication, u
             WriteTxIdToCommitBackoff.erase(assigned.GetWriteTxId());
         }
         IndexBuilds.erase(build);
+    }
+    if (const auto actor = IndexReadyActors.find(key); actor != IndexReadyActors.end()) {
+        Send(actor->second, new TEvents::TEvPoison());
+        IndexReadyActors.erase(actor);
     }
     for (auto it = IndexBuildProgress.begin(); it != IndexBuildProgress.end();) {
         if (it->first.ReplicationId() == rid && it->first.TargetId() == targetId) {

@@ -3,6 +3,7 @@
 #include "util.h"
 
 #include <ydb/core/protos/replication.pb.h>
+#include <ydb/library/testlib/helpers.h>
 
 #include <library/cpp/testing/unittest/registar.h>
 
@@ -114,6 +115,25 @@ Y_UNIT_TEST_SUITE(Replication) {
         config.ClearInitialScan();
         replication->SetConfig(std::move(config));
         UNIT_ASSERT(!replication->GetConfig().GetInitialScan());
+    }
+
+    Y_UNIT_TEST_TWIN(ConsumerNameIsImmutable, configured) {
+        NKikimrReplication::TReplicationConfig config;
+        if (configured) {
+            config.SetConsumerName("account/replication-reader");
+        }
+        auto replication = MakeIntrusive<TReplication>(ui64(1), TPathId(1, 2), config, "/Root");
+        for (const TString& replacement : {TString(), TString("another-reader")}) {
+            NKikimrReplication::TReplicationConfig update;
+            if (!replacement.empty()) {
+                update.SetConsumerName(replacement);
+            }
+            replication->SetConfig(std::move(update));
+            UNIT_ASSERT_VALUES_EQUAL(replication->GetConfig().HasConsumerName(), configured);
+            if (configured) {
+                UNIT_ASSERT_VALUES_EQUAL(replication->GetConfig().GetConsumerName(), "account/replication-reader");
+            }
+        }
     }
 
     Y_UNIT_TEST(InitialStateFollowsInitialScanAndSwitchover) {

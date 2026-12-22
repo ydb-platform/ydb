@@ -226,11 +226,14 @@ void TController::Reset() {
     UnresolvedDatabaseReplications.clear();
     GlobalWriteTxs = TGlobalWriteTxs(GlobalWriteTxsConfig, AllocatedTxIds);
     CommittedVersions.clear();
+    ReplicationsWithProposedFirstCommit.clear();
     Workers.clear();
     SplitMergeTransitions.Clear();
     LagExpiryQueue.Clear();
     LagExpiryScheduled = false;
     StoppingWorkers.clear();
+    TargetsWithStoppedIndexedTable.clear();
+    TargetsWithDeferredSchemaReport.clear();
     WorkersWithHeartbeat.clear();
     WorkersByHeartbeat.clear();
     CompleteWorkerSets.clear();
@@ -257,6 +260,13 @@ bool TController::HasActiveSchemaBarrier(ui64 replicationId) const {
 bool TController::HasPendingAlter(ui64 replicationId) const {
     if (HasActiveSchemaBarrier(replicationId) || AnyOf(ChecksumStates, [this, replicationId](const auto& item) {
         return item.first.first == replicationId && HasChecksumReads(item.first);
+    }) || AnyOf(TargetsWithDeferredSchemaReport, [this, replicationId](const auto& key) {
+        if (key.first != replicationId) {
+            return false;
+        }
+        const auto replication = Find(replicationId);
+        const auto* target = replication ? replication->FindTarget(key.second) : nullptr;
+        return target && target->GetDstState() != TReplication::EDstState::Error;
     })) {
         return true;
     }
@@ -856,19 +866,19 @@ void TController::RemoveParentsWithReadyChildren(const TActorContext& ctx) {
     }
 }
 
-bool TController::IsValidWorker(const TWorkerId& id) const {
-    auto replication = Find(id.ReplicationId());
+bool TController::CanRunTargetWorkers(ui64 replicationId, ui64 targetId) const {
+    auto replication = Find(replicationId);
     if (!replication) {
         return false;
     }
 
-    if (ReplicationsWithSourceOffsetMismatch.contains(id.ReplicationId())
+    if (ReplicationsWithSourceOffsetMismatch.contains(replicationId)
         || replication->GetState() != TReplication::EState::Ready)
     {
         return false;
     }
 
-    auto* target = replication->FindTarget(id.TargetId());
+    auto* target = replication->FindTarget(targetId);
     if (!target) {
         return false;
     }
@@ -878,6 +888,14 @@ bool TController::IsValidWorker(const TWorkerId& id) const {
     }
 
     if (target->GetStreamState() != TReplication::EStreamState::Ready) {
+        return false;
+    }
+
+    return true;
+}
+
+bool TController::IsValidWorker(const TWorkerId& id) const {
+    if (!CanRunTargetWorkers(id.ReplicationId(), id.TargetId())) {
         return false;
     }
 
@@ -1339,6 +1357,7 @@ void TController::Remove(ui64 id) {
     }
 
     ReplicationsWithSourceOffsetMismatch.erase(id);
+    ReplicationsWithProposedFirstCommit.erase(id);
     it->second->SetLagChangedCallback({});
     ReplicationsByPathId.erase(it->second->GetPathId());
     Replications.erase(it);

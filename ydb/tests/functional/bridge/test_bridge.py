@@ -2,19 +2,27 @@
 import subprocess
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from pathlib import Path
 from unittest.mock import Mock, call
 
 import grpc
 import pytest
 import ydb
 
-from common import BridgeKiKiMRTest
+from common import BridgeKiKiMRTest, kv_readable, kv_works
 
 from ydb.public.api.protos.draft import ydb_bridge_pb2 as bridge
 from ydb.public.api.protos.ydb_bridge_common_pb2 import PileState
 from ydb.public.api.protos.ydb_status_codes_pb2 import StatusIds
+from ydb.tests.library.clients.kikimr_http_client import SwaggerClient
+from ydb.tests.library.clients.kikimr_keyvalue_client import keyvalue_client_factory
+from ydb.tests.library.common.types import Erasure
+from ydb.tests.library.common.wait_for import wait_for
 from ydb.tests.library.harness import daemon
 from ydb.tests.library.harness.kikimr_config import KikimrConfigGenerator
+from ydb.tests.library.harness.util import LogLevels
+from ydb.tests.library.kv.helpers import create_kv_tablets_and_wait_for_start
 
 
 @pytest.mark.parametrize("pile_name, error", [
@@ -33,6 +41,55 @@ def test_invalid_static_node_pile_at_startup(tmp_path, pile_name, error):
     assert result.returncode == 1, result.stderr
     assert f"Error: {error}" in result.stderr, result.stderr
     assert "hosts[].location.bridge_pile_name" in result.stderr
+
+
+@pytest.fixture
+def startup_bridge_failover(tmp_path):
+    # Omit the static node's pile so MainRun fails before distconf starts.
+    config = KikimrConfigGenerator(nodes=1, bridge_config={"piles": [{"name": "a"}, {"name": "b"}]})
+    config.write_proto_configs(tmp_path)
+    attempt_file = tmp_path / "failover-attempt"
+
+    def run(overrides=None):
+        options = {
+            "bridge-failover-pile": "a",
+            "bridge-failover-new-primary": "b",
+            "bridge-failover-expected-generation": "42",
+            "bridge-failover-attempt-file": str(attempt_file),
+        }
+        options.update(overrides or {})
+        return subprocess.run(
+            [config.get_binary_path(0), "server", "--node=1", "--yaml-config", str(tmp_path / "config.yaml")]
+            + [f"--{name}={value}" for name, value in options.items() if value is not None],
+            capture_output=True, text=True, timeout=60, cwd=tmp_path,
+        )
+
+    return run, attempt_file
+
+
+@pytest.mark.parametrize("overrides, error", [
+    ({"bridge-failover-attempt-file": None}, "Specify --bridge-failover-pile"),
+    ({"bridge-failover-new-primary": "a"}, "The failed pile and the new primary must differ"),
+    ({"node-broker-port": "1234"}, "Startup bridge failover requires a static storage node"),
+    ({"bridge-failover-expected-generation": "-1"}, "Invalid --bridge-failover-expected-generation"),
+    ({"bridge-failover-attempt-file": "relative"}, "--bridge-failover-attempt-file requires an absolute path"),
+])
+def test_invalid_startup_bridge_failover_options(startup_bridge_failover, overrides, error):
+    run, attempt_file = startup_bridge_failover
+    result = run(overrides)
+    assert result.returncode == 1, result.stderr
+    assert error in result.stderr
+    assert not attempt_file.exists()
+
+
+def test_startup_bridge_failover_attempt_file_prevents_replay(startup_bridge_failover):
+    run, attempt_file = startup_bridge_failover
+    for restarting in (False, True):
+        result = run()
+        assert result.returncode == 1, result.stderr
+        assert "Bridge pile is missing for node 1" in result.stderr
+        assert attempt_file.is_file()
+        assert ("Startup bridge failover skipped. Attempt file already exists" in result.stderr) == restarting
 
 
 @pytest.mark.parametrize("first_status", [None, StatusIds.UNAVAILABLE, StatusIds.INTERNAL_ERROR])
@@ -58,6 +115,74 @@ def test_failover_aborted_requires_ambiguous_write(first_status):
             BridgeKiKiMRTest().update_and_confirm_failover(client, survivor, updates, 1)
         survivor.get_cluster_state.assert_not_called()
     assert client.update_cluster_state.call_args_list == [call(updates, expected_generation=1)] * len(statuses)
+
+
+class TestStartupBridgeFailover(BridgeKiKiMRTest):
+    erasure = Erasure.NONE
+    nodes_count = 6
+    additional_log_configs = {"BS_NODE": LogLevels.NOTICE}
+
+    def test_promotes_once_and_preserves_acknowledged_write(self, tmp_path):
+        healthy = {"r1": PileState.PRIMARY, "r2": PileState.SYNCHRONIZED}
+        generation = self.get_cluster_state_and_check(self.bridge_client, healthy).generation
+        primary = self.pile_nodes["r1"][0]
+        path = "/Root/startup_failover"
+        with closing(keyvalue_client_factory(primary.host, primary.port, cluster=self.cluster)) as kv:
+            tablets = create_kv_tablets_and_wait_for_start(
+                self.cluster.client, kv, SwaggerClient(primary.host, primary.mon_port), 1, path,
+            )
+            assert wait_for(lambda: kv_works(kv, path, tablets, "before-failover"), timeout_seconds=120)
+
+        def start_with_attempt(node, attempt_file):
+            node.update_command(node.command + [
+                "--bridge-failover-pile=r1", "--bridge-failover-new-primary=r2",
+                f"--bridge-failover-expected-generation={generation}",
+                f"--bridge-failover-attempt-file={attempt_file}",
+            ])
+            daemon.Daemon.start(node)
+
+        def wait_for_log(path, *messages):
+            log = Path(path)
+
+            def found():
+                contents = log.read_text(errors="replace")
+                return any(message in contents for message in messages)
+
+            assert wait_for(found, timeout_seconds=120), (messages, log)
+
+        with ThreadPoolExecutor(max_workers=self.nodes_count) as executor:
+            list(executor.map(daemon.Daemon.kill, self.cluster.nodes.values()))
+
+        replay, peer, fresh = self.pile_nodes["r2"]
+        used_marker = tmp_path / "first-attempt"
+        start_with_attempt(replay, used_marker)
+        wait_for_log(replay.ydbd_log_file_path, "Startup bridge failover requested")
+        assert used_marker.is_file()
+        daemon.Daemon.kill(replay)  # The other surviving nodes are still down, so the first attempt cannot commit.
+
+        start_with_attempt(replay, used_marker)
+        wait_for_log(replay.stderr_file_name, "Startup bridge failover skipped. Attempt file already exists")
+        peer.start()
+        start_with_attempt(fresh, tmp_path / "fresh-attempt")
+        wait_for_log(fresh.ydbd_log_file_path, "Startup bridge failover succeeded", "Startup bridge failover already applied")
+
+        def promotion_visible():
+            try:
+                state = self.secondary_bridge_client.get_cluster_state_result()
+            except grpc.RpcError as error:
+                if error.code() in (grpc.StatusCode.UNAVAILABLE, grpc.StatusCode.DEADLINE_EXCEEDED):
+                    return False
+                raise
+            if state is None or state.generation == generation:
+                return False
+            assert state.generation == generation + 1
+            self.check_states(state, {"r1": PileState.DISCONNECTED, "r2": PileState.PRIMARY})
+            return True
+
+        assert wait_for(promotion_visible, timeout_seconds=120)
+        assert "Startup bridge failover requested" not in Path(replay.ydbd_log_file_path).read_text(errors="replace")
+        with closing(keyvalue_client_factory(replay.host, replay.port, cluster=self.cluster)) as kv:
+            assert wait_for(lambda: kv_readable(kv, path, tablets, "before-failover"), timeout_seconds=120)
 
 
 class TestBridgeBasic(BridgeKiKiMRTest):

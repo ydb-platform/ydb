@@ -80,14 +80,14 @@ protected:
 
     template <typename TEvResponse>
     auto Send(IEventBase* ev) {
-        Runtime->Send(new IEventHandle(Wrapper, Edge, ev));
+        Runtime->Send(IEventHandle::Create(Wrapper, Edge, ev));
         return Runtime->GrabEdgeEvent<TEvResponse>(Edge);
     }
 
     auto PutObject(const TString& key, TString body) {
         auto request = PutObjectRequest().WithKey(key);
         auto response = Send<TEvPutObjectResponse>(
-            new TEvPutObjectRequest(request, std::move(body)));
+            NActors::NewEvent<TEvPutObjectRequest>(request, std::move(body)));
         UNIT_ASSERT(response->Get());
         return response->Get()->Result;
     }
@@ -98,7 +98,7 @@ protected:
             request.SetRange(range.c_str());
         }
         auto response = Send<TEvGetObjectResponse>(
-            new TEvGetObjectRequest(request));
+            NActors::NewEvent<TEvGetObjectRequest>(request));
         UNIT_ASSERT(response->Get());
         return std::make_pair(response->Get()->Result, response->Get()->Body);
     }
@@ -106,7 +106,7 @@ protected:
     auto HeadObject(const TString& key) {
         auto request = HeadObjectRequest().WithKey(key);
         auto response = Send<TEvHeadObjectResponse>(
-            new TEvHeadObjectRequest(request));
+            NActors::NewEvent<TEvHeadObjectRequest>(request));
         UNIT_ASSERT(response->Get());
         return response->Get()->Result;
     }
@@ -114,7 +114,7 @@ protected:
     auto CreateMultipartUpload(const TString& key) {
         auto request = CreateMultipartUploadRequest().WithKey(key);
         auto response = Send<TEvCreateMultipartUploadResponse>(
-            new TEvCreateMultipartUploadRequest(request));
+            NActors::NewEvent<TEvCreateMultipartUploadRequest>(request));
         UNIT_ASSERT(response->Get());
         return response->Get()->Result;
     }
@@ -125,7 +125,7 @@ protected:
             .WithUploadId(uploadId.c_str())
             .WithPartNumber(partNumber);
         auto response = Send<TEvUploadPartResponse>(
-            new TEvUploadPartRequest(request, std::move(body)));
+            NActors::NewEvent<TEvUploadPartRequest>(request, std::move(body)));
         UNIT_ASSERT(response->Get());
         return response->Get()->Result;
     }
@@ -135,7 +135,7 @@ protected:
             .WithKey(key)
             .WithUploadId(uploadId.c_str());
         auto response = Send<TEvCompleteMultipartUploadResponse>(
-            new TEvCompleteMultipartUploadRequest(request));
+            NActors::NewEvent<TEvCompleteMultipartUploadRequest>(request));
         UNIT_ASSERT(response->Get());
         return response->Get()->Result;
     }
@@ -145,7 +145,7 @@ protected:
             .WithKey(key)
             .WithUploadId(uploadId.c_str());
         auto response = Send<TEvAbortMultipartUploadResponse>(
-            new TEvAbortMultipartUploadRequest(request));
+            NActors::NewEvent<TEvAbortMultipartUploadRequest>(request));
         UNIT_ASSERT(response->Get());
         return response->Get()->Result;
     }
@@ -153,7 +153,7 @@ protected:
     auto DeleteObject(const TString& key) {
         auto request = DeleteObjectRequest().WithKey(key);
         auto response = Send<TEvDeleteObjectResponse>(
-            new TEvDeleteObjectRequest(request));
+            NActors::NewEvent<TEvDeleteObjectRequest>(request));
         UNIT_ASSERT(response->Get());
         return response->Get()->Result;
     }
@@ -170,7 +170,7 @@ protected:
             request.SetMarker(marker.c_str());
         }
         auto response = Send<TEvListObjectsResponse>(
-            new TEvListObjectsRequest(request));
+            NActors::NewEvent<TEvListObjectsRequest>(request));
         UNIT_ASSERT(response->Get());
         return response->Get()->Result;
     }
@@ -178,7 +178,7 @@ protected:
     auto CheckObjectExists(const TString& key) {
         auto request = HeadObjectRequest().WithKey(key);
         auto response = Send<TEvCheckObjectExistsResponse>(
-            new TEvCheckObjectExistsRequest(request));
+            NActors::NewEvent<TEvCheckObjectExistsRequest>(request));
         UNIT_ASSERT(response->Get());
         return response->Get()->Result;
     }
@@ -190,7 +190,7 @@ protected:
             .WithPartNumber(partNumber)
             .WithCopySource(copySource.c_str());
         auto response = Send<TEvUploadPartCopyResponse>(
-            new TEvUploadPartCopyRequest(request));
+            NActors::NewEvent<TEvUploadPartCopyRequest>(request));
         UNIT_ASSERT(response->Get());
         return response->Get()->Result;
     }
@@ -823,7 +823,7 @@ class TFsStorageRestartTests : public TFsStorageTestBase {
 
 protected:
     void RestartWrapper() {
-        Runtime->Send(new IEventHandle(Wrapper, Edge, new TEvents::TEvPoison()));
+        Runtime->Send(IEventHandle::Create(Wrapper, Edge, new TEvents::TEvPoison()));
 
         TDispatchOptions options;
         options.FinalEvents.emplace_back(TEvents::TSystem::Poison, 1);
@@ -964,7 +964,7 @@ public:
 
         UNIT_ASSERT(TFsPath(incompleteKey).Exists());
 
-        Runtime->Send(new IEventHandle(Wrapper, Edge, new TEvents::TEvPoison()));
+        Runtime->Send(IEventHandle::Create(Wrapper, Edge, new TEvents::TEvPoison()));
         TDispatchOptions options;
         options.FinalEvents.emplace_back(TEvents::TSystem::Poison, 1);
         Runtime->DispatchEvents(options);

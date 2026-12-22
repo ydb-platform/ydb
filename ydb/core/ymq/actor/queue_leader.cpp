@@ -93,11 +93,11 @@ void TQueueLeader::BecomeWorking() {
     const auto& cfg = Cfg();
     const ui64 randomTimeToWait = RandomNumber<ui64>(cfg.GetBackgroundMetricsUpdateTimeMs() / 4); // Don't start all such operations at one moment
     if (UseCPUOptimization) {
-        Schedule(TDuration::MilliSeconds(randomTimeToWait), new TSqsEvents::TEvForceReloadState(GetNextReloadStateWaitPeriod()));
+        Schedule(TDuration::MilliSeconds(randomTimeToWait), NActors::NewEvent<TSqsEvents::TEvForceReloadState>(GetNextReloadStateWaitPeriod()));
     } else {
-        Schedule(TDuration::MilliSeconds(randomTimeToWait), new TEvWakeup(UPDATE_COUNTERS_TAG));
+        Schedule(TDuration::MilliSeconds(randomTimeToWait), NActors::NewEvent<TEvWakeup>(UPDATE_COUNTERS_TAG));
     }
-    Schedule(TDuration::Seconds(1), new TEvWakeup(UPDATE_MESSAGES_METRICS_TAG));
+    Schedule(TDuration::Seconds(1), NActors::NewEvent<TEvWakeup>(UPDATE_MESSAGES_METRICS_TAG));
 
     std::vector<TSqsEvents::TEvExecute::TPtr> requests;
     requests.swap(ExecuteRequests_);
@@ -131,7 +131,7 @@ void TQueueLeader::BecomeWorking() {
         ProcessChangeMessageVisibilityBatch(reqInfo);
     }
 
-    Send(MakeSqsServiceID(SelfId().NodeId()), new TSqsEvents::TEvLeaderStarted());
+    Send(MakeSqsServiceID(SelfId().NodeId()), NActors::NewEvent<TSqsEvents::TEvLeaderStarted>());
 }
 
 STATEFN(TQueueLeader::StateInit) {
@@ -200,7 +200,7 @@ void TQueueLeader::PassAway() {
     LOG_SQS_INFO("Queue " << TLogQueueName(UserName_, QueueName_) << " leader is dying");
 
     if (CurrentStateFunc() != &TThis::StateWorking) {
-        Send(MakeSqsServiceID(SelfId().NodeId()), new TSqsEvents::TEvLeaderStarted());
+        Send(MakeSqsServiceID(SelfId().NodeId()), NActors::NewEvent<TSqsEvents::TEvLeaderStarted>());
     }
 
     for (auto& req : GetConfigurationRequests_) {
@@ -247,7 +247,7 @@ void TQueueLeader::HandleWakeup(TEvWakeup::TPtr& ev) {
         PlanningRetentionWakeup();
         ReportOldestTimestampMetricsIfReady();
         ReportMessagesCountMetricsIfReady();
-        Schedule(TDuration::Seconds(1), new TEvWakeup(UPDATE_MESSAGES_METRICS_TAG));
+        Schedule(TDuration::Seconds(1), NActors::NewEvent<TEvWakeup>(UPDATE_MESSAGES_METRICS_TAG));
         break;
     }
     case REQUEST_CONFIGURATION_TAG: {
@@ -271,7 +271,7 @@ void TQueueLeader::HandleForceReloadState(TSqsEvents::TEvForceReloadState::TPtr&
     }
     auto nextTryAfter = ev->Get()->NextTryAfter;
     if (nextTryAfter != TDuration::Max()) {
-        Schedule(nextTryAfter, new TSqsEvents::TEvForceReloadState(GetNextReloadStateWaitPeriod(nextTryAfter)));
+        Schedule(nextTryAfter, NActors::NewEvent<TSqsEvents::TEvForceReloadState>(GetNextReloadStateWaitPeriod(nextTryAfter)));
     }
     ForceReloadState();
 }
@@ -494,13 +494,13 @@ void TQueueLeader::OnQueryPrepared(TSqsEvents::TEvExecute::TPtr& ev, const TSqsE
         RLOG_SQS_REQ_WARN(req.RequestId, "Request preparation error: "
                            << "status=" << status << ", "
                            << "record=" << record);
-        Send(req.Sender, MakeHolder<TSqsEvents::TEvExecuted>(record, req.Cb, req.Shard));
+        Send(req.Sender, new TSqsEvents::TEvExecuted(record, req.Cb, req.Shard));
 
         for (const auto& def : query.Deferred) {
             RLOG_SQS_REQ_WARN(def->Get()->RequestId, "Request preparation error: "
                                                          << "status=" << status << ", "
                                                          << "record=" << record);
-            Send(def->Get()->Sender, MakeHolder<TSqsEvents::TEvExecuted>(record, def->Get()->Cb, def->Get()->Shard));
+            Send(def->Get()->Sender, new TSqsEvents::TEvExecuted(record, def->Get()->Cb, def->Get()->Shard));
         }
         query.Deferred.clear();
 
@@ -571,7 +571,7 @@ void TQueueLeader::OnQueryExecuted(TSqsEvents::TEvExecute::TPtr& ev, const TSqsE
 
     if (!retried) {
         RLOG_SQS_REQ_DEBUG(req.RequestId, "Sending executed reply");
-        Send(req.Sender, MakeHolder<TSqsEvents::TEvExecuted>(record, req.Cb, req.Shard));
+        Send(req.Sender, new TSqsEvents::TEvExecuted(record, req.Cb, req.Shard));
     }
 }
 
@@ -631,9 +631,9 @@ void TQueueLeader::ProcessGetMessageGroups(TSqsEvents::TEvGetMessageGroups::TPtr
        << " count: " << messageCount);
 
     if (messageCount == 0) {
-        Send(ev->Sender, new TSqsEvents::TEvGetMessageGroupsResponse(std::vector<TString>()));
+        Send(ev->Sender, NActors::NewEvent<TSqsEvents::TEvGetMessageGroupsResponse>(std::vector<TString>()));
     } else if (messageCount > 100) {
-        Send(ev->Sender, new TSqsEvents::TEvGetMessageGroupsResponse(Ydb::StatusIds::OVERLOADED));
+        Send(ev->Sender, NActors::NewEvent<TSqsEvents::TEvGetMessageGroupsResponse>(Ydb::StatusIds::OVERLOADED));
     } else {
         Register(new TGetMessageGroupsActor(std::move(ev), TGetMessageGroupsSettings{
             .UserName = UserName_,
@@ -675,7 +675,7 @@ void TQueueLeader::OnMessageSent(const TString& requestId, size_t index, const T
 
     ++reqInfo.AnswersGot;
     if (reqInfo.AnswersGot == reqInfo.Statuses.size()) {
-        auto answer = MakeHolder<TSqsEvents::TEvSendMessageBatchResponse>();
+        auto answer = THolder<TSqsEvents::TEvSendMessageBatchResponse>(NActors::NewEvent<TSqsEvents::TEvSendMessageBatchResponse>());
         answer->Statuses.swap(reqInfo.Statuses);
         ui64 bytesWritten = 0;
         for (auto& message : reqInfo.Event->Get()->Messages) {
@@ -1550,7 +1550,7 @@ void TQueueLeader::OnVisibilityChanged(const TString& requestId, ui64 shard, con
 }
 
 void TQueueLeader::AnswerGetConfiguration(TSqsEvents::TEvGetConfiguration::TPtr& req) {
-    auto resp = MakeHolder<TSqsEvents::TEvConfiguration>();
+    auto resp = THolder<TSqsEvents::TEvConfiguration>(NActors::NewEvent<TSqsEvents::TEvConfiguration>());
 
     resp->RootUrl = RootUrl_;
     resp->SqsCoreCounters = Counters_->RootCounters.SqsCounters;
@@ -1582,7 +1582,7 @@ void TQueueLeader::AnswerGetConfiguration(TSqsEvents::TEvGetConfiguration::TPtr&
 }
 
 void TQueueLeader::AnswerFailed(TSqsEvents::TEvGetConfiguration::TPtr& ev, bool queueRemoved) {
-    auto answer = MakeHolder<TSqsEvents::TEvConfiguration>();
+    auto answer = THolder<TSqsEvents::TEvConfiguration>(NActors::NewEvent<TSqsEvents::TEvConfiguration>());
     answer->RootUrl = RootUrl_;
     answer->SqsCoreCounters = Counters_->RootCounters.SqsCounters;
     answer->QueueCounters = Counters_;
@@ -1679,7 +1679,7 @@ void TQueueLeader::OnQueueConfiguration(const TSqsEvents::TEvExecuted::TRecord& 
 
             for (auto& req : GetConfigurationRequests_) {
                 RLOG_SQS_REQ_DEBUG(req->Get()->RequestId, "Queue [" << req->Get()->QueueName << "] was not found in Queues table for user [" << req->Get()->UserName << "]");
-                auto answer = MakeHolder<TSqsEvents::TEvConfiguration>();
+                auto answer = THolder<TSqsEvents::TEvConfiguration>(NActors::NewEvent<TSqsEvents::TEvConfiguration>());
                 answer->UserExists = true;
                 answer->QueueExists = false;
                 answer->RootUrl = RootUrl_;
@@ -1711,7 +1711,7 @@ void TQueueLeader::FailRequestsDuringStartProblems() {
 }
 
 void TQueueLeader::ScheduleGetConfigurationRetry() {
-    Schedule(TDuration::MilliSeconds(100 + RandomNumber<ui32>(300)), new TEvWakeup(REQUEST_CONFIGURATION_TAG));
+    Schedule(TDuration::MilliSeconds(100 + RandomNumber<ui32>(300)), NActors::NewEvent<TEvWakeup>(REQUEST_CONFIGURATION_TAG));
 }
 
 void TQueueLeader::AskQueueAttributes() {
@@ -1781,7 +1781,7 @@ void TQueueLeader::OnQueueAttributes(const TSqsEvents::TEvExecuted::TRecord& ev)
                 if (info.DlqName && info.MaxReceiveCount) {
                     DlqInfo_ = info;
                     // now we have to discover queue id and version
-                    Send(MakeSqsServiceID(SelfId().NodeId()), new TSqsEvents::TEvGetQueueId("DLQ", UserName_, info.DlqName, FolderId_));
+                    Send(MakeSqsServiceID(SelfId().NodeId()), NActors::NewEvent<TSqsEvents::TEvGetQueueId>("DLQ", UserName_, info.DlqName, FolderId_));
                 } else {
                     DlqInfo_.Clear();
                 }
@@ -1839,7 +1839,7 @@ void TQueueLeader::HandleExecuted(TSqsEvents::TEvExecuted::TPtr& ev) {
 
 void TQueueLeader::HandlePurgeQueue(TSqsEvents::TEvPurgeQueue::TPtr& ev) {
     CreateBackgroundActors();
-    Send(PurgeActor_, MakeHolder<TSqsEvents::TEvPurgeQueue>(*ev->Get()));
+    Send(PurgeActor_, NActors::NewEvent<TSqsEvents::TEvPurgeQueue>(*ev->Get()));
 }
 
 void TQueueLeader::CheckStillDLQ() {
@@ -1976,7 +1976,7 @@ void TQueueLeader::PlanningRetentionWakeup() {
     LOG_SQS_DEBUG("Next retantion wakeup for " << TLogQueueName(UserName_, QueueName_) << " planned at " << nextWakeupAt
         << " retention period " << QueueAttributes_->MessageRetentionPeriod);
     RetentionWakeupPlannedAt_ = nextWakeupAt;
-    TActivationContext::Schedule(RetentionWakeupPlannedAt_, new IEventHandle(RetentionActor_, SelfId(), new TEvWakeup()));
+    TActivationContext::Schedule(RetentionWakeupPlannedAt_, IEventHandle::Create(RetentionActor_, SelfId(), NActors::NewEvent<TEvWakeup>()));
 }
 
 void TQueueLeader::ReceiveOldestTimestampMetrics(ui64 shard, const TSqsEvents::TEvExecuted::TRecord& reply) {
@@ -2040,7 +2040,7 @@ void TQueueLeader::SetMessagesCount(ui64 shard, ui64 newMessagesCount) {
 void TQueueLeader::ScheduleMetricsRequest() {
     const ui64 updateTime = Cfg().GetBackgroundMetricsUpdateTimeMs();
     const ui64 randomTimeToWait = RandomNumber<ui32>(updateTime / 4);
-    Schedule(TDuration::MilliSeconds(updateTime + randomTimeToWait), new TEvWakeup(UPDATE_COUNTERS_TAG));
+    Schedule(TDuration::MilliSeconds(updateTime + randomTimeToWait), NActors::NewEvent<TEvWakeup>(UPDATE_COUNTERS_TAG));
 }
 
 void TQueueLeader::ReportMessagesCountMetricsIfReady() {
@@ -2371,7 +2371,7 @@ void TQueueLeader::FailMessageRequestsAfterInflyLoadFailure(ui64 shard) {
             const TString& requestId = reqId;
             requestsToDelete.emplace_back(requestId);
             RLOG_SQS_REQ_ERROR(requestId, "Failed to load infly for shard " << shard);
-            auto answer = MakeHolder<TSqsEvents::TEvSendMessageBatchResponse>();
+            auto answer = THolder<TSqsEvents::TEvSendMessageBatchResponse>(NActors::NewEvent<TSqsEvents::TEvSendMessageBatchResponse>());
             answer->Statuses.resize(req.Event->Get()->Messages.size());
             for (auto& s : answer->Statuses) {
                 s.Status = TSqsEvents::TEvSendMessageBatchResponse::ESendMessageStatus::Failed;
@@ -2392,7 +2392,7 @@ void TQueueLeader::FailMessageRequestsAfterInflyLoadFailure(ui64 shard) {
                 failedDeleteRequests.emplace_back(reqIdAndShard);
                 const TString& requestId = reqIdAndShard.first;
                 RLOG_SQS_REQ_ERROR(requestId, "Failed to load infly for shard " << shard);
-                auto answer = MakeHolder<TSqsEvents::TEvDeleteMessageBatchResponse>();
+                auto answer = THolder<TSqsEvents::TEvDeleteMessageBatchResponse>(NActors::NewEvent<TSqsEvents::TEvDeleteMessageBatchResponse>());
                 answer->Shard = shard;
                 answer->Statuses.resize(reqInfo.Event->Get()->Messages.size());
                 for (auto& status : answer->Statuses) {
@@ -2511,7 +2511,7 @@ void TQueueLeader::DecActiveMessageRequests(ui64 shard) {
 void TQueueLeader::ScheduleInflyLoadAfterFailure(ui64 shard) {
     const ui32 randomMs = 100 + RandomNumber<ui32>(300);
     LOG_SQS_INFO("Scheduling retry after infly " << TLogQueueName(UserName_, QueueName_, shard) << " load failure in " << randomMs << "ms");
-    Schedule(TDuration::MilliSeconds(randomMs), new TEvWakeup(RELOAD_INFLY_TAG + shard));
+    Schedule(TDuration::MilliSeconds(randomMs), NActors::NewEvent<TEvWakeup>(RELOAD_INFLY_TAG + shard));
 }
 
 void TQueueLeader::HandleInflyIsPurgingNotification(TSqsEvents::TEvInflyIsPurgingNotification::TPtr& ev) {
@@ -2694,7 +2694,7 @@ void TQueueLeader::TSendMessageBatchRequestProcessing::Init(ui64 shardsCount) {
 
 TQueueLeader::TReceiveMessageBatchRequestProcessing::TReceiveMessageBatchRequestProcessing(TSqsEvents::TEvReceiveMessageBatch::TPtr&& ev)
     : Event(std::move(ev))
-    , Answer(MakeHolder<TSqsEvents::TEvReceiveMessageBatchResponse>())
+    , Answer(THolder<TSqsEvents::TEvReceiveMessageBatchResponse>(NActors::NewEvent<TSqsEvents::TEvReceiveMessageBatchResponse>()))
 {
     Answer->Messages.reserve(Event->Get()->MaxMessagesCount);
 }
@@ -2714,7 +2714,7 @@ void TQueueLeader::TReceiveMessageBatchRequestProcessing::Init(ui64 shardsCount)
 
 TQueueLeader::TDeleteMessageBatchRequestProcessing::TDeleteMessageBatchRequestProcessing(TSqsEvents::TEvDeleteMessageBatch::TPtr&& ev)
     : Event(std::move(ev))
-    , Answer(MakeHolder<TSqsEvents::TEvDeleteMessageBatchResponse>())
+    , Answer(THolder<TSqsEvents::TEvDeleteMessageBatchResponse>(NActors::NewEvent<TSqsEvents::TEvDeleteMessageBatchResponse>()))
 {
     Answer->Shard = Event->Get()->Shard;
     Answer->Statuses.resize(Event->Get()->Messages.size());
@@ -2723,7 +2723,7 @@ TQueueLeader::TDeleteMessageBatchRequestProcessing::TDeleteMessageBatchRequestPr
 
 TQueueLeader::TChangeMessageVisibilityBatchRequestProcessing::TChangeMessageVisibilityBatchRequestProcessing(TSqsEvents::TEvChangeMessageVisibilityBatch::TPtr&& ev)
     : Event(std::move(ev))
-    , Answer(MakeHolder<TSqsEvents::TEvChangeMessageVisibilityBatchResponse>())
+    , Answer(THolder<TSqsEvents::TEvChangeMessageVisibilityBatchResponse>(NActors::NewEvent<TSqsEvents::TEvChangeMessageVisibilityBatchResponse>()))
 {
     Answer->Statuses.resize(Event->Get()->Messages.size());
     Answer->Shard = Event->Get()->Shard;
@@ -2731,7 +2731,7 @@ TQueueLeader::TChangeMessageVisibilityBatchRequestProcessing::TChangeMessageVisi
 
 TQueueLeader::TGetRuntimeQueueAttributesRequestProcessing::TGetRuntimeQueueAttributesRequestProcessing(TSqsEvents::TEvGetRuntimeQueueAttributes::TPtr&& ev)
     : Event(std::move(ev))
-    , Answer(MakeHolder<TSqsEvents::TEvGetRuntimeQueueAttributesResponse>())
+    , Answer(THolder<TSqsEvents::TEvGetRuntimeQueueAttributesResponse>(NActors::NewEvent<TSqsEvents::TEvGetRuntimeQueueAttributesResponse>()))
 {
     Answer->CreatedTimestamp = TInstant::Max(); // for proper min operation
 }

@@ -195,11 +195,11 @@ public:
         auto as = TActivationContext::ActorSystem();
 
         Request_->SetFinishAction([selfId, as]() {
-            as->Send(selfId, new TEvents::TEvWakeup(EWakeupTag::ClientLostTag));
+            as->Send(selfId, NActors::NewEvent<TEvents::TEvWakeup>(EWakeupTag::ClientLostTag));
         });
 
         Request_->SetStreamingNotify([selfId, as](size_t left) {
-            as->Send(selfId, new TRpcServices::TEvGrpcNextReply(left));
+            as->Send(selfId, NActors::NewEvent<TRpcServices::TEvGrpcNextReply>(left));
         });
 
         Proceed(ctx);
@@ -235,7 +235,7 @@ private:
             : NKikimrKqp::QUERY_ACTION_EXPLAIN;
 
         auto text = req->query().yql_text();
-        auto ev = MakeHolder<NKqp::TEvKqp::TEvQueryRequest>(
+        auto ev = THolder<NKqp::TEvKqp::TEvQueryRequest>(NActors::NewEvent<NKqp::TEvKqp::TEvQueryRequest>(
             action,
             NKikimrKqp::QUERY_TYPE_SQL_SCAN,
             SelfId(),
@@ -248,7 +248,7 @@ private:
             req->collect_stats(),
             nullptr, // query_cache_policy
             nullptr
-        );
+        ));
 
         ev->Record.MutableRequest()->SetCollectDiagnostics(NeedCollectDiagnostics(*req));
 
@@ -409,7 +409,7 @@ private:
             {"selfId", this->SelfId()},
             {"timeout", timeout});
 
-        auto *ev = new IEventHandle(this->SelfId(), this->SelfId(), new TEvents::TEvWakeup(EWakeupTag::TimeoutTag));
+        auto *ev = IEventHandle::Create(this->SelfId(), this->SelfId(), NActors::NewEvent<TEvents::TEvWakeup>(EWakeupTag::TimeoutTag));
         TimeoutTimerCookieHolder_.Reset(ISchedulerCookie::Make2Way());
         CreateLongTimer(ctx, timeout, ev, 0, TimeoutTimerCookieHolder_.Get());
     }

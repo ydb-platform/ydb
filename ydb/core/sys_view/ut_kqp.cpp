@@ -68,7 +68,7 @@ void CreateRootColumnTable(TTestEnv& env, ui64 partitionCount = 1, bool fillTabl
 }
 
 THolder<NKqp::TEvKqp::TEvQueryRequest> MakeStreamQueryRequest(const NActors::TActorId& sender, const TString& query) {
-    auto request = MakeHolder<NKqp::TEvKqp::TEvQueryRequest>();
+    auto request = THolder<NKqp::TEvKqp::TEvQueryRequest>(NActors::NewEvent<NKqp::TEvKqp::TEvQueryRequest>());
     request->Record.MutableRequest()->SetAction(NKikimrKqp::QUERY_ACTION_EXECUTE);
     request->Record.MutableRequest()->SetType(NKikimrKqp::QUERY_TYPE_SQL_SCAN);
     request->Record.MutableRequest()->SetQuery(query);
@@ -79,7 +79,7 @@ THolder<NKqp::TEvKqp::TEvQueryRequest> MakeStreamQueryRequest(const NActors::TAc
 void SendKqpQueryRequest(TTestActorRuntime& runtime, const NActors::TActorId& sender,
     THolder<NKqp::TEvKqp::TEvQueryRequest> request)
 {
-    runtime.Send(new NActors::IEventHandle(NKqp::MakeKqpProxyID(runtime.GetNodeId()), sender, request.Release()),
+    runtime.Send(NActors::IEventHandle::Create(NKqp::MakeKqpProxyID(runtime.GetNodeId()), sender, request.Release()),
         0, true);
 }
 
@@ -645,7 +645,7 @@ Y_UNIT_TEST_SUITE(SystemView) {
         ui32 staticNode = 0;
 
         auto makeQueryEvent = [&runtime] (ui32 nodeIdx, ui64 endTimeUs, const TString& queryText, ui64 readBytes) {
-            auto stats = MakeHolder<NSysView::TEvSysView::TEvCollectQueryStats>();
+            auto stats = THolder<NSysView::TEvSysView::TEvCollectQueryStats>(NActors::NewEvent<NSysView::TEvSysView::TEvCollectQueryStats>());
             stats->QueryStats.MutableStats()->SetReadBytes(readBytes);
             stats->QueryStats.SetQueryText(queryText);
             stats->QueryStats.SetQueryTextHash(MurmurHash<ui64>(queryText.data(), queryText.size()));
@@ -653,7 +653,7 @@ Y_UNIT_TEST_SUITE(SystemView) {
             stats->QueryStats.SetEndTimeMs(endTimeUs / 1000);
 
             auto serviceId = MakeSysViewServiceID(runtime->GetNodeId(nodeIdx));
-            runtime->Send(new IEventHandle(serviceId, TActorId(), stats.Release()), nodeIdx);
+            runtime->Send(IEventHandle::Create(serviceId, TActorId(), stats.Release()), nodeIdx);
         };
 
         makeQueryEvent(tenant1Node0, buckets[0], "a", 100);
@@ -1173,7 +1173,7 @@ Y_UNIT_TEST_SUITE(SystemView) {
             const auto queryText = TStringBuilder() << "SELECT * FROM `/Root/Tenant1/Table0` /* " << i << " = " << payload << " */";
             amountSize += queryText.size();
 
-            auto collectEv = std::make_unique<NSysView::TEvSysView::TEvCollectQueryStats>();
+            auto collectEv = NActors::MakeEventUnique<NSysView::TEvSysView::TEvCollectQueryStats>();
             collectEv->Database = "/Root/Tenant1";
             collectEv->QueryStats.SetQueryTextHash(i);
             collectEv->QueryStats.SetQueryText(queryText);
@@ -1213,7 +1213,7 @@ Y_UNIT_TEST_SUITE(SystemView) {
         ).GetValueSync());
 
         auto serviceToKill = MakeSysViewServiceID(env.GetServer().GetRuntime()->GetNodeId(2));
-        env.GetServer().GetRuntime()->Send(new IEventHandle(serviceToKill, TActorId(), new TEvents::TEvPoison()));
+        env.GetServer().GetRuntime()->Send(IEventHandle::Create(serviceToKill, TActorId(), new TEvents::TEvPoison()));
 
         auto it = client.StreamExecuteScanQuery(R"(
             SELECT
@@ -2670,7 +2670,7 @@ Y_UNIT_TEST_SUITE(SystemView) {
             auto ack = MakeHolder<NKqp::TEvKqpExecuter::TEvStreamDataAck>(record.GetSeqNo(), record.GetChannelId());
             ack->Record.SetEnough(false);
             ack->Record.SetFreeSpace(-1);
-            runtime.Send(new NActors::IEventHandle(ev->Sender, sender, ack.Release()));
+            runtime.Send(NActors::IEventHandle::Create(ev->Sender, sender, ack.Release()));
             return TTestActorRuntime::EEventAction::DROP;
         });
 
@@ -2714,7 +2714,7 @@ Y_UNIT_TEST_SUITE(SystemView) {
         auto resumeAck = MakeHolder<NKqp::TEvKqpExecuter::TEvStreamDataAck>(0, 0);
         resumeAck->Record.SetEnough(false);
         resumeAck->Record.SetFreeSpace(100_MB);
-        runtime.Send(new NActors::IEventHandle(executerId, sender, resumeAck.Release()));
+        runtime.Send(NActors::IEventHandle::Create(executerId, sender, resumeAck.Release()));
         auto reply = runtime.GrabEdgeEventRethrow<NKqp::TEvKqp::TEvQueryResponse>(streamSender);
         UNIT_ASSERT_VALUES_EQUAL_C(reply->Get()->Record.GetYdbStatus(), Ydb::StatusIds::SUCCESS,
             reply->Get()->Record.GetResponse().DebugString());

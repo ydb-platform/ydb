@@ -236,8 +236,8 @@ namespace NKikimr::NGRpcService {
                 entry.Path = NKikimr::SplitPath(Database + "/Table");
                 entry.Operation = NSchemeCache::TSchemeCacheNavigate::OpTable;
                 entry.SyncVersion = true;
-                Runtime.Send(new IEventHandle(MakeSchemeCacheID(), Sender,
-                                              new TEvTxProxySchemeCache::TEvNavigateKeySet(request.Release())));
+                Runtime.Send(IEventHandle::Create(MakeSchemeCacheID(), Sender,
+                                              NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySet>(request.Release())));
                 auto response = Runtime.GrabEdgeEventRethrow<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(Sender);
                 const auto& navigation = *response->Get()->Request;
                 UNIT_ASSERT_VALUES_EQUAL(navigation.ResultSet.size(), 1);
@@ -676,7 +676,7 @@ namespace NKikimr::NGRpcService {
             stale->Record.CopyFrom(progress.front()->Get()->Record);
             stale->Record.SetEpoch(open.front()->Get()->Record.GetEpoch());
             stale->Record.SetIssue("Obsolete Console worker progress");
-            env.Runtime.Send(new IEventHandle(progress.front()->GetRecipientRewrite(), oldWorker, stale.Release()));
+            env.Runtime.Send(IEventHandle::Create(progress.front()->GetRecipientRewrite(), oldWorker, stale.Release()));
             progress.Stop().Unblock();
             env.Runtime.SimulateSleep(TDuration::Seconds(1));
             const auto pending = env.Get(readWrite.id());
@@ -914,7 +914,7 @@ namespace NKikimr::NGRpcService {
                     auto response = MakeHolder<TEvTxUserProxy::TEvProposeTransactionStatus>(NTxProxy::TResultStatus::ExecError);
                     response->Record.SetSchemeShardStatus(NKikimrScheme::StatusPreconditionFailed);
                     response->Record.SetSchemeShardReason("Injected subdomain removal failure");
-                    env.Runtime.Send(new IEventHandle(ev->Sender, ev->Recipient, response.Release(), 0, ev->Cookie));
+                    env.Runtime.Send(IEventHandle::Create(ev->Sender, ev->Recipient, response.Release(), 0, ev->Cookie));
                     ev.Reset();
                 });
                 const auto removal = env.Remove();
@@ -1468,7 +1468,7 @@ namespace NKikimr::NGRpcService {
                 if (ev->Get()->Record.GetTabletId() == env.TableSchemeShard && workerPipes.contains(ev->Sender)) {
                     ++rejectedConnections[ev->Sender];
                     const ui32 nodeIndex = ev->GetRecipientRewrite().NodeId() - env.Runtime.GetFirstNodeId();
-                    env.Runtime.Send(new IEventHandle(ev->Sender, ev->GetRecipientRewrite(),
+                    env.Runtime.Send(IEventHandle::Create(ev->Sender, ev->GetRecipientRewrite(),
                         new TEvTabletPipe::TEvConnectResult(NKikimrProto::ERROR,
                             env.TableSchemeShard, ev->Sender, {}, true, 0, {}), 0, ev->Cookie), nodeIndex, true);
                     ev.Reset();
@@ -1476,7 +1476,7 @@ namespace NKikimr::NGRpcService {
             });
             // Keep Console and SchemeShard alive. Only the worker's transport
             // fails, so recovery cannot be attributed to restarting the worker.
-            env.Runtime.Send(new IEventHandle(initialPipe, env.Sender, new TEvents::TEvPoisonPill));
+            env.Runtime.Send(IEventHandle::Create(initialPipe, env.Sender, new TEvents::TEvPoisonPill));
             env.Runtime.WaitFor("SchemeShard pipe disconnect", [&] { return disconnected; }, TDuration::Seconds(30));
             env.Runtime.WaitFor("SchemeShard pipe retry exhaustion", [&] { return bool(failedPipe); }, TDuration::Seconds(30));
             UNIT_ASSERT(failedPipe != initialPipe);
@@ -2066,7 +2066,7 @@ namespace NKikimr::NGRpcService {
             requests.pop_front();
             UNIT_ASSERT(lost->Flags & IEventHandle::FlagTrackDelivery);
             const ui32 nodeIndex = worker.NodeId() - env.Runtime.GetFirstNodeId();
-            env.Runtime.Send(new IEventHandle(worker, lost->GetRecipientRewrite(),
+            env.Runtime.Send(IEventHandle::Create(worker, lost->GetRecipientRewrite(),
                 new TEvents::TEvUndelivered(TEvTxProxySchemeCache::TEvNavigateKeySet::EventType,
                     TEvents::TEvUndelivered::ReasonActorUnknown), 0, lost->Cookie), nodeIndex, true);
 
@@ -2075,10 +2075,10 @@ namespace NKikimr::NGRpcService {
             UNIT_ASSERT_VALUES_EQUAL(requests.size(), 1);
             auto failed = std::move(requests.front());
             requests.pop_front();
-            auto response = MakeHolder<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(failed->Get()->Request.Release());
+            auto response = THolder<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(failed->Get()->Request.Release()));
             response->Request->ErrorCount = 1;
             response->Request->ResultSet.front().Status = NSchemeCache::TSchemeCacheNavigate::EStatus::LookupError;
-            env.Runtime.Send(new IEventHandle(worker, failed->GetRecipientRewrite(), response.Release(), 0, failed->Cookie), nodeIndex, true);
+            env.Runtime.Send(IEventHandle::Create(worker, failed->GetRecipientRewrite(), response.Release(), 0, failed->Cookie), nodeIndex, true);
 
             env.Runtime.WaitFor("navigation retry after temporary lookup error", [&] { return !requests.empty(); }, TDuration::Seconds(30));
             UNIT_ASSERT_VALUES_EQUAL(navigationRequests, 3);

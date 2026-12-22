@@ -39,7 +39,7 @@ Y_UNIT_TEST_SUITE(MetaSupportLinks) {
         {}
 
         void RequestClusterInfo() override {
-            Send(SelfId(), new NMVP::THandlerActorYdb::TEvPrivate::TEvDataQueryResult(std::move(Result)));
+            Send(SelfId(), NActors::NewEvent<NMVP::THandlerActorYdb::TEvPrivate::TEvDataQueryResult>(std::move(Result)));
         }
 
         std::unique_ptr<NMVP::NSupportLinks::TSupportLinksResolver> CreateSupportLinksResolver() override {
@@ -191,7 +191,7 @@ columns {
 
         auto handler = context.RegisterHandler(runtime);
         auto request = BuildHttpRequest("/meta/support_links?cluster=testing-global", "POST");
-        runtime.Send(new NActors::IEventHandle(handler, sender, new NHttp::TEvHttpProxy::TEvHttpIncomingRequest(request)));
+        runtime.Send(NActors::IEventHandle::Create(handler, sender, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(request)));
 
         auto* response = runtime.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(handle);
         UNIT_ASSERT_VALUES_EQUAL(response->Response->Status, "405");

@@ -105,7 +105,7 @@ void TExecutorBuilder::StartExecutorActor() {
 void TExecutorBuilder::SendToQueueLeader() {
     Y_ABORT_UNLESS(QueueLeaderActor_);
 
-    auto ev = MakeHolder<TSqsEvents::TEvExecute>(Parent_, RequestId_, TQueuePath(Cfg().GetRoot(), UserName_, QueueName_, QueueVersion_), QueryId_, Shard_);
+    auto ev = THolder<TSqsEvents::TEvExecute>(NActors::NewEvent<TSqsEvents::TEvExecute>(Parent_, RequestId_, TQueuePath(Cfg().GetRoot(), UserName_, QueueName_, QueueVersion_), QueryId_, Shard_));
     ev->RetryOnTimeout = RetryOnTimeout_;
     ev->Cb = std::move(Callback_);
     Params(); // create params if not yet exist
@@ -113,7 +113,7 @@ void TExecutorBuilder::SendToQueueLeader() {
 
     RLOG_SQS_DEBUG("Sending execute request for query(idx=" << QueryId_ << ") to queue leader");
 
-    TActivationContext::Send(new IEventHandle(QueueLeaderActor_, Parent_, ev.Release()));
+    TActivationContext::Send(IEventHandle::Create(QueueLeaderActor_, Parent_, ev.Release()));
 }
 
 TMiniKqlExecutionActor::TMiniKqlExecutionActor(
@@ -163,7 +163,7 @@ void TMiniKqlExecutionActor::Bootstrap() {
         } catch (const yexception& e) {
             RLOG_SQS_ERROR(GetRequestType() << " Queue " << TLogQueueName(QueuePath_) << " Error while making mkql execution request params: " << CurrentExceptionMessage());
             // TODO Set error
-            Send(Sender_, MakeHolder<TSqsEvents::TEvExecuted>(Cb_, ui64(0)));
+            Send(Sender_, new TSqsEvents::TEvExecuted(Cb_, ui64(0)));
             LogRequestDuration();
             PassAway();
             return;
@@ -184,7 +184,7 @@ void TMiniKqlExecutionActor::Bootstrap() {
 }
 
 void TMiniKqlExecutionActor::CompileProgram(bool forceRefresh) {
-    auto compileEv = MakeHolder<TMiniKQLCompileServiceEvents::TEvCompile>(MkqlProgramText_);
+    auto compileEv = THolder<TMiniKQLCompileServiceEvents::TEvCompile>(NActors::NewEvent<TMiniKQLCompileServiceEvents::TEvCompile>(MkqlProgramText_));
     compileEv->ForceRefresh = forceRefresh;
     if (!CompileResolveCookies_.empty()) {
         compileEv->CompileResolveCookies = std::move(CompileResolveCookies_);
@@ -239,7 +239,7 @@ void TMiniKqlExecutionActor::HandleCompile(TMiniKQLCompileServiceEvents::TEvComp
             resp.SetStatus(TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecError);
             IssuesToMessage(result.Errors, resp.MutableIssues());
             resp.SetMiniKQLErrors(errors);
-            THolder<TSqsEvents::TEvExecuted> e(new TSqsEvents::TEvExecuted(resp, Cb_, ui64(0)));
+            auto e = MakeHolder<TSqsEvents::TEvExecuted>(resp, Cb_, ui64(0));
             Send(Sender_, std::move(e));
             LogRequestDuration();
             PassAway();
@@ -254,7 +254,7 @@ void TMiniKqlExecutionActor::HandleCompile(TMiniKQLCompileServiceEvents::TEvComp
         resp.SetStatus(TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecComplete);
         resp.MutableMiniKQLCompileResults()->SetCompiledProgram(result.CompiledProgram);
         RLOG_SQS_TRACE(GetRequestType() << " Queue " << TLogQueueName(QueuePath_) << " Compile program response: " << resp);
-        Send(Sender_, MakeHolder<TSqsEvents::TEvExecuted>(resp, Cb_, ui64(0)));
+        Send(Sender_, new TSqsEvents::TEvExecuted(resp, Cb_, ui64(0)));
         LogRequestDuration();
         PassAway();
         return;
@@ -347,7 +347,7 @@ void TMiniKqlExecutionActor::HandleResponse(TResponse::TPtr& ev) {
             ResponseEvent_ = std::move(ev);
             WaitForCompletion();
         } else {
-            Send(Sender_, MakeHolder<TSqsEvents::TEvExecuted>(response.Record, Cb_, ui64(0)));
+            Send(Sender_, new TSqsEvents::TEvExecuted(response.Record, Cb_, ui64(0)));
             LogRequestDuration();
             PassAway();
         }
@@ -392,7 +392,7 @@ void TMiniKqlExecutionActor::ScheduleRetry(bool compilation) {
     PrevAttemptWaitTime_ = attemptWaitTime;
     const TDuration waitTime = attemptWaitTime + randomComponent;
     RLOG_SQS_WARN(GetRequestType() << " Queue " << TLogQueueName(QueuePath_) << " Retry" << (compilation ? " compilation" : " transaction") << " in " << waitTime.MilliSeconds() << "ms");
-    this->Schedule(waitTime, new TEvWakeup(compilation ? COMPILE_RETRY_WAKEUP_TAG : EXECUTE_RETRY_WAKEUP_TAG));
+    this->Schedule(waitTime, NActors::NewEvent<TEvWakeup>(compilation ? COMPILE_RETRY_WAKEUP_TAG : EXECUTE_RETRY_WAKEUP_TAG));
 }
 
 void TMiniKqlExecutionActor::LogRequestDuration() {
@@ -454,7 +454,7 @@ void TMiniKqlExecutionActor::HandleResult(NSchemeShard::TEvSchemeShard::TEvNotif
     ResponseEvent_->Get()->Record.SetStatus(TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecComplete);
     RLOG_SQS_TRACE(GetRequestType() << " Queue " << TLogQueueName(QueuePath_) << " Sending mkql execution result: " << ResponseEvent_->Get()->Record);
 
-    Send(Sender_, MakeHolder<TSqsEvents::TEvExecuted>(ResponseEvent_->Get()->Record, Cb_, ui64(0)));
+    Send(Sender_, new TSqsEvents::TEvExecuted(ResponseEvent_->Get()->Record, Cb_, ui64(0)));
     LogRequestDuration();
     PassAway();
 }

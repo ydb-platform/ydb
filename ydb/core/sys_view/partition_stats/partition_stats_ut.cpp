@@ -38,10 +38,10 @@ Y_UNIT_TEST_SUITE(PartitionStats) {
         for (ui64 ownerId = 0; ownerId <= 1; ++ownerId) {
             for (ui64 pathId = 0; pathId <= 1; ++pathId) {
                 auto id = TPathId(ownerId, pathId);
-                auto setPartitioning = MakeHolder<TEvSysView::TEvSetPartitioning>(domainKey, id, "");
+                auto setPartitioning = THolder<TEvSysView::TEvSetPartitioning>(NActors::NewEvent<TEvSysView::TEvSetPartitioning>(domainKey, id, ""));
                 setPartitioning->ShardIndices.push_back(TShardIdx(ownerId * 3 + pathId, 0));
                 setPartitioning->ShardIndices.push_back(TShardIdx(ownerId * 3 + pathId, 1));
-                runtime.Send(new IEventHandle(collectorId, TActorId(), setPartitioning.Release()));
+                runtime.Send(IEventHandle::Create(collectorId, TActorId(), setPartitioning.Release()));
             }
         }
 
@@ -80,7 +80,7 @@ Y_UNIT_TEST_SUITE(PartitionStats) {
             auto checkIt = check.begin();
 
             while (true) {
-                runtime.Send(new IEventHandle(collectorId, sender, get.Release()));
+                runtime.Send(IEventHandle::Create(collectorId, sender, get.Release()));
 
                 TAutoPtr<IEventHandle> handle;
                 auto result = runtime.GrabEdgeEvent<TEvSysView::TEvGetPartitionStatsResult>(handle);
@@ -197,7 +197,7 @@ Y_UNIT_TEST_SUITE(PartitionStats) {
         record.SetDomainKeyOwnerId(domainKey.OwnerId);
         record.SetDomainKeyPathId(domainKey.LocalPathId);
 
-        runtime.Send(new IEventHandle(collectorId, sender, get.Release()));
+        runtime.Send(IEventHandle::Create(collectorId, sender, get.Release()));
 
         TAutoPtr<IEventHandle> handle;
         auto result = runtime.GrabEdgeEvent<TEvSysView::TEvGetPartitionStatsResult>(handle);
@@ -235,16 +235,16 @@ Y_UNIT_TEST_SUITE(PartitionStats) {
         auto laggingShard = TShardIdx(schemeShardId, 0);
         auto upToDateShard = TShardIdx(schemeShardId, 1);
 
-        runtime.Send(new IEventHandle(collectorId, TActorId(),
-            new TEvSysView::TEvInitPartitionStatsCollector(domainKey, 1)));
+        runtime.Send(IEventHandle::Create(collectorId, TActorId(),
+            NActors::NewEvent<TEvSysView::TEvInitPartitionStatsCollector>(domainKey, 1)));
 
-        auto setPartitioning = MakeHolder<TEvSysView::TEvSetPartitioning>(domainKey, pathId, "/Root/Table");
+        auto setPartitioning = THolder<TEvSysView::TEvSetPartitioning>(NActors::NewEvent<TEvSysView::TEvSetPartitioning>(domainKey, pathId, "/Root/Table"));
         setPartitioning->ShardIndices.push_back(laggingShard);
         setPartitioning->ShardIndices.push_back(upToDateShard);
-        runtime.Send(new IEventHandle(collectorId, TActorId(), setPartitioning.Release()));
+        runtime.Send(IEventHandle::Create(collectorId, TActorId(), setPartitioning.Release()));
 
         auto sendStats = [&](TShardIdx shardIdx, ui64 tabletId, ui32 followerId, double cpuCores, ui64 dataSize) {
-            auto ev = MakeHolder<TEvSysView::TEvSendPartitionStats>(domainKey, pathId, shardIdx);
+            auto ev = THolder<TEvSysView::TEvSendPartitionStats>(NActors::NewEvent<TEvSysView::TEvSendPartitionStats>(domainKey, pathId, shardIdx));
             ev->Stats.SetTabletId(tabletId);
             ev->Stats.SetFollowerId(followerId);
             ev->Stats.SetCPUCores(cpuCores);
@@ -252,7 +252,7 @@ Y_UNIT_TEST_SUITE(PartitionStats) {
             ev->Stats.SetDataSize(dataSize);
             ev->Stats.SetRowCount(dataSize);
             ev->Stats.SetIndexSize(dataSize);
-            runtime.Send(new IEventHandle(collectorId, TActorId(), ev.Release()));
+            runtime.Send(IEventHandle::Create(collectorId, TActorId(), ev.Release()));
         };
 
         const ui64 laggingTabletId = 100;

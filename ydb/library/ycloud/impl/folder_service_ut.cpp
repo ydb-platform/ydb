@@ -76,21 +76,21 @@ struct TFolderServiceTestSetup {
     }
 
     void SendListFolderRequest(IActor* to, TString folderId) {
-        auto request = MakeHolder<NCloud::TEvFolderServiceTransitional::TEvListFolderRequest>();
+        auto request = THolder<NCloud::TEvFolderServiceTransitional::TEvListFolderRequest>(NActors::NewEvent<NCloud::TEvFolderServiceTransitional::TEvListFolderRequest>());
         request->Request.set_id(folderId);
-        GetRuntime()->Send(new IEventHandle(to->SelfId(), EdgeActor, request.Release()));
+        GetRuntime()->Send(IEventHandle::Create(to->SelfId(), EdgeActor, request.Release()));
     }
 
     void SendResolveFoldersRequest(IActor* to, TString folderId) {
-        auto request = MakeHolder<NCloud::TEvFolderService::TEvResolveFoldersRequest>();
+        auto request = THolder<NCloud::TEvFolderService::TEvResolveFoldersRequest>(NActors::NewEvent<NCloud::TEvFolderService::TEvResolveFoldersRequest>());
         request->Request.add_folder_ids(folderId);
-        GetRuntime()->Send(new IEventHandle(to->SelfId(), EdgeActor, request.Release()));
+        GetRuntime()->Send(IEventHandle::Create(to->SelfId(), EdgeActor, request.Release()));
     }
 
     void SendGetCloudByFolderRequest(IActor* to, TString folderId) {
-        auto request = MakeHolder<NKikimr::NFolderService::TEvFolderService::TEvGetCloudByFolderRequest>();
+        auto request = THolder<NKikimr::NFolderService::TEvFolderService::TEvGetCloudByFolderRequest>(NActors::NewEvent<NKikimr::NFolderService::TEvFolderService::TEvGetCloudByFolderRequest>());
         request->FolderId = folderId;
-        GetRuntime()->Send(new IEventHandle(to->SelfId(), EdgeActor, request.Release()));
+        GetRuntime()->Send(IEventHandle::Create(to->SelfId(), EdgeActor, request.Release()));
     }
 };
 

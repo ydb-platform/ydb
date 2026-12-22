@@ -48,7 +48,7 @@ Y_UNIT_TEST_SUITE(YdbMonitoring) {
             Cerr << "Killing node " << server.GetRuntime()->GetNodeId(nodeIdx) << Endl;
             if (nodeIdx < server.GetServer().StaticNodes()) {
                 auto cache = MakeDatabaseMetadataCacheId(server.GetRuntime()->GetNodeId(nodeIdx));
-                server.GetRuntime()->Send(new IEventHandle(cache, killer, new TEvents::TEvPoison), nodeIdx);
+                server.GetRuntime()->Send(IEventHandle::Create(cache, killer, new TEvents::TEvPoison), nodeIdx);
             } else {
                 server.GetServer().DestroyDynamicLocalService(nodeIdx);
             }

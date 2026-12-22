@@ -70,7 +70,7 @@ void AddRequestToQueue(
     const TString& resourceId = "",
     bool isFifo = false
 ) {
-    auto request = MakeHolder<TSqsEvents::TEvReportProcessedRequestAttributes>();
+    auto request = THolder<TSqsEvents::TEvReportProcessedRequestAttributes>(NActors::NewEvent<TSqsEvents::TEvReportProcessedRequestAttributes>());
     TProcessedRequestAttributes& requestAttributes = request->Data;
     requestAttributes.HttpStatusCode = statusCode;
     requestAttributes.IsFifo = isFifo;
@@ -164,7 +164,7 @@ Y_UNIT_TEST_SUITE(Metering) {
         AddRequestToQueue(requests, "5.45.215.192", 100, 200, 200);
 
         for (auto& req : requests) {
-            runtime->Send(new IEventHandle(
+            runtime->Send(IEventHandle::Create(
                 MakeSqsMeteringServiceID(), runtime->AllocateEdgeActor(), req.Release()
             ));
         }
@@ -217,7 +217,7 @@ Y_UNIT_TEST_SUITE(Metering) {
         }
 
         for (auto& req : requests) {
-            runtime->Send(new IEventHandle(
+            runtime->Send(IEventHandle::Create(
                 MakeSqsMeteringServiceID(), runtime->AllocateEdgeActor(), req.Release()
             ));
         }
@@ -240,10 +240,10 @@ Y_UNIT_TEST_SUITE(Metering) {
             auto classifier = NAddressClassifier::TLabeledAddressClassifier::MakeLabeledAddressClassifier(std::move(rawClassifier), std::move(labels));
 
 
-            auto classifierUpdateRequest = MakeHolder<NNetClassifier::TEvNetClassifier::TEvClassifierUpdate>();
+            auto classifierUpdateRequest = THolder<NNetClassifier::TEvNetClassifier::TEvClassifierUpdate>(NActors::NewEvent<NNetClassifier::TEvNetClassifier::TEvClassifierUpdate>());
             classifierUpdateRequest->Classifier = classifier;
             classifierUpdateRequest->NetDataUpdateTimestamp = TInstant::Now();
-            runtime->Send(new IEventHandle(
+            runtime->Send(IEventHandle::Create(
                 MakeSqsMeteringServiceID(), runtime->AllocateEdgeActor(), classifierUpdateRequest.Release()
             ));
         }
@@ -276,7 +276,7 @@ Y_UNIT_TEST_SUITE(Metering) {
             AddRequestToQueue(requests, "2a0d:d6c0:bbbb:bbbb:bbbb:bbbb:bbbb:bbbb", 100, 200, 200);
         }
         for (auto& req : requests) {
-            runtime->Send(new IEventHandle(
+            runtime->Send(IEventHandle::Create(
                 MakeSqsMeteringServiceID(), runtime->AllocateEdgeActor(), req.Release()
             ));
         }
@@ -320,10 +320,10 @@ Y_UNIT_TEST_SUITE(Metering) {
             }
             auto classifier = NAddressClassifier::TLabeledAddressClassifier::MakeLabeledAddressClassifier(std::move(rawClassifier), std::move(labels));
 
-            auto classifierUpdateRequest = MakeHolder<NNetClassifier::TEvNetClassifier::TEvClassifierUpdate>();
+            auto classifierUpdateRequest = THolder<NNetClassifier::TEvNetClassifier::TEvClassifierUpdate>(NActors::NewEvent<NNetClassifier::TEvNetClassifier::TEvClassifierUpdate>());
             classifierUpdateRequest->Classifier = classifier;
             classifierUpdateRequest->NetDataUpdateTimestamp = TInstant::Now();
-            runtime->Send(new IEventHandle(
+            runtime->Send(IEventHandle::Create(
                 MakeSqsMeteringServiceID(), runtime->AllocateEdgeActor(), classifierUpdateRequest.Release()
             ));
         }
@@ -341,7 +341,7 @@ Y_UNIT_TEST_SUITE(Metering) {
             AddToExpectedRecords(expectedRecords, requests.back()->Data, TProcessedRequestsAggregator::ENetworkClass::cloud);
         }
         for (auto& req : requests) {
-            runtime->Send(new IEventHandle(
+            runtime->Send(IEventHandle::Create(
                 MakeSqsMeteringServiceID(), runtime->AllocateEdgeActor(), req.Release()
             ));
         }

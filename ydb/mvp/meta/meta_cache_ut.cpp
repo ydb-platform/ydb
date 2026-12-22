@@ -23,7 +23,7 @@ Y_UNIT_TEST_SUITE(MetaCache) {
 
         void SimulateSleep(TDuration duration) {
             auto sender = AllocateEdgeActor();
-            Schedule(new NActors::IEventHandle(sender, sender, new NActors::TEvents::TEvWakeup()), duration);
+            Schedule(NActors::IEventHandle::Create(sender, sender, NActors::NewEvent<NActors::TEvents::TEvWakeup>()), duration);
             GrabEdgeEventRethrow<NActors::TEvents::TEvWakeup>(sender);
         }
     };
@@ -54,7 +54,7 @@ Y_UNIT_TEST_SUITE(MetaCache) {
         NActors::IActor* proxy1 = NHttp::CreateHttpProxy();
         NActors::TActorId proxyId1 = actorSystem.Register(proxy1);
 
-        actorSystem.Send(new NActors::IEventHandle(proxyId1, actorSystem.AllocateEdgeActor(), new NHttp::TEvHttpProxy::TEvAddListeningPort(port1)), 0, true);
+        actorSystem.Send(NActors::IEventHandle::Create(proxyId1, actorSystem.AllocateEdgeActor(), NActors::NewEvent<NHttp::TEvHttpProxy::TEvAddListeningPort>(port1)), 0, true);
         actorSystem.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvConfirmListen>(handle);
 
         NActors::TActorId cacheProxyId1 = actorSystem.Register(NMeta::CreateHttpMetaCache(proxyId1, GetCachePolicy, [=](const TString& id, NMeta::TGetCacheOwnershipCallback cb) {
@@ -67,23 +67,23 @@ Y_UNIT_TEST_SUITE(MetaCache) {
         }));
 
         NActors::TActorId serverId1 = actorSystem.AllocateEdgeActor();
-        actorSystem.Send(new NActors::IEventHandle(cacheProxyId1, serverId1, new NHttp::TEvHttpProxy::TEvRegisterHandler("/server", serverId1)), 0, true);
+        actorSystem.Send(NActors::IEventHandle::Create(cacheProxyId1, serverId1, NActors::NewEvent<NHttp::TEvHttpProxy::TEvRegisterHandler>("/server", serverId1)), 0, true);
 
         // second http server (forwarded)
         NActors::IActor* proxy2 = NHttp::CreateHttpProxy();
         NActors::TActorId proxyId2 = actorSystem.Register(proxy2);
 
-        actorSystem.Send(new NActors::IEventHandle(proxyId2, actorSystem.AllocateEdgeActor(), new NHttp::TEvHttpProxy::TEvAddListeningPort(port2)), 0, true);
+        actorSystem.Send(NActors::IEventHandle::Create(proxyId2, actorSystem.AllocateEdgeActor(), NActors::NewEvent<NHttp::TEvHttpProxy::TEvAddListeningPort>(port2)), 0, true);
         actorSystem.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvConfirmListen>(handle);
         NActors::TActorId serverId2 = actorSystem.AllocateEdgeActor();
-        actorSystem.Send(new NActors::IEventHandle(proxyId2, serverId2, new NHttp::TEvHttpProxy::TEvRegisterHandler("/server", serverId2)), 0, true);
+        actorSystem.Send(NActors::IEventHandle::Create(proxyId2, serverId2, NActors::NewEvent<NHttp::TEvHttpProxy::TEvRegisterHandler>("/server", serverId2)), 0, true);
 
         // http client
         NActors::IActor* proxyC = NHttp::CreateHttpProxy();
         NActors::TActorId proxyIdC = actorSystem.Register(proxyC);
         NActors::TActorId clientId = actorSystem.AllocateEdgeActor();
         NHttp::THttpOutgoingRequestPtr httpRequest = NHttp::THttpOutgoingRequest::CreateRequestGet(LocalEndpoint + ":" + ToString(port1) + "/server");
-        actorSystem.Send(new NActors::IEventHandle(proxyIdC, clientId, new NHttp::TEvHttpProxy::TEvHttpOutgoingRequest(httpRequest)), 0, true);
+        actorSystem.Send(NActors::IEventHandle::Create(proxyIdC, clientId, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingRequest>(httpRequest)), 0, true);
 
         // receiving response on server2
         NHttp::TEvHttpProxy::TEvHttpIncomingRequest* request = actorSystem.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpIncomingRequest>(handle);
@@ -92,7 +92,7 @@ Y_UNIT_TEST_SUITE(MetaCache) {
 
         // constructing response
         NHttp::THttpOutgoingResponsePtr httpResponse = request->Request->CreateResponseString("HTTP/1.1 200 Found\r\nConnection: Close\r\nTransfer-Encoding: chunked\r\n\r\n6\r\npassed\r\n0\r\n\r\n");
-        actorSystem.Send(new NActors::IEventHandle(handle->Sender, serverId2, new NHttp::TEvHttpProxy::TEvHttpOutgoingResponse(httpResponse)), 0, true);
+        actorSystem.Send(NActors::IEventHandle::Create(handle->Sender, serverId2, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(httpResponse)), 0, true);
 
         // receiving response on client
         NHttp::TEvHttpProxy::TEvHttpIncomingResponse* response = actorSystem.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpIncomingResponse>(handle);
@@ -122,7 +122,7 @@ Y_UNIT_TEST_SUITE(MetaCache) {
         NActors::IActor* proxy1 = NHttp::CreateHttpProxy();
         NActors::TActorId proxyId1 = actorSystem.Register(proxy1);
 
-        actorSystem.Send(new NActors::IEventHandle(proxyId1, actorSystem.AllocateEdgeActor(), new NHttp::TEvHttpProxy::TEvAddListeningPort(port1)), 0, true);
+        actorSystem.Send(NActors::IEventHandle::Create(proxyId1, actorSystem.AllocateEdgeActor(), NActors::NewEvent<NHttp::TEvHttpProxy::TEvAddListeningPort>(port1)), 0, true);
         actorSystem.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvConfirmListen>(handle);
 
         NActors::TActorId cacheProxyId1 = actorSystem.Register(NMeta::CreateHttpMetaCache(proxyId1, GetCachePolicy, [=](const TString& id, NMeta::TGetCacheOwnershipCallback cb) {
@@ -135,23 +135,23 @@ Y_UNIT_TEST_SUITE(MetaCache) {
         }));
 
         NActors::TActorId serverId1 = actorSystem.AllocateEdgeActor();
-        actorSystem.Send(new NActors::IEventHandle(cacheProxyId1, serverId1, new NHttp::TEvHttpProxy::TEvRegisterHandler("/server", serverId1)), 0, true);
+        actorSystem.Send(NActors::IEventHandle::Create(cacheProxyId1, serverId1, NActors::NewEvent<NHttp::TEvHttpProxy::TEvRegisterHandler>("/server", serverId1)), 0, true);
 
         // second http server (forwarded)
         NActors::IActor* proxy2 = NHttp::CreateHttpProxy();
         NActors::TActorId proxyId2 = actorSystem.Register(proxy2);
 
-        actorSystem.Send(new NActors::IEventHandle(proxyId2, actorSystem.AllocateEdgeActor(), new NHttp::TEvHttpProxy::TEvAddListeningPort(port2)), 0, true);
+        actorSystem.Send(NActors::IEventHandle::Create(proxyId2, actorSystem.AllocateEdgeActor(), NActors::NewEvent<NHttp::TEvHttpProxy::TEvAddListeningPort>(port2)), 0, true);
         actorSystem.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvConfirmListen>(handle);
         NActors::TActorId serverId2 = actorSystem.AllocateEdgeActor();
-        actorSystem.Send(new NActors::IEventHandle(proxyId2, serverId2, new NHttp::TEvHttpProxy::TEvRegisterHandler("/server", serverId2)), 0, true);
+        actorSystem.Send(NActors::IEventHandle::Create(proxyId2, serverId2, NActors::NewEvent<NHttp::TEvHttpProxy::TEvRegisterHandler>("/server", serverId2)), 0, true);
 
         // http client
         NActors::IActor* proxyC = NHttp::CreateHttpProxy();
         NActors::TActorId proxyIdC = actorSystem.Register(proxyC);
         NActors::TActorId clientId = actorSystem.AllocateEdgeActor();
         NHttp::THttpOutgoingRequestPtr httpRequest = NHttp::THttpOutgoingRequest::CreateRequestGet(LocalEndpoint + ":" + ToString(port1) + "/server");
-        actorSystem.Send(new NActors::IEventHandle(proxyIdC, clientId, new NHttp::TEvHttpProxy::TEvHttpOutgoingRequest(httpRequest)), 0, true);
+        actorSystem.Send(NActors::IEventHandle::Create(proxyIdC, clientId, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingRequest>(httpRequest)), 0, true);
 
         NHttp::TEvHttpProxy::TEvHttpIncomingRequest* request1 = nullptr;
         TAutoPtr<NActors::IEventHandle> handle1;
@@ -177,7 +177,7 @@ Y_UNIT_TEST_SUITE(MetaCache) {
         }
         // constructing response
         NHttp::THttpOutgoingResponsePtr httpResponse = request1->Request->CreateResponseString("HTTP/1.1 200 Found\r\nConnection: Close\r\nTransfer-Encoding: chunked\r\n\r\n6\r\npassed\r\n0\r\n\r\n");
-        actorSystem.Send(new NActors::IEventHandle(handle1->Sender, serverId2, new NHttp::TEvHttpProxy::TEvHttpOutgoingResponse(httpResponse)), 0, true);
+        actorSystem.Send(NActors::IEventHandle::Create(handle1->Sender, serverId2, NActors::NewEvent<NHttp::TEvHttpProxy::TEvHttpOutgoingResponse>(httpResponse)), 0, true);
 
         // receiving response on client
         NHttp::TEvHttpProxy::TEvHttpIncomingResponse* response = actorSystem.GrabEdgeEvent<NHttp::TEvHttpProxy::TEvHttpIncomingResponse>(handle);

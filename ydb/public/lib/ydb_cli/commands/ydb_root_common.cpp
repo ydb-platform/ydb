@@ -217,6 +217,10 @@ int TClientCommandRootCommon::Process(TConfig& config) {
     if (SchemeCompletionContext_) {
         try {
             TClientCommand::Prepare(config);
+            // Completion skips Prepare() on the incomplete subcommand, but must honor its profile policy.
+            if (SelectedCommand) {
+                config.OnlyExplicitProfile = SelectedCommand->OnlyExplicitProfile;
+            }
             ExtractParams(config);
             config.BuildInfoCommandTag = "completion-scheme";
             TScopedDriver driver(TDriver(config.CreateDriverConfigWithBuildInfo()));

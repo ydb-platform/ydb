@@ -633,7 +633,8 @@ namespace NKikimr::NStorage {
         const auto& query = record.GetQueryConfig();
         const auto& other = query.GetConfig();
         const bool newer = UsesConfigBallot(*StorageConfig) && ConfigRecoveryRequired && query.HasConfig()
-            && other.GetGeneration() > StorageConfig->GetGeneration() && UsesConfigBallot(other)
+            && other.GetGeneration() > StorageConfig->GetGeneration() && other.GetSelfManagementConfig().GetEnabled()
+            && !other.HasClusterState()
             && other.GetClusterUUID() == StorageConfig->GetClusterUUID()
             && other.GetSelfAssemblyUUID() == StorageConfig->GetSelfAssemblyUUID();
         const bool join = record.GetStatus() == NKikimrBlobStorage::TEvNodeConfigInvokeOnRootResult::OK

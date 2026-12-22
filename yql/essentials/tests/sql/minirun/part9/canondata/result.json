@@ -1117,6 +1117,20 @@
             "uri": "https://{canondata_backend}/1773845/ae471a093458a945d95d0e4ade159a5e63f4725b/resource.tar.gz#test.test_produce-reduce_row_udf--Results_/results.txt"
         }
     ],
+    "test.test[select-distinct_empty_struct_fail_regular-default.txt-Debug]": [
+        {
+            "checksum": "5a0135218124de8917890baa76239446",
+            "size": 824,
+            "uri": "https://{canondata_backend}/1889210/ced81a96169140e86e21961e4d57bf7b051df3d9/resource.tar.gz#test.test_select-distinct_empty_struct_fail_regular-default.txt-Debug_/opt.yql"
+        }
+    ],
+    "test.test[select-distinct_empty_struct_fail_regular-default.txt-Results]": [
+        {
+            "checksum": "41b9b515d499118b7b8a9936ee0cf380",
+            "size": 1383,
+            "uri": "https://{canondata_backend}/1889210/ced81a96169140e86e21961e4d57bf7b051df3d9/resource.tar.gz#test.test_select-distinct_empty_struct_fail_regular-default.txt-Results_/results.txt"
+        }
+    ],
     "test.test[select-null_check-default.txt-Debug]": [
         {
             "checksum": "67156c1ed798889411c98c25c51b9514",

@@ -375,6 +375,12 @@ enum class EBlockEngineMode {
     Force /* "force" */,
 };
 
+enum class EEmptyStructDistinctMode {
+    Legacy /* "legacy" */,
+    Fail /* "fail" */,
+    New /* "new" */,
+};
+
 enum class EDecimalConversionMode {
     WithoutCommonTypeFixup /* "without_common_type_fixup" */,
     WithCommonTypeFixup /* "with_common_type_fixup" */,
@@ -541,6 +547,7 @@ struct TTypeAnnotationContext: public TThrRefBase {
     bool UseBlocks = false;
     bool SimulateUseBlocks = false;
     EBlockEngineMode BlockEngineMode = EBlockEngineMode::Disable;
+    TMaybe<EEmptyStructDistinctMode> EmptyStructDistinctMode;
     TMaybe<bool> PgEmitAggApply;
     IArrowResolver::TPtr ArrowResolver;
     TFileStoragePtr FileStorage;

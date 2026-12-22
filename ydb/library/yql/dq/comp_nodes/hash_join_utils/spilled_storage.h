@@ -306,7 +306,7 @@ template <TSpillerSettings Settings> class TProbeSpiller {
         MKQL_ENSURE(buckets, "flushing pages from an in-memory table");
         TBucket& bucket = buckets->SelectSide(side);
         bucket.DetatchBuildingPage();
-        auto pages = bucket.DetatchPages();
+        auto pages = bucket.ReleaseInMemoryPages();
         for (TPackResult& page : pages) {
             TSpillingPage result{.Page = std::move(page), .Side = side, .BucketIndex = index};
             if (side == ESide::Probe && BuildingMatchRows_[index] != 0) {

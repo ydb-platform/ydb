@@ -164,6 +164,11 @@ message DescribeReplicationResult {
             Kind kind = 5;
         }
 
+        message NotReplicatedObject {
+            string source_path = 1;
+            string reason = 2;
+        }
+
         // Whether the first round, which takes in the initial set of tables, has completed.
         bool initial_round_done = 1;
         // End of the last complete round.
@@ -174,11 +179,10 @@ message DescribeReplicationResult {
         repeated Ydb.Issue.IssueMessage round_issues = 4;
         // Number of tracked objects, active ones included.
         uint64 object_count = 5;
-        // Tracked objects that are not active.
+        // Tracked objects that are not active, and active ones kept at DONE with not replicated indexes or an issue.
         repeated Object objects = 6;
-        // Source paths in scope that are not replicated: other kinds, nested databases, indexes of kinds not followed.
-        // Index entries are not persisted: after a controller restart one shows again on the table's next schema change.
-        repeated string not_replicated = 7;
+        // Objects in scope that are not replicated, identified by source path, with reasons: other kinds, nested databases, indexes of kinds not followed.
+        repeated NotReplicatedObject not_replicated_objects = 8;
     }
 
     // Description of scheme object.

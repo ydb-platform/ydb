@@ -22,6 +22,7 @@
 #include <ydb/library/actors/core/events.h>
 #include <ydb/library/yverify_stream/yverify_stream.h>
 
+#include <util/generic/algorithm.h>
 #include <util/generic/hash.h>
 #include <util/generic/hash_set.h>
 #include <util/generic/ptr.h>
@@ -302,6 +303,15 @@ class TReplication::TImpl: public TLagProvider {
             TDuration::Seconds(AppData()->ReplicationConfig.GetSchemaSyncMinVersionWalkIntervalSeconds()));
         request.FollowTopics = Config.GetSchemaSync().GetFollowTopics();
         request.JoinNewTopics = AppData()->FeatureFlags.GetEnableTopicReplication();
+        for (const auto& [tid, target] : Targets) {
+            if (EqualToOneOf(target->GetKind(), ETargetKind::Table, ETargetKind::IndexTable)
+                && target->GetStreamState() == EStreamState::Ready && !SyncDoneTargets.contains(tid))
+            {
+                // The stream's parent is the table that carries it, the impl table for an index.
+                request.ScanChecks.push_back({tid, TString(ExtractParent(target->GetStreamPath())), target->GetStreamName()});
+            }
+        }
+        request.ScanCheckAfter = ScanCheckCursor;
         request.RowConsistency = Config.GetConsistencySettings().GetLevelCase()
             == NKikimrReplication::TConsistencySettings::kRow;
         if (request.FollowTopics) {
@@ -373,6 +383,7 @@ public:
             TLagProvider::RemoveLag(it->second, id);
             LateTargets.erase(id);
             HeldTargets.erase(id);
+            SyncDoneTargets.erase(id);
             Targets.erase(it);
             NotifyLagChanged(previousLag);
         }
@@ -651,6 +662,8 @@ private:
     THashMap<TString, THashSet<ui64>> IndexTargetsByTable; // canonical base table src path
     THashSet<ui64> PendingAlterTargets;
     THashSet<ui64> LateTargets;
+    THashSet<ui64> SyncDoneTargets;
+    ui64 ScanCheckCursor = 0;
     std::optional<bool> VersionCoversScope; // known after a walk
     bool SchemaWalkAgain = false;
 
@@ -1028,6 +1041,18 @@ void TReplication::HoldTarget(ui64 id, const TString& error) {
 bool TReplication::CanConfirmHold(ui64 id, ui64 roundId) const {
     const auto* hold = Impl->HeldTargets.FindPtr(id);
     return hold && roundId > hold->RoundId;
+}
+
+void TReplication::MarkInitialSyncDone(ui64 id) {
+    Impl->SyncDoneTargets.insert(id);
+}
+
+bool TReplication::IsInitialSyncDone(ui64 id) const {
+    return Impl->SyncDoneTargets.contains(id);
+}
+
+void TReplication::SetScanCheckCursor(ui64 id) {
+    Impl->ScanCheckCursor = id;
 }
 
 bool TReplication::IsTargetHeld(ui64 id) const {

@@ -384,7 +384,7 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
         const NKikimrReplication::TSchemaChange::TIndex* added = nullptr;
         for (const auto& [name, index] : desired) {
             if (CancelledIndexes.contains(name)) {
-                NotReplicatedIndexes.push_back(name);
+                NotReplicatedIndexes.push_back({name, TString(IndexBuildCancelledReason)});
                 continue;
             }
 
@@ -393,15 +393,22 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
                 // after a recovered tx keep a recorded index deferred, unless that tx was saved for its build
                 const bool recorded = RecoveredTxWaited && RecordedNotReplicatedIndexes.contains(name)
                     && name != RecoveredBuildIndex;
-                if (skipUnsupported && (!syncIndexSupported || DeferredSyncIndexes.contains(name) || recorded
-                        || recoveredBuildPresent)) {
-                    NotReplicatedIndexes.push_back(name);
+                if (skipUnsupported && !syncIndexSupported) {
+                    NotReplicatedIndexes.push_back({name, "ADD SYNC INDEX replication requires global consistency"});
                     continue;
                 }
-                if (skipUnsupported && (added || dropped || HasTableChanges())) {
+                if (skipUnsupported && recorded) {
+                    NotReplicatedIndexes.push_back({name, "ADD SYNC INDEX was left out of an earlier schema change"});
+                    continue;
+                }
+                if (skipUnsupported && recoveredBuildPresent) {
+                    NotReplicatedIndexes.push_back({name, "ADD SYNC INDEX waits for another index build"});
+                    continue;
+                }
+                if (skipUnsupported && (added || dropped || HasTableChanges() || DeferredSyncIndexes.contains(name))) {
                     // e.g. skipped before the row sync index flag: the other changes go on without it
                     DeferredSyncIndexes.insert(name);
-                    NotReplicatedIndexes.push_back(name);
+                    NotReplicatedIndexes.push_back({name, "ADD SYNC INDEX combined with other schema changes is not replicated"});
                     continue;
                 }
                 if (added || dropped || HasTableChanges()) {
@@ -423,7 +430,9 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
                 return false;
             }
 
-            NotReplicatedIndexes.push_back(name);
+            NotReplicatedIndexes.push_back({name, type == "GlobalAsync" && !asyncReplication
+                ? TString("Async index replication is not enabled")
+                : TString(TStringBuilder() << "ADD INDEX of type " << type << " is not replicated")});
         }
 
         if (added) {
@@ -704,7 +713,7 @@ class TSchemaChangeDstAlterer: public TActorBootstrapped<TSchemaChangeDstAlterer
     void Success() {
         auto result = MakeHolder<TEvPrivate::TEvSchemaChangeDstAlterResult>(ReplicationId, TargetId, TxId);
         result->NotReplicatedIndexes = std::move(NotReplicatedIndexes);
-        Sort(result->NotReplicatedIndexes);
+        SortBy(result->NotReplicatedIndexes, [](const auto& index) { return index.SrcPath; });
         Send(Parent, result.Release());
         PassAway();
     }
@@ -804,7 +813,7 @@ private:
     bool WaitingRecoveredTx = false;
     bool RecoveredTxWaited = false;
     ui64 ReplacedTxId = 0;
-    TVector<TString> NotReplicatedIndexes;
+    TVector<TNotReplicatedObject> NotReplicatedIndexes;
     THashSet<TString> DeferredSyncIndexes; // left out of this alter, also on its re-describes
     TActorId PipeCache;
     NKikimrSchemeOp::TModifyScheme Alter;

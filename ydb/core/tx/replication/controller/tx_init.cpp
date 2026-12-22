@@ -125,7 +125,11 @@ class TController::TTxInit: public TTxBase {
             state.InitialRoundDone = rowset.GetValueOrDefault<Schema::SchemaSync::InitialRoundDone>(false);
             state.RoundIssue = rowset.GetValue<Schema::SchemaSync::RoundIssue>();
             state.NextObjectId = rowset.GetValueOrDefault<Schema::SchemaSync::NextObjectId>(1);
-            state.NotReplicatedCount = rowset.GetValueOrDefault<Schema::SchemaSync::NotReplicatedCount>(0);
+            if (rowset.HaveValue<Schema::SchemaSync::NotReplicated>()) {
+                state.NotReplicatedObjects = ParseNotReplicatedObjects(rowset.GetValue<Schema::SchemaSync::NotReplicated>());
+            } else {
+                state.LegacyNotReplicatedCount = rowset.GetValueOrDefault<Schema::SchemaSync::NotReplicatedCount>(0);
+            }
 
             if (!rowset.Next()) {
                 return false;
@@ -155,8 +159,9 @@ class TController::TTxInit: public TTxBase {
             object.TargetId = rowset.GetValueOrDefault<Schema::SchemaObjects::TargetId>(0);
             object.MissingCount = rowset.GetValueOrDefault<Schema::SchemaObjects::MissingCount>(0);
             object.Issue = rowset.GetValue<Schema::SchemaObjects::Issue>();
-            StringSplitter(rowset.GetValueOrDefault<Schema::SchemaObjects::NotReplicatedIndexes>(TString()))
-                .Split('/').SkipEmpty().Collect(&object.NotReplicatedIndexes);
+            object.NotReplicatedIndexes = MergeNotReplicatedReasons(
+                rowset.GetValueOrDefault<Schema::SchemaObjects::NotReplicatedIndexes>(),
+                rowset.GetValueOrDefault<Schema::SchemaObjects::NotReplicatedReasons>());
             object.Kind = rowset.GetValueOrDefault<Schema::SchemaObjects::Kind>();
             object.PartitionCount = rowset.GetValueOrDefault<Schema::SchemaObjects::PartitionCount>();
             object.RetryAfter = TInstant::MicroSeconds(rowset.GetValueOrDefault<Schema::SchemaObjects::RetryAfter>());
@@ -240,6 +245,9 @@ class TController::TTxInit: public TTxBase {
             if (workerSetComplete) {
                 Self->CompleteWorkerSets.insert({rid, tid});
             }
+            if (rowset.GetValueOrDefault<Schema::Targets::InitialSyncDone>(false)) {
+                replication->MarkInitialSyncDone(tid);
+            }
             if (rowset.HaveValue<Schema::Targets::HeldError>()) {
                 replication->HoldTarget(tid, rowset.GetValue<Schema::Targets::HeldError>());
             }
@@ -275,7 +283,7 @@ class TController::TTxInit: public TTxBase {
             for (const auto& [_, object] : replication->GetSchemaSync().Objects) {
                 auto* target = object.TargetId ? replication->FindTarget(object.TargetId) : nullptr;
                 if (target && target->GetKind() == TReplication::ETargetKind::Table) {
-                    target->SetNotReplicatedIndexes(object.NotReplicatedIndexes);
+                    target->SetNotReplicatedIndexes(SrcPaths(object.NotReplicatedIndexes));
                 }
             }
         }

@@ -364,7 +364,7 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
             if (it->type_case() == Ydb::Table::TableIndex::kGlobalAsyncIndex &&
                 !AppData()->FeatureFlags.GetEnableAsyncIndexReplication())
             {
-                NotReplicatedIndexes.push_back(it->name());
+                NotReplicatedIndexes.push_back({it->name(), "Async index replication is not enabled"});
                 it = indexes.erase(it);
                 continue;
             }
@@ -1153,7 +1153,7 @@ class TDstCreator: public TDstSchemeTxActor<TDstCreator> {
 
         auto result = MakeHolder<TEvPrivate::TEvCreateDstResult>(ReplicationId, TargetId, DstPathId, CreatePlaceholder);
         result->NotReplicatedIndexes = std::move(NotReplicatedIndexes);
-        Sort(result->NotReplicatedIndexes);
+        SortBy(result->NotReplicatedIndexes, [](const auto& index) { return index.SrcPath; });
         Send(Parent, result.Release());
         PassAway();
     }
@@ -1395,7 +1395,7 @@ private:
     TPathId DomainKey;
     TString Database;
     TString Owner;
-    TVector<TString> NotReplicatedIndexes;
+    TVector<TNotReplicatedObject> NotReplicatedIndexes;
     TTableProfiles TableProfiles;
     NKikimrSchemeOp::TModifyScheme TxBody;
     NKikimrSchemeOp::TModifyScheme SwitchoverTx;

@@ -312,7 +312,7 @@ TString TEvPrivate::TEvSchemaRoundResult::ToString() const {
         << " Objects [" << JoinSeq(", ", Objects) << "]"
         << " ListedDirs: " << ListedDirs.size()
         << " Absent [" << JoinSeq(", ", Absent) << "]"
-        << " NotReplicated [" << JoinSeq(",", NotReplicated) << "]"
+        << " NotReplicatedObjects [" << JoinSeq(",", NotReplicatedObjects) << "]"
         << " Walked: " << Walked
     << " }";
     return out;

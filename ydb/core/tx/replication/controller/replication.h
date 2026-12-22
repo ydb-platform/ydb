@@ -261,6 +261,9 @@ public:
     void HoldTarget(ui64 id, const TString& error);
     bool IsTargetHeld(ui64 id) const;
     const TString* GetHeldError(ui64 id) const;
+    void MarkInitialSyncDone(ui64 id);
+    bool IsInitialSyncDone(ui64 id) const;
+    void SetScanCheckCursor(ui64 id); // in memory: after a restart checks start from the first target
     bool HasHeldTargets() const;
     bool ScheduleHeldRecheck(); // false while one is pending
     void OnHeldRecheck();

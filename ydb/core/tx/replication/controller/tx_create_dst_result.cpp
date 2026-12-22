@@ -73,7 +73,7 @@ public:
                 {
                     PersistSchemaObject(db, rid, *object);
                 }
-                Self->SaveNotReplicatedIndexes(db, rid, *target, Ev->Get()->NotReplicatedIndexes, ctx);
+                Self->SaveNotReplicatedIndexes(db, rid, *target, SrcPaths(Ev->Get()->NotReplicatedIndexes), ctx);
             }
             if (Self->ShouldPauseTargetsUntilDone(*Replication)) {
                 target->SetDstState(TReplication::EDstState::Paused);

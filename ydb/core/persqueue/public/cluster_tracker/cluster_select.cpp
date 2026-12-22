@@ -134,11 +134,7 @@ TString SiblingTablePath(TStringBuf clusterTablePath, TStringBuf tableName) {
 }
 
 TString MakeListClustersQuery(TStringBuf clusterTablePath, TStringBuf versionTablePath) {
-<<<<<<< HEAD
-    // By-name parsing: an absent column (e.g. `fnx`) reads as default.
-=======
-    // By-name parsing: an absent column (e.g. `available`, LOGBROKER-10701) reads as default
->>>>>>> 322a7b3903f ([PQ] Cluster unavailable state (#56192))
+    // By-name parsing: absent columns (e.g. `fnx`, `available`) read as defaults.
     return Sprintf(
         R"(
                --!syntax_v1

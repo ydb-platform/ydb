@@ -229,7 +229,8 @@ IEventHandle* GetRequestAuthAndCheckHandle(
     const TString& database,
     const TString& ticket,
     TString peerName,
-    TString requestId)
+    TString requestId,
+    TString peerCertificate = {})
 {
     if (requestId.empty()) {
         requestId = CreateGuidAsString();
@@ -248,7 +249,8 @@ IEventHandle* GetRequestAuthAndCheckHandle(
             owner,
             NGRpcService::TAuditMode::Modifying(NGRpcService::TAuditMode::TLogClassConfig::ClusterAdmin),
             std::move(peerName),
-            std::move(requestId)),
+            std::move(requestId),
+            std::move(peerCertificate)),
         IEventHandle::FlagTrackDelivery
     );
 }
@@ -268,7 +270,7 @@ NActors::IEventHandle* SelectAuthorizationScheme(
     } else if (!ydbSessionId.empty()) {
         return GetRequestAuthAndCheckHandle(owner, database, TString("Login ") + TString(ydbSessionId), NMonitoring::NAudit::ExtractRemoteAddress(request), requestId);
     } else if (!request->MTlsClientCertificate.empty()) {
-        return GetRequestAuthAndCheckHandle(owner, database, request->MTlsClientCertificate, NMonitoring::NAudit::ExtractRemoteAddress(request), requestId);
+        return GetRequestAuthAndCheckHandle(owner, database, "", NMonitoring::NAudit::ExtractRemoteAddress(request), requestId, request->MTlsClientCertificate);
     } else {
         return nullptr;
     }

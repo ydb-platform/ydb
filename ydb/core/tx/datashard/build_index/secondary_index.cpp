@@ -989,10 +989,7 @@ public:
             if (requested == current
                 && old->ResponseType == static_cast<ui32>(EBuildIndexEventType::SecondaryIndexResponseFinal))
             {
-                // PersistAdd would clear this retained result. Keep a snapshot and reply from
-                // Complete(), after preceding writes have committed.
-                ReplayedFinalResponse = MakeHolder<TEvDataShard::TEvBuildIndexProgressResponse>();
-                ReplayedFinalResponse->Record.ParseFromStringOrThrow(old->FinalProgressRecordSerialized);
+                // Preserve the result for the existing SchemeShard pipe recovery path.
                 return true;
             }
         }
@@ -1014,15 +1011,11 @@ public:
         return true;
     }
 
-    void Complete(const TActorContext& ctx) override {
-        if (ReplayedFinalResponse) {
-            ctx.Send(Ev->Sender, ReplayedFinalResponse.Release());
-        }
+    void Complete(const TActorContext&) override {
     }
 
 private:
     TEvDataShard::TEvBuildIndexCreateRequest::TPtr Ev;
-    THolder<TEvDataShard::TEvBuildIndexProgressResponse> ReplayedFinalResponse;
 };
 
 class TDataShard::TTxHandleBuildIndexScanProgress: public NTabletFlatExecutor::TTransactionBase<TDataShard> {

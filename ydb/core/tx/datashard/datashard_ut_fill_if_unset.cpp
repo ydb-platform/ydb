@@ -440,6 +440,30 @@ public:
         return CreateVolatileSnapshot(Server, {"/Root/Table"});
     }
 
+    NKikimrTxDataShard::TEvBuildIndexProgressResponse WaitTerminalResponse() {
+        auto& scans = FirstShard().GetBuildIndexScanManager().GetScans();
+        Runtime.WaitFor("persisted column scan result", [&] {
+            const auto* info = scans.FindPtr(BuildId);
+            return info && info->ResponseType == static_cast<ui32>(NDataShard::EBuildIndexEventType::SecondaryIndexResponseFinal);
+        }, TDuration::Seconds(10));
+
+        NKikimrTxDataShard::TEvBuildIndexProgressResponse response;
+        UNIT_ASSERT(response.ParseFromString(scans.at(BuildId).FinalProgressRecordSerialized));
+        return response;
+    }
+
+    void CheckDuplicatePreservesTerminal(THolder<TEvDataShard::TEvBuildIndexCreateRequest> request, const TString& expected) {
+        const auto client = Runtime.AllocateEdgeActor();
+        auto barrier = MakeHolder<TEvDataShard::TEvBuildIndexCreateRequest>();
+        barrier->Record = request->Record;
+        barrier->Record.SetId(BuildId + 1);
+        barrier->Record.ClearSnapshotStep();
+        Runtime.SendToPipe(GetShardId(), client, request.Release(), 0, GetPipeConfigWithRetries());
+        const auto response = SendAndWait(std::move(barrier), client);
+        UNIT_ASSERT_VALUES_EQUAL_C(response.GetStatus(), NKikimrIndexBuilder::BAD_REQUEST, response.DebugString());
+        UNIT_ASSERT_VALUES_EQUAL(WaitTerminalResponse().SerializeAsString(), expected);
+    }
+
     void PublishColumnForReads() {
         auto& shard = FirstShard();
         const auto& active = *shard.GetUserTables().at(TableId.PathId.LocalPathId);
@@ -734,7 +758,7 @@ void CheckDeferredOrdinaryRound(bool completed, bool acceptNewerRound) {
             return shard.GetBuildIndexScanManager().GetScans().at(buildId).ResponseType
                 == static_cast<ui32>(NDataShard::EBuildIndexEventType::SecondaryIndexResponseFinal);
         }, TDuration::Seconds(10));
-        terminal = test.SendAndWait(test.MakeDefaultScan(1, snapshot), client).SerializeAsString();
+        terminal = test.WaitTerminalResponse().SerializeAsString();
     }
 
     TBlockEvents<TEvTxProcessing::TEvReadSet> readSets(runtime, [](const auto& event) {
@@ -777,7 +801,7 @@ void CheckDeferredOrdinaryRound(bool completed, bool acceptNewerRound) {
     UNIT_ASSERT_VALUES_EQUAL(shard.GetScanManager().Get(buildId)->SeqNo.Round, 1u);
     if (completed) {
         UNIT_ASSERT_VALUES_EQUAL(original.FinalProgressRecordSerialized, terminal);
-        UNIT_ASSERT_VALUES_EQUAL(test.SendAndWait(test.MakeDefaultScan(1, snapshot), client).SerializeAsString(), terminal);
+        test.CheckDuplicatePreservesTerminal(test.MakeDefaultScan(1, snapshot), terminal);
     }
 
     if (acceptNewerRound) {
@@ -801,13 +825,12 @@ void CheckDeferredOrdinaryRound(bool completed, bool acceptNewerRound) {
     }
 
     uploads.Stop().Unblock();
-    const auto acceptedRound = acceptNewerRound ? 3u : 1u;
-    const auto response = test.SendAndWait(test.MakeDefaultScan(acceptedRound, snapshot), client);
+    const auto response = test.WaitTerminalResponse();
     UNIT_ASSERT_VALUES_EQUAL_C(response.GetStatus(), NKikimrIndexBuilder::DONE, response.DebugString());
     if (completed && !acceptNewerRound) {
         UNIT_ASSERT_VALUES_EQUAL(response.SerializeAsString(), terminal);
         test.RestartShard();
-        UNIT_ASSERT_VALUES_EQUAL(test.SendAndWait(test.MakeDefaultScan(1, snapshot)).SerializeAsString(), terminal);
+        UNIT_ASSERT_VALUES_EQUAL(test.WaitTerminalResponse().SerializeAsString(), terminal);
     }
 }
 
@@ -921,7 +944,7 @@ Y_UNIT_TEST_SUITE(DataShardFillIfUnset) {
                 return test.FirstShard().GetBuildIndexScanManager().GetScans().at(buildId).ResponseType
                     == static_cast<ui32>(NDataShard::EBuildIndexEventType::SecondaryIndexResponseFinal);
             }, TDuration::Seconds(10));
-            terminal = test.SendAndWait(test.MakeScan()).SerializeAsString();
+            terminal = test.WaitTerminalResponse().SerializeAsString();
         }
 
         const auto before = uploadCount;
@@ -937,11 +960,11 @@ Y_UNIT_TEST_SUITE(DataShardFillIfUnset) {
         }
 
         uploads.Stop().Unblock();
-        const auto response = test.SendAndWait(test.MakeScan());
+        const auto response = test.WaitTerminalResponse();
         UNIT_ASSERT_VALUES_EQUAL_C(response.GetStatus(), NKikimrIndexBuilder::DONE, response.DebugString());
         test.ExpectRows({{100, 93}});
         test.RestartShard();
-        UNIT_ASSERT_VALUES_EQUAL(test.SendAndWait(test.MakeScan()).SerializeAsString(), response.SerializeAsString());
+        UNIT_ASSERT_VALUES_EQUAL(test.WaitTerminalResponse().SerializeAsString(), response.SerializeAsString());
     }
 
     Y_UNIT_TEST_TWIN(GeneratedScanRejectsMixedColumnBuilds, ExpressionFirst) {
@@ -1054,7 +1077,7 @@ Y_UNIT_TEST_SUITE(DataShardFillIfUnset) {
 
         const auto terminal = shard.GetBuildIndexScanManager().GetScans()
             .at(TGeneratedColumnScanTest::BuildId).FinalProgressRecordSerialized;
-        const auto replay = test.SendAndWait(test.MakeScan());
+        const auto replay = test.WaitTerminalResponse();
 
         UNIT_ASSERT_VALUES_EQUAL(replay.GetStatus(), NKikimrIndexBuilder::DONE);
         UNIT_ASSERT_VALUES_EQUAL(replay.GetRequestSeqNoRound(), 1u);
@@ -1062,9 +1085,11 @@ Y_UNIT_TEST_SUITE(DataShardFillIfUnset) {
 
         // Rejection must also preserve an already retained terminal response.
         rejectReplacement(2);
-        UNIT_ASSERT_VALUES_EQUAL(test.SendAndWait(test.MakeScan()).SerializeAsString(), terminal);
+        test.CheckDuplicatePreservesTerminal(test.MakeScan(), terminal);
+        // Complete a read transaction before rebooting past the pending terminal commit.
+        test.ExpectRows({{100, 93}});
         test.RestartShard();
-        UNIT_ASSERT_VALUES_EQUAL(test.SendAndWait(test.MakeScan()).SerializeAsString(), terminal);
+        UNIT_ASSERT_VALUES_EQUAL(test.WaitTerminalResponse().SerializeAsString(), terminal);
         test.ExpectRows({{100, 93}});
 
         const auto replacement = test.SendAndWait(test.MakeScan(3));

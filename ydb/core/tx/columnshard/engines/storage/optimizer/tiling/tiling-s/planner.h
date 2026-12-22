@@ -471,6 +471,9 @@ private:
     void Insert(const TPtr& p, const ui8 level) {
         Layout.Insert(p, level);
         if constexpr (std::is_same_v<TPortion, NOlap::TPortionInfo>) {
+            // Only a portion of the line may leave for an external tier (ICSController::CheckPortionForEvict): the rest is
+            // still to be merged. The flag is not stored, every insertion sets it anew.
+            p->InitRuntimeFeature(NOlap::TPortionInfo::ERuntimeFeature::Optimized, level == LINE_LEVEL);
             LevelCounters(level).Portions->AddPortion(p);
         }
     }

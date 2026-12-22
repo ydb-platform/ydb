@@ -297,6 +297,10 @@ Y_UNIT_TEST_SUITE(TilingSSettings) {
         NJson::TJsonValue unknown(NJson::JSON_MAP);
         unknown["no_such_setting"] = 1;
         UNIT_ASSERT(!TSnapshotTilingSettings().DeserializeFromJson(unknown).IsSuccess());
+        // Null means "not set" for the two delays only: for another setting it is an error, not an absent key.
+        NJson::TJsonValue nullHeight(NJson::JSON_MAP);
+        nullHeight["trigger_height"] = NJson::TJsonValue(NJson::JSON_NULL);
+        UNIT_ASSERT(!TSnapshotTilingSettings().DeserializeFromJson(nullHeight).IsSuccess());
         // The keys of the planner container itself are not the planner's to judge.
         NJson::TJsonValue container(NJson::JSON_MAP);
         container["node_portions_count_limit"] = 1000;
@@ -371,6 +375,12 @@ Y_UNIT_TEST_SUITE(TilingSSettings) {
         const auto fromBroken = build();
         UNIT_ASSERT(fromBroken->DeserializeFromProto(broken));
         UNIT_ASSERT(fromBroken->IsEqualTo(build()));
+        // So does stored text that is not JSON.
+        IOptimizerPlannerConstructor::TProto garbled;
+        garbled.MutableTiling()->SetJson(R"({"trigger_height": ])");
+        const auto fromGarbled = build();
+        UNIT_ASSERT(fromGarbled->DeserializeFromProto(garbled));
+        UNIT_ASSERT(fromGarbled->IsEqualTo(build()));
     }
 }
 

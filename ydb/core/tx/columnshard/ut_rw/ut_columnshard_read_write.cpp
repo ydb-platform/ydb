@@ -2821,8 +2821,8 @@ Y_UNIT_TEST_SUITE(TColumnShardTestReadWrite) {
 
         // defaultStorageOnly: no column is kept in another storage, as in a table created by a user. Only then a rewrite
         // may run several tasks at once (TController::GetLimitForAddress).
-        explicit TForcedCompactionTest(const TString& planner, const bool defaultStorageOnly = false)
-            : Specials(TTestSchema::TTableSpecials().WithCompactionPlanner(planner))
+        explicit TForcedCompactionTest(const TString& planner, const bool defaultStorageOnly = false, const TString& features = "{}")
+            : Specials(TTestSchema::TTableSpecials().WithCompactionPlanner(planner, features))
             , Controller(NKikimr::NYDBTest::TControllers::RegisterCSControllerGuard<TDefaultTestsController>())
         {
             if (defaultStorageOnly) {
@@ -2861,6 +2861,12 @@ Y_UNIT_TEST_SUITE(TColumnShardTestReadWrite) {
             const ui64 txId = ++TxId;
             const auto planStep = ProposeCommit(Runtime, Sender, txId, writeIds);
             PlanCommit(Runtime, Sender, planStep, txId);
+        }
+
+        // a batch written without a transaction: the shard commits it by itself, with a snapshot of its own choice
+        void WriteBatchWithoutTx(const std::pair<ui64, ui64>& keys) {
+            UNIT_ASSERT(WriteData(Runtime, Sender, WriteId++, TableId, MakeTestBlob(keys, Schema), Schema, true, nullptr,
+                NEvWrite::EModificationType::Upsert, /*lockId=*/0, SchemaVersion));
         }
 
         // `count` batches of one and the same key range: with tiling++ they intersect until compaction merges them
@@ -3445,6 +3451,21 @@ Y_UNIT_TEST_SUITE(TColumnShardTestReadWrite) {
         const auto compactAndWait = [&](const ui64 forcedCompactionTxId) {
             return CompactTable(runtime, sender, tableId, forcedCompactionTxId);
         };
+        // The live portions, or those of them that are marked as optimized. Only such a portion may leave for an
+        // external tier, and the planner marks the portions of the line: the rest is still to be merged.
+        const auto portionsCount = [&](const bool optimizedOnly) {
+            ui32 count = 0;
+            const auto& tables = csControllerGuard->GetTheOnlyShard()->GetIndexAs<NOlap::TColumnEngineForLogs>().GetTables();
+            for (const auto& [_, granule] : tables) {
+                for (const auto& [_, portion] : granule->GetPortions()) {
+                    if (!portion->HasRemoveSnapshot() &&
+                        (!optimizedOnly || portion->HasRuntimeFeature(NOlap::TPortionInfo::ERuntimeFeature::Optimized))) {
+                        ++count;
+                    }
+                }
+            }
+            return count;
+        };
 
         // Five overlapping writes form a stack on level 2.
         const TString data = MakeTestBlob({ 0, 75 * 1000 }, schema);
@@ -3454,6 +3475,8 @@ Y_UNIT_TEST_SUITE(TColumnShardTestReadWrite) {
         runtime.SimulateSleep(TDuration::Seconds(3));
         const auto rowsBefore = rows();
         UNIT_ASSERT_VALUES_EQUAL(rowsBefore, 75 * 1000);
+        UNIT_ASSERT_GT(portionsCount(false), 0);
+        UNIT_ASSERT_VALUES_EQUAL(portionsCount(true), 0);
 
         // Compaction enabled: the stack is merged and taken to the line, and the request is answered OK once nothing
         // written before it is left outside the line.
@@ -3461,12 +3484,16 @@ Y_UNIT_TEST_SUITE(TColumnShardTestReadWrite) {
         UNIT_ASSERT_VALUES_EQUAL(compactAndWait(1), NKikimrTxDataShard::TEvCompactTableResult::OK);
         UNIT_ASSERT_GE(tasksStarted(), 1);
         UNIT_ASSERT_VALUES_EQUAL(rows(), rowsBefore);
+        UNIT_ASSERT_VALUES_EQUAL(portionsCount(true), portionsCount(false));
 
         // After a restart the planner is rebuilt from the portions: everything is in the line, a new request has
         // nothing to wait for and is answered NOT_NEEDED at once, and the data is intact.
         RebootTablet(runtime, TTestTxConfig::TxTablet0, sender);
         UNIT_ASSERT_VALUES_EQUAL(rows(), rowsBefore);
         UNIT_ASSERT_VALUES_EQUAL(compactAndWait(2), NKikimrTxDataShard::TEvCompactTableResult::NOT_NEEDED);
+        // The mark is not stored: the planner puts it again when it is rebuilt.
+        UNIT_ASSERT_GT(portionsCount(true), 0);
+        UNIT_ASSERT_VALUES_EQUAL(portionsCount(true), portionsCount(false));
 
         // A fresh portion with a key range of its own waits on level 2: there is no delay trigger, and the request
         // that was answered does not work for it.
@@ -3476,6 +3503,7 @@ Y_UNIT_TEST_SUITE(TColumnShardTestReadWrite) {
             wakeup();
         }
         UNIT_ASSERT_VALUES_EQUAL(tasksStarted(), startedBeforeMove);
+        UNIT_ASSERT_VALUES_EQUAL(portionsCount(true) + 1, portionsCount(false));
         // A new request does: the advance moves the portion into the line by metadata, a task that reads no blobs, and
         // the request is answered after exactly that one task. Its retry finds nothing to do.
         UNIT_ASSERT_VALUES_EQUAL(compactAndWait(3), NKikimrTxDataShard::TEvCompactTableResult::OK);
@@ -3483,6 +3511,53 @@ Y_UNIT_TEST_SUITE(TColumnShardTestReadWrite) {
         UNIT_ASSERT_VALUES_EQUAL(compactAndWait(3), NKikimrTxDataShard::TEvCompactTableResult::NOT_NEEDED);
         UNIT_ASSERT_VALUES_EQUAL(tasksStarted(), startedBeforeMove + 1);
         UNIT_ASSERT_VALUES_EQUAL(rows(), rowsBefore + 10 * 1000);
+        // The portion that was moved by metadata is marked as well.
+        UNIT_ASSERT_VALUES_EQUAL(portionsCount(true), portionsCount(false));
+    }
+
+    Y_UNIT_TEST(TilingSForcedCompactionCoversWritesWithoutTx) {
+        // A write without a transaction is committed past the step the shard has observed once a scan has been admitted
+        // at the end of that step, which a restarted shard takes for done. The snapshot of a forced compaction has to
+        // cover such a write all the same, or the request is answered with the write left unmerged. Without a delay
+        // trigger only the request merges anything; the settle time is one second, and test portions never count as small.
+        TForcedCompactionTest t("tiling-s", /*defaultStorageOnly=*/false,
+            R"({"settle_time_seconds": 1, "accumulator_portion_size_limit": 1024, "delay_trigger_seconds": null})");
+        const auto livePortions = [&] {
+            i64 count = 0;
+            for (const auto& [_, portions] : t.PortionsByVersion()) {
+                count += portions;
+            }
+            return count;
+        };
+        t.Reboot();
+        t.WriteBatchWithoutTx({ 0, 1000 });
+        t.WriteBatchWithoutTx({ 0, 1000 });
+        t.Runtime.SimulateSleep(TDuration::Seconds(3));
+        {
+            const auto& ordering = t.Controller->GetTheOnlyShard()->GetSnapshotOrdering();
+            UNIT_ASSERT_GT(ordering.GetMaxCommittedNoTxSnapshot().GetPlanStep(), ordering.GetMaxObservedStep());
+        }
+        UNIT_ASSERT_VALUES_EQUAL(livePortions(), 2);
+        t.SendCompact(1, false);
+        UNIT_ASSERT_VALUES_EQUAL(t.WaitResult(), TForcedCompactionTest::TResult::OK);
+        UNIT_ASSERT_VALUES_EQUAL(livePortions(), 1);
+
+        // The same for a request that comes before the mediator time of a restarted shard is ready: the last planned
+        // step is all the shard has observed by then, and nothing can be merged yet.
+        t.WriteBatchWithoutTx({ 0, 1000 });
+        t.Runtime.SimulateSleep(TDuration::Seconds(3));
+        UNIT_ASSERT_VALUES_EQUAL(livePortions(), 2);
+        TBlockEvents<TEvMediatorTimecast::TEvSubscribeReadStepResult> coordinatorReplies(t.Runtime);
+        t.Reboot();
+        t.Runtime.WaitFor("blocked coordinator reply", [&] {
+            return !coordinatorReplies.empty();
+        }, TDuration::Seconds(10));
+        t.SendCompact(2, false);
+        t.AssertNoReply("the write is left for the request to merge");
+        UNIT_ASSERT_VALUES_EQUAL(livePortions(), 2);
+        coordinatorReplies.Stop().Unblock();
+        UNIT_ASSERT_VALUES_EQUAL(t.WaitResult(), TForcedCompactionTest::TResult::OK);
+        UNIT_ASSERT_VALUES_EQUAL(livePortions(), 1);
     }
 
     Y_UNIT_TEST(WriteReadDuplicate) {

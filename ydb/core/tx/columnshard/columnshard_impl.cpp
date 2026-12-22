@@ -1188,7 +1188,11 @@ void TColumnShard::Handle(TEvDataShard::TEvCompactTable::TPtr& ev, const TActorC
         }
         ForcedCompactionActualizeSchema = cascade;
         ++ForcedCompactionOperation;
-        ForcedCompactionSnapshot = NOlap::TSnapshot::MaxForPlanStep(SnapshotOrdering.GetMaxObservedStep());
+        // Everything committed so far: up to the end of the last step the shard has observed, and up to the last write
+        // without a transaction, which is committed past that step when a scan has been admitted at its end. Both are
+        // known before mediator time is ready.
+        ForcedCompactionSnapshot =
+            std::max(NOlap::TSnapshot::MaxForPlanStep(SnapshotOrdering.GetMaxObservedStep()), SnapshotOrdering.GetMaxCommittedNoTxSnapshot());
     }
     // a planner with a forced mode (tiling-s) starts it for a new operation and ignores a retry
     if (ForcedCompactionSnapshot) {

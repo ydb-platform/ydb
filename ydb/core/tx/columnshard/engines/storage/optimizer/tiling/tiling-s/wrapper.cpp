@@ -291,13 +291,11 @@ private:
         } else if (proto.GetTiling().HasJson()) {
             // The settings as they were stored before they had a message of their own: JSON text in tiling++'s message.
             NJson::TJsonValue json;
-            if (!NJson::ReadJsonFastTree(proto.GetTiling().GetJson(), &json)) {
-                YDB_LOG_ERROR("",
-                    {"error", "cannot parse tiling-s compaction planner from proto"},
-                    {"description", "the settings are not valid JSON"});
-                return false;
+            if (NJson::ReadJsonFastTree(proto.GetTiling().GetJson(), &json)) {
+                status = Settings.DeserializeFromJson(json, /*strict=*/false);
+            } else {
+                status = TConclusionStatus::Fail("the settings are not valid JSON");
             }
-            status = Settings.DeserializeFromJson(json, /*strict=*/false);
         }
         // The stored settings may come from another version, and a failure here keeps the tablet from starting: settings
         // that do not pass the validation give way to the defaults.

@@ -186,6 +186,14 @@ TConclusionStatus TSnapshotTilingSettings::DeserializeFromJson(const NJson::TJso
     NJson::TJsonValue settings = json;
     settings.EraseValue("node_portions_count_limit");
     settings.EraseValue("weight_kff");
+    // The converter takes null for an absent key. Only for the two delays null has a meaning: not set.
+    if (strict) {
+        for (const auto& [key, value] : settings.GetMap()) {
+            if (value.IsNull() && key != "delay_trigger_seconds" && key != "delay_overload_seconds") {
+                return TConclusionStatus::Fail(TStringBuilder() << "tiling-s: " << key << " must not be null");
+            }
+        }
+    }
     TProto proto;
     try {
         NProtobufJson::Json2Proto(settings, proto,
@@ -195,7 +203,7 @@ TConclusionStatus TSnapshotTilingSettings::DeserializeFromJson(const NJson::TJso
     } catch (const std::exception& e) {
         return TConclusionStatus::Fail(TStringBuilder() << "tiling-s: " << e.what());
     }
-    // The converter takes null for an absent key, which would leave a delay at its default.
+    // Taken for absent by the converter, a null delay would stay at its default.
     if (json["delay_trigger_seconds"].IsNull()) {
         proto.SetDelayTriggerSeconds(0);
     }

@@ -42,6 +42,10 @@ public:
         LastCompletedTx = snapshot;
     }
 
+    NOlap::TSnapshot GetMaxCommittedNoTxSnapshot() const {
+        return MaxCommittedNoTxSnapshot;
+    }
+
     void OnTxCompleted(const NOlap::TSnapshot& snapshot);
     bool IsTxFinished(const NOlap::TSnapshot& snapshot, const IPlannedTxs& plannedTxs) const;
 

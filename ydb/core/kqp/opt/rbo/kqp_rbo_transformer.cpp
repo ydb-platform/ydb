@@ -1200,6 +1200,11 @@ void TKqpNewRBOTransformer::InitializeRBOOptimizationStages() {
     // Cast the final join keys on their producers before deriving input distributions.
     RBO.AddStage(std::make_unique<TMaterializeJoinKeyCastsStage>());
 
+    // Share the remaining scans only after index and lookup selection.
+    if (allowChannelSpilling) {
+        RBO.AddStage(std::make_unique<TShareRowReadsStage>());
+    }
+
     // Assign physical stages.
     RBO.AddStage(std::make_unique<TAssignStagesStage>());
 

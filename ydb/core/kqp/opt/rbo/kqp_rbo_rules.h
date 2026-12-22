@@ -647,6 +647,16 @@ public:
     void RunStage(TOpRoot& root, TRBOContext& ctx) override;
 };
 
+class TShareRowReadsStage final : public IRBOStage {
+public:
+    static bool CanFuseWithInput(const IUnaryOperator& op, const TRBOContext& ctx, const TPlanProps& props);
+
+    TShareRowReadsStage() : IRBOStage("Share row table reads") {
+        Props = ERuleProperties::RequireParents;
+    }
+    void RunStage(TOpRoot& root, TRBOContext& ctx) override;
+};
+
 /**
  * Generate a stage graph for the plan and assign stage ids to operators
  */

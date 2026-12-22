@@ -39,9 +39,6 @@ struct TPushdownSettings: public NPushdown::TSettings {
         }
 
         using EFlag = NPushdown::TSettings::EFeatureFlag;
-<<<<<<< HEAD
-        Enable(EFlag::ExpressionAsPredicate | EFlag::ArithmeticalExpressions | EFlag::ImplicitConversionToInt64 | EFlag::DateTimeTypes | EFlag::TimestampCtor | EFlag::UuidType);
-=======
         if (pushdownNonUuid) {
             Enable(EFlag::ExpressionAsPredicate | EFlag::ArithmeticalExpressions | EFlag::ImplicitConversionToInt64 | EFlag::DateTimeTypes |
                    EFlag::TimestampCtor);
@@ -69,7 +66,6 @@ struct TPushdownSettings: public NPushdown::TSettings {
         });
         // An empty member allowlist would allow every column.
         return hasEnabledMember;
->>>>>>> 9f4211a4086 (Make S3 Parquet UUID predicate pushdown opt-in (#64022))
     }
 };
 
@@ -338,11 +334,7 @@ public:
         YQL_CLOG(TRACE, ProviderS3) << "Push filter. Initial filter lambda: " << NCommon::ExprToPrettyString(ctx, lambda.Ref());
 
         NPushdown::TPredicateNode predicateTree(optionalIf.Predicate());
-<<<<<<< HEAD
-        NPushdown::CollectPredicates(ctx, optionalIf.Predicate(), predicateTree, TExprBase(lambdaArg), TExprBase(lambdaArg), TPushdownSettings());
-=======
         NPushdown::CollectPredicates(ctx, optionalIf.Predicate(), predicateTree, TExprBase(lambdaArg), TExprBase(lambdaArg), settings);
->>>>>>> 9f4211a4086 (Make S3 Parquet UUID predicate pushdown opt-in (#64022))
         YQL_ENSURE(predicateTree.IsValid(), "Collected filter predicates are invalid");
 
         NPushdown::TPredicateNode predicateToPush = SplitForPartialPushdown(predicateTree, ctx, pos);

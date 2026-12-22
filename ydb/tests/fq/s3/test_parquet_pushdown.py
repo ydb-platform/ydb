@@ -6,6 +6,7 @@ Integration tests for Parquet min/max predicate pushdown in S3 Federated Query.
 Tests cover UUID equality, a missing UUID value, and BETWEEN predicates.
 """
 
+import json
 import struct
 
 import pyarrow as pa
@@ -54,7 +55,9 @@ class TestS3ParquetPushdown(TestYdsBase):
         assert sorted(rows_with) == sorted(expected_rows), f"With pushdown: {rows_with}"
 
     def _explain_s3_source(self, client, sql):
-        plan = client.execute(sql, explain=True).check().statistics
+        query_id = client.create_query("explain", sql, mode=fq.ExecuteMode.EXPLAIN).result.query_id
+        query = client.wait_query(query_id, statuses=[fq.QueryMeta.COMPLETED]).query
+        plan = json.loads(query.plan.json)
         source_ops = []
         nodes = [plan["Plan"]]
         while nodes:
@@ -68,15 +71,14 @@ class TestS3ParquetPushdown(TestYdsBase):
     # UUID pushdown tests
     # =========================================================================
 
-<<<<<<< HEAD
     @yq_v2
-=======
     @pytest.mark.parametrize("enabled", [False, True], ids=["disabled", "enabled"])
-    def test_s3_push_down_parquet_uuid_pragma(self, s3, client, unique_prefix, enabled):
+    def test_s3_push_down_parquet_uuid_pragma(self, kikimr, s3, client, unique_prefix, enabled):
         uuid = "11111111-1111-4111-8111-111111111111"
         table = pa.table({'event_id': pa.array([self._yql_uuid_bytes(uuid)], type=pa.binary(16))})
         filename = 'uuid_pragma.parquet'
         conn = self.setup_s3_and_connection(s3, client, unique_prefix, filename, table)
+        kikimr.control_plane.wait_bootstrap(1)
         sql = f'''
             PRAGMA s3.UsePredicatePushdown = "false";
             PRAGMA s3.UseUuidPredicatePushdown = "{str(enabled).lower()}";
@@ -92,7 +94,8 @@ class TestS3ParquetPushdown(TestYdsBase):
         else:
             assert "Filter" not in source, source
 
-    def test_s3_push_down_parquet_uuid_pragma_with_timestamp(self, s3, client, unique_prefix):
+    @yq_v2
+    def test_s3_push_down_parquet_uuid_pragma_with_timestamp(self, kikimr, s3, client, unique_prefix):
         uuid = "11111111-1111-4111-8111-111111111111"
         table = pa.table(
             {
@@ -102,6 +105,7 @@ class TestS3ParquetPushdown(TestYdsBase):
         )
         filename = 'uuid_pragma_with_timestamp.parquet'
         conn = self.setup_s3_and_connection(s3, client, unique_prefix, filename, table)
+        kikimr.control_plane.wait_bootstrap(1)
         sql = f'''
             SELECT *
             FROM `{conn}`.`/{filename}`
@@ -139,7 +143,8 @@ class TestS3ParquetPushdown(TestYdsBase):
         source = self._explain_s3_source(client, uuid_only_pragmas + timestamp_only_sql)
         assert "Filter" not in source, source
 
-    def test_s3_push_down_parquet_uuid_nullable(self, s3, client, unique_prefix):
+    @yq_v2
+    def test_s3_push_down_parquet_uuid_nullable(self, kikimr, s3, client, unique_prefix):
         table = pa.table(
             {
                 'event_id': pa.array([None, bytes(16)], type=pa.binary(16)),
@@ -148,6 +153,7 @@ class TestS3ParquetPushdown(TestYdsBase):
         )
         filename = 'uuid_nullable.parquet'
         conn = self.setup_s3_and_connection(s3, client, unique_prefix, filename, table)
+        kikimr.control_plane.wait_bootstrap(1)
         # Neither IS NULL nor an integer comparison requires a UUID literal.
         sql = f'''
             SELECT *
@@ -164,7 +170,7 @@ class TestS3ParquetPushdown(TestYdsBase):
             assert ("event_id" in source["Filter"]) == (uuid == 'true'), source
             assert ("attempt" in source["Filter"]) == (general == 'true'), source
 
->>>>>>> 9f4211a4086 (Make S3 Parquet UUID predicate pushdown opt-in (#64022))
+    @yq_v2
     def test_s3_push_down_parquet_uuid(self, kikimr, s3, client, unique_prefix):
         """Test UUID column pushdown with EQ operator."""
         uuid_a = "11111111-1111-4111-8111-111111111111"
@@ -249,23 +255,14 @@ class TestS3ParquetPushdown(TestYdsBase):
         assert len(data.result.result_set.rows) == 0
 
         # With pushdown - should also return 0 rows
-<<<<<<< HEAD
         query_id = client.create_query(
             "simple",
-            'pragma s3.UsePredicatePushdown = "true";\n' + sql,
+            'PRAGMA s3.UsePredicatePushdown = "true";\nPRAGMA s3.UseUuidPredicatePushdown = "true";\n' + sql,
             type=fq.QueryContent.QueryType.ANALYTICS
         ).result.query_id
         client.wait_query_status(query_id, fq.QueryMeta.COMPLETED)
         data = client.get_result_data(query_id, limit=1000)
         assert len(data.result.result_set.rows) == 0
-=======
-        query = client.execute(
-            'PRAGMA s3.UsePredicatePushdown = "true";\n' 'PRAGMA s3.UseUuidPredicatePushdown = "true";\n' + sql
-        )
-        query.check()
-        data = query.result_set(index=0, limit=1000)
-        assert len(data.rows) == 0
->>>>>>> 9f4211a4086 (Make S3 Parquet UUID predicate pushdown opt-in (#64022))
 
     @yq_v2
     def test_s3_push_down_parquet_uuid_between(self, kikimr, s3, client, unique_prefix):

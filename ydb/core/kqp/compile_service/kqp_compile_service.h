@@ -229,12 +229,19 @@ using TQueryCacheKey = std::variant<TString, TGenericPlanKey>;
 // TKqpCache (kqp_query_cache.cpp). The interface exists only for the rollout: once V2 is the
 // default everywhere, V1 and the interface go away and V2 becomes the concrete TKqpQueryCache.
 class TKqpQueryCache: public TThrRefBase {
+protected:
+    explicit TKqpQueryCache(size_t capacity)
+        : Enabled(capacity != 0) {}
+
+    const bool Enabled;
+
 public:
     // Opens lazily on first non-warmup access with non-empty pending set,
     // closes once after the duration (no timer, checked on access).
     static constexpr TDuration WarmupObservationWindow = TDuration::Minutes(5);
 
     virtual bool SupportsPreCboCache() const { return false; }
+    bool SupportsGenericPlans() const { return Enabled; }
 
     // V2 counts AccessCount itself; for V1 the session counts, as before.
     virtual bool CountsAccesses() const { return false; }
@@ -309,7 +316,8 @@ private:
 class TKqpQueryCacheV1: public TKqpQueryCache {
 public:
     TKqpQueryCacheV1(size_t size, TDuration ttl)
-        : List(size)
+        : TKqpQueryCache(size)
+        , List(size)
         , Ttl(ttl) {}
 
     TQueryCachePublication Publish(const TKqpCompileResult::TConstPtr& result, const TQueryCacheWrite& write) override;

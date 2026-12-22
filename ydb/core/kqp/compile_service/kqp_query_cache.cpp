@@ -17,6 +17,9 @@ namespace NKikimr::NKqp {
 TGenericPlanFuture TGenericPlanBuildRegistry::JoinOrStartLocked(const TGenericPlanKey& key,
     const TVector<TGenericPlanTableStats>& sizes, TGenericPlanBuild& build)
 {
+    if (!Owner.SupportsGenericPlans()) {
+        return {};
+    }
     auto& builds = Pending[key];
     for (const auto& pending : builds) {
         if (TGenericPlanTableStats::MayMatch(sizes, pending->Sizes)) {
@@ -74,8 +77,8 @@ class TKqpQueryCacheV2 final
 public:
     // At zero capacity only an explicit PREPARE can occupy the single UID slot.
     TKqpQueryCacheV2(size_t maxEntries, TDuration ttl, TIntrusivePtr<TKqpCounters> counters)
-        : TBase(Max<size_t>(maxEntries, 1), ttl)
-        , Enabled(maxEntries != 0)
+        : TKqpQueryCache(maxEntries)
+        , TBase(Max<size_t>(maxEntries, 1), ttl)
         , Counters(std::move(counters))
     {}
 
@@ -518,7 +521,6 @@ private:
     ui64 CacheBytes = 0;
     ui64 PreCboGraphBytes = 0;
     size_t PreCboGraphs = 0;
-    const bool Enabled;
     const TIntrusivePtr<TKqpCounters> Counters;
     TGenericPlanBuildRegistry GenericBuilds{*this, Lock};
     // One UID for text lookup. Other prepared UIDs remain addressable directly.

@@ -356,7 +356,11 @@ Y_UNIT_TEST_SUITE(KqpQueryCache) {
         auto cache = CreateKqpQueryCache(V2, 0, TDuration::Minutes(1));
         const auto prepared = MakeResult("a", "SELECT 1");
         cache->Publish(prepared, {.OnMiss = ECacheMissPolicy::InsertPrepared});
-        UNIT_ASSERT(!cache->PublishGenericPlan(MakeGenericPlan("SELECT 1")));
+        const auto plan = MakeGenericPlan("SELECT 1");
+        TGenericPlanBuild owner, waiter;
+        UNIT_ASSERT(!cache->FindOrStartGenericPlanBuild(plan->Key, {}, owner).Initialized());
+        UNIT_ASSERT(!cache->FindOrStartGenericPlanBuild(plan->Key, {}, waiter).Initialized());
+        UNIT_ASSERT(!cache->PublishGenericPlan(plan));
         UNIT_ASSERT_EQUAL(cache->FindByUid("a", false), prepared);
         UNIT_ASSERT_VALUES_EQUAL(cache->Bytes(), PlanBytes(prepared));
     }

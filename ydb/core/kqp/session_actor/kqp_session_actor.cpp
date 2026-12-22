@@ -2773,6 +2773,7 @@ public:
         if (QueryState->CompileResult) {
             auto invalidateEv = MakeHolder<TEvKqp::TEvCompileInvalidateRequest>(
                 QueryState->CompileResult->Uid, QueryState->PublishedEntry, Settings.DbCounters);
+            invalidateEv->GenericPlan = QueryState->CompileResult->GenericPlan;
 
             Send(MakeKqpCompileServiceID(SelfId().NodeId()), invalidateEv.Release());
         }

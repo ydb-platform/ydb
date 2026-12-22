@@ -1410,6 +1410,9 @@ private:
         Counters->ReportCompileRequestInvalidate(dbCounters);
 
         QueryCache->EraseIfCurrent(request.Uid, request.PublishedEntry);
+        if (auto plan = request.GenericPlan.lock()) {
+            QueryCache->EraseIfCurrent(*plan);
+        }
     }
 
     void HandleWakeup(TEvents::TEvWakeup::TPtr& ev, const TActorContext& ctx) {
@@ -1670,7 +1673,7 @@ private:
         }
         request.Attempt.MayBindTables = request.CanBindTables(AppData(ctx)->FeatureFlags.GetEnableFdwTempTableCache());
         std::shared_ptr<TGenericPlanSettings> genericPlan;
-        if (request.CanUseGenericPlan()) {
+        if (request.CanUseGenericPlan() && QueryCache->SupportsGenericPlans()) {
             genericPlan = std::make_shared<TGenericPlanSettings>();
             genericPlan->QueryContext = request.Query.CompilationContextKey();
             genericPlan->DisablePgCompatibility = request.Query.DisablePgCompatibility();
@@ -1905,7 +1908,7 @@ bool TKqpQueryCacheV1::PublishGenericPlan(const TGenericPlanPtr& plan) {
     const auto bytes = plan->ByteSize();
     const TQueryCacheKey key = plan->Key;
     TGuard<TAdaptiveLock> guard(Lock);
-    if (!List.GetMaxSize()) {
+    if (!SupportsGenericPlans()) {
         return false;
     }
     if (auto it = Index.find(key); it != Index.end()) {

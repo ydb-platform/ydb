@@ -10,6 +10,7 @@
 namespace NKikimr::NKqp {
 
 class TPreparedQueryHolder;
+struct TGenericPlan;
 
 struct TKqpCompileResult {
     using TConstPtr = std::shared_ptr<const TKqpCompileResult>;
@@ -59,6 +60,8 @@ struct TKqpCompileResult {
     TMaybe<TString> ReplayMessageUserView;
 
     std::shared_ptr<const TPreparedQueryHolder> PreparedQuery;
+    // Execution errors invalidate this exact template, even on its first execution.
+    std::weak_ptr<const TGenericPlan> GenericPlan;
     mutable std::atomic<ui64> UsageFrequency;
     TInstant CompiledAt = TInstant::Now();
     TDuration CompilationDuration;

@@ -533,11 +533,18 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
             hasReplay |= ev->Get()->ReplayMessage.has_value();
         });
         auto run = [&](const TString& path, bool hit) {
+            const TString body = "PRAGMA ydb.UseKqpTasksGraphV2 = 'true'; "
+                "PRAGMA ydb.UseLlvm = 'false'; SELECT Key FROM ";
+            const auto direct = runtime.WaitFuture(client.ExecuteQuery(body + "`" + CanonizePath(path) + "`",
+                NQuery::TTxControl::BeginTx().CommitTx()));
+            UNIT_ASSERT_C(direct.IsSuccess(), direct.GetIssues().ToString());
+            UNIT_ASSERT(compiled && compiled->PreparedQuery);
+            NJson::TJsonValue reference;
+            NJson::ReadJsonTree(compiled->PreparedQuery->GetPhysicalQuery().GetQueryPlan(), &reference, true);
             compiled.reset();
             hasReplay = false;
             statsRequests = 0;
-            const auto sql = BindTables({path}) + "PRAGMA ydb.UseKqpTasksGraphV2 = 'true'; "
-                "PRAGMA ydb.UseLlvm = 'false'; SELECT Key FROM " + BoundTable(0);
+            const auto sql = BindTables({path}) + body + BoundTable(0);
             const auto result = runtime.WaitFuture(client.ExecuteQuery(sql, NQuery::TTxControl::BeginTx().CommitTx(),
                 NQuery::TExecuteQuerySettings().StatsMode(NQuery::EStatsMode::Basic)));
             UNIT_ASSERT_C(result.IsSuccess(), result.GetIssues().ToString());
@@ -552,6 +559,13 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
             // remains independent of the current table even after the second request.
             UNIT_ASSERT(cached && cached->PreparedQuery);
             const auto& physical = holder.GetPhysicalQuery();
+            NJson::TJsonValue plan;
+            NJson::ReadJsonTree(physical.GetQueryPlan(), &plan, true);
+            for (const auto* section : {"Plan", "SimplifiedPlan"}) {
+                const auto labels = FindPlanNodes(reference[section], "Table");
+                UNIT_ASSERT_C(!labels.empty(), reference);
+                UNIT_ASSERT_C(FindPlanNodes(plan[section], "Table") == labels, plan);
+            }
             const auto& prototype = cached->PreparedQuery->GetPhysicalQuery();
             UNIT_ASSERT(physical.TransactionsSize() && prototype.TransactionsSize());
             UNIT_ASSERT(physical.GetTransactions(0).TablesSize() && prototype.GetTransactions(0).TablesSize());
@@ -565,18 +579,23 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
             UNIT_ASSERT(holder.GetUseKqpTasksGraphV2());
             UNIT_ASSERT(holder.GetLlvmSettings().GetUseLlvmExternalDirective() == false);
         };
-        run("/Root//KeyValueLargePartition", false);
-        run("/Root//KeyValue/", true);
+        for (const auto* name : {"pool_a", "pool_b"}) {
+            const auto created = runtime.WaitFuture(client.ExecuteQuery(TStringBuilder()
+                << "CREATE TABLE `/Root/" << name << "/t` (Key Uint64, PRIMARY KEY (Key))", NQuery::TTxControl::NoTx()));
+            UNIT_ASSERT_C(created.IsSuccess(), created.GetIssues().ToString());
+        }
+        run("/Root//pool_a/t", false);
+        run("/Root//pool_b/t/", true);
         // Progress uses the per-transaction JSON even when only BASIC stats were requested.
         TString progress;
         for (const auto& tx : compiled->PreparedQuery->GetPhysicalQuery().GetTransactions()) {
             progress += AddExecStatsToTxPlan(tx.GetPlan(), {}, compiled->UsedNewRbo);
         }
-        UNIT_ASSERT_STRING_CONTAINS(progress, "KeyValue");
-        UNIT_ASSERT_C(!progress.Contains("KeyValueLargePartition"), progress);
+        UNIT_ASSERT_STRING_CONTAINS(progress, "/Root/pool_b/t");
+        UNIT_ASSERT_C(!progress.Contains("pool_a"), progress);
     }
 
-    Y_UNIT_TEST_TWIN(GenericPlanSurvivesMetadataFailure, CompileCacheV2) {
+    Y_UNIT_TEST_TWIN(GenericPlanInvalidation, CompileCacheV2) {
         TKikimrSettings settings;
         settings.SetUseRealThreads(false);
         settings.AppConfig.MutableTableServiceConfig()->SetEnableNewRBO(false);
@@ -643,6 +662,30 @@ Y_UNIT_TEST_SUITE(KqpQuery) {
             UNIT_ASSERT_VALUES_EQUAL_C(failed.GetStatus(), NYdb::EStatus::UNAVAILABLE, failed.GetIssues().ToString());
             UNIT_ASSERT(injected);
         }
+        check(true);
+
+        // Execution errors invalidate both a reused template and one just published on a miss.
+        auto failExecution = [&](Ydb::StatusIds::StatusCode error, NYdb::EStatus expected, bool hit) {
+            bool injected = false;
+            bool reused = false;
+            const auto compile = runtime.AddObserver<TEvKqp::TEvCompileResponse>([&](auto& ev) {
+                reused |= ev->Get()->Stats.GenericPlanHit;
+            });
+            const auto fail = runtime.AddObserver<TEvKqpExecuter::TEvTxResponse>([&](auto& ev) {
+                auto& record = ev->Get()->Record;
+                if (!injected && record.GetResponse().GetStatus() == Ydb::StatusIds::SUCCESS) {
+                    record.MutableResponse()->SetStatus(error);
+                    injected = true;
+                }
+            });
+            const auto failed = read();
+            UNIT_ASSERT(injected);
+            UNIT_ASSERT_VALUES_EQUAL_C(failed.GetStatus(), expected, failed.GetIssues().ToString());
+            UNIT_ASSERT_VALUES_EQUAL(reused, hit);
+        };
+        failExecution(Ydb::StatusIds::SCHEME_ERROR, NYdb::EStatus::ABORTED, true);
+        failExecution(Ydb::StatusIds::INTERNAL_ERROR, NYdb::EStatus::INTERNAL_ERROR, false);
+        check(false);
         check(true);
     }
 

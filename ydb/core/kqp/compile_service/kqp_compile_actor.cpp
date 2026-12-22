@@ -597,6 +597,7 @@ private:
         responseEv->CacheOutput.ShouldInvalidateInputGraph |= InputGraphRejectedOnFailure;
         if (GenericPlan && KqpCompileResult->Status == Ydb::StatusIds::SUCCESS) {
             responseEv->CapturedGenericPlan = std::move(GenericPlanResult.Captured);
+            KqpCompileResult->GenericPlan = GenericPlanResult.Reused ? GenericPlanResult.Reused : responseEv->CapturedGenericPlan;
         }
         responseEv->TableBindings = PlanLookup || (KqpHost && KqpHost->HasTableBindings());
         responseEv->ReplayMessage = std::move(ReplayMessage);

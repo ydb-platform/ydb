@@ -195,6 +195,7 @@ struct TEvCompileInvalidateRequest: public TEventLocal<TEvCompileInvalidateReque
 
     TString Uid;
     TQueryCacheEntryToken PublishedEntry;
+    std::weak_ptr<const TGenericPlan> GenericPlan;
     TKqpDbCountersPtr DbCounters;
 };
 

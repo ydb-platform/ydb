@@ -2726,7 +2726,8 @@ void PhyQuerySetTxPlans(NKqpProto::TKqpPhyQuery& queryProto, const TKqpPhysicalQ
     writer.SetIndentSpaces(2);
     WriteCommonTablesInfo(writer, serializerCtx.Tables);
 
-    queryProto.SetQueryPlan(SerializeTxPlans(txPlans, writer.Str(), queryStats, optCtx ? MakeOptimizerStats(optCtx) : NJson::TJsonValue()));
+    queryProto.SetQueryPlan(SerializeTxPlans(txPlans, writer.Str(), queryStats,
+        optCtx ? MakeOptimizerStats(optCtx) : NJson::TJsonValue(), tablesData->HasTableArguments()));
 }
 
 NJson::TJsonValue PhyQueryGetTableSummary(const NKqpProto::TKqpPhyQuery& queryProto, const TKqpPhysicalQuery& query,

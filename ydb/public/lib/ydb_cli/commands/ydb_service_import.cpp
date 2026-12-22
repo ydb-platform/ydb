@@ -17,6 +17,8 @@
 #include <ydb/library/backup/util.h>
 
 #include <util/generic/algorithm.h>
+#include <util/generic/hash.h>
+#include <util/generic/hash_set.h>
 #include <util/generic/map.h>
 #include <util/generic/serialized_enum.h>
 #include <util/string/builder.h>
@@ -195,9 +197,6 @@ bool IsSupportedObject(TStringBuf fileName) {
         || fileName == NDump::NFiles::CreateView().FileName
         || fileName == NDump::NFiles::CreateTopic().FileName
         || fileName == NDump::NFiles::CreateCoordinationNode().FileName
-        || fileName == NDump::NFiles::CreateAsyncReplication().FileName
-        || fileName == NDump::NFiles::CreateTransfer().FileName
-        || fileName == NDump::NFiles::CreateExternalTable().FileName
         || fileName == NDump::NFiles::CreateExternalDataSource().FileName;
 }
 
@@ -254,18 +253,18 @@ void TCommandImportBase::FillItemsFromItemParam(NImport::TImportFromS3Settings& 
             // prefixes so a later scheme.pb never yields a duplicate object.
             enum class EMarker { Metadata, Scheme };
             TMap<TString, EMarker> objects;
-            const TString mappingKey = item.Source + "SchemaMapping/mapping.json";
-            bool hasMapping = false;
+            THashMap<TString, TString> mappedRoots;
             do {
                 auto listResult = s3Client->ListObjectKeys(item.Source, token);
                 token = listResult.NextToken;
                 for (TStringBuf key : listResult.Keys) {
-                    if (key == mappingKey) {
-                        hasMapping = true;
-                        continue;
-                    }
                     const TStringBuf fileName = key.RNextTok('/');
-                    if (IsSupportedObject(fileName)) {
+                    if (fileName == "mapping.json" && (key == "SchemaMapping" || key.EndsWith("/SchemaMapping"))) {
+                        // Each nested backup has a distinct selected root.
+                        const TString rootKey = TString(key) + "/root";
+                        key.RNextTok('/');
+                        mappedRoots.emplace(rootKey, TString(key));
+                    } else if (IsSupportedObject(fileName)) {
                         objects[TString(key)] = EMarker::Scheme;
                     } else if (fileName == "metadata.json" && key) {
                         objects.try_emplace(TString(key), EMarker::Metadata);
@@ -289,17 +288,22 @@ void TCommandImportBase::FillItemsFromItemParam(NImport::TImportFromS3Settings& 
                 if (insideObject) {
                     continue;
                 }
+                const TString* logical = &key;
                 if (marker == EMarker::Scheme) {
                     leaves.insert(key);
-                } else if (!s3Client->IsDirectoryBackup(key + "/metadata.json")) {
-                    continue;
+                } else {
+                    if (const auto* root = mappedRoots.FindPtr(key)) {
+                        logical = root;
+                    }
+                    if (IsExcluded(key.c_str(), ExclusionPatterns)
+                        || (logical != &key && IsExcluded(logical->c_str(), ExclusionPatterns))
+                        || !s3Client->IsDirectoryBackup(key + "/metadata.json")) {
+                        continue;
+                    }
                 }
-                // The backup metadata occupies metadata.json at the root.
-                // Its selected directory is stored alongside the schema mapping.
-                const bool root = hasMapping && marker == EMarker::Metadata && key == item.Source + "SchemaMapping/root";
-                const TString destination = root || key.size() < item.Source.size()
+                const TString destination = logical->size() <= item.Source.size()
                     ? NormalizePath(item.Destination)
-                    : item.Destination + key.substr(item.Source.size());
+                    : item.Destination + logical->substr(item.Source.size());
                 settings.AppendItem({key, destination});
             }
         }

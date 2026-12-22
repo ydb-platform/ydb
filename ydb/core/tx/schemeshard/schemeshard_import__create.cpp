@@ -55,16 +55,14 @@ namespace {
 
 using TItem = TImportInfo::TItem;
 
-bool CanReuseDirectory(const TPath& path, const TImportInfo& info, const TItem& item) {
+bool CanReuseDirectory(const TPath& path, const TImportInfo& info) {
     if (!path.IsResolved() || path.IsDeleted() || path.IsUnderDeleting() || !path.IsCommonSensePath()) {
         return false;
     }
-    if (path->PathId == info.DomainPathId) {
-        // A root-relative backup can represent the selected directory at the
-        // empty logical path, which maps to the target database by default.
-        return item.SrcPath.empty() && std::visit([](const auto& settings) { return settings.items().empty(); }, info.Settings);
-    }
-    return path.GetPathIdForDomain() == info.DomainPathId && path.IsUserDirectory();
+    // A selected directory can map to the database itself, including when
+    // the CLI expands a physical prefix. Reuse never changes the database ACL.
+    return path->PathId == info.DomainPathId
+        || (path.GetPathIdForDomain() == info.DomainPathId && path.IsUserDirectory());
 }
 using EState = TImportInfo::EState;
 
@@ -2068,7 +2066,7 @@ private:
                 return CancelAndPersist(db, importInfo, msg.ItemIdx, "Directory import is disabled", "unsupported object type");
             }
             if (dst.IsResolved() && !dst.IsDeleted()) {
-                if (!CanReuseDirectory(dst, *importInfo, item)) {
+                if (!CanReuseDirectory(dst, *importInfo)) {
                     return CancelAndPersist(db, importInfo, msg.ItemIdx,
                         TStringBuilder() << "Expected a directory at " << item.DstPathName, "invalid destination");
                 }
@@ -2232,8 +2230,6 @@ private:
             item.State = item.ReplicationConfig ? EState::DropPlaceholder : EState::CreateSchemeObject;
         }
 
-        Self->PersistImportItemState(db, *importInfo, msg.ItemIdx);
-
         const TString parentSrc = importInfo->GetItemSrcPrefix(msg.ItemIdx);
         const TString parentDst = item.DstPathName;
         auto materializedIndexes = std::move(item.MaterializedIndexes);
@@ -2268,19 +2264,9 @@ private:
         if (!directory || importInfo->Items[msg.ItemIdx].State == EState::Done) {
             ResumePathChildren(importInfo, msg.ItemIdx, txc, ctx);
         }
-        const auto stateCounts = CountItemsByState(importInfo->Items);
-        if (AllDone(stateCounts)) {
-            importInfo->State = EState::Done;
-            importInfo->EndTime = TAppData::TimeProvider->Now();
-        }
-
-        Self->PersistImportState(db, *importInfo);
-
-        SendNotificationsIfFinished(importInfo);
-
-        if (importInfo->IsFinished()) {
-            AuditLogImportEnd(*importInfo.Get(), Self);
-        }
+        // A reused directory has no subsequent MkDir notification. Finishing
+        // its getter may unblock objects waiting for all other imports.
+        PersistImportProgressAndNotify(importInfo, msg.ItemIdx, db, ctx);
     }
 
     void OnSchemaMappingResult(TTransactionContext& txc, const TActorContext& ctx) {
@@ -2685,7 +2671,7 @@ private:
                 && !dst.IsResolved() && dst.FirstExistedParent().IsUnderCreating();
             const bool replaced = record.GetStatus() == NKikimrScheme::StatusAccepted && record.HasPathId()
                 && dst.IsResolved() && dst->PathId.LocalPathId != record.GetPathId();
-            if (replaced || (!creatingParent && !CanReuseDirectory(dst, *importInfo, item))) {
+            if (replaced || (!creatingParent && !CanReuseDirectory(dst, *importInfo))) {
                 Self->TxIdToImport.erase(txId);
                 return CancelAndPersist(db, importInfo, itemIdx,
                     TStringBuilder() << "Expected a directory at " << item.DstPathName, "invalid destination");
@@ -3032,7 +3018,7 @@ private:
         case EState::CreateSchemeObject:
             if (item.Metadata.IsDirectory()) {
                 const auto dst = TPath::Resolve(item.DstPathName, Self);
-                if (!CanReuseDirectory(dst, *importInfo, item) || dst.IsUnderOperation()
+                if (!CanReuseDirectory(dst, *importInfo) || dst.IsUnderOperation()
                     || (item.DstPathId && dst->PathId != item.DstPathId)) {
                     return CancelAndPersist(db, importInfo, itemIdx,
                         TStringBuilder() << "Directory changed during import: " << item.DstPathName, "invalid destination");

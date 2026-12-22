@@ -1637,6 +1637,14 @@ void ImportEmptyDirectoriesImpl(TBackupTestFixture& f) {
             return attr.GetKey() == "team" && attr.GetValue() == team;
         }));
     };
+    const auto databaseBefore = scheme.DescribePath("/Root").GetValueSync();
+    UNIT_ASSERT(databaseBefore.IsSuccess());
+    restore("/Root");
+    const auto databaseAfter = scheme.DescribePath("/Root").GetValueSync();
+    UNIT_ASSERT(databaseAfter.IsSuccess());
+    UNIT_ASSERT_VALUES_EQUAL(databaseAfter.GetEntry().Owner, databaseBefore.GetEntry().Owner);
+    UNIT_ASSERT_VALUES_EQUAL(databaseAfter.GetEntry().InterruptInheritance, databaseBefore.GetEntry().InterruptInheritance);
+
     restore("/Root/fresh");
     check("/Root/fresh", "backup@builtin", "source", true);
 

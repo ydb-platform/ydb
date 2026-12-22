@@ -555,17 +555,23 @@ Y_UNIT_TEST_SUITE(ImportTest) {
         PutS3Object(prefix + "SchemaMapping/mapping.json", "{}");
         PutS3Object(prefix + "SchemaMapping/root/metadata.json", directory);
         PutS3Object(prefix + "empty/metadata.json", directory);
+        PutS3Object(prefix + "day1/SchemaMapping/mapping.json", "{}");
+        PutS3Object(prefix + "day1/SchemaMapping/root/metadata.json", directory);
+        PutS3TableExport("backup/day1/orders");
+        PutS3Object(prefix + "broken/metadata.json", "{");
         const auto endpoint = GetS3Endpoint();
         Service<TImportImpl>().ExpectBucket(TEST_BUCKET).ExpectS3Endpoint(endpoint)
             .ExpectScheme(Ydb::Import::ImportFromS3Settings::HTTP)
             .ExpectS3AccessKey("test-key").ExpectS3SecretKey("test-access-key")
             .ExpectDisableVirtualAddressing(true)
             .ExpectItem("backup/SchemaMapping/root", "/test_database/restored")
+            .ExpectItem("backup/day1/SchemaMapping/root", "/test_database/restored/day1")
+            .ExpectItem("backup/day1/orders", "/test_database/restored/day1/orders")
             .ExpectItem("backup/empty", "/test_database/restored/empty");
         RunCli({"-e", GetEndpoint(), "-d", GetDatabase(), "import", "s3",
             "--bucket", TEST_BUCKET, "--s3-endpoint", endpoint, "--scheme", "http",
             "--access-key", "test-key", "--secret-key", "test-access-key", "--use-virtual-addressing", "false",
-            "--item", "src=backup,dst=/test_database/restored"});
+            "--item", "src=backup,dst=/test_database/restored", "--exclude", "broken$"});
     }
 
     Y_UNIT_TEST_F(ApplyExcludeClientFilter, TImportFixture) {

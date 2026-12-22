@@ -5,7 +5,6 @@
 
 #include <ydb/core/kqp/common/compile_cache/kqp_cache.h>
 
-#include <util/generic/algorithm.h>
 #include <util/generic/hash.h>
 #include <util/generic/hash_set.h>
 #include <util/memory/blob.h>
@@ -14,37 +13,6 @@
 #define YDB_LOG_THIS_FILE_COMPONENT NKikimrServices::KQP_COMPILE_SERVICE
 
 namespace NKikimr::NKqp {
-
-TGenericPlanFuture TGenericPlanBuildRegistry::JoinOrStartLocked(const TGenericPlanKey& key,
-    const TVector<TGenericPlanTableStats>& sizes, TGenericPlanBuild& build)
-{
-    if (!Owner.SupportsGenericPlans()) {
-        return {};
-    }
-    auto& builds = Pending[key];
-    for (const auto& pending : builds) {
-        if (TGenericPlanTableStats::MayMatch(sizes, pending->Sizes)) {
-            return pending->Result.GetFuture();
-        }
-    }
-
-    auto pending = std::make_shared<TPending>(TPending{sizes, NThreading::NewPromise<TGenericPlanPtr>()});
-    // The intrusive reference keeps the concrete cache and its lock alive until completion.
-    build.OnFinish = [this, owner = TKqpQueryCachePtr(&Owner), key, pending](TGenericPlanPtr plan) {
-        {
-            TGuard<TAdaptiveLock> guard(Lock);
-            auto it = Pending.find(key);
-            Erase(it->second, pending);
-            if (it->second.empty()) {
-                Pending.erase(it);
-            }
-        }
-        // Subscribers can enter the compiler again.
-        pending->Result.SetValue(std::move(plan));
-    };
-    builds.push_back(std::move(pending));
-    return {};
-}
 
 namespace {
 
@@ -81,12 +49,13 @@ class TKqpQueryCacheV2 final
 public:
     // At zero capacity only an explicit PREPARE can occupy the single UID slot.
     TKqpQueryCacheV2(size_t maxEntries, TDuration ttl, TIntrusivePtr<TKqpCounters> counters)
-        : TKqpQueryCache(maxEntries)
-        , TBase(Max<size_t>(maxEntries, 1), ttl)
+        : TBase(Max<size_t>(maxEntries, 1), ttl)
+        , Enabled(maxEntries != 0)
         , Counters(std::move(counters))
     {}
 
     bool SupportsPreCboCache() const override { return Enabled; }
+    bool SupportsGenericPlans() const override { return Enabled; }
     bool CountsAccesses() const override { return true; }
 
     TQueryCachePublication Publish(const TKqpCompileResult::TConstPtr& result, const TQueryCacheWrite& write) override {
@@ -527,6 +496,7 @@ private:
     ui64 CacheBytes = 0;
     ui64 PreCboGraphBytes = 0;
     size_t PreCboGraphs = 0;
+    const bool Enabled;
     const TIntrusivePtr<TKqpCounters> Counters;
     TGenericPlanBuildRegistry GenericBuilds{*this, Lock};
     // One UID for text lookup. Other prepared UIDs remain addressable directly.

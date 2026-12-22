@@ -1,13 +1,13 @@
 #pragma once
 
+#include "kqp_generic_plan_build.h"
+
 #include <ydb/core/kqp/common/kqp.h>
 #include <ydb/core/kqp/common/compile_cache/types.h>
 #include <ydb/core/kqp/common/simple/generic_plan.h>
 #include <ydb/core/kqp/common/simple/temp_tables.h>
 #include <ydb/core/kqp/gateway/kqp_gateway.h>
 #include <ydb/core/kqp/federated_query/kqp_federated_query_helpers.h>
-
-#include <library/cpp/threading/future/future.h>
 
 #include <util/generic/function_ref.h>
 #include <util/generic/variant.h>
@@ -198,47 +198,19 @@ private:
     THashMap<TString, ui32> Index_;
 };
 
-// A compilation owns its reservation until it publishes a plan or leaves without one.
-class TGenericPlanBuild {
-public:
-    TGenericPlanBuild() = default;
-    TGenericPlanBuild(const TGenericPlanBuild&) = delete;
-    TGenericPlanBuild& operator=(const TGenericPlanBuild&) = delete;
-
-    ~TGenericPlanBuild() {
-        Finish({});
-    }
-
-    void Finish(TGenericPlanPtr plan) {
-        if (auto notify = std::exchange(OnFinish, {})) {
-            notify(std::move(plan));
-        }
-    }
-
-private:
-    friend class TGenericPlanBuildRegistry;
-    std::function<void(TGenericPlanPtr)> OnFinish;
-};
-
 // Node-wide cache of compiled queries, shared by the session actors, the compile service and the
 // KQP proxy. Thread-safe. Two implementations live behind this interface, selected once at node
 // start by the EnableCompileCacheV2 feature flag: TKqpQueryCacheV1 below and the one built on
 // TKqpCache (kqp_query_cache.cpp). The interface exists only for the rollout: once V2 is the
 // default everywhere, V1 and the interface go away and V2 becomes the concrete TKqpQueryCache.
 class TKqpQueryCache: public TThrRefBase {
-protected:
-    explicit TKqpQueryCache(size_t capacity)
-        : Enabled(capacity != 0) {}
-
-    const bool Enabled;
-
 public:
     // Opens lazily on first non-warmup access with non-empty pending set,
     // closes once after the duration (no timer, checked on access).
     static constexpr TDuration WarmupObservationWindow = TDuration::Minutes(5);
 
     virtual bool SupportsPreCboCache() const { return false; }
-    bool SupportsGenericPlans() const { return Enabled; }
+    virtual bool SupportsGenericPlans() const = 0;
 
     // V2 counts AccessCount itself; for V1 the session counts, as before.
     virtual bool CountsAccesses() const { return false; }
@@ -283,29 +255,6 @@ public:
     virtual void Clear() = 0;
 };
 
-// A miss and a reservation must be atomic with respect to publication. Each cache
-// owns its registry and uses the same lock for both storage and in-flight builds.
-class TGenericPlanBuildRegistry {
-public:
-    TGenericPlanBuildRegistry(TKqpQueryCache& owner, TAdaptiveLock& lock)
-        : Owner(owner)
-        , Lock(lock)
-    {}
-
-    TGenericPlanFuture JoinOrStartLocked(const TGenericPlanKey& key,
-        const TVector<TGenericPlanTableStats>& sizes, TGenericPlanBuild& build);
-
-private:
-    TKqpQueryCache& Owner;
-    TAdaptiveLock& Lock;
-    struct TPending {
-        TVector<TGenericPlanTableStats> Sizes;
-        NThreading::TPromise<TGenericPlanPtr> Result;
-    };
-    // Config generation belongs to the key. Clear retires resident plans, owners finish their own waiters.
-    THashMap<TGenericPlanKey, TVector<std::shared_ptr<TPending>>> Pending;
-};
-
 // Cache is shared between query sessions, compile service and kqp proxy.
 // Currently we don't use RW lock, because of cache promotions during lookup:
 // in benchmark both versions (RW spinlock and adaptive W spinlock) show same
@@ -313,9 +262,11 @@ private:
 class TKqpQueryCacheV1: public TKqpQueryCache {
 public:
     TKqpQueryCacheV1(size_t size, TDuration ttl)
-        : TKqpQueryCache(size)
-        , List(size)
-        , Ttl(ttl) {}
+        : List(size)
+        , Ttl(ttl)
+        , GenericPlansEnabled(size != 0) {}
+
+    bool SupportsGenericPlans() const override { return GenericPlansEnabled; }
 
     TQueryCachePublication Publish(const TKqpCompileResult::TConstPtr& result, const TQueryCacheWrite& write) override;
 
@@ -421,6 +372,7 @@ private:
 
     TQueryCacheView CacheView;
     TAdaptiveLock Lock;
+    const bool GenericPlansEnabled;
     TGenericPlanBuildRegistry GenericBuilds{*this, Lock};
 
     // Guarded by Lock (except the two atomics below).

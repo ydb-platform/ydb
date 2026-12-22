@@ -23,7 +23,7 @@ public:
     static constexpr TStringBuf Prefix = "__ydb_bind/";
     static constexpr size_t MaxBytes = 16 * 1024;
     static constexpr size_t MaxEntries = 256;
-    static constexpr long long Version = 1;
+    static constexpr long long CurrentVersion = 1;
 
     using TPtr = std::shared_ptr<const TTableBindings>;
 

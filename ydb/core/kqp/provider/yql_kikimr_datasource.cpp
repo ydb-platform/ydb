@@ -675,12 +675,9 @@ protected:
             normalizedValue = "true";
         }
 
-        if (!GetDispatcher()->Dispatch(cluster, name, normalizedValue, NCommon::ISettingDispatcher::EStage::STATIC, NCommon::GetErrorCallback(pos, ctx))) {
-            return false;
-        }
-
         // Pragma names arrive here normalized (lowercase, no underscores).
-        if (name == "tablebindings") {
+        const bool tableBindings = name == "tablebindings";
+        if (tableBindings) {
             if (!SessionCtx->Config().FeatureFlags.GetEnableFdwTempTableCache()) {
                 ctx.AddError(YqlIssue(ctx.GetPosition(pos), TIssuesIds::KIKIMR_PRAGMA_NOT_SUPPORTED,
                     "Table bindings are disabled"));
@@ -693,6 +690,13 @@ protected:
                     "PRAGMA ydb.TableBindings is not supported in YQL scripts"));
                 return false;
             }
+        }
+
+        if (!GetDispatcher()->Dispatch(cluster, name, normalizedValue, NCommon::ISettingDispatcher::EStage::STATIC, NCommon::GetErrorCallback(pos, ctx))) {
+            return false;
+        }
+
+        if (tableBindings) {
             // One declaration per request: a second one would silently replace the first.
             if (const auto& bindings = SessionCtx->Config().TableBindings.Get()) {
                 if (!SessionCtx->Tables().SetBindings(*bindings, ctx.GetPosition(pos))) {
@@ -703,7 +707,6 @@ protected:
             }
         }
 
-        // Pragma names arrive here normalized (lowercase, no underscores).
         if (name == "kqpdisablepessimisticlocks" && !SessionCtx->Query().IsolateEffects) {
             ctx.AddError(YqlIssue(ctx.GetPosition(pos), TIssuesIds::KIKIMR_PRAGMA_NOT_SUPPORTED, TStringBuilder()
                 << "Pragma kikimr.KqpDisablePessimisticLocks is only supported for ReadCommittedRW isolation level"));

@@ -19,55 +19,49 @@ bool IsNameChar(char c) {
 } // namespace
 
 TTableBindings::TPtr TTableBindings::Parse(TStringBuf json, TString& error) {
-    if (json.size() > MaxBytes) {
-        error = TStringBuilder() << "table bindings exceed " << MaxBytes << " bytes";
+    const auto fail = [&error](TStringBuf message) -> TPtr {
+        error = TStringBuilder() << "table bindings " << message;
         return {};
+    };
+    if (json.size() > MaxBytes) {
+        return fail(TStringBuilder() << "exceed " << MaxBytes << " bytes");
     }
     NJson::TJsonValue root;
     if (!NJson::ReadJsonTree(json, &root, /*throwOnError=*/false) || !root.IsMap()) {
-        error = "table bindings must be a JSON object";
-        return {};
+        return fail("must be a JSON object");
     }
     const auto& fields = root.GetMapSafe();
     const auto* version = fields.FindPtr("version");
-    if (!version || !version->IsInteger() || version->GetInteger() != Version) {
-        error = TStringBuilder() << "table bindings must have \"version\": " << Version;
-        return {};
+    if (!version || !version->IsInteger() || version->GetInteger() != CurrentVersion) {
+        return fail(TStringBuilder() << "must have \"version\": " << CurrentVersion);
     }
     const auto* tables = fields.FindPtr("tables");
     if (!tables || !tables->IsMap()) {
-        error = "table bindings must have a \"tables\" object";
-        return {};
+        return fail("must have a \"tables\" object");
     }
     if (fields.size() != 2) {
-        error = "table bindings must contain only \"version\" and \"tables\"";
-        return {};
+        return fail("must contain only \"version\" and \"tables\"");
     }
     const auto& entries = tables->GetMapSafe();
     if (entries.empty()) {
-        error = "table bindings must not be empty";
-        return {};
+        return fail("must not be empty");
     }
     if (entries.size() > MaxEntries) {
-        error = TStringBuilder() << "table bindings exceed " << MaxEntries << " entries";
-        return {};
+        return fail(TStringBuilder() << "exceed " << MaxEntries << " entries");
     }
     auto result = std::make_shared<TTableBindings>();
     for (const auto& [logical, value] : entries) {
         if (!value.IsString() || value.GetString().empty()) {
-            error = TStringBuilder() << "binding of " << logical.Quote() << " must be a non-empty string";
-            return {};
+            return fail(TStringBuilder() << "require a non-empty string for " << logical.Quote());
         }
         TStringBuf name = logical;
         if (!name.SkipPrefix(Prefix) || name.empty() || !AllOf(name, IsNameChar)) {
-            error = TStringBuilder() << "logical table name " << logical.Quote() << " must be "
-                << Prefix << " followed by letters, digits, underscores or hyphens";
-            return {};
+            return fail(TStringBuilder() << "require logical name " << logical.Quote() << " to be "
+                << Prefix << " followed by letters, digits, underscores or hyphens");
         }
         const auto& physical = value.GetString();
         if (!physical.StartsWith('/') || physical.Contains(Prefix)) {
-            error = TStringBuilder() << "physical path " << physical.Quote() << " is not an absolute table path";
-            return {};
+            return fail(TStringBuilder() << "require an absolute table path, got " << physical.Quote());
         }
         // Transaction schema checks use the physical path as the table key.
         result->ByLogical.emplace(logical, CanonizePath(physical));

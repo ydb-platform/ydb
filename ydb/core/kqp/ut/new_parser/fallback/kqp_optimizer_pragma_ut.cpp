@@ -247,6 +247,7 @@ Y_UNIT_TEST_SUITE(KqpNewYqlOptimizerPragma) {
         CreateTables(kikimr);
         auto session = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
         const TVector<std::pair<TString, TString>> cases = {
+            {"PRAGMA ydb.TableBindings = 'invalid JSON';", "table bindings are disabled"},
             {"PRAGMA ydb.OptDisableTopSort = 'invalid';", "optdisabletopsort"},
             {"PRAGMA ydb.NoSuchSetting = 'true';", "nosuchsetting"},
             {"PRAGMA ydb.UseLlvm = 'true'; PRAGMA ydb.UseLlvm = default;", "cannot be reset to default"},

@@ -1,6 +1,7 @@
 #include "kqp_generic_plan_lookup.h"
 
 #include <ydb/core/base/path.h>
+#include <ydb/core/kqp/common/kqp_table_signature.h>
 #include <ydb/core/kqp/common/kqp_yql.h>
 #include <ydb/core/kqp/host/kqp_table_parameters.h>
 #include <ydb/core/kqp/provider/yql_kikimr_provider.h>
@@ -25,26 +26,6 @@ using namespace NYql;
 
 using TTableArguments = TTableParameters::TArguments;
 
-bool DescribeTable(const TKikimrTableMetadata& meta, TStringOutput& out) {
-    // The pool uses row tables. Other storage types bypass generic plan reuse.
-    if (!meta.DoesExist || meta.Kind != EKikimrTableKind::Datashard || meta.TableType != ETableType::Table
-        || meta.StoreType != EStoreType::Row || meta.Temporary || !meta.SysView.empty()
-        || !meta.Attributes.empty() || meta.WritesToTableAreDisabled) {
-        return false;
-    }
-    ::SaveMany(&out, meta.KeyColumnNames, meta.ColumnOrder, meta.TableSettings.PartitionBy, meta.PartitionedByColumns);
-    ::Save(&out, meta.Columns.size());
-    for (const auto& [name, column] : meta.Columns) {
-        if (column.IsBuildInProgress || column.SetNotNullInProgress || column.DefaultExpression) {
-            return false;
-        }
-        NKikimrKqp::TKqpColumnMetadataProto proto;
-        column.ToMessage(&proto);
-        ::SaveMany(&out, name, column.TypeMod, TString(proto.SerializeAsString()));
-    }
-    return true;
-}
-
 // Include the base table and its index tables in the schema signature.
 bool DescribeBinding(const TString& logical, const TKikimrTableMetadataPtr& metadata, TStringOutput& out,
         TTableArguments& arguments, THashSet<TKikimrPathId>& identities) {
@@ -53,7 +34,7 @@ bool DescribeBinding(const TString& logical, const TKikimrTableMetadataPtr& meta
         return false;
     }
     ::Save(&out, logical);
-    if (!DescribeTable(root, out) || !identities.insert(root.PathId).second) {
+    if (!TryAppendTableSignature(out, root) || !identities.insert(root.PathId).second) {
         return false;
     }
     arguments.emplace(logical, metadata);
@@ -74,7 +55,7 @@ bool DescribeBinding(const TString& logical, const TKikimrTableMetadataPtr& meta
         proto.ClearSchemaVersion();
         ::Save(&out, TString(proto.SerializeAsString()));
         const auto slot = TTableBindings::IndexSlot(logical, rootPath, CanonizePath(impl->Name));
-        if (!slot || !DescribeTable(*impl, out) || !identities.insert(impl->PathId).second) {
+        if (!slot || !TryAppendTableSignature(out, *impl) || !identities.insert(impl->PathId).second) {
             return false;
         }
         arguments.emplace(*slot, impl);
@@ -179,128 +160,138 @@ private:
         return NThreading::WaitAll(futures).Apply([](const NThreading::TFuture<void>&) { return false; });
     }
 
-    // The next wait, or nothing to compile the query.
-    std::optional<NThreading::TFuture<bool>> Step() {
-        const auto& settings = *Lookup->Settings;
+    // No next step means the caller should compile the query.
+    using TNext = std::optional<NThreading::TFuture<bool>>;
+
+    TNext Step() {
         switch (State) {
-            case EState::Start: {
-                for (const auto& [_, physical] : Lookup->Bindings->Entries()) {
-                    BoundLoads.push_back(Loader.Schema(physical));
-                }
-                State = EState::Bound;
-                return NotFinished(BoundLoads);
-            }
-            case EState::Bound: {
-                TTableArguments loaded;
-                auto it = BoundLoads.begin();
-                for (const auto& [logical, _] : Lookup->Bindings->Entries()) {
-                    const auto& result = (it++)->GetValue();
-                    if (!result.Success() || !result.Metadata) {
-                        return std::nullopt;
-                    }
-                    loaded.emplace(logical, result.Metadata);
-                }
-                TString signature;
-                if (!DescribeBindings(*Lookup->Bindings, loaded, signature, Arguments, BoundIds)) {
-                    return std::nullopt;
-                }
-                Key.emplace(MakeKey(settings, Lookup->LogicalText, signature));
-                {
-                    TCompileTraceScope scope(Trace.Get(), TCompileTraceLevels::Step, "Lookup generic plan");
-                    Candidate = settings.Lookup(*Key, Sizes);
-                }
-                // An empty future elects this compilation to build the plan.
-                if (!Candidate.Initialized()) {
-                    return std::nullopt;
-                }
-                State = EState::Lookup;
-                return Candidate.Apply([](const TGenericPlanFuture&) { return false; });
-            }
-            case EState::Lookup: {
-                auto plan = Candidate.GetValue();
-                // A build of another schema or size class can finish with a plan of its own.
-                if (!plan || !(plan->Key == *Key) || !TGenericPlanTableStats::MayMatch(Sizes, plan->Sizes)) {
-                    return std::nullopt;
-                }
-                if (!plan->FixedTables.empty()) {
-                    for (const auto& table : plan->FixedTables) {
-                        if (BoundIds.contains(TKikimrPathId(table.OwnerId, table.TableId))) {
-                            // This binding can introduce a read-after-write dependency. Keep the plan for other bindings.
-                            return std::nullopt;
-                        }
-                    }
-                }
-                Plan = std::move(plan);
-                // The captured plan tells us whether to compare table sizes.
-                // Load them by PathId in parallel with checking the fixed tables.
-                for (const auto& table : Plan->FixedTables) {
-                    Checks.push_back(Loader.Schema(table.Path));
-                }
-                if (!Plan->Sizes.empty() && Sizes.empty()) {
-                    for (const auto& table : BoundLoads) {
-                        // Match the root and index order used by DescribeBindings.
-                        const auto& meta = table.GetValue().Metadata;
-                        Checks.push_back(Loader.Statistics(meta));
-                        for (const auto& impl : meta->ImplTables) {
-                            Checks.push_back(Loader.Statistics(impl));
-                        }
-                    }
-                }
-                State = EState::Validate;
-                if (!Checks.empty()) {
-                    return NotFinished(Checks);
-                }
-                [[fallthrough]];
-            }
-            case EState::Validate: {
-                for (size_t i = 0; i < Plan->FixedTables.size(); ++i) {
-                    const auto& result = Checks[i].GetValue();
-                    if (!result.Success() || !result.Metadata) {
-                        // A failed lookup says nothing about the validity of the cached plan.
-                        return std::nullopt;
-                    }
-                    const auto& table = Plan->FixedTables[i];
-                    if (!result.Metadata->DoesExist
-                        || result.Metadata->PathId.OwnerId() != table.OwnerId || result.Metadata->PathId.TableId() != table.TableId
-                        || result.Metadata->SchemaVersion != table.SchemaVersion) {
-                        settings.Reject(*Plan);
-                        return std::nullopt;
-                    }
-                }
-                for (size_t i = Plan->FixedTables.size(); i < Checks.size(); ++i) {
-                    const auto& result = Checks[i].GetValue();
-                    if (!result.Success() || !result.Metadata || !AppendSize(*result.Metadata, Sizes)) {
-                        return std::nullopt;
-                    }
-                }
-                if (!TGenericPlanTableStats::Compatible(Sizes, Plan->Sizes)) {
-                    // Join or start a build for this size class. Never retry a failed statistics request.
-                    Checks.clear();
-                    Candidate = settings.Lookup(*Key, Sizes);
-                    if (!Candidate.Initialized()) {
-                        return std::nullopt;
-                    }
-                    State = EState::Lookup;
-                    return Candidate.Apply([](const TGenericPlanFuture&) { return false; });
-                }
-                if (!Plan->PreparedQuery || !Plan->TableParameters) {
-                    settings.Reject(*Plan);
-                    return std::nullopt;
-                }
-                auto prepared = std::make_unique<NKikimrKqp::TPreparedQuery>(*Plan->PreparedQuery);
-                if (!Plan->TableParameters->Bind(*prepared->MutablePhysicalQuery(), *Lookup->Bindings, Arguments)) {
-                    settings.Reject(*Plan);
-                    return std::nullopt;
-                }
-                prepared->SetText(std::move(Sql));
-                Result.PreparingQuery = std::move(prepared);
-                Result.SetSuccess();
-                Lookup->Result.Reused = std::move(Plan);
-                Done = true;
-                return NThreading::MakeFuture(true);
-            }
+            case EState::Start:
+                return LoadBoundTables();
+            case EState::Bound:
+                return LookupBySchema();
+            case EState::Lookup:
+                return CheckCandidate();
+            case EState::Validate:
+                return ValidateAndBind();
         }
         return std::nullopt;
+    }
+
+    TNext LoadBoundTables() {
+        for (const auto& [_, physical] : Lookup->Bindings->Entries()) {
+            BoundLoads.push_back(Loader.Schema(physical));
+        }
+        State = EState::Bound;
+        return NotFinished(BoundLoads);
+    }
+
+    TNext LookupBySchema() {
+        TTableArguments loaded;
+        auto it = BoundLoads.begin();
+        for (const auto& [logical, _] : Lookup->Bindings->Entries()) {
+            const auto& result = (it++)->GetValue();
+            if (!result.Success() || !result.Metadata) {
+                return std::nullopt;
+            }
+            loaded.emplace(logical, result.Metadata);
+        }
+        TString signature;
+        if (!DescribeBindings(*Lookup->Bindings, loaded, signature, Arguments, BoundIds)) {
+            return std::nullopt;
+        }
+        Key.emplace(MakeKey(*Lookup->Settings, Lookup->LogicalText, signature));
+        TCompileTraceScope scope(Trace.Get(), TCompileTraceLevels::Step, "Lookup generic plan");
+        return FindPlan();
+    }
+
+    TNext FindPlan() {
+        Candidate = Lookup->Settings->Lookup(*Key, Sizes);
+        // An empty future elects this compilation to build the plan.
+        if (!Candidate.Initialized()) {
+            return std::nullopt;
+        }
+        State = EState::Lookup;
+        return Candidate.Apply([](const TGenericPlanFuture&) { return false; });
+    }
+
+    TNext CheckCandidate() {
+        Plan = Candidate.GetValue();
+        if (!Plan || !(Plan->Key == *Key) || !TGenericPlanTableStats::MayMatch(Sizes, Plan->Sizes)) {
+            return std::nullopt;
+        }
+        for (const auto& table : Plan->FixedTables) {
+            if (BoundIds.contains(TKikimrPathId(table.OwnerId, table.TableId))) {
+                // This binding can introduce a read-after-write dependency. Keep the plan for other bindings.
+                return std::nullopt;
+            }
+        }
+
+        // Load statistics only when the captured plan needs them, in parallel with fixed tables.
+        for (const auto& table : Plan->FixedTables) {
+            Checks.push_back(Loader.Schema(table.Path));
+        }
+        if (!Plan->Sizes.empty() && Sizes.empty()) {
+            for (const auto& table : BoundLoads) {
+                // Match the root and index order used by DescribeBindings.
+                const auto& meta = table.GetValue().Metadata;
+                Checks.push_back(Loader.Statistics(meta));
+                for (const auto& impl : meta->ImplTables) {
+                    Checks.push_back(Loader.Statistics(impl));
+                }
+            }
+        }
+        if (Checks.empty()) {
+            return ValidateAndBind();
+        }
+        State = EState::Validate;
+        return NotFinished(Checks);
+    }
+
+    TNext ValidateAndBind() {
+        for (size_t i = 0; i < Plan->FixedTables.size(); ++i) {
+            const auto& result = Checks[i].GetValue();
+            if (!result.Success() || !result.Metadata) {
+                // A failed lookup says nothing about the validity of the cached plan.
+                return std::nullopt;
+            }
+            const auto& table = Plan->FixedTables[i];
+            if (!result.Metadata->DoesExist
+                || result.Metadata->PathId.OwnerId() != table.OwnerId || result.Metadata->PathId.TableId() != table.TableId
+                || result.Metadata->SchemaVersion != table.SchemaVersion) {
+                Lookup->Settings->Reject(*Plan);
+                return std::nullopt;
+            }
+        }
+        for (size_t i = Plan->FixedTables.size(); i < Checks.size(); ++i) {
+            const auto& result = Checks[i].GetValue();
+            if (!result.Success() || !result.Metadata || !AppendSize(*result.Metadata, Sizes)) {
+                return std::nullopt;
+            }
+        }
+        if (!TGenericPlanTableStats::Compatible(Sizes, Plan->Sizes)) {
+            // Join or start a build for this size class. Never retry a failed statistics request.
+            Checks.clear();
+            return FindPlan();
+        }
+        return BindPlan();
+    }
+
+    TNext BindPlan() {
+        if (!Plan->PreparedQuery || !Plan->TableParameters) {
+            Lookup->Settings->Reject(*Plan);
+            return std::nullopt;
+        }
+        auto prepared = std::make_unique<NKikimrKqp::TPreparedQuery>(*Plan->PreparedQuery);
+        if (!Plan->TableParameters->Bind(*prepared->MutablePhysicalQuery(), *Lookup->Bindings, Arguments)) {
+            Lookup->Settings->Reject(*Plan);
+            return std::nullopt;
+        }
+        prepared->SetText(std::move(Sql));
+        Result.PreparingQuery = std::move(prepared);
+        Result.SetSuccess();
+        Lookup->Result.Reused = std::move(Plan);
+        Done = true;
+        return NThreading::MakeFuture(true);
     }
 
     enum class EState {

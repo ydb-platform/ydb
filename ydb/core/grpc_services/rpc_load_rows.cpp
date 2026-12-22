@@ -387,6 +387,78 @@ private:
     const TString TablePath;
 };
 
+namespace {
+
+bool NeedsCellValidation(NScheme::TTypeInfo type) {
+    // UTF-8 and temporal columns have dedicated batch checks.
+    switch (type.GetTypeId()) {
+        case NScheme::NTypeIds::Bool:
+        case NScheme::NTypeIds::Decimal:
+        case NScheme::NTypeIds::Json:
+        case NScheme::NTypeIds::Yson:
+            return true;
+        default:
+            return false;
+    }
+}
+
+class TRowWriter final : public NArrow::IRowWriter {
+public:
+    TRowWriter(const TVector<std::pair<TString, NScheme::TTypeInfo>>& schema,
+               TVector<std::pair<TSerializedCellVec, TString>>* rows = nullptr, ui32 keySize = 0)
+        : Schema(schema)
+        , Rows(rows)
+        , KeySize(keySize)
+    {}
+
+    bool Process(const arrow::RecordBatch& batch, TString& errorMessage, bool allowInfDouble = false) {
+        NArrow::TArrowToYdbConverter converter(Schema, *this, allowInfDouble, /*withConversion=*/Rows != nullptr);
+        const bool ok = converter.Process(batch, errorMessage);
+        if (Error) {
+            errorMessage = std::move(Error);
+            return false;
+        }
+        return ok;
+    }
+
+    void AddRow(const TConstArrayRef<TCell>& cells) override {
+        if (Error) {
+            return;
+        }
+
+        ui64 size = 0;
+        for (size_t i = 0; i < cells.size(); ++i) {
+            const auto& cell = cells[i];
+            const auto& [name, type] = Schema[i];
+            if (!cell.IsNull() && NeedsCellValidation(type) && !CheckValueData(type, cell, Error)) {
+                Error = TStringBuilder() << "Invalid value for column '" << name << "' at row " << Row << ": " << Error;
+                return;
+            }
+            size += cell.Size();
+        }
+        ++Row;
+
+        if (Rows) {
+            RowCost += TUpsertCost::OneRowCost(size);
+            Rows->emplace_back(TSerializedCellVec(cells.first(KeySize)), TSerializedCellVec::Serialize(cells.subspan(KeySize)));
+        }
+    }
+
+    float GetRuCost() const {
+        return TUpsertCost::CostToRu(RowCost);
+    }
+
+private:
+    const TVector<std::pair<TString, NScheme::TTypeInfo>>& Schema;
+    TVector<std::pair<TSerializedCellVec, TString>>* Rows;
+    ui32 KeySize;
+    size_t Row = 0;
+    float RowCost = 0;
+    TString Error;
+};
+
+}
+
 class TUploadColumnsRPCPublic : public NTxProxy::TUploadRowsBase<NKikimrServices::TActivity::GRPC_REQ> {
     using TBase = NTxProxy::TUploadRowsBase<NKikimrServices::TActivity::GRPC_REQ>;
 public:
@@ -528,25 +600,15 @@ private:
 
     bool ExtractRows(TString& errorMessage) override {
         Y_ABORT_UNLESS(Batch);
-        Rows = std::make_shared<TVector<std::pair<TSerializedCellVec, TString>>>(BatchToRows(Batch, errorMessage));
-        return errorMessage.empty();
-    }
-
-    TVector<std::pair<TSerializedCellVec, TString>> BatchToRows(const std::shared_ptr<arrow::RecordBatch>& batch,
-                                                                TString& errorMessage) {
-        Y_ABORT_UNLESS(batch);
-        TVector<std::pair<TSerializedCellVec, TString>> out;
-        out.reserve(batch->num_rows());
-
-        ui32 keySize = KeyColumnPositions.size(); // YdbSchema contains keys first
-        TRowWriter writer(out, keySize);
-        NArrow::TArrowToYdbConverter batchConverter(YdbSchema, writer, IsInfinityInJsonAllowed());
-        if (!batchConverter.Process(*batch, errorMessage)) {
-            return {};
+        auto rows = std::make_shared<TVector<std::pair<TSerializedCellVec, TString>>>();
+        rows->reserve(Batch->num_rows());
+        TRowWriter writer(YdbSchema, rows.get(), KeyColumnPositions.size());
+        if (!writer.Process(*Batch, errorMessage, IsInfinityInJsonAllowed())) {
+            return false;
         }
-
+        Rows = std::move(rows);
         RuCost = writer.GetRuCost();
-        return out;
+        return true;
     }
 
     bool ExtractBatch(TString& errorMessage) override {
@@ -600,9 +662,24 @@ private:
     }
 
     bool ValidateInputBatch(TString& errorMessage) {
-        return ValidateNotNullColumns(errorMessage) &&
-            ValidateUtf8(errorMessage) &&
-            (!IsBulkUpsertValidationEnabled() || ValidateTemporalColumns(errorMessage));
+        if (!ValidateNotNullColumns(errorMessage) || !ValidateUtf8(errorMessage) ||
+            (IsBulkUpsertValidationEnabled() && !ValidateTemporalColumns(errorMessage))) {
+            return false;
+        }
+
+        if (GetTableKind() != NSchemeCache::TSchemeCacheNavigate::KindColumnTable) {
+            return true;
+        }
+        TVector<std::pair<TString, NScheme::TTypeInfo>> columns;
+        for (const auto& column : YdbSchema) {
+            if (NeedsCellValidation(column.second)) {
+                if (GetSourceType() == EUploadSource::CSV && GetCsvSettings().header() && !Batch->GetColumnByName(column.first)) {
+                    continue;
+                }
+                columns.push_back(column);
+            }
+        }
+        return columns.empty() || TRowWriter(columns).Process(*Batch, errorMessage);
     }
 
     template <typename TYdb, typename TArray>

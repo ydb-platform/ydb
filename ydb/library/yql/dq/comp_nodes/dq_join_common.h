@@ -457,16 +457,18 @@ template <TSpillerSettings Settings> class TAnyRows {
 
     // Consume this side into the join's spiller. False means the source or a
     // pending write yielded. The caller resumes with the same input and filters.
-    bool Partition(auto& source, TBucketsSpiller<Settings>& input, std::predicate auto lowMemory) {
+    bool Partition(auto& source, TBucketsSpiller<Settings>& input, bool canSpill) {
         for (;;) {
-            const auto result = input.SpillWhile(lowMemory);
-            for (int index = 0; index < Settings.Buckets; ++index) {
-                if (input.IsBucketSpilled(index)) {
-                    Filters_[index].Keys.reset();
+            if (canSpill) {
+                const auto result = input.SpillWhile([] { return TlsAllocState->IsMemoryYellowZoneEnabled(); });
+                for (int index = 0; index < Settings.Buckets; ++index) {
+                    if (input.IsBucketSpilled(index)) {
+                        Filters_[index].Keys.reset();
+                    }
                 }
-            }
-            if (result == ESpillResult::Spilling) {
-                return false;
+                if (result == ESpillResult::Spilling) {
+                    return false;
+                }
             }
             FetchResult<TPackResult> page = source.FetchRow();
             switch (AsStatus(page)) {
@@ -474,7 +476,7 @@ template <TSpillerSettings Settings> class TAnyRows {
                 return false;
             case NYql::NUdf::EFetchStatus::Ok:
                 for (TSingleTuple row : GetPayload(page)) {
-                    AddRow(input, row, lowMemory);
+                    AddRow(input, row, canSpill);
                 }
                 break;
             case NYql::NUdf::EFetchStatus::Finish:
@@ -496,7 +498,7 @@ template <TSpillerSettings Settings> class TAnyRows {
     // Filter a fresh page once, before the join can pause mid-row. Overflow
     // offsets stay valid because only the fixed-width part moves within the page.
     void FilterProbePage(TPackResult& page, TProbeSpiller<Settings>* spiller = nullptr) {
-        if (spiller && spiller->CanSpill() && TlsAllocState->IsMemoryYellowZoneEnabled()) {
+        if (spiller && TlsAllocState->IsMemoryYellowZoneEnabled()) {
             auto largest = std::ranges::max_element(Filters_, {}, &TFilter::ProbeBytes);
             if (largest->ProbeKeys) {
                 DeferProbe(*spiller, static_cast<int>(largest - Filters_.begin()));
@@ -558,20 +560,18 @@ template <TSpillerSettings Settings> class TAnyRows {
         if (!InsertKey(filter.Keys, *filter.ProbeKeys, row)) {
             return false;
         }
-        if (spiller && spiller->CanSpill()) {
-            if (!TryGrow(*filter.Keys, [] { return TlsAllocState->IsMemoryYellowZoneEnabled(); })) {
-                // The new key has no stored row yet. Replay it with its payload.
-                DeferProbe(*spiller, index);
-                spiller->AddRow({.Val = row, .Side = ESide::Probe, .BucketIndex = index});
-                return false;
-            }
-        } else {
+        if (!spiller) {
             filter.Keys->CheckGrow();
+        } else if (!TryGrow(*filter.Keys)) {
+            // The new key has no stored row yet. Replay it with its payload.
+            DeferProbe(*spiller, index);
+            spiller->AddRow({.Val = row, .Side = ESide::Probe, .BucketIndex = index});
+            return false;
         }
         filter.ProbeKeys->BuildingPage.AppendTuple(row, KeyLayout_.Get());
         if (filter.ProbeKeys->template DetatchBuildingPageIfLimitReached<Settings.BucketSizeBytes>()) {
             filter.PageBytes += filter.ProbeKeys->InMemoryPages().back().AllocatedBytes();
-            if (spiller && spiller->CanSpill() && TlsAllocState->IsMemoryYellowZoneEnabled()) {
+            if (spiller && TlsAllocState->IsMemoryYellowZoneEnabled()) {
                 DeferProbe(*spiller, index);
             }
         }
@@ -592,7 +592,7 @@ template <TSpillerSettings Settings> class TAnyRows {
         return KeyLayout_ ? KeyLayout_.Get() : Layout_;
     }
 
-    void AddRow(TBucketsSpiller<Settings>& input, TSingleTuple row, std::predicate auto lowMemory) {
+    void AddRow(TBucketsSpiller<Settings>& input, TSingleTuple row, bool canSpill) {
         const int index = Settings.BucketIndex(row);
         TBucket& bucket = input.GetBuckets()[index];
         auto& keys = Filters_[index].Keys;
@@ -600,9 +600,9 @@ template <TSpillerSettings Settings> class TAnyRows {
             if (!InsertKey(keys, bucket, row)) {
                 return;
             }
-            if (!input.CanSpill()) {
+            if (!canSpill) {
                 keys->CheckGrow();
-            } else if (!TryGrow(*keys, lowMemory)) {
+            } else if (!TryGrow(*keys)) {
                 keys.reset();
                 bucket.SpilledPages.emplace();
             }
@@ -633,14 +633,14 @@ template <TSpillerSettings Settings> class TAnyRows {
         return {page.PackedTuples.data() + ref.Row * StoredLayout()->TotalRowSize, page.Overflow.data()};
     }
 
-    static bool TryGrow(TKeys& keys, std::predicate auto lowMemory) {
+    static bool TryGrow(TKeys& keys) {
         const ui64 capacity = keys.GetCapacity();
         if (!RHHashTableNeedsGrow(keys.GetSize(), capacity)) {
             return true;
         }
         const ui64 bytes = capacity * CalculateRHHashTableGrowFactor(capacity) * TKeys::GetCellSize();
         const ui64 limit = TlsAllocState->GetLimit();
-        if (lowMemory() || (limit != 0 && TlsAllocState->GetAllocated() + bytes > limit)) {
+        if (TlsAllocState->IsMemoryYellowZoneEnabled() || (limit != 0 && TlsAllocState->GetAllocated() + bytes > limit)) {
             return false;
         }
         try {
@@ -930,14 +930,14 @@ template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class 
         }
     }
 
-    FetchResult<TPackResult> FetchBuild(FetchingBuild& state, std::predicate auto lowMemory) {
+    FetchResult<TPackResult> FetchBuild(FetchingBuild& state) {
         if (!Any_.Build) {
             return state.Build.FetchRow();
         }
         if (!AnyRows_) {
             AnyRows_.emplace(Layouts_.Build);
         }
-        if (!AnyRows_->Partition(state.Build, state.Spiller, lowMemory)) {
+        if (!AnyRows_->Partition(state.Build, state.Spiller, !!Spiller_)) {
             return Yield{};
         }
         AnyRows_.reset();
@@ -969,6 +969,11 @@ template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class 
 
     void StartProbeReplay(PairAndMetadata& pair, TTable&& table) {
         pair.Table = TTableAndSomeData{.Table = std::move(table), .Futures = {}};
+        if constexpr (TracksProbeMatches() && !IsGrid) {
+            // ANY probe rows are spilled before lookup, so they have no saved match bits.
+            MKQL_ENSURE(pair.Buckets.ProbeMatchKeys.size() == (Any_.Probe ? 0 : pair.Buckets.Probe.size()),
+                        "probe pages and match keys are out of sync");
+        }
         if (Any_.Probe) {
             // The probe loop consumes page keys from the back.
             std::ranges::reverse(pair.Buckets.Probe);
@@ -1089,7 +1094,7 @@ template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class 
         } else if (auto* s = std::get_if<FetchingBuild>(&State_)) {
             FetchingBuild& state = *s;
             if (!state.Pack.has_value()) {
-                FetchResult<TPackResult> var = FetchBuild(state, notEnoughMemory);
+                FetchResult<TPackResult> var = FetchBuild(state);
                 NYql::NUdf::EFetchStatus status = AsStatus(var);
                 if (status == NYql::NUdf::EFetchStatus::Yield) {
                     return EFetchResult::Yield;
@@ -1176,7 +1181,7 @@ template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class 
                 } else if (status == NYql::NUdf::EFetchStatus::Ok) {
                     state.FetchedPack = std::move(GetPayload(var));
                     if (AnyRows_) {
-                        AnyRows_->FilterProbePage(*state.FetchedPack, &state.Spiller);
+                        AnyRows_->FilterProbePage(*state.FetchedPack, Spiller_ ? &state.Spiller : nullptr);
                     }
                     PrepareRows(*state.FetchedPack, ESide::Probe);
                 } else {
@@ -1368,10 +1373,6 @@ template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class 
             } else {
                 TMKQLVector<ISpiller::TKey>& currentProbe = state.SelectedPair->Buckets.Probe;
                 TMKQLVector<ISpiller::TKey>& currentMatchKeys = state.SelectedPair->Buckets.ProbeMatchKeys;
-                if constexpr (TracksProbeMatches() && !IsGrid) {
-                    MKQL_ENSURE(Any_.Probe ? currentMatchKeys.empty() : currentProbe.size() == currentMatchKeys.size(),
-                                "probe pages and match keys are out of sync");
-                }
                 if (auto* tdata = std::get_if<TFutureTableData>(&state.SelectedPair->Table)) {
                     if (tdata->All.IsReady()) {
                         TMKQLVector<TPackResult> vec;
@@ -1400,8 +1401,6 @@ template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class 
                 } else {
                     auto* table = std::get_if<TTableAndSomeData>(&state.SelectedPair->Table);
                     MKQL_ENSURE(table, "sanity check");
-                    // Deferred ANY rows have not been looked up yet.
-                    const bool readMatchBits = TracksProbeMatches() && !Any_.Probe;
                     const bool keepProbeBlobs = IsGrid && !state.SelectedPair->IsLastPair;
                     const bool lastProbePass = !IsGrid || state.SelectedPair->IsLastPair;
                     constexpr int MinFuturesInBuffer = 10;
@@ -1429,7 +1428,7 @@ template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class 
                     };
                     while (table->Futures.size() < MinFuturesInBuffer && probePagesLeft() != 0) {
                         ISpiller::TKey key;
-                        ISpiller::TKey matchKey = 0;
+                        std::optional<ISpiller::TKey> matchKey;
                         if constexpr (IsGrid) {
                             const size_t pageIndex = --state.SelectedPair->GridProbeCursor;
                             key = state.GridProbeKeys[pageIndex];
@@ -1439,13 +1438,15 @@ template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class 
                             }
                         } else {
                             key = *GetBackOrNull(currentProbe);
-                            if (readMatchBits) {
-                                matchKey = *GetBackOrNull(currentMatchKeys);
+                            if constexpr (TracksProbeMatches()) {
+                                matchKey = GetBackOrNull(currentMatchKeys);
                             }
                         }
                         table->Futures.push_back(keepProbeBlobs ? Spiller_->Get(key) : Spiller_->Extract(key));
-                        if (readMatchBits) {
-                            table->FutureMatchBits.push_back(Spiller_->Extract(matchKey));
+                        if constexpr (TracksProbeMatches()) {
+                            if (matchKey) {
+                                table->FutureMatchBits.push_back(Spiller_->Extract(*matchKey));
+                            }
                         }
                     }
                     if (table->CurrentProbePack.has_value()) {
@@ -1519,8 +1520,14 @@ template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class 
                         ReleaseMarkGroups();
                         state.SelectedPair = std::nullopt;
                     } else {
-                        const bool matchBitsReady = !readMatchBits ||
-                            (!table->FutureMatchBits.empty() && table->FutureMatchBits.front().IsReady());
+                        const bool matchBitsReady = [&]() {
+                            if constexpr (TracksProbeMatches()) {
+                                return table->FutureMatchBits.empty() ? Any_.Probe
+                                                                     : table->FutureMatchBits.front().IsReady();
+                            } else {
+                                return true;
+                            }
+                        }();
                         if (table->Futures.front().IsReady() && matchBitsReady) {
                             auto& keyPages = state.SelectedPair->Buckets.ProbeKeyPages;
                             if (keyPages) {
@@ -1536,8 +1543,10 @@ template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class 
                                     table->CurrentProbePack.reset();
                                     return EFetchResult::One;
                                 }
-                            }
-                            if (readMatchBits) {
+                                if constexpr (TracksProbeMatches()) {
+                                    table->CurrentMatchBits.Reserve(table->CurrentProbePack->NTuples);
+                                }
+                            } else if constexpr (TracksProbeMatches()) {
                                 std::optional<NYql::TChunkedBuffer> buffer =
                                     ExtractReadyFuture(std::move(*GetFrontOrNull(table->FutureMatchBits)));
                                 MKQL_ENSURE(buffer, "missing queued probe page match state");
@@ -1545,8 +1554,6 @@ template <typename Source, TSpillerSettings Settings, TPhysicalJoin Join> class 
                                 MKQL_ENSURE(table->CurrentMatchBits.Size() >=
                                                 static_cast<size_t>(table->CurrentProbePack->NTuples),
                                             "probe page and match bitmap sizes differ");
-                            } else if (TracksProbeMatches()) {
-                                table->CurrentMatchBits.Reserve(table->CurrentProbePack->NTuples);
                             }
                             table->ProbeResumeIndex = 0;
                         } else {

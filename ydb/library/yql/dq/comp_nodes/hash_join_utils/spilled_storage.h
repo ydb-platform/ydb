@@ -128,10 +128,6 @@ template <TSpillerSettings Settings> class TBucketsSpiller {
         , Assign_(assign)
     {}
 
-    bool CanSpill() const {
-        return !!Spiller_;
-    }
-
     bool IsBucketSpilled(int index) const {
         return Buckets_[index].IsSpilled();
     }
@@ -274,10 +270,6 @@ template <TSpillerSettings Settings> class TProbeSpiller {
             }
         }
         return ESpillResult::FinishedSpilling;
-    }
-
-    bool CanSpill() const {
-        return !!Spiller_;
     }
 
     bool IsProbeDeferred(int index) const {

@@ -73,11 +73,13 @@ def _check_audit(cluster):
 
 def test_monitoring_clear_ticket_cache(ticket_parser_cluster):
     node = ticket_parser_cluster.nodes[1]
-    url = f'http://{node.host}:{node.mon_port}/actors/ticket_parser'
+    base_url = f'http://{node.host}:{node.mon_port}'
+    ticket_parser_path = '/actors/ticket_parser'
 
-    def request(user, status=200, method='GET', **kwargs):
+    def request(user, status=200, method='GET', path=ticket_parser_path, **kwargs):
         response = requests.request(
-            method, url, headers={'Authorization': f'Builtin {user}'}, allow_redirects=False, timeout=10, **kwargs
+            method, base_url + path, headers={'Authorization': f'Builtin {user}'},
+            allow_redirects=False, timeout=10, **kwargs
         )
         assert response.status_code == status, response.text
         return response
@@ -118,10 +120,11 @@ def test_monitoring_clear_ticket_cache(ticket_parser_cluster):
     request('user@system', 403)
     assert cache_misses() == misses
 
-    response = request(ADMIN, 303, 'POST', data=CLEAR_CACHE)
-    assert response.headers['Location'] == 'ticket_parser'
-    assert _cache_stats(request(ADMIN).text) == before
-    request(ADMIN, 303, 'POST', data=CLEAR_CACHE)
+    for path in (f'/node/{node.node_id}{ticket_parser_path}', ticket_parser_path):
+        response = request(ADMIN, 303, 'POST', path=path, data=CLEAR_CACHE)
+        assert response.headers['Location'] == path
+        assert _cache_stats(request(ADMIN, path=response.headers['Location']).text) == before
+
     request(VIEWER)
     assert cache_misses() == misses
 

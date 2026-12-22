@@ -1826,7 +1826,7 @@ private:
             YDB_LOG_INFO_COMP(NKikimrServices::TICKET_PARSER, "Ticket cache clear requested",
                 {"remoteAddress", request.GetRemoteAddr()},
                 {"removed", removed});
-            Send(ev->Sender, new NMon::TEvHttpInfoRes("HTTP/1.1 303 See Other\r\nLocation: ticket_parser\r\n\r\n",
+            Send(ev->Sender, new NMon::TEvHttpInfoRes("HTTP/1.1 303 See Other\r\nLocation: /actors/ticket_parser\r\n\r\n",
                 0, NMon::TEvHttpInfoRes::Custom));
             return;
         }

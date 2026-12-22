@@ -90,7 +90,11 @@ public:
     void UseLocalTable(const TString& database) {
         DatabaseOverride = database;
         LegacyKeySelectEnabled = false;
-        SetQueries(LocalSourceIdMetaTablePath);
+        // T0 and T1 use the same topic identity but different hash algorithms.
+        TableGeneration = ESourceIdTableGeneration::PartitionMapping;
+        EncodedSourceId = NSourceIdEncoding::EncodeSrcId(
+            TopicId ? TopicKey : TopicHashName, EncodedSourceId.OriginalSourceId, TableGeneration);
+        SetQueries(LocalPartitionMappingTablePath);
     }
 
     void ImportRow(const TTableHelper& source) {

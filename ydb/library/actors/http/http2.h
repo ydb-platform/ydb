@@ -37,6 +37,16 @@ struct TStream {
     // Flow control
     int32_t SendWindowSize = DEFAULT_INITIAL_WINDOW_SIZE;
     int32_t RecvWindowSize = DEFAULT_INITIAL_WINDOW_SIZE;
+
+    bool TryAdjustSendWindow(int32_t delta) {
+        // A reduction of INITIAL_WINDOW_SIZE may leave a negative window (RFC 7540, 6.9.2).
+        int64_t newSize = static_cast<int64_t>(SendWindowSize) + delta;
+        if (newSize < INT32_MIN || newSize > MAX_WINDOW_SIZE) {
+            return false;
+        }
+        SendWindowSize = static_cast<int32_t>(newSize);
+        return true;
+    }
 };
 
 // Callback interface for session events

@@ -386,6 +386,7 @@ public:
     bool SimpleColumns = true;
     bool CoalesceJoinKeysOnQualifiedAll = false;
     bool PragmaDirectRead = false;
+    bool StrictSqlPragmaArgsValidation = false;
     bool PragmaYsonFast = true;
     bool PragmaYsonAutoConvert = false;
     bool PragmaYsonStrict = true;

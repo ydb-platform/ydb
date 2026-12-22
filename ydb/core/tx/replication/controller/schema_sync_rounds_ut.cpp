@@ -133,6 +133,10 @@ bool HasTargetIssue(const NKikimrReplication::TEvDescribeReplicationResult& desc
     return false;
 }
 
+bool IsNotReplicated(const NKikimrReplication::TEvDescribeReplicationResult& desc, const TString& srcPath) {
+    return AnyOf(desc.GetSchemaSync().GetNotReplicatedObjects(), [&](const auto& entry) { return entry.GetSrcPath() == srcPath; });
+}
+
 THashSet<ui64> TargetIds(const NKikimrReplication::TEvDescribeReplicationResult& desc) {
     THashSet<ui64> ids;
     for (const auto& target : desc.GetTargets()) {
@@ -416,8 +420,8 @@ Y_UNIT_TEST_SUITE(SchemaSyncRounds) {
         const auto desc = env.WaitRound();
         UNIT_ASSERT_VALUES_EQUAL(desc.GetSchemaSync().GetObjectCount(), 1);
         bool topicReported = false;
-        for (const auto& path : desc.GetSchemaSync().GetNotReplicated()) {
-            topicReported |= path.EndsWith("/topic");
+        for (const auto& entry : desc.GetSchemaSync().GetNotReplicatedObjects()) {
+            topicReported |= entry.GetSrcPath().EndsWith("/topic");
         }
         UNIT_ASSERT_C(topicReported, desc.ShortDebugString());
     }
@@ -648,7 +652,7 @@ Y_UNIT_TEST_SUITE(SchemaSyncRounds) {
         UNIT_ASSERT_VALUES_EQUAL_C(desc.GetSchemaSync().GetObjectCount(), 1, desc.ShortDebugString());
         UNIT_ASSERT_VALUES_EQUAL_C(desc.GetSchemaSync().ObjectsSize(), 0, desc.ShortDebugString()); // all active
         UNIT_ASSERT_C(TargetIds(desc) == legacy, desc.ShortDebugString());
-        UNIT_ASSERT_C(IsIn(desc.GetSchemaSync().GetNotReplicated(), "/Root/src/t1/by_async"), desc.ShortDebugString());
+        UNIT_ASSERT_C(IsNotReplicated(desc, "/Root/src/t1/by_async"), desc.ShortDebugString());
 
         env.ExecData(env.Source, R"(UPSERT INTO `/Root/src/t1` (key, value) VALUES (2u, "b"u);)");
         env.WaitFor([&] {
@@ -685,7 +689,8 @@ Y_UNIT_TEST_SUITE(SchemaSyncRounds) {
     // The source was re-created while the old controller ran: the legacy target's changefeed is gone.
     // Without a persisted capability the stream probe would fail on the missing feed before adoption,
     // which the failed destination describe of the first walk defers past that walk.
-    Y_UNIT_TEST_TWIN(LegacyTargetOfRecreatedSourceIsDetached, UnknownCapability) {
+    // DONE while the describe still fails keeps the unadopted row listed: the legacy target follows the old table.
+    Y_UNIT_TEST_QUAD(LegacyTargetOfRecreatedSourceIsDetached, UnknownCapability, DoneWhileDeferred) {
         TSchemaSyncEnv env(false, LegacyFlags(), {CreateT1});
         env.ExecData(env.Source, R"(UPSERT INTO `/Root/src/t1` (key, value) VALUES (1u, "old"u);)");
         env.WaitFor([&] { return env.Read(env.Destination, "/Root/dst/t1") == R"([[[1u];["old"]]])"; }, "legacy replication");
@@ -698,9 +703,33 @@ Y_UNIT_TEST_SUITE(SchemaSyncRounds) {
             env.Exec(env.Source, CreateT1);
             env.ExecData(env.Source, R"(UPSERT INTO `/Root/src/t1` (key, value) VALUES (2u, "new"u);)");
         }, UnknownCapability ? "(UpdateRow 'SrcStreams s '('('SchemaChanges (Null))))" : "");
+        if (DoneWhileDeferred) {
+            // A confirmed scan: nothing else keeps the row listed at DONE.
+            env.LocalQuery(Sprintf(R"((
+                (let t '('('ReplicationId (Uint64 '%lu)) '('Id (Uint64 '%lu))))
+                (return (AsList (UpdateRow 'Targets t '('('InitialSyncDone (Bool 'true))))))
+            ))", env.GetReplicationId(), *legacy.begin()));
+        }
         auto gate = GateDestinationDescribe(env, "/Root/dst/t1");
-        gate.Fail->store(1);
+        gate.Fail->store(DoneWhileDeferred ? Max<ui32>() : 1);
         env.RebootController();
+
+        if (DoneWhileDeferred) {
+            env.WaitFor([&] {
+                const auto d = env.Describe();
+                return d.GetState().HasError() || (d.GetSchemaSync().GetInitialRoundDone() && d.GetSchemaSync().ObjectsSize() == 1);
+            }, "deferred adoption");
+            env.Exec(env.Destination, TStringBuilder() << "ALTER ASYNC REPLICATION `" << TSchemaSyncEnv::ReplicationPath
+                << "` SET (STATE = 'DONE', FAILOVER_MODE = 'FORCE');");
+            env.WaitFor([&] { return env.Describe().GetState().HasDone(); }, "done");
+            const auto d = env.Describe();
+            UNIT_ASSERT_VALUES_EQUAL_C(d.GetSchemaSync().ObjectsSize(), 1, d.ShortDebugString());
+            const auto& object = d.GetSchemaSync().GetObjects(0);
+            UNIT_ASSERT_C(!object.HasTargetId(), d.ShortDebugString());
+            UNIT_ASSERT_STRING_CONTAINS_C(object.GetIssue(), "DONE before its legacy target was adopted", d.ShortDebugString());
+            UNIT_ASSERT_VALUES_EQUAL(env.Read(env.Destination, "/Root/dst/t1"), R"([[[1u];["old"]]])");
+            return;
+        }
 
         // The stale target leaves; the kept unmarked destination blocks the new table's join.
         NKikimrReplication::TEvDescribeReplicationResult desc;
@@ -758,7 +787,8 @@ Y_UNIT_TEST_SUITE(SchemaSyncRounds) {
 
     // Adoption deferred by a source index build: Describe names the index.
     // Paused, so the legacy worker does not fail on the sync index add in ROW mode; the initial walk still runs.
-    Y_UNIT_TEST(LegacyAdoptionShowsBuildingIndex) {
+    // At DONE the deferred row is not listed as unjoined: its legacy target replicates the table.
+    Y_UNIT_TEST_TWIN(LegacyAdoptionShowsBuildingIndex, DoneWhileDeferred) {
         using namespace NResourceBroker;
         TSchemaSyncEnv env(false, LegacyFlags(), {CreateT1});
         env.WaitFor([&] { return env.Describe().TargetsSize() == 1 && DstExists(env, "/Root/dst/t1"); }, "legacy target");
@@ -797,6 +827,16 @@ Y_UNIT_TEST_SUITE(SchemaSyncRounds) {
         const TString issue = desc.GetSchemaSync().GetObjects(0).GetIssue();
         UNIT_ASSERT_STRING_CONTAINS_C(issue, "by_value", desc.ShortDebugString());
         UNIT_ASSERT(!build.HasValue());
+
+        if (DoneWhileDeferred) {
+            env.Exec(env.Destination, TStringBuilder() << "ALTER ASYNC REPLICATION `" << TSchemaSyncEnv::ReplicationPath
+                << "` SET (STATE = 'DONE', FAILOVER_MODE = 'FORCE');");
+            env.WaitFor([&] { return env.Describe().GetState().HasDone(); }, "done");
+            desc = env.Describe();
+            for (const auto& object : desc.GetSchemaSync().GetObjects()) {
+                UNIT_ASSERT_C(!TStringBuf(object.GetIssue()).Contains("DONE before the object joined"), desc.ShortDebugString());
+            }
+        }
 
         source.Send(new IEventHandle(MakeResourceBrokerID(), edge, new TEvResourceBroker::TEvFinishTask(hold)));
         const auto built = build.GetValueSync();
@@ -936,7 +976,7 @@ Y_UNIT_TEST_SUITE(SchemaSyncRounds) {
         const auto desc = env.Describe();
         UNIT_ASSERT_C(!desc.GetState().HasError(), desc.ShortDebugString());
         UNIT_ASSERT_VALUES_EQUAL_C(desc.GetSchemaSync().ObjectsSize(), 0, desc.ShortDebugString());
-        UNIT_ASSERT_VALUES_EQUAL_C(IsIn(desc.GetSchemaSync().GetNotReplicated(), "/Root/src/t1/by_async"), !IndexReplicatedBefore,
+        UNIT_ASSERT_VALUES_EQUAL_C(IsNotReplicated(desc, "/Root/src/t1/by_async"), !IndexReplicatedBefore,
             desc.ShortDebugString());
     }
 
@@ -1021,6 +1061,50 @@ Y_UNIT_TEST_SUITE(SchemaSyncRounds) {
         UNIT_ASSERT_VALUES_EQUAL(env.Destination.GetPathId(DstTopic), dstId);
         env.WriteTopic(env.Source, SrcTopic, {"b"});
         env.WaitFor([&] { return DstEndOffset(env) == 2u; }, "mirror still running");
+    }
+
+    // A source topic re-created during a paused upgrade that the walk cannot describe: listed as not replicated.
+    // DONE before adoption keeps it listed: the unadopted legacy mirror may hold the old topic's data only.
+    Y_UNIT_TEST(UndescribedRecreatedLegacyTopicStaysListedAtDone) {
+        TSchemaSyncEnv env(false, LegacyTopicFlags(), {"CREATE TOPIC `/Root/src/topic`;"}, "/Root/src", {}, "[::1]");
+        env.WriteTopic(env.Source, SrcTopic, {"a"});
+        env.WaitFor([&] { return DstEndOffset(env) == 1u; }, "legacy mirror");
+        const auto legacy = TargetIds(env.Describe());
+
+        NKikimrSchemeOp::TReplicationDescription pause;
+        pause.MutableState()->MutablePaused();
+        UNIT_ASSERT_VALUES_EQUAL(env.AlterReplication(pause), NKikimrScheme::StatusAccepted);
+        env.WaitFor([&] { return env.Describe().GetState().HasPaused(); }, "paused");
+        env.Exec(env.Source, "DROP TOPIC `/Root/src/topic`;");
+        env.Exec(env.Source, "CREATE TOPIC `/Root/src/topic`;");
+
+        auto closed = std::make_shared<std::atomic<bool>>(true);
+        auto failed = std::make_shared<std::atomic<ui32>>(0);
+        auto& source = env.Source.GetRuntime();
+        source.RegisterService(MakeSchemeCacheID(), source.Register(new TSourceDescribeGate(
+            source.GetLocalServiceId(MakeSchemeCacheID()), SrcTopic, closed, failed)));
+        // Paused: only the initial round runs.
+        SetControllerSchemaSync(env, true, 0, true);
+        env.RebootController();
+        NKikimrReplication::TEvDescribeReplicationResult desc;
+        env.WaitFor([&] {
+            desc = env.Describe();
+            return desc.GetSchemaSync().GetInitialRoundDone();
+        }, "initial round");
+        UNIT_ASSERT_GT(failed->load(), 0);
+        UNIT_ASSERT_C(IsNotReplicated(desc, SrcTopic), desc.ShortDebugString());
+        UNIT_ASSERT_C(TargetIds(desc) == legacy, desc.ShortDebugString());
+        UNIT_ASSERT_VALUES_EQUAL_C(desc.GetSchemaSync().ObjectsSize(), 0, desc.ShortDebugString());
+
+        env.Exec(env.Destination, TStringBuilder() << "ALTER ASYNC REPLICATION `" << TSchemaSyncEnv::ReplicationPath
+            << "` SET (STATE = 'DONE', FAILOVER_MODE = 'FORCE');");
+        env.WaitFor([&] { return env.Describe().GetState().HasDone(); }, "done");
+        desc = env.Describe();
+        UNIT_ASSERT_VALUES_EQUAL_C(desc.GetSchemaSync().ObjectsSize(), 1, desc.ShortDebugString());
+        const auto& object = desc.GetSchemaSync().GetObjects(0);
+        UNIT_ASSERT_VALUES_EQUAL_C(object.GetSrcPath(), SrcTopic, desc.ShortDebugString());
+        UNIT_ASSERT_STRING_CONTAINS_C(object.GetIssue(), "DONE before its legacy target was adopted", desc.ShortDebugString());
+        UNIT_ASSERT_STRING_CONTAINS_C(object.GetIssue(), "Cannot describe topic", desc.ShortDebugString());
     }
 
     // A source split before the first walk: the legacy mirror is adopted and PQ keeps replaying splits.

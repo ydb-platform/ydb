@@ -69,7 +69,7 @@ namespace NKikimr {
 
         // update log cutter
         if (ScrubEntrypointLsn) {
-            Send(ScrubCtx->LogCutterId, new TEvVDiskCutLog(TEvVDiskCutLog::Scrub, ScrubEntrypointLsn));
+            Send(ScrubCtx->LogCutterId, NActors::NewEvent<TEvVDiskCutLog>(TEvVDiskCutLog::Scrub, ScrubEntrypointLsn));
         }
 
         BlobRecoveryActorId = Register(CreateBlobRecoveryActor(VCtx, Info, Counters));
@@ -80,9 +80,9 @@ namespace NKikimr {
                 const TInstant end = start + TDuration::Seconds(30);
                 do {
                     Quantum();
-                    Send(ScrubCtx->SkeletonId, new TEvReportScrubStatus(!UnreadableBlobs.empty()));
+                    Send(ScrubCtx->SkeletonId, NActors::NewEvent<TEvReportScrubStatus>(!UnreadableBlobs.empty()));
                 } while (State && TActorCoroImpl::Now() < end);
-                Send(ScrubCtx->SkeletonId, new TEvReportScrubStatus(!UnreadableBlobs.empty()));
+                Send(ScrubCtx->SkeletonId, NActors::NewEvent<TEvReportScrubStatus>(!UnreadableBlobs.empty()));
                 CommitStateUpdate();
             }
         } catch (const TExDie&) {
@@ -94,7 +94,7 @@ namespace NKikimr {
             YDB_LOG_DEBUG_CTX(GetActorContext(), VDISKP(LogPrefix, "caught TExPoison"),
                 {"marker", "VDS25"});
         }
-        Send(new IEventHandle(TEvents::TSystem::Poison, 0, std::exchange(BlobRecoveryActorId, {}), {}, nullptr, 0));
+        Send(IEventHandle::Create(TEvents::TSystem::Poison, 0, std::exchange(BlobRecoveryActorId, {}), {}, nullptr, 0));
     }
 
     void TScrubCoroImpl::RequestState() {
@@ -182,7 +182,7 @@ namespace NKikimr {
             TScrubAwaitQueue::iterator it;
             for (it = ScrubAwaitQueue.begin(); it != ScrubAwaitQueue.end() && it->first < ScrubIterationCounter; ++it) {
                 const auto& [actorId, cookie] = it->second;
-                Send(actorId, new TEvScrubNotify(Checkpoints, Success && UnreadableBlobs.empty()), 0, cookie);
+                Send(actorId, NActors::NewEvent<TEvScrubNotify>(Checkpoints, Success && UnreadableBlobs.empty()), 0, cookie);
             }
             ScrubAwaitQueue.erase(ScrubAwaitQueue.begin(), it);
         }
@@ -238,7 +238,7 @@ namespace NKikimr {
         ScrubEntrypointLsn = seg.Point();
         NPDisk::TCommitRecord cr;
         cr.IsStartingPoint = true;
-        Send(ScrubCtx->LoggerId, new NPDisk::TEvLog(ScrubCtx->PDiskCtx->Dsk->Owner, ScrubCtx->PDiskCtx->Dsk->OwnerRound,
+        Send(ScrubCtx->LoggerId, NActors::NewEvent<NPDisk::TEvLog>(ScrubCtx->PDiskCtx->Dsk->Owner, ScrubCtx->PDiskCtx->Dsk->OwnerRound,
             TLogSignature::SignatureScrub, cr, data, seg, nullptr, TWriteSource::ScrubCommit,
             NPDisk::TEvLog::TCallback()));
     }
@@ -246,7 +246,7 @@ namespace NKikimr {
     void TScrubCoroImpl::Handle(NPDisk::TEvLogResult::TPtr ev) {
         if (ev->Get()->Status == NKikimrProto::OK) {
             auto& lastItem = ev->Get()->Results.back();
-            Send(ScrubCtx->LogCutterId, new TEvVDiskCutLog(TEvVDiskCutLog::Scrub, lastItem.Lsn));
+            Send(ScrubCtx->LogCutterId, NActors::NewEvent<TEvVDiskCutLog>(TEvVDiskCutLog::Scrub, lastItem.Lsn));
         }
     }
 
@@ -272,7 +272,7 @@ namespace NKikimr {
     }
 
     void TScrubCoroImpl::CheckIntegrity(const TLogoBlobID& blobId, bool isHuge) {
-        auto ev = std::make_unique<TEvBlobStorage::TEvCheckIntegrity>(blobId, TInstant::Max(),
+        auto ev = NActors::MakeEventUnique<TEvBlobStorage::TEvCheckIntegrity>(blobId, TInstant::Max(),
                 NKikimrBlobStorage::EGetHandleClass::LowRead,
                 /*singleLine*/ true, /*omitDataInfoUnlessError*/ true);
         if (IsBridgePart) {

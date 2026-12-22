@@ -73,7 +73,7 @@ public:
                 {
                     PersistSchemaObject(db, rid, *object);
                 }
-                Self->SaveNotReplicatedIndexes(db, rid, *target, Ev->Get()->NotReplicatedIndexes, ctx);
+                Self->SaveNotReplicatedIndexes(db, rid, *target, SrcPaths(Ev->Get()->NotReplicatedIndexes), ctx);
             }
             if (target->GetKind() == TReplication::ETargetKind::Topic) {
                 // Topics always go through ALTER after creation.

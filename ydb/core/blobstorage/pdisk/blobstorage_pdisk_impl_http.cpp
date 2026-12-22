@@ -582,7 +582,7 @@ void TPDisk::OutputHtmlChunkLockUnlockInfo(TStringStream &str) {
 }
 
 void TPDisk::HttpInfo(THttpInfo &httpInfo) {
-    TEvHttpInfoResult *reportResult = new TEvHttpInfoResult(httpInfo.EndCustomer);
+    TEvHttpInfoResult *reportResult = NActors::NewEvent<TEvHttpInfoResult>(httpInfo.EndCustomer);
     if (httpInfo.DoGetSchedule) {
         TStringStream out;
         out << "HTTP/1.1 200 Ok\r\n"
@@ -591,7 +591,7 @@ void TPDisk::HttpInfo(THttpInfo &httpInfo) {
             << "Connection: Close\r\n\r\n";
         TGuard<TMutex> guard(StateMutex);
         ForsetiScheduler.OutputLog(out);
-        reportResult->HttpInfoRes = new NMon::TEvHttpInfoRes(out.Str(), 0, NMon::IEvHttpInfoRes::EContentType::Custom);
+        reportResult->HttpInfoRes = NActors::NewEvent<NMon::TEvHttpInfoRes>(out.Str(), 0, NMon::IEvHttpInfoRes::EContentType::Custom);
         PCtx->ActorSystem->Send(httpInfo.Sender, reportResult);
     } else {
         TStringStream str = httpInfo.OutputString;
@@ -646,7 +646,7 @@ void TPDisk::HttpInfo(THttpInfo &httpInfo) {
             } // Chunks
 
         }
-        reportResult->HttpInfoRes = new NMon::TEvHttpInfoRes(str.Str());
+        reportResult->HttpInfoRes = NActors::NewEvent<NMon::TEvHttpInfoRes>(str.Str());
         PCtx->ActorSystem->Send(httpInfo.Sender, reportResult);
     }
 }

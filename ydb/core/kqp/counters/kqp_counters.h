@@ -388,6 +388,16 @@ public:
     ::NMonitoring::TDynamicCounters::TCounterPtr DataShardTxReplySizeExceededError;
 
     // Compile service
+    struct TPeepholeCacheCounters {
+        using TCounterPtr = ::NMonitoring::TDynamicCounters::TCounterPtr;
+        TCounterPtr Hits;
+        TCounterPtr Misses;
+        TCounterPtr Bytes;
+        TCounterPtr Entries;
+        TCounterPtr Evictions;
+        TCounterPtr RejectedTooLarge;
+    };
+    TPeepholeCacheCounters PeepholeCache;
     ::NMonitoring::TDynamicCounters::TCounterPtr CompileQueryCacheSize;
     ::NMonitoring::TDynamicCounters::TCounterPtr CompileQueryCacheBytes;
     ::NMonitoring::TDynamicCounters::TCounterPtr CompileQueryCacheEvicted;
@@ -476,6 +486,9 @@ public:
     ::NMonitoring::TDynamicCounters::TCounterPtr StreamLookupIteratorTotalQuotaBytesInFlight;
     ::NMonitoring::TDynamicCounters::TCounterPtr StreamLookupIteratorTotalQuotaBytesExceeded;
     ::NMonitoring::TDynamicCounters::TCounterPtr IteratorDeliveryProblems;
+    ::NMonitoring::TDynamicCounters::TCounterPtr VectorScoreRows;
+    ::NMonitoring::TDynamicCounters::TCounterPtr VectorScoreEmbeddingPayloadBytes;
+    ::NMonitoring::TDynamicCounters::TCounterPtr VectorScoreOmittedRows;
 
     // Lock counters
     ::NMonitoring::TDynamicCounters::TCounterPtr SentLocks;

@@ -1649,6 +1649,14 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
             {"select a, b from `/Root/t` where c > 3 order by a desc, b desc limit 2", "[[2;2];[1;2]]", true, false, true},
             {"select a, b from `/Root/t` order by a desc, b desc", "[[2;2];[2;1];[1;2];[1;1];[0;9]]", true, false, true},
             {"select a, b from `/Root/t` where a = 1 order by b desc limit 1", "[[1;2]]", true, true, true},
+            // Repeated keys keep the first direction and leave distinct tie-breakers in place.
+            {"select a, b from `/Root/t` order by c, c", "[[0;9];[2;1];[2;2];[1;2];[1;1]]", false, false},
+            {"select a, b from `/Root/t` order by b desc, b, a limit 3", "[[0;9];[1;2];[2;2]]", false, false},
+            {"select a, b from `/Root/t` order by a desc, b desc, a limit 2", "[[2;2];[2;1]]", true, true, true},
+            // Inlining can bind different aliases to the same column or aggregate result.
+            {"select a as x, a as y, b as z from `/Root/t` order by x, y desc, z limit 2", "[[0;0;9];[1;1;1]]", true, true},
+            {"select b, count(*) as x, count(*) as y from `/Root/t` group by b order by x, y desc, b limit 2",
+                "[[9;1u;1u];[1;2u;2u]]", false, false},
             // The sort stays for keys out of the key order, for a computed key and for keys in both directions.
             {"select a, b from `/Root/t` where c > 3 order by c limit 2", "[[2;2];[1;2]]", false, false},
             {"select a + b as s from `/Root/t` where c > 3 order by s limit 2", "[[2];[3]]", false, false},
@@ -1658,6 +1666,7 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         auto querySession = kikimr.GetQueryClient().GetSession().GetValueSync().GetSession();
         for (const auto& testCase : cases) {
             const TString query = "PRAGMA YqlSelect = 'force'; " + testCase.Query + ";";
+            const auto before = GetNewRBOCompileCounters(kikimr);
             auto explain = querySession.ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx(),
                 NYdb::NQuery::TExecuteQuerySettings().ExecMode(NQuery::EExecMode::Explain)).ExtractValueSync();
             UNIT_ASSERT_C(explain.IsSuccess(), query << ": " << explain.GetIssues().ToString());
@@ -1676,6 +1685,9 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
 
             auto result = querySession.ExecuteQuery(query, NYdb::NQuery::TTxControl::NoTx()).ExtractValueSync();
             UNIT_ASSERT_C(result.IsSuccess(), query << ": " << result.GetIssues().ToString());
+            const auto after = GetNewRBOCompileCounters(kikimr);
+            UNIT_ASSERT_C(after.first > before.first, query);
+            UNIT_ASSERT_VALUES_EQUAL_C(after.second, before.second, query);
             CompareYson(testCase.Expected, FormatResultSetYson(result.GetResultSet(0)));
         }
 
@@ -1733,6 +1745,7 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
             {"select a, b from `/Root/n` order by a desc, b desc limit 3", "[[[2];#];[[1];[2]];[[0];[1]]]"},
             {"select a, b from `/Root/n` order by a, b", "[[#;#];[#;[1]];[[0];#];[[0];[1]];[[1];[2]];[[2];#]]"},
             {"select a, b from `/Root/n` order by a, b limit 3", "[[#;#];[#;[1]];[[0];#]]"},
+            {"select a, b from `/Root/n` order by a, a desc, b limit 3", "[[#;#];[#;[1]];[[0];#]]"},
             // The second key column after a point of the first one, which can be NULL as well.
             {"select b from `/Root/n` where a = 0 order by b desc", "[[[1]];[#]]"},
             {"select b from `/Root/n` where a is null order by b desc", "[[[1]];[#]]"},
@@ -1899,6 +1912,7 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
         UNIT_ASSERT_C(rowsResult.IsSuccess(), rowsResult.GetIssues().ToString());
 
         for (const auto* index : {"ALTER TABLE `/Root/moves` ADD INDEX idx_doc_line GLOBAL UNIQUE ON (doc, line)",
+                                  "ALTER TABLE `/Root/moves` ADD INDEX idx_doc_payload GLOBAL ON (doc, payload)",
                                   "ALTER TABLE `/Root/moves` ADD INDEX idx_doc_line_async GLOBAL ASYNC ON (doc, line)"}) {
             schemeResult = session.ExecuteSchemeQuery(index).GetValueSync();
             UNIT_ASSERT_C(schemeResult.IsSuccess(), index << ": " << schemeResult.GetIssues().ToString());
@@ -1919,6 +1933,13 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
             {"select line, payload from `/Root/moves` where doc = 1 order by line desc limit 1", "[[[50];[\"p50\"]]]", true, true, 1},
             {"select line, payload from `/Root/moves` where doc = 1 order by line limit 2", "[[[1];[\"p1\"]];[[2];[\"p2\"]]]", true, false, 2},
             {"select line, payload from `/Root/moves` where doc = 2 order by line desc limit 2 offset 1", "[[[4];[\"p4\"]];[[3];[\"p3\"]]]", true, true, 3},
+            // Both indexes need a lookup. Only idx_doc_payload can stop in payload order before fetching line.
+            {"select line, payload from `/Root/moves` where doc = 1 order by payload limit 2",
+             R"([[[1];["p1"]];[[10];["p10"]]])", true, false, 2, "idx_doc_payload"},
+            {"select line, payload from `/Root/moves` where doc = 1 order by doc, payload limit 2",
+             R"([[[1];["p1"]];[[10];["p10"]]])", true, false, 2, "idx_doc_payload"},
+            {"select line, payload from `/Root/moves` where doc = 2 order by payload desc limit 2 offset 1",
+             R"([[[4];["p4"]];[[3];["p3"]]])", true, true, 3, "idx_doc_payload"},
             // The point range fixes doc wherever it occurs in ORDER BY.
             {"select line, payload from `/Root/moves` where doc = 1 order by doc, line limit 2", "[[[1];[\"p1\"]];[[2];[\"p2\"]]]", true, false, 2},
             {"select line, payload from `/Root/moves` view idx_doc_line where doc = 2 order by line desc, doc desc limit 2 offset 1",
@@ -1965,6 +1986,74 @@ Y_UNIT_TEST_SUITE(KqpRboYql) {
             }
             if (testCase.Bounded) {
                 AssertTableStats(result, indexTable, {.ExpectedReads = testCase.LookupRows});
+            }
+        }
+    }
+
+    Y_UNIT_TEST(TopSortIndexSelectionWithoutCbo) {
+        NKikimrConfig::TAppConfig appConfig;
+        auto* config = appConfig.MutableTableServiceConfig();
+        config->SetEnableNewRBO(true);
+        config->SetEnableFallbackToYqlOptimizer(false);
+        config->SetEnableFallbackOnRowTables(false);
+        config->SetDefaultCostBasedOptimizationLevel(0);
+        TKikimrRunner kikimr(TKikimrSettings(appConfig).SetWithSampleTables(false));
+        auto session = kikimr.GetTableClient().CreateSession().GetValueSync().GetSession();
+        auto created = session.ExecuteSchemeQuery(R"(
+            CREATE TABLE `/Root/t` (
+                doc Uint64, id Uint64, tag Uint64, line Uint64, flag Uint64, payload String,
+                PRIMARY KEY (doc, id),
+                INDEX a GLOBAL ON (tag) COVER (flag, line),
+                INDEX b GLOBAL ON (tag, line),
+                INDEX by_line GLOBAL ON (doc, line)
+            );
+        )").GetValueSync();
+        UNIT_ASSERT_C(created.IsSuccess(), created.GetIssues().ToString());
+        auto inserted = session.ExecuteDataQuery(R"(
+            UPSERT INTO `/Root/t` (doc, id, tag, line, flag, payload) VALUES
+                (1, 3, 1, 0, 0, "zero"), (1, NULL, 1, 1, 1, "one"), (1, 2, 1, 2, 1, "two");
+        )", TTxControl::BeginTx().CommitTx()).GetValueSync();
+        UNIT_ASSERT_C(inserted.IsSuccess(), inserted.GetIssues().ToString());
+
+        struct TCase {
+            TString Query;
+            TString Index;
+            TString Expected;
+            bool OrderedLookup = false;
+        };
+        const std::vector<TCase> cases = {
+            // Both indexes require a lookup. The ordered one wins even though only a stores flag.
+            // Reject line 0 before applying the limit and keep the row with a NULL primary key component.
+            {"select line, payload from t where tag = 1 and flag = 1 order by line limit 1", "b", R"([[[1u];["one"]]])", true},
+            // The main table has the same point prefix. Dropping doc prevents order from outranking coverage.
+            {"select line, payload from t where doc = 1 order by line limit 1", "", R"([[[0u];["zero"]]])"},
+            {"select line, payload from t where doc = 1 order by line limit 1 offset 2", "", R"([[[2u];["two"]]])"},
+            // Renaming a column or computing a new one changes the projection even if every input is live.
+            {"select doc as d, line, payload from t where doc = 1 order by line limit 1", "", R"([[[1u];[0u];["zero"]]])"},
+            {"select doc as d, line, payload from t where doc = 1 order by line limit 1 offset 2", "", R"([[[1u];[2u];["two"]]])"},
+            {"select doc, line, Length(payload) as len from t where doc = 1 order by line limit 1", "", "[[[1u];[0u];[4u]]]"},
+            // An unchanged projection can use the order even when doc is needed only for sorting.
+            {"select doc, line, payload from t where doc = 1 order by line limit 1", "by_line", R"([[[1u];[0u];["zero"]]])"},
+            {"select line, payload from t where doc = 1 order by line, doc limit 1", "by_line", R"([[[0u];["zero"]]])"},
+            {"select line from t where doc = 1 order by line limit 1", "by_line", "[[[0u]]]"},
+        };
+        auto client = kikimr.GetQueryClient();
+        for (const auto& test : cases) {
+            const TString query = "PRAGMA YqlSelect='force'; PRAGMA ydb.EnableOrderPreservingLookupJoin='true'; " + test.Query + ";";
+            auto result = client.ExecuteQuery(query, NQuery::TTxControl::NoTx(),
+                NQuery::TExecuteQuerySettings().StatsMode(NQuery::EStatsMode::Full)).ExtractValueSync();
+            UNIT_ASSERT_C(result.IsSuccess(), query << ": " << result.GetIssues().ToString());
+            CompareYson(test.Expected, FormatResultSetYson(result.GetResultSet(0)));
+            const TString ast{*result.GetStats()->GetAst()};
+            UNIT_ASSERT_VALUES_EQUAL_C(ast.Contains("LookupJoinRows"), test.OrderedLookup, query << ": " << ast);
+            if (test.OrderedLookup) {
+                UNIT_ASSERT_C(!ast.Contains("TopSort"), query << ": " << ast);
+            }
+            if (test.Index.empty()) {
+                UNIT_ASSERT_C(!ast.Contains("indexImplTable"), query << ": " << ast);
+                AssertTableStats(result, "/Root/t", {.ExpectedReads = 3});
+            } else {
+                UNIT_ASSERT_C(ast.Contains("/Root/t/" + test.Index + "/indexImplTable"), query << ": " << ast);
             }
         }
     }

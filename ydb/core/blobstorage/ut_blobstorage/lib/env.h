@@ -155,9 +155,9 @@ struct TEnvironmentSetup {
             const ui64 cookie = ++LastCookie;
 
             for (auto& id : Subscribers) {
-                auto update = MakeHolder<NConsole::TEvConsole::TEvConfigNotificationRequest>();
+                auto update = std::make_unique<NConsole::TEvConsole::TEvConfigNotificationRequest>();
                 update->Record.CopyFrom(ev->Get()->Record);
-                Send(id, update.Release(), IEventHandle::FlagTrackDelivery, cookie);
+                Send(id, std::move(update), IEventHandle::FlagTrackDelivery, cookie);
                 task->RepliesPending.insert(id);
                 const auto [it, inserted] = TasksPending.emplace(std::make_tuple(id, cookie), task);
                 Y_ABORT_UNLESS(inserted);
@@ -200,7 +200,7 @@ struct TEnvironmentSetup {
 
             const size_t numErased = Subscribers.erase(ev->Sender);
             Y_ABORT_UNLESS(numErased);
-            Send(ev->Sender, MakeHolder<NConsole::TEvConsole::TEvRemoveConfigSubscriptionResponse>().Release());
+            Send(ev->Sender, NActors::NewEvent<NConsole::TEvConsole::TEvRemoveConfigSubscriptionResponse>());
         }
     };
 
@@ -388,7 +388,7 @@ struct TEnvironmentSetup {
         TActorId wakeup;
         if (deadline != TInstant::Max()) {
             wakeup = Runtime->AllocateEdgeActor(actorId.NodeId(), __FILE__, __LINE__);
-            Runtime->Schedule(deadline, new IEventHandle(TEvents::TSystem::Wakeup, 0, wakeup, {}, nullptr, 0), nullptr,
+            Runtime->Schedule(deadline, IEventHandle::Create(TEvents::TSystem::Wakeup, 0, wakeup, {}, nullptr, 0), nullptr,
                 wakeup.NodeId());
             ids.insert(wakeup);
         }
@@ -979,7 +979,7 @@ config:
         const ui32 nodeId = actorId.NodeId();
         const TActorId& edge = Runtime->AllocateEdgeActor(nodeId, __FILE__, __LINE__);
         for (;;) {
-            Runtime->Send(new IEventHandle(actorId, edge, new TEvBlobStorage::TEvVStatus(vdiskId),
+            Runtime->Send(IEventHandle::Create(actorId, edge, new TEvBlobStorage::TEvVStatus(vdiskId),
                 IEventHandle::FlagTrackDelivery), nodeId);
             auto r = Runtime->WaitForEdgeActorEvent({edge});
             if (auto *msg = r->CastAsLocal<TEvBlobStorage::TEvVStatusResult>(); msg && msg->Record.GetReplicated()) {
@@ -994,7 +994,7 @@ config:
         const TActorId& edge = Runtime->AllocateEdgeActor(actorId.NodeId());
         for (;;) {
             // track delivery, so that a VDisk that is not running yet (e.g. right after a wipe) gets the request again
-            Runtime->Send(new IEventHandle(actorId, edge, TEvCompactVDisk::Create(EHullDbType::LogoBlobs, freshOnly ?
+            Runtime->Send(IEventHandle::Create(actorId, edge, TEvCompactVDisk::Create(EHullDbType::LogoBlobs, freshOnly ?
                 TEvCompactVDisk::EMode::FRESH_ONLY : TEvCompactVDisk::EMode::FULL), IEventHandle::FlagTrackDelivery),
                 actorId.NodeId());
             auto res = Runtime->WaitForEdgeActorEvent({edge});
@@ -1016,13 +1016,13 @@ config:
     // Stops the tablet and makes the resolver forget it, so that it starts anew. The time runs on for settlingTime then.
     void RebootTablet(ui64 tabletId, TDuration settlingTime = TDuration::Zero()) {
         const TActorId sender = Runtime->AllocateEdgeActor(Settings.ControllerNodeId, __FILE__, __LINE__);
-        Runtime->Send(new IEventHandle(MakeTabletResolverID(), sender, new TEvTabletResolver::TEvForward(tabletId,
-            new IEventHandle(TActorId(), sender, new TEvents::TEvPoison), {}, TEvTabletResolver::TEvForward::EActor::Tablet)),
+        Runtime->Send(IEventHandle::Create(MakeTabletResolverID(), sender, NActors::NewEvent<TEvTabletResolver::TEvForward>(tabletId,
+            IEventHandle::Create(TActorId(), sender, new TEvents::TEvPoison))),
             sender.NodeId());
         const auto res = WaitForEdgeActorEvent<TEvTabletResolver::TEvForwardResult>(sender, false);
         UNIT_ASSERT_VALUES_EQUAL_C(res->Get()->Status, NKikimrProto::OK, res->Get()->ToString());
         Sim(TDuration::Seconds(5));
-        Runtime->Send(new IEventHandle(MakeTabletResolverID(), sender, new TEvTabletResolver::TEvTabletProblem(tabletId,
+        Runtime->Send(IEventHandle::Create(MakeTabletResolverID(), sender, NActors::NewEvent<TEvTabletResolver::TEvTabletProblem>(tabletId,
             TActorId())), sender.NodeId());
         if (settlingTime) {
             Sim(settlingTime);
@@ -1032,7 +1032,7 @@ config:
 
     TString Dump(const TActorId& vdiskActorId, const TVDiskID& vdiskId) {
         const TActorId& edge = Runtime->AllocateEdgeActor(vdiskActorId.NodeId(), __FILE__, __LINE__);
-        Runtime->Send(new IEventHandle(vdiskActorId, edge, new TEvBlobStorage::TEvVDbStat(vdiskId,
+        Runtime->Send(IEventHandle::Create(vdiskActorId, edge, new TEvBlobStorage::TEvVDbStat(vdiskId,
             NKikimrBlobStorage::EDbStatAction::DumpDb, NKikimrBlobStorage::EDbStatType::StatLogoBlobs,
             true)), edge.NodeId());
         return WaitForEdgeActorEvent<TEvBlobStorage::TEvVDbStatResult>(edge)->Get()->Record.GetData();
@@ -1041,14 +1041,14 @@ config:
     void WithQueueId(const TVDiskID& vdiskId, NKikimrBlobStorage::EVDiskQueueId queue, std::function<void(TActorId)> action) {
         const TActorId& queueId = CreateQueueActor(vdiskId, queue, 1000);
         action(queueId);
-        Runtime->Send(new IEventHandle(TEvents::TSystem::Poison, 0, queueId, {}, nullptr, 0), queueId.NodeId());
+        Runtime->Send(IEventHandle::Create(TEvents::TSystem::Poison, 0, queueId, {}, nullptr, 0), queueId.NodeId());
     }
 
     void CheckBlob(const TActorId& vdiskActorId, const TVDiskID& vdiskId, const TLogoBlobID& blobId, const TString& part,
             NKikimrProto::EReplyStatus status = NKikimrProto::OK) {
         WithQueueId(vdiskId, NKikimrBlobStorage::EVDiskQueueId::GetFastRead, [&](TActorId queueId) {
             const TActorId& edge = Runtime->AllocateEdgeActor(queueId.NodeId(), __FILE__, __LINE__);
-            Runtime->Send(new IEventHandle(queueId, edge, TEvBlobStorage::TEvVGet::CreateExtremeDataQuery(vdiskId,
+            Runtime->Send(IEventHandle::Create(queueId, edge, TEvBlobStorage::TEvVGet::CreateExtremeDataQuery(vdiskId,
                 TInstant::Max(), NKikimrBlobStorage::EGetHandleClass::FastRead, TEvBlobStorage::TEvVGet::EFlags::None,
                 Nothing(), {{blobId, 1u, ui32(part.size() - 2)}}).release()), queueId.NodeId());
             auto r = WaitForEdgeActorEvent<TEvBlobStorage::TEvVGetResult>(edge, false);
@@ -1063,7 +1063,7 @@ config:
                 }
             }
 
-            Runtime->Send(new IEventHandle(queueId, edge, TEvBlobStorage::TEvVGet::CreateExtremeIndexQuery(vdiskId,
+            Runtime->Send(IEventHandle::Create(queueId, edge, TEvBlobStorage::TEvVGet::CreateExtremeIndexQuery(vdiskId,
                 TInstant::Max(), NKikimrBlobStorage::EGetHandleClass::FastRead, TEvBlobStorage::TEvVGet::EFlags::None,
                 Nothing(), {{blobId.FullID(), 0, 0}}).release()), queueId.NodeId());
             r = WaitForEdgeActorEvent<TEvBlobStorage::TEvVGetResult>(edge);
@@ -1082,7 +1082,7 @@ config:
     void PutBlob(const TVDiskID& vdiskId, const TLogoBlobID& blobId, const TString& part) {
         WithQueueId(vdiskId, NKikimrBlobStorage::EVDiskQueueId::PutTabletLog, [&](TActorId queueId) {
             const TActorId& edge = Runtime->AllocateEdgeActor(queueId.NodeId(), __FILE__, __LINE__);
-            Runtime->Send(new IEventHandle(queueId, edge, new TEvBlobStorage::TEvVPut(blobId, TRope(part), vdiskId, false, nullptr,
+            Runtime->Send(IEventHandle::Create(queueId, edge, new TEvBlobStorage::TEvVPut(blobId, TRope(part), vdiskId, false, nullptr,
                 TInstant::Max(), NKikimrBlobStorage::EPutHandleClass::TabletLog, false)), queueId.NodeId());
             auto r = WaitForEdgeActorEvent<TEvBlobStorage::TEvVPutResult>(edge);
 
@@ -1096,7 +1096,7 @@ config:
     void PutBlob(const ui32 groupId, const TLogoBlobID& blobId, const TString& part) {
         TActorId edge = Runtime->AllocateEdgeActor(Settings.ControllerNodeId);
         Runtime->WrapInActorContext(edge, [&] {
-            SendToBSProxy(edge, groupId, new TEvBlobStorage::TEvPut(blobId, part, TInstant::Max(),
+            SendToBSProxy(edge, groupId, NActors::NewEvent<TEvBlobStorage::TEvPut>(blobId, part, TInstant::Max(),
                 NKikimrBlobStorage::TabletLog, TEvBlobStorage::TEvPut::TacticMaxThroughput));
         });
         auto res = WaitForEdgeActorEvent<TEvBlobStorage::TEvPutResult>(edge);
@@ -1111,7 +1111,7 @@ config:
                 if (!CommencedReplication.insert(serviceId).second) {
                     continue;
                 }
-                while (!Runtime->Send(new IEventHandle(TEvBlobStorage::EvCommenceRepl, 0, serviceId, {}, nullptr, 0), serviceId.NodeId())) {
+                while (!Runtime->Send(IEventHandle::Create(TEvBlobStorage::EvCommenceRepl, 0, serviceId, {}, nullptr, 0), serviceId.NodeId())) {
                     Sim(TDuration::Seconds(1)); // VDisk may be not created yet
                 }
                 WaitForVDiskRepl(serviceId, info->GetVDiskId(i));
@@ -1130,7 +1130,7 @@ config:
             for (const auto& [vdiskId, queueId] : queues) {
                 const ui32 nodeId = queueId.NodeId();
                 const TActorId& edge = Runtime->AllocateEdgeActor(nodeId, __FILE__, __LINE__);
-                Runtime->Send(new IEventHandle(queueId, edge, TEvBlobStorage::TEvVGet::CreateExtremeIndexQuery(
+                Runtime->Send(IEventHandle::Create(queueId, edge, TEvBlobStorage::TEvVGet::CreateExtremeIndexQuery(
                     vdiskId, TInstant::Max(), NKikimrBlobStorage::EGetHandleClass::FastRead,
                     TEvBlobStorage::TEvVGet::EFlags::ShowInternals, {}, {blobId.FullID()}).release()), nodeId);
                 auto ev = WaitForEdgeActorEvent<TEvBlobStorage::TEvVGetResult>(edge);
@@ -1147,7 +1147,7 @@ config:
             Sim(TDuration::Seconds(10));
         }
         for (const auto& [vdiskId, queueId] : queues) {
-            Runtime->Send(new IEventHandle(TEvents::TSystem::Poison, 0, queueId, {}, nullptr, 0), queueId.NodeId());
+            Runtime->Send(IEventHandle::Create(TEvents::TSystem::Poison, 0, queueId, {}, nullptr, 0), queueId.NodeId());
         }
     }
 
@@ -1289,7 +1289,7 @@ config:
             const TActorId& edge = Runtime->AllocateEdgeActor(actorId.NodeId(), __FILE__, __LINE__);
             auto ev = std::make_unique<TEvBlobStorage::TEvVStatus>(vdiskId);
             TString request = ev->ToString();
-            Runtime->Send(new IEventHandle(actorId, edge, ev.release(), IEventHandle::FlagTrackDelivery), edge.NodeId());
+            Runtime->Send(IEventHandle::Create(actorId, edge, ev.release(), IEventHandle::FlagTrackDelivery), edge.NodeId());
             auto res = Runtime->WaitForEdgeActorEvent({edge});
             if (auto *msg = res->CastAsLocal<TEvBlobStorage::TEvVStatusResult>()) {
                 const auto& record = msg->Record;
@@ -1305,7 +1305,7 @@ config:
             // sleep for a while
             {
                 const TActorId& edge = Runtime->AllocateEdgeActor(actorId.NodeId(), __FILE__, __LINE__);
-                Runtime->Schedule(TDuration::Minutes(1), new IEventHandle(TEvents::TSystem::Wakeup, 0, edge, {}, nullptr, 0), nullptr, edge.NodeId());
+                Runtime->Schedule(TDuration::Minutes(1), IEventHandle::Create(TEvents::TSystem::Wakeup, 0, edge, {}, nullptr, 0), nullptr, edge.NodeId());
                 WaitForEdgeActorEvent<TEvents::TEvWakeup>(edge);
             }
         }
@@ -1316,7 +1316,7 @@ config:
         const TActorId& edge = Runtime->AllocateEdgeActor(actorId.NodeId(), __FILE__, __LINE__);
         for (;;) {
             std::unique_ptr<typename std::invoke_result_t<TFactory>::element_type> ev(factory());
-            Runtime->Send(new IEventHandle(actorId, edge, ev.release(), IEventHandle::FlagTrackDelivery), edge.NodeId());
+            Runtime->Send(IEventHandle::Create(actorId, edge, ev.release(), IEventHandle::FlagTrackDelivery), edge.NodeId());
             auto res = Runtime->WaitForEdgeActorEvent({edge});
             if (res->CastAsLocal<TEvents::TEvUndelivered>()) {
                 UNIT_ASSERT(checkUndelivered);

@@ -131,7 +131,8 @@ void CmdWriteKafkaBatch(
     TTestContext& tc,
     i64 offset = -1,
     NKafka::ECompressionType batchCompression = NKafka::ECompressionType::NONE,
-    const TVector<TString>& keys = {})
+    const TVector<TString>& keys = {},
+    NPersQueue::NErrorCode::EErrorCode expectedError = NPersQueue::NErrorCode::OK)
 {
     TAutoPtr<IEventHandle> handle;
     TEvPersQueue::TEvResponse* result = nullptr;
@@ -188,9 +189,11 @@ void CmdWriteKafkaBatch(
 
             UNIT_ASSERT_VALUES_EQUAL_C(
                 static_cast<ui32>(result->Record.GetErrorCode()),
-                static_cast<ui32>(NPersQueue::NErrorCode::OK),
+                static_cast<ui32>(expectedError),
                 result->Record.DebugString());
-            UNIT_ASSERT_VALUES_EQUAL(result->Record.GetPartitionResponse().CmdWriteResultSize(), 1u);
+            if (expectedError == NPersQueue::NErrorCode::OK) {
+                UNIT_ASSERT_VALUES_EQUAL(result->Record.GetPartitionResponse().CmdWriteResultSize(), 1u);
+            }
             retriesLeft = 0;
         } catch (NActors::TSchedulingLimitReachedException) {
             UNIT_ASSERT_VALUES_EQUAL(retriesLeft, 2);
@@ -674,7 +677,9 @@ Y_UNIT_TEST(BatchedMessagesWriteWithoutFeatureFlagFails) {
 
     PQTabletPrepare({.partitions = 1, .writeSpeed = 50_MB}, {{"user1", true}}, tc);
 
-    CmdWriteBatched(0, "sourceid_batch_disabled", 1, TString(16, 'a'), 5, tc, -1, false, std::nullopt, NPersQueue::NErrorCode::BAD_REQUEST);
+    CmdWriteBatched(0, "sourceid_batch_disabled", 1, TString(16, 'a'), 5, tc, -1, false, 5, NPersQueue::NErrorCode::BAD_REQUEST);
+    CmdWriteKafkaBatch(0, "sourceid_single_batch_disabled", 1, {"value"}, tc, -1,
+        NKafka::ECompressionType::NONE, {}, NPersQueue::NErrorCode::BAD_REQUEST);
     PQGetPartInfo(0, 0, tc);
 }
 
@@ -744,7 +749,7 @@ Y_UNIT_TEST(BatchedMessagesWriteWithSparseSeqNoSucceeds) {
     PQGetPartInfo(0, 10, tc);
 }
 
-Y_UNIT_TEST(BatchedMessagesWriteWithPartialSeqNoOverlapFails) {
+Y_UNIT_TEST_TWIN(BatchedMessagesWriteWithPartialSeqNoOverlapFails, startsAtLastSeqNo) {
     TTestContext tc;
     tc.EnableDetailedPQLog = true;
     tc.Prepare();
@@ -757,10 +762,14 @@ Y_UNIT_TEST(BatchedMessagesWriteWithPartialSeqNoOverlapFails) {
     CmdWriteBatched(0, sourceId, 1, TString(16, 'a'), 5, tc);
     PQGetPartInfo(0, 5, tc);
 
-    CmdWriteBatched(0, sourceId, 5, TString(16, 'b'), 5, tc,
-        -1, false, std::nullopt, NPersQueue::NErrorCode::BAD_REQUEST);
+    const ui64 firstSeqNo = startsAtLastSeqNo ? 5 : 4;
+    CmdWriteBatched(0, sourceId, firstSeqNo, TString(16, 'b'), 5, tc,
+        -1, false, firstSeqNo + 4, NPersQueue::NErrorCode::BAD_REQUEST);
 
     PQGetPartInfo(0, 5, tc);
+
+    CmdWriteBatched(0, sourceId, 6, TString(16, 'c'), 2, tc);
+    PQGetPartInfo(0, 7, tc);
 }
 
 Y_UNIT_TEST(BatchedMessagesWriteWithInvalidBatchFieldsFails) {

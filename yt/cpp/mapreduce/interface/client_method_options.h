@@ -1649,23 +1649,21 @@ struct TGetTablePartitionsOptions
     ///
     /// @brief Approximate data weight of each output partition.
     ///
-    FLUENT_FIELD(i64, DataWeightPerPartition);
+    /// Omit this option and set `EnableCookies` to true to get one partition per input row range.
+    FLUENT_FIELD_OPTION(i64, DataWeightPerPartition);
 
     ///
     /// @brief Maximum output partition count.
     ///
-    /// Consider the situation when the `MaxPartitionCount` is given
-    /// and the total data weight exceeds `MaxPartitionCount * DataWeightPerPartition`.
-    /// If `AdjustDataWeightPerPartition` is |true|
-    /// `GetTablePartitions` will yield partitions exceeding the `DataWeightPerPartition`.
-    /// If `AdjustDataWeightPerPartition` is |false|
-    /// the partitioning will be aborted as soon as the output partition count exceeds this limit.
+    /// When partitioning by row ranges, exceeding this limit fails the request.
+    /// When partitioning by weight, `AdjustDataWeightPerPartition` controls whether
+    /// the server may increase the partition weight to meet this limit.
     FLUENT_FIELD_OPTION(int, MaxPartitionCount);
 
     ///
     /// @brief Allow the data weight per partition to exceed `DataWeightPerPartition` when `MaxPartitionCount` is set.
     ///
-    /// |True| by default.
+    /// Applies only when `DataWeightPerPartition` is set. Defaults to true.
     FLUENT_FIELD_DEFAULT(bool, AdjustDataWeightPerPartition, true);
 
     ///

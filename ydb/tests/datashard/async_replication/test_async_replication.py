@@ -680,7 +680,7 @@ class TestLocalBloomFilterPrefix(TestAsyncReplicationBase):
 
     @classmethod
     def get_disabled_feature_flags(cls):
-        return super().get_disabled_feature_flags() + ["enable_local_index_as_scheme_object", "enable_async_replication_schema_changes"]
+        return super().get_disabled_feature_flags() + ["enable_local_index_as_scheme_object"]
 
     @classmethod
     def get_extra_grpc_services(cls):

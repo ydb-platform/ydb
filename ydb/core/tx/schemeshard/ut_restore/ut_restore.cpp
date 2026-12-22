@@ -4941,9 +4941,6 @@ Y_UNIT_TEST_SUITE(TImportTests) {
         });
     }
 
-<<<<<<< HEAD
-    Y_UNIT_TEST(ShouldRestorePerAzReadReplicas) {
-=======
     Y_UNIT_TEST_QUAD(ImportWithDefaultKeyBloomFilter, IntoReplica, WithPrefix) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);
@@ -5086,8 +5083,7 @@ Y_UNIT_TEST_SUITE(TImportTests) {
             TTableReplicationConfig::WAITING_IMPORT);
     }
 
-    Y_UNIT_TEST_FLAG(ShouldRestorePerAzReadReplicas, EnableDataShardDirectPartImport) {
->>>>>>> 0486366f5e6 (Fix local Bloom filters in CreateTable, restore and async replication (#63466))
+    Y_UNIT_TEST(ShouldRestorePerAzReadReplicas) {
         NKikimrHive::TFollowerGroup group;
         group.SetFollowerCount(1);
         group.SetRequireAllDataCenters(true);

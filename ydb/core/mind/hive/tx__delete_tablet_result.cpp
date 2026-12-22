@@ -34,15 +34,20 @@ public:
             if (msg->Status == NKikimrProto::OK) {
                 NIceDb::TNiceDb db(txc.DB);
                 db.Table<Schema::Metrics>().Key(tablet->Id, 0).Delete();
+                THashMap<TString, TVector<TStoragePoolInfo::THistoryEntry>> cutsByPool;
                 for (const TTabletChannelInfo& channelInfo : tablet->TabletStorageInfo->Channels) {
                     auto& pool = Self->GetStoragePool(channelInfo.StoragePool);
                     for (const TTabletChannelInfo::THistoryEntry& historyInfo : channelInfo.History) {
-                        if (pool.RemainingHistory.erase({TabletId, channelInfo.Channel, historyInfo.FromGeneration})) {
-                            Self->CheckRemainingHistory(pool);
+                        const TStoragePoolInfo::THistoryEntry entry{TabletId, channelInfo.Channel, historyInfo.FromGeneration};
+                        if (pool.RemainingHistory.contains(entry)) {
+                            cutsByPool[pool.Name].push_back(entry);
                         }
                         db.Table<Schema::TabletChannelGen>().Key(tablet->Id, channelInfo.Channel, historyInfo.FromGeneration).Delete();
                     }
                     db.Table<Schema::TabletChannel>().Key(tablet->Id, channelInfo.Channel).Delete();
+                }
+                for (auto& [poolName, cuts] : cutsByPool) {
+                    Self->CheckRemainingHistory(poolName, std::move(cuts), SideEffects);
                 }
                 for (TFollowerTabletInfo& follower : tablet->Followers) {
                     auto fullTabletId = follower.GetFullTabletId();

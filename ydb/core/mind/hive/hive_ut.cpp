@@ -19862,7 +19862,19 @@ Y_UNIT_TEST_SUITE(THiveTest) {
                 }
             }
             UNIT_ASSERT(!done);
+            TBlockEvents<TEvTablet::TEvCommitResult> commitResults(runtime, [&](const auto& ev) {
+                return ev->Get()->TabletID == hiveTablet && pendingCuts[group].empty();
+            });
             allowLastCut = true;
+            for (int attempt = 0; !pendingCuts[group].empty(); ++attempt) {
+                UNIT_ASSERT_C(attempt < 10, "Hive did not receive the last history cut");
+                sendCuts();
+            }
+            runtime.WaitFor("Hive commit acknowledgement after the last history cut", [&] {
+                return !commitResults.empty() || !sentDoneGroups.empty();
+            }, TDuration::Seconds(30));
+            UNIT_ASSERT_C(sentDoneGroups.empty(), "Hive sent ShrinkStoragePoolDone before the last history cut was acknowledged");
+            commitResults.Stop().Unblock();
         }
         for (int attempt = 0; attempt < 10 && !done; ++attempt) {
             sendCuts();
@@ -19910,9 +19922,8 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         UNIT_ASSERT_VALUES_EQUAL_C(GetSimpleCounter(runtime, hiveTablet, NHive::COUNTER_SHRINK_HISTORY_ENTRIES), 0,
             "remaining history is reported before any shrink was asked for");
 
-        ui32 moveDataSeen = 0;
-        auto moveDataObserver = runtime.AddObserver<TEvTablet::TEvMoveData>([&](auto&&) { ++moveDataSeen; });
-
+        bool moveDataSeen = false;
+        auto moveDataObserver = runtime.AddObserver<TEvTablet::TEvMoveData>([&](auto&&) { moveDataSeen = true; });
         ui32 group;
         for (int attempt = 0;; ++attempt) {
             UNIT_ASSERT_LE(attempt, 10);
@@ -19930,12 +19941,7 @@ Y_UNIT_TEST_SUITE(THiveTest) {
                 break;
             }
         }
-        if (moveDataSeen == 0) {
-            TDispatchOptions options;
-            options.FinalEvents.emplace_back(TEvTablet::EvMoveData);
-            runtime.DispatchEvents(options, TDuration::Seconds(30));
-        }
-        UNIT_ASSERT_C(moveDataSeen > 0, "the shrink never sent TEvMoveData, so there is nothing to observe");
+        runtime.WaitFor("MoveData for the shrinking pool", [&] { return moveDataSeen; }, TDuration::Seconds(30));
 
         // Mid-shrink the gauges must show outstanding work and the page must list the holding tablet.
         UNIT_ASSERT_C(GetSimpleCounter(runtime, hiveTablet, NHive::COUNTER_SHRINK_HISTORY_ENTRIES) > 0,
@@ -19986,18 +19992,15 @@ Y_UNIT_TEST_SUITE(THiveTest) {
         UNIT_ASSERT_STRING_CONTAINS_C(mainPage->Html, "page=ShrinkPool",
             "the Hive main page has no link to the ShrinkPool page");
 
-        for (int attempt = 0; attempt < 10 && !done; ++attempt) {
-            for (ui32 channel = 0; channel < 3; ++channel) {
-                auto cut = std::make_unique<TEvTablet::TEvCutTabletHistory>();
-                cut->Record.SetTabletID(tabletId);
-                cut->Record.SetChannel(channel);
-                cut->Record.SetFromGeneration(0);
-                cut->Record.SetGroupID(group);
-                runtime.SendToPipe(hiveTablet, senderA, cut.release(), 0, GetPipeConfigWithRetries());
-            }
-            runtime.DispatchEvents({}, TDuration::MilliSeconds(100));
+        for (ui32 channel = 0; channel < 3; ++channel) {
+            auto cut = std::make_unique<TEvTablet::TEvCutTabletHistory>();
+            cut->Record.SetTabletID(tabletId);
+            cut->Record.SetChannel(channel);
+            cut->Record.SetFromGeneration(0);
+            cut->Record.SetGroupID(group);
+            runtime.SendToPipe(hiveTablet, senderA, cut.release(), 0, GetPipeConfigWithRetries());
         }
-        UNIT_ASSERT(done);
+        runtime.WaitFor("ShrinkStoragePoolDone after history cuts", [&] { return done; }, TDuration::Seconds(30));
         UNIT_ASSERT_VALUES_EQUAL_C(GetSimpleCounter(runtime, hiveTablet, NHive::COUNTER_SHRINK_HISTORY_ENTRIES), 0,
             "the shrink finished but remaining history is still reported");
     }
@@ -20019,6 +20022,7 @@ Y_UNIT_TEST_SUITE(THiveTest) {
             SetupResourceBroker(runtime, 0, {});
             SetupSharedPageCache(runtime, 0, {});
             Setup(runtime, true, 2, [](TAppPrepare& app) {
+                app.HiveConfig.SetStorageSelectStrategy(NKikimrConfig::THiveConfig::HIVE_STORAGE_SELECT_STRATEGY_ROUND_ROBIN);
                 app.HiveConfig.SetCutHistoryAllowList("Dummy");
             });
             setup(runtime);

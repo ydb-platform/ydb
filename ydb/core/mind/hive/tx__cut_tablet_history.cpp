@@ -8,6 +8,8 @@ namespace NHive {
 
 class TTxCutTabletHistory : public TTransactionBase<THive> {
     TEvHive::TEvCutTabletHistory::TPtr Event;
+    TSideEffects SideEffects;
+
 public:
     TTxCutTabletHistory(TEvHive::TEvCutTabletHistory::TPtr& ev, THive* hive)
         : TBase(hive)
@@ -17,6 +19,7 @@ public:
     TTxType GetTxType() const override { return NHive::TXTYPE_CUT_TABLET_HISTORY; }
 
     bool Execute(TTransactionContext& txc, const TActorContext&) override {
+        SideEffects.Reset(Self->SelfId());
         TEvHive::TEvCutTabletHistory* msg = Event->Get();
         auto tabletId = msg->Record.GetTabletID();
         YDB_LOG_DEBUG("THive::TTxCutTabletHistory::Execute cutting tablet channel history",
@@ -42,16 +45,19 @@ public:
                 histogram.IncrementFor(channelInfo.History.size());
                 NIceDb::TNiceDb db(txc.DB);
                 db.Table<Schema::TabletChannelGen>().Key(tabletId, channel, fromGeneration).Update<Schema::TabletChannelGen::DeletedAtGeneration>(tablet->KnownGeneration);
-                auto& pool = Self->GetStoragePool(channelInfo.StoragePool);
-                if (pool.RemainingHistory.erase({tabletId, channel, fromGeneration})) {
-                    Self->CheckRemainingHistory(pool);
+                const auto& pool = Self->GetStoragePool(channelInfo.StoragePool);
+                const TStoragePoolInfo::THistoryEntry cut{tabletId, channel, fromGeneration};
+                if (pool.RemainingHistory.contains(cut)) {
+                    Self->CheckRemainingHistory(pool.Name, {cut}, SideEffects);
                 }
             }
         }
         return true;
     }
 
-    void Complete(const TActorContext&) override {}
+    void Complete(const TActorContext& ctx) override {
+        SideEffects.Complete(ctx, Self->Requests);
+    }
 };
 
 ITransaction* THive::CreateCutTabletHistory(TEvHive::TEvCutTabletHistory::TPtr& ev) {

@@ -1438,9 +1438,11 @@ protected:
     void MakeScaleRecommendation();
 
     void StartShrinkPool(TStoragePoolInfo& pool);
+    void StartShrinkPool(const TString& poolName, TSideEffects& sideEffects);
     bool ReassignInactiveGroups(TStoragePoolInfo& pool);
     bool MoveDataInactiveGroups(TStoragePoolInfo& pool);
     void CheckRemainingHistory(TStoragePoolInfo& pool);
+    void CheckRemainingHistory(const TString& poolName, TVector<TStoragePoolInfo::THistoryEntry> cuts, TSideEffects& sideEffects);
 };
 
 } // NHive

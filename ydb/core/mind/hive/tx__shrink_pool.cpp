@@ -125,7 +125,7 @@ public:
         reply->Record.SetVersion(Version);
         reply->Record.MutableSubDomain()->CopyFrom(SubDomain);
         SideEffects.Send(Source, reply.release(), 0, Cookie);
-        Self->StartShrinkPool(*storagePool);
+        Self->StartShrinkPool(StoragePool, SideEffects);
         return true;
     }
 
@@ -140,6 +140,7 @@ ITransaction* THive::CreateShrinkPool(TEvHive::TEvShrinkStoragePool::TPtr ev) {
 
 class TTxShrinkPoolReply : public TTransactionBase<THive> {
     TEvHive::TEvShrinkStoragePoolReply::TPtr Event;
+    TSideEffects SideEffects;
 
     TTxType GetTxType() const override { return NHive::TXTYPE_SHRINK_POOL_REPLY; }
 
@@ -151,6 +152,7 @@ public:
     }
 
     bool Execute(TTransactionContext& txc, const TActorContext&) override {
+        SideEffects.Reset(Self->SelfId());
         if (Event->Get()->Record.GetStatus() != NKikimrProto::OK) {
             return true;
         }
@@ -181,12 +183,13 @@ public:
         if (domainInfo->AddShrinkingPool(poolName)) {
             db.Table<Schema::SubDomain>().Key(domainKey).Update<Schema::SubDomain::ShrinkingStoragePools>(domainInfo->ShrinkingPoolsString());
         }
-        Self->StartShrinkPool(storagePool);
+        Self->StartShrinkPool(poolName, SideEffects);
         return true;
     }
 
     void Complete(const TActorContext& ctx) override {
         ctx.Send(Self->ShrinkPoolInitiator, Event->Release(), 0, Event->Cookie);
+        SideEffects.Complete(ctx, Self->Requests);
     }
 };
 

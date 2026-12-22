@@ -5341,6 +5341,14 @@ void THive::Handle(TEvHive::TEvRequestScaleRecommendation::TPtr& ev) {
     Send(ev->Sender, response.release());
 }
 
+void THive::StartShrinkPool(const TString& poolName, TSideEffects& sideEffects) {
+    sideEffects.Callback([this, poolName] {
+        if (auto* pool = FindStoragePool(poolName)) {
+            StartShrinkPool(*pool);
+        }
+    });
+}
+
 void THive::StartShrinkPool(TStoragePoolInfo& pool) {
     pool.ResumeShrinkOnRefresh = false;
     if (ReassignInactiveGroups(pool)) {
@@ -5448,6 +5456,21 @@ bool THive::MoveDataInactiveGroups(TStoragePoolInfo& pool) {
         StartMoveDataActor(std::move(tabletsToMoveData), groups, SelfId(), 1, TStringBuilder() << "shrink pool " << pool.Name, std::make_unique<TShrinkPoolMoveDataCallback>(pool.Name), true);
         return true;
     }
+}
+
+void THive::CheckRemainingHistory(const TString& poolName, TVector<TStoragePoolInfo::THistoryEntry> cuts, TSideEffects& sideEffects) {
+    // Keep uncommitted cuts visible to other shrink callbacks.
+    sideEffects.Callback([this, poolName, cuts = std::move(cuts)] {
+        if (auto* pool = FindStoragePool(poolName)) {
+            size_t erased = 0;
+            for (const auto& cut : cuts) {
+                erased += pool->RemainingHistory.erase(cut);
+            }
+            if (erased) {
+                CheckRemainingHistory(*pool);
+            }
+        }
+    });
 }
 
 void THive::CheckRemainingHistory(TStoragePoolInfo& pool) {

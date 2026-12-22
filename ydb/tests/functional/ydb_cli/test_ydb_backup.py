@@ -2395,33 +2395,6 @@ class TestDatabaseBackupRestore(BaseTestMultipleClusterBackupInFiles):
         assert original and read_table(self.restore_driver, self.restore_database) == original
 
 
-class TestStandaloneTableRestore(BaseTestBackupInFiles):
-    def test_replace_standalone_table(self, tmp_path):
-        target = "/Root/target"
-        table = f"{target}/t"
-        archive = tmp_path / "archive"
-        self.driver.scheme_client.make_directory(path=target)
-        with ydb.QuerySessionPool(self.driver, size=1) as pool:
-            pool.execute_with_retries(query="CREATE TABLE `/Root/t` (k Uint32, PRIMARY KEY (k));")
-            pool.execute_with_retries(query="UPSERT INTO `/Root/t` (k) VALUES (1u);")
-            self.execute_ydb_cli_command(args=["tools", "dump", "--path", "/Root/t", "--output", str(archive)])
-            restore = ["tools", "restore", "--input", str(archive / "t"), "--path", target, "--replace"]
-
-            missing = self.execute_ydb_cli_command(args=[*restore, "--verify-existence"], check_exit_code=False)
-            assert missing.exit_code != 0 and "missing from the database" in missing.stderr, missing.stderr
-
-            self.driver.scheme_client.make_directory(path=table)
-            mismatch = self.execute_ydb_cli_command(args=restore, check_exit_code=False)
-            assert mismatch.exit_code != 0 and f'Type mismatch: "{table}"' in mismatch.stderr, mismatch.stderr
-            self.driver.scheme_client.remove_directory(path=table)
-
-            self.execute_ydb_cli_command(args=restore)
-            pool.execute_with_retries(query=f"UPSERT INTO `{table}` (k) VALUES (2u);")
-            self.execute_ydb_cli_command(args=[*restore, "--verify-existence"])
-            rows = pool.execute_with_retries(query=f"SELECT k FROM `{table}`;")[0].rows
-            assert [row.k for row in rows] == [1]
-
-
 class TestRestoreReplaceOption(BaseTestBackupInFiles):
     def test_table_replacement(self):
         source = "/Root/workspace"
@@ -2622,13 +2595,18 @@ class TestStreamingQueryPathRestore(BaseCliTestWithDatabase):
             for directory, key in (("/Root", 1), (destination, 2)):
                 pool.execute_with_retries(f"CREATE TABLE `{directory}/t` (k Uint32, PRIMARY KEY (k));")
                 pool.execute_with_retries(f"UPSERT INTO `{directory}/t` (k) VALUES ({key}u);")
-            pool.execute_with_retries("CREATE VIEW v_alias WITH security_invoker = TRUE AS SELECT t.k FROM t;")
 
-            archive = tmp_path / "view"
-            self.dump("/Root/v_alias", archive)
-            self.restore(archive, destination)
-            rows = pool.execute_with_retries(f"SELECT k FROM `{destination}/v_alias`;")[0].rows
-            assert [row.k for row in rows] == [2]
+            for scope in ("", "db", "kikimr"):
+                name = f"v_alias_{scope}" if scope else "v_alias"
+                pragma = f"PRAGMA TablePathPrefix('{scope}', '');" if scope else ""
+                pool.execute_with_retries(
+                    query=f"{pragma} CREATE VIEW {name} WITH security_invoker = TRUE AS SELECT t.k FROM t;"
+                )
+                archive = tmp_path / name
+                self.dump(database_path=f"/Root/{name}", directory=archive)
+                self.restore(archive, destination)
+                rows = pool.execute_with_retries(query=f"SELECT k FROM `{destination}/{name}`;")[0].rows
+                assert [row.k for row in rows] == [2]
 
     def test_relocated_bindings_read_destination_topic(self, tmp_path):
         source = "/Root/bindings_source"
@@ -2678,6 +2656,16 @@ class TestStreamingQueryPathRestore(BaseCliTestWithDatabase):
             "implicit": (
                 "USE db;\nINSERT INTO `source/nested/topics/output` SELECT * FROM db.`source/nested/topics/input`;",
                 "USE db;\nINSERT INTO `restored/archive/v2/topics/output` SELECT * FROM db.`restored/archive/v2/topics/input`;",
+            ),
+            "qualified_relative": (
+                "INSERT INTO `source/nested/topics/output` SELECT `source/nested/topics/input`.Data AS Data "
+                "FROM `source/nested/topics/input`;",
+                "INSERT INTO `restored/archive/v2/topics/output` SELECT `source/nested/topics/input`.Data AS Data "
+                "FROM `restored/archive/v2/topics/input` AS `source/nested/topics/input`;",
+            ),
+            "qualified_absolute": (
+                f"INSERT INTO `{local}/output` SELECT `{local}/input`.Data AS Data FROM `{local}/input`;",
+                f"INSERT INTO `{moved}/output` SELECT `{local}/input`.Data AS Data FROM `{moved}/input` AS `{local}/input`;",
             ),
             "sibling_sink": (
                 f'{note}\npragma tablepathprefix("{local}");\nINSERT INTO `{sibling}/output` SELECT * FROM `input` {predicate}',
@@ -2865,6 +2853,7 @@ class TestStreamingQueryPathRestore(BaseCliTestWithDatabase):
     def test_replace_standalone_query(self, tmp_path):
         source = "/Root/standalone/source"
         target = "/Root/standalone/target"
+        query_path = f"{target}/q"
         for directory in (source, target):
             self.driver.scheme_client.make_directory(path=directory)
             for name in ("input", "output"):
@@ -2878,18 +2867,36 @@ class TestStreamingQueryPathRestore(BaseCliTestWithDatabase):
             self.dump(database_path=f"{source}/q", directory=archive)
             standalone = archive / "q"
             self.restore(directory=standalone, database_path=target)
-            show = f"SHOW CREATE STREAMING QUERY `{target}/q`;"
+            show = f"SHOW CREATE STREAMING QUERY `{query_path}`;"
             original = pool.execute_with_retries(query=show)[0].rows[0].CreateQuery
-            pool.execute_with_retries(query=f'ALTER STREAMING QUERY `{target}/q` SET (RESOURCE_POOL = "local_pool");')
+            expected_body = f"INSERT INTO `{target}/output` SELECT * FROM `{target}/input`;"
+            assert expected_body in original
+            pool.execute_with_retries(query=f'ALTER STREAMING QUERY `{query_path}` SET (RESOURCE_POOL = "local_pool");')
             modified = pool.execute_with_retries(query=show)[0].rows[0].CreateQuery
             assert modified != original
 
+            mismatch = self.restore(
+                directory=standalone, database_path=target, options=("--replace",), check_exit_code=False
+            )
+            assert mismatch.exit_code != 0 and f'Type mismatch: "{target}"' in mismatch.stderr, mismatch.stderr
             self.restore(
-                directory=standalone, database_path=target, options=("--replace", "--verify-existence", "--dry-run")
+                directory=standalone, database_path=query_path, options=("--replace", "--verify-existence", "--dry-run")
             )
             assert pool.execute_with_retries(query=show)[0].rows[0].CreateQuery == modified
-            self.restore(directory=standalone, database_path=target, options=("--replace",))
+            self.restore(directory=standalone, database_path=query_path, options=("--replace", "--verify-existence"))
             assert pool.execute_with_retries(query=show)[0].rows[0].CreateQuery == original
+
+            renamed = f"{target}/renamed"
+            missing = self.restore(
+                directory=standalone,
+                database_path=renamed,
+                options=("--replace", "--verify-existence"),
+                check_exit_code=False,
+            )
+            assert missing.exit_code != 0 and "missing from the database" in missing.stderr, missing.stderr
+            self.restore(directory=standalone, database_path=renamed, options=("--replace",))
+            (row,) = pool.execute_with_retries(query=f"SHOW CREATE STREAMING QUERY `{renamed}`;")[0].rows
+            assert expected_body in row.CreateQuery
 
     def test_external_topics_and_use(self, tmp_path):
         src = "/Root/external/nested"

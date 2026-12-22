@@ -1083,13 +1083,6 @@ namespace {
             }
         }
 
-        if (backupEntries.size() == 1) {
-            auto& entry = backupEntries.front();
-            TStringBuf parent(entry.DbPath);
-            parent.ChopSuffix("/");
-            entry.DbPath = Join('/', parent, entry.FsPath.Basename());
-        }
-
         return Result<TRestoreResult>();
     }
 
@@ -1157,6 +1150,13 @@ TRestoreResult TRestoreClient::RestoreFolder(
     TVector<TFsBackupEntry> backupEntries;
     if (auto result = ListBackupEntries(fsBackupRoot, dbRestoreRoot, backupEntries); !result.IsSuccess()) {
         return result;
+    }
+
+    if (backupEntries.size() == 1) {
+        auto& entry = backupEntries.front();
+        TStringBuf parent(entry.DbPath);
+        parent.ChopSuffix("/");
+        entry.DbPath = Join('/', parent, entry.FsPath.Basename());
     }
 
     LOG_D("List of entries in the backup: " << NJson::WriteJson(ConvertToJson(backupEntries), false));
@@ -1493,7 +1493,15 @@ TRestoreResult TRestoreClient::DropAndRestore(const TFsPath& fsBackupRoot, const
 
     for (size_t i : streamingQueries) {
         const auto& [fsPath, dbPath, type] = backupEntries[i];
-        DelayedRestoreManager.Add(type, fsPath, dbRestoreRoot, dbPath.substr(dbRestoreRoot.size()), settings);
+        TString queryRoot = dbRestoreRoot;
+
+        if (dbPath == dbRestoreRoot) {
+            // Standalone replacement names the query itself. Relocate its references relative to the parent directory.
+            const auto slash = dbPath.rfind('/');
+            queryRoot = dbPath.substr(0, slash == 0 ? 1 : slash);
+        }
+
+        DelayedRestoreManager.Add(type, fsPath, queryRoot, dbPath.substr(queryRoot.size()), settings);
     }
 
     return Result<TRestoreResult>();

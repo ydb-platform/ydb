@@ -1018,7 +1018,7 @@ bool IsShowCreateStreamingQueryUnsupported(const TStatus& status) {
 }
 
 void BackupStreamingQuery(
-    TDriver driver, const TString& database, const TString& backupRoot, const TString& path, const TFsPath& folder, NYql::TIssues& issues)
+    TDriver driver, TString database, const TString& backupRoot, const TString& path, const TFsPath& folder, NYql::TIssues& issues)
 {
     NQuery::TQueryClient client(driver);
     const TString show = TStringBuilder() << "SHOW CREATE STREAMING QUERY " << NKikimr::QuoteYqlIdentifier(path);
@@ -1043,6 +1043,14 @@ void BackupStreamingQuery(
         TPathSplitUnix root(driverDatabase);
         root.AppendComponent(archiveRoot);
         archiveRoot = root.Reconstruct();
+    }
+
+    // Relative topic names still need a database when the dump source is absolute.
+    if (database.empty() && driverDatabase.StartsWith('/')) {
+        const auto normalized = NConsoleClient::NormalizePath(driverDatabase);
+        if (archiveRoot == normalized || archiveRoot.StartsWith(normalized + '/')) {
+            database = normalized;
+        }
     }
 
     const auto query = NDump::BuildCreateStreamingQuery(queryName, path, TString(*ddl), database, archiveRoot, issues);

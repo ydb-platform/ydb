@@ -1,6 +1,8 @@
 #include <ydb/public/lib/ydb_cli/commands/ydb_root_common.h>
+#include <ydb/public/lib/ydb_cli/commands/ydb_service_scheme.h>
 #include <ydb/public/lib/ydb_cli/commands/ydb_service_topic.h>
 #include <ydb/public/lib/ydb_cli/common/completion.h>
+#include <ydb/public/lib/ydb_cli/common/completion_generator.h>
 #include <ydb/public/lib/ydb_cli/common/completion_graph_json.h>
 
 #include <library/cpp/testing/unittest/registar.h>
@@ -154,6 +156,50 @@ NJson::TJsonValue GenerateAndParse(const TModChooser& chooser, const NLastGetopt
 }
 
 } // namespace
+
+Y_UNIT_TEST_SUITE(CompletionGenerators) {
+    Y_UNIT_TEST(SchemeCopyInModeOnlyTool) {
+        // A host tool can expose individual YDB commands without taking over
+        // the connection options and other top-level commands of the YDB CLI.
+        TCommandCopySchemeObject copy;
+        TYdbCommandAutoCompletionWrapper command(&copy, MakeDummyConfig());
+        TMainClassModes scheme;
+        auto& modes = scheme.GetSubModes();
+        modes.AddMode(copy.Name, &command, copy.GetCompletionDescription());
+        for (const auto& alias : copy.Aliases) {
+            modes.AddAlias(alias, copy.Name);
+        }
+
+        TModChooser tool;
+        tool.AddMode("version", +[](int, const char**) { return 0; }, "");
+        tool.AddGroupModeDescription("Database operations");
+        tool.AddMode("scheme", &scheme, "Manage schema objects");
+        tool.AddMode("internal-copy", &command, "", /* hidden */ true);
+
+        TStringStream bash, zsh;
+        NLastGetoptFork::TBashCompletionGenerator(&tool).Generate("tool", bash);
+        NLastGetoptFork::TZshCompletionGenerator(&tool).Generate("tool", zsh);
+        for (const auto& script : {bash.Str(), zsh.Str()}) {
+            UNIT_ASSERT_STRING_CONTAINS(script, "'version')");
+            UNIT_ASSERT_STRING_CONTAINS(script, "'scheme')");
+            UNIT_ASSERT_STRING_CONTAINS(script, "'cp'|'copy')");
+            UNIT_ASSERT_STRING_CONTAINS(script, "--best-effort");
+            UNIT_ASSERT_STRING_CONTAINS(script, "SchemePathCompleterTable");
+            UNIT_ASSERT_STRING_CONTAINS(script, "SchemePathCompleterDir");
+            UNIT_ASSERT(!script.Contains("internal-copy"));
+        }
+        UNIT_ASSERT_STRING_CONTAINS(zsh.Str(), "Database operations");
+
+        const auto graph = GenerateAndParse(tool, NLastGetopt::TOpts{});
+        const auto& handlers = graph["handlers"];
+        UNIT_ASSERT(!handlers.Has("internal-copy"));
+        UNIT_ASSERT(handlers["scheme"]["options"].GetMapSafe().empty());
+        const auto& cp = handlers["scheme"]["handlers"]["cp"];
+        UNIT_ASSERT_VALUES_EQUAL(cp["free_args"].GetStringSafe(), "value");
+        UNIT_ASSERT(cp["options"]["-r"].IsNull());
+        UNIT_ASSERT(cp["options"]["--recursive"].IsNull());
+    }
+}
 
 Y_UNIT_TEST_SUITE(CompletionGraphJson) {
     Y_UNIT_TEST(OptionValueKinds) {

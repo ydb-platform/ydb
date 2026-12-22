@@ -50,17 +50,50 @@ class TestQueryCanonicalComparison(FunctionalTestBase):
         assert result.exit_code == (1 if diffs_count else 0), result.std_err
 
     @staticmethod
-    def run_suite(tmp_path):
+    def run_suite(tmp_path, *options):
         report_path = tmp_path / 'report.csv'
         result = yatest.common.execute(YdbCliHelper.get_cli_command() + [
             'workload', 'query', 'run', '--suite-path', str(tmp_path),
             '--check-canonical', '--iterations', '1',
-            '--csv', str(report_path), '--output', str(tmp_path / 'results'),
+            '--csv', str(report_path), '--output', str(tmp_path / 'results'), *options,
         ], check_exit_code=False)
 
         with report_path.open() as report:
             rows = list(csv.DictReader(report))
         return result, rows
+
+    def test_filtered_suite_continues_after_query_error(self, tmp_path):
+        run = tmp_path / 'run'
+        run.mkdir()
+        (run / 'archive.sql').write_text('SELECT * FROM missing_archive;')
+        (run / 'legacy.sql').write_text('SELECT * FROM legacy_events;')
+        # An event crosses the Unix epoch. The reference report uses signed
+        # epoch units before 1970 and an ISO timestamp for the end of the event.
+        (run / 'events.sql').write_text("""
+            SELECT Date32("1969-12-31") AS day, $started AS started,
+                   Timestamp64("1970-01-01T00:00:00.500000Z") AS finished,
+                   Interval64("PT1.5S") AS elapsed;
+        """)
+        (run / 'events.sql.result').write_text(
+            'day,started,finished,elapsed\n-1,-1,1970-01-01T00:00:00.500000Z,1500000\n'
+        )
+        result, rows = self.run_suite(
+            tmp_path, '--exclude', 'legacy.sql', '--verbose', '--stats', 'profile',
+            '--query-prefix', '$started = Datetime64("1969-12-31T23:59:59Z");',
+            '--tx-mode', 'snapshot-ro', '--global-timeout', '5m', '--request-timeout', '2m',
+        )
+        assert result.exit_code == 1, result.std_err
+        assert b'archive.sql:' in result.std_err and b'missing_archive' in result.std_err
+        assert b'legacy_events' not in result.std_out + result.std_err
+        assert b'$started = Datetime64' in result.std_out
+        counts = {
+            row['Query #']: tuple(int(row[field] or 0) for field in ('SuccessCount', 'FailsCount', 'DiffsCount'))
+            for row in rows
+        }
+        assert 'legacy.sql' not in counts
+        assert counts['archive.sql'] == (0, 1, 0), result.std_err
+        assert counts['events.sql'] == (1, 0, 0), result.std_err
+        assert counts['Sum'] == (1, 1, 0), result.std_err
 
     def test_compare_sales_report(self, tmp_path):
         init = tmp_path / 'init'

@@ -7,6 +7,7 @@ PEERDIR(
 )
 
 SRCS(
+    benchmark_ut.cpp
     bridge_list_ut.cpp
     bridge_ut.cpp
     database_ut.cpp
@@ -15,6 +16,7 @@ SRCS(
     oidc_credentials_ut.cpp
     completion_ut.cpp
     embedded_client_ut.cpp
+    table_rpc_ut.cpp
     tablet_ut.cpp
 )
 

@@ -25,6 +25,25 @@ Y_UNIT_TEST_SUITE(ConfigurationManagerTests) {
         UNIT_ASSERT(!configPath.Exists());
     }
 
+    Y_UNIT_TEST(RetrySaveAfterConfigDirectoryBecomesAvailable) {
+        TTempDir tempDir;
+        const auto directory = tempDir.Path() / "ydb";
+        const auto path = directory / "config.yaml";
+        // An old file occupies the path where the CLI needs a directory.
+        TFileOutput(directory).Write("legacy");
+        {
+            TConfigurationManager config(path);
+            config["interactive.enable_hints"].SetBool(true);
+            UNIT_ASSERT_VALUES_EQUAL(TFileInput(directory).ReadAll(), "legacy");
+            UNIT_ASSERT(config["interactive.enable_hints"].AsBool());
+            directory.RenameTo(tempDir.Path() / "legacy.config");
+        }
+
+        // The pending change should be flushed on close without another edit.
+        TConfigurationManager reopened(path);
+        UNIT_ASSERT(reopened["interactive.enable_hints"].AsBool());
+    }
+
     Y_UNIT_TEST(SetAndGetString) {
         TTempDir tempDir;
         TFsPath configPath = tempDir.Path() / "config.yaml";
@@ -323,6 +342,18 @@ Y_UNIT_TEST_SUITE(ConfigurationManagerTests) {
             UNIT_ASSERT_VALUES_EQUAL(config["string"].AsString(), "text");
             UNIT_ASSERT_VALUES_EQUAL(config["bool"].AsBool(), true);
             UNIT_ASSERT_VALUES_EQUAL(config["int"].AsInt(), 42);
+
+            // Reset the whole configuration and save a single new override.
+            config.Root().Remove();
+            config["interactive.prompt"].SetString("custom");
+        }
+
+        {
+            TConfigurationManager config(configPath);
+            UNIT_ASSERT_VALUES_EQUAL(config["interactive.prompt"].AsString(), "custom");
+            UNIT_ASSERT(config["string"].IsNull());
+            UNIT_ASSERT(config["bool"].IsNull());
+            UNIT_ASSERT(config["int"].IsNull());
         }
     }
 

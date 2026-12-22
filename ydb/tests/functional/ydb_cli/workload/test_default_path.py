@@ -1,6 +1,20 @@
 import yatest.common
 from ydb.tests.functional.tpc.lib.conftest import FunctionalTestBase
+from ydb.tests.olap.lib.ydb_cli import YdbCliHelper
 from ydb.tests.olap.lib.ydb_cluster import YdbCluster
+
+
+class TestTpccOptions:
+    def test_tpcc_requires_valid_transaction_mix(self):
+        # Reject an invalid mix before trying to open a session or running any transactions.
+        run = [YdbCliHelper.get_cli_path(), '-e', 'grpc://127.0.0.1:1', '-d', '/Root', 'workload', 'tpcc', 'run']
+        for options, message in [
+            (['--tx-mode=mixed'], b'requires at least one non-zero'),
+            (['--tx-mode=mixed', '--tx-mode-weight-serializable=1', '--tx-mode-weight-snapshot=-0.5'], b'must be non-negative'),
+            (['--tx-mode=snapshot-rw', '--tx-mode-weight-serializable=1'], b'only valid with --tx-mode mixed'),
+        ]:
+            result = yatest.common.execute(run + options, check_exit_code=False, timeout=30)
+            assert result.exit_code == 1 and message in result.std_out, (options, result.std_out, result.std_err)
 
 
 class TestDefaultPath(FunctionalTestBase):

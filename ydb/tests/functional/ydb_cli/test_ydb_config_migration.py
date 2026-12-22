@@ -253,6 +253,20 @@ def test_reenable_and_disable_do_not_require_layout_migration(tmp_path):
     assert disabled.exit_code == 0, disabled.stderr
     assert output_config(disabled)["self_management_config"]["enabled"] is False
 
+    # Clean up the V2 candidate, keeping a rollback configuration with the original topology.
+    output = tmp_path / "candidate.yaml"
+    cleaned = run_migration_toggle(tmp_path, yaml.safe_load(reenabled.stdout), "cleanup-v2", "--output", str(output))
+    assert cleaned.exit_code == 0, cleaned.stderr
+    candidate = output.read_text(encoding="utf-8")
+    settings = yaml.safe_load(candidate)["config"]
+    assert "groups" not in settings["blob_storage_config"]["service_set"]
+    assert settings["hosts"] == config["config"]["hosts"]
+
+    rejected = run_migration_toggle(tmp_path, yaml.safe_load(disabled.stdout), "cleanup-v2", "--output", str(output))
+    assert rejected.exit_code != 0
+    assert "self_management_config.enabled: true" in rejected.stderr
+    assert output.read_text(encoding="utf-8") == candidate
+
 
 def test_merge_config_for_migration(tmp_path):
     static = tmp_path / "static.yaml"

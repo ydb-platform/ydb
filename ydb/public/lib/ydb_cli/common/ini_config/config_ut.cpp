@@ -130,6 +130,9 @@ Y_UNIT_TEST_SUITE(IniConfigBasicTests) {
             port = 1234
             connect_timeout = 1.5
             use_ssl = false
+
+            [service.remote]
+            host = db.example.org
         )ini";
 
         TConfig cfg = TConfig::ReadIni(ini);
@@ -139,6 +142,18 @@ Y_UNIT_TEST_SUITE(IniConfigBasicTests) {
         UNIT_ASSERT_VALUES_EQUAL(local.At("port").As<ui16>(), 1234);
         UNIT_ASSERT_VALUES_EQUAL(local.At("connect_timeout").As<double>(), 1.5);
         UNIT_ASSERT(!local["use_ssl"].As<bool>(true));
+
+        // Fill missing connection parameters from typed defaults. An explicit
+        // false from the file takes precedence over the same default.
+        const auto& remote = cfg.At("service").At("remote");
+        const TConfig port = remote["port"].Or(ConstructValue(2135u));
+        const TConfig timeout = remote["connect_timeout"].Or(ConstructValue(2.5));
+        const TConfig ssl = ConstructValue(true);
+        UNIT_ASSERT_VALUES_EQUAL(remote["host"].As<TString>() + ":" + port.As<TString>(), "db.example.org:2135");
+        UNIT_ASSERT_VALUES_EQUAL(port.As<ui16>(), 2135);
+        UNIT_ASSERT_VALUES_EQUAL(timeout.As<double>(), 2.5);
+        UNIT_ASSERT_VALUES_EQUAL(remote["use_ssl"].Or(ssl).As<TString>(), "true");
+        UNIT_ASSERT(!local["use_ssl"].Or(ssl).As<bool>());
     }
 
     Y_UNIT_TEST(SectionBeforeAndAfterRootKeys) {

@@ -6,6 +6,7 @@ from ydb.tests.oss.ydb_sdk_import import ydb
 import json
 import os
 import logging
+import shlex
 import pytest
 
 import yatest
@@ -99,10 +100,13 @@ class TestExecuteScriptWithParams(BaseTestScriptingServiceWithDatabase):
                  "Table.key AS key, "\
                  "Table.value AS value "\
                  "FROM (SELECT $values AS lst) FLATTEN BY lst AS Table;"
-        output = self.execute_ydb_cli_command_with_db(
-            ["scripting", "yql", "-s", script, "--param",
-             "$values=[{\"key\":1,\"value\":\"one\"},{\"key\":2,\"value\":\"two\"}]"]
-        )
+        # The structured parameter from extended help should survive shell quoting unchanged.
+        help_text = self.execute_ydb_cli_command_with_db(["scripting", "yql", "-hh", "--help-ex"])
+        example, = [line[line.index("--param "):] for line in help_text.splitlines()
+                    if "--param " in line and "$values=" in line]
+        params = shlex.split(example)
+        assert params == ["--param", '$values=[{"key":1,"value":"one"},{"key":2,"value":"two"}]']
+        output = self.execute_ydb_cli_command_with_db(["scripting", "yql", "-s", script, *params])
         return self.canonical_result(output, self.tmp_path)
 
 

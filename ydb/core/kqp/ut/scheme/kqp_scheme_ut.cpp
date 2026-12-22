@@ -1,4 +1,3 @@
-#include "kqp_simulated_tenant_ut.h"
 #include "tiering_test_enums.h"
 
 #include <ydb/core/base/tablet_pipecache.h>
@@ -10,6 +9,7 @@
 #include <ydb/core/kqp/gateway/actors/scheme.h>
 #include <ydb/core/kqp/gateway/kqp_gateway.h>
 #include <ydb/core/kqp/ut/common/columnshard.h>
+#include <ydb/core/kqp/ut/common/kqp_simulated_tenant_ut.h>
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
 #include <ydb/core/kqp/ut/common/olap_indexes_enums.h>
 #include <ydb/core/protos/schemeshard/operations.pb.h>

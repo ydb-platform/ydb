@@ -1,5 +1,4 @@
-#include "kqp_simulated_tenant_ut.h"
-
+#include <ydb/core/kqp/ut/common/kqp_simulated_tenant_ut.h>
 #include <ydb/core/kqp/ut/common/kqp_ut_common.h>
 #include <ydb/core/change_exchange/change_exchange.h>
 #include <ydb/core/cms/console/console.h>

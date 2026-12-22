@@ -606,6 +606,14 @@ Y_UNIT_TEST_SUITE(SchemaSyncRounds) {
             }
         }
         UNIT_ASSERT(heldTid);
+        // Pause after setup: a pause during stream creation is covered by SchemaSyncStates.
+        env.WaitFor([&] {
+            const auto desc = env.Describe();
+            UNIT_ASSERT_C(!desc.GetState().HasError(), desc.ShortDebugString());
+            return AllOf(desc.GetTargets(), [&](const auto& target) {
+                return env.StreamState(target.GetId()) == ui32(TReplication::EStreamState::Ready);
+            });
+        }, "legacy streams ready");
 
         // Paused: no worker runs on the dropped sources.
         NKikimrSchemeOp::TReplicationDescription paused;

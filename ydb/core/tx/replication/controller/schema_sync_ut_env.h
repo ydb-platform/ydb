@@ -543,6 +543,15 @@ public:
         return result;
     }
 
+    // SrcStreams.State of a target; Max<ui32>() without a row.
+    ui32 StreamState(ui64 tid) {
+        const auto row = LocalQuery(Sprintf(R"((
+            (let key '('('ReplicationId (Uint64 '%lu)) '('TargetId (Uint64 '%lu))))
+            (return (AsList (SetResult 'R (SelectRow 'SrcStreams key '('State)))))
+        ))", GetReplicationId(), tid)).GetValue().GetStruct(0).GetOptional();
+        return row.HasOptional() ? row.GetOptional().GetStruct(0).GetOptional().GetUint32() : Max<ui32>();
+    }
+
     // Targets a round has marked initial sync done.
     ui32 SyncDoneTargets() {
         const auto rows = LocalQuery(R"((

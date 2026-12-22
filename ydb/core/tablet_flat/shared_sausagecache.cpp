@@ -180,6 +180,7 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache> {
     ui64 StatActiveBytes = 0;
     ui64 StatPassiveBytes = 0;
     ui64 StatLoadInFlyBytes = 0;
+    ui64 StatLoadInFlyPages = 0;
     ui64 StatMetadataBytes = 0;
 
     ui64 MemLimitBytes = 0;
@@ -1818,6 +1819,10 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache> {
         ScanRequests.Limit = Config.GetScanQueueInFlyLimit();
     }
 
+    ui64 GetLoadInFlyBodyBytes() const {
+        return StatLoadInFlyBytes - sizeof(TPage) * StatLoadInFlyPages;
+    }
+
     inline ui64 GetStatAllBytes() const {
         const ui64 pages = StatActiveBytes + StatPassiveBytes + StatLoadInFlyBytes;
         return pages + Min(StatMetadataBytes, Max<ui64>() - pages);
@@ -1888,14 +1893,17 @@ class TSharedPageCache : public TActorBootstrapped<TSharedPageCache> {
     inline void AddInFlyPages(ui64 count, ui64 size) {
         ui64 totalBytes = size + sizeof(TPage) * count;
         StatLoadInFlyBytes += totalBytes;
+        StatLoadInFlyPages += count;
         Counters.LoadInFlyPages->Add(count);
         Counters.LoadInFlyBytes->Add(totalBytes);
     }
 
     inline void RemoveInFlyPages(ui64 count, ui64 size) {
         ui64 totalBytes = size + sizeof(TPage) * count;
-        Y_ENSURE(StatLoadInFlyBytes >= totalBytes);
+        Y_ENSURE(StatLoadInFlyPages >= count);
+        Y_ENSURE(GetLoadInFlyBodyBytes() >= size);
         StatLoadInFlyBytes -= totalBytes;
+        StatLoadInFlyPages -= count;
         Counters.LoadInFlyPages->Sub(count);
         Counters.LoadInFlyBytes->Sub(totalBytes);
     }
@@ -1977,6 +1985,7 @@ public:
                     .MetadataBytes = StatMetadataBytes,
                     .ActivePagesReservationPercent = Config.GetActivePagesReservationPercent(),
                     .LimitCap = Config.HasMemoryLimit() ? Config.GetMemoryLimit() : Max<ui64>(),
+                    .InFlightReadBytes = GetLoadInFlyBodyBytes(),
                 });
         }
     }

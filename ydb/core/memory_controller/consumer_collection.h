@@ -28,6 +28,7 @@ private:
     std::atomic<ui64> MetadataBytes{ 0 };
     std::atomic<ui32> ActivePagesReservationPercent{ 0 };
     std::atomic<ui64> LimitCap{ Max<ui64>() };
+    std::atomic<ui64> InFlightReadBytes{ 0 };
 };
 
 // One registrant's slice of a distributed limit

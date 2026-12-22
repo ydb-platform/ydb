@@ -67,6 +67,7 @@ struct TConsumerState {
     const ui64 Consumption;
     const ui64 Demand;
     const ui64 Reclaimable;
+    const ui64 InFlightReadBytes;
     ui64 MinBytes = 0;
     ui64 MaxBytes = 0;
     bool CanZeroLimit = false;
@@ -78,6 +79,7 @@ struct TConsumerState {
         , Consumption(report.Used)
         , Demand(Max(report.Demand, Consumption))
         , Reclaimable(Min(report.Reclaimable, Consumption))
+        , InFlightReadBytes(report.InFlightReadBytes)
     {
     }
 
@@ -301,6 +303,8 @@ public:
         : Interval(interval)
         , MemTables(std::make_shared<TMemTableMemoryConsumersCollection>(counters))
         , ProcessMemoryInfoProvider(std::move(processMemoryInfoProvider))
+        , HasAllocatorRetentionStats(
+              tcmalloc::MallocExtension::GetNumericProperty("tcmalloc.page_heap_free").has_value())
         , Config(config)
         , ResourceBrokerSelfConfig(resourceBrokerConfig)
         , Counters(counters)
@@ -382,8 +386,10 @@ private:
 
         TVector<TConsumerState> consumers(::Reserve(2 + Collections.size()));
         ui64 consumersConsumption = 0;
+        ui64 inFlightReadBytes = 0;
         const auto addConsumer = [&](TConsumerState consumer) {
             consumersConsumption += consumer.Consumption;
+            inFlightReadBytes += consumer.InFlightReadBytes;
             consumers.push_back(std::move(consumer));
         };
         addConsumer(BuildConsumerState(
@@ -400,22 +406,29 @@ private:
         // allocatedMemory = otherConsumption + consumersConsumption
         ui64 otherConsumption = SafeDiff(processMemoryInfo.AllocatedMemory, consumersConsumption);
 
-        ui64 externalConsumption = 0;
-        if (hasMemTotalHardLimit && processMemoryInfo.AnonRss.has_value()
-                && processMemoryInfo.MemTotal.has_value() && processMemoryInfo.MemAvailable.has_value()) {
-            // externalConsumption + AnonRss + MemAvailable = MemTotal
-            externalConsumption = SafeDiff(
-                SafeDiff(processMemoryInfo.MemTotal.value(), processMemoryInfo.AnonRss.value()),
-                processMemoryInfo.MemAvailable.value());
-        }
+        const auto [externalConsumption, residentGrowthHeadroom, memTableResidentGrowthHeadroom] =
+            GetResidentBudget(
+                processMemoryInfo, consumersConsumption, inFlightReadBytes, hardLimitBytes,
+                hasMemTotalHardLimit, HasAllocatorRetentionStats);
 
         // targetConsumersConsumption + otherConsumption + externalConsumption = targetUtilizationBytes
         const ui64 targetConsumersConsumption = SafeDiff(
             SafeDiff(targetUtilizationBytes, otherConsumption), externalConsumption);
 
-        const bool reclaim = consumersConsumption > targetConsumersConsumption;
+        const ui64 targetGrowthHeadroom =
+            SafeDiff(targetConsumersConsumption, consumersConsumption);
+        const auto& memTable = consumers.front();
+        const ui64 requestedMemTableMinimumGrowth =
+            SafeDiff(memTable.MinBytes, memTable.Consumption);
+        const ui64 memTableMinimumGrowth =
+            Min(requestedMemTableMinimumGrowth, memTableResidentGrowthHeadroom);
+        const bool reclaim = consumersConsumption > targetConsumersConsumption
+            || requestedMemTableMinimumGrowth > targetGrowthHeadroom;
+        // The reclaim forecast accounts for retained usage. Charge the minimum growth separately.
         auto budgetCoefficient = BinarySearchCoefficient(
-            consumers, targetConsumersConsumption,
+            consumers,
+            reclaim ? SafeDiff(targetConsumersConsumption, memTableMinimumGrowth)
+                    : targetConsumersConsumption,
             reclaim ? EBudgetMode::Reclaim : EBudgetMode::Growth);
         const bool retainUsed = !reclaim && budgetCoefficient.has_value();
         if (!budgetCoefficient) {
@@ -430,16 +443,26 @@ private:
                                  .value_or(0.0) }
             : std::nullopt;
 
-        ui64 requestedGrowth = 0;
+        ui64 otherRequestedGrowth = 0;
         for (auto& consumer : consumers) {
             consumer.RequestedGrowth =
                 GetGrowthReservation(consumer, consumer.GetLimit(coefficient));
-            requestedGrowth += consumer.RequestedGrowth;
+            if (consumer.Kind != EMemoryConsumerKind::MemTable) {
+                otherRequestedGrowth += consumer.RequestedGrowth;
+            }
         }
-        // Minima shape nominal grants. Only headroom in measured usage can fund their growth.
-        const ui64 allowedGrowth =
-            Min(requestedGrowth, SafeDiff(targetConsumersConsumption, consumersConsumption));
-        const ui64 projectedConsumersConsumption = consumersConsumption + allowedGrowth;
+
+        // Reserve the MemTable threshold first. Funding its minimum can push usage above the allocator target,
+        // but the reservation must fit within the RSS ceiling of 95% of the hard limit.
+        const ui64 memTableGrowthBudget =
+            Min(Max(memTableMinimumGrowth, targetGrowthHeadroom), memTableResidentGrowthHeadroom);
+        const ui64 memTableGrowth = Min(memTable.RequestedGrowth, memTableGrowthBudget);
+        const ui64 otherAllowedGrowth =
+            Min(otherRequestedGrowth,
+                Min(SafeDiff(targetGrowthHeadroom, memTableGrowth),
+                    SafeDiff(residentGrowthHeadroom, memTableGrowth)));
+        const ui64 projectedConsumersConsumption =
+            consumersConsumption + memTableGrowth + otherAllowedGrowth;
 
         Counters->GetCounter("Stats/AnonRss")->Set(processMemoryInfo.AnonRss.value_or(0));
         Counters->GetCounter("Stats/CGroupLimit")->Set(processMemoryInfo.CGroupLimit.value_or(0));
@@ -481,16 +504,19 @@ private:
         ui64 growthRemainder = 0;
         for (const auto& consumer : consumers) {
             ui64 limitReduction = consumer.CanZeroLimit ? softLimitExcess : 0;
-            if (allowedGrowth < requestedGrowth) {
+            ui64 reservation = consumer.RequestedGrowth;
+            if (consumer.Kind == EMemoryConsumerKind::MemTable) {
+                reservation = memTableGrowth;
+            } else if (otherAllowedGrowth < otherRequestedGrowth) {
                 // Carry fractional grants so the issued growth budget matches the soft projection.
                 const auto numerator =
-                    static_cast<unsigned __int128>(consumer.RequestedGrowth) * allowedGrowth
+                    static_cast<unsigned __int128>(consumer.RequestedGrowth) * otherAllowedGrowth
                     + growthRemainder;
-                const ui64 reservation = static_cast<ui64>(numerator / requestedGrowth);
-                growthRemainder = static_cast<ui64>(numerator % requestedGrowth);
-                const ui64 growthReduction = consumer.RequestedGrowth - reservation;
-                limitReduction += Min(growthReduction, Max<ui64>() - limitReduction);
+                reservation = static_cast<ui64>(numerator / otherRequestedGrowth);
+                growthRemainder = static_cast<ui64>(numerator % otherRequestedGrowth);
             }
+            const ui64 growthReduction = consumer.RequestedGrowth - reservation;
+            limitReduction += Min(growthReduction, Max<ui64>() - limitReduction);
             const auto plan = PlanConsumerLimits(
                 consumer, consumer.GetLimit(coefficient), proportionalCoefficient, limitReduction);
             consumersLimitBytes += Min(plan.LimitBytes, ui64(Max<i64>()) - consumersLimitBytes);
@@ -910,6 +936,7 @@ private:
     TMap<EMemoryConsumerKind, TConsumerCollection> Collections;
     std::shared_ptr<TMemTableMemoryConsumersCollection> MemTables;
     const TIntrusiveConstPtr<IProcessMemoryInfoProvider> ProcessMemoryInfoProvider;
+    const bool HasAllocatorRetentionStats;
     NKikimrConfig::TMemoryControllerConfig Config;
     TResourceBrokerConfig ResourceBrokerSelfConfig;
     const TIntrusivePtr<::NMonitoring::TDynamicCounters> Counters;
@@ -917,6 +944,58 @@ private:
     std::optional<TResourceBrokerConfig> CurrentResourceBrokerConfig;
 };
 
+}
+
+TResidentBudget GetResidentBudget(
+    const TProcessMemoryInfo& info,
+    ui64 consumersConsumption,
+    ui64 inFlightReadBytes,
+    ui64 hardLimitBytes,
+    bool hasMemTotalHardLimit,
+    bool hasAllocatorRetentionStats)
+{
+    TResidentBudget budget;
+    // TCMalloc reports retained free bytes, including cache reserves after trimming.
+    // The portion held resident by live allocations estimates fragmentation.
+    // LFAlloc reports cumulative frees.
+    const ui64 retainedBytes = hasAllocatorRetentionStats ? info.AllocatorCachesMemory : 0;
+    const ui64 allocatorFootprint = info.AllocatedMemory + retainedBytes;
+
+    if (hasMemTotalHardLimit && info.MemTotal.has_value() && info.MemAvailable.has_value()) {
+        const ui64 hostBusyBytes = SafeDiff(info.MemTotal.value(), info.MemAvailable.value());
+        budget.ExternalConsumption =
+            SafeDiff(hostBusyBytes, info.AnonRss.value_or(allocatorFootprint));
+    }
+
+    const ui64 anonRss = info.AnonRss.value_or(0);
+    // Host-wide accounting already includes non-anonymous pages in external consumption
+    const ui64 observedRss = hasMemTotalHardLimit ? anonRss : Max(info.Rss.value_or(0), anonRss);
+    // Pending page bodies can still increase RSS after TBlockIO allocates their buffers.
+    // Charge their full size against growth headroom even if it overlaps the allocator footprint.
+    const ui64 outstandingBytes =
+        Max(inFlightReadBytes, SafeDiff(consumersConsumption, info.AllocatedMemory));
+    const auto getGrowthHeadroom = [&](ui64 limitBytes, ui64 residentBytes) {
+        const ui64 processLimit = SafeDiff(limitBytes, budget.ExternalConsumption);
+        return SafeDiff(SafeDiff(processLimit, residentBytes), outstandingBytes);
+    };
+
+    constexpr ui64 MemTableResidentLimitPercent = 95;
+    const ui64 memTableResidentLimit = static_cast<ui64>(
+        static_cast<unsigned __int128>(hardLimitBytes) * MemTableResidentLimitPercent / 100);
+    budget.MemTableGrowthHeadroom =
+        getGrowthHeadroom(memTableResidentLimit, observedRss ? observedRss : allocatorFootprint);
+
+    if (hasAllocatorRetentionStats) {
+        static const float ResidentGrowthLimitPercent =
+            NKikimrConfig::TMemoryControllerConfig().GetSoftLimitPercent();
+        const ui64 residentBytes = observedRss
+            ? SafeDiff(observedRss, Min(DefaultTcMallocPageCacheTargetBytes, retainedBytes))
+            : allocatorFootprint;
+        budget.GrowthHeadroom = getGrowthHeadroom(
+            GetPercent(ResidentGrowthLimitPercent, hardLimitBytes), residentBytes);
+    }
+
+    return budget;
 }
 
 IActor* CreateMemoryController(

@@ -5,7 +5,11 @@
 
 #include <library/cpp/monlib/dynamic_counters/counters.h>
 
+#include <util/generic/size_literals.h>
+
 namespace NKikimr {
+    inline constexpr ui64 DefaultTcMallocPageCacheTargetBytes = 512_MB;
+
     struct IAllocStats {
         virtual ~IAllocStats() = default;
         virtual void Update() = 0;

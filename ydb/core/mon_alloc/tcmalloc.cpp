@@ -616,7 +616,6 @@ class TTcMallocMonitor : public IAllocMonitor {
         static constexpr size_t MaxPageCacheTargetSize = 128ll << 30;
         static constexpr size_t MaxPageCacheReleaseRate = 128ll << 20;
 
-        static constexpr size_t DefaultPageCacheTargetSize = 512ll << 20;
         static constexpr size_t DefaultPageCacheReleaseRate = 8ll << 20;
 
         static constexpr ui64 DefaultUseDwarfBacktracePrinting = 0;
@@ -632,8 +631,7 @@ class TTcMallocMonitor : public IAllocMonitor {
                 64 << 10, MaxSamplingRate)
             , GuardedSamplingRate(MaxSamplingRate,
                 64 << 10, MaxSamplingRate)
-            , PageCacheTargetSize(DefaultPageCacheTargetSize,
-                0, MaxPageCacheTargetSize)
+            , PageCacheTargetSize(DefaultTcMallocPageCacheTargetBytes, 0, MaxPageCacheTargetSize)
             , PageCacheReleaseRate(DefaultPageCacheReleaseRate,
                 0, MaxPageCacheReleaseRate)
             , UseDwarfBacktracePrinting(DefaultUseDwarfBacktracePrinting,

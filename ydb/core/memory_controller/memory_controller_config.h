@@ -73,6 +73,20 @@ inline ui64 GetHardLimitBytes(const NKikimrConfig::TMemoryControllerConfig& conf
     return 2_GB; // fallback
 }
 
+struct TResidentBudget {
+    ui64 ExternalConsumption = 0;
+    ui64 GrowthHeadroom = Max<ui64>();
+    ui64 MemTableGrowthHeadroom = Max<ui64>();
+};
+
+TResidentBudget GetResidentBudget(
+    const TProcessMemoryInfo& info,
+    ui64 consumersConsumption,
+    ui64 inFlightReadBytes,
+    ui64 hardLimitBytes,
+    bool hasMemTotalHardLimit,
+    bool hasAllocatorRetentionStats);
+
 GET_LIMIT(SoftLimit)
 GET_LIMIT(TargetUtilization)
 GET_LIMIT(ActivitiesLimit)

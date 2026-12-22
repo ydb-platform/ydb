@@ -3632,7 +3632,7 @@ Y_UNIT_TEST_SUITE(TDqHashJoinBasicTest) {
         }
         TVector<ui64> keys;
         auto consume = [&](TSides<TSingleTuple> pair) {
-            if (!canSpill && keys.empty()) {
+            if (!spill && keys.empty()) {
                 UNIT_ASSERT_VALUES_EQUAL(probePagesRead, 1u);
             }
             const ui64 build = ReadUnaligned<ui64>(pair.Build.PackedData + layout->KeyColumnsOffset);
@@ -3663,39 +3663,59 @@ Y_UNIT_TEST_SUITE(TDqHashJoinBasicTest) {
         CheckAnyJoinKeys(false, CanSpill);
     }
 
+    Y_UNIT_TEST(TestAnyProbeSpillsKeysBeforeDeferredRows) {
+        TDqSetup<false, true> setup;
+        setup.Alloc.Ref().ForcefullySetMemoryYellowZone(true);
+        constexpr TSpillerSettings settings{.Buckets = 8, .BucketSizeBytes = 200, .SpillingPagesAtTime = 2};
+        constexpr TPhysicalJoin join{.Kind = EJoinKind::LeftOnly, .Preserved = ESide::Probe, .IsGrid = false};
+        auto layout = NPackedTuple::TTupleLayout::Create({
+            {.Role = NPackedTuple::EColumnRole::Key, .DataSize = sizeof(ui64)},
+            {.Role = NPackedTuple::EColumnRole::Payload, .DataSize = sizeof(ui64)}});
+        TSides<TAnyJoinTestSource> sources{{layout.Get()}, {layout.Get()}};
+        size_t pagesRead = 0;
+        sources.Probe.PagesRead = &pagesRead;
+        sources.Probe.AddKeys(15, /*collide=*/true);
+        sources.Probe.AddKeys(64, /*collide=*/true);
+        TVector<ui64> keys;
+        const auto writes = RunAnyJoin<settings, join>(setup, std::move(sources), {.Build = false, .Probe = true},
+            [&](TSingleTuple row, ESide) {
+                const ui64 key = ReadUnaligned<ui64>(row.PackedData + layout->KeyColumnsOffset);
+                UNIT_ASSERT_VALUES_EQUAL(pagesRead, key < 15 ? 1u : 2u);
+                UNIT_ASSERT_VALUES_EQUAL(ReadUnaligned<ui64>(row.PackedData + layout->PayloadOffset), pagesRead - 1);
+                keys.push_back(key);
+            });
+        // The first 15 keys fit in one page without payload. The remaining
+        // 64 full rows need seven pages, including the final partial page.
+        UNIT_ASSERT_VALUES_EQUAL(writes, 8u);
+        UNIT_ASSERT_VALUES_EQUAL(keys, FirstKeys(64));
+    }
+
     Y_UNIT_TEST(TestAnyProbeReplayReleasesOtherPartitions) {
         TDqSetup<false, true> setup;
-        // Only the predicted cost of growing the index triggers spilling. The
-        // yellow zone never forces a full batch out before the input ends.
+        // The last index must grow from 4 to 16 MiB. It fits on its own,
+        // but cannot grow while both other partitions still own their filters.
         setup.Alloc.Ref().ForcefullySetMemoryYellowZone(false);
         setup.Alloc.SetLimit(setup.Alloc.GetAllocated() + 30_MB);
-
         auto layout = NPackedTuple::TTupleLayout::Create({
             {.Role = NPackedTuple::EColumnRole::Key, .DataSize = sizeof(ui64)}});
         TSides<TAnyJoinTestSource> sources{{layout.Get()}, {layout.Get()}};
-        auto& probe = sources.Probe;
-        // Non-matching NULLs occupy 11 MiB in partition 1 without building an index.
-        const ui32 nullCount = 11_MB / layout->TotalRowSize;
-        probe.AddKeys(nullCount);
-        for (ui32 i = 0; i < nullCount; ++i) {
-            auto* row = probe.Pages.back().PackedTuples.data() + i * layout->TotalRowSize;
-            WriteUnaligned<ui32>(row, 1);
-            row[layout->BitmaskOffset] = 0;
-        }
-        // At 2^17 distinct keys the index in partition 0 grows from 4 to 16 MiB.
-        // Each partition fits on its own, but the growth cannot overlap partition 1.
         constexpr ui32 keyCount = 1u << 17;
-        probe.AddKeys(keyCount);
-        for (ui32 i = 0; i < keyCount; ++i) {
-            auto* row = probe.Pages.back().PackedTuples.data() + i * layout->TotalRowSize;
-            WriteUnaligned<ui32>(row, ReadUnaligned<ui32>(row) & ~(TestStorageSettings.Buckets - 1u));
+        for (ui32 bucket = 0; bucket < 3; ++bucket) {
+            const ui32 count = bucket == 2 ? keyCount : keyCount - 1;
+            sources.Probe.AddKeys(count);
+            auto& page = sources.Probe.Pages.back();
+            for (ui32 i = 0; i < count; ++i) {
+                auto* row = page.PackedTuples.data() + i * layout->TotalRowSize;
+                WriteUnaligned<ui64>(row + layout->KeyColumnsOffset, bucket * keyCount + i);
+                WriteUnaligned<ui32>(row, (ReadUnaligned<ui32>(row) & ~(TestStorageSettings.Buckets - 1u)) | bucket);
+            }
         }
 
         constexpr TPhysicalJoin join{.Kind = EJoinKind::LeftOnly, .Preserved = ESide::Probe, .IsGrid = false};
         ui32 rows = 0;
         const auto writes = RunAnyJoin<TestStorageSettings, join>(
             setup, std::move(sources), {.Build = false, .Probe = true}, [&](TSingleTuple, ESide) { ++rows; });
-        UNIT_ASSERT_VALUES_EQUAL(rows, nullCount + keyCount);
+        UNIT_ASSERT_VALUES_EQUAL(rows, 3 * keyCount - 2);
         UNIT_ASSERT_GT(writes, 0u);
     }
 
@@ -3711,11 +3731,45 @@ Y_UNIT_TEST_SUITE(TDqHashJoinBasicTest) {
         Test(std::move(td), BlockJoin);
     }
 
-    Y_UNIT_TEST_TWIN(TestAnyJoinRejectsFilters, BlockJoin) {
-        auto td = LeftFilterInnerTestData();
-        td.JoinSettings.Any = EAnyJoinSettings::Right;
-        UNIT_ASSERT_EXCEPTION_CONTAINS(Test(std::move(td), BlockJoin), yexception,
-                                       "ANY join does not support join filters");
+    Y_UNIT_TEST_QUAD(TestAnyJoinFiltersAndEqualNulls, BlockJoin, WithSpilling) {
+        using TKeys = TVector<std::optional<ui64>>;
+        for (auto build : {EBuildSide::Left, EBuildSide::Right}) {
+            TJoinTestData td;
+            td.Kind = EJoinKind::Left;
+            td.JoinSettings.BuildSide = build;
+            td.JoinSettings.Any = EAnyJoinSettings::Both;
+            td.JoinSettings.EqualNullsKeys = {0};
+            td.CommonFilter = RightGreaterThanLeftFilter(td.Setup.get(), 1);
+            const auto null = std::nullopt;
+            const TKeys left = {null, 1, 2, 8192, 9000};
+            const TVector<ui64> values = {10, 15, 20, 30, 5};
+            td.Left = ConvertVectorsToTuples(*td.Setup, left, values);
+
+            // The first NULL matches. Key 1 fails the pair filter. Neither
+            // duplicate may be reconsidered after restoring the ANY filter.
+            TKeys right = {null, 1};
+            TVector<ui64> payload = {30, 5};
+            for (ui64 i = 2; i <= 8192; ++i) {
+                right.push_back(i);
+                payload.push_back(40);
+            }
+            right.insert(right.end(), {null, 1, 2, 8192});
+            payload.insert(payload.end(), {60, 60, 60, 60});
+            td.Right = ConvertVectorsToTuples(*td.Setup, right, payload);
+            td.Result = ConvertVectorsToTuples(*td.Setup, left, values,
+                TKeys{null, null, 2, 8192, null}, TKeys{30, null, 40, 40, null});
+            if (WithSpilling) {
+                td.JoinMemoryConstraint = 1_MB;
+                td.ExpectsSpilling = true;
+            }
+            Test(std::move(td), BlockJoin);
+        }
+    }
+
+    Y_UNIT_TEST_TWIN(TestAnyJoinAllFilters, BlockJoin) {
+        auto td = AllFiltersInnerTestData();
+        td.JoinSettings.Any = EAnyJoinSettings::Both;
+        Test(std::move(td), BlockJoin);
     }
 
     Y_UNIT_TEST_TWIN(TestAnyJoinRejectsMark, BlockJoin) {

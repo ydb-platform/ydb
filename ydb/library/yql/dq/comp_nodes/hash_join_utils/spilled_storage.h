@@ -128,9 +128,21 @@ template <TSpillerSettings Settings> class TBucketsSpiller {
         , Assign_(assign)
     {}
 
+    bool CanSpill() const {
+        return !!Spiller_;
+    }
+
+    bool IsBucketSpilled(int index) const {
+        return Buckets_[index].IsSpilled();
+    }
+
     void AddRow(TSingleTuple tuple) {
         const int bucketIndex =
             Assign_ == EBucketAssign::RoundRobin ? NextRoundRobinBucket() : Settings.BucketIndex(tuple);
+        AddRow(tuple, bucketIndex);
+    }
+
+    void AddRow(TSingleTuple tuple, int bucketIndex) {
         TBucket& thisBucket = Buckets_[bucketIndex];
         thisBucket.BuildingPage.AppendTuple(tuple, Layout_);
         thisBucket.DetatchBuildingPageIfLimitReached<Settings.BucketSizeBytes>();

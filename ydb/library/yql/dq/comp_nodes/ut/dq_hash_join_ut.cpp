@@ -3552,14 +3552,15 @@ Y_UNIT_TEST_SUITE(TDqHashJoinBasicTest) {
     }
 
     struct TAnyJoinTestSource {
-        THolder<NPackedTuple::TTupleLayout> Layout = NPackedTuple::TTupleLayout::Create({
-            {.Role = NPackedTuple::EColumnRole::Key, .DataSize = sizeof(ui64)}});
-        TMKQLDeque<TPackResult> Pages;
+        const NPackedTuple::TTupleLayout* Layout;
+        TMKQLDeque<TPackResult> Pages{};
 
         void AddKeys(ui32 count, bool collide = false) {
             const TVector<ui64> keys = FirstKeys(count);
-            const ui8* columns[] = {reinterpret_cast<const ui8*>(keys.data())};
-            const ui8* valid[] = {nullptr};
+            const TVector<ui64> payload(Layout->PayloadColumns.empty() ? 0 : count, Pages.size());
+            const ui8* columns[] = {
+                reinterpret_cast<const ui8*>(keys.data()), reinterpret_cast<const ui8*>(payload.data())};
+            const ui8* valid[] = {nullptr, nullptr};
             auto& page = Pages.emplace_back();
             page.NTuples = count;
             page.PackedTuples.resize(count * Layout->TotalRowSize);
@@ -3578,52 +3579,121 @@ Y_UNIT_TEST_SUITE(TDqHashJoinBasicTest) {
             return Finish{};
         }
 
-        TVector<ui64> FetchDistinctKeys(const std::shared_ptr<TControlledWriteSpiller>& spiller, bool lowMemory) {
-            constexpr TSpillerSettings settings{.Buckets = 8, .BucketSizeBytes = 128, .SpillingPagesAtTime = 2};
-            NJoinPackedTuples::TAnyRows<settings> distinct(spiller, Layout.Get());
-            TVector<ui64> keys;
-            for (;;) {
-                auto page = distinct.FetchRow(*this, [&] { return lowMemory; });
-                if (std::holds_alternative<Finish>(page)) {
-                    break;
-                }
-                if (std::holds_alternative<Yield>(page)) {
-                    spiller->CompletePendingPuts();
-                    continue;
-                }
-                for (auto row : GetPayload(page)) {
-                    keys.push_back(ReadUnaligned<ui64>(row.PackedData + Layout->KeyColumnsOffset));
-                }
-            }
-            Sort(keys);
-            return keys;
+        bool Finished() const {
+            return Pages.empty();
         }
     };
 
+    template <TSpillerSettings Settings, TPhysicalJoin Join>
+    size_t RunAnyJoin(TDqSetup<false, true>& setup, TSides<TAnyJoinTestSource> sources, TSides<bool> any, auto consume) {
+        auto graph = setup.BuildGraph(setup.PgmBuilder->NewDataLiteral<ui64>(0));
+        auto& ctx = graph->GetContext();
+        auto spiller = std::make_shared<TControlledWriteSpillerFactory>(std::make_shared<TMockSpillerFactory>());
+        ctx.SpillerFactory = spiller;
+        const TSides<const NPackedTuple::TTupleLayout*> layouts{sources.Build.Layout, sources.Probe.Layout};
+        NJoinPackedTuples::THybridHashJoin<TAnyJoinTestSource, Settings, Join> join(
+            std::move(sources), ctx, "AnyJoin", layouts, any);
+        for (;;) {
+            auto status = join.MatchRows(ctx, consume, [] { return false; });
+            if (status == EFetchResult::Finish) {
+                break;
+            }
+            if (status == EFetchResult::Yield) {
+                UNIT_ASSERT_GT(spiller->PendingPuts(), 0u);
+                spiller->CompletePendingPuts();
+            }
+        }
+        UNIT_ASSERT_LE(spiller->MaxPendingPuts(), static_cast<size_t>(Settings.SpillingPagesAtTime));
+        return spiller->TotalPuts();
+    }
+
+    void CheckAnyJoinKeys(bool spill) {
+        TDqSetup<false, true> setup;
+        setup.Alloc.Ref().ForcefullySetMemoryYellowZone(spill);
+        constexpr TSpillerSettings settings{.Buckets = 8, .BucketSizeBytes = 200, .SpillingPagesAtTime = 2};
+        constexpr TPhysicalJoin join{.Kind = EJoinKind::Inner, .Preserved = ESide::Probe, .IsGrid = false};
+        auto layout = NPackedTuple::TTupleLayout::Create({
+            {.Role = NPackedTuple::EColumnRole::Key, .DataSize = sizeof(ui64)},
+            {.Role = NPackedTuple::EColumnRole::Payload, .DataSize = sizeof(ui64)}});
+        TSides<TAnyJoinTestSource> sources{{layout.Get()}, {layout.Get()}};
+        const ui32 count = spill ? 64 : 5000;
+        const ui32 firstPageRows = spill ? 32 : count;
+        for (ESide side : EachSide) {
+            auto& source = sources.SelectSide(side);
+            source.AddKeys(firstPageRows, /*collide=*/spill);
+            source.AddKeys(count, /*collide=*/spill);
+        }
+        TVector<ui64> keys;
+        auto consume = [&](TSides<TSingleTuple> pair) {
+            const ui64 build = ReadUnaligned<ui64>(pair.Build.PackedData + layout->KeyColumnsOffset);
+            const ui64 probe = ReadUnaligned<ui64>(pair.Probe.PackedData + layout->KeyColumnsOffset);
+            UNIT_ASSERT_VALUES_EQUAL(build, probe);
+            // The payload is the input page number. A duplicate on page 1 must
+            // never replace the first row, even across the final spill batch.
+            for (ESide side : EachSide) {
+                const auto* payload = pair.SelectSide(side).PackedData + layout->PayloadOffset;
+                UNIT_ASSERT_VALUES_EQUAL(ReadUnaligned<ui64>(payload), probe < firstPageRows ? 0u : 1u);
+            }
+            keys.push_back(probe);
+        };
+        const auto writes = RunAnyJoin<settings, join>(setup, std::move(sources), {.Build = true, .Probe = true}, consume);
+        Sort(keys);
+        UNIT_ASSERT_VALUES_EQUAL(keys, FirstKeys(count));
+        // With colliding hashes both sides spill the same partition. The 96 rows
+        // per side fill nine 10-row pages and one tail, each written exactly once.
+        UNIT_ASSERT_VALUES_EQUAL(writes, spill ? 20u : 0u);
+    }
+
     Y_UNIT_TEST(TestAnyRowsSpillCollidingKeys) {
-        TScopedAlloc alloc(__LOCATION__);
-        TAnyJoinTestSource source;
-        // All rows land in one bucket, which spills, and their hashes collide.
-        source.AddKeys(32, /*collide=*/true);
-        source.AddKeys(64, /*collide=*/true);
-        auto spiller = std::make_shared<TControlledWriteSpiller>(CreateMockSpiller());
-        UNIT_ASSERT_VALUES_EQUAL(source.FetchDistinctKeys(spiller, /*lowMemory=*/true), FirstKeys(64));
-        UNIT_ASSERT_GT(spiller->TotalPuts(), 0u);
-        UNIT_ASSERT_LE(spiller->MaxPendingPuts(), 2u);
+        CheckAnyJoinKeys(true);
     }
 
     Y_UNIT_TEST(TestAnyRowsDedupInMemory) {
-        TScopedAlloc alloc(__LOCATION__);
-        TAnyJoinTestSource source;
-        source.AddKeys(5000);
-        source.AddKeys(5000);
-        auto spiller = std::make_shared<TControlledWriteSpiller>(CreateMockSpiller());
-        UNIT_ASSERT_VALUES_EQUAL(source.FetchDistinctKeys(spiller, /*lowMemory=*/false), FirstKeys(5000));
-        UNIT_ASSERT_VALUES_EQUAL(spiller->TotalPuts(), 0u);
+        CheckAnyJoinKeys(false);
     }
 
-    Y_UNIT_TEST_TWIN(TestAnyJoinResumeProbe, BlockJoin) {
+    Y_UNIT_TEST(TestAnyProbeReplayReleasesOtherPartitions) {
+        TDqSetup<false, true> setup;
+        // Only the predicted cost of growing the index triggers spilling. The
+        // yellow zone never forces a full batch out before the input ends.
+        setup.Alloc.Ref().ForcefullySetMemoryYellowZone(false);
+        setup.Alloc.SetLimit(setup.Alloc.GetAllocated() + 30_MB);
+
+        auto layout = NPackedTuple::TTupleLayout::Create({
+            {.Role = NPackedTuple::EColumnRole::Key, .DataSize = sizeof(ui64)}});
+        TSides<TAnyJoinTestSource> sources{{layout.Get()}, {layout.Get()}};
+        auto& probe = sources.Probe;
+        // Non-matching NULLs occupy 11 MiB in partition 1 without building an index.
+        const ui32 nullCount = 11_MB / layout->TotalRowSize;
+        probe.AddKeys(nullCount);
+        for (ui32 i = 0; i < nullCount; ++i) {
+            auto* row = probe.Pages.back().PackedTuples.data() + i * layout->TotalRowSize;
+            WriteUnaligned<ui32>(row, 1);
+            row[layout->BitmaskOffset] = 0;
+        }
+        // At 2^17 distinct keys the index in partition 0 grows from 4 to 16 MiB.
+        // Each partition fits on its own, but the growth cannot overlap partition 1.
+        constexpr ui32 keyCount = 1u << 17;
+        probe.AddKeys(keyCount);
+        for (ui32 i = 0; i < keyCount; ++i) {
+            auto* row = probe.Pages.back().PackedTuples.data() + i * layout->TotalRowSize;
+            WriteUnaligned<ui32>(row, ReadUnaligned<ui32>(row) & ~(TestStorageSettings.Buckets - 1u));
+        }
+
+        constexpr TPhysicalJoin join{.Kind = EJoinKind::LeftOnly, .Preserved = ESide::Probe, .IsGrid = false};
+        ui32 rows = 0;
+        const auto writes = RunAnyJoin<TestStorageSettings, join>(
+            setup, std::move(sources), {.Build = false, .Probe = true}, [&](TSingleTuple, ESide) { ++rows; });
+        UNIT_ASSERT_VALUES_EQUAL(rows, nullCount + keyCount);
+        UNIT_ASSERT_GT(writes, 0u);
+    }
+
+    Y_UNIT_TEST_QUAD(TestAnyJoinResumeProbe, BlockJoin, WithSpilling) {
         auto td = HighFanoutInnerJoinTestData();
+        if (WithSpilling) {
+            td.JoinMemoryConstraint = 1_MB;
+            td.ExpectsSpilling = true;
+        }
         td.JoinSettings.Any = EAnyJoinSettings::Left;
         td.Left = ConvertVectorsToTuples(*td.Setup, TVector<ui64>{1, 1},
                                          TVector<TString>{TString(HighFanoutValueSize, 'P'), "duplicate"});

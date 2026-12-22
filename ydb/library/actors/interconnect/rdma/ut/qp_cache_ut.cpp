@@ -112,7 +112,7 @@ private:
     }
 
     void Finish(const TActorContext& ctx, bool success, TString error) {
-        auto result = MakeHolder<TEvQpCacheTestResult>();
+        auto result = THolder<TEvQpCacheTestResult>(NActors::NewEvent<TEvQpCacheTestResult>());
         result->Success = success;
         result->ProbeFoundEmptyCache = ProbeFoundEmptyCache;
         result->EmptyResults = EmptyResults;
@@ -294,7 +294,7 @@ TEST_F(TQpCacheTest, ConcurrentConsumers) {
         return startBarrier->Ready.load(std::memory_order_acquire) == ClientCount;
     }));
     for (const TActorId client : clients) {
-        env.ActorSystem->Send(new IEventHandle(client, edge, new TEvStartQpCacheTest), 0);
+        env.ActorSystem->Send(IEventHandle::Create(client, edge, NActors::NewEvent<TEvStartQpCacheTest>()), 0);
     }
 
     std::vector<TQueuePair::TPtr> qps;
@@ -352,8 +352,8 @@ TEST_F(TQpCacheTest, TerminalErrorDestroysCqWrapperBeforeQp) {
         return false;
     });
 
-    env.ActorSystem->Send(new IEventHandle(env.CqActor, edge,
-        new TEvPrivateInvalidateCq(env.Ctx, env.Cq, EIO)), 0);
+    env.ActorSystem->Send(IEventHandle::Create(env.CqActor, edge,
+        NActors::NewEvent<TEvPrivateInvalidateCq>(env.Ctx, env.Cq, EIO)), 0);
 
     // A newly returned handle proves that the invalidation was processed and
     // the old wrapper was removed from TCqActor's map.

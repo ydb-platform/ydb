@@ -84,7 +84,7 @@ namespace {
             if (!RetryPayload.empty()) {
                 request->Record.SetPayload(RetryPayload);
             }
-            TActivationContext::Schedule(TDuration::MilliSeconds(100), new IEventHandle(
+            TActivationContext::Schedule(TDuration::MilliSeconds(100), IEventHandle::Create(
                 ev->Sender, SelfId(), request.Release(), IEventHandle::FlagTrackDelivery, ev->Cookie));
         }
 
@@ -332,7 +332,7 @@ namespace {
                 LWPROBE(LoadPending, SelfId().ToString(), seq, attempts);
             }
             if (!Finished) {
-                Schedule(TDuration::Seconds(1), new TEvents::TEvWakeup);
+                Schedule(TDuration::Seconds(1), NActors::NewEvent<TEvents::TEvWakeup>());
             }
         }
 
@@ -365,7 +365,7 @@ namespace {
     private:
         void Connect() {
             if (!Resolved) {
-                Send(TActivationContext::ActorSystem()->InterconnectProxy(PeerNodeId), new TEvInterconnect::TEvConnectNode);
+                Send(TActivationContext::ActorSystem()->InterconnectProxy(PeerNodeId), NActors::NewEvent<TEvInterconnect::TEvConnectNode>());
             }
         }
 
@@ -385,7 +385,7 @@ namespace {
         void HandleDisconnected() {
             if (!Resolved) {
                 // The failed handshake consumed our request; retry within the original deadline.
-                Schedule(TDuration::MilliSeconds(100), new TEvents::TEvWakeup);
+                Schedule(TDuration::MilliSeconds(100), NActors::NewEvent<TEvents::TEvWakeup>());
             }
         }
 
@@ -464,7 +464,7 @@ namespace {
 
         constexpr ui64 N = 32;
         for (ui64 i = 0; i < N; ++i) {
-            cluster->GetNode(1)->GetActorSystem()->Send(new IEventHandle(
+            cluster->GetNode(1)->GetActorSystem()->Send(IEventHandle::Create(
                 echoId, collectorId, new TEvTest(i), IEventHandle::FlagTrackDelivery, i));
         }
 
@@ -486,7 +486,7 @@ namespace {
             auto* payloadCollector = new TPayloadCollectorActor;
             const TActorId payloadCollectorId = cluster->RegisterActor(payloadCollector, 2);
             const TString payload = MakeLoadPayload(1, 200000);
-            cluster->GetNode(1)->GetActorSystem()->Send(new IEventHandle(
+            cluster->GetNode(1)->GetActorSystem()->Send(IEventHandle::Create(
                 payloadCollectorId, collectorId, new TEvTest(1, payload)));
             WaitFor(TDuration::Seconds(20), [&] { return payloadCollector->GetCount() == 1; },
                 "large inline payload received over encrypted v2");
@@ -530,7 +530,7 @@ namespace {
             const TString payload = MakeLoadPayload(seq, 200000);
             auto ev = MakeHolder<TEvTest>(seq, payload);
             ev->AddPayload(TRope(payload));
-            cluster->GetNode(1)->GetActorSystem()->Send(new IEventHandle(collectorId, sender, ev.Release()));
+            cluster->GetNode(1)->GetActorSystem()->Send(IEventHandle::Create(collectorId, sender, ev.Release()));
 
             WaitFor(TDuration::Seconds(20), [&] { return collector->GetCount() >= seq; },
                 TStringBuilder() << "main/XDC payload event " << seq << " received for " << name);
@@ -699,7 +699,7 @@ Y_UNIT_TEST_SUITE(InterconnectSessionV2) {
 
         constexpr ui64 N = 32;
         for (ui64 i = 0; i < N; ++i) {
-            UNIT_ASSERT(directSession->Send(new IEventHandle(echoId, localId, new TEvTest(i))));
+            UNIT_ASSERT(directSession->Send(IEventHandle::Create(echoId, localId, new TEvTest(i))));
         }
 
         WaitFor(TDuration::Seconds(20), [&] { return callback->GetCount() >= N; },
@@ -756,7 +756,7 @@ Y_UNIT_TEST_SUITE(InterconnectSessionV2) {
         }
 
         const TActorId sender = cluster->RegisterActor(new TResponseCollectorActor(payload), 1);
-        cluster->GetNode(1)->GetActorSystem()->Send(new IEventHandle(
+        cluster->GetNode(1)->GetActorSystem()->Send(IEventHandle::Create(
             collectorId, sender, new TEvTest(1, payload), IEventHandle::FlagTrackDelivery, 1));
 
         WaitFor(TDuration::Seconds(20), [&] { return collector->GetCount() >= 1; },
@@ -1016,7 +1016,7 @@ Y_UNIT_TEST_SUITE(InterconnectSessionV2) {
 
         constexpr ui64 N = 16;
         for (ui64 i = 0; i < N; ++i) {
-            cluster->GetNode(1)->GetActorSystem()->Send(new IEventHandle(
+            cluster->GetNode(1)->GetActorSystem()->Send(IEventHandle::Create(
                 echoId, collectorId, new TEvTest(i), IEventHandle::FlagTrackDelivery, i));
         }
         WaitFor(TDuration::Seconds(20), [&] { return collector->GetCount() >= N; },
@@ -1039,7 +1039,7 @@ Y_UNIT_TEST_SUITE(InterconnectSessionV2) {
             payload[i] = static_cast<char>('a' + (i % 26));
         }
         const TActorId sender(1, 0, 0xBEEF, 0);
-        cluster->GetNode(1)->GetActorSystem()->Send(new IEventHandle(pcId, sender, new TEvTest(1, payload)));
+        cluster->GetNode(1)->GetActorSystem()->Send(IEventHandle::Create(pcId, sender, new TEvTest(1, payload)));
 
         WaitFor(TDuration::Seconds(20), [&] { return payloadCollector->GetCount() >= 1; },
             "large payload received over v2 fallback path");
@@ -1074,8 +1074,8 @@ Y_UNIT_TEST_SUITE(InterconnectSessionV2) {
         auto* c2 = new TResponseCollectorActor;
         const TActorId c1Id = cluster->RegisterActor(c1, 1);
         const TActorId c2Id = cluster->RegisterActor(c2, 2);
-        cluster->GetNode(1)->GetActorSystem()->Send(new IEventHandle(echo2, c1Id, new TEvTest(0), IEventHandle::FlagTrackDelivery, 0));
-        cluster->GetNode(2)->GetActorSystem()->Send(new IEventHandle(echo1, c2Id, new TEvTest(0), IEventHandle::FlagTrackDelivery, 0));
+        cluster->GetNode(1)->GetActorSystem()->Send(IEventHandle::Create(echo2, c1Id, new TEvTest(0), IEventHandle::FlagTrackDelivery, 0));
+        cluster->GetNode(2)->GetActorSystem()->Send(IEventHandle::Create(echo1, c2Id, new TEvTest(0), IEventHandle::FlagTrackDelivery, 0));
         WaitFor(TDuration::Seconds(20), [&] { return c1->GetCount() >= 1 && c2->GetCount() >= 1; },
             "v2 sessions established both ways");
         AssertV2InUse(*cluster, 1, 2);
@@ -1127,7 +1127,7 @@ Y_UNIT_TEST_SUITE(InterconnectSessionV2) {
         // trigger the connection and wait until it is up
         auto* collector = new TResponseCollectorActor;
         const TActorId collectorId = cluster->RegisterActor(collector, 1);
-        cluster->GetNode(1)->GetActorSystem()->Send(new IEventHandle(
+        cluster->GetNode(1)->GetActorSystem()->Send(IEventHandle::Create(
             echoId, collectorId, new TEvTest(0), IEventHandle::FlagTrackDelivery, 0));
         WaitFor(TDuration::Seconds(20), [&] { return collector->GetCount() >= 1 && monitor->Connects() >= 1; },
             "v2 session established and observed by monitor");
@@ -1166,7 +1166,7 @@ Y_UNIT_TEST_SUITE(InterconnectSessionV2) {
         AssertV2InUse(*cluster, 1, 2);
 
         // forcibly tear the session down
-        cluster->GetNode(1)->Send(cluster->InterconnectProxy(2, 1), new TEvInterconnect::TEvPoisonSession);
+        cluster->GetNode(1)->Send(cluster->InterconnectProxy(2, 1), NActors::NewEvent<TEvInterconnect::TEvPoisonSession>());
 
         // phase 2: a fresh session must be established transparently and carry the load
         runLoad(2000, "load after forced teardown stalled -- reconnect broken");
@@ -1202,7 +1202,7 @@ Y_UNIT_TEST_SUITE(InterconnectSessionV2) {
 
         // Initial connection attempts may already have produced disconnect notifications.
         const size_t disconnectsBeforeClose = monitor->Disconnects();
-        cluster->GetNode(1)->Send(cluster->InterconnectProxy(2, 1), new TEvInterconnect::TEvClosePeerSocket);
+        cluster->GetNode(1)->Send(cluster->InterconnectProxy(2, 1), NActors::NewEvent<TEvInterconnect::TEvClosePeerSocket>());
         WaitFor(TDuration::Seconds(20), [&] { return monitor->Disconnects() > disconnectsBeforeClose; },
             "disconnect observed after ClosePeerSocket");
 
@@ -1228,10 +1228,10 @@ Y_UNIT_TEST_SUITE(InterconnectSessionV2) {
         for (int round = 0; round < 15; ++round) {
             for (ui64 i = 0; i < 200; ++i) {
                 cluster->GetNode(1)->GetActorSystem()->Send(
-                    new IEventHandle(echoId, collectorId, new TEvTest(i)));
+                    IEventHandle::Create(echoId, collectorId, new TEvTest(i)));
             }
             Sleep(TDuration::MilliSeconds(15));
-            cluster->GetNode(1)->Send(cluster->InterconnectProxy(2, 1), new TEvInterconnect::TEvPoisonSession);
+            cluster->GetNode(1)->Send(cluster->InterconnectProxy(2, 1), NActors::NewEvent<TEvInterconnect::TEvPoisonSession>());
         }
 
         // recovery: after all the churn a clean load must complete fully over a freshly established session
@@ -1331,7 +1331,7 @@ Y_UNIT_TEST_SUITE(InterconnectSessionV2) {
         const TActorId sender(1, 0, 0xBEEF, 0);
         const TString payload = MakeLoadPayload(1, 1024 * 1024);
         cluster.GetNode(1)->GetActorSystem()->Send(
-            new IEventHandle(recipient, sender, new TEvTest(0, payload)));
+            IEventHandle::Create(recipient, sender, new TEvTest(0, payload)));
         WaitFor(TDuration::Seconds(10), [&] { return collector->GetCount() == 1; }, "bulk event received");
         UNIT_ASSERT_VALUES_EQUAL(collector->GetLastPayload(), payload);
         UNIT_ASSERT_GT(SessionHtmlCounter(cluster, 2, 1, "ReadBufferSize"), 4096);
@@ -1340,7 +1340,7 @@ Y_UNIT_TEST_SUITE(InterconnectSessionV2) {
         // separate short reads, irrespective of TCP's packet coalescing.
         for (size_t i = 1; i <= 32; ++i) {
             cluster.GetNode(1)->GetActorSystem()->Send(
-                new IEventHandle(recipient, sender, new TEvTest(i, "small")));
+                IEventHandle::Create(recipient, sender, new TEvTest(i, "small")));
             WaitFor(TDuration::Seconds(10), [&] { return collector->GetCount() == i + 1; },
                 "small event received");
         }
@@ -1391,7 +1391,7 @@ Y_UNIT_TEST_SUITE(InterconnectSessionV2) {
         auto ev = MakeHolder<TEvTest>(1);
         ev->AddPayload(TRope(payload));
         const TActorId sender(1, 0, 0xBEEF, 0);
-        cluster->GetNode(1)->GetActorSystem()->Send(new IEventHandle(collectorId, sender, ev.Release()));
+        cluster->GetNode(1)->GetActorSystem()->Send(IEventHandle::Create(collectorId, sender, ev.Release()));
 
         WaitFor(TDuration::Seconds(20), [&] { return collector->GetCount() >= 1; },
             "payload event received over v2 without XDC");
@@ -1427,7 +1427,7 @@ Y_UNIT_TEST_SUITE(InterconnectSessionV2) {
         const TActorId echoId = cluster.RegisterActor(new TEchoActor, 2);
         auto* collector = new TResponseCollectorActor;
         const TActorId collectorId = cluster.RegisterActor(collector, 1);
-        cluster.GetNode(1)->GetActorSystem()->Send(new IEventHandle(
+        cluster.GetNode(1)->GetActorSystem()->Send(IEventHandle::Create(
             echoId, collectorId, new TEvTest(1), IEventHandle::FlagTrackDelivery, 1));
         WaitFor(TDuration::Seconds(20), [&] { return collector->GetCount() >= 1; },
             "auth-only echo received over v1");
@@ -1460,7 +1460,7 @@ Y_UNIT_TEST_SUITE(InterconnectSessionV2) {
         auto roundTrip = [&](ui64 seqNo) {
             auto* collector = new TResponseCollectorActor;
             const TActorId collectorId = cluster.RegisterActor(collector, 1);
-            cluster.GetNode(1)->GetActorSystem()->Send(new IEventHandle(
+            cluster.GetNode(1)->GetActorSystem()->Send(IEventHandle::Create(
                 echoId, collectorId, new TEvTest(seqNo), IEventHandle::FlagTrackDelivery, seqNo));
             WaitFor(TDuration::Seconds(20), [&] { return collector->GetCount() >= 1; },
                 TStringBuilder() << "echo reply " << seqNo << " received");
@@ -1475,7 +1475,7 @@ Y_UNIT_TEST_SUITE(InterconnectSessionV2) {
 
         // Drop the session so the peers have to handshake again, then wait until traffic flows.
         auto reconnect = [&](ui64 seqNo) {
-            cluster.GetNode(1)->Send(cluster.InterconnectProxy(2, 1), new TEvInterconnect::TEvPoisonSession);
+            cluster.GetNode(1)->Send(cluster.InterconnectProxy(2, 1), NActors::NewEvent<TEvInterconnect::TEvPoisonSession>());
             roundTrip(seqNo);
         };
 

@@ -116,7 +116,7 @@ namespace NActors {
                     bool sendNotify;
                     if (!Actor.TaskQueue.Dequeue(tasks, &sendNotify)) {
                         if (sendNotify) {
-                            ActorSystem->Send(new IEventHandle(EvNotifyThreadStopped, 0, Actor.SelfId(), TActorId(),
+                            ActorSystem->Send(IEventHandle::Create(EvNotifyThreadStopped, 0, Actor.SelfId(), TActorId(),
                                 nullptr, TThread::CurrentThreadId()));
                         }
                         break;
@@ -218,7 +218,7 @@ namespace NActors {
                     StopThread();
                 }
             }
-            Schedule(TDuration::MilliSeconds(100), new TEvents::TEvWakeup);
+            Schedule(TDuration::MilliSeconds(100), NActors::NewEvent<TEvents::TEvWakeup>());
         }
 
         STRICT_STFUNC(StateFunc, {

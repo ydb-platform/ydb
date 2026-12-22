@@ -310,7 +310,7 @@ namespace NActors {
                         // TODO: Support distributed actor liveness checks
                         // through interconnect. Liveness events are local-only
                         // for now.
-                        return Send(std::make_unique<IEventHandle>(
+                        return Send(IEventHandle::Create(
                             TEvents::TSystem::ActorLivenessUnsure,
                             0,
                             ev->Sender,
@@ -365,8 +365,8 @@ namespace NActors {
                 const TString stackTrace = collectTrace
                     ? ExtractCurrentStackTrace()
                     : TString();
-                auto wrapped = std::make_unique<IEventHandle>(originalRecipient, sender,
-                    new TEvForwardSubscribeSession(ev.release(), activityIndex, eventTypeName, stackTrace),
+                auto wrapped = IEventHandle::CreateUnique(originalRecipient, sender,
+                    NActors::NewEvent<TEvForwardSubscribeSession>(ev.release(), activityIndex, eventTypeName, stackTrace),
                     flags, cookie, forwardOnNondelivery, std::move(traceId));
                 wrapped->Rewrite(TEvForwardSubscribeSession::EventType, recipient);
                 ev = std::move(wrapped);
@@ -389,7 +389,7 @@ namespace NActors {
                 }
                 if (target != actorId) {
                     // a race has occured, terminate newly created actor
-                    Send(new IEventHandle(TEvents::TSystem::Poison, 0, actorId, {}, nullptr, 0));
+                    Send(IEventHandle::Create(TEvents::TSystem::Poison, 0, actorId, {}, nullptr, 0));
                 }
             }
             recipient = target;
@@ -569,7 +569,7 @@ namespace NActors {
         Scheduler->PrepareStart();
         ExecutorThreadsPrepared = true;
         CpuManager->Start();
-        Send(MakeSchedulerActorId(), new TEvSchedulerInitialize(scheduleReaders, &CurrentTimestamp, &CurrentMonotonic));
+        Send(MakeSchedulerActorId(), NActors::NewEvent<TEvSchedulerInitialize>(scheduleReaders, &CurrentTimestamp, &CurrentMonotonic));
         Scheduler->Start();
 
         ForEachSubSystem(SubSystems, SubSystemOrder, [this](ISubSystem& subsystem) {

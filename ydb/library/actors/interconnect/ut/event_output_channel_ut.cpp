@@ -180,11 +180,11 @@ TSerializedEvent SerializeEvent(bool useXxhash, bool allowDisablingPayloadChecks
     ev->AddPayload(TRope(TString(5000, 'x')));
     UNIT_ASSERT(ev->AllowExternalDataChannel());
 
-    auto evHandle = MakeHolder<IEventHandle>(
+    auto evHandle = THolder<IEventHandle>(IEventHandle::Create(
         TActorId(),
         TActorId(),
         ev,
-        eventFlags);
+        eventFlags));
 
     channel.Push(*evHandle, pool, TInstant::Zero());
 
@@ -310,8 +310,8 @@ public:
         ev->Record.SetBuffer(CompleteSerializer
             ? TString("serialized event larger than configured limit")
             : TString(2 * TTcpPacketBuf::PacketDataLen, 'X'));
-        auto evHandle = MakeHolder<IEventHandle>(
-            SelfId(), ReplyTo, ev, IEventHandle::FlagTrackDelivery);
+        auto evHandle = THolder<IEventHandle>(IEventHandle::Create(
+            SelfId(), ReplyTo, ev, IEventHandle::FlagTrackDelivery));
         channel.Push(*evHandle, pool, TInstant::Zero());
 
         NInterconnect::TOutgoingStream mainStream(memPool);
@@ -358,7 +358,7 @@ void AssertXdcDeclareNotSerialized(IEventBase* ev, ui32 maxSerializedEventSize) 
     params.UseExternalDataChannel = true;
 
     TEventOutputChannel channel(1, 1, maxSerializedEventSize, metrics, params, nullptr);
-    auto evHandle = MakeHolder<IEventHandle>(TActorId(), TActorId(), ev);
+    auto evHandle = THolder<IEventHandle>(IEventHandle::Create(TActorId(), TActorId(), ev));
     channel.Push(*evHandle, pool, TInstant::Zero());
 
     NInterconnect::TOutgoingStream mainStream;
@@ -389,7 +389,7 @@ Y_UNIT_TEST_SUITE(EventOutputChannel) {
         for (ui64 blobId : {1, 2}) {
             auto* ev = new TEvTestSerialization;
             ev->Record.SetBlobID(blobId);
-            auto evHandle = MakeHolder<IEventHandle>(TActorId(), TActorId(), ev);
+            auto evHandle = THolder<IEventHandle>(IEventHandle::Create(TActorId(), TActorId(), ev));
             channel.Push(*evHandle, pool, TInstant::Zero());
         }
 
@@ -424,7 +424,7 @@ Y_UNIT_TEST_SUITE(EventOutputChannel) {
 
         auto* ev = new TEvTestSerialization;
         ev->Record.SetBuffer("serialized event larger than configured limit");
-        auto evHandle = MakeHolder<IEventHandle>(TActorId(), TActorId(), ev);
+        auto evHandle = THolder<IEventHandle>(IEventHandle::Create(TActorId(), TActorId(), ev));
         channel.Push(*evHandle, pool, TInstant::Zero());
 
         NInterconnect::TOutgoingStream mainStream;

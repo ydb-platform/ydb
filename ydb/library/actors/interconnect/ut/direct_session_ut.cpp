@@ -117,7 +117,7 @@ public:
 private:
     void Connect() {
         if (!Resolved) {
-            Send(ProxyId, new TEvInterconnect::TEvConnectNode);
+            Send(ProxyId, NActors::NewEvent<TEvInterconnect::TEvConnectNode>());
         }
     }
 
@@ -138,7 +138,7 @@ private:
         if (!Resolved) {
             // A failed initial handshake consumes the subscription request. Retry after the
             // proxy has had a chance to leave its error state, within GrabDirectSession's deadline.
-            Schedule(TDuration::MilliSeconds(100), new TEvents::TEvWakeup);
+            Schedule(TDuration::MilliSeconds(100), NActors::NewEvent<TEvents::TEvWakeup>());
         }
     }
 
@@ -163,7 +163,7 @@ private:
     void Handle(TEvInterconnect::TEvConnectNode::TPtr& ev) {
         if (!Rejected) {
             Rejected = true;
-            Send(ev->Sender, new TEvInterconnect::TEvNodeDisconnected(2), 0, ev->Cookie);
+            Send(ev->Sender, NActors::NewEvent<TEvInterconnect::TEvNodeDisconnected>(2), 0, ev->Cookie);
         } else {
             TActivationContext::Send(IEventHandle::Forward(ev, ProxyId));
         }
@@ -196,7 +196,7 @@ void WaitFor(TDuration timeout, TCallback&& cb, TStringBuf what) {
 }
 
 TAutoPtr<IEventHandle> MakeRequest(const TActorId& recipient, const TActorId& sender, ui64 seq) {
-    return new IEventHandle(recipient, sender, new TEvTest(seq));
+    return IEventHandle::Create(recipient, sender, new TEvTest(seq));
 }
 
 } // namespace

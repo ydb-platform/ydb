@@ -448,7 +448,7 @@ Y_UNIT_TEST_SUITE(TEventFlatTest) {
         auto buffers = serializer->Release(ev->CreateSerializationInfo(false));
         UNIT_ASSERT_VALUES_EQUAL(buffers->GetSize(), 0);
 
-        THolder<IEventHandle> handle(new IEventHandle(
+        auto handle = THolder<IEventHandle>(IEventHandle::Create(
             EvFlatEmpty, 0, TActorId(), TActorId(), buffers, 0));
 
         TEvFlatEmpty* loaded = handle->Get<TEvFlatEmpty>();
@@ -469,7 +469,7 @@ Y_UNIT_TEST_SUITE(TEventFlatTest) {
         auto oldBuffers = oldSerializer->Release(oldEv->CreateSerializationInfo(false));
         UNIT_ASSERT_VALUES_EQUAL(oldBuffers->GetSize(), 0);
 
-        THolder<IEventHandle> oldHandle(new IEventHandle(
+        auto oldHandle = THolder<IEventHandle>(IEventHandle::Create(
             EvFlatOptionalEmpty, 0, TActorId(), TActorId(), oldBuffers, 0));
 
         TEvFlatOptionalEmpty* loadedOld = oldHandle->Get<TEvFlatOptionalEmpty>();
@@ -487,7 +487,7 @@ Y_UNIT_TEST_SUITE(TEventFlatTest) {
         auto newBuffers = newSerializer->Release(newEv->CreateSerializationInfo(false));
         UNIT_ASSERT_VALUES_EQUAL(newBuffers->GetSize(), TEvFlatOptionalEmpty::TSchemeV1::HeaderSize);
 
-        THolder<IEventHandle> newHandle(new IEventHandle(
+        auto newHandle = THolder<IEventHandle>(IEventHandle::Create(
             EvFlatOptionalEmpty, 0, TActorId(), TActorId(), newBuffers, 0));
 
         TEvFlatOptionalEmpty* loadedNew = newHandle->Get<TEvFlatOptionalEmpty>();
@@ -516,7 +516,7 @@ Y_UNIT_TEST_SUITE(TEventFlatTest) {
         UNIT_ASSERT(ev->SerializeToArcadiaStream(serializer.Get()));
         auto buffers = serializer->Release(ev->CreateSerializationInfo(false));
 
-        THolder<IEventHandle> handle(new IEventHandle(
+        auto handle = THolder<IEventHandle>(IEventHandle::Create(
             EvFlatFixedFields, 0, TActorId(), TActorId(), buffers, 0));
 
         TEvFlatFixedFields* loaded = handle->Get<TEvFlatFixedFields>();
@@ -569,7 +569,7 @@ Y_UNIT_TEST_SUITE(TEventFlatTest) {
         UNIT_ASSERT(ev->SerializeToArcadiaStream(serializer.Get()));
         auto buffers = serializer->Release(ev->CreateSerializationInfo(false));
 
-        THolder<IEventHandle> handle(new IEventHandle(
+        auto handle = THolder<IEventHandle>(IEventHandle::Create(
             EvFlatRepeatedFields, 0, TActorId(), TActorId(), buffers, 0));
 
         TEvFlatRepeatedFields* loaded = handle->Get<TEvFlatRepeatedFields>();
@@ -619,7 +619,7 @@ Y_UNIT_TEST_SUITE(TEventFlatTest) {
         UNIT_ASSERT(ev->SerializeToArcadiaStream(serializer.Get()));
         auto buffers = serializer->Release(ev->CreateSerializationInfo(false));
 
-        THolder<IEventHandle> handle(new IEventHandle(
+        auto handle = THolder<IEventHandle>(IEventHandle::Create(
             EvFlatPayloadFields, 0, TActorId(), TActorId(), buffers, 0));
 
         TEvFlatPayloadFields* loaded = handle->Get<TEvFlatPayloadFields>();
@@ -653,7 +653,7 @@ Y_UNIT_TEST_SUITE(TEventFlatTest) {
         UNIT_ASSERT(ev->SerializeToArcadiaStream(serializer.Get()));
         auto buffers = serializer->Release(ev->CreateSerializationInfo(false));
 
-        THolder<IEventHandle> handle(new IEventHandle(
+        auto handle = THolder<IEventHandle>(IEventHandle::Create(
             EvFlatInlineFields, 0, TActorId(), TActorId(), buffers, 0));
 
         TEvFlatInlineFields* loaded = handle->Get<TEvFlatInlineFields>();
@@ -717,7 +717,7 @@ Y_UNIT_TEST_SUITE(TEventFlatTest) {
         UNIT_ASSERT(ev->SerializeToArcadiaStream(serializer.Get()));
         auto buffers = serializer->Release(ev->CreateSerializationInfo(false));
 
-        THolder<IEventHandle> handle(new IEventHandle(
+        auto handle = THolder<IEventHandle>(IEventHandle::Create(
             EvFlatPayloadFields, 0, TActorId(), TActorId(), buffers, 0));
 
         TEvFlatPayloadFields* loaded = handle->Get<TEvFlatPayloadFields>();
@@ -744,7 +744,7 @@ Y_UNIT_TEST_SUITE(TEventFlatTest) {
         UNIT_ASSERT(ev->SerializeToArcadiaStream(serializer.Get()));
         auto buffers = serializer->Release(ev->CreateSerializationInfo(false));
 
-        THolder<IEventHandle> handle(new IEventHandle(
+        auto handle = THolder<IEventHandle>(IEventHandle::Create(
             EvFlatMessage, 0, TActorId(), TActorId(), buffers, 0));
 
         TEvFlatMessage* loaded = handle->Get<TEvFlatMessage>();
@@ -759,7 +759,7 @@ Y_UNIT_TEST_SUITE(TEventFlatTest) {
 
     Y_UNIT_TEST(LoadOldVersion) {
         auto buffers = MakeV1Buffer(101, 202, {7, 8, 9, 10});
-        THolder<IEventHandle> handle(new IEventHandle(
+        auto handle = THolder<IEventHandle>(IEventHandle::Create(
             EvFlatMessage, 0, TActorId(), TActorId(), buffers, 0));
 
         TEvFlatMessage* loaded = handle->Get<TEvFlatMessage>();
@@ -774,7 +774,7 @@ Y_UNIT_TEST_SUITE(TEventFlatTest) {
 
     Y_UNIT_TEST(LoadOldVersionWithEmptyPayload) {
         auto buffers = MakeV1Buffer(101, 202, {});
-        THolder<IEventHandle> handle(new IEventHandle(
+        auto handle = THolder<IEventHandle>(IEventHandle::Create(
             EvFlatMessage, 0, TActorId(), TActorId(), buffers, 0));
 
         TEvFlatMessage* loaded = handle->Get<TEvFlatMessage>();
@@ -806,7 +806,7 @@ Y_UNIT_TEST_SUITE(TEventFlatTest) {
         UNIT_ASSERT_VALUES_EQUAL(static_cast<ui32>(constV2.template Array<TEvFlatMessage::TArrayFieldTag>()[1]), 8);
 
         auto buffers = MakeV1Buffer(501, 777, {5, 6});
-        THolder<IEventHandle> handle(new IEventHandle(
+        auto handle = THolder<IEventHandle>(IEventHandle::Create(
             EvFlatMessage, 0, TActorId(), TActorId(), buffers, 0));
 
         TEvFlatMessage* loaded = handle->Get<TEvFlatMessage>();
@@ -829,7 +829,7 @@ Y_UNIT_TEST_SUITE(TEventFlatTest) {
         WriteUnaligned<i64>(ptr + sizeof(ui8), 909);
 
         auto buffers = MakeSerializedData(TVector<TRope>{}, std::move(header));
-        THolder<IEventHandle> handle(new IEventHandle(
+        auto handle = THolder<IEventHandle>(IEventHandle::Create(
             EvFlatMessage, 0, TActorId(), TActorId(), buffers, 0));
 
         TEvFlatMessage* loaded = handle->Get<TEvFlatMessage>();
@@ -859,7 +859,7 @@ Y_UNIT_TEST_SUITE(TEventFlatTest) {
 
         const TVector<ui32> values = {100, 200, 300};
         auto buffers = MakeSerializedData({TRope(MakeArrayPayload(values))}, std::move(header));
-        THolder<IEventHandle> handle(new IEventHandle(
+        auto handle = THolder<IEventHandle>(IEventHandle::Create(
             EvFlatRepeatedFields, 0, TActorId(), TActorId(), buffers, 0));
 
         TEvFlatRepeatedFields* loaded = handle->Get<TEvFlatRepeatedFields>();
@@ -897,7 +897,7 @@ Y_UNIT_TEST_SUITE(TEventFlatTest) {
         UNIT_ASSERT_VALUES_EQUAL(rope->GetSize(), expectedWireSize);
 
         auto buffers = MakeIntrusive<TEventSerializedData>(std::move(*rope), TEventSerializationInfo{});
-        THolder<IEventHandle> handle(new IEventHandle(
+        auto handle = THolder<IEventHandle>(IEventHandle::Create(
             EvFlatMessage, 0, TActorId(), TActorId(), buffers, 0));
 
         TEvFlatMessage* loaded = handle->Get<TEvFlatMessage>();
@@ -913,7 +913,7 @@ Y_UNIT_TEST_SUITE(TEventFlatTest) {
         auto arcadiaBuffers = serializer->Release(ev->CreateSerializationInfo(false));
         UNIT_ASSERT_VALUES_EQUAL(arcadiaBuffers->GetSize(), expectedWireSize);
 
-        THolder<IEventHandle> arcadiaHandle(new IEventHandle(
+        auto arcadiaHandle = THolder<IEventHandle>(IEventHandle::Create(
             EvFlatMessage, 0, TActorId(), TActorId(), arcadiaBuffers, 0));
 
         TEvFlatMessage* arcadiaLoaded = arcadiaHandle->Get<TEvFlatMessage>();
@@ -957,7 +957,7 @@ Y_UNIT_TEST_SUITE(TEventFlatTest) {
         std::memcpy(ptr, values, sizeof(values));
 
         auto buffers = MakeIntrusive<TEventSerializedData>(TRope(std::move(buffer)), TEventSerializationInfo{});
-        THolder<IEventHandle> handle(new IEventHandle(
+        auto handle = THolder<IEventHandle>(IEventHandle::Create(
             EvFlatRepeatedFields, 0, TActorId(), TActorId(), buffers, 0));
 
         TEvFlatRepeatedFields* loaded = handle->Get<TEvFlatRepeatedFields>();
@@ -993,7 +993,7 @@ Y_UNIT_TEST_SUITE(TEventFlatTest) {
         auto buffers = serializer->Release(ev->CreateSerializationInfo(false));
         UNIT_ASSERT_VALUES_EQUAL(buffers->GetSize(), expectedWireSize);
 
-        THolder<IEventHandle> handle(new IEventHandle(
+        auto handle = THolder<IEventHandle>(IEventHandle::Create(
             EvFlatStrictArrayFields, 0, TActorId(), TActorId(), buffers, 0));
 
         TEvFlatStrictArrayFields* loaded = handle->Get<TEvFlatStrictArrayFields>();
@@ -1011,7 +1011,7 @@ Y_UNIT_TEST_SUITE(TEventFlatTest) {
         auto serializer = MakeHolder<TAllocChunkSerializer>();
         UNIT_ASSERT(ev->SerializeToArcadiaStream(serializer.Get()));
         auto buffers = serializer->Release(ev->CreateSerializationInfo(false));
-        THolder<IEventHandle> handle(new IEventHandle(
+        auto handle = THolder<IEventHandle>(IEventHandle::Create(
             EvFlatStrictBytesFields, 0, TActorId(), TActorId(), buffers, 0));
 
         TEvFlatStrictBytesFields* loaded = handle->Get<TEvFlatStrictBytesFields>();
@@ -1036,7 +1036,7 @@ Y_UNIT_TEST_SUITE(TEventFlatTest) {
         UNIT_ASSERT(ev->SerializeToArcadiaStream(serializer.Get()));
         auto buffers = serializer->Release(std::move(info));
 
-        THolder<IEventHandle> handle(new IEventHandle(
+        auto handle = THolder<IEventHandle>(IEventHandle::Create(
             EvFlatStrictBytesFields, 0, TActorId(), TActorId(), buffers, 0));
 
         TEvFlatStrictBytesFields* loaded = handle->Get<TEvFlatStrictBytesFields>();
@@ -1081,7 +1081,7 @@ Y_UNIT_TEST_SUITE(TEventFlatTest) {
             typename TScheme::TPayloadRef{.PayloadId = 1});
 
         auto buffers = MakeSerializedData({TRope(std::move(payloadBuf))}, std::move(header));
-        THolder<IEventHandle> handle(new IEventHandle(
+        auto handle = THolder<IEventHandle>(IEventHandle::Create(
             EvFlatMessage, 0, TActorId(), TActorId(), buffers, 0));
 
         TEvFlatMessage* loaded = handle->Get<TEvFlatMessage>();

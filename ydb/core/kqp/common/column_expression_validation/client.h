@@ -69,8 +69,15 @@ public:
     // Cookies increase for the lifetime of the owner, including after Stop().
     TStep Begin(const NActors::TActorContext& ctx, TAttemptOptions options,
         const NKikimrSchemeOp::TTableDescription& schema, const THashSet<TString>* targets = nullptr);
+
+    // Consumes discovery replies, validation responses, and delivery failures for validation requests.
+    // Unmatched events of these types, including stale delivery failures, return TPending.
+    // Other events return TNotHandled.
     TStep Handle(const NActors::TActorContext& ctx, NActors::IEventHandle& event);
     TStep Dispatch(const NActors::TActorContext& ctx);
+
+    // A matching timeout and Stop() end the attempt locally. KQP may still have the previous request
+    // queued or running and return OVERLOADED on retry from the same actor, even with a fresh cookie.
     TStep OnTimeout(const NActors::TActorContext& ctx, ui64 cookie);
     void Stop(const NActors::TActorContext& ctx);
     bool IsActive() const;

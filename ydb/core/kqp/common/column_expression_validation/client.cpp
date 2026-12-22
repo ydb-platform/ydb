@@ -113,7 +113,8 @@ TColumnExpressionValidationClient::TStep TColumnExpressionValidationClient::Hand
                 return SetRoute(ctx, ERouteOrigin::DiscoveredLocal, data.LocalNodeId, data.Database);
             }
             if (data.InfoEntries.empty()) {
-                return Fail(ctx, EFailure::EmptyBoard, StatusIds::UNAVAILABLE, {});
+                return Fail(ctx, EFailure::EmptyBoard, StatusIds::UNAVAILABLE,
+                    "No KQP node found for column expression validation");
             }
             const auto candidate = std::next(data.InfoEntries.begin(), RandomNumber(data.InfoEntries.size()));
             return SetRoute(ctx, ERouteOrigin::Board, candidate->first.NodeId(), data.Database);

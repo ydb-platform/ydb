@@ -387,7 +387,9 @@ Y_UNIT_TEST_SUITE(ColumnExpressionValidationClient) {
         const auto current = fixture.GrabNavigation()->Sender;
         CheckStep<TClient::TPending>(fixture.Deliver(old, new TEvDiscovery::TEvDiscoveryData()));
         UNIT_ASSERT(fixture.Client.IsActive());
-        CheckFailure(fixture.Deliver(current, new TEvDiscovery::TEvDiscoveryData()), TClient::EFailure::EmptyBoard, StatusIds::UNAVAILABLE);
+        const auto emptyBoard = fixture.Deliver(current, new TEvDiscovery::TEvDiscoveryData());
+        CheckFailure(emptyBoard, TClient::EFailure::EmptyBoard, StatusIds::UNAVAILABLE);
+        UNIT_ASSERT(!std::get<TClient::TFailure>(emptyBoard).GetErrorMessage().empty());
         UNIT_ASSERT(!fixture.Client.IsActive());
         UNIT_ASSERT_VALUES_EQUAL(sent, 0u);
     }
@@ -414,11 +416,19 @@ Y_UNIT_TEST_SUITE(ColumnExpressionValidationClient) {
         fixture.CheckRequest(fixture.LocalService(), "/Root", "/Root", 2);
         CheckStep<TClient::TPending>(fixture.Timeout(1));
         CheckStep<TClient::TPending>(fixture.Respond(1));
+        CheckStep<TClient::TPending>(fixture.Deliver(fixture.LocalService(),
+            new TEvents::TEvUndelivered(TRequest::EventType, TEvents::TEvUndelivered::ReasonActorUnknown), 1));
         UNIT_ASSERT(fixture.Client.IsActive());
+        CheckStep<TClient::TSuccess>(fixture.Respond(2));
+        UNIT_ASSERT(!fixture.Client.IsActive());
+
+        fixture.Begin(3);
+        fixture.Dispatch();
+        fixture.CheckRequest(fixture.LocalService(), "/Root", "/Root", 3);
         auto missingResult = MakeHolder<TResponse>();
         missingResult->Record.SetStatus(StatusIds::SUCCESS);
-        CheckFailure(fixture.Deliver(fixture.LocalCompiler, missingResult.Release(), 2), TClient::EFailure::MissingResult, StatusIds::UNAVAILABLE);
-        CheckStep<TClient::TPending>(fixture.Respond(2));
+        CheckFailure(fixture.Deliver(fixture.LocalCompiler, missingResult.Release(), 3), TClient::EFailure::MissingResult, StatusIds::UNAVAILABLE);
+        CheckStep<TClient::TPending>(fixture.Respond(3));
     }
 
     Y_UNIT_TEST(ExpirationAndLateSuccessAreDifferentFailures) {

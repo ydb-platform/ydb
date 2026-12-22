@@ -415,9 +415,9 @@ Y_UNIT_TEST_SUITE(KqpComputeSchedulerService) {
             UNIT_ASSERT(existing->GetSnapshot() == updated);
 
             if (MemoryEnabled) {
-                UNIT_ASSERT_VALUES_EQUAL(first->GetSnapshot()->AllMemoryFairShare, 300);
+                UNIT_ASSERT_VALUES_EQUAL(first->GetSnapshot()->MemoryFairShare, 300);
                 UNIT_ASSERT(second->GetSnapshot());
-                UNIT_ASSERT_VALUES_EQUAL(second->GetSnapshot()->AllMemoryFairShare, 300);
+                UNIT_ASSERT_VALUES_EQUAL(second->GetSnapshot()->MemoryFairShare, 300);
                 NScheduler::TSchedulableMemory firstMemory(first);
                 NScheduler::TSchedulableMemory secondMemory(second);
                 UNIT_ASSERT(!firstMemory.TryIncreaseUsage(301, false));

@@ -48,8 +48,7 @@ TQuery::TQuery(const TQueryId& id, const TDelayParams* delayParams, bool initial
     , ReadOnly(readOnly)
 {
     if (ReadOnly) {
-        AllMemoryFairShare = 0;
-        ElasticMemoryFairShare = 0;
+        MemoryFairShare = 0;
     }
 }
 
@@ -74,7 +73,7 @@ NSnapshot::TQuery* TQuery::TakeSnapshot() {
     newQuery->CpuUsage = CpuUsage;
     newQuery->CpuThrottle = CpuThrottle;
 
-    newQuery->AllMemoryDemand = MemoryDemand;
+    newQuery->MemoryDemand = MemoryDemand;
     newQuery->PendingOptionalDemand = PendingOptionalDemand;
     if (ReadOnly) {
         newQuery->MemoryLimit = 0;
@@ -90,18 +89,12 @@ void TQuery::CreateSnapshot(const NSnapshot::TPool& pool) {
     snapshot->CpuFairShare = pool.CpuFairShare > 0 ? pool.CpuFairShare : GetAllowMinFairShare();
     if (ReadOnly) {
         snapshot->MemoryLimit = 0;
-        AllMemoryFairShare = 0;
-        ElasticMemoryFairShare = 0;
+        MemoryFairShare = 0;
     } else {
-        const bool hasActiveShare = pool.AllMemoryFairShare > 0;
-        const ui64 allMemoryShare = hasActiveShare ? pool.AllMemoryFairShare : pool.AllMemoryStartShare;
-        const ui64 elasticMemoryShare = hasActiveShare ? pool.ElasticMemoryFairShare : pool.ElasticMemoryStartShare;
-        snapshot->AllMemoryFairShare = allMemoryShare;
-        snapshot->AllMemoryStartShare = allMemoryShare;
-        snapshot->ElasticMemoryFairShare = elasticMemoryShare;
-        snapshot->ElasticMemoryStartShare = elasticMemoryShare;
-        AllMemoryFairShare = allMemoryShare;
-        ElasticMemoryFairShare = elasticMemoryShare;
+        const ui64 memoryShare = pool.MemoryFairShare > 0 ? pool.MemoryFairShare : pool.MemoryStartShare;
+        snapshot->MemoryFairShare = memoryShare;
+        snapshot->MemoryStartShare = memoryShare;
+        MemoryFairShare = memoryShare;
     }
 
     SetSnapshot(snapshot);
@@ -288,12 +281,12 @@ NSnapshot::TPool* TPool::TakeSnapshot() {
         Counters->Read->Set(ReadBurstUsage);
         Counters->Throttle->Set(CpuBurstThrottle);
         Counters->MemoryLimit->Set(attrs.GetMemoryLimit());
-        Counters->MemoryUsage->Set(AllMemoryUsage);
+        Counters->MemoryUsage->Set(MemoryUsage);
     }
 
     if (IsLeaf()) {
         EraseChildrenIf<TQuery>([](const TQuery* query, long useCount) {
-            return query->IsClosing() && useCount == 1 && query->AllMemoryUsage == 0;
+            return query->IsClosing() && useCount == 1 && query->MemoryUsage == 0;
         });
         if (Counters) {
             Counters->Queries->Set(QueriesSize());
@@ -331,7 +324,7 @@ TDefaultPool::TDefaultPool(const TPoolId& id, const NMonitoring::TDynamicCounter
 
 NSnapshot::TPool* TDefaultPool::CreateSnapshot(const NStatic::TPoolPtr& pool) {
     auto* snapshot = new NSnapshot::TDefaultPool(shared_from_this(), Counters, pool);
-    snapshot->AllMemoryDemand = MemoryDemand;
+    snapshot->MemoryDemand = MemoryDemand;
     snapshot->PendingOptionalDemand = PendingOptionalDemand;
     return snapshot;
 }

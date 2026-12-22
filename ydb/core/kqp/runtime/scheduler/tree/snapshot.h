@@ -21,12 +21,10 @@ namespace NKikimr::NKqp::NScheduler::NHdrf::NSnapshot {
         ui64 CpuBurstUsage = 0;
         ui64 CpuBurstThrottle = 0;
 
-        ui64 AllMemoryFairShare = 0;
-        ui64 ElasticMemoryFairShare = 0;
-        ui64 AllMemoryStartShare = 0; // fallback weighted share for cold-starting a query when AllMemoryFairShare is 0
-        ui64 ElasticMemoryStartShare = 0;
-        ui64 AllMemoryDemand = 0;
-        ui64 AllMemoryUsage = 0;
+        ui64 MemoryFairShare = 0;
+        ui64 MemoryStartShare = 0; // fallback weighted share for cold-starting a query when MemoryFairShare is 0
+        ui64 MemoryDemand = 0;
+        ui64 MemoryUsage = 0;
         bool HasActiveMemoryConsumer = false;
 
         explicit TTreeElement(const std::shared_ptr<NDynamic::TTreeElement>& origin, const TStaticAttributes& attrs = {});
@@ -42,7 +40,6 @@ namespace NKikimr::NKqp::NScheduler::NHdrf::NSnapshot {
         void PublishQuerySnapshots(TQueriesToResume& queriesToResume);
 
     protected:
-        virtual void PrepareMemoryFairShare(double) {}
         virtual void PublishMemoryFairShare();
         virtual void DistributeMemoryFairShare(double reservePercent);
 
@@ -94,7 +91,6 @@ namespace NKikimr::NKqp::NScheduler::NHdrf::NSnapshot {
         ui64 UpdateMemoryBottomUp(double reservePercent) override;
 
     protected:
-        void PrepareMemoryFairShare(double reservePercent) override;
         void DistributeMemoryFairShare(double reservePercent) override;
     };
 
@@ -108,7 +104,6 @@ namespace NKikimr::NKqp::NScheduler::NHdrf::NSnapshot {
         ui64 PendingOptionalDemand = 0;
 
     protected:
-        void PrepareMemoryFairShare(double) override {}
         void PublishMemoryFairShare() override {}
         void DistributeMemoryFairShare(double reservePercent) override;
     };
@@ -116,9 +111,6 @@ namespace NKikimr::NKqp::NScheduler::NHdrf::NSnapshot {
     class TDatabase : public TPool {
     public:
         explicit TDatabase(const NDynamic::TPoolPtr& origin, const NStatic::TPoolPtr& pool = {});
-
-    protected:
-        void PrepareMemoryFairShare(double) override {}
     };
 
     class TRoot : public TPool {
@@ -137,8 +129,8 @@ namespace NKikimr::NKqp::NScheduler::NHdrf::NSnapshot {
         TQueriesToResume Update(const TRootPtr& previous);
 
     protected:
-        // NDynamic::TRoot::*MemoryFairShare holds the node total limits directly (updated by SetStaticTree),
-        // whereas snapshot *MemoryFairShare has defaultPoolsUsage subtracted for named-pool distribution.
+        // NDynamic::TRoot::MemoryFairShare holds the node total limit directly (updated by SetStaticTree),
+        // whereas snapshot MemoryFairShare has defaultPoolsUsage subtracted for named-pool distribution.
         void PublishMemoryFairShare() override {}
 
     public:

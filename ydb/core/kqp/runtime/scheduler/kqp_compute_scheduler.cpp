@@ -105,7 +105,7 @@ ui64 TComputeScheduler::GetTotalMemoryLimit() const {
 }
 
 ui64 TComputeScheduler::GetTotalMemoryUsage() const {
-    return Root->AllMemoryUsage;
+    return Root->MemoryUsage;
 }
 
 ui64 TComputeScheduler::GetTotalMemoryDemand() const {
@@ -286,7 +286,7 @@ bool TComputeScheduler::RemoveQuery(const NHdrf::TQueryId& queryId, const bool i
             auto* pool = query->GetParent();
             pool->UnregisterQuery(queryId);
             // 1 reference in local `query` + 1 reference in `TPool::Children`: no external consumer remains.
-            if (query.use_count() == 2 && query->AllMemoryUsage == 0) {
+            if (query.use_count() == 2 && query->MemoryUsage == 0) {
                 pool->DetachQuery(query);
             }
         }

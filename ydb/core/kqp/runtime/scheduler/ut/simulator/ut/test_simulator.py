@@ -203,7 +203,7 @@ class TestSimulator(unittest.TestCase):
             ("limits 4 1000 20", "ok"),
             ("pool p0 1000", "ok"), ("pool p1 1000", "ok"), ("pool p_zero 0", "ok"),
             ("query 1 p0", "ok"), ("demand 1 10", "ok"), ("update", "ok"),
-            # S3.1: idle p1 has AllMemoryFairShare=0 after B2, but gets AllMemoryStartShare=500 (Elastic=400) -> cold start works before update
+            # S3.1: idle p1 has MemoryFairShare=0 after B2, but gets MemoryStartShare=500 (elastic=400) -> cold start works before update
             ("query 2 p1", "ok"),
             ("avail 2", "400"),
             ("mem 2 50 0", "ok"),

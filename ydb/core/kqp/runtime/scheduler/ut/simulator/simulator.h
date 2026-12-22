@@ -276,12 +276,12 @@ public:
                     ? std::static_pointer_cast<NHdrf::NSnapshot::TPool>(database->GetPool(poolId))
                     : nullptr;
                 if (pool) {
-                    reply << " " << poolId << ":" << pool->CpuFairShare << ":" << pool->AllMemoryFairShare << ":" << pool->AllMemoryUsage;
+                    reply << " " << poolId << ":" << pool->CpuFairShare << ":" << pool->MemoryFairShare << ":" << pool->MemoryUsage;
                 }
             }
         } else if (cmd == "state_full") {
             const auto database = LastSnapshot ? LastSnapshot->GetDatabase(kDatabaseId) : nullptr;
-            const ui64 defaultUsage = DefaultPool ? ui64(DefaultPool->AllMemoryUsage) : 0;
+            const ui64 defaultUsage = DefaultPool ? ui64(DefaultPool->MemoryUsage) : 0;
             reply << "ok root:" << formatLimit(Scheduler.GetTotalMemoryLimit())
                   << ":" << Scheduler.GetTotalMemoryUsage()
                   << ":" << Scheduler.GetTotalMemoryDemand()
@@ -292,15 +292,15 @@ public:
                     : nullptr;
                 if (pool) {
                     const auto origin = pool->Origin.lock();
-                    const ui64 liveShare = origin ? ui64(origin->AllMemoryFairShare) : NHdrf::Infinity();
-                    const ui64 liveUsage = origin ? ui64(origin->AllMemoryUsage) : pool->AllMemoryUsage;
+                    const ui64 liveShare = origin ? ui64(origin->MemoryFairShare) : NHdrf::Infinity();
+                    const ui64 liveUsage = origin ? ui64(origin->MemoryUsage) : pool->MemoryUsage;
                     reply << " " << poolId
                           << ":" << pool->CpuFairShare
-                          << ":" << formatLimit(pool->AllMemoryFairShare)
-                          << ":" << formatLimit(pool->AllMemoryStartShare)
+                          << ":" << formatLimit(pool->MemoryFairShare)
+                          << ":" << formatLimit(pool->MemoryStartShare)
                           << ":" << formatLimit(liveShare)
                           << ":" << liveUsage
-                          << ":" << pool->AllMemoryDemand;
+                          << ":" << pool->MemoryDemand;
                 }
             }
         } else if (cmd == "qstate") {
@@ -315,8 +315,8 @@ public:
                 const auto& entry = Memories.at(qid);
                 const auto queryIt = Queries.find(qid);
                 const TString& poolId = std::get<NHdrf::TPoolId>(entry.Pool->GetId());
-                const ui64 parentShare = entry.Pool->AllMemoryFairShare;
-                const ui64 queryShare = queryIt != Queries.end() ? ui64(queryIt->second->AllMemoryFairShare) : parentShare;
+                const ui64 parentShare = entry.Pool->MemoryFairShare;
+                const ui64 queryShare = queryIt != Queries.end() ? ui64(queryIt->second->MemoryFairShare) : parentShare;
                 const ui64 liveDemand = queryIt != Queries.end()
                     ? ui64(queryIt->second->MemoryDemand)
                     : entry.Demand;

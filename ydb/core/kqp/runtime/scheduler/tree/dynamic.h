@@ -52,9 +52,8 @@ namespace NKikimr::NKqp::NScheduler::NHdrf::NDynamic {
         std::atomic<ui64> CpuBurstThrottle = 0;
         std::atomic<ui64> ReadBurstUsage = 0;
 
-        std::atomic<ui64> AllMemoryUsage = 0;
-        std::atomic<ui64> AllMemoryFairShare = Infinity();
-        std::atomic<ui64> ElasticMemoryFairShare = Infinity();
+        std::atomic<ui64> MemoryUsage = 0;
+        std::atomic<ui64> MemoryFairShare = Infinity();
 
         // TODO: implement Read resource - for now it's only per datashard.
 
@@ -168,16 +167,20 @@ namespace NKikimr::NKqp::NScheduler::NHdrf::NDynamic {
             return std::atomic_load(&StaticTree);
         }
 
+        double GetMandatoryMemoryReservePercent() const {
+            return MandatoryMemoryReservePercent;
+        }
+
         void SetStaticTree(NStatic::TRootPtr tree) {
-            const ui64 allMemoryLimit = Min<ui64>(tree->TotalMemoryLimit, tree->GetMemoryLimit());
-            AllMemoryFairShare = allMemoryLimit;
-            ElasticMemoryFairShare = CalculateElasticMemoryShare(allMemoryLimit, tree->MandatoryMemoryReservePercent);
+            MemoryFairShare = Min<ui64>(tree->TotalMemoryLimit, tree->GetMemoryLimit());
+            MandatoryMemoryReservePercent = tree->MandatoryMemoryReservePercent;
             std::atomic_store(&StaticTree, std::move(tree));
         }
 
     private:
         const TTimeProviderPtr TimeProvider;
         NStatic::TRootPtr StaticTree = std::make_shared<const NStatic::TRoot>();
+        std::atomic<double> MandatoryMemoryReservePercent = 0.0;
         struct {
             NMonitoring::TDynamicCounters::TCounterPtr TotalCpuLimit;
             NMonitoring::TDynamicCounters::TCounterPtr TotalMemoryLimit;

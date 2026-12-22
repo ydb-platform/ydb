@@ -3601,7 +3601,7 @@ void KqpRm::SchedulerQueryQuotaManager() {
     auto scheduler = MakeComputeScheduler();
     auto schedulerQuery = scheduler->AddOrUpdateQuery(DATABASE_ID, POOL_ID, 1);
     scheduler->UpdateFairShare();
-    UNIT_ASSERT_VALUES_EQUAL(schedulerQuery->GetSnapshot()->AllMemoryFairShare, POOL_MEMORY_LIMIT);
+    UNIT_ASSERT_VALUES_EQUAL(schedulerQuery->GetSnapshot()->MemoryFairShare, POOL_MEMORY_LIMIT);
 
     {
         auto tx = MakeTx(1, rm, POOL_ID, 100, DATABASE_ID);
@@ -3616,7 +3616,7 @@ void KqpRm::SchedulerQueryQuotaManager() {
         UNIT_ASSERT(query->AllocateTasks(2, 100 + 100 + 50, 150 + 150));
         UNIT_ASSERT_VALUES_EQUAL(query->GetCurrentQuota(), 250);
         UNIT_ASSERT_VALUES_EQUAL(usage(), 250);
-        UNIT_ASSERT_VALUES_EQUAL(schedulerQuery->AllMemoryUsage.load(), 250);
+        UNIT_ASSERT_VALUES_EQUAL(schedulerQuery->MemoryUsage.load(), 250);
         scheduler->UpdateFairShare();
         UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 250 + 300);
         UNIT_ASSERT_VALUES_EQUAL(schedulerQuery->MemoryDemand.load(), 550);
@@ -3720,7 +3720,7 @@ void KqpRm::SchedulerQueryQuotaManager() {
         UNIT_ASSERT_VALUES_EQUAL(usage(), 0);
         scheduler->UpdateFairShare();
         UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 0);
-        UNIT_ASSERT_VALUES_EQUAL(schedulerQuery->AllMemoryUsage.load(), 0);
+        UNIT_ASSERT_VALUES_EQUAL(schedulerQuery->MemoryUsage.load(), 0);
         UNIT_ASSERT_VALUES_EQUAL(schedulerQuery->MemoryDemand.load(), 0);
         UNIT_ASSERT_VALUES_EQUAL(tx->TxExecutionUnits.load(), 0);
         UNIT_ASSERT_VALUES_EQUAL(RmGauge("RM/ExternalMemory"), 0);
@@ -3730,7 +3730,7 @@ void KqpRm::SchedulerQueryQuotaManager() {
 }
 
 // Dynamic task allocations beyond initial ExternalMemory + ElasticMemory are reflected in scheduler demand
-// via live AllMemoryUsage without modifying declared AllMemoryDemand on the hot AllocateQuota/FreeQuota path.
+// via live MemoryUsage without modifying declared MemoryDemand on the hot AllocateQuota/FreeQuota path.
 void KqpRm::SchedulerQueryQuotaManagerGrowthUpdatesDemand() {
     SetComputeSchedulerMemoryFlag(true);
     StartRms();
@@ -3762,7 +3762,7 @@ void KqpRm::SchedulerQueryQuotaManagerGrowthUpdatesDemand() {
         UNIT_ASSERT_VALUES_EQUAL(schedulerQuery->MemoryDemand.load(), 100);
         scheduler->UpdateFairShare();
         UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 308);
-        UNIT_ASSERT_VALUES_EQUAL(schedulerQuery->GetSnapshot()->AllMemoryDemand, 308);
+        UNIT_ASSERT_VALUES_EQUAL(schedulerQuery->GetSnapshot()->MemoryDemand, 308);
 
         // Shrinking back lowers demand down to the remaining allocated/expected floor.
         t1.reset();
@@ -3771,7 +3771,7 @@ void KqpRm::SchedulerQueryQuotaManagerGrowthUpdatesDemand() {
         scheduler->UpdateFairShare();
         UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 100);
 
-        // Channel step growth beyond declared demand also updates snapshot demand purely via AllMemoryUsage.
+        // Channel step growth beyond declared demand also updates snapshot demand purely via MemoryUsage.
         auto cm = CreateChannelQuotaManager(query, 0, 16);
         UNIT_ASSERT(cm->AllocateQuota(250, /* isOptional = */ false)); // +256 aligned to 16 -> 356
         UNIT_ASSERT_VALUES_EQUAL(schedulerQuery->MemoryDemand.load(), 100);
@@ -3832,7 +3832,7 @@ void KqpRm::SchedulerQueryQuotaManagerDefaultPool() {
         auto query = CreateQueryQuotaManager(tx, memory);
 
         UNIT_ASSERT(query->AllocateTasks(1, 700));
-        UNIT_ASSERT_VALUES_EQUAL(pool->AllMemoryUsage.load(), 700);
+        UNIT_ASSERT_VALUES_EQUAL(pool->MemoryUsage.load(), 700);
         UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryUsage(), 700);
         scheduler->UpdateFairShare();
         UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 700);
@@ -3859,7 +3859,7 @@ void KqpRm::SchedulerQueryQuotaManagerDefaultPool() {
         query->FreeQuota(300);
     }
 
-    UNIT_ASSERT_VALUES_EQUAL(pool->AllMemoryUsage.load(), 0);
+    UNIT_ASSERT_VALUES_EQUAL(pool->MemoryUsage.load(), 0);
     UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryUsage(), 0);
     scheduler->UpdateFairShare();
     UNIT_ASSERT_VALUES_EQUAL(scheduler->GetTotalMemoryDemand(), 0);
@@ -4008,10 +4008,10 @@ void KqpRm::SchedulerTaskQuotaManagerOptional() {
             query->FreeQuota(600);
             const auto defaultPool = scheduler->GetOrCreateMemoryPool(DATABASE_ID, "");
             UNIT_ASSERT_VALUES_EQUAL(usage(), 160);
-            UNIT_ASSERT_VALUES_EQUAL(defaultPool->AllMemoryUsage.load(), 160);
+            UNIT_ASSERT_VALUES_EQUAL(defaultPool->MemoryUsage.load(), 160);
             cm.reset();
             UNIT_ASSERT_VALUES_EQUAL(usage(), 0);
-            UNIT_ASSERT_VALUES_EQUAL(defaultPool->AllMemoryUsage.load(), 0);
+            UNIT_ASSERT_VALUES_EQUAL(defaultPool->MemoryUsage.load(), 0);
             UNIT_ASSERT_VALUES_EQUAL(query->GetCurrentQuota(), 0);
         }
 

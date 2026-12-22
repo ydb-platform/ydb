@@ -27,24 +27,6 @@ TRoot* FindRoot(TTreeElement* element) {
     return root;
 }
 
-// Scales a compressed reachable budget proportionally to the leaf pool's Elastic/All share ratio
-// so compressed subtrees preserve their mandatory memory cushion without carrying per-query percent state.
-ui64 ScaleByElasticRatio(ui64 budget, const TTreeElement* ratioNode, const TTreeElement* fallbackNode) {
-    const TTreeElement* source = (ratioNode && ratioNode->AllMemoryFairShare != NHdrf::Infinity())
-        ? ratioNode
-        : fallbackNode;
-    const ui64 allMemoryShare = source ? source->AllMemoryFairShare.load() : NHdrf::Infinity();
-    const ui64 elasticMemoryShare = source ? source->ElasticMemoryFairShare.load() : NHdrf::Infinity();
-    if (budget == 0 || allMemoryShare == 0 || elasticMemoryShare == 0) {
-        return 0;
-    }
-    if (allMemoryShare == NHdrf::Infinity() || elasticMemoryShare >= allMemoryShare) {
-        return budget;
-    }
-    const long double scaled = static_cast<long double>(budget) * elasticMemoryShare / allMemoryShare;
-    return scaled >= static_cast<long double>(budget) ? budget : static_cast<ui64>(scaled);
-}
-
 bool TryIncrease(std::atomic<ui64>& usage, ui64 bytes, ui64 limit) {
     if (limit == NHdrf::Infinity()) {
         usage += bytes;
@@ -86,7 +68,7 @@ TSchedulableMemory::TSchedulableMemory(const TQueryPtr& query)
 {
     Y_ENSURE(query);
     auto* pool = query->GetParent();
-    FindRoot(pool);
+    Root = FindRoot(pool);
     if (dynamic_cast<const TDefaultPool*>(pool)) {
         SkippedDatabase = pool->GetParent();
     }
@@ -98,12 +80,16 @@ TSchedulableMemory::TSchedulableMemory(const TPoolPtr& pool)
     , SkippedDatabase(pool ? pool->GetParent() : nullptr)
 {
     Y_ENSURE(DemandLeaf, "Pool-level TSchedulableMemory without a query is only allowed for the default pool");
-    FindRoot(pool.get());
+    Root = FindRoot(pool.get());
 }
 
 TTreeElement* TSchedulableMemory::NextParent(const TTreeElement* node) const {
     TTreeElement* parent = node->GetParent();
     return parent && parent == SkippedDatabase ? parent->GetParent() : parent;
+}
+
+ui64 TSchedulableMemory::GetElasticLimit(ui64 budget) const {
+    return NHdrf::CalculateElasticMemoryShare(budget, Root->GetMandatoryMemoryReservePercent());
 }
 
 bool TSchedulableMemory::TryIncreaseUsage(ui64 bytes, bool optional, bool trackPendingDemand) {
@@ -120,27 +106,28 @@ bool TSchedulableMemory::TryIncreaseUsage(ui64 bytes, bool optional, bool trackP
     };
 
     if (optional && !SkippedDatabase) {
-        // Check ElasticMemoryFairShare on the leaf's own share and on any ancestor subtree whose
+        // Check the elastic ceiling on the leaf's own share and on any ancestor subtree whose
         // nominal share is compressed by sibling overshoot or an unpropagated limit shrink, while
         // keeping compliant subtrees isolated from peers using their own mandatory cushions.
         if (bytes <= static_cast<ui64>(std::numeric_limits<i64>::max()) && GetAvailability() < static_cast<i64>(bytes)) {
             recordOptionalRefusal();
             return false;
         }
-        if (!TryIncrease(leaf->AllMemoryUsage, bytes, leaf->ElasticMemoryFairShare)) {
+        if (!TryIncrease(leaf->MemoryUsage, bytes, GetElasticLimit(leaf->MemoryFairShare))) {
             recordOptionalRefusal();
             return false;
         }
         for (TTreeElement* node = NextParent(leaf); node; node = NextParent(node)) {
-            if (!TryIncrease(node->AllMemoryUsage, bytes, node->AllMemoryFairShare)) {
+            if (!TryIncrease(node->MemoryUsage, bytes, node->MemoryFairShare)) {
                 failed = node;
                 break;
             }
         }
     } else {
         for (TTreeElement* node = leaf; node; node = NextParent(node)) {
-            const ui64 limit = optional ? node->ElasticMemoryFairShare.load() : node->AllMemoryFairShare.load();
-            if (!TryIncrease(node->AllMemoryUsage, bytes, limit)) {
+            const ui64 share = node->MemoryFairShare;
+            const ui64 limit = optional ? GetElasticLimit(share) : share;
+            if (!TryIncrease(node->MemoryUsage, bytes, limit)) {
                 failed = node;
                 break;
             }
@@ -149,7 +136,7 @@ bool TSchedulableMemory::TryIncreaseUsage(ui64 bytes, bool optional, bool trackP
 
     if (failed) {
         for (TTreeElement* node = leaf; node != failed; node = NextParent(node)) {
-            node->AllMemoryUsage -= bytes;
+            node->MemoryUsage -= bytes;
         }
         recordOptionalRefusal();
         return false;
@@ -157,7 +144,7 @@ bool TSchedulableMemory::TryIncreaseUsage(ui64 bytes, bool optional, bool trackP
 
     if (optional && !SkippedDatabase && GetAvailability() < 0) {
         for (TTreeElement* node = leaf; node; node = NextParent(node)) {
-            [[maybe_unused]] const auto prevUsage = node->AllMemoryUsage.fetch_sub(bytes);
+            [[maybe_unused]] const auto prevUsage = node->MemoryUsage.fetch_sub(bytes);
             Y_DEBUG_ABORT_UNLESS(prevUsage >= bytes);
         }
         recordOptionalRefusal();
@@ -173,7 +160,7 @@ bool TSchedulableMemory::TryIncreaseUsage(ui64 bytes, bool optional, bool trackP
 
 void TSchedulableMemory::IncreaseUsage(ui64 bytes) {
     for (TTreeElement* parent = Leaf.get(); parent; parent = NextParent(parent)) {
-        parent->AllMemoryUsage += bytes;
+        parent->MemoryUsage += bytes;
     }
 }
 
@@ -205,17 +192,17 @@ void TSchedulableMemory::DecreaseUsage(ui64 bytes) {
         return;
     }
     for (TTreeElement* parent = Leaf.get(); parent; parent = NextParent(parent)) {
-        [[maybe_unused]] const auto prevUsage = parent->AllMemoryUsage.fetch_sub(bytes);
+        [[maybe_unused]] const auto prevUsage = parent->MemoryUsage.fetch_sub(bytes);
         Y_DEBUG_ABORT_UNLESS(prevUsage >= bytes);
     }
-    if (Leaf->AllMemoryUsage == 0) {
+    if (Leaf->MemoryUsage == 0) {
         ClearPendingOptionalDemand();
     }
 }
 
 void TSchedulableMemory::IncreasePendingOptionalDemand(ui64 bytes) {
     if (bytes) {
-        DemandLeaf->PendingOptionalDemand.fetch_add(bytes);
+        DemandLeaf->PendingOptionalDemand += bytes;
     }
 }
 
@@ -227,7 +214,7 @@ void TSchedulableMemory::DecreasePendingOptionalDemand(ui64 bytes) {
 }
 
 void TSchedulableMemory::SetPendingOptionalDemand(ui64 bytes) {
-    if (!bytes || PendingOptionalDemand.load(std::memory_order_relaxed) == bytes) {
+    if (!bytes || PendingOptionalDemand == bytes) {
         return;
     }
     IncreasePendingOptionalDemand(bytes);
@@ -235,7 +222,7 @@ void TSchedulableMemory::SetPendingOptionalDemand(ui64 bytes) {
 }
 
 void TSchedulableMemory::ClearPendingOptionalDemand() {
-    if (!PendingOptionalDemand.load(std::memory_order_relaxed)) {
+    if (!PendingOptionalDemand) {
         return;
     }
     DecreasePendingOptionalDemand(PendingOptionalDemand.exchange(0));
@@ -247,28 +234,27 @@ i64 TSchedulableMemory::GetAvailability() const {
         i64 availability = std::numeric_limits<i64>::max();
         for (const TTreeElement* node = boundedChild; node; node = NextParent(node)) {
             availability = Min(availability, CalculateAvailability(
-                node->AllMemoryUsage, node->ElasticMemoryFairShare));
+                node->MemoryUsage, GetElasticLimit(node->MemoryFairShare)));
         }
         return availability;
     }
 
-    const TTreeElement* leafPool = boundedChild->GetParent();
     i64 availability = CalculateAvailability(
-        boundedChild->AllMemoryUsage, boundedChild->ElasticMemoryFairShare);
+        boundedChild->MemoryUsage, GetElasticLimit(boundedChild->MemoryFairShare));
     for (const TTreeElement* node = boundedChild; ; ) {
         const TTreeElement* parent = NextParent(node);
         if (!parent) {
             break;
         }
-        const ui64 parentShare = parent->AllMemoryFairShare;
+        const ui64 parentShare = parent->MemoryFairShare;
         if (parentShare != NHdrf::Infinity()) {
-            const ui64 childUsage = boundedChild->AllMemoryUsage;
-            const ui64 parentUsage = parent->AllMemoryUsage;
+            const ui64 childUsage = boundedChild->MemoryUsage;
+            const ui64 parentUsage = parent->MemoryUsage;
             const ui64 siblingsUsage = parentUsage > childUsage ? parentUsage - childUsage : 0;
             const ui64 childReachable = parentShare > siblingsUsage ? parentShare - siblingsUsage : 0;
-            if (childReachable < boundedChild->AllMemoryFairShare) {
-                const ui64 elasticReachable = ScaleByElasticRatio(childReachable, leafPool, parent);
-                availability = Min(availability, CalculateAvailability(childUsage, elasticReachable));
+            if (childReachable < boundedChild->MemoryFairShare) {
+                availability = Min(availability, CalculateAvailability(
+                    childUsage, GetElasticLimit(childReachable)));
             }
             boundedChild = parent;
         }

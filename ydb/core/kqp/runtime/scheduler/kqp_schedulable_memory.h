@@ -7,7 +7,7 @@
 namespace NKikimr::NKqp::NScheduler {
 
 // The proxy-object between the memory consumers of a tx and the scheduler - like TSchedulableTask for the CPU.
-// The usage is accounted and checked against AllMemoryFairShare at the leaf and every ancestor up to the root. Thread safe.
+// The usage is accounted and checked against MemoryFairShare at the leaf and every ancestor up to the root. Thread safe.
 
 class TSchedulableMemory {
 public:
@@ -18,8 +18,8 @@ public:
     explicit TSchedulableMemory(const NHdrf::NDynamic::TPoolPtr& pool);
     ~TSchedulableMemory();
 
-    // Refused when the memory doesn't fit into AllMemoryFairShare; optional memory is refused past
-    // ElasticMemoryFairShare.
+    // Refused when the memory doesn't fit into MemoryFairShare; optional memory is refused past the
+    // elastic part of MemoryFairShare (leaving MandatoryMemoryReservePercent for mandatory allocations).
     bool TryIncreaseUsage(ui64 bytes, bool optional, bool trackPendingDemand = true);
     void DecreaseUsage(ui64 bytes);
 
@@ -35,12 +35,13 @@ public:
     void DecreasePendingOptionalDemand(ui64 bytes);
     void ClearPendingOptionalDemand();
 
-    // The least memory left within ElasticMemoryFairShare across the leaf and compressed ancestors.
+    // The least memory left within the elastic part of MemoryFairShare across the leaf and compressed ancestors.
     // Negative on overuse, |value| is the overuse.
     i64 GetAvailability() const;
 
 private:
     NHdrf::NDynamic::TTreeElement* NextParent(const NHdrf::NDynamic::TTreeElement* node) const;
+    ui64 GetElasticLimit(ui64 budget) const;
     void SetPendingOptionalDemand(ui64 bytes);
 
 private:
@@ -48,6 +49,7 @@ private:
     // after it's removed from the tree, and the pools are never removed.
     const std::shared_ptr<NHdrf::NDynamic::TTreeElement> Leaf;
     NHdrf::NDynamic::TMemoryDemandLeaf* const DemandLeaf = nullptr;
+    const NHdrf::NDynamic::TRoot* Root = nullptr;
     // Set for default-pool consumers so their usage is accounted on the default pool and node root without
     // consuming or checking the database's named-pool memory share.
     const NHdrf::NDynamic::TTreeElement* SkippedDatabase = nullptr;

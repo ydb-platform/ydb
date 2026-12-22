@@ -3475,8 +3475,9 @@ Y_UNIT_TEST_SUITE(TColumnShardTestReadWrite) {
         runtime.SimulateSleep(TDuration::Seconds(3));
         const auto rowsBefore = rows();
         UNIT_ASSERT_VALUES_EQUAL(rowsBefore, 75 * 1000);
-        UNIT_ASSERT_GT(portionsCount(false), 0);
-        UNIT_ASSERT_VALUES_EQUAL(portionsCount(true), 0);
+        // The first write of a new table is the planner's first batch and takes the empty line; the rest intersect it.
+        UNIT_ASSERT_GT(portionsCount(false), 1);
+        UNIT_ASSERT_VALUES_EQUAL(portionsCount(true), 1);
 
         // Compaction enabled: the stack is merged and taken to the line, and the request is answered OK once nothing
         // written before it is left outside the line.
@@ -3516,10 +3517,11 @@ Y_UNIT_TEST_SUITE(TColumnShardTestReadWrite) {
     }
 
     Y_UNIT_TEST(TilingSForcedCompactionCoversWritesWithoutTx) {
-        // A write without a transaction is committed past the step the shard has observed once a scan has been admitted
-        // at the end of that step, which a restarted shard takes for done. The snapshot of a forced compaction has to
-        // cover such a write all the same, or the request is answered with the write left unmerged. Without a delay
-        // trigger only the request merges anything; the settle time is one second, and test portions never count as small.
+        // A restarted shard has observed only its last planned step until its mediator time is ready, while the writes
+        // without a transaction were committed past that step. The snapshot of a forced compaction that comes at such a
+        // moment has to cover them all the same, or the request is answered with the writes left unmerged. Without a
+        // delay trigger only the request merges anything; the settle time is one second, and test portions never count
+        // as small.
         TForcedCompactionTest t("tiling-s", /*defaultStorageOnly=*/false,
             R"({"settle_time_seconds": 1, "accumulator_portion_size_limit": 1024, "delay_trigger_seconds": null})");
         const auto livePortions = [&] {
@@ -3529,31 +3531,25 @@ Y_UNIT_TEST_SUITE(TColumnShardTestReadWrite) {
             }
             return count;
         };
+        // A shard that has just started counts the step it has observed as read to its end, so the writes below are
+        // committed at the next one, past the plan step of the schema.
         t.Reboot();
         t.WriteBatchWithoutTx({ 0, 1000 });
         t.WriteBatchWithoutTx({ 0, 1000 });
         t.Runtime.SimulateSleep(TDuration::Seconds(3));
-        {
-            const auto& ordering = t.Controller->GetTheOnlyShard()->GetSnapshotOrdering();
-            UNIT_ASSERT_GT(ordering.GetMaxCommittedNoTxSnapshot().GetPlanStep(), ordering.GetMaxObservedStep());
-        }
         UNIT_ASSERT_VALUES_EQUAL(livePortions(), 2);
-        t.SendCompact(1, false);
-        UNIT_ASSERT_VALUES_EQUAL(t.WaitResult(), TForcedCompactionTest::TResult::OK);
-        UNIT_ASSERT_VALUES_EQUAL(livePortions(), 1);
 
-        // The same for a request that comes before the mediator time of a restarted shard is ready: the last planned
-        // step is all the shard has observed by then, and nothing can be merged yet.
-        t.WriteBatchWithoutTx({ 0, 1000 });
-        t.Runtime.SimulateSleep(TDuration::Seconds(3));
-        UNIT_ASSERT_VALUES_EQUAL(livePortions(), 2);
         TBlockEvents<TEvMediatorTimecast::TEvSubscribeReadStepResult> coordinatorReplies(t.Runtime);
         t.Reboot();
         t.Runtime.WaitFor("blocked coordinator reply", [&] {
             return !coordinatorReplies.empty();
         }, TDuration::Seconds(10));
-        t.SendCompact(2, false);
-        t.AssertNoReply("the write is left for the request to merge");
+        {
+            const auto& ordering = t.Controller->GetTheOnlyShard()->GetSnapshotOrdering();
+            UNIT_ASSERT_GT(ordering.GetMaxCommittedNoTxSnapshot().GetPlanStep(), ordering.GetMaxObservedStep());
+        }
+        t.SendCompact(1, false);
+        t.AssertNoReply("the writes are the request's to merge, and nothing is merged before mediator time is ready");
         UNIT_ASSERT_VALUES_EQUAL(livePortions(), 2);
         coordinatorReplies.Stop().Unblock();
         UNIT_ASSERT_VALUES_EQUAL(t.WaitResult(), TForcedCompactionTest::TResult::OK);

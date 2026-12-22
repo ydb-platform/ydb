@@ -3,6 +3,7 @@
 #include <ydb/core/tx/columnshard/engines/storage/optimizer/tiling/counters.h>
 #include <ydb/core/tx/columnshard/engines/storage/optimizer/tiling/tiling-s/planner.h>
 
+#include <library/cpp/json/json_reader.h>
 #include <library/cpp/testing/unittest/registar.h>
 #include <util/system/hp_timer.h>
 
@@ -375,9 +376,12 @@ Y_UNIT_TEST_SUITE(TilingSSettings) {
         const auto fromBroken = build();
         UNIT_ASSERT(fromBroken->DeserializeFromProto(broken));
         UNIT_ASSERT(fromBroken->IsEqualTo(build()));
-        // So does stored text that is not JSON.
+        // So does stored text that is not JSON. The parser forgives a lot, so the text is checked to be one it rejects.
+        const TString notJson = "!";
+        NJson::TJsonValue ignored;
+        UNIT_ASSERT(!NJson::ReadJsonFastTree(notJson, &ignored));
         IOptimizerPlannerConstructor::TProto garbled;
-        garbled.MutableTiling()->SetJson(R"({"trigger_height": ])");
+        garbled.MutableTiling()->SetJson(notJson);
         const auto fromGarbled = build();
         UNIT_ASSERT(fromGarbled->DeserializeFromProto(garbled));
         UNIT_ASSERT(fromGarbled->IsEqualTo(build()));

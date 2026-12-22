@@ -1188,9 +1188,10 @@ void TColumnShard::Handle(TEvDataShard::TEvCompactTable::TPtr& ev, const TActorC
         }
         ForcedCompactionActualizeSchema = cascade;
         ++ForcedCompactionOperation;
-        // Everything committed so far: up to the end of the last step the shard has observed, and up to the last write
-        // without a transaction, which is committed past that step when a scan has been admitted at its end. Both are
-        // known before mediator time is ready.
+        // Everything committed so far. On a ready shard that is the end of the last step it has observed: a write without
+        // a transaction may be committed past that step, but it is answered only when mediator time has reached it. A
+        // restarted shard whose mediator time is not ready has observed its last planned step only, and there the
+        // restored snapshot of the last such write is what covers the writes committed since.
         ForcedCompactionSnapshot =
             std::max(NOlap::TSnapshot::MaxForPlanStep(SnapshotOrdering.GetMaxObservedStep()), SnapshotOrdering.GetMaxCommittedNoTxSnapshot());
     }

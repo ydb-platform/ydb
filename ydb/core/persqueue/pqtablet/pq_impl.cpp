@@ -1683,7 +1683,7 @@ void TPersQueue::FillBatchInfo(
     }
     msg.LogicalMessageCount = static_cast<ui32>(cmd.GetLogicalMessageCount());
     msg.IsBatch = cmd.GetIsBatch();
-    if (cmd.GetPartNo() > 0) {
+    if (msg.PartNo > 0) {
         return;
     }
 

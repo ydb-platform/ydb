@@ -27,7 +27,7 @@ std::optional<TReaderMetrics::TDurations::ECodecKind> TReaderMetrics::TDurations
             return ECodecKind::Lzop;
         case Ydb::Topic::CODEC_ZSTD:
             return ECodecKind::Zstd;
-        case Ydb::Topic::CODEC_KAFKA_BATCH:
+        case Ydb::Topic::CODEC_BATCH_KAFKA:
             return ECodecKind::KafkaBatch;
         default:
             return codec >= Ydb::Topic::CODEC_CUSTOM && codec <= 19999 ? ECodecKind::Custom : ECodecKind::Unknown;

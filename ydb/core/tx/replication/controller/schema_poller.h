@@ -49,6 +49,7 @@ struct TSchemaRoundRequest {
     bool FollowTopics = false;
     bool JoinNewTopics = true; // EnableTopicReplication off: keep following known topics, join no new ones
     bool RowConsistency = true;
+    TString ConsumerName;
     TString TopicMirrorError; // why topics cannot be mirrored over the source connection; empty if they can
     // Targets made before the catalog: destinations described for adoption, streams Ready before the round.
     TString Database;

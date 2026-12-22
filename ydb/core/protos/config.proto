@@ -1829,6 +1829,16 @@ message TImmediateControlsConfig {
             MinValue: 0,
             MaxValue: 1,
             DefaultValue: 1 }];
+        optional uint64 MaxShardsToMerge = 22 [(ControlOptions) = {
+            Description: "Bounds the auto-merge walk: at most this many shards are merged into one operation (the byte caps cannot bound a stretch of empty shards)",
+            MinValue: 2,
+            MaxValue: 100000,
+            DefaultValue: 64 }];
+        optional uint64 SplitMergeInFlightLimit = 23 [(ControlOptions) = {
+            Description: "Default in-flight limit for split/merge operations when not explicitly configured via InFlightCounterConfig",
+            MinValue: 1,
+            MaxValue: 100000,
+            DefaultValue: 500 }];
     }
 
     message TTCMallocControls {

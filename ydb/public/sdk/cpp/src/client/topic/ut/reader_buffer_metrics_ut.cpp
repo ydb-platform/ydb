@@ -682,10 +682,10 @@ Y_UNIT_TEST_SUITE(ReaderBufferMetrics) {
         buffer.ReleaseDelivered(TDelivered().Add(taken, 1), NoEvents);
         state.Exporter->Start();
         // Each batch fails to decompress and is delivered as one message that carries the error.
-        buffer.DropUndecoded(&taken, Ydb::Topic::CODEC_KAFKA_BATCH, batch);
+        buffer.DropUndecoded(&taken, Ydb::Topic::CODEC_BATCH_KAFKA, batch);
         UNIT_ASSERT(WaitCount(*registry, labels, 1));
         CheckAge(registry, labels, t0, t0);
-        buffer.DropUndecoded(&empty, Ydb::Topic::CODEC_KAFKA_BATCH, batch);
+        buffer.DropUndecoded(&empty, Ydb::Topic::CODEC_BATCH_KAFKA, batch);
         UNIT_ASSERT(WaitCount(*registry, labels, 2));
         buffer.ReleaseDelivered(TDelivered().Add(taken, 1).Add(empty, 1), NoEvents);
         UNIT_ASSERT(WaitCount(*registry, labels, 0));

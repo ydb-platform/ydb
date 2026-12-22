@@ -1812,8 +1812,8 @@ public:
 
         if ((state == IKqpTransactionManager::PREPARED
                     || state == IKqpTransactionManager::EXECUTING)
-                && TxManager->ShouldReattach(ev->Get()->TabletId, TlsActivationContext->Now())) {
-            // Disconnected while waiting for other shards to prepare
+                && TxId
+                && TxManager->ShouldReattach(ev->Get()->TabletId, TlsActivationContext->Now(), ev->Get()->NotDelivered)) {
             YDB_LOG_NOTICE("Shard delivery problem detected; scheduling reattach to shard.",
                 {"logPrefix", this->LogPrefix},
                 {"tabletId", ev->Get()->TabletId},
@@ -1897,7 +1897,7 @@ public:
         const ui64 tabletId = ev->Get()->TabletId;
 
         YDB_LOG_ENSURE(TxManager->HasShard(tabletId));
-        auto& state = TxManager->GetReattachState(tabletId);
+        const auto& state = TxManager->GetReattachState(tabletId);
 
         YDB_LOG_DEBUG("Reattach to shard",
             {"logPrefix", this->LogPrefix},
@@ -1906,7 +1906,7 @@ public:
         YQL_ENSURE(TxId);
         Send(MakePipePerNodeCacheID(false), new TEvPipeCache::TEvForward(
             new TEvDataShard::TEvProposeTransactionAttach(tabletId, *TxId),
-            tabletId, /* subscribe */ true), 0, ++state.Cookie, NWilson::TTraceId(ParentTraceId));
+            tabletId, /* subscribe */ true), 0, state.Cookie, NWilson::TTraceId(ParentTraceId));
     }
 
     // Callers may flush only after accepting the resolve. A retry defers
@@ -6116,17 +6116,13 @@ public:
         }
 
         YDB_LOG_ENSURE(TxManager->HasShard(tabletId));
-        auto& state = TxManager->GetReattachState(tabletId);
+        const auto& state = TxManager->GetReattachState(tabletId);
 
         YDB_LOG_DEBUG("Reattach to shard",
             {"logPrefix", this->LogPrefix},
             {"tabletId", tabletId});
 
         YQL_ENSURE(TxId);
-        // For retryable commits the pipe failure already invalidated the previous attach.
-        if (!CommitRetryInfo) {
-            ++state.Cookie;
-        }
         Send(MakePipePerNodeCacheID(false), new TEvPipeCache::TEvForward(
             new TEvDataShard::TEvProposeTransactionAttach(tabletId, *TxId),
             tabletId, /* subscribe */ true, subscribeCookie), 0, state.Cookie, BufferWriteActorStateSpan.GetTraceId());
@@ -6145,6 +6141,22 @@ public:
             {});
     }
 
+    bool TryReattach(const TEvPipeCache::TEvDeliveryProblem& problem) {
+        const auto tabletId = problem.TabletId;
+        if (!TxId || IsImmediateCommit
+                || !TxManager->ShouldReattach(tabletId, TlsActivationContext->Now(), problem.NotDelivered)) {
+            return false;
+        }
+        const auto delay = TxManager->GetReattachState(tabletId).ReattachInfo.Delay;
+        YDB_LOG_NOTICE("Shard delivery problem detected; scheduling reattach to shard.",
+            {"logPrefix", this->LogPrefix},
+            {"tabletId", tabletId},
+            {"reattachDelay", delay});
+
+        Schedule(delay, new TEvPrivate::TEvReattachToShard(tabletId));
+        return true;
+    }
+
     void HandlePrepare(TEvPipeCache::TEvDeliveryProblem::TPtr& ev) {
         if (CommitRetryInfo) {
             const auto* subscription = CommitRetryInfo->PendingShardToSubscriptionCookie.FindPtr(ev->Get()->TabletId);
@@ -6158,15 +6170,7 @@ public:
             {"logPrefix", this->LogPrefix},
             {"tablet", ev->Get()->TabletId});
 
-        const auto state = TxManager->GetState(ev->Get()->TabletId);
-        if (state == IKqpTransactionManager::PREPARED && TxManager->ShouldReattach(ev->Get()->TabletId, TlsActivationContext->Now())) {
-            const auto& reattachState = TxManager->GetReattachState(ev->Get()->TabletId);
-            YDB_LOG_NOTICE("Shard delivery problem detected; scheduling reattach to shard.",
-                {"logPrefix", this->LogPrefix},
-                {"tabletId", ev->Get()->TabletId},
-                {"reattachDelay", reattachState.ReattachInfo.Delay});
-
-            Schedule(reattachState.ReattachInfo.Delay, new TEvPrivate::TEvReattachToShard(ev->Get()->TabletId));
+        if (TxManager->GetState(ev->Get()->TabletId) == IKqpTransactionManager::PREPARED && TryReattach(*ev->Get())) {
             return;
         }
 
@@ -6216,14 +6220,10 @@ public:
         }
 
         const auto state = TxManager->GetState(ev->Get()->TabletId);
-        if (state == IKqpTransactionManager::EXECUTING && TxManager->ShouldReattach(ev->Get()->TabletId, TlsActivationContext->Now())) {
-            const auto& reattachState = TxManager->GetReattachState(ev->Get()->TabletId);
-            YDB_LOG_NOTICE("Shard delivery problem detected; scheduling reattach to shard.",
-                {"logPrefix", this->LogPrefix},
-                {"tabletId", ev->Get()->TabletId},
-                {"reattachDelay", reattachState.ReattachInfo.Delay});
-
-            Schedule(reattachState.ReattachInfo.Delay, new TEvPrivate::TEvReattachToShard(ev->Get()->TabletId));
+        if (state == IKqpTransactionManager::FINISHED || state == IKqpTransactionManager::ERROR) {
+            return;
+        }
+        if (state == IKqpTransactionManager::EXECUTING && TryReattach(*ev->Get())) {
             return;
         }
 

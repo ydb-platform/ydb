@@ -7,6 +7,7 @@
 #include "schemeshard_impl.h"
 
 #include <ydb/core/engine/mkql_proto.h>
+#include <ydb/core/protos/generated_column.pb.h>
 #include <ydb/core/scheme/scheme_types_proto.h>
 
 #include <util/generic/algorithm.h>

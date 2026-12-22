@@ -1,7 +1,6 @@
 #include "schemeshard_audit_log.h"
 #include "schemeshard_impl.h"
 #include "schemeshard_import.h"
-#include "schemeshard_import_column_expression_validator.h"
 #include "schemeshard_import_flow_proposals.h"
 #include "schemeshard_import_getters.h"
 #include "schemeshard_import_kesus_restorer.h"
@@ -1555,10 +1554,6 @@ private:
             Send(schemeQueryExecutor, new TEvents::TEvPoisonPill());
             Self->RunningImportSchemeQueryExecutors.erase(schemeQueryExecutor);
         }
-        if (auto validator = std::exchange(item.ColumnExpressionValidator, {})) {
-            Send(validator, new TEvents::TEvPoisonPill());
-            Self->RunningImportColumnExpressionValidators.erase(validator);
-        }
         if (auto restorer = std::exchange(item.KesusRestorer, {})) {
             Send(restorer, new TEvents::TEvPoisonPill());
             Self->RunningImportKesusRestorers.erase(restorer);
@@ -1868,7 +1863,7 @@ private:
             case EState::Waiting: {
                 switch (item.State) {
                 case EState::GetScheme:
-                    if (item.SchemeGetter || item.ColumnExpressionValidator) {
+                    if (item.SchemeGetter || item.SchemeQueryExecutor) {
                         break;
                     }
                     if (!Self->TableProfilesLoaded) {
@@ -2038,13 +2033,14 @@ private:
         if (!msg.Success) {
             return CancelAndPersist(db, importInfo, msg.ItemIdx, msg.Error, "cannot get scheme");
         }
-        if (!IsImportDatabaseAvailable(*Self, importInfo->DomainPathId)) {
-            return CancelAndPersist(db, importInfo, msg.ItemIdx, "Import database no longer exists", "cannot get scheme");
-        }
 
         if (item.Table && !IsColumnTable(item) && !item.ValidatedTableColumns
             && HasColumnExpressions(item.Table->columns()))
         {
+            if (!IsImportDatabaseAvailable(*Self, importInfo->DomainPathId)) {
+                return CancelAndPersist(db, importInfo, msg.ItemIdx,
+                    "Import database no longer exists", "cannot validate column expressions");
+            }
             const auto startedAt = ctx.Monotonic();
             NKikimrSchemeOp::TTableDescription schema;
             Ydb::StatusIds::StatusCode status;
@@ -2055,9 +2051,9 @@ private:
 
             const auto database = TPath::Init(importInfo->DomainPathId, Self).PathString();
             // Keep GetScheme until the result and the downloaded scheme can be committed together.
-            item.ColumnExpressionValidator = ctx.Register(CreateImportColumnExpressionValidator(
+            item.SchemeQueryExecutor = ctx.Register(CreateImportColumnExpressionValidator(
                 Self->SelfId(), msg.ImportId, msg.ItemIdx, database, std::move(schema), startedAt));
-            Self->RunningImportColumnExpressionValidators.emplace(item.ColumnExpressionValidator);
+            Self->RunningImportSchemeQueryExecutors.emplace(item.SchemeQueryExecutor);
             return;
         }
 
@@ -2076,12 +2072,12 @@ private:
         auto importInfo = it->second;
         auto& item = importInfo->Items.at(msg.ItemIdx);
         // Each validation has its own actor ID. Its client matches individual KQP attempts.
-        if (item.State != EState::GetScheme || !item.ColumnExpressionValidator
-            || item.ColumnExpressionValidator != ColumnExpressionValidationResult->Sender)
+        if (item.State != EState::GetScheme || !item.SchemeQueryExecutor
+            || item.SchemeQueryExecutor != ColumnExpressionValidationResult->Sender)
         {
             return;
         }
-        Self->RunningImportColumnExpressionValidators.erase(std::exchange(item.ColumnExpressionValidator, {}));
+        Self->RunningImportSchemeQueryExecutors.erase(std::exchange(item.SchemeQueryExecutor, {}));
 
         NIceDb::TNiceDb db(txc.DB);
         if (!IsImportDatabaseAvailable(*Self, importInfo->DomainPathId)) {

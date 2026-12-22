@@ -4686,6 +4686,38 @@ Y_UNIT_TEST_SUITE(TImportTests) {
         UNIT_ASSERT_STRING_CONTAINS(ImportIssues(runtime, importId, Ydb::StatusIds::CANCELLED), issue);
     }
 
+    Y_UNIT_TEST(ColumnExpressionValidationRejectsDuplicateResult) {
+        TTestBasicRuntime runtime;
+        TTestEnv env(runtime, TTestEnvOptions().RunFakeConfigDispatcher(true).SetupKqpProxy(true));
+        runtime.GetAppData().FeatureFlags.SetEnableDefaultFromExpression(true);
+        TPortManager ports;
+        const auto port = ports.GetPort();
+        TS3Mock s3(ColumnExpressionBackup(), TS3Mock::TSettings(port));
+        UNIT_ASSERT(s3.Start());
+
+        TBlockEvents<NKqp::NPrivateEvents::TEvValidateColumnExpressionsRequest> requests(runtime);
+        constexpr ui64 importId = 100;
+        TestImport(runtime, importId, "/MyRoot", Sprintf(ImportTableRequest().c_str(), port));
+        runtime.WaitFor("column expression validation requested", [&] { return !requests.empty(); });
+
+        const auto& request = requests.front();
+        auto response = MakeHolder<NKqp::NPrivateEvents::TEvValidateColumnExpressionsResponse>();
+        response->Record.SetStatus(Ydb::StatusIds::SUCCESS);
+        auto& result = *response->Record.MutableResult();
+        for (ui32 i = 0; i < 2; ++i) {
+            auto& column = *result.AddColumns();
+            column.SetName("value");
+            column.MutableDefaultFromExpression();
+        }
+        runtime.Send(new IEventHandle(request->Sender, request->Recipient, response.Release(), 0, request->Cookie));
+        env.TestWaitNotification(runtime, importId);
+
+        UNIT_ASSERT_VALUES_EQUAL(requests.size(), 1u);
+        UNIT_ASSERT_STRING_CONTAINS(ImportIssues(runtime, importId, Ydb::StatusIds::CANCELLED),
+            "Duplicate validated column: value");
+        TestLs(runtime, "/MyRoot/Table", false, NLs::PathNotExist);
+    }
+
     Y_UNIT_TEST(ImportsValidateColumnExpressionsIndependently) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime, TTestEnvOptions().RunFakeConfigDispatcher(true).SetupKqpProxy(true));

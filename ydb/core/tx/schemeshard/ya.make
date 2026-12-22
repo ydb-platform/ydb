@@ -309,7 +309,6 @@ SRCS(
     schemeshard_impl.cpp
     schemeshard_impl.h
     schemeshard_import.cpp
-    schemeshard_import_column_expression_validator.cpp
     schemeshard_import_helpers.cpp
     schemeshard_import__cancel.cpp
     schemeshard_import__create.cpp

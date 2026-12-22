@@ -5964,9 +5964,6 @@ void TSchemeShard::Die(const TActorContext &ctx) {
     for (TActorId schemeQueryExecutor : RunningImportSchemeQueryExecutors) {
         ctx.Send(schemeQueryExecutor, new TEvents::TEvPoisonPill());
     }
-    for (TActorId validator : RunningImportColumnExpressionValidators) {
-        ctx.Send(validator, new TEvents::TEvPoisonPill());
-    }
     for (TActorId restorer : RunningImportKesusRestorers) {
         ctx.Send(restorer, new TEvents::TEvPoisonPill());
     }

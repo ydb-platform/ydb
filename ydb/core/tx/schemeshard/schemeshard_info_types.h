@@ -4239,8 +4239,7 @@ struct TImportInfo: public TSimpleRefCount<TImportInfo> {
         EChangefeedState ChangefeedState = EChangefeedState::CreateChangefeed;
         TTxId WaitTxId = InvalidTxId;
         TActorId SchemeGetter;
-        TActorId SchemeQueryExecutor;
-        TActorId ColumnExpressionValidator;
+        TActorId SchemeQueryExecutor; // KQP query preparation or column expression validation.
         TActorId KesusRestorer;
         int NextIndexIdx = 0;
         int NextChangefeedIdx = 0;

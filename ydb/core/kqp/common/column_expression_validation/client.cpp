@@ -4,6 +4,7 @@
 #include <ydb/core/base/path.h>
 #include <ydb/core/discovery/discovery.h>
 #include <ydb/core/kqp/common/simple/services.h>
+#include <ydb/library/actors/core/event_pb.h>
 #include <ydb/library/yql/public/ydb_issue/ydb_issue_message.h>
 
 #include <util/random/random.h>
@@ -74,6 +75,10 @@ TColumnExpressionValidationClient::TStep TColumnExpressionValidationClient::Disp
     }
     if (ctx.Now() >= Deadline) {
         return Expire(ctx);
+    }
+    if (!Route->IsLocal && Request->Record.ByteSizeLong() > EventMaxByteSize) {
+        return Fail(ctx, EFailure::RequestTooLarge, StatusIds::BAD_REQUEST,
+            "Column expression validation request exceeds the interconnect size limit");
     }
 
     const auto recipient = Route->IsLocal ? MakeKqpCompileServiceID(Route->NodeId) : MakeKqpColumnExpressionValidationID(Route->NodeId);

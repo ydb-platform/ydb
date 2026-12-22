@@ -33,6 +33,7 @@ public:
         InvalidDatabase,
         DiscoveryError,
         EmptyBoard,
+        RequestTooLarge,
         Undelivered,
         KqpError,
         Expired,

@@ -314,6 +314,41 @@ Y_UNIT_TEST_SUITE(ColumnExpressionValidationClient) {
         }
     }
 
+    Y_UNIT_TEST(OversizedRemoteRequestIsRejectedWithoutSending) {
+        TFixture fixture;
+        const TString database = "/Root/Tenant";
+        const auto start = fixture.Run([&](const auto& ctx) {
+            NKikimrSchemeOp::TTableDescription schema;
+            AddDefaultColumn(schema);
+            auto& expression = *schema.MutableColumns(0)->MutableDefaultFromExpression();
+            expression.SetExprText(TString(EventMaxByteSize, ' '));
+            return fixture.Client.Begin(ctx, {database, fixture.Deadline, 1, TClient::ERouteMode::BoardOnly}, schema);
+        });
+        CheckStep<TClient::TPending>(start);
+        const auto discoverer = fixture.GrabNavigation()->Sender;
+        auto result = MakeHolder<TEvDiscovery::TEvDiscoveryData>();
+        result->Database = database;
+        result->InfoEntries[fixture.RemoteCompiler] = {};
+        CheckStep<TClient::TReadyToSend>(fixture.Deliver(discoverer, result.Release()));
+
+        bool requestSent = false;
+        // Intercept attempts to send before the event reaches interconnect.
+        auto previousFilter = fixture.Runtime.SetEventFilter([&](auto&, auto& event) {
+            if (event->Type == TRequest::EventType) {
+                requestSent = true;
+                return true;
+            }
+            return false;
+        });
+        const auto step = fixture.Dispatch();
+        fixture.Runtime.SetEventFilter(std::move(previousFilter));
+
+        UNIT_ASSERT(!requestSent);
+        CheckFailure(step, TClient::EFailure::RequestTooLarge, StatusIds::BAD_REQUEST);
+        UNIT_ASSERT(!IsRetryableColumnExpressionValidationStatus(std::get<TClient::TFailure>(step).Status));
+        UNIT_ASSERT(!fixture.Client.IsActive());
+    }
+
     Y_UNIT_TEST(DiscoveryErrorsMapToYdbStatusesAndAreTerminal) {
         using TDiscoveryError = TEvDiscovery::TEvError;
         struct TScenario {

@@ -295,6 +295,15 @@ void ReadSetting(const NProtoBuf::Message& entry, const TString& query, const TV
         issues.AddIssue(TStringBuilder() << "Invalid string literal for " << name);
         return;
     }
+    // Older dumps wrote references verbatim. Interpreting a raw \x62 as 'b'
+    // could silently bind a table or a data source to a different object.
+    const auto value = literal.SubStr(1, literal.size() - 2);
+    if ((name == "DATA_SOURCE" || TStringBuf(name).EndsWith("_SECRET_NAME") || TStringBuf(name).EndsWith("_SECRET_PATH"))
+        && literal.front() == '\'' && value.Contains('\\') && value != EscapeSqlString(decoded.Str()))
+    {
+        issues.AddIssue(TStringBuilder() << "Ambiguous escape in " << name << ". Recreate the dump with an updated client.");
+        return;
+    }
 
     // ANTLR counts Unicode code points within a line. TString::replace takes byte offsets.
     TStringBuf line = query;

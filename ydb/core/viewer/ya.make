@@ -106,8 +106,6 @@ SRCS(
     viewer_tabletcounters.h
     viewer_tabletinfo.h
     viewer_tenantinfo.h
-    viewer_tenantinfo_access.cpp
-    viewer_tenantinfo_access.h
     viewer_tenants.h
     viewer_topicinfo.h
     viewer_vdiskinfo.h

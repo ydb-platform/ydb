@@ -874,8 +874,6 @@ public:
 
         auto lightLimit = CaFactory_->MkqlLightProgramMemoryLimit.load();
         auto heavyLimit = CaFactory_->MkqlHeavyProgramMemoryLimit.load();
-        // Memory estimation and actor creation both require complete programs.
-        ev->Get()->RestoreStagePrograms();
         const ui32 tasksCount = msg.GetTasks().size();
 
         // The initial memory (M) of a task is the limit it's started with, the elastic one (E) - what it's expected to grow by
@@ -883,18 +881,19 @@ public:
             ui64 Initial = 0;
             ui64 Elastic = 0;
         };
-        auto taskMemoryOf = [&](const NYql::NDqProto::TDqTask& dqTask) {
-            const ui64 initialLimit = !EnableSmallComputeMemoryAllocations && IsHeavyProgram(dqTask) ? heavyLimit : lightLimit;
+        auto taskMemoryOf = [&](const NYql::NDq::TDqTaskSettings& task) {
+            const auto& program = task.GetProgramTask();
+            const ui64 initialLimit = !EnableSmallComputeMemoryAllocations && IsHeavyProgram(program) ? heavyLimit : lightLimit;
             return TTaskMemory{
                 .Initial = initialLimit,
-                .Elastic = EstimateTaskElasticMemory(dqTask, initialLimit, lightLimit, heavyLimit),
+                .Elastic = EstimateTaskElasticMemory(program, initialLimit, lightLimit, heavyLimit),
             };
         };
 
         ui64 externalMemory = 0;
         ui64 elasticMemory = 0;
-        for (const auto& dqTask: msg.GetTasks()) {
-            const auto taskMemory = taskMemoryOf(dqTask);
+        for (auto& dqTask : *msg.MutableTasks()) {
+            const auto taskMemory = taskMemoryOf(ev->Get()->GetTaskSettings(dqTask));
             externalMemory += taskMemory.Initial;
             elasticMemory += taskMemory.Elastic;
         }
@@ -962,7 +961,8 @@ public:
 
             const auto taskId = dqTask.GetId();
 
-            const auto taskMemory = taskMemoryOf(dqTask);
+            auto task = ev->Get()->GetTaskSettings(dqTask);
+            const auto taskMemory = taskMemoryOf(task);
             const auto initialMemoryLimit = taskMemory.Initial;
 
             NComputeActor::IKqpNodeComputeActorFactory::TCreateArgs createArgs{
@@ -971,13 +971,12 @@ public:
                 .LockTxId = lockTxId,
                 .LockNodeId = lockNodeId,
                 .LockMode = lockMode,
-                .Task = &dqTask,
+                .Task = std::move(task),
                 .TxInfo = QueryQuotaManager->GetTx(),
                 .TaskQuotaManager = CreateTaskQuotaManager(QueryQuotaManager, taskId, initialMemoryLimit),
                 .ChannelQuotaManager = ChannelQuotaManager,
                 .ReportStatsSettings = reportStatsSettings,
                 .TraceId = NWilson::TTraceId(ev->TraceId),
-                .Arena = ev->Get()->Arena,
                 .SerializedGUCSettings = serializedGUCSettings,
                 .NumberOfTasks = tasksCount,
                 .OutputChunkMaxSize = msg.GetOutputChunkMaxSize(),

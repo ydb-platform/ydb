@@ -197,8 +197,21 @@ Y_UNIT_TEST_SUITE(KqpPlanner) {
             UNIT_ASSERT(decoded.Record.GetTasks(0).GetParameters().empty());
             UNIT_ASSERT_VALUES_EQUAL(decoded.Record.GetTasks(1).GetProgram().GetRaw(), "singleton");
             UNIT_ASSERT(decoded.CalculateSerializedSize() + program.size() + value.size() < original.ByteSizeLong());
-            decoded.RestoreStagePrograms();
-            UNIT_ASSERT(google::protobuf::util::MessageDifferencer::Equals(original, decoded.Record));
+            // Compare the effective task seen by the runner with the old wire format.
+            for (size_t i = 0; i < original.TasksSize(); ++i) {
+                auto task = decoded.GetTaskSettings(*decoded.Record.MutableTasks(i));
+                NYql::NDqProto::TDqTask effective(*task.GetTask());
+                effective.MutableProgram()->CopyFrom(task.GetProgram());
+                *effective.MutableParameters() = task.GetParameters();
+                THashMap<TString, TString> params;
+                task.CopyTaskParamsTo(params);
+                for (const auto& [key, val] : params) {
+                    UNIT_ASSERT(task.FindTaskParam(key));
+                    UNIT_ASSERT_VALUES_EQUAL(*task.FindTaskParam(key), val);
+                    (*effective.MutableTaskParams())[key] = val;
+                }
+                UNIT_ASSERT(google::protobuf::util::MessageDifferencer::Equals(original.GetTasks(i), effective));
+            }
         }
     }
 

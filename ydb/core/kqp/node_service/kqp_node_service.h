@@ -45,18 +45,10 @@ struct TEvKqpNode {
             : TEventPBBase(std::move(arena))
         {}
 
-        void RestoreStagePrograms() {
+        NYql::NDq::TDqTaskSettings GetTaskSettings(NYql::NDqProto::TDqTask& task) const {
             const auto& programs = Record.GetStagePrograms();
-            if (programs.empty()) {
-                return;
-            }
-            for (auto& task : *Record.MutableTasks()) {
-                if (auto it = programs.find(task.GetStageId()); it != programs.end()) {
-                    task.MergeFrom(it->second);
-                }
-            }
-            Record.MutableStagePrograms()->clear();
-            InvalidateCachedByteSize();
+            const auto it = programs.find(task.GetStageId());
+            return NYql::NDq::TDqTaskSettings(&task, Arena, it == programs.end() ? nullptr : &it->second);
         }
     };
 

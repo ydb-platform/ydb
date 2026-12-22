@@ -27,7 +27,11 @@ struct TTaskResourceEstimation {
     }
 };
 
-TTaskResourceEstimation BuildInitialTaskResources(const NYql::NDqProto::TDqTask& task);
+TTaskResourceEstimation BuildInitialTaskResources(const NYql::NDqProto::TDqTask& task, const NYql::NDqProto::TProgram& program);
+
+inline TTaskResourceEstimation BuildInitialTaskResources(const NYql::NDqProto::TDqTask& task) {
+    return BuildInitialTaskResources(task, task.GetProgram());
+}
 
 struct TTaskResourceEstimationParams {
     ui64 ChannelBufferSize = 0;

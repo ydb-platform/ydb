@@ -1273,7 +1273,7 @@ Y_UNIT_TEST_SUITE(TTicketParserTest) {
         const TVector<std::pair<TString, TString>> dbAttrs = {{"folder_id", "aaaa1234"}, {"database_id", "bbbb4554"}};
         const TVector<std::pair<TString, TString>> gizmoAttrs = {{"gizmo_id", "gizmo"}};
 
-        auto request = THolder<TEvTicketParser::TEvAuthorizeTicket>(NActors::NewEvent<TEvTicketParser::TEvAuthorizeTicket>(
+        auto request = NActors::MakeEventUnique<TEvTicketParser::TEvAuthorizeTicket>(
             TEvTicketParser::TEvAuthorizeTicket::TInitializationFieldsWithTicket{
                 .Ticket = "Bearer " + userToken,
                 .TraceContext = {PEER_NAME, REQUEST_ID},
@@ -1282,9 +1282,9 @@ Y_UNIT_TEST_SUITE(TTicketParserTest) {
                     {TEvAuthorizeTicket::ToPermissions({"ydb.developerApi.get"}), gizmoAttrs},
                 },
             }
-        ));
-        const TString key = TTicketParserAuthenticationOnly::GetCacheKey(request.Get());
-        runtime->Send(IEventHandle::Create(MakeTicketParserID(), sender, request.Release()), 0);
+        );
+        const TString key = TTicketParserAuthenticationOnly::GetCacheKey(request.get());
+        runtime->Send(IEventHandle::Create(MakeTicketParserID(), sender, request.release()), 0);
 
         TEvTicketParser::TEvAuthorizeTicketResult* result =
             runtime->GrabEdgeEvent<TEvTicketParser::TEvAuthorizeTicketResult>(handle);

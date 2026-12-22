@@ -4092,7 +4092,7 @@ FROM `{table_name}`"""
             return sum(
                 get_sensors(kikimr.cluster, node_id, "kqp")
                 .find_sensors(
-                    labels={"subsystem": "DqLookup", "tx_id": query_path, "component": "LookupSrc"},
+                    labels={"subsystem": "DqLookup", "component": "LookupSrc"},
                     key_label="sensor",
                     combine=add,
                 )

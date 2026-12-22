@@ -252,7 +252,11 @@ private:
         CpuTime = component->GetCounter("CpuUs", true);
         InFlight = component->GetCounter("InFlight");
         ActiveSessions = component->GetCounter("Sessions");
-        Retries = component->GetCounter("Retries", true);
+        ErrorsGroup = component;
+        if (StatsMode != Ydb::Query::STATS_MODE_PROFILE) {
+            // We don't need detailed by-query/by-task error statistics
+            ErrorsGroup = ErrorsGroup->GetSubgroup("task_id", "") = component->GetSubgroup("tx_id", "");
+        }
     }
 
 public:
@@ -335,9 +339,6 @@ private:   // events
         )
 
     void Handle(TEvLookupRetry::TPtr ev) {
-        if (Retries) {
-            Retries->Inc();
-        }
         if (InflightRequests.empty()) {   // already passed away
             YDB_LOG_DEBUG("Retry after PassAway", COMMON_LOG);
             return;
@@ -399,7 +400,12 @@ private:   // events
     }
 
     void SendRetryOrError(TLookupState::TPtr state, Ydb::StatusIds::StatusCode status, NYql::TIssues issues) {
-        if (IsRetryableError(status) && state->Backoff.HasMore()) {
+        auto isRetry = IsRetryableError(status) && state->Backoff.HasMore();
+        if (ErrorsGroup) {
+            // assumed to be rare, not performance-critical
+            ErrorsGroup->GetSubgroup("Status", ToString(status))->GetCounter((isRetry ? "Retries" : "Errors"), true)->Inc();
+        }
+        if (isRetry) {
             auto delay = state->Backoff.Next();
             YDB_LOG_WARN("Retrievable error",
                     COMMON_LOG,
@@ -1054,7 +1060,7 @@ private:
     ::NMonitoring::TDynamicCounters::TCounterPtr CpuTime;
     ::NMonitoring::TDynamicCounters::TCounterPtr InFlight;
     ::NMonitoring::TDynamicCounters::TCounterPtr ActiveSessions;
-    ::NMonitoring::TDynamicCounters::TCounterPtr Retries;
+    ::NMonitoring::TDynamicCounterPtr ErrorsGroup;
     static constexpr size_t MaxSupportedFullscanRequest = 20000;
 };   // namespace NYql::NDq
 

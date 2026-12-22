@@ -114,7 +114,7 @@ public:
             Settings.Counters->SentIteratorCancels->Inc();
             auto cancel = MakeHolder<NEvents::TDataEvents::TEvLockRowsCancel>();
             cancel->Record.SetRequestId(requestId);
-            Send(PipeCacheId, new TEvPipeCache::TEvForward(cancel.Release(), state.ShardId, false));
+            Send(PipeCacheId, NActors::NewEvent<TEvPipeCache::TEvForward>(cancel.Release(), state.ShardId, false));
         }
         LockIdToState.clear();
 
@@ -135,7 +135,7 @@ public:
             return;
         }
         ShardToState = {};
-        Send(PipeCacheId, new TEvPipeCache::TEvUnlink(0));
+        Send(PipeCacheId, NActors::NewEvent<TEvPipeCache::TEvUnlink>(0));
     }
 
     STFUNC(StateFunc) {
@@ -299,7 +299,7 @@ public:
         const ui64 requestId = record.GetRequestId();
 
         Send(PipeCacheId,
-            new TEvPipeCache::TEvForward(
+            NActors::NewEvent<TEvPipeCache::TEvForward>(
                 request.Release(),
                 shardId,
                 TEvPipeCache::TEvForwardOptions{
@@ -569,7 +569,7 @@ public:
             DoRetryLockRequest(failedRequestId, lockState, failedRequest);
         } else {
             TlsActivationContext->Schedule(
-                delay, new IEventHandle(SelfId(), SelfId(), new TEvPrivate::TEvRetryLock(failedRequestId))
+                delay, IEventHandle::Create(SelfId(), SelfId(), NActors::NewEvent<TEvPrivate::TEvRetryLock>(failedRequestId))
             );
         }
 
@@ -633,7 +633,7 @@ public:
 
         Settings.Counters->IteratorsShardResolve->Inc();
 
-        Send(MakeSchemeCacheID(), new TEvTxProxySchemeCache::TEvResolveKeySet(request), 0, 0, span.GetTraceId());
+        Send(MakeSchemeCacheID(), NActors::NewEvent<TEvTxProxySchemeCache::TEvResolveKeySet>(request), 0, 0, span.GetTraceId());
         return true;
     }
 

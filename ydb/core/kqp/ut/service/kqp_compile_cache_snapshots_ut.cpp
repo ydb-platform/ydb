@@ -99,34 +99,34 @@ struct TPreCboFixture {
         auto interest = std::make_shared<std::atomic<bool>>(true);
         TMaybe<TKqpQueryId> query = TKqpQueryId(TString(DefaultKikimrPublicClusterName), "/Root", "", user, text,
             TKqpQuerySettings(NKikimrKqp::QUERY_TYPE_SQL_GENERIC_QUERY), nullptr, TGUCSettings{});
-        Runtime.Send(new IEventHandle(ServiceActor, Edge, new TEvKqp::TEvCompileRequest(Token(user), "", Nothing(),
+        Runtime.Send(IEventHandle::Create(ServiceActor, Edge, NActors::NewEvent<TEvKqp::TEvCompileRequest>(Token(user), "", Nothing(),
             std::move(query), keepInCache, prepare, deadline, nullptr, std::make_shared<TGUCSettings>(), Nothing(),
-            interest, Context(), {}, std::move(tempTables))));
+            interest, Context(), NLWTrace::TOrbit{}, std::move(tempTables))));
         return interest;
     }
 
     void SendByUid(const TString& uid, const TString& user = "root@builtin", bool usePessimisticLocks = false,
         bool warmup = false, TInstant deadline = TInstant::Max(),
         TGUCSettings::TPtr guc = std::make_shared<TGUCSettings>(), TKqpTempTablesState::TConstPtr tempTables = nullptr) {
-        auto request = MakeHolder<TEvKqp::TEvCompileRequest>(Token(user), "", uid,
+        auto request = THolder<TEvKqp::TEvCompileRequest>(NActors::NewEvent<TEvKqp::TEvCompileRequest>(Token(user), "", uid,
             Nothing(), true, false, deadline, DbCounters, std::move(guc), Nothing(),
-            std::make_shared<std::atomic<bool>>(true), Context());
+            std::make_shared<std::atomic<bool>>(true), Context()));
         request->TempTablesState = std::move(tempTables);
         request->UsePessimisticLocks = usePessimisticLocks;
         request->IsWarmupCompilation = warmup;
-        Runtime.Send(new IEventHandle(ServiceActor, Edge, request.Release()));
+        Runtime.Send(IEventHandle::Create(ServiceActor, Edge, request.Release()));
     }
 
     void SendRecompile(const TString& uid, const TString& user = "root@builtin", TQueryCacheEntryToken stale = {}, bool prepare = false,
         TGUCSettings::TPtr guc = std::make_shared<TGUCSettings>(), bool usePessimisticLocks = false,
         TKqpTempTablesState::TConstPtr tempTables = nullptr) {
-        auto request = MakeHolder<TEvKqp::TEvRecompileRequest>(Token(user), "", uid,
+        auto request = THolder<TEvKqp::TEvRecompileRequest>(NActors::NewEvent<TEvKqp::TEvRecompileRequest>(Token(user), "", uid,
             Nothing(), prepare, TInstant::Max(), nullptr, std::move(guc), Nothing(),
-            std::make_shared<std::atomic<bool>>(true), Context());
+            std::make_shared<std::atomic<bool>>(true), Context()));
         request->TempTablesState = std::move(tempTables);
         request->StaleEntry = std::move(stale);
         request->UsePessimisticLocks = usePessimisticLocks;
-        Runtime.Send(new IEventHandle(ServiceActor, Edge, request.Release()));
+        Runtime.Send(IEventHandle::Create(ServiceActor, Edge, request.Release()));
     }
 
     void SetPgCompatibilityDisabled(bool disabled) {
@@ -663,7 +663,7 @@ Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
         auto& config = *change->Record.MutableConfig()->MutableTableServiceConfig();
         config = f.Kikimr.GetTestServer().GetSettings().AppConfig->GetTableServiceConfig();
         config.SetEnableKqpScanQuerySourceRead(!config.GetEnableKqpScanQuerySourceRead());
-        f.Runtime.Send(new IEventHandle(f.ServiceActor, f.Edge, change.Release()));
+        f.Runtime.Send(IEventHandle::Create(f.ServiceActor, f.Edge, change.Release()));
         UNIT_ASSERT(f.Runtime.GrabEdgeEvent<NConsole::TEvConsole::TEvConfigNotificationResponse>(f.Edge, TDuration::Seconds(30)));
         f.Release();
 
@@ -960,7 +960,7 @@ Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
         const TString uid = response->Get()->CompileResult->Uid;
 
         auto invalidate = [&](const auto& ev) {
-            f.Runtime.Send(new IEventHandle(f.ServiceActor, f.Edge, new TEvKqp::TEvCompileInvalidateRequest(
+            f.Runtime.Send(IEventHandle::Create(f.ServiceActor, f.Edge, NActors::NewEvent<TEvKqp::TEvCompileInvalidateRequest>(
                 ev->CompileResult->Uid, ev->PublishedEntry, nullptr)));
         };
 
@@ -1090,7 +1090,7 @@ Y_UNIT_TEST_SUITE(KqpCompileCacheSnapshots) {
         f.Send("root@builtin", nullptr, sql, /*prepare=*/true);
         auto response = f.Runtime.GrabEdgeEvent<TEvKqp::TEvCompileResponse>(f.Edge);
         UNIT_ASSERT(!response->Get()->PublishedEntry.expired());
-        f.Runtime.Send(new IEventHandle(f.ServiceActor, f.Edge, new TEvKqp::TEvCompileInvalidateRequest(
+        f.Runtime.Send(IEventHandle::Create(f.ServiceActor, f.Edge, NActors::NewEvent<TEvKqp::TEvCompileInvalidateRequest>(
             response->Get()->CompileResult->Uid, response->Get()->PublishedEntry, nullptr)));
         UNIT_ASSERT_VALUES_EQUAL(countEntries(), 0);
 

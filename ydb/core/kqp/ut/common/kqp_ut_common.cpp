@@ -51,7 +51,7 @@ void RestartSchemeShardAndSyncCache(TTestActorRuntime& runtime, const TString& t
 
     const auto [oldPipe, oldGeneration] = connect(TDuration::Seconds(30));
     runtime.Send(MakePipePerNodeCacheID(false), sender,
-        new TEvPipeCache::TEvForward(
+        NActors::NewEvent<TEvPipeCache::TEvForward>(
             new TEvents::TEvPoisonPill(), Tests::SchemeRoot, false));
 
     auto destroyed = runtime.GrabEdgeEventRethrow<TEvTabletPipe::TEvClientDestroyed>(
@@ -63,7 +63,7 @@ void RestartSchemeShardAndSyncCache(TTestActorRuntime& runtime, const TString& t
     const auto [newPipe, newGeneration] = connect(TDuration::Seconds(30));
     UNIT_ASSERT_C(newGeneration > oldGeneration,
         "SchemeShard generation did not change after restart: " << oldGeneration);
-    runtime.Send(new IEventHandle(newPipe, sender, new TEvents::TEvPoisonPill()));
+    runtime.Send(IEventHandle::Create(newPipe, sender, new TEvents::TEvPoisonPill()));
 
     auto request = MakeHolder<NSchemeCache::TSchemeCacheNavigate>();
     auto& entry = request->ResultSet.emplace_back();
@@ -71,7 +71,7 @@ void RestartSchemeShardAndSyncCache(TTestActorRuntime& runtime, const TString& t
     entry.Operation = NSchemeCache::TSchemeCacheNavigate::OpTable;
     entry.SyncVersion = true;
     runtime.Send(MakeSchemeCacheID(), sender,
-        new TEvTxProxySchemeCache::TEvNavigateKeySet(request.Release()));
+        NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySet>(request.Release()));
 
     auto response = runtime.GrabEdgeEventRethrow<
         TEvTxProxySchemeCache::TEvNavigateKeySetResult>(sender, TDuration::Seconds(30));
@@ -1723,7 +1723,7 @@ THolder<NSchemeCache::TSchemeCacheNavigate> Navigate(TTestActorRuntime& runtime,
     entry.RequestType = TNavigate::TEntry::ERequestType::ByPath;
     entry.Operation = op;
     entry.ShowPrivatePath = true;
-    runtime.Send(MakeSchemeCacheID(), sender, new TEvRequest(request.Release()));
+    runtime.Send(MakeSchemeCacheID(), sender, NActors::NewEvent<TEvRequest>(request.Release()));
 
     auto ev = runtime.GrabEdgeEventRethrow<TEvResponse>(sender);
     UNIT_ASSERT(ev);
@@ -1746,7 +1746,7 @@ THolder<NSchemeCache::TSchemeCacheNavigate> Navigate(TTestActorRuntime& runtime,
     auto request = MakeHolder<TEvTxUserProxy::TEvNavigate>();
     request->Record.MutableDescribePath()->SetPath(path);
     request->Record.MutableDescribePath()->MutableOptions()->SetShowPrivateTable(true);
-    runtime.Send(new IEventHandle(MakeTxProxyID(), sender, request.Release()));
+    runtime.Send(IEventHandle::Create(MakeTxProxyID(), sender, request.Release()));
     auto reply = runtime.GrabEdgeEventRethrow<NSchemeShard::TEvSchemeShard::TEvDescribeSchemeResult>(handle);
 
     return *reply->MutableRecord();

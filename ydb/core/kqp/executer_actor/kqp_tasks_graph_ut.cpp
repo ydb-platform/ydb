@@ -412,7 +412,7 @@ public:
         YDB_LOG_DEBUG("Tasks graph after BuildAllTasks",
             {"tasksGraphDump", Graph->DumpToString()});
 
-        auto reply = MakeHolder<TEvBuildTasksDone>();
+        auto reply = THolder<TEvBuildTasksDone>(NActors::NewEvent<TEvBuildTasksDone>());
         reply->Result.StageIdBases = Graph->GetStageIdBases();
         for (const auto& [stageId, stageInfo] : Graph->GetStagesInfo()) {
             reply->Result.TasksPerStage[stageId] = static_cast<ui32>(stageInfo.Tasks.size());
@@ -647,7 +647,7 @@ private:
     }
 
     void ReplyError(const NActors::TActorContext& ctx, TString msg) {
-        auto reply = MakeHolder<TEvBuildTasksDone>();
+        auto reply = THolder<TEvBuildTasksDone>(NActors::NewEvent<TEvBuildTasksDone>());
         reply->ErrorMessage = std::move(msg);
         ctx.Send(Owner, reply.Release());
         Die(ctx);
@@ -790,8 +790,8 @@ private:
         TIntrusiveConstPtr<NACLib::TUserToken> anonToken =
             new NACLib::TUserToken(TVector<NACLib::TSID>{});
 
-        Runtime->Send(new IEventHandle(compileService, edgeActor,
-            new TEvKqp::TEvCompileRequest(
+        Runtime->Send(IEventHandle::Create(compileService, edgeActor,
+            NActors::NewEvent<TEvKqp::TEvCompileRequest>(
                 anonToken, /*clientAddress*/ "", /*uid*/ Nothing(),
                 TMaybe<TKqpQueryId>(std::move(queryId)),
                 /*keepInCache*/          true,

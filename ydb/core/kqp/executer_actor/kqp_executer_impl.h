@@ -177,7 +177,7 @@ public:
         if (BatchOperationSettings) {
             TasksGraph.GetMeta().MaxBatchSize = BatchOperationSettings->MaxBatchSize;
         }
-        ResponseEv = std::make_unique<TEvKqpExecuter::TEvTxResponse>(Request.TxAlloc, ExecType);
+        ResponseEv = NActors::MakeEventUnique<TEvKqpExecuter::TEvTxResponse>(Request.TxAlloc, ExecType);
         ResponseEv->Orbit = std::move(Request.Orbit);
         Stats = std::make_unique<TQueryExecutionStats>(Request.StatsMode, &TasksGraph,
             ResponseEv->Record.MutableResponse()->MutableResult()->MutableStats(), executerConfig.TableServiceConfig.GetQueryDeadlockTimeoutMs(),
@@ -873,7 +873,7 @@ protected:
                 const auto now = TActivationContext::Monotonic();
                 if (!LastCurrentQueryStatsReport || *LastCurrentQueryStatsReport + GetUserRequestContext()->CurrentQueryStatsInterval <= now) {
                     LastCurrentQueryStatsReport = now;
-                    this->Send(Target, new TEvKqpExecuter::TEvCurrentExecutionStats(Stats->TakeCurrentStats()));
+                    this->Send(Target, NActors::NewEvent<TEvKqpExecuter::TEvCurrentExecutionStats>(Stats->TakeCurrentStats()));
                 }
             }
             ProcessStreamingQueryCounters();
@@ -999,7 +999,7 @@ protected:
                 str << viz.PrintSvgSafe() << Endl;
             }
 
-            this->Send(ev->Sender, new NMon::TEvHttpInfoRes(str.Str()));
+            this->Send(ev->Sender, NActors::NewEvent<NMon::TEvHttpInfoRes>(str.Str()));
             return;
         }
 
@@ -1081,7 +1081,7 @@ protected:
             }
         }
 
-        this->Send(ev->Sender, new NMon::TEvHttpInfoRes(str.Str()));
+        this->Send(ev->Sender, NActors::NewEvent<NMon::TEvHttpInfoRes>(str.Str()));
     }
 
     STATEFN(ReadyState) {
@@ -1116,7 +1116,7 @@ protected:
         if (IsSchedulable()) {
             const auto schedulerServiceId = MakeKqpSchedulerServiceId(SelfId().NodeId());
 
-            auto addQueryEvent = MakeHolder<NScheduler::TEvAddQuery>();
+            auto addQueryEvent = THolder<NScheduler::TEvAddQuery>(NActors::NewEvent<NScheduler::TEvAddQuery>());
             addQueryEvent->DatabaseId = databaseId;
             addQueryEvent->PoolId = poolId;
             addQueryEvent->QueryId = TxId;
@@ -1232,8 +1232,7 @@ protected:
 
     void InvalidateNode(ui64 node) {
         for (auto tablet : TasksGraph.GetMeta().ShardsOnNode[node]) {
-            auto ev = MakeHolder<TEvPipeCache::TEvForcePipeReconnect>(tablet);
-            this->Send(MakePipePerNodeCacheID(false), ev.Release());
+            this->Send(MakePipePerNodeCacheID(false), NActors::NewEvent<TEvPipeCache::TEvForcePipeReconnect>(tablet));
         }
     }
 
@@ -1614,7 +1613,7 @@ protected:
     void GetResourcesSnapshot() {
         GetKqpResourceManager()->RequestClusterResourcesInfo(
             [as = TlsActivationContext->ActorSystem(), self = SelfId()](TVector<NKikimrKqp::TKqpNodeResources>&& resources) {
-                TAutoPtr<IEventHandle> eh = new IEventHandle(self, self, new typename TEvPrivate::TEvResourcesSnapshot(std::move(resources)));
+                TAutoPtr<IEventHandle> eh = IEventHandle::Create(self, self, new typename TEvPrivate::TEvResourcesSnapshot(std::move(resources)));
                 as->Send(eh);
             });
     }
@@ -1967,7 +1966,7 @@ protected:
         this->Send(Target, ResponseEv.release());
 
         if (IsSchedulable()) {
-            auto removeQueryEvent = MakeHolder<NScheduler::TEvRemoveQuery>();
+            auto removeQueryEvent = THolder<NScheduler::TEvRemoveQuery>(NActors::NewEvent<NScheduler::TEvRemoveQuery>());
             removeQueryEvent->QueryId = TxId;
             this->Send(MakeKqpSchedulerServiceId(SelfId().NodeId()), removeQueryEvent.Release());
         }
@@ -1982,7 +1981,7 @@ protected:
                 {"proxyActor", channelPair.second->SelfId()},
                 {"traceId", TraceId()});
 
-            TAutoPtr<IEventHandle> ev = new IEventHandle(
+            TAutoPtr<IEventHandle> ev = IEventHandle::Create(
                 channelPair.second->SelfId(), SelfId(), new TEvents::TEvPoison
             );
             channelPair.second->Receive(ev);

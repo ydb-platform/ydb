@@ -147,7 +147,7 @@ public:
         auto request = MakeHolder<TEvLookupQueryText>();
         request->Record.SetQuerySpanId(BreakerQuerySpanId);
         Send(MakeKqpQueryTextCacheServiceId(BreakerNodeId), request.Release(), IEventHandle::FlagTrackDelivery);
-        Schedule(LookupTimeout, new TEvents::TEvWakeup());
+        Schedule(LookupTimeout, NActors::NewEvent<TEvents::TEvWakeup>());
         Become(&TDeferredTliLogActor::StateFunc);
     }
 
@@ -346,7 +346,7 @@ public:
                 .PeerActorType = "WorkloadService",
             }, NWilson::EFlags::AUTO_END);
         QueryState->AdmissionSpan.Attribute("ydb.pool_id", QueryState->UserRequestContext->PoolId);
-        Send(NWorkloadManager::MakeServiceId(SelfId().NodeId()), new NWorkloadManager::TEvPlaceRequestIntoPool(
+        Send(NWorkloadManager::MakeServiceId(SelfId().NodeId()), NActors::NewEvent<NWorkloadManager::TEvPlaceRequestIntoPool>(
             QueryState->QueryId,
             QueryState->UserRequestContext->DatabaseId,
             SessionId,
@@ -368,7 +368,7 @@ public:
         }
         QueryState->RequestEv->DisablePgCompatibility = QueryState->GetDisablePgCompatibility();
         WorkerStatsMode = QueryState->GetStatsMode();
-        TlsActivationContext->Send(new IEventHandle(*WorkerId, SelfId(), QueryState->RequestEv.release(), ev->Flags, ev->Cookie,
+        TlsActivationContext->Send(IEventHandle::Create(*WorkerId, SelfId(), QueryState->RequestEv.release(), ev->Flags, ev->Cookie,
                     nullptr, QueryState->KqpSessionSpan.GetTraceId()));
         Become(&TKqpSessionActor::ExecuteState);
     }
@@ -908,7 +908,7 @@ public:
         if (!AreAllTheTopicsAndPartitionsKnown()) {
             auto navigate = QueryState->BuildSchemeCacheNavigate();
             Become(&TKqpSessionActor::ExecuteState);
-            Send(MakeSchemeCacheID(), new TEvTxProxySchemeCache::TEvNavigateKeySet(navigate.release()),
+            Send(MakeSchemeCacheID(), NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySet>(navigate.release()),
                 0, 0, QueryState->KqpSessionSpan.GetTraceId());
             return;
         }
@@ -921,7 +921,7 @@ public:
         if (HasTopicWriteOperations() && !HasTopicApiWriteOperations() && !HasKafkaApiWriteOperations()
             && !HasDeferredPublicationOperations()) {
             Become(&TKqpSessionActor::ExecuteState);
-            Send(MakeTxProxyID(), new TEvTxUserProxy::TEvAllocateTxId, 0, QueryState->QueryId);
+            Send(MakeTxProxyID(), NActors::NewEvent<TEvTxUserProxy::TEvAllocateTxId>(), 0, QueryState->QueryId);
             return;
         }
 
@@ -1338,16 +1338,15 @@ public:
                 .Attribute("tables", static_cast<i64>(tables.size()))
                 .Attribute("bounded_tables", static_cast<i64>(CountBoundedTables(tables)));
         }
-        auto ev = std::make_unique<TEvKqpSnapshot::TEvCreateSnapshotRequest>(
-            std::move(tables), QueryId, std::move(QueryState->Orbit));
-        Send(snapMgrActorId, ev.release(), 0, 0, QueryState->AcquireSnapshotSpan.GetTraceId());
+        Send(snapMgrActorId, NActors::NewEvent<TEvKqpSnapshot::TEvCreateSnapshotRequest>(
+            std::move(tables), QueryId, std::move(QueryState->Orbit)), 0, 0, QueryState->AcquireSnapshotSpan.GetTraceId());
 
         QueryState->TxCtx->SnapshotHandle.ManagingActor = snapMgrActorId;
     }
 
     void DiscardPersistentSnapshot(const IKqpGateway::TKqpSnapshotHandle& handle) {
         if (handle.ManagingActor) { // persistent snapshot was acquired
-            Send(handle.ManagingActor, new TEvKqpSnapshot::TEvDiscardSnapshot());
+            Send(handle.ManagingActor, NActors::NewEvent<TEvKqpSnapshot::TEvDiscardSnapshot>());
         }
     }
 
@@ -1368,7 +1367,7 @@ public:
         auto* snapMgr = CreateKqpSnapshotManager(Settings.Database, timeout);
         auto snapMgrActorId = RegisterWithSameMailbox(snapMgr);
 
-        auto ev = std::make_unique<TEvKqpSnapshot::TEvCreateSnapshotRequest>(QueryState->GetTableIdsForSnapshot(), QueryId, std::move(QueryState->Orbit));
+        auto ev = NActors::MakeEventUnique<TEvKqpSnapshot::TEvCreateSnapshotRequest>(QueryState->GetTableIdsForSnapshot(), QueryId, std::move(QueryState->Orbit));
         ev->SessionId = SessionId;
         Send(snapMgrActorId, ev.release(), 0, 0, QueryState->AcquireSnapshotSpan.GetTraceId());
     }
@@ -1933,7 +1932,7 @@ public:
 
     void ReplyPrepareResult() {
         YQL_ENSURE(QueryState);
-        QueryResponse = std::make_unique<TEvKqp::TEvQueryResponse>();
+        QueryResponse = NActors::MakeEventUnique<TEvKqp::TEvQueryResponse>();
         FillCompileStatus(QueryState->CompileResult, QueryResponse->Record);
 
         auto ru = NRuCalc::CpuTimeToUnit(TDuration::MicroSeconds(QueryState->CompileStats.CpuTimeUs));
@@ -2677,8 +2676,7 @@ public:
             {"executerId", exId},
             {"isRollback", isRollback},
             {"traceId", TraceId()});
-        auto ev = std::make_unique<TEvTxUserProxy::TEvProposeKqpTransaction>(exId);
-        Send(MakeTxProxyID(), ev.release());
+        Send(MakeTxProxyID(), NActors::NewEvent<TEvTxUserProxy::TEvProposeKqpTransaction>(exId));
         if (!isRollback) {
             YQL_ENSURE(!ExecuterId);
         } else {
@@ -2771,8 +2769,8 @@ public:
 
     void InvalidateQuery() {
         if (QueryState->CompileResult) {
-            auto invalidateEv = MakeHolder<TEvKqp::TEvCompileInvalidateRequest>(
-                QueryState->CompileResult->Uid, QueryState->PublishedEntry, Settings.DbCounters);
+            auto invalidateEv = THolder<TEvKqp::TEvCompileInvalidateRequest>(NActors::NewEvent<TEvKqp::TEvCompileInvalidateRequest>(
+                QueryState->CompileResult->Uid, QueryState->PublishedEntry, Settings.DbCounters));
 
             Send(MakeKqpCompileServiceID(SelfId().NodeId()), invalidateEv.Release());
         }
@@ -2780,7 +2778,7 @@ public:
 
     void ScheduleCurrentQueryStatsPublish() {
         if (QueryState->RuntimeStats.SchedulePublish()) {
-            Schedule(QueryState->RuntimeStats.GetNextPublishDelay(), new TEvents::TEvWakeup(QueryState->QueryId));
+            Schedule(QueryState->RuntimeStats.GetNextPublishDelay(), NActors::NewEvent<TEvents::TEvWakeup>(QueryState->QueryId));
         }
     }
 
@@ -2809,10 +2807,10 @@ public:
             return;
         }
         if (auto publish = QueryState->RuntimeStats.Publish(AppData()->MonotonicTimeProvider->Now())) {
-            Send(QueryState->Sender, new TEvKqp::TEvCurrentQueryStats(SessionId, QueryState->ProxyRequestId,
+            Send(QueryState->Sender, NActors::NewEvent<TEvKqp::TEvCurrentQueryStats>(SessionId, QueryState->ProxyRequestId,
                 publish->SequenceNo, std::move(publish->Stats)));
             if (publish->ScheduleNextPublish) {
-                Schedule(QueryState->RuntimeStats.GetNextPublishDelay(), new TEvents::TEvWakeup(QueryState->QueryId));
+                Schedule(QueryState->RuntimeStats.GetNextPublishDelay(), NActors::NewEvent<TEvents::TEvWakeup>(QueryState->QueryId));
             }
         }
     }
@@ -3329,7 +3327,7 @@ public:
         }
 
         if (ExecuterId) {
-            Send(ExecuterId, new TEvKqpBuffer::TEvError{msg.StatusCode, std::move(msg.Issues), std::move(msg.Stats)}, IEventHandle::FlagTrackDelivery);
+            Send(ExecuterId, NActors::NewEvent<TEvKqpBuffer::TEvError>(msg.StatusCode, std::move(msg.Issues), std::move(msg.Stats)), IEventHandle::FlagTrackDelivery);
         } else {
             // No executer to forward to; emit victim TLI stats directly since
             // ProcessExecuterResult (which normally handles this) won't be called.
@@ -3376,7 +3374,7 @@ public:
                 {"traceId", TraceId()});
         }
 
-        Send(ExecuterId, new TEvKqpBuffer::TEvError{msg.StatusCode, std::move(msg.Issues), std::move(msg.Stats)}, IEventHandle::FlagTrackDelivery);
+        Send(ExecuterId, NActors::NewEvent<TEvKqpBuffer::TEvError>(msg.StatusCode, std::move(msg.Issues), std::move(msg.Stats)), IEventHandle::FlagTrackDelivery);
     }
 
     void CollectSystemViewQueryStats(const TKqpQueryStats* stats, TDuration queryDuration,
@@ -3562,7 +3560,7 @@ public:
 
     void ReplySuccess() {
         YQL_ENSURE(QueryState);
-        auto resEv = std::make_unique<TEvKqp::TEvQueryResponse>();
+        auto resEv = NActors::MakeEventUnique<TEvKqp::TEvQueryResponse>();
         auto *record = &resEv->Record;
         auto *response = record->MutableResponse();
 
@@ -3720,7 +3718,7 @@ public:
 
     void ReplyQueryCompileError() {
         YQL_ENSURE(QueryState);
-        QueryResponse = std::make_unique<TEvKqp::TEvQueryResponse>();
+        QueryResponse = NActors::MakeEventUnique<TEvKqp::TEvQueryResponse>();
         FillCompileStatus(QueryState->CompileResult, QueryResponse->Record);
 
         auto txId = TTxId();
@@ -3754,7 +3752,7 @@ public:
     }
 
     void ReplySplitError(TEvKqp::TEvSplitResponse* ev) {
-        QueryResponse = std::make_unique<TEvKqp::TEvQueryResponse>();
+        QueryResponse = NActors::MakeEventUnique<TEvKqp::TEvQueryResponse>();
         auto& record = QueryResponse->Record;
 
         record.SetYdbStatus(ev->Status);
@@ -3783,7 +3781,7 @@ public:
             {"msg", message},
             {"proxyRequestId", proxyRequestId},
             {"traceId", TraceId()});
-        auto response = std::make_unique<TEvKqp::TEvQueryResponse>();
+        auto response = NActors::MakeEventUnique<TEvKqp::TEvQueryResponse>();
         response->Record.SetYdbStatus(ydbStatus);
         if (request->TraceId) {
             response->Record.SetRejectionStage(NKikimrKqp::TEvQueryResponse::REJECTION_STAGE_SESSION);
@@ -3806,7 +3804,7 @@ public:
     }
 
     void ReplyResolveError(const TEvKqpExecuter::TEvTableResolveStatus& ev) {
-        QueryResponse = std::make_unique<TEvKqp::TEvQueryResponse>();
+        QueryResponse = NActors::MakeEventUnique<TEvKqp::TEvQueryResponse>();
         auto& record = QueryResponse->Record;
 
         record.SetYdbStatus(ev.Status);
@@ -3826,7 +3824,7 @@ public:
     }
 
     void ReplyResolveError(const NShardResolver::TEvShardsResolveStatus& ev) {
-        QueryResponse = std::make_unique<TEvKqp::TEvQueryResponse>();
+        QueryResponse = NActors::MakeEventUnique<TEvKqp::TEvQueryResponse>();
         auto& record = QueryResponse->Record;
 
         record.SetYdbStatus(ev.Status);
@@ -4026,7 +4024,7 @@ public:
     }
 
     void ScheduleNextShutdownTick() {
-        Schedule(TDuration::MilliSeconds(ShutdownState->GetNextTickMs()), new TEvKqp::TEvContinueShutdown());
+        Schedule(TDuration::MilliSeconds(ShutdownState->GetNextTickMs()), NActors::NewEvent<TEvKqp::TEvContinueShutdown>());
     }
 
     void Handle(TEvKqp::TEvContinueShutdown::TPtr&) {
@@ -4129,13 +4127,13 @@ public:
             CleanupCtx->IsWaitingForWorkloadServiceCleanup = true;
 
             const auto& stats = QueryState->QueryStats;
-            auto event = std::make_unique<NWorkloadManager::TEvCleanupRequest>(
+            auto event = NActors::MakeEventUnique<NWorkloadManager::TEvCleanupRequest>(
                 QueryState->UserRequestContext->DatabaseId, SessionId, QueryState->UserRequestContext->PoolId,
                 TDuration::MicroSeconds(stats.DurationUs), TDuration::MicroSeconds(stats.WorkerCpuTimeUs)
             );
 
             auto forwardId = NWorkloadManager::MakeServiceId(SelfId().NodeId());
-            Send(new IEventHandle(*QueryState->PoolHandlerActor, SelfId(), event.release(), IEventHandle::FlagForwardOnNondelivery, 0, &forwardId));
+            Send(IEventHandle::Create(*QueryState->PoolHandlerActor, SelfId(), event.release(), IEventHandle::FlagForwardOnNondelivery, 0, &forwardId));
             QueryState->PoolHandlerActor = Nothing();
         }
 
@@ -4242,7 +4240,7 @@ public:
             {"traceId", TraceId()});
 
         if (QueryState && !QueryResponse) {
-            QueryResponse = std::make_unique<TEvKqp::TEvQueryResponse>();
+            QueryResponse = NActors::MakeEventUnique<TEvKqp::TEvQueryResponse>();
             QueryResponse->Record.SetYdbStatus(Ydb::StatusIds::CANCELLED);
         }
         if (QueryResponse) {
@@ -4302,7 +4300,7 @@ public:
             {"status", ydbStatus},
             {"issues", issues ? Join(", ", *issues) : TString()},
             {"traceId", TraceId()});
-        QueryResponse = std::make_unique<TEvKqp::TEvQueryResponse>();
+        QueryResponse = NActors::MakeEventUnique<TEvKqp::TEvQueryResponse>();
         QueryResponse->Record.SetYdbStatus(ydbStatus);
 
         auto* response = QueryResponse->Record.MutableResponse();
@@ -4610,7 +4608,7 @@ private:
 
         if (HasTopicWriteOperations() && !HasTopicApiWriteOperations() && !HasKafkaApiWriteOperations()
             && !HasDeferredPublicationOperations()) {
-            Send(MakeTxProxyID(), new TEvTxUserProxy::TEvAllocateTxId, 0, QueryState->QueryId);
+            Send(MakeTxProxyID(), NActors::NewEvent<TEvTxUserProxy::TEvAllocateTxId>(), 0, QueryState->QueryId);
             return;
         }
 
@@ -4656,7 +4654,7 @@ private:
 
     void TerminateBufferActor(TIntrusivePtr<TKqpTransactionContext> ctx) {
         if (ctx && ctx->BufferActorId) {
-            Send(ctx->BufferActorId, new TEvKqpBuffer::TEvTerminate{});
+            Send(ctx->BufferActorId, NActors::NewEvent<TEvKqpBuffer::TEvTerminate>());
             ctx->BufferActorId = {};
         }
     }

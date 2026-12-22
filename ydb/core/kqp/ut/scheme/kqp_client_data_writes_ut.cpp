@@ -288,7 +288,7 @@ Y_UNIT_TEST_SUITE(ClientDataWrites) {
 
         if constexpr (streaming) {
             const auto sender = runtime.AllocateEdgeActor();
-            auto request = MakeHolder<TEvKqp::TEvQueryRequest>();
+            auto request = THolder<TEvKqp::TEvQueryRequest>(NActors::NewEvent<TEvKqp::TEvQueryRequest>());
             ActorIdToProto(sender, request->Record.MutableRequestActorId());
 
             auto* query = request->Record.MutableRequest();
@@ -297,7 +297,7 @@ Y_UNIT_TEST_SUITE(ClientDataWrites) {
             query->SetType(NKikimrKqp::QUERY_TYPE_SQL_SCRIPT_STREAMING);
             query->SetQuery(write);
             query->SetIsInternalCall(internalCall);
-            runtime.Send(new IEventHandle(MakeKqpProxyID(runtime.GetNodeId()), sender, request.Release()));
+            runtime.Send(IEventHandle::Create(MakeKqpProxyID(runtime.GetNodeId()), sender, request.Release()));
 
             auto response = runtime.GrabEdgeEventRethrow<TEvKqp::TEvQueryResponse>(sender, TDuration::Seconds(30));
             UNIT_ASSERT(response);

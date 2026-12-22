@@ -22,7 +22,7 @@ void TKqpShutdownController::Stop() {
         return;
 
     for (auto& actorId : {NKqp::MakeKqpProxyID(NodeId_), NKqp::MakeKqpNodeServiceID(NodeId_)}) {
-        ActorSystem_->Send(new NActors::IEventHandle(actorId, {}, new NPrivateEvents::TEvInitiateShutdownRequest(ShutdownState_)));
+        ActorSystem_->Send(NActors::IEventHandle::Create(actorId, {}, NActors::NewEvent<NPrivateEvents::TEvInitiateShutdownRequest>(ShutdownState_)));
     }
 
     auto timeout = TDuration::MilliSeconds(TableServiceConfig.GetShutdownSettings().GetShutdownTimeoutMs());

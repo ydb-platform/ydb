@@ -157,7 +157,7 @@ void SplitShard(TKikimrRunner& kikimr, const TString& path, ui64 shard, ui64 spl
     desc.AddSourceTabletId(shard);
     desc.AddSplitBoundary()->MutableKeyPrefix()->AddTuple()->MutableOptional()->SetUint64(splitKey);
 
-    runtime.Send(new IEventHandle(MakeTxProxyID(), sender, request.Release()), 0, true);
+    runtime.Send(IEventHandle::Create(MakeTxProxyID(), sender, request.Release()), 0, true);
     auto status = runtime.GrabEdgeEventRethrow<TEvTxUserProxy::TEvProposeTransactionStatus>(sender);
     UNIT_ASSERT_VALUES_EQUAL(status->Get()->Record.GetStatus(),
         TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecInProgress);
@@ -186,7 +186,7 @@ void MergeShards(TKikimrRunner& kikimr, const TString& path, ui64 left, ui64 rig
     desc.AddSourceTabletId(left);
     desc.AddSourceTabletId(right);
 
-    runtime.Send(new IEventHandle(MakeTxProxyID(), sender, request.Release()), 0, true);
+    runtime.Send(IEventHandle::Create(MakeTxProxyID(), sender, request.Release()), 0, true);
     auto status = runtime.GrabEdgeEventRethrow<TEvTxUserProxy::TEvProposeTransactionStatus>(sender);
     UNIT_ASSERT_VALUES_EQUAL(status->Get()->Record.GetStatus(),
         TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecInProgress);
@@ -1204,10 +1204,10 @@ Y_UNIT_TEST_SUITE(KqpUnsafeTruncate) {
         UNIT_ASSERT_VALUES_EQUAL_C(fill.GetStatus(), EStatus::SUCCESS, fill.GetIssues().ToString());
 
         if constexpr (AbortExecution) {
-            runtime.Send(new IEventHandle(executer, {}, new TEvKqp::TEvAbortExecution(
+            runtime.Send(IEventHandle::Create(executer, {}, new TEvKqp::TEvAbortExecution(
                 NYql::NDqProto::StatusIds::CANCELLED, "Abort after immediate truncate")), 0, true);
         } else {
-            runtime.Send(new IEventHandle(executer, {}, new TEvPipeCache::TEvDeliveryProblem(shardId, false),
+            runtime.Send(IEventHandle::Create(executer, {}, NActors::NewEvent<TEvPipeCache::TEvDeliveryProblem>(shardId, false),
                 0, subscription), 0, true);
         }
         auto result = runtime.WaitFuture(future, TDuration::Seconds(30));
@@ -1254,8 +1254,8 @@ Y_UNIT_TEST_SUITE(KqpUnsafeTruncate) {
             if (!firstTxId) {
                 firstTxId = txId;
                 // Drop the commit-capable request before the pipe cache forwards it.
-                runtime.Send(new IEventHandle(ev->Sender, {},
-                    new TEvPipeCache::TEvDeliveryProblem(ev->Get()->TabletId, true),
+                runtime.Send(IEventHandle::Create(ev->Sender, {},
+                    NActors::NewEvent<TEvPipeCache::TEvDeliveryProblem>(ev->Get()->TabletId, true),
                     0, ev->Get()->Options.SubscribeCookie), 0, true);
                 ev.Reset();
             } else {
@@ -1307,8 +1307,8 @@ Y_UNIT_TEST_SUITE(KqpUnsafeTruncate) {
                 if (attaches == 1) {
                     // The first reconnect also loses its pipe. The bounded reattach loop must
                     // survive this without proposing another truncate or cancelling this one.
-                    runtime.Send(new IEventHandle(executer, {},
-                        new TEvPipeCache::TEvDeliveryProblem(restartingShard, true),
+                    runtime.Send(IEventHandle::Create(executer, {},
+                        NActors::NewEvent<TEvPipeCache::TEvDeliveryProblem>(restartingShard, true),
                         0, ev->Get()->Options.SubscribeCookie), 0, true);
                     ev.Reset();
                 }
@@ -1363,14 +1363,14 @@ Y_UNIT_TEST_SUITE(KqpUnsafeTruncate) {
             // A confirmed plan no longer needs the coordinator, and a completed shard
             // no longer needs a live pipe. Neither disconnect should fail the statement.
             for (ui64 tablet : {coordinator, shards[1]}) {
-                runtime.Send(new IEventHandle(executer, {}, new TEvPipeCache::TEvDeliveryProblem(tablet, false),
+                runtime.Send(IEventHandle::Create(executer, {}, NActors::NewEvent<TEvPipeCache::TEvDeliveryProblem>(tablet, false),
                     0, txId), 0, true);
             }
         }
-        runtime.Send(new IEventHandle(executer, {},
+        runtime.Send(IEventHandle::Create(executer, {},
             new TEvDataShard::TEvProposeTransactionRestart(restartingShard, txId)), 0, true);
-        runtime.Send(new IEventHandle(executer, {},
-            new TEvPipeCache::TEvDeliveryProblem(restartingShard, false), 0, txId), 0, true);
+        runtime.Send(IEventHandle::Create(executer, {},
+            NActors::NewEvent<TEvPipeCache::TEvDeliveryProblem>(restartingShard, false), 0, txId), 0, true);
         runtime.WaitFor("reattached to the original prepared operation", [&] { return attached; }, TDuration::Seconds(30));
         UNIT_ASSERT_VALUES_EQUAL(attaches, 2u);
         UNIT_ASSERT(!future.HasValue());
@@ -1410,7 +1410,7 @@ Y_UNIT_TEST_SUITE(KqpUnsafeTruncate) {
                     // Refuse the first attempt without letting the coordinator plan it.
                     // The duplicate arrives after the executer returns to PrepareState.
                     for (size_t i = 0; i < 2; ++i) {
-                        runtime.Send(new IEventHandle(ev->Sender, ev->Recipient,
+                        runtime.Send(IEventHandle::Create(ev->Sender, ev->Recipient,
                             new TStatus(TStatus::EStatus::StatusDeclined, txId, 0)), 0, true);
                     }
                     ev.Reset();
@@ -1418,7 +1418,7 @@ Y_UNIT_TEST_SUITE(KqpUnsafeTruncate) {
                     UNIT_ASSERT_VALUES_UNEQUAL(txId, abandonedTxId);
                     // This time the new attempt is in ExecuteState. An old refusal must
                     // not restart it after its request has already reached the coordinator.
-                    runtime.Send(new IEventHandle(ev->Sender, ev->Recipient,
+                    runtime.Send(IEventHandle::Create(ev->Sender, ev->Recipient,
                         new TStatus(TStatus::EStatus::StatusDeclined, abandonedTxId, 0)), 0, true);
                     // Both subscriptions belonged to the abandoned attempt. The coordinator
                     // and these shards may also participate in the new attempt.
@@ -1426,8 +1426,8 @@ Y_UNIT_TEST_SUITE(KqpUnsafeTruncate) {
                     for (ui64 tablet : {record.GetCoordinatorID(),
                             record.GetTransaction().GetAffectedSet(0).GetTabletId()})
                     {
-                        runtime.Send(new IEventHandle(ev->Sender, {},
-                            new TEvPipeCache::TEvDeliveryProblem(tablet, false), 0, abandonedTxId), 0, true);
+                        runtime.Send(IEventHandle::Create(ev->Sender, {},
+                            NActors::NewEvent<TEvPipeCache::TEvDeliveryProblem>(tablet, false), 0, abandonedTxId), 0, true);
                     }
                 }
             });
@@ -1586,7 +1586,7 @@ Y_UNIT_TEST_SUITE(KqpUnsafeTruncate) {
 
         // Synchronous sends kill every old actor before any shard can resume processing.
         for (const auto& actor : shardActors) {
-            runtime.Send(new IEventHandle(actor, TActorId(), new TEvents::TEvPoison),
+            runtime.Send(IEventHandle::Create(actor, TActorId(), new TEvents::TEvPoison),
                 actor.NodeId() - runtime.GetFirstNodeId(), /* viaActorSystem */ false);
         }
         // Discard events addressed to the old actors. The mediator must redeliver the
@@ -1714,14 +1714,14 @@ Y_UNIT_TEST_SUITE(KqpUnsafeTruncate) {
             // handlers, as when the process hosting this query disappears.
             for (const auto& actor : {executer, sessionActor}) {
                 const auto node = actor.NodeId() - runtime.GetFirstNodeId();
-                runtime.Send(new IEventHandle(actor, {}, new TEvents::TEvResumeRunnable(new TKqpActorCrash()),
+                runtime.Send(IEventHandle::Create(actor, {}, NActors::NewEvent<TEvents::TEvResumeRunnable>(new TKqpActorCrash()),
                     TEvents::TEvResumeRunnable::EventFlags), node, true);
             }
             runtime.WaitFor("KQP session and executer destroyed", [&] {
                 return !runtime.FindActor(executer) && !runtime.FindActor(sessionActor);
             }, TDuration::Seconds(10));
         } else {
-            runtime.Send(new IEventHandle(sessionActor, {}, new TEvKqp::TEvAbortExecution(
+            runtime.Send(IEventHandle::Create(sessionActor, {}, new TEvKqp::TEvAbortExecution(
                 NYql::NDqProto::StatusIds::CANCELLED, "Abort unsafe truncate during commit")),
                 sessionActor.NodeId() - runtime.GetFirstNodeId(), true);
             auto result = runtime.WaitFuture(truncateFuture, TDuration::Seconds(30));
@@ -1814,7 +1814,7 @@ Y_UNIT_TEST_SUITE(KqpUnsafeTruncate) {
                 cancelled.insert(ev->GetRecipientRewrite());
             }
         });
-        runtime.Send(new IEventHandle(executer, {}, new TEvKqp::TEvAbortExecution(
+        runtime.Send(IEventHandle::Create(executer, {}, new TEvKqp::TEvAbortExecution(
             NYql::NDqProto::StatusIds::CANCELLED, "Abort during prepare")), 0, true);
         auto result = runtime.WaitFuture(future, TDuration::Seconds(30));
         UNIT_ASSERT_VALUES_EQUAL_C(result.GetStatus(), EStatus::CANCELLED, result.GetIssues().ToString());

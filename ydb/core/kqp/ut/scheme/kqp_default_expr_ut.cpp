@@ -577,7 +577,7 @@ private:
 auto ValidateColumnExpressions(TTestActorRuntime& runtime, const TActorId& service, const TActorId& edge,
     THolder<NPrivateEvents::TEvValidateColumnExpressionsRequest> request, ui64 cookie = 0)
 {
-    runtime.Send(new IEventHandle(service, edge, request.Release(), 0, cookie));
+    runtime.Send(IEventHandle::Create(service, edge, request.Release(), 0, cookie));
     auto response = runtime.GrabEdgeEvent<NPrivateEvents::TEvValidateColumnExpressionsResponse>(edge, TDuration::Seconds(30));
     UNIT_ASSERT(response);
     return response;
@@ -636,7 +636,7 @@ public:
     void AssignComputeDatabase(const TString& database) {
         auto pool = MakeHolder<TEvTenantPool::TEvTenantPoolStatus>();
         pool->Record.AddSlots()->SetAssignedTenant(database);
-        Runtime.Send(new IEventHandle(CompileServiceActor, Edge, pool.Release()));
+        Runtime.Send(IEventHandle::Create(CompileServiceActor, Edge, pool.Release()));
     }
 
     void UpdateValidationLimit(ui32 limit) {
@@ -644,7 +644,7 @@ public:
         auto& config = *notification->Record.MutableConfig()->MutableTableServiceConfig();
         config = Fixture.Runner().GetTestServer().GetSettings().AppConfig->GetTableServiceConfig();
         config.MutableColumnExpressionValidationConfig()->SetMaxActiveRequests(limit);
-        Runtime.Send(new IEventHandle(CompileService, Edge, notification.Release()));
+        Runtime.Send(IEventHandle::Create(CompileService, Edge, notification.Release()));
         UNIT_ASSERT(Runtime.GrabEdgeEvent<NConsole::TEvConsole::TEvConfigNotificationResponse>(Edge, TDuration::Seconds(30)));
     }
 
@@ -657,7 +657,7 @@ public:
         entry.Status = TNavigate::EStatus::Ok;
         entry.Kind = kind;
         entry.DomainInfo = MakeIntrusive<NSchemeCache::TDomainInfo>(databaseId, resourcesId);
-        Runtime.Send(lookup->Sender, Edge, new TEvTxProxySchemeCache::TEvNavigateKeySetResult(navigate.Release()));
+        Runtime.Send(lookup->Sender, Edge, NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(navigate.Release()));
     }
 
     void SendQuery(bool split = false, ui32 value = 42) {
@@ -670,9 +670,9 @@ public:
             : "SELECT " + ToString(value) + " AS compile_limit;";
         TMaybe<TKqpQueryId> query = TKqpQueryId(TString(DefaultKikimrPublicClusterName), "/Root", "", "root@builtin",
             sql, TKqpQuerySettings(type), nullptr, *gucSettings);
-        auto request = MakeHolder<TEvKqp::TEvCompileRequest>(token, "", Nothing(),
+        auto request = THolder<TEvKqp::TEvCompileRequest>(NActors::NewEvent<TEvKqp::TEvCompileRequest>(token, "", Nothing(),
             std::move(query), false, false, TInstant::Max(), nullptr, gucSettings, Nothing(),
-            std::make_shared<std::atomic<bool>>(true), context);
+            std::make_shared<std::atomic<bool>>(true), context));
         if (split) {
             auto tempTables = std::make_shared<TKqpTempTablesState>();
             tempTables->Database = "/Root";
@@ -680,7 +680,7 @@ public:
             request->TempTablesState = std::move(tempTables);
             request->Split = true;
         }
-        Runtime.Send(new IEventHandle(CompileService, Edge, request.Release()));
+        Runtime.Send(IEventHandle::Create(CompileService, Edge, request.Release()));
     }
 
     static auto MakeValidationRequest(ui32 columnCount = 1, TInstant deadline = TInstant::Max(),
@@ -709,7 +709,7 @@ public:
         if (expectedComputeDatabase) {
             request->Record.SetExpectedComputeDatabase(expectedComputeDatabase);
         }
-        Runtime.Send(new IEventHandle(CompileService, sender ? sender : Edge, request.Release(), 0, cookie));
+        Runtime.Send(IEventHandle::Create(CompileService, sender ? sender : Edge, request.Release(), 0, cookie));
     }
 
     auto ReceiveValidation(TActorId recipient = {}) {
@@ -1581,7 +1581,7 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         const auto send = [&](const TString& database) {
             auto request = MakeHolder<NPrivateEvents::TEvValidateColumnExpressionsRequest>(NKikimrSchemeOp::TTableDescription{});
             request->Record.SetExpectedComputeDatabase(database);
-            test.Runtime.Send(new IEventHandle(MakeKqpCompileServiceID(test.Runtime.GetNodeId()),
+            test.Runtime.Send(IEventHandle::Create(MakeKqpCompileServiceID(test.Runtime.GetNodeId()),
                 test.Edge, request.Release()));
         };
 
@@ -1597,7 +1597,7 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
 
         auto pool = MakeHolder<TEvTenantPool::TEvTenantPoolStatus>();
         pool->Record.AddSlots()->SetAssignedTenant("/Root/Compute");
-        test.Runtime.Send(new IEventHandle(test.CompileServiceActor, test.Edge, pool.Release()));
+        test.Runtime.Send(IEventHandle::Create(test.CompileServiceActor, test.Edge, pool.Release()));
         send("/Root");
         const auto stale = test.ReceiveValidation();
         UNIT_ASSERT_VALUES_EQUAL_C(stale->Get()->Record.GetStatus(), Ydb::StatusIds::UNAVAILABLE,
@@ -1618,7 +1618,7 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         auto request = test.MakeValidationRequest();
         request->Record.SetLogicalDatabase(database);
         request->Record.SetExpectedComputeDatabase(database);
-        test.Runtime.Send(new IEventHandle(test.CompileService, test.Edge, request.Release()));
+        test.Runtime.Send(IEventHandle::Create(test.CompileService, test.Edge, request.Release()));
         test.Runtime.WaitFor("database type lookup", [&] { return !cached.empty() || !checks.empty(); }, TDuration::Seconds(30));
         UNIT_ASSERT(checks.empty());
         const TPathId databaseId(1, 2);
@@ -1650,7 +1650,7 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
             !UseShared && MappingChanged ? "'not a Uint64'" : "RandomNumber(1)");
         request->Record.SetLogicalDatabase(database);
         request->Record.SetExpectedComputeDatabase(computeDatabase);
-        test.Runtime.Send(new IEventHandle(test.CompileService, test.Edge, request.Release(), 0, 7));
+        test.Runtime.Send(IEventHandle::Create(test.CompileService, test.Edge, request.Release(), 0, 7));
         if constexpr (!UseShared) {
             test.Runtime.WaitFor("serverless database type lookup", [&] { return !cached.empty(); }, TDuration::Seconds(30));
             test.ReplyToCachedDatabaseLookup(cached.front(), TNavigate::KindExtSubdomain, databaseId, sharedId);
@@ -1674,7 +1674,7 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
             shared.Kind = TNavigate::KindSubdomain;
             shared.DomainInfo = MakeIntrusive<NSchemeCache::TDomainInfo>(sharedId, sharedId);
         }
-        test.Runtime.Send(worker, test.Edge, new TEvTxProxySchemeCache::TEvNavigateKeySetResult(navigate.Release()));
+        test.Runtime.Send(worker, test.Edge, NActors::NewEvent<TEvTxProxySchemeCache::TEvNavigateKeySetResult>(navigate.Release()));
 
         const auto response = test.ReceiveValidation();
         UNIT_ASSERT_VALUES_EQUAL(response->Cookie, 7u);
@@ -1700,7 +1700,7 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         auto request = test.MakeValidationRequest();
         request->Record.SetLogicalDatabase(database);
         request->Record.SetExpectedComputeDatabase(computeDatabase);
-        test.Runtime.Send(new IEventHandle(test.CompileService, test.Edge, request.Release(), 0, 1));
+        test.Runtime.Send(IEventHandle::Create(test.CompileService, test.Edge, request.Release(), 0, 1));
         test.Runtime.WaitFor("admitted column validation", [&] { return !bootstraps.empty(); }, TDuration::Seconds(30));
         test.Runtime.EnableScheduleForActor(bootstraps.front()->GetRecipientRewrite());
         bootstraps.Stop().Unblock();
@@ -1726,7 +1726,7 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
         const auto assign = [&](const TString& database) {
             auto pool = MakeHolder<TEvTenantPool::TEvTenantPoolStatus>();
             pool->Record.AddSlots()->SetAssignedTenant(database);
-            test.Runtime.Send(new IEventHandle(test.CompileServiceActor, test.Edge, pool.Release()));
+            test.Runtime.Send(IEventHandle::Create(test.CompileServiceActor, test.Edge, pool.Release()));
         };
         assign("/Root/Other");
         if constexpr (ReturnToOriginal) {
@@ -4523,7 +4523,7 @@ Y_UNIT_TEST_SUITE(DefaultExpr) {
                 partitions.AddSplitBoundary()->MutableKeyPrefix()->AddTuple()->MutableOptional()->SetInt32(*splitBoundary);
             }
 
-            runtime.Send(new IEventHandle(MakeTxProxyID(), sender, request.Release()), 0, true);
+            runtime.Send(IEventHandle::Create(MakeTxProxyID(), sender, request.Release()), 0, true);
             const auto started = runtime.GrabEdgeEventRethrow<TEvTxUserProxy::TEvProposeTransactionStatus>(sender);
             const auto& status = started->Get()->Record;
             UNIT_ASSERT_VALUES_EQUAL_C(status.GetStatus(), TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecInProgress,

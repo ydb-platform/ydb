@@ -480,11 +480,11 @@ private:
                 Counters->SentIteratorCancels->Inc();
                 auto cancel = MakeHolder<TEvDataShard::TEvReadCancel>();
                 cancel->Record.SetReadId(id);
-                Send(PipeCacheId, new TEvPipeCache::TEvForward(cancel.Release(), state.ShardId, false));
+                Send(PipeCacheId, NActors::NewEvent<TEvPipeCache::TEvForward>(cancel.Release(), state.ShardId, false));
             }
         }
 
-        Send(PipeCacheId, new TEvPipeCache::TEvUnlink(0));
+        Send(PipeCacheId, NActors::NewEvent<TEvPipeCache::TEvUnlink>(0));
         if (LookupActorSpan) {
             AddReadTraceAttributes(LookupActorSpan, LookupTablePath, ReadRowsCount, TotalRetryAttempts);
             LookupActorSpan.End();
@@ -559,7 +559,7 @@ private:
         if (hasPendingResults || (noNewReads && !IsLockWorkerOverloaded()) || inputUnpaused) {
             // has more results
             if (!SentResultsAvailable) {
-                Send(ComputeActorId, new TEvNewAsyncInputDataArrived(InputIndex));
+                Send(ComputeActorId, NActors::NewEvent<TEvNewAsyncInputDataArrived>(InputIndex));
                 SentResultsAvailable = true;
             }
         }
@@ -645,7 +645,7 @@ private:
         ProcessInputRows();
 
         if (!SentResultsAvailable) {
-            Send(ComputeActorId, new TEvNewAsyncInputDataArrived(InputIndex));
+            Send(ComputeActorId, NActors::NewEvent<TEvNewAsyncInputDataArrived>(InputIndex));
             SentResultsAvailable = true;
         }
     }
@@ -795,7 +795,7 @@ private:
             const bool needToCreatePipe = Reads.NeedToCreatePipe(read.ShardId);
 
             Send(PipeCacheId,
-                new TEvPipeCache::TEvForward(
+                NActors::NewEvent<TEvPipeCache::TEvForward>(
                     request.Release(), read.ShardId, TEvPipeCache::TEvForwardOptions{
                         .AutoConnect = needToCreatePipe,
                         .Subscribe = needToCreatePipe,
@@ -810,7 +810,7 @@ private:
 
             if (auto delay = ShardTimeout()) {
                 TlsActivationContext->Schedule(
-                    *delay, new IEventHandle(SelfId(), SelfId(), new TEvPrivate::TEvRetryRead(read.Id, read.LastSeqNo))
+                    *delay, IEventHandle::Create(SelfId(), SelfId(), NActors::NewEvent<TEvPrivate::TEvRetryRead>(read.Id, read.LastSeqNo))
                 );
             }
         }
@@ -821,7 +821,7 @@ private:
             &guard.GetMutex()->Ref()
         ));
         if (!SentResultsAvailable) {
-            Send(ComputeActorId, new TEvNewAsyncInputDataArrived(InputIndex));
+            Send(ComputeActorId, NActors::NewEvent<TEvNewAsyncInputDataArrived>(InputIndex));
             SentResultsAvailable = true;
         }
     }
@@ -1043,7 +1043,7 @@ private:
         const bool needToCreatePipe = Reads.NeedToCreatePipe(shardId);
 
         Send(PipeCacheId,
-            new TEvPipeCache::TEvForward(
+            NActors::NewEvent<TEvPipeCache::TEvForward>(
                 request.Release(),
                 shardId,
                 TEvPipeCache::TEvForwardOptions{
@@ -1192,7 +1192,7 @@ private:
         DrainPendingLocks();
 
         if (hasUnmodifiedRows || hasSkippedRows) {
-            Send(ComputeActorId, new TEvNewAsyncInputDataArrived(InputIndex));
+            Send(ComputeActorId, NActors::NewEvent<TEvNewAsyncInputDataArrived>(InputIndex));
         }
     }
 
@@ -1261,7 +1261,7 @@ private:
         const bool needToCreatePipe = Reads.NeedToCreatePipe(read.ShardId);
 
         Send(PipeCacheId,
-            new TEvPipeCache::TEvForward(
+            NActors::NewEvent<TEvPipeCache::TEvForward>(
                 request.Release(),
                 shardId,
                 TEvPipeCache::TEvForwardOptions{
@@ -1282,7 +1282,7 @@ private:
 
         if (auto delay = ShardTimeout()) {
             TlsActivationContext->Schedule(
-                *delay, new IEventHandle(SelfId(), SelfId(), new TEvPrivate::TEvRetryRead(readId, lastSeqNo))
+                *delay, IEventHandle::Create(SelfId(), SelfId(), NActors::NewEvent<TEvPrivate::TEvRetryRead>(readId, lastSeqNo))
             );
         }
     }
@@ -1332,7 +1332,7 @@ private:
                 {"readId", failedRead.Id},
                 {"delay", delay});
             TlsActivationContext->Schedule(
-                delay, new IEventHandle(SelfId(), SelfId(), new TEvPrivate::TEvRetryRead(failedRead.Id, failedRead.LastSeqNo, /*instantStart = */ true))
+                delay, IEventHandle::Create(SelfId(), SelfId(), NActors::NewEvent<TEvPrivate::TEvRetryRead>(failedRead.Id, failedRead.LastSeqNo, /*instantStart = */ true))
             );
         }
     }
@@ -1371,7 +1371,7 @@ private:
                 {"lockId", failedLock.Id},
                 {"delay", delay});
             TlsActivationContext->Schedule(
-                delay, new IEventHandle(SelfId(), SelfId(), new TEvPrivate::TEvRetryLock(failedLock.Id, /*instantStart = */ true))
+                delay, IEventHandle::Create(SelfId(), SelfId(), NActors::NewEvent<TEvPrivate::TEvRetryLock>(failedLock.Id, /*instantStart = */ true))
             );
         }
     }
@@ -1409,10 +1409,10 @@ private:
         LookupActorStateSpan = NWilson::TSpan(TWilsonKqp::LookupActorShardsResolve, LookupActorSpan.GetTraceId(),
             "Locate shards", NWilson::EFlags::AUTO_END);
 
-        Send(MakeSchemeCacheID(), new TEvTxProxySchemeCache::TEvResolveKeySet(request), 0, 0, LookupActorStateSpan.GetTraceId());
+        Send(MakeSchemeCacheID(), NActors::NewEvent<TEvTxProxySchemeCache::TEvResolveKeySet>(request), 0, 0, LookupActorStateSpan.GetTraceId());
 
         SchemeCacheRequestTimeoutTimer = CreateLongTimer(TlsActivationContext->AsActorContext(), SchemeCacheRequestTimeout,
-            new IEventHandle(SelfId(), SelfId(), new TEvPrivate::TEvSchemeCacheRequestTimeout()));
+            IEventHandle::Create(SelfId(), SelfId(), NActors::NewEvent<TEvPrivate::TEvSchemeCacheRequestTimeout>()));
     }
 
     bool AllReadsFinished() const {
@@ -1441,7 +1441,7 @@ private:
             LookupActorSpan.EndError(issues.ToOneLineString());
         }
 
-        Send(ComputeActorId, new TEvAsyncInputError(InputIndex, std::move(issues), statusCode));
+        Send(ComputeActorId, NActors::NewEvent<TEvAsyncInputError>(InputIndex, std::move(issues), statusCode));
     }
 
 private:

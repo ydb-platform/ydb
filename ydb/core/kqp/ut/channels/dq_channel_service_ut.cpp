@@ -110,7 +110,7 @@ struct TDiscoveryResendTrapTest : public TSessionTest {
         // the discovery of the minor reconciliation must reach the receiver after it has processed c
         std::unique_lock serviceLock(Service1->Mutex);
 
-        Runtime->Send(sender->NodeActorId, Control0, new NActors::TEvInterconnect::TEvNodeDisconnected(receiverNodeId), NodeIndex0, true);
+        Runtime->Send(sender->NodeActorId, Control0, NActors::NewEvent<NActors::TEvInterconnect::TEvNodeDisconnected>(receiverNodeId), NodeIndex0, true);
         UNIT_ASSERT_C(WaitFor([&]() { return GetGenMinor(sender) == genMinor + 1; }, TDuration::Seconds(5)),
             "the sender did not start a minor reconciliation");
 
@@ -264,7 +264,7 @@ struct TSlowHandshakeTest : public TSessionTest {
         // the peer cannot answer a discovery while its channel service is locked, but the channels it has
         // already bound keep sending - it is alive and it never restarts
         std::unique_lock serviceLock(Service1->Mutex);
-        Runtime->Send(Debug0->NodeActorId, Control0, new NActors::TEvInterconnect::TEvNodeDisconnected(peerNodeId), NodeIndex0, true);
+        Runtime->Send(Debug0->NodeActorId, Control0, NActors::NewEvent<NActors::TEvInterconnect::TEvNodeDisconnected>(peerNodeId), NodeIndex0, true);
 
         if (PushDuringProbe) {
             // a push before the reconciliation has started would go to the queue of the session
@@ -865,7 +865,7 @@ struct TWaiterOvertakeTest : public TSessionTest {
             "the waiting message was not taken off its WaitQueue");
 
         // the finish is pushed while the waiting message has no SeqNo yet; it must queue up behind it
-        Runtime->Send(channel.first, Control0, new TEvTestPrivate::TEvStep(), NodeIndex0, true);
+        Runtime->Send(channel.first, Control0, NActors::NewEvent<TEvTestPrivate::TEvStep>(), NodeIndex0, true);
         UNIT_ASSERT_C(WaitFor([&]() { return descriptor->FinishPushed.load(); }, TDuration::Seconds(5)),
             "the finish was not pushed while the waiting message was held");
         // FinishPushed is set right before the push reaches the session, some slack for the rest of the way
@@ -926,7 +926,7 @@ struct TAckProgressTest : public TSessionTest {
         ack->Record.SetSeqNo(frontSeqNo);
         ack->Record.SetEarlyFinished(true);
         ack->Record.SetPopBytes(1);
-        Runtime->Send(new NActors::IEventHandle(sender->NodeActorId, receiver->NodeActorId, ack.Release(), 0, frontSeqNo), NodeIndex0);
+        Runtime->Send(NActors::IEventHandle::Create(sender->NodeActorId, receiver->NodeActorId, ack.Release(), 0, frontSeqNo), NodeIndex0);
 
         // lock free: the session Mutex is held for good if the ack deadlocked
         auto processed = WaitFor([&]() { return sender->InflightBytes.load() < inflightBytes; }, TDuration::Seconds(5));
@@ -944,7 +944,7 @@ struct TAckProgressTest : public TSessionTest {
 
         receiver->ResumeChannelData();
         StartConsumer(channel);
-        Runtime->Send(channel.first, Control0, new TEvTestPrivate::TEvStep(), NodeIndex0, true);
+        Runtime->Send(channel.first, Control0, NActors::NewEvent<TEvTestPrivate::TEvStep>(), NodeIndex0, true);
         WaitChannel([&]() { return TStringBuilder() << "reconciliation log: " << GetReconciliationLog(sender); });
         WaitSettled(sender);
         UNIT_ASSERT_VALUES_EQUAL(sender->InflightBytes.load(), 0);
@@ -1108,7 +1108,7 @@ struct TWaiterOrderTest : public TSessionTest {
         receiver->ResumeChannelData();
         for (const auto& channel : channels) {
             StartConsumer(channel);
-            Runtime->Send(channel.first, Control0, new TEvTestPrivate::TEvStep(), NodeIndex0, true);
+            Runtime->Send(channel.first, Control0, NActors::NewEvent<TEvTestPrivate::TEvStep>(), NodeIndex0, true);
         }
         for (ui64 i = 0; i < channels.size(); ++i) {
             WaitChannel([&]() { return TStringBuilder() << "reconciliation log: " << GetReconciliationLog(sender); });

@@ -112,7 +112,7 @@ public:
             Settings.Counters->SentIteratorCancels->Inc();
             auto cancel = MakeHolder<TEvDataShard::TEvReadCancel>();
             cancel->Record.SetReadId(readId);
-            Send(PipeCacheId, new TEvPipeCache::TEvForward(cancel.Release(), state.ShardId, false));
+            Send(PipeCacheId, NActors::NewEvent<TEvPipeCache::TEvForward>(cancel.Release(), state.ShardId, false));
         }
         ReadIdToState.clear();
 
@@ -133,7 +133,7 @@ public:
             return;
         }
         ShardToState = {};
-        Send(PipeCacheId, new TEvPipeCache::TEvUnlink(0));
+        Send(PipeCacheId, NActors::NewEvent<TEvPipeCache::TEvUnlink>(0));
     }
 
     STFUNC(StateFunc) {
@@ -427,7 +427,7 @@ public:
         const auto readId = record.GetReadId();
 
         Send(PipeCacheId,
-            new TEvPipeCache::TEvForward(
+            NActors::NewEvent<TEvPipeCache::TEvForward>(
                 request.Release(),
                 shardId,
                 TEvPipeCache::TEvForwardOptions{
@@ -634,7 +634,7 @@ public:
             const bool needToCreatePipe = !shardState.HasPipe;
 
             Send(PipeCacheId,
-                new TEvPipeCache::TEvForward(
+                NActors::NewEvent<TEvPipeCache::TEvForward>(
                     request.Release(), shardId, TEvPipeCache::TEvForwardOptions{
                         .AutoConnect = needToCreatePipe,
                         .Subscribe = needToCreatePipe,
@@ -743,7 +743,7 @@ public:
             DoRetryTableRead(failedReadId, lookupState, failedRead);
         } else {
             TlsActivationContext->Schedule(
-                delay, new IEventHandle(SelfId(), SelfId(), new TEvPrivate::TEvRetryRead(failedReadId, failedRead.LastSeqNo))
+                delay, IEventHandle::Create(SelfId(), SelfId(), NActors::NewEvent<TEvPrivate::TEvRetryRead>(failedReadId, failedRead.LastSeqNo))
             );
         }
 
@@ -808,7 +808,7 @@ public:
 
         Settings.Counters->IteratorsShardResolve->Inc();
 
-        Send(MakeSchemeCacheID(), new TEvTxProxySchemeCache::TEvResolveKeySet(request), 0, 0, span.GetTraceId());
+        Send(MakeSchemeCacheID(), NActors::NewEvent<TEvTxProxySchemeCache::TEvResolveKeySet>(request), 0, 0, span.GetTraceId());
         return true;
     }
 

@@ -32,7 +32,7 @@ inline void EnableNewRbo(TKikimrRunner& kikimr, NKikimrConfig::TTableServiceConf
             auto notification = MakeHolder<NConsole::TEvConsole::TEvConfigNotificationRequest>();
             *notification->Record.MutableConfig() = *kikimr.GetTestServer().GetSettings().AppConfig;
             *notification->Record.MutableConfig()->MutableTableServiceConfig() = config;
-            runtime.Send(new IEventHandle(service, edge, notification.Release()), nodeIndex);
+            runtime.Send(IEventHandle::Create(service, edge, notification.Release()), nodeIndex);
             UNIT_ASSERT(runtime.GrabEdgeEvent<NConsole::TEvConsole::TEvConfigNotificationResponse>(
                 edge, TDuration::Seconds(30)));
         }

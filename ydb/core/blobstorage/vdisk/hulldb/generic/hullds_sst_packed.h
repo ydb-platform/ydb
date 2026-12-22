@@ -173,6 +173,7 @@ namespace NKikimr {
         const TRecHigh* High = nullptr;
         ui64 Pos = 0;
         ui64 LowRangeBegin = 0;
+        mutable TMemRecLogoBlob CurMemRec; // the last GetMemRec() result
 
     public:
         TIterator() = default;
@@ -203,14 +204,30 @@ namespace NKikimr {
             --Pos;
         }
 
-        TKeyLogoBlob GetCurKey() const {
+        // not inlined, so that the decoding does not make the two-level path of TLogoBlobSstIndex::TIterator too
+        // big to inline
+        Y_NO_INLINE TKeyLogoBlob GetCurKey() const {
             Y_DEBUG_ABORT_UNLESS(Valid());
             return Index->KeyAt(*High, Pos);
         }
 
-        TMemRecLogoBlob GetMemRec() const {
+        struct TRawKey {
+            ui64 Raw[3];
+        };
+
+        // GetCurKey for TLogoBlobSstIndex::TIterator, see there
+        Y_NO_INLINE TRawKey GetCurKeyRaw() const {
             Y_DEBUG_ABORT_UNLESS(Valid());
-            return Index->MemRecAt(Pos);
+            const ui64* raw = Index->KeyAt(*High, Pos).LogoBlobID().GetRaw();
+            return {{raw[0], raw[1], raw[2]}};
+        }
+
+        // The memrec is not stored, so it is decoded into the iterator; the reference stays valid until the next
+        // GetMemRec() on this iterator or its destruction.
+        Y_NO_INLINE const TMemRecLogoBlob& GetMemRec() const {
+            Y_DEBUG_ABORT_UNLESS(Valid());
+            CurMemRec = Index->MemRecAt(Pos);
+            return CurMemRec;
         }
 
         void SeekToFirst() {
@@ -224,7 +241,7 @@ namespace NKikimr {
             Prev();
         }
 
-        void Seek(const TKeyLogoBlob& key) {
+        Y_NO_INLINE void Seek(const TKeyLogoBlob& key) {
             const TLogoBlobID id = key.LogoBlobID();
             const TRecHigh keyHigh(id);
 

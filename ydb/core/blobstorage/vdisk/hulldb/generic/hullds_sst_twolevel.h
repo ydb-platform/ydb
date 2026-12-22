@@ -154,6 +154,11 @@ namespace NKikimr {
                 return ReadUnaligned<TMemRecLogoBlob>(&MemRec);
             }
 
+            // as the iterator of stream-nb-25-3 returned it before the index forms (x86 reads it unaligned)
+            const TMemRecLogoBlob& GetMemRecRef() const {
+                return MemRec;
+            }
+
             bool operator < (const TLogoBlobIdLow &key) const {
                 return GetKey() < key;
             }
@@ -284,9 +289,9 @@ namespace NKikimr {
             return MakeKey(*High, *Low);
         }
 
-        TMemRecLogoBlob GetMemRec() const {
+        const TMemRecLogoBlob& GetMemRec() const {
             Y_DEBUG_ABORT_UNLESS(Valid());
-            return Low->GetMemRec();
+            return Low->GetMemRecRef();
         }
 
         void SeekToFirst() {

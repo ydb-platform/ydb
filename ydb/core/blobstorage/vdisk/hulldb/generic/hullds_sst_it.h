@@ -122,12 +122,23 @@ namespace NKikimr {
             Visit([](auto& it) { it.Prev(); });
         }
 
+        // The packed key comes back as three words, so that both branches join with the key in registers. Returned as
+        // a TKeyLogoBlob, it lands in a stack temporary that the two-level branch then also writes, with 8-byte
+        // stores, and the caller's 16-byte copy of it misses store forwarding (~20 cycles per record in scans).
         TKeyLogoBlob GetCurKey() const {
-            return Visit([](const auto& it) { return it.GetCurKey(); });
+            static_assert(std::variant_size_v<TIterators> == 2);
+            if (const auto* it = std::get_if<0>(&It)) {
+                return it->GetCurKey();
+            }
+            const auto raw = std::get_if<1>(&It)->GetCurKeyRaw();
+            return TKeyLogoBlob(TLogoBlobID(raw.Raw[0], raw.Raw[1], raw.Raw[2]));
         }
 
-        TMemRecLogoBlob GetMemRec() const {
-            return Visit([](const auto& it) { return it.GetMemRec(); });
+        // A reference, not a copy: returned by value, the memrec goes through a stack temporary that the caller reads
+        // back with a wider load than the stores that wrote it, which misses store forwarding (~20 cycles per record
+        // in scans).
+        const TMemRecLogoBlob& GetMemRec() const {
+            return Visit([](const auto& it) -> const TMemRecLogoBlob& { return it.GetMemRec(); });
         }
 
         void SeekToFirst() {
@@ -182,7 +193,7 @@ namespace NKikimr {
             return It.GetCurKey();
         }
 
-        TMemRec GetMemRec() const {
+        decltype(auto) GetMemRec() const {
             return It.GetMemRec();
         }
 

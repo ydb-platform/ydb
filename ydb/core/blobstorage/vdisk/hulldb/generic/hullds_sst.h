@@ -71,16 +71,18 @@ namespace NKikimr {
             return Elements() != 0;
         }
 
+        // cached at Load: level seeks compare keys with the SSTs' first and last keys, and decoding them from a
+        // cold packed index costs several dependent cache misses
         ui64 Elements() const {
-            return std::visit([](const auto& form) { return form.Elements(); }, Form);
+            return NumElements;
         }
 
         TKeyLogoBlob FirstKey() const {
-            return std::visit([](const auto& form) { return form.FirstKey(); }, Form);
+            return First;
         }
 
         TKeyLogoBlob LastKey() const {
-            return std::visit([](const auto& form) { return form.LastKey(); }, Form);
+            return Last;
         }
 
         // Called once, before any iterator is created:
@@ -95,6 +97,13 @@ namespace NKikimr {
             } else {
                 Form.emplace<const TTwoLevelLogoBlobSstIndex>(Consumer, linearIndex);
             }
+            std::visit([&](const auto& form) {
+                NumElements = form.Elements();
+                if (NumElements) {
+                    First = form.FirstKey();
+                    Last = form.LastKey();
+                }
+            }, Form);
         }
 
         void Save(TTrackableVector<TRec>* linearIndex) const {
@@ -105,6 +114,9 @@ namespace NKikimr {
         const TMemoryConsumer Consumer;
         const ESstIndexFormPolicy Policy;
         TForms Form;
+        ui64 NumElements = 0;
+        TKeyLogoBlob First;
+        TKeyLogoBlob Last;
     };
 
     // Which index an SST of the given key type keeps in memory: the flat array for everything but LogoBlobs.

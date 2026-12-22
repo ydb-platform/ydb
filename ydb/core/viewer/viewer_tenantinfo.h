@@ -233,7 +233,7 @@ private:
             return ReplyAccessError("401", "Unauthorized");
         }
         if (!authorization.SkipPrefix("Bearer ") || StripString(authorization).empty()
-            || HttpEvent->Get()->UserToken.empty() || !Viewer->CheckViewerAllowedSIDs(GetRequest())) {
+            || HttpEvent->Get()->UserToken.empty() || !Viewer->CheckAccessViewer(GetRequest())) {
             return ReplyAccessError("403", "Forbidden");
         }
         const auto subjectToken = StripString(headers.Get("X-YaCloud-SubjectToken"));

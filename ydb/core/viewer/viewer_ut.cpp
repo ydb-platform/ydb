@@ -9634,11 +9634,14 @@ Y_UNIT_TEST_SUITE(ViewerTenantInfo) {
         UNIT_ASSERT_VALUES_EQUAL(setup.Post(Batch, "subject", "Bearer viewer", "/viewer/json/tenantinfo"), HTTP_OK);
     }
 
-    Y_UNIT_TEST(EmptyMonitoringSIDsDoNotGrantViewerAccess) {
+    Y_UNIT_TEST(EmptyMonitoringSIDsAllowGetAndPost) {
         TSetup setup(/* enableExtraSidsControl */ true, /* configureMonitoring */ false);
-        UNIT_ASSERT_VALUES_EQUAL(setup.Post(Batch, "subject", "Bearer database"), HTTP_FORBIDDEN);
+        TStringStream response;
+        UNIT_ASSERT_VALUES_EQUAL(setup.Http.DoGet("/viewer/tenantinfo?direct=true", &response,
+            {{"Authorization", "Bearer database"}}), HTTP_OK);
+        UNIT_ASSERT_VALUES_EQUAL(setup.Post(Batch, "subject", "Bearer database"), HTTP_OK);
         with_lock (setup.AccessService.MetadataMutex) {
-            UNIT_ASSERT(setup.AccessService.Batches.empty());
+            UNIT_ASSERT_VALUES_EQUAL(setup.AccessService.Batches.size(), 1);
         }
         UNIT_ASSERT_VALUES_EQUAL(setup.Post(), HTTP_OK);
     }

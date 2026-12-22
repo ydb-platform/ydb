@@ -42,7 +42,7 @@ namespace NActors::NDetail {
                 // Use a simple Send, everything is synchronized to the mailbox
                 bool ok = selfId.Send(
                     selfId,
-                    (Event = new TEvents::TEvResumeRunnable(this)),
+                    (Event = NActors::NewEvent<TEvents::TEvResumeRunnable>(static_cast<TActorRunnableItem*>(this))),
                     TEvents::TEvResumeRunnable::EventFlags);
                 if (!ok) [[unlikely]] {
                     throw std::runtime_error("unexpected failure to send an event to SelfId");
@@ -55,10 +55,10 @@ namespace NActors::NDetail {
                 Bridge->Ref();
                 TActivationContext::Schedule(
                     When,
-                    new IEventHandle(
+                    IEventHandle::Create(
                         selfId,
                         {},
-                        new TEvents::TEvResumeRunnable(Bridge.Get()),
+                        NActors::NewEvent<TEvents::TEvResumeRunnable>(Bridge.Get()),
                         TEvents::TEvResumeRunnable::EventFlags));
             }
         }

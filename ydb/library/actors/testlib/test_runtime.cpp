@@ -354,6 +354,7 @@ namespace NActors {
 
         void DoSchedule(TInstant deadline, TAutoPtr<IEventHandle> ev, ISchedulerCookie *cookie, TWorkerId workerId) {
             Y_UNUSED(workerId);
+            TSchedulerCookieHolder pending(cookie);
 
             TGuard<TMutex> guard(Runtime->Mutex);
             bool verbose = (Runtime->CurrentDispatchContext ? !Runtime->CurrentDispatchContext->Options->Quiet : true) && VERBOSE;
@@ -374,14 +375,14 @@ namespace NActors {
 
             if (Runtime->SingleSysEnv || !Runtime->ScheduledEventFilterFunc(*Runtime, ev, delay, deadline)) {
                 ui32 mailboxHint = ev->GetRecipientRewrite().Hint();
-                Runtime->GetMailbox(Runtime->FirstNodeId + NodeIndex, mailboxHint).Schedule(TScheduledEventQueueItem(deadline, ev, cookie));
+                TScheduledEventQueueItem item(deadline, ev, pending.Get());
+                pending.Release();
+                Runtime->GetMailbox(Runtime->FirstNodeId + NodeIndex, mailboxHint).Schedule(item);
                 Runtime->MailboxesHasEvents.Signal();
                 if (verbose)
                     Cerr << "Event was added to scheduled queue\n";
             } else {
-                if (cookie) {
-                    cookie->Detach();
-                }
+                pending.Detach();
                 if (verbose) {
                     Cerr << "Scheduled event for " << ev->GetRecipientRewrite().ToString() << " was dropped\n";
                 }
@@ -1554,7 +1555,7 @@ namespace NActors {
     }
 
     void TTestActorRuntimeBase::Send(const TActorId& recipient, const TActorId& sender, TAutoPtr<IEventBase> ev, ui32 senderNodeIndex, bool viaActorSystem) {
-        Send(new IEventHandle(recipient, sender, ev.Release()), senderNodeIndex, viaActorSystem);
+        Send(IEventHandle::Create(recipient, sender, ev.Release()), senderNodeIndex, viaActorSystem);
     }
 
     void TTestActorRuntimeBase::Send(TAutoPtr<IEventHandle> ev, ui32 senderNodeIndex, bool viaActorSystem) {
@@ -2022,7 +2023,7 @@ namespace NActors {
         if (!SleepEdgeActor) {
             SleepEdgeActor = AllocateEdgeActor();
         }
-        Schedule(new IEventHandle(SleepEdgeActor, SleepEdgeActor, new TEvents::TEvWakeup()), duration);
+        Schedule(IEventHandle::Create(SleepEdgeActor, SleepEdgeActor, NActors::NewEvent<TEvents::TEvWakeup>()), duration);
         GrabEdgeEventRethrow<TEvents::TEvWakeup>(SleepEdgeActor);
     }
 
@@ -2138,8 +2139,8 @@ namespace NActors {
             RequestType = ev->GetTypeRewrite();
             HasReply = !ReplyChecker->OnRequest(ev);
             TAutoPtr<IEventHandle> forwardedEv = ev->HasEvent()
-                    ? new IEventHandle(Delegatee, ReplyId, ev->ReleaseBase().Release(), ev->Flags, ev->Cookie)
-                    : new IEventHandle(ev->GetTypeRewrite(), ev->Flags, Delegatee, ReplyId, ev->ReleaseChainBuffer(), ev->Cookie);
+                    ? IEventHandle::Create(Delegatee, ReplyId, ev->ReleaseBase().Release(), ev->Flags, ev->Cookie)
+                    : IEventHandle::Create(ev->GetTypeRewrite(), ev->Flags, Delegatee, ReplyId, ev->ReleaseChainBuffer(), ev->Cookie);
 
             if (HasReply) {
                 delete Context->Queue.Pop();

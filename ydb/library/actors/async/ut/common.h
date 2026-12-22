@@ -224,11 +224,11 @@ namespace NAsyncTest {
             }
 
             void Receive(IEventBase* event, ui64 cookie = 0) const {
-                Runtime.Send(new IEventHandle(ActorId, TActorId(), event, 0, cookie));
+                Runtime.Send(IEventHandle::Create(ActorId, TActorId(), event, 0, cookie));
             }
 
             void Send(IEventBase* event, ui64 cookie = 0) const {
-                Runtime.Send(new IEventHandle(ActorId, TActorId(), event, 0, cookie), 0, true);
+                Runtime.Send(IEventHandle::Create(ActorId, TActorId(), event, 0, cookie), 0, true);
             }
 
             void Poison() const {
@@ -236,23 +236,23 @@ namespace NAsyncTest {
             }
 
             void ResumeCoroutine(std::coroutine_handle<> h) const {
-                Receive(new TAsyncTestActor::TEvPrivate::TEvResumeCoroutine(h));
+                Receive(NActors::NewEvent<TAsyncTestActor::TEvPrivate::TEvResumeCoroutine>(h));
             }
 
             void RunAsync(std::function<async<void>()> callable) const {
-                Receive(new TAsyncTestActor::TEvPrivate::TEvRunAsync(std::move(callable)));
+                Receive(NActors::NewEvent<TAsyncTestActor::TEvPrivate::TEvRunAsync>(std::move(callable)));
             }
 
             void SendAsync(std::function<async<void>()> callable) const {
-                Send(new TAsyncTestActor::TEvPrivate::TEvRunAsync(std::move(callable)));
+                Send(NActors::NewEvent<TAsyncTestActor::TEvPrivate::TEvRunAsync>(std::move(callable)));
             }
 
             void RunSync(std::function<void()> callable) const {
-                Receive(new TAsyncTestActor::TEvPrivate::TEvRunSync(std::move(callable)));
+                Receive(NActors::NewEvent<TAsyncTestActor::TEvPrivate::TEvRunSync>(std::move(callable)));
             }
 
             void SendSync(std::function<void()> callable) const {
-                Send(new TAsyncTestActor::TEvPrivate::TEvRunSync(std::move(callable)));
+                Send(NActors::NewEvent<TAsyncTestActor::TEvPrivate::TEvRunSync>(std::move(callable)));
             }
 
         private:

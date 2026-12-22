@@ -177,7 +177,7 @@ public:
     {}
 
     void Bootstrap() {
-        Send(Target, new NActors::TEvents::TEvWakeup());
+        Send(Target, NActors::NewEvent<NActors::TEvents::TEvWakeup>());
         Sent->Signal();
         PassAway();
     }
@@ -356,7 +356,7 @@ void TestAutoConfiguredAdjacentPoolActivationAfterIdle(
             case EAdjacentActivationSource::DirectSend:
                 activationWasPublished = actorSystem.Send(
                     adjacentActorId,
-                    new NActors::TEvents::TEvWakeup());
+                    NActors::NewEvent<NActors::TEvents::TEvWakeup>());
                 break;
 
             case EAdjacentActivationSource::ActorSend:
@@ -724,10 +724,10 @@ Y_UNIT_TEST(AutoConfiguredAdjacentPoolWakesAfterIdle) {
     if (ownerIsParked) {
         actorSystem.Schedule(
             TDuration::MilliSeconds(100),
-            new NActors::IEventHandle(
+            NActors::IEventHandle::Create(
                 adjacentActorId,
                 NActors::TActorId(),
-                new NActors::TEvents::TEvWakeup()));
+                NActors::NewEvent<NActors::TEvents::TEvWakeup>()));
     }
     const bool completed = ownerIsParked && done.WaitT(TDuration::Seconds(5));
 
@@ -812,7 +812,7 @@ Y_UNIT_TEST(AutoConfiguredAdjacentPoolWaitsForBusyOwnerWithoutForeignSlots) {
     if (foreignThreadIsAvailable) {
         eventWasSent = actorSystem.Send(
             adjacentActorId,
-            new NActors::TEvents::TEvWakeup());
+            NActors::NewEvent<NActors::TEvents::TEvWakeup>());
         completedWhileOwnerWasBusy = eventWasSent
             && adjacentDone.WaitT(TDuration::Seconds(1));
     }
@@ -1048,7 +1048,7 @@ Y_UNIT_TEST(AutoConfiguredAdjacentPoolWakesAcrossRepeatedIdleCycles) {
 
             eventWasSent[i] = actorSystem.Send(
                 adjacentActorId,
-                new NActors::TEvents::TEvWakeup());
+                NActors::NewEvent<NActors::TEvents::TEvWakeup>());
             if (!eventWasSent[i]) {
                 break;
             }

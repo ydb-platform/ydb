@@ -14,14 +14,14 @@ class TExampleLookupRequestActor : public TActor<TExampleLookupRequestActor> {
 
     void Registered(TActorSystem* sys, const TActorId&) override {
         const auto flags = IEventHandle::FlagTrackDelivery | IEventHandle::FlagSubscribeOnSession;
-        sys->Send(new IEventHandle(Replica, SelfId(), new TEvExample::TEvReplicaLookup(Key), flags));
+        sys->Send(IEventHandle::Create(Replica, SelfId(), new TEvExample::TEvReplicaLookup(Key), flags));
     }
 
     void PassAway() override {
         const ui32 replicaNode = Replica.NodeId();
         if (replicaNode != SelfId().NodeId()) {
             const TActorId &interconnectProxy = TActivationContext::ActorSystem()->InterconnectProxy(Replica.NodeId());
-            Send(interconnectProxy, new TEvents::TEvUnsubscribe());
+            Send(interconnectProxy, NActors::NewEvent<TEvents::TEvUnsubscribe>());
         }
         return IActor::PassAway();
     }
@@ -90,7 +90,7 @@ class TExampleLookupActor : public TActorBootstrapped<TExampleLookupActor> {
 
     void ReplyAndDie() {
         TVector<TString> replyPayloads(Payloads.begin(), Payloads.end());
-        Send(ReplyTo, new TEvExample::TEvInfo(Key, std::move(replyPayloads)));
+        Send(ReplyTo, NActors::NewEvent<TEvExample::TEvInfo>(Key, std::move(replyPayloads)));
         return PassAway();
     }
 public:

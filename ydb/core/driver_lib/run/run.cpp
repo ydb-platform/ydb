@@ -345,12 +345,12 @@ public:
 
     void Bootstrap() {
         Become(&TThis::StateFunc);
-        Send(MakeBlobStorageNodeWardenID(SelfId().NodeId()), new TEvNodeWardenQueryStorageConfig(true));
+        Send(MakeBlobStorageNodeWardenID(SelfId().NodeId()), NActors::NewEvent<TEvNodeWardenQueryStorageConfig>(true));
 
         if (!WarmupTimeout) {
             Start();
         } else {
-            Schedule(WarmupTimeout, new TEvWarmupTimeout());
+            Schedule(WarmupTimeout, NActors::NewEvent<TEvWarmupTimeout>());
         }
     }
 
@@ -430,7 +430,7 @@ public:
             endpoint += Sprintf(":%d", server->GetPort());
 
             Send(NNodeWhiteboard::MakeNodeWhiteboardServiceId(SelfId().NodeId()),
-                new NNodeWhiteboard::TEvWhiteboard::TEvSystemStateAddEndpoint(name, endpoint));
+                NActors::NewEvent<NNodeWhiteboard::TEvWhiteboard::TEvSystemStateAddEndpoint>(name, endpoint));
 
             if (ProcessMemoryInfoProvider) {
                 auto memInfo = ProcessMemoryInfoProvider->Get();
@@ -470,7 +470,7 @@ public:
     void ScheduleRetiredServersCheck() {
         if (!RetiredServersCheckScheduled) {
             RetiredServersCheckScheduled = true;
-            Schedule(TDuration::Seconds(1), new TEvents::TEvWakeup());
+            Schedule(TDuration::Seconds(1), NActors::NewEvent<TEvents::TEvWakeup>());
         }
     }
 
@@ -2551,14 +2551,14 @@ void TKikimrRunner::KikimrStop(bool graceful) {
             THolder<TEvent> event = MakeHolder<TEvent>();
             event->Record.SetNodeId(nodeId);
 
-            auto pipeEv = new IEventHandle(nodeBrokerPipe, TActorId(), event.Release());
+            auto pipeEv = IEventHandle::Create(nodeBrokerPipe, TActorId(), event.Release());
             pipeEv->Rewrite(TEvTabletPipe::EvSend, nodeBrokerPipe);
             ActorSystem->Send(pipeEv);
         }
     }
 
     if (EnabledGrpcService) {
-        ActorSystem->Send(new IEventHandle(NGRpcService::CreateGrpcPublisherServiceActorId(), {}, new TEvents::TEvPoisonPill));
+        ActorSystem->Send(IEventHandle::Create(NGRpcService::CreateGrpcPublisherServiceActorId(), {}, new TEvents::TEvPoisonPill));
     }
 
     THPTimer timer;
@@ -2566,7 +2566,7 @@ void TKikimrRunner::KikimrStop(bool graceful) {
     if (AppData->FeatureFlags.GetEnableDrainOnShutdown() && GracefulShutdownSupported && ActorSystem) {
         drainProgress = new TDrainProgress();
         drainProgress->OnSend();
-        ActorSystem->Send(new IEventHandle(MakeTenantPoolRootID(), {}, new TEvLocal::TEvLocalDrainNode(drainProgress)));
+        ActorSystem->Send(IEventHandle::Create(MakeTenantPoolRootID(), {}, NActors::NewEvent<TEvLocal::TEvLocalDrainNode>(drainProgress)));
     }
 
     if (KqpShutdownController) {
@@ -2609,10 +2609,10 @@ void TKikimrRunner::KikimrStop(bool graceful) {
 
     if (ActorSystem) {
         ActorSystem->BroadcastToProxies([](const TActorId& proxyId) {
-            return new IEventHandle(proxyId, {}, new TEvInterconnect::TEvTerminate);
+            return IEventHandle::Create(proxyId, {}, NActors::NewEvent<TEvInterconnect::TEvTerminate>());
         });
-        ActorSystem->Send(new IEventHandle(MakeInterconnectListenerActorId(false), {}, new TEvents::TEvPoisonPill));
-        ActorSystem->Send(new IEventHandle(MakeInterconnectListenerActorId(true), {}, new TEvents::TEvPoisonPill));
+        ActorSystem->Send(IEventHandle::Create(MakeInterconnectListenerActorId(false), {}, new TEvents::TEvPoisonPill));
+        ActorSystem->Send(IEventHandle::Create(MakeInterconnectListenerActorId(true), {}, new TEvents::TEvPoisonPill));
     }
 
     if (SqsHttp) {

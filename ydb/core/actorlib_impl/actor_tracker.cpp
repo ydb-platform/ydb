@@ -77,7 +77,7 @@ namespace NActors {
         // check if we have no more registered actors left and no more TEvTrackActor queries in flight -- in this case
         // we have finished processing the query; send TEvPoisonTaken message and Die
         if (currentValue == StopBit && RegisteredActors.empty()) {
-            ctx.Send(KillerActorId, new TEvents::TEvPoisonTaken);
+            ctx.Send(KillerActorId, NActors::NewEvent<TEvents::TEvPoisonTaken>());
             ctx.ExecutorThread.UnregisterActor(&ctx.Mailbox, ctx.SelfID);
         }
     }
@@ -124,7 +124,7 @@ namespace NActors {
         TActorId subactorId = ctx.Register(subactor.Release(), mailboxType, poolId);
 
         // send TEvTrackActor message to tracker actor
-        ctx.Send(ActorId, new TEvTrackActor(subactorId));
+        ctx.Send(ActorId, NActors::NewEvent<TEvTrackActor>(subactorId));
 
         return subactorId;
     }
@@ -142,14 +142,14 @@ namespace NActors {
 
         // send TEvTrackActor message to tracker actor
         Y_ABORT_UNLESS(ActorId);
-        ctx.Send(ActorId, new TEvTrackActor(subactorId));
+        ctx.Send(ActorId, NActors::NewEvent<TEvTrackActor>(subactorId));
 
         return subactorId;
     }
 
     void TActorTracker::SendUntrack(const TActorContext& ctx) {
         Y_ABORT_UNLESS(ActorId);
-        ctx.Send(ActorId, new TEvUntrackActor);
+        ctx.Send(ActorId, NActors::NewEvent<TEvUntrackActor>());
     }
 
 
@@ -174,14 +174,14 @@ namespace NActors {
 
     void TTrackedActorBase::HandlePoison(TEvents::TEvPoisonPill::TPtr& ev, const TActorContext& ctx) {
         // notify sender
-        ctx.Send(ev->Sender, new TEvents::TEvPoisonTaken);
+        ctx.Send(ev->Sender, NActors::NewEvent<TEvents::TEvPoisonTaken>());
         // unregister from mailbox
         IActor::Die(ctx);
     }
 
     TAutoPtr<IEventHandle> TTrackedActorBase::AfterRegister(const TActorId& self, const TActorId& parent) {
         // send TEvBootstrap event locally
-        return new IEventHandle(self, parent, new TEvents::TEvBootstrap);
+        return IEventHandle::Create(self, parent, NActors::NewEvent<TEvents::TEvBootstrap>());
     }
 
     void TTrackedActorBase::InitialReceiveFunc(TAutoPtr<IEventHandle>& ev) {

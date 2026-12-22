@@ -28,7 +28,7 @@ Y_UNIT_TEST_SUITE(TesTTestDecorator) {
 
         virtual ~TDyingChecker() {
             Write("TDyingChecker::~TDyingChecker");
-            TActivationContext::Send(new IEventHandle(MasterId, SelfId(), new TEvents::TEvPing()));
+            TActivationContext::Send(IEventHandle::Create(MasterId, SelfId(), new TEvents::TEvPing()));
         }
 
         bool DoBeforeReceiving(TAutoPtr<IEventHandle> &/*ev*/, const TActorContext &/*ctx*/) override {
@@ -236,7 +236,7 @@ Y_UNIT_TEST_SUITE(TesTTestDecorator) {
             THolder<IActor> decoratedActor = MakeHolder<TDyingChecker>(std::move(actor), SelfId());
             SlaveId = Register(decoratedActor.Release());
             for (ui64 idx = 1; idx <= 30; ++idx) {
-                THolder<TEvWords> ev = MakeHolder<TEvWords>();
+                THolder<TEvWords> ev = THolder<TEvWords>(NActors::NewEvent<TEvWords>());
                 if (idx % 3 == 0) {
                     ev->Words.push_back("Fizz");
                 }

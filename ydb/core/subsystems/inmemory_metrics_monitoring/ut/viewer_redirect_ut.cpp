@@ -51,7 +51,7 @@ public:
 
     void Check(TStringBuf uri, NMon::IEvHttpInfoRes::EContentType type, TStringBuf text) {
         TMetricsRequest request(uri);
-        Runtime.SendAsync(new IEventHandle(Viewer, Client, new NMon::TEvHttpInfo(request)));
+        Runtime.SendAsync(IEventHandle::Create(Viewer, Client, NActors::NewEvent<NMon::TEvHttpInfo>(request)));
         NMon::IEvHttpInfoRes::TPtr reply = Runtime.GrabEdgeEvent<NMon::IEvHttpInfoRes>(Client, TDuration::Seconds(2));
         UNIT_ASSERT(reply);
         UNIT_ASSERT(reply->Get()->GetContentType() == type);

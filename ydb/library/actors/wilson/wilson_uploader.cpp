@@ -265,7 +265,7 @@ namespace NWilson {
             void ScheduleBatchCompletionEvent() {
                 Y_ABORT_UNLESS(!BatchCompletionScheduled);
                 auto cookie = NextBatchCompletion.GetValue();
-                TActivationContext::Schedule(NextBatchCompletion, new IEventHandle(TEvents::TSystem::Wakeup, 0, SelfId(), {}, nullptr, cookie));
+                TActivationContext::Schedule(NextBatchCompletion, IEventHandle::Create(TEvents::TSystem::Wakeup, 0, SelfId(), {}, nullptr, cookie));
                 YDB_LOG_TRACE("Scheduling batch completion w/",
                     {"cookie", cookie});
                 BatchCompletionScheduled = true;
@@ -388,7 +388,7 @@ namespace NWilson {
             void ScheduleWakeup(T&& deadline) {
                 if (!WakeupScheduled) {
                     TActivationContext::Schedule(deadline,
-                                                 new IEventHandle(TEvents::TSystem::Wakeup, 0,
+                                                 IEventHandle::Create(TEvents::TSystem::Wakeup, 0,
                                                                   SelfId(), {}, nullptr, 0));
                     WakeupScheduled = true;
                 }
@@ -496,7 +496,7 @@ namespace NWilson {
                     }
                 }
 
-                auto* result = new NMon::TEvHttpInfoRes(str.Str(), 0, NMon::IEvHttpInfoRes::EContentType::Html);
+                auto* result = NActors::NewEvent<NMon::TEvHttpInfoRes>(str.Str(), 0, NMon::IEvHttpInfoRes::EContentType::Html);
 
                 Send(ev->Sender, result);
             }

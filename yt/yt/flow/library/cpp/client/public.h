@@ -8,6 +8,10 @@ namespace NYT::NFlow {
 
 ////////////////////////////////////////////////////////////////////////////////
 
+DECLARE_REFCOUNTED_CLASS(TControllerChannelCache)
+
+////////////////////////////////////////////////////////////////////////////////
+
 /*
     TODO(mikari): naming
     Pipeline State
@@ -46,6 +50,8 @@ YT_DEFINE_ERROR_ENUM(
     ((NotAFlowPipeline)                (3310))
     ((UnsupportedFlowPipelineFormat)   (3311))
     ((CompanionBatchTooLarge)           (3312))
+    ((ThrottlerConfigurationMismatch)   (3313))
+    ((JobLeaseExpired)                 (3314))
 );
 
 YT_DEFINE_STRONG_TYPEDEF(TVersion, i64);
@@ -58,6 +64,9 @@ constexpr std::string_view MonitoringProjectAttribute = "monitoring_project";
 constexpr std::string_view MonitoringClusterAttribute = "monitoring_cluster";
 constexpr std::string_view IdAttribute = "id";
 
+//! Stops retries within the current job when true on any error node.
+inline constexpr char FlowNonRetriableAttribute[] = "flow_non_retriable";
+
 //! Cypress node under the pipeline path that the Cypress election backend locks exclusively.
 inline constexpr TStringBuf LeaderControllerLockName = "leader_controller_lock";
 
@@ -69,6 +78,8 @@ inline constexpr TStringBuf LeaderControllerKey = "leader_controller";
 //! Field inside the LeaderControllerKey value map that holds the controller RPC address.
 //! Must match the "rpc_address" parameter registered by TNodeInfo.
 inline constexpr TStringBuf LeaderControllerRpcAddressField = "rpc_address";
+
+inline constexpr TStringBuf LeaderControllerCertificatePemField = "certificate_pem";
 
 constexpr int CurrentPipelineFormatVersion = 1;
 

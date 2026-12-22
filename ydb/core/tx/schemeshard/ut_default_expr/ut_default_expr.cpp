@@ -1,3 +1,4 @@
+#include <ydb/core/protos/generated_column.pb.h>
 #include <ydb/core/testlib/tablet_helpers.h>
 #include <ydb/core/tx/datashard/datashard.h>
 #include <ydb/core/tx/schemeshard/ut_helpers/helpers.h>
@@ -374,8 +375,6 @@ Y_UNIT_TEST_SUITE(TSchemeShardDefaultExprTest) {
         UNIT_ASSERT_VALUES_EQUAL(shardColumn->GetFamily(), 1u);
     }
 
-    // TTL is rejected on generated columns because their value is derived; a DEFAULT column holds
-    // an ordinary stored value and may be the TTL column
     Y_UNIT_TEST(TtlOnDefaultExpressionColumnAllowed) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);
@@ -726,7 +725,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardDefaultExprTest) {
         }
     }
 
-    Y_UNIT_TEST(AlterExpressionDefaultPreservesSerialSequence) {
+    Y_UNIT_TEST(RejectedAlterPreservesSerialColumn) {
         TTestBasicRuntime runtime;
         TTestEnv env(runtime);
         EnableDefaultFromExpression(runtime);
@@ -734,7 +733,7 @@ Y_UNIT_TEST_SUITE(TSchemeShardDefaultExprTest) {
         TestCreateIndexedTable(runtime, ++txId, "/MyRoot", R"pb(
             TableDescription {
                 Name: "Table"
-                Columns { Name: "id" Type: "Uint64" DefaultFromSequence: "_serial_column_id" }
+                Columns { Name: "id" Type: "Uint64" NotNull: true DefaultFromSequence: "_serial_column_id" }
                 KeyColumnNames: ["id"]
             }
             SequenceDescription { Name: "_serial_column_id" MinValue: 1 }
@@ -747,10 +746,17 @@ Y_UNIT_TEST_SUITE(TSchemeShardDefaultExprTest) {
                 DefaultFromExpression { ExprText: "RandomNumber(1)" Stored: true Writable: true }
             }
         )pb", {{NKikimrScheme::StatusInvalidParameter, "Cannot alter serial column 'id'"}});
+        TestAlterTable(runtime, ++txId, "/MyRoot", R"pb(
+            Name: "Table"
+            Columns { Name: "id" EmptyDefault: NULL_VALUE }
+            Columns { Name: "id" NotNull: false }
+            Columns { Name: "id" DefaultFromSequence: "_serial_column_id" }
+        )pb", {{NKikimrScheme::StatusInvalidParameter, "Cannot alter serial column 'id'"}});
 
         const auto describe = DescribePath(runtime, "/MyRoot/Table");
         const auto* column = FindColumn(describe, "id");
         UNIT_ASSERT(column && column->HasDefaultFromSequence());
+        UNIT_ASSERT(column->GetNotNull());
         UNIT_ASSERT_VALUES_EQUAL(column->GetDefaultFromSequence(), "_serial_column_id");
         TestLs(runtime, "/MyRoot/Table/_serial_column_id",
             TDescribeOptionsBuilder().SetShowPrivateTable(true), NLs::PathExist);

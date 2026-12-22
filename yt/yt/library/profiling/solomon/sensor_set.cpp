@@ -479,7 +479,7 @@ void TSensorSet::ReconfigureWindowSize(int newWindowSize)
 
         cube.ReconfigureWindowSize(newWindowSize);
         for (const auto& sensor : sensors) {
-            cube.RebindProjectionCookie(GetProjectionCookie<TCube>(*sensor));
+            cube.RebindProjectionCookie(&GetProjectionCookie<TCube>(*sensor));
         }
     };
 

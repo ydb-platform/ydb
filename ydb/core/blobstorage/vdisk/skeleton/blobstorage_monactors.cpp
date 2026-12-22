@@ -31,7 +31,7 @@ namespace NKikimr {
         friend class TActorBootstrapped<TMonErrorActor>;
 
         void Bootstrap(const TActorContext &ctx) {
-            ctx.Send(NotifyId, new TEvents::TEvGone);
+            ctx.Send(NotifyId, NActors::NewEvent<TEvents::TEvGone>());
             ctx.Send(Ev->Sender, NMonUtil::PrepareError(Explanation));
             Die(ctx);
         }
@@ -81,63 +81,63 @@ namespace NKikimr {
         void Bootstrap(const TActorContext &ctx) {
             // send requests to all actors
             if (bool(TActorId(Db->SkeletonID))) {
-                ctx.Send(Db->SkeletonID, new NMon::TEvHttpInfo(Ev->Get()->Request, TDbMon::SkeletonStateId));
+                ctx.Send(Db->SkeletonID, NActors::NewEvent<NMon::TEvHttpInfo>(Ev->Get()->Request, TDbMon::SkeletonStateId));
                 Counter++;
-                ctx.Send(Db->SkeletonID, new NMon::TEvHttpInfo(Ev->Get()->Request, TDbMon::HullInfoId));
+                ctx.Send(Db->SkeletonID, NActors::NewEvent<NMon::TEvHttpInfo>(Ev->Get()->Request, TDbMon::HullInfoId));
                 Counter++;
-                ctx.Send(Db->SkeletonID, new NMon::TEvHttpInfo(Ev->Get()->Request, TDbMon::DelayedCompactionDeleterId));
+                ctx.Send(Db->SkeletonID, NActors::NewEvent<NMon::TEvHttpInfo>(Ev->Get()->Request, TDbMon::DelayedCompactionDeleterId));
                 Counter++;
             }
 
             if (bool(TActorId(Db->SyncerID))) {
-                ctx.Send(Db->SyncerID, new NMon::TEvHttpInfo(Ev->Get()->Request, TDbMon::SyncerInfoId));
+                ctx.Send(Db->SyncerID, NActors::NewEvent<NMon::TEvHttpInfo>(Ev->Get()->Request, TDbMon::SyncerInfoId));
                 Counter++;
             }
 
             if (bool(TActorId(Db->SyncLogID))) {
-                ctx.Send(Db->SyncLogID, new NMon::TEvHttpInfo(Ev->Get()->Request, TDbMon::SyncLogId));
+                ctx.Send(Db->SyncLogID, NActors::NewEvent<NMon::TEvHttpInfo>(Ev->Get()->Request, TDbMon::SyncLogId));
                 Counter++;
             }
 
             if (bool(TActorId(Db->ReplID))) {
-                ctx.Send(Db->ReplID, new NMon::TEvHttpInfo(Ev->Get()->Request, TDbMon::ReplId));
+                ctx.Send(Db->ReplID, NActors::NewEvent<NMon::TEvHttpInfo>(Ev->Get()->Request, TDbMon::ReplId));
                 Counter++;
             }
 
             if (bool(TActorId(Db->LogCutterID))) {
-                ctx.Send(Db->LogCutterID, new NMon::TEvHttpInfo(Ev->Get()->Request, TDbMon::LogCutterId));
+                ctx.Send(Db->LogCutterID, NActors::NewEvent<NMon::TEvHttpInfo>(Ev->Get()->Request, TDbMon::LogCutterId));
                 Counter++;
             }
 
             if (bool(TActorId(Db->HugeKeeperID))) {
-                ctx.Send(Db->HugeKeeperID, new NMon::TEvHttpInfo(Ev->Get()->Request, TDbMon::HugeKeeperId));
+                ctx.Send(Db->HugeKeeperID, NActors::NewEvent<NMon::TEvHttpInfo>(Ev->Get()->Request, TDbMon::HugeKeeperId));
                 Counter++;
             }
 
             if (bool(TActorId(Db->DskSpaceTrackerID))) {
-                ctx.Send(Db->DskSpaceTrackerID, new NMon::TEvHttpInfo(Ev->Get()->Request, TDbMon::DskSpaceTrackerId));
+                ctx.Send(Db->DskSpaceTrackerID, NActors::NewEvent<NMon::TEvHttpInfo>(Ev->Get()->Request, TDbMon::DskSpaceTrackerId));
                 Counter++;
             }
 
             if (bool(LocalRecovActorID)) {
-                ctx.Send(LocalRecovActorID, new NMon::TEvHttpInfo(Ev->Get()->Request, TDbMon::LocalRecovInfoId));
+                ctx.Send(LocalRecovActorID, NActors::NewEvent<NMon::TEvHttpInfo>(Ev->Get()->Request, TDbMon::LocalRecovInfoId));
                 Counter++;
             }
 
             if (bool(TActorId(Db->AnubisRunnerID))) {
-                ctx.Send(Db->AnubisRunnerID, new NMon::TEvHttpInfo(Ev->Get()->Request, TDbMon::AnubisRunnerId));
+                ctx.Send(Db->AnubisRunnerID, NActors::NewEvent<NMon::TEvHttpInfo>(Ev->Get()->Request, TDbMon::AnubisRunnerId));
                 Counter++;
             }
 
-            ctx.Send(Db->SkeletonID, new NMon::TEvHttpInfo(Ev->Get()->Request, TDbMon::ScrubId));
+            ctx.Send(Db->SkeletonID, NActors::NewEvent<NMon::TEvHttpInfo>(Ev->Get()->Request, TDbMon::ScrubId));
             Counter++;
 
-            ctx.Send(Db->SkeletonID, new NMon::TEvHttpInfo(Ev->Get()->Request, TDbMon::Shred));
+            ctx.Send(Db->SkeletonID, NActors::NewEvent<NMon::TEvHttpInfo>(Ev->Get()->Request, TDbMon::Shred));
             Counter++;
 
             if (Counter) {
                 // set up timeout, after which we reply
-                ctx.Schedule(TDuration::Seconds(10), new TEvents::TEvWakeup());
+                ctx.Schedule(TDuration::Seconds(10), NActors::NewEvent<TEvents::TEvWakeup>());
 
                 // switch state
                 Become(&TThis::StateFunc);
@@ -170,7 +170,10 @@ namespace NKikimr {
                 DIV_CLASS("row") {
                     DIV_CLASS("col-md-6") {
                         OutputCollapsible(str, "vdisk-counters", "Show/Hide counters", [&] {
-                            Db->VCtx->VDiskCounters->OutputHtml(str);
+                            Db->VCtx->VDiskCounters.Regular->OutputHtml(str);
+                        });
+                        OutputCollapsible(str, "vdisk-extended-counters", "Show/Hide extended counters", [&] {
+                            Db->VCtx->VDiskCounters.Extended->OutputHtml(str);
                         });
                     }
                     DIV_CLASS("col-md-6") {
@@ -219,8 +222,8 @@ namespace NKikimr {
                 Output(HandoffInfo, str, "Handoff");
             }
 
-            ctx.Send(NotifyId, new TEvents::TEvGone);
-            ctx.Send(Ev->Sender, new NMon::TEvHttpInfoRes(str.Str()));
+            ctx.Send(NotifyId, NActors::NewEvent<TEvents::TEvGone>());
+            ctx.Send(Ev->Sender, NActors::NewEvent<NMon::TEvHttpInfoRes>(str.Str()));
             Die(ctx);
         }
 
@@ -453,7 +456,7 @@ namespace NKikimr {
 
         void OutputForm(const TActorContext &ctx, const TString &dbnameParam) {
             TString html = BuildForm(dbnameParam, "LogoBlob", "[tablet:gen:step:channel:cookie:blobsize:partid]", true);
-            Finish(ctx, new NMon::TEvHttpInfoRes(html));
+            Finish(ctx, NActors::NewEvent<NMon::TEvHttpInfoRes>(html));
         }
 
         void Bootstrap(const TActorContext &ctx) {
@@ -514,7 +517,7 @@ namespace NKikimr {
             }
 
             // set up timeout, after which we reply
-            ctx.Schedule(TDuration::Seconds(10), new TEvents::TEvWakeup());
+            ctx.Schedule(TDuration::Seconds(10), NActors::NewEvent<TEvents::TEvWakeup>());
 
             // switch state
             this->Become(&TSkeletonFrontMonLogoBlobsQueryActor::StateFunc);
@@ -581,7 +584,7 @@ namespace NKikimr {
                         }
                     }
                 }
-                Finish(ctx, new NMon::TEvHttpInfoRes(str.Str()));
+                Finish(ctx, NActors::NewEvent<NMon::TEvHttpInfoRes>(str.Str()));
             } else {
                 auto res = std::make_unique<TEvGetLogoBlobResponse>();
                 for (ui32 i = 0; i < size; i++) {
@@ -595,7 +598,7 @@ namespace NKikimr {
             if constexpr (IsHttpInfo) {
                 TStringStream str;
                 str << "<strong><strong>" << error << "</strong></strong>";
-                Finish(ctx, new NMon::TEvHttpInfoRes(str.Str()));
+                Finish(ctx, NActors::NewEvent<NMon::TEvHttpInfoRes>(str.Str()));
             } else {
                 auto res = std::make_unique<TEvGetLogoBlobResponse>();
                 res->Record.set_error_msg(error);
@@ -608,7 +611,7 @@ namespace NKikimr {
         }
 
         void Finish(const TActorContext &ctx, IEventBase *ev) {
-            ctx.Send(NotifyId, new TEvents::TEvGone);
+            ctx.Send(NotifyId, NActors::NewEvent<TEvents::TEvGone>());
             ctx.Send(Ev->Sender, ev);
             this->Die(ctx);
         }
@@ -670,7 +673,7 @@ namespace NKikimr {
 
         void OutputForm(const TActorContext &ctx, const TString &dbnameParam) {
             TString html = BuildForm(dbnameParam, "Barrier", "[tablet:channel:gen:gencounter]", false);
-            Finish(ctx, new NMon::TEvHttpInfoRes(html));
+            Finish(ctx, NActors::NewEvent<NMon::TEvHttpInfoRes>(html));
         }
 
         void Bootstrap(const TActorContext &ctx) {
@@ -735,7 +738,7 @@ namespace NKikimr {
             }
 
             // set up timeout, after which we reply
-            ctx.Schedule(TDuration::Seconds(10), new TEvents::TEvWakeup());
+            ctx.Schedule(TDuration::Seconds(10), NActors::NewEvent<TEvents::TEvWakeup>());
 
             // switch state
             Become(&TThis::StateFunc);
@@ -789,17 +792,17 @@ namespace NKikimr {
                 }
             }
 
-            Finish(ctx, new NMon::TEvHttpInfoRes(str.Str()));
+            Finish(ctx, NActors::NewEvent<NMon::TEvHttpInfoRes>(str.Str()));
         }
 
         void HandleWakeup(const TActorContext &ctx) {
             TStringStream str;
             str << "<strong><strong>Timeout</strong></strong>";
-            Finish(ctx, new NMon::TEvHttpInfoRes(str.Str()));
+            Finish(ctx, NActors::NewEvent<NMon::TEvHttpInfoRes>(str.Str()));
         }
 
         void Finish(const TActorContext &ctx, IEventBase *ev) {
-            ctx.Send(NotifyId, new TEvents::TEvGone);
+            ctx.Send(NotifyId, NActors::NewEvent<TEvents::TEvGone>());
             ctx.Send(Ev->Sender, ev);
             Die(ctx);
         }
@@ -987,7 +990,7 @@ namespace NKikimr {
                 // send TEvDbStat message
                 ctx.Send(SkeletonFrontID, msg.Msg.release());
                 // set up timeout, after which we reply
-                ctx.Schedule(TDuration::Seconds(10), new TEvents::TEvWakeup());
+                ctx.Schedule(TDuration::Seconds(10), NActors::NewEvent<TEvents::TEvWakeup>());
                 // switch state
                 Become(&TThis::StateFunc);
             }
@@ -995,17 +998,17 @@ namespace NKikimr {
 
         void Handle(TEvBlobStorage::TEvVDbStatResult::TPtr &ev, const TActorContext &ctx) {
             const NKikimrBlobStorage::TEvVDbStatResult &rec = ev->Get()->Record;
-            Finish(ctx, new NMon::TEvHttpInfoRes(rec.GetData()));
+            Finish(ctx, NActors::NewEvent<NMon::TEvHttpInfoRes>(rec.GetData()));
         }
 
         void HandleWakeup(const TActorContext &ctx) {
             TStringStream str;
             str << "<strong><strong>Timeout</strong></strong>";
-            Finish(ctx, new NMon::TEvHttpInfoRes(str.Str()));
+            Finish(ctx, NActors::NewEvent<NMon::TEvHttpInfoRes>(str.Str()));
         }
 
         void Finish(const TActorContext &ctx, IEventBase *ev) {
-            ctx.Send(NotifyId, new TEvents::TEvGone);
+            ctx.Send(NotifyId, NActors::NewEvent<TEvents::TEvGone>());
             ctx.Send(Ev->Sender, ev);
             Die(ctx);
         }
@@ -1382,7 +1385,7 @@ namespace NKikimr {
 
         void Bootstrap(const TActorContext &ctx) {
             SendRequest(ctx);
-            ctx.Schedule(TDuration::Minutes(1), new TEvents::TEvWakeup(Timeout));
+            ctx.Schedule(TDuration::Minutes(1), NActors::NewEvent<TEvents::TEvWakeup>(Timeout));
             Become(&TThis::StateFunc);
         }
 
@@ -1391,16 +1394,16 @@ namespace NKikimr {
             if (OutputFormat == EOutputFormat::RawProto) {
                 TStringStream str;
                 str << NMonitoring::HTTPOKTEXT << response.DebugString();
-                Finish(ctx, new NMon::TEvHttpInfoRes(
+                Finish(ctx, NActors::NewEvent<NMon::TEvHttpInfoRes>(
                     str.Str(), Ev->Get()->SubRequestId, NMon::TEvHttpInfoRes::Custom));
             } else if (ForceRecalculation
                     && response.GetStatus() == NKikimrProto::EReplyStatus_Name(NKikimrProto::NOTREADY)
                     && !response.HasReport()) {
-                ctx.Schedule(TDuration::Seconds(5), new TEvents::TEvWakeup(Retry));
+                ctx.Schedule(TDuration::Seconds(5), NActors::NewEvent<TEvents::TEvWakeup>(Retry));
             } else {
                 TStringStream str;
                 RenderVisualization(response, str);
-                Finish(ctx, new NMon::TEvHttpInfoRes(str.Str(), Ev->Get()->SubRequestId));
+                Finish(ctx, NActors::NewEvent<NMon::TEvHttpInfoRes>(str.Str(), Ev->Get()->SubRequestId));
             }
         }
 
@@ -1410,7 +1413,7 @@ namespace NKikimr {
                     SendRequest(ctx);
                     break;
                 case Timeout:
-                    Finish(ctx, new NMon::TEvHttpInfoRes(
+                    Finish(ctx, NActors::NewEvent<NMon::TEvHttpInfoRes>(
                         "<strong>VDisk space report cache is not ready after one minute</strong>"));
                     break;
                 default:
@@ -1419,7 +1422,7 @@ namespace NKikimr {
         }
 
         void Finish(const TActorContext &ctx, IEventBase *ev) {
-            ctx.Send(NotifyId, new TEvents::TEvGone);
+            ctx.Send(NotifyId, NActors::NewEvent<TEvents::TEvGone>());
             ctx.Send(Ev->Sender, ev);
             Die(ctx);
         }
@@ -1465,9 +1468,9 @@ namespace NKikimr {
         friend class TActorBootstrapped<TRestartVDiskActor>;
 
         void Bootstrap(const TActorContext &ctx) {
-            ctx.Send(WardenId, new TEvBlobStorage::TEvAskRestartVDisk(PDiskId, VDiskId));
-            ctx.Send(NotifyId, new TEvents::TEvGone);
-            ctx.Send(Sender, new NMon::TEvHttpInfoRes(MakeReply()));
+            ctx.Send(WardenId, NActors::NewEvent<TEvBlobStorage::TEvAskRestartVDisk>(PDiskId, VDiskId));
+            ctx.Send(NotifyId, NActors::NewEvent<TEvents::TEvGone>());
+            ctx.Send(Sender, NActors::NewEvent<NMon::TEvHttpInfoRes>(MakeReply()));
             Die(ctx);
         }
 
@@ -1516,10 +1519,10 @@ namespace NKikimr {
                 SkeletonAnswer = "<strong><strong>Skeleton is not ready</strong></strong><br>";
                 Finish(ctx);
             } else {
-                ctx.Send(SkeletonID, new NMon::TEvHttpInfo(Ev->Get()->Request));
+                ctx.Send(SkeletonID, NActors::NewEvent<NMon::TEvHttpInfo>(Ev->Get()->Request));
 
                 // set up timeout, after which we reply
-                ctx.Schedule(TDuration::Seconds(15), new TEvents::TEvWakeup());
+                ctx.Schedule(TDuration::Seconds(15), NActors::NewEvent<TEvents::TEvWakeup>());
 
                 // switch state
                 Become(&TThis::StateFunc);
@@ -1540,8 +1543,8 @@ namespace NKikimr {
                 Output(SkeletonAnswer, str, "Skeleton");
             }
 
-            ctx.Send(NotifyId, new TEvents::TEvGone);
-            ctx.Send(Ev->Sender, new NMon::TEvHttpInfoRes(str.Str()));
+            ctx.Send(NotifyId, NActors::NewEvent<TEvents::TEvGone>());
+            ctx.Send(Ev->Sender, NActors::NewEvent<NMon::TEvHttpInfoRes>(str.Str()));
             Die(ctx);
         }
 

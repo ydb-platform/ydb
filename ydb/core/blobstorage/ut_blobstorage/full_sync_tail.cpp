@@ -17,7 +17,7 @@ namespace {
         {}
 
         TPDiskCtxPtr InitOwner(ui64 round) {
-            Env.Runtime->Send(new IEventHandle(DiskId, Edge, new NPDisk::TEvYardInit(round,
+            Env.Runtime->Send(IEventHandle::Create(DiskId, Edge, NActors::NewEvent<NPDisk::TEvYardInit>(round,
                     TVDiskID(1, 1, 0, 0, 0), 101)), 1);
             const auto reply = Receive<NPDisk::TEvYardInitResult>();
             UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Status, NKikimrProto::OK);
@@ -33,16 +33,16 @@ namespace {
         }
 
         void Send(IEventBase* msg) {
-            Env.Runtime->Send(new IEventHandle(Spool, Edge, msg), 1);
+            Env.Runtime->Send(IEventHandle::Create(Spool, Edge, msg), 1);
         }
 
         void Append(ui64 lsn, const TString& data) {
-            Send(new TEvTailAppend({7, lsn}, data));
+            Send(NActors::NewEvent<TEvTailAppend>(TSyncState{7, lsn}, data));
             UNIT_ASSERT(Receive<TEvTailAppended>()->Get()->End == TSyncState(7, lsn));
         }
 
         void Read(ui64 lsn, const TString& expected) {
-            Send(new TEvTailRead);
+            Send(NActors::NewEvent<TEvTailRead>());
             const auto ev = Receive<TEvTailFragment>();
             UNIT_ASSERT(ev->Get()->End == TSyncState(7, lsn));
             UNIT_ASSERT_C(ev->Get()->Data == expected, "Wrong data at LSN " << lsn);
@@ -75,7 +75,7 @@ Y_UNIT_TEST_SUITE(FullSyncTailSpool) {
         t.Append(10, TString(3_MB, 'a'));
         UNIT_ASSERT(!t.Disk->GetChunks().empty());
         t.Disk->SetAllocationReserves(1000, 0);
-        t.Send(new TEvTailAppend({7, 11}, TString(3_MB, 'b')));
+        t.Send(NActors::NewEvent<TEvTailAppend>(TSyncState{7, 11}, TString(3_MB, 'b')));
         UNIT_ASSERT_VALUES_EQUAL(t.Receive<TEvTailSpoolError>()->Get()->Status, NKikimrProto::OUT_OF_SPACE);
         t.Env.Sim(TDuration::MilliSeconds(10));
         UNIT_ASSERT(t.Disk->GetChunks().empty());
@@ -84,9 +84,9 @@ Y_UNIT_TEST_SUITE(FullSyncTailSpool) {
 
     Y_UNIT_TEST(SpillToStoppedPDiskReportsFailure) {
         TSpoolTest t;
-        t.Env.Runtime->Send(new IEventHandle(t.DiskId, t.Edge, new TEvents::TEvPoison, 0, 1), 1);
+        t.Env.Runtime->Send(IEventHandle::Create(t.DiskId, t.Edge, new TEvents::TEvPoison, 0, 1), 1);
         t.Receive<TEvents::TEvPoisonTaken>();
-        t.Send(new TEvTailAppend({7, 10}, TString(3_MB, 'a')));
+        t.Send(NActors::NewEvent<TEvTailAppend>(TSyncState{7, 10}, TString(3_MB, 'a')));
         UNIT_ASSERT_VALUES_EQUAL(t.Receive<TEvTailSpoolError>()->Get()->Status, NKikimrProto::ERROR);
         UNIT_ASSERT(!t.Env.Runtime->GetActor(t.Spool));
     }
@@ -101,7 +101,7 @@ Y_UNIT_TEST_SUITE(FullSyncTailSpool) {
             }
             return true;
         };
-        t.Send(new TEvTailAppend({7, 10}, TString(3_MB, 'a')));
+        t.Send(NActors::NewEvent<TEvTailAppend>(TSyncState{7, 10}, TString(3_MB, 'a')));
         t.Env.Sim(TDuration::MilliSeconds(10));
         UNIT_ASSERT(reply);
         UNIT_ASSERT(!t.Disk->GetChunks().empty());

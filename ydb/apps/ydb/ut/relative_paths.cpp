@@ -26,6 +26,12 @@ class TInferenceFixture : public TCliTestFixture {
     }
 };
 
+class TNoRpcFixture : public TCliTestFixture {
+    void AddServices() override {
+        // Route every RPC, including discovery, to the failing generic service.
+    }
+};
+
 } // namespace
 
 Y_UNIT_TEST_SUITE(RelativePathCompatibility) {
@@ -76,11 +82,28 @@ Y_UNIT_TEST_SUITE(RelativePathCompatibility) {
         }
     }
 
-    Y_UNIT_TEST_F(WorkloadCleanupRejectsDotTargets, TInferenceFixture) {
+    Y_UNIT_TEST_F(WorkloadCleanupRejectsDotTargets, TCliTestFixture) {
         for (const TString path : {".", "./", "bench/."}) {
             ExpectFail();
-            RunCli({"-e", GetEndpoint(), "-d", GetDatabase(), "workload", "kv", "clean", "--path", path});
+            RunCli({"-e", GetEndpoint(), "-d", GetDatabase(), "workload", "kv", "clean", "--path", path, "--dry-run"});
         }
+        for (const TString path : {"bench/./", "bench/.//"}) {
+            ExpectFail();
+            RunCli({"-e", GetEndpoint(), "-d", GetDatabase(),
+                "workload", "fulltext", "--path", path, "init", "--clear", "--dry-run"});
+        }
+    }
+
+    Y_UNIT_TEST_F(WorkloadCleanupPreservesExplicitTargets, TCliTestFixture) {
+        const auto directory = RunCli({"-e", GetEndpoint(), "-d", GetDatabase(),
+            "workload", "query", "--path", "bench", "clean", "--dry-run"});
+        UNIT_ASSERT_STRING_CONTAINS(directory, "Remove " + GetDatabase() + "/bench\n");
+
+        const auto fulltext = RunCli({"-e", GetEndpoint(), "-d", GetDatabase(),
+            "workload", "fulltext", "--path", "bench/docs.v1", "init", "--clear", "--dry-run"});
+        const auto table = GetDatabase() + "/bench/docs.v1";
+        UNIT_ASSERT_STRING_CONTAINS(fulltext, "Remove " + table + "\n");
+        UNIT_ASSERT_STRING_CONTAINS(fulltext, "CREATE TABLE `" + table + "`");
     }
 
     Y_UNIT_TEST(WorkloadCleanupRemovesOnlySelectedPaths) {
@@ -101,7 +124,7 @@ Y_UNIT_TEST_SUITE(RelativePathCompatibility) {
         RunYdb({}, {"scheme", "rmdir", "coverage_cleanup_sentinel"});
     }
 
-    Y_UNIT_TEST_F(BackupCommandsRequireAbsoluteDatabase, TInferenceFixture) {
+    Y_UNIT_TEST_F(BackupCommandsRequireAbsoluteDatabase, TNoRpcFixture) {
         const auto metadata = EnvHomeFile(std::string("backup/") + NYdb::NDump::NFiles::Database().FileName,
             "path: \"/test_database/Root\" resources {}");
         const auto input = TFsPath(metadata).Parent().GetPath();
@@ -112,15 +135,19 @@ Y_UNIT_TEST_SUITE(RelativePathCompatibility) {
                                    TList<TString>{"admin", "database", "restore", "-i", input}}) {
             TList<TString> args = {"-e", GetEndpoint(), "-d", "Root", "-y"};
             args.insert(args.end(), command.begin(), command.end());
+            TString error;
             ExpectFail();
-            RunCli(args);
+            RunCli(args, {}, {}, &error);
+            UNIT_ASSERT_STRING_CONTAINS(error, "require an absolute database path");
         }
     }
 
-    Y_UNIT_TEST_F(ClusterRootRemovalRejectedBeforeRpc, TInferenceFixture) {
+    Y_UNIT_TEST_F(ClusterRootRemovalRejectedBeforeRpc, TNoRpcFixture) {
         for (const TString path : {"/", "//", "/./"}) {
+            TString error;
             ExpectFail();
-            RunCli({"-e", GetEndpoint(), "-d", "tenant", "scheme", "rmdir", "-rf", path});
+            RunCli({"-e", GetEndpoint(), "-d", "tenant", "scheme", "rmdir", "-rf", path}, {}, {}, &error);
+            UNIT_ASSERT_STRING_CONTAINS(error, "Cannot remove the cluster root");
         }
     }
 

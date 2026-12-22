@@ -9,6 +9,7 @@
 #include "integrity_manager.h"
 #include "persistent_buffer.h"
 #include "persistent_buffer_header.h"
+#include "persistent_buffer_restore.h"
 #include "persistent_buffer_barriers_manager.h"
 #include "persistent_buffer_space_allocator.h"
 #include "span_utils.h"
@@ -18,6 +19,7 @@
 #include <ydb/core/util/hp_timer_helpers.h>
 #include <ydb/core/blobstorage/pdisk/blobstorage_pdisk.h>
 
+#include <ydb/library/actors/core/interconnect.h>
 #include <ydb/library/actors/core/mon.h>
 #include <ydb/library/actors/core/subsystems/metric_system.h>
 #include <ydb/library/actors/async/event.h>
@@ -330,9 +332,12 @@ namespace NKikimr::NDDisk {
 
             struct TEvDeallocatePersistentBufferChunk : TEventLocal<TEvDeallocatePersistentBufferChunk, EvDeallocatePersistentBufferChunk> {
                 ui32 ChunkIdx;
+                // Every data header in the released chunk has a lower or equal write sequence.
+                ui64 WriteSequence;
 
-                TEvDeallocatePersistentBufferChunk(ui32 chunkIdx)
+                TEvDeallocatePersistentBufferChunk(ui32 chunkIdx, ui64 writeSequence)
                     : ChunkIdx(chunkIdx)
+                    , WriteSequence(writeSequence)
                 {}
             };
 
@@ -479,14 +484,23 @@ namespace NKikimr::NDDisk {
         void FailDirectIoOp(std::unique_ptr<TDirectIoOpBase> op, TString reason = {});
 
     public:
+        // A chunk owned by the persistent buffer.
+        struct TPersistentBufferChunk {
+            ui32 ChunkIdx = 0;
+            // Restore ignores data headers of the chunk up to this write sequence: they were left there
+            // before the chunk was released and acquired again. Fixed while the chunk is owned.
+            ui64 IgnoreHeadersThroughSequence = 0;
+        };
+
         TDDiskActor(TVDiskConfig::TBaseInfo&& baseInfo, TIntrusivePtr<TBlobStorageGroupInfo> info,
             TPersistentBufferFormat&& pbFormat, TDDiskConfig&& ddiskConfig,
             TIntrusivePtr<NMonitoring::TDynamicCounters> counters, bool isPersistentBufferActor = false);
 
         TDDiskActor(TVDiskConfig::TBaseInfo&& baseInfo, TIntrusivePtr<TBlobStorageGroupInfo> info,
             TPersistentBufferFormat&& pbFormat, TDDiskConfig&& ddiskConfig,
-            TIntrusivePtr<NMonitoring::TDynamicCounters> counters, const std::vector<ui32>& initPersistentBufferChunks,
-            ui64 persistentBufferUniqueId, TIntrusivePtr<TPDiskParams> pDiskParams, NPDisk::TDiskFormatPtr diskFormat
+            TIntrusivePtr<NMonitoring::TDynamicCounters> counters, const std::vector<TPersistentBufferChunk>& initPersistentBufferChunks,
+            ui64 persistentBufferUniqueId, ui64 persistentBufferWriteSequence,
+            TIntrusivePtr<TPDiskParams> pDiskParams, NPDisk::TDiskFormatPtr diskFormat
 #if defined(__linux__)
             , std::shared_ptr<NPDisk::IUringRouterClient> uringRouter
 #endif
@@ -1069,6 +1083,9 @@ namespace NKikimr::NDDisk {
         enum class EConnectionTokenInvalidationReason : ui8 {
             Reconnect,
             Disconnect,
+            InterconnectSessionLost,
+            TabletChunksDeleted,
+            PersistentBufferUnregistered,
         };
 
         struct TPreviousConnectionTokenInfo {
@@ -1099,9 +1116,30 @@ namespace NKikimr::NDDisk {
         TVector<TConnectionInfo> Connections;
         THashMap<TConnectionKey, ui32> ConnectionIndexBySession;
         TVector<ui32> FreeConnectionIndices;
+        // interconnect sessions of remote clients that this actor has subscribed to
+        THashSet<TActorId> SubscribedInterconnectSessions;
+
+        // The session of a connection lost with its interconnect session, kept until the tablet connects again,
+        // deletes its chunks or unregisters the persistent buffer. The client did not disconnect, so meanwhile a
+        // connect from an older generation (or DDisk session) is still BLOCKED and a request with internal
+        // credentials of an older generation is rejected.
+        struct TLostConnection {
+            ui32 Generation = 0;
+            ui64 DDiskSessionSeqNo = 0;
+        };
+        THashMap<TConnectionKey, TLostConnection> LostConnections;
 
         void Handle(TEvConnect::TPtr ev);
         void Handle(TEvDisconnect::TPtr ev);
+        void Handle(TEvInterconnect::TEvNodeDisconnected::TPtr ev);
+
+        void DeactivateConnection(THashMap<TConnectionKey, ui32>::iterator it, EConnectionTokenInvalidationReason reason);
+        // deactivates the connections established over the lost interconnect session
+        void HandleInterconnectSessionLost(const TActorId& sessionId);
+        // deactivates the tablet's connections of every direct block group, or only of the given one, except those
+        // of a newer generation
+        void DropTabletConnections(ui64 tabletId, ui32 generation, EConnectionTokenInvalidationReason reason,
+            std::optional<ui32> directBlockGroupIndex = std::nullopt);
 
         TConnectionToken IssueConnectionToken(ui32 connectionIndex, TConnectionInfo& connection);
 
@@ -1121,6 +1159,8 @@ namespace NKikimr::NDDisk {
 
         // a general way to send reply to any incoming message
         void SendReply(const IEventHandle& queryEv, std::unique_ptr<IEventBase> replyEv) const;
+        void SendReply(const TActorId& recipient, ui64 cookie, const TActorId& session,
+            std::unique_ptr<IEventBase> replyEv) const;
 
         // common function to validate any incoming event's credentials
         template<typename TEvent, typename TCountersPtr>
@@ -1367,7 +1407,6 @@ namespace NKikimr::NDDisk {
         ui64 PersistentBufferInMemoryCacheSize = 0;
         TInstant StartedAt;
 
-        ui64 CalcPersistentBufferInMemoryCacheSize();
 
         void SanitizePersistentBufferInMemoryCache();
         void SanitizePersistentBufferInMemoryCache(ui64 tabletId, ui32 generation, ui64 lsn, TPersistentBuffer::TRecord& record, ui8 directBlockGroupIndex = 0);
@@ -1412,8 +1451,6 @@ namespace NKikimr::NDDisk {
                 // behavior. Declared last so it never conflicts with designated-initializer ordering
                 // at existing call sites that only name fields up to PayloadChecksums.
                 ui8 DirectBlockGroupIndex = 0;
-                bool ChecksumsDisabled = false;
-                ui64 HeaderUniqueId = 0;
                 TRope JoinData(ui32 sectorSize);
             };
 
@@ -1439,7 +1476,6 @@ namespace NKikimr::NDDisk {
         };
 
         ui64 PersistentBufferBatchWriteCookie = 0;
-        ui64 NextPersistentBufferHeaderUniqueId = 0;
         absl::flat_hash_map<TPersistentBufferLocation, absl::flat_hash_set<TPersistentBufferRecordId>> PersistentBufferHeaders;
         absl::flat_hash_map<ui64, TPersistentBufferDiskOperationInFlight> PersistentBufferDiskOperationInflight;
 
@@ -1448,8 +1484,11 @@ namespace NKikimr::NDDisk {
         absl::flat_hash_map<TPersistentBufferRecordId, TPersistentBufferEraseInflight> PersistentBufferEraseInflightsByRecord;
 
         ui32 PersistentBufferRestoreChunksInflight = 0;
-        std::vector<ui32> PersistentBufferChunks;
+        std::vector<TPersistentBufferChunk> PersistentBufferChunks;
         ui64 PersistentBufferUniqueId = 0;
+        // The PB actor increments its copy for each new data header. On chunk release,
+        // the parent DDisk actor saves the sequence reported by PB in the chunk map.
+        ui64 PersistentBufferWriteSequence = 0;
 
         TPersistentBufferSpaceAllocator PersistentBufferSpaceAllocator;
         TPersistentBufferBarriersManager PersistentBufferBarriersManager;
@@ -1457,7 +1496,7 @@ namespace NKikimr::NDDisk {
         struct TPersistentBufferRemoval {
             enum class EStage { Drain, Close, Wait, Remove };
             EStage Stage = EStage::Drain;
-            TInstant Deadline;
+            TMonotonic Deadline;
             TAutoPtr<IEventHandle> Request;
         };
         std::map<TPersistentBufferTabletKey, TPersistentBufferRemoval> PersistentBufferRemovals;
@@ -1493,13 +1532,13 @@ namespace NKikimr::NDDisk {
         std::queue<TPendingEvent> PendingPersistentBufferEvents;
         bool PersistentBufferReady = false;
 
-        struct TPersistentBufferDataSectorInfo {
-            ui64 Checksum;
-            ui64 HeaderUniqueId;
+        struct TPersistentBufferRestoreChunk {
+            ui64 IgnoreHeadersThroughSequence = 0;
+            std::vector<ui64> DataSectorChecksums;
         };
-        // During restoration every data sector is inspected once for both
-        // on-disk formats; the record header flag selects the value to validate.
-        absl::flat_hash_map<ui64, std::vector<TPersistentBufferDataSectorInfo>> PersistentBufferDataSectorsInfo;
+        absl::flat_hash_map<ui32, TPersistentBufferRestoreChunk> PersistentBufferRestoreChunks;
+        // Records parsed during restore, in scan order, before data validation.
+        TPersistentBufferRestoreCandidates PersistentBufferRestoreRecords;
         absl::flat_hash_set<ui32> PersistentBufferAllocatedChunks;
         absl::flat_hash_set<ui32> PersistentBufferRestoringChunks;
 
@@ -1517,7 +1556,10 @@ namespace NKikimr::NDDisk {
         void IssuePersistentBufferChunkAllocation();
         void ProcessDeallocatePersistentBufferChunk(bool forceToNextChunk = false);
         void ProcessPersistentBufferQueue();
-        std::vector<std::tuple<ui32, ui32, TRope>> SlicePersistentBuffer(ui64 tabletId, ui32 generation, ui64 vchunkIndex, ui64 lsn, ui32 offsetInBytes, ui32 size, TRcBuf&& payloadWithHeader, std::vector<TPersistentBufferSectorInfo>& sectors, const std::vector<ui64>& payloadChecksums, ui8 directBlockGroupIndex = 0, ui64 headerUniqueId = 0);
+        // Clears the header sector and fills everything but Version, HeaderDataSize and Checksum.
+        // Takes the next write sequence.
+        void InitPersistentBufferDataHeader(TPersistentBufferHeader* header, ui32 batchSize);
+        std::vector<std::tuple<ui32, ui32, TRope>> SlicePersistentBuffer(ui64 tabletId, ui32 generation, ui64 vchunkIndex, ui64 lsn, ui32 offsetInBytes, ui32 size, TRcBuf&& payloadWithHeader, std::vector<TPersistentBufferSectorInfo>& sectors, const std::vector<ui64>& payloadChecksums, ui8 directBlockGroupIndex = 0);
         std::vector<std::tuple<ui32, ui32, TRope>> SlicePersistentBufferData(TRope& data, std::vector<TPersistentBufferSectorInfo>& sectors);
         void StartRestorePersistentBuffer();
         void RestorePersistentBufferChunk(TEvPrivate::TEvReadPersistentBufferPart::TPtr ev);

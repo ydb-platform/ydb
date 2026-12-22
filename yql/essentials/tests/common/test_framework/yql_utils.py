@@ -657,13 +657,6 @@ def get_gateway_cfg_patch(cfg):
     return None
 
 
-def is_with_final_result_issues(cfg):
-    for item in cfg:
-        if item[0] == 'with_final_result_issues':
-            return True
-    return False
-
-
 def skip_test_if_required(cfg):
     for item in cfg:
         if item[0] == 'skip_test':
@@ -1183,17 +1176,24 @@ def is_sorted_table(table):
     return False
 
 
+def is_unordered_result_bytes(res_bytes):
+    if not res_bytes:
+        return False
+    for r in cyson.loads(res_bytes):
+        if b'Unordered' in r:
+            return True
+        for data in r[b'Write']:
+            if b'Unordered' in data:
+                return True
+    return False
+
+
 def is_unordered_result(res):
     path = res.results_file
     assert os.path.exists(path)
     with open(path, 'rb') as f:
         res = f.read()
-    res = cyson.loads(res)
-    for r in res:
-        for data in r[b'Write']:
-            if b'Unordered' in data:
-                return True
-    return False
+    return is_unordered_result_bytes(res)
 
 
 def stable_write(writer, node):

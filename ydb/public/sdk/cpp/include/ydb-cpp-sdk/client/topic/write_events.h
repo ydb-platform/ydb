@@ -9,6 +9,7 @@
 
 namespace NYdb::inline Dev::NTopic {
 
+//! Server-reported write latency, queue time, and time spent waiting for quota.
 struct TWriteStat : public TThrRefBase {
     TDuration WriteTime;
     TDuration MinTimeInPartitionQueue;
@@ -18,6 +19,7 @@ struct TWriteStat : public TThrRefBase {
     using TPtr = TIntrusivePtr<TWriteStat>;
 };
 
+//! Single-use credit received in a ready event and consumed by an asynchronous write.
 class TContinuationToken : public TNonCopyable {
     friend class TContinuationTokenIssuer;
 
@@ -40,6 +42,7 @@ private:
     TContinuationToken() = default;
 };
 
+//! Issues write credits for write session implementations.
 class TContinuationTokenIssuer {
 protected:
     static auto IssueContinuationToken() {
@@ -73,6 +76,7 @@ struct TWriteSessionEvent {
         TWriteStat::TPtr Stat;
     };
 
+    //! A batch of acknowledgements for one or more submitted messages.
     struct TAcksEvent : public TPrintable<TAcksEvent> {
         //! Acks could be batched from several Write requests.
         //! They are provided to client as soon as possible.
@@ -82,6 +86,7 @@ struct TWriteSessionEvent {
     //! Indicates that a writer is ready to accept new message(s).
     //! Continuation token should be kept and then used in write methods.
     struct TReadyToAcceptEvent : public TPrintable<TReadyToAcceptEvent> {
+        //! Move this credit into Write() or WriteEncoded().
         mutable TContinuationToken ContinuationToken;
 
         TReadyToAcceptEvent() = delete;
@@ -97,6 +102,7 @@ struct TWriteSessionEvent {
         }
     };
 
+    //! An acknowledgement batch, write credit, or terminal session status.
     using TEvent = std::variant<TAcksEvent, TReadyToAcceptEvent, TSessionClosedEvent>;
 };
 
@@ -106,6 +112,7 @@ void TPrintable<TWriteSessionEvent::TAcksEvent>::DebugString(TStringBuilder& ret
 template<>
 void TPrintable<TWriteSessionEvent::TReadyToAcceptEvent>::DebugString(TStringBuilder& ret, bool printData) const;
 
+//! Returns a diagnostic representation of a write event.
 std::string DebugString(const TWriteSessionEvent::TEvent& event);
 
 }

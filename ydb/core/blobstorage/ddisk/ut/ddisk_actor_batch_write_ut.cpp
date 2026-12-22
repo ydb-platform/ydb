@@ -81,12 +81,13 @@ class TTestContext {
 
     static void SendFromPDisk(TTestActorSystem& runtime, const TActorId& sender, const TActorId& recipient,
             IEventBase* ev, ui64 cookie = 0) {
-        runtime.Send(new IEventHandle(recipient, sender, ev, 0, cookie), NodeId);
+        runtime.Send(IEventHandle::Create(recipient, sender, ev, 0, cookie), NodeId);
     }
 
 public:
     static constexpr ui32 ChunkSize = 128u << 20;
 
+    NDDisk::TPersistentBufferFormat PBFormat{256, 4, BlockSize * 128, 8, 5000, 512 * 1024};
     TTestActorSystem Runtime;
     TIntrusivePtr<::NMonitoring::TDynamicCounters> Counters;
     TActorId Edge;
@@ -127,9 +128,8 @@ public:
             NKikimrBlobStorage::TVDiskKind::Default,
             1,
             "ddisk_pool");
-        NDDisk::TPersistentBufferFormat pbFormat{256, 4, BlockSize * 128, 8, 5000, 512 * 1024};
         const TActorId ddiskActor = Runtime.Register(NDDisk::CreateDDiskActor(std::move(baseInfo), groupInfo,
-            std::move(pbFormat), NDDisk::TDDiskConfig{}, Counters),
+            NDDisk::TPersistentBufferFormat(PBFormat), NDDisk::TDDiskConfig{}, Counters),
             NodeId);
         const TActorId ddiskServiceId = MakeBlobStorageDDiskId(NodeId, pdiskId, slotId);
         const TActorId pbServiceId = MakeBlobStoragePersistentBufferId(NodeId, pdiskId, slotId);
@@ -159,7 +159,7 @@ public:
 
         auto init = WaitPDiskRequest<NPDisk::TEvYardInit>(disk);
         TVector<ui32> ownedChunks;
-        auto initReply = std::make_unique<NPDisk::TEvYardInitResult>(
+        auto initReply = NActors::MakeEventUnique<NPDisk::TEvYardInitResult>(
             NKikimrProto::OK,
             0, 0, 0,
             BlockSize, BlockSize, BlockSize,
@@ -183,19 +183,18 @@ public:
         SendPDiskResponse(disk, *init, initReply.release());
         auto readLog = WaitPDiskRequest<NPDisk::TEvReadLog>(disk);
 
-        auto readLogReply = std::make_unique<NPDisk::TEvReadLogResult>(
+        SendPDiskResponse(disk, *readLog, NActors::NewEvent<NPDisk::TEvReadLogResult>(
             NKikimrProto::OK,
             readLog->Get()->Position,
             readLog->Get()->Position,
             true,
             0,
             "",
-            Owner);
-        SendPDiskResponse(disk, *readLog, readLogReply.release());
+            Owner));
 
         auto reserve = WaitPDiskRequest<NPDisk::TEvChunkReserve>(disk);
         UNIT_ASSERT_VALUES_EQUAL(reserve->Get()->SizeChunks, MinChunksReserved);
-        auto reserveReply = std::make_unique<NPDisk::TEvChunkReserveResult>(NKikimrProto::OK, 0);
+        auto reserveReply = NActors::MakeEventUnique<NPDisk::TEvChunkReserveResult>(NKikimrProto::OK, 0);
         const ui32 startupReserveChunks = PersistentBufferInitChunks + MinChunksReserved;
         for (ui32 i = 0; i < startupReserveChunks; ++i) {
             reserveReply->ChunkIds.push_back(disk.FirstChunkId + i);
@@ -204,12 +203,12 @@ public:
 
         for (ui32 i = 0; i < PersistentBufferInitChunks; ++i) {
             auto log = WaitPDiskRequest<NPDisk::TEvLog>(disk);
-            auto logReply = std::make_unique<NPDisk::TEvLogResult>(NKikimrProto::OK, 0, "", 0);
+            auto logReply = NActors::MakeEventUnique<NPDisk::TEvLogResult>(NKikimrProto::OK, 0, "", 0);
             logReply->Results.emplace_back(log->Get()->Lsn, log->Get()->Cookie);
             SendPDiskResponse(disk, *log, logReply.release());
         }
         auto checkSpace = WaitPDiskRequest<NPDisk::TEvCheckSpace>(disk);
-        auto res = new NPDisk::TEvCheckSpaceResult(NKikimrProto::OK, 0, 0, 0, 0, 0, 0, 0, "", 0);
+        auto res = NActors::NewEvent<NPDisk::TEvCheckSpaceResult>(NKikimrProto::OK, 0, 0, 0, 0, 0, 0, 0, "", 0);
         SendPDiskResponse(disk, *checkSpace, res);
     }
 
@@ -240,9 +239,8 @@ public:
             NKikimrBlobStorage::TVDiskKind::Default,
             1,
             "ddisk_pool");
-        NDDisk::TPersistentBufferFormat pbFormat{256, 4, BlockSize * 128, 8, 5000, 512 * 1024};
         const TActorId ddiskActor = Runtime.Register(NDDisk::CreateDDiskActor(std::move(baseInfo), groupInfo,
-            std::move(pbFormat), NDDisk::TDDiskConfig{}, Counters),
+            NDDisk::TPersistentBufferFormat(PBFormat), NDDisk::TDDiskConfig{}, Counters),
             NodeId);
         const TActorId ddiskServiceId = MakeBlobStorageDDiskId(NodeId, pdiskId, slotId);
         const TActorId pbServiceId = MakeBlobStoragePersistentBufferId(NodeId, pdiskId, slotId);
@@ -255,7 +253,7 @@ public:
 
         auto init = WaitPDiskRequest<NPDisk::TEvYardInit>(disk);
         TVector<ui32> ownedChunks;
-        auto initReply = std::make_unique<NPDisk::TEvYardInitResult>(
+        auto initReply = NActors::MakeEventUnique<NPDisk::TEvYardInitResult>(
             NKikimrProto::OK,
             0, 0, 0,
             BlockSize, BlockSize, BlockSize,
@@ -295,15 +293,14 @@ public:
         SendPDiskResponse(disk, *init, initReply.release());
 
         auto readLog = WaitPDiskRequest<NPDisk::TEvReadLog>(disk);
-        auto readLogReply = std::make_unique<NPDisk::TEvReadLogResult>(
+        SendPDiskResponse(disk, *readLog, NActors::NewEvent<NPDisk::TEvReadLogResult>(
             NKikimrProto::OK,
             readLog->Get()->Position,
             readLog->Get()->Position,
             true,
             0,
             "",
-            Owner);
-        SendPDiskResponse(disk, *readLog, readLogReply.release());
+            Owner));
 
         for (ui32 i = 0; i < preExistingChunkIds.size(); ++i) {
             auto readRaw = WaitPDiskRequest<NPDisk::TEvChunkReadRaw>(disk);
@@ -315,7 +312,7 @@ public:
             } else {
                 data = TString(TTestContext::ChunkSize, '\0');
             }
-            SendPDiskResponse(disk, *readRaw, new NPDisk::TEvChunkReadRawResult(TRope(data)));
+            SendPDiskResponse(disk, *readRaw, NActors::NewEvent<NPDisk::TEvChunkReadRawResult>(TRope(data)));
         }
 
         return disk;
@@ -323,7 +320,7 @@ public:
 };
 
 void SendToDDisk(TTestContext& ctx, const TActorId& serviceId, IEventBase* event, ui64 cookie = 0) {
-    ctx.Runtime.Send(new IEventHandle(serviceId, ctx.Edge, event, 0, cookie), NodeId);
+    ctx.Runtime.Send(IEventHandle::Create(serviceId, ctx.Edge, event, 0, cookie), NodeId);
 }
 
 template<typename TResponseEvent>
@@ -354,7 +351,8 @@ TString MakeData(char ch, ui32 size) {
 
 using NDDisk::NTesting::GetRegistrationToken;
 
-NDDisk::TQueryCredentials Connect(TTestContext& ctx, const TActorId& serviceId, ui64 tabletId, ui32 generation) {
+NDDisk::TQueryCredentials Connect(TTestContext& ctx, const TActorId& serviceId, ui64 tabletId, ui32 generation,
+        bool registerBuffer = true) {
     const bool isPersistentBuffer = serviceId.IsService() && serviceId.ServiceId().StartsWith("NPB_");
     NDDisk::TQueryCredentials creds = isPersistentBuffer
         ? NDDisk::TQueryCredentials::ToPersistentBuffer(tabletId, generation, std::nullopt, 0)
@@ -365,7 +363,7 @@ NDDisk::TQueryCredentials Connect(TTestContext& ctx, const TActorId& serviceId, 
     creds.DDiskInstanceGuid = connectResult->Get()->Record.GetDDiskInstanceGuid();
     creds.ConnectionToken.emplace(connectResult->Get()->Record.GetConnectionToken());
 
-    if (isPersistentBuffer) {
+    if (isPersistentBuffer && registerBuffer) {
         SendToDDisk(ctx, serviceId, new NDDisk::TEvRegisterPersistentBuffer(creds, GetRegistrationToken(ctx, serviceId, creds)));
         auto edges = ctx.PDiskEdges;
         edges.insert(ctx.Edge);
@@ -380,11 +378,11 @@ NDDisk::TQueryCredentials Connect(TTestContext& ctx, const TActorId& serviceId, 
                     raw->ChunkIdx, TTestContext::ChunkSize, '\0').first->second;
                 UNIT_ASSERT(raw->Offset + data.size() <= chunk.size());
                 memcpy(chunk.Detach() + raw->Offset, data.data(), data.size());
-                ctx.Runtime.Send(new IEventHandle(event->Sender, event->Recipient,
-                    new NPDisk::TEvChunkWriteRawResult(NKikimrProto::OK, ""), 0, event->Cookie), NodeId);
+                ctx.Runtime.Send(IEventHandle::Create(event->Sender, event->Recipient,
+                    NActors::NewEvent<NPDisk::TEvChunkWriteRawResult>(NKikimrProto::OK, ""), 0, event->Cookie), NodeId);
             } else if (event->GetTypeRewrite() == NPDisk::TEvCheckSpace::EventType) {
-                ctx.Runtime.Send(new IEventHandle(event->Sender, event->Recipient,
-                    new NPDisk::TEvCheckSpaceResult(NKikimrProto::OK, 0, 0, 0, 0, 0, 0, 0, "", 0), 0, event->Cookie), NodeId);
+                ctx.Runtime.Send(IEventHandle::Create(event->Sender, event->Recipient,
+                    NActors::NewEvent<NPDisk::TEvCheckSpaceResult>(NKikimrProto::OK, 0, 0, 0, 0, 0, 0, 0, "", 0), 0, event->Cookie), NodeId);
             } else {
                 UNIT_ASSERT_VALUES_EQUAL(event->GetTypeRewrite(), NDDisk::TEvRegisterPersistentBufferResult::EventType);
                 const auto& result = event->CastAsLocal<NDDisk::TEvRegisterPersistentBufferResult>()->Record;
@@ -400,7 +398,7 @@ NDDisk::TQueryCredentials Connect(TTestContext& ctx, const TActorId& serviceId, 
 
 // Helper: query FreeSectors from the PB actor.
 ui32 GetPBFreeSectors(TTestContext& ctx, const TDiskHandle& disk) {
-    SendToDDisk(ctx, disk.PBServiceId, new NDDisk::TEvGetPersistentBufferInfo(false, false));
+    SendToDDisk(ctx, disk.PBServiceId, NActors::NewEvent<NDDisk::TEvGetPersistentBufferInfo>(false, false));
     auto info = WaitFromDDisk<NDDisk::TEvPersistentBufferInfo>(ctx);
     return info->Get()->FreeSectors;
 }
@@ -460,7 +458,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorBatchWriteTest) {
         }
 
         // ── Step 3: complete A's PDisk write → A replies ──────────────────────
-        ctx.SendPDiskResponse(disk, *rawA, new NPDisk::TEvChunkWriteRawResult(NKikimrProto::OK, ""));
+        ctx.SendPDiskResponse(disk, *rawA, NActors::NewEvent<NPDisk::TEvChunkWriteRawResult>(NKikimrProto::OK, ""));
         auto wrA = WaitFromDDisk<NDDisk::TEvWritePersistentBufferResult>(ctx);
         AssertStatus(wrA, TReplyStatus::OK);
 
@@ -482,10 +480,15 @@ Y_UNIT_TEST_SUITE(TDDiskActorBatchWriteTest) {
             const auto* hdr = reinterpret_cast<const NDDisk::TPersistentBufferHeader*>(rawData.data());
             UNIT_ASSERT_VALUES_EQUAL_C(hdr->BatchSize, 1u,
                 "BatchSize in header must equal the number of batched records");
+            // Restore orders data headers by their write sequence.
+            const TString rawAData = rawA->Get()->Data.ConvertToString();
+            const auto* hdrA = reinterpret_cast<const NDDisk::TPersistentBufferHeader*>(rawAData.data());
+            UNIT_ASSERT_C(hdrA->RecordLsn > 0, "data headers carry a write sequence");
+            UNIT_ASSERT_VALUES_EQUAL(hdr->RecordLsn, hdrA->RecordLsn + 1);
         }
 
         // ── Step 5: complete the combined write → B's reply arrives ──────────
-        ctx.SendPDiskResponse(disk, *rawB_combined, new NPDisk::TEvChunkWriteRawResult(NKikimrProto::OK, ""));
+        ctx.SendPDiskResponse(disk, *rawB_combined, NActors::NewEvent<NPDisk::TEvChunkWriteRawResult>(NKikimrProto::OK, ""));
         auto writeResultB = WaitFromDDisk<NDDisk::TEvWritePersistentBufferResult>(ctx);
         AssertStatus(writeResultB, TReplyStatus::OK);
 
@@ -547,7 +550,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorBatchWriteTest) {
         }
 
         // ── Step 3: complete A's PDisk write → A replies ──────────────────────
-        ctx.SendPDiskResponse(disk, *rawA, new NPDisk::TEvChunkWriteRawResult(NKikimrProto::OK, ""));
+        ctx.SendPDiskResponse(disk, *rawA, NActors::NewEvent<NPDisk::TEvChunkWriteRawResult>(NKikimrProto::OK, ""));
         auto wrA = WaitFromDDisk<NDDisk::TEvWritePersistentBufferResult>(ctx);
         AssertStatus(wrA, TReplyStatus::OK);
 
@@ -560,14 +563,14 @@ Y_UNIT_TEST_SUITE(TDDiskActorBatchWriteTest) {
         // Verify the sentinel is still pending (no spurious reply for B before the write completes).
         {
             TActorId sentinel = ctx.Runtime.AllocateEdgeActor(NodeId, __FILE__, __LINE__);
-            ctx.Runtime.Send(new IEventHandle(sentinel, ctx.Edge, new TEvents::TEvWakeup()), NodeId);
+            ctx.Runtime.Send(IEventHandle::Create(sentinel, ctx.Edge, NActors::NewEvent<TEvents::TEvWakeup>()), NodeId);
             auto ev = ctx.Runtime.WaitForEdgeActorEvent({ctx.Edge, sentinel});
             UNIT_ASSERT_VALUES_EQUAL_C(ev->Recipient, sentinel,
                 "B must not reply before the combined write completes");
         }
 
         // ── Step 5: complete the combined write → B's reply arrives ──────────
-        ctx.SendPDiskResponse(disk, *rawB_combined, new NPDisk::TEvChunkWriteRawResult(NKikimrProto::OK, ""));
+        ctx.SendPDiskResponse(disk, *rawB_combined, NActors::NewEvent<NPDisk::TEvChunkWriteRawResult>(NKikimrProto::OK, ""));
         auto writeResultB = WaitFromDDisk<NDDisk::TEvWritePersistentBufferResult>(ctx);
         AssertStatus(writeResultB, TReplyStatus::OK);
     }
@@ -624,7 +627,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorBatchWriteTest) {
         }
 
         // ── Step 3: complete A's PDisk write → A replies ──────────────────────
-        ctx.SendPDiskResponse(disk, *rawA, new NPDisk::TEvChunkWriteRawResult(NKikimrProto::OK, ""));
+        ctx.SendPDiskResponse(disk, *rawA, NActors::NewEvent<NPDisk::TEvChunkWriteRawResult>(NKikimrProto::OK, ""));
         auto wrA = WaitFromDDisk<NDDisk::TEvWritePersistentBufferResult>(ctx);
         AssertStatus(wrA, TReplyStatus::OK);
 
@@ -661,7 +664,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorBatchWriteTest) {
         }
 
         // Complete the combined write so the actor can clean up.
-        ctx.SendPDiskResponse(disk, *rawB_combined, new NPDisk::TEvChunkWriteRawResult(NKikimrProto::OK, ""));
+        ctx.SendPDiskResponse(disk, *rawB_combined, NActors::NewEvent<NPDisk::TEvChunkWriteRawResult>(NKikimrProto::OK, ""));
         auto writeResultB = WaitFromDDisk<NDDisk::TEvWritePersistentBufferResult>(ctx);
         AssertStatus(writeResultB, TReplyStatus::OK);
     }
@@ -728,7 +731,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorBatchWriteTest) {
         }
 
         // ── Step 4: complete A's PDisk write → A replies ──────────────────────
-        ctx.SendPDiskResponse(disk, *rawA, new NPDisk::TEvChunkWriteRawResult(NKikimrProto::OK, ""));
+        ctx.SendPDiskResponse(disk, *rawA, NActors::NewEvent<NPDisk::TEvChunkWriteRawResult>(NKikimrProto::OK, ""));
         auto wrA = WaitFromDDisk<NDDisk::TEvWritePersistentBufferResult>(ctx);
         AssertStatus(wrA, TReplyStatus::OK);
 
@@ -752,7 +755,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorBatchWriteTest) {
         }
 
         // ── Step 6: complete combined write → both B and C reply ─────────────
-        ctx.SendPDiskResponse(disk, *rawBC_combined, new NPDisk::TEvChunkWriteRawResult(NKikimrProto::OK, ""));
+        ctx.SendPDiskResponse(disk, *rawBC_combined, NActors::NewEvent<NPDisk::TEvChunkWriteRawResult>(NKikimrProto::OK, ""));
         // Both B and C share the same inflight → both replies arrive.
         auto writeResult1 = WaitFromDDisk<NDDisk::TEvWritePersistentBufferResult>(ctx);
         AssertStatus(writeResult1, TReplyStatus::OK);
@@ -790,7 +793,9 @@ Y_UNIT_TEST_SUITE(TDDiskActorBatchWriteTest) {
     Y_UNIT_TEST(BatchWriteHeaderWriteFailureReturnsError) {
         TTestContext ctx;
         const TDiskHandle disk = ctx.CreateDDisk(47, 1);
-        NDDisk::TQueryCredentials creds = Connect(ctx, disk.PBServiceId, 84, 1);
+        const ui32 generation = 1;
+        NDDisk::TQueryCredentials creds = Connect(ctx, disk.PBServiceId, 84, generation);
+        const ui64 lsnA = 1;
 
         const TString payloadA = MakeData('A', BlockSize);
         const TString payloadB = MakeData('B', BlockSize);
@@ -800,7 +805,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorBatchWriteTest) {
         // ── Send write A — keep PDisk write pending ───────────────────────────
         {
             auto write = std::make_unique<NDDisk::TEvWritePersistentBuffer>(
-                creds, selectorA, 1, NDDisk::TWriteInstruction(0));
+                creds, selectorA, lsnA, NDDisk::TWriteInstruction(0));
             write->AddPayloadThenChecksum(TRope(payloadA));
             SendToDDisk(ctx, disk.PBServiceId, write.release());
         }
@@ -823,7 +828,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorBatchWriteTest) {
         }
 
         // Complete A's PDisk write → A replies.
-        ctx.SendPDiskResponse(disk, *rawA, new NPDisk::TEvChunkWriteRawResult(NKikimrProto::OK, ""));
+        ctx.SendPDiskResponse(disk, *rawA, NActors::NewEvent<NPDisk::TEvChunkWriteRawResult>(NKikimrProto::OK, ""));
         auto wrA = WaitFromDDisk<NDDisk::TEvWritePersistentBufferResult>(ctx);
         AssertStatus(wrA, TReplyStatus::OK);
 
@@ -838,12 +843,12 @@ Y_UNIT_TEST_SUITE(TDDiskActorBatchWriteTest) {
                 if (!orig->Get()->IsErase) {
                     // This is the combined write completion — inject failure.
                     intercepted = true;
-                    auto failed = std::make_unique<NDDisk::TDDiskActor::TEvPrivate::TEvWritePersistentBufferPart>(
+                    auto failed = NActors::MakeEventUnique<NDDisk::TDDiskActor::TEvPrivate::TEvWritePersistentBufferPart>(
                         orig->Get()->InflightCookie,
                         orig->Get()->PartCookie,
                         NKikimrBlobStorage::NDDisk::TReplyStatus::ERROR,
                         "injected combined write failure");
-                    ev.reset(new IEventHandle(ev->Recipient, ev->Sender, failed.release(), 0, ev->Cookie));
+                    ev.reset(IEventHandle::Create(ev->Recipient, ev->Sender, failed.release(), 0, ev->Cookie));
                 }
             }
             return true;
@@ -855,7 +860,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorBatchWriteTest) {
             "Batch combined write must contain header + data sectors (2 * BlockSize)");
 
         // Acknowledge the raw combined write with OK so the actor stays alive.
-        ctx.SendPDiskResponse(disk, *rawB_combined, new NPDisk::TEvChunkWriteRawResult(NKikimrProto::OK, ""));
+        ctx.SendPDiskResponse(disk, *rawB_combined, NActors::NewEvent<NPDisk::TEvChunkWriteRawResult>(NKikimrProto::OK, ""));
 
         // B must receive an error reply.
         auto writeResultB = WaitFromDDisk<NDDisk::TEvWritePersistentBufferResult>(ctx);
@@ -866,12 +871,18 @@ Y_UNIT_TEST_SUITE(TDDiskActorBatchWriteTest) {
             static_cast<TReplyStatus::E>(writeResultB->Get()->Record.GetStatus()) != TReplyStatus::OK,
             "Batch write must fail when the combined write fails");
 
-        // B must NOT appear in the list.
+        // The failed batch must leave the successful write A as the only record.
         auto listResult = SendToDDiskAndWait<NDDisk::TEvListPersistentBufferResult>(
             ctx, disk.PBServiceId, new NDDisk::TEvListPersistentBuffer(creds));
         AssertStatus(listResult, TReplyStatus::OK);
         UNIT_ASSERT_VALUES_EQUAL_C(listResult->Get()->Record.RecordsSize(), 1,
             "Only record A must remain after B's combined write failed");
+        const auto& record = listResult->Get()->Record.GetRecords(0);
+        UNIT_ASSERT_VALUES_EQUAL(record.GetLsn(), lsnA);
+        UNIT_ASSERT_VALUES_EQUAL(record.GetGeneration(), generation);
+        UNIT_ASSERT_VALUES_EQUAL(record.GetSelector().GetVChunkIndex(), selectorA.VChunkIndex);
+        UNIT_ASSERT_VALUES_EQUAL(record.GetSelector().GetOffsetInBytes(), selectorA.OffsetInBytes);
+        UNIT_ASSERT_VALUES_EQUAL(record.GetSelector().GetSize(), selectorA.Size);
 
         // All sectors pre-allocated for the batch (MaxLsnsPerPack * MaxSectorsPerPackBufferRecord + 1)
         // must be freed after failure, restoring the pool to its state before B was sent.
@@ -880,25 +891,8 @@ Y_UNIT_TEST_SUITE(TDDiskActorBatchWriteTest) {
             "All sectors pre-allocated for the failed batch write must be freed");
     }
 
-    // ─────────────────────────────────────────────────────────────────────────
-    // Test 6: batch-written records are correctly restored after a restart.
-    //
-    // Write sequence:
-    //   A  — non-batch (keeps PDisk write in-flight so B enters batch path)
-    //   B  — batch (data accumulated while A in-flight, no immediate write)
-    //   C  — batch (data accumulated while B's batch cookie is active, same batch)
-    //
-    // NEW behavior: B and C generate NO immediate PDisk writes.
-    // At wakeup time, ONE combined write is issued:
-    //   header sector + B's data sector + C's data sector = 3 * BlockSize.
-    //
-    // B and C share ONE header sector (BatchSize=2).  After restart, all three
-    // records must be listed and both B and C must be readable with their original
-    // payloads.
-    //
-    // Covers: RestorePersistentBufferChunk BatchSize loop.
-    // ─────────────────────────────────────────────────────────────────────────
-    Y_UNIT_TEST(BatchWriteRecordRestoredAfterRestart) {
+    // A keeps a PDisk write in flight while B and C enter the same batch.
+    static void CheckPackedRecovery(bool eraseThroughB) {
         TTestContext ctx;
 
         const TDiskHandle disk1 = ctx.CreateDDisk(50, 1);
@@ -912,7 +906,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorBatchWriteTest) {
         const TString payloadC = MakeData('C', BlockSize);
         const NDDisk::TBlockSelector selectorA{1, 0, BlockSize};
         const NDDisk::TBlockSelector selectorB{2, 0, BlockSize};
-        const NDDisk::TBlockSelector selectorC{3, 0, BlockSize};
+        const NDDisk::TBlockSelector selectorC{3, 2 * BlockSize, BlockSize};
 
         // Accumulate all raw PDisk writes into per-chunk buffers so we can feed them
         // back to disk2 during restore.
@@ -960,7 +954,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorBatchWriteTest) {
         }
 
         // ── Step 4: complete A → A replies ───────────────────────────────────
-        ctx.SendPDiskResponse(disk1, *rawA, new NPDisk::TEvChunkWriteRawResult(NKikimrProto::OK, ""));
+        ctx.SendPDiskResponse(disk1, *rawA, NActors::NewEvent<NPDisk::TEvChunkWriteRawResult>(NKikimrProto::OK, ""));
         auto wrA = WaitFromDDisk<NDDisk::TEvWritePersistentBufferResult>(ctx);
         AssertStatus(wrA, TReplyStatus::OK);
 
@@ -985,11 +979,19 @@ Y_UNIT_TEST_SUITE(TDDiskActorBatchWriteTest) {
         UNIT_ASSERT_C(actualUniqueId != 0, "PersistentBufferUniqueId must not be zero");
 
         // ── Step 6: complete combined write → B and C both reply ─────────────
-        ctx.SendPDiskResponse(disk1, *rawBC_combined, new NPDisk::TEvChunkWriteRawResult(NKikimrProto::OK, ""));
+        ctx.SendPDiskResponse(disk1, *rawBC_combined, NActors::NewEvent<NPDisk::TEvChunkWriteRawResult>(NKikimrProto::OK, ""));
         auto writeResultB = WaitFromDDisk<NDDisk::TEvWritePersistentBufferResult>(ctx);
         AssertStatus(writeResultB, TReplyStatus::OK);
         auto writeResultC = WaitFromDDisk<NDDisk::TEvWritePersistentBufferResult>(ctx);
         AssertStatus(writeResultC, TReplyStatus::OK);
+
+        if (eraseThroughB) {
+            SendToDDisk(ctx, disk1.PBServiceId, new NDDisk::TEvErasePersistentBuffer(creds1, lsnB));
+            auto barrier = ctx.WaitPDiskRequest<NPDisk::TEvChunkWriteRaw>(disk1);
+            captureWrite(barrier);
+            ctx.SendPDiskResponse(disk1, *barrier, NActors::NewEvent<NPDisk::TEvChunkWriteRawResult>(NKikimrProto::OK, ""));
+            AssertStatus(WaitFromDDisk<NDDisk::TEvErasePersistentBufferResult>(ctx), TReplyStatus::OK);
+        }
 
         // Collect the chunk IDs owned by instance 1.
         std::vector<ui32> pbChunkIds;
@@ -1005,8 +1007,8 @@ Y_UNIT_TEST_SUITE(TDDiskActorBatchWriteTest) {
             if (ev->GetTypeRewrite() == NPDisk::TEvCheckSpace::EventType
                     && (ev->Sender == disk1ActorId
                         || (disk2PdiskEdge && ev->GetRecipientRewrite() == *disk2PdiskEdge))) {
-                ctx.Runtime.Send(new IEventHandle(ev->Sender, ev->GetRecipientRewrite(),
-                    new NPDisk::TEvCheckSpaceResult(NKikimrProto::OK, 0, 0, 0, 0, 0, 0, 0, "", 0),
+                ctx.Runtime.Send(IEventHandle::Create(ev->Sender, ev->GetRecipientRewrite(),
+                    NActors::NewEvent<NPDisk::TEvCheckSpaceResult>(NKikimrProto::OK, 0, 0, 0, 0, 0, 0, 0, "", 0),
                     0, ev->Cookie), NodeId);
                 return false;
             }
@@ -1028,8 +1030,8 @@ Y_UNIT_TEST_SUITE(TDDiskActorBatchWriteTest) {
                     UNIT_ASSERT_C(offset + size <= buf.size(), "Read request out of chunk bounds");
                     memcpy(slice.Detach(), buf.data() + offset, size);
                 }
-                ctx.Runtime.Send(new IEventHandle(ev->Sender, *disk2PdiskEdge,
-                    new NPDisk::TEvChunkReadRawResult(TRope(slice)),
+                ctx.Runtime.Send(IEventHandle::Create(ev->Sender, *disk2PdiskEdge,
+                    NActors::NewEvent<NPDisk::TEvChunkReadRawResult>(TRope(slice)),
                     0, ev->Cookie), NodeId);
                 return false;
             }
@@ -1046,22 +1048,40 @@ Y_UNIT_TEST_SUITE(TDDiskActorBatchWriteTest) {
             chunkBufs);
         disk2PdiskEdge = disk2.PDiskEdge;
 
-        // ── Phase 3: verify all three records are restored ────────────────────
-        NDDisk::TQueryCredentials creds2 = Connect(ctx, disk2.PBServiceId, 90, 1);
+        // Reconnect using the namespace restored from the captured image.
+        NDDisk::TQueryCredentials creds2 = Connect(ctx, disk2.PBServiceId, 90, 1, /*registerBuffer=*/false);
 
         auto listResult = SendToDDiskAndWait<NDDisk::TEvListPersistentBufferResult>(
             ctx, disk2.PBServiceId, new NDDisk::TEvListPersistentBuffer(creds2));
         AssertStatus(listResult, TReplyStatus::OK);
-        UNIT_ASSERT_VALUES_EQUAL_C(listResult->Get()->Record.RecordsSize(), 3,
-            "Records A, B and C must all be restored after restart");
+        const auto& list = listResult->Get()->Record;
+        UNIT_ASSERT_VALUES_EQUAL(list.GetBarrierLsn(), eraseThroughB ? lsnB : 0);
+        std::unordered_map<ui64, NDDisk::TBlockSelector> expected{{lsnC, selectorC}};
+        if (!eraseThroughB) {
+            expected.emplace(lsnA, selectorA);
+            expected.emplace(lsnB, selectorB);
+        }
+        for (const auto& record : list.GetRecords()) {
+            const auto it = expected.find(record.GetLsn());
+            UNIT_ASSERT_C(it != expected.end(), "Unexpected or duplicate LSN " << record.GetLsn());
+            UNIT_ASSERT_VALUES_EQUAL(record.GetGeneration(), 1u);
+            UNIT_ASSERT_VALUES_EQUAL(record.GetSelector().GetVChunkIndex(), it->second.VChunkIndex);
+            UNIT_ASSERT_VALUES_EQUAL(record.GetSelector().GetOffsetInBytes(), it->second.OffsetInBytes);
+            UNIT_ASSERT_VALUES_EQUAL(record.GetSelector().GetSize(), it->second.Size);
+            expected.erase(it);
+        }
+        UNIT_ASSERT(expected.empty());
 
         // Verify B's data.
         auto readB = SendToDDiskAndWait<NDDisk::TEvReadPersistentBufferResult>(
             ctx, disk2.PBServiceId,
             new NDDisk::TEvReadPersistentBuffer(creds2, selectorB, lsnB, 1, {true}));
-        AssertStatus(readB, TReplyStatus::OK);
-        UNIT_ASSERT_VALUES_EQUAL_C(readB->Get()->GetPayload(0).ConvertToString(), payloadB,
-            "Restored batch record B must have the original payload");
+        if (eraseThroughB) {
+            AssertStatus(readB, TReplyStatus::MISSING_RECORD);
+        } else {
+            AssertStatus(readB, TReplyStatus::OK);
+            UNIT_ASSERT_VALUES_EQUAL(readB->Get()->GetPayload(0).ConvertToString(), payloadB);
+        }
 
         // Verify C's data — this exercises the second iteration of the BatchSize loop
         // and the pos-advance fix (pos += (Sectors.size()-1) * sizeof(SectorInfo)).
@@ -1071,6 +1091,24 @@ Y_UNIT_TEST_SUITE(TDDiskActorBatchWriteTest) {
         AssertStatus(readC, TReplyStatus::OK);
         UNIT_ASSERT_VALUES_EQUAL_C(readC->Get()->GetPayload(0).ConvertToString(), payloadC,
             "Restored batch record C must have the original payload");
+
+        if (eraseThroughB) {
+            const ui32 freeBeforeErase = GetPBFreeSectors(ctx, disk2);
+            SendToDDisk(ctx, disk2.PBServiceId, new NDDisk::TEvErasePersistentBuffer(creds2, lsnC));
+            auto barrier = ctx.WaitPDiskRequest<NPDisk::TEvChunkWriteRaw>(disk2);
+            ctx.SendPDiskResponse(disk2, *barrier, NActors::NewEvent<NPDisk::TEvChunkWriteRawResult>(NKikimrProto::OK, ""));
+            AssertStatus(WaitFromDDisk<NDDisk::TEvErasePersistentBufferResult>(ctx), TReplyStatus::OK);
+            UNIT_ASSERT_VALUES_EQUAL_C(GetPBFreeSectors(ctx, disk2), freeBeforeErase + 2,
+                "Erasing the last restored record must free its payload and the shared header");
+        }
+    }
+
+    Y_UNIT_TEST(BatchWriteRecordRestoredAfterRestart) {
+        CheckPackedRecovery(/*eraseThroughB=*/false);
+    }
+
+    Y_UNIT_TEST(BatchWritePartialCutoffSurvivesRestart) {
+        CheckPackedRecovery(/*eraseThroughB=*/true);
     }
 
     // ─────────────────────────────────────────────────────────────────────────
@@ -1157,7 +1195,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorBatchWriteTest) {
         }
 
         // ── Step 4: complete A → A replies ───────────────────────────────────
-        ctx.SendPDiskResponse(disk1, *rawA, new NPDisk::TEvChunkWriteRawResult(NKikimrProto::OK, ""));
+        ctx.SendPDiskResponse(disk1, *rawA, NActors::NewEvent<NPDisk::TEvChunkWriteRawResult>(NKikimrProto::OK, ""));
         auto wrA = WaitFromDDisk<NDDisk::TEvWritePersistentBufferResult>(ctx);
         AssertStatus(wrA, TReplyStatus::OK);
 
@@ -1222,7 +1260,7 @@ Y_UNIT_TEST_SUITE(TDDiskActorBatchWriteTest) {
         UNIT_ASSERT_C(actualUniqueId != 0, "PersistentBufferUniqueId must not be zero");
 
         // ── Step 6: complete combined write → B and C both reply ─────────────
-        ctx.SendPDiskResponse(disk1, *rawBC_combined, new NPDisk::TEvChunkWriteRawResult(NKikimrProto::OK, ""));
+        ctx.SendPDiskResponse(disk1, *rawBC_combined, NActors::NewEvent<NPDisk::TEvChunkWriteRawResult>(NKikimrProto::OK, ""));
         auto writeResultB = WaitFromDDisk<NDDisk::TEvWritePersistentBufferResult>(ctx);
         AssertStatus(writeResultB, TReplyStatus::OK);
         auto writeResultC = WaitFromDDisk<NDDisk::TEvWritePersistentBufferResult>(ctx);
@@ -1242,8 +1280,8 @@ Y_UNIT_TEST_SUITE(TDDiskActorBatchWriteTest) {
             if (ev->GetTypeRewrite() == NPDisk::TEvCheckSpace::EventType
                     && (ev->Sender == disk1ActorId
                         || (disk2PdiskEdge && ev->GetRecipientRewrite() == *disk2PdiskEdge))) {
-                ctx.Runtime.Send(new IEventHandle(ev->Sender, ev->GetRecipientRewrite(),
-                    new NPDisk::TEvCheckSpaceResult(NKikimrProto::OK, 0, 0, 0, 0, 0, 0, 0, "", 0),
+                ctx.Runtime.Send(IEventHandle::Create(ev->Sender, ev->GetRecipientRewrite(),
+                    NActors::NewEvent<NPDisk::TEvCheckSpaceResult>(NKikimrProto::OK, 0, 0, 0, 0, 0, 0, 0, "", 0),
                     0, ev->Cookie), NodeId);
                 return false;
             }
@@ -1265,8 +1303,8 @@ Y_UNIT_TEST_SUITE(TDDiskActorBatchWriteTest) {
                     UNIT_ASSERT_C(offset + size <= buf.size(), "Read request out of chunk bounds");
                     memcpy(slice.Detach(), buf.data() + offset, size);
                 }
-                ctx.Runtime.Send(new IEventHandle(ev->Sender, *disk2PdiskEdge,
-                    new NPDisk::TEvChunkReadRawResult(TRope(slice)),
+                ctx.Runtime.Send(IEventHandle::Create(ev->Sender, *disk2PdiskEdge,
+                    NActors::NewEvent<NPDisk::TEvChunkReadRawResult>(TRope(slice)),
                     0, ev->Cookie), NodeId);
                 return false;
             }

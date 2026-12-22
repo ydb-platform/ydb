@@ -12,6 +12,7 @@
 #include <type_traits>
 #include <library/cpp/logger/record.h>
 #include <library/cpp/logger/stream.h>
+#include <ydb/core/blobstorage/base/blobstorage_events.h>
 #include <ydb/core/blobstorage/crypto/default.h>
 #include <ydb/core/driver_lib/version/ut/ut_helpers.h>
 #include <ydb/core/testlib/actors/test_runtime.h>
@@ -191,7 +192,7 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
         NPDisk::TCommitRecord commit;
         commit.CommitChunks = {chunk};
         commit.DirtyChunks = {chunk, invalidChunk};
-        const auto result = testCtx.TestResponse<NPDisk::TEvLogResult>(new NPDisk::TEvLog(
+        const auto result = testCtx.TestResponse<NPDisk::TEvLogResult>(NActors::NewEvent<NPDisk::TEvLog>(
             vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound, 0, commit, TRcBuf(TString("abc")),
             vdisk.GetLsnSeg(), nullptr), NKikimrProto::ERROR);
         UNIT_ASSERT_STRING_CONTAINS(result->ErrorReason, "DirtyChunks");
@@ -217,7 +218,7 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
 
         auto usedChunks = [&] {
             return testCtx.TestResponse<NPDisk::TEvCheckSpaceResult>(
-                new NPDisk::TEvCheckSpace(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound),
+                NActors::NewEvent<NPDisk::TEvCheckSpace>(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound),
                 NKikimrProto::OK)->UsedChunks;
         };
 
@@ -228,7 +229,7 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
         UNIT_ASSERT_VALUES_EQUAL(usedChunks(), before + 4);
 
         const auto reinit = testCtx.TestResponse<NPDisk::TEvYardInitResult>(
-            new NPDisk::TEvYardInit(TVDiskMock::OwnerRound.fetch_add(1), vdisk.VDiskID,
+            NActors::NewEvent<NPDisk::TEvYardInit>(TVDiskMock::OwnerRound.fetch_add(1), vdisk.VDiskID,
                 testCtx.TestCtx.PDiskGuid, testCtx.Sender), NKikimrProto::OK);
         UNIT_ASSERT_VALUES_EQUAL(reinit->OwnedChunks.size(), 0);
         vdisk.PDiskParams = reinit->PDiskParams;
@@ -267,7 +268,7 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
         TVector<ui32> chunks;
         for (;;) {
             const auto res = testCtx.TestResponse<NPDisk::TEvChunkReserveResult>(
-                    new NPDisk::TEvChunkReserve(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound, 1),
+                    NActors::NewEvent<NPDisk::TEvChunkReserve>(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound, 1),
                     std::nullopt);
             if (res->Status != NKikimrProto::OK) {
                 UNIT_ASSERT_VALUES_EQUAL(res->Status, NKikimrProto::OUT_OF_SPACE);
@@ -287,7 +288,7 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
         constexpr ui64 cookie = 0x1234'5678'9abc'def0ULL;
 
         for (const bool isDDisk : {false, true}) {
-            auto* request = new NPDisk::TEvChunkReserve(vdisk.PDiskParams->Owner,
+            auto* request = NActors::NewEvent<NPDisk::TEvChunkReserve>(vdisk.PDiskParams->Owner,
                 vdisk.PDiskParams->OwnerRound, 1);
             UNIT_ASSERT(!request->IsDDisk);
             request->IsDDisk = isDDisk;
@@ -307,13 +308,13 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
         vdisk.InitFull();
         constexpr ui64 cookie = 0x1234'5678'9abc'def0ULL;
         const auto space = testCtx.TestResponse<NPDisk::TEvCheckSpaceResult>(
-            new NPDisk::TEvCheckSpace(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound),
+            NActors::NewEvent<NPDisk::TEvCheckSpace>(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound),
             NKikimrProto::OK);
         UNIT_ASSERT(space->FreeChunks < Max<ui32>());
 
         for (const bool isDDisk : {false, true}) {
             for (const bool invalidRound : {false, true}) {
-                auto* request = new NPDisk::TEvChunkReserve(vdisk.PDiskParams->Owner,
+                auto* request = NActors::NewEvent<NPDisk::TEvChunkReserve>(vdisk.PDiskParams->Owner,
                     vdisk.PDiskParams->OwnerRound + (invalidRound ? 1 : 0),
                     invalidRound ? 1 : space->FreeChunks + 1);
                 request->IsDDisk = isDDisk;
@@ -338,10 +339,10 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
         constexpr ui64 cookie = 0x1234'5678'9abc'def0ULL;
         // The mock does not acknowledge PDiskStop; same-sender ordering puts it
         // into the error state before either reservation is handled.
-        testCtx.Send(new NPDisk::TEvYardControl(NPDisk::TEvYardControl::PDiskStop, nullptr));
+        testCtx.Send(NActors::NewEvent<NPDisk::TEvYardControl>(NPDisk::TEvYardControl::PDiskStop, nullptr));
 
         for (const bool isDDisk : {false, true}) {
-            auto* request = new NPDisk::TEvChunkReserve(vdisk.PDiskParams->Owner,
+            auto* request = NActors::NewEvent<NPDisk::TEvChunkReserve>(vdisk.PDiskParams->Owner,
                 vdisk.PDiskParams->OwnerRound, 1);
             request->IsDDisk = isDDisk;
             testCtx.Send(request, cookie);
@@ -364,27 +365,67 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
 
         // A reservation was never committed, so PDisk can drop it without a log record.
         testCtx.TestResponse<NPDisk::TEvChunkForgetResult>(
-                new NPDisk::TEvChunkForget(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound,
+                NActors::NewEvent<NPDisk::TEvChunkForget>(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound,
                     TVector<ui32>{chunks.back()}),
                 NKikimrProto::OK);
         // Returning one chunk undoes the allocation that was refused, so one more fits again.
         testCtx.TestResponse<NPDisk::TEvChunkReserveResult>(
-                new NPDisk::TEvChunkReserve(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound, 1),
+                NActors::NewEvent<NPDisk::TEvChunkReserve>(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound, 1),
                 NKikimrProto::OK);
 
         // Forgetting a chunk that is no longer held is refused rather than double-freed.
         testCtx.TestResponse<NPDisk::TEvChunkForgetResult>(
-                new NPDisk::TEvChunkForget(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound,
+                NActors::NewEvent<NPDisk::TEvChunkForget>(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound,
                     TVector<ui32>{chunks.front()}),
                 NKikimrProto::OK);
         testCtx.TestResponse<NPDisk::TEvChunkForgetResult>(
-                new NPDisk::TEvChunkForget(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound,
+                NActors::NewEvent<NPDisk::TEvChunkForget>(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound,
                     TVector<ui32>{chunks.front()}),
                 NKikimrProto::ERROR);
 
         // Nothing was committed along the way, so PDisk must not report anything as owned.
         testCtx.RestartPDiskSync();
         vdisk.InitFull();
+    }
+
+    Y_UNIT_TEST(ChunkForgetDeduplicatesValidChunk) {
+        TActorTestContext testCtx(FewChunksSettings());
+        TVDiskMock vdisk(&testCtx);
+        vdisk.InitFull();
+        vdisk.ReserveChunk();
+        const TChunkIdx chunk = *vdisk.Chunks[EChunkState::RESERVED].begin();
+        const auto owner = vdisk.PDiskParams->Owner;
+        const auto round = vdisk.PDiskParams->OwnerRound;
+
+        testCtx.TestResponse<NPDisk::TEvChunkForgetResult>(
+            NActors::NewEvent<NPDisk::TEvChunkForget>(owner, round, TVector<NKikimr::TChunkIdx>{chunk, chunk}), NKikimrProto::OK);
+        testCtx.TestResponse<NPDisk::TEvChunkForgetResult>(
+            NActors::NewEvent<NPDisk::TEvChunkForget>(owner, round, TVector<NKikimr::TChunkIdx>{chunk}), NKikimrProto::ERROR);
+    }
+
+    Y_UNIT_TEST(ChunkForgetDeduplicatesInRequestOrder) {
+        const NPDisk::TEvChunkForget ev(1, 1, {5, 3, 5, 4, 3});
+        NPDisk::TChunkForget request(ev, {}, 0);
+
+        request.DeduplicateChunks();
+
+        const TVector<TChunkIdx> expected{5, 3, 4};
+        UNIT_ASSERT_VALUES_EQUAL(request.ForgetChunks, expected);
+    }
+
+    Y_UNIT_TEST(ChunkForgetRejectsOutOfRangeChunkWithoutReleasingReservation) {
+        TActorTestContext testCtx(FewChunksSettings());
+        TVDiskMock vdisk(&testCtx);
+        vdisk.InitFull();
+        vdisk.ReserveChunk();
+        const TChunkIdx chunk = *vdisk.Chunks[EChunkState::RESERVED].begin();
+        const auto owner = vdisk.PDiskParams->Owner;
+        const auto round = vdisk.PDiskParams->OwnerRound;
+
+        testCtx.TestResponse<NPDisk::TEvChunkForgetResult>(
+            NActors::NewEvent<NPDisk::TEvChunkForget>(owner, round, TVector<NKikimr::TChunkIdx>{chunk, Max<TChunkIdx>()}), NKikimrProto::ERROR);
+        testCtx.TestResponse<NPDisk::TEvChunkForgetResult>(
+            NActors::NewEvent<NPDisk::TEvChunkForget>(owner, round, TVector<NKikimr::TChunkIdx>{chunk}), NKikimrProto::OK);
     }
 
     Y_UNIT_TEST(ChunkForgetRejectsCommittedChunksAndPreservesCookies) {
@@ -401,7 +442,7 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
                 vdisk.ReserveChunk();
                 const ui32 reserved = *vdisk.Chunks[EChunkState::RESERVED].begin();
                 auto sendForget = [&](TVector<ui32> chunks, auto status) {
-                    auto* ev = new NPDisk::TEvChunkForget(vdisk.PDiskParams->Owner,
+                    auto* ev = NActors::NewEvent<NPDisk::TEvChunkForget>(vdisk.PDiskParams->Owner,
                         vdisk.PDiskParams->OwnerRound, std::move(chunks));
                     UNIT_ASSERT(!ev->IsDDisk);
                     ev->IsDDisk = isDDisk;
@@ -434,9 +475,9 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
             vdisk.InitFull();
             // Both actors enter their existing error state on PDiskStop. The mock
             // does not acknowledge this control request; same-sender ordering suffices.
-            testCtx.Send(new NPDisk::TEvYardControl(NPDisk::TEvYardControl::PDiskStop, nullptr));
+            testCtx.Send(NActors::NewEvent<NPDisk::TEvYardControl>(NPDisk::TEvYardControl::PDiskStop, nullptr));
             for (const bool isDDisk : {false, true}) {
-                auto* ev = new NPDisk::TEvChunkForget(vdisk.PDiskParams->Owner,
+                auto* ev = NActors::NewEvent<NPDisk::TEvChunkForget>(vdisk.PDiskParams->Owner,
                     vdisk.PDiskParams->OwnerRound, TVector<ui32>{123});
                 ev->IsDDisk = isDDisk;
                 testCtx.Send(ev, 54321);
@@ -455,7 +496,7 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
         vdisk.InitFull();
         testCtx.SafeRunOnPDisk([](auto* p) { p->Cfg->ReadOnly = true; });
         for (const bool isDDisk : {false, true}) {
-            auto* ev = new NPDisk::TEvChunkForget(vdisk.PDiskParams->Owner,
+            auto* ev = NActors::NewEvent<NPDisk::TEvChunkForget>(vdisk.PDiskParams->Owner,
                 vdisk.PDiskParams->OwnerRound, TVector<ui32>{123});
             ev->IsDDisk = isDDisk;
             testCtx.Send(ev, 54321);
@@ -497,7 +538,7 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
             auto* request = pdisk->ReqCreator.CreateFromEv<NPDisk::TChunkForget>(ev, testCtx.Sender, 12345);
             UNIT_ASSERT(testCtx.SafeRunOnPDisk([&](auto* p) { return p->PreprocessRequest(request); }));
             const auto reinit = testCtx.TestResponse<NPDisk::TEvYardInitResult>(
-                new NPDisk::TEvYardInit(TVDiskMock::OwnerRound.fetch_add(1), vdisk.VDiskID,
+                NActors::NewEvent<NPDisk::TEvYardInit>(TVDiskMock::OwnerRound.fetch_add(1), vdisk.VDiskID,
                     testCtx.TestCtx.PDiskGuid, testCtx.Sender), NKikimrProto::OK);
             vdisk.PDiskParams = reinit->PDiskParams;
             vdisk.ReadLog();
@@ -530,7 +571,7 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
         const TChunkIdx chunk = *vdisk.Chunks[EChunkState::RESERVED].begin();
 
         testCtx.TestResponse<NPDisk::TEvChunkForgetResult>(
-            new NPDisk::TEvChunkForget(owner, staleRound, TVector<ui32>{chunk}), NKikimrProto::INVALID_ROUND);
+            NActors::NewEvent<NPDisk::TEvChunkForget>(owner, staleRound, TVector<ui32>{chunk}), NKikimrProto::INVALID_ROUND);
         testCtx.SafeRunOnPDisk([&](NPDisk::TPDisk* p) {
             const auto& state = p->ChunkState[chunk];
             UNIT_ASSERT_VALUES_EQUAL(state.CommitState, NPDisk::TChunkState::DATA_RESERVED);
@@ -538,7 +579,7 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
         });
         // The current incarnation still forgets its own reservations as usual.
         testCtx.TestResponse<NPDisk::TEvChunkForgetResult>(
-            new NPDisk::TEvChunkForget(owner, vdisk.PDiskParams->OwnerRound, TVector<ui32>{chunk}), NKikimrProto::OK);
+            NActors::NewEvent<NPDisk::TEvChunkForget>(owner, vdisk.PDiskParams->OwnerRound, TVector<ui32>{chunk}), NKikimrProto::OK);
     }
 
     Y_UNIT_TEST(ChunkForgetAndReserveReceiveOneTerminalReplyOnStop) {
@@ -582,7 +623,7 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
         }
         pdisk->Stop();
         pdisk->Stop();
-        testCtx.GetRuntime()->Send(new IEventHandle(testCtx.Sender, testCtx.Sender, new TEvents::TEvWakeup));
+        testCtx.GetRuntime()->Send(IEventHandle::Create(testCtx.Sender, testCtx.Sender, NActors::NewEvent<TEvents::TEvWakeup>()));
         std::set<ui64> replies;
         for (;;) {
             TAutoPtr<IEventHandle> handle;
@@ -688,15 +729,15 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
         const TString validTail(sectorSize, 'v');
         const TString neighbor(2 * sectorSize, 'n');
         testCtx.TestResponse<NPDisk::TEvChunkWriteRawResult>(
-            new NPDisk::TEvChunkWriteRaw(owner, round, chunk, chunkSize - sectorSize, TRope(seedTail)), NKikimrProto::OK);
+            NActors::NewEvent<NPDisk::TEvChunkWriteRaw>(owner, round, chunk, chunkSize - sectorSize, TRope(seedTail)), NKikimrProto::OK);
         testCtx.TestResponse<NPDisk::TEvChunkWriteRawResult>(
-            new NPDisk::TEvChunkWriteRaw(owner, round, chunk + 1, 0, TRope(neighbor)), NKikimrProto::OK);
+            NActors::NewEvent<NPDisk::TEvChunkWriteRaw>(owner, round, chunk + 1, 0, TRope(neighbor)), NKikimrProto::OK);
 
         ui64 cookie = 0x1234'5678'9abc'def0ULL;
         auto request = [&](ui32 offset, ui32 size, NKikimrProto::EReplyStatus status) {
             ++cookie;
             if (write) {
-                testCtx.Send(new NPDisk::TEvChunkWriteRaw(owner, round, chunk, offset,
+                testCtx.Send(NActors::NewEvent<NPDisk::TEvChunkWriteRaw>(owner, round, chunk, offset,
                     TRope(TString(size, status == NKikimrProto::OK ? 'v' : 'r'))), cookie);
                 auto reply = testCtx.GetRuntime()->GrabEdgeEventRethrow<NPDisk::TEvChunkWriteRawResult>(
                     testCtx.Sender, TDuration::Seconds(10));
@@ -707,7 +748,7 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
                     UNIT_ASSERT(!reply->Get()->ErrorReason.empty());
                 }
             } else {
-                testCtx.Send(new NPDisk::TEvChunkReadRaw(owner, round, chunk, offset, size), cookie);
+                testCtx.Send(NActors::NewEvent<NPDisk::TEvChunkReadRaw>(owner, round, chunk, offset, size), cookie);
                 auto reply = testCtx.GetRuntime()->GrabEdgeEventRethrow<NPDisk::TEvChunkReadRawResult>(
                     testCtx.Sender, TDuration::Seconds(10));
                 UNIT_ASSERT(reply);
@@ -725,7 +766,7 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
         request(chunkSize - sectorSize, sectorSize, NKikimrProto::OK);
         if (write) {
             const auto read = testCtx.TestResponse<NPDisk::TEvChunkReadRawResult>(
-                new NPDisk::TEvChunkReadRaw(owner, round, chunk, chunkSize - sectorSize, sectorSize), NKikimrProto::OK);
+                NActors::NewEvent<NPDisk::TEvChunkReadRaw>(owner, round, chunk, chunkSize - sectorSize, sectorSize), NKikimrProto::OK);
             UNIT_ASSERT_VALUES_EQUAL(read->Data.ConvertToString(), validTail);
         }
         // On a broken PDisk this first invalid write only reaches another reserved data chunk.
@@ -740,10 +781,10 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
         }
 
         const auto tailRead = testCtx.TestResponse<NPDisk::TEvChunkReadRawResult>(
-            new NPDisk::TEvChunkReadRaw(owner, round, chunk, chunkSize - sectorSize, sectorSize), NKikimrProto::OK);
+            NActors::NewEvent<NPDisk::TEvChunkReadRaw>(owner, round, chunk, chunkSize - sectorSize, sectorSize), NKikimrProto::OK);
         UNIT_ASSERT_VALUES_EQUAL(tailRead->Data.ConvertToString(), write ? validTail : seedTail);
         const auto neighborRead = testCtx.TestResponse<NPDisk::TEvChunkReadRawResult>(
-            new NPDisk::TEvChunkReadRaw(owner, round, chunk + 1, 0, 2 * sectorSize), NKikimrProto::OK);
+            NActors::NewEvent<NPDisk::TEvChunkReadRaw>(owner, round, chunk + 1, 0, 2 * sectorSize), NKikimrProto::OK);
         UNIT_ASSERT_VALUES_EQUAL(neighborRead->Data.ConvertToString(), neighbor);
     }
 
@@ -783,18 +824,18 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
             gate->Entered.Signal();
             gate->Resume.WaitI();
         });
-        testCtx.Send(new NPDisk::TEvChunkReadRaw(owner, ownerRound,
+        testCtx.Send(NActors::NewEvent<NPDisk::TEvChunkReadRaw>(owner, ownerRound,
             write ? chunks.front() : chunk, 0, 4096));
         UNIT_ASSERT_C(gate->Entered.WaitT(TDuration::Seconds(10)), "raw read did not reach the device");
         if (write) {
             for (ui32 offset : {0, 4096}) {
-                testCtx.Send(new NPDisk::TEvChunkWriteRaw(owner, ownerRound, chunk, offset,
+                testCtx.Send(NActors::NewEvent<NPDisk::TEvChunkWriteRaw>(owner, ownerRound, chunk, offset,
                     TRope(PrepareData(4096))));
             }
         }
 
         testCtx.TestResponse<NPDisk::TEvChunkForgetResult>(
-            new NPDisk::TEvChunkForget(owner, ownerRound, TVector<ui32>{chunk}), NKikimrProto::OK);
+            NActors::NewEvent<NPDisk::TEvChunkForget>(owner, ownerRound, TVector<ui32>{chunk}), NKikimrProto::OK);
         testCtx.SafeRunOnPDisk([&](NPDisk::TPDisk* p) {
             const auto& state = p->ChunkState[chunk];
             UNIT_ASSERT_VALUES_EQUAL(state.OwnerId, owner);
@@ -804,7 +845,7 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
             UNIT_ASSERT_VALUES_EQUAL(p->OwnerData[owner].InFlight->ChunkWrites.load(), write ? 2 : 0);
         });
         testCtx.TestResponse<NPDisk::TEvChunkReserveResult>(
-            new NPDisk::TEvChunkReserve(owner, ownerRound, 1), NKikimrProto::OUT_OF_SPACE);
+            NActors::NewEvent<NPDisk::TEvChunkReserve>(owner, ownerRound, 1), NKikimrProto::OUT_OF_SPACE);
 
         if (failRead) {
             testCtx.TestCtx.SectorMap->ReadIoErrorEveryNthRequests = 1;
@@ -831,7 +872,7 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
         }
         UNIT_ASSERT_VALUES_EQUAL(pdisk->ChunkState[chunk].OperationsInProgress.load(), 0);
         testCtx.TestResponse<NPDisk::TEvChunkReserveResult>(
-            new NPDisk::TEvChunkReserve(owner, ownerRound, 1), NKikimrProto::OK);
+            NActors::NewEvent<NPDisk::TEvChunkReserve>(owner, ownerRound, 1), NKikimrProto::OK);
     }
 
     Y_UNIT_TEST(ChunkForgetWaitsForRawReads) {
@@ -868,11 +909,11 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
             gate->Entered.Signal();
             gate->Resume.WaitI();
         });
-        testCtx.Send(new NPDisk::TEvChunkReadRaw(owner, vdisk.PDiskParams->OwnerRound, chunk, 0, 4096));
+        testCtx.Send(NActors::NewEvent<NPDisk::TEvChunkReadRaw>(owner, vdisk.PDiskParams->OwnerRound, chunk, 0, 4096));
         UNIT_ASSERT_C(gate->Entered.WaitT(TDuration::Seconds(10)), "raw read did not reach the device");
 
         const ui64 newRound = TVDiskMock::OwnerRound.fetch_add(1);
-        testCtx.Send(new NPDisk::TEvYardInit(newRound, vdisk.VDiskID, testCtx.TestCtx.PDiskGuid, testCtx.Sender));
+        testCtx.Send(NActors::NewEvent<NPDisk::TEvYardInit>(newRound, vdisk.VDiskID, testCtx.TestCtx.PDiskGuid, testCtx.Sender));
         const auto deadline = TMonotonic::Now() + TDuration::Seconds(10);
         while (!testCtx.SafeRunOnPDisk([&](NPDisk::TPDisk* p) { return p->OwnerData[owner].OwnerRound == newRound; })) {
             UNIT_ASSERT_C(TMonotonic::Now() < deadline, "YardInit did not start");
@@ -921,7 +962,7 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
         });
 
         const auto reinit = testCtx.TestResponse<NPDisk::TEvYardInitResult>(
-            new NPDisk::TEvYardInit(TVDiskMock::OwnerRound.fetch_add(1), vdisk.VDiskID,
+            NActors::NewEvent<NPDisk::TEvYardInit>(TVDiskMock::OwnerRound.fetch_add(1), vdisk.VDiskID,
                 testCtx.TestCtx.PDiskGuid, testCtx.Sender), NKikimrProto::OK);
         UNIT_ASSERT_VALUES_EQUAL(reinit->OwnedChunks.size(), 0);
 
@@ -974,20 +1015,20 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
         const TString writeData = PrepareData(4096);
         for (const ui32 chunk : chunks) {
             testCtx.TestResponse<NPDisk::TEvChunkWriteResult>(
-                    new NPDisk::TEvChunkWrite(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound,
+                    NActors::NewEvent<NPDisk::TEvChunkWrite>(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound,
                         chunk, 0, new NPDisk::TEvChunkWrite::TAlignedParts(TString(writeData)), nullptr, false, 0),
                     NKikimrProto::OK);
         }
         {
             const auto readRes = testCtx.TestResponse<NPDisk::TEvChunkReadResult>(
-                    new NPDisk::TEvChunkRead(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound,
+                    NActors::NewEvent<NPDisk::TEvChunkRead>(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound,
                         chunks.front(), 0, writeData.size(), 0, nullptr),
                     NKikimrProto::OK);
             UNIT_ASSERT_VALUES_EQUAL(readRes->Data.ToString(), writeData);
         }
 
         testCtx.TestResponse<NPDisk::TEvChunkForgetResult>(
-                new NPDisk::TEvChunkForget(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound,
+                NActors::NewEvent<NPDisk::TEvChunkForget>(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound,
                     TVector<ui32>(chunks)),
                 NKikimrProto::OK);
 
@@ -1004,7 +1045,7 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
         // still validates: the data must read back as a gap rather than as its old contents.
         for (const ui32 chunk : reused) {
             const auto readRes = testCtx.TestResponse<NPDisk::TEvChunkReadResult>(
-                    new NPDisk::TEvChunkRead(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound,
+                    NActors::NewEvent<NPDisk::TEvChunkRead>(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound,
                         chunk, 0, writeData.size(), 0, nullptr),
                     std::nullopt);
             if (readRes->Status == NKikimrProto::OK) {
@@ -1054,16 +1095,16 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
         };
         auto preformattedWrite = [&](TChunkIdx chunkIdx, ui32 writeOffset, ui64 firstSectorNonce, TRcBuf buf) {
             const size_t size = buf.size();
-            NPDisk::TEvChunkWrite *ev = new NPDisk::TEvChunkWrite(owner, ownerRound, chunkIdx, writeOffset,
+            NPDisk::TEvChunkWrite *ev = NActors::NewEvent<NPDisk::TEvChunkWrite>(owner, ownerRound, chunkIdx, writeOffset,
                 new NPDisk::TEvChunkWrite::TRopeAlignedParts(TRope(std::move(buf)), size), nullptr, false, 0);
             ev->PreformattedSectors = true;
             ev->FirstSectorNonce = firstSectorNonce;
             return ev;
         };
         auto rawRead = [&](TChunkIdx chunkIdx, ui64 chunkNonce) {
-            NPDisk::TEvChunkRead *ev = new NPDisk::TEvChunkRead(owner, ownerRound, chunkIdx, offset, payload.size(), 0, nullptr);
+            NPDisk::TEvChunkRead *ev = NActors::NewEvent<NPDisk::TEvChunkRead>(owner, ownerRound, chunkIdx, offset, payload.size(), 0, nullptr);
             ev->RawSectors = true;
-            THolder<NPDisk::TEvChunkReadResult> res = testCtx.TestResponse<NPDisk::TEvChunkReadResult>(ev, NKikimrProto::OK);
+            auto res = testCtx.TestResponse<NPDisk::TEvChunkReadResult>(ev, NKikimrProto::OK);
             UNIT_ASSERT(res->RawSectors);
             UNIT_ASSERT_VALUES_EQUAL(res->ChunkNonce, chunkNonce);
             UNIT_ASSERT_VALUES_EQUAL(res->Offset, firstSector * sectorSize);
@@ -1104,8 +1145,8 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
         checkReadTraffic(beforeRaw);
         const auto beforeOrdinary = readTraffic();
         {
-            const THolder<NPDisk::TEvChunkReadResult> res = testCtx.TestResponse<NPDisk::TEvChunkReadResult>(
-                new NPDisk::TEvChunkRead(owner, ownerRound, sealedChunk, offset + 123, payload.size() - 173, 0,
+            const auto res = testCtx.TestResponse<NPDisk::TEvChunkReadResult>(
+                NActors::NewEvent<NPDisk::TEvChunkRead>(owner, ownerRound, sealedChunk, offset + 123, payload.size() - 173, 0,
                     nullptr),
                 NKikimrProto::OK);
             UNIT_ASSERT(res->Data.IsReadable());
@@ -1117,7 +1158,7 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
 
         // written by PDisk: byte for byte what the owner would have sealed, and it opens to the payload
         testCtx.TestResponse<NPDisk::TEvChunkWriteResult>(
-            new NPDisk::TEvChunkWrite(owner, ownerRound, pdiskChunk, offset,
+            NActors::NewEvent<NPDisk::TEvChunkWrite>(owner, ownerRound, pdiskChunk, offset,
                 new NPDisk::TEvChunkWrite::TAlignedParts(TString(payload)), nullptr, false, 0),
             NKikimrProto::OK);
         TString raw = rawRead(pdiskChunk, pdiskNonce);
@@ -1172,24 +1213,24 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
                     sealer.Seal(reinterpret_cast<ui8*>(buf.GetDataMut()) + (ui64)i * sectorSize,
                         payload.data() + (ui64)i * payloadSize, payloadSize, firstSector + i);
                 }
-                ev = new NPDisk::TEvChunkWrite(owner, ownerRound, chunkIdx, firstSector * payloadSize,
+                ev = NActors::NewEvent<NPDisk::TEvChunkWrite>(owner, ownerRound, chunkIdx, firstSector * payloadSize,
                     new NPDisk::TEvChunkWrite::TRopeAlignedParts(TRope(std::move(buf)), sectors * sectorSize),
                     reinterpret_cast<void*>(w + 1), false, 0);
                 ev->PreformattedSectors = true;
                 ev->FirstSectorNonce = chunkNonce + firstSector;
             } else {
-                ev = new NPDisk::TEvChunkWrite(owner, ownerRound, chunkIdx, firstSector * payloadSize,
+                ev = NActors::NewEvent<NPDisk::TEvChunkWrite>(owner, ownerRound, chunkIdx, firstSector * payloadSize,
                     new NPDisk::TEvChunkWrite::TAlignedParts(TString(payload)), reinterpret_cast<void*>(w + 1), false, 0);
             }
             testCtx.Send(ev);
         }
-        testCtx.Send(new NPDisk::TEvYardControl(NPDisk::TEvYardControl::PDiskStop, nullptr));
+        testCtx.Send(NActors::NewEvent<NPDisk::TEvYardControl>(NPDisk::TEvYardControl::PDiskStop, nullptr));
 
         // one answer per write, whatever its status; a missing one would hang here, a second one would repeat a cookie
         // (where exactly the stop falls is up to timing; WritePiecesAccounting covers the cases one by one)
         TSet<ui64> answered;
         while (answered.size() < writes) {
-            const THolder<NPDisk::TEvChunkWriteResult> res = testCtx.Recv<NPDisk::TEvChunkWriteResult>();
+            const auto res = testCtx.Recv<NPDisk::TEvChunkWriteResult>();
             const ui64 cookie = reinterpret_cast<ui64>(res->Cookie);
             UNIT_ASSERT_C(cookie >= 1 && cookie <= writes, cookie);
             UNIT_ASSERT_C(answered.insert(cookie).second, "write# " << cookie << " answered twice");
@@ -1217,8 +1258,8 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
             ev.PreformattedSectors = preformatted;
             TWrite res;
             res.Write = new NPDisk::TChunkWrite(ev, testCtx.Sender, NPDisk::TReqId(NPDisk::TReqId::Test0, cookie), {});
-            res.Write->Completion = MakeHolder<NPDisk::TCompletionChunkWrite>(testCtx.Sender,
-                new NPDisk::TEvChunkWriteResult(NKikimrProto::OK, 1, reinterpret_cast<void*>(cookie), 0, TString()),
+            res.Write->Completion = std::make_unique<NPDisk::TCompletionChunkWrite>(testCtx.Sender,
+                NActors::MakeEventUnique<NPDisk::TEvChunkWriteResult>(NKikimrProto::OK, 1, reinterpret_cast<void*>(cookie), 0, TString()),
                 nullptr, 0, HPNow(), 4096, 0, [] {}, NPDisk::TReqId(), NWilson::TSpan());
             if (preformatted) {
                 res.Write->PreformattedPieceCount = pieces;
@@ -1273,7 +1314,7 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
             {1, NKikimrProto::CORRUPTED}, {3, NKikimrProto::CORRUPTED}, {4, NKikimrProto::CORRUPTED},
             {5, NKikimrProto::OK}, {6, NKikimrProto::CORRUPTED}};
         for (const auto& [cookie, status] : expected) {
-            const THolder<NPDisk::TEvChunkWriteResult> res = testCtx.Recv<NPDisk::TEvChunkWriteResult>();
+            const auto res = testCtx.Recv<NPDisk::TEvChunkWriteResult>();
             UNIT_ASSERT_VALUES_EQUAL(reinterpret_cast<ui64>(res->Cookie), cookie);
             UNIT_ASSERT_VALUES_EQUAL_C(res->Status, status, cookie);
         }
@@ -1288,7 +1329,7 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
             const auto owner = vdisk.PDiskParams->Owner;
             auto lock = [&](ui32 count) {
                 return testCtx.TestResponse<NPDisk::TEvChunkLockResult>(
-                    new NPDisk::TEvChunkLock(NPDisk::TEvChunkLock::PERSONAL_QUOTA, owner, count,
+                    NActors::NewEvent<NPDisk::TEvChunkLock>(NPDisk::TEvChunkLock::PERSONAL_QUOTA, owner, count,
                         NKikimrBlobStorage::TPDiskSpaceColor::GREEN), NKikimrProto::OK);
             };
             const auto first = lock(1);
@@ -1301,7 +1342,7 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
                 UNIT_ASSERT_VALUES_EQUAL(res->AvailableChunksCount, free);
             }
             const auto unlocked = testCtx.TestResponse<NPDisk::TEvChunkUnlockResult>(
-                new NPDisk::TEvChunkUnlock(NPDisk::TEvChunkLock::PERSONAL_QUOTA, owner), NKikimrProto::OK);
+                NActors::NewEvent<NPDisk::TEvChunkUnlock>(NPDisk::TEvChunkLock::PERSONAL_QUOTA, owner), NKikimrProto::OK);
             UNIT_ASSERT_VALUES_EQUAL(unlocked->UnlockedChunks, 1);
         }
     }
@@ -1362,7 +1403,7 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
         UNIT_ASSERT_C(readFailed.WaitT(TDuration::Seconds(10)), "the earlier read did not fail");
         map->ReadIoErrorEveryNthRequests = 0;
 
-        auto* ev = new TEvChunkWrite(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound, chunk, 0,
+        auto* ev = NActors::NewEvent<TEvChunkWrite>(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound, chunk, 0,
             new TEvChunkWrite::TRopeAlignedParts(TRope(sealed), sectorSize), nullptr, false, 0);
         ev->PreformattedSectors = true;
         ev->FirstSectorNonce = nonce;
@@ -1426,8 +1467,8 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
                 NPDisk::TUringRouterTestPeer::SetHooks(instance, std::move(hooks));
             });
         });
-        auto init = ctx.TestResponse<NPDisk::TEvYardInitResult>(new NPDisk::TEvYardInit(
-            2, TVDiskID(0, 1, 0, 0, 0), ctx.TestCtx.PDiskGuid, {}, {}, 1, 0, true), NKikimrProto::OK);
+        auto init = ctx.TestResponse<NPDisk::TEvYardInitResult>(NActors::NewEvent<NPDisk::TEvYardInit>(
+            2, TVDiskID(0, 1, 0, 0, 0), ctx.TestCtx.PDiskGuid, NActors::TActorId{}, NActors::TActorId{}, 1, 0, true), NKikimrProto::OK);
         UNIT_ASSERT(init->UringRouter);
         router = std::dynamic_pointer_cast<NPDisk::TUringRouter>(init->UringRouter);
         UNIT_ASSERT(router);
@@ -1479,18 +1520,18 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
             settings.ChunkSize = 16 << 20;
             settings.DiskSize = ui64{16} << 30;
             TActorTestContext ctx(settings);
-            auto first = ctx.TestResponse<NPDisk::TEvYardInitResult>(new NPDisk::TEvYardInit(
-                2, TVDiskID(0, 1, 0, 0, 0), ctx.TestCtx.PDiskGuid, {}, {}, 1, 0,
+            auto first = ctx.TestResponse<NPDisk::TEvYardInitResult>(NActors::NewEvent<NPDisk::TEvYardInit>(
+                2, TVDiskID(0, 1, 0, 0, 0), ctx.TestCtx.PDiskGuid, NActors::TActorId{}, NActors::TActorId{}, 1, 0,
                 true, 10, firstMode), NKikimrProto::OK);
             UNIT_ASSERT(first->UringRouter);
             UNIT_ASSERT_VALUES_EQUAL(first->UringRouter->GetConfig().DevNullMode, firstMode);
 
-            auto rejected = ctx.TestResponse<NPDisk::TEvYardInitResult>(new NPDisk::TEvYardInit(
-                3, TVDiskID(1, 1, 0, 0, 0), ctx.TestCtx.PDiskGuid, {}, {}, 2, 0,
+            auto rejected = ctx.TestResponse<NPDisk::TEvYardInitResult>(NActors::NewEvent<NPDisk::TEvYardInit>(
+                3, TVDiskID(1, 1, 0, 0, 0), ctx.TestCtx.PDiskGuid, NActors::TActorId{}, NActors::TActorId{}, 2, 0,
                 true, 10, !firstMode), NKikimrProto::ERROR);
             UNIT_ASSERT(rejected->ErrorReason.find("DevNullMode conflicts") != TString::npos);
-            auto second = ctx.TestResponse<NPDisk::TEvYardInitResult>(new NPDisk::TEvYardInit(
-                3, TVDiskID(1, 1, 0, 0, 0), ctx.TestCtx.PDiskGuid, {}, {}, 2, 0,
+            auto second = ctx.TestResponse<NPDisk::TEvYardInitResult>(NActors::NewEvent<NPDisk::TEvYardInit>(
+                3, TVDiskID(1, 1, 0, 0, 0), ctx.TestCtx.PDiskGuid, NActors::TActorId{}, NActors::TActorId{}, 2, 0,
                 true, 10, firstMode), NKikimrProto::OK);
             UNIT_ASSERT(second->UringRouter);
             UNIT_ASSERT_VALUES_EQUAL(second->UringRouter->GetConfig().DevNullMode, firstMode);
@@ -1508,15 +1549,15 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
         settings.DiskSize = ui64{16} << 30;
         TActorTestContext ctx(settings);
         const TVDiskID firstDisk(0, 1, 0, 0, 0);
-        ctx.TestResponse<NPDisk::TEvYardInitResult>(new NPDisk::TEvYardInit(
-            2, firstDisk, ctx.TestCtx.PDiskGuid, {}, {}, 1, 0,
+        ctx.TestResponse<NPDisk::TEvYardInitResult>(NActors::NewEvent<NPDisk::TEvYardInit>(
+            2, firstDisk, ctx.TestCtx.PDiskGuid, NActors::TActorId{}, NActors::TActorId{}, 1, 0,
             false), NKikimrProto::OK);
-        auto stale = ctx.TestResponse<NPDisk::TEvYardInitResult>(new NPDisk::TEvYardInit(
-            2, firstDisk, ctx.TestCtx.PDiskGuid, {}, {}, 1, 0,
+        auto stale = ctx.TestResponse<NPDisk::TEvYardInitResult>(NActors::NewEvent<NPDisk::TEvYardInit>(
+            2, firstDisk, ctx.TestCtx.PDiskGuid, NActors::TActorId{}, NActors::TActorId{}, 1, 0,
             true, 10, true), NKikimrProto::ERROR);
         UNIT_ASSERT(stale->ErrorReason.find("OwnerRound") != TString::npos);
-        auto normal = ctx.TestResponse<NPDisk::TEvYardInitResult>(new NPDisk::TEvYardInit(
-            3, TVDiskID(1, 1, 0, 0, 0), ctx.TestCtx.PDiskGuid, {}, {}, 2, 0,
+        auto normal = ctx.TestResponse<NPDisk::TEvYardInitResult>(NActors::NewEvent<NPDisk::TEvYardInit>(
+            3, TVDiskID(1, 1, 0, 0, 0), ctx.TestCtx.PDiskGuid, NActors::TActorId{}, NActors::TActorId{}, 2, 0,
             true, 10, false), NKikimrProto::OK);
         UNIT_ASSERT(normal->UringRouter);
         UNIT_ASSERT(!normal->UringRouter->GetConfig().DevNullMode);
@@ -1533,17 +1574,17 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
         settings.DiskSize = ui64{16} << 30;
         TActorTestContext ctx(settings);
         const TVDiskID knownDisk(0, 1, 0, 0, 0);
-        ctx.TestResponse<NPDisk::TEvYardInitResult>(new NPDisk::TEvYardInit(
-            2, knownDisk, ctx.TestCtx.PDiskGuid, {}, {}, 1, 0,
+        ctx.TestResponse<NPDisk::TEvYardInitResult>(NActors::NewEvent<NPDisk::TEvYardInit>(
+            2, knownDisk, ctx.TestCtx.PDiskGuid, NActors::TActorId{}, NActors::TActorId{}, 1, 0,
             false), NKikimrProto::OK);
         ctx.SafeRunOnPDisk([](auto* pdisk) { pdisk->Cfg->ReadOnly = true; });
-        auto rejected = ctx.TestResponse<NPDisk::TEvYardInitResult>(new NPDisk::TEvYardInit(
-            3, TVDiskID(1, 1, 0, 0, 0), ctx.TestCtx.PDiskGuid, {}, {}, 2, 0,
+        auto rejected = ctx.TestResponse<NPDisk::TEvYardInitResult>(NActors::NewEvent<NPDisk::TEvYardInit>(
+            3, TVDiskID(1, 1, 0, 0, 0), ctx.TestCtx.PDiskGuid, NActors::TActorId{}, NActors::TActorId{}, 2, 0,
             true, 10, true), NKikimrProto::CORRUPTED);
         UNIT_ASSERT(rejected->ErrorReason.find("ReadOnly") != TString::npos);
         ctx.SafeRunOnPDisk([](auto* pdisk) { pdisk->Cfg->ReadOnly = false; });
-        auto normal = ctx.TestResponse<NPDisk::TEvYardInitResult>(new NPDisk::TEvYardInit(
-            3, knownDisk, ctx.TestCtx.PDiskGuid, {}, {}, 1, 0,
+        auto normal = ctx.TestResponse<NPDisk::TEvYardInitResult>(NActors::NewEvent<NPDisk::TEvYardInit>(
+            3, knownDisk, ctx.TestCtx.PDiskGuid, NActors::TActorId{}, NActors::TActorId{}, 1, 0,
             true, 10, false), NKikimrProto::OK);
         UNIT_ASSERT(normal->UringRouter);
         UNIT_ASSERT(!normal->UringRouter->GetConfig().DevNullMode);
@@ -1556,16 +1597,16 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
         settings.ChunkSize = 16 << 20;
         settings.DiskSize = ui64{16} << 30;
         TActorTestContext ctx(settings);
-        auto unavailable = ctx.TestResponse<NPDisk::TEvYardInitResult>(new NPDisk::TEvYardInit(
-            2, TVDiskID(0, 1, 0, 0, 0), ctx.TestCtx.PDiskGuid, {}, {}, 1, 0,
+        auto unavailable = ctx.TestResponse<NPDisk::TEvYardInitResult>(NActors::NewEvent<NPDisk::TEvYardInit>(
+            2, TVDiskID(0, 1, 0, 0, 0), ctx.TestCtx.PDiskGuid, NActors::TActorId{}, NActors::TActorId{}, 1, 0,
             true, 10, true), NKikimrProto::ERROR);
         UNIT_ASSERT(unavailable->ErrorReason.find("requires an available shared io_uring router") != TString::npos);
-        auto incompatible = ctx.TestResponse<NPDisk::TEvYardInitResult>(new NPDisk::TEvYardInit(
-            2, TVDiskID(0, 1, 0, 0, 0), ctx.TestCtx.PDiskGuid, {}, {}, 1, 0,
+        auto incompatible = ctx.TestResponse<NPDisk::TEvYardInitResult>(NActors::NewEvent<NPDisk::TEvYardInit>(
+            2, TVDiskID(0, 1, 0, 0, 0), ctx.TestCtx.PDiskGuid, NActors::TActorId{}, NActors::TActorId{}, 1, 0,
             false, 10, true), NKikimrProto::ERROR);
         UNIT_ASSERT(incompatible->ErrorReason.find("ForcePDiskFallback") != TString::npos);
-        auto normal = ctx.TestResponse<NPDisk::TEvYardInitResult>(new NPDisk::TEvYardInit(
-            2, TVDiskID(0, 1, 0, 0, 0), ctx.TestCtx.PDiskGuid, {}, {}, 1, 0,
+        auto normal = ctx.TestResponse<NPDisk::TEvYardInitResult>(NActors::NewEvent<NPDisk::TEvYardInit>(
+            2, TVDiskID(0, 1, 0, 0, 0), ctx.TestCtx.PDiskGuid, NActors::TActorId{}, NActors::TActorId{}, 1, 0,
             true, 10, false), NKikimrProto::OK);
         UNIT_ASSERT(!normal->UringRouter);
     }
@@ -1588,8 +1629,8 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
                 NPDisk::TUringRouterTestPeer::SetHooks(instance, std::move(hooks));
             });
         });
-        auto init = ctx.TestResponse<NPDisk::TEvYardInitResult>(new NPDisk::TEvYardInit(
-            2, TVDiskID(0, 1, 0, 0, 0), ctx.TestCtx.PDiskGuid, {}, {}, 1, 0, true), NKikimrProto::OK);
+        auto init = ctx.TestResponse<NPDisk::TEvYardInitResult>(NActors::NewEvent<NPDisk::TEvYardInit>(
+            2, TVDiskID(0, 1, 0, 0, 0), ctx.TestCtx.PDiskGuid, NActors::TActorId{}, NActors::TActorId{}, 1, 0, true), NKikimrProto::OK);
         auto router = std::dynamic_pointer_cast<NPDisk::TUringRouter>(init->UringRouter);
         UNIT_ASSERT(router);
 
@@ -1616,8 +1657,8 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
         settings.ChunkSize = 16 << 20;
         settings.DiskSize = ui64{16} << 30;
         TActorTestContext ctx(settings);
-        auto init = ctx.TestResponse<NPDisk::TEvYardInitResult>(new NPDisk::TEvYardInit(
-            2, TVDiskID(0, 1, 0, 0, 0), ctx.TestCtx.PDiskGuid, {}, {}, 1, 0, true), NKikimrProto::OK);
+        auto init = ctx.TestResponse<NPDisk::TEvYardInitResult>(NActors::NewEvent<NPDisk::TEvYardInit>(
+            2, TVDiskID(0, 1, 0, 0, 0), ctx.TestCtx.PDiskGuid, NActors::TActorId{}, NActors::TActorId{}, 1, 0, true), NKikimrProto::OK);
         auto router = std::dynamic_pointer_cast<NPDisk::TUringRouter>(init->UringRouter);
         UNIT_ASSERT(router);
 
@@ -1753,41 +1794,41 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
 
         const TVDiskID vDiskID(0, 1, 0, 0, 0);
         testCtx.TestResponse<NPDisk::TEvYardInitResult>(
-                new NPDisk::TEvYardInit(1, vDiskID, testCtx.TestCtx.PDiskGuid),
+                NActors::NewEvent<NPDisk::TEvYardInit>(1, vDiskID, testCtx.TestCtx.PDiskGuid),
                 NKikimrProto::CORRUPTED);
         testCtx.TestResponse<NPDisk::TEvCheckSpaceResult>(
-                new NPDisk::TEvCheckSpace(1, 1),
+                NActors::NewEvent<NPDisk::TEvCheckSpace>(1, 1),
                 NKikimrProto::CORRUPTED);
         testCtx.TestResponse<NPDisk::TEvLogResult>(
-                new NPDisk::TEvLog(1, 1, 0, TRcBuf(TString()), TLsnSeg(1, 1), nullptr),
+                NActors::NewEvent<NPDisk::TEvLog>(1, 1, 0, TRcBuf(TString()), TLsnSeg(1, 1), nullptr),
                 NKikimrProto::CORRUPTED);
         testCtx.TestResponse<NPDisk::TEvReadLogResult>(
-                new NPDisk::TEvReadLog(1, 1, NPDisk::TLogPosition{0, 0}),
+                NActors::NewEvent<NPDisk::TEvReadLog>(1, 1, NPDisk::TLogPosition{0, 0}),
                 NKikimrProto::CORRUPTED);
 
         testCtx.TestResponse<NPDisk::TEvChunkWriteResult>(
-                new NPDisk::TEvChunkWrite(1, 1, 1, 0, nullptr, nullptr, false, 1),
+                NActors::NewEvent<NPDisk::TEvChunkWrite>(1, 1, 1, 0, nullptr, nullptr, false, 1),
                 NKikimrProto::CORRUPTED);
         testCtx.TestResponse<NPDisk::TEvChunkReadResult>(
-                new NPDisk::TEvChunkRead(1, 1, 17, 0, 4096, 1, nullptr),
+                NActors::NewEvent<NPDisk::TEvChunkRead>(1, 1, 17, 0, 4096, 1, nullptr),
                 NKikimrProto::CORRUPTED);
         testCtx.TestResponse<NPDisk::TEvHarakiriResult>(
-                new NPDisk::TEvHarakiri(1, 1),
+                NActors::NewEvent<NPDisk::TEvHarakiri>(1, 1),
                 NKikimrProto::CORRUPTED);
         testCtx.TestResponse<NPDisk::TEvSlayResult>(
-                new NPDisk::TEvSlay(vDiskID, 1, 1, 1),
+                NActors::NewEvent<NPDisk::TEvSlay>(vDiskID, 1, 1, 1),
                 NKikimrProto::CORRUPTED);
         testCtx.TestResponse<NPDisk::TEvChunkReserveResult>(
-                new NPDisk::TEvChunkReserve(1, 1, 3),
+                NActors::NewEvent<NPDisk::TEvChunkReserve>(1, 1, 3),
                 NKikimrProto::CORRUPTED);
         testCtx.TestResponse<NPDisk::TEvYardControlResult>(
-                new NPDisk::TEvYardControl(NPDisk::TEvYardControl::ActionPause, nullptr),
+                NActors::NewEvent<NPDisk::TEvYardControl>(NPDisk::TEvYardControl::ActionPause, nullptr),
                 NKikimrProto::CORRUPTED);
         testCtx.TestResponse<NPDisk::TEvYardResizeResult>(
-                new NPDisk::TEvYardResize(1, 1, 1),
+                NActors::NewEvent<NPDisk::TEvYardResize>(1, 1, 1),
                 NKikimrProto::CORRUPTED);
         testCtx.TestResponse<NPDisk::TEvChangeExpectedSlotCountResult>(
-                new NPDisk::TEvChangeExpectedSlotCount(1, 1u),
+                NActors::NewEvent<NPDisk::TEvChangeExpectedSlotCount>(1, 1u),
                 NKikimrProto::CORRUPTED);
 
         testCtx.Send(new NActors::TEvents::TEvPoisonPill());
@@ -1802,19 +1843,19 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
 
             const TVDiskID vDiskID(0, 1, 0, 0, 0);
             testCtx.TestResponse<NPDisk::TEvYardInitResult>(
-                    new NPDisk::TEvYardInit(2, vDiskID, testCtx.TestCtx.PDiskGuid),
+                    NActors::NewEvent<NPDisk::TEvYardInit>(2, vDiskID, testCtx.TestCtx.PDiskGuid),
                     NKikimrProto::OK);
             testCtx.TestResponse<NPDisk::TEvYardControlResult>(
-                    new NPDisk::TEvYardControl(NPDisk::TEvYardControl::PDiskStop, nullptr),
+                    NActors::NewEvent<NPDisk::TEvYardControl>(NPDisk::TEvYardControl::PDiskStop, nullptr),
                     NKikimrProto::OK);
             testCtx.TestResponse<NPDisk::TEvYardInitResult>(
-                    new NPDisk::TEvYardInit(3, vDiskID, testCtx.TestCtx.PDiskGuid),
+                    NActors::NewEvent<NPDisk::TEvYardInit>(3, vDiskID, testCtx.TestCtx.PDiskGuid),
                     NKikimrProto::CORRUPTED);
             testCtx.TestResponse<NPDisk::TEvYardControlResult>(
-                    new NPDisk::TEvYardControl(NPDisk::TEvYardControl::PDiskStart, reinterpret_cast<void*>(&testCtx.MainKey)),
+                    NActors::NewEvent<NPDisk::TEvYardControl>(NPDisk::TEvYardControl::PDiskStart, reinterpret_cast<void*>(&testCtx.MainKey)),
                     NKikimrProto::OK);
             testCtx.TestResponse<NPDisk::TEvYardInitResult>(
-                    new NPDisk::TEvYardInit(3, vDiskID, testCtx.TestCtx.PDiskGuid),
+                    NActors::NewEvent<NPDisk::TEvYardInit>(3, vDiskID, testCtx.TestCtx.PDiskGuid),
                     NKikimrProto::OK);
 
             testCtx.Send(new NActors::TEvents::TEvPoisonPill());
@@ -1835,11 +1876,11 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
                 });
             });
 
-            testCtx.Send(new NPDisk::TEvDeviceError("test"));
+            testCtx.Send(NActors::NewEvent<NPDisk::TEvDeviceError>("test"));
 
             // This doesn't stop the PDisk, it will be stopped by TEvDeviceError some time in the future
             testCtx.TestResponse<NPDisk::TEvYardControlResult>(
-                    new NPDisk::TEvYardControl(NPDisk::TEvYardControl::PDiskStop, nullptr),
+                    NActors::NewEvent<NPDisk::TEvYardControl>(NPDisk::TEvYardControl::PDiskStop, nullptr),
                     NKikimrProto::CORRUPTED);
 
             testCtx.GetRuntime()->WaitFor("Block device stop", [&] {
@@ -1861,7 +1902,7 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
             TActorTestContext testCtx(settings);
 
             testCtx.TestResponse<NPDisk::TEvYardControlResult>(
-                    new NPDisk::TEvYardControl(NPDisk::TEvYardControl::PDiskStop, nullptr),
+                    NActors::NewEvent<NPDisk::TEvYardControl>(NPDisk::TEvYardControl::PDiskStop, nullptr),
                     NKikimrProto::OK);
 
             testCtx.Send(new NActors::TEvents::TEvPoisonPill());
@@ -1890,11 +1931,11 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
             const TVDiskID vDiskID(0, 1, 0, 0, 0);
             for (ui32 i = 2; i < 2000; ++i) {
                 const auto evInitRes = testCtx.TestResponse<NPDisk::TEvYardInitResult>(
-                        new NPDisk::TEvYardInit(i, vDiskID, testCtx.TestCtx.PDiskGuid),
+                        NActors::NewEvent<NPDisk::TEvYardInit>(i, vDiskID, testCtx.TestCtx.PDiskGuid),
                         NKikimrProto::OK);
 
                 testCtx.TestResponse<NPDisk::TEvSlayResult>(
-                        new NPDisk::TEvSlay(vDiskID, evInitRes->PDiskParams->OwnerRound + 1, 0, 0),
+                        NActors::NewEvent<NPDisk::TEvSlay>(vDiskID, evInitRes->PDiskParams->OwnerRound + 1, 0, 0),
                         NKikimrProto::OK);
             }
         }
@@ -1911,17 +1952,17 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
             ui32 i = 2;
             const TVDiskID vDiskID_stable(0, 1, 0, 0, 0);
             testCtx.TestResponse<NPDisk::TEvYardInitResult>(
-                    new NPDisk::TEvYardInit(i++, vDiskID_stable, testCtx.TestCtx.PDiskGuid),
+                    NActors::NewEvent<NPDisk::TEvYardInit>(i++, vDiskID_stable, testCtx.TestCtx.PDiskGuid),
                     NKikimrProto::OK);
 
             const TVDiskID vDiskID(1, 1, 0, 0, 0);
             for (; i < 2000; ++i) {
                 const auto evInitRes = testCtx.TestResponse<NPDisk::TEvYardInitResult>(
-                        new NPDisk::TEvYardInit(i, vDiskID, testCtx.TestCtx.PDiskGuid),
+                        NActors::NewEvent<NPDisk::TEvYardInit>(i, vDiskID, testCtx.TestCtx.PDiskGuid),
                         NKikimrProto::OK);
 
                 testCtx.TestResponse<NPDisk::TEvSlayResult>(
-                        new NPDisk::TEvSlay(vDiskID, evInitRes->PDiskParams->OwnerRound + 1, 0, 0),
+                        NActors::NewEvent<NPDisk::TEvSlay>(vDiskID, evInitRes->PDiskParams->OwnerRound + 1, 0, 0),
                         NKikimrProto::OK);
             }
         }
@@ -1940,7 +1981,7 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
             for (int i = 2; i < 2000; ++i) {
                 const TVDiskID vDiskID(i, 1, 0, 0, 0);
                 if (badIdsCount == 0) {
-                    testCtx.Send(new NPDisk::TEvYardInit(i, vDiskID, testCtx.TestCtx.PDiskGuid));
+                    testCtx.Send(NActors::NewEvent<NPDisk::TEvYardInit>(i, vDiskID, testCtx.TestCtx.PDiskGuid));
                     const auto evInitRes = testCtx.Recv<NPDisk::TEvYardInitResult>();
                     if (evInitRes->Status == NKikimrProto::OK) {
                         goodIds.push_back({vDiskID, evInitRes->PDiskParams->OwnerRound});
@@ -1949,7 +1990,7 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
                     }
                 } else {
                     const auto evInitRes = testCtx.TestResponse<NPDisk::TEvYardInitResult>(
-                            new NPDisk::TEvYardInit(i, vDiskID, testCtx.TestCtx.PDiskGuid),
+                            NActors::NewEvent<NPDisk::TEvYardInit>(i, vDiskID, testCtx.TestCtx.PDiskGuid),
                             NKikimrProto::ERROR);
                     ++badIdsCount;
                 }
@@ -1960,7 +2001,7 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
             UNIT_ASSERT(badIdsCount > 0 && goodIds.size() > 0);
             for (auto v : goodIds) {
                 testCtx.TestResponse<NPDisk::TEvSlayResult>(
-                        new NPDisk::TEvSlay(v.VDiskID, v.OwnerRound + 1, 0, 0),
+                        NActors::NewEvent<NPDisk::TEvSlay>(v.VDiskID, v.OwnerRound + 1, 0, 0),
                         NKikimrProto::OK);
             }
         }
@@ -2183,13 +2224,13 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
 
             const TVDiskID vDiskID(0, 1, 0, 0, 0);
             const auto evInitRes = testCtx.TestResponse<NPDisk::TEvYardInitResult>(
-                    new NPDisk::TEvYardInit(2, vDiskID, testCtx.TestCtx.PDiskGuid),
+                    NActors::NewEvent<NPDisk::TEvYardInit>(2, vDiskID, testCtx.TestCtx.PDiskGuid),
                     NKikimrProto::OK);
 
             ui32 errors = 0;
             ui32 lsn = 2;
             for (ui32 i = 0; i < 10'000; ++i) {
-                testCtx.Send(new NPDisk::TEvLog(evInitRes->PDiskParams->Owner, evInitRes->PDiskParams->OwnerRound, 0,
+                testCtx.Send(NActors::NewEvent<NPDisk::TEvLog>(evInitRes->PDiskParams->Owner, evInitRes->PDiskParams->OwnerRound, 0,
                             TRcBuf(TString("abc")), TLsnSeg(lsn, lsn), nullptr));
                 ++lsn;
                 const auto logRes = testCtx.Recv<NPDisk::TEvLogResult>();
@@ -2250,11 +2291,11 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
             testCtx.TestCtx.SectorMap->ReadIoErrorEveryNthRequests = 1;
 
             testCtx.TestResponse<NPDisk::TEvYardControlResult>(
-                    new NPDisk::TEvYardControl(NPDisk::TEvYardControl::PDiskStop, nullptr),
+                    NActors::NewEvent<NPDisk::TEvYardControl>(NPDisk::TEvYardControl::PDiskStop, nullptr),
                     NKikimrProto::OK);
 
             testCtx.TestResponse<NPDisk::TEvYardControlResult>(
-                    new NPDisk::TEvYardControl(NPDisk::TEvYardControl::PDiskStart, (void*)(&testCtx.MainKey)),
+                    NActors::NewEvent<NPDisk::TEvYardControl>(NPDisk::TEvYardControl::PDiskStart, (void*)(&testCtx.MainKey)),
                     NKikimrProto::CORRUPTED);
         }
     }
@@ -2276,14 +2317,14 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
             const ui32 reservedChunk = *vdisk.Chunks[EChunkState::COMMITTED].begin();
 
             testCtx.TestResponse<NPDisk::TEvChunkWriteResult>(
-                    new NPDisk::TEvChunkWrite(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound,
+                    NActors::NewEvent<NPDisk::TEvChunkWrite>(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound,
                         reservedChunk, 0, new NPDisk::TEvChunkWrite::TAlignedParts(PrepareData(1024)), nullptr, false, 0),
                     NKikimrProto::OK);
 
             bool printed = false;
             ui32 errors = 0;
             for (ui32 i = 0; i < 10'000; ++i) {
-                testCtx.Send(new NPDisk::TEvChunkRead(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound,
+                testCtx.Send(NActors::NewEvent<NPDisk::TEvChunkRead>(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound,
                         reservedChunk, 0, 1024, 0, nullptr));
 
                 const auto res = testCtx.Recv<NPDisk::TEvChunkReadResult>();
@@ -2312,11 +2353,11 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
 
             const TVDiskID vDiskID(0, 1, 0, 0, 0);
             const auto evInitRes = testCtx.TestResponse<NPDisk::TEvYardInitResult>(
-                    new NPDisk::TEvYardInit(2, vDiskID, testCtx.TestCtx.PDiskGuid),
+                    NActors::NewEvent<NPDisk::TEvYardInit>(2, vDiskID, testCtx.TestCtx.PDiskGuid),
                     NKikimrProto::OK);
 
             const auto evReserveRes = testCtx.TestResponse<NPDisk::TEvChunkReserveResult>(
-                    new NPDisk::TEvChunkReserve(evInitRes->PDiskParams->Owner, evInitRes->PDiskParams->OwnerRound, 1),
+                    NActors::NewEvent<NPDisk::TEvChunkReserve>(evInitRes->PDiskParams->Owner, evInitRes->PDiskParams->OwnerRound, 1),
                     NKikimrProto::OK);
             UNIT_ASSERT(evReserveRes->ChunkIds.size() == 1);
             const ui32 reservedChunk = evReserveRes->ChunkIds.front();
@@ -2324,7 +2365,7 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
             ui32 errors = 0;
             bool printed = false;
             for (ui32 i = 0; i < 10'000; ++i) {
-                testCtx.Send(new NPDisk::TEvChunkWrite(evInitRes->PDiskParams->Owner, evInitRes->PDiskParams->OwnerRound,
+                testCtx.Send(NActors::NewEvent<NPDisk::TEvChunkWrite>(evInitRes->PDiskParams->Owner, evInitRes->PDiskParams->OwnerRound,
                         reservedChunk, 0, new NPDisk::TEvChunkWrite::TAlignedParts(PrepareData(1024)), nullptr, false, 0));
 
                 const auto res = testCtx.Recv<NPDisk::TEvChunkWriteResult>();
@@ -2351,11 +2392,11 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
             TActorTestContext testCtx(settings);
             const TVDiskID vDiskID(0, 1, 0, 0, 0);
             const auto evInitRes = testCtx.TestResponse<NPDisk::TEvYardInitResult>(
-                    new NPDisk::TEvYardInit(2, vDiskID, testCtx.TestCtx.PDiskGuid),
+                    NActors::NewEvent<NPDisk::TEvYardInit>(2, vDiskID, testCtx.TestCtx.PDiskGuid),
                     NKikimrProto::OK);
 
             TEvents::TEvUndelivered::TPtr ev = reinterpret_cast<TEventHandle<TEvents::TEvUndelivered>*>(
-                new IEventHandle(
+                IEventHandle::Create(
                     testCtx.Sender, testCtx.Sender,
                     new TEvents::TEvUndelivered(0, 0)
                 )
@@ -2406,7 +2447,7 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
 
         const TString writeData = PrepareData(4096);
         testCtx.TestResponse<NPDisk::TEvChunkWriteResult>(
-                new NPDisk::TEvChunkWrite(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound,
+                NActors::NewEvent<NPDisk::TEvChunkWrite>(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound,
                     chunk, 0, new NPDisk::TEvChunkWrite::TAlignedParts(TString(writeData)), nullptr, false, 0),
                 NKikimrProto::OK);
 
@@ -2415,7 +2456,7 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
         vdisk.InitFull();
 
         const auto readRes = testCtx.TestResponse<NPDisk::TEvChunkReadResult>(
-                new NPDisk::TEvChunkRead(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound,
+                NActors::NewEvent<NPDisk::TEvChunkRead>(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound,
                     chunk, 0, writeData.size(), 0, nullptr),
                 NKikimrProto::OK);
         UNIT_ASSERT_VALUES_EQUAL(readRes->Data.ToString(), writeData);
@@ -2525,7 +2566,7 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
 
             for (ui32 chunkIdx = 0; chunkIdx < firstChunks.size(); ++chunkIdx) {
                 testCtx.TestResponse<NPDisk::TEvChunkWriteResult>(
-                        new NPDisk::TEvChunkWrite(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound,
+                        NActors::NewEvent<NPDisk::TEvChunkWrite>(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound,
                             firstChunks[chunkIdx], 0, new NPDisk::TEvChunkWrite::TAlignedParts(TString(writeData)), nullptr, false, 0),
                         NKikimrProto::OK);
             }
@@ -2533,7 +2574,7 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
             // sanity check read
             for (ui32 chunkIdx = 0; chunkIdx < firstChunks.size(); ++chunkIdx) {
                 const auto readRes = testCtx.TestResponse<NPDisk::TEvChunkReadResult>(
-                    new NPDisk::TEvChunkRead(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound,
+                    NActors::NewEvent<NPDisk::TEvChunkRead>(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound,
                         firstChunks[chunkIdx], 0, writeData.size(), 0, nullptr),
                     std::nullopt);
 
@@ -2605,7 +2646,7 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
             // firstChunks
             for (ui32 chunkIdx = 0; chunkIdx < firstChunks.size(); ++chunkIdx) {
                 const auto readRes = testCtx.TestResponse<NPDisk::TEvChunkReadResult>(
-                        new NPDisk::TEvChunkRead(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound,
+                        NActors::NewEvent<NPDisk::TEvChunkRead>(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound,
                             firstChunks[chunkIdx], 0, writeData.size(), 0, nullptr),
                         std::nullopt);
 
@@ -2617,7 +2658,7 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
             // newChunks
             for (ui32 chunkIdx = 0; chunkIdx < newChunks.size(); ++chunkIdx) {
                 const auto readRes = testCtx.TestResponse<NPDisk::TEvChunkReadResult>(
-                        new NPDisk::TEvChunkRead(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound,
+                        NActors::NewEvent<NPDisk::TEvChunkRead>(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound,
                             newChunks[chunkIdx], 0, writeData.size(), 0, nullptr),
                         std::nullopt);
 
@@ -2678,7 +2719,7 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
             // sanity check read chunkdata
             for (ui32 chunkIdx = 0; chunkIdx < chunkIds.size(); ++chunkIdx) {
                 const auto readRes = testCtx.TestResponse<NPDisk::TEvChunkReadResult>(
-                    new NPDisk::TEvChunkRead(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound,
+                    NActors::NewEvent<NPDisk::TEvChunkRead>(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound,
                         chunkIds[chunkIdx], 0, writeData.size(), 0, nullptr),
                     std::nullopt);
 
@@ -2690,7 +2731,7 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
         };
 
         auto readMetadata = [&]() -> TRcBuf {
-            testCtx.Send(new NPDisk::TEvReadMetadata());
+            testCtx.Send(NActors::NewEvent<NPDisk::TEvReadMetadata>());
             auto res = testCtx.Recv<NPDisk::TEvReadMetadataResult>();
             UNIT_ASSERT_VALUES_EQUAL(res->Outcome, NPDisk::EPDiskMetadataOutcome::OK);
             return std::move(res->Metadata);
@@ -2712,7 +2753,7 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
             auto lastChunkId = chunkIds.back();
 
             testCtx.TestResponse<NPDisk::TEvChunkWriteResult>(
-                    new NPDisk::TEvChunkWrite(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound,
+                    NActors::NewEvent<NPDisk::TEvChunkWrite>(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound,
                         lastChunkId, 0, new NPDisk::TEvChunkWrite::TAlignedParts(TString(writeData)), nullptr, false, 0),
                     NKikimrProto::OK);
 
@@ -2724,7 +2765,7 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
             }
 
             const TString newMetadata = TStringBuilder() << "metadata-" << metadataSeq++;
-            testCtx.Send(new NPDisk::TEvWriteMetadata(TRcBuf(newMetadata)));
+            testCtx.Send(NActors::NewEvent<NPDisk::TEvWriteMetadata>(TRcBuf(newMetadata)));
             auto writeRes = testCtx.Recv<NPDisk::TEvWriteMetadataResult>();
             UNIT_ASSERT_VALUES_EQUAL(writeRes->Outcome, NPDisk::EPDiskMetadataOutcome::OK);
 
@@ -2820,13 +2861,13 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
             auto& runtime = *ctx.GetRuntime();
             ctx.GetPDisk();
             const TString original = "original";
-            ctx.Send(new NPDisk::TEvWriteMetadata(TRcBuf(original)));
+            ctx.Send(NActors::NewEvent<NPDisk::TEvWriteMetadata>(TRcBuf(original)));
             ExpectMetadataWriteResult(runtime, ctx.Sender, EMetadataOutcome::OK);
 
             if (mock) {
                 auto cfg = MakeIntrusive<TPDiskConfig>(ctx.TestCtx.PDiskGuid, 1u, ui64{0});
                 cfg->ReadOnly = true;
-                ctx.Send(new TEvBlobStorage::TEvAskWardenRestartPDiskResult(1, ctx.MainKey, true, cfg));
+                ctx.Send(NActors::NewEvent<TEvBlobStorage::TEvAskWardenRestartPDiskResult>(1, ctx.MainKey, true, cfg));
                 UNIT_ASSERT_VALUES_EQUAL(ctx.Recv<TEvBlobStorage::TEvNotifyWardenPDiskRestarted>()->Status, NKikimrProto::OK);
             } else {
                 auto cfg = MakeIntrusive<TPDiskConfig>(*ctx.GetPDiskConfig());
@@ -2834,13 +2875,13 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
                 ctx.UpdateConfigRecreatePDisk(cfg);
             }
 
-            ctx.Send(new NPDisk::TEvWriteMetadata(TRcBuf{}, TRcBuf(original)));
+            ctx.Send(NActors::NewEvent<NPDisk::TEvWriteMetadata>(TRcBuf{}, TRcBuf(original)));
             ExpectMetadataWriteResult(runtime, ctx.Sender, EMetadataOutcome::ERROR);
-            ctx.Send(new NPDisk::TEvWriteMetadata(TRcBuf{}, TRcBuf(TString("different"))));
+            ctx.Send(NActors::NewEvent<NPDisk::TEvWriteMetadata>(TRcBuf{}, TRcBuf(TString("different"))));
             ExpectMetadataWriteResult(runtime, ctx.Sender, EMetadataOutcome::ERROR);
-            ctx.Send(new NPDisk::TEvWriteMetadata(TRcBuf{}));
+            ctx.Send(NActors::NewEvent<NPDisk::TEvWriteMetadata>(TRcBuf{}));
             ExpectMetadataWriteResult(runtime, ctx.Sender, EMetadataOutcome::ERROR);
-            ctx.Send(new NPDisk::TEvReadMetadata);
+            ctx.Send(NActors::NewEvent<NPDisk::TEvReadMetadata>());
             ExpectMetadataValue(runtime, ctx.Sender, original);
         }
     }
@@ -2853,33 +2894,36 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
             const TString oldRecord("vote\0A", 6);
             const TString newRecord("vote\0B", 6);
 
-            ctx.Send(new NPDisk::TEvWriteMetadata(TRcBuf(oldRecord), TRcBuf{}));
+            ctx.Send(NActors::NewEvent<NPDisk::TEvWriteMetadata>(TRcBuf(oldRecord), TRcBuf{}));
             ExpectMetadataWriteResult(runtime, ctx.Sender, EMetadataOutcome::OK);
             if (!mock) {
                 ctx.TestResponse<NPDisk::TEvYardControlResult>(
-                    new NPDisk::TEvYardControl(NPDisk::TEvYardControl::ActionPause, nullptr), NKikimrProto::OK);
+                    NActors::NewEvent<NPDisk::TEvYardControl>(NPDisk::TEvYardControl::ActionPause, nullptr), NKikimrProto::OK);
             }
-            ctx.Send(new NPDisk::TEvWriteMetadata(TRcBuf(newRecord), TRcBuf(oldRecord)));
-            ctx.Send(new NPDisk::TEvWriteMetadata(TRcBuf(TString("stale")), TRcBuf(oldRecord)));
-            ctx.Send(new NPDisk::TEvReadMetadata);
+            const auto allowsOld = [](const TRcBuf* current) { return current && TStringBuf(*current).EndsWith("A"); };
+            ctx.Send(NActors::NewEvent<NPDisk::TEvWriteMetadata>(TRcBuf(newRecord), TRcBuf(oldRecord), allowsOld));
+            ctx.Send(NActors::NewEvent<NPDisk::TEvWriteMetadata>(TRcBuf(TString("stale")), TRcBuf(oldRecord)));
+            ctx.Send(NActors::NewEvent<NPDisk::TEvWriteMetadata>(TRcBuf(TString("stale")), std::nullopt, allowsOld));
+            ctx.Send(NActors::NewEvent<NPDisk::TEvReadMetadata>());
             if (!mock) {
                 ctx.TestResponse<NPDisk::TEvYardControlResult>(
-                    new NPDisk::TEvYardControl(NPDisk::TEvYardControl::ActionResume, nullptr), NKikimrProto::OK);
+                    NActors::NewEvent<NPDisk::TEvYardControl>(NPDisk::TEvYardControl::ActionResume, nullptr), NKikimrProto::OK);
             }
             ExpectMetadataWriteResult(runtime, ctx.Sender, EMetadataOutcome::OK);
+            ExpectMetadataWriteResult(runtime, ctx.Sender, EMetadataOutcome::ERROR, true);
             ExpectMetadataWriteResult(runtime, ctx.Sender, EMetadataOutcome::ERROR, true);
             ExpectMetadataValue(runtime, ctx.Sender, newRecord);
 
             if (!mock) {
                 ctx.RestartPDiskSync();
             }
-            ctx.Send(new NPDisk::TEvWriteMetadata(TRcBuf(TString("late")), TRcBuf(oldRecord)));
+            ctx.Send(NActors::NewEvent<NPDisk::TEvWriteMetadata>(TRcBuf(TString("late")), TRcBuf(oldRecord)));
             ExpectMetadataWriteResult(runtime, ctx.Sender, EMetadataOutcome::ERROR, true);
-            ctx.Send(new NPDisk::TEvReadMetadata);
+            ctx.Send(NActors::NewEvent<NPDisk::TEvReadMetadata>());
             ExpectMetadataValue(runtime, ctx.Sender, newRecord);
-            ctx.Send(new NPDisk::TEvWriteMetadata(TRcBuf{}));
+            ctx.Send(NActors::NewEvent<NPDisk::TEvWriteMetadata>(TRcBuf{}));
             ExpectMetadataWriteResult(runtime, ctx.Sender, EMetadataOutcome::OK);
-            ctx.Send(new NPDisk::TEvWriteMetadata(TRcBuf(newRecord), TRcBuf{}));
+            ctx.Send(NActors::NewEvent<NPDisk::TEvWriteMetadata>(TRcBuf(newRecord), TRcBuf{}));
             ExpectMetadataWriteResult(runtime, ctx.Sender, EMetadataOutcome::OK);
         }
     }
@@ -2889,7 +2933,7 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
         ctx.GetPDisk();
         auto& runtime = *ctx.GetRuntime();
         auto cas = [&](const TString& expected, const TString& value) {
-            ctx.Send(new NPDisk::TEvWriteMetadata(TRcBuf(value), TRcBuf(expected)));
+            ctx.Send(NActors::NewEvent<NPDisk::TEvWriteMetadata>(TRcBuf(value), TRcBuf(expected)));
         };
         cas("", "current");
         ExpectMetadataWriteResult(runtime, ctx.Sender, EMetadataOutcome::OK);
@@ -2899,15 +2943,47 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
         cas("current", "attempted");
         ExpectMetadataWriteResult(runtime, ctx.Sender, EMetadataOutcome::ERROR);
         completionError = 0;
+        auto& readError = ctx.TestCtx.SectorMap->ReadIoErrorEveryNthRequests;
+        readError = 1;
         cas("current", "next");
         ExpectMetadataWriteResult(runtime, ctx.Sender, EMetadataOutcome::ERROR);
-
-        ctx.RestartPDiskSync();
-        ctx.Send(new NPDisk::TEvReadMetadata);
+        readError = 0;
+        const auto expectsCurrent = [](const TRcBuf* data) { return data && TStringBuf(*data) == "current"; };
+        ctx.Send(NActors::NewEvent<NPDisk::TEvWriteMetadata>(TRcBuf(TString("stale")), std::nullopt, expectsCurrent));
+        ExpectMetadataWriteResult(runtime, ctx.Sender, EMetadataOutcome::ERROR, true);
+        ctx.Send(NActors::NewEvent<NPDisk::TEvReadMetadata>());
         ExpectMetadataValue(runtime, ctx.Sender, "attempted");
-        cas("attempted", "next");
+        const auto expectsAttempted = [](const TRcBuf* data) { return data && TStringBuf(*data) == "attempted"; };
+        ctx.Send(NActors::NewEvent<NPDisk::TEvWriteMetadata>(TRcBuf(TString("next")), std::nullopt, expectsAttempted));
         ExpectMetadataWriteResult(runtime, ctx.Sender, EMetadataOutcome::OK);
-        ctx.Send(new NPDisk::TEvReadMetadata);
+        ctx.RestartPDiskSync();
+        ctx.Send(NActors::NewEvent<NPDisk::TEvReadMetadata>());
+        ExpectMetadataValue(runtime, ctx.Sender, "next");
+    }
+
+    Y_UNIT_TEST(MetadataRescanAfterWriteErrorBeforePersistence) {
+        TActorTestContext ctx({});
+        auto* pdisk = ctx.GetPDisk();
+        auto& runtime = *ctx.GetRuntime();
+        ctx.Send(NActors::NewEvent<NPDisk::TEvWriteMetadata>(TRcBuf(TString("current"))));
+        ExpectMetadataWriteResult(runtime, ctx.Sender, EMetadataOutcome::OK);
+
+        auto& map = *ctx.TestCtx.SectorMap;
+        const auto setWriteErrors = [&](bool enabled) {
+            pdisk->SectorMapWriteErrorProbability = enabled ? 1'000'000'000 : 0;
+            const auto deadline = TMonotonic::Now() + TDuration::Seconds(10);
+            while (map.GetFailureProbabilities()->WriteErrorProbability.load() != double(enabled)) {
+                UNIT_ASSERT(TMonotonic::Now() < deadline);
+                Sleep(TDuration::MilliSeconds(10));
+            }
+        };
+        setWriteErrors(true);
+        ctx.Send(NActors::NewEvent<NPDisk::TEvWriteMetadata>(TRcBuf(TString("attempted")), TRcBuf(TString("current"))));
+        ExpectMetadataWriteResult(runtime, ctx.Sender, EMetadataOutcome::ERROR);
+        setWriteErrors(false);
+        ctx.Send(NActors::NewEvent<NPDisk::TEvWriteMetadata>(TRcBuf(TString("next")), TRcBuf(TString("current"))));
+        ExpectMetadataWriteResult(runtime, ctx.Sender, EMetadataOutcome::OK);
+        ctx.Send(NActors::NewEvent<NPDisk::TEvReadMetadata>());
         ExpectMetadataValue(runtime, ctx.Sender, "next");
     }
 
@@ -2915,19 +2991,19 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
         TActorTestContext ctx({});
         ctx.GetPDisk();
         auto& runtime = *ctx.GetRuntime();
-        ctx.Send(new NPDisk::TEvWriteMetadata(TRcBuf(TString("initial"))));
+        ctx.Send(NActors::NewEvent<NPDisk::TEvWriteMetadata>(TRcBuf(TString("initial"))));
         ExpectMetadataWriteResult(runtime, ctx.Sender, EMetadataOutcome::OK);
         auto& writeError = ctx.TestCtx.SectorMap->IoErrorEveryNthRequests;
         writeError = 1;
-        ctx.Send(new NPDisk::TEvWriteMetadata(TRcBuf(TString("ambiguous"))));
+        ctx.Send(NActors::NewEvent<NPDisk::TEvWriteMetadata>(TRcBuf(TString("ambiguous"))));
         ExpectMetadataWriteResult(runtime, ctx.Sender, EMetadataOutcome::ERROR);
         writeError = 0;
-        ctx.Send(new NPDisk::TEvWriteMetadata(TRcBuf(TString("repair"))));
+        ctx.Send(NActors::NewEvent<NPDisk::TEvWriteMetadata>(TRcBuf(TString("repair"))));
         ExpectMetadataWriteResult(runtime, ctx.Sender, EMetadataOutcome::OK);
-        ctx.Send(new NPDisk::TEvWriteMetadata(TRcBuf(TString("next")), TRcBuf(TString("repair"))));
+        ctx.Send(NActors::NewEvent<NPDisk::TEvWriteMetadata>(TRcBuf(TString("next")), TRcBuf(TString("repair"))));
         ExpectMetadataWriteResult(runtime, ctx.Sender, EMetadataOutcome::OK);
         ctx.RestartPDiskSync();
-        ctx.Send(new NPDisk::TEvReadMetadata);
+        ctx.Send(NActors::NewEvent<NPDisk::TEvReadMetadata>());
         ExpectMetadataValue(runtime, ctx.Sender, "next");
     }
 
@@ -2937,11 +3013,11 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
         for (const bool restart : {false, true}) {
             TMetadataPDiskPhase disk(ctx.Path, 0, true, true);
             const TString value = restart ? "stale" : latest;
-            disk.Runtime.Send(new IEventHandle(disk.PDisk, disk.Sender,
-                new NPDisk::TEvWriteMetadata(TRcBuf(value), TRcBuf{})));
+            disk.Runtime.Send(IEventHandle::Create(disk.PDisk, disk.Sender,
+                NActors::NewEvent<NPDisk::TEvWriteMetadata>(TRcBuf(value), TRcBuf{})));
             ExpectMetadataWriteResult(disk.Runtime, disk.Sender,
                 restart ? EMetadataOutcome::ERROR : EMetadataOutcome::OK, restart);
-            disk.Runtime.Send(new IEventHandle(disk.PDisk, disk.Sender, new NPDisk::TEvReadMetadata));
+            disk.Runtime.Send(IEventHandle::Create(disk.PDisk, disk.Sender, NActors::NewEvent<NPDisk::TEvReadMetadata>()));
             ExpectMetadataValue(disk.Runtime, disk.Sender, latest);
         }
     }
@@ -2951,23 +3027,60 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
             TTestContext ctx(false, TTestContext::EDiskMode::DM_NONE, metadataOnly ? 8_MB : 1_GB);
             TMetadataPDiskPhase disk(ctx.Path, metadataOnly ? 0 : 12345, metadataOnly, true);
             auto send = [&](IEventBase* request) {
-                disk.Runtime.Send(new IEventHandle(disk.PDisk, disk.Sender, request));
+                disk.Runtime.Send(IEventHandle::Create(disk.PDisk, disk.Sender, request));
             };
-            send(new NPDisk::TEvReadMetadata);
+            send(NActors::NewEvent<NPDisk::TEvReadMetadata>());
             const auto initial = disk.Runtime.GrabEdgeEvent<NPDisk::TEvReadMetadataResult>(disk.Sender, TDuration::Seconds(10));
             UNIT_ASSERT(initial);
             UNIT_ASSERT_VALUES_EQUAL(initial->Get()->Outcome, EMetadataOutcome::NO_METADATA);
             UNIT_ASSERT_VALUES_EQUAL(initial->Get()->PDiskGuid.has_value(), !metadataOnly);
 
-            send(new NPDisk::TEvWriteMetadata(TRcBuf(TString("first"))));
-            send(new NPDisk::TEvWriteMetadata(TRcBuf(TString(metadataOnly ? 8_MB : 64_MB, 'x'))));
-            send(new NPDisk::TEvWriteMetadata(TRcBuf(TString("after")), TRcBuf(TString("first"))));
-            send(new NPDisk::TEvReadMetadata);
+            send(NActors::NewEvent<NPDisk::TEvWriteMetadata>(TRcBuf(TString("first"))));
+            send(NActors::NewEvent<NPDisk::TEvWriteMetadata>(TRcBuf(TString(metadataOnly ? 8_MB : 64_MB, 'x')), TRcBuf(TString("first"))));
+            send(NActors::NewEvent<NPDisk::TEvWriteMetadata>(TRcBuf(TString("after")), TRcBuf(TString("first"))));
+            send(NActors::NewEvent<NPDisk::TEvReadMetadata>());
 
             ExpectMetadataWriteResult(disk.Runtime, disk.Sender, EMetadataOutcome::OK);
-            ExpectMetadataWriteResult(disk.Runtime, disk.Sender, EMetadataOutcome::ERROR);
+            const auto failed = disk.Runtime.GrabEdgeEvent<NPDisk::TEvWriteMetadataResult>(disk.Sender, TDuration::Seconds(10));
+            UNIT_ASSERT(failed);
+            UNIT_ASSERT_VALUES_EQUAL(failed->Get()->Outcome, EMetadataOutcome::ERROR);
+            UNIT_ASSERT(!failed->Get()->ConditionFailed);
+            UNIT_ASSERT(failed->Get()->CurrentOnCapacityError);
+            UNIT_ASSERT_VALUES_EQUAL(TStringBuf(*failed->Get()->CurrentOnCapacityError), "first");
             ExpectMetadataWriteResult(disk.Runtime, disk.Sender, EMetadataOutcome::OK);
             ExpectMetadataValue(disk.Runtime, disk.Sender, "after");
+        }
+    }
+
+    Y_UNIT_TEST(MetadataRetryConfirmsIdenticalRecordOnFullDisk) {
+        for (const bool metadataOnly : {true, false}) {
+            TTestContext ctx(false, TTestContext::EDiskMode::DM_NONE, metadataOnly ? 8_MB : 1_GB);
+            const ui64 guid = metadataOnly ? 0 : 12345;
+            const TString data(metadataOnly ? 5_MB : 40_MB, 'x');
+            {
+                TMetadataPDiskPhase disk(ctx.Path, guid, metadataOnly, true);
+                disk.Runtime.Send(IEventHandle::Create(disk.PDisk, disk.Runtime.AllocateEdgeActor(),
+                    NActors::NewEvent<NPDisk::TEvWriteMetadata>(TRcBuf(data))));
+                disk.Runtime.Send(IEventHandle::Create(disk.PDisk, disk.Sender, NActors::NewEvent<NPDisk::TEvReadMetadata>()));
+                ExpectMetadataValue(disk.Runtime, disk.Sender, data);
+            }
+
+            TMetadataPDiskPhase disk(ctx.Path, guid, metadataOnly, true);
+            const auto retry = [&](const TString& value, NPDisk::TMetadataWriteGuard guard) {
+                disk.Runtime.Send(IEventHandle::Create(disk.PDisk, disk.Sender,
+                    NActors::NewEvent<NPDisk::TEvWriteMetadata>(TRcBuf(value), std::nullopt, guard)));
+            };
+            const auto allow = [](const TRcBuf*) { return true; };
+            TString different = data;
+            different.back() = 'y';
+            retry(different, allow);
+            const auto full = disk.Runtime.GrabEdgeEvent<NPDisk::TEvWriteMetadataResult>(disk.Sender, TDuration::Seconds(10));
+            UNIT_ASSERT(full && full->Get()->Outcome == EMetadataOutcome::ERROR && full->Get()->CurrentOnCapacityError);
+            UNIT_ASSERT(TStringBuf(*full->Get()->CurrentOnCapacityError) == data);
+            retry(data, [](const TRcBuf*) { return false; });
+            ExpectMetadataWriteResult(disk.Runtime, disk.Sender, EMetadataOutcome::ERROR, true);
+            retry(data, allow);
+            ExpectMetadataWriteResult(disk.Runtime, disk.Sender, EMetadataOutcome::OK);
         }
     }
 
@@ -2984,12 +3097,12 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
             const auto pdisk = fixture.PDisk;
 
             if (phase == EPhase::Write) {
-                runtime.Send(new IEventHandle(pdisk, sender, new NPDisk::TEvWriteMetadata(TRcBuf(metadata))));
+                runtime.Send(IEventHandle::Create(pdisk, sender, NActors::NewEvent<NPDisk::TEvWriteMetadata>(TRcBuf(metadata))));
                 const auto result = runtime.GrabEdgeEvent<NPDisk::TEvWriteMetadataResult>(sender);
                 UNIT_ASSERT_VALUES_EQUAL(result->Get()->Outcome, NPDisk::EPDiskMetadataOutcome::OK);
                 UNIT_ASSERT(!result->Get()->PDiskGuid);
             }
-            runtime.Send(new IEventHandle(pdisk, sender, new NPDisk::TEvReadMetadata));
+            runtime.Send(IEventHandle::Create(pdisk, sender, NActors::NewEvent<NPDisk::TEvReadMetadata>()));
             const auto result = runtime.GrabEdgeEvent<NPDisk::TEvReadMetadataResult>(sender);
             UNIT_ASSERT_VALUES_EQUAL(result->Get()->Outcome, NPDisk::EPDiskMetadataOutcome::OK);
             UNIT_ASSERT_VALUES_EQUAL(
@@ -3021,29 +3134,29 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
         TActorTestContext ctx({});
         ctx.GetPDisk();
         auto& runtime = *ctx.GetRuntime();
-        ctx.Send(new NPDisk::TEvWriteMetadata(TRcBuf(TString("first"))));
+        ctx.Send(NActors::NewEvent<NPDisk::TEvWriteMetadata>(TRcBuf(TString("first"))));
         ExpectMetadataWriteResult(runtime, ctx.Sender, EMetadataOutcome::OK);
         const ui64 offset = GetOccupiedMetadataSlot(ctx).first;
         auto& map = *ctx.TestCtx.SectorMap;
         map.ReplaySectorOnMultiSectorRead = offset;
 
-        ctx.Send(new NPDisk::TEvWriteMetadata(TRcBuf(TString("second"))));
+        ctx.Send(NActors::NewEvent<NPDisk::TEvWriteMetadata>(TRcBuf(TString("second"))));
         ExpectMetadataWriteResult(runtime, ctx.Sender, EMetadataOutcome::OK);
         const TString latest(2 * NPDisk::NSectorMap::SECTOR_SIZE, 'x');
-        ctx.Send(new NPDisk::TEvWriteMetadata(TRcBuf(latest)));
+        ctx.Send(NActors::NewEvent<NPDisk::TEvWriteMetadata>(TRcBuf(latest)));
         ExpectMetadataWriteResult(runtime, ctx.Sender, EMetadataOutcome::OK);
         UNIT_ASSERT_VALUES_EQUAL(GetOccupiedMetadataSlot(ctx).first, offset);
 
         ctx.RestartPDiskSync();
-        ctx.Send(new NPDisk::TEvReadMetadata);
+        ctx.Send(NActors::NewEvent<NPDisk::TEvReadMetadata>());
         ExpectMetadataValue(runtime, ctx.Sender, "second");
         UNIT_ASSERT_GT(map.EmulatedReadReplays.load(), 0);
-        ctx.Send(new NPDisk::TEvWriteMetadata(TRcBuf(TString("stale")), TRcBuf(TString("second"))));
+        ctx.Send(NActors::NewEvent<NPDisk::TEvWriteMetadata>(TRcBuf(TString("stale")), TRcBuf(TString("second"))));
         ExpectMetadataWriteResult(runtime, ctx.Sender, EMetadataOutcome::ERROR);
 
         map.ReplaySectorOnMultiSectorRead = Max<ui64>();
         ctx.RestartPDiskSync();
-        ctx.Send(new NPDisk::TEvReadMetadata);
+        ctx.Send(NActors::NewEvent<NPDisk::TEvReadMetadata>());
         ExpectMetadataValue(runtime, ctx.Sender, latest);
     }
 
@@ -3051,10 +3164,10 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
         TActorTestContext ctx({.EnableFormatAndMetadataEncryption = false});
         ctx.GetPDisk();
         auto& runtime = *ctx.GetRuntime();
-        ctx.Send(new NPDisk::TEvWriteMetadata(TRcBuf(TString("old"))));
+        ctx.Send(NActors::NewEvent<NPDisk::TEvWriteMetadata>(TRcBuf(TString("old"))));
         ExpectMetadataWriteResult(runtime, ctx.Sender, EMetadataOutcome::OK);
         const ui64 offset = GetOccupiedMetadataSlot(ctx).first;
-        ctx.Send(new NPDisk::TEvWriteMetadata(TRcBuf(TString("current"))));
+        ctx.Send(NActors::NewEvent<NPDisk::TEvWriteMetadata>(TRcBuf(TString("current"))));
         ExpectMetadataWriteResult(runtime, ctx.Sender, EMetadataOutcome::OK);
 
         auto& map = *ctx.TestCtx.SectorMap;
@@ -3063,9 +3176,9 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
         sector[sizeof(NPDisk::TMetadataHeader)] ^= 1;
         UNIT_ASSERT(map.Write(sector.data(), sector.size(), offset));
         ctx.RestartPDiskSync();
-        ctx.Send(new NPDisk::TEvReadMetadata);
+        ctx.Send(NActors::NewEvent<NPDisk::TEvReadMetadata>());
         ExpectMetadataValue(runtime, ctx.Sender, "current");
-        ctx.Send(new NPDisk::TEvWriteMetadata(TRcBuf(TString("next")), TRcBuf(TString("current"))));
+        ctx.Send(NActors::NewEvent<NPDisk::TEvWriteMetadata>(TRcBuf(TString("next")), TRcBuf(TString("current"))));
         ExpectMetadataWriteResult(runtime, ctx.Sender, EMetadataOutcome::OK);
     }
 
@@ -3075,7 +3188,7 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
             TActorTestContext testCtx({.EnableFormatAndMetadataEncryption = false});
             testCtx.GetPDisk();
             for (const char* value : {"old", "new"}) {
-                testCtx.Send(new NPDisk::TEvWriteMetadata(TRcBuf(TString(value))));
+                testCtx.Send(NActors::NewEvent<NPDisk::TEvWriteMetadata>(TRcBuf(TString(value))));
                 UNIT_ASSERT_VALUES_EQUAL(testCtx.Recv<NPDisk::TEvWriteMetadataResult>()->Outcome, NPDisk::EPDiskMetadataOutcome::OK);
             }
 
@@ -3100,35 +3213,92 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
             }
 
             testCtx.RestartPDiskSync();
-            testCtx.Send(new NPDisk::TEvReadMetadata);
+            testCtx.Send(NActors::NewEvent<NPDisk::TEvReadMetadata>());
             const auto read = testCtx.Recv<NPDisk::TEvReadMetadataResult>();
             UNIT_ASSERT_VALUES_EQUAL(read->Outcome, NPDisk::EPDiskMetadataOutcome::OK);
             UNIT_ASSERT_VALUES_EQUAL(TStringBuf(read->Metadata), "old");
-            testCtx.Send(new NPDisk::TEvWriteMetadata(TRcBuf(TString("stale")), TRcBuf(read->Metadata)));
+            UNIT_ASSERT(read->Uncertain);
+            testCtx.Send(NActors::NewEvent<NPDisk::TEvWriteMetadata>(TRcBuf(TString("stale")), TRcBuf(read->Metadata)));
             const auto rejected = testCtx.Recv<NPDisk::TEvWriteMetadataResult>();
             UNIT_ASSERT_VALUES_EQUAL(rejected->Outcome, NPDisk::EPDiskMetadataOutcome::ERROR);
             UNIT_ASSERT(!rejected->ConditionFailed);
+            testCtx.Send(NActors::NewEvent<NPDisk::TEvWriteMetadata>(TRcBuf(TString("stale")), std::nullopt,
+                [](const TRcBuf*) { return true; }));
+            ExpectMetadataWriteResult(*testCtx.GetRuntime(), testCtx.Sender, EMetadataOutcome::ERROR);
 
+            if (fault == EFault::BadDataHash) {
+                std::array<ui8, NPDisk::NSectorMap::SECTOR_SIZE> empty{};
+                UNIT_ASSERT(map.Write(empty.data(), empty.size(), newestSlot));
+                testCtx.Send(NActors::NewEvent<NPDisk::TEvWriteMetadata>(TRcBuf(TString("stale")), TRcBuf(TString("old"))));
+                ExpectMetadataWriteResult(*testCtx.GetRuntime(), testCtx.Sender, EMetadataOutcome::ERROR);
+            }
             if (fault == EFault::ReadError) {
                 map.ReadErrorOffset = Max<ui64>();
             } else {
                 UNIT_ASSERT(map.Write(original.data(), original.size(), newestSlot));
             }
-            testCtx.RestartPDiskSync();
-            testCtx.Send(new NPDisk::TEvReadMetadata);
+            testCtx.Send(NActors::NewEvent<NPDisk::TEvReadMetadata>());
             const auto recovered = testCtx.Recv<NPDisk::TEvReadMetadataResult>();
             UNIT_ASSERT_VALUES_EQUAL(recovered->Outcome, NPDisk::EPDiskMetadataOutcome::OK);
             UNIT_ASSERT_VALUES_EQUAL(TStringBuf(recovered->Metadata), "new");
+            UNIT_ASSERT(!recovered->Uncertain);
 
             if (fault == EFault::ReadError) {
                 map.ReadErrorOffset = newestSlot;
                 testCtx.RestartPDiskSync();
                 auto& runtime = *testCtx.GetRuntime();
-                testCtx.Send(new NPDisk::TEvWriteMetadata(TRcBuf(TString("overwrite"))));
+                testCtx.Send(NActors::NewEvent<NPDisk::TEvWriteMetadata>(TRcBuf(TString("overwrite"))));
                 ExpectMetadataWriteResult(runtime, testCtx.Sender, EMetadataOutcome::OK);
-                testCtx.Send(new NPDisk::TEvWriteMetadata(TRcBuf(TString("unsafe")), TRcBuf(TString("overwrite"))));
+                testCtx.Send(NActors::NewEvent<NPDisk::TEvWriteMetadata>(TRcBuf(TString("unsafe")), TRcBuf(TString("overwrite"))));
                 ExpectMetadataWriteResult(runtime, testCtx.Sender, EMetadataOutcome::ERROR);
             }
+        }
+    }
+
+    Y_UNIT_TEST(MetadataRescanAfterMultipartWrite) {
+        for (const bool lastPartWritten : {false, true}) {
+            TActorTestContext ctx({.DiskSize = 1_GB, .ChunkSize = 1_MB, .EnableFormatAndMetadataEncryption = false});
+            ctx.GetPDisk();
+            auto& runtime = *ctx.GetRuntime();
+            ctx.Send(NActors::NewEvent<NPDisk::TEvWriteMetadata>(TRcBuf(TString("current"))));
+            ExpectMetadataWriteResult(runtime, ctx.Sender, EMetadataOutcome::OK);
+
+            const auto [halfChunk, slots] = ctx.SafeRunOnPDisk([](NPDisk::TPDisk* pdisk) {
+                std::vector<ui64> slots;
+                for (const auto& [key, state] : pdisk->GetFormattedMeta().Slots) {
+                    if (state == NPDisk::NMeta::ESlotState::FREE) {
+                        slots.push_back(pdisk->Format.Offset(key.ChunkIdx, key.OffsetInSectors));
+                    }
+                }
+                return std::pair{ui32(pdisk->Format.ChunkSize / 2), std::move(slots)};
+            });
+            UNIT_ASSERT_GE(slots.size(), 2u);
+            auto& map = *ctx.TestCtx.SectorMap;
+            std::array<ui8, NPDisk::NSectorMap::SECTOR_SIZE> empty{};
+            const ui64 payloadSector = slots[0] + empty.size();
+            UNIT_ASSERT(map.Write(empty.data(), empty.size(), payloadSector));
+            map.ReplaySectorOnMultiSectorRead = payloadSector;
+            map.IoErrorEveryNthRequests = lastPartWritten ? 0 : 1;
+            ctx.Send(NActors::NewEvent<NPDisk::TEvWriteMetadata>(TRcBuf(TString(halfChunk, 'x'))));
+            ExpectMetadataWriteResult(runtime, ctx.Sender, lastPartWritten ? EMetadataOutcome::OK : EMetadataOutcome::ERROR);
+            map.IoErrorEveryNthRequests = 0;
+            if (lastPartWritten) {
+                ctx.RestartPDiskSync();
+            }
+
+            ctx.Send(NActors::NewEvent<NPDisk::TEvReadMetadata>());
+            const auto read = ctx.Recv<NPDisk::TEvReadMetadataResult>();
+            UNIT_ASSERT_VALUES_EQUAL(read->Outcome, EMetadataOutcome::OK);
+            UNIT_ASSERT_VALUES_EQUAL(TStringBuf(read->Metadata), "current");
+            UNIT_ASSERT(read->Uncertain);
+            UNIT_ASSERT_GT(map.EmulatedReadReplays.load(), 0);
+
+            map.ReplaySectorOnMultiSectorRead = Max<ui64>();
+            if (lastPartWritten) {
+                UNIT_ASSERT(map.Write(empty.data(), empty.size(), slots[1]));
+            }
+            ctx.Send(NActors::NewEvent<NPDisk::TEvWriteMetadata>(TRcBuf(TString("next")), TRcBuf(TString("current"))));
+            ExpectMetadataWriteResult(runtime, ctx.Sender, lastPartWritten ? EMetadataOutcome::ERROR : EMetadataOutcome::OK);
         }
     }
 
@@ -3137,7 +3307,7 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
         const TString metadata = PrepareData(5000);
         {
             TMetadataPDiskPhase disk(testCtx.Path, 0, true, true);
-            disk.Runtime.Send(new IEventHandle(disk.PDisk, disk.Sender, new NPDisk::TEvWriteMetadata(TRcBuf(metadata))));
+            disk.Runtime.Send(IEventHandle::Create(disk.PDisk, disk.Sender, NActors::NewEvent<NPDisk::TEvWriteMetadata>(TRcBuf(metadata))));
             auto reply = disk.Runtime.GrabEdgeEvent<NPDisk::TEvWriteMetadataResult>(disk.Sender);
             UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Outcome, NPDisk::EPDiskMetadataOutcome::OK);
         }
@@ -3153,13 +3323,13 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
         flipPayloadByte();
         {
             TMetadataPDiskPhase disk(testCtx.Path, 12345, false, true);
-            disk.Runtime.Send(new IEventHandle(disk.PDisk, disk.Sender, new NPDisk::TEvReadMetadata));
+            disk.Runtime.Send(IEventHandle::Create(disk.PDisk, disk.Sender, NActors::NewEvent<NPDisk::TEvReadMetadata>()));
             auto reply = disk.Runtime.GrabEdgeEvent<NPDisk::TEvReadMetadataResult>(disk.Sender);
             UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Outcome, NPDisk::EPDiskMetadataOutcome::ERROR);
         }
         flipPayloadByte();
         TMetadataPDiskPhase disk(testCtx.Path, 12345, false, true);
-        disk.Runtime.Send(new IEventHandle(disk.PDisk, disk.Sender, new NPDisk::TEvReadMetadata));
+        disk.Runtime.Send(IEventHandle::Create(disk.PDisk, disk.Sender, NActors::NewEvent<NPDisk::TEvReadMetadata>()));
         auto reply = disk.Runtime.GrabEdgeEvent<NPDisk::TEvReadMetadataResult>(disk.Sender);
         UNIT_ASSERT_VALUES_EQUAL(reply->Get()->Outcome, NPDisk::EPDiskMetadataOutcome::OK);
         UNIT_ASSERT_VALUES_EQUAL(TStringBuf(reply->Get()->Metadata), metadata);
@@ -3183,8 +3353,8 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
 
             if (phase == EPhase::WrongGuid) {
                 // Reusing the uncleared device is an ordinary disk error, not a process abort or reformat.
-                runtime.Send(new IEventHandle(pdisk, sender,
-                    new NPDisk::TEvYardInit(1, TVDiskID(0, 1, 0, 0, 0), guid, sender)));
+                runtime.Send(IEventHandle::Create(pdisk, sender,
+                    NActors::NewEvent<NPDisk::TEvYardInit>(1, TVDiskID(0, 1, 0, 0, 0), guid, sender)));
                 const auto result = runtime.GrabEdgeEvent<NPDisk::TEvYardInitResult>(sender);
                 UNIT_ASSERT_VALUES_EQUAL(result->Get()->Status, NKikimrProto::CORRUPTED);
                 UNIT_ASSERT_STRING_CONTAINS(result->Get()->ErrorReason, "guid error");
@@ -3193,11 +3363,11 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
                 continue; // the following read verifies that the old GUID and metadata survived rejection
             }
             if (phase == EPhase::Write) {
-                runtime.Send(new IEventHandle(pdisk, sender, new NPDisk::TEvWriteMetadata(TRcBuf(metadata))));
+                runtime.Send(IEventHandle::Create(pdisk, sender, NActors::NewEvent<NPDisk::TEvWriteMetadata>(TRcBuf(metadata))));
                 const auto result = runtime.GrabEdgeEvent<NPDisk::TEvWriteMetadataResult>(sender);
                 UNIT_ASSERT_VALUES_EQUAL(result->Get()->Outcome, NPDisk::EPDiskMetadataOutcome::OK);
             }
-            runtime.Send(new IEventHandle(pdisk, sender, new NPDisk::TEvReadMetadata));
+            runtime.Send(IEventHandle::Create(pdisk, sender, NActors::NewEvent<NPDisk::TEvReadMetadata>()));
             const auto result = runtime.GrabEdgeEvent<NPDisk::TEvReadMetadataResult>(sender);
             const bool erased = phase == EPhase::Obliterate || phase == EPhase::Reuse;
             UNIT_ASSERT_VALUES_EQUAL(result->Get()->Outcome,
@@ -3220,28 +3390,28 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
         testCtx.GetPDisk();
 
         const TString metadata = "metadata";
-        testCtx.Send(new NPDisk::TEvWriteMetadata(TRcBuf(metadata)));
+        testCtx.Send(NActors::NewEvent<NPDisk::TEvWriteMetadata>(TRcBuf(metadata)));
         auto writeResult = testCtx.Recv<NPDisk::TEvWriteMetadataResult>();
         UNIT_ASSERT_VALUES_EQUAL(writeResult->Outcome, NPDisk::EPDiskMetadataOutcome::OK);
 
-        testCtx.Send(new NPDisk::TEvReadMetadata());
+        testCtx.Send(NActors::NewEvent<NPDisk::TEvReadMetadata>());
         auto readResult = testCtx.Recv<NPDisk::TEvReadMetadataResult>();
         UNIT_ASSERT_VALUES_EQUAL(readResult->Outcome, NPDisk::EPDiskMetadataOutcome::OK);
         UNIT_ASSERT_VALUES_EQUAL(
             TRcBuf(readResult->Metadata).ExtractUnderlyingContainerOrCopy<TString>(),
             metadata);
 
-        testCtx.Send(new NPDisk::TEvWriteMetadata(TRcBuf()));
+        testCtx.Send(NActors::NewEvent<NPDisk::TEvWriteMetadata>(TRcBuf()));
         writeResult = testCtx.Recv<NPDisk::TEvWriteMetadataResult>();
         UNIT_ASSERT_VALUES_EQUAL(writeResult->Outcome, NPDisk::EPDiskMetadataOutcome::OK);
 
-        testCtx.Send(new NPDisk::TEvReadMetadata());
+        testCtx.Send(NActors::NewEvent<NPDisk::TEvReadMetadata>());
         readResult = testCtx.Recv<NPDisk::TEvReadMetadataResult>();
         UNIT_ASSERT_VALUES_EQUAL(readResult->Outcome, NPDisk::EPDiskMetadataOutcome::NO_METADATA);
 
         testCtx.RestartPDiskSync();
 
-        testCtx.Send(new NPDisk::TEvReadMetadata());
+        testCtx.Send(NActors::NewEvent<NPDisk::TEvReadMetadata>());
         readResult = testCtx.Recv<NPDisk::TEvReadMetadataResult>();
         UNIT_ASSERT_VALUES_EQUAL(readResult->Outcome, NPDisk::EPDiskMetadataOutcome::NO_METADATA);
     }
@@ -3256,16 +3426,16 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
             TVDiskMock vdisk(&testCtx);
 
             testCtx.TestResponse<NPDisk::TEvYardControlResult>(
-                new NPDisk::TEvYardControl(NPDisk::TEvYardControl::ActionPause, nullptr),
+                NActors::NewEvent<NPDisk::TEvYardControl>(NPDisk::TEvYardControl::ActionPause, nullptr),
                 NKikimrProto::OK);
 
-            auto* yardInit = new NPDisk::TEvYardInit(TVDiskMock::OwnerRound.fetch_add(1), vdisk.VDiskID, testCtx.TestCtx.PDiskGuid, testCtx.Sender);
+            auto* yardInit = NActors::NewEvent<NPDisk::TEvYardInit>(TVDiskMock::OwnerRound.fetch_add(1), vdisk.VDiskID, testCtx.TestCtx.PDiskGuid, testCtx.Sender);
             testCtx.Send(yardInit);
-            auto* slay = new NPDisk::TEvSlay(vdisk.VDiskID, TVDiskMock::OwnerRound.load(), 0, 0);
+            auto* slay = NActors::NewEvent<NPDisk::TEvSlay>(vdisk.VDiskID, TVDiskMock::OwnerRound.load(), 0, 0);
             testCtx.Send(slay);
 
             testCtx.TestResponse<NPDisk::TEvYardControlResult>(
-                new NPDisk::TEvYardControl(NPDisk::TEvYardControl::ActionResume, nullptr),
+                NActors::NewEvent<NPDisk::TEvYardControl>(NPDisk::TEvYardControl::ActionResume, nullptr),
                 NKikimrProto::OK);
 
             auto slayResult = testCtx.Recv<NPDisk::TEvSlayResult>();
@@ -3273,7 +3443,7 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
             UNIT_ASSERT_VALUES_EQUAL(NKikimrProto::NOTREADY, slayResult->Status);
 
             testCtx.TestResponse<NPDisk::TEvSlayResult>(
-                new NPDisk::TEvSlay(vdisk.VDiskID, TVDiskMock::OwnerRound.load(), 0, 0),
+                NActors::NewEvent<NPDisk::TEvSlay>(vdisk.VDiskID, TVDiskMock::OwnerRound.load(), 0, 0),
                 NKikimrProto::OK);
         }
     }
@@ -3287,14 +3457,14 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
 
             const TVDiskID vDiskID(0, 1, 0, 0, 0);
             const auto evInitRes = testCtx.TestResponse<NPDisk::TEvYardInitResult>(
-                    new NPDisk::TEvYardInit(2, vDiskID, testCtx.TestCtx.PDiskGuid),
+                    NActors::NewEvent<NPDisk::TEvYardInit>(2, vDiskID, testCtx.TestCtx.PDiskGuid),
                     NKikimrProto::OK);
 
             ui32 lsn = 2;
             TRcBuf logData = TRcBuf(PrepareData(4096));
 
             for (ui32 i = 0; i < 1000; ++i) {
-                testCtx.Send(new NPDisk::TEvLog(evInitRes->PDiskParams->Owner, evInitRes->PDiskParams->OwnerRound, 0,
+                testCtx.Send(NActors::NewEvent<NPDisk::TEvLog>(evInitRes->PDiskParams->Owner, evInitRes->PDiskParams->OwnerRound, 0,
                             logData, TLsnSeg(lsn, lsn), nullptr));
                 if (i == 100) {
                     testCtx.GracefulPDiskRestart(false);
@@ -3474,7 +3644,7 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
 
             vdisk.InitFull();
             auto initialSpace = testCtx.TestResponse<NPDisk::TEvCheckSpaceResult>(
-                    new NPDisk::TEvCheckSpace(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound),
+                    NActors::NewEvent<NPDisk::TEvCheckSpace>(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound),
                     NKikimrProto::OK);
             UNIT_ASSERT_VALUES_EQUAL(initialSpace->VDiskRawUsage, 0.);
             UNIT_ASSERT_VALUES_EQUAL(initialSpace->PDiskUsage, 0.);
@@ -3485,7 +3655,7 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
             vdisk.CommitReservedChunks();
 
             auto resultSpace = testCtx.TestResponse<NPDisk::TEvCheckSpaceResult>(
-                    new NPDisk::TEvCheckSpace(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound),
+                    NActors::NewEvent<NPDisk::TEvCheckSpace>(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound),
                     NKikimrProto::OK);
             UNIT_ASSERT_VALUES_EQUAL(color, StatusFlagToSpaceColor(resultSpace->StatusFlags));
             UNIT_ASSERT_GT(resultSpace->VDiskRawUsage, 100.);
@@ -3505,11 +3675,11 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
 
         auto checkSpace = [&] {
             return testCtx.TestResponse<NPDisk::TEvCheckSpaceResult>(
-                new NPDisk::TEvCheckSpace(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound),
+                NActors::NewEvent<NPDisk::TEvCheckSpace>(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound),
                 NKikimrProto::OK);
         };
 
-        THolder<NPDisk::TEvCheckSpaceResult> space;
+        std::unique_ptr<NPDisk::TEvCheckSpaceResult> space;
         for (int i = 0; i < 100000; ++i) {
             space = checkSpace();
             const auto color = StatusFlagToSpaceColor(space->StatusFlags);
@@ -3544,11 +3714,11 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
 
         auto checkSpace = [&] {
             return testCtx.TestResponse<NPDisk::TEvCheckSpaceResult>(
-                new NPDisk::TEvCheckSpace(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound),
+                NActors::NewEvent<NPDisk::TEvCheckSpace>(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound),
                 NKikimrProto::OK);
         };
 
-        THolder<NPDisk::TEvCheckSpaceResult> space;
+        std::unique_ptr<NPDisk::TEvCheckSpaceResult> space;
         for (int i = 0; i < 100000; ++i) {
             space = checkSpace();
             const auto color = StatusFlagToSpaceColor(space->StatusFlags);
@@ -3593,11 +3763,11 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
         maintenanceReserve = 12;
 
         const auto space = testCtx.TestResponse<NPDisk::TEvCheckSpaceResult>(
-            new NPDisk::TEvCheckSpace(owner, round), NKikimrProto::OK);
+            NActors::NewEvent<NPDisk::TEvCheckSpace>(owner, round), NKikimrProto::OK);
         UNIT_ASSERT(space->Headroom.ToRed > 20);
         TVector<ui32> chunks;
         auto reserve = [&](ui32 count, TPurpose purpose, NKikimrProto::EReplyStatus expected) {
-            auto result = testCtx.TestResponse<NPDisk::TEvChunkReserveResult>(new NPDisk::TEvChunkReserve(
+            auto result = testCtx.TestResponse<NPDisk::TEvChunkReserveResult>(NActors::NewEvent<NPDisk::TEvChunkReserve>(
                 owner, round, count, purpose == TPurpose::Maintenance, TColor::RED, purpose), expected);
             chunks.insert(chunks.end(), result->ChunkIds.begin(), result->ChunkIds.end());
             return result;
@@ -3611,7 +3781,7 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
         reserve(1, TPurpose::System, NKikimrProto::OK);
         reserve(1, TPurpose::Maintenance, NKikimrProto::OK);
         testCtx.TestResponse<NPDisk::TEvChunkForgetResult>(
-            new NPDisk::TEvChunkForget(owner, round, std::move(chunks)), NKikimrProto::OK);
+            NActors::NewEvent<NPDisk::TEvChunkForget>(owner, round, std::move(chunks)), NKikimrProto::OK);
         reserve(1, TPurpose::User, NKikimrProto::OK);
     }
 
@@ -3630,15 +3800,15 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
 
         auto reserve = [&](TColor::E bound, NKikimrProto::EReplyStatus expected) {
             return testCtx.TestResponse<NPDisk::TEvChunkReserveResult>(
-                new NPDisk::TEvChunkReserve(owner, ownerRound, 1, false, bound), expected);
+                NActors::NewEvent<NPDisk::TEvChunkReserve>(owner, ownerRound, 1, false, bound), expected);
         };
         auto reserveDefault = [&](NKikimrProto::EReplyStatus expected) {
             return testCtx.TestResponse<NPDisk::TEvChunkReserveResult>(
-                new NPDisk::TEvChunkReserve(owner, ownerRound, 1), expected);
+                NActors::NewEvent<NPDisk::TEvChunkReserve>(owner, ownerRound, 1), expected);
         };
         auto forget = [&](ui32 chunk) {
             testCtx.TestResponse<NPDisk::TEvChunkForgetResult>(
-                new NPDisk::TEvChunkForget(owner, ownerRound, TVector<ui32>{chunk}), NKikimrProto::OK);
+                NActors::NewEvent<NPDisk::TEvChunkForget>(owner, ownerRound, TVector<ui32>{chunk}), NKikimrProto::OK);
         };
 
         // The bound is "stay strictly better than this colour", the sense
@@ -3665,7 +3835,7 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
         bool reachedCyan = false;
         for (int i = 0; i < 100000 && !reachedCyan; ++i) {
             auto space = testCtx.TestResponse<NPDisk::TEvCheckSpaceResult>(
-                new NPDisk::TEvCheckSpace(owner, ownerRound), NKikimrProto::OK);
+                NActors::NewEvent<NPDisk::TEvCheckSpace>(owner, ownerRound), NKikimrProto::OK);
             if (StatusFlagToSpaceColor(space->StatusFlags) >= TColor::CYAN) {
                 reachedCyan = true;
                 break;
@@ -3719,7 +3889,7 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
 
         auto checkColor = [&](TColor::E expected) {
             auto space = testCtx.TestResponse<NPDisk::TEvCheckSpaceResult>(
-                new NPDisk::TEvCheckSpace(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound),
+                NActors::NewEvent<NPDisk::TEvCheckSpace>(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound),
                 NKikimrProto::OK);
             UNIT_ASSERT_VALUES_EQUAL(StatusFlagToSpaceColor(space->StatusFlags), expected);
         };
@@ -3759,7 +3929,7 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
         };
 
         auto checkCapacityAlerts = [&](TColor::E expected) {
-            testCtx.Send(new TEvents::TEvWakeup());
+            testCtx.Send(NActors::NewEvent<TEvents::TEvWakeup>());
             checkPDiskCapacityAlert(expected);
             checkVDiskCapacityAlert(expected);
         };
@@ -3932,10 +4102,10 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
         int round = 2;
         const TVDiskID vDiskID(0, 1, 0, 0, 0);
         auto evInitRes = testCtx.TestResponse<NPDisk::TEvYardInitResult>(
-                new NPDisk::TEvYardInit(round, vDiskID, testCtx.TestCtx.PDiskGuid),
+                NActors::NewEvent<NPDisk::TEvYardInit>(round, vDiskID, testCtx.TestCtx.PDiskGuid),
                 NKikimrProto::OK);
         testCtx.TestResponse<NPDisk::TEvCheckSpaceResult>(
-                new NPDisk::TEvCheckSpace(evInitRes->PDiskParams->Owner, evInitRes->PDiskParams->OwnerRound),
+                NActors::NewEvent<NPDisk::TEvCheckSpace>(evInitRes->PDiskParams->Owner, evInitRes->PDiskParams->OwnerRound),
                 NKikimrProto::OK);
         round = evInitRes->PDiskParams->OwnerRound + 1;
 
@@ -3943,10 +4113,10 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
         testCtx.UpdateConfigRecreatePDisk(testCtx.GetPDiskConfig());
 
         evInitRes = testCtx.TestResponse<NPDisk::TEvYardInitResult>(
-                new NPDisk::TEvYardInit(round, vDiskID, testCtx.TestCtx.PDiskGuid),
+                NActors::NewEvent<NPDisk::TEvYardInit>(round, vDiskID, testCtx.TestCtx.PDiskGuid),
                 NKikimrProto::CORRUPTED);
         testCtx.TestResponse<NPDisk::TEvCheckSpaceResult>(
-                new NPDisk::TEvCheckSpace(evInitRes->PDiskParams->Owner, evInitRes->PDiskParams->OwnerRound),
+                NActors::NewEvent<NPDisk::TEvCheckSpace>(evInitRes->PDiskParams->Owner, evInitRes->PDiskParams->OwnerRound),
                 NKikimrProto::CORRUPTED);
     }
 
@@ -3963,13 +4133,13 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
 
         auto readChunk = [&]() {
             auto evReadRes = testCtx.TestResponse<NPDisk::TEvChunkReadResult>(
-                    new NPDisk::TEvChunkRead(mock.PDiskParams->Owner, mock.PDiskParams->OwnerRound,
+                    NActors::NewEvent<NPDisk::TEvChunkRead>(mock.PDiskParams->Owner, mock.PDiskParams->OwnerRound,
                             chunk, 0, data.size(), 0, nullptr),
                     NKikimrProto::OK);
             UNIT_ASSERT_VALUES_EQUAL(evReadRes->Data.ToString(), data);
         };
 
-        testCtx.TestResponse<NPDisk::TEvChunkWriteResult>(new NPDisk::TEvChunkWrite(mock.PDiskParams->Owner, mock.PDiskParams->OwnerRound,
+        testCtx.TestResponse<NPDisk::TEvChunkWriteResult>(NActors::NewEvent<NPDisk::TEvChunkWrite>(mock.PDiskParams->Owner, mock.PDiskParams->OwnerRound,
             chunk, 0, new NPDisk::TEvChunkWrite::TAlignedParts(TString(data)), nullptr, false, 0),
             NKikimrProto::OK);
         mock.CommitReservedChunks();
@@ -4014,25 +4184,25 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
         mock.ReserveChunk();
         const ui32 chunk = *mock.Chunks[EChunkState::RESERVED].begin();
 
-        testCtx.TestResponse<NPDisk::TEvChunkWriteResult>(new NPDisk::TEvChunkWrite(mock.PDiskParams->Owner, mock.PDiskParams->OwnerRound,
+        testCtx.TestResponse<NPDisk::TEvChunkWriteResult>(NActors::NewEvent<NPDisk::TEvChunkWrite>(mock.PDiskParams->Owner, mock.PDiskParams->OwnerRound,
             chunk, 0, new NPDisk::TEvChunkWrite::TAlignedParts(TString(data)), nullptr, false, 0),
             NKikimrProto::OK);
         mock.CommitReservedChunks();
         testCtx.TestResponse<NPDisk::TEvCheckSpaceResult>(
-                new NPDisk::TEvCheckSpace(mock.PDiskParams->Owner, mock.PDiskParams->OwnerRound),
+                NActors::NewEvent<NPDisk::TEvCheckSpace>(mock.PDiskParams->Owner, mock.PDiskParams->OwnerRound),
                 NKikimrProto::OK);
         testCtx.TestResponse<NPDisk::TEvChunkReadResult>(
-                new NPDisk::TEvChunkRead(mock.PDiskParams->Owner, mock.PDiskParams->OwnerRound,
+                NActors::NewEvent<NPDisk::TEvChunkRead>(mock.PDiskParams->Owner, mock.PDiskParams->OwnerRound,
                         chunk, 0, data.size(), 0, nullptr),
                 NKikimrProto::OK);
 
         testCtx.MainKey.Keys = { 0xABCDEF };
         testCtx.TestResponse<NPDisk::TEvYardControlResult>(
-                new NPDisk::TEvYardControl(NPDisk::TEvYardControl::PDiskStop, nullptr),
+                NActors::NewEvent<NPDisk::TEvYardControl>(NPDisk::TEvYardControl::PDiskStop, nullptr),
                 NKikimrProto::OK);
 
         testCtx.TestResponse<NPDisk::TEvYardControlResult>(
-                new NPDisk::TEvYardControl(NPDisk::TEvYardControl::PDiskStart, (void*)(&testCtx.MainKey)),
+                NActors::NewEvent<NPDisk::TEvYardControl>(NPDisk::TEvYardControl::PDiskStart, (void*)(&testCtx.MainKey)),
                 NKikimrProto::CORRUPTED);
     }
 
@@ -4042,7 +4212,7 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
         const TVDiskID vDiskID(0, 1, 0, 0, 0);
 
         auto evInitRes = testCtx.TestResponse<NPDisk::TEvYardInitResult>(
-                new NPDisk::TEvYardInit(round, vDiskID, testCtx.TestCtx.PDiskGuid),
+                NActors::NewEvent<NPDisk::TEvYardInit>(round, vDiskID, testCtx.TestCtx.PDiskGuid),
                 NKikimrProto::OK);
         round = evInitRes->PDiskParams->OwnerRound + 1;
 
@@ -4050,7 +4220,7 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
         testCtx.UpdateConfigRecreatePDisk(testCtx.GetPDiskConfig());
 
         evInitRes = testCtx.TestResponse<NPDisk::TEvYardInitResult>(
-                new NPDisk::TEvYardInit(round, vDiskID, testCtx.TestCtx.PDiskGuid),
+                NActors::NewEvent<NPDisk::TEvYardInit>(round, vDiskID, testCtx.TestCtx.PDiskGuid),
                 NKikimrProto::CORRUPTED);
     }
 
@@ -4097,7 +4267,7 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
         TVDiskID vdiskID;
 
         const auto evInitRes = testCtx.TestResponse<NPDisk::TEvYardInitResult>(
-            new NPDisk::TEvYardInit(1, vdiskID, testCtx.TestCtx.PDiskGuid),
+            NActors::NewEvent<NPDisk::TEvYardInit>(1, vdiskID, testCtx.TestCtx.PDiskGuid),
             NKikimrProto::CORRUPTED);
 
         UNIT_ASSERT_STRING_CONTAINS(evInitRes->ErrorReason, "Total chunks# 0, System chunks needed# 1, cant run with < 3 free chunks!");
@@ -4114,7 +4284,7 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
         TVDiskID vdiskID;
 
         testCtx.TestResponse<NPDisk::TEvYardInitResult>(
-            new NPDisk::TEvYardInit(1, vdiskID, testCtx.TestCtx.PDiskGuid),
+            NActors::NewEvent<NPDisk::TEvYardInit>(1, vdiskID, testCtx.TestCtx.PDiskGuid),
             NKikimrProto::CORRUPTED);
 
         bool received = false;
@@ -4141,7 +4311,7 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
 
         TActorId nodeWardenFake = testCtx.GetRuntime()->Register(new TTestActor(received));
 
-        testCtx.Send(new TEvents::TEvWakeup());
+        testCtx.Send(NActors::NewEvent<TEvents::TEvWakeup>());
 
         const ui32 firstNodeId = testCtx.GetRuntime()->GetFirstNodeId();
         testCtx.GetRuntime()->RegisterService(MakeBlobStorageNodeWardenID(firstNodeId), nodeWardenFake);
@@ -4167,7 +4337,7 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
 
             TRcBuf buf(TString(64_MB, 'a'));
             auto writeLog = [&]() {
-                testCtx.Send(new NPDisk::TEvLog(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound, 0,
+                testCtx.Send(NActors::NewEvent<NPDisk::TEvLog>(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound, 0,
                             buf, vdisk.GetLsnSeg(), nullptr));
                 const auto logRes = testCtx.Recv<NPDisk::TEvLogResult>();
                 return logRes->Status;
@@ -4197,7 +4367,7 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
             << Endl);
         for (int num_inspect=10; num_inspect>0; --num_inspect) {
             const auto evPDiskStateUpdate = testCtx.Recv<NNodeWhiteboard::TEvWhiteboard::TEvPDiskStateUpdate>();
-            NKikimrWhiteboard::TPDiskStateInfo pdiskInfo = evPDiskStateUpdate.Get()->Record;
+            NKikimrWhiteboard::TPDiskStateInfo pdiskInfo = evPDiskStateUpdate->Record;
             Cerr << (TStringBuilder() << "Got EvPDiskStateUpdate# " << evPDiskStateUpdate->ToString() << Endl);
             if (!pdiskInfo.HasSlotSizeInUnits()) {
                 continue;
@@ -4242,7 +4412,7 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
 
         // Assert NumActiveSlots == 5
         const auto evCheckSpaceResponse1 = testCtx.TestResponse<NPDisk::TEvCheckSpaceResult>(
-            new NPDisk::TEvCheckSpace(vdisk1.PDiskParams->Owner, vdisk1.PDiskParams->OwnerRound),
+            NActors::NewEvent<NPDisk::TEvCheckSpace>(vdisk1.PDiskParams->Owner, vdisk1.PDiskParams->OwnerRound),
             NKikimrProto::OK);
         UNIT_ASSERT_VALUES_EQUAL(evCheckSpaceResponse1->NumActiveSlots, 5);
         AwaitAndCheckEvPDiskStateUpdate(testCtx, 0u, 5);
@@ -4254,28 +4424,28 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
 
         // Don't restart vdisk2 yet, check NumActiveSlots
         const auto evCheckSpaceResponse2 = testCtx.TestResponse<NPDisk::TEvCheckSpaceResult>(
-            new NPDisk::TEvCheckSpace(vdisk1.PDiskParams->Owner, vdisk1.PDiskParams->OwnerRound),
+            NActors::NewEvent<NPDisk::TEvCheckSpace>(vdisk1.PDiskParams->Owner, vdisk1.PDiskParams->OwnerRound),
             NKikimrProto::OK);
         UNIT_ASSERT_VALUES_EQUAL(evCheckSpaceResponse2->NumActiveSlots, 5);
         AwaitAndCheckEvPDiskStateUpdate(testCtx, 0u, 5);
 
         // Check YardResize handler validates Owner and OwnerRound
         testCtx.TestResponse<NPDisk::TEvYardResizeResult>(
-            new NPDisk::TEvYardResize(vdisk1.PDiskParams->Owner-1, 1, 2u),
+            NActors::NewEvent<NPDisk::TEvYardResize>(vdisk1.PDiskParams->Owner-1, 1, 2u),
             NKikimrProto::INVALID_OWNER);
         testCtx.TestResponse<NPDisk::TEvYardResizeResult>(
-            new NPDisk::TEvYardResize(NPDisk::OwnerEndUser-1, 1, 2u),
+            NActors::NewEvent<NPDisk::TEvYardResize>(NPDisk::OwnerEndUser-1, 1, 2u),
             NKikimrProto::INVALID_OWNER);
         testCtx.TestResponse<NPDisk::TEvYardResizeResult>(
-            new NPDisk::TEvYardResize(NPDisk::OwnerSystem, 1, 2u),
+            NActors::NewEvent<NPDisk::TEvYardResize>(NPDisk::OwnerSystem, 1, 2u),
             NKikimrProto::ERROR);
         testCtx.TestResponse<NPDisk::TEvYardResizeResult>(
-            new NPDisk::TEvYardResize(vdisk1.PDiskParams->Owner, vdisk1.PDiskParams->OwnerRound-1, 2u),
+            NActors::NewEvent<NPDisk::TEvYardResize>(vdisk1.PDiskParams->Owner, vdisk1.PDiskParams->OwnerRound-1, 2u),
             NKikimrProto::INVALID_ROUND);
 
         // Successfull YardResize for vdiskId1 with GroupSizeInUnits=2
         testCtx.TestResponse<NPDisk::TEvYardResizeResult>(
-            new NPDisk::TEvYardResize(vdisk1.PDiskParams->Owner, vdisk1.PDiskParams->OwnerRound, 2u),
+            NActors::NewEvent<NPDisk::TEvYardResize>(vdisk1.PDiskParams->Owner, vdisk1.PDiskParams->OwnerRound, 2u),
             NKikimrProto::OK);
 
         // State 2:
@@ -4285,7 +4455,7 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
 
         // Assert NumActiveSlots == 6
         const auto evCheckSpaceResponse3 = testCtx.TestResponse<NPDisk::TEvCheckSpaceResult>(
-            new NPDisk::TEvCheckSpace(vdisk1.PDiskParams->Owner, vdisk1.PDiskParams->OwnerRound),
+            NActors::NewEvent<NPDisk::TEvCheckSpace>(vdisk1.PDiskParams->Owner, vdisk1.PDiskParams->OwnerRound),
             NKikimrProto::OK);
         UNIT_ASSERT_VALUES_EQUAL(evCheckSpaceResponse3->NumActiveSlots, 6);
         AwaitAndCheckEvPDiskStateUpdate(testCtx, 0u, 6);
@@ -4304,13 +4474,13 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
 
         // Assert NumActiveSlots == 4
         const auto evCheckSpaceResponse4 = testCtx.TestResponse<NPDisk::TEvCheckSpaceResult>(
-            new NPDisk::TEvCheckSpace(vdisk3.PDiskParams->Owner, vdisk3.PDiskParams->OwnerRound),
+            NActors::NewEvent<NPDisk::TEvCheckSpace>(vdisk3.PDiskParams->Owner, vdisk3.PDiskParams->OwnerRound),
             NKikimrProto::OK);
         UNIT_ASSERT_VALUES_EQUAL(evCheckSpaceResponse4->NumActiveSlots, 4);
         AwaitAndCheckEvPDiskStateUpdate(testCtx, 2u, 4);
     }
 
-    THolder<NPDisk::TEvCheckSpaceResult> CheckEvCheckSpace(
+    std::unique_ptr<NPDisk::TEvCheckSpaceResult> CheckEvCheckSpace(
         TActorTestContext& testCtx,
         const TVDiskMock& vdisk,
         ui32 expectedFreeChunks,
@@ -4340,7 +4510,7 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
             << " Color# " << NKikimrBlobStorage::TPDiskSpaceColor::E_Name(expectedColor)
             << Endl);
         auto evCheckSpaceResult = testCtx.TestResponse<NPDisk::TEvCheckSpaceResult>(
-            new NPDisk::TEvCheckSpace(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound),
+            NActors::NewEvent<NPDisk::TEvCheckSpace>(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound),
             NKikimrProto::OK);
         Cerr << (TStringBuilder() << "Got " << evCheckSpaceResult->ToString()
             << " NormalizedOccupancy# " << evCheckSpaceResult->NormalizedOccupancy
@@ -4409,7 +4579,7 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
         Cerr << (TStringBuilder() << "- State 2" << Endl);
 
         testCtx.TestResponse<NPDisk::TEvChangeExpectedSlotCountResult>(
-            new NPDisk::TEvChangeExpectedSlotCount(4, 0u),
+            NActors::NewEvent<NPDisk::TEvChangeExpectedSlotCount>(4, 0u),
             NKikimrProto::OK);
         pdiskConfig = testCtx.GetPDiskConfig();
         UNIT_ASSERT_VALUES_EQUAL(pdiskConfig->ExpectedSlotCount, 4);
@@ -4448,7 +4618,7 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
         Cerr << (TStringBuilder() << "- State 4" << Endl);
 
         testCtx.TestResponse<NPDisk::TEvChangeExpectedSlotCountResult>(
-            new NPDisk::TEvChangeExpectedSlotCount(2, 2u),
+            NActors::NewEvent<NPDisk::TEvChangeExpectedSlotCount>(2, 2u),
             NKikimrProto::OK);
         pdiskConfig = testCtx.GetPDiskConfig();
         UNIT_ASSERT_VALUES_EQUAL(pdiskConfig->ExpectedSlotCount, 2);
@@ -4499,7 +4669,7 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
         Cerr << (TStringBuilder() << "- State 6" << Endl);
 
         testCtx.TestResponse<NPDisk::TEvYardResizeResult>(
-            new NPDisk::TEvYardResize(vdisk2.PDiskParams->Owner, vdisk2.PDiskParams->OwnerRound, 1u),
+            NActors::NewEvent<NPDisk::TEvYardResize>(vdisk2.PDiskParams->Owner, vdisk2.PDiskParams->OwnerRound, 1u),
             NKikimrProto::OK);
         AwaitAndCheckEvPDiskStateUpdate(testCtx, 2u, 3);
 
@@ -4522,7 +4692,7 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
         Cerr << (TStringBuilder() << "- State 7" << Endl);
 
         testCtx.TestResponse<NPDisk::TEvChangeExpectedSlotCountResult>(
-            new NPDisk::TEvChangeExpectedSlotCount(8, 1u),
+            NActors::NewEvent<NPDisk::TEvChangeExpectedSlotCount>(8, 1u),
             NKikimrProto::OK);
         pdiskConfig = testCtx.GetPDiskConfig();
         UNIT_ASSERT_VALUES_EQUAL(pdiskConfig->ExpectedSlotCount, 8);
@@ -4576,8 +4746,8 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
             TPDiskCategory(NPDisk::DEVICE_TYPE_ROT, 0).GetRaw());
         config->ExpectedSlotSize = 100_MB;
         auto disk = MakeHolder<NPDisk::TPDisk>(context, config, MakeIntrusive<::NMonitoring::TDynamicCounters>());
-        auto* report = new NPDisk::TEvWhiteboardReportResult;
-        report->PDiskState = MakeHolder<NNodeWhiteboard::TEvWhiteboard::TEvPDiskStateUpdate>();
+        auto* report = NActors::NewEvent<NPDisk::TEvWhiteboardReportResult>();
+        report->PDiskState = std::make_unique<NNodeWhiteboard::TEvWhiteboard::TEvPDiskStateUpdate>();
         auto request = std::unique_ptr<NPDisk::TWhiteboardReport>(
             disk->ReqCreator.CreateFromArgs<NPDisk::TWhiteboardReport>(recipient, report));
         disk->WhiteboardReport(*request);
@@ -4605,7 +4775,7 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
 
         auto checkOwner = [&](const TVDiskMock& owner, ui32 weight, ui32 quota) {
             const auto result = testCtx.TestResponse<NPDisk::TEvCheckSpaceResult>(
-                new NPDisk::TEvCheckSpace(owner.PDiskParams->Owner, owner.PDiskParams->OwnerRound), NKikimrProto::OK);
+                NActors::NewEvent<NPDisk::TEvCheckSpace>(owner.PDiskParams->Owner, owner.PDiskParams->OwnerRound), NKikimrProto::OK);
             UNIT_ASSERT_VALUES_EQUAL(result->TotalChunks, quota);
             testCtx.SafeRunOnPDisk([&](NPDisk::TPDisk* pdisk) {
                 UNIT_ASSERT_VALUES_EQUAL(pdisk->Keeper.GetOwnerWeight(owner.PDiskParams->Owner), weight);
@@ -4613,12 +4783,12 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
         };
         auto changeSettings = [&](ui32 slotCount, ui32 slotSizeInUnits, ui64 expectedSlotSize) {
             testCtx.TestResponse<NPDisk::TEvChangeExpectedSlotCountResult>(
-                new NPDisk::TEvChangeExpectedSlotCount(slotCount, slotSizeInUnits, expectedSlotSize), NKikimrProto::OK);
+                NActors::NewEvent<NPDisk::TEvChangeExpectedSlotCount>(slotCount, slotSizeInUnits, expectedSlotSize), NKikimrProto::OK);
         };
         auto checkReportedSlotSize = [&](ui64 expectedSlotSize) {
             testCtx.SafeRunOnPDisk([&](NPDisk::TPDisk* pdisk) {
-                auto* report = new NPDisk::TEvWhiteboardReportResult;
-                report->PDiskState = MakeHolder<NNodeWhiteboard::TEvWhiteboard::TEvPDiskStateUpdate>();
+                auto* report = NActors::NewEvent<NPDisk::TEvWhiteboardReportResult>();
+                report->PDiskState = std::make_unique<NNodeWhiteboard::TEvWhiteboard::TEvPDiskStateUpdate>();
                 pdisk->InputRequest(pdisk->ReqCreator.CreateFromArgs<NPDisk::TWhiteboardReport>(testCtx.Sender, report));
             });
             const auto report = testCtx.Recv<NPDisk::TEvWhiteboardReportResult>();
@@ -4638,7 +4808,7 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
         // Resizing beyond the physical pool caps the owner's quota without affecting its neighbour.
         UNIT_ASSERT(poolSize < 900);
         testCtx.TestResponse<NPDisk::TEvYardResizeResult>(
-            new NPDisk::TEvYardResize(disk.PDiskParams->Owner, disk.PDiskParams->OwnerRound, 9), NKikimrProto::OK);
+            NActors::NewEvent<NPDisk::TEvYardResize>(disk.PDiskParams->Owner, disk.PDiskParams->OwnerRound, 9), NKikimrProto::OK);
         checkOwner(disk, 5, poolSize);
         checkOwner(otherDisk, 1, 200);
         checkReportedSlotSize(100ull * chunkSize);
@@ -4663,8 +4833,8 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
 
     void CheckFairShareMetricsWithSubChunkSlotSize(TActorTestContext& testCtx, ui64 expectedSlotSize) {
         testCtx.SafeRunOnPDisk([&](NPDisk::TPDisk* pdisk) {
-            auto* report = new NPDisk::TEvWhiteboardReportResult;
-            report->PDiskState = MakeHolder<NNodeWhiteboard::TEvWhiteboard::TEvPDiskStateUpdate>();
+            auto* report = NActors::NewEvent<NPDisk::TEvWhiteboardReportResult>();
+            report->PDiskState = std::make_unique<NNodeWhiteboard::TEvWhiteboard::TEvPDiskStateUpdate>();
             pdisk->InputRequest(pdisk->ReqCreator.CreateFromArgs<NPDisk::TWhiteboardReport>(testCtx.Sender, report));
         });
         const auto report = testCtx.Recv<NPDisk::TEvWhiteboardReportResult>();
@@ -4698,7 +4868,7 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
             return pdisk->Keeper.GetUserChunkPoolSize();
         });
         const auto result = testCtx.TestResponse<NPDisk::TEvCheckSpaceResult>(
-            new NPDisk::TEvCheckSpace(disk.PDiskParams->Owner, disk.PDiskParams->OwnerRound), NKikimrProto::OK);
+            NActors::NewEvent<NPDisk::TEvCheckSpace>(disk.PDiskParams->Owner, disk.PDiskParams->OwnerRound), NKikimrProto::OK);
         UNIT_ASSERT_VALUES_EQUAL(result->TotalChunks, poolSize / 8 * 2);
         UNIT_ASSERT_VALUES_EQUAL(result->ExpectedSlotCount, 8);
         UNIT_ASSERT_VALUES_EQUAL(result->NumActiveSlots, 2);
@@ -4719,15 +4889,15 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
         });
         auto checkSpace = [&] {
             return testCtx.TestResponse<NPDisk::TEvCheckSpaceResult>(
-                new NPDisk::TEvCheckSpace(disk.PDiskParams->Owner, disk.PDiskParams->OwnerRound), NKikimrProto::OK);
+                NActors::NewEvent<NPDisk::TEvCheckSpace>(disk.PDiskParams->Owner, disk.PDiskParams->OwnerRound), NKikimrProto::OK);
         };
 
         for (ui64 expectedSlotSize : {ui64{0}, ui64{100} * chunkSize}) {
             testCtx.TestResponse<NPDisk::TEvChangeExpectedSlotCountResult>(
-                new NPDisk::TEvChangeExpectedSlotCount(8, 2, expectedSlotSize), NKikimrProto::OK);
+                NActors::NewEvent<NPDisk::TEvChangeExpectedSlotCount>(8, 2, expectedSlotSize), NKikimrProto::OK);
             const auto before = checkSpace();
             testCtx.TestResponse<NPDisk::TEvChangeExpectedSlotCountResult>(
-                new NPDisk::TEvChangeExpectedSlotCount(4, 4, chunkSize - 1), NKikimrProto::OK);
+                NActors::NewEvent<NPDisk::TEvChangeExpectedSlotCount>(4, 4, chunkSize - 1), NKikimrProto::OK);
             const auto after = checkSpace();
             UNIT_ASSERT_VALUES_EQUAL(after->TotalChunks, poolSize / 4);
             UNIT_ASSERT_VALUES_EQUAL(after->UsedChunks, before->UsedChunks);
@@ -4748,13 +4918,13 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
 
         // Exactly one physical chunk is valid; zero still disables fixed-size quotas.
         testCtx.TestResponse<NPDisk::TEvChangeExpectedSlotCountResult>(
-            new NPDisk::TEvChangeExpectedSlotCount(8, 0, chunkSize), NKikimrProto::OK);
+            NActors::NewEvent<NPDisk::TEvChangeExpectedSlotCount>(8, 0, chunkSize), NKikimrProto::OK);
         UNIT_ASSERT_VALUES_EQUAL(checkSpace()->TotalChunks, 3);
         testCtx.GracefulPDiskRestart();
         disk.InitFull(3);
         UNIT_ASSERT_VALUES_EQUAL(checkSpace()->TotalChunks, 3);
         testCtx.TestResponse<NPDisk::TEvChangeExpectedSlotCountResult>(
-            new NPDisk::TEvChangeExpectedSlotCount(8, 2, 0), NKikimrProto::OK);
+            NActors::NewEvent<NPDisk::TEvChangeExpectedSlotCount>(8, 2, 0), NKikimrProto::OK);
         UNIT_ASSERT_GT(checkSpace()->TotalChunks, 3);
     }
 
@@ -4778,7 +4948,7 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
         vdisk.SendEvLogSync();
 
         const auto evCheckSpaceResult = testCtx.TestResponse<NPDisk::TEvCheckSpaceResult>(
-            new NPDisk::TEvCheckSpace(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound),
+            NActors::NewEvent<NPDisk::TEvCheckSpace>(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound),
             NKikimrProto::OK);
 
         const ui32 expectedHardLimitChunks = expectedSlotSize / formatChunkSize;
@@ -4810,15 +4980,15 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
 
         auto check = [&](TVDiskMock& disk, ui32 quota, ui32 groupSizeInUnits, ui32 slotSizeInUnits, ui32 numActiveSlots) {
             const auto result = testCtx.TestResponse<NPDisk::TEvCheckSpaceResult>(
-                new NPDisk::TEvCheckSpace(disk.PDiskParams->Owner, disk.PDiskParams->OwnerRound), NKikimrProto::OK);
+                NActors::NewEvent<NPDisk::TEvCheckSpace>(disk.PDiskParams->Owner, disk.PDiskParams->OwnerRound), NKikimrProto::OK);
             UNIT_ASSERT_VALUES_EQUAL(result->TotalChunks, quota);
             UNIT_ASSERT_VALUES_EQUAL(result->NumActiveSlots, numActiveSlots);
             UNIT_ASSERT_VALUES_EQUAL(testCtx.GetPDiskConfig()->SlotSizeInUnits, slotSizeInUnits);
             testCtx.SafeRunOnPDisk([&](NPDisk::TPDisk* pdisk) {
                 const auto owner = disk.PDiskParams->Owner;
                 UNIT_ASSERT_VALUES_EQUAL(pdisk->Keeper.GetOwnerWeight(owner), TPDiskConfig::GetOwnerWeight(groupSizeInUnits, slotSizeInUnits));
-                auto* report = new NPDisk::TEvWhiteboardReportResult;
-                report->PDiskState = MakeHolder<NNodeWhiteboard::TEvWhiteboard::TEvPDiskStateUpdate>();
+                auto* report = NActors::NewEvent<NPDisk::TEvWhiteboardReportResult>();
+                report->PDiskState = std::make_unique<NNodeWhiteboard::TEvWhiteboard::TEvPDiskStateUpdate>();
                 pdisk->InputRequest(pdisk->ReqCreator.CreateFromArgs<NPDisk::TWhiteboardReport>(testCtx.Sender, report));
             });
             const auto report = testCtx.Recv<NPDisk::TEvWhiteboardReportResult>();
@@ -4851,18 +5021,18 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
         check(single, 100, 1, 2, 2);
         check(twice, 200, 2, 2, 2);
         testCtx.TestResponse<NPDisk::TEvChangeExpectedSlotCountResult>(
-            new NPDisk::TEvChangeExpectedSlotCount(8, 0, 50ull * chunkSize + chunkSize - 1), NKikimrProto::OK);
+            NActors::NewEvent<NPDisk::TEvChangeExpectedSlotCount>(8, 0, 50ull * chunkSize + chunkSize - 1), NKikimrProto::OK);
         check(single, 50, 1, 0, 3);
         check(twice, 100, 2, 0, 3);
 
         testCtx.TestResponse<NPDisk::TEvYardResizeResult>(
-            new NPDisk::TEvYardResize(twice.PDiskParams->Owner, twice.PDiskParams->OwnerRound, 3), NKikimrProto::OK);
+            NActors::NewEvent<NPDisk::TEvYardResize>(twice.PDiskParams->Owner, twice.PDiskParams->OwnerRound, 3), NKikimrProto::OK);
         check(twice, 150, 3, 0, 4);
 
         testCtx.TestResponse<NPDisk::TEvChangeExpectedSlotCountResult>(
-            new NPDisk::TEvChangeExpectedSlotCount(8, 2, 0), NKikimrProto::OK);
+            NActors::NewEvent<NPDisk::TEvChangeExpectedSlotCount>(8, 2, 0), NKikimrProto::OK);
         const auto result = testCtx.TestResponse<NPDisk::TEvCheckSpaceResult>(
-            new NPDisk::TEvCheckSpace(twice.PDiskParams->Owner, twice.PDiskParams->OwnerRound), NKikimrProto::OK);
+            NActors::NewEvent<NPDisk::TEvCheckSpace>(twice.PDiskParams->Owner, twice.PDiskParams->OwnerRound), NKikimrProto::OK);
         UNIT_ASSERT_VALUES_EQUAL(result->NumActiveSlots, 3);
         testCtx.SafeRunOnPDisk([&](NPDisk::TPDisk* pdisk) {
             UNIT_ASSERT_VALUES_EQUAL(pdisk->Keeper.GetOwnerWeight(single.PDiskParams->Owner), 1);
@@ -4870,7 +5040,7 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
         });
 
         testCtx.TestResponse<NPDisk::TEvChangeExpectedSlotCountResult>(
-            new NPDisk::TEvChangeExpectedSlotCount(8, 0, 50ull * chunkSize + chunkSize - 1), NKikimrProto::OK);
+            NActors::NewEvent<NPDisk::TEvChangeExpectedSlotCount>(8, 0, 50ull * chunkSize + chunkSize - 1), NKikimrProto::OK);
         check(single, 50, 1, 0, 4);
         check(twice, 150, 3, 0, 4);
     }
@@ -4905,12 +5075,12 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
         const TString writeData = PrepareData(vdisk.PDiskParams->AppendBlockSize);
         const ui32 offset = userAccessibleChunkSize - writeData.size();
         testCtx.TestResponse<NPDisk::TEvChunkWriteResult>(
-            new NPDisk::TEvChunkWrite(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound,
+            NActors::NewEvent<NPDisk::TEvChunkWrite>(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound,
                 chunk, offset, new NPDisk::TEvChunkWrite::TAlignedParts(TString(writeData)), nullptr, false, 0),
             NKikimrProto::OK);
 
         const auto readRes = testCtx.TestResponse<NPDisk::TEvChunkReadResult>(
-            new NPDisk::TEvChunkRead(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound,
+            NActors::NewEvent<NPDisk::TEvChunkRead>(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound,
                 chunk, offset, writeData.size(), 0, nullptr),
             NKikimrProto::OK);
         UNIT_ASSERT_VALUES_EQUAL(readRes->Data.ToString(), writeData);
@@ -4972,7 +5142,7 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
 
         const TString writeData = PrepareData(4096);
         testCtx.TestResponse<NPDisk::TEvChunkWriteResult>(
-            new NPDisk::TEvChunkWrite(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound,
+            NActors::NewEvent<NPDisk::TEvChunkWrite>(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound,
                 chunk, 0, new NPDisk::TEvChunkWrite::TAlignedParts(TString(writeData)), nullptr, false, 0),
             NKikimrProto::OK);
 
@@ -4988,7 +5158,7 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
         UNIT_ASSERT_VALUES_EQUAL(vdisk.PDiskParams->ChunkSize, userAccessibleChunkSize);
 
         const auto readRes = testCtx.TestResponse<NPDisk::TEvChunkReadResult>(
-            new NPDisk::TEvChunkRead(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound,
+            NActors::NewEvent<NPDisk::TEvChunkRead>(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound,
                 chunk, 0, writeData.size(), 0, nullptr),
             NKikimrProto::OK);
         UNIT_ASSERT_VALUES_EQUAL(readRes->Data.ToString(), writeData);
@@ -5010,7 +5180,7 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
 
         const TString writeData = PrepareData(4096);
         testCtx.TestResponse<NPDisk::TEvChunkWriteResult>(
-            new NPDisk::TEvChunkWrite(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound,
+            NActors::NewEvent<NPDisk::TEvChunkWrite>(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound,
                 chunk, 0, new NPDisk::TEvChunkWrite::TAlignedParts(TString(writeData)), nullptr, false, 0),
             NKikimrProto::OK);
 
@@ -5024,7 +5194,7 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
 
         vdisk.InitFull();
         const auto readRes = testCtx.TestResponse<NPDisk::TEvChunkReadResult>(
-            new NPDisk::TEvChunkRead(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound,
+            NActors::NewEvent<NPDisk::TEvChunkRead>(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound,
                 chunk, 0, writeData.size(), 0, nullptr),
             NKikimrProto::OK);
         UNIT_ASSERT_VALUES_EQUAL(readRes->Data.ToString(), writeData);
@@ -5043,7 +5213,7 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
 
         auto checkSpace = [&](TVDiskMock &vdisk) {
             return testCtx.TestResponse<NPDisk::TEvCheckSpaceResult>(
-                new NPDisk::TEvCheckSpace(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound),
+                NActors::NewEvent<NPDisk::TEvCheckSpace>(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound),
                 NKikimrProto::OK);
         };
 
@@ -5051,7 +5221,7 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
         ui32 dynamicChunks = 0;
         while (StatusFlagToSpaceColor(checkSpace(dynamicVDisk)->StatusFlags) < TColor::YELLOW) {
             testCtx.TestResponse<NPDisk::TEvChunkReserveResult>(
-                new NPDisk::TEvChunkReserve(dynamicVDisk.PDiskParams->Owner, dynamicVDisk.PDiskParams->OwnerRound, 1),
+                NActors::NewEvent<NPDisk::TEvChunkReserve>(dynamicVDisk.PDiskParams->Owner, dynamicVDisk.PDiskParams->OwnerRound, 1),
                 NKikimrProto::OK);
             ++dynamicChunks;
         }
@@ -5102,9 +5272,9 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
         const ui32 slotSizeInUnits = 0;
 
         testCtx.TestResponse<NPDisk::TEvChangeExpectedSlotCountResult>(
-            new NPDisk::TEvChangeExpectedSlotCount(expectedSlotCount, slotSizeInUnits),
+            NActors::NewEvent<NPDisk::TEvChangeExpectedSlotCount>(expectedSlotCount, slotSizeInUnits),
             NKikimrProto::OK);
-        testCtx.Send(new TEvents::TEvWakeup());
+        testCtx.Send(NActors::NewEvent<TEvents::TEvWakeup>());
         waitForPDiskStateUpdate(expectedSlotCount, 0);
 
         const ui64 formulaSlotSizeBytes = testCtx.SafeRunOnPDisk([&](const NPDisk::TPDisk* pdisk) {
@@ -5117,9 +5287,9 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
         UNIT_ASSERT_VALUES_UNEQUAL(expectedSlotSize, formulaSlotSizeBytes);
 
         testCtx.TestResponse<NPDisk::TEvChangeExpectedSlotCountResult>(
-            new NPDisk::TEvChangeExpectedSlotCount(expectedSlotCount, slotSizeInUnits, expectedSlotSize),
+            NActors::NewEvent<NPDisk::TEvChangeExpectedSlotCount>(expectedSlotCount, slotSizeInUnits, expectedSlotSize),
             NKikimrProto::OK);
-        testCtx.Send(new TEvents::TEvWakeup());
+        testCtx.Send(NActors::NewEvent<TEvents::TEvWakeup>());
         waitForPDiskStateUpdate(expectedSlotCount, expectedSlotSize);
 
         UNIT_ASSERT_VALUES_EQUAL(getSlotSizeBytes(), 3ull * chunkSize);
@@ -5145,7 +5315,7 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
         // Fill the CommonLog by writing large log entries
         TRcBuf buf(TString(64_MB, 'a'));
         auto writeLog = [&]() {
-            testCtx.Send(new NPDisk::TEvLog(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound, 0,
+            testCtx.Send(NActors::NewEvent<NPDisk::TEvLog>(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound, 0,
                         buf, vdisk.GetLsnSeg(), nullptr));
             const auto logRes = testCtx.Recv<NPDisk::TEvLogResult>();
             return logRes->Status;
@@ -5155,7 +5325,7 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
 
         // State 1: VDisk is empty while CommonLog is full
         auto evCheckSpaceResult = testCtx.TestResponse<NPDisk::TEvCheckSpaceResult>(
-            new NPDisk::TEvCheckSpace(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound),
+            NActors::NewEvent<NPDisk::TEvCheckSpace>(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound),
             NKikimrProto::OK);
         Cerr << (TStringBuilder() << "Got " << evCheckSpaceResult->ToString() << Endl);
         UNIT_ASSERT_VALUES_EQUAL(evCheckSpaceResult->UsedChunks, 0);
@@ -5165,7 +5335,7 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
         bool foundPDiskCapacityAlert = false;
         for (int num_inspect = 10; num_inspect > 0; --num_inspect) {
             const auto evPDiskStateUpdate = testCtx.Recv<NNodeWhiteboard::TEvWhiteboard::TEvPDiskStateUpdate>();
-            NKikimrWhiteboard::TPDiskStateInfo pdiskInfo = evPDiskStateUpdate.Get()->Record;
+            NKikimrWhiteboard::TPDiskStateInfo pdiskInfo = evPDiskStateUpdate->Record;
             Cerr << (TStringBuilder() << "Got EvPDiskStateUpdate {" << pdiskInfo.ShortDebugString() << "}" << Endl);
             if (!pdiskInfo.HasPDiskCapacityAlert()) {
                 continue;
@@ -5201,21 +5371,21 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
         auto parts = MakeIntrusive<NPDisk::TEvChunkWrite::TAlignedParts>(TString(123, '0'));
 
         // write to own chunk is OK
-        testCtx.TestResponse<NPDisk::TEvChunkWriteResult>(new NPDisk::TEvChunkWrite(
+        testCtx.TestResponse<NPDisk::TEvChunkWriteResult>(NActors::NewEvent<NPDisk::TEvChunkWrite>(
             vdisk1.PDiskParams->Owner, vdisk1.PDiskParams->OwnerRound,
             chunk1, 0, parts, nullptr, false, 0),
             NKikimrProto::OK);
-        testCtx.TestResponse<NPDisk::TEvChunkWriteResult>(new NPDisk::TEvChunkWrite(
+        testCtx.TestResponse<NPDisk::TEvChunkWriteResult>(NActors::NewEvent<NPDisk::TEvChunkWrite>(
             vdisk2.PDiskParams->Owner, vdisk2.PDiskParams->OwnerRound,
             chunk2, 0, parts, nullptr, false, 0),
             NKikimrProto::OK);
 
         // write to neighbour's chunk is ERROR
-        testCtx.TestResponse<NPDisk::TEvChunkWriteResult>(new NPDisk::TEvChunkWrite(
+        testCtx.TestResponse<NPDisk::TEvChunkWriteResult>(NActors::NewEvent<NPDisk::TEvChunkWrite>(
             vdisk1.PDiskParams->Owner, vdisk1.PDiskParams->OwnerRound,
             chunk2, 0, parts, nullptr, false, 0),
             NKikimrProto::ERROR);
-        testCtx.TestResponse<NPDisk::TEvChunkWriteResult>(new NPDisk::TEvChunkWrite(
+        testCtx.TestResponse<NPDisk::TEvChunkWriteResult>(NActors::NewEvent<NPDisk::TEvChunkWrite>(
             vdisk2.PDiskParams->Owner, vdisk2.PDiskParams->OwnerRound,
             chunk1, 0, parts, nullptr, false, 0),
             NKikimrProto::ERROR);
@@ -5246,13 +5416,13 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
 
             vdisk.InitFull();
             for (ui32 i = 0; i < 100; ++i) {
-                testCtx.Send(new NPDisk::TEvLog(
+                testCtx.Send(NActors::NewEvent<NPDisk::TEvLog>(
                     vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound, 0, TRcBuf(PrepareData(logBuffSize)), vdisk.GetLsnSeg(), nullptr));
                 auto parts = MakeIntrusive<NPDisk::TEvChunkWrite::TAlignedParts>(PrepareData(chunkBuffSize));
-                testCtx.Send(new NPDisk::TEvChunkWrite(
+                testCtx.Send(NActors::NewEvent<NPDisk::TEvChunkWrite>(
                     vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound,
                     chunk, 0, parts, nullptr, false, 0));
-                testCtx.Send(new NPDisk::TEvChunkRead(
+                testCtx.Send(NActors::NewEvent<NPDisk::TEvChunkRead>(
                     vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound,
                     chunk, 0, chunkBuffSize, 0, nullptr));
             }
@@ -5335,12 +5505,12 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
             Cerr << "offset# " << offset << " size# " << size << Endl;
             NPDisk::TEvChunkWrite::TPartsPtr parts = GenParts(rng, size);
             testCtx.TestResponse<NPDisk::TEvChunkWriteResult>(
-                    new NPDisk::TEvChunkWrite(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound,
+                    NActors::NewEvent<NPDisk::TEvChunkWrite>(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound,
                         reservedChunk, offset, parts, nullptr, false, 0),
                     NKikimrProto::OK);
             auto res = testCtx.TestResponse<NPDisk::TEvChunkReadResult>(
-                    new NPDisk::TEvChunkRead(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound,
-                        reservedChunk, offset, size, 0, 0),
+                    NActors::NewEvent<NPDisk::TEvChunkRead>(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound,
+                        reservedChunk, offset, size, 0, nullptr),
                     NKikimrProto::OK);
             Cerr << ConvertIPartsToString(parts.Get()).size() << " ?= " << res->Data.ToString().size() << Endl;
             UNIT_ASSERT_EQUAL(ConvertIPartsToString(parts.Get()).size(), res->Data.ToString().size());
@@ -5391,12 +5561,12 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
             for (ui32 offset = 0; offset <= vdisk.PDiskParams->ChunkSize - size; offset += size) {
                 NPDisk::TEvChunkWrite::TPartsPtr parts = GenAlignedPart(size, useRope);
                 testCtx.TestResponse<NPDisk::TEvChunkWriteResult>(
-                        new NPDisk::TEvChunkWrite(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound,
+                        NActors::NewEvent<NPDisk::TEvChunkWrite>(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound,
                             reservedChunk, offset, parts, nullptr, false, 0),
                         NKikimrProto::OK);
                 auto res = testCtx.TestResponse<NPDisk::TEvChunkReadResult>(
-                        new NPDisk::TEvChunkRead(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound,
-                            reservedChunk, offset, size, 0, 0),
+                        NActors::NewEvent<NPDisk::TEvChunkRead>(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound,
+                            reservedChunk, offset, size, 0, nullptr),
                         NKikimrProto::OK);
                 written += size;
                 UNIT_ASSERT_EQUAL(ConvertIPartsToString(parts.Get()).size(), res->Data.ToString().size());
@@ -5437,7 +5607,7 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
             for (ui32 offset = 1; offset < blockSize; offset += rng.Uniform(1, blockSize / 20)) {
                 NPDisk::TEvChunkWrite::TPartsPtr parts = GenParts(rng, 1);
                 testCtx.TestResponse<NPDisk::TEvChunkWriteResult>(
-                        new NPDisk::TEvChunkWrite(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound,
+                        NActors::NewEvent<NPDisk::TEvChunkWrite>(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound,
                             reservedChunk, offset, parts, nullptr, false, 0),
                         NKikimrProto::ERROR);
             }
@@ -5469,13 +5639,13 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
 
                 vdisk.InitFull();
                 for (ui32 i = 0; i < 100; ++i) {
-                    testCtx.Send(new NPDisk::TEvLog(
+                    testCtx.Send(NActors::NewEvent<NPDisk::TEvLog>(
                         vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound, 0, TRcBuf(PrepareData(logBuffSize)), vdisk.GetLsnSeg(), nullptr));
                     auto parts = MakeIntrusive<NPDisk::TEvChunkWrite::TAlignedParts>(PrepareData(chunkBuffSize));
-                    testCtx.Send(new NPDisk::TEvChunkWrite(
+                    testCtx.Send(NActors::NewEvent<NPDisk::TEvChunkWrite>(
                         vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound,
                         chunk, 0, parts, nullptr, false, 0));
-                    testCtx.Send(new NPDisk::TEvChunkRead(
+                    testCtx.Send(NActors::NewEvent<NPDisk::TEvChunkRead>(
                         vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound,
                         chunk, 0, chunkBuffSize, 0, nullptr));
                 }
@@ -5508,7 +5678,7 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
             testCtx.Settings.PlainDataChunks = true;
             testCtx.UpdateConfigRecreatePDisk(cfg, true);
             testCtx.TestResponse<NPDisk::TEvChunkReadResult>(
-                new NPDisk::TEvChunkRead( vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound,
+                NActors::NewEvent<NPDisk::TEvChunkRead>( vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound,
                     chunk, 0, chunkBuffSize, 0, nullptr),
                 NKikimrProto::CORRUPTED);
 
@@ -5555,23 +5725,23 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
 
 
         testCtx.TestResponse<NPDisk::TEvYardControlResult>(
-            new NPDisk::TEvYardControl(NPDisk::TEvYardControl::ActionPause, nullptr),
+            NActors::NewEvent<NPDisk::TEvYardControl>(NPDisk::TEvYardControl::ActionPause, nullptr),
             NKikimrProto::OK);
 
         for (ui64 p = 0; p < priorities.size(); ++p) {
             for (size_t i = 0; i < eventsToSend; ++i) {
                 if (read) {
-                    testCtx.Send(new NPDisk::TEvChunkRead(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound,
+                    testCtx.Send(NActors::NewEvent<NPDisk::TEvChunkRead>(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound,
                             chunks[p], 0, size, priorities[p], (void*)p));
                 } else {
-                    testCtx.Send(new NPDisk::TEvChunkWrite(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound,
+                    testCtx.Send(NActors::NewEvent<NPDisk::TEvChunkWrite>(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound,
                                 chunks[p], 0, parts, (void*)p, false, priorities[p]));
                 }
             }
         }
         Cout << (read ? "read" : "write") << " load. Time spent to send " << eventsToSend << " events# " << t.Get() << Endl;
         testCtx.TestResponse<NPDisk::TEvYardControlResult>(
-            new NPDisk::TEvYardControl(NPDisk::TEvYardControl::ActionResume, nullptr),
+            NActors::NewEvent<NPDisk::TEvYardControl>(NPDisk::TEvYardControl::ActionResume, nullptr),
             NKikimrProto::OK);
 
         std::vector<size_t> results(priorities.size(), 0);
@@ -5609,7 +5779,7 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
         TPDiskSchedulerConfig cfg;
         cfg.LowReadWeight = 42;
 
-        auto *ev = new NPDisk::TEvConfigureScheduler(owner, ownerRound);
+        auto *ev = NActors::NewEvent<NPDisk::TEvConfigureScheduler>(owner, ownerRound);
         ev->SchedulerCfg = cfg;
         testCtx.TestResponse<NPDisk::TEvConfigureSchedulerResult>(ev, NKikimrProto::OK);
 
@@ -5715,7 +5885,7 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
 
         auto sendCompWrite = [&] {
             const TChunkIdx chunk = compChunks[compSent % compChunks.size()];
-            testCtx.Send(new NPDisk::TEvChunkWrite(
+            testCtx.Send(NActors::NewEvent<NPDisk::TEvChunkWrite>(
                     compVDisk.PDiskParams->Owner, compVDisk.PDiskParams->OwnerRound,
                     chunk, 0, compParts, compCookie, false, HullComp));
             ++compSent;
@@ -5725,7 +5895,7 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
             const TChunkIdx chunk = rtChunks[rtSent % rtChunks.size()];
             rtWriteStartedAt = TInstant::Now();
             // Intentional: write request with NPriRead::HullOnlineRt to reproduce production traffic tagging.
-            testCtx.Send(new NPDisk::TEvChunkWrite(
+            testCtx.Send(NActors::NewEvent<NPDisk::TEvChunkWrite>(
                     rtVDisk.PDiskParams->Owner, rtVDisk.PDiskParams->OwnerRound,
                     chunk, 0, rtParts, rtCookie, false, NPriRead::HullOnlineRt));
             ++rtSent;
@@ -5839,7 +6009,7 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
 
         auto restartPDiskFromErrorState = [&] {
             testCtx.TestResponse<NPDisk::TEvYardControlResult>(
-                new NPDisk::TEvYardControl(NPDisk::TEvYardControl::PDiskStart, reinterpret_cast<void*>(&testCtx.MainKey)),
+                NActors::NewEvent<NPDisk::TEvYardControl>(NPDisk::TEvYardControl::PDiskStart, reinterpret_cast<void*>(&testCtx.MainKey)),
                 NKikimrProto::OK);
         };
 
@@ -5861,7 +6031,7 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
         };
 
         auto assertVDiskInitFails = [&] {
-            testCtx.Send(new NPDisk::TEvYardInit(TVDiskMock::OwnerRound.fetch_add(1), vdisk.VDiskID,
+            testCtx.Send(NActors::NewEvent<NPDisk::TEvYardInit>(TVDiskMock::OwnerRound.fetch_add(1), vdisk.VDiskID,
                 testCtx.TestCtx.PDiskGuid, testCtx.Sender));
             const auto evInitRes = testCtx.Recv<NPDisk::TEvYardInitResult>();
             UNIT_ASSERT_C(evInitRes->Status != NKikimrProto::OK, evInitRes->ToString());
@@ -5892,11 +6062,11 @@ Y_UNIT_TEST_SUITE(TPDiskTest) {
 
 Y_UNIT_TEST_SUITE(PDiskCompatibilityInfo) {
     using TCurrent = NKikimrConfig::TCurrentCompatibilityInfo;
-    THolder<NPDisk::TEvYardInitResult> RestartPDisk(TActorTestContext& testCtx, ui32 pdiskId, TVDiskMock& vdisk, TCurrent* newInfo) {
+    std::unique_ptr<NPDisk::TEvYardInitResult> RestartPDisk(TActorTestContext& testCtx, ui32 pdiskId, TVDiskMock& vdisk, TCurrent* newInfo) {
         TCompatibilityInfoTest::Reset(newInfo);
         Y_UNUSED(pdiskId);
         testCtx.GracefulPDiskRestart();
-        testCtx.Send(new NPDisk::TEvYardInit(vdisk.OwnerRound.fetch_add(1), vdisk.VDiskID, testCtx.TestCtx.PDiskGuid));
+        testCtx.Send(NActors::NewEvent<NPDisk::TEvYardInit>(vdisk.OwnerRound.fetch_add(1), vdisk.VDiskID, testCtx.TestCtx.PDiskGuid));
         return testCtx.Recv<NPDisk::TEvYardInitResult>();
     }
 
@@ -6052,12 +6222,12 @@ Y_UNIT_TEST_SUITE(WilsonTrace) {
         NPDisk::TEvChunkWrite::TPartsPtr parts = GenParts(rng, size);
         Ctest << "offset# " << offset << " size# " << size << Endl;
         testCtx.TestResponse<NPDisk::TEvChunkWriteResult>(
-                new NPDisk::TEvChunkWrite(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound,
+                NActors::NewEvent<NPDisk::TEvChunkWrite>(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound,
                     reservedChunk, offset, parts, nullptr, false, 0),
                 NKikimrProto::OK);
         testCtx.TestResponse<NPDisk::TEvChunkReadResult>(
-                new NPDisk::TEvChunkRead(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound,
-                    reservedChunk, offset, size, 0, 0),
+                NActors::NewEvent<NPDisk::TEvChunkRead>(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound,
+                    reservedChunk, offset, size, 0, nullptr),
                 NKikimrProto::OK);
 
         UNIT_ASSERT(uploader->BuildTraceTrees());
@@ -6093,7 +6263,7 @@ Y_UNIT_TEST_SUITE(ReadOnlyPDisk) {
             .ReadOnly = true,
         }};
         auto res = testCtx.TestResponse<NPDisk::TEvYardControlResult>(
-                new NPDisk::TEvYardControl(NPDisk::TEvYardControl::PDiskStart, (void*)(&testCtx.MainKey)),
+                NActors::NewEvent<NPDisk::TEvYardControl>(NPDisk::TEvYardControl::PDiskStart, (void*)(&testCtx.MainKey)),
                 NKikimrProto::CORRUPTED);
 
         UNIT_ASSERT_STRING_CONTAINS(res->ErrorReason, "Magic sector is not present on disk");
@@ -6105,7 +6275,7 @@ Y_UNIT_TEST_SUITE(ReadOnlyPDisk) {
             .InitiallyZeroed = true,
         }};
         auto res = testCtx.TestResponse<NPDisk::TEvYardControlResult>(
-                new NPDisk::TEvYardControl(NPDisk::TEvYardControl::PDiskStart, (void*)(&testCtx.MainKey)),
+                NActors::NewEvent<NPDisk::TEvYardControl>(NPDisk::TEvYardControl::PDiskStart, (void*)(&testCtx.MainKey)),
                 NKikimrProto::CORRUPTED);
 
         UNIT_ASSERT_STRING_CONTAINS(res->ErrorReason, "PDisk is in read-only mode");
@@ -6129,10 +6299,10 @@ Y_UNIT_TEST_SUITE(ReadOnlyPDisk) {
     auto CheckReadOnlyRequest(Args&&... args) {
         return [args = std::make_tuple(std::forward<Args>(args)...)](TActorTestContext& testCtx) {
             Request* req = std::apply([](auto&&... unpackedArgs) {
-                return new Request(std::forward<decltype(unpackedArgs)>(unpackedArgs)...);
+                return NActors::NewEvent<Request>(std::forward<decltype(unpackedArgs)>(unpackedArgs)...);
             }, args);
 
-            THolder<Response> res = testCtx.TestResponse<Response>(req);
+            auto res = testCtx.TestResponse<Response>(req);
 
             UNIT_ASSERT_VALUES_EQUAL(res->Status, ExpectedStatus);
             UNIT_ASSERT_STRING_CONTAINS(res->ErrorReason, "PDisk is in read-only mode");
@@ -6207,14 +6377,14 @@ Y_UNIT_TEST_SUITE(ReadOnlyPDisk) {
         using NTestSuiteTPDiskTest::CheckEvCheckSpace;
 
         testCtx.TestResponse<NPDisk::TEvYardResizeResult>(
-            new NPDisk::TEvYardResize(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound, 4u),
+            NActors::NewEvent<NPDisk::TEvYardResize>(vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound, 4u),
             NKikimrProto::OK);
 
         AwaitAndCheckEvPDiskStateUpdate(testCtx, 0u, 4);
         CheckEvCheckSpace(testCtx, vdisk, sharedQuota, sharedQuota, 0, 0.0, 0.0, 0.0, 1, 4, TColor::GREEN);
 
         testCtx.TestResponse<NPDisk::TEvChangeExpectedSlotCountResult>(
-            new NPDisk::TEvChangeExpectedSlotCount(8, 2u),
+            NActors::NewEvent<NPDisk::TEvChangeExpectedSlotCount>(8, 2u),
             NKikimrProto::OK);
         auto pdiskConfig = testCtx.GetPDiskConfig();
         UNIT_ASSERT_VALUES_EQUAL(pdiskConfig->ExpectedSlotCount, 8);
@@ -6230,7 +6400,7 @@ Y_UNIT_TEST_SUITE(ShredPDisk) {
         ui64 shredGeneration = 1;
         TActorTestContext testCtx{{}};
         TVDiskMock vdisk(&testCtx);
-        THolder<NPDisk::TEvShredPDiskResult> res = testCtx.TestResponse<NPDisk::TEvShredPDiskResult>(new NPDisk::TEvShredPDisk(shredGeneration), NKikimrProto::OK);
+        auto res = testCtx.TestResponse<NPDisk::TEvShredPDiskResult>(NActors::NewEvent<NPDisk::TEvShredPDisk>(shredGeneration), NKikimrProto::OK);
         UNIT_ASSERT_VALUES_EQUAL(res->ErrorReason, "");
         UNIT_ASSERT_VALUES_EQUAL(res->ShredGeneration, shredGeneration);
     }
@@ -6240,10 +6410,10 @@ Y_UNIT_TEST_SUITE(ShredPDisk) {
         TVDiskMock vdisk(&testCtx);
         vdisk.InitFull();
         vdisk.SendEvLogSync();
-        testCtx.Send(new NPDisk::TEvShredPDisk(shredGeneration));
+        testCtx.Send(NActors::NewEvent<NPDisk::TEvShredPDisk>(shredGeneration));
         vdisk.RespondToPreShredCompact(shredGeneration, NKikimrProto::OK, "");
         vdisk.RespondToCutLog();
-        THolder<NPDisk::TEvShredPDiskResult> res = testCtx.TestResponse<NPDisk::TEvShredPDiskResult>(nullptr, NKikimrProto::OK);
+        auto res = testCtx.TestResponse<NPDisk::TEvShredPDiskResult>(nullptr, NKikimrProto::OK);
         UNIT_ASSERT_VALUES_EQUAL(res->ErrorReason, "");
         UNIT_ASSERT_VALUES_EQUAL(res->ShredGeneration, shredGeneration);
     }
@@ -6253,14 +6423,14 @@ Y_UNIT_TEST_SUITE(ShredPDisk) {
         TVDiskMock vdisk(&testCtx);
         vdisk.InitFull();
         vdisk.SendEvLogSync();
-        testCtx.Send(new NPDisk::TEvShredPDisk(shredGeneration));
+        testCtx.Send(NActors::NewEvent<NPDisk::TEvShredPDisk>(shredGeneration));
         vdisk.RespondToPreShredCompact(shredGeneration, NKikimrProto::OK, "");
         vdisk.RespondToCutLog();
-        THolder<NPDisk::TEvShredPDiskResult> res = testCtx.TestResponse<NPDisk::TEvShredPDiskResult>(nullptr, NKikimrProto::OK);
+        auto res = testCtx.TestResponse<NPDisk::TEvShredPDiskResult>(nullptr, NKikimrProto::OK);
         UNIT_ASSERT_VALUES_EQUAL(res->ErrorReason, "");
         UNIT_ASSERT_VALUES_EQUAL(res->ShredGeneration, shredGeneration);
 
-        testCtx.Send(new NPDisk::TEvShredPDisk(shredGeneration));
+        testCtx.Send(NActors::NewEvent<NPDisk::TEvShredPDisk>(shredGeneration));
         res = testCtx.TestResponse<NPDisk::TEvShredPDiskResult>(nullptr, NKikimrProto::OK);
         UNIT_ASSERT_VALUES_EQUAL(res->ShredGeneration, shredGeneration);
     }
@@ -6270,17 +6440,17 @@ Y_UNIT_TEST_SUITE(ShredPDisk) {
         TVDiskMock vdisk(&testCtx);
         vdisk.InitFull();
         vdisk.SendEvLogSync();
-        testCtx.Send(new NPDisk::TEvShredPDisk(shredGeneration));
+        testCtx.Send(NActors::NewEvent<NPDisk::TEvShredPDisk>(shredGeneration));
         vdisk.RespondToPreShredCompact(shredGeneration, NKikimrProto::OK, "");
         vdisk.RespondToCutLog();
-        THolder<NPDisk::TEvShredPDiskResult> res = testCtx.TestResponse<NPDisk::TEvShredPDiskResult>(nullptr, NKikimrProto::OK);
+        auto res = testCtx.TestResponse<NPDisk::TEvShredPDiskResult>(nullptr, NKikimrProto::OK);
         UNIT_ASSERT_VALUES_EQUAL(res->ErrorReason, "");
         UNIT_ASSERT_VALUES_EQUAL(res->ShredGeneration, shredGeneration);
 
         testCtx.RestartPDiskSync();
         vdisk.InitFull();
         vdisk.SendEvLogSync();
-        testCtx.Send(new NPDisk::TEvShredPDisk(shredGeneration));
+        testCtx.Send(NActors::NewEvent<NPDisk::TEvShredPDisk>(shredGeneration));
         res = testCtx.TestResponse<NPDisk::TEvShredPDiskResult>(nullptr, NKikimrProto::OK);
         UNIT_ASSERT_VALUES_EQUAL(res->ShredGeneration, shredGeneration);
     }
@@ -6293,13 +6463,13 @@ Y_UNIT_TEST_SUITE(ShredPDisk) {
         vdisk.ReserveChunk();
         vdisk.CommitReservedChunks();
         vdisk.MarkCommitedChunksDirty();
-        testCtx.Send(new NPDisk::TEvShredPDisk(shredGeneration));
+        testCtx.Send(NActors::NewEvent<NPDisk::TEvShredPDisk>(shredGeneration));
         vdisk.RespondToPreShredCompact(shredGeneration, NKikimrProto::OK, "");
         if (NPDisk::TPDisk::IS_SHRED_ENABLED) {
             vdisk.RespondToShred(shredGeneration, NKikimrProto::OK, "");
         }
         vdisk.RespondToCutLog();
-        THolder<NPDisk::TEvShredPDiskResult> res = testCtx.TestResponse<NPDisk::TEvShredPDiskResult>(nullptr, NKikimrProto::OK);
+        auto res = testCtx.TestResponse<NPDisk::TEvShredPDiskResult>(nullptr, NKikimrProto::OK);
         UNIT_ASSERT_VALUES_EQUAL(res->ErrorReason, "");
         UNIT_ASSERT_VALUES_EQUAL(res->ShredGeneration, shredGeneration);
     }
@@ -6309,11 +6479,11 @@ Y_UNIT_TEST_SUITE(ShredPDisk) {
         TVDiskMock vdisk(&testCtx);
         vdisk.InitFull();
         vdisk.SendEvLogSync();
-        testCtx.Send(new NPDisk::TEvShredPDisk(shredGeneration));
-        THolder<NPDisk::TEvPreShredCompactVDisk> evReq = testCtx.Recv<NPDisk::TEvPreShredCompactVDisk>();
-        UNIT_ASSERT_VALUES_UNEQUAL(evReq.Get(), nullptr);
+        testCtx.Send(NActors::NewEvent<NPDisk::TEvShredPDisk>(shredGeneration));
+        auto evReq = testCtx.Recv<NPDisk::TEvPreShredCompactVDisk>();
+        UNIT_ASSERT_VALUES_UNEQUAL(evReq.get(), nullptr);
         vdisk.PerformHarakiri();
-        THolder<NPDisk::TEvShredPDiskResult> res = testCtx.TestResponse<NPDisk::TEvShredPDiskResult>(
+        auto res = testCtx.TestResponse<NPDisk::TEvShredPDiskResult>(
             nullptr, NKikimrProto::OK);
         UNIT_ASSERT_VALUES_EQUAL(res->ErrorReason, "");
         UNIT_ASSERT_VALUES_EQUAL(res->ShredGeneration, shredGeneration);
@@ -6327,14 +6497,14 @@ Y_UNIT_TEST_SUITE(ShredPDisk) {
         vdisk.ReserveChunk();
         vdisk.CommitReservedChunks();
         vdisk.MarkCommitedChunksDirty();
-        testCtx.Send(new NPDisk::TEvShredPDisk(shredGeneration));
+        testCtx.Send(NActors::NewEvent<NPDisk::TEvShredPDisk>(shredGeneration));
         vdisk.RespondToPreShredCompact(shredGeneration, NKikimrProto::OK, "");
         if (NPDisk::TPDisk::IS_SHRED_ENABLED) {
-            THolder<NPDisk::TEvShredVDisk> evReq = testCtx.Recv<NPDisk::TEvShredVDisk>();
-            UNIT_ASSERT_VALUES_UNEQUAL(evReq.Get(), nullptr);
+            auto evReq = testCtx.Recv<NPDisk::TEvShredVDisk>();
+            UNIT_ASSERT_VALUES_UNEQUAL(evReq.get(), nullptr);
         }
         vdisk.PerformHarakiri();
-        THolder<NPDisk::TEvShredPDiskResult> res = testCtx.TestResponse<NPDisk::TEvShredPDiskResult>(
+        auto res = testCtx.TestResponse<NPDisk::TEvShredPDiskResult>(
             nullptr, NKikimrProto::OK);
         UNIT_ASSERT_VALUES_EQUAL(res->ErrorReason, "");
         UNIT_ASSERT_VALUES_EQUAL(res->ShredGeneration, shredGeneration);
@@ -6355,7 +6525,7 @@ Y_UNIT_TEST_SUITE(ShredPDisk) {
         vdisk.ReserveChunk();
         vdisk.CommitReservedChunks();
         vdisk.MarkCommitedChunksDirty();
-        testCtx.Send(new NPDisk::TEvShredPDisk(shredGeneration));
+        testCtx.Send(NActors::NewEvent<NPDisk::TEvShredPDisk>(shredGeneration));
         vdisk.RespondToPreShredCompact(shredGeneration, NKikimrProto::OK, "");
         vdisk2.InitFull();
         vdisk2.ReserveChunk();
@@ -6369,7 +6539,7 @@ Y_UNIT_TEST_SUITE(ShredPDisk) {
         }
         vdisk.RespondToCutLog();
         vdisk2.RespondToCutLog();
-        THolder<NPDisk::TEvShredPDiskResult> res = testCtx.TestResponse<NPDisk::TEvShredPDiskResult>(nullptr, NKikimrProto::OK);
+        auto res = testCtx.TestResponse<NPDisk::TEvShredPDiskResult>(nullptr, NKikimrProto::OK);
         UNIT_ASSERT_VALUES_EQUAL(res->ErrorReason, "");
         UNIT_ASSERT_VALUES_EQUAL(res->ShredGeneration, shredGeneration);
     }
@@ -6382,9 +6552,9 @@ Y_UNIT_TEST_SUITE(ShredPDisk) {
         vdisk.ReserveChunk();
         vdisk.CommitReservedChunks();
         vdisk.MarkCommitedChunksDirty();
-        testCtx.Send(new NPDisk::TEvShredPDisk(shredGeneration));
-        THolder<NPDisk::TEvPreShredCompactVDisk> evReq = testCtx.Recv<NPDisk::TEvPreShredCompactVDisk>();
-        UNIT_ASSERT_VALUES_UNEQUAL(evReq.Get(), nullptr);
+        testCtx.Send(NActors::NewEvent<NPDisk::TEvShredPDisk>(shredGeneration));
+        auto evReq = testCtx.Recv<NPDisk::TEvPreShredCompactVDisk>();
+        UNIT_ASSERT_VALUES_UNEQUAL(evReq.get(), nullptr);
         vdisk.InitFull();
         vdisk.SendEvLogSync();
         vdisk.RespondToPreShredCompact(shredGeneration, NKikimrProto::OK, "");
@@ -6392,7 +6562,7 @@ Y_UNIT_TEST_SUITE(ShredPDisk) {
             vdisk.RespondToShred(shredGeneration, NKikimrProto::OK, "");
         }
         vdisk.RespondToCutLog();
-        THolder<NPDisk::TEvShredPDiskResult> res = testCtx.TestResponse<NPDisk::TEvShredPDiskResult>(nullptr, NKikimrProto::OK);
+        auto res = testCtx.TestResponse<NPDisk::TEvShredPDiskResult>(nullptr, NKikimrProto::OK);
         UNIT_ASSERT_VALUES_EQUAL(res->ErrorReason, "");
         UNIT_ASSERT_VALUES_EQUAL(res->ShredGeneration, shredGeneration);
     }
@@ -6405,11 +6575,11 @@ Y_UNIT_TEST_SUITE(ShredPDisk) {
         vdisk.ReserveChunk();
         vdisk.CommitReservedChunks();
         vdisk.MarkCommitedChunksDirty();
-        testCtx.Send(new NPDisk::TEvShredPDisk(shredGeneration));
+        testCtx.Send(NActors::NewEvent<NPDisk::TEvShredPDisk>(shredGeneration));
         vdisk.RespondToPreShredCompact(shredGeneration, NKikimrProto::OK, "");
         if (NPDisk::TPDisk::IS_SHRED_ENABLED) {
-            THolder<NPDisk::TEvShredVDisk> evReq = testCtx.Recv<NPDisk::TEvShredVDisk>();
-            UNIT_ASSERT_VALUES_UNEQUAL(evReq.Get(), nullptr);
+            auto evReq = testCtx.Recv<NPDisk::TEvShredVDisk>();
+            UNIT_ASSERT_VALUES_UNEQUAL(evReq.get(), nullptr);
         }
         vdisk.InitFull();
         vdisk.SendEvLogSync();
@@ -6417,7 +6587,7 @@ Y_UNIT_TEST_SUITE(ShredPDisk) {
             vdisk.RespondToShred(shredGeneration, NKikimrProto::OK, "");
         }
         vdisk.RespondToCutLog();
-        THolder<NPDisk::TEvShredPDiskResult> res = testCtx.TestResponse<NPDisk::TEvShredPDiskResult>(nullptr, NKikimrProto::OK);
+        auto res = testCtx.TestResponse<NPDisk::TEvShredPDiskResult>(nullptr, NKikimrProto::OK);
         UNIT_ASSERT_VALUES_EQUAL(res->ErrorReason, "");
         UNIT_ASSERT_VALUES_EQUAL(res->ShredGeneration, shredGeneration);
     }
@@ -6430,17 +6600,17 @@ Y_UNIT_TEST_SUITE(ShredPDisk) {
         vdisk.ReserveChunk();
         vdisk.CommitReservedChunks();
         vdisk.MarkCommitedChunksDirty();
-        testCtx.Send(new NPDisk::TEvShredPDisk(shredGeneration));
+        testCtx.Send(NActors::NewEvent<NPDisk::TEvShredPDisk>(shredGeneration));
         vdisk.RespondToPreShredCompact(shredGeneration, NKikimrProto::ERROR, "");
-        THolder<NPDisk::TEvShredPDiskResult> res1 = testCtx.TestResponse<NPDisk::TEvShredPDiskResult>(nullptr, NKikimrProto::ERROR);
+        auto res1 = testCtx.TestResponse<NPDisk::TEvShredPDiskResult>(nullptr, NKikimrProto::ERROR);
         UNIT_ASSERT_VALUES_EQUAL(res1->ShredGeneration, shredGeneration);
-        testCtx.Send(new NPDisk::TEvShredPDisk(shredGeneration));
+        testCtx.Send(NActors::NewEvent<NPDisk::TEvShredPDisk>(shredGeneration));
         vdisk.RespondToPreShredCompact(shredGeneration, NKikimrProto::OK, "");
         if (NPDisk::TPDisk::IS_SHRED_ENABLED) {
             vdisk.RespondToShred(shredGeneration, NKikimrProto::OK, "");
         }
         vdisk.RespondToCutLog();
-        THolder<NPDisk::TEvShredPDiskResult> res2 = testCtx.TestResponse<NPDisk::TEvShredPDiskResult>(nullptr, NKikimrProto::OK);
+        auto res2 = testCtx.TestResponse<NPDisk::TEvShredPDiskResult>(nullptr, NKikimrProto::OK);
         UNIT_ASSERT_VALUES_EQUAL(res2->ErrorReason, "");
         UNIT_ASSERT_VALUES_EQUAL(res2->ShredGeneration, shredGeneration);
     }
@@ -6453,19 +6623,19 @@ Y_UNIT_TEST_SUITE(ShredPDisk) {
         vdisk.ReserveChunk();
         vdisk.CommitReservedChunks();
         vdisk.MarkCommitedChunksDirty();
-        testCtx.Send(new NPDisk::TEvShredPDisk(shredGeneration));
+        testCtx.Send(NActors::NewEvent<NPDisk::TEvShredPDisk>(shredGeneration));
         vdisk.RespondToPreShredCompact(shredGeneration, NKikimrProto::OK, "");
         if (NPDisk::TPDisk::IS_SHRED_ENABLED) {
             vdisk.RespondToShred(shredGeneration, NKikimrProto::ERROR, "");
-            THolder<NPDisk::TEvShredPDiskResult> res1 = testCtx.TestResponse<NPDisk::TEvShredPDiskResult>(nullptr, NKikimrProto::ERROR);
+            auto res1 = testCtx.TestResponse<NPDisk::TEvShredPDiskResult>(nullptr, NKikimrProto::ERROR);
             UNIT_ASSERT_VALUES_EQUAL(res1->ShredGeneration, shredGeneration);
 
-            testCtx.Send(new NPDisk::TEvShredPDisk(shredGeneration));
+            testCtx.Send(NActors::NewEvent<NPDisk::TEvShredPDisk>(shredGeneration));
             vdisk.RespondToPreShredCompact(shredGeneration, NKikimrProto::OK, "");
             vdisk.RespondToShred(shredGeneration, NKikimrProto::OK, "");
         }
         vdisk.RespondToCutLog();
-        THolder<NPDisk::TEvShredPDiskResult> res2 = testCtx.TestResponse<NPDisk::TEvShredPDiskResult>(nullptr, NKikimrProto::OK);
+        auto res2 = testCtx.TestResponse<NPDisk::TEvShredPDiskResult>(nullptr, NKikimrProto::OK);
         UNIT_ASSERT_VALUES_EQUAL(res2->ErrorReason, "");
         UNIT_ASSERT_VALUES_EQUAL(res2->ShredGeneration, shredGeneration);
     }
@@ -6480,18 +6650,18 @@ Y_UNIT_TEST_SUITE(ShredPDisk) {
         vdisk.ReserveChunk();
         vdisk.CommitReservedChunks();
         vdisk.MarkCommitedChunksDirty();
-        testCtx.Send(new NPDisk::TEvShredPDisk(shredGeneration));
+        testCtx.Send(NActors::NewEvent<NPDisk::TEvShredPDisk>(shredGeneration));
         vdisk.RespondToPreShredCompact(shredGeneration, NKikimrProto::OK, "");
         vdisk.RespondToShred(shredGeneration, NKikimrProto::ERROR, "");
-        THolder<NPDisk::TEvShredPDiskResult> res1 = testCtx.TestResponse<NPDisk::TEvShredPDiskResult>(nullptr, NKikimrProto::ERROR);
+        auto res1 = testCtx.TestResponse<NPDisk::TEvShredPDiskResult>(nullptr, NKikimrProto::ERROR);
         UNIT_ASSERT_VALUES_EQUAL(res1->ShredGeneration, shredGeneration);
         testCtx.RestartPDiskSync();
         vdisk.InitFull();
         vdisk.SendEvLogSync();
-        testCtx.Send(new NPDisk::TEvShredPDisk(shredGeneration));
+        testCtx.Send(NActors::NewEvent<NPDisk::TEvShredPDisk>(shredGeneration));
         vdisk.RespondToShred(shredGeneration, NKikimrProto::OK, "");
         vdisk.RespondToCutLog();
-        THolder<NPDisk::TEvShredPDiskResult> res2 = testCtx.TestResponse<NPDisk::TEvShredPDiskResult>(nullptr, NKikimrProto::OK);
+        auto res2 = testCtx.TestResponse<NPDisk::TEvShredPDiskResult>(nullptr, NKikimrProto::OK);
         UNIT_ASSERT_VALUES_EQUAL(res2->ErrorReason, "");
         UNIT_ASSERT_VALUES_EQUAL(res2->ShredGeneration, shredGeneration);
     }
@@ -6735,15 +6905,15 @@ Y_UNIT_TEST_SUITE(TPDiskPrefailureDiskTest) {
             auto counter = MakeIntrusive<::NMonitoring::TCounterForPtr>();
             TMemoryConsumer consumer(counter);
             TTrackableBuffer pdiskWriteBuf(std::move(consumer), pdiskTestData.data(), pdiskTestData.size());
-            auto evWrite = MakeHolder<NPDisk::TEvChunkWrite>(
+            auto evWrite = NActors::MakeEventUnique<NPDisk::TEvChunkWrite>(
                 VDisk->PDiskParams->Owner, VDisk->PDiskParams->OwnerRound,
                 chunkIdx, sectorIdx * AppendBlockSize,
                 MakeIntrusive<NPDisk::TEvChunkWrite::TBufBackedUpParts>(std::move(pdiskWriteBuf)),
                 nullptr, false, 0);
-            TestCtx->TestResponse<NPDisk::TEvChunkWriteResult>(evWrite.Release(), NKikimrProto::OK);
+            TestCtx->TestResponse<NPDisk::TEvChunkWriteResult>(evWrite.release(), NKikimrProto::OK);
 
             const auto evPDiskRead = TestCtx->TestResponse<NPDisk::TEvChunkReadResult>(
-                new NPDisk::TEvChunkRead(VDisk->PDiskParams->Owner, VDisk->PDiskParams->OwnerRound,
+                NActors::NewEvent<NPDisk::TEvChunkRead>(VDisk->PDiskParams->Owner, VDisk->PDiskParams->OwnerRound,
                     chunkIdx, sectorIdx * AppendBlockSize, AppendBlockSize, 0, nullptr),
                 NKikimrProto::OK);
 
@@ -6783,7 +6953,7 @@ Y_UNIT_TEST_SUITE(TPDiskPrefailureDiskTest) {
             ui64 offset = sectorOffset * AppendBlockSize;
 
             const auto evReadRes = TestCtx->TestResponse<NPDisk::TEvChunkReadResult>(
-                new NPDisk::TEvChunkRead(VDisk->PDiskParams->Owner, VDisk->PDiskParams->OwnerRound,
+                NActors::NewEvent<NPDisk::TEvChunkRead>(VDisk->PDiskParams->Owner, VDisk->PDiskParams->OwnerRound,
                     chunkIdx, offset, readSize, 0, nullptr),
                 std::nullopt);  // Don't assert status, check it manually
 
@@ -6868,7 +7038,7 @@ Y_UNIT_TEST_SUITE(TPDiskPrefailureDiskTest) {
             ui32 sectorsPerChunk = chunkInfo.Sectors.size();
             ui32 sectorOffset = Random.GenRand() % sectorsPerChunk;
             ui32 initialSectorOffset = sectorOffset;
-            while (!chunkInfo.Sectors[sectorOffset].WasWritten && sectorOffset < sectorsPerChunk) {
+            while (sectorOffset < sectorsPerChunk && !chunkInfo.Sectors[sectorOffset].WasWritten) {
                 sectorOffset++;
             }
             if (sectorOffset >= sectorsPerChunk) {
@@ -6905,13 +7075,13 @@ Y_UNIT_TEST_SUITE(TPDiskPrefailureDiskTest) {
             auto counter = MakeIntrusive<::NMonitoring::TCounterForPtr>();
             TMemoryConsumer consumer(counter);
             TTrackableBuffer writeBuf(std::move(consumer), writeData.data(), writeData.size());
-            auto evWrite = MakeHolder<NPDisk::TEvChunkWrite>(
+            auto evWrite = NActors::MakeEventUnique<NPDisk::TEvChunkWrite>(
                 VDisk->PDiskParams->Owner, VDisk->PDiskParams->OwnerRound,
                 chunkInfo.ChunkIdx, sectorOffset * AppendBlockSize,
                 MakeIntrusive<NPDisk::TEvChunkWrite::TBufBackedUpParts>(std::move(writeBuf)),
                 nullptr, false, 0);
 
-            const auto evWriteRes = TestCtx->TestResponse<NPDisk::TEvChunkWriteResult>(evWrite.Release(), std::nullopt);
+            const auto evWriteRes = TestCtx->TestResponse<NPDisk::TEvChunkWriteResult>(evWrite.release(), std::nullopt);
 
             if (evWriteRes->Status != NKikimrProto::OK) {
                 Cerr << "ERROR: Write failed with status " << NKikimrProto::EReplyStatus_Name(evWriteRes->Status)
@@ -7079,12 +7249,12 @@ Y_UNIT_TEST_SUITE(RDMA) {
                     }
                     Cerr << "chunkBufSize: " << writeSize << ", readOffset: " << readOffset << ", readSize: " << readSize << Endl;
                     auto parts = MakeIntrusive<NPDisk::TEvChunkWrite::TAlignedParts>(PrepareData(writeSize));
-                    testCtx.Send(new NPDisk::TEvChunkWrite(
+                    testCtx.Send(NActors::NewEvent<NPDisk::TEvChunkWrite>(
                         vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound,
                         chunk, 0, parts, nullptr, false, 0));
                     auto write = testCtx.Recv<NPDisk::TEvChunkWriteResult>();
 
-                    testCtx.Send(new NPDisk::TEvChunkRead(
+                    testCtx.Send(NActors::NewEvent<NPDisk::TEvChunkRead>(
                         vdisk.PDiskParams->Owner, vdisk.PDiskParams->OwnerRound,
                         chunk, readOffset, readSize, 0, nullptr));
                     auto read = testCtx.Recv<NPDisk::TEvChunkReadResult>();

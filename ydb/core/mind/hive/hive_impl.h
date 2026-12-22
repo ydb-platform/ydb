@@ -282,7 +282,6 @@ protected:
 
     friend struct TStoragePoolInfo;
 
-    bool IsSafeOperation(NMon::TEvRemoteHttpInfo::TPtr& ev, const TActorContext& ctx);
     bool IsItPossibleToStartBalancer(EBalancerType balancerType);
     // balancerType is empty when the suppression is not about a specific type
     void LogBalancerNotStarted(const TString& balancerType, EBalancerSuppressReason reason);
@@ -585,7 +584,7 @@ protected:
     std::queue<TTabletId> ResumeTenantTabletsQueue;
     bool NotEnoughResources = false;
     std::queue<TFullTabletId> ProcessTabletMetricsQueue;
-    ui64 LastProtoMetricsRevision = 0;
+    ui64 LastMetricsRevision = 0;
 
     struct TPendingCreateTablet {
         NKikimrHive::TEvCreateTablet CreateTablet;
@@ -958,8 +957,8 @@ public:
     TTabletMetricsAggregates DefaultResourceMetricsAggregates;
     ui64 MetricsWindowSize = TDuration::Minutes(1).MilliSeconds();
     const TTabletMetricsAggregates& GetDefaultResourceMetricsAggregates() const;
-    ui64 AllocateProtoMetricsRevision() {
-        const ui64 revision = ++LastProtoMetricsRevision;
+    ui64 AllocateMetricsRevision() {
+        const ui64 revision = ++LastMetricsRevision;
         Y_ABORT_UNLESS(revision != 0);
         return revision;
     }
@@ -1258,6 +1257,10 @@ public:
 
     ui64 GetMaxPingsInFlight() const {
         return CurrentConfig.GetMaxPingsInFlight();
+    }
+
+    TDuration GetNodeRestartPenaltyCooldown() const {
+        return TDuration::Seconds(CurrentConfig.GetNodeRestartPenaltyCooldownSeconds());
     }
 
     ui64 GetNodeRestartsForPenalty() const {

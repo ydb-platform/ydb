@@ -31,7 +31,7 @@ namespace {
                     << "\r\n"
                     << msg << "\r\n";
 
-                Send(ev->Sender, new NMon::TEvHttpInfoRes(out.Str(), ev->Get()->SubRequestId, NMon::TEvHttpInfoRes::Custom), 0,
+                Send(ev->Sender, NActors::NewEvent<NMon::TEvHttpInfoRes>(out.Str(), ev->Get()->SubRequestId, NMon::TEvHttpInfoRes::Custom), 0,
                     ev->Cookie);
             };
 
@@ -55,9 +55,8 @@ namespace {
             }
 
             const ui64 cookie = ++LastCookie;
-            auto query = std::make_unique<TEvBlobStorage::TEvCheckIntegrity>(
-                logoBlobId, TActivationContext::Now() + TDuration::Seconds(10), NKikimrBlobStorage::AsyncRead);
-            SendToBSProxy(SelfId(), groupId, query.release(), cookie);
+            SendToBSProxy(SelfId(), groupId, NActors::NewEvent<TEvBlobStorage::TEvCheckIntegrity>(
+                logoBlobId, TActivationContext::Now() + TDuration::Seconds(10), NKikimrBlobStorage::AsyncRead), cookie);
             RequestsInFlight[cookie] = {ev->Sender, ev->Cookie, ev->Get()->SubRequestId, groupId};
         }
 
@@ -165,7 +164,7 @@ namespace {
                 }
             }
 
-            Send(sender, new NMon::TEvHttpInfoRes(out.Str(), subRequestId, NMon::TEvHttpInfoRes::Custom), 0, senderCookie);
+            Send(sender, NActors::NewEvent<NMon::TEvHttpInfoRes>(out.Str(), subRequestId, NMon::TEvHttpInfoRes::Custom), 0, senderCookie);
             RequestsInFlight.erase(it);
         }
 

@@ -655,6 +655,7 @@ class TestViewer(object):
                                    'MaxVDiskRawUsage',
                                    })
         replace_with_values.update({'Available',
+                                    'AllocationUnits',
                                     'Limit',
                                     'MaxPDiskUsage',
                                     'MaxNormalizedOccupancy',
@@ -1044,7 +1045,9 @@ class TestViewer(object):
             }),
             cls.get_viewer_normalized("/viewer/groups", {
                 'filter_group_by': 'CapacityAlert',
-                'filter_group': 'GREEN'
+                'filter_group': 'GREEN',
+                'fields_required': 'AllocationUnits,BridgeMode,BridgeSyncStatus',
+                'ui64': 'true',
             })
         ]
 
@@ -1256,8 +1259,10 @@ class TestViewer(object):
             entries = usage.get('Entries', [])
             assert len(entries) == 1, usage
             assert 'Usage' in entries[0], usage
-            assert int(entries[0].get('SoftQuota', 0)) == 0, usage
-            assert int(entries[0].get('HardQuota', 0)) == 0, usage
+            # no limit is an explicit zero, a missing field would mean an unknown threshold
+            for key in ('SoftQuota', 'HardQuota'):
+                assert key in entries[0], usage
+                assert int(entries[0][key]) == 0, usage
             # DomainState contains only the flags that are set, and nothing blocks writes here
             for flag in ('DiskQuotaExceeded', 'StorageSpaceExhausted', 'SmallBlobsQuotaExceeded'):
                 assert not tenant.get('DomainState', {}).get(flag, False), tenant['DomainState']

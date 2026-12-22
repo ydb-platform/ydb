@@ -77,6 +77,11 @@ public:
     bool HasProcessingColumnIds() const {
         return !!Program || !!OverrideProcessingColumnsVector;
     }
+    // Columns and their order expected in the result of a read without a program
+    const std::optional<std::vector<ui32>>& GetOverrideProcessingColumnsVector() const {
+        return OverrideProcessingColumnsVector;
+    }
+
     void OverrideProcessingColumns(const std::vector<TString>& data, const NArrow::NSSA::IColumnResolver& resolver) {
         if (data.empty()) {
             return;
@@ -114,10 +119,10 @@ public:
     }
 
     [[nodiscard]] TConclusionStatus Init(
-        const NArrow::NSSA::IColumnResolver& columnResolver, NKikimrSchemeOp::EOlapProgramType programType, TString serializedProgram) noexcept;
+        const NArrow::NSSA::IColumnResolver& columnResolver, NKikimrSchemeOp::EOlapProgramType programType, TString serializedProgram);
     [[nodiscard]] TConclusionStatus Init(
-        const NArrow::NSSA::IColumnResolver& columnResolver, const NKikimrSSA::TOlapProgram& olapProgramProto) noexcept;
-    [[nodiscard]] TConclusionStatus Init(const NArrow::NSSA::IColumnResolver& columnResolver, const NKikimrSSA::TProgram& programProto) noexcept;
+        const NArrow::NSSA::IColumnResolver& columnResolver, const NKikimrSSA::TOlapProgram& olapProgramProto);
+    [[nodiscard]] TConclusionStatus Init(const NArrow::NSSA::IColumnResolver& columnResolver, const NKikimrSSA::TProgram& programProto);
 
     const std::shared_ptr<NArrow::NSSA::NGraph::NExecution::TCompiledGraph>& GetChainVerified() const {
         YDB_LOG_VERIFY(!!Program);

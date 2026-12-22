@@ -115,10 +115,6 @@ class TestRecovery(TestYdsBase):
             PRAGMA ydb.MaxTasksPerStage = '2';
             INSERT INTO {io.output} SELECT Data FROM {io.input};
         """)
-        expected_compute_actors = sum(
-            io.get_actor_count(io.kikimr, node_id, 'KQP_COMPUTE_ACTOR') for node_id in io.kikimr.cluster.slots
-        )
-        assert expected_compute_actors > 0
         io.wait_actor_count('YQ_CHECKPOINT_COORDINATOR', 1)
         seen = set()
         for batch in range(3):
@@ -126,7 +122,7 @@ class TestRecovery(TestYdsBase):
                 # Lose a worker outside the coordinator, then the current coordinator itself.
                 io.restart_compute_node(with_coordinator=(batch == 2))
                 io.checkpoint(query, count=3)
-            io.wait_actor_count('KQP_COMPUTE_ACTOR', expected_compute_actors)
+            io.wait_compute_actors(query)
             io.wait_actor_count('YQ_CHECKPOINT_COORDINATOR', 1)
             expected = list(range(batch * 10 + 1, batch * 10 + 11))
             io.write([str(value) for value in expected])

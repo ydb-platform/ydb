@@ -68,7 +68,7 @@ struct TTransaction {
         , CalcPredicateSpan(std::move(tx->Span))
         , CalcPredicateTimestamp(calcPredicateTimestamp)
     {
-        AFL_ENSURE(Tx);
+        YDB_LOG_ENSURE(Tx);
     }
 
     TTransaction(TSimpleSharedPtr<TEvPQ::TEvChangePartitionConfig> changeConfig,
@@ -76,13 +76,13 @@ struct TTransaction {
         : ChangeConfig(changeConfig)
         , SendReply(sendReply)
     {
-        AFL_ENSURE(ChangeConfig);
+        YDB_LOG_ENSURE(ChangeConfig);
     }
 
     explicit TTransaction(TSimpleSharedPtr<TEvPQ::TEvProposePartitionConfig> proposeConfig)
         : ProposeConfig(proposeConfig)
     {
-        AFL_ENSURE(ProposeConfig);
+        YDB_LOG_ENSURE(ProposeConfig);
     }
 
     explicit TTransaction(TSimpleSharedPtr<TEvPersQueue::TEvProposeTransaction> proposeTx)
@@ -93,7 +93,7 @@ struct TTransaction {
         if (record.HasSupportivePartitionActor()) {
             SupportivePartitionActor = ActorIdFromProto(record.GetSupportivePartitionActor());
         }
-        AFL_ENSURE(ProposeTransaction);
+        YDB_LOG_ENSURE(ProposeTransaction);
     }
 
     TMaybe<ui64> GetTxId() const {
@@ -294,7 +294,6 @@ private:
     void Handle(TEvPQ::TBroadcastPartitionError::TPtr& ev, const TActorContext& ctx);
     void HandleMonitoring(TEvPQ::TEvMonRequest::TPtr& ev, const TActorContext& ctx);
     void HandleOnIdle(TEvPQ::TEvDeregisterMessageGroup::TPtr& ev, const TActorContext& ctx);
-    void HandleOnIdle(TEvPQ::TEvEmitHeartbeat::TPtr& ev, const TActorContext& ctx);
     void HandleOnIdle(TEvPQ::TEvRegisterMessageGroup::TPtr& ev, const TActorContext& ctx);
     void HandleOnIdle(TEvPQ::TEvSplitMessageGroup::TPtr& ev, const TActorContext& ctx);
     void HandleOnIdle(TEvPQ::TEvUpdateAvailableSize::TPtr& ev, const TActorContext& ctx);
@@ -375,6 +374,8 @@ private:
     ui64 GetCompactionZoneEmptyStartOffset() const;
     bool IsQuotingEnabled() const;
     bool WaitingForPreviousBlobQuota() const;
+    bool IsSubDomainOutOfSpace() const;
+    bool HasSubDomainSpaceStatus() const;
     bool WaitingForSubDomainQuota(const ui64 withSize = 0) const;
     std::pair<TInstant, TInstant> GetTime(const TUserInfo& userInfo, ui64 offset) const;
     ui32 NextChannel(bool isHead, ui32 blobSize);
@@ -592,7 +593,8 @@ public:
 
     TPartition(ui64 tabletId, const TPartitionId& partition, const TActorId& tablet, ui32 tabletGeneration, const TActorId& blobCache,
                const NPersQueue::TTopicConverterPtr& topicConverter, TString dcId, bool isServerless,
-               const NKikimrPQ::TPQTabletConfig& config, const std::shared_ptr<TTabletCountersBase>& counters, bool SubDomainOutOfSpace, ui32 numChannels,
+               const NKikimrPQ::TPQTabletConfig& config, const std::shared_ptr<TTabletCountersBase>& counters,
+               const NKikimrPQ::TEvSubDomainStatus& subDomainStatus, ui32 numChannels,
                const TActorId& writeQuoterActorId,
                const TActorId& batchProcessorActorId,
                TIntrusivePtr<NJaegerTracing::TSamplingThrottlingControl> samplingControl,
@@ -749,7 +751,6 @@ private:
             HFuncTraced(TEvPQ::TEvRegisterMessageGroup, HandleOnIdle);
             HFuncTraced(TEvPQ::TEvDeregisterMessageGroup, HandleOnIdle);
             HFuncTraced(TEvPQ::TEvSplitMessageGroup, HandleOnIdle);
-            HFuncTraced(TEvPQ::TEvEmitHeartbeat, HandleOnIdle);
             HFuncTraced(TEvPQ::TEvUpdateReadMetrics, Handle);
             HFuncTraced(TEvPQ::TEvConsumerBatchProcessorMetrics, Handle);
             HFuncTraced(NBatching::TEvProcessBatchKeysResult, Handle);
@@ -949,14 +950,11 @@ private:
                                      TAffectedSourceIdsAndConsumers& affectedSourceIdsAndConsumers);
     EProcessResult PreProcessRequest(TWriteMsg& msg,
                                      TAffectedSourceIdsAndConsumers& affectedSourceIdsAndConsumers);
-    EProcessResult PreProcessRequest(TEmitHeartbeatMsg& msg,
-                                     TAffectedSourceIdsAndConsumers& affectedSourceIdsAndConsumers);
 
     void ExecRequest(TRegisterMessageGroupMsg& msg, ProcessParameters& parameters);
     void ExecRequest(TDeregisterMessageGroupMsg& msg, ProcessParameters& parameters);
     void ExecRequest(TSplitMessageGroupMsg& msg, ProcessParameters& parameters);
     bool ExecRequest(TWriteMsg& msg, ProcessParameters& parameters, TEvKeyValue::TEvRequest* request);
-    void ExecRequest(TEmitHeartbeatMsg& msg, ProcessParameters& parameters, TEvKeyValue::TEvRequest* request);
     void EmitHeartbeat(const THeartbeat& heartbeat, ProcessParameters& parameters, TEvKeyValue::TEvRequest* request);
     bool ValidateBatchMessage(const TActorContext& ctx, const TWriteMsg& msg);
 
@@ -1103,7 +1101,10 @@ private:
     TInstant CurrentTimestamp;
 
     bool DiskIsFull;
-    bool SubDomainOutOfSpace;
+    bool SubDomainDiskQuotaExceeded;
+    bool SubDomainStorageSpaceExhausted;
+    bool SubDomainStorageSpaceKnown;
+    bool SubDomainSpaceStatusDirty = false;
 
     TSet<THasDataReq> HasDataRequests;
     TSet<THasDataDeadline> HasDataDeadlines;
@@ -1173,7 +1174,6 @@ private:
     // Writing blob with topic quota variables.
     // BlobQuotaSize / MessagesQuotaSize belong to TopicQuotaRequestCookie, not to the KV write
     // cycle. The next quota request may already be in flight when HandleWriteResponse runs.
-    // With EnablePQWriteQuotaAccountingFix off (default), HandleWriteResponse zeroes them (legacy).
     ui64 TopicQuotaRequestCookie = 0;
     ui64 NextTopicWriteQuotaRequestCookie = 1;
     ui64 BlobQuotaSize = 0;
@@ -1220,6 +1220,7 @@ private:
 
     TRowVersion LastEmittedHeartbeat;
     TRowVersion LastEmittedSchemaChange;
+    bool SchemaChangeEmittedInCurrentWrite = false;
     TMessageQueue PendingSchemaChangeResponses;
 
     const NKikimrPQ::TPQTabletConfig::TPartition* GetPartitionConfig(const NKikimrPQ::TPQTabletConfig& config);

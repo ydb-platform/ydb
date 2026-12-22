@@ -98,6 +98,8 @@ class TExportScan: private NActors::TActorWithExceptionHandler<NActors::IActorCa
         if (!ev) {
             Success = false;
             Error = Buffer->GetError();
+            YDB_LOG_ERROR("[Export] Failed to prepare buffer",
+                {"error", Error});
             return EScan::Final;
         }
 
@@ -131,8 +133,8 @@ class TExportScan: private NActors::TActorWithExceptionHandler<NActors::IActorCa
 
         State.Set(ES_UPLOADER_READY).Reset(ES_BUFFER_SENT);
         Spent->Alter(true);
-        if (EScan::Feed == MaybeSendBuffer()) {
-            Driver->Touch(EScan::Feed);
+        if (const auto next = MaybeSendBuffer(); next != EScan::Sleep) {
+            Driver->Touch(next);
         }
     }
 
@@ -144,6 +146,7 @@ class TExportScan: private NActors::TActorWithExceptionHandler<NActors::IActorCa
 
         Success = ev->Get()->Success;
         Error = ev->Get()->Error;
+        DataDigest = std::move(ev->Get()->DataDigest);
         Driver->Touch(EScan::Final);
     }
 
@@ -231,7 +234,8 @@ public:
         }
 
         PassAway();
-        return new TExportScanProduct(outcome, Error, Stats->BytesRead, Stats->Rows);
+        return new TExportScanProduct(
+            outcome, Error, Stats->BytesRead, Stats->Rows, std::move(DataDigest));
     }
 
     bool OnUnhandledException(const std::exception& exc) override {
@@ -273,6 +277,7 @@ private:
     TBitMap<EStateBits::ES_COUNT> State;
     bool Success;
     TString Error;
+    TString DataDigest;
 
 }; // TExportScan
 

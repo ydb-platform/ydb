@@ -277,18 +277,25 @@ namespace {
         return str.Str();
     }
 
-    double GetDoubleSafeWithNanInf(const NJson::TJsonValue& value) {
+    template <typename T>
+    T GetFloatingPoint(const NJson::TJsonValue& value) {
+        if (value.GetType() == NJson::JSON_INTEGER) {
+            return static_cast<T>(value.GetInteger());
+        }
+        if (value.GetType() == NJson::JSON_UINTEGER) {
+            return static_cast<T>(value.GetUInteger());
+        }
         if (value.IsString()) {
             const auto& s = value.GetStringSafe();
             if (s == "inf") {
-                return std::numeric_limits<double>::infinity();
+                return std::numeric_limits<T>::infinity();
             } else if (s == "-inf") {
-                return -std::numeric_limits<double>::infinity();
+                return -std::numeric_limits<T>::infinity();
             } else if (s == "nan") {
-                return std::numeric_limits<double>::quiet_NaN();
+                return std::numeric_limits<T>::quiet_NaN();
             }
         }
-        return value.GetDoubleSafe();
+        return static_cast<T>(value.GetDoubleSafe());
     }
 
 } // anonymous
@@ -456,9 +463,9 @@ bool MakeCell(TCell& cell, const NJson::TJsonValue& value, const NScheme::TTypeI
         case NScheme::NTypeIds::Uint64:
             return TCellMaker<ui64>::MakeDirect(cell, value.GetUIntegerSafe(), pool, err);
         case NScheme::NTypeIds::Float:
-            return TCellMaker<float>::MakeDirect(cell, GetDoubleSafeWithNanInf(value), pool, err);
+            return TCellMaker<float>::MakeDirect(cell, GetFloatingPoint<float>(value), pool, err);
         case NScheme::NTypeIds::Double:
-            return TCellMaker<double>::MakeDirect(cell, GetDoubleSafeWithNanInf(value), pool, err);
+            return TCellMaker<double>::MakeDirect(cell, GetFloatingPoint<double>(value), pool, err);
         case NScheme::NTypeIds::Date:
             return TCellMaker<TInstant, ui16>::Make(cell, value.GetStringSafe(), pool, err, &Days);
         case NScheme::NTypeIds::Datetime:

@@ -405,6 +405,7 @@ void THive::ExecuteProcessBootQueue(NIceDb::TNiceDb&, TSideEffects& sideEffects)
             }
         }
         if (tablet->IsBooting()) {
+            record.Priority -= 1;
             delayedTablets.push_back(record);
         } else if (!(tablet->IsLeader() && tablet->AsLeader().IsBootingSuppressed())) {
             tablet->InitiateStop(sideEffects, EHiveEventReason::BootQueue);
@@ -413,8 +414,7 @@ void THive::ExecuteProcessBootQueue(NIceDb::TNiceDb&, TSideEffects& sideEffects)
     if (waitingTablets.size() == processedItems || BootQueue.WaitQueue.empty()) {
         BootQueue.ExcludeWaitQueue();
     }
-    for (TBootQueue::TBootQueueRecord record : delayedTablets) {
-        record.Priority -= 1;
+    for (const auto& record : delayedTablets) {
         BootQueue.AddToBootQueue(record);
     }
     for (auto& record : waitingTablets) {
@@ -865,6 +865,7 @@ void THive::BuildCurrentConfig() {
     const bool previousLockedTabletsSendMetrics = CurrentConfig.GetLockedTabletsSendMetrics();
     const auto previousCountersExportMode = CurrentConfig.GetCountersExportMode();
     const bool previousTrackResourceBrokerUsage = CurrentConfig.GetTrackResourceBrokerUsage();
+    const bool previousExcludeSharedCache = CurrentConfig.GetExcludeSharedCacheFromNodeMemoryUsage();
     CurrentConfig = ClusterConfig;
     CurrentConfig.MergeFrom(DatabaseConfig);
     CurrentConfig.SetTabletEventHistorySize(std::min(CurrentConfig.GetTabletEventHistorySize(), MAX_EVENT_HISTORY_SIZE));
@@ -875,6 +876,9 @@ void THive::BuildCurrentConfig() {
         broadcastLocalSettings = true;
     }
     if (CurrentConfig.GetTrackResourceBrokerUsage() != previousTrackResourceBrokerUsage) {
+        broadcastLocalSettings = true;
+    }
+    if (CurrentConfig.GetExcludeSharedCacheFromNodeMemoryUsage() != previousExcludeSharedCache) {
         broadcastLocalSettings = true;
     }
     TabletLimit.clear();
@@ -1572,13 +1576,14 @@ TNodeInfo* THive::SelectNode<NKikimrConfig::THiveConfig::HIVE_NODE_SELECT_STRATE
 
 TVector<THive::TSelectedNode> THive::SelectMaxPriorityNodes(TVector<TSelectedNode> selectedNodes, const TTabletInfo& tablet, TDataCenterPriority& dcPriority) const
 {
+    const TInstant now = TActivationContext::Now();
     i32 priority = std::numeric_limits<i32>::min();
     for (const TSelectedNode& selectedNode : selectedNodes) {
-        priority = std::max(priority, selectedNode.Node->GetPriorityForTablet(tablet, dcPriority));
+        priority = std::max(priority, selectedNode.Node->GetPriorityForTablet(tablet, dcPriority, now));
     }
 
     auto it = std::partition(selectedNodes.begin(), selectedNodes.end(), [&] (const TSelectedNode& selectedNode) {
-        return selectedNode.Node->GetPriorityForTablet(tablet, dcPriority) == priority;
+        return selectedNode.Node->GetPriorityForTablet(tablet, dcPriority, now) == priority;
     });
 
     selectedNodes.erase(it, selectedNodes.end());
@@ -4007,6 +4012,7 @@ void THive::RemoveFromPingInProgress(TNodeId node) {
 void THive::FillLocalSettings(NKikimrLocal::THiveSettings* settings) const {
     settings->SetCountersExportMode(CurrentConfig.GetCountersExportMode());
     settings->SetTrackResourceBrokerUsage(CurrentConfig.GetTrackResourceBrokerUsage());
+    settings->SetExcludeSharedCacheFromNodeMemoryUsage(CurrentConfig.GetExcludeSharedCacheFromNodeMemoryUsage());
 }
 
 void THive::SendPing(const TNodePing& nodePing) {

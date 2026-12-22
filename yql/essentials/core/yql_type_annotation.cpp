@@ -1,6 +1,7 @@
 #include "yql_type_annotation.h"
 
 #include "yql_expr_type_annotation.h"
+#include "yql_flexible_stats_helpers.h"
 #include "yql_library_compiler.h"
 #include "yql_type_helpers.h"
 
@@ -60,7 +61,7 @@ bool TTypeAnnotationContext::ValidateProjectSettings(TExprContext& ctx) const {
         }
         if (!accepted) {
             TIssue issue(TPosition(), TStringBuilder()
-                << "Unknown or disallowed project setting " << pragma.Name.Quote() << " (values: " << JoinSeq(", ", pragma.Value) << ")");
+                                          << "Unknown or disallowed project setting " << pragma.Name.Quote() << " (values: " << JoinSeq(", ", pragma.Value) << ")");
             issue.SetCode(EYqlIssueCode::TIssuesIds_EIssueCode_DEFAULT_ERROR, TSeverityIds::S_ERROR);
             ctx.AddError(issue);
             valid = false;
@@ -122,6 +123,9 @@ std::expected<TString, TIssue> TTypeAnnotationContext::ResolveToken(TStringBuf n
         const TString cluster(clusterName);
         const auto resolve = [&](const TVector<TIntrusivePtr<IDataProvider>>& providers) -> TMaybe<TString> {
             for (const auto& provider : providers) {
+                if (!provider->GetValidClusters().contains(cluster)) {
+                    continue;
+                }
                 if (auto token = provider->ResolveClusterToken(cluster); token && !token->empty()) {
                     return token;
                 }
@@ -187,15 +191,15 @@ void TTypeAnnotationContext::Reset() {
     ExpectedConstraints.clear();
     ExpectedColumnOrders.clear();
     StatisticsMap.clear();
-    NoBlockRewriteCallableStats.clear();
-    NoBlockRewriteTypeStats.clear();
+    NFlexibleStats::ResetBlockStats(FlexibleStats);
+    NFlexibleStats::ResetSimulationBlockStats(FlexibleStats);
     if (LayersRegistry) {
         LayersRegistry->ClearLayers();
     }
 }
 
 void TTypeAnnotationContext::IncNoBlockCallable(TStringBuf callableName) {
-    ++NoBlockRewriteCallableStats[callableName];
+    NFlexibleStats::IncrementUnsupportedBlockStatsCounter(FlexibleStats, "Callables", callableName);
 }
 
 void TTypeAnnotationContext::IncNoBlockType(const TTypeAnnotationNode& type) {
@@ -207,44 +211,11 @@ void TTypeAnnotationContext::IncNoBlockType(const TTypeAnnotationNode& type) {
 }
 
 void TTypeAnnotationContext::IncNoBlockType(ETypeAnnotationKind kind) {
-    ++NoBlockRewriteTypeStats[ToString(kind)];
+    NFlexibleStats::IncrementUnsupportedBlockStatsCounter(FlexibleStats, "Types", ToString(kind));
 }
 
 void TTypeAnnotationContext::IncNoBlockType(NUdf::EDataSlot slot) {
-    ++NoBlockRewriteTypeStats[ToString(slot)];
-}
-
-namespace {
-
-template <typename T>
-TVector<T> GetMaxByCount(const THashMap<T, size_t>& stats, size_t maxCount) {
-    TVector<T> result;
-    result.reserve(stats.size());
-    for (auto& [key, _] : stats) {
-        result.push_back(key);
-    }
-    size_t n = std::min(maxCount, stats.size());
-    std::partial_sort(result.begin(), result.begin() + n, result.end(),
-                      [&stats](const T& l, const T& r) {
-                          const auto& cntLeft = stats.find(l)->second;
-                          const auto& cntRight = stats.find(r)->second;
-                          if (cntLeft != cntRight) {
-                              return cntLeft < cntRight;
-                          }
-                          return l < r;
-                      });
-    result.resize(n);
-    return result;
-}
-
-} // namespace
-
-TVector<TString> TTypeAnnotationContext::GetTopNoBlocksCallables(size_t maxCount) const {
-    return GetMaxByCount(NoBlockRewriteCallableStats, maxCount);
-}
-
-TVector<TString> TTypeAnnotationContext::GetTopNoBlocksTypes(size_t maxCount) const {
-    return GetMaxByCount(NoBlockRewriteTypeStats, maxCount);
+    NFlexibleStats::IncrementUnsupportedBlockStatsCounter(FlexibleStats, "Types", ToString(slot));
 }
 
 TString TColumnOrder::Find(const TString& name) const {
@@ -465,6 +436,10 @@ bool SplitUdfName(TStringBuf name, TStringBuf& moduleName, TStringBuf& funcName)
 }
 
 TString TModuleResolver::NormalizeModuleName(const TString& path) {
+    if (path.StartsWith("/dynlib/")) {
+        return path;
+    }
+
     if (path.EndsWith(".sql") || path.EndsWith(".yql")) {
         return path.substr(0, path.size() - 4);
     }
@@ -591,7 +566,7 @@ bool TModuleResolver::AddFromFile(const std::string_view& file, TExprContext& ct
         }
     }
 
-    return AddFromMemory(fullName, moduleName, IsSExpr(isYql, isYqls, body), body, ctx, syntaxVersion, packageVersion, pos);
+    return AddFromMemory(fullName, moduleName, IsSExpr(isYql, isYqls, body), body, ctx, syntaxVersion, packageVersion, pos, GetAttachedLibraryLangVer());
 }
 
 bool TModuleResolver::AddFromMemory(const std::string_view& file, const TString& body, TExprContext& ctx, ui16 syntaxVersion, ui32 packageVersion, TPosition pos) {
@@ -620,7 +595,7 @@ bool TModuleResolver::AddFromMemory(const std::string_view& file, const TString&
         }
     }
 
-    return AddFromMemory(fullName, moduleName, IsSExpr(isYql, isYqls, body), body, ctx, syntaxVersion, packageVersion, pos, exports, imports);
+    return AddFromMemory(fullName, moduleName, IsSExpr(isYql, isYqls, body), body, ctx, syntaxVersion, packageVersion, pos, GetAttachedLibraryLangVer(), exports, imports);
 }
 
 bool TModuleResolver::IsSExpr(bool isYql, bool isYqls, const TString& body) const {
@@ -639,7 +614,27 @@ bool TModuleResolver::IsSExpr(bool isYql, bool isYqls, const TString& body) cons
     }
 }
 
-bool TModuleResolver::AddFromMemory(const TString& fullName, const TString& moduleName, bool sExpr, const TString& body, TExprContext& ctx, ui16 syntaxVersion, ui32 packageVersion, TPosition pos, std::vector<TString>* exports, std::vector<TString>* imports) {
+bool TModuleResolver::AddDynamicLibrary(TStringBuf name, const TString& body, TStringBuf syntax, TLangVersion langVer, TExprContext& ctx, TPosition pos) {
+    if (name.empty()) {
+        ctx.AddError(TIssue(pos, "Dynamic library name must not be empty"));
+        return false;
+    }
+    if (name.Contains('/')) {
+        ctx.AddError(TIssue(pos, "Dynamic library name must not contain '/': " + TString(name)));
+        return false;
+    }
+    if (syntax != "yql" && syntax != "yqls") {
+        ctx.AddError(TIssue(pos, "Dynamic library syntax must be 'yql' or 'yqls'"));
+        return false;
+    }
+    const TString moduleName = TStringBuilder() << "/dynlib/" << name;
+    if (GetModule(moduleName) || Libs_.contains(moduleName)) {
+        return true;
+    }
+    return AddFromMemory(moduleName, moduleName, syntax == "yqls", body, ctx, 1, 0, pos, langVer);
+}
+
+bool TModuleResolver::AddFromMemory(const TString& fullName, const TString& moduleName, bool sExpr, const TString& body, TExprContext& ctx, ui16 syntaxVersion, ui32 packageVersion, TPosition pos, TLangVersion langVer, std::vector<TString>* exports, std::vector<TString>* imports) {
     auto query = body;
     if (QContext_.CanRead()) {
         auto item = QContext_.GetReader()->Get({.Component = ModuleResolverComponent, .Label = fullName}).GetValueSync();
@@ -667,8 +662,8 @@ bool TModuleResolver::AddFromMemory(const TString& fullName, const TString& modu
         settings.Mode = NSQLTranslation::ESqlMode::LIBRARY;
         if (GetProjectSettings()) {
             settings.ProjectSettings = *GetProjectSettings();
-            settings.LangVer = settings.ProjectSettings.LangVer.GetOrElse(settings.LangVer);
         }
+        settings.LangVer = langVer;
         settings.File = fullName;
         settings.ClusterMapping = ClusterMapping_;
         ParseTranslationSettings(SqlFlags_, settings);
@@ -724,6 +719,23 @@ bool TModuleResolver::AddFromMemory(const TString& fullName, const TString& modu
 
     Libs_[moduleName][packageVersion] = std::move(cohesion);
     return true;
+}
+
+void TModuleResolver::SetQueryLangVer(TLangVersion langVer) {
+    if (langVer != UnknownLangVersion &&
+        IsAvailableOn(langVer, EBackportCompatibleFeaturesMode::None,
+                      NFeature::FixLibraryTranslationLangver)) {
+        QueryLangVer_ = langVer;
+    } else {
+        QueryLangVer_ = UnknownLangVersion;
+    }
+}
+
+TLangVersion TModuleResolver::GetAttachedLibraryLangVer() const {
+    if (QueryLangVer_ != UnknownLangVersion) {
+        return QueryLangVer_;
+    }
+    return MinLangVersion;
 }
 
 bool TModuleResolver::Link(TExprContext& ctx) {

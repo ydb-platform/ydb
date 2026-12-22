@@ -571,8 +571,7 @@ public:
     }
 
     void Reattached(ui64 shardId) override {
-        auto& shardInfo = ShardsInfo.at(shardId);
-        shardInfo.Reattaching = false;
+        GetReattachState(shardId).ReattachInfo.Reattaching = false;
     }
 
     void SetRestarting(ui64 shardId) override {
@@ -580,12 +579,25 @@ public:
         shardInfo.Restarting = true;
     }
 
-    bool ShouldReattach(ui64 shardId, TInstant now) override {
+    bool ShouldReattach(ui64 shardId, TInstant now, bool notDelivered) override {
         auto& shardInfo = ShardsInfo.at(shardId);
-        if (!std::exchange(shardInfo.Restarting, false) && !shardInfo.Reattaching) {
+        auto& state = shardInfo.ReattachState;
+        const bool restarted = std::exchange(shardInfo.Restarting, false);
+        // Only row tablets register shard metadata. ColumnShard has no attach handler
+        // and a topic tablet can resend a completion the writer already received.
+        if (!ShardMetas.contains(shardId)) {
             return false;
         }
-        return ::NKikimr::NKqp::ShouldReattach(now, shardInfo.ReattachState.ReattachInfo);;
+        // A failed attach does not rule out delivery of the original write.
+        if (notDelivered && !restarted && !state.ReattachInfo.Reattaching) {
+            return false;
+        }
+        if (!::NKikimr::NKqp::ShouldReattach(now, state.ReattachInfo)) {
+            return false;
+        }
+        // Ignore the previous pipe's reply even during the retry delay.
+        ++state.Cookie;
+        return true;
     }
 
     TReattachState& GetReattachState(ui64 shardId) override {
@@ -643,6 +655,9 @@ public:
     }
 
     bool IsVolatile() const override {
+        if (CachedIsVolatile.has_value()) {
+            return *CachedIsVolatile;
+        }
         return AllowVolatile
             && !HasOlapTable()
             && !IsSingleShard()
@@ -792,6 +807,7 @@ public:
 
         // IsVolatile() may count all participants. Their membership is fixed during prepare.
         const bool isVolatile = IsVolatile();
+        CachedIsVolatile = isVolatile;
         for (auto& [shardId, shardInfo] : ShardsInfo) {
             if (!ParticipatesInCommit(shardInfo)) {
                 // Phantom shard holds no reads/writes/locks and does not take
@@ -997,6 +1013,7 @@ public:
 private:
     bool CollectOnly = false;
     ETransactionState State = ETransactionState::COLLECTING;
+    std::optional<bool> CachedIsVolatile;
 
     struct TShardInfo {
         EShardState State = EShardState::PROCESSING;
@@ -1017,7 +1034,6 @@ private:
         THashSet<TStringBuf> Pathes;
 
         bool Restarting = false;
-        bool Reattaching = false;
         TReattachState ReattachState;
 
         // All QuerySpanIds of queries that wrote to this shard in insertion order.

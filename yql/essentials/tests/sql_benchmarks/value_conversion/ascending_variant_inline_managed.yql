@@ -1,0 +1,5 @@
+SELECT
+    YQL::Ascending(operand) AS result
+FROM
+    Input
+;

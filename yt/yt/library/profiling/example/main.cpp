@@ -50,7 +50,6 @@ TSolomonExporterDynamicConfigPtr ReadDynamicConfig(const TString& path)
         NYTree::ConvertToNode(NYson::TYsonString(input.ReadAll())));
 }
 
-
 int main(int argc, char* argv[])
 {
     EnableTCMallocProfiler();

@@ -30,6 +30,9 @@ ENDIF ()
 
 NO_LINT()
 
+# Python 2 backport.
+PEERDIR_FROM_POLICY(ALLOW .*)
+
 END()
 
 RECURSE_FOR_TESTS(

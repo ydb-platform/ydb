@@ -297,7 +297,6 @@ TEST(TSolomonRegistryTest, ReconfigureWindowSizePreservesCounter)
 
                 resize(initialSize);
                 ASSERT_NO_FATAL_FAILURE(expectHistory());
-                // Fill and wrap the resized ring using the original counter handle.
                 for (int iteration = 0; iteration <= initialSize; ++iteration) {
                     collect();
                     ASSERT_NO_FATAL_FAILURE(expectHistory());

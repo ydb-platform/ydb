@@ -26,10 +26,10 @@ bool TPushSimpleJoinFilterRule::MatchAndApply(TIntrusivePtr<IOperator>& input, T
         return false;
     }
 
-    // Inner with empty join keys is cross.
-    const bool isRealCrossJoin = join->JoinKind == "Cross" || (join->JoinKind == "Inner" && join->JoinKeys.Items().empty());
-    const bool usingBlockCrossJoin = ctx.KqpCtx.Config->GetUseBlockHashJoin() && ctx.KqpCtx.Config->GetUseBlockHashJoinForCross();
-    if (isRealCrossJoin && usingBlockCrossJoin) {
+    // Normalizing a keyless inner join is a rewrite even when all filters use both sides.
+    const bool toCross = join->JoinKind == "Inner" && join->JoinKeys.Items().empty()
+        && ctx.KqpCtx.Config->GetUseBlockHashJoin() && ctx.KqpCtx.Config->GetUseBlockHashJoinForCross();
+    if (toCross) {
         join->JoinKind = "Cross";
     }
 
@@ -56,7 +56,7 @@ bool TPushSimpleJoinFilterRule::MatchAndApply(TIntrusivePtr<IOperator>& input, T
     }
 
     if (!pushLeft.size() && !pushRight.size()) {
-        return false;
+        return toCross;
     }
 
     // When join conditions have been set for the join, replicate constant conditions from left/right side

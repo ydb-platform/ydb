@@ -60,7 +60,7 @@ namespace {
             Table.Rooms[ColdTier].Main = 5;
             Table.Rooms[ColdTier].Outer = 6;
             Table.Rooms[ColdTier].Blobs = {7, 8};
-            auto& cold = Table.Families[ColdTier];
+            auto& cold = Table.Families[ColdTier] = TScheme::TFamily(true);
             cold.Room = ColdTier;
             cold.Codec = NPage::ECodec::LZ4;
             cold.Small = 64;
@@ -69,7 +69,8 @@ namespace {
             Table.Rooms[ArchiveTier].Main = 9;
             Table.Rooms[ArchiveTier].Outer = 10;
             Table.Rooms[ArchiveTier].Blobs = {11};
-            Table.Families[ArchiveTier].Room = ArchiveTier;
+            auto& archive = Table.Families[ArchiveTier] = TScheme::TFamily(true);
+            archive.Room = ArchiveTier;
 
             auto policy = NLocalDb::CreateDefaultUserTablePolicy();
             policy->Generations[1].TierId = ColdTier;
@@ -213,9 +214,9 @@ namespace {
             slots.resize(store->PageCollections.size());
             for (ui32 slot = 0; slot < slots.size(); ++slot) {
                 for (const auto& page : store->PageCollections[slot]->GetPageMap()) {
-                    auto body = page->SharedBody;
+                    auto body = page.SharedBody;
                     UNIT_ASSERT(body.Use());
-                    slots[slot][page->Offset] = NSharedCache::TPinnedPageRef(body).GetData();
+                    slots[slot][page.Offset] = NSharedCache::TPinnedPageRef(body).GetData();
                 }
             }
         }
@@ -440,9 +441,9 @@ namespace {
         return conf;
     }
 
-    void AddMemRow(TMemTable& table, const NTest::TRow& row, TRowVersion version) {
+    void AddMemRow(TMemTable& table, const NTest::TRow& row, TRowVersion version, ui32 savepointSeqNum = 0) {
         const auto split = NTest::TRowTool(*table.Scheme).Split(row, false, true);
-        table.Update(ERowOp::Upsert, split.Key, split.Ops, {}, version, nullptr);
+        table.Update(ERowOp::Upsert, split.Key, split.Ops, {}, version, nullptr, savepointSeqNum);
     }
 
     TString ScanValue(TStringBuf prefix, ui32 key) {
@@ -563,6 +564,9 @@ namespace {
                 ? TVector<NWriter::TConf::TSlot>{{1, 11}, {3, 13}, {4, 14}, {6, 16}}
                 : TVector<NWriter::TConf::TSlot>{{1, 11}, {2, 12}, {5, 15}};
             NWriter::ApplyDescriptorChannel(output.Layout, output.Writer, 1);
+            if (output.TierId) {
+                output.Writer.PageTableChannel = 1;
+            }
         }
     }
 
@@ -613,6 +617,8 @@ namespace {
                 ui32(cold && !sharedChannels && !indexInDescriptor ? dataChannel : 1));
             if (part->Small) {
                 UNIT_ASSERT_VALUES_EQUAL(ui32(store->GetSlotChannel(part->OuterSlot())), ui32(outerChannel));
+                const auto* outer = store->GetPageCollection(part->OuterSlot());
+                UNIT_ASSERT_VALUES_EQUAL(outer->Label().Channel(), cold ? 1 : outerChannel);
             }
             if (part->Blobs) {
                 for (ui32 ref = 0; ref < part->Blobs->Total(); ++ref) {
@@ -700,6 +706,7 @@ Y_UNIT_TEST_SUITE(TCompactionOutputConfigTest) {
         UNIT_ASSERT_VALUES_EQUAL(output.Layout.LargeEdge, 32);
         UNIT_ASSERT_VALUES_EQUAL(output.MaterializeExtEdge, 32);
         UNIT_ASSERT_VALUES_EQUAL(ui32(output.Writer.OuterChannel), 2);
+        UNIT_ASSERT(!output.Writer.PageTableChannel);
         UNIT_ASSERT(output.Writer.BlobsChannels == TVector<ui8>{3});
         UNIT_ASSERT(!output.Layout.Layout.SeparateDescriptorCollection);
     }
@@ -730,10 +737,34 @@ Y_UNIT_TEST_SUITE(TCompactionOutputConfigTest) {
         UNIT_ASSERT_VALUES_EQUAL(output.Layout.LargeEdge, 128);
         UNIT_ASSERT_VALUES_EQUAL(output.MaterializeExtEdge, 128);
         UNIT_ASSERT_VALUES_EQUAL(ui32(output.Writer.OuterChannel), 6);
+        UNIT_ASSERT(output.Writer.PageTableChannel == 1);
         UNIT_ASSERT(output.Writer.BlobsChannels == (TVector<ui8>{7, 8}));
         TCompactionOutputs outputs(TLogoBlobID(1, 2, 3, 0, 0, 0), conf,
             MakeHolder<TDefaultCompactionRouter>());
         outputs.Start(*env.RowLayout);
+    }
+
+    Y_UNIT_TEST(OrdinaryFamilyKeepsPageCollectionMetadataWithData) {
+        TOutputConfigFixture env;
+        // The last generation targets a regular family on a different channel from the descriptor.
+        constexpr ui32 familyId = TOutputConfigFixture::ArchiveTier;
+        auto& family = env.Table.Families[familyId] = TScheme::TFamily(false);
+        family.Room = familyId;
+        using EMode = TCompactionParams::EMode;
+        for (auto mode : {EMode::Regular, EMode::TierAware}) {
+            TCompactCfg conf(MakeHolder<TCompactionParams>());
+            conf.Params->Mode = mode;
+            conf.Params->TierId = mode == EMode::Regular ? familyId : 0;
+            env.Prepare(conf);
+
+            UNIT_ASSERT(!conf.Outputs.empty());
+            const auto& output = conf.Outputs.back();
+            UNIT_ASSERT_VALUES_EQUAL(output.TierId, familyId);
+            UNIT_ASSERT(output.Layout.Layout.SeparateDescriptorCollection);
+            UNIT_ASSERT_VALUES_EQUAL(ui32(output.Writer.Groups[0].Channel), 1);
+            UNIT_ASSERT_VALUES_EQUAL(ui32(output.Writer.Groups[1].Channel), 9);
+            UNIT_ASSERT(!output.Writer.PageTableChannel);
+        }
     }
 
     Y_UNIT_TEST(TierAwarePreparesAllDistinctTiers) {
@@ -748,6 +779,7 @@ Y_UNIT_TEST_SUITE(TCompactionOutputConfigTest) {
         for (ui32 i = 0; i < expected.size(); ++i) {
             UNIT_ASSERT_VALUES_EQUAL(conf.Outputs[i].TierId, expected[i]);
             UNIT_ASSERT_VALUES_EQUAL(conf.Outputs[i].OutputId, i);
+            UNIT_ASSERT_VALUES_EQUAL(conf.Outputs[i].Writer.PageTableChannel.has_value(), expected[i] != 0);
             UNIT_ASSERT_VALUES_EQUAL(conf.Outputs[i].MaterializeExtEdge, Max<ui32>());
         }
         TCompactionOutputs outputs(TLogoBlobID(1, 2, 3, 0, 0, 0), conf,
@@ -832,18 +864,20 @@ Y_UNIT_TEST_SUITE(TCompactionOutputConfigTest) {
 
             const auto& output = conf.Outputs[1];
             UNIT_ASSERT_VALUES_EQUAL(output.TierId, TOutputConfigFixture::ColdTier);
-            UNIT_ASSERT(output.Layout.Layout.SeparateDescriptorCollection);
+            UNIT_ASSERT(!output.Layout.Layout.SeparateDescriptorCollection);
             UNIT_ASSERT(!output.Layout.Layout.KeyIndexInDescriptor);
             UNIT_ASSERT(!output.Layout.Layout.GroupIndexesInDescriptor);
             const TPartSlots slots(output.Layout.Groups.size(), output.Layout.Layout);
             UNIT_ASSERT_VALUES_EQUAL(output.Writer.Groups.size(), slots.SlotsCount());
+            const auto leadingDataSlot = slots.DataSlot(NPage::TGroupId(0));
+            UNIT_ASSERT_VALUES_EQUAL(leadingDataSlot, slots.DescriptorSlot());
             const auto channel = env.Table.Rooms.at(TScheme::DefaultRoom).Main;
+            UNIT_ASSERT(output.Writer.PageTableChannel == channel);
             UNIT_ASSERT_VALUES_EQUAL(ui32(output.Writer.Groups[slots.DescriptorSlot()].Channel), ui32(channel));
             for (ui32 group = 0; group < output.Layout.Groups.size(); ++group) {
                 const NPage::TGroupId groupId(group);
                 const auto dataSlot = slots.DataSlot(groupId);
-                UNIT_ASSERT_UNEQUAL(dataSlot, slots.DescriptorSlot());
-                UNIT_ASSERT_VALUES_EQUAL(slots.IndexSlot(groupId), dataSlot);
+                UNIT_ASSERT_VALUES_EQUAL(slots.IndexSlot(groupId), leadingDataSlot);
                 UNIT_ASSERT_VALUES_EQUAL(ui32(output.Writer.Groups[dataSlot].Channel), ui32(channel));
             }
 
@@ -1454,7 +1488,7 @@ Y_UNIT_TEST_SUITE(TCompactionScanOutputsTest) {
             AddMemRow(*input, *NTest::TSchemedCookRow(*TierScanLayout()).Col(
                 key, ui32(100), ScanValue("head", key)), {20, 1});
             AddMemRow(*input, *NTest::TSchemedCookRow(*TierScanLayout()).Col(
-                key, ui32(950), ScanValue("delta", key)), {Max<ui64>(), 200 + key});
+                key, ui32(950), ScanValue("delta", key)), {Max<ui64>(), 200 + key}, 1 + key);
             const auto lockRow = *NTest::TSchemedCookRow(*TierScanLayout()).Col(key);
             input->LockRow(ELockMode::Exclusive,
                 NTest::TRowTool(*TierScanLayout()).LookupKey(lockRow), 100 + key);
@@ -1480,6 +1514,7 @@ Y_UNIT_TEST_SUITE(TCompactionScanOutputsTest) {
                 UNIT_ASSERT(keys.insert(key).second);
                 UNIT_ASSERT(iter->IsUncommitted());
                 UNIT_ASSERT_VALUES_EQUAL(iter->GetUncommittedTxId(), 200 + key);
+                UNIT_ASSERT_VALUES_EQUAL(iter->GetUncommittedSavepointSeqNum(), 1 + key);
                 UNIT_ASSERT_VALUES_EQUAL(iter->Row().Get(1).AsValue<ui32>(), 950);
                 UNIT_ASSERT_VALUES_EQUAL(iter->Row().Get(2).AsBuf(), ScanValue("delta", key));
                 const auto [mode, txId] = iter->GetLockInfo();

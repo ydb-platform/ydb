@@ -492,6 +492,27 @@ def test_lint_configs_have_no_third_party_entries(name):
     assert [p for p in paths if not p.startswith('a.yandex-team.ru/') or p.startswith('a.yandex-team.ru/contrib/')] == []
 
 
+@pytest.mark.parametrize('assembly', ['code.s', 'code.S'])
+def test_go_assembly_sources_reach_the_build_driver(assembly):
+    unit = FakeUnit(
+        variables={
+            '_GO_SRCS_VALUE': 'main.go ' + assembly,
+            'GOSTD_VERSION': '1.16',
+            'GO_ARCADIA_PROJECT_PREFIX': 'a.yandex-team.ru/',
+            'GO_CONTRIB_PROJECT_PREFIX': 'vendor/',
+        },
+        sources=('main.go', assembly),
+    )
+
+    gobuild._GO_PROCESS_SRCS(unit)
+
+    assert unit.get('_GO_SRCS_VALUE') == 'main.go ' + assembly
+    if assembly.endswith('.S'):
+        assert ('onsrc', [assembly]) in unit.calls
+    else:
+        assert not any(name == 'onsrc' for name, _ in unit.calls)
+
+
 def test_go_non_go_sources_keep_their_processing():
     unit = FakeUnit(
         variables={
@@ -539,7 +560,7 @@ def test_go_cgo_processing_does_not_add_generated_files_to_gofmt():
     gobuild._GO_PROCESS_SRCS(unit)
 
     assert unit.checks == [['gofmt', '$S/project/pkg/main.go']]
-    assert unit.get('_GO_SRCS_VALUE') == 'main.go object.syso'
+    assert unit.get('_GO_SRCS_VALUE') == 'main.go object.syso asm.S'
     assert unit.calls == [
         ('oncopy_file_with_context', ['export.c', 'export.c', 'OUTPUT_INCLUDES', '${BINDIR}/_cgo_export.h']),
         ('onaddincl', ['FOR', 'c', 'project/pkg']),

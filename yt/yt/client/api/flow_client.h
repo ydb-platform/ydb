@@ -99,6 +99,9 @@ struct TPipelineDynamicSpecPatch
     std::optional<std::string> Comment;
     TInstant Timestamp;
     std::optional<bool> ZeroDiff;
+    std::optional<std::string> Author;
+    std::optional<std::string> CommitUrl;
+    std::optional<std::string> RevisionUrl;
 };
 
 struct TGetPipelineDynamicSpecPatchesOptions

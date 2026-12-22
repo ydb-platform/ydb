@@ -1,0 +1,6 @@
+{
+    schema=<strict=%false>[];
+    _yql_row_spec={
+        Type=[StructType;[[id;[DataType;Int64]];[event_type;[DataType;String]]]];
+    };
+}

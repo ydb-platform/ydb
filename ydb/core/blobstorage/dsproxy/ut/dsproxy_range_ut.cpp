@@ -25,10 +25,10 @@ void CheckRangePagination(bool reverse, ui32 crcMode) {
             group.PutPartAtSlot(id, slot, slot % 3 + 1, data);
         }
     }
-    auto query = std::make_unique<TEvBlobStorage::TEvRange>(tabletId,
-        reverse ? ids.back() : ids.front(), reverse ? ids.front() : ids.back(),
-        false, TInstant::Max(), true);
-    runtime.Send(new IEventHandle(env.RealProxyActorId, state.EdgeActor, query.release()), 0, true);
+    runtime.Send(IEventHandle::Create(env.RealProxyActorId, state.EdgeActor,
+        NActors::NewEvent<TEvBlobStorage::TEvRange>(tabletId,
+            reverse ? ids.back() : ids.front(), reverse ? ids.front() : ids.back(),
+            false, TInstant::Max(), true)), 0, true);
 
     ui32 fullPages = 0;
     for (;;) {
@@ -61,6 +61,37 @@ void CheckRangePagination(bool reverse, ui32 crcMode) {
 } // anonymous namespace
 
 Y_UNIT_TEST_SUITE(TDSProxyRangePagination) {
+    Y_UNIT_TEST(IncompleteScanAndFailedBlockUseTheirOwnReplies) {
+        using DC = NKikimrBlobStorage::TDataCenterState;
+        TTestBasicRuntime runtime;
+        SetupRuntime(runtime);
+        TDSProxyEnv env;
+        env.Configure(runtime, TBlobStorageGroupType::ErasureMirror3dc, 0, 0,
+            TBlobStorageGroupInfo::EEM_NONE, DormantTimeoutDefaultControl, false,
+            {DC::INCLUDED, DC::INCLUDED, DC::RECOVERING}, NKikimrBlobStorage::TGroupState::DC_RECOVERY_INV1);
+        TTestState state(runtime, env.Info);
+        const TLogoBlobID id(123456, 1, 1, 0, state.BlobSize, 0);
+        for (ui32 forceBlockedGeneration : {0u, 1u}) {
+            runtime.Send(IEventHandle::Create(env.RealProxyActorId, state.EdgeActor,
+                NActors::NewEvent<TEvBlobStorage::TEvRange>(id.TabletID(), id, id,
+                    false, TInstant::Max(), true, forceBlockedGeneration)), 0);
+            for (ui32 i = 0; i < 6; ++i) {
+                auto request = state.GrabEventPtr<TEvBlobStorage::TEvVGet>();
+                auto reply = state.CreateEventResultPtr(request, NKikimrProto::OK);
+                const auto disk = VDiskIDFromVDiskID(request->Get()->Record.GetVDiskID());
+                if (disk.FailRealm == 0 && disk.FailDomain < 2) {
+                    reply->Get()->MarkRangeOverflow();
+                }
+                runtime.Send(reply.Release());
+            }
+            auto result = state.GrabEventPtr<TEvBlobStorage::TEvRangeResult>();
+            UNIT_ASSERT_VALUES_EQUAL(result->Get()->Status, forceBlockedGeneration ? NKikimrProto::ERROR : NKikimrProto::OK);
+            if (forceBlockedGeneration) {
+                UNIT_ASSERT_VALUES_EQUAL(result->Get()->ErrorReason, "Failed disks check fails on OK event status");
+            }
+        }
+    }
+
     Y_UNIT_TEST(FailedLeavingDiskCanMakeRangeIncomplete) {
         using DC = NKikimrBlobStorage::TDataCenterState;
         TTestBasicRuntime runtime;
@@ -79,8 +110,8 @@ Y_UNIT_TEST_SUITE(TDSProxyRangePagination) {
             }
         }
         for (bool leavingUnavailable : {false, true}) {
-            auto query = std::make_unique<TEvBlobStorage::TEvRange>(id.TabletID(), id, id, false, TInstant::Max(), true);
-            runtime.Send(new IEventHandle(env.RealProxyActorId, state.EdgeActor, query.release()), 0);
+            runtime.Send(IEventHandle::Create(env.RealProxyActorId, state.EdgeActor,
+                NActors::NewEvent<TEvBlobStorage::TEvRange>(id.TabletID(), id, id, false, TInstant::Max(), true)), 0);
             for (ui32 i = 0; i < 9; ++i) {
                 auto request = state.GrabEventPtr<TEvBlobStorage::TEvVGet>();
                 auto reply = state.CreateEventResultPtr(request, NKikimrProto::UNKNOWN);
@@ -95,7 +126,9 @@ Y_UNIT_TEST_SUITE(TDSProxyRangePagination) {
             }
             auto result = state.GrabEventPtr<TEvBlobStorage::TEvRangeResult>();
             UNIT_ASSERT_VALUES_EQUAL(result->Get()->Status, leavingUnavailable ? NKikimrProto::ERROR : NKikimrProto::OK);
-            if (!leavingUnavailable) {
+            if (leavingUnavailable) {
+                UNIT_ASSERT_VALUES_EQUAL(result->Get()->ErrorReason, "Failed disks check fails on non-OK event status");
+            } else {
                 UNIT_ASSERT_VALUES_EQUAL(result->Get()->Responses.size(), 1);
                 UNIT_ASSERT_VALUES_EQUAL(result->Get()->Responses.front().Id, id);
             }

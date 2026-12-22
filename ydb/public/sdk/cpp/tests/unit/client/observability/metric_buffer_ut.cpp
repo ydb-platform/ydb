@@ -272,6 +272,24 @@ TEST(MetricBufferTest, GaugeIsPassThrough) {
 }
 
 // ---------------------------------------------------------------------------
+// Observable gauges.
+// ---------------------------------------------------------------------------
+
+TEST(MetricBufferTest, ObservableGaugesAreAdvertisedOnlyWhenTheUnderlyingRegistryHasThem) {
+    auto counters = CreateBufferedMetricRegistry(std::make_shared<TFakeMetricRegistry>());
+    EXPECT_EQ(dynamic_cast<IObservableGaugeRegistry*>(counters.get()), nullptr);
+
+    int registrations = 0;
+    auto underlying = std::make_shared<TFakeObservableGaugeRegistry>();
+    underlying->OnGauge = [&registrations](const std::string&) { ++registrations; };
+    auto buffered = CreateBufferedMetricRegistry(underlying);
+    auto* gauges = dynamic_cast<IObservableGaugeRegistry*>(buffered.get());
+    ASSERT_NE(gauges, nullptr);
+    EXPECT_NE(gauges->ObservableGauge("test.gauge", [] { return 1.0; }), nullptr);
+    EXPECT_EQ(registrations, 1);
+}
+
+// ---------------------------------------------------------------------------
 // Self-observability metrics are wired up.
 // ---------------------------------------------------------------------------
 
@@ -512,6 +530,23 @@ TEST(MetricBufferTest, FlushThreadSurvivesUnderlyingExceptions) {
     EXPECT_GT(throwing->HistogramCalls(), 0u);
 
     EXPECT_NO_THROW(buffered.reset());
+}
+
+TEST(MetricBufferTest, BufferedCounterIsDeltaOnlyOverDeltaCounter) {
+    auto fix = MakeFixture(std::chrono::seconds(60)); // never fire by timer
+    auto counter = std::dynamic_pointer_cast<IDeltaCounter>(fix.Buffered->Counter(kCounter, {}, "", ""));
+    ASSERT_NE(counter, nullptr);
+    counter->Add(8 << 20);
+    fix.Buffered.reset();
+
+    auto fakeCounter = fix.Fake->GetCounter(kCounter, {});
+    ASSERT_NE(fakeCounter, nullptr);
+    EXPECT_EQ(fakeCounter->Get(), 8 << 20);
+    EXPECT_EQ(fakeCounter->AddCalls(), 1u);
+    EXPECT_EQ(fakeCounter->IncCalls(), 0u);
+
+    auto overThrowing = CreateBufferedMetricRegistry(std::make_shared<TThrowingRegistry>(), TMetricBufferSettings{});
+    EXPECT_EQ(std::dynamic_pointer_cast<IDeltaCounter>(overThrowing->Counter(kCounter, {}, "", "")), nullptr);
 }
 
 // ---------------------------------------------------------------------------

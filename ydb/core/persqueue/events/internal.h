@@ -6,7 +6,6 @@
 #include <ydb/core/persqueue/pqtablet/blob/blob.h>
 #include <ydb/core/protos/pqconfig.pb.h>
 #include <ydb/core/persqueue/common/blob_refcounter.h>
-#include <ydb/core/persqueue/common/heartbeat.h>
 #include <ydb/core/persqueue/common/key.h>
 #include <ydb/core/persqueue/common/write_stats.h>
 #include <ydb/core/persqueue/common/partitioning_keys_manager.h>
@@ -254,7 +253,7 @@ struct TEvPQ {
         EvReplicationData,
         EvReplicationDataAck,
         EvPersistDone,
-        EvEmitHeartbeat,
+        EvUnused,
         EvApplyReplicationConfig,
         EvReadBalancerChanged,
         EvEnd,
@@ -664,8 +663,10 @@ struct TEvPQ {
         void Check() const
         {
             //error or empty response(all from cache) or not empty response at all
-            AFL_ENSURE(Error.HasError() || Blobs.empty() || (!Blobs[0].Empty()))
-                ("Cookie", Cookie)("Error code", NPersQueue::NErrorCode::EErrorCode_Name(Error.ErrorCode))("blobs count", Blobs.size());
+            YDB_LOG_ENSURE(Error.HasError() || Blobs.empty() || (!Blobs[0].Empty()),
+                {"cookie", Cookie},
+                {"errorCode", NPersQueue::NErrorCode::EErrorCode_Name(Error.ErrorCode)},
+                {"blobsCount", Blobs.size()});
         }
 
     private:
@@ -905,16 +906,6 @@ struct TEvPQ {
         TVector<TRegisterBody> Registrations;
     };
 
-    struct TEvEmitHeartbeat : TEventLocal<TEvEmitHeartbeat, EvEmitHeartbeat> {
-        TEvEmitHeartbeat(ui64 cookie, NPQ::THeartbeat&& heartbeat)
-            : Cookie(cookie)
-            , Heartbeat(std::move(heartbeat))
-        {}
-
-        const ui64 Cookie;
-        NPQ::THeartbeat Heartbeat;
-    };
-
     struct TEvUpdateCounters : public TEventLocal<TEvUpdateCounters, EvUpdateCounters> {
         TEvUpdateCounters()
         {}
@@ -1141,12 +1132,19 @@ struct TEvPQ {
         TEvSubDomainStatus() {
         }
 
-        explicit TEvSubDomainStatus(bool subDomainOutOfSpace)
+        explicit TEvSubDomainStatus(bool diskQuotaExceeded, bool storageSpaceExhausted = false, bool spaceStatusKnown = true)
         {
-            Record.SetSubDomainOutOfSpace(subDomainOutOfSpace);
+            Record.SetSubDomainDiskQuotaExceeded(diskQuotaExceeded);
+            Record.SetSubDomainStorageSpaceExhausted(storageSpaceExhausted);
+            if (!spaceStatusKnown) {
+                Record.SetSpaceStatusKnown(false);
+            }
         }
 
-        bool SubDomainOutOfSpace() const { return Record.GetSubDomainOutOfSpace(); }
+        explicit TEvSubDomainStatus(const NKikimrPQ::TEvSubDomainStatus& status)
+        {
+            Record.CopyFrom(status);
+        }
     };
 
     struct TEvStatsWakeup : public TEventLocal<TEvStatsWakeup, EvStatsWakeup> {

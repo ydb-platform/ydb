@@ -271,6 +271,17 @@ def wait_completed_checkpoints(
         time.sleep(plain_or_under_sanitizer_wrapper(0.5, 2))
 
 
+def wait_zero_checkpoint(cluster: KiKiMR, path: str) -> None:
+    # A retried CREATE can return after the query has already completed its first checkpoint.
+    wait_completed_checkpoints(
+        cluster,
+        path,
+        timeout=plain_or_under_sanitizer_wrapper(plain=120, sanitized=300),
+        checkpoints_count=1,
+        wait_delta=False,
+    )
+
+
 class YdbClient:
     WAIT_TIMEOUT: int = 5
 

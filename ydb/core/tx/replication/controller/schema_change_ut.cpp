@@ -7235,10 +7235,10 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
         runtime.Send(new IEventHandle(commit->Sender, env.GetSender(), overloaded.Release(), 0, txId));
 
         // then
-        const auto retry = runtime.GrabEdgeEvent<TEvTxUserProxy::TEvProposeTransaction>(env.GetSender(), TDuration::Seconds(10));
+        const auto retry = GrabEdgeEventWithin<TEvTxUserProxy::TEvProposeTransaction>(env, TDuration::Seconds(10));
         UNIT_ASSERT_C(retry, "DONE dropped a ready GLOBAL commit after a schema barrier outlasted its timeout");
         UNIT_ASSERT_VALUES_EQUAL(retry->Get()->Record.GetTransaction().GetCommitWrites().GetWriteTxId(), txId);
-        UNIT_ASSERT_C(!runtime.GrabEdgeEvent<TEvService::TEvStopWorker>(env.GetSender(), TDuration::Seconds(1)),
+        UNIT_ASSERT_C(!GrabEdgeEventWithin<TEvService::TEvStopWorker>(env, TDuration::Seconds(1)),
             "DONE stopped workers before the ready GLOBAL commit completed");
         auto success = MakeHolder<TEvTxUserProxy::TEvProposeTransactionStatus>();
         success->Record.SetStatus(TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::ExecComplete);
@@ -7281,7 +7281,7 @@ Y_UNIT_TEST_SUITE(SchemaChangeBarrier) {
 
         // then
         UNIT_ASSERT_VALUES_EQUAL(secondDone->Get()->Record.GetStatus(), NKikimrReplication::TEvAlterReplicationResult::SUCCESS);
-        UNIT_ASSERT_C(!runtime.GrabEdgeEvent<TEvTxUserProxy::TEvProposeTransaction>(env.GetSender(), TDuration::Seconds(2)),
+        UNIT_ASSERT_C(!GrabEdgeEventWithin<TEvTxUserProxy::TEvProposeTransaction>(env, TDuration::Seconds(2)),
             "A repeated DONE resumed GLOBAL commits after the destination ALTER had started");
         SendWorkerStopped(env, controllerId, worker);
         AssertEventuallyDone(env, info);

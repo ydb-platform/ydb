@@ -393,10 +393,9 @@ public:
                 Self->WriteTxIdToCommitBackoff.erase(Self->CommittingTxId);
                 Self->CommittingTxId = 0;
                 Self->CommitOutcomeUnknown = false;
-                Self->RestartOutcomeUnknown = false;
-                db.Table<Schema::Replications>().Key(replication->GetId()).Update(
-                    NIceDb::TUpdate<Schema::Replications::CommittingTxId>(0));
             }
+            db.Table<Schema::Replications>().Key(replication->GetId()).Update(
+                NIceDb::TUpdate<Schema::Replications::CommittingTxId>(Self->CommittingTxId));
             return true;
         }
 
@@ -418,7 +417,6 @@ public:
         Self->SaveGlobalWriteTxs(db);
         Self->CommittingTxId = 0;
         Self->CommitOutcomeUnknown = false;
-        Self->RestartOutcomeUnknown = false;
         if (Self->ReplicationsWithSourceOffsetMismatch.contains(replication->GetId())) {
             return true;
         }
@@ -469,6 +467,45 @@ public:
 
 }; // TTxCommitChanges
 
+class TController::TTxForgetCommittingTxId: public TTxBase {
+public:
+    explicit TTxForgetCommittingTxId(TController* self)
+        : TTxBase("TxForgetCommittingTxId", self)
+    {
+    }
+
+    TTxType GetTxType() const override {
+        return TXTYPE_COMMIT_CHANGES;
+    }
+
+    bool Execute(TTransactionContext& txc, const TActorContext& ctx) override {
+        YDB_LOG_CREATE_CONTEXT(TxLogPrefix);
+        YDB_LOG_DEBUG_CTX(ctx, "Execute",
+            {"writeTxId", Self->CommittingTxId});
+
+        if (!Self->CommitRetryScheduled || Self->CommitOutcomeUnknown) {
+            return true;
+        }
+
+        const auto replication = Self->GetSingle();
+        if (!replication) {
+            YDB_LOG_ERROR_CTX(ctx, "Ambiguous replication instance");
+            return true;
+        }
+
+        NIceDb::TNiceDb db(txc.DB);
+        db.Table<Schema::Replications>().Key(replication->GetId()).Update(
+            NIceDb::TUpdate<Schema::Replications::CommittingTxId>(0));
+        return true;
+    }
+
+    void Complete(const TActorContext& ctx) override {
+        YDB_LOG_CREATE_CONTEXT(TxLogPrefix);
+        YDB_LOG_DEBUG_CTX(ctx, "Complete");
+    }
+
+}; // TTxForgetCommittingTxId
+
 void TController::Handle(TEvTxUserProxy::TEvProposeTransactionStatus::TPtr& ev, const TActorContext& ctx) {
     YDB_LOG_TRACE_CTX(ctx, "Handle",
         {"ev", ev->Get()->ToString()});
@@ -501,6 +538,9 @@ void TController::Handle(TEvTxUserProxy::TEvProposeTransactionStatus::TPtr& ev, 
         {"delayMs", delay.MilliSeconds()});
     if (global) {
         CommitRetryScheduled = true;
+        if (!CommitOutcomeUnknown) {
+            Execute(new TTxForgetCommittingTxId(this), ctx);
+        }
     }
     ctx.Schedule(delay, new TEvPrivate::TEvRetryCommit(*kind, std::move(ev)));
 }

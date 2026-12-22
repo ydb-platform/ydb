@@ -314,6 +314,7 @@ private:
     class TTxIndexBuild;
     class TTxIndexReady;
     class TTxCommitChanges;
+    class TTxForgetCommittingTxId;
     class TTxRunWorker;
     class TTxRemoveWorker;
     class TTxCompleteWorkerSet;
@@ -561,7 +562,6 @@ private:
     ui64 CommittingTxId = 0;
     bool CommitRetryScheduled = false;
     bool CommitOutcomeUnknown = false;
-    bool RestartOutcomeUnknown = false;
     THashMap<ui64, TBackoff> WriteTxIdToCommitBackoff;
     static constexpr TDuration CommitRetryInitialDelay = TDuration::MilliSeconds(100);
     static constexpr TDuration CommitRetryMaxDelay = TDuration::Seconds(10);

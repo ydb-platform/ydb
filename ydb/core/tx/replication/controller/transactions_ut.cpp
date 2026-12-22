@@ -5,6 +5,7 @@
 #include <ydb/core/testlib/actors/block_events.h>
 #include <ydb/core/tx/replication/ut_helpers/mock_service.h>
 #include <ydb/core/tx/replication/ut_helpers/test_env.h>
+#include <ydb/core/tx/replication/ut_helpers/test_replication.h>
 #include <ydb/core/tx/replication/ut_helpers/test_table.h>
 #include <ydb/library/actors/core/actor_bootstrapped.h>
 #include <ydb/library/testlib/helpers.h>
@@ -113,6 +114,19 @@ struct TTransactionsEnv: TEnv<> {
         SendAsync(Controller, new TEvService::TEvStatus());
     }
 
+    void RestartWithRunningWorker() {
+        SendAsync(TabletId, new TEvents::TEvPoisonPill());
+        Handshake();
+        AttachWorkers(*this, TabletId, {TWorkerId::Parse(Worker)});
+    }
+
+    void EraseCommittingTxId() {
+        ReadControllerQuery(GetRuntime(), TabletId, Sprintf(R"((
+            (let key '('('Id (Uint64 '%lu))))
+            (return (AsList (UpdateRow 'Replications key '('('CommittingTxId (Null))))))
+        ))", Worker.GetReplicationId()));
+    }
+
     TEvController::TEvDescribeReplication* Request() const {
         auto* request = new TEvController::TEvDescribeReplication();
         PathId.ToProto(request->Record.MutablePathId());
@@ -154,9 +168,13 @@ struct TTransactionsEnv: TEnv<> {
     }
 
     void CommitStatus(ui64 txId, TEvTxUserProxy::TEvProposeTransactionStatus::EStatus status) {
+        CommitStatus(Controller, txId, status);
+    }
+
+    void CommitStatus(const TActorId& controller, ui64 txId, TEvTxUserProxy::TEvProposeTransactionStatus::EStatus status) {
         auto* event = new TEvTxUserProxy::TEvProposeTransactionStatus();
         event->Record.SetStatus(status);
-        GetRuntime().Send(new IEventHandle(Controller, GetSender(), event, 0, txId));
+        GetRuntime().Send(new IEventHandle(controller, GetSender(), event, 0, txId));
     }
 
     void RequestDone() {
@@ -645,7 +663,7 @@ Y_UNIT_TEST_SUITE(ReplicationTransactions) {
         UNIT_ASSERT_VALUES_EQUAL(proposals.Count(), 1);
     }
 
-    Y_UNIT_TEST(ShouldRetryCommitProposedBeforeRestartWhenRetryIsRejectedAfterDoneTimeout) {
+    Y_UNIT_TEST_TWIN(ShouldRetryCommitProposedBeforeRestartWhenRetryIsRejectedAfterDoneTimeout, ProposedByOlderVersion) {
         // given
         TTransactionsEnv env(true, ERuntimeMode::Simulated);
         auto& runtime = env.GetRuntime();
@@ -655,8 +673,10 @@ Y_UNIT_TEST_SUITE(ReplicationTransactions) {
         env.Heartbeat();
         proposals.WaitForProposals(1);
         env.RequestDone();
-        env.SendAsync(env.TabletId, new TEvents::TEvPoisonPill());
-        env.Handshake();
+        if (ProposedByOlderVersion) {
+            env.EraseCommittingTxId();
+        }
+        env.RestartWithRunningWorker();
         proposals.WaitForProposals(2);
         runtime.SimulateSleep(TDuration::Seconds(2));
 
@@ -676,15 +696,99 @@ Y_UNIT_TEST_SUITE(ReplicationTransactions) {
             "DONE did not resume after the GLOBAL commit proposed before restart completed");
     }
 
+    Y_UNIT_TEST(ShouldRetryCommitAfterDoneTimeoutWhenItsOutcomeWasUnknownBeforeRestart) {
+        // given
+        TTransactionsEnv env(true, ERuntimeMode::Simulated);
+        auto& runtime = env.GetRuntime();
+        TControlBoard::SetValue(1, runtime.GetAppData().Icb->ReplicationControls.DoneCommitTimeoutSeconds);
+        TCommitProposals proposals(env);
+        const auto txId = env.Assign(1);
+        env.Heartbeat();
+        proposals.WaitForProposals(1);
+        constexpr ui32 failuresBeforeRejection = 8;
+        for (ui32 failure = 0; failure < failuresBeforeRejection; ++failure) {
+            proposals.FailAndWaitForRetry(txId);
+        }
+        env.CommitStatus(txId, TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::AccessDenied);
+        runtime.SimulateSleep(TDuration::MilliSeconds(10));
+        const auto proposedBeforeRestart = proposals.Count();
+        env.RestartWithRunningWorker();
+        proposals.WaitForProposals(proposedBeforeRestart + 1);
+        env.RequestDone();
+        runtime.SimulateSleep(TDuration::Seconds(2));
+
+        // when
+        env.CommitStatus(txId, TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::AccessDenied);
+
+        // then
+        proposals.WaitForProposals(proposedBeforeRestart + 2);
+        UNIT_ASSERT_C(!runtime.GrabEdgeEvent<TEvService::TEvStopWorker>(env.GetSender(), TDuration::Seconds(5)),
+            "DONE stopped workers although an earlier proposal of the GLOBAL commit had an unknown outcome");
+    }
+
+    Y_UNIT_TEST(ShouldRetryCommitAfterDoneTimeoutWhenControllerRestartedDuringRetryOfRejectedCommit) {
+        // given
+        TTransactionsEnv env(true, ERuntimeMode::Simulated);
+        auto& runtime = env.GetRuntime();
+        TControlBoard::SetValue(1, runtime.GetAppData().Icb->ReplicationControls.DoneCommitTimeoutSeconds);
+        TCommitProposals proposals(env);
+        const auto txId = env.Assign(1);
+        env.Heartbeat();
+        proposals.WaitForProposals(1);
+        env.CommitStatus(txId, TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::AccessDenied);
+        proposals.WaitForProposals(2);
+        env.RestartWithRunningWorker();
+        proposals.WaitForProposals(3);
+        env.RequestDone();
+        runtime.SimulateSleep(TDuration::Seconds(2));
+
+        // when
+        env.CommitStatus(txId, TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::AccessDenied);
+
+        // then
+        proposals.WaitForProposals(4);
+        UNIT_ASSERT_C(!runtime.GrabEdgeEvent<TEvService::TEvStopWorker>(env.GetSender(), TDuration::Seconds(5)),
+            "DONE stopped workers although the retry proposed before restart had an unknown outcome");
+    }
+
+    Y_UNIT_TEST(ShouldStopWorkersAfterDoneTimeoutWhenControllerRestartedBeforeRejectedCommitRetry) {
+        // given
+        TTransactionsEnv env(true, ERuntimeMode::Simulated);
+        auto& runtime = env.GetRuntime();
+        TControlBoard::SetValue(1, runtime.GetAppData().Icb->ReplicationControls.DoneCommitTimeoutSeconds);
+        size_t proposals = 0;
+        auto rejectCommits = runtime.AddObserver<TEvTxUserProxy::TEvProposeTransaction>([&](auto& ev) {
+            if (ev->Get()->Record.GetTransaction().HasCommitWrites()) {
+                ++proposals;
+                env.CommitStatus(ev->Sender, ev->Cookie, TEvTxUserProxy::TEvProposeTransactionStatus::EStatus::AccessDenied);
+                ev.Reset();
+            }
+        });
+        env.Assign(1);
+        env.Heartbeat();
+        runtime.WaitFor("commit retry backoff longer than the restart", [&] { return proposals >= 9; });
+        runtime.SimulateSleep(TDuration::MilliSeconds(10));
+        const auto proposedBeforeRestart = proposals;
+        env.RestartWithRunningWorker();
+
+        // when
+        env.RequestDone();
+
+        // then
+        UNIT_ASSERT_C(runtime.GrabEdgeEvent<TEvService::TEvStopWorker>(env.GetSender(), TDuration::Seconds(10)),
+            "DONE did not resume after its timeout although every GLOBAL commit proposal was rejected");
+        UNIT_ASSERT_GT_C(proposals, proposedBeforeRestart, "A ready GLOBAL commit was not proposed after restart");
+    }
+
     Y_UNIT_TEST(ShouldWaitForHeartbeatsOfAllWorkersWhenControllerRestartsDuringDone) {
         // given
         TTransactionsEnv env(true, ERuntimeMode::Simulated);
         auto& runtime = env.GetRuntime();
+        TControlBoard::SetValue(3600, runtime.GetAppData().Icb->ReplicationControls.DoneCommitTimeoutSeconds);
         TCommitProposals proposals(env);
         env.Assign(1);
         env.RequestDone();
-        env.SendAsync(env.TabletId, new TEvents::TEvPoisonPill());
-        env.Handshake();
+        env.RestartWithRunningWorker();
         UNIT_ASSERT_C(!runtime.GrabEdgeEvent<TEvService::TEvStopWorker>(env.GetSender(), TDuration::Seconds(1)),
             "DONE stopped workers before every worker reported a heartbeat");
 

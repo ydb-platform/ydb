@@ -191,7 +191,6 @@ void TController::SwitchToWork(const TActorContext& ctx) {
     // running on nodes are re-adopted from TEvStatus first instead of being doubled.
     Schedule(BootPersistedWorkersDelay, new TEvPrivate::TEvBootPersistedWorkers());
 
-    RestartOutcomeUnknown = !ReplicationsWithProposedFirstCommit.empty() && !GlobalWriteTxs.GetAssignedTxIds().empty();
     ResumeGlobalCommit(ctx);
     ProgressChecksumsAndAlters(ctx);
     RunTxIndexBuild(ctx);
@@ -325,7 +324,7 @@ bool TController::HasPendingAlter(ui64 replicationId) const {
         return false;
     }
 
-    return RestartOutcomeUnknown || FindGlobalWriteTxToCommit(*replication).has_value()
+    return FindGlobalWriteTxToCommit(*replication).has_value()
         || (!GlobalWriteTxs.GetAssignedTxIds().empty() && CountHeartbeatParticipants() != WorkersWithHeartbeat.size());
 }
 
@@ -357,7 +356,6 @@ void TController::UpdateDoneWait(ui64 replicationId, const TActorContext& ctx) {
         {"rid", replicationId},
         {"committingTxId", CommittingTxId},
         {"outcomeUnknown", CommitOutcomeUnknown},
-        {"restartOutcomeUnknown", RestartOutcomeUnknown},
         {"committed", CommittedVersions.Value(replicationId, TRowVersion::Min())});
 }
 

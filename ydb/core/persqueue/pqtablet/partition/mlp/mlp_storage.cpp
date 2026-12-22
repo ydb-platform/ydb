@@ -18,10 +18,6 @@ TInstant TrimToSeconds(TInstant time, bool up = true) {
     return TInstant::Seconds(time.Seconds() + (up && time.MilliSecondsOfSecond() > 0 ? 1 : 0));
 }
 
-ui64 SaturatedDiff(ui64 a, ui64 b) {
-    return a >= b ? a - b : 0;
-}
-
 }
 
 TStorage::TStorage(TIntrusivePtr<ITimeProvider> timeProvider, const TStorageSettings& settings)
@@ -1846,6 +1842,10 @@ size_t TStorage::GetMessageCount() const {
 
 ui64 TStorage::GetLastOffset() const {
     return FirstOffset + Messages.size();
+}
+
+static ui64 SaturatedDiff(ui64 a, ui64 b) {
+    return a >= b ? a - b : 0;
 }
 
 ui64 GetMessageCountInQueue(const TStorage& storage, ui64 partitionEndOffset) {

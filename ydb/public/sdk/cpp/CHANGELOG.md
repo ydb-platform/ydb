@@ -1,3 +1,5 @@
+* Fixed a deadlock when a session wait timed out and its callback called `GetSession` on the same `TQueryClient`.
+
 * Fixed `TCmsClient::RemoveDatabase` reporting `Unknown database` after successfully removing the database used for the connection.
 
 ## v3.31.0

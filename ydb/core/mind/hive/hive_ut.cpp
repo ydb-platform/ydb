@@ -47,6 +47,7 @@
 #include <library/cpp/malloc/api/malloc.h>
 #include <library/cpp/protobuf/json/proto2json.h>
 #include <ydb/library/actors/core/interconnect.h>
+#include <util/generic/scope.h>
 #include <util/stream/null.h>
 #include <util/string/cast.h>
 #include <util/string/printf.h>
@@ -19683,6 +19684,14 @@ Y_UNIT_TEST_SUITE(THiveTest) {
             }
         });
 
+        TSet<ui64> moveResponses;
+        auto moveResponseObserver = runtime.AddObserver<TEvTablet::TEvMoveDataResponse>([&](auto&& ev) {
+            const auto& record = ev->Get()->Record;
+            UNIT_ASSERT_C(record.HasStatus() && record.GetStatus() == NKikimrTabletBase::TEvMoveDataResponse::Success,
+                "MoveData failed for tablet " << record.GetTabletId() << ": " << record.GetErrorReason());
+            moveResponses.insert(record.GetTabletId());
+        });
+
         auto getTabletStorageInfo = [&](ui64 tabletId) {
             const auto sender = runtime.AllocateEdgeActor();
             runtime.SendToPipe(hiveTablet, sender, new TEvHive::TEvGetTabletStorageInfo(tabletId), 0, GetPipeConfigWithRetries());
@@ -19727,13 +19736,41 @@ Y_UNIT_TEST_SUITE(THiveTest) {
             pending.erase(channel);
         });
 
-        TSet<ui32> doneGroups;
+        TSet<ui32> sentDoneGroups;
+        TTestActorRuntimeBase::TEventFilter previousFilter;
+        previousFilter = runtime.SetEventFilter([&](TTestActorRuntimeBase& rt, TAutoPtr<IEventHandle>& ev) {
+            // Hive sends to the pipe client. The client forwards the same event type with a rewritten recipient.
+            if (ev->Type == TEvHive::EvShrinkStoragePoolDone && ev->GetTypeRewrite() == TEvTabletPipe::EvSend
+                    && ev->Recipient == ev->GetRecipientRewrite()) {
+                auto* hive = dynamic_cast<NHive::THive*>(rt.FindActor(ev->Sender));
+                UNIT_ASSERT(hive);
+                const auto& record = ev->Get<TEvHive::TEvShrinkStoragePoolDone>()->Record;
+                UNIT_ASSERT_VALUES_EQUAL(record.GroupsToRemoveSize(), 1);
+                const ui32 group = record.GetGroupsToRemove(0);
+                for (const auto& [tabletId, channelId] : channelsByGroup[group]) {
+                    const auto* tablet = hive->FindTablet(tabletId);
+                    UNIT_ASSERT_C(tablet && tablet->TabletStorageInfo, "No storage info for tablet " << tabletId);
+                    const auto* channel = tablet->TabletStorageInfo->ChannelInfo(channelId);
+                    UNIT_ASSERT_C(channel, "No history for tablet " << tabletId << " channel " << channelId);
+                    for (const auto& entry : channel->History) {
+                        UNIT_ASSERT_VALUES_UNEQUAL_C(entry.GroupID, group,
+                            "Hive sent ShrinkStoragePoolDone while tablet " << tabletId << " channel " << channelId
+                            << " still referenced group " << group << " from generation " << entry.FromGeneration);
+                    }
+                }
+                UNIT_ASSERT_C(pendingCuts[group].empty(), "Hive sent ShrinkStoragePoolDone with history cuts pending for group " << group);
+                sentDoneGroups.insert(group);
+            }
+            return previousFilter(rt, ev);
+        });
+        Y_DEFER { runtime.SetEventFilter(std::move(previousFilter)); };
+
+        bool done = false;
         auto doneObserver = runtime.AddObserver<TEvHive::TEvShrinkStoragePoolDone>([&](auto&& ev) {
             const auto& record = ev->Get()->Record;
             UNIT_ASSERT_VALUES_EQUAL(record.GroupsToRemoveSize(), 1);
-            const auto& pending = pendingCuts[record.GetGroupsToRemove(0)];
-            UNIT_ASSERT_C(pending.empty(), "ShrinkStoragePoolDone with " << pending.size() << " history cuts still pending for group " << record.GetGroupsToRemove(0));
-            doneGroups.insert(record.GetGroupsToRemove(0));
+            UNIT_ASSERT(sentDoneGroups.contains(record.GetGroupsToRemove(0)));
+            done = true;
         });
         activeZone = true;
         ui32 group;
@@ -19768,13 +19805,16 @@ Y_UNIT_TEST_SUITE(THiveTest) {
 
         const auto& affectedChannels = channelsByGroup[group];
         TSet<TTabletGroup> expectedMoves;
+        TSet<ui64> expectedResponses;
         for (const auto& [tabletId, _] : affectedChannels) {
             expectedMoves.emplace(tabletId, group);
+            expectedResponses.insert(tabletId);
         }
-        runtime.WaitFor("MoveData for affected tablets or ShrinkStoragePoolDone", [&] {
-            return !doneGroups.empty() || (!expectedMoves.empty() && receivedMoves == expectedMoves);
+        runtime.WaitFor("MoveDataResponse from affected tablets or ShrinkStoragePoolDone", [&] {
+            return done || (!expectedResponses.empty() && moveResponses == expectedResponses);
         }, TDuration::Seconds(30));
         UNIT_ASSERT_VALUES_EQUAL(receivedMoves, expectedMoves);
+        UNIT_ASSERT_VALUES_EQUAL(moveResponses, expectedResponses);
 
         auto sendCuts = [&] {
             for (const auto& [tabletId, channel] : affectedChannels) {
@@ -19821,18 +19861,18 @@ Y_UNIT_TEST_SUITE(THiveTest) {
                     break;
                 }
             }
-            UNIT_ASSERT(doneGroups.empty());
+            UNIT_ASSERT(!done);
             allowLastCut = true;
         }
-        for (int attempt = 0; attempt < 10 && doneGroups.empty(); ++attempt) {
+        for (int attempt = 0; attempt < 10 && !done; ++attempt) {
             sendCuts();
         }
-        runtime.WaitFor("ShrinkStoragePoolDone after all history cuts", [&] { return !doneGroups.empty(); }, TDuration::Minutes(2));
+        runtime.WaitFor("ShrinkStoragePoolDone after all history cuts", [&] { return done; }, TDuration::Minutes(2));
         UNIT_ASSERT_VALUES_EQUAL(receivedMoves, expectedMoves);
         activeZone = false;
         UNIT_ASSERT_VALUES_EQUAL_C(channelsReferencingGroup(), TSet<TTabletChannel>{},
             "Channel history still references removed group " << group);
-        UNIT_ASSERT_VALUES_EQUAL(doneGroups, TSet<ui32>{group});
+        UNIT_ASSERT_VALUES_EQUAL(sentDoneGroups, TSet<ui32>{group});
 
         WaitForTabletIsUp(runtime, newTabletId, 0);
         const auto newTabletInfo = getTabletStorageInfo(newTabletId);

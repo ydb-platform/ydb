@@ -633,11 +633,9 @@ Y_UNIT_TEST_SUITE(ConvertTableDescription) {
 
     Y_UNIT_TEST_TWIN(RestoreValidatedExpressionColumns, FullSchema) {
         TActorSystemStub actorSystem;
-        actorSystem.AppData.FeatureFlags.SetEnableNotNullColumns(true);
         auto [source, request] = MakeExpressionTableSchemas();
         request.mutable_columns(3)->mutable_generated_from_expression()->clear_mode();
         const auto prepared = PrepareExpressionColumns(request);
-        actorSystem.AppData.FeatureFlags.SetEnableNotNullColumns(false);
         const auto validated = MakeValidatedExpressionColumns(source, prepared, FullSchema ? EValidationSchema::Full : EValidationSchema::Compact);
         auto status = Ydb::StatusIds::SUCCESS;
         TString error;
@@ -663,11 +661,9 @@ Y_UNIT_TEST_SUITE(ConvertTableDescription) {
 
     Y_UNIT_TEST(InvalidGeneratedColumnModeRejected) {
         TActorSystemStub actorSystem;
-        actorSystem.AppData.FeatureFlags.SetEnableNotNullColumns(true);
         auto [source, request] = MakeExpressionTableSchemas();
         request.mutable_columns(3)->mutable_generated_from_expression()->clear_mode();
         const auto prepared = PrepareExpressionColumns(request);
-        actorSystem.AppData.FeatureFlags.SetEnableNotNullColumns(false);
         auto invalid = request;
         constexpr auto invalidMode = static_cast<Ydb::Table::GeneratedExpression::Mode>(-1);
         invalid.mutable_columns(2)->mutable_generated_from_expression()->set_mode(invalidMode);
@@ -683,7 +679,6 @@ Y_UNIT_TEST_SUITE(ConvertTableDescription) {
             UNIT_ASSERT_STRING_CONTAINS(error, "Invalid generated column mode for column: s");
         }
 
-        actorSystem.AppData.FeatureFlags.SetEnableNotNullColumns(true);
         NKikimrSchemeOp::TTableDescription validationColumns;
         UNIT_ASSERT(!FillColumnsForExpressionValidation(validationColumns, invalid.columns(), status, error));
         UNIT_ASSERT_VALUES_EQUAL(status, Ydb::StatusIds::BAD_REQUEST);

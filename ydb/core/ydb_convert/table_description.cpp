@@ -776,7 +776,6 @@ static bool FillRowColumnFamilyAndDefault(const NKikimrKqp::TKqpColumnMetadataPr
 enum class ERowColumnConversion {
     RejectExpressions,
     PrepareExpressions,
-    RestoreValidated,
 };
 
 static bool FillRowColumns(NKikimrSchemeOp::TTableDescription& out,
@@ -1721,13 +1720,13 @@ static bool FillRowColumnNullability(const Ydb::Table::ColumnMeta& column, NKiki
 }
 
 static bool FillRowColumn(const Ydb::Table::ColumnMeta& column, NKikimrSchemeOp::TColumnDescription& out,
-    Ydb::StatusIds::StatusCode& status, TString& error, ERowColumnConversion conversion)
+    Ydb::StatusIds::StatusCode& status, TString& error)
 {
     out.SetName(column.name());
     if (!FillRowColumnNullability(column, out, status, error)) {
         return false;
     }
-    if (conversion != ERowColumnConversion::RestoreValidated && out.GetNotNull() && !AppData()->FeatureFlags.GetEnableNotNullColumns()) {
+    if (out.GetNotNull() && !AppData()->FeatureFlags.GetEnableNotNullColumns()) {
         status = Ydb::StatusIds::UNSUPPORTED;
         error = "Not null columns feature is not supported yet";
         return false;
@@ -1754,7 +1753,7 @@ static bool FillRowColumns(NKikimrSchemeOp::TTableDescription& out,
         if (conversion == ERowColumnConversion::RejectExpressions && !CheckColumnExpressionSupport(column, status, error)) {
             return false;
         }
-        if (!FillRowColumn(column, *out.AddColumns(), status, error, conversion)) {
+        if (!FillRowColumn(column, *out.AddColumns(), status, error)) {
             return false;
         }
     }
@@ -3829,7 +3828,7 @@ bool FillTableDescription(NKikimrSchemeOp::TModifyScheme& out,
 
     if (validatedColumnSchema) {
         tableDesc->MutableColumns()->Clear();
-        if (!FillRowColumns(*tableDesc, in.columns(), status, error, ERowColumnConversion::RestoreValidated)
+        if (!FillColumnsForExpressionValidation(*tableDesc, in.columns(), status, error)
             || !CopyValidatedExpressionDependencies(*tableDesc, *validatedColumnSchema, status, error)) {
             return false;
         }

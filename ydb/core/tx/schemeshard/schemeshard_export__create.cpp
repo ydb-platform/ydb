@@ -909,9 +909,16 @@ private:
 
     void EndFailedDrop(const TExportInfo::TPtr& exportInfo, NIceDb::TNiceDb& db) {
         if (exportInfo->IsDropping()) {
-            // Older in-flight Forget requests did not record the original outcome.
-            exportInfo->State = exportInfo->StateBeforeForget == EState::Invalid
-                ? EState::Cancelled : exportInfo->StateBeforeForget;
+            exportInfo->State = exportInfo->StateBeforeForget;
+            if (exportInfo->State == EState::Invalid) {
+                // Older in-flight Forget requests did not record the original outcome.
+                exportInfo->State = EState::Cancelled;
+                if (exportInfo->Issue.empty() && AllOf(exportInfo->Items, [](const auto& item) {
+                    return item.Issue.empty();
+                })) {
+                    exportInfo->Issue = exportInfo->DropIssue;
+                }
+            }
             Self->PersistExportState(db, *exportInfo);
             return SendNotificationsIfFinished(exportInfo);
         }
@@ -924,9 +931,9 @@ private:
 
     void FinishDropTable(const TExportInfo::TPtr& exportInfo, ui32 itemIdx, bool success, NIceDb::TNiceDb& db) {
         auto& item = exportInfo->Items.at(itemIdx);
+        item.WaitTxId = InvalidTxId;
         if (success) {
             item.State = EState::Dropped;
-            item.WaitTxId = InvalidTxId;
             Self->PersistExportItemState(db, *exportInfo, itemIdx);
         } else {
             // Keep the durable state Dropping. Recovery retries the rejected proposal.
@@ -939,7 +946,7 @@ private:
             return;
         }
         if (exportInfo->AllItemsAreDropped()) {
-            AllocateTxId(*exportInfo);
+            AllocateDropDirTxId(*exportInfo);
         } else {
             EndFailedDrop(exportInfo, db);
         }
@@ -957,6 +964,7 @@ private:
         if (itemIdx < exportInfo->Items.size()) {
             return FinishDropTable(exportInfo, itemIdx, false, db);
         }
+        exportInfo->WaitTxId = InvalidTxId;
         EndFailedDrop(exportInfo, db);
     }
 
@@ -1008,6 +1016,11 @@ private:
         Send(Self->TxAllocatorClient, new TEvTxAllocatorClient::TEvAllocate(), 0, exportInfo.Id);
     }
 
+    void AllocateDropDirTxId(TExportInfo& exportInfo) {
+        exportInfo.PendingDropItems.push_back(Max<ui32>());
+        AllocateTxId(exportInfo);
+    }
+
     void PrepareAutoDropping(TSchemeShard* ss, TExportInfo& exportInfo, NIceDb::TNiceDb& db) {
         bool isContinued = false;
         PrepareDropping(ss, exportInfo, db, TExportInfo::EState::AutoDropping, [&](ui64 itemIdx) {
@@ -1016,7 +1029,7 @@ private:
             AllocateTxId(exportInfo, itemIdx);
         });
         if (!isContinued) {
-            AllocateTxId(exportInfo);
+            AllocateDropDirTxId(exportInfo);
         }
     }
 
@@ -1498,7 +1511,7 @@ private:
                 }
             } else {
                 if (exportInfo->WaitTxId == InvalidTxId) {
-                    AllocateTxId(*exportInfo);
+                    AllocateDropDirTxId(*exportInfo);
                 } else {
                     SubscribeTx(*exportInfo);
                 }
@@ -1576,11 +1589,18 @@ private:
 
         case EState::AutoDropping:
         case EState::Dropping:
-            if (exportInfo->PendingDropItems) {
-                itemIdx = PopFront(exportInfo->PendingDropItems);
+            // Cancellation can leave allocation replies from a previous cleanup.
+            if (exportInfo->PendingDropItems.empty()) {
+                return;
+            }
+            itemIdx = PopFront(exportInfo->PendingDropItems);
+            // Match replies to the current proposal, but persist only once accepted.
+            if (itemIdx < exportInfo->Items.size()) {
                 DropTable(*exportInfo, itemIdx, txId);
+                exportInfo->Items.at(itemIdx).WaitTxId = txId;
             } else {
                 DropDir(*exportInfo, txId);
+                exportInfo->WaitTxId = txId;
             }
             break;
 
@@ -1624,6 +1644,20 @@ private:
 
         TExportInfo::TPtr exportInfo = Self->Exports.at(id);
         NIceDb::TNiceDb db(txc.DB);
+
+        if (exportInfo->IsFinished()) {
+            Self->TxIdToExport.erase(txId);
+            return;
+        }
+
+        if (exportInfo->IsDropping() || exportInfo->IsAutoDropping()) {
+            const auto expected = itemIdx < exportInfo->Items.size()
+                ? exportInfo->Items.at(itemIdx).WaitTxId : exportInfo->WaitTxId;
+            if (txId != expected) {
+                Self->TxIdToExport.erase(txId);
+                return;
+            }
+        }
 
         if (record.GetStatus() != NKikimrScheme::StatusAccepted) {
             Self->TxIdToExport.erase(txId);
@@ -1774,8 +1808,7 @@ private:
 
         case EState::AutoDropping:
         case EState::Dropping:
-            if (!exportInfo->AllItemsAreDropped()) {
-                Y_ABORT_UNLESS(itemIdx < exportInfo->Items.size());
+            if (itemIdx < exportInfo->Items.size()) {
                 exportInfo->Items.at(itemIdx).WaitTxId = txId;
                 Self->PersistExportItemState(db, *exportInfo, itemIdx);
             } else {
@@ -2113,7 +2146,7 @@ private:
                     return;
                 }
                 FinishDropTable(exportInfo, itemIdx, true, db);
-            } else {
+            } else if (exportInfo->WaitTxId == txId) {
                 SendNotificationsIfFinished(exportInfo, true); // for tests
 
                 if (exportInfo->State == EState::AutoDropping) {

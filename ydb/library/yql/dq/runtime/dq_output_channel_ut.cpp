@@ -629,6 +629,8 @@ Y_UNIT_TEST_SUITE(DqAsyncOutputBufferTests) {
         TUnboxedValueBatch batch(ctx.GetOutputType());
         UNIT_ASSERT_VALUES_EQUAL(buffer->Pop(batch, 1_MB, 0), 0);
         UNIT_ASSERT(batch.empty());
+        UNIT_ASSERT(!buffer->Pop(watermark));
+        UNIT_ASSERT(!buffer->Pop(checkpoint));
         UNIT_ASSERT(buffer->Pop(batch, 1_MB, 1) > 0);
         ValidateBatch(ctx, batch, 1, 1);
         UNIT_ASSERT(!buffer->Pop(watermark));
@@ -637,10 +639,14 @@ Y_UNIT_TEST_SUITE(DqAsyncOutputBufferTests) {
         ValidateBatch(ctx, batch, 2, 1);
         UNIT_ASSERT(buffer->Pop(batch, 1_MB, 10) > 0);
         ValidateBatch(ctx, batch, 3, 1);
+        UNIT_ASSERT_VALUES_EQUAL(buffer->Pop(batch, 1_MB, 0), 0);
+        UNIT_ASSERT(batch.empty());
         UNIT_ASSERT(buffer->Pop(watermark));
         UNIT_ASSERT_VALUES_EQUAL(watermark.GetTimestampUs(), 42);
+        UNIT_ASSERT_VALUES_EQUAL(buffer->Pop(batch, 1_MB, 0), 0);
         UNIT_ASSERT(buffer->Pop(checkpoint));
         UNIT_ASSERT_VALUES_EQUAL(checkpoint.GetId(), 7);
+        UNIT_ASSERT_VALUES_EQUAL(buffer->Pop(batch, 1_MB, 0), 0);
         UNIT_ASSERT(buffer->Pop(batch, 1_MB) > 0);
         ValidateBatch(ctx, batch, 4, 2);
         UNIT_ASSERT(buffer->IsFinished());

@@ -6,7 +6,7 @@
 #include <ydb/core/base/kmeans_clusters.h>
 #include <ydb/core/protos/flat_scheme_op.pb.h>
 #include <ydb/core/protos/flat_tx_scheme.pb.h>
-#include <ydb/core/tablet_flat/base/bloom_filter_defaults.h>
+#include <ydb/core/tablet_flat/bloom_filter_defaults.h>
 
 namespace NKikimr::NSchemeShard {
 
@@ -220,7 +220,7 @@ TVector<ISubOperation::TPtr> CreateIndexedTable(TOperationId nextId, const TTxTr
     THashSet<ui32> bloomPrefixes;
 
     TTableColumns baseTableColumns = ExtractInfo(baseTableDescription);
-    for (auto& indexDescription: indexedTable.GetIndexDescription()) {
+    for (auto& indexDescription: *indexedTable.MutableIndexDescription()) {
         const auto& indexName = indexDescription.GetName();
         const auto indexType = GetIndexType(indexDescription);
 

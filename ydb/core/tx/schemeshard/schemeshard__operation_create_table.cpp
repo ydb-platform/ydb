@@ -629,13 +629,8 @@ public:
         }
 
         NKikimrSchemeOp::TPartitionConfig compilationPartitionConfig;
-<<<<<<< HEAD
-        if (!TPartitionConfigMerger::ApplyChanges(compilationPartitionConfig, TPartitionConfigMerger::DefaultConfig(AppData(), defaultPoolKind), schema.GetPartitionConfig(), schema.GetColumns(), AppData(), isServerless, errStr)
-=======
-        const bool tieringPolicySpecified = schema.GetPartitionConfig().HasTieringPolicy();
         if (!TPartitionConfigMerger::ApplyChanges(compilationPartitionConfig, TPartitionConfigMerger::DefaultConfig(AppData(), defaultPoolKind),
                 schema.GetPartitionConfig(), schema.GetColumns(), AppData(), isServerless, errStr, physicalBloomFilters)
->>>>>>> 0486366f5e6 (Fix local Bloom filters in CreateTable, restore and async replication (#63466))
             || !TPartitionConfigMerger::VerifyCreateParams(compilationPartitionConfig, AppData(), IsShadowDataAllowed(), errStr)) {
             result->SetError(NKikimrScheme::StatusInvalidParameter, errStr);
             return result;

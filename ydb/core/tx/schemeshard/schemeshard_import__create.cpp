@@ -1036,8 +1036,7 @@ private:
         Y_ABORT_UNLESS(item.WaitTxId == InvalidTxId);
 
         // A previous version may have accepted the saved schema. Validate it before dropping a replica placeholder.
-        TVector<TString> indexesToBuild;
-        auto propose = CreateTablePropose(Self, txId, importInfo, itemIdx, error, indexesToBuild);
+        auto propose = CreateTablePropose(Self, txId, importInfo, itemIdx, error);
         if (!propose) {
             return false;
         }
@@ -1986,9 +1985,6 @@ private:
                 && !AppData()->FeatureFlags.GetEnableLocalIndexAsSchemeObject();
 
             TString error;
-<<<<<<< HEAD
-            if (!CreateTablePropose(Self, TTxId(), *importInfo, msg.ItemIdx, error)) {
-=======
             // After a downgrade, an older SchemeShard must be able to convert
             // the saved indexes when resuming the import.
             if (rowTableWithBloom && needsLegacyIndexConversion) {
@@ -1999,9 +1995,7 @@ private:
                 }
             }
 
-            TVector<TString> indexesToBuild;
-            if (!CreateTablePropose(Self, TTxId(), *importInfo, msg.ItemIdx, error, indexesToBuild)) {
->>>>>>> 0486366f5e6 (Fix local Bloom filters in CreateTable, restore and async replication (#63466))
+            if (!CreateTablePropose(Self, TTxId(), *importInfo, msg.ItemIdx, error)) {
                 return CancelAndPersist(db, importInfo, msg.ItemIdx, error, "invalid table scheme");
             }
         }

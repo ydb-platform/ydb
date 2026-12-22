@@ -667,6 +667,9 @@ Y_UNIT_TEST_SUITE(KqpNewRboNativeAggregation) {
         auto settings = MakeSettings(options);
         TCapturedLog logs;
         settings.SetLogCapture(logs);
+        auto* yqlLog = settings.AppConfig.MutableLogConfig()->AddEntry();
+        yqlLog->SetComponent("KQP_YQL");
+        yqlLog->SetLevel(NActors::NLog::PRI_TRACE);
         settings.LogSettings = TTestLogSettings().AddLogPriority(NKikimrServices::KQP_YQL, NActors::NLog::PRI_TRACE);
         auto* config = settings.AppConfig.MutableTableServiceConfig();
         config->SetDqHashAggregationDescriptorVersion(2);
